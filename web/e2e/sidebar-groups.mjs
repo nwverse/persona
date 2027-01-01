@@ -107,11 +107,17 @@ try {
   } else {
     const laptop = await device({ width: 1440, height: 900 });
     const { p } = laptop;
-    await navigation(p, "PUT", { pages: { order: [], shown: [], hidden: [] } });
+    await navigation(p, "PUT", { pages: { order: [], shown: [], hidden: [] }, sidebar_enabled: [], sidebar_omitted: [] });
     await p.reload();
-    await p.waitForLoadState("networkidle");
+    await p.waitForLoadState("load");
+    await p.locator("[data-page-list]").waitFor({ timeout: 20_000 });
+    await p.waitForFunction(() => document.querySelectorAll("[data-page-list] a").length === 0, null, { timeout: 20_000 });
+    check("fresh default sidebar hides all built-in and extension pages", (await p.locator("[data-page-list] a").count()) === 0);
+    await navigation(p, "PUT", { sidebar_enabled: ["p:example-today/today"] });
+    await p.reload();
+    await p.waitForLoadState("load");
     let drawn = await sidebarGroups(p);
-    check("an extension's nav_page comes in under the group it names", drawn.some(([t, pages]) => t === "工作台" && pages.includes("Today")), drawn);
+    check("an opted-in extension's nav_page comes in under the group it names", drawn.some(([t, pages]) => t === "工作台" && pages.includes("Today")), drawn);
 
     const group = await editor(p);
     // the extensions' pages past the first three wait under More: put them in the sidebar list

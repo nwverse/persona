@@ -4,11 +4,77 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
+
+// resumeCLI resolves its directory as Claude Code does: unset means ~/.claude, a set value (an empty one too) is the
+// directory. A resume whose transcript is not there fails the way Claude Code does.
+const resumeCLI = `if [ "${CLAUDE_CONFIG_DIR+set}" = set ]; then dir=$CLAUDE_CONFIG_DIR; printf 'set:%s\n' "$dir"; else dir=$HOME/.claude; printf 'unset\n'; fi > "$CLI_FAKE_DIR/cli-profile"
+prev=
+for a in "$@"; do
+  if [ "$prev" = --resume ] && ! ls "$dir"/projects/*/"$a.jsonl" >/dev/null 2>&1; then
+    echo "No conversation found with session ID: $a" >&2
+    exit 1
+  fi
+  prev=$a
+done
+echo '{"type":"system","subtype":"init"}'
+while IFS= read -r line; do
+  case "$line" in *'"type":"user"'*) echo '{"type":"result","subtype":"success"}' ;; esac
+done
+`
+
+// resumeTest is cliTest with resumeCLI as the machine's claude, a home reached through a symlink
+// and no CLAUDE_CONFIG_DIR in the node's service environment.
+func resumeTest(t *testing.T) (*cliFixture, string) {
+	t.Helper()
+	f := cliTest(t)
+	real := os.Getenv("HOME")
+	replaceFakeClaude(t, resumeCLI)
+	link := filepath.Join(shortTempDir(t), "home") // short: the data directory below holds the runner's sockets
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", link)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	os.Unsetenv("CLAUDE_CONFIG_DIR")
+	f.n.home = link
+	f.n.dir = filepath.Join(link, ".persona")
+	testSetScan(f.n, func() map[int]claude.ProcEnv { return nil })
+	return f, real
+}
+
+func writeProfileTranscript(t *testing.T, profile, cwd, id string) {
+	t.Helper()
+	writeFile(t, filepath.Join(profile, "projects", "-assistant", id+".jsonl"),
+		`{"type":"user","cwd":`+jsonString(t, cwd)+`,"message":{"role":"user","content":"earlier"}}`+"\n")
+}
+
+func ageTranscript(t *testing.T, profile, id string) {
+	t.Helper()
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(profile, "projects", "-assistant", id+".jsonl"), old, old); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func putSessionState(t *testing.T, n *Node, id string, fields map[string]any) {
+	t.Helper()
+	raw, _ := json.Marshal(fields)
+	var st recordtest.Row
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal(err)
+	}
+	recordtest.Put(n.state, id, st)
+}
 
 // signInCLI is resumeCLI that also answers `claude auth status`: signed in only in the user's own setup (no
 // CLAUDE_CONFIG_DIR, ~/.claude), as plain claude signed in with a subscription is, and in the directory named in
@@ -63,7 +129,7 @@ func TestAssistantSwitchResumesWhereTheLauncherIsSignedIn(t *testing.T) {
 			t.Fatalf("%s missing", p)
 		}
 	}
-	if st, _ := n.state.get(id); st.ConfigDir != "default" || st.Launcher != "claude" {
+	if st, _ := recordtest.Get(n.state, id); st.ConfigDir != "default" || st.Launcher != "claude" {
 		t.Fatalf("recorded %q on %q, want default on claude", st.ConfigDir, st.Launcher)
 	}
 }
@@ -87,7 +153,7 @@ func TestAssistantSignedInResumeTriesPersonasOwnProfileFirst(t *testing.T) {
 				writeFile(t, filepath.Join(os.Getenv("CLI_FAKE_DIR"), "auth-dir"), own)
 				want, at = own, own
 			}
-			got, err := f.n.assistantProfileSelection(context.Background(), id, "claude", "", true)
+			got, err := f.n.selectProfile(context.Background(), id, "claude", "", true)
 			if err != nil || got != want {
 				t.Fatalf("got %q %v, want %q", got, err, want)
 			}
@@ -106,7 +172,7 @@ func TestAssistantSignedInResumeTriesPersonasOwnProfileFirst(t *testing.T) {
 func TestAssistantSignedInResumeBoundaries(t *testing.T) {
 	selection := func(t *testing.T, n *Node, id, launcher string) string {
 		t.Helper()
-		got, err := n.assistantProfileSelection(context.Background(), id, launcher, "", true)
+		got, err := n.selectProfile(context.Background(), id, launcher, "", true)
 		if err != nil {
 			t.Fatal(err)
 		}

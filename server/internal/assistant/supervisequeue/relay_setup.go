@@ -155,7 +155,7 @@ func PermanentRPCError(err error) (code string, permanent bool) {
 		// session it knows, nor a strict runtime session) with this plain text and no code, current and older nodes
 		// alike (#33164). Without a code the class is "not now", which retried every relayRetryGap forever. It is not
 		// proof on the first answer that the conversation is gone (an Antigravity companion id can be missing from the
-		// node's rows for a while, stopErrSaysSessionGone), so it takes the capped backoff rather than FailureGone.
+		// node's rows for a while, taskapp.StopErrSaysSessionGone), so it takes the capped backoff rather than FailureGone.
 		return "session_invalid", true
 	}
 	msg := strings.ToLower(err.Error())
@@ -213,7 +213,7 @@ type SetupTracker struct {
 }
 
 // Unreachable is the conversations that refuse every message. It has its own leaf lock, so unlike the rest of the
-// tracker it may be used without the relay queue mutex, and under the fleet lock.
+// tracker it may be used without the relay queue mutex, and under the cards' lock.
 func (t *SetupTracker) Unreachable() *Unreachable { return &t.unreachable }
 
 // FoldsRefusalNotice reports whether a refusal for good with code refuses every later message to the same

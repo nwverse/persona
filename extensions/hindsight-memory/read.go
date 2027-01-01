@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -16,7 +17,8 @@ import (
 )
 
 func (e *engine) configuredPartition(space string) partition {
-	return partition{OwnerID: e.cfg.OwnerID, SpaceID: space, DatasetID: e.cfg.DatasetID}
+	cfg := e.currentConfig()
+	return partition{OwnerID: cfg.OwnerID, SpaceID: space, DatasetID: cfg.DatasetID}
 }
 
 type providerMemory struct {
@@ -68,18 +70,6 @@ type candidate struct {
 	Mentioned  string      `json:"mentioned_at,omitempty"`
 }
 
-func (b *bank) readMemory(ctx context.Context, id string) (providerMemory, error) {
-	var m providerMemory
-	if !providerIDPattern.MatchString(id) {
-		return m, invalid("Invalid memory ID.")
-	}
-	err := b.client.request(ctx, http.MethodGet, b.path+"/memories/"+id, nil, &m)
-	if err == nil && m.ID != id {
-		err = errConflict
-	}
-	return m, err
-}
-
 func (b *bank) factDocument(a access, m providerMemory) (documentRecord, bool) {
 	d, ok := b.state.Documents[m.DocumentID]
 	// Scope, partition and visibility are the hard boundary; the topic check
@@ -98,18 +88,30 @@ func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMe
 		if len(parents) == 0 {
 			return c, false
 		}
+		var first documentRecord
+		documentOnly := b.client != nil && b.client.documentOnly
 		for i, id := range parents {
 			fact, ok := facts[id]
 			if !ok || fact.ID != id || !providerIDPattern.MatchString(id) {
 				return c, false
 			}
 			d, ok := b.factDocument(a, fact)
-			if !ok || !hasTags(m.Tags, d.tags()) {
+			if !ok || !hasTags(m.Tags, d.observationTags()) {
+				return c, false
+			}
+			if !d.SourceScoped && !hasTags(m.Tags, d.tags()) {
 				return c, false
 			}
 			if i == 0 {
+				first = d
 				c.Project = d.projectID()
 				c.Topic, c.Scope, c.Visibility = d.knowledgeTopic(), d.Scope, d.Visibility
+			}
+			if (documentOnly || first.DocumentOnly || d.DocumentOnly) && first.Source.documentID() != fact.DocumentID {
+				return c, false
+			}
+			if first.SourceScoped != d.SourceScoped || d.SourceScoped && (first.Source.ID != d.Source.ID || first.Epoch != d.Epoch) {
+				return c, false
 			}
 			if c.Topic != d.knowledgeTopic() {
 				c.Topic = ""
@@ -158,70 +160,66 @@ type recallRequest struct {
 	Query     string `json:"query"`
 	Limit     int    `json:"limit"`
 	MaxTokens int    `json:"max_tokens,omitempty"`
+	// held is this read's earlier provider answer. The provider is then not asked again.
+	held *recallResponse
 }
 
 type recallResult struct {
 	Candidates []candidate `json:"candidates"`
 	Degraded   string      `json:"degraded,omitempty"`
 	Truncated  bool        `json:"truncated,omitempty"`
+	response   recallResponse
 }
 
 type recallResponse struct {
+	extra   []labeledEntry
 	Results []providerMemory          `json:"results"`
 	Facts   map[string]providerMemory `json:"source_facts"`
 }
 
+// Keep the provider's order, including observations alongside their evidence.
 func (b *bank) recallCandidates(a access, res recallResponse) []candidate {
-	type match struct {
-		candidate
-		parents []string
-	}
-	var matches []match
-	rawFacts := make(map[string]candidate)
-	for _, m := range res.Results {
-		c, allowed := b.candidate(a, m, res.Facts)
-		if !allowed {
-			continue
-		}
-		if c.Kind == "entity_state" {
-			matches = append(matches, match{candidate: c, parents: m.parents()})
-		} else {
-			rawFacts[c.ID] = c
-			matches = append(matches, match{candidate: c})
-		}
-	}
-
 	candidates := []candidate{}
-	seen := make(map[string]bool)
-	add := func(c candidate) {
-		if !seen[c.ID] {
-			seen[c.ID] = true
+	for _, m := range res.Results {
+		if c, allowed := b.candidate(a, m, res.Facts); allowed {
 			candidates = append(candidates, c)
 		}
 	}
-	for _, m := range matches {
-		// Consolidation can omit details. When all parents were also recalled,
-		// keep their full text at the earliest position of each linked result.
-		if len(m.parents) > 0 && !slices.ContainsFunc(m.parents, func(id string) bool {
-			_, found := rawFacts[id]
-			return !found
-		}) {
-			for _, id := range m.parents {
-				add(rawFacts[id])
-			}
-			continue
-		}
-		add(m.candidate)
-	}
 	return candidates
 }
+
+// A project or topic filter may admit records via document tags. New
+// observations have neither document nor topic tags. Include only exact
+// observation tag sets of eligible documents, then verify every parent.
+func (s bankState) observationFilter(a access, tags []string) any {
+	leaf := map[string]any{"tags": tags, "match": "any_strict"}
+	choices := []any{leaf}
+	seen := map[string]bool{}
+	for _, d := range s.Documents {
+		if d.DocumentOnly || !d.SourceScoped || !a.allowsDocument(d) || d.Project != "" && slices.Contains(tags, projectTag(d.Project)) {
+			continue
+		}
+		scopeTags := d.observationTags()
+		key := strings.Join(scopeTags, "\x00")
+		if !seen[key] {
+			choices = append(choices, map[string]any{"tags": scopeTags, "match": "exact"})
+			seen[key] = true
+		}
+	}
+	if len(choices) == 1 {
+		return leaf
+	}
+	return map[string]any{"or": choices}
+}
+
+func recallQuery(q string) string { return strings.ToValidUTF8(q[max(0, len(q)-8192):], "") }
 
 func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, error) {
 	result := recallResult{Candidates: []candidate{}}
 	if err := p.access.validate(); err != nil {
 		return result, err
 	}
-	if strings.TrimSpace(p.Query) == "" || len(p.Query) > 8192 || p.Limit < 1 || p.Limit > 500 || p.MaxTokens < 0 || p.MaxTokens > 8192 {
+	if strings.TrimSpace(p.Query) == "" || p.Limit < 1 || p.Limit > 500 || p.MaxTokens < 0 || p.MaxTokens > 8192 {
 		return result, invalid("Recall requires a bounded query, result limit, and token budget.")
 	}
 	ctx, cancel := e.deadline(ctx)
@@ -230,7 +228,7 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 	if err != nil {
 		return result, err
 	}
-	b.state, err = b.loadState()
+	b.state, err = b.readState(e.recalls)
 	if err != nil {
 		return result, err
 	}
@@ -258,7 +256,22 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 		p.MaxTokens = 4096
 	}
 	groups := []any{map[string]any{"tags": []string{managedTag}, "match": "all_strict"}}
-	if !p.allTopics {
+	var excluded []string
+	for id, d := range b.state.Documents {
+		if d.Superseded {
+			excluded = append(excluded, documentTag(id))
+			// Private and shared summaries can have the same source.
+			// Only a retired chat generation has an exclusive source tag.
+			if d.SourceScoped && d.Epoch != "" {
+				excluded = append(excluded, sourceTag(d.Source.ID, d.Epoch))
+			}
+		}
+	}
+	if len(excluded) > 0 {
+		slices.Sort(excluded)
+		groups = append(groups, map[string]any{"not": map[string]any{"tags": slices.Compact(excluded), "match": "any_strict"}})
+	}
+	if !p.allTopics && !p.allSharedProjects {
 		groups = append(groups, map[string]any{"tags": scopeTags, "match": "any_strict"})
 	}
 	groups = append(groups, map[string]any{"tags": visibilityTags, "match": "any_strict"})
@@ -276,7 +289,7 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 		if len(tags) == 0 {
 			return result, nil
 		}
-		groups = append(groups, map[string]any{"tags": tags, "match": "any_strict"})
+		groups = append(groups, b.state.observationFilter(p.access, tags))
 	}
 	if p.topic != "" {
 		tags := []string{topicTag(p.topic)}
@@ -285,23 +298,34 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 				tags = append(tags, documentTag(id))
 			}
 		}
-		groups = append(groups, map[string]any{"tags": tags, "match": "any_strict"})
+		groups = append(groups, b.state.observationFilter(p.access, tags))
+	}
+	cfg := e.currentConfig()
+	prune := true
+	if cfg.RecallRerankPrune != nil {
+		prune = *cfg.RecallRerankPrune
 	}
 	var res recallResponse
 	query := map[string]any{
 		"query": p.Query, "budget": "mid", "max_tokens": p.MaxTokens,
-		"types": []string{"world", "experience", "observation"},
-		// The adapter folds only authorized parents and keeps their full text.
-		"prefer_observations": false,
+		"rerank": map[string]bool{"prune": prune},
+		"types":  []string{"world", "experience", "observation"},
+		// Prefer a synthesis to the facts it covers. Every parent is still verified.
+		"prefer_observations": true,
 		// Hindsight rejects a flat tags filter alongside compound groups.
 		"tag_groups": groups,
 		"include":    map[string]any{"source_facts": map[string]int{"max_tokens": p.MaxTokens}},
 	}
-	if err := b.client.request(ctx, http.MethodPost, b.path+"/memories/recall", query, &res); err != nil || res.Results == nil {
+	if floor := cfg.RecallMinScore; floor != nil && *floor > 0 {
+		query["min_scores"] = map[string]float64{"reranker": *floor}
+	}
+	if p.held != nil {
+		res = *p.held
+	} else if err := b.client.request(ctx, http.MethodPost, b.path+"/memories/recall", query, &res); err != nil || res.Results == nil {
 		result.Degraded = "provider_unavailable"
 		return result, nil
 	}
-	current, err := b.loadState()
+	current, err := b.readState(e.recalls)
 	if err != nil {
 		return result, err
 	}
@@ -313,6 +337,7 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 	// the newest ledger so only its committed document records authorize the
 	// provider response. Purge tombstones remain a hard fence.
 	b.state = current
+	result.response = res
 	result.Candidates = b.recallCandidates(p.access, res)
 	if len(result.Candidates) > p.Limit {
 		result.Truncated = true
@@ -321,195 +346,15 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 	return result, nil
 }
 
-type inspectRequest struct {
-	access
-	Kind           string `json:"kind"`
-	ID             string `json:"id"`
-	IncludeHistory bool   `json:"include_history,omitempty"`
-}
-
-type inspectResult struct {
-	Memory   *candidate        `json:"memory,omitempty"`
-	Document *providerDocument `json:"document,omitempty"`
-	Source   *sourceRef        `json:"source,omitempty"`
-	Model    *providerModel    `json:"mental_model,omitempty"`
-	Revision uint64            `json:"revision,omitempty"`
-	History  json.RawMessage   `json:"history,omitempty"`
-}
-
-func (e *engine) inspect(ctx context.Context, p inspectRequest) (inspectResult, error) {
-	var out inspectResult
-	if err := p.access.validate(); err != nil {
-		return out, err
-	}
-	if !providerIDPattern.MatchString(p.ID) {
-		return out, invalid("Invalid inspect ID.")
-	}
-	ctx, cancel := e.deadline(ctx)
-	defer cancel()
-	b, err := e.openBank(ctx, p.partition, false)
-	if err != nil {
-		return out, err
-	}
-	defer b.close()
-	if err := b.reconcileRetain(ctx, false); err != nil {
-		return out, err
-	}
-	if err := b.readable(); err != nil {
-		return out, err
-	}
-	if !b.state.Created {
-		return out, errDenied
-	}
-	var historyPath string
-	switch p.Kind {
-	case "document":
-		d, ok := b.state.Documents[p.ID]
-		if !ok || d.Purged || !p.access.permits(d.Scope, d.Visibility) {
-			return out, errDenied
-		}
-		if d.Uncommitted {
-			// A failed write can leave partial data. Denying it would tell
-			// the host that there is nothing to purge.
-			return out, errConflict
-		}
-		doc, err := b.readDocument(ctx, d)
-		if err != nil {
-			return out, err
-		}
-		out.Document, out.Source, out.Revision = &doc, &d.Source, d.Source.Revision
-		historyPath = "/documents/" + p.ID + "/history"
-	case "memory":
-		m, err := b.readMemory(ctx, p.ID)
-		if err != nil {
-			return out, err
-		}
-		facts := map[string]providerMemory{}
-		for _, id := range m.parents() {
-			fact, err := b.readMemory(ctx, id)
-			if err != nil {
-				return out, err
-			}
-			facts[id] = fact
-		}
-		c, ok := b.candidate(p.access, m, facts)
-		if !ok {
-			return out, errDenied
-		}
-		out.Memory = &c
-	case "mental_model":
-		m, ok := b.state.Models[p.ID]
-		if !ok || !p.access.permits(m.Scope, m.Visibility) {
-			return out, errDenied
-		}
-		if m.Generation != b.state.Generation {
-			return out, errBusy
-		}
-		model, err := b.readModel(ctx, m)
-		if err != nil {
-			return out, err
-		}
-		if model.Stale {
-			return out, errBusy
-		}
-		out.Model, out.Revision = &model, m.Revision
-		historyPath = "/mental-models/" + p.ID + "/history"
-	default:
-		return out, invalid("Unknown inspect kind.")
-	}
-	if p.IncludeHistory && historyPath != "" {
-		if err := b.client.request(ctx, http.MethodGet, b.path+historyPath, nil, &out.History); err != nil {
-			return inspectResult{}, err
-		}
-	}
-	return out, nil
-}
-
-type mutateRequest struct {
-	access
-	OperationID string `json:"operation_id"`
-	ID          string `json:"id"`
-	Expected    string `json:"expected_revision"`
-	Action      string `json:"action"`
-	Text        string `json:"text,omitempty"`
-	Reason      string `json:"reason,omitempty"`
-}
-
-func (e *engine) mutate(ctx context.Context, p mutateRequest) (receipt, error) {
-	if err := p.access.validate(); err != nil {
-		return receipt{}, err
-	}
-	if !providerIDPattern.MatchString(p.ID) || p.Expected == "" || !validCoordinate(p.OperationID) || (p.Action != "edit" && p.Action != "invalidate") || (p.Action == "edit" && (strings.TrimSpace(p.Text) == "" || len(p.Text) > 4096)) || len(p.Reason) > 512 {
-		return receipt{}, invalid("Mutate requires a fact, expected revision, operation ID, and edit or invalidate action.")
-	}
-	ctx, cancel := e.deadline(ctx)
-	defer cancel()
-	b, err := e.openBank(ctx, p.partition, true)
-	if err != nil {
-		return receipt{}, err
-	}
-	defer b.close()
-	key := p.OperationID
-	p.OperationID = ""
-	fingerprint := digest(p)
-	if saved, ok := b.state.Receipts[key]; ok {
-		if !p.access.permits(saved.Scope, saved.Visibility) || saved.Fingerprint != fingerprint {
-			return receipt{}, errConflict
-		}
-		return saved.Result, nil
-	}
-	if b.state.Rebuild || !b.state.Created {
-		return receipt{}, errBusy
-	}
-	if in := b.state.Intent; in != nil && (in.ID != key || in.Fingerprint != fingerprint) {
-		return receipt{}, errBusy
-	}
-	m, err := b.readMemory(ctx, p.ID)
-	if err != nil {
-		return receipt{}, err
-	}
-	// On retry, an already invalidated fact still needs its ownership checked.
-	check := m
-	check.State = "valid"
-	d, ok := b.factDocument(p.access, check)
-	if !ok {
-		return receipt{}, errDenied
-	}
-	alreadyApplied := (p.Action == "edit" && m.Text == p.Text && m.State != "invalidated") || (p.Action == "invalidate" && m.State == "invalidated")
-	if b.state.Intent == nil {
-		if m.State == "invalidated" || b.memoryRevision(m, []sourceRef{d.Source}) != p.Expected {
-			return receipt{}, errConflict
-		}
-		if err := b.begin(&intent{Kind: "mutate", ID: key, Fingerprint: fingerprint, Scope: d.Scope, Visibility: d.Visibility, DocumentID: m.DocumentID}); err != nil {
-			return receipt{}, err
-		}
-	} else if !alreadyApplied && b.memoryRevision(m, []sourceRef{d.Source}) != p.Expected {
-		return b.pending("mutation_conflict"), nil
-	}
-	if !alreadyApplied {
-		patch := map[string]string{"text": p.Text}
-		if p.Action == "invalidate" {
-			patch = map[string]string{"state": "invalidated", "reason": p.Reason}
-		}
-		if err := b.client.request(ctx, http.MethodPatch, b.path+"/memories/"+p.ID, patch, nil); err != nil {
-			return b.pending("mutation"), nil
-		}
-		m, err = b.readMemory(ctx, p.ID)
-		if err != nil || (p.Action == "edit" && (m.Text != p.Text || m.State == "invalidated")) || (p.Action == "invalidate" && m.State != "invalidated") {
-			return b.pending("mutation_readback"), nil
-		}
-	}
-	b.state.Generation++
-	return b.finish(receipt{DocumentID: d.Source.documentID(), Revision: d.Source.Revision, Verified: []string{"mutation_readback"}})
-}
-
 // entriesInteractiveTimeout bounds one interactive memory.entries read on the
-// adapter side. The host applies its own (often shorter) scene deadline, so
-// this only caps the adapter; 1.5s is the task's relaxed interactive bound for
-// a cold multilingual embedding. Measured Hindsight embedding itself is fast
+// adapter side. The host applies its own scene deadline (2s for automatic
+// recall), so this ceiling stays above it and never cuts a read short. Measured Hindsight embedding itself is fast
 // (~70ms); a CPU cross-encoder rerank can dominate and is governed by the
 // service/bank configuration, not this deadline.
-const entriesInteractiveTimeout = 1500 * time.Millisecond
+const entriesInteractiveTimeout = 2500 * time.Millisecond
+
+// An active worker search across shared projects has a 3s host deadline.
+const sharedProjectsTimeout = 3500 * time.Millisecond
 
 // entriesEnvelope is the published memory.entries params plus the host's
 // opt-in v2 contract fields. They ride the same RPC and stay private to the
@@ -545,25 +390,14 @@ func (a entriesAnswer) MarshalJSON() ([]byte, error) {
 	if a.labels == nil {
 		return json.Marshal(plain(a))
 	}
-	type labeled struct {
-		wire.MemoryEntry
-		entryLabels
-	}
-	entries := make([]labeled, len(a.Entries))
+	entries := make([]labeledEntry, len(a.Entries))
 	for i, e := range a.Entries {
-		entries[i] = labeled{e, a.labels[i]}
+		entries[i] = labeledEntry{e, a.labels[i]}
 	}
 	return json.Marshal(struct {
 		plain
-		Entries []labeled `json:"entries"`
+		Entries []labeledEntry `json:"entries"`
 	}{plain(a), entries})
-}
-
-// entries keeps the v1 entry point used by the live integration test and
-// direct callers; the RPC handler goes through answerEntries with the envelope.
-func (e *engine) entries(ctx context.Context, p wire.MemoryEntriesParams) (wire.MemoryEntriesResult, error) {
-	answer, err := e.answerEntries(ctx, entriesEnvelope{MemoryEntriesParams: p})
-	return answer.MemoryEntriesResult, err
 }
 
 // Legacy v1 requests have no task or actor grant. Explicit project coordinates
@@ -577,7 +411,8 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	if p.Contribution != contributionID || p.Limit < 1 || p.Limit > 500 || len(p.After) > 512 {
 		return out, invalid("Invalid memory.entries request.")
 	}
-	if !e.cfg.Enabled {
+	cfg := e.currentConfig()
+	if !cfg.Enabled {
 		return out, errNotReady
 	}
 	if env.ContractVersion != 0 && env.ContractVersion != 2 {
@@ -586,14 +421,18 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	v2 := env.ContractVersion == 2
 	// The private v2 engine grant carries the configured dataset. A mismatch is
 	// an out-of-scope read and must never downgrade to the broader path.
-	if v2 && env.DatasetID != e.cfg.DatasetID {
+	if v2 && env.DatasetID != cfg.DatasetID {
 		return out, errDenied
 	}
 	// An empty page still belongs to the negotiated dataset. The host treats
 	// a missing acknowledgement as a legacy response.
 	if v2 {
-		out.ContractVersion, out.DatasetID = 2, e.cfg.DatasetID
+		out.ContractVersion, out.DatasetID = 2, cfg.DatasetID
 	}
+	if p.AllSharedProjects && !validSharedRequest(env) {
+		return out, errDenied
+	}
+	out.AllSharedProjects = p.AllSharedProjects
 	if p.Domain != "" && p.Domain != "work" && p.Domain != "general" {
 		return out, nil
 	}
@@ -607,11 +446,11 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		return out, err
 	}
 	spaceID := a.SpaceID
-	query := strings.TrimSpace(p.Query)
+	env.Query = recallQuery(p.Query)
 	// A semantic entries page always needs a query. The host's unfiltered pool
 	// refresh sends no query and stays empty; it must not become a broad
 	// semantic page.
-	if query == "" {
+	if strings.TrimSpace(env.Query) == "" {
 		return out, nil
 	}
 	// The adapter projects facts only; an explicit non-fact layer cannot be
@@ -622,9 +461,26 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	if len(a.Scopes) == 0 {
 		return out, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, entriesInteractiveTimeout)
+	timeout := entriesInteractiveTimeout
+	if p.AllSharedProjects {
+		timeout = sharedProjectsTimeout
+	}
+	ctx, cancel := context.WithTimeout(cmp.Or(ctx, context.Background()), timeout)
 	defer cancel()
-	res, err := e.recall(ctx, recallRequest{access: a, Query: p.Query, Limit: 500})
+	var extra <-chan []labeledEntry
+	var revocation uint64
+	deadline, _ := ctx.Deadline()
+	extraCtx, stop := context.WithTimeout(ctx, min(2400*time.Millisecond, time.Until(deadline)-100*time.Millisecond))
+	defer stop()
+	if spaceID == "main" && cfg.conversations != nil {
+		revocation = cfg.conversations.revocation.Load()
+		extra = cfg.conversations.lookup(extraCtx, env)
+	}
+	// The cursor is fingerprint:offset[:token]. Without a held answer, recall
+	// again. The fingerprint still rejects a different result.
+	version, position, _ := strings.Cut(p.After, ":")
+	offset, token, _ := strings.Cut(position, ":")
+	res, err := e.recall(ctx, recallRequest{access: a, Query: env.Query, Limit: 500, held: e.recalls.get(token)})
 	if err != nil {
 		return out, err
 	}
@@ -633,7 +489,20 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	}
 	entries := []wire.MemoryEntry{}
 	var labels []entryLabels
-	for i, c := range res.Candidates {
+	if extra != nil {
+		select {
+		case res.response.extra = <-extra:
+		case <-extraCtx.Done():
+			if len(extra) > 0 { // Only this reader can drain a buffered result.
+				res.response.extra = <-extra
+			}
+		}
+	}
+	for _, row := range res.response.extra {
+		entries = append(entries, row.MemoryEntry)
+		labels = append(labels, row.entryLabels)
+	}
+	for _, c := range res.Candidates {
 		// A legacy host can only recheck a single source and cannot
 		// distinguish a synthesis from a fact.
 		observation := c.Kind == "entity_state"
@@ -645,7 +514,10 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		if origin == "main" {
 			origin = ""
 		}
-		entry := wire.MemoryEntry{Topic: c.Topic, ID: "hs-" + digest([]any{a.partition, c.ID}), Text: c.Text, Status: "active", OriginSpace: origin, Categories: c.Categories, Layer: "fact", Domain: "work", Rank: 1000 - i, SourceRef: c.Sources[0].ID}
+		entry := wire.MemoryEntry{Topic: c.Topic, ID: "hs-" + digest([]any{a.partition, c.ID}), Text: c.Text, Status: "active", OriginSpace: origin, Categories: c.Categories, Layer: "fact", Domain: "work", SourceRef: c.Sources[0].ID}
+		if _, err := time.Parse(time.RFC3339Nano, c.Mentioned); err == nil {
+			entry.UpdatedAt = c.Mentioned
+		}
 		if observation {
 			entry.Observation = true
 			for _, source := range c.Sources {
@@ -666,24 +538,40 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 			labels = append(labels, entryLabels{spaceID, c.Project, canonicalVisibility(c.Visibility)})
 		}
 	}
+	for i := range entries {
+		entries[i].Rank = 1000 - i
+	}
 	start := 0
-	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels})
+	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels, env.CallerScene, cfg.ConversationEnabled, cfg.ConversationBank, cfg.Projects, cfg.Excluded, cfg.ConversationIDs, cfg.Forget, cfg.RecallMinScore, revocation})
+	if p.AllSharedProjects {
+		fingerprint = digest([]any{fingerprint, "all_shared_projects"})
+	}
 	if p.After != "" {
-		version, offset, ok := strings.Cut(p.After, ":")
 		n, err := strconv.Atoi(offset)
-		if !ok || err != nil || version != fingerprint || n < 1 || n >= len(entries) {
+		if err != nil || version != fingerprint || n < 1 || n >= len(entries) ||
+			(cfg.conversations != nil && spaceID == "main" && revocation != cfg.conversations.revocation.Load()) {
 			return out, invalid("Memory cursor is invalid or stale.")
 		}
 		start = n
 	}
-	// Bound even a page of large UTF-8 entries below the v1 one-megabyte limit.
-	end := min(start+p.Limit, len(entries), start+40)
+	end, err := entriesPageEnd(entries, labels, start, p.Limit)
+	if err != nil {
+		return out, err
+	}
 	out.Entries = entries[start:end]
 	if v2 {
 		out.labels = labels[start:end]
 	}
 	if end < len(entries) {
+		if e.recalls.get(token) == nil {
+			token = e.recalls.hold(res.response)
+		}
 		out.HasMore, out.After = true, fingerprint+":"+strconv.Itoa(end)
+		if token != "" {
+			out.After += ":" + token
+		}
+	} else {
+		e.recalls.drop(token)
 	}
 	return out, nil
 }
@@ -701,6 +589,12 @@ func validEntryLayer(layer string) bool {
 		return true
 	}
 	return false
+}
+
+func validSharedRequest(env entriesEnvelope) bool {
+	return env.ContractVersion == 2 && (env.Space == "" || env.Space == "main") &&
+		(env.SpaceID == "" || env.SpaceID == "main") && env.Scope == "worker" && env.Visibility == "shared" &&
+		!env.IncludeAssistantOnly && env.Project == "" && len(env.Projects) == 0 && env.Topic == ""
 }
 
 // entriesAccess derives the grant once for both v2 read methods.
@@ -735,6 +629,12 @@ func (e *engine) entriesAccess(env entriesEnvelope) (access, error) {
 	}
 	mainSpaceGranted := spaceID == "main"
 	a := access{partition: e.configuredPartition(spaceID), Visibility: []string{"shared"}, topic: env.Topic}
+	if p.AllSharedProjects {
+		if !validSharedRequest(env) {
+			return access{}, errDenied
+		}
+		a.allSharedProjects = true
+	}
 	a.separate = env.Project != "" || env.Visibility != ""
 	if a.separate && !v2 {
 		return access{}, errDenied
@@ -768,7 +668,7 @@ func (e *engine) entriesAccess(env entriesEnvelope) (access, error) {
 	}
 	if a.separate {
 		a.projects = p.Projects
-		a.globalOnly = !owner && len(a.projects) == 0
+		a.globalOnly = !owner && !a.allSharedProjects && len(a.projects) == 0
 		a.allTopics = owner && len(a.projects) == 0
 	} else if env.Scope != "" {
 		a.allTopics = len(p.Projects) == 0 && env.Topic == ""
@@ -799,12 +699,13 @@ func (e *engine) entriesAccess(env entriesEnvelope) (access, error) {
 }
 
 func (e *engine) recallRPC(ctx context.Context, raw json.RawMessage) (any, error) {
+	cfg := e.currentConfig()
 	var header struct {
 		Visibility json.RawMessage `json:"visibility"`
 		OwnerID    string          `json:"owner_id"`
 		MaxTokens  int             `json:"max_tokens"`
 	}
-	if json.Unmarshal(raw, &header) != nil || header.OwnerID != e.cfg.OwnerID {
+	if json.Unmarshal(raw, &header) != nil || header.OwnerID != cfg.OwnerID {
 		return nil, errDenied
 	}
 	if len(header.Visibility) > 0 && header.Visibility[0] == '[' {
@@ -815,8 +716,17 @@ func (e *engine) recallRPC(ctx context.Context, raw json.RawMessage) (any, error
 			Project string `json:"project"`
 			Topic   string `json:"topic"`
 		}
-		if json.Unmarshal(raw, &legacy) != nil || legacy.Space != "" && legacy.Space != legacy.SpaceID {
+		if json.Unmarshal(raw, &legacy) != nil {
 			return nil, errDenied
+		}
+		if legacy.Space != "" {
+			if legacy.SpaceID != "" && legacy.SpaceID != legacy.Space {
+				return nil, errDenied
+			}
+			legacy.SpaceID = legacy.Space
+		}
+		if legacy.SpaceID == "" {
+			legacy.SpaceID = "main"
 		}
 		if legacy.Project != "" {
 			if !validCoordinate(legacy.Project) {
@@ -824,19 +734,30 @@ func (e *engine) recallRPC(ctx context.Context, raw json.RawMessage) (any, error
 			}
 			legacy.projects = []string{legacy.Project}
 		}
+		if legacy.Topic != "" && !validCoordinate(legacy.Topic) {
+			return nil, errDenied
+		}
+		if strings.HasPrefix(legacy.SpaceID, "guest-") {
+			for _, v := range legacy.Visibility {
+				if canonicalVisibility(v) != "shared" {
+					return nil, errDenied
+				}
+			}
+		}
 		legacy.topic = legacy.Topic
 		legacy.separate = legacy.Project != "" || legacy.Topic != ""
+		legacy.Query = recallQuery(legacy.Query)
 		return e.recall(ctx, legacy.recallRequest)
 	}
 	var env entriesEnvelope
-	if json.Unmarshal(raw, &env) != nil || env.DatasetID != e.cfg.DatasetID || env.Visibility == "" {
+	if json.Unmarshal(raw, &env) != nil || env.AllSharedProjects || env.DatasetID != cfg.DatasetID || env.Visibility == "" {
 		return nil, errDenied
 	}
 	a, err := e.entriesAccess(env)
 	if err != nil {
 		return nil, err
 	}
-	result, err := e.recall(ctx, recallRequest{access: a, Query: env.Query, Limit: env.Limit, MaxTokens: header.MaxTokens})
+	result, err := e.recall(ctx, recallRequest{access: a, Query: recallQuery(env.Query), Limit: env.Limit, MaxTokens: header.MaxTokens})
 	for i := range result.Candidates {
 		c := &result.Candidates[i]
 		c.Visibility = canonicalVisibility(c.Visibility)

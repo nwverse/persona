@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,7 +20,7 @@ import (
 // the page stays empty, as for one that has not written its first line yet (TestItemsOfStartingSession).
 func TestItemsOfALiveClaudeWhoseTranscriptIsNeverFound(t *testing.T) {
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{} // the transcript that turns up is read in full
+	n.transcriptMetaCache.ClearMetaAndScans() // the transcript that turns up is read in full
 	const (
 		working = "11111111-2222-3333-4444-555555550001"
 		done    = "11111111-2222-3333-4444-555555550002"
@@ -27,11 +28,11 @@ func TestItemsOfALiveClaudeWhoseTranscriptIsNeverFound(t *testing.T) {
 		blocked = "11111111-2222-3333-4444-555555550004"
 		codex   = "11111111-2222-3333-4444-555555550005"
 	)
-	n.agents[working] = host.Agent{Agent: "claude", PaneID: "w1:p1", AgentStatus: proto.StatusWorking}
-	n.agents[done] = host.Agent{Agent: "claude", PaneID: "w1:p2", AgentStatus: proto.StatusDone}
-	n.agents[idle] = host.Agent{Agent: "claude", PaneID: "w1:p3", AgentStatus: proto.StatusIdle}
-	n.agents[blocked] = host.Agent{Agent: "claude", PaneID: "w1:p4", AgentStatus: proto.StatusBlocked}
-	n.agents[codex] = host.Agent{Agent: "codex", PaneID: "w1:p5", AgentStatus: proto.StatusWorking}
+	seedLiveAgent(n, working, host.Agent{Agent: "claude", PaneID: "w1:p1", AgentStatus: proto.StatusWorking})
+	seedLiveAgent(n, done, host.Agent{Agent: "claude", PaneID: "w1:p2", AgentStatus: proto.StatusDone})
+	seedLiveAgent(n, idle, host.Agent{Agent: "claude", PaneID: "w1:p3", AgentStatus: proto.StatusIdle})
+	seedLiveAgent(n, blocked, host.Agent{Agent: "claude", PaneID: "w1:p4", AgentStatus: proto.StatusBlocked})
+	seedLiveAgent(n, codex, host.Agent{Agent: "codex", PaneID: "w1:p5", AgentStatus: proto.StatusWorking})
 
 	items := func(id string, params string) (string, error) {
 		res, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+id+`",`+params+`}`))
@@ -46,7 +47,7 @@ func TestItemsOfALiveClaudeWhoseTranscriptIsNeverFound(t *testing.T) {
 	}
 	noTranscript := func(what, id, params string) {
 		t.Helper()
-		if _, err := items(id, params); rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
+		if _, err := items(id, params); runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
 			t.Fatalf("%s: want not_found / no_transcript, got %v", what, err)
 		}
 	}
@@ -71,9 +72,9 @@ func TestItemsOfALiveClaudeWhoseTranscriptIsNeverFound(t *testing.T) {
 	emptyPage("a Codex pane", codex)
 
 	// It rests now: the next time it works, the grace starts again.
-	n.agents[working] = host.Agent{Agent: "claude", PaneID: "w1:p1", AgentStatus: proto.StatusIdle}
+	seedLiveAgent(n, working, host.Agent{Agent: "claude", PaneID: "w1:p1", AgentStatus: proto.StatusIdle})
 	emptyPage("a Claude that rests now", working)
-	n.agents[working] = host.Agent{Agent: "claude", PaneID: "w1:p1", AgentStatus: proto.StatusWorking}
+	seedLiveAgent(n, working, host.Agent{Agent: "claude", PaneID: "w1:p1", AgentStatus: proto.StatusWorking})
 	emptyPage("a Claude that works again", working)
 
 	// Its transcript turns up: read as any other.
@@ -92,7 +93,7 @@ func TestItemsOfALiveClaudeWhoseTranscriptIsNeverFound(t *testing.T) {
 	}
 
 	// Its agent goes: the next list pass forgets it.
-	delete(n.agents, done)
+	deleteLiveAgent(n, done)
 	n.sessionListIn(context.Background(), false, nil)
 	n.missingTranscripts.mu.Lock()
 	_, kept := n.missingTranscripts.m[done]
@@ -106,7 +107,7 @@ func TestItemsOfALiveClaudeWhoseTranscriptIsNeverFound(t *testing.T) {
 func TestSessionListNotesALiveClaudeWorkingWithNoTranscript(t *testing.T) {
 	n, _ := testNode(t)
 	const id = "11111111-2222-3333-4444-555555550011"
-	n.agents[id] = host.Agent{Agent: "claude", PaneID: "w1:p1", AgentStatus: proto.StatusWorking}
+	seedLiveAgent(n, id, host.Agent{Agent: "claude", PaneID: "w1:p1", AgentStatus: proto.StatusWorking})
 	n.sessionListIn(context.Background(), false, nil)
 	n.missingTranscripts.mu.Lock()
 	since, ok := n.missingTranscripts.m[id]

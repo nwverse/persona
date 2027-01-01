@@ -133,11 +133,11 @@ class AssistantTest {
         val leadB = Session(machineId = "demo", sessionId = "lead-b", title = "1110 | 探索 | 支付", origin = "user")
         val snapshot = AssistantSnapshot(main.key, listOf(main, mine, leadB, leadA),
             leaders = listOf("lead-a", "gone", "lead-b"), directionNames = mapOf("lead-a" to "Growth"),
-            directionTree = DirectionTree(listOf(Direction("lead-a", counts = DirectionCounts(working = 1, needsYou = 2, stuck = 4), running = true))))
+            directionTree = DirectionTree(listOf(Direction("lead-a", counts = DirectionCounts(working = 1, needsYou = 2, stuck = 4, canWait = 3), running = true))))
         val result = conversationGroups(snapshot, "", words)
         assertEquals(listOf(leadA, leadB), result.directions)
         assertEquals("Growth", result.names["lead-a"])
-        assertEquals(LeaderCounts(running = true, needsYou = 2), result.counts["lead-a"])
+        assertEquals(LeaderCounts(running = true, needsYou = 2, canWait = 3), result.counts["lead-a"])
         assertEquals(listOf(mine), result.others)
         // a search finds a direction by its name
         assertEquals(listOf(leadA), conversationGroups(snapshot, "growth", words).directions)
@@ -226,6 +226,14 @@ class AssistantTest {
     @Test fun leaderCountsSayWhatWaitsOnYou() {
         assertEquals("待处理 2", leaderCountsLabel(LeaderCounts(running = true, needsYou = 2), resources))
         assertEquals("待处理 1", leaderCountsLabel(LeaderCounts(needsYou = 1), resources))
+        assertEquals("待处理 2 · 已暂缓 3", leaderCountsLabel(LeaderCounts(running = true, needsYou = 2, canWait = 3), resources))
+        assertEquals("已暂缓 2", leaderCountsLabel(LeaderCounts(canWait = 2), resources))
+        val mixed = leaderCountsParts(LeaderCounts(running = true, needsYou = 2, canWait = 3), resources)
+        assertEquals("待处理 2", mixed.urgent)
+        assertEquals("已暂缓 3", mixed.deferred)
+        val deferredOnly = leaderCountsParts(LeaderCounts(canWait = 2), resources)
+        assertNull(deferredOnly.urgent)
+        assertEquals("已暂缓 2", deferredOnly.deferred)
         assertNull("only running: the spinner says it, no words", leaderCountsLabel(LeaderCounts(running = true), resources))
         assertNull("nothing open: no line", leaderCountsLabel(LeaderCounts(), resources))
         assertNull(leaderCountsLabel(null, resources))
@@ -244,6 +252,15 @@ class AssistantTest {
         assertEquals(listOf("排列对话", "复制会话 ID"),
             conversationActions(resources, false, true, {}, null, onArrange = {}).map { it.label })
         assertTrue(conversationActions(resources, false, true, {}, {}).last().destructive)
+        // #43664: a direction's row offers tags and groups like any other.
+        for (leader in listOf(false, true)) {
+            val grouped = conversationActions(resources, leader, false, {}, null,
+                onEditTags = {}, onNewGroup = {}, onMoveToGroup = {}, onRemoveFromGroup = {})
+            assertEquals("leader $leader",
+                listOf(R.string.assistant_group_new, R.string.assistant_group_move_to, R.string.assistant_group_remove_from,
+                    R.string.assistant_edit_tags_menu, R.string.assistant_copy_session_id).map(resources::getString),
+                grouped.map { it.label })
+        }
         // Unified instant Pin/Unpin without direction-role transitions; End… last, apart and red.
         val all = conversationActions(
             resources, false, true, {}, {}, onArchive = {}, onRename = {}, onDiagnostics = {},
@@ -330,6 +347,7 @@ class AssistantTest {
             val snapshot = AssistantSnapshot(main.key, chats, conversationPinsSupported = true, conversationPinsOrthogonal = orthogonal)
             val groups = orthogonalConversationGroups(snapshot, "", words)
             assertEquals("Recent, orthogonal pins $orthogonal", listOf("mine", "future"), groups.recent.map { it.sessionId })
+            assertEquals("only a list with directions in it can group them (#43664)", orthogonal, groups.directionsGroupable)
             assertEquals("All chats, orthogonal pins $orthogonal", listOf("mine", "future"), groups.others.map { it.sessionId })
             assertEquals(main, groups.main)
             val found = orthogonalConversationGroups(snapshot, "quick look", words)

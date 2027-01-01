@@ -17,6 +17,33 @@ import (
 )
 
 type decisionLinkKey struct{}
+type decisionLinkSessionKey struct{}
+
+// BindSendDecisionLink pins an AGY decision target to its task link or records the bound member
+// session address for a non-AGY alias delivery.
+func BindSendDecisionLink(ctx context.Context, c proto.Session, linkSession string, linked bool, withAGY func(context.Context, proto.Session) context.Context) (context.Context, proto.Session) {
+	if IsAGYDecisionAddress(c.SessionID) {
+		target := PinDecisionSession(c, cmp.Or(linkSession, c.SessionID))
+		return withAGY(ctx, target), target
+	}
+	if linked && linkSession != "" && linkSession != c.SessionID {
+		ctx = WithDecisionLinkSession(ctx, linkSession)
+	}
+	return ctx, c
+}
+
+// WithDecisionLinkSession records the task-member session address bound to a non-AGY alias delivery.
+func WithDecisionLinkSession(ctx context.Context, session string) context.Context {
+	if session == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, decisionLinkSessionKey{}, session)
+}
+
+func decisionLinkSession(ctx context.Context) string {
+	s, _ := ctx.Value(decisionLinkSessionKey{}).(string)
+	return s
+}
 
 type decisionLink struct {
 	linkedAt          time.Time
@@ -198,26 +225,53 @@ func (p decisionProbe) dispatchStillCurrent(ctx context.Context, prior decisionA
 func SelectDecisionLink[T any](links []T, c proto.Session,
 	meta func(T) (machine, session string, linkedAt time.Time, active, dismissed bool),
 	names func(proto.Session, string) bool) (T, bool) {
-	var alias T
-	var aliasSession string
-	var aliasAt time.Time
-	var aliasActive bool
-	aliases := 0
+	var relExact, activeAlias, relAlias T
+	var hasRelExact bool
+	var activeAliasAt time.Time
+	var activeAliases, relAliases int
 	agy := IsAGYDecisionAddress(c.SessionID)
 	for _, a := range links {
 		machine, session, linkedAt, active, dismissed := meta(a)
 		if dismissed || machine != c.MachineID || !names(c, session) {
 			continue
 		}
-		if session == c.SessionID && (!agy || active) {
-			return a, true
+		if session == c.SessionID {
+			if active {
+				return a, true
+			}
+			if !hasRelExact {
+				relExact, hasRelExact = a, true
+			}
+			continue
 		}
-		if !agy || aliasSession == "" || active && (!aliasActive || linkedAt.After(aliasAt)) {
-			alias, aliasSession, aliasAt, aliasActive = a, session, linkedAt, active
+		if active {
+			if activeAliases == 0 || agy && linkedAt.After(activeAliasAt) {
+				activeAlias, activeAliasAt = a, linkedAt
+			}
+			activeAliases++
+		} else {
+			if relAliases == 0 {
+				relAlias = a
+			}
+			relAliases++
 		}
-		aliases++
 	}
-	return alias, aliases == 1 || agy && aliases > 0
+	if activeAliases == 1 || agy && activeAliases > 0 {
+		return activeAlias, true
+	}
+	if activeAliases > 1 {
+		return relExact, false
+	}
+	if hasRelExact && !agy {
+		return relExact, true
+	}
+	if relAliases == 1 {
+		return relAlias, true
+	}
+	if hasRelExact {
+		return relExact, true
+	}
+	return relAlias, false
 }
 
 // HasLinkGeneration reports whether any candidate matches the exact link generation at microsecond precision.
@@ -231,23 +285,75 @@ func HasLinkGeneration[T any](links []T, want time.Time, match func(T) (time.Tim
 	return false
 }
 
-// SendBook deduplicates concurrent decision-answer deliveries for the same ask round.
-type SendBook struct{ running sync.Map }
+type scheduledSend struct {
+	timeout time.Duration
+	run     func(context.Context)
+}
 
-func (b *SendBook) Begin(key string) bool { _, busy := b.running.LoadOrStore(key, true); return !busy }
-func (b *SendBook) End(key string)        { b.running.Delete(key) }
+// SendBook deduplicates concurrent decision-answer deliveries for the same ask round
+// and coordinates shared-target grants_execute execution wakes.
+type SendBook struct {
+	mu       sync.Mutex
+	running  map[string]bool
+	rerun    map[string]scheduledSend
+	execGate ExecuteWakeGate
+}
 
-func (b *SendBook) Schedule(key string, timeout time.Duration, run func(context.Context)) {
-	if !b.Begin(key) {
+func (b *SendBook) Begin(key string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.running[key] {
+		return false
+	}
+	if b.running == nil {
+		b.running = map[string]bool{}
+	}
+	b.running[key] = true
+	return true
+}
+
+func (b *SendBook) End(key string) {
+	b.mu.Lock()
+	if next, ok := b.rerun[key]; ok {
+		delete(b.rerun, key)
+		b.mu.Unlock()
+		b.launch(key, next)
 		return
 	}
+	delete(b.running, key)
+	b.mu.Unlock()
+}
+
+func (b *SendBook) Schedule(key string, timeout time.Duration, run func(context.Context)) {
+	job := scheduledSend{timeout: timeout, run: run}
+	b.mu.Lock()
+	if b.running[key] {
+		if b.rerun == nil {
+			b.rerun = map[string]scheduledSend{}
+		}
+		b.rerun[key] = job
+		b.mu.Unlock()
+		return
+	}
+	if b.running == nil {
+		b.running = map[string]bool{}
+	}
+	b.running[key] = true
+	b.mu.Unlock()
+	b.launch(key, job)
+}
+
+func (b *SendBook) launch(key string, job scheduledSend) {
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		ctx, cancel := context.WithTimeout(context.Background(), job.timeout)
 		defer cancel()
 		defer b.End(key)
-		run(ctx)
+		job.run(ctx)
 	}()
 }
+
+// ExecuteGate returns the process-local shared-target grants_execute wake gate.
+func (b *SendBook) ExecuteGate() *ExecuteWakeGate { return &b.execGate }
 
 // ReceiptKey formats the ask-round decision ledger key.
 func ReceiptKey(askedAt time.Time, layout string) string {
@@ -391,7 +497,7 @@ func HasActiveOrNewerEntityLink[T any](links []T, open bool, mid string, addrs [
 func NewPendingReceipt(row db.TodoDecisionRow, relayText, answer, successorRuntime, decisionBlock string,
 	askedAt time.Time, attestation *assistantwire.TodoOwnerAttestation) *DecisionAnswerReceipt {
 	return &DecisionAnswerReceipt{
-		Choice: row.Choice, RelayText: relayText, Answer: answer, ExecutionMode: row.ExecutionMode,
+		Choice: row.Choice, RelayText: relayText, Answer: answer, ExecutionMode: row.ExecutionMode, GrantsExecute: row.GrantsExecute,
 		SourceReason: row.Reason, SourceMessage: row.SourceMessage, SourceMachine: row.SourceMachine, SourceSession: row.SourceSession,
 		Delivery: "pending", UpdatedAt: row.CreatedAt, DecisionAskedAt: askedAt, Attestation: attestation,
 		SuccessorRuntime: successorRuntime, DecisionBlock: decisionBlock,
@@ -401,7 +507,7 @@ func NewPendingReceipt(row db.TodoDecisionRow, relayText, answer, successorRunti
 // NewObservedReceipt constructs the initial verifying receipt for an observed owner reply.
 func NewObservedReceipt(row *db.TodoDecisionRow, option, text string, askedAt time.Time) DecisionAnswerReceipt {
 	return DecisionAnswerReceipt{
-		Choice: row.Choice, Answer: option, RelayText: text, Observed: row, ExecutionMode: row.ExecutionMode,
+		Choice: row.Choice, Answer: option, RelayText: text, Observed: row, ExecutionMode: row.ExecutionMode, GrantsExecute: row.GrantsExecute,
 		Delivery: Verifying, UpdatedAt: row.CreatedAt, DecisionAskedAt: askedAt,
 	}
 }
@@ -568,6 +674,31 @@ func CheckReplayChoice(choice, recommend, recorded string, blocked bool, recorde
 		return recordedErr
 	}
 	return optionErr
+}
+
+// CheckReplayAnswer verifies the recorded choice, full custom reply text (preventing clipped-Choice collisions), and
+// any attached reply image digest. When a blocked round is resent via a choice-only Resend button (rawText == "" and
+// digest == ""), it allows re-sending the already-persisted answer verbatim.
+func CheckReplayAnswer(choice, rawText, recommend, recorded, recordedAnswer, recordedRelayText, digest, recordedDigest string, blocked bool, recordedErr, optionErr error) error {
+	if err := CheckReplayChoice(choice, recommend, recorded, blocked, recordedErr, optionErr); err != nil {
+		return err
+	}
+	if blocked && rawText == "" && digest == "" {
+		return nil
+	}
+	if digest != recordedDigest {
+		if blocked {
+			return recordedErr
+		}
+		return optionErr
+	}
+	if recordedAnswer == "" && rawText != "" && strings.TrimSpace(rawText) != strings.TrimSpace(recordedRelayText) {
+		if blocked {
+			return recordedErr
+		}
+		return optionErr
+	}
+	return nil
 }
 
 // NeedsReplay reports whether a stored receipt still needs settlement, pipeline resume, temporary link cleanup, or hub retell.

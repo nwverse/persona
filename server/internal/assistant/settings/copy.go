@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -41,12 +40,17 @@ var defaultPortableKeys = [...]assistantwire.SettingsCopyKey{
 
 // CopyPreference binds a saved boolean and its resolved value from the existing profile rules.
 type CopyPreference struct {
-	saved    **bool
-	resolved bool
+	saved, resolved bool
+	save            func(bool)
 }
 
 func BindCopyPreference(saved **bool, resolved bool) CopyPreference {
-	return CopyPreference{saved: saved, resolved: resolved}
+	return OwnedCopyPreference(*saved != nil, resolved, func(on bool) { *saved = &on })
+}
+
+// OwnedCopyPreference is a preference its own package keeps: whether it was ever saved, its value, and how to save it.
+func OwnedCopyPreference(saved, resolved bool, save func(bool)) CopyPreference {
+	return CopyPreference{saved: saved, resolved: resolved, save: save}
 }
 
 // CopyPreferences is a snapshot for reads or a mutable profile under its owner's existing write lock.
@@ -59,7 +63,7 @@ func (p CopyPreferences) snapshot(manager assistantwire.ManagerID, keys []assist
 	for _, key := range keys {
 		pref := p[key]
 		// Include presence so setting an explicit value equal to the default still changes the revision.
-		_, _ = fmt.Fprintf(digest, "%s:%t:%t\n", key, *pref.saved != nil, pref.resolved)
+		_, _ = fmt.Fprintf(digest, "%s:%t:%t\n", key, pref.saved, pref.resolved)
 		values = append(values, assistantwire.SettingsCopyValue{Key: key, Value: pref.resolved})
 	}
 	return values, assistantwire.SettingsCopyRevision(hex.EncodeToString(digest.Sum(nil)))
@@ -239,7 +243,8 @@ func CopyTargetHandler(h copyHost) func(context.Context, assistantwire.SettingsC
 			for i, value := range edit.Values {
 				if current[i].Value != value.Value {
 					pref := profile[value.Key]
-					*pref.saved, pref.resolved = new(value.Value), value.Value
+					pref.save(value.Value)
+					pref.saved, pref.resolved = true, value.Value
 					profile[value.Key] = pref
 				}
 			}
@@ -260,12 +265,18 @@ func CopyTargetHandler(h copyHost) func(context.Context, assistantwire.SettingsC
 	}
 }
 
+// BackgroundFold is the profile's own background fold (mainbackground.Settings).
+type BackgroundFold interface {
+	SavedFold() *bool
+	SaveFold(on *bool)
+}
+
 // ApplyCopyWithFold runs a settings-copy target update inside updateProfile, routing any change to
 // CopyMainBackgroundFolded through applyFold so an adopted public timeline updates atomically with the profile.
 func ApplyCopyWithFold[S any](
 	ctx context.Context,
 	updateProfile func(context.Context, func(*S, ProfileEdit) error) error,
-	foldField func(*S) **bool,
+	fold func(*S) BackgroundFold,
 	resolveFold func(context.Context, *bool) bool,
 	bind func(*S, bool) CopyPreferences,
 	applyFold func(context.Context, *S, ProfileEdit, *bool) (func(context.Context), error),
@@ -273,58 +284,23 @@ func ApplyCopyWithFold[S any](
 ) error {
 	var publish func(context.Context)
 	err := updateProfile(ctx, func(v *S, write ProfileEdit) error {
-		ptr := foldField(v)
-		before := *ptr
-		if err := fn(bind(v, resolveFold(ctx, before))); err != nil {
+		current := fold(v)
+		before := current.SavedFold()
+		prefs := bind(v, resolveFold(ctx, before))
+		// Only a preference that is saved leaves a value here. The layout may differ from the profile, so saving the
+		// profile's own value again still has to reach it.
+		current.SaveFold(nil)
+		err := fn(prefs)
+		target := current.SavedFold()
+		current.SaveFold(before)
+		if err != nil || target == nil {
 			return err
 		}
-		if *ptr != before {
-			target := *ptr
-			*ptr = before
-			var foldErr error
-			publish, foldErr = applyFold(ctx, v, write, target)
-			return foldErr
-		}
-		return nil
+		publish, err = applyFold(ctx, v, write, target)
+		return err
 	})
 	if err == nil && publish != nil {
 		publish(ctx)
 	}
 	return err
-}
-
-// Labs preferences share the same unset, off and on JSON states for both Settings v2 and Tasks Kernel.
-const (
-	LabsUnset uint8 = iota
-	LabsOff
-	LabsOn
-)
-
-func MarshalLabsPreference(state uint8) ([]byte, error) {
-	switch state {
-	case LabsUnset:
-		return []byte("null"), nil
-	case LabsOff:
-		return []byte("false"), nil
-	case LabsOn:
-		return []byte("true"), nil
-	default:
-		return nil, fmt.Errorf("invalid Labs preference %d", state)
-	}
-}
-
-func UnmarshalLabsPreference(data []byte, state *uint8) error {
-	var enabled *bool
-	if err := json.Unmarshal(data, &enabled); err != nil {
-		return err
-	}
-	switch {
-	case enabled == nil:
-		*state = LabsUnset
-	case *enabled:
-		*state = LabsOn
-	default:
-		*state = LabsOff
-	}
-	return nil
 }

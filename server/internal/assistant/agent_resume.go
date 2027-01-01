@@ -12,16 +12,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
-	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
-	"github.com/nwverse/persona/server/internal/codexwake"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // resumePrecheck checks stop cause, resume_why, reachability, and compactability without requiring an open to-do yet.
@@ -45,8 +43,8 @@ func (s *Service) resumePrecheck(ctx context.Context, self string, am Device, c 
 	if review.reviewer != "" {
 		s.todos.noteResumeCheck(self, review, am.ID, c, (c.Capabilities == nil && !c.Archived) || c.Archived && !cause.AllowsSupervisorResume() || !cause.SupervisorMayResume())
 	}
-	d, ok := s.device(ctx, am.ID)
-	return taskapp.CheckResumePrecheck(c, agentLabel(c), am.Name, cause, why, ok && d.Reachable, machineOffline(am.Name), codexAppSpace, stoppedAgent(c))
+	_, lookupErr := s.taskDevice(ctx, am.ID)
+	return taskapp.CheckResumePrecheck(c, agentLabel(c), am.Name, cause, why, lookupErr == nil, lookupErr, codexAppSpace, stoppedAgent(c))
 }
 
 type inboxAgentResumeKey struct{}
@@ -71,7 +69,7 @@ func (s *Service) resumeAllowed(ctx context.Context, self string, am Device, c p
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	t, ok := s.openTodoOfAgent(am.ID, c.SessionID)
+	t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID})
 	if !ok {
 		closedID := ""
 		if closed, has := s.closedTodoOfAgent(am.ID, c.SessionID); has && (closed.Origin == self || supervisorOf(closed) == self) {
@@ -95,7 +93,7 @@ func resumeTodoCandidates(t Todo) []taskapp.ResumeTodoCandidate {
 		if a.DismissedAt != nil {
 			continue
 		}
-		out = append(out, taskapp.NewResumeTodoCandidate(a.MachineID, a.SessionID, a.Title, a.Cwd, a.Agent, a.LinkedAt, a.active()))
+		out = append(out, taskapp.NewResumeTodoCandidate(a.MachineID, a.SessionID, a.Title, a.Cwd, a.Agent, a.LinkedAt, a.Active()))
 	}
 	return out
 }
@@ -120,7 +118,7 @@ func (s *Service) checkResumeTodo(ctx context.Context, self string, am Device, c
 		return Todo{}, taskapp.ResumeTodoCandidate{}, false, fmt.Errorf("todo_id %s: there is no such to-do", id)
 	}
 	otherID := ""
-	if other, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok {
+	if other, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok {
 		otherID = other.ID
 	}
 	picked, needsReopen, err := taskapp.CheckResumeTodoAgent(
@@ -245,7 +243,7 @@ func (s *Service) rollbackResumeTodo(ctx context.Context, todoID, mid, sid strin
 		s.todos.mu.RLock()
 		t := s.todos.todos[todoID]
 		matched := t != nil && agentdelivery.HasLinkGeneration(t.Agents, linkedAt[0], func(a TodoAgent) (time.Time, bool) {
-			return a.LinkedAt, a.MachineID == mid && a.SessionID == sid && a.active()
+			return a.LinkedAt, a.MachineID == mid && a.SessionID == sid && a.Active()
 		})
 		s.todos.mu.RUnlock()
 		if !matched {
@@ -305,11 +303,11 @@ func resumeFailed(c proto.Session, am Device, err error) error {
 func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c proto.Session, params map[string]any, why, told, handed string,
 	task *handedTask) (string, error) {
 	text, _ := params["text"].(string)
-	wait := 5 * time.Minute // a resume can take minutes
+	wait := codereview.ResumeWait
 	if contextFull(c) {
 		wait += compactSendWait // and then a compaction (#11137)
 	}
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
+	sctx, cancel := codereview.ResumeContext(ctx, wait)
 	defer cancel()
 	sendNote, err := s.noteAgentSend(sctx, self, am.ID, c.SessionID, "", text) // more from its task's conversation reopens an accepted task (#6726, #7539)
 	if err != nil {
@@ -318,14 +316,12 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 	full := contextFull(c) // resumeAllowed let only a compactable one through
 	goalBeforeText := c.Agent == "codex" && c.Goal != nil
 	if c.Agent == "codex" {
-		if t, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok {
-			waiting, _ := taskGoalWait(t)
-			goalPaused := c.Goal != nil && c.Goal.Status == proto.GoalPaused
-			knownPark, knownErr := s.goalSync.wake.Known(sctx, s.wakeStore(), codexwake.Key{Machine: wireids.MachineID(am.ID), Session: wireids.SessionID(c.SessionID)})
-			if knownErr != nil {
-				return "", task.sendFailed(sctx, s, knownErr)
+		if t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok {
+			wake, wakeErr := s.goalWakeBeforeText(sctx, t, am.ID, c.SessionID, c.Goal != nil && c.Goal.Status == proto.GoalPaused)
+			if wakeErr != nil {
+				return "", task.sendFailed(sctx, s, wakeErr)
 			}
-			goalBeforeText = goalBeforeText || dispatchguard.WakeRequired(waiting, knownPark, goalPaused)
+			goalBeforeText = goalBeforeText || wake
 		}
 	}
 	startParams := taskapp.ResumeParams(c.SessionID, text)
@@ -340,20 +336,32 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		// The text goes through Persona's route with its source, as an A2A start's: never the owner typing (#26538).
 		id, _ := params["client_msg_id"].(string)
 		startParams["client_msg_id"], startParams["message_source"] = cmp.Or(id, "agent-resume:"+randomHex(16)), params["message_source"]
+		if imgs, ok := params["images"]; ok {
+			startParams["images"] = imgs
+		}
 	}
 	s.autonomyEngine().ForwardContentTaintParam(startParams, params)
 	resumeTodoID := ""
 	if task != nil {
 		resumeTodoID = task.todo.ID
 		sctx = context.WithValue(sctx, placementTaskKey{}, task.todo.ID)
-	} else if t, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok {
+		if len(task.todo.ToolEnv) > 0 {
+			startParams["tool_env"] = maps.Clone(task.todo.ToolEnv)
+		}
+	} else if t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok {
 		resumeTodoID = t.ID
+		if len(t.ToolEnv) > 0 {
+			startParams["tool_env"] = maps.Clone(t.ToolEnv)
+		}
 	}
 	if err := checkStopLossStart(s, sctx, resumeTodoID, am.ID, cmp.Or(c.Launcher, c.Agent), c.Model); err != nil {
 		sendNote.sent(sctx, err)
 		return "", task.sendFailed(sctx, s, err)
 	}
 	startParams["model_source"] = models.ResumeModelSource(s.conversationModelSource(sctx, am.ID, c.SessionID), resumeTodoID)
+	if !compact && !durable {
+		codereview.MarkReworkWrite(sctx)
+	}
 	err = agentdelivery.StartDecisionSession(sctx, am.ID, DeviceSessionStart, startParams, compact, s.call, answerResumeUncertain, afterNodeWrite)
 	if err != nil {
 		if full && !durable && sendUnknown(err) {
@@ -387,6 +395,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 			err = owner.guard()
 		}
 		if err == nil {
+			codereview.MarkReworkWrite(sctx)
 			err = agentdelivery.SendTaskMessageWithReceipt(sctx, am.ID, DeviceSessionSend, send, &sent, s.call, afterNodeWrite)
 		}
 		sendNote.sent(sctx, err)
@@ -401,7 +410,9 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		}
 		s.logf("resume %s on %s: context %d of %d, compacted before the text: %v", short(c.SessionID), am.ID, c.ContextTokens, c.ContextWindow, sent.Compacted)
 		if sent.Compacted {
+			s.compactionCycles.RecordCompaction(am.ID, c.SessionID, time.Now())
 			compacted = fmt.Sprintf(" Its context was nearly full (%d of %d tokens), so it compacted it with its own /compact first.", c.ContextTokens, c.ContextWindow)
+			compacted = agentdelivery.AppendCheckpointHandoffAdvice(compacted, &s.compactionCycles, am.ID, c.SessionID)
 		}
 	} else {
 		sendNote.sent(sctx, err)
@@ -417,10 +428,10 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		if err := s.clearTimedOut(sctx, task.todo.ID); err != nil {
 			s.logf("task %s: clear timed_out on resume: %v", task.todo.ID, err)
 		}
-	} else if t, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok {
+	} else if t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok {
 		s.ensureSupervisor(sctx, t.ID) // its task goes on with a supervisor, as a successor's does (tasks_successor.go)
 		s.releaseHold(sctx, t.ID)      // its supervisor sent it on: follow-ups go again (decision.go)
-		if t.Supervision != nil && t.Supervision.state(t) == reviewTimedOut {
+		if t.Supervision != nil && t.Supervision.StateOf(t) == reviewTimedOut {
 			if err := s.clearTimedOut(sctx, t.ID); err != nil {
 				s.logf("task %s: clear timed_out on resume: %v", t.ID, err)
 			}
@@ -437,9 +448,9 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 			}
 			body["delivery"] = "resumed_same_session"
 			var feedErr error
-			owner.item, feedErr = s.appendFeed(sctx, self, feedRouted, t.ID, body)
+			owner.item, feedErr = s.appendFeedAt(sctx, self, feedRouted, t.ID, body, time.Now())
 			owner.feedErr = feedErr
-		} else if _, err := s.appendFeed(sctx, self, feedRouted, t.ID, body); err != nil {
+		} else if _, err := s.appendFeedAt(sctx, self, feedRouted, t.ID, body, time.Now()); err != nil {
 			s.logf("task %s: routed feed: %v", t.ID, err)
 		}
 		s.noteResume(sctx, self, t.ID, am.ID, c.SessionID, note)
@@ -457,8 +468,8 @@ func (s *Service) resumeNote(ctx context.Context, c proto.Session, am Device, wh
 // noteResume puts the resume's note on task id's card in conversation self, as Persona's, naming the run it resumed
 // (machine, sid; #10465).
 func (s *Service) noteResume(ctx context.Context, self, id, machine, sid, note string) {
-	if _, err := s.appendFeed(ctx, self, feedRouted, id, map[string]string{"text": note, "from": routedFromAssistant,
-		"machine_id": machine, "session_id": sid}); err != nil {
+	if _, err := s.appendFeedAt(ctx, self, feedRouted, id, map[string]string{"text": note, "from": routedFromAssistant,
+		"machine_id": machine, "session_id": sid}, time.Now()); err != nil {
 		s.logf("task %s: resume feed: %v", id, err)
 	}
 }

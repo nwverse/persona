@@ -29,7 +29,7 @@ nonisolated struct PushIntercept: Codable, Equatable, Sendable {
 }
 
 nonisolated struct LnModeResponse: Decodable, Sendable { var enabled: Bool }
-/// PUT /api/v1/push/ln-mode's body: Settings › Notifications › Low-Distraction Mode (#8157).
+/// PUT /api/v1/push/grading's body: Settings › Notifications › Low-Distraction Mode (#8157).
 nonisolated struct LnModePut: Encodable, Sendable { var enabled: Bool }
 nonisolated struct PushInterceptsResponse: Decodable, Sendable {
     var intercepts: [PushIntercept]
@@ -46,45 +46,9 @@ nonisolated enum PushInterceptDestination: Equatable, Sendable {
     case url(URL)
 }
 
-nonisolated struct PushInterceptItem: Identifiable, Equatable, Sendable {
-    var id: String
-    var date: Date
-    var record: PushIntercept
-    var summaries: [String]
-}
-
-nonisolated struct PushInterceptGroups: Equatable, Sendable {
-    var p1: [PushInterceptItem] = []
-    var p2: [PushInterceptItem] = []
-    var total: Int { p1.count + p2.count }
-}
-
 nonisolated enum PushInterceptsLogic {
     static func oneLine(_ value: String?) -> String {
         (value ?? "").components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
-    }
-
-    static func summaries(_ record: PushIntercept) -> [String] {
-        let primary = [record.summary, record.title, record.body].lazy.map(oneLine).first { !$0.isEmpty } ?? ""
-        let merged = (record.also ?? []).map(oneLine).filter { !$0.isEmpty }
-        let all = primary.isEmpty ? merged : [primary] + merged
-        return all.isEmpty ? [""] : all
-    }
-
-    static func groups(_ response: PushInterceptsResponse, now: Date, calendar: Calendar) -> PushInterceptGroups {
-        var occurrences: [String: Int] = [:]
-        var out = PushInterceptGroups()
-        for record in response.intercepts {
-            guard record.level == "P1" || record.level == "P2", !record.reason.isEmpty,
-                  let date = JSON.parseDate(record.at), calendar.isDate(date, inSameDayAs: now) else { continue }
-            let base = [record.at, record.level, record.reason, record.relatedKey ?? "", record.manager ?? ""].joined(separator: "\u{1e}")
-            let occurrence = occurrences[base] ?? 0
-            occurrences[base] = occurrence + 1
-            let item = PushInterceptItem(id: occurrence == 0 ? base : "\(base)#\(occurrence)", date: date,
-                                         record: record, summaries: summaries(record))
-            if record.level == "P1" { out.p1.append(item) } else { out.p2.append(item) }
-        }
-        return out
     }
 
     private static func httpURL(_ value: String?) -> URL? {
@@ -113,12 +77,12 @@ nonisolated enum PushInterceptsLogic {
 
 extension APIClient {
     func pushLnMode() async throws -> LnModeResponse {
-        try await getDecodedOffMain("/api/v1/push/ln-mode")
+        try await getDecodedOffMain("/api/v1/push/grading")
     }
 
     /// Turns the hub's switch on or off, for every device of the owner (Settings › Notifications, #8157); the hub's answer.
     func setPushLnMode(_ enabled: Bool) async throws -> LnModeResponse {
-        try JSON.decoder.decode(LnModeResponse.self, from: try await request("PUT", "/api/v1/push/ln-mode", body: LnModePut(enabled: enabled)))
+        try JSON.decoder.decode(LnModeResponse.self, from: try await request("PUT", "/api/v1/push/grading", body: LnModePut(enabled: enabled)))
     }
 
     func pushIntercepts() async throws -> PushInterceptsResponse {

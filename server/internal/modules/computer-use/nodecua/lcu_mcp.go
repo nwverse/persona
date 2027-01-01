@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/lcuconfirm"
 	"github.com/nwverse/persona/server/internal/mcpwait"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -80,10 +81,15 @@ func defaultLCUSession(ask lcuElicit) *lcuSession {
 	return lcuDefault
 }
 
-// Call routes one computer.call to the chosen backend: LCU when params.backend selects it (or auto finds lcu), else
-// the Cua Driver path. The LCU branch invokes the node-supplied lcu caller so its confirmations reach the current hub.
+// Call routes one computer.call to the chosen backend: persona_native when explicitly selected (or auto prefers it
+// for the tools it serves while the helper is available), LCU when params.backend selects it (or auto finds lcu),
+// else the Cua Driver path. The LCU branch invokes the node-supplied lcu caller so its confirmations reach the hub.
 func Call(ctx context.Context, params json.RawMessage, lcu LCUCaller) (*proto.ComputerResult, error) {
 	backend := computerBackend(params)
+	if backend == personaNativeBackend ||
+		(backend == "auto" && nodeproto.SupportsPersonaNativeTool(computerCallTool(params)) && personaNativeAvailable(ctx)) {
+		return NativeCall(ctx, params)
+	}
 	if useLCU(backend) {
 		if lcu == nil {
 			return nil, errors.New("LCU 还没连上 hub，确认卡片发不出去")
@@ -91,6 +97,15 @@ func Call(ctx context.Context, params json.RawMessage, lcu LCUCaller) (*proto.Co
 		return lcu(ctx, params)
 	}
 	return computerCall(ctx, params)
+}
+
+// computerCallTool reads the tool name from a computer.call envelope without decoding its args.
+func computerCallTool(params json.RawMessage) string {
+	var p struct {
+		Tool string `json:"tool"`
+	}
+	_ = json.Unmarshal(params, &p)
+	return p.Tool
 }
 
 // lcuCallTimeout is how long one LCU call may wait, including the person answering on the phone. The card itself
@@ -166,9 +181,72 @@ func (s *lcuSession) call(ctx context.Context, name string, args map[string]any,
 		}
 		return lcuToolResult(msg.Result)
 	case <-ctx.Done():
+		s.clearInflight()
+		cancelParams, _ := json.Marshal(map[string]any{"requestId": id, "reason": "cancelled"})
+		if err := s.write(gen, mcpMessage{JSONRPC: "2.0", Method: "notifications/cancelled", Params: cancelParams}); err != nil {
+			s.retireGen(gen, errLCUEnded)
+		} else {
+			s.drainOrRetire(gen, ch, wait)
+		}
 		return nil, errors.New("操控电脑的确认超时或已取消")
 	case <-wait:
 		return nil, errLCUEnded
+	}
+}
+
+// lcuCancelDrain bounds how long a canceled tools/call waits for lcu to finish the request after
+// notifications/cancelled before retiring the process generation so late elicitations cannot
+// bleed into a subsequent conversation's call.
+var lcuCancelDrain = 2 * time.Second
+
+func (s *lcuSession) clearInflight() {
+	s.mu.Lock()
+	s.inflight, s.inCtx = "", nil
+	s.mu.Unlock()
+}
+
+func (s *lcuSession) drainOrRetire(gen uint64, ch <-chan mcpMessage, wait <-chan struct{}) {
+	if lcuCancelDrain <= 0 {
+		s.retireGen(gen, errLCUEnded)
+		return
+	}
+	timer := time.NewTimer(lcuCancelDrain)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return
+	case <-wait:
+		return
+	case <-timer.C:
+		s.retireGen(gen, errLCUEnded)
+	}
+}
+
+// retireGen marks process generation gen failed and closes its stdin/process so no later call
+// can reuse a process that still has an abandoned request running. Lock order matches write:
+// wmu before mu.
+func (s *lcuSession) retireGen(gen uint64, reason error) {
+	s.wmu.Lock()
+	s.mu.Lock()
+	var stdin io.WriteCloser
+	var proc *os.Process
+	if s.procGen == gen {
+		if s.failed == nil {
+			s.failed = reason
+		}
+		stdin = s.stdin
+		s.stdin = nil
+		if s.cmd != nil {
+			proc = s.cmd.Process
+		}
+	}
+	s.mu.Unlock()
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+	s.wmu.Unlock()
+	if proc != nil {
+		_ = proc.Kill()
 	}
 }
 
@@ -396,7 +474,7 @@ func (s *lcuSession) onElicit(gen uint64, params json.RawMessage) (map[string]an
 		return map[string]any{"action": "cancel"}, true
 	}
 	out, err := ask(ctx, conv, params)
-	if err != nil || out == nil {
+	if err != nil || out == nil || ctx.Err() != nil {
 		return map[string]any{"action": "cancel"}, true
 	}
 	return normalizeElicit(out), true

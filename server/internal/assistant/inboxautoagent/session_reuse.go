@@ -261,7 +261,10 @@ func SelectReusableChatSession[K comparable, I any](
 		if openSessions[sid] {
 			continue
 		}
-		if targetMachine != "" && machineID != "" {
+		if targetMachine != "" {
+			if machineID == "" {
+				continue
+			}
 			if sameMachine != nil {
 				if !sameMachine(machineID, targetMachine) {
 					continue
@@ -310,7 +313,7 @@ func IsHealthyReusableTwinSession(
 	if sess.SessionID == "" || sess.IsDeleted() || sess.Starting {
 		return false
 	}
-	if sess.PendingInteractions > 0 || len(sess.Queued) > 0 || hubQueued > 0 {
+	if sess.PendingInteractions > 0 || proto.HasQueuedInput(sess) || hubQueued > 0 {
 		return false
 	}
 	if sess.Status != proto.StatusIdle && sess.Status != proto.StatusDone {

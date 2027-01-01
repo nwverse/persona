@@ -265,10 +265,11 @@ func NewChoices(variants []VariantChoices, entries []EntryChoices, indents []Ind
 
 // Recommendation is the current offered layout and native choices for an owner. The zero Recommendation is unset.
 type Recommendation struct {
-	digest   Digest
-	baseline Sheet
-	choices  Choices
-	timeline TimelineRecommendation
+	digest          Digest
+	baseline        Sheet
+	choices         Choices
+	timeline        TimelineRecommendation
+	releasedCatalog ReleasedCatalog
 }
 
 // NewRecommendation binds the current recommendations and choices to their digest.
@@ -277,6 +278,46 @@ func NewRecommendation(digest Digest, baseline Sheet, choices Choices) Recommend
 		defect.Raise("uiplacements.NewRecommendation", "the zero Digest")
 	}
 	return Recommendation{digest: digest, baseline: baseline, choices: choices}
+}
+
+// WithReleased adds what the clients show for an entry whose visibility nobody confirmed.
+func (r Recommendation) WithReleased(released ReleasedCatalog) Recommendation {
+	r.known()
+	r.releasedCatalog = released
+	return r
+}
+
+// releasedPlaces lists how the clients in a scope released an entry, at every mount. A client counts when both bindings
+// name it.
+func (r Recommendation) releasedPlaces(where Location, id Key, present, active Bucket) (places []Visibility) {
+	for _, region := range r.releasedCatalog.releasedCatalog {
+		client := region.releasedTarget.location
+		if client.key == where.key && slices.Contains(client.scope.layers(), where.scope) && client.scope.accepted(id, present, active) {
+			region.visibilityOf(id).Match(func(place Visibility) { places = append(places, place) }, func() {})
+		}
+	}
+	return places
+}
+
+// hidesShipped reports whether accepting only the target's binding would hide an entry that a client in the target's
+// scope released visible.
+func (r Recommendation) hidesShipped(t Target) bool {
+	hidden, recommended := ParseVisibility("hidden"), t.active(r)
+	return recommended.entry(t.entryID()).presentation.visibility == opt.Some(hidden) &&
+		slices.ContainsFunc(r.releasedPlaces(t.location, t.entryID(), recommended, recommended), func(place Visibility) bool {
+			return place != hidden
+		})
+}
+
+// mostVisible is the one value shown for a scope whose clients or mounts released an entry differently: pinned before
+// more before hidden. An entry shown anywhere in the scope is therefore never reported hidden.
+func mostVisible(places []Visibility) opt.Option[Visibility] {
+	for _, raw := range []string{"pinned", "more", "hidden"} {
+		if place := ParseVisibility(raw); slices.Contains(places, place) {
+			return opt.Some(place)
+		}
+	}
+	return opt.None[Visibility]()
 }
 
 func (r Recommendation) choicesFor(target Target) EntryChoices {

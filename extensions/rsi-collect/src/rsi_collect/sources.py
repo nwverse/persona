@@ -2,7 +2,9 @@
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
+import re
 import os
 from pathlib import Path
 import sqlite3
@@ -19,7 +21,10 @@ def objects(rows):
 def read(path):
     try:
         # Refuse symlinks at every level below the resolved source root.
-        if path.resolve() != path:
+        try:
+            if path.resolve() != path:
+                return None
+        except (OSError, RuntimeError):
             return None
         with open(path, "rb", opener=open_regular) as stream:
             data = stream.read(MAX_FILE_BYTES + 1)
@@ -27,7 +32,7 @@ def read(path):
         return None
     if len(data) > MAX_FILE_BYTES:
         raise ValueError("Source file exceeds the size limit")
-    return data.decode("utf-8")
+    return data.decode("utf-8-sig", errors="replace")
 
 
 def open_regular(path, flags):
@@ -58,6 +63,12 @@ def recent(value, since):
     try:
         if isinstance(value, (float, int)):
             return value >= since.timestamp()
+        # Go's RFC3339Nano drops trailing zeros from On-Call milliseconds.
+        # Python 3.10 needs three or six fractional digits for fromisoformat.
+        if isinstance(value, str) and value.endswith("Z"):
+            short = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.([0-9]{1,2})Z", value)
+            if short:
+                value = f"{short[1]}.{short[2].ljust(3, '0')}Z"
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)) >= since
     except (AttributeError, ValueError, OverflowError):
@@ -69,13 +80,41 @@ def bundle(source, chat, identity, messages, actions):
             "messages": messages, "actions": actions}
 
 
-def file_bundles(root, allowlist, since):
-    for name in ("drops", "cases"):
+def oncall_bundle(folder, meta, chat):
+    ids = {key: meta.get(key) for key in ("case_id", "run_id", "issue_id")}
+    if not all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value)
+               for value in ids.values()):
+        raise ValueError("Invalid on-call identifiers")
+    event = ids["case_id"] + "/" + ids["run_id"]
+    if (meta.get("event_key") != event or meta.get("status") not in ("completed", "failed")
+            or folder.name != "oncall-" + hashlib.sha256(event.encode()).hexdigest()):
+        raise ValueError("Invalid on-call round")
+    records = []
+    for file in ("messages.jsonl", "actions.jsonl"):
+        text = read(folder / file)
+        if text is None:
+            raise ValueError("Incomplete on-call round")
+        values = [json.loads(line) for line in text.splitlines() if line.strip()]
+        if not all(isinstance(item, dict) for item in values):
+            raise ValueError("Invalid on-call records")
+        records.append(values)
+    if not records[1]:
+        raise ValueError("Missing on-call outcome")
+    return {**bundle("feishu-oncall", chat, event, *records), **ids, "status": meta["status"]}
+
+
+def file_bundles(root, allowlist, since, *, rounds_only=False):
+    for name in (("cases",) if rounds_only else ("drops", "cases")):
         base = root / name
         if base.is_symlink():
             continue
         for folder, dirs, files in os.walk(base):
             dirs[:] = sorted(d for d in dirs if not (Path(folder) / d).is_symlink())
+            if rounds_only:
+                if Path(folder) == base:
+                    dirs[:] = [d for d in dirs if re.fullmatch("oncall-[0-9a-f]{64}", d)]
+                    continue
+                dirs.clear()
             if "meta.json" not in files:
                 continue
             dirs.clear()
@@ -86,13 +125,25 @@ def file_bundles(root, allowlist, since):
                 continue
             if not recent(meta.get("updated_at", meta.get("created_at")), since):
                 continue
+            if name == "cases" and folder.parent == base and re.fullmatch("oncall-[0-9a-f]{64}", folder.name):
+                if meta.get("format") != "feishu-oncall/v1":
+                    raise ValueError("Unknown on-call format")
+                yield oncall_bundle(folder, meta, chat)
+                continue
+            if rounds_only or meta.get("format") == "feishu-oncall/v1":
+                continue
             yield bundle(name, chat, meta.get("event_key", folder.name),
                          jsonl(folder / "messages.jsonl"), jsonl(folder / "actions.jsonl"))
 
 
 @contextmanager
 def database(path):
-    if path.resolve() != path or not path.is_file():
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        yield None
+        return
+    if resolved != path or not path.is_file():
         yield None
         return
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
@@ -114,7 +165,7 @@ def case_database(path, allowlist, since):
             for row in rows:
                 if recent(row["updated_at"], since):
                     yield bundle("cases", chat, row["case_id"],
-                                 list(objects(json.loads(row["messages"]))),
+                                 list(objects(json.loads(row["messages"] or "[]"))),
                                  list(objects(json.loads(row["actions"] or "[]"))))
 
 
@@ -167,7 +218,11 @@ def botmux_bundles(root, allowlist, since):
         yield bundle("botmux", chat, meta.get("sessionId", folder.name), messages, actions)
 
 
-def collect(config, since):
+def collect(config, since, *, rounds_only=False):
+    if rounds_only:
+        root = Path(config["case_store_dir"]).expanduser().resolve()
+        yield from file_bundles(root, config["chat_ids"], since, rounds_only=True)
+        return
     if config["case_store_dir"]:
         root = Path(config["case_store_dir"]).expanduser().resolve()
         yield from file_bundles(root, config["chat_ids"], since)
@@ -176,5 +231,9 @@ def collect(config, since):
         root = Path(config["botmux_trace_root"]).expanduser().resolve()
         yield from botmux_bundles(root, config["chat_ids"], since)
     if config["enable_larkx"]:
-        path = Path(config["larkx_db_path"]).expanduser().absolute()
+        raw = Path(os.path.abspath(Path(config["larkx_db_path"]).expanduser()))
+        try:
+            path = raw.parent.resolve() / raw.name
+        except (OSError, RuntimeError):
+            return
         yield from larkx_bundles(path, config["chat_ids"], since)

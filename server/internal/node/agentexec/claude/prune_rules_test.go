@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const pruneRuleID = "11111111-2222-3333-4444-555555555555"
@@ -161,6 +163,125 @@ func assertOverflowBackup(t *testing.T, path, original string) {
 	}
 }
 
+func TestPruneChangesHistoryOnReopen(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		tail  []string
+		prune func(string) (bool, bool, error)
+	}{
+		{"refusal", refusalTurnLines("two"), PruneClaudeRefusalFile},
+		{"overflow", overflowTurnLines("two", "two", overflowFixtureText, false), PruneClaudeContextOverflowFile},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clean := cleanTurn("one")
+			target := writePruneFile(t, append(clean, test.tail...))
+			if err := os.Chmod(target, 0o640); err != nil {
+				t.Fatal(err)
+			}
+			path := target
+			if runtime.GOOS != "windows" {
+				path = filepath.Join(t.TempDir(), "link.jsonl")
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, before, err := transcript.NewFile(path).RefreshSpan()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := test.prune(path); err != nil {
+				t.Fatal(err)
+			}
+			_, after, err := transcript.NewFile(path).RefreshSpan()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.History == before.History {
+				t.Errorf("reopened transcript kept history %q", before.History)
+			}
+			if got := readPruneFile(t, target); got != strings.Join(clean, "\n")+"\n" {
+				t.Errorf("expected only the clean turn at the target, got %q", got)
+			}
+			info, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !prunePermIs(info, 0o640) {
+				t.Errorf("target mode = %o, want 0640", info.Mode().Perm())
+			}
+			entries, err := os.ReadDir(filepath.Dir(target))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".prune-") {
+					t.Errorf("leftover temp file after prune: %s", e.Name())
+				}
+			}
+		})
+	}
+}
+
+func TestRetryPruneReplace(t *testing.T) {
+	oldPause := pausePruneReplaceBusy
+	t.Cleanup(func() { pausePruneReplaceBusy = oldPause })
+
+	errBusy := errors.New("busy")
+	errFatal := errors.New("fatal")
+	isBusy := func(err error) bool { return errors.Is(err, errBusy) }
+
+	t.Run("succeeds_after_transient_busy", func(t *testing.T) {
+		pauses := 0
+		pausePruneReplaceBusy = func(int) { pauses++ }
+		attempts := 0
+		err := retryPruneReplace(4, isBusy, func() error {
+			attempts++
+			if attempts < 3 {
+				return errBusy
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if attempts != 3 || pauses != 2 {
+			t.Fatalf("attempts=%d pauses=%d, want 3 and 2", attempts, pauses)
+		}
+	})
+
+	t.Run("stops_immediately_on_non_busy_error", func(t *testing.T) {
+		pauses := 0
+		pausePruneReplaceBusy = func(int) { pauses++ }
+		attempts := 0
+		err := retryPruneReplace(4, isBusy, func() error {
+			attempts++
+			return errFatal
+		})
+		if !errors.Is(err, errFatal) {
+			t.Fatalf("err=%v, want %v", err, errFatal)
+		}
+		if attempts != 1 || pauses != 0 {
+			t.Fatalf("attempts=%d pauses=%d, want 1 and 0", attempts, pauses)
+		}
+	})
+
+	t.Run("returns_busy_when_tries_exhausted", func(t *testing.T) {
+		pauses := 0
+		pausePruneReplaceBusy = func(int) { pauses++ }
+		attempts := 0
+		err := retryPruneReplace(4, isBusy, func() error {
+			attempts++
+			return errBusy
+		})
+		if !errors.Is(err, errBusy) {
+			t.Fatalf("err=%v, want %v", err, errBusy)
+		}
+		if attempts != 4 || pauses != 3 {
+			t.Fatalf("attempts=%d pauses=%d, want 4 and 3", attempts, pauses)
+		}
+	})
+}
+
 func TestPruneCleanTranscriptUntouched(t *testing.T) {
 	path := writePruneFile(t, append(cleanTurn("one"), cleanTurn("two")...))
 	before := readPruneFile(t, path)
@@ -307,13 +428,23 @@ func TestPruneKeepsOtherSyntheticFailures(t *testing.T) {
 }
 
 func TestPruneSyntheticTextRefusal(t *testing.T) {
-	lines := append([]string{}, cleanTurn("one")...)
-	lines = append(lines,
-		prunePrompt("u-r", "second"),
-		pruneSynthetic("e-r", ``, pruneText("API Error: opus's safeguards flagged this message")))
-	path := writePruneFile(t, lines)
-	if pruned, _, err := PruneClaudeRefusalFile(path); err != nil || !pruned {
-		t.Fatalf("the safeguard refusal was kept: pruned=%v err=%v", pruned, err)
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"safeguards flagged", "API Error: opus's safeguards flagged this message"},
+		{"gemini prohibited content guidelines", "API Error: 400 Request blocked due to prohibited content guidelines. Please modify your input and retry."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := append([]string{}, cleanTurn("one")...)
+			lines = append(lines,
+				prunePrompt("u-r", "second"),
+				pruneSynthetic("e-r", ``, pruneText(tc.text)))
+			path := writePruneFile(t, lines)
+			if pruned, _, err := PruneClaudeRefusalFile(path); err != nil || !pruned {
+				t.Fatalf("the safeguard refusal was kept: pruned=%v err=%v", pruned, err)
+			}
+		})
 	}
 }
 

@@ -10,9 +10,9 @@ use std::borrow::Cow;
 
 use serde::Deserialize;
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde_json::value::RawValue;
 
 use super::seen::{KeyFault, Seen, Shape, Slot, keyed};
+use crate::item::Raw;
 
 #[derive(Debug)]
 struct AnyArray;
@@ -148,21 +148,6 @@ impl<'de> Visitor<'de> for JsonValueNumber {
     }
 }
 
-/// Only an array is checked here. Each element remains the responsibility of the existing Items decoder, which
-/// preserves the item JSON and reports its exact fault and index when the event is `items`.
-#[derive(Debug, Default)]
-struct ItemArray(Option<Box<RawValue>>);
-impl Slot for ItemArray {
-    fn is_unset(&self) -> bool {
-        self.0.is_none()
-    }
-}
-impl<'de> Deserialize<'de> for ItemArray {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Box::<RawValue>::deserialize(deserializer).map(|value| Self(Some(value)))
-    }
-}
-
 keyed! {
     /// All scalar / shape fields of the current iOS Envelope. Fleet and Mesh are deliberately not decoded here;
     /// their detailed fixture-backed diagnostic projection is not silently made a production model.
@@ -175,7 +160,7 @@ keyed! {
         upsert = "upsert": Seen<AnyArray>,
         remove = "remove": Seen<Strings>,
         revision = "revision": Seen<Cow<'a, str>>,
-        items = "items": ItemArray,
+        items = "items": Raw<'a>,
         backlog = "backlog": Seen<bool>,
         has_more = "has_more": Seen<bool>,
         more_after = "more_after": Seen<bool>,
@@ -295,9 +280,11 @@ impl EnvelopeFields<'_> {
             extension => "extension", invalidate => "invalidate", badge => "badge", cwd => "cwd",
             dirs => "dirs", git => "git", recording_id => "recording_id",
         }
-        if let Some(items) = self.items.0.as_deref()
+        // Raw already consumed one complete JSON value in the original document, including its syntax
+        // errors and their positions. Only its shape matters here, even on other event types.
+        if let Some(items) = self.items.0
             && items.get() != "null"
-            && serde_json::from_str::<Vec<&RawValue>>(items.get()).is_err()
+            && !items.get().starts_with('[')
         {
             return Err(KeyFault::WrongType("items"));
         }

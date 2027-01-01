@@ -263,7 +263,7 @@ func (h *Manager) guardExtensionPlan(ctx context.Context, previews []*extension.
 		if claimsGitHub(pv.Manifest) && (pv.Market == "" || !githubHandoff(pv.Manifest)) {
 			return nil, extension.ErrIdentity
 		}
-		if claimsRecording(pv.Manifest) && (pv.Market == "" || !recordingHandoffShape(pv.Manifest)) {
+		if h.breaksPackageContract(pv.Manifest, pv.Market != "") {
 			return nil, extension.ErrIdentity
 		}
 	}
@@ -292,7 +292,18 @@ func (h *Manager) guardExtensionPlan(ctx context.Context, previews []*extension.
 			return fail(err)
 		}
 		if old := h.extensions.reg.SnapshotExact(pv.Manifest.ID); old != nil && (h.extensions.reg.CanHandoffBuiltin(pv.Manifest.ID) || old.Record.BuiltinPredecessor) {
-			if !h.builtinMarketUpgrade(rec, entry) || !extension.ManifestsEqual(entry.Parsed, pv.Manifest) {
+			d := h.extensions.handoffDecision(old, entry.Parsed)
+			if d.block != nil {
+				return fail(d.block)
+			}
+			if d.revisions != nil {
+				pkg := entry.PackageFor(extension.Platform())
+				if pkg == nil || pkg.SHA256 != pv.PackageSHA256 || entry.VerifiedProvenance(rec) != extension.OfficialSigned() ||
+					!maps.Equal(pv.HandoffSettings, d.revisions) {
+					return fail(extension.ErrSettingsMoved)
+				}
+			}
+			if !h.builtinMarketUpgradePolicy(rec, entry, false) || !extension.ManifestsEqual(entry.Parsed, pv.Manifest) {
 				return fail(i18n.Err("extension-identity.invalid"))
 			}
 		}
@@ -303,7 +314,7 @@ func (h *Manager) guardExtensionPlan(ctx context.Context, previews []*extension.
 				return fail(i18n.Err("extension-identity.invalid"))
 			}
 		}
-		if (pv.Manifest.ID == githubwire.ID || pv.Manifest.ID == mailID || pv.Manifest.ID == recordingExtensionID) && pv.VerifiedProvenance(rec) != extension.OfficialSigned() {
+		if (pv.Manifest.ID == githubwire.ID || pv.Manifest.ID == mailID || h.packageContract(pv.Manifest.ID) != nil) && pv.VerifiedProvenance(rec) != extension.OfficialSigned() {
 			return fail(extension.ErrIdentity)
 		}
 		if !pv.VerifiedProvenance(rec).Valid() {

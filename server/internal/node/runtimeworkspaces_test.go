@@ -12,7 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -126,17 +128,17 @@ func TestWorktreePrepareOnARuntimeEngineIsUnsupported(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := nodeCall(t, n, "worktree.prepare", map[string]any{"cwd": "/w/app", "locale": "en"})
-	if err == nil || rpcCode(err) == proto.CodeWorktreeUnsupported || !strings.Contains(err.Error(), "Paseo is not connected") {
-		t.Fatalf("prepare with Paseo away = %v (code %q)", err, rpcCode(err))
+	if err == nil || runtimeextras.RPCCode(err) == proto.CodeWorktreeUnsupported || !strings.Contains(err.Error(), "Paseo is not connected") {
+		t.Fatalf("prepare with Paseo away = %v (code %q)", err, runtimeextras.RPCCode(err))
 	}
 	dialRuntime(t, n, paseoHello()) // no caps.workspaces
 	waitFor(t, "connected", func() bool { h, _, _ := n.runtimeEngine(""); return h != nil })
 	_, err = nodeCall(t, n, "worktree.prepare", map[string]any{"cwd": "/w/app"})
-	if rpcCode(err) != proto.CodeWorktreeUnsupported || !errors.Is(err, host.ErrUnsupported) {
-		t.Fatalf("prepare on a runtime keeping no workspaces = %v (code %q)", err, rpcCode(err))
+	if runtimeextras.RPCCode(err) != proto.CodeWorktreeUnsupported || !errors.Is(err, host.ErrUnsupported) {
+		t.Fatalf("prepare on a runtime keeping no workspaces = %v (code %q)", err, runtimeextras.RPCCode(err))
 	}
-	if _, err := nodeCall(t, n, "worktree.prepare", map[string]any{"cwd": "/w/app", "kind": "orca"}); err == nil || rpcCode(err) != "" {
-		t.Fatalf("a missing host is not a runtime without checkouts: %v (code %q)", err, rpcCode(err))
+	if _, err := nodeCall(t, n, "worktree.prepare", map[string]any{"cwd": "/w/app", "kind": "orca"}); err == nil || runtimeextras.RPCCode(err) != "" {
+		t.Fatalf("a missing host is not a runtime without checkouts: %v (code %q)", err, runtimeextras.RPCCode(err))
 	}
 }
 
@@ -292,25 +294,8 @@ func TestRuntimeAgentWorktree(t *testing.T) {
 	creates := r.rt.got("workspace.create")
 	made = map[string]any{}
 	_ = json.Unmarshal(creates[len(creates)-1], &made)
-	if made["name"] != folder || runtimeFolderName(folder) != folder {
+	if made["name"] != folder || herdr.RuntimeFolderName(folder) != folder {
 		t.Fatalf("the folder sent for a long name: %v", made)
-	}
-}
-
-// The folder a runtime engine makes for a name is Paseo's slug of it (its slugify, @getpaseo/protocol branch-slug.js:
-// these are its answers).
-func TestRuntimeFolderName(t *testing.T) {
-	for in, want := range map[string]string{
-		"feat-x": "feat-x", "Feature X": "feature-x", "--a__b--": "a-b", "新功能": "", "fix/登录": "fix", "İstanbul": "i-stanbul",
-		strings.Repeat("a", 30) + "-" + strings.Repeat("b", 29): strings.Repeat("a", 30),
-		strings.Repeat("a", 10) + "-" + strings.Repeat("b", 60): strings.Repeat("a", 10) + "-" + strings.Repeat("b", 39),
-		strings.Repeat("a", 49) + "-bbb":                        strings.Repeat("a", 49),
-		strings.Repeat("a", 60):                                 strings.Repeat("a", 50),
-		"persona-" + strings.Repeat("a", 40) + "-10":            "persona-" + strings.Repeat("a", 40),
-	} {
-		if got := runtimeFolderName(in); got != want {
-			t.Errorf("runtimeFolderName(%q) = %q, want %q", in, got, want)
-		}
 	}
 }
 

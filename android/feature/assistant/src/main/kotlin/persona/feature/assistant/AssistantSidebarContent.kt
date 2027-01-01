@@ -72,6 +72,8 @@ class MergedSidebarContent(
     val herdrTabNameHubs: Set<String?> = emptySet(),
     val searchAgentSessions: (suspend (query: String, limit: Int) -> persona.core.contracts.api.AgentSearchResult?)? = null,
     val onSearchAgentSession: ((Session) -> Unit)? = null,
+    /** What is handled in Orca only, for the answers a search has already. */
+    val agentsInOrca: persona.core.contracts.OrcaOnly = persona.core.contracts.OrcaOnly(),
 )
 
 /** Stable latest-value holders for archive callbacks that outlive the click-time composition (#33698 P1-1). */
@@ -80,7 +82,6 @@ private class SidebarArchiveLatest(
     val main: State<SessionKey?>,
     val previewedSnapshot: State<AssistantSnapshot>,
     val words: State<ConversationWords>,
-    val conversationTreeEnabled: State<Boolean>,
     val conversationInFront: State<Boolean>,
     val onOpen: State<(SessionKey) -> Unit>,
     val onAction: State<(AssistantSidebarAction) -> Unit>,
@@ -92,7 +93,6 @@ private fun rememberSidebarArchiveLatest(
     mainSession: SessionKey?,
     previewedSnapshot: AssistantSnapshot,
     words: ConversationWords,
-    conversationTreeEnabled: Boolean,
     conversationInFront: Boolean,
     onOpen: (SessionKey) -> Unit,
     onAction: (AssistantSidebarAction) -> Unit,
@@ -101,7 +101,6 @@ private fun rememberSidebarArchiveLatest(
     main = rememberUpdatedState(mainSession),
     previewedSnapshot = rememberUpdatedState(previewedSnapshot),
     words = rememberUpdatedState(words),
-    conversationTreeEnabled = rememberUpdatedState(conversationTreeEnabled),
     conversationInFront = rememberUpdatedState(conversationInFront),
     onOpen = rememberUpdatedState(onOpen),
     onAction = rememberUpdatedState(onAction),
@@ -159,7 +158,7 @@ fun AssistantSidebarContent(
     sidebarNavigation: SidebarNavigationStore? = null,
     /** Explicit sidebar arrangement for previews/tests when [sidebarNavigation] is not attached. */
     sidebarPrefs: SidebarPrefs = SidebarPrefs.Empty,
-    /** Explicit opt-in built-in page keys for previews/tests when [sidebarNavigation] is not attached. */
+    /** Explicit opt-in sidebar page keys (built-in and extension) for previews/tests when [sidebarNavigation] is not attached. */
     sidebarEnabled: List<String> = emptyList(),
     onOverview: (() -> Unit)? = null,
     overviewCount: Int = 0,
@@ -169,6 +168,8 @@ fun AssistantSidebarContent(
     onPublishedPages: (() -> Unit)? = null,
     pendingRequests: List<persona.core.contracts.Interaction> = emptyList(),
     hubConnected: Boolean = true,
+    phoneChatsHistory: Boolean = false,
+    onCloseHistory: (() -> Unit)? = null,
 ) {
     val choice by AssistantManagerChoice.current.collectAsStateWithLifecycle()
     val received = snapshot.takeIf { it.managerId == choice.shown }
@@ -254,8 +255,7 @@ fun AssistantSidebarContent(
     val orderedSnapshot = if (conversationArrangeUi.arranging || conversationArrangeUi.pending > 0) {
         received.copy(conversationOrder = conversationArrangeUi.order)
     } else received
-    val previewedSnapshot = groupController.applyPreview(orderedSnapshot)
-    val conversationTreeEnabled = sidebarConversationTreeEnabled()
+    val previewedSnapshot = mutations.applyPreview(groupController.applyPreview(orderedSnapshot))
     // The coordinator outlives the composition that started an archive (a late undo-failure callback can land seconds
     // later); read the current selection, projection and navigation callbacks through stable remembered state so those
     // callbacks never capture a stale parameter (#33698 P1-1). Bundled in one holder to keep the large composable
@@ -265,7 +265,6 @@ fun AssistantSidebarContent(
         mainSession = received.mainSession,
         previewedSnapshot = previewedSnapshot,
         words = words,
-        conversationTreeEnabled = conversationTreeEnabled,
         conversationInFront = shadedPlace == null || shadedPlace == AssistantSidebarShade.Conversation,
         onOpen = onOpen,
         onAction = onAction,
@@ -274,7 +273,6 @@ fun AssistantSidebarContent(
     val latestMain = archiveLatest.main
     val latestPreviewedSnapshot = archiveLatest.previewedSnapshot
     val latestWords = archiveLatest.words
-    val latestConversationTreeEnabled = archiveLatest.conversationTreeEnabled
     val latestConversationInFront = archiveLatest.conversationInFront
     val latestOnOpen = archiveLatest.onOpen
     val latestOnAction = archiveLatest.onAction
@@ -301,7 +299,6 @@ fun AssistantSidebarContent(
                             archivedKey = session.key,
                             excludedKeys = history.archiving + history.deleted,
                             activeTag = history.activeTag,
-                            conversationTreeEnabled = latestConversationTreeEnabled.value,
                         ),
                         session.key, mainKey,
                     )
@@ -316,12 +313,12 @@ fun AssistantSidebarContent(
             ),
         )
     }
-    val groups = remember(conversationTreeEnabled, previewedSnapshot, query, ended, archived, history.deleted, words, history.titles, history.tagEdits, history.activeTag) {
+    val groups = remember(previewedSnapshot, query, ended, archived, history.deleted, words, history.titles, history.tagEdits, history.activeTag) {
         orthogonalConversationGroups(previewedSnapshot.copy(conversations = history.tagged(previewedSnapshot.conversations.filter {
             !it.deleted && it.key !in archived && it.key !in history.deleted
         }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
-        })), query, words, activeTag = history.activeTag, conversationTreeEnabled = conversationTreeEnabled)
+        })), query, words, activeTag = history.activeTag)
     }
     val latestArrangeActivityIds = rememberUpdatedState(groups.others.map { it.sessionId })
     val beginArrange: (() -> Unit)? = conversationArranger?.let { controller ->
@@ -378,6 +375,25 @@ fun AssistantSidebarContent(
                     else groups.others.filterNot { chat -> groups.recent.any { it.key == chat.key } },
             )
             CompositionLocalProvider(LocalSidebarPublishedPagesAction provides onPublishedPages) {
+            if (phoneChatsHistory) {
+                PhoneSidebarHistoryHost(
+                    query = query, onQuery = { query = it }, groups = groups, active = active, received = received,
+                    previewedSnapshot = previewedSnapshot, hubConnected = hubConnected, management = management,
+                    demo = demo, deleteSupported = deleteSupported, openKeys = openKeys, archived = archived,
+                    history = history, mutations = mutations, groupController = groupController,
+                    found = foundChats, searchPartial = searchPartial, switcher = switcher,
+                    onOpen = onOpen, onAction = onAction, onSettings = onSettings,
+                    onCloseHistory = onCloseHistory, onCopy = { copy(it.sessionId, resources.getString(R.string.assistant_copied_session_id)) },
+                    onArchive = { session ->
+                        if (session.key !in archived && !mutations.isPinPending(session.sessionId)) {
+                            if (isLeaderArchiveTarget(session, received)) leaderArchiveConfirm = session
+                            else performArchive(session)
+                        }
+                    },
+                    onDiagnostics = { copy(conversationDiagnostics(it), resources.getString(R.string.assistant_diagnostics_copied)) },
+                    onEnd = { session, target -> ending = session to target },
+                )
+            } else {
             AssistantDrawer(query, { query = it }, visibleGroups, active = active, hasMain = received.mainSession != null,
                 onEnd = management?.takeUnless { demo }?.let { target -> { session: Session -> ending = session to target } },
                 onMain = { received.mainSession?.let(onOpen) ?: onAction(AssistantSidebarAction.MainConversation) },
@@ -407,10 +423,11 @@ fun AssistantSidebarContent(
                     conversationDeleteAllowed(
                         session = session,
                         supported = deleteSupported,
-                        main = received.mainSession,
-                        builtIn = received.backgroundSupervisor,
-                        pinned = isConversationPinnedForDelete(session, received),
-                        leader = isConversationLeaderForDelete(session, received),
+                        main = previewedSnapshot.mainSession,
+                        builtIn = previewedSnapshot.backgroundSupervisor,
+                        pinned = isConversationPinnedForDelete(session, previewedSnapshot),
+                        leader = isConversationLeaderForDelete(session, previewedSnapshot),
+                        grouped = isConversationGroupedForDelete(session, previewedSnapshot),
                     )
                 },
                 onPin = if (management != null && !demo && received.conversationPinsSupported) ({ session: Session ->
@@ -460,6 +477,7 @@ fun AssistantSidebarContent(
                 tasksSplit = tasksSplit,
                 onHomeTerminal = onHomeTerminal)
             }
+            }
             JToastHost(toast, Modifier.align(Alignment.TopCenter))
         }
     }
@@ -491,6 +509,7 @@ fun AssistantSidebarContent(
                 if (merged != null) merged.onSearchAgent(key) else onOpenAgent?.invoke(key)
             }),
             agentSearch = merged?.searchAgentSessions,
+            agentsInOrca = merged?.agentsInOrca ?: persona.core.contracts.OrcaOnly(),
             onOpenAgentSession = merged?.onSearchAgentSession?.let { open ->
                 { session ->
                     fullSearchOpen = false
@@ -499,12 +518,13 @@ fun AssistantSidebarContent(
             },
         )
     }
-    ConversationHistoryDialogs(history, received.conversations, operationScope, onOpen = onOpen,
-        customizedTagFilters = received.conversationTagFilters.customized,
-        mainSession = received.mainSession,
-        builtInSupervisor = received.backgroundSupervisor,
+    ConversationHistoryDialogs(history, previewedSnapshot.conversations, operationScope, onOpen = onOpen,
+        customizedTagFilters = previewedSnapshot.conversationTagFilters.customized,
+        mainSession = previewedSnapshot.mainSession,
+        builtInSupervisor = previewedSnapshot.backgroundSupervisor,
         pinnedIds = groups.pinnedIds,
         leaderIds = groups.leaderIds,
+        groupedIds = groups.groupedIds,
         deleteSupported = deleteSupported,
         onDeleted = onRetired,
         notice = { feedback?.notice(it, persona.core.designsystem.FeedbackStyle.Success) }, failure = ::failed)
@@ -530,6 +550,81 @@ fun AssistantSidebarContent(
                 performArchive(session)
             }
         },
+    )
+}
+
+/** Compact-phone Chats-first history wrapper extracted so AssistantSidebarContent stays under the Compose budget. */
+@Composable
+private fun PhoneSidebarHistoryHost(
+    query: String,
+    onQuery: (String) -> Unit,
+    groups: ConversationGroups,
+    active: SessionKey?,
+    received: AssistantSnapshot,
+    previewedSnapshot: AssistantSnapshot,
+    hubConnected: Boolean,
+    management: AssistantManagement?,
+    demo: Boolean,
+    deleteSupported: Boolean,
+    openKeys: Set<SessionKey>,
+    archived: Set<SessionKey>,
+    history: ConversationHistory,
+    mutations: AssistantConversationMutations,
+    groupController: SidebarConversationGroupController,
+    found: List<FoundChat>?,
+    searchPartial: Boolean,
+    switcher: AssistantSwitcherSlot?,
+    onOpen: (SessionKey) -> Unit,
+    onAction: (AssistantSidebarAction) -> Unit,
+    onSettings: () -> Unit,
+    onCloseHistory: (() -> Unit)?,
+    onCopy: (Session) -> Unit,
+    onArchive: (Session) -> Unit,
+    onDiagnostics: (Session) -> Unit,
+    onEnd: (Session, AssistantManagement) -> Unit,
+) {
+    val activeManagement = management?.takeUnless { demo }
+    PhoneChatsHistoryContent(
+        query = query,
+        onQuery = onQuery,
+        groups = groups,
+        active = active,
+        hasMain = received.mainSession != null,
+        hubConnected = hubConnected,
+        includeTaskChats = received.recentTaskChats == true,
+        isPinPending = mutations::isPinPending,
+        onMain = { onQuery(""); received.mainSession?.let(onOpen) ?: onAction(AssistantSidebarAction.MainConversation) },
+        onOpen = { key -> onQuery(""); onOpen(key) },
+        onNew = { onQuery(""); onAction(AssistantSidebarAction.NewConversation) },
+        onSettings = { onQuery(""); onSettings() },
+        onClose = { onQuery(""); onCloseHistory?.invoke() },
+        onCopy = onCopy,
+        onArchive = if (activeManagement != null) onArchive else null,
+        onDelete = if (deleteSupported) ({ session: Session -> history.requestDelete(session) }) else null,
+        canDelete = { session ->
+            conversationDeleteAllowed(
+                session = session,
+                supported = deleteSupported,
+                main = previewedSnapshot.mainSession,
+                builtIn = previewedSnapshot.backgroundSupervisor,
+                pinned = isConversationPinnedForDelete(session, previewedSnapshot),
+                leader = isConversationLeaderForDelete(session, previewedSnapshot),
+                grouped = isConversationGroupedForDelete(session, previewedSnapshot),
+            )
+        },
+        onPin = if (activeManagement != null && received.conversationPinsSupported) ({ session: Session ->
+            mutations.togglePin(session, session.sessionId in groups.pinnedIds, received.conversationPins)
+        }) else null,
+        onRename = if (activeManagement != null) ({ session: Session -> history.renaming = session }) else null,
+        onEditTags = if (activeManagement != null) ({ session: Session -> history.editingTags = session }) else null,
+        onDiagnostics = onDiagnostics,
+        onEnd = activeManagement?.let { target -> { session: Session -> onEnd(session, target) } },
+        archivedCount = history.shownArchived(openKeys).size,
+        onArchived = { history.archivedOpen = true },
+        found = found,
+        searchPartial = searchPartial,
+        groupController = if (activeManagement != null) groupController else null,
+        switcher = switcher,
     )
 }
 

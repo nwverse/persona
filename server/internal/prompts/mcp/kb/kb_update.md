@@ -1,4 +1,4 @@
-Write KB facts; dirs `machine:path`. Merge/unmerge alone; explicit tags win; remove_* unlink ids. User-only: parent (""=root), milestones, sources, mode, refresh (rewrite now); omit milestone id to add. Reference-only keeps pointers. retire_memory (projects; main chat/bound lead only) tombstones kb_get memory ids out of snapshots.{{template "shared/mcp_language" .}}
+dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: parent (""=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary owner. retire_memory: kb_get IDs (main/bound lead).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -45,6 +45,9 @@ Write KB facts; dirs `machine:path`. Merge/unmerge alone; explicit tags win; rem
     "refresh": {
       "type": "boolean"
     },
+    "republish_summary": {
+      "type": "boolean"
+    },
     "parent": {
       "type": "string"
     },
@@ -66,6 +69,10 @@ Write KB facts; dirs `machine:path`. Merge/unmerge alone; explicit tags win; rem
     "project_mode": {
       "type": "string",
       "enum": ["full", "reference-only"]
+    },
+    "summary_policy": {
+      "type": "string",
+      "enum": ["auto", "off"]
     },
     "source_urls": {
       "type": "array",

@@ -3,8 +3,10 @@ package codexq
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -65,14 +67,20 @@ func TestWeighAsksTheLedgerAndTheNodeAboutNativeQuestions(t *testing.T) {
 	archivedAt := at.Add(time.Hour)
 	weigh := func(machine string) Weighed {
 		asked = nil
-		return Weigh(machine, cards, func(machine, session string) (time.Time, bool) {
-			if session == "archived" {
+		return Weigh(machine, cards, func(machine, session string, aliases ...string) (time.Time, bool) {
+			if session == "archived" || slices.Contains(aliases, "archived-alias") {
 				return archivedAt, true
 			}
 			return time.Time{}, false
-		}, func(ix proto.Interaction) bool {
-			asked = append(asked, ix.ID)
-			return ix.SessionID == "exited"
+		}, func(machine, session string) (proto.Session, bool) {
+			asked = append(asked, "cxq_"+machine+"_"+session)
+			row := proto.Session{MachineID: machine, SessionID: session}
+			if session == "exited" {
+				row.Status = proto.StatusOffline
+			}
+			return row, true
+		}, func(row proto.Session) bool {
+			return row.Status == proto.StatusOffline
 		})
 	}
 	w := weigh("mac-a")
@@ -81,78 +89,158 @@ func TestWeighAsksTheLedgerAndTheNodeAboutNativeQuestions(t *testing.T) {
 	}
 	before, after := archivedAt.Add(-time.Minute), archivedAt.Add(time.Nanosecond)
 	for _, tc := range []struct {
-		name     string
-		card     weighedView
-		unlisted bool
-		heard    time.Time
-		want     bool
+		name              string
+		card              weighedView
+		unlisted          bool
+		heard, restoredAt time.Time
+		want              bool
 	}{
-		{"archived while listed", cards[0], false, before, true},
-		{"archived and left out", cards[0], true, before, true},
-		{"archived as the manager first heard of it", cards[0], false, archivedAt, true},
-		{"archived, restored from the store", cards[0], false, time.Time{}, true},
-		{"first heard of after the archive, whatever the node's clock says", cards[0], false, after, false},
-		{"first heard of after the archive and left out since", cards[0], true, after, false},
-		{"exited and left out", cards[1], true, before, true},
-		{"exited and left out, heard of after an archive elsewhere", cards[1], true, after, true},
-		{"exited, still listed", cards[1], false, before, false},
-		{"running, left out of a partial inventory", cards[2], true, before, false},
-		{"a blocking question", cards[3], true, before, false},
-		{"not a Codex card", cards[4], true, before, false},
-		{"another computer", cards[5], true, before, false},
+		{"archived while listed", cards[0], false, before, time.Time{}, true},
+		{"archived and left out", cards[0], true, before, time.Time{}, true},
+		{"archived as the manager first heard of it", cards[0], false, archivedAt, time.Time{}, true},
+		{"archived, restored from the store", cards[0], false, time.Time{}, time.Time{}, true},
+		{"first heard of after the archive, whatever the node's clock says", cards[0], false, after, time.Time{}, false},
+		{"first heard of after the archive and left out since", cards[0], true, after, time.Time{}, false},
+		{"exited and left out", cards[1], true, before, time.Time{}, true},
+		{"exited and left out, heard of after an archive elsewhere", cards[1], true, after, time.Time{}, true},
+		{"exited, still listed", cards[1], false, before, time.Time{}, false},
+		{"running, left out of a partial inventory", cards[2], true, before, time.Time{}, false},
+		{"a blocking question", cards[3], true, before, time.Time{}, false},
+		{"not a Codex card", cards[4], true, before, time.Time{}, false},
+		{"another computer", cards[5], true, before, time.Time{}, false},
 	} {
-		if got := w.Ends(&tc.card.ix, tc.unlisted, tc.heard); got != tc.want {
+		if got := w.Ends(&tc.card.ix, tc.unlisted, tc.heard, tc.restoredAt); got != tc.want {
 			t.Errorf("%s: Ends = %t, want %t", tc.name, got, tc.want)
 		}
 	}
 	later := cards[0].ix
 	later.CreatedAt = at.Add(time.Minute)
-	if w.Ends(&later, true, before) {
+	if w.Ends(&later, true, before, time.Time{}) {
 		t.Error("a later question under the same id ended by the evidence of the earlier one")
 	}
-	if all := weigh(""); !all.Ends(&cards[5].ix, false, before) || !all.Ends(&cards[0].ix, false, before) {
+	if all := weigh(""); !all.Ends(&cards[5].ix, false, before, time.Time{}) || !all.Ends(&cards[0].ix, false, before, time.Time{}) {
 		t.Error("weighing every machine left out an archived session's question")
 	}
-	if (Weighed{}).Ends(&cards[0].ix, true, before) {
+	if (Weighed{}).Ends(&cards[0].ix, true, before, time.Time{}) {
 		t.Error("the zero Weighed ended a card")
 	}
 	archivedAt = at.Add(-time.Minute) // the archive is older than the question the node stamped
-	if weigh("mac-a").Ends(&cards[0].ix, false, time.Time{}) {
+	if weigh("mac-a").Ends(&cards[0].ix, false, time.Time{}, time.Time{}) {
 		t.Error("a restored question asked after the archive ended with it")
+	}
+	// A restored card whose node clock ran ahead of the hub still ends on an archive written after restore,
+	// while an archive strictly older than both the node timestamp and restore time does not end it.
+	if weigh("mac-a").Ends(&cards[0].ix, false, time.Time{}, archivedAt.Add(time.Second)) {
+		t.Error("an archive older than both restore time and node stamp ended a restored card")
+	}
+	if !weigh("mac-a").Ends(&cards[0].ix, false, time.Time{}, archivedAt) {
+		t.Error("an archive written at or after restore did not end a restored card whose node clock ran ahead")
+	}
+	// Live session aliases are passed through to the archive lookup.
+	live := card("mac-a", "live", true, true)
+	aliased := Weigh("mac-a", []weighedView{live}, func(machine, session string, aliases ...string) (time.Time, bool) {
+		if slices.Contains(aliases, "archived-alias") {
+			return archivedAt, true
+		}
+		return time.Time{}, false
+	}, func(machine, session string) (proto.Session, bool) {
+		row := proto.Session{MachineID: machine, SessionID: session}
+		row.SetAliases([]string{"archived-alias"})
+		return row, true
+	}, func(proto.Session) bool { return false })
+	if !aliased.Ends(&live.ix, false, archivedAt.Add(-time.Second), time.Time{}) {
+		t.Error("live session alias did not match archived session")
 	}
 }
 
-// A card that ended since it was added is neither saved, which would reopen its stored end, nor shown; the others
-// are saved first and then published by what they are.
-func TestPublishAddedLeavesOutACardThatEndedSinceItWasAdded(t *testing.T) {
-	at := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
-	card := func(id string) proto.Interaction {
-		ix := sampleNativeIx(at)
-		ix.ID = id
-		return ix
-	}
-	open, ended, quiet, replaced, terminal := card("open"), card("ended"), card("quiet"), card("replaced"), card("terminal")
-	terminal.TerminalOnly = true
-	pending := func(id string) (proto.Interaction, bool) {
-		switch id {
-		case "ended":
-			return proto.Interaction{}, false
-		case "replaced": // a later question took the id
-			ix := card(id)
-			ix.CreatedAt = at.Add(time.Minute)
-			return ix, true
+// The first saves of a listing's new cards are written in the listing's turn at the stored rows, so a pass that
+// ends cards with their session waits through them; a card that ended before is not saved. The pass that waited
+// is done before anything is shown, and a card it ended is neither shown nor announced.
+func TestPublishAddedSavesInItsTurnAndLetsAWaitingPassEndFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		at := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+		card := func(id string) proto.Interaction {
+			ix := sampleNativeIx(at)
+			ix.ID = id
+			return ix
 		}
-		return card(id), true
-	}
-	var got []string
-	step := func(name string) func(proto.Interaction) {
-		return func(ix proto.Interaction) { got = append(got, name+" "+ix.ID) }
-	}
-	PublishAdded([]proto.Interaction{open, ended, quiet, replaced, terminal}, map[string]bool{"quiet": true}, pending,
-		step("record"), step("tell"), step("show"), step("ask"), step("announce"))
-	want := "record open,announce open,record quiet,show quiet,ask quiet,record terminal,tell terminal"
-	if s := strings.Join(got, ","); s != want {
-		t.Errorf("published %q, want %q", s, want)
+		open, over, quiet, settled, replaced, terminal := card("open"), card("over"), card("quiet"), card("settled"), card("replaced"), card("terminal")
+		terminal.TerminalOnly = true
+		approval := card("approval")
+		approval.ToolName, approval.NativeQuestionIndices = "request_user_input", nil
+		added := []proto.Interaction{open, over, quiet, settled, replaced, terminal, approval}
+		ended := map[string]bool{"settled": true} // ended before its save
+		pending := func(id string) (proto.Interaction, bool) {
+			switch {
+			case ended[id]:
+				return proto.Interaction{}, false
+			case id == "replaced": // a later question took the id
+				ix := card(id)
+				ix.CreatedAt = at.Add(time.Minute)
+				return ix, true
+			}
+			return card(id), true
+		}
+		held := make(chan struct{}, 1)
+		turn := func() func() {
+			held <- struct{}{}
+			return func() { <-held }
+		}
+		var got []string
+		step := func(name string) func(proto.Interaction) {
+			return func(ix proto.Interaction) { got = append(got, name+" "+ix.ID) }
+		}
+		record := func(ix proto.Interaction) {
+			got = append(got, "record "+ix.ID)
+			if ix.ID != "open" {
+				return
+			}
+			go func() { // a pass finds the session of "over" over while the first card is being saved
+				defer turn()()
+				got = append(got, "pass")
+				ended["over"] = true
+			}()
+			synctest.Wait()
+			if ended["over"] {
+				t.Error("a pass ended a card while the listing's saves were being written")
+			}
+		}
+		PublishAdded(added, map[string]bool{"quiet": true}, turn, pending, record, step("tell"), step("show"), step("ask"), step("announce"))
+		want := "record open,record over,record quiet,record terminal,record approval,pass," +
+			"announce open,show quiet,ask quiet,tell terminal,announce approval"
+		if s := strings.Join(got, ","); s != want {
+			t.Errorf("published\n %q, want\n %q", s, want)
+		}
+		got = nil
+		idle := func() func() { t.Error("a listing that added nothing took the turn"); return func() {} }
+		PublishAdded(nil, nil, idle, pending, record, step("tell"), step("show"), step("ask"), step("announce"))
+		if len(got) != 0 {
+			t.Errorf("a listing that added nothing did %v", got)
+		}
+	})
+}
+
+// A card the store already has under the same occurrence was held by the manager before, so a listing that brings
+// it has no time of its own for it; any other card is first heard of now.
+func TestFirstHeardIsNowUnlessTheStoreHasTheOccurrence(t *testing.T) {
+	now := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	ix := sampleNativeIx(now.Add(-time.Hour))
+	same := func(a, b proto.Interaction) bool { return a.ID == b.ID && a.CreatedAt.Equal(b.CreatedAt) }
+	earlier := ix
+	earlier.CreatedAt = ix.CreatedAt.Add(-time.Hour)
+	for _, tc := range []struct {
+		name   string
+		stored *db.InteractionRecord
+		want   time.Time
+	}{
+		{"nothing stored", nil, now},
+		{"the same occurrence, pending", &db.InteractionRecord{Interaction: ix, Status: "pending"}, time.Time{}},
+		{"the same occurrence, ended", &db.InteractionRecord{Interaction: ix, Status: "cancelled"}, time.Time{}},
+		{"an earlier question under the id", &db.InteractionRecord{Interaction: earlier, Status: "resolved"}, now},
+	} {
+		if got := FirstHeard(now, tc.stored, ix, same); !got.Equal(tc.want) {
+			t.Errorf("%s: FirstHeard = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

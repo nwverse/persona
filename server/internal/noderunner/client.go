@@ -2,6 +2,7 @@ package noderunner
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -65,15 +66,29 @@ func dialControl(ctx context.Context, m runnerproto.Metadata) (*Client, error) {
 }
 
 func dialHandshake(ctx context.Context, m runnerproto.Metadata, hs runnerproto.Handshake) (*Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c, err := connect(ctx, m)
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { _ = c.conn.Close() })
+	if deadline, ok := ctx.Deadline(); ok {
+		capAt := time.Now().Add(5 * time.Second)
+		if capAt.Before(deadline) {
+			deadline = capAt
+		}
+		_ = c.conn.SetDeadline(deadline)
+	}
 	if err = json.NewEncoder(c.conn).Encode(hs); err == nil {
 		err = c.awaitReady()
 	}
+	if !stop() && err == nil {
+		err = cmp.Or(ctx.Err(), context.Canceled)
+	}
 	if err != nil {
-		c.conn.Close()
+		_ = c.conn.Close()
 		return nil, err
 	}
 	return c, nil
@@ -296,3 +311,6 @@ func (c *Client) Close() error {
 // InSeq is the last numbered input the host had written to the child when this client attached (0 from a host that
 // predates input sequences): a controller numbers its next input above it.
 func (c *Client) InSeq() uint64 { return c.ready.InSeq }
+
+// OutSeq is the last output event the host held when this client attached: what is replayed first ends there.
+func (c *Client) OutSeq() uint64 { return c.ready.Seq }

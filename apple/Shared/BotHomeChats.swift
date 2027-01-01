@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// Pure visibility rule for Orca bots' Home Chats in the Agents list (#42034).
 ///
@@ -8,25 +9,26 @@ import Foundation
 ///
 /// Until Bots finishes loading, when Bots is hidden, when a bot has no row in Bots (e.g. removed from Bots or
 /// belonging to another hub), or while searching (`searching == true`), the chat stays in the list so nothing is out
-/// of reach and nothing flickers at launch. Every bot session that stays in the list carries a small "Bot" mark.
+/// of reach and nothing flickers at launch. The Home Chat of a bot that is blocked on its computer is left out as well: its row
+/// in Bots stays and no longer names it (`BotBlocked`). Every bot session that stays in the list carries a small "Bot" mark.
 nonisolated enum BotHomeChats {
     /// Whether `session` is left out of the Agents list: only an open Home Chat (`bot.home == true`) when Bots is shown
     /// on this surface, the bot has a visible row pointing at this chat, and the user is not searching.
     static func omits(_ session: Session, botsShown: Bool, listedChats: Set<SessionKey>, searching: Bool = false) -> Bool {
         guard !searching, botsShown, session.isBotHome else { return false }
-        return listedChats.contains(session.key)
+        return session.isWithheld || listedChats.contains(session.key)
     }
 
     /// Removes listed bots' open Home Chats from `sessions`, preserving order.
     static func visible(_ sessions: [Session], botsShown: Bool, listedChats: Set<SessionKey>, searching: Bool = false) -> [Session] {
-        guard !searching, botsShown, !listedChats.isEmpty else { return sessions }
+        guard !searching, botsShown else { return sessions }
         return sessions.filter { !omits($0, botsShown: botsShown, listedChats: listedChats, searching: searching) }
     }
 
     /// Keys of sessions omitted by `omits`, computed once per projection to keep Needs You cards, Highlights groups,
     /// and empty workspace containers in sync without re-evaluating per row.
     static func omittedKeys(in sessions: [Session], botsShown: Bool, listedChats: Set<SessionKey>, searching: Bool = false) -> Set<SessionKey> {
-        guard !searching, botsShown, !listedChats.isEmpty else { return [] }
+        guard !searching, botsShown else { return [] }
         var out: Set<SessionKey> = []
         for session in sessions where omits(session, botsShown: botsShown, listedChats: listedChats, searching: searching) {
             out.insert(session.key)

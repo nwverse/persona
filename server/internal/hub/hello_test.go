@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -69,9 +71,9 @@ func TestHealthReportsCenterOnlyForMeshMember(t *testing.T) {
 			h := newPublicTestHub(t)
 			h.public.id = selfID
 			h.public.port, h.public.fp = 19443, "test-pin"
-			var g meshGroup
+			var g federation.Group
 			if tc.groupCenter != "" {
-				g = meshGroup{Center: tc.groupCenter, Term: 1}
+				g = federation.Group{Center: tc.groupCenter, Term: 1}
 			}
 			h.peerComponent().SetRunningGroup(tc.meshRunning, g)
 			for _, from := range []source{sourceLoopback, sourceLAN, sourcePublic} {

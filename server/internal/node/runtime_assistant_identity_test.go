@@ -13,15 +13,19 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCustomCwdRuntimeAssistantCommandGateAndBypass(t *testing.T) {
-	oldCtx := larkContextFromCLI
-	larkContextFromCLI = func(context.Context, *Node, proto.AssistantLark, larkCall) larkCardContext {
-		return larkCardContext{}
+	oldCtx := larkgate.LarkContextFromCLI
+	larkgate.LarkContextFromCLI = func(context.Context, larkgate.RelayPeer, proto.AssistantLark, larkgate.LarkCall) larkgate.LarkCardContext {
+		return larkgate.LarkCardContext{}
 	}
-	t.Cleanup(func() { larkContextFromCLI = oldCtx })
+	t.Cleanup(func() { larkgate.LarkContextFromCLI = oldCtx })
 
 	for _, tc := range []struct {
 		name     string
@@ -52,7 +56,7 @@ func TestCustomCwdRuntimeAssistantCommandGateAndBypass(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, hub := runtimeNode(t)
-			t.Cleanup(func() { n.gates().close() })
+			t.Cleanup(func() { n.gates().Close() })
 			assistantHub(hub)
 			_ = prepareRuntimeAssistantEnvironment(t, n, false)
 			n.mu.Lock()
@@ -108,7 +112,7 @@ func TestCustomCwdRuntimeAssistantCommandGateAndBypass(t *testing.T) {
 				t.Fatalf("assistant.send failed: %v", err)
 			}
 
-			st, ok := n.state.get(tc.sid)
+			st, ok := recordtest.Get(n.state, tc.sid)
 			if !ok || !st.RuntimeAssistant {
 				t.Fatalf("state for %s = (%+v, %v), want RuntimeAssistant=true", tc.sid, st, ok)
 			}
@@ -120,15 +124,15 @@ func TestCustomCwdRuntimeAssistantCommandGateAndBypass(t *testing.T) {
 			}
 
 			// Persisted RuntimeAssistant survives partial put and state.load merge.
-			n.state.put(tc.sid, sessionState{Launcher: tc.launcher, Cwd: customCwd, AppMode: proto.ModeBypass})
-			if stAfter, _ := n.state.get(tc.sid); !stAfter.RuntimeAssistant {
-				t.Fatalf("stateFile.put cleared RuntimeAssistant: %+v", stAfter)
+			recordtest.Put(n.state, tc.sid, recordtest.Row{Launcher: tc.launcher, Cwd: customCwd, AppMode: proto.ModeBypass})
+			if stAfter, _ := recordtest.Get(n.state, tc.sid); !stAfter.RuntimeAssistant {
+				t.Fatalf("a whole write cleared RuntimeAssistant: %+v", stAfter)
 			}
-			reloaded := newState()
-			reloaded.put(tc.sid, sessionState{Launcher: tc.launcher, Cwd: customCwd})
-			reloaded.merge(map[string]sessionState{tc.sid: {Launcher: tc.launcher, Cwd: customCwd, RuntimeAssistant: true}})
-			if stMerged, _ := reloaded.get(tc.sid); !stMerged.RuntimeAssistant {
-				t.Fatalf("stateFile.merge dropped RuntimeAssistant: %+v", stMerged)
+			reloaded := newRecords()
+			recordtest.Put(reloaded, tc.sid, recordtest.Row{Launcher: tc.launcher, Cwd: customCwd})
+			recordtest.Load(reloaded, map[string]recordtest.Row{tc.sid: {Launcher: tc.launcher, Cwd: customCwd, RuntimeAssistant: true}})
+			if stMerged, _ := recordtest.Get(reloaded, tc.sid); !stMerged.RuntimeAssistant {
+				t.Fatalf("a load dropped RuntimeAssistant: %+v", stMerged)
 			}
 
 			ask := func(t *testing.T, sid, command string) (proto.Resolution, []proto.Interaction) {
@@ -198,7 +202,7 @@ func TestCustomCwdRuntimeAssistantCommandGateAndBypass(t *testing.T) {
 			})
 
 			t.Run("forked custom-cwd runtime assistant preserves RuntimeAssistant identity", func(t *testing.T) {
-				row, owner, ok := n.runtimes.rowOf(tc.sid)
+				row, owner, ok := n.runtimes.RowOf(tc.sid)
 				if !ok || owner == nil {
 					t.Fatalf("missing runtime row for %s", tc.sid)
 				}
@@ -206,7 +210,7 @@ func TestCustomCwdRuntimeAssistantCommandGateAndBypass(t *testing.T) {
 				if err != nil {
 					t.Fatalf("forkOnRuntime failed: %v", err)
 				}
-				forkState, ok := n.state.get(forkID)
+				forkState, ok := recordtest.Get(n.state, forkID)
 				if !ok || !forkState.RuntimeAssistant {
 					t.Fatalf("forked state = (%+v, %v), want RuntimeAssistant=true", forkState, ok)
 				}
@@ -228,7 +232,7 @@ func TestCustomCwdRuntimeAssistantMCPIdentity(t *testing.T) {
 	}
 
 	const asstSID = "agy-custom-cwd-mcp-1"
-	n.state.put(asstSID, sessionState{
+	recordtest.Put(n.state, asstSID, recordtest.Row{
 		Launcher:         agyAgent,
 		Cwd:              customCwd,
 		Origin:           "user",
@@ -236,17 +240,13 @@ func TestCustomCwdRuntimeAssistantMCPIdentity(t *testing.T) {
 		RuntimeAssistant: true,
 	})
 
-	h := n.runtimes.add(nil)
-	h.ready = true
-	h.hello.Runtime = agyRuntimeID
-	h.hello.Agent = agyAgent
-	h.hello.Caps.Assistant = true
-	h.pid = 100
-	n.runtimes.setSessions(h, []proto.Session{
+	runtimePID, workerPID := os.Getppid(), os.Getpid()
+	h := linkAgy(t, n.runtimes, runtimePID, "", "")
+	n.runtimes.SetSessions(h, []proto.Session{
 		{SessionID: asstSID, Agent: agyAgent, Cwd: customCwd, Status: proto.StatusIdle},
 	})
 
-	parents := map[int]int{300: 200, 200: 100, 100: 1}
+	parents := map[int]int{7000300: workerPID, workerPID: runtimePID, runtimePID: 1}
 	parent := func(pid int) (int, error) {
 		if p, ok := parents[pid]; ok {
 			return p, nil
@@ -255,30 +255,28 @@ func TestCustomCwdRuntimeAssistantMCPIdentity(t *testing.T) {
 	}
 
 	// Process tree path (runtime -> worker -> MCP server).
-	gotID, gotRT, ok := n.mcpAssistantOf(300, nil, parent, asstSID)
+	gotID, gotRT, ok := n.assistantCallers().MCPAssistantOf(7000300, nil, parent, asstSID)
 	if !ok || gotRT != h || gotID != asstSID {
 		t.Fatalf("mcpAssistantOf(runtime tree) = (%q, %v, %v), want (%q, h, true)", gotID, gotRT, ok, asstSID)
 	}
 
 	// Verified runtime worker force-binding path (even if caller supplies a different session_id).
-	h.mu.Lock()
-	h.assistantPIDs = map[string]int{asstSID: 200}
-	h.mu.Unlock()
-	gotID, gotRT, ok = n.mcpAssistantOf(300, nil, parent, "agy-other-session")
+	n.runtimes.SetAssistantPIDs(h, map[string]int{asstSID: workerPID}, anySession)
+	gotID, gotRT, ok = n.assistantCallers().MCPAssistantOf(7000300, nil, parent, "agy-other-session")
 	if !ok || gotRT != h || gotID != asstSID {
 		t.Fatalf("mcpAssistantOf(worker lineage) = (%q, %v, %v), want (%q, h, true)", gotID, gotRT, ok, asstSID)
 	}
 
-	// Fallback path where OS peer PID is unavailable (errNoPeer).
-	gotID, gotRT, ok = n.mcpAssistantOf(0, errNoPeer, parent, asstSID)
+	// Fallback path where OS peer PID is unavailable (localrpc.ErrNoPeer).
+	gotID, gotRT, ok = n.assistantCallers().MCPAssistantOf(0, localrpc.ErrNoPeer, parent, asstSID)
 	if !ok || gotRT != h || gotID != asstSID {
-		t.Fatalf("mcpAssistantOf(errNoPeer) = (%q, %v, %v), want (%q, h, true)", gotID, gotRT, ok, asstSID)
+		t.Fatalf("mcpAssistantOf(localrpc.ErrNoPeer) = (%q, %v, %v), want (%q, h, true)", gotID, gotRT, ok, asstSID)
 	}
 
 	// Runtime socket mcp.call also preserves assistant=true for custom-cwd runtime assistants.
 	host := dialRuntime(t, n, agyCompanionHello())
 	const liveSID = "agy-custom-cwd-sock-1"
-	n.state.put(liveSID, sessionState{
+	recordtest.Put(n.state, liveSID, recordtest.Row{
 		Launcher:         agyAgent,
 		Cwd:              customCwd,
 		Origin:           "user",
@@ -291,7 +289,7 @@ func TestCustomCwdRuntimeAssistantMCPIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "live custom-cwd session listed", func() bool {
-		_, _, ok := n.runtimes.rowOf(liveSID)
+		_, _, ok := n.runtimes.RowOf(liveSID)
 		return ok
 	})
 	var res proto.ToolResult
@@ -318,14 +316,14 @@ func TestCustomCwdRuntimeAssistantMCPIdentity(t *testing.T) {
 }
 
 func TestRuntimeAssistantIdentitySecurityBoundaries(t *testing.T) {
-	oldCtx := larkContextFromCLI
-	larkContextFromCLI = func(context.Context, *Node, proto.AssistantLark, larkCall) larkCardContext {
-		return larkCardContext{}
+	oldCtx := larkgate.LarkContextFromCLI
+	larkgate.LarkContextFromCLI = func(context.Context, larkgate.RelayPeer, proto.AssistantLark, larkgate.LarkCall) larkgate.LarkCardContext {
+		return larkgate.LarkCardContext{}
 	}
-	t.Cleanup(func() { larkContextFromCLI = oldCtx })
+	t.Cleanup(func() { larkgate.LarkContextFromCLI = oldCtx })
 
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().close() })
+	t.Cleanup(func() { n.gates().Close() })
 	n.dir = filepath.Join(n.home, ".persona")
 	assistantHub(hub)
 	_ = prepareRuntimeAssistantEnvironment(t, n, false)
@@ -345,15 +343,12 @@ func TestRuntimeAssistantIdentitySecurityBoundaries(t *testing.T) {
 
 	hello := agyCompanionHello()
 	hello["caps"].(map[string]any)["assistant_environment"] = true
-	fr := dialRuntime(t, n, hello)
-	var conn *runtimeConn
+	fr := dialRuntimeAs(t, n, "", 100, true, hello)
+	var conn *runtimeowner.Conn
 	waitFor(t, "agy runtime ready", func() bool {
 		conn = n.runtimeOf(agyAgent)
-		return conn != nil && conn.ready
+		return conn != nil && conn.Facts().Ready()
 	})
-	conn.mu.Lock()
-	conn.pid = 100
-	conn.mu.Unlock()
 
 	const (
 		regularAgentSID = "agy-regular-agent-1"
@@ -365,16 +360,14 @@ func TestRuntimeAssistantIdentitySecurityBoundaries(t *testing.T) {
 		inboxSID        = "agy-inbox-custom-1"
 	)
 
-	n.state.put(regularAgentSID, sessionState{Launcher: agyAgent, Cwd: customCwd})
-	n.state.put(livePaneSID, sessionState{Launcher: agyAgent, Cwd: customCwd, RuntimeAssistant: true})
-	n.mu.Lock()
-	n.agents[livePaneSID] = host.Agent{PaneID: "w1:p1", Cwd: customCwd}
-	n.mu.Unlock()
-	n.state.put(statePaneSID, sessionState{Launcher: agyAgent, Cwd: customCwd, Pane: "w1:p2", RuntimeAssistant: true})
-	n.state.put(taskOnlySID, sessionState{Launcher: agyAgent, Cwd: customCwd, TaskExecution: true})
-	n.state.put(extGuestSID, sessionState{Launcher: agyAgent, Cwd: customCwd, Guest: []string{"agent_read"}})
-	n.state.put(rtGuestSID, sessionState{Launcher: agyAgent, Cwd: customCwd, Guest: []string{"agent_read"}, RuntimeAssistant: true})
-	n.state.put(inboxSID, sessionState{Launcher: agyAgent, Cwd: customCwd, AppMode: proto.ModeDefault, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true})
+	recordtest.Put(n.state, regularAgentSID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd})
+	recordtest.Put(n.state, livePaneSID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd, RuntimeAssistant: true})
+	seedLiveAgent(n, livePaneSID, host.Agent{PaneID: "w1:p1", Cwd: customCwd})
+	recordtest.Put(n.state, statePaneSID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd, Pane: "w1:p2", RuntimeAssistant: true})
+	recordtest.Put(n.state, taskOnlySID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd, TaskExecution: true})
+	recordtest.Put(n.state, extGuestSID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd, Guest: []string{"agent_read"}})
+	recordtest.Put(n.state, rtGuestSID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd, Guest: []string{"agent_read"}, RuntimeAssistant: true})
+	recordtest.Put(n.state, inboxSID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd, AppMode: proto.ModeDefault, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true})
 	n.noteModes(regularAgentSID, proto.ModeBypass, "")
 	n.noteModes(rtGuestSID, proto.ModeBypass, "")
 	n.noteModes(inboxSID, proto.ModeDefault, "")
@@ -392,7 +385,7 @@ func TestRuntimeAssistantIdentitySecurityBoundaries(t *testing.T) {
 	}
 	waitFor(t, "all security fixture sessions listed", func() bool {
 		for _, id := range []string{regularAgentSID, livePaneSID, statePaneSID, taskOnlySID, extGuestSID, rtGuestSID, inboxSID} {
-			if _, _, ok := n.runtimes.rowOf(id); !ok {
+			if _, _, ok := n.runtimes.RowOf(id); !ok {
 				return false
 			}
 		}
@@ -424,11 +417,11 @@ func TestRuntimeAssistantIdentitySecurityBoundaries(t *testing.T) {
 			if n.runtimeAssistant(tc.sid) {
 				t.Fatalf("runtimeAssistant(%q) = true, want false", tc.sid)
 			}
-			if gotID, gotRT, ok := n.mcpAssistantOf(300, nil, parent, tc.sid); ok || gotID != "" || gotRT != nil {
+			if gotID, gotRT, ok := n.assistantCallers().MCPAssistantOf(300, nil, parent, tc.sid); ok || gotID != "" || gotRT != nil {
 				t.Fatalf("mcpAssistantOf(%q) = (%q, %v, %v), want denied", tc.sid, gotID, gotRT, ok)
 			}
-			if gotID, gotRT, ok := n.mcpAssistantOf(0, errNoPeer, parent, tc.sid); ok || gotID != "" || gotRT != nil {
-				t.Fatalf("mcpAssistantOf(errNoPeer, %q) = (%q, %v, %v), want denied", tc.sid, gotID, gotRT, ok)
+			if gotID, gotRT, ok := n.assistantCallers().MCPAssistantOf(0, localrpc.ErrNoPeer, parent, tc.sid); ok || gotID != "" || gotRT != nil {
+				t.Fatalf("mcpAssistantOf(localrpc.ErrNoPeer, %q) = (%q, %v, %v), want denied", tc.sid, gotID, gotRT, ok)
 			}
 		})
 	}

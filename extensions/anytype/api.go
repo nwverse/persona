@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -35,10 +34,6 @@ var (
 	errRateLimited       = errors.New("Anytype rate limit reached; try again later")
 	errServer            = errors.New("Anytype returned an unexpected response")
 	errOversizedResponse = errors.New("Anytype returned an oversized response")
-
-	bearerSecretRe   = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
-	basicSecretRe    = regexp.MustCompile(`(?i)\bBasic\s+\S+`)
-	urlCredentialsRe = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@"']+(@)`)
 )
 
 type searchRequest struct {
@@ -74,16 +69,6 @@ func validAPIKey(token string) bool {
 		}
 	}
 	return true
-}
-
-func redactSecrets(text, token string) string {
-	if token != "" {
-		text = strings.ReplaceAll(text, token, "[REDACTED]")
-	}
-	text = bearerSecretRe.ReplaceAllString(text, "Bearer [REDACTED]")
-	text = basicSecretRe.ReplaceAllString(text, "Basic [REDACTED]")
-	text = urlCredentialsRe.ReplaceAllString(text, "${1}[REDACTED]${2}")
-	return sanitizeSingleLine(text)
 }
 
 func sanitizeTransportError(ctx context.Context, err error, token string) error {
@@ -130,6 +115,9 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	httpClient := ext.CloneNoRedirectClient(c.http)
 	res, err := httpClient.Do(req)
 	if err != nil {
+		if res != nil && res.Body != nil {
+			_ = res.Body.Close()
+		}
 		return sanitizeTransportError(ctx, err, c.token)
 	}
 	defer res.Body.Close()

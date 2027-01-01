@@ -7,6 +7,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/push"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -14,7 +16,7 @@ import (
 // manager while the hub is away"). Each item is delivered once; its notification result accompanies the acknowledgment.
 func init() {
 	handleTypedBus(assistantwire.OutboxMethod, assistantwire.MethodOutbox+": ", func(h *Hub, ctx context.Context, c *busConn, p assistantwire.Outbox) (assistantwire.OutboxResult, error) {
-		if h.drQuarantined() {
+		if h.admin.dr.Quarantined() {
 			return assistantwire.OutboxResult{}, &rpc.Error{Code: h.admin.dr.ErrorCode(), Message: "hub is in disaster-recovery quarantine safe mode"}
 		}
 		from := c.managerID()
@@ -28,7 +30,7 @@ func init() {
 				if paused {
 					break // writes are paused: leave this and the rest for retry after resume
 				}
-				var delivery *pushOutcome
+				var delivery *push.Outcome
 				var err error
 				if first {
 					switch {
@@ -42,7 +44,7 @@ func init() {
 					res := clientop.UnknownOutboxResult()
 					if err == nil {
 						if first {
-							res = notifyAnswer(delivery)
+							res = pushburst.NotifyAnswer(delivery)
 							h.handedOver.RememberResult(ctx, h.store, from, it.ID, res, h.logf)
 						} else {
 							cached, ok, rerr := h.handedOver.RecallResult(ctx, h.store, from, it.ID, h.logf)

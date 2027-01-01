@@ -207,7 +207,7 @@ func (n *Service) ownedWorktreeOccupant(ctx context.Context, path string) string
 	if n.agentRunsIn(path) {
 		return "worktree_in_use"
 	}
-	if n.host.WorkspaceTerminalIn(path) {
+	if n.WorkspaceTerminalIn(path) {
 		return "worktree_terminal_open"
 	}
 	if busy, err := n.host.ProcessBusy(ctx, path); err != nil {

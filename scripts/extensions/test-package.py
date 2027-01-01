@@ -194,10 +194,13 @@ class LooksPackageTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         m = json.loads((tmp / 'extensions' / 'custom-looks' / manifest.NEW).read_text())
         wanted = {p for _, p, _ in manifest.referenced(m)}
-        self.assertEqual(len(wanted - {m.get('icon')}), 54)  # six looks, four avatar sizes and five dot states each
+        self.assertEqual(len(wanted - {m.get('icon')}), 62)  # six 4-size looks (54) + nwverse 3-size default tier (8)
         with tarfile.open(tmp / 'dist' / ('custom-looks-%s.tar.gz' % m['version']), 'r:gz') as t:
             files = {n.name.split('/', 1)[1] for n in t.getmembers() if n.isfile()}
         self.assertLessEqual(wanted, files)
+        self.assertIn('looks/nwverse/persona.json', files)
+        self.assertIn('looks/nwverse/tiers/cosmic/persona.json', files)
+        self.assertIn('looks/nwverse/pet/pet.json', files)
         self.assertFalse([f for f in files if not f.startswith(('looks/', 'assets/')) and f not in (manifest.NEW, manifest.OLD)])
 
 
@@ -1176,6 +1179,18 @@ if 'build:source' in sys.argv:
         self.assertFalse(archive.with_name(archive.name + '.sha256.tmp').exists())
         expected = hashlib.sha256(archive.read_bytes()).hexdigest()
         self.assertEqual(sha_file.read_text(encoding='ascii'), f'{expected}  {archive.name}\n')
+
+    def test_package_platforms_rejects_unsafe_platform_keys_and_package_sh_does_not_glob(self):
+        bad_manifest = dict(self.source, runtime={'command': {'*': 'bin/a', 'linux-amd64': 'bin/b'}})
+        with self.assertRaisesRegex(ValueError, 'platform'):
+            catalog.package_platforms(bad_manifest)
+        (self.src / manifest.NEW).write_text(json.dumps(bad_manifest))
+        # Plant a symlink matching an unrelated root filename; if package.sh glob-expands *, it would touch it.
+        (self.dist / f'reader-1.0.0__extensions.tar.gz').symlink_to(self.tmp / 'nonexistent')
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('refusing a symlink as package output: reader-1.0.0__extensions.tar.gz',
+                         result.stderr + result.stdout)
 
 
 if __name__ == '__main__':

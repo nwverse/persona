@@ -46,7 +46,6 @@ export interface HealthMigrationInstallation {
   grants_complete: boolean;
   contributions_complete: boolean;
   converter_supported: boolean;
-  supported_formats?: number[];
   problem?: string;
 }
 
@@ -135,6 +134,8 @@ export interface HealthClaimView {
   claim_evidence?: HealthClaimEvidenceView;
   installation?: HealthMigrationInstallation;
   claim_available: boolean;
+  reconnect?: { source: string; request_id: string };
+  reconnect_blocker?: string;
   blockers?: string[];
   migration_tables?: string[];
   preflight?: HealthMigrationPreflightReport;
@@ -166,6 +167,8 @@ export interface HealthClaimExecuteResponse {
   epoch?: number;
   migration_id?: string;
   warning?: string;
+  /** What is left to know about the extension's program after a committed takeover. */
+  guidance?: string[];
 }
 
 export interface HealthClaimAbortResponse {
@@ -180,6 +183,8 @@ const claimBase = (id: string) => `/extensions/${enc(id)}/-/health-claim`;
 export function isOfficialHealthExtension(d: HubExtensionDetail | null | undefined): boolean {
   if (!d || d.id !== HEALTH_EXTENSION_ID) return false;
   if (d.source !== "installed" || d.attached || d.read_only) return false;
+  if (d.official_package !== undefined) return d.official_package === true;
+  if (d.market_signature?.state) return d.market_signature.state === "official";
   const market = marketOf(d.origin) || d.market || "";
   return market === "official";
 }
@@ -251,6 +256,14 @@ export function getHealthClaimStatus(
   return readJson<HealthClaimView>(claimBase(id), client, signal);
 }
 
+export function reconnectHealthRecords(
+  id: string,
+  offer: NonNullable<HealthClaimView["reconnect"]>,
+  client?: ScopedAssistantClient,
+): Promise<{ restored: boolean }> {
+  return postJson(`${claimBase(id)}/reconnect`, offer, client);
+}
+
 export function getHealthClaimPreflight(
   id: string,
   backup?: HealthMigrationBackupEvidence | null,
@@ -318,6 +331,12 @@ function safeCodeKey(code: string): string {
 export function healthClaimCheckLabel(code: string): string {
   const key = `settings-extensions.health_claim_check_${safeCodeKey(code)}`;
   return hasKey(key) ? t(key) : t("settings-extensions.health_claim_check_unknown", { code });
+}
+
+/** What the owner can do about a failed check, "" when its label says enough. */
+export function healthClaimCheckFix(code: string): string {
+  const key = `settings-extensions.health_claim_fix_${safeCodeKey(code)}`;
+  return hasKey(key) ? t(key) : "";
 }
 
 export function healthClaimGuidanceLabel(code: string): string {

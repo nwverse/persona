@@ -45,6 +45,14 @@ const SECTION_BY_REGION = new Map([
   ['core/files.preview-toolbar', 'filePreview'],
   ['core/files.browser-toolbar', 'fileBrowser'],
   ['core/files.workspace-tabs', 'workspaceTabs'],
+  ['core/conversation.header-overflow', 'headerOverflow'],
+  ['core/conversation.header-actions', 'headerActions'],
+  ['core/navigation.sidebar-header', 'sidebarHeader'],
+  ['core/navigation.drawer-actions', 'drawerActions'],
+  ['core/shell.peer-menu', 'peerMenu'],
+  ['core/spaces.assistant-menu', 'assistantMenu'],
+  ['core/knowledge.toolbar', 'knowledgeToolbar'],
+  ['core/devices.actions', 'deviceActions'],
 ]);
 
 const EXPECTED_COUNT_RULE = new Map([
@@ -65,6 +73,14 @@ const EXPECTED_COUNT_RULE = new Map([
   ['core/inbox.detail-toolbar', 'overflow'],
   ['core/tasks.board-toolbar', 'truncate'],
   ['core/tasks.detail-toolbar', 'overflow'],
+  ['core/conversation.header-overflow', 'none'],
+  ['core/conversation.header-actions', 'none'],
+  ['core/navigation.sidebar-header', 'overflow'],
+  ['core/navigation.drawer-actions', 'none'],
+  ['core/shell.peer-menu', 'none'],
+  ['core/spaces.assistant-menu', 'none'],
+  ['core/knowledge.toolbar', 'none'],
+  ['core/devices.actions', 'overflow'],
 ]);
 
 /**
@@ -275,8 +291,8 @@ test('every generated Harmony region and scope matches unadopted runtime resolut
   // Assert every region & scope in HARMONY_UI_PLACEMENTS_RELEASED is verified (or skipped with reason).
   const allKeys = new Set(HARMONY_UI_PLACEMENTS_RELEASED.map(r => `${r.regionId}@${r.scope}`));
   assert.equal(checked.size + SKIPPED_REGIONS.size, allKeys.size);
-  assert.equal(seenRegions.size, 17);
+  assert.equal(seenRegions.size, 25);
   // Also confirm every secondary section registered in SecondaryPlacements.ts is covered by the catalog.
-  const registeredSections = ['sidebar', 'inbox', 'tasks', 'agents', 'terminal', 'files'].flatMap(secondaryPlacementSections);
+  const registeredSections = ['sidebar', 'inbox', 'tasks', 'agents', 'terminal', 'files', 'headerMenu', 'shell', 'devices'].flatMap(secondaryPlacementSections);
   assert.deepEqual(new Set(SECTION_BY_REGION.values()), new Set(registeredSections));
 });

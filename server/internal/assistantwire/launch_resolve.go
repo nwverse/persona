@@ -27,6 +27,7 @@ type DispatchStartArgs struct {
 	Capability           string                `json:"capability"`
 	Tier                 string                `json:"tier"`
 	PlacementConstraints *PlacementConstraints `json:"placement_constraints"`
+	ToolEnv              map[string]string     `json:"tool_env,omitempty"`
 	MessageID            DispatchMessageID     `json:"message_id"`
 	Worktree             struct {
 		Branch string `json:"branch"`
@@ -72,6 +73,10 @@ type LaunchDraftInput struct {
 	// ReadonlyElsewhere lets read-only work whose role has no Agent that enforces it on this computer run on another one
 	// there that does (ReadonlyFallbackOutsideRole). It never makes the work writable. Never read from a request.
 	ReadonlyElsewhere bool `json:"-"`
+	// PipelineReview marks the review or verification of a trusted collaboration pipeline. It runs on the Agent it is
+	// configured with: held to read-only where that Agent can be, else by its instructions alone (ReadonlyModeInstructions).
+	// The caller decides it, never a request: a visitor's, an inbox's or an explicitly read-only task keeps the hard guard.
+	PipelineReview bool `json:"-"`
 }
 
 // LaunchDefaultsInput carries one defaults layer (SpaceDefault, ModelConfig, or parent Custody) into launchadapt.Facts.
@@ -209,8 +214,13 @@ type ResolvedLaunchWire struct {
 	ReadonlyFallback    *ReadonlyFallbackWire      `json:"readonly_fallback,omitempty"`
 	Sources             LaunchSourcesWire          `json:"sources"`
 	Notices             []LaunchNoticeWire         `json:"notices,omitempty"`
-	// ReadonlyMode records the assistant policy at launch resolution. Empty and unknown values retain sandbox enforcement.
+	// ReadonlyMode records the assistant policy at launch resolution, or for a pipeline review what really holds its Agent
+	// back. Empty and unknown values retain sandbox enforcement.
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
+	// PipelineReview is the draft's: a computer that refuses to enforce read-only leaves the review to its instructions.
+	PipelineReview bool `json:"-"`
+	// ReviewModeLimit is the most a review on instructions alone may start in, the mode of the work it reviews.
+	ReviewModeLimit string `json:"-"`
 }
 
 // TaskCardBody carries a task wake or the launch binding recorded before its session exists.
@@ -343,6 +353,14 @@ func (r ResolvedLaunchWire) DefaultsInput() LaunchDefaultsInput {
 
 // SameExplicitChoices reports whether r and other agree on every dimension explicitly requested by the caller.
 func (r ResolvedLaunchWire) SameExplicitChoices(other ResolvedLaunchWire) bool {
+	return r.SameExplicitChoicesForModel(other, "")
+}
+
+// SameExplicitChoicesForModel reports whether r and other agree on every dimension explicitly requested by the caller.
+// For Claude launches, a tier alias (opus, sonnet, haiku, fable) resolving to or from a concrete Claude model of the
+// same tier — or refreshing to another concrete model of that same tier when requestedModel is that alias — is treated
+// as the same choice as long as the [1m] context-window marker matches.
+func (r ResolvedLaunchWire) SameExplicitChoicesForModel(other ResolvedLaunchWire, requestedModel string) bool {
 	if proto.IsAgyAccountLauncher(r.LegacyLauncher) && (r.Machine != other.Machine || r.LegacyLauncher != other.LegacyLauncher) {
 		return false
 	}
@@ -362,7 +380,7 @@ func (r ResolvedLaunchWire) SameExplicitChoices(other ResolvedLaunchWire) bool {
 	if r.Sources.Channel == "explicit" && r.Channel != other.Channel && !standIn && !(sameLegacy && (r.Runtime == "unknown" || other.Runtime == "unknown")) {
 		return false
 	}
-	if r.Sources.Model == "explicit" && r.Model != other.Model {
+	if r.Sources.Model == "explicit" && !sameExplicitResolvedModel(r, other, requestedModel) {
 		return false
 	}
 	if r.Sources.Effort == "explicit" && r.Effort != other.Effort {
@@ -374,16 +392,120 @@ func (r ResolvedLaunchWire) SameExplicitChoices(other ResolvedLaunchWire) bool {
 	return true
 }
 
+func sameExplicitResolvedModel(r, other ResolvedLaunchWire, requestedModel string) bool {
+	if r.Model == other.Model {
+		return true
+	}
+	if r.Runtime != "claude" || other.Runtime != "claude" {
+		return false
+	}
+	if hasOneMillionMarker(cmp.Or(r.WireModel, r.Model)) != hasOneMillionMarker(cmp.Or(other.WireModel, other.Model)) {
+		return false
+	}
+	rTier := claudeTierAliasBase(r.Model)
+	oTier := claudeTierAliasBase(other.Model)
+	if rTier != "" && oTier != "" {
+		return rTier == oTier
+	}
+	if rTier != "" {
+		return claudeModelMatchesTier(other.Model, rTier)
+	}
+	if oTier != "" {
+		return claudeModelMatchesTier(r.Model, oTier)
+	}
+	if reqTier := claudeTierAliasBase(requestedModel); reqTier != "" {
+		return claudeModelMatchesTier(r.Model, reqTier) && claudeModelMatchesTier(other.Model, reqTier)
+	}
+	return false
+}
+
+func hasOneMillionMarker(id string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(id)), proto.OneMillionSuffix)
+}
+
+func claudeTierAliasBase(id string) string {
+	switch strings.ToLower(proto.TrimModelWindow(strings.TrimSpace(id))) {
+	case "opus":
+		return "opus"
+	case "sonnet":
+		return "sonnet"
+	case "haiku":
+		return "haiku"
+	case "fable":
+		return "fable"
+	default:
+		return ""
+	}
+}
+
+func claudeModelMatchesTier(model, tier string) bool {
+	base := strings.ToLower(proto.TrimModelWindow(strings.TrimSpace(model)))
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = base[idx+1:]
+	}
+	if base == "" {
+		return false
+	}
+	if base == tier {
+		return true
+	}
+	if !strings.HasPrefix(base, "claude") && !strings.HasPrefix(base, tier) {
+		return false
+	}
+	tokens := strings.FieldsFunc(base, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == ' '
+	})
+	matched := false
+	for _, tok := range tokens {
+		if tok == "opusplan" {
+			return false
+		}
+		if tok == tier || (strings.HasPrefix(tok, tier) && len(tok) > len(tier) && tok[len(tier)] >= '0' && tok[len(tier)] <= '9') {
+			matched = true
+			continue
+		}
+		if tok == "opus" || tok == "sonnet" || tok == "haiku" || tok == "fable" {
+			return false
+		}
+	}
+	return matched
+}
+
+// ReadonlyModeInstructions is the ReadonlyMode of a pipeline review whose own Agent cannot be held to read-only on its
+// computer: only its instructions keep it from writing. A hub from before this value reads it as enforced.
+const ReadonlyModeInstructions = "instructions"
+
 // WithReadonlyMode records the assistant policy without changing the other resolved choices.
 func (r ResolvedLaunchWire) WithReadonlyMode(mode string) ResolvedLaunchWire {
 	r.ReadonlyMode = mode
 	return r
 }
 
-// PromptOnlyReadonly reports whether a read-only Claude Code or Codex launch explicitly uses instructions alone.
-// Other read-only launches require hard protection.
+// FollowReadonlyMode records the policy for an Agent that replaces or resumes the one launched as prior (zero: nothing
+// recorded). Only work that already ran on instructions alone follows the setting. Every other launch keeps an empty
+// mode, which is enforced. A session that resumes although its launch could not be resolved again names no capability,
+// and keeps the guard that prior needs.
+func (r ResolvedLaunchWire) FollowReadonlyMode(prior ResolvedLaunchWire, setting string) ResolvedLaunchWire {
+	if prior.ReadonlyMode == ReadonlyModeInstructions { // what its Agent can do decides, not the setting
+		if r.ReadonlyMode == "" {
+			r.ReadonlyMode = ReadonlyModeInstructions
+		}
+		return r
+	}
+	if prior.PromptOnlyReadonly() {
+		r, prior = r.WithReadonlyMode(setting), prior.WithReadonlyMode(setting)
+	}
+	if r.Capability == "" && prior.EnforcesReadonly() {
+		r.Capability = prior.Capability
+	}
+	return r
+}
+
+// PromptOnlyReadonly reports whether a read-only launch runs on instructions alone: Claude Code or Codex under the
+// owner's setting, or a pipeline review whose Agent cannot be held. Other read-only launches require hard protection.
 func (r ResolvedLaunchWire) PromptOnlyReadonly() bool {
-	return r.Capability == "readonly" && r.ReadonlyMode == "prompt" && (r.Runtime == "claude" || r.Runtime == "codex")
+	return r.Capability == "readonly" && (r.ReadonlyMode == ReadonlyModeInstructions ||
+		r.ReadonlyMode == "prompt" && (r.Runtime == "claude" || r.Runtime == "codex"))
 }
 
 // EnforcesReadonly reports whether the resolved readonly capability requires the node's hard dispatch guard.
@@ -474,6 +596,9 @@ type LaunchRefusalError struct {
 	Launcher  string            `json:"launcher,omitempty"`
 	Available []string          `json:"available,omitempty"`
 	Cause     error             `json:"-"`
+	// RecheckLaunchers identifies successor candidates on this machine only.
+	// Launcher separately authorizes placement recovery on other machines.
+	RecheckLaunchers []string `json:"-"`
 }
 
 func (e *LaunchRefusalError) Error() string { return e.Message }

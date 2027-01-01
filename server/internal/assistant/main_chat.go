@@ -41,9 +41,8 @@ func (v Settings) mainSelection() mainchat.Selection {
 }
 
 func (v Settings) mainProfile() mainchat.Profile {
-	idle := idleAutoRotateOf(v)
 	return mainchat.NewProfile(v.mainSelection(), v.MachineID, v.Launcher,
-		mainchat.NewRotationPolicy(idle.enabled, idle.minutes, idle.turns, idle.days), v.MainHandoffSkipsBackground)
+		v.Rotation.Policy(), v.MainHandoffSkipsBackground)
 }
 
 // changeMain applies change to v; an error discards the whole edit.
@@ -145,7 +144,7 @@ func (h mainChatHost) Compaction(ref maincompact.Ref) (bool, time.Time, time.Tim
 	return h.s.mainAutoCompact.Activity(ref)
 }
 
-func (h mainChatHost) Queued(id string) int { return h.s.queuedFor(id) }
+func (h mainChatHost) Queued(id string) int { return h.s.relays.QueueCount(id) }
 
 func (h mainChatHost) InMeetingTurn(machine, id string) bool {
 	return h.s.meetingHooks().TurnNow(machine, id)
@@ -201,7 +200,7 @@ func (s *Service) confirmedMainMachine(ctx context.Context, v Settings) string {
 	}
 	if v.MainMachineID != "" {
 		if s.fleetOn() {
-			if m, ok := s.fleetMachine(v.MainMachineID); ok {
+			if m, ok := s.fleetMachineByID(v.MainMachineID, false); ok {
 				return m.ID
 			}
 		}

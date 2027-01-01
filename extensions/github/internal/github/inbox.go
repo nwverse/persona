@@ -3,7 +3,9 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -22,23 +24,29 @@ import (
 // per PR / issue. Polled (the hub has no public address for webhooks) at the pace GitHub asks for.
 
 type inboxState struct {
-	mu           sync.Mutex
-	things       map[string]*connector.InboxThing // by thread
-	seen         map[string]string                // notification id -> the updated_at already read
-	lastModified string                           // of the last notifications answer, for If-Modified-Since
-	lastPoll     time.Time                        // start of the last successful notification scan
-	fullAt       time.Time                        // start of the last full scan
-	ci           map[string]*ciMeta               // CI items, by thread (rules.go)
-	repos        map[string]repoMeta              // repositories' default branches (rules.go)
-	messages     map[string]inboxMessageRecord
-	optionsGen   uint64
-	loadedFor    string
-	loadedScope  string
-	restored     bool
-	dirty        bool
+	mu             sync.Mutex
+	things         map[string]*connector.InboxThing // by thread
+	seen           map[string]string                // notification id -> the updated_at already read
+	lastModified   string                           // of the last notifications answer, for If-Modified-Since
+	lastPoll       time.Time                        // start of the last successful notification scan
+	fullAt         time.Time                        // start of the last full scan
+	ci             map[string]*ciMeta               // CI items, by thread (rules.go)
+	repos          map[string]repoMeta              // repositories' default branches (rules.go)
+	marks          map[string]*readMark             // by thread: whether its thing was read on GitHub (memory only)
+	billingAt      map[string]time.Time             // owner -> last emitted ci-billing notification time
+	billingThreads map[string]bool                  // original ci:repo@branch threads folded into ci-billing
+	messages       map[string]inboxMessageRecord
+	optionsGen     uint64
+	loadedFor      string
+	loadedScope    string
+	restored       bool
+	dirty          bool
 }
 
-const pollOverlap = 5 * time.Second
+const (
+	pollOverlap     = 5 * time.Second
+	billingCooldown = 24 * time.Hour // coalesce repeat account-billing notices per owner
+)
 
 var (
 	pollDefault       = 60 * time.Second   // when GitHub does not say (X-Poll-Interval)
@@ -48,6 +56,7 @@ var (
 	forgetAfter       = 8 * 24 * time.Hour // things kept for the hub to settle its items, like its own inboxForget
 	contextMoves      = 8                  // newest comments / reviews in a thing's context
 	reviewPages       = 10                 // pages of a PR's reviews read (100 each)
+	readAfter         = 2                  // list reads in a row a thing must be missing from to count as read on GitHub
 )
 
 type notification struct {
@@ -70,21 +79,37 @@ type notification struct {
 func (c *Connector) Watch(ctx context.Context, changed func(connector.Scope)) error {
 	for {
 		wait := pollDefault
-		if c.signedIn() {
-			w, moved, err := c.poll(ctx)
-			if err != nil {
-				return err
+		if finish, ok := c.beginWork(); ok {
+			var pollErr error
+			func() {
+				defer finish()
+				if c.signedIn() {
+					w, moved, err := c.poll(ctx)
+					if err != nil {
+						pollErr = err
+						return
+					}
+					if moved {
+						changed(connector.ScopeInbox)
+					}
+					wait = max(w, pollDefault)
+				}
+			}()
+			if pollErr != nil {
+				return pollErr
 			}
-			if moved {
-				changed(connector.ScopeInbox)
-			}
-			wait = max(w, pollDefault)
+		} else {
+			// Draining for package replacement: skip this poll (including its cursor save), keep watching, and
+			// retry at the default interval after resume. The timer below is deliberately outside the gate.
+			wait = pollDefault
 		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return nil
+		case <-c.watchPoke:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}
@@ -105,7 +130,9 @@ func (c *Connector) poll(ctx context.Context) (time.Duration, bool, error) {
 	optionsGen := st.optionsGen
 	hdr := http.Header{}
 	path := "/notifications?per_page=50"
-	full := st.lastPoll.IsZero() || started.Before(st.lastPoll) || started.Sub(st.fullAt) >= fullEvery
+	// A thing missing from the last list read is settled by the next one: read in full, not answered with a
+	// conditional window or a 304, so an offset shift or a failed page cannot hide it again.
+	full := st.lastPoll.IsZero() || started.Before(st.lastPoll) || started.Sub(st.fullAt) >= fullEvery || st.unsure()
 	if !full {
 		path += "&since=" + url.QueryEscape(st.lastPoll.Add(-pollOverlap).UTC().Format(time.RFC3339))
 		if st.lastModified != "" {
@@ -141,17 +168,14 @@ func (c *Connector) poll(ctx context.Context) (time.Duration, bool, error) {
 		}
 		ns = append(ns, batch...)
 	}
-	wait := pollDefault
-	if s, parseErr := strconv.Atoi(h.Get("X-Poll-Interval")); parseErr == nil && s > 0 {
-		wait = time.Duration(s) * time.Second
-	}
+	wait := parsePollInterval(h.Get("X-Poll-Interval"))
 	if c.authGeneration() != gen {
 		return wait, false, nil
 	}
 
 	var moved, retry, moreDetails bool
 	if code != http.StatusNotModified {
-		moved, retry, moreDetails = c.applyNotifications(ctx, ns, full && complete, started, gen, optionsGen)
+		moved, retry, moreDetails = c.applyNotifications(ctx, ns, full, complete, started, gen, optionsGen)
 	}
 	st.mu.Lock()
 	if c.authGeneration() != gen || st.optionsGen != optionsGen {
@@ -187,7 +211,7 @@ func (c *Connector) poll(ctx context.Context) (time.Duration, bool, error) {
 		return wait, false, nil
 	}
 	if code == http.StatusNotModified {
-		st.pruneInboxThings(started, nil, false)
+		st.pruneInboxThings(started, nil, false, false, time.Time{})
 	}
 	c.saveInboxLocked()
 	moved = moved || st.restored
@@ -195,36 +219,100 @@ func (c *Connector) poll(ctx context.Context) (time.Duration, bool, error) {
 	return wait, moved, nil
 }
 
-// applyNotifications reads the threads that moved (at most maxDetails, none while requests run low) and, when ns
-// is every unread notification (whole), marks those no longer unread as read elsewhere. A cursor store failure
-// leaves the round unpublished and asks poll to fetch the notifications again.
-func (c *Connector) applyNotifications(ctx context.Context, ns []notification, whole bool, now time.Time, gen, optionsGen uint64) (moved, retry, moreDetails bool) {
+func parsePollInterval(raw string) time.Duration {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return pollDefault
+	}
+	secs, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(v, "-") {
+			return time.Duration(math.MaxInt64)
+		}
+		return pollDefault
+	}
+	if secs <= 0 {
+		return pollDefault
+	}
+	if secs > math.MaxInt64/int64(time.Second) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// acceptBillingNotification folds a billing-blocked branch thread into the owner's single
+// ci-billing:<owner> thread and enforces the 24h billing cooldown.
+func (c *Connector) acceptBillingNotification(gen, optionsGen uint64, owner string, at, now time.Time, pending map[string]*connector.InboxThing, billingPending map[string]time.Time, billingThreads, unread map[string]bool, sourceThread string) (string, bool) {
+	billingThreads[sourceThread] = true
+	thread := billingThread(owner)
+	unread[thread] = true
+	st := &c.inbox
+	st.mu.Lock()
+	if c.authGeneration() != gen || st.optionsGen != optionsGen {
+		st.mu.Unlock()
+		return thread, true
+	}
+	lastBilling, ok := st.billingAt[owner]
+	_, alreadyPending := billingPending[owner]
+	olderBilling := pending[thread] != nil && at.Before(pending[thread].At)
+	if st.things[thread] != nil && at.Before(st.things[thread].At) {
+		olderBilling = true
+	}
+	st.mu.Unlock()
+	if (ok && now.Sub(lastBilling) < billingCooldown) || alreadyPending || olderBilling {
+		return thread, true
+	}
+	billingPending[owner] = now
+	return thread, false
+}
+
+// applyNotifications reads the threads that moved (at most maxDetails, none while requests run low) and, when the
+// list read was unfiltered (full), accounts for things missing from it. A complete list confirms a thing read on
+// GitHub; an incomplete list (pages capped or failed) confirms only things whose own newest notification is newer
+// than the oldest one read. A cursor store failure leaves the round unpublished and asks poll to fetch again.
+func (c *Connector) applyNotifications(ctx context.Context, ns []notification, full, complete bool, now time.Time, gen, optionsGen uint64) (moved, retry, moreDetails bool) {
 	st := &c.inbox
 	me := c.Status(ctx).Account
 	budget := maxDetails
+	// The oldest notification in the whole answer, filtered ones included: it is the watermark a partial list
+	// reaches, so a notification newer than it would have been on the pages read.
+	var oldest time.Time
+	for _, n := range ns {
+		if oldest.IsZero() || n.UpdatedAt.Before(oldest) {
+			oldest = n.UpdatedAt
+		}
+	}
 	unread := map[string]bool{}
 	seen := map[string]string{}
 	pending := map[string]*connector.InboxThing{}
 	pendingCI := map[string]*ciMeta{}
+	billingPending := map[string]time.Time{}
+	billingThreads := map[string]bool{}
 	o, f := c.options(), c.inboxFilter()
 	for _, n := range ns {
-		if o.muted(n.Repository.FullName) {
-			continue
-		}
 		kind, label := classify(n)
-		if kind == "" || !f.lets(n.Repository.FullName, kind) {
-			continue
-		}
 		thread := threadOf(n)
 		var run ciRun
 		if kind == "ci_failed" {
 			var ok bool
-			if run, ok = parseCI(n.Subject.Title); !ok || o.ignoredBranch(run.branch) || o.ci() == CIOff {
+			run, ok = parseCI(n.Subject.Title)
+			if ok {
+				thread = ciThread(n.Repository.FullName, run.branch)
+			}
+			// Unread on GitHub, whatever the inbox makes of it below (a reason it leaves out, a muted repository).
+			unread[thread] = true
+			if !ok || o.ignoredBranch(run.branch) || o.ci() == CIOff {
 				continue
 			}
-			thread = ciThread(n.Repository.FullName, run.branch)
+		} else {
+			unread[thread] = true
 		}
-		unread[thread] = true
+		if o.muted(n.Repository.FullName) {
+			continue
+		}
+		if kind == "" || !f.lets(n.Repository.FullName, kind) {
+			continue
+		}
 		stamp := n.UpdatedAt.UTC().Format(time.RFC3339)
 		st.mu.Lock()
 		knownStamp, stagedSeen := seen[n.ID]
@@ -275,6 +363,14 @@ func (c *Connector) applyNotifications(ctx context.Context, ns []notification, w
 					seen[n.ID] = stamp
 					continue
 				}
+				if meta.billingOwner != "" {
+					var skip bool
+					thread, skip = c.acceptBillingNotification(gen, optionsGen, meta.billingOwner, n.UpdatedAt, now, pending, billingPending, billingThreads, unread, thread)
+					if skip {
+						seen[n.ID] = stamp
+						continue
+					}
+				}
 				pendingCI[thread] = meta
 			}
 		default:
@@ -294,11 +390,15 @@ func (c *Connector) applyNotifications(ctx context.Context, ns []notification, w
 			}
 			continue
 		}
-		thing.Thread, thing.Kind, thing.Label = thread, kind, label
+		if thing.Label == "" {
+			thing.Label = label
+		}
+		thing.Thread, thing.Kind = thread, kind
 		if thing.Last == "" { // describe's newest comment or review names a PR's or issue's move; else the notification
 			thing.Last = stamp
 		}
-		thing.Tags = tagsOf(n, run, kind, thing.Sender)
+		// describe/describeCI may already carry tags of their own (a CI item's external PR URL); keep them.
+		thing.Tags = append(tagsOf(n, run, kind, thing.Sender), thing.Tags...)
 		seen[n.ID] = stamp
 		pending[thread] = &thing
 	}
@@ -331,6 +431,21 @@ func (c *Connector) applyNotifications(ctx context.Context, ns []notification, w
 	}
 	for thread, thing := range pending {
 		st.things[thread] = thing
+		m := st.marks[thread]
+		if m == nil {
+			if st.marks == nil {
+				st.marks = map[string]*readMark{}
+			}
+			m = &readMark{}
+			st.marks[thread] = m
+		}
+		// notified is the notification's updated_at (thing.At), not the thing's time: the CI follow-up moves a
+		// thing to later runs GitHub sent no notification of. A fresh notification only moves it forward and
+		// starts the missing count again.
+		if thing.At.After(m.notified) {
+			m.notified = thing.At
+		}
+		m.missing = 0
 	}
 	for thread, meta := range pendingCI {
 		if meta != nil {
@@ -342,12 +457,24 @@ func (c *Connector) applyNotifications(ctx context.Context, ns []notification, w
 			known.checked = time.Time{}
 		}
 	}
+	if len(billingPending) > 0 && st.billingAt == nil {
+		st.billingAt = make(map[string]time.Time, len(billingPending))
+	}
+	for owner, at := range billingPending {
+		st.billingAt[owner] = at
+	}
+	if len(billingThreads) > 0 && st.billingThreads == nil {
+		st.billingThreads = make(map[string]bool, len(billingThreads))
+	}
+	for th := range billingThreads {
+		st.billingThreads[th] = true
+	}
 	moved = len(pending) != 0
 	st.dirty = st.dirty || moved
-	if whole {
+	if full && complete {
 		st.pruneInboxSeen(now, ns)
 	}
-	reconciled := st.pruneInboxThings(now, unread, whole)
+	reconciled := st.pruneInboxThings(now, unread, full, complete, oldest)
 	return moved || reconciled, false, moreDetails
 }
 
@@ -367,20 +494,72 @@ func (st *inboxState) pruneInboxSeen(now time.Time, ns []notification) {
 	}
 }
 
-func (st *inboxState) pruneInboxThings(now time.Time, unread map[string]bool, whole bool) (moved bool) {
+// readMark says whether a thing's notification is still in GitHub's unread list. It lives in memory only, like the
+// poll cursor: a thread restored from disk has no mark and is never inferred read.
+type readMark struct {
+	// notified is the updated_at of the newest notification the thing came from. The thing's At is not always
+	// that: the CI follow-up moves it to later runs GitHub sent no notification of. Zero is unknown: nothing is
+	// inferred.
+	notified time.Time
+	// missing counts the list reads in a row the thing was missing from while that notification would have been
+	// in them (missedAgain).
+	missing int
+}
+
+// missedAgain counts the unread list just read (newest first; oldest is its oldest notification) for t, the
+// thread's thing, gone from it (not in it, nor read or done already), and says whether t now counts as read on
+// GitHub: gone from readAfter list reads in a row that would have had its own newest notification, the whole list
+// being read (it ended on a short page) or reaching past that notification. GitHub pages by offset, not from a
+// snapshot: a notification read, or moved to the top by new activity, while the poll is between pages shifts the
+// rest, so one still unread can be on no page once (the next poll reads the list in full at once: unsure). A thing
+// the CI follow-up moved past its notification never counts: GitHub sent no notification of the later run, so
+// reading an earlier one says nothing of it. st.mu is held.
+func (m *readMark) missedAgain(t *connector.InboxThing, gone, complete bool, oldest time.Time) bool {
+	listed := complete || (!oldest.IsZero() && m.notified.After(oldest))
+	if !gone || !listed || m.notified.IsZero() || t.At.After(m.notified) {
+		m.missing = 0
+		return false
+	}
+	if m.missing++; m.missing < readAfter {
+		return false
+	}
+	m.missing = 0
+	return true
+}
+
+// unsure says whether a thing was missing from the last list read without counting as read yet (missedAgain), so
+// the next poll omits the conditional window and validator and reads the list in full. st.mu is held.
+func (st *inboxState) unsure() bool {
+	for _, m := range st.marks {
+		if m.missing > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneInboxThings accounts for things absent from the list read and forgets old ones. full means the request
+// carried no time window, complete that the list ended on a short page (or was empty), and oldest is the oldest
+// notification in the answer, filtered ones included. st.mu is held.
+func (st *inboxState) pruneInboxThings(now time.Time, unread map[string]bool, full, complete bool, oldest time.Time) (moved bool) {
 	for thread, t := range st.things {
-		if !t.Read && t.Done == "" && (!whole || unread[thread]) {
-			// An open item may predate retention. Only a full scan can confirm
-			// that its notification is gone.
+		open := !t.Read && t.Done == ""
+		if full {
+			if m := st.marks[thread]; m != nil &&
+				m.missedAgain(t, !unread[thread] && open, complete, oldest) {
+				t.Read, moved = true, true
+				st.dirty = true
+			}
+		}
+		if open && (!full || unread[thread] || !complete) {
+			// An open item may predate retention. Only a complete full scan can confirm that its notification
+			// is gone; a partial or time-windowed read keeps it.
 			continue
 		}
-		switch {
-		case now.Sub(t.At) > forgetAfter:
+		if now.Sub(t.At) > forgetAfter {
 			delete(st.things, thread)
+			delete(st.marks, thread)
 			delete(st.ci, thread)
-			st.dirty = true
-		case whole && !unread[thread] && !t.Read && t.Done == "":
-			t.Read, moved = true, true
 			st.dirty = true
 		}
 	}
@@ -520,14 +699,18 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 	}
 	repo, number := m[1], m[2]
 	var it struct {
-		Title     string `json:"title"`
-		State     string `json:"state"`
-		User      user   `json:"user"`
-		Body      string `json:"body"`
-		HTMLURL   string `json:"html_url"`
-		Comments  int    `json:"comments"`
-		Merged    bool   `json:"merged"`
-		Locked    bool   `json:"locked"`
+		Title          string `json:"title"`
+		State          string `json:"state"`
+		User           user   `json:"user"`
+		Body           string `json:"body"`
+		HTMLURL        string `json:"html_url"`
+		Comments       int    `json:"comments"`
+		ReviewComments int    `json:"review_comments"`
+		Merged         bool   `json:"merged"`
+		Locked         bool   `json:"locked"`
+		Head           struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
 		Reviewers []user `json:"requested_reviewers"`
 		Teams     []struct {
 			Slug string `json:"slug"`
@@ -550,7 +733,8 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 		}
 		it.Comments = iss.Comments
 	}
-	var moves, messages []move
+	var moves, messages, legacyMessages []move
+	var latestInlineAt time.Time
 	var cs []comment
 	page := max(1, (it.Comments+99)/100)
 	if _, err := c.getWithETag(ctx, fmt.Sprintf("/repos/%s/issues/%s/comments?per_page=100&page=%d", repo, number, page), &cs, 0); err != nil {
@@ -582,13 +766,31 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 			}
 			message := move{id: fmt.Sprintf("review:%d", r.ID), who: who(r.User), verb: verb, text: strings.TrimSpace(r.Body), at: r.SubmittedAt, bot: isBot(r.User), state: r.State, by: r.User}
 			messages = append(messages, message)
-			if r.State == "COMMENTED" && strings.TrimSpace(r.Body) == "" {
-				continue
-			}
 			if strings.EqualFold(r.User.Login, me) {
 				reviewed = true
 			}
+			if r.State == "COMMENTED" && strings.TrimSpace(r.Body) == "" {
+				continue
+			}
 			moves = append(moves, message)
+		}
+		// A review can consist entirely of comments on lines. They live on the pull request's comments endpoint.
+		if it.ReviewComments > 0 {
+			legacyMessages = messages
+			var lines []comment
+			linesPath := fmt.Sprintf("/repos/%s/pulls/%s/comments?sort=created&direction=desc&per_page=100", repo, number)
+			if _, err := c.getWithETag(ctx, linesPath, &lines, 0); err != nil {
+				return t, err
+			}
+			for _, cm := range lines {
+				if text := strings.TrimSpace(cm.Body); text != "" && !cm.CreatedAt.IsZero() {
+					if cm.CreatedAt.After(latestInlineAt) {
+						latestInlineAt = cm.CreatedAt
+					}
+					message := move{id: fmt.Sprintf("review-comment:%d", cm.ID), who: who(cm.User), text: text, at: cm.CreatedAt, bot: isBot(cm.User), by: cm.User}
+					moves, messages = append(moves, message), append(messages, message)
+				}
+			}
 		}
 	}
 	sort.SliceStable(moves, func(i, j int) bool { return moves[i].at.Before(moves[j].at) })
@@ -600,6 +802,9 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 	}
 	ref := repo + "#" + number
 	t.Title, t.URL = it.Title, it.HTMLURL
+	if pr {
+		t.HeadOID = it.Head.SHA
+	}
 	t.ReplyTo, t.CanReply = "评论到 "+ref+"（仓库可见的人都能看到）", !it.Locked
 	t.Sender, t.Preview = it.User.String(), firstLine(it.Body)
 	if !strings.HasPrefix(previousLast, messageLastPrefix) {
@@ -607,6 +812,13 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 	}
 	lastStamp, newestID := newestMessageLast(messages, previousLast)
 	t.Last = lastStamp
+	// 0.5.7 had no inline comments in its cursor. An inline reply newer than the notification
+	// can be real activity that arrived during this read.
+	if !latestInlineAt.IsZero() && !latestInlineAt.After(n.UpdatedAt) {
+		if legacy, _ := newestMessageLast(legacyMessages, previousLast); legacy != lastStamp && !strings.Contains(legacy, `"review-comment:`) {
+			t.LegacyLast = legacy
+		}
+	}
 	var last move
 	if len(moves) > 0 {
 		last = moves[len(moves)-1]
@@ -635,12 +847,12 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 
 	t.Tier, t.Why = tierOf(n.Reason, it.User, moves)
 
-	var b strings.Builder
-	state := it.State
+	t.ThreadState = it.State
 	if it.Merged {
-		state = "merged"
+		t.ThreadState = "merged"
 	}
-	fmt.Fprintf(&b, "GitHub %s %s：%s\n状态：%s · 作者 %s", what, ref, it.Title, state, it.User)
+	var b strings.Builder
+	fmt.Fprintf(&b, "GitHub %s %s：%s\n状态：%s · 作者 %s", what, ref, it.Title, t.ThreadState, it.User)
 	if rv := logins(it.Reviewers); rv != "" {
 		fmt.Fprintf(&b, " · 等这些人 review：%s", rv)
 	}
@@ -690,11 +902,23 @@ func (c *Connector) Collect(context.Context) ([]connector.InboxThing, error) {
 	if c.dataDir != "" && !c.restoreInboxLocked() {
 		return []connector.InboxThing{}, nil
 	}
+	// The token's write scope is checked at collect time, not only when the detail was read: an item cached or
+	// restored from disk must stop offering Reply immediately after the token loses write access.
+	write := c.canWrite()
 	out := make([]connector.InboxThing, 0, len(st.things))
 	for _, t := range st.things {
-		out = append(out, c.stamped(*t))
+		thing := c.stamped(*t)
+		thing.CanReply = thing.CanReply && write
+		out = append(out, thing)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
+	// Equal timestamps need a fixed order: the things live in a map, so without
+	// a tie-break Collect could hand the same inbox rows in different orders.
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].At.Equal(out[j].At) {
+			return out[i].At.Before(out[j].At)
+		}
+		return out[i].Thread < out[j].Thread
+	})
 	return out, nil
 }
 

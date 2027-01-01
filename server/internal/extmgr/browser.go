@@ -6,7 +6,6 @@ package extmgr
 // and tool results it shares.
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -21,7 +20,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicecontrol"
-	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -31,45 +29,6 @@ const egoExtensionID = "ego"
 func jsonString(value string) string {
 	raw, _ := json.Marshal(value)
 	return string(raw)
-}
-
-// egoConfigSchema is the settings form's canonical (English) schema; egoTranslations supplies zh-Hans/ja field text.
-func egoConfigSchema() json.RawMessage {
-	ct := func(key string) string { return i18n.T(i18n.En, "hub-browser.cfg_"+key) }
-	return json.RawMessage(`{"type":"object","properties":{` +
-		`"machines":{"type":"array","title":` + jsonString(ct("machines_title")) + `,"description":` + jsonString(ct("machines_description")) +
-		`,"items":{"type":"string","format":"machine","x-os":["darwin","linux"]},"uniqueItems":true},` +
-		`"confirm":{"type":"boolean","title":` + jsonString(ct("confirm_title")) + `,"description":` + jsonString(ct("confirm_description")) + `,"default":false}}}`)
-}
-
-// egoManifest is the built-in Browser (ego lite) extension's manifest in English; egoTranslations carries its name
-// and description in the other languages. The Chinese text stays the zh-Hans translation.
-func egoManifest(h *Manager) *extension.Manifest {
-	items, _ := json.Marshal([]extension.ComputerItem{{ID: egoExtensionID, Name: "ego lite"}})
-	return &extension.Manifest{ManifestVersion: extension.ManifestVersion, ID: egoExtensionID,
-		Name:        i18n.T(i18n.En, "hub-browser.manifest_name"),
-		Version:     h.version,
-		Description: i18n.T(i18n.En, "hub-browser.manifest_description"),
-		Homepage:    "https://lite.ego.app", Contributes: map[string]json.RawMessage{"browser": items},
-		Configuration: egoConfigSchema(), Node: builtinNode("machines")}
-}
-
-// egoTranslations are the manifest's name, description and settings-form text in every language but English.
-func egoTranslations() extension.Translations {
-	out := extension.Translations{}
-	for _, l := range []i18n.Lang{i18n.ZhHans, i18n.Ja} {
-		t := func(key string) string { return i18n.T(l, "hub-browser."+key) }
-		ct := func(key string) string { return i18n.T(l, "hub-browser.cfg_"+key) }
-		out[l] = &extension.Translation{
-			Name:        t("manifest_name"),
-			Description: t("manifest_description"),
-			Configuration: map[string]*extension.FieldText{
-				"machines": {Title: ct("machines_title"), Description: ct("machines_description")},
-				"confirm":  {Title: ct("confirm_title"), Description: ct("confirm_description")},
-			},
-		}
-	}
-	return out
 }
 
 // browserSupported reports whether the built-in browser plugin may probe m: on macOS (ego lite) and Linux (explicit
@@ -119,7 +78,7 @@ func (h *Manager) browserOf(m *Machine) *proto.Browser {
 				Note:      i18n.T(i18n.En, "hub-browser.rpc_linux_cdp_unconfigured"),
 			}
 		} else {
-			b.Backend = CDPBrowserBackend
+			b.Backend, b.Desktop = CDPBrowserBackend, ""
 		}
 		if opensScreen(h.desktopOf(m)) {
 			b.ScreenPath = "/screen/" + url.PathEscape(m.cfg.ID)
@@ -316,6 +275,9 @@ func (h *Manager) callBrowserTool(ctx context.Context, callerMachine, sessionID,
 	if err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
+	if why := h.browserDesktopRefusal(ctx, m); why != "" {
+		return proto.TextResult(why, true)
+	}
 	in := map[string]any{"session": "persona-" + convID(sessionID)}
 	if name == "browser_look" {
 		in["look"], in["full"] = true, a.Full
@@ -352,37 +314,25 @@ func (h *Manager) callBrowserTool(ctx context.Context, callerMachine, sessionID,
 	return browserResult(&res)
 }
 
-// enrichLinuxTakeover appends the existing hub VNC screen path when a Linux CDP call reports needs_login and the
-// machine already exposes desktop VNC (desktop.go), avoiding any duplicate noVNC proxy.
+// browserDesktopRefusal refuses macOS ego calls before launching ego when no user is logged in to the Mac's desktop.
+func (h *Manager) browserDesktopRefusal(ctx context.Context, m *Machine) string {
+	m.mu.Lock()
+	goos := m.info.OS
+	m.mu.Unlock()
+	return devicecontrol.RefuseAwayBrowser(ctx, goos, m.name(), h.browserOf(m), h.computerOf(m),
+		func(ctx context.Context) *proto.Browser { return h.refreshBrowser(ctx, m) },
+		func(ctx context.Context) *proto.Computer { return h.refreshComputer(ctx, m) })
+}
+
+// enrichLinuxTakeover appends the hub VNC screen path when a Linux CDP call reports needs_login and desktop VNC is up.
 func (h *Manager) enrichLinuxTakeover(m *Machine, res *proto.ComputerResult) {
-	if res == nil || len(res.Output) == 0 {
-		return
-	}
 	m.mu.Lock()
 	isLinux := m.info.OS == "linux"
 	m.mu.Unlock()
 	if !isLinux || !opensScreen(h.desktopOf(m)) {
 		return
 	}
-	var obj map[string]any
-	dec := json.NewDecoder(bytes.NewReader(res.Output))
-	dec.UseNumber()
-	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return
-	}
-	needsLogin, _ := obj["needs_login"].(bool)
-	if !needsLogin {
-		return
-	}
-	screenPath := "/screen/" + url.PathEscape(m.cfg.ID)
-	obj["takeover_screen"] = screenPath
-	obj["takeover_hint"] = fmt.Sprintf(
-		"Manual sign-in, 2FA, or CAPTCHA completion is required. Ask the user to open %s (Web) or the Desktop VNC screen for %s in the Persona app to complete login, then continue.",
-		screenPath, m.name(),
-	)
-	if raw, err := json.Marshal(obj); err == nil {
-		res.Output = json.RawMessage(raw)
-	}
+	devicecontrol.EnrichLinuxTakeover(m.cfg.ID, m.name(), res)
 }
 
 func (h *Manager) fetchBrowserDownload(ctx context.Context, callerMachine, sessionID string, args json.RawMessage) proto.ToolResult {

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 const navigationKey = navprefshttp.Key
@@ -23,6 +24,8 @@ type navigationChangedEvent struct {
 func (s *Service) navigationRoutes() {
 	navprefshttp.Routes(s.handle, func() navprefshttp.Store { return s.store() }, &s.navMu, func(ctx context.Context, changed navprefs.Record) {
 		s.broadcastEvent(ctx, navigationChangedEvent{Type: "navigation", Record: changed})
+	}, func(ctx context.Context) bool {
+		return s.moduleKernel(ctx).Loaded(modapi.PersonalTodosModule)
 	})
 }
 
@@ -48,35 +51,18 @@ func (s *Service) showInSidebar(ctx context.Context, keys []string) error {
 	if _, err := st.Setting(ctx, navigationKey, &n); err != nil {
 		return err
 	}
-	pages := navprefs.Pages{Order: []string{}, Shown: []string{}, Hidden: []string{}}
-	if n.Pages != nil {
-		pages = *n.Pages
-	}
-	shown := slices.Clone(pages.Shown)
-	for _, k := range keys {
-		if !slices.Contains(shown, k) {
-			shown = append(shown, k)
-		}
-	}
-	hidden := slices.DeleteFunc(slices.Clone(pages.Hidden), func(k string) bool { return slices.Contains(keys, k) })
-	if len(shown) == len(pages.Shown) && len(hidden) == len(pages.Hidden) {
-		return nil
-	}
-	pages.Shown, pages.Hidden = shown, hidden
-	if pages.Order == nil {
-		pages.Order = []string{}
-	}
-	if pages.Hidden == nil {
-		pages.Hidden = []string{}
-	}
-	if err := pages.Check(); err != nil {
+	updated, err := n.ShowPages(keys)
+	if err != nil || !updated {
 		return err
 	}
-	n.Pages = &pages
 	if err := st.PutSetting(ctx, navigationKey, n); err != nil {
 		return err
 	}
-	s.broadcastEvent(ctx, navigationChangedEvent{Type: "navigation", Record: navprefs.Record{Pages: n.Pages}})
+	changed := navprefs.Record{Pages: n.Pages}
+	if s.moduleKernel(ctx).Loaded(modapi.PersonalTodosModule) {
+		changed = changed.SplitView()
+	}
+	s.broadcastEvent(ctx, navigationChangedEvent{Type: "navigation", Record: changed})
 	return nil
 }
 
@@ -85,17 +71,17 @@ func (s *Service) resolvedMainBackgroundFolded(ctx context.Context, profileFold 
 }
 
 func (s *Service) applyLegacyBackgroundFold(ctx context.Context, v *Settings, write settings.ProfileEdit, target *bool) (func(context.Context), error) {
-	return uiplacementshttp.ApplyProfileLegacyFold(ctx, s.hello(ctx), s.managerIdentity(), settings.GuardedReader(write), write.Stage, s.publishPlacements, &v.MainBackgroundFolded, target)
+	return uiplacementshttp.ApplyProfileLegacyFold(ctx, s.hello(ctx), s.managerIdentity(), settings.GuardedReader(write), write.Stage, s.publishPlacements, &v.MainBackground, target)
 }
 
 func (s *Service) setMainBackgroundFolded(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 	saved, autoSwitch := s.settings(ctx), s.reversibleSettingsEnabled(ctx)
 	auto := autoSwitch || s.hello(ctx).Assistant.InternalFleetAutonomy
-	prep, batchEdit, err := settings.PrepareBackgroundFoldSetting[Settings, storedSettings](ctx, raw, auto, autoSwitch, s.mainBackgroundFolded, reversibleSettingJSON(saved.MainBackgroundFolded), func(v Settings) json.RawMessage { return reversibleSettingJSON(v.MainBackgroundFolded) }, func(v *Settings, on bool) { v.MainBackgroundFolded = &on }, s.autoApproveReversibleSettings, func() bool { return s.store() != nil }, uiplacementshttp.BackgroundFoldLoader(s.hello(ctx), s.managerIdentity(), s.uiPlacementsStore(), s.publishPlacements, quietOn(saved.MainBackgroundFolded), raw, auto, settings.NewAdoptedFoldInput), func(ctx context.Context, fn func(*Settings, settings.ProfileEdit) error, check func(Settings) error) error {
+	prep, batchEdit, err := settings.PrepareBackgroundFoldSetting[Settings, storedSettings](ctx, raw, auto, autoSwitch, s.mainBackgroundFolded, reversibleSettingJSON(saved.MainBackground.SavedFold()), func(v Settings) json.RawMessage { return reversibleSettingJSON(v.MainBackground.SavedFold()) }, func(v *Settings, on bool) { v.MainBackground.SaveFold(&on) }, s.autoApproveReversibleSettings, func() bool { return s.store() != nil }, uiplacementshttp.BackgroundFoldLoader(s.hello(ctx), s.managerIdentity(), s.uiPlacementsStore(), s.publishPlacements, saved.MainBackground.Folded(), raw, auto, settings.NewAdoptedFoldInput), func(ctx context.Context, fn func(*Settings, settings.ProfileEdit) error, check func(Settings) error) error {
 		_, err := s.updateProfile(ctx, fn, profileEditOptions{check: check})
 		return err
 	}, func(ctx context.Context, v *Settings, write settings.ProfileEdit, target *bool, expectedRaw json.RawMessage, fixedRev string, staleErr error) (func(context.Context), error) {
-		return uiplacementshttp.ApplyProfileLegacyFoldWithRevision(ctx, s.hello(ctx), s.managerIdentity(), settings.GuardedReader(write), write.Stage, s.publishPlacements, &v.MainBackgroundFolded, target, expectedRaw, fixedRev, staleErr)
+		return uiplacementshttp.ApplyProfileLegacyFoldWithRevision(ctx, s.hello(ctx), s.managerIdentity(), settings.GuardedReader(write), write.Stage, s.publishPlacements, &v.MainBackground, target, expectedRaw, fixedRev, staleErr)
 	}, s.settingsChanged)
 	if err != nil {
 		return nil, err

@@ -12,20 +12,32 @@ import (
 )
 
 // BindWorkspace checks a continuation's directories against the grant and, when they match, binds the task to the
-// granted spelling. home and homeReal are the executing machine's, as its node reported them.
-func BindWorkspace(grant db.TodoDecisionRow, home, homeReal, launcher, host, tier, runDir, machine, permission, capability string, sameMachine func(string, string) bool, cwd *string, workspace **assistantwire.TaskWorkspace) error {
+// granted spelling. home and homeReal are the executing machine's, as its node reported them. resolved, when present,
+// must carry the admitting machine and an absolute admitted path; CheckAdmittedWorkspace refuses a machine mismatch and
+// grants a legacy read-only role rebind only for an isolated workspace on that same machine.
+func BindWorkspace(grant db.TodoDecisionRow, home, homeReal, launcher, host, tier, runDir, machine, permission, capability string, sameMachine func(string, string) bool, cwd *string, workspace **assistantwire.TaskWorkspace, readonlyGrant bool, resolved *assistantwire.TaskWorkspaceResolved) error {
 	selection := assistantwire.TaskWorkspace{Mode: assistantwire.WorkspaceModeNone}
 	if *workspace != nil {
 		selection = **workspace
 	}
+	isolated := selection.Mode == assistantwire.WorkspaceModeNew || selection.Mode == assistantwire.WorkspaceModeScratch || selection.Mode == assistantwire.WorkspaceModeSpace
+	if sameMachine == nil {
+		sameMachine = func(a, b string) bool { return a == b }
+	}
+	if resolved != nil {
+		if err := CheckAdmittedWorkspace(grant.ID, nil, resolved, grant, true, readonlyGrant, isolated, sameMachine); err != nil {
+			return err
+		}
+	}
+	admitted := isolated && resolved != nil && resolved.Path == grant.ExecutionWorkspace
 	granted := func(dir string) string {
 		return grantedSpelling(proto.ExpandHome(dir, home), grant.ExecutionWorkspace, home, homeReal)
 	}
 	expanded := granted(*cwd)
 	selection.Existing = granted(selection.Existing)
 	if err := ValidateExecutionGrant(grant, launcher, host, tier, expanded, granted(runDir),
-		machine != "" && sameMachine(machine, grant.SourceMachine), machine != "", permission, capability,
-		selection.Mode != assistantwire.WorkspaceModeNone, selection.Mode == assistantwire.WorkspaceModeExisting, selection.Existing); err != nil {
+		machine != "" && grant.SourceMachine != "" && sameMachine(machine, grant.SourceMachine), machine != "", permission, capability,
+		selection.Mode != assistantwire.WorkspaceModeNone && !admitted, selection.Mode == assistantwire.WorkspaceModeExisting, selection.Existing, readonlyGrant, isolated); err != nil {
 		return err
 	}
 	*cwd, *workspace = expanded, &selection

@@ -66,7 +66,7 @@ class Def:
     union: str = ""  # the union a variant belongs to
     extra: bool = False  # explicit additionalProperties: retain extra keys as opaque JSON
     side: str = ""  # the file's x-side: "plugin" is generated into the SDKs only
-    exclusive: list[str] = field(default_factory=list)  # object oneOf: exactly one required payload
+    exclusive: list[list[str]] = field(default_factory=list)  # object oneOf: disjoint required field groups
     json_types: list[TypeRef] = field(default_factory=list)  # bounded untagged JSON, typed in TS
     preserve_required: bool = False  # strict stream fields/serialization; legacy native models stay permissive
     unknown_policy: str = "skip"  # stream operations recover; lifecycle requests reject
@@ -322,13 +322,16 @@ def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] =
                 if sum((g.go_name or go_field(g.name)) == renamed.go_name for g in fields) > 1:
                     raise SchemaError(f"{name}.{renamed.name}: x-go-name {renamed.go_name} is another field's Go name")
             exclusive = []
+            used = set()
             for option in s.get("oneOf", []):
-                if set(option) != {"required"} or len(option["required"]) != 1:
-                    raise SchemaError(f"{name}: object oneOf supports only single required payload fields")
-                payload = option["required"][0]
-                if payload not in s.get("properties", {}) or payload in req or payload in exclusive:
-                    raise SchemaError(f"{name}: object oneOf payload must be distinct, declared and optional")
-                exclusive.append(payload)
+                group = option.get("required")
+                if set(option) != {"required"} or not isinstance(group, list) or not group:
+                    raise SchemaError(f"{name}: object oneOf supports only a single required payload group per branch")
+                for payload in group:
+                    if payload not in s.get("properties", {}) or payload in req or payload in used:
+                        raise SchemaError(f"{name}: object oneOf payload must be distinct, declared and optional")
+                    used.add(payload)
+                exclusive.append(group)
             extra = s.get("additionalProperties")
             keep_extra = extra is True or isinstance(extra, dict)
             if keep_extra and any(go_field(f.name) == "AdditionalProperties" or lower_camel(f.name) == "additionalProperties"
@@ -514,3 +517,41 @@ def for_apps(defs: dict[str, Def]) -> dict[str, Def]:
             if defs[r].side:
                 raise SchemaError(f"{d.name} refers to {r}, which is {defs[r].side}-side: the apps do not have it")
     return apps
+
+
+def for_apple(defs: dict[str, Def], roots: tuple[str, ...] | list[str]) -> dict[str, Def]:
+    """The subset of app-side definitions reachable from Apple's declared consumer roots.
+
+    Preserves the original definition order while skipping Hub/Web-only RPC/manifest definitions that have zero
+    references across Apple production code and tests. Fails loudly on an unknown root so typos never silently drop
+    types."""
+    missing = [r for r in roots if r not in defs]
+    if missing:
+        raise SchemaError(f"Apple extension manifest lists unknown definitions: {', '.join(missing)}")
+
+    def refs(t: TypeRef):
+        while t is not None:
+            if t.ref:
+                yield t.ref
+            t = t.of
+
+    reachable: set[str] = set(roots)
+    queue = list(roots)
+    while queue:
+        d = defs[queue.pop()]
+        deps: list[str] = []
+        for f in d.fields:
+            ft = legacy_type_ref(f.legacy_type) if f.legacy_type else f.type
+            deps.extend(refs(ft))
+        for jt in d.json_types:
+            deps.extend(refs(jt))
+        deps.extend(d.variants)
+        if d.keyed:
+            deps.append(d.keyed)
+        if d.extra and d.union:
+            deps.append(d.union)
+        for dep in deps:
+            if dep in defs and dep not in reachable:
+                reachable.add(dep)
+                queue.append(dep)
+    return {name: d for name, d in defs.items() if name in reachable}

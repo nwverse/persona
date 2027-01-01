@@ -10,9 +10,11 @@ import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "./manager-cho
 import { parseAPIError } from "./api-errors";
 import { providerName } from "./model-config";
 import { initI18n } from "../i18n";
-import { actionLabel, blockingStep, currentReadiness, readinessChanged, readinessPending, refreshReadiness, resetReadiness, retryWhileBlocked, codedFailure, helpTopic, knownAction, providersPath, runAction, sendLabel, turnErrorFix, type Readiness, type ReadinessStep } from "./readiness";
+import { actionLabel, blockingStep, currentReadiness, readinessChanged, readinessPending, refreshReadiness, resetReadiness, retryWhileBlocked, codedFailure, helpTopic, knownAction, providersPath, runAction, sendLabel, TURN_FIX_CODES, turnErrorFix as fixWith, type Readiness, type ReadinessStep } from "./readiness";
+import * as turnErrorHelp from "./turn-error-help";
 import { claudeMissing, claudeWorks, passesBySelf } from "./readiness-claude";
 
+const turnErrorFix = (code?: string, launcher?: string) => fixWith(code, launcher, turnErrorHelp);
 const step = (id: string, state: string, o: Partial<ReadinessStep> = {}): ReadinessStep => ({ id, state, ...o });
 const ready = (mode: string, steps: ReadinessStep[], next: string | null = null): Readiness => ({
   version: 1, mode, ready: mode === "full", next, machine: null, launcher: "claude", steps, dismissed: false, checked_at: "2026-11-06T09:00:00Z",
@@ -151,6 +153,10 @@ describe("turn errors", () => {
     expect(turnErrorFix("model_route")?.retry).toBeUndefined();
     expect(turnErrorFix("rate_limited")).toBeNull();
     expect(turnErrorFix(undefined)).toBeNull();
+    // what a card asks the words for, before they are in
+    for (const code of TURN_FIX_CODES) expect(turnErrorFix(code), code).not.toBeNull();
+    expect(TURN_FIX_CODES.has("rate_limited")).toBe(false);
+    expect(fixWith("auth_failed", undefined, undefined)).toBeNull();
   });
 
   it("names the affected launcher and keeps it with the repair action", async () => {
@@ -187,6 +193,30 @@ describe("turn errors", () => {
       expect(location.pathname + location.search).toBe(providersPath("team-relay"));
       runAction("connect_model", { launcher: "   ", onHelp: () => {} });
       expect(location.pathname + location.search).toBe(providersPath());
+    } finally {
+      history.replaceState(null, "", "/");
+    }
+  });
+
+  it("opens the Add Provider wizard for connect_model on built-in claude or missing launchers (#48913)", () => {
+    history.replaceState(null, "", "/");
+    try {
+      // Built-in `claude` (uninstalled or signed out) has no editable key; connecting a model opens ?add=1.
+      runAction("connect_model", { launcher: "claude", onHelp: () => {} });
+      expect(location.pathname + location.search).toBe("/settings?tab=models&add=1");
+      runAction("connect_model", { launcher: " Claude ", code: "not_logged_in", onHelp: () => {} });
+      expect(location.pathname + location.search).toBe("/settings?tab=models&add=1");
+      runAction("connect_model", { launcher: "claude", code: "claude_missing", onHelp: () => {} });
+      expect(location.pathname + location.search).toBe("/settings?tab=models&add=1");
+      // A removed custom launcher (`launcher_missing`) also opens ?add=1 instead of 404ing on its detail dialog.
+      runAction("connect_model", { launcher: "cc_gone", code: "launcher_missing", onHelp: () => {} });
+      expect(location.pathname + location.search).toBe("/settings?tab=models&add=1");
+      // Existing custom launchers keep scoped repair navigation (#7540).
+      runAction("connect_model", { launcher: "team-relay", code: "not_logged_in", onHelp: () => {} });
+      expect(location.pathname + location.search).toBe("/settings?tab=models&launcher=team-relay");
+      // edit_provider still targets the named provider directly.
+      runAction("edit_provider", { launcher: "team-relay", onHelp: () => {} });
+      expect(location.pathname + location.search).toBe("/settings?tab=models&launcher=team-relay");
     } finally {
       history.replaceState(null, "", "/");
     }

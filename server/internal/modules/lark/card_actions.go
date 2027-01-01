@@ -409,54 +409,72 @@ func (s core) batchDecideAction(ctx context.Context, a *botcard.CardAction) *bot
 	if busy := s.acquireBatchCard(mid, replayKey); busy != "" {
 		return toast("info", i18n.T(l, busy))
 	}
+	baseCtx := context.WithoutCancel(ctx)
 	done := make(chan *botcard.CardResponse, 1)
 	s.t.workers.Add(1)
 	go func() {
 		defer s.t.workers.Done()
 		defer close(done)
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		rctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
 		defer cancel()
 		done <- s.h.BatchDecisionAction(rctx, a)
 	}()
+	finishAsync := func(resp *botcard.CardResponse, ok bool) {
+		var completed bool
+		defer func() { s.finishBatchCard(mid, replayKey, completed) }()
+		if !ok || resp == nil {
+			return
+		}
+		completed = batchResponseCompleted(resp)
+		if mid == "" {
+			return
+		}
+		uCtx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+		defer cancel()
+		if resp.Card != nil {
+			if c, isCard := resp.Card.Data.(*botcard.Card); isCard {
+				s.workbenchStamp(uCtx, c)
+				if err := s.botUpdateCard(uCtx, mid, c); err == nil {
+					return
+				} else {
+					s.logf("bots: batch decide redraw: %v", err)
+				}
+			}
+		}
+		if resp.Toast != nil && resp.Toast.Content != "" {
+			s.botNote(uCtx, mid, resp.Toast.Content)
+		}
+	}
+	handoff := func() *botcard.CardResponse {
+		s.t.workers.Add(1)
+		go func() {
+			defer s.t.workers.Done()
+			resp, ok := <-done
+			finishAsync(resp, ok)
+		}()
+		return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+	}
 	timer := time.NewTimer(s.timing("card_answer_wait"))
 	defer timer.Stop()
 	select {
 	case resp, ok := <-done:
+		if ctx.Err() != nil {
+			s.t.workers.Add(1)
+			go func() {
+				defer s.t.workers.Done()
+				finishAsync(resp, ok)
+			}()
+			return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+		}
 		s.finishBatchCard(mid, replayKey, ok && batchResponseCompleted(resp))
 		if !ok {
 			return toast("error", i18n.T(l, "http-status.unavailable"))
 		}
 		return resp
 	case <-timer.C:
-		s.t.workers.Add(1)
-		go func() {
-			var completed bool
-			defer s.t.workers.Done()
-			defer func() { s.finishBatchCard(mid, replayKey, completed) }()
-			resp, ok := <-done
-			if !ok || resp == nil {
-				return
-			}
-			completed = batchResponseCompleted(resp)
-			if mid == "" {
-				return
-			}
-			uCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-			defer cancel()
-			if resp.Card != nil {
-				if c, isCard := resp.Card.Data.(*botcard.Card); isCard {
-					if err := s.botUpdateCard(uCtx, mid, c); err == nil {
-						return
-					} else {
-						s.logf("bots: batch decide redraw: %v", err)
-					}
-				}
-			}
-			if resp.Toast != nil && resp.Toast.Content != "" {
-				s.botNote(uCtx, mid, resp.Toast.Content)
-			}
-		}()
-		return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+		return handoff()
+	case <-ctx.Done():
+		return handoff()
 	}
 }
 
@@ -534,15 +552,57 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 			delivery = randomHex(8)
 		}
 		clientMsgID := channel.ClientMsgID(channel.Feishu, "approval-"+delivery)
+		baseCtx := context.WithoutCancel(ctx)
 		done := make(chan outcome, 1)
+		s.t.workers.Add(1)
 		go func() {
-			rctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer s.t.workers.Done()
+			defer close(done)
+			rctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
 			defer cancel()
 			ok, err := s.h.ClarifyInteractionAt(rctx, id, question, clientMsgID, action, a.Context.ChatID, a.Context.MessageID, expected)
 			done <- outcome{assistantwire.InteractionResolveReceipt{OK: ok}, err}
 		}()
+		msg := a.Context.MessageID
+		finishClarifyAsync := func(o outcome, ok bool) {
+			if msg == "" {
+				return
+			}
+			nctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+			defer cancel()
+			switch {
+			case !ok:
+				s.botNote(nctx, msg, i18n.T(l, "http-status.unavailable"))
+			case o.err != nil:
+				s.botNote(nctx, msg, i18n.T(l, "assistant-feishu_cards.press_not_sent", i18n.Args{"error": clip(oneLine(o.err.Error()), 200)}))
+			case o.receipt.OK:
+				s.botNote(nctx, msg, i18n.T(l, "assistant-feishu_cards.question_sent_pending"))
+			}
+		}
+		handoffClarify := func() *botcard.CardResponse {
+			s.t.workers.Add(1)
+			go func() {
+				defer s.t.workers.Done()
+				o, ok := <-done
+				finishClarifyAsync(o, ok)
+			}()
+			return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+		}
+		timer := time.NewTimer(s.timing("card_answer_wait"))
+		defer timer.Stop()
 		select {
-		case o := <-done:
+		case o, ok := <-done:
+			if ctx.Err() != nil {
+				s.t.workers.Add(1)
+				go func() {
+					defer s.t.workers.Done()
+					finishClarifyAsync(o, ok)
+				}()
+				return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+			}
+			if !ok {
+				return toast("error", i18n.T(l, "http-status.unavailable"))
+			}
 			if o.err != nil {
 				return toast("error", clip(oneLine(o.err.Error()), 120))
 			}
@@ -550,22 +610,10 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 				return toast("info", i18n.T(l, "assistant-feishu_cards.already_handled"))
 			}
 			return toast("success", i18n.T(l, "assistant-feishu_cards.question_sent_pending"))
-		case <-time.After(s.timing("card_answer_wait")):
-			msg := a.Context.MessageID
-			go func() {
-				o := <-done
-				if msg == "" {
-					return
-				}
-				nctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				if o.err != nil {
-					s.botNote(nctx, msg, i18n.T(l, "assistant-feishu_cards.press_not_sent", i18n.Args{"error": clip(oneLine(o.err.Error()), 200)}))
-				} else if o.receipt.OK {
-					s.botNote(nctx, msg, i18n.T(l, "assistant-feishu_cards.question_sent_pending"))
-				}
-			}()
-			return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+		case <-timer.C:
+			return handoffClarify()
+		case <-ctx.Done():
+			return handoffClarify()
 		}
 	}
 	yes, no := true, false
@@ -606,6 +654,12 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 		r.Approve, r.Feedback = &no, strings.TrimSpace(a.Form("feedback"))
 	case ix.Kind == proto.IxPermission:
 		if a.Str("allow") == "1" {
+			// The card may not show the complete outgoing body, so this press
+			// must not record a decision. Return before consuming the card
+			// occurrence; the card stays pending for review in the app.
+			if permissionNeedsFullReview(ix) {
+				return toast("warning", permissionReviewNote(l, ix))
+			}
 			if len(ix.Fields) > 0 {
 				if !inlinePermissionFields(ix) || a.Str("always") == "1" {
 					return toast("warning", i18n.T(l, "assistant-feishu_cards.fill_in_app"))
@@ -654,7 +708,7 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 				return toastResp
 			}
 			r.Allow, r.Always, r.EditedText, r.AckHardBlocks, r.EditReason = &yes, always, edited, ack, editReason
-			if ix.DraftSHA256 != "" || ix.LintReport != nil {
+			if ix.DraftSHA256 != "" || ix.LintReport != nil || strings.TrimSpace(ix.EditableText) != "" || (ix.MessagePreview != nil && ix.MessagePreview.Editable) {
 				effective := ix.EditableText
 				if edited != "" {
 					effective = edited
@@ -716,16 +770,88 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 	}
 	how := s.h.ResolutionText(l, ix, r)
 	// Screen and Codex cards act on the terminal and can take a few seconds; Feishu waits 3 s for this answer.
+	baseCtx := context.WithoutCancel(ctx)
 	done := make(chan outcome, 1)
+	s.t.workers.Add(1)
 	go func() {
-		rctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer s.t.workers.Done()
+		defer close(done)
+		rctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
 		defer cancel()
 		receipt, err := s.h.ResolveInteractionAt(rctx, id, r, action, expected)
 		done <- outcome{receipt, err}
 	}()
-	select {
-	case o := <-done:
+	msg := a.Context.MessageID
+	finishResolveAsync := func(o outcome, ok bool) {
+		if ok && o.err != nil {
+			s.logf("bots: answer %s: %v", id, o.err)
+		}
+		if ok && o.err == nil && o.receipt.OK {
+			cctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+			defer cancel()
+			if msg != "" {
+				s.botCardDone(cctx, msg, ix, how)
+			}
+			if had {
+				for _, mid := range cardMessageIDs(card, msg) {
+					s.botCardDone(cctx, mid, ix, how)
+				}
+			}
+			return
+		}
+		rctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+		back := restore(rctx)
+		cancel()
+		nctx, ncancel := context.WithTimeout(baseCtx, 15*time.Second)
+		defer ncancel()
 		switch {
+		case !ok:
+			if msg != "" {
+				s.botNote(nctx, msg, i18n.T(l, "http-status.unavailable"))
+			}
+		case o.err != nil:
+			if msg != "" {
+				s.botNote(nctx, msg, i18n.T(l, "assistant-feishu_cards.press_not_sent", i18n.Args{"error": localizeCardResolveError(l, o.err, 200)}))
+			}
+		case !back:
+			handled := s.h.EndedText(l, o.receipt.EndedKey(), "assistant-feishu_cards.handled")
+			if msg != "" {
+				s.botCardDone(nctx, msg, ix, handled)
+			}
+			if had {
+				for _, mid := range cardMessageIDs(card, msg) {
+					s.botCardDone(nctx, mid, ix, handled)
+				}
+			}
+		}
+	}
+	handoffResolve := func() *botcard.CardResponse {
+		s.t.workers.Add(1)
+		go func() {
+			defer s.t.workers.Done()
+			o, ok := <-done
+			finishResolveAsync(o, ok)
+		}()
+		return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+	}
+	timer := time.NewTimer(s.timing("card_answer_wait"))
+	defer timer.Stop()
+	select {
+	case o, ok := <-done:
+		if ctx.Err() != nil {
+			s.t.workers.Add(1)
+			go func() {
+				defer s.t.workers.Done()
+				finishResolveAsync(o, ok)
+			}()
+			return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+		}
+		switch {
+		case !ok:
+			rctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+			restore(rctx)
+			cancel()
+			return toast("error", i18n.T(l, "http-status.unavailable"))
 		case o.err != nil:
 			restore(ctx)
 			return toast("error", localizeCardResolveError(l, o.err, 120))
@@ -746,51 +872,10 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 			s.closeCardMessagesAsync(cardMessageIDs(card, a.Context.MessageID), ix, how)
 		}
 		return &botcard.CardResponse{Toast: &botcard.Toast{Type: "success", Content: how}, Card: s.answeredCard(ctx, ix, how).Raw()}
-	case <-time.After(s.timing("card_answer_wait")):
-		msg := a.Context.MessageID
-		s.t.workers.Add(1)
-		go func() {
-			defer s.t.workers.Done()
-			o := <-done
-			if o.err != nil {
-				s.logf("bots: answer %s: %v", id, o.err)
-			}
-			if o.err == nil && o.receipt.OK {
-				cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				if msg != "" {
-					s.botCardDone(cctx, msg, ix, how)
-				}
-				if had {
-					for _, mid := range cardMessageIDs(card, msg) {
-						s.botCardDone(cctx, mid, ix, how)
-					}
-				}
-				return
-			}
-			rctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			back := restore(rctx)
-			cancel()
-			nctx, ncancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer ncancel()
-			switch {
-			case o.err != nil:
-				if msg != "" {
-					s.botNote(nctx, msg, i18n.T(l, "assistant-feishu_cards.press_not_sent", i18n.Args{"error": localizeCardResolveError(l, o.err, 200)}))
-				}
-			case !back:
-				handled := s.h.EndedText(l, o.receipt.EndedKey(), "assistant-feishu_cards.handled")
-				if msg != "" {
-					s.botCardDone(nctx, msg, ix, handled)
-				}
-				if had {
-					for _, mid := range cardMessageIDs(card, msg) {
-						s.botCardDone(nctx, mid, ix, handled)
-					}
-				}
-			}
-		}()
-		return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+	case <-timer.C:
+		return handoffResolve()
+	case <-ctx.Done():
+		return handoffResolve()
 	}
 }
 
@@ -898,7 +983,7 @@ func normalizeCardLineEndings(s string) string {
 // Unchanged text yields "" so Resolution.EditedText is only populated when the user actually edited the draft.
 // When the rendered card carried an edited_text input ("edit_input":"1"), missing/null/blank values are rejected
 // as edited_text_empty instead of silently falling back to the original draft; cards that omitted the input
-// (e.g. > maxEditInputRunes or legacy non-edit cards) pass through untouched.
+// (e.g. > botcard.MaxEditInputRunes or legacy non-edit cards) pass through untouched.
 func resolvePermissionEditedText(l i18n.Lang, ix proto.Interaction, a *botcard.CardAction, always bool) (string, *botcard.CardResponse) {
 	raw, hasEdit := a.Action.FormValue["edited_text"]
 	expectEditInput := a.Str("edit_input") == "1"
@@ -1104,6 +1189,48 @@ func (s core) forgetStartCard(mid string, at time.Time) {
 	s.releasePress(mid, "start", at)
 }
 
+// startAgy uses the reply target's computer without resuming or switching its session.
+func (s core) startAgy(ctx context.Context, f FeishuFeatures, id, task string, target botTarget) {
+	l := s.botLang(ctx)
+	if !f.Agents {
+		s.botNote(ctx, id, i18n.T(l, "assistant-feishu_cards.agents_off"))
+		return
+	}
+	if task == "" {
+		s.botNote(ctx, id, "/agy <"+i18n.T(l, "assistant-feishu_cards.what_to_do")+">")
+		return
+	}
+	rt, err := s.resolveBotTarget(ctx, target)
+	if err != nil {
+		s.botNote(ctx, id, i18n.Localize(err, l))
+		return
+	}
+	d, ok := s.h.Device(ctx, rt.Machine)
+	if !ok {
+		s.botNote(ctx, id, i18n.T(l, "assistant-feishu_cards.no_such_machine"))
+		return
+	}
+	if !d.Online {
+		s.botNote(ctx, id, i18n.T(l, "assistant-tasks.route_offline"))
+		return
+	}
+	// Read the machine's verdicts without a session or a live model listing.
+	cat, err := s.h.SessionModelCatalog(ctx, assistantwire.ChatModelQuery{
+		Target: botTarget{Kind: targetPersona, MachineID: d.ID}, Lang: string(l),
+	})
+	if err != nil || !slices.ContainsFunc(cat.Choices, func(v proto.CombinationVerdict) bool {
+		return v.Spec.Runtime == "agy" && v.Spec.Channel == proto.NativeChannel("agy") &&
+			(v.Level == proto.CombinationAllowed || v.Level == proto.CombinationNotice)
+	}) {
+		s.botNote(ctx, id, i18n.T(l, "assistant-models.err_run_unavailable", i18n.Args{"launcher": "Antigravity"}))
+		return
+	}
+	s.startAgentOn(ctx, d, map[string]any{
+		"host": proto.HostAgy, "launcher": "agy", "runtime": "agy", "machine_id": d.ID,
+		"cwd": proto.ExpandHome(rt.Session.Cwd, d.Home), "prompt": task,
+	})
+}
+
 // botStartAgent starts a coding agent from the /start card and points the chat at it; mode is the form's permission
 // mode (the workbench's field), "" the launcher's own. A non-nil error was already told to the owner as a note; it
 // means no agent was started.
@@ -1121,8 +1248,21 @@ func (s core) botStartAgent(machine, cwd, prompt, mode string) error {
 	if slices.Contains(proto.PermissionModes, mode) {
 		params["permission_mode"] = mode
 	}
+	return s.startAgentOn(ctx, d, params)
+}
+
+func (s core) startAgentOn(ctx context.Context, d assistantwire.Device, params map[string]any) error {
+	l := s.botLang(ctx)
+	prompt, _ := params["prompt"].(string)
+	cwd, _ := params["cwd"].(string)
+	pinned := params["host"] == proto.HostAgy
 	if err := s.h.ApplyModel(ctx, "agent.new", params); err != nil {
 		s.botSay(ctx, i18n.T(l, "assistant-feishu_cards.cannot_start", i18n.Args{"error": err.Error()}))
+		return err
+	}
+	if pinned && (params["launcher"] != "agy" || params["runtime"] != "agy" || params["host"] != proto.HostAgy) {
+		err := i18n.Err("assistant-models.err_run_unavailable", i18n.Args{"launcher": "Antigravity"})
+		s.botSay(ctx, i18n.Localize(err, l))
 		return err
 	}
 	var res struct{ Session proto.Session }
@@ -1130,6 +1270,9 @@ func (s core) botStartAgent(machine, cwd, prompt, mode string) error {
 	if res.Session, err = s.h.StartAgent(ctx, d.ID, params); err != nil {
 		s.botSay(ctx, i18n.T(l, "assistant-feishu_cards.cannot_start", i18n.Args{"error": clip(oneLine(err.Error()), 200)}))
 		return err
+	}
+	if cwd == "" {
+		cwd = res.Session.Cwd
 	}
 	t := botTarget{Kind: targetAgent, MachineID: d.ID, SessionID: res.Session.SessionID}
 	preferTab := s.h.UseHerdrTabName(ctx)
@@ -1150,8 +1293,7 @@ func (s core) botStartAgent(machine, cwd, prompt, mode string) error {
 	}
 	s.rememberBotThread(mid, t, label)
 	if prompt != "" && mid != "" {
-		s.h.StartChannelRun(&channel.Run{ID: "fb_" + mid, Channel: channel.Feishu, ReplyTo: mid, MachineID: t.MachineID, SessionID: t.SessionID,
-			TargetKind: t.Kind, Label: label, Started: time.Now().UTC()})
+		botcard.FollowStart(ctx, &botMessage{s: s, id: mid}, t, label)
 	}
 	return nil
 }

@@ -10,7 +10,10 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,7 +25,7 @@ import (
 type agentLauncher = agentexec.LauncherView
 
 func ompOptionsRefusal(ctx context.Context) error {
-	return refusal("omp_options", i18n.T(i18n.From(ctx), "rpc-errors.omp_options"), nil)
+	return sessionexec.Refusal("omp_options", i18n.T(i18n.From(ctx), "rpc-errors.omp_options"), nil)
 }
 
 func ompStartModelHost(kind string) bool {
@@ -31,10 +34,10 @@ func ompStartModelHost(kind string) bool {
 
 // Both the model picker and the start verify that this launcher runs omp and forwards the requested model.
 func (n *Node) checkOmpStartModel(ctx context.Context, launcher, model string) error {
-	if launcher != ompAgent || !ompStartModelHost(n.startKind(ctx)) {
+	if launcher != ompAgent || !ompStartModelHost(n.StartKind(ctx)) {
 		return ompOptionsRefusal(ctx)
 	}
-	if _, managed := n.managedLauncher(launcher); managed || n.runtimeOfIn(ctx, launcher) != nil {
+	if _, managed := n.managed.Launcher(launcher); managed || n.runtimeOfIn(ctx, launcher) != nil {
 		return ompOptionsRefusal(ctx)
 	}
 	agent, err := n.launcherModelCheck(ctx, launcher, model)
@@ -68,10 +71,10 @@ func (n *Node) startAgentType(launcher, declared string) string {
 	if declared != "" {
 		return declared
 	}
-	if l, ok := n.managedLauncher(launcher); ok && l.AgentType() == traexAgent {
+	if l, ok := n.managed.Launcher(launcher); ok && l.AgentType() == traexAgent {
 		return traexAgent
 	}
-	if kind := n.agentKindOf(launcher, ""); kind == agyAgent || kind == traexAgent || kind == "codex" {
+	if kind := n.launcherConfig().AgentKind(launcher, ""); kind == agyAgent || kind == traexAgent || kind == "codex" {
 		return kind
 	}
 	return launcherAgentType(launcher)
@@ -105,7 +108,7 @@ func otherAgentCommand(launcher, resume, prompt string, shells ...string) string
 // its argument into a Bash-readable start file, where line breaks stay literal.
 func typedArg(text string, shells ...string) string {
 	text = strings.ReplaceAll(inertControls(text), "\t", " ")
-	if !powerShellPane(shells...) && !hostproc.WindowsGitBashPane(shells...) && !takesAssign(shells...) {
+	if !powerShellPane(shells...) && !hostproc.WindowsGitBashPane(shells...) && !classic.TakesAssign(shells...) {
 		text = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(text)
 	}
 	return text
@@ -121,12 +124,11 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 	}
 	pane := created.Pane.String()
 	// Exclude existing sessions when the normal scan has to infer a Codex rollout.
-	n.mu.Lock()
-	existing := make(map[string]bool, len(n.agents))
-	for id := range n.agents {
+	v := n.panes.View()
+	existing := make(map[string]bool, v.AgentCount())
+	for id := range v.Agents() {
 		existing[id] = true
 	}
-	n.mu.Unlock()
 	if err := n.settleShell(ctx, pane); err != nil { // the fresh shell at rest first (shellsettle.go, #2570)
 		return nil, n.startTabFailed(ctx, launch, created, ws, resume, err)
 	}
@@ -136,10 +138,10 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 	// The first message keeps its line breaks only in a start file: typed out, the line may meet csh, which runs each
 	// line on its own (typedArg), and Orca does not say which shell it opened.
 	argShells := shells
-	if !n.typesStartFile(launch, shells...) {
+	if !n.startShell(launch).UsesFile(shells...) {
 		argShells = nil
 	}
-	command := n.launcherCommand(launcher)
+	command := n.launcherConfig().LauncherCommand(launcher)
 	var model, effort string
 	execution := executionOption(options)
 	if kind == ompAgent && resume == "" && execution.Model != "" {
@@ -151,14 +153,14 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 			command += " --" // The first message is positional text, even when it begins with a dash.
 		}
 	}
-	cmd := withHerdrAgent(typedHerdrAgent(launch, kind, shells...), otherAgentCommand(command, resume, prompt, argShells...))
+	cmd := classic.WithHerdrAgent(classic.TypedHerdrAgent(launch, kind, shells...), otherAgentCommand(command, resume, prompt, argShells...))
 	// Not in the agent sandbox (agentsandbox.go).
 	n.notePaneStart(launcher)
-	typed, err := n.runAgentCommand(ctx, launch, created, ws, "", n.agentStartCommand(cmd, localShellQuote, shells...), shells...) // typedstart.go
+	typed, err := n.starter(ctx, launch).Type(ctx, created, ws, "", withToolEnvCommand(n.agentStartCommand(cmd, localShellQuote, shells...), startToolEnvFrom(ctx), localShellQuote, shells...), true, shells...) // typedstart.go
 	if err != nil {
 		return nil, err
 	}
-	defer typed.done()
+	defer typed.Done()
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	var grace time.Time // when a family start gives up on the extension reporting the session (pifamily.go)
@@ -173,7 +175,7 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 			reclaim := n.canReclaimTimedOutStartPane(cleanupCtx, pane, kind, resume, existing)
 			cancel()
 			if reclaim {
-				n.closeFailedStartTab(ctx, launch, created, ws, resume)
+				n.CloseFailedStartTab(ctx, launch, created, ws, resume)
 			}
 			return nil, fmt.Errorf("wait for %s session: %w\n%s", kind, ctx.Err(), lastLines(shown, 12))
 		case <-ticker.C:
@@ -181,17 +183,15 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 		if err := n.refreshHosts(ctx); err != nil {
 			continue
 		}
-		n.mu.Lock()
 		var id string
 		var agent host.Agent
-		for candidate, a := range n.agents {
+		for candidate, a := range n.panes.View().Agents() {
 			if a.PaneID == pane && a.Agent == kind && candidate != "" &&
 				((resume == "" && !existing[candidate]) || candidate == resume) {
 				id, agent = candidate, a
 				break
 			}
 		}
-		n.mu.Unlock()
 		if id == "" {
 			continue
 		}
@@ -204,22 +204,18 @@ func (n *Node) startOtherAgent(ctx context.Context, launch host.Launcher, cwd, l
 				continue
 			}
 		}
-		st := sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, StartedAt: time.Now().UTC()}
-		st.ExternalResume = resume != "" && !n.state.ownsLaunch(id)
-		if resume != "" {
-			if previous, ok := n.state.get(id); ok {
-				st.Cwd = keepSpaceCwd(previous.Cwd, st.Cwd)
-			}
-		}
-		n.putAgentState(ctx, launch, id, st)
+		id = n.state.StartOtherAgent(id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, resume != "")
 		if effort != "" {
 			n.noteModes(id, "", effort)
 		}
-		n.bindPane(pane, id)
-		n.namePersonaTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
-		session := n.sessionFor(id, agent)
-		session.Agent = kind
-		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, ID: id, Model: model, Effort: effort})
+		n.bindPaneSeen(pane, id, time.Now)
+		n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
+		var session *proto.Session
+		panes.WriteCurrent(id, n.resolveAlias, func(id string) { // this look at the pane may be the scan that names it
+			session = n.sessionFor(id, agent)
+			session.Agent = kind
+			n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, ID: id, Model: model, Effort: effort})
+		})
 		return session, nil
 	}
 }
@@ -228,13 +224,14 @@ func (n *Node) canReclaimTimedOutStartPane(ctx context.Context, pane, kind, resu
 	_ = n.refreshHosts(ctx)
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.panes.Session(pane) != "" {
+	v := n.panes.View()
+	if v.Session(pane) != "" {
 		return false
 	}
 	if _, kept := n.keptStarts[pane]; kept {
 		return false
 	}
-	for candidate, a := range n.agents {
+	for candidate, a := range v.Agents() {
 		if a.PaneID == pane && candidate != "" &&
 			((resume == "" && !existing[candidate]) || candidate == resume) {
 			return false

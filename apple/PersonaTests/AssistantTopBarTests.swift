@@ -1,4 +1,5 @@
 import Foundation
+import PersonaModuleAPI
 import Testing
 import UIKit
 @testable import Persona
@@ -27,7 +28,7 @@ struct AssistantTopBarTests {
         #expect(classic.recent.count == AssistantSidebarGroups.defaultRecentLimit)
     }
 
-    @Test func conversationHomeKeepsOneShortcutAndOmitsRepeatedAgents() {
+    @Test func singleAgentShortcutOnlyMatchesOneLeafAgent() {
         let agent = DirectionTree.AgentNode(machineID: "machine", sessionID: "agent")
         let child = DirectionTree.AgentNode(machineID: "machine", sessionID: "child")
         let parent = DirectionTree.AgentNode(machineID: "machine", sessionID: "parent", children: [child])
@@ -37,42 +38,6 @@ struct AssistantTopBarTests {
         #expect(SidebarConversationTaskPresentation.singleAgent(nested) == nil)
         #expect(SidebarConversationTaskPresentation.singleAgent(.init(id: "c", agents: [agent, child])) == nil)
         #expect(SidebarConversationTaskPresentation.singleAgent(.init(id: "d", agents: [.init(machineID: "", sessionID: "agent")])) == nil)
-        let loose = DirectionTree.FiledSession(machineID: "machine", sessionID: "loose", state: "needs_you")
-        let home = DirectionTree.Direction(id: "chat", tasks: [lone, nested], sessions: [
-            .init(machineID: "machine", sessionID: "agent", state: "needs_you"),
-            .init(machineID: "machine", sessionID: "child"), loose, loose
-        ])
-        #expect(SidebarConversationTaskPresentation.looseAgents(home).map(\.sessionID) == ["loose"])
-        #expect(SidebarConversationTaskPresentation.countsWithLooseRequests(home).needsYou == 1)
-        #expect(SidebarConversationTaskPresentation.hasChildren(home))
-        #expect(!SidebarConversationTaskPresentation.hasChildren(.init(id: "empty")))
-    }
-
-    @Test func mainAttentionUnionsRequestsWithTaskHomesAndSeparatesReviewSubset() {
-        let mainAgent = DirectionTree.AgentNode(machineID: "machine", sessionID: "main-agent")
-        let otherAgent = DirectionTree.AgentNode(machineID: "machine", sessionID: "other-agent")
-        let main = DirectionTree.Direction(id: "main", secretary: true,
-            counts: .init(needsYou: 1, stuck: 2, review: 3, userCheck: 2),
-            tasks: [.init(id: "1", state: .needsYou, agents: [mainAgent])])
-        let other = DirectionTree.Direction(id: "other", tasks: [.init(id: "2", state: .needsYou, agents: [otherAgent])])
-        func ask(_ id: String, session: String, manager: String = "one", mirror: String? = nil) -> Interaction {
-            var request = Interaction(id: id, machineID: "machine", sessionID: session, kind: .question)
-            request.manager = manager
-            request.mirrorOf = mirror
-            return request
-        }
-        let counts = SidebarConversationTaskPresentation.mainCounts(main, conversations: [other], requests: [
-            ask("main-request", session: mainAgent.sessionID), ask("copy-covered", session: "main", mirror: "main-request"),
-            ask("other-request", session: otherAgent.sessionID), ask("main-own", session: "main"),
-            ask("copy-own", session: "main", mirror: "main-own"), ask("main-own", session: "main", manager: "two")
-        ], pending: 99)
-        #expect(counts.needsYou == 3)
-        #expect(counts.stuck == 2)
-        #expect(counts.userCheck == 2)
-        #expect(SidebarConversationTaskPresentation.reviewing(counts) == 1)
-        #expect(SidebarConversationTaskPresentation.attentionTotal(counts) == 8)
-        #expect(SidebarConversationTaskPresentation.mainCounts(main, conversations: [other], requests: [], pending: 1).needsYou == 1)
-        #expect(SidebarConversationTaskPresentation.mainCounts(main, conversations: [other], requests: [], pending: 4).needsYou == 4)
     }
 
     @MainActor @Test func workingSubtitleRequiresAnOnlineWorkingConversation() {
@@ -611,6 +576,183 @@ struct AssistantTopBarTests {
         #expect(!DrawerPan.Coordinator.sidewaysScroller(at: CGPoint(x: 200, y: 500), in: root, towardsRight: true))
     }
 
+    /// The open sidebar's own strip (the Agents filters) scrolls while it has room the way the finger pulls it (#50349).
+    /// At an end, where it fits, and on the page card beside the sidebar the drag stays the drawer's.
+    @Test @MainActor func theOpenDrawerLetsItsFiltersScrollFirst() {
+        let root = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let sidebar = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 800))
+        let filters = UIScrollView(frame: CGRect(x: 20, y: 100, width: 240, height: 44))
+        filters.contentSize = CGSize(width: 400, height: 44)
+        filters.addSubview(UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 44)))
+        let row = UICollectionViewCell(frame: CGRect(x: 0, y: 200, width: 320, height: 60))
+        row.contentView.addSubview(SwipeRowMark.Marker())
+        let wide = UIScrollView(frame: CGRect(x: 320, y: 0, width: 400, height: 800)) // the page's, with no layer over it
+        wide.contentSize = CGSize(width: 1200, height: 800)
+        for v in [filters, row] { sidebar.addSubview(v) }
+        for v in [sidebar, wide] { root.addSubview(v) }
+        let drawer = AssistantDrawer()
+        drawer.sidebarView = sidebar
+        drawer.progress = 1
+        let pan = DrawerPan.Coordinator(drawer: drawer)
+        func refusal(_ x: CGFloat, _ y: CGFloat, dx: CGFloat, dy: CGFloat = 4) -> String? {
+            pan.openRefusal(from: CGPoint(x: x, y: y), dx: dx, dy: dy, in: root)
+        }
+
+        // At its start: on to the left, nothing to the right.
+        #expect(refusal(100, 120, dx: -20) == "sideways scroller")
+        #expect(refusal(100, 120, dx: 20) == nil)
+        filters.contentOffset.x = 80
+        #expect(refusal(100, 120, dx: -20) == "sideways scroller")
+        #expect(refusal(100, 120, dx: 20) == "sideways scroller")
+        filters.contentOffset.x = 160 // its end: a drag to the left closes the sidebar
+        #expect(refusal(100, 120, dx: -20) == nil)
+        #expect(refusal(100, 120, dx: 20) == "sideways scroller")
+        filters.contentOffset.x = 0
+        filters.contentSize.width = 240 // every filter fits
+        #expect(refusal(100, 120, dx: -20) == nil)
+
+        #expect(DrawerPan.Coordinator.sidewaysScroller(at: CGPoint(x: 360, y: 120), in: root, towardsRight: true))
+        #expect(refusal(360, 120, dx: -20) == nil, "the page's own scroller kept the drag that closes the sidebar")
+        #expect(refusal(100, 230, dx: -20) == "a row's swipe")
+        #expect(refusal(100, 230, dx: 20) == "a row's swipe")
+        #expect(refusal(100, 500, dx: -20) == nil)
+        #expect(refusal(100, 120, dx: -20, dy: 30) == "direction")
+    }
+
+    /// Test double whose class name matches UIKit's native `UISwipeActionPullView` family without private API calls.
+    private final class StubSwipeActionPullView: UIView {}
+
+    /// Test double that records whether `isEditing` was toggled to reset a `UICollectionView`'s swipe occurrence.
+    private final class SwipeResetTrackingCollectionView: UICollectionView {
+        var editingTransitions: [Bool] = []
+
+        override var isEditing: Bool {
+            didSet { editingTransitions.append(isEditing) }
+        }
+    }
+
+    /// Every open drawer mode lets swipeable rows both reveal (`dx < 0`) and dismiss (`dx > 0`) their native
+    /// Archive action, yields touches on revealed swipe-action pull views and lists with an open swipe action,
+    /// never blocks non-pan dismissal/tap recognizers, and still closes on leftward drags outside swipe rows.
+    @Test @MainActor func openDrawerYieldsRowSwipeDismissAndPullViewAcrossModes() {
+        let root = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let sidebar = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 800))
+        let list = UICollectionView(frame: CGRect(x: 0, y: 60, width: 320, height: 700),
+                                    collectionViewLayout: UICollectionViewFlowLayout())
+        let swipeRow = UICollectionViewCell(frame: CGRect(x: 0, y: 40, width: 240, height: 56))
+        swipeRow.contentView.addSubview(SwipeRowMark.Marker())
+        let plainRow = UICollectionViewCell(frame: CGRect(x: 0, y: 120, width: 320, height: 56))
+        let pullView = StubSwipeActionPullView(frame: CGRect(x: 240, y: 40, width: 80, height: 56))
+        let archiveButton = UIButton(frame: pullView.bounds)
+        pullView.addSubview(archiveButton)
+        let pageCard = UIView(frame: CGRect(x: 320, y: 0, width: 80, height: 800))
+
+        list.addSubview(swipeRow)
+        list.addSubview(plainRow)
+        sidebar.addSubview(list)
+        root.addSubview(sidebar)
+        root.addSubview(pageCard)
+
+        let swipeRowPoint = CGPoint(x: 100, y: 128) // inside swipeRow
+        let pullButtonPoint = CGPoint(x: 280, y: 128) // inside pullView / archiveButton
+        let plainRowPoint = CGPoint(x: 100, y: 208) // inside plainRow
+        let emptyListPoint = CGPoint(x: 100, y: 420) // inside list, outside cells
+        let pageCardPoint = CGPoint(x: 360, y: 208) // outside sidebar/list
+
+        let modes: [(name: String, configure: (AssistantDrawer) -> Void)] = [
+            ("ordinary", { _ in }),
+            ("inPlace", { $0.inPlace = true }),
+            ("history", { $0.history = true }),
+            ("codexTrailing", { $0.codexOverlay = true; $0.codexOverlayOnLeading = false }),
+            ("codexLeading", { $0.codexOverlay = true; $0.codexOverlayOnLeading = true }),
+        ]
+
+        for mode in modes {
+            pullView.removeFromSuperview()
+
+            let drawer = AssistantDrawer()
+            mode.configure(drawer)
+            drawer.sidebarView = sidebar
+            drawer.progress = 1
+            let pan = DrawerPan.Coordinator(drawer: drawer)
+
+            // Resting state (no open swipe action): marked row owns both reveal (dx < 0) and dismiss (dx > 0);
+            // unmarked rows and empty list areas still allow leftward drag to close the drawer.
+            #expect(!DrawerPan.Coordinator.hasOpenSwipeAction(at: emptyListPoint, in: root), "\(mode.name)")
+            #expect(pan.openRefusal(from: swipeRowPoint, dx: -20, dy: 2, in: root) == "a row's swipe", "\(mode.name)")
+            #expect(pan.openRefusal(from: swipeRowPoint, dx: 20, dy: 2, in: root) == "a row's swipe", "\(mode.name)")
+            #expect(pan.openRefusal(from: plainRowPoint, dx: -20, dy: 2, in: root) == nil, "\(mode.name)")
+            #expect(pan.openRefusal(from: emptyListPoint, dx: -20, dy: 2, in: root) == nil, "\(mode.name)")
+            #expect(pan.openRefusal(from: pageCardPoint, dx: -20, dy: 2, in: root) == nil, "\(mode.name)")
+
+            // Revealed Archive button (`UISwipeActionPullView` sibling of cell): both dragging on the button
+            // and dragging inside the list yield to the swipe controller, while dragging the page card still closes.
+            list.addSubview(pullView)
+            #expect(DrawerPan.Coordinator.onSwipeRow(at: pullButtonPoint, in: root), "\(mode.name)")
+            #expect(DrawerPan.Coordinator.hasOpenSwipeAction(at: plainRowPoint, in: root), "\(mode.name)")
+            #expect(pan.openRefusal(from: pullButtonPoint, dx: 20, dy: 2, in: root) == "a row's swipe", "\(mode.name)")
+            #expect(pan.openRefusal(from: pullButtonPoint, dx: -20, dy: 2, in: root) == "a row's swipe", "\(mode.name)")
+            #expect(pan.openRefusal(from: plainRowPoint, dx: 20, dy: 2, in: root) == "a row's swipe", "\(mode.name)")
+            #expect(pan.openRefusal(from: emptyListPoint, dx: -20, dy: 2, in: root) == "a row's swipe", "\(mode.name)")
+            #expect(pan.openRefusal(from: pageCardPoint, dx: -20, dy: 2, in: root) == nil, "\(mode.name)")
+
+            // Hidden pull view must not keep blocking drawer close.
+            pullView.isHidden = true
+            #expect(!DrawerPan.Coordinator.hasOpenSwipeAction(at: emptyListPoint, in: root), "\(mode.name)")
+            #expect(pan.openRefusal(from: emptyListPoint, dx: -20, dy: 2, in: root) == nil, "\(mode.name)")
+            pullView.isHidden = false
+
+            // Non-pan recognizers (native tap-to-dismiss and Archive button taps) never wait for DrawerPan.
+            let drawerGesture = DrawerPan.Recognizer()
+            let swipePan = UIPanGestureRecognizer()
+            let tapDismiss = UITapGestureRecognizer()
+            list.addGestureRecognizer(swipePan)
+            list.addGestureRecognizer(tapDismiss)
+            #expect(pan.gestureRecognizer(drawerGesture, shouldBeRequiredToFailBy: swipePan), "\(mode.name)")
+            #expect(!pan.gestureRecognizer(drawerGesture, shouldBeRequiredToFailBy: tapDismiss), "\(mode.name)")
+            list.removeGestureRecognizer(swipePan)
+            list.removeGestureRecognizer(tapDismiss)
+        }
+    }
+
+    /// Closing a drawer automatically clears any open swipe action inside its hidden `sidebarView` so reopening
+    /// never shows a stuck Archive button, and leaves idle lists untouched.
+    @Test @MainActor func closingDrawerDismissesOpenSwipeActionsInSidebarLists() {
+        let sidebar = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 700))
+        let collection = SwipeResetTrackingCollectionView(
+            frame: CGRect(x: 0, y: 0, width: 320, height: 350),
+            collectionViewLayout: UICollectionViewFlowLayout()
+        )
+        let table = UITableView(frame: CGRect(x: 0, y: 350, width: 320, height: 350))
+        sidebar.addSubview(collection)
+        sidebar.addSubview(table)
+
+        let drawer = AssistantDrawer()
+        drawer.codexOverlay = true
+        drawer.reduceMotion = true
+        drawer.sidebarView = sidebar
+
+        // Closing when no swipe action is open does not touch collection editing state.
+        drawer.open()
+        drawer.close()
+        #expect(collection.editingTransitions.isEmpty)
+        #expect(!table.isEditing)
+
+        // Closing with an open swipe action resets both UICollectionView and UITableView cleanly.
+        drawer.open()
+        let pullView = StubSwipeActionPullView(frame: CGRect(x: 240, y: 20, width: 80, height: 56))
+        collection.addSubview(pullView)
+        table.setEditing(true, animated: false)
+        #expect(DrawerPan.Coordinator.hasOpenSwipeAction(in: collection))
+        #expect(DrawerPan.Coordinator.hasOpenSwipeAction(in: table))
+
+        drawer.close()
+        #expect(!drawer.isOut)
+        #expect(collection.editingTransitions == [true, false])
+        #expect(!collection.isEditing)
+        #expect(!table.isEditing)
+    }
+
     /// On an iPad the chat's scroll views run on under the sidebar, inset by it on their left: a table wider than what
     /// shows of it scrolls, though not wider than its bounds (#5737).
     @Test @MainActor func aSidewaysScrollerInsetUnderTheSidebar() {
@@ -728,7 +870,7 @@ struct AssistantTopBarTests {
         #expect(AssistantTopBar.usesMoshiBar(sidebarIsColumn: true))
         #expect(AssistantTopBar.usesMoshiBar(sidebarIsColumn: false))
 
-        // Pure percentage helper never prepends "left" / "还剩", while ContextUsage.label keeps its existing full wording.
+        // Pure percentage helper never prepends "left" / 「还剩」, while ContextUsage.label keeps its existing full wording.
         let usage = try #require(ContextUsage(tokens: 22_000, window: 200_000))
         #expect(usage.percentLabel == "89%")
         #expect(!usage.percentLabel.contains("还剩"))
@@ -833,10 +975,39 @@ struct AssistantTopBarTests {
         #expect(topBarSource.contains("BarFog(solid: nil, fade: Theme.Space.l, opaqueSolid: true)"))
         #expect(AssistantTopBar.height == 58)
 
+        // Persona capsule keeps the center purely two lines (no chevron or outer Menu) and places the
+        // conversation menu in the trailing circular `•••` button aligned with the Agent capsule top bar.
+        let centerStart = try #require(topBarSource.range(of: "private func moshiCenter()"))
+        let trailingStart = try #require(topBarSource.range(of: "private func moshiTrailing(compact: Bool)"))
+        let classicStart = try #require(topBarSource.range(of: "private var compactClassicBar:"))
+        let centerBody = String(topBarSource[centerStart.lowerBound..<trailingStart.lowerBound])
+        let trailingBody = String(topBarSource[trailingStart.lowerBound..<classicStart.lowerBound])
+        #expect(!centerBody.contains("AssistantTopBarMenuView"))
+        #expect(!centerBody.contains("Theme.Icon.expand"))
+        #expect(centerBody.contains("accessibilityIdentifier(\"persona-avatar\")"))
+        #expect(trailingBody.contains("AssistantTopBarMenuView(bar: self, link: link)"))
+        #expect(trailingBody.contains("ConversationTopBarCircleLabel(symbol: Theme.Icon.more)"))
+        #expect(trailingBody.contains("accessibilityIdentifier(\"assistant-top-more\")"))
+        #expect(trailingBody.contains(".connectionDetails($showLink)"))
+
+        // Sidebar grid tiles reuse the opaque high-contrast `TabBarCount` badge instead of translucent accentTint.
+        let sidebarSource = try String(contentsOf: appleRoot.appending(path: "Persona/Views/Assistant/AssistantSidebarSupportingViews.swift"), encoding: .utf8)
+        let tileStart = try #require(sidebarSource.range(of: "private func duoGridTile("))
+        let tileEnd = try #require(sidebarSource.range(of: "private func duoGridMoreMenu("))
+        let tileBody = String(sidebarSource[tileStart.lowerBound..<tileEnd.lowerBound])
+        #expect(tileBody.contains("TabBarCount(count: badge, ring: UnifiedSidebar.columnColor)"))
+        #expect(tileBody.contains(".tabBarBadgeSpot()"))
+        #expect(tileBody.contains(".allowsHitTesting(false)"))
+        #expect(!tileBody.contains("Theme.accentTint"))
+
         let capsuleSource = try String(contentsOf: appleRoot.appending(path: "Persona/Views/Chat/ConversationCapsuleTopBar.swift"), encoding: .utf8)
         #expect(capsuleSource.contains("Theme.Size.avatarXL"))
 
         let chatSource = try String(contentsOf: appleRoot.appending(path: "Persona/Views/Chat/ChatView.swift"), encoding: .utf8)
+            + "\n"
+            + (try String(contentsOf: appleRoot.appending(path: "Persona/Views/Chat/ChatHeaderBar.swift"), encoding: .utf8))
+            + "\n"
+            + (try String(contentsOf: appleRoot.appending(path: "Persona/Views/Chat/ChatChromeModifiers.swift"), encoding: .utf8))
         #expect(chatSource.contains("ConversationCapsuleTopBar("))
         #expect(chatSource.contains("sideHeaderCapsule()"))
         #expect(chatSource.contains("devCapsuleSubtitle("))
@@ -888,5 +1059,89 @@ struct AssistantTopBarTests {
             sideHeaderHeight: 0, sideTopInset: 0, chromeHeight: 0, assistantRoom: AssistantTopBar.height, topExtra: 32
         )
         #expect(assistantRoom == AssistantTopBar.height + 32)
+    }
+
+    @Test func compactFloatingTopBarPreservesPinnedNewChatInMoreWhenPhoneChatsIsOff() {
+        func placements(newChat: UIPlacementVisibility?) -> AppleShellPlacements {
+            guard let newChat else { return AppleShellPlacements(scope: .iPhone) }
+            let region = ConversationHeaderPlacement.region
+            let baseline = UIPlacementBucket(
+                scope: .init("global"),
+                regionId: region.id,
+                entries: [UIPlacementEntry(id: ConversationHeaderPlacement.newChat.id, binding: .init(hosts: ["ios"]), visibility: .pinned)]
+            )
+            let override = UIPlacementBucket(
+                scope: .init(AppleUIPlacementScope.iPhone.rawValue),
+                regionId: region.id,
+                entries: [UIPlacementEntry(id: ConversationHeaderPlacement.newChat.id, visibility: newChat)]
+            )
+            return AppleShellPlacements(
+                scope: .iPhone,
+                header: UIPlacementProjection(
+                    layout: .init(baseline: [baseline], overrides: [override]),
+                    recommendation: .init(baseline: [baseline]),
+                    scope: .iPhone,
+                    region: region
+                )
+            )
+        }
+
+        // Phone Chats off + compact floating active: pinned (or default-pinned) New Chat moves into More.
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .pinned),
+            usesPhoneChatHeader: false,
+            usesCompactFloatingTopBar: true
+        ) == .more)
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: nil),
+            usesPhoneChatHeader: false,
+            usesCompactFloatingTopBar: true
+        ) == .more)
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .more),
+            usesPhoneChatHeader: false,
+            usesCompactFloatingTopBar: true
+        ) == .more)
+        // Explicit `.hidden` stays hidden and is never resurrected.
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .hidden),
+            usesPhoneChatHeader: false,
+            usesCompactFloatingTopBar: true
+        ) == .hidden)
+
+        // When the sidebar owns New Chat, compact floating does not re-map it into More.
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .pinned),
+            usesPhoneChatHeader: false,
+            usesCompactFloatingTopBar: true,
+            newChatInSidebar: true
+        ) == .pinned)
+
+        // Standard (non-floating, non-Phone-Chats) header keeps `.pinned` directly on the bar.
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .pinned),
+            usesPhoneChatHeader: false,
+            usesCompactFloatingTopBar: false
+        ) == .pinned)
+
+        // Phone Chats header continues mapping `.pinned` to `.more` and preserving `.hidden`.
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .pinned),
+            usesPhoneChatHeader: true,
+            usesCompactFloatingTopBar: false
+        ) == .more)
+        #expect(AssistantTopBar.resolvedHeaderVisibility(
+            .newChat,
+            placements: placements(newChat: .hidden),
+            usesPhoneChatHeader: true,
+            usesCompactFloatingTopBar: false
+        ) == .hidden)
     }
 }

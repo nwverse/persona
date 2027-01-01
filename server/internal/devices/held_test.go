@@ -20,11 +20,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/devicestest"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // heldMem is the settings and held_operations in memory, as db.DB keeps them.
@@ -393,7 +395,12 @@ type heldNode struct {
 	echo   func(proto.SessionEchoParams) proto.SessionEchoState
 	// guarded records sends through session.send_unseen, including ones the node declines.
 	guarded []string
-	listed  []string // the sessions it lists; nil: s1 and s2
+	listed  []string                 // the sessions it lists; nil: s1 and s2
+	bots    map[string]proto.Session // those of them that are a bot's chats
+	// whose answers proto.MethodSessionsBots; nil: an older node, which does not know it.
+	whose func(asked []wireids.SessionID) (proto.SessionsBots, error)
+	// says is what it answers to any other method named there.
+	says map[string]any
 	// items are what session.items answers, by session; reads counts those calls. itemsGate, when set, holds a read
 	// until it is closed (reading is told when one waits there); itemsErr fails the next read.
 	items     map[string][]proto.Item
@@ -428,7 +435,9 @@ func (n *heldNode) sessions() []proto.Session {
 	}
 	var out []proto.Session
 	for _, id := range ids {
-		out = append(out, proto.Session{SessionID: id, Status: proto.StatusIdle})
+		row := n.bots[id]
+		row.SessionID, row.Status = id, proto.StatusIdle
+		out = append(out, row)
 	}
 	return out
 }
@@ -437,6 +446,16 @@ func (n *heldNode) dial(context.Context) (net.Conn, error) {
 	managerSide, nodeSide := net.Pipe()
 	p := rpc.New("n", nodeSide)
 	p.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if n.whose != nil && method == proto.MethodSessionsBots {
+			var req proto.SessionsBotsRequest
+			if err := json.Unmarshal(params, &req); err != nil {
+				return nil, err
+			}
+			return n.whose(req.Sessions)
+		}
+		if answer, ok := n.says[method]; ok {
+			return answer, nil
+		}
 		switch method {
 		case "node.info":
 			info := proto.NodeInfo{Hostname: "box", OS: "linux", Arch: "amd64", Home: "/home/me", Version: "test"}
@@ -532,11 +551,19 @@ func heldDevices(t *testing.T, st *heldMem, tick time.Duration) (*Devices, *publ
 
 // heldDevicesAt is heldDevices on clock now (nil: the time), set before its loop first looks.
 func heldDevicesAt(t *testing.T, st *heldMem, tick time.Duration, now func() time.Time) (*Devices, *published) {
+	return heldDevicesConfigured(t, st, tick, now, nil)
+}
+
+// heldDevicesConfigured lets a test replace options before the held loop starts, avoiding a data race with it.
+func heldDevicesConfigured(t *testing.T, st *heldMem, tick time.Duration, now func() time.Time, configure func(*Devices)) (*Devices, *published) {
 	t.Helper()
 	oldTick := heldTick
 	heldTick = tick
 	d := newTestDevices(t)
 	d.opts.Store = st
+	if configure != nil {
+		configure(d)
+	}
 	d.held.now = now
 	pub := &published{n: map[string]int{}}
 	d.opts.HeldChanged = pub.add
@@ -1136,6 +1163,18 @@ func TestHeldAcrossARestart(t *testing.T) {
 	}
 }
 
+func TestRestartRefusalDeliveryEvidence(t *testing.T) {
+	devicestest.CheckRestartEvidence(t, func(err error, safe bool) {
+		want := heldUnclear
+		if safe {
+			want = heldNotSent
+		}
+		if got, _ := heldOutcomeOf(err); got != want || heldMayHold(err) != safe || restartingError(err) != safe {
+			t.Errorf("outcome %v, hold %v, retry %v", got, heldMayHold(err), restartingError(err))
+		}
+	})
+}
+
 // What a delivery's error says it did: only what surely wrote nothing goes again by itself; the node's coded refusal
 // fails it with its words; everything else may have arrived.
 func TestHeldOutcomeOf(t *testing.T) {
@@ -1170,6 +1209,11 @@ func TestHeldOutcomeOf(t *testing.T) {
 		{&rpc.Error{Code: devicewire.CodeDeadline, Message: "canceled", Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}, heldRefused, "canceled"},
 		// A launcher probe that ran out of time before the node wrote anything (#34479): coded, it waits to go again; the
 		// same words without the code, as an older node sends them, fail the message.
+		{&rpc.Error{Code: devicewire.CodeDeadline, Data: json.RawMessage(`{"delivered":"none","queued":true,"retryable":true}`)}, heldUnclear, ""},
+		{&rpc.Error{Code: devicewire.CodeDeadline, Data: json.RawMessage(`{"delivered":"","retryable":true}`)}, heldUnclear, ""},
+		{&rpc.Error{Code: devicewire.CodeDeadline, Data: json.RawMessage("null")}, heldUnclear, ""},
+		{&rpc.Error{Code: proto.CodeEchoUnconfirmed}, heldEchoUnknown, ""},
+		{&rpc.Error{Code: assistantwire.CodeChannelSendInDoubt}, heldUnclear, ""},
 		{&rpc.Error{Code: devicewire.CodeDeadline, Message: `launcher "work" probe did not answer; refusing to start a session: context deadline exceeded`, Data: json.RawMessage(`{"delivered":"none","retryable":true,"stage":"preparation_timeout"}`)}, heldNotSent, ""},
 		{&rpc.Error{Message: `launcher "work" probe did not answer; refusing to start a session: context deadline exceeded`}, heldRefused, `launcher "work" probe did not answer; refusing to start a session: context deadline exceeded`},
 		{&rpc.Error{Message: rpc.ErrClosed.Error()}, heldUnclear, ""},
@@ -1182,22 +1226,16 @@ func TestHeldOutcomeOf(t *testing.T) {
 		}
 	}
 	// Held at the send only when nothing was written and somebody waits for the answer.
-	held := map[error]bool{
-		apierr.ErrOffline:                               true,
-		rpc.NotSent(context.DeadlineExceeded):           true,
-		rpc.NotSent(rpc.ErrClosed):                      true,
-		rpc.ErrSuspended:                                true,
-		&rpc.Error{Code: devicewire.CodeMachineOffline}: true,
-		rpc.NotSent(context.Canceled):                   false, // nobody waits for the answer
-		rpc.ErrDropped:                                  false,
-		rpc.ErrClosed:                                   false,
-		writerCtxErr{}:                                  false,
-		context.DeadlineExceeded:                        false,
-		refusal:                                         false,
+	for _, err := range []error{apierr.ErrOffline, rpc.NotSent(context.DeadlineExceeded), rpc.NotSent(rpc.ErrClosed), rpc.ErrSuspended, &rpc.Error{Code: devicewire.CodeMachineOffline}, errLaneNotDispatched} {
+		if !heldMayHold(err) {
+			t.Errorf("heldMayHold(%v) = false", err)
+		}
 	}
-	for err, want := range held {
-		if heldMayHold(err) != want {
-			t.Errorf("heldMayHold(%v) = %v", err, !want)
+	// nobody waits for the answer, or delivery may already have happened
+	for _, err := range []error{rpc.NotSent(context.Canceled), rpc.ErrDropped, rpc.ErrClosed, writerCtxErr{}, context.DeadlineExceeded, refusal,
+		errors.Join(errLaneNotDispatched, &rpc.Error{Code: assistantwire.CodeDeliveryUnknown}), &rpc.Error{Code: "busy", Data: json.RawMessage(`{"delivered":""}`)}, &rpc.Error{Code: devicewire.CodeMachineOffline, Data: json.RawMessage("null")}} {
+		if heldMayHold(err) {
+			t.Errorf("heldMayHold(%v) = true", err)
 		}
 	}
 }

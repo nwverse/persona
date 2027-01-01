@@ -3,6 +3,7 @@ package agentexec
 import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // SendRequest is one message to a session and what goes with it. A zero field is not sent. Where an empty value says
@@ -17,6 +18,11 @@ type SendRequest struct {
 	Unseen bool
 	// Steer: the message joins the running turn. WakeOnSend: another session's message may wake this one.
 	Steer, WakeOnSend bool
+	// EchoSession is the companion session alias a pane send's echo record is keyed by, when the call addressed a pane
+	// through that alias.
+	EchoSession wireids.SessionID
+	// Source is the provenance attached to the owner's echo record.
+	Source *proto.MessageSource
 
 	Model, Effort string
 	Orchestrator  *proto.OrchestratorConfig
@@ -109,13 +115,35 @@ type GuestIsolation struct {
 	Policy GuestPolicy
 }
 
+// GuestPolicyKind classifies a guest isolation policy (for example "guest", "meeting", "visitor", "bot_group").
+// Unknown values keep their raw string on JSON round-trips and report Valid() == false.
+type GuestPolicyKind string
+
+const (
+	GuestPolicyKindGuest    GuestPolicyKind = "guest"
+	GuestPolicyKindMeeting  GuestPolicyKind = "meeting"
+	GuestPolicyKindVisitor  GuestPolicyKind = "visitor"
+	GuestPolicyKindBotGroup GuestPolicyKind = "bot_group"
+	GuestPolicyKindLarkxDM  GuestPolicyKind = "larkx_dm"
+)
+
+// Valid reports whether k is one of the known GuestPolicyKind values.
+func (k GuestPolicyKind) Valid() bool {
+	switch k {
+	case GuestPolicyKindGuest, GuestPolicyKindMeeting, GuestPolicyKindVisitor, GuestPolicyKindBotGroup, GuestPolicyKindLarkxDM:
+		return true
+	default:
+		return false
+	}
+}
+
 // GuestPolicy is the isolation contract of a guest's session, the same for every owner (#20011).
 type GuestPolicy struct {
-	Kind              string   `json:"kind,omitempty"`
-	Tools             []string `json:"tools"`
-	Cwd               string   `json:"cwd"`
-	StripBuiltinTools bool     `json:"strip_builtin_tools"`
-	IsolateOwnerSetup bool     `json:"isolate_owner_setup"`
+	Kind              GuestPolicyKind `json:"kind,omitempty"`
+	Tools             []string        `json:"tools"`
+	Cwd               string          `json:"cwd"`
+	StripBuiltinTools bool            `json:"strip_builtin_tools"`
+	IsolateOwnerSetup bool            `json:"isolate_owner_setup"`
 }
 
 // AnswerReading is how a caller takes an answer that is not the object it should be.

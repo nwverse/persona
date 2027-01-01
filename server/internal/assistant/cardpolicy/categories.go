@@ -7,7 +7,6 @@ package cardpolicy
 var CategoryTable = map[string]int{
 	"secret_form":                LedgerCatInPerson,
 	"agent_secret_form":          LedgerCatInPerson,
-	"health_tell_failed":         LedgerCatInPerson,
 	"settings_in_person":         LedgerCatInPerson,
 	"owner_in_person":            LedgerCatInPerson,
 	"decision_owner_knows":       LedgerCatOwnerKnows,
@@ -44,6 +43,7 @@ var CategoryTable = map[string]int{
 	"minutes_ready":              LedgerCatSubscribed,
 	"weekly_review":              LedgerCatSubscribed,
 	"terminal_cooldown":          LedgerCatSubscribed,
+	"launcher_terminal_review":   LedgerCatSubscribed,
 	"external_receipt":           LedgerCatSubscribed,
 	"day_recap":                  LedgerCatSubscribed,
 	"brief_fallback":             LedgerCatSubscribed,

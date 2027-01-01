@@ -3,12 +3,8 @@ package node
 import (
 	"context"
 	"errors"
-	"maps"
-	"slices"
 	"strings"
-	"time"
 
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -23,142 +19,12 @@ import (
 // -c, a session running in its own process, 0.153 without a daemon, a compatible CLI) keeps the terminal route (codexask.go); so
 // does a joined one whose app-server goes away, until it is back.
 
-// Background join throttling and retry backoff (#13578): cap concurrent joins per app-server so an app-server restart
-// with hundreds of resumable panes never stampedes the daemon, and space retries with capped exponential backoff + jitter.
-var (
-	codexJoinRetry    = 30 * time.Second
-	codexJoinRetryMax = 5 * time.Minute
-	codexJoinJitter   = codexdaemon.DefaultJitter
-)
-
-// Routes of a live Codex pane (proto.Session.CodexRoute).
-const (
-	codexRouteAppServer = codexdaemon.RouteAppServer
-	codexRouteTerminal  = codexdaemon.RouteTerminal
-)
-
-type codexJoinState struct {
-	busy     bool
-	fails    int
-	failedAt time.Time
-	nextAt   time.Time
-	note     string
-}
-
-// joinCodexPanes enqueues, on each owning app-server's bounded background worker pool, every live Codex pane whose
-// thread runs on a connected app-server and is not joined yet, plus active or blocked threads on connected app-servers.
-// Failed joins back off with jitter before retrying.
-func (n *Node) joinCodexPanes(ctx context.Context) {
-	if n == nil || ctx.Err() != nil || n.codices == nil {
-		return
+// CodexExits returns the node's Codex exit-release book, or nil when Codex is uninitialized.
+func (n *Node) CodexExits() *codexdaemon.ExitBook {
+	if n == nil || n.codexPool == nil {
+		return nil
 	}
-	n.mu.Lock()
-	var ids []string
-	for id, a := range n.agents {
-		// A botmux pane alone does not trigger a join because botmux delivers its own messages.
-		if a.Agent == "codex" && a.PaneID != "" && host.ParsePane(a.PaneID).Kind != host.Botmux {
-			ids = append(ids, id)
-		}
-	}
-	n.mu.Unlock()
-	n.codices.mu.Lock()
-	remotes := slices.Collect(maps.Values(n.codices.remotes))
-	n.codices.mu.Unlock()
-	for _, c := range remotes {
-		c.mu.Lock()
-		for _, t := range c.threads {
-			if c.ready && !t.joined && (t.status == proto.StatusWorking || t.status == proto.StatusBlocked) {
-				ids = append(ids, t.publicID)
-			}
-		}
-		c.mu.Unlock()
-	}
-	slices.Sort(ids)
-	ids = slices.Compact(ids)
-	if len(ids) == 0 {
-		return
-	}
-	byRemote := map[*codexRemote][]string{}
-	for _, id := range ids {
-		c, t, err := n.codexOwner(id)
-		if err != nil || t.joined || !n.cx.joinDue(id) {
-			continue
-		}
-		byRemote[c] = append(byRemote[c], id)
-	}
-	for c, batch := range byRemote {
-		c.enqueueBackgroundJoins(batch)
-	}
-}
-
-func (c *codexCards) joinDue(id string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s := c.joins[id]
-	return codexdaemon.JoinDue(s.busy, s.nextAt, s.failedAt, time.Now(), codexJoinRetry)
-}
-
-func (c *codexCards) startJoin(id string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.joins == nil {
-		c.joins = map[string]codexJoinState{}
-	}
-	s := c.joins[id]
-	now := time.Now()
-	if !codexdaemon.JoinDue(s.busy, s.nextAt, s.failedAt, now, codexJoinRetry) {
-		return false
-	}
-	s.busy = true
-	c.joins[id] = s
-	return true
-}
-
-func (c *codexCards) endJoin(id string, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.joins == nil {
-		c.joins = map[string]codexJoinState{}
-	}
-	if err == nil {
-		c.joins[id] = codexJoinState{}
-		return
-	}
-	now := time.Now()
-	fails := c.joins[id].fails + 1
-	wait := codexdaemon.Backoff(fails, codexJoinRetry, codexJoinRetryMax, codexJoinJitter)
-	c.joins[id] = codexJoinState{
-		fails:    fails,
-		failedAt: now,
-		nextAt:   now.Add(wait),
-		note:     "接入 app-server 失败：" + err.Error(),
-	}
-}
-
-func (c *codexCards) joinNote(id string) string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.joins[id].note
-}
-
-// codexRoute says how Persona reaches a live Codex pane now, and why when it is the terminal.
-func (n *Node) codexRoute(id string) (route, note string) {
-	_, t, err := n.codexOwner(id)
-	switch {
-	case err == nil:
-		return codexdaemon.RouteDecision(codexdaemon.NewRouteFacts(t.joined, t.parent, n.cx.joinNote(id), false, "", "", ""))
-	case errors.Is(err, errCodexNoOwner):
-		launcher, flag := "", ""
-		if st, ok := n.state.get(id); ok && st.Launcher != "" {
-			launcher = st.Launcher
-			if argv, ok := n.codexArgv(st.Launcher); ok {
-				flag = codexOwnProcess(argv)
-			}
-		}
-		return codexdaemon.RouteDecision(codexdaemon.NewRouteFacts(false, "", "", true, launcher, flag, ""))
-	default:
-		return codexdaemon.RouteDecision(codexdaemon.NewRouteFacts(false, "", "", false, "", "", err.Error()))
-	}
+	return n.codexPool.Exits()
 }
 
 // codexReplyRemote answers async questions of a joined thread: the same reply envelope as typed into its box
@@ -173,7 +39,7 @@ func (n *Node) codexReplyRemote(ctx context.Context, session string, card *codex
 	if len(replies) == 0 {
 		return errors.New("没有回答任何一道题")
 	}
-	if err := n.sendCodex(ctx, session, transcript.CodexReplyMessage(replies), nil); err != nil {
+	if err := n.codexPool.Send(ctx, session, transcript.CodexReplyMessage(replies), nil); err != nil {
 		return err
 	}
 	return n.codexTaken(ctx, session, card, nil)

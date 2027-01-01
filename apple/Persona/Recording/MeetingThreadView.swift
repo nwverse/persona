@@ -1,5 +1,6 @@
 #if os(iOS)
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 /// The meeting page's one thread (#3862, docs/assistant/meeting-minutes.md「One thread」). While the meeting records: the
@@ -382,10 +383,7 @@ struct MeetingThreadView: View {
     }
 
     private var rule: some View {
-        let beautiful = AppStyle.current.usesBeautifulUI
-        return Rectangle().fill(beautiful ? Theme.cardStroke : Color(uiColor: .separator))
-            .frame(height: beautiful ? Theme.Size.line : Theme.Size.hairline)
-            .frame(maxWidth: .infinity)
+        ThemedRule()
             .accessibilityHidden(true)
     }
 

@@ -22,7 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/update/updatetest"
 )
 
 type updatingNode struct {
@@ -43,6 +42,8 @@ type updatingNode struct {
 	incomplete          bool
 	background          bool
 	sessions            []proto.Session // when set, what sessions.list answers
+	nullSessions        bool            // answer {"sessions":null}, as nodes up to v0.24 do for an empty inventory
+	omitSessions        bool            // answer without a sessions member: the list is unknown
 	updateBusy          *bool           // with sessions: the node's update_busy (nil leaves it out)
 	installErr          error
 	commitDelay         time.Duration // how long commit takes before it answers (a scanned first self-check)
@@ -65,6 +66,20 @@ func (n *updatingNode) handle(_ context.Context, method string, params json.RawM
 		}
 		if n.sessionErr != nil {
 			return nil, n.sessionErr
+		}
+		if n.omitSessions {
+			reply := map[string]any{}
+			if n.updateBusy != nil {
+				reply["update_busy"] = *n.updateBusy
+			}
+			return reply, nil
+		}
+		if n.nullSessions {
+			reply := map[string]any{"sessions": nil}
+			if n.updateBusy != nil {
+				reply["update_busy"] = *n.updateBusy
+			}
+			return reply, nil
 		}
 		if n.sessions != nil {
 			if n.updateBusy != nil {
@@ -277,7 +292,7 @@ func TestLinkedDeployTransfersAndConfirms(t *testing.T) {
 }
 
 func TestFleetUpdateConvergesResidentsAcrossTransports(t *testing.T) {
-	program := updatetest.VersionedProgram(t, nodeproto.ProgramPersonad, "linux", "amd64", "new-build")
+	program := builtVersionedProgram(t, nodeproto.ProgramPersonad, "linux", "amd64", "new-build")
 	for _, kind := range []string{"local", kindLink, kindService, "ssh", "tailcat"} {
 		t.Run(kind, func(t *testing.T) {
 			isolateNodeBinaries(t)
@@ -310,8 +325,8 @@ func TestFleetUpdateConvergesResidentsAcrossTransports(t *testing.T) {
 // Redeploy sends the kind of program the node says it runs: persona-node to persona-node, personad to the rest; so
 // does an update the hub queued before it restarted, when the node comes back (nodeUpdateConnected).
 func TestRedeployBringsTheProgramTheNodeRuns(t *testing.T) {
-	fullBuild := updatetest.VersionedProgram(t, nodeproto.ProgramPersonad, "linux", "amd64", "new-build") // linkedDeployFixture's hub
-	nodeBuild := updatetest.Program(t, nodeproto.ProgramPersonaNode, "linux", "amd64")
+	fullBuild := builtVersionedProgram(t, nodeproto.ProgramPersonad, "linux", "amd64", "new-build") // linkedDeployFixture's hub
+	nodeBuild := builtProgram(t, nodeproto.ProgramPersonaNode, "linux", "amd64")
 	for _, tc := range []struct{ program, via, path string }{
 		{nodeproto.ProgramPersonaNode, "redeploy", ""},
 		{nodeproto.ProgramPersonad, "redeploy", "/opt/persona/bin/persona-node"},
@@ -726,6 +741,38 @@ func TestIncompleteListNeverPermitsUpdate(t *testing.T) {
 	}
 }
 
+func TestExplicitNullSessionListIsCompleteEmptyInventory(t *testing.T) {
+	for _, omit := range []bool{false, true} {
+		_, m, n, _ := linkedDeployFixture(t, kindLink)
+		m.mu.Lock()
+		m.info.Capabilities = append(m.info.Capabilities, nodeproto.NodeUpdateIdle)
+		m.mu.Unlock()
+		n.mu.Lock()
+		if omit {
+			n.omitSessions = true // a reply without the member is still unknown
+		} else {
+			n.nullSessions = true // nodes through v0.24 encode an empty list as null
+			n.updateBusy = new(false)
+		}
+		n.mu.Unlock()
+		if omit {
+			if busy, err := m.nodeUpdateBusy(t.Context(), false); err != nil || !busy {
+				t.Errorf("missing sessions member must keep the update busy: busy=%v err=%v", busy, err)
+			}
+			if holders, err := m.stdioRestartHolders(t.Context()); err != nil || !holders.busy() {
+				t.Errorf("missing sessions member must hold the restart: %+v err=%v", holders, err)
+			}
+			continue
+		}
+		if busy, err := m.nodeUpdateBusy(t.Context(), false); err != nil || busy {
+			t.Errorf("explicit null empty list must not hold the legacy commit: busy=%v err=%v", busy, err)
+		}
+		if holders, err := m.stdioRestartHolders(t.Context()); err != nil || holders.busy() {
+			t.Errorf("explicit null empty list must not hold the restart: %+v err=%v", holders, err)
+		}
+	}
+}
+
 func TestUpdateUnrecognizedRowBlocksEvenNodeIdleReply(t *testing.T) {
 	for _, row := range []proto.Session{
 		{SessionID: "s", Status: "future-status", State: proto.StateIdle},
@@ -765,5 +812,18 @@ func TestStoppedSessionProjectionDoesNotHideWork(t *testing.T) {
 	s.Status = proto.StatusUnknown
 	if !uncertainUpdateRow(s) {
 		t.Fatal("unknown native status accepted")
+	}
+	// #47641: RestartGone attests that a restart-interrupted session (including assistant rows) ended.
+	gone := proto.Session{SessionID: "s", Status: proto.StatusInterrupted, Assistant: true}
+	if !uncertainUpdateRow(gone) {
+		t.Fatal("legacy interrupted assistant row without RestartGone must remain uncertain")
+	}
+	gone.SetRestartGone(true)
+	if uncertainUpdateRow(gone) {
+		t.Fatal("interrupted assistant row with RestartGone should not be uncertain")
+	}
+	gone.Starting = true
+	if !uncertainUpdateRow(gone) {
+		t.Fatal("RestartGone must not hide Starting")
 	}
 }

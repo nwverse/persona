@@ -23,8 +23,8 @@ func checkMailInstallationScope(scope string) error {
 	return nil
 }
 
-// deleteMailScopedScopes removes exactly the named installations from both scoped tables. It runs in the same
-// transaction as the owner-requested uninstall or retention delete and never touches the legacy global table.
+// deleteMailScopedScopes removes exactly the named installations from all Mail scoped tables. It runs in the
+// same transaction as the owner-requested uninstall or retention delete and never touches the legacy global table.
 func deleteMailScopedScopes(ctx context.Context, tx pgx.Tx, scopes []string) error {
 	unique := make([]string, 0, len(scopes))
 	seen := make(map[string]bool, len(scopes))
@@ -41,6 +41,7 @@ func deleteMailScopedScopes(ctx context.Context, tx pgx.Tx, scopes []string) err
 	for _, query := range []string{
 		`DELETE FROM mail_accounts_scoped WHERE installation_scope = ANY($1)`,
 		`DELETE FROM mail_client_settings_scoped WHERE installation_scope = ANY($1)`,
+		`DELETE FROM mail_name_recovery WHERE installation_scope = ANY($1)`,
 	} {
 		if _, err := tx.Exec(ctx, query, unique); err != nil {
 			return err
@@ -66,6 +67,9 @@ func deleteMailScopedStorageKeys(ctx context.Context, tx pgx.Tx, keys []string) 
 				return err
 			}
 		}
+		if _, err := tx.Exec(ctx, `DELETE FROM mail_name_recovery WHERE storage_key=$1`, key); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -76,7 +80,8 @@ func deleteMailScopedStorageKeys(ctx context.Context, tx pgx.Tx, keys []string) 
 func mailUninstallStorageKeys(ctx context.Context, tx pgx.Tx, row extension.Record) ([]string, error) {
 	keys := []string{row.StorageKey()}
 	rows, err := tx.Query(ctx, `SELECT storage_id FROM extension_retained_settings WHERE extension_key=$1
-		UNION SELECT plugin FROM extension_storage_spaces WHERE plugin IS NOT NULL AND extension_key=$1`, row.ID)
+		UNION SELECT plugin FROM extension_storage_spaces WHERE plugin IS NOT NULL AND extension_key=$1
+		UNION SELECT storage_key FROM mail_name_recovery WHERE extension_key=$1`, row.ID)
 	if err != nil {
 		return nil, err
 	}

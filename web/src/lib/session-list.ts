@@ -1,4 +1,5 @@
-import { api, ApiError, errorText } from "./api";
+import { RestartReadRetry } from "./restart-read-retry";
+import { api, ApiError, errorText, isManagerOfflineError, isRestartGapError } from "./api";
 import { t } from "../i18n";
 import { sameValue } from "./stable-lines";
 import { mergeStableRows, type StableRowOrder } from "./side-sessions";
@@ -48,8 +49,8 @@ const validCounts = (counts: ListCounts | undefined): counts is ListCounts => !!
   typeof counts.revision === "string" && !!counts.machine && !!counts.project && !!counts.group && !!counts.state;
 // todo: `sessions_todo` (#6662), a to-do's id or "none"; waiting, pane_source and exclude_pane_source: the sidebar's
 // quick filters (`sessions_quick_filters`, #6662); just_finished: the Just finished rows or the other seen ones
-// (`sessions_just_finished`, #9751)
-const FILTER_KEYS = ["state", "machine_id", "project", "group", "source", "provider", "q", "parent_session_id", "parent_machine_id", "todo", "waiting", "pane_source", "exclude_pane_source", "just_finished", "agent_introduced", "background_unread"] as const;
+// (`sessions_just_finished`, #9751); include_hidden: opt-in temporary reveal of directory-hidden or session-hidden rows
+const FILTER_KEYS = ["state", "machine_id", "project", "group", "source", "provider", "q", "parent_session_id", "parent_machine_id", "todo", "waiting", "pane_source", "exclude_pane_source", "just_finished", "agent_introduced", "background_unread", "include_hidden"] as const;
 /** The filters that take several values, each a machine and value pair spelled as a JSON array (`sessions_catalog`,
  * docs/protocol/protocol.md "Projects and spaces"): the rows at any of the places, in any of the spaces. */
 const PAIR_KEYS = ["place", "space"] as const;
@@ -121,6 +122,8 @@ export interface ListSnapshot<T> {
    *  a Load more stays where it is while the list refreshes, and a click then queues its page (#9215). */
   loadingMore: boolean;
   error: string | null;
+  /** Held rows while a restart-gap refresh retries; never an empty answer (#45541). */
+  recovering: boolean;
   total: number;
   counts: ListCounts | null;
   hasMore: boolean;
@@ -180,6 +183,7 @@ export class SessionList<T> {
   protected snapshot: ListSnapshot<T> = this.empty();
   private listeners = new Set<() => void>();
   private filters: ListFilters = {};
+  private readonly recovery = new RestartReadRetry();
   private generation = 0;
   private abort?: AbortController;
   protected work: Work = { generation: 0, load: false, more: false, kind: null };
@@ -316,6 +320,8 @@ export class SessionList<T> {
   }
 
   retry(): Promise<void> {
+    this.publish({ recovering: false });
+    this.recovery.reset();
     // A delta failure must not be mistaken for a next-page failure just because a frozen cursor still exists.
     return this.lastFailure === "more" && (this.snapshot.counts || !this.counted) ? this.more() : this.load();
   }
@@ -369,6 +375,7 @@ export class SessionList<T> {
   reset(): void {
     this.abort?.abort();
     this.abort = undefined;
+    this.recovery.reset();
     this.lastFailure = "load";
     this.generation++;
     this.work = { generation: this.generation, load: false, more: false, kind: null };
@@ -386,7 +393,7 @@ export class SessionList<T> {
   }
 
   private empty(): ListSnapshot<T> {
-    return { rows: [], loaded: false, loading: false, loadingMore: false, error: null, total: 0, counts: null, hasMore: false, supported: null };
+    return { rows: [], loaded: false, loading: false, loadingMore: false, error: null, recovering: false, total: 0, counts: null, hasMore: false, supported: null };
   }
 
   private clearBaseline(): void {
@@ -431,17 +438,32 @@ export class SessionList<T> {
           this.publish({ loadingMore: next === "more" });
           if (next === "more") await this.readMore(work.generation);
           else {
-            await this.refresh(work.generation);
+            // While the bounded recovery backoff is running, do not add the immediate rebaseline retry on top of it:
+            // a restart gap must not double every attempt (the hub answered 409 for ~9 s with dozens of requests).
+            await this.refresh(work.generation, !this.snapshot.recovering);
             // the next window counts from when this read came back, not when it went out: a slow read still leaves
             // the list idle between a busy fleet's reads
             if (this.invalidatedAt && this.current(work.generation)) this.invalidatedAt = Date.now();
           }
         }
+        if (this.current(work.generation)) {
+          this.recovery.reset();
+          this.publish({ recovering: false });
+        }
       } catch (error) {
         if (!this.current(work.generation)) return;
         this.lastFailure = work.kind ?? "load";
         work.load = work.more = false;
-        this.publish({ error: errorText(error) });
+        // A first read is still pending until the retry succeeds or the bounded attempts run out.
+        const gap = work.kind !== "more" && isRestartGapError(error);
+        if (gap) {
+          this.dropCheckpointKeepRows();
+          const recovering = this.recovery.failed(error, () => void this.load().catch(() => {}));
+          this.publish({ recovering, error: recovering && !isManagerOfflineError(error) ? null : errorText(error) });
+          return;
+        }
+        this.publish({ recovering: false, error: errorText(error) });
+        this.recovery.reset();
         throw error;
       } finally {
         work.kind = null;
@@ -455,7 +477,9 @@ export class SessionList<T> {
   private query(extra: Record<string, string>): string {
     const [path, existing = ""] = this.path.split("?");
     const params = new URLSearchParams(existing);
+    const pathIncludeHidden = params.get("include_hidden");
     for (const key of [...FILTER_KEYS, ...PAIR_KEYS, "summary", "limit", "counts", "with_counts", "cursor", "since", "roots", "cross_machine_hierarchy"]) params.delete(key);
+    if (pathIncludeHidden && !this.filters.include_hidden) params.set("include_hidden", pathIncludeHidden);
     for (const key of FILTER_KEYS) if (this.filters[key]) params.set(key, this.filters[key]!);
     for (const key of PAIR_KEYS) for (const pair of this.filters[key] ?? []) params.append(key, pair);
     if (this.roots) params.set("roots", "1");
@@ -474,6 +498,13 @@ export class SessionList<T> {
 
   private expired(error: unknown): boolean {
     return error instanceof ApiError && error.status === 409 && ["cursor_expired", "revision_expired"].includes(error.code ?? "");
+  }
+
+  /** Drop the checkpoint/cursor so the next read is a fresh first page while the held rows stay on screen. */
+  private dropCheckpointKeepRows(): void {
+    this.cursor = undefined;
+    this.frozenRevision = undefined;
+    this.checkpoint = undefined;
   }
 
   private async page(generation: number, extra: Record<string, string> = {}, ride = false): Promise<ListPage<T> | null> {
@@ -543,9 +574,11 @@ export class SessionList<T> {
     const genuine = errors.findIndex((error) => !(error instanceof Rebaseline) && !this.expired(error));
     if (genuine !== -1) throw errors[genuine];
     if (retry && errors.length) {
-      this.clearBaseline();
+      // An expired revision after a hub restart rebaselines without blanking the rows already on screen: drop only
+      // the bound checkpoint/cursors, then read a fresh first page (#restart-keep-lists).
+      this.dropCheckpointKeepRows();
       if (!this.current(generation)) return;
-      this.publish({ loading: true });
+      this.publish({ loading: true, recovering: this.snapshot.loaded && this.snapshot.rows.length > 0 });
       await this.runRefresh(generation, false);
       return;
     }

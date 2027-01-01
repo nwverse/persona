@@ -98,6 +98,7 @@ func (b *shutdownBudget) stepWithin(h *Hub, name string, limit time.Duration, st
 }
 
 func (h *Hub) stopWebSockets(ctx context.Context) error {
+	h.devtok.probes.Stop()
 	h.mu.Lock()
 	h.wsStopping = true
 	clients := make([]*client, 0, len(h.wsConnections))
@@ -111,12 +112,12 @@ func (h *Hub) stopWebSockets(ctx context.Context) error {
 		closeReason = "hub restarting" // after hub_restarting (restart.go)
 	}
 	h.stopAllTerminalOutputs(ctx)
-	for _, m := range h.machinesNow() {
+	for _, m := range h.reg().MachinesNow() {
 		m.watchRetry.CancelAll()
 	}
-	links := h.stopLinks() // their streams end now; persona-link comes back to the next hub on the 1001
-	h.stopPeerLinks()      // the other hubs of the mesh group hear a 1001 too (peer_link.go)
-	buses := h.stopBus()   // the services reconnect to the next hub on the 1001 (bus.go)
+	links := h.stopLinks()            // their streams end now; persona-link comes back to the next hub on the 1001
+	h.peerComponent().StopPeerLinks() // the other hubs of the mesh group hear a 1001 too (peer_link.go)
+	buses := h.stopBus()              // the services reconnect to the next hub on the 1001 (bus.go)
 
 	var closes sync.WaitGroup
 	for _, c := range clients {

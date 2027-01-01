@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 )
 
 // preflightHome is a home with Claude Code's directory (settings, a skill linked from elsewhere, a link to nothing) and
@@ -52,7 +53,7 @@ func TestPreflightAllReadable(t *testing.T) {
 	home, claude, work := preflightHome(t)
 	items := preflightItems(claude, []string{work, filepath.Join(home, "removed-project")})
 	c := pathPreflight(context.Background(), items, testPreflightEnv(home))
-	if c.Status != DoctorOK || c.Name != pathAccessCheck {
+	if c.Status != doctor.DoctorOK || c.Name != pathAccessCheck {
 		t.Fatalf("%+v", c)
 	}
 	// Read: the directory, settings.json, skills/ and the skill through its link, the working directory, its commands/
@@ -88,7 +89,7 @@ func TestPreflightKillsAHungRead(t *testing.T) {
 	} else if took := time.Since(started); took > env.stall+3*time.Second {
 		t.Errorf("took %s", took)
 	}
-	if c.Status != DoctorFail { // every claude reads its settings
+	if c.Status != doctor.DoctorFail { // every claude reads its settings
 		t.Errorf("status %s", c.Status)
 	}
 	if !strings.Contains(c.Detail, "读 "+fifo+" 超过 400ms 没有返回") || !strings.Contains(c.Detail, "每个 Claude") {
@@ -128,7 +129,7 @@ func TestPreflightGivesTheChildTimeToStart(t *testing.T) {
 	childEnv := env.childEnv
 	env.childEnv = append(slices.Clone(childEnv), "NODE_TEST_PREFLIGHT_SLOW="+((preflightMaxStalls+1)*env.stall).String())
 	c := pathPreflight(context.Background(), items, env)
-	if c.Status != DoctorOK || !strings.Contains(c.Detail, "7 个路径都能读") {
+	if c.Status != doctor.DoctorOK || !strings.Contains(c.Detail, "7 个路径都能读") {
 		t.Errorf("%+v", c)
 	}
 	// A child that never says its first line is stopped rather than waited for (it would sleep a minute): nothing
@@ -140,7 +141,7 @@ func TestPreflightGivesTheChildTimeToStart(t *testing.T) {
 	if took := time.Since(start); took > 30*time.Second {
 		t.Errorf("waited %s for a child that did not start", took)
 	}
-	if c.Status != DoctorWarn || !strings.Contains(c.Detail, "读了 0 个路径") ||
+	if c.Status != doctor.DoctorWarn || !strings.Contains(c.Detail, "读了 0 个路径") ||
 		!slices.ContainsFunc(c.Items, func(s string) bool { return strings.Contains(s, "读得太久") }) {
 		t.Errorf("%+v", c)
 	}
@@ -156,7 +157,7 @@ func TestPreflightHungLinkInAWorkingDirectory(t *testing.T) {
 	link := filepath.Join(work, ".claude", "commands", "slow.md")
 	symlink(t, fifo, link)
 	c := pathPreflight(context.Background(), preflightItems(claude, []string{work}), testPreflightEnv(home))
-	if c.Status != DoctorWarn {
+	if c.Status != doctor.DoctorWarn {
 		t.Errorf("status %s: %+v", c.Status, c)
 	}
 	if !strings.Contains(c.Detail, link+" → "+fifo) || !strings.Contains(c.Detail, "在这里启动的 Claude") {
@@ -176,7 +177,7 @@ func TestPreflightDenied(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(locked, 0o700) })
 	c := pathPreflight(context.Background(), preflightItems(claude, []string{work}), testPreflightEnv(home))
-	if c.Status != DoctorFail {
+	if c.Status != doctor.DoctorFail {
 		t.Errorf("status %s", c.Status)
 	}
 	if !slices.ContainsFunc(c.Items, func(s string) bool {
@@ -193,7 +194,7 @@ func TestPreflightSymlinkLoopHint(t *testing.T) {
 	symlink(t, linkB, linkA)
 	symlink(t, linkA, linkB)
 	c := pathPreflight(context.Background(), preflightItems(claude, []string{work}), testPreflightEnv(home))
-	if c.Status != DoctorFail {
+	if c.Status != doctor.DoctorFail {
 		t.Fatalf("status %s: %+v", c.Status, c)
 	}
 	if !strings.Contains(c.Detail, "too many levels of symbolic links") || !strings.Contains(c.Detail, "每个 Claude 启动时") {
@@ -225,7 +226,7 @@ func TestPreflightCheckWordsOnAMac(t *testing.T) {
 	} {
 		env := preflightEnv{goos: "darwin", home: home, via: via, exe: "/Users/me/.persona/bin/personad", stall: preflightStall}
 		c := preflightCheck(link, items, env)
-		if c.Status != DoctorFail || !strings.Contains(c.Hint, "完全磁盘访问权限") || !strings.Contains(c.Hint, who) || !strings.Contains(c.Hint, "「桌面」文件夹") {
+		if c.Status != doctor.DoctorFail || !strings.Contains(c.Hint, "完全磁盘访问权限") || !strings.Contains(c.Hint, who) || !strings.Contains(c.Hint, "「桌面」文件夹") {
 			t.Errorf("%q: %+v", via, c)
 		}
 	}
@@ -233,7 +234,7 @@ func TestPreflightCheckWordsOnAMac(t *testing.T) {
 	denied := preflightOutcome{results: []preflightResult{{item: 2, path: items[2].path, state: "denied",
 		msg: "open /Users/me/Documents/app: operation not permitted"}}}
 	c := preflightCheck(denied, items, preflightEnv{goos: "darwin", home: home, via: "launchd", exe: "/x/personad"})
-	if c.Status != DoctorWarn || !strings.Contains(c.Hint, "「文稿」文件夹") || !strings.Contains(c.Detail, "（operation not permitted）") {
+	if c.Status != doctor.DoctorWarn || !strings.Contains(c.Hint, "「文稿」文件夹") || !strings.Contains(c.Detail, "（operation not permitted）") {
 		t.Errorf("%+v", c)
 	}
 	// Plain Unix permissions are not macOS privacy: no Full Disk Access.
@@ -242,7 +243,7 @@ func TestPreflightCheckWordsOnAMac(t *testing.T) {
 		t.Errorf("hint %q", c.Hint)
 	}
 	// The child did not run at all.
-	if c := preflightCheck(preflightOutcome{err: errors.New("no /bin/sh")}, items, preflightEnv{}); c.Status != DoctorWarn {
+	if c := preflightCheck(preflightOutcome{err: errors.New("no /bin/sh")}, items, preflightEnv{}); c.Status != doctor.DoctorWarn {
 		t.Errorf("%+v", c)
 	}
 }
@@ -328,7 +329,7 @@ func TestParsePreflight(t *testing.T) {
 
 func TestLaunchedVia(t *testing.T) {
 	// The node's agent under today's label or the one a Mac set up before the rename keeps.
-	for _, label := range []string{NodeLaunchdLabel, legacyNodeLaunchdLabel} {
+	for _, label := range []string{doctor.NodeLaunchdLabel, doctor.LegacyNodeLaunchdLabel} {
 		for want, env := range map[string]map[string]string{
 			"ssh":     {"SSH_CONNECTION": "192.0.2.2 50000 192.0.2.1 22", "XPC_SERVICE_NAME": label},
 			"launchd": {"XPC_SERVICE_NAME": label},
@@ -351,7 +352,7 @@ func TestDoctorAsksTheNodeForThePreflight(t *testing.T) {
 	e.healthy(t)
 	// The node's child has the tests' long start (TestMain), so the wait outlasts that too.
 	c, why := askNodePreflight(context.Background(), e.opts.NodeSock, preflightStart+preflightAnswerWait)
-	if why != "" || c.Name != pathAccessCheck || c.Status != DoctorOK || c.Items == nil {
+	if why != "" || c.Name != pathAccessCheck || c.Status != doctor.DoctorOK || c.Items == nil {
 		t.Fatalf("%q %+v", why, c)
 	}
 	if strings.Contains(c.Detail, "没有回答") {
@@ -420,12 +421,12 @@ func TestDoctorRunsThePreflightOnce(t *testing.T) {
 	e.healthy(t)
 	os.Remove(filepath.Join(e.opts.Dir, "mcp.json"))
 	runs := 0
-	e.opts.Preflight = func(context.Context, i18n.Lang) DoctorCheck {
+	e.opts.Preflight = func(context.Context, i18n.Lang) doctor.Check {
 		runs++
-		return DoctorCheck{Name: pathAccessCheck, Status: DoctorFail, Detail: "blocked"}
+		return doctor.Check{Name: pathAccessCheck, Status: doctor.DoctorFail, Detail: "blocked"}
 	}
 	e.opts.Fix = true
-	rep := RunDoctor(context.Background(), e.opts)
+	rep := runDoctorTest(context.Background(), e.opts)
 	if runs != 1 || rep.OK || rep.Checks[len(rep.Checks)-1].Name != pathAccessCheck || rep.Checks[len(rep.Checks)-1].Items == nil {
 		t.Errorf("runs %d ok %v checks %+v", runs, rep.OK, rep.Checks)
 	}
@@ -438,11 +439,11 @@ func TestDoctorRunsThePreflightOnce(t *testing.T) {
 func TestNodeWorkDirs(t *testing.T) {
 	e := newDoctorEnv(t)
 	now := time.Now()
-	e.n.metas = map[string]quickMeta{
+	e.n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{
 		"/p/a/1.jsonl": {cwd: "/w/a", mtime: now.Add(-time.Hour)},
 		"/p/a/2.jsonl": {cwd: "/w/a", mtime: now},
 		"/p/b/1.jsonl": {cwd: "/w/b", mtime: now.Add(-time.Minute)},
-	}
+	})
 	got := e.n.workDirs(3)
 	if len(got) != 3 || got[1] != "/w/a" || got[2] != "/w/b" || !strings.HasSuffix(got[0], "assistant") {
 		t.Errorf("%q", got)
@@ -456,8 +457,8 @@ func TestNodeWorkDirs(t *testing.T) {
 func TestPreflightChildMode(t *testing.T) {
 	home, claude, _ := preflightHome(t)
 	var out strings.Builder
-	failed, err := DoctorCommand(context.Background(), []string{preflightChildArg, "d:" + claude, "f:" + filepath.Join(claude, "nope.json"),
-		"l:" + filepath.Join(claude, "skills")}, &out)
+	failed, err := doctor.RunCommand(context.Background(), []string{preflightChildArg, "d:" + claude, "f:" + filepath.Join(claude, "nope.json"),
+		"l:" + filepath.Join(claude, "skills")}, &out, DefaultDoctorOptions, PreflightChild)
 	if failed || err != nil {
 		t.Fatal(failed, err)
 	}
@@ -486,7 +487,7 @@ func TestPreflightChildProtocolStaysByteIdentical(t *testing.T) {
 				t.Setenv("PERSONA_LANG", locale)
 			}
 			var out strings.Builder
-			preflightChild([]string{"d:" + claude, "f:" + filepath.Join(claude, "nope.json"), "l:" + filepath.Join(claude, "skills")}, &out)
+			PreflightChild([]string{"d:" + claude, "f:" + filepath.Join(claude, "nope.json"), "l:" + filepath.Join(claude, "skills")}, &out)
 			if out.String() != want {
 				t.Fatalf("child protocol changed:\n%q\nwant:\n%q", out.String(), want)
 			}
@@ -500,7 +501,7 @@ func TestPreflightChildThatSaysNothing(t *testing.T) {
 	env := testPreflightEnv(home)
 	env.child, env.childEnv = []string{"/bin/sh", "-c", "exit 2", "old-personad"}, nil
 	c := pathPreflight(context.Background(), preflightItems(claude, nil), env)
-	if c.Status != DoctorWarn || !strings.Contains(c.Detail, "没法检查") {
+	if c.Status != doctor.DoctorWarn || !strings.Contains(c.Detail, "没法检查") {
 		t.Errorf("%+v", c)
 	}
 }
@@ -513,7 +514,7 @@ func TestPreflightCutShortBlamesNoRead(t *testing.T) {
 		t.Fatalf("%+v", o)
 	}
 	c := preflightCheck(o, items, preflightEnv{goos: "darwin", stall: preflightStall})
-	if c.Status != DoctorWarn || !slices.ContainsFunc(c.Items, func(s string) bool { return strings.Contains(s, "读得太久") }) {
+	if c.Status != doctor.DoctorWarn || !slices.ContainsFunc(c.Items, func(s string) bool { return strings.Contains(s, "读得太久") }) {
 		t.Errorf("%+v", c)
 	}
 }
@@ -582,7 +583,7 @@ func TestPreflightLaunchAgentShebangWrapperFDAHint(t *testing.T) {
 		{i18n.Ja, []string{macho, wrapper, "/bin/sh", "#!"}},
 	} {
 		c := preflightCheckIn(denied, items, env, tc.lang)
-		if c.Status != DoctorWarn {
+		if c.Status != doctor.DoctorWarn {
 			t.Errorf("%s: status = %s, want warn", tc.lang, c.Status)
 		}
 		for _, w := range tc.want {

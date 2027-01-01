@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -48,8 +49,8 @@ func TestRetryOnAnotherLauncherOfATaskWhoseLauncherWasChosenForIt(t *testing.T) 
 			task := map[string]any{"title": "Fix the build", "prompt": "Fix the build", "machine": "box", "cwd": "/code/app",
 				"permission": "bypassPermissions", "why": "the code is on box"}
 			if c.policy {
-				stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-					return StartDefaults{Presets: []PresetChoice{{Name: "fast"}}, By: "Example"}, true
+				stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+					return models.StartDefaults{Presets: []models.PresetChoice{{Name: "fast"}}, By: "Example"}, true
 				})
 			} else {
 				task["tier"] = "fast"
@@ -106,7 +107,7 @@ func TestRetryOnAnotherLauncherOfTheSameAgentKeepsThePermissionMode(t *testing.T
 	f.launcherList = append(f.launcherList, proto.Launcher{Name: "cx2", Agent: "codex"})
 	f.failStart = terminalRefusal(proto.CodeLauncherMissing, "cx")
 	f.mu.Unlock()
-	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "bypassPermissions" })
+	setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Mode(v.Permissions, "bypassPermissions") })
 	res, err := s.toolTaskPlan(ctx, "conv1", json.RawMessage(`{"tasks":[{"title":"Plan the fix","prompt":"Plan the fix","machine":"box",
 		"cwd":"/code/app","launcher":"cx","permission":"plan","why":"the code is on box"}]}`))
 	if err != nil {

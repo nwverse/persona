@@ -57,16 +57,17 @@ func TestUpdateConfigFields(t *testing.T) {
 
 	// These settings affect work scheduling, future writes, diagnostics,
 	// isolated stance/history pipelines or model calls, not cached projections.
-	hot := `DailyAt WeeklyAt PauseBackground SettleV2 ApplicabilityMergeCoercedFromConfig
+	hot := `ReviewArchiveDays ReviewArchiveThrough DailyAt WeeklyAt CurationConcurrency PauseBackground SettleV2 ApplicabilityMergeCoercedFromConfig
 		StanceV2Mode StanceV2 HistoryLane ModelRoute ModelPrimary ModelLong ModelShort
 		ModelFallback ModelLongAbove ModelTimeout ModelEffort
-		Sources FastIncludeAgents IncludeMachines ExcludeMachines`
+		Sources FastIncludeAgents FastMinutes IncludeMachines ExcludeMachines`
 	// Keep the existing startup-only contract for proposal policy, extraction
-	// and triage, graph schema, replay planning, weekly aging and fast cadence.
+	// and triage, graph schema, replay planning, weekly aging. FastMinutes is hot
+	// so the 0 -> enabled transition can arm the no-backfill watermark immediately.
 	restart := `Mode ShadowDays AutoApplyMinPrecision ProposalExpiryDays
 		DailyTier WeeklyTier ActivityDays Tiers EngagedDays NoiseMembers MentionWindow
 		AdmitAllBelowTokens AIMinRelevance PinChats BlockChats BlockSenders BulkDomains
-		OwnerAliases Graph CustomTypes CustomPredicates BackfillDays RerunRange StaleDays FastMinutes`
+		OwnerAliases Graph CustomTypes CustomPredicates BackfillDays RerunRange StaleDays`
 
 	check := func(typ reflect.Type, names []string) {
 		t.Helper()
@@ -437,6 +438,7 @@ func newConfigPublishRaceApp(t *testing.T) (*app, *configPublishProbe) {
 	a.overviewRefreshCore(st, false)
 	a.portraitRefreshLightCore(st, false)
 	a.portraitRefreshLightCore(st, false)
+	a.waitWarmPool()
 
 	probe := &configPublishProbe{}
 	a.onPublishRefreshHook = probe.record
@@ -447,6 +449,7 @@ func newConfigPublishRaceApp(t *testing.T) (*app, *configPublishProbe) {
 func assertNewestConfigPublishRefresh(t *testing.T, a *app, probe *configPublishProbe, start int, want *store.State) {
 	t.Helper()
 	a.waitRecallIndexBuild()
+	a.waitWarmPool()
 	states, warmReached := probe.from(start)
 	if len(states) == 0 {
 		t.Fatal("publish worker did not run")

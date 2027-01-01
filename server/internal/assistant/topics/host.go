@@ -76,7 +76,7 @@ type Host interface {
 	Persistent(ctx context.Context, machine string, id string) bool
 	// PhysicalAliases lists all ids for the physical machine (Service.physicalAliases).
 	PhysicalAliases(machine string) []string
-	// PhysicalHistoryCall is a history call to machine (Service.physicalHistoryCall).
+	// PhysicalHistoryCall is a history call to machine (Service.PhysicalHistoryCall).
 	PhysicalHistoryCall(ctx context.Context, machine string, method string, p any, out any) error
 	// PhysicalSameMachine says whether two machine ids name one physical machine (Service.physicalSameMachine).
 	PhysicalSameMachine(a string, b string) bool
@@ -85,9 +85,9 @@ type Host interface {
 	RecoverySpace(ctx context.Context, p assistantwire.ContextParams) (string, bool)
 	// RequestMachine is the machine a request's conversation id runs on (Service.conversationTopicRequestMachine).
 	RequestMachine(ctx context.Context, id string) string
-	// SourceExecutionIdentity identifies the session's original engine for adoption, falling back to the
-	// configured launcher when the listed session has no usable identity.
-	SourceExecutionIdentity(ctx context.Context, machine string, row proto.Session, listed bool) string
+	// SourceExecutionIdentity identifies the session's original engine and observed launcher for adoption,
+	// falling back to the configured launcher (with an empty launcher) when the listed session has no usable identity.
+	SourceExecutionIdentity(ctx context.Context, machine string, row proto.Session, listed bool) (engine, launcher string)
 	// SpaceConversationOnMachine is conversation id on machine, within the space in names
 	// (Service.spaceConversationOnMachine).
 	SpaceConversationOnMachine(ctx context.Context, machine string, id string, in *string) (proto.Session, error)
@@ -109,7 +109,7 @@ type Host interface {
 type LogicalStore interface {
 	LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error)
 	LogicalConversations(context.Context) ([]db.LogicalConversation, error)
-	AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error
+	AdoptConversationAliases(context.Context, string, string, string, string, string, string, []string) error
 	AcquireConversationLease(context.Context, db.ConversationLeaseRequest) (*db.ConversationLease, *db.LogicalConversation, error)
 	RenewConversationLease(context.Context, *db.ConversationLease, time.Duration) (time.Time, error)
 	ReleaseConversationLease(context.Context, *db.ConversationLease) error

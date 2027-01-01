@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// The iPhone's ChatGPT-style shell (docs/apple/ios.md「New shell」): no tab bar. Assistant (the Persona assistant) and Agents (the Agents
@@ -12,19 +13,23 @@ struct ShellView: View {
     @Environment(\.foldNavigation) private var foldNav
     @Environment(\.builtTree) private var builtTree
     @Environment(\.shownTree) private var shownTree
-    /// Opens on the app's tab: the page behind is built when it is first selected or dragged in. `selectedTabNow`: this
-    /// runs each time `RootView`'s body builds the struct, and reading the observed tab there made that body follow it.
+    /// Opens on the app's tab: the page behind is built when it is first selected or dragged in. `selectedTabNow` and
+    /// `showsNow`: this runs each time `RootView`'s body builds the struct, and reading observed state there made that
+    /// body follow it.
     @State private var shell = ShellState(page: ShellState.index(for: AppModel.shared.selectedTabNow),
-                                          pageCount: MessagesPreference.shared.shows ? 3 : 2)
+                                          pageCount: MessagesPreference.shared.showsNow ? 3 : 2)
     /// Where the system puts its bars down the side (iPhone Duo's outer display, the inner one on its side): the top
     /// bars are the side rail there (`ShellSideRail`); nil on every other iPhone.
     @State private var railEdge: HorizontalEdge?
+    /// Shared sidebar UI state so the folded Duo Codex overlay right rail's Search button drives the drawer's presenters.
+    @State private var sidebarUI = AssistantSidebarUI()
     /// Settings › Appearance › Sidebar (#24480): the Tab Bar layout lays the places along the foot. Nothing picked is
     /// the Tab Bar at this width (`NavigationLayout.effective`).
     @StoredValue(NavigationLayout.key) private var navigation = ""
     /// The Tab Bar layout, and so the bar along the foot: never where the system draws its bars down the side (the
     /// iPhone Duo keeps the rail it was given, #4231).
-    private var tabBar: Bool { railEdge == nil && NavigationLayout.effective(picked: navigation, regular: false) == .tabs }
+    private var phoneChats: Bool { railEdge == nil && model.usesPhoneChats }
+    private var tabBar: Bool { phoneChats || (railEdge == nil && NavigationLayout.effective(picked: navigation, regular: false) == .tabs) }
 
     private var showsMessages: Bool {
         tabBar ? ShellTabBar.showsMessages(on: model) : MessagesPreference.shared.shows
@@ -35,9 +40,29 @@ struct ShellView: View {
         let _ = PerfTrace.body("ShellView")
         #endif
         @Bindable var model = model
-        AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot,
+        AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot && !shell.phoneEditorOpen,
                               backdrop: Theme.Shell.drawer, pager: tabBar ? nil : shell.pager, edgeOpens: tabBar,
-                              sidebar: { sidebar }, page: content)
+                              history: phoneChats, codexRailEdge: railEdge, sidebar: { sidebar }, page: content, codexRail: {
+                                  #if os(iOS)
+                                  DuoFoldedCodexRail(
+                                      close: {
+                                          Haptics.tap()
+                                          shell.drawer.close()
+                                      },
+                                      newConversation: {
+                                          Haptics.tap()
+                                          go(.newConversation)
+                                      },
+                                      openSettings: {
+                                          Haptics.tap()
+                                          shell.drawer.close()
+                                          model.shellSettings = true
+                                      },
+                                      sharedUI: sidebarUI,
+                                      onOpenExtension: { go(.extensionPage($0)) }
+                                  )
+                                  #endif
+                              })
             .environment(\.shell, shell)
             .environment(\.shellRailEdge, railEdge)
             .readsVerticalBarEdge($railEdge)
@@ -52,6 +77,16 @@ struct ShellView: View {
                 shell.setPageCount(enabled ? 3 : 2)
             }
             .onChange(of: tabBar, initial: true) { _, on in shell.tabBar = on }
+            .onChange(of: phoneChats && shell.phoneEditorOpen ? model.assistantCurrent : nil) { old, new in
+                // Targeted opens can replace the chat in place without the old footer disappearing.
+                if old != nil, old != new, shell.phoneEditorOpen { shell.phoneEditorOpen = false }
+            }
+            .onChange(of: phoneChats, initial: true) { _, on in
+                shell.phoneChats = on
+                if !on { shell.phoneEditorOpen = false }
+                shell.editingBar = false
+                if shell.drawer.isOut { shell.drawer.close() }
+            }
             // The shell takes the app's tab as it is set (`ShellState.route`): not an onChange here, which was skipped now
             // and then (docs/apple/shell.md).
             .onAppear {
@@ -93,7 +128,18 @@ struct ShellView: View {
     /// The Tab Bar layout's system tabs (#26754), or the Separate layout's strip.
     @ViewBuilder private var content: some View {
         if tabBar {
-            ShellSystemTabs(shell: shell, showsMessages: showsMessages)
+            Group {
+                #if os(iOS)
+                if phoneChats {
+                    PhoneChatTabs(shell: shell) { pages }
+                        .onChange(of: model.assistantReveal) { if shell.drawer.isOut { shell.drawer.close() } }
+                } else {
+                    ShellSystemTabs(shell: shell, showsMessages: showsMessages)
+                }
+                #else
+                ShellSystemTabs(shell: shell, showsMessages: showsMessages)
+                #endif
+            }
                 #if DEBUG
                 .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell, height: 0) }
                 #endif
@@ -108,7 +154,7 @@ struct ShellView: View {
             ZStack {
                 if shell.assistantBuilt {
                     AssistantView()
-                        .environment(\.inHorizontalShellPager, true)
+                        .environment(\.inHorizontalShellPager, !phoneChats)
                         .modifier(ShellPageSlide(shell: shell, index: 0))
                 }
                 if shell.agentsBuilt {
@@ -117,7 +163,7 @@ struct ShellView: View {
                         // A chat under the Agents page's rail keeps its buttons clear of the tab bar (iPhone Duo, #9837).
                         .modifier(SideColumnScope(own: true))
                 }
-                if MessagesPreference.shared.shows, shell.messagesBuilt {
+                if (phoneChats ? showsMessages : MessagesPreference.shared.shows), shell.messagesBuilt {
                     MessagesView()
                         .modifier(ShellPageSlide(shell: shell, index: 2))
                 }
@@ -125,7 +171,7 @@ struct ShellView: View {
             .frame(width: g.size.width, height: g.size.height, alignment: .top)
             // More from the drawer, over the strip, which keeps its own state and comes back as it was.
             .overlay { if shell.moreShown { MoreTab().transition(.opacity) } }
-            .overlay(alignment: .top) { if !shell.moreShown { ShellMovingBar(pager: shell.pager) } }
+            .overlay(alignment: .top) { if !phoneChats && !shell.moreShown { ShellMovingBar(pager: shell.pager) } }
             #if DEBUG
             .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell, height: g.size.height) }
             #endif
@@ -139,7 +185,7 @@ struct ShellView: View {
                          open: { key in
                              // Under the open drawer: no slide; the page switches, then closes the drawer (AssistantView).
                              shell.select(0, animated: false)
-                             model.assistantCurrent = key
+                             model.pickAssistantConversation(key)
                              model.assistantReveal += 1
                              closeIfLeftOpen()
                          },
@@ -165,7 +211,8 @@ struct ShellView: View {
                          openNewSpace: { go(.newSpace) },
                          openRecordingsPage: openRecordingsPage,
                          openStarred: openStarredPage,
-                         openPublishedPages: { go(.publishedPages) })
+                         openPublishedPages: { go(.publishedPages) },
+                         shared: sidebarUI)
             // Keep the drawer's route closures out of the page strip's opaque type (#6735, #12249).
             .stackSegment()
     }

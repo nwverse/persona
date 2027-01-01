@@ -15,6 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -97,7 +100,7 @@ const paneStartWhere = "pane"
 // repeats the same command (docs/server/agent-sandbox.md, "Starts this version does not wrap"). The doctor then warns
 // instead of reading as if every agent were covered.
 func (n *Node) notePaneStart(launcher string) {
-	if _, managed := n.managedLauncher(launcher); managed {
+	if _, managed := n.managed.Launcher(launcher); managed {
 		// Once pane starts go through a managed launcher, an earlier unwrapped one is no longer what the doctor warns of.
 		forgetAgentSandbox(n.dir, paneStartWhere)
 		return
@@ -187,6 +190,13 @@ var claudeManagedSettings = []string{"/Library/Application Support/ClaudeCode/ma
 
 // claudeManagedSettingsDirs hold more of them, one file each.
 var claudeManagedSettingsDirs = []string{"/Library/Application Support/ClaudeCode/managed-settings.d"}
+
+// claudeLinuxManagedSettings and claudeLinuxManagedSettingsDirs are the same
+// administrator locations on Linux and WSL.
+var (
+	claudeLinuxManagedSettings     = []string{"/etc/claude-code/managed-settings.json"}
+	claudeLinuxManagedSettingsDirs = []string{"/etc/claude-code/managed-settings.d"}
+)
 
 // claudeInner says why a Claude started with argv (its arguments, the program first or not) in cwd may run its
 // own sandbox (Claude Code's /sandbox, settings `sandbox.enabled`), "" when none of its settings turn it on: the
@@ -302,7 +312,7 @@ var codexManagedConfig = []string{"/etc/codex/managed_config.toml", "/etc/codex/
 // codexInner says why a Codex started with argv (codex and its arguments) in cwd may run its own sandbox or its tools
 // elsewhere, "" only when it is sure to run them itself with none (danger-full-access in its own process):
 //   - on an app-server of its own (--remote), or with no flag that keeps a 0.163 off the shared daemon
-//     (codexOwnProcess), its tools run in a process Persona did not start: wrapping the TUI would not reach them;
+//     (codexstart.OwnProcess), its tools run in a process Persona did not start: wrapping the TUI would not reach them;
 //   - an administrator's config, or a project's .codex/config.toml, may say otherwise: not knowing is not wrapping;
 //   - otherwise its mode is, first to last: --dangerously-bypass-approvals-and-sandbox / --yolo, -s / --sandbox /
 //     --full-auto, the profile's sandbox_mode (-p, else config's profile), -c sandbox_mode, config's sandbox_mode,
@@ -317,7 +327,7 @@ func codexInnerReason(argv, env []string, cwd, home string) *sandbox.StatusReaso
 	if codexOnRemote(argv) {
 		return sandbox.NewStatusReason("node-doctor.sandbox_codex_remote", nil)
 	}
-	if codexOwnProcess(argv) == "" {
+	if codexstart.OwnProcess(argv) == "" {
 		return sandbox.NewStatusReason("node-doctor.sandbox_codex_shared", nil)
 	}
 	for _, f := range codexManagedConfig {
@@ -392,7 +402,7 @@ func codexSandboxModeReason(argv, env []string, home string, configPaths ...stri
 			k, v, _ := strings.Cut(kv, "=")
 			k = strings.TrimSpace(k)
 			switch {
-			case k == "default_permissions" && tomlWord(v) == codexReadOnlyNetworkProfile:
+			case k == "default_permissions" && tomlWord(v) == codex.ReadOnlyNetworkProfile:
 				if mode == "" {
 					mode = "read-only"
 				}
@@ -484,7 +494,7 @@ func codexSandboxConfig(text string) (codexConfig, bool) {
 		if m == nil {
 			continue
 		}
-		v, _ := tomlScalar(m[2])
+		v, _ := codexmodel.TomlScalar(m[2])
 		s, _ := v.(string)
 		switch {
 		case top && m[1] == "sandbox_mode":
@@ -502,7 +512,7 @@ func codexSandboxConfig(text string) (codexConfig, bool) {
 
 // tomlWord is a -c value: a TOML string, or the word as it is.
 func tomlWord(v string) string {
-	if s, ok := tomlScalar(v); ok {
+	if s, ok := codexmodel.TomlScalar(v); ok {
 		if str, ok := s.(string); ok {
 			return str
 		}

@@ -1,0 +1,179 @@
+package source
+
+import (
+	"errors"
+	"slices"
+
+	"github.com/nwverse/persona/server/internal/assistant/askround"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	w "github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/textfmt"
+)
+
+// ExternalTodoOpen is the to-do state the external routing treats as live.
+func ExternalTodoOpen(t todobook.Todo) bool { return t.DoneAt == nil && !t.Cancelled() }
+
+// ExternalTargetBriefs describes the live to-dos and directions a routing lookup names, for the model that chooses
+// where an external item belongs. A direction read that did not load is an error: the model must not choose from a
+// partial picture.
+func ExternalTargetBriefs(config w.ExternalRoutingConfiguration, todoNow func(string) (todobook.Todo, bool),
+	records map[string]directionowner.Direction, directionsLoaded bool) (map[w.ExternalInboxTarget]w.ExternalCandidateBrief, error) {
+	out := map[w.ExternalInboxTarget]w.ExternalCandidateBrief{}
+	needDirections := slices.ContainsFunc(config.Lookup.Matches, func(m w.ExternalBindingMatch) bool {
+		return m.TargetKind == w.ExternalTargetDirection
+	})
+	for _, m := range config.Lookup.Matches {
+		if m.TargetKind != w.ExternalTargetTodo {
+			continue
+		}
+		key := w.ExternalInboxTarget{ID: m.TargetID, Kind: m.TargetKind}
+		if t, ok := todoNow(string(m.TargetID)); ok && ExternalTodoOpen(t) && !askround.IsAskTodo(t.ID) {
+			out[key] = w.ExternalCandidateBrief{ExternalInboxTarget: key, Title: CleanText(t.Title, 120),
+				Scope: CleanText(t.Notes, 180), Status: w.ExternalCandidateOpen}
+		}
+	}
+	if !needDirections {
+		return out, nil
+	}
+	if !directionsLoaded {
+		return nil, errors.New("could not read external routing directions")
+	}
+	for _, m := range config.Lookup.Matches {
+		if m.TargetKind != w.ExternalTargetDirection {
+			continue
+		}
+		key := w.ExternalInboxTarget{ID: m.TargetID, Kind: m.TargetKind}
+		if d, known := records[string(m.TargetID)]; known && d.EndedAt == nil {
+			title := convpins.DirectionName(d.Name, "", d.Project)
+			if title == "" && d.Told != nil {
+				title = d.Told.Title
+			}
+			out[key] = w.ExternalCandidateBrief{ExternalInboxTarget: key, Title: CleanText(title, 120),
+				Scope: CleanText(d.Notes, 180), Status: w.ExternalCandidateActive}
+		}
+	}
+	return out, nil
+}
+
+// ExternalTodoActive decides whether a previous delivery still has a live destination in its to-do. A missing to-do
+// keeps only an automatic, not-yet-delivered proposal; a closed one takes nothing more. Session delivery needs the
+// named Agent still active and unstarted-in-error; relay and automatic deliveries stay with the to-do.
+func ExternalTodoActive(prior w.ExternalInboxDelivery, t todobook.Todo, found bool) bool {
+	if !found {
+		return prior.AutoTodo && !prior.Delivered
+	}
+	if !ExternalTodoOpen(t) {
+		return false
+	}
+	if prior.AutoTodo || prior.Method == "relay" || prior.Target != prior.Scope {
+		return true
+	}
+	if prior.Method == "session" {
+		// Missing inventory does not establish that a linked Agent stopped.
+		return slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool {
+			return a.Active() && a.StartError == "" && a.SessionID == prior.Session && a.MachineID == prior.Machine
+		})
+	}
+	return prior.Method == "" || slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool {
+		return a.Active() && a.StartError == ""
+	})
+}
+
+// ExternalDirectionActive decides whether a direction destination can still receive an update.
+func ExternalDirectionActive(prior w.ExternalInboxDelivery, d directionowner.Direction, found bool) bool {
+	return found && (prior.Method == "" || prior.Method == "relay" || d.Outside != nil)
+}
+
+// ExternalDirectAgentAllowed says whether a direct send to the to-do's latest bound Agent may be tried for this
+// route. A parked review keeps the supervisor first.
+func ExternalDirectAgentAllowed(ref w.ExternalRef, route w.ExternalDeliveryRoute, t todobook.Todo, found bool) bool {
+	parked := t.Supervision != nil && t.Supervision.State == todobook.ReviewParked
+	return found && ExternalTodoOpen(t) && taskapp.DirectExternalAgent(ref, route, parked)
+}
+
+// ExternalRouteFacts collects the current records the supervisor choice reads. TaskSupervisorLive says the to-do's
+// supervising conversation exists, is an Assistant and is hosted where the settings say. Direction and DirectionFound
+// describe the direction the to-do resolves to (or the direction target itself).
+type ExternalRouteFacts struct {
+	main               string
+	todo               todobook.Todo
+	todoFound          bool
+	todoDirection      string
+	taskSupervisorLive bool
+	direction          directionowner.Direction
+	directionFound     bool
+}
+
+// NewExternalRouteFacts is the root's snapshot for one supervisor choice.
+func NewExternalRouteFacts(main string, todo todobook.Todo, todoFound bool, todoDirection string,
+	taskSupervisorLive bool, direction directionowner.Direction, directionFound bool) ExternalRouteFacts {
+	return ExternalRouteFacts{main: main, todo: todo, todoFound: todoFound, todoDirection: todoDirection,
+		taskSupervisorLive: taskSupervisorLive, direction: direction, directionFound: directionFound}
+}
+
+// ExternalSupervisorID chooses the conversation that receives an update when no direct Agent did: the to-do's live
+// supervisor, else its current direction, else the main conversation. proceed is false when a to-do target is gone or
+// closed: the update stays a feed item. An outside direction does not host it. An empty id means the feed.
+func ExternalSupervisorID(target w.ExternalInboxTarget, facts ExternalRouteFacts) (id string, proceed bool) {
+	supervisor := facts.main
+	resolved := string(target.ID)
+	if target.Kind == w.ExternalTargetTodo {
+		if !facts.todoFound || !ExternalTodoOpen(facts.todo) {
+			return "", false
+		}
+		if facts.todo.Supervision != nil && facts.todo.Supervision.Supervisor != "" && facts.taskSupervisorLive {
+			supervisor = facts.todo.Supervision.Supervisor
+		}
+		resolved = facts.todo.DirectionID
+		if facts.todoDirection != "" {
+			resolved = facts.todoDirection
+		}
+	}
+	if resolved != "" && facts.directionFound && facts.direction.EndedAt == nil && facts.direction.Outside == nil {
+		supervisor = resolved
+	}
+	return supervisor, true
+}
+
+// ExternalTodoTitle is the title a newly created to-do takes from the external item: its title, else its summary,
+// clipped to max runes without an ellipsis.
+func ExternalTodoTitle(work w.ExternalInboxWork, max int) string {
+	text := work.Title
+	if text == "" {
+		text = work.Summary
+	}
+	return textfmt.ClipRunes(text, max)
+}
+
+// ExternalTodoCreate decides whether an external item should create its to-do once the row is known absent. A missing
+// authorizing direction is an error; an item without a usable title is skipped. The root owns the actual create.
+func ExternalTodoCreate(directionOK, hasTitle bool) (bool, error) {
+	if !directionOK {
+		return false, errors.New("the direction for an external to-do is unavailable")
+	}
+	return hasTitle, nil
+}
+
+// ExternalTodoOrigin is the conversation a created to-do belongs to: its authorizing direction, unless that is an
+// outside direction (which has no local conversation).
+func ExternalTodoOrigin(d directionowner.Direction, scope w.ExternalInboxTarget) string {
+	if d.Outside != nil {
+		return ""
+	}
+	return string(scope.ID)
+}
+
+// ExternalFeedConversation chooses the conversation a routed item's activity entry belongs to: the to-do's origin,
+// unless that is absent or a leader reference, in which case the main conversation.
+func ExternalFeedConversation(target w.ExternalInboxTarget, todoOrigin string, leaderRef bool, main string) string {
+	if target.Kind != w.ExternalTargetTodo {
+		return string(target.ID)
+	}
+	if todoOrigin == "" || leaderRef {
+		return main
+	}
+	return todoOrigin
+}

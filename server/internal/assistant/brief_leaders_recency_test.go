@@ -6,15 +6,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 func recencyEnv(t *testing.T) *todoEventEnv {
 	t.Helper()
 	e := directionEnv(t, &memStore{})
-	setSettings(t, e.s, func(v *Settings) { v.Main = "conv_main"; v.Timezone = "UTC" })
+	setSettings(t, e.s, func(v *Settings) { v.Main = "conv_main"; v.Zone = timezone.Named("UTC") })
 	e.leaders("conv_lead_a")
-	setSettings(t, e.s, func(v *Settings) { v.Main = "conv_main"; v.Timezone = "UTC" })
+	setSettings(t, e.s, func(v *Settings) { v.Main = "conv_main"; v.Zone = timezone.Named("UTC") })
 	e.syncLeaders()
 	return e
 }
@@ -49,7 +52,7 @@ func TestBriefLeadersEveningSummaryNextMorning(t *testing.T) {
 	written := now.Add(-13*time.Hour - 40*time.Minute) // 19:20 read at 09:00 the next day
 
 	if _, err := e.s.leaderProgressReport(ctx, "conv_lead_a",
-		leaderProgress{Reached: "侧栏分组上线并实测", At: written}); err != nil {
+		assistantwire.LeaderProgressSnapshot{Reached: "侧栏分组上线并实测", At: written}); err != nil {
 		t.Fatal(err)
 	}
 	got := e.s.briefLeaders(ctx, now)
@@ -71,7 +74,7 @@ func TestBriefLeadersStaleSummary(t *testing.T) {
 	written := now.Add(-25 * time.Hour)
 
 	if _, err := e.s.leaderProgressReport(ctx, "conv_lead_a",
-		leaderProgress{Reached: "old reached", Doing: "old doing", At: written}); err != nil {
+		assistantwire.LeaderProgressSnapshot{Reached: "old reached", Doing: "old doing", At: written}); err != nil {
 		t.Fatal(err)
 	}
 	got := e.s.briefLeaders(ctx, now)
@@ -107,8 +110,8 @@ func TestBriefLeadersLongParkedAndStuckWait(t *testing.T) {
 	e.s.todos.mu.Lock()
 	for id, at := range map[string]time.Time{parkOld: parkedAt, parkRecent: recentAt} {
 		t := e.s.todos.todos[id]
-		t.Supervision.State = reviewParked
-		t.Supervision.Reviews = []TaskReview{{At: at, Verdict: reviewParked, WaitingOn: "vendor"}}
+		t.Supervision.State = todobook.ReviewParked
+		t.Supervision.Reviews = []TaskReview{{At: at, Verdict: todobook.ReviewParked, WaitingOn: "vendor"}}
 	}
 	st := e.s.todos.todos[stuckID]
 	st.CreatedAt = stuckMove
@@ -116,14 +119,8 @@ func TestBriefLeadersLongParkedAndStuckWait(t *testing.T) {
 	st.Supervision.UpdatedAt = stuckMove
 	e.s.todos.mu.Unlock()
 
-	e.worked(stuckID) // started, so it is a real stuck task; look == nil skips agent sessions for the duration clock
-	lb := &e.s.lreports
-	lb.mu.Lock()
-	if !e.s.leaderReportsLocked(ctx) {
-		t.Fatal("reports book")
-	}
-	lb.told.Stuck[stuckID] = now.Add(-time.Hour) // reported within the day: counted exactly as before
-	lb.mu.Unlock()
+	e.worked(stuckID)                               // started, so it is a real stuck task; look == nil skips agent sessions for the duration clock
+	tellStuck(t, e.s, now.Add(-time.Hour), stuckID) // reported within the day: counted exactly as before
 
 	got := e.s.briefLeaders(ctx, now)
 	if len(got) != 1 {

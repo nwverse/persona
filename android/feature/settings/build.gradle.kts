@@ -1,3 +1,5 @@
+import persona.buildlogic.registerDebugUnitTestShotsShards
+
 plugins {
     id("persona.android.library")
     // Its tests expect CoreText in Simplified Chinese (CoreTextFallback).
@@ -30,15 +32,13 @@ android {
         manifestPlaceholders["googleOAuthScheme"] = "persona.oauth.unset"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
-    // #13282 shares the exact reviewed generated source and immutable adapter with instrumentation only.
-    // The ordinary main/debug/release source sets never compile either file.
+    // Share WebBundleFixtures with unit and instrumentation tests via a dedicated sharedTest root so AGP's
+    // SourceProviderInput does not expose all of src/test/kotlin to :feature:settings:lintAnalyzeDebugAndroidTest (#52100).
+    sourceSets.named("test") {
+        kotlin.srcDir("src/sharedTest/kotlin")
+    }
     sourceSets.named("androidTest") {
-        java.srcDir("src/test/kotlin")
-        java.filter.include(
-            "persona/feature/settings/AboutBuildSnapshot.kt",
-            "persona/feature/settings/WebBundleFixtures.kt",
-            "persona/feature/settings/generated/AboutBuildRow.kt",
-        )
+        kotlin.srcDir("src/sharedTest/kotlin")
     }
 }
 
@@ -81,3 +81,9 @@ dependencies {
     // #13402: the Settings › Notifications Extension alerts load syncs the per-category notification channels (T16).
     implementation(project(":platform:notify"))
 }
+
+// Complementary, build-cacheable debug unit-test shards for CI (#52100, #52374):
+//   - testDebugUnitTestShotsA: include("**/[D..L]*Shots*.class") (~54 classes / ~186 tests, 4 heavy >20s classes)
+//   - testDebugUnitTestShotsB: include("**/*Shots*.class") minus ShotsA (~38 classes / ~156 tests, 4 heavy >20s classes)
+//   - testDebugUnitTestCore:   exclude("**/*Shots*.class") (~242 classes / ~1,741 tests)
+registerDebugUnitTestShotsShards(shotsShardAPrefixes = ('D'..'L').toList())

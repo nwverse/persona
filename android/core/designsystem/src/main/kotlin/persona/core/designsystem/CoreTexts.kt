@@ -164,7 +164,10 @@ private fun resourceOf(key: CoreText.Key): Int = when (key) {
     CoreText.Key.DirectionPlanned -> R.string.designsystem_core_direction_planned
     CoreText.Key.DirectionSecretary -> R.string.designsystem_core_direction_secretary
     CoreText.Key.DirectionUntitled -> R.string.designsystem_core_direction_untitled
+    CoreText.Key.BotChatNew -> R.string.designsystem_core_bot_chat_new
+    CoreText.Key.BotChatEarlier -> R.string.designsystem_core_bot_chat_earlier
     CoreText.Key.DirectionCountNeedsYou -> R.string.designsystem_core_direction_count_needs_you
+    CoreText.Key.DirectionCountDeferred -> R.string.designsystem_core_direction_count_deferred
     CoreText.Key.InboxAction -> R.string.designsystem_core_inbox_action
     CoreText.Key.InboxFyi -> R.string.designsystem_core_inbox_fyi
     CoreText.Key.InboxNoise -> R.string.designsystem_core_inbox_noise
@@ -589,5 +592,12 @@ private fun resourceOf(key: CoreText.Key): Int = when (key) {
     CoreText.Key.ArchivedBadge -> R.string.designsystem_core_archived_badge
     CoreText.Key.ArchiveRestore -> R.string.designsystem_core_archive_restore
     CoreText.Key.ArchiveRestored -> R.string.designsystem_core_archive_restored
+    CoreText.Key.OutboundPreviewTruncated -> R.string.designsystem_core_outbound_preview_truncated
+    CoreText.Key.OutboundPreviewTruncatedCount -> R.string.designsystem_core_outbound_preview_truncated_count
+    CoreText.Key.OutboundPreviewTruncatedGeneric -> R.string.designsystem_core_outbound_preview_truncated_generic
+    CoreText.Key.OutboundPreviewTruncationTransportCap -> R.string.designsystem_core_outbound_preview_truncation_transport_cap
+    CoreText.Key.OutboundPreviewTruncationPreviewCap -> R.string.designsystem_core_outbound_preview_truncation_preview_cap
+    CoreText.Key.OutboundPreviewTruncationSummaryCap -> R.string.designsystem_core_outbound_preview_truncation_summary_cap
+    CoreText.Key.OutboundPreviewTruncationCardCap -> R.string.designsystem_core_outbound_preview_truncation_card_cap
     CoreText.Key.Verbatim, CoreText.Key.Joined -> error("no resource")
 }

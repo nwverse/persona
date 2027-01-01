@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -39,6 +40,7 @@ func (s *webAuthnMemStore) AdminPasswordHash(context.Context) (string, error) {
 	defer s.mu.Unlock()
 	return s.hash, nil
 }
+
 func (s *webAuthnMemStore) SetAdminPassword(_ context.Context, hash string, ifUnset bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -48,6 +50,7 @@ func (s *webAuthnMemStore) SetAdminPassword(_ context.Context, hash string, ifUn
 	s.hash = hash
 	return true, nil
 }
+
 func (s *webAuthnMemStore) SetAdminPasswordSignOut(_ context.Context, hash, keep string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -59,12 +62,14 @@ func (s *webAuthnMemStore) SetAdminPasswordSignOut(_ context.Context, hash, keep
 	}
 	return nil
 }
+
 func (s *webAuthnMemStore) CreateAdminSession(_ context.Context, sess db.AdminSession) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sessions[sess.IDHash] = sess
 	return nil
 }
+
 func (s *webAuthnMemStore) AdminSessionByHash(_ context.Context, hash string) (*db.AdminSession, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -74,12 +79,14 @@ func (s *webAuthnMemStore) AdminSessionByHash(_ context.Context, hash string) (*
 	}
 	return &sess, nil
 }
+
 func (s *webAuthnMemStore) DeleteAdminSession(_ context.Context, hash string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.sessions, hash)
 	return nil
 }
+
 func (s *webAuthnMemStore) AdminWebAuthnCredentials(context.Context) ([]db.AdminWebAuthnCredential, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -87,17 +94,20 @@ func (s *webAuthnMemStore) AdminWebAuthnCredentials(context.Context) ([]db.Admin
 	copy(out, s.creds)
 	return out, nil
 }
+
 func (s *webAuthnMemStore) CountAdminWebAuthnCredentials(context.Context) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.creds), nil
 }
+
 func (s *webAuthnMemStore) CreateAdminWebAuthnCredential(_ context.Context, c db.AdminWebAuthnCredential) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.creds = append(s.creds, c)
 	return nil
 }
+
 func (s *webAuthnMemStore) UpdateAdminWebAuthnCredentialUsage(_ context.Context, credID []byte, credJSON json.RawMessage, signCount uint32, cloneWarning, backupEligible, backupState bool, usedAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -114,6 +124,7 @@ func (s *webAuthnMemStore) UpdateAdminWebAuthnCredentialUsage(_ context.Context,
 	}
 	return nil
 }
+
 func (s *webAuthnMemStore) DeleteAdminWebAuthnCredential(_ context.Context, id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -268,12 +279,12 @@ func newWebAuthnTestAdmin(t *testing.T) (*Admin, *webAuthnMemStore, *http.ServeM
 	store := newWebAuthnMemStore(hash)
 	now := time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)
 	admin := New(Deps{
-		HubName:    func() string { return "Test Hub" },
-		HubID:      func() string { return "hub-test-123" },
-		Version:    func() string { return "0.24.0" },
-		File:       func() AdminConfig { return AdminConfig{Access: AccessLAN, SessionHours: 12} },
-		Security:   func() SecurityView { return SecurityView{AuthFailures: 5, AuthWindowSeconds: 60, AuthBlockSeconds: 60} },
-		Scope:      func() AdminScope { return AdminScope{Access: AccessLAN} },
+		HubName:  func() string { return "Test Hub" },
+		HubID:    func() string { return "hub-test-123" },
+		Version:  func() string { return "0.24.0" },
+		File:     AdminConfig{Access: AccessLAN, SessionHours: 12},
+		Security: func() SecurityView { return SecurityView{AuthFailures: 5, AuthWindowSeconds: 60, AuthBlockSeconds: 60} },
+
 		Now:        func() time.Time { return now },
 		RemoteIP:   func(*http.Request) netip.Addr { return netip.MustParseAddr("127.0.0.1") },
 		AdminStore: func() (AdminStore, bool) { return store, true },
@@ -292,8 +303,8 @@ func TestWebAuthnOriginPolicy(t *testing.T) {
 		wantOK bool
 		wantRP string
 	}{
-		{"bare ipv4 http", "10.199.197.229:18660", false, "", false, ""},
-		{"bare ipv4 https", "10.199.197.229:18662", true, "", false, ""},
+		{"bare ipv4 http", "198.51.100.10:18660", false, "", false, ""},
+		{"bare ipv4 https", "198.51.100.10:18662", true, "", false, ""},
 		{"loopback ipv4", "127.0.0.1:18660", false, "", false, ""},
 		{"loopback ipv6", "[::1]:18660", false, "", false, ""},
 		{"http domain rejected", "hub.example.com:18660", false, "", false, ""},
@@ -352,7 +363,7 @@ func TestAdminWebAuthnEndToEnd(t *testing.T) {
 	}
 
 	// 1. Bare IP origin is refused cleanly.
-	rec := doReq(closed, http.MethodPost, "/api/v1/admin/webauthn/register/begin", map[string]any{"name": "YubiKey"}, true, "10.199.197.229:18662")
+	rec := doReq(closed, http.MethodPost, "/api/v1/admin/webauthn/register/begin", map[string]any{"name": "YubiKey"}, true, "198.51.100.10:18662")
 	if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte("webauthn_unsupported_origin")) {
 		t.Fatalf("bare IP register/begin: status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -496,4 +507,245 @@ func TestAdminWebAuthnEndToEnd(t *testing.T) {
 	if afterDel.WebAuthnCount != 0 {
 		t.Fatalf("expected webauthn_count=0 after delete, got %d", afterDel.WebAuthnCount)
 	}
+}
+
+func TestWebAuthnCeremonyIsolationAndOriginHardening(t *testing.T) {
+	t.Run("unauthenticated_login_flood_does_not_evict_register_ceremony", func(t *testing.T) {
+		hash, err := HashAdminPassword("correct-horse-battery")
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := newWebAuthnMemStore(hash)
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		admin := New(Deps{
+			HubName:  func() string { return "Test Hub" },
+			HubID:    func() string { return "hub-test-flood" },
+			Version:  func() string { return "0.24.0" },
+			File:     AdminConfig{Access: AccessLAN, SessionHours: 12},
+			Security: func() SecurityView { return SecurityView{AuthFailures: 5, AuthWindowSeconds: 60, AuthBlockSeconds: 60} },
+
+			Now:        func() time.Time { return now },
+			RemoteIP:   func(*http.Request) netip.Addr { return netip.MustParseAddr("127.0.0.1") },
+			AdminStore: func() (AdminStore, bool) { return store, true },
+		})
+		open, closed := http.NewServeMux(), http.NewServeMux()
+		admin.RegisterAuthRoutes(open, closed)
+		auth := newSoftAuthenticator(t)
+		const host = "hub.example.com:18662"
+		const origin = "https://hub.example.com:18662"
+		const rpID = "hub.example.com"
+
+		postJSON := func(mux *http.ServeMux, path string, body any) *httptest.ResponseRecorder {
+			var buf bytes.Buffer
+			if body != nil {
+				_ = json.NewEncoder(&buf).Encode(body)
+			}
+			req := httptest.NewRequest(http.MethodPost, path, &buf)
+			req.Host = host
+			req.TLS = &tls.ConnectionState{}
+			req.Header.Set("Origin", origin)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			return rec
+		}
+
+		// Register one initial key so login/begin succeeds and allocates login ceremonies.
+		rec := postJSON(closed, "/api/v1/admin/webauthn/register/begin", map[string]any{"name": "Key 1"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("initial register/begin: %d %s", rec.Code, rec.Body.String())
+		}
+		var initBegin struct {
+			CeremonyID string `json:"ceremony_id"`
+			Options    struct {
+				PublicKey struct {
+					Challenge string `json:"challenge"`
+				} `json:"publicKey"`
+			} `json:"options"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &initBegin)
+		att1 := auth.makeAttestation(t, rpID, origin, initBegin.Options.PublicKey.Challenge, 1)
+		if rec := postJSON(closed, "/api/v1/admin/webauthn/register/finish", map[string]any{
+			"ceremony_id": initBegin.CeremonyID,
+			"credential":  att1,
+		}); rec.Code != http.StatusOK {
+			t.Fatalf("initial register/finish: %d %s", rec.Code, rec.Body.String())
+		}
+
+		// Admin begins registering a second key.
+		auth2 := newSoftAuthenticator(t)
+		rec = postJSON(closed, "/api/v1/admin/webauthn/register/begin", map[string]any{"name": "Key 2"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("second register/begin: %d %s", rec.Code, rec.Body.String())
+		}
+		var reg2 struct {
+			CeremonyID string `json:"ceremony_id"`
+			Options    struct {
+				PublicKey struct {
+					Challenge string `json:"challenge"`
+				} `json:"publicKey"`
+			} `json:"options"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &reg2)
+
+		// Advance clock 1 second (normal wall-clock progression) as unauthenticated attacker floods login/begin.
+		now = now.Add(time.Second)
+		for i := range webAuthnCeremonyLimit + 10 {
+			now = now.Add(time.Millisecond)
+			if rec := postJSON(open, "/api/v1/admin/webauthn/login/begin", map[string]any{}); rec.Code != http.StatusOK {
+				t.Fatalf("flood login/begin %d: %d %s", i, rec.Code, rec.Body.String())
+			}
+		}
+
+		// Admin's registration ceremony must still be intact and verifiable.
+		att2 := auth2.makeAttestation(t, rpID, origin, reg2.Options.PublicKey.Challenge, 1)
+		rec = postJSON(closed, "/api/v1/admin/webauthn/register/finish", map[string]any{
+			"ceremony_id": reg2.CeremonyID,
+			"credential":  att2,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("register/finish evicted by unauthenticated login flood: %d %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("wrong_kind_take_does_not_destroy_live_ceremony", func(t *testing.T) {
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		book := newWebAuthnCeremonyBook(func() time.Time { return now })
+		regID := book.Put(webAuthnCeremony{kind: webAuthnCeremonyRegister, rpID: "hub.example.com", origin: "https://hub.example.com", name: "Key"})
+		loginID := book.Put(webAuthnCeremony{kind: webAuthnCeremonyLogin, rpID: "hub.example.com", origin: "https://hub.example.com"})
+
+		if _, ok := book.Take(regID, webAuthnCeremonyLogin); ok {
+			t.Fatal("login Take unexpectedly accepted register ceremony")
+		}
+		if _, ok := book.Take(loginID, webAuthnCeremonyRegister); ok {
+			t.Fatal("register Take unexpectedly accepted login ceremony")
+		}
+		// Both original ceremonies must still be consumable with their matching kind.
+		if c, ok := book.Take(regID, webAuthnCeremonyRegister); !ok || c.name != "Key" {
+			t.Fatalf("register ceremony destroyed by wrong-kind Take: ok=%v c=%+v", ok, c)
+		}
+		if _, ok := book.Take(loginID, webAuthnCeremonyLogin); !ok {
+			t.Fatal("login ceremony destroyed by wrong-kind Take")
+		}
+		// Single-use replay still rejected.
+		if _, ok := book.Take(regID, webAuthnCeremonyRegister); ok {
+			t.Fatal("replayed register ceremony unexpectedly succeeded")
+		}
+	})
+
+	t.Run("multiple_or_blank_origin_headers_fail_closed", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			origins []string
+		}{
+			{"valid_then_evil", []string{"https://hub.example.com:18662", "https://evil.example.com"}},
+			{"blank_then_evil", []string{"", "https://evil.example.com"}},
+			{"duplicate_valid", []string{"https://hub.example.com:18662", "https://hub.example.com:18662"}},
+			{"explicit_blank", []string{"   "}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/webauthn/login/begin", nil)
+				req.Host = "hub.example.com:18662"
+				req.TLS = &tls.ConnectionState{}
+				for _, orig := range tc.origins {
+					req.Header.Add("Origin", orig)
+				}
+				if rp, orig, ok := webAuthnOriginForRequest(req); ok {
+					t.Fatalf("expected multi/blank Origin %v to fail closed, got rp=%q origin=%q", tc.origins, rp, orig)
+				}
+			})
+		}
+	})
+}
+
+func TestWebAuthnCeremonyBookInvariantsRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		book := newWebAuthnCeremonyBook(func() time.Time { return now })
+
+		type tracked struct {
+			id        string
+			kind      string
+			expiresAt time.Time
+		}
+		live := map[string][]tracked{
+			webAuthnCeremonyRegister: nil,
+			webAuthnCeremonyLogin:    nil,
+		}
+		consumed := map[string]bool{}
+
+		steps := rapid.IntRange(10, 80).Draw(rt, "steps")
+		for i := range steps {
+			if rapid.Bool().Draw(rt, "tick") {
+				sec := rapid.IntRange(0, 120).Draw(rt, "sec")
+				now = now.Add(time.Duration(sec) * time.Second)
+			}
+			op := rapid.IntRange(0, 3).Draw(rt, "op")
+			kind := webAuthnCeremonyLogin
+			otherKind := webAuthnCeremonyRegister
+			if rapid.Bool().Draw(rt, "isReg") {
+				kind, otherKind = webAuthnCeremonyRegister, webAuthnCeremonyLogin
+			}
+
+			switch op {
+			case 0: // Put ceremony
+				id := book.Put(webAuthnCeremony{kind: kind, rpID: "hub.example.com", origin: "https://hub.example.com"})
+				// Prune expired from model for kind
+				kept := live[kind][:0]
+				for _, item := range live[kind] {
+					if now.Before(item.expiresAt) {
+						kept = append(kept, item)
+					}
+				}
+				live[kind] = append(kept, tracked{id: id, kind: kind, expiresAt: now.Add(webAuthnCeremonyTTL)})
+				if len(live[kind]) > webAuthnCeremonyLimit {
+					// Evictions happen only within kind; cap model length accordingly.
+					live[kind] = live[kind][len(live[kind])-webAuthnCeremonyLimit:]
+				}
+			case 1: // Wrong-kind Take must never succeed or remove a live entry of the other kind
+				if len(live[otherKind]) == 0 {
+					continue
+				}
+				idx := rapid.IntRange(0, len(live[otherKind])-1).Draw(rt, "wrongIdx")
+				target := live[otherKind][idx]
+				if _, ok := book.Take(target.id, kind); ok {
+					rt.Fatalf("step %d: Take(%q, %q) matched %q ceremony", i, target.id, kind, otherKind)
+				}
+			case 2: // Matching-kind Take on newest live entry (guaranteed not evicted if unexpired)
+				if len(live[kind]) == 0 {
+					continue
+				}
+				target := live[kind][len(live[kind])-1]
+				live[kind] = live[kind][:len(live[kind])-1]
+				_, ok := book.Take(target.id, kind)
+				wantOK := now.Before(target.expiresAt)
+				if ok != wantOK {
+					rt.Fatalf("step %d: Take newest %q ceremony got ok=%v, want %v (now=%v exp=%v)",
+						i, kind, ok, wantOK, now, target.expiresAt)
+				}
+				consumed[target.id] = true
+			case 3: // Replay already-consumed ID must always fail
+				for id := range consumed {
+					if _, ok := book.Take(id, kind); ok {
+						rt.Fatalf("step %d: replayed consumed ceremony %q succeeded", i, id)
+					}
+					break
+				}
+			}
+		}
+
+		// After arbitrary login/register interleavings, the newest unexpired entry of EACH kind must still be intact.
+		for _, kind := range []string{webAuthnCeremonyRegister, webAuthnCeremonyLogin} {
+			if len(live[kind]) == 0 {
+				continue
+			}
+			newest := live[kind][len(live[kind])-1]
+			if now.Before(newest.expiresAt) {
+				if _, ok := book.Take(newest.id, kind); !ok {
+					rt.Fatalf("newest unexpired %q ceremony %q was lost/evicted by other kind", kind, newest.id)
+				}
+			}
+		}
+	})
 }

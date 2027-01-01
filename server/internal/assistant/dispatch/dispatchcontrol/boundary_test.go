@@ -95,7 +95,7 @@ func TestBoundaryInitialRouteCommitRejectsProfileDriftAndNilDeps(t *testing.T) {
 			if tc.wantAllow {
 				cfg.Routes = map[string][]string{tc.kind: {"seed"}}
 			}
-			q := Initial(Snapshot{Kind: tc.kind, Phase: "initial", Signal: "none"}, cfg, tc.initial, nil)
+			q := Initial(Snapshot{Kind: assistantwire.DispatchTaskKind(tc.kind), Phase: "initial", Signal: "none"}, cfg, tc.initial, nil)
 			p := Proposal{Schema: 1, Key: q.Key, Revision: q.Revision, Policy: "v1", Action: "route", Route: tc.route, Reason: "pick"}
 			called := false
 			commit := InitialRouteCommit(
@@ -281,6 +281,27 @@ func TestBoundaryOwnerWordsRejectsWithdrawnAndInjectedItems(t *testing.T) {
 		return errors.New("offline")
 	}, nil, ownerFn, 5); ok || err == nil {
 		t.Fatalf("OwnerWordsRelay with nil logf: ok=%v err=%v", ok, err)
+	}
+	// Capped tail with authoritative complete TurnOrigin allows owner words; partial/incomplete stays denied.
+	cappedTail := []proto.Item{{ID: "a1#0", Seq: 2001, Role: "assistant", Kind: proto.KindText, Text: "working"}}
+	respond := func(page proto.TurnOriginPage) NodeCall {
+		return func(_ context.Context, _, _ string, _, out any) error {
+			raw, _ := json.Marshal(page)
+			return json.Unmarshal(raw, out)
+		}
+	}
+	if ok, err := OwnerWordsRelay(context.Background(), "box", "s1", "hello world", respond(proto.TurnOriginPage{
+		Items:      cappedTail,
+		TurnOrigin: &proto.TurnOrigin{Complete: true, Opening: &validOwner, UserItems: []proto.Item{validOwner}},
+	}), nil, ownerFn, 3); err != nil || !ok {
+		t.Fatalf("OwnerWordsRelay with authoritative TurnOrigin: ok=%v err=%v, want true", ok, err)
+	}
+	if ok, err := OwnerWordsRelay(context.Background(), "box", "s1", "hello world", respond(proto.TurnOriginPage{
+		Items:      cappedTail,
+		Partial:    true,
+		TurnOrigin: &proto.TurnOrigin{Complete: true, Opening: &validOwner, UserItems: []proto.Item{validOwner}},
+	}), nil, ownerFn, 3); err != nil || ok {
+		t.Fatalf("OwnerWordsRelay with partial page: ok=%v err=%v, want false", ok, err)
 	}
 }
 

@@ -161,6 +161,7 @@ func TestRecoverRouteRegisteredForTodoAndTask(t *testing.T) {
 		mux.HandleFunc(task, fn)
 	}
 	h.HandleFn = func(pattern string, fn http.HandlerFunc) { mux.HandleFunc(pattern, fn) }
+	h.HandleTaskFn = func(pattern string, fn http.HandlerFunc) { mux.HandleFunc(pattern, fn) }
 	h.FullRoleFn = func(*http.Request) bool { return true }
 	h.EnabledFn = func(context.Context) bool { return true }
 	h.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return fixture.load() }
@@ -259,6 +260,10 @@ type failingSavePersonalHost struct {
 	doc *assistantwire.RolePipeline
 }
 
+func (h *failingSavePersonalHost) Call(_ context.Context, _, method string, _, out any) error {
+	err, _ := cleanCheckout(func() (*assistantwire.RolePipeline, error) { return h.doc, nil }, method, out)
+	return err
+}
 func (h *failingSavePersonalHost) ConnectorTool(string) bool { return true }
 func (h *failingSavePersonalHost) CallTool(context.Context, string, string, string, json.RawMessage, bool) (proto.ToolResult, bool) {
 	return proto.ToolResult{}, false

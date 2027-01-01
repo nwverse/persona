@@ -9,12 +9,26 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 const (
 	DeliveredNone    = "none"
 	DeliveredUnknown = "unknown"
 )
+
+type sendTraceKey struct{}
+
+// WithSendTrace carries the client message id of a send to whatever delivers it, which hands the id on as its own.
+func WithSendTrace(ctx context.Context, clientID string) context.Context {
+	return context.WithValue(ctx, sendTraceKey{}, clientID)
+}
+
+// SendTrace is the client message id of the send under way, "" when it has none.
+func SendTrace(ctx context.Context) string {
+	id, _ := ctx.Value(sendTraceKey{}).(string)
+	return id
+}
 
 // Replace records a late failure of an accepted, queued input. Readers of
 // the original receipt keep an immutable result.
@@ -56,7 +70,8 @@ func MarkQueued(ctx context.Context, durable bool) {
 	}
 }
 
-func (q QueueReceipt) Queued() bool  { return q.queued }
+func (q QueueReceipt) Queued() bool { return q.queued }
+
 func (q QueueReceipt) Durable() bool { return q.queued && q.durable }
 
 // Replayed reports whether q answers a repeat with the receipt of the send that went before it: nothing new was sent.
@@ -109,10 +124,30 @@ func (l *Deliveries) OnceReplacing(id string, previous *Receipt, send func() err
 	return err
 }
 
+// SendOnce preserves the original session.send receipt for concurrent and
+// later retries, including retries replacing an echo-checked attempt.
+func (l *Deliveries) SendOnce(ctx context.Context, id string, previous *Receipt, send func(context.Context) error) (QueueReceipt, error) {
+	return l.once(id, previous, sentTTL, func() (QueueReceipt, error) {
+		ctx, receipt := WithQueueReceipt(ctx)
+		err := send(ctx)
+		return *receipt, err
+	})
+}
+
 // OnceQueued returns the original receipt even when another caller performed the send, Replayed when this call
 // sent nothing.
 func (l *Deliveries) OnceQueued(id string, send func() (QueueReceipt, error)) (QueueReceipt, error) {
 	return l.once(id, nil, relayTTL, send)
+}
+
+// OnceQueuedFlag runs send at most once for id and answers a repeat with the first attempt's queued
+// flag, so a retry after a lost response keeps reporting the queue instead of a zero answer.
+func (l *Deliveries) OnceQueuedFlag(id string, send func() (bool, error)) (bool, error) {
+	q, err := l.once(id, nil, sentTTL, func() (QueueReceipt, error) {
+		queued, err := send()
+		return QueueReceipt{queued: queued}, err
+	})
+	return q.queued, err
 }
 
 func (l *Deliveries) once(id string, previous *Receipt, ttl time.Duration, send func() (QueueReceipt, error)) (QueueReceipt, error) {
@@ -185,7 +220,7 @@ func Uncertain(err error) error {
 	if errors.As(err, &coded) {
 		out := *coded
 		out.Message = err.Error()
-		out.Data = mergeDeliveredUnknown(coded.Data)
+		out.Data = mergeDelivered(coded.Data, DeliveredUnknown)
 		return &out
 	}
 	b, _ := json.Marshal(struct {
@@ -194,7 +229,7 @@ func Uncertain(err error) error {
 	return &rpc.Error{Message: err.Error(), Data: b}
 }
 
-func mergeDeliveredUnknown(data json.RawMessage) json.RawMessage {
+func mergeDelivered(data json.RawMessage, delivery string) json.RawMessage {
 	fields := map[string]json.RawMessage{}
 	if len(data) > 0 {
 		if err := json.Unmarshal(data, &fields); err != nil {
@@ -204,7 +239,7 @@ func mergeDeliveredUnknown(data json.RawMessage) json.RawMessage {
 	if fields == nil {
 		fields = map[string]json.RawMessage{}
 	}
-	fields["delivered"] = json.RawMessage(`"` + DeliveredUnknown + `"`)
+	fields["delivered"] = json.RawMessage(`"` + delivery + `"`)
 	out, _ := json.Marshal(fields)
 	return out
 }
@@ -221,4 +256,10 @@ func DeliveredOf(e *rpc.Error) string {
 	}
 	_ = json.Unmarshal(e.Data, &d)
 	return d.Delivered
+}
+
+// BeginNodeSend starts a relayed message.node span for a runtime or work-agent send and attaches it to ctx.
+func BeginNodeSend(ctx context.Context, logf func(string, ...any), clientMsgID, route string) (context.Context, telemetry.NodeSendTiming) {
+	timing := telemetry.NodeSendIn(ctx, logf, proto.SendTraceID(clientMsgID), rpc.CallerTrace(ctx)).Via(route)
+	return telemetry.WithNodeSend(ctx, timing), timing
 }

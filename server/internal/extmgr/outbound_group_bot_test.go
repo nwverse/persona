@@ -11,17 +11,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 const testBotGroup = "oc_example_group"
-
-type outboundBotConnection struct{ botport.Conn }
-
-func (outboundBotConnection) State() botcard.ConnState { return botcard.ConnState{Connected: true} }
 
 func groupBotManager(t *testing.T) (*Manager, *fakeOpenAPI, assistantwire.InboxOutboundPrepareParams) {
 	t.Helper()
@@ -29,8 +24,8 @@ func groupBotManager(t *testing.T) (*Manager, *fakeOpenAPI, assistantwire.InboxO
 	h, platform := newTestManager(t), newFakeOpenAPI(t)
 	h.connectors = connector.NewRegistry(nil)
 	h.bots.loaded, h.bots.base = true, t.Context()
-	h.bots.api = botport.New("test_app", "test_secret", platform.srv.URL)
-	h.bots.conn = outboundBotConnection{}
+	h.cfg.Bots.Feishu = FeishuBotConfig{AppID: "test_app", AppSecret: "test_secret", Domain: platform.srv.URL}
+	h.bots.owner = capabilitywire.FirstTenure()
 	h.bots.set = FeishuBotSettings{
 		Enabled: true, Owner: &BotOwner{OpenID: "ou_owner", ChatID: "oc_private", At: time.Now()},
 		TopicChats: []BotChat{{ChatID: testBotGroup}},
@@ -91,7 +86,7 @@ func TestOutboundGroupBotPreparedDelivery(t *testing.T) {
 }
 
 func TestOutboundGroupBotRefusesChangedAccess(t *testing.T) {
-	for _, tc := range []string{"disabled", "unpaired", "new pairing", "disconnected", "removed", "blocked", "hidden", "hidden alias", "owner DM", "other DM", "unknown scope", "metadata failure", "no membership", "missing membership", "membership error", "late block", "timeout", "wrong parent", "gone parent"} {
+	for _, tc := range []string{"disabled", "unpaired", "new pairing", "lost credentials", "removed", "blocked", "hidden", "hidden alias", "owner DM", "other DM", "unknown scope", "metadata failure", "no membership", "missing membership", "membership error", "late block", "timeout", "wrong parent", "gone parent"} {
 		t.Run(tc, func(t *testing.T) {
 			h, platform, p := groupBotManager(t)
 			p.ReplyTo = "om_parent"
@@ -110,8 +105,8 @@ func TestOutboundGroupBotRefusesChangedAccess(t *testing.T) {
 				h.bots.set.Owner = nil
 			case "new pairing":
 				h.bots.set.Owner.At = h.bots.set.Owner.At.Add(time.Hour)
-			case "disconnected":
-				h.bots.conn = nil
+			case "lost credentials":
+				h.cfg.Bots.Feishu.AppSecret = ""
 			case "removed":
 				h.bots.set.TopicChats = nil
 			case "blocked":
@@ -213,7 +208,7 @@ func TestOutboundGroupBotIsolation(t *testing.T) {
 	}
 	p.Connector = ""
 	all, err := h.outboundPrepare(t.Context(), p)
-	if err != nil || len(all.Options) != 2 || all.Options[0].OptionKey != send.OptionKey || all.Options[1].Identity != connector.OutboundIdentityUser {
+	if err != nil || len(all.Options) != 2 || all.Options[1].OptionKey != send.OptionKey || all.Options[0].Identity != connector.OutboundIdentityUser {
 		t.Fatalf("approval options: %+v, %v", all, err)
 	}
 	cli := &testOutboundConnector{id: "larkcli", name: "CLI", caps: []connector.Capability{connector.CapOutboundSend}}
@@ -262,7 +257,7 @@ func TestOutboundGroupBotAmbiguousReceiptNeverDetours(t *testing.T) {
 			_, _ = w.Write([]byte(`{"code":0,"data":{"is_in_chat":true}}`))
 			return true
 		}
-		if r.Method == "POST" {
+		if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages") {
 			_ = json.NewEncoder(w).Encode(map[string]int{"code": 0})
 			return true
 		}

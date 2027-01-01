@@ -70,13 +70,14 @@ type PreferencesHost interface {
 }
 
 type Preferences struct {
-	journal     Journal
-	store       Store
-	host        PreferencesHost
-	evidence    bool
-	evidenceGen func(context.Context, string) (preferenceEvidenceResult, error)
-	progressKey string
-	scope       string
+	journal       Journal
+	store         Store
+	host          PreferencesHost
+	evidence      bool
+	evidenceGen   func(context.Context, string) (preferenceEvidenceResult, error)
+	progressKey   string
+	scope         string
+	autoMemoryOff func(context.Context) bool
 }
 
 func PreferencesOn(store Store, host PreferencesHost) Preferences {
@@ -102,6 +103,10 @@ func (p Preferences) key() string {
 		return ProgressKey
 	}
 	return p.progressKey
+}
+
+func (p Preferences) automaticMemoryDisabled(ctx context.Context) bool {
+	return p.autoMemoryOff != nil && p.autoMemoryOff(ctx)
 }
 
 func (p Preferences) Run(ctx context.Context, machine, session, cwd, assistant string) {
@@ -145,6 +150,9 @@ func (p Preferences) Run(ctx context.Context, machine, session, cwd, assistant s
 		wait(assistantwire.MemoryDreamReasonNoInput, time.Time{})
 		return
 	}
+	if p.automaticMemoryDisabled(ctx) {
+		return
+	}
 	snapshot, err := p.host.Memory(ctx, machine, cwd)
 	if err != nil {
 		wait(assistantwire.MemoryDreamReasonMemory, time.Time{})
@@ -185,6 +193,10 @@ func (p Preferences) Run(ctx context.Context, machine, session, cwd, assistant s
 		return
 	}
 	wait(assistantwire.MemoryDreamReasonDailyLimit, progress.CheckedAt.Add(Interval))
+	if p.automaticMemoryDisabled(ctx) {
+		finish(assistantwire.MemoryDreamStateFailed, assistantwire.MemoryDreamReasonInterrupted)
+		return
+	}
 	var body string
 	var evidenceIDs []string
 	if p.evidence {
@@ -198,6 +210,12 @@ func (p Preferences) Run(ctx context.Context, machine, session, cwd, assistant s
 		body, err = p.host.Generate(ctx, string(input))
 	}
 	body = strings.TrimSpace(body)
+	// The prompt shows the current note with its frontmatter, so the model can echo that header back in the body.
+	// Strip a leading frontmatter block only when it repeats the existing note's own header; any other leading
+	// delimiter block, or a note with no header, is literal Markdown content and must be kept.
+	if !p.evidence && snapshot.Note != nil {
+		body = stripDreamFrontmatter(body, *snapshot.Note)
+	}
 	if err != nil || len(body) > 4000 || strings.ContainsRune(body, 0) {
 		finish(assistantwire.MemoryDreamStateFailed, assistantwire.MemoryDreamReasonModel)
 		return
@@ -248,6 +266,10 @@ func (p Preferences) Run(ctx context.Context, machine, session, cwd, assistant s
 	var provenanceErr error
 	blocked := false
 	lockErr := provenance.WithArtifactLock(pStore, dreamArtifactID(machine, change.Cwd), func() error {
+		if p.automaticMemoryDisabled(ctx) {
+			state = Missing
+			return nil
+		}
 		if hasProv {
 			if berr := ensureDreamBaselineLocked(ctx, pStore, machine, session, change); berr != nil {
 				p.host.Log("memory dreaming: seed baseline provenance: %v", berr)
@@ -368,6 +390,34 @@ func splitDreamFrontmatter(raw string) (open, header, closeDelim, body string) {
 		return first + "\n", rest[:start], line, rest[start+len(line):]
 	}
 	return "", "", "", raw
+}
+
+// stripDreamFrontmatter drops a leading YAML frontmatter block from the model-generated body only when it repeats the
+// existing note's own header. The note's frontmatter belongs to the file, so a header echoed back (the prompt shows the
+// current note with its metadata) would otherwise be kept inside the body and duplicate the header on every pass. A
+// note without frontmatter has no header to echo, and a leading delimiter block that differs from the note's header is
+// literal Markdown content, so both are kept.
+func stripDreamFrontmatter(body, noteRaw string) string {
+	open, header, closeDelim, rest := splitDreamFrontmatter(body)
+	if open == "" {
+		return body
+	}
+	noteOpen, noteHeader, noteClose, _ := splitDreamFrontmatter(noteRaw)
+	if noteOpen == "" || !sameDreamFrontmatter(open+header+closeDelim, noteOpen+noteHeader+noteClose) {
+		return body
+	}
+	return strings.TrimSpace(rest)
+}
+
+// sameDreamFrontmatter reports whether two frontmatter blocks match, treating LF and CRLF line endings, a leading
+// BOM, and an optional EOF newline after the closing delimiter as equivalent.
+func sameDreamFrontmatter(a, b string) bool {
+	norm := func(s string) string {
+		s = strings.TrimPrefix(s, "\ufeff")
+		s = strings.ReplaceAll(s, "\r\n", "\n")
+		return strings.TrimRight(s, "\r\n")
+	}
+	return norm(a) == norm(b)
 }
 
 func dreamArtifactScope(machine, cwd string) string {

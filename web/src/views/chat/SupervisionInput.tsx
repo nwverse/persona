@@ -1,9 +1,11 @@
+import { lazy } from "../LazyPart";
 import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
-import { lazy, Suspense, useMemo, type ReactNode } from "react";
+import { Suspense, useMemo, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { useDirectionName } from "../../lib/direction-names";
 import { injectedOf } from "../../lib/injected";
-import { clickLink, linkHref } from "../../lib/link-more";
+import { activatePendingLink, auxClickLink, clickLink, prefetchLink } from "../../lib/link-more";
+import { useResolvedLink } from "../../lib/use-link";
 import { sameManager, useLinkManager } from "../../lib/manager-choice";
 import { href, onLinkClick, type Route } from "../../lib/router";
 import { useStore } from "../../lib/store";
@@ -33,9 +35,25 @@ const LINK_STYLE = "touch-hit hover:underline decoration-line underline-offset-2
 
 function SummaryLink({ url, className, children }: { url?: string; className?: string; children: ReactNode }) {
   const manager = useLinkManager();
-  const resolved = url ? linkHref(url) : undefined;
+  const resolved = useResolvedLink(url, manager);
   if (!url || !resolved) return children;
-  return <a className={cx(LINK_STYLE, className)} href={resolved} target="_blank" rel="noopener noreferrer" onClick={(e) => clickLink(e, url, undefined, manager)}>{children}</a>;
+  return (
+    <a
+      className={cx(LINK_STYLE, className)}
+      href={resolved.href}
+      role={resolved.pending ? "link" : undefined}
+      tabIndex={resolved.pending ? 0 : undefined}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={(e) => clickLink(e, url, undefined, manager)}
+      onAuxClick={resolved.pending ? (e) => auxClickLink(e, url, undefined, manager) : undefined}
+      onKeyDown={resolved.pending ? (e) => activatePendingLink(e, url, undefined, manager) : undefined}
+      onPointerEnter={resolved.pending ? () => prefetchLink(url, manager) : undefined}
+      onFocus={resolved.pending ? () => prefetchLink(url, manager) : undefined}
+    >
+      {children}
+    </a>
+  );
 }
 
 function matchingMachines(machines: Machine[], name: string | undefined, manager: string | undefined): Machine[] {
@@ -71,7 +89,7 @@ function TaskSummary({ task, sid, embedded }: { task: SupervisionTask; sid: stri
       <header className={cx("flex min-w-0 flex-col gap-1", !embedded && task.sections.length > 0 && "border-b border-line pb-2.5")}>
         <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 [overflow-wrap:anywhere]">
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-1">
-            <h3 className="flex min-w-0 items-start gap-2 font-semibold text-ink">
+            <h3 className={cx("flex min-w-0 items-start gap-2 font-semibold text-ink", embedded ? "text-meta" : "text-card-title")}>
               {rpgIcons ? <rpgIcons.RpgRoleIcon role="watcher-eye" size={22} decorative /> : !embedded && <span aria-hidden="true" className="mt-[0.45em] size-1.5 shrink-0 rounded-full bg-ink-3" />}
               <span className="min-w-0 self-baseline"><SummaryLink url={taskURL}>{task.title}</SummaryLink></span>
             </h3>

@@ -1,6 +1,9 @@
 package assistantrecovery
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -79,6 +82,11 @@ func TestClassifyFailureSafeguardsRefusalStopsImmediately(t *testing.T) {
 		"API Error: Opus 5.5 can't help with this. Start a new session to continue.",
 		"API Error: safety classifier refused the request",
 		"API Error: content_filter blocked output",
+		"API Error: 400 Request blocked due to prohibited content guidelines. Please modify your input and retry.",
+		"This request has been flagged for possible cybersecurity risk.",
+		"This content was flagged for possible biological risk.",
+		"Invalid prompt: we've limited access to this content for safety reasons.",
+		"Sample Model can't respond to your last message with this content. Safeguards sometimes flag harmless images.",
 	}
 	for _, agent := range []string{"claude", "codex"} {
 		for _, strict := range []bool{false, true} {
@@ -121,5 +129,57 @@ func TestClassifyFailureSafeguardsRefusalStopsImmediately(t *testing.T) {
 		"API Error: 400 ToolSearch is not supported on this endpoint (defer_loading:true, tool_search_*, tool_reference)",
 		"", time.Time{}, now, AnsweredRecently, nil); !v.ToolSearch() || v.Ordinary() {
 		t.Fatalf("tool search refused: got %+v, want ToolSearch", v)
+	}
+}
+
+// Keep node SafeguardsRefusal aligned with the manager's shared sample fixture so node recovery never replays a refusal
+// that the hub and web classify as a provider safety refusal.
+func TestSafeguardsRefusalMatchesSharedSafetyRefusalSamples(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "assistant", "safetyrefusal", "testdata", "texts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var samples struct{ Refusals, Others []string }
+	if err := json.Unmarshal(raw, &samples); err != nil || len(samples.Refusals) == 0 || len(samples.Others) == 0 {
+		t.Fatalf("samples: %+v, %v", samples, err)
+	}
+	for _, s := range samples.Refusals {
+		if !SafeguardsRefusal(s) {
+			t.Errorf("SafeguardsRefusal(%q) = false, want true", s)
+		}
+	}
+	for _, s := range samples.Others {
+		if SafeguardsRefusal(s) {
+			t.Errorf("SafeguardsRefusal(%q) = true, want false", s)
+		}
+	}
+}
+
+func TestAccountRestrictedWithModelUnavailableWordingStopsNodeRecovery(t *testing.T) {
+	now := time.Now()
+	for _, raw := range []string{
+		`API Error: 503 {"error":{"code":"account_disabled","message":"Model not available for this account"}}`,
+		`API Error: 429 {"error":{"type":"account_suspended","message":"Model not available for this account"}}`,
+		`⚠ UNAVAILABLE (code 503): {"error":{"code":"account_disabled","message":"Model not available"}}`,
+	} {
+		if ModelRouteUnavailable(raw) {
+			t.Errorf("ModelRouteUnavailable(%q) = true, want false", raw)
+		}
+		if RecoverableError(true, raw, false) || RecoverableError(true, raw, true) {
+			t.Errorf("RecoverableError(%q) = true, want false", raw)
+		}
+		if Recoverable(true, raw, []string{proto.TurnErrorTransient, ModelServiceFailure}) {
+			t.Errorf("Recoverable(%q) = true, want false", raw)
+		}
+		for _, strict := range []bool{false, true} {
+			for _, switched := range []bool{false, true} {
+				v := ClassifyFailure(true, strict, false, switched, false, false, "claude",
+					raw, "primary-model", now.Add(-time.Minute), now, AnsweredRecently,
+					[]string{proto.TurnErrorTransient, ModelServiceFailure})
+				if !v.Stop() || v.Missing() || v.Unavailable() || v.Transient404() || v.Ordinary() || v.DeferScheduler() || v.ToolSearch() {
+					t.Errorf("ClassifyFailure(%q, strict=%v, switched=%v) = %+v, want stop-only verdict", raw, strict, switched, v)
+				}
+			}
+		}
 	}
 }

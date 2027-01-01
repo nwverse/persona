@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -180,7 +181,7 @@ func TestModelCommandPrefixBoundaryAndBlankRecord(t *testing.T) {
 
 	// Scrollback containing "/model opus[1m]" and its confirmation must not confirm a queued "/model opus".
 	scrollback := "❯ /model opus[1m]\n  ⎿  Set model to Opus 4.6 (1M)\n"
-	q := &QueuedModel{Pane: "p1"}
+	q := &recordwire.QueuedModel{Pane: "p1"}
 	p := &fakeModelCommandPort{
 		before:  "idle\n",
 		screens: []string{scrollback},
@@ -205,18 +206,6 @@ func TestModelCommandPrefixBoundaryAndBlankRecord(t *testing.T) {
 		t.Fatal("ModelRecordIn matched blank model ID")
 	}
 
-	// QueuedModel.Failed must guard nil receiver and deep-copy ConfirmationOffset.
-	var nilQ *QueuedModel
-	if nilQ.Failed("boom") != nil {
-		t.Fatal("nil QueuedModel.Failed returned non-nil")
-	}
-	off := int64(42)
-	orig := &QueuedModel{Pane: "p1", ConfirmationOffset: &off}
-	failed := orig.Failed("refused")
-	*failed.ConfirmationOffset = 99
-	if *orig.ConfirmationOffset != 42 {
-		t.Fatalf("QueuedModel.Failed aliased ConfirmationOffset: orig=%d", *orig.ConfirmationOffset)
-	}
 }
 
 func TestModeStateBoundsAndShrinkage(t *testing.T) {
@@ -276,7 +265,7 @@ func TestProviderEnvAliasChainsNegativeBoundsAndExactModel(t *testing.T) {
 	if got := sessionModel([]string{"--model", "opusplan"}, nil, envSlice); got != "vendor/opus" {
 		t.Fatalf("sessionModel(--model opusplan) = %q, want vendor/opus", got)
 	}
-	if got := launchEffort("high", []string{"vendor/opus"}, sessionModel([]string{"--model", "opusplan[1m]"}, nil, envSlice)); got != "" {
+	if got := launchEffort("high", nil, []string{"vendor/opus"}, sessionModel([]string{"--model", "opusplan[1m]"}, nil, envSlice)); got != "" {
 		t.Fatalf("launchEffort(opusplan[1m]) = %q, want empty for no-effort opus model", got)
 	}
 	limits := map[string]int{"vendor/opus": 64000, "vendor/default": 64000}
@@ -435,7 +424,7 @@ func TestDefaultSettingsTrimmedOverrideDanglingFlagsAndEmptyHome(t *testing.T) {
 
 	// Whitespace-padded settings.Env["ANTHROPIC_MODEL"] must agree with ClaudeSettingsModel instead of self-rejecting.
 	got, selected := ConfiguredClaudeModelDefault(
-		ClaudeDefaultSettings{Env: map[string]string{"ANTHROPIC_MODEL": " chosen "}},
+		ClaudeDefaultSettings{Env: map[string]string{"ANTHROPIC_MODEL": " chosen "}}, nil,
 		nil, nil, catalog,
 	)
 	if selected != 1 || !got[1].Default {
@@ -444,7 +433,7 @@ func TestDefaultSettingsTrimmedOverrideDanglingFlagsAndEmptyHome(t *testing.T) {
 
 	// Whitespace-only env value must not act as a competing override.
 	got, selected = ConfiguredClaudeModelDefault(
-		ClaudeDefaultSettings{Model: "chosen", Env: map[string]string{"ANTHROPIC_MODEL": "   "}},
+		ClaudeDefaultSettings{Model: "chosen", Env: map[string]string{"ANTHROPIC_MODEL": "   "}}, nil,
 		nil, nil, catalog,
 	)
 	if selected != 1 || !got[1].Default {
@@ -545,28 +534,12 @@ func TestPlanBoundsPrefixValidationRuntimeStaleAndHistoryIsolation(t *testing.T)
 		t.Fatalf("empty launcher rejected: handled=%v code=%q", handled, code)
 	}
 
-	// 4. WithEngineHistory must clone legs so post-call mutation cannot corrupt ctx.
-	legs := []proto.EngineLeg{{SessionID: "s1", Agent: "claude", Until: base}}
-	ctx := WithEngineHistory(context.Background(), legs)
-	legs[0].SessionID = "mutated"
-	gotLegs, ok := EngineHistoryOf(ctx)
-	if !ok || len(gotLegs) != 1 || gotLegs[0].SessionID != "s1" {
-		t.Fatalf("WithEngineHistory aliased caller slice: got %+v", gotLegs)
-	}
-
-	// 5. ParkedRow(nil) and AsSwitchError(nil, nil) must not panic.
+	// 4. ParkedRow(nil) must not panic.
 	if ParkedRow(nil) {
 		t.Fatal("ParkedRow(nil) = true")
 	}
-	if err := AsSwitchError(nil, nil); err != nil {
-		t.Fatalf("AsSwitchError(nil, nil) = %v", err)
-	}
-	sampleErr := errors.New("boom")
-	if err := AsSwitchError(sampleErr, nil); err != sampleErr {
-		t.Fatalf("AsSwitchError(err, nil) = %v", err)
-	}
 
-	// 6. JoinStretches must use the latest Until for repeated legs of the same session.
+	// 5. JoinStretches must use the latest Until for repeated legs of the same session.
 	t1 := base
 	t2 := base.Add(10 * time.Minute)
 	list := []proto.Session{

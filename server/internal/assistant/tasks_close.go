@@ -4,12 +4,12 @@ import (
 	"cmp"
 	"context"
 	"maps"
-	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -121,24 +121,18 @@ type doneTaskAgent struct {
 
 // doneTaskAgents are the agents still linked to tasks that are done, except those that count for an open todo now.
 func (s *Service) doneTaskAgents() []doneTaskAgent {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	var out []doneTaskAgent
-	for _, t := range s.todos.todos {
-		if t.Origin == "" || t.DoneAt == nil {
-			continue
-		}
-		for _, a := range t.Agents {
-			if a.ReleasedAt != nil || a.DismissedAt != nil {
-				continue
-			}
-			if _, open := s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}]; open {
-				continue
-			}
-			out = append(out, doneTaskAgent{todo: t.ID, machine: a.MachineID, session: a.SessionID, doneAt: *t.DoneAt})
-		}
+	facts := s.todos.completedAgents()
+	out := make([]doneTaskAgent, 0, len(facts))
+	for _, fact := range facts {
+		out = append(out, doneTaskAgent{todo: fact.TodoID(), machine: fact.MachineID(), session: fact.SessionID(), doneAt: fact.DoneAt()})
 	}
 	return out
+}
+
+func (b *todoBook) completedAgents() []todobook.AgentLink {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.CompletedAgents(b.todos, b.activeBySession)
 }
 
 // closeDoneTaskAgents stops eligible agents of done tasks; refused remembers the sessions a node would not close,
@@ -275,7 +269,7 @@ func (seen doneSeen) prune(keep map[[2]string]bool) {
 func (s *Service) autoRetireBlocked(ctx context.Context, refused taskCloseRefused, machine string, c proto.Session, now time.Time, excludeTodo string) bool {
 	if (runtimeCanClose(c) && !idleclose.RuntimeCanAutoRetire(c)) ||
 		s.assistantsConversation(ctx, machine, c) || s.sessionTodoProtection(machine, c, excludeTodo).HasActiveOrUnknownTask() ||
-		idleclose.SessionOrAliasPinned(machine, c, s.pinsNow().Sessions, s.settings(ctx).PinnedConversations, s.sameMachine) ||
+		idleclose.SessionOrAliasPinned(machine, c, s.pinsNow().Sessions, s.settings(ctx).Lists.Pins(), s.sameMachine) ||
 		idleclose.AnySessionID(c, func(sid string) bool { return s.sessionActivityReason(ctx, machine, sid, now) != "" }) {
 		return true
 	}
@@ -285,22 +279,19 @@ func (s *Service) autoRetireBlocked(ctx context.Context, refused taskCloseRefuse
 
 // doneTaskAgentStillLinked rechecks ownership after fetching the agent's row.
 func (s *Service) doneTaskAgentStillLinked(a doneTaskAgent) bool {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	t := s.todos.todos[a.todo]
-	_, open := s.todos.activeBySession[[2]string{a.machine, a.session}]
-	if open || t == nil || t.Origin == "" || t.DoneAt == nil || !sameTaskCompletion(*t.DoneAt, a.doneAt) {
-		return false
-	}
-	return slices.ContainsFunc(t.Agents, func(link TodoAgent) bool {
-		return link.MachineID == a.machine && link.SessionID == a.session && link.ReleasedAt == nil && link.DismissedAt == nil
-	})
+	return s.todos.completedLinkCurrent(todobook.NewAgentLink(a.todo, a.machine, a.session, a.doneAt))
+}
+
+func (b *todoBook) completedLinkCurrent(link todobook.AgentLink) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.CompletedLinkCurrent(b.todos, b.activeBySession, link)
 }
 
 // taskStartupScreenCards requires positive evidence of a startup screen and preserves work or sensitive cards.
 func (s *Service) taskStartupScreenCards(machine, session string) []string {
 	var ids []string
-	for _, v := range s.fleet.sessionCardViews(session) {
+	for _, v := range s.fleet.cards.ViewsOf(session) {
 		if !s.sameMachine(v.MachineID(), machine) {
 			continue
 		}
@@ -348,7 +339,7 @@ func (seen doneSeen) see(key [2]string, done time.Time, c proto.Session, now tim
 // list (#3197). Otherwise each machine is listed once a pass, into lists.
 func (s *Service) doneTaskAgentRow(ctx context.Context, lists map[string]map[string]proto.Session, a doneTaskAgent) (proto.Session, bool) {
 	if s.fleetOn() && a.machine != DeviceAll {
-		if m, ok := s.fleetMachine(a.machine); ok {
+		if m, ok := s.fleetMachineByID(a.machine, false); ok {
 			return s.listedSession(m.ID, a.session)
 		}
 		return proto.Session{}, false // sessions.list: no such machine, no sessions
@@ -378,7 +369,7 @@ func (s *Service) retireAgent(ctx context.Context, refused taskCloseRefused, who
 	cause, excludeTodo := idleclose.RetireCauseAndExclude(who)
 	tp := s.sessionTodoProtection(machine, c, excludeTodo)
 	if cctx.Err() != nil || s.assistantsConversation(ctx, machine, c) || tp.BlocksIdle() || (who != "idle" && tp.HasActiveOrUnknownTask()) ||
-		idleclose.SessionOrAliasPinned(machine, c, s.pinsNow().Sessions, s.settings(ctx).PinnedConversations, s.sameMachine) || idleclose.Busy(c) {
+		idleclose.SessionOrAliasPinned(machine, c, s.pinsNow().Sessions, s.settings(ctx).Lists.Pins(), s.sameMachine) || idleclose.Busy(c) {
 		return false
 	}
 	if idleclose.RuntimeCanAutoRetire(c) {
@@ -402,6 +393,7 @@ func (s *Service) retireAgent(ctx context.Context, refused taskCloseRefused, who
 			*outToken[0] = out.RetirementToken
 		}
 		delete(refused, key)
+		s.compactionCycles.Reset(machine, c.SessionID)
 		s.tasks.softFail.Load().Reset(s.canonical(machine), c.SessionID)
 		s.autonomyEngine().ClearSessionPivotBreaker(s.canonical(machine), c.SessionID)
 		s.logf("%s: closed reversible runtime agent %s/%s via session.retire_guarded", who, machine, c.SessionID)
@@ -416,6 +408,7 @@ func (s *Service) retireAgent(ctx context.Context, refused taskCloseRefused, who
 		return false
 	}
 	delete(refused, key)
+	s.compactionCycles.Reset(machine, c.SessionID)
 	s.tasks.softFail.Load().Reset(s.canonical(machine), c.SessionID)
 	s.autonomyEngine().ClearSessionPivotBreaker(s.canonical(machine), c.SessionID)
 	if msg := taskapp.RetireOutcomeLog(who, machine, c.SessionID, res.Stopped, res.Closed); msg != "" {

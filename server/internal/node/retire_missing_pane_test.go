@@ -10,6 +10,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -62,8 +65,8 @@ func missingPaneNode(t *testing.T) (*Node, *missingPaneHost, host.Agent) {
 		afterFailure: &host.Layout{}, failure: fmt.Errorf("terminal operation: %w", &herdr.Error{Code: "pane_not_found", Message: "pane w1:p1 not found"})}
 	n.hosts = host.NewRegistry(h)
 	provenanceHerdr(n)
-	n.state.put(sidA, sessionState{Launcher: "cc", Pane: a.PaneID})
-	n.agents[sidA] = a
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "cc", Pane: a.PaneID})
+	seedLiveAgent(n, sidA, a)
 	return n, h, a
 }
 
@@ -123,7 +126,7 @@ func TestRetirementMissingPaneRespectsLiveSessionsAndTransientErrors(t *testing.
 			case "busy before stop":
 				a.AgentStatus = proto.StatusBlocked
 				h.layout = &host.Layout{Agents: []host.Agent{a}}
-				wantCode = notRetirable
+				wantCode = termflow.NotRetirable
 			case "moved and busy":
 				a.PaneID, a.AgentStatus = "w1:p2", proto.StatusWorking
 				h.afterFailure = &host.Layout{Agents: []host.Agent{a}}
@@ -169,23 +172,21 @@ func TestGuardedRetirementChecksUpdatedAtBeforeTryingToClose(t *testing.T) {
 		"session_id": sidA, "close_terminal": true, "expected_updated_at": a.LastTextAt.Add(-time.Minute),
 		"expected_pane_id": a.PaneID,
 	})
-	if code, _ := refusalOf(t, err); code != notRetirable || h.keyCount != 0 || h.closeCount != 0 {
+	if code, _ := refusalOf(t, err); code != termflow.NotRetirable || h.keyCount != 0 || h.closeCount != 0 {
 		t.Fatalf("newer activity did not prevent retirement: err=%v keys=%d closes=%d", err, h.keyCount, h.closeCount)
 	}
 }
 
 func TestRetirementMissingPanePreservesOtherToolOwnership(t *testing.T) {
 	n, h, _ := missingPaneNode(t)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	nodeConn, runtimeConn := net.Pipe()
 	defer nodeConn.Close()
 	defer runtimeConn.Close()
-	rt := n.runtimes.add(rpc.New("runtime", nodeConn))
-	rt.ready = true
-	rt.hello = runtimeHello{Runtime: opencodeRuntimeID, Agent: opencodeAgent}
+	rt := linkRuntime(t, n.runtimes, rpc.New("runtime", nodeConn), 0, runtimewire.Hello{Runtime: opencodeRuntimeID, Agent: opencodeAgent})
 	const id = "opencode-ses-live"
-	n.runtimes.setSessions(rt, []proto.Session{{SessionID: id, Agent: opencodeAgent, Status: proto.StatusWorking}})
-	for _, tc := range []struct{ method, code string }{{"session.stop", noTerminal}, {nodeproto.StopIfIdle, notRetirable}} {
+	n.runtimes.SetSessions(rt, []proto.Session{{SessionID: id, Agent: opencodeAgent, Status: proto.StatusWorking}})
+	for _, tc := range []struct{ method, code string }{{"session.stop", termflow.NoTerminal}, {nodeproto.StopIfIdle, termflow.NotRetirable}} {
 		_, err := request(t, n, tc.method, map[string]any{"session_id": id, "retire": tc.method == nodeproto.StopIfIdle, "stop_cause": proto.StopIdle})
 		if code, _ := refusalOf(t, err); code != tc.code {
 			t.Fatalf("%s changed the other tool's refusal: %v", tc.method, err)

@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"strings"
 	"testing"
 	"time"
@@ -17,7 +18,7 @@ import (
 // assistant's snapshot lists it first as a failed start to handle.
 func TestFailedStartWakesTheMainConversationAtOnce(t *testing.T) {
 	s, f := newQuietService(t)
-	setSettings(t, s, func(v *Settings) { v.MainTasksQuiet = new(false) }) // not quiet: the incident's main-conversation task
+	setSettings(t, s, func(v *Settings) { v.TaskQuiet.Turn(false) }) // not quiet: the incident's main-conversation task
 	s.taskRetry = 20 * time.Millisecond
 	// Every other signal waits an hour after the last message; one just went out.
 	s.superviseTimes = superviseTimings{gather: 20 * time.Millisecond, every: time.Hour, urgent: time.Hour}
@@ -63,10 +64,10 @@ func TestDigestWaitFailedStartIsImmediate(t *testing.T) {
 	now := time.Date(2026, 11, 13, 8, 51, 0, 0, time.UTC)
 	p := superviseTimings{gather: 15 * time.Second, every: 10 * time.Minute, urgent: 2 * time.Minute}
 	last := now.Add(-36 * time.Second) // 08:50:24, the background supervisor's message
-	if got, ok := digestWait(now, last, []superviseSignal{{Kind: sigFailed, At: now}}, p); !ok || got != p.gather {
+	if got, ok := digestWait(now, last, []supervisequeue.Signal{{Kind: supervisequeue.SigFailed, At: now}}, p); !ok || got != p.gather {
 		t.Fatalf("failed start waits %v, %v; want %v", got, ok, p.gather)
 	}
-	if got, _ := digestWait(now, last, []superviseSignal{{Kind: sigNeedsYou, At: now}}, p); got != p.gather {
+	if got, _ := digestWait(now, last, []supervisequeue.Signal{{Kind: supervisequeue.SigNeedsYou, At: now}}, p); got != p.gather {
 		t.Fatalf("needs-you waits %v; want only the gather", got)
 	}
 }

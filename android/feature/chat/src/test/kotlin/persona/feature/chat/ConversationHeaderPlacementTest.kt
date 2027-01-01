@@ -24,8 +24,11 @@ class ConversationHeaderPlacementTest {
     @Test fun phaseThreeAndLegacyLayoutsKeepTheNativeDefaultsOnBothWindows() {
         val baseline = listOf(
             bucket("global", all.map {
-                bound(it, if (it in setOf(Action.Overview, Action.Files, Action.NewChat)) UIPlacementVisibility.Pinned
-                    else UIPlacementVisibility.More)
+                bound(it, when (it) {
+                    Action.Overview, Action.Files, Action.NewChat -> UIPlacementVisibility.Pinned
+                    Action.BotChats -> UIPlacementVisibility.Hidden
+                    else -> UIPlacementVisibility.More
+                })
             }),
             bucket("compact", listOf(Action.Overview, Action.Files, Action.NewChat).map { entry(it, UIPlacementVisibility.More) }),
             bucket("android:compact", defaults.map { entry(it, UIPlacementVisibility.Pinned) }),
@@ -38,10 +41,21 @@ class ConversationHeaderPlacementTest {
             val pinned = projection.pinned(all)
             assertEquals(defaults, pinned)
             assertEquals(
-                setOf(Action.Overview, Action.Files, Action.Share, Action.Find, Action.Knowledge, Action.Rename, Action.Terminal),
+                setOf(Action.Overview, Action.Files, Action.Share, Action.Find, Action.Knowledge, Action.Rename, Action.Terminal,
+                    Action.Git, Action.BackgroundTasks, Action.ContextDetails),
                 all.filter { projection.inMore(it, pinned) }.toSet(),
             )
         }
+    }
+
+    @Test fun botChatsShipsHiddenOnBothWindowsWithNoMenuEntryBeforeTheHubKnowsIt() {
+        for (form in UIPlacementFormFactor.entries) {
+            val native = ConversationHeaderPlacement(null, form)
+            assertEquals(UIPlacementVisibility.Hidden, native.choice(Action.BotChats))
+            assertFalse(native.inMore(Action.BotChats, native.pinned(all)))
+            assertFalse(Action.BotChats in native.pinned(all))
+        }
+        assertEquals("last, as in the released order", Action.BotChats, Action.entries.last())
     }
 
     @Test fun compactOverridesAreIndependentAndUnavailableActionsUseNoToolbarSpace() {

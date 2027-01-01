@@ -1,15 +1,25 @@
 import Foundation
 import PersonaWire
+import PersonaExtensionWire
 import Testing
 import SwiftUI
 import UIKit
 @testable import Persona
 
 @MainActor @Suite(.serialized) struct ExtensionFormV18Tests {
-    private let route = "/api/v1/plugins/workshop/-/ui/form"
+    private let route = "/api/v1/extensions/workshop/-/ui/form"
 
     private func model(_ hub: FakeHub) -> ExtensionViewModel {
         .init(plugin: "workshop", ui: "form", context: .here().forPage(), deps: .init(api: { hub.client }))
+    }
+
+    @Test func multichoiceBindingPreservesTheModelValueType() {
+        let field = ExtensionFieldComponent(name: "days", kind: "multichoice", bind: "selected")
+        let text = #"["b","a"]"#
+        let choices = JSONValue.array([.string("b"), .string("a")])
+        #expect(field.boundValue(text, snapshot: .string("")) == .string(text))
+        #expect(field.boundValue(text, snapshot: .array([])) == choices)
+        #expect(field.displayedValue(nil, model: ["selected": choices]) == text)
     }
 
     @Test func refreshKeepsNewEditsAndSubmitsOriginalFieldNames() async throws {

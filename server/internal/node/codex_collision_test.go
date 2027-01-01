@@ -14,9 +14,7 @@ func TestCodexLegacyCollisionDoesNotTargetClaudeOrServer(t *testing.T) {
 	n := remoteTestNode(t)
 	home := n.codexHome()
 	f, _ := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	n.mu.Lock()
-	n.agents[remoteRaw] = host.Agent{Agent: "claude"}
-	n.mu.Unlock()
+	seedLiveAgent(n, remoteRaw, host.Agent{Agent: "claude"})
 	if !n.codexBlocked(remoteRaw) {
 		t.Fatal("cross-product UUID collision not detected")
 	}
@@ -25,11 +23,11 @@ func TestCodexLegacyCollisionDoesNotTargetClaudeOrServer(t *testing.T) {
 			t.Fatalf("collision allowed %s", method)
 		}
 	}
-	if f.count("thread/resume")+f.count("turn/start") != 0 {
+	if f.Count("thread/resume")+f.Count("turn/start") != 0 {
 		t.Fatal("ambiguous legacy id dispatched")
 	}
 	n2 := remoteTestNode(t)
-	n2.configureCodex(n.codexInventory())
+	n2.codexPool.Configure(n.codexPool.Inventory())
 	if !n2.codexBlocked(remoteRaw) {
 		t.Fatal("old outbox could be redirected after restart")
 	}

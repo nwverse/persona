@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -21,7 +22,7 @@ func TestExpiredQuestionCompleteAnswerCommitsOrRemainsRetryableWithoutSending(t 
 		{"second question insert", "todo_decisions", `NEW.question = 'Which clients?'`},
 		{"answer settlement setting", "settings", `NEW.key = 'assistant.ask_todos' AND
 			EXISTS (SELECT 1 FROM jsonb_array_elements(NEW.value) a WHERE a->>'answered_at' IS NOT NULL)`},
-		{"relay queue setting", "settings", `NEW.key = '` + relayKey + `'`},
+		{"relay queue setting", "settings", `NEW.key = '` + relayStateKey + `'`},
 		{"to-do completion", "todos", `NEW.done_at IS NOT NULL AND OLD.done_at IS NULL`},
 	} {
 		t.Run(failure.name, func(t *testing.T) {
@@ -49,8 +50,8 @@ func TestExpiredQuestionCompleteAnswerCommitsOrRemainsRetryableWithoutSending(t 
 			if len(records) != 1 || !records[0].AnsweredAt.IsZero() || !records[0].ClaimedAt.IsZero() {
 				t.Errorf("a rejected answer must release its claim without persisting success: %+v", records)
 			}
-			var relays relayState
-			if _, err := database.Setting(context.Background(), relayKey, &relays); err != nil {
+			var relays savedRelay
+			if _, err := database.Setting(context.Background(), relayStateKey, &relays); err != nil {
 				t.Fatal(err)
 			}
 			if len(relays.Queue["c1x1x1"]) != 0 || len(e.told("c1x1x1")) != 0 || e.get(todo.ID).DoneAt != nil {
@@ -110,11 +111,10 @@ func TestExpiredQuestionLostCommitReplyNeverReleasesAnAcceptedAnswer(t *testing.
 	e := newAskTodoEnv(t, expiredAnswerLostCommitReplyStore{Store: base, todoStore: base.(todoStore)})
 	ix, _ := e.expire()
 	todo := e.onlyAskTodo()
-	e.s.relays.mu.Lock()
-	e.s.relayLocked(context.Background())
-	e.s.relays.draining["other_conversation"] = true
-	e.s.relays.ownerTurns["other_conversation"] = ownerTurn{at: time.Now().UTC(), working: true}
-	e.s.relays.mu.Unlock()
+	e.s.relays.EnsureLoaded(context.Background())
+	markSending(t, e.s, "other_conversation")
+	e.s.relays.OwnerSpoke("other_conversation")
+	e.s.relays.ObserveOwners([]proto.Session{{SessionID: "other_conversation", Status: proto.StatusWorking}})
 	answer := map[string]any{"option": "Wait"}
 	if code := answerExpiredQuestion(e, todo.ID, ix.CreatedAt, answer); code != 503 {
 		t.Fatalf("a lost commit reply is not a confirmed success: HTTP %d", code)
@@ -126,11 +126,9 @@ func TestExpiredQuestionLostCommitReplyNeverReleasesAnAcceptedAnswer(t *testing.
 	if code := answerExpiredQuestion(e, todo.ID, ix.CreatedAt, answer); code != 409 {
 		t.Fatalf("the same service must reconcile the committed answer instead of resubmitting it: HTTP %d", code)
 	}
-	e.s.relays.mu.Lock()
-	reloaded := e.s.relayLocked(context.Background())
-	draining := e.s.relays.draining["other_conversation"]
-	_, ownerWorking := e.s.relays.ownerTurns["other_conversation"]
-	e.s.relays.mu.Unlock()
+	reloaded := e.s.relays.EnsureLoaded(context.Background())
+	draining := drainingNow(e.s, "other_conversation")
+	ownerWorking := relayMemoryOf(e.s).Owner["other_conversation"].Working
 	if !reloaded || !draining || !ownerWorking {
 		t.Fatal("reloading a committed answer must preserve other conversations' in-flight delivery and owner-turn gates")
 	}
@@ -167,7 +165,7 @@ func TestExpiredQuestionLostCommitReplySurvivesConcurrentDrain(t *testing.T) {
 	}
 	e.f.mu.Unlock()
 	// This message takes no relay hop on delivery, so there is no intervening queue read before its completion.
-	if n := e.s.queueRelay("m1", relayMsg{Tool: taskEndTool, From: "earlier_task", Text: "An earlier task ended.", At: decisionNow()}); n != 1 {
+	if n := e.s.queueRelay("m1", relay.Message{Tool: relay.TaskEndTool, From: "earlier_task", Text: "An earlier task ended.", At: decisionNow()}); n != 1 {
 		t.Fatalf("earlier message queue length = %d", n)
 	}
 	e.s.drainRelays("server", []proto.Session{{SessionID: "m1", Assistant: true, Status: proto.StatusIdle}})
@@ -182,12 +180,10 @@ func TestExpiredQuestionLostCommitReplySurvivesConcurrentDrain(t *testing.T) {
 	}
 	finishSend()
 	waitFor(t, "the earlier drain to finish", func() bool {
-		e.s.relays.mu.Lock()
-		defer e.s.relays.mu.Unlock()
-		return !e.s.relays.draining["m1"]
+		return !drainingNow(e.s, "m1")
 	})
-	var persisted relayState
-	if _, err := database.Setting(ctx, relayKey, &persisted); err != nil {
+	var persisted savedRelay
+	if _, err := database.Setting(ctx, relayStateKey, &persisted); err != nil {
 		t.Fatal(err)
 	}
 	if earlier, answer := persisted.Queue["m1"], persisted.Queue["c1x1x1"]; len(earlier) != 0 || len(answer) != 1 || answer[0].From != todo.ID {

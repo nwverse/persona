@@ -43,7 +43,7 @@ func (h *Manager) waitStarted(ctx context.Context, id string, upgrade bool, op *
 	hp := h.extensions.get(id)
 	if hp == nil || hp.proc == nil {
 		if hp != nil && (hp.status == host.StateError || hp.status == extensionIncompatible) {
-			return i18n.Err("hub-extension_operations.start_failed", i18n.Args{"name": h.snapshot(op).Name, "why": cmp.Or(hp.err, hp.status)})
+			return i18n.Err("hub-extension_operations.start_failed", i18n.Args{"name": h.snapshot(op).Name, "why": cmp.Or[any](hp.err, hp.status)})
 		}
 		return nil
 	}
@@ -144,11 +144,18 @@ func (h *Manager) launch(ctx context.Context, job previewJob, from *extOp, async
 		}
 		if from != nil {
 			op.consented, op.consentedBundle = from.consented, maps.Clone(from.consentedBundle)
+			op.consentedSettings = from.consentedSettings
 		}
 	})
 	do := func() (*extension.Preview, error) {
 		defer cancel(nil)
 		pv, err := job.run(extension.WithProgress(ctx, h.progress(op)))
+		if err == nil && from != nil && pv.NeedsStorageChoice() {
+			for _, member := range append([]*extension.Preview{pv}, pv.Bundle...) {
+				h.extensions.reg.Discard(member.ID)
+			}
+			err = extension.ErrStorageChoiceRequired
+		}
 		if err != nil {
 			if !async && asked.Err() != nil && errors.Is(err, context.Canceled) && !errors.Is(context.Cause(ctx), extension.ErrUserCanceled) {
 				// The app stopped waiting (a phone's request timed out on a slow download, #3692): its package
@@ -193,7 +200,9 @@ func (h *Manager) installOp(ctx context.Context, op *extOp, upgrade, previewID, 
 	pv := reg.PreviewOf(previewID)
 	if pv != nil && pv.RenameFrom != "" {
 		if upgrade != "" && upgrade != pv.Manifest.ID && reg.CanonicalID(upgrade) != pv.RenameFrom {
-			return nil, i18n.Err("extension-identity.invalid")
+			err := i18n.Err("extension-identity.invalid")
+			h.opFail(op, err)
+			return nil, err
 		}
 		upgrade = pv.RenameFrom
 	}

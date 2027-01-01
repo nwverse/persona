@@ -27,7 +27,7 @@ nonisolated struct ExportMessage: Identifiable, Equatable, Sendable {
     static let limit = ForwardMessage.limit
 }
 
-/// Client-local preferences for Export Image (#26837), stored in `UserDefaults` without adding Settings rows.
+/// Client-local preferences for Export Image (#26837), stored in `LocalStateStore` (durable Application Support) without adding Settings rows.
 nonisolated struct ExportPreferences: Codable, Equatable, Hashable, Sendable {
     static let storageKey = "chatExport.preferences.v1"
     static let maxCustomTerms = 50
@@ -153,22 +153,52 @@ nonisolated struct ExportPreferences: Codable, Equatable, Hashable, Sendable {
         try c.encode(heading, forKey: .heading)
     }
 
-    static func load(from defaults: UserDefaults = .standard) -> ExportPreferences {
-        guard let data = defaults.data(forKey: storageKey),
-              let prefs = try? JSONDecoder().decode(ExportPreferences.self, from: data)
-        else { return .default }
-        return prefs
+    static let cacheName = "chat-export-preferences"
+
+    static func load(
+        from defaults: UserDefaults = .standard,
+        folder: URL? = nil,
+        legacyCacheFolder: URL? = nil
+    ) -> ExportPreferences {
+        LocalStateStore.loadOrMigrate(
+            name: cacheName,
+            as: ExportPreferences.self,
+            legacyKeys: [storageKey],
+            defaults: defaults,
+            folder: folder,
+            legacyCacheFolder: legacyCacheFolder,
+            legacyDecoder: JSON.plainDecoder
+        ) ?? .default
     }
 
-    static func save(_ preferences: ExportPreferences, to defaults: UserDefaults = .standard) {
-        guard let data = try? JSONEncoder().encode(preferences) else { return }
-        if defaults.data(forKey: storageKey) != data {
-            defaults.set(data, forKey: storageKey)
-        }
+    static func save(
+        _ preferences: ExportPreferences,
+        to defaults: UserDefaults = .standard,
+        folder: URL? = nil,
+        legacyCacheFolder: URL? = nil
+    ) {
+        LocalStateStore.save(
+            preferences,
+            name: cacheName,
+            legacyKeys: [storageKey],
+            defaults: defaults,
+            folder: folder,
+            legacyCacheFolder: legacyCacheFolder
+        )
     }
 
-    static func reset(in defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: storageKey)
+    static func reset(
+        in defaults: UserDefaults = .standard,
+        folder: URL? = nil,
+        legacyCacheFolder: URL? = nil
+    ) {
+        LocalStateStore.remove(
+            name: cacheName,
+            legacyKeys: [storageKey],
+            defaults: defaults,
+            folder: folder,
+            legacyCacheFolder: legacyCacheFolder
+        )
     }
 }
 
@@ -762,9 +792,10 @@ enum ExportParts {
         return Array(block.images)
     }
 
-    /// A plain paragraph: not a list, a quote, a heading, a table or code.
+    /// A plain paragraph: not a list, a quote, a heading, a table or code, nor a list item's second one, which would leave the rest
+    /// of its item behind as code.
     static func isParagraph(_ lines: [String]) -> Bool {
-        lines.allSatisfy { line in
+        !["    ", "\t"].contains { lines.first?.hasPrefix($0) == true } && lines.allSatisfy { line in
             let t = line.trimmingCharacters(in: .whitespaces)
             if t.hasPrefix("#") || t.hasPrefix(">") || t.hasPrefix("|") || t.hasPrefix("```") || t.hasPrefix("~~~") { return false }
             if t.hasPrefix("- ") || t.hasPrefix("* ") || t.hasPrefix("+ ") { return false }

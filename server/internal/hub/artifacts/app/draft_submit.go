@@ -10,7 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/hub/artifactrules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -131,8 +131,10 @@ func SubmitDraft(
 		suggestedDays = assistantwire.ArtifactExpiryKeepCurrent
 	}
 	if p.SuggestedExpiryDays != nil {
-		if _, valid := artifactrules.ParseExpiryDays(*p.SuggestedExpiryDays, now); !valid {
-			return assistantwire.ArtifactDraftSubmitResult{}, &rpc.Error{Code: "invalid_expiry", Message: "invalid suggested_expiry_days"}
+		if !(target != nil && *p.SuggestedExpiryDays == assistantwire.ArtifactExpiryKeepCurrent) {
+			if _, valid := artifactrules.ParseExpiryDays(*p.SuggestedExpiryDays, now); !valid {
+				return assistantwire.ArtifactDraftSubmitResult{}, &rpc.Error{Code: "invalid_expiry", Message: "invalid suggested_expiry_days"}
+			}
 		}
 		suggestedDays = *p.SuggestedExpiryDays
 	}

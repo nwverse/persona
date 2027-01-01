@@ -7,7 +7,7 @@ import { Button, copyText, cx, EASE, IconButton, PixelGrid, Shimmer } from "../u
 import { errorText } from "./api";
 import { AdminIcon, type AdminIconName } from "./icons";
 import { qrPath } from "./logic";
-import { SegmentedTrack } from "../ui/Segmented";
+import { SEGMENT, SEGMENT_THUMB, SEGMENT_TRACK, SegmentedTrack } from "../ui/Segmented";
 import { useSidewaysRow } from "../ui/use-sideways-row";
 
 export type Tone = "green" | "red" | "orange" | "accent" | "gray";
@@ -38,7 +38,7 @@ export function PageHeader({ title, subtitle, right }: { title: string; subtitle
   return (
     <div className="mb-5 flex flex-wrap items-end gap-3">
       <div className="min-w-0 flex-1">
-        <h1 className="text-[20px] font-semibold tracking-tight text-ink">{title}</h1>
+        <h1 className="text-xl font-semibold tracking-tight text-ink">{title}</h1>
         {subtitle && <p className="mt-1 text-[12.5px] leading-relaxed text-ink-2">{subtitle}</p>}
       </div>
       {right && <div className="flex shrink-0 items-center gap-2">{right}</div>}
@@ -199,24 +199,86 @@ export function Stat({ icon, label, value, hint, onClick }: { icon: AdminIconNam
 // back to the trigger when it stops asking (unless the user has moved on), so a keyboard user keeps their place; Escape backs out.
 export function ConfirmButton({ label, confirm, onConfirm, icon = "trash", busy }: { label: string; confirm: string; onConfirm: () => void | Promise<void>; icon?: AdminIconName; busy?: boolean }) {
   const [asking, setAsking] = useState(false);
+  const [running, setRunning] = useState(false);
   const box = useRef<HTMLSpanElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const refocus = useRef(false);
+  const runningRef = useRef(false);
+  const busyRef = useRef(Boolean(busy));
+  busyRef.current = Boolean(busy);
+  const mountedRef = useRef(true);
+  const confirmGenRef = useRef(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlight = Boolean(busy || running);
+
+  const clearTimer = () => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      confirmGenRef.current++;
+      runningRef.current = false;
+      clearTimer();
+    };
+  }, []);
+
   // stop asking; give focus back to the trigger only if it is still in the pair (or was dropped on the body)
-  const close = () => {
+  const closeNow = () => {
+    clearTimer();
     const active = document.activeElement;
     refocus.current = !active || active === document.body || !!box.current?.contains(active);
     setAsking(false);
   };
+  const close = () => {
+    if (runningRef.current || busyRef.current) return;
+    closeNow();
+  };
+  const handleConfirm = () => {
+    if (runningRef.current || busyRef.current) return;
+    runningRef.current = true;
+    clearTimer();
+    const gen = ++confirmGenRef.current;
+    setRunning(true);
+    let result: void | Promise<void>;
+    try {
+      result = onConfirm();
+    } catch (e) {
+      runningRef.current = false;
+      if (mountedRef.current) {
+        setRunning(false);
+        closeNow();
+      }
+      throw e;
+    }
+    void Promise.resolve(result).finally(() => {
+      if (gen !== confirmGenRef.current) return;
+      runningRef.current = false;
+      if (!mountedRef.current) return;
+      setRunning(false);
+      closeNow();
+    });
+  };
   useEffect(() => {
     if (!asking) {
+      clearTimer();
       if (refocus.current) trigger.current?.focus();
       refocus.current = false;
       return;
     }
     box.current?.querySelector("button")?.focus();
-    const timer = setTimeout(close, 6000);
-    return () => clearTimeout(timer);
+    if (!runningRef.current && !busyRef.current) {
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        close();
+      }, 6000);
+    }
+    return clearTimer;
   }, [asking]);
   if (asking)
     return (
@@ -230,10 +292,10 @@ export function ConfirmButton({ label, confirm, onConfirm, icon = "trash", busy 
           close();
         }}
       >
-        <Button tone="quiet" className="h-7 px-2" onClick={close}>
+        <Button tone="quiet" className="h-7 px-2" disabled={inFlight} onClick={close}>
           {t("admin-parts.cancel")}
         </Button>
-        <Button tone="danger" className="h-7 px-2.5" busy={busy} onClick={() => void Promise.resolve(onConfirm()).finally(close)}>
+        <Button tone="danger" className="h-7 px-2.5" busy={inFlight} onClick={handleConfirm}>
           {confirm}
         </Button>
       </span>
@@ -285,25 +347,39 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[] = []) {
   const [error, setError] = useState<unknown>();
   const [loading, setLoading] = useState(true);
   const seq = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      seq.current++;
+    };
+  }, []);
   const run = useCallback(() => {
+    if (!mountedRef.current) return;
     const n = ++seq.current;
     setLoading(true);
     fn().then(
       (v) => {
-        if (n !== seq.current) return;
+        if (n !== seq.current || !mountedRef.current) return;
         setData(v);
         setError(undefined);
         setLoading(false);
       },
       (e) => {
-        if (n !== seq.current) return;
+        if (n !== seq.current || !mountedRef.current) return;
         setError(e);
         setLoading(false);
       },
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
-  useEffect(run, [run]);
+  useEffect(() => {
+    run();
+    return () => {
+      seq.current++;
+    };
+  }, [run]);
   return { data, error, loading, reload: run, set: setData };
 }
 
@@ -345,7 +421,7 @@ export function Segmented<T extends string>({
 }) {
   const row = useSidewaysRow({ chosen: value });
   return (
-    <SegmentedTrack ref={row} role="radiogroup" label={label} className={cx("inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-control p-0.5", className)} thumbClassName="rounded-[6px]">
+    <SegmentedTrack ref={row} role="radiogroup" label={label} className={cx("inline-flex max-w-full items-center gap-0.5 overflow-x-auto", SEGMENT_TRACK, className)} thumbClassName={SEGMENT_THUMB}>
       {options.map((o) => (
         <button
           key={o.value}
@@ -355,7 +431,7 @@ export function Segmented<T extends string>({
           data-selected={value === o.value}
           onClick={() => onChange(o.value)}
           className={cx(
-            "relative z-[1] flex h-7 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[6px] px-2.5 text-[12px] transition-colors duration-150",
+            SEGMENT, "flex h-7 shrink-0 items-center justify-center gap-1.5 px-2.5",
             value === o.value ? "font-medium text-ink" : "text-ink-3 hover:text-ink-2",
           )}
         >

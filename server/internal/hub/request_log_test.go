@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -192,7 +193,7 @@ func TestPeerForwardedServerErrorStaysOutOfTheLog(t *testing.T) {
 	answer := []byte(`{"code":"internal","error":"` + secret + `","detail":"` + secret + `"}`)
 
 	out := historyLink(h, "neighbor", "member", "current")
-	h.setupPeerHTTP(out)
+	h.peerComponent().SetupPeerHTTP(out)
 	out.Proxy.Transport = registrationTransport(func(*http.Request) (*http.Response, error) {
 		header := make(http.Header)
 		header.Set("Content-Type", "application/json; charset=utf-8")
@@ -203,7 +204,7 @@ func TestPeerForwardedServerErrorStaysOutOfTheLog(t *testing.T) {
 		}, nil
 	})
 	h.peerComponent().SetLink("neighbor", out)
-	h.mesh.view.Store(newTopologyView("member", map[string]*topologyViewHub{"primary": {Next: "neighbor", Reachable: true}}))
+	h.mesh.view.Store(federation.NewTopologyView("member", map[string]*federation.ViewHub{"primary": {Next: "neighbor", Reachable: true}}))
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/example", nil)
 	req.Header.Set(hdrPeerTTL, "8")
@@ -252,7 +253,7 @@ func itemsNode(t *testing.T, h *Hub, page string) {
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "dev box"})
 	m.peer, m.online = hubSide, true
 	m.info = proto.NodeInfo{Version: "test", Protocol: 1, Capabilities: []string{nodeproto.Sessions}}
-	h.byID["m1"] = m
+	h.reg().PutMachine("m1", m)
 }
 
 func itemsRequest(h *Hub) *httptest.ResponseRecorder {

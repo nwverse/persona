@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -24,15 +26,15 @@ func getMergeTrainHTTP(t *testing.T, s *Service, role string) *httptest.Response
 	return w
 }
 
-func pendingMergeTrainTurn(s *Service, todoID string) (superviseSignal, bool) {
+func pendingMergeTrainTurn(s *Service, todoID string) (supervisequeue.Signal, bool) {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
 	for _, g := range s.supervise.pending {
-		if g.Todo == todoID && g.Kind == sigMergeTrainTurn {
+		if g.Todo == todoID && g.Kind == supervisequeue.SigMergeTrainTurn {
 			return g, true
 		}
 	}
-	return superviseSignal{}, false
+	return supervisequeue.Signal{}, false
 }
 
 func TestTodosV2MergeTrainEndpointSnapshotAndScope(t *testing.T) {
@@ -62,12 +64,12 @@ func TestTodosV2MergeTrainEndpointSnapshotAndScope(t *testing.T) {
 	s.setTaskStage(ctx, visibleTodo.ID, "review", "https://github.com/example/scoped-repo/pull/11")
 	visibleTodo = todoNow(s, visibleTodo.ID)
 
-	if err := s.applyPRStatus(ctx, hiddenTodo, TodoPRStatus{
+	if err := s.applyPRStatus(ctx, hiddenTodo, stages.TodoPRStatus{
 		URL: hiddenTodo.PRURL, State: "open", HeadOID: "priv-1", Review: "approved", Checks: "pending", CheckedAt: now,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.applyPRStatus(ctx, visibleTodo, TodoPRStatus{
+	if err := s.applyPRStatus(ctx, visibleTodo, stages.TodoPRStatus{
 		URL: visibleTodo.PRURL, State: "open", HeadOID: "pub-1", Conflicts: true, Review: "required", Checks: "success", CheckedAt: now.Add(time.Second),
 	}); err != nil {
 		t.Fatal(err)

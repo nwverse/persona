@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
@@ -143,7 +144,7 @@ func (s *Service) parkReconnectStart(ctx context.Context, t PlanTask, retry bool
 }
 
 func todoWaitsForStart(todo Todo, since time.Time) bool {
-	return startfailure.TodoWaitsForStart(todo.Origin, todo.StartError, todo.DoneAt != nil, todo.Cancelled(), db.TodoPutOff(todo.SomedayUntil), todoHasActiveAgent(todo), todo.ReopenedAt, since)
+	return startfailure.TodoWaitsForStart(todo.Origin, todo.StartError, todo.DoneAt != nil, todo.Cancelled(), db.TodoPutOff(todo.SomedayUntil), todobook.TodoHasActiveAgent(todo), todo.ReopenedAt, since)
 }
 
 func (s *Service) checkReconnectTodo(ctx context.Context, t PlanTask) error {
@@ -197,7 +198,7 @@ func (s *Service) retryReconnectStarts(ctx context.Context, machine string) {
 }
 
 func (s *Service) dispatchReconnectStart(ctx context.Context, p *TaskPlan, i int, t PlanTask) bool {
-	st, claimed := s.claimTaskStart(t.TodoID)
+	st, claimed := s.tasks.starts.Claim(t.TodoID)
 	if !claimed {
 		return false
 	}
@@ -205,16 +206,17 @@ func (s *Service) dispatchReconnectStart(ctx context.Context, p *TaskPlan, i int
 	q := *t.Queue
 	q.Claimed = true
 	if todo, ok := s.todoNow(t.TodoID); !ok || !todoWaitsForStart(todo, t.Queue.QueuedAt) || !s.replaceTaskQueue(ctx, t, &q, queueDispatch) {
-		s.endTaskStart(t.TodoID, st, proto.Session{})
+		s.tasks.starts.Finish(st, proto.Session{}, false)
 		return false
 	}
 	s.todosChanged(ctx)
 	t.Queue, t.reconnectReplay, t.Machine = &q, true, q.ReconnectMachine
+	t.startClaim = st
 	s.taskStarting.Add(1)
 	go func() {
 		defer s.taskStarting.Add(-1)
 		s.runPlanTaskStart(p.ID, p.Conversation, i, t, q.Retry, func(final PlanTask) {
-			defer s.endTaskStart(t.TodoID, st, proto.Session{})
+			defer s.tasks.starts.Finish(st, proto.Session{}, false)
 			t.startAttempt, t.run = final.startAttempt, final.run
 			s.releaseReconnectClaim(s.runCtx(), t)
 		})
@@ -259,7 +261,7 @@ func (s *Service) retryReconnectStart(ctx context.Context, p *TaskPlan, i int) (
 	t := p.Tasks[i]
 	m, ok := s.reconnectStartMachine(ctx, t)
 	started, err := startfailure.RetryReconnect(ok, m.Reachable, t.Queue.Claimed, time.Now().Before(t.Queue.NextAt),
-		machineOffline(m.Name), errTaskNotRetryable, func() bool { return s.dispatchReconnectStart(ctx, p, i, t) })
+		machineUnavailable(m), errTaskNotRetryable, func() bool { return s.dispatchReconnectStart(ctx, p, i, t) })
 	if err != nil {
 		return nil, false, err
 	}

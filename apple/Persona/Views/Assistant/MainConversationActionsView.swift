@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // An Assistant conversation's Compact context and the main chat's New Main Chat (#1762; docs/assistant/assistant.md「Manual compaction」
@@ -139,9 +140,10 @@ extension AppModel {
 struct CompactContextMenuItem: View {
     @Environment(AppModel.self) private var model
     var key: SessionKey?
+    var menuLayout: ConversationMenuLayout = ConversationMenuLayout(nil)
 
     var body: some View {
-        if let key, model.canCompact(key) {
+        if let key, model.canCompact(key), menuLayout.isVisible(.compact) {
             let running = model.session(key)?.compaction?.state == .running || model.compactionRequests[key] != nil
             Button { Task { await model.compactConversation(key) } } label: {
                 Label(running ? String(localized: "Compacting Context…") : String(localized: "Compact context"), systemImage: Theme.Icon.compactContext)
@@ -157,13 +159,18 @@ struct MainConversationMenu: View {
     @Environment(AppModel.self) private var model
     var key: SessionKey?
     var includeCompact = true
+    /// When provided (sidebar row menu), the entries follow the conversation-menu placement. Other
+    /// call sites (top bar, in-chat menu) use the default nil-projection layout and keep native visibility.
+    var menuLayout: ConversationMenuLayout = ConversationMenuLayout(nil)
     @State private var confirmClear = false
 
     var body: some View {
+        let clearVisible = menuLayout.isVisible(.clear)
+        let newMainVisible = menuLayout.isVisible(.newMain)
         if includeCompact {
-            CompactContextMenuItem(key: key)
+            CompactContextMenuItem(key: key, menuLayout: menuLayout)
         }
-        if model.canClearMain(key) {
+        if model.canClearMain(key), clearVisible {
             Button { requestClear() } label: {
                 Label("Clear context", systemImage: Theme.Icon.clearContext)
             }
@@ -175,7 +182,7 @@ struct MainConversationMenu: View {
                 Text("The current main chat will be archived with any running reply, waiting card, or unsent attachment. You can open it from the next notice.")
             }
         }
-        if model.canStartNewMain(key) {
+        if model.canStartNewMain(key), newMainVisible {
             Button { model.newMainAsked = true } label: { Label("New Main Chat…", systemImage: Theme.Icon.newConversation) }
         }
     }

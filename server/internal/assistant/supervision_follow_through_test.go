@@ -10,6 +10,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -32,7 +35,7 @@ func TestReviewAdvisesOnUntrackedNextSteps(t *testing.T) {
 			answer := "The report is ready.\n\n" + tc.reply
 			s, f, todo := guardedReviewTask(t, answer)
 			f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: answer})
-			fields := map[string]any{"verdict": reviewAccepted, "user_check": true, "checks": metChecks()}
+			fields := map[string]any{"verdict": todobook.ReviewAccepted, "user_check": true, "checks": metChecks()}
 			if tc.field != "" {
 				fields[tc.field] = tc.text
 			}
@@ -57,7 +60,7 @@ func TestReviewAdvisesOnUntrackedNextSteps(t *testing.T) {
 			if tc.absent != "" && strings.Contains(got, tc.absent) {
 				t.Fatalf("recorded disposition was flagged: %s", got)
 			}
-			if cur := todoNow(s, todo.ID); cur.DoneAt != nil || cur.Supervision.State != reviewUserCheck {
+			if cur := todoNow(s, todo.ID); cur.DoneAt != nil || cur.Supervision.State != todobook.ReviewUserCheck {
 				t.Fatalf("acceptance should await owner verification: %+v", cur)
 			}
 		})
@@ -127,11 +130,10 @@ func TestDailyBriefingListsAgedIrreversibleDecisionsInMain(t *testing.T) {
 		{"todo_answered", "Already answered", whyIrreversible, decisionRecheckAfter + time.Hour, false, true},
 	}
 	s.todos.mu.Lock()
-	s.accept.mu.Lock()
 	for _, c := range cases {
 		at := now.Add(-c.age)
-		ask := &acceptAsk{AskedAt: at, WhyOwner: c.why, Reason: c.title + "?", Recommend: "Approve", Conclusion: true, Outcome: outcomeDecide}
-		review := TaskReview{At: at, Verdict: reviewNeedsUser}
+		ask := &acceptance.Ask{AskedAt: at, WhyOwner: c.why, Reason: c.title + "?", Recommend: "Approve", Conclusion: true, Outcome: acceptance.OutcomeDecide}
+		review := TaskReview{At: at, Verdict: todobook.ReviewNeedsUser}
 		if c.recheck {
 			ask.RecheckAt, review.RecheckAt = at.Add(decisionRecheckAfter), at.Add(decisionRecheckAfter)
 		}
@@ -139,10 +141,9 @@ func TestDailyBriefingListsAgedIrreversibleDecisionsInMain(t *testing.T) {
 			ask.AcceptedAt = at.Add(time.Hour)
 		}
 		s.todos.todos[c.id] = &Todo{ID: c.id, Title: c.title, Origin: "lead",
-			Supervision: &Supervision{State: reviewNeedsUser, Supervisor: "lead", Reviews: []TaskReview{review}}}
-		s.accept.asks[c.id] = ask
+			Supervision: &Supervision{State: todobook.ReviewNeedsUser, Supervisor: "lead", Reviews: []TaskReview{review}}}
+		acceptancetest.Put(s.accept, c.id, *ask)
 	}
-	s.accept.mu.Unlock()
 	s.todos.mu.Unlock()
 
 	task := schedule.Task{ID: "morning", Title: "Morning briefing", Prompt: "Summarize today's work.", Repeat: schedule.RepeatDaily,
@@ -178,7 +179,7 @@ func TestDailyBriefingListsAgedIrreversibleDecisionsInMain(t *testing.T) {
 			t.Fatalf("decision brief included an ineligible card: %s", text)
 		}
 	}
-	if ask, ok := s.askCopy("todo_aged"); !ok || !ask.AcceptedAt.IsZero() || ask.RecheckAt.IsZero() {
+	if ask, ok := s.accept.Ask("todo_aged"); !ok || !ask.AcceptedAt.IsZero() || ask.RecheckAt.IsZero() {
 		t.Fatalf("briefing changed the retained decision: %+v", ask)
 	}
 }

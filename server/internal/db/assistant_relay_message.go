@@ -75,8 +75,19 @@ type RelayMessage[Request, Reply any] struct {
 	Looks        int       `json:"looks,omitempty"`
 	LookAfter    time.Time `json:"look_after,omitzero"`
 	ConfirmFails int       `json:"confirm_fails,omitempty"`
+	// ConfirmPending charges a supervision retry only once its transcript pass finishes.
+	ConfirmPending bool `json:"confirm_pending,omitempty"`
 	// DeliveryQueued records that the logical input queue or runtime accepted this exact send for later execution.
 	DeliveryQueued bool `json:"delivery_queued,omitempty"`
+	// Inclusive sequence range checked during the current transcript pass.
+	ScanFrom     int `json:"scan_from,omitempty"`
+	ScanThrough  int `json:"scan_through,omitempty"`
+	ReadFailures int `json:"read_failures,omitempty"`
+	// UnreadableTold: the owner knows that nobody could read whether this approval result arrived. Older versions drop it.
+	UnreadableTold bool `json:"unreadable_told,omitempty"`
+	// CancellationCount records consecutive explicit cancellation replies.
+	CancellationCount int  `json:"cancellation_count,omitempty"`
+	RetryStopped      bool `json:"retry_stopped,omitempty"` // sender notice saved, only retirement remains
 	// ReviewRefusal retains a terminal refusal while its task receipt cannot
 	// be written. A drain retries only the ledger write, never the send.
 	ReviewRefusal assistantwire.TaskResultState `json:"review_refusal,omitempty"`
@@ -87,7 +98,7 @@ type RelayMessage[Request, Reply any] struct {
 	// Handover: the hand-over of the owner's words this conversation_send is, and Answers: the one it answers
 	Handover string `json:"handover,omitempty"`
 	Answers  string `json:"answers,omitempty"`
-	// DeferredWake marks a message in relayState.Later held back by the per-sender wake cap (conversation_fanout.go, #14352). NoWake marks an explicit wake: false silent send, skipped by keptwatch/relay_kept; older versions ignore it and see zero LookBy.
+	// DeferredWake marks a message in relay.state.Later held back by the per-sender wake cap (conversation_fanout.go, #14352). NoWake marks an explicit wake: false silent send, skipped by keptwatch/relay_kept; older versions ignore it and see zero LookBy.
 	DeferredWake bool `json:"deferred_wake,omitempty"`
 	NoWake       bool `json:"no_wake,omitempty"`
 	// WakeAt is the wake_by deadline in the payload JSONB (zero = fanout-cap slot); no migration needed.
@@ -103,6 +114,21 @@ type RelayMessage[Request, Reply any] struct {
 	WakeReason     string              `json:"wake_reason,omitempty"`
 	CoalescedCount int                 `json:"coalesced_count,omitempty"`
 	ContentTaint   *proto.ContentTaint `json:"content_taint,omitzero"`
+	// DecisionImageRefs encodes lightweight (todo_id, ask_key) references to durable decision_images reply rows so
+	// supervisor and expired-question relays attach image bytes at send time without persisting base64 in relay state.
+	DecisionImageRefs string `json:"decision_image_refs,omitempty"`
 	// LaterID belongs to the dedicated persistence row and is never serialized into relay state.
 	LaterID int64 `json:"-"`
+}
+
+// DeliveryTries is what one process hands to the next of its tries to deliver messages: by message when the first try in doubt
+// began (Doubted), how often its receiver was said to be gone (Gone) and the errors in a row no retry mends (Perm); by
+// receiver when it last took none (Failed) and whether it was only projected then (Wait); by both when a message failed
+// (MsgFail) and how long it waits after that (MsgBack). The names are those of the stored payload.
+type DeliveryTries struct {
+	Doubted, Failed map[string]time.Time
+	MsgFail         map[string]map[string]time.Time
+	MsgBack         map[string]map[string]time.Duration
+	Gone, Perm      map[string]int
+	Wait            map[string]bool
 }

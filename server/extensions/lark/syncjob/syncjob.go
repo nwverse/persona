@@ -52,10 +52,11 @@ type Tokens interface {
 
 // Sync is the extension's one sync.
 type Sync struct {
-	tokens Tokens
-	now    func() time.Time
-	host   Host
-	store  *syncstore.Store
+	siteConfig *syncread.SiteConfig // set once at initialization, before starting the scheduler
+	tokens     Tokens
+	now        func() time.Time
+	host       Host
+	store      *syncstore.Store
 
 	mu        sync.Mutex
 	readers   map[string]*syncread.Syncer // by account: its rate limits are its own
@@ -65,6 +66,10 @@ type Sync struct {
 func New(tokens Tokens, now func() time.Time) *Sync {
 	return &Sync{tokens: tokens, now: now, readers: map[string]*syncread.Syncer{}}
 }
+
+// ConfigureSites copies the extension settings before the scheduler starts.
+// An empty configuration disables document access even if the process inherits site variables.
+func (s *Sync) ConfigureSites(cfg syncread.SiteConfig) { s.siteConfig = &cfg }
 
 // Use is called once, before anything else.
 func (s *Sync) Use(host Host) { s.host, s.store = host, syncstore.New(host, s.now) }
@@ -79,10 +84,13 @@ func (s *Sync) Loop(ctx context.Context) {
 			return
 		case <-next.C:
 		}
+		if ctx.Err() != nil {
+			return // it ended during a look so long that the next one was due as well
+		}
+		next.Reset(tickEvery) // before the look, whose length is not part of the wait
 		if err := s.Tick(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("lark sync: %v", err)
 		}
-		next.Reset(tickEvery)
 	}
 }
 
@@ -162,6 +170,7 @@ func (s *Sync) run(ctx context.Context, a syncstore.Account, run syncstore.Run, 
 		return err
 	}
 	b := binding(a)
+	b.SiteConfig = s.siteConfig
 	b.Mode, b.Budget = mode, syncrun.FullBudget
 	if mode == syncread.ModeIM {
 		b.Budget = syncrun.IMBudget

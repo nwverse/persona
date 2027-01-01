@@ -125,6 +125,12 @@ type WorkspaceConfigPort interface {
 	ProposeAttentionPrefs(context.Context, ToolCall, string, int) (string, error)
 }
 
+// WorkspaceDirectionProjectProposer lets a workspace configuration offer owner-approved
+// project changes for conversation-backed directions. An empty project clears the binding.
+type WorkspaceDirectionProjectProposer interface {
+	ProposeDirectionProject(context.Context, ToolCall, string, WorkspaceDirectionID, string) (string, error)
+}
+
 var ErrWorkspaceConfigInvalid = errors.New("invalid workspace configuration")
 
 // ErrWorkspaceLeadUnauthorized means an assistant tool call did not come from the direction's
@@ -146,6 +152,35 @@ type WorkspaceLeadAuthority interface {
 // from the lead-seat and machine-collection authorities.
 type WorkspaceWriteConfirmer interface {
 	ConfirmWrite(ctx context.Context, call ToolCall, tool string) error
+}
+
+// WorkspaceBoardRevisioner supplies a lightweight revision token for a board query without
+// hydrating or projecting the board. Modules discover it by interface on TodoPort to short-circuit
+// matching conditional GETs with 304 Not Modified before building the board. Returning ("", nil)
+// indicates the query cannot be validated lightly and must fall through to WorkspaceBoard.
+type WorkspaceBoardRevisioner interface {
+	WorkspaceBoardRevision(ctx context.Context, query WorkspaceBoardQuery) (string, error)
+}
+
+// Board phase and lookup outcome names shared across the module boundary for tracing.
+const (
+	BoardPhaseRevision = "list.revision"
+	BoardPhaseBuild    = "list.build"
+	BoardPhaseEncode   = "list.encode"
+	BoardPhaseLock     = "list.lock"
+
+	BoardLookupHit       = "hit"
+	BoardLookupBuilt     = "built"
+	BoardLookupCancelled = "cancelled"
+)
+
+// WorkspaceBoardTracer records phase, cache-lookup, and lock-wait spans for board reads without
+// exposing telemetry internals to the module or changing the frozen TodoPort method set.
+// Modules discover it by interface on TodoPort.
+type WorkspaceBoardTracer interface {
+	TraceBoardPhase(ctx context.Context, phase string) (context.Context, func(rows int))
+	TraceBoardLookup(ctx context.Context) (context.Context, func(outcome string))
+	TraceBoardLock(ctx context.Context, target string) func()
 }
 
 type WorkspaceDirectionCreate struct {
@@ -182,23 +217,6 @@ type WorkspaceDirection struct {
 // WorkspaceMergeProof is a persisted delivery observation. It never grants
 // permission to run a task or to assign credit.
 type WorkspaceMergeProof = repositorywire.WorkspaceMergeProof
-
-// WorkspaceMergeLineage is one authoritative direction/tenure candidate for a
-// confirmed delivery. The manager resolves it from authenticated work lineage;
-// the module requires exactly one candidate before touching the scheduler.
-type WorkspaceMergeLineage struct {
-	Direction WorkspaceDirectionID
-	Tenure    WorkspaceTenureID
-}
-
-// WorkspaceMergeDelivery is the manager-confirmed terminal merge fact with the
-// direction lineage it belongs to. It is typed evidence only: it grants no
-// execution permission and no personal contribution.
-type WorkspaceMergeDelivery struct {
-	TodoID  WorkspaceTaskID
-	Proof   WorkspaceMergeProof
-	Lineage []WorkspaceMergeLineage
-}
 
 type WorkspaceRules = repositorywire.WorkspaceRules
 type WorkspacePreference string

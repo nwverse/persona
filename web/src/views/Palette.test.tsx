@@ -8,10 +8,12 @@ import { placeWords } from "./palette/PlaceWords";
 import { initI18n } from "../i18n";
 import { getState } from "../lib/store";
 import type { Session } from "../lib/types";
-import { placeHits } from "../lib/palette";
+import { placeHits } from "../lib/palette-search";
 import { ShortcutHelp } from "./shell/overlays/ShortcutHelp";
 import { ShortcutSettings } from "./settings/ShortcutSettings";
 import { iconNodes } from "../ui/icon-library/Icon";
+import { hasTextSize } from "../ui/atoms";
+import { PALETTE_TYPE } from "./palette/palette-type";
 
 // the modules read the colour scheme and this browser's settings when they load
 vi.hoisted(() => {
@@ -43,11 +45,32 @@ function render(query: string) {
   return renderToStaticMarkup(<Palette open onClose={() => {}} onNewAgent={() => {}} />);
 }
 
+describe("the palette's four sizes (#51485)", () => {
+  // 14 px the query, 13 px the rows, 12 px under and beside them and the footer, 11 px the headings and key caps
+  const LADDER = new Set<string>(Object.values(PALETTE_TYPE));
+  const sizesIn = (html: string) => [...html.matchAll(/class="([^"]*)"/g)].flatMap((m) => m[1]!.split(/\s+/)).filter((c) => hasTextSize(c));
+  it.each(["", ">"])("draws only the ladder's sizes, no half or arbitrary pixels (query %j)", (query) => {
+    cleanups.push(registerShortcut("right-panel", () => {}), registerShortcut("settings", () => {}));
+    const html = render(query);
+    const off = sizesIn(html).filter((c) => !LADDER.has(c));
+    expect(off).toEqual([]);
+    expect(html).toMatch(/<input[^>]*class="[^"]*\btext-body\b/);
+    expect(html).toMatch(/<kbd[^>]*class="[^"]*\btext-submeta\b/);
+  });
+  it("puts the headings at 11 px and the command rows at 13 px", () => {
+    cleanups.push(registerShortcut("settings", () => {}));
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    const html = render(">");
+    expect(html).toMatch(/class="[^"]*\btext-submeta\b[^"]*uppercase">全局<\/div>/);
+    expect(html).toMatch(/class="min-w-0 flex-1 truncate text-meta text-ink">打开设置/);
+  });
+});
+
 describe("the palette's command mode", () => {
   it("is the same search as ever without a `>`", () => {
     const html = render("");
     expect(html).toContain('aria-label="搜索会话"');
-    expect(html).toContain("搜索会话、收件箱、标签页、文件夹、空间、机器、页面…");
+    expect(html).toContain("搜索会话、设置、命令、收件箱、标签页、页面…");
     expect(html).not.toContain("命令面板");
   });
   it("hints at `>` in the search's footer", () => {
@@ -58,7 +81,7 @@ describe("the palette's command mode", () => {
     vi.stubGlobal("navigator", { platform: "Linux x86_64" });
     const html = render(">");
     expect(html).toContain('aria-label="命令面板"');
-    expect(html).toContain("输入命令…");
+    expect(html).toContain("输入命令或设置…");
     expect(html).toContain("显示 / 隐藏右侧面板");
     expect(html).toMatch(/打开设置<\/span>.*?<kbd[^>]*>Ctrl<\/kbd><kbd[^>]*>,<\/kbd>/);
     expect(html).toMatch(/折叠侧边栏全部分组<\/span>.*?>Ctrl<\/kbd>.*?>Alt<\/kbd>.*?>Shift<\/kbd>.*?>↑<\/kbd>/);

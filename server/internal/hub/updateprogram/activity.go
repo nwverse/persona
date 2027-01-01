@@ -1,0 +1,111 @@
+package updateprogram
+
+import (
+	"path"
+	"slices"
+
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/transcript"
+)
+
+// MachineActivity is the restart-relevant state of one machine, captured under its own lock. Sessions and Archived
+// are the manager's immutable published lists; the checker never holds a Hub or machine lock during node RPCs.
+type MachineActivity = machineActivity
+
+type machineActivity struct {
+	ID        string
+	Name      string
+	Info      proto.NodeInfo
+	Local     bool
+	Deploying bool
+	Sessions  []proto.Session
+	Archived  []proto.Session
+}
+
+// BusyFleet is one consistent card snapshot plus the current machine activities.
+type BusyFleet = busyFleet
+
+type busyFleet struct {
+	Machines  []MachineActivity
+	Cards     []proto.Interaction
+	LocalSlot bool
+	HubOnly   bool
+	Lang      i18n.Lang
+}
+
+// ActivityBusy is what a restart would interrupt: any conversation working or waiting for the user (the assistant's
+// and every agent's), and a machine being redeployed. A conversation whose only cards are the assistant's ask_user
+// asked without waiting or persistent exact owner-action proposals is not (#7392, #30725): no turn waits on them,
+// and they outlive a restart (the manager claims them back from its record), so such a card does not hold the update back.
+func ActivityBusy(f BusyFleet) []BusyItem {
+	cards := UnwaitedCards(f.Cards)
+	var out []BusyItem
+	for _, m := range f.Machines {
+		if m.Deploying {
+			out = append(out, BusyItem{MachineID: m.ID, Machine: m.Name, Title: updateText(f.Lang, "busy_redeploying"), Code: BusyMachineRedeploying})
+		}
+		out = AppendBlockers(out, m.ID, m.Name, m.Info, m.Local, f.LocalSlot, f.HubOnly,
+			m.Sessions, m.Archived, cards, agentTitle)
+	}
+	return out
+}
+
+// ActivitySwitchBlockers projects the refusing machine's session rows while the caller holds the machine lock.
+// The card discount and title fallback are shared with the restart blocker projection.
+func ActivitySwitchBlockers(device, name string, rows []proto.Session, cards map[[2]string][2]int, lang i18n.Lang) []BusyItem {
+	return AppendSwitchBlockers(nil, device, name, rows, cards, func(s proto.Session) string {
+		if title := agentTitle(s); title != "" {
+			return title
+		}
+		return updateText(lang, "broadcast_busy")
+	})
+}
+
+// ActivityRefusalBusy merges the already-captured session blockers into the gate-only refusal projection.
+func ActivityRefusalBusy(err error, shown []BusyItem, name string, sessions []BusyItem, lang i18n.Lang) []BusyItem {
+	if _, _, ok := IdleRefusalParts(err); !ok {
+		return nil
+	}
+	return ProjectIdleRefusal(err, shown, sessions, name, lang)
+}
+
+// agentTitle is an agent's title for the update's busy list.
+func agentTitle(s proto.Session) string {
+	t := transcript.Title(s.Title)
+	if t == "" || t == "Claude Code" {
+		t = path.Base(s.Cwd)
+	}
+	return textfmt.Clip(textfmt.OneLine(t), 24)
+}
+
+// IdleFleet connects the generic roster check to the Hub's machine type T. Machines returns the current roster in
+// stable order; Source captures one machine's connection facts under its lock. Owner and DevicesUp supply the
+// authoritative roster-availability distinction.
+type IdleFleet[T comparable] = idleFleet[T]
+
+type idleFleet[T comparable] struct {
+	Machines     func() []T
+	MissingEntry func() (id string, missing bool)
+	DevicesOwner func() string
+	DevicesUp    func() bool
+	Owner        func(T) string
+	Source       func(T) IdleSource
+	Busy         func() []BusyItem
+}
+
+// VerifyIdleOf checks the computers whose manager is asked. Only the final check reserves admission.
+func VerifyIdleOf[T comparable](f IdleFleet[T], asked func(owner string) bool, reserve bool) error {
+	roster := func() ([]T, error) {
+		ms := f.Machines()
+		if id, missing := f.MissingEntry(); missing {
+			return nil, IdleRefusal(id, "missing_from_device_roster")
+		}
+		if len(ms) == 0 && asked(f.DevicesOwner()) && !f.DevicesUp() {
+			return nil, IdleRefusal("", "device_roster_unavailable")
+		}
+		return slices.DeleteFunc(ms, func(m T) bool { return !asked(f.Owner(m)) }), nil
+	}
+	return CheckIdleRoster(roster, f.Source, func() error { return BusyRefusal(f.Busy()) }, reserve)
+}

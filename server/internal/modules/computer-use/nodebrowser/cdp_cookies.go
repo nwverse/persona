@@ -5,160 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
-	"strings"
 	"time"
 
-	"golang.org/x/net/publicsuffix"
-
+	"github.com/nwverse/persona/server/internal/browsercookies"
+	"github.com/nwverse/persona/server/internal/browsercookieswire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const (
-	maxExportSites = 100
-	cookieBatchMax = 200
-)
+const cookieBatchMax = 200
 
 // cdpFullCookie is the wire shape returned by CDP Storage.getCookies / Network.getAllCookies.
-type cdpFullCookie struct {
-	Name     string  `json:"name"`
-	Value    string  `json:"value"`
-	Domain   string  `json:"domain"`
-	Path     string  `json:"path"`
-	Expires  float64 `json:"expires"`
-	Session  bool    `json:"session"`
-	Secure   bool    `json:"secure"`
-	HTTPOnly bool    `json:"httpOnly"`
-	SameSite string  `json:"sameSite"`
-}
+type cdpFullCookie = browsercookieswire.CDPFullCookie
 
-func isStrictDNSLabel(label string) bool {
-	if len(label) == 0 || len(label) > 63 {
-		return false
-	}
-	for i := 0; i < len(label); i++ {
-		ch := label[i]
-		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
-		if !isAlphaNum && !(ch == '-' && i > 0 && i < len(label)-1) {
-			return false
-		}
-	}
-	return true
-}
-
-// validateExportSites enforces strict registrable-domain validation on browser.cookies.export.
-// Fails closed if any entry is empty, malformed, contains wildcards/control chars/ports/paths, or is a bare public suffix.
-func validateExportSites(in []string) ([]string, error) {
-	if len(in) == 0 {
-		return nil, errors.New("browser.cookies.export: at least one site is required")
-	}
-	if len(in) > maxExportSites {
-		return nil, fmt.Errorf("browser.cookies.export: at most %d sites may be exported at once", maxExportSites)
-	}
-	out := make([]string, 0, len(in))
-	for _, raw := range in {
-		if raw == "" || strings.TrimSpace(raw) != raw {
-			return nil, fmt.Errorf("browser.cookies.export: invalid site %q", raw)
-		}
-		for i := 0; i < len(raw); i++ {
-			if raw[i] < 0x20 || raw[i] == 0x7f {
-				return nil, fmt.Errorf("browser.cookies.export: invalid control character in site %q", raw)
-			}
-		}
-		if strings.HasPrefix(raw, "..") || strings.HasSuffix(raw, ".") {
-			return nil, fmt.Errorf("browser.cookies.export: invalid site %q", raw)
-		}
-		host := strings.ToLower(strings.TrimPrefix(raw, "."))
-		if host == "" || len(host) > 253 || strings.Contains(host, "..") {
-			return nil, fmt.Errorf("browser.cookies.export: invalid site %q", raw)
-		}
-		labels := strings.Split(host, ".")
-		if len(labels) < 2 {
-			return nil, fmt.Errorf("browser.cookies.export: site %q must be a registrable domain", raw)
-		}
-		for _, lbl := range labels {
-			if !isStrictDNSLabel(lbl) {
-				return nil, fmt.Errorf("browser.cookies.export: invalid domain label in site %q", raw)
-			}
-		}
-		reg, err := publicsuffix.EffectiveTLDPlusOne(host)
-		if err != nil || reg == "" {
-			return nil, fmt.Errorf("browser.cookies.export: site %q is a public suffix or not registrable", raw)
-		}
-		if !slices.Contains(out, reg) {
-			out = append(out, reg)
-		}
-	}
-	return out, nil
-}
-
-func rawCookiesOf(all []cdpFullCookie) []rawCookie {
-	out := make([]rawCookie, 0, len(all))
-	for _, c := range all {
-		if strings.TrimSpace(c.Domain) == "" {
-			continue
-		}
-		path := c.Path
-		if path == "" {
-			path = "/"
-		}
-		out = append(out, rawCookie{
-			Name:    c.Name,
-			Domain:  c.Domain,
-			Path:    path,
-			Expires: c.Expires,
-			Session: c.Session,
-		})
-	}
-	return out
-}
-
-// filterExportCookies selects non-expired cookies matching any requested registrable site.
-// Never logs values. Refuses empty site lists via the caller.
-func filterExportCookies(all []cdpFullCookie, sites []string, now time.Time) []proto.BrowserCookie {
-	wanted := map[string]bool{}
-	for _, s := range sites {
-		if reg := siteOf(s); reg != "" {
-			wanted[reg] = true
-		}
-	}
-	out := make([]proto.BrowserCookie, 0)
-	nowUnix := float64(now.Unix())
-	for _, c := range all {
-		if len(out) >= maxImport {
-			break
-		}
-		if c.Name == "" || strings.TrimSpace(c.Domain) == "" {
-			continue
-		}
-		if !c.Session && c.Expires > 0 && c.Expires < nowUnix {
-			continue
-		}
-		if !wanted[siteOf(c.Domain)] {
-			continue
-		}
-		path := c.Path
-		if path == "" || !strings.HasPrefix(path, "/") {
-			path = "/"
-		}
-		var expires float64
-		if !c.Session && c.Expires > 0 {
-			expires = c.Expires
-		}
-		out = append(out, proto.BrowserCookie{
-			Name:     c.Name,
-			Value:    c.Value,
-			Domain:   c.Domain,
-			Path:     path,
-			Expires:  expires,
-			Secure:   c.Secure,
-			HTTPOnly: c.HTTPOnly,
-			SameSite: c.SameSite,
-			HostOnly: !strings.HasPrefix(c.Domain, "."),
-		})
-	}
-	return out
-}
+// rawCookiesOf delegates to internal/browsercookies.
+func rawCookiesOf(all []cdpFullCookie) []rawCookie { return browsercookies.RawCookiesOf(all) }
 
 // withEphemeralCDPTab creates a temporary about:blank target, runs fn on its attached CDP session, and unconditionally
 // closes the target afterwards.
@@ -260,32 +120,9 @@ func cdpClearCookies(ctx context.Context, client *cdpClient, sites []string, cle
 		return removed, nil
 	}
 
-	wanted := map[string]bool{}
-	for _, s := range sites {
-		wanted[s] = true
-		if reg := siteOf(s); reg != "" {
-			wanted[reg] = true
-		}
-	}
-	matchesSite := func(domain string) bool {
-		d := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), ".")
-		if d == "" {
-			return false
-		}
-		if wanted[d] || wanted[siteOf(d)] {
-			return true
-		}
-		for _, s := range sites {
-			if d == s || strings.HasSuffix(d, "."+s) {
-				return true
-			}
-		}
-		return false
-	}
-
 	var toDelete []cdpFullCookie
 	for _, c := range before {
-		if matchesSite(c.Domain) {
+		if browsercookies.DomainMatchesClearSite(c.Domain, sites) {
 			toDelete = append(toDelete, c)
 		}
 	}
@@ -373,13 +210,7 @@ func cdpBrowserCookies(ctx context.Context, method string, params json.RawMessag
 		}, nil
 
 	case "browser.cookies.clear":
-		sites := make([]string, 0, len(p.Sites))
-		for _, s := range p.Sites {
-			s = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), ".")
-			if s != "" && !strings.ContainsAny(s, "/ :\t\r\n") && !slices.Contains(sites, s) {
-				sites = append(sites, s)
-			}
-		}
+		sites := browsercookies.NormalizeClearSites(p.Sites)
 		if !p.All && len(sites) == 0 {
 			return nil, errors.New("specify sites to clear or set all=true")
 		}
@@ -417,7 +248,7 @@ func cdpBrowserCookiesExport(ctx context.Context, sites []string) (*proto.Browse
 		return nil, err
 	}
 	return &proto.BrowserCookieExport{
-		Cookies: filterExportCookies(all, sites, time.Now()),
+		Cookies: browsercookies.FilterExportCookies(all, sites, time.Now()),
 	}, nil
 }
 
@@ -432,7 +263,7 @@ func browserCookiesExport(ctx context.Context, params json.RawMessage) (*proto.B
 			return nil, err
 		}
 	}
-	sites, err := validateExportSites(p.Sites)
+	sites, err := browsercookies.ValidateExportSites(p.Sites)
 	if err != nil {
 		return nil, err
 	}

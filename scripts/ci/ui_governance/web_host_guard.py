@@ -206,11 +206,11 @@ def parser(compiler=TYPESCRIPT, version="", config=None, *, timeout_seconds=120)
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True, encoding="utf-8") as process:
         @lru_cache(maxsize=None)
-        def parse(path, text, optional=False, deps=()):
+        def parse(path, text, optional=False, deps=(), *, split=None):
             # `deps` is a hashable tuple of (repo-relative path, source) seam files loaded from the SAME snapshot.
             files = {path: text}
             files.update(dict(deps))
-            request = {"config": config, "path": path, "files": files, "optional": optional}
+            request = {"config": config, "path": path, "files": files, "optional": optional, "split": split}
             print(json.dumps(request), file=process.stdin, flush=True)
             response = process.stdout.readline()
             if not response:
@@ -229,18 +229,27 @@ def parser(compiler=TYPESCRIPT, version="", config=None, *, timeout_seconds=120)
             process.stdin.close()
 
 
-def candidates(owner, specifier):
-    if not specifier.startswith("."):
+def candidates(owner, specifier, *, runtime=False):
+    if runtime and specifier.startswith("/src/"):
+        path = posixpath.normpath("web" + specifier)
+    elif specifier.startswith("."):
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(owner), specifier))
+    else:
         return []
-    path = posixpath.normpath(posixpath.join(posixpath.dirname(owner), specifier))
     if not path.startswith("web/src/") or any(char in path for char in "*?[\\"):
         return []
     stem, extension = posixpath.splitext(path)
+    extensions = discovery.SCRIPTS if runtime else EXTENSIONS
+    if runtime and extension in extensions:
+        # TypeScript extension substitution for explicit JavaScript specifiers.
+        substitutes = {".js": (".ts", ".tsx", ".js", ".jsx"), ".jsx": (".tsx", ".jsx"),
+                       ".mjs": (".mts", ".mjs"), ".cjs": (".cts", ".cjs")}
+        return [stem + suffix for suffix in substitutes.get(extension, (extension,))]
     if extension in (".tsx", ".ts"):
         return [path]
     if extension in (".jsx", ".js"):
         path = stem
-    return [base + suffix for base in (path, path + "/index") for suffix in EXTENSIONS]
+    return [base + suffix for base in (path, path + "/index") for suffix in extensions]
 
 
 def caller_path(path):
@@ -400,6 +409,200 @@ class PathCanon:
         for (path, value), count in counter.items():
             canonical[(self.canon_path(path), self.canon_text(path, value))] += count
         return canonical
+
+
+def split_source(path):
+    stem, extension = posixpath.splitext(path)
+    return (path.startswith("web/src/") and extension in discovery.SCRIPTS
+            and not stem.endswith((".d", ".stories")) and "/__mocks__/" not in path
+            and discovery.production(path))
+
+
+class SplitSnapshot:
+    """Resolve only value references and barrel edges, with independent caches for the two trees."""
+
+    def __init__(self, read, parse, paths):
+        self.read = read
+        self.parse = parse
+        self.files = read(paths)
+        self.probed = set(paths)
+
+    def resolve(self, owner, spec):
+        paths = candidates(owner, spec, runtime=True)
+        missing = {path for path in paths if split_source(path)} - self.probed
+        if missing:
+            self.files.update(self.read(sorted(missing)))
+            self.probed.update(missing)
+        return next((p for p in paths if p in self.files), None)
+
+    def module(self, path, mode="references"):
+        return self.parse(path, self.files[path], split=mode)
+
+    def resolve_binding(self, owner, spec, name):
+        """Canonicalize a value import in this tree, following only unambiguous exports."""
+        def direct(path, source, key):
+            if not source.startswith((".", "/src/")):
+                return ("package", source, key)
+            target = self.resolve(path, source)
+            if target:
+                return ("module" if key is None else "export", target, key)
+            local = "web" + source if source.startswith("/src/") else posixpath.join(posixpath.dirname(path), source)
+            return ("unresolved-local", posixpath.normpath(local), key)
+
+        root = direct(owner, spec, name)
+        pending = [root]
+        seen, targets = set(), set()
+        while pending:
+            edge = pending.pop()
+            if edge in seen:
+                continue
+            seen.add(edge)
+            kind, path, key = edge
+            if kind != "export":
+                targets.add(edge)
+                continue
+            module = self.module(path)
+            if key in module["forwards"]:
+                pending.append(direct(path, *module["forwards"][key]))
+            elif key in module["locals"]:
+                targets.add(edge)
+            elif key != "default":
+                for star in module["stars"]:
+                    candidate = direct(path, star, key)
+                    if candidate[0] != "export":  # Cannot inspect a package's star exports.
+                        return root
+                    pending.append(candidate)
+        if len(targets) == 1:
+            return next(iter(targets))
+        # Two ambiguous barrels can have the same path but entirely different sources.
+        return ("ambiguous", tuple(sorted(targets))) if targets else root
+
+    def reaches(self, caller, target, names):
+        """Follow value uses and re-exports. None denotes a module load, a set denotes a star's exclusions."""
+        module = self.module(caller)
+        pending = [(caller, spec, name) for spec, name in module["uses"]]
+
+        def forward(owner, barrel, name):
+            forwards = barrel["forwards"]
+            if isinstance(name, frozenset):
+                pending.extend((owner, spec, key) for alias, (spec, key) in forwards.items() if alias not in name)
+                name = name.union({"default"}, forwards, barrel["locals"])
+            elif name in forwards:
+                pending.append((owner, *forwards[name]))
+                return
+            elif name == "default" or name in barrel["locals"]:
+                return
+            pending.extend((owner, spec, name) for spec in barrel["stars"])
+
+        forward(caller, module, frozenset())
+        seen = set()
+        while pending:
+            owner, spec, name = pending.pop()
+            path = self.resolve(owner, spec)
+            if not path or (path, name) in seen:
+                continue
+            seen.add((path, name))
+            if path == target:
+                if names is None or name in names or (isinstance(name, frozenset) and set(names) - name):
+                    return True
+            elif name is not None:
+                forward(path, self.module(path), name)
+        return False
+
+
+def preserves_statements(base, head, old, new, original, destination):
+    """Match removed statements in order and verify their lexical dependencies in both trees."""
+    retained = head.module(old, "code") if old in head.files else {}
+    kept = Counter(retained.get("code", ()))
+    kept_refs = dict(zip(retained.get("code", ()), retained.get("refs", ())))
+    prior_refs = {}
+    removed = []
+    for digest, refs in zip(original["code"], original["refs"]):
+        if kept[digest]:
+            kept[digest] -= 1
+            prior_refs[digest] = refs
+        else:
+            removed.append((digest, refs))
+    remaining = iter(removed)
+    pending = []
+    for digest, refs in zip(destination["code"], destination["refs"]):
+        before = next((prior for statement, prior in remaining if statement == digest), None)
+        if before is None:
+            return False
+        pending.append((new, before, refs))
+
+    # Every moved definition is already queued. Follow helpers left in the old module
+    # through their own dependencies too, checking each retained statement only once.
+    while pending:
+        owner, before, after = pending.pop()
+        if len(before) != len(after):
+            return False
+        for prior, moved in zip(before, after):
+            kind, ident, source, key = prior
+            current, name, target, alias = moved
+            if ident != name:
+                return False
+            if kind in ("import", "dynamic"):
+                if current != kind or (base.resolve_binding(old, source, key) !=
+                                       head.resolve_binding(owner, target, alias)):
+                    return False
+            elif kind == "local":
+                if current == "import" and retained:
+                    binding = head.resolve_binding(owner, target, alias)
+                    if binding[:2] != ("export", old) or retained["exported"].get(binding[2]) != [source, key]:
+                        return False
+                elif prior != moved:
+                    return False
+                elif owner == new:
+                    continue
+                if source in prior_refs:
+                    pending.append((old, prior_refs.pop(source), kept_refs[source]))
+            elif kind != current:
+                return False
+    return True
+
+
+def verbatim_split_credit(lost, gained, read, merged, touched, parse):
+    """Pair one removed filter with one identical, reachable occurrence in a newly added module."""
+    credit = Counter()
+    paths = sorted(p for p in touched if split_source(p))
+    sources = {p for p, _ in lost}.intersection(paths)
+    targets = {p for p, _ in gained}.intersection(paths)
+    if not sources or not targets:
+        return credit
+    base = SplitSnapshot(read, parse, paths)
+    head = SplitSnapshot(merged, parse, paths)
+    callers = base.files.keys() & head.files.keys()
+    unclaimed = {}
+    for new in sorted(targets - base.files.keys()):
+        if new not in head.files:
+            continue
+        destination = head.module(new, "code")
+        claimed = set()
+        for old in sorted(sources & base.files.keys()):
+            original = base.module(old, "code")
+            if not preserves_statements(base, head, old, new, original, destination):
+                continue
+            # A second destination cannot claim the same original filter again.
+            if old not in unclaimed:
+                unclaimed[old] = list(original["filters"])
+            for index, site in enumerate(destination["filters"]):
+                value = site["value"]
+                if index in claimed or not gained[new, value] or credit[old, value] >= lost[old, value]:
+                    continue
+                prior = next((item for item in unclaimed[old] if item["value"] == value
+                              and item["statement"] == site["statement"] and item["binding"] == site["binding"]
+                              and item["occurrence"] == site["occurrence"]), None)
+                if prior is None:
+                    continue
+                if (old in head.files and head.reaches(old, new, site["names"])) or any(
+                        base.reaches(caller, old, prior["names"]) and head.reaches(caller, new, site["names"])
+                        for caller in callers - {old}):
+                    claimed.add(index)
+                    unclaimed[old].remove(prior)
+                    credit[old, value] += 1
+                    gained[new, value] -= 1
+    return credit
 
 
 def header_ids(text):
@@ -626,7 +829,9 @@ SIGNAL = re.compile(rb"chatSlots|newAgentSlots|tasksSlots|settingsRows|shellSlot
 
 
 def signals(path, data):
-    return data and (SIGNAL.search(data) or path.endswith((".jsx", ".tsx")) and JSX.search(data))
+    # A split can leave a filter on an array literal without the original module's other signals.
+    return data and (SIGNAL.search(data) or path.endswith((".jsx", ".tsx")) and JSX.search(data)
+                     or path.startswith("web/src/") and b".filter(" in data)
 
 
 def row_placements(read, parse):
@@ -641,6 +846,29 @@ def row_placements(read, parse):
 
 
 PROJECTION_BINDING_SUFFIX = "-placements.ts"
+
+
+def bound_placement(ref, path, module, summaries, parse, locate, read):
+    """Resolve a placement constant imported from a typed ``*-placements.ts`` module.
+
+    Returns ``(specifier, symbol, binding, entry_id)`` under the exported name, or None.
+    """
+    imported = module["imports"].get(ref.get("placementConst"))
+    if not imported:
+        return None
+    specifier, symbol = imported
+    binding_path = next((p for p in locate(path, specifier) if p.endswith(PROJECTION_BINDING_SUFFIX)), None)
+    if not binding_path:
+        return None
+    binding = summaries.get(binding_path)
+    if binding is None and read:
+        text = read([binding_path]).get(binding_path)
+        if text is not None:
+            binding = parse(binding_path, text)
+    entry_id = binding.get("constants", {}).get(symbol) if binding else None
+    if not isinstance(entry_id, str) or not entry_id.startswith(("core/", "module/")):
+        return None
+    return specifier, symbol, binding, entry_id
 
 
 def projection_credit(item, path, module, summaries, parse, locate, read, facts):
@@ -662,27 +890,13 @@ def projection_credit(item, path, module, summaries, parse, locate, read, facts)
     ref = item.get("projectionRef")
     if not ref or not facts:
         return None
-    const_name = ref.get("placementConst")
-    if not const_name:
-        # A bare string literal cannot prove its projection source; fail closed.
+    # A bare string literal cannot prove its projection source; fail closed.
+    bound = bound_placement(ref, path, module, summaries, parse, locate, read)
+    if not bound:
         return None
-    imported = module["imports"].get(const_name)
-    if not imported:
-        return None
-    specifier, _symbol = imported
-    binding_paths = [p for p in locate(path, specifier) if p.endswith(PROJECTION_BINDING_SUFFIX)]
-    if not binding_paths:
-        return None
-    binding_path = binding_paths[0]
-    binding = summaries.get(binding_path)
-    if binding is None and read:
-        text = read([binding_path]).get(binding_path)
-        if text is not None:
-            binding = parse(binding_path, text)
-    if not binding:
-        return None
-    entry_id = binding.get("constants", {}).get(const_name)
-    if not entry_id or not isinstance(entry_id, str) or not entry_id.startswith(("core/", "module/")):
+    specifier, const_name, binding, entry_id = bound
+    if const_name != ref["placementConst"]:
+        # A renamed import (`import { PIN as SNOOZE }`) is not the constant the host appears to name.
         return None
     fact = facts.get(entry_id)
     if not fact:
@@ -712,13 +926,11 @@ def projection_credit(item, path, module, summaries, parse, locate, read, facts)
     field = gate.get("field")
     if not field or gate.get("negated"):
         return None
-    if binding.get("projectionGates", {}).get(field) != const_name:
-        return None
+    # The field must come from the builder this gate's variable holds, imported from the same binding.
     project_name = gate.get("project")
-    project_import = module["imports"].get(project_name) if project_name else None
-    if not project_import or project_import[0] != specifier:
+    if tuple(module["imports"].get(project_name) or ()) != (specifier, project_name):
         return None
-    if project_name not in binding.get("projectionBuilders", []):
+    if binding.get("projectionGates", {}).get(project_name, {}).get(field, {}).get("entry") != const_name:
         return None
     return entry_id
 
@@ -917,17 +1129,32 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
     # A stable-key .map() mount of such a component is a data instance of that one
     # registered definition (the static JSX node is authored once), not a new control.
     credited_owners = {}
-    if projection_facts:
-        for path, module in summaries.items():
-            owners_for_path = set()
-            for item in module["entries"]:
-                if item.get("projectionRef") and projection_credit(
-                        item, path, module, summaries, parse, locate, read, projection_facts):
-                    owner = item.get("owner")
-                    if owner:
-                        owners_for_path.add(owner)
-            if owners_for_path:
-                credited_owners[path] = owners_for_path
+    # The credited nodes a conditional menu spread may wrap, and every node naming an entry whether it is
+    # credited or not: the spread is a mere wrapper only when each entry in it is mounted once in the file.
+    credited_nodes, occupied = {}, {}
+    for path, module in summaries.items() if projection_facts else ():
+        nodes = credited_nodes[path] = {}
+        mounted = occupied[path] = {}
+        for item in module["entries"]:
+            ref, select = item.get("projectionRef"), item.get("enumerationOf")
+            # An option names its <select> container, which is one mount however many options it has.
+            for claim, start in ((select, select and select["containerStart"]), (ref, item["start"])):
+                if not claim:
+                    continue
+                bound = bound_placement(claim, path, module, summaries, parse, locate, read)
+                literal = claim.get("placementLiteral") or module["constants"].get(claim.get("placementConst"))
+                entry_id = bound[3] if bound else literal
+                if entry_id in projection_facts:
+                    mounted.setdefault(entry_id, set()).add(start)
+            # `bound` and `entry_id` now describe the item's own reference; without one there is no credit.
+            if projection_credit(item, path, module, summaries, parse, locate, read, projection_facts):
+                gate = ref["gate"]
+                # Bindings may deliberately show a control to an older hub that sends no placements. That stays
+                # credited on the control itself, but such a field cannot make a new wrapper default-hidden.
+                if not bound[2]["projectionGates"][gate["project"]][gate["field"]]["coldVisible"]:
+                    nodes[item["start"]] = (entry_id, f"{gate['var']}.{gate['field']}")
+                if item.get("owner"):
+                    credited_owners.setdefault(path, set()).add(item["owner"])
 
     # Attribute a direct extraction to its sole caller, so moving a button
     # across a file boundary cannot pay for a second mount or a different target.
@@ -1241,6 +1468,14 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                 kind = "projection control"
                 item = {**item, "id": f"action id={projection_id}"}
                 registered = True
+            # A conditional array spread is the wrapper around its static menu objects, not a control of
+            # its own, when each is credited through the spread's condition and mounted once in this file.
+            wrapped = item.get("spread")
+            if wrapped and projection_facts:
+                children = [credited_nodes[path].get(start) for start in wrapped["starts"]]
+                if all(child and child[1] in wrapped["gates"] and len(occupied[path][child[0]]) == 1
+                       for child in children):
+                    continue
             owner, mount = extracted.get(path, (path, {}))
             condition = " && ".join(filter(None, [mount.get("condition"), item["condition"]]))
             position = item["position"] or mount.get("position")
@@ -1414,6 +1649,9 @@ def check(change, config, discover=(), owners=None, catalog=None, *, exact=True,
                 filters = canon.filters(filters)
                 kept = canon.filters(kept)
             failures.extend(violations(old, new, moved, canon))
+            lost = filters - kept
+            if lost:
+                kept.update(verbatim_split_credit(lost, kept - filters, read, merged, touched, parse))
             failures.extend(f"{path}: lost action visibility filter {value[:80]}" for path, value in filters - kept)
         return failures
 

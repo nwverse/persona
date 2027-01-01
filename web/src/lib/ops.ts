@@ -3,18 +3,17 @@
 // answering 502/503/504) is sent again with the same id when the socket is back, or after a short wait, for up to a
 // minute before the caller shows its failure; while the socket is down too (the hub redeploying) for as long as the
 // page tells it as a restart (#4174).
-import { api, isTransient } from "./api";
+import { api, ApiError, isTransient, OP_HEADER } from "./api";
 import { RESTARTING_MS } from "./connection";
 import { isUUID, uuid } from "./format";
 import { isOpen, onHubEvent } from "./store";
 
-export const OP_HEADER = "X-Persona-Op-Id";
 /** How long a write keeps trying through a gap before it fails. */
 export const OP_RETRY_MS = 60_000;
 /** How long it keeps trying while the socket is down as well: a hub that is away, not one that answers badly. */
 export const OP_OFFLINE_MS = RESTARTING_MS;
 
-export { isTransient };
+export { isTransient, OP_HEADER };
 
 /** The wait before attempt `n` (1-based): 0.5 s, 1 s, 2 s, then every 4 s. */
 export function opDelay(n: number): number {
@@ -58,7 +57,11 @@ export async function untilDelivered<T>(run: () => Promise<T>, clock: RetryClock
     try {
       return await run();
     } catch (e) {
-      if (!isTransient(e)) throw e;
+      if (!isTransient(e)) {
+        // refused now, after a try that may have arrived: the refusal is no word on that one
+        if (n > 1 && e instanceof ApiError && e.code === "bot_blocked") e.body.delivered = "unknown";
+        throw e;
+      }
       const now = clock.now();
       const away = clock.online ? !clock.online() : false;
       if (away) deadline = Math.max(deadline, start + offlineLimit);

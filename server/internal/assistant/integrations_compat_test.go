@@ -90,7 +90,7 @@ func TestIntegrationsV2ShellWriteValidation(t *testing.T) {
 			t.Errorf("validation for %s (role=%s): %d %s, want %d", tc.patch, tc.role, w.Code, w.Body, tc.status)
 		}
 	}
-	if saved, ok := s.savedSettings(t.Context()); !ok || saved.IntegrationsV2 != nil {
+	if strings.Contains(rawSetting(t, s, settingsKey), "integrations_v2") {
 		t.Fatal("a rejected patch changed the saved integrations_v2 preference")
 	}
 }
@@ -229,7 +229,7 @@ func TestIntegrationsGALegacyPluginThreadOnlyMatrix(t *testing.T) {
 			}
 
 			// /new in legacy thread resets only that thread binding without moving default channel target.
-			receive(json.RawMessage(`{"id":"leg_new","text":"/new","thread":"legacy:thread_42"}`))
+			receive(json.RawMessage(`{"id":"leg_new","owner":true,"text":"/new","thread":"legacy:thread_42"}`))
 			if boundThread(s, "legacy:thread_42") != "" {
 				t.Fatal("/new did not unbind legacy thread")
 			}

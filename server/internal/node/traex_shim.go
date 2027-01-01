@@ -9,6 +9,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -38,10 +42,10 @@ func (n *Node) traexHome() string {
 func (n *Node) traexPath(id string) string { return n.traexPathIn(id, nil) }
 
 // traexPathIn is traexPath sharing the list pass's paginated snapshot, existence cache, and missLook.
-func (n *Node) traexPathIn(id string, pass *codexListPass) string {
+func (n *Node) traexPathIn(id string, pass *rolloutRound) string {
 	if _, ok := n.traexThreadIn(id, pass); ok {
-		p := n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: id})
-		if transcriptFileExistsIn(p, pass) {
+		p := n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), id, ""))
+		if transcriptFileExistsIn(p, pass.files()) {
 			return p
 		}
 	}
@@ -66,7 +70,7 @@ type traexState struct {
 	at     time.Time
 }
 
-func traexThreadMap(threads map[string]codexAppThread) map[string]traex.Thread {
+func traexThreadMap(threads map[string]appdb.Thread) map[string]traex.Thread {
 	out := make(map[string]traex.Thread, len(threads))
 	for id, t := range threads {
 		out[id] = traex.Thread{ID: t.ID, Source: t.Source, Cwd: t.Cwd}
@@ -85,15 +89,8 @@ func (n *Node) traexOwnerDeps() traex.OwnerDeps {
 			m := metaOf(h, p)
 			return traex.Meta{Root: m.root, Cwd: m.cwd, Sub: m.sub}
 		},
-		Paginated: codexHistoryDBPath(home) != "",
+		Paginated: codexhistory.HistoryDBPath(home, codexNumberedDBGlob) != "",
 	}
-}
-
-func (n *Node) isTraexLauncher(name string) bool {
-	return traex.IsLauncher(name, func(base string) bool {
-		l, ok := n.managedLauncher(base)
-		return ok && l.AgentType() == traexAgent
-	})
 }
 
 // paneOfPID reads the pane a process runs in from its environment (Linux: /proc; macOS: ps -E): the variable of the
@@ -135,9 +132,14 @@ func (n *Node) paneOfPID(pid int) string {
 // traexSnapshotAgents turns the panes running a compatible CLI into agents. The decision core lives in
 // agentexec/codex/traex; this wrapper binds the node's thread, owner, pane and status ports.
 func (n *Node) traexSnapshotAgents(ctx context.Context, panes []host.Agent, agents []host.Agent) []host.Agent {
-	metaOfPort := func(h, p string) traex.Meta {
-		m := metaOf(h, p)
-		return traex.Meta{Root: m.root, Cwd: m.cwd, Sub: m.sub}
+	threads := traexThreadMap(n.traexThreads())
+	owners := traex.ReadOwners(n.traexOwnerDeps(), threads)
+	paneByPID := make(map[int]string, len(owners.Direct)+len(owners.Shared))
+	for pid := range owners.Direct {
+		paneByPID[pid] = n.paneOfPID(pid)
+	}
+	for pid := range owners.Shared {
+		paneByPID[pid] = n.paneOfPID(pid)
 	}
 	var paneProcs func(context.Context, string) ([]int, error)
 	if n.hosts != nil {
@@ -147,22 +149,22 @@ func (n *Node) traexSnapshotAgents(ctx context.Context, panes []host.Agent, agen
 			return n.paneProcesses(pctx, pane)
 		}
 	}
-	return traex.SnapshotAgents(traex.SnapshotDeps{
-		Home:    n.traexHome(),
-		Threads: func() map[string]traex.Thread { return traexThreadMap(n.traexThreads()) },
-		ReadOwners: func(tt map[string]traex.Thread) traex.OwnerSet {
-			return traex.ReadOwners(n.traexOwnerDeps(), tt)
+	return traex.SnapshotAgents(ctx, n.traexHome(), threads, owners, paneByPID, panes, agents,
+		parentPID,
+		processArgv,
+		paneProcs,
+		func(name string) bool {
+			return traex.IsLauncher(name, func(base string) bool {
+				l, ok := n.managed.Launcher(base)
+				return ok && l.AgentType() == traexAgent
+			})
 		},
-		PaneOfPID:     n.paneOfPID,
-		IsManaged:     n.isTraexLauncher,
-		IsShell:       func(p string) bool { return shellProgram(p) || windowsPowerShellProgram(p) },
-		ProcessArgv:   func(pid int) ([]string, error) { return processArgv(pid) },
-		PaneProcesses: paneProcs,
-		Status:        n.traexStatus,
-		RolloutPath:   rolloutPath,
-		MetaOf:        metaOfPort,
-		ParentPID:     parentPID,
-	}, ctx, panes, agents)
+		func(name string) bool { return shellProgram(name) || windowsPowerShellProgram(name) },
+		func(home, id string) string {
+			return metaOf(home, rolloutPath(home, id)).cwd
+		},
+		n.traexStatus,
+	)
 }
 
 // traexStatus: working from the title's spinner at once; otherwise the screen, read at most every 2s.

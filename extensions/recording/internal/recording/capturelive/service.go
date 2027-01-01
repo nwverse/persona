@@ -50,12 +50,18 @@ type Service struct {
 	openCaptures func(ctx context.Context) ([]string, error)
 	stopped      func(ctx context.Context, id string) bool
 
+	// attachedPhone reports whether the phone audio uplink is attached, using
+	// the host's registry shared with the idle sweep. When it is nil, only an
+	// open audio connection (capture feed) counts as an attached source.
+	attachedPhone func(id string) bool
+
 	maxRequestBytes int64
 
 	// now and the waits are fixed in production; tests set them.
-	now             func() time.Time
-	livePrepareWait time.Duration
-	liveEndWait     time.Duration
+	now                  func() time.Time
+	livePrepareWait      time.Duration
+	liveEndWait          time.Duration
+	beforeIdleSweepClose func()
 
 	// activeMu guards admission, the quiesce gate and the active set together.
 	// Checking quiesce and registering an activity under the same lock closes
@@ -144,6 +150,7 @@ func New(opts ...Option) (*Service, error) {
 		speechChanged:   cfg.speechChanged,
 		openCaptures:    cfg.openCaptures,
 		stopped:         cfg.stopped,
+		attachedPhone:   cfg.attachedPhone,
 		now:             time.Now,
 		livePrepareWait: livePrepareWait,
 		liveEndWait:     liveEndWait,

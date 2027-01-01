@@ -46,6 +46,30 @@ describe("followersOf: the page's parts that move with a panel", () => {
     expect(followersOf(root, change, 11, 48, read).map((f) => f.el.dataset.id)).toEqual(["inner"]);
   });
 
+  it("skips the pinned table scrollbar rail and bar so sidebar/panel motions do not apply a separate shift", () => {
+    const { root, read, change } = page(
+      `<div data-id="scroller">
+         <div data-id="column"><p data-id="p1"></p></div>
+         <div data-id="rail"><div data-id="bar" data-table-scrollbar=""></div></div>
+       </div>`,
+      {
+        scroller: { left: 285, top: 0, width: 1220, height: 800 },
+        column: { left: 375, top: 0, width: 1040, height: 2000 },
+        p1: { left: 407, top: 0, width: 976, height: 40 },
+        rail: { left: 285, top: 800, width: 1220, height: 0 },
+        bar: { left: 408, top: 788, width: 974, height: 12 },
+      },
+      {
+        scroller: { left: 57, top: 0, width: 1448, height: 800 },
+        column: { left: 261, top: 0, width: 1040, height: 2000 },
+        p1: { left: 293, top: 0, width: 976, height: 40 },
+        rail: { left: 57, top: 800, width: 1448, height: 0 },
+        bar: { left: 180, top: 788, width: 974, height: 12 },
+      },
+    );
+    expect(followersOf(root, change, 11, 48, read).map((f) => [f.el.dataset.id, f.dx, f.dy])).toEqual([["column", 114, 0]]);
+  });
+
   it("stops at the count it was given", () => {
     const html = Array.from({ length: 10 }, (_, i) => `<i data-id="r${i}"></i>`).join("");
     const before = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`r${i}`, { left: 10, top: i * 10, width: 5, height: 5 }]));

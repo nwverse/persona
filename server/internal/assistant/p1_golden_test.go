@@ -6,6 +6,9 @@ import (
 	"testing"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -37,7 +40,7 @@ func TestLeaderStuckTellsTheMainConversation(t *testing.T) {
 	e.title("conv_lead_a", "1110 | 探索 | x")
 	e.leaders("conv_lead_a")
 	e.syncLeaders()
-	if err := e.s.setDirectionName(context.Background(), "conv_lead_a", "基建", directionByUser); err != nil {
+	if err := e.s.setDirectionName(context.Background(), "conv_lead_a", "基建", directionowner.ByUser); err != nil {
 		t.Fatal(err)
 	}
 	id := e.leaderTask("平板布局", "conv_lead_a")
@@ -61,7 +64,7 @@ func waitForLeaderStuck(t *testing.T, s *Service, id, label string) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		for _, g := range b.pending {
-			if g.Kind == sigLeaderStuck && g.Todo == id {
+			if g.Kind == supervisequeue.SigLeaderStuck && g.Todo == id {
 				return g.To == "conv_main" && strings.Contains(g.Detail, label)
 			}
 		}
@@ -78,7 +81,7 @@ func TestContextNamesTheDirections(t *testing.T) {
 	e.leaders("conv_lead_a", "conv_lead_b")
 	setSettings(t, e.s, func(v *Settings) { v.Main = "conv_main" })
 	e.syncLeaders()
-	if err := e.s.setDirectionName(context.Background(), "conv_lead_a", "基建", directionByUser); err != nil {
+	if err := e.s.setDirectionName(context.Background(), "conv_lead_a", "基建", directionowner.ByUser); err != nil {
 		t.Fatal(err)
 	}
 	main := e.s.Context(context.Background(), ContextParams{SessionID: "conv_main"}).Text
@@ -109,16 +112,10 @@ func TestBriefLeaders(t *testing.T) {
 	b := e.leaderTask("B", "conv_lead_a")
 	c := e.leaderTask("C", "conv_lead_a")
 	_ = e.leaderTask("Main's own", "conv_main")
-	e.review(b, reviewNeedsUser, "?")
+	e.review(b, todobook.ReviewNeedsUser, "?")
 	now := time.Now()
-	lb := &e.s.lreports
-	lb.mu.Lock()
-	if !e.s.leaderReportsLocked(ctx) {
-		t.Fatal("reports book")
-	}
-	lb.told.Stuck[b], lb.told.Stuck[c] = now.Add(-time.Hour), now.Add(-time.Hour)
-	lb.mu.Unlock()
-	if _, err := e.s.leaderProgressReport(ctx, "conv_lead_a", leaderProgress{Reached: "侧栏分组上线", At: now}); err != nil {
+	tellStuck(t, e.s, now.Add(-time.Hour), b, c)
+	if _, err := e.s.leaderProgressReport(ctx, "conv_lead_a", assistantwire.LeaderProgressSnapshot{Reached: "侧栏分组上线", At: now}); err != nil {
 		t.Fatal(err)
 	}
 	got := e.s.briefLeaders(ctx, now)

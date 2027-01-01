@@ -21,7 +21,7 @@ import {
   defaultModel, effortOfModel, effortVariantBase, LAUNCHER_DEFAULT_MODEL_ID, launcherModels, listedModel, machineLaunchers, modelName, withoutCustom, withoutEffortQualifier,
 } from "./launcher-model-reads";
 import type { AgentModel, LauncherDefault, LauncherModels, UnavailableLauncher } from "./launcher-models";
-import { canSwitchModel, isCurrentModel, namesWholeModel, rowModelIds, sessionLauncher, stoppedClaudeModes } from "./model-switch";
+import { canSwitchModel, isCurrentModel, namesWholeModel, rowModelIds, sameLauncherModel, sessionLauncher, stoppedClaudeModes } from "./model-switch";
 import { hasEffortOnly, hasModes } from "./session-actions";
 import { speedId } from "./session-speed";
 import type { Launcher, Session } from "./types";
@@ -34,12 +34,14 @@ export interface ModelList {
   loading?: boolean;
   /** The first read or a requested refresh failed. */
   error?: string;
+  /** Stable machine-readable code from the failed catalog request (e.g. `claude_missing`). */
+  errorCode?: string;
 }
 
 // ── what was read, kept for the page's life ──────────────────────────────────
 
 const lists = new Map<string, ModelList>();
-const machines = new Map<string, { launchers?: Launcher[]; loading?: boolean }>();
+const machines = new Map<string, { launchers?: Launcher[]; unavailable?: UnavailableLauncher[]; loading?: boolean }>();
 const reads = new Map<string, { promise: Promise<void>; hidden: Set<string> }>();
 const machineReads = new Map<string, Promise<void>>();
 // Typed IDs belong to the launcher across hosts and purposes. Each read keeps the deletions it overlapped even after they finish.
@@ -123,6 +125,8 @@ export const modelList = (mid: string, launcher: string, purpose?: "assistant", 
 
 /** The launchers of `mid` as last read; undefined before the first answer. */
 export const machineLauncherList = (mid: string): Launcher[] | undefined => machines.get(machineKey(mid))?.launchers;
+/** The ones left out of that list, such as one whose quota is used up: a session may still run on it. */
+export const machineUnavailableLaunchers = (mid: string) => machines.get(machineKey(mid))?.unavailable;
 
 /** What a Persona chat's pill and panel read of its computer (`?purpose=assistant`, #5033): the launchers that can run
  *  assistant chats, the main chat's default (Model configuration › Main chat), and what can't run them, with why. */
@@ -153,16 +157,16 @@ const superviseReads = new Map<string, Promise<void>>();
 export const superviseDefault = (mid: string): LauncherDefault | null | undefined => superviseDefaults.get(machineKey(mid, catalogScope("assistant")));
 
 /** Reads it: once, or `again` (a push changed the conversation, an opening of the panel). */
-export function readSuperviseDefault(mid: string, o: { again?: boolean } = {}): Promise<void> {
+export function readSuperviseDefault(mid: string, o: { again?: boolean; priority?: "high" | "low" | "auto" } = {}): Promise<void> {
   return readPurposeDefault(mid, SUPERVISE_PURPOSE, superviseDefaults, superviseReads, o);
 }
 
 /** Main-only settings are separate from the new-conversation catalog's default. */
 export const mainDefault = (mid: string): LauncherDefault | null | undefined => mainDefaults.get(machineKey(mid, catalogScope("assistant"))) ?? undefined;
-export function readMainDefault(mid: string, o: { again?: boolean } = {}): Promise<void> {
+export function readMainDefault(mid: string, o: { again?: boolean; priority?: "high" | "low" | "auto" } = {}): Promise<void> {
   const key = machineKey(mid, catalogScope("assistant"));
   const fallback = () => readPurposeDefault(mid, "assistant.main", mainDefaults, mainReads, o);
-  const reading = assistantReads.get(key) ?? (mergedMain.has(key) && o.again ? readAssistantLaunchers(mid, { again: true }) : undefined);
+  const reading = assistantReads.get(key) ?? (mergedMain.has(key) && o.again ? readAssistantLaunchers(mid, { again: true, priority: o.priority }) : undefined);
   if (!reading) return mergedMain.has(key) ? Promise.resolve() : fallback();
   return reading.catch(() => undefined).then(() => {
     if (mergedMain.has(key) || key !== machineKey(mid, catalogScope("assistant"))) return;
@@ -170,13 +174,13 @@ export function readMainDefault(mid: string, o: { again?: boolean } = {}): Promi
   });
 }
 
-function readPurposeDefault(mid: string, purpose: string, defaults: Map<string, LauncherDefault | null>, pending: Map<string, Promise<void>>, o: { again?: boolean }): Promise<void> {
+function readPurposeDefault(mid: string, purpose: string, defaults: Map<string, LauncherDefault | null>, pending: Map<string, Promise<void>>, o: { again?: boolean; priority?: "high" | "low" | "auto" }): Promise<void> {
   const scope = catalogScope("assistant");
   const key = machineKey(mid, scope);
   const reading = pending.get(key);
   if (reading) return reading;
   if (defaults.has(key) && !o.again) return Promise.resolve();
-  const read = machineLaunchers(mid, { purpose, manager: scope.manager }).then(
+  const read = machineLaunchers(mid, { purpose, manager: scope.manager, priority: o.priority }).then(
     (r) => void defaults.set(key, r.default ?? null),
     () => undefined, // An older hub has no main purpose: retain the shared default.
   ).finally(() => {
@@ -188,7 +192,7 @@ function readPurposeDefault(mid: string, purpose: string, defaults: Map<string, 
 }
 
 /** Reads them: once (a pill that needs the default), or `again` behind the ones shown (an opening of the panel). */
-export function readAssistantLaunchers(mid: string, o: { again?: boolean; defaultManagerOnly?: boolean } = {}): Promise<void> {
+export function readAssistantLaunchers(mid: string, o: { again?: boolean; defaultManagerOnly?: boolean; priority?: "high" | "low" | "auto" } = {}): Promise<void> {
   const scope = catalogScope("assistant", Boolean(o.defaultManagerOnly));
   const key = machineKey(mid, scope);
   const reading = assistantReads.get(key);
@@ -197,7 +201,7 @@ export function readAssistantLaunchers(mid: string, o: { again?: boolean; defaul
   if (had?.info && !o.again) return Promise.resolve();
   assistantMachines.set(key, { info: had?.info, loading: true });
   changed();
-  const read = machineLaunchers(mid, { purpose: "assistant", manager: scope.manager }).then(
+  const read = machineLaunchers(mid, { purpose: "assistant", manager: scope.manager, priority: o.priority }).then(
     (r) => {
       if ("main_default" in r) {
         mainDefaults.set(key, r.main_default ?? null);
@@ -312,9 +316,11 @@ export function readModels(mid: string, launcher: string, o: { again?: boolean; 
       // Keep the catalog on a failed refresh. A new omp start still needs the node to confirm its capability.
       const list = lists.get(key)?.list;
       const error = list === undefined || o.refresh ? errorText(e) : undefined;
+      const errorCode = error && e instanceof ApiError ? e.code : undefined;
       lists.set(key, {
         ...(list !== undefined && { list: list?.supports_start_model ? { ...list, supports_start_model: false } : list }),
         ...(error && { error }),
+        ...(errorCode && { errorCode }),
       });
     } finally {
       done();
@@ -333,11 +339,11 @@ function readLaunchers(mid: string): Promise<void> {
   const reading = machineReads.get(key);
   if (reading) return reading;
   const had = machines.get(key);
-  machines.set(key, { launchers: had?.launchers, loading: true });
+  machines.set(key, { ...had, loading: true });
   changed();
   const read = machineLaunchers(mid, { purpose: "agent.new", manager: scope.manager }).then(
-    (r) => void machines.set(key, { launchers: r.launchers ?? [] }),
-    () => void machines.set(key, { launchers: had?.launchers }),
+    (r) => void machines.set(key, { launchers: r.launchers ?? [], unavailable: r.unavailable }),
+    () => void machines.set(key, had ?? {}),
   ).finally(() => {
     machineReads.delete(key);
     changed();
@@ -398,6 +404,20 @@ export function currentModelRow(models: AgentModel[], model: string | undefined)
   const exact = models.filter((m) => rowModelIds(m).some((v) => v?.toLowerCase() === c));
   const hits = exact.length ? exact : models.filter((m) => isCurrentModel(m, model));
   return hits.find((m) => !m.default) ?? hits[0];
+}
+
+/** Whether `model` is one of `row`'s effort variants, read with the fold that picks the row (currentModelRow): a routed
+ *  echo or the other 1M spelling of an effort ID still names that effort. */
+const namesRowEffort = (row: Pick<AgentModel, "effort_models" | "effort_options">, model: string | undefined): boolean =>
+  [...(row.effort_options ?? []).map((o) => o.model), ...Object.values(row.effort_models ?? {})].some((id) => sameLauncherModel(model, id));
+
+/** The IDs of the row the catalog lists for the request, not its label or any effort variants folded into the picker:
+ *  the row's own ID alone when it declares no other. None for an ID the catalog does not list (typed or unknown). */
+export function replyAliases(models: AgentModel[] | undefined, asked: string | undefined): string[] | undefined {
+  if (!asked || !models) return undefined;
+  const row = currentModelRow(models, asked);
+  if (!row || row.default || row.custom || namesRowEffort(row, asked)) return undefined;
+  return rowModelIds(row).filter((id): id is string => Boolean(id) && !namesRowEffort(row, id));
 }
 
 /** A model ID by its name for people where no list names it (#26534, lib/model-display.ts): "Opus 5.5", "GPT-6.2 Sol",

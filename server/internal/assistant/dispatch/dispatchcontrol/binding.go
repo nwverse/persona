@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/dispatchcatalog"
 	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -26,7 +27,7 @@ func StartSnapshot(ctx context.Context, store any, c Config, todo, plan, kind st
 	}
 	attempt := runID(*run)
 	p, err := profile(ctx)
-	return Initial(Snapshot{Todo: todo, Revision: Digest(plan, attempt, material.Revision(), kind), Requirements: material.Revision(), Attempt: attempt, Policy: "v1", Phase: "initial", Kind: kind, Signal: "none", Locked: locked || kind == "unknown" || kind == "research"}, c, p, err), nil
+	return Initial(Snapshot{Todo: todo, Revision: Digest(plan, attempt, material.Revision(), kind), Requirements: material.Revision(), Attempt: attempt, Policy: "v1", Phase: "initial", Kind: assistantwire.DispatchTaskKind(kind), Signal: "none", Locked: locked || kind == "unknown" || kind == "research"}, c, p, err), nil
 }
 
 func runID(run db.TodoRun) string { return fmt.Sprintf("%d.%d", run.ReopenEpoch, run.RunEpoch) }
@@ -39,10 +40,8 @@ func RequestTarget(ctx context.Context, store any, params map[string]any) *Recei
 	}
 	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	var cfg struct {
-		Enabled bool `json:"usage_task_outcomes"`
-	}
-	if found, err := st.Setting(ctx, settings.ProfileKey, &cfg); err != nil || !found || !cfg.Enabled || ctx.Err() != nil {
+	var cfg dispatchcatalog.Settings
+	if found, err := st.Setting(ctx, settings.ProfileKey, &cfg); err != nil || !found || !cfg.On() || ctx.Err() != nil {
 		return nil
 	}
 	model, _ := params["model"].(string)

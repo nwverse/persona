@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import Persona
 import PersonaWire
+import PersonaExtensionWire
 
 /// UI version 3 (docs/extensions/extensions.md「UI version 3」, #1850): the schema's types read the new components, push opens a page
 /// without asking the extension, answers push and pop, the search, filter and `more` send what they should, and
@@ -20,7 +21,7 @@ struct ExtensionUIv3Tests {
     }
 
     private func bodies(_ hub: FakeHub) throws -> [JSONValue] {
-        try hub.sent("POST", "/api/v1/plugins/notes/-/ui/list").map { try JSON.decoder.decode(JSONValue.self, from: $0.body ?? Data()) }
+        try hub.sent("POST", "/api/v1/extensions/notes/-/ui/list").map { try JSON.decoder.decode(JSONValue.self, from: $0.body ?? Data()) }
     }
 
     @Test func theNewComponentsAreRead() throws {
@@ -38,7 +39,7 @@ struct ExtensionUIv3Tests {
 
     @Test func aPushOpensItsPageWithoutAskingTheExtension() async throws {
         let hub = FakeHub()
-        hub.on("POST", "/api/v1/plugins/notes/-/ui/list", json: #"{"view":\#(try Self.example("View.components-v3.json"))}"#)
+        hub.on("POST", "/api/v1/extensions/notes/-/ui/list", json: #"{"view":\#(try Self.example("View.components-v3.json"))}"#)
         let m = page(hub)
         await m.load()
         let open = try #require(m.view?.sections[0].items[0].action)
@@ -68,7 +69,7 @@ struct ExtensionUIv3Tests {
 
     @Test func aPushedPageStartsWithItsState() async throws {
         let hub = FakeHub()
-        hub.on("POST", "/api/v1/plugins/notes/-/ui/list", json: #"{"view":{"sections":[],"state":"drawn"}}"#)
+        hub.on("POST", "/api/v1/extensions/notes/-/ui/list", json: #"{"view":{"sections":[],"state":"drawn"}}"#)
         let m = page(hub, state: #"{"note":"n1"}"#, depth: 2)
         await m.load()
         #expect(try bodies(hub).first?["state"] == .string(#"{"note":"n1"}"#))
@@ -78,7 +79,7 @@ struct ExtensionUIv3Tests {
 
     @Test func anAnswerPushesAndPops() async throws {
         let hub = FakeHub()
-        hub.on("POST", "/api/v1/plugins/notes/-/ui/list") { req in
+        hub.on("POST", "/api/v1/extensions/notes/-/ui/list") { req in
             let b = try JSON.decoder.decode(JSONValue.self, from: req.body ?? Data())
             if b["action"] == .string("save") { return Data(try Self.example("ActionResult.push-pop.json").utf8) }
             return Data(#"{"view":{"sections":[]}}"#.utf8)
@@ -92,7 +93,7 @@ struct ExtensionUIv3Tests {
     @Test func searchFilterAndMoreSendWhatTheyShould() async throws {
         let hub = FakeHub()
         let view = try Self.example("View.components-v3.json")
-        hub.on("POST", "/api/v1/plugins/notes/-/ui/list", json: #"{"view":\#(view)}"#)
+        hub.on("POST", "/api/v1/extensions/notes/-/ui/list", json: #"{"view":\#(view)}"#)
         let m = page(hub)
         await m.load()
         #expect(m.values["folder"] == "all" && m.query == "")
@@ -115,7 +116,7 @@ struct ExtensionUIv3Tests {
 
     @Test func anOlderSearchsAnswerIsNotShown() async throws {
         let hub = FakeHub()
-        hub.on("POST", "/api/v1/plugins/notes/-/ui/list", json: #"{"view":{"search":{"action":{"id":"s"}},"sections":[]}}"#)
+        hub.on("POST", "/api/v1/extensions/notes/-/ui/list", json: #"{"view":{"search":{"action":{"id":"s"}},"sections":[]}}"#)
         var client = hub.client
         let m = ExtensionViewModel(plugin: "notes", ui: "list", deps: .init(api: { client }))
         await m.load()
@@ -139,7 +140,7 @@ struct ExtensionUIv3Tests {
 
     @Test func refreshConsumesInvalidationOnlyAfterTheResponse() async throws {
         let hub = FakeHub()
-        hub.on("POST", "/api/v1/plugins/notes/-/ui/list", json: #"{"view":{"title":"before","sections":[]}}"#)
+        hub.on("POST", "/api/v1/extensions/notes/-/ui/list", json: #"{"view":{"title":"before","sections":[]}}"#)
         var client = hub.client
         let m = ExtensionViewModel(plugin: "notes", ui: "list", deps: .init(api: { client }))
         await m.load()
@@ -178,7 +179,7 @@ struct ExtensionUIv3Tests {
     @Test func anAnswerIsDrawnWithItsControlDone() async throws {
         let hub = FakeHub()
         let seen = DrawnWhile()
-        hub.on("POST", "/api/v1/plugins/notes/-/ui/list") { req in
+        hub.on("POST", "/api/v1/extensions/notes/-/ui/list") { req in
             let b = try JSON.decoder.decode(JSONValue.self, from: req.body ?? Data())
             switch b["action"] {
             case .string("install"):
@@ -254,7 +255,7 @@ struct ExtensionUIv3Tests {
 
     @Test func theControllerProtocolKeepsItsActionEntryPoint() async {
         let hub = FakeHub()
-        hub.on("POST", "/api/v1/plugins/notes/-/ui/list", json: #"{"view":{"title":"Ready","sections":[]}}"#)
+        hub.on("POST", "/api/v1/extensions/notes/-/ui/list", json: #"{"view":{"title":"Ready","sections":[]}}"#)
         let model = ExtensionViewModel(plugin: "notes", ui: "list", deps: .init(api: { hub.client }))
         let controller: any ExtensionViewControlling = model
         let outcome = await controller.perform(.init(id: "open"), with: [:])
@@ -265,7 +266,7 @@ struct ExtensionUIv3Tests {
 
     @Test func aLateRefreshCannotReplaceTheSelectedSpace() async throws {
         let hub = FakeHub()
-        let path = "/api/v1/plugins/notes/-/ui/list"
+        let path = "/api/v1/extensions/notes/-/ui/list"
         hub.on("POST", path, json: #"{"view":{"tabs":\#(Self.spaceTabs),"sections":[]}}"#)
         var client = hub.client
         let m = ExtensionViewModel(plugin: "notes", ui: "list", deps: .init(api: { client }))
@@ -289,7 +290,7 @@ struct ExtensionUIv3Tests {
 
     @Test func aNewTabSupersedesAnOlderActionWithoutLosingItsHighlight() async throws {
         let hub = FakeHub()
-        let path = "/api/v1/plugins/notes/-/ui/list"
+        let path = "/api/v1/extensions/notes/-/ui/list"
         hub.on("POST", path, json: #"{"view":{"tabs":\#(Self.spaceTabs),"sections":[]}}"#)
         var client = hub.client
         let m = ExtensionViewModel(plugin: "notes", ui: "list", deps: .init(api: { client }))
@@ -311,7 +312,7 @@ struct ExtensionUIv3Tests {
 
     @Test func aFailedOrIneffectiveTabCanBeRetried() async throws {
         let hub = FakeHub()
-        let path = "/api/v1/plugins/notes/-/ui/list"
+        let path = "/api/v1/extensions/notes/-/ui/list"
         let unchanged = #"{"view":{"tabs":\#(Self.spaceTabs),"sections":[]}}"#
         hub.on("POST", path, json: unchanged)
         let m = ExtensionViewModel(plugin: "notes", ui: "list", deps: .init(api: { hub.client }))
@@ -328,7 +329,7 @@ struct ExtensionUIv3Tests {
 
     @Test func repeatedTabValuesStillHaveIndependentSelectionGenerations() async {
         let hub = FakeHub()
-        let path = "/api/v1/plugins/notes/-/ui/list"
+        let path = "/api/v1/extensions/notes/-/ui/list"
         hub.on("POST", path, json: #"{"view":{"tabs":\#(Self.spaceTabs),"sections":[]}}"#)
         let model = ExtensionViewModel(plugin: "notes", ui: "list", deps: .init(api: { hub.client }))
         await model.load()
@@ -355,7 +356,7 @@ struct ExtensionUIv3Tests {
 
     @Test func aCapturedTabInvalidatesARefreshBeforeItsTaskStarts() async {
         let hub = FakeHub()
-        let path = "/api/v1/plugins/notes/-/ui/list"
+        let path = "/api/v1/extensions/notes/-/ui/list"
         hub.on("POST", path, json: #"{"view":{"title":"A","tabs":\#(Self.spaceTabs),"sections":[]}}"#)
         let model = ExtensionViewModel(plugin: "notes", ui: "list", deps: .init(api: { hub.client }))
         await model.load()
@@ -375,7 +376,7 @@ struct ExtensionUIv3Tests {
 
     @Test func aFallbackReadCannotUndoNewerTabNavigation() async {
         let hub = FakeHub()
-        let path = "/api/v1/plugins/notes/-/ui/list"
+        let path = "/api/v1/extensions/notes/-/ui/list"
         hub.on("POST", path, json: #"{"view":{"title":"A","tabs":\#(Self.spaceTabs),"sections":[]}}"#)
         let model = ExtensionViewModel(plugin: "notes", ui: "list", deps: .init(api: { hub.client }))
         await model.load()

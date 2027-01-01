@@ -1,12 +1,24 @@
 {
   "configuration": {
+    "bot_mention_wake": {
+      "title": "Wake the paired bot when mentioned",
+      "description": "When enabled, mention your paired Feishu bot in a group to ask it a question. If needed, Persona invites the bot using your account and follows the group's approval rules. Off by default."
+    },
+    "mention_hook_targets": {
+      "title": "Bot mention hooks",
+      "description": "Enter one JSON object per line with app_id or chatter_id and url. Requires a hook signing secret. Use a local HTTP address or the HTTPS host and port of the shared command hook URL. Uses the command hook context and quote settings."
+    },
     "agent_command_threads": {
       "title": "Custom command conversations",
       "description": "One entry per command such as /work, or a single-line JSON rule, for example {\"command\":\"/work\",\"mode\":\"per_chat_ttl\",\"ttl_hours\":72,\"group\":\"work\",\"reset_flag\":\"--new\",\"ack_text\":\"Got it\",\"reply_in_thread\":true}. The optional reply_in_thread must be a native boolean: true opens a thread under the request for this command's acknowledgement and final answer, false quotes the current request in the main chat stream, and omitting it follows the global agent_reply_in_thread setting. A request already inside a topic always stays in that topic regardless of this value. Plain commands and global rules share history across chats; per_chat_ttl isolates by chat for a fixed lifetime; per_message starts a fresh conversation per message. Commands are case-insensitive, enabled command hooks take precedence, and reserved commands cannot be configured. Leave the list empty to disable custom commands."
     },
     "agent_reply_suffix": {
       "title": "/agent reply suffix",
-      "description": "The AI disclosure added to replies to your own commands (default /agent) and self-mentions. Pushes and guest replies without a separate suffix also use it. Fewer than 4 characters after trimming restores the default. Messages ending with this line cannot trigger the assistant or command hooks."
+      "description": "The AI disclosure added to replies to your own commands (default /agent), self-mentions, and active reaction trigger rules (unless routes.json agent_defaults.suffix overrides it). Pushes and guest replies without a separate suffix also use it. Fewer than 4 characters after trimming restores the default. Messages ending with this line cannot trigger the assistant or command hooks."
+    },
+    "guest_dm_progress": {
+      "title": "Progress on visitor commands",
+      "description": "Show a working reaction after the assistant accepts a direct message command and a done reaction after the final reply is sent. Waiting for your approval does not count as done. Off by default."
     },
     "guest_dm_plain": {
       "title": "Check ordinary direct messages",
@@ -141,6 +153,18 @@
       "title": "Visitor notice while a reply is held",
       "description": "Up to 500 characters, optional. Sent once to the visitor whenever a draft is routed to owner confirmation: in Auto mode only when rules or the model hold it, while All-confirm sends it for every request (the built-in wording is neutral there). Empty uses the built-in notice in the visitor's language. At most one notice per request; owner approval or dropping the draft is unaffected."
     },
+    "guest_reply_delay_seconds": {
+      "title": "Wait before a first visitor reply (seconds)",
+      "description": "0 to 7200. The default 0 answers visitors right away. Set 900 to leave yourself 15 minutes first: if you write, react, edit or recall an AI reply, or read the message in that time, nothing is sent and the message is left to you. Messages the visitor sends while waiting become one request. Once the AI has actually replied, follow-ups in the same direct chat, group or topic no longer wait, until the conversation has been idle for longer than the visitor conversation idle time. Reading inside a topic is recognized only when Feishu reports how far you have read that topic; the other signs always count."
+    },
+    "guest_owner_takeover_cooldown_seconds": {
+      "title": "Pause after you step in (seconds)",
+      "description": "0 to 86400, 1800 (30 minutes) by default. Applies only when the wait before a first visitor reply is above 0. After you show up in a direct chat, group or topic, visitors there get no AI replies for this long, and each further message of yours extends it. New requests after that wait from the start."
+    },
+    "guest_followup_debounce_seconds": {
+      "title": "Collect visitor follow-ups (seconds)",
+      "description": "0 to 300, 0 by default. Applies only when the wait before a first visitor reply is above 0. In a conversation the AI is already answering, wait this long after a follow-up so that several messages in a row become one request, for example 20."
+    },
     "inbox_exclude_chats": {
       "title": "Excluded chats (skip Inbox and KB)",
       "description": "Up to 100 chat IDs from larkx_chats. Listed direct chats or groups are excluded from the Inbox, live snapshot, knowledge-base archive, history import and automatic reactions."
@@ -196,6 +220,76 @@
           "description": "Off by default (forbidden when sender_id is *): blocks bot/agent senders (sender_type bot/agent or group members marked as bot) and 1:1 bot chats to prevent automated loops. Turn on for an exact sender rule to allow that specific bot sender to trigger the full assistant when scope, chat_id, prefixes, and mention rules match; reply-suffix, recall, and system-message anti-loop guards remain enforced."
         }
       }
+    },
+    "reaction_triggers": {
+      "title": "Reaction trigger rules",
+      "description": "Empty by default, which turns this off. Each rule names one Feishu reaction. When reply_target is explicitly set to \"Reply in original chat (same as /agent)\", putting that reaction on any message hands it and surrounding context to the assistant on the same larkx channel, chat filters, and reply pipeline as /agent (with OnIt/DONE progress reactions, AI disclosure suffix, real @ mentions, and topic routing; top-level group reply overrides do not apply). Legacy 0.28–0.30 rules with blank, private, or self_chat reply_target stay schema-valid on upgrade and are automatically paused so they never silently post to the original chat. Only fresh reactions the signed-in account puts on after sign-in count, once per message and reaction. Excluded chats never trigger, and Persona's own reactions never loop. The first matching active rule wins, up to 20.",
+      "properties": {
+        "emoji": {
+          "title": "Reaction key",
+          "description": "Feishu's reaction key, in any letter case, such as VRHeadset, Pin or LGTM. To find a key, put the reaction on a message and ask the assistant which reaction of yours is on it. Pick one you do not use otherwise."
+        },
+        "prompt": {
+          "title": "What the assistant should do",
+          "description": "What putting on this reaction says to the assistant, such as \"Turn this message into a to-do and follow up\". When empty, uses the default behavior (like an empty /agent, inferring what to do from the target message and context)."
+        },
+        "scope": {
+          "title": "Where it applies",
+          "description": "All chats when empty. Nothing is triggered when the kind of chat cannot be confirmed.",
+          "choices": {
+            "all": "All chats",
+            "dm": "Direct chats only",
+            "group": "Groups only"
+          }
+        },
+        "reply_target": {
+          "title": "Where the answer goes",
+          "description": "Explicitly select \"Reply in original chat (same as /agent)\" to activate this rule on the main larkx channel. Blank, private, and self_chat legacy rules from 0.28–0.30 are paused after upgrade and never post silently to the original chat.",
+          "choices": {
+            "source_chat": "Reply in original chat (same as /agent)",
+            "private": "Legacy: Persona only (disabled)",
+            "self_chat": "Legacy: own self-chat (disabled)"
+          }
+        },
+        "context_messages": {
+          "title": "Messages around it",
+          "description": "How many messages to include before and after the message, at most, each way. 0–20, 6 when empty."
+        }
+      }
+    },
+    "keep_recalled_messages": {
+      "title": "Show retained content of recalled messages",
+      "description": "Off by default. When on, the Messages API returns the text and attachments a recalled message kept, together with the recalled mark, so the client displays them as recalled. When off, only the recalled state is returned and retained content is hidden; conversation previews show a recalled notice. Recalled messages are still skipped by triggers, forwarding and editing filters."
+    },
+    "perspective_enabled": {
+      "title": "Enable Owner Perspective guidance",
+      "description": "Off by default (zero behavior change on upgrade). When on, injects an opt-in Owner Perspective advisory section into /agent, reaction-trigger, and trusted-sender turns structured as Decision before Style across four layers (Persona, Perspective heuristics, Relationship scope, and Style). Does not apply to isolated guest_dm_* turns. Immutable security, chat permission scope, anti-prompt-injection, outbound confirmation gates, and AI disclosure suffixes always override Perspective guidance."
+    },
+    "perspective_mode": {
+      "title": "Owner Perspective mode",
+      "description": "Applies only when Owner Perspective guidance is enabled, on /agent, reaction-trigger, and trusted-sender turns. Default draft_confirm preserves all outbound and phone confirmation gates and holds uncertain, sensitive, or commitment-bearing replies for owner confirmation. Direct applies Perspective heuristics directly to reply framing while still obeying every security, scope, and confirmation gate.",
+      "choices": {
+        "draft_confirm": "Draft & confirm (recommended)",
+        "direct": "Direct (still obeys all safety gates)"
+      }
+    },
+    "perspective_profile_file": {
+      "title": "Owner Perspective profile file",
+      "description": "Optional relative path (up to 200 characters) to a Markdown profile inside the extension data directory (for example perspective.md or profiles/owner.md). Absolute paths, parent traversal (..), symlinks, and credential, backup, or database files are rejected; content is bounded to 8000 characters. Missing or unreadable files are skipped safely without blocking replies."
+    },
+    "perspective_inline_notes": {
+      "title": "Owner Perspective inline notes",
+      "description": "Optional inline notes (up to 4000 characters) for quick four-layer Perspective heuristics (Persona, Perspective decision rules, Relationship boundaries, Style) without managing a separate file. Active only when Owner Perspective guidance is enabled on /agent, reaction-trigger, and trusted-sender turns, and always subordinate to security, scope, and confirmation rules."
+    },
+    "perspective_use_memory_hints": {
+      "title": "Coordinate with memory and outbound style hints",
+      "description": "Enabled by default when Owner Perspective guidance is on (inactive while Perspective is off). Instructs the assistant to consult available authorized memory and relationship hints (such as enkeep-memory when installed and same-chat history) strictly within authorized scope and defer final phrasing calibration to outbound-style when present, with no cross-extension code dependency."
+    }
+  },
+  "channel": {
+    "larkx": {
+      "name": "Feishu /agent",
+      "description": "Send a message with your trigger prefix (default /agent), mention yourself, or add a reaction whose rule explicitly sets reply_target to source_chat in any Feishu chat to invoke the assistant; answers reply under that message as you with the AI disclosure suffix (unless routes.json agent_defaults.suffix or outbound_sender overrides it). Opens one conversation per request/topic by default. Pushes and main-chat sync go only to your own Feishu self-chat."
     }
   }
 }

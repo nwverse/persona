@@ -2,6 +2,7 @@
 import Foundation
 import Observation
 import OSLog
+import PersonaWire
 
 /// Realtime voice in the meeting (#3862 phase 4, docs/assistant/meeting-minutes.md「Phase 4: realtime voice in the
 /// meeting」; the phone's side docs/apple/recording.md「Realtime voice (phase 4)」): the meeting call and Talk.
@@ -135,7 +136,7 @@ import OSLog
     /// The made-up room meetings (`-showMeetingSample room-…`): the first-use note shows again, for the screenshots.
     func forgetPrivacyNote() {
         privacySeen = false
-        UserDefaults.standard.removeObject(forKey: MeetingTalkPrivacy.seenKey)
+        UserDefaults.standard.removePref(.meetingTalkPrivacySeen)
     }
     #endif
 
@@ -641,11 +642,10 @@ nonisolated enum MeetingTalkPrivacy {
         return now.timeIntervalSince(since) >= shownFor
     }
 
-    static var isSeen: Bool { UserDefaults.standard.bool(forKey: seenKey) }
+    static var isSeen: Bool { UserDefaults.standard.pref(.meetingTalkPrivacySeen) }
 
     static func seen() {
-        guard !isSeen else { return }
-        UserDefaults.standard.set(true, forKey: seenKey)
+        UserDefaults.standard.setPref(true, for: .meetingTalkPrivacySeen)
     }
 }
 #endif

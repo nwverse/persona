@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -23,16 +25,16 @@ func TestTodoBlockerPRWatchDoesNotWaitForForge(t *testing.T) {
 		mustAddTodoBlocker(t, ctx, s, item.ID, todoBlockerKindPRMerged, pr, "")
 	}
 	slowStarted, releaseSlow, watchReturned := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	s.setTodoBlockerPRFetcher(func(ctx context.Context, ref string) (todoBlockerPRFact, bool) {
+	s.setTodoBlockerPRFetcher(func(ctx context.Context, ref string) (todobook.BlockerPRFact, bool) {
 		if ref == slowPR {
 			close(slowStarted)
 			select {
 			case <-releaseSlow:
 			case <-ctx.Done():
-				return todoBlockerPRFact{}, false
+				return todobook.BlockerPRFact{}, false
 			}
 		}
-		return todoBlockerPRFact{URL: ref, State: "merged", CheckedAt: time.Now()}, true
+		return todobook.NewBlockerPRFact(ref, "merged", time.Now()), true
 	})
 	go func() {
 		s.superviseWatch(ctx, time.Now())
@@ -68,7 +70,7 @@ func TestTodoBlockerReconcilePostgresConcurrentObservationsWakeOnce(t *testing.T
 	var observers sync.WaitGroup
 	for range 8 {
 		observers.Go(func() {
-			sum, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: pr, State: "merged", CheckedAt: time.Now()})
+			sum, err := s.reconcileTodoBlockersForPR(ctx, stages.TodoPRStatus{URL: pr, State: "merged", CheckedAt: time.Now()})
 			if err != nil {
 				t.Error(err)
 			}
@@ -90,7 +92,7 @@ func TestTodoBlockerNewWaitIgnoresEarlierMergeObservationPostgres(t *testing.T) 
 	const pr = "https://github.com/example/app/pull/104"
 	observe := func(state string, at time.Time, resolved int) {
 		t.Helper()
-		sum, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{URL: pr, State: state, CheckedAt: at})
+		sum, err := s.reconcileTodoBlockersForPR(ctx, stages.TodoPRStatus{URL: pr, State: state, CheckedAt: at})
 		if err != nil || len(sum.ResolvedIDs) != resolved {
 			t.Fatalf("observing %s at %v resolved %v, want %d, err=%v", state, at, sum.ResolvedIDs, resolved, err)
 		}

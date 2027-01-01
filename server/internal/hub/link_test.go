@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/db"
+
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -281,7 +282,7 @@ func TestLinkReplacedAndRevoked(t *testing.T) {
 	})
 	eventually(t, 3*time.Second, "the new link in place", func() bool { return linkVersion(m) == "manual" })
 
-	h.revoked(id)
+	h.devtok.devices.RevokeCredential(id, h.revocationDeps())
 	if code := closedWith(t, c); code != link.CloseRevoked {
 		t.Fatalf("revoked link closed with %d", code)
 	}
@@ -309,10 +310,10 @@ func TestDeletedLinkComputerIsRefused(t *testing.T) {
 		t.Fatalf("delete: %d %s", w.Code, w.Body.String())
 	}
 	waitStatus(t, statuses, "refused", func(s link.Status) bool { return s.State == "refused" })
-	if _, ok := h.authenticate(context.Background(), token); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), token, h.credentialLookupDeps()); ok {
 		t.Fatal("the deleted computer's credential still works")
 	}
-	if _, ok := h.authenticate(context.Background(), unused.Token); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), unused.Token, h.credentialLookupDeps()); ok {
 		t.Fatal("an unused code for the deleted computer still works")
 	}
 }
@@ -471,7 +472,7 @@ func TestLinkPairing(t *testing.T) {
 	if err != nil || saved.Machine != "laptop" || saved.Token == "" || saved.FP != h.public.fp || len(saved.Endpoints) == 0 || c.Token != saved.Token {
 		t.Fatalf("saved %+v, %v", saved, err)
 	}
-	who, ok := h.authenticate(context.Background(), saved.Token)
+	who, ok := h.devtok.devices.Authenticate[principal](context.Background(), saved.Token, h.credentialLookupDeps())
 	if !ok || who.Role != roleLink || who.Machine != "laptop" {
 		t.Fatalf("redeemed credential %+v", who)
 	}
@@ -508,9 +509,8 @@ func TestLinkTellsWhatTheHubIsCalled(t *testing.T) {
 	h.cfg.Name = "家里"
 	h.sendLinkEndpoints() // as the admin page does when the name changes: the manager tells the links
 	eventually(t, 5*time.Second, "the manager has the new name", func() bool {
-		h.devices.mu.Lock()
-		defer h.devices.mu.Unlock()
-		return strings.Contains(string(h.devices.sent[devicesOwner]), "家里")
+
+		return strings.Contains(string(h.reg().SentBytes(devicesOwner)), "家里")
 	})
 	token, _ := linkToken(t, h, "laptop")
 	statuses, path, _ := runLink(t, linkConfig(h, srv, token), fakeResidentNode(t))
@@ -531,27 +531,25 @@ func TestLinkTellsWhatTheHubIsCalled(t *testing.T) {
 // "Waiting for you to confirm on your phone" until then. A confirmed one is never told it is pending, and the others' links are not.
 func TestLinkTellsItIsPending(t *testing.T) {
 	h, _, srv := newLinkHub(t)
-	h.setPendingLocal("laptop", time.Now(), true) // as markMachinePending does, without the database
+	pendingFixture(h, "laptop") // as markMachinePending does, without the database
 	eventually(t, 5*time.Second, "the manager has the pending computer", func() bool {
-		h.devices.mu.Lock()
-		defer h.devices.mu.Unlock()
-		return strings.Contains(string(h.devices.sent[devicesOwner]), `"pending":["laptop"]`)
+
+		return strings.Contains(string(h.reg().SentBytes(devicesOwner)), `"pending":["laptop"]`)
 	})
 	token, _ := linkToken(t, h, "laptop")
 	statuses, _, _ := runLink(t, linkConfig(h, srv, token), fakeResidentNode(t))
 	waitStatus(t, statuses, "pending", func(s link.Status) bool { return s.State == "connected" && s.Pending })
 
-	h.setPendingLocal("laptop", time.Time{}, false) // confirmed
+	pendingFixture(h) // confirmed
 	st := waitStatus(t, statuses, "confirmed", func(s link.Status) bool { return s.State == "connected" && !s.Pending })
 	if b, _ := json.Marshal(st); strings.Contains(string(b), "pending") {
 		t.Fatalf("a confirmed computer's status still says pending: %s", b)
 	}
 	// Another computer pending: this link is not told it is.
-	h.setPendingLocal("elsewhere", time.Now(), true)
+	pendingFixture(h, "elsewhere")
 	eventually(t, 5*time.Second, "the manager has the other pending computer", func() bool {
-		h.devices.mu.Lock()
-		defer h.devices.mu.Unlock()
-		return strings.Contains(string(h.devices.sent[devicesOwner]), `"pending":["elsewhere"]`)
+
+		return strings.Contains(string(h.reg().SentBytes(devicesOwner)), `"pending":["elsewhere"]`)
 	})
 	select {
 	case s := <-statuses:

@@ -91,11 +91,13 @@ func SupportsConfirmedMode(machineEngine string, launch assistantwire.ResolvedLa
 	host := cmp.Or(launch.Host, machineEngine)
 	isExternal := externalLauncher(launch, fit)
 	listed := fit.PermissionModes.Has(mode)
-	// A pi runtime advertises its own modes. Neither a shell wrapper nor a runtime host alone
-	// proves that the launcher passes them. Generic auto can degrade to Allow all.
-	if fit.Agent == "pi" {
+	// A pi or kiro runtime advertises its own modes. Neither a shell wrapper nor a runtime host alone
+	// proves that the launcher passes them. Generic auto can degrade to Allow all, and non-assistant
+	// Kiro sessions do not implement acceptEdits.
+	if advertisedRuntimeModesAgent(fit.Agent) {
 		return listed && !isExternal && models.RuntimeSource(fit.Source) &&
-			mode != "auto" && (!fit.AutoAccept || mode == proto.ModeBypass)
+			mode != "auto" && (fit.Agent != "kiro" || mode != "acceptEdits") &&
+			(!fit.AutoAccept || mode == proto.ModeBypass)
 	}
 	// A wrapper (#38042), or a runtime engine's provider, takes only what its own list proves.
 	if (isExternal || proto.RuntimeEngine(host)) && fit.PermissionModes != 0 && !listed {
@@ -117,9 +119,16 @@ func SupportsConfirmedMode(machineEngine string, launch assistantwire.ResolvedLa
 	return !fit.AutoAccept && (agy || orca || terminal && fit.Agent == "claude")
 }
 
-// A listed pi plan mode can enforce readonly without providing a writable ExitPlanMode phase.
+// advertisedRuntimeModesAgent reports whether an agent's runtime proves its supported
+// permission modes through its advertised permission_modes list rather than a terminal pane
+// or runtime-host assumption.
+func advertisedRuntimeModesAgent(agent string) bool {
+	return agent == "pi" || agent == "kiro"
+}
+
+// A listed pi or kiro plan mode can enforce readonly without providing a writable ExitPlanMode phase.
 func supportsPlanStart(engine string, r assistantwire.ResolvedLaunchWire, fit models.StartAgent) bool {
-	if fit.Agent == "pi" {
+	if advertisedRuntimeModesAgent(fit.Agent) {
 		return r.Capability == "readonly" && SupportsConfirmedMode(engine, r, fit, proto.ModePlan)
 	}
 	return fit.StartMode(proto.ModePlan) != ""
@@ -215,6 +224,15 @@ func BuildExecutionOffer(preview assistantwire.TaskPermissionPreview, sessionID 
 	case offer.Reason == "unsupported" && slices.Contains(offer.AllowedModes, proto.ModeDefault):
 		// A narrower alternative requires its own explicit selection.
 		offer.AllowedModes = []string{proto.ModeDefault}
+	case offer.Reason == "unsupported" && preview.Effective == "" && preview.Revision != "" &&
+		slices.Contains(proto.PermissionModes, preview.Requested) && len(offer.AllowedModes) > 0 && offer.AllowedModes[0] != proto.ModePlan &&
+		(offer.Source == "agent" || offer.Source == "role" || offer.Source == "space"):
+		// An inherited setting is not a grant. Show the least permissive verified
+		// alternative (in preview order) as a one-time choice. For terminal Codex
+		// this can only be Full access. The owner must press with that exact mode
+		// and a revision distinct from the old blocked card.
+		offer.Mode, offer.Source, offer.Reason = offer.AllowedModes[0], "once", ""
+		preview.Revision = Revision([]any{preview.Revision, offer.Mode, offer.Source})
 	case offer.Reason != "":
 		offer.AllowedModes = []string{}
 	}
@@ -270,32 +288,129 @@ func CheckExecutionMode(ctx context.Context, ownerCard, byDefault bool, check, o
 	return WithVerifiedOffer(ctx, current), nil
 }
 
+// RoleReadonly reports whether handle names a read-only collaboration role. A missing catalog, unknown role or
+// failed lookup fails closed (false).
+func RoleReadonly(ctx context.Context, modelSvc *models.Component, handle string) bool {
+	if modelSvc == nil || strings.TrimSpace(handle) == "" {
+		return false
+	}
+	_, tier, found, err := modelSvc.RolePolicy(ctx, handle)
+	return err == nil && found && tier.Readonly
+}
+
+// GrantRoleReadonly reports whether grant was recorded from a read-only collaboration role.
+func GrantRoleReadonly(ctx context.Context, modelSvc *models.Component, grant db.TodoDecisionRow) bool {
+	return RoleReadonly(ctx, modelSvc, grant.ExecutionRole)
+}
+
 // ValidateExecutionGrant ensures a continuation task still matches the exact assignment approved on the card.
-func ValidateExecutionGrant(grant db.TodoDecisionRow, launcher, host, tier, cwd, runDir string, sameMachine bool, hasMachine bool, permission, capability string, wsNonNone, wsExisting bool, wsExistingPath string) error {
+// A grant recorded from a read-only role may rebind to a writable role and an isolated workspace: that role cannot
+// run writable work and the old directory belongs to the read-only run. Every other target field stays pinned.
+func ValidateExecutionGrant(grant db.TodoDecisionRow, launcher, host, tier, cwd, runDir string, sameMachine bool, hasMachine bool, permission, capability string, wsNonNone, wsExisting bool, wsExistingPath string, readonlyGrant, isolatedWorkspace bool) error {
+	roleRebind := readonlyGrant && tier != grant.ExecutionRole
+	workspaceRebind := isolatedWorkspace && (readonlyGrant || cwd != grant.ExecutionWorkspace || runDir != grant.ExecutionWorkspace)
 	if grant.ExecutionWorkspace == "" || !proto.NodeAbs(grant.ExecutionWorkspace) ||
 		grant.ExecutionLauncher == "" || grant.ExecutionAgent == "" ||
 		launcher != "" && launcher != grant.ExecutionLauncher ||
 		host != "" && host != grant.ExecutionHost ||
-		tier != "" && tier != grant.ExecutionRole ||
-		cwd != grant.ExecutionWorkspace || runDir != grant.ExecutionWorkspace ||
+		!roleRebind && tier != "" && tier != grant.ExecutionRole ||
+		!workspaceRebind && (cwd != grant.ExecutionWorkspace || runDir != grant.ExecutionWorkspace) ||
 		hasMachine && !sameMachine ||
 		permission != "" && permission != grant.ExecutionMode ||
 		capability != "" && capability != dispatchcap.ModeRequiredCeiling(grant.ExecutionMode) {
 		return ErrExecutionPermissionChanged
 	}
-	if wsNonNone && (!wsExisting || wsExistingPath != grant.ExecutionWorkspace) {
+	if !workspaceRebind && wsNonNone && (!wsExisting || wsExistingPath != grant.ExecutionWorkspace) {
 		return ErrExecutionPermissionChanged
 	}
 	return nil
 }
 
+// CheckAdmittedWorkspace verifies that the admitted workspace path equals the authorized target: the execution
+// grant's workspace for a continuation bound to an execution decision, else the confirmed preview workspace. Every
+// bound task fails closed when the admitted path is missing, not absolute, or differs from the authorized target.
+// Callers pass resolved with the machine that admitted it; when either resolved.Machine or grant.SourceMachine is
+// non-empty both must be set and name the same physical machine through sameMachine (exact string equality when it
+// is nil), so a legacy read-only grant cannot rebind onto another machine's isolated workspace. An empty
+// resolved.Machine is only valid when grant.SourceMachine is also empty.
+// A legacy grant recorded from a read-only role (readonlyGrant) may rebind to an admitted isolated workspace
+// (isolated): its absolute admitted path replaces the recorded workspace only for that explicit rebind, while any
+// confirmation still has to name the admitted target.
+func CheckAdmittedWorkspace(execDecisionID string, confirmation *assistantwire.TaskPermissionPreview, resolved *assistantwire.TaskWorkspaceResolved, grant db.TodoDecisionRow, grantOK, readonlyGrant, isolated bool, sameMachine func(string, string) bool) error {
+	if execDecisionID == "" && confirmation == nil {
+		return nil
+	}
+	if resolved == nil || !proto.NodeAbs(resolved.Path) {
+		return ErrExecutionPermissionChanged
+	}
+	if execDecisionID != "" {
+		if !grantOK || grant.ExecutionWorkspace == "" || !proto.NodeAbs(grant.ExecutionWorkspace) {
+			return ErrExecutionPermissionChanged
+		}
+		if grant.SourceMachine != "" || resolved.Machine != "" {
+			same := sameMachine
+			if same == nil {
+				same = func(a, b string) bool { return a == b }
+			}
+			if grant.SourceMachine == "" || resolved.Machine == "" || !same(grant.SourceMachine, resolved.Machine) {
+				return ErrExecutionPermissionChanged
+			}
+		}
+		rebind := readonlyGrant && isolated
+		if !rebind && resolved.Path != grant.ExecutionWorkspace {
+			return ErrExecutionPermissionChanged
+		}
+		target := grant.ExecutionWorkspace
+		if rebind {
+			target = resolved.Path
+		}
+		if confirmation != nil && confirmation.Workspace != "" && confirmation.Workspace != target {
+			return ErrExecutionPermissionChanged
+		}
+		return nil
+	}
+	if confirmation.Workspace == "" || !proto.NodeAbs(confirmation.Workspace) || resolved.Path != confirmation.Workspace {
+		return ErrExecutionPermissionChanged
+	}
+	return nil
+}
+
+// OfferCwd returns the offer workspace cwd for mode: a scratch offer has no repository cwd.
+func OfferCwd(mode, cwd string) string {
+	if mode == assistantwire.WorkspaceModeScratch {
+		return ""
+	}
+	return cwd
+}
+
+// PreResolveOffer returns the plan task for a read-only collaboration role's execution offer: it pre-resolves a
+// writable role with a new isolated worktree, falling back to a scratch workspace, and keeps base when none resolves.
+func PreResolveOffer[T any](ctx context.Context, modelSvc *models.Component, role string, base T, prepare func(base T, tier, mode string) T, resolve func(*T) bool) T {
+	if !RoleReadonly(ctx, modelSvc, role) {
+		return base
+	}
+	name, _, found, err := modelSvc.WritableRole(ctx)
+	if err != nil || !found {
+		return base
+	}
+	for _, mode := range []string{assistantwire.WorkspaceModeNew, assistantwire.WorkspaceModeScratch} {
+		cand := prepare(base, name, mode)
+		if resolve(&cand) {
+			return cand
+		}
+	}
+	return base
+}
+
 // ValidateExecutionStart verifies a continuation launch against its recorded owner decision grant.
-func ValidateExecutionStart(readonly bool, permission, machineID, machineEngine, taskMachine, execDecisionID string, launch assistantwire.ResolvedLaunchWire, fit models.StartAgent, grant db.TodoDecisionRow, grantOK bool) error {
+// A read-only grant never starts the read-only role itself: the target must resolve to a writable capability and
+// mode, and a writable role may replace the recorded read-only role while every other target field stays pinned.
+func ValidateExecutionStart(readonly bool, permission, machineID, machineEngine, taskMachine, execDecisionID string, launch assistantwire.ResolvedLaunchWire, fit models.StartAgent, grant db.TodoDecisionRow, grantOK bool, readonlyGrant bool) error {
 	if !SupportsConfirmedMode(machineEngine, launch, fit, permission) || readonly ||
 		machineID != taskMachine || launch.Capability == "readonly" || launch.LegacyMode != permission {
 		return ErrExecutionPermissionChanged
 	}
-	if !grantOK || grant.ID != execDecisionID || grant.ExecutionMode != permission || grant.ExecutionRole != launch.Preset ||
+	if !grantOK || grant.ID != execDecisionID || grant.ExecutionMode != permission || !readonlyGrant && grant.ExecutionRole != launch.Preset ||
 		grant.ExecutionLauncher != cmp.Or(launch.LegacyLauncher, launch.Runtime) || grant.ExecutionAgent != fit.Agent ||
 		grant.ExecutionHost != cmp.Or(launch.Host, machineEngine) {
 		return ErrExecutionPermissionChanged
@@ -353,8 +468,8 @@ func ValidateTaskPermissionStart(p *assistantwire.TaskPermissionPreview, readonl
 		return nil
 	}
 	if readonly || r.Capability == "readonly" || r.LegacyMode != permission ||
-		!SupportsConfirmedMode(machineEngine, r, fit, permission) && !(ownerConfirmed(*p) && fit.Agent != "pi" && fit.StartMode(permission) != "") ||
-		(ownerConfirmed(*p) || fit.Agent == "pi") && overWorkspaceCeiling(permission, capability, r) {
+		!SupportsConfirmedMode(machineEngine, r, fit, permission) && !(ownerConfirmed(*p) && !advertisedRuntimeModesAgent(fit.Agent) && fit.StartMode(permission) != "") ||
+		(ownerConfirmed(*p) || advertisedRuntimeModesAgent(fit.Agent)) && overWorkspaceCeiling(permission, capability, r) {
 		return ErrExecutionPermissionChanged
 	}
 	return nil
@@ -378,12 +493,17 @@ func MatchesWorkerMode(permission, capability, actual string, live bool) bool {
 }
 
 // CheckLaunchParams verifies that final launch parameters preserve the confirmed cwd and permission mode.
-func CheckLaunchParams(execDecisionID string, p *assistantwire.TaskPermissionPreview, sourceCwd, taskPerm string, params map[string]any) error {
-	if execDecisionID != "" && (params["cwd"] != sourceCwd || params["permission_mode"] != taskPerm) {
+func CheckLaunchParams(execDecisionID string, p *assistantwire.TaskPermissionPreview, sourceCwd, taskPerm string, resolved *assistantwire.TaskWorkspaceResolved, params map[string]any) error {
+	if execDecisionID != "" && (resolved == nil || !proto.NodeAbs(resolved.Path) || params["cwd"] != sourceCwd || params["cwd"] != resolved.Path || params["permission_mode"] != taskPerm) {
 		return ErrExecutionPermissionChanged
 	}
-	if p != nil && (params["cwd"] != p.Workspace || params["permission_mode"] != p.Effective) {
-		return ErrExecutionPermissionChanged
+	if p != nil {
+		if err := CheckAdmittedWorkspace("", p, resolved, db.TodoDecisionRow{}, false, false, false, nil); err != nil {
+			return err
+		}
+		if params["cwd"] != p.Workspace || params["permission_mode"] != p.Effective {
+			return ErrExecutionPermissionChanged
+		}
 	}
 	return nil
 }
@@ -444,6 +564,12 @@ func EvaluateResolvedPermission(
 			return
 		}
 		p.Requested = proto.ModePlan
+		if r.PipelineReview && r.PromptOnlyReadonly() {
+			// A review whose Agent cannot be held starts on its instructions, never in plan. Confirmed, it asks before it acts.
+			p.Effective = dispatchcap.ReviewMode(fit, proto.ModeDefault)
+			p.Requested, p.AllowedModes, p.Reason = p.Effective, []string{p.Effective}, ""
+			return
+		}
 		if !supportsPlanStart(machineEngine, r, fit) {
 			p.Reason = "unsupported"
 			return
@@ -488,12 +614,24 @@ func EvaluateResolvedPermission(
 }
 
 // RefuseUnstartable is task_plan's refusal, when the plan is submitted, of a task whose resolved target can never be
-// confirmed in the mode it would run: its preview's reason is unsupported, which the owner's Start card could only
-// show as a pending item that nobody can start or clear. accepted (acceptedModes) is what the target does take, named
-// with the capability that asks for each so the calling model can correct the task; nothing is downgraded for it.
-// capability is the one the task named, placed that the card chose its computer, outcome what became of the plan
-// (OutcomeNotSaved and the others). An unverified target is not refused: the owner may still confirm it on the card.
+// confirmed in the mode it would run: its preview's reason is unsupported, or launch resolution failed on an explicit
+// online computer (unverified with cause launch_failed), which the owner's Start card could only show as a pending item
+// that nobody can start or clear. accepted (acceptedModes) is what the target does take, named with the capability that
+// asks for each so the calling model can correct the task; nothing is downgraded for it. capability is the one the task
+// named, placed that the card chose its computer, outcome what became of the plan (OutcomeNotSaved and the others).
+// Other unverified targets (unproven wrapper, offline computer, unresolved auto-placement/pool) are not refused: the
+// owner may still confirm or wait for them on the card.
 func RefuseUnstartable(p assistantwire.TaskPermissionPreview, accepted []string, capability string, placed bool, outcome string) error {
+	if p.Reason == "unverified" && p.UnverifiedCause == assistantwire.PlanUnverifiedCauseLaunchFailed && !placed {
+		target := cmp.Or(p.Machine, "the selected machine")
+		if p.Launcher != "" {
+			target = fmt.Sprintf("%s on %s", p.Launcher, target)
+		}
+		if detail := strings.TrimRight(strings.TrimSpace(p.UnverifiedDetail), "."); detail != "" {
+			return unstartable{fmt.Errorf("%s could not resolve its launch configuration (%s), %s; fix the machine, runtime, launcher or model and resubmit", target, detail, outcome)}
+		}
+		return unstartable{fmt.Errorf("%s could not resolve its launch configuration, %s; fix the machine, runtime, launcher or model and resubmit", target, outcome)}
+	}
 	if p.Reason != "unsupported" {
 		return nil
 	}
@@ -740,9 +878,9 @@ func samePreviewSlice(a, b []assistantwire.TaskPermissionPreview) bool {
 		if ownerConfirms(pa, pb) {
 			pa.Source = pb.Source // the owner's confirmation marks the row it confirms, nothing else differs
 		}
-		// owner_confirmable and unverified_cause are the server's own notes on the row, derived from the rest of it: a
-		// client from before a note drops it when it sends the preview back, and ownerConfirms reads the fresh row only.
-		pa.OwnerConfirmable, pb.OwnerConfirmable, pa.UnverifiedCause, pb.UnverifiedCause = false, false, "", ""
+		// owner_confirmable, unverified_cause and unverified_detail are the server's own notes on the row, derived from
+		// the rest of it: a client from before a note drops it when it sends the preview back, and ownerConfirms reads the fresh row only.
+		pa.OwnerConfirmable, pb.OwnerConfirmable, pa.UnverifiedCause, pb.UnverifiedCause, pa.UnverifiedDetail, pb.UnverifiedDetail = false, false, "", "", "", ""
 		if len(pa.AllowedModes) == 0 && len(pb.AllowedModes) == 0 {
 			pa.AllowedModes, pb.AllowedModes = nil, nil
 		}

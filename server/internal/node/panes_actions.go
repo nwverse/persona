@@ -12,6 +12,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,10 +33,8 @@ func (n *Node) listedPane(ctx context.Context, pane string) (host.Agent, error) 
 	if _, err := n.shellPane(ctx, pane); err != nil {
 		return host.Agent{}, err
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, l := range n.layouts {
-		for _, p := range l.panes {
+	for _, l := range n.panes.View().Layouts() {
+		for p := range l.Panes() {
 			if p.PaneID == pane {
 				return p, nil
 			}
@@ -47,7 +48,7 @@ func (n *Node) listedPane(ctx context.Context, pane string) (host.Agent, error) 
 // hold the sessions of several apps (folderspace.go): a client that takes the space's kind from one of its sessions
 // (claude_desktop, codex_app, a runtime's) still means the terminal workspace the space is.
 func spaceHostKind(kind string) string {
-	if _, engine := engineRuntimes[kind]; engine || slices.Contains(host.Kinds, kind) {
+	if engine := runtimeowner.IsEngine(kind); engine || slices.Contains(host.Kinds, kind) {
 		return kind
 	}
 	return ""
@@ -68,9 +69,10 @@ func (n *Node) hostOfKind(kind string) (host.Host, error) {
 // listedTab checks that the host lists the tab (refreshing once when it does not: a tab opened a moment ago).
 func (n *Node) listedTab(ctx context.Context, h host.Host, tab string) error {
 	has := func() bool {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		_, ok := n.layouts[h.Kind()].slots[tab]
+		l, ok := n.panes.View().LayoutOf(h.Kind())
+		if ok {
+			_, ok = l.Slot(tab)
+		}
 		return ok
 	}
 	if tab == "" {
@@ -93,7 +95,7 @@ func (n *Node) closeTab(ctx context.Context, kind, tab string) error {
 	}
 	c, ok := h.(host.SlotCloser)
 	if !ok {
-		return unsupported(h)
+		return termhost.Unsupported(h)
 	}
 	if err := n.listedTab(ctx, h, tab); err != nil {
 		return err
@@ -118,7 +120,7 @@ func (n *Node) renameTab(ctx context.Context, kind, tab, label string) error {
 	}
 	org, ok := h.(host.Organizer)
 	if !ok {
-		return unsupported(h)
+		return termhost.Unsupported(h)
 	}
 	if err := n.listedTab(ctx, h, tab); err != nil {
 		return err
@@ -142,18 +144,18 @@ func (n *Node) closePane(ctx context.Context, pane string) error {
 		defer release()
 		unlock := n.execution().Writes().Take(id)
 		defer unlock()
-		return n.close(ctx, id)
+		return n.stops().Close(ctx, id, proto.StopUser, nil)
 	}
 	n.mu.Lock()
-	mark := n.personaTabLocked(p)
+	mark := n.terminals.Owner(n.state, n.panes.View(), p)
 	n.mu.Unlock()
 	if validID(mark) {
 		release := n.execution().Recovery().Take(mark)
 		defer release()
-		if err := n.saveStopCause(ctx, mark, proto.StopUser); err != nil {
+		if err := n.SaveStopCause(ctx, mark, proto.StopUser); err != nil {
 			return err
 		}
-		defer n.state.stopped(mark, proto.StopUser)
+		defer n.state.Stopped(mark, proto.StopUser)
 	}
 	org, ref, err := paneCap[host.Organizer](n, pane)
 	if err != nil {
@@ -168,10 +170,8 @@ func (n *Node) closePane(ctx context.Context, pane string) error {
 
 // sessionOfPane is the agent session bound to a pane ("" for a plain shell); the same one every time when two claim it.
 func (n *Node) sessionOfPane(pane string) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
 	best := ""
-	for id, a := range n.agents {
+	for id, a := range n.panes.View().Agents() {
 		if a.PaneID == pane && (best == "" || id < best) {
 			best = id
 		}
@@ -283,7 +283,7 @@ func (n *Node) runAgentInPane(ctx context.Context, pane, launcher string) (*prot
 		return nil, err
 	}
 	if p.Agent != "" || n.sessionOfPane(pane) != "" {
-		return nil, refusal("pane_has_agent", i18n.T(i18n.From(ctx), "rpc-errors.pane_has_agent"), nil)
+		return nil, sessionexec.Refusal("pane_has_agent", i18n.T(i18n.From(ctx), "rpc-errors.pane_has_agent"), nil)
 	}
 	h, ref, err := n.paneHost(pane)
 	if err != nil {
@@ -294,11 +294,11 @@ func (n *Node) runAgentInPane(ctx context.Context, pane, launcher string) (*prot
 		return nil, err
 	}
 	if launch.(host.Host).Kind() != h.Kind() {
-		return nil, unsupported(h)
+		return nil, termhost.Unsupported(h)
 	}
 	f, ok := h.(host.ForegroundNamer)
 	if !ok {
-		return nil, unsupported(h)
+		return nil, termhost.Unsupported(h)
 	}
 	// herdr on Windows names only the pane's own shell: what runs inside it comes from this machine's processes, and
 	// its PowerShell is a shell at its prompt (panefront.go, #9854).
@@ -309,21 +309,21 @@ func (n *Node) runAgentInPane(ctx context.Context, pane, launcher string) (*prot
 	}
 	names, err := read(ctx, ref)
 	if err != nil {
-		return nil, host.Mark(refusal("pane_foreground_unknown", i18n.T(i18n.From(ctx), "rpc-errors.pane_foreground_unreadable", i18n.Args{"detail": err.Error()}),
+		return nil, host.Mark(sessionexec.Refusal("pane_foreground_unknown", i18n.T(i18n.From(ctx), "rpc-errors.pane_foreground_unreadable", i18n.Args{"detail": err.Error()}),
 			map[string]any{"reason": "unreadable", "detail": err.Error()}), err)
 	}
 	if len(names) == 0 {
-		return nil, refusal("pane_foreground_unknown", i18n.T(i18n.From(ctx), "rpc-errors.pane_foreground_unknown"), nil)
+		return nil, sessionexec.Refusal("pane_foreground_unknown", i18n.T(i18n.From(ctx), "rpc-errors.pane_foreground_unknown"), nil)
 	}
 	for _, name := range names {
 		if !atPrompt(name) {
-			return nil, refusal("pane_not_at_prompt", i18n.T(i18n.From(ctx), "rpc-errors.pane_not_at_prompt", i18n.Args{"program": name}),
+			return nil, sessionexec.Refusal("pane_not_at_prompt", i18n.T(i18n.From(ctx), "rpc-errors.pane_not_at_prompt", i18n.Args{"program": name}),
 				map[string]any{"program": name})
 		}
 	}
 	cwd := paneDir(p)
 	if cwd == "" {
-		return nil, refusal("pane_directory_unknown", i18n.T(i18n.From(ctx), "rpc-errors.pane_directory_unknown"), nil)
+		return nil, sessionexec.Refusal("pane_directory_unknown", i18n.T(i18n.From(ctx), "rpc-errors.pane_directory_unknown"), nil)
 	}
 	created := &host.Created{SlotID: p.TabID, SpaceID: p.WorkspaceID, Pane: ref}
 	return n.start(withAdoptedPane(ctx, created, names), cwd, launcher, "", "", p.WorkspaceID, "", "", "", "", "")
@@ -408,26 +408,26 @@ const (
 func (n *Node) gitOp(ctx context.Context, dir, op string) (proto.PaneGitResult, error) {
 	res := proto.PaneGitResult{Op: op}
 	if strings.TrimSpace(dir) == "" {
-		return res, refusal(gitOpNoDirectory, "the folder of this pane is not known", nil)
+		return res, sessionexec.Refusal(gitOpNoDirectory, "the folder of this pane is not known", nil)
 	}
 	ctx, cancel := context.WithTimeout(ctx, gitOpTimeout+15*time.Second)
 	defer cancel()
-	st, err := n.gitStatus(ctx, dir)
+	st, err := gitopsService(n).GitStatus(ctx, dir)
 	if err != nil {
 		return res, err
 	}
 	if !st.IsRepo {
-		return res, refusal(gitOpNotRepo, "the folder is not in a Git repository", nil)
+		return res, sessionexec.Refusal(gitOpNotRepo, "the folder is not in a Git repository", nil)
 	}
 	switch op {
 	case "fetch":
 		out, err := gitRun(ctx, st.Root, gitOpTimeout, "fetch", "--no-recurse-submodules")
 		if err != nil {
-			return res, refusal(gitOpFetchFailed, err.Error(), nil)
+			return res, sessionexec.Refusal(gitOpFetchFailed, err.Error(), nil)
 		}
 		res.Outcome, res.Message, res.Output = proto.GitOutcomeFetched, "Fetched", clip(out)
 	case "pull":
-		r, err := n.gitPull(ctx, st.Root)
+		r, err := gitopsService(n).GitPull(ctx, st.Root)
 		if err != nil {
 			return res, err
 		}
@@ -437,10 +437,10 @@ func (n *Node) gitOp(ctx context.Context, dir, op string) (proto.PaneGitResult, 
 		}
 	case "push":
 		if st.Branch == "" {
-			return res, refusal(gitOpDetached, "HEAD is detached: switch to a branch first", nil)
+			return res, sessionexec.Refusal(gitOpDetached, "HEAD is detached: switch to a branch first", nil)
 		}
 		if st.Upstream == "" {
-			return res, refusal(gitOpNoUpstream, st.Branch+" has no upstream branch", nil)
+			return res, sessionexec.Refusal(gitOpNoUpstream, st.Branch+" has no upstream branch", nil)
 		}
 		// a deleted upstream counts nothing ahead: the push below publishes the branch there again
 		if st.Ahead == 0 && !st.Gone {
@@ -449,11 +449,11 @@ func (n *Node) gitOp(ctx context.Context, dir, op string) (proto.PaneGitResult, 
 		}
 		remote, err := gitRun(ctx, st.Root, 10*time.Second, "config", "--get", "branch."+st.Branch+".remote")
 		if err != nil || remote == "" || strings.HasPrefix(remote, "-") {
-			return res, refusal(gitOpNoUpstream, "the remote of "+st.Branch+"'s upstream is not configured", nil)
+			return res, sessionexec.Refusal(gitOpNoUpstream, "the remote of "+st.Branch+"'s upstream is not configured", nil)
 		}
 		merge, err := gitRun(ctx, st.Root, 10*time.Second, "config", "--get", "branch."+st.Branch+".merge")
 		if err != nil || !strings.HasPrefix(merge, "refs/heads/") {
-			return res, refusal(gitOpNoUpstream, "the upstream branch of "+st.Branch+" is not configured", nil)
+			return res, sessionexec.Refusal(gitOpNoUpstream, "the upstream branch of "+st.Branch+" is not configured", nil)
 		}
 		out, err := gitRun(ctx, st.Root, gitOpTimeout, "push", remote, "refs/heads/"+st.Branch+":"+merge)
 		if err != nil {
@@ -462,7 +462,7 @@ func (n *Node) gitOp(ctx context.Context, dir, op string) (proto.PaneGitResult, 
 				strings.Contains(low, "fetch first") {
 				code = gitOpPushRejected
 			}
-			return res, refusal(code, err.Error()+" (nothing was forced)", nil)
+			return res, sessionexec.Refusal(code, err.Error()+" (nothing was forced)", nil)
 		}
 		res.Outcome, res.Message, res.Output = proto.GitOutcomePushed, "Pushed", clip(out)
 	default:

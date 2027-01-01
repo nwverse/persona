@@ -57,7 +57,7 @@ func newSecretRig(t *testing.T, st Store) *secretRig {
 		st = r.mem
 	}
 	r.s = withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return st }, Logf: r.logf, Devices: d}))
-	setSettings(t, r.s, func(v *Settings) { off := false; v.ToolFolding = &off }) // legacy secret_run flow fixture (#23568)
+	setSettings(t, r.s, func(v *Settings) { v.Tools.Fold(false) }) // legacy secret_run flow fixture (#23568)
 	r.s.fleetEnded = func(ix proto.Interaction, res *proto.Resolution) {
 		b, _ := json.Marshal(map[string]any{"ix": ix, "resolution": res})
 		r.mu.Lock()
@@ -421,7 +421,7 @@ func TestSecretRunDismissAfterTheDeadlineIsExpired(t *testing.T) {
 	f.devices = []Device{{ID: "server", Name: "Server", Online: true}, {ID: "mac", Name: "Mac mini", Online: true}}
 	f.answerNode(proto.MethodSecretRun, func(string, json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil })
 	s := newTestService(t, f) // no fleet: the card waits for an answer through Action only
-	setSettings(t, s, func(v *Settings) { off := false; v.ToolFolding = &off })
+	setSettings(t, s, func(v *Settings) { v.Tools.Fold(false) })
 	done := make(chan proto.ToolResult, 1)
 	go func() {
 		done <- s.Tool(context.Background(), ToolCall{Name: "secret_run", MachineID: "server", SessionID: "s1", Arguments: json.RawMessage(secretArgs)})
@@ -754,10 +754,20 @@ func TestSecretRunNamesTheComputerUnambiguously(t *testing.T) {
 			r.f.mu.Unlock()
 			args, want := secretArgs, "Mac mini (mac)"
 			if name == "same name" {
-				if res := <-r.call(secretArgs); !res.IsError || !strings.Contains(resultText(res), "unknown machine") {
-					t.Fatalf("duplicate name = %+v, want refusal", res)
+				select {
+				case res := <-r.call(secretArgs):
+					if !res.IsError || !strings.Contains(resultText(res), "unknown machine") {
+						t.Fatalf("duplicate name = %+v, want refusal", res)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for secret_run to refuse the duplicate name")
 				}
-				r.wantNoRun()
+				if pending := len(r.s.pendingQuestions()); pending != 0 {
+					t.Fatalf("duplicate name left %d pending questions", pending)
+				}
+				if checks, runs, owner := r.counts(); checks != 0 || runs != 0 || owner != 0 {
+					t.Fatalf("duplicate name triggered %d node checks, %d runs and %d owner actions", checks, runs, owner)
+				}
 				args = strings.Replace(secretArgs, `"Mac mini"`, `"mac"`, 1)
 			} else if name == "no other match" {
 				want = "Mac mini"

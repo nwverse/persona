@@ -13,6 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -62,7 +66,7 @@ func stillWaiting(t *testing.T, s *Service, f *fakeHub, id string, sent int, whe
 	if delivered := workerSends(f)[sent:]; len(delivered) != 0 {
 		t.Fatalf("%s: the worker was told a choice: %q", when, delivered)
 	}
-	if todoNow(s, id).Supervision.State != reviewNeedsUser {
+	if todoNow(s, id).Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatalf("%s: the decision left needs_user", when)
 	}
 }
@@ -347,7 +351,7 @@ func TestSupervisorChoiceFromOlderHubHandsBack(t *testing.T) {
 		t.Fatalf("an id-less exact choice did not pause the default: %+v", got)
 	}
 	waitFor(t, "the id-less hand-off", func() bool {
-		return signalled(s, f, todo.ID, sigDecisionReply, "task_decided")
+		return signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided")
 	})
 	sentNotice(s, supervisorRef(), "", assistantwire.ConversationDelivered)
 	stillWaiting(t, s, f, todo.ID, sent, "an id-less delivered notice")
@@ -382,8 +386,8 @@ func TestSupervisorChoiceRestartWhileWaitingKeepsCard(t *testing.T) {
 	waitsForReview(t, s, f, todo.ID, "The agent needs a choice between two rollout options.")
 	reviewTask(t, s, todo.ID, rolloutDecision())
 	spokeOnBus(t, s, supervisorRef(), askOf(s, todo.ID).Options[1].Label, "msg-restart")
-	var stored map[string]*acceptAsk
-	if _, err := database.Setting(context.Background(), acceptanceKey, &stored); err != nil {
+	var stored map[string]*acceptance.Ask
+	if _, err := database.Setting(context.Background(), acceptancetest.Key, &stored); err != nil {
 		t.Fatal(err)
 	}
 	if a := stored[todo.ID]; a == nil || !a.AcceptedAt.IsZero() || a.Chosen != "" {
@@ -393,7 +397,7 @@ func TestSupervisorChoiceRestartWhileWaitingKeepsCard(t *testing.T) {
 	if err := reloaded.ensureTodosLoaded(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if a, ok := reloaded.askCopy(todo.ID); !ok || !a.AcceptedAt.IsZero() { // loads the persisted ledger
+	if a, ok := reloaded.accept.Ask(todo.ID); !ok || !a.AcceptedAt.IsZero() { // loads the persisted ledger
 		t.Fatalf("the reloaded ledger lost the waiting decision: %+v", a)
 	}
 	sent := len(sentToAgent(nextHub))
@@ -416,7 +420,7 @@ func TestSupervisorChoiceRestartWhileKeptKeepsCard(t *testing.T) {
 	if err := reloaded.ensureTodosLoaded(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := reloaded.askCopy(todo.ID); !ok {
+	if _, ok := reloaded.accept.Ask(todo.ID); !ok {
 		t.Fatal("the reloaded ledger lost the waiting decision")
 	}
 	sent := len(workerSends(nextHub))
@@ -507,24 +511,18 @@ func TestSupervisorChoiceWaitsForADefaultUnderWay(t *testing.T) {
 	a := askOf(s, todo.ID)
 	want := a.Options[1].Label
 	pastDeadline(t, s, todo.ID)
-	actions := &s.reviewDismissals.actions
-	actions.acquire(todo.ID) // the default, as handleTaskDeadline takes it
+	turn := s.accept.BeginTurn(todo.ID) // the default, as handleTaskDeadline takes it
 	spoke := make(chan struct{})
 	go func() {
 		defer close(spoke)
 		spokeOnBus(t, s, supervisorRef(), want, "msg-late")
 	}()
-	waitFor(t, "the choice to wait for the card's action lock", func() bool {
-		actions.mu.Lock()
-		defer actions.mu.Unlock()
-		l := actions.m[todo.ID]
-		return l != nil && l.n == 2
-	})
+	waitFor(t, "the choice to wait for the card's turn", func() bool { return acceptancetest.WaitsForTurn("holdSupervisorChoice") })
 	if _, ok := settleEntry(s, "msg-late"); ok {
 		t.Fatal("the choice was registered outside the card's action lock")
 	}
 	result, err := s.acceptTryAsDismissalLocked(context.Background(), todo.ID, "", time.Time{}, true)
-	actions.release(todo.ID)
+	turn.End()
 	if err != nil || !result.taken {
 		t.Fatalf("the default was not taken: %+v %v", result, err)
 	}
@@ -714,7 +712,7 @@ func TestSupervisorChoiceBeingSettledBeatsTheDefault(t *testing.T) {
 			sent, pushes := len(workerSends(f)), deadlinePushes(f, todo.ID)
 			spokeOnBus(t, s, supervisorRef(), want, "msg-settling")
 			pastDeadline(t, s, todo.ID)
-			var during acceptAsk
+			var during acceptance.Ask
 			var held bool
 			reached := settlingNow(t, s, todo.ID, func() {
 				s.sweepDecisionDeadlines(time.Now())
@@ -774,7 +772,7 @@ func TestSupervisorChoiceOfAKeptMessageBeingSettledBeatsTheDefault(t *testing.T)
 			want := askOf(s, todo.ID).Options[1].Label
 			c.keep(t, s, f, todo, want)
 			pastDeadline(t, s, todo.ID)
-			var during acceptAsk
+			var during acceptance.Ask
 			var held bool
 			var left int
 			reached := settlingNow(t, s, todo.ID, func() {
@@ -815,7 +813,7 @@ func TestSupervisorChoiceBeingSettledIsNotDroppedOrSettledTwice(t *testing.T) {
 	want := askOf(s, todo.ID).Options[1].Label
 	spokeOnBus(t, s, supervisorRef(), want, "msg-once")
 	pastDeadline(t, s, todo.ID)
-	var during acceptAsk
+	var during acceptance.Ask
 	var held bool
 	reached := settlingNow(t, s, todo.ID, func() {
 		settlesAged(s, supervisorSettleTTL+time.Minute) // its time passes while the settlement waits

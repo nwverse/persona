@@ -1,7 +1,6 @@
 package extmgr
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +10,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/contribsync"
+	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -39,6 +40,9 @@ type bundleRef struct {
 // installExtensionPlan validates and commits the members and main package together; no caller installs the main
 // package as a separate operation afterward. Existing consent fields and permission checks are unchanged.
 func (h *Manager) installExtensionPlan(ctx context.Context, id, previewID, digest string, refs []bundleRef, actor string) (*extension.Extension, error) {
+	if err := h.openHeldModules(ctx, previewID, refs); err != nil {
+		return nil, err
+	}
 	ps := h.extensions
 	ps.packageMu.Lock()
 	defer ps.packageMu.Unlock()
@@ -69,20 +73,32 @@ func (h *Manager) installExtensionPlan(ctx context.Context, id, previewID, diges
 	return p, nil
 }
 
-// rollbackExtension records a user rollback while the caller holds packageMu.
+// rollbackExtension drains and stops any stateful writer before committing a user rollback while the caller holds
+// packageMu.
 func (h *Manager) rollbackExtension(ctx context.Context, id, actor string) (*extension.Extension, error) {
 	ps := h.extensions
 	var left string
+	var guard *packageSwapDrain
 	if cur := ps.reg.Snapshot(id); cur != nil {
 		left = cur.Record.Version
+		if _, _, ok := ps.reg.RollbackTargetFor(cur); ok {
+			var err error
+			guard, err = ps.preparePackageSwap(ctx, []packageSwapTarget{{id: cur.Record.ID, installed: cur}})
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	p, err := ps.reg.Rollback(ctx, id, actor)
-	if err == nil {
-		u := h.extensionUpgrades()
-		u.rolledBackByUser(ctx, p.Record.ID, left)
-		u.clearBlock(ctx, p.Record.StorageKey()) // an explicit owner rollback resumes the slot
+	if err != nil {
+		guard.Abort()
+		return nil, err
 	}
-	return p, err
+	guard.Complete()
+	u := h.extensionUpgrades()
+	u.rolledBackByUser(ctx, p.Record.ID, left)
+	u.clearBlock(ctx, p.Record.StorageKey()) // an explicit owner rollback resumes the slot
+	return p, nil
 }
 
 // DependentView is an extension that needs another, for the refusal of switching that one off.
@@ -311,6 +327,9 @@ func (h *Manager) switchExtensionCore(ctx context.Context, id string, on, cascad
 		if cur.Full != nil && len(cur.Full.Items("text_lookup")) > 0 {
 			h.textLookupChanged()
 		}
+		if cur.Full != nil && len(cur.Full.Items(peoplelookup.PointName)) > 0 {
+			h.peopleLookupChanged()
+		}
 		if cur.Full != nil && len(cur.Full.Items(codeIntelPoint)) > 0 {
 			h.codeIntelChanged()
 		}
@@ -459,32 +478,22 @@ func (ps *extensions) modelChanged(ctx context.Context, c extension.Change) []*e
 		}
 	}
 	for _, id := range to {
-		if hp := ps.get(id); hp != nil && hp.proc != nil {
-			hp.contributionsMu.Lock()
-			curr := ps.reg.ContributionsToContext(ctx, id)
-			if !sameContributions(hp.contributions, curr) {
-				if err := hp.proc.Notify("extension.contributions_changed", map[string]any{"contributions_to_me": curr}); err == nil {
-					hp.contributions = curr
-				}
-			}
-			hp.contributionsMu.Unlock()
-		}
+		ps.notifyContributions(ctx, id)
 	}
 	return affected
 }
 
-// Registry snapshots have a stable extension/item order; nil and empty maps both mean no contributions.
-func sameContributions(a, b map[string][]extension.ExportedContribution) bool {
-	if len(a) != len(b) {
-		return false
+// notifyContributions sends the live-vs-delivered diff; the readiness call closes the initialize→attach gap.
+func (ps *extensions) notifyContributions(ctx context.Context, id string) {
+	hp := ps.get(id)
+	if hp == nil || hp.proc == nil {
+		return
 	}
-	for point, items := range a {
-		other, ok := b[point]
-		if !ok || !slices.EqualFunc(items, other, func(a, b extension.ExportedContribution) bool {
-			return a.Extension == b.Extension && bytes.Equal(a.Item, b.Item)
-		}) {
-			return false
-		}
+	hp.contributionsMu.Lock()
+	defer hp.contributionsMu.Unlock()
+	curr := ps.reg.ContributionsToContext(ctx, id)
+	if !contribsync.Same(hp.contributions, curr) &&
+		hp.proc.Notify("extension.contributions_changed", map[string]any{"contributions_to_me": curr}) == nil {
+		hp.contributions = curr
 	}
-	return true
 }

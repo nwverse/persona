@@ -33,6 +33,7 @@ func T(l i18n.Lang, key string, args ...i18n.Args) string {
 // Items returns what an app reading l gets: a copy with recognized notices localized, or items itself
 // when nothing changes. Refusal records receive an explanation in every language. The node's slice is shared.
 func Items(l i18n.Lang, items []proto.Item) []proto.Item {
+	items = proto.WithoutMemoryInjections(items)
 	if !i18n.Valid(l) {
 		l = i18n.ZhHans
 	}
@@ -125,6 +126,8 @@ func noticeText(l i18n.Lang, s string) string {
 	switch {
 	case s == transcript.InterruptedNotice:
 		return T(l, "interrupted")
+	case s == transcript.RefusedNotice:
+		return i18n.T(l, "injected.refused")
 	case s == transcript.OmpStoppedNotice:
 		return T(l, "omp_stopped")
 	case s == loopFired:

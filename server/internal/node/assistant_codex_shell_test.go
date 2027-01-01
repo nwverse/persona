@@ -51,12 +51,10 @@ func TestCodexAssistantCommandResolvedExecutable(t *testing.T) {
 func TestManagedCodexAssistantCommandUsesAppServer(t *testing.T) {
 	f := cliTest(t)
 	n := f.n
-	n.managed.mu.Lock()
-	n.managed.byID = map[string]proto.ManagedLauncher{"provider": {
+	setManagedEntries(n, map[string]proto.ManagedLauncher{"provider": {
 		Name: "provider", Agent: "codex", BaseURL: "https://models.example/v1", APIKey: "fake-key", Model: "sample-model",
 		Args: []string{"-c", "features.apps=false"},
-	}}
-	n.managed.mu.Unlock()
+	}})
 	assistantArgs := n.codexAssistantArgs("proc-test", false)
 	cmd := n.codexAssistantCommand("/bin/bash", "provider", assistantArgs, false)
 	args := strings.Join(cmd.Args, " ")
@@ -68,5 +66,17 @@ func TestManagedCodexAssistantCommandUsesAppServer(t *testing.T) {
 	}
 	if strings.Contains(args, "fake-key") {
 		t.Fatal("secret leaked into process arguments")
+	}
+}
+
+func TestCodexProviderAssistantOverrides(t *testing.T) {
+	n := cliTest(t).n
+	n.setManaged([]proto.ManagedLauncher{{Name: "gateway", Agent: "codex", BaseURL: "https://gateway.example/v1", Model: "sample",
+		CodexProvider: proto.CodexProviderOptions{SupportsWebsockets: proto.BoolFalse, RemoteCompaction: proto.CodexCompactionV2}}})
+	args := []string{"-c", "model_providers.persona-launcher.supports_websockets=true"}
+	cmd := n.codexAssistantCommand("/bin/bash", "gateway", args, false)
+	flags := strings.Join(cmd.Args, " ")
+	if strings.Count(flags, "supports_websockets=") != 1 || !strings.Contains(flags, args[1]) || !strings.Contains(flags, `capabilities={remote_compaction="v2"}`) {
+		t.Fatalf("app-server args = %q", cmd.Args)
 	}
 }

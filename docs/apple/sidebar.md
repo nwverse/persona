@@ -87,16 +87,22 @@ On the web the top-level headings (Pages, Persona chats, Personal Agents, Agents
 fold-all button, its tallest control) and 44 px on a touch screen, and centres the controls beside the title in it, so
 they never set its height and the headings stand evenly apart, folded or not.
 
-## Directions and pinned chats
+## Directions, pinned chats, and sidebar tag groups
 
-**Pinned directions** in older versions are now **Directions** (`assistant.leaders`). The separate **Pinned**
-section holds ordinary chats in the manager's order (#31269). It appears only when there are pins to show;
-they take no slots in Waiting for You or Recent. Pin and Unpin change neither supervision nor filings.
-Pinned conversations and active direction leads are protected from accidental deletion across iOS and standalone macOS
-(`RemovalRules.conversation`, `AppModel.canDeleteAssistantConversation`, and
-`ConversationSidebar.AssistantRoster.canDeleteConversation`), matching the server's `conversation_protected` refusal;
-unpinning restores delete eligibility immediately. Every active non-main conversation supports standing notes and
-knowledge-base project binding without needing legacy direction promotion (#40579).
+**Pinned** and custom sidebar tag groups (`conversation_groups`) form one unified single-slot resident grouping model
+(#31269, #44826, #45539, #45609): **Pinned** is the built-in top quick group (older pre-orthogonal hubs still show a
+separate **Directions** section), appearing in the manager's pin order only when there are pins to show, before custom
+sidebar tag groups, Waiting for You, and Recent. Each conversation appears in at most one sidebar slot (**Pinned**, one
+custom tag group, or **Recent**). Instant **Pin** / **Unpin** and direct **Move to group** / **New group…** actions work
+without an unpin-first hold: pinning a grouped conversation optimistically clears its sidebar group tags while keeping
+ordinary filter tags, and moving a pinned conversation into a custom group atomically unpins it while preserving
+continuous resident membership. Unpinning or leaving all sidebar groups exits resident leader membership without handing
+open tasks back to Main. Pinned conversations, active (unarchived) custom-group conversations, and active direction leads
+are protected from accidental deletion across iOS (`RemovalRules.conversation` and
+`AppModel.canDeleteAssistantConversation`, matching the server's `conversation_protected` / `grouped_protected` refusal);
+unpinning, removing from the group, or archiving restores delete eligibility immediately. Every active non-main
+conversation supports standing notes and knowledge-base project binding without needing legacy direction promotion
+(#40579).
 
 A direction is usually its leader conversation; since #8236
 it can instead be an outside reporting direction with no Persona conversation. Both kinds stay in the hub's order under
@@ -137,12 +143,12 @@ before the tree is read) the rows are plain. No leaders means no Directions head
   These chevrons say what they fold ("Agents of <to-do>", "Subagents of <Agent>"), not the bare title the row's own
   button says, with Expanded / Collapsed.
 - **Secretary and ordinary conversation task trees** (书记官 & unpinned/pinned chats): the main conversation's row stands for
-  the secretary group (#4331), and when **Expand tasks & agents in sidebar** (`sidebar.conversationTree`, **on by default** on iOS
-  and standalone macOS; reversible anytime in Settings › Appearance › Icons & Navigation and saved only on this device) is enabled,
-  the client requests `GET /api/v1/assistant/directions/tree?conversation_homes=1` so Main Chat and ordinary conversations show
-  working progress rings and fold open inline to their open tasks and Agents (`AppModel.sidebarConversationTree`,
-  `ConversationSidebar.project`). Turning the switch off persists `false` locally and immediately restores the compact classic
-  sidebar without changing hub state; secretary to-dos remain in the To-dos and Agents pages' Pinned grouping.
+  the secretary group (#4331). On iOS (#50728), inline conversation task-tree expansion is permanently off: iOS always
+  requests `GET /api/v1/assistant/directions/tree` without `conversation_homes=1` (ignoring any legacy
+  `sidebar.conversationTree` key in `UserDefaults`), Main Chat and unpinned chats stay compact single-row entries, and
+  only pinned directions expand inline; secretary to-dos remain in the To-dos and Agents pages' Pinned grouping.
+  Standalone macOS keeps its own **Expand tasks & agents in sidebar** preference (`sidebar.conversationTree`,
+  `ConversationSidebar.project`) using the shared `APIClient.directionsTree(conversationHomes:)` interface.
 - **Filed sessions and All ›** (#11516): while the hub lists `direction_sessions` and the app holds the default manager's
   tree (`DirectionFilings.shows`), the open row lists after its to-dos the tree's `sessions`, the live sessions the owner
   filed there or its leader opened (`working` or `needs_you`), what needs you first, then the newest added (the hub

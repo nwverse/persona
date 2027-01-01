@@ -11,8 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -24,7 +29,7 @@ func TestSupervisionPolicyUsesTaskKernelWithSavedOptOut(t *testing.T) {
 	const kernelRule = "Use bare `task_review(verdict=\"accepted\")` after absorbing `audience: autonomous` research or review findings, or independently verifying merged engineering PRs (including Web/UI). " +
 		"Use `needs_user` for owner decisions. Use `user_check: true` only for results the owner must read or confirm (`audience: human` reports, design evaluations, requested personal review) or active-work close confirmation."
 	role := supervisionrole.RoleMain()
-	legacyProfile := Settings{TasksKernel: labsPreference{state: labsOff}}
+	legacyProfile := Settings{Retired: savedtest.Retired("tasks_kernel", false)}
 	if got := legacyProfile.supervisionPolicyFor(role); !strings.Contains(got, kernelRule) || supervisionPolicy(role) != got {
 		t.Error("the Task Kernel user_check rule must apply to a saved opt-out")
 	}
@@ -108,13 +113,6 @@ func TestSupervisionInstructionsDispatchIsolation(t *testing.T) {
 	s.todos.todos[todo.ID].DoneAt = &now
 	s.todos.mu.Unlock()
 	failSupervisionIf(t, mustSupervisionInstructions(t, s, ctx, "server", "side") != prompts.RenderSupervisionSafety(), "side chat policy changed when its last task closed")
-}
-
-func TestSupervisionRoleKeyIsJSONSafeAndUnambiguous(t *testing.T) {
-	if key := supervisionRoleKey("server", "conv1"); strings.ContainsRune(key, '\x00') {
-		t.Fatalf("PostgreSQL jsonb rejects this object key: %q", key)
-	}
-	failSupervisionIf(t, supervisionRoleKey("a", "bc") == supervisionRoleKey("ab", "c"), "machine and conversation ids have an ambiguous concatenation")
 }
 
 func TestSupervisionRoleRefusedIdleSendRestoresLegacyBaseline(t *testing.T) {
@@ -293,12 +291,12 @@ func TestRelayAcknowledgementAndSilentSupervisionInstructions(t *testing.T) {
 				t.Fatal("shared assistant instructions lack the local-only relay acknowledgement rule")
 			}
 
-			relay := relayMsg{From: "sender", FromTitle: "Example conversation", Tool: "conversation_send", Text: "The report is ready for reference."}
-			requireSupervisionOK(t, s.deliverRelay(ctx, "server", id, relay))
+			sent := relay.Message{From: "sender", FromTitle: "Example conversation", Tool: "conversation_send", Text: "The report is ready for reference."}
+			requireSupervisionOK(t, s.deliverRelay(ctx, "server", id, sent))
 			send := f.sends[len(f.sends)-1]
 			failSupervisionIf(t, send[holdPushesParam] == true || !strings.Contains(send["text"].(string), relayHeader), "conversation relay lost its legacy header or was dispatched as supervision")
 
-			event := relayMsg{Tool: superviseTool, Text: "Synthetic supervision event."}
+			event := relay.Message{Tool: relay.SuperviseTool, Text: "Synthetic supervision event."}
 			requireSupervisionOK(t, s.deliverRelay(ctx, "server", id, event))
 			send = f.sends[len(f.sends)-1]
 			if send[holdPushesParam] != true || strings.Contains(send["text"].(string), relayHeader) ||
@@ -316,7 +314,7 @@ func TestSupervisionInstructionsRegisteredSideWithoutTasksCarriesSafety(t *testi
 	f := newFakeHub().withMachine()
 	s := newServiceOn(t, f, &memStore{})
 	f.setSessions("server", proto.Session{SessionID: "side", Assistant: true, Status: proto.StatusIdle})
-	if err := s.recordAcceptedSupervisionRole(ctx, "server", "side", supervisionrole.RoleSide()); err != nil {
+	if err := s.directions().RecordAcceptedRole(ctx, "server", "side", supervisionrole.RoleSide()); err != nil {
 		t.Fatalf("register side role: %v", err)
 	}
 	s.todos.mu.Lock()
@@ -396,7 +394,7 @@ func TestLeaderStuckTargetHasItsPolicy(t *testing.T) {
 	s.todos.todos[todo.ID].Supervision.SupervisorSource = "plan"
 	s.todos.mu.Unlock()
 	cfg := s.settings(context.Background())
-	to := s.digestTo(context.Background(), cfg, superviseSignal{Todo: todo.ID, Kind: sigLeaderStuck})
+	to := s.digestTo(context.Background(), cfg, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigLeaderStuck})
 	if to != cfg.Main || !strings.Contains(supervisionPolicy(supervisionrole.RoleMain()), "- `leader_stuck`:") {
 		t.Fatalf("leader_stuck must reach main with a matching policy, got %q", to)
 	}
@@ -417,17 +415,17 @@ func TestStyleInstructionsNeverInjected(t *testing.T) {
 	rows := map[string]string{"conv1": "owner", "lead1": "owner", "side": "owner", "aside": "owner", "routine": "owner",
 		"twin": "cleared", "larkagent": "outward", "ext": "outward", "background": "cleared", "taskworker": "cleared",
 		"guest": "cleared", "spawned": "cleared", "worker": "", "gone": "", "noorigin": "cleared"}
-	origins := map[string][3]string{"side": {OriginUser}, "aside": {OriginAside, "conv1"}, "routine": {OriginTask, "t1"},
-		"twin": {OriginInbox, "item1"}, "larkagent": {OriginLarkAgent, "", "example-lark"}, "ext": {OriginExtension, "", "notes"},
-		"background": {OriginTask}, "taskworker": {OriginTask}, "guest": {OriginChannel, "feishu"}, "spawned": {OriginSpawned}}
+	origins := map[string][3]string{"side": {conversationhistory.OriginUser}, "aside": {conversationhistory.OriginAside, "conv1"}, "routine": {conversationhistory.OriginTask, "t1"},
+		"twin": {conversationhistory.OriginInbox, "item1"}, "larkagent": {conversationhistory.OriginLarkAgent, "", "example-lark"}, "ext": {conversationhistory.OriginExtension, "", "notes"},
+		"background": {conversationhistory.OriginTask}, "taskworker": {conversationhistory.OriginTask}, "guest": {conversationhistory.OriginChannel, "feishu"}, "spawned": {conversationhistory.OriginSpawned}}
 	fd := newFleetDevs() // with devices the manager reads its nodes' lists, an assistant conversation by its directory
 	fd.add("server", "server")
 	nodes := &styleNodes{fleetDevs: fd}
 	s.devs = nodes
-	m, _ := s.fleetMachine("server")
+	m, _ := s.fleetMachineByID("server", false)
 	var list []proto.Session
 	for id := range rows {
-		if o, cwd := origins[id], m.assistantCwd(); id != "gone" {
+		if o, cwd := origins[id], m.AssistantCwd(); id != "gone" {
 			if id == "worker" {
 				cwd = "/code/app"
 			}
@@ -522,9 +520,12 @@ func TestStyleInstructionsNeverInBriefsRelaysOrA2A(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "background", "server" })
 	f.mu.Lock()
 	f.hello.Agents.Dispatch.Enabled, f.known["background"] = &on, true
-	f.sessions["mac"] = []proto.Session{{SessionID: "caller-0001", Title: "fix the build", Status: proto.StatusWorking, Cwd: "/code/app"}}
+	callerRow := proto.Session{SessionID: "caller-0001", MachineID: "mac", Title: "fix the build", Status: proto.StatusWorking, Cwd: "/code/app"}
+	f.sessions["mac"] = []proto.Session{callerRow}
 	f.mu.Unlock()
-	fd := styleFleet(s, "server", proto.Session{SessionID: "conv1"}, proto.Session{SessionID: "background", Origin: OriginTask})
+	fd := styleFleet(s, "server", proto.Session{SessionID: "conv1"}, proto.Session{SessionID: "background", Origin: conversationhistory.OriginTask})
+	fd.add("mac", "mac")
+	fd.setSessions("mac", []proto.Session{callerRow})
 	lastSend := func(id string) (last map[string]any) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -537,7 +538,7 @@ func TestStyleInstructionsNeverInBriefsRelaysOrA2A(t *testing.T) {
 	}
 	// 1. A supervision event to the main chat and to the background supervisor.
 	for _, to := range []string{"conv1", "background"} {
-		requireSupervisionOK(t, s.deliverRelay(ctx, "server", to, relayMsg{Tool: superviseTool, Text: "Synthetic supervision " + to, At: time.Now().UTC()}))
+		requireSupervisionOK(t, s.deliverRelay(ctx, "server", to, relay.Message{Tool: relay.SuperviseTool, Text: "Synthetic supervision " + to, At: time.Now().UTC()}))
 		p := lastSend(to)
 		text, _ := p["text"].(string)
 		if !strings.Contains(text, "Synthetic supervision "+to) || strings.Contains(text, "TONE-SENTINEL") {
@@ -558,7 +559,9 @@ func TestStyleInstructionsNeverInBriefsRelaysOrA2A(t *testing.T) {
 		}
 	}
 	mcp("server", "conv1", "agent_start", `{"machine":"box","cwd":"/code/app","prompt":"Inspect the build"}`, true)
-	mcp("mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"run the Linux tests"}`, false)
+	if res := dispatchCall(s, "mac", "caller-0001", "dispatch_start", `{"machine":"box","cwd":"/code/app","prompt":"run the Linux tests"}`); res.IsError {
+		t.Fatalf("dispatch_start: %s", resultText(res))
+	}
 	fd.add("box", "box") // after the starts: from here box's list is its node's
 	fd.setSessions("box", []proto.Session{{SessionID: "agent-0001", Status: proto.StatusIdle, Cwd: "/code/app"}})
 	mcp("server", "conv1", "agent_send", `{"machine":"box","session_id":"agent-0001","text":"Please also add a test."}`, true)
@@ -584,7 +587,7 @@ func TestStyleInstructionsNeverInBriefsRelaysOrA2A(t *testing.T) {
 	fd.setSessions(caller.Ref.Machine, []proto.Session{{SessionID: caller.Ref.Session, Status: proto.StatusWorking, Agent: "codex"}})
 	raw, _ := json.Marshal(map[string]any{"machine_id": target.Machine, "session_id": target.Session, "message_id": "wake-1", "text": "Please summarize the build status."})
 	res := s2.a2aTool(ctx, caller.Ref, "a2a_send", raw)
-	var view a2aTaskView
+	var view assistantwire.A2ATaskView
 	if res.IsError || json.Unmarshal([]byte(resultText(res)), &view) != nil {
 		t.Fatalf("a2a_send: %s", resultText(res))
 	}
@@ -606,7 +609,10 @@ func TestGuidedSlimPreparesMainPolicyWithoutChangingAuthority(t *testing.T) {
 	s, f := newQuietService(t)
 	full := mustSupervisionRole(t, supervisionrole.RoleMain())
 	for _, slim := range []bool{false, true, false} {
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy, v.PromptRuntimeSlim = orchestrationGuided, &slim })
+		setSettings(t, s, func(v *Settings) {
+			v.Permissions = savedtest.Guided(v.Permissions)
+			v.Prompt.Turn(promptprofile.RuntimeSlimKey, slim)
+		})
 		if _, err := s.prepare(t.Context(), "server"); err != nil {
 			t.Fatal(err)
 		}

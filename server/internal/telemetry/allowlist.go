@@ -243,14 +243,20 @@ var (
 // written (to the node's look at the transcript after typing, for a terminal's Claude: Wrote), under the hub's
 // message.send, with each phase on the way as its milliseconds since the node received it.
 var (
-	spanNode = listedSpan("message.node")
+	spanNode             = listedSpan("message.node")
+	SpanNodeSessionItems = listedSpan("session.items")
+	SpanNodeSessionInfo  = listedSpan("session.info")
+	SpanNodeMachineHerdr = listedSpan("machine.herdr")
 
 	nodePhaseKeys = listedPhases("persona.node.t.", "checkpoint_waited", "typing_locked", "model_checked",
-		"agent_resolved", "profile_selected", "files_selected", "auth_checked", "preflight_done", "lifecycle_locked",
+		"agent_resolved", "profile_selected", "files_selected", "auth_checked", "preflight_done",
+		"codex_runner_requested", "codex_runner_started", "codex_initialized", "codex_thread_requested", "codex_thread_opened",
+		"codex_registered", "codex_handshake", "codex_spawn_ready", "codex_turn_sent", "codex_input_accepted",
+		"codex_list_wait", "codex_list_wait_done", "lifecycle_locked",
 		"catalog_checked", "policy_checked", "context_received", "preparation_joined", "start_attempt_failed", phaseInputWritten,
 		phaseConfirmed, phaseUnconfirmed, phaseRuntimeCalled, phaseRuntimeAnswered, "runtime_turn", "runtime_credentials",
 		"runtime_worker", "runtime_process", "runtime_session", "runtime_sent")
-	// the way the send went in (Via): the assistant's own session (assistantSend), a Codex app-server's turn or queue,
+	// the way the send went in (Via): the assistant's own session (admitAssistant), a Codex app-server's turn or queue,
 	// the desktop app, an outside Claude's inbox, a runtime, typed into a terminal
 	keyNodeRoute = listed(key{name: "persona.node.route", kind: kindEnum,
 		values: []string{"assistant", "codex_app", "desktop_app", "outside", "runtime", "terminal"}})
@@ -263,6 +269,32 @@ var (
 
 	metricRelayPulls = listedMetric(metricDef{name: "persona.relay.pulls", unit: "{pull}", kind: "counter",
 		desc: "A manager's pulls of its nodes' spans, by what each pull got", keys: []key{keyRelayOutcome}})
+)
+
+// Memory assembly and source refresh: only coarse receiver, scene, reason and outcome classes. Entry ids, session
+// ids, space slugs, contribution names, generations and reason text are log fields at most, never metric labels.
+var (
+	keyMemoryReceiver = listed(key{name: "receiver", kind: kindEnum, values: []string{"main", "leader", "other"}})
+	keyMemoryScene    = listed(key{name: "scene", kind: kindEnum, values: []string{"owner_main", "owner_leader",
+		"owner_private_space", "work_space", "dev_agent_handoff", "outward", "lockscreen_push", "third_party_ext", "unknown", "other"}})
+	keyMemoryResult = listed(key{name: "result", kind: kindEnum, values: []string{"accepted", "duplicate", "stale", "invalid"}})
+	keyMemoryReason = listed(key{name: "reason", kind: kindEnum, values: []string{"cold", "event", "generation_changed",
+		"fallback_ttl", "day_rollover", "retry", "unknown", "other"}})
+	keyMemoryOutcome = listed(key{name: "outcome", kind: kindEnum, values: []string{"ok", "partial", "failed", "discarded"}})
+
+	memoryStandingKeys = []key{keyMemoryReceiver, keyMemoryScene}
+	memoryRefreshKeys  = []key{keyMemoryReason, keyMemoryOutcome}
+
+	metricMemoryStandingBytes = listedMetric(metricDef{name: "persona.memory.standing.bytes", unit: "By", kind: "histogram",
+		desc: "Rendered bytes of the full standing-memory section, by receiver and caller scene", keys: memoryStandingKeys})
+	metricMemoryStandingOver = listedMetric(metricDef{name: "persona.memory.standing.over_limit", unit: "{section}", kind: "counter",
+		desc: "Standing sections above their warning threshold; every entry is still sent", keys: memoryStandingKeys})
+	metricMemoryChanged = listedMetric(metricDef{name: "persona.memory.changed", unit: "{notification}", kind: "counter",
+		desc: "Hub handling of memory.changed notifications, by result", keys: []key{keyMemoryResult}})
+	metricMemoryPulls = listedMetric(metricDef{name: "persona.memory.entries.pulls", unit: "{refresh}", kind: "counter",
+		desc: "Merged memory-source refreshes, by trigger reason and outcome", keys: memoryRefreshKeys})
+	metricMemoryCacheRefresh = listedMetric(metricDef{name: "persona.memory.cache.refresh", unit: "{refresh}", kind: "counter",
+		desc: "Memory batch-cache read completions, by trigger reason and outcome", keys: memoryRefreshKeys})
 )
 
 // A node's spans its manager pulls (nodespans.go) carry which of the user's computers they came from as a keyed hash

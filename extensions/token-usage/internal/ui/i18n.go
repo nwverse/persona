@@ -77,6 +77,8 @@ type texts struct {
 
 	// Budgets
 	budgetsReadErr  string
+	budgetsWriteErr string
+	usageReadErr    string
 	noBudgetsTitle  string
 	noBudgetsDetail string
 	daily           string
@@ -94,6 +96,13 @@ type texts struct {
 	errLimitInt     string
 	errInvalidSpan  string
 	errInvalidLimit string
+
+	// Budget pace forecast
+	paceAtRiskFmt    string
+	paceOnTrackFmt   string
+	paceInsufficient string
+	paceTimeFmt      string
+	paceWeekTimeFmt  string
 
 	// Gateways
 	gatewaysTitle string
@@ -186,7 +195,9 @@ var zhTexts = &texts{
 	csvEmptyIntro:     "最近 %d 天、按上面的筛选没有用量，下面只有表头。",
 	csvTruncated:      "内容太长，这里只显示了前 %d 行（共 %d 行）。把时间范围改短或加上筛选，可以分几次复制完。",
 
-	budgetsReadErr:  "预算读不出来：",
+	budgetsReadErr:  "暂时无法读取预算，请检查数据后重试。",
+	budgetsWriteErr: "暂时无法保存预算，请检查数据后重试。",
+	usageReadErr:    "暂时无法读取用量记录，请检查数据后重试。",
 	noBudgetsTitle:  "还没有设预算",
 	noBudgetsDetail: "在下面选一个模型（或全部模型）和每日或每周，填上 token 上限，再点“保存预算”。用到八成和用满时，会各提醒你一次。",
 	daily:           "每日",
@@ -204,6 +215,12 @@ var zhTexts = &texts{
 	errLimitInt:     "上限要填一个整数",
 	errInvalidSpan:  budget.ErrInvalidSpan.Error(),
 	errInvalidLimit: budget.ErrInvalidLimit.Error(),
+
+	paceAtRiskFmt:    "按当前速度预计本期约 %s，约 %s 用完",
+	paceOnTrackFmt:   "按当前速度预计本期约 %s（在预算内）",
+	paceInsufficient: "周期刚开始，暂不预测",
+	paceTimeFmt:      "15:04",
+	paceWeekTimeFmt:  "1月2日 15:04",
 
 	gatewaysTitle: "网关账号额度",
 	gatewaysEmpty: "暂无网关账号额度信息。",
@@ -294,7 +311,9 @@ var enTexts = &texts{
 	csvEmptyIntro:     "No usage in the last %d days with the filters above; only the header is shown below.",
 	csvTruncated:      "Output is too long; showing the first %d of %d rows. Narrow the date range or add filters to copy in batches.",
 
-	budgetsReadErr:  "Could not read budgets: ",
+	budgetsReadErr:  "Could not read budgets right now. Check the saved data and try again.",
+	budgetsWriteErr: "Could not update budgets right now. Check the saved data and try again.",
+	usageReadErr:    "Could not read usage history right now. Check the saved data and try again.",
 	noBudgetsTitle:  "No budgets set",
 	noBudgetsDetail: `Choose a model (or All models) and Daily or Weekly below, enter a token limit, and click "Save budget". You will be notified once at 80% and once at 100%.`,
 	daily:           "Daily",
@@ -312,6 +331,12 @@ var enTexts = &texts{
 	errLimitInt:     "Limit must be a whole number",
 	errInvalidSpan:  "Budget period must be day or week",
 	errInvalidLimit: "Budget limit must be greater than 0",
+
+	paceAtRiskFmt:    "At this pace, projected %s this period; runs out around %s",
+	paceOnTrackFmt:   "At this pace, projected %s this period (within budget)",
+	paceInsufficient: "Period just started; no forecast yet",
+	paceTimeFmt:      "15:04",
+	paceWeekTimeFmt:  "Jan 2 15:04",
 
 	gatewaysTitle: "Gateway Account Quotas",
 	gatewaysEmpty: "No gateway account quota data.",
@@ -341,14 +366,34 @@ var enTexts = &texts{
 	prevDataBelow:      " Showing previously collected data below.",
 }
 
+// jaTexts keeps the existing Chinese baseline for strings not yet translated into Japanese and carries Japanese copy
+// for the budget pace forecast added to the budget tab.
+var jaTexts = func() *texts {
+	t := *zhTexts
+	t.paceAtRiskFmt = "現在のペースでは期間内に約 %s、%s ごろに予算を使い切ります"
+	t.paceOnTrackFmt = "現在のペースでは期間内に約 %s（予算内）"
+	t.paceInsufficient = "期間が始まったばかりのため、まだ予測できません"
+	t.paceTimeFmt = "15:04"
+	t.paceWeekTimeFmt = "1月2日 15:04"
+	return &t
+}()
+
 func isEnglish(locale string) bool {
 	l := strings.ToLower(strings.TrimSpace(locale))
 	return l == "en" || strings.HasPrefix(l, "en-") || strings.HasPrefix(l, "en_")
 }
 
+func isJapanese(locale string) bool {
+	l := strings.ToLower(strings.TrimSpace(locale))
+	return l == "ja" || strings.HasPrefix(l, "ja-") || strings.HasPrefix(l, "ja_")
+}
+
 func textsFor(locale string) *texts {
 	if isEnglish(locale) {
 		return enTexts
+	}
+	if isJapanese(locale) {
+		return jaTexts
 	}
 	return zhTexts
 }
@@ -395,6 +440,34 @@ func (t *texts) budgetProgressDetail(used, limit int64, ratioText string) string
 		return formatTokens(used) + " / " + formatTokens(limit) + " (" + ratioText + ")"
 	}
 	return formatTokens(used) + " / " + formatTokens(limit) + "（" + ratioText + "）"
+}
+
+// budgetPaceLine is the short forecast under a budget row. It is empty when there is nothing to add: an exceeded
+// budget already shows its over-limit ratio, and invalid or unreadable results carry no forecast.
+func (t *texts) budgetPaceLine(s budget.Status, loc *time.Location) string {
+	switch s.PaceStatus {
+	case budget.PaceAtRisk:
+		if s.ProjectedTotal == nil || s.ProjectedExhaustionAt == "" {
+			return ""
+		}
+		at, err := time.Parse(time.RFC3339, s.ProjectedExhaustionAt)
+		if err != nil {
+			return ""
+		}
+		layout := t.paceTimeFmt
+		if s.Budget.Span == budget.Weekly {
+			layout = t.paceWeekTimeFmt
+		}
+		return fmt.Sprintf(t.paceAtRiskFmt, formatTokens(*s.ProjectedTotal), at.In(loc).Format(layout))
+	case budget.PaceOnTrack:
+		if s.ProjectedTotal == nil {
+			return ""
+		}
+		return fmt.Sprintf(t.paceOnTrackFmt, formatTokens(*s.ProjectedTotal))
+	case budget.PaceInsufficientData:
+		return t.paceInsufficient
+	}
+	return ""
 }
 
 func (t *texts) lastAttempt(at time.Time, loc *time.Location) string {
@@ -445,11 +518,14 @@ func (t *texts) budgetSetError(err error) string {
 	if err == nil {
 		return ""
 	}
+	if errors.Is(err, errLimitNotInt) {
+		return t.errLimitInt
+	}
 	if errors.Is(err, budget.ErrInvalidSpan) {
 		return t.errInvalidSpan
 	}
 	if errors.Is(err, budget.ErrInvalidLimit) {
 		return t.errInvalidLimit
 	}
-	return err.Error()
+	return t.budgetsWriteErr
 }

@@ -313,7 +313,7 @@ public nonisolated struct CoreTaskWorking: Codable, Hashable, Sendable {
 /// What a needs_you task asks of the owner (#38669), the kinds of the To-dos view's asks (todo-view.schema.json
 /// OwnerAskKind). The task's own asks: decision, verify (check the result), retry (a start that failed), signin,
 /// steps_proposed, duplicate. Its Agent's asks: question, plan (approve its plan), tool (approve a tool), secret,
-/// form. A kind the manager does not know leaves needs out.
+/// form, terminal (it waits in its terminal). A kind the manager does not know leaves needs out.
 /// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
 public nonisolated enum CoreTaskNeedsKind: Codable, Hashable, Sendable {
     case decision
@@ -327,10 +327,11 @@ public nonisolated enum CoreTaskNeedsKind: Codable, Hashable, Sendable {
     case tool
     case secret
     case form
+    case terminal
     /// A value this app does not know, kept as it came.
     case unknown(String)
 
-    public static let all: [CoreTaskNeedsKind] = [.decision, .verify, .retry, .signin, .stepsProposed, .duplicate, .question, .plan, .tool, .secret, .form]
+    public static let all: [CoreTaskNeedsKind] = [.decision, .verify, .retry, .signin, .stepsProposed, .duplicate, .question, .plan, .tool, .secret, .form, .terminal]
 
     public init(rawValue: String) {
         switch rawValue {
@@ -345,6 +346,7 @@ public nonisolated enum CoreTaskNeedsKind: Codable, Hashable, Sendable {
         case "tool": self = .tool
         case "secret": self = .secret
         case "form": self = .form
+        case "terminal": self = .terminal
         default: self = .unknown(rawValue)
         }
     }
@@ -362,6 +364,7 @@ public nonisolated enum CoreTaskNeedsKind: Codable, Hashable, Sendable {
         case .tool: "tool"
         case .secret: "secret"
         case .form: "form"
+        case .terminal: "terminal"
         case .unknown(let raw): raw
         }
     }
@@ -446,6 +449,43 @@ public nonisolated enum CoreTaskPriority: Codable, Hashable, Sendable {
     }
 }
 
+/// What a stored row is besides an ordinary task or personal item. The todos.kind column stores only the empty string
+/// (an ordinary row, omitted on the wire) or concern (constraint todos_kind_check): the main conversation's concern
+/// note, which is not a request to sync.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum CoreTaskKind: Codable, Hashable, Sendable {
+    case concern
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [CoreTaskKind] = [.concern]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "concern": self = .concern
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .concern: "concern"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+        if case .unknown = self { TaskCoreWireDefects.unknownEnum?("CoreTaskKind", raw) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 /// Whether an independent check supports this criterion or it was only reported met.
 /// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
 public nonisolated enum TaskProgressVerification: Codable, Hashable, Sendable {
@@ -510,6 +550,266 @@ public nonisolated struct TaskStoryProgress: Codable, Hashable, Sendable {
     }
 }
 
+/// The recorded reason a task or session could not start.
+/// It encodes as the bare string.
+public nonisolated struct TaskStartError: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// The stored stage vocabulary, such as code or general.
+/// It encodes as the bare string.
+public nonisolated struct TaskStageKind: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// The chat within the task's bound channel.
+/// It encodes as the bare string.
+public nonisolated struct TaskChatID: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// The blocking task ID, or an empty string when the reader cannot see it.
+/// It encodes as the bare string.
+public nonisolated struct TaskPrerequisiteID: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+public nonisolated struct TaskPlanningAgent: Codable, Hashable, Sendable {
+    public var machineId: MachineID
+    public var sessionId: SessionID
+    public var title: String
+    public var cwd: String
+    public var linkedAt: String
+    public var releasedAt: String?
+    public var dismissedAt: String?
+    public var startError: TaskStartError?
+
+    public init(machineId: MachineID = MachineID(""), sessionId: SessionID = SessionID(""), title: String = "", cwd: String = "", linkedAt: String = "", releasedAt: String? = nil, dismissedAt: String? = nil, startError: TaskStartError? = nil) {
+        self.machineId = machineId
+        self.sessionId = sessionId
+        self.title = title
+        self.cwd = cwd
+        self.linkedAt = linkedAt
+        self.releasedAt = releasedAt
+        self.dismissedAt = dismissedAt
+        self.startError = startError
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case machineId = "machine_id"
+        case sessionId = "session_id"
+        case title
+        case cwd
+        case linkedAt = "linked_at"
+        case releasedAt = "released_at"
+        case dismissedAt = "dismissed_at"
+        case startError = "start_error"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.machineId = try c.decode(MachineID.self, forKey: .machineId)
+        self.sessionId = try c.decode(SessionID.self, forKey: .sessionId)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.cwd = try c.decode(String.self, forKey: .cwd)
+        self.linkedAt = try c.decode(String.self, forKey: .linkedAt)
+        self.releasedAt = try c.decodeIfPresent(String.self, forKey: .releasedAt)
+        self.dismissedAt = try c.decodeIfPresent(String.self, forKey: .dismissedAt)
+        self.startError = try c.decodeIfPresent(TaskStartError.self, forKey: .startError)
+    }
+}
+
+public nonisolated struct TaskPlanningThread: Codable, Hashable, Sendable {
+    public var channel: String
+    public var chatId: TaskChatID
+
+    public init(channel: String = "", chatId: TaskChatID = TaskChatID("")) {
+        self.channel = channel
+        self.chatId = chatId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case channel
+        case chatId = "chat_id"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.channel = try c.decode(String.self, forKey: .channel)
+        self.chatId = try c.decode(TaskChatID.self, forKey: .chatId)
+    }
+}
+
+public nonisolated struct TaskPlanningLink: Codable, Hashable, Sendable {
+    public var todoId: TaskID
+    public var continues: TaskID?
+    public var supersededBy: TaskID?
+
+    public init(todoId: TaskID = TaskID(""), continues: TaskID? = nil, supersededBy: TaskID? = nil) {
+        self.todoId = todoId
+        self.continues = continues
+        self.supersededBy = supersededBy
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case todoId = "todo_id"
+        case continues
+        case supersededBy = "superseded_by"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.todoId = try c.decode(TaskID.self, forKey: .todoId)
+        self.continues = try c.decodeIfPresent(TaskID.self, forKey: .continues)
+        self.supersededBy = try c.decodeIfPresent(TaskID.self, forKey: .supersededBy)
+    }
+}
+
+public nonisolated struct TaskPlanning: Codable, Hashable, Sendable {
+    public var notes: String
+    public var after: [TaskID]
+    public var agents: [TaskPlanningAgent]
+    /// A hidden blocker keeps its position as an empty string.
+    public var prerequisiteBlockers: [TaskPrerequisiteID]
+    public var requireAcceptedAfter: Bool
+    /// False when the reader cannot see all dependencies. Do not start dependent work or replace the dependency list
+    /// in that case.
+    public var dependenciesComplete: Bool
+    public var startError: TaskStartError?
+    public var stage: String?
+    public var stageKind: TaskStageKind?
+    public var prUrl: String?
+    /// A previously stored date without a time.
+    public var dueDate: String?
+    public var thread: TaskPlanningThread?
+    public var lineage: [TaskPlanningLink]?
+
+    public init(notes: String = "", after: [TaskID] = [], agents: [TaskPlanningAgent] = [], prerequisiteBlockers: [TaskPrerequisiteID] = [], requireAcceptedAfter: Bool = false, dependenciesComplete: Bool = false, startError: TaskStartError? = nil, stage: String? = nil, stageKind: TaskStageKind? = nil, prUrl: String? = nil, dueDate: String? = nil, thread: TaskPlanningThread? = nil, lineage: [TaskPlanningLink]? = nil) {
+        self.notes = notes
+        self.after = after
+        self.agents = agents
+        self.prerequisiteBlockers = prerequisiteBlockers
+        self.requireAcceptedAfter = requireAcceptedAfter
+        self.dependenciesComplete = dependenciesComplete
+        self.startError = startError
+        self.stage = stage
+        self.stageKind = stageKind
+        self.prUrl = prUrl
+        self.dueDate = dueDate
+        self.thread = thread
+        self.lineage = lineage
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case notes
+        case after
+        case agents
+        case prerequisiteBlockers = "prerequisite_blockers"
+        case requireAcceptedAfter = "require_accepted_after"
+        case dependenciesComplete = "dependencies_complete"
+        case startError = "start_error"
+        case stage
+        case stageKind = "stage_kind"
+        case prUrl = "pr_url"
+        case dueDate = "due_date"
+        case thread
+        case lineage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.notes = try c.decode(String.self, forKey: .notes)
+        self.after = try c.decode([TaskID].self, forKey: .after)
+        self.agents = try c.decode([TaskPlanningAgent].self, forKey: .agents)
+        self.prerequisiteBlockers = try c.decode([TaskPrerequisiteID].self, forKey: .prerequisiteBlockers)
+        self.requireAcceptedAfter = try c.decode(Bool.self, forKey: .requireAcceptedAfter)
+        self.dependenciesComplete = try c.decode(Bool.self, forKey: .dependenciesComplete)
+        self.startError = try c.decodeIfPresent(TaskStartError.self, forKey: .startError)
+        self.stage = try c.decodeIfPresent(String.self, forKey: .stage)
+        self.stageKind = try c.decodeIfPresent(TaskStageKind.self, forKey: .stageKind)
+        self.prUrl = try c.decodeIfPresent(String.self, forKey: .prUrl)
+        self.dueDate = try c.decodeIfPresent(String.self, forKey: .dueDate)
+        self.thread = try c.decodeIfPresent(TaskPlanningThread.self, forKey: .thread)
+        self.lineage = try c.decodeIfPresent([TaskPlanningLink].self, forKey: .lineage)
+    }
+}
+
 public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
     public var id: TaskID
     public var manager: TaskManagerID
@@ -561,10 +861,34 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
     /// The slug of the project the task belongs to; absent when it belongs to no project.
     public var project: String?
     /// The effective direction id after the same explicit, supervisor, origin and parent-chain resolution as the
-    /// To-dos board; absent when the task resolves to no direction.
+    /// To-dos board; absent when the task resolves to no direction. Withheld from extension tokens, matching the
+    /// legacy /todos list.
     public var effectiveDirectionId: ConversationID?
     /// The label of effective_direction_id from the owner's direction settings; absent when no label is known.
+    /// Withheld from extension tokens.
     public var effectiveDirectionName: String?
+    /// The task's explicit direction membership (the stored direction_id), independent of the
+    /// supervisor/origin/parent-chain resolution behind effective_direction_id. Present for extension tokens as on
+    /// the legacy /todos route; an id of a direction the token cannot see is not named by the direction list.
+    public var directionId: ConversationID?
+    /// Monotonic server-owned state revision advanced on every committed edit or lifecycle transition (#39867).
+    /// Omitted when zero or from older managers; pass it as expected_version on PATCH for optimistic concurrency
+    /// control.
+    public var stateRevision: Int64?
+    /// The hub verified the owner asked for this task in an app or a message of theirs. Set by the hub alone;
+    /// extensions cannot set it. Absent when false or from older managers.
+    public var ownerRequested: Bool?
+    /// Set to concern on the main conversation's concern note; absent for ordinary tasks and personal items.
+    public var kind: CoreTaskKind?
+    /// The Inbox row the task was made from; absent when it did not originate from the Inbox. The value is an Inbox
+    /// id, not a task id.
+    public var inboxItem: InboxItemID?
+    /// The source task this one was split from; absent when none. Withheld from an extension token when that source
+    /// task is not shown to it, matching the legacy /todos route.
+    public var splitFrom: TaskID?
+    /// The task this one was merged into; absent when not merged. Withheld from an extension token when that target
+    /// task is not shown to it, matching the legacy /todos route.
+    public var mergedInto: TaskID?
     /// The conversation that started the task, when it has one. Absent for a task started outside a conversation and
     /// from an older manager.
     public var origin: ConversationID?
@@ -586,8 +910,10 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
     public var failedStartSuperseded: Bool?
     /// Server close blocker; absent when completion is allowed or the task is closed.
     public var closeGuard: TodoCloseGuard?
+    /// Present on every row only when the list request includes planning.
+    public var planning: TaskPlanning?
 
-    public init(id: TaskID = TaskID(""), manager: TaskManagerID = TaskManagerID(""), title: TaskTitle = TaskTitle(""), phase: CoreTaskPhase = .unknown(""), updatedAt: String = "", wait: CoreTaskWait? = nil, idle: CoreTaskIdle? = nil, working: CoreTaskWorking? = nil, needs: CoreTaskNeeds? = nil, freshness: String? = nil, freshnessReason: String? = nil, freshnessCheckedAt: String? = nil, storyProgress: TaskStoryProgress? = nil, rolePipeline: RolePipelineSummary? = nil, createdAt: String? = nil, doneBy: String? = nil, doneReason: String? = nil, cancelledReason: String? = nil, reopenedAt: String? = nil, doneAt: String? = nil, cancelledAt: String? = nil, dueAt: String? = nil, seenAt: String? = nil, partOf: TaskID? = nil, project: String? = nil, effectiveDirectionId: ConversationID? = nil, effectiveDirectionName: String? = nil, origin: ConversationID? = nil, supervisor: ConversationID? = nil, askPending: Bool? = nil, quiet: Bool? = nil, priority: CoreTaskPriority? = nil, failedStartSuperseded: Bool? = nil, closeGuard: TodoCloseGuard? = nil) {
+    public init(id: TaskID = TaskID(""), manager: TaskManagerID = TaskManagerID(""), title: TaskTitle = TaskTitle(""), phase: CoreTaskPhase = .unknown(""), updatedAt: String = "", wait: CoreTaskWait? = nil, idle: CoreTaskIdle? = nil, working: CoreTaskWorking? = nil, needs: CoreTaskNeeds? = nil, freshness: String? = nil, freshnessReason: String? = nil, freshnessCheckedAt: String? = nil, storyProgress: TaskStoryProgress? = nil, rolePipeline: RolePipelineSummary? = nil, createdAt: String? = nil, doneBy: String? = nil, doneReason: String? = nil, cancelledReason: String? = nil, reopenedAt: String? = nil, doneAt: String? = nil, cancelledAt: String? = nil, dueAt: String? = nil, seenAt: String? = nil, partOf: TaskID? = nil, project: String? = nil, effectiveDirectionId: ConversationID? = nil, effectiveDirectionName: String? = nil, directionId: ConversationID? = nil, stateRevision: Int64? = nil, ownerRequested: Bool? = nil, kind: CoreTaskKind? = nil, inboxItem: InboxItemID? = nil, splitFrom: TaskID? = nil, mergedInto: TaskID? = nil, origin: ConversationID? = nil, supervisor: ConversationID? = nil, askPending: Bool? = nil, quiet: Bool? = nil, priority: CoreTaskPriority? = nil, failedStartSuperseded: Bool? = nil, closeGuard: TodoCloseGuard? = nil, planning: TaskPlanning? = nil) {
         self.id = id
         self.manager = manager
         self.title = title
@@ -615,6 +941,13 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.project = project
         self.effectiveDirectionId = effectiveDirectionId
         self.effectiveDirectionName = effectiveDirectionName
+        self.directionId = directionId
+        self.stateRevision = stateRevision
+        self.ownerRequested = ownerRequested
+        self.kind = kind
+        self.inboxItem = inboxItem
+        self.splitFrom = splitFrom
+        self.mergedInto = mergedInto
         self.origin = origin
         self.supervisor = supervisor
         self.askPending = askPending
@@ -622,6 +955,7 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.priority = priority
         self.failedStartSuperseded = failedStartSuperseded
         self.closeGuard = closeGuard
+        self.planning = planning
     }
 
     enum CodingKeys: String, CodingKey {
@@ -652,6 +986,13 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         case project
         case effectiveDirectionId = "effective_direction_id"
         case effectiveDirectionName = "effective_direction_name"
+        case directionId = "direction_id"
+        case stateRevision = "state_revision"
+        case ownerRequested = "owner_requested"
+        case kind
+        case inboxItem = "inbox_item"
+        case splitFrom = "split_from"
+        case mergedInto = "merged_into"
         case origin
         case supervisor
         case askPending = "ask_pending"
@@ -659,6 +1000,7 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         case priority
         case failedStartSuperseded = "failed_start_superseded"
         case closeGuard = "close_guard"
+        case planning
     }
 
     public init(from decoder: Decoder) throws {
@@ -690,6 +1032,13 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.project = try c.decodeIfPresent(String.self, forKey: .project)
         self.effectiveDirectionId = try c.decodeIfPresent(ConversationID.self, forKey: .effectiveDirectionId)
         self.effectiveDirectionName = try c.decodeIfPresent(String.self, forKey: .effectiveDirectionName)
+        self.directionId = try c.decodeIfPresent(ConversationID.self, forKey: .directionId)
+        self.stateRevision = try c.decodeIfPresent(Int64.self, forKey: .stateRevision)
+        self.ownerRequested = try c.decodeIfPresent(Bool.self, forKey: .ownerRequested)
+        self.kind = try c.decodeIfPresent(CoreTaskKind.self, forKey: .kind)
+        self.inboxItem = try c.decodeIfPresent(InboxItemID.self, forKey: .inboxItem)
+        self.splitFrom = try c.decodeIfPresent(TaskID.self, forKey: .splitFrom)
+        self.mergedInto = try c.decodeIfPresent(TaskID.self, forKey: .mergedInto)
         self.origin = try c.decodeIfPresent(ConversationID.self, forKey: .origin)
         self.supervisor = try c.decodeIfPresent(ConversationID.self, forKey: .supervisor)
         self.askPending = try c.decodeIfPresent(Bool.self, forKey: .askPending)
@@ -697,6 +1046,7 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.priority = try c.decodeIfPresent(CoreTaskPriority.self, forKey: .priority)
         self.failedStartSuperseded = try c.decodeIfPresent(Bool.self, forKey: .failedStartSuperseded)
         self.closeGuard = try c.decodeIfPresent(TodoCloseGuard.self, forKey: .closeGuard)
+        self.planning = try c.decodeIfPresent(TaskPlanning.self, forKey: .planning)
     }
 }
 
@@ -1506,13 +1856,13 @@ public nonisolated enum RolePipelineHandlerKind: Codable, Hashable, Sendable {
 public nonisolated struct RolePipelineHandler: Codable, Hashable, Sendable {
     public var kind: RolePipelineHandlerKind
     public var role: CollaborationRoleSlug?
-    public var machineId: String?
-    public var sessionId: String?
+    public var machineId: MachineID?
+    public var sessionId: SessionID?
     public var retryCount: Int?
     public var maxRetries: Int?
     public var nextAttemptAt: String?
 
-    public init(kind: RolePipelineHandlerKind = .unknown(""), role: CollaborationRoleSlug? = nil, machineId: String? = nil, sessionId: String? = nil, retryCount: Int? = nil, maxRetries: Int? = nil, nextAttemptAt: String? = nil) {
+    public init(kind: RolePipelineHandlerKind = .unknown(""), role: CollaborationRoleSlug? = nil, machineId: MachineID? = nil, sessionId: SessionID? = nil, retryCount: Int? = nil, maxRetries: Int? = nil, nextAttemptAt: String? = nil) {
         self.kind = kind
         self.role = role
         self.machineId = machineId
@@ -1536,8 +1886,8 @@ public nonisolated struct RolePipelineHandler: Codable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.kind = try c.decode(RolePipelineHandlerKind.self, forKey: .kind)
         self.role = try c.decodeIfPresent(CollaborationRoleSlug.self, forKey: .role)
-        self.machineId = try c.decodeIfPresent(String.self, forKey: .machineId)
-        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        self.machineId = try c.decodeIfPresent(MachineID.self, forKey: .machineId)
+        self.sessionId = try c.decodeIfPresent(SessionID.self, forKey: .sessionId)
         self.retryCount = try c.decodeIfPresent(Int.self, forKey: .retryCount)
         self.maxRetries = try c.decodeIfPresent(Int.self, forKey: .maxRetries)
         self.nextAttemptAt = try c.decodeIfPresent(String.self, forKey: .nextAttemptAt)

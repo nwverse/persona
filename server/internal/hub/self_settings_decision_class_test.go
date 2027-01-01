@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestHubPersonaSettingsStampsDecisionClass(t *testing.T) {
 	h := newTestHub(t)
-	h.push.store = newGradingStore()
 	var seen []proto.Interaction
 	h.askVia = func(_ context.Context, ix proto.Interaction) (proto.Resolution, error) {
 		seen = append(seen, ix)
@@ -22,10 +22,10 @@ func TestHubPersonaSettingsStampsDecisionClass(t *testing.T) {
 
 	args, _ := json.Marshal(map[string]any{
 		"action": "set",
-		"key":    pushGradingSelfSettingKey,
+		"key":    httpauth.PushGradingKey,
 		"value":  false,
 	})
-	if _, err := h.toolPersonaSettings(ctx, "assistant", m, "conv1", args, nil); err != nil {
+	if _, err := h.selfSettings().Run(ctx, "assistant", m.cfg.ID, "conv1", args, nil); err != nil {
 		t.Fatalf("notifications.low_distraction: %v", err)
 	}
 	if len(seen) != 1 {

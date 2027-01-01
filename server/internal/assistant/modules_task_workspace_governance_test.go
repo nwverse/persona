@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,7 +28,7 @@ func TestTaskWorkspaceDecisionFencesPostgres(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	old := now.Add(-time.Minute)
 	options := []DecisionOption{{Label: "Stage the rollout"}, {Label: "Wait"}}
-	asks := make(map[string]acceptAsk)
+	asks := make(map[string]acceptance.Ask)
 	for _, id := range []string{first, second, personal} {
 		row := db.TodoRow{ID: id, Title: id, Project: "release", CreatedAt: old, UpdatedAt: now}
 		var supervisor string
@@ -39,15 +42,15 @@ func TestTaskWorkspaceDecisionFencesPostgres(t *testing.T) {
 			_, err := st.LinkTodoAgent(ctx, id, "box", id, "Release Agent", "/code/app", "claude", "", old)
 			mustDo(t, err)
 		}
-		reviews, err := json.Marshal([]TaskReview{{At: now, Verdict: reviewNeedsUser, Reason: "When should we ship?", Options: options}})
+		reviews, err := json.Marshal([]TaskReview{{At: now, Verdict: todobook.ReviewNeedsUser, Reason: "When should we ship?", Options: options}})
 		mustDo(t, err)
 		mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{
-			TodoID: id, Supervisor: supervisor, State: reviewNeedsUser, Reviews: reviews, UpdatedAt: now,
+			TodoID: id, Supervisor: supervisor, State: todobook.ReviewNeedsUser, Reviews: reviews, UpdatedAt: now,
 		}))
-		asks[id] = acceptAsk{AskedAt: now, Conclusion: true, Outcome: outcomeDecide, NoCard: true,
+		asks[id] = acceptance.Ask{AskedAt: now, Conclusion: true, Outcome: acceptance.OutcomeDecide, NoCard: true,
 			Reason: "When should we ship?", Options: options, Recommend: options[0].Label}
 	}
-	mustDo(t, st.PutSetting(ctx, acceptanceKey, asks))
+	mustDo(t, st.PutSetting(ctx, acceptancetest.Key, asks))
 	e := taskWorkspaceEnv(t, st)
 	t.Cleanup(e.s.stopQuietTimers)
 	e.f.setSessions("box", proto.Session{MachineID: "box", SessionID: first, Status: proto.StatusIdle},
@@ -110,10 +113,10 @@ func TestTaskWorkspaceDecisionFencesPostgres(t *testing.T) {
 	}
 	// The ledger can replace a round before the manager publishes its new ask. Even both matching cached values are stale.
 	next := now.Add(time.Second)
-	reviews, err := json.Marshal([]TaskReview{{At: next, Verdict: reviewNeedsUser, Reason: "Has the shipping window changed?", Options: options}})
+	reviews, err := json.Marshal([]TaskReview{{At: next, Verdict: todobook.ReviewNeedsUser, Reason: "Has the shipping window changed?", Options: options}})
 	mustDo(t, err)
 	mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{
-		TodoID: second, Supervisor: "conv1", State: reviewNeedsUser, Reviews: reviews, UpdatedAt: next,
+		TodoID: second, Supervisor: "conv1", State: todobook.ReviewNeedsUser, Reviews: reviews, UpdatedAt: next,
 	}))
 	reject(post(answer(second, askDecisionPrefix+current, current), 0, 1)[0], second, http.StatusConflict, "ask_stale")
 	if got := sentToAgent(e.f); len(got) != 1 {

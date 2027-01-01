@@ -1,4 +1,5 @@
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 /// Composer-bound accessories fused into the top edge of `ShellComposerBar` for Assistant conversations:

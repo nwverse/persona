@@ -8,21 +8,29 @@ const RING_MASK = "radial-gradient(farthest-side, transparent calc(100% - 2.3px)
 export const USAGE_TONE_BG: Record<RemainingTone, string> = { green: "bg-green", orange: "bg-orange", red: "bg-red" };
 export const USAGE_TONE_TEXT: Record<RemainingTone, string> = { green: "text-green", orange: "text-orange", red: "text-red" };
 
-/** Shared circular quota ring (`UsageBars.tsx` `StripRing` & preview). */
-export function UsageStripRingVisual({ value, tone, stale, label, agent, markLabel, compact }: {
+/** Shared circular quota ring (`UsageBars.tsx` `StripRing` & preview). Without a value it is dashed: bare, or around the
+ *  mark of the `agent` whose share is not known. */
+export function UsageStripRingVisual({ value, tone, stale, label, valueText, agent, markLabel, compact }: {
   value?: number;
   tone?: RemainingTone;
   stale?: boolean;
   label?: string;
+  /** What `value` stands for when it is no percentage; a screen reader says it instead. */
+  valueText?: string;
   agent?: string;
   markLabel?: string;
   compact?: boolean;
 }) {
+  const size = compact ? 18 : 22;
   if (value === undefined || !tone) {
-    return <span className="inline-block h-4 w-4 shrink-0 rounded-full border border-dashed border-ink-3" aria-hidden="true" />;
+    if (!agent) return <span className="inline-block h-4 w-4 shrink-0 rounded-full border border-dashed border-ink-3" aria-hidden="true" />;
+    return (
+      <span role="img" aria-label={label} className={cx("inline-flex shrink-0 items-center justify-center rounded-full border border-dashed border-ink-3", stale && "opacity-60")} style={{ width: size, height: size }}>
+        <AgentMark agent={agent} label={markLabel} size={compact ? 9 : 11} decorative className="text-ink" />
+      </span>
+    );
   }
   const v = Math.min(100, Math.max(0, value));
-  const size = compact ? 18 : 22;
   const track = v === 0 && tone === "red" && !stale ? "color-mix(in srgb, var(--red) 35%, transparent)" : "var(--line-strong)";
   return (
     <span
@@ -31,6 +39,7 @@ export function UsageStripRingVisual({ value, tone, stale, label, agent, markLab
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={Math.round(v)}
+      aria-valuetext={valueText}
       data-usage-ring
       data-tone={tone}
       className={cx("relative inline-flex shrink-0 items-center justify-center", stale && "opacity-60")}

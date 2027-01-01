@@ -48,10 +48,10 @@ func TestMachineHandoffBackgroundJob(t *testing.T) {
 	}
 	request, err := json.Marshal(in)
 	mustDo(t, err)
-	post := func(role string, body []byte) (FeedItem, assistantwire.MachineHandoffJob, int) {
+	post := func(role string, body []byte) (assistantwire.FeedItem, assistantwire.MachineHandoffJob, int) {
 		t.Helper()
 		w := todoHandoffHTTPReq(t, e.s, "POST", "/api/v1/assistant/machine-handoffs", string(body), role)
-		var item FeedItem
+		var item assistantwire.FeedItem
 		var job assistantwire.MachineHandoffJob
 		if w.Code == http.StatusAccepted {
 			if err := json.Unmarshal(w.Body.Bytes(), &item); err != nil {
@@ -113,7 +113,7 @@ func TestMachineHandoffBackgroundJob(t *testing.T) {
 		job.Items[1].Reason != assistantwire.MachineHandoffReasonWorkspaceUnavailable {
 		t.Fatalf("updated summary: status=%d item=%+v job=%+v", status, reloaded, job)
 	}
-	if moved, ok := e.s.openTodoOfAgent("server", job.Items[0].TargetSessionID.String()); !ok || moved.ID != manualTodo.ID {
+	if moved, ok := e.s.todos.activeTodo([2]string{"server", job.Items[0].TargetSessionID.String()}); !ok || moved.ID != manualTodo.ID {
 		t.Fatalf("replacement Agent is not linked to the manual to-do: %+v", moved)
 	} else if moved.SomedayUntil == nil || !moved.SomedayUntil.Equal(until) {
 		t.Fatalf("moving a computer's work took the to-do out of Someday: %v", moved.SomedayUntil)

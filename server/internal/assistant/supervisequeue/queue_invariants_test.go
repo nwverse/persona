@@ -14,37 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func TestPickRelayIndexMultipleStuckCandidatesDeferBehindHealthy(t *testing.T) {
-	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
-	maxWait := 5 * time.Minute
-
-	items := []RelayCandidate{
-		NewRelayCandidate(0, true, false, false, RankOther, now.Add(-time.Minute)),
-		NewRelayCandidate(0, true, false, false, RankOther, now.Add(-30*time.Second)),
-		NewRelayCandidate(0, false, false, false, RankOther, now.Add(-10*time.Second)),
-	}
-	if idx, wait := PickRelayIndex(items, now, maxWait, true); idx != 2 || wait != 0 {
-		t.Fatalf("healthy candidate behind two stuck items: got (%d, %v), want (2, 0)", idx, wait)
-	}
-
-	higherRankStuck := []RelayCandidate{
-		NewRelayCandidate(0, true, false, false, RankOther, now.Add(-time.Minute)),
-		NewRelayCandidate(0, true, false, false, RankDecision, now.Add(-30*time.Second)),
-		NewRelayCandidate(0, false, false, false, RankReport, now.Add(-10*time.Second)),
-	}
-	if idx, wait := PickRelayIndex(higherRankStuck, now, maxWait, true); idx != 2 || wait != 0 {
-		t.Fatalf("healthy report behind two stuck items: got (%d, %v), want (2, 0)", idx, wait)
-	}
-
-	allStuck := []RelayCandidate{
-		NewRelayCandidate(0, true, false, false, RankOther, now.Add(-time.Minute)),
-		NewRelayCandidate(0, true, false, false, RankOther, now.Add(-30*time.Second)),
-	}
-	if idx, wait := PickRelayIndex(allStuck, now, maxWait, true); idx != 0 || wait != 0 {
-		t.Fatalf("all-stuck fallback should select first stuck item FIFO: got (%d, %v), want (0, 0)", idx, wait)
-	}
-}
-
 func TestFoldDirectionBatchPreservesFoldedSiblingsWhenPrimaryRepeats(t *testing.T) {
 	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
 	entries := []denoiseEntry{

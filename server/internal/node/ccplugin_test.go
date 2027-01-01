@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -226,15 +227,11 @@ func TestCCPluginDesktopEffortReadback(t *testing.T) {
 	poll("high", now)
 	check(sidA, "")
 	poll("max", now.Add(5*time.Millisecond))
-	n.mu.Lock()
-	n.agents[sidA] = host.Agent{Agent: "claude", PaneID: "w1:p2"}
-	n.mu.Unlock()
+	seedLiveAgent(n, sidA, host.Agent{Agent: "claude", PaneID: "w1:p2"})
 	if _, effort := n.modesOf(sidA); effort != "" {
 		t.Fatalf("Desktop effort leaked into terminal pane details: %q", effort)
 	}
-	n.mu.Lock()
-	delete(n.agents, sidA)
-	n.mu.Unlock()
+	deleteLiveAgent(n, sidA)
 	n.ccPlugins.Mu.Lock()
 	n.ccPlugins.Sessions[sidA].EffortSeen = now.Add(-ccPluginStale - time.Second)
 	n.ccPlugins.Mu.Unlock()
@@ -449,7 +446,7 @@ func TestPeerSessionClassHonorsNewerProcessPermissionMode(t *testing.T) {
 		Entrypoint: "claude-desktop-3p",
 		dir:        filepath.Join(home, ".claude", "sessions"),
 	}
-	if got := peerSessionClass(n, proc, sidA); got != peerModeBypass {
+	if got := peerSessionClass(t.Context(), n, proc, sidA); got != peerModeBypass {
 		t.Fatalf("peerSessionClass = %q, want %q", got, peerModeBypass)
 	}
 }
@@ -508,7 +505,7 @@ func TestCCPluginUnconfirmedRelaySaysWhy(t *testing.T) {
 	}
 	data := map[string]any{}
 	_ = json.Unmarshal(re.Data, &data)
-	if data["delivered"] != deliveredUnknown || data["delivered_as"] != deliveredRelayed || data["relay_reason"] != peer.RelayOutdated {
+	if data["delivered"] != sessionexec.DeliveredUnknown || data["delivered_as"] != deliveredRelayed || data["relay_reason"] != peer.RelayOutdated {
 		t.Errorf("error data %s", re.Data)
 	}
 	// Anyone else's message says nothing of a way it went.

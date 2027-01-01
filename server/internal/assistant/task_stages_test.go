@@ -8,7 +8,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -85,12 +90,12 @@ func TestTaskStageClippedProgressReply(t *testing.T) {
 	if gotReads != reads {
 		t.Fatalf("clipped reply fetched a transcript: %d -> %d", reads, gotReads)
 	}
-	if got := todoNow(s, todo.ID); stageIndex(got.Stage) > stageIndex("develop") || got.PRURL != "" {
+	if got := todoNow(s, todo.ID); taskview.StageIndex(got.Stage) > taskview.StageIndex("develop") || got.PRURL != "" {
 		t.Fatalf("clipped list reply advanced progress: %+v", got)
 	}
 	text := "Merged " + url
 	s.taskStageItems(ctx, SessionItems{MachineID: "box", SessionID: "s1", Items: []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: text, FullSize: len(text) + 100}}})
-	if got := todoNow(s, todo.ID); stageIndex(got.Stage) > stageIndex("develop") || got.PRURL != "" {
+	if got := todoNow(s, todo.ID); taskview.StageIndex(got.Stage) > taskview.StageIndex("develop") || got.PRURL != "" {
 		t.Fatalf("clipped item advanced progress: %+v", got)
 	}
 	reply := artifactReportProof(f, todo, text, url)
@@ -117,23 +122,23 @@ func TestTaskStageDeliveryPriority(t *testing.T) {
 	if got := todoNow(s, todo.ID); got.Stage != "deploy" {
 		t.Fatalf("link-free deployed reply = %s", got.Stage)
 	}
-	s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryLive})
+	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryLive})
 	s.taskStageSessions(ctx, DeviceSessions{MachineID: "box", Sessions: []proto.Session{{SessionID: "s1", LastText: "交付：已合未上线"}}})
 	if got := todoNow(s, todo.ID); got.Stage != "deploy" {
 		t.Fatalf("old delivery moved deployed progress back: %s", got.Stage)
 	}
 	s.setTaskStage(ctx, todo.ID, "verify", url)
-	s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryPR})
+	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryPR})
 	if got := todoNow(s, todo.ID); got.Stage != "verify" {
 		t.Fatalf("delivery moved verified progress back: %s", got.Stage)
 	}
 	s.setTaskStageKind(ctx, todo.ID, "verify", "", "", true)
-	s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryMerged})
+	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryMerged})
 	if got := todoNow(s, todo.ID); got.Stage != "verify" {
 		t.Fatalf("explicit acceptance lost: %s", got.Stage)
 	}
 	s.setTaskStageKind(ctx, todo.ID, "unverified", "", "", false)
-	if got := s.todoStages(ctx)[todo.ID]; got.Stage != "merge" || got.Verified {
+	if got := s.taskStage(ctx, todo.ID); got.Stage != "merge" || got.Verified {
 		t.Fatalf("explicit review did not remove verification: %+v", got)
 	}
 }
@@ -143,10 +148,10 @@ func TestTaskStageDeliveryGate(t *testing.T) {
 		name, delivery, hub, reply, want string
 		deployed                         bool
 	}{
-		{"confirmed deploy", deliveryMerged, newHub, "Merged and deployed", "deploy", true},
-		{"confirmed verification", deliveryMerged, newHub, "Deployed and verified", "verify", true},
-		{"held deploy", deliveryPR, oldHub, "Deployed and verified", "merge", false},
-		{"delivery caps merge guess", deliveryPR, oldHub, "Merged", "review", false},
+		{"confirmed deploy", stages.DeliveryMerged, newHub, "Merged and deployed", "deploy", true},
+		{"confirmed verification", stages.DeliveryMerged, newHub, "Deployed and verified", "verify", true},
+		{"held deploy", stages.DeliveryPR, oldHub, "Deployed and verified", "merge", false},
+		{"delivery caps merge guess", stages.DeliveryPR, oldHub, "Merged", "review", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, _, hub, _ := deployService(t)
@@ -154,7 +159,7 @@ func TestTaskStageDeliveryGate(t *testing.T) {
 			todo := startedTask(t, s, f)
 			ctx := context.Background()
 			s.setTaskStage(ctx, todo.ID, "review", "https://github.com/o/r/pull/9")
-			s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: tc.delivery})
+			s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: tc.delivery})
 			if got := s.advanceTaskReply(ctx, todoNow(s, todo.ID), "box", "s1", tc.reply); got != tc.deployed {
 				t.Fatalf("deployed = %v, want %v", got, tc.deployed)
 			}
@@ -183,12 +188,10 @@ func TestTaskStagePlanFollowsAgent(t *testing.T) {
 				}
 			}
 			ix := proto.Interaction{ID: "moving_plan", MachineID: "box", SessionID: "s1", Kind: proto.IxPlan}
-			s.fleet.mu.Lock()
-			s.fleet.interactions = map[string]*pending{ix.ID: {ix: ix}}
+			pendCard(s, cardbooktest.Card{Ix: ix})
 			if remaining {
-				s.fleet.interactions["remaining_plan"] = &pending{ix: proto.Interaction{ID: "remaining_plan", MachineID: "box", SessionID: "s2", Kind: proto.IxPlan}}
+				pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "remaining_plan", MachineID: "box", SessionID: "s2", Kind: proto.IxPlan}})
 			}
-			s.fleet.mu.Unlock()
 			s.taskPlanApproval()
 			if got := todoNow(s, old.ID).Stage; got != "plan" {
 				t.Fatalf("original stage = %s", got)
@@ -206,7 +209,7 @@ func TestTaskStagePlanFollowsAgent(t *testing.T) {
 			if got := todoNow(s, next.ID).Stage; got != "plan" {
 				t.Fatalf("new task stage after relink = %s", got)
 			}
-			s.finishInteraction(ix.ID)
+			s.FinishInteraction(ix.ID)
 			if got := todoNow(s, next.ID).Stage; got != "develop" {
 				t.Fatalf("new task stage after approval = %s", got)
 			}
@@ -224,30 +227,26 @@ func TestTaskStagePendingPlan(t *testing.T) {
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	// A permission or question is not evidence of a plan waiting for approval.
 	ix := proto.Interaction{ID: "plan_stage", MachineID: "box", SessionID: "s1", Kind: proto.IxPermission}
-	s.fleet.mu.Lock()
-	s.fleet.interactions = map[string]*pending{ix.ID: {ix: ix}}
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: ix})
 	s.taskPlanApproval()
 	if todoNow(s, todo.ID).Stage != "develop" {
 		t.Fatal("permission guessed as plan")
 	}
 	ix.Kind = proto.IxPlan
-	s.fleet.mu.Lock()
-	s.fleet.interactions[ix.ID].ix = ix
-	s.fleet.mu.Unlock()
+	cardbooktest.Change(t, &s.fleet.cards, ix.ID, func(was *proto.Interaction) { *was = ix })
 	s.InteractionRaised(ctx, InteractionRaised{Interaction: ix})
 	if got := todoNow(s, todo.ID); got.Stage != "plan" {
 		t.Fatalf("pending plan stage = %s", got.Stage)
 	}
-	if stored := s.todoStages(ctx)[todo.ID].Stage; stored != "develop" {
+	if stored := s.taskStage(ctx, todo.ID).Stage; stored != "develop" {
 		t.Fatalf("pending plan rolled back the stored stage: %s", stored)
 	}
 	// Starting another turn is not proof that the plan was approved.
-	s.taskWorking(ctx, "box", "s1", startRow{})
+	s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	if todoNow(s, todo.ID).Stage != "plan" {
 		t.Fatal("working status cleared pending plan")
 	}
-	s.finishInteraction(ix.ID)
+	s.FinishInteraction(ix.ID)
 	if todoNow(s, todo.ID).Stage != "develop" {
 		t.Fatal("resolved plan still current")
 	}
@@ -270,10 +269,10 @@ func TestTaskStageReviewVerdict(t *testing.T) {
 			todo := startedTask(t, s, f)
 			ctx := context.Background()
 			s.setTaskStage(ctx, todo.ID, "merge", "")
-			s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryMerged})
+			s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryMerged})
 			_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
 				v.Supervisor = "conv1"
-				v.State = reviewPending
+				v.State = todobook.ReviewPending
 				return true
 			})
 			if err != nil {
@@ -284,7 +283,7 @@ func TestTaskStageReviewVerdict(t *testing.T) {
 			if _, err := s.toolTaskReview(ctx, "conv1", raw); err != nil {
 				t.Fatal(err)
 			}
-			if got := s.todoStages(ctx)[todo.ID]; got.Stage != tc.want || got.Verified {
+			if got := s.taskStage(ctx, todo.ID); got.Stage != tc.want || got.Verified {
 				t.Fatalf("stage = %+v, want %s without verification", got, tc.want)
 			}
 		})
@@ -300,8 +299,8 @@ func TestTaskStageMetadataRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.setTaskStageKind(ctx, todo.ID, "develop", "", "general", false)
-	var stored map[string]todoStage
-	if _, err := st.Setting(ctx, reportStagesKey, &stored); err != nil {
+	var stored map[string]stages.TodoStage
+	if _, err := st.Setting(ctx, stages.Key, &stored); err != nil {
 		t.Fatal(err)
 	}
 	if stored[todo.ID].Kind != "general" {
@@ -316,7 +315,7 @@ func TestTaskStageMetadataRoundTrip(t *testing.T) {
 	}
 	// Loading by a new service preserves the setting without a schema migration.
 	s2, _ := newTaskServiceOn(t, st)
-	if got := s2.todoStages(ctx)[todo.ID].Kind; got != "general" {
+	if got := s2.taskStage(ctx, todo.ID).Kind; got != "general" {
 		t.Fatalf("reloaded kind = %s", got)
 	}
 	if s.briefingOn() {

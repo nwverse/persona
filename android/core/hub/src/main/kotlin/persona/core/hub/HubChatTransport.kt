@@ -238,9 +238,14 @@ class HubChatTransport internal constructor(
             secretRunEnv = interaction.secretRun?.delivery == "env", createdAt = interaction.createdAt,
             canQueueAnswer = interaction.canQueueAnswer == true)
 
+    override suspend fun resolveSpokenOccurrence(interaction: Interaction, resolution: Resolution): ResolveOutcome =
+        resolveOutcome(interaction.id, resolution, handoffCard = false,
+            secretRunEnv = interaction.secretRun?.delivery == "env", createdAt = interaction.createdAt,
+            canQueueAnswer = interaction.canQueueAnswer == true, spoken = true)
+
     private suspend fun resolveOutcome(
         id: String, resolution: Resolution, handoffCard: Boolean, secretRunEnv: Boolean, createdAt: String?,
-        canQueueAnswer: Boolean = false,
+        canQueueAnswer: Boolean = false, spoken: Boolean = false,
     ): ResolveOutcome {
         val path = api("interactions", id, "resolve")
         val body = JsonCodec.encodeToString(resolution)
@@ -249,7 +254,8 @@ class HubChatTransport internal constructor(
                 mapOf("X-Persona-Features" to if (secretRunEnv) "secret_run_env" else "secret_handoff")
             } else emptyMap()) +
             (if (createdAt != null) mapOf("X-Persona-Interaction-Created-At" to createdAt) else emptyMap()) +
-            (if (canQueueAnswer) mapOf("Prefer" to "respond-async") else emptyMap())
+            (if (canQueueAnswer) mapOf("Prefer" to "respond-async") else emptyMap()) +
+            (if (spoken) mapOf("X-Persona-Input-Source" to "voice") else emptyMap())
         val deadline = clockMillis() + resolveRetryMillis
         while (true) {
             try {
@@ -364,6 +370,7 @@ class HubChatTransport internal constructor(
                     query.history?.let { add("history" to it) }
                     // Expanding a server background fold asks the hub to keep inner work folded (#35466).
                     if (query.foldWork) add("fold_work" to "1")
+                    if (query.includeBeforeClear) add("include_before_clear" to "1")
                 }
                 else -> {
                     add("turns" to "2")
@@ -375,6 +382,7 @@ class HubChatTransport internal constructor(
                             add("fold_classes" to foldClasses.map { it.raw }.sorted().joinToString(","))
                         foldClasses == null && query.foldBackground -> add("fold_background" to "1")
                     }
+                    if (query.includeBeforeClear) add("include_before_clear" to "1")
                     query.beforeSeq?.let { add("before_seq" to it.toString()) }
                 }
             }

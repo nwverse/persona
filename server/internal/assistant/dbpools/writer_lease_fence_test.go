@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
@@ -256,6 +257,7 @@ func (s settings) PutSetting(ctx context.Context, key string, v any) error {
 // set it first waits there, as a slow node call does, and gives up when its context (the fence's) ends.
 type sendPort struct {
 	*platformtest.FakeBase
+	cards         cardbook.Book
 	fence         *WriterLeaseFence // nil: this test's next manager, which keeps its lease
 	hold, entered chan struct{}
 	enterOnce     sync.Once
@@ -301,34 +303,27 @@ func (p *sendPort) FinishRecovered(approvaldurable.JournalEntry) error { return 
 func (p *sendPort) RevokeDetachedGrant(context.Context, approvaldurable.JournalEntry) error {
 	return nil
 }
-func (p *sendPort) OwnsDetachedWaiting(approvaldurable.JournalEntry) bool { return false }
-func (p *sendPort) OwnsDurableWaiting(approvaldurable.JournalEntry) bool  { return false }
-func (p *sendPort) RestoreInteractions(context.Context)                   {}
-func (p *sendPort) ReconcileInterrupted(context.Context)                  {}
-func (p *sendPort) HistoryTimeout() time.Duration                         { return time.Second }
-func (p *sendPort) RetainDetachedWaiting(context.Context, approvaldurable.JournalEntry) (bool, error) {
-	return false, nil
-}
+func (p *sendPort) Cards() *cardbook.Book                { return &p.cards }
+func (p *sendPort) RestoreInteractions(context.Context)  {}
+func (p *sendPort) ReconcileInterrupted(context.Context) {}
+func (p *sendPort) HistoryTimeout() time.Duration        { return time.Second }
 func (p *sendPort) RetainDurableWaiting(context.Context, approvaldurable.JournalEntry) (bool, error) {
 	return false, nil
+}
+
+func seedJournal(t *testing.T, p *sendPort, entries ...approvaldurable.JournalEntry) {
+	t.Helper()
+	if err := p.Store().PutSetting(t.Context(), approvaldurable.JournalSetting, entries); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // startDelivery makes an approval's result durable in the old manager's journal and starts handing it over; it
 // returns once the handover waits on the node, and the returned channel closes when that pass ended.
 func startDelivery(t *testing.T, journal *approvaldurable.JournalFlow, port *sendPort, id string) <-chan struct{} {
 	t.Helper()
-	journal.Mu.Lock()
-	if !journal.LoadLocked(port, t.Context()) {
-		journal.Mu.Unlock()
-		t.Fatal("the old manager could not load its journal")
-	}
-	journal.Journal.SetList([]approvaldurable.JournalEntry{{ID: id, MachineID: "mac", SessionID: "s1", Status: "approved",
-		Result: "Approval " + id + " is applied.", Finalized: true, UpdatedAt: time.Now().UTC()}})
-	err := journal.SaveLocked(port, t.Context())
-	journal.Mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	seedJournal(t, port, approvaldurable.JournalEntry{ID: id, MachineID: "mac", SessionID: "s1", Status: "approved",
+		Result: "Approval " + id + " is applied.", Finalized: true, UpdatedAt: time.Now().UTC()})
 	delivering := make(chan struct{})
 	go func() {
 		defer close(delivering)
@@ -538,18 +533,8 @@ func TestWriterLeaseAcquiredLateIsNotSure(t *testing.T) {
 	}
 	old := newSendPort(t, oldPool, nil, false)
 	var oldJournal approvaldurable.JournalFlow
-	oldJournal.Mu.Lock()
-	if !oldJournal.LoadLocked(old, ctx) {
-		oldJournal.Mu.Unlock()
-		t.Fatal("the old manager could not load its journal")
-	}
-	oldJournal.Journal.SetList([]approvaldurable.JournalEntry{{ID: "ix_late_acquire", MachineID: "mac", SessionID: "s1", Status: "approved",
-		Result: "Approval ix_late_acquire is applied.", Finalized: true, UpdatedAt: time.Now().UTC()}})
-	err = oldJournal.SaveLocked(old, ctx)
-	oldJournal.Mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	seedJournal(t, old, approvaldurable.JournalEntry{ID: "ix_late_acquire", MachineID: "mac", SessionID: "s1", Status: "approved",
+		Result: "Approval ix_late_acquire is applied.", Finalized: true, UpdatedAt: time.Now().UTC()})
 	late, cancel := context.WithTimeout(ctx, leaseTTL/3+leaseTTL/6)
 	<-late.Done() // the acquisition's answer arrives late
 	cancel()

@@ -92,7 +92,7 @@ it.each([
   ["device.terminal_watch", "off"],
   ["device.terminal_mouse", "local"],
   ["device.sidebar_terminals", "off"],
-  ["device.sidebar_shell", "on"],
+  ["device.sidebar_shell", "off"],
   ["device.put_in_terminal", "on"],
   ["device.agent_details", "off"],
   ["device.botmux_transcript_mode", "decode"],
@@ -214,6 +214,15 @@ it("preserves pre-upgrade sidebar conversation tree opt-out through device_pref_
   expect(localStorage.getItem("persona.sidebar-conversation-tree.v2")).toBe("1");
 });
 
+it.each(["off", "double"])("keeps Escape set to %s across both device shortcut toggles", (escape) => {
+  const { receive } = client();
+  localStorage.setItem("persona.shortcuts", JSON.stringify({ overrides: {}, disabled: [], off: false, escape }));
+  for (const after of ["off", "on"] as const) {
+    receive(command("device.shortcuts_enabled", { before: after === "off" ? "on" : "off", after }));
+    expect(JSON.parse(localStorage.getItem("persona.shortcuts")!)).toMatchObject({ escape, off: after === "off" });
+  }
+});
+
 it("preserves custom shortcut overrides when toggling device.shortcuts_enabled", () => {
   const { receive, send } = client();
   localStorage.setItem("persona.shortcuts", JSON.stringify({ overrides: { "nav.settings": "mod+," }, disabled: ["nav.search"], off: false }));
@@ -322,6 +331,38 @@ it("reads and updates device.agent_default_view with default chat, CAS validatio
     expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "chat" });
     expect(localStorage.getItem("persona.agentDefaultView")).toBeNull();
     expect(storageEvents).toContain("persona.agentDefaultView");
+  } finally {
+    window.removeEventListener("storage", onStorage);
+  }
+});
+
+it("reads and updates device.composer_quota_window with default tightest, CAS validation, and StorageEvent", () => {
+  const { receive, send } = client();
+  const storageEvents: (string | null)[] = [];
+  const onStorage = (event: StorageEvent) => { storageEvents.push(event.key); };
+  window.addEventListener("storage", onStorage);
+  try {
+    receive({ type: "device_pref_request", call_id: callID, query: { key: "device.composer_quota_window" } });
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "tightest", default: "tightest" });
+
+    receive({ type: "device_pref_request", call_id: callID, query: { key: "device.composer_quota_window", change: { before: "7d", after: "5h" } } });
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "conflict" });
+
+    receive({ type: "device_pref_request", call_id: callID, query: { key: "device.composer_quota_window", change: { before: "tightest", after: "30d" } } });
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "invalid" });
+
+    receive({ type: "device_pref_request", call_id: callID, query: { key: "device.composer_quota_window", change: { before: "tightest", after: "7d" } } });
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "7d" });
+    expect(localStorage.getItem("persona.composer-quota-window")).toBe("7d");
+
+    receive({ type: "device_pref_request", call_id: callID, query: { key: "device.composer_quota_window", change: { before: "7d", after: "5h" } } });
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "5h" });
+    expect(localStorage.getItem("persona.composer-quota-window")).toBe("5h");
+
+    receive({ type: "device_pref_request", call_id: callID, query: { key: "device.composer_quota_window", change: { before: "5h", after: "tightest" } } });
+    expect(send.mock.lastCall?.[0].result).toEqual({ status: "ok", value: "tightest" });
+    expect(localStorage.getItem("persona.composer-quota-window")).toBeNull();
+    expect(storageEvents).toContain("persona.composer-quota-window");
   } finally {
     window.removeEventListener("storage", onStorage);
   }

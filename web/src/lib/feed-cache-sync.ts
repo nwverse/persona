@@ -1,7 +1,7 @@
 // Lazy multi-session IndexedDB feed cache orchestration. This module is loaded on demand (lib/feed-cache.ts and
 // lib/useTranscript.ts use dynamic imports), keeping it out of the first screen's bytes.
 import type { FeedCache } from "./feed-cache";
-import { containsCredential, feedCacheScope, rememberMemoryPage, validFeed, validItem, withoutImageBodies, writeMemoryPage } from "./feed-cache";
+import { credentialNeedles, feedCacheScope, hasImageBody, isCleanCacheCopy, rememberMemoryPage, validFeed, validItem, writeMemoryPage } from "./feed-cache";
 import { conversationDeleted } from "./conversation-deleted";
 import { hasPrivateRefusal } from "./refusal-public";
 import type { Item, ItemsPage } from "./types";
@@ -23,7 +23,7 @@ export async function discardFeedCacheSync(scope: string, raw: string | null, mi
     const page = raw ? JSON.parse(raw) as FeedCache : null;
     if (page?.machineID && page?.sessionID) { machine = page.machineID; session = page.sessionID; }
   } catch { /* malformed record: remove the whole scope */ }
-  dropQueuedWrites((w) => w.scope === scope && (!machine || !session || (w.source.machineID === machine && w.source.sessionID === session)));
+  dropQueuedWrites((w) => w.scope === scope && (!machine || !session || (w.machineID === machine && w.sessionID === session)));
   const idbScope = currentIDBScope(scope);
   const idb = await loadIDB();
   if (machine && session) await idb?.deleteFeedCachePage(idbScope, machine, session);
@@ -32,7 +32,7 @@ export async function discardFeedCacheSync(scope: string, raw: string | null, mi
 
 /** Remove one cached page. */
 export async function deleteCachedPage(scope: string, mid: string, sid: string): Promise<void> {
-  dropQueuedWrites((w) => w.scope === scope && w.source.machineID === mid && w.source.sessionID === sid);
+  dropQueuedWrites((w) => w.scope === scope && w.machineID === mid && w.sessionID === sid);
   const idbScope = currentIDBScope(scope);
   const idb = await loadIDB();
   await idb?.deleteFeedCachePage(idbScope, mid, sid);
@@ -40,7 +40,7 @@ export async function deleteCachedPage(scope: string, mid: string, sid: string):
 
 /** Remove every cached page of one conversation. */
 export async function deleteCachedConversation(mid: string, sid: string): Promise<void> {
-  dropQueuedWrites((w) => w.source.machineID === mid && w.source.sessionID === sid);
+  dropQueuedWrites((w) => w.machineID === mid && w.sessionID === sid);
   const idb = await loadIDB();
   await idb?.deleteFeedCacheConversation(mid, sid);
 }
@@ -70,19 +70,56 @@ function currentIDBScope(scope: string): string {
 function validPage(value: FeedCache, max: number): boolean {
   return !!value && typeof value === "object" && Array.isArray(value.items) && value.items.length <= max
     && value.items.every(validItem)
-    && validFeed({ ...value, items: value.items.slice(0, 200) });
+    && validFeed({ ...value, items: [] });
 }
 
 function numbersOK(page: FeedCache): boolean {
   return [page.clearFloorSeq, page.coveredSeq, page.rev, page.updatedAt].every((v) => v === undefined || (typeof v === "number" && Number.isFinite(v)));
 }
 
+const validatedCredToken = new WeakMap<Item, string>();
+
+function valueContainsNeedles(value: unknown, needles: readonly string[], depth = 0): boolean {
+  if (depth > 64) return true; // fail closed on cyclic or deeply nested structures
+  if (typeof value === "string") {
+    for (let i = 0; i < needles.length; i++) if (value.includes(needles[i])) return true;
+    return false;
+  }
+  if (!value || typeof value !== "object") return false;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) if (valueContainsNeedles(value[i], needles, depth + 1)) return true;
+    return false;
+  }
+  for (const key in value) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    for (let i = 0; i < needles.length; i++) if (key.includes(needles[i])) return true;
+    if (valueContainsNeedles((value as Record<string, unknown>)[key], needles, depth + 1)) return true;
+  }
+  return false;
+}
+
 function validateFeedPage(page: FeedCache): FeedCache | null {
   if (!validPage(page, 2000) || !numbersOK(page) || conversationDeleted(page.machineID, page.sessionID)) return null;
-  let raw: string;
-  try { raw = JSON.stringify(page); } catch { return null; }
-  if (JSON.stringify(page, withoutImageBodies) !== raw) return null;
-  if (containsCredential(raw) || page.items.some(hasPrivateRefusal)) return null;
+  const { token, needles } = credentialNeedles();
+  try {
+    if (needles.length) {
+      for (const field of [page.machineID, page.sessionID, page.manager, page.history, page.timelineKey]) {
+        if (field && needles.some((needle) => field.includes(needle))) return null;
+      }
+    }
+    for (let i = 0; i < page.items.length; i++) {
+      const item = page.items[i];
+      const cleanCopy = isCleanCacheCopy(item);
+      if (!cleanCopy && (hasImageBody(item) || hasPrivateRefusal(item))) return null;
+      if (needles.length) {
+        if (cleanCopy && validatedCredToken.get(item) === token) continue;
+        if (valueContainsNeedles(item, needles)) return null;
+        if (cleanCopy) validatedCredToken.set(item, token);
+      }
+    }
+  } catch {
+    return null;
+  }
   return page;
 }
 
@@ -92,7 +129,9 @@ function validateFeedPage(page: FeedCache): FeedCache | null {
 // several writes to run together inside a later switch; a page being hidden writes whatever is still queued. The tab's
 // memory page, which makes switching back instant, is written by the caller (useTranscript's save) before it asks.
 interface QueuedWrite { scope: string; source: FeedCache; done: ((written: boolean) => void)[] }
+interface ActiveWrite { scope: string; machineID: string; sessionID: string; stale: boolean }
 const queuedWrites = new Map<string, QueuedWrite>();
+const activeWrites = new Set<ActiveWrite>();
 let idleQueued = false;
 
 const queuedKey = (scope: string, mid: string, sid: string) => JSON.stringify([scope, mid, sid]);
@@ -125,12 +164,15 @@ export function flushQueuedWrites(): void {
   for (const write of writes) void finishWrite(write);
 }
 
-/** Forgets queued writes `drop` matches, answering them as not written, so a removed page is not written back. */
-function dropQueuedWrites(drop: (write: QueuedWrite) => boolean): void {
+/** Forgets queued writes and fences in-flight writes `drop` matches so a removed page is not written back. */
+function dropQueuedWrites(drop: (write: { scope: string; machineID: string; sessionID: string }) => boolean): void {
   for (const [key, write] of queuedWrites) {
-    if (!drop(write)) continue;
+    if (!drop({ scope: write.scope, machineID: write.source.machineID, sessionID: write.source.sessionID })) continue;
     queuedWrites.delete(key);
     for (const done of write.done) done(false);
+  }
+  for (const write of activeWrites) {
+    if (drop(write)) write.stale = true;
   }
 }
 
@@ -150,6 +192,11 @@ export function writeCachedFeedPage(
   if (rev !== undefined) source.rev = rev;
   if (updatedAt !== undefined) source.updatedAt = updatedAt;
   return new Promise((resolve) => {
+    for (const write of activeWrites) {
+      if (write.scope === scope && write.machineID === source.machineID && write.sessionID === source.sessionID) {
+        write.stale = true;
+      }
+    }
     const key = queuedKey(scope, source.machineID, source.sessionID);
     const earlier = queuedWrites.get(key)?.done ?? [];
     queuedWrites.set(key, { scope, source, done: [...earlier, resolve] });
@@ -158,22 +205,30 @@ export function writeCachedFeedPage(
 }
 
 async function writeNow(scope: string, source: FeedCache): Promise<boolean> {
-  if (scope !== feedCacheScope() || conversationDeleted(source.machineID, source.sessionID)) return false;
-  const idbScope = currentIDBScope(scope);
-  const idb = await loadIDB();
-  if (!idb) {
-    writeMemoryPage(scope, source);
-    return false;
-  }
-  if (scope !== feedCacheScope() || conversationDeleted(source.machineID, source.sessionID)) return false;
-  const prepared = idb.prepareFeedCachePage(idbScope, source);
-  const page = prepared && validateFeedPage(prepared);
-  if (!page || scope !== feedCacheScope() || conversationDeleted(page.machineID, page.sessionID)) return false;
-  rememberMemoryPage(scope, page);
+  const active: ActiveWrite = { scope, machineID: source.machineID, sessionID: source.sessionID, stale: false };
+  const current = () => !active.stale && scope === feedCacheScope() && !conversationDeleted(source.machineID, source.sessionID);
+  if (!current()) return false;
+  activeWrites.add(active);
   try {
-    return await idb.writePreparedFeedCachePage(idbScope, page, () => scope === feedCacheScope() && !conversationDeleted(page.machineID, page.sessionID));
-  } catch {
-    return false;
+    const idbScope = currentIDBScope(scope);
+    const idb = await loadIDB();
+    if (!current()) return false;
+    if (!idb) {
+      writeMemoryPage(scope, source);
+      return false;
+    }
+    const prepared = idb.prepareFeedCachePage(idbScope, source);
+    const page = prepared && validateFeedPage(prepared);
+    if (!page || !current()) return false;
+    rememberMemoryPage(scope, page);
+    try {
+      const written = await idb.writePreparedFeedCachePage(idbScope, page, current);
+      return written && current();
+    } catch {
+      return false;
+    }
+  } finally {
+    activeWrites.delete(active);
   }
 }
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -20,7 +21,7 @@ import (
 func startSpokeHarness(t *testing.T) (*Hub, *guardManager, chan assistantwire.UserSpokeParams) {
 	t.Helper()
 	h := newTestHub(t)
-	if !h.loadMachineTrust(context.Background()) {
+	if !h.machineTrust().Load(context.Background()) {
 		t.Fatal("machine trust could not be initialized")
 	}
 	modelsNode(t, h, MachineConfig{ID: "box"}, func(method string, _ map[string]any) (any, error) {
@@ -93,7 +94,7 @@ func TestStartWithFirstMessageTellsManagerTheOwnerSpoke(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _, spoke := startSpokeHarness(t)
-			var p sessionStartRequest
+			var p startplan.Request
 			if err := json.Unmarshal([]byte(tc.body), &p); err != nil {
 				t.Fatal(err)
 			}

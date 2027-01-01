@@ -3,6 +3,7 @@ package persona.core.data
 import android.content.Context
 import persona.core.contracts.HubScope
 import persona.core.contracts.Item
+import persona.core.contracts.OrcaOnly
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.agentReadVersion
@@ -10,10 +11,15 @@ import persona.core.contracts.api.ChatTransport
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.HubPreferences
 import persona.core.contracts.api.HubPreferencesTransport
+import persona.core.contracts.inOrcaOnly
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.StateFlow
@@ -21,7 +27,7 @@ import kotlinx.coroutines.flow.stateIn
 import java.io.File
 
 /** Pairing-scoped lifetime; callers replace the entire owner when switching hubs. */
-class ChatDataRepositories private constructor(
+class ChatDataRepositories internal constructor(
     items: ChatItemsCache,
     snapshotDirectory: File,
     transport: ChatTransport,
@@ -35,6 +41,8 @@ class ChatDataRepositories private constructor(
     awaitingTranscript: Flow<Set<SessionKey>> = emptyFlow(),
     reconcileHeldRetries: (suspend (Session, Session) -> Unit)? = null,
     continuityFactory: (String, (ContinuityAdapter.Applied) -> Unit) -> ContinuityAdapter = ContinuityAdapters::create,
+    /** The hub can have bots, so nothing kept here is shown before [connectBots] says which of it may be. */
+    bots: Boolean = true,
 ) {
     /** Reuses the pairing's database and lifetime; closing a view never discards its cache. */
     constructor(
@@ -79,11 +87,13 @@ class ChatDataRepositories private constructor(
         foreground: StateFlow<Boolean>,
         preferenceTransport: HubPreferencesTransport?,
     ) : this(SessionItemsCache(database, hubScope), File(directory, "lists"), transport, connection, parentScope,
-        foreground, preferenceTransport, database, directory)
+        foreground, preferenceTransport, database, directory, bots = false)
 
     private val job = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + job + Dispatchers.IO)
-    val snapshots = ListSnapshotStore(snapshotDirectory)
+    val snapshots = ListSnapshotStore(snapshotDirectory).also {
+        if (StorageAdapters.enabled) StorageAdapters.bind(items, it)
+    }
     val sessions = HubSessionsRepository(transport, connection, scope, snapshots, reconcileHeldRetries)
     val preferences = preferenceTransport?.let { remote ->
         HubPreferencesRepository(remote, scope, snapshots) { path ->
@@ -93,12 +103,16 @@ class ChatDataRepositories private constructor(
         }
     }
     val interactions = HubInteractionCenter(transport, connection, scope, snapshots, sessions.sessions)
+    /** Null until this phone has read what it kept of it. */
+    private val orcaOnly = MutableStateFlow(OrcaOnly().takeUnless { bots })
     /** Pairing-scoped settlement tracker for recorded to-do answers (`todo_send_state`, #25289 / #25446). */
     val todoSendReceipts = TodoSendStateRepository(connection, scope)
-    /** [sessions] as the pages show them: an agent whose card was just answered here is at work (#4525). */
-    val shownSessions: StateFlow<List<Session>> = agentViewedSessions(answeredSessions(sessions.sessions, interactions),
-        interactions.pending, preferences?.preferences?.map { it.mutes } ?: flowOf(persona.core.contracts.api.HubPreferenceSet()))
-        .stateIn(scope, SharingStarted.Eagerly, sessions.sessions.value)
+    /**
+     * [sessions] as the pages show them: an agent whose card was just answered here is at work (#4525), and a chat that is
+     * handled in Orca only, while the list still has it, is without its words. Until that is known there is no row at all.
+     */
+    val shownSessions: StateFlow<List<Session>> = shownInOrcaOnly(agentViewedSessions(answeredSessions(sessions.sessions, interactions),
+        interactions.pending, preferences?.preferences?.map { it.mutes } ?: flowOf(persona.core.contracts.api.HubPreferenceSet())), orcaOnly, scope)
     /** [sessions] with [shownSessions] as its list, for the pages that take a repository (the Persona tab). */
     val shownRepository = sessions.showing(shownSessions)
     val chats = HubChatRepository(transport, connection, items, sessions, scope,
@@ -106,6 +120,13 @@ class ChatDataRepositories private constructor(
             chatScrollSeen(repository, scope) { key -> sessions.sessions.value.firstOrNull { it.key == key } }
         }, transcript = transcript,
         awaitingTranscript = awaitingTranscript, releaseAfterMillis = CLOSED_CHAT_RELEASE_MILLIS, continuityFactory = continuityFactory)
+        .also { it.connectBots(orcaOnly) }
+
+    /** What the user handles in Orca only ([OrcaOnly]), for the cards, the chats and the lists of this pairing. Called once; there is no row and no chat before. */
+    fun connectBots(bots: AgentBotsRepository) {
+        interactions.connectBots(bots.orcaOnly, bots::refused)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { bots.known.collect { orcaOnly.value = it } }
+    }
 
     suspend fun close(discard: Boolean = false) = withContext(NonCancellable + Dispatchers.IO) {
         job.cancelAndJoin()
@@ -126,6 +147,10 @@ class ChatDataRepositories private constructor(
         }
     }
 }
+
+/** [sessions] without the words of what is [held]; none of them before that is known, so the first value is no kept row either. */
+internal fun shownInOrcaOnly(sessions: Flow<List<Session>>, held: Flow<OrcaOnly?>, scope: CoroutineScope): StateFlow<List<Session>> =
+    sessions.combine(held) { list, known -> known?.let(list::inOrcaOnly) }.filterNotNull().stateIn(scope, SharingStarted.Eagerly, emptyList())
 
 /**
  * The chat page's scroll read receipt (the newest reply settled on screen): a look, not the user's Mark as read, so it

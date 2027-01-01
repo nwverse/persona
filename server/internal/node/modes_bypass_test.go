@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,7 +27,7 @@ func TestClaudeCanBypassReadsTheProcess(t *testing.T) {
 		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 		// Start can return between fork and exec, when the kernel still has no argv for the child.
 		waitFor(t, "the child's process arguments", func() bool {
-			_, err := updateProcessArgv(cmd.Process.Pid)
+			_, err := doctor.ProcessArgv(cmd.Process.Pid)
 			return err == nil
 		})
 		return cmd.Process.Pid
@@ -91,7 +92,7 @@ func TestHookTurnsReadBypassOncePerProcess(t *testing.T) {
 	n.hooks.Agent("b", 200, "linux:9", now)
 	for id, want := range map[string]bool{"a": true, "b": false, "c": false} {
 		s := proto.Session{SessionID: id, Cwd: "/work/app"}
-		n.decorate(&s)
+		n.decorateIn(&s, nil)
 		if s.BypassAvailable != want {
 			t.Errorf("session %s listed with bypass_available %v, want %v", id, s.BypassAvailable, want)
 		}

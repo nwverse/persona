@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_outbound_preview_to">发给</string>
+    <string name="chat_outbound_preview_subject">主题</string>
+    <string name="chat_outbound_preview_mentions">@ 提及</string>
+    <string name="chat_outbound_preview_sender">发送身份</string>
+    <string name="chat_outbound_preview_attachments">附件</string>
+    <string name="chat_outbound_preview_reply">引用回复</string>
+    <string name="chat_outbound_preview_body">消息内容</string>
+    <string name="chat_tasks_message_destination_fallback">这个会话</string>
+</resources>

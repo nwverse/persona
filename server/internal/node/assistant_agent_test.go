@@ -7,35 +7,19 @@ import (
 	"testing"
 	"time"
 
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func cachedAssistantProbe(t *testing.T, launcher string, detail proto.LauncherDetail) {
 	t.Helper()
-	probeCache.Lock()
-	at, hadAt := probeCache.at[launcher]
-	got, hadGot := probeCache.got[launcher]
-	probeCache.at[launcher], probeCache.got[launcher] = time.Now(), detail
-	probeCache.Unlock()
-	t.Cleanup(func() {
-		probeCache.Lock()
-		defer probeCache.Unlock()
-		if hadAt {
-			probeCache.at[launcher] = at
-		} else {
-			delete(probeCache.at, launcher)
-		}
-		if hadGot {
-			probeCache.got[launcher] = got
-		} else {
-			delete(probeCache.got, launcher)
-		}
-	})
+	restore := mprobe.DefaultLauncherCache.ForTestSet(launcher, time.Now(), &detail)
+	t.Cleanup(restore)
 }
 
 func TestAssistantAgentBuiltinCodexSurvivesFailedProbe(t *testing.T) {
 	cachedAssistantProbe(t, "codex", proto.LauncherDetail{Error: "codex did not start an agent when tried"})
-	n := &Node{runtimes: newRuntimeRegistry()}
+	n := &Node{runtimes: newRuntimeDir()}
 	if agent, err := n.assistantAgent(context.Background(), "codex"); err != nil || agent != "codex" {
 		t.Fatalf("assistantAgent(codex) = %q, %v; want codex despite a failed probe", agent, err)
 	}
@@ -45,7 +29,7 @@ func TestAssistantAgentDiscoveredCodexAliasSurvivesFailedProbe(t *testing.T) {
 	const launcher = "codex-assistant"
 	withCodexLaunchers(t, map[string][]string{launcher: {"codex", "-c", "model_reasoning_effort=high"}})
 	cachedAssistantProbe(t, launcher, proto.LauncherDetail{Error: "launcher did not start an agent when tried"})
-	n := &Node{runtimes: newRuntimeRegistry()}
+	n := &Node{runtimes: newRuntimeDir()}
 	if agent, err := n.assistantAgent(context.Background(), launcher); err != nil || agent != "codex" {
 		t.Fatalf("assistantAgent(%s) = %q, %v; want codex despite a failed probe", launcher, agent, err)
 	}
@@ -54,7 +38,7 @@ func TestAssistantAgentDiscoveredCodexAliasSurvivesFailedProbe(t *testing.T) {
 func TestAssistantAgentManagedCodexSurvivesFailedProbe(t *testing.T) {
 	const launcher = "managed-codex"
 	cachedAssistantProbe(t, launcher, proto.LauncherDetail{Error: "probe failed"})
-	n := &Node{runtimes: newRuntimeRegistry()}
+	n := &Node{runtimes: newRuntimeDir()}
 	n.setManaged([]proto.ManagedLauncher{{Name: launcher, Agent: "codex"}})
 	if agent, err := n.assistantAgent(context.Background(), launcher); err != nil || agent != "codex" {
 		t.Fatalf("assistantAgent(%s) = %q, %v; want codex despite a failed probe", launcher, agent, err)
@@ -73,7 +57,7 @@ func TestAssistantAgentCustomLaunchersStillUseProbe(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cachedAssistantProbe(t, tc.name, tc.detail)
-			n := &Node{runtimes: newRuntimeRegistry()}
+			n := &Node{runtimes: newRuntimeDir()}
 			if agent, err := n.assistantAgent(context.Background(), tc.name); (err != nil) != (tc.detail.Error != "") || agent != tc.want {
 				t.Fatalf("assistantAgent(%s) = %q, %v; want %s", tc.name, agent, err, tc.want)
 			}

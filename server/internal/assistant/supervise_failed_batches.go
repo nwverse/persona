@@ -8,6 +8,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // Failed starts for different tasks of one leader conversation share a cooldown after the first failure is reserved
@@ -26,15 +29,15 @@ type failedStartBatchDoc struct {
 }
 
 type failedStartBatch struct {
-	Recipient  string                     `json:"recipient"`
-	Machine    string                     `json:"machine"`
-	Launcher   string                     `json:"launcher"`
-	Reason     string                     `json:"reason"`
-	NotifiedAt time.Time                  `json:"notified_at"` // when this delivery window was reserved, not when its send returned
-	Due        time.Time                  `json:"due"`
-	Notified   map[string]string          `json:"notified,omitempty"` // todo → its latest accepted attempt key in this window
-	Deferred   map[string]superviseSignal `json:"deferred,omitempty"` // todo → its newest final failure not accepted for delivery yet
-	Claims     map[string]string          `json:"claims,omitempty"`   // todo → manager epoch currently allowed to attempt an immediate delivery
+	Recipient  string                           `json:"recipient"`
+	Machine    string                           `json:"machine"`
+	Launcher   string                           `json:"launcher"`
+	Reason     string                           `json:"reason"`
+	NotifiedAt time.Time                        `json:"notified_at"` // when this delivery window was reserved, not when its send returned
+	Due        time.Time                        `json:"due"`
+	Notified   map[string]string                `json:"notified,omitempty"` // todo → its latest accepted attempt key in this window
+	Deferred   map[string]supervisequeue.Signal `json:"deferred,omitempty"` // todo → its newest final failure not accepted for delivery yet
+	Claims     map[string]string                `json:"claims,omitempty"`   // todo → manager epoch currently allowed to attempt an immediate delivery
 }
 
 type failedStartBatchCAS interface {
@@ -82,8 +85,8 @@ func (s *Service) updateFailedStartBatches(ctx context.Context, change func(*fai
 
 // failedStartBatchKey identifies only failures eligible for leader cooldown grouping. Unknown facts fail open to
 // the old per-task behavior: they must not merge unrelated failures or leak one direction's tasks into another's.
-func (s *Service) failedStartBatchKey(ctx context.Context, to string, g superviseSignal) (string, bool) {
-	if g.Kind != sigFailed || g.Recipient == "" || g.Recipient != to || g.Machine == "" || g.Launcher == "" {
+func (s *Service) failedStartBatchKey(ctx context.Context, to string, g supervisequeue.Signal) (string, bool) {
+	if g.Kind != supervisequeue.SigFailed || g.Recipient == "" || g.Recipient != to || g.Machine == "" || g.Launcher == "" {
 		return "", false
 	}
 	reason := strings.Join(strings.Fields(g.Detail), " ")
@@ -91,7 +94,7 @@ func (s *Service) failedStartBatchKey(ctx context.Context, to string, g supervis
 		return "", false
 	}
 	t, ok := s.todoNow(g.Todo)
-	if !ok || t.Supervision == nil || t.Supervision.Supervisor != to || !s.supervisionRoleOf(ctx, to).IsLeader() || t.Supervision.state(t) == reviewNeedsUser {
+	if !ok || t.Supervision == nil || t.Supervision.Supervisor != to || !s.supervisionRoleOf(ctx, to).IsLeader() || t.Supervision.StateOf(t) == todobook.ReviewNeedsUser {
 		return "", false
 	}
 	machine := g.Machine
@@ -110,28 +113,15 @@ func (b *failedStartBatch) init() {
 		b.Notified = map[string]string{}
 	}
 	if b.Deferred == nil {
-		b.Deferred = map[string]superviseSignal{}
+		b.Deferred = map[string]supervisequeue.Signal{}
 	}
 	if b.Claims == nil {
 		b.Claims = map[string]string{}
 	}
 }
 
-// failedGeneration names the start event independently of its queue position. queueSignal keeps At of an older
-// pending failure to preserve its place, so At alone cannot decide which of two attempts is newer.
-func (g superviseSignal) failedGeneration() time.Time {
-	if !g.Generation.IsZero() {
-		return g.Generation
-	}
-	return g.At // documents written by the first WIP version have no separate generation
-}
-
-func newerFailedSignal(a, b superviseSignal) bool {
-	return a.failedGeneration().After(b.failedGeneration())
-}
-
-func sameFailedGeneration(a, b superviseSignal) bool {
-	return a.Key == b.Key && a.failedGeneration().Equal(b.failedGeneration())
+func sameFailedGeneration(a, b supervisequeue.Signal) bool {
+	return a.Key == b.Key && a.FailedGeneration().Equal(b.FailedGeneration())
 }
 
 func pruneFailedStartBatches(doc *failedStartBatchDoc, now time.Time) bool {
@@ -148,8 +138,8 @@ func pruneFailedStartBatches(doc *failedStartBatchDoc, now time.Time) bool {
 // gateFailedStartBatches reserves the first message before any external send, holds new tasks during an active
 // cooldown, and returns only signals this manager may deliver now. Deferred membership and an immediate-delivery
 // claim are persisted before the in-memory timer is armed. A store failure fails open to the old immediate behavior.
-func (s *Service) gateFailedStartBatches(ctx context.Context, to string, list []superviseSignal, now, prev time.Time) []superviseSignal {
-	var out, deferred []superviseSignal
+func (s *Service) gateFailedStartBatches(ctx context.Context, to string, list []supervisequeue.Signal, now, prev time.Time) []supervisequeue.Signal {
+	var out, deferred []supervisequeue.Signal
 	err := s.updateFailedStartBatches(ctx, func(doc *failedStartBatchDoc) (bool, error) {
 		out, deferred = nil, nil
 		initialRound := map[string]bool{}
@@ -157,7 +147,7 @@ func (s *Service) gateFailedStartBatches(ctx context.Context, to string, list []
 		for _, incoming := range list {
 			g := incoming
 			g.NotBefore = time.Time{}
-			if g.Kind == sigFailed {
+			if g.Kind == supervisequeue.SigFailed {
 				g.Recipient = to
 			}
 			key, eligible := s.failedStartBatchKey(ctx, to, g)
@@ -185,7 +175,7 @@ func (s *Service) gateFailedStartBatches(ctx context.Context, to string, list []
 			}
 
 			earlier, waiting := batch.Deferred[g.Todo]
-			if waiting && earlier.Key != g.Key && newerFailedSignal(earlier, g) {
+			if waiting && earlier.Key != g.Key && earlier.NewerFailureThan(g) {
 				// A late old attempt must not replace or delete the newer durable attempt. Put the newer one back in
 				// this manager's scheduler too; the incoming stale entry has already been removed from pending.
 				deferred = append(deferred, earlier)
@@ -201,11 +191,11 @@ func (s *Service) gateFailedStartBatches(ctx context.Context, to string, list []
 					continue
 				}
 				owner := batch.Claims[g.Todo]
-				if owner != "" && owner != s.epoch && g.failedClaim != s.epoch {
+				if owner != "" && owner != s.epoch && g.FailedClaim != s.epoch {
 					continue // another live manager owns this immediate attempt; its durable record survives here
 				}
 				batch.Claims[g.Todo] = s.epoch
-				g.failedClaim = s.epoch
+				g.FailedClaim = s.epoch
 				batch.Deferred[g.Todo] = g
 				out = append(out, g)
 				changed = true
@@ -224,7 +214,7 @@ func (s *Service) gateFailedStartBatches(ctx context.Context, to string, list []
 				deferred = append(deferred, g)
 			} else {
 				batch.Claims[g.Todo] = s.epoch
-				g.failedClaim = s.epoch
+				g.FailedClaim = s.epoch
 				out = append(out, g)
 			}
 			batch.Deferred[g.Todo] = g
@@ -237,7 +227,7 @@ func (s *Service) gateFailedStartBatches(ctx context.Context, to string, list []
 					continue
 				}
 				old, ok := other.Deferred[g.Todo]
-				if !ok || newerFailedSignal(old, g) {
+				if !ok || old.NewerFailureThan(g) {
 					continue
 				}
 				delete(other.Deferred, g.Todo)
@@ -251,7 +241,7 @@ func (s *Service) gateFailedStartBatches(ctx context.Context, to string, list []
 		s.logf("supervise: failed-start batch unavailable; delivering immediately: %v", err)
 		for i := range list {
 			list[i].NotBefore = time.Time{}
-			if list[i].Kind == sigFailed {
+			if list[i].Kind == supervisequeue.SigFailed {
 				list[i].Recipient = to
 			}
 		}
@@ -274,13 +264,13 @@ func (s *Service) gateFailedStartBatches(ctx context.Context, to string, list []
 	b.mu.Lock()
 	b.init()
 	for _, g := range deferred {
-		if b.sent[g.id()] == g.Key {
-			delete(b.sent, g.id())
+		if b.sent[g.ID()] == g.Key {
+			delete(b.sent, g.ID())
 		}
-		if cur, ok := b.pending[g.id()]; ok && cur.Key != g.Key && newerFailedSignal(cur, g) {
+		if cur, ok := b.pending[g.ID()]; ok && cur.Key != g.Key && cur.NewerFailureThan(g) {
 			continue // a newer attempt arrived while the durable gate was being written
 		}
-		b.pending[g.id()] = g
+		b.pending[g.ID()] = g
 	}
 	s.scheduleDigestLocked(time.Now())
 	b.mu.Unlock()
@@ -289,17 +279,17 @@ func (s *Service) gateFailedStartBatches(ctx context.Context, to string, list []
 
 // dropFailedDeferred removes only an accepted/settled generation, or an older generation superseded by it. Claim
 // fencing prevents an old manager's completion from deleting another manager's newer immediate delivery.
-func dropFailedDeferred(doc *failedStartBatchDoc, g superviseSignal, exactOnly, checkClaim bool) bool {
+func dropFailedDeferred(doc *failedStartBatchDoc, g supervisequeue.Signal, exactOnly, checkClaim bool) bool {
 	changed := false
 	for _, batch := range doc.Batches {
 		if batch == nil {
 			continue
 		}
 		current, ok := batch.Deferred[g.Todo]
-		if !ok || newerFailedSignal(current, g) || exactOnly && !sameFailedGeneration(current, g) {
+		if !ok || current.NewerFailureThan(g) || exactOnly && !sameFailedGeneration(current, g) {
 			continue
 		}
-		if checkClaim && sameFailedGeneration(current, g) && g.failedClaim != "" && batch.Claims[g.Todo] != "" && batch.Claims[g.Todo] != g.failedClaim {
+		if checkClaim && sameFailedGeneration(current, g) && g.FailedClaim != "" && batch.Claims[g.Todo] != "" && batch.Claims[g.Todo] != g.FailedClaim {
 			continue
 		}
 		delete(batch.Deferred, g.Todo)
@@ -311,7 +301,7 @@ func dropFailedDeferred(doc *failedStartBatchDoc, g superviseSignal, exactOnly, 
 
 // finishFailedStartBatches records actual acceptance, not merely a timer or an attempted send. Accepted members
 // leave the deferred outbox; an exact duplicate may settle, while another manager's claimed or newer attempt remains.
-func (s *Service) finishFailedStartBatches(ctx context.Context, to string, accepted, settled []superviseSignal, now time.Time) {
+func (s *Service) finishFailedStartBatches(ctx context.Context, to string, accepted, settled []supervisequeue.Signal, now time.Time) {
 	err := s.updateFailedStartBatches(ctx, func(doc *failedStartBatchDoc) (bool, error) {
 		changed := pruneFailedStartBatches(doc, now)
 		for _, g := range accepted {
@@ -353,7 +343,7 @@ func (s *Service) finishFailedStartBatches(ctx context.Context, to string, accep
 
 // discardFailedStartBatches settles a generation that became moot before delivery (for example its kept tab was
 // retried successfully). It never removes a newer generation, regardless of which manager currently claims it.
-func (s *Service) discardFailedStartBatches(ctx context.Context, list []superviseSignal, now time.Time) {
+func (s *Service) discardFailedStartBatches(ctx context.Context, list []supervisequeue.Signal, now time.Time) {
 	if len(list) == 0 {
 		return
 	}
@@ -373,14 +363,14 @@ func (s *Service) discardFailedStartBatches(ctx context.Context, list []supervis
 
 // releaseFailedStartBatches leaves an unaccepted signal deferred but lets any manager claim its next attempt. This
 // is the failure counterpart of finish: relay persistence errors must never turn a deferred record into accepted.
-func (s *Service) releaseFailedStartBatches(ctx context.Context, list []superviseSignal) {
+func (s *Service) releaseFailedStartBatches(ctx context.Context, list []supervisequeue.Signal) {
 	if len(list) == 0 {
 		return
 	}
 	err := s.updateFailedStartBatches(ctx, func(doc *failedStartBatchDoc) (bool, error) {
 		changed := false
 		for _, g := range list {
-			if g.failedClaim == "" {
+			if g.FailedClaim == "" {
 				continue
 			}
 			for _, batch := range doc.Batches {
@@ -388,7 +378,7 @@ func (s *Service) releaseFailedStartBatches(ctx context.Context, list []supervis
 					continue
 				}
 				current, ok := batch.Deferred[g.Todo]
-				if ok && sameFailedGeneration(current, g) && batch.Claims[g.Todo] == g.failedClaim {
+				if ok && sameFailedGeneration(current, g) && batch.Claims[g.Todo] == g.FailedClaim {
 					delete(batch.Claims, g.Todo)
 					changed = true
 				}
@@ -414,10 +404,10 @@ func (s *Service) restoreFailedStartBatches(ctx context.Context) error {
 	b.failedBatchesLoaded = true // serialize competing restorers; reset below if this attempt fails
 	b.failedBatchMu.Unlock()
 
-	var restored []superviseSignal
+	var restored []supervisequeue.Signal
 	err := s.updateFailedStartBatches(ctx, func(doc *failedStartBatchDoc) (bool, error) {
 		restored = nil
-		latest := map[string]superviseSignal{}
+		latest := map[string]supervisequeue.Signal{}
 		latestBatch := map[string]string{}
 		keys := make([]string, 0, len(doc.Batches))
 		for key := range doc.Batches {
@@ -432,7 +422,7 @@ func (s *Service) restoreFailedStartBatches(ctx context.Context) error {
 			batch.init()
 			for todo, g := range batch.Deferred {
 				current, ok := latest[todo]
-				if !ok || newerFailedSignal(g, current) || sameFailedGeneration(g, current) && key > latestBatch[todo] {
+				if !ok || g.NewerFailureThan(current) || sameFailedGeneration(g, current) && key > latestBatch[todo] {
 					latest[todo], latestBatch[todo] = g, key
 				}
 			}
@@ -460,7 +450,7 @@ func (s *Service) restoreFailedStartBatches(ctx context.Context) error {
 		slices.Sort(todos)
 		for _, todo := range todos {
 			g := latest[todo]
-			g.failedClaim = s.epoch
+			g.FailedClaim = s.epoch
 			restored = append(restored, g)
 		}
 		return changed, nil
@@ -500,9 +490,9 @@ func (s *Service) failedStartBatchRecoveryLoop(ctx context.Context) {
 func (s *Service) revalidateFailedStartDeferrals(ctx context.Context) {
 	b := &s.supervise
 	b.mu.Lock()
-	var list []superviseSignal
+	var list []supervisequeue.Signal
 	for _, g := range b.pending {
-		if g.Kind == sigFailed && !g.NotBefore.IsZero() {
+		if g.Kind == supervisequeue.SigFailed && !g.NotBefore.IsZero() {
 			list = append(list, g)
 		}
 	}
@@ -515,13 +505,13 @@ func (s *Service) revalidateFailedStartDeferrals(ctx context.Context) {
 	for _, g := range list {
 		to := s.digestTarget(ctx, cfg, g)
 		_, eligible := s.failedStartBatchKey(ctx, to, g)
-		if eligible && to == g.Recipient {
+		if eligible && to == g.Recipient || s.independentFollowup(cfg, g) {
 			continue
 		}
 		b.mu.Lock()
-		if cur, ok := b.pending[g.id()]; ok && cur.Key == g.Key && cur.NotBefore.Equal(g.NotBefore) {
+		if cur, ok := b.pending[g.ID()]; ok && cur.Key == g.Key && cur.NotBefore.Equal(g.NotBefore) {
 			cur.NotBefore = time.Time{}
-			b.pending[g.id()] = cur
+			b.pending[g.ID()] = cur
 			changed = true
 		}
 		b.mu.Unlock()

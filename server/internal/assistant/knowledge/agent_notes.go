@@ -14,6 +14,23 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// AllowOwnerContext reports whether a task may receive owner-scoped working rules or narrative context.
+// It fails closed on guest sessions, visitor trees, persisted Visitor() flags, outward origins, or unreadable origin state.
+func AllowOwnerContext(guest bool, visitor string, convs []string, notOwner func(string) (bool, bool)) bool {
+	if guest || visitor != "" {
+		return false
+	}
+	for _, conv := range convs {
+		if conv == "" {
+			continue
+		}
+		if nonOwner, known := notOwner(conv); nonOwner || !known {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Component) AppendAgentNotes(ctx context.Context, m assistantwire.Device, cwd, project string, named []string, budget int, lookup time.Duration, prompt string) string {
 	var repo proto.RepositoryIdentity
 	if cwd != "" {
@@ -32,6 +49,18 @@ func (c *Component) AppendAgentNotes(ctx context.Context, m assistantwire.Device
 	}))
 }
 
+// WorkerLookup describes optional search results and only advertises a note the read tool accepts.
+func (c *Component) WorkerLookup(project string, memory, background bool) prompts.WorkerLookup {
+	lookup := prompts.WorkerLookup{Memory: memory, Background: background}
+	if project != "" {
+		path := kb.KindProject + "/" + project + "/agent-notes.md"
+		if _, err := kb.ReadAgentNote(c.Dir(), path); err == nil {
+			lookup.NotePath = path
+		}
+	}
+	return lookup
+}
+
 type MemorySearch func(context.Context, string) ([]assistantwire.KBAgentMatch, string, bool)
 
 func (c *Component) AgentKnowledgeCall(ctx context.Context, name string, args json.RawMessage, typed, backgroundOn bool, memory MemorySearch) proto.ToolResult {
@@ -44,7 +73,7 @@ func (c *Component) AgentKnowledgeCall(ctx context.Context, name string, args js
 		if memory != nil {
 			decoder.DisallowUnknownFields()
 		}
-		if !json.Valid(args) || decoder.Decode(&a) != nil || strings.TrimSpace(a.Query) == "" || len(a.Query) > 256 {
+		if !json.Valid(args) || decoder.Decode(&a) != nil || strings.TrimSpace(a.Query) == "" {
 			return proto.TextResult("invalid knowledge search arguments", true)
 		}
 		paths, truncated := []string{}, false
@@ -65,6 +94,9 @@ func (c *Component) AgentKnowledgeCall(ctx context.Context, name string, args js
 		if memory != nil && (a.Scope == "" || a.Scope == "memory") {
 			var limited bool
 			facts, result.MemoryStatus, limited = memory(ctx, a.Query)
+			if result.MemoryStatus == "unavailable" {
+				return proto.TextResult(kb.ErrSearchIncomplete.Error(), true)
+			}
 			result.Truncated = result.Truncated || limited
 		}
 		if typed || len(facts) > 0 {
@@ -74,14 +106,20 @@ func (c *Component) AgentKnowledgeCall(ctx context.Context, name string, args js
 			}
 			rows = append(rows, facts...)
 			if typed && backgroundOn && a.Scope != "memory" {
-				background, limited := kb.SearchAgentBackground(ctx, c.Dir(), a.Scope, a.Query)
+				background, limited, scanErr := kb.SearchAgentBackground(ctx, c.Dir(), a.Scope, a.Query)
+				if scanErr != nil {
+					return proto.TextResult(kb.ErrSearchIncomplete.Error(), true)
+				}
 				result.Truncated = result.Truncated || limited
 				note := prompts.RenderAgentBackgroundNotice(string(c.host.Lang(ctx)))
 				for _, entry := range background {
-					rows = append(rows, assistantwire.KBAgentMatch{Path: entry.Path, Kind: "background", Text: entry.Text, UpdatedAt: &entry.UpdatedAt, Note: note})
+					rows = append(rows, assistantwire.KBAgentMatch{Path: entry.Path, Kind: "background", Text: entry.Text, UpdatedAt: assistantwire.OptionalTimeOf(entry.UpdatedAt), Note: note})
 				}
 			}
 			result.Results = &rows
+		}
+		if ctx.Err() != nil {
+			return proto.TextResult(kb.ErrSearchIncomplete.Error(), true)
 		}
 		raw, err := json.Marshal(result)
 		if err != nil {

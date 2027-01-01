@@ -79,7 +79,11 @@ func (r *Registry) CheckEnable(ctx context.Context, id string, on bool) error {
 func (r *Registry) prepareEnable(ctx context.Context, p *Extension) (webBundleSnapshots, error) {
 	r.mu.Lock()
 	rec := snapshotExtension(p).Record
+	err := exclusiveConflict(r.extensions, p.Manifest)
 	r.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	if err := r.canEnable(ctx, rec, p.Manifest); err != nil {
 		return nil, err
 	}
@@ -140,6 +144,9 @@ func (r *Registry) ApproveBuiltinUpgrade(ctx context.Context, id, digest, actor 
 	}
 	r.mu.Lock()
 	err = r.conflicts(next)
+	if err == nil && row.Enabled {
+		err = exclusiveConflict(r.extensions, updated.Manifest)
+	}
 	if err == nil {
 		err = r.checkDependencyGraph(next)
 	}
@@ -568,6 +575,9 @@ func (r *Registry) saveConfig(ctx context.Context, id string, raw json.RawMessag
 		*committed = configRevision(p)
 	}
 	r.mu.Unlock()
+	if len(prepared.deleted) > 0 {
+		r.refreshReferences(ctx, id)
+	}
 	return finish(nil)
 }
 
@@ -671,11 +681,11 @@ func (r *Registry) setPlainSecret(ctx context.Context, id, name, value, actor st
 	if strings.HasPrefix(value, refMarker) {
 		return i18n.Err("extension-status.secret_size", i18n.Args{"max": SecretMost >> 10}) // never typed: refused like an empty one
 	}
-	return r.setSecret(ctx, id, name, value, actor, map[string]any{"name": name}, expected)
+	return r.setSecret(ctx, id, name, value, actor, map[string]any{"name": name}, expected, nil)
 }
 
 // setSecret keeps value (or a SealedReference) as secret name, checked first, audited with detail.
-func (r *Registry) setSecret(ctx context.Context, id, name, value, actor string, detail map[string]any, expected *Extension) error {
+func (r *Registry) setSecret(ctx context.Context, id, name, value, actor string, detail map[string]any, expected *Extension, validateLocked func(p *Extension) error) error {
 	checked, err := r.checkSettings(ctx, id, expected, name, value)
 	if err != nil {
 		return err
@@ -702,6 +712,11 @@ func (r *Registry) setSecret(ctx context.Context, id, name, value, actor string,
 	}
 	if err := r.stillChecked(p, checked); err != nil {
 		return err
+	}
+	if validateLocked != nil {
+		if err := validateLocked(p); err != nil {
+			return err
+		}
 	}
 	if r.SecretNeeds != nil {
 		if err := r.SecretNeeds(p, name, r.Config(p)); err != nil {
@@ -753,8 +768,12 @@ func (r *Registry) setSecret(ctx context.Context, id, name, value, actor string,
 		p.Record.UpdatedAt = revision
 		p.Record.memoryOnlyBuiltin = false
 		r.mu.Unlock()
-	} else if err := r.store.PutExtensionSecret(ctx, p.Record.StorageKey(), name, sealed); err != nil {
-		return err
+		r.noteReferences(id, map[string]string{name: value})
+	} else {
+		if err := r.store.PutExtensionSecret(ctx, p.Record.StorageKey(), name, sealed); err != nil {
+			return err
+		}
+		r.refreshReferences(ctx, id)
 	}
 	unlock()
 	r.audit(ctx, id, "secret_set", actor, detail)
@@ -792,6 +811,7 @@ func (r *Registry) DeleteSecret(ctx context.Context, id, name, actor string) err
 	if err := r.store.DeleteExtensionSecret(ctx, p.Record.StorageKey(), name); err != nil {
 		return err
 	}
+	r.refreshReferences(ctx, id)
 	unlock()
 	r.audit(ctx, id, "secret_delete", actor, map[string]any{"name": name})
 	mutation.changed(Change{ID: id, Kind: "secret"})
@@ -824,6 +844,7 @@ func (r *Registry) Secrets(ctx context.Context, id string) (map[string]string, e
 				out[name] = value
 			}
 		}
+		r.noteReferences(id, out)
 		return out, nil
 	}
 	if r.store == nil || r.seal == nil {
@@ -862,6 +883,7 @@ func (r *Registry) Secrets(ctx context.Context, id string) (map[string]string, e
 }
 
 // SecretsSet says which declared fixed and live entry secrets have a value.
+// A nil result means the store could not be read.
 func (r *Registry) SecretsSet(ctx context.Context, p *Extension) map[string]bool {
 	out := map[string]bool{}
 	if p == nil {
@@ -885,7 +907,7 @@ func (r *Registry) SecretsSet(ctx context.Context, p *Extension) map[string]bool
 	}
 	sealed, err := r.store.ExtensionSecrets(ctx, p.Record.StorageKey())
 	if err != nil {
-		return out
+		return nil
 	}
 	for name := range names {
 		_, out[name] = sealed[name]

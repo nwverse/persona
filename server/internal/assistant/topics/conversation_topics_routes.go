@@ -58,7 +58,7 @@ func (s *Component) adoptConversationTopicsLogical(ctx context.Context, st conve
 		return errConversationTopicsNotFound
 	}
 	row, known := s.host.HistorySession(ctx, machine, id)
-	sourceEngine := s.host.SourceExecutionIdentity(ctx, machine, row, known)
+	sourceEngine, sourceLauncher := s.host.SourceExecutionIdentity(ctx, machine, row, known)
 	var historyGen string
 	if hs, ok := s.host.Store().(durablehistory.PageStore); ok {
 		if h, err := hs.ConversationHistory(ctx, machine, id); err == nil && h != nil && h.History != "" {
@@ -76,7 +76,7 @@ func (s *Component) adoptConversationTopicsLogical(ctx context.Context, st conve
 		return errors.Join(ErrUnavailable, durablehistory.ErrGenerationUnavailable)
 	}
 	s.host.NoteSpace(ctx, machine, id, row, known)
-	if err := st.AdoptConversationAliases(ctx, machine, id, randomHex(16), sourceEngine, historyGen, s.host.PhysicalAliases(machine)); err != nil {
+	if err := st.AdoptConversationAliases(ctx, machine, id, randomHex(16), sourceEngine, sourceLauncher, historyGen, s.host.PhysicalAliases(machine)); err != nil {
 		if errors.Is(err, db.ErrConversationDeleted) {
 			return errConversationTopicsNotFound
 		}
@@ -559,6 +559,22 @@ func conversationTopicsEmptyFailedBoard(snapshot *db.AssistantConversationTopicS
 		if topic.DeletedAt == nil {
 			return false
 		}
+	}
+	return true
+}
+
+// ValidProfileFilter rejects unsupported or unauthorized topic filters before any profile response.
+func ValidProfileFilter(w http.ResponseWriter, filter string, extension bool) bool {
+	if filter == "" {
+		return true
+	}
+	if extension {
+		apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
+		return false
+	}
+	if filter != FilterNeedsAction {
+		WriteError(w, errors.New("invalid conversation topics filter"))
+		return false
 	}
 	return true
 }

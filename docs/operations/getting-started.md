@@ -54,6 +54,26 @@ If you have an always-on computer, put the hub on it. A laptop works as the hub 
 | Android | No public package yet; build it yourself ([android.md](../android/android.md)) |
 | Desktop app | Electron around the hub-hosted web UI ([desktop.md](../desktop/desktop.md)); no local node is required just to chat or use Agents on another computer. A computer whose Agents Persona should reach also needs the separately installed Persona Link ("Connect a computer" below) |
 
+### Homebrew on macOS
+
+If you already use Homebrew, check that `brew info --cask nwverse/tap/persona` or
+`brew info nwverse/tap/personad` lists the package you need. If it is unavailable,
+use the [desktop downloads](https://github.com/nwverse/persona/releases/latest) or the hub installer below.
+
+- **To connect to a hub**, on macOS 15 or later run `brew install --cask nwverse/tap/persona`,
+  open Persona and pair it. The desktop app has its own updater.
+- **To host a new hub**, start Docker Desktop or OrbStack for PostgreSQL and run
+  `brew install nwverse/tap/personad`. If you want to run Agents in a terminal on this Mac,
+  install the Agent's command-line tool, such as Claude Code or Codex CLI. For the default setup,
+  also run `brew install herdr` to install the [terminal host](../integrations/engines.md#two-concepts).
+  Run `personad hub setup`. When the QR code appears, [pair your phone](#connect-your-phone-by-scanning).
+  You can skip the shell installer.
+
+Installing the CLI alone starts no services. On a new Mac, setup copies the program to
+`~/.persona/bin` and registers login services. Use the hub's update controls for that copy.
+`brew upgrade nwverse/tap/personad` and `brew uninstall nwverse/tap/personad` only affect
+Homebrew's CLI. Removing either package leaves the hub and its data in place.
+
 ## Install the hub: paste one command
 
 This step uses the terminal, and you do it once, only on the hub machine. If you want the hub machine to do work too, install Claude Code on it before installing the hub: the hub installer checks whether this machine has Claude Code, counts it as a computer only if it does, and never checks again.
@@ -145,15 +165,19 @@ Closing that screen is fine: the computer's card in the machine list shows an or
 
 ## Connect a model
 
-The main chat always runs on a computer with Claude Code installed. Even if you use another vendor's API key, it's the Claude Code on that computer that connects to it. So first make sure your computer has Claude Code; if it doesn't, the card above the main chat shows you how to install it (see the next section). If you only use the hub machine and Claude Code wasn't there when you installed the hub, install it and run `personad hub setup` once more in a terminal (see "Install the hub").
+The main chat runs on the connected computer selected for [Assistant](../assistant/assistant.md). This can be the hub computer if you've [connected it](#connect-a-computer). On the web, check **Runs on** in Assistant settings. Changing the default computer leaves existing chats where they are unless you move them.
+
+This walkthrough uses Claude Code. Install it on the computer running the chat, even if you use another vendor's key with it. The card above the chat can show you how. If you choose Codex or another tool that supports Assistant, make sure that tool is available there instead.
 
 Pick a path based on what you have:
 
 - **Already using Claude Code and signed in**: nothing to fill in; just send something in the main chat.
-- **Have an API key**: in the web version open **Settings › Model Providers › Add Provider**, choose a vendor from the list and paste the key. It sends one very short message as a test, which costs a tiny amount.
-  Once saved, the main chat and newly opened Agents use it automatically; if you previously chose a different model in **Model Settings**, your choice is kept and not replaced.
-  Grok is the exception: it can't run the main chat or Agents, only background work such as sorting and processing.
+- **Have an API key**: on the web, open **Settings › Models › Connections › Add provider**, choose a vendor and paste the key. It sends one very short message as a test, which costs a tiny amount.
+  If you see **Use it for the main conversation and new Agents**, turn it on to use the key for both. The switch is off by default if Claude Code already answers the main chat or the test reports a regional restriction.
+  Even with the switch on, Persona checks each use separately. It keeps your existing choices and only assigns the provider where it's compatible and the default is still in place. The Grok preset is for background work such as sorting and processing.
 - **Have nothing**: pick a vendor from the same list, click **Where do I get a key?** to sign up on their site and copy a key, then come back and paste it.
+
+After saving the key, read the confirmation to see which uses switched, if any. On the web, open **Settings › Models › By use** to check or change the provider for the main chat and for new Agents separately.
 
 The list currently has: Anthropic official, DeepSeek, Kimi (Moonshot AI), Zhipu GLM, Alibaba Cloud Model Studio (Qwen), MiniMax, Volcengine Ark (pay as you go, Coding Plan and Agent Plan), and Grok (xAI); Kimi and MiniMax also have international editions.
 The ones marked as directly available in mainland China can be opened with a Chinese phone number and payment method; Anthropic official, Grok and the two international editions need an overseas account and payment method. If none fit, choose **Custom compatible gateway** at the end of the list.
@@ -183,9 +207,10 @@ The same cards appear in the iPhone and Android apps' main chat, with the same a
 - Installing the hub means pasting one command in that computer's terminal, once.
 - A new pairing code for a phone, when no other phone or tablet is still connected, takes one command in the hub machine's terminal ("Pair again").
 - A Mac as the hub needs Docker Desktop or OrbStack first.
-- Persona Link on the Mac, the Mac App, the Android App and the Windows programs have no packages yet; you build them yourself.
-- Installing Claude Code on a computer and signing in to Claude Code each have to be done once in that computer's terminal.
-- With only an API key and no computer, the main chat doesn't work; you must connect a computer that has Claude Code.
+- The Mac desktop app and Persona Link are separate. See [Persona Link installation](persona-link-install.md),
+  [Android](../android/android.md) and [Windows](windows.md) for their installation options.
+- If you use Claude Code, install it and sign in once in that computer's terminal.
+- An API key alone can't run the main chat. [Connect a computer](link.md) that can run the tool you chose for Assistant.
 - The NAS install package needs a GitHub login to download.
 - Connecting back home while out needs a VPN you set up yourself; direct IPv6 also needs one command run in the hub machine's terminal.
 - If Claude Code was installed on the hub machine only after the hub, rerun `personad hub setup` to add it as a computer, or add it by hand (see "Advanced").
@@ -205,6 +230,6 @@ For people comfortable with the command line. The commands and files behind each
 
 ### Sign in to a browser with your phone
 
-On the browser's sign-in page, open **Scan a code with Persona on your phone**. In Persona on your phone, open the scanner: on iPhone or iPad, open **Settings › Scan to sign in on the web**; on Android, open **Settings › Advanced › Devices** and choose **Scan browser sign-in code**, then scan the code. The phone shows the browser's name, which network the request came from, and that the browser gets full access. Tap **Allow sign-in** only if you are signing in to that browser yourself, right now. The phone then shows a two-digit number: type it in the browser, and the browser signs in with its own credential, which you can revoke any time on Web in **Settings › Devices**.
+On the browser's sign-in page, open **Scan a code with Persona on your phone**. In Persona on your phone (iPhone or iPad, Android, or HarmonyOS), open **Settings › Scan to sign in on the web** and scan the code. The phone shows the browser's name, which network the request came from, and that the browser gets full access. Tap **Allow sign-in** only if you are signing in to that browser yourself, right now. The phone then shows a two-digit number: type it in the browser, and the browser signs in with its own credential, which you can revoke any time on Web in **Settings › Devices**.
 
 Never tell anyone that number. A wrong number cancels the sign-in; refresh the code to start again. A code lasts five minutes. The browser's name is whatever the browser called itself, so a request from the internet gets a warning on the phone. It needs a recent Persona app: an older iPhone app has no such item, and an older Android app asks you to update it. Pairing links and password sign-in still work as before. The protocol is in [protocol.md](../protocol/protocol.md) ("Browser QR sign-in").

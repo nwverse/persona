@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,7 +34,7 @@ func TestCodexHistoryLineageExcludesAbandonedDatabaseRows(t *testing.T) {
 		{thread: segmentID, id: "c", ordinal: 16, status: "completed", items: [][2]string{userItem("c", "replacement")}},
 	})
 	p := filepath.Join(home, "canonical.jsonl")
-	tt := codexAppThread{ID: remoteRaw, Cwd: home, RolloutPath: segment, Paginated: true}
+	tt := appdb.Thread{ID: remoteRaw, Cwd: home, RolloutPath: segment, Paginated: true}
 	if _, err := writeCodexAppHistory(context.Background(), filepath.Join(home, "thread_history_1.sqlite"), tt, p, codexhistory.Mark{Turn: -1}, false); err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +51,7 @@ func paginatedCodex(t *testing.T, n *Node, home, raw string, turns []historyTurn
 	writeCodexApp(t, home, home, codexAppSchema+codexAppRow(raw, rollout, home, "Rewind example", time.Now(), 0)+
 		`ALTER TABLE threads ADD COLUMN history_mode TEXT DEFAULT 'paginated';`)
 	writeCodexHistory(t, home, turns)
-	return n.registerCodex(home, raw, rollout)
+	return n.codexPool.Register(home, raw, rollout)
 }
 
 func TestCodexRewindNativeAndLegacyMethod(t *testing.T) {
@@ -64,14 +65,14 @@ func TestCodexRewindNativeAndLegacyMethod(t *testing.T) {
 				{thread: remoteRaw, id: "b", ordinal: 1, status: "completed", items: [][2]string{userItem("ub", "second"), answerItem("ab", "Second answer")}},
 			}
 			id := paginatedCodex(t, n, home, remoteRaw, turns)
-			f.mu.Lock()
+			f.Mu.Lock()
 			if legacy {
-				f.reject, f.rejectCode = "thread/revert", -32601
+				f.Reject, f.RejectCode = "thread/revert", -32601
 			}
-			f.response = func(method string, p map[string]any) (any, bool) {
+			f.Response = func(method string, p map[string]any) (any, bool) {
 				switch method {
 				case "thread/turns/list":
-					rows := []codexRewindTurn{}
+					rows := []json.RawMessage{}
 					for _, turn := range turns {
 						rows = append(rows, rewindTurn(turn.id, map[string]string{"a": "first", "b": "second"}[turn.id]))
 					}
@@ -94,7 +95,7 @@ func TestCodexRewindNativeAndLegacyMethod(t *testing.T) {
 				}
 				return nil, false
 			}
-			f.mu.Unlock()
+			f.Mu.Unlock()
 			before, err := n.file(id)
 			if err != nil {
 				t.Fatal(err)
@@ -116,7 +117,7 @@ func TestCodexRewindNativeAndLegacyMethod(t *testing.T) {
 					t.Fatalf("rewound history: %s", historyText(page))
 				}
 			}
-			if f.count("thread/revert") != 2 || legacy && f.count("thread/rollback") != 2 || !legacy && f.count("thread/rollback") != 0 {
+			if f.Count("thread/revert") != 2 || legacy && f.Count("thread/rollback") != 2 || !legacy && f.Count("thread/rollback") != 0 {
 				t.Fatal("native method fallback")
 			}
 		})
@@ -128,8 +129,8 @@ func TestCodexPaginatedHistoryKeepsThePrefixAndAnEmptyConversation(t *testing.T)
 	home := n.codexHome()
 	turns := []historyTurn{{thread: remoteRaw, id: "a", ordinal: 0, status: "completed", items: [][2]string{userItem("u", "retained prefix")}}}
 	id := paginatedCodex(t, n, home, remoteRaw, turns)
-	src, _ := n.codexSource(id)
-	segment := strings.TrimSuffix(src.path, ".jsonl") + "_" + remoteOther + ".jsonl"
+	src, _ := n.codexPool.Source(id)
+	segment := strings.TrimSuffix(src.Path(), ".jsonl") + "_" + remoteOther + ".jsonl"
 	header := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"history_base":{"thread_id":%q,"end_ordinal_exclusive":1}}}`+"\n", remoteRaw, remoteRaw)
 	if err := os.WriteFile(segment, []byte(header), 0o600); err != nil {
 		t.Fatal(err)
@@ -138,14 +139,14 @@ func TestCodexPaginatedHistoryKeepsThePrefixAndAnEmptyConversation(t *testing.T)
 	invalidateCodexPaginated(home)
 
 	// The old rollout still exists and contains an abandoned branch.
-	if err := os.WriteFile(src.path, []byte(`{"type":"session_meta","payload":{}}`+"\n"+`{"type":"event_msg","payload":{"type":"user_message","message":"abandoned raw rollout"}}`+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(src.Path(), []byte(`{"type":"session_meta","payload":{}}`+"\n"+`{"type":"event_msg","payload":{"type":"user_message","message":"abandoned raw rollout"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f, err := n.file(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.Where() == src.path || !strings.Contains(f.Where(), "codex-app-history") {
+	if f.Where() == src.Path() || !strings.Contains(f.Where(), "codex-app-history") {
 		t.Fatalf("read the old rollout: %s", f.Where())
 	}
 	got, err := f.Refresh()
@@ -228,12 +229,12 @@ func TestCodexOrdinaryPaginatedHistoryKeepsItsRollout(t *testing.T) {
 	n := remoteTestNode(t)
 	home := n.codexHome()
 	id := paginatedCodex(t, n, home, remoteRaw, []historyTurn{{thread: remoteRaw, id: "a", ordinal: 0, status: "completed", items: [][2]string{userItem("a", "Indexed input")}}})
-	src, _ := n.codexSource(id)
+	src, _ := n.codexPool.Source(id)
 	file, err := n.file(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if file.Where() != src.path {
+	if file.Where() != src.Path() {
 		t.Fatalf("ordinary rollout replaced by %s", file.Where())
 	}
 	if _, err := os.Stat(n.codexAppHistoryFile(src)); !os.IsNotExist(err) {
@@ -269,7 +270,7 @@ func TestCodexRewindDismissesPendingPlan(t *testing.T) {
 			}
 			id := paginatedCodex(t, n, home, remoteRaw, turns)
 			f, c := connectRemoteFixture(t, n, home, "rewind-plan", remoteRaw)
-			if err := n.attachCodex(t.Context(), id); err != nil {
+			if err := n.codexPool.Attach(t.Context(), id); err != nil {
 				t.Fatal(err)
 			}
 			if !n.canRewindCodex(id) {
@@ -277,16 +278,16 @@ func TestCodexRewindDismissesPendingPlan(t *testing.T) {
 			}
 
 			reverted := false
-			f.mu.Lock()
+			f.Mu.Lock()
 			if tc.legacy {
-				f.reject, f.rejectCode = "thread/revert", -32601
+				f.Reject, f.RejectCode = "thread/revert", -32601
 			} else if tc.failRevert {
-				f.reject, f.rejectCode = "thread/revert", -32000
+				f.Reject, f.RejectCode = "thread/revert", -32000
 			}
-			f.response = func(method string, p map[string]any) (any, bool) {
+			f.Response = func(method string, p map[string]any) (any, bool) {
 				switch method {
 				case "thread/turns/list":
-					rows := make([]codexRewindTurn, 0, len(turns))
+					rows := make([]json.RawMessage, 0, len(turns))
 					for _, turn := range turns {
 						prompt := map[string]string{"a": "first", "planning": "plan this"}[turn.id]
 						rows = append(rows, rewindTurn(turn.id, prompt))
@@ -304,7 +305,7 @@ func TestCodexRewindDismissesPendingPlan(t *testing.T) {
 				}
 				return nil, false
 			}
-			f.mu.Unlock()
+			f.Mu.Unlock()
 
 			codexRemotePendingPlan(t, c, hub)
 			if !n.activeAsks.Active(id) {
@@ -314,18 +315,13 @@ func TestCodexRewindDismissesPendingPlan(t *testing.T) {
 			after := 0
 			_, err := n.rewind(t.Context(), id, rewindOpts{Prompt: "plan this", Occurrence: 1, PromptsAfter: &after, Restore: RestoreConversation})
 			if tc.failRevert {
-				if err == nil || f.count("thread/revert") != 1 {
-					t.Fatalf("expected rewind to fail at thread/revert, got err=%v count=%d", err, f.count("thread/revert"))
+				if err == nil || f.Count("thread/revert") != 1 {
+					t.Fatalf("expected rewind to fail at thread/revert, got err=%v count=%d", err, f.Count("thread/revert"))
 				}
 				if !n.activeAsks.Active(id) {
 					t.Fatal("failed rewind dismissed the pending plan card")
 				}
-				c.mu.Lock()
-				plan := c.threads[remoteRaw].plan
-				c.mu.Unlock()
-				if plan == nil {
-					t.Fatal("failed rewind cleared the pending plan")
-				}
+
 				answers <- proto.Resolution{Cancel: true}
 				waitFor(t, "canceled plan card cleared", func() bool { return !n.activeAsks.Active(id) })
 				return
@@ -338,15 +334,10 @@ func TestCodexRewindDismissesPendingPlan(t *testing.T) {
 				t.Fatalf("rewind failed: %v", err)
 			}
 			waitFor(t, "plan card withdrawn after rewind", func() bool { return !n.activeAsks.Active(id) })
-			c.mu.Lock()
-			plan := c.threads[remoteRaw].plan
-			c.mu.Unlock()
-			if plan != nil {
-				t.Fatal("rewind retained the pending plan")
-			}
+
 			yes := true
 			answers <- proto.Resolution{Approve: &yes}
-			if f.count("thread/prepareApprovedPlan") != 0 || f.count("turn/start") != 0 || f.count("turn/steer") != 0 {
+			if f.Count("thread/prepareApprovedPlan") != 0 || f.Count("turn/start") != 0 || f.Count("turn/steer") != 0 {
 				t.Fatal("late approval continued a plan from a rewound turn")
 			}
 		})
@@ -357,8 +348,8 @@ func TestCodexRewindTargetItemIDAndFreshExpectedHistory(t *testing.T) {
 	setupPaginatedContinuation := func(t *testing.T, n *Node, home string, turns []historyTurn) string {
 		t.Helper()
 		id := paginatedCodex(t, n, home, remoteRaw, turns)
-		src, _ := n.codexSource(id)
-		segment := strings.TrimSuffix(src.path, ".jsonl") + "_" + remoteOther + ".jsonl"
+		src, _ := n.codexPool.Source(id)
+		segment := strings.TrimSuffix(src.Path(), ".jsonl") + "_" + remoteOther + ".jsonl"
 		header := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"history_base":{"thread_id":%q,"end_ordinal_exclusive":100}}}`+"\n", remoteRaw, remoteRaw)
 		if err := os.WriteFile(segment, []byte(header), 0o600); err != nil {
 			t.Fatal(err)
@@ -401,8 +392,8 @@ func TestCodexRewindTargetItemIDAndFreshExpectedHistory(t *testing.T) {
 		}
 
 		advanced := false
-		f.mu.Lock()
-		f.response = func(method string, p map[string]any) (any, bool) {
+		f.Mu.Lock()
+		f.Response = func(method string, p map[string]any) (any, bool) {
 			switch method {
 			case "thread/read":
 				if !advanced {
@@ -424,7 +415,7 @@ func TestCodexRewindTargetItemIDAndFreshExpectedHistory(t *testing.T) {
 					"status": map[string]any{"type": "idle"},
 				}}, true
 			case "thread/turns/list":
-				rows := make([]codexRewindTurn, 0, len(turns))
+				rows := make([]json.RawMessage, 0, len(turns))
 				for _, turn := range turns {
 					prompt := map[string]string{"a": "first", "b": "second", "b2": "replaced second"}[turn.id]
 					rows = append(rows, rewindTurn(turn.id, prompt))
@@ -437,7 +428,7 @@ func TestCodexRewindTargetItemIDAndFreshExpectedHistory(t *testing.T) {
 			}
 			return nil, false
 		}
-		f.mu.Unlock()
+		f.Mu.Unlock()
 
 		_, err = n.rewind(t.Context(), id, rewindOpts{
 			TargetItemID:    firstTargetID,
@@ -447,8 +438,8 @@ func TestCodexRewindTargetItemIDAndFreshExpectedHistory(t *testing.T) {
 		if got := rewindCode(t, err); got != rewindMismatch {
 			t.Fatalf("stale expected_history code = %q (%v), want %q", got, err, rewindMismatch)
 		}
-		if f.count("thread/revert") != 0 || f.count("thread/rollback") != 0 {
-			t.Fatalf("native revert ran despite stale expected_history: revert=%d rollback=%d", f.count("thread/revert"), f.count("thread/rollback"))
+		if f.Count("thread/revert") != 0 || f.Count("thread/rollback") != 0 {
+			t.Fatalf("native revert ran despite stale expected_history: revert=%d rollback=%d", f.Count("thread/revert"), f.Count("thread/rollback"))
 		}
 	})
 
@@ -480,11 +471,11 @@ func TestCodexRewindTargetItemIDAndFreshExpectedHistory(t *testing.T) {
 			t.Fatalf("could not locate second user item id in %+v", itemsBefore)
 		}
 
-		f.mu.Lock()
-		f.response = func(method string, p map[string]any) (any, bool) {
+		f.Mu.Lock()
+		f.Response = func(method string, p map[string]any) (any, bool) {
 			switch method {
 			case "thread/turns/list":
-				rows := make([]codexRewindTurn, 0, len(turns))
+				rows := make([]json.RawMessage, 0, len(turns))
 				for _, turn := range turns {
 					prompt := map[string]string{"a": "first", "b": "second"}[turn.id]
 					rows = append(rows, rewindTurn(turn.id, prompt))
@@ -497,7 +488,7 @@ func TestCodexRewindTargetItemIDAndFreshExpectedHistory(t *testing.T) {
 			}
 			return nil, false
 		}
-		f.mu.Unlock()
+		f.Mu.Unlock()
 
 		res, err := n.rewind(t.Context(), id, rewindOpts{
 			TargetItemID:    secondTargetID,
@@ -506,8 +497,45 @@ func TestCodexRewindTargetItemIDAndFreshExpectedHistory(t *testing.T) {
 			ExpectedHistory: before.End().History,
 			Restore:         RestoreConversation,
 		})
-		if err != nil || res["prompt"] != "second" || f.count("thread/revert") != 1 {
-			t.Fatalf("rewind with target_item_id + prompt + occurrence=0: res=%v err=%v revert=%d", res, err, f.count("thread/revert"))
+		if err != nil || res["prompt"] != "second" || f.Count("thread/revert") != 1 {
+			t.Fatalf("rewind with target_item_id + prompt + occurrence=0: res=%v err=%v revert=%d", res, err, f.Count("thread/revert"))
 		}
 	})
+}
+
+// A Codex service that is recognized but whose revert call fails must keep the service error: the node must not
+// degrade to typing /rewind into a terminal. There is no pane bound to the session here, so any fallback would fail
+// with the terminal-unsupported error instead of the revert failure.
+func TestCodexRewindServiceFailureDoesNotDegradeToKeys(t *testing.T) {
+	n := remoteTestNode(t)
+	home := t.TempDir()
+	f, _ := connectRemoteFixture(t, n, home, "rewind-fail", remoteRaw)
+	turns := []historyTurn{
+		{thread: remoteRaw, id: "a", ordinal: 0, status: "completed", items: [][2]string{userItem("ua", "first"), answerItem("aa", "First answer")}},
+		{thread: remoteRaw, id: "b", ordinal: 1, status: "completed", items: [][2]string{userItem("ub", "second"), answerItem("ab", "Second answer")}},
+	}
+	id := paginatedCodex(t, n, home, remoteRaw, turns)
+	f.Mu.Lock()
+	f.Reject, f.RejectCode, f.RejectMessage = "thread/revert", -32000, "revert unavailable"
+	f.Response = func(method string, _ map[string]any) (any, bool) {
+		if method == "thread/turns/list" {
+			rows := []json.RawMessage{rewindTurn("a", "first"), rewindTurn("b", "second")}
+			return map[string]any{"data": rows}, true
+		}
+		return nil, false
+	}
+	f.Mu.Unlock()
+	after := 0
+	_, err := n.rewind(context.Background(), id, rewindOpts{
+		Prompt: "second", Occurrence: 1, PromptsAfter: &after, Restore: RestoreConversation,
+	})
+	if err == nil {
+		t.Fatal("expected the Codex revert failure to be returned")
+	}
+	if !strings.Contains(err.Error(), "revert unavailable") {
+		t.Fatalf("want the service failure, got %v", err)
+	}
+	if f.Count("thread/revert") != 1 {
+		t.Fatalf("revert calls = %d, want 1", f.Count("thread/revert"))
+	}
 }

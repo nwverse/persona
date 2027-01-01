@@ -25,10 +25,10 @@ func (n *Node) restoreQuestionFromTranscript(in hookInput, attempt string, now t
 	}
 	recovered := n.questionFromTranscript(in)
 	if recovered.ambiguous {
-		return n.questions.HandBack(in, attempt, recovered.outstanding, now)
+		return n.toolGate.Questions().HandBack(in, attempt, recovered.outstanding, now)
 	}
 	if recovered.id != "" {
-		n.questions.Restore(in, attempt, recovered.id, recovered.completed, now)
+		n.toolGate.Questions().Restore(in, attempt, recovered.id, recovered.completed, now)
 	}
 	return false
 }

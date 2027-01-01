@@ -2,6 +2,9 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"slices"
 	"time"
 
@@ -46,7 +49,7 @@ func allStoppedTaskGroups(tasks []Todo) map[string][]Todo {
 		}
 		return task.ID, task.DoneAt == nil, sup, len(task.Agents), func(j int) (string, string, string, string, bool) {
 			a := task.Agents[j]
-			return a.MachineID, a.SessionID, a.Source, a.Via, a.active()
+			return a.MachineID, a.SessionID, a.Source, a.Via, a.Active()
 		}
 	})
 	return taskapp.GroupValuesByComponents(comps, byID)
@@ -55,20 +58,20 @@ func allStoppedTaskGroups(tasks []Todo) map[string][]Todo {
 // allStoppedSignal is pure so historical snapshots exercise the production rule.
 // Missing/offline current members are not evidence of a stop (orphanSignal owns
 // those). A completed or intentionally parked task never raises this signal.
-func allStoppedSignal(t Todo, tasks []Todo, sessions []proto.Session, now time.Time, proven ...map[[2]string]bool) (superviseSignal, bool) {
+func allStoppedSignal(t Todo, tasks []Todo, sessions []proto.Session, now time.Time, proven ...map[[2]string]bool) (supervisequeue.Signal, bool) {
 	if t.Supervision == nil || t.DoneAt != nil {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	group := allStoppedTasks(t, tasks)
 	members, ok := taskapp.CollectAllStoppedMembers(sessions, len(group), func(i int) (bool, string, map[[2]string]bool, int, func(int) (string, string, bool)) {
 		task := group[i]
-		return task.DoneAt != nil || task.Cancelled(), task.Supervision.state(task), supersededAgents(task, sessions), len(task.Agents), func(j int) (string, string, bool) {
+		return task.DoneAt != nil || task.Cancelled(), task.Supervision.StateOf(task), todobook.SupersededAgents(task, sessions), len(task.Agents), func(j int) (string, string, bool) {
 			a := task.Agents[j]
-			return a.MachineID, a.SessionID, a.active()
+			return a.MachineID, a.SessionID, a.Active()
 		}
 	})
 	if !ok {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	var closedProven map[[2]string]bool
 	if len(proven) > 0 {
@@ -82,30 +85,30 @@ func allStoppedSignal(t Todo, tasks []Todo, sessions []proto.Session, now time.T
 	}
 	key, detail, minutes, ok := taskapp.AllStoppedSummary(members, sessions, now, superviseAllStoppedAfter, extra, closedProven)
 	if !ok {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
-	return superviseSignal{Todo: t.ID, Kind: sigAllStopped, Key: key, Detail: detail, Minutes: minutes}, true
+	return supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigAllStopped, Key: key, Detail: detail, Minutes: minutes}, true
 }
 
 type allStoppedBatchKey struct{}
-type allStoppedChecks map[string]superviseSignal
+type allStoppedChecks map[string]supervisequeue.Signal
 
 // Validate a digest batch before its first delivery. Waking the leader with one
 // copy must not invalidate the copy its own supervisor is about to receive.
 // The context lasts only for this dispatch; retries and queue drains check again.
-func (s *Service) allStoppedBatch(ctx context.Context, signals []superviseSignal) (context.Context, []superviseSignal, []superviseSignal) {
+func (s *Service) allStoppedBatch(ctx context.Context, signals []supervisequeue.Signal) (context.Context, []supervisequeue.Signal, []supervisequeue.Signal) {
 	checks := allStoppedChecks{}
-	if !slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.Kind == sigAllStopped }) {
+	if !slices.ContainsFunc(signals, func(g supervisequeue.Signal) bool { return g.Kind == supervisequeue.SigAllStopped }) {
 		return ctx, signals, nil
 	}
 	known := s.ensureTodosLoaded(ctx) == nil
-	var ready, retry []superviseSignal
+	var ready, retry []supervisequeue.Signal
 	tasks := s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil })
 	groups := allStoppedTaskGroups(tasks)
 	lists := machineSessions{}
 	now := time.Now()
 	for _, g := range signals {
-		if g.Kind != sigAllStopped {
+		if g.Kind != supervisequeue.SigAllStopped {
 			ready = append(ready, g)
 			continue
 		}
@@ -113,7 +116,7 @@ func (s *Service) allStoppedBatch(ctx context.Context, signals []superviseSignal
 			retry = append(retry, g)
 			continue
 		}
-		checks[g.id()] = superviseSignal{}
+		checks[g.ID()] = supervisequeue.Signal{}
 		if t, ok := s.todoNow(g.Todo); ok {
 			group := s.allStoppedGroup(ctx, t, groups[t.ID], lists)
 			if group.unknown {
@@ -121,7 +124,7 @@ func (s *Service) allStoppedBatch(ctx context.Context, signals []superviseSignal
 				continue
 			}
 			if fresh, holds := allStoppedSignal(t, group.tasks, group.sessions, now, group.proven); holds && fresh.Key == g.Key {
-				checks[g.id()] = fresh
+				checks[g.ID()] = fresh
 			}
 		}
 		ready = append(ready, g)
@@ -129,10 +132,10 @@ func (s *Service) allStoppedBatch(ctx context.Context, signals []superviseSignal
 	return context.WithValue(ctx, allStoppedBatchKey{}, checks), ready, retry
 }
 
-func (s *Service) checkedAllStopped(ctx context.Context, t Todo, g superviseSignal) (superviseSignal, bool) {
+func (s *Service) checkedAllStopped(ctx context.Context, t Todo, g supervisequeue.Signal) (supervisequeue.Signal, bool) {
 	if checks, ok := ctx.Value(allStoppedBatchKey{}).(allStoppedChecks); ok {
-		if fresh, found := checks[g.id()]; found {
-			return fresh, fresh.Kind == sigAllStopped && fresh.Key == g.Key
+		if fresh, found := checks[g.ID()]; found {
+			return fresh, fresh.Kind == supervisequeue.SigAllStopped && fresh.Key == g.Key
 		}
 	}
 	tasks := s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil })
@@ -146,7 +149,7 @@ func (s *Service) checkedAllStopped(ctx context.Context, t Todo, g superviseSign
 func (s *Service) allStoppedGroup(ctx context.Context, t Todo, tasks []Todo, lists machineSessions) superviseGroup {
 	group := superviseGroup{tasks: allStoppedTasks(t, tasks)}
 	for _, task := range group.tasks {
-		if task.Supervision != nil && (task.Supervision.state(task) == reviewParked || task.Supervision.state(task) == reviewPending) {
+		if task.Supervision != nil && (task.Supervision.StateOf(task) == todobook.ReviewParked || task.Supervision.StateOf(task) == todobook.ReviewPending) {
 			return group // already known to be ineligible; no read is needed
 		}
 	}
@@ -154,22 +157,19 @@ func (s *Service) allStoppedGroup(ctx context.Context, t Todo, tasks []Todo, lis
 		group.unknown = true
 		return group // no evidence, not "no wakes"
 	}
-	s.accept.mu.Lock()
-	cardsKnown := s.loadAcceptLocked(ctx)
-	s.accept.mu.Unlock()
-	if !cardsKnown {
+	if !s.accept.Ready(ctx) {
 		group.unknown = true
 		return group // a failed card-ledger read is not "no pending answers"
 	}
 	machines, links := map[string]bool{}, make([]map[[2]string]bool, len(group.tasks)) // each task's linked sessions
 	for i, task := range group.tasks {
 		links[i] = map[[2]string]bool{}
-		if a, ok := s.askCopy(task.ID); ok && decideAsk(&a) && !acceptAskStale(&a, task) &&
+		if a, ok := s.accept.Ask(task.ID); ok && a.IsDecision() && !a.Stale(taskFacts(task)) &&
 			a.AcceptedAt.IsZero() && a.Recommend != "" {
 			return group // a current, answerable task-decision card still waits for the owner
 		}
 		for _, a := range task.Agents {
-			if a.active() {
+			if a.Active() {
 				machines[a.MachineID] = true
 				links[i][[2]string{a.MachineID, a.SessionID}] = true
 				if _, seen := lists[a.MachineID]; !seen {
@@ -195,7 +195,7 @@ func (s *Service) allStoppedGroup(ctx context.Context, t Todo, tasks []Todo, lis
 				continue // no full-machine row copies for every supervised task
 			}
 			c := *row
-			if c.BackgroundWorking || backgroundRunning(c) {
+			if c.BackgroundWorking || todoruntime.BackgroundRunning(c) {
 				if at := s.lastProgressAt(c.MachineID, c.SessionID); at.After(c.UpdatedAt) {
 					c.UpdatedAt = at
 				}
@@ -213,7 +213,7 @@ func (s *Service) allStoppedGroup(ctx context.Context, t Todo, tasks []Todo, lis
 		}
 	}
 	group.proven = roundbind.ProvenByTask(group.sessions, links, func(i int, own []proto.Session) roundbind.RoundProofs {
-		return s.roundProofs(ctx, group.tasks[i], own)
+		return s.tasks.turns.RoundProofs(group.tasks[i].ID, own, s.roundLink(ctx, group.tasks[i]), s.machineFresh)
 	})
 	return group
 }

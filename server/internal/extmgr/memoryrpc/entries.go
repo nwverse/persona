@@ -6,52 +6,16 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-// Page and source-cache policy bounds shared by memory_sources reads.
+// Page bounds shared by memory_sources reads.
 const (
-	PageEntriesMost  = 500
-	AfterMost        = 512
-	SourceCacheFresh = 15 * time.Minute
+	PageEntriesMost = 500
+	AfterMost       = 512
 )
-
-// Full-pull observability reason tokens for memory.entries reads.
-const (
-	PullReasonCold              = "cold"
-	PullReasonEvent             = "event"
-	PullReasonGenerationChanged = "generation_changed"
-	PullReasonFallbackTTL       = "fallback_ttl"
-	PullReasonDayRollover       = "day_rollover"
-	PullReasonPluginRestart     = "plugin_restart"
-	PullReasonRetry             = "retry"
-	PullReasonUntargeted        = "untargeted"
-)
-
-// SourceFreshWindow returns the source-cache freshness window: SourceCacheFresh
-// for regular reads, or 2*SourceCacheFresh for read-only scene fallback borrows.
-func SourceFreshWindow(scene bool) time.Duration {
-	if scene {
-		return 2 * SourceCacheFresh
-	}
-	return SourceCacheFresh
-}
-
-// ChangedDirtyReason returns the pull reason recorded when a live memory.changed
-// notification marks a source dirty.
-func ChangedDirtyReason(restarted bool, dataGen uint64) string {
-	switch {
-	case restarted:
-		return PullReasonPluginRestart
-	case dataGen > 0:
-		return PullReasonGenerationChanged
-	default:
-		return PullReasonEvent
-	}
-}
 
 // InitialProcReady reports whether a read that began before the extension
 // process was ready (beginGen == 0) completed after the process became ready
@@ -60,70 +24,6 @@ func InitialProcReady(beginGen, stateGen, curGen uint64) bool {
 	return beginGen == 0 && curGen > 0 && (stateGen == 0 || stateGen == curGen)
 }
 
-// DayRolledOver reports whether now falls on a later calendar day than cachedAt in
-// now's location so date-sensitive memory views refresh once across midnight.
-func DayRolledOver(cachedAt, now time.Time) bool {
-	if cachedAt.IsZero() || now.IsZero() || !now.After(cachedAt) {
-		return false
-	}
-	cy, cm, cd := cachedAt.In(now.Location()).Date()
-	ny, nm, nd := now.Date()
-	return cy != ny || cm != nm || cd != nd
-}
-
-// CanReuseSourceCache reports whether a targeted or scene read may reuse a cached
-// source snapshot without issuing a full memory.entries RPC.
-func CanReuseSourceCache(targeted, dirty, cachedOK bool, cachedAt, now time.Time, fresh time.Duration) bool {
-	if !targeted || dirty || !cachedOK || cachedAt.IsZero() {
-		return false
-	}
-	if DayRolledOver(cachedAt, now) {
-		return false
-	}
-	return now.Sub(cachedAt) < fresh
-}
-
-// ResolvePullReason chooses the structured reason token explaining why a full
-// memory.entries pull is running for one source.
-func ResolvePullReason(restarted, dirty, lastFailed, reconfigured, cachedOK bool, dirtyReason string, cachedAt, now time.Time, fresh time.Duration) string {
-	switch {
-	case restarted:
-		return PullReasonPluginRestart
-	case dirty && !lastFailed:
-		if dirtyReason != "" {
-			return dirtyReason
-		}
-		return PullReasonEvent
-	case lastFailed:
-		return PullReasonRetry
-	case reconfigured:
-		return PullReasonGenerationChanged
-	case !cachedOK || cachedAt.IsZero():
-		return PullReasonCold
-	case DayRolledOver(cachedAt, now):
-		return PullReasonDayRollover
-	case now.Sub(cachedAt) >= fresh:
-		return PullReasonFallbackTTL
-	default:
-		return PullReasonUntargeted
-	}
-}
-
-// FormatFullPullLog formats one non-sensitive structured log line for a full
-// memory.entries pull. It records only extension/contribution metadata, reason,
-// duration, page count, and success status—never entry text or IDs.
-func FormatFullPullLog(extID, contribution, reason string, duration time.Duration, pages int, ok bool) string {
-	if duration < 0 {
-		duration = 0
-	}
-	if reason == "" {
-		reason = PullReasonUntargeted
-	}
-	return fmt.Sprintf("plugin %s: memory.entries: full pull contribution=%s reason=%s duration=%s pages=%d ok=%t",
-		extID, contribution, reason, duration, pages, ok)
-}
-
-// memoryPageShape is a page's own fields, each told missing from wrong.
 type memoryPageShape struct {
 	Entries *[]json.RawMessage `json:"entries"`
 	Tagged  *bool              `json:"tagged"`
@@ -192,7 +92,7 @@ func DecodePageFiltered(raw json.RawMessage, most int, drops *map[string]int, al
 		}
 		decodeMemoryDimension(rawEntry.Where, &w.Where, drops, "where")
 		decodeMemoryDimension(rawEntry.Who, &w.Who, drops, "who")
-		decodeMemoryDimension(rawEntry.When, &w.When, drops, "when")
+		decodeMemoryWhen(rawEntry.When, &w.When, drops)
 		page.Entries = append(page.Entries, w)
 	}
 	return page, nil
@@ -208,6 +108,33 @@ func decodeMemoryDimension[T any](raw json.RawMessage, dst **T, drops *map[strin
 		*dst = nil
 		memoryDimensionDrop(drops, dimension, "json_type")
 	}
+}
+
+func decodeMemoryWhen(raw json.RawMessage, dst **wire.MemoryWhen, drops *map[string]int) {
+	if len(raw) == 0 {
+		return
+	}
+	if err := json.Unmarshal(raw, dst); err == nil {
+		return
+	}
+	*dst = todoClosedWhen(raw)
+	memoryDimensionDrop(drops, "when", "json_type")
+}
+
+func todoClosedWhen(raw json.RawMessage) *wire.MemoryWhen {
+	var shape struct {
+		End *struct {
+			Event json.RawMessage `json:"event"`
+		} `json:"end"`
+	}
+	if json.Unmarshal(raw, &shape) != nil || shape.End == nil {
+		return nil
+	}
+	var event string
+	if json.Unmarshal(shape.End.Event, &event) != nil || event != "todo_closed" {
+		return nil
+	}
+	return &wire.MemoryWhen{End: &wire.MemoryWhenEnd{Event: event}}
 }
 
 func memoryDimensionDrop(drops *map[string]int, dimension, reason string) {

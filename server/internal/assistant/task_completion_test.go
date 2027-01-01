@@ -5,6 +5,9 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"testing"
 	"time"
@@ -23,21 +26,21 @@ func TestTaskCompletionOwnBackgroundWorkNeedsNoReport(t *testing.T) {
 			todo := startedTask(t, s, f)
 			ctx := context.Background()
 			s.superviseTodo(ctx, todo.ID, "conv1", []string{"Login regression test passes"}, 0)
-			s.taskWorking(ctx, "box", "s1", startRow{})
+			s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 			f.judge = `{"verdict":"done","reason":"The original login task and its tests are complete"}`
 			f.setItems(proto.Item{Kind: proto.KindText, Role: "user", Text: todo.Notes},
 				proto.Item{Kind: proto.KindToolUse, Role: "assistant", ToolName: "Bash", ToolUseID: "login-tests", ToolInput: json.RawMessage(`{"command":"go test ./login"}`)})
 			f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: "codex", Status: proto.StatusDone,
 				Background: []proto.BackgroundTask{{ID: "login-work", Kind: proto.BackgroundTaskKind(kind)}}})
 			s.taskTurnEnded(ctx, "box", "s1")
-			if todoNow(s, todo.ID).Supervision.State == reviewPending || strings.Contains(feedKinds(s, "conv1"), "receipt") {
+			if todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending || strings.Contains(feedKinds(s, "conv1"), "receipt") {
 				t.Fatal("running background work must not complete the task")
 			}
 			f.setItems(proto.Item{Kind: proto.KindNotice, Role: "system", Wake: true, Task: &proto.TaskNote{Kind: kind, TaskID: "login-work", ToolUseID: "login-tests", Status: "completed", Title: "Verify the login correction"}},
 				proto.Item{Kind: proto.KindText, Role: "assistant", Text: "The original login task is complete; its regression test passes and the correction is delivered."})
 			f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: "codex", Status: proto.StatusDone})
 			s.taskTurnEnded(ctx, "box", "s1")
-			if todoNow(s, todo.ID).Supervision.State != reviewPending {
+			if todoNow(s, todo.ID).Supervision.State != todobook.ReviewPending {
 				t.Fatal("own background work completion must not require report_to_supervisor")
 			}
 		})
@@ -52,7 +55,7 @@ func TestTaskCompletionLimitContinueNeedsNoReport(t *testing.T) {
 			todo := startedTask(t, s, f)
 			ctx := context.Background()
 			s.superviseTodo(ctx, todo.ID, "conv1", []string{"Login regression test passes"}, 0)
-			s.taskWorking(ctx, "box", "s1", startRow{})
+			s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 			continuation := proto.Item{Kind: proto.KindText, Role: "user", Text: prompts.RenderAgentLimitContinue("")}
 			if parsed {
 				continuation.Injected = prompts.ParseInjected(continuation.Text)
@@ -61,7 +64,7 @@ func TestTaskCompletionLimitContinueNeedsNoReport(t *testing.T) {
 			f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: "codex", Status: proto.StatusDone})
 			f.judge = `{"verdict":"done","reason":"The resumed original task is complete"}`
 			s.taskTurnEnded(ctx, "box", "s1")
-			if todoNow(s, todo.ID).Supervision.State != reviewPending {
+			if todoNow(s, todo.ID).Supervision.State != todobook.ReviewPending {
 				t.Fatal("limit continuation must not require report_to_supervisor")
 			}
 		})
@@ -99,7 +102,7 @@ func TestTaskCompletionSideConversationGate(t *testing.T) {
 			ctx := context.Background()
 			s.superviseTodo(ctx, todo.ID, "conv1", []string{"Login regression test passes"}, 0)
 			f.judge = `{"verdict":"done","reason":"The latest answer is complete"}`
-			s.taskWorking(ctx, "box", "s1", startRow{})
+			s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 			answer := "已告知另一会话：本会话未处理该问题" // i18n-ignore: synthetic regression answer
 			if tc.wantDone {
 				answer = "The login fix is complete; the regression test passes and the result is ready for review."
@@ -109,7 +112,7 @@ func TestTaskCompletionSideConversationGate(t *testing.T) {
 			f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusDone, LastText: answer, UpdatedAt: time.Now()})
 			s.taskTurnEnded(ctx, "box", "s1")
 			current := todoNow(s, todo.ID)
-			if got := current.Supervision.State == reviewPending; got != tc.wantDone || current.DoneAt != nil {
+			if got := current.Supervision.State == todobook.ReviewPending; got != tc.wantDone || current.DoneAt != nil {
 				t.Fatalf("pending review = %v, want %v: %+v", got, tc.wantDone, current)
 			}
 			items, _, _ := s.feed(ctx, "conv1", time.Time{})
@@ -147,7 +150,7 @@ func TestTaskCompletionSideTurnNeedsFreshTaskReport(t *testing.T) {
 			todo := startedTask(t, s, f)
 			ctx := context.Background()
 			s.superviseTodo(ctx, todo.ID, "conv1", []string{"Login regression test passes"}, 0)
-			s.taskWorking(ctx, "box", "s1", startRow{})
+			s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 			f.judge = `{"verdict":"done","reason":"The current task report is complete"}`
 			at := time.Now()
 			reportAt := at.Add(time.Second)
@@ -168,7 +171,7 @@ func TestTaskCompletionSideTurnNeedsFreshTaskReport(t *testing.T) {
 				if _, err := s.reportToSupervisor(ctx, "box", "s1", args, reportAt); err != nil {
 					t.Fatal(err)
 				}
-				if todoNow(s, todo.ID).Supervision.State == reviewPending {
+				if todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending {
 					t.Fatal("report alone must not set pending review")
 				}
 			}
@@ -182,7 +185,7 @@ func TestTaskCompletionSideTurnNeedsFreshTaskReport(t *testing.T) {
 			work := s.tasks.working[todo.ID]
 			s.tasks.mu.Unlock()
 			s.autoFinishTask(todo, work, true)
-			if got := todoNow(s, todo.ID).Supervision.State == reviewPending; got != tc.wantReview {
+			if got := todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending; got != tc.wantReview {
 				t.Fatalf("pending review = %v, want %v", got, tc.wantReview)
 			}
 		})
@@ -195,7 +198,7 @@ func TestTaskCompletionDoneReportFreshness(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			work := at.Add(-time.Second)
 			todo := Todo{Title: "Fix login", CreatedAt: at.Add(-time.Hour), Supervision: &Supervision{
-				DoneWhen: []string{"Login test passes"}, Progress: &TaskProgress{Kind: upReportDone, Text: "Fix login complete", At: at.Add(time.Second)},
+				DoneWhen: []string{"Login test passes"}, Progress: &TaskProgress{Kind: supervisequeue.UpReportDone, Text: "Fix login complete", At: at.Add(time.Second)},
 			}}
 			items := []proto.Item{
 				{Kind: proto.KindText, Role: "user", From: "peer", TS: at},
@@ -232,7 +235,7 @@ func TestTaskCompletionDoneReportFreshness(t *testing.T) {
 			case "untrusted tool namespace":
 				items[1].ToolName = "mcp__extension__report_to_supervisor"
 			case "report is not a verdict":
-				todo.Supervision.Progress.Kind = upReportProgress
+				todo.Supervision.Progress.Kind = supervisequeue.UpReportProgress
 			}
 			if _, _, got := freshTaskDoneReport(todo, items, work); got != want {
 				t.Fatalf("eligible=%v, want %v", got, want)
@@ -246,7 +249,7 @@ func TestTaskCompletionRejectsChangedAcceptanceCriteria(t *testing.T) {
 	todo := startedTask(t, s, f)
 	ctx := context.Background()
 	s.superviseTodo(ctx, todo.ID, "conv1", []string{"Login test passes"}, 0)
-	s.taskWorking(ctx, "box", "s1", startRow{})
+	s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	todo = todoNow(s, todo.ID)
 	f.judge = `{"verdict":"done","reason":"Previous acceptance criteria met"}`
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: "Login test passes"})
@@ -264,7 +267,7 @@ func TestTaskCompletionRejectsChangedAcceptanceCriteria(t *testing.T) {
 	work := s.tasks.working[todo.ID]
 	s.tasks.mu.Unlock()
 	s.autoFinishTask(todo, work, true)
-	if todoNow(s, todo.ID).Supervision.State == reviewPending {
+	if todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending {
 		t.Fatal("old criteria yielded pending review")
 	}
 }
@@ -303,7 +306,7 @@ func TestTaskCompletionRejectsAResumedTurnDuringJudgment(t *testing.T) {
 				todo = todoNow(s, todo.ID)
 			}
 			f.judge = `{"verdict":"done","reason":"The previous answer claims success"}`
-			s.taskWorking(ctx, "box", "s1", startRow{})
+			s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 			s.tasks.mu.Lock()
 			work := s.tasks.working[todo.ID]
 			s.tasks.mu.Unlock()
@@ -314,13 +317,13 @@ func TestTaskCompletionRejectsAResumedTurnDuringJudgment(t *testing.T) {
 					return
 				}
 				changed = true
-				s.taskWorking(ctx, "box", "s1", startRow{})
+				s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 				// Even a short resumed turn that already stopped invalidates the older judgment.
 				f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusDone, LastText: "More work remains"})
 			}})
 			s.autoFinishTask(todo, work, true)
 			current := todoNow(s, todo.ID)
-			if !changed || current.DoneAt != nil || current.Supervision != nil && current.Supervision.State == reviewPending {
+			if !changed || current.DoneAt != nil || current.Supervision != nil && current.Supervision.State == todobook.ReviewPending {
 				t.Fatalf("stale judgment applied: changed=%v todo=%+v", changed, current)
 			}
 			if ok, err := s.finishCurrentTask(ctx, todo.ID, "stale write", work); err != nil || ok {
@@ -335,7 +338,7 @@ func TestTaskReceiptDoesNotCompleteARunningToolOrMissingAgent(t *testing.T) {
 		s, f := newTaskService(t)
 		startedTask(t, s, f)
 		f.judge = `{"verdict":"done","reason":"Progress looks finished"}`
-		s.taskWorking(context.Background(), "box", "s1", startRow{})
+		s.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
 		if missing {
 			f.setSessions("box")
 		} else {
@@ -356,11 +359,11 @@ func TestTaskCompletionWaitsForTheAnswerAfterATool(t *testing.T) {
 			todo := startedTask(t, s, f)
 			f.judge = `{"verdict":"done","reason":"Delivery verified"}`
 			ctx := context.Background()
-			s.taskWorking(ctx, "box", "s1", startRow{})
+			s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 			idle := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusIdle,
 				LastText: "The first check passed", UpdatedAt: time.Now()}
 			f.setSessions("box", idle)
-			s.fleetKeepPrevious("box", []proto.Session{idle})
+			keepRows(s, "box", []proto.Session{idle})
 			f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: "The first check passed"},
 				proto.Item{Kind: proto.KindToolUse, Role: "assistant", ToolName: "Bash", ToolUseID: "command"},
 				proto.Item{Kind: proto.KindToolResult, Role: "user", ToolUseID: "command", Text: "still verifying"})
@@ -374,7 +377,7 @@ func TestTaskCompletionWaitsForTheAnswerAfterATool(t *testing.T) {
 			final := idle
 			final.Status, final.LastText, final.UpdatedAt = finalStatus, "Delivery verified", time.Now()
 			f.setSessions("box", final)
-			s.setSessions("box", []proto.Session{final})
+			listRows(s, "box", []proto.Session{final})
 			waitFor(t, "completion after the final session update", func() bool {
 				c := todoNow(s, todo.ID).Check
 				return c != nil && c.Verdict == verdictDone
@@ -394,10 +397,10 @@ func TestTaskCompletionReconcilesAnAnswerArrivingDuringTheRead(t *testing.T) {
 	todo := startedTask(t, s, f)
 	f.judge = `{"verdict":"done","reason":"Delivery verified"}`
 	ctx := context.Background()
-	s.taskWorking(ctx, "box", "s1", startRow{})
+	s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	idle := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusIdle, Rev: 1}
 	f.setSessions("box", idle)
-	s.fleetKeepPrevious("box", []proto.Session{idle})
+	keepRows(s, "box", []proto.Session{idle})
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: "Checking"},
 		proto.Item{Kind: proto.KindToolResult, Role: "user", ToolUseID: "command", Text: "Tool output"})
 	f.hookReads(receiptHooks{after: func(read int) {
@@ -410,7 +413,7 @@ func TestTaskCompletionReconcilesAnAnswerArrivingDuringTheRead(t *testing.T) {
 		final := idle
 		final.Status, final.Rev = proto.StatusDone, 2
 		f.setSessions("box", final)
-		s.setSessions("box", []proto.Session{final})
+		listRows(s, "box", []proto.Session{final})
 	}})
 	s.taskTurnEnded(ctx, "box", "s1")
 	waitFor(t, "completion without another session update", func() bool {
@@ -456,7 +459,7 @@ func TestCancelledTaskSettledAgentDoesNotIssueDoneReceipt(t *testing.T) {
 	s, f := newTaskService(t)
 	todo := startedTask(t, s, f)
 	ctx := context.Background()
-	s.taskWorking(ctx, "box", "s1", startRow{})
+	s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	f.judge = `{"verdict":"done","reason":"Delivery verified"}`
 
 	// Cancel the task
@@ -475,7 +478,7 @@ func TestCancelledTaskSettledAgentDoesNotIssueDoneReceipt(t *testing.T) {
 	idle := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusDone,
 		LastText: "Done with work", UpdatedAt: time.Now()}
 	f.setSessions("box", idle)
-	s.fleetKeepPrevious("box", []proto.Session{idle})
+	keepRows(s, "box", []proto.Session{idle})
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: "Done with work"},
 		proto.Item{Kind: "turn_duration", Role: "system"})
 
@@ -495,7 +498,7 @@ func TestReassignedAbortedAgentSettledDoesNotCompleteTask(t *testing.T) {
 	s, f := newTaskService(t)
 	todo := startedTask(t, s, f)
 	ctx := context.Background()
-	s.taskWorking(ctx, "box", "s1", startRow{})
+	s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	f.judge = `{"verdict":"done","reason":"Delivery verified"}`
 
 	// Reassign task: link a new agent on box/s2, releasing box/s1
@@ -522,7 +525,7 @@ func TestReassignedAbortedAgentSettledDoesNotCompleteTask(t *testing.T) {
 	idle1 := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusDone,
 		LastText: "Old agent finished", UpdatedAt: time.Now()}
 	f.setSessions("box", idle1)
-	s.fleetKeepPrevious("box", []proto.Session{idle1})
+	keepRows(s, "box", []proto.Session{idle1})
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: "Old agent finished"},
 		proto.Item{Kind: "turn_duration", Role: "system"})
 
@@ -537,11 +540,11 @@ func TestReassignedAbortedAgentSettledDoesNotCompleteTask(t *testing.T) {
 	}
 
 	// Now the new active agent box/s2 finishes and settles
-	s.taskWorking(ctx, "box", "s2", startRow{})
+	s.taskWorking(ctx, "box", "s2", turns.StartRow{})
 	idle2 := proto.Session{MachineID: "box", SessionID: "s2", Status: proto.StatusDone,
 		LastText: "New agent really finished", UpdatedAt: time.Now()}
 	f.setSessions("box", idle2)
-	s.fleetKeepPrevious("box", []proto.Session{idle2})
+	keepRows(s, "box", []proto.Session{idle2})
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: "New agent really finished"},
 		proto.Item{Kind: "turn_duration", Role: "system"})
 

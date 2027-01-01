@@ -55,3 +55,19 @@ func TestStagePromptLanguages(t *testing.T) {
 		})
 	}
 }
+
+func TestNewSessionStageMessageOmitsContinueInSession(t *testing.T) {
+	p := testPipeline(t, 2)
+	p.Current = 1
+	reuse := StageMessage(p, 1, "en", "Implement retry", "Keep notes.")
+	fresh := NewSessionStageMessage(p, 1, "en", "Implement retry", "Keep notes.")
+	if !strings.Contains(reuse, "Continue in this session and workspace; do not open a new session.") {
+		t.Fatalf("StageMessage missing reuse wording:\n%s", reuse)
+	}
+	if strings.Contains(fresh, "Continue in this session and workspace; do not open a new session.") {
+		t.Fatalf("NewSessionStageMessage contains misleading continue wording:\n%s", fresh)
+	}
+	if !strings.Contains(fresh, "Work in this session and workspace; do not open another session.") {
+		t.Fatalf("NewSessionStageMessage missing new-session wording:\n%s", fresh)
+	}
+}

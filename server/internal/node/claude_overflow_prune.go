@@ -14,7 +14,7 @@ func (n *Node) transcriptHasTrailingClaudeContextOverflow(id string) bool {
 	if id == "" {
 		return false
 	}
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if path == "" {
 		return false
 	}
@@ -31,7 +31,7 @@ func (n *Node) healClaudeContextOverflowTranscript(id string) (pruned bool, hasC
 	if id == "" {
 		return false, true
 	}
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	if path == "" {
 		return false, true
 	}
@@ -47,10 +47,10 @@ func (n *Node) healClaudeContextOverflowTranscript(id string) (pruned bool, hasC
 		return false, hasCleanTurns
 	}
 	n.mu.Lock()
-	delete(n.metas, path)
+	n.transcriptMetaCache.Metas().Delete(path)
 	if !hasCleanTurns { // the file is gone: no path to resume or list
-		delete(n.paths, id)
-		delete(n.pathsAt, id)
+		n.localTranscripts.Paths().Delete(id)
+		n.localTranscripts.Paths().ForgetFresh(id)
 	}
 	n.mu.Unlock()
 	forgetOfflineScan()

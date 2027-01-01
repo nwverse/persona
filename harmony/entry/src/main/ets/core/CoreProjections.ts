@@ -9,6 +9,30 @@
 export interface CoreProjectionHooks {
   coreProjectSort?: (input: string) => string;
   coreProjectAgentViews?: (input: string) => string;
+  coreProjectNeedsYou?: (input: string) => string;
+  /** Optional snapshot replay only. The manager's conversation tray remains authoritative. */
+  coreProjectEntries?: (input: string) => string;
+  /** Optional replay only. Never overrides the manager's To-do list or counts. */
+  coreProjectTriage?: (input: string) => string;
+  /** Optional host replay. Empty string signals failure, not an empty sidebar. */
+  coreProjectSidebarChats?: (input: string) => string;
+  /** Optional unfolded-run replays. Empty string is failure, never a summary with no matches. */
+  coreProjectFoldChanges?: (input: string) => string;
+  coreProjectFoldSources?: (input: string) => string;
+  /** Replay only. An absent hook or an empty string leaves the pure-TS fold reader in control. */
+  coreProjectBackgroundFold?: (input: string) => string;
+  /** Optional local ranking. Empty string is failure, not a successful search with no hits. */
+  coreProjectSessionSearch?: (input: string) => string;
+  /** Optional per-item replay. An empty string signals failure, not an item with no fields. */
+  coreProjectChatSearch?: (input: string) => string;
+  /** The section bar can consume this projection after client-specific filtering. */
+  coreProjectInbox?: (input: string) => string;
+  /** Replay only. An empty string signals unavailability, never a rejected URL. */
+  coreProjectDeepLinks?: (input: string) => string;
+  /** Optional off-thread replay only. SideSessions continues to use the manager's placements. */
+  coreProjectSideFold?: (input: string) => string;
+  /** Optional replay only. An absent card is {}, not the empty-string failure sentinel. */
+  coreProjectCardActions?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -33,6 +57,19 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   const next: CoreProjectionHooks = {};
   if (source.coreProjectSort) next.coreProjectSort = source.coreProjectSort;
   if (source.coreProjectAgentViews) next.coreProjectAgentViews = source.coreProjectAgentViews;
+  if (source.coreProjectNeedsYou) next.coreProjectNeedsYou = source.coreProjectNeedsYou;
+  if (source.coreProjectEntries) next.coreProjectEntries = source.coreProjectEntries;
+  if (source.coreProjectTriage) next.coreProjectTriage = source.coreProjectTriage;
+  if (source.coreProjectSidebarChats) next.coreProjectSidebarChats = source.coreProjectSidebarChats;
+  if (source.coreProjectFoldChanges) next.coreProjectFoldChanges = source.coreProjectFoldChanges;
+  if (source.coreProjectFoldSources) next.coreProjectFoldSources = source.coreProjectFoldSources;
+  if (source.coreProjectBackgroundFold) next.coreProjectBackgroundFold = source.coreProjectBackgroundFold;
+  if (source.coreProjectSessionSearch) next.coreProjectSessionSearch = source.coreProjectSessionSearch;
+  if (source.coreProjectChatSearch) next.coreProjectChatSearch = source.coreProjectChatSearch;
+  if (source.coreProjectInbox) next.coreProjectInbox = source.coreProjectInbox;
+  if (source.coreProjectDeepLinks) next.coreProjectDeepLinks = source.coreProjectDeepLinks;
+  if (source.coreProjectSideFold) next.coreProjectSideFold = source.coreProjectSideFold;
+  if (source.coreProjectCardActions) next.coreProjectCardActions = source.coreProjectCardActions;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -46,13 +83,19 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   return next;
 }
 
+// Keep the target attached after a failed bind. Other targets still receive the hooks and the next
+// registration or reset can retry the failed target.
+function notifyConsumer(consumer: CoreProjectionConsumer, snapshot: Readonly<CoreProjectionHooks>): void {
+  try {
+    consumer(snapshot);
+  } catch (_) {
+    return;
+  }
+}
+
 function notifyConsumers(): void {
   const snapshot = getCoreProjections();
-  consumers.forEach((consumer: CoreProjectionConsumer): void => {
-    try {
-      consumer(snapshot);
-    } catch (_) {}
-  });
+  consumers.forEach((consumer: CoreProjectionConsumer): void => notifyConsumer(consumer, snapshot));
 }
 
 /**
@@ -63,6 +106,19 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   const merged = cloneHooks(activeHooks);
   if (hooks.coreProjectSort) merged.coreProjectSort = hooks.coreProjectSort;
   if (hooks.coreProjectAgentViews) merged.coreProjectAgentViews = hooks.coreProjectAgentViews;
+  if (hooks.coreProjectNeedsYou) merged.coreProjectNeedsYou = hooks.coreProjectNeedsYou;
+  if (hooks.coreProjectEntries) merged.coreProjectEntries = hooks.coreProjectEntries;
+  if (hooks.coreProjectTriage) merged.coreProjectTriage = hooks.coreProjectTriage;
+  if (hooks.coreProjectSidebarChats) merged.coreProjectSidebarChats = hooks.coreProjectSidebarChats;
+  if (hooks.coreProjectFoldChanges) merged.coreProjectFoldChanges = hooks.coreProjectFoldChanges;
+  if (hooks.coreProjectFoldSources) merged.coreProjectFoldSources = hooks.coreProjectFoldSources;
+  if (hooks.coreProjectBackgroundFold) merged.coreProjectBackgroundFold = hooks.coreProjectBackgroundFold;
+  if (hooks.coreProjectSessionSearch) merged.coreProjectSessionSearch = hooks.coreProjectSessionSearch;
+  if (hooks.coreProjectChatSearch) merged.coreProjectChatSearch = hooks.coreProjectChatSearch;
+  if (hooks.coreProjectInbox) merged.coreProjectInbox = hooks.coreProjectInbox;
+  if (hooks.coreProjectDeepLinks) merged.coreProjectDeepLinks = hooks.coreProjectDeepLinks;
+  if (hooks.coreProjectSideFold) merged.coreProjectSideFold = hooks.coreProjectSideFold;
+  if (hooks.coreProjectCardActions) merged.coreProjectCardActions = hooks.coreProjectCardActions;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -89,6 +145,35 @@ export function getCoreProjections(): Readonly<CoreProjectionHooks> {
   return activeHooks;
 }
 
+// Replay only. A caller's decoder can reject an unsupported result by returning undefined.
+// Keep the pure-TS reader outside the try block so even a failing fallback runs only once.
+export function projectSideFoldOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  const project = activeHooks.coreProjectSideFold;
+  if (project) {
+    try {
+      const result = project(input);
+      const decoded = result ? decode(result) : undefined;
+      if (decoded !== undefined) return decoded;
+    } catch (_) {
+      return pureTS();
+    }
+  }
+  return pureTS();
+}
+
+/** Optional off-thread replay. Leave the existing pure-TS reader in charge if native is unavailable. */
+export function projectBackgroundFoldOr(input: string, pureTS: () => string): string {
+  const hook = activeHooks.coreProjectBackgroundFold;
+  if (!hook) return pureTS();
+  let result: string;
+  try {
+    result = hook(input);
+  } catch (_) {
+    return pureTS();
+  }
+  return result || pureTS();
+}
+
 export function hasCoreProjection(name: CoreProjectionHookName): boolean {
   return activeHooks[name] !== undefined;
 }
@@ -96,9 +181,7 @@ export function hasCoreProjection(name: CoreProjectionHookName): boolean {
 /** Subscribes a module binder to hook registration/reset changes; returns an unsubscribe callback. */
 export function attachCoreProjectionTarget(consumer: CoreProjectionConsumer): () => void {
   consumers.add(consumer);
-  try {
-    consumer(activeHooks);
-  } catch (_) {}
+  notifyConsumer(consumer, activeHooks);
   return (): void => {
     consumers.delete(consumer);
   };
@@ -117,7 +200,10 @@ export function clearCoreProjectionCaches(): void {
   cacheClearers.forEach((clearer: () => void): void => {
     try {
       clearer();
-    } catch (_) {}
+    } catch (_) {
+      // A failed cache flush must not prevent the remaining hooks from resetting.
+      return;
+    }
   });
 }
 

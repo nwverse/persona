@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+
 	"github.com/nwverse/persona/server/internal/preview"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -90,7 +91,7 @@ func revocationNode(t *testing.T, h *Hub, hubEvents ...func(string, json.RawMess
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "Test computer"})
 	m.peer, m.online, m.streams = hubSide, true, hubMux
 	m.sessions = []proto.Session{{SessionID: "s1", Ports: []proto.Port{{Port: 5173}}}}
-	h.byID[m.cfg.ID] = m
+	h.reg().PutMachine(m.cfg.ID, m)
 	h.ext.report.Store(&extwire.Report{Machines: map[string]extwire.MachineExtras{"m1": {ScreenPort: true}}, ScreenKeepAwake: true})
 	return hubMux, nodeMux, opened
 }
@@ -209,7 +210,7 @@ func TestRevokingEndsMachineRelays(t *testing.T) {
 				}
 				relayBackendClosed(t, c.backend)
 			}
-			if _, ok := h.authenticate(ctx, gone); ok {
+			if _, ok := h.devtok.devices.Authenticate[principal](ctx, gone, h.credentialLookupDeps()); ok {
 				t.Fatal("revoked credential still authenticates")
 			}
 			relayRoundTrip(t, liveConn.ws, liveConn.backend, tc.framed)
@@ -255,7 +256,7 @@ func TestMachineRelayRevokedAfterAuthentication(t *testing.T) {
 			api := previewTestMux(h)
 			h.portRoutes(api)
 			authed, release, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			srv := httptest.NewServer(h.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(h.requestAuth().Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(ended)
 				close(authed)
 				select {
@@ -285,7 +286,7 @@ func TestMachineRelayRevokedAfterAuthentication(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("request never passed authentication")
 			}
-			h.revoked(id)
+			h.devtok.devices.RevokeCredential(id, h.revocationDeps())
 			unblock()
 			select {
 			case err := <-result:

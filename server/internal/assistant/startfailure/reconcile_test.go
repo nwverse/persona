@@ -1,6 +1,7 @@
 package startfailure
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -13,6 +14,28 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+func TestStatusReadTimeoutCanWaitForReconnect(t *testing.T) {
+	for _, err := range []error{context.DeadlineExceeded, &rpc.Error{Code: "timeout", Message: "status read failed"}} {
+		_, unsent := PlacementTarget([]assistantwire.Device{{ID: "slow", Reachable: true}}, "slow", err)
+		if !errors.Is(unsent, rpc.ErrNotSent) || apierr.NodeCode(unsent) != "timeout" {
+			t.Fatalf("inventory failure must override a stale target: %v", unsent)
+		}
+		immediate, checkCapability, checkDown := ReconnectStartMatch(unsent, false, false, false)
+		if immediate || !checkCapability || checkDown || AttemptUnconfirmed(unsent, false, "none") {
+			t.Fatalf("expected a definite preflight failure eligible for the reconnect queue: %v", unsent)
+		}
+	}
+	for _, err := range []error{
+		context.DeadlineExceeded,
+		rpc.NotSent(&rpc.Error{Code: devicewire.CodeDeadline, Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}),
+		rpc.NotSent(&rpc.Error{Code: devicewire.CodeDeadline, Data: json.RawMessage(`{"delivered":"unknown"}`)}),
+	} {
+		if _, checkCapability, _ := ReconnectStartMatch(err, false, false, false); checkCapability {
+			t.Fatalf("missing retry evidence: %v", err)
+		}
+	}
+}
 
 func TestDedicatedWorkspaceDir(t *testing.T) {
 	for _, tc := range []struct {
@@ -348,5 +371,33 @@ func TestUnkeyedStartOutcome(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestSessionReportsWritable(t *testing.T) {
+	// The accepted modes mirror node observedFor; only modes that say the session may write report writable.
+	for _, tc := range []struct {
+		name string
+		mode string
+		want bool
+	}{
+		{name: "empty", mode: "", want: false},
+		{name: "default", mode: proto.ModeDefault, want: false},
+		{name: "plan", mode: proto.ModePlan, want: false},
+		{name: "readonly", mode: "readonly", want: false},
+		{name: "read-only", mode: "read-only", want: false},
+		{name: "acceptEdits", mode: "acceptEdits", want: true},
+		{name: "auto", mode: "auto", want: true},
+		{name: "bypassPermissions", mode: proto.ModeBypass, want: true},
+		{name: "unknown", mode: "future-mode", want: true},
+	} {
+		if got := SessionReportsWritable(proto.Session{PermissionMode: tc.mode}); got != tc.want {
+			t.Errorf("%s: SessionReportsWritable(%q) = %v, want %v", tc.name, tc.mode, got, tc.want)
+		}
+	}
+	// A UI read-only reason (stopped/plugin message) does not change the write-permission verdict: a bypass row with
+	// such a reason still reports writable.
+	if !SessionReportsWritable(proto.Session{PermissionMode: proto.ModeBypass, ReadOnlyReason: "stopped"}) {
+		t.Fatal("bypass session with a ReadOnlyReason must still report writable")
 	}
 }

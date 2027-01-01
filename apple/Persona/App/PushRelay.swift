@@ -23,19 +23,19 @@ nonisolated enum PushRelay {
     /// The grant for this device token: the cached one while relay, token, environment and app are the same, else a new one.
     static func grant(relay: URL, token: String, env: String, topic: String, account: String = account,
                       session: URLSession = .shared) async throws -> String {
-        if let data = Keychain.load(account: account), let c = try? JSONDecoder().decode(Cached.self, from: data),
+        if let data = Keychain.load(account: account), let c = try? JSON.plainDecoder.decode(Cached.self, from: data),
            c.relay == relay.absoluteString, c.token == token, c.env == env, c.topic == topic {
             return c.grant
         }
         var req = URLRequest(url: relay.appending(path: "v1/register"), timeoutInterval: 15)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(["apns_token": token, "env": env, "topic": topic])
+        req.httpBody = try JSON.plainEncoder.encode(["apns_token": token, "env": env, "topic": topic])
         // A redirect is not followed: URLSession would send the POST on as a GET, which never registers. Its status
         // and target say the relay moved (an old address, builds up to 190, #5998).
-        let (data, resp) = try await session.data(for: req, delegate: NoRedirects())
+        let (data, resp) = try await session.data(for: req, delegate: HubRedirectPolicyDelegate.blockAllSilent)
         struct Answer: Decodable { var grant: String?; var error: String? }
-        let answer = try? JSONDecoder().decode(Answer.self, from: data)
+        let answer = try? JSON.plainDecoder.decode(Answer.self, from: data)
         let http = resp as? HTTPURLResponse
         guard http?.statusCode == 200, let grant = answer?.grant, !grant.isEmpty else {
             let status = http?.statusCode ?? 0
@@ -44,7 +44,7 @@ nonisolated enum PushRelay {
             }
             throw RelayError(status: status, message: answer?.error ?? "")
         }
-        if let data = try? JSONEncoder().encode(Cached(relay: relay.absoluteString, token: token, env: env, topic: topic, grant: grant)) {
+        if let data = try? JSON.plainEncoder.encode(Cached(relay: relay.absoluteString, token: token, env: env, topic: topic, grant: grant)) {
             Keychain.save(data, account: account)
         }
         log.notice("registered with the push relay")
@@ -69,13 +69,5 @@ nonisolated enum PushRelay {
     static func outcome(of error: any Error) -> PushHealth.Relay {
         if let e = error as? RelayError { return e.outcome }
         return .unreachable(error.localizedDescription)
-    }
-
-    // The completion-handler form: the async one crashes the compiler (Xcode 27.1) emitting its Objective-C thunk.
-    private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
     }
 }

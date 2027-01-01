@@ -14,7 +14,7 @@ import (
 // agyStop aliases the user-stop mark owned by node/agentexec/agy.
 type agyStop = agy.StopMark
 
-// noteAgyStopped: the user is closing or stopping session id's Agent (saveStopCause). When id is a live agy pane's row
+// noteAgyStopped: the user is closing or stopping session id's Agent (SaveStopCause). When id is a live agy pane's row
 // whose conversation is known, that conversation is listed as stopped from now on (markAgyStopped).
 func (n *Node) noteAgyStopped(id string) {
 	a, ok := n.agent(id)

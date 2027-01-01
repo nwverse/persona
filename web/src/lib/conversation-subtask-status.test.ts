@@ -1,19 +1,24 @@
 import { describe, expect, it, vi } from "vitest";
 import { taskID, taskManagerID } from "../features/tasks/types";
 import { answeredLookup } from "./answered-lookup";
-import { decisionLaterKey } from "./assistant-entries";
+import { assistantEntries, decisionLaterKey } from "./assistant-entries";
 import {
   computeConversationSubtaskStatuses,
+  conversationCanWaitTodos,
   createDirectionAgentWaitObserver,
+  deferredTodo,
+  isSuppressedOwnerRequest,
   mergeLeaderCountsWithSubtasks,
   stabilizeSubtaskStatuses,
 } from "./conversation-subtask-status";
+import { directUserWaiting, directWaitingCount } from "./direct-waiting";
 import {
   directionTreeReadState,
   normalizeTree,
   readDirectionTreeOnce,
   refreshDirectionTree,
   resetDirectionTree,
+  type DirectionTask,
   type DirectionTree,
 } from "./direction-tree";
 import type { TaskPlan } from "./feed";
@@ -23,7 +28,7 @@ import * as storeMod from "./store";
 import { taskSessionLookup, type AnsweredCard } from "./store";
 import { startConversationWaitObserver } from "../views/use-conversation-subtask-status";
 import { taskDetailToTodoRow, taskSummaryToTodo } from "./todo-domain-wire";
-import { makeSessionLookup, withInteractionLookup, type Todo } from "./todos";
+import { makeSessionLookup, withInteractionLookup, type Todo, type TodoDecisionLaterReceipt } from "./todos";
 import type { Interaction, Session } from "./types";
 
 const AT = "2026-12-22T10:00:00Z";
@@ -43,6 +48,274 @@ const makeSession = (overrides: Partial<Session> & { machine_id: string; session
 });
 
 describe("computeConversationSubtaskStatuses", () => {
+  it("uses a filed wait from the direction tree before the live session arrives", () => {
+    const filed = {
+      machine_id: "example", session_id: "scheduled", title: "Scheduled follow-up",
+      source: "owner", state: "working", background_waiting: true,
+    };
+    const direction = { id: "dir-a", name: "Direction A", running: false, counts: { working: 0, needs_you: 0, stuck: 0, review: 0 } };
+    const status = (sessions: typeof filed[]) => computeConversationSubtaskStatuses({
+      directionTree: { directions: [{ ...direction, sessions }] },
+    }).get(direction.id);
+
+    expect(status([filed])).toMatchObject({ phase: "idle", running: 0, activeCount: 0 });
+    expect(status([filed, { ...filed, session_id: "executing", background_waiting: false }]))
+      .toMatchObject({ phase: "running", running: 1, activeCount: 1 });
+  });
+
+  it("lists briefing-held Can wait decisions as deferred without counting needs_you (U8) and surfaces user_check-only rows", () => {
+    const held = makeTodo({
+      id: "t-held", title: "Held decision", origin: "dir-a",
+      ask: { outcome: "decide", verdict: "Pick later", asked_at: AT, for_briefing: true } as Todo["ask"],
+      view: { phase: "needs_you", section: "needs_you", reason: "can_wait", can_wait: true, rank: 0 },
+    });
+    const verify = makeTodo({
+      id: "t-check", title: "Verify fix", origin: "dir-b",
+      view: { phase: "todo", section: "just_finished", reason: "finished_unseen", rank: 0 },
+      supervision: { supervisor: "dir-b", state: "user_check", updated_at: AT },
+    });
+    const tree: DirectionTree = {
+      directions: [
+        {
+          id: "dir-a", name: "A", running: false,
+          counts: { working: 0, needs_you: 0, stuck: 0, review: 0, can_wait: 1 },
+          tasks: [],
+          deferred_tasks: [{ id: "t-held", title: "Held decision" }],
+        },
+        {
+          id: "dir-b", name: "B", running: false,
+          counts: { working: 0, needs_you: 0, stuck: 0, review: 1, user_check: 1 },
+          tasks: [{ id: "t-check", title: "Verify fix", state: "review", agents: [] }],
+        },
+      ],
+    };
+    const res = computeConversationSubtaskStatuses({
+      directionTree: tree,
+      todos: [held, verify],
+      knownConversationIds: new Set(["dir-a", "dir-b"]),
+      mainId: "main",
+      now: Date.parse("2026-12-22T10:01:00Z"),
+    });
+    const a = res.get("dir-a");
+    expect(a).toMatchObject({ phase: "idle", needsYou: 0, userCheck: 0, deferred: 1, activeCount: 0 });
+    expect(a?.deferredItems).toEqual([{ key: "task:t-held", title: "Held decision" }]);
+    const b = res.get("dir-b");
+    expect(b).toMatchObject({ phase: "idle", needsYou: 0, userCheck: 1, deferred: 0 });
+    expect(b?.items).toEqual([]);
+  });
+
+  it("reconciles stale hub deferred rows and can_wait counts with local suppression and terminal state", () => {
+    const canWait = (id: string, extra: Partial<Todo> = {}): Todo => makeTodo({
+      id, title: `Held ${id}`, origin: "dir-a", direction_id: "dir-a",
+      ask: { outcome: "decide", verdict: "Pick later", asked_at: AT, for_briefing: true } as Todo["ask"],
+      view: { phase: "needs_you", section: "needs_you", reason: "can_wait", can_wait: true, rank: 0 },
+      ...extra,
+    });
+    const held = canWait("t-held");
+    const later = canWait("t-later", {
+      decision_later: { round_at: AT, later_until: "2026-12-23T10:00:00Z", receipt: "later-receipt" as TodoDecisionLaterReceipt },
+    });
+    const dismissed = canWait("t-dismissed", { decision_review: { review_at: AT, dismissal_id: "dismissed" } });
+    const closed = canWait("t-closed", { done_at: AT });
+    const waiting = canWait("t-waiting", {
+      ask: undefined,
+      view: { phase: "waiting", section: "waiting", reason: "queued", rank: 0 },
+    });
+    const summary = makeTodo({ id: "t-summary", title: "Summary only", origin: "dir-a" });
+    const tree: DirectionTree = {
+      directions: [{
+        id: "dir-a", name: "A", running: false,
+        counts: { working: 0, needs_you: 0, stuck: 0, review: 0, can_wait: 7 },
+        tasks: [],
+        deferred_tasks: [
+          { id: "t-held", title: "Held t-held" },
+          { id: "t-later", title: "Later" },
+          { id: "t-dismissed", title: "Dismissed" },
+          { id: "t-closed", title: "Closed" },
+          { id: "t-waiting", title: "Waiting" },
+          { id: "t-summary", title: "Summary" },
+          { id: "t-hub-only", title: "Hub only" },
+        ],
+      }],
+    };
+    const res = computeConversationSubtaskStatuses({
+      directionTree: tree,
+      todos: [held, later, dismissed, closed, waiting, summary],
+      knownConversationIds: new Set(["dir-a"]),
+      mainId: "main",
+      now: Date.parse("2026-12-22T10:01:00Z"),
+    });
+    const a = res.get("dir-a");
+    expect(a).toMatchObject({ phase: "idle", needsYou: 0, deferred: 3 });
+    expect(a?.deferredItems).toEqual([
+      { key: "task:t-held", title: "Held t-held" },
+      { key: "task:t-hub-only", title: "Hub only" },
+      { key: "task:t-summary", title: "Summary only" },
+    ]);
+  });
+
+  it("excludes parent-carried Can wait steps from deferred rows and counts", () => {
+    const parent = makeTodo({
+      id: "t-parent", title: "Parent task", origin: "dir-a", direction_id: "dir-a",
+      ask: { outcome: "decide", verdict: "Choose", asked_at: AT } as Todo["ask"],
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0, steps: { total: 1, done: 0 } },
+    });
+    const step = makeTodo({
+      id: "t-step", title: "Step decision", origin: "dir-a", direction_id: "dir-a", part_of: "t-parent",
+      ask: { outcome: "decide", verdict: "Pick later", asked_at: AT, for_briefing: true } as Todo["ask"],
+      view: { phase: "needs_you", section: "needs_you", reason: "can_wait", can_wait: true, rank: 0 },
+    });
+    const localStep = makeTodo({
+      id: "t-step-local", title: "Local step decision", origin: "dir-a", direction_id: "dir-a", part_of: "t-parent",
+      ask: { outcome: "decide", verdict: "Pick later", asked_at: AT, for_briefing: true } as Todo["ask"],
+      view: { phase: "needs_you", section: "needs_you", reason: "can_wait", can_wait: true, rank: 0 },
+    });
+    const tree: DirectionTree = {
+      directions: [{
+        id: "dir-a", name: "A", running: false,
+        counts: { working: 0, needs_you: 1, stuck: 0, review: 0, can_wait: 1 },
+        tasks: [{ id: "t-parent", title: "Parent task", state: "needs_you" }],
+        deferred_tasks: [{ id: "t-step", title: "Step decision" }],
+      }],
+    };
+    const a = computeConversationSubtaskStatuses({
+      directionTree: tree,
+      todos: [parent, step, localStep],
+      knownConversationIds: new Set(["dir-a"]),
+      mainId: "main",
+      now: Date.parse("2026-12-22T10:01:00Z"),
+    }).get("dir-a");
+    expect(a).toMatchObject({ phase: "needs_you", needsYou: 1, deferred: 0 });
+    expect(a?.deferredItems).toEqual([]);
+  });
+
+  it("excludes parent-carried can_wait-section steps from deferred rows and counts", () => {
+    const parent = makeTodo({
+      id: "t-parent", title: "Parent task", origin: "dir-a", direction_id: "dir-a",
+      ask: { outcome: "decide", verdict: "Choose", asked_at: AT } as Todo["ask"],
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0, steps: { total: 1, done: 0 } },
+    });
+    const step = makeTodo({
+      id: "t-can-wait-step", title: "Can wait step", origin: "dir-a", direction_id: "dir-a", part_of: "t-parent",
+      ask: { outcome: "decide", verdict: "Pick later", asked_at: AT, for_briefing: true } as Todo["ask"],
+      view: { phase: "needs_you", section: "can_wait", reason: "can_wait", rank: 0 },
+    });
+    const tree: DirectionTree = {
+      directions: [{
+        id: "dir-a", name: "A", running: false,
+        counts: { working: 0, needs_you: 1, stuck: 0, review: 0, can_wait: 1 },
+        tasks: [{ id: "t-parent", title: "Parent task", state: "needs_you" }],
+        deferred_tasks: [{ id: "t-can-wait-step", title: "Can wait step" }],
+      }],
+    };
+    const a = computeConversationSubtaskStatuses({
+      directionTree: tree,
+      todos: [parent, step],
+      knownConversationIds: new Set(["dir-a"]),
+      mainId: "main",
+      now: Date.parse("2026-12-22T10:01:00Z"),
+    }).get("dir-a");
+    expect(a).toMatchObject({ phase: "needs_you", needsYou: 1, deferred: 0 });
+    expect(a?.deferredItems).toEqual([]);
+  });
+
+  it("excludes a Core summary needs_you row with non-decision needs from hub deferred rows and counts", () => {
+    const tool = makeTodo({
+      id: "t-core-tool", title: "Run a tool", origin: "dir-a", direction_id: "dir-a",
+      phase: "needs_you", needs: { kind: "tool" },
+    });
+    const decision = makeTodo({
+      id: "t-core-decision", title: "Pick an option", origin: "dir-a", direction_id: "dir-a",
+      phase: "needs_you", needs: { kind: "decision" },
+    });
+    const tree: DirectionTree = {
+      directions: [{
+        id: "dir-a", name: "A", running: false,
+        counts: { working: 0, needs_you: 2, stuck: 0, review: 0, can_wait: 2 },
+        tasks: [],
+        deferred_tasks: [
+          { id: "t-core-tool", title: "Run a tool" },
+          { id: "t-core-decision", title: "Pick an option" },
+        ],
+      }],
+    };
+    const a = computeConversationSubtaskStatuses({
+      directionTree: tree,
+      todos: [tool, decision],
+      knownConversationIds: new Set(["dir-a"]),
+      mainId: "main",
+      now: Date.parse("2026-12-22T10:01:00Z"),
+    }).get("dir-a");
+    expect(a).toMatchObject({ needsYou: 2, deferred: 1 });
+    expect(a?.deferredItems).toEqual([{ key: "task:t-core-decision", title: "Pick an option" }]);
+  });
+
+  it.each<{ kind: "question" | "tool"; card: Interaction["kind"]; owner_proposal?: boolean }>([
+    { kind: "question", card: "question" },
+    { kind: "tool", card: "permission", owner_proposal: true },
+  ])("excludes a viewless Core $kind need with a briefing-held decision from deferred rows and stale hub counts", ({ kind, card, owner_proposal }) => {
+    const agent = { machine_id: "box", session_id: "worker" };
+    const mixed = makeTodo({
+      id: `t-mixed-${kind}`, title: `Mixed ${kind}`, origin: "dir-a", direction_id: "dir-a", effective_direction_id: "dir-a",
+      phase: "needs_you", needs: { kind },
+      agents: [{ ...agent, linked_at: AT }],
+      ask: { outcome: "decide", verdict: "Pick later", asked_at: AT, for_briefing: true } as Todo["ask"],
+    });
+    const interaction: Interaction = {
+      ...agent, id: `ask-${kind}`, created_at: AT, kind: card, ...(owner_proposal ? { owner_proposal } : {}),
+    };
+    expect.soft(deferredTodo(mixed, "dir-a"), "deferredTodo").toBe(false);
+    expect.soft(conversationCanWaitTodos({ conversation: "dir-a", main: "main", todos: [mixed] }), "Can wait").toEqual([]);
+    const tree: DirectionTree = {
+      directions: [{
+        id: "dir-a", name: "A", running: false,
+        counts: { working: 0, needs_you: 1, stuck: 0, review: 0, can_wait: 1 },
+        tasks: [],
+        deferred_tasks: [{ id: mixed.id, title: mixed.title }],
+      }],
+    };
+    const a = computeConversationSubtaskStatuses({
+      directionTree: tree,
+      todos: [mixed],
+      interactions: [interaction],
+      knownConversationIds: new Set(["dir-a"]),
+      mainId: "main",
+      now: Date.parse("2026-12-22T10:01:00Z"),
+    }).get("dir-a");
+    expect.soft(a, "status").toMatchObject({ phase: "needs_you", needsYou: 1, deferred: 0 });
+    expect.soft(a?.deferredItems, "deferred items").toEqual([]);
+  });
+
+  it.each<{ name: string; needs?: Todo["needs"] }>([
+    { name: "decision need", needs: { kind: "decision" } },
+    { name: "no immediate need" },
+  ])("keeps a viewless Core briefing-held decision deferred ($name)", ({ needs }) => {
+    const held = makeTodo({
+      id: "t-core-held", title: "Held Core decision", origin: "dir-a", direction_id: "dir-a", effective_direction_id: "dir-a",
+      phase: "needs_you", ...(needs ? { needs } : {}),
+      ask: { outcome: "decide", verdict: "Pick later", asked_at: AT, for_briefing: true } as Todo["ask"],
+    });
+    expect(deferredTodo(held, "dir-a")).toBe(true);
+    expect(conversationCanWaitTodos({ conversation: "dir-a", main: "main", todos: [held] })).toEqual([held]);
+    const tree: DirectionTree = {
+      directions: [{
+        id: "dir-a", name: "A", running: false,
+        counts: { working: 0, needs_you: 0, stuck: 0, review: 0, can_wait: 1 },
+        tasks: [],
+        deferred_tasks: [{ id: held.id, title: held.title }],
+      }],
+    };
+    const a = computeConversationSubtaskStatuses({
+      directionTree: tree,
+      todos: [held],
+      knownConversationIds: new Set(["dir-a"]),
+      mainId: "main",
+      now: Date.parse("2026-12-22T10:01:00Z"),
+    }).get("dir-a");
+    expect(a).toMatchObject({ phase: "idle", needsYou: 0, deferred: 1 });
+    expect(a?.deferredItems).toEqual([{ key: "task:t-core-held", title: "Held Core decision" }]);
+  });
+
   it("reports a dispatched subtask entering startup immediately before any agent is working", () => {
     const todos: Todo[] = [
       makeTodo({
@@ -185,7 +458,15 @@ describe("computeConversationSubtaskStatuses", () => {
       mainId: "main",
       now: Date.parse("2026-12-22T10:06:00Z"),
     });
-    expect(doneRes.get("dir-a")).toBeUndefined();
+    expect(doneRes.get("dir-a")).toMatchObject({
+      phase: "idle",
+      needsYou: 0,
+      running: 0,
+      starting: 0,
+      activeCount: 0,
+      userCheck: 0,
+      items: [],
+    });
   });
 
   it("never misclassifies parked, waiting, queued, review, or untouched manual to-dos as active", () => {
@@ -314,10 +595,113 @@ describe("computeConversationSubtaskStatuses", () => {
       .toMatchObject({ needsYou: 1, items: [{ key: "task:todo_od_choice" }] });
   });
 
+  it("suppresses a decided top-level todo from a stale tree's anonymous needs_you remainder", () => {
+    const decided = makeTodo({ id: "decided", title: "Decided", origin: "notes", done_at: AT, phase: "done" });
+    const tree = normalizeTree({
+      directions: [{ id: "notes", name: "Notes", counts: { working: 1, needs_you: 1, stuck: 0, review: 0 }, running: true, tasks: [] }],
+    });
+    const status = computeConversationSubtaskStatuses({
+      todos: [decided], directionTree: tree, knownConversationIds: new Set(["notes"]), mainId: "main",
+    }).get("notes");
+    expect(status).toMatchObject({ phase: "running", needsYou: 0, running: 1 });
+  });
+
   it("keeps the anonymous part of a compact direction count when all returned rows are suppressed", () => {
     const compact = { ...parentTree, counts: { ...parentTree.counts, needs_you: 2 } };
     const statuses = computeConversationSubtaskStatuses({ todos: [parent, held], conversationNodes: [compact] });
     expect(statuses.get("original")).toMatchObject({ needsYou: 1, items: [] });
+  });
+
+  it("keeps the anonymous needs-you count when a listed suppressed row stays active through a routed live ask", () => {
+    const worker = { machine_id: "box", session_id: "named-worker" };
+    const named = makeTodo({
+      id: "named", title: "Named", origin: "original",
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+      ask: { outcome: "decide", verdict: "Choose", asked_at: AT },
+      decision_review: { review_at: AT, dismissal_id: "dismissed" },
+      supervision: { supervisor: "original", state: "needs_user", reviews: [{ at: AT, verdict: "needs_user" }] },
+      agents: [{ ...worker, linked_at: AT }],
+    });
+    const liveAsk: Interaction = {
+      ...worker, id: "live-ask", kind: "question", created_at: AT,
+      folded_under: "original", folded_under_machine_id: "hub",
+    };
+    const node = {
+      id: "original", name: "Original", counts: { working: 0, needs_you: 2, stuck: 0, review: 0 }, running: false,
+      tasks: [{ id: named.id, title: named.title, state: "needs_you" as const }],
+    };
+    const statuses = computeConversationSubtaskStatuses({
+      todos: [named], conversationNodes: [node], interactions: [liveAsk], knownConversationIds: homes,
+    });
+    expect(isSuppressedOwnerRequest(named)).toBe(true);
+    expect(statuses.get("original")).toMatchObject({ needsYou: 2 });
+  });
+
+  const cancelledFailedStart = (overrides: Partial<Todo> = {}): Todo => makeTodo({
+    id: "failed-cancelled", title: "Failed start", origin: "original",
+    done_at: AT, start_error: "The computer is offline",
+    view: { phase: "needs_you", section: "needs_you", reason: "failed_start", rank: 0 },
+    ...overrides,
+  });
+
+  it.each([
+    ["cancelled_at", { cancelled_at: AT }],
+    ["done_by cancelled", { done_by: "cancelled" }],
+    ["view canceled", { view: { phase: "done" as const, section: "done" as const, reason: "canceled" as const, rank: 0 } }],
+  ])("keeps a cancelled unsupervised failed start suppressed (%s)", (_name, extra) => {
+    expect(isSuppressedOwnerRequest(cancelledFailedStart(extra))).toBe(true);
+  });
+
+  it("keeps an open uncancelled unsupervised failed start actionable", () => {
+    expect(isSuppressedOwnerRequest(cancelledFailedStart())).toBe(false);
+  });
+
+  it.each([
+    ["cancelled_at", { cancelled_at: AT }],
+    ["done_by cancelled", { done_by: "cancelled" }],
+  ])("drops a cancelled unsupervised failed start from named and anonymous stale tree counts (%s)", (_name, extra) => {
+    const failed = cancelledFailedStart(extra);
+    const namedNode = {
+      id: "original", name: "Original", counts: { working: 0, needs_you: 1, stuck: 0, review: 0 }, running: false,
+      tasks: [{ id: failed.id, title: failed.title, state: "needs_you" as const }],
+    };
+    const anonymousNode = {
+      ...namedNode, counts: { working: 1, needs_you: 1, stuck: 0, review: 0 }, running: true, tasks: [],
+    };
+    const named = computeConversationSubtaskStatuses({
+      todos: [failed], directionTree: { directions: [namedNode] }, knownConversationIds: new Set(["original"]),
+      mainId: "main", now: Date.parse(AT) + 60_000,
+    }).get("original");
+    expect(named?.needsYou ?? 0).toBe(0);
+    const anonymous = computeConversationSubtaskStatuses({
+      todos: [failed], directionTree: { directions: [anonymousNode] }, knownConversationIds: new Set(["original"]),
+      mainId: "main", now: Date.parse(AT) + 60_000,
+    }).get("original");
+    expect(anonymous).toMatchObject({ phase: "running", needsYou: 0, running: 1 });
+  });
+
+  it.each(["cancelled", "done"] as const)("suppresses a Core v2 %s unsupervised failed start without a view or cancelled_at", (phase) => {
+    const failed = makeTodo({
+      id: `failed-${phase}`, title: "Failed start", origin: "original",
+      phase, start_error: "The computer is offline", failed_start_superseded: false,
+    });
+    expect(isSuppressedOwnerRequest(failed)).toBe(true);
+    const node = {
+      id: "original", name: "Original", counts: { working: 1, needs_you: 1, stuck: 0, review: 0 }, running: true, tasks: [],
+    };
+    const status = computeConversationSubtaskStatuses({
+      todos: [failed], directionTree: { directions: [node] }, knownConversationIds: new Set(["original"]),
+      mainId: "main", now: Date.parse(AT) + 60_000,
+    }).get("original");
+    expect(status).toMatchObject({ phase: "running", needsYou: 0, running: 1 });
+  });
+
+  it("keeps an open Core v2 unsupervised failed start actionable", () => {
+    const open = makeTodo({
+      id: "failed-open", title: "Failed start", origin: "original",
+      phase: "needs_you", start_error: "The computer is offline", failed_start_superseded: false,
+    });
+    expect(isSuppressedOwnerRequest(open)).toBe(false);
   });
 
   it.each([1, 2])("discounts a named tree request on an idle Core parent after handoff (tree count %i)", (count) => {
@@ -1366,5 +1750,1110 @@ describe("computeConversationSubtaskStatuses", () => {
     const stabilized = stabilizeSubtaskStatuses(first, second);
     expect(stabilized).toBe(first);
     expect(stabilized.get("dir-a")).toBe(first.get("dir-a"));
+  });
+
+  describe("recheck decisions in non-main direction sidebar", () => {
+    const AT = "2026-12-20T08:00:00Z";
+    const NOW = Date.parse("2026-12-29T08:00:00Z");
+    const homes = new Set(["dir-a"]);
+
+    const recheckLegacy = (overrides: Partial<Todo> = {}): Todo => makeTodo({
+      id: "recheck-1",
+      title: "Aged direction decision",
+      origin: "dir-a",
+      direction_id: "dir-a",
+      created_at: AT,
+      updated_at: AT,
+      freshness: "recheck",
+      freshness_reason: "aged",
+      ask_pending: true,
+      ask: { outcome: "decide", verdict: "Pick rollout", asked_at: AT },
+      supervision: { supervisor: "dir-a", state: "needs_user", reviews: [{ at: AT, verdict: "needs_user" }] },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+      ...overrides,
+    });
+
+    const recheckCore = (overrides: Partial<Todo> = {}): Todo => makeTodo({
+      id: "recheck-core",
+      title: "Aged Core direction decision",
+      origin: "dir-a",
+      direction_id: "dir-a",
+      created_at: AT,
+      updated_at: AT,
+      phase: "needs_you",
+      needs: { kind: "decision" },
+      freshness: "recheck",
+      freshness_reason: "needs_recheck_age",
+      ask_pending: true,
+      ...overrides,
+    });
+
+    it("classifies recheck-only owner decisions as suppressed while preserving delivery approvals and live asks", () => {
+      expect(isSuppressedOwnerRequest(recheckLegacy())).toBe(true);
+      expect(isSuppressedOwnerRequest(recheckCore())).toBe(true);
+      expect(isSuppressedOwnerRequest(recheckLegacy({ freshness: "current" }))).toBe(false);
+      expect(isSuppressedOwnerRequest(recheckLegacy({ delivery: { state: "pr", unblock: "user" } }))).toBe(false);
+      expect(isSuppressedOwnerRequest(recheckCore({ delivery: { state: "pr", unblock: "user" } }))).toBe(false);
+      expect(isSuppressedOwnerRequest(recheckLegacy({
+        view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 },
+      }))).toBe(false);
+      expect(isSuppressedOwnerRequest(recheckCore({ needs: { kind: "tool" } }))).toBe(false);
+    });
+
+    it("hides aged recheck decisions from non-main sidebar counts across named, waiting, and anonymous tree shapes", () => {
+      for (const td of [recheckLegacy(), recheckCore()]) {
+        // Stale direction tree still reports needs_you=1 for the named row.
+        const staleNamedTree: DirectionTree = {
+          directions: [{
+            id: "dir-a", name: "Direction A", running: false,
+            counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+            tasks: [{ id: td.id, title: td.title, state: "needs_you" }],
+          }],
+        };
+        const staleNamed = computeConversationSubtaskStatuses({
+          todos: [td], directionTree: staleNamedTree, knownConversationIds: homes, mainId: "main", now: NOW,
+        }).get("dir-a");
+        expect(staleNamed?.needsYou ?? 0).toBe(0);
+        expect(staleNamed?.phase ?? "idle").toBe("idle");
+
+        // Fresh direction tree projects the recheck task as waiting with needs_you=0.
+        const freshWaitingTree: DirectionTree = {
+          directions: [{
+            id: "dir-a", name: "Direction A", running: false,
+            counts: { working: 0, needs_you: 0, stuck: 0, review: 0, waiting: 1 },
+            tasks: [{ id: td.id, title: td.title, state: "waiting" }],
+          }],
+        };
+        const freshWaiting = computeConversationSubtaskStatuses({
+          todos: [td], directionTree: freshWaitingTree, knownConversationIds: homes, mainId: "main", now: NOW,
+        }).get("dir-a");
+        expect(freshWaiting?.needsYou ?? 0).toBe(0);
+        expect(freshWaiting?.phase ?? "idle").toBe("idle");
+
+        // Stale direction tree carries an anonymous needs_you remainder with no tasks listed.
+        const staleAnonymousTree: DirectionTree = {
+          directions: [{
+            id: "dir-a", name: "Direction A", running: false,
+            counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+            tasks: [],
+          }],
+        };
+        const staleAnon = computeConversationSubtaskStatuses({
+          todos: [td], directionTree: staleAnonymousTree, knownConversationIds: homes, mainId: "main", now: NOW,
+        }).get("dir-a");
+        expect(staleAnon?.needsYou ?? 0).toBe(0);
+      }
+    });
+
+    it("preserves independent delivery approvals, live agent asks, and running work on recheck tasks", () => {
+      const worker = { machine_id: "box", session_id: "w-live" };
+      const withDelivery = recheckLegacy({ id: "recheck-del", delivery: { state: "pr", unblock: "user" } });
+      const withLiveAsk = recheckLegacy({ id: "recheck-ask", agents: [{ ...worker, linked_at: AT }] });
+      const withWorking = recheckLegacy({
+        id: "recheck-run",
+        agents: [{ machine_id: "box", session_id: "w-run", linked_at: AT }],
+      });
+      const liveCard: Interaction = {
+        ...worker, id: "ix-live", kind: "question", created_at: AT,
+        folded_under: "dir-a", folded_under_machine_id: "hub",
+      };
+      const workingSession = makeSession({ machine_id: "box", session_id: "w-run", state: "working", status: "working" });
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-a", name: "Direction A", running: true,
+          counts: { working: 1, needs_you: 2, stuck: 0, review: 0 },
+          tasks: [
+            { id: withDelivery.id, title: withDelivery.title, state: "needs_you" },
+            { id: withLiveAsk.id, title: withLiveAsk.title, state: "needs_you", agents: [{ ...worker, title: "Worker", state: "needs_you" }] },
+            { id: withWorking.id, title: withWorking.title, state: "working", agents: [{ machine_id: "box", session_id: "w-run", title: "Runner", state: "working" }] },
+          ],
+        }],
+      };
+      const status = computeConversationSubtaskStatuses({
+        todos: [withDelivery, withLiveAsk, withWorking],
+        directionTree: tree,
+        sessions: [workingSession],
+        interactions: [liveCard],
+        knownConversationIds: homes,
+        mainId: "main",
+        now: NOW,
+      }).get("dir-a");
+      expect(status).toMatchObject({ phase: "needs_you", needsYou: 2, running: 1 });
+      expect(status?.items.map((item) => item.key)).toEqual(["task:recheck-ask", "task:recheck-del", "task:recheck-run"]);
+    });
+
+    it("ignores routine non-delegating permission cards on recheck tasks to match directUserWaiting", () => {
+      const worker = { machine_id: "box", session_id: "w-perm" };
+      const recheckWithPerm = recheckLegacy({ id: "recheck-perm", agents: [{ ...worker, linked_at: AT }] });
+      const routinePerm: Interaction = {
+        ...worker, id: "ix-routine", kind: "permission", tool_name: "Bash", created_at: AT,
+        folded_under: "dir-a", folded_under_machine_id: "hub",
+      };
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-a", name: "Direction A", running: false,
+          counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+          tasks: [{ id: recheckWithPerm.id, title: recheckWithPerm.title, state: "needs_you" }],
+        }],
+      };
+      const status = computeConversationSubtaskStatuses({
+        todos: [recheckWithPerm], directionTree: tree, interactions: [routinePerm],
+        knownConversationIds: homes, mainId: "main", now: NOW,
+      }).get("dir-a");
+      expect(status?.needsYou ?? 0).toBe(0);
+      expect(status?.phase ?? "idle").toBe("idle");
+    });
+
+    it("does not drop an unrelated anonymous count when an unlisted recheck task has a live agent ask", () => {
+      const worker = { machine_id: "box", session_id: "w-unlisted" };
+      const unlistedLive = recheckLegacy({ id: "recheck-unlisted", agents: [{ ...worker, linked_at: AT }] });
+      const liveCard: Interaction = {
+        ...worker, id: "ix-unlisted", kind: "question", created_at: AT,
+        folded_under: "dir-a", folded_under_machine_id: "hub",
+      };
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-a", name: "Direction A", running: false,
+          counts: { working: 0, needs_you: 2, stuck: 0, review: 0 },
+          tasks: [],
+        }],
+      };
+      const status = computeConversationSubtaskStatuses({
+        todos: [unlistedLive], directionTree: tree, interactions: [liveCard],
+        knownConversationIds: homes, mainId: "main", now: NOW,
+      }).get("dir-a");
+      expect(status?.needsYou).toBe(2);
+    });
+
+    it("suppresses inherited recheck step rollups while keeping a current step under a recheck parent", () => {
+      // Case 1: plain parent inherits only a recheck step -> suppressed (needsYou=0).
+      const plainParent = makeTodo({
+        id: "parent-plain", title: "Parent", origin: "dir-a", direction_id: "dir-a",
+        view: {
+          phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0,
+          steps: { total: 1, done: 0 },
+          asks: [{ id: "step:step-recheck/todo:decision", kind: "decision", home: "todo" }],
+        },
+      });
+      const recheckStep = recheckLegacy({ id: "step-recheck", part_of: "parent-plain" });
+      const rollupTree: DirectionTree = {
+        directions: [{
+          id: "dir-a", name: "Direction A", running: false,
+          counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+          tasks: [{ id: plainParent.id, title: plainParent.title, state: "needs_you" }],
+        }],
+      };
+      const rollupStatus = computeConversationSubtaskStatuses({
+        todos: [plainParent, recheckStep], directionTree: rollupTree,
+        knownConversationIds: homes, mainId: "main", now: NOW,
+      }).get("dir-a");
+      expect(rollupStatus?.needsYou ?? 0).toBe(0);
+
+      // Case 2: recheck parent has a current child step -> current step stays counted (needsYou=1).
+      const recheckParent = recheckLegacy({
+        id: "parent-recheck",
+        view: {
+          phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0,
+          steps: { total: 1, done: 0 },
+        },
+      });
+      const currentStep = makeTodo({
+        id: "step-current", title: "Current step", origin: "dir-a", direction_id: "dir-a",
+        part_of: "parent-recheck", freshness: "current", ask_pending: true,
+        ask: { outcome: "decide", verdict: "Approve now?", asked_at: "2026-12-29T07:50:00Z" },
+        view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+      });
+      const childTree: DirectionTree = {
+        directions: [{
+          id: "dir-a", name: "Direction A", running: false,
+          counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+          tasks: [{ id: recheckParent.id, title: recheckParent.title, state: "needs_you" }],
+        }],
+      };
+      const childStatus = computeConversationSubtaskStatuses({
+        todos: [recheckParent, currentStep], directionTree: childTree,
+        knownConversationIds: homes, mainId: "main", now: NOW,
+      }).get("dir-a");
+      expect(childStatus).toMatchObject({ phase: "needs_you", needsYou: 1 });
+    });
+
+    it("counts multiple current sibling steps under a recheck parent as one parent rollup", () => {
+      const recheckParent = recheckLegacy({
+        id: "parent-recheck-multi",
+        view: {
+          phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0,
+          steps: { total: 2, done: 0 },
+        },
+      });
+      const stepA = makeTodo({
+        id: "step-current-a", title: "Current step A", origin: "dir-a", direction_id: "dir-a",
+        part_of: recheckParent.id, freshness: "current", ask_pending: true,
+        ask: { outcome: "decide", verdict: "Approve A?", asked_at: "2026-12-29T07:50:00Z" },
+        view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+      });
+      const stepB = makeTodo({
+        id: "step-current-b", title: "Current step B", origin: "dir-a", direction_id: "dir-a",
+        part_of: recheckParent.id, freshness: "current", ask_pending: true,
+        ask: { outcome: "decide", verdict: "Approve B?", asked_at: "2026-12-29T07:51:00Z" },
+        view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+      });
+      const namedTree: DirectionTree = {
+        directions: [{
+          id: "dir-a", name: "Direction A", running: false,
+          counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+          tasks: [{ id: recheckParent.id, title: recheckParent.title, state: "needs_you" }],
+        }],
+      };
+      const namedStatus = computeConversationSubtaskStatuses({
+        todos: [recheckParent, stepA, stepB], directionTree: namedTree,
+        knownConversationIds: homes, mainId: "main", now: NOW,
+      }).get("dir-a");
+      expect(namedStatus).toMatchObject({ phase: "needs_you", needsYou: 1 });
+      expect(namedStatus?.items.map((item) => item.key)).toEqual([`task:${recheckParent.id}`]);
+
+      const unlistedTree: DirectionTree = {
+        directions: [{
+          id: "dir-a", name: "Direction A", running: false,
+          counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+          tasks: [],
+        }],
+      };
+      const unlistedStatus = computeConversationSubtaskStatuses({
+        todos: [recheckParent, stepA, stepB], directionTree: unlistedTree,
+        knownConversationIds: homes, mainId: "main", now: NOW,
+      }).get("dir-a");
+      expect(unlistedStatus).toMatchObject({ phase: "needs_you", needsYou: 1 });
+
+      // Mixed direction tree: an unlisted recheck parent carrying two current children plus an unrelated
+      // listed working task must not double-count the anonymous needs_you slot (needsYou=1, not 2).
+      const workingOther = makeTodo({
+        id: "working-other", title: "Unrelated working task", origin: "dir-a", direction_id: "dir-a",
+        view: { phase: "working", section: "working", reason: "agent_running", rank: 0 },
+      });
+      const mixedTree: DirectionTree = {
+        directions: [{
+          id: "dir-a", name: "Direction A", running: true,
+          counts: { working: 1, needs_you: 1, stuck: 0, review: 0 },
+          tasks: [{ id: workingOther.id, title: workingOther.title, state: "working" }],
+        }],
+      };
+      const mixedStatus = computeConversationSubtaskStatuses({
+        todos: [workingOther, recheckParent, stepA, stepB], directionTree: mixedTree,
+        knownConversationIds: homes, mainId: "main", now: NOW,
+      }).get("dir-a");
+      expect(mixedStatus).toMatchObject({ phase: "needs_you", needsYou: 1, running: 1 });
+      expect(mixedStatus?.items.map((item) => item.key)).toEqual([`task:${recheckParent.id}`, `task:${workingOther.id}`]);
+
+      // Counter-case: a listed working task that acquires its own live ask must not consume an unrelated
+      // anonymous needs_you slot (needsYou=2).
+      const workingWorker = { machine_id: "box", session_id: "w-listed-live" };
+      const workingWithAsk = makeTodo({
+        id: "working-other", title: "Unrelated working task", origin: "dir-a", direction_id: "dir-a",
+        agents: [{ ...workingWorker, linked_at: AT }],
+        view: { phase: "working", section: "working", reason: "agent_running", rank: 0 },
+      });
+      const workingCard: Interaction = {
+        ...workingWorker, id: "ix-working-live", kind: "question", created_at: AT,
+        folded_under: "dir-a", folded_under_machine_id: "hub",
+      };
+      const listedLiveStatus = computeConversationSubtaskStatuses({
+        todos: [workingWithAsk], directionTree: mixedTree, interactions: [workingCard],
+        knownConversationIds: homes, mainId: "main", now: NOW,
+      }).get("dir-a");
+      expect(listedLiveStatus).toMatchObject({ phase: "needs_you", needsYou: 2 });
+
+      // Tray parity: assistantEntries -> directUserWaiting folds both current siblings under the recheck
+      // parent as one tray row (directWaitingCount=1), matching sidebar needsYou=1.
+      const trayEntries = assistantEntries({
+        conversation: "dir-a", main: "main", todos: [recheckParent, stepA, stepB],
+        sessions: [], interactions: [], plans: {}, feed: [], now: NOW,
+      });
+      const trayWaiting = directUserWaiting(trayEntries.needsYou);
+      expect(directWaitingCount(trayWaiting, [])).toBe(1);
+      expect(trayWaiting).toHaveLength(1);
+      expect(trayWaiting[0]).toMatchObject({
+        key: `task:${recheckParent.id}`,
+        steps: [{ key: `task:${stepA.id}` }, { key: `task:${stepB.id}` }],
+      });
+
+      // All-recheck sibling children under a recheck parent stay suppressed (0) in both sidebar and tray.
+      const recheckA = recheckLegacy({ id: "step-recheck-a", part_of: recheckParent.id });
+      const recheckB = recheckLegacy({ id: "step-recheck-b", part_of: recheckParent.id });
+      const suppressed = computeConversationSubtaskStatuses({
+        todos: [recheckParent, recheckA, recheckB], directionTree: namedTree,
+        knownConversationIds: homes, mainId: "main", now: NOW,
+      }).get("dir-a");
+      expect(suppressed?.needsYou ?? 0).toBe(0);
+      const suppressedTray = directUserWaiting(assistantEntries({
+        conversation: "dir-a", main: "main", todos: [recheckParent, recheckA, recheckB],
+        sessions: [], interactions: [], plans: {}, feed: [], now: NOW,
+      }).needsYou);
+      expect(directWaitingCount(suppressedTray, [])).toBe(0);
+    });
+
+    it("suppresses plain parents whose only child decision is dismissed or deferred in listed and unlisted trees", () => {
+      const plainParent = makeTodo({
+        id: "parent-plain-suppressed-child", title: "Plain parent", origin: "dir-a", direction_id: "dir-a",
+        view: {
+          phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0,
+          steps: { total: 1, done: 0 },
+          asks: [{ id: "step:step-suppressed/todo:decision", kind: "decision", home: "todo" }],
+        },
+      });
+      const baseStep = makeTodo({
+        id: "step-suppressed", title: "Child decision", origin: "dir-a", direction_id: "dir-a",
+        part_of: plainParent.id, freshness: "current", ask_pending: true,
+        ask: { outcome: "decide", verdict: "Pick option?", asked_at: "2026-12-29T07:50:00Z" },
+        view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+      });
+      const dismissedStep: Todo = {
+        ...baseStep,
+        decision_review: { review_at: "2026-12-29T07:55:00Z", dismissal_id: "dismiss-child" },
+      };
+      const serverDeferredStep: Todo = {
+        ...baseStep,
+        decision_later: {
+          round_at: "2026-12-29T07:50:00Z",
+          later_until: "2026-12-29T12:00:00Z",
+          receipt: "later-receipt-1" as TodoDecisionLaterReceipt,
+        },
+      };
+      const listedTree: DirectionTree = {
+        directions: [{
+          id: "dir-a", name: "Direction A", running: false,
+          counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+          tasks: [{ id: plainParent.id, title: plainParent.title, state: "needs_you" }],
+        }],
+      };
+      const unlistedTree: DirectionTree = {
+        directions: [{
+          id: "dir-a", name: "Direction A", running: false,
+          counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+          tasks: [],
+        }],
+      };
+
+      for (const tree of [listedTree, unlistedTree]) {
+        const dismissedStatus = computeConversationSubtaskStatuses({
+          todos: [plainParent, dismissedStep], directionTree: tree,
+          knownConversationIds: homes, mainId: "main", now: NOW,
+        }).get("dir-a");
+        expect(dismissedStatus?.needsYou ?? 0).toBe(0);
+
+        const serverLaterStatus = computeConversationSubtaskStatuses({
+          todos: [plainParent, serverDeferredStep], directionTree: tree,
+          knownConversationIds: homes, mainId: "main", now: NOW,
+        }).get("dir-a");
+        expect(serverLaterStatus?.needsYou ?? 0).toBe(0);
+
+        const localLaterStatus = computeConversationSubtaskStatuses({
+          todos: [plainParent, baseStep], directionTree: tree,
+          deferred: { [decisionLaterKey(baseStep)]: true },
+          knownConversationIds: homes, mainId: "main", now: NOW,
+        }).get("dir-a");
+        expect(localLaterStatus?.needsYou ?? 0).toBe(0);
+      }
+
+      // Counter-case: a dismissed child carrying a live direct agent question still alerts (needsYou=1).
+      const worker = { machine_id: "box", session_id: "w-dismissed-live" };
+      const dismissedWithLiveAsk: Todo = {
+        ...dismissedStep,
+        agents: [{ ...worker, linked_at: AT }],
+      };
+      const liveCard: Interaction = {
+        ...worker, id: "ix-dismissed-live", kind: "question", created_at: AT,
+        folded_under: "dir-a", folded_under_machine_id: "hub",
+      };
+      for (const tree of [listedTree, unlistedTree]) {
+        const liveStatus = computeConversationSubtaskStatuses({
+          todos: [plainParent, dismissedWithLiveAsk], directionTree: tree, interactions: [liveCard],
+          knownConversationIds: homes, mainId: "main", now: NOW,
+        }).get("dir-a");
+        expect(liveStatus).toMatchObject({ phase: "needs_you", needsYou: 1 });
+      }
+    });
+
+    it("suppresses anonymous inherited recheck rollups for unlisted parents without hiding live child asks", () => {
+      const plainParent = makeTodo({
+        id: "parent-unlisted-rollup", title: "Unlisted parent", origin: "dir-a", direction_id: "dir-a",
+        view: {
+          phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0,
+          steps: { total: 1, done: 0 },
+          asks: [{ id: "step:step-unlisted-recheck/todo:decision", kind: "decision", home: "todo" }],
+        },
+      });
+      const recheckStep = recheckLegacy({ id: "step-unlisted-recheck", part_of: plainParent.id });
+      const anonTree: DirectionTree = {
+        directions: [{
+          id: "dir-a", name: "Direction A", running: false,
+          counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+          tasks: [],
+        }],
+      };
+      const suppressed = computeConversationSubtaskStatuses({
+        todos: [plainParent, recheckStep], directionTree: anonTree,
+        knownConversationIds: homes, mainId: "main", now: NOW,
+      }).get("dir-a");
+      expect(suppressed?.needsYou ?? 0).toBe(0);
+      expect(suppressed?.phase ?? "idle").toBe("idle");
+
+      // When the recheck step carries a live direct agent question alongside an unrelated anonymous slot,
+      // both remain counted (no double-deduction).
+      const worker = { machine_id: "box", session_id: "w-step-live" };
+      const liveStep = recheckLegacy({
+        id: "step-unlisted-recheck", part_of: plainParent.id,
+        agents: [{ ...worker, linked_at: AT }],
+      });
+      const liveCard: Interaction = {
+        ...worker, id: "ix-step-live", kind: "question", created_at: AT,
+        folded_under: "dir-a", folded_under_machine_id: "hub",
+      };
+      const anonTwoTree: DirectionTree = {
+        directions: [{
+          id: "dir-a", name: "Direction A", running: false,
+          counts: { working: 0, needs_you: 2, stuck: 0, review: 0 },
+          tasks: [],
+        }],
+      };
+      const preserved = computeConversationSubtaskStatuses({
+        todos: [plainParent, liveStep], directionTree: anonTwoTree, interactions: [liveCard],
+        knownConversationIds: homes, mainId: "main", now: NOW,
+      }).get("dir-a");
+      expect(preserved?.needsYou).toBe(2);
+    });
+  });
+
+  describe("idle direction with scheduled/not_started or background_waiting state (#50532)", () => {
+    it("stays idle when a direction only has an idle/not_started task (even with stale tree working) and a user_check task", () => {
+      const idleScheduled = makeTodo({
+        id: "t-idle-sched",
+        title: "Follow up tomorrow",
+        origin: "dir-idle",
+        direction_id: "dir-idle",
+        phase: "idle",
+        idle: { reason: "not_started" },
+      });
+      const oldUserCheck = makeTodo({
+        id: "t-user-check",
+        title: "Check 4-day-old result",
+        origin: "dir-idle",
+        direction_id: "dir-idle",
+        phase: "pending_review",
+        supervision: { supervisor: "dir-idle", state: "user_check", updated_at: "2026-12-18T10:00:00Z" },
+      });
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-idle",
+          name: "Idle direction",
+          running: true,
+          counts: { working: 1, needs_you: 0, stuck: 0, review: 1, user_check: 1 },
+          tasks: [
+            { id: "t-idle-sched", title: "Follow up tomorrow", state: "working", agents: [] },
+            { id: "t-user-check", title: "Check 4-day-old result", state: "review", agents: [] },
+          ],
+        }],
+      };
+      const status = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos: [idleScheduled, oldUserCheck],
+        sessions: [],
+        knownConversationIds: new Set(["dir-idle"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      }).get("dir-idle");
+
+      expect(status).toMatchObject({
+        phase: "idle",
+        needsYou: 0,
+        running: 0,
+        starting: 0,
+        activeCount: 0,
+        userCheck: 1,
+      });
+    });
+
+    it("does not turn an idle/not_started task into running when another task is missing from local todos", () => {
+      const idleScheduled = makeTodo({
+        id: "t-idle-sched",
+        title: "Follow up tomorrow",
+        origin: "dir-idle-partial",
+        direction_id: "dir-idle-partial",
+        phase: "idle",
+        idle: { reason: "not_started" },
+      });
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-idle-partial",
+          name: "Idle direction",
+          running: true,
+          counts: { working: 1, needs_you: 0, stuck: 0, review: 1, user_check: 1 },
+          tasks: [
+            { id: "t-idle-sched", title: "Follow up tomorrow", state: "working", agents: [] },
+            { id: "t-user-check-unloaded", title: "Check 4-day-old result", state: "review", agents: [] },
+          ],
+        }],
+      };
+      const status = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos: [idleScheduled],
+        sessions: [],
+        knownConversationIds: new Set(["dir-idle-partial"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      }).get("dir-idle-partial");
+
+      expect(status).toMatchObject({
+        phase: "idle",
+        needsYou: 0,
+        running: 0,
+        starting: 0,
+        activeCount: 0,
+        userCheck: 1,
+      });
+      expect(status?.items).toEqual([]);
+      const merged = mergeLeaderCountsWithSubtasks(
+        new Map([["dir-idle-partial", { needs_you: 0, user_check: 1, running: true }]]),
+        new Map([["dir-idle-partial", status!]]),
+      );
+      expect(merged.get("dir-idle-partial")).toEqual({ needs_you: 0, user_check: 1, running: false });
+    });
+
+    it("does not treat background_waiting agents (even with working view) or standalone sessions as running", () => {
+      const bgWaitingTask = makeTodo({
+        id: "t-bg-wait",
+        title: "Waiting on background command",
+        origin: "dir-bg",
+        direction_id: "dir-bg",
+        view: { phase: "working", section: "working", reason: "background", rank: 0 },
+        agents: [{ machine_id: "mac", session_id: "s-bg-wait", linked_at: AT }],
+      });
+      const bgWaitingSession = makeSession({
+        machine_id: "mac",
+        session_id: "s-bg-wait",
+        status: "working",
+        state: "working",
+        background_working: true,
+        background_waiting: true,
+      });
+      const standaloneWait = makeSession({
+        machine_id: "mac",
+        session_id: "s-standalone-wait",
+        status: "working",
+        state: "working",
+        background_working: true,
+        background_waiting: true,
+      });
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-bg",
+          name: "Background wait direction",
+          running: true,
+          counts: { working: 1, needs_you: 0, stuck: 0, review: 0 },
+          tasks: [{ id: "t-bg-wait", title: "Waiting on background command", state: "working", agents: [{ machine_id: "mac", session_id: "s-bg-wait", title: "Background waiter", state: "working" }] }],
+          sessions: [{ machine_id: "mac", session_id: "s-standalone-wait", title: "Waiter", source: "owner", state: "working" }],
+        }],
+      };
+      const statuses = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos: [bgWaitingTask],
+        sessions: [bgWaitingSession, standaloneWait],
+        knownConversationIds: new Set(["dir-bg"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      });
+      const status = statuses.get("dir-bg");
+
+      expect(status).toMatchObject({
+        phase: "idle",
+        needsYou: 0,
+        running: 0,
+        starting: 0,
+        activeCount: 0,
+        userCheck: 0,
+      });
+      expect(status?.items).toEqual([]);
+      const merged = mergeLeaderCountsWithSubtasks(
+        new Map([["dir-bg", { needs_you: 0, running: true }]]),
+        statuses,
+      );
+      expect(merged.get("dir-bg")).toEqual({ needs_you: 0, running: false });
+    });
+
+    it("does not treat Core waiting tasks or blocked agents without active turns as running", () => {
+      const blockedTask = makeTodo({
+        id: "t-blocked",
+        title: "Blocked on external event",
+        origin: "dir-wait",
+        direction_id: "dir-wait",
+        agents: [{ machine_id: "mac", session_id: "s-blocked", linked_at: AT }],
+      });
+      const blockedSession = makeSession({
+        machine_id: "mac",
+        session_id: "s-blocked",
+        status: "idle",
+        state: "idle",
+        work: { phase: "blocked", on: "external" },
+      });
+      const coreWaiting = makeTodo({
+        id: "t-core-wait",
+        title: "Core waiting on external event",
+        origin: "dir-wait",
+        direction_id: "dir-wait",
+        phase: "waiting",
+        wait: { kind: "external_event", label: "Waiting" } as Todo["wait"],
+      });
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-wait",
+          name: "Waiting direction",
+          running: false,
+          counts: { working: 0, needs_you: 0, stuck: 0, review: 0, waiting: 2 },
+          tasks: [
+            { id: "t-blocked", title: "Blocked on external event", state: "waiting", agents: [{ machine_id: "mac", session_id: "s-blocked", title: "Blocked agent", state: "idle" }] },
+            { id: "t-core-wait", title: "Core waiting on external event", state: "waiting", agents: [] },
+          ],
+        }],
+      };
+      const status = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos: [blockedTask, coreWaiting],
+        sessions: [blockedSession],
+        knownConversationIds: new Set(["dir-wait"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      }).get("dir-wait");
+
+      expect(status).toBeUndefined();
+    });
+
+    it("keeps real working agents and background_working (not waiting) agents running", () => {
+      const realTask = makeTodo({
+        id: "t-real-bg",
+        title: "Active background work",
+        origin: "dir-active",
+        direction_id: "dir-active",
+        agents: [{ machine_id: "mac", session_id: "s-real-bg", linked_at: AT }],
+      });
+      const realBgSession = makeSession({
+        machine_id: "mac",
+        session_id: "s-real-bg",
+        status: "idle",
+        state: "working",
+        background_working: true,
+        background_waiting: false,
+      });
+      const status = computeConversationSubtaskStatuses({
+        todos: [realTask],
+        sessions: [realBgSession],
+        knownConversationIds: new Set(["dir-active"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      }).get("dir-active");
+
+      expect(status).toMatchObject({ phase: "running", running: 1, starting: 0, activeCount: 1 });
+    });
+
+    it("keeps Core summary background-working tasks and background_waiting sessions with active subagents/workflows/children running", () => {
+      const coreBgTask = makeTodo({
+        id: "t-core-bg",
+        title: "Core background run",
+        origin: "dir-core-bg",
+        direction_id: "dir-core-bg",
+        phase: "working",
+        working: { reason: "background" },
+      });
+      const coreBgStatus = computeConversationSubtaskStatuses({
+        todos: [coreBgTask],
+        sessions: [],
+        knownConversationIds: new Set(["dir-core-bg"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      }).get("dir-core-bg");
+      expect(coreBgStatus).toMatchObject({ phase: "running", running: 1, activeCount: 1 });
+
+      const subagentSession = makeSession({
+        machine_id: "mac",
+        session_id: "s-sub",
+        status: "working",
+        state: "working",
+        background_working: true,
+        background_waiting: true,
+        subagents: [{ id: "sa-1", session_id: "s-sub-child", type: "research", running: true, started_at: AT }],
+      });
+      const workflowSession = makeSession({
+        machine_id: "mac",
+        session_id: "s-wf",
+        status: "working",
+        state: "working",
+        background_working: true,
+        background_waiting: true,
+        workflows: [{ task_id: "wf-1", name: "deploy", status: "running", running: true }],
+      });
+      const foldedSession = makeSession({
+        machine_id: "mac",
+        session_id: "s-fold",
+        status: "working",
+        state: "working",
+        background_working: true,
+        background_waiting: true,
+        view: { phase: "working", reason: { kind: "background", waiting: true }, counted: false, rank: 32 },
+        children: { total: 1, working: 1, needs_you: 0 },
+      });
+
+      for (const s of [subagentSession, workflowSession, foldedSession]) {
+        const dirId = `dir-${s.session_id}`;
+        const task = makeTodo({
+          id: `t-${s.session_id}`,
+          title: `Task ${s.session_id}`,
+          origin: dirId,
+          direction_id: dirId,
+          agents: [{ machine_id: "mac", session_id: s.session_id, linked_at: AT }],
+        });
+        const got = computeConversationSubtaskStatuses({
+          todos: [task],
+          sessions: [s],
+          knownConversationIds: new Set([dirId]),
+          mainId: "main",
+          now: Date.parse("2026-12-22T10:35:00Z"),
+        }).get(dirId);
+        expect(got).toMatchObject({ phase: "running", running: 1, activeCount: 1 });
+      }
+    });
+
+    it.each([undefined, false, true])("reads executing=%s even when the tree omits task and session details", (executing) => {
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-bare-running",
+          name: "Bare running direction",
+          running: true,
+          executing,
+          counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
+          tasks: [],
+        }],
+      };
+      const statuses = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos: [],
+        sessions: [],
+        knownConversationIds: new Set(["dir-bare-running"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      });
+      const status = statuses.get("dir-bare-running");
+      if (executing === false) expect(status).toBeUndefined();
+      else expect(status).toMatchObject({ phase: "running", running: 0, activeCount: 0 });
+    });
+
+    it("keeps pure background waits quiet across compat flags, tree-only bindings, idle companions, and empty tree agents (#50532)", () => {
+      const cases: Array<{
+        name: string;
+        todo: Todo;
+        treeTask: DirectionTask;
+        sessions: Session[];
+      }> = [
+        {
+          name: "background_waiting without background_working",
+          todo: makeTodo({
+            id: "t-compat-flag",
+            title: "Compat wait",
+            origin: "dir-c1",
+            direction_id: "dir-c1",
+            agents: [{ machine_id: "mac", session_id: "s-c1", linked_at: AT }],
+          }),
+          treeTask: {
+            id: "t-compat-flag",
+            title: "Compat wait",
+            state: "working",
+            agents: [{ machine_id: "mac", session_id: "s-c1", title: "Waiter", state: "working" }],
+          },
+          sessions: [makeSession({
+            machine_id: "mac",
+            session_id: "s-c1",
+            status: "working",
+            state: "working",
+            background_waiting: true,
+          })],
+        },
+        {
+          name: "view.reason.waiting=true without background_working",
+          todo: makeTodo({
+            id: "t-view-wait",
+            title: "View wait",
+            origin: "dir-c2",
+            direction_id: "dir-c2",
+            agents: [{ machine_id: "mac", session_id: "s-c2", linked_at: AT }],
+          }),
+          treeTask: {
+            id: "t-view-wait",
+            title: "View wait",
+            state: "working",
+            agents: [{ machine_id: "mac", session_id: "s-c2", title: "Waiter", state: "working" }],
+          },
+          sessions: [makeSession({
+            machine_id: "mac",
+            session_id: "s-c2",
+            status: "working",
+            state: "working",
+            view: { phase: "working", reason: { kind: "background", waiting: true }, counted: false, rank: 32 },
+          })],
+        },
+        {
+          name: "todo without agents while treeTask binds pure-waiting agent and view is working",
+          todo: makeTodo({
+            id: "t-tree-bound",
+            title: "Tree bound wait",
+            origin: "dir-c3",
+            direction_id: "dir-c3",
+            view: { phase: "working", section: "working", reason: "background", rank: 0 },
+          }),
+          treeTask: {
+            id: "t-tree-bound",
+            title: "Tree bound wait",
+            state: "working",
+            agents: [{ machine_id: "mac", session_id: "s-c3", title: "Waiter", state: "working" }],
+          },
+          sessions: [makeSession({
+            machine_id: "mac",
+            session_id: "s-c3",
+            status: "working",
+            state: "working",
+            background_working: true,
+            background_waiting: true,
+          })],
+        },
+        {
+          name: "pure-waiting agent alongside an idle companion agent",
+          todo: makeTodo({
+            id: "t-mixed-idle",
+            title: "Mixed wait and idle",
+            origin: "dir-c4",
+            direction_id: "dir-c4",
+            view: { phase: "working", section: "working", reason: "background", rank: 0 },
+            agents: [
+              { machine_id: "mac", session_id: "s-c4-wait", linked_at: AT },
+              { machine_id: "mac", session_id: "s-c4-idle", linked_at: AT },
+            ],
+          }),
+          treeTask: {
+            id: "t-mixed-idle",
+            title: "Mixed wait and idle",
+            state: "working",
+            agents: [
+              { machine_id: "mac", session_id: "s-c4-wait", title: "Waiter", state: "working" },
+              { machine_id: "mac", session_id: "s-c4-idle", title: "Done worker", state: "idle" },
+            ],
+          },
+          sessions: [
+            makeSession({
+              machine_id: "mac",
+              session_id: "s-c4-wait",
+              status: "working",
+              state: "working",
+              background_working: true,
+              background_waiting: true,
+            }),
+            makeSession({
+              machine_id: "mac",
+              session_id: "s-c4-idle",
+              status: "idle",
+              state: "idle",
+            }),
+          ],
+        },
+        {
+          name: "todo binds pure-waiting agent while treeTask.agents is empty",
+          todo: makeTodo({
+            id: "t-empty-tree-agents",
+            title: "Empty tree agents wait",
+            origin: "dir-c5",
+            direction_id: "dir-c5",
+            agents: [{ machine_id: "mac", session_id: "s-c5", linked_at: AT }],
+          }),
+          treeTask: {
+            id: "t-empty-tree-agents",
+            title: "Empty tree agents wait",
+            state: "working",
+            agents: [],
+          },
+          sessions: [makeSession({
+            machine_id: "mac",
+            session_id: "s-c5",
+            status: "working",
+            state: "working",
+            background_working: true,
+            background_waiting: true,
+          })],
+        },
+      ];
+
+      for (const tc of cases) {
+        const dirId = tc.todo.direction_id!;
+        const tree: DirectionTree = {
+          directions: [{
+            id: dirId,
+            name: tc.name,
+            running: true,
+            counts: { working: 1, needs_you: 0, stuck: 0, review: 0 },
+            tasks: [tc.treeTask],
+          }],
+        };
+        const statuses = computeConversationSubtaskStatuses({
+          directionTree: tree,
+          todos: [tc.todo],
+          sessions: tc.sessions,
+          knownConversationIds: new Set([dirId]),
+          mainId: "main",
+          now: Date.parse("2026-12-22T10:35:00Z"),
+        });
+        expect(statuses.get(dirId), tc.name).toMatchObject({ phase: "idle", running: 0, starting: 0, activeCount: 0 });
+        const merged = mergeLeaderCountsWithSubtasks(
+          new Map([[dirId, { needs_you: 0, running: true }]]),
+          statuses,
+        );
+        expect(merged.get(dirId)?.running, tc.name).toBe(false);
+      }
+    });
+
+    it("emits settled idle for classic tree standalone pure-waiting sessions even when node.running is false (#50532)", () => {
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-classic-wait",
+          name: "Classic standalone wait",
+          running: false,
+          counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
+          tasks: [],
+          sessions: [{ machine_id: "mac", session_id: "s-classic", title: "Waiter", source: "owner", state: "working" }],
+        }],
+      };
+      const statuses = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos: [],
+        sessions: [makeSession({
+          machine_id: "mac",
+          session_id: "s-classic",
+          status: "working",
+          state: "working",
+          background_working: true,
+          background_waiting: true,
+        })],
+        knownConversationIds: new Set(["dir-classic-wait"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      });
+      expect(statuses.get("dir-classic-wait")).toMatchObject({ phase: "idle", running: 0, starting: 0, activeCount: 0 });
+      const merged = mergeLeaderCountsWithSubtasks(
+        new Map([["dir-classic-wait", { needs_you: 0, running: true }]]),
+        statuses,
+      );
+      expect(merged.get("dir-classic-wait")).toEqual({ needs_you: 0, running: false });
+    });
+
+    it("keeps background_waiting sessions running when summary counters report running subagents or workflows (#50532)", () => {
+      for (const patch of [
+        { session_id: "s-sum-sub", running_subagents: 1 },
+        { session_id: "s-sum-wf", running_workflows: 1 },
+      ]) {
+        const dirId = `dir-${patch.session_id}`;
+        const task = makeTodo({
+          id: `t-${patch.session_id}`,
+          title: `Task ${patch.session_id}`,
+          origin: dirId,
+          direction_id: dirId,
+          agents: [{ machine_id: "mac", session_id: patch.session_id, linked_at: AT }],
+        });
+        const session = makeSession({
+          machine_id: "mac",
+          status: "working",
+          state: "working",
+          background_working: true,
+          background_waiting: true,
+          ...patch,
+        });
+        const got = computeConversationSubtaskStatuses({
+          todos: [task],
+          sessions: [session],
+          knownConversationIds: new Set([dirId]),
+          mainId: "main",
+          now: Date.parse("2026-12-22T10:35:00Z"),
+        }).get(dirId);
+        expect(got, patch.session_id).toMatchObject({ phase: "running", running: 1, activeCount: 1 });
+      }
+    });
+
+    it("preserves running in merged leader counts when needs_you coexists with bare node.running or a working task agent (#50532)", () => {
+      const bareTree: DirectionTree = {
+        directions: [{
+          id: "dir-bare-needs",
+          name: "Bare running + needs you",
+          running: true,
+          counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+          tasks: [],
+        }],
+      };
+      const bareStatuses = computeConversationSubtaskStatuses({
+        directionTree: bareTree,
+        todos: [],
+        sessions: [],
+        knownConversationIds: new Set(["dir-bare-needs"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      });
+      expect(bareStatuses.get("dir-bare-needs")).toMatchObject({ phase: "needs_you", needsYou: 1, nodeRunning: true });
+      const bareMerged = mergeLeaderCountsWithSubtasks(
+        new Map([["dir-bare-needs", { needs_you: 1, running: true }]]),
+        bareStatuses,
+      );
+      expect(bareMerged.get("dir-bare-needs")).toEqual({ needs_you: 1, running: true });
+
+      const activeTaskTree: DirectionTree = {
+        directions: [{
+          id: "dir-needs-working-agent",
+          name: "Needs you task with working agent",
+          running: true,
+          counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+          tasks: [{
+            id: "t-needs-work",
+            title: "Needs approval while agent works",
+            state: "needs_you",
+            agents: [{ machine_id: "mac", session_id: "s-active", title: "Worker", state: "working" }],
+          }],
+        }],
+      };
+      const activeStatuses = computeConversationSubtaskStatuses({
+        directionTree: activeTaskTree,
+        todos: [],
+        sessions: [],
+        knownConversationIds: new Set(["dir-needs-working-agent"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      });
+      const activeMerged = mergeLeaderCountsWithSubtasks(
+        new Map([["dir-needs-working-agent", { needs_you: 1, running: true }]]),
+        activeStatuses,
+      );
+      expect(activeMerged.get("dir-needs-working-agent")).toEqual({ needs_you: 1, running: true });
+
+      // Pure background-waiting agent on a needs_you task must NOT keep running true.
+      const pureWaitStatuses = computeConversationSubtaskStatuses({
+        directionTree: activeTaskTree,
+        todos: [],
+        sessions: [makeSession({
+          machine_id: "mac",
+          session_id: "s-active",
+          status: "working",
+          state: "working",
+          background_working: true,
+          background_waiting: true,
+        })],
+        knownConversationIds: new Set(["dir-needs-working-agent"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      });
+      const pureWaitMerged = mergeLeaderCountsWithSubtasks(
+        new Map([["dir-needs-working-agent", { needs_you: 1, running: true }]]),
+        pureWaitStatuses,
+      );
+      expect(pureWaitMerged.get("dir-needs-working-agent")).toEqual({ needs_you: 1, running: false });
+    });
   });
 });

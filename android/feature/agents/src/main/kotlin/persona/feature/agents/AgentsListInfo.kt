@@ -5,10 +5,12 @@ import persona.core.contracts.api.*
 import persona.core.domain.sort.*
 import persona.core.domain.answer.parseReadOnlyQuestions
 import persona.core.domain.answer.permissionSummary
+import persona.core.domain.answer.outboundPreviewSummary
 import persona.core.contracts.toolDisplayName
 import android.content.res.Resources
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import persona.core.designsystem.LocalizedFormats
+import persona.core.designsystem.chatLabel
 import persona.core.designsystem.resolve
 import persona.feature.chat.isCommandInputPermission
 import kotlinx.coroutines.flow.*
@@ -88,7 +90,7 @@ internal fun visibleAgentRequests(
             (settings.machineFilter.isEmpty() || request.machineId == settings.machineFilter) &&
             (settings.quick == AgentQuickFilter.All || (row?.let { settings.quick.matches(it) || it.id in settings.kept }
                 ?: (settings.quick == AgentQuickFilter.NeedsYou))) &&
-            (settings.query.isEmpty() || (session?.let { listOf(it.title, it.cwd, it.lastText, it.spaceName, it.slotName, it.branch) }
+            (settings.query.isEmpty() || (session?.let { listOf(it.displayTitle, it.cwd, it.lastText, it.spaceName, it.slotName, it.branch) }
                 ?: listOf(request.sessionTitle, request.cwd, request.summary)).any { it?.contains(settings.query, ignoreCase = true) == true })
     }.sortedWith(compareBy<Interaction> { parseTime(it.expiresAt) ?: Instant.MAX }.thenBy { it.id })
 }
@@ -118,14 +120,35 @@ internal fun Interaction.cardTitle(res: Resources): String {
     }
 }
 
+/** The chat a card is from: a bot's by [chatLabel], since the card's title names the bot; any other by its title. */
+internal fun Interaction.chatTitle(res: Resources): String? = bot?.takeIf { it.name.isNotBlank() }?.let { it.chatLabel(sessionTitle, res).orEmpty() } ?: sessionTitle
+
+/** Whether [shown] is still this card of the hub's, whatever [named] wrote on it. */
+internal fun Interaction.isStill(shown: Interaction): Boolean = copy(bot = shown.bot, sessionTitle = shown.sessionTitle) == shown
+
+/** [chatTitle] where nothing beside it names the bot: "Helper · Main chat". */
+internal fun Interaction.chatPath(res: Resources): String? =
+    listOfNotNull(bot?.name?.takeIf(String::isNotBlank), chatTitle(res)?.takeIf(String::isNotBlank)).joinToString(" \u00B7 ").takeIf(String::isNotEmpty)
+
 /** Preserve the full supplied summary; use type-specific content when older hubs omit it. */
-internal fun Interaction.cardSummary(res: Resources): String = summary?.takeIf { it.isNotBlank() } ?: when (kind) {
-    "question" -> parseReadOnlyQuestions(this).joinToString("\n\n") { it.question }
-    "permission" -> permissionSummary().let { listOfNotNull(it.text.resolve(res).takeIf(String::isNotBlank), it.description).joinToString("\n") }
-    "plan" -> plan.orEmpty()
-    "screen" -> listOfNotNull(dialog?.question?.takeIf { it.isNotBlank() }, dialog?.detail?.takeIf { it.isNotBlank() })
+internal fun Interaction.cardSummary(res: Resources): String = when (kind) {
+    "permission" -> outboundPreviewSummary().let { preview ->
+        if (messagePreview != null) {
+            listOfNotNull(preview.targetText, preview.body?.trim()?.takeIf(String::isNotEmpty))
+                .joinToString("\n").ifBlank {
+                    permissionSummary().let { listOfNotNull(it.text.resolve(res).takeIf(String::isNotBlank), it.description).joinToString("\n") }
+                }
+        } else {
+            summary?.takeIf { it.isNotBlank() } ?: permissionSummary().let {
+                listOfNotNull(it.text.resolve(res).takeIf(String::isNotBlank), it.description).joinToString("\n")
+            }
+        }
+    }
+    "question" -> summary?.takeIf { it.isNotBlank() } ?: parseReadOnlyQuestions(this).joinToString("\n\n") { it.question }
+    "plan" -> summary?.takeIf { it.isNotBlank() } ?: plan.orEmpty()
+    "screen" -> summary?.takeIf { it.isNotBlank() } ?: listOfNotNull(dialog?.question?.takeIf { it.isNotBlank() }, dialog?.detail?.takeIf { it.isNotBlank() })
         .joinToString("\n").ifBlank { screen.orEmpty() }
-    else -> res.getString(R.string.agents_card_open_session)
+    else -> summary?.takeIf { it.isNotBlank() } ?: res.getString(R.string.agents_card_open_session)
 }
 
 private val AskWhitespace = Regex("\\s+")
@@ -136,8 +159,14 @@ private val AskWhitespace = Regex("\\s+")
  * folded; questions, plans and forms strip Markdown.
  */
 internal fun Interaction.oneLineCardSummary(res: Resources): String? = when (kind) {
-    "permission" -> (summary?.takeIf(String::isNotBlank) ?: permissionSummary().text.resolve(res))
-        .replace(AskWhitespace, " ").trim().takeIf(String::isNotEmpty)
+    "permission" -> {
+        val preview = outboundPreviewSummary()
+        val canonical = if (messagePreview != null) {
+            listOfNotNull(preview.targetText, preview.body?.lineSequence()?.firstOrNull()?.takeIf(String::isNotBlank))
+                .joinToString(" \u00B7 ")
+        } else summary?.takeIf { it.isNotBlank() } ?: permissionSummary().text.resolve(res)
+        canonical.replace(AskWhitespace, " ").trim().takeIf(String::isNotEmpty)
+    }
     "screen" -> (dialog?.question?.takeIf(String::isNotBlank) ?: summary?.takeIf(String::isNotBlank) ?: screen.orEmpty())
         .replace(AskWhitespace, " ").trim().takeIf(String::isNotEmpty)
     else -> markdownPreview(cardSummary(res)).lineSequence().firstOrNull()

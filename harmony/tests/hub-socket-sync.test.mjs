@@ -9,6 +9,8 @@ registerHooks({
     if (specifier.startsWith('@kit.')) return { url: 'hub-socket-test:platform', shortCircuit: true };
     if (context.parentURL?.endsWith('/HubTransport.ets') && specifier.startsWith('../core/'))
       return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+    if (context.parentURL?.endsWith('/HubTransport.ets') && specifier === './BundleInfoCache')
+      return { url: new URL('./BundleInfoCache.ts', context.parentURL).href, shortCircuit: true };
     if (context.parentURL?.endsWith('/HubTransport.ets') && specifier === './NativeScreenVideo')
       return { url: new URL('./NativeScreenVideo.ets', context.parentURL).href, shortCircuit: true };
     if (context.parentURL?.endsWith('/NativeScreenVideo.ets') && specifier === '../core/ScreenVideoNativeContract')
@@ -45,6 +47,19 @@ function frame(payload, opcode=1, fin=true) {
   return Buffer.concat([h,payload]);
 }
 function receive(t,b) { t.receive(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength)); }
+
+test('only the event socket sends the ordered resume query and opaque stream names cannot add fields', async () => {
+  const query = [['features', 'a,b'], ['event_stream', 'stream &+=#'], ['event_seq', '7']];
+  for (const [path, expected] of [['/api/v1/ws', '/api/v1/ws?features=a%2Cb&event_stream=stream%20%26%2B%3D%23&event_seq=7'],
+    ['/api/v1/private', '/api/v1/private']]) {
+    const client = new HubTransport(new EndpointConfig('https://example.invalid/', 'fixture', 'synthetic'), path);
+    let sent;
+    client.connectSecure = async request => { sent = request; };
+    await client.connect(() => {}, undefined, undefined, 1, query);
+    assert.equal(sent, expected);
+    client.close();
+  }
+});
 
 const rejectionHello = {
   type: 'hello', server_version: '1.0', build: 12, protocol: 1, min_client_protocol: 0, min_app_build: 10

@@ -6,8 +6,12 @@ import (
 	"testing"
 	"time"
 
+	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -23,7 +27,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	defer cancel()
 	s, f, store := infoUseService(t)
 	s.noInfoTag = false
-	_ = store.PutSetting(ctx, channelsStateKey, platformtest.RelayChannelState())
+	_ = store.PutSetting(ctx, channelbook.StateKey, platformtest.RelayChannelState())
 	f.setHello(func(h *Hello) { h.Assistant.MachineID, h.Assistant.Machines = "qa-machine", []string{"qa-machine"} })
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.MainMachineID, v.Main = "qa-machine", "qa-machine", "qa-main" })
 	s.trackReg.mu.Lock()
@@ -63,19 +67,19 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 		p := s.trackPolicy(ctx, slug)
 		return p.ConfirmsOutbound(), p.Redacts(), p.DeniesMainRead()
 	})
-	platformtest.RegisterRelayReaders(t, ctx, s.guestSet, s.originSet, OriginExtension)
+	platformtest.RegisterRelayReaders(t, ctx, s.guestSet, s.originSet, conversationhistory.OriginExtension)
 	s.noteConversationSpaces(ctx, platformtest.RelayNotes())
 	checks.CheckHandoffsAndRelays(t, ctx, withOutwardReader(ctx))
 	stale := callerSpaceSnapshot{machine: "qa-machine", session: "qa-health-1", known: true, row: proto.Session{Space: "qa-plain"}}
 	checks.CheckStaleSource(t, context.WithValue(ctx, callerSpaceSnapshotKey{}, stale))
-	checks.CheckPrivate(t, ctx, func(testing.TB) { startRecording(s) }, s.meetingHooks().JustMeSent, s.meetingHooks().JustMeStarted, s.meetingHooks().JustMeNow)
+	checks.CheckPrivate(t, ctx, func(testing.TB) { startRecording(s) }, s.meetingHooks().JustMeSent, s.meetingHooks().JustMeStarted, s.meetingHooks().JustMeNow, func(m, id string) bool { _, _, _, kept := s.TitlePolicy(m, id, ""); return kept })
 	checks.CheckInternalTaskWrites(t, ctx, withOutwardReader(ctx), func(id, origin, sup, sp, agM, agS string) {
 		putTodo(s, Todo{ID: id, Title: "Protected task", Origin: origin, Supervision: map[bool]*Supervision{true: {Supervisor: sup}}[sup != ""], Spaces: map[bool][]TodoSpace{true: {{MachineID: "qa-machine", Space: sp}}}[sp != ""], Agents: map[bool][]TodoAgent{true: {{MachineID: agM, SessionID: agS}}}[agS != ""]})
 	})
 	checks.CheckTaskRelays(t, ctx, func(machine, sid, space, origin string) bool {
 		link := TodoSpace{MachineID: machine, Space: space}
 		putTodo(s, Todo{ID: sid, Origin: origin, Spaces: []TodoSpace{link}, Agents: []TodoAgent{{MachineID: machine, SessionID: sid}}})
-		task, open := s.openTodoOfAgent(machine, sid)
+		task, open := s.todos.activeTodo([2]string{machine, sid})
 		return open && task.ID == sid && len(task.Spaces) == 1 && task.Spaces[0] == link
 	})
 	checks.CheckGrid(t, ctx, withOutwardReader(ctx), "every fact readable")
@@ -128,7 +132,7 @@ func TestSpaceTaskPlanTimeoutAndCapabilityCeilingAutoStart(t *testing.T) {
 	if task.Audience != db.AudienceAutonomous || task.DirectionID != "" {
 		t.Fatal(task.Audience, task.DirectionID)
 	}
-	msg := relayMsg{Tool: superviseTool, Signals: encodeDigestSignals([]superviseSignal{{Kind: sigNeedsYou}})}
+	msg := relay.Message{Tool: relay.SuperviseTool, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{{Kind: supervisequeue.SigNeedsYou}})}
 	if space, _, _ := s.contextSpace(ctx, ContextParams{SessionID: "space-lead"}, false); space != "qa-plain" || !s.supervisionRoleOf(ctx, "space-lead").IsLeader() || s.liveSideSupervisor(ctx, "space-lead") || !s.shouldHoldSupervisionPushes(ctx, "space-lead", msg) || !s.shouldHoldSupervisionPushes(ctx, "space-member", msg) {
 		t.Fatal("USM-02: space, role or push policy")
 	}

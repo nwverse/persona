@@ -54,9 +54,9 @@ func labGroup(key string) string {
 	case "visual_answers_density", "intelligent_ui_v1", "visual_answers_lane2b":
 		return "Visual answers"
 	case "work_guide", "agents_highlights", "timeline_highlights", "readable_work_rows", "collaboration_roles",
-		"covered_by_task", "switch_reference_handoff", "worktree_build_cache", "health_strength_atlas", "sidebar_derived_nav", "workspace_checkpoint_rewind":
+		"covered_by_task", "switch_reference_handoff", "worktree_build_cache", "sidebar_derived_nav", "workspace_checkpoint_rewind":
 		return "Assistant"
-	case "tasks_kernel":
+	case "tasks_kernel", "health_strength_atlas":
 		return "Graduated"
 	}
 	return ""
@@ -73,7 +73,7 @@ func access(key string, v any) string {
 	case "manager", "cwd", "notes_effective", "direction_limit", "conversation_groups_conditional", "conversation_pins_supported", "conversation_pins_orthogonal", "pinned_conversations", "pinned_directions_migrated", "workspace_naming_version",
 		"background_supervisor", "background_supervisor_announced", "background_supervisor_at", "background_supervisor_machine_id",
 		"chat_reply_hinted", "dictation_transcription_ready", "meeting_transcription_ready", "former_main", "limit_fallbacks_off",
-		"machine_handoffs", "main_machine_id", "main_rotated_from", "orchestration_policy_notice", "settings_revision":
+		"machine_handoffs", "main_machine_id", "main_rotated_from", "orchestration_policy_notice", "settings_revision", "health_main_chat":
 		return "read-only"
 	}
 	switch v.(type) {

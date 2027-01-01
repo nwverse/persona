@@ -174,9 +174,8 @@ func (h *Host) SendText(ctx context.Context, pane host.PaneRef, text string) err
 	return herdrBeforeInput(HerdrPaneError(t.c.PaneSendText(ctx, t.id, text)))
 }
 
-// SendKeys presses the keys in order: by name, but home, end, page up and page down, which herdr 0.9 has no name for
-// (send-keys answers invalid_key), go as the bytes an xterm sends for them (orcaKeyBytes) through pane.send_text,
-// which writes them as they are (ctrl+End brings a scrolled-up Claude Code back to its end, #4537).
+// SendKeys presses the keys in order: by name, but the ones herdr cannot press by name (herdrUnnamedKey) go as the bytes
+// an xterm sends for them (KeyBytes) through pane.send_text, which writes them as they are.
 func (h *Host) SendKeys(ctx context.Context, pane host.PaneRef, keys ...string) error {
 	t, err := h.Target(ctx, pane.ID)
 	if err != nil {
@@ -207,10 +206,15 @@ func (h *Host) SendKeys(ctx context.Context, pane host.PaneRef, keys ...string) 
 	return flush()
 }
 
-// herdrUnnamedKey is the bytes of a key herdr has no name for (home, end, pageup, pagedown, with any modifiers);
-// false for the others, which go by name.
+// herdrUnnamedKey is the bytes of a key herdr cannot press by name; false for the others, which go by name. herdr 0.9 has
+// no name for home, end, pageup and pagedown, with any modifiers (send-keys answers invalid_key; ctrl+End brings a
+// scrolled-up Claude Code back to its end, #4537). herdr 0.8.0 takes shift+tab but types a plain tab, so an agent's
+// permission mode never changed.
 func herdrUnnamedKey(k string) (string, bool) {
 	name := strings.ToLower(strings.TrimSpace(k))
+	if name == "shift+tab" || name == "backtab" {
+		return KeyBytes(name)
+	}
 	switch name[strings.LastIndex(name, "+")+1:] {
 	case "home", "end", "pageup", "pagedown":
 		return KeyBytes(name)
@@ -232,33 +236,44 @@ func (h *Host) PromptPlatform(ctx context.Context, pane host.PaneRef, text strin
 		return err
 	}
 	if windows {
+		started := time.Now()
 		before, err := agentInHerdrPane(ctx, t)
 		if err != nil {
+			logPromptRefusal(t.c.Log, "before_unverified", nil, nil, started)
 			return herdrBeforeInput(err)
 		}
 		if before == nil || before.Agent == "" {
+			logPromptRefusal(t.c.Log, "before_no_agent", before, nil, started)
 			return host.ErrNoAgent
 		}
 		if before.AgentStatus == "blocked" {
+			logPromptRefusal(t.c.Log, "before_blocked", before, nil, started)
 			return host.Mark(host.Mark(host.ErrAgentBlocked, host.ErrNotDelivered), host.ErrDialogOpen)
+		}
+		if reason := promptStateRefusal(before); reason != "" {
+			logPromptRefusal(t.c.Log, "before_"+reason, before, nil, started)
+			return host.ErrNotDelivered
 		}
 		if err := t.c.PaneSendText(ctx, t.id, pasteStart+inertControls(text)+pasteEnd); err != nil {
 			return herdrBeforeInput(HerdrPaneError(err))
 		}
 		select {
 		case <-ctx.Done():
+			logPromptRefusal(t.c.Log, "canceled", before, nil, started)
 			return ctx.Err() // pasted, but not submitted: delivery is unknown
 		case <-time.After(orcaPasteGap(text)):
 		}
 		after, err := agentInHerdrPane(ctx, t)
 		if err != nil {
+			logPromptRefusal(t.c.Log, "after_unverified", before, nil, started)
 			unverified := errors.New(i18n.T(i18n.Default, "node-terminal-input.unverified_after_paste", i18n.Args{"reason": err.Error()}))
 			if errors.Is(err, errTerminalFinished) {
 				return host.Mark(unverified, errTerminalFinished)
 			}
 			return unverified
 		}
-		if after == nil || after.Agent != before.Agent || after.SessionID() != before.SessionID() || after.AgentStatus == "blocked" {
+		if reason := promptTransitionRefusal(before, after); reason != "" {
+			logPromptRefusal(t.c.Log, reason, before, after, started)
 			return errors.New(i18n.T(i18n.Default, "node-terminal-input.changed_after_paste"))
 		}
 		return HerdrPaneError(t.c.PaneSendKeys(ctx, t.id, "enter"))

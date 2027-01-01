@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // The gate's order: a track capped at P2 never rings; then an owner-subscribed scheduled or watch task (its own
@@ -26,6 +27,8 @@ func TestClassifyRingsOnlyForOwnerSubscribedOrUrgentCalls(t *testing.T) {
 		{ID: "rt_lunch", Title: "Lunch", Repeat: schedule.RepeatDaily, Enabled: true, RunMachineID: "box", RunSessionID: "lunch-chat"},
 		{ID: "rt_internal", Title: "Internal", Repeat: schedule.RepeatDaily, Enabled: true, Internal: true, RunSessionID: "internal-chat"},
 		{ID: "rt_device", Title: "Device", Repeat: schedule.RepeatDaily, Enabled: true, CreatedBy: "device", RunSessionID: "device-chat"},
+		{ID: "rt_visitor", Title: "Visitor", Repeat: schedule.RepeatDaily, Enabled: true, Visitor: true, RunSessionID: "visitor-chat"},
+		{ID: "rt_dm_visitor", Title: "DM Visitor", Repeat: schedule.RepeatDaily, Enabled: true, DMVisitor: "visitor-session", RunSessionID: "dm-visitor-chat"},
 		{ID: "rt_fresh", Title: "Fresh", Repeat: schedule.RepeatDaily, Enabled: true},
 		{ID: "fu_once", Title: "Follow-up", Repeat: schedule.RepeatOnce, Enabled: true, MachineID: "box", SessionID: "user-chat"},
 	}, nil)
@@ -46,6 +49,8 @@ func TestClassifyRingsOnlyForOwnerSubscribedOrUrgentCalls(t *testing.T) {
 		{"own task conversation, another machine", "other", "lunch-chat", "", assistantwire.PushGateSilent, "notify_user", "", assistantwire.PushHeldDecisionGate},
 		{"internal task", "box", "internal-chat", "", assistantwire.PushGateSilent, "notify_user", "", assistantwire.PushHeldDecisionGate},
 		{"device task", "box", "device-chat", "", assistantwire.PushGateSilent, "notify_user", "", assistantwire.PushHeldDecisionGate},
+		{"visitor task", "box", "visitor-chat", "", assistantwire.PushGateSilent, "notify_user", "", assistantwire.PushHeldDecisionGate},
+		{"dm visitor task without bool", "box", "dm-visitor-chat", "", assistantwire.PushGateSilent, "notify_user", "", assistantwire.PushHeldDecisionGate},
 		{"conversation opened for a task", "box", "fresh-chat", "", assistantwire.PushGateSubscribed, testScheduledCard, "", ""},
 		{"live round", "box", "user-chat", "", assistantwire.PushGateSubscribed, testScheduledCard, "", ""},
 		{"external watch", "box", "watch-chat", "", assistantwire.PushGateSubscribed, testScheduledCard, "", ""},
@@ -119,6 +124,7 @@ func TestClassifyVerifiesAnOwnerQuoteOnce(t *testing.T) {
 		{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Deploy to  staging and\ntell me when staging is ready", TS: now.Add(-3 * time.Minute)},
 		{Seq: 2, Role: "user", Kind: proto.KindText, From: "a colleague", Text: "ping me when the report is out", TS: now.Add(-2 * time.Minute)},
 		{Seq: 3, Role: "user", Kind: proto.KindText, Text: "and remind me about the old release", TS: now.Add(-8 * 24 * time.Hour)},
+		{Seq: 4, Role: "system", Kind: proto.KindNotice, Text: transcript.RefusedNotice, TS: now.Add(-time.Minute)},
 	}
 	unreadable := false
 	h.HandleCalls(func(_ context.Context, target, method string, params any) (any, error) {
@@ -148,6 +154,7 @@ func TestClassifyVerifiesAnOwnerQuoteOnce(t *testing.T) {
 		{"nobody wrote it", "box", "dot-chat", "always alert me on every commit"},
 		{"only a forwarded message holds it", "box", "dot-chat", "ping me when the report is out"},
 		{"too old", "box", "dot-chat", "remind me about the old release"},
+		{"only why Persona refused holds it", "box", "dot-chat", transcript.RefusedNotice},
 		{"too short", "box", "dot-chat", "tel"},
 		{"no machine", "", "dot-chat", "tell me when staging is ready"},
 	} {
@@ -384,5 +391,48 @@ func TestPhoneNotifyDoesNotGainBriefingAuthorization(t *testing.T) {
 		if allow || held == "" || d.ScheduledBriefing {
 			t.Fatalf("%s phone_notify: allow=%v held=%q decision=%+v, want held without briefing stamp", c.name, allow, held, d)
 		}
+	}
+}
+
+func TestClassifyHoldsNonOwnerScheduledBriefingTurn(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	h := newFakeHost(t)
+	g := h.gate()
+
+	ownerTask := schedule.Task{
+		ID: "rt_briefing_owner", Title: "Morning briefing", Repeat: schedule.RepeatDaily, Enabled: true,
+		EveryRunNotice: true, RunMachineID: "box", RunSessionID: "owner-briefing-chat",
+	}
+	ownerTask.NoticeGrant = ownerTask.NoticeBasis()
+	h.setBriefingTurnTask("box", "owner-briefing-chat", now, ownerTask, true)
+	if d := g.Classify(ctx, "box", "owner-briefing-chat", "", "", "notify_user", now); d.GateClass != assistantwire.PushGateSubscribed || !d.ScheduledBriefing || d.HeldReason != "" {
+		t.Fatalf("owner briefing turn = %+v, want subscribed with ScheduledBriefing", d)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		session   string
+		visitor   bool
+		dmVisitor string
+	}{
+		{"visitor bool with valid grant", "visitor-briefing-chat", true, ""},
+		{"dm visitor without bool with valid grant", "dm-visitor-briefing-chat", false, "visitor-session"},
+		{"whitespace dm visitor without bool with valid grant", "ws-visitor-briefing-chat", false, "   "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := schedule.Task{
+				ID: "rt_briefing_" + tc.session, Title: "Morning briefing", Repeat: schedule.RepeatDaily, Enabled: true,
+				EveryRunNotice: true, Visitor: tc.visitor, DMVisitor: tc.dmVisitor,
+				RunMachineID: "box", RunSessionID: tc.session,
+			}
+			task.NoticeGrant = task.NoticeBasis()
+			h.setTasks(t, []schedule.Task{task}, nil)
+			h.setBriefingTurnTask("box", tc.session, now, task, true)
+			d := g.Classify(ctx, "box", tc.session, "", "", "notify_user", now)
+			if d.GateClass != assistantwire.PushGateSilent || d.ScheduledBriefing || d.HeldReason != assistantwire.PushHeldDecisionGate {
+				t.Fatalf("Classify = %+v, want silent without ScheduledBriefing held by %q", d, assistantwire.PushHeldDecisionGate)
+			}
+		})
 	}
 }

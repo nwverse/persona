@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 // macHub is testLive's hub (an iPhone "devtok" on a fake APNs) plus a Mac registered for pushes ("mactok"),
@@ -15,8 +16,7 @@ import (
 func macHub(t *testing.T) (*Hub, *fakeAPNs) {
 	t.Helper()
 	h, f := testLive(t)
-	h.push.desktopOnline, h.push.desktopOpen = h.desktopOnline, h.desktopOpen
-	h.push.register(Device{DeviceID: "mac", Name: "mac", Kind: kindMac, APNSToken: "mactok", Topic: "app.example"})
+	register(h.push, push.Device{DeviceID: "mac", Name: "mac", Kind: "mac", APNSToken: "mactok", Topic: "app.example"})
 	return h, f
 }
 
@@ -49,18 +49,18 @@ func TestOpenMacLeavesAgentAlertsToTheApp(t *testing.T) {
 	h.mu.Unlock()
 	h.onClientMessage(context.Background(), mac, []byte(`{"type":"register_desktop","device_name":"MacBook","device_id":"mac"}`))
 
-	input := func(p NotifyPrefs) bool { return p.Input }
-	h.push.notifyDone("m1", "笔记本", "s1", "需要你", "要授权", input)
+	input := func(p push.NotifyPrefs) bool { return p.Input }
+	pushDone(h.push, "m1", "笔记本", "s1", "需要你", "要授权", input)
 	if got := pushedTo(t, f, 0, 1); !same(got, "devtok") {
 		t.Fatalf("an agent's alert with the Mac open went to %v", got)
 	}
-	h.push.notifyDone("m1", "Persona", "s1", "提醒", "该走了", nil)
+	pushDone(h.push, "m1", "Persona", "s1", "提醒", "该走了", nil)
 	if got := pushedTo(t, f, 1, 2); !same(got, "devtok", "mactok") {
 		t.Fatalf("an explicit reminder went to %v", got)
 	}
 
 	h.dropClient(mac)
-	h.push.notifyDone("m1", "笔记本", "s1", "需要你", "要授权", input)
+	pushDone(h.push, "m1", "笔记本", "s1", "需要你", "要授权", input)
 	if got := pushedTo(t, f, 3, 2); !same(got, "devtok", "mactok") {
 		t.Fatalf("with the Mac app closed: %v", got)
 	}
@@ -82,18 +82,6 @@ func TestDesktopWithoutPushIDIsNotOpen(t *testing.T) {
 	}
 }
 
-// The silent wake push is for the phone_* tools, which run on the iPhone: never to a Mac.
-func TestWakeGoesToPhonesOnly(t *testing.T) {
-	h, f := macHub(t)
-	h.push.wake("tool")
-	if got := pushedTo(t, f, 0, 1); !same(got, "devtok") {
-		t.Fatalf("wake went to %v", got)
-	}
-	if c := f.calls(t, 1)[0]; c.Type != "background" {
-		t.Fatalf("wake pushed as %q", c.Type)
-	}
-}
-
 // Signing a Mac out (its device credential revoked) stops its pushes: the hub forgets the device it registered.
 func TestRevokedCredentialGetsNoPushes(t *testing.T) {
 	h, f := macHub(t)
@@ -109,10 +97,10 @@ func TestRevokedCredentialGetsNoPushes(t *testing.T) {
 	if code, _ := call(t, mux, "POST", "/api/v1/devices", tok, body); code != 200 {
 		t.Fatal(code)
 	}
-	if d, _ := h.push.device("mac2"); d.Credential != cred["id"] {
+	if d, _ := h.push.DeviceByID("mac2"); d.Credential != cred["id"] {
 		t.Fatalf("registered by %q, want %q", d.Credential, cred["id"])
 	}
-	h.push.notifyDone("m1", "Persona", "s1", "提醒", "该走了", nil)
+	pushDone(h.push, "m1", "Persona", "s1", "提醒", "该走了", nil)
 	// The new credential was announced to the devices already there ("New device paired"): two more before the reminder's three.
 	if got := pushedTo(t, f, 0, 5); !same(got, "devtok", "devtok", "mac2tok", "mactok", "mactok") {
 		t.Fatalf("before signing out: %v", got)
@@ -121,10 +109,10 @@ func TestRevokedCredentialGetsNoPushes(t *testing.T) {
 	if code, _ := call(t, mux, "DELETE", "/api/v1/auth/tokens/"+cred["id"].(string), h.cfg.Token, ""); code != 200 {
 		t.Fatal(code)
 	}
-	if _, ok := h.push.device("mac2"); ok {
+	if _, ok := h.push.DeviceByID("mac2"); ok {
 		t.Fatal("the signed-out Mac is still registered")
 	}
-	h.push.notifyDone("m1", "Persona", "s1", "提醒", "该走了", nil)
+	pushDone(h.push, "m1", "Persona", "s1", "提醒", "该走了", nil)
 	if got := pushedTo(t, f, 5, 2); !same(got, "devtok", "mactok") {
 		t.Fatalf("after signing out: %v", got)
 	}

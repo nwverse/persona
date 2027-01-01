@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,7 +25,7 @@ func transferRelayHub(t *testing.T) (*Hub, *http.ServeMux) {
 	t.Helper()
 	h := newTestHub(t)
 	for _, id := range []string{"a", "b", "c"} {
-		h.byID[id] = newMachine(h, MachineConfig{ID: id, Name: id})
+		h.reg().PutMachine(id, newMachine(h, MachineConfig{ID: id, Name: id}))
 	}
 	mux := http.NewServeMux()
 	h.transferRoutesRelayed(mux)
@@ -33,7 +35,7 @@ func transferRelayHub(t *testing.T) (*Hub, *http.ServeMux) {
 func TestTransferRelayPicksTheComputersManager(t *testing.T) {
 	h, mux := transferRelayHub(t)
 	h.cfg.Machines = []MachineConfig{{ID: "a"}, {ID: "b"}, {ID: "c"}}
-	h.devices.assign = map[string]string{"c": "mgr-2"}
+	h.restoreOwner("c", "mgr-2")
 	post := func(body string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/files/transfer", strings.NewReader(body)))
@@ -83,8 +85,8 @@ func TestTransferRoutesAreForFullDevicesOnly(t *testing.T) {
 	for _, p := range devicewire.TransferRoutes {
 		method, path, _ := strings.Cut(p, " ")
 		path = strings.ReplaceAll(path, "{id}", "x")
-		for _, role := range []string{roleAnswer, roleLink, roleLinkPair, rolePeer, rolePeerPair} {
-			if allowed(principal{Role: role}, method, path) {
+		for _, role := range []string{roleAnswer, roleLink, roleLinkPair, federation.RolePeer, federation.RolePeerPair} {
+			if httpauth.Allowed(role, method, path) {
 				t.Errorf("%s may %s", role, p)
 			}
 		}
@@ -106,17 +108,19 @@ func TestTransferEventsRelay(t *testing.T) {
 		t.Fatalf("%d %d %d", len(knows.out), len(watch.out), len(other.out))
 	}
 	h.mu.Lock()
-	logged := h.events != nil && len(h.events.events) > 0
+	stream, seq, _, _ := h.replay.Resume("", 0, false, randomHex)
+	_, _, _, missed := h.replay.Resume(stream, 0, true, randomHex)
 	h.mu.Unlock()
-	if logged {
-		t.Fatal("in the event log")
+	if seq != 0 || len(missed) != 0 {
+		t.Fatalf("file_transfer entered the event log: seq=%d events=%d", seq, len(missed))
 	}
 }
 
 // With a manager on the bus (Postgres), the POST reaches it unchanged with the device's role.
 func TestTransferRoutesReachTheManager(t *testing.T) {
 	h, srv, _ := newBusHub(t)
-	h.byID["a"], h.byID["b"] = newMachine(h, MachineConfig{ID: "a", Name: "a"}), newMachine(h, MachineConfig{ID: "b", Name: "b"})
+	h.reg().PutMachine("a", newMachine(h, MachineConfig{ID: "a", Name: "a"}))
+	h.reg().PutMachine("b", newMachine(h, MachineConfig{ID: "b", Name: "b"}))
 	got := make(chan assistantwire.HTTPRequest, 2)
 	helloAssistant(t, h, srv, func(_ context.Context, method string, params json.RawMessage) (any, error) {
 		if method == assistantwire.MethodTools {

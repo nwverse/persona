@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -154,6 +156,7 @@ func TestHerdrStartOnAnUnknownDialogReportsItsScreen(t *testing.T) {
 	useSignedInClaudeProbe(t)
 	n, f, home := herdrNode(t)
 	withStartWaits(n, time.Minute, time.Minute)
+	n.readyPoll = 20 * time.Millisecond
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	startHerdr(f, "w1:p2", proto.StatusIdle)
@@ -161,7 +164,7 @@ func TestHerdrStartOnAnUnknownDialogReportsItsScreen(t *testing.T) {
 	f.setScreen("w1:p2", screenFixture(t, "claude-2.1.312-model-picker-162.txt"))
 	began := time.Now()
 	_, err := request(t, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "prompt": "hi"})
-	if err == nil || !strings.Contains(err.Error(), "an unrecognized dialog blocks the start:") || rpcCode(err) != proto.CodeAgentStartStalled {
+	if err == nil || !strings.Contains(err.Error(), "an unrecognized dialog blocks the start:") || runtimeextras.RPCCode(err) != proto.CodeAgentStartStalled {
 		t.Fatalf("start: %v", err)
 	}
 	if d := time.Since(began); d > 20*time.Second {
@@ -276,7 +279,7 @@ func TestHerdrStartExternalImports(t *testing.T) {
 			f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": pane}})
 			f.reply("pane.list", map[string]any{"panes": []any{map[string]any{"pane_id": pane, "tab_id": "w1:t2"}}})
 			if tc.worktree {
-				cwd = mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+				cwd = mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 				startHerdr(f, pane, proto.StatusIdle)
 				f.screenSteps(pane, isKeys("down", "enter"), offer, screenFixture(t, "claude-2.1.312-empty-162.txt"))
 			} else {
@@ -295,7 +298,7 @@ func TestHerdrStartExternalImports(t *testing.T) {
 				}
 				return
 			}
-			if err == nil || rpcCode(err) != proto.CodeAgentStartStalled ||
+			if err == nil || runtimeextras.RPCCode(err) != proto.CodeAgentStartStalled ||
 				!strings.Contains(err.Error(), "an unrecognized dialog blocks the start:") ||
 				!strings.Contains(err.Error(), "Allow external CLAUDE.md file imports?") {
 				t.Fatalf("ordinary workspace start = %v", err)
@@ -380,7 +383,7 @@ func TestHerdrStartStopsAnsweringPersistentAutoCompactOffer(t *testing.T) {
 	if got := f.trace("pane.send_keys"); !slices.Equal(got, []string{want, want, want}) {
 		t.Errorf("startup keys = %v, want three attempts to keep the threshold", got)
 	}
-	if err == nil || rpcCode(err) != proto.CodeAgentStartStalled || !strings.Contains(err.Error(), "/autocompact") {
+	if err == nil || runtimeextras.RPCCode(err) != proto.CodeAgentStartStalled || !strings.Contains(err.Error(), "/autocompact") {
 		t.Fatalf("start = %v, want a stalled /autocompact notice", err)
 	}
 	if data := refusalData(t, err); !strings.Contains(data, "Keep 1M") || !strings.Contains(data, `"kept_until":`) {

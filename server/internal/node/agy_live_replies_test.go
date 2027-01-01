@@ -4,6 +4,7 @@ package node
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"slices"
 	"testing"
 	"time"
@@ -12,7 +13,7 @@ import (
 type agyLiveDeltaFixture struct {
 	n    *Node
 	hub  *runtimeHub
-	conn *runtimeConn
+	conn *runtimeowner.Conn
 	id   string
 }
 
@@ -24,8 +25,8 @@ func newAgyLiveDeltaFixture(t *testing.T) *agyLiveDeltaFixture {
 	host := dialRuntime(t, n, map[string]any{"runtime": "agy", "name": "Antigravity", "agent": "agy", "launcher": "agy",
 		"caps": map[string]any{"send": true, "interrupt": true}})
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": id, "status": "working"}}})
-	waitFor(t, "AGY runtime session listed", func() bool { return n.runtimes.ownerOf(id) != nil })
-	return &agyLiveDeltaFixture{n: n, hub: hub, conn: n.runtimes.ownerOf(id), id: id}
+	waitFor(t, "AGY runtime session listed", func() bool { return n.runtimes.OwnerOf(id) != nil })
+	return &agyLiveDeltaFixture{n: n, hub: hub, conn: n.runtimes.OwnerOf(id), id: id}
 }
 
 func (f *agyLiveDeltaFixture) send(t *testing.T, text string) {
@@ -67,7 +68,7 @@ func TestAgyACPDeltaMeasuresTTFTWhenSuppressed(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			f.n.live.agyOff.Store(tc.off)
+			f.n.liveBook.SetAgyOff(tc.off)
 			f.n.ttft.arm(f.id, time.Now().Add(-time.Second), "")
 			f.send(t, "first token")
 			if !f.n.ttft.has(f.id) {
@@ -84,7 +85,7 @@ func TestAgyACPDeltaOffStillForwardsWatchedClear(t *testing.T) {
 	}
 	f.send(t, "partial")
 	waitFor(t, "partial AGY delta", func() bool { return len(f.texts()) == 1 })
-	f.n.live.agyOff.Store(true)
+	f.n.liveBook.SetAgyOff(true)
 	f.send(t, "")
 	f.send(t, "hidden")
 	f.send(t, "")

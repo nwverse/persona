@@ -7,9 +7,11 @@ import { ResourceRow, Wire } from '../models/Wire';
 import { WorktreeActions, WorktreeChange } from '../models/WorktreeActions';
 import { ProjectsPage } from './ProjectsPage';
 import { Colors } from '../design/Colors';
+import { PhoneStyle } from '../design/PhoneStyle';
 import { tr, trError } from '../design/Strings';
+import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
-import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { HttpFailure } from '../platform/HubTransport';
 import type { WorkspaceStorageItem } from '../core/AgentWorktree';
 import { reclaimBlockerKey } from '../core/AgentWorktree';
@@ -116,6 +118,21 @@ export struct AgentRepositoryReclaimRows {
   build() {
     // Emit a single ListItemGroup root so ArkUI List lays out reclaim controls reliably beneath ProjectsPage.
     ListItemGroup() {
+      if (this.reclaimMachines.length > 0) {
+        ListItem() {
+          Column({ space: Tokens.spaceS }) {
+            Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+            Text(tr('agent_workspace_maintenance'))
+              .fontSize(Tokens.typeSize('sectionHeader', nativeEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('sectionHeader'))
+              .maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.secondary)
+              .width('100%')
+          }.width('100%').alignItems(HorizontalAlign.Start)
+            .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceS, bottom: Tokens.spaceXs })
+        }
+      }
       ForEach(this.reclaimMachines, (machine: ResourceRow) => {
         ListItem() {
           MachineWorkspaceReclaim({ owner: this.model.directoryOwnerFor(machine)!, machine: machine,
@@ -139,6 +156,7 @@ struct MachineWorkspaceReclaim {
   @Local private retention: string = '';
   @Local private error: string = '';
   @Local private receipt: string = '';
+  @Local private env: NativeEnvironment = nativeEnvironment;
   private ownsPreview?: () => boolean;
   private retentionRead?: () => boolean;
   private alive: boolean = false;
@@ -174,65 +192,92 @@ struct MachineWorkspaceReclaim {
     finally { if (this.retentionRead === current) this.retentionRead = undefined; }
   }
 
-  private async load(): Promise<void> {
-    this.busy = true; this.error = ''; this.preview = undefined;
-    const current = this.ticket(), owner = this.owner, machine = this.machine.id;
+  private sameTarget(seq: number, model: ClientModel, target: string): boolean {
+    return this.alive && this.expanded && seq === this.sequence && this.owner === model &&
+      model.connected && this.machine.key() === target;
+  }
+
+  private async load(force: boolean = false): Promise<void> {
+    if (!this.alive || !this.expanded || !this.owner.connected || (!force && this.busy)) return;
+    this.busy = true; this.error = ''; this.preview = undefined; this.ownsPreview = undefined;
+    const owner = this.owner, machine = this.machine.id, target = this.machine.key();
+    const current = this.ticket(), seq = this.sequence;
     void this.loadRetention(owner);
     try {
       const inventory = await WorktreeActions.workspaceInventory(owner, machine, false);
-      if (!current()) return;
+      if (!current()) {
+        if (this.sameTarget(seq, owner, target)) this.error = 'request_updated';
+        return;
+      }
       this.items = inventory.items; this.partial = inventory.partial;
     } catch (e) {
       if (current()) this.error = (e as Error).message;
-    } finally { if (current()) this.busy = false; }
+      else if (this.sameTarget(seq, owner, target)) this.error = 'request_updated';
+    } finally { if (seq === this.sequence) this.busy = false; }
   }
 
   private async prepare(item: WorkspaceStorageItem): Promise<void> {
-    if (this.busy || !this.expanded || !this.items.some((row: WorkspaceStorageItem) => row.id === item.id && row.path === item.path && row.eligible) || !item.eligible) return;
-    this.busy = true; this.error = ''; this.preview = undefined;
-    const current = this.ticket();
+    if (!this.alive || this.busy || !this.expanded || !this.owner.connected ||
+      !this.items.some((row: WorkspaceStorageItem) => row.id === item.id && row.path === item.path && row.eligible) || !item.eligible) return;
+    this.busy = true; this.error = ''; this.preview = undefined; this.ownsPreview = undefined;
+    const owner = this.owner, targetKey = this.machine.key();
+    const current = this.ticket(), seq = this.sequence;
     try {
-      const fresh = await WorktreeActions.workspaceInventory(this.owner, this.machine.id, true);
-      if (!current()) return;
+      const fresh = await WorktreeActions.workspaceInventory(owner, this.machine.id, true);
+      if (!current()) {
+        if (this.sameTarget(seq, owner, targetKey)) this.error = 'request_updated';
+        return;
+      }
       this.items = fresh.items; this.partial = fresh.partial;
       const target = fresh.items.find((row: WorkspaceStorageItem) => row.id === item.id);
       if (!target || !target.eligible || !target.previewToken || target.path !== item.path || target.kind !== item.kind) {
         this.error = 'tree_preview_changed'; return;
       }
       this.ownsPreview = current; this.preview = target;
-    } catch (e) { if (current()) this.error = (e as Error).message; }
-    finally { if (current()) this.busy = false; }
+    } catch (e) {
+      if (current()) this.error = (e as Error).message;
+      else if (this.sameTarget(seq, owner, targetKey)) this.error = 'request_updated';
+    } finally { if (seq === this.sequence) this.busy = false; }
   }
 
   private async confirm(item: WorkspaceStorageItem): Promise<void> {
-    if (!this.alive || this.busy || !this.expanded || !this.preview || !this.ownsPreview?.() ||
+    if (!this.alive || this.busy || !this.expanded || !this.owner.connected || !this.preview || !this.ownsPreview?.() ||
         this.preview.id !== item.id || this.preview.previewToken !== item.previewToken) return;
-    const target = this.preview, owner = this.owner, machine = this.machine.id;
+    const target = this.preview, owner = this.owner, machine = this.machine.id, targetKey = this.machine.key();
     const notify = this.onReclaimed, scope = owner.scope(), epoch = owner.connectionGeneration();
-    this.preview = undefined; this.busy = true; this.error = ''; this.receipt = '';
-    const current = this.ticket();
+    this.preview = undefined; this.ownsPreview = undefined; this.busy = true; this.error = ''; this.receipt = '';
+    const current = this.ticket(), seq = this.sequence;
     try {
       const result = await WorktreeActions.confirmWorkspaceReclaim(owner, machine, target);
       // Replacing a filtered list retires its panel, not the operation admitted by the owning catalog.
       if ((result.state === 'removed' || result.state === 'removed_unrecorded') && owner.connected && owner.owns(epoch, scope)) {
         void notify(owner, machine, target.path);
       }
-      if (!current()) return;
+      if (!current()) {
+        if (this.sameTarget(seq, owner, targetKey)) {
+          this.items = [];
+          this.error = 'w44c_reclaim_unknown';
+        }
+        return;
+      }
       if (result.state === 'skipped') {
         this.receipt = this.blockerText(result.blocker) + ' · ' + target.path;
       } else {
         this.items = this.items.filter((row: WorkspaceStorageItem) => row.id !== target.id);
         this.receipt = this.workspaceText(result.state === 'removed_unrecorded' ? 'w44c_reclaimed_unrecorded' : 'w44c_reclaimed', target.path);
       }
-      await this.load();
+      await this.load(true);
     } catch (e) {
       if (current()) {
         this.items = [];
         const message = (e as Error).message;
         this.error = message === 'result_unknown' || (e instanceof HttpFailure && e.resultUnknown)
           ? 'w44c_reclaim_unknown' : message;
+      } else if (this.sameTarget(seq, owner, targetKey)) {
+        this.items = [];
+        this.error = 'w44c_reclaim_unknown';
       }
-    } finally { if (current()) this.busy = false; }
+    } finally { if (seq === this.sequence) this.busy = false; }
   }
 
   private workspaceText(key: string, path: string): string {
@@ -255,11 +300,62 @@ struct MachineWorkspaceReclaim {
       .fontColor(Colors.secondary).width('100%')
   }
 
-  @Builder action(label: string, run: () => void) {
-    Button(label, { type: ButtonType.Capsule })
-      .fontSize(Tokens.typeSize('buttonSecondary', nativeEnvironment.isCompactSlab))
-      .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-      .constraintSize({ minHeight: Tokens.touch }).accessibilityText(label).enabled(!this.busy).onClick(run)
+  @Builder action(label: string, run: () => void, style: 'card' | 'secondary' | 'destructive' = 'secondary') {
+    Button({ type: style === 'card' ? ButtonType.Normal : ButtonType.Capsule }) {
+      if (style === 'card') {
+        Row({ space: Tokens.spaceM }) {
+          Stack({ alignContent: Alignment.Center }) {
+            SymbolGlyph(Symbols.folder)
+              .fontSize('16vp')
+              .fontColor([Colors.secondary])
+          }
+          .width(32)
+          .height(32)
+          .borderRadius(Tokens.radiusControl)
+          .backgroundColor(Colors.control)
+          .flexShrink(0)
+          Text(label)
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          SymbolGlyph(this.expanded ? Symbols.down : Symbols.expand)
+            .fontSize('12vp')
+            .fontColor([Colors.secondary])
+            .flexShrink(0)
+        }
+        .width('100%')
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS + 2, bottom: Tokens.spaceS + 2 })
+        .alignItems(VerticalAlign.Center)
+      } else {
+        Text(label)
+          .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontWeight(style === 'destructive' ? 600 : FontWeight.Medium)
+          .fontColor(style === 'destructive' ? Colors.onAction : Colors.link)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+    }
+    .width(style === 'card' ? '100%' : 'auto')
+    .constraintSize({ minHeight: Tokens.touch })
+    .padding(style === 'card' ? 0 : { left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap })
+    .backgroundColor(style === 'card' ? Colors.surface : style === 'destructive' ? Colors.danger : Colors.control)
+    .borderRadius(style === 'card' ? PhoneStyle.cardRadius : Tokens.capsule)
+    .border({
+      width: style === 'destructive' ? 0 : PhoneStyle.surfaceEdgeWidth(0.5),
+      color: style === 'card' ? PhoneStyle.cardBorder(this.env.dark) : Colors.divider,
+      radius: style === 'card' ? PhoneStyle.cardRadius : Tokens.capsule
+    })
+    .shadow(style === 'card' ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
+    .accessibilityText(label)
+    .enabled(!this.busy)
+    .onClick(run)
   }
 
   build() {
@@ -267,7 +363,7 @@ struct MachineWorkspaceReclaim {
       this.action(tr('w44c_workspace_cleanup').replace('{machine}', this.machine.title || this.machine.id), () => {
         if (this.expanded) this.reset();
         else { this.expanded = true; void this.load(); }
-      })
+      }, 'card')
       if (this.expanded) {
         if (this.retention) this.note(this.retentionText())
         if (this.receipt) this.note(this.receipt)
@@ -287,8 +383,8 @@ struct MachineWorkspaceReclaim {
             if (item.eligible) {
               if (this.preview?.id === item.id) {
                 this.note(this.workspaceText('w44c_confirm_reclaim', item.path))
-                this.action(tr('cancel'), () => { this.preview = undefined; })
-                this.action(tr('w44c_reclaim'), () => { void this.confirm(item); })
+                this.action(tr('cancel'), () => { this.preview = undefined; this.ownsPreview = undefined; })
+                this.action(tr('w44c_reclaim'), () => { void this.confirm(item); }, 'destructive')
               } else {
                 this.action(tr('w44c_preview'), () => { void this.prepare(item); })
               }
@@ -298,6 +394,6 @@ struct MachineWorkspaceReclaim {
         }, (item: WorkspaceStorageItem): string => [item.id, item.title, item.path, item.blocker,
           String(item.eligible), String(this.sequence)].map((part: string) => part.length + ':' + part).join(''))
       }
-    }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.inset)
+    }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceS })
   }
 }

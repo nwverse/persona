@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -17,7 +18,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extmgr/botguard"
+	"github.com/nwverse/persona/server/internal/extmgr/botlink"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -70,10 +74,10 @@ type FeishuBotSettings struct {
 	TokenProvider string `json:"token_provider,omitempty"`
 	// LarkCLIProfile is the app's optional profile choice. An empty value keeps
 	// the automatic manager rule; manager.json lark.cli.profile still wins.
-	LarkCLIProfile string      `json:"larkcli_profile,omitempty"`
-	Features       BotFeatures `json:"features"`
-	Owner          *BotOwner   `json:"owner,omitempty"`
-	Pairing        *botPairing `json:"pairing,omitempty"`
+	LarkCLIProfile string                       `json:"larkcli_profile,omitempty"`
+	Features       assistantwire.FeishuFeatures `json:"features"`
+	Owner          *BotOwner                    `json:"owner,omitempty"`
+	Pairing        *botPairing                  `json:"pairing,omitempty"`
 	// Configure is the sanitized automatic-configuration outcome for these credentials, until paired.
 	Configure *botConfigure `json:"configure,omitempty"`
 	// Registration is an app registration under way (bots_register.go): binding in one authorization.
@@ -101,7 +105,7 @@ type FeishuBotSettings struct {
 	// GroupAccess is who else may @ the bot in a group (bots_group_access.go). nil is owner_only.
 	GroupAccess *botGroupAccess `json:"group_access,omitempty"`
 	// GuestSources are the non-owner @bot messages the hub took (bots_guest.go): each may get one reply.
-	GuestSources []botGuestSource `json:"guest_sources,omitempty"`
+	GuestSources []assistantwire.FeishuGuestSource `json:"guest_sources,omitempty"`
 	// MeetingJoinGen is the joining generation of the bot's meetings (meetingwire.Binding.Gen): one more every time
 	// joining meetings is turned on or off or is for another owner, kept in that same write (saveBotSettingsLocked).
 	// A wait, a join or a booking carries the generation it was made under, so none made before can join after it: a
@@ -109,80 +113,7 @@ type FeishuBotSettings struct {
 	MeetingJoinGen uint64 `json:"meeting_join_gen,omitempty"`
 }
 
-// BotFeatures are the parts that can be switched on one by one: kept here with the credentials, acted on by the
-// assistant (assistantwire.FeishuFeatures is the same).
-type BotFeatures struct {
-	Main         bool `json:"main"`          // messages go to Persona: the main conversation, unless the chat switched to another
-	Cards        bool `json:"cards"`         // questions and approvals of what the chat drives show there as cards
-	PersonaCards bool `json:"persona_cards"` // opt-in: questions and approvals of sessions started by Persona
-	AllCards     bool `json:"all_cards"`     // and those of every agent and conversation
-	Pushes       bool `json:"pushes"`        // notify_user and scheduled tasks' results go there too
-	Sync         bool `json:"sync"`          // the main conversation's turns from elsewhere (the app, a task) are mirrored there
-	Agents       bool `json:"agents"`        // coding agents on every computer can be driven from the chat
-	// Reports: how the main conversation's tasks go (done, waiting for the user, cut off) is told in the chat, a few
-	// at a time (#2768). On by default, and for settings saved before it: they have no such key.
-	Reports bool `json:"reports"`
-	// Board: /tasks keeps one standing "waiting for you" card in the chat and edits it in place (#6052). Off by default
-	// (it changes what /tasks does), and for settings saved before it: they have no such key.
-	Board bool `json:"board"`
-	// Workbench: the workbench (#1961): /home, /today, /inbox, the board pinned as a home card, a workbench button on
-	// every card, a permission field in /start, companion bots. Off by default, and for settings saved before it.
-	Workbench bool `json:"workbench"`
-	// OnlyConclusions: of the task reports only the conclusions are pushed; a finished turn, waiting and interrupted stay
-	// in the task list and the briefing (#1226). Off by default, and for settings saved before it: they have no such key.
-	OnlyConclusions bool `json:"only_conclusions"`
-	// ReportSteps: the task report also pushes the execution steps — each finished turn with the stage bar and what the
-	// agent said, interrupted, closed — as it did before #3218. Off by default, and for settings saved before it: then
-	// only goal-level changes go out (reached, needs your decision, stuck).
-	ReportSteps bool `json:"report_steps"`
-	// AnswerNewCard: a finished run's answer is posted as a new card at the bottom of the chat (Lark notifies on it) and
-	// the progress card is folded, instead of the answer being written into the progress card (#5396). Off by default,
-	// and for settings saved before it: they have no such key.
-	AnswerNewCard bool `json:"answer_new_card"`
-	// TopicCot: a topic run also shows its thinking and tools in a native agent message, beside the progress card.
-	// On by default, including settings saved before it; off keeps the card's folded process panel.
-	TopicCot bool `json:"topic_cot"`
-	// DMCot: a private-chat run also shows its thinking and tools in a native agent message, beside the progress card
-	// (#16847). Off by default, and for settings saved before it: they have no such key.
-	DMCot bool `json:"dm_cot"`
-	// CotAnswer: a run whose agent message is allowed (dm_cot, topic_cot) gets its answer inside that message and no
-	// progress or answer card; cards take over when the message cannot carry it (#16847). Off by default, and for
-	// settings saved before it.
-	CotAnswer bool `json:"cot_answer"`
-	// ReadGroup: the owner's "@bot /read <task>" in a group the bot is in reads the group's recent messages, images and
-	// files as the owner, then does the task and answers under that message (#11803, bots_read.go). Off by default, and
-	// for settings saved before it: they have no such key.
-	ReadGroup bool `json:"read_group"`
-	// ReadGroupDirect: a /read's answer goes straight under the owner's message in the group, as it did before #14437.
-	// Off by default, and for settings saved before it (they have no such key): the answer goes to the owner's private
-	// chat first, and into the group only when the owner presses its button (the lark module's read_held.go).
-	ReadGroupDirect bool `json:"read_group_direct"`
-	// AgentDone: ordinary background-agent completions (not failed, blocked, or awaiting reply) are also pushed to
-	// the Feishu bot DM (coalesced into a digest card). Off by default, and for settings saved before it: then
-	// pushes still deliver notify_user, reminders, failed/blocked/needs-reply agent cards, and scheduled mirrors,
-	// without flooding the chat with routine completion cards.
-	AgentDone bool `json:"agent_done"`
-	// Meetings: allow the bot to accept meeting invitations from the paired owner and forward them to the meeting
-	// service. Off by default, and for settings saved before it: invites are ignored and nothing joins.
-	Meetings bool `json:"meetings"`
-}
-
-var defaultBotFeatures = BotFeatures{Main: true, Cards: true, Reports: true, TopicCot: true}
-
-// botFeatureUpdate keeps partial settings intent separate from an internal full replacement.
-// A patch is validated by its entry point, then merged into current features under bots.mu.
-type botFeatureUpdate struct {
-	replace *BotFeatures
-	patch   json.RawMessage
-}
-
-func (u botFeatureUpdate) apply(current BotFeatures) (BotFeatures, error) {
-	if u.replace != nil {
-		return *u.replace, nil
-	}
-	err := json.Unmarshal(u.patch, &current)
-	return current, err
-}
+var defaultBotFeatures = assistantwire.FeishuFeatures{Main: true, Cards: true, Reports: true, TopicCot: true}
 
 // BotOwner is the paired user: the only one the bot answers, and where pushes go.
 type BotOwner struct {
@@ -205,18 +136,20 @@ const (
 )
 
 type botHub struct {
+	wakes     botguard.WakeState
+	wakeWait  func(context.Context, time.Duration) bool
+	admission sync.RWMutex
 	mu        sync.Mutex
 	loaded    bool
 	loading   bool
+	reads     uint64 // a read begun before followRole moved it is void
 	loadErr   error
 	loadAfter time.Time
 	// pairLifecycle advances after a committed unpair, including an already-unpaired cancellation.
 	pairLifecycle uint64
 	set           FeishuBotSettings
-	api           botport.Client
-	conn          botport.Conn
-	stop          context.CancelFunc
-	info          botcard.BotInfo
+	owner         capabilitywire.Tenure // who provides the bot, read together with set
+	link          *botlink.Link
 	base          context.Context
 	told          map[string]time.Time // sender -> when the bot last refused them (10-minute window)
 	pairTold      map[string]time.Time // sender -> when the pairing path last answered (short redelivery window)
@@ -239,14 +172,14 @@ type botHub struct {
 	msgKind idRing
 	// Pending recalls are tracked separately from bounded recent source history, so a
 	// backlog cannot evict a message that is still waiting for its predecessor.
-	queuedMessages map[botMessageRef]*botQueuedMessage
+	queuedMessages map[botguard.MessageRef]*botQueuedMessage
 	// Recent source evidence distinguishes local cancellation from handoff.
-	recentMessages     map[botMessageRef]botMessageState
-	recentMessageOrder []botMessageRef
-	// guestTold is the chat a rate-limit note was last posted in, so a busy group hears it once per botGuestNoteEvery.
+	recentMessages     map[botguard.MessageRef]botMessageState
+	recentMessageOrder []botguard.MessageRef
+	// guestTold is the chat a rate-limit note was last posted in, so a busy group hears it once per botguard.GuestNoteEvery.
 	guestTold map[string]time.Time
-	// guestAsks are the recent refused @bot requests, memory only, newest last, at most botGuestAsksKeep.
-	guestAsks []botGuestAsk
+	// guestAsks are the recent refused @bot requests, memory only, newest last, at most botguard.GuestAsksKeep.
+	guestAsks []assistantwire.FeishuGroupRequest
 	// answerFiles keeps prepared long replies across retries and hub restarts.
 	answerFiles botAnswerFiles
 	// viewLink caches a recently minted read-only view link token for owner DM cards (bots_view_links.go).
@@ -303,25 +236,32 @@ func (h *Manager) loadBotsLocked(ctx context.Context) error {
 	if b.loadErr != nil && b.clock().Before(b.loadAfter) {
 		return b.loadErr
 	}
-	next := FeishuBotSettings{Features: defaultBotFeatures}
+	reads, next, owner, err := b.reads, FeishuBotSettings{Features: defaultBotFeatures}, capabilitywire.FirstTenure(), error(nil)
 	if h.store != nil {
 		readCtx, cancel := context.WithTimeout(ctx, botSettingsReadTimeout)
 		b.loading = true
 		b.mu.Unlock()
-		_, err := h.store.Setting(readCtx, botSettingsKey, &next)
+		owner, err = h.successorRule().SettingWithHolder(readCtx, h.store, "channel", botSettingsKey, &next)
 		cancel()
 		b.mu.Lock()
 		b.loading = false
+		if reads != b.reads {
+			return h.loadBotsLocked(ctx)
+		}
 		if err != nil {
 			h.logf("bots: load settings: %v", err)
 			b.loadErr, b.loadAfter = errBotSettingsUnread, b.clock().Add(botSettingsRetry)
 			return b.loadErr
 		}
 	}
-	b.set, b.loaded, b.loadErr = next, true, nil
+	b.set, b.owner, b.loaded, b.loadErr = next, owner, true, nil
 	b.keptJoins, b.keptGen = meetingJoinsFor(next), next.MeetingJoinGen
 	if b.base != nil {
-		h.restartBotLocked()
+		h.publishTargetLocked()
+		go h.bots.link.Replace(b.base, h.botTarget)
+		if b.reads > 0 { // a new host: whose bot it is and what it may join, as read now
+			go h.sendReport()
+		}
 		if h.cfg.Lark.CLI != nil {
 			// CLI synchronization and registry replacement must run outside bots.mu.
 			h.larkCLIRecovery.needed.Store(true)
@@ -341,6 +281,25 @@ func (h *Manager) loadBotSettings(ctx context.Context) error {
 }
 
 func (h *Manager) saveBotSettingsLocked() error {
+	return h.putBotSettingsLocked(func(ctx context.Context) error {
+		if err := h.store.PutSetting(ctx, botSettingsKey, h.bots.set); err != nil {
+			return err
+		}
+		if owner := h.bots.owner; owner.Owner == capabilitywire.OwnerExtension && h.extensions != nil {
+			id := string(owner.Extension)
+			if hp := h.extensions.runtimeAt(id); hp != nil && hp.proc != nil {
+				if run := hp.proc.Run(); run != "" {
+					if err := botguard.Publish(ctx, h.store, botSettingsKey, botport.ChannelHold(channel.Feishu, owner.Generation), hp.started.Record, run); err != nil {
+						h.logf("bots: update policy: %v", err)
+					}
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (h *Manager) putBotSettingsLocked(put func(context.Context) error) error {
 	if !h.bots.loaded {
 		return errBotSettingsUnread
 	}
@@ -363,7 +322,7 @@ func (h *Manager) saveBotSettingsLocked() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := h.store.PutSetting(ctx, botSettingsKey, h.bots.set); err != nil {
+	if err := put(ctx); err != nil {
 		h.logf("bots: save settings: %v", err)
 		h.bots.set.Configure, h.bots.set.MeetingJoinGen = previousConfigure, previousGen
 		return err
@@ -404,78 +363,186 @@ func (h *Manager) botCredentialsLocked() (appID, secret, domain string, fromConf
 	return "", "", "", false, nil
 }
 
-// startBots connects the bot when it is switched on (at start, and after the settings change).
+// startBots loads settings with the run context set. A successful first load starts the connection inside loadBotsLocked;
+// when the settings were already read by another call, startBots replaces the connection itself (the old start always
+// reconnected).
 func (h *Manager) startBots(ctx context.Context) {
-	h.bots.mu.Lock()
-	h.loadBotsLocked(ctx)
-	h.bots.base = ctx
-	h.restartBotLocked()
-	h.bots.mu.Unlock()
-}
-
-// restartBot drops the connection and, if the bot is on and configured, opens a new one. A member hub keeps it closed:
-// Feishu hands each event to one of the connections, and the center's bot serves the group (mesh_group.go).
-func (h *Manager) restartBot() {
 	b := &h.bots
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	h.restartBotLocked()
+	loaded := b.loaded
+	b.base = ctx
+	h.loadBotsLocked(ctx)
+	b.mu.Unlock()
+	if loaded {
+		h.restartBot()
+	}
 }
 
-// restartBotLocked uses only the successfully loaded settings; b.mu is held.
-func (h *Manager) restartBotLocked() {
+// publishTargetLocked publishes the target's client; b.mu is held, so the connection is replaced after it is released.
+func (h *Manager) publishTargetLocked() {
+	h.bots.link.SetClient(h.botTargetLocked().Client())
+}
+
+// botTargetLocked is the target that the settings, the saved owner, the role and the credentials give; b.mu is held.
+func (h *Manager) botTargetLocked() botlink.Target {
 	b := &h.bots
-	b.info = botcard.BotInfo{} // the bot may be another app now: its own id is read again
-	if b.stop != nil {
-		b.stop()
-		b.stop, b.conn = nil, nil
-	}
-	if !b.loaded || !b.set.Enabled || b.base == nil || b.base.Err() != nil || h.isMember() {
-		b.api = nil
-		return
+	if !b.loaded || !b.set.Enabled || b.base == nil || b.base.Err() != nil || h.isMember() || b.owner.Owner != capabilitywire.OwnerBuiltin {
+		return botlink.TargetOf(nil, false)
 	}
 	appID, secret, domain, _, err := h.botCredentialsLocked()
 	if err != nil {
+		// Old behavior: stop the connection but keep the previously opened client.
 		h.logf("bots: open the app secret: %v", err)
-		return
+		return botlink.TargetOf(h.bots.link.Client(), false)
 	}
 	if appID == "" {
-		b.api = nil
-		return
+		return botlink.TargetOf(nil, false)
 	}
-	if !botport.Available(h.modules()) { // a build without the lark module (persona_without_lark), or switched off: the bot stays off
+	if !botport.Available(h.modules()) { // build without lark, or switched off
 		if botport.InBuild() {
 			h.logf("bots: the lark module is switched off in the modules setting")
 		} else {
 			h.logf("bots: %v", botport.ErrUnavailable)
 		}
-		b.api = nil
-		return
+		return botlink.TargetOf(nil, false)
 	}
+	return botlink.TargetOf(h.botClientLocked(appID, secret, domain), true)
+}
+
+func (h *Manager) botClientLocked(appID, secret, domain string) botport.Client {
 	if provider, ok := h.botTokenProviderLocked(); ok {
-		b.api = botport.NewWithTokens(appID, h.botTokenSource(provider, appID, domain), domain, nil)
-	} else {
-		b.api = botport.New(appID, secret, domain)
+		return botport.NewWithTokens(appID, h.botTokenSource(provider, appID, domain), domain, nil)
 	}
-	b.conn = botport.NewConn(b.api, h.botEventHandler(b.api), h.logf)
-	ctx, cancel := context.WithCancel(b.base)
-	b.stop = cancel
-	conn, api := b.conn, b.api
-	go conn.Run(ctx)
-	go func() {
-		ictx, icancel := context.WithTimeout(ctx, 15*time.Second)
-		defer icancel()
-		info, err := api.BotInfo(ictx)
-		if err != nil {
-			h.logf("bots: bot info: %v", err)
-			return
-		}
-		b.mu.Lock()
-		if b.api == api {
-			b.info = info
-		}
+	return botport.New(appID, secret, domain)
+}
+
+// botTarget re-reads the target under bots.mu after the old connection exits.
+func (h *Manager) botTarget() botlink.Target {
+	h.bots.mu.Lock()
+	defer h.bots.mu.Unlock()
+	return h.botTargetLocked()
+}
+
+// followRole says whether the role changed. The old client goes at once, and a new host reads settings and owner again:
+// another hub may have written both. Until the flag moves, under the same lock, isMember still says standby.
+func (h *Manager) followRole(member bool) bool {
+	b := &h.bots
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if h.roleMemberApplied.Load() == member {
+		return false
+	}
+	if !member && h.store != nil {
+		b.unreadLocked()
+	}
+	h.roleMemberApplied.Store(member)
+	h.publishTargetLocked()
+	return true
+}
+
+// unreadLocked makes the settings and the owner be read again, and a read that began before void; b.mu is held.
+func (b *botHub) unreadLocked() {
+	b.loaded, b.loadErr, b.owner = false, nil, capabilitywire.Tenure{}
+	b.reads++
+}
+
+// SwitchBot runs only on the host. A concurrent operation refuses the handover
+// instead of holding a database lock while waiting for external work.
+func (h *Manager) SwitchBot(ctx context.Context, to capabilitywire.Owner) (err error) {
+	b, ps := &h.bots, h.extensions
+	if ps == nil || !ps.packageMu.TryLock() {
+		return errBotSettingsUnread
+	}
+	defer ps.packageMu.Unlock()
+	b.mu.Lock()
+	if !b.loaded || h.isMember() || len(b.queuedMessages) > 0 {
 		b.mu.Unlock()
+		return errBotSettingsUnread
+	}
+	held, set, reads := b.owner, b.set.copy(), b.reads
+	b.mu.Unlock()
+	if held.Owner == to {
+		return capabilitywire.ErrNotOwner
+	}
+	program, withChat, convert, err := botport.PrepareTransfer(ctx, h.larkMeeting(), func(ctx context.Context) (string, error) {
+		return botguard.Probe(ctx, h.successorRuntime(), ps.reg, set.TokenProvider, set.AppID, set.Domain, func(ctx context.Context) (string, error) {
+			url, _, err := h.botTokenSource(set.TokenProvider, set.AppID, set.Domain).Endpoint(ctx)
+			return url, err
+		})
+	})
+	if err != nil {
+		return err
+	}
+	var guard *packageSwapDrain
+	var loaded bool
+	defer func() {
+		// Restart the stopped writer only after re-reading the committed owner
+		// and reopening admission. An uncertain commit is read the same way.
+		if guard != nil {
+			guard.Abort()
+		}
+		if err == nil && loaded && h.opts.ChannelCatchUp != nil {
+			h.opts.ChannelCatchUp(context.WithoutCancel(ctx))
+		}
 	}()
+	// An event or status call can hold a read admission briefly. Wait for it
+	// before stopping the connection; once the write lock is held, new calls
+	// fail fast as before.
+	deadline := time.Now().Add(5 * time.Second)
+	for !b.admission.TryLock() {
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			return errBotSettingsUnread
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	defer b.admission.Unlock()
+	b.mu.Lock()
+	if !b.loaded || h.isMember() || reads != b.reads || held != b.owner || len(b.queuedMessages) > 0 || !reflect.DeepEqual(b.set, set) {
+		b.mu.Unlock()
+		return errBotSettingsUnread
+	}
+	b.unreadLocked()
+	b.loading = true
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.loading = false
+		// A failed refresh keeps the connection down. It cannot undo a confirmed commit.
+		loaded = h.loadBotsLocked(context.WithoutCancel(ctx)) == nil
+		b.mu.Unlock()
+		if err != nil {
+			h.logf("bot handover: %v", err)
+		}
+	}()
+	h.restartBot()
+	if b.link.Current() != nil {
+		return errBotSettingsUnread
+	}
+	guard, err = ps.preparePackageSwap(ctx, []packageSwapTarget{{id: program}})
+	if err != nil {
+		return err
+	}
+	commit := func() error {
+		if h.isMember() {
+			return errBotSettingsUnread
+		}
+		_, err := h.successorRule().Switch(ctx, h.store, "channel", held, to, botguard.Move(ctx, h.store, convert, to, set.AppID))
+		return err
+	}
+	if h.opts.ChannelTransfer != nil {
+		return h.opts.ChannelTransfer(ctx, func(ctx context.Context) error { return withChat(ctx, commit) })
+	}
+	return commit()
+}
+
+// restartBot publishes the new client and replaces the connection, whose end is waited for outside bots.mu.
+func (h *Manager) restartBot() {
+	b := &h.bots
+	b.mu.Lock()
+	h.publishTargetLocked()
+	base := b.base
+	b.mu.Unlock()
+	h.bots.link.Replace(base, h.botTarget)
 }
 
 // botAPI is the client while the bot is on and paired (nil otherwise), with the settings it runs under (a copy).
@@ -487,14 +554,13 @@ func (h *Manager) botAPI() (botport.Client, FeishuBotSettings) {
 		b.mu.Unlock()
 		h.requestLarkCLIRecovery(base)
 	}()
-	if !b.loaded {
-		h.loadBotsLocked(context.Background())
-	}
+	h.loadBotsLocked(context.Background())
 	set := b.set.copy()
-	if b.api == nil || !b.set.Enabled || b.set.Owner == nil {
+	api := h.bots.link.Client()
+	if api == nil || !b.set.Enabled || b.set.Owner == nil {
 		return nil, set
 	}
-	return b.api, set
+	return api, set
 }
 
 // nudgeAfter is the setting in minutes: the default while never set, 0 off.
@@ -516,6 +582,9 @@ func (s FeishuBotSettings) sourceReportDelayMinutes() int {
 func (s FeishuBotSettings) copy() FeishuBotSettings {
 	s.TopicChats = slices.Clone(s.TopicChats)
 	s.AISources = slices.Clone(s.AISources)
+	for i := range s.AISources {
+		s.AISources[i].ReadReplies = botguard.CloneReadReplies(s.AISources[i].ReadReplies)
+	}
 	if s.NudgeAfter != nil {
 		n := *s.NudgeAfter
 		s.NudgeAfter = &n
@@ -554,20 +623,20 @@ func (s FeishuBotSettings) copy() FeishuBotSettings {
 // --- the app's settings page ---
 
 type feishuBotView struct {
-	Enabled     bool          `json:"enabled"`
-	AppID       string        `json:"app_id"`
-	Domain      string        `json:"domain"`
-	HasSecret   bool          `json:"has_secret"`  // the credentials are ready: Configured, under its old name (bots_tokens.go)
-	FromConfig  bool          `json:"from_config"` // the credentials are manager.json's
-	Features    BotFeatures   `json:"features"`
-	Connected   bool          `json:"connected"`
-	Error       string        `json:"error,omitempty"`
-	LastEventAt int64         `json:"last_event_at,omitempty"`
-	BotName     string        `json:"bot_name,omitempty"`
-	Owner       *botOwnerView `json:"owner,omitempty"`
-	Pairing     *botPairView  `json:"pairing,omitempty"`
-	TopicChats  []botChatView `json:"topic_chats,omitempty"` // the group chats the owner opted in
-	NudgeAfter  int           `json:"nudge_after"`           // minutes before the one nudge under an unanswered card, 0 off
+	Enabled     bool                         `json:"enabled"`
+	AppID       string                       `json:"app_id"`
+	Domain      string                       `json:"domain"`
+	HasSecret   bool                         `json:"has_secret"`  // the credentials are ready: Configured, under its old name (bots_tokens.go)
+	FromConfig  bool                         `json:"from_config"` // the credentials are manager.json's
+	Features    assistantwire.FeishuFeatures `json:"features"`
+	Connected   bool                         `json:"connected"`
+	Error       string                       `json:"error,omitempty"`
+	LastEventAt int64                        `json:"last_event_at,omitempty"`
+	BotName     string                       `json:"bot_name,omitempty"`
+	Owner       *botOwnerView                `json:"owner,omitempty"`
+	Pairing     *botPairView                 `json:"pairing,omitempty"`
+	TopicChats  []botChatView                `json:"topic_chats,omitempty"` // the group chats the owner opted in
+	NudgeAfter  int                          `json:"nudge_after"`           // minutes before the one nudge under an unanswered card, 0 off
 
 	SourceReportDelayMinutes int  `json:"source_report_delay_minutes"`
 	SourceReportFullReply    bool `json:"source_report_full_reply"`
@@ -602,20 +671,21 @@ func (h *Manager) botView(ctx context.Context) feishuBotView {
 	secretStored := appID != "" && !fromExtension
 	configured := botConfigured(appID, secretStored, fromExtension)
 	v := feishuBotView{Enabled: s.Enabled, AppID: appID, Domain: botcard.ResolveDomain(domain), HasSecret: configured,
-		FromConfig: fromConfig, Features: s.Features, BotName: b.info.Name, NudgeAfter: s.nudgeAfter(),
+		FromConfig: fromConfig, Features: s.Features, BotName: h.bots.link.Info().Name, NudgeAfter: s.nudgeAfter(),
 		SourceReportDelayMinutes: s.sourceReportDelayMinutes(), SourceReportFullReply: s.SourceReportFullReply,
 		Handoff: s.handoffView()}
 	v.Configured, v.SecretStored = configured, secretStored
 	if loadErr != nil {
 		v.Error = i18n.Localize(loadErr, h.botLang(ctx))
-	} else if b.conn != nil {
-		st := b.conn.State()
-		v.Connected, v.Error = st.Connected, st.Error
-		if !st.LastEvent.IsZero() {
-			v.LastEventAt = st.LastEvent.Unix()
+	} else if st := h.bots.link.Status(); st.HasConnection() {
+		v.Connected, v.Error = st.Connected(), st.Error()
+		if t := st.LastEvent(); !t.IsZero() {
+			v.LastEventAt = t.Unix()
 		}
 	} else if s.Enabled && appID == "" {
 		v.Error = i18n.T(h.botLang(ctx), "hub-bots.no_credentials")
+	} else {
+		v.Error = st.Error()
 	}
 	if s.Owner != nil {
 		v.Owner = &botOwnerView{Name: s.Owner.Name, PairedAt: s.Owner.At.Unix()}
@@ -739,16 +809,16 @@ func (h *Manager) botRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		var fs *botFeatureUpdate
+		var fs json.RawMessage
 		if len(in.Features) > 0 && string(in.Features) != "null" {
 			// Validate before any credential check or write, but keep the supplied keys until commit:
 			// an older app omits newer switches, and another save may change them meanwhile.
-			var f BotFeatures
+			var f assistantwire.FeishuFeatures
 			if err := json.Unmarshal(in.Features, &f); err != nil {
 				writeErr(w, http.StatusBadRequest, err)
 				return
 			}
-			fs = &botFeatureUpdate{patch: in.Features}
+			fs = in.Features
 		}
 		var topics []BotChat
 		mentionEdits := map[string]bool{}
@@ -951,7 +1021,7 @@ func (h *Manager) testFeishuBot(ctx context.Context) error {
 }
 
 // updateBot applies the app's changes; new credentials are tried (the bot's info) before they are saved.
-func (h *Manager) updateBot(ctx context.Context, enabled *bool, appID, secret, domain *string, features *botFeatureUpdate) error {
+func (h *Manager) updateBot(ctx context.Context, enabled *bool, appID, secret, domain *string, features json.RawMessage) error {
 	if appID != nil || secret != nil || domain != nil {
 		release, err := h.acquireFeishuBind(ctx)
 		if err != nil {
@@ -963,14 +1033,14 @@ func (h *Manager) updateBot(ctx context.Context, enabled *bool, appID, secret, d
 }
 
 // applyBotUpdate requires the bind gate for credential updates. Only registration's own finish preserves its session.
-func (h *Manager) applyBotUpdate(ctx context.Context, enabled *bool, appID, secret, domain *string, features *botFeatureUpdate, preserveRegistration bool) error {
+func (h *Manager) applyBotUpdate(ctx context.Context, enabled *bool, appID, secret, domain *string, features json.RawMessage, preserveRegistration bool) error {
 	_, err := h.applyBotUpdateWithReceipt(ctx, enabled, appID, secret, domain, features, preserveRegistration)
 	return err
 }
 
 // applyBotUpdateWithReceipt returns the exact committed credentials and pairing lifecycle before post-save work.
 // Credential updates require the binding gate; a caller already holding it must not acquire it again.
-func (h *Manager) applyBotUpdateWithReceipt(ctx context.Context, enabled *bool, appID, secret, domain *string, features *botFeatureUpdate, preserveRegistration bool) (botConfigureReceipt, error) {
+func (h *Manager) applyBotUpdateWithReceipt(ctx context.Context, enabled *bool, appID, secret, domain *string, features json.RawMessage, preserveRegistration bool) (botConfigureReceipt, error) {
 	ownerLeft := false // the app changed under a paired owner: their kept meeting joins go
 	b := &h.bots
 	b.mu.Lock()
@@ -1059,11 +1129,9 @@ func (h *Manager) applyBotUpdateWithReceipt(ctx context.Context, enabled *bool, 
 	}
 	cur := &b.set
 	previous := cur.copy()
-	var merged BotFeatures
+	merged := cur.Features
 	if features != nil {
-		var err error
-		merged, err = features.apply(cur.Features)
-		if err != nil {
+		if err := json.Unmarshal(features, &merged); err != nil {
 			b.mu.Unlock()
 			return botConfigureReceipt{}, err
 		}
@@ -1114,7 +1182,7 @@ func (h *Manager) applyBotUpdateWithReceipt(ctx context.Context, enabled *bool, 
 		return botConfigureReceipt{}, errBotSettingsSave
 	}
 	joinsOn := func(set FeishuBotSettings) bool { return set.Enabled && set.Owner != nil && set.Features.Meetings }
-	joiningOff := joinsOn(previous) && !joinsOn(*cur)
+	joiningOff, joiningOn := joinsOn(previous) && !joinsOn(*cur), !joinsOn(previous) && joinsOn(*cur) // cur is the shared settings: not read once b.mu is free
 	receipt := h.botConfigureReceiptLocked()
 
 	b.mu.Unlock()
@@ -1130,7 +1198,7 @@ func (h *Manager) applyBotUpdateWithReceipt(ctx context.Context, enabled *bool, 
 	}
 	if ownerLeft || joiningOff {
 		h.revokeMeetings(ctx) // the bookings go at once and for good: turned on again, none comes back
-	} else if joinsOn(*cur) && !joinsOn(previous) && h.opts.MCPToolsChanged != nil {
+	} else if joiningOn && h.opts.MCPToolsChanged != nil {
 		h.opts.MCPToolsChanged() // the assistant's meeting tools come with joining (meetings_tools.go)
 	}
 	if creds {

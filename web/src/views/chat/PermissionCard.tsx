@@ -3,6 +3,8 @@
 import { Suspense, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { formatList, t } from "../../i18n";
 import { useApprovalReview } from "./ApprovalReview";
+import { cardChatName } from "../../lib/format";
+import { dropInteractionCardDrafts } from "../../lib/card-drafts";
 import { offersHandBack } from "../../lib/card-actions";
 import { approvalAction, approvalCommand, isDangerousConfirmImpact, sentenceCaseActions } from "../../lib/approval-action";
 import { alwaysScope, offersAlways } from "../../lib/always-scope";
@@ -13,6 +15,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import { ownerApprovalAttempt, replyOwnerApproval } from "../../lib/owner-approval";
 import { stripPermissionProtocol, type PermissionContext } from "../../lib/permission-context";
 import { draftSha256 } from "../../lib/sha256";
+import { outboundApprovalAllowed, outboundBodyReview } from "../../lib/outbound-body";
 import { cardToolName } from "../../lib/turn-words";
 import type { AutoAllowOption, Interaction } from "../../lib/types";
 import { Button, cx, Kbd, Menu, SECRET_INPUT, toast } from "../../ui/atoms";
@@ -39,6 +42,34 @@ import { VoiceLintBanner } from "./VoiceLintBanner";
 
 const ApprovalQuestion = lazyPage(() => import("./ApprovalQuestion").then((m) => m.ApprovalQuestion));
 
+const OUTWARD_MESSAGE_CHANNELS = new Set([
+  "message_send", "larkx_send", "larkx_send_dm", "larkx_edit", "mail_send", "collab_send", "mcp_outward", "larkcli",
+]);
+
+/** Mirrors server proto.OutwardMessageChannel so edited cards bind the digest wherever the server requires it. */
+function outwardMessageChannel(channel?: string): boolean {
+  return channel !== undefined && OUTWARD_MESSAGE_CHANNELS.has(channel.trim().toLowerCase());
+}
+
+/** Mirrors server outboundvoice.outwardPreviewCard(ix). */
+function outwardPreviewCard(ix: Interaction): boolean {
+  if (outwardMessageChannel(ix.tool_name)) return true;
+  const preview = ix.message_preview;
+  return Boolean(preview && (preview.editable || outwardMessageChannel(preview.channel)));
+}
+
+/** Plain-language label for a server truncation reason code (`proto.MessagePreviewTruncation*`). Unknown or empty
+ *  values fall back to the generic label and never show the raw enum code. */
+export function truncationReasonLabel(reason: string | null | undefined): string {
+  switch (reason?.trim()) {
+    case "transport_cap": return t("approval-action.message_preview_truncated_reason_transport_cap");
+    case "preview_cap": return t("approval-action.message_preview_truncated_reason_preview_cap");
+    case "summary_cap": return t("approval-action.message_preview_truncated_reason_summary_cap");
+    case "card_cap": return t("approval-action.message_preview_truncated_reason_card_cap");
+    default: return t("approval-action.message_preview_truncated_reason_unknown");
+  }
+}
+
 /** A permission card: a command waiting for a line (#14527) has a card of its own, in this chunk so the chat's first
  *  screen carries none of it; any other is a tool approval. */
 export function PermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix: Interaction } & SourceLink) {
@@ -64,7 +95,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     setAckHardBlocks(false);
     return () => { for (const input of inputs.values()) input.value = ""; };
   }, [ix.id, ix.created_at]);
-  const question = useDecisionEditor(ix.created_at ?? "");
+  const question = useDecisionEditor(ix.created_at ?? "", ix);
   const questionOpen = Boolean(ix.can_clarify && question.value.open);
   const closeQuestion = () => question.change();
   const sending = useRef(false);
@@ -82,7 +113,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     setBusy(kind);
     setValues({});
     try {
-      await resolve(ix, body);
+      if (await resolve(ix, body)) dropInteractionCardDrafts(ix.id, ix.manager);
     } finally {
       sending.current = false;
       setBusy(null);
@@ -99,12 +130,14 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
       if (hasHardBlocks && ackHardBlocks) {
         payload.ack_hard_blocks = true;
       }
-      if (ix.draft_sha256 || ix.lint_report) {
+      const editedText = typeof payload.edited_text === "string" && payload.edited_text !== "";
+      const needsDigest = Boolean(ix.draft_sha256 || ix.lint_report) || (editedText && outwardPreviewCard(ix));
+      if (needsDigest) {
         const effective = typeof payload.edited_text === "string" ? payload.edited_text : (ix.editable_text ?? "");
         const sha = effective !== "" ? await draftSha256(effective) : ix.draft_sha256;
         if (sha) payload.approved_text_sha256 = sha;
       }
-      await resolve(ix, payload);
+      if (await resolve(ix, payload)) dropInteractionCardDrafts(ix.id, ix.manager);
     } finally {
       sending.current = false;
       setBusy(null);
@@ -128,7 +161,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
     disabled: anyBusy || confirming,
   });
   const hardBlockSatisfied = !hasHardBlocks || editable.changed || ackHardBlocks;
-  const canAllow = hardBlockSatisfied && editable.canAllow && sender.canAllow && !tone.converting && !(ix.fields ?? []).some((field) => !field.optional && !(values[field.key] ?? "").trim());
+  const canAllow = hardBlockSatisfied && editable.canAllow && sender.canAllow && !tone.converting && !(ix.fields ?? []).some((field) => !field.optional && !(values[field.key] ?? "").trim()) && outboundApprovalAllowed(ix);
   const { cancel: cancelReview } = review;
   useEffect(() => {
     if (confirming && !canAllow) cancelReview();
@@ -311,7 +344,7 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
         edited={editable.changed}
         disabled={anyBusy || confirming}
       />
-      <PermissionBody ix={ix} complex={action.complex} sourceLabel={sourceLabel} sourceHref={sourceHref} onOpenSource={onOpenSource} />
+      <PermissionBody ix={ix} complex={action.complex} sourceLabel={sourceLabel} sourceHref={sourceHref} onOpenSource={onOpenSource} editedBody={ix.editable_text !== undefined ? editable.text : undefined} />
       {sender.renderPicker(tone)}
       {ix.fields?.map((field) => (
         <label key={field.key} className="mt-2 flex flex-col gap-1 text-meta font-medium text-ink">
@@ -391,7 +424,7 @@ function settingsTextChange(ix: Interaction): SettingsTextChange | null {
 }
 
 /** The card's source and original evidence. */
-export function PermissionBody({ ix, sourceLabel, sourceHref, onOpenSource, complex = approvalAction(ix).complex }: { ix: Interaction; complex?: boolean } & SourceLink) {
+export function PermissionBody({ ix, sourceLabel, sourceHref, onOpenSource, complex = approvalAction(ix).complex, editedBody }: { ix: Interaction; complex?: boolean; editedBody?: string } & SourceLink) {
   // a subagent's call (Claude Code sends its parent's session with agent_id and agent_type): say which one asks
   // (#4376); the main session's own cards (agent_type alone, as `claude --agent x` sets it, or "main") say nothing
   const from = sourceLabel ?? permissionFrom(ix);
@@ -418,7 +451,7 @@ export function PermissionBody({ ix, sourceLabel, sourceHref, onOpenSource, comp
         ) : (
           <p data-permission-from title={from} className="truncate text-[12px] leading-snug text-ink-3">{from}</p>
         ))}
-      <MessagePreviewBlock ix={ix} />
+      <MessagePreviewBlock ix={ix} editedBody={editedBody} />
       {ix.gated_command || (ix.tool_name !== "persona_settings" && ix.tool_input && Object.keys(ix.tool_input).length > 0)
         ? <ApprovalDetails ix={ix} complex={complex} />
         : <ToolPermissionDetails ix={ix} />}
@@ -427,21 +460,28 @@ export function PermissionBody({ ix, sourceLabel, sourceHref, onOpenSource, comp
 }
 
 /** The outgoing message of a single send/reply, up front: who or which chat it goes to, who it @-mentions, and its
- *  text with its line breaks. A long one folds to its first lines like every card text, and its own Details open the
- *  whole of it (#24195: nothing scrolls inside a waiting card); the node flags a body it cut as `truncated`. The raw
- *  command and technical parameters stay in the card's Details. Display only; Allow and Deny are unchanged, and a card
- *  without `message_preview` draws exactly as before. */
-function MessagePreviewBlock({ ix }: { ix: Interaction }) {
+ *  full text with line breaks. The body is shown in place, never folded: Allow is gated on the same completeness
+ *  review (`outboundBodyReview`), and a server cut or a missing body blocks Allow until the content is complete. */
+function MessagePreviewBlock({ ix, editedBody }: { ix: Interaction; editedBody?: string }) {
+  const review = outboundBodyReview(ix);
   const preview = ix.message_preview;
-  if (!preview) return null;
-  const target = preview.target_name?.trim() || preview.target_id?.trim() || "";
-  const body = preview.body ?? "";
-  if (!target && !body.trim()) return null;
-  const mentions = (preview.mentions ?? []).filter((m) => m.trim());
+  if (!review) return null;
+  const target = preview?.target_name?.trim() || preview?.target_id?.trim() || "";
+  const mentions = (preview?.mentions ?? []).filter((m) => m.trim());
+  const replyPreview = preview?.reply_preview?.trim() || preview?.reply_to?.trim() || "";
+  // After an edit the collapsed body shows the draft that will actually be submitted; a blank edit falls back.
+  const edited = editedBody?.trim() ? editedBody : null;
+  const body = edited ?? review.body;
+  const hasContent = Boolean(target || mentions.length || review.subject || replyPreview || review.attachments.length || body || review.blocked);
+  const truncationReason = truncationReasonLabel(review.truncationReason);
+  const truncationNotice = review.originalRunes !== null
+    ? t("approval-action.message_preview_truncated_meta", { reason: truncationReason, original: review.originalRunes })
+    : t("approval-action.message_preview_truncated_meta_unknown_length", { reason: truncationReason });
+  if (!hasContent) return null;
   return (
     <div data-message-preview="" className="flex min-w-0 flex-col gap-1.5 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
       {target && (
-        <p data-message-preview-target={preview.target_kind || ""} className="flex min-w-0 items-baseline gap-1.5 text-label text-ink-2">
+        <p data-message-preview-target={preview?.target_kind || ""} className="flex min-w-0 items-baseline gap-1.5 text-label text-ink-2">
           <span className="shrink-0 text-submeta font-medium text-ink-3">{t("approval-action.message_preview_to")}</span>
           <span className="min-w-0 break-words font-medium text-ink">{target}</span>
         </p>
@@ -454,12 +494,49 @@ function MessagePreviewBlock({ ix }: { ix: Interaction }) {
           ))}
         </p>
       )}
-      {body.trim() && (
-        <div role="group" aria-label={t("approval-action.message_preview_body")}>
-          <CardText id={`${ix.id}:message-preview`} title={t("approval-action.message_preview_body")} text={body} lines={6} outward data-message-preview-body="" />
+      {review.subject && (
+        <p data-message-preview-subject="" className="flex min-w-0 items-baseline gap-1.5 text-label text-ink-2">
+          <span className="shrink-0 text-submeta font-medium text-ink-3">{t("approval-action.message_preview_subject")}</span>
+          <span className="min-w-0 break-words font-medium text-ink">{review.subject}</span>
+        </p>
+      )}
+      {replyPreview && (
+        <p data-message-preview-reply="" className="flex min-w-0 items-baseline gap-1.5 text-label text-ink-2">
+          <span className="shrink-0 text-submeta font-medium text-ink-3">{t("approval-action.message_preview_reply")}</span>
+          <span className="min-w-0 break-words text-ink">{replyPreview}</span>
+        </p>
+      )}
+      {review.attachments.length > 0 && (
+        <div data-message-preview-attachments="" className="flex min-w-0 flex-col gap-1">
+          <span className="text-submeta font-medium text-ink-3">{t("approval-action.message_preview_attachments")}</span>
+          {review.attachments.map((name, index) => (
+            <span key={index} className="min-w-0 break-words text-meta leading-relaxed text-ink">{name}</span>
+          ))}
         </div>
       )}
-      {preview.truncated === true && <p data-message-preview-truncated="" className="text-submeta text-ink-3">{t("approval-action.message_preview_truncated")}</p>}
+      {body && (
+        <p role="group" aria-label={t("approval-action.message_preview_body")} data-message-preview-body=""
+          className="min-w-0 whitespace-pre-wrap break-words text-meta leading-relaxed text-ink">
+          {body}
+        </p>
+      )}
+      {review.textless && (
+        <p data-message-preview-no-body="" className="text-submeta text-ink-3">{t("approval-action.message_preview_no_body")}</p>
+      )}
+      {review.blocked && review.reasonKey && (
+        <p data-message-preview-blocked="" data-message-preview-truncated={review.truncated || undefined}
+          className="text-submeta leading-relaxed text-attention">
+          {t(review.reasonKey)}
+        </p>
+      )}
+      {review.truncated && (
+        <p data-message-preview-truncated-note="" data-message-preview-truncation-reason={review.truncationReason ?? undefined}
+          data-message-preview-original-runes={review.originalRunes ?? undefined}
+          className="text-submeta leading-relaxed text-attention">
+          {truncationNotice}
+          {review.hasEditableDraft && !review.blocked && ` ${t("approval-action.message_preview_truncated_editable")}`}
+        </p>
+      )}
     </div>
   );
 }
@@ -517,7 +594,7 @@ function Original({ text, testId, label }: { text: string; testId: string; label
 
 /** What the card's title says it is for, in its own words: the panel's title. */
 function detailsTitle(ix: Interaction): string {
-  return ix.session_title?.trim() || cardToolName(ix) || t("ui-disclosure.details");
+  return cardChatName(ix) || cardToolName(ix) || t("ui-disclosure.details");
 }
 
 const VOICE_LINT_FALLBACK_WARNING_PREFIX =
@@ -544,6 +621,8 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
     ? editDiffs({ id: ix.id, seq: 0, role: "assistant", kind: "tool_use", tool_name: ix.tool_name, tool_input: input })
     : null;
   const reason = permissionReason(ix.agent, ix.reason);
+  // On a card of Antigravity Desktop the reason says that the last answer went wrong: that is said on the card itself.
+  const notice = ix.agent === "antigravity-desktop" ? reason : "";
   const summary = summaryForPermissionBody(ix);
   // Extensions can supply the recipient and message in the hub's summary, while their raw arguments carry IDs.
   const context = !gated && !command && !permissionDetail(ix.tool_name, input) ? summary : undefined;
@@ -554,6 +633,7 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
   const explanationLabel = explanation && t("approval-action.ai_label");
   return (
     <>
+      {notice && <p data-approval-notice="" className="text-meta leading-relaxed whitespace-pre-wrap text-ink-2">{notice}</p>}
       {/* the hub's sentence, a few lines of it: its whole text is in Details, with the rest */}
       {context && <CardText id={`${ix.id}:context`} title={title} text={context} look={look} outward={outward} details={false} data-approval-context="" />}
       {explanation && (
@@ -582,7 +662,7 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
           {/* the complete command, including any trailing line breaks in shell text */}
           {commandText !== undefined && <pre className={COMMAND_WELL} data-gated-command={gated ? "" : undefined} data-approval-command>{commandText}</pre>}
           {diffs && diffs.length > 0 && <div className="flex flex-col gap-2"><DiffBlocks diffs={diffs} wrap /></div>}
-          {reason && <p className="whitespace-pre-wrap text-label text-ink-2">{reason}</p>}
+          {reason && !notice && <p className="whitespace-pre-wrap text-label text-ink-2">{reason}</p>}
           {trusted && <p className="whitespace-pre-wrap text-label text-ink-2" data-gated-trusted-summary={gated ? "" : undefined}>{trusted}</p>}
           {Object.keys(parameters).length > 0 && (
             <div data-approval-parameters>

@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import PersonaWire
 
 /// A machine as Siri sees it: id and name come from `/api/v1/machines`. The id is `MachineRef.path` (the machine id,
 /// "group|id" for another group of hubs); the name says the group when there are several.

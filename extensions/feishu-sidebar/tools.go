@@ -21,29 +21,31 @@ var tools = []Tool{
 			"path": map[string]any{"type": "string", "description": "站内相对路径，以 / 开头，如 / 或 /j/abc123；不填用默认"}}}},
 }
 
-func (a *app) callTool(_ context.Context, name string, raw json.RawMessage) (string, error) {
-	var args struct {
-		Path string `json:"path"`
-	}
-	if len(raw) > 0 && string(raw) != "null" {
-		if err := json.Unmarshal(raw, &args); err != nil {
-			return "", fmt.Errorf("参数不对：%w", err)
-		}
+func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+	if err := checkCtx(ctx); err != nil {
+		return "", err
 	}
 	switch name {
 	case "feishu_sidebar_link":
+		var args struct {
+			Path string `json:"path"`
+		}
+		if err := decodeStrictObject(raw, &args, []string{"path"}, true); err != nil {
+			return "", fmt.Errorf("参数不对：%w", err)
+		}
+		hubURL, defPath, _ := a.snapshot()
 		path := strings.TrimSpace(args.Path)
 		if path == "" {
-			path = a.defaultPath()
+			path = defPath
 		}
-		return a.linkText(path)
+		return linkTextFor(hubURL, path)
 	}
 	return "", fmt.Errorf("没有工具 %s", name)
 }
 
-// linkText is the tool's answer: the link on its own line, then what it does and what it needs.
-func (a *app) linkText(path string) (string, error) {
-	link, target, err := a.buildLink(path)
+// linkTextFor is the tool's answer: the link on its own line, then what it does and what it needs.
+func linkTextFor(hubURL, path string) (string, error) {
+	link, target, err := buildLinkFor(hubURL, path)
 	if err != nil {
 		return "", err
 	}

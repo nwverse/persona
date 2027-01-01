@@ -9,6 +9,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // openai/codex#65357 and #67348 freeze explicit -c keys, including fields inside
@@ -17,8 +21,8 @@ func TestCodexLegacyOverrides(t *testing.T) {
 	n := &Node{bin: "/example/personad", dir: t.TempDir()}
 	t.Setenv(modelhttp.SourceHostsEnv, "*.example.com")
 	home, cwd, env := sourceCodexFixture(t, sourceCodexProvider)
-	sourced, _ := codexModelSource([]string{"codex", "app-server"}, env, cwd, home)
-	managed := []string{"OPENAI_BASE_URL=https://models.example/v1", "OPENAI_API_KEY=example", codexHeaderBindingsEnv + "=X-Team\tEXAMPLE_TEAM"}
+	sourced, _ := modelswitch.CodexModelSource([]string{"codex", "app-server"}, env, cwd, home)
+	managed := []string{"OPENAI_BASE_URL=https://models.example/v1", "OPENAI_API_KEY=example", codexstart.HeaderBindingsEnv + "=X-Team\tEXAMPLE_TEAM"}
 	reportsWant := `mcp_servers.persona_reports.command mcp_servers.persona_reports.args mcp_servers.persona_reports.env mcp_servers.persona_reports.env_vars mcp_servers.persona_reports.enabled_tools shell_environment_policy.set.PERSONA_READONLY_REPORT_TOKEN`
 	for _, name := range assistantwire.ReadonlyReportToolNames {
 		reportsWant += " mcp_servers.persona_reports.tools." + name + ".approval_mode"
@@ -33,7 +37,7 @@ func TestCodexLegacyOverrides(t *testing.T) {
 			hooks.PreToolUse.matcher hooks.PreToolUse.hooks.type hooks.PreToolUse.hooks.command
 			hooks.PreToolUse.hooks.onFailure hooks.PreToolUse.hooks.timeout`},
 		{"reports", readonlyReportArgs(n.bin), reportsWant},
-		{"managed", launchArgv("codex", nil, nil, "", "", managed, "https://models.example/v1/models"), `
+		{"managed", launchers.ManagedLaunchArgv("codex", nil, nil, proto.CodexProviderOptions{}, "", managed, "https://models.example/v1/models"), `
 			model_provider model_providers.persona-launcher.name model_providers.persona-launcher.base_url
 			model_providers.persona-launcher.wire_api model_providers.persona-launcher.env_key
 			model_providers.persona-launcher.model_catalog_url model_providers.persona-launcher.env_http_headers`},

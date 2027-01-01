@@ -10,12 +10,14 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/subagentlife"
+	"github.com/nwverse/persona/server/internal/node/subagentlife/agentusage"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // watch streams new transcript items of a session to the hub, and a working Claude's status line (claudestatus.go).
-// The shared pump (watchPump) reads it; a watch still waiting for its transcript (n.waiting) has only cancel.
+// The shared pump (watchPump) reads it; a watch still waiting for its transcript has only cancel.
 type watch struct {
 	cancel context.CancelFunc
 
@@ -37,6 +39,8 @@ type watch struct {
 	dbHistory    bool
 	historyReply codexdesktop.HistoryReply
 	agy          *agyWatch
+	// poll reads a source that has no transcript file to follow, bound when the watch began; nil follows f.
+	poll func()
 }
 
 // watchEvery is how often the pump reads the watched transcripts; every followEvery ticks it also follows the copy
@@ -53,8 +57,8 @@ const maxSubagentWatches = 16
 // subagentWatches counts the followed subagent transcripts. Callers hold n.mu.
 func (n *Node) subagentWatches() int {
 	count := 0
-	for id := range n.watches {
-		if _, _, sub := splitSubagent(id); sub {
+	for id := range n.watchBook.ActiveSnapshot() {
+		if _, _, sub := subagentlife.SplitID(id); sub {
 			count++
 		}
 	}
@@ -72,13 +76,13 @@ func (n *Node) watch(id string, since int) error {
 // resident node that opens a new Node per reconnect is not left with a reader per watch from the one before.
 func (n *Node) watchFor(parent context.Context, id string, since int) (err error) {
 	defer func() {
-		n.deltaMu.Lock()
-		defer n.deltaMu.Unlock()
-		if text := n.execution().Output().Delta(id); err == nil && text != "" {
-			n.sendDelta(id, text)
+		n.deltaOrder.Lock()
+		defer n.deltaOrder.Unlock()
+		if text, itemID := n.execution().Output().DeltaWithItem(id); err == nil && text != "" {
+			n.sendDeltaItem(id, text, itemID)
 		}
 	}()
-	_, dbHistory := n.codexSource(id)
+	_, dbHistory := n.codexPool.Source(id)
 	if !dbHistory {
 		_, dbHistory = n.traexThread(id)
 	}
@@ -88,26 +92,21 @@ func (n *Node) watchFor(parent context.Context, id string, since int) (err error
 			return err
 		}
 		// A session that just started has no transcript until claude writes its first line: watch once it exists,
-		// sending everything written before the watch began (the phone's backlog was empty). The wait is kept in
-		// n.waiting, so an unwatch meanwhile ends it and another watch does not start a second one (#5389).
+		// sending everything written before the watch began (the phone's backlog was empty). The wait is kept in the
+		// pending-watch book, so an unwatch meanwhile ends it and another watch does not start a second one (#5389).
 		n.mu.Lock()
-		if _, ok := n.watches[id]; ok || n.waiting[id] != nil {
+		if n.watchBook.HasActiveOrWaiting(id) {
 			n.mu.Unlock()
 			return nil
 		}
 		wctx, cancel := context.WithCancel(parent)
 		pw := &watch{cancel: cancel, ctx: wctx, id: id, dbHistory: dbHistory}
-		if n.waiting == nil {
-			n.waiting = map[string]*watch{}
-		}
-		n.waiting[id] = pw
+		n.watchBook.SetWaiting(id, pw)
 		n.mu.Unlock()
 		go func() {
 			defer func() {
 				n.mu.Lock()
-				if n.waiting[id] == pw {
-					delete(n.waiting, id)
-				}
+				n.watchBook.DeleteWaitingIf(id, pw)
 				n.mu.Unlock()
 			}()
 			for i := 0; i < 120 || pw.dbHistory; i++ {
@@ -146,19 +145,18 @@ func (n *Node) watchFor(parent context.Context, id string, since int) (err error
 		return nil
 	}
 	n.mu.Lock()
-	if _, ok := n.watches[id]; ok {
+	if _, ok := n.watchBook.Active(id); ok {
 		n.mu.Unlock()
 		return nil
 	}
-	if _, _, sub := splitSubagent(id); sub && n.subagentWatches() >= maxSubagentWatches {
+	if _, _, sub := subagentlife.SplitID(id); sub && n.subagentWatches() >= maxSubagentWatches {
 		n.mu.Unlock()
 		return fmt.Errorf("too many subagent conversations followed (%d): close one first", maxSubagentWatches)
 	}
 	ctx, cancel := context.WithCancel(parent)
 	w := &watch{cancel: cancel, ctx: ctx, parent: parent, id: id, f: f, dbHistory: dbHistory}
-	n.watches[id] = w
-	if !n.pumping {
-		n.pumping = true
+	n.watchBook.SetActive(id, w)
+	if n.watchBook.StartPump() {
 		go n.watchPump()
 	}
 	n.mu.Unlock()
@@ -223,18 +221,18 @@ func (n *Node) pushItems(id string, items []proto.Item, span transcript.Span) er
 		return err
 	}
 	n.mu.Lock()
-	f := n.files[id]
-	w := n.watches[id]
+	f := n.localTranscripts.Files().Get(id)
+	w := n.watchBook.ActiveValue(id)
 	n.mu.Unlock()
 	items = n.applyBotmuxTurnsCached(id, f, items)
-	agentUsage(f, items) // finished subagents' results carry what they used (agent_usage.go)
+	agentusage.AgentUsage(f, items) // finished subagents' results carry what they used (agent_usage.go)
 	items = n.echoed(id, f, items)
 	n.toolViews.attach(id, items, true, f)
 	n.ttft.annotate(id, items, true)
 	// On the bulk lane with credit: a push of a page with images otherwise went to the transport at once, and the
 	// pong behind it waited for all of it (rpc.Peer.NotifyBulk). Never called from the hub connection's read loop.
 	for _, part := range sessionexec.PushParts(sessionexec.PushImages(items), span) {
-		_ = n.peer.NotifyBulk(context.Background(), "session.items", withSpan(map[string]any{"session_id": id, "items": nonNil(part.Items())}, part.Span(), true))
+		_ = n.peer.NotifyBulk(context.Background(), "session.items", withSpan(map[string]any{"session_id": id, "items": nodekit.NonNilItems(part.Items())}, part.Span(), true))
 	}
 	n.commitOutputCursor(id, span.To)
 	n.refreshWatchedBotmux(w)
@@ -282,9 +280,7 @@ func (n *Node) commitOutputCursor(id string, to int) {
 
 func (n *Node) unwatch(id string) {
 	n.mu.Lock()
-	w, pw := n.watches[id], n.waiting[id]
-	delete(n.watches, id)
-	delete(n.waiting, id)
+	w, pw := n.watchBook.Remove(id)
 	n.mu.Unlock()
 	if w != nil {
 		w.cancel()
@@ -292,6 +288,7 @@ func (n *Node) unwatch(id string) {
 	if pw != nil {
 		pw.cancel()
 	}
+	n.listPolicy.Suggestions().DropNative(id)
 	n.liveUnwatched(id)
 }
 
@@ -336,7 +333,7 @@ func (n *Node) refreshLocked(id string, read func() ([]proto.Item, transcript.Sp
 		return err
 	}
 	n.mu.Lock()
-	_, watched := n.watches[id]
+	_, watched := n.watchBook.Active(id)
 	n.mu.Unlock()
 	if watched {
 		return n.pushItems(id, fresh, span)
@@ -356,14 +353,12 @@ func (n *Node) watchPump() {
 	var ws []*watch
 	for range t.C {
 		n.mu.Lock()
-		if len(n.watches) == 0 {
-			n.pumping = false
+		watches, running := n.watchBook.PumpSnapshot()
+		if !running {
 			n.mu.Unlock()
 			return
 		}
-		for _, w := range n.watches {
-			ws = append(ws, w)
-		}
+		ws = watches
 		n.mu.Unlock()
 		for _, w := range ws {
 			n.pumpWatch(w, live)
@@ -381,11 +376,11 @@ func (n *Node) pumpWatch(w *watch, live int) {
 	if !w.armed.Load() || w.ctx.Err() != nil { // not caught up yet, or ended (watchEnded drops it)
 		return
 	}
-	if w.agy != nil {
+	if w.poll != nil {
 		if w.reading.CompareAndSwap(false, true) {
 			go func() {
 				defer w.reading.Store(false)
-				n.pollAgyPane(w)
+				w.poll()
 			}()
 		}
 		return
@@ -437,9 +432,7 @@ func (n *Node) pumpWatch(w *watch, live int) {
 // stop that stream. A status line that was out ends with null (claudestatus.go).
 func (n *Node) watchEnded(w *watch) {
 	n.mu.Lock()
-	if n.watches[w.id] == w {
-		delete(n.watches, w.id)
-	}
+	n.watchBook.DeleteActiveIf(w.id, w)
 	n.mu.Unlock()
 	n.endLive(w)
 }

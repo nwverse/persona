@@ -31,8 +31,11 @@ const (
 type (
 	App             = wire.App
 	AppID           = wire.AppID
+	OpenID          = wire.OpenID
+	UnionID         = wire.UnionID
 	Grant           = wire.Grant
 	Credentials     = wire.Credentials
+	BotInfo         = wire.BotInfo
 	Endpoint        = wire.Endpoint
 	Token           = wire.Token
 	DeviceChallenge = wire.DeviceChallenge

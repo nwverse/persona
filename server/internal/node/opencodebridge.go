@@ -1,18 +1,22 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
+
 	"sync"
 	"sync/atomic"
 	"time"
 
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
 
@@ -129,23 +133,45 @@ var opencodeBridgeCommand = func(ctx context.Context, rh *RuntimeHost, opencodeB
 	}
 	args := light.OpencodeBridgeArgs(dir, rh.dialPath(), opencodeBin, instance, ownProgram())
 	cmd := exec.Command(js.Path, args...)
-	cmd.Env = withOpGuardEnv(js.env(append(os.Environ(), "PERSONA_RUNTIME_SOCKET="+rh.dialPath())), rh.dataDir)
+	cmd.Env = secgate.WithOpGuardEnv(js.env(append(os.Environ(), "PERSONA_RUNTIME_SOCKET="+rh.dialPath())), rh.dataDir)
 	cmd.Dir = dir
 	return cmd, nil
 }
 
 // isOpencodeRuntimeHello reports whether hello is an opencode companion (`opencode`) or an active `opencode serve`
 // plugin (`opencode-<pid>` or agent `opencode`).
-func isOpencodeRuntimeHello(hello runtimeHello) bool {
-	return hello.Runtime == opencodeRuntimeID ||
-		strings.HasPrefix(hello.Runtime, opencodeRuntimeID+"-") ||
-		hello.Agent == opencodeAgent
+
+// admit: an external opencode companion or plugin takes over from the built-in companion.
+func (b *opencodeBridge) admit(ctx context.Context, rh *RuntimeHost, h *runtimeowner.Conn, hello runtimewire.Hello) (a companionAdmission, err error) {
+	if h.IsDaemon() || !runtimeowner.IsOpencodeRuntimeHello(hello) {
+		return a, nil
+	}
+	named := hello.Runtime == opencodeRuntimeID
+	if instance := rh.builtinOpencodeInstance(); instance != "" && !(named && hello.Instance == instance) {
+		if named {
+			a.replaces = replacesInstance(instance)
+		}
+		err = a.takeOver(ctx, "opencode", &b.takeover, func() (*runtimeowner.Conn, bool) { return rh.opencodePeers(instance) }, cmp.Or(b.yieldGrace, opencodeYieldGrace), (*runtimeowner.Conn).WaitAgyIdle)
+	}
+	if named {
+		a.registered = func() []string {
+			rh.noteOpencodeHello(hello.Instance)
+			return nil
+		}
+	}
+	return a, err
 }
 
-func (h *runtimeConn) isOpencodeRuntime() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.daemon == "" && isOpencodeRuntimeHello(h.hello)
+func (b *opencodeBridge) joined(rh *RuntimeHost, h *runtimeowner.Conn, _ runtimewire.Hello) {
+	b.left(rh, h)
+}
+
+func (b *opencodeBridge) left(rh *RuntimeHost, h *runtimeowner.Conn) bool {
+	if !h.IsOpencodeRuntime() {
+		return false
+	}
+	rh.wakeOpencodeBridge()
+	return true
 }
 
 func (rh *RuntimeHost) opencodeConnected() bool {
@@ -169,15 +195,7 @@ func (rh *RuntimeHost) opencodeSupervisorLocked(b *opencodeBridge) *light.Compan
 			if builtin == nil {
 				return true, nil
 			}
-			return true, func() {
-				builtin.mu.Lock()
-				drop := builtin.drop
-				builtin.mu.Unlock()
-				builtin.peer.Close(errors.New("opencode runtime yielded to external runtime"))
-				if drop != nil {
-					drop()
-				}
-			}
+			return true, func() { builtin.End(errors.New("opencode runtime yielded to external runtime")) }
 		}),
 		light.WithCompanionHelloHooks(
 			func(instance string) {
@@ -220,31 +238,16 @@ func (rh *RuntimeHost) runOpencodeBridge(ctx context.Context, opencodeBin string
 	return sup.RunOnce(ctx, opencodeBin, wake)
 }
 
-func (rh *RuntimeHost) opencodePeers(instance string) (builtin *runtimeConn, external bool) {
-	if rh.reg == nil {
-		return nil, false
-	}
-	rh.reg.mu.Lock()
-	defer rh.reg.mu.Unlock()
-	for _, conn := range rh.reg.conns {
-		select {
-		case <-conn.peer.Done():
-			continue
-		default:
+func (rh *RuntimeHost) opencodePeers(instance string) (builtin *runtimeowner.Conn, external bool) {
+	builtin, external, _ = runtimeowner.SplitPeers(rh.reg.Peers(), func(p runtimeowner.Peer) int {
+		hello := p.Hello()
+		switch {
+		case p.Daemon() || !runtimeowner.IsOpencodeRuntimeHello(hello):
+			return runtimeowner.UnrelatedPeer
+		case hello.Runtime == opencodeRuntimeID && instance != "" && hello.Instance == instance:
+			return runtimeowner.BuiltinPeer
 		}
-		conn.mu.Lock()
-		ready, hello, isDaemon := conn.ready, conn.hello, conn.daemon != ""
-		conn.mu.Unlock()
-		if !ready || isDaemon || !isOpencodeRuntimeHello(hello) {
-			continue
-		}
-		if hello.Runtime == opencodeRuntimeID && instance != "" && hello.Instance == instance {
-			if builtin == nil || conn.serial > builtin.serial {
-				builtin = conn
-			}
-		} else {
-			external = true
-		}
-	}
+		return runtimeowner.ExternalPeer
+	})
 	return builtin, external
 }

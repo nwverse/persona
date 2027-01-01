@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/botcodec"
 	"github.com/nwverse/persona/server/extensions/lark/formats"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -83,7 +84,7 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 		return
 	}
 	v := s.h.RunProgress(r)
-	scope := s.cotScope(r)
+	scope := cotScope(s.runExts(r, readChatKey, "chat"))
 	switch {
 	case v.Waiting == "checking":
 		// This notice must also reach a chat using an agent message for progress.
@@ -98,13 +99,16 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 	case f.cotProgressNow(ctx, r):
 		return
 	}
-	c := progressCard(s.botLang(ctx), r.Label, took, steps, live, v)
-	if v.Waiting == "checking" {
-		c.AppendToLinks(s.openButton(ctx, r.MachineID, r.SessionID))
-	}
 	prog := s.live(r.ID)
 	if prog == nil {
 		prog = &runLive{} // a run not followed any more: nothing to remember
+	}
+	if prog.progressNonCard {
+		return
+	}
+	c := progressCard(s.botLang(ctx), r.Label, took, steps, live, v)
+	if v.Waiting == "checking" {
+		c.AppendToLinks(s.openButton(ctx, r.MachineID, r.SessionID))
 	}
 	sum := sha256.Sum256([]byte(c.JSON()))
 	if card := s.runExt(r, "card"); card != "" {
@@ -117,23 +121,42 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 		if sum == prog.sentCard {
 			return // nothing new
 		}
-		if f.kitProgress(ctx, r, prog, c) { // a card entity: written into, its words streamed (stream.go)
-			prog.sentCard = sum
-			return
-		}
 		if now.Before(prog.quietUntil) {
 			return // Feishu asked us to slow down: a later tick sends the latest
+		}
+		if f.kitProgress(ctx, r, prog, c) { // a card entity: written into, its words streamed (stream.go)
+			if !now.Before(prog.quietUntil) {
+				prog.sentCard = sum
+				prog.notCardReplacements = 0
+			}
+			return
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		err := s.botUpdateCard(ctx, card, c)
 		switch {
 		case err == nil:
-			prog.sentCard, prog.backoff = sum, 0
+			prog.sentCard, prog.backoff, prog.notCardReplacements = sum, 0, 0
 		case botcard.RateLimited(err):
 			prog.backoff = min(max(2*prog.backoff, cardBackoffFirst), cardBackoffMost)
 			prog.quietUntil = now.Add(prog.backoff)
 			s.logf("bots: progress update: %v; quiet for %s", err, prog.backoff)
-		case botcard.MessageGone(err):
-			// Withdrawn or deleted: the next tick posts a new card, and the answer does not go into this one.
+		case botcard.NotCard(err):
+			// Non-card fallback (e.g. a downgraded rich-text/plain-text message): clear r.Ext["card"] so
+			// answer() replies cleanly, allow at most one replacement attempt in case of a one-off downgrade,
+			// then suppress further progress cards for the remainder of the turn.
+			s.forgetProgressCard(r, prog)
+			if prog.notCardReplacements < 1 {
+				prog.notCardReplacements++
+				s.logf("bots: progress card is not a card: %v; allowing one replacement", err)
+			} else {
+				prog.progressNonCard = true
+				s.logf("bots: progress card repeatedly not a card: %v; suppressing progress cards for this turn", err)
+			}
+		case botcard.MessageGone(err) || botcodec.CardUpdateUneditableCode(kitErrCode(err)):
+			// Withdrawn, deleted, or past its edit window: the next tick posts a new card,
+			// and the answer does not go into this one.
 			s.forgetProgressCard(r, prog)
 			s.logf("bots: progress card gone: %v", err)
 		default:
@@ -258,14 +281,18 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	native := false
 	var worker *cotWorker
 	var repair *cotFallback
-	scope := s.cotScope(r)
+	scope := cotScope(s.runExts(r, readChatKey, "chat"))
 	read := readRun(r.Ext)
 	images := botcard.FeishuDiagramImageUploaderForOwnerDM(s.h.Call, r.Ext, read)
+	var answerImgs botcard.AnswerImageResolver
+	if !read {
+		answerImgs = s.answerImageResolver(r)
+	}
 	card := r.Ext["card"]
 	fin := &cotFinal{end: end}
 	worked := f.cotWorked(ctx, r, scope)
 	if worked && end == channel.EndDone && !quiet && !read && card == "" && f.cotUnified(ctx, scope) {
-		if plain := answerCards(ctx, l, s.linkNamer(ctx), answer, false, nil, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images); len(plain) == 1 && plain[0].fallback != "" {
+		if plain := answerCardsWithImages(ctx, l, s.linkNamer(ctx), answer, false, nil, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images, answerImgs); len(plain) == 1 && plain[0].fallback != "" && !plain[0].card.HasImages() {
 			fin.answer = plain[0].fallback // answerCards already appends the foot tail; do not add foot twice in unified mode
 		}
 	}
@@ -317,10 +344,10 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	if newCard {
 		answerSteps = nil // they go into the folded progress card
 	}
-	cards := answerCards(ctx, l, s.linkNamer(ctx), answer, quiet, answerSteps, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images)
+	cards := answerCardsWithImages(ctx, l, s.linkNamer(ctx), answer, quiet, answerSteps, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images, answerImgs)
 	var fallbackCards []botAnswerCard
 	if worker != nil && native && !read {
-		fallbackCards = answerCards(ctx, l, s.linkNamer(ctx), answer, quiet, all, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images)
+		fallbackCards = answerCardsWithImages(ctx, l, s.linkNamer(ctx), answer, quiet, all, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images, answerImgs)
 	}
 	if quiet {
 		c := botcard.NewCard("", "", foot)
@@ -342,6 +369,12 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 		}
 		f.finishReactions(ctx, r, final, end, waiting)
 		return nil
+	}
+	// A wake without an open message id has exactly one send. Refer to the request on that card.
+	if question := r.Ext[readWakeQuoteKey]; question != "" && len(cards) != 0 {
+		cards = cards[:1]
+		cards[0].card.Note(botcard.EscapeMarkdown(question))
+		cards[0].fallback = question + "\n\n" + cards[0].fallback
 	}
 	to := runTo(r.Ext)
 	if strictTopic {
@@ -471,8 +504,9 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 		}
 		delivery.AllRefused = delivery.AllRefused && s.h.AnswerDefinitelyRejected(err)
 		if err != nil {
-			if i == 0 && s.h.Unreachable(err) {
-				return err // nothing went out: the whole answer is tried again later
+			if (i == 0 && s.h.Unreachable(err)) || (read && isReplyBudgetUnavailable(err)) {
+				missing = nil
+				return err // nothing went out (or /read budget unavailable): retry later under the same keys
 			}
 			s.logf("bots: answer: %v", err)
 			missing = append(missing, i+1)
@@ -537,7 +571,7 @@ func (f feishuSink) finishReactions(ctx context.Context, r *channel.Run, final b
 		return
 	}
 	for _, m := range append(r.Folded, channel.Folded{ReplyTo: r.ReplyTo, Ext: r.Ext}) {
-		if m.ReplyTo == "" {
+		if m.ReplyTo == "" || assistantwire.FeishuMentionWakeSynthetic(m.ReplyTo) {
 			continue
 		}
 		if rx := m.Ext["reaction"]; rx != "" {

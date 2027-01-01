@@ -2,14 +2,13 @@ package node
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
@@ -86,6 +85,14 @@ func newWorkAgentTestTab(t *testing.T) (n *Node, f *fakeHerdr, home string, crea
 	return n, f, home, created
 }
 
+// shortAbandonWait shortens how long an abandoned start looks for an agent that is not coming.
+func shortAbandonWait(t *testing.T) {
+	t.Helper()
+	old := abandonStartWait
+	abandonStartWait = 20 * time.Millisecond
+	t.Cleanup(func() { abandonStartWait = old })
+}
+
 // Abandoning after the start's context was cancelled still quits the work agent under its pane-derived session id,
 // without closing the terminal it leaves for the user.
 func TestAbandonStartAfterCancelQuitsAgentAndKeepsTheTab(t *testing.T) {
@@ -97,14 +104,13 @@ func TestAbandonStartAfterCancelQuitsAgentAndKeepsTheTab(t *testing.T) {
 			f.reply("session.snapshot", snapshot(nil, nil, []any{running}, nil))
 			quitsOn(f, "w1:p2", id, nil, shellPane("w1:p2", "w1:t2", "w1", home, id))
 			withStop(t, 1, time.Millisecond)
+			shortAbandonWait(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			if err := n.abandonStart(ctx, created, kind, ctx.Err()); err != context.Canceled {
 				t.Fatalf("abandonStart: %v", err)
 			}
-			assertTrace(t, f.trace("pane.send_keys"), []string{
-				sendKeys("w1:p2", "ctrl+c"), sendKeys("w1:p2", "ctrl+c"),
-			})
+			assertTrace(t, f.trace("pane.send_keys"), []string{sendKeys("w1:p2", "ctrl+c"), sendKeys("w1:p2", "ctrl+c")})
 			closesNothing(t, f)
 		})
 	}
@@ -117,11 +123,14 @@ func TestAbandonStartWaitsForLateAgent(t *testing.T) {
 			id := otherSession(host.Agent{Agent: kind, PaneID: "w1:p2"})
 			running := agentOf(kind, "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, kind)
 			refreshes := 0
+			wait := abandonStartWait
+			t.Cleanup(func() { abandonStartWait = wait })
 			f.handle("session.snapshot", func(map[string]any) any {
 				refreshes++
 				if refreshes == 1 {
 					return snapshot(nil, nil, nil, nil)
 				}
+				abandonStartWait = 20 * time.Millisecond // it came: the look after its quit need not wait as long
 				return snapshot(nil, nil, []any{running}, nil)
 			})
 			quitsOn(f, "w1:p2", id, nil, shellPane("w1:p2", "w1:t2", "w1", home, id))
@@ -134,9 +143,7 @@ func TestAbandonStartWaitsForLateAgent(t *testing.T) {
 			if refreshes < 2 {
 				t.Fatalf("only %d refresh before the agent appeared", refreshes)
 			}
-			assertTrace(t, f.trace("pane.send_keys"), []string{
-				sendKeys("w1:p2", "ctrl+c"), sendKeys("w1:p2", "ctrl+c"),
-			})
+			assertTrace(t, f.trace("pane.send_keys"), []string{sendKeys("w1:p2", "ctrl+c"), sendKeys("w1:p2", "ctrl+c")})
 			closesNothing(t, f)
 		})
 	}
@@ -147,7 +154,7 @@ func TestReportedWorkAgentRejectsDuplicateRawRows(t *testing.T) {
 	first := host.Agent{Agent: cursorAgent, PaneID: "w1:p2", AgentStatus: proto.StatusIdle}
 	second := host.Agent{Agent: cursorAgent, PaneID: "w1:p2", AgentStatus: proto.StatusIdle}
 	n.mu.Lock()
-	n.hostAgents = map[string][]host.Agent{host.Herdr: {first, second}}
+	seedHostAnswer(n, host.Herdr, 1, []host.Agent{first, second}, nil)
 	n.mu.Unlock()
 	if id, ambiguous := n.reportedWorkAgent("w1:p2", cursorAgent); !ambiguous || id != "" {
 		t.Fatalf("duplicate raw rows were treated as one agent: id %q ambiguous %v", id, ambiguous)
@@ -271,17 +278,13 @@ func TestAbandonStartStopsKeysWhenRefreshFails(t *testing.T) {
 	if err := n.abandonStart(ctx, created, cursorAgent, ctx.Err()); err != context.Canceled {
 		t.Fatalf("abandonStart: %v", err)
 	}
-	assertTrace(t, f.trace("pane.send_keys"), []string{
-		sendKeys("w1:p2", "ctrl+c"), sendKeys("w1:p2", "ctrl+c"),
-	})
+	assertTrace(t, f.trace("pane.send_keys"), []string{sendKeys("w1:p2", "ctrl+c"), sendKeys("w1:p2", "ctrl+c")})
 	closesNothing(t, f)
 }
 
 func TestAbandonStartWithoutReportedAgentSendsNoKeys(t *testing.T) {
 	n, f, _, created := newWorkAgentTestTab(t)
-	old := abandonStartWait
-	abandonStartWait = 20 * time.Millisecond
-	t.Cleanup(func() { abandonStartWait = old })
+	shortAbandonWait(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := n.abandonStart(ctx, created, cursorAgent, ctx.Err()); err != context.Canceled {
@@ -330,9 +333,7 @@ func TestWorkAgentLaunchRunErrorKeepsTabAndQuitsAgent(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "run launcher") {
 		t.Fatalf("start: %v", err)
 	}
-	assertTrace(t, f.trace("pane.send_keys"), []string{
-		sendKeys("w1:p2", "ctrl+c"), sendKeys("w1:p2", "ctrl+c"),
-	})
+	assertTrace(t, f.trace("pane.send_keys"), []string{sendKeys("w1:p2", "ctrl+c"), sendKeys("w1:p2", "ctrl+c")})
 	closesNothing(t, f)
 	if got := f.trace("agent.prompt"); len(got) != 0 {
 		t.Errorf("delivered the first prompt: %v", got)
@@ -427,6 +428,31 @@ func TestWorkAgentStartPromptsThroughHerdr(t *testing.T) {
 	}
 }
 
+// Cursor takes its effort in the concrete model id, so a start that names one neither types nor records it separately.
+func TestCursorStartRecordsNoSeparateEffort(t *testing.T) {
+	n, f, home := herdrNode(t)
+	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
+	f.after(func(c herdrCall) {
+		if c.Method == "pane.send_input" && strings.Contains(c.String(), "HERDR_AGENT=cursor") {
+			f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("cursor", "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, "cursor")}, nil))
+		}
+	})
+	s, err := n.startWorkAgent(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), home, "cursor", cursorAgent, "", "high", "", "", "w1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := recordtest.Get(n.state, s.SessionID)
+	if !ok || st.ModelEffort != "" {
+		t.Fatalf("recorded %v, effort %q, want none", ok, st.ModelEffort)
+	}
+	for _, c := range f.trace("pane.send_input") {
+		if strings.Contains(c, "effort") {
+			t.Errorf("the start typed an effort: %s", c)
+		}
+	}
+}
+
 // A pi whose extension never lists the session is quit and keeps its tab; the first message is not typed into the pane.
 func TestPiStartWithoutExtensionQuitsAgentAndKeepsTheTab(t *testing.T) {
 	t.Run("hi in the temporary path", func(t *testing.T) {
@@ -452,9 +478,7 @@ func TestPiStartWithoutExtensionQuitsAgentAndKeepsTheTab(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "pi_no_extension") && !strings.Contains(err.Error(), "没有 Persona 扩展") {
 			t.Fatalf("start: %v", err)
 		}
-		assertTrace(t, f.trace("pane.send_keys"), []string{
-			sendKeys("w1:p2", "ctrl+c"), sendKeys("w1:p2", "ctrl+c"),
-		})
+		assertTrace(t, f.trace("pane.send_keys"), []string{sendKeys("w1:p2", "ctrl+c"), sendKeys("w1:p2", "ctrl+c")})
 		closesNothing(t, f)
 		for _, c := range f.trace("pane.send_input", "agent.prompt") {
 			if strings.Contains(c, message) {
@@ -504,6 +528,7 @@ func TestStartModeAgentTypesMatchTheNode(t *testing.T) {
 			n, f, home := herdrNode(t)
 			f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 			f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
+			shortAbandonWait(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			startLine := "HERDR_AGENT="
@@ -532,74 +557,3 @@ func TestStartModeAgentTypesMatchTheNode(t *testing.T) {
 
 // Classic herdr returning agent_blocked on a work-agent send (agy or cursor) becomes a structured dialog_open refusal
 // with delivered=none instead of an uncoded internal/502 error.
-func TestWorkAgentSendRefusedByHerdrBlocked(t *testing.T) {
-	for _, kind := range []string{agyAgent, cursorAgent} {
-		for _, tc := range []struct {
-			name       string
-			screen     string
-			wantDialog string
-		}{
-			{name: "bare blocked", screen: "ready\n"},
-			{name: "dialog on screen", screen: "Allow command?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n", wantDialog: "Allow command?"},
-		} {
-			t.Run(kind+"/"+tc.name, func(t *testing.T) {
-				n, f, home := herdrNode(t)
-				const pane = "w1:p1"
-				agent := agentOf(kind, "", proto.StatusBlocked, pane, "w1:t1", "w1", home, kind)
-				seedAgents(t, n, f, agent)
-				f.reply("agent.get", map[string]any{"agent": agent})
-				f.reply("agent.prompt", herdrFail{Code: "agent_blocked", Message: "interactive input required"})
-				f.setScreen(pane, tc.screen)
-				id := otherSession(host.Agent{Agent: kind, PaneID: pane})
-				_, err := request(t, n, "session.send", map[string]any{"session_id": id, "text": "hello"})
-				code, data := refusalOf(t, err)
-				if code != "dialog_open" || data["delivered"] != "none" {
-					t.Fatalf("code=%q data=%v, want dialog_open delivered=none", code, data)
-				}
-				if tc.wantDialog != "" && kind == agyAgent {
-					if data["dialog"] != tc.wantDialog || data["notice"] != false {
-						t.Fatalf("dialog data = %v, want dialog=%q notice=false", data, tc.wantDialog)
-					}
-				} else if _, has := data["dialog"]; has {
-					t.Fatalf("unexpected dialog headline: %v", data)
-				}
-			})
-		}
-	}
-
-	// Windows pre-paste blocked detection also marks ErrNotDelivered and ErrDialogOpen alongside ErrAgentBlocked.
-	n, f, home := herdrNode(t)
-	f.reply("agent.get", map[string]any{"agent": agentOf(agyAgent, "", proto.StatusBlocked, "w1:p2", "w1:t2", "w1", home, agyAgent)})
-	err := n.defaultHost().(*herdrHost).PromptPlatform(context.Background(), host.ParsePane("w1:p2"), "hello", true)
-	if !errors.Is(err, host.ErrAgentBlocked) || !errors.Is(err, host.ErrNotDelivered) || !errors.Is(err, host.ErrDialogOpen) {
-		t.Fatalf("windows blocked error missing markers: %v", err)
-	}
-	if code, data := refusalOf(t, deliveryRefusal(err)); code != "dialog_open" || data["delivered"] != "none" {
-		t.Fatalf("deliveryRefusal(windows blocked) = %q %v", code, data)
-	}
-
-	// A confirmed blocked refusal never issues a post-send screen read that could overrun the caller's RPC deadline.
-	t.Run("cursor/blocked refusal never issues post-send screen read", func(t *testing.T) {
-		n, f, home := herdrNode(t)
-		const pane = "w1:p1"
-		agent := agentOf(cursorAgent, "", proto.StatusBlocked, pane, "w1:t1", "w1", home, cursorAgent)
-		seedAgents(t, n, f, agent)
-		f.reply("agent.get", map[string]any{"agent": agent})
-		f.reply("agent.prompt", herdrFail{Code: "agent_blocked", Message: "interactive input required"})
-		reads := 0
-		f.handle("pane.read", func(map[string]any) any {
-			reads++
-			return map[string]any{"text": "Allow command?\n❯ 1. Yes\n  2. No\n\nEsc to cancel\n"}
-		})
-		id := otherSession(host.Agent{Agent: cursorAgent, PaneID: pane})
-		raw, _ := json.Marshal(map[string]any{"session_id": id, "text": "hello"})
-		_, err := n.handle(context.Background(), "session.send", raw)
-		code, data := refusalOf(t, err)
-		if code != "dialog_open" || data["delivered"] != "none" {
-			t.Fatalf("code=%q data=%v, want dialog_open delivered=none", code, data)
-		}
-		if reads != 0 {
-			t.Fatalf("pane.read called %d times on blocked refusal, want 0", reads)
-		}
-	})
-}

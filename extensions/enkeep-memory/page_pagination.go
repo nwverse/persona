@@ -8,6 +8,7 @@ package main
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -26,6 +27,7 @@ const (
 type pagerWindow struct {
 	Offset int // zero-based offset of the first item on this page
 	Limit  int // items on this page (at most size)
+	Size   int // requested page size
 	Total  int
 	From   int // one-based first item number
 	To     int // one-based last item number
@@ -41,7 +43,7 @@ func newPager(offset, total, size int) pagerWindow {
 		size = reviewPageSize
 	}
 	if total <= 0 {
-		return pagerWindow{Offset: 0, Limit: 0, Total: 0, Pages: 0, Page: 1}
+		return pagerWindow{Offset: 0, Limit: 0, Size: size, Total: 0, Pages: 0, Page: 1}
 	}
 	pages := (total + size - 1) / size
 	if offset < 0 {
@@ -57,6 +59,7 @@ func newPager(offset, total, size int) pagerWindow {
 	return pagerWindow{
 		Offset: offset,
 		Limit:  limit,
+		Size:   size,
 		Total:  total,
 		From:   offset + 1,
 		To:     offset + limit,
@@ -72,6 +75,19 @@ func parseOffset(sub string) int {
 		return 0
 	}
 	return n
+}
+
+func pagerTarget(sub string, values map[string]string, forward bool, size int) string {
+	if to := values["to"]; to != "" {
+		return to
+	}
+	off := parseOffset(sub)
+	if forward {
+		off += size
+	} else {
+		off = max(0, off-size)
+	}
+	return fmt.Sprint(off)
 }
 
 // nextOffset returns the offset for the direction action, clamped by newPager.
@@ -96,10 +112,14 @@ func pagerSection(t tr, scope string, w pagerWindow) wire.Section {
 		secondary(t.f("第 %d–%d 条，共 %d 条", "%d–%d of %d", w.From, w.To, w.Total)),
 	}
 	if w.Offset > 0 {
-		items = append(items, button(t.s("上一页", "Previous page"), scope+":prev", ""))
+		b := button(t.s("上一页", "Previous page"), scope+":prev", "")
+		b.Action.Values = map[string]string{"to": fmt.Sprint(max(0, w.Offset-w.Size))}
+		items = append(items, b)
 	}
 	if w.To < w.Total {
-		items = append(items, button(t.s("下一页", "Next page"), scope+":next", ""))
+		b := button(t.s("下一页", "Next page"), scope+":next", "")
+		b.Action.Values = map[string]string{"to": fmt.Sprint(w.Offset + w.Size)}
+		items = append(items, b)
 	}
 	return wire.Section{Items: items}
 }
@@ -107,6 +127,25 @@ func pagerSection(t tr, scope string, w pagerWindow) wire.Section {
 // pagerAction returns true when act is one of the in-place pager actions.
 func isPagerAction(act, scope string) bool {
 	return act == scope+":prev" || act == scope+":next"
+}
+
+var browsingPageSizes = map[string]int{
+	"facet": 40, "deleted": 40, "people": 40, "people-focus": 40, "people-entries": 40,
+	"card": 40, "evidence": 20, "related-counters": 40, "related-members": 40,
+}
+
+func browsingPageSize(scope string) int { return browsingPageSizes[scope] }
+
+func isAnyPagerAction(act string) bool {
+	i := strings.LastIndex(act, ":")
+	return i > 0 && (act[i+1:] == "prev" || act[i+1:] == "next")
+}
+
+func pagerScope(act string) string {
+	if !isAnyPagerAction(act) {
+		return ""
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(act, ":prev"), ":next")
 }
 
 // pagerDirection reports whether a pager action moves forward.

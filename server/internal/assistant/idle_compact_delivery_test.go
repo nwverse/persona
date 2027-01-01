@@ -8,6 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -22,7 +26,7 @@ func TestIdleCompactPolicyReachesMainDeliveryPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := assistantwire.IdleCompaction{Enabled: true, IdleMinutes: 30, ContextTokens: 300000}
-	wantWindow := defaultMainCompactWindow
+	wantWindow := maincompact.DefaultWindow
 	check := func(params map[string]any) {
 		t.Helper()
 		raw, _ := json.Marshal(params["idle_compaction"])
@@ -45,7 +49,7 @@ func TestIdleCompactPolicyReachesMainDeliveryPaths(t *testing.T) {
 	}
 	check(params)
 	// Supervision and conversation relays dispatch through Service.call.
-	if err := s.deliverRelay(ctx, "server", main.SessionID, relayMsg{Tool: superviseTool, Text: "check tasks", At: time.Now()}); err != nil {
+	if err := s.deliverRelay(ctx, "server", main.SessionID, relay.Message{Tool: relay.SuperviseTool, Text: "check tasks", At: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	check(f.lastSend(t))
@@ -53,9 +57,11 @@ func TestIdleCompactPolicyReachesMainDeliveryPaths(t *testing.T) {
 	off, minutes, tokens, release := false, 45, 450000, 40
 	wantWindow = 250000
 	setSettings(t, s, func(v *Settings) {
-		v.IdleAutoCompact, v.IdleAutoCompactMinutes, v.IdleAutoCompactTokens = &off, &minutes, &tokens
-		v.IdleReleaseMinutes = &release
-		v.MainCompactWindow = &wantWindow
+		v.IdleCompact.Turn(idlecompact.OnKey, off)
+		v.IdleCompact.SetInt(idlecompact.MinutesKey, minutes)
+		v.IdleCompact.SetInt(idlecompact.TokensKey, tokens)
+		v.IdleCompact.SetInt(idlecompact.ReleaseKey, release)
+		v.MainCompact.SetWindow(wantWindow)
 	})
 	// Saved, the tokens are also the release-time threshold (#12008), with the switch off too.
 	want = assistantwire.IdleCompaction{Enabled: false, IdleMinutes: minutes, ContextTokens: tokens, ReleaseMinutes: release, ReleaseTokens: tokens}
@@ -64,7 +70,7 @@ func TestIdleCompactPolicyReachesMainDeliveryPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(params)
-	if err := s.deliverRelay(ctx, "server", main.SessionID, relayMsg{Tool: "conversation_send", Text: "note", At: time.Now()}); err != nil {
+	if err := s.deliverRelay(ctx, "server", main.SessionID, relay.Message{Tool: "conversation_send", Text: "note", At: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	check(f.lastSend(t))
@@ -85,11 +91,11 @@ func TestIdleCompactRefusalKeepsOriginalRelayQueued(t *testing.T) {
 	relayRetryGap = 0 // Exercise repeated compaction refusals without the normal retry gap.
 	t.Cleanup(func() { relayRetryGap = gap })
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	msg := relayMsg{From: "conv2", Tool: "conversation_send", Text: "original relay", At: time.Now().UTC()}
+	msg := relay.Message{From: "conv2", Tool: "conversation_send", Text: "original relay", At: time.Now().UTC()}
 	s.queueRelay(idle.SessionID, msg)
 	tries := relayTries(f, idle.SessionID)
 	pending := &rpc.Error{Code: "compacting", Message: "The conversation is still compacting."}
-	if relayInDoubt(pending) {
+	if supervisequeue.RelayInDoubt(pending) {
 		t.Fatal("an explicit compaction refusal was mistaken for an ambiguous delivery")
 	}
 	f.mu.Lock()
@@ -100,7 +106,7 @@ func TestIdleCompactRefusalKeepsOriginalRelayQueued(t *testing.T) {
 		waitFor(t, "compacting relay refusal", func() bool {
 			return len(triesOf(f, tries)) == attempt && !drainingNow(s, idle.SessionID)
 		})
-		if s.queuedFor(idle.SessionID) != 1 || f.sentTo(idle.SessionID) != 0 {
+		if s.relays.QueueCount(idle.SessionID) != 1 || f.sentTo(idle.SessionID) != 0 {
 			t.Fatal("a compacting refusal dropped or delivered the original relay")
 		}
 	}
@@ -109,10 +115,10 @@ func TestIdleCompactRefusalKeepsOriginalRelayQueued(t *testing.T) {
 	f.mu.Unlock()
 	s.drainRelays("server", []proto.Session{idle})
 	waitFor(t, "original relay after compaction", func() bool {
-		return s.queuedFor(idle.SessionID) == 0 && f.sentTo(idle.SessionID) == 1 && !drainingNow(s, idle.SessionID)
+		return s.relays.QueueCount(idle.SessionID) == 0 && f.sentTo(idle.SessionID) == 1 && !drainingNow(s, idle.SessionID)
 	})
 	got := triesOf(f, tries)
-	if len(got) != 3 || got[0] != relayMsgID(idle.SessionID, msg) || got[1] != got[0] || got[2] != got[0] {
+	if len(got) != 3 || got[0] != relay.MessageID(idle.SessionID, msg) || got[1] != got[0] || got[2] != got[0] {
 		t.Fatalf("the original relay lost its retry identity: %q", got)
 	}
 }

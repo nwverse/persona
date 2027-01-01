@@ -63,6 +63,66 @@ class ExtensionConversationPageTest {
         assertEquals(listOf(first, focused, other, changed), host.closed)
     }
 
+    @Test fun uncertainTurnsResumeOnlyOnTheSamePageObjectAndCannotEraseNewerEdits() {
+        val auth = ExtensionAuth(state = ExtensionAuth.SignedIn, account = "one")
+        page.authChanged(auth)
+        val first = open() as ExtensionConversationPage.ScopedVisit
+        first.draft = "sent"
+        first.pendingTurn = "first"
+        val target = ExtensionConversationPage.TurnTarget(SessionKey("m", "s"), 9, receiptSpace = "one", bindingSpace = "one")
+        first.turnTarget = target
+        first.dismiss()
+        val next = open() as ExtensionConversationPage.ScopedVisit
+        assertEquals("first", next.pendingTurn)
+        assertEquals(target, next.turnTarget)
+        next.draft = "edited"
+        next.confirmTurn()
+        assertEquals("edited", next.draft)
+        assertNull(next.pendingTurn)
+        next.pendingTurn = "second"
+        page.authChanged(auth.copy(account = "two"))
+        val fresh = open() as ExtensionConversationPage.ScopedVisit
+        assertNull(fresh.pendingTurn)
+        assertNull(fresh.turnTarget)
+        assertEquals("", fresh.draft)
+        fresh.draft = "new account"
+        next.confirmTurn()
+        next.revoke()
+        assertEquals("new account", fresh.draft)
+        fresh.pendingTurn = "third"
+        fresh.turnTarget = target
+        fresh.revoke()
+        assertFalse(fresh.isCurrent())
+        assertNull(page.request())
+        page.authChanged(auth)
+        val restored = open() as ExtensionConversationPage.ScopedVisit
+        assertNull(restored.pendingTurn)
+        assertNull(restored.turnTarget)
+        assertEquals("", restored.draft)
+    }
+
+    @Test fun aRejectedBindingClearsTheDraftAndTheNextVisitHasNoProofToReuse() {
+        val first = open() as ExtensionConversationPage.ScopedVisit
+        first.draft = "private"
+        first.pendingTurn = "pending"
+        first.turnTarget = ExtensionConversationPage.TurnTarget(
+            SessionKey("m", "s"), 9, receiptSpace = "one", bindingSpace = "one",
+        )
+        first.clearRejectedBinding()
+        assertEquals("", first.draft)
+        assertNull(first.pendingTurn)
+        assertNull(first.turnTarget)
+
+        first.dismiss()
+        val reopened = open() as ExtensionConversationPage.ScopedVisit
+        assertTrue(reopened.isCurrent())
+        assertEquals("", reopened.draft)
+        assertNull(reopened.turnTarget)
+        reopened.draft = "unsent edit"
+        first.clearRejectedBinding()
+        assertEquals("unsent edit", reopened.draft)
+    }
+
     @Test fun onlyTheNewestActionCanOpenAndTicketsCannotCrossPagesOrOwners() {
         val stale = page.request()
         val fresh = page.request()

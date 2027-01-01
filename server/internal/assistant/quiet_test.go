@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -31,7 +34,7 @@ func TestQuietFixtureWaitsForAnsweredCardHook(t *testing.T) {
 			ended.Store(true)
 		}
 		ix := parkOwnerPrompt()
-		putPending(s, &pending{ix: ix, done: make(chan proto.Resolution, 1), told: true})
+		pendCard(s, cardbooktest.Card{Ix: ix, Told: true})
 		if err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "Allow read-only"}}); err != nil {
 			t.Fatal(err)
 		}
@@ -125,7 +128,7 @@ func TestQuietTaskTellsTheMainConversation(t *testing.T) {
 	if !strings.Contains(feedKinds(s, "conv1"), "receipt") {
 		t.Error("no receipt")
 	}
-	if now := todoNow(s, todo.ID); now.DoneAt != nil || now.Supervision.State != reviewPending {
+	if now := todoNow(s, todo.ID); now.DoneAt != nil || now.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("todo = %+v, %+v", now, now.Supervision)
 	}
 	time.Sleep(3 * quietNoticeDelay)
@@ -168,6 +171,7 @@ func TestQuietNoticesMerge(t *testing.T) {
 	s3, f3 := newQuietService(t)
 	startedTask(t, s3, f3)
 	agentTurn(s3, f3, proto.StatusBlocked, "", 1)
+	pendCard(s3, cardbooktest.Card{Ix: ix})
 	s3.InteractionRaised(context.Background(), InteractionRaised{Interaction: ix})
 	waitFor(t, "the question's notice", func() bool { return len(f3.notices()) == 1 })
 	if n := f3.notices()[0]; !strings.Contains(n, "Agent 在等回答") || !strings.Contains(n, "用户没收到推送") ||
@@ -186,19 +190,19 @@ func TestQuietNoticeWaitsForTheTurn(t *testing.T) {
 	f.setSessions("server", busy)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "第一次做完", 0)
-	waitFor(t, "the notice to queue", func() bool { return s.queuedFor("conv1") == 1 })
+	waitFor(t, "the notice to queue", func() bool { return s.relays.QueueCount("conv1") == 1 })
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "第二次做完", 0)
 	waitFor(t, "the next message, due, to take the queued one's place", func() bool {
-		return slices.ContainsFunc(queuedRelays(s, "conv1"), func(m relayMsg) bool { return strings.Contains(m.Text, "第二次做完") })
+		return slices.ContainsFunc(queuedRelays(s, "conv1"), func(m relay.Message) bool { return strings.Contains(m.Text, "第二次做完") })
 	}) // the checks below, one queued and nothing sent, are taken at the replacement
-	if n := s.queuedFor("conv1"); n != 1 {
+	if n := s.relays.QueueCount("conv1"); n != 1 {
 		t.Fatalf("%d queued", n)
 	}
-	if waiting, ok := s.relayWaitingFor("conv1"); !ok || !waiting {
+	if waiting, ok := s.relays.WaitingFor("conv1"); !ok || !waiting {
 		t.Fatalf("relayWaitingFor = (%v, %v), want (true, true)", waiting, ok)
 	}
-	if q, ok := s.queuedRelays(); !ok || len(q["conv1"]) != 0 {
+	if q, ok := s.relays.WaitingSenders(context.Background()); !ok || len(q["conv1"]) != 0 {
 		t.Fatalf("supervision message leaked into queuedRelays: ok=%v shown=%q", ok, q["conv1"])
 	}
 	if len(f.notices()) != 0 {
@@ -227,7 +231,7 @@ func TestNotQuietTasksAreNotTold(t *testing.T) {
 		told       bool
 	}{
 		{"side conversation", func(v *Settings) { v.Main = "conv-main" }, "conv1", true},
-		{"setting off", func(v *Settings) { v.MainTasksQuiet = new(false) }, "conv1", true},
+		{"setting off", func(v *Settings) { v.TaskQuiet.Turn(false) }, "conv1", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f := newQuietService(t)
@@ -302,7 +306,7 @@ func TestAgentStartFromTheMainConversation(t *testing.T) {
 	}{{"conv2", false}, {"conv1", true}} {
 		s, _ := newQuietService(t)
 		if c.off {
-			setSettings(t, s, func(v *Settings) { v.MainTasksQuiet = new(false) })
+			setSettings(t, s, func(v *Settings) { v.TaskQuiet.Turn(false) })
 		}
 		if _, err := s.runTool(context.Background(), "server", c.conv, "agent_start", args); err != nil {
 			t.Fatal(err)
@@ -380,7 +384,7 @@ func TestReportingConversationIsToldItsTasks(t *testing.T) {
 	}
 
 	s2, _ := newQuietService(t)
-	setSettings(t, s2, func(v *Settings) { v.MainTasksQuiet = new(false) }) // the main conversation's setting: not this one's
+	setSettings(t, s2, func(v *Settings) { v.TaskQuiet.Turn(false) }) // the main conversation's setting: not this one's
 	s2.markReporter(ctx, "server", "lark1")
 	args := json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"提个 MR 修掉它"}`)
 	if _, err := s2.runTool(ctx, "server", "lark1", "agent_start", args); err != nil {
@@ -446,7 +450,7 @@ func TestQuietNeedsNoticeDroppedWhenAnswered(t *testing.T) {
 			agentTurn(s, f, proto.StatusBlocked, "", 1)
 			s.InteractionRaised(ctx, InteractionRaised{Interaction: ix})
 			if tc.queued {
-				waitFor(t, "the notice to queue", func() bool { return s.queuedFor("lark1") == 1 })
+				waitFor(t, "the notice to queue", func() bool { return s.relays.QueueCount("lark1") == 1 })
 			}
 			pending, status := 0, proto.StatusWorking
 			if tc.stillWaits {
@@ -462,7 +466,7 @@ func TestQuietNeedsNoticeDroppedWhenAnswered(t *testing.T) {
 					t.Fatal("the waiting notice stayed in its delay window after the answer")
 				}
 			}
-			if q := s.queuedFor("lark1"); q != tc.wantSent {
+			if q := s.relays.QueueCount("lark1"); q != tc.wantSent {
 				t.Fatalf("%d queued, want %d", q, tc.wantSent)
 			}
 			idleLark := busy1
@@ -508,9 +512,9 @@ func TestQueuedNeedsNoticeRecheckedAtDrain(t *testing.T) {
 			}
 			agentTurn(s, f, proto.StatusBlocked, "", 1)
 			s.InteractionRaised(ctx, InteractionRaised{Interaction: ix})
-			waitFor(t, "the notice to queue", func() bool { return s.queuedFor("lark1") == 1 })
+			waitFor(t, "the notice to queue", func() bool { return s.relays.QueueCount("lark1") == 1 })
 			s.InteractionResolved(ctx, InteractionResolved{Interaction: ix, Resolution: resolution, Status: "resolved"})
-			if q := s.queuedFor("lark1"); q != 1 {
+			if q := s.relays.QueueCount("lark1"); q != 1 {
 				t.Fatalf("a still-blocked node was read as answered: %d queued", q)
 			}
 			idleLark := busy1
@@ -522,7 +526,7 @@ func TestQueuedNeedsNoticeRecheckedAtDrain(t *testing.T) {
 				f.mu.Unlock()
 				s.drainRelays("server", []proto.Session{idleLark})
 				time.Sleep(50 * time.Millisecond) // longer than the bounded retries, far below their cap
-				if q, sent := s.queuedFor("lark1"), f.sentTo("lark1"); q != 1 || sent != 0 {
+				if q, sent := s.relays.QueueCount("lark1"), f.sentTo("lark1"); q != 1 || sent != 0 {
 					t.Fatalf("an unreachable node was read as answered: %d queued, %d sent", q, sent)
 				}
 				f.mu.Lock()
@@ -539,7 +543,7 @@ func TestQueuedNeedsNoticeRecheckedAtDrain(t *testing.T) {
 				agentTurn(s, f, proto.StatusWorking, "", 0) // the node caught up with the answer
 				s.drainRelays("server", []proto.Session{idleLark})
 			}
-			waitFor(t, "the stale notice to leave the queue", func() bool { return s.queuedFor("lark1") == 0 })
+			waitFor(t, "the stale notice to leave the queue", func() bool { return s.relays.QueueCount("lark1") == 0 })
 			time.Sleep(2 * quietNoticeDelay)
 			if got := f.sentTo("lark1"); got != 0 {
 				t.Fatalf("%d stale notice(s) sent", got)
@@ -566,25 +570,24 @@ func TestQueuedDoneNoticeSurvivesAnsweredCard(t *testing.T) {
 		Questions: []proto.Question{{Question: "用哪个分支？"}}}
 	agentTurn(s, f, proto.StatusBlocked, "", 1)
 	s.InteractionRaised(ctx, InteractionRaised{Interaction: ix})
-	waitFor(t, "the needs notice to queue", func() bool { return s.queuedFor("lark1") == 1 })
+	waitFor(t, "the needs notice to queue", func() bool { return s.relays.QueueCount("lark1") == 1 })
 	agentTurn(s, f, proto.StatusDone, "做完了", 0)
 	waitFor(t, "the done notice to take its place", func() bool {
-		s.relays.mu.Lock()
-		defer s.relays.mu.Unlock()
-		q := s.relays.st.Queue["lark1"]
+		rs := relayNow(t, s)
+		q := rs.Queue["lark1"]
 		return len(q) == 1 && q[0].State == "done"
 	})
 	s.InteractionResolved(ctx, InteractionResolved{Interaction: ix,
 		Resolution: proto.Resolution{Answers: map[string]string{"用哪个分支？": "main"}}, Status: "resolved"})
-	if q := s.queuedFor("lark1"); q != 1 {
+	if q := s.relays.QueueCount("lark1"); q != 1 {
 		t.Fatalf("the done notice was dropped as a stale question: %d queued", q)
 	}
 	idleLark := busy1
 	idleLark.Status = proto.StatusIdle
 	f.setSessions("server", idle1, idleLark)
 	s.drainRelays("server", []proto.Session{idleLark})
-	waitFor(t, "the done notice to go out", func() bool { return f.sentTo("lark1") == 1 && s.queuedFor("lark1") == 0 })
-	if q := s.queuedFor("lark1"); q != 0 {
+	waitFor(t, "the done notice to go out", func() bool { return f.sentTo("lark1") == 1 && s.relays.QueueCount("lark1") == 0 })
+	if q := s.relays.QueueCount("lark1"); q != 0 {
 		t.Fatalf("%d notice(s) still queued", q)
 	}
 }
@@ -734,7 +737,7 @@ func TestReportingConversationTaskReviewStaysWithMain(t *testing.T) {
 // dropped: it goes out once the queue reads again.
 func TestQuietNoticeKeptWhenRelayUnreadable(t *testing.T) {
 	st := &memStore{}
-	st.FailKey(relayKey, errors.New("database hiccup"))
+	st.FailKey(relayStateKey, errors.New("database hiccup"))
 	s, f := newQuietServiceOn(t, st)
 	busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 	f.setSessions("server", busy)
@@ -755,8 +758,8 @@ func TestQuietNoticeKeptWhenRelayUnreadable(t *testing.T) {
 		t.Fatalf("sent into a busy conversation: %q", n)
 	}
 
-	st.FailKey(relayKey, nil)
-	waitFor(t, "the notice queued once the queue reads", func() bool { return s.queuedFor("conv1") == 1 })
+	st.FailKey(relayStateKey, nil)
+	waitFor(t, "the notice queued once the queue reads", func() bool { return s.relays.QueueCount("conv1") == 1 })
 	idle := busy
 	idle.Status = proto.StatusIdle
 	f.setSessions("server", idle)
@@ -770,8 +773,8 @@ func TestQuietNoticeKeptWhenRelayUnreadable(t *testing.T) {
 	b.mu.Lock()
 	left := b.pending[todo.ID]
 	b.mu.Unlock()
-	if left != nil || s.queuedFor("conv1") != 0 {
-		t.Fatalf("after it went out: pending %+v, %d queued", left, s.queuedFor("conv1"))
+	if left != nil || s.relays.QueueCount("conv1") != 0 {
+		t.Fatalf("after it went out: pending %+v, %d queued", left, s.relays.QueueCount("conv1"))
 	}
 }
 
@@ -779,7 +782,7 @@ func TestQuietNoticeKeptWhenRelayUnreadable(t *testing.T) {
 // says the earlier state.
 func TestQuietNoticeUnqueuedFoldsIntoANewerOne(t *testing.T) {
 	st := &memStore{}
-	st.FailKey(relayKey, errors.New("database hiccup"))
+	st.FailKey(relayStateKey, errors.New("database hiccup"))
 	s, _ := newQuietServiceOn(t, st)
 	todo := Todo{ID: "t1", Title: "甲", Origin: "conv1", Quiet: true}
 	newer := &quietNotice{todo: todo, state: "done"}
@@ -788,7 +791,7 @@ func TestQuietNoticeUnqueuedFoldsIntoANewerOne(t *testing.T) {
 	b.pending = map[string]*quietNotice{todo.ID: newer}
 	b.mu.Unlock()
 	lost := &quietNotice{todo: todo, state: "needs", ask: "用哪个分支？"}
-	if s.queueNotice(todo.ID, lost, "conv1", relayMsg{From: todo.ID, Tool: noticeTool}) {
+	if s.queueNotice(todo.ID, lost, "conv1", relay.Message{From: todo.ID, Tool: relay.NoticeTool}) {
 		t.Fatal("queued with the relay queue unreadable")
 	}
 	b.mu.Lock()

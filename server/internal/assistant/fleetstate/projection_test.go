@@ -180,6 +180,7 @@ func TestBackgroundState(t *testing.T) {
 // a running subagent or workflow, or a turn that goes on, is work.
 func TestBackgroundWaiting(t *testing.T) {
 	shell := []proto.BackgroundTask{{ID: "b1", Kind: "shell"}}
+	timer := []proto.BackgroundTask{{ID: "timer", Kind: proto.BackgroundTaskKindMonitor, Description: "Timer: 30m"}}
 	for _, c := range []struct {
 		name  string
 		state string // the agent's own state, before the background
@@ -187,6 +188,8 @@ func TestBackgroundWaiting(t *testing.T) {
 		want  bool
 	}{
 		{"its background commands only wait", proto.StateIdle, proto.Session{Background: shell, BackgroundWaiting: true}, true},
+		{"the node confirms a scheduled wait", proto.StateUnread, proto.Session{Background: timer, BackgroundWaiting: true}, true},
+		{"an unclassified monitor is working", proto.StateUnread, proto.Session{Background: timer}, false},
 		{"they work", proto.StateIdle, proto.Session{Background: shell}, false},
 		{"its turn goes on", proto.StateWorking, proto.Session{Background: shell, BackgroundWaiting: true}, false},
 		{"a subagent runs too", proto.StateUnread, proto.Session{Background: shell, BackgroundWaiting: true,
@@ -293,5 +296,22 @@ func TestInterruptedWirePreservesLegacyRestart(t *testing.T) {
 	}
 	if !proto.BlocksPlannedSwitch(s) {
 		t.Fatal("a legacy unknown must not authorize maintenance")
+	}
+
+	// #47641: RestartGone preserves the legacy interrupted/unknown projection for older clients
+	// while allowing planned switches once no secondary work remains.
+	settled := proto.Session{SessionID: "s", Status: proto.StatusInterrupted}
+	settled.SetRestartGone(true)
+	settled.State = fleetstate.AgentState(settled, time.Time{})
+	if settled.State != proto.StateUnknown {
+		t.Fatalf("restart_gone changed projected state to %q, want %q", settled.State, proto.StateUnknown)
+	}
+	if proto.BlocksPlannedSwitch(settled) {
+		t.Fatal("restart_gone projected row should not block planned switch")
+	}
+	settled.Starting = true
+	settled.State = fleetstate.AgentState(settled, time.Time{})
+	if settled.State != proto.StateWorking || !proto.BlocksPlannedSwitch(settled) {
+		t.Fatalf("starting restart_gone row: state=%q blocked=%v", settled.State, proto.BlocksPlannedSwitch(settled))
 	}
 }

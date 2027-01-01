@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -49,9 +51,7 @@ func putStatusPending(s *Service, id, kind, text string, at int64) {
 	if kind == proto.IxQuestion {
 		ix.Questions = []proto.Question{{Question: text}}
 	}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[id] = &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: ix})
 }
 
 func TestStatusCardStates(t *testing.T) {
@@ -94,11 +94,9 @@ func TestStatusCardPending(t *testing.T) {
 		putStatusPending(s, "ix1", proto.IxQuestion, "要现在发版吗？", 1000)
 		putStatusPending(s, "ix3", proto.IxElicitation, "要授权外部工具", 2000)
 		putStatusPending(s, "ix4", proto.IxQuestion, "", 0)
-		s.fleet.mu.Lock()
-		s.ixMapLocked()["ix1"].ix.SessionTitle = "修 5439 的会话" // the row must not repeat it
-		s.ixMapLocked()["ix2"] = &pending{ix: proto.Interaction{ID: "ix2", MachineID: "server", SessionID: "agent0002",
-			Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "另一个问题"}}}}
-		s.fleet.mu.Unlock()
+		cardbooktest.Change(t, &s.fleet.cards, "ix1", func(ix *proto.Interaction) { ix.SessionTitle = "修 5439 的会话" }) // the row must not repeat it
+		pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix2", MachineID: "server", SessionID: "agent0002",
+			Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "另一个问题"}}}})
 		return s
 	}
 	got, fb := statusCard(t, setup(t, "https://hub.example.com"), statusAgent)
@@ -157,7 +155,7 @@ func TestStatusCardRunCount(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	ctx := context.Background()
 	st := &memStore{}
-	if err := st.PutSetting(ctx, channelsStateKey, channelsState{Runs: []*channel.Run{{ID: "fb_1", Channel: channel.Feishu, MachineID: "server", SessionID: "main0"}}}); err != nil {
+	if err := st.PutSetting(ctx, channelbook.StateKey, map[string]any{"runs": []*channel.Run{{ID: "fb_1", Channel: channel.Feishu, MachineID: "server", SessionID: "main0"}}}); err != nil {
 		t.Fatal(err)
 	}
 	f, _ := feishuHub("ou_a", time.Unix(100, 0))

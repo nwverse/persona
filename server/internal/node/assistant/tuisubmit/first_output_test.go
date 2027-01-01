@@ -615,3 +615,110 @@ func TestTUIWaitDrainsChannelAndSettles(t *testing.T) {
 		})
 	})
 }
+
+func TestTUICompactSerialDelivery(t *testing.T) {
+	for _, mode := range []string{"late_boundary", "disconnect_retry", "command_failure", "timeout", "restart", "ordinary_mismatch", "paste_failure"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tr := tuisubmit.NewTranslator()
+				j := outputJournal(t)
+				// The submitter's callback runs on the Loop goroutine while the test reads the counters after synctest
+				// waits; guard them so the reads do not race with the writes.
+				var countersMu sync.Mutex
+				var typed []string
+				var failed int
+				snapshot := func() ([]string, int) {
+					countersMu.Lock()
+					defer countersMu.Unlock()
+					return append([]string(nil), typed...), failed
+				}
+				s := outputSubmitter(j, tr, func(_ context.Context, text string) error {
+					prompt := strings.SplitN(text, "\n", 2)[0]
+					countersMu.Lock()
+					typed = append(typed, prompt)
+					countersMu.Unlock()
+					if mode == "paste_failure" && prompt == "/compact" {
+						return tuisubmit.ReasonError(tuisubmit.ReasonPaste)
+					}
+					if mode == "ordinary_mismatch" || prompt == "/compact" && mode != "late_boundary" {
+						return tuisubmit.ReasonError(tuisubmit.ReasonMismatch)
+					}
+					return nil
+				}).Telling(io.Discard, func([]devicewire.ModelInputReport) {}, func(_ error, count int) {
+					countersMu.Lock()
+					failed += count
+					countersMu.Unlock()
+				})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				lines := make(chan []byte, 3)
+				if mode != "ordinary_mismatch" {
+					lines <- []byte(`{"type":"user","message":{"content":"/compact"}}`)
+				}
+				lines <- tuisubmittest.Line("one")
+				if mode != "ordinary_mismatch" {
+					<-time.After(time.Millisecond) // the recovery journal orders by send time
+					lines <- tuisubmittest.Line("two")
+				}
+				close(lines)
+				done := make(chan struct{})
+				go func() { defer close(done); s.Loop(ctx, nil, lines) }()
+				synctest.Wait()
+				if mode == "ordinary_mismatch" {
+					typed, failed := snapshot()
+					if failed != 1 || strings.Join(typed, ",") != "one" {
+						t.Fatalf("ordinary mismatch: %v failures=%d", typed, failed)
+					}
+					return
+				}
+				if mode == "paste_failure" {
+					<-done
+					typed, failed := snapshot()
+					if failed != 1 || strings.Join(typed, ",") != "/compact,one,two" {
+						t.Fatalf("paste failure: %v failures=%d", typed, failed)
+					}
+					return
+				}
+				tr.Row([]byte(`{"type":"queue-operation","operation":"enqueue"}`))
+				if mode == "disconnect_retry" {
+					tr.Row([]byte(`{"type":"assistant","isApiErrorMessage":true,"message":{"content":"connection lost"}}`))
+					if events := tr.Row([]byte(`{"type":"system","subtype":"turn_duration"}`)); len(events) != 0 {
+						t.Fatalf("retry ended the command: %v", events)
+					}
+				}
+				<-time.After(13 * time.Minute)
+				synctest.Wait()
+				seen, fails := snapshot()
+				if fails != 0 || strings.Join(seen, ",") != "/compact" {
+					t.Fatalf("premature settlement: %v failures=%d", seen, fails)
+				}
+				switch mode {
+				case "restart":
+					cancel()
+					<-done
+					replay, _, err := j.Recover(t.Context())
+					if err != nil || len(replay) != 2 || !strings.Contains(string(replay[0]), `"one"`) || !strings.Contains(string(replay[1]), `"two"`) {
+						t.Fatalf("restart lost input or replayed command: %q %v", replay, err)
+					}
+					return
+				case "timeout":
+					<-time.After(2*time.Minute + time.Second)
+					synctest.Wait()
+					if _, fails := snapshot(); fails != 1 {
+						t.Fatalf("timeout failures=%d", fails)
+					}
+				case "command_failure":
+					tr.Row([]byte(`{"type":"user","message":{"content":"<command-name>/compact</command-name>"}}`))
+					tr.Idle()
+				default:
+					tr.Row([]byte(`{"type":"system","subtype":"compact_boundary"}`))
+				}
+				<-done
+				seen, fails = snapshot()
+				if strings.Join(seen, ",") != "/compact,one,two" || mode != "timeout" && fails != 0 {
+					t.Fatalf("after compact: %v failures=%d", seen, fails)
+				}
+			})
+		})
+	}
+}

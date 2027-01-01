@@ -29,13 +29,19 @@ type Rule struct {
 	Connector string         `json:"connector"`
 	Action    string         `json:"action"`
 	Match     map[string]any `json:"match,omitempty"`
-	Decision  string         `json:"decision"`
+	// CallerRoles, when nonempty, also requires one of the caller's verified main/leader role grants.
+	CallerRoles []string `json:"caller_roles,omitempty"`
+	Decision    string   `json:"decision"`
 
 	// fromUser marks a rule the user made from the ledger (SetUserRules), so a write it let through is told apart from one a
 	// hand-written rule did (LetThrough.UserRule). Not in the JSON: no file can say it.
 	fromUser bool
 	ruleID   string
-	use      *userRuleUse
+	// matchedRole is the configured caller role that made this rule match, for the structured audit. ruleIndex names a
+	// hand-written rule's position in the combined gate list.
+	matchedRole string
+	ruleIndex   int
+	use         *userRuleUse
 	// scope and conversation are an auto-allow rule's (autoallow.go): such a rule matches only an owner caller, and a
 	// conversation one only in its conversation (matchAutoAllow).
 	scope        string
@@ -62,7 +68,15 @@ func ValidateRules(rules []Rule) error {
 				return fmt.Errorf("connector_gate[%d]: bad pattern %q", i, p)
 			}
 		}
+		for _, role := range r.CallerRoles {
+			if !ValidCallerRole(role) {
+				return fmt.Errorf("connector_gate[%d]: caller role %q is main, leader or leader:<conversation id or project>", i, role)
+			}
+		}
 		if r.Connector == Lark {
+			if len(r.CallerRoles) != 0 {
+				return fmt.Errorf("connector_gate[%d]: the lark command gate does not support caller_roles", i)
+			}
 			if _, ok := larkRule(r); !ok {
 				return fmt.Errorf("connector_gate[%d]: a lark action is \"<METHOD> <path>\" or \"*\", not %q", i, r.Action)
 			}
@@ -75,20 +89,7 @@ func ValidateRules(rules []Rule) error {
 // connector "lark" first, then hub.json's older lark_gate ones, which keep working as they are; the node puts its
 // built-in rules after them.
 func LarkRules(rules []Rule, larkGate []proto.LarkRule) []proto.LarkRule {
-	var out []proto.LarkRule
-	now := userRuleNow()
-	for _, r := range rules {
-		if r.Connector != Lark || r.scope != "" {
-			continue
-		}
-		if r.Decision == Allow && !r.use.available(now) {
-			continue
-		}
-		if lr, ok := larkRule(r); ok {
-			out = append(out, lr)
-		}
-	}
-	return append(out, larkGate...)
+	return append(GateRules(rules, Lark), larkGate...)
 }
 
 // GateRules are connector_gate's rules of connector id written as HTTP calls ("<METHOD> <path>" or "*"), for a
@@ -100,7 +101,9 @@ func GateRules(rules []Rule, id string) []proto.LarkRule {
 		if r.Connector != id || r.scope != "" {
 			continue
 		}
-		if r.Decision == Allow && !r.use.available(now) {
+		// A command gate has no role claims. Omit conditional allows but
+		// preserve deny and confirm in order without the role condition.
+		if r.Decision == Allow && (len(r.CallerRoles) > 0 || !r.use.available(now)) {
 			continue
 		}
 		if lr, ok := larkRule(r); ok {
@@ -136,6 +139,16 @@ func Decide(rules []Rule, m Manifest, id, name string, args json.RawMessage) str
 	return d
 }
 
+// DecideContext is Decide with the call's verified internal caller context. Rules with caller_roles match only here;
+// the context-free Decide deliberately evaluates them as non-matching, which fails closed for an Allow.
+func DecideContext(ctx context.Context, rules []Rule, m Manifest, id, name string, args json.RawMessage) string {
+	cc, _ := CallContextOf(ctx)
+	d, _, _ := decide(rules, m, id, name, args, false, gateCall{
+		conversation: cc.ConversationID, owner: OwnerCallerOf(ctx), roles: cc.CallerRoles,
+	})
+	return d
+}
+
 // decide is Decide and the rule that said so: nil when no rule did (Confirm because none matched, or because
 // ConfirmAlways turned an Allow into one; Deny because args give a field more than once). When consume is true, a
 // matching Allow rule with a turn limit atomically consumes one turn; if it is already exhausted or expired, decide
@@ -147,7 +160,8 @@ func decide(rules []Rule, m Manifest, id, name string, args json.RawMessage, con
 	var fields map[string]any
 	_ = json.Unmarshal(args, &fields)
 	now := userRuleNow()
-	for _, r := range rules {
+	for i, r := range rules {
+		r.ruleIndex = i
 		if r.scope != "" {
 			if !matchAutoAllow(r, call, id, name, args, fields) {
 				continue
@@ -155,10 +169,24 @@ func decide(rules []Rule, m Manifest, id, name string, args json.RawMessage, con
 		} else if !matchRule(r, id, name, fields) {
 			continue
 		}
+		if len(r.CallerRoles) > 0 {
+			// A role rule never matches an anonymous, non-owner or unresolved caller. Unknown roles and missing identity
+			// simply do not match, so the gate reaches later rules or its default: phone confirmation.
+			if !call.owner || call.conversation == "" {
+				continue
+			}
+			matched, ok := matchCallerRoles(r.CallerRoles, call.roles)
+			if !ok {
+				continue
+			}
+			r.matchedRole = matched
+		}
 		if r.Decision == Allow && !r.use.available(now) {
 			continue
 		}
-		explicitActionAllow := r.scope == "" && r.Action != "" && !strings.ContainsAny(r.Action, "*?")
+		explicitActionAllow := r.scope == "" &&
+			r.Connector != "" && r.Connector == id && !strings.ContainsAny(r.Connector, "*?[\\]") &&
+			r.Action != "" && r.Action == name && !strings.ContainsAny(r.Action, "*?[\\]")
 		if r.Decision == Allow && m.AlwaysConfirms(name) && !explicitActionAllow {
 			return Confirm, nil, 0
 		}
@@ -385,6 +413,29 @@ func outboundPrivacy(ctx context.Context) func(context.Context) bool {
 	return fn
 }
 
+type outboundPreviewKey struct{}
+
+// WithOutboundPreviewCheck lets the host inspect a connector's canonical outbound message preview
+// before an otherwise authorized write executes immediately (Allow rule, live batch, or guarded
+// auto-confirm). Returning true requires a fresh owner confirmation card.
+func WithOutboundPreviewCheck(ctx context.Context, needsOwner func(context.Context, *proto.ApprovalMessagePreview) bool) context.Context {
+	return context.WithValue(ctx, outboundPreviewKey{}, needsOwner)
+}
+
+func outboundPreviewCheck(ctx context.Context) func(context.Context, *proto.ApprovalMessagePreview) bool {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(outboundPreviewKey{}).(func(context.Context, *proto.ApprovalMessagePreview) bool)
+	return fn
+}
+
+type describedAction struct {
+	ok      bool
+	act     Action
+	summary string
+}
+
 func confirmsEach(ctx context.Context) bool {
 	if ctx == nil {
 		return false
@@ -419,9 +470,12 @@ type gatePlan struct {
 	autoConfirm *AutoConfirmApproval
 	needsCard   bool
 	summary     string
+	// preview is the optional canonical outbound message preview described by the connector.
+	preview *proto.ApprovalMessagePreview
 	// format is how the card draws summary: connectorwire.FormatMarkdown, or "" for literal text.
-	format string
-	batch  *batchOwner
+	format    string
+	batch     *batchOwner
+	ownerOnly bool
 }
 
 // prepareGate evaluates the write gate up to (but not including) displaying the phone approval card.
@@ -429,17 +483,43 @@ type gatePlan struct {
 func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPolicy, pol gatePolicy, c Connector, a Actions, name string, args json.RawMessage, onUsed func(ctx context.Context, id string, used int)) gatePlan {
 	each := confirmsEach(ctx)
 	privacy := outboundPrivacy(ctx)
+	previewCheck := outboundPreviewCheck(ctx)
+	hasPrecheck := privacy != nil || previewCheck != nil
 	cc, _ := CallContextOf(ctx)
-	call := gateCall{conversation: cc.ConversationID, owner: OwnerCallerOf(ctx)}
-	d, rule, used := decide(rules, c.Manifest(), c.ID(), name, args, !each && privacy == nil, call)
+	call := gateCall{conversation: cc.ConversationID, owner: OwnerCallerOf(ctx), roles: cc.CallerRoles}
+	d, rule, used := decide(rules, c.Manifest(), c.ID(), name, args, !each && !hasPrecheck, call)
 	if d == Allow && each {
 		d = Confirm
 	}
-	if d == Allow && privacy != nil {
-		if privacy(ctx) {
-			d = Confirm
+	var (
+		desc    describedAction
+		clamped bool
+	)
+	describeOnce := func() (describedAction, *proto.ToolResult) {
+		if desc.ok {
+			return desc, nil
+		}
+		act, summary, err := a.Describe(ctx, name, args)
+		if err != nil {
+			res := proto.TextResult(err.Error(), true)
+			return describedAction{}, &res
+		}
+		desc = describedAction{ok: true, act: act, summary: card(summary)}
+		return desc, nil
+	}
+	if d == Allow && hasPrecheck {
+		needsOwner := privacy != nil && privacy(ctx)
+		if !needsOwner && previewCheck != nil {
+			got, errRes := describeOnce()
+			if errRes != nil {
+				return gatePlan{result: errRes}
+			}
+			needsOwner = (got.act.Preview != nil && len(got.act.Preview.Attachments) > 0) || previewCheck(ctx, got.act.Preview)
+		}
+		if needsOwner {
+			d, clamped = Confirm, true
 		} else {
-			privacy = nil
+			privacy, previewCheck = nil, nil
 			if rule != nil && rule.use != nil {
 				d, rule, used = decide(rules, c.Manifest(), c.ID(), name, args, true, call)
 			}
@@ -458,6 +538,9 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		res := proto.ErrorResult(proto.ToolErrorDeclined, text, 0)
 		return gatePlan{result: &res}
 	case Allow:
+		if rule != nil && rule.matchedRole != "" && !emitCallerRoleAudit(ctx, pol.callerRoleAudit, newCallerRoleAudit(c, rule, cc, name, args)) {
+			return prepareCardFor(ctx, rule, nil, c, a, name, args, privacy, previewCheck, "", clamped, desc)
+		}
 		if rule != nil && rule.scope != "" && pol.autoAllowed != nil {
 			pol.autoAllowed(ctx, rule.ruleID, c.ID(), name)
 		}
@@ -478,40 +561,52 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 			}
 		}
 		notice := ""
-		if hasPolicy && w.batchable() && pol.batches != nil && (privacy == nil || !privacy(ctx)) {
-			key := batchKey{conversation: w.conversation, connector: c.ID(), action: name, resource: w.resource}
-			for batch == nil {
-				t, wait, ok := pol.batches.take(key, batchNow())
-				switch {
-				case ok:
-					return gatePlan{through: t}
-				case wait != nil:
-					batchWaiting()
-					select {
-					case <-wait.done:
-						if wait.grant.refused { // the batch's card was not allowed: this write goes with it
-							res := proto.ErrorResult(proto.ToolErrorDeclined, "The user did not allow the batch "+name+" belongs to.", 0)
-							return gatePlan{result: &res}
-						}
-						if wait.grant.detached {
-							res := proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{
-								Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"}), 0)
-							return gatePlan{result: &res}
-						}
-					case <-ctx.Done():
-						res := proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{
-							Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"}), 0)
-						return gatePlan{result: &res}
-					}
-				default:
-					if g := pol.batches.open(key); g != nil {
-						batch = &batchOwner{key: key, grant: g}
-					}
+		if hasPolicy && w.batchable() && pol.batches != nil {
+			batchBlocked := clamped || (privacy != nil && privacy(ctx))
+			if !batchBlocked && previewCheck != nil {
+				got, errRes := describeOnce()
+				if errRes != nil {
+					return gatePlan{result: errRes}
+				}
+				batchBlocked = (got.act.Preview != nil && len(got.act.Preview.Attachments) > 0) || previewCheck(ctx, got.act.Preview)
+				if batchBlocked {
+					clamped = true
 				}
 			}
-			notice = batchNotice(ctx, name, w.resource)
+			if !batchBlocked {
+				key := batchKey{conversation: w.conversation, connector: c.ID(), action: name, resource: w.resource}
+				for batch == nil {
+					t, wait, ok := pol.batches.take(key, batchNow())
+					switch {
+					case ok:
+						return gatePlan{through: t}
+					case wait != nil:
+						batchWaiting()
+						select {
+						case <-wait.done:
+							if wait.grant.refused { // the batch's card was not allowed: this write goes with it
+								res := proto.ErrorResult(proto.ToolErrorDeclined, "The user did not allow the batch "+name+" belongs to.", 0)
+								return gatePlan{result: &res}
+							}
+							if wait.grant.detached {
+								res := proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{
+									Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"}), 0)
+								return gatePlan{result: &res}
+							}
+						case <-ctx.Done():
+							res := proto.TextResult(fmt.Sprintf("%s did not run: stopped waiting for an earlier confirmation (%v).", name, ctx.Err()), true)
+							return gatePlan{result: &res}
+						}
+					default:
+						if g := pol.batches.open(key); g != nil {
+							batch = &batchOwner{key: key, grant: g}
+						}
+					}
+				}
+				notice = batchNotice(ctx, name, w.resource)
+			}
 		}
-		plan := prepareCardFor(ctx, rule, autoConfirm, c, a, name, args, privacy, notice)
+		plan := prepareCardFor(ctx, rule, autoConfirm, c, a, name, args, privacy, previewCheck, notice, clamped, desc)
 		if plan.needsCard {
 			plan.batch = batch
 			return plan
@@ -533,11 +628,13 @@ type gatePolicy struct {
 	batches *batchGrants
 	// autoAllowed is told of a write an auto-allow rule let through (Registry.SetAutoAllowed); nil tells nobody.
 	autoAllowed func(ctx context.Context, ruleID, connector, action string)
+	// callerRoleAudit persists the safe attribution of a caller_roles allow; only a durable grant can bypass the card.
+	callerRoleAudit CallerRoleAuditSink
 }
 
 // prepareCardFor evaluates guarded auto-confirm and otherwise describes the action for an approval card.
 func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPolicy, c Connector, a Actions, name string, args json.RawMessage,
-	privacy func(context.Context) bool, notice string) gatePlan {
+	privacy func(context.Context) bool, previewCheck func(context.Context, *proto.ApprovalMessagePreview) bool, notice string, clamped bool, desc describedAction) gatePlan {
 	var (
 		act     Action
 		summary string
@@ -551,7 +648,7 @@ func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPo
 	//  5. an enabled hub-side AutoConfirmPolicy matching that extension, connector and exact action
 	//  6. a valid, unexpired, TTL-bounded AutoConfirmGrant returned from negotiated actions.describe
 	// If any condition is unmet, fall back to the ordinary phone confirmation card.
-	if rule == nil && !confirmsEach(ctx) && OwnerCallerOf(ctx) {
+	if !clamped && rule == nil && !confirmsEach(ctx) && OwnerCallerOf(ctx) {
 		if aa, ok := a.(ApprovalActions); ok {
 			if ic, ok := c.(IdentifiedConnector); ok {
 				if ident, ok := ic.ExtensionIdentity(); ok {
@@ -563,7 +660,10 @@ func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPo
 							return gatePlan{result: &res}
 						}
 						summary = card(summary)
-						if validateAutoConfirmGrant(grant, autoConfirmNow(), match.maxTTL) && (privacy == nil || !privacy(ctx)) {
+						if validateAutoConfirmGrant(grant, autoConfirmNow(), match.maxTTL) &&
+							(act.Preview == nil || len(act.Preview.Attachments) == 0) &&
+							(privacy == nil || !privacy(ctx)) &&
+							(previewCheck == nil || !previewCheck(ctx, act.Preview)) {
 							return gatePlan{
 								through: LetThrough{
 									Kind:    ThroughAutoConfirm,
@@ -592,12 +692,16 @@ func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPo
 			}
 		}
 	}
-	act, summary, err = a.Describe(ctx, name, args)
-	if err != nil {
-		res := proto.TextResult(err.Error(), true)
-		return gatePlan{result: &res}
+	if desc.ok {
+		act, summary = desc.act, desc.summary
+	} else {
+		act, summary, err = a.Describe(ctx, name, args)
+		if err != nil {
+			res := proto.TextResult(err.Error(), true)
+			return gatePlan{result: &res}
+		}
+		summary = card(summary)
 	}
-	summary = card(summary)
 confirmCard:
 	through := LetThrough{Kind: ThroughCard, Summary: summary}
 	if act.Visible != "" {
@@ -606,7 +710,15 @@ confirmCard:
 	if notice != "" {
 		summary += "\n\n" + notice
 	}
-	return gatePlan{through: through, needsCard: true, summary: summary, format: cardFormat(act.Format)}
+	wp, declared := c.Manifest().WritePolicyFor(name)
+	return gatePlan{
+		through:   through,
+		needsCard: true,
+		summary:   summary,
+		preview:   act.Preview,
+		format:    cardFormat(act.Format),
+		ownerOnly: declared && wp.Ledger != "",
+	}
 }
 
 // cardFormat is a connector's Action.Format as the card takes it: Markdown when it says so, literal text otherwise

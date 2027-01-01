@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -62,10 +63,10 @@ func TestAssistantDoesNotRecoverARefusalStopWithoutFallback(t *testing.T) {
 				t.Fatalf("a stop without fallback read as a fallback: %+v, code %q", m.modelFallback, m.turnErr.code)
 			}
 			kinds := n.claudeResultKinds(id)
-			if slices.Contains(kinds, assistantRecordKind) != tc.recorded || len(kinds) > 0 && kinds[0] == proto.TurnErrorUsageLimit {
+			if slices.Contains(kinds, assistantrecovery.RecordKind) != tc.recorded || len(kinds) > 0 && kinds[0] == proto.TurnErrorUsageLimit {
 				t.Fatalf("the refusal's record read as %v", kinds)
 			}
-			if assistantRecoverable(true, tc.text, kinds) {
+			if assistantrecovery.Recoverable(true, tc.text, kinds) {
 				t.Fatalf("a safeguards refusal must not be recovered (kinds %v)", kinds)
 			}
 		})
@@ -90,7 +91,7 @@ func TestAssistantLeavesAnUnservedFallbackToTheUser(t *testing.T) {
 	if m := readQuickMeta(path, st); m.turnErr.code != proto.TurnErrorModelFallbackUnavailable {
 		t.Fatalf("the unserved fallback's 404: code %q", m.turnErr.code)
 	}
-	if kinds := n.claudeResultKinds(id); assistantRecoverable(true, missing, kinds) {
+	if kinds := n.claudeResultKinds(id); assistantrecovery.Recoverable(true, missing, kinds) {
 		t.Fatalf("the unserved fallback's 404 is replayed (kinds %v)", kinds)
 	}
 }
@@ -129,7 +130,7 @@ while IFS= read -r line; do case "$line" in
       echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"`+shText+`"}'
     fi ;;
 esac; done`)
-			id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "original request", nil, "", "")
+			id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "original request"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -140,8 +141,8 @@ esac; done`)
 			if got := len(strings.Split(strings.TrimSpace(f.file("cli-argv")), "\n")); got != 1 {
 				t.Fatalf("refusal restarted CLI %d times, want 1", got)
 			}
-			if p := f.proc(id); p == nil || p.busy || !strings.Contains(p.turnError, tc.text) || f.n.recoveryReg().Lookup(id) != nil {
-				t.Fatalf("idle state after refusal: proc=%+v recovery=%v", p, f.n.recoveryReg().Lookup(id))
+			if p := f.proc(id); p == nil || nowOf(p).Busy || !strings.Contains(p.LastState().TurnErr.Text, tc.text) || f.n.recoveries().Of(id) != nil {
+				t.Fatalf("idle state after refusal: proc=%+v recovery=%v", p, f.n.recoveries().Of(id))
 			}
 			path := filepath.Join(f.dir, id+".jsonl")
 			kept := []string{
@@ -152,15 +153,15 @@ esac; done`)
 			if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			f.n.setPath(id, path)
-			if _, err := f.n.assistantSend(context.Background(), id, "", "claude", "try sonnet", nil, "", "", modelExecution{Model: "claude-sonnet-5", Fingerprint: "fp-sonnet"}); err != nil {
+			f.n.localTranscripts.Paths().SetNow(id, path)
+			if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, launcher: "claude", text: "try sonnet"}, modelExecution{Model: "claude-sonnet-5", Fingerprint: "fp-sonnet"}); err != nil {
 				t.Fatal(err)
 			}
 			f.idle(t, id)
 			if got, err := os.ReadFile(path); err != nil || string(got) != strings.Join(kept, "\n")+"\n" {
 				t.Fatalf("refused tail was not pruned before owner switch (err=%v):\n%s", err, got)
 			}
-			if p2 := f.proc(id); !strings.Contains(f.file("cli-argv"), "--model claude-sonnet-5") || p2 == nil || p2.model.Model != "claude-sonnet-5" || p2.turnError != "" {
+			if p2 := f.proc(id); !strings.Contains(f.file("cli-argv"), "--model claude-sonnet-5") || p2 == nil || nowOf(p2).Model.Model != "claude-sonnet-5" || p2.LastState().TurnErr.Text != "" {
 				t.Fatalf("owner switch failed: proc=%+v argv=%s", p2, f.file("cli-argv"))
 			}
 		})
@@ -182,7 +183,7 @@ while IFS= read -r line; do case "$line" in
     elif [ "$model" = fallback-model ]; then echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: Opus 5.5'\''s safeguards flagged this message"}'
     else echo '{"type":"result","subtype":"success","is_error":false,"result":"should not run third-model"}'; fi ;;
 esac; done`)
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "start", nil, "", "")
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "start"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +191,7 @@ esac; done`)
 	if got := strings.Count(f.file("user.jsonl"), `"type":"user"`); got != 3 || strings.Contains(f.file("cli-argv"), "--model third-model") {
 		t.Fatalf("mid-chain refusal: attempts=%d argv=\n%s", got, f.file("cli-argv"))
 	}
-	if p := f.proc(id); p == nil || p.busy || !strings.Contains(p.turnError, "safeguards flagged") || f.n.recoveryReg().Lookup(id) != nil {
-		t.Fatalf("mid-chain refusal state: proc=%+v recovery=%v", p, f.n.recoveryReg().Lookup(id))
+	if p := f.proc(id); p == nil || nowOf(p).Busy || !strings.Contains(p.LastState().TurnErr.Text, "safeguards flagged") || f.n.recoveries().Of(id) != nil {
+		t.Fatalf("mid-chain refusal state: proc=%+v recovery=%v", p, f.n.recoveries().Of(id))
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -57,7 +58,7 @@ func newRelayStopTestHub(t *testing.T) (*Hub, *atomic.Int32, func()) {
 		wsConnections: map[*client]struct{}{},
 		clients:       map[*client]struct{}{},
 	}
-	h.devices.kept = map[string]string{"m1": "mgr-1"}
+	h.restoreKeepers(map[string]string{"m1": "mgr-1"})
 	h.bus.current = map[string]*busConn{
 		"mgr-1": {peer: hubPeer},
 	}
@@ -172,7 +173,7 @@ func TestRelayLinkConnAfterStopLinksClosesGoingAway(t *testing.T) {
 // under rs.mu instead of admitting and handing the revoked link to the manager.
 func TestRelayLinkConnRevokedBetweenAuthAndRegistrationClosesRevoked(t *testing.T) {
 	h, acceptCalls, _ := newRelayStopTestHub(t)
-	h.revoked("tok-revoked")
+	h.devtok.devices.RevokeCredential("tok-revoked", h.revocationDeps())
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.relayLinkConn(w, r, devicewire.Accept{

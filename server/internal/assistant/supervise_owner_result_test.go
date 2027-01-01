@@ -7,6 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -23,7 +27,7 @@ func TestSupervisorReviewKeepsOwnerResultOpen(t *testing.T) {
 		blocked   bool
 	}{
 		{name: "requested investigation", readonly: true, requested: true, blocked: true},
-		{name: "unavailable result", readonly: true, requested: true, outcome: outcomeCannot, blocked: true},
+		{name: "unavailable result", readonly: true, requested: true, outcome: acceptance.OutcomeCannot, blocked: true},
 		{name: "external group task", inboxKind: KindMention, blocked: true},
 		{name: "internal read-only inspection", readonly: true},
 		{name: "requested writable task", requested: true},
@@ -49,9 +53,9 @@ func TestSupervisorReviewKeepsOwnerResultOpen(t *testing.T) {
 				if err := s.inboxReady(ctx); err != nil {
 					t.Fatal(err)
 				}
-				s.inbox.mu.Lock()
-				s.inbox.items[id] = &InboxItem{ID: id, Kind: tc.inboxKind}
-				s.inbox.mu.Unlock()
+				s.inbox.Hold()
+				s.inbox.look().Items()[id] = &record.InboxItem{ID: id, Kind: tc.inboxKind}
+				s.inbox.Release()
 				if _, err := s.editTodo(ctx, todo.ID, db.TodoEdit{InboxItem: &id}); err != nil {
 					t.Fatal(err)
 				}
@@ -60,7 +64,7 @@ func TestSupervisorReviewKeepsOwnerResultOpen(t *testing.T) {
 			if tc.readonly {
 				reportCleanFindings(t, s, todo)
 			}
-			entry, ok := s.digestEntry(ctx, superviseSignal{Todo: todo.ID, Kind: sigReview}, "")
+			entry, ok := s.digestEntry(ctx, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}, "")
 			digest := prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{entry}})
 			hasAudience := todo.Audience != ""
 			if !ok || strings.Contains(digest, "audience="+todo.Audience) != hasAudience {
@@ -70,7 +74,7 @@ func TestSupervisorReviewKeepsOwnerResultOpen(t *testing.T) {
 			if err != nil || strings.Contains(details, "audience: "+todo.Audience) != hasAudience {
 				t.Fatalf("todo_get has the wrong audience for %q: %s (%v)", todo.Audience, details, err)
 			}
-			fields := map[string]any{"todo_id": todo.ID, "verdict": reviewAccepted, "note": investigationAnswer, "outcome": tc.outcome}
+			fields := map[string]any{"todo_id": todo.ID, "verdict": todobook.ReviewAccepted, "note": investigationAnswer, "outcome": tc.outcome}
 			_, err = runJSON(t, s, self, "task_review", fields)
 			if !tc.blocked {
 				if err != nil || todoNow(s, todo.ID).DoneAt == nil {
@@ -86,14 +90,14 @@ func TestSupervisorReviewKeepsOwnerResultOpen(t *testing.T) {
 				t.Fatalf("refusal wrote a review or closed the task: %+v", current.Supervision)
 			}
 
-			if tc.outcome == outcomeCannot && strings.Contains(err.Error(), "user_check") {
+			if tc.outcome == acceptance.OutcomeCannot && strings.Contains(err.Error(), "user_check") {
 				t.Fatal("a failed delivery must not ask the owner to pass it")
 			}
-			if tc.inboxKind == KindMention || tc.outcome == outcomeCannot {
-				reviewTask(t, s, todo.ID, map[string]any{"verdict": reviewNeedsUser, "why_owner": "priority",
+			if tc.inboxKind == KindMention || tc.outcome == acceptance.OutcomeCannot {
+				reviewTask(t, s, todo.ID, map[string]any{"verdict": todobook.ReviewNeedsUser, "why_owner": "priority",
 					"reason": "Is a second comparison needed?", "recommend": "Keep the result"})
 				ask, ok := s.todoAsks(ctx)[todo.ID]
-				if !ok || ask.Outcome != outcomeDecide || todoNow(s, todo.ID).DoneAt != nil {
+				if !ok || ask.Outcome != acceptance.OutcomeDecide || todoNow(s, todo.ID).DoneAt != nil {
 					t.Fatalf("expected an open owner decision, got %+v", ask)
 				}
 				result, err := s.chooseOption(ctx, todo.ID, ask.AskedAt.Format(timeKeyLayout), ask.Recommend)
@@ -112,8 +116,8 @@ func TestSupervisorReviewKeepsOwnerResultOpen(t *testing.T) {
 				t.Fatal(err)
 			}
 			current = todoNow(s, todo.ID)
-			ask, ok := s.askCopy(todo.ID)
-			if current.DoneAt != nil || current.Supervision.State != reviewUserCheck || !ok || !ask.AcceptedAt.IsZero() {
+			ask, ok := s.accept.Ask(todo.ID)
+			if current.DoneAt != nil || current.Supervision.State != todobook.ReviewUserCheck || !ok || !ask.AcceptedAt.IsZero() {
 				t.Fatalf("expected open owner verification: state=%s ask=%v open=%v", current.Supervision.State, ok, current.DoneAt == nil)
 			}
 			if _, ok := s.todoAsks(ctx)[todo.ID]; !ok {

@@ -107,7 +107,7 @@ type InboxItem struct {
 	FolderBy string `json:"folder_by,omitempty"`
 
 	// The event's part (inbox_events.go, inbox_handling.go): its section (listed only), urgent (someone waits, a
-	// deadline is near), the manager's recap, the processing conversation, the one current suggestion, the handling chain
+	// deadline is near, harm to the owner's own is under way or close), the manager's recap, the processing conversation, the one current suggestion, the handling chain
 	// and the items related to it across atoms.
 	Status             string                       `json:"status,omitempty"`
 	Urgent             bool                         `json:"urgent,omitempty"`
@@ -212,6 +212,28 @@ type InboxItem struct {
 	// a clipped body from formatted headers for the reply policy. Persisted; the list leaves it out, and the item's
 	// own page carries what ShownMailBodyTruncated makes of it, beside the context it describes.
 	MailBodyTruncated *bool `json:"mail_body_truncated,omitempty"`
+	// SourceTrusted is the host-derived trust marker for the source that reported the item. nil means a row stored
+	// before the marker existed; the host backfills legacy rows once. It is internal and never reaches a client or
+	// extension-slot projection.
+	SourceTrusted *bool `json:"source_trusted,omitempty"`
+}
+
+// FromTrustedSource reports whether the host stamped the source trusted. A nil marker (pre-marker row) reads as false
+// until Book.Stored backfills qualifying legacy rows.
+func (it *InboxItem) FromTrustedSource() bool {
+	return it.SourceTrusted != nil && *it.SourceTrusted
+}
+
+// JoinTrust downgrades a trusted survivor's marker when a member whose body is merged came from the same source name
+// and is itself untrusted. Legacy rows reach the merge only after Stored backfills the built-in Lark connector; a nil
+// marker that survived that backfill means the row is genuinely unrecognized (for example a plugin-only grouping), so
+// FromTrustedSource reads it as untrusted. Other source names never downgrade, and the marker is never upgraded.
+func (it *InboxItem) JoinTrust(member *InboxItem) {
+	if it.Source != member.Source || !it.FromTrustedSource() || member.FromTrustedSource() {
+		return
+	}
+	v := false
+	it.SourceTrusted = &v
 }
 
 type InboxTaskEventMark struct {
@@ -252,6 +274,26 @@ func ConversationOf(it *InboxItem) *wire.MessagingConversationRef {
 	return ref
 }
 
+// LarkAccount is the gateway account a Feishu item came from, 0 for any other. Zero in rows from before accounts were
+// recorded is account 1.
+func (it *InboxItem) LarkAccount() int {
+	if it.Lark == nil {
+		return 0
+	}
+	return max(it.Lark.AccountID, 1)
+}
+
+// AskedWith tells the item which account the hub asks with unless told otherwise: its own is named only when it is another.
+func (it *InboxItem) AskedWith(account int) {
+	if it.Lark == nil {
+		return
+	}
+	it.Lark.OLAccount = 0
+	if a := it.LarkAccount(); a != account {
+		it.Lark.OLAccount = a
+	}
+}
+
 // ShownMailBodyTruncated is mail_body_truncated as GET /api/v1/inbox/{id} carries it beside the context: whether the
 // stored text is a clipped copy of the newest mail (true), all of it (false), or not known (nil). The stored flag
 // answers only for the text readMailBody wrote: while a newer mail's body is still unread the context is the
@@ -276,14 +318,39 @@ func (it *InboxItem) Shown() InboxItem {
 }
 
 // SourceCopy is a read-only deep copy of it for a reply or sender check to read while collection mutates the live item.
-// Under b.mu.
+// Under b.mu. The process-local fields the reflection copy cannot rewrite are detached too: captured moves, the
+// attempts' frozen transport mentions and the live timing stages.
 func (it *InboxItem) SourceCopy() InboxItem {
-	return inboxread.Clone(*it)
+	c := inboxread.Clone(*it)
+	c.externalMoves = inboxread.Clone(it.externalMoves)
+	for i, a := range c.SuggestionAttempts {
+		if a != nil {
+			c.SuggestionAttempts[i] = a.Detached()
+		}
+	}
+	return c
+}
+
+// ExtensionSlotCopy keeps the full inbox.item record except for the draft
+// caller stored on a suggestion and its frozen proposals. Under b.mu.
+func (it *InboxItem) ExtensionSlotCopy() InboxItem {
+	c := it.SourceCopy()
+	c.SourceTrusted = nil // the extension slot never receives the host marker
+	if g := c.Suggestion; g != nil {
+		g.onDemandExtension, g.onDemandExtensionName = "", ""
+	}
+	for _, attempt := range c.SuggestionAttempts {
+		if attempt != nil && attempt.Proposal != nil {
+			attempt.Proposal.onDemandExtension, attempt.Proposal.onDemandExtensionName = "", ""
+		}
+	}
+	return c
 }
 
 // Listed is the item as the list shows it (no context), returned as an independent read-only clone via inboxread.Clone.
 func (it *InboxItem) Listed() InboxItem {
 	c := *it
+	c.SourceTrusted = nil // internal marker never in client data
 	c.SuggestionAttempts = ListedSuggestionAttempts(it.SuggestionAttempts)
 	c.Context, c.Last, c.TriagedAt, c.BodyOf, c.JudgedAt, c.Rules, c.ArrivedOf, c.FolderOf = "", "", "", "", "", "", "", ""
 	c.LastAlias = ""
@@ -312,10 +379,19 @@ func (it *InboxItem) Listed() InboxItem {
 	if g := CurrentSuggestion(it); g != nil {
 		g := *g
 		g.TargetStale = !g.Handback && it.Mail == nil && g.MailTarget == nil && ReplySuggestionTargetChanged(it, &g)
+		if g.TargetStale {
+			g.TargetToken = ReplyTargetToken(it)
+		} else {
+			g.TargetToken = ""
+		}
 		g.Cwd = ""
 		g.MailTarget = nil // the reply's internal conflict check, not a client's target to choose
 		g.Owner, g.SourceOf, g.ReplyInstruction, g.ToneCard, g.DraftSeq, g.DraftSeqKnown = nil, "", "", proto.ToneCardRef{}, 0, false
 		g.OnDemand, g.ReplyPublicationPending, g.ReplyPublicationFailed, g.ComposeAnnotated = false, false, false, false
+		if g.PublishedByExtension == "" && g.onDemandExtension != "" {
+			g.PublishedByExtension, g.PublishedByExtensionName = g.onDemandExtension, g.onDemandExtensionName
+		}
+		g.onDemandExtension, g.onDemandExtensionName = "", ""
 		g.ReplyPolicy, g.TelemetryLintReport = nil, nil
 		g.InboxSuggestionOffers = SuggestionOffers(&g)
 		c.Suggestion = &g
@@ -398,6 +474,12 @@ func (it *InboxItem) Reopen() {
 		it.InvalidateExternalReview()
 		it.RetireTurn(true)
 	}
+	it.ClearDoneMarker()
+}
+
+// ClearDoneMarker drops only the done stamp, with no review or turn side effects. The bulk move-back path has always
+// done exactly this, so its behavior stays byte-identical.
+func (it *InboxItem) ClearDoneMarker() {
 	it.DoneAt, it.DoneBy = nil, ""
 }
 
@@ -457,4 +539,18 @@ func SuggestionOffers(g *InboxSuggestion) assistantwire.InboxSuggestionOffers {
 		return assistantwire.InboxSuggestionOffers{Actions: []assistantwire.InboxSuggestionAction{assistantwire.InboxSuggestionActionReject}}
 	}
 	return inboxofferadapt.Suggestion(g.Kind, g.Handback)
+}
+
+// RuleTierProvisional says that the item's rule tier only stands in for the model's: it is asked again until processing or
+// a follow-up owns that activity.
+func (it *InboxItem) RuleTierProvisional() bool {
+	return it.Open() && it.RuleOf == it.Last && it.TriagedAt != it.Last && it.Context != "" && !it.HandlesNewMessages() &&
+		it.Follow == nil && (it.Agent == nil || it.Agent.SessionID == "" || it.Agent.Of != it.Last)
+}
+
+// KeepsWords protects the user's wording, merged wording and a processing conversation's current summary.
+func (it *InboxItem) KeepsWords() bool {
+	a := it.Agent
+	return it.TitleBy == TitleByUser || it.TitleBy == TitleByMerged || it.TitleBy == TitleByAssistant &&
+		(it.HandlesNewMessages() || a != nil && a.SessionID != "" && a.Of == it.Last)
 }

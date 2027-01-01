@@ -4,11 +4,12 @@ import (
 	"cmp"
 	"context"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -37,7 +38,7 @@ func (s *Service) autoReviewTarget(ctx context.Context, t Todo) (proto.Session, 
 }
 
 func (s *Service) autoReviewTargetWithList(ctx context.Context, t Todo) (proto.Session, string, []proto.Session, string) {
-	if t.Supervision.state(t) == reviewParked {
+	if t.Supervision.StateOf(t) == todobook.ReviewParked {
 		return proto.Session{}, "", nil, whyReviewParked
 	}
 	p, i, err := s.currentPlanAssignment(ctx, t)
@@ -48,7 +49,7 @@ func (s *Service) autoReviewTargetWithList(ctx context.Context, t Todo) (proto.S
 	if task.Readonly {
 		return proto.Session{}, "", nil, whyReviewReadonly
 	}
-	brief, _ := s.committedBriefOfTodo(t.ID)
+	brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
 	switch brief.WorkModeNow {
 	case assistantwire.WorkModeResearch:
 		return proto.Session{}, "", nil, whyReviewResearch
@@ -57,8 +58,8 @@ func (s *Service) autoReviewTargetWithList(ctx context.Context, t Todo) (proto.S
 	}
 	lists := machineSessions{}
 	agents := s.taskAgentsIn(ctx, t, lists)
-	gone := supersededAgents(t, agents)
-	for _, c := range currentTaskAgents(agents, gone) {
+	gone := todobook.SupersededAgents(t, agents)
+	for _, c := range todobook.CurrentTaskAgents(agents, gone) {
 		if c.Loop != nil {
 			return proto.Session{}, "", nil, whyReviewLoop
 		}
@@ -66,7 +67,7 @@ func (s *Service) autoReviewTargetWithList(ctx context.Context, t Todo) (proto.S
 	if !s.taskAgentsSettledCurrent(t, agents, gone) {
 		return proto.Session{}, "", nil, whyReviewUnknown
 	}
-	c := pickTaskAgent(currentTaskAgents(agents, gone))
+	c := pickTaskAgent(todobook.CurrentTaskAgents(agents, gone))
 	if c.MachineID == "" || c.SessionID == "" {
 		return proto.Session{}, "", nil, whyReviewUnknown
 	}
@@ -99,10 +100,8 @@ func (s *Service) autoReviewTargetWithList(ctx context.Context, t Todo) (proto.S
 		})
 	}
 	if !prepared {
-		s.tasks.mu.Lock()
-		claim := s.tasks.workspaceClaims[machine+"\x00"+bound]
-		s.tasks.mu.Unlock()
-		if !matches || task.Workspace.Mode != workspaceExisting || task.WorkspaceInferred || claim != t.ID {
+		owned := s.tasks.workspaces.Owns(managedworkspace.At(machine, bound), t.ID)
+		if !matches || task.Workspace.Mode != workspaceExisting || task.WorkspaceInferred || !owned {
 			return proto.Session{}, "", nil, whyReviewNoOwner
 		}
 	}
@@ -142,10 +141,8 @@ func (s *Service) autoReviewNonGitTarget(ctx context.Context, t Todo, task PlanT
 	prepared := task.usesPreparedWorkspace() && (w.OperationID != "" || w.BackendWorkspaceID != "" || w.Created || w.Reused) ||
 		(task.Workspace.Mode == workspaceScratch || task.Workspace.Mode == workspaceNew) && (w.Created || w.Reused)
 	if !prepared {
-		s.tasks.mu.Lock()
-		claim := s.tasks.workspaceClaims[machine+"\x00"+bound]
-		s.tasks.mu.Unlock()
-		if task.Workspace.Mode != workspaceExisting || task.WorkspaceInferred || claim != t.ID {
+		owned := s.tasks.workspaces.Owns(managedworkspace.At(machine, bound), t.ID)
+		if task.Workspace.Mode != workspaceExisting || task.WorkspaceInferred || !owned {
 			return proto.Session{}, "", nil, whyReviewNoOwner
 		}
 	}
@@ -170,17 +167,12 @@ func (s *Service) reviewDirOccupied(ctx context.Context, todoID string, worker p
 		return true
 	}
 	machine := s.effectiveBoardMachine(worker.MachineID)
-	s.tasks.mu.Lock()
-	for claim, owner := range s.tasks.workspaceClaims {
-		if dir, ok := strings.CutPrefix(claim, machine+"\x00"); ok && owner != todoID && usesPath(dir) {
-			s.tasks.mu.Unlock()
-			return true
-		}
+	if s.tasks.workspaces.OtherClaim(machine, todoID, usesPath) {
+		return true
 	}
-	s.tasks.mu.Unlock()
 	for _, other := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.ID != todoID && t.DoneAt == nil }) {
 		for _, link := range other.Agents {
-			if !link.active() || s.effectiveBoardMachine(link.MachineID) != machine {
+			if !link.Active() || s.effectiveBoardMachine(link.MachineID) != machine {
 				continue
 			}
 			if row, ok := findListedSession(list, link.SessionID); ok {
@@ -206,7 +198,7 @@ func (s *Service) autoReviewSource(ctx context.Context, t Todo, run AutoReview) 
 		return c, list, why
 	}
 	key := s.taskDirKey(ctx, c.MachineID)
-	if c.SessionID != run.workerSessionID || c.MachineID != run.MachineID || key(dir) != key(run.Cwd) {
+	if c.SessionID != run.WorkerSessionID || c.MachineID != run.MachineID || key(dir) != key(run.Cwd) {
 		return c, list, whyReviewMoved
 	}
 	if run.RepoRoot != "" && key(run.RepoRoot) != key(run.Cwd) {

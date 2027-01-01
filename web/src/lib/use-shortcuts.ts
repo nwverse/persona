@@ -2,25 +2,25 @@
 // and the one keydown listener that dispatches them. Mounted once, by the shell.
 import { t } from "../i18n";
 import { useEffect, useRef } from "react";
-import { toast } from "../ui/atoms";
 import { AGENT_GROUPINGS, type AgentGrouping } from "./agent-groups";
 import { highlightsEnabled } from "./agents-grouping";
 import { adjacentTab, machineAt, panelToggle, terminalChat, type PaneRef } from "./shortcut-nav";
 import { closeHelp, toggleHelp } from "./shortcut-help";
 import { focusInColumn, toggleMaximized, toggleSidebarColumn } from "./layout";
 import { workspaceLab } from "./labs";
-import { closePalette, getPalette, togglePalette, type PaletteMode } from "./palette";
+import { closePalette, getPalette, togglePalette, type PaletteMode } from "./palette-state";
 import { closePanel, getPanel, openPanel, type Panel } from "./panel";
 import { splitSubagentLink } from "./subagent-link";
 import { inWorkView, navigate, withWorkView, type Route } from "./router";
 import { agentDefaultView } from "./agent-default-view";
 import { canShowTerminal, readView, rememberView, resolveView } from "./session-view";
-import { cycleGrouping, groupingLabel, locateInSidebar, setAllFolded, stepSidebarRow, type SidebarLocateTarget } from "./sidebar-api";
+import { cycleGrouping, locateInSidebar, setAllFolded, stepSidebarRow, type SidebarLocateTarget } from "./sidebar-api";
 import { focusWaitingCard } from "./waiting-card-focus";
 import { COMPOSER_INPUT, focusComposerInput } from "./dock-focus";
-import { dispatchKey, registerShortcut } from "./shortcuts";
+import { dispatchKey, dispatchNavKey, isShortcutsHeld, registerShortcut } from "./shortcuts";
 import { HOME_FEATURE } from "./shell-entry";
 import { getSession, getState } from "./store";
+import { goBack, goForward } from "./nav-stack";
 
 export interface ShortcutContext {
   route: Route;
@@ -193,12 +193,15 @@ export function useShortcuts(ctx: ShortcutContext) {
           ...(highlightsEnabled() ? ["highlights" as const] : []),
           ...AGENT_GROUPINGS.map((g) => g.key).filter((k) => st.todosSupported !== false || k !== "todo"),
         ];
-        toast(t("lib-use-shortcuts.grouping_toast", { grouping: groupingLabel(cycleGrouping(offered)) }));
+        cycleGrouping(offered);
       }),
       registerShortcut("prev-row", () => stepSidebarRow(-1)),
       registerShortcut("next-row", () => stepSidebarRow(1)),
       registerShortcut("collapse-tree", () => setAllFolded(true)),
       registerShortcut("expand-tree", () => setAllFolded(false)),
+      // in-app history: the arrows' commands, run by the platform history chords (shortcuts.ts dispatchNavKey)
+      registerShortcut("nav-back", () => { goBack(); }),
+      registerShortcut("nav-forward", () => { goForward(); }),
     ];
     function step(dir: 1 | -1): boolean | void {
       const s = getState();
@@ -208,14 +211,48 @@ export function useShortcuts(ctx: ShortcutContext) {
     }
     const key = (e: KeyboardEvent) => {
       const state = overlayState();
-      void dispatchKey(e, {
-        overlay: state !== "none" && state !== "drawer",
-        overlayExempt: state === "panel" ? PANEL_OVERLAY_EXEMPT : undefined,
-      });
+      const overlay = state !== "none" && state !== "drawer";
+      if (dispatchKey(e, { overlay, overlayExempt: state === "panel" ? PANEL_OVERLAY_EXEMPT : undefined })) return;
+      dispatchNavKey(e, { overlay });
+    };
+    // Mouse side buttons (back = 3, forward = 4) walk the same bounded history instead of the browser's, so a side
+    // click at the first page never leaves the app. mousedown/auxclick only suppress the native action; mouseup runs it.
+    let sideUpAt = { button: 0, at: 0 };
+    const sideDirection = (e: MouseEvent) => (e.button === 3 ? "back" : e.button === 4 ? "forward" : null);
+    const runSide = (dir: "back" | "forward") => {
+      if (isShortcutsHeld()) return;
+      if (dir === "back") goBack();
+      else goForward();
+    };
+    const sideDown = (e: MouseEvent) => {
+      if (sideDirection(e)) e.preventDefault();
+    };
+    const sideUp = (e: MouseEvent) => {
+      const dir = sideDirection(e);
+      if (!dir) return;
+      e.preventDefault();
+      sideUpAt = { button: e.button, at: Date.now() };
+      runSide(dir);
+    };
+    // auxclick follows mouseup for the same press in Chromium: prevent the native action, but do not walk twice.
+    const sideAux = (e: MouseEvent) => {
+      const dir = sideDirection(e);
+      if (!dir) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (sideUpAt.button === e.button && Date.now() - sideUpAt.at < 80) return;
+      sideUpAt = { button: e.button, at: Date.now() };
+      runSide(dir);
     };
     addEventListener("keydown", key);
+    addEventListener("mousedown", sideDown);
+    addEventListener("mouseup", sideUp);
+    addEventListener("auxclick", sideAux);
     return () => {
       removeEventListener("keydown", key);
+      removeEventListener("mousedown", sideDown);
+      removeEventListener("mouseup", sideUp);
+      removeEventListener("auxclick", sideAux);
       off.forEach((f) => f());
     };
   }, []);

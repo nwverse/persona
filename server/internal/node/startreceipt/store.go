@@ -34,7 +34,7 @@ const (
 
 // Store is a node's start receipts. The disk record is authoritative across node restarts. The in-memory entry
 // lets duplicates on a live node wait for the original RPC's result; a resident node's connections share one Store
-// (the node's switchShare.starts). Its zero value is ready for use.
+// (resident.Books). Its zero value is ready for use.
 type Store struct {
 	mu      sync.Mutex
 	running map[string]chan struct{}
@@ -409,6 +409,15 @@ func (s *Store) pruneStartRequests(dir string, entries []os.DirEntry, now time.T
 	return kept, nil
 }
 
+// readonlyRefusedBeforeDispatch reports a refusal to hold an Agent to read-only that says nothing was started. One whose
+// runtime had answered already says otherwise, or nothing, and keeps the key.
+func readonlyRefusedBeforeDispatch(err *rpc.Error) bool {
+	var data struct {
+		Delivered string `json:"delivered"`
+	}
+	return err.Code == "readonly_unsupported" && json.Unmarshal(err.Data, &data) == nil && data.Delivered == "none"
+}
+
 func finishStartRequest(path string, result any, startErr *error) error {
 	return finishRequest(path, "", result, startErr)
 }
@@ -423,6 +432,13 @@ func finishRequest(path, target string, result any, startErr *error) error {
 				// freeing the key for a different session.
 				r.ResumePhase = resumePrepared
 				return writeReceipt(path, r, os.Rename)
+			}
+			if target == "" && readonlyRefusedBeforeDispatch(coded) {
+				// The manager may start the same review on its instructions alone (rolepipeline.ReviewOnInstructions).
+				if err := os.Remove(path); err != nil {
+					return err
+				}
+				return syncDir(filepath.Dir(path))
 			}
 			if target == "" {
 				switch coded.Code {

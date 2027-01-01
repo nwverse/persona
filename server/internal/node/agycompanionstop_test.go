@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -101,20 +104,19 @@ func TestAgyCompanionStopTwoPanesStayHard(t *testing.T) {
 // not_found. The ordinary stoppable ownership answer (no_terminal; not_retirable for retire) is preserved.
 func TestAgyCompanionStopRuntimeOwnedStaysHard(t *testing.T) {
 	n, _, home := herdrNode(t)
-	n.runtimes = newRuntimeRegistry()
-	rt := n.runtimes.add(nil)
-	rt.ready, rt.hello.Runtime = true, agyAgent
-	n.runtimes.setSessions(rt, []proto.Session{
+	n.runtimes = newRuntimeDir()
+	rt := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(rt, []proto.Session{
 		{SessionID: agyCompanionStopID, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking},
 	})
 
 	_, err := request(t, n, "session.stop", map[string]any{"session_id": agyCompanionStopID})
-	if code, _ := refusalOf(t, err); code != noTerminal {
-		t.Fatalf("runtime-owned stop code = %q, want %s: %v", code, noTerminal, err)
+	if code, _ := refusalOf(t, err); code != termflow.NoTerminal {
+		t.Fatalf("runtime-owned stop code = %q, want %s: %v", code, termflow.NoTerminal, err)
 	}
 	_, err = request(t, n, "session.stop", map[string]any{"session_id": agyCompanionStopID, "retire": true})
-	if code, _ := refusalOf(t, err); code != notRetirable {
-		t.Fatalf("runtime-owned retire code = %q, want %s: %v", code, notRetirable, err)
+	if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+		t.Fatalf("runtime-owned retire code = %q, want %s: %v", code, termflow.NotRetirable, err)
 	}
 }
 
@@ -125,10 +127,9 @@ func TestAgyCompanionStopStoppedRuntimeRowAllowsNotFound(t *testing.T) {
 	for _, status := range []string{proto.StatusDone, proto.StatusIdle, proto.StatusOffline} {
 		t.Run(status, func(t *testing.T) {
 			n, _, home := herdrNode(t)
-			n.runtimes = newRuntimeRegistry()
-			rt := n.runtimes.add(nil)
-			rt.ready, rt.hello.Runtime = true, agyAgent
-			n.runtimes.setSessions(rt, []proto.Session{
+			n.runtimes = newRuntimeDir()
+			rt := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+			n.runtimes.SetSessions(rt, []proto.Session{
 				{SessionID: agyCompanionStopID, Agent: agyAgent, Cwd: home, Status: status},
 			})
 			_, err := request(t, n, "session.stop", map[string]any{"session_id": agyCompanionStopID})
@@ -155,9 +156,7 @@ func TestAgyCompanionStopHeldPresenceStaysHard(t *testing.T) {
 // snapshot can simply lag the hook.
 func TestAgyCompanionStopFreshHookReportStaysHard(t *testing.T) {
 	n, _, _ := herdrNode(t)
-	n.agyReports = map[string]agyHookReport{
-		"w1:p9": {conversation: agyTestID, at: time.Now()},
-	}
+	seedAgyReport(n, "w1:p9", panes.NewAgyReport(agyTestID, "", "", time.Now()))
 
 	_, err := request(t, n, "session.stop", map[string]any{"session_id": agyCompanionStopID})
 	if code, _ := refusalOf(t, err); code != codeAgyInTerminal {
@@ -165,7 +164,7 @@ func TestAgyCompanionStopFreshHookReportStaysHard(t *testing.T) {
 	}
 
 	// Past the grace window the stale report no longer vetoes: authoritative not_found again.
-	n.agyReports["w1:p9"] = agyHookReport{conversation: agyTestID, at: time.Now().Add(-agyReportGrace - time.Second)}
+	seedAgyReport(n, "w1:p9", panes.NewAgyReport(agyTestID, "", "", time.Now().Add(-panes.AgyReportGrace-time.Second)))
 	_, err = request(t, n, "session.stop", map[string]any{"session_id": agyCompanionStopID})
 	if code, _ := refusalOf(t, err); code != codeNotFound {
 		t.Fatalf("stale hook code = %q, want %s: %v", code, codeNotFound, err)
@@ -177,7 +176,7 @@ func TestAgyCompanionStopFreshHookReportStaysHard(t *testing.T) {
 func TestResolveAgyCompanionStopPassesOtherIDs(t *testing.T) {
 	n := &Node{}
 	for _, id := range []string{agyTestRow, "agent-live-hex-id", "11111111-2222-4333-8444-555555555555", ""} {
-		got, err := n.resolveAgyCompanionStop(id, false)
+		got, err := n.ResolveStopID(id, false)
 		if err != nil || got != id {
 			t.Fatalf("resolve(%q) = %q, %v; want %q unchanged", id, got, err, id)
 		}
@@ -196,9 +195,7 @@ func TestAgyCompanionStopRecheck(t *testing.T) {
 		}
 	}
 	setAgents := func(m map[string]host.Agent) {
-		n.mu.Lock()
-		n.agents = m
-		n.mu.Unlock()
+		seedLiveAgents(n, m)
 	}
 
 	setAgents(map[string]host.Agent{"agy-w1-p1": agentFor("w1:p1")})
@@ -257,21 +254,20 @@ func TestAgyStopAbsentVerdict(t *testing.T) {
 	}
 
 	n := &Node{}
-	if err := n.agyStopAbsentVerdict(agyCompanionStopID, agyTestRow); err != nil {
+
+	if err := n.AbsentVerdict(agyCompanionStopID, agyTestRow); err != nil {
 		t.Fatalf("no remaining pane must be idempotent, got %v", err)
 	}
 
-	n.mu.Lock()
-	n.agents = map[string]host.Agent{"agy-w2-p2": agentFor("w2:p2")}
-	n.mu.Unlock()
-	if err := n.agyStopAbsentVerdict(agyCompanionStopID, agyTestRow); err == nil {
+	seedLiveAgents(n, map[string]host.Agent{"agy-w2-p2": agentFor("w2:p2")})
+	if err := n.AbsentVerdict(agyCompanionStopID, agyTestRow); err == nil {
 		t.Fatal("a moved conversation attributed to another pane must refuse the idempotent stopped=false answer")
 	} else if code, _ := refusalOf(t, err); code != codeAgyInTerminal {
 		t.Fatalf("moved verdict code = %q, want %s", code, codeAgyInTerminal)
 	}
 
 	// The form gate: a plain row id keeps the old idempotent answer even with unrelated agents present.
-	if err := n.agyStopAbsentVerdict(agyTestRow, agyTestRow); err != nil {
+	if err := n.AbsentVerdict(agyTestRow, agyTestRow); err != nil {
 		t.Fatalf("non-companion id must keep idempotent !ok, got %v", err)
 	}
 }
@@ -289,20 +285,19 @@ func TestAgyCompanionStopAttributesSubagentPaneToParent(t *testing.T) {
 		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"parent prompt"}`+"\n")
 
 	n := &Node{}
+
 	a := host.Agent{
 		Agent:        agyAgent,
 		PaneID:       agyTestPane,
 		AgentSession: &host.AgentSession{Source: "herdr:antigravity_cli", Agent: agyAgent, Kind: "id", Value: subID},
 	}
-	n.mu.Lock()
-	n.agents = map[string]host.Agent{agyTestRow: a}
-	n.mu.Unlock()
+	seedLiveAgents(n, map[string]host.Agent{agyTestRow: a})
 
 	rowID, got := n.agyCompanionStopAttribution(agyTestID)
 	if got.ambiguous || got.freshHook || rowID != agyTestRow {
 		t.Fatalf("subagent pane attribution = row %q %+v, want %s", rowID, got, agyTestRow)
 	}
-	stopID, err := n.resolveAgyCompanionStop(agyCompanionStopID, false)
+	stopID, err := n.ResolveStopID(agyCompanionStopID, false)
 	if err != nil || stopID != agyTestRow {
 		t.Fatalf("resolve parent companion id = %q, %v; want route to %s", stopID, err, agyTestRow)
 	}
@@ -319,15 +314,13 @@ func TestAgyCompanionStopRawOnlySecondClaimantStaysHard(t *testing.T) {
 		}
 	}
 	n := &Node{}
-	n.mu.Lock()
-	n.agents = map[string]host.Agent{agyTestRow: claim(agyTestPane)}
-	n.hostAgents = map[string][]host.Agent{"herdr": {claim("w2:p2")}}
-	n.mu.Unlock()
+	seedLiveAgents(n, map[string]host.Agent{agyTestRow: claim(agyTestPane)})
+	seedHostAnswer(n, "herdr", 1, []host.Agent{claim("w2:p2")}, nil)
 
 	if rowID, got := n.agyCompanionStopAttribution(agyTestID); !got.ambiguous || rowID != "" {
 		t.Fatalf("raw-only second claimant: row=%q attr=%+v, want ambiguous with no single row", rowID, got)
 	}
-	if _, err := n.resolveAgyCompanionStop(agyCompanionStopID, false); err == nil {
+	if _, err := n.ResolveStopID(agyCompanionStopID, false); err == nil {
 		t.Fatal("a raw-only second claimant must refuse hard, not route or go")
 	} else if code, _ := refusalOf(t, err); code != codeAgyInTerminal {
 		t.Fatalf("raw-only claimant code = %q, want %s: %v", code, codeAgyInTerminal, err)
@@ -419,7 +412,7 @@ func TestAgyCompanionStopAndRetireResolveExtraAccountRoots(t *testing.T) {
 	t.Run("resolveAgyCompanionStop and agyCompanionPresenceVeto probe extra root lock", func(t *testing.T) {
 		lockState = agyLockHeld
 		n := newNode()
-		if _, err := n.resolveAgyCompanionStop(agyCompanionStopID, true); err == nil {
+		if _, err := n.ResolveStopID(agyCompanionStopID, true); err == nil {
 			t.Fatal("resolveAgyCompanionStop returned nil error, want codeAgyInTerminal")
 		} else if code, _ := refusalOf(t, err); code != codeAgyInTerminal {
 			t.Fatalf("resolveAgyCompanionStop code = %q, want %s: %v", code, codeAgyInTerminal, err)
@@ -438,7 +431,7 @@ func TestAgyCompanionStopAndRetireResolveExtraAccountRoots(t *testing.T) {
 		n.agyRoots.extra = []string{extraRoot}
 		n.agyRoots.mu.Unlock()
 		beforeList := len(host.got("session.list"))
-		if err := n.resolveStopRuntime(t.Context(), agyCompanionStopID); err != nil {
+		if err := n.ResolveStopRuntime(t.Context(), agyCompanionStopID); err != nil {
 			t.Fatalf("resolveStopRuntime = %v, want nil (extra-root unknown lock must veto runtimeFor)", err)
 		}
 		if gotList := len(host.got("session.list")); gotList != beforeList {
@@ -457,9 +450,7 @@ func TestAgyCompanionStopAndRetireResolveExtraAccountRoots(t *testing.T) {
 			PaneID:       agyTestPane,
 			AgentSession: &host.AgentSession{Source: "herdr:antigravity_cli", Agent: agyAgent, Kind: "id", Value: subID},
 		}
-		n.mu.Lock()
-		n.agents = map[string]host.Agent{agyTestRow: a}
-		n.mu.Unlock()
+		seedLiveAgents(n, map[string]host.Agent{agyTestRow: a})
 
 		rowID, got := n.agyCompanionStopAttribution(agyTestID)
 		if got.ambiguous || got.freshHook || rowID != agyTestRow {

@@ -86,6 +86,16 @@ func (c *Connector) kickCheck() {
 	}
 }
 
+func (c *Connector) kickWatch() {
+	if c.watchPoke == nil {
+		return
+	}
+	select {
+	case c.watchPoke <- struct{}{}:
+	default:
+	}
+}
+
 // RequiredScope is a scope the connector needs and what does not work without it.
 type RequiredScope struct {
 	Scope   string   `json:"scope"`
@@ -135,6 +145,14 @@ func (c *Connector) canWrite() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return CanWrite(c.scopes, c.scopesKnown)
+}
+
+// SetScopeChangedHook registers the hub notification fired when the effective
+// write capability changes after a successful /user scope read.
+func (c *Connector) SetScopeChangedHook(hook func()) {
+	c.mu.Lock()
+	c.scopeChanged = hook
+	c.mu.Unlock()
 }
 
 // scopesOf reads X-OAuth-Scopes ("repo, read:org"); known is false when GitHub did not send it.

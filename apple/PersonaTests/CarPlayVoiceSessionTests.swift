@@ -29,7 +29,7 @@ struct CarPlayVoiceSessionTests {
     }
 
     private static let assistantJSON = #"{"machine_id":"m1","launcher":"claude","cwd":"/tmp","conversations":[],"main":"main-1"}"#
-    private static let pluginsJSON = #"{"plugins":[{"id":"voice","name":"Voice","kind":"voice","status":"running"}]}"#
+    private static let pluginsJSON = #"{"extensions":[{"id":"voice","name":"Voice","kind":"voice","status":"running"}]}"#
 
     /// Cold start while the phone app is suspended (`live.suspended == true`, `assistantMain == nil`) with an
     /// unreachable HTTPS hub behind a configured tunnel: `assistant()`, `pluginList()`, and the voice WebSocket all
@@ -55,7 +55,7 @@ struct CarPlayVoiceSessionTests {
         link.live.suspended = true
 
         #expect(model.assistantMain == nil)
-        #expect(HubTransport.via(hub.config.url) == nil)
+        #expect(HubTransport.via(hub.config.url, pairing: hub.id) == nil)
 
         let rig = VoiceRig()
         let makeDeps: @MainActor (String) -> VoiceDeps = { g in
@@ -73,10 +73,10 @@ struct CarPlayVoiceSessionTests {
         )
         #expect(failure == nil)
         #expect(fakeHub.paths.contains("/api/v1/assistant"))
-        #expect(fakeHub.paths.contains { $0 == "/api/v1/plugins" || $0 == "/api/v1/extensions" })
+        #expect(fakeHub.paths.contains { $0 == "/api/v1/extensions" })
         #expect(LocalProxies.shared.routed.contains(hubID))
 
-        let localURL = try #require(HubTransport.via(hub.config.url))
+        let localURL = try #require(HubTransport.via(hub.config.url, pairing: hub.id))
         #expect(localURL.host() == "127.0.0.1")
 
         let firstSocket = try #require(rig.socket)
@@ -95,7 +95,7 @@ struct CarPlayVoiceSessionTests {
         calls.end(.left, from: .carPlay)
         model.callEnded(group: group)
         #expect(!LocalProxies.shared.routed.contains(hubID))
-        #expect(HubTransport.via(hub.config.url) == nil)
+        #expect(HubTransport.via(hub.config.url, pairing: hub.id) == nil)
         #expect(LocalProxies.shared.recent.contains(hubID))
 
         // Resuming the ended CarPlay call re-establishes the tunnel before opening the new voice WebSocket.
@@ -108,7 +108,7 @@ struct CarPlayVoiceSessionTests {
         )
         #expect(resumeFailure == nil)
         #expect(LocalProxies.shared.routed.contains(hubID))
-        let resumedLocal = try #require(HubTransport.via(hub.config.url))
+        let resumedLocal = try #require(HubTransport.via(hub.config.url, pairing: hub.id))
         #expect(rig.sockets.count == 2)
         let secondSocket = try #require(rig.socket)
         #expect(secondSocket.request.url?.scheme == "ws")
@@ -145,7 +145,7 @@ struct CarPlayVoiceSessionTests {
         let link = try #require(model.link(group))
         link.live.suspended = true
         model.closeTunnelsForBackground()
-        #expect(HubTransport.via(hub.config.url) == nil)
+        #expect(HubTransport.via(hub.config.url, pairing: hub.id) == nil)
 
         let rig = VoiceRig()
         let failure = await CarPlayVoiceSession.start(
@@ -161,7 +161,7 @@ struct CarPlayVoiceSessionTests {
         )
         #expect(failure == nil)
         #expect(!fakeHub.paths.contains("/api/v1/assistant"), "cached assistantMain skips redundant /api/v1/assistant")
-        #expect(fakeHub.paths.contains { $0 == "/api/v1/plugins" || $0 == "/api/v1/extensions" })
+        #expect(fakeHub.paths.contains { $0 == "/api/v1/extensions" })
         #expect(LocalProxies.shared.routed.contains(hubID))
         #expect(rig.socket?.request.url?.host() == "127.0.0.1")
 
@@ -176,7 +176,7 @@ struct CarPlayVoiceSessionTests {
         let group = "g-" + hubID
         let rawURL = URL(string: "https://\(hubID).invalid")!
         let tunnelURL = URL(string: "http://127.0.0.1:52991")!
-        defer { HubTransport.route(rawURL, via: nil) }
+        defer { HubTransport.route(rawURL, via: nil, pairing: hubID) }
 
         var hub = PairedHub(id: hubID, config: ServerConfig(url: rawURL, token: "t-ssh"), group: group)
         hub.ssh = SSHRoute(host: "ssh.example.com", user: "me", hostKey: "SHA256:carplay-test", always: true)
@@ -187,7 +187,6 @@ struct CarPlayVoiceSessionTests {
 
         let fake = FakeHub(url: rawURL.absoluteString)
         fake.on("GET", "/api/v1/assistant", json: Self.assistantJSON)
-        fake.on("GET", "/api/v1/plugins", json: Self.pluginsJSON)
         fake.on("GET", "/api/v1/extensions", json: Self.pluginsJSON)
 
         let link = try #require(model.link(group))
@@ -198,7 +197,7 @@ struct CarPlayVoiceSessionTests {
         var routeCalls = 0
         link.live.route = {
             routeCalls += 1
-            HubTransport.route(rawURL, via: tunnelURL)
+            HubTransport.route(rawURL, via: tunnelURL, pairing: hubID)
             return hubConfig
         }
 
@@ -234,7 +233,6 @@ struct CarPlayVoiceSessionTests {
         let model = makeModel([hub])
         let fake = FakeHub(url: member.url.absoluteString)
         fake.on("GET", "/api/v1/assistant", json: Self.assistantJSON)
-        fake.on("GET", "/api/v1/plugins", json: Self.pluginsJSON)
         fake.on("GET", "/api/v1/extensions", json: Self.pluginsJSON)
 
         let link = try #require(model.link(hub.group))
@@ -282,7 +280,6 @@ struct CarPlayVoiceSessionTests {
         let model = makeModel([hub])
         let fake = FakeHub(url: recovered.url.absoluteString)
         fake.on("GET", "/api/v1/assistant", json: Self.assistantJSON)
-        fake.on("GET", "/api/v1/plugins", json: Self.pluginsJSON)
         fake.on("GET", "/api/v1/extensions", json: Self.pluginsJSON)
 
         let link = try #require(model.link(hub.group))
@@ -419,7 +416,6 @@ struct CarPlayVoiceSessionTests {
 
         let fake = FakeHub(url: directConfig.url.absoluteString)
         fake.on("GET", "/api/v1/assistant", json: Self.assistantJSON)
-        fake.on("GET", "/api/v1/plugins", json: Self.pluginsJSON)
         fake.on("GET", "/api/v1/extensions", json: Self.pluginsJSON)
 
         let link = try #require(model.link(hub.group))
@@ -489,7 +485,7 @@ private final class LocalCarPlayHub: @unchecked Sendable {
                     (status, body) = ("200 OK", #"{"ok":true,"hub_id":"hub-carplay","version":"test"}"#)
                 case "/api/v1/assistant":
                     (status, body) = ("200 OK", assistantJSON)
-                case "/api/v1/plugins", "/api/v1/extensions":
+                case "/api/v1/extensions":
                     (status, body) = ("200 OK", pluginsJSON)
                 default:
                     (status, body) = ("404 Not Found", #"{"error":"not found"}"#)

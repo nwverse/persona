@@ -88,7 +88,6 @@ internal/assistant/channelimages legacy
 internal/assistant/channelpace legacy
 internal/assistant/channelroute legacy
 internal/assistant/checkpointfork legacy
-internal/assistant/checkup legacy
 internal/assistant/clientapps legacy
 internal/assistant/closeoutgate legacy
 internal/assistant/clubagentread legacy
@@ -374,12 +373,15 @@ internal/bgjobwire legacy
 internal/botcard legacy
 internal/botport legacy
 internal/breakerreg core-capability read-only circuit breaker snapshot registry aggregating existing breakers for deep health and hub doctor (PR-W1-3)
+internal/browsercookies core-capability pure stateless cookie and site validation, normalization, filtering, aggregation and CDP conversion rules extracted from the computer-use nodebrowser module (issue-51948)
+internal/browsercookieswire core-capability pure stdlib cookie wire records shared by internal/browsercookies and the computer-use nodebrowser module (issue-51948)
 internal/browsersite refactor-split Wave 8 P2 W8-2a (#33387) pure HTTPS-origin canonicalization and site-matching rules extracted from internal/extension so the computer-use nodebrowser module can share them through a leaf library
 internal/buildtags legacy
 internal/builtinext legacy
 internal/bus legacy
 internal/buswire legacy
 internal/cachewarm legacy
+internal/capabilitywire refactor-split domain-neutral capability-owner contract (Tenure, SuccessorDecl, ErrNotOwner) extracted from internal/larksyncwire so sync, bot and later capabilities share one owner transaction
 internal/capturetext refactor-split shared quick-capture sensitivity redaction and filed-line wording extracted from internal/assistant/captures so the Core read plane and the optional modules/captures write/push plane share one implementation (Phase A PR-C3, tracking #35361)
 internal/captureshost refactor-split Core-to-modules/captures seam (moduleswitch Port, narrow Host/Layer/Track) extracted from internal/assistant/capture_sort.go for Phase A PR-C3 (#35361)
 internal/captureswire core-capability domain-neutral quick-capture persistence contract (strong ids/enums, Reader/Writer/Store) split from internal/assistant/captures so the capture component can stop importing internal/db ahead of the Phase-A module move in tracking issue #35361 (preceding store-interface split PR-C1 #35372)
@@ -443,6 +445,7 @@ internal/jsonsubset legacy
 internal/kb legacy
 internal/kbcli legacy
 internal/kbwire legacy
+internal/keyqueue refactor-split per-key operation queue moved out of internal/node/sessionexec so the manager-side models package and the node share one neutral primitive (#33387)
 internal/knowledgeuihost legacy
 internal/lark legacy
 internal/larkcommentwire legacy
@@ -510,12 +513,10 @@ internal/node/launchhook legacy
 internal/node/localext refactor-split coarse Node local-extension domain (#33387 W8-1b) absorbing the former node/mcpcatalog MCP discovery catalog and node/memoryselect guest memory selector, plus the node root skill/memory/MCP/plugin pure cores
 internal/node/machineops refactor-split relocated the whole machine operations domain (root plus displays, doctor, local, machinesexec and probe) from internal/machineops into the node namespace in W10-2 (#33387)
 internal/node/mcpcatalog refactor-split extracted the zero-Persona-MCP startup predicate and bounded idle-rebuild state from the node root and consolidated the former claudediscovery package so the direct-child count does not grow (#35329)
-internal/node/modelrunreg refactor-split extracted the stateless claude/codex/agy ModelInvoker adapters and registry assembly from the node root modelrun dispatch
 internal/node/netdiag refactor-split coarse network and machine-diagnostics domain (#33387 W8-1c) absorbing the former node/machdiag diagnosis/cleanup catalog and node/tailcatnode tailcat reader, plus the node root port/proxy/expose/tunnel/health/doctor pure cores
 internal/node/nodekit legacy
 internal/node/resident refactor-split process-long resident kernel skeleton, injectable Handle/Table containers and the extracted private record store moved from the node root hot-upgrade globals in issue-33387 Wave6-1
 internal/node/runtimeextras legacy
-internal/node/runtimerelay core-capability W7-2b (#33387) per-plugin 0600 runtime.sock relay, short-lived run tickets and ext-namespace identity extracted so the node root stays line-neutral
 internal/node/screenport legacy
 internal/node/secgate refactor-split coarse security-gate domain (#33387 W8-1d) absorbing the read-only command classifier from node/readonlyguard, the visualization fragment guard from node/vizguard, and the pure secret-redaction engine from the node root (secretenv scrub core)
 internal/node/sessionexec refactor-split Wave 10 W10-2g (#33387) re-home the session execution root with its assistant, goal-pause and transcript-tail packages under internal/node
@@ -543,6 +544,7 @@ internal/outboundhookwire core-capability pure outbound hook DTOs, enums and Pro
 internal/outboxcli legacy
 internal/pageruntime legacy
 internal/passwordpake legacy
+internal/permissionmodel core-capability 3+1 orthogonal permission policy engine and formal model core (RFC issue-51621)
 internal/pgdocker legacy
 internal/pinneddial legacy
 internal/preview legacy
@@ -561,6 +563,7 @@ internal/quotacli legacy
 internal/readonlycmd legacy
 internal/recordingcli legacy
 internal/recordingspeakers legacy
+internal/recordinghost refactor-split host-side recording bridges, per-run tokens and session routes extracted from the extmgr root package (#38391)
 internal/recordingwire legacy
 internal/relay legacy
 internal/relayproto legacy

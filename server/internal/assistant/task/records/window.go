@@ -5,10 +5,14 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -48,6 +52,16 @@ type windowState[T any] struct {
 	publish func(map[string]*T) bool
 }
 
+type coldHeaderVersioner interface {
+	ColdHeaderVersion(context.Context, []string) (string, error)
+}
+
+type coldHeaderSnapshot[T any] struct {
+	epoch   uint64
+	coldVer string
+	rows    map[string]*T
+}
+
 // Window keeps only the resident map and one sweep cursor. Readers borrow
 // the sweep fence across a request, never the book lock across database I/O.
 type Window[T any] struct {
@@ -57,10 +71,21 @@ type Window[T any] struct {
 	// a queued writer would block the inner read lock behind its own caller.
 	fence sync.RWMutex
 	after string
+
+	// coldCache retains immutable cold-header snapshots (indexed by db.TerminalHeaders)
+	// revalidated directly via ColdHeaderVersion and residency epoch.
+	coldEpoch  atomic.Uint64
+	coldMu     sync.RWMutex
+	coldCache  [2]*coldHeaderSnapshot[T]
+	coldFlight singleflight.Group
 }
 
 func (w *Window[T]) Bind(st any, mu *sync.RWMutex, gen *atomic.Uint64, rows map[string]*T, load func(context.Context, []string, bool) (map[string]*T, error), publish func(map[string]*T) bool) {
 	if store, ok := st.(WindowStore); ok {
+		w.coldEpoch.Add(1)
+		w.coldMu.Lock()
+		w.coldCache = [2]*coldHeaderSnapshot[T]{}
+		w.coldMu.Unlock()
 		w.state.Store(&windowState[T]{store, mu, gen, rows, load, publish})
 	}
 }
@@ -102,6 +127,7 @@ func (w *Window[T]) Ensure(ctx context.Context, id string) error {
 			return nil
 		}
 		if gen == s.gen.Load() && len(rows) == len(ids) && rows[id] != nil && s.publish(rows) {
+			w.coldEpoch.Add(1)
 			s.mu.Unlock()
 			return nil
 		}
@@ -164,6 +190,81 @@ func (w *Window[T]) Missing(ctx context.Context, selected map[string]bool) (map[
 		}
 		return out, nil
 	}
+	if HeaderOnly(ctx) {
+		if coldVerStore, ok := s.store.(coldHeaderVersioner); ok {
+			return w.missingColdHeadersCached(ctx, s, coldVerStore)
+		}
+	}
+	return w.scanMissing(ctx, s)
+}
+
+func (w *Window[T]) residentSnapshot(s *windowState[T]) (uint64, []string) {
+	s.mu.RLock()
+	epoch := w.coldEpoch.Load()
+	resident := s.residentLocked()
+	s.mu.RUnlock()
+	return epoch, resident
+}
+
+func (w *Window[T]) missingColdHeadersCached(ctx context.Context, s *windowState[T], coldVerStore coldHeaderVersioner) (map[string]*T, error) {
+	slot := 0
+	if db.TerminalHeaders(ctx) {
+		slot = 1
+	}
+	epoch, resident := w.residentSnapshot(s)
+	coldVer, err := coldVerStore.ColdHeaderVersion(ctx, resident)
+	if err != nil || coldVer == "" {
+		return w.scanMissing(ctx, s)
+	}
+
+	w.coldMu.RLock()
+	snap := w.coldCache[slot]
+	w.coldMu.RUnlock()
+
+	if snap != nil && snap.epoch == epoch && snap.coldVer == coldVer && w.coldEpoch.Load() == epoch {
+		return snap.rows, nil
+	}
+
+	flightKey := strconv.Itoa(slot) + ":" + strconv.FormatUint(epoch, 10) + ":" + coldVer
+	ch := w.coldFlight.DoChan(flightKey, func() (any, error) {
+		scanCtx := context.WithoutCancel(ctx)
+		epochBefore, resBefore := w.residentSnapshot(s)
+		verBefore, verErr := coldVerStore.ColdHeaderVersion(scanCtx, resBefore)
+		rows, scanErr := w.scanMissing(scanCtx, s)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if verErr == nil && verBefore != "" && w.coldEpoch.Load() == epochBefore {
+			epochAfter, resAfter := w.residentSnapshot(s)
+			if epochAfter == epochBefore {
+				if verAfter, afterErr := coldVerStore.ColdHeaderVersion(scanCtx, resAfter); afterErr == nil && verAfter == verBefore && w.coldEpoch.Load() == epochBefore {
+					w.coldMu.Lock()
+					if w.coldEpoch.Load() == epochBefore {
+						w.coldCache[slot] = &coldHeaderSnapshot[T]{
+							epoch:   epochBefore,
+							coldVer: verBefore,
+							rows:    rows,
+						}
+					}
+					w.coldMu.Unlock()
+				}
+			}
+		}
+		return rows, nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(map[string]*T), nil
+	}
+}
+
+func (w *Window[T]) scanMissing(ctx context.Context, s *windowState[T]) (map[string]*T, error) {
+	out := map[string]*T{}
 	s.mu.RLock()
 	resident := s.residentLocked()
 	s.mu.RUnlock()
@@ -177,15 +278,44 @@ func (w *Window[T]) Missing(ctx context.Context, selected map[string]bool) (map[
 		if err != nil || len(ids) == 0 {
 			return out, err
 		}
-		rows, err := s.load(ctx, ids, true)
-		if err != nil {
-			return nil, err
+		// Only a full header scan can have another independent page. Keep
+		// selection ordered and share neither row maps nor a mutable cursor.
+		last := ids
+		var next []string
+		if HeaderOnly(ctx) && len(ids) == batch {
+			next, err = s.store.TodoHistoryPage(ctx, ids[len(ids)-1], resident, batch)
+			if err != nil {
+				return nil, err
+			}
+			last = next
 		}
-		maps.Copy(out, rows)
-		if len(ids) < batch {
+		if len(next) == 0 {
+			rows, err := s.load(ctx, ids, true)
+			if err != nil {
+				return nil, err
+			}
+			maps.Copy(out, rows)
+		} else {
+			g, readCtx := errgroup.WithContext(ctx)
+			var pages [2]map[string]*T
+			for i, page := range [][]string{ids, next} {
+				g.Go(func() error {
+					rows, err := s.load(readCtx, page, true)
+					pages[i] = rows
+					return err
+				})
+			}
+			if err := g.Wait(); err != nil {
+				return nil, err
+			}
+			for _, rows := range pages {
+				maps.Copy(out, rows)
+			}
+		}
+		if len(last) < batch {
 			return out, nil
 		}
-		after = ids[len(ids)-1]
+		after = last[len(last)-1]
 	}
 }
 
@@ -263,6 +393,7 @@ func (w *Window[T]) Sweep(ctx context.Context, now time.Time, done func(*T) *tim
 		for id, v := range candidates {
 			drop(id, s.hot[id], v.leader)
 		}
+		w.coldEpoch.Add(1)
 	}, append(locks, s.mu)...)
 	return ctx.Err()
 }

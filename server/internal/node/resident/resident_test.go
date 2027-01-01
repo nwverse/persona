@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestResidentNewSharesDirectory(t *testing.T) {
@@ -111,5 +114,40 @@ func TestRecordStoreRetireDropsKeysAndRunsRemove(t *testing.T) {
 	}
 	if len(rs.written) != 0 {
 		t.Fatalf("Retire must drop all keys, got %d", len(rs.written))
+	}
+}
+
+// The answers that Codex has not confirmed yet are one table for every Node of the process; without a kernel there is still one.
+func TestKeptAnswersOutliveANode(t *testing.T) {
+	kernel := New("")
+	if kernel.KeptAnswers() != kernel.KeptAnswers() || (*Resident)(nil).KeptAnswers() == nil {
+		t.Fatal("two Nodes of one process would keep different answers")
+	}
+}
+
+// A new connection can confirm a previously published question's archive, but must
+// neither inherit an earlier connection's observation nor report unrelated threads.
+func TestQuestionArchivesAcrossConnections(t *testing.T) {
+	kernel := New("")
+	now := time.Now()
+	ix := proto.Interaction{Agent: "codex", Kind: proto.IxQuestion, ToolName: "request_user_input_async",
+		SessionID: "chat", ToolUseID: "ask", NativeQuestionIndices: []int{0},
+		Questions: []proto.Question{{Question: "Which color?"}}, ExpiresAt: now.Add(time.Hour)}
+	kernel.QuestionArchives().Published([]proto.Interaction{ix})
+	first := kernel.QuestionArchives().Begin(now, nil)
+	first.Confirm("chat", now)
+	next := kernel.QuestionArchives().Begin(now, nil)
+	next.Confirm("other", now)
+	if ids, _ := next.Confirmed(); len(ids) != 0 {
+		t.Fatalf("reported an archive without fresh evidence for a published question: %v", ids)
+	}
+	next.Confirm("chat", now)
+	if ids, _ := next.Confirmed(); len(ids) != 1 || ids[0] != "chat" {
+		t.Fatalf("lost question across reconnect: %v", ids)
+	}
+	expired := kernel.QuestionArchives().Begin(ix.ExpiresAt, nil)
+	expired.Confirm("chat", now)
+	if ids, _ := expired.Confirmed(); len(ids) != 0 {
+		t.Fatalf("reported an archive past the question deadline: %v", ids)
 	}
 }

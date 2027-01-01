@@ -11,19 +11,13 @@ import (
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
-const modelSourceBinEnv = modelswitch.ModelSourceBinEnv
-
-// The pure Codex provider-source resolution lives in node/agentexec/modelswitch; the
-// open-shaped TOML configuration tree lives in modelhttp (a core package, where
-// the untyped config map is allowed). These package aliases keep the node call
-// sites and white-box tests unchanged.
+// The Codex provider-source resolution lives in node/agentexec/modelswitch;
+// the open-shaped TOML configuration tree lives in modelhttp (a core package, where
+// the untyped config map is allowed). These package aliases keep the modelhttp
+// call sites and white-box tests unchanged.
 var (
-	modelSourceEnvironment = modelswitch.ModelSourceEnvironment
-	sourceHostsFor         = modelswitch.SourceHostsFor
-	adoptSourceHosts       = modelswitch.AdoptSourceHosts
-	codexModelSource       = modelswitch.CodexModelSource
-	codexSourceConfig      = modelhttp.CodexConfig
-	setSourceOverride      = modelhttp.SetCodexOverride
+	codexSourceConfig = modelhttp.CodexConfig
+	setSourceOverride = modelhttp.SetCodexOverride
 )
 
 // ModelSourceLaunch is the final CLI hop, after shell functions set their environment and provider flags.
@@ -32,14 +26,14 @@ func ModelSourceLaunch(args []string) error {
 	if len(args) == 0 || args[0] != "codex" {
 		return errors.New("model-source: expected codex arguments")
 	}
-	exe, err := agentExecutable("codex")
+	exe, err := agentPrograms.Lookup("codex", localShell, bundledCodexCLI)
 	if err != nil {
 		return err
 	}
 	env := os.Environ()
 	cwd, _ := os.Getwd()
 	home, _ := os.UserHomeDir()
-	argv, env := codexModelSource(args, env, cwd, home)
+	argv, env := modelswitch.CodexModelSource(args, env, cwd, home)
 	if err := guardCodexWritableSymlinks(context.Background(), argv, env, cwd, home); err != nil {
 		return err
 	}

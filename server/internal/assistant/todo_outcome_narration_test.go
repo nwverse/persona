@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -78,7 +80,7 @@ func acceptReviewed(t *testing.T, s *Service, todo Todo, note string, criteria .
 	ctx := context.Background()
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	s.superviseTodo(ctx, todo.ID, "conv1", criteria, 0)
-	args := map[string]any{"todo_id": todo.ID, "verdict": reviewAccepted, "checks": completeReviewChecks(todoNow(s, todo.ID))}
+	args := map[string]any{"todo_id": todo.ID, "verdict": todobook.ReviewAccepted, "checks": completeReviewChecks(todoNow(s, todo.ID))}
 	if note != "" {
 		args["note"] = note
 	}
@@ -148,7 +150,7 @@ func TestTaskOutcomeReportTextNotDetail(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	s.superviseTodo(context.Background(), todo.ID, "conv1", []string{"PR 合并"}, 0)
 	// As report_to_supervisor keeps it: in memory (noteProgress).
-	if !s.noteProgress(context.Background(), todo.ID, TaskProgress{Kind: upReportDone, Text: text, Detail: detail, At: time.Now().UTC()}) {
+	if !s.noteProgress(context.Background(), todo.ID, TaskProgress{Kind: supervisequeue.UpReportDone, Text: text, Detail: detail, At: time.Now().UTC()}) {
 		t.Fatal("the done report was not kept")
 	}
 	acceptReviewed(t, s, todo, "看过了", "PR 合并")

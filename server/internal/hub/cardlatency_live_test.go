@@ -62,7 +62,7 @@ func TestLiveCardLatency(t *testing.T) {
 
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "lab", Name: "lab"})
-	h.byID["lab"] = m
+	h.reg().PutMachine("lab", m)
 	h2nR, h2nW := io.Pipe()
 	n2hR, n2hW := io.Pipe()
 	peer := rpc.New("h", h2nW)
@@ -193,7 +193,7 @@ func TestLiveCardLatency(t *testing.T) {
 			if !ok {
 				return false
 			}
-			for _, p := range h.pendingInteractions() {
+			for _, p := range pendingCardsOf(h) {
 				if p.SessionID == s.SessionID && p.Kind == proto.IxScreen && p.Dialog != nil {
 					ix = p
 					return true
@@ -220,7 +220,7 @@ func TestLiveCardLatency(t *testing.T) {
 				var next proto.Interaction
 				deadline := time.Now().Add(5 * time.Second)
 				for next.ID == "" && time.Now().Before(deadline) {
-					for _, p := range h.pendingInteractions() {
+					for _, p := range pendingCardsOf(h) {
 						if p.Kind == proto.IxScreen && p.Dialog != nil && p.ID != ix.ID {
 							next = p
 						}
@@ -257,7 +257,7 @@ func TestLiveCardLatency(t *testing.T) {
 			_ = hc.PaneSendKeys(ctx, pane, "Enter")
 		}
 		waitFor("the card to go", time.Minute, func() bool {
-			_, still := h.pendingInteraction(ix.ID)
+			_, still := h.reported.cards.Find(ix.ID)
 			return !still
 		})
 		time.Sleep(500 * time.Millisecond)

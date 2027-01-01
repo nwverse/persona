@@ -30,7 +30,7 @@ import (
 // answer); card buttons answer right away.
 func (h *Manager) botEvent(ctx context.Context, payload []byte) (any, error) {
 	h.bots.mu.Lock()
-	api := h.bots.api
+	api := h.bots.link.Client()
 	h.bots.mu.Unlock()
 	return h.botEventHandler(api)(ctx, payload)
 }
@@ -45,6 +45,10 @@ func (h *Manager) botEventHandler(api botport.Client) botcard.Handler {
 }
 
 func (h *Manager) botEventFrom(ctx context.Context, payload []byte, api botport.Client) (any, error) {
+	if !h.bots.admission.TryRLock() {
+		return nil, errBotSettingsUnread
+	}
+	defer h.bots.admission.RUnlock()
 	env, err := botcard.ParseEnvelope(payload)
 	if err != nil {
 		return nil, nil // something else (a 1.0 event, the url check): nothing to do
@@ -324,7 +328,7 @@ func (h *Manager) botMenu(ev botcard.BotMenu, id string, since time.Time, prev, 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	text := i18n.T(h.userLang(), "hub-bots_chat.not_sent", i18n.Args{"error": clip(oneLine(err.Error()), 200)})
-	if _, err := api.Send(ctx, "open_id", set.Owner.OpenID, botcard.TypeText, botcard.TextContent(text), feishuSendUUID()); err != nil {
+	if _, err := api.Send(ctx, "open_id", set.Owner.OpenID, botcard.TypeText, botcard.TextContent(text), botguard.SendUUID()); err != nil {
 		h.logf("bots: tell: %v", err)
 	}
 }
@@ -336,39 +340,36 @@ func (h *Manager) botRecalled(ev botcard.Recalled, api botport.Client, appID str
 	if ev.MessageID == "" || ev.RecallType != "" && ev.RecallType != "message_owner" {
 		return
 	}
+	notify := false
 	b := &h.bots
 	b.mu.Lock()
-	set := b.set
-	if !b.acceptBotEventLocked(api, appID) || set.Owner == nil || !botChatAllowed(set, ev.ChatID) {
-		b.mu.Unlock()
-		return
-	}
-	ref := botMessageReference(b.api, set.Owner.OpenID, ev.ChatID, ev.MessageID)
-	state, known := b.recentMessages[ref]
-	queued := b.queuedMessages[ref]
-	if queued != nil && !queued.handed && state != botMessageHandedDM && state != botMessageHandedGroup {
-		queued.recalled = true
-		b.rememberBotMessageLocked(ev.MessageID)
-		b.mu.Unlock()
-		return
-	}
-	if state == botMessageCanceled {
-		b.rememberBotMessageLocked(ev.MessageID)
-		b.mu.Unlock()
-		return
-	}
-	if ev.ChatID != set.Owner.ChatID && state != botMessageHandedGroup ||
-		queued == nil && !known && b.messageInOtherContextLocked(ref) {
-		b.mu.Unlock()
-		return
-	}
-	if queued != nil {
-		queued.recalled = true
-	}
-	if queued != nil || known {
-		b.rememberBotMessageLocked(ev.MessageID)
+	if set := b.set; b.acceptBotEventLocked(api, appID) && set.Owner != nil {
+		ref := botguard.NewMessageRef(b.link.Client(), set.Owner.OpenID, ev.ChatID, ev.MessageID)
+		state, known := b.recentMessages[ref]
+		queued := b.queuedMessages[ref]
+		unhanded := queued != nil && !queued.handed && state != botMessageHandedDM && state != botMessageHandedGroup
+		if botguard.ShouldAcceptRecall(botChatAllowed(set, ev.ChatID), unhanded) {
+			if unhanded || state == botMessageCanceled {
+				if unhanded {
+					queued.recalled = true
+				}
+				b.rememberBotMessageLocked(ev.MessageID)
+			} else if (ev.ChatID == set.Owner.ChatID || state == botMessageHandedGroup) &&
+				(queued != nil || known || !b.messageInOtherContextLocked(ref)) {
+				if queued != nil {
+					queued.recalled = true
+				}
+				if queued != nil || known {
+					b.rememberBotMessageLocked(ev.MessageID)
+				}
+				notify = true
+			}
+		}
 	}
 	b.mu.Unlock()
+	if !notify {
+		return
+	}
 	if err := h.notifyAssistant(assistantwire.EventFeishuRecalled, assistantwire.FeishuRecalled{MessageID: ev.MessageID}); err != nil {
 		h.logf("bots: tell the assistant of a recall: %v", err)
 	}
@@ -383,7 +384,7 @@ const botSeenKeep = 300
 // an id, but cannot make a second handler for the same pending reference.
 func (b *botHub) claimBotMessageLocked(ev botcard.MessageEvent) (*botQueuedMessage, bool) {
 	id := ev.Message.MessageID
-	ref := botMessageReference(b.api, ev.Sender.SenderID.OpenID, ev.Message.ChatID, id)
+	ref := botguard.NewMessageRef(b.link.Client(), ev.Sender.SenderID.OpenID, ev.Message.ChatID, id)
 	if b.queuedMessages[ref] != nil || b.recentMessages[ref] == botMessageCanceled {
 		return nil, false
 	}
@@ -432,14 +433,6 @@ func (h *Manager) forgetBotMessage(id string) {
 	b.seen = slices.DeleteFunc(b.seen, func(seen string) bool { return seen == id })
 }
 
-const feishuMaxUUID = botguard.MaxUUID
-
-func feishuReplyUUIDIn(messageID, kind, content string, inThread bool) string {
-	return botguard.ReplyUUID(messageID, kind, content, inThread)
-}
-
-func feishuSendUUID() string { return botguard.SendUUID() }
-
 // botTell refuses a non-owner, at most every 10 minutes per person: a stranger's client must not spam the owner's
 // bot. The pairing path has its own short window (botPairTellFor), so a legitimate retry is never swallowed.
 func (h *Manager) botTell(api botport.Client, openID, chatID, text string) {
@@ -478,7 +471,7 @@ func (h *Manager) botNoteThrottled(api botport.Client, openID, chatID, text stri
 func (h *Manager) botSendNote(api botport.Client, chatID, text string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if _, err := api.Send(ctx, "chat_id", chatID, botcard.TypeText, botcard.TextContent(text), feishuSendUUID()); err != nil {
+	if _, err := api.Send(ctx, "chat_id", chatID, botcard.TypeText, botcard.TextContent(text), botguard.SendUUID()); err != nil {
 		h.logf("bots: tell: %v", err)
 	}
 }
@@ -488,7 +481,7 @@ var regexpDigits = lazyre.New(`^\d{4,8}$`)
 func (h *Manager) botWelcome(openID, chatID string) {
 	b := &h.bots
 	b.mu.Lock()
-	api, owner := b.api, b.set.Owner
+	api, owner := h.bots.link.Client(), b.set.Owner
 	b.mu.Unlock()
 	if api == nil || owner != nil || openID == "" || chatID == "" {
 		return
@@ -512,7 +505,7 @@ func (h *Manager) botMessage(ev botcard.MessageEvent, raw json.RawMessage, since
 					h.bots.rememberBotMessageSourceLocked(queued.ref, botMessageCanceled)
 				}
 				delete(h.bots.queuedMessages, queued.ref)
-				h.bots.rememberBotMessageLocked(queued.ref.id)
+				h.bots.rememberBotMessageLocked(queued.ref.MessageID())
 			}
 			h.bots.mu.Unlock()
 		}()
@@ -535,8 +528,8 @@ func (h *Manager) botMessage(ev botcard.MessageEvent, raw json.RawMessage, since
 	}
 	b := &h.bots
 	b.mu.Lock()
-	api, set, baseCtx, now := b.api, b.set.copy(), b.base, b.clock()
-	stop := queued != nil && (queued.recalled || set.Owner == nil || queued.ref != botMessageReference(api, set.Owner.OpenID, ev.Message.ChatID, ev.Message.MessageID))
+	api, set, baseCtx, now := h.bots.link.Client(), b.set.copy(), b.base, b.clock()
+	stop := queued != nil && (queued.recalled || set.Owner == nil || queued.ref != botguard.NewMessageRef(api, set.Owner.OpenID, ev.Message.ChatID, ev.Message.MessageID))
 	b.mu.Unlock()
 	if stop {
 		return
@@ -548,9 +541,6 @@ func (h *Manager) botMessage(ev botcard.MessageEvent, raw json.RawMessage, since
 	}
 	if msg.ChatType == "p2p" || set.Owner != nil && msg.ChatID != "" && !set.groupChatBlocked(msg.ChatID) && (sender == set.Owner.OpenID || set.guestAccess(sender, msg.ChatID) == "") {
 		if !botguard.VerifyInboundGate(baseCtx, api, ev, now, 0, h.logf, func(apiRecalled bool) bool {
-			if !apiRecalled && queued == nil {
-				return true
-			}
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			if apiRecalled {
@@ -560,9 +550,11 @@ func (h *Manager) botMessage(ev botcard.MessageEvent, raw json.RawMessage, since
 				return false
 			}
 			set = b.set.copy()
-			return !queued.recalled && b.api == api && set.Owner != nil &&
-				queued.ref == botMessageReference(b.api, set.Owner.OpenID, msg.ChatID, msg.MessageID) &&
-				b.recentMessages[queued.ref] != botMessageCanceled
+			if !b.allowPostAwaitLocked(queued, api, msg.ChatID, msg.MessageID) {
+				return false
+			}
+			api = b.link.Client()
+			return true
 		}) {
 			return
 		}
@@ -625,9 +617,9 @@ func (h *Manager) handToAssistant(api botport.Client, ev botcard.MessageEvent, r
 	text := i18n.T(h.userLang(), "hub-bots_chat.not_sent", i18n.Args{"error": clip(oneLine(err.Error()), 200)})
 	if from == assistantwire.FeishuFromElsewhere || from == assistantwire.FeishuFromRead {
 		// Under the owner's "/ai" or "/read" message, and only there: were it gone, the note is lost rather than
-		// written into a group that is not the bot's to write in (replyOrSendOpt, no_detour).
+		// written into a group that is not the bot's to write in (botguard.ReplyOrSend, no_detour).
 		content := botcard.TextContent(text)
-		if _, _, err := h.replyOrSendOpt(ctx, api, msg.ChatID, msg.MessageID, botcard.TypeText, content, feishuReplyUUIDIn(msg.MessageID, "n", text, false), false, true); err != nil {
+		if _, _, err := botguard.ReplyOrSend(ctx, api, msg.ChatID, msg.MessageID, botcard.TypeText, content, botguard.ReplyUUID(msg.MessageID, "n", text, false), false, true, h.logf); err != nil {
 			h.logf("bots: note: %v", err)
 		}
 		return
@@ -646,6 +638,12 @@ var (
 // botCardAction answers a press on one of the bot's cards: only the owner's count, and the assistant answers them.
 func (h *Manager) botCardAction(ctx context.Context, source botport.Client, appID string, a *botcard.CardAction, raw json.RawMessage) any {
 	callbackDeadline := time.Now().Add(feishuCardCallbackBudget)
+	h.bots.mu.Lock()
+	current := botguard.CurrentCard(a, h.bots.owner)
+	h.bots.mu.Unlock()
+	if !current {
+		return toast("error", i18n.T(h.userLang(), "channel-asks.press_gone"))
+	}
 	api, set := h.botAPI()
 	if api == nil || api != source || set.Owner == nil || a.Operator.OpenID == "" || a.Operator.OpenID != set.Owner.OpenID {
 		return toast("error", i18n.T(h.userLang(), "hub-bots_chat.owner_only_action"))
@@ -863,7 +861,7 @@ func (h *Manager) botPair(api botport.Client, openID, chatID, text string) {
 	}
 }
 
-func (h *Manager) botFeatures() BotFeatures {
+func (h *Manager) botFeatures() assistantwire.FeishuFeatures {
 	h.bots.mu.Lock()
 	defer h.bots.mu.Unlock()
 	return h.bots.set.Features
@@ -883,32 +881,7 @@ func (h *Manager) botName(ctx context.Context, api botport.Client, openID string
 	})
 }
 
-// feishuKeyRE is what a caller's key (feishu.post / feishu.text uuid) may be made of: letters, digits, ":", "_" and "-".
-var feishuKeyRE = lazyre.New(`^[A-Za-z0-9:_-]+$`)
-
-// callerKey is the key a call names, cut to max characters, or "" when it names none or one that is not made of the
-// characters above (it is then ignored, and the key is the one the call would have had without it).
-func callerKey(key string, max int) string {
-	if !feishuKeyRE.MatchString(key) {
-		return ""
-	}
-	return cutUTF8(key, max)
-}
-
-func cutUTF8(s string, n int) string { return botguard.CutUTF8(s, n) }
-
-// replyOrSend replies to replyTo when its parent still stands, or sends into chatID when replyTo is "". A definitive
-// 230011/230110 (parent withdrawn/deleted, which proves the reply never landed) reroutes the same content to a chat
-// send with a fresh one-shot key and rerouted=true; transport or other failures come back untouched, so one blip
-// never becomes two messages. inThread puts a reply in the parent's thread (reply_in_thread); it means nothing for a
-// send into the chat, so a rerouted send ignores it too.
-func (h *Manager) replyOrSend(ctx context.Context, api botport.Client, chatID, replyTo, msgType, content, replyUUID string, inThread bool) (id string, rerouted bool, err error) {
-	return h.replyOrSendOpt(ctx, api, chatID, replyTo, msgType, content, replyUUID, inThread, false)
-}
-
-func (h *Manager) replyOrSendOpt(ctx context.Context, api botport.Client, chatID, replyTo, msgType, content, replyUUID string, inThread, noDetour bool) (id string, rerouted bool, err error) {
-	return botguard.ReplyOrSend(ctx, api, chatID, replyTo, msgType, content, replyUUID, inThread, noDetour, h.logf)
-}
+func callerKey(key string, max int) string { return botguard.CallerKey(key, max) }
 
 // errBotChatDenied is an rpc.Error with a code, so the assistant can tell a refusal (nothing was sent) from a call that
 // failed some other way (it may have gone out).
@@ -963,13 +936,11 @@ func botSendChat(set FeishuBotSettings, chatID string) (string, error) {
 // inThread: it may go into the parent's thread, for a message that came in a topic.
 func (h *Manager) botNoteIn(ctx context.Context, api botport.Client, chatID, messageID, text string, inThread bool) {
 	content := botcard.TextContent(text)
-	if _, _, err := h.replyOrSend(ctx, api, chatID, messageID, botcard.TypeText, content, feishuReplyUUIDIn(messageID, "n", text, inThread), inThread); err != nil {
+	if _, _, err := botguard.ReplyOrSend(ctx, api, chatID, messageID, botcard.TypeText, content, botguard.ReplyUUID(messageID, "n", text, inThread), inThread, false, h.logf); err != nil {
 		h.logf("bots: note: %v", err)
 	}
 }
 
-// botPost sends a card: as a reply to replyTo, else into the chat. A card Feishu refuses goes again as rich text
-// (fallback, else the card's own Markdown is lost: then a line saying so).
 func (h *Manager) botPost(ctx context.Context, api botport.Client, chatID, replyTo string, card *botcard.Card, fallback string) (string, error) {
 	return h.botPostJSON(ctx, api, chatID, replyTo, card.JSON(), fallback)
 }
@@ -978,18 +949,21 @@ func (h *Manager) botPostJSON(ctx context.Context, api botport.Client, chatID, r
 	return h.botPostJSONKeyed(ctx, api, chatID, replyTo, card, fallback, "", false)
 }
 
-// botPostJSONKeyed is botPostJSON with the caller's key: the same key, the card and its fallback each land once
-// however often the send is made again, and two sends under different keys are two messages even with the same words
-// under one parent. "" is a fresh one-shot key for a send into the chat, the parent-and-content key for a reply.
-// inThread puts a reply (and its rich-text fallback) in the parent's thread.
 func (h *Manager) botPostJSONKeyed(ctx context.Context, api botport.Client, chatID, replyTo, card, fallback, key string, inThread bool) (string, error) {
 	return h.botPostJSONKeyedOpt(ctx, api, chatID, replyTo, card, fallback, key, inThread, false)
 }
 
 func (h *Manager) botPostJSONKeyedOpt(ctx context.Context, api botport.Client, chatID, replyTo, card, fallback, key string, inThread, noDetour bool) (string, error) {
-	return botguard.PostCard(ctx, api, chatID, replyTo, card, fallback, key, inThread, noDetour, func() string {
+	return botguard.PostCard(ctx, api, chatID, replyTo, h.markCard(card), fallback, key, inThread, noDetour, func() string {
 		return i18n.T(h.botLang(ctx), "hub-bots_chat.card_refused")
 	}, h.rememberMessageKind, h.logf)
+}
+
+func (h *Manager) markCard(raw string) string {
+	h.bots.mu.Lock()
+	held := h.bots.owner
+	h.bots.mu.Unlock()
+	return botguard.MarkCard(raw, held)
 }
 
 // uploadBytes saves a file on a machine (its temp directory, like the app's uploads) and returns the path.

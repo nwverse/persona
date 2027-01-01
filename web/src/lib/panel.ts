@@ -120,8 +120,9 @@ export type Panel =
   | { kind: "team"; mid: string; sid: string; worker?: string; at?: string }
   /** A session's side sessions (#7944, lib/side-panel.ts): the Team panel's strip of them and the conversation of `side`
    *  (else the one lib/side-panel.ts shownSide picks), landed at `at` (a search hit's message). `sid` is the parent's: the
-   *  panel stays while the page shows the parent. */
-  | { kind: "sides"; mid: string; sid: string; side?: string; at?: string }
+   *  panel stays while the page shows the parent. `kept`: brought back by lib/panel-memory.ts, so a side gone since falls
+   *  back quietly. */
+  | { kind: "sides"; mid: string; sid: string; side?: string; at?: string; kept?: boolean }
   /** An Agent's background work (#5421, cindy's Background tasks tab; lib/background-panel.ts): its /loop, background tasks
    *  and workflow runs. `run`: a workflow run's task_id; `task`: a background command's id; `from`: Session overview when
    *  that view opened the detail. */
@@ -132,8 +133,10 @@ export type Panel =
    *  name the parent session; `call` is the parent transcript's launching call ID when known. */
   | { kind: "subagent"; mid: string; sid: string; parentMid?: string; parentSid?: string; call?: string; from?: "overview" | "card" | "link" }
   /** The session's dev server in a headless browser on its computer (docs/web/preview.md); `port` / `path`: the one to
-   *  show (a localhost link of a reply), else the one shown last or the first running one. */
-  | { kind: "preview"; mid: string; sid: string; cwd: string; port?: number; path?: string }
+   *  show (a localhost link of a reply), else the one shown last or the first running one. For a remote in-app browser
+   *  opened from a link on another machine, `mid` stays the target machine and `sourceMid` / `sourceSid` name the chat
+   *  whose draft receives element comments. */
+  | { kind: "preview"; mid: string; sid: string; cwd: string; port?: number; path?: string; url?: string; allowPrivateNetwork?: boolean; sourceMid?: string; sourceSid?: string }
   /** An extension's side panel page (placement side_panel, docs/extensions/extensions.md "Side panel pages"): drawn
    *  beside whatever page is open and, like a link, it stays open across navigation, so the page keeps its state while
    *  the user moves between pages. `manager`: whose extension (none: the default's). */
@@ -154,11 +157,19 @@ export type Panel =
   /** A conversation message opened beside the chat for side-by-side reading (#25420): reads live text from
    *  `useMessagePins(mid, sid)` when pinned, or falls back to the carried snapshot so opening from the message menu
    *  works smoothly without pinning first or extra network calls. Session-scoped: closes on conversation switch. */
-  | { kind: "message"; mid: string; sid: string; id: string; lineId?: string; role?: MessagePinRole; text?: string; excerpt?: string; ts?: string; speaker?: string };
+  | { kind: "message"; mid: string; sid: string; id: string; lineId?: string; generation?: string; role?: MessagePinRole; text?: string; excerpt?: string; ts?: string; speaker?: string };
 
 /** Files and Git state belongs to a directory even when that workspace has no Agent/session ID. */
 export function directoryPanelKey(panel: { mid: string; sid: string; cwd: string }): string {
   return JSON.stringify([panel.mid, panel.sid, panel.cwd]);
+}
+
+/** A remote URL preview renders on the target machine (`mid`/`sid: ""`) but belongs to the source conversation that
+ *  opened it for panel memory and chat chrome. Comments still use `sourceMid`/`sourceSid` directly; the target `mid`
+ *  is never paired with the source session id. */
+export function panelOwner(panel: Panel | null): { mid: string; sid: string } | undefined {
+  if (panel?.kind !== "preview" || panel.url === undefined || !panel.sourceMid || !panel.sourceSid) return undefined;
+  return { mid: panel.sourceMid, sid: panel.sourceSid };
 }
 
 let current: Panel | null = null;
@@ -176,36 +187,28 @@ let opener: Element | null = null;
 const listeners = new Set<() => void>();
 
 let tracking = false;
-let trigger: EventTarget | null = null;
+let trigger: WeakRef<Event> | null = null;
 
-function inSidePanel(n: EventTarget | Node | null | undefined): boolean {
+function triggeredInSidePanel(): boolean {
+  // A real click can run microtasks between window capture and React's handler. Dispatch ends at NONE,
+  // even when propagation stops before reaching window again.
+  const event = trigger?.deref();
+  if (!event || event.eventPhase === Event.NONE) return false;
+  const n = event.target;
   if (!(n instanceof Node)) return false;
   return Boolean((n instanceof Element ? n : n.parentElement)?.closest(PANEL_SEL));
 }
 
 function onCapture(e: Event) {
-  const t = e.target;
-  trigger = t;
-  queueMicrotask(() => {
-    if (trigger === t) trigger = null;
-  });
-}
-
-function onBubble(e: Event) {
-  if (trigger === e.target) trigger = null;
+  trigger = new WeakRef(e); // Do not retain a detached panel through the last event's target.
 }
 
 function setTracking(on: boolean) {
   if (typeof window === "undefined" || on === tracking) return;
   tracking = on;
   for (const ev of TRIGGER_EVENTS) {
-    if (on) {
-      window.addEventListener(ev, onCapture, true);
-      window.addEventListener(ev, onBubble);
-    } else {
-      window.removeEventListener(ev, onCapture, true);
-      window.removeEventListener(ev, onBubble);
-    }
+    if (on) window.addEventListener(ev, onCapture, true);
+    else window.removeEventListener(ev, onCapture, true);
   }
   if (!on) trigger = null;
 }
@@ -292,6 +295,11 @@ export function preloadSideQuestionPanels(): unknown {
 }
 
 export function openPanel(p: Panel | null, options?: OpenPanelOptions) {
+  if (current?.kind === "extension-conversation" &&
+      (p?.kind !== current.kind || current.conversation !== p.conversation)) {
+    current.conversation.dispose();
+    current = null; // A private visit must never enter back history.
+  }
   if (p) preloadSidePanel();
   pendingVideo = p?.kind === "file" && options?.playVideo ? p : null;
   // a subagent's conversation is not opened (#5030): its parent's chat, at the subagent's card
@@ -309,7 +317,7 @@ export function openPanel(p: Panel | null, options?: OpenPanelOptions) {
   } else {
     // Auto-push only during an active user interaction event inside the side panel; programmatic and outside opens
     // always clear history regardless of whether the requested panel shares the current target key.
-    const shouldPush = options?.push ?? (Boolean(current) && trigger !== null && inSidePanel(trigger));
+    const shouldPush = options?.push ?? (Boolean(current) && triggeredInSidePanel());
     if (!shouldPush || !current) {
       history = [];
     } else {
@@ -348,6 +356,7 @@ export function popPanel(): boolean {
     if (current) closePanel();
     return false;
   }
+  if (current?.kind === "extension-conversation") current.conversation.dispose();
   pendingVideo = null;
   current = history[history.length - 1];
   history = history.slice(0, -1);
@@ -435,4 +444,33 @@ export function useSidePanelHost() {
 
 export function useSidePanelHosted(): boolean {
   return useSyncExternalStore(sub, hosted, hosted);
+}
+
+const loadingSessions = new Map<string, number>();
+
+/** Marks a chat session as actively loading its initial transcript so the side-panel picker can display a connecting
+ *  indicator instead of a hollow offline dot while the first page is in flight. */
+export function useReportSessionLoading(mid: string, sid: string, loading: boolean) {
+  useEffect(() => {
+    if (!loading || !mid || !sid) return;
+    const key = `${mid}/${sid}`;
+    const prev = loadingSessions.get(key) ?? 0;
+    loadingSessions.set(key, prev + 1);
+    if (prev === 0) emit();
+    return () => {
+      const cur = loadingSessions.get(key) ?? 0;
+      if (cur <= 1) {
+        loadingSessions.delete(key);
+        emit();
+      } else {
+        loadingSessions.set(key, cur - 1);
+      }
+    };
+  }, [mid, sid, loading]);
+}
+
+/** Whether any mounted chat view for `mid`/`sid` is currently loading its initial transcript. */
+export function useSessionLoading(mid?: string, sid?: string): boolean {
+  const key = mid && sid ? `${mid}/${sid}` : "";
+  return useSyncExternalStore(sub, () => Boolean(key && loadingSessions.has(key)), () => false);
 }

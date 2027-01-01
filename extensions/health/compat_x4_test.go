@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/exttest"
 	"github.com/nwverse/persona/sdk/go/wire"
 
 	"github.com/nwverse/persona-extensions/extensions/health/internal/devices"
@@ -149,6 +151,30 @@ func x4CreateExercise(t *testing.T, env *x4Env) string {
 	return id
 }
 
+func x4AssertHomeInvalidations(t *testing.T, host *exttest.Host, step string, want int) {
+	t.Helper()
+	// The ping reply follows any notifications already sent over the same pipe.
+	if err := host.Call(wire.MethodPing, struct{}{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := 0
+	for _, event := range host.Events() {
+		if event.Name != "ui.invalidate" {
+			continue
+		}
+		var params struct {
+			Contribution string `json:"contribution"`
+		}
+		if err := json.Unmarshal(event.Params, &params); err != nil || params.Contribution != homeUI {
+			t.Fatalf("%s: invalid home notification %s: %v", step, event.Params, err)
+		}
+		got++
+	}
+	if got != want {
+		t.Errorf("%s: got %d home invalidations, want %d", step, got, want)
+	}
+}
+
 func TestCompatIntakeTools(t *testing.T) {
 	env := newX4Env(t)
 
@@ -248,7 +274,9 @@ func TestCompatIntakeTools(t *testing.T) {
 
 func TestCompatStrengthToolsAllActions(t *testing.T) {
 	env := newX4Env(t)
+	host := exttest.Start(t, manifest, exttest.Serve(t, env.svc.program()))
 	exerciseID := x4CreateExercise(t, env)
+	x4AssertHomeInvalidations(t, host, "create", 1)
 
 	// find
 	code, body, raw := x4Post(t, env.svc, compatToolsStrengthPath,
@@ -261,6 +289,7 @@ func TestCompatStrengthToolsAllActions(t *testing.T) {
 	if len(found) != 1 || found[0]["id"] != exerciseID {
 		t.Fatalf("find result = %#v", found)
 	}
+	x4AssertHomeInvalidations(t, host, "find", 1)
 
 	// log direct sets
 	code, body, raw = x4Post(t, env.svc, compatToolsStrengthPath, x4ToolBody("log", map[string]any{
@@ -278,6 +307,7 @@ func TestCompatStrengthToolsAllActions(t *testing.T) {
 	if setID == "" {
 		t.Fatalf("missing set id: %#v", logged[0])
 	}
+	x4AssertHomeInvalidations(t, host, "log", 2)
 
 	// history groups sets by local day
 	code, body, raw = x4Post(t, env.svc, compatToolsStrengthPath,
@@ -295,10 +325,11 @@ func TestCompatStrengthToolsAllActions(t *testing.T) {
 			t.Fatalf("history sets = %#v", sets)
 		}
 	}
+	x4AssertHomeInvalidations(t, host, "history", 2)
 
 	// undo the direct set
-	code, body, raw = x4Post(t, env.svc, compatToolsStrengthPath,
-		x4ToolBody("undo", map[string]any{"id": setID}, "conv-1"))
+	undo := x4ToolBody("undo", map[string]any{"id": setID}, "conv-1")
+	code, body, raw = x4Post(t, env.svc, compatToolsStrengthPath, undo)
 	if code != http.StatusOK {
 		t.Fatalf("undo code=%d body=%s", code, raw)
 	}
@@ -311,6 +342,18 @@ func TestCompatStrengthToolsAllActions(t *testing.T) {
 	if err != nil || len(active) != 0 {
 		t.Fatalf("active sets after undo = %d, err=%v", len(active), err)
 	}
+	x4AssertHomeInvalidations(t, host, "undo", 3)
+	code, replay, raw := x4Post(t, env.svc, compatToolsStrengthPath, undo)
+	if code != http.StatusOK || x4ResultString(t, replay) != x4ResultString(t, body) {
+		t.Fatalf("undo replay code=%d body=%s", code, raw)
+	}
+	x4AssertHomeInvalidations(t, host, "undo replay", 3)
+	code, body, raw = x4Post(t, env.svc, compatToolsStrengthPath,
+		x4ToolBody("undo", map[string]any{"id": "set-missing"}, "conv-1"))
+	if code != http.StatusOK || x4ResultString(t, body) != "null" {
+		t.Fatalf("missing set undo code=%d body=%s", code, raw)
+	}
+	x4AssertHomeInvalidations(t, host, "missing set undo", 3)
 
 	// draft returns the card projection
 	code, body, raw = x4Post(t, env.svc, compatToolsStrengthPath, x4ToolBody("draft", map[string]any{
@@ -328,6 +371,7 @@ func TestCompatStrengthToolsAllActions(t *testing.T) {
 	if draftID == "" || cardID == "" || draftView["conversation_id"] != "conv-1" {
 		t.Fatalf("draft view = %#v", draftView)
 	}
+	x4AssertHomeInvalidations(t, host, "draft", 4)
 
 	// show re-reads the same card in its conversation
 	code, body, raw = x4Post(t, env.svc, compatToolsStrengthPath,
@@ -335,6 +379,7 @@ func TestCompatStrengthToolsAllActions(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("show code=%d body=%s", code, raw)
 	}
+	x4AssertHomeInvalidations(t, host, "show", 4)
 
 	// show is denied for another conversation rather than moving the card.
 	code, body, raw = x4Post(t, env.svc, compatToolsStrengthPath,
@@ -342,6 +387,7 @@ func TestCompatStrengthToolsAllActions(t *testing.T) {
 	if code != http.StatusForbidden {
 		t.Fatalf("cross-conversation show code=%d body=%s", code, raw)
 	}
+	x4AssertHomeInvalidations(t, host, "cross-conversation show", 4)
 
 	// update the exercise
 	code, body, raw = x4Post(t, env.svc, compatToolsStrengthPath, x4ToolBody("update", map[string]any{
@@ -350,6 +396,7 @@ func TestCompatStrengthToolsAllActions(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("update code=%d body=%s", code, raw)
 	}
+	x4AssertHomeInvalidations(t, host, "update", 5)
 
 	// Unknown action and forged field are rejected.
 	code, _, _ = x4Post(t, env.svc, compatToolsStrengthPath,
@@ -363,6 +410,37 @@ func TestCompatStrengthToolsAllActions(t *testing.T) {
 	}, "conv-1"))
 	if code != http.StatusBadRequest {
 		t.Fatalf("forged strength field code=%d, want 400", code)
+	}
+	code, _, raw = x4Post(t, env.svc, compatToolsStrengthPath,
+		x4ToolBody("log", map[string]any{"sets": []map[string]any{{"exercise": exerciseID, "weight": 60, "reps": 0}}}, "conv-1"))
+	if code != http.StatusBadRequest {
+		t.Fatalf("invalid strength log code=%d body=%s", code, raw)
+	}
+	x4AssertHomeInvalidations(t, host, "rejected writes", 5)
+}
+
+func TestCompatStrengthToolDisabledDoesNotInvalidate(t *testing.T) {
+	env := newX4Env(t)
+	exerciseID := x4CreateExercise(t, env)
+	rec := compatTestRequest(t, env.svc.compatHTTP(), http.MethodPut, compatItemsPath,
+		`{"items":["water"],"revision":1}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable strength code=%d body=%s", rec.Code, rec.Body)
+	}
+	host := exttest.Start(t, manifest, exttest.Serve(t, env.svc.program()))
+	code, body, raw := x4Post(t, env.svc, compatToolsStrengthPath, x4ToolBody("log", map[string]any{
+		"sets": []map[string]any{{"exercise": exerciseID, "weight": 60, "reps": 8}},
+	}, "conv-1"))
+	if code != http.StatusOK || !strings.Contains(x4ResultString(t, body), "Strength training is not added") {
+		t.Fatalf("disabled log code=%d body=%s", code, raw)
+	}
+	assertHealthGuidance(t, x4ResultString(t, body), []string{
+		"ask once with ask_user. After consent, call health_intake add_item with item=strength",
+	}, nil)
+	x4AssertHomeInvalidations(t, host, "disabled log", 0)
+	sets, err := env.mem.ListSets(t.Context(), strength.SetFilter{})
+	if err != nil || len(sets) != 0 {
+		t.Fatalf("sets after disabled log = %v, err=%v", sets, err)
 	}
 }
 
@@ -387,10 +465,34 @@ func x4CardAction(t *testing.T, svc *service, body map[string]any) (int, map[str
 	return rec.Code, decoded
 }
 
+func x4ParseAssistantView(t *testing.T, raw any) *wire.View {
+	t.Helper()
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := wire.ParseAssistantView(encoded)
+	if err != nil {
+		t.Fatalf("invalid assistant view: %v: %s", err, encoded)
+	}
+	return view
+}
+
+// The claimed host derives declared from the currently stored view, even on retries.
+func x4CardDeclared(view *wire.View, id string) bool {
+	for _, action := range wire.Actions(view) {
+		if action.ID == id && action.Reply != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func TestCompatCardActionSettlementAndReplay(t *testing.T) {
 	env := newX4Env(t)
 	exerciseID := x4CreateExercise(t, env)
 	_, cardID := x4CreateOpenDraft(t, env, exerciseID, "conv-card")
+	host := exttest.Start(t, manifest, exttest.Serve(t, env.svc.program()))
 
 	before, err := env.mem.ListSets(t.Context(), strength.SetFilter{})
 	if err != nil {
@@ -415,17 +517,20 @@ func TestCompatCardActionSettlementAndReplay(t *testing.T) {
 	if setIDs, _ := receipt["set_ids"].([]any); len(setIDs) != 1 {
 		t.Fatalf("receipt set_ids = %#v", receipt["set_ids"])
 	}
-	if view, _ := body["view"].(map[string]any); view == nil || view["title"] == nil {
-		t.Fatalf("settlement view missing: %#v", body["view"])
+	closed := x4ParseAssistantView(t, body["view"])
+	if len(wire.Actions(closed)) != 0 || !strings.Contains(closed.Fallback, "Saved\n2026-12-23 08:30") {
+		t.Fatalf("settled workout card = %+v", closed)
 	}
+	x4AssertHomeInvalidations(t, host, "save", 1)
 
-	// Replay the same client message: receipt-first answer, no duplicate sets.
+	// After the host saves the terminal projection, neither action is still declared.
 	code, replay := x4CardAction(t, env.svc, map[string]any{
 		"card_id": cardID, "conversation_id": "conv-card",
 		"action": "save", "version": 1, "client_msg_id": cmdID,
-		"declared": true,
+		"declared": x4CardDeclared(closed, "save"),
 	})
-	if code != http.StatusOK || replay["outcome"] != "done" || replay["command_id"] != cmdID {
+	if code != http.StatusOK || replay["outcome"] != "done" || replay["command_id"] != cmdID ||
+		!reflect.DeepEqual(replay["receipt"], receipt) || replay["view"] != nil {
 		t.Fatalf("replay = %d %#v", code, replay)
 	}
 	after, err := env.mem.ListSets(t.Context(), strength.SetFilter{})
@@ -435,17 +540,46 @@ func TestCompatCardActionSettlementAndReplay(t *testing.T) {
 	if len(after) != len(before)+1 {
 		t.Fatalf("replay duplicated sets: before=%d after=%d", len(before), len(after))
 	}
+	x4AssertHomeInvalidations(t, host, "save replay", 1)
+	code, body = x4CardAction(t, env.svc, map[string]any{
+		"card_id": cardID, "conversation_id": "conv-card",
+		"action": "discard", "version": 1, "client_msg_id": "cmd-later", "declared": false,
+	})
+	if code != http.StatusOK || body["outcome"] != "answered" || body["command_id"] != cmdID {
+		t.Fatalf("already settled = %d %#v", code, body)
+	}
+	x4AssertHomeInvalidations(t, host, "already settled", 1)
 
 	// A second open draft rejects a stale version as changed.
-	_, staleCard := x4CreateOpenDraft(t, env, exerciseID, "conv-card")
+	staleID, staleCard := x4CreateOpenDraft(t, env, exerciseID, "conv-card")
 	code, body = x4CardAction(t, env.svc, map[string]any{
 		"card_id": staleCard, "conversation_id": "conv-card",
 		"action": "save", "version": 99, "client_msg_id": "client-msg-stale",
 		"declared": true,
 	})
-	if code != http.StatusOK || body["outcome"] != "changed" {
+	if code != http.StatusOK || body["outcome"] != "changed" || body["view"] != nil {
 		t.Fatalf("stale version = %d %#v", code, body)
 	}
+	// Editing increments the draft revision while the conversation still shows version 1.
+	draft, err := env.mem.Draft(t.Context(), strength.DraftID(staleID))
+	if err != nil || draft == nil {
+		t.Fatalf("read draft: %+v, %v", draft, err)
+	}
+	draft.Body.Sets[0].Reps = 9
+	if _, err := env.mem.SaveDraft(t.Context(), draft.ID, draft.Revision, draft.Body, fixedNow); err != nil {
+		t.Fatal(err)
+	}
+	code, body = x4CardAction(t, env.svc, map[string]any{
+		"card_id": staleCard, "conversation_id": "conv-card",
+		"action": "save", "version": 1, "client_msg_id": "cmd-stale-revision", "declared": true,
+	})
+	if code != http.StatusOK || body["outcome"] != "changed" || body["receipt"] != nil || body["view"] != nil {
+		t.Fatalf("stale draft revision = %d %#v", code, body)
+	}
+	if sets, err := env.mem.ListSets(t.Context(), strength.SetFilter{}); err != nil || len(sets) != len(after) {
+		t.Fatalf("stale draft changed workout records: sets=%+v err=%v", sets, err)
+	}
+	x4AssertHomeInvalidations(t, host, "stale version", 2)
 
 	// Unknown card and invalid draft outcomes.
 	code, body = x4CardAction(t, env.svc, map[string]any{
@@ -455,6 +589,7 @@ func TestCompatCardActionSettlementAndReplay(t *testing.T) {
 	if code != http.StatusOK || body["outcome"] != "not_found" {
 		t.Fatalf("missing card = %d %#v", code, body)
 	}
+	x4AssertHomeInvalidations(t, host, "missing card", 2)
 	_, invalidCard := x4CreateOpenDraft(t, env, exerciseID, "conv-card")
 	code, body = x4CardAction(t, env.svc, map[string]any{
 		"card_id": invalidCard, "conversation_id": "conv-card",
@@ -463,6 +598,118 @@ func TestCompatCardActionSettlementAndReplay(t *testing.T) {
 	if code != http.StatusOK || body["outcome"] != "invalid_draft" {
 		t.Fatalf("undeclared action = %d %#v", code, body)
 	}
+	code, body = x4CardAction(t, env.svc, map[string]any{
+		"card_id": invalidCard, "conversation_id": "conv-other",
+		"action": "discard", "version": 1, "client_msg_id": "cmd-discard-other", "declared": true,
+	})
+	if code != http.StatusOK || body["outcome"] != "not_found" || body["view"] != nil {
+		t.Fatalf("cross-conversation discard = %d %#v", code, body)
+	}
+	x4AssertHomeInvalidations(t, host, "rejected card actions", 3)
+	code, body = x4CardAction(t, env.svc, map[string]any{
+		"card_id": invalidCard, "conversation_id": "conv-card",
+		"action": "discard", "version": 1, "client_msg_id": "cmd-discard", "declared": true,
+	})
+	if code != http.StatusOK || body["outcome"] != "done" || body["action"] != "discard" {
+		t.Fatalf("discard = %d %#v", code, body)
+	}
+	x4AssertHomeInvalidations(t, host, "discard", 4)
+}
+
+func TestCompatPlanCardConfirmationAndDiscard(t *testing.T) {
+	for _, tc := range []struct{ action, state string }{{"save", "Saved"}, {"discard", "Discarded"}} {
+		t.Run(tc.action, func(t *testing.T) {
+			env := newX4Env(t)
+			exerciseID := x4CreateExercise(t, env)
+			const conversation = "conv-plan-card"
+			code, body, raw := x4Post(t, env.svc, compatToolsStrengthPath, x4ToolBody("draft", map[string]any{
+				"plan": true,
+				"sets": []map[string]any{{"exercise": exerciseID, "reps": 8}, {"exercise": exerciseID, "reps": 8}},
+			}, conversation))
+			draft, ok := body["draft"].(map[string]any)
+			if code != http.StatusOK || !ok || draft["conversation_id"] != conversation || draft["version"] != float64(1) {
+				t.Fatalf("create plan draft = %d %s", code, raw)
+			}
+			open := x4ParseAssistantView(t, draft["view"])
+			if open.Title != "Training plan draft" || !strings.Contains(open.Fallback, "2026-12-23") ||
+				!strings.Contains(open.Fallback, "Bench Press") || !strings.Contains(open.Fallback, "2 × 8 reps") {
+				t.Fatalf("plan preview = %+v", open)
+			}
+			if !x4CardDeclared(open, "save") || !x4CardDeclared(open, "discard") {
+				t.Fatalf("plan card is not actionable: %s", raw)
+			}
+			host := exttest.Start(t, manifest, exttest.Serve(t, env.svc.program()))
+			request := map[string]any{
+				"card_id": draft["card_id"], "conversation_id": conversation, "action": tc.action,
+				"version": draft["version"], "client_msg_id": "plan-click", "declared": x4CardDeclared(open, tc.action), "locale": "en",
+			}
+			code, result := x4CardAction(t, env.svc, request)
+			receipt, ok := result["receipt"].(map[string]any)
+			if code != http.StatusOK || result["outcome"] != "done" || !ok || receipt["draft_revision"] != float64(1) {
+				t.Fatalf("settlement = %d %#v", code, result)
+			}
+			closed := x4ParseAssistantView(t, result["view"])
+			if len(wire.Actions(closed)) != 0 || !strings.Contains(closed.Fallback, tc.state) ||
+				!strings.Contains(closed.Fallback, "2026-12-23 08:30") {
+				t.Fatalf("settled card = %+v", closed)
+			}
+			// A lost response while the old card is live must include the same projection again.
+			code, replay := x4CardAction(t, env.svc, request)
+			if code != http.StatusOK || replay["outcome"] != "done" || !reflect.DeepEqual(replay["receipt"], receipt) ||
+				!reflect.DeepEqual(replay["view"], result["view"]) {
+				t.Fatalf("replay = %d %#v", code, replay)
+			}
+			request["declared"] = x4CardDeclared(closed, tc.action)
+			code, replay = x4CardAction(t, env.svc, request)
+			if code != http.StatusOK || replay["outcome"] != "done" || !reflect.DeepEqual(replay["receipt"], receipt) || replay["view"] != nil {
+				t.Fatalf("retry after projection = %d %#v", code, replay)
+			}
+			plans, err := env.mem.ListPlans(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.action == "save" {
+				want := strength.PlanEntry{ExerciseID: strength.ExerciseID(exerciseID), Sets: 2, Reps: 8}
+				if len(plans) != 1 || receipt["plan_id"] != string(plans[0].ID) || !reflect.DeepEqual(plans[0].Entries, []strength.PlanEntry{want}) {
+					t.Fatalf("plan was lost or duplicated: %+v, receipt %#v", plans, receipt)
+				}
+			} else if len(plans) != 0 || receipt["plan_id"] != nil {
+				t.Fatalf("discard wrote a plan: %+v, receipt %#v", plans, receipt)
+			}
+			if sets, err := env.mem.ListSets(t.Context(), strength.SetFilter{}); err != nil || len(sets) != 0 {
+				t.Fatalf("plan wrote completed sets: %+v, err %v", sets, err)
+			}
+			x4AssertHomeInvalidations(t, host, "plan settlement and replay", 1)
+		})
+	}
+}
+
+type failingCardSettlementStore struct{ *strength.MemoryStore }
+
+func (failingCardSettlementStore) SettleDraft(context.Context, strength.SettlementCommand) (strength.SettlementResult, error) {
+	return strength.SettlementResult{}, strength.ErrUnavailable
+}
+
+func TestCompatCardSettlementFailureDoesNotInvalidate(t *testing.T) {
+	env := newX4Env(t)
+	exerciseID := x4CreateExercise(t, env)
+	_, cardID := x4CreateOpenDraft(t, env, exerciseID, "conv-card")
+	host := exttest.Start(t, manifest, exttest.Serve(t, env.svc.program()))
+	st, err := strength.New(strength.Options{
+		Store: failingCardSettlementStore{env.mem}, Clock: env.svc.clock, Location: time.UTC,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.svc.setStrength(st)
+	code, body := x4CardAction(t, env.svc, map[string]any{
+		"card_id": cardID, "conversation_id": "conv-card", "action": "save",
+		"version": 1, "client_msg_id": "cmd-failed", "declared": true,
+	})
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("failed settlement = %d %#v", code, body)
+	}
+	x4AssertHomeInvalidations(t, host, "failed settlement", 0)
 }
 
 func TestCompatWorkoutReport(t *testing.T) {
@@ -728,43 +975,53 @@ func TestTellLoopWaitsForClaimAndEnable(t *testing.T) {
 	}
 }
 
-// hostToolsBuild is the UTC build number of the first hub release line that
-// carries the extmgr HostTools offer seam (introduced by the claimed Health
-// authority work). A package that leaves the five device tools undeclared
-// still needs that hub, because the host offer is what serves them.
-const hostToolsBuild = 202612250045
-
-// The five health_ device tools are host-owned contracts served through the
-// manager's HostTools offer and approval pipeline. The manifest must not
-// declare them: a declaration is a reserved-name conflict on hubs that predate
-// the owner exemption, and it exposes per-tool switches that the host offer
-// does not own. The engines floor excludes hubs without HostTools.
-func TestManifestOmitsHostManagedDeviceToolsAndRequiresHostToolsHub(t *testing.T) {
-	var source map[string]any
-	if err := json.Unmarshal(authorManifest, &source); err != nil {
-		t.Fatal(err)
+// Both the authored and installed manifests must exclude the host offer.
+func checkHealthMCPTools(t *testing.T, m wire.Manifest) {
+	t.Helper()
+	const protectedToolsBuild = 202612310000
+	want := map[wire.MCPToolName]string{
+		"health_context":           wire.MCPToolAccessRead,
+		"health_workouts":          wire.MCPToolAccessRead,
+		"health_catalog_search":    wire.MCPToolAccessRead,
+		"health_plans":             wire.MCPToolAccessRead,
+		"health_intake_settings":   wire.MCPToolAccessRead,
+		"health_summary":           wire.MCPToolAccessRead,
+		healthExerciseArchive:      wire.MCPToolAccessWrite,
+		healthPlanUpdate:           wire.MCPToolAccessWrite,
+		healthIntakeSettingsUpdate: wire.MCPToolAccessWrite,
 	}
-	contributes, _ := source["contributes"].(map[string]any)
-	if declared, ok := contributes["mcp_tools"].([]any); ok && len(declared) != 0 {
-		t.Fatalf("manifest mcp_tools = %v, want no host-managed declarations", declared)
+	if m.Contributes == nil || m.Engines == nil {
+		t.Fatal("missing contributions or engine floor")
 	}
-	declaredNames := map[string]bool{}
-	if declared, ok := contributes["mcp_tools"].([]any); ok {
-		for _, item := range declared {
-			if entry, ok := item.(map[string]any); ok {
-				name, _ := entry["id"].(string)
-				declaredNames[name] = true
+	for _, tool := range m.Contributes.McpTools {
+		name := string(tool.ID)
+		access, ok := want[tool.ID]
+		audience := wire.VisibleWriteAudienceReadOnly
+		if access == wire.MCPToolAccessWrite {
+			audience = wire.VisibleWriteAudienceOwnerInternal
+		}
+		if !strings.HasPrefix(name, "health_") || !ok || tool.Access != access || tool.Audience != audience || tool.Agents || len(tool.VisibleTextFields) > 0 || tool.Description == "" {
+			t.Fatalf("invalid or duplicate Health tool: %+v", tool)
+		}
+		delete(want, tool.ID)
+		for _, descriptor := range devices.ToolCatalog() {
+			if descriptor.Name == name {
+				t.Fatalf("duplicate host tool %q", name)
 			}
 		}
-	}
-	for _, descriptor := range devices.ToolCatalog() {
-		if declaredNames[descriptor.Name] {
-			t.Fatalf("%s must not be declared in mcp_tools; it is host-managed", descriptor.Name)
+		var schema struct {
+			Type       string                     `json:"type"`
+			Additional *bool                      `json:"additionalProperties"`
+			Properties map[string]json.RawMessage `json:"properties"`
+		}
+		if json.Unmarshal(tool.InputSchema, &schema) != nil || schema.Type != "object" || schema.Additional == nil || *schema.Additional || schema.Properties == nil {
+			t.Fatalf("invalid input schema for %s", name)
 		}
 	}
-
-	engines, _ := source["engines"].(map[string]any)
-	requirement, _ := engines["persona"].(string)
+	if len(want) > 0 {
+		t.Fatalf("missing Health tools: %v", want)
+	}
+	requirement := m.Engines.Persona
 	floor := 0
 	for _, bound := range strings.Fields(requirement) {
 		if strings.HasPrefix(bound, ">=") {
@@ -777,8 +1034,8 @@ func TestManifestOmitsHostManagedDeviceToolsAndRequiresHostToolsHub(t *testing.T
 			}
 		}
 	}
-	if floor < hostToolsBuild {
-		t.Fatalf("engines.persona floor %d must be at least %d (HostTools): %q", floor, hostToolsBuild, requirement)
+	if floor < protectedToolsBuild {
+		t.Fatalf("engines.persona floor %d must be at least %d (protected tools): %q", floor, protectedToolsBuild, requirement)
 	}
 }
 

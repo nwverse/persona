@@ -9,7 +9,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -29,9 +34,6 @@ import (
 
 // quietNoticeDelay is how long a task's change waits for the next one before the main conversation is told.
 var quietNoticeDelay = 15 * time.Second
-
-// noticeTool marks a queued task notice (relayMsg.Tool); relayMsg.From is then the todo id.
-const noticeTool = "task_notice"
 
 type quietNotice struct {
 	todo    Todo
@@ -121,19 +123,19 @@ func (s *Service) flushQuietNotices(ctx context.Context) {
 	b.mu.Unlock()
 	for id, n := range pending {
 		if n != nil {
-			if _, to, msg, ok := s.buildQuietNoticeMessage(ctx, id, n); ok && !s.replaceQueuedNotice(to, msg) {
+			if _, to, msg, ok := s.buildQuietNoticeMessage(ctx, id, n); ok && !s.relays.ReplaceNotice(to, msg) {
 				_ = s.queueRelay(to, msg)
 			}
 		}
 	}
 }
 
-func (s *Service) buildQuietNoticeMessage(ctx context.Context, id string, n *quietNotice) (string, string, relayMsg, bool) {
+func (s *Service) buildQuietNoticeMessage(ctx context.Context, id string, n *quietNotice) (string, string, relay.Message, bool) {
 	rm, isRep := s.reporterOf(ctx, n.todo.Origin)
 	here := s.settings(ctx)
 	machine, to, reporting, ok := taskapp.QuietNoticeTarget(n.todo.Origin, rm, isRep, isRep && s.reporterStopped(ctx, n.todo.Origin), here.MachineID, here.Main)
 	if !ok {
-		return "", "", relayMsg{}, false
+		return "", "", relay.Message{}, false
 	}
 	retryWith := ""
 	if n.state == "failed" {
@@ -141,8 +143,8 @@ func (s *Service) buildQuietNoticeMessage(ctx context.Context, id string, n *qui
 			retryWith = p.Tasks[i].RetryWith[0]
 		}
 	}
-	msg := relayMsg{From: id, FromTitle: i18n.T(s.lang(ctx), "assistant-conversations.task_notice_source", i18n.Args{"title": n.todo.Title}),
-		Tool: noticeTool, Text: renderNotice(n, reporting, retryWith), At: time.Now().UTC(), State: n.state, Card: n.card}
+	msg := relay.Message{From: id, FromTitle: i18n.T(s.lang(ctx), "assistant-conversations.task_notice_source", i18n.Args{"title": n.todo.Title}),
+		Tool: relay.NoticeTool, Text: renderNotice(n, reporting, retryWith), At: time.Now().UTC(), State: n.state, Card: n.card}
 	return machine, to, msg, true
 }
 
@@ -175,12 +177,12 @@ func (s *Service) sendQuietNotice(id string) {
 	if !ok {
 		return
 	}
-	if s.replaceQueuedNotice(to, msg) {
+	if s.relays.ReplaceNotice(to, msg) {
 		s.publish(ctx)
 		return
 	}
 	c, ok := s.session(ctx, machine, to)
-	if !ok || c.Status == proto.StatusWorking || c.Starting || s.relayWaits(to, msg) {
+	if !ok || c.Status == proto.StatusWorking || c.Starting || s.relays.Waits(to, msg, false) {
 		if !s.queueNotice(id, n, to, msg) {
 			return
 		}
@@ -209,7 +211,7 @@ func (s *Service) sendQuietNotice(id string) {
 // queueNotice queues msg, task id's notice n, behind conversation to's turn. When the relay queue can't be read
 // nothing is queued (false): n waits again and is tried after quietNoticeDelay, as a first change is; a newer change
 // of the task that came meanwhile goes out in its place and says n's state among the earlier ones.
-func (s *Service) queueNotice(id string, n *quietNotice, to string, msg relayMsg) bool {
+func (s *Service) queueNotice(id string, n *quietNotice, to string, msg relay.Message) bool {
 	if s.queueRelay(to, msg) > 0 {
 		return true
 	}
@@ -254,27 +256,6 @@ func renderNotice(n *quietNotice, reporting bool, retryWith string) string {
 		Ask: n.ask, Text: n.text, Files: taskFilePrompts(n.files), Reporting: reporting, RetryWith: retryWith})
 }
 
-// replaceQueuedNotice: a quiet notice about the same task still waits in the queue: msg takes its place (true).
-// Agent report relays have no quiet-notice state and stay separate, so a later quiet notice cannot erase one.
-func (s *Service) replaceQueuedNotice(to string, msg relayMsg) bool {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return false
-	}
-	q := b.st.Queue[to]
-	for i := range q {
-		// An attempted notice may already be in the receiving conversation or its queue.
-		if q[i].Tool == noticeTool && q[i].State != "" && q[i].From == msg.From && q[i].TriedAt.IsZero() && (i > 0 || !b.draining[to]) {
-			q[i] = msg.replacing(q[i], time.Now()) // it waited since then (relay_drain.go)
-			s.saveRelayBestEffortLocked()
-			return true
-		}
-	}
-	return false
-}
-
 // dropQueuedNeeds forgets a task's waiting notice once its card was dealt with: the notice still in its
 // quietNoticeDelay window and needs notices queued behind a busy turn go away. A notice of another state
 // (done, interrupted, failed) stays, and a queue head going out right now is left alone. It reports whether a
@@ -289,43 +270,34 @@ func (s *Service) dropQueuedNeeds(todoID string) bool {
 	}
 	book.mu.Unlock()
 
-	r := &s.relays
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return removed
-	}
-	changed := taskapp.DropQueuedMatching(r.st.Queue, r.draining, func(m relayMsg) bool {
-		return m.Tool == noticeTool && m.State == "needs" && m.From == todoID
-	})
-	if changed {
-		s.saveRelayBestEffortLocked()
-	}
-	return removed || changed
+	return s.relays.DropNeeds(todoID) || removed
 }
 
 // prepareAgentTask records an assistant agent_start before the node is called (#5732, #13657). The calling conversation
 // stays its origin; a calling lead or live assistant side conversation supervises its own work, otherwise main does.
 // Quiet controls notification behavior, never whether the work is tracked. The supervisor also gets a card when it differs
 // from the origin.
-func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m Device, cwd, prompt string, tab any, origin briefRecord, distinct []TaskDistinctFrom, binding taskCardBody) (Todo, string, bool) {
+func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m Device, cwd, prompt string, tab any, origin briefs.BriefRecord, distinct []briefs.TaskDistinctFrom, binding taskCardBody) (Todo, string, bool) {
 	supervisor := s.settings(ctx).Main
 	source := ""
 	if s.supervisionRoleOf(ctx, conversation).IsLeader() || s.liveSideSupervisor(ctx, conversation) {
 		supervisor, source = conversation, "plan"
 	}
 	tabName, _ := tab.(string)
-	title, retitle := s.taskTitle(ctx, "", prompt)
+	// The auto-start guardrail wrapper is an instruction to the Agent, not the task: title, notes and brief goal
+	// come from the task instruction itself.
+	taskPrompt := inboxautoagent.StripPromptGuardrail(prompt)
+	title, retitle := s.taskTitle(ctx, "", taskPrompt)
 	if title == "" {
 		title, retitle = tabName, false
 	}
-	todo, err := s.newTodo(ctx, title, prompt, conversation, "", s.quietTask(ctx, conversation))
+	todo, err := s.newTodo(ctx, title, taskPrompt, conversation, "", s.quietTask(ctx, conversation))
 	if err != nil {
 		s.logf("agent_start on %s: todo: %v", m.ID, err)
 		return Todo{}, "", false
 	}
 	if retitle {
-		s.nameTodoLater(ctx, todo.ID, title, prompt)
+		s.nameTodoLater(ctx, todo.ID, title, taskPrompt)
 	}
 	if supervisor != "" {
 		if err := s.superviseTodo(ctx, todo.ID, supervisor, nil, 0, source); err != nil {
@@ -337,17 +309,17 @@ func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m D
 		s.briefFor(ctx, origin, todo, nil, 0)
 	} else {
 		origin.DistinctFrom, origin.Goal = distinct, todo.Title
-		if _, err := s.putTaskBrief(ctx, origin, todo.ID); err != nil {
+		if _, err := s.tbriefs.Create(ctx, s, origin, todo.ID); err != nil {
 			s.dropAdoption(ctx, todo.ID, err)
 			return Todo{}, "", false
 		}
 	}
-	if _, err := s.appendFeed(ctx, conversation, feedTask, todo.ID, binding); err != nil {
+	if _, err := s.appendFeedAt(ctx, conversation, feedTask, todo.ID, binding, time.Now()); err != nil {
 		s.logf("task %s: feed: %v", todo.ID, err)
 	}
 	told := startToldHere
 	if supervisor != "" && supervisor != conversation {
-		if _, err := s.appendFeed(ctx, supervisor, feedTask, todo.ID, binding); err != nil {
+		if _, err := s.appendFeedAt(ctx, supervisor, feedTask, todo.ID, binding, time.Now()); err != nil {
 			s.logf("task %s: main feed: %v", todo.ID, err)
 		}
 		told = startToldMain
@@ -359,8 +331,8 @@ func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m D
 }
 
 // prepareAgentTaskForStart reuses an explicitly associated to-do without replacing its ledger, supervisor or cards.
-func (s *Service) prepareAgentTaskForStart(ctx context.Context, conversation string, m Device, cwd, prompt string, tab any, origin briefRecord,
-	distinct []TaskDistinctFrom, binding taskCardBody, existing Todo) (Todo, string, bool) {
+func (s *Service) prepareAgentTaskForStart(ctx context.Context, conversation string, m Device, cwd, prompt string, tab any, origin briefs.BriefRecord,
+	distinct []briefs.TaskDistinctFrom, binding taskCardBody, existing Todo) (Todo, string, bool) {
 	if existing.ID == "" {
 		return s.prepareAgentTask(ctx, conversation, m, cwd, prompt, tab, origin, distinct, binding)
 	}
@@ -393,7 +365,7 @@ const (
 	startToldMain = "the main conversation supervises it and is told when it is done or waits for the user, nothing else notifies the user"
 )
 
-// InteractionRaised: an agent of a quiet task asks the user something; the hub pushed nothing.
+// InteractionRaised: an agent of a quiet task asks the user something; the hub pushed nothing of it, but for a plan (pushQuietPlan).
 func (s *Service) InteractionRaised(ctx context.Context, r InteractionRaised) {
 	ix := r.Interaction
 	s.taskPlanApproval()
@@ -405,10 +377,10 @@ func (s *Service) InteractionRaised(ctx context.Context, r InteractionRaised) {
 	if m, ok := s.device(ctx, ix.MachineID); ok {
 		name = m.Name
 	}
-	s.taskNotice(ctx, t, name, "needs", noticeAsk(ix), "")
+	s.taskNoticeOfStart(ctx, t, name, "needs", noticeAsk(ix)+cardpolicy.AlertedNote(ix), "", taskNoticeOptions{cardID: ix.ID})
 	s.quietCard(t.ID, ix.ID)
 	if t.Quiet { // any other task's card is in the next report already (taskAsks)
-		s.taskReport(t, reportNeeds, name, [2]string{ix.MachineID, ix.SessionID}, noticeAsk(ix), &ix)
+		s.taskReport(t, reports.Needs, name, [2]string{ix.MachineID, ix.SessionID}, noticeAsk(ix), &ix)
 	}
 }
 

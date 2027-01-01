@@ -1,5 +1,14 @@
 # Lessons: testing and validation
 
+- In a `synctest` bubble, a goroutine waiting for a mutex keeps virtual time from advancing (#50413).
+  If the lock holder needs a timer, even its context deadline cannot fire. For offline fleet reads, load
+  preferences as `fleetStart` does so background retries do not compete for `sentMu` during a timed store read.
+
+- Parallel Go tests can print their failures in different orders (#50408). Two runs with the same seven
+  `archguard` failures wrote separate cache entries because the order became part of `-run`. Sort names when
+  building the comparison command and keep the original order for reporting. For a possible regression under
+  load, wait for the other reruns to finish before confirming it.
+
 - One package-level map keyed by the assistant's Service kept every service the root package's tests made, and a full run
   grew to 30.9 GB (#44525). A constructor that needs one component per service stores it on the service. The rest were
   timers hours away and channel run watchers, which `endLoops` (`fake_test.go`) ends with each test.
@@ -283,7 +292,7 @@
 - A short deadline meant to run out in one step races every step before it (2026-11-18, #10332). `TestRuntimeWorktreeCreateHasOneDeadline` and `TestRuntimeWorktreeDeleteHasOneDeadline` cut the node's one deadline to 600 / 500 ms and expected it to run out in `workspace.create` / `workspace.archive`. The git checks before those steps take longer the busier the machine is, so the deadline ran out in a check or in prepare instead (34 of 200 runs at `-cpu 1,4` with another test binary running). Run the deadline out on cue: pass the call a context whose `Done` the test closes (its `Err` `context.DeadlineExceeded`) when the fake receives the step under test, and time the return from that moment. Check that the node's own deadline ends a call nothing else ends as a separate step, with an upper bound only.
 - A listener's `Accept` returning does not mean the client's `DialContext` has (2026-11-14, #7574). `TestDialSocketCancel` cancelled as soon as its fake node accepted, to check that `nodeclient.Dial` keeps waiting for the answer; but Go checks the ctx once the connect completes, so a cancel in that gap failed the dial itself with `operation was canceled` (30 of 100 runs on Linux with 4 CPUs). To cancel "after connecting", wait for something the client sends only after connecting: the fake reads the request line first.
 - A child's `/proc/<pid>/environ` can read empty right after `exec.Cmd.Start` returns (2026-11-14, #7028). `Start` returns once the new program's close-on-exec has run, but the kernel lays out that program's environment later, in the ELF loader; reading it at once came back empty 1835 times in 2000 on the hub machine. `TestCodexTakeoverUsesOnlyTheSelectedWritersTerminalBridge` started `sleep 60` as its stand-in Codex writer and the takeover read the writer's environment a few calls later, so it refused with `codex_takeover_unavailable` about 3% of the time per subtest. A fixture whose code under test reads a child's `/proc` environment (or anything else set up after exec) waits until the child runs its own code: `/bin/sh -c 'echo ready; read -r line'` with stdin held open, then read that line. Keep the blocking step a builtin, since dash execs a last simple command such as `sleep` in place, which opens the same window again. A real process found by a scan has long been running.
-- A recovering assistant conversation's `busy` alone does not mark the end of its turn (2026-11-10, #3815). When recovery moves to the next model, `assistantSend` registers the replacement process (`spawnAssistant`) before it marks it busy and sends the retry, with the context snapshot and the mode sync in between. `sdkFixture.idle` waited for the registered process's `!busy`, so `TestAssistantRecoveryStopsAfterBothModelsAndTheirRetries` counted 2 of its 4 requests (9 of 400 runs on a busy Mac). The node publishes that gap as working (`busy || recovering` in `assistantSessions`); a wait for the end of a turn must use the same rule. To find such a gap, log the internal state at the moment the wait returns in a scratch test: slowing the fake CLI's `initialize`, the first guess, did not widen it.
+- A recovering assistant conversation's `busy` alone does not mark the end of its turn (2026-11-10, #3815). When recovery moves to the next model, `admitAssistant` registers the replacement process (`spawnAssistant`) before it marks it busy and sends the retry, with the context snapshot and the mode sync in between. `sdkFixture.idle` waited for the registered process's `!busy`, so `TestAssistantRecoveryStopsAfterBothModelsAndTheirRetries` counted 2 of its 4 requests (9 of 400 runs on a busy Mac). The node publishes that gap as working (`busy || recovering` in `assistantSessions`); a wait for the end of a turn must use the same rule. To find such a gap, log the internal state at the moment the wait returns in a scratch test: slowing the fake CLI's `initialize`, the first guess, did not widen it.
 
 - Fixtures must use real response shapes (2026-11-06, #2938 / #2017). Assistant-feed `view_actions` is an object indexed by card key, empty as `{}` too. When both web and acceptance drivers mistook it for an array, array fixtures kept unit tests green while the real model lost answered state after reload. Use protocol objects covering empty objects, answered snapshots, and pagination; in a real browser also reload and check latest version, answered state, and no repeat sends.
 
@@ -328,7 +337,7 @@
 
 - `@MainActor` does not serialize Swift Testing (2026-11-06, #2025). Async `@Test`s interleave at await; the old real-WebView suite lacked `.serialized`, and mixed execution with the security suite timed out loading the network-positive-control page. Declare resource suites `@Suite(.serialized)` and validate the two WebKit suites in separate batches. Preserve original page-wait bounds, network positive controls, and zero-connection assertions; no extra time or skipped controls to pass.
 
-- Network-isolation regression listeners can also be probed by Agent port discovery (2026-11-06, #2025). `server/internal/node/ports.go` finds listeners in Agent process trees and sends `GET /`, `User-Agent: persona-ports` to actual bind addresses; another loopback address does not guarantee isolation. Attribute the noise only after an independent listener without WebView receives the same requests. Isolate only this task's test processes, retaining reachable-network controls and zero-new-connection assertions. Do not filter by UA or stop/change real node; preserve original failures.
+- Network-isolation regression listeners can also be probed by Agent port discovery (2026-11-06, #2025). `server/internal/node/machineops/ports_rpc.go` finds listeners in Agent process trees and sends `GET /`, `User-Agent: persona-ports` to actual bind addresses; another loopback address does not guarantee isolation. Attribute the noise only after an independent listener without WebView receives the same requests. Isolate only this task's test processes, retaining reachable-network controls and zero-new-connection assertions. Do not filter by UA or stop/change real node; preserve original failures.
 - JVM loopback mocks have the same port-discovery exposure (#6181): an independent listener received a resident probe while unrelated MockWebServer tests timed out or counted an extra request. Run offline JVM-only suites in a private user/network namespace with its own loopback; keep test servers and clients together, without filtering requests or changing the resident node. Set `GRADLE_USER_HOME` and Java's `user.home` explicitly to the existing development directories: mapping the namespace UID to root otherwise makes the JVM choose an inaccessible root home even when the shell's `HOME` is unchanged. Database-backed native UI fixtures still need their real routed connectivity and are verified separately.
 
 - Queued HTTP mocks need a private network when resident port discovery is active (2026-11-07, #5837). A probe can consume a MockWebServer response before the test's request, causing different tests to wait until their original read timeout. On Linux, run the same tests under `unshare -rn`, bring loopback up, and retain their assertions and deadlines; separate JVMs or lower worker counts do not isolate sockets. A mapped-root namespace also changes Java's default home, so set `-Duser.home` and `ANDROID_USER_HOME` to private temporary directories. Give it a private `GRADLE_USER_HOME` seeded with dependency caches but without lock files or daemon configuration: shared cache-lock coordination sockets are outside its network namespace. Inspect the current Gradle failure stage before reading test XML, which may be left over from a previous run. For offline Robolectric tests, provide cached public runtime jars through `robolectric.offline` and `robolectric.dependency.dir`; Gradle's `--offline` does not configure Robolectric's own resolver. Do not change production timeouts, filter away probe requests, or stop someone else's resident node.
@@ -542,6 +551,10 @@ Gradle then called the tests up to date and skipped them. A deliberately broken 
 
 **To check the setup**, break one rule on purpose and confirm the binding tests fail before trusting them.
 
+Run `scripts/ci/core.sh` and `:core:rustcore:test` serially in a checkout (#51759). The Gradle host build writes to
+the same Cargo debug directory. Cargo can finish linking the tests, then rustdoc can lose an `--extern` library
+while the other build replaces it. A missing JNI rlib at that point does not necessarily mean a missing dependency.
+
 ## Linux shows a child still in exec with an empty environment (2026-12-08, #25627)
 
 `exec.Cmd.Start` returns once the child has started its `exec`, not once it has finished: on Linux, for some
@@ -583,7 +596,7 @@ What a hit would save, measured the same day with the build already cached (110 
 guard packages check-fast runs on every server change took 12 s uncached and 1 s cached, and its guard tests 10 to
 14 s uncached. Only packages the change did not reach can hit at all: the edited package and every package that imports
 it get a new test binary and run again. Caching also changes the run itself: `go test` passes `-test.testlogfile` only
-when the result may be cached, and `internal/modules/office/office` failed only in that mode, because a test that lowered the file size
+when the result may be cached, and the Office generator tests (now in `extensions/office`) failed only in that mode, because a test that lowered the file size
 limit also cut off that log (#8962, fixed by #8968).
 
 - Keep `-count=1` in every command whose result is reported as verification, and in any new entry point. A plain
@@ -662,6 +675,20 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 - `scripts/ci/scripts.sh` expects Python 3.11 or later with `scripts/ci/requirements.txt` (PyYAML, Pillow, jsonschema, tzdata) and `actionlint` (CI: `go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12`). Xcode's `/usr/bin/python3` (3.9, no PyYAML) fails about twenty suites for reasons unrelated to the change; use a venv first on PATH.
 - `scripts/ci/apple.sh` refuses anything but Xcode 26.0.x (`DEVELOPER_DIR` defaults to `/Applications/Xcode_26.0.1.app`) and creates its own stock 26.0 simulator. On a Mac with only a newer Xcode, run a copy kept outside the repository that changes only those two things (drops the version check, picks the simulator runtime matching the selected Xcode's SDK) and sources the worktree's `common.sh`; every other step runs as written. Say in the PR which Xcode ran it.
 - The wire-types ratchet (`scripts/ci/wire_types_ratchet.py`) used to spawn `go test -count=1 -run ^TestEmit$ ./internal/archguard/wirecount/` from inside the Python comparison. Every local `merge-pr.sh` run (`merge_wire_types.py` counts the merge result and the base), every direct ratchet or `--update` run and every Python suite run on a Mac with Go on `PATH` therefore compiled the counter and rewrote the shared `go-build` cache (a cold rebuild is about 100 MiB for this package; after a cache cleanup the regeneration was visible several times a day). The Go counter already emitted its JSON document to `WIRE_COUNTS_OUT`; #23480 added the matching Python backend: `--counts-file` or `WIRE_COUNTS_FILE` reads that document and runs the identical comparison with no Go process. The Go backend stays the default for `guards.sh`, the scripts lane and the merge gate, so CI strictness is unchanged; a machine that must not compile Go produces the artifact on a Go-capable gate runner and points the ratchet at it. The Go-backed `CounterTests`/`MergeGateTests` still enable themselves when `go` is on `PATH`; on a Mac, check the no-Go path with `scripts/test/test_wire_ratchet_backend.py` and the `RatchetTests` under a `PATH` that has no Go.
+
+## "The module never becomes ready" in a switch test: read the extension host's log first (2026-12-28, #45504)
+
+A module view with an empty `loaded` and `restart_required: true` looks like one product bug. Here it was three fixture
+faults, and the host's log named two of them at once, but the fixtures passed no `Logf`.
+
+- `restart_required` compares the saved choices with those the service started with. Give the service (`ModulesOff`) and
+  the extension host (`Modules`) the same startup choices, as `assistant/main.go` does.
+- A test market signs with a throwaway key, so its packages are not trusted and get a sandbox. Without bubblewrap they
+  never start. Save `on: {<id>: false}` in `extension_sandbox`, but not `seeded`: that reads as an older installation
+  and keeps upgrade-only modules on.
+- Do not stand a market binary in for a compiled built-in with `BuiltinExecutable`. The version check refuses it when
+  the two versions differ, and every other built-in gets the wrong program too. Install the package instead.
+- An opt-in module is turned on by naming it in `enabled`. Leaving it out of `disabled` keeps it off.
 
 ## Test database setup (2026-11-10, #2786)
 
@@ -783,6 +810,18 @@ Run `scripts/ci/wire_types_ratchet.py` alongside the generator and fixture check
 The model reset fixture passed with `true`, `false` and `null` while the merge gate rejected the generated `*bool`.
 Reference a named `x-tristate` boolean from the nullable field to keep the closed Go type and the same JSON values.
 
+## Check the JSON shape of a Rust enum, not just its vocabulary (#52322)
+
+Serde can decode `{"question":null}` as a unit variant even when the contract requires the string `"question"`.
+Decode the string before matching the enum and test both forms. Otherwise a malformed interaction can gain actions.
+
+## Compare page identity separately from a Desktop route (#52246)
+
+A missing `route` in the deep-link fixture makes no assertion about Desktop. For example, a Live Activity row
+names a session without a route expectation, but Desktop still builds a route for it. Check the complete page
+first, then the pinned routes and refusals. Compare the other routes with Desktop itself, not a reconstructed
+hub path: the two query encoders disagree on `~` and `*`.
+
 ## Live-only Go tests need their own compile pass (2026-11-11, #4654)
 
 Ordinary `go test` and CI do not include `//go:build herdrlive`, so a node helper signature change can leave live-only callers uncompilable while every default test stays green. After changing such a signature, compile the whole node test package with `go test -c -tags herdrlive -o /tmp/node-live.test ./internal/node`; `-run` selects which test executes but does not reduce which source files must compile. Run the live tests themselves only on demand in an isolated herdr session, never against the working one.
@@ -820,6 +859,15 @@ the call weighs before it sends it on), then trigger what it races with. A longe
 seeded their agent (which lists the sessions, and listing scans for the pane's data directory) and only then stubbed
 the clock and the scan, so the real scan recorded the real time and the earlier stubbed time never passed the rescan
 limit; both failed on every run (#17724, fixed by #17739).
+
+## `ctx, cancel := …` can write to the variable a goroutine reads (2026-12-30, #50659)
+
+At the top level of a function `ctx, cancel := context.WithTimeout(ctx, …)` declares only `cancel` and sets the parameter
+`ctx`. A goroutine started above it that uses `ctx` reads that same variable, so it may go by the shorter context. The
+tests passed, since both contexts carry the same values, and no lane runs these packages under `-race`. Give the second
+context a name of its own, run `go test -race` for a new goroutine, and keep a test that fails without the detector: a
+context's `fmt.Sprint` names what it is derived from, and `runtime.GOMAXPROCS(1)` lets the function get to the write first
+(`TestStartBotChatGoesByTheContextOfItsRequest`).
 
 ## Take a baseline after the background work already scheduled (2026-12-01, #19497, #19483, #19484)
 
@@ -1066,8 +1114,8 @@ Retain strict checks for the complete target set, existing modules, artifact pat
 ## Go tests requiring macOS built-in commands (2026-11-02)
 
 - The Messages reader needs SQLite with JSON output. For a portable run, install `sqlite3` on PATH and use the
-  synthetic home under `server/extensions/imessage/reader/testdata/home`. From `server/`, run
-  `go test -count=1 ./internal/connector/conformance/imessagetest`. The opt-in parity writer requires SQLite.
+  synthetic home under `extensions/imessage/testdata/home`. From `extensions/imessage/`, run
+  `go test -count=1 ./...` (and from `server/`, `go test -count=1 ./internal/connector/conformance/imessagetest`).
 - `sqlite3 -json` prints nothing for no rows, not `[]`; check empty before parsing.
 
 ## Go tests dependent on time of day (2026-11-03, #656, #664)
@@ -1534,6 +1582,14 @@ To check that a failure is this, move `dev.json` aside in the app's data contain
 
 - A hosted test can install its app and establish the test-manager session yet never receive a PID from the app-launch request (#2671). Keep that distinct from a test assertion or a later shutdown error. Compare launch options with a passing run before changing them: `wait_for_debugger=1` also occurs in successful XCTest launches. Capture only the owned synthetic app and simulator's launch metadata within the original readiness window, with bounded time and output. An empty or unavailable diagnostic does not establish a cause, and adding diagnostics does not prove the launch fault is repaired.
 
+## Measuring a storage backlog on a worker thread (#52280)
+
+- A thread-local allocator on the dispatching thread misses the worker's allocations. Queue a fixed burst first and
+  run the real worker on the metered thread. Separately race live producers against a disk reader. Count actual
+  replacements and syncs, not requests: consecutive saves can replace a pending value even without group commit.
+  Check that competing writers really completed syncs. To reproduce slow storage, delay the real sync calls rather
+  than replacing them, and keep the original queue timeout.
+
 ## Warm allocation measurements need one processor (2026-11-10, #3390)
 
 - Disabling GC preserves `sync.Pool` contents but does not keep a goroutine on the processor whose private pool was warmed. A switch during a byte-allocation measurement can charge a cold JSON encoder's buffer growth to the operation. Measure an explicitly warmed steady state with `GOMAXPROCS(1)` during the window and restore it afterward, as `testing.AllocsPerRun` does. Check warm-up errors and retain the original byte limit; a historical extra-copy implementation measured by the same helper must still fail that limit. This isolates the measurement from processor migration, not from unrelated allocating goroutines: do not run these process-wide measurements in parallel.
@@ -1604,7 +1660,7 @@ To check that a failure is this, move `dev.json` aside in the app's data contain
   the shared socket paths, and mutating a `Node`'s home field after construction does not move them either. Guard the
   test binary's environment and resolved socket paths directly (for example `TestNodeTestsRunUnderThrowawayHome` in
   `server/internal/node/test_home_isolation_test.go` and `testhome.Main` guards in `nodecmd` and `noderunner`).
-- A temporary HOME does not keep a real node to its own transcripts (#8129). Besides its own config directory, a node takes the `CLAUDE_CONFIG_DIR` of every running claude process of the user (`server/internal/node/claudedirs.go`), so an end-to-end check that runs `personad node --stdio` beside the developer's own claudes lists their transcripts too, read-only, and can match sessions it never made. Pick out the run's own sessions (by ID, folder or engine, as `integrations/paseo/e2e/run.mjs` does), or run the node with the session scope (`PERSONA_NODE_SESSION_DIR`, as `integrations/paseo/e2e/codex.mjs` does) when every session it should see is under one folder. Keeping the node from that scan is no fix either: tried for the Paseo e2e (an environment switch, since dropped), it changed the node's timing enough that races elsewhere (the node tying a message's echo before the runtime's list named its transcript, a check reading the list before the node pushed it after the bridge left) failed four runs in five on Paseo 0.15.4, where the same bridge with the scan on passed five of five.
+- A temporary HOME does not keep a real node to its own transcripts (#8129). Besides its own config directory, a node takes the `CLAUDE_CONFIG_DIR` of every running claude process of the user (`server/internal/node/machineops/claude_dirs.go`), so an end-to-end check that runs `personad node --stdio` beside the developer's own claudes lists their transcripts too, read-only, and can match sessions it never made. Pick out the run's own sessions (by ID, folder or engine, as `integrations/paseo/e2e/run.mjs` does), or run the node with the session scope (`PERSONA_NODE_SESSION_DIR`, as `integrations/paseo/e2e/codex.mjs` does) when every session it should see is under one folder. Keeping the node from that scan is no fix either: tried for the Paseo e2e (an environment switch, since dropped), it changed the node's timing enough that races elsewhere (the node tying a message's echo before the runtime's list named its transcript, a check reading the list before the node pushed it after the bridge left) failed four runs in five on Paseo 0.15.4, where the same bridge with the scan on passed five of five.
 
 ## Fleet Live Activity tests need a live request and prompt waits (2026-11-18, #9693)
 
@@ -1870,7 +1926,43 @@ A runner reports its CLI's exit first, then writes its exit evidence and removes
 that report on at once, and a stop that returned on it left the runner writing under `run/runners` while the test
 removed its home: `shortTempDir cleanup: … directory not empty`. How often depends on the disk, since the evidence is
 synced: none in 150 runs with `/tmp` in memory, one in ten on ext4. A stop that promises the process is gone therefore
-waits for two signals, `exited` and then `cleaned` (`ReportExit`, `W123StopAndWait`), and a process stays in
-`liveAssistants` until the second. To hold a real runner between the two in a test, connect to its control socket and
+waits for two signals, `exited` and then `cleaned` (`ReportExit`, `StopAndWait`), and a process stays among
+the live ones (`EachLive`) until the second. To hold a real runner between the two in a test, connect to its control socket and
 say nothing: it waits for that controller before it cleans up (`end_runner_test.go` in
 `server/internal/node/integration/sessionops`). A longer run on a fast disk proves nothing.
+
+## A cache saved only after a pass can never start (2026-12-28)
+
+The hosted server jobs saved their Go build cache under `if: success()`. From nothing, `go vet` alone outlasted its 600 s
+and the test shards their limits, so no job passed, none saved, and the next run started from nothing again: all 28 server
+jobs of four daily runs restored no cache. Raising limits (#28111, #28119) did not end it, since the tree kept growing.
+
+- Go's build cache is addressed by content, so a failed or stopped run's entries are safe to keep: save under `always()`.
+  A `go vet` stopped after 60 s left 657 of about 1,140 compiled packages, and the next run compiled only the other 484.
+- A cache nobody hits is silent. Look for `Cache not found` in the restore step before tuning anything after it.
+- Go caches compiled packages, never a linked test binary. A `go test -list '^$'` to warm up links every binary and the test
+  run links it again; `go list -export -test` compiles the same and links nothing.
+- Checks and tests in one job hide each other: `node` and `other` ran no shard at all in those four runs, because a check
+  before it failed or timed out each time. In the same way one unformatted file ended the build lane before it compiled
+  anything, so the lane checks formatting last.
+
+## Desktop Link receipts: the sanitizer reads any `/…` as a path, and load starves the group observer (2026-12-31, #8724)
+
+`sanitize()` in `desktop/scripts/link-real-common.mjs` treats every `/` that starts a run of path characters as a local
+path, wherever it sits. A digest key `setup/setup.html` became `setup<path>`, two such keys collided and
+`sanitizeJSON` refused to write the receipt; `persona-setup://app/setup.html` became `persona-setu<path>`. Record such
+facts as booleans (`fromSetupPage`) or path segments (`["bin", "persona-link"]`), never as slash-joined text. Sanitize
+each record once: a second pass reads an earlier `<run>/home/…` as the new path `/home/…`.
+
+`runCaptured`'s owned-group check is a fresh Node process that scans `/proc`, bounded by `closeGrace` (default 1 s).
+At a load average of about 500 on 96 cores, it was stopped before its first scan, so `git rev-parse` reported "owned
+process group was not observed empty" with no remaining PIDs. Give captured commands a generous `closeGrace`. An empty
+group answers at once, so normal runs are not slowed. A failure with no `remaining` list is the observer, not a leak.
+
+## The real-Link check's expectations come from the host (2026-12-31, #51565)
+
+`persona-link status` asks `systemctl` only where `/run/systemd/system` exists, so a host without systemd sends the
+double no call. Derive expected calls from that fact; never fix a count. To test the branch here,
+`xvfb-run -a bwrap --dev-bind / / --tmpfs /run/systemd -- node desktop/scripts/link-real-smoke.mjs` hides systemd.
+On a loaded computer `git status` of the whole tree outlasted 60 s and was stopped, so give captured commands room.
+A relative `WAYLAND_DISPLAY` names a socket in `XDG_RUNTIME_DIR`: an isolated environment that keeps one must keep both.

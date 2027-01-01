@@ -39,23 +39,34 @@ export function cx(...c: (string | false | null | undefined)[]) {
   return c.filter(Boolean).join(" ");
 }
 
+/** A bare font-size utility (`text-xs`, `text-meta`, an arbitrary px or rem size, with an optional `/leading`), not a color (`text-ink`)
+ *  nor one behind a variant (`sm:text-sm`). */
+const TEXT_SIZE_CLASS = /(?:^|\s)!?text-(?:xs|sm|base|lg|[2-9]?xl|body|meta|label|submeta|tree-row|card-title|\[(?:length:)?\d+(?:\.\d+)?(?:px|rem|em)\])(?:\/\S+)?(?=\s|$)/;
+
+/** Whether `className` names its own font size. */
+export function hasTextSize(className: string | undefined): boolean {
+  return Boolean(className) && TEXT_SIZE_CLASS.test(className!);
+}
+
+/** `base` unless the caller's `className` names its own size: joined, both would apply and the stylesheet's order, not
+ *  the caller, would decide which one wins. */
+export function textSize(base: string, className: string | undefined): string {
+  return hasTextSize(className) ? "" : base;
+}
+
 /** The light that passes over a `chat-shimmer` label (styles.css): last in the label, with the label's own words. */
 export function ShimmerBand({ text }: { text: string }) {
   return <span aria-hidden className="chat-shimmer-band" data-text={text} />;
 }
 
-// A light sweep across a label: work in progress.
+// A light sweep across a label: work in progress. Reuses the compositor-only `.chat-shimmer` + `ShimmerBand`
+// transforms so loading and preparing labels never restyle or paint on the main thread 60 times a second.
 export function Shimmer({ children, className = "" }: { children: React.ReactNode; className?: string }) {
+  const text = typeof children === "string" || typeof children === "number" ? String(children) : null;
   return (
-    <span
-      className={`bg-clip-text text-transparent ${BUSY_MOTION} ${className}`}
-      style={{
-        backgroundImage: "linear-gradient(90deg, var(--ink-3) 35%, var(--ink) 50%, var(--ink-3) 65%)",
-        backgroundSize: "200% 100%",
-        animation: "shimmer-text 1.4s linear infinite",
-      }}
-    >
+    <span className={cx("inline-block max-w-full text-ink-3", text !== null && "chat-shimmer", className)}>
       {children}
+      {text !== null && <ShimmerBand text={text} />}
     </span>
   );
 }
@@ -92,7 +103,7 @@ export function Loading({ label = t("common.loading") }: { label?: string }) {
   return (
     <div role="status" className="flex items-center gap-2.5">
       <PixelGrid />
-      <Shimmer className="text-[13px] font-medium">{label}</Shimmer>
+      <Shimmer className="text-meta font-medium">{label}</Shimmer>
     </div>
   );
 }
@@ -122,7 +133,7 @@ export function StatePill({ state, awaiting = false, waiting = false, dot = true
   const reply = awaiting && state === "idle";
   const bg = waiting && state === "working";
   return (
-    <span className={`inline-flex min-h-5 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] leading-tight font-medium ${reply ? "bg-field text-green" : bg ? "bg-field text-ink-2" : tone[state]}`} data-bg-waiting={bg || undefined} data-state-pill="">
+    <span className={`inline-flex min-h-5 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-submeta leading-tight font-medium ${reply ? "bg-field text-green" : bg ? "bg-field text-ink-2" : tone[state]}`} data-bg-waiting={bg || undefined} data-state-pill="">
       {dot && (state === "working" || state === "needs_you") && <StatusMark state={state} size="sm" label={false} waiting={bg} />}
       {reply ? stateName("awaits_reply") : bg ? stateName("bg_waiting") : STATE_LABEL[state]}
     </span>
@@ -248,13 +259,14 @@ export function Button({
   [key: `data-${string}`]: string | boolean | undefined;
   /** `data-testid`, for the tests and screenshot scripts that press it. */
   testId?: string;
-  /** "sm": 28 px tall (a row of actions inside a card, as the error notice's). A height in `className` does not win
-   *  over the 32 px one here: the classes are joined, not merged, and the stylesheet's order decides. */
+  /** "sm": 28 px tall with 12 px (`text-label`) words (a row of actions inside a card, as the error notice's); otherwise
+   *  32 px and 13 px (`text-meta`). A font size in `className` replaces the base one; a height in it does not win over
+   *  the base height: those classes are joined, not merged, and the stylesheet's order decides. */
   size?: "sm";
   /** The button, for a page that hands the focus back to it (not the link's: `href` draws an <a>). */
   ref?: React.Ref<HTMLButtonElement>;
 }) {
-  const base = cx("button-press inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-control py-1 text-[12.5px] font-medium", buttonHorizontalPadding(className), size === "sm" ? "min-h-7" : "min-h-8");
+  const base = cx("button-press inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-control py-1 font-medium", textSize(size === "sm" ? "text-label" : "text-meta", className), buttonHorizontalPadding(className), size === "sm" ? "min-h-7" : "min-h-8");
   if (href && !disabled && !busy) {
     // an <a> is never :enabled, so the link has its own hover / press
     const links: Record<BtnTone, string> = {
@@ -325,7 +337,7 @@ export type PillTone = "accent" | "green" | "red" | "orange" | "outline";
  *  else uses `Pill`, so there is one pill in the product and not one per view. */
 export function pillClass({ tone, size, wrap }: { tone?: PillTone; size?: "sm"; wrap?: boolean } = {}): string {
   return cx(
-    "items-center rounded-full text-[11px] font-medium",
+    "items-center rounded-full text-submeta font-medium",
     size === "sm" ? "px-1" : "px-1.5",
     wrap ? "min-h-5 max-w-full whitespace-normal break-words py-0.5 leading-tight" : "min-h-5 shrink-0 whitespace-nowrap py-0.5 leading-tight",
     tone === "accent" ? "bg-accent-tint text-accent-ink" : tone === "green" ? "bg-green-tint text-green" : tone === "red" ? "bg-red-tint text-red" : tone === "orange" ? "bg-orange-tint text-orange" : tone === "outline" ? "border border-line" : "bg-inset text-ink-2 shadow-hairline",
@@ -378,7 +390,7 @@ export function Switch({ on, onChange, disabled, label, className, describedBy, 
 }
 
 export function Kbd({ children }: { children: React.ReactNode }) {
-  return <kbd className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-[5px] bg-surface px-1 font-sans text-[10px] text-ink-3 shadow-hairline">{children}</kbd>;
+  return <kbd className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-[5px] bg-surface px-1 font-sans text-submeta leading-none text-ink-3 shadow-hairline">{children}</kbd>;
 }
 
 // Height-animating disclosure (grid 0fr → 1fr), the expand grammar every Beautiful UI trace uses.
@@ -393,7 +405,7 @@ export function Kbd({ children }: { children: React.ReactNode }) {
  *  not every Agent (with 400 Agents its folded groups kept about 8,800 elements, laid out on every page switch). The
  *  groups in it then miss a "Collapse / Expand all" while it is folded; opened, it has them take the last one
  *  (`FoldMissed`, lib/fold-all.ts, #7440). */
-export function Collapse({ open, children, className = "", clipClassName = "", lazy: lazyProp, unclipped = false, sidebarFold = false }: { open: boolean; children: React.ReactNode; className?: string; clipClassName?: string; lazy?: boolean; /** Once open and still, the content isn't clipped: sticky headers inside it stick to the scroller, not to this box. */ unclipped?: boolean; /** Sidebar groups fold by clipping fully visible content, with the shared sidebar timing; lazy by default. */ sidebarFold?: boolean }) {
+export function Collapse({ open, children, className = "", clipClassName = "", lazy: lazyProp, unclipped = false, sidebarFold = false, onSettled }: { open: boolean; children: React.ReactNode; className?: string; clipClassName?: string; lazy?: boolean; /** Once open and still, the content isn't clipped: sticky headers inside it stick to the scroller, not to this box. */ unclipped?: boolean; /** Sidebar groups fold by clipping fully visible content, with the shared sidebar timing; lazy by default. */ sidebarFold?: boolean; /** Called once a fold transition settles (via transitionend or its fallback timer). */ onSettled?: (open: boolean) => void }) {
   const lazy = lazyProp ?? sidebarFold;
   const [moving, setMoving] = useState(false);
   const mounted = collapseMounted(lazy, open, moving && !open);
@@ -409,6 +421,13 @@ export function Collapse({ open, children, className = "", clipClassName = "", l
     if (open && lazy && !moving) setLaidOut(false);
   }
   const settle = () => setMoving(false);
+  const onSettledRef = useRef(onSettled);
+  onSettledRef.current = onSettled;
+  const wasMoving = useRef(false);
+  useEffect(() => {
+    if (wasMoving.current && !moving) onSettledRef.current?.(open);
+    wasMoving.current = moving;
+  }, [moving, open]);
   useEffect(() => {
     if (!moving) return;
     const t = setTimeout(settle, 450); // transitionend may not come (hidden tab, interrupted, no change in height)
@@ -1101,7 +1120,7 @@ function MenuPanel({
       {more.up && <div aria-hidden data-menu-more="up" className="pointer-events-none sticky top-0 z-20 -mb-6 h-6 bg-linear-to-b from-surface to-transparent" />}
       {search && <div data-menu-search className="sticky top-0 z-20 bg-surface p-1">{search}</div>}
       {topSlot && <div ref={topSlotRef} data-menu-top-slot className="p-1" onFocusCapture={onTopSlotFocus}>{topSlot}</div>}
-      {header && <div className={cx("px-2 pt-1.5 pb-1 text-[10.5px] font-medium tracking-[0.06em] text-ink-3", !headerAsWritten && "uppercase")}>{header}</div>}
+      {header && <div className={cx("px-2 pt-1.5 pb-1 text-submeta font-medium tracking-[0.06em] text-ink-3", !headerAsWritten && "uppercase")}>{header}</div>}
       <div className="relative">
         {/* the highlight and the rows: the menu's 14 px corner less its 4 px padding (10 px), so a lit end row's
             corners run parallel to the menu's */}
@@ -1111,60 +1130,62 @@ function MenuPanel({
           style={{ top: box?.top ?? 0, height: box?.height ?? 0, opacity: box ? 1 : 0, transition: `top 110ms ${EASE}, height 110ms ${EASE}, opacity 80ms ease` }}
         />
         {loading && (
-          <div className="relative z-10 flex h-8 items-center gap-2 px-2 text-[12.5px] text-ink-3 pointer-coarse:min-h-11">
+          <div className="relative z-10 flex h-8 items-center gap-2 px-2 text-meta text-ink-3 pointer-coarse:min-h-11">
             <Spinner size={12} />
             {t("ui-atoms.menu_loading")}
           </div>
         )}
-        {loadError && <div role="alert" className="relative z-10 px-2 py-1.5 text-[12px] break-words whitespace-pre-wrap text-red">{loadError}</div>}
-        {!loading && !loadError && depth > 0 && items.length === 0 && <div className="relative z-10 flex h-8 items-center px-2 text-[12.5px] text-ink-3 pointer-coarse:min-h-11">{t("ui-atoms.menu_empty")}</div>}
-        {items.map((it, i) => [
-          it.divider && i > 0 && <div key={`${it.key}-sep`} role="separator" className="mx-1 my-1 h-px bg-line" />,
-          it.heading ? (
-            <div
-              key={it.key}
-              ref={(el) => {
-                els.current[i] = el;
-              }}
-              role="presentation"
-              className="relative z-10 px-2 pt-1.5 pb-1 text-[10.5px] font-medium tracking-[0.06em] text-ink-3 uppercase"
-            >
-              {it.label}
-            </div>
-          ) : it.note ? (
-            <NoteRow
-              key={it.key}
-              item={it}
-              refCb={(el) => {
-                els.current[i] = el;
-              }}
-            />
-          ) : renaming === it.key && it.rename ? (
-            <RenameRow
-              key={it.key}
-              item={it}
-              busy={busy === it.key}
-              onCommit={(name) => onRename(it, name)}
-              onCancel={onCancelRename}
-              refCb={(el) => {
-                els.current[i] = el;
-              }}
-            />
-          ) : (
-            <MenuRow
-              embedded={Boolean(embedded)}
-              key={it.key}
-              item={it}
-              asking={confirming === it.key}
-              working={busy === it.key}
-              refCb={(el) => {
-                els.current[i] = el;
-              }}
-              onHover={() => !it.disabled && onHover(i)}
-              onChoose={() => onChoose(i)}
-            />
-          ),
-        ])}
+        {loadError && <div role="alert" className="relative z-10 px-2 py-1.5 text-label break-words whitespace-pre-wrap text-red">{loadError}</div>}
+        {!loading && !loadError && depth > 0 && items.length === 0 && <div className="relative z-10 flex h-8 items-center px-2 text-meta text-ink-3 pointer-coarse:min-h-11">{t("ui-atoms.menu_empty")}</div>}
+        {items.map((it, i) => {
+          const heading = it.section ?? (it.heading ? it : undefined);
+          return [
+            it.divider && i > 0 && <div key={`${it.key}-sep`} role="separator" className="mx-1 my-1 h-px bg-line" />,
+            heading && (
+              <div
+                key={`${it.key}-heading`}
+                ref={it.heading ? (el) => { els.current[i] = el; } : undefined}
+                role="presentation"
+                className={cx("relative z-10 px-2 pt-1.5 pb-1 text-submeta font-medium text-ink-3", heading.lead ? "flex items-center gap-1.5" : "tracking-[0.06em] uppercase")}
+              >
+                {heading.lead}{heading.label}
+              </div>
+            ),
+            it.heading ? null : it.note ? (
+              <NoteRow
+                key={it.key}
+                item={it}
+                refCb={(el) => {
+                  els.current[i] = el;
+                }}
+              />
+            ) : renaming === it.key && it.rename ? (
+              <RenameRow
+                key={it.key}
+                item={it}
+                busy={busy === it.key}
+                onCommit={(name) => onRename(it, name)}
+                onCancel={onCancelRename}
+                refCb={(el) => {
+                  els.current[i] = el;
+                }}
+              />
+            ) : (
+              <MenuRow
+                embedded={Boolean(embedded)}
+                key={it.key}
+                item={it}
+                asking={confirming === it.key}
+                working={busy === it.key}
+                refCb={(el) => {
+                  els.current[i] = el;
+                }}
+                onHover={() => !it.disabled && onHover(i)}
+                onChoose={() => onChoose(i)}
+              />
+            ),
+          ];
+        })}
       </div>
       {failure && (
         <div role="alert" className="mx-1 mt-1 max-h-28 overflow-y-auto border-t border-line px-1 pt-1.5 pb-1 text-submeta break-words whitespace-pre-wrap text-red">
@@ -1185,7 +1206,7 @@ function MenuRow({ item: it, embedded, asking, working, refCb, onHover, onChoose
   // A confirm-gated row is red only once it is actually asking; `danger` stays red at rest (#27077).
   const dangerNow = it.danger || (asking && Boolean(it.confirmDanger));
   const accentNow = Boolean(it.accent) && !dangerNow;
-  const tag = it.tag && <span className="ml-1.5 inline-block rounded-[5px] bg-ai-tint px-1.5 align-[1px] text-[10.5px] leading-[1.5] font-medium whitespace-nowrap text-ai">{it.tag}</span>;
+  const tag = it.tag && <span className="ml-1.5 inline-block rounded-[5px] bg-ai-tint px-1.5 align-[1px] text-submeta leading-[1.5] font-medium whitespace-nowrap text-ai">{it.tag}</span>;
   return (
     <button
       id={rowId}
@@ -1203,10 +1224,11 @@ function MenuRow({ item: it, embedded, asking, working, refCb, onHover, onChoose
       onMouseEnter={onHover}
       onClick={onChoose}
       className={cx(
-        "relative z-10 flex w-full items-center gap-2 rounded-[10px] px-2 pointer-coarse:min-h-11 text-left text-[12.5px]",
+        // one size for every row, embedded or not (13 px): a second size class here would collide with it
+        "relative z-10 flex w-full items-center gap-2 rounded-[10px] px-2 pointer-coarse:min-h-11 text-left text-meta",
         // a greyed row's explanation is often why it is greyed: only what surrounds it fades
         detail ? "menu-why" : "disabled:opacity-40",
-        embedded ? "min-h-11 py-1.5 text-meta" : it.wrap || detail ? "min-h-8 py-1.5" : "h-8",
+        embedded ? "min-h-11 py-1.5" : it.wrap || detail ? "min-h-8 py-1.5" : "h-8",
         embedded && it.submenu && "sticky bottom-0 bg-surface",
         dangerNow ? "text-red" : accentNow ? "text-mode-acts" : it.dim ? "text-ink-2" : "text-ink",
         asking && "bg-red-tint font-medium",
@@ -1219,18 +1241,18 @@ function MenuRow({ item: it, embedded, asking, working, refCb, onHover, onChoose
       {detail ? (
         // label over its explanation, both wrapping: the explanation never pushes the label (or the check) off the row
         <span className="min-w-0 flex-1">
-          <span className="block break-words">{label}{tag}</span>
+          <span lang={it.lang} className={cx("block break-words", it.systemFont && "font-system")}>{label}{tag}</span>
           <span id={detailId} className="mt-0.5 block text-submeta leading-snug break-words whitespace-pre-line text-ink-3">{detail}</span>
         </span>
       ) : (
-        <span className={cx("min-w-0 flex-1", it.wrap ? "break-all" : "truncate", it.mono && "font-mono")}>{label}{tag}</span>
+        <span lang={it.lang} className={cx("min-w-0 flex-1", it.wrap ? "break-all" : "truncate", it.mono && "font-mono", it.systemFont && "font-system")}>{label}{tag}</span>
       )}
       {it.state && <StatePill state={it.state} />}
-      {!working && !!it.badge && <span data-menu-badge aria-hidden={it.badgeLabel ? true : undefined} className={cx("flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10.5px] font-semibold whitespace-nowrap tabular-nums", it.badgeTone === "neutral" ? "text-ink-2" : "text-status-needs-ink")}>{it.badge > 99 ? "99+" : it.badge}</span>}
+      {!working && !!it.badge && <span data-menu-badge aria-hidden={it.badgeLabel ? true : undefined} className={cx("flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-field px-1 text-submeta font-semibold whitespace-nowrap tabular-nums", it.badgeTone === "neutral" ? "text-ink-2" : "text-status-needs-ink")}>{it.badge > 99 ? "99+" : it.badge}</span>}
       {!working && !!it.badge && it.badgeLabel && <span className="sr-only">{it.badgeLabel}</span>}
-      {working ? <Spinner size={12} /> : it.hint && <span className="shrink-0 text-[11px] text-ink-3">{it.hint}</span>}
+      {working ? <Spinner size={12} /> : it.hint && <span className="shrink-0 text-submeta text-ink-3">{it.hint}</span>}
       {it.checked !== undefined && <Icon name="check" size={13} stroke={2.5} className={cx("shrink-0", it.checked ? "text-ink" : "invisible")} />}
-      {accel && !working && <span aria-hidden className={cx("w-3.5 shrink-0 text-center text-[11px]", dangerNow ? "" : "text-ink-3")}>{accel}</span>}
+      {accel && !working && <span aria-hidden className={cx("w-3.5 shrink-0 text-center text-submeta", dangerNow ? "" : "text-ink-3")}>{accel}</span>}
       {(it.submenu || it.children) && <Icon name="chevron" size={12} className="-rotate-90 text-ink-3" />}
     </button>
   );
@@ -1239,9 +1261,9 @@ function MenuRow({ item: it, embedded, asking, working, refCb, onHover, onChoose
 /** A line to read (#4054): the label wraps at word breaks, the hint (a number, a unit) stays whole at its end. */
 function NoteRow({ item: it, refCb }: { item: MenuItem; refCb: (el: HTMLElement | null) => void }) {
   return (
-    <div ref={refCb} data-menu-note className="relative z-10 flex items-baseline gap-2 px-2 py-1.5 text-[12.5px] leading-relaxed text-ink">
+    <div ref={refCb} data-menu-note className="relative z-10 flex items-baseline gap-2 px-2 py-1.5 text-meta leading-relaxed text-ink">
       <span className="min-w-0 flex-1 break-words">{it.label}</span>
-      {it.hint && <span className="shrink-0 text-[11px] whitespace-nowrap text-ink-3 tabular-nums">{it.hint}</span>}
+      {it.hint && <span className="shrink-0 text-submeta whitespace-nowrap text-ink-3 tabular-nums">{it.hint}</span>}
     </div>
   );
 }
@@ -1283,7 +1305,7 @@ function RenameRow({ item, busy, onCommit, onCancel, refCb }: { item: MenuItem; 
         } else e.stopPropagation();
       }}
       className={cx(
-        "h-7 min-w-0 flex-1 rounded-[6px] bg-inset px-2 text-[12.5px] text-ink outline-none placeholder:text-ink-3 pointer-coarse:h-9",
+        "h-7 min-w-0 flex-1 rounded-[6px] bg-inset px-2 text-meta text-ink outline-none placeholder:text-ink-3 pointer-coarse:h-9",
         rename.validate && "font-mono placeholder:font-sans",
         // one ring or the other: both set the same shadow, and the hairline would win
         problem ? "shadow-[0_0_0_1px_var(--red)]" : "shadow-hairline",
@@ -1537,7 +1559,7 @@ export function Dialog({
       >
         {shown.title && (
           <div className="flex shrink-0 items-center justify-between gap-3 px-4 pt-3.5 pb-1">
-            <h2 id={titleId} className="text-[14px] font-semibold text-ink">{shown.title}</h2>
+            <h2 id={titleId} className="text-body font-semibold text-ink">{shown.title}</h2>
             <IconButton icon="x" label={t("ui-atoms.close")} onClick={onClose} size={26} iconSize={14} />
           </div>
         )}
@@ -1558,8 +1580,8 @@ export function Dialog({
 /** `second`: one more button before it (e.g. View beside Undo, #25811), the same look. */
 export type ToastAction = { label: string; run: () => void; sticky?: boolean; durationMs?: number; second?: { label: string; run: () => void }; /** Called once when this toast is closed, evicted or removed. */ onClose?: () => void };
 /** `leaving`: timed out or closed, playing its exit before it is gone (the stack removes it when that ends). */
-type Toast = { id: number; text: string; tone: "info" | "error" | "ok"; action?: ToastAction; leaving?: boolean };
-let toasts: Toast[] = [];
+type Toast = { id: number; text: string; tone: "info" | "error" | "ok"; action?: ToastAction; onClose?: () => void; leaving?: boolean };
+const toasts: Toast[] = [];
 const toastListeners = new Set<() => void>();
 let toastId = 0;
 /** Each toast's timer: what is left of its time, since when that has been running, and the pending timeout. */
@@ -1568,28 +1590,26 @@ let toastsPaused = false;
 
 const toastsChanged = () => toastListeners.forEach((l) => l());
 
-function removeToast(id: number) {
-  const item = toasts.find((t) => t.id === id);
-  if (!item) return;
-  toasts = toasts.filter((t) => t.id !== id);
-  item.action?.onClose?.();
-  toastsChanged();
-}
-
-function dropToast(id: number) {
+function dropToast(id: number, immediate = false) {
+  const i = toasts.findIndex((t) => t.id === id);
+  if (i < 0) return;
+  const item = toasts[i];
   clearTimeout(toastTimers.get(id)?.handle);
   toastTimers.delete(id);
-  const item = toasts.find((t) => t.id === id);
-  if (!item || item.leaving) return;
-  if (!exitsPlay() || !toastListeners.size) return removeToast(id);
-  toasts = toasts.map((t) => (t.id === id ? { ...t, leaving: true } : t));
+  if (immediate || !exitsPlay() || !toastListeners.size) {
+    toasts.splice(i, 1);
+    item.onClose?.();
+  } else {
+    if (item.leaving) return;
+    item.leaving = true;
+    setTimeout(dropToast, EXIT_MS.toast + 120, id, true); // the exit's end may never come (a hidden tab)
+  }
   toastsChanged();
-  setTimeout(() => removeToast(id), EXIT_MS.toast + 120); // the exit's end may never come (a hidden tab)
 }
 
 /** Takes off the toasts showing `text`: a later toast that says it and more replaces them instead of stacking on them. */
 export function dropToastsSaying(text: string) {
-  for (const t of toasts) if (t.text === text) dropToast(t.id);
+  for (const t of [...toasts]) if (t.text === text) dropToast(t.id);
 }
 
 /** Holds every toast's time while a mouse pointer or the focus is on one (WCAG 2.2.1), and lets it run on after. */
@@ -1604,7 +1624,7 @@ function pauseToasts(on: boolean) {
       timer.left -= now - timer.since;
     } else {
       timer.since = now;
-      timer.handle = setTimeout(() => dropToast(id), Math.max(0, timer.left));
+      timer.handle = setTimeout(dropToast, Math.max(0, timer.left), id);
     }
   }
 }
@@ -1619,28 +1639,29 @@ export const UNDO_TOAST_MS = 5000;
 /** Shows a line at the bottom. While the hub is out of reach an error that is about it (lib/feedback.ts
  *  isOfflineError) is one calm "didn't go through" at most every few seconds; any other error keeps its words. The
  *  same line again within a few seconds is folded; one with a button always shows. At most three at a time: a fourth
- *  sends the oldest away. */
-export function toast(text: string, tone: Toast["tone"] = "info", action?: ToastAction) {
+ *  sends the oldest away. A shown toast returns a handle for immediate removal. */
+export function toast(text: string, tone: Toast["tone"] = "info", action?: ToastAction, onClose = action?.onClose): void | (() => void) {
   const shown = action ? { text, tone } : gate.pass(text, tone, offlineNow(), Date.now());
   if (!shown) return;
   const id = ++toastId;
   // Make room without evicting a sticky recovery notice: ordinary errors yield first, even when the notice is oldest.
   const active = toasts.filter((t) => !t.leaving);
-  let excess = Math.max(0, active.length - 2);
+  let excess = active.length - 2;
   for (const item of active) {
     if (excess <= 0) break;
     if (item.action?.sticky) continue;
     dropToast(item.id);
     excess--;
   }
-  toasts = [...toasts, { id, text: shown.text, tone: shown.tone, action }];
+  toasts.push({ ...shown, id, action, onClose });
   // One with a button stays long enough to reach it.
   const ms = action ? Math.max(UNDO_TOAST_MS, action.durationMs ?? 0) : shown.tone === "error" ? 5200 : 2800;
-  if (!action?.sticky) toastTimers.set(id, { left: ms, since: Date.now(), handle: toastsPaused ? undefined : setTimeout(() => dropToast(id), ms) });
+  if (!action?.sticky) toastTimers.set(id, { left: ms, since: Date.now(), handle: toastsPaused ? undefined : setTimeout(dropToast, ms, id) });
   toastsChanged();
+  return () => dropToast(id, true);
 }
 
-const keyboardUp = () => keyboardFrame(window.innerHeight, window.visualViewport) !== undefined;
+const keyboardUp = () => !!keyboardFrame(window.innerHeight, window.visualViewport);
 
 /** The toasts. `lift` places them on a narrow screen (ui/toast-lift.tsx): phone-only, so the app hands it in from a
  *  chunk of its own, loaded once the screen is narrow; until it is in, they sit at the bottom of the page, then move. */
@@ -1648,7 +1669,7 @@ export function Toasts({ lift: Lift }: { lift?: ComponentType<ToastLiftProps> })
   const [, force] = useState(0);
   const box = useRef<HTMLDivElement>(null);
   const rows = useRef(new Map<number, HTMLDivElement>());
-  const lifting = useMedia(NARROW_QUERY) && toasts.length > 0 && Lift !== undefined;
+  const lifting = useMedia(NARROW_QUERY) && toasts.length > 0;
   // where each row was on screen just before the list changed, and the glides and exits that are running
   const before = useRef(new Map<number, number>());
   const glides = useRef(new Map<number, Animation>());
@@ -1686,7 +1707,7 @@ export function Toasts({ lift: Lift }: { lift?: ComponentType<ToastLiftProps> })
       if (!item.leaving || !el || exiting.current.has(item.id)) continue;
       exiting.current.add(item.id);
       glides.current.get(item.id)?.cancel();
-      el.animate(TOAST_OUT, { duration: EXIT_MS.toast, easing: EASE, fill: "forwards" }).finished.then(() => removeToast(item.id), () => {});
+      el.animate(TOAST_OUT, { duration: EXIT_MS.toast, easing: EASE, fill: "forwards" }).finished.then(() => dropToast(item.id, true), () => {});
     }
     for (const id of [...glides.current.keys(), ...exiting.current]) {
       if (toasts.some((t) => t.id === id)) continue;
@@ -1695,8 +1716,7 @@ export function Toasts({ lift: Lift }: { lift?: ComponentType<ToastLiftProps> })
     }
   });
   // held while the pointer or the focus is on a toast that is still there (one that went takes its hold with it)
-  const live = (id: number | null) => id !== null && toasts.some((t) => t.id === id && !t.leaving);
-  const paused = live(hovered) || live(focused);
+  const paused = toasts.some((t) => !t.leaving && (t.id === hovered || t.id === focused));
   useEffect(() => pauseToasts(paused), [paused]);
   useEffect(() => () => pauseToasts(false), []);
   return createPortal(
@@ -1716,7 +1736,7 @@ export function Toasts({ lift: Lift }: { lift?: ComponentType<ToastLiftProps> })
           onPointerLeave={(e) => e.pointerType === "mouse" && setHovered((h) => (h === item.id ? null : h))}
           onFocus={() => setFocused(item.id)}
           onBlur={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && setFocused((f) => (f === item.id ? null : f))}
-          className="pointer-events-auto flex max-w-md items-center gap-2 rounded-[10px] border border-tooltip-border bg-tooltip-bg px-3 py-2 text-[12.5px] text-tooltip-fg shadow-overlay"
+          className="pointer-events-auto flex max-w-md items-center gap-2 rounded-[10px] border border-tooltip-border bg-tooltip-bg px-3 py-2 text-meta text-tooltip-fg shadow-overlay"
           style={{ animation: `slide-up 140ms ${EASE} both` }}
         >
           {item.tone === "error" && <Icon name="warning" size={13} stroke={2.2} className="shrink-0 text-red" />}
@@ -1732,7 +1752,7 @@ export function Toasts({ lift: Lift }: { lift?: ComponentType<ToastLiftProps> })
             </button>
           )}
           {item.action && (
-            <button type="button" className="touch-hit ml-1 shrink-0 whitespace-nowrap font-semibold text-accent hover:underline [@media(pointer:coarse)]:before:inset-x-[min(--spacing(-2),calc(50%-22px))]"
+            <button type="button" className="touch-hit ml-1 shrink-0 whitespace-nowrap font-semibold underline [@media(pointer:coarse)]:before:inset-x-[min(--spacing(-2),calc(50%-22px))]"
               onClick={() => { item.action?.run(); dropToast(item.id); }}>
               {item.action.label}
             </button>

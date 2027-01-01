@@ -19,6 +19,7 @@ import { setToken } from "../../lib/api";
 import { resetHighlightsCacheForTest, type AgentsHighlights, type HighlightsItem } from "../../lib/agent-highlights";
 import { patchAssistant, refresh, reset } from "../../lib/store";
 import { resetHighlightsUnsupportedForTest, setHighlightsLoaderForTest, Sidebar } from "../shell/navigation/Sidebar";
+import { setHighlightsLoaderForTest as setSharedHighlightsLoaderForTest } from "./agent-chunk-loaders";
 import { checkedGrouping, groupingRadios, listMenuButton, offeredGroupings } from "../sidebar-grouping.testkit";
 
 let host: HTMLDivElement;
@@ -110,12 +111,14 @@ function stubHub(opts: {
 
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   sessionStorage.clear();
   reset();
   resetHighlightsCacheForTest();
   resetHighlightsUnsupportedForTest();
   setHighlightsLoaderForTest(null);
+  setSharedHighlightsLoaderForTest(null);
   setToken("highlights-fixture");
   host = document.createElement("div");
   document.body.append(host);
@@ -129,6 +132,7 @@ afterEach(() => {
   resetHighlightsCacheForTest();
   resetHighlightsUnsupportedForTest();
   setHighlightsLoaderForTest(null);
+  setSharedHighlightsLoaderForTest(null);
   setToken("");
   vi.unstubAllGlobals();
   localStorage.clear();

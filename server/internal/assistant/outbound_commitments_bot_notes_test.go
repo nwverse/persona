@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/channel"
 )
 
@@ -51,10 +52,10 @@ func TestOutboundPromiseAutomaticBotNoteDoesNotFulfill(t *testing.T) {
 			if len(got) != 1 || !got[0].FulfilledAt.IsZero() {
 				t.Fatalf("automatic note fulfilled a real %s promise: %+v", origin, got)
 			}
-			if task := todoNow(h.Service, promise.Reply.TodoID); task.Supervision.State != reviewNeedsUser {
+			if task := todoNow(h.Service, promise.Reply.TodoID); task.Supervision.State != todobook.ReviewNeedsUser {
 				t.Fatalf("automatic note cleared Needs you: %+v", task.Supervision)
 			}
-			if _, ok := h.Service.askCopy(promise.Reply.TodoID); !ok {
+			if _, ok := h.Service.accept.Ask(promise.Reply.TodoID); !ok {
 				t.Fatal("automatic note removed the owner's decision")
 			}
 			// Real reply content still fulfills across the two sending paths.
@@ -118,7 +119,7 @@ func TestOutboundPromiseMissingAnswerPiecesDoNotFulfill(t *testing.T) {
 					t.Fatalf("incomplete answer or warning got a successful reply receipt: %+v", e)
 				}
 			}
-			if task := todoNow(s, promise.Reply.TodoID); task.Supervision.State != reviewNeedsUser {
+			if task := todoNow(s, promise.Reply.TodoID); task.Supervision.State != todobook.ReviewNeedsUser {
 				t.Fatalf("missing-pieces warning cleared Needs you: %+v", task.Supervision)
 			}
 		})
@@ -133,12 +134,12 @@ func TestOutboundPromiseFromNativeFeishuTopicAnswer(t *testing.T) {
 		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_a",
 			Features: FeishuFeatures{Main: true, Cards: true, TopicCot: true, CotAnswer: true}}, nil
 	})
-	r, _ := cotRun(s)
-	s.setRunExt(r, "chat", "oc_example")
-	s.setRunExt(r, "thread", "omt_example")
+	r := cotRun(s)
+	s.channels().SetExt(r, "chat", "oc_example")
+	s.channels().SetExt(r, "thread", "omt_example")
 
 	const answer = "I'll share the results later."
-	s.finishChannelRun(r, &channel.Result{Answer: answer, End: channel.EndDone})
+	finishRun(s, r, &channel.Result{Answer: answer, End: channel.EndDone})
 
 	if len(*posts) != 0 || !strings.Contains(strings.Join(*calls, " "), "TEXT_MESSAGE_CONTENT") {
 		t.Fatalf("answer did not go through the native agent message: calls=%v posts=%v", *calls, *posts)

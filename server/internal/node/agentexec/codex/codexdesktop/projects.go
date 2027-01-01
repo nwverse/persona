@@ -1,11 +1,12 @@
 package codexdesktop
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/localpath"
 )
 
 // Project is one native Codex Desktop project as returned by the app-server
@@ -115,7 +116,7 @@ func ProjectIDForDir(projects []Project, cwd string, realPath func(string) strin
 	if !filepath.IsAbs(cwd) {
 		return ""
 	}
-	cwd = FolderKey(realPath(filepath.Clean(cwd)))
+	cwd = localpath.FolderKey(realPath(filepath.Clean(cwd)))
 	var best Project
 	bestRoot := ""
 	for _, project := range projects {
@@ -126,7 +127,7 @@ func ProjectIDForDir(projects []Project, cwd string, realPath func(string) strin
 			if !filepath.IsAbs(root.path) {
 				continue
 			}
-			path := FolderKey(realPath(filepath.Clean(root.path)))
+			path := localpath.FolderKey(realPath(filepath.Clean(root.path)))
 			if !PathWithin(cwd, path) {
 				continue
 			}
@@ -156,12 +157,6 @@ func SelectProject(projects []Project, cwd, projectID string, realPath func(stri
 		return "", errors.New("the selected directory is outside the selected Codex project's roots")
 	}
 	return "", errors.New("the selected Codex project is no longer available from the desktop project API")
-}
-
-// ProjectIDPrefix is the stable catalog source-id prefix for one home. It
-// mirrors the node's "codex-project:" identity contract.
-func ProjectIDPrefix(home string, homeTag func(string) string) string {
-	return "codex-project:" + homeTag(home) + ":"
 }
 
 // ProjectSnapshot is the catalog view ParseProjectID needs from the appdb
@@ -219,22 +214,4 @@ func ParseProjectID(home, sourceID string, canonicalHome func(string) string, pr
 		return "", errors.New("the selected legacy Codex project is not available through the desktop project API yet; open or update it in Codex first")
 	}
 	return nativeID, nil
-}
-
-// DecodeProjectList is a small typed helper used by adapters that already have
-// raw page JSON; it keeps test fakes free of untyped maps in cores.
-func DecodeProjectList(raw json.RawMessage) ([]Project, error) {
-	var wire []projectWire
-	if err := json.Unmarshal(raw, &wire); err != nil {
-		return nil, err
-	}
-	projects := make([]Project, 0, len(wire))
-	for _, w := range wire {
-		roots := make([]ProjectRoot, 0, len(w.Roots))
-		for _, r := range w.Roots {
-			roots = append(roots, NewProjectRoot(r.Path))
-		}
-		projects = append(projects, NewProject(w.ID, w.Name, roots, w.Position))
-	}
-	return projects, nil
 }

@@ -307,16 +307,16 @@ func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) (bool, []rout
 		m.routeLeases.leases = nil
 		return false, nil
 	}
-	// Fast path for single-route machines with no active leases or pins: zero allocations.
+	// Fast path for single-route machines with no active leases, pins, or stale route_lease annotations: zero allocations.
 	if len(m.routeLeases.leases) == 0 && len(m.routeLeases.pins) == 0 {
-		hasMulti := false
+		hasWork := false
 		for i := range list {
-			if list[i].Hierarchy != nil && len(list[i].Hierarchy.Routes) > 1 {
-				hasMulti = true
+			if list[i].Hierarchy != nil && (len(list[i].Hierarchy.Routes) > 1 || list[i].Hierarchy.RouteLease != nil) {
+				hasWork = true
 				break
 			}
 		}
-		if !hasMulti {
+		if !hasWork {
 			return false, nil
 		}
 	}
@@ -348,6 +348,9 @@ func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) (bool, []rout
 					PinUnavailable: true,
 				})
 				annotated = true
+			} else if s.RouteLease() != nil {
+				s.SetRouteLease(nil)
+				annotated = true
 			}
 			continue
 		}
@@ -368,6 +371,9 @@ func (m *Machine) reconcileRouteLeasesLocked(list []proto.Session) (bool, []rout
 					Pinned:         &p,
 					PinUnavailable: true,
 				})
+				annotated = true
+			} else if s.RouteLease() != nil {
+				s.SetRouteLease(nil)
 				annotated = true
 			}
 			continue
@@ -622,15 +628,6 @@ func (d *Devices) SetSessionRoutePin(ctx context.Context, machineID, sessionID s
 	updated := slices.Clone(m.sessions)
 	changed, fences := m.reconcileRouteLeasesLocked(updated)
 	if changed || len(updated) > 0 {
-		// Also clear route_lease on canonical if pin was removed on a single-route row.
-		if route == nil {
-			for i := range updated {
-				if updated[i].SessionID == canonical && len(updated[i].Routes()) <= 1 && updated[i].RouteLease() != nil {
-					updated[i].SetRouteLease(nil)
-					changed = true
-				}
-			}
-		}
 		m.sessions = updated
 		if changed {
 			m.recordDeltaLocked(SessionDelta{full: true})
@@ -826,6 +823,21 @@ func stripRouteFields(params json.RawMessage) json.RawMessage {
 	return raw
 }
 
+// A plain string would let a later value overwrite an earlier one, or keep "none" across a trailing null.
+// UnmarshalJSON runs for each occurrence of the field, including null and case variants.
+type routeDelivery struct {
+	seen  bool
+	value string
+}
+
+func (d *routeDelivery) UnmarshalJSON(raw []byte) error {
+	if d.seen {
+		return errors.New("duplicate delivered field in stale route response")
+	}
+	d.seen = true
+	return json.Unmarshal(raw, &d.value)
+}
+
 // isStaleRouteNotDelivered reports whether err is an explicit node refusal for a stale route epoch that guarantees
 // nothing was delivered ("delivered": "none"). Unclear outcomes always return false so they are never retried (#12604).
 func isStaleRouteNotDelivered(err error) bool {
@@ -834,9 +846,9 @@ func isStaleRouteNotDelivered(err error) bool {
 		return false
 	}
 	var data struct {
-		Delivered string `json:"delivered"`
+		Delivered routeDelivery `json:"delivered"`
 	}
-	return json.Unmarshal(re.Data, &data) == nil && data.Delivered == "none"
+	return json.Unmarshal(re.Data, &data) == nil && data.Delivered.value == "none"
 }
 
 // callWithRouteFence runs invoke with the session's leased route and epoch attached. If the node explicitly refuses

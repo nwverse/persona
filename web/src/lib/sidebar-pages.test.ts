@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 // The sidebar's pages as arranged in Settings › General › Sidebar pages: the order, the list and More, the defaults for new pages.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { adoptSidebarPrefs, arrangePages, arrangeSections, clearPageGroup, EXTENSION_CAP, getSidebarPrefs, ordered, parsePrefs, projectLegacyHealthOmitted, resetSidebarPrefs, setPageGroup, setPageShown, TOP_PAGES, type SidebarPrefs } from "./sidebar-pages";
-import { getHiddenNavPages, resetHiddenNavPages, setNavPageHidden, toggleNavPageHidden } from "./sidebar-display";
+import { adoptSidebarPrefs, arrangePages, arrangeSections, clearPageGroup, EXTENSION_CAP, getSidebarPrefs, isSidebarPageVisible, ordered, parsePrefs, projectLegacyHealthEnabled, projectLegacyHealthOmitted, resetSidebarPrefs, setPageGroup, setPageShown, TOP_PAGES, type SidebarPrefs } from "./sidebar-pages";
+import { getHiddenNavPages, getLocalEnabledNavPages, resetHiddenNavPages, resetLocalEnabledNavPages, setLocalEnabledNavPage, setNavPageHidden, toggleNavPageHidden } from "./sidebar-display";
 import { inList, movePage, setPageOrder, showTurnedOnPage } from "./sidebar-page-more";
 
 const NONE: SidebarPrefs = { order: [], shown: [], hidden: [] };
@@ -43,30 +43,26 @@ describe("inList", () => {
       { k: "p:-pages/pg_3f9a1c0d5e7b2a41" },
       { k: "settings" },
     ];
-    // nothing chosen by anyone: the everyday built-in pages stay in the list by default (#45073), while the ungrouped
-    // Dashboards pages wait under More
-    expect(arrangePages(all, NONE).more.map((p) => p.k)).toEqual(["p:-pages/index", "p:-pages/pg_3f9a1c0d5e7b2a41"]);
+    // nothing chosen by anyone: built-in pages, ungrouped Dashboards pages and Settings wait under More
+    expect(arrangePages(all, NONE).more.map((p) => p.k)).toEqual(["home", "inbox", "p:-pages/index", "p:-pages/pg_3f9a1c0d5e7b2a41", "settings"]);
     // the navigation record's shown, as the hub writes it on the first Keep and on a pin: those stay in the list, and the
     // cap counts them first, so the extensions' later grouped pages wait under More instead
     const kept = { ...NONE, shown: ["p:-pages/index", "p:-pages/pg_3f9a1c0d5e7b2a41"] };
     const { shown, more } = arrangePages(all, kept);
-    expect(keys(shown)).toEqual(["home", "inbox", ext[0], "p:-pages/index", "p:-pages/pg_3f9a1c0d5e7b2a41", "settings"]);
-    expect(keys(more)).toEqual([ext[1], ext[2]]);
+    expect(keys(shown)).toEqual([ext[0], "p:-pages/index", "p:-pages/pg_3f9a1c0d5e7b2a41"]);
+    expect(keys(more)).toEqual(["home", "inbox", ext[1], ext[2], "settings"]);
     // only the index kept: it and two of the three grouped extension pages
-    expect(keys(arrangePages(all.filter((p) => !p.k.includes("pg_")), { ...NONE, shown: ["p:-pages/index"] }).shown)).toEqual(["home", "inbox", ext[0], ext[1], "p:-pages/index", "settings"]);
+    expect(keys(arrangePages(all.filter((p) => !p.k.includes("pg_")), { ...NONE, shown: ["p:-pages/index"] }).shown)).toEqual([ext[0], ext[1], "p:-pages/index"]);
   });
-  it("shows the everyday built-in pages by default (TOP_PAGES), while grouped extension pages still fill up to EXTENSION_CAP", () => {
-    expect([...TOP_PAGES].sort()).toEqual(["home", "inbox", "kb", "machines", "personal-todos", "routines", "settings", "tasks", "todos"]);
+  it("keeps TOP_PAGES empty by default so built-ins are opt-in, while grouped extension pages still fill up to EXTENSION_CAP", () => {
+    expect([...TOP_PAGES]).toEqual([]);
     const grouped = Array.from({ length: EXTENSION_CAP + 2 }, (_, i) => ({ k: `p:e${i}/page`, group: WORK }));
     const listed = inList([{ k: "home" }, { k: "inbox" }, { k: "todos" }, { k: "routines" }, { k: "kb" }, { k: "machines" }, { k: "p:plain/page" }, ...grouped, { k: "settings" }], NONE);
-    for (const k of ["home", "inbox", "todos", "routines", "kb", "machines", "settings"]) expect(listed.has(k), k).toBe(true);
-    // an ungrouped extension page still waits under More even though the everyday built-ins are listed
-    expect(listed.has("p:plain/page")).toBe(false);
+    for (const k of ["home", "inbox", "todos", "routines", "kb", "machines", "p:plain/page", "settings"]) expect(listed.has(k), k).toBe(false);
     // explicit `top: true` still places a page in the list if supplied by a caller
     const split = inList([{ k: "home" }, { k: "inbox" }, { k: "tasks", top: true }, { k: "personal-todos", modulePage: true, top: true }, { k: "routines" }], NONE);
-    expect([...split]).toEqual(["home", "inbox", "tasks", "personal-todos", "routines"]);
-    // a non-default page only enters the list through `top: true` or an explicit choice
-    expect([...inList([{ k: "messages" }, { k: "starred" }], NONE)]).toEqual([]);
+    expect([...split]).toEqual(["tasks", "personal-todos"]);
+    expect([...inList([{ k: "tasks" }, { k: "personal-todos" }], NONE)]).toEqual([]);
     expect(grouped.map((p) => p.k).filter((k) => listed.has(k))).toEqual(grouped.slice(0, EXTENSION_CAP).map((p) => p.k));
   });
   it("follows the user's choices over the defaults, and the cap counts the extension pages shown by choice", () => {
@@ -78,40 +74,37 @@ describe("inList", () => {
       { k: "p:d/x", group: WORK },
       { k: "settings" },
     ];
-    const listed = inList(all, { order: [], shown: ["p:d/x"], hidden: ["home", "p:a/x", "settings"] });
-    // p:d is shown by choice (1), then p:b and p:c fill the cap of 3 by default; Settings is hidden by choice
+    const listed = inList(all, { order: [], shown: ["p:d/x"], hidden: ["home", "p:a/x"] });
+    // p:d is shown by choice (1), then p:b and p:c fill the cap of 3 by default
     expect([...listed]).toEqual(["p:b/x", "p:c/x", "p:d/x"]);
     expect(listed.has("home")).toBe(false);
     expect(listed.has("p:a/x")).toBe(false);
     expect(listed.has("settings")).toBe(false);
   });
-  it("treats Settings as a default page but lets explicit choices, group assignments and hidden override it", () => {
-    expect(inList(["home", "settings"], NONE).has("settings")).toBe(true);
-    expect(inList(["home", "settings"], { order: [], shown: [], hidden: ["settings"] }).has("settings")).toBe(false);
+  it("treats Settings like any other non-top page, respects valid group assignments, and lets hidden override them", () => {
+    expect(inList(["home", "settings"], NONE).has("settings")).toBe(false);
     expect(inList(["home", "settings"], { order: [], shown: ["settings"], hidden: [] }).has("settings")).toBe(true);
     expect(inList(["home", "settings"], { order: [], shown: [], hidden: [], assign: { settings: "" } }).has("settings")).toBe(true);
     expect(inList(["home", "settings"], { order: [], shown: [], hidden: ["settings"], assign: { settings: "" } }).has("settings")).toBe(false);
-    // stale group id falls back to the default (More for a non-top page)
-    expect(inList(["home", "messages"], { order: [], shown: [], hidden: [], assign: { messages: "u:gone" } }).has("messages")).toBe(false);
+    // stale group id falls back to default (More for non-top pages)
+    expect(inList(["home", "kb"], { order: [], shown: [], hidden: [], assign: { kb: "u:gone" } }).has("kb")).toBe(false);
   });
 });
 
 describe("arrangePages", () => {
-  it("keeps an unchosen Core page under More, and supports omitting settings and opt-in via enabled", () => {
+  it("keeps an unchosen Core page out of every surface, and supports omitting settings and default-hidden built-ins", () => {
     const catalog = [{ k: "home" }, { k: "future", top: true }, { k: "optional" }, { k: "p:-pages/future" }, { k: "module", modulePage: true }, { k: "settings" }];
-    // home and settings are everyday default pages (#45073); an explicit hide puts them under More, where this test
-    // checks omission and opt-in against them. The unchosen module page waits under More as well.
-    for (const prefs of [{ ...NONE, hidden: ["home", "settings"] }, parsePrefs('{"order":["future","home"],"hidden":["inbox","home","settings"]}')]) {
+    for (const prefs of [NONE, parsePrefs('{"order":["future","home"],"hidden":["inbox"]}')]) {
       const plan = arrangePages(catalog, prefs);
       expect(keys(plan.shown)).toEqual([]);
       expect(keys(plan.more)).toEqual(["home", "module", "settings"]);
       expect(plan.keys).toEqual(["home", "module", "settings"]);
     }
     adoptSidebarPrefs({ shown: ["optional"], hidden: ["future"] });
-    expect(keys(arrangePages(catalog, getSidebarPrefs()).more)).toEqual(["future", "module"]);
+    expect(keys(arrangePages(catalog, getSidebarPrefs()).more)).toEqual(["home", "future", "module", "settings"]);
     const masked = arrangeSections(catalog, getSidebarPrefs(), new Set(["optional", "settings", "future"]));
     expect(masked.keys).toEqual(["home", "module"]);
-    expect(keys(masked.more)).toEqual(["module"]);
+    expect(keys(masked.more)).toEqual(["home", "module"]);
     const optIn = arrangeSections(catalog, getSidebarPrefs(), new Set(), new Set(["settings"]));
     expect(optIn.keys).toEqual(["settings"]);
     resetSidebarPrefs();
@@ -132,7 +125,7 @@ describe("arrangePages", () => {
   });
 
   it("splits into the list and 更多, both in the user's order", () => {
-    const { shown, more } = arrangePages([...pages("home", "inbox"), { k: "health", modulePage: true }, ...pages("kb", "settings")], { order: ["kb", "home"], shown: ["kb", "home"], hidden: ["inbox", "settings"] });
+    const { shown, more } = arrangePages([...pages("home", "inbox"), { k: "health", modulePage: true }, ...pages("kb", "settings")], { order: ["kb", "home"], shown: ["kb", "home"], hidden: ["inbox"] });
     expect(keys(shown)).toEqual(["kb", "home"]);
     expect(keys(more)).toEqual(["inbox", "health", "settings"]);
   });
@@ -285,6 +278,79 @@ describe("legacy 'health' sidebar preferences projection (#41609)", () => {
     toggleNavPageHidden("p:health/home", false);
     expect(getHiddenNavPages().has("p:health/home")).toBe(true);
     expect(getHiddenNavPages().has("health")).toBe(false);
+    resetHiddenNavPages();
+  });
+
+  it("projects legacy 'health' in sidebar_enabled onto 'p:health/home' and clears it on local disable", () => {
+    const pages = [{ k: "home" }, { k: "p:health/home" }, { k: "p:markets/watchlist" }];
+    const legacyEnabled = new Set(["health"]);
+    const projected = projectLegacyHealthEnabled(pages.map((p) => p.k), legacyEnabled);
+    expect(projected?.has("p:health/home")).toBe(true);
+    expect(projected?.has("health")).toBe(false);
+    expect([...legacyEnabled]).toEqual(["health"]);
+
+    const plan = arrangeSections(pages, NONE, new Set(), legacyEnabled);
+    expect(plan.keys).toEqual(["p:health/home"]);
+    expect(plan.more.map((p) => p.k)).toEqual(["p:health/home"]);
+
+    resetLocalEnabledNavPages();
+    setLocalEnabledNavPage("health", true);
+    setLocalEnabledNavPage("p:health/home", false);
+    expect(getLocalEnabledNavPages().has("health")).toBe(false);
+    expect(getLocalEnabledNavPages().has("p:health/home")).toBe(false);
+  });
+});
+
+describe("default-hidden extension sidebar pages under visibility v2", () => {
+  it("hides both built-in and extension pages unless explicitly listed in sidebar_enabled, with sidebar_omitted winning", () => {
+    const catalog = [
+      { k: "home" },
+      { k: "settings" },
+      { k: "p:markets/watchlist" },
+      { k: "p:weekly-review/reviews" },
+      { k: "p:notes/index", group: { id: "notes", title: "Notes" } },
+    ];
+    expect(isSidebarPageVisible("home", new Set(), new Set())).toBe(false);
+    expect(isSidebarPageVisible("p:markets/watchlist", new Set(), new Set())).toBe(false);
+    expect(isSidebarPageVisible("p:markets/watchlist", new Set(["p:markets/watchlist"]), new Set())).toBe(true);
+    expect(isSidebarPageVisible("p:markets/watchlist", new Set(["p:markets/watchlist"]), new Set(["p:markets/watchlist"]))).toBe(false);
+
+    const empty = arrangeSections(catalog, NONE, new Set(), new Set());
+    expect(empty.sections.flatMap((s) => s.pages)).toEqual([]);
+    expect(empty.more).toEqual([]);
+    expect(empty.keys).toEqual([]);
+
+    const optedIn = arrangeSections(
+      catalog,
+      NONE,
+      new Set(["p:notes/index"]),
+      new Set(["p:markets/watchlist", "p:notes/index"]),
+    );
+    expect(optedIn.sections.flatMap((s) => s.pages).map((p) => p.k)).toEqual([]);
+    expect(optedIn.more.map((p) => p.k)).toEqual(["p:markets/watchlist"]);
+    expect(optedIn.keys).toEqual(["p:markets/watchlist"]);
+
+    // On v1-only hubs (legacySidebar = true), extension entries stay visible unless omitted,
+    // while built-in pages still follow explicit opt-in.
+    expect(isSidebarPageVisible("home", new Set(), new Set(), true)).toBe(false);
+    expect(isSidebarPageVisible("p:markets/watchlist", new Set(), new Set(), true)).toBe(true);
+    expect(isSidebarPageVisible("p:markets/watchlist", new Set(), new Set(["p:markets/watchlist"]), true)).toBe(false);
+
+    const legacyV1 = arrangeSections(catalog, NONE, new Set(["p:notes/index"]), new Set(), true);
+    expect(legacyV1.sections.flatMap((s) => s.pages)).toEqual([]);
+    expect(legacyV1.more.map((p) => p.k)).toEqual(["p:markets/watchlist", "p:weekly-review/reviews"]);
+    expect(legacyV1.keys).toEqual(["p:markets/watchlist", "p:weekly-review/reviews"]);
+  });
+
+  it("enables extension pages and clears local omission via showTurnedOnPage", () => {
+    resetLocalEnabledNavPages();
+    resetHiddenNavPages();
+    setNavPageHidden("p:markets/watchlist", true);
+    showTurnedOnPage("p:markets/watchlist");
+    expect(getLocalEnabledNavPages().has("p:markets/watchlist")).toBe(true);
+    expect(getHiddenNavPages().has("p:markets/watchlist")).toBe(false);
+    expect(getSidebarPrefs().shown).toContain("p:markets/watchlist");
+    resetLocalEnabledNavPages();
     resetHiddenNavPages();
   });
 });

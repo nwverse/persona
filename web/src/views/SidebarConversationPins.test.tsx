@@ -212,8 +212,11 @@ describe("Sidebar decoupled Directions & Pinned sections (#31269)", () => {
 
     await renderSidebar();
 
-    // Task stays visible with neutral waiting tone (not needs_you), while filed session already in Pinned is not duplicated.
-    expect(host.querySelector('a[href^="/todos?id=todo-1"]')?.getAttribute("href")).toBe("/todos?id=todo-1&standalone=1");
+    // Queued task stays visible as a clickable link while filed session already in Pinned is not duplicated.
+    const queued1 = host.querySelector<HTMLAnchorElement>('[data-direction-queued-task="todo-1"]');
+    expect(queued1).not.toBeNull();
+    expect(queued1?.tagName).toBe("A");
+    expect(queued1?.getAttribute("href")).toBe("/todos?id=todo-1");
     expect(personaRowHrefs().filter((h) => h === "/persona/pin-filed")).toHaveLength(1);
   });
 
@@ -296,11 +299,15 @@ describe("Sidebar decoupled Directions & Pinned sections (#31269)", () => {
     const recentSection = host.querySelector<HTMLElement>('[data-ui-placement="core/navigation.conversation-recent-section"]')!;
     expect(recentSection.querySelector('a[href="/persona/dir-unpinned"]')).not.toBeNull();
 
-    // Inline direction badges are retired (#44826) while expanded task trees stay visible in both Pinned and Recent.
+    // Inline direction badges are retired (#44826) while expanded disclosure contents stay visible in both Pinned and Recent.
     expect(box.querySelectorAll("[data-direction-indicator]")).toHaveLength(0);
     expect(recentSection.querySelectorAll("[data-direction-indicator]")).toHaveLength(0);
-    expect(host.querySelector('a[href^="/todos?id=todo-pinned"]')?.getAttribute("href")).toBe("/todos?id=todo-pinned&standalone=1");
-    expect(host.querySelector('a[href^="/todos?id=todo-recent"]')?.getAttribute("href")).toBe("/todos?id=todo-recent&standalone=1");
+    for (const id of ["todo-pinned", "todo-recent"]) {
+      const queued = host.querySelector<HTMLAnchorElement>(`[data-direction-queued-task="${id}"]`);
+      expect(queued).not.toBeNull();
+      expect(queued?.tagName).toBe("A");
+      expect(queued?.getAttribute("href")).toBe(`/todos?id=${id}`);
+    }
 
     // Every conversation renders at most once across the entire sidebar.
     expect(personaRowHrefs().filter((h) => h === "/persona/dir-1")).toHaveLength(1);

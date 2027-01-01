@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -13,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -74,17 +78,17 @@ func TestLeaderListAllowsNonHubManagerComputerAndRejectsGuests(t *testing.T) {
 	if view.ID != "lead-box" {
 		t.Fatalf("makeDirection view = %+v", view)
 	}
-	d := e.s.directionOf("lead-box")
+	d := e.s.directions().Of("lead-box")
 	if d == nil || d.MachineID != "box" {
 		t.Fatalf("direction record = %+v, want MachineID=box", d)
 	}
 
 	// Verify backfill on directionsSync when an existing record has empty MachineID.
-	e.s.directions.mu.Lock()
-	e.s.directions.m["lead-box"].MachineID = ""
-	e.s.directions.mu.Unlock()
+	editDirections(t, e.s, func(m map[string]*directionowner.Direction) {
+		m["lead-box"].MachineID = ""
+	})
 	e.s.directionsSync(ctx)
-	if d := e.s.directionOf("lead-box"); d == nil || d.MachineID != "box" {
+	if d := e.s.directions().Of("lead-box"); d == nil || d.MachineID != "box" {
 		t.Fatalf("backfilled direction record = %+v, want MachineID=box", d)
 	}
 
@@ -314,15 +318,15 @@ func TestNonHubLeaderSupervisionDigestAskRoutePlanAndFallback(t *testing.T) {
 	}
 
 	// 4. Supervision digest reaches lead-box on machine "box" (keep lead-box listed on box alongside agent s1).
-	boxSessions := func(agentStatus, agentState, lastText string) {
+	boxSessions := func(agentStatus, state, lastText string) {
 		f.setSessions("box",
 			proto.Session{SessionID: "lead-box", MachineID: "box", Assistant: true, Status: proto.StatusIdle, Title: "Box Lead"},
 			proto.Session{SessionID: "lead-no-policy", MachineID: "box", Assistant: true, SourceKind: proto.SourceRuntime, Capabilities: &proto.SessionCapabilities{SupervisionPolicy: false}, Status: proto.StatusIdle},
-			proto.Session{SessionID: agentRef.SessionID, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: agentStatus, State: agentState, LastText: lastText},
+			proto.Session{SessionID: agentRef.SessionID, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: agentStatus, State: state, LastText: lastText},
 		)
 	}
 	boxSessions(proto.StatusWorking, proto.StateWorking, "")
-	s.taskWorking(ctx, "box", agentRef.SessionID, startRow{})
+	s.taskWorking(ctx, "box", agentRef.SessionID, turns.StartRow{})
 	boxSessions(proto.StatusDone, proto.StateUnread, "Done, all tests pass")
 	s.taskTurnEnded(ctx, "box", agentRef.SessionID)
 	waitFor(t, "non-hub lead supervision", func() bool { return len(f.noticesTo("lead-box")) == 1 })
@@ -588,7 +592,7 @@ func TestSideHandoverLivenessOnNonHubComputer(t *testing.T) {
 	e.f.setSessions("box",
 		proto.Session{SessionID: "side-box", MachineID: "box", Assistant: true, Status: proto.StatusWorking, Title: "Remote Side"},
 	)
-	e.s.originSet(ctx, "box", "side-box", OriginUser, "", "")
+	e.s.originSet(ctx, "box", "side-box", conversationhistory.OriginUser, "", "")
 	setSettings(t, e.s, func(v *Settings) {
 		v.Main = "conv1"
 		v.Leaders = nil
@@ -603,7 +607,7 @@ func TestSideHandoverLivenessOnNonHubComputer(t *testing.T) {
 		Supervision: &Supervision{
 			Supervisor:       "side-box",
 			SupervisorSource: "explicit",
-			State:            reviewPending,
+			State:            todobook.ReviewPending,
 			UpdatedAt:        reviewStart,
 		},
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/conflict"
 	"github.com/nwverse/persona/server/internal/db"
@@ -23,14 +24,6 @@ type plannedWriteAssignment struct {
 	scope  conflict.TaskScope
 	title  string
 }
-
-type writeConflictWake struct {
-	PeerTodo   string `json:"peer_todo"`
-	PlanID     string `json:"plan_id"`
-	PeerPlanID string `json:"peer_plan_id"`
-}
-
-func (w writeConflictWake) key() string { return w.PlanID + "|" + w.PeerPlanID }
 
 func declaredTaskScope(t PlanTask, todoID string) conflict.TaskScope {
 	if t.WriteScope == nil {
@@ -63,8 +56,8 @@ func (s *Service) signalPlannedWriteConflicts(ctx context.Context, p *TaskPlan) 
 			continue
 		}
 		if t, ok := s.todoNow(task.scope.TodoID); ok && t.DoneAt == nil && !t.Cancelled() {
-			wake := &writeConflictWake{PeerTodo: peer.scope.TodoID, PlanID: task.planID, PeerPlanID: peer.planID}
-			s.signal(superviseSignal{Todo: t.ID, Kind: sigWriteConflict, Key: wake.key(), WriteConflict: wake,
+			wake := &supervisequeue.WriteConflictWake{PeerTodo: peer.scope.TodoID, PlanID: task.planID, PeerPlanID: peer.planID}
+			s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigWriteConflict, Key: wake.Key(), WriteConflict: wake,
 				To: s.todoReadySupervisor(ctx, cfg, t)})
 		}
 	}
@@ -210,9 +203,9 @@ func (s *Service) planWriteScopeConflicts(ctx context.Context, planned []PlanTas
 
 // recheckWriteConflict reads the two exact execution bindings so a closed task, replacement plan, or changed workspace
 // cannot leave a stale advisory in the outbox. The saved declarations also let a restarted manager recheck a queued wake.
-func (s *Service) recheckWriteConflict(ctx context.Context, g superviseSignal) (conflict.PairConflict, Todo, error) {
+func (s *Service) recheckWriteConflict(ctx context.Context, g supervisequeue.Signal) (conflict.PairConflict, Todo, error) {
 	wake := g.WriteConflict
-	if wake == nil || g.Key != wake.key() {
+	if wake == nil || g.Key != wake.Key() {
 		return conflict.PairConflict{}, Todo{}, nil
 	}
 	own, ownOpen := s.todoNow(g.Todo)

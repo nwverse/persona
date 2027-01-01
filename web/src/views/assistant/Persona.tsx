@@ -3,21 +3,26 @@
 // so every device shows it — and its face (a still avatar) and dot (the state's APNG, which the browser animates by itself). The default
 // dumpling (MochiFace) is drawn locally and also shows while a chosen package is not there. An older hub without /looks gets the packages
 // from /personas and the choice stays this browser's. The picker UI lives in PersonaPicker.tsx so it stays off the cold first screen.
-import { useEffect, useSyncExternalStore } from "react";
+import { Suspense, useEffect, useSyncExternalStore } from "react";
 import { api, ApiError, errorText } from "../../lib/api";
 import { signURL } from "../../lib/url-sign-reads";
 import { afterFirstMessages } from "../../lib/first-screen-gate";
+import { lazyPage as lazy } from "../../lib/lazy-page";
 import {
   BUILTIN_PERSONA, isBuiltinPersona, localized, lookPackages, normalizePersonaChoice, personaFileURL,
   personaFiles, usablePersonas, withChosenReady, type LookCurrent, type LookView, type PersonaInfo, type PersonaState,
 } from "../../lib/persona";
 import { isResumed } from "../../lib/reconnect";
 import { onHubEvent } from "../../lib/store";
-import { PackagePersonaAvatar, PackagePersonaDot } from "./PersonaFaces";
-import { loadFaceBlob } from "./face-cache";
+import { MochiFace } from "./MochiFace";
 import { personaAccent, setPersonaAccent } from "../../ui/look";
 import { currentLanguage, t } from "../../i18n";
 import { setLookIcon } from "../../lib/look-icon";
+
+// Use `lazy(() => import(...))` while keeping lazyPage's retry-on-failure and warm-render semantics so UI governance
+// (`web_host_guard`) statically tracks PersonaFaces.tsx from the header reachability graph.
+const LazyPackageAvatar = lazy(() => import("./PersonaFaces").then((m) => m.PackagePersonaAvatar));
+const LazyPackageDot = lazy(() => import("./PersonaFaces").then((m) => m.PackagePersonaDot));
 
 const CHOSEN_KEY = "persona.persona";
 
@@ -153,7 +158,8 @@ export function readPersonasAgain() {
 }
 
 /** Every file of the package in the in-memory blob cache before it is shown; false when one did not come. */
-function preload(p: PersonaInfo): Promise<boolean> {
+async function preload(p: PersonaInfo): Promise<boolean> {
+  const { loadFaceBlob } = await import("./face-cache");
   return Promise.all(
     personaFiles(p.manifest).map((f) => {
       const url = personaFileURL(p, f);
@@ -285,7 +291,7 @@ export function usePersona(): CurrentPersona {
 /** The look on screen: the chosen package once the hub listed it, else the built-in (named Persona). *//**
  * A still face in a circle: the package's avatar at the size it needs (its SVG, its dark one on a dark page), else the
  * built-in look on screen. With `persona` given (a card in the picker), that package's, or `fallback` when its file
- * does not load.
+ * does not load. A null persona asks for the neutral built-in face.
  */
 function useFacePersona(persona?: PersonaInfo | null) {
   const current = usePersona();
@@ -294,7 +300,14 @@ function useFacePersona(persona?: PersonaInfo | null) {
 
 export function PersonaAvatar({ size, persona, fallback, className }: { size: number; persona?: PersonaInfo | null; fallback?: React.ReactNode; className?: string }) {
   const face = useFacePersona(persona);
-  return <PackagePersonaAvatar size={size} persona={face.persona} fallback={fallback} className={className} current={face.current} />;
+  const current = face.current || (persona === null && !fallback);
+  const standIn = current ? <MochiFace size={size} className={className} /> : <>{fallback}</>;
+  if (!face.persona) return standIn;
+  return (
+    <Suspense fallback={standIn}>
+      <LazyPackageAvatar size={size} persona={face.persona} fallback={fallback} className={className} current={current} />
+    </Suspense>
+  );
 }
 
 /**
@@ -304,5 +317,11 @@ export function PersonaAvatar({ size, persona, fallback, className }: { size: nu
  */
 export function PersonaDot({ size, state, persona, fallback, className }: { size: number; state: PersonaState; persona?: PersonaInfo | null; fallback?: React.ReactNode; className?: string }) {
   const face = useFacePersona(persona);
-  return <PackagePersonaDot size={size} state={state} persona={face.persona} fallback={fallback} className={className} current={face.current} />;
+  const standIn = face.current ? <MochiFace size={size} state={state} className={className} /> : <>{fallback}</>;
+  if (!face.persona) return standIn;
+  return (
+    <Suspense fallback={standIn}>
+      <LazyPackageDot size={size} state={state} persona={face.persona} fallback={fallback} className={className} current={face.current} />
+    </Suspense>
+  );
 }

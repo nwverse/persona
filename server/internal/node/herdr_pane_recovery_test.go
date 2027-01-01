@@ -13,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 )
 
 // scriptHerdrPaneNotFoundStart builds a herdrNode whose first pane.send_input on the start path answers
@@ -60,7 +62,7 @@ func TestStartRecoversHerdrPaneNotFoundWithResyncAndRecycle(t *testing.T) {
 	if err != nil && herdrPaneNotFound(err) {
 		t.Fatalf("the retried start must not surface pane_not_found: %v", err)
 	}
-	if rpcCode(err) == engineMissing {
+	if runtimeextras.RPCCode(err) == engineMissing {
 		t.Fatalf("a successful recycle must not produce the degraded refusal: %v", err)
 	}
 
@@ -146,7 +148,7 @@ func TestStartHerdrPaneNotFoundCooldownSharesRecycle(t *testing.T) {
 // ServerStop/restart their server or retry, and must return the actionable degraded refusal instead.
 func TestStartHerdrPaneNotFoundAutostartOffDoesNotRecycle(t *testing.T) {
 	n, f, _ := scriptHerdrPaneNotFoundStart(t)
-	n.setHerdrAutostart(false) // sets hstart.off and closes the said channel
+	n.hstart.SetAutostart(false) // sets hstart.off and closes the said channel
 
 	_, err := n.start(context.Background(), n.home, "claude", "", "", "w1", "", "", "", startID, "")
 	if err == nil {
@@ -178,7 +180,7 @@ func TestHerdrPaneRecoveryGateRequiresClassicHerdrHost(t *testing.T) {
 	if !herdrPaneNotFound(&herdr.Error{Code: "pane_not_found", Message: "pane w1:pW not found"}) {
 		t.Fatal("herdrPaneNotFound must unwrap the herdr error code")
 	}
-	if herdrPaneNotFound(startRunError(&herdr.Error{Code: "pane_send_failed", Message: "too long"})) {
+	if herdrPaneNotFound(termflow.StartRunError(&herdr.Error{Code: "pane_send_failed", Message: "too long"})) {
 		t.Fatal("pane_send_failed is not the stale-pane condition")
 	}
 }
@@ -226,7 +228,7 @@ func TestStartHerdrPaneNotFoundFailedRecycleDoesNotPoisonCooldown(t *testing.T) 
 	if err2 != nil && herdrPaneNotFound(err2) {
 		t.Fatalf("second start must not bypass recycle and surface pane_not_found: %v", err2)
 	}
-	if rpcCode(err2) == engineMissing {
+	if runtimeextras.RPCCode(err2) == engineMissing {
 		t.Fatalf("second start should recover once server.stop succeeds: %v", err2)
 	}
 	if got := stopCalls.Load(); got != 2 {

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,12 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -74,18 +81,11 @@ func startPreparedTest(t *testing.T, ft *fleetTest, id, replacement string, appl
 		ToolName: "persona_settings", Summary: "Change the example setting", ExpiresAt: time.Now().Add(time.Hour)}
 	done := make(chan preparedTestResult, 1)
 	go func() {
-		out, err := ft.s.waitPreparedCard(context.Background(), ix, approvalops.Operation{Replacement: replacement, Apply: apply})
+		out, err := preparedFor(ft.s).Wait(context.Background(), ix, approvalops.Operation{Replacement: replacement, Apply: apply})
 		done <- preparedTestResult{out: out, err: err}
 	}()
 	ft.waitPending(1)
-	t.Cleanup(func() {
-		ft.s.fleet.mu.Lock()
-		p := ft.s.fleet.interactions[id]
-		ft.s.fleet.mu.Unlock()
-		if p != nil {
-			resolveFlow.EndPreparedIfBy(resolvePortFor(ft.s), p, "cancelled", "", "test cleanup", nil, "")
-		}
-	})
+	t.Cleanup(func() { cancelPrepared(ft.s, id) })
 	return done
 }
 
@@ -226,18 +226,11 @@ func startPreparedInteraction(t *testing.T, ft *fleetTest, ix proto.Interaction,
 	}
 	done := make(chan preparedTestResult, 1)
 	go func() {
-		out, err := ft.s.waitPreparedCard(context.Background(), ix, op)
+		out, err := preparedFor(ft.s).Wait(context.Background(), ix, op)
 		done <- preparedTestResult{out: out, err: err}
 	}()
 	ft.waitPending(1)
-	t.Cleanup(func() {
-		ft.s.fleet.mu.Lock()
-		p := ft.s.fleet.interactions[ix.ID]
-		ft.s.fleet.mu.Unlock()
-		if p != nil {
-			resolveFlow.EndPreparedIfBy(resolvePortFor(ft.s), p, "cancelled", "", "test cleanup", nil, "")
-		}
-	})
+	t.Cleanup(func() { cancelPrepared(ft.s, ix.ID) })
 	return done
 }
 
@@ -320,10 +313,8 @@ func (a *askRig) askLater(t *testing.T, s *Service, input string) proto.Interact
 
 // heldBySupervisor reports whether card id is on its way to a supervising conversation (a route on the pending card).
 func heldBySupervisor(s *Service, id string) bool {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[id]
-	return p != nil && p.route != nil
+	v, _ := s.fleet.cards.View(id)
+	return v.Routed()
 }
 
 func cardsToOwner(t *testing.T, s *Service, on bool) {
@@ -448,7 +439,7 @@ func newRouteEnvBuilt(t *testing.T, st Store, leaders bool, server func(convs []
 			v.Leaders, supervisor = []string{"lead1"}, "lead1"
 		} else {
 			off := false
-			v.MainTasksQuiet = &off // its card is pushed, as any non-quiet task's
+			v.TaskQuiet.Turn(off) // its card is pushed, as any non-quiet task's
 		}
 	})
 	todo, err := s.createTodo(ctx, "修登录崩溃", "iPad 横屏时登录页崩溃", supervisor, "")
@@ -466,14 +457,9 @@ func newRouteEnvBuilt(t *testing.T, st Store, leaders bool, server func(convs []
 	t.Cleanup(func() {
 		env.raiseCancel()
 		env.raiseWG.Wait()
-		s.fleet.mu.Lock()
-		for _, p := range s.fleet.interactions {
-			if p.orphaned != nil {
-				p.orphaned.Stop()
-				p.orphaned = nil
-			}
+		for _, v := range s.fleet.cards.Views() {
+			s.fleet.cards.TakeID(v.ID()) // with its grace timer
 		}
-		s.fleet.mu.Unlock()
 		waitAnsweredCardHooks(t, s)
 	})
 	return env
@@ -559,17 +545,20 @@ func (e *routeEnv) lastShown(id string) proto.Interaction {
 // noticeWith waits for a message into conversation to that says want, and answers it.
 func (e *routeEnv) noticeWith(to, want string) string {
 	e.t.Helper()
-	var got string
-	waitFor(e.t, to+" told "+want, func() bool {
-		for _, n := range e.f.noticesTo(to) {
-			if strings.Contains(n, want) {
-				got = n
-				return true
-			}
-		}
-		return false
-	})
-	return got
+	var told []string
+	has := func(n string) bool { return strings.Contains(n, want) }
+	defer func() { e.t.Logf("%s was told (%d): %q", to, len(told), told) }() // also when the wait below fails
+	waitFor(e.t, to+" told "+want, func() bool { told = e.f.noticesTo(to); return slices.ContainsFunc(told, has) })
+	return told[slices.IndexFunc(told, has)]
+}
+
+// noticeIn is noticeWith once the message has left the relay queue too. The fake records a send before that, and a turn
+// that ends with input still queued looks at no card wake.
+func (e *routeEnv) noticeIn(to, want string) string {
+	e.t.Helper()
+	n := e.noticeWith(to, want)
+	waitFor(e.t, to+"'s relay queue to empty", func() bool { return e.s.relays.QueueCount(to) == 0 })
+	return n
 }
 
 // settleService waits until s's supervision messages due have gone out. Taking the digest lock for each observation
@@ -596,7 +585,7 @@ func (e *routeEnv) settle() {
 // past its test logs through that test's T (a database already closed) after it ended. The route tests do not read
 // what they compare.
 func noDirectionsTimers(s *Service) {
-	s.directions.after = func(time.Duration, func()) {}
+	directionsOn(s, time.Now, directiontest.After(func(time.Duration, func()) {}))
 	s.dtree.after = func(time.Duration, func()) {}
 }
 
@@ -625,7 +614,6 @@ func newAskRig(t *testing.T) *askRig {
 	r := newNudgeRig(t)
 	mem := newFleetMem()
 	s := withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return mem }, Logf: testLogf(t), Devices: hookDevs(r.d, r)}))
-	s.fleet.interactions = map[string]*pending{}
 	s.setLarkNow(func() time.Time { return *r.now.Load() })
 	var mu sync.Mutex
 	updates := []string{}
@@ -721,7 +709,7 @@ type outboundMemoryStore struct {
 
 func (st *outboundMemoryStore) Setting(ctx context.Context, key string, out any) (bool, error) {
 	found, err := st.inboxMemStore.Setting(ctx, key, out)
-	if key == outboundIdentityKey && st.identityRead != nil {
+	if key == standing.IdentityKey && st.identityRead != nil {
 		select {
 		case st.identityRead <- struct{}{}:
 		default:
@@ -729,7 +717,6 @@ func (st *outboundMemoryStore) Setting(ctx context.Context, key string, out any)
 	}
 	return found, err
 }
-
 func (st *outboundMemoryStore) ClaimSend(_ context.Context, id, _, _ string) (string, error) {
 	st.auditMu.Lock()
 	defer st.auditMu.Unlock()
@@ -742,7 +729,6 @@ func (st *outboundMemoryStore) ClaimSend(_ context.Context, id, _, _ string) (st
 	}
 	return before, nil
 }
-
 func (st *outboundMemoryStore) SendState(_ context.Context, id string) (string, error) {
 	st.auditMu.Lock()
 	defer st.auditMu.Unlock()
@@ -767,7 +753,7 @@ func (st *outboundMemoryStore) SettleSend(_ context.Context, id, state string) e
 }
 
 func (st *outboundMemoryStore) CompareSetting(ctx context.Context, key string, revision int64, value any) (bool, error) {
-	var before StandingAuthorizations
+	var before standing.StandingAuthorizations
 	_, err := st.Setting(ctx, key, &before)
 	if err != nil || before.Revision != revision {
 		return false, err
@@ -863,7 +849,7 @@ func (c *outboundConnector) ReplyRef(ctx context.Context, reply connector.InboxR
 	return fmt.Sprintf("om_example_sent_%d", len(c.got)), nil
 }
 
-func outboundTestHub(t *testing.T) (*inboxHub, *outboundMemoryStore, *outboundConnector, *InboxItem) {
+func outboundTestHub(t *testing.T) (*inboxHub, *outboundMemoryStore, *outboundConnector, *record.InboxItem) {
 	t.Helper()
 	h, _, it := handledHub(t)
 	st := &outboundMemoryStore{inboxMemStore: h.st}
@@ -951,13 +937,7 @@ func postOutboundSettingsCard(t *testing.T, s *Service, body string) proto.Inter
 		card.MachineID != "" || card.SessionID != "" || card.ExpiresAt.Sub(card.CreatedAt) <= 5*time.Minute {
 		t.Fatalf("missing durable settings card: %+v", card)
 	}
-	t.Cleanup(func() {
-		s.fleet.mu.Lock()
-		defer s.fleet.mu.Unlock()
-		if p := s.fleet.interactions[card.ID]; p != nil && p.orphaned != nil {
-			p.orphaned.Stop()
-		}
-	})
+	t.Cleanup(func() { s.fleet.cards.TakeID(card.ID) }) // with its timer
 	return card
 }
 
@@ -1064,4 +1044,27 @@ func (st *outboundMemoryStore) lastAudit() (db.SentAsUser, map[string]string) {
 	var lt map[string]string
 	_ = json.Unmarshal(st.audit[len(st.audit)-1].LetThrough, &lt)
 	return st.audit[len(st.audit)-1], lt
+}
+
+// pendCard has s hold card c.
+func pendCard(s *Service, c cardbooktest.Card) *cardbook.Card {
+	return cardbooktest.Pend(&s.fleet.cards, c)
+}
+
+// claimAnswer has card id take r as its answer, and stops where it would be carried out. saving keeps the claim open
+// until Saved, as for a card whose answer is stored first.
+func claimAnswer(t testing.TB, s *Service, id string, r proto.Resolution, saving bool) *cardbook.Card {
+	t.Helper()
+	who := cardbook.NewAnswerer("", cardbooktest.Any).Saving(func(proto.Interaction) bool { return saving })
+	got := s.fleet.cards.Answer(devicewire.WithOwnerAnswer(context.Background()), id, r, who, cardSessions{s}, nativeCardStore{s})
+	if got.Outcome() != cardbook.AnswerTaken {
+		t.Fatalf("the answer to %s came to %v (%v), want it taken", id, got.Outcome(), got.Err())
+	}
+	return got.Card()
+}
+
+func cancelPrepared(s *Service, id string) {
+	if card, _ := s.fleet.cards.PinNamed(id); card != nil {
+		(approvaldurable.ResolveFlow{}).EndApproval(resolvePortFor(s), card, cardbook.NewEnding("cancelled", "", "test cleanup"))
+	}
 }

@@ -59,13 +59,15 @@ class MediaBackend(Backend):
     def __init__(self):
         super().__init__()
         self.events = []
+        self.reply_in_thread_calls = []
         self.uploads = []
         self.media_sent = []
         self.upload_error = None
         self.media_results = []
         self.created = []
 
-    def send(self, chat, text, root, mentions=()):
+    def send(self, chat, text, root, mentions=(), reply_in_thread=None):
+        self.reply_in_thread_calls.append(("text", reply_in_thread))
         self.events.append(("text", chat, text, root))
         return super().send(chat, text, root, mentions)
 
@@ -83,7 +85,8 @@ class MediaBackend(Backend):
         return {"kind": "file", "key": "file_key_%d" % len(self.uploads), "name": item["name"], "size": item["size"],
                 "mime": item["mime"]}
 
-    def send_media(self, chat, uploaded, root):
+    def send_media(self, chat, uploaded, root, reply_in_thread=None):
+        self.reply_in_thread_calls.append(("media", reply_in_thread))
         self.events.append(("media", chat, uploaded["kind"], uploaded["key"], root))
         self.media_sent.append((chat, uploaded, root))
         if self.media_results:
@@ -220,6 +223,65 @@ class OutboundTest(Files):
         self.assertIn("插件自己的数据", str(e.exception))
         self.assertEqual(outbound.load("file", self.write("data-other/notes.txt", b"ok"), private=(data_dir,))["size"], 2)
 
+    def test_hub_relay_directory_is_readable_but_other_data_paths_are_not(self):
+        data_dir = os.path.join(self.root, "data")
+        relay_dir = os.path.join(data_dir, outbound.RELAY_DIR, "call-1")
+        # The hub copies the approved file here for the sandboxed extension.
+        relayed = self.write(os.path.relpath(os.path.join(relay_dir, "shot.png"), self.root), png())
+        roots = outbound.relay_roots((data_dir,))
+        item = outbound.load("image", relayed, private=(data_dir,), relay_roots=roots)
+        self.assertEqual(item["size"], len(png()))
+        # A path just outside the exact hub-managed directory stays private.
+        other = self.write("data/.persona-media-relay-evil/x.png", png())
+        with self.assertRaises(outbound.MediaError):
+            outbound.load("image", other, private=(data_dir,), relay_roots=roots)
+        # Credential file names inside the relay are still refused.
+        key = self.write("data/%s/call-1/id_rsa" % outbound.RELAY_DIR, b"key")
+        with self.assertRaises(outbound.MediaError):
+            outbound.load("file", key, private=(data_dir,), relay_roots=roots)
+        # The relay root must not exempt a symlink that leaves it.
+        link = os.path.join(relay_dir, "link.png")
+        try:
+            os.symlink(self.write("outside.png", png()), link)
+        except OSError:
+            self.skipTest("symlinks unsupported")
+        with self.assertRaises(outbound.MediaError):
+            outbound.load("image", link, private=(data_dir,), relay_roots=roots)
+
+    def test_relay_copy_still_checks_the_frozen_host_source_policy(self):
+        data_dir = os.path.join(self.root, "data")
+        relay_dir = os.path.join(data_dir, outbound.RELAY_DIR, "call-1")
+        roots = outbound.relay_roots((data_dir,))
+        for rel_source in (
+            os.path.join(".config", "gh", "hosts.yml"),
+            os.path.join(".lark-cli", "notes.txt"),
+        ):
+            with self.subTest(rel_source=rel_source):
+                staging = self.write(
+                    os.path.relpath(os.path.join(relay_dir, os.path.basename(rel_source)), self.root),
+                    b"credential",
+                )
+                source = os.path.join(self.root, rel_source)
+                self.write(os.path.relpath(source, self.root), b"credential")
+                with self.assertRaises(outbound.MediaError):
+                    outbound.load("file", staging, private=(data_dir,), relay_roots=roots, source_path=source)
+
+    def test_card_shows_host_source_path_not_staging_path(self):
+        from larkx_persona import connector as connector_mod
+
+        data_dir = os.path.join(self.root, "data")
+        staging = self.write("data/%s/call-1/shot.png" % outbound.RELAY_DIR, png())
+        host_source = "/hub-machine/pictures/shot.png"
+        args = {
+            "image": staging,
+            "__persona_media_relay": {
+                "image": {"source": host_source, "sha256": "x", "size": len(png()), "kind": "image"},
+            },
+        }
+        items = connector_mod._loaded([("image", staging)], (data_dir,), args)
+        self.assertEqual(items[0]["path"], host_source)
+        self.assertIn(host_source, outbound.card_lines(items[0])[1])
+
     def test_size_limits_are_checked_before_reading(self):
         big = self.write("big.bin", b"x" * 11)
         with mock.patch.object(outbound, "FILE_MOST", 10):
@@ -294,6 +356,34 @@ class ConnectorMediaTest(Files):
         self.assertEqual(self.backend.uploads[0][4], png())
         self.assertEqual(self.backend.sent, [])
 
+    def test_relayed_file_describe_then_do_sends_and_card_matches(self):
+        # Mirrors the hub rewrite: the image path is inside the extension's own
+        # data relay directory; the card shows the host source, and the same
+        # rewritten args at do time must pass the card fingerprint.
+        data_dir = os.path.join(self.root, "data")
+        staging = self.write("data/%s/call-1/shot.png" % outbound.RELAY_DIR, png())
+        host_source = "/hub-machine/pictures/shot.png"
+        args = {
+            "chat": "c1",
+            "image": staging,
+            "__persona_media_relay": {
+                "image": {
+                    "source": host_source,
+                    "sha256": hashlib.sha256(png()).hexdigest(),
+                    "size": len(png()),
+                    "kind": "image",
+                },
+            },
+        }
+        self.c.private_dirs = (data_dir,)
+        summary = self.describe(args)["summary"]
+        self.assertIn("  位置：%s" % host_source, summary)
+        self.assertNotIn(staging, summary)
+        out = self.do(args)
+        self.assertEqual(out, {"text": "已发出（m_image_1）。", "message_ref": "m_image_1"})
+        self.assertEqual(self.backend.media_sent[0][0], "c1")
+        self.assertEqual(self.backend.uploads[0][4], png())
+
     def test_a_refused_or_expired_confirmation_never_uploads(self):
         # The hub calls actions.do only after the user approves; refused or timed out, it never comes.
         for args in ({"chat": "c1", "image": self.image}, {"chat": "c1", "text": "附件", "file": self.file}):
@@ -328,6 +418,26 @@ class ConnectorMediaTest(Files):
         self.assertEqual(self.backend.sent, [("g1", "给", "m1")])
         self.assertEqual(self.backend.media_sent[0][0], "g1")
         self.assertEqual(self.backend.media_sent[0][2], "m1")
+        # Omitting reply_in_thread leaves the backend call unchanged: the argument is not passed.
+        self.assertEqual(self.backend.reply_in_thread_calls, [("text", None), ("media", None)])
+
+    def test_reply_in_thread_false_quotes_text_and_media_in_main_stream(self):
+        self.backend.chats["g1"] = {"name": "项目群", "last_position": 0}
+        self.c.on_message(message("m1", "g1", 1, kind="group", text="截图发一下"))
+        self.c.on_message(message("m2", "g1", -3, kind="group", text="在这", root="m1", in_topic=True))
+        args = {"chat": "g1", "text": "给", "image": self.image, "reply_to": "m2", "reply_in_thread": False}
+        card = self.describe(args)
+        self.assertIn("回复：小明 的消息「在这」（以引用回复发在主消息流里）", card["summary"])
+        self.do(args)
+        self.assertEqual(self.backend.sent, [("g1", "给", "m2")])
+        self.assertEqual(self.backend.media_sent[0][2], "m2")
+        self.assertEqual(self.backend.reply_in_thread_calls, [("text", False), ("media", False)])
+
+        uploads = len(self.backend.uploads)
+        with self.assertRaises(RpcError) as e:
+            self.do(dict(args, reply_in_thread="false"), request_id="r_bad")
+        self.assertEqual(e.exception.code, "invalid_params")
+        self.assertEqual(len(self.backend.uploads), uploads)
 
     def test_mentions_still_reach_the_text_and_need_it(self):
         mentions = [{"id": "7001", "name": "小明"}]

@@ -1,4 +1,5 @@
 from collections import Counter
+import json
 import os
 from pathlib import Path
 import re
@@ -7,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
 import host_bash  # noqa: E402
@@ -43,9 +46,10 @@ ci_run_step() {
                          "PERSONA_CI_SERVER_VETTED"):
                 env.pop(name, None)
 
-            def trace(script, *args):
+            def trace(script, *args, tests="1"):
                 steps.write_text("")
-                subprocess.run([host_bash.bash(), str(root / "scripts/ci" / script), *args], cwd=root, env=env,
+                subprocess.run([host_bash.bash(), str(root / "scripts/ci" / script), *args], cwd=root,
+                               env=dict(env, CI_SERVER_TESTS=tests),
                                check=True, capture_output=True, text=True, timeout=30)
                 return [line.split("\t", 4) for line in steps.read_text().splitlines()]
 
@@ -60,22 +64,68 @@ ci_run_step() {
                 return Counter({(label, seconds, flags, cmd.removesuffix(" --vetted")): n
                                 for (label, seconds, flags, cmd), n in checks.items()})
 
-            normal = ("build", "node", "managers", "other")
-            hosted = (*normal, "core-node", "core-managers", "core-other")
+            normal = ("build", "node", "managers", "managers-large", "other")
+            # The hosted workflow's two matrices: the lanes' checks without a shard, and the shards without the checks.
+            jobs = yaml.safe_load((ROOT / ".github/workflows/server-test.yml").read_text())["jobs"]
+            checks = json.loads(re.search(r"inputs\.tests && '(\[.*?\])'", jobs["build"]["strategy"]["matrix"]["shard"]).group(1))
+            shards = jobs["server"]["strategy"]["matrix"]["shard"]
             for expanded in (False, True):
                 if expanded:
-                    for module in ("office", "screen-share", "phone-extra", "lark"):
+                    for module in ("screen-share", "phone-extra", "lark"):
                         (modules / module).mkdir()
-                    for extension in ("github", "imessage", "mail", "recording"):
+                    for extension in ("github", "imessage"):
                         (root / "server/extensions" / extension).mkdir()
+                    (root / "server/internal/modules/all").mkdir(parents=True, exist_ok=True)
+                    (root / "server/internal/modules/all/mail.go").write_text("package all\n")
+                    (root / "server/internal/modules/all/recording.go").write_text("package all\n")
                 with self.subTest(expanded=expanded):
                     together = actual_checks(trace("server.sh", "all"))
-                    remote = [row for lane in hosted for row in trace("server.sh", lane)]
+                    remote = [row for lane in checks for row in trace("server.sh", lane, tests="0")]
+                    self.assertFalse([label for _, label, *_ in remote if "tests with Postgres" in label])
+                    for lane in shards:
+                        rows = trace("server.sh", lane, tests="only")
+                        tested = f"Server {lane.removeprefix('core-')} tests with Postgres" + ", core only" * lane.startswith("core-")
+                        self.assertEqual([label for label, *_ in actual_checks(rows)], [tested])
+                        remote += rows
                     local = trace("full.sh", *("server-" + lane for lane in normal))
-                    # server.sh all and full.sh run 'Server vet' beside the shards; each hosted job runs one lane.
+                    # Hosted CI fans 'Builds without each module' across 10 disjoint build shards + 10 test shards +
+                    # 1 archguard lane, and fans 'Server vet' and 'Windows node build and vet' across
+                    # build-compile/build-vet-1..6 and build-windows/build-windows-vet-1..6; normalize those hosted
+                    # steps back to their portable unsharded equivalents when comparing sets.
+                    remote_checks = actual_checks(remote)
+                    sharded_mod_keys = [
+                        k for k in remote_checks
+                        if re.fullmatch(r"Builds without each module \((?:[1-9]|10)/10, (?:build|test)\)", k[0])
+                        or k[0] == "Untagged server archguard"
+                    ]
+                    self.assertEqual(len(sharded_mod_keys), 21, sharded_mod_keys)
+                    for k in sharded_mod_keys:
+                        self.assertEqual(remote_checks.pop(k), 1)
+                    remote_checks[("Builds without each module", "900", "-trimpath", "python3 scripts/ci/server-module-builds.py")] = 1
+
+                    sharded_vet_keys = [
+                        k for k in remote_checks
+                        if re.fullmatch(r"Server vet \([1-6]/6\)", k[0])
+                    ]
+                    self.assertEqual(len(sharded_vet_keys), 6, sharded_vet_keys)
+                    for k in sharded_vet_keys:
+                        self.assertEqual(remote_checks.pop(k), 1)
+                    remote_checks[("Server vet", "600", "-trimpath", "bash -c cd server && go vet -ldflags= ./...")] = 1
+
+                    sharded_win_keys = [
+                        k for k in remote_checks
+                        if k[0] == "Windows node build" or re.fullmatch(r"Windows node vet \([1-6]/6\)", k[0])
+                    ]
+                    self.assertEqual(len(sharded_win_keys), 7, sharded_win_keys)
+                    for k in sharded_win_keys:
+                        self.assertEqual(remote_checks.pop(k), 1)
+                    remote_checks[("Windows node build and vet", "600", "-trimpath",
+                                   "bash -c cd server && GOOS=windows GOARCH=amd64 go vet -ldflags= ./... && GOOS=windows GOARCH=amd64 go build -ldflags=-w ./...")] = 1
+
+                    # server.sh all and full.sh run 'Server vet' beside the shards; each lane here runs alone.
                     self.assertEqual(sorted(label for label, _, _, cmd in together if "--vetted" in cmd.split()),
                                      sorted(f"Server {lane} tests with Postgres" for lane in normal[1:]))
-                    self.assertEqual(actual_checks(remote), without_vetted(together))
+                    self.assertEqual(remote_checks, without_vetted(together))
                     self.assertEqual(actual_checks(local), together)
                     self.assertTrue(all(n == 1 for n in together.values()))
                     where = {label: lane for lane, label, *_ in remote}
@@ -88,14 +138,30 @@ ci_run_step() {
                                          "./internal/mailwire/...", "./internal/extmgr/mailhost/..."):
                             self.assertIn(required, cmd)
                     self.assertEqual(where["Builds without the speech modules"], "core-node")
-                    self.assertEqual(where["Core-only hub smoke"], "build")
+                    self.assertEqual(where["Core-only hub smoke"], "build-smoke")
                     self.assertEqual(where["Core-only install from packages"], "core-other")
-                    self.assertEqual(where["Builds without each module"], "build")
+                    for idx in range(1, 11):
+                        self.assertEqual(where[f"Builds without each module ({idx}/10, build)"], f"build-modules-{idx}")
+                        self.assertEqual(where[f"Builds without each module ({idx}/10, test)"], f"build-modules-test-{idx}")
+                    self.assertEqual(where["Untagged server archguard"], "build-archguard")
+                    self.assertEqual(where["Server build"], "build-compile")
+                    self.assertEqual(where["Go formatting"], "build-compile")
+                    for idx in range(1, 7):
+                        self.assertEqual(where[f"Server vet ({idx}/6)"], f"build-vet-{idx}")
+                    self.assertEqual(where["Windows node build"], "build-windows")
+                    for idx in range(1, 7):
+                        self.assertEqual(where[f"Windows node vet ({idx}/6)"], f"build-windows-vet-{idx}")
+                    self.assertEqual(where["Server programs with build-tags.txt"], "build-tags")
+                    self.assertEqual(where["Tunnel tests with build-tags.txt"], "build-tags")
+                    self.assertEqual(where["Server programs with build-tags.txt (darwin/arm64)"], "build-tags-darwin")
+                    self.assertEqual(where["Core-only sample extension"], "build-core-sample")
+                    self.assertEqual(where["Scheduled job sample"], "build-schedule-sample")
+                    self.assertEqual(where["N-1 compatibility"], "build-n1")
                     self.assertEqual(where["Non-root extension container isolation"], "other")
                     node_step = "Builds without the node modules"
                     self.assertEqual(where.get(node_step), "node")
                     command, = [cmd for _, label, _, _, cmd in remote if label == node_step]
-                    for tag in ("persona_core_only", "persona_without_office", "persona_without_screen_share",
+                    for tag in ("persona_core_only", "persona_without_screen_share",
                                 "persona_without_phone_extra", "persona_without_engines_extra",
                                 "persona_without_computer_use"):
                         self.assertRegex(command, rf"\b{tag}\b")
@@ -105,7 +171,7 @@ ci_run_step() {
                                         ("Builds without the connector modules", "managers")):
                         self.assertEqual(where.get(label), lane if expanded else None)
                     for rows in (remote, local):
-                        self.assertEqual(sum(label == "Postgres readiness" for _, label, *_ in rows), 6)
+                        self.assertEqual(sum(label == "Postgres readiness" for _, label, *_ in rows), 8)
                         self.assertEqual(sum(label == "Browser runner resources" for _, label, *_ in rows), 2)
 
     def test_imessage_standard_extension_schedules_connector_steps_on_its_own(self):

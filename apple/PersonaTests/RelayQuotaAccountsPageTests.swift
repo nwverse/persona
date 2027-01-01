@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import Persona
 import PersonaWire
+import PersonaExtensionWire
 
 /// quota-relay's sidebar page (nav_page `sidebar`, #4576) as the extension draws it: the fixture is the extension's
 /// own export (extensions repo `testdata/relay-accounts-view.json`, made-up
@@ -12,7 +13,7 @@ import PersonaWire
 struct RelayQuotaAccountsPageTests {
     private static let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .appending(path: "Fixtures/relay-accounts-view.json")
-    private static let path = "/api/v1/plugins/quota-relay/-/ui/sidebar"
+    private static let path = "/api/v1/extensions/quota-relay/-/ui/sidebar"
 
     /// One of the fixture's views (`default`, `kiro`, `detail`) as the JSON the hub would send.
     private static func raw(_ name: String) throws -> String {

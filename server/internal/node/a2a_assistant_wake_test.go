@@ -8,6 +8,10 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -67,12 +71,12 @@ func TestNodeA2AWakeIdleReleasedAssistantConversation(t *testing.T) {
 			"text":             "must not interject",
 			"client_msg_id":    "a2a-task2-1",
 			"a2a_wake_on_send": true,
-		}); rpcCode(err) != "a2a_session_busy" {
+		}); runtimeextras.RPCCode(err) != "a2a_session_busy" {
 			t.Fatalf("busy assistant accepted A2A send: err=%v (want a2a_session_busy)", err)
 		}
 
 		// After an explicit user stop, A2A must refuse rather than auto-wake.
-		n.state.stopped(sid, proto.StopUser)
+		n.state.Stopped(sid, proto.StopUser)
 		if err := host.peer.Notify("runtime.sessions", map[string]any{
 			"sessions": []map[string]any{{
 				"session_id": sid,
@@ -91,7 +95,7 @@ func TestNodeA2AWakeIdleReleasedAssistantConversation(t *testing.T) {
 			"text":             "must not wake user-stopped",
 			"client_msg_id":    "a2a-task3-1",
 			"a2a_wake_on_send": true,
-		}); rpcCode(err) != proto.CodeAgentStopped {
+		}); runtimeextras.RPCCode(err) != proto.CodeAgentStopped {
 			t.Fatalf("user-stopped assistant error = %v, want %s", err, proto.CodeAgentStopped)
 		}
 	})
@@ -103,7 +107,7 @@ func TestNodeA2AWakeIdleReleasedAssistantConversation(t *testing.T) {
 			t.Fatal(err)
 		}
 		id := "11111111-2222-4333-8444-555555555555"
-		n.state.put(id, sessionState{Launcher: "claude", Cwd: cwd})
+		recordtest.Put(n.state, id, recordtest.Row{Launcher: "claude", Cwd: cwd})
 		projDir := filepath.Join(n.home, ".claude", "projects", n.assistantProject())
 		if err := os.MkdirAll(projDir, 0o755); err != nil {
 			t.Fatal(err)
@@ -113,25 +117,25 @@ func TestNodeA2AWakeIdleReleasedAssistantConversation(t *testing.T) {
 		writeFile(t, filepath.Join(projDir, id+".jsonl"), transcriptLine+strings.Repeat(" ", 2100)+"\n")
 
 		// Idle-released headless assistant: offline, Capabilities == nil.
-		if n.a2aIdleSession(context.Background(), id, false, false) {
+		if n.relay().Ready(context.Background(), id, false, n.sessionList(context.Background(), false), termflow.Priority{}) == nil {
 			t.Fatal("offline headless assistant must not accept non-wake A2A send")
 		}
-		if !n.a2aIdleSession(context.Background(), id, true, false) {
+		if n.relay().Ready(context.Background(), id, true, n.sessionList(context.Background(), false), termflow.Priority{}) != nil {
 			t.Fatal("idle-released headless assistant was rejected by a2aIdleSession(wake=true)")
 		}
 
 		// User-stopped headless assistant must be refused.
-		n.state.stopped(id, proto.StopUser)
-		if n.a2aIdleSession(context.Background(), id, true, false) {
+		n.state.Stopped(id, proto.StopUser)
+		if n.relay().Ready(context.Background(), id, true, n.sessionList(context.Background(), false), termflow.Priority{}) == nil {
 			t.Fatal("user-stopped headless assistant was accepted by a2aIdleSession(wake=true)")
 		}
-		n.state.stopped(id, proto.StopIdle)
-		if !n.a2aIdleSession(context.Background(), id, true, false) {
+		n.state.Stopped(id, proto.StopIdle)
+		if n.relay().Ready(context.Background(), id, true, n.sessionList(context.Background(), false), termflow.Priority{}) != nil {
 			t.Fatal("idle-stopped headless assistant was rejected by a2aIdleSession(wake=true)")
 		}
 
 		// Live busy headless assistant must not be interrupted.
-		p := &assistantProc{id: id, cwd: cwd, agent: "claude", busy: true, exited: make(chan struct{})}
+		p := testProcAt(agentexec.ProcessStart{ID: agentexec.SessionID(id), Cwd: cwd, Agent: "claude"}, agentexec.ProcessRun{Busy: true}, modelExecution{})
 		n.mu.Lock()
 		n.processes.Register(id, "", p)
 		n.mu.Unlock()
@@ -140,7 +144,7 @@ func TestNodeA2AWakeIdleReleasedAssistantConversation(t *testing.T) {
 			n.processes.Forget(id, "", n.processes.Session(id))
 			n.mu.Unlock()
 		}()
-		if n.a2aIdleSession(context.Background(), id, true, false) {
+		if n.relay().Ready(context.Background(), id, true, n.sessionList(context.Background(), false), termflow.Priority{}) == nil {
 			t.Fatal("busy headless assistant was accepted by a2aIdleSession(wake=true)")
 		}
 	})

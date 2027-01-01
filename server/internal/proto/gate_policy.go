@@ -53,6 +53,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -89,7 +90,8 @@ func (p CommandGatePolicy) IsZero() bool {
 		!p.UnattendedFullAccess &&
 		len(p.TrustedCLIs) == 0 &&
 		len(p.Rules) == 0 &&
-		len(p.ReadOnlyCLIPrefixes) == 0
+		len(p.ReadOnlyCLIPrefixes) == 0 &&
+		len(p.ReadOnlyCLIRules) == 0
 }
 
 // Equal reports whether p and other represent the same effective CommandGatePolicy.
@@ -102,6 +104,7 @@ func (p CommandGatePolicy) Equal(other CommandGatePolicy) bool {
 		p.UnattendedFullAccess != other.UnattendedFullAccess ||
 		!slices.Equal(p.TrustedCLIs, other.TrustedCLIs) ||
 		!slices.EqualFunc(p.ReadOnlyCLIPrefixes, other.ReadOnlyCLIPrefixes, slices.Equal[[]string]) ||
+		!slices.EqualFunc(p.ReadOnlyCLIRules, other.ReadOnlyCLIRules, ReadOnlyCLIRule.Equal) ||
 		len(p.Rules) != len(other.Rules) {
 		return false
 	}
@@ -121,6 +124,13 @@ func (p CommandGatePolicy) Clone() CommandGatePolicy {
 		out.ReadOnlyCLIPrefixes = make([][]string, len(p.ReadOnlyCLIPrefixes))
 		for i, prefix := range p.ReadOnlyCLIPrefixes {
 			out.ReadOnlyCLIPrefixes[i] = slices.Clone(prefix)
+		}
+	}
+	out.ReadOnlyCLIRules = nil
+	if len(p.ReadOnlyCLIRules) != 0 {
+		out.ReadOnlyCLIRules = make([]ReadOnlyCLIRule, len(p.ReadOnlyCLIRules))
+		for i, r := range p.ReadOnlyCLIRules {
+			out.ReadOnlyCLIRules[i] = r.Clone()
 		}
 	}
 	if len(p.TrustedCLIs) > 0 {
@@ -210,6 +220,14 @@ func (p CommandGatePolicy) Validate() error {
 			return fmt.Errorf("readonly_cli_prefixes[%d]: %w", i, err)
 		}
 	}
+	if len(p.ReadOnlyCLIRules) > MaxCommandGateReadOnlyCLIPrefixes {
+		return fmt.Errorf("readonly_cli_rules count %d exceeds maximum %d", len(p.ReadOnlyCLIRules), MaxCommandGateReadOnlyCLIPrefixes)
+	}
+	for i, r := range p.ReadOnlyCLIRules {
+		if err := r.Validate(); err != nil {
+			return fmt.Errorf("readonly_cli_rules[%d]: %w", i, err)
+		}
+	}
 	if len(p.Rules) > MaxCommandGateRules {
 		return fmt.Errorf("rules count %d exceeds maximum %d", len(p.Rules), MaxCommandGateRules)
 	}
@@ -225,16 +243,16 @@ func (p CommandGatePolicy) Validate() error {
 }
 
 // Use the same bare command syntax as shellread.BareName. The shell parser depends on proto.
-var readOnlyCLIName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`)
+var readOnlyCLIName = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`) })
 
 func validateReadOnlyCLIPrefix(prefix []string) error {
 	if len(prefix) < 1 || len(prefix) > MaxCommandGateReadOnlyCLIPrefixWords {
 		return fmt.Errorf("must contain 1 to %d words", MaxCommandGateReadOnlyCLIPrefixWords)
 	}
-	if !readOnlyCLIName.MatchString(prefix[0]) {
+	if !readOnlyCLIName().MatchString(prefix[0]) {
 		return fmt.Errorf("first word must be a bare command name")
 	}
-	if readOnlyCLICommandDenied(prefix[0]) {
+	if ReadOnlyCLICommandDenied(prefix[0]) {
 		return fmt.Errorf("first word must name a supported read-only CLI")
 	}
 	for i, arg := range prefix[1:] {
@@ -245,7 +263,111 @@ func validateReadOnlyCLIPrefix(prefix []string) error {
 	return nil
 }
 
-func readOnlyCLICommandDenied(cmd string) bool {
+// Equal reports whether r and other represent the same ReadOnlyCLIRule.
+func (r ReadOnlyCLIRule) Equal(other ReadOnlyCLIRule) bool {
+	return slices.Equal(r.Prefix, other.Prefix) && slices.Equal(r.RequiredFlags, other.RequiredFlags) &&
+		slices.Equal(r.AllowedLeadingFlags, other.AllowedLeadingFlags) &&
+		slices.Equal(r.AllowedLeadingValueFlags, other.AllowedLeadingValueFlags) &&
+		slices.Equal(r.AllowedEnv, other.AllowedEnv)
+}
+
+// Clone returns a deep copy of r.
+func (r ReadOnlyCLIRule) Clone() ReadOnlyCLIRule {
+	return ReadOnlyCLIRule{
+		Prefix:                   slices.Clone(r.Prefix),
+		RequiredFlags:            slices.Clone(r.RequiredFlags),
+		AllowedLeadingFlags:      slices.Clone(r.AllowedLeadingFlags),
+		AllowedLeadingValueFlags: slices.Clone(r.AllowedLeadingValueFlags),
+		AllowedEnv:               slices.Clone(r.AllowedEnv),
+	}
+}
+
+var readOnlyCLIFlag = lazy(`^(-[a-zA-Z]|--[a-zA-Z][a-zA-Z0-9]*([-_][a-zA-Z0-9]+)*)$`)
+
+// ReadOnlyCLIWriteFlag recognizes long write options and their abbreviations.
+// Dispatch handles short clusters and the trailing output format exception separately.
+func ReadOnlyCLIWriteFlag(flag string) bool {
+	if strings.HasPrefix(flag, "--out") || strings.HasSuffix(flag, "-out") {
+		return true
+	}
+	for _, blocked := range []string{
+		"--in-place", "--inplace", "--write", "--out", "--out-file", "--outfile",
+		"--output-file", "--output-path", "--output-dir", "--save", "--overwrite", "--append",
+		"--findings-out", "--topology-out", "--topology-review-out", "--pair-out", "--report-out",
+	} {
+		// Some CLIs accept unambiguous long-option abbreviations.
+		if len(flag) > 2 && strings.HasPrefix(blocked, flag) {
+			return true
+		}
+	}
+	return false
+}
+
+// Validate checks the fixed prefix and the optional permissions of a single rule.
+func (r ReadOnlyCLIRule) Validate() error {
+	if err := validateReadOnlyCLIPrefix(r.Prefix); err != nil {
+		return err
+	}
+	if len(r.RequiredFlags) > MaxCommandGateReadOnlyCLIPrefixWords {
+		return fmt.Errorf("required_flags count %d exceeds maximum %d", len(r.RequiredFlags), MaxCommandGateReadOnlyCLIPrefixWords)
+	}
+	for i, flag := range r.RequiredFlags {
+		if !strings.HasPrefix(flag, "-") || hasSpaceRune(flag) || hasControlRune(flag) || strings.ContainsAny(flag, "*?[]{}()$`|;&<>\"'\\!#~") {
+			return fmt.Errorf("required_flags[%d] must be a literal CLI flag", i)
+		}
+	}
+	for _, group := range []struct {
+		name  string
+		flags []string
+	}{
+		{"allowed_leading_flags", r.AllowedLeadingFlags},
+		{"allowed_leading_value_flags", r.AllowedLeadingValueFlags},
+	} {
+		if len(group.flags) > MaxCommandGateReadOnlyCLIPrefixWords {
+			return fmt.Errorf("%s exceeds maximum %d", group.name, MaxCommandGateReadOnlyCLIPrefixWords)
+		}
+		for i, flag := range group.flags {
+			if !validLeadingFlag(flag) {
+				return fmt.Errorf("%s[%d] must be a literal non-writing flag", group.name, i)
+			}
+		}
+	}
+	for _, flag := range r.AllowedLeadingValueFlags {
+		if slices.Contains(r.AllowedLeadingFlags, flag) {
+			return fmt.Errorf("a leading flag cannot be both boolean and value-taking")
+		}
+	}
+	if len(r.AllowedEnv) > MaxCommandGateReadOnlyCLIPrefixWords {
+		return fmt.Errorf("allowed_env exceeds maximum %d", MaxCommandGateReadOnlyCLIPrefixWords)
+	}
+	for i, name := range r.AllowedEnv {
+		if SecretEnvNameProblem(name) != "" || !ValidToolEnvName(name) || strings.HasSuffix(name, "_BIN") || strings.HasSuffix(name, "_PATH") {
+			return fmt.Errorf("allowed_env[%d] must be a non-reserved uppercase environment name", i)
+		}
+	}
+	return nil
+}
+
+func validLeadingFlag(flag string) bool {
+	if len(flag) > 64 || !readOnlyCLIFlag().MatchString(flag) {
+		return false
+	}
+	normalized := strings.ReplaceAll(strings.ToLower(flag), "_", "-")
+	switch normalized {
+	case "-o", "-i", "-w", "--exec", "--eval", "--script", "--command":
+		return false
+	}
+	for _, part := range strings.Split(normalized, "-") {
+		switch part {
+		case "output", "out", "write", "save", "append", "overwrite", "inplace":
+			return false
+		}
+	}
+	return !ReadOnlyCLIWriteFlag(normalized)
+}
+
+// ReadOnlyCLICommandDenied excludes interpreters, wrappers and tools with dedicated gates.
+func ReadOnlyCLICommandDenied(cmd string) bool {
 	name := strings.TrimSuffix(strings.ToLower(cmd), ".exe")
 	// Cover versioned names such as python3.12 as well as the unversioned tools.
 	switch strings.TrimRight(name, "0123456789.") {

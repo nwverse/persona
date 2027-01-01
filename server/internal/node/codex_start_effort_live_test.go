@@ -16,7 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+
 	"github.com/creack/pty"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -90,7 +94,7 @@ trust_level = "trusted"
 	})
 	n := remoteTestNode(t)
 	n.home = root
-	n.configureCodex(proto.CodexConfig{})
+	n.codexPool.Configure(proto.CodexConfig{})
 	c := connectFixtureEndpoint(t, n, home, "effort-test", endpoint)
 	cli := []string{bin, "--remote", endpoint}
 
@@ -129,49 +133,49 @@ trust_level = "trusted"
 	}
 
 	t.Run("reproduce zero-turn resume", func(t *testing.T) {
-		var reply struct{ Thread remoteThreadData }
-		if err := c.wire.call(ctx, "thread/start", map[string]any{"cwd": cwd, "config": map[string]any{"model_reasoning_effort": "high"}}, &reply); err != nil {
+		var reply struct{ Thread struct{ ID, Path string } }
+		if err := c.Call(ctx, "thread/start", map[string]any{"cwd": cwd, "config": map[string]any{"model_reasoning_effort": "high"}}, &reply); err != nil {
 			t.Fatal(err)
 		}
-		thread := &codexPreparedThread{server: c, raw: reply.Thread.ID, path: reply.Thread.Path}
-		t.Cleanup(thread.discard)
-		if err := c.wire.call(ctx, "thread/settings/update", map[string]any{"threadId": thread.raw, "effort": "high"}, nil); err != nil {
+		raw := reply.Thread.ID
+		t.Cleanup(func() { _ = c.Call(context.Background(), "thread/archive", map[string]any{"threadId": raw}, nil) })
+		if err := c.Call(ctx, "thread/settings/update", map[string]any{"threadId": raw, "effort": "high"}, nil); err != nil {
 			t.Fatal(err)
 		}
-		if codexRolloutExists(reply.Thread.Path) {
+		if codexstart.RolloutExists(reply.Thread.Path) {
 			t.Fatal("fixture unexpectedly persisted a rollout before the first turn")
 		}
-		startTUI(t, thread.raw, "no rollout found for thread id")
+		startTUI(t, raw, "no rollout found for thread id")
 	})
 
 	t.Run("unsupported effort", func(t *testing.T) {
-		thread, err := n.prepareCodexEffort(ctx, nil, cli, cwd, modelExecution{Model: "gpt-5.5", Effort: "max"}, "")
+		thread, err := n.codexPool.PrepareEffort(ctx, nil, cli, cwd, modelswitch.Execution{Model: "gpt-5.5", Effort: "max"}, nil, n, codexPaneEnv(nil))
 		if thread != nil || err == nil || !strings.Contains(err.Error(), `does not support effort "max"`) {
 			t.Fatalf("want a model capability refusal, got %v", err)
 		}
 	})
 
 	t.Run("without explicit effort", func(t *testing.T) {
-		thread, err := n.prepareCodexEffort(ctx, nil, append(cli, "--yolo"), cwd, modelExecution{}, "")
+		thread, err := n.codexPool.PrepareEffort(ctx, nil, append(cli, "--yolo"), cwd, modelswitch.Execution{}, nil, n, codexPaneEnv(nil))
 		if err != nil || thread == nil {
 			t.Fatalf("shared start preparation without effort failed: %v", err)
 		}
-		t.Cleanup(thread.discard)
-		startTUI(t, thread.raw, "for shortcuts")
+		t.Cleanup(thread.Discard)
+		startTUI(t, thread.Raw(), "for shortcuts")
 	})
 
 	for _, effort := range []string{"max", "high", "low"} {
 		t.Run(effort, func(t *testing.T) {
-			thread, err := n.prepareCodexEffort(ctx, nil, cli, cwd, modelExecution{Effort: effort}, "")
+			thread, err := n.codexPool.PrepareEffort(ctx, nil, cli, cwd, modelswitch.Execution{Effort: effort}, nil, n, codexPaneEnv(nil))
 			if err != nil || thread == nil {
 				t.Fatalf("shared start preparation failed: %v", err)
 			}
-			t.Cleanup(thread.discard)
-			if route, note := n.codexRoute(thread.public); route != codexRouteAppServer {
+			t.Cleanup(thread.Discard)
+			if route, note := n.codexPool.Route(thread.Public(), n.state, n.codexArgv); route != codexdaemon.RouteAppServer {
 				t.Fatalf("route %q: %s", route, note)
 			}
-			startTUI(t, thread.raw, "for shortcuts")
-			if err := n.sendCodex(ctx, thread.public, "persona initial effort probe", nil); err != nil {
+			startTUI(t, thread.Raw(), "for shortcuts")
+			if err := n.codexPool.Send(ctx, thread.Public(), "persona initial effort probe", nil); err != nil {
 				t.Fatal(err)
 			}
 			select {

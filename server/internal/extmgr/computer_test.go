@@ -3,7 +3,7 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
-	"io"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
 // fakeNoLock and fakeCursor are what each fake Mac (computerMac) was told by computer.nolock and computer.cursor, by
@@ -40,6 +41,7 @@ type computerCallSeen struct {
 	Session     string         `json:"session"`
 	Tool        string         `json:"tool"`
 	Args        map[string]any `json:"args"`
+	Backend     string         `json:"backend"`
 	KeepAwake   bool           `json:"keep_awake"`
 	ClickSound  string         `json:"click_sound"`
 	CallID      string         `json:"call_id"`
@@ -53,15 +55,12 @@ type computerCallSeen struct {
 func computerMac(t *testing.T, h *Manager, id string) (*Machine, func() (statuses int, calls []computerCallSeen)) {
 	t.Helper()
 	builtin := fakeNodesBuiltin
-	ctx, cancel := context.WithCancel(context.Background())
-	h2nR, h2nW := io.Pipe()
-	n2hR, n2hW := io.Pipe()
-	hubSide, nodeSide := rpc.New("h", h2nW), rpc.New("n", n2hW)
 	var mu sync.Mutex
 	statuses, calls := 0, []computerCallSeen{}
 	var job *proto.ComputerJob // the node's install or grant, as computer.status says it
 	board := ""                // its clipboard
-	nodeSide.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+	info := proto.NodeInfo{Protocol: nodeproto.Version, Capabilities: []string{nodeproto.MCPWait}, OS: "darwin", BuiltinPrograms: fakeBuiltinPrograms(builtin)}
+	m := attachFakeNode(t, h, id, info, func(_ context.Context, method string, params json.RawMessage) (any, error) {
 		method, params = fakeBuiltinRoute(t, builtin, method, params) // either way the hub asks, the same answers (#1830 step 5)
 		mu.Lock()
 		defer mu.Unlock()
@@ -193,15 +192,7 @@ func computerMac(t *testing.T, h *Manager, id string) (*Machine, func() (statuse
 			return proto.ComputerResult{Output: json.RawMessage(`{"ok": true, "executed": 1}`)}, nil
 		}
 		return nil, &rpc.Error{Message: "unknown method " + method}
-	}
-	go func() { _ = hubSide.Serve(ctx, n2hR) }()
-	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
-	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
-	m := newMachine(h, MachineConfig{ID: id, Name: id})
-	m.peer, m.online, m.info = hubSide, true, proto.NodeInfo{Protocol: nodeproto.Version, Capabilities: []string{nodeproto.MCPWait}, OS: "darwin", BuiltinPrograms: fakeBuiltinPrograms(builtin)}
-	h.fleetMu.Lock()
-	h.machines, h.byID[id] = append(h.machines, m), m
-	h.fleetMu.Unlock()
+	})
 	return m, func() (int, []computerCallSeen) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -442,19 +433,6 @@ func TestMCPWaitComputerTargetCapability(t *testing.T) {
 	}
 }
 
-// A long tree is cut where a character starts, saying how much is left.
-func TestComputerResultCutsLongOutput(t *testing.T) {
-	long := `"` + strings.Repeat("界", computerMost) + `"`
-	res := computerResult(&proto.ComputerResult{Output: json.RawMessage(long)})
-	text := res.Content[0].Text
-	if len(text) > computerMost+100 || !strings.Contains(text, "more bytes") || !strings.HasPrefix(text, `"界`) {
-		t.Fatalf("%d %q", len(text), text[len(text)-60:])
-	}
-	if strings.ContainsRune(text, '�') {
-		t.Fatal("cut inside a character")
-	}
-}
-
 // The machine page's "Install Cua Driver", "Grant access" and "Cancel" start and stop the node's job; its state comes
 // back on the machine.
 func TestComputerJobs(t *testing.T) {
@@ -504,16 +482,10 @@ func TestComputerJobs(t *testing.T) {
 	if strings.Join(asked, " ") != "computer.install computer.cancel computer.grant computer.lock" {
 		t.Fatalf("%v", asked)
 	}
-	same := proto.Computer{Job: &proto.ComputerJob{Kind: "install", State: "running"}}
-	again := proto.Computer{Job: &proto.ComputerJob{Kind: "install", State: "running"}}
-	if !sameComputer(same, again) || sameComputer(same, proto.Computer{}) {
-		t.Fatal("jobs compare by value")
-	}
 	two := func() []proto.Display {
 		return []proto.Display{{ID: 1, Width: 1512, Height: 982, Main: true}, {ID: 2, X: 1512, Width: 1920, Height: 1080}}
 	}
-	if !sameComputer(proto.Computer{Displays: two()}, proto.Computer{Displays: two()}) || sameComputer(proto.Computer{Displays: two()}, proto.Computer{}) ||
-		!sameBrowser(proto.Browser{Displays: two()}, proto.Browser{Displays: two()}) || sameBrowser(proto.Browser{Displays: two()}, proto.Browser{Displays: two()[:1]}) {
+	if !sameBrowser(proto.Browser{Displays: two()}, proto.Browser{Displays: two()}) || sameBrowser(proto.Browser{Displays: two()}, proto.Browser{Displays: two()[:1]}) {
 		t.Fatal("displays compare by value: a display plugged in or out goes out to the apps")
 	}
 	mac.mu.Lock()
@@ -588,5 +560,211 @@ func TestMachineExtensionToggledWhileRead(t *testing.T) {
 	}
 	if !h.cua().On {
 		t.Fatal("cua on after the toggles")
+	}
+}
+
+func TestKeepComputerHumanPreemptedWithViewerDoesNotDeadlock(t *testing.T) {
+	h := newTestManager(t)
+	h.opts.Devices = &mirrorDevices{ids: []string{"mac-id"}, names: map[string]string{"mac-id": "MacBook"}}
+	ms, svc := h.machinesNow(), h.skydive()
+	if _, err := svc.SetMode("MacBook", skydivecore.ModeAutopilot, 7, 2, ""); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		done <- h.keepComputer(ms[0], proto.Computer{Checked: time.Now(), PersonaControl: &proto.PersonaControlStatus{HumanEpoch: 9}}, time.Now())
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlocked observing human preemption")
+	}
+	st, _, err := svc.State("MacBook")
+	if err != nil || st.Mode != skydivecore.ModeCopilot || st.Phase != skydivecore.PhasePaused || !st.HumanPreempted || st.HumanEpoch != 9 {
+		t.Fatalf("state=%+v err=%v", st, err)
+	}
+}
+
+func TestSkydiveHostBatchUnknownMachineReturnsTypedError(t *testing.T) {
+	h := newTestManager(t)
+	_, err := (skydiveManagerHost{h}).Batch(context.Background(), "missing-machine", "s", "c", "", proto.ControlBatch{})
+	var se *skydivecore.Error
+	if !errors.As(err, &se) || se.Code != skydivecore.CodeMachineNotFound {
+		t.Fatalf("Batch unknown machine error = %v, want machine_not_found", err)
+	}
+}
+
+func nativeComputerMac(t *testing.T, h *Manager, id, failCode string, screens ...*proto.PersonaControlScreen) (*Machine, func() []computerCallSeen) {
+	var mu sync.Mutex
+	var calls []computerCallSeen
+	info := proto.NodeInfo{Protocol: nodeproto.Version, OS: "darwin", Capabilities: []string{nodeproto.PersonaControlV1, nodeproto.PersonaControlTreeV1, nodeproto.PersonaHIDArbiterV1, nodeproto.PersonaBatchV1, nodeproto.PersonaNativeWriteV2}}
+	m := attachFakeNode(t, h, id, info, func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch method {
+		case "computer.status":
+			return proto.Computer{Installed: true, Ready: true, Backend: "persona_native", Checked: time.Now(), PersonaControl: &proto.PersonaControlStatus{Available: true, Backend: "persona_native"}}, nil
+		case "computer.call":
+			var c computerCallSeen
+			_ = json.Unmarshal(params, &c)
+			calls = append(calls, c)
+			switch c.Tool {
+			case "screen":
+				if len(screens) > 0 && screens[0] != nil {
+					return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, Screen: screens[0]}), nil
+				}
+				return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, Screen: &proto.PersonaControlScreen{Apps: []proto.PersonaControlScreenApp{{Name: "Example App", Bundle: "com.example.app", PID: 42, Running: true, Active: true}}, Windows: []proto.PersonaControlScreenWindow{}}}), nil
+			case "open_lease":
+				return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, LeaseEpoch: 5, ApprovalRevision: 1}), nil
+			case "tree":
+				return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, Tree: &proto.PersonaControlTree{App: "Example App", Revision: 9, Window: &proto.PersonaControlWindow{X: 100, Y: 50, Width: 800, Height: 600, Scale: 2}}}), nil
+			case "batch":
+				if failCode != "" {
+					return rawNative(proto.PersonaControlResult{OK: false, Op: c.Tool, Code: failCode, Reason: "refused by node"}), nil
+				}
+				return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool, Batch: &proto.ControlBatchReceipt{OK: true, LeaseEpoch: 5, ApprovalRevision: 1, TreeRevision: 9}}), nil
+			case "release":
+				return rawNative(proto.PersonaControlResult{OK: true, Op: c.Tool}), nil
+			}
+			return proto.ComputerResult{Output: json.RawMessage(`{"ok": true}`)}, nil
+		}
+		return map[string]any{}, nil
+	})
+	return m, func() []computerCallSeen {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]computerCallSeen(nil), calls...)
+	}
+}
+
+func rawNative(v proto.PersonaControlResult) proto.ComputerResult {
+	b, _ := json.Marshal(v)
+	return proto.ComputerResult{Output: b}
+}
+
+func nativeTestManager(t *testing.T, backend, failCode string, screens ...*proto.PersonaControlScreen) (*Manager, *Machine, func() []computerCallSeen) {
+	h, _ := extensionTestHub(t)
+	ctx := context.Background()
+	m, seen := nativeComputerMac(t, h, "mac", failCode, screens...)
+	if err := h.extensions.reg.SetEnabled(ctx, cuaExtensionID, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.extensions.reg.SetConfig(ctx, cuaExtensionID, json.RawMessage(`{"machines": ["mac"], "app_approval": false, "backend": "`+backend+`"}`), "test"); err != nil {
+		t.Fatal(err)
+	}
+	h.refreshComputer(ctx, m)
+	computerInputGuard.ResetSession("")
+	t.Cleanup(func() { computerInputGuard.ResetSession("") })
+	return h, m, seen
+}
+
+func TestComputerRunPersonaNativeStepsTranslateToBatch(t *testing.T) {
+	h, _, seen := nativeTestManager(t, "persona_native", "")
+	res := h.callComputerTool(context.Background(), "conv-native", "computer_run", json.RawMessage(`{"machine": "mac", "app": "Example App", "observe": {}, "steps": [{"click": {"role": "button", "name": "Save"}}, {"type_text": {"role": "textfield", "name": "Name", "text": "hi"}}]}`))
+	if res.IsError || !strings.Contains(res.Content[0].Text, `"ok":true`) || !strings.Contains(res.Content[0].Text, `"observation"`) {
+		t.Fatalf("native computer_run = %+v", res)
+	}
+	calls := seen()
+	if len(calls) != 6 || calls[0].Tool+","+calls[1].Tool+","+calls[2].Tool+","+calls[3].Tool+","+calls[4].Tool+","+calls[5].Tool != "screen,open_lease,tree,batch,tree,release" {
+		t.Fatalf("native call order = %+v", calls)
+	}
+	batchCall := calls[3]
+	if batchCall.Args["app"] != "Example App" || batchCall.Args["observe"] != nil || batchCall.Backend != "persona_native" {
+		t.Fatalf("batch call args = %+v", batchCall)
+	}
+	batch, _ := json.Marshal(batchCall.Args["batch"])
+	if !strings.Contains(string(batch), `"approval_revision":1`) || !strings.Contains(string(batch), `"lease_epoch":5`) || !strings.Contains(string(batch), `"tree_revision":9`) || !strings.Contains(string(batch), `"ref":"$s1_find"`) || !strings.Contains(string(batch), `"fill_mode":"type_text"`) {
+		t.Fatalf("bound batch = %s", batch)
+	}
+}
+
+func TestComputerRunPersonaNativeRefusesUnsafePaths(t *testing.T) {
+	h, m, seen := nativeTestManager(t, "persona_native", "")
+	refuse := func(name, args, want string) {
+		before := len(seen())
+		res := h.callComputerTool(context.Background(), "conv-native-refuse", "computer_run", json.RawMessage(args))
+		if !res.IsError || !strings.Contains(res.Content[0].Text, want) {
+			t.Fatalf("%s: want refusal containing %q, got %+v", name, want, res)
+		}
+		for _, c := range seen()[before:] {
+			if c.Tool != "screen" {
+				t.Fatalf("%s reached the node: %+v", name, c)
+			}
+		}
+	}
+	refuse("run script", `{"machine":"mac","app":"Notes","script":"return 1"}`, "not run_script")
+	refuse("unsupported step", `{"machine":"mac","app":"Notes","steps":[{"launch_app":{"name":"Notes"}}]}`, "launch_app")
+	refuse("secret ref", `{"machine":"mac","app":"Notes","steps":[{"type_text":{"role":"textfield","secret":"op://a/b/c"}}]}`, "Nothing was filled")
+	refuse("protected app", `{"machine":"mac","app":"System Settings","steps":[{"click":{"ref":"e:1"}}]}`, "never operates")
+	refuse("input guard", `{"machine":"mac","app":"Notes","steps":[{"type_text":{"role":"textfield","name":"Name","text":"-----BEGIN PRIVATE KEY-----\nabc"}}]}`, "input_guard")
+
+	m.mu.Lock()
+	saved := m.info.Capabilities
+	m.info.Capabilities = []string{nodeproto.PersonaControlV1, nodeproto.PersonaHIDArbiterV1}
+	m.mu.Unlock()
+	t.Cleanup(func() { m.mu.Lock(); m.info.Capabilities = saved; m.mu.Unlock() })
+	refuse("capability missing", `{"machine":"mac","app":"Notes","steps":[{"click":{"ref":"e:1"}}]}`, "persona_native")
+}
+
+func TestComputerRunNativeRefusesObserveDiffBeforeNodeCall(t *testing.T) {
+	for _, backend := range []string{nodeproto.PersonaControlBackend, "auto"} {
+		h, _, seen := nativeTestManager(t, backend, "")
+		res := h.callComputerTool(context.Background(), "conv-native-observe-diff", "computer_run", json.RawMessage(`{"machine":"mac","app":"Example App","observe":{},"observe_diff":true,"steps":[{"click":{"ref":"e:1"}}]}`))
+		if !res.IsError || !strings.Contains(res.Content[0].Text, "observe_diff is Cua Driver only") || len(seen()) != 0 {
+			t.Fatalf("%s: observe_diff refusal = %+v calls=%+v", backend, res, seen())
+		}
+	}
+}
+
+func TestComputerRunNativeRefusalPreservesStableCode(t *testing.T) {
+	for _, code := range []string{"human_preempted", "protected_app", "ambiguous_target"} {
+		h, _, seen := nativeTestManager(t, "persona_native", code)
+		res := h.callComputerTool(context.Background(), "conv-native-code", "computer_run", json.RawMessage(`{"machine":"mac","app":"Example App","steps":[{"click":{"ref":"e:1"}}]}`))
+		if !res.IsError || !strings.Contains(res.Content[0].Text, code) {
+			t.Fatalf("stable code %s not preserved: %+v", code, res)
+		}
+		calls := seen()
+		if len(calls) == 0 || calls[len(calls)-1].Tool != "release" {
+			t.Fatalf("lease not released after %s: %+v", code, calls)
+		}
+	}
+}
+
+func TestComputerRunNativeFrontmostProtectedScreenBlocks(t *testing.T) {
+	screen := &proto.PersonaControlScreen{Apps: []proto.PersonaControlScreenApp{{Name: "System Settings", Bundle: "com.apple.systempreferences", PID: 1, Running: true, Active: true}}, Windows: []proto.PersonaControlScreenWindow{}}
+	h, _, seen := nativeTestManager(t, "persona_native", "", screen)
+	res := h.callComputerTool(context.Background(), "conv-native-protected", "computer_run", json.RawMessage(`{"machine":"mac","app":"Example App","steps":[{"click":{"ref":"e:1"}}]}`))
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "System Settings") {
+		t.Fatalf("frontmost protected screen did not block: %+v", res)
+	}
+	for _, c := range seen() {
+		if c.Tool == "open_lease" || c.Tool == "batch" {
+			t.Fatalf("native write reached the node: %+v", c)
+		}
+	}
+}
+
+func TestComputerRunNativeApprovalMatchesBundleID(t *testing.T) {
+	h, st := extensionTestHub(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	m, _ := nativeComputerMac(t, h, "mac", "")
+	if err := h.extensions.reg.SetEnabled(ctx, cuaExtensionID, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.extensions.reg.SetConfig(ctx, cuaExtensionID, json.RawMessage(`{"machines":["mac"],"app_approval":true,"backend":"persona_native"}`), "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSetting(ctx, computerAppsKey, map[string][]approvedApp{"mac": {{BundleID: "com.example.app", Name: "Example App"}}}); err != nil {
+		t.Fatal(err)
+	}
+	h.refreshComputer(ctx, m)
+	res := h.callComputerTool(ctx, "conv-native-approval", "computer_run", json.RawMessage(`{"machine":"mac","app":"Example App","steps":[{"click":{"ref":"e:1"}}]}`))
+	if res.IsError {
+		t.Fatalf("always-allowed bundle id did not match native display name: %+v", res)
+	}
+	all, err := h.approvedApps(ctx)
+	if err != nil || len(all["mac"]) != 1 || all["mac"][0].BundleID != "com.example.app" {
+		t.Fatalf("approval rules = %+v err=%v, want only the bundle id rule", all, err)
 	}
 }

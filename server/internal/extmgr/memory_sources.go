@@ -34,12 +34,7 @@ func (ps *extensions) memoryHost() *memoryhost.Sources {
 		}
 		return nil
 	}
-	notify := func() {
-		if ps.h != nil {
-			ps.h.notifyMemorySourcesChanged(ps.runtimeContext(nil))
-		}
-	}
-	return memoryhost.NewSources(ps.reg, &ps.memory, lookup, sameExtensionRevision, notify, ps.logf)
+	return memoryhost.NewSources(ps.reg, &ps.memory, lookup, sameExtensionRevision, ps.logf)
 }
 
 func (h *Manager) memoryService() *memoryhost.Service {
@@ -61,26 +56,6 @@ func (h *Manager) resolvePurgeEngine(target assistantwire.PurgeTarget) memorypur
 	return h.memoryService().ResolvePurgeEngine(target)
 }
 
-// OnMemorySourcesChanged registers a non-blocking callback invoked whenever a running memory extension reports a
-// live data mutation via the "memory.changed" event so downstream caches can refresh immediately without waiting
-// for the periodic polling interval.
-func (h *Manager) OnMemorySourcesChanged(fn func(context.Context)) {
-	if fn == nil {
-		h.memorySourcesChangedCb.Store(nil)
-		return
-	}
-	h.memorySourcesChangedCb.Store(&fn)
-}
-
-func (h *Manager) notifyMemorySourcesChanged(ctx context.Context) {
-	if h == nil {
-		return
-	}
-	if cb := h.memorySourcesChangedCb.Load(); cb != nil && *cb != nil {
-		(*cb)(ctx)
-	}
-}
-
 // memoryConnector says whether connector c is an extension's that declares memory_sources: the extension that runs it
 // when one does (ownerOf), so a connector id another extension also names decides nothing; else (none runs it now)
 // any extension that declares it and contributes c's id, the stricter reading.
@@ -91,25 +66,7 @@ func (ps *extensions) memoryConnector(c connector.Connector) bool {
 	if hp := ps.ownerOf(c); hp != nil {
 		return extension.DeclaresMemorySources(ps.reg.Get(hp.id))
 	}
-	return memoryConnectorIn(ps.reg.List(), c.ID())
-}
-
-// memoryConnectorIn says whether one of list that declares memory_sources contributes connector id (as installed, on
-// or off).
-func memoryConnectorIn(list []*extension.Extension, id string) bool {
-	for _, p := range list {
-		if !extension.DeclaresMemorySources(p) {
-			continue
-		}
-		m := p.Full
-		if m == nil {
-			m = p.Manifest
-		}
-		if slices.ContainsFunc(m.Connectors(), func(c extension.ConnectorItem) bool { return c.ID == id }) {
-			return true
-		}
-	}
-	return false
+	return memoryhost.MemoryConnectorIn(ps.reg.List(), c.ID())
 }
 
 // memoryWithheld says whether name is a read tool of a connector that an extension declaring memory_sources
@@ -176,6 +133,10 @@ func (h *Manager) MemoryRetainConsumer() kbwire.EventConsumer {
 
 func (h *Manager) MemoryRetainAllowed(ctx context.Context, consumer kbwire.EventConsumer, categories []string) (bool, error) {
 	return h.memoryService().MemoryRetainAllowed(ctx, consumer, categories)
+}
+
+func (h *Manager) SupersedeMemorySummary(ctx context.Context, consumer kbwire.EventConsumer, event kbwire.DurableEvent, ref kbwire.DurableSourceRef) error {
+	return h.memoryService().SupersedeMemorySummary(ctx, consumer, event, ref)
 }
 
 func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventConsumer, event kbwire.DurableEvent, material kbwire.RetainMaterial, reserve func() (func(), error)) error {

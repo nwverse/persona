@@ -1,12 +1,13 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -39,12 +40,12 @@ func TestHealthDenyRules(t *testing.T) {
 		t.Fatalf("a health conversation denied %q", got)
 	}
 
-	flags := n.claudeAssistantMCPAndTools("sess-123", assistant, true)
+	flags := n.claudeAssistantMCPAndTools("sess-123", assistant)
 	i := slices.Index(flags, "--disallowedTools")
 	if i < 0 || !slices.Contains(flags[i+1:], "Read(/"+health+"/**)") || slices.Contains(flags[i+1:], "--disallowedTools") {
 		t.Fatalf("flags %q", flags)
 	}
-	if flags := n.claudeAssistantMCPAndTools("sess-123", health, true); slices.ContainsFunc(flags, func(f string) bool { return strings.HasPrefix(f, "Read(") }) {
+	if flags := n.claudeAssistantMCPAndTools("sess-123", health); slices.ContainsFunc(flags, func(f string) bool { return strings.HasPrefix(f, "Read(") }) {
 		t.Fatalf("a health conversation's flags deny files: %q", flags)
 	}
 }
@@ -59,13 +60,12 @@ func TestHealthDenyRulesRetainExpiredTemporaryClaudeRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	usageTempRootsAre(t, tempRoot)
-	n.cdirs = newClaudeDirs()
-	n.cdirs.scan = func() map[int]procEnv { return nil }
-	n.cdirs.scanned = time.Time{}
+	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
+
 	expired := claudeRoot(t, filepath.Join(tempRoot, "expired"))
 	explicit := claudeRoot(t, filepath.Join(tempRoot, "explicit"))
 	nonTemporary := claudeRoot(t, filepath.Join(home, "work", "claude"))
-	n.setKnownClaudeDirsWithExplicit([]string{expired, explicit, nonTemporary}, &[]string{explicit})
+	testSetKnown(n, []string{expired, explicit, nonTemporary}, &[]string{explicit})
 	assistant := filepath.Join(home, ".persona", "assistant")
 	health := filepath.Join(home, ".persona", "health")
 	for _, dir := range []string{assistant, health} {
@@ -76,7 +76,7 @@ func TestHealthDenyRulesRetainExpiredTemporaryClaudeRoots(t *testing.T) {
 	project := func(root string) string {
 		return filepath.Join(root, "projects", nonAlnum.ReplaceAllString(health, "-"))
 	}
-	if got := n.discoverClaudeDirs(filepath.EvalSymlinks); slices.Contains(got, expired) {
+	if got := n.claudeDirsOwner().ExistingDirs(); slices.Contains(got, expired) {
 		t.Fatalf("expired temporary root retained in discovery: %v", got)
 	}
 	rules := n.healthDenyRules(assistant)
@@ -88,7 +88,7 @@ func TestHealthDenyRulesRetainExpiredTemporaryClaudeRoots(t *testing.T) {
 		}
 	}
 
-	flags := n.claudeAssistantMCPAndTools("sess-123", assistant, true)
+	flags := n.claudeAssistantMCPAndTools("sess-123", assistant)
 	i := slices.Index(flags, "--disallowedTools")
 	if i < 0 {
 		t.Fatalf("no --disallowedTools in %q", flags)
@@ -119,7 +119,7 @@ func TestHealthReportRules(t *testing.T) {
 	if got := nodeassistant.HealthReportRules("/home/a,b/.persona/health"); got != nil {
 		t.Fatalf("a path with a comma got %q", got)
 	}
-	flags := n.claudeAssistantMCPAndTools("sess-123", health, true)
+	flags := n.claudeAssistantMCPAndTools("sess-123", health)
 	i := slices.Index(flags, "--allowedTools")
 	if i < 0 || !slices.Contains(strings.Split(flags[i+1], ","), "Edit("+reports+")") {
 		t.Fatalf("flags %q", flags)

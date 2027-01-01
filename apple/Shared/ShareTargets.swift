@@ -191,6 +191,7 @@ nonisolated extension ShareTargets {
         if error is HubStore.NotPaired { return String(localized: "No hub paired yet: pair one in Persona first") }
         // Cloudflare Access in front of the hub turned the request away: what the app says (needs / rejected the token).
         if let e = error as? CloudflareAccessError, let s = e.errorDescription { return s }
+        if BotBlocked.refused(error) { return BotBlocked.words } // a 403 that is no matter of the pairing's
         if let e = error as? APIError {
             if e.status == 401 || e.status == 403 { return String(localized: "The pairing no longer works: pair again in Persona") }
             if e.userMessage != nil { return e.localizedDescription }

@@ -281,7 +281,7 @@ func TestSpendCapWindowsRestartPersistenceAndReset(t *testing.T) {
 		Window: assistantwire.SpendingCapWindowDaily, PeriodStart: start, ResetsAt: end,
 		Calls: 7, ModelCalls: 5, AgentRuns: 2, InputTokens: 1000, OutputTokens: 500, TotalTokens: 1500,
 		EstimatedCostUSD: 12.3456, Breached: true, BreachMetric: assistantwire.SpendingCapMetricCostUSD,
-		OwnerNotified: true, OwnerNotifiedAt: &notified,
+		OwnerNotified: true, OwnerNotifiedAt: assistantwire.OptionalTimeOf(notified),
 	}
 	if err := d.UpsertSpendCapWindow(ctx, in); err != nil {
 		t.Fatalf("UpsertSpendCapWindow: %v", err)
@@ -292,7 +292,7 @@ func TestSpendCapWindowsRestartPersistenceAndReset(t *testing.T) {
 	if err != nil || !ok || upd.IsZero() {
 		t.Fatalf("LoadSpendCapWindow: ok=%v upd=%v err=%v", ok, upd, err)
 	}
-	if got.Calls != 7 || got.TotalTokens != 1500 || got.EstimatedCostUSD != 12.3456 || !got.Breached || !got.OwnerNotified || got.OwnerNotifiedAt == nil || !got.OwnerNotifiedAt.Equal(notified) {
+	if got.Calls != 7 || got.TotalTokens != 1500 || got.EstimatedCostUSD != 12.3456 || !got.Breached || !got.OwnerNotified || got.OwnerNotifiedAt.IsZero() || !got.OwnerNotifiedAt.Equal(assistantwire.OptionalTimeOf(notified)) {
 		t.Fatalf("persisted window mismatch: %+v", got)
 	}
 
@@ -468,5 +468,38 @@ func TestSpendCapWriterRenewalAndEpochPin(t *testing.T) {
 	got, _, ok, err := d.LoadSpendCapWindow(ctx, u.Window, start)
 	if err != nil || !ok || got.Calls != 2 {
 		t.Fatalf("stored totals after takeover: %+v, %v", got, err)
+	}
+}
+
+func TestSpendCapWindowsAtomicBackgroundCheckpoint(t *testing.T) {
+	d, _ := guardedTestDB(t, ManagerSet, WithPoolRole(PoolForeground), WithMaxConns(1), WithRolePool(PoolBackground, 1))
+	if err := d.TruncateForTest(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	fg, err := d.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fg.Rollback(context.Background())
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	windows := []assistantwire.SpendingCapWindowUsage{
+		{Window: "daily", PeriodStart: start, ResetsAt: start.AddDate(0, 0, 1), Calls: 1},
+		{Window: "monthly", PeriodStart: start, ResetsAt: start, Calls: 1},
+	}
+	if err := d.UpsertSpendCapWindows(ctx, windows, 0); err == nil {
+		t.Fatal("invalid monthly window committed")
+	}
+	if _, _, found, err := d.LoadSpendCapWindow(Background(ctx), "daily", start); err != nil || found {
+		t.Fatalf("partial daily commit: found=%v err=%v", found, err)
+	}
+	windows[1].ResetsAt = start.AddDate(0, 1, 0)
+	if err := d.UpsertSpendCapWindows(ctx, windows, 0); err != nil {
+		t.Fatal(err)
+	}
+	var rows, transactions int
+	if err := d.pool.QueryRow(Background(ctx), "SELECT count(*), count(DISTINCT xmin::text) FROM spendcap_windows WHERE period_start=$1", start).Scan(&rows, &transactions); err != nil || rows != 2 || transactions != 1 {
+		t.Fatalf("rows=%d transactions=%d err=%v", rows, transactions, err)
 	}
 }

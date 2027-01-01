@@ -31,15 +31,25 @@ type HTTP struct {
 	// Paging is no longer set by hand: Interactions always asks with since / before and tells an older hub (which
 	// ignores them) by the cards it answers. Kept so callers that set it still compile.
 	Paging bool
-	// Call is the extension's RPC to the hub (ext.Hub.Call), for what is not an HTTP route: assistant.memory.
+	// Call is the extension's RPC to the hub (ext.Hub.Call), for methods with no HTTP route.
 	// Nil: those sources are missing.
 	Call func(ctx context.Context, method string, params, out any) error
+	// LookupRoots uses assistant.session_places when the Hub advertises it.
+	LookupRoots  func(context.Context, []string) (map[string]string, error)
+	ItemsBackoff *ItemsBackoff
 	// Bytes counts the response bytes read, by route kind (sessions, items, interactions, todos, decisions, about);
 	// the sources card shows how much was read.
 	mu    sync.Mutex
 	bytes map[string]int
 
 	spaces map[string]string // machine/session → its assistant space, as the last Sessions listed
+}
+
+func (h *HTTP) SessionRoots(ctx context.Context, ids []string) (map[string]string, error) {
+	if h.LookupRoots == nil {
+		return nil, nil
+	}
+	return h.LookupRoots(ctx, ids)
 }
 
 // FromInit uses the grant as a pair. Only older hosts without a grant use the environment.
@@ -500,6 +510,12 @@ func (h *HTTP) Items(ctx context.Context, machine, session string, q ItemsQuery)
 
 // ItemsPaged reads a session's items and reports whether pagination hit the page cap while more items remained.
 func (h *HTTP) ItemsPaged(ctx context.Context, machine, session string, q ItemsQuery) (ItemsPage, error) {
+	ref := machine + "/" + session
+	origin, _ := ctx.Value(itemsOriginKey{}).(ItemsOrigin)
+	before, err := h.ItemsBackoff.check(ref, origin)
+	if err != nil {
+		return ItemsPage{}, err
+	}
 	v := url.Values{}
 	if q.Fold {
 		v.Set("fold_work", "1")
@@ -520,7 +536,8 @@ func (h *HTTP) ItemsPaged(ctx context.Context, machine, session string, q ItemsQ
 		v.Set("limit", strconv.Itoa(q.Limit))
 	}
 	path := "/api/v1/sessions/" + url.PathEscape(machine) + "/" + url.PathEscape(session) + "/items"
-	return h.items(ctx, path, v, q)
+	p, err := h.items(ctx, path, v, q)
+	return p, h.ItemsBackoff.record(ref, origin, before, err)
 }
 
 func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuery) (ItemsPage, error) {
@@ -880,12 +897,18 @@ type hubTodo struct {
 }
 
 type hubPersonalTodo struct {
-	ID         string     `json:"id"`
-	Title      string     `json:"title"`
-	Created    time.Time  `json:"created_at"`
-	Updated    time.Time  `json:"updated_at"`
-	DoneAt     *time.Time `json:"done_at"`
-	RestoredAt *time.Time `json:"restored_at"`
+	ID              string     `json:"id"`
+	Title           string     `json:"title"`
+	Created         time.Time  `json:"created_at"`
+	Updated         time.Time  `json:"updated_at"`
+	DoneAt          *time.Time `json:"done_at"`
+	DoneBy          string     `json:"done_by"`
+	DoneReason      string     `json:"done_reason"`
+	ReopenedAt      *time.Time `json:"reopened_at"`
+	CancelledAt     *time.Time `json:"cancelled_at"`
+	CancelledReason string     `json:"cancelled_reason"`
+	Project         string     `json:"project"`
+	RestoredAt      *time.Time `json:"restored_at"`
 }
 
 // Todos lists the to-dos updated at or after since, every visible space's.
@@ -1104,11 +1127,14 @@ func todoFromHub(t hubTodo) Todo {
 }
 
 func todoFromPersonal(t hubPersonalTodo) Todo {
-	x := Todo{ID: t.ID, Title: t.Title, Updated: t.Updated, Created: t.Created}
-	if t.DoneAt != nil {
-		x.Done, x.Outcome, x.Closed = true, "done", *t.DoneAt
+	x := Todo{ID: t.ID, Title: t.Title, Project: t.Project, Updated: t.Updated, Created: t.Created}
+	switch {
+	case t.CancelledAt != nil:
+		x.Outcome, x.Closed, x.Reason = "cancelled", *t.CancelledAt, t.CancelledReason
+	case t.DoneAt != nil:
+		x.Done, x.Outcome, x.Closed, x.Reason, x.By = true, "done", *t.DoneAt, t.DoneReason, t.DoneBy
 	}
-	if t.RestoredAt != nil {
+	if t.ReopenedAt != nil || t.RestoredAt != nil {
 		x.Reopened = 1
 	}
 	return x

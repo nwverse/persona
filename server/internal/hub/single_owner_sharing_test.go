@@ -85,7 +85,7 @@ func TestHubSingleOwnerSelfClaimAndConcurrency(t *testing.T) {
 		{ID: machineMesh, Name: "Mesh Box", Kind: "local"},
 		{ID: machineOld, Name: "Old Laptop", Kind: "local"},
 	}
-	h.byID[machineMain] = &Machine{
+	h.reg().PutMachine(machineMain, &Machine{
 		hub: h,
 		cfg: MachineConfig{ID: machineMain, Name: "Workstation"},
 		sessions: []proto.Session{
@@ -93,9 +93,9 @@ func TestHubSingleOwnerSelfClaimAndConcurrency(t *testing.T) {
 			{SessionID: desktopAgySID, Title: "Desktop Work", Agent: "agy"},
 			{SessionID: raceSID, Title: "Race Work", Agent: "claude"},
 		},
-	}
-	h.byID[machineMesh] = &Machine{hub: h, cfg: MachineConfig{ID: machineMesh, Name: "Mesh Box"}, derived: true}
-	h.byID[machineOld] = &Machine{hub: h, cfg: MachineConfig{ID: machineOld, Name: "Old Laptop"}}
+	})
+	h.reg().PutMachine(machineMesh, &Machine{hub: h, cfg: MachineConfig{ID: machineMesh, Name: "Mesh Box"}, derived: true})
+	h.reg().PutMachine(machineOld, &Machine{hub: h, cfg: MachineConfig{ID: machineOld, Name: "Old Laptop"}})
 
 	claudeRaw := []byte(`{"type":"user","uuid":"u1","message":{"role":"user","content":"CLI prompt"}}
 {"type":"assistant","uuid":"a1","message":{"role":"assistant","content":"CLI verified reply"}}

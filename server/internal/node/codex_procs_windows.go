@@ -4,97 +4,43 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
-	"slices"
-	"strings"
 	"sync"
 	"unsafe"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
-	"github.com/nwverse/persona/server/internal/osproc"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 )
 
 // Codex on Windows has no ps, lsof or /proc to be found by (codex_discovery.go, codex_openfiles.go): its processes are
 // read from the process table and their PEB (procs_windows.go), and what a process holds open from its own handle
 // table. Nothing here starts a process; the scan runs every 30 seconds and again before a resume (codexHeldNow).
 
-// scanCodexProcessesOS lists the codex.exe processes — Codex's native binary, which the CLI's npm shim (node) starts
-// and the Codex App bundles as its app-server — with their command line and CODEX_HOME / HERDR_PANE_ID. ok is false when
-// the process table could not be walked, or a codex.exe of this session could not be read: it may hold a rollout.
-func scanCodexProcessesOS() ([]codexProcess, bool) {
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return nil, false
-	}
-	defer windows.CloseHandle(snap)
-	var out []codexProcess
-	ok := true
-	e := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
-	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
-		img := imageName(windows.UTF16ToString(e.ExeFile[:]))
-		if img != "codex" && img != "chatgpt" {
-			continue
-		}
-		p, rerr := readWinProc(e.ProcessID, []string{"CODEX_HOME", herdrPaneEnv, herdrCorePaneEnv, ternPaneEnv, orcaTerminalHandleEnv, orcaPaneEnv, orcaLegacyPaneEnv})
-		if rerr != nil {
-			if unreadableHere(int(e.ProcessID)) {
-				ok = false
-			}
-			continue
-		}
-		argv := p.argv
-		if img == "codex" && (len(argv) == 0 || progName(argv[0]) != "codex") {
-			// The image is codex.exe whatever its command line calls it.
-			argv = append([]string{"codex.exe"}, argv[min(len(argv), 1):]...)
-		}
-		if cp, isCodex := codexProcessArgs(int(e.ProcessID), argv, envListing(p.env)); isCodex && (img == "codex" || cp.desktop) {
-			out = append(out, cp)
-		}
-	}
-	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
-		return out, false
-	}
-	slices.SortFunc(out, func(a, b codexProcess) int { return a.pid - b.pid })
-	return out, ok
-}
-
-// unreadableHere: a process that could not be read still runs in this logon session (an elevated one of this user's,
-// say). One that has exited, or runs in another session (another user's, a service), holds none of this user's
-// rollouts.
-func unreadableHere(pid int) bool {
-	if !osproc.Alive(pid) {
-		return false
-	}
-	var mine, theirs uint32
-	if windows.ProcessIdToSessionId(uint32(os.Getpid()), &mine) != nil || windows.ProcessIdToSessionId(uint32(pid), &theirs) != nil {
-		return true
-	}
-	return mine == theirs
-}
-
 // scanOpenRolloutsOS lists the rollouts each process has open: the disk files among its handles (duplicated into this
 // process for a moment, nothing read from them) whose names are rollouts. ok is false when a process still running
 // could not be read. A Codex has a few hundred handles; one process takes a few milliseconds. Asking each rollout who
 // holds it (FileProcessIdsUsingFileInformation, the Restart Manager) took 40 ms per file, seconds for a home.
-func scanOpenRolloutsOS(processes []codexProcess) (map[int][]string, bool) {
+func scanOpenRolloutsOS(processes []codexdiscovery.Process) (map[int][]string, bool) {
 	out := map[int][]string{}
 	ok := true
 	fileType := fileObjectType()
 	for _, p := range processes {
-		if p.pid <= 0 {
+		if p.PID <= 0 {
 			continue
 		}
-		paths, err := openRolloutsOf(uint32(p.pid), fileType)
+		paths, err := openRolloutsOf(uint32(p.PID), fileType)
 		if err != nil {
-			if unreadableHere(p.pid) {
+			if hostproc.HereProcessReadable(p.PID) {
 				ok = false
 			}
 			continue
 		}
 		if len(paths) > 0 {
-			out[p.pid] = paths
+			out[p.PID] = paths
 		}
 	}
 	return out, ok
@@ -124,7 +70,7 @@ func openRolloutsOf(pid uint32, fileType uint32) ([]string, error) {
 			continue
 		}
 		if t, err := windows.GetFileType(dup); err == nil && t == windows.FILE_TYPE_DISK {
-			if p := finalPath(dup); codexhistory.RolloutIDPattern.MatchString(p) {
+			if p := localws.FinalPath(dup); codexhistory.RolloutIDPattern.MatchString(p) {
 				out = append(out, p)
 			}
 		}
@@ -205,25 +151,3 @@ var fileObjectType = sync.OnceValue(func() uint32 {
 	}
 	return 0
 })
-
-// finalPath is the path of an open file as Windows resolves it, without the \\?\ prefix; "" when it cannot be told.
-func finalPath(h windows.Handle) string {
-	buf := make([]uint16, windows.MAX_PATH)
-	for {
-		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
-		if err != nil {
-			return ""
-		}
-		if int(n) < len(buf) {
-			p := windows.UTF16ToString(buf[:n])
-			if rest, ok := strings.CutPrefix(p, `\\?\UNC\`); ok {
-				return `\\` + rest
-			}
-			return strings.TrimPrefix(p, `\\?\`)
-		}
-		if n > 1<<15 {
-			return ""
-		}
-		buf = make([]uint16, n+1)
-	}
-}

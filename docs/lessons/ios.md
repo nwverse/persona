@@ -2,6 +2,58 @@
 
 Pitfalls, odd behavior and the decisions made at the time (formerly "Lessons" in `CLAUDE.md`; index in `docs/lessons/README.md`). Add new lessons to the relevant section, or create one if none fits.
 
+## What the Persona page read and landed while parked (#51159)
+
+A Core Task's to-do view is derived on the device (`CoreTaskViewBuilder`) and carries `next_change_at` over from an
+earlier view. The views' timer read the whole list at each such moment: three reads for each one already past, which
+no read could move, and the moments started over after every launch. With more than 1,000 to-dos each read is five or
+more pages. The timer now counts only views the hub filed itself (`TodoStore.timedMoments`).
+
+A landing of such a list rebuilt the index, the quiet set and the followers in `todos.didSet`, and the superseded starts
+on the next ask, all on the main actor. It is now prepared off it against the list held when it began, and only swapped
+in (`TodoStore.landPrepared`); a list or views changed meanwhile are prepared again on the main actor, as before.
+
+`.contextMenu` content runs in the body holding it, so a sidebar row's Delete… worked out every conversation
+protection for each row it drew. The menu and its preview are built by a view of their own (`SidebarDeferredContent`), and the rows drawn in one turn of the main actor
+share one `AssistantConversationRemoval`, which works the protections out once per assistant and only for a row whose
+own facts allow deletion; the confirmation asks `canDeleteAssistantConversation` again.
+
+## SSH routes belong to pairings (#49981)
+
+Two hubs behind separate SSH tunnels can advertise the same loopback URL. Use the stable local pairing ID
+and the original address together to resolve a request. Rebuild that scope from the saved pairing on read.
+A pairing probe needs its own route until adoption. When closing a tunnel, capture its local URL before
+stopping it and remove only the matching route. Test both connection orders and stale closes after reconnect.
+
+## Run History and Main Chat selection (#49815)
+
+The Assistant tab stays selected for every run conversation. Its selection alone cannot drive the drawer’s
+Main Chat highlight. Compare the full session key and test the displayed conversation with the chat probe.
+Reselecting the same key leaves the transcript mounted, so returning to the newest message needs a one-shot
+scroll request. Keep a search result’s explicit message target when it uses the same sidebar callback.
+
+## A chat page can show another chat than the one it was opened with (#50237)
+
+`ChatView.switchTo` changes the chat in place and leaves the navigation path alone; `AppModel.chatSwitched` remembers it by
+the chat the page was opened with, so a rebuilt tree shows the same one. Anything that then asks for that first chat finds
+the path already right, or builds a new page that starts on the other chat: a notification or an Inbox question landed on
+the wrong conversation. Opening a chat by name goes through `AppModel.askedFor`, and a page that lists chats clears
+`chatSwitched` when it comes back, as the Agents list does. A new way to open a chat needs the same call.
+
+## A later page is as old as the first one (#51496)
+
+The hub freezes a paged list with its first page, so what a cursor brings is from then, however late it is asked for. The first page
+of a `since` read is current, and the pages after it are from that moment. Code that lets the newer word win must take the age of
+the first page, not that of its own request: an old page of the Bots list ended a block that had come in between. The same list has
+a second way in, all rows at once (`SessionListQuery.legacy`). What is done with the rows of a page belongs in both.
+
+## A raw string inside another can keep a source check from ending (#50237)
+
+`scripts/test/test_apple_state_initial_values.py` pairs quotes by a regular expression. A fixture such as
+`#"…\#(x.map { #","k":"\#($0)""# } ?? "")…"#` puts it out of step for the rest of the file, and then a string with
+many backslashes makes it backtrack without end. CI only lists the suite as failed, after its time limit. Build the inner part in a `let` or a small function first,
+and run the check on the branch: Fast Guards does not.
+
 ## What a switch between the shell's pages redraws, and what a UI test adds to it (#5438)
 
 Both pages stay built, so a switch should only move them. Measured with `-perfCounts YES`, one switch ran the composer
@@ -88,6 +140,10 @@ archives), and give each value the App cannot work without a release check that 
   the hash, so `native/app-core/scripts/build-apple.sh`'s input hash held each worktree's root and no worktree could use
   another's build. Hash `< <file>`, name each file by its path in the checkout, and add what the environment changes
   about the output (SDKs, `RUSTFLAGS`, deployment targets) before sharing the result.
+- **Sharing a compiler cache does not make absolute paths interchangeable.** Xcode can show the checkout under
+  `/tmp` while a local Swift package reaches the scanner under `/private/tmp`. Map the real worktree path for both
+  Swift and Clang, and map external build and package directories too. Check hits from a second clean worktree, not
+  from reusing DerivedData (`docs/operations/testing.md`, "Shared Xcode compilation cache", #48777).
 - **A slice-only framework in the worktree breaks the next build for another platform.** After `sim.sh` asked for the
   Rust core's simulator slice only, Xcode building for a phone or "My Mac (Designed for iPad)" stopped with "no library
   for this platform was found in PersonaCoreC.xcframework", which reads like a broken build. Every way the builder leaves
@@ -1682,6 +1738,7 @@ Use an invalidation revision as the task key and handle the flag after completio
   defaultMinListRowHeight 0. **A standalone `Divider()` row draws vertically**; wrap in `VStack`.
 - Left-drag closes an open drawer, but row swipes must win. `DrawerPan` makes `UICollectionView` pan wait through `shouldBeRequiredToFailBy`,
   then `gestureRecognizerShouldBegin` yields if the touched cell has `SwipeRowMark` (empty UIView marker).
+  Every scroll view's pan waits on that answer, so each branch of it must ask `sidewaysScroller`: the open drawer's did not, and the Agents filters in it never scrolled (#50349).
 - A group of icon / text / count `HStack` children with only outer `.accessibilityLabel` gives every child that label, repeating it
   (idle row read "Expand N idle agents" three times on iOS / Mac, #405, 2026-11-02). First combine with `.accessibilityElement(children: .ignore)`,
   then label; wrapping in `Button` remains tappable.
@@ -2643,6 +2700,11 @@ avoidance moves; the points on `Keyboard.dismiss()` and XCUITest's `typeText` be
   - Package defaults `nonisolated`, app MainActor; existing `nonisolated` value types move unchanged.
   - Before moving `apple/Shared` files (batch 2 `Links`), check watch / widgets / notification extensions (`grep -rn '\bLinks\b' Shared PersonaWatch PersonaWidgets LiveActivity`); they do not depend on the package and would fail.
   - Name grep for imports also finds comment-only mentions; import only actual code users (8 unnecessary batch 2 imports were removed).
+  - Check for shared helpers before moving a test file (#49263). Twelve other files called `waitForRefreshTest` from
+    `CoalescedRefreshTests`. Keep a helper in `PersonaTests` rather than exposing test code in the library.
+  - A shared leaf can have two kinds of membership (#48778): a directory glob in apps and share extensions, but an explicit file list in each widget. Replace both with product dependencies. Mirror the offline host graph and the lean build warning, and leave device-only adapters out of the headless package.
+  - When moving a date parser, check malformed inputs too (#49264). Even a non-lenient `Date.ParseStrategy` can accept the time prefix of `7:30pm`. The field editor keeps `DateFormatter` semantics and locks the zone change and conversion together so concurrent callers cannot mix zones.
+  - Moving every pure test out of the host can leave no reason to link the package directly to `PersonaTests` (#49348). Check actual imports. A package that only the iOS and Vision apps use still builds in lean mode, so it does not belong in the watch/share warning.
   - Extract pure functions from views (`StreamChunks`, `ZoomMath`) with preceding `///` documentation and exclusive private helpers (`ConversationTitle`'s `Character.isASCIIDigit`). Keep moved helpers internal, not `public`; app never exposed them.
   - For one or two pure methods in a type (`AgentSync` `heldUntil` / `workingGap`), extract a pure `enum` (`AgentSyncPacing`), delegate original methods, leaving app callers unchanged. Move view `static` helpers to their value type (`ConnectorSignInSteps.cannotDrawNote`→`ConnectorPrompt.cannotDrawNote`).
   - Inspect app `JSON.decoder` first: it only adds date strategy, so dateless package types decode identically with `JSONDecoder()`.
@@ -4027,3 +4089,20 @@ disallowed") that Swift cannot catch, and the app exits. `PhoneToolsTests.medica
   and its tests use a fake, so check the real queries on a device.
 - `HKHealthConceptIdentifier` has no text form. A dose finds its medication by the identifier object, and the tool's `id` is a hash
   of its secure-coded archive.
+- `HKMedicationConcept.h` omits `API_AVAILABLE(ios(26.0), ...)` on `HKMedicationGeneralForm` and all 18 `HK_EXTERN`
+  `HKMedicationGeneralForm*` constants. Referencing `.capsule`, `.tablet`, `.unknown`, etc. in any iOS 18.6-deployment target
+  (app or unit tests) emits non-weak undefined `_HKMedicationGeneralForm*` references against `HealthKit.framework` and aborts
+  launch on iOS 18 in `dyld4::prepare` (`DYLD 4 Symbol missing`, #50041). Resolve the real `NSString` constants from
+  `HealthKit.framework` at runtime with `dlsym` (`HealthKitMedicationStore.formSymbols` / `healthKitStringConstant`), and
+  keep direct references out (`scripts/test/test_apple_compiler_traps.py`).
+
+## Work the chat repeated on the main thread while scrolling, switching and typing (2026-12-31, #51157)
+
+- Sentry writes each finished transaction, and its profile, to disk on the thread that finishes it. `SDKOperations.Live` finished
+  `chat.scroll` and `chat.switch` on the main thread, so every scroll that came to rest did file I/O there (`SentryFileIOTracker`
+  frames in the scroll's own profile). Finish transactions on a utility queue, as `app.data` already was.
+- An environment value is compared on every update of every view that reads it. A dictionary of structs with arrays compares
+  all of them; give such a value a revision and compare that (`ReplyUsageMap`).
+- Each Persona conversation is a new `ChatView` (`.id(visit)`), so per-page caches in `@State` start empty on every switch.
+  Projected lines that should survive a switch live outside the page (`ChatLinesSwitchCache`), keyed by everything the page's
+  own cache compares plus the store's identity.

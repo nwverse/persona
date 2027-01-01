@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
@@ -31,7 +33,7 @@ func TestOrcaTaskWorkspaceGroupsThreeAgentsAndKeepsUserTerminal(t *testing.T) {
 	ready := screenFixture(t, "claude-2.1.312-empty-162.txt")
 	w.o.Handle("terminal.send", func(p map[string]any) any {
 		handle, line := str(p["terminal"]), str(p["text"])
-		procs.set(orcaFakePane(handle), orcaProc{pid: 4242, agent: "claude"})
+		procs.set(orcaFakePane(handle), orca.NewProc(4242, "claude", "", time.Time{}, ""))
 		w.o.SetScreen(handle, ready)
 		return map[string]any{"send": map[string]any{"handle": handle, "accepted": true, "bytesWritten": len(line)}}
 	})
@@ -53,7 +55,7 @@ func TestOrcaTaskWorkspaceGroupsThreeAgentsAndKeepsUserTerminal(t *testing.T) {
 			t.Fatalf("start %s: %v", member.name, err)
 		}
 		placement, _ := result["task_workspace"].(map[string]any)
-		st, _ := w.n.state.get(member.id)
+		st, _ := recordtest.Get(w.n.state, member.id)
 		if placement["workspace_id"] != w.src || placement["task_id"] != task || st.OrcaTerminal == nil || st.OrcaTerminal.TaskID != task {
 			t.Fatalf("%s placement = %v, ownership = %+v", member.name, placement, st.OrcaTerminal)
 		}
@@ -88,9 +90,9 @@ func TestOrcaTaskWorkspaceGroupsThreeAgentsAndKeepsUserTerminal(t *testing.T) {
 	if err := w.n.refreshHosts(t.Context(), h); err != nil {
 		t.Fatal(err)
 	}
-	h.inspectCloseShell = func(_ context.Context, o orcaTerminalOwner, _ int) (orcaShell, bool) {
-		cwd, ok := dirs[o.Handle]
-		return orcaShell{pid: 42, start: "shell", cwd: cwd}, ok
+	h.inspectCloseShell = func(_ context.Context, o orca.TerminalOwner, _ int) (orca.Shell, bool) {
+		cwd, ok := dirs[o.Handle()]
+		return orca.NewShell(42, "shell", cwd), ok
 	}
 	if _, err := request(t, w.n, "workspace.close", map[string]any{"host": "orca", "task_id": "other", "workspace_id": w.src}); err == nil {
 		t.Fatal("foreign task accepted")

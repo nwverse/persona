@@ -36,7 +36,7 @@ type ManagerHost interface {
 	CheckWorkerMode(machine, session, mode, planCap string) error
 	ApplyReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
 	NewWorktree(ctx context.Context, todoID string, stageIndex int, machine, cwd string, permit WorkspacePermit) (string, error)
-	StartWorker(ctx context.Context, todoID string, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error)
+	StartWorker(ctx context.Context, todoID string, stage assistantwire.RolePipelineStage, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error)
 	Delivery(todoID string) DeliveryHost
 	Dispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline) error
 	Unknown(err error) bool
@@ -233,12 +233,25 @@ func PlanStageDispatch(ctx context.Context, h ManagerHost, todoID string, p *ass
 			return nil, nil
 		}
 	}
-	return planStageFrom(ctx, h, todoID, p, stageIndex, prev, active)
+	if p.State == assistantwire.RolePipelineStateRework && !p.Stages[stageIndex].ReadOnly && prev.ReadOnly {
+		// The reviewer may have changed directories or already been released.
+		// Keep its identity for release, but pin the launch to the last writer's
+		// checkout before resolving permissions and saving the restart claim.
+		if writer, found := latestWriter(p); found {
+			if writer.MachineID != prev.MachineID || writer.Cwd == "" {
+				return nil, ErrConflict
+			}
+			prev.Cwd, prev.Worktree = writer.Cwd, writer.Worktree
+		}
+	}
+	return planStageFrom(ctx, h, todoID, p, stageIndex, prev, active, false)
 }
 
 // On restart re-resolve permissions and launch settings from the original
-// checkout, never from a worker that happened to become active afterwards.
-func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int, prev assistantwire.RolePipelineStageSession, active bool) (*DispatchPlan, error) {
+// checkout, never from a worker that happened to become active afterwards. claimed
+// keeps the new Agent a saved claim asked for: the owner may have changed
+// readonly_mode since, and with it whether prev could take the stage.
+func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int, prev assistantwire.RolePipelineStageSession, active, claimed bool) (*DispatchPlan, error) {
 	stage := p.Stages[stageIndex]
 	var worker any
 	mode, planCap := "", ""
@@ -253,11 +266,12 @@ func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assista
 		return h.ResolvedLaunchFor(machine, session)
 	}, h.ObservedMode)
 	cwd := d.Workdir
-	d.ReadonlyElsewhere = stage.ReadOnly
+	d.ReadonlyElsewhere = stage.ReadOnly && !stage.Reviews() // a review runs on the Agent it is configured with
 	resolved, pick, err := h.ResolveLaunch(ctx, todoID, d, worker)
 	if err != nil {
 		return nil, err
 	}
+	resolved = limitReview(h, p, resolved)
 	launch := ResolvedStage(stage, resolved)
 	if active && compatible && worker != nil {
 		if err := h.CheckWorkerMode(d.Machine, string(prev.SessionID), mode, planCap); err != nil {
@@ -280,8 +294,15 @@ func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assista
 			}
 		}
 	}
-	existing := active && compatible && !NeedsHandoff(p, prev, launch)
+	prior, _ := h.ResolvedLaunchFor(string(prev.MachineID), string(prev.SessionID))
+	if losesReadonlyGuard(prior, resolved) {
+		compatible = false
+	}
+	existing := !claimed && active && compatible && !NeedsHandoff(p, prev, launch)
 	target := assistantwire.RolePipelineStageSession{StageIndex: stageIndex, MachineID: prev.MachineID, Cwd: cwd, Agent: launch.Runtime, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Channel: launch.Channel, ReadOnly: launch.ReadOnly, Worktree: launch.Worktree}
+	if stage.Reviews() {
+		target.ReadonlyMode = resolved.ReadonlyMode
+	}
 	if other := resolved.ReadonlyFallback; other != nil && other.Reason == assistantwire.ReadonlyFallbackOutsideRole {
 		target.InsteadOf, target.Used = other.Preferred, other.Actual
 	}
@@ -292,6 +313,9 @@ func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assista
 	if existing {
 		target.SessionID = prev.SessionID
 		previous = ""
+		if stage.Reviews() { // it goes on as it was started
+			target.ReadonlyMode = prior.ReadonlyMode
+		}
 	}
 	return &DispatchPlan{StageIndex: stageIndex, Prev: prev, Target: target, Previous: previous, Launch: launch,
 		Resolved: resolved, Pick: pick, Confirmed: worker, Existing: existing}, nil
@@ -315,6 +339,7 @@ func RunStageDispatch(ctx context.Context, h ManagerHost, todoID string, p *assi
 		return errors.New("the collaboration pipeline stage route was not claimed")
 	}
 	if plan.Existing {
+		p = noteReviewStart(ctx, h, todoID, p, time.Now().UTC())
 		if err := SendClaimedStage(ctx, h.Delivery(todoID), p.Delivery, StageMessageFor(h, ctx, todoID, p, plan.StageIndex), h.Unknown); err != nil {
 			return fmt.Errorf("send the collaboration pipeline stage message: %w", err)
 		}
@@ -337,6 +362,7 @@ func startWorkerAt(ctx context.Context, h ManagerHost, todoID string, p *assista
 	prev, resolved, pick, confirmed := plan.Prev, plan.Resolved, plan.Pick, plan.Confirmed
 	cwd := op.Target.Cwd
 	go func() {
+		noteReviewStart(ctx, h, todoID, cur, now)
 		if plan.Launch.Worktree && op.WorkspaceReadyAt.IsZero() {
 			if op.WorkspaceProtocol == assistantwire.WorkspaceLegacy {
 				return // the previous unkeyed request may already own the path
@@ -372,7 +398,7 @@ func startWorkerAt(ctx context.Context, h ManagerHost, todoID string, p *assista
 			}
 		}
 		resolved.Workdir = cwd
-		message, title := StageMessageFor(h, ctx, todoID, cur, stageIndex), h.Title(todoID)
+		message, title := NewSessionStageMessageFor(h, ctx, todoID, cur, stageIndex), h.Title(todoID)
 		if !StillClaimed(ctx, h.Delivery(todoID), op) {
 			return
 		}
@@ -384,9 +410,12 @@ func startWorkerAt(ctx context.Context, h ManagerHost, todoID string, p *assista
 				return
 			}
 		}
-		c, err := h.StartWorker(ctx, todoID, resolved, pick, confirmed, message, title, startTransportKey(op))
+		c, started, err := startWorker(ctx, h, todoID, cur.Stages[stageIndex], resolved, pick, confirmed, message, title, startTransportKey(op))
 		if h.Unknown(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || err == nil && c.SessionID == "" {
 			return
+		}
+		if cur.Stages[stageIndex].Reviews() {
+			op.Target.ReadonlyMode = started.ReadonlyMode
 		}
 		if err := FinishDelivery(ctx, h.Delivery(todoID), op, assistantwire.RolePipelineSessionID(c.SessionID), c.Agent, err, time.Now()); err != nil {
 			h.Logf("task %s: record handoff: %v", todoID, err)
@@ -408,17 +437,19 @@ func replayStageStart(ctx context.Context, h ManagerHost, p *assistantwire.RoleP
 		(machine != string(from.MachineID) || session != string(from.SessionID)) {
 		return ErrConflict
 	}
-	plan, err := planStageFrom(ctx, h, id, p, p.Current, from, op.Previous != "")
+	plan, err := planStageFrom(ctx, h, id, p, p.Current, from, op.Previous != "", true)
 	if err != nil {
 		return err
 	}
 	plan.Target.At = op.Target.At
-	if op.Target.Worktree && (!op.WorkspaceReadyAt.IsZero() || op.Target.Cwd != from.Cwd) {
+	if op.Target.Worktree && (!op.WorkspaceReadyAt.IsZero() || !SameStagePath(op.Target.Cwd, from.Cwd)) {
 		// Preparation already saved the isolated checkout.
 		plan.Target.Cwd, plan.Launch.Worktree = op.Target.Cwd, false
 	}
 	plan.Target.InsteadOf, plan.Target.Used = op.Target.InsteadOf, op.Target.Used // names for people, not the launch
-	if plan.Existing || plan.Previous != op.Previous || plan.Target != op.Target || string(plan.Resolved.Machine) != string(op.Target.MachineID) {
+	claimed := op.Target
+	claimed.ReadonlyMode = plan.Target.ReadonlyMode // read again just now; what the computer can do may have changed
+	if plan.Previous != op.Previous || plan.Target != claimed || string(plan.Resolved.Machine) != string(op.Target.MachineID) {
 		return ErrConflict
 	}
 	startWorkerAt(ctx, h, id, p, plan, now)
@@ -539,9 +570,14 @@ func SendStageMessage(ctx context.Context, h ManagerHost, todoID string, p *assi
 	return nil
 }
 
-// StageMessageFor is the compact handoff an advancing stage receives on an existing or newly started Agent.
+// StageMessageFor is the compact handoff an advancing stage receives on an existing Agent session.
 func StageMessageFor(h ManagerHost, ctx context.Context, todoID string, p *assistantwire.RolePipeline, stageIndex int) string {
 	return StageMessage(p, stageIndex, h.Lang(ctx), h.Title(todoID), h.Notes(todoID))
+}
+
+// NewSessionStageMessageFor is the compact handoff a newly started stage Agent receives.
+func NewSessionStageMessageFor(h ManagerHost, ctx context.Context, todoID string, p *assistantwire.RolePipeline, stageIndex int) string {
+	return NewSessionStageMessage(p, stageIndex, h.Lang(ctx), h.Title(todoID), h.Notes(todoID))
 }
 
 // HotSwap changes the current stage's role in place, keeping its workspace and permission ceiling. It is
@@ -994,6 +1030,159 @@ func CreateDocumentOnly(ctx context.Context, h ManagerHost, todoID, title string
 	return h.Save(ctx, p, expected, now)
 }
 
+// ActivateReadyOperation promotes a Ready pipeline to Running when a queued task begins dispatch.
+func ActivateReadyOperation(ctx context.Context, h ManagerHost, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
+	return transitionPipelineState(ctx, h, todoID, assistantwire.RolePipelineReady, assistantwire.RolePipelineRunning, now)
+}
+
+// DeferReadyOperation moves a newly created Running pipeline to Ready while the task remains queued.
+func DeferReadyOperation(ctx context.Context, h ManagerHost, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
+	return transitionPipelineState(ctx, h, todoID, assistantwire.RolePipelineRunning, assistantwire.RolePipelineReady, now)
+}
+
+// ApplyPlanStartStage0 resolves stage-0 pipeline actions and initial prompt if needed.
+func ApplyPlanStartStage0(saved *assistantwire.RolePipeline, reuseTodo, lang, title, prompt string, readonly bool) (stage0 *assistantwire.RolePipelineStage, stageMsg string, recordInitial, created bool) {
+	created = saved != nil && reuseTodo == ""
+	if created && len(saved.Stages) > 0 && saved.Stages[0].PersonalAgent == nil {
+		if PreserveWritablePlanTask(saved.Stages[0].ReadOnly, readonly) {
+			return nil, "", true, true
+		}
+		return &saved.Stages[0], NewSessionStageMessage(saved, 0, lang, title, prompt), false, true
+	}
+	return nil, "", false, created
+}
+
+// StartPlannedDocument creates a plan task's collaboration pipeline without dispatching yet,
+// reporting whether a reused-todo stage 0 should be dispatched once the plan binding is saved.
+func StartPlannedDocument(ctx context.Context, h ManagerHost, todoID, title string, spec assistantwire.RolePipelineStartRequest, reuseTodo string, readonly bool, now time.Time) (*assistantwire.RolePipeline, bool, error) {
+	saved, err := CreateDocumentOnly(ctx, h, todoID, title, spec, now)
+	if err != nil {
+		return nil, false, err
+	}
+	dispatchReused := saved != nil && reuseTodo != "" && (len(spec.Stages) == 0 || spec.Stages[0].PersonalAgent == nil)
+	return saved, dispatchReused, nil
+}
+
+// DispatchPlannedReused dispatches stage 0 for reused-todo pipelines after their plan binding is persisted,
+// reporting per-task dispatch failures to onErr so callers can record the error, release claims, and skip fallback starts.
+func DispatchPlannedReused(ctx context.Context, h ManagerHost, pipelines map[int]*assistantwire.RolePipeline, todoID func(int) string, onErr func(int, error)) {
+	for i, saved := range pipelines {
+		if saved == nil {
+			continue
+		}
+		if id := todoID(i); id != "" {
+			if err := h.Dispatch(ctx, id, saved); err != nil && onErr != nil {
+				onErr(i, err)
+			}
+		}
+	}
+}
+
+// PreparePlannedPipeline creates a plan task's durable pipeline document and classifies whether
+// stage 0 prepares immediately, initializes after admission, or dispatches as a reused-todo pipeline.
+func PreparePlannedPipeline(ctx context.Context, h ManagerHost, todoID, todoTitle string, spec assistantwire.RolePipelineStartRequest, reuseTodo, lang, taskTitle, taskPrompt string, readonly bool, now time.Time,
+	prepareStage0 func(*assistantwire.RolePipeline, assistantwire.RolePipelineStage, string),
+	recordInitial func(*assistantwire.RolePipeline),
+	recordReused func(*assistantwire.RolePipeline),
+) (created bool, err error) {
+	saved, dispatchReused, err := StartPlannedDocument(ctx, h, todoID, todoTitle, spec, reuseTodo, readonly, now)
+	if err != nil {
+		return false, err
+	}
+	st0, msg0, initPipe, cp := ApplyPlanStartStage0(saved, reuseTodo, lang, taskTitle, taskPrompt, readonly)
+	if st0 != nil {
+		prepareStage0(saved, *st0, msg0)
+	} else if initPipe {
+		recordInitial(saved)
+	} else if dispatchReused {
+		recordReused(saved)
+	}
+	return cp, nil
+}
+
+// ApplyPostSaveStage0 configures stage 0 on a plan task right before async start (either preparing initial stage 0
+// or recording roleStage for a reused-todo pipeline without altering permission resolution).
+func ApplyPostSaveStage0(initial, reused *assistantwire.RolePipeline, lang, title, prompt string, hasRoleStage bool,
+	prepare func(assistantwire.RolePipelineStage, string),
+	setStage func(*assistantwire.RolePipelineStage),
+) {
+	if initial != nil && len(initial.Stages) > 0 {
+		prepare(initial.Stages[0], NewSessionStageMessage(initial, 0, lang, title, prompt))
+	} else if reused != nil && len(reused.Stages) > 0 && !hasRoleStage {
+		st := reused.Stages[0]
+		setStage(&st)
+	}
+}
+
+// ReusedStageFor returns the active stage of a loaded pipeline when a reused-todo plan start has no roleStage yet.
+func ReusedStageFor(ctx context.Context, h ManagerHost, todoID string) *assistantwire.RolePipelineStage {
+	if !h.On(ctx) || todoID == "" {
+		return nil
+	}
+	p, err := h.Load(ctx, todoID)
+	if err != nil || p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
+		return nil
+	}
+	st := p.Stages[p.Current]
+	return &st
+}
+
+// ResolveRestoredStage resolves the stage prompt and stage definition for a restored or retried plan start.
+func ResolveRestoredStage(p *assistantwire.RolePipeline, retry, roleInitial, restoreStage, personalStart, hasLauncherOrNoTier bool, lang, taskTitle, taskPrompt, todoTitle, todoNotes string) (stage *assistantwire.RolePipelineStage, msg string, prepare bool) {
+	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
+		return nil, "", false
+	}
+	if retry && p.Current == 0 && hasLauncherOrNoTier {
+		st := p.Stages[0]
+		return &st, NewSessionStageMessage(p, 0, lang, taskTitle, taskPrompt), false
+	}
+	if !roleInitial || p.Current != 0 {
+		m := NewSessionStageMessage(p, p.Current, lang, todoTitle, todoNotes)
+		if restoreStage && !personalStart {
+			m = NewSessionStageMessage(p, p.Current, lang, taskTitle, taskPrompt)
+		}
+		st := p.Stages[p.Current]
+		return &st, m, true
+	}
+	return nil, "", false
+}
+
+// PrepareRestoreStage loads a queued plan task's pipeline, promotes Ready->Running, and reports the stage to prepare (or whether start should return).
+func PrepareRestoreStage(ctx context.Context, h ManagerHost, todoID string, restoreStage bool, now time.Time) (p *assistantwire.RolePipeline, personal, cancelTodo, proceed bool) {
+	p, err := h.Load(ctx, todoID)
+	if err != nil || p == nil || !h.On(ctx) {
+		return nil, false, false, false
+	}
+	if p.State == assistantwire.RolePipelineReady {
+		if promoted, actErr := ActivateReadyOperation(ctx, h, todoID, now); actErr == nil && promoted != nil {
+			p = promoted
+		}
+	}
+	if PersonalStage(p) {
+		return p, true, false, false
+	}
+	_, bound := StageSessionFor(p, p.Current)
+	if p.Delivery != nil || restoreStage && bound || p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework {
+		return p, false, restoreStage && p.State == assistantwire.RolePipelineCancelled, false
+	}
+	return p, false, false, true
+}
+
+func transitionPipelineState(ctx context.Context, h ManagerHost, todoID string, from, to assistantwire.RolePipelineState, now time.Time) (*assistantwire.RolePipeline, error) {
+	saved, _, err := Update(func() (*assistantwire.RolePipeline, error) { return h.Load(ctx, todoID) },
+		func(cur *assistantwire.RolePipeline, rev int64, at time.Time) (*assistantwire.RolePipeline, error) {
+			return h.Save(ctx, cur, rev, at)
+		}, now, func(cur *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
+			if cur == nil || cur.State != from {
+				return assistantwire.RolePipelineDecision{}, false, nil
+			}
+			cur.State = to
+			cur.UpdatedAt = now
+			return assistantwire.RolePipelineDecision{}, true, nil
+		})
+	return saved, err
+}
+
 // ReviewHeldUnread is why BlocksReviewOperation holds the review of a task whose pipeline could not be read just now.
 const ReviewHeldUnread = "Collaboration pipeline: review is on hold because its state could not be read."
 
@@ -1170,6 +1359,9 @@ func applyBoundReceipt(ctx context.Context, h ManagerHost, todoID string, in ass
 		},
 		func(p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error) {
 			return h.Save(ctx, p, expected, now)
+		},
+		func(p *assistantwire.RolePipeline) *assistantwire.RolePipelineCheckout {
+			return readCheckout(ctx, h.Delivery(todoID), p, now)
 		}, in, expected, now)
 	if err != nil {
 		return saved, decision, err
@@ -1225,11 +1417,13 @@ func StartSeatWorker(ctx context.Context, h ManagerHost, todoID string, p *assis
 	if err := submitSeatStart(ctx, host, p, stage.Role, time.Now()); err != nil {
 		return proto.Session{}, err
 	}
-	c, err := h.StartWorker(ctx, todoID, resolved, pick, nil, prompt, title, seat.StartRPCKey)
+	seatStage := stage
+	seatStage.ReadOnly = true
+	c, resolved, err := startWorker(ctx, h, todoID, seatStage, limitReview(h, p, resolved), pick, nil, prompt, title, seat.StartRPCKey)
 	if h.Unknown(err) || seatStartUncertain(err) {
 		return proto.Session{}, errSeatStartPending
 	}
-	c.Agent = cmpOr(c.Agent, resolved.Runtime)
+	c.Agent, seat.ReadonlyMode = cmpOr(c.Agent, resolved.Runtime), resolved.ReadonlyMode
 	return c, err
 }
 

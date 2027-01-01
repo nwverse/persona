@@ -3,8 +3,12 @@ package node
 import (
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,30 +24,19 @@ import (
 
 // namesCodexThread: a row of session id names Codex thread t as its conversation.
 func namesCodexThread(id, t string) bool {
-	return rolloutUUID(t) && runtimeIDRe.MatchString(id)
-}
-
-// setCodexThreads replaces the Codex threads this runtime's sessions are (nil: none).
-func (h *runtimeConn) setCodexThreads(m map[string]string) {
-	h.mu.Lock()
-	h.codexThreads = m
-	h.mu.Unlock()
+	return rolloutUUID(t) && runtimeowner.ValidID(id)
 }
 
 // codexClaim is the runtime session a Codex thread is listed as, and whether that session runs (is not offline).
-type codexClaim struct {
-	session string
-	live    bool
-}
 
-func (n *Node) runtimeCodexChecklist(row *proto.Session, sourceID string, src codexSource, pass *codexListPass) {
-	path := src.path
+func (n *Node) runtimeCodexChecklist(row *proto.Session, sourceID string, src codexdaemon.Source, pass *rolloutRound) {
+	path := src.Path()
 	if history := n.codexAppHistoryPath(src, pass); history != "" {
 		path = history
 	}
 	var rolloutAt time.Time
 	if path != "" {
-		if stat, err := pass.stat(path); err == nil {
+		if stat, err := pass.files().stat(path); err == nil {
 			meta := n.metaOfRow(path, stat, row)
 			meta.putQuietEnd(row)
 			rolloutAt = meta.codexPlanAt
@@ -52,8 +45,8 @@ func (n *Node) runtimeCodexChecklist(row *proto.Session, sourceID string, src co
 			}
 		}
 	}
-	if _, thread, err := n.codexOwner(sourceID); err == nil {
-		thread.checklist.apply(row, rolloutAt)
+	if _, thread, err := n.codexPool.Owner(sourceID); err == nil {
+		thread.Checklist().Apply(row, rolloutAt)
 	}
 }
 
@@ -62,42 +55,14 @@ func (n *Node) runtimeCodexChecklist(row *proto.Session, sourceID string, src co
 // took its conversation over): the one that is not offline, then the one used last, then the lower id, so the answer
 // does not change from list to list. It runs for every list: what it compares is kept by value, not as a copy of
 // each row.
-func (b *runtimeRegistry) codexThreads() map[string]codexClaim {
-	if b == nil {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	var out map[string]codexClaim
-	var used map[string]time.Time // thread → when the session picked for it was last used
-	for _, h := range b.conns {
-		h.mu.Lock()
-		if len(h.codexThreads) > 0 {
-			for i := range h.sessions {
-				s := &h.sessions[i]
-				t := h.codexThreads[s.SessionID]
-				if t == "" || b.owner[s.SessionID] != h {
-					continue
-				}
-				if out == nil {
-					out, used = map[string]codexClaim{}, map[string]time.Time{}
-				}
-				c := codexClaim{session: s.SessionID, live: s.Status != proto.StatusOffline}
-				if p, ok := out[t]; !ok || runtimereg.SelectCodexThread(c.session, c.live, s.UpdatedAt, p.session, p.live, used[t]) {
-					out[t], used[t] = c, s.UpdatedAt
-				}
-			}
-		}
-		h.mu.Unlock()
-	}
-	return out
-}
+
+// thread → when the session picked for it was last used
 
 // t3codeCodexThreadOf resolves raw Codex thread to its unique non-assistant T3 Code bridge session when line descends
 // from the running T3 server's Codex app-server (directly or through t3 __process-launcher). inT3 is true whenever
 // line belongs to T3 Code's Codex app-server, so callers never fall back to a raw Codex session id on ambiguity or mismatch.
 func (n *Node) t3codeCodexThreadOf(thread string, line []int, parent func(int) (int, error)) (session string, inT3 bool) {
-	st, ok := t3codeServerOf(t3codeHome())
+	st, ok := t3code.ServerOf(t3code.Home())
 	if !ok || !st.LaunchedCodex(line, parent, processArgv, processExecutable, codexdiscovery.IsAppServerProcess) {
 		return "", false
 	}
@@ -110,7 +75,7 @@ func (n *Node) t3codeCodexRowOf(thread string) (row string, claimed bool) {
 	if !validID(thread) {
 		return "", false
 	}
-	row, claimed = n.t3codeRowMatching(func(h *runtimeConn, id string) bool { return h.codexThreads[id] == thread })
+	row, claimed = n.runtimes.T3CodeRowOf("", thread)
 	if row != "" && (n.isAssistantSession(row) || n.runtimeAssistant(row)) {
 		return "", true
 	}

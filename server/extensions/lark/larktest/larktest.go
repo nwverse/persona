@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/exttest"
 	"github.com/nwverse/persona/sdk/go/wire"
 	larkext "github.com/nwverse/persona/server/extensions/lark"
@@ -31,6 +32,9 @@ func Start(t testing.TB, appID string) *Program {
 	p.host = exttest.StartWith(t, larkext.Manifest, exttest.Serve(t, larkext.Program()), func(init *wire.InitializeParams) {
 		init.Config, _ = json.Marshal(map[string]string{"app_id": appID})
 		init.Secrets = map[string]string{"app_secret": AppSecret}
+		// This helper exercises the sync connector while the extension owns the sync capability. The bot channel is
+		// owner-gated: the real hub activates it only after the bot handover, and the bot policy record is absent here.
+		delete(init.Active, ext.ChannelNamespace)
 	})
 	p.host.Answer("secrets.get", func(json.RawMessage) (any, error) { return map[string]any{"exists": false}, nil })
 	p.host.Answer("secrets.put", func(raw json.RawMessage) (any, error) {

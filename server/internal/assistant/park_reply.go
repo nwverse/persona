@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 )
@@ -35,13 +37,13 @@ func (s *Service) sweepParkRepliesBounded(now time.Time) {
 		return
 	}
 	defer b.running.Unlock()
-	s.tasks.turns.judging.RunTimeout(context.Background(), "", 30*time.Second, func(ctx context.Context) {
+	s.tasks.judging.RunTimeout(context.Background(), "", 30*time.Second, func(ctx context.Context) {
 		if s.ensureTodosLoaded(ctx) != nil {
 			return
 		}
 		tasks := s.todosWhere(ctx, "*", func(t *Todo) bool {
-			p := t.Supervision.parking()
-			return t.DoneAt == nil && p != nil && p.WaitingOn == parkSomeoneElse && !p.At.IsZero() && parkReplyBinding(p.Evidence)
+			p := t.Supervision.Parking()
+			return t.DoneAt == nil && p != nil && p.WaitingOn == todobook.ParkSomeoneElse && !p.At.IsZero() && parkReplyBinding(p.Evidence)
 		})
 		if b.asked == nil {
 			b.asked = map[string]time.Time{}
@@ -66,7 +68,7 @@ func (s *Service) sweepParkRepliesBounded(now time.Time) {
 				continue
 			}
 			b.asked[t.ID] = now
-			p := t.Supervision.parking()
+			p := t.Supervision.Parking()
 			cctx, stop := context.WithTimeout(ctx, 8*time.Second)
 			var receipt connectorwire.LarkReplyObservation
 			err := s.appCall(cctx, AppConnectors, assistantwire.ConnectorsLarkReply, *p.Evidence.Reply, &receipt)
@@ -75,14 +77,14 @@ func (s *Service) sweepParkRepliesBounded(now time.Time) {
 				err = s.applyParkReply(ctx, t, receipt)
 			}
 			if err != nil {
-				s.tasks.turns.judging.LogErr(err, s.logf, "task %s: read bound person reply: %v", t.ID)
+				s.tasks.judging.LogErr(err, s.logf, "task %s: read bound person reply: %v", t.ID)
 			}
 		}
 	})
 }
 
 func parkReplyMatches(p *TaskReview, o connectorwire.LarkReplyObservation) bool {
-	if p == nil || p.WaitingOn != parkSomeoneElse || p.Evidence == nil || p.Evidence.Kind != "person_reply" || p.Evidence.Contact == nil {
+	if p == nil || p.WaitingOn != todobook.ParkSomeoneElse || p.Evidence == nil || p.Evidence.Kind != "person_reply" || p.Evidence.Contact == nil {
 		return false
 	}
 	c := p.Evidence.Contact
@@ -90,7 +92,7 @@ func parkReplyMatches(p *TaskReview, o connectorwire.LarkReplyObservation) bool 
 }
 
 func (s *Service) applyParkReply(ctx context.Context, t Todo, o connectorwire.LarkReplyObservation) error {
-	held := t.Supervision.parking()
+	held := t.Supervision.Parking()
 	if !parkReplyMatches(held, o) {
 		return nil
 	}
@@ -99,35 +101,23 @@ func (s *Service) applyParkReply(ctx context.Context, t Todo, o connectorwire.La
 	s.todos.writing.Lock()
 	defer s.todos.writing.Unlock()
 	v, changed, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
-		p := v.parking()
+		p := v.Parking()
 		cur, ok := s.todoNow(t.ID)
 		if !ok || cur.DoneAt != nil || p == nil || !p.At.Equal(held.At) || !parkReplyMatches(p, o) {
 			return false
 		}
 		receipt := o
 		p.Reply = &receipt
-		v.State = reviewPending
+		v.State = todobook.ReviewPending
 		return true
 	})
 	if err != nil {
 		return err
 	}
 	if changed {
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigReview, Key: reviewKey(&v), ParkWake: true,
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true,
 			Detail: fmt.Sprintf("The named person replied in the bound Lark topic: %s (message %s). This is a source reply, not an owner decision or Agent delivery.",
 				held.Evidence.Contact.URL, o.Reply.ID)})
-	}
-	return nil
-}
-
-func (v *Supervision) lastParkWakeOn() *schedule.TaskWakeOn {
-	if v == nil {
-		return nil
-	}
-	for i := len(v.Reviews) - 1; i >= 0; i-- {
-		if r := &v.Reviews[i]; r.Verdict == reviewParked && r.Evidence != nil && r.Evidence.WakeOn != nil {
-			return r.Evidence.WakeOn
-		}
 	}
 	return nil
 }
@@ -137,11 +127,11 @@ func (s *Service) listParkWakeOns(ctx context.Context, emit func(string, time.Ti
 		return
 	}
 	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool {
-		p := t.Supervision.parking()
-		return t.DoneAt == nil && p != nil && p.WaitingOn == parkSomeoneElse && !p.At.IsZero() &&
+		p := t.Supervision.Parking()
+		return t.DoneAt == nil && p != nil && p.WaitingOn == todobook.ParkSomeoneElse && !p.At.IsZero() &&
 			p.Evidence != nil && p.Evidence.WakeOn != nil && p.Evidence.WakeOn.Woke == nil
 	}) {
-		p := t.Supervision.parking()
+		p := t.Supervision.Parking()
 		emit(t.ID, p.At, p.Evidence.WakeOn)
 	}
 }
@@ -154,16 +144,16 @@ func (s *Service) applyParkWakeOn(ctx context.Context, todoID string, parkedAt t
 	defer s.todos.writing.Unlock()
 	var detail string
 	v, changed, err := s.updateSupervision(ctx, todoID, func(v *Supervision) bool {
-		p := v.parking()
+		p := v.Parking()
 		cur, ok := s.todoNow(todoID)
-		if !ok || cur.DoneAt != nil || p == nil || p.WaitingOn != parkSomeoneElse || !p.At.Equal(parkedAt) ||
+		if !ok || cur.DoneAt != nil || p == nil || p.WaitingOn != todobook.ParkSomeoneElse || !p.At.Equal(parkedAt) ||
 			p.Evidence == nil || !p.Evidence.WakeOn.SameWait(read) {
 			return false
 		}
 		w := p.Evidence.WakeOn.Clone()
 		w.RecordWoke(woke)
 		p.Evidence.WakeOn = w
-		v.State = reviewPending
+		v.State = todobook.ReviewPending
 		detail = schedule.ParkWakeDetail(w)
 		return true
 	})
@@ -172,6 +162,6 @@ func (s *Service) applyParkWakeOn(ctx context.Context, todoID string, parkedAt t
 		return
 	}
 	if changed {
-		s.signal(superviseSignal{Todo: todoID, Kind: sigReview, Key: reviewKey(&v), ParkWake: true, Detail: detail})
+		s.signal(supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true, Detail: detail})
 	}
 }

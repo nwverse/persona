@@ -71,9 +71,9 @@ bound current-stage session's live state:
 | --- | --- |
 | `ready`, `running`, `rework`, `pending_review`, `needs_user`, `completed`, `cancelled` | The pipeline document's own state, unchanged. `completed` requires a genuine final passing receipt; a legacy document that stored `completed` without one projects as `closed`, never green. |
 | `blocked` | The stored pipeline is `needs_user` (for example a handoff could not start, a workspace is not a Git repository, or the rework budget is exhausted) but no real owner decision is open. `needs_user` is projected only while the task is open and either an unanswered decision card asks the owner or the supervision state is `needs_user`; without an open decision, a pipeline waiting on the owner projects as `blocked` (orange attention, showing `last_finding`) and is never counted as "Needs you". If a bound current-stage session is actively working, it projects as `rework` when the task is reworking and `running` otherwise. Owner-wait kinds (`owner_decision`, `owner_action`) are decision waits, not `task_waiting`; `blocked`, `needs_user` and `rework` keep the current-stage and `!` marker. |
-| `receipt_missing` | The bound current-stage Agent stopped normally without delivering a structured receipt. |
+| `receipt_missing` | The bound current-stage Agent stopped normally without delivering a structured receipt, and somebody still waits for it: not once the supervisor accepted the work and left it to the owner's check (`task_waiting`). |
 | `interrupted`, `usage_limit`, `failed` | The bound current-stage Agent stopped with a turn error, is waiting on a provider usage limit, or the task failed to start. |
-| `task_waiting` | The task moved to a temporary external wait the pipeline does not drive (for example waiting on a PR or a parked task). The pipeline document stays active and recoverable: when the wait ends or a watch wakes the task, its stages and receipts continue or can still receive a rework. |
+| `task_waiting` | The task moved to a temporary external wait the pipeline does not drive (for example waiting on a PR or a parked task). The pipeline document stays active and recoverable: when the wait ends or a watch wakes the task, its stages and receipts continue or can still receive a rework. Also the owner's check (`supervision.state: user_check`) of work the supervisor accepted while the current stage had stopped without its receipt, had used up its reminders, or never started: `human_reason` says that the pipeline waits for the owner's check, the stage stays `done: false`, and nothing counts as "Needs you" besides the check itself. |
 | `closed` | The task was accepted, cancelled, closed or taken over while the pipeline was active. A task is only permanently closed by one of these terminal outcomes; a temporary park or wait never closes the pipeline. |
 
 The stored document itself is never rewritten to fabricate completion: stages without an accepted done receipt in the
@@ -109,7 +109,16 @@ workspace a writable stage stays in the task workspace without creating a worktr
 session; if a handoff is truly blocked the projection is `blocked`, not a fake `needs_user` decision card. When
 the task is accepted, cancelled, closed or taken over by a new agent, the server explicitly closes the active pipeline
 (`closed_reason`/`closed_at`) while keeping every accepted attempt and incomplete stage record; parking only projects
-`effective_state: task_waiting`. Owner feedback on a `user_check` task reopens it and synchronously applies the same
+`effective_state: task_waiting`.
+
+`task_review(accepted, user_check=true)` does not write the pipeline either, because the owner may still send the work
+back. While the owner checks it, the manager sends no receipt reminder, does not escalate a missing receipt, refuses a
+reminder asked for by hand and does not hand a stage that never started to the supervisor (`factsBlockReminder` in
+`server/internal/assistant/rolepipeline/selfheal.go`). An open owner decision or hold, a failed start and every way a
+task ends come first, as before; a stage whose Agent is at work, a handoff under way, a stage that passed and a real
+block keep their own state. If the check ends with the stage still open, reminders go on from where they were.
+
+Owner feedback on a `user_check` task reopens it and synchronously applies the same
 pipeline rework, returning the feedback to the writable producing stage instead of relaying it to the review session;
 a persisted round marker and deterministic request key make a failed reopen, pipeline save or feed write retryable in
 the same acceptance round without duplicating the rework round, feed item or Agent delivery. The rework's
@@ -120,13 +129,50 @@ Pass as successful. Structured checks preserve the full multiline note and each 
 omitting `revision` or the `blocked` state still renders through the documented fallback without ever showing
 "Needs you" for a non-decision block.
 
-A read-only stage never runs on an Agent that cannot enforce read-only. When none of the role's own choices can on that
+A review or verification, or any other read-only stage whose contract asks for a verdict, runs on the Agent it is
+configured with, alone or in a parallel seat, in the first stage, after a handoff and after a restart. Where that Agent can be held to read-only it is, whatever `assistant.readonly_mode` says.
+Where it cannot, Antigravity on Linux without Landlock say, the same Agent starts with the same settings, its message is
+all that tells it not to write, and the stage session (or the seat) records `readonly_mode: "instructions"`, which the
+task's reason line says too. It starts in the mode of the work it reviews at most, and never in `plan`. A computer that
+refuses only at the start (`readonly_unsupported`, `delivered: "none"`) has started nothing, so the same start is sent
+once more that way; an answer that leaves the outcome open is reconciled and never repeated. The stage stays read-only in
+the document either way: it never counts as the author, and rework goes back to the author's session and checkout. This
+holds for nobody who has to be kept from writing: an inbox item's or a visitor's task, one under a read-only caller and
+one that was itself asked to only read keep the hard guard, and their review does not start without it.
+
+A pass counts only when the code stood still while it was reviewed. The manager reads `git.status` in the author's
+checkout when a review begins and again before it takes a pass, from a reviewer, from each seat and from the supervisor.
+It does not count when the checkout is at another commit than the one under review, when the state of a tracked file is
+not the one the review began with (modified, staged, deleted or restored since), when the directory is no Git checkout
+any more or belongs to another one, or when it cannot be read. Then the opinion stays on record as an attempt that was
+not accepted, nothing after it starts, and the supervisor gets the stage with the expected and the actual commit, the
+changed files and the reviewer's words. Nothing is ever reset or cleaned. Files that were uncommitted or untracked
+before the review, and untracked ones that appear during it (test output, say), take nothing from a pass: its attempt
+names them in `checkout_note`, and so do the outcome the supervisor reads and the pipeline's technical detail. A review
+with no beginning on record, one started before an upgrade say, is held to its commit alone, and the note says so. The
+supervisor's own pass is refused only when the checkout is read to be at another commit; when the computer is away or
+the directory is gone it counts, noted as not verified. `changes`, `blocked` and reviews of a report, or of a commit
+made on no computer of the owner's (a personal Agent's), read no checkout. The reading cannot show a further edit of a
+file that was modified already, a change that was undone again, ignored files or other refs
+(`server/internal/assistant/rolepipeline/checkout.go`).
+
+Any other read-only stage, an investigation say, never runs on an Agent that cannot enforce read-only. When none of the role's own choices can on that
 computer, the stage runs on another Agent there that can, is within quota and can start. Hidden launchers and desktop
 apps are left alone, and a stage whose Agent or model somebody picked is not switched. The stage session records both
-(`instead_of`, `used`) and the task's reason line says who stands in for whom. Parallel verification seats are not
-switched: they are there to differ. With no such Agent the stage does not start: its attempt has `not_started:
+(`instead_of`, `used`) and the task's reason line says who stands in for whom. With no such Agent the stage does not start: its attempt has `not_started:
 "no_readonly_agent"`, and the reason line says that instead of asking for a decision the owner cannot see
 (`server/internal/assistant/models/readonly_elsewhere.go`).
+
+`assistant.readonly_mode` applies to read-only stages that are no trusted review as it does to read-only tasks ([to-dos](todos.md), "Read-only planned
+tasks"): the first stage, one restored from the queue and later ones read it when they start (#46122). By
+default (`sandbox`) every one is enforced. With `prompt`, Claude Code and Codex start without `enforce_readonly`, and the
+stage message is what tells them not to edit or commit. Claude Code then runs in `bypassPermissions`; Codex runs in its
+read-only `plan` sandbox for a read-only role and in `default` for a writable role on a review or verify stage. Once the
+setting is back to `sandbox`, a later stage starts a new Agent instead of reusing a session that runs on instructions alone.
+The setting never loosens a stage whose role is only limited to `permission_mode: plan`: its Agent is not told that the work
+is read-only. Nor does it loosen a pipeline the owner started from its card: the card names one mode, that of the first
+stage, and no read-only stage may run in a wider one. Only the first stage of a pipeline that is read-only as a whole still
+follows the setting, and runs in the `plan` its card named. The `task_plan` receipt of a read-only pipeline names no mode: each stage settles its own.
 
 **A stage that did not start goes to the task's supervisor**, within half a minute and also after a restart
 (`server/internal/assistant/rolepipeline/auto_hand_over.go`). It is the owner's own hand-over, made by the manager: the
@@ -136,9 +182,9 @@ tried. The hand-over holds for the supervisor the task has: another one is told 
 not be told (supervision off, a runtime without it), the stage waits for the owner again, with the reason it had. It also
 stays with the owner once they took it back, when their own retry is refused too. The manager does not hand over a stage
 that an Agent has or may have (`agent_not_taken`), an Agent's own blocked report, or a writing stage from before the
-reason was kept. While the task is closed, cannot be read, waits, or has an open decision or hold, no message goes out. A
-supervisor that cannot be reached is tried again after one to five minutes, and until then the pipeline shows as waiting
-for the owner.
+reason was kept. While the task is closed, cannot be read, waits, has an open decision or hold, or is with the owner for
+their check, no message goes out. A supervisor that cannot be reached is tried again after one to five minutes, and
+until then the pipeline shows as waiting for the owner.
 
 Upgrading an open single-Agent task by hand is a low-frequency secondary action: with the Labs switch on, its `⋯`
 menu offers **Run as a role pipeline…**, which opens a dialog with the stage composer. If the task already has a
@@ -202,7 +248,7 @@ The same transitions are available over REST for apps and tests:
 | --- | --- |
 | `GET /api/v1/todos/{id}/pipeline` | the document, 404 when none |
 | `POST /api/v1/todos/{id}/pipeline` | create it (the default Bug Fix template from the task screen uses this) |
-| `POST /api/v1/todos/{id}/pipeline/receipt` | one stage receipt; answers the decision |
+| `POST /api/v1/tasks/{id}/pipeline/receipt` | one stage receipt; answers the decision |
 | `POST /api/v1/todos/{id}/pipeline/hot-swap` | switch the current stage's role in place |
 | `POST /api/v1/todos/{id}/pipeline/cancel` | stop it |
 
@@ -233,12 +279,14 @@ The stage persists one strongly typed `verify_seats` entry per seat:
 | `session_id`, `machine_id` | The independent read-only session and computer the seat runs on. |
 | `head` | The exact upstream commit SHA the stage locked when it entered; every seat must name this same full SHA. |
 | `summary`, `findings` | The seat's conclusion and its blocking findings/evidence. |
+| `readonly_mode` | What holds the seat's Agent back: `sandbox`, or `instructions` where it cannot be held. |
 | `started_at` | When the read-only session started, anchoring the bounded timeout across restarts. |
 
 When the pipeline advances to the stage it locks the commit the preceding commit-producing stage accepted
 (`last_produced_head`) on every seat, releases the previous stage's Agent, and starts one independent session per
 seat concurrently through the unified `/model-roles` resolution: each seat uses its role's real launcher, runtime,
-channel, model and effort, is forced into `capability=readonly` with `enforce_readonly=true` (wire `permission_mode=plan`
+channel, model and effort, is forced into `capability=readonly` and, where its Agent can be held to it (above),
+starts with `enforce_readonly=true` (wire `permission_mode=plan`
 for older-node compatibility; on Claude the node launches in `default` (ask) mode under its fail-closed default-deny
 `PreToolUse` `readonlyguard` while keeping `PermissionRequest` / hub capability rules as a second gate, and Codex keeps
 its read-only sandbox). Local read-only Codex threads on macOS and Linux receive a scoped `persona_reports` MCP
@@ -342,7 +390,7 @@ the node confirmed the send. Side sessions keep working as before.
 ## Workspace checkpoint rewind (Labs `workspace_checkpoint_rewind`)
 
 A finished turn's working tree is already captured in a hidden commit under
-`refs/persona/checkpoints/<session>/<turn>` (`server/internal/node/checkpoint.go`). With this switch on, the message
+`refs/persona/checkpoints/<session>/<turn>` (`server/internal/node/checkpointrewind`). With this switch on, the message
 Rewind menu loads the session's checkpoints (`GET /api/v1/sessions/{mid}/{sid}/checkpoints`) and offers **Code and
 conversation (checkpoint)** beside **Conversation only**. Choosing it opens a lazy confirmation dialog
 (`web/src/pages/rewind/CheckpointRewindDialog.tsx`) that requests a bounded read-only file diff preview

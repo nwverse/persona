@@ -55,6 +55,22 @@ func (d *DB) SendState(ctx context.Context, id string) (string, error) {
 	return state, err
 }
 
+// SendReceipt is one kept send: the destination its claim fixed and how it ended.
+type SendReceipt struct {
+	MachineID, SessionID, State string
+	ClaimedAt                   time.Time
+}
+
+// ReadSendReceipt returns the receipt kept for id; found is false when nothing was sent under it.
+func (d *DB) ReadSendReceipt(ctx context.Context, id string) (r SendReceipt, found bool, err error) {
+	err = d.pool.QueryRow(ctx, `SELECT machine_id, session_id, state, created_at FROM sent_messages WHERE client_msg_id = $1`, id).
+		Scan(&r.MachineID, &r.SessionID, &r.State, &r.ClaimedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return SendReceipt{}, false, nil
+	}
+	return r, err == nil, err
+}
+
 // SettleSend records how a send ended; "" forgets it (nothing was typed: a retry may send it).
 func (d *DB) SettleSend(ctx context.Context, id, state string) error {
 	return d.fencedWrite(ctx, "sent_messages", func(ctx context.Context, q writerFenceQuerier) error {
@@ -142,9 +158,10 @@ func (d *DB) RecordEcho(ctx context.Context, id, machine string, echo json.RawMe
 		return err
 	}
 	// Async notices can finish in a different order (#34483). For the same
-	// attempt a withdrawal wins over an earlier notice, unless a queued input
-	// has since landed on a real line. An older notice cannot replace a
-	// newer retry. Legacy notices without timestamps use the same-line rule.
+	// attempt a withdrawal wins over an earlier notice, Send-now consumption
+	// supersedes an unmatched queued withdrawal, and a confirmed transcript line
+	// wins over both. An older notice cannot replace a newer retry. Legacy
+	// notices without timestamps use the same-line rule.
 	return d.fencedWrite(ctx, "sent_messages", func(ctx context.Context, q writerFenceQuerier) error {
 		_, err := q.Exec(ctx, `UPDATE sent_messages SET echo = $3
 		WHERE client_msg_id = $1 AND machine_id = $2
@@ -153,8 +170,18 @@ func (d *DB) RecordEcho(ctx context.Context, id, machine string, echo json.RawMe
 			SELECT CASE
 				WHEN stored_at > incoming_at THEN false
 				WHEN stored_at < incoming_at THEN true
-				ELSE echo->>'withdrawn' IS NULL OR $3::jsonb->>'withdrawn' IS NOT NULL
-					OR (coalesce(echo->>'line', '') = '' AND coalesce($3::jsonb->>'line', '') <> '')
+				ELSE (
+					(coalesce(echo->>'line', '') = '' AND coalesce($3::jsonb->>'line', '') <> '')
+					OR (
+						coalesce(echo->>'consumed', '') = ''
+						AND (echo->>'withdrawn' IS NULL OR $3::jsonb->>'withdrawn' IS NOT NULL
+							OR (coalesce(echo->>'line', '') = '' AND coalesce($3::jsonb->>'consumed', '') <> ''))
+					)
+					OR (
+						coalesce(echo->>'consumed', '') <> ''
+						AND coalesce($3::jsonb->>'consumed', '') <> ''
+					)
+				)
 			END
 			FROM (SELECT
 				CASE WHEN pg_input_is_valid(echo->>'sent_at','timestamptz') THEN (echo->>'sent_at')::timestamptz END AS stored_at,

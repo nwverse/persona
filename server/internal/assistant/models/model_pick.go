@@ -15,12 +15,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/keyqueue"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -70,7 +71,7 @@ func (p ModelPick) ProtoPick() *proto.ModelPick {
 // snapshot, every message) never wait on.
 type ModelPickBook struct {
 	// Serialize edits including discovery per conversation, not across the whole book.
-	edits  sessionexec.Queue
+	edits  keyqueue.Queue
 	mu     sync.Mutex
 	Write  sync.Mutex `json:"-"`
 	loaded bool
@@ -799,12 +800,16 @@ func (c *Component) ApplyLogicalSegmentDefault(
 	if mode, _ := p["permission_mode"].(string); mode == "" && curPermMode != "" {
 		p["permission_mode"] = curPermMode
 	}
+	keepEffort, _ := p["effort"].(string)
 	delete(p, "model")
 	if err := PreservePermissionMode(p, func() error { return c.ApplyModel(ctx, purpose, p) }); err != nil {
 		return launcher, true, err
 	}
 	if askedLauncher != "" {
-		c.KeepSendPick(ctx, machine, sid, askedLauncher, true, false, p)
+		c.KeepSendPick(ctx, machine, sid, askedLauncher, true, false, map[string]any{
+			"launcher": p["launcher"],
+			"effort":   keepEffort,
+		})
 	}
 	return launcher, true, nil
 }
@@ -907,7 +912,8 @@ func (c *Component) ModelPickRefusal(ctx context.Context, machine, name string, 
 			return c.ownServiceErr(ctx, lang, l, machine)
 		}
 	}
-	d, hasDev := c.host.Device(ctx, machine)
+	liveCtx, _ := devicelist.LiveContext(ctx)
+	d, hasDev := c.host.Device(liveCtx, machine)
 	if hasDev && !d.Online {
 		return ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), apierr.ErrReconnecting)
 	}
@@ -956,7 +962,7 @@ func (c *Component) explicitLauncherRefusal(ctx context.Context, machine, name s
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	picker, known, err := c.PickerLaunchersKnown(cctx, machine, "")
+	picker, known, err := c.PickerLaunchersKnown(WithUnhidden(cctx, name), machine, "")
 	if err != nil || !known {
 		return nil
 	}
@@ -969,7 +975,8 @@ func (c *Component) explicitLauncherRefusal(ctx context.Context, machine, name s
 	if _, storedKnown := c.StoredLaunchersKnown(ctx); !storedKnown {
 		return nil
 	}
-	d, hasDev := c.host.Device(ctx, machine)
+	liveCtx, _ := devicelist.LiveContext(ctx)
+	d, hasDev := c.host.Device(liveCtx, machine)
 	if hasDev && !d.Online {
 		return nil // never claim launcher_missing while the node is offline or reconnecting
 	}
@@ -1581,7 +1588,9 @@ func (c *Component) FinishAndCheckSendModel(ctx context.Context, machine, sid, p
 // missing explicit launchers to structured model_not_offered / launcher_missing rpc.Errors.
 func (c *Component) ResolveAgentLaunch(ctx context.Context, req LaunchResolveReq, own StartPick) (assistantwire.ResolvedLaunchWire, error) {
 	if own.Launcher != "" && req.Draft.Channel == "" && req.Draft.Runtime == "" {
-		req.DeferUnhealthyKinds = []string{ErrKindNotInTerminal, ErrKindOther}
+		req.DeferUnhealthyKinds = []string{ErrKindNotInTerminal, ErrKindTerminalReview, ErrKindOther}
+	} else if req.explicitReviewTarget() {
+		req.DeferUnhealthyKinds = []string{ErrKindTerminalReview}
 	}
 	resolved, _, err := c.ResolveLaunch(WithPersonStart(ctx), req)
 	if err != nil {

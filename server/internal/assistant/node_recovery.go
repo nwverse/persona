@@ -4,6 +4,9 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"strings"
 	"sync"
@@ -117,6 +120,8 @@ func (s *Service) nodeOfflineSince(machine string) (time.Time, bool) {
 // After a reboot or a long outage it also sweeps affected tasks.
 func (s *Service) NodeConnected(ctx context.Context, machine string) {
 	if machine != "" {
+		s.channels().NodeRecovered(machine, s.canonical(machine))
+		s.keptMessages().WakeForMachine(ctx, machine, s.canonical(machine))
 		s.models().InvalidateLauncherListCache(machine)
 		s.models().HealthMachineConnected(ctx, machine)
 		s.startNodeReachable(ctx, machine)
@@ -125,7 +130,7 @@ func (s *Service) NodeConnected(ctx context.Context, machine string) {
 		go s.schedule().ReconcileMachineRuns(ctx, machine)
 		if at := s.models().DeviceConnectedAt(machine); !at.IsZero() && s.todosLoaded() {
 			// Use the initial session event if it arrived; reconnect also wakes the sender when it did not.
-			s.inOrder(func() { s.syncTodoTokens(machine, at, nil) })
+			s.logicalHistory().InOrder(func() { s.todos.tokens.Reconcile(machine, at, nil) })
 		}
 	}
 	s.nodeConnectedAt(ctx, machine, time.Now())
@@ -259,8 +264,8 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 			}
 			return false
 		}
-		switch t.Supervision.state(*t) {
-		case reviewClosing, reviewTimedOut, reviewUserCheck, reviewPending:
+		switch t.Supervision.StateOf(*t) {
+		case reviewClosing, reviewTimedOut, todobook.ReviewUserCheck, todobook.ReviewPending:
 			return false
 		}
 		return true
@@ -373,9 +378,9 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 				if t.DoneAt == nil {
 					detail := fmt.Sprintf("%s; taken over by %s; old Agent released and leftover waits/gates withdrawn",
 						recoveryEventHeader(ev, outageMin), cov.by)
-					s.signal(superviseSignal{
+					s.signal(supervisequeue.Signal{
 						Todo:    t.ID,
-						Kind:    sigRecovered,
+						Kind:    supervisequeue.SigRecovered,
 						Key:     baseKey + ":covered",
 						Machine: plan.onNode[0].agent.MachineID,
 						Session: plan.onNode[0].agent.SessionID,
@@ -393,9 +398,9 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 				res.Conflicts++
 				detail := fmt.Sprintf("%s; diverging progress conflict (old Agent kept frozen, supervisor decision required): %s",
 					recoveryEventHeader(ev, outageMin), cov.detail)
-				s.signal(superviseSignal{
+				s.signal(supervisequeue.Signal{
 					Todo:    t.ID,
-					Kind:    sigRecovered,
+					Kind:    supervisequeue.SigRecovered,
 					Key:     baseKey + ":conflict",
 					Machine: plan.onNode[0].agent.MachineID,
 					Session: plan.onNode[0].agent.SessionID,
@@ -469,11 +474,11 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 			continue
 		}
 		detail, rebootCut := report.Detail(recoveryEventHeader(ev, outageMin))
-		kind := sigRecovered
+		kind := supervisequeue.SigRecovered
 		if allGone && !rebootCut {
-			kind = sigOrphaned
+			kind = supervisequeue.SigOrphaned
 		}
-		sig := superviseSignal{
+		sig := supervisequeue.Signal{
 			Todo:    t.ID,
 			Kind:    kind,
 			Key:     baseKey,
@@ -482,7 +487,7 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 			Minutes: outageMin,
 			Detail:  detail,
 		}
-		if kind == sigOrphaned {
+		if kind == supervisequeue.SigOrphaned {
 			sig.Orphan = orphanReason
 		}
 		s.signal(sig)
@@ -553,7 +558,7 @@ func (s *Service) releaseCoveredNodeAgents(ctx context.Context, t Todo, items []
 	if t.DoneAt == nil && t.Supervision != nil {
 		clearSupervisionResumedWhen(ctx, s, t.ID, func(cur Todo) bool {
 			return cur.DoneAt == nil && cur.Supervision != nil && cur.Supervision.ResumedAt != nil &&
-				len(activeTodoAgents(cur)) == 0 && !s.taskStartInFlight(cur.ID) && !s.tasks.turns.settling(cur.ID)
+				len(activeTodoAgents(cur)) == 0 && !s.taskStartInFlight(cur.ID) && !s.tasks.judging.Has(cur.ID)
 		}, nil)
 	}
 	return len(agents)
@@ -562,7 +567,7 @@ func (s *Service) releaseCoveredNodeAgents(ctx context.Context, t Todo, items []
 func activeTodoAgents(t Todo) []TodoAgent { return activeUnsupersededAgents(t, nil) }
 
 func sessionResumableAfterOutage(c proto.Session) bool {
-	return taskapp.SessionResumableAfterOutage(c, archiveread.SessionClosed(c), upstreamInvalidArgument(c))
+	return taskapp.SessionResumableAfterOutage(c, archiveread.SessionClosed(c), models.UpstreamInvalidArgument(c))
 }
 
 func recoveryEventHeader(ev nodeRecoveryEvent, outageMin int) string {

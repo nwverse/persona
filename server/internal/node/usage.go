@@ -12,18 +12,9 @@ import (
 )
 
 // The token-usage ledger state machine (meter aggregation, fork dedupe,
-// backfill scanning) lives in node/agentexec/usageledger. The *Node lifecycle
-// and peer reporting stay here; these few aliases remain only for cross-domain
-// root callers outside usage*.go.
-
-const (
-	usageWindow  = usageledger.Window
-	usageMaxLine = usageledger.MaxLine
-)
-
-type usageMeter = usageledger.Meter
-
-func newUsageMeter() *usageMeter { return usageledger.NewLiveMeter() }
+// backfill scanning) lives in node/agentexec/usageledger. The *Node lifecycle,
+// file discovery, the historical notification-map protocol rendering and peer
+// reporting stay here as the connection's cross-domain protocol conversion.
 
 // usageReportMap renders the typed leaf report as the historical "usage"
 // notification map. It keeps white-box tests and the wire payload identical.
@@ -68,19 +59,19 @@ func (n *Node) meterUsage(ctx context.Context, stateLoaded <-chan struct{}) {
 	}
 	m := usageledger.NewLiveMeter()
 	m.LauncherOf = func(session string) string {
-		st, _ := n.state.get(session)
-		return st.Launcher
+		st, _ := n.state.Get(session)
+		return st.Launcher()
 	}
 	if keeps, temps, sessions := n.usageKeepsDirs(ctx); keeps {
 		dirs := usageledger.NewDirBook(n.home)
 		dirs.Temps, dirs.Sessions = temps, sessions
 		m.Sessions = sessions
-		if sessions && n.codices != nil {
+		if sessions && n.codexPool != nil {
 			m.LegacyCodex = n.legacyCodexHome()
 		}
 		go dirs.Run(ctx)
-		n.usageDirs.p.Store(dirs)
-		defer n.usageDirs.p.CompareAndSwap(dirs, nil)
+		n.usageDirs.Store(dirs)
+		defer n.usageDirs.CompareAndSwap(dirs, nil)
 		n.meterDirs(m, dirs)
 	}
 	queries := n.usageQueries()

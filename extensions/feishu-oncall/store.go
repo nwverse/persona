@@ -534,7 +534,7 @@ CREATE INDEX IF NOT EXISTS idx_persona_jobs_case_run ON persona_jobs(case_id, ru
 		}
 	}
 
-	for _, init := range []func(*sql.DB) error{initIntakeSchema, initDeliverySchema, initFeedbackSchema} {
+	for _, init := range []func(*sql.DB) error{initIntakeSchema, initDeliverySchema, initFeedbackSchema, initWorkflowSchema} {
 		if err := init(s.db); err != nil {
 			return fmt.Errorf("init oncall queue: %w", err)
 		}
@@ -1053,6 +1053,10 @@ func init() {
 		business, _ := args[1].(string)
 		logs, _ := args[2].(string)
 		return strings.ToLower(strings.Join([]string{text, strings.Join(safeStringSlice(business), " "), strings.Join(safeStringSlice(logs), " ")}, " ")), nil
+	})
+	sqlite.MustRegisterDeterministicScalarFunction("oncall_lower", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		text, _ := args[0].(string)
+		return strings.ToLower(text), nil
 	})
 }
 

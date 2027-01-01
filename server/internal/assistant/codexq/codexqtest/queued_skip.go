@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -23,11 +24,37 @@ import (
 // Node is a node whose codex.answer stays at the node until the test settles it. Make it inside a synctest bubble:
 // an attempt waiting there counts as blocked, so synctest.Wait returns with the manager's worker at a known step.
 type Node struct {
-	mu      sync.Mutex
-	seen    []proto.Resolution
-	waiting int
-	results chan error
-	closed  chan struct{}
+	mu       sync.Mutex
+	seen     []proto.Resolution
+	closes   []json.RawMessage
+	closeErr error
+	waiting  int
+	results  chan error
+	closed   chan struct{}
+	first    *proto.CodexInteractions
+	onConfig func(json.RawMessage)
+}
+
+// SetCloseErr configures the error returned for subsequent session.close RPCs.
+func (n *Node) SetCloseErr(err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.closeErr = err
+}
+
+// CloseCalls returns every session.close payload received by this node.
+func (n *Node) CloseCalls() []json.RawMessage {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]json.RawMessage(nil), n.closes...)
+}
+
+// ListsFirst has the node's listing reach the next manager that starts with it before that manager has restored
+// its stored cards (SkipFleet.Restore), as when the node reconnects faster than the manager reads its store.
+func (n *Node) ListsFirst(listing proto.CodexInteractions) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.first = &listing
 }
 
 // NewNode is a node that has received no answer.
@@ -37,6 +64,19 @@ func NewNode() *Node {
 
 // Call answers the manager's node calls. A codex.answer waits for Settle, or for Close.
 func (n *Node) Call(method string, params json.RawMessage) (any, error) {
+	if method == "node.configure" && n.onConfig != nil {
+		n.onConfig(params)
+	}
+	if method == "session.close" {
+		n.mu.Lock()
+		n.closes = append(n.closes, append(json.RawMessage(nil), params...))
+		err := n.closeErr
+		n.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+	}
 	if method != "codex.answer" {
 		return map[string]any{}, nil
 	}
@@ -68,6 +108,14 @@ func (n *Node) Call(method string, params json.RawMessage) (any, error) {
 // Settle gives the attempt at the node its result.
 func (n *Node) Settle(err error) { n.results <- err }
 
+// SettleOrDone delivers err to an in-flight codex.answer attempt unless done closes first.
+func (n *Node) SettleOrDone(err error, done <-chan struct{}) {
+	select {
+	case n.results <- err:
+	case <-done:
+	}
+}
+
 // Close fails the attempt at the node and every later one, as a manager that restarted no longer hears them.
 func (n *Node) Close() { close(n.closed) }
 
@@ -84,6 +132,9 @@ type SkipStore interface {
 	FinishInteractionOccurrence(context.Context, proto.Interaction, string, *proto.Resolution) (bool, bool, error)
 }
 
+// SaveFunc saves a card in a store (InsertInteraction).
+type SaveFunc func(context.Context, proto.Interaction) error
+
 // SkipFleet is one manager of a queued-skip check: its fleet surface, the stored outcome of a card, and a switch
 // that makes the store refuse to finish a card (nil lifts it). The fixture's store ends cards through Finish.
 type SkipFleet struct {
@@ -92,6 +143,15 @@ type SkipFleet struct {
 	FailWrites func(error)
 	Finish     FinishFunc
 	Manager    Manager // the rest of the manager, for a session-over check (CheckSessionOver)
+	// Save is how the fixture's store saves a card: its InsertInteraction is Save(write), which runs what OnSave
+	// set right before and right after write. A check uses the two to place another event exactly there, without
+	// waiting on a clock.
+	Save   func(write SaveFunc) SaveFunc
+	OnSave func(before, after func(proto.Interaction))
+	// Restore runs the fixture's restore of the stored cards, after a listing its node sends first (Node.ListsFirst).
+	Restore func(node *Node, configure func(context.Context, string) (devicewire.NodeCall, bool), restore func())
+	// Stop ends the manager's run, as when its process exits (NewManager's run).
+	Stop func()
 }
 
 // NewSkipFleet is a manager's SkipFleet from its HTTP handler, its node event entry, its pending cards, the store
@@ -100,10 +160,58 @@ func NewSkipFleet(h http.Handler, event func(machine, name string, params any) b
 	cards func() []proto.Interaction, store SkipStore, manager Manager) SkipFleet {
 	var mu sync.Mutex
 	var failure error
+	var beforeSave, afterSave func(proto.Interaction)
+	list := func(payload proto.CodexInteractions) { event("mac", "codex.interactions", payload) }
+	running, stop := context.WithCancel(context.Background())
+	if manager.run != nil {
+		manager.run(running)
+	}
 	return SkipFleet{
+		Stop: stop,
+		Save: func(write SaveFunc) SaveFunc {
+			return func(ctx context.Context, ix proto.Interaction) error {
+				mu.Lock()
+				before, after := beforeSave, afterSave
+				mu.Unlock()
+				if before != nil {
+					before(ix)
+				}
+				err := write(ctx, ix)
+				if after != nil {
+					after(ix)
+				}
+				return err
+			}
+		},
+		OnSave: func(before, after func(proto.Interaction)) {
+			mu.Lock()
+			defer mu.Unlock()
+			beforeSave, afterSave = before, after
+		},
+		Restore: func(node *Node, configure func(context.Context, string) (devicewire.NodeCall, bool), restore func()) {
+			node.mu.Lock()
+			first := node.first
+			node.first = nil
+			node.mu.Unlock()
+			connect := func() {
+				if node.onConfig != nil {
+					if c, ok := configure(running, overMachine); ok {
+						node.Call(c.Method, c.Params)
+					}
+				}
+			}
+			if first != nil {
+				connect()
+				list(*first)
+			}
+			restore()
+			if first == nil {
+				connect()
+			}
+		},
 		Manager: manager,
 		Fleet: Fleet{HTTP: h, Pending: pending, Cards: cards,
-			List: func(payload proto.CodexInteractions) { event("mac", "codex.interactions", payload) }},
+			List: list},
 		Outcome: store.InteractionOutcome,
 		FailWrites: func(err error) {
 			mu.Lock()
@@ -347,6 +455,7 @@ func runSkipSequence(t *testing.T, start func(*Node) SkipFleet, steps []string, 
 		case stepRestart:
 			node = NewNode()
 			nodes = append(nodes, node)
+			fleet.Stop() // the manager before the restart is gone, with what it had scheduled
 			fleet = start(node)
 			m.restarted(reached)
 		case stepReceipt:

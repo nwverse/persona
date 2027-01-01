@@ -65,7 +65,7 @@ func TestPrepareRoutineFactsBudgetIsolatesDispatchContext(t *testing.T) {
 			return false
 		},
 	}
-	c := NewWithFeatures(fh, brief, nil, fh.PushRoutine)
+	c := NewWithFeatures(fh, brief, nil, fh.PushRoutine, WithTestPorts())
 	c.sched.Loaded = true
 	c.setTransientRandForTest(func(int64) int64 { return 0 })
 
@@ -118,7 +118,7 @@ func TestTaskExecutionDeviceQueryErrorsAreTransientNotOffline(t *testing.T) {
 					return assistantwire.Device{}, false, tc.queryErr
 				},
 			}
-			c := NewWithFeatures(h, nil, nil, h.PushRoutine)
+			c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
 			c.sched.Loaded = true
 
 			_, err := c.taskExecutionOn(context.Background(), task, "mac", true)
@@ -133,6 +133,29 @@ func TestTaskExecutionDeviceQueryErrorsAreTransientNotOffline(t *testing.T) {
 			}
 			if got := isTransientPreDeliveryError(err); got != tc.wantTransient {
 				t.Fatalf("isTransientPreDeliveryError(%v) = %v, want %v", err, got, tc.wantTransient)
+			}
+		})
+	}
+}
+
+func TestScheduledInputPreservesStatusTimeout(t *testing.T) {
+	_, fh := newFallbackHarness(t, false, context.Background())
+	for _, tc := range []struct {
+		name string
+		dev  assistantwire.Device
+		err  error
+	}{
+		{"inventory deadline", assistantwire.Device{}, context.DeadlineExceeded},
+		{"connection timeout", assistantwire.Device{ID: "box", StatusTimedOut: true}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &deviceErrTestHost{fallbackHost: fh, deviceWithErr: func(context.Context, string) (assistantwire.Device, bool, error) {
+				return tc.dev, tc.err == nil, tc.err
+			}}
+			c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
+			_, err := c.taskInputDefaultDirectory(context.Background(), "box", "")
+			if isOfflineMessage(err) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected a status deadline, got %v", err)
 			}
 		})
 	}
@@ -163,7 +186,7 @@ func TestTaskExecutionGenuineOfflineOrMissingStillReturnsOffline(t *testing.T) {
 					return tc.dev, tc.ok, nil
 				},
 			}
-			c := NewWithFeatures(h, nil, nil, h.PushRoutine)
+			c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
 			c.sched.Loaded = true
 
 			_, err := c.taskExecutionOn(context.Background(), task, "mac", true)
@@ -191,7 +214,7 @@ func TestRunTaskRetriesTransientDeviceLookupErrorThenSucceeds(t *testing.T) {
 			return assistantwire.Device{ID: id, Name: "Mac", Online: true}, true, nil
 		},
 	}
-	c := NewWithFeatures(h, nil, nil, h.PushRoutine)
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
 	c.sched.Loaded = true
 	c.setTransientRandForTest(func(int64) int64 { return 0 })
 	c.SetTransientRetryPolicy(2, 0, time.Millisecond, 5*time.Millisecond, 0, 0)

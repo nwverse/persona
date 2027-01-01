@@ -37,9 +37,7 @@ func (h *Hub) phoneDeviceHints() (hints phoneDeviceHints) {
 	hints.appsOS = taskcaps.AppsOS(h.apps.byCred)
 	h.apps.mu.Unlock()
 	if h.push != nil {
-		h.push.mu.Lock()
-		hints.pushPad = taskcaps.PushIPads(h.push.devices)
-		h.push.mu.Unlock()
+		hints.pushPad = taskcaps.PushIPads(h.push.Snapshot())
 	}
 	return hints
 }
@@ -79,7 +77,7 @@ func (h *Hub) onlyIPadConnected() (string, bool) {
 			return "", false
 		}
 	}
-	if taskcaps.KnowsPhone(h.clientOS, h.isDeviceRevoked) || taskcaps.KnowsPhone(hints.appsOS, h.isDeviceRevoked) {
+	if taskcaps.KnowsPhone(h.clientOS, h.devtok.devices.Revoked) || taskcaps.KnowsPhone(hints.appsOS, h.devtok.devices.Revoked) {
 		return "", false
 	}
 	return ipad.name, true
@@ -127,7 +125,7 @@ func (h *Hub) primaryPhoneLocked(tool string, hints phoneDeviceHints) (credentia
 	if id == "" {
 		return "", false
 	}
-	skipIPad := phoneToolSkipsIPad(tool)
+	skipIPad := taskcaps.PhoneToolSkipsIPad(tool)
 	if c := h.phoneClientMatchingLocked("", id, hints, false, false); c != nil {
 		if skipIPad && h.isClientIPadLocked(c, hints) {
 			return id, false
@@ -201,7 +199,7 @@ func (h *Hub) phoneClientMatchingLocked(tool, credential string, hints phoneDevi
 // empty; tools that skip iPads prefer iOS; real devices before simulators, then the one active last.
 // The caller holds h.mu.
 func (h *Hub) phoneClientLocked(tool, credential string, hints phoneDeviceHints) *client {
-	skipIPad := phoneToolSkipsIPad(tool)
+	skipIPad := taskcaps.PhoneToolSkipsIPad(tool)
 	return h.phoneClientMatchingLocked(tool, credential, hints, skipIPad, skipIPad)
 }
 
@@ -337,7 +335,7 @@ func withStandInNote(r proto.ToolResult, device, primary string) proto.ToolResul
 			}
 		}
 	}
-	// TextResult builds the block in the proto package (see compat.AnnotateHealthSnapshot).
+	// TextResult builds the block in the proto package (see compat.AnnotatePhoneToolResult).
 	r.Content = append(r.Content, proto.TextResult(note, false).Content...)
 	return r
 }

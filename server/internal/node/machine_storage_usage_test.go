@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -107,9 +108,9 @@ func TestStorageTrashUndoPurge(t *testing.T) {
 		t.Fatal("undo did not put the folder back")
 	}
 	// A made-up id, and one this flow did not issue, are never deleted.
-	files, _, _ := n.trashDirs()
+	files, _, _ := n.fileEditor().TrashDirs()
 	makeFile(t, filepath.Join(files, "someone-elses.txt"), "theirs")
-	forged := trashID{Name: "someone-elses.txt", Real: filepath.Join(home, "x"), Shown: "~/x"}.encode()
+	forged := machinefile.TrashID{Name: "someone-elses.txt", Real: filepath.Join(home, "x"), Shown: "~/x"}.Encode()
 	purge, err := storageCall[proto.StoragePurgeResult](t, n, proto.MethodMachineStoragePurge, proto.StoragePurgeParams{
 		TrashIDs: []proto.StorageTrashID{proto.StorageTrashID(forged), "garbage", res.Items[0].TrashID, res.Items[3].TrashID}, Confirm: true})
 	if err != nil {
@@ -154,21 +155,5 @@ func TestStorageTrashRefusesProtected(t *testing.T) {
 	}
 	if res.PendingBytes != 0 {
 		t.Errorf("pending %d", res.PendingBytes)
-	}
-}
-
-func TestStorageUsageServiceConcurrentOnce(t *testing.T) {
-	n := &Node{}
-	start := make(chan struct{})
-	got := make(chan any, 32)
-	for range 32 {
-		go func() { <-start; got <- n.usageService() }()
-	}
-	close(start)
-	first := <-got
-	for range 31 {
-		if svc := <-got; svc != first {
-			t.Fatal("concurrent first calls built distinct usage services")
-		}
 	}
 }

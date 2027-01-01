@@ -9,7 +9,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -20,11 +25,11 @@ func (n *Node) terminalSpeedPane(id, pane string) bool {
 		return false
 	}
 	h, _ := n.hosts.Pane(pane)
-	return h != nil && drivesScreen(h)
+	return h != nil && termflow.DrivesScreen(h)
 }
 
 func (n *Node) claudeTerminalSpeedChoices(id string, m quickMeta) []proto.ServiceTier {
-	env, _ := n.sessionEnv(id)
+	env, _ := n.claudeDirsOwner().SessionEnv(id)
 	if m.surface != transcript.SurfaceDesktop && termhost.FastModel(n.shownModel(id, m.model), m.version, env.FastUnavailable, env.Vertex) {
 		return []proto.ServiceTier{{ID: "default", Name: "Standard"}, {ID: "priority", Name: "Fast"}}
 	}
@@ -50,7 +55,7 @@ func (n *Node) claudeTerminalSpeedRow(s *proto.Session, m quickMeta) {
 }
 
 func speedUnsupported() error {
-	return refusal("session_speed_unsupported", "This session does not offer the selected speed.", nil)
+	return sessionexec.Refusal("session_speed_unsupported", "This session does not offer the selected speed.", nil)
 }
 
 func terminalSpeedUnconfirmed() error {
@@ -59,9 +64,7 @@ func terminalSpeedUnconfirmed() error {
 
 func (n *Node) setTerminalSpeed(ctx context.Context, id, tier string) error {
 	a, live := n.agent(id)
-	n.mu.Lock()
-	parked := n.onAgentsList[id]
-	n.mu.Unlock()
+	parked := n.panes.View().OnAgentsList(id)
 	if parked || !live || n.isAssistantSession(id) || a.AgentStatus == proto.StatusOffline || a.AgentStatus == proto.StatusInterrupted {
 		return speedUnsupported()
 	}
@@ -89,7 +92,7 @@ func (n *Node) setClaudeTerminalSpeed(ctx context.Context, id, pane, tier string
 	default:
 		var refused *termhost.SpeedRefused
 		if errors.As(err, &refused) {
-			return refusal("session_speed_refused", refused.Reason(), nil)
+			return sessionexec.Refusal("session_speed_refused", refused.Reason(), nil)
 		}
 		return err
 	}
@@ -100,7 +103,7 @@ type claudeSpeedDeps struct{ n *Node }
 
 var _ termhost.ClaudeSpeedDeps = claudeSpeedDeps{}
 
-func (d claudeSpeedDeps) TranscriptPath(id string) string { return d.n.transcriptPath(id) }
+func (d claudeSpeedDeps) TranscriptPath(id string) string { return d.n.TranscriptPath(id) }
 
 func (d claudeSpeedDeps) TierAllowed(id, path string, st os.FileInfo, tier string) bool {
 	m := d.n.metaNow(path, st)
@@ -110,7 +113,7 @@ func (d claudeSpeedDeps) TierAllowed(id, path string, st os.FileInfo, tier strin
 }
 
 func (d claudeSpeedDeps) CheckPaneReady(ctx context.Context, pane string) error {
-	return d.n.checkPaneFor(ctx, pane, "claude", sendOpts{readBox: true, boxByCaller: true})
+	return d.n.terminalInput().Check(ctx, pane, d.n.cli("claude"), inputwire.SendOptions{ReadBox: true, BoxByCaller: true})
 }
 
 func (d claudeSpeedDeps) PlainDraftRefusal(ctx context.Context, pane string) error {
@@ -122,7 +125,7 @@ func (d claudeSpeedDeps) PlainDraftRefusal(ctx context.Context, pane string) err
 		return err
 	}
 	if box.draft {
-		return inputDraftRefusal("speed", box)
+		return modelpool.InputDraftRefusal("speed", box.box())
 	}
 	return nil
 }
@@ -132,12 +135,14 @@ func (d claudeSpeedDeps) ReadPane(ctx context.Context, pane string) (string, err
 }
 
 func (d claudeSpeedDeps) Prompt(ctx context.Context, pane, cmd string) error {
-	return d.n.prompt(ctx, pane, cmd)
+	return d.n.terminalInput().Prompt(ctx, pane, cmd)
 }
-func (d claudeSpeedDeps) DeliveryRefusal(err error) error         { return deliveryRefusal(err) }
-func (d claudeSpeedDeps) Uncertain(err error) error               { return uncertain(err) }
+func (d claudeSpeedDeps) DeliveryRefusal(err error) error {
+	return termflow.Botmux(botmuxRejection).Refusal(err)
+}
+func (d claudeSpeedDeps) Uncertain(err error) error               { return sessionexec.Uncertain(err) }
 func (d claudeSpeedDeps) Typed(pane, cmd string)                  { d.n.execution().Input().Typed(pane, cmd) }
 func (d claudeSpeedDeps) RefreshMeta(path string, st os.FileInfo) { d.n.metaNow(path, st) }
 func (d claudeSpeedDeps) NotifySessionsSoon()                     { d.n.notifySessionsSoon() }
-func (d claudeSpeedDeps) WaitTimeout() time.Duration              { return codexEffortTimeout }
+func (d claudeSpeedDeps) WaitTimeout() time.Duration              { return nodeassistant.CodexEffortTimeout }
 func (d claudeSpeedDeps) PollInterval() time.Duration             { return modelLook }

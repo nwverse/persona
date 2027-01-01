@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -74,7 +75,7 @@ func TestCodexCardsListed(t *testing.T) {
 		t.Errorf("approval card %+v", a)
 	}
 	// Not blocked: the screen is not read for an approval.
-	n.agents[cxID] = host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusIdle}
+	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusIdle})
 	f.reset()
 	if cards := n.codexCardsNow(context.Background(), ""); len(cards) != 1 || len(f.trace("pane.read")) != 0 {
 		t.Errorf("idle: cards %d, reads %v", len(cards), f.trace("pane.read"))
@@ -96,9 +97,9 @@ func TestOSC7501GatesPeriodicCodexApprovalReads(t *testing.T) {
 		{"cleared", nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := n.agents[cxID]
+			a := n.panes.View().Agent(cxID)
 			a.OSC7501 = tc.report
-			n.agents[cxID] = a
+			seedLiveAgent(n, cxID, a)
 			f.reset()
 			cards := n.codexCardsNow(t.Context(), "")
 			if len(cards) == 0 || len(cards[0].ix.Questions) != 1 {
@@ -210,7 +211,7 @@ func TestCodexSkipPublicationRequiresAnAsyncSourceTimestamp(t *testing.T) {
 		return len(hub.codexLists) == 1
 	})
 	hub.mu.Lock()
-	cards, skipIDs := hub.codexLists[0], hub.codexSkipLists[0]
+	cards, skipIDs := hub.codexLists[0].Interactions, hub.codexLists[0].SkippableQuestions
 	hub.mu.Unlock()
 	if len(cards) != 3 || len(skipIDs) != 1 {
 		t.Fatalf("want three cards and one skippable card, got %+v, %v", cards, skipIDs)
@@ -536,15 +537,13 @@ func TestCodexCardsOfJoinedThreads(t *testing.T) {
 	if cards := n.codexCardsNow(context.Background(), ""); len(cards) != 2 {
 		t.Fatalf("to begin with: %+v", cards) // the async and the overlay question (an overlay hides any approval)
 	}
-	n.codices = newCodexRegistry()
+	resetCodexPool(n)
 	home := canonicalCodexHome(filepath.Join(n.home, ".codex"), n.home)
-	n.codices.config.LegacyHome = home // the default home keeps the thread ids as they are
-	if id := n.registerCodex(home, cxID, ""); id != cxID {
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: home}) // the default home keeps the thread ids as they are
+	if id := n.codexPool.Register(home, cxID, ""); id != cxID {
 		t.Fatalf("registered as %q", id)
 	}
-	remote := &codexRemote{n: n, spec: proto.CodexServer{ID: "daemon", Home: home}, ready: true,
-		threads: map[string]remoteThread{cxID: {id: cxID, publicID: cxID, joined: true}}}
-	n.codices.remotes = map[string]*codexRemote{"daemon": remote}
+	remote := fixtureOwner(t, n, home, "daemon", cxID, true)
 	f.reset()
 	cards := n.codexCardsNow(context.Background(), "")
 	if len(cards) != 1 || cards[0].ask == nil || !cards[0].ask.Async {
@@ -553,14 +552,17 @@ func TestCodexCardsOfJoinedThreads(t *testing.T) {
 	if len(f.trace("pane.read")) != 0 {
 		t.Errorf("a joined thread's screen was read: %v", f.trace("pane.read"))
 	}
-	if route, _ := n.codexRoute(cxID); route != codexRouteAppServer {
+	if route, _ := n.codexPool.Route(cxID, n.state, n.codexArgv); route != codexdaemon.RouteAppServer {
 		t.Errorf("route %q", route)
 	}
-	remote.threads[cxID] = remoteThread{id: cxID, publicID: cxID}
+	n.codexPool.ForgetJoin(cxID)
+	fixtureDisconnect(remote)
+	waitFor(t, "old daemon disconnected", func() bool { return fixtureRemote(n, "daemon") == nil })
+	fixtureOwner(t, n, home, "daemon", cxID, false)
 	if cards := n.codexCardsNow(context.Background(), ""); len(cards) != 2 {
 		t.Errorf("seen on an app-server but not joined: %+v", cards)
 	}
-	if route, note := n.codexRoute(cxID); route != codexRouteTerminal || note == "" {
+	if route, note := n.codexPool.Route(cxID, n.state, n.codexArgv); route != codexdaemon.RouteTerminal || note == "" {
 		t.Errorf("route %q %q", route, note)
 	}
 }
@@ -591,7 +593,7 @@ func TestCodexSyncListsSameIDReplacementWithoutAnEmptySync(t *testing.T) {
 		return len(hub.codexLists) == 2
 	})
 	hub.mu.Lock()
-	got := append([]proto.Interaction(nil), hub.codexLists[1]...)
+	got := append([]proto.Interaction(nil), hub.codexLists[1].Interactions...)
 	hub.mu.Unlock()
 	if len(got) != 1 || got[0].ID != first.ID || !got[0].CreatedAt.After(first.CreatedAt) {
 		t.Fatalf("replacement list = %+v, want the same ID with a later occurrence than %s", got, first.CreatedAt)
@@ -601,10 +603,9 @@ func TestCodexSyncListsSameIDReplacementWithoutAnEmptySync(t *testing.T) {
 // A card handed back to the computer stays off the phone while Codex asks it, and the same approval asked again
 // later is a new card (#3766: the hand-back used to keep it off the phone until the node restarted).
 func TestCodexDismissedApprovalComesBack(t *testing.T) {
-	old := codexHold
-	codexHold = 150 * time.Millisecond
-	t.Cleanup(func() { codexHold = old })
+	const hold = 150 * time.Millisecond
 	n, f, _ := codexNode(t, proto.StatusBlocked)
+	n.cx.holdFor = hold
 	approval := screenFixture(t, "codex-0.163.0-exec-approval-120.txt")
 	f.setScreen(cxPane, approval)
 	id := onlyCard(t, n).ix.ID
@@ -617,7 +618,7 @@ func TestCodexDismissedApprovalComesBack(t *testing.T) {
 	}
 
 	// Still asked on the computer for well past codexHold: each sync sees it again, so it stays the computer's.
-	for end := time.Now().Add(4 * codexHold); time.Now().Before(end); time.Sleep(codexHold / 5) {
+	for end := time.Now().Add(4 * hold); time.Now().Before(end); time.Sleep(hold / 5) {
 		n.syncCodexCards(context.Background())
 		if n.cx.sent != "" {
 			t.Fatalf("still asked on the computer but listed: %q", n.cx.sent)
@@ -642,9 +643,9 @@ func TestCodexDismissedApprovalKeptOverAFailedRead(t *testing.T) {
 	if err := n.codexAnswer(context.Background(), cxID, id, proto.Resolution{Dismiss: true}); err != nil {
 		t.Fatal(err)
 	}
-	n.agents[cxID] = host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusWorking, Cwd: "/private/tmp/project"}
+	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusWorking, Cwd: "/private/tmp/project"})
 	n.syncCodexCards(context.Background()) // not blocked: the screen is not read
-	n.agents[cxID] = host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusBlocked, Cwd: "/private/tmp/project"}
+	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusBlocked, Cwd: "/private/tmp/project"})
 	n.syncCodexCards(context.Background())
 	if n.cx.sent != "" {
 		t.Fatalf("listed again without the dialog having gone: %q", n.cx.sent)
@@ -675,9 +676,9 @@ func TestCodexAnsweredApprovalAskedAgainIsListedAtOnce(t *testing.T) {
 
 	// Held but never seen gone (the screen not read: the session not blocked), it stays held.
 	n.cx.hold(cxID, id)
-	n.agents[cxID] = host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusWorking, Cwd: "/private/tmp/project"}
+	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusWorking, Cwd: "/private/tmp/project"})
 	n.syncCodexCards(context.Background())
-	n.agents[cxID] = host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusBlocked, Cwd: "/private/tmp/project"}
+	seedLiveAgent(n, cxID, host.Agent{Agent: "codex", PaneID: cxPane, AgentStatus: proto.StatusBlocked, Cwd: "/private/tmp/project"})
 	n.syncCodexCards(context.Background())
 	if n.cx.sent != "" {
 		t.Fatalf("listed during its hold without the dialog having gone: %q", n.cx.sent)

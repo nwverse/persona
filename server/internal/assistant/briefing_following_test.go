@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -16,20 +18,19 @@ import (
 func TestBriefFactsIncludeInboxFollowUps(t *testing.T) {
 	needsLarkLayer(t)
 	e := newBriefEnv(t)
-	setSettings(t, e.s, func(v *Settings) { v.Timezone = "UTC" })
+	setSettings(t, e.s, func(v *Settings) { v.Zone = timezone.Named("UTC") })
 	waitNeedsYouIdle(t, e.s)
 	e.setFeatures(FeishuFeatures{Main: true, Board: true, Pushes: true})
-	e.s.inbox.init()
 	now := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
 	since, checkAt := now.Add(-25*time.Hour), now.Add(time.Hour)
-	item := &InboxItem{
-		ID: "inbox-follow", Title: "Inbox reply", Handling: &InboxHandling{State: HandlingWaiting, Since: &since},
+	item := &record.InboxItem{
+		ID: "inbox-follow", Title: "Inbox reply", Handling: &InboxHandling{State: record.HandlingWaiting, Since: &since},
 		Follow: &InboxFollow{Who: "Reviewer", Next: "Ask for a reply", CheckAt: &checkAt, Checks: 2},
 	}
-	before := briefFollowingTestCopy([]InboxItem{*item})[0]
-	e.s.inbox.mu.Lock()
-	e.s.inbox.items[item.ID] = item
-	e.s.inbox.mu.Unlock()
+	before := briefFollowingTestCopy([]record.InboxItem{*item})[0]
+	e.s.inbox.Hold()
+	e.s.inbox.look().Items()[item.ID] = item
+	e.s.inbox.Release()
 
 	facts := e.s.briefFactsAt(context.Background(), now, "")
 	want := []prompts.BriefFollow{{Title: "Inbox reply", Who: "Reviewer", Next: "Ask for a reply"}}
@@ -40,8 +41,8 @@ func TestBriefFactsIncludeInboxFollowUps(t *testing.T) {
 		t.Fatalf("InboxDue = %+v, want %+v", facts.InboxDue, want)
 	}
 	text := e.s.briefModelText(facts)
-	if !facts.Card || !e.s.inbox.loaded.Load() {
-		t.Fatalf("Card = %v, inbox loaded = %v; want a card and a completed cold-start load", facts.Card, e.s.inbox.loaded.Load())
+	if !facts.Card || !e.s.inbox.Loaded() {
+		t.Fatalf("Card = %v, inbox loaded = %v; want a card and a completed cold-start load", facts.Card, e.s.inbox.Loaded())
 	}
 	if strings.Count(text, item.Title) < 2 || !strings.Contains(text, item.Follow.Who) || !strings.Contains(text, item.Follow.Next) ||
 		!strings.Contains(text, "即使上面有卡片") {

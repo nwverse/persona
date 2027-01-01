@@ -3,13 +3,13 @@
 package assistant
 
 import (
-	"encoding/json"
-	"net/http"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 )
 
 func TestScheduledCatalogWorkoutDoesNotDispatchDefaultRoutine(t *testing.T) {
@@ -21,7 +21,7 @@ func TestScheduledCatalogWorkoutDoesNotDispatchDefaultRoutine(t *testing.T) {
 					time.Sleep(schedule.RunWatchTimeout + time.Second) // sleep-ok: advances synctest's virtual clock to drain fake turn watchers
 					synctest.Wait()
 				})
-				setSettings(t, s, func(v *Settings) { v.Timezone = "UTC" })
+				setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("UTC") })
 				setModel(t, s, "assistant", ModelBinding{Provider: "launcher.shared", Model: model, Effort: "xhigh"})
 				// Any morning routine leaked by the fixture is due now, on every day of the virtual clock.
 				// Settle both dispatches before counting; waiting for the first run can hide the second.
@@ -35,13 +35,7 @@ func TestScheduledCatalogWorkoutDoesNotDispatchDefaultRoutine(t *testing.T) {
 				}
 				sc.Mu.Unlock()
 				v := sampleWorkout()
-				raw, err := json.Marshal(v)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if r := request(s, http.MethodPost, "/api/v1/assistant/health/workouts", string(raw)); r.Code != http.StatusOK {
-					t.Fatalf("workout admission: %d %s", r.Code, r.Body)
-				}
+				platformtest.UploadWorkout(t, s, v)
 				s.schedule().RunDue(t.Context(), time.Now().Add(time.Second))
 				synctest.Wait()
 				runs := waitRuns(t, s, 1)

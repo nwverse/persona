@@ -12,12 +12,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestAssistantUnselectedModeStartsBypass(t *testing.T) {
 	f := cliTest(t)
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "", "", cliExec())
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +31,7 @@ func TestAssistantUnselectedModeStartsBypass(t *testing.T) {
 	if err := f.n.setModes(context.Background(), id, "default", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.n.assistantSend(context.Background(), id, "", "", "next", nil, "", ""); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, text: "next"}); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -104,16 +107,16 @@ func TestAssistantBypassCommandGate(t *testing.T) {
 			if tc.name != "incident without risk metadata" {
 				cfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
 			}
-			n.larkRisks = map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write"}
+			knowsRisks(t, n, map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write"})
 			n.mu.Lock()
 			n.setPolicy(cfg, time.Now().Add(time.Hour))
 			if tc.assistant {
-				n.processes.Register(sid, "", &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})})
+				n.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: sid, Agent: "claude"}))
 			}
 			n.mu.Unlock()
-			n.persistModes(sid, tc.mode, "")
+			n.writeModes(sid, "", tc.mode, "", false, false)
 			if tc.health {
-				n.gates().markSpace(sid)
+				n.gates().MarkSpace(sid)
 			}
 			fh.mu.Lock()
 			fh.answer = func(proto.Interaction) proto.Resolution {
@@ -163,7 +166,7 @@ func TestAssistantBypassPreservesRuntimeSelection(t *testing.T) {
 		t.Fatalf("runtime selection overwritten: %s, %v", sends[len(sends)-1], err)
 	}
 	n.mu.Lock()
-	delete(n.modes, sid)
+	n.settings.Delete(sid)
 	n.mu.Unlock()
 	if _, err := nodeCall(t, n, "assistant.send", map[string]any{"session_id": sid, "text": "after restart"}); err != nil {
 		t.Fatal(err)
@@ -176,18 +179,18 @@ func TestAssistantBypassPreservesRuntimeSelection(t *testing.T) {
 
 func TestAssistantBypassResumePersistsDefault(t *testing.T) {
 	n, trace := offlineCodexProcessTest(t, testThread)
-	n.configureCodex(proto.CodexConfig{})
+	n.codexPool.Configure(proto.CodexConfig{})
 	cwd := t.TempDir()
 	writeOfflineAssistantHeader(t, n.home, testThread, cwd, nil)
-	n.state.put(testThread, sessionState{Launcher: "codex", Cwd: cwd})
+	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: cwd})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	defer n.stopAtConnectionEnd([]string{testThread}, nil)
-	if _, err := n.assistantSend(ctx, testThread, "", "", "next", nil, "", ""); err != nil {
+	if _, err := n.admitAssistant(ctx, assistantMessage{id: testThread, text: "next"}); err != nil {
 		t.Fatal(err)
 	}
 	requireOfflineCodexFrame(t, trace, "thread-resume", map[string]string{"threadId": testThread})
-	st, _ := n.state.get(testThread)
+	st, _ := recordtest.Get(n.state, testThread)
 	if st.AppMode != proto.ModeBypass {
 		t.Fatalf("resumed AppMode = %q, want bypassPermissions", st.AppMode)
 	}
@@ -204,7 +207,7 @@ func TestAssistantBypassNewCodexThreadPolicy(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			defer n.stopAtConnectionEnd([]string{testThread}, nil)
-			if _, err := n.assistantSend(ctx, "", t.TempDir(), "codex", "hello", nil, mode, ""); err != nil {
+			if _, err := n.admitAssistant(ctx, assistantMessage{cwd: t.TempDir(), launcher: "codex", text: "hello", mode: mode}); err != nil {
 				t.Fatal(err)
 			}
 			raw, err := os.ReadFile(record)
@@ -221,7 +224,7 @@ func TestAssistantBypassNewCodexThreadPolicy(t *testing.T) {
 			if want == "" {
 				want = proto.ModeBypass
 			}
-			approval, sandbox := codexPolicy(want)
+			approval, sandbox := codex.ThreadPolicy(want)
 			if request.Params.ApprovalPolicy != approval || request.Params.Sandbox != sandbox {
 				t.Fatalf("thread/start policy = %+v, want %s/%s", request.Params, approval, sandbox)
 			}
@@ -232,14 +235,14 @@ func TestAssistantBypassNewCodexThreadPolicy(t *testing.T) {
 func TestAssistantBypassGateReportsPermissionMode(t *testing.T) {
 	api := newFakeAPI(t)
 	n, hub, _ := ledgerNode(t, api.URL)
-	n.state = newState()
+	n.state = newRecords()
 	const sid = "11111111-1111-4111-8111-111111111111"
 	n.mu.Lock()
-	n.processes.Register(sid, "", &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})})
-	n.modes = map[string]sessionModes{}
+	n.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: sid, Agent: "claude"}))
+	resetSettingsBook(n)
 	n.mu.Unlock()
 	n.noteModes(sid, proto.ModeBypass, "")
-	base, release, err := n.gates().open("ex", sid)
+	base, release, err := openGate(n, "ex", sid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,9 +368,7 @@ func TestAssistantBypassCodexUnknownCommand(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	cwd := t.TempDir()
-	p, c, f := newFakeCodex(t, n, cwd)
-	p.id = testThread
-	c.threadID = testThread
+	p, _, f := newFakeCodexOn(t, n, cwd, agentexec.CodexLink{Thread: testThread}, func(s *procNow) { s.ID = testThread })
 	n.processes.Register(testThread, "", p)
 	n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 	n.noteModes(testThread, proto.ModeBypass, "")
@@ -715,11 +716,11 @@ func TestAssistantBypassRespectsConfiguredAllowRules(t *testing.T) {
 			cfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
 			n.mu.Lock()
 			n.setPolicy(cfg, time.Now().Add(time.Hour))
-			n.processes.Register(sid, "", &assistantProc{id: sid, agent: "claude", exited: make(chan struct{})})
+			n.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: sid, Agent: "claude"}))
 			n.mu.Unlock()
-			n.persistModes(sid, proto.ModeBypass, "")
+			n.writeModes(sid, "", proto.ModeBypass, "", false, false)
 			if tc.health {
-				n.gates().markSpace(sid)
+				n.gates().MarkSpace(sid)
 			}
 			fh.mu.Lock()
 			fh.answer = func(proto.Interaction) proto.Resolution {

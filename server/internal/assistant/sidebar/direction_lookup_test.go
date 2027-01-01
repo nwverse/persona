@@ -8,7 +8,9 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestDirectionTreeDigestIncludesLegacyOrder(t *testing.T) {
@@ -119,5 +121,79 @@ func TestDirectionLookupConversationNamesResolvesAliases(t *testing.T) {
 	wantRemaining := map[string]bool{"arch-old": true, "plain-old": true, "missing": true}
 	if !maps.Equal(wanted, wantRemaining) {
 		t.Fatalf("remaining wanted = %v, want %v", wanted, wantRemaining)
+	}
+}
+
+func TestStandingDoesNotInferDisconnectFromDeadline(t *testing.T) {
+	lookup := sidebar.NewDirectionLookup(nil, nil, func(context.Context, string) ([]proto.Session, error) {
+		return nil, context.DeadlineExceeded
+	}, nil, nil, errors.New("no device"))
+	for _, state := range []string{"", sidebar.ComputerOffline} {
+		got, _, _, _ := lookup.Standing(context.Background(), "box", "session", func(string) (string, bool) { return state, false })
+		if got != sidebar.ListUnknown && state == "" || state != "" && got != state {
+			t.Fatalf("computer state %q produced %q", state, got)
+		}
+	}
+}
+
+func TestInventoryStandingAfterSessionMiss(t *testing.T) {
+	for _, tc := range []struct {
+		device assistantwire.Device
+		err    error
+		want   string
+	}{
+		{assistantwire.Device{}, context.DeadlineExceeded, sidebar.ListUnknown},
+		{assistantwire.Device{StatusTimedOut: true}, nil, sidebar.ListUnknown},
+		{assistantwire.Device{}, nil, sidebar.ComputerOffline},
+		{assistantwire.Device{Reachable: true}, nil, ""},
+	} {
+		if got := sidebar.InventoryStanding(tc.device, true, tc.err); got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestStandingUsesExecutionMachineForCrossMachineLogicalSession(t *testing.T) {
+	moved := proto.Session{
+		MachineID: "root-a",
+		SessionID: "chat-1",
+		Assistant: true,
+		Status:    proto.StatusWorking,
+	}
+	moved.SetExecutionMachineID(wireids.MachineID("host-b"))
+	local := proto.Session{
+		MachineID: "root-a",
+		SessionID: "agent-1",
+		Status:    proto.StatusWorking,
+	}
+	lookup := sidebar.NewDirectionLookup(nil, nil, func(_ context.Context, machine string) ([]proto.Session, error) {
+		if machine == "root-a" {
+			return []proto.Session{moved, local}, nil
+		}
+		return nil, nil
+	}, nil, nil, errors.New("no device"))
+
+	computerOnlineB := func(machine string) (string, bool) {
+		if machine == "host-b" {
+			return "", true
+		}
+		return sidebar.ComputerOffline, false
+	}
+	state, row, found, deleted := lookup.Standing(context.Background(), "root-a", "chat-1", computerOnlineB)
+	if state != "" || !found || deleted || row.MachineID != "root-a" || row.Status != proto.StatusWorking {
+		t.Fatalf("cross-machine active session Standing = (state=%q, found=%v, deleted=%v, row=%+v), want active row on root-a", state, found, deleted, row)
+	}
+
+	// Ordinary session without ExecutionMachineID must still reflect root-a offline.
+	state, _, found, deleted = lookup.Standing(context.Background(), "root-a", "agent-1", computerOnlineB)
+	if state != sidebar.ComputerOffline || !found || deleted {
+		t.Fatalf("local session on offline root Standing = (state=%q, found=%v, deleted=%v), want computer_offline", state, found, deleted)
+	}
+
+	// When the execution host host-b is also offline, the moved session reports computer_offline.
+	computerBothOffline := func(string) (string, bool) { return sidebar.ComputerOffline, false }
+	state, _, found, deleted = lookup.Standing(context.Background(), "root-a", "chat-1", computerBothOffline)
+	if state != sidebar.ComputerOffline || !found || deleted {
+		t.Fatalf("cross-machine session with offline execution host Standing = (state=%q, found=%v, deleted=%v), want computer_offline", state, found, deleted)
 	}
 }

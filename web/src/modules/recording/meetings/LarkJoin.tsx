@@ -8,7 +8,7 @@
 // Safari and iOS block those.
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../../i18n";
-import { errorText } from "../../../lib/api";
+import { credentialOwner, errorText, getToken, onCredentialChange, subscribeCredentialOwner } from "../../../lib/api";
 import { configureBotMeeting } from "../../../lib/feishu-bot";
 import { clock, safeWebURL } from "../../../lib/format";
 import type { LarkUpcomingMeeting } from "../../../lib/lark-meeting-join-wire";
@@ -51,35 +51,78 @@ const PASSWORD_FIELD = { type: "password", autoComplete: "off", spellCheck: fals
 
 type Loaded = { state: "loading" } | { state: "failed" } | { state: "ready"; up: Upcoming };
 
-/** The owner's Feishu meetings: read when the picker shows and again when the page is shown again. */
+const subscribeAuthOwner = (listener: () => void): (() => void) =>
+  typeof window !== "undefined" ? subscribeCredentialOwner(listener) : onCredentialChange(listener);
+
+const hasCredential = (): boolean => getToken().trim().length > 0;
+
+const EMPTY_UPCOMING: Upcoming = { calendar: "ready", events: [], grantPending: false, grantLink: null };
+const EMPTY_LOADED: Loaded = { state: "ready", up: EMPTY_UPCOMING };
+const initialLoaded = (signedIn: boolean): Loaded => (signedIn ? { state: "loading" } : EMPTY_LOADED);
+
+/** The owner's Feishu meetings: read when the picker shows, on credential changes, and again when the page is shown. */
 function useUpcoming() {
-  const [loaded, setLoaded] = useState<Loaded>({ state: "loading" });
+  const owner = useSyncExternalStore(subscribeAuthOwner, credentialOwner, credentialOwner);
+  const signedIn = hasCredential();
+  const [state, setState] = useState<{ owner: string; value: Loaded }>(() => ({
+    owner,
+    value: initialLoaded(signedIn),
+  }));
+  const loaded: Loaded = state.owner === owner ? state.value : initialLoaded(signedIn);
   const alive = useRef(true);
+  const readSeq = useRef(0);
   const read = useCallback(async (quiet: boolean) => {
-    if (!quiet) setLoaded({ state: "loading" });
+    if (credentialOwner() !== owner) return;
+    const seq = ++readSeq.current;
+    if (!hasCredential()) {
+      setState({ owner, value: EMPTY_LOADED });
+      return;
+    }
+    if (!quiet) setState({ owner, value: { state: "loading" } });
     try {
       const up = await readUpcoming();
-      if (alive.current && up) setLoaded({ state: "ready", up });
+      if (alive.current && seq === readSeq.current && credentialOwner() === owner && hasCredential() && up) {
+        setState({ owner, value: { state: "ready", up } });
+      }
     } catch {
       // a quiet read that fails keeps what shows; the first one says it couldn't load them
-      if (alive.current && !quiet) setLoaded({ state: "failed" });
+      if (alive.current && seq === readSeq.current && credentialOwner() === owner && hasCredential() && !quiet) {
+        setState({ owner, value: { state: "failed" } });
+      }
     }
-  }, []);
+  }, [owner]);
   useEffect(() => {
     alive.current = true;
+    if (!signedIn) {
+      readSeq.current += 1;
+      setState({ owner, value: EMPTY_LOADED });
+      return () => {
+        alive.current = false;
+        readSeq.current += 1;
+      };
+    }
     void read(false);
     const shown = () => document.visibilityState === "visible" && void read(true);
     document.addEventListener("visibilitychange", shown);
     return () => {
       alive.current = false;
+      readSeq.current += 1;
       document.removeEventListener("visibilitychange", shown);
     };
-  }, [read]);
+  }, [owner, signedIn, read]);
   const reading = useCallback(
-    (patch: Partial<Upcoming>) => setLoaded((l) => (l.state === "ready" ? { state: "ready", up: { ...l.up, ...patch } } : l)),
-    [],
+    (patch: Partial<Upcoming>) => {
+      if (credentialOwner() !== owner || !hasCredential()) return;
+      readSeq.current += 1;
+      setState((prev) =>
+        prev.owner === owner && prev.value.state === "ready"
+          ? { owner, value: { state: "ready", up: { ...prev.value.up, ...patch } } }
+          : prev,
+      );
+    },
+    [owner],
   );
-  return { loaded, read, reading };
+  return { owner, loaded, read, reading };
 }
 
 /** The one-tap calendar grant: Allow (POST …/calendar-grant) gets Feishu's page, which shows as a link the owner taps.
@@ -87,37 +130,63 @@ function useUpcoming() {
  *  of the meetings gives that page too, so the row waits for them with it and never asks for another (near its end
  *  that would start a new one and stop the one they may be on). The meetings are read every 5 seconds while it
  *  shows, for up to 10 minutes from then or from their last tap on the link. */
-function useGrant(loaded: Loaded, read: (quiet: boolean) => Promise<void>, reading: (patch: Partial<Upcoming>) => void) {
-  const [asking, setAsking] = useState(false);
-  const [opened, setOpened] = useState(0);
-  const [manual, setManual] = useState<ManualGrant | null>(null);
+function useGrant(owner: string, loaded: Loaded, read: (quiet: boolean) => Promise<void>, reading: (patch: Partial<Upcoming>) => void) {
+  const [grant, setGrant] = useState<{ owner: string; asking: boolean; opened: number; manual: ManualGrant | null }>(() => ({
+    owner,
+    asking: false,
+    opened: 0,
+    manual: null,
+  }));
+  const alive = useRef(true);
+  const askingOwner = useRef<string | null>(null);
+  useEffect(() => {
+    alive.current = true;
+    if (askingOwner.current !== owner) askingOwner.current = null;
+    return () => {
+      alive.current = false;
+      askingOwner.current = null;
+    };
+  }, [owner]);
+  const sameOwner = grant.owner === owner;
+  const asking = sameOwner ? grant.asking : false;
+  const opened = sameOwner ? grant.opened : 0;
+  const manual = sameOwner ? grant.manual : null;
   const up = loaded.state === "ready" ? loaded.up : null;
   const link = up?.calendar === "needs_grant" && up.grantPending ? up.grantLink : null;
   const pending = link !== null;
   const allow = useCallback(async () => {
-    setAsking(true);
+    if (credentialOwner() !== owner || !hasCredential() || askingOwner.current === owner) return;
+    askingOwner.current = owner;
+    setGrant((prev) => (prev.owner === owner ? { ...prev, asking: true } : { owner, asking: true, opened: 0, manual: null }));
     try {
       const got = await askCalendarGrant();
+      if (!alive.current || credentialOwner() !== owner || !hasCredential()) return;
       if (got === "unavailable") reading({ calendar: "unavailable", grantPending: false, grantLink: null });
-      else if (got && typeof got === "object") setManual(got);
-      // the hub has it open now; its next read says so too, with the same page
-      else if (got) {
-        setManual(null);
+      else if (got && typeof got === "object") {
+        setGrant((prev) => (prev.owner === owner ? { ...prev, manual: got } : { owner, asking: false, opened: 0, manual: got }));
+      } else if (got) {
+        // the hub has it open now; its next read says so too, with the same page
+        setGrant((prev) => (prev.owner === owner ? { ...prev, manual: null } : { owner, asking: false, opened: 0, manual: null }));
         reading({ grantPending: true, grantLink: got });
       }
     } catch (e) {
-      toast(refusalWords(e) || t("recording.meet_lark_grant_failed"), "error");
+      if (alive.current && credentialOwner() === owner && hasCredential()) {
+        toast(refusalWords(e) || t("recording.meet_lark_grant_failed"), "error");
+      }
     } finally {
-      setAsking(false);
+      if (askingOwner.current === owner) askingOwner.current = null;
+      if (alive.current && credentialOwner() === owner) {
+        setGrant((prev) => (prev.owner === owner ? { ...prev, asking: false } : prev));
+      }
     }
-  }, [reading]);
-  const poll = pending || (manual !== null && opened > 0);
+  }, [owner, reading]);
+  const poll = hasCredential() && (pending || (manual !== null && opened > 0));
   useEffect(() => (poll ? startGrantPoll(() => void read(true)) : undefined), [poll, opened, read]);
   return {
     pending, link, manual, asking, opened: opened > 0,
     allow: () => void allow(),
-    tapped: () => setOpened((n) => n + 1),
-    clearManual: () => setManual(null),
+    tapped: () => setGrant((prev) => (prev.owner === owner ? { ...prev, opened: prev.opened + 1 } : { owner, asking: false, opened: 1, manual: null })),
+    clearManual: () => setGrant((prev) => (prev.owner === owner ? { ...prev, manual: null } : prev)),
   };
 }
 
@@ -137,8 +206,8 @@ function SectionTitle({ id, children }: { id?: string; children: React.ReactNode
 }
 
 function CalendarSection({ picked }: { picked: string | null }) {
-  const { loaded, read, reading } = useUpcoming();
-  const grant = useGrant(loaded, read, reading);
+  const { owner, loaded, read, reading } = useUpcoming();
+  const grant = useGrant(owner, loaded, read, reading);
   const headingId = useId();
   if (loaded.state === "ready" && loaded.up.calendar === "unavailable") {
     return <p data-testid="lark-calendar" data-state="unavailable" className="px-1 text-label text-ink-3">{t("recording.meet_lark_unavailable")}</p>;
@@ -409,6 +478,14 @@ function Failed({ join, onRecordHere }: { join: LarkJoinView; onRecordHere: () =
   const [password, setPassword] = useState("");
   const [enabling, setEnabling] = useState(false);
   const [left, setLeft] = useState<PermissionsLeft | null>(null);
+  const alive = useRef(true);
+  const enablingRef = useRef(false);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
   // the hub says what to offer: Try again, the password, Enable meeting permissions; never read from the reason here
   const asksPassword = join.action === "password";
   const permissions = join.action === "enable_permissions";
@@ -417,9 +494,12 @@ function Failed({ join, onRecordHere }: { join: LarkJoinView; onRecordHere: () =
     || (join.note === "off" ? t("recording.meet_lark_off") : join.note === "forbidden" ? t("recording.meet_lark_forbidden") : t("recording.meet_lark_failed"));
   const again = () => void retryLark(asksPassword ? password : undefined);
   const enable = async () => {
+    if (enablingRef.current) return;
+    enablingRef.current = true;
     setEnabling(true);
     try {
       const res = await configureBotMeeting();
+      if (!alive.current) return;
       if (res.ok) {
         setLeft(null);
         toast(t("settings-feishubot.meetings_configure_ok"), "ok");
@@ -430,9 +510,10 @@ function Failed({ join, onRecordHere }: { join: LarkJoinView; onRecordHere: () =
       if (!link && !words) toast(t("recording.meet_lark_permissions_failed"), "error");
       setLeft(link || words ? { words, link, apply: Boolean(res.apply_url) } : null);
     } catch (e) {
-      toast(t("settings-feishubot.meetings_configure_failed", { error: errorText(e) }), "error");
+      if (alive.current) toast(t("settings-feishubot.meetings_configure_failed", { error: errorText(e) }), "error");
     } finally {
-      setEnabling(false);
+      enablingRef.current = false;
+      if (alive.current) setEnabling(false);
     }
   };
   return (

@@ -1,36 +1,21 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-type openTaskPlanStore interface {
-	OpenTaskPlans(context.Context) ([]db.TaskPlanRow, error)
-}
-
 func (s *Service) automaticReleasePlans(ctx context.Context, conversation string) ([]*TaskPlan, error) {
-	store, ok := s.store().(interface {
-		TaskPlansForAutomaticRelease(context.Context, string) ([]db.TaskPlanRow, error)
-	})
-	if !ok {
-		return s.conversationPlans(ctx, conversation)
-	}
-	rows, err := store.TaskPlansForAutomaticRelease(ctx, conversation)
-	if err != nil {
-		return nil, err
-	}
-	plans := make([]*TaskPlan, 0, len(rows))
-	for _, row := range rows {
-		plans = append(plans, planFromRow(row))
-	}
-	return plans, nil
+	return plansFromRows(s.tasks.planBook.AutomaticRelease(ctx, s.store(), conversation))
 }
 
 // Leader dispatches are internal attempts, never owner confirmation cards.
@@ -44,41 +29,14 @@ func (p *TaskPlan) directWorkerPlan() bool {
 
 // openTaskPlans uses only this manager's store; managers have independent databases.
 func (s *Service) openTaskPlans(ctx context.Context) ([]*TaskPlan, error) {
-	if st := s.store(); st != nil {
-		reader, ok := st.(openTaskPlanStore)
-		if !ok {
-			return nil, errors.New("pending plans: store does not support open-plan reads")
-		}
-		read := reader.OpenTaskPlans
-		if pending, ok := st.(interface {
-			PendingTaskPlans(context.Context) ([]db.TaskPlanRow, error)
-		}); ok {
-			read = pending.PendingTaskPlans
-		}
-		rows, err := read(ctx)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]*TaskPlan, 0, len(rows))
-		for _, row := range rows {
-			if p := planFromRow(row); !p.directWorkerPlan() {
-				out = append(out, p)
-			}
-		}
-		return out, nil
-	}
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
-	var out []*TaskPlan
-	for _, p := range s.tasks.plans {
-		if (p.State != planOpen && !hasDeferredPermissions(p)) || p.directWorkerPlan() {
-			continue
-		}
-		cp := *p
-		cp.Tasks = append([]PlanTask(nil), p.Tasks...)
-		out = append(out, &cp)
-	}
-	return out, nil
+	return pendingPlans(s.tasks.planBook.Pending(ctx, s.store()))
+}
+
+func planPending(p *TaskPlan) bool { return p.State == planOpen || hasDeferredPermissions(p) }
+
+func pendingPlans(rows []db.TaskPlanRow, err error) ([]*TaskPlan, error) {
+	plans, err := plansFromRows(rows, err)
+	return slices.DeleteFunc(plans, func(p *TaskPlan) bool { return !planPending(p) || p.directWorkerPlan() }), err
 }
 
 // Main's Needs you has every open plan but Health's: Health keeps its own decisions (what they say stays in the health
@@ -98,15 +56,9 @@ func (s *Service) feedMainPendingPlans(ctx context.Context, tail bool, ids []str
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	rows, err := s.store().TaskPlansByID(ctx, ids)
+	plans, err := pendingPlans(s.tasks.planBook.ByID(ctx, s.store(), ids))
 	if err != nil {
 		return nil, err
-	}
-	plans := make([]*TaskPlan, 0, len(rows))
-	for _, row := range rows {
-		if p := planFromRow(row); (row.State == planOpen || hasDeferredPermissions(p)) && !p.directWorkerPlan() {
-			plans = append(plans, p)
-		}
 	}
 	return s.filterMainPendingPlans(ctx, plans)
 }
@@ -132,15 +84,46 @@ func (s *Service) filterMainPendingPlans(ctx context.Context, plans []*TaskPlan)
 		if err := s.conversationIDAvailable(ctx, p.Conversation); err != nil {
 			continue
 		}
-		out = append(out, p)
+		if p = s.settleSuperseded(ctx, p); planPending(p) {
+			out = append(out, p)
+		}
 	}
 	return out, nil
 }
 
-func todoHasStartedAgent(todo Todo) bool {
-	return slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool {
-		return a.StartError == "" && a.SessionID != ""
-	})
+// settleSuperseded skips p's deferred rows whose to-do started or closed elsewhere, and returns the plan as saved now:
+// another read or decision may have settled it first.
+func (s *Service) settleSuperseded(ctx context.Context, p *TaskPlan) *TaskPlan {
+	covered := dispatchmatch.CoveredRows(p.Tasks, func(t PlanTask) *assistantwire.PlanTaskCoveredBy { return s.supersededBy(ctx, p, t) })
+	if len(covered) == 0 {
+		return p
+	}
+	if _, err := s.dismissPending(ctx, p, covered); err != nil {
+		s.logf("plan %s: skip tasks started or closed elsewhere: %v", p.ID, err)
+		cur, _ := s.loadPlan(ctx, p.ID)
+		return cmp.Or(cur, p)
+	}
+	return p
+}
+
+// Only an explicit target with positive evidence retires a row: continuations and shared work can revisit a to-do.
+func (s *Service) supersededBy(ctx context.Context, p *TaskPlan, task PlanTask) *assistantwire.PlanTaskCoveredBy {
+	id := cmp.Or(task.ReuseTodo, task.TodoID)
+	if p.State != planStarted || !task.PermissionDeferred || id == "" || task.Continues != "" || task.Parent != "" || task.TodoID != "" && task.TodoID != id {
+		return nil
+	}
+	t, ok, err := s.todo(ctx, id)
+	if err != nil || !ok || t.PlanID == p.ID || t.FailedStart() {
+		return nil
+	}
+	if !t.ClosedForGood() && (s.todosConfig(ctx).AllowMultiAgentReuseOn() || !slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+		row, ok := s.nodeSession(a.MachineID, a.SessionID)
+		return ok && a.Active() && a.StartError == "" && a.LinkedAt.After(p.CreatedAt) &&
+			(row.Status == proto.StatusWorking || row.State == proto.StateWorking || row.State == proto.StateNeedsYou)
+	})) {
+		return nil
+	}
+	return dispatchmatch.CoveredBy(s.makeOverlapMatch(ctx, 0, assistantwire.PlanOverlapCertaintyConfirmed, true, t).overlap, true)
 }
 
 func (s *Service) republishTodoPlan(ctx context.Context, todo Todo) {
@@ -148,11 +131,7 @@ func (s *Service) republishTodoPlan(ctx context.Context, todo Todo) {
 	if err != nil {
 		return
 	}
-	s.tasks.planEdits.acquire(p.ID)
-	if current, err := s.loadPlan(ctx, p.ID); err == nil {
-		s.publishTaskPlan(ctx, current)
-	}
-	s.tasks.planEdits.release(p.ID)
+	s.tasks.planBook.Republish(ctx, s.store(), p.ID, func(row db.TaskPlanRow) { s.publishTaskPlan(ctx, planFromRow(row)) })
 }
 
 func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
@@ -166,7 +145,13 @@ func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) 
 	cp := *p
 	copied := false
 	irreversible := p.State == planOpen && planOwnerStep(p.Tasks) == ownerStepIrreversible
-	s.todos.mu.RLock()
+	ids := make([]string, 0, len(p.Tasks))
+	for _, task := range p.Tasks {
+		if task.TodoID != "" {
+			ids = append(ids, task.TodoID)
+		}
+	}
+	recovered := s.todos.recoveredStarts(ids)
 	for i, task := range p.Tasks {
 		changed := false
 		if irreversible && task.Schedule != "" {
@@ -182,14 +167,10 @@ func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) 
 			}
 		}
 		if task.TodoID != "" && (task.Error != "" || task.ErrorCode != "" || task.WorkspaceError != nil || task.Start != nil) {
-			if todo := s.todos.todos[task.TodoID]; todo != nil {
-				closedClean := todo.DoneAt != nil && !todo.failedStart()
-				openClean := todo.DoneAt == nil && todo.StartError == "" && (todoHasStartedAgent(*todo) || todo.Supervision.state(*todo) == reviewParked || todo.Supervision.state(*todo) == reviewNeedsUser)
-				if closedClean || openClean {
-					task.Error, task.ErrorCode, task.ErrorArgs = "", "", nil
-					task.WorkspaceError, task.RetryWith, task.Start = nil, nil, nil
-					changed = true
-				}
+			if recovered[task.TodoID] {
+				task.Error, task.ErrorCode, task.ErrorArgs = "", "", nil
+				task.WorkspaceError, task.RetryWith, task.Start = nil, nil, nil
+				changed = true
 			}
 		}
 		if !changed {
@@ -201,7 +182,6 @@ func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) 
 		}
 		cp.Tasks[i] = task
 	}
-	s.todos.mu.RUnlock()
 	s.populatePlanPrerequisites(ctx, &cp, &copied)
 	if space, known := s.conversationSpace(ctx, p.Conversation); known {
 		cp.Space = space
@@ -212,6 +192,12 @@ func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) 
 		cp.Start = s.planStartPresentation(ctx, &cp)
 	}
 	return &cp
+}
+
+func (b *todoBook) recoveredStarts(ids []string) map[string]bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.RecoveredStarts(b.todos, ids)
 }
 
 // planStartPresentation keeps Start These Directly tied to a rule Start can actually remember. The start authorization
@@ -236,13 +222,7 @@ func (s *Service) planStartPresentation(ctx context.Context, p *TaskPlan) *assis
 }
 
 func (s *Service) retireOpenPlans(ctx context.Context, rotation string) {
-	st, ok := s.store().(interface {
-		RetireOpenPlans(context.Context, string, time.Time) ([]db.TaskPlanRow, error)
-	})
-	if !ok {
-		return
-	}
-	rows, err := st.RetireOpenPlans(ctx, rotation, time.Now().UTC())
+	rows, err := s.tasks.planBook.RetireOpen(ctx, s.store(), rotation)
 	if err != nil {
 		s.logf("idle plan retirement unavailable")
 		return
@@ -252,7 +232,7 @@ func (s *Service) retireOpenPlans(ctx context.Context, rotation string) {
 	}
 	for _, row := range rows {
 		s.logf("event=%s reason=%s plan=%s", taskPlanWithdrawnEvent, db.PlanRetirementReason(rotation), row.ID)
-		s.planPushOver(row.ID)
+		s.resolveCard(row.ID)
 		s.publishTaskPlan(ctx, planFromRow(row))
 	}
 }

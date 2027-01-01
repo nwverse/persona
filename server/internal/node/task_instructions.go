@@ -3,13 +3,12 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/pelletier/go-toml/v2"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 )
 
 func (n *Node) taskInstructionFile(text string) (string, error) {
@@ -20,22 +19,11 @@ func (n *Node) taskInstructionFile(text string) (string, error) {
 // keep the same rules in their first message; unknown support must never silently drop them.
 func (n *Node) taskClaudeChannel(ctx context.Context, launcher string) bool {
 	const marker = "persona-task-instruction-file"
-	probe, err := n.launcherProbe(ctx, launcher, "--append-system-prompt-file", marker)
+	probe, err := n.launcherConfig().Probe(ctx, launcher, "--append-system-prompt-file", marker)
 	if err != nil {
 		return nativeClaudeFile(launcher, probe.File)
 	}
-	if probe.Agent != "claude" {
-		return false
-	}
-	forwarded := false
-	for i, a := range probe.Args {
-		if a == "--append-system-prompt-file" && i+1 < len(probe.Args) && probe.Args[i+1] == marker {
-			forwarded = true
-		} else if strings.HasPrefix(a, "--append-system-prompt") || strings.HasPrefix(a, "--system-prompt") {
-			return false
-		}
-	}
-	return forwarded
+	return nodekit.ClaudeProbeAllowsTaskInstructions(probe.Agent, probe.Args, marker)
 }
 
 // taskCodexChannel reserves the dedicated channel for plain Codex starts whose configuration
@@ -45,11 +33,11 @@ func (n *Node) taskCodexChannel(ctx context.Context, launcher, cwd string, argv,
 		return false
 	}
 	// The generic launcher probe stubs codex and can hide a same-name function.
-	exe, home, configDir := n.codexStartCLI(ctx, argv, pane, nil, cwd)
+	exe, home, configDir := n.CodexStartCLI(ctx, argv, pane, nil, cwd)
 	if exe == "" || !filepath.IsAbs(home) || filepath.Clean(home) != filepath.Clean(n.codexHome()) || configDir != "" {
 		return false
 	}
-	if !codexConfigAllowsTaskInstructions(filepath.Join(home, "config.toml")) {
+	if !nodekit.CodexConfigAllowsTaskInstructions(filepath.Join(home, "config.toml")) {
 		return false
 	}
 	// Codex walks the ancestors of its physical working directory.
@@ -57,66 +45,19 @@ func (n *Node) taskCodexChannel(ctx context.Context, launcher, cwd string, argv,
 	if err != nil {
 		return false
 	}
-	return codexProjectAllowsTaskInstructions(cwd) && (resolved == cwd || codexProjectAllowsTaskInstructions(resolved))
-}
-
-func codexProjectAllowsTaskInstructions(dir string) bool {
-	for ; ; dir = filepath.Dir(dir) {
-		if !codexConfigAllowsTaskInstructions(filepath.Join(dir, ".codex", "config.toml")) {
-			return false
-		}
-		if filepath.Dir(dir) == dir {
-			break
-		}
-	}
-	return true
-}
-
-// codexConfigAllowsTaskInstructions allows a missing file or a readable TOML file without instruction overrides.
-func codexConfigAllowsTaskInstructions(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return os.IsNotExist(err)
-	}
-	if !info.Mode().IsRegular() {
-		return false
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return false
-	}
-	var config map[string]any
-	if err := toml.Unmarshal(raw, &config); err != nil || codexConfigHasInstructions(config) {
-		return false
-	}
-	profiles, _ := config["profiles"].(map[string]any)
-	for _, value := range profiles {
-		if profile, ok := value.(map[string]any); ok && codexConfigHasInstructions(profile) {
-			return false
-		}
-	}
-	return true
-}
-
-func codexConfigHasInstructions(config map[string]any) bool {
-	for _, key := range [...]string{"developer_instructions", "instructions", "model_instructions_file", "experimental_instructions_file"} {
-		if _, exists := config[key]; exists {
-			return true
-		}
-	}
-	return false
+	return nodekit.CodexProjectAllowsTaskInstructions(cwd) && (resolved == cwd || nodekit.CodexProjectAllowsTaskInstructions(resolved))
 }
 
 func codexTaskArgs(argv []string, instructions string) []string {
 	if instructions == "" {
 		return argv
 	}
-	return insertBeforeDashDash(argv, []string{"-c", codexTaskConfig(instructions)})
+	return codexstart.InsertBeforeDashDash(argv, []string{"-c", codexTaskConfig(instructions)})
 }
 
-func codexKeptTaskInstructions(st sessionState) string {
-	if st.TaskInstructionChannel == "codex" {
-		return st.TaskInstructions
+func codexKeptTaskInstructions(st record.View) string {
+	if st.TaskInstructionChannel() == "codex" {
+		return st.TaskInstructions()
 	}
 	return ""
 }
@@ -134,19 +75,4 @@ func codexTaskFlags(text string, q func(string) string) string {
 func codexTaskConfig(text string) string {
 	value, _ := json.Marshal(text)
 	return "developer_instructions=" + strings.ReplaceAll(string(value), "'", `\u0027`)
-}
-
-// A resumed fallback already has its rules in history. A formerly dedicated policy
-// must enter the explicit continuation once; a bare Resume cannot start a policy-only turn.
-func taskResumeFallback(ctx context.Context, prompt, rules string, resume bool, previousChannel string) (string, error) {
-	if !resume {
-		return nodekit.TaskFallback(prompt, rules), nil
-	}
-	if previousChannel == "" {
-		return prompt, nil
-	}
-	if strings.TrimSpace(prompt) == "" {
-		return "", refusal("task_instructions_resume", i18n.T(i18n.From(ctx), "rpc-errors.task_instructions_resume"), nil)
-	}
-	return nodekit.TaskFallback(prompt, rules), nil
 }

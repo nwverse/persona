@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -111,12 +114,12 @@ func TestFeishuAgentDoneBlockedTaskStory(t *testing.T) {
 	}
 	ft.s.todos.mu.Lock()
 	current := ft.s.todos.todos[todo.ID]
-	current.Brief = &TaskBrief{briefRecord: briefRecord{Goal: "Restore owner sign-in", Reason: "The release is waiting"}}
+	current.Brief = &briefs.TaskBrief{BriefRecord: briefs.BriefRecord{Goal: "Restore owner sign-in", Reason: "The release is waiting"}}
 	current.StateRevision = 12
 	ft.s.todos.mu.Unlock()
 	sess := agentSession()
 	sess.Work = &proto.WorkState{Phase: proto.WorkBlocked, Line: "Need the owner to approve access"}
-	head, text := doneAlertIn(i18n.En, sess, false)
+	head, text := donealert.In(i18n.En, sess, false, replyAsk(sess), interruptedSummary, turnrecovery.CleanWorkerProcessExit(sess))
 	notice := pureCoreJSON[struct {
 		Goal           string `json:"goal"`
 		WhyNow         string `json:"why_now"`
@@ -260,7 +263,7 @@ func TestFeishuAgentDoneLayeringDefaultOff(t *testing.T) {
 		answerAgentDoneBotFeatures(ft, FeishuFeatures{Main: true, Cards: true, Sync: true, Pushes: true})
 		sess := agentSession()
 		sess.Agent = "agy"
-		head, text := doneAlertIn(i18n.ZhHans, sess, false)
+		head, text := donealert.In(i18n.ZhHans, sess, false, replyAsk(sess), interruptedSummary, turnrecovery.CleanWorkerProcessExit(sess))
 		ft.s.feishuAgentDone("mac", sess, head, text, "Mac", false)
 		if got := ft.f.appParams(AppFeishu, FeishuStatusGet); len(got) == 0 {
 			t.Fatal("feishuAgentDone did not check bot features")
@@ -275,7 +278,7 @@ func TestFeishuAgentDoneLayeringDefaultOff(t *testing.T) {
 		sess := agentSession()
 		sess.Title = "⚠️ Fix flaky test"
 		sess.LastText = "All tests green."
-		head, text := doneAlertIn(i18n.En, sess, false)
+		head, text := donealert.In(i18n.En, sess, false, replyAsk(sess), interruptedSummary, turnrecovery.CleanWorkerProcessExit(sess))
 		ft.s.feishuAgentDone("mac", sess, head, text, "Mac", false)
 		if got := ft.f.appParams(AppFeishu, FeishuPost); len(got) != 0 {
 			t.Fatalf("alert-titled normal completion posted %d cards with agent_done=false, want 0: %+v", len(got), got)

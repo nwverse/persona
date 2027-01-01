@@ -54,7 +54,7 @@ func (w *botWorld) topicsOn(t *testing.T, chats ...string) {
 	}
 }
 
-// botStarted waits for the two calls each bot start makes in the background (restartBotLocked: turning the bot on, new
+// botStarted waits for the two calls each bot start makes in the background (restartBot: turning the bot on, new
 // credentials, a restart; pairing and other settings changes do not start it): the read of its own identity (GET
 // /bot/v3/info, #14219) and the long connection's first attempt (POST /callback/ws/endpoint, which fails in tests,
 // #14986). A count of the calls the bot makes taken before they end would count them as calls a message caused; where
@@ -64,7 +64,7 @@ func (w *botWorld) botStarted(t *testing.T) {
 	t.Helper()
 	eventually(t, 5*time.Second, "the bot's start-up calls", func() bool {
 		w.h.bots.mu.Lock()
-		read, conn := w.h.bots.info.OpenID != "", w.h.bots.conn
+		read, conn := w.h.bots.link.Info().OpenID != "", w.h.bots.link.Current()
 		w.h.bots.mu.Unlock()
 		return read && conn != nil && !conn.State().Since.IsZero()
 	})
@@ -530,25 +530,6 @@ func TestBotChatAllowedWithTopicChats(t *testing.T) {
 	}
 }
 
-func TestTopicsCommandText(t *testing.T) {
-	needsLarkModule(t)
-	bot := []botcard.Mention{{Key: "@_user_1", Name: "Persona"}}
-	for _, c := range []struct {
-		text     string
-		on, isIt bool
-	}{
-		{"/topics", true, true}, {"/Topics on", true, true}, {"  /topics off ", false, true}, {"／topics", true, true},
-		{"/话题群", true, true}, {"/话题群 关", false, true}, {"@_user_1 /topics", true, true}, {"@Persona /topics off", false, true},
-		{"/topics now", false, false}, {"/topics off now", false, false}, {"/topicsoff", false, false}, {"topics", false, false},
-		{"@_user_1 请 /topics", false, false}, {"/new", false, false}, {"", false, false},
-	} {
-		cmd, isIt := topicsCmd(c.text, bot)
-		if on := cmd == topicsOn || cmd == topicsHome; on != c.on || isIt != c.isIt { // "home" is on too
-			t.Errorf("topicsCmd(%q) on = %v, %v; want %v, %v", c.text, on, isIt, c.on, c.isIt)
-		}
-	}
-}
-
 // An owner's topic message the assistant cannot take is answered that it could not be sent, in the topic.
 func TestTopicMessageWhileTheAssistantIsAwayIsAnsweredInTheTopic(t *testing.T) {
 	needsLarkModule(t)
@@ -665,7 +646,7 @@ func TestTopicsCommandIsInForceForTheNextMessage(t *testing.T) {
 	needsLarkModule(t)
 	w := newBotWorld(t)
 	w.pair(t)
-	api := w.h.bots.api
+	api := w.h.bots.link.Client()
 	at := func(id, text, thread string) []string { // the list at the moment the next message is let go
 		var seen []string
 		ev := groupEvent(id, "ou_me", text, topicChat, thread)

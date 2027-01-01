@@ -9,6 +9,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -307,15 +309,14 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 			return ok && got.Delegating
 		})
 
-		e.s.fleet.mu.Lock()
-		p := e.s.fleet.interactions[ix.ID]
-		p.route.ladder = []string{"lead1"} // single rung so escalateCardWake falls back to in-app controls
-		heldAt := p.route.held
-		e.s.fleet.mu.Unlock()
+		if !cardbooktest.Move(&e.s.fleet.cards, ix.ID, "lead1", "server") { // single rung so escalateCardWake falls back to in-app controls
+			t.Fatal("the card did not wait with lead1")
+		}
+		heldAt, _ := cardbooktest.RungHeld(t, &e.s.fleet.cards, ix.ID)
 
-		wake := cardWake{
+		wake := relay.CardWake{
 			To: "lead1",
-			Msg: relayMsg{
+			Msg: relay.Message{
 				Card:       ix.ID,
 				CardRouted: true,
 				At:         heldAt,
@@ -329,9 +330,7 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 		}
 
 		// Re-announce the same card (e.g., runtime resync): must stay app-only, 0 pushes.
-		e.s.fleet.mu.Lock()
-		delete(e.s.fleet.interactions, ix.ID)
-		e.s.fleet.mu.Unlock()
+		e.s.fleet.cards.TakeID(ix.ID)
 		cancel()
 		answerOf(t, done)
 
@@ -368,10 +367,8 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 				Kind: proto.IxPermission, ToolName: "Bash", Summary: "ls",
 				CreatedAt: now, ExpiresAt: now.Add(2 * time.Hour),
 			}
-			ft.s.fleet.mu.Lock()
-			ft.s.ixMapLocked()[inApp.ID] = &pending{ix: inApp, told: true, done: make(chan proto.Resolution, 1)}
-			ft.s.fleet.mu.Unlock()
-			ft.s.armPendingReminder(inApp)
+			pendCard(ft.s, cardbooktest.Card{Ix: inApp, Told: true})
+			ft.s.ArmPendingReminder(inApp)
 			elapse(pendingReminderDelay + time.Second)
 			if got := ft.pushesOf(assistantwire.NotifyInput, 1, 0); len(got) != 0 {
 				t.Fatalf("unpushed in-app card fired %d reminder pushes, want 0", len(got))
@@ -383,13 +380,10 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 				Kind: proto.IxPermission, ToolName: "Bash", Summary: "git push --force",
 				CreatedAt: now, ExpiresAt: now.Add(2 * time.Hour),
 			}
-			ft.s.fleet.mu.Lock()
-			ft.s.ixMapLocked()[escIx.ID] = &pending{
-				ix:    escIx,
-				route: &askRoute{todo: "todo_1", machine: "server", ladder: []string{"lead1"}, routedAt: now, since: now, held: now},
-				done:  make(chan proto.Resolution, 1),
-			}
-			ft.s.fleet.mu.Unlock()
+			pendCard(ft.s, cardbooktest.Card{
+				Ix:    escIx,
+				Route: cardbooktest.HeldBy("todo_1", "server", []string{"server"}, []string{"lead1"}, now),
+			})
 			ft.s.ringAsks("todo_1", []string{escIx.ID}, &proto.Delegate{Reason: "Rewrites shared history"}, escalation{
 				level:    assistantwire.LevelP0,
 				whyOwner: whyIrreversible,
@@ -398,7 +392,7 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 			if got := ft.pushesOf(assistantwire.NotifyInput, 1, 0); len(got) != 1 {
 				t.Fatalf("initial escalated pushes = %d, want 1", len(got))
 			}
-			ft.s.armPendingReminder(escIx)
+			ft.s.ArmPendingReminder(escIx)
 			elapse(pendingReminderDelay + time.Second)
 			if got := ft.pushesOf(assistantwire.NotifyInput, 2, 0); len(got) != 2 {
 				t.Fatalf("escalated card reminder pushes = %d, want 2 (initial + 1 reminder)", len(got))
@@ -555,13 +549,11 @@ func TestStaleClaimedOrToldPermissionDoesNotPush(t *testing.T) {
 		// Claimed supervised permission.
 		claimed := askPermission("ix_race_claimed", "worker-1")
 		claimed.CreatedAt = now
-		e.s.fleet.mu.Lock()
-		e.s.ixMapLocked()[claimed.ID] = &pending{ix: claimed, claimed: true, done: make(chan proto.Resolution, 1)}
-		e.s.fleet.mu.Unlock()
+		pendCard(e.s, cardbooktest.Card{Ix: claimed, Claimed: true})
 		if !e.s.routeAsk(claimed) {
 			t.Fatal("routeAsk returned false for an already-claimed card")
 		}
-		e.s.announce(claimed)
+		e.s.Announce(claimed)
 
 		// Gone (cancelled) supervised permission.
 		gone := askPermission("ix_race_gone", "worker-1")
@@ -569,7 +561,7 @@ func TestStaleClaimedOrToldPermissionDoesNotPush(t *testing.T) {
 		if !e.s.routeAsk(gone) {
 			t.Fatal("routeAsk returned false for a cancelled/missing supervised card")
 		}
-		e.s.announce(gone)
+		e.s.Announce(gone)
 
 		e.settle()
 		if e.pushesOf(claimed.ID) != 0 || e.pushesOf(gone.ID) != 0 {
@@ -587,28 +579,26 @@ func TestStaleClaimedOrToldPermissionDoesNotPush(t *testing.T) {
 		cases := []struct {
 			name string
 			ix   proto.Interaction
-			live *pending
+			live cardbooktest.Card
 		}{
 			{
 				name: "claimed",
 				ix:   proto.Interaction{ID: "ix_tell_claimed", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
-				live: &pending{ix: proto.Interaction{ID: "ix_tell_claimed", CreatedAt: now}, claimed: true},
+				live: cardbooktest.Card{Ix: proto.Interaction{ID: "ix_tell_claimed", CreatedAt: now}, Claimed: true},
 			},
 			{
 				name: "already_told",
 				ix:   proto.Interaction{ID: "ix_tell_told", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
-				live: &pending{ix: proto.Interaction{ID: "ix_tell_told", CreatedAt: now}, told: true},
+				live: cardbooktest.Card{Ix: proto.Interaction{ID: "ix_tell_told", CreatedAt: now}, Told: true},
 			},
 			{
 				name: "superseded_created_at",
 				ix:   proto.Interaction{ID: "ix_tell_old", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash", CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
-				live: &pending{ix: proto.Interaction{ID: "ix_tell_old", CreatedAt: now.Add(time.Second)}},
+				live: cardbooktest.Card{Ix: proto.Interaction{ID: "ix_tell_old", CreatedAt: now.Add(time.Second)}},
 			},
 		}
 		for _, tc := range cases {
-			e.s.fleet.mu.Lock()
-			e.s.ixMapLocked()[tc.ix.ID] = tc.live
-			e.s.fleet.mu.Unlock()
+			pendCard(e.s, tc.live)
 			e.s.tell(tc.ix)
 		}
 		e.settle()
@@ -634,13 +624,10 @@ func TestAskTickEmptyLadderAndQuietNoticeRefusedDoNotPushInternalPermission(t *t
 			Kind: proto.IxPermission, ToolName: "Bash", Summary: "git status",
 			CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 		}
-		e.s.fleet.mu.Lock()
-		e.s.ixMapLocked()[ix.ID] = &pending{
-			ix:    ix,
-			route: &askRoute{todo: e.todo.ID, machine: "server", ladder: nil, routedAt: now, since: now, held: now},
-			done:  make(chan proto.Resolution, 1),
-		}
-		e.s.fleet.mu.Unlock()
+		pendCard(e.s, cardbooktest.Card{
+			Ix:    ix,
+			Route: cardbooktest.HeldBy(e.todo.ID, "server", nil, nil, now),
+		})
 
 		e.s.askTick(now.Add(time.Minute))
 		e.noticeWith("lead1", "interaction_id="+ix.ID)
@@ -657,7 +644,7 @@ func TestAskTickEmptyLadderAndQuietNoticeRefusedDoNotPushInternalPermission(t *t
 	t.Run("quietNoticeRefused_skips_routed_and_reroutes_internal_permissions", func(t *testing.T) {
 		e := newRouteEnv(t, nil, false)
 		on := true
-		setSettings(t, e.s, func(v *Settings) { v.MainTasksQuiet = &on })
+		setSettings(t, e.s, func(v *Settings) { v.TaskQuiet.Turn(on) })
 		now := time.Now().UTC()
 
 		// 1. Already supervisor-routed card referenced by msg.Card: must not push.
@@ -667,14 +654,11 @@ func TestAskTickEmptyLadderAndQuietNoticeRefusedDoNotPushInternalPermission(t *t
 			Delegating: true,
 			CreatedAt:  now, ExpiresAt: now.Add(time.Hour),
 		}
-		e.s.fleet.mu.Lock()
-		e.s.ixMapLocked()[routedIx.ID] = &pending{
-			ix:    routedIx,
-			route: &askRoute{todo: e.todo.ID, machine: "server", ladder: []string{"conv1"}, routedAt: now, since: now, held: now},
-			done:  make(chan proto.Resolution, 1),
-		}
-		e.s.fleet.mu.Unlock()
-		e.s.quietNoticeRefused(context.Background(), relayMsg{From: e.todo.ID, State: "needs", Card: routedIx.ID})
+		pendCard(e.s, cardbooktest.Card{
+			Ix:    routedIx,
+			Route: cardbooktest.HeldBy(e.todo.ID, "server", []string{"server"}, []string{"conv1"}, now),
+		})
+		e.s.quietNoticeRefused(context.Background(), relay.Message{From: e.todo.ID, State: "needs", Card: routedIx.ID})
 
 		// 2. Unrouted internal permission found via newestTaskCard (empty msg.Card): must hand to reviewer, not push.
 		internalIx := proto.Interaction{
@@ -682,19 +666,15 @@ func TestAskTickEmptyLadderAndQuietNoticeRefusedDoNotPushInternalPermission(t *t
 			Kind: proto.IxPermission, ToolName: "Bash", Summary: "go vet ./...",
 			CreatedAt: now.Add(time.Second), ExpiresAt: now.Add(time.Hour),
 		}
-		e.s.fleet.mu.Lock()
-		e.s.ixMapLocked()[internalIx.ID] = &pending{ix: internalIx, done: make(chan proto.Resolution, 1)}
-		e.s.fleet.mu.Unlock()
-		e.s.quietNoticeRefused(context.Background(), relayMsg{From: e.todo.ID, State: "needs"})
+		pendCard(e.s, cardbooktest.Card{Ix: internalIx})
+		e.s.quietNoticeRefused(context.Background(), relay.Message{From: e.todo.ID, State: "needs"})
 		e.noticeWith("conv1", "interaction_id="+internalIx.ID)
 
 		// A newer internal question nobody reviewed waits in the app: it never rings, and does not hide the card below.
 		unreviewed := proto.Interaction{ID: "ix_quiet_unreviewed", MachineID: "mac", SessionID: "worker-2", Kind: proto.IxQuestion, ToolName: "ask_user",
 			ToolInput: json.RawMessage(`{"decision_scope":"internal"}`), CreatedAt: now.Add(3 * time.Second), ExpiresAt: now.Add(time.Hour)}
-		e.s.fleet.mu.Lock()
-		e.s.ixMapLocked()[unreviewed.ID] = &pending{ix: unreviewed, done: make(chan proto.Resolution, 1)}
-		e.s.fleet.mu.Unlock()
-		e.s.quietNoticeRefused(context.Background(), relayMsg{From: e.todo.ID, State: "needs", Card: unreviewed.ID})
+		pendCard(e.s, cardbooktest.Card{Ix: unreviewed})
+		e.s.quietNoticeRefused(context.Background(), relay.Message{From: e.todo.ID, State: "needs", Card: unreviewed.ID})
 
 		// 3. Genuine six-class outward permission on quiet task still pushes classified when notice refused.
 		outwardIx := proto.Interaction{
@@ -702,10 +682,8 @@ func TestAskTickEmptyLadderAndQuietNoticeRefusedDoNotPushInternalPermission(t *t
 			Kind: proto.IxPermission, ToolName: "mail_send", OutwardWrite: true,
 			CreatedAt: now.Add(2 * time.Second), ExpiresAt: now.Add(time.Hour),
 		}
-		e.s.fleet.mu.Lock()
-		e.s.ixMapLocked()[outwardIx.ID] = &pending{ix: outwardIx, done: make(chan proto.Resolution, 1)}
-		e.s.fleet.mu.Unlock()
-		e.s.quietNoticeRefused(context.Background(), relayMsg{From: e.todo.ID, State: "needs"}) // an older manager's notice: no card named
+		pendCard(e.s, cardbooktest.Card{Ix: outwardIx})
+		e.s.quietNoticeRefused(context.Background(), relay.Message{From: e.todo.ID, State: "needs"}) // an older manager's notice: no card named
 		waitFor(t, "quiet refused outward permission pushed", func() bool { return e.pushesOf(outwardIx.ID) == 1 })
 		waitFor(t, "quiet refused outward recorded as outbound_write", func() bool {
 			return cardsToday(t, e.s)[cardOutboundWrite].N == 1
@@ -1024,7 +1002,7 @@ func TestFeishuDirectNonSixClassPermissionPostsDirectCardWithoutPhonePush(t *tes
 	if ft.s.inputCardSource(ix, false) != cardAgentPermission {
 		t.Fatalf("fixture source = %q, want %q", ft.s.inputCardSource(ix, false), cardAgentPermission)
 	}
-	if !ft.s.nonMainAssistantPermission(ctx, ix) || !ft.s.feishuCardWanted(ctx, ix) {
+	if !mirrorsFor(ft.s).NonMain(ctx, ix) || !ft.s.feishuCardWanted(ctx, ix) {
 		t.Fatal("fixture is not an eligible direct write approval")
 	}
 

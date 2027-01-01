@@ -217,42 +217,28 @@ struct AssistantFullSearch: View {
     }
 
     private var bar: some View {
-        HStack(spacing: Theme.Space.m) {
-            HStack(spacing: Theme.Space.s) {
-                ThemedIcon(Theme.Icon.search).foregroundStyle(.secondary)
-                let placeholder = switch scope {
-                case .chats: String(localized: "Search Chats [Assistant Sidebar 55c9e4]")
-                case .agents: String(localized: "Search Agents [Full Search]")
-                case .places: String(localized: "Jump to Page or Space…")
-                }
-                TextField(placeholder, text: $query)
-                    .font(Theme.Font.body)
-                    .focused($focused)
-                    .submitLabel(.search)
-                    .autocorrectionDisabled()
-                    .accessibilityIdentifier("full-search-field")
-                if !query.isEmpty {
-                    // Hit as a finger-sized square over the field's end, the glyph where it was (#6577).
-                    Button { query = "" } label: { ThemedIcon(Theme.Icon.clear).foregroundStyle(.tertiary).tapTargetOutset(.all) }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Clear Search")
-                        .accessibilityIdentifier("full-search-clear")
-                }
-            }
-            .padding(.horizontal, Theme.Space.l)
-            .scaledFrame(minHeight: Theme.Size.tapTarget)
-            .modifier(ComposerSurface())
+        let placeholder = switch scope {
+        case .chats: String(localized: "Search Chats [Assistant Sidebar 55c9e4]")
+        case .agents: String(localized: "Search Agents [Full Search]")
+        case .places: String(localized: "Jump to Page or Space…")
+        }
+        return HStack(spacing: Theme.Space.m) {
+            SearchCapsuleField(
+                prompt: placeholder,
+                text: $query,
+                focused: $focused,
+                surface: .composer(minHeight: Theme.Size.tapTarget),
+                horizontalPadding: Theme.Space.l,
+                font: Theme.Font.body,
+                clearTarget: .outset,
+                fieldID: "full-search-field",
+                clearID: "full-search-clear"
+            )
             Button { dismiss() } label: {
-                ThemedIcon(Theme.Icon.close)
-                    .font(Theme.Font.heading)
-                    .foregroundStyle(Color.primary)
-                    .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
-                    .modifier(ComposerSurface())
+                ChromeCircleLabel(symbol: Theme.Icon.close, style: .composer, metrics: .topBar)
             }
-            .buttonStyle(.plain)
+            .chromeCircleControl(label: String(localized: "Close"), id: "full-search-close")
             .keyboardShortcut(.cancelAction) // Esc: a cover has no swipe down
-            .accessibilityLabel("Close")
-            .accessibilityIdentifier("full-search-close")
         }
         .padding(.horizontal, Theme.Space.l)
         .padding(.top, Theme.Space.s)

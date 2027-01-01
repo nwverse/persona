@@ -11,6 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
 	"github.com/nwverse/persona/server/internal/assistant/parkwaitguard"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/db"
@@ -27,21 +30,6 @@ const (
 	parkDelayOptionAgree = "park_delay_agree"
 	parkDelayOptionNow   = "park_delay_now"
 )
-
-// parkDelayState is the original park kept on the consent review. The arguments already passed readPark, so answering
-// the card never re-reads model input or invents a new deadline after a restart. ConsumedAt makes a repeated answer
-// idempotent and records that this exact consent round produced (or refused) the park.
-type parkDelayState struct {
-	Reason    string        `json:"reason"`
-	Until     time.Time     `json:"until"`
-	WaitingOn string        `json:"waiting_on"`
-	Evidence  *ParkEvidence `json:"evidence"`
-	// Supervisor is the conversation that submitted the original park; the consent review is still its decision.
-	Supervisor string     `json:"supervisor,omitempty"`
-	Choice     string     `json:"choice,omitempty"`
-	ConsumedAt *time.Time `json:"consumed_at,omitempty"`
-	DidPark    bool       `json:"did_park,omitempty"`
-}
 
 const parkDelayCheck = "park_delay_consent"
 
@@ -65,7 +53,7 @@ func prepareInternalDateEvidence(reason, waitingOn string, input *ParkEvidence) 
 	}
 	e := input
 	if e != nil {
-		e = e.clone()
+		e = e.Clone()
 	} else {
 		e = &ParkEvidence{}
 	}
@@ -89,7 +77,7 @@ func internalParkDelay(p Parked) bool {
 func taskHasActiveBoundWake(t Todo, now time.Time) bool {
 	r := latestAgentWaitReview(t)
 	aw := r != nil && taskapp.AgentWaitActive(r.AgentWait.Outcome, r.AgentWait.WakeSentAt, r.Until, now, r.AgentWait.Fallback, r.WatchStopped)
-	p := t.Supervision.parking()
+	p := t.Supervision.Parking()
 	return parkwaitguard.ActiveBoundWake(t.RemindAt != nil && t.RemindAt.After(now), aw, p != nil && p.Evidence != nil && p.Evidence.Kind == "watch" && !p.WatchStopped)
 }
 
@@ -130,7 +118,7 @@ func parkDelayDecisionForLang(l i18n.Lang, p Parked, due time.Time, loc *time.Lo
 // stuck task and nobody committed to it, so while the task still has it, it does not count: nearly every overnight
 // postponement would pass it. A due given to task_plan, kept from the to-do, or moved since, counts.
 func committedDue(t Todo, plan *TaskPlan, loc *time.Location) time.Time {
-	by, ok := t.dueBy(loc)
+	by, ok := t.DueBy(loc)
 	if plan != nil && slices.ContainsFunc(plan.Tasks, func(pt PlanTask) bool {
 		return pt.TodoID == t.ID && pt.DueSource == dueAuto && pt.Due == todoDueString(t)
 	}) || !ok {
@@ -142,13 +130,13 @@ func committedDue(t Todo, plan *TaskPlan, loc *time.Location) time.Time {
 // autonomousParkDelay reports whether self's internal date park p of supervised task t parks with no owner card (under
 // autonomous, for a trusted supervisor, within parkconsent.Autonomous's limits), rewording a consent wake the hub filled in.
 func (s *Service) autonomousParkDelay(ctx context.Context, self string, t Todo, p *Parked) bool {
-	if eff := s.settings(ctx); t.Supervision == nil || !eff.autonomousOn() || !s.isTrustedSupervisorID(ctx, eff, self) {
+	if eff := s.settings(ctx); t.Supervision == nil || !eff.Permissions.Autonomous() || !s.isTrustedSupervisorID(ctx, eff, self) {
 		return false // an unsupervised task takes the guided path, which refuses its park
 	}
 	if plan, _ := s.loadPlan(ctx, t.PlanID); !parkconsent.Autonomous(p.Until, time.Now(), committedDue(t, plan, s.location(ctx)), internalParkChain(t.Supervision)) {
 		return false
 	} else if p.Evidence != nil && p.Evidence.Wake == parkconsent.ConsentWake {
-		p.Evidence = p.Evidence.clone()
+		p.Evidence = p.Evidence.Clone()
 		p.Evidence.Wake = parkconsent.AutonomousWake
 	}
 	return true
@@ -156,8 +144,8 @@ func (s *Service) autonomousParkDelay(ctx context.Context, self string, t Todo, 
 
 // internalParkChain counts the internal date parks ending v's reviews while it is still parked (nil v: none).
 func internalParkChain(v *Supervision) (n int) {
-	for r := v.parking(); r != nil && n < len(v.Reviews); n++ {
-		if r = &v.Reviews[len(v.Reviews)-1-n]; r.Verdict != reviewParked || !internalParkDelay(Parked{Reason: r.Reason, WaitingOn: r.WaitingOn, Evidence: r.Evidence}) {
+	for r := v.Parking(); r != nil && n < len(v.Reviews); n++ {
+		if r = &v.Reviews[len(v.Reviews)-1-n]; r.Verdict != todobook.ReviewParked || !internalParkDelay(Parked{Reason: r.Reason, WaitingOn: r.WaitingOn, Evidence: r.Evidence}) {
 			break
 		}
 	}
@@ -166,18 +154,18 @@ func internalParkChain(v *Supervision) (n int) {
 
 // pendingParkDelay returns the unconsumed consent on v's latest review.
 func pendingParkDelay(v *Supervision) (*TaskReview, *parkDelayState) {
-	if v == nil || v.State != reviewNeedsUser || len(v.Reviews) == 0 {
+	if v == nil || v.State != todobook.ReviewNeedsUser || len(v.Reviews) == 0 {
 		return nil, nil
 	}
 	r := &v.Reviews[len(v.Reviews)-1]
-	if r.Verdict != reviewNeedsUser || r.ParkDelay == nil || r.ParkDelay.ConsumedAt != nil {
+	if r.Verdict != todobook.ReviewNeedsUser || r.ParkDelay == nil || r.ParkDelay.ConsumedAt != nil {
 		return nil, nil
 	}
 	return r, r.ParkDelay
 }
 
 // parkDelayOptionID maps the label chosen on this ask to its stable option id.
-func parkDelayOptionID(a *acceptAsk, label string) string {
+func parkDelayOptionID(a *acceptance.Ask, label string) string {
 	for i := 0; a != nil && i < len(a.Options); i++ {
 		if a.Options[i].Label == label {
 			return string(a.Options[i].ID)
@@ -189,7 +177,7 @@ func parkDelayOptionID(a *acceptAsk, label string) string {
 // decideParkDelay handles an explicit answer to the internal-delay consent. The decision row and answered ask are
 // already committed by the ordinary option/text path. Unlike an ordinary needs_user answer, nothing is relayed to
 // the worker: agreeing appends the requested park, and every other answer returns the task to its supervisor now.
-func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptAsk, label string, told bool) error {
+func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptance.Ask, label string, told bool) error {
 	r, pending := pendingParkDelay(t.Supervision)
 	if r == nil || !r.At.Equal(a.AskedAt) {
 		return errParkDelayNotPending
@@ -213,24 +201,24 @@ func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptAsk, lab
 		if agree {
 			// Append the park first, then mark the consent on its own review by identity. Appending may reallocate
 			// v.Reviews, so cp cannot be used after that point.
-			park := Parked{Reason: cp.Reason, Until: cp.Until, WaitingOn: cp.WaitingOn, Evidence: cp.Evidence.clone()}
-			reading := &parkWaitReading{Blocker: normalizeParkBlocker(park.Reason), Kind: park.Evidence.Kind,
+			park := Parked{Reason: cp.Reason, Until: cp.Until, WaitingOn: cp.WaitingOn, Evidence: cp.Evidence.Clone()}
+			reading := &parkWaitReading{Blocker: parkwatch.NormalizeBlocker(park.Reason), Kind: park.Evidence.Kind,
 				Target: strings.TrimSpace(park.Evidence.Target), Count: 1}
-			pr := TaskReview{At: now, Verdict: reviewParked, Reason: park.Reason, Until: park.Until,
-				WaitingOn: park.WaitingOn, Parks: 1, WaitReading: reading, Evidence: park.Evidence.clone()}
+			pr := TaskReview{At: now, Verdict: todobook.ReviewParked, Reason: park.Reason, Until: park.Until,
+				WaitingOn: park.WaitingOn, Parks: 1, WaitReading: reading, Evidence: park.Evidence.Clone()}
 			if pr.Evidence != nil {
 				pr.Evidence.RecordedBy = cp.Supervisor
 				if pr.Evidence.WakeOn != nil {
-					pr.Evidence.WakeOn.After(v.lastParkWakeOn())
+					pr.Evidence.WakeOn.After(v.LastParkWakeOn())
 				}
 			}
 			v.Reviews = append(v.Reviews, pr)
-			v.State = reviewParked
+			v.State = todobook.ReviewParked
 			cr = &v.Reviews[len(v.Reviews)-2]
 		} else {
 			v.State = ""
 			if v.Round > 0 {
-				v.State = reviewRework
+				v.State = todobook.ReviewRework
 			}
 		}
 		cr.ParkDelay.Choice = choice
@@ -247,7 +235,7 @@ func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptAsk, lab
 	s.todoPushOver(t.ID)
 	if agree {
 		if cur, ok := s.todoNow(t.ID); ok {
-			if park := cur.Supervision.parking(); park != nil && park.Evidence != nil && park.Evidence.Kind == "watch" {
+			if park := cur.Supervision.Parking(); park != nil && park.Evidence != nil && park.Evidence.Kind == "watch" {
 				s.startParkWatchSweep(context.WithoutCancel(ctx), now)
 			}
 		}
@@ -255,10 +243,13 @@ func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptAsk, lab
 	}
 	// "Do it now", another option, or free text: no park. The ordinary check-decided signal is the immediate handback
 	// to the supervisor (its prompt says the answer was not sent to the Agent).
-	g := superviseSignal{Todo: t.ID, Kind: sigCheck, Report: checkDecidedReport,
-		Key: checkDecidedReport + "@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Detail: choice,
+	g := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigCheck, Report: supervisequeue.CheckDecidedReport,
+		Key: supervisequeue.CheckDecidedReport + "@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Detail: choice,
 		Decision: s.signalDecision(ctx, a), Told: told}
-	if ag := scheduleAgent(t); ag.SessionID != "" {
+	if imgs, _, _ := taskapp.DecisionReplyImagesFromContext(ctx); len(imgs) > 0 {
+		g.DecisionImageAskKey = taskapp.DecisionReplyAskKey(a.AskedAt)
+	}
+	if ag := todobook.ScheduledAgent(t); ag.SessionID != "" {
 		g.Machine, g.Session = ag.MachineID, ag.SessionID
 	}
 	if s.agentSupervised(t) {

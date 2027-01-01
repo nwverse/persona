@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // What can be done with one inbox item besides reading it (docs/assistant/inbox.md): AI Draft Reply (a reply in the user's voice,
@@ -15,7 +16,7 @@ struct InboxActionBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             if let s = item.lineSummary, !s.isEmpty {
-                (Text(Image(systemName: Theme.Icon.ai)).foregroundStyle(Theme.ai) + Text(" " + s))
+                (Text(Theme.Icon.image(Theme.Icon.ai)).foregroundStyle(Theme.ai) + Text(" " + s))
                     .font(Theme.Font.secondary)
                     .lineLimit(3)
                     .lookUpWords(plain: "\u{FFFC} " + s) // the mark is one attachment character (#10977)
@@ -84,6 +85,16 @@ struct InboxActionBar: View {
 
 // MARK: - AI Draft Reply
 
+/// Submission gate for `InboxDraftSheet`: the list row's folded four-line preview never sends directly; the sheet
+/// shows the full text and requires a selected available sender whenever the item offers sender options (U1 A2).
+nonisolated enum InboxDraftSendGate {
+    static func canSend(text: String, hasKeptChanges: Bool, eligibleSenders: Bool, senderCanSend: Bool, loading: Bool) -> Bool {
+        if loading { return false }
+        if eligibleSenders, !senderCanSend { return false }
+        return hasKeptChanges || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 /// The drafted reply, editable; Rewrite asks again with an instruction; Send replies in the Feishu chat or by mail and
 /// files the item as done.
 struct InboxDraftSheet: View {
@@ -106,6 +117,15 @@ struct InboxDraftSheet: View {
     private var proposed: [InboxItem.DocChange] { item.agentDraft == nil ? [] : item.agent?.changes ?? [] }
     private var eligibleSenders: Bool { keptChanges.isEmpty && OutboundSenderRules.isEligibleInboxItem(item) }
     private var senderTaskKey: String { "\(item.key)|\(eligibleSenders)|\(OutboundSendersCache.shared.revision)" }
+    private var canSend: Bool {
+        InboxDraftSendGate.canSend(
+            text: text,
+            hasKeptChanges: !keptChanges.isEmpty,
+            eligibleSenders: eligibleSenders,
+            senderCanSend: senderState.canSend,
+            loading: loading
+        )
+    }
 
     var body: some View {
         NavigationStack {
@@ -166,7 +186,7 @@ struct InboxDraftSheet: View {
                     Button { Task { await send() } } label: {
                         Text("Send").lineLimit(1)
                     }
-                    .disabled(loading || (eligibleSenders && !senderState.canSend) || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && keptChanges.isEmpty)
+                    .disabled(!canSend)
                 }
             }
             .task(id: senderTaskKey) {
@@ -184,7 +204,7 @@ struct InboxDraftSheet: View {
     private func agentNote(_ a: InboxItem.Agent) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             if let note = a.note, !note.isEmpty {
-                (Text(Image(systemName: Theme.Icon.ai)).foregroundStyle(Theme.accent) + Text(" " + note))
+                (Text(Theme.Icon.image(Theme.Icon.ai)).foregroundStyle(Theme.accent) + Text(" " + note))
                     .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(4)
             }
             if let key = a.sessionKey {
@@ -278,7 +298,7 @@ struct InboxDraftSheet: View {
     }
 
     private func send() async {
-        guard !eligibleSenders || senderState.canSend else { return }
+        guard canSend else { return }
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let it = item, changes = keptChanges
         let selected = eligibleSenders ? senderState.effectiveSelected : nil

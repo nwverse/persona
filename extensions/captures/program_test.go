@@ -73,7 +73,7 @@ func startProgram(t *testing.T, h *programHub, adjust func(*wire.InitializeParam
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		return h.records.RecordsCommit(t.Context(), ext.RecordBatch{RequestID: p.RequestID, Guards: p.Guards, Ops: p.Ops})
+		return h.records.RecordsCommit(t.Context(), ext.RecordBatch{RequestID: string(p.RequestID), Guards: p.Guards, Ops: p.Ops})
 	})
 	host.Answer("model.complete", func(raw json.RawMessage) (any, error) {
 		var p wire.ModelCompleteParams
@@ -134,7 +134,8 @@ func TestProgramSortsFilesSendsAndBriefs(t *testing.T) {
 	if err := host.Call("routine_facts.collect", wire.RoutineFactsParams{Contribution: routineFactsID, Date: "2026-12-26", Language: "en"}, &facts); err != nil {
 		t.Fatal(err)
 	}
-	if len(facts.Facts) != 0 || len(facts.Sections) != 1 || facts.Sections[0].Body != "Buy oat milk" {
+	if len(facts.Facts) != 0 || len(facts.Sections) != 1 ||
+		facts.Sections[0].Body != wordsFor("en").text("brief_window")+"\nBuy oat milk" {
 		t.Fatalf("facts = %+v", facts)
 	}
 	hub.kb.only(t)

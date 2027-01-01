@@ -17,7 +17,8 @@ import { isPreHandlerRouteAbsent } from "../lib/task-twin";
 import { calendarRange, parseDayKey, weekStartDay } from "../lib/todo-calendar";
 import { taskSummaryToTodo } from "../lib/todo-domain-wire";
 import { todoDueDay, type Todo } from "../lib/todos";
-import { todosLinkFailure, type TodosLinkStatus, type TodosRoute } from "../lib/todos-split";
+import type { TodosLinkStatus, TodosRoute } from "../lib/todos-split";
+import { todosLinkFailure } from "../lib/todos-split-target";
 import { Button, IconButton, PageLoading } from "../ui/atoms";
 import { Empty } from "../ui/Empty";
 import "./tasks/tasks-core.css";
@@ -35,7 +36,7 @@ function LinkPage({ title, children, onToggleSidebar }: SidebarProps & { title: 
     <div className="flex h-full min-h-0 flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
         {onToggleSidebar && <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />}
-        <h1 className="text-base font-semibold text-ink">{title}</h1>
+        <h1 className="text-card-title font-semibold text-ink">{title}</h1>
       </header>
       {children}
     </div>
@@ -101,9 +102,11 @@ export function ScopedTasksPage({ route, onToggleSidebar }: SidebarProps & { rou
   if (route.id) {
     const back = { ...route, id: undefined };
     return (
-      <TaskDetailView key={JSON.stringify([manager, route.id])} taskId={route.id} manager={manager} canWrite={canWrite}
-        onToggleSidebar={onToggleSidebar} onBack={() => navigate(back)} onDeleted={() => navigate(back, true)}
-      />
+      <div className="flex h-full flex-col">
+        <TaskDetailView key={JSON.stringify([manager, route.id])} taskId={route.id} manager={manager} canWrite={canWrite}
+          onToggleSidebar={onToggleSidebar} onBack={() => navigate(back)} onDeleted={() => navigate(back, true)}
+        />
+      </div>
     );
   }
   if (route.direction && !route.conversation) {

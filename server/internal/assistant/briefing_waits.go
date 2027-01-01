@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -65,7 +66,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 	pending := s.pendingInteractions()
 	for i := range pending {
 		ix := &pending[i]
-		if s.interactionEnded(ix.ID) || now.Sub(ix.CreatedAt) < waits.CardAfter() {
+		if s.channels().Over(ix.ID) || now.Sub(ix.CreatedAt) < waits.CardAfter() {
 			continue
 		}
 		if t, ok := s.todoOfSession(ctx, ix.MachineID, ix.SessionID); ok {
@@ -90,10 +91,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 	}
 	showStale := staleTodoEnabled(cfg) && err == nil
 	lists := machineSessions{}
-	reachable := map[string]bool{}
-	for _, d := range s.devices(ctx) {
-		reachable[d.ID] = d.Reachable
-	}
+	reachable := s.machineReachability(ctx)
 	orphanCache := taskapp.NewOrphanSessionCache()
 	for _, t := range todos {
 		if isAskTodo(t.ID) { // Questions have their own rows, including legacy ones with an origin.
@@ -110,7 +108,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 		d := &dirs[i]
 		queue, card := queued[t.ID], cards[t.ID]
 		// Originless rows can contribute a stale wait, but never change task counts.
-		undispatched := len(t.Agents) == 0 && queue == nil && !parkDueExhausted(todoParking(t), now)
+		undispatched := len(t.Agents) == 0 && queue == nil && !parkDueExhausted(todobook.TodoParking(t), now)
 		if t.Origin != "" {
 			d.Open++
 			if undispatched {
@@ -168,8 +166,8 @@ func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Sess
 	base := prompts.BriefWait{TodoID: t.ID, Title: clip(oneLine(t.Title), 80)}
 	v := t.Supervision
 	if v != nil {
-		switch v.state(t) {
-		case reviewNeedsUser:
+		switch v.StateOf(t) {
+		case todobook.ReviewNeedsUser:
 			base.Kind, base.WaitingOn, base.Since = "needs_user", "owner", v.UpdatedAt
 			if len(v.Reviews) > 0 {
 				r := v.Reviews[len(v.Reviews)-1]
@@ -179,11 +177,11 @@ func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Sess
 				}
 			}
 			return base, true
-		case reviewPending:
+		case todobook.ReviewPending:
 			base.Kind, base.WaitingOn, base.Since = "review", "supervisor", taskapp.ReviewSince(v.PendingSince, v.UpdatedAt)
 			return base, true
-		case reviewParked:
-			if p := v.parking(); p != nil {
+		case todobook.ReviewParked:
+			if p := v.Parking(); p != nil {
 				base.Kind, base.WaitingOn, base.Since, base.Until, base.Reason = "parked", p.WaitingOn, p.At, p.Until, clip(oneLine(p.Reason), 120)
 				if parkDueExhausted(p, now) {
 					base.Kind, base.WaitingOn, base.Until = "park_follow_up", "supervisor", time.Time{}
@@ -224,30 +222,31 @@ func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Sess
 		}
 	}
 	if len(t.Agents) > 0 {
-		if oa, known := s.orphanAgents(ctx, t, now, reachable, orphanCache); known {
+		oa, known := s.orphanAgents(ctx, t, now, reachable, orphanCache)
+		if !known && len(agents) == 0 {
+			base.Kind, base.WaitingOn, base.Since = "status_unknown", "technical", now
+			return base, true
+		}
+		if known {
 			if o, orphan := taskOrphan(t, oa, now); orphan {
 				since := now
-				if old, ok := s.orphanOf(t.ID); ok && !old.Since.IsZero() {
-					since = old.Since
-				} else {
-					s.orphans.mu.Lock()
-					if at := s.orphans.seen[t.ID]; !at.IsZero() {
-						since = at
-					}
-					s.orphans.mu.Unlock()
+				if old, ok := s.orphans.Snapshot(t.ID); ok && !old.Since().IsZero() {
+					since = old.Since()
+				} else if at := s.orphans.SeenAt(t.ID); !at.IsZero() {
+					since = at
 				}
 				// On first discovery a closed session already has a last activity time.
-				if o.Reason != orphanOffline && since.Equal(now) && !moved.IsZero() && moved.Before(since) {
+				if o.Reason() != orphanOffline && since.Equal(now) && !moved.IsZero() && moved.Before(since) {
 					since = moved
 				}
-				if o.Reason != orphanOffline || now.Sub(since) >= waits.OrphanAfter() {
-					base.Kind, base.WaitingOn, base.Since, base.Reason = "orphaned", "technical", since, o.Reason
+				if o.Reason() != orphanOffline || now.Sub(since) >= waits.OrphanAfter() {
+					base.Kind, base.WaitingOn, base.Since, base.Reason = "orphaned", "technical", since, o.Reason()
 					return base, true
 				}
 			}
 		}
 	}
-	if brief, ok := s.briefOfTodo(t.ID); ok && s.briefTip(brief.ID) == t.ID && !brief.DueAt.IsZero() && !now.Before(brief.DueAt) {
+	if brief, ok := s.tbriefs.OfTodo(s, t.ID); ok && s.briefTip(brief.ID) == t.ID && !brief.DueAt.IsZero() && !now.Before(brief.DueAt) {
 		base.Kind, base.WaitingOn, base.Since = "overdue", "supervisor", brief.DueAt
 		return base, true
 	}

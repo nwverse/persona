@@ -36,6 +36,7 @@ type appServer struct {
 	settled []string                 // the parameters of each thread/settings/update
 	skills  []map[string]any         // what skills/list finds
 	says    map[string]any           // by method: the whole answer, {"error": …} or {"result": …}, instead of the usual one
+	samples int                      // how often it was asked what the user may say next
 	drops   map[string]bool          // the methods that close the connection instead of an answer
 	holds   map[string]chan struct{} // the methods answered only once the channel is closed
 }
@@ -76,9 +77,12 @@ func (s *appServer) begin(turn string) {
 	})
 }
 
-// end ends the turn, and waits until the manager sees the thread at rest.
+// end ends the turn, and waits until the manager sees the thread at rest. The
+// idle thread projects as done before any turn starts, so wait for the turn to
+// be running first: only the turn/completed event can then move the row to done.
 func (s *appServer) end(turn string) {
 	s.n.t.Helper()
+	s.n.untilRow("the turn on "+s.name, thread, func(row proto.Session) bool { return row.Status == proto.StatusWorking })
 	s.mu.Lock()
 	s.turn = ""
 	socket := s.socket
@@ -167,6 +171,8 @@ func (s *appServer) answer(method string, params json.RawMessage) (answer map[st
 		s.moves = append(s.moves, method+" "+string(params))
 	case "thread/resume":
 		s.resumed = append(s.resumed, string(params))
+	case "thread/sample":
+		s.samples++
 	case "thread/settings/update":
 		s.settled = append(s.settled, string(params))
 	}

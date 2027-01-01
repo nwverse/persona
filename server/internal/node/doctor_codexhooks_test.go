@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 )
 
@@ -40,7 +41,8 @@ func TestDoctorFixCodexHooksRepairsAndStripsLegacyPermissionRequest(t *testing.T
 	}
 
 	n := &Node{home: home, dir: dir, bin: bin}
-	opts := DoctorOptions{
+
+	opts := doctor.Options{
 		Dir:           dir,
 		Bin:           bin,
 		CodexHooks:    n.codexHooksCheckIn,
@@ -48,7 +50,7 @@ func TestDoctorFixCodexHooksRepairsAndStripsLegacyPermissionRequest(t *testing.T
 		Fix:           true,
 	}
 
-	rep := RunDoctor(context.Background(), opts)
+	rep := runDoctorTest(context.Background(), opts)
 	if !slices.Contains(rep.Fixed, doctor.CodexHooksCheckName) {
 		t.Fatalf("expected %q in rep.Fixed, got %v", doctor.CodexHooksCheckName, rep.Fixed)
 	}
@@ -68,7 +70,7 @@ func TestDoctorFixCodexHooksRepairsAndStripsLegacyPermissionRequest(t *testing.T
 	// Legacy Persona PermissionRequest must be stripped, user hook preserved.
 	for _, g := range parsed.Hooks["PermissionRequest"] {
 		for _, raw := range g.Hooks {
-			if personaCodexHook(raw) {
+			if codexhooks.IsPersonaHook(raw) {
 				t.Fatalf("legacy Persona PermissionRequest hook was not removed: %s", body)
 			}
 		}
@@ -77,7 +79,7 @@ func TestDoctorFixCodexHooksRepairsAndStripsLegacyPermissionRequest(t *testing.T
 		t.Fatalf("expected user PermissionRequest hook to be preserved: %s", body)
 	}
 	// All async observation events must be installed.
-	for _, ev := range codexHookEvents {
+	for _, ev := range codexhooks.Events {
 		if len(parsed.Hooks[ev]) == 0 {
 			t.Fatalf("missing repaired async hook event %s: %s", ev, body)
 		}

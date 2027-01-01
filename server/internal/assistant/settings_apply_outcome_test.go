@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,8 +40,8 @@ func TestSettingRebuildValidationFailureIsDefinitelyNotApplied(t *testing.T) {
 	}()
 	cards := ft.waitPending(1)
 	allow := true
-	if err := ft.s.resolve(cards[0].ID, proto.Resolution{Allow: &allow}); !errors.Is(err, errNotPending) {
-		t.Fatalf("not-applied resolve err = %v, want errNotPending", err)
+	if err := ft.s.resolve(cards[0].ID, proto.Resolution{Allow: &allow}); !errors.Is(err, cardanswer.ErrNotPending) {
+		t.Fatalf("not-applied resolve err = %v, want cardanswer.ErrNotPending", err)
 	}
 	select {
 	case got := <-done:
@@ -63,7 +65,7 @@ func TestPreparedApplyFailureRemainsUncertain(t *testing.T) {
 	done := startPreparedTest(t, ft, "ix_apply_uncertain", "", func(context.Context, proto.Resolution) (string, error) {
 		return "", errors.New("the write may have reached the disk")
 	})
-	if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), "ix_apply_uncertain", "Why?", "owner-apply-uncertain", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_apply_uncertain", "Why?", "owner-apply-uncertain", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)

@@ -16,7 +16,7 @@ func TestSessionRowEndClearsLiveText(t *testing.T) {
 			t.Run(mode+"/"+status, func(t *testing.T) {
 				h := newTestHub(t)
 				m := newMachine(h, MachineConfig{ID: "box"})
-				h.byID[m.cfg.ID] = m
+				h.reg().PutMachine(m.cfg.ID, m)
 				key := [2]string{"box", "chat"}
 				clients := map[string]*client{}
 				for name, sub := range map[string][2]string{

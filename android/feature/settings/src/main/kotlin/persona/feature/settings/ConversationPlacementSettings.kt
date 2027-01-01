@@ -1072,9 +1072,30 @@ fun SecondaryPagePlacementSettings(editor: UIPlacementEditor, group: SecondaryPl
     for ((surface, label) in sections) key(form, surface) {
         val layout = remember(preview, form, surface) { SecondaryPlacement(preview, form, surface) }
         val region = surface.region
+        val fixedMenuOnly = surface in fixedMenuOnlyRegions
+        val fixedInPlace = surface in fixedInPlaceRegions
         val rows = layout.order(surface.actions).map { action ->
-            PlacementRow(action.id, stringResource(action.layoutLabel), layout.choice(action),
-                preview?.visibilityTarget(region, form, action.id))
+            // The fixed header slot only offers Show/Hide. A legacy or previously saved pinned value is shown
+            // as Show and saving Show writes More, so no Pinned value is offered for this zero-budget region.
+            val choice = if (fixedInPlace) {
+                if (layout.shown(action)) UIPlacementVisibility.More else UIPlacementVisibility.Hidden
+            } else {
+                layout.choice(action)
+            }
+            PlacementRow(
+                action.id, stringResource(action.layoutLabel), choice,
+                preview?.visibilityTarget(region, form, action.id),
+                choices = when {
+                    fixedMenuOnly -> listOf(UIPlacementVisibility.More, UIPlacementVisibility.Hidden)
+                    fixedInPlace -> listOf(UIPlacementVisibility.More, UIPlacementVisibility.Hidden)
+                    else -> null
+                },
+                choiceLabels = if (fixedInPlace) mapOf(
+                    UIPlacementVisibility.More to stringResource(R.string.settings_layout_show),
+                    UIPlacementVisibility.Hidden to stringResource(R.string.settings_layout_hidden),
+                ) else null,
+                fixedPosition = fixedMenuOnly || fixedInPlace,
+            )
         }
         PlacementSettingsSection(
             editor, state, stringResource(label), null, rows,
@@ -1093,6 +1114,30 @@ private val ContextMenuRegions = setOf(
     SecondaryPlacementRegion.FilePreview, SecondaryPlacementRegion.FileBrowser, SecondaryPlacementRegion.LinkPreview,
 )
 
+/** Hosts render these entries at a fixed menu position: only More/Hide are offered and ordering is disabled. */
+private val fixedMenuOnlyRegions = setOf(
+    SecondaryPlacementRegion.HeaderOverflow, SecondaryPlacementRegion.SpacesActions,
+    SecondaryPlacementRegion.SidebarConversationMenu,
+)
+
+/** Hosts render these entries in a fixed in-place slot: only Show/Hide are offered and ordering is disabled. */
+private val fixedInPlaceRegions = setOf(
+    SecondaryPlacementRegion.SidebarHeader,
+)
+
+/** Rows that can be reordered: bound, visible, not fixed-position and not the bots section's own place. */
+internal fun movablePlacementRows(rows: List<PlacementRow>): List<PlacementRow> = rows
+    .filter { it.target != null && it.choice != UIPlacementVisibility.Hidden }
+    .filterNot { it.id == SecondaryAction.DirectoryBots.id }
+    .filterNot { it.fixedPosition }
+
+/** Neighbor id to swap with for an up/down move; fixed rows are already absent from [order]. */
+internal fun adjacentMoveBeforeId(order: List<UIPlacementID>, id: UIPlacementID, up: Boolean): UIPlacementID? {
+    val index = order.indexOf(id)
+    if (index < 0) return null
+    return order.getOrNull(if (up) index - 1 else index + 1)
+}
+
 data class PlacementRow(
     val id: UIPlacementID,
     val title: String,
@@ -1103,6 +1148,8 @@ data class PlacementRow(
     val choices: List<UIPlacementVisibility>? = null,
     /** Per-choice display labels for rows whose vocabulary is not Pin/More/Hide (e.g. Collapsed/Expanded). */
     val choiceLabels: Map<UIPlacementVisibility, String>? = null,
+    /** The host renders this entry at a fixed position, so ordering has no effect and move buttons are hidden. */
+    val fixedPosition: Boolean = false,
 )
 
 internal data class PlacementMoves(val up: (() -> Unit)?, val down: (() -> Unit)?)
@@ -1158,16 +1205,20 @@ private fun PlacementSettingsSection(
     fun save(change: UIPlacementEdit?) = save(listOfNotNull(change))
 
     // Bots has a place of its own on top of the Agents list: there is no order to move it in.
-    val movable = rows.filter { it.target != null && it.choice != UIPlacementVisibility.Hidden }.filterNot { it.id == SecondaryAction.DirectoryBots.id }
+    val movable = movablePlacementRows(rows)
     fun moves(row: PlacementRow): PlacementMoves? {
+        if (row.fixedPosition) return null
         if (moveBefore == null || row !in movable) return null
         val peers = if (sharedMenu) movable else movable.filter { it.choice == row.choice }
         if (peers.size < 2) return null
         val order = peers.map { it.id }
-        val index = order.indexOf(row.id)
         return PlacementMoves(
-            up = order.getOrNull(index - 1)?.let { before -> { save(moveBefore(row.id, before, order)) } },
-            down = order.getOrNull(index + 1)?.let { after -> { save(moveBefore(after, row.id, order)) } },
+            up = adjacentMoveBeforeId(order, row.id, up = true)?.let { before ->
+                { save(moveBefore(row.id, before, order)) }
+            },
+            down = adjacentMoveBeforeId(order, row.id, up = false)?.let { after ->
+                { save(moveBefore(after, row.id, order)) }
+            },
         )
     }
 

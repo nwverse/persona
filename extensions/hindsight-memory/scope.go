@@ -71,8 +71,9 @@ func (e *engine) retainRPC(ctx context.Context, raw json.RawMessage) (any, error
 			p.SpaceID = "main"
 		}
 	}
+	cfg := e.currentConfig()
 	if len(in.Scope) == 0 {
-		if p.DatasetID != e.cfg.DatasetID {
+		if p.DatasetID != cfg.DatasetID {
 			return nil, errDenied
 		}
 		p.Scope = scope{"global", "main"}
@@ -82,7 +83,7 @@ func (e *engine) retainRPC(ctx context.Context, raw json.RawMessage) (any, error
 		}
 	} else {
 		var grant string
-		if json.Unmarshal(in.Scope, &grant) != nil || p.DatasetID != e.cfg.DatasetID || (grant == "worker" && canonicalVisibility(p.Visibility) != "shared") {
+		if json.Unmarshal(in.Scope, &grant) != nil || p.DatasetID != cfg.DatasetID || (grant == "worker" && canonicalVisibility(p.Visibility) != "shared") {
 			return nil, errDenied
 		}
 		space, err := scopeSpace(grant, p.SpaceID)
@@ -109,6 +110,9 @@ func (e *engine) retainRPC(ctx context.Context, raw json.RawMessage) (any, error
 		p.legacyProject = sourceProject
 	}
 	if p.Scope.Kind == "project" && (p.Project != "" && p.Project != p.Scope.ID || p.legacyProject != "" && p.legacyProject != p.Scope.ID) {
+		return nil, errDenied
+	}
+	if strings.HasPrefix(p.SpaceID, "guest-") && canonicalVisibility(p.Visibility) != "shared" {
 		return nil, errDenied
 	}
 	return e.retain(ctx, p)

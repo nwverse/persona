@@ -7,11 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
-	"strings"
-	"testing"
-	"time"
-
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -19,6 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"slices"
+	"strings"
+	"testing"
+	"time"
 )
 
 func machineFallbackBatches(t *testing.T, s *Service) []convswitch.ConversationSwitchBatch {
@@ -33,7 +34,8 @@ func offlineMain(t *testing.T) *machineFallbackTestRig {
 	r := newMachineFallbackRig(t)
 	setSettings(t, r.s, func(cfg *Settings) {
 		cfg.MachineID, cfg.MainMachineID, cfg.Main, cfg.Launcher = "server", "server", "main-chat", "claude"
-		cfg.MachineFallbacks, cfg.MachineFallbackMinutes = []string{"backup-a", "backup-b"}, ptr(5)
+		cfg.Fallbacks.SetMachines([]string{"backup-a", "backup-b"})
+		cfg.Fallbacks.SetMachineMinutes(5)
 	})
 	r.setOnline("server", false)
 	r.s.noteNodeOffline("server", time.Now().Add(-10*time.Minute))
@@ -78,11 +80,11 @@ func (r *machineFallbackTestRig) moveFromAlias(t *testing.T, id, target, summary
 		t.Fatalf("wrong failover route: %+v", b)
 	}
 	// Only the configured name changes between admission and preparation.
-	setSettings(t, r.s, func(cfg *Settings) { cfg.MachineFallbacks = []string{"old-backup"} })
+	setSettings(t, r.s, func(cfg *Settings) { cfg.Fallbacks.SetMachines([]string{"old-backup"}) })
 	conversationSwitchTestDrive(t, r.s, b[0].ID, map[string]string{id: convswitch.Switched})
 	r.s.undeliveredPass(ctx, time.Now())
 	waitFor(t, "backlog to reach "+target, func() bool {
-		r.s.logicalSweep(ctx)
+		r.s.logicalHistory().LogicalSweep(ctx)
 		return len(r.sendsOn(target)) != 0
 	})
 	return fmt.Sprint(r.sendsOn(target)[0]["text"])
@@ -106,15 +108,12 @@ func TestMachineFallbackMovesMainWhenOfflinePastThresholdAndDrainsUndelivered(t 
 func TestMachineFallbackMovesLeaderPreservesSupervisionAndDrainsRelay(t *testing.T) {
 	r, ctx := offlineMain(t), t.Context()
 	setSettings(t, r.s, func(cfg *Settings) { cfg.Leaders = []string{"leader-1"} })
-	r.s.directions.mu.Lock()
-	r.s.directions.loaded = true
-	r.s.directions.m = map[string]*direction{"leader-1": {MachineID: "old-server", By: directionByUser}}
-	r.s.directions.mu.Unlock()
+	setDirections(t, r.s, map[string]*directionowner.Direction{"leader-1": {MachineID: "old-server", By: directionowner.ByUser}})
 	quiesceRelaysBeforeRestore(t, r.s)
 	r.supervisionOK["backup-a"] = false
 	// Keep the cached revision in sync so the first failover wake can claim the head.
-	_, err := r.s.queueRelayDurable("leader-1", relayMsg{
-		From: "todo_42", Tool: superviseTool, Text: "Task T-42 finished and awaits review.", At: time.Now().Add(-time.Minute),
+	_, err := r.s.queueRelayDurable("leader-1", relay.Message{
+		From: "todo_42", Tool: relay.SuperviseTool, Text: "Task T-42 finished and awaits review.", At: time.Now().Add(-time.Minute),
 	})
 	mustDo(t, err)
 	text := r.moveFromAlias(t, "leader-1", "backup-b", "Supervising task T-42.")
@@ -123,7 +122,7 @@ func TestMachineFallbackMovesLeaderPreservesSupervisionAndDrainsRelay(t *testing
 	}
 	waitFor(t, "leader relay queue to drain", func() bool { return len(queuedRelays(r.s, "leader-1")) == 0 })
 	todo := Todo{ID: "todo_42", Supervision: &Supervision{Supervisor: "leader-1"}}
-	role, err := r.s.logicalRoleRequired(ctx, "server", "leader-1")
+	role, err := r.s.logicalHistory().LogicalRoleRequired(ctx, "server", "leader-1")
 	mustDo(t, err)
 	if !role || !r.s.isLeader(ctx, "leader-1") || r.s.effectiveSupervisor(ctx, r.s.settings(ctx), todo) != "leader-1" {
 		t.Fatal("leader-1 lost supervision ownership")
@@ -143,7 +142,7 @@ func TestMachineFallbackReconnectNoSplitBrainAndEpochFenceProtectsManualChange(t
 
 	r.setOnline("server", true)
 	r.s.nodeConnectedAt(ctx, "server", time.Now())
-	r.s.logicalSweep(ctx)
+	r.s.logicalHistory().LogicalSweep(ctx)
 
 	if _, _, _, err := r.s.logicalCaller(ctx, "server", "main-chat"); err == nil {
 		t.Fatalf("expected retired source segment on server to be rejected by logicalCaller")
@@ -156,7 +155,7 @@ func TestMachineFallbackReconnectNoSplitBrainAndEpochFenceProtectsManualChange(t
 		t.Fatalf("expected active backup-a segment to authenticate as server/main-chat, got %s/%s err=%v", lm, ls, err)
 	}
 	waitFor(t, "retired segment server/main-chat to be closed on reconnect", func() bool {
-		r.s.logicalSweep(ctx)
+		r.s.logicalHistory().LogicalSweep(ctx)
 		return slices.Contains(r.closedSessions(), "server/main-chat")
 	})
 
@@ -174,7 +173,7 @@ func TestMachineFallbackReconnectNoSplitBrainAndEpochFenceProtectsManualChange(t
 	}
 
 	// Reconnecting the public root does not move the active segment back.
-	setSettings(t, r.s, func(cfg *Settings) { cfg.MachineFallbacks = []string{"backup-a", "backup-b", "server"} })
+	setSettings(t, r.s, func(cfg *Settings) { cfg.Fallbacks.SetMachines([]string{"backup-a", "backup-b", "server"}) })
 	r.s.machineFallbackSweep(ctx, time.Now())
 	if len(machineFallbackBatches(t, r.s)) != len(state.Batches) {
 		t.Fatal("moved back to the reconnected root")
@@ -232,7 +231,7 @@ func TestMachineFallbackRevalidation(t *testing.T) {
 					r.s.noteNodeOnline("server", time.Now().Add(-8*time.Minute))
 					r.s.noteNodeOffline("server", time.Now().Add(-7*time.Minute))
 				case "revoked":
-					setSettings(t, r.s, func(cfg *Settings) { cfg.MachineFallbacks = nil })
+					setSettings(t, r.s, func(cfg *Settings) { cfg.Fallbacks.SetMachines(nil) })
 				case "changed main":
 					setSettings(t, r.s, func(cfg *Settings) { cfg.Main = "new-main" })
 				case "moved main":
@@ -256,7 +255,7 @@ func TestMachineFallbackRevalidation(t *testing.T) {
 			c, err := r.d.LogicalConversation(ctx, "server", id)
 			mustDo(t, err)
 			if c != nil && c.Switch != nil {
-				mustDo(t, r.s.advanceLogicalConversation(ctx, r.d, c))
+				mustDo(t, r.s.logicalHistory().AdvanceLogicalConversation(ctx, r.d, c))
 			}
 			state, err := r.s.convswitch().Refresh(ctx)
 			mustDo(t, err)
@@ -282,21 +281,21 @@ func TestMachineFallbackWakesOnlyAcceptedItems(t *testing.T) {
 	fleet.add("server", "server")
 	fleet.setSessions("server", []proto.Session{{SessionID: "neighbor", Assistant: true, Status: proto.StatusIdle}})
 	r.s.devs = fleet
-	b := &r.s.relays
 	batch := convswitch.ConversationSwitchBatch{CreatedAt: time.Now(), MachineFallback: &convswitch.ConversationSwitchMachineFallback{}}
 	for _, id := range []string{"accepted", "refused"} {
 		keepForFailover(t, r.s, id)
 		batch.Items = append(batch.Items, convswitch.ConversationSwitchItem{Machine: "server", ConversationID: id, Outcome: convswitch.Switching})
 	}
-	b.mu.Lock()
-	r.s.relayLocked(ctx)
-	for _, item := range batch.Items {
-		b.st.Queue[item.ConversationID] = []relayMsg{{Text: "pending"}}
-	}
-	b.st.Queue["neighbor"] = []relayMsg{{Text: "waiting", Due: time.Now().Add(time.Hour)}}
-	b.failedAt["neighbor"], b.placeholderWait["neighbor"] = time.Now(), true
-	b.failedAt["accepted"], b.failedAt["refused"] = time.Now(), time.Now()
-	b.mu.Unlock()
+	editRelay(t, r.s, func(rs *savedRelay) {
+		for _, item := range batch.Items {
+			rs.Queue[item.ConversationID] = []relay.Message{{Text: "pending"}}
+		}
+		rs.Queue["neighbor"] = []relay.Message{{Text: "waiting", Due: time.Now().Add(time.Hour)}}
+	})
+	editRelayMemory(t, r.s, func(m *relayMemory) {
+		m.Wait = map[string]bool{"neighbor": true}
+		m.Failed = map[string]time.Time{"neighbor": time.Now(), "accepted": time.Now(), "refused": time.Now()}
+	})
 	state := convswitch.ConversationSwitchState{Batches: []convswitch.ConversationSwitchBatch{batch}}
 	before, _ := r.s.keptMessages().Views(ctx)
 	batch.Items[1].Outcome = convswitch.Refused
@@ -308,11 +307,9 @@ func TestMachineFallbackWakesOnlyAcceptedItems(t *testing.T) {
 		t.Fatal("expected one settlement")
 	}
 	after, _ := r.s.keptMessages().Views(ctx)
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	for _, id := range []string{"accepted", "refused"} {
 		want := id == "accepted"
-		if !b.placeholderWait["neighbor"] || b.failedAt[id].IsZero() != want || after[id][0].NextAt.Before(before[id][0].NextAt) != want {
+		if !relayFacts(r.s).Wait["neighbor"] || relayFacts(r.s).Failed[id].IsZero() != want || after[id][0].NextAt.Before(before[id][0].NextAt) != want {
 			t.Fatalf("incorrect wake for %s", id)
 		}
 	}
@@ -326,7 +323,10 @@ func TestMachineFallbackDoesNotMove(t *testing.T) {
 	}{{"empty list", nil, 5}, {"below threshold", []string{"backup-a"}, 20}} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, ctx := offlineMain(t), t.Context()
-			setSettings(t, r.s, func(cfg *Settings) { cfg.MachineFallbacks, cfg.MachineFallbackMinutes = tc.backups, &tc.minutes })
+			setSettings(t, r.s, func(cfg *Settings) {
+				cfg.Fallbacks.SetMachines(tc.backups)
+				cfg.Fallbacks.SetMachineMinutes(tc.minutes)
+			})
 			r.seedHistory(t, "server", "main-chat", "Context.")
 			r.s.machineFallbackSweep(ctx, time.Now())
 			if batches := machineFallbackBatches(t, r.s); len(batches) != 0 {
@@ -341,7 +341,7 @@ func TestMachineFallbackDoesNotMove(t *testing.T) {
 
 func TestMachineFallbackScheduleRoutineFallback(t *testing.T) {
 	r, ctx := offlineMain(t), t.Context()
-	setSettings(t, r.s, func(cfg *Settings) { cfg.MachineFallbacks = []string{"work-pc", "backup-a", "backup-b"} })
+	setSettings(t, r.s, func(cfg *Settings) { cfg.Fallbacks.SetMachines([]string{"work-pc", "backup-a", "backup-b"}) })
 	// Unbound routine falls back to work-pc (legacy WorkMachines is treated as personal).
 	if got := r.s.schedule().TaskMachine(ctx, schedule.Task{ID: "unbound"}); got != "work-pc" {
 		t.Fatalf("expected unbound routine to fall back to work-pc, got %q", got)
@@ -368,7 +368,7 @@ func TestMachineFallbackSettingsValidation(t *testing.T) {
 	}
 	_, err = ch.apply(ctx)
 	mustDo(t, err)
-	if got := machineFallbacksOf(r.s.settings(ctx)); len(got) != 2 || got[0] != "backup-a" || got[1] != "backup-b" {
+	if got := r.s.settings(ctx).Fallbacks.Machines(); len(got) != 2 || got[0] != "backup-a" || got[1] != "backup-b" {
 		t.Fatalf("saved machine_fallbacks: %+v", got)
 	}
 	if _, err := r.s.setMachineFallbackMinutes(ctx, json.RawMessage(`0`)); err == nil {
@@ -383,7 +383,7 @@ func TestMachineFallbackSettingsValidation(t *testing.T) {
 	}
 	_, err = mch.apply(ctx)
 	mustDo(t, err)
-	if got := machineFallbackMinutesOf(r.s.settings(ctx)); got != 7 {
+	if got := r.s.settings(ctx).Fallbacks.MachineMinutes(); got != 7 {
 		t.Fatalf("saved machine_fallback_minutes: got %d, want 7", got)
 	}
 }

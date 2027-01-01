@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -69,15 +71,14 @@ func TestCodexApprovalSurvivesReconnect(t *testing.T) {
 			}
 			t.Run(kind+"/"+name, func(t *testing.T) {
 				a, b := codexTestNode(t), codexTestNode(t)
-				k := newAssistantKeeper()
-				a.keeperState = k
-				b.keeperState = k
+				k := residentOf(a)
+				k.joins(b)
 				a.setPolicy(olCfg(), time.Now().Add(time.Hour))
 				// Default mode: Full access would let the connector send through without a card (#25228).
 				a.noteModes(testThread, "default", "")
 				p := keptProc(t, a, testThread, "codex")
-				c := &codexConn{n: a, p: p, key: "key"}
-				p.cx = c
+				a.seat().Connects(p)
+				c := nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: "key"}, nil)
 				first, _, disconnect := approvalPeer(t, a)
 				second, answer, _ := approvalPeer(t, b)
 				done := make(chan any, 1)
@@ -87,7 +88,7 @@ func TestCodexApprovalSurvivesReconnect(t *testing.T) {
 						method = "item/commandExecution/requestApproval"
 						raw = json.RawMessage(`{"itemId":"send-1","command":"ex POST /conversations/123/messages hi"}`)
 					}
-					out, _ := c.decide(context.Background(), method, raw)
+					out, _ := a.decideCodex(context.Background(), c, method, raw)
 					done <- out
 				}()
 				original := receiveApproval(t, first)
@@ -96,7 +97,7 @@ func TestCodexApprovalSurvivesReconnect(t *testing.T) {
 				}
 				disconnect()
 				a.handOverAssistants()
-				k.adopt(b)
+				b.takeOverAssistants()
 				resumed := receiveApproval(t, second)
 				if resumed.ID != original.ID || !resumed.ExpiresAt.Equal(original.ExpiresAt) {
 					t.Fatal("reconnect replaced the approval or extended its expiry")
@@ -132,9 +133,10 @@ func TestCodexDisconnectedApprovalStopsWaiting(t *testing.T) {
 	for _, reason := range []string{"stop", "expiry", "reconnect-timeout"} {
 		t.Run(reason, func(t *testing.T) {
 			n := codexTestNode(t)
-			n.keeperState = newAssistantKeeper()
-			p := &assistantProc{exited: make(chan struct{})}
-			c := &codexConn{n: n, p: p}
+			residentOf(n)
+			p := testProc(agentexec.ProcessStart{})
+			n.seat().Connects(p)
+			c := nodeassistant.NewCodexConn(p, agentexec.CodexLink{}, nil)
 			asked, _, disconnect := approvalPeer(t, n)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -142,9 +144,9 @@ func TestCodexDisconnectedApprovalStopsWaiting(t *testing.T) {
 			if reason == "expiry" {
 				expiry = time.Now().Add(20 * time.Millisecond)
 			}
-			done := make(chan map[string]any, 1)
+			done := make(chan string, 1)
 			go func() {
-				done <- c.askPhone(ctx, proto.Interaction{ID: "approval", ExpiresAt: expiry}, "accept", "acceptForSession", "decline")
+				done <- c.AskPhone(ctx, codexApprovals{n: n, c: c}, proto.Interaction{ID: "approval", ExpiresAt: expiry})
 			}()
 			receiveApproval(t, asked)
 			disconnect()
@@ -153,7 +155,7 @@ func TestCodexDisconnectedApprovalStopsWaiting(t *testing.T) {
 			}
 			select {
 			case out := <-done:
-				if out["decision"] != "cancel" {
+				if out != "cancel" {
 					t.Fatalf("decision: %v", out)
 				}
 			case <-time.After(time.Second):
@@ -165,11 +167,13 @@ func TestCodexDisconnectedApprovalStopsWaiting(t *testing.T) {
 
 func TestCodexReportsToAdoptedNode(t *testing.T) {
 	a, b := codexTestNode(t), codexTestNode(t)
+	residentOf(a, b)
 	oldHub, newHub := withFakeHub(t, a), withFakeHub(t, b)
-	p, c, _ := newFakeCodex(t, a, t.TempDir())
-	p.id = testThread
-	b.bindOwner(p)
-	c.notification("item/agentMessage/delta", json.RawMessage(`{"delta":"continued"}`))
+	p, c, _ := newFakeCodex(t, a, t.TempDir(), func(s *procNow) { s.ID = testThread })
+	a.publishSession(p)
+	a.handOverAssistants()
+	b.takeOverAssistants()
+	a.codexNotified(c, "item/agentMessage/delta", json.RawMessage(`{"delta":"continued"}`))
 	waitFor(t, "delta on new connection", func() bool {
 		newHub.mu.Lock()
 		defer newHub.mu.Unlock()

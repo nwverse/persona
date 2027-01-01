@@ -1,3 +1,4 @@
+import { ephemeralChat } from "./ephemeral-chat";
 import { conversationDeleted, conversationKeyDeleted, onConversationDeleted } from "./conversation-deleted";
 // Messages other pages send for a conversation ("Ask Persona" from "Knowledge", "Hand to AI" from the inbox, a new Persona conversation):
 // the page moves to the conversation at once and the message shows there as a sending bubble until the transcript has
@@ -5,24 +6,21 @@ import { conversationDeleted, conversationKeyDeleted, onConversationDeleted } fr
 // where it was sent (placeFailed). The conversation's own composer keeps its local sending bubbles (ChatView); one of
 // those that fails comes here (keepFailed), so its words stay in the chat and not in the box, as in the apps (#1122).
 import { t } from "../i18n";
-import { toast } from "../ui/atoms";
 import { ApiError, credentialOwner, errorText, getToken, isEdgeAuthError, isWriteBlockedByCompat, onCredentialChange, sessionPath } from "./api";
+import { errorObjectHasTerminalStop, errorObjectIsNonRetryable } from "./api-errors";
 import { recoverUnsentDraft, splitQuotes } from "./drafts";
 import { BASE } from "./base";
 import { conversationKey, pickedLauncher, pickedModel } from "./assistant-chat";
-import { showLauncherNote } from "./assistant-start";
 import { removeStoredValue, storedCredentials, storedValue, storeValue } from "./compatibility";
 import { credentialEpoch } from "./credential-epoch";
-import { activityOf, sessionCan, uuid } from "./format";
-import { canResumeOnSend, resumeMessageBody } from "./stopped-resume";
+import { activityOf, uuid } from "./format";
 import { getState, setOutbox, subscribe } from "./store";
 import { apiOp, isTransient, OP_OFFLINE_MS, OP_RETRY_MS } from "./ops";
 import { echoed, isEcho, type Seen, type Sent } from "./echo";
 import { parseUserText, type ChatLine, type UserMessage } from "./turns";
 import { isMeaningfulTime, MEANINGFUL_SINCE_MS } from "./times";
-import type { Item, Session, UndeliveredMessage } from "./types";
+import type { Item, UndeliveredMessage } from "./types";
 import { beginMessageSend, messageDelivered, messageDeliveredWhileWorking, settleMessageEcho } from "./message-send";
-import { assertDelivered, isKept, showKept, type KeptReply } from "./undelivered";
 import { clearPayloadImages, deletePayloadImages, flushPayloadImages, readPayloadImages, savePayloadImages } from "./payload-images";
 import { registerSignInPreserver } from "./sign-in-preservation";
 import { credentialChangeTracker } from "./credential-change";
@@ -51,6 +49,10 @@ export interface OutboxEntry {
   /** The code its failed send was refused with (dialog_open: a dialog had the terminal, #7343). Kept across a reload
    *  (keepOutgoing); cleared once it is sent, retried or settled by a Check. */
   code?: string;
+  autoRetryBlocked?: true;
+  /** The failure carried a direct terminal model stop (refusal or account restriction, even nested under `error` or
+   *  `response.error`): a conflicting compaction receipt must not overwrite it into an automatic compaction retry. */
+  terminalStop?: true;
   dialog?: string;
   dialogMachine?: string;
   dialogSession?: string;
@@ -252,6 +254,17 @@ export const CLOCK_SLACK_MS = 120_000;
 /** The one-day future skew `isMeaningfulTime` allows for another computer's fast clock. */
 const MEANINGFUL_FUTURE_SKEW_MS = 86_400_000;
 
+/** Validates a numeric `historyFrom` boundary with the same bounds as `isMeaningfulTime`: a far-future sentinel or a
+ *  clock more than a day ahead is unknown, so it applies no cutoff instead of dropping every real failure (#43886).
+ *  The comparisons also reject NaN and Infinity without an extra finite check. */
+function historyCutoff(historyFrom?: number): number | undefined {
+  return typeof historyFrom === "number" &&
+    historyFrom >= MEANINGFUL_SINCE_MS &&
+    historyFrom <= Date.now() + MEANINGFUL_FUTURE_SKEW_MS
+    ? historyFrom - CLOCK_SLACK_MS
+    : undefined;
+}
+
 /** When this tab sent a message, by its client_msg_id, still known after a reload (lib/own-sends.ts). */
 type SentAt = (id: string) => number | undefined;
 
@@ -277,11 +290,12 @@ function lineAt(line: ChatLine, sentAt?: SentAt, meaningful?: boolean): number |
  *  `historyFrom`: when older history is still to load, the time of the oldest loaded item. Failed messages older than
  *  that window (with the same two minutes' clock slack) are omitted so they never jump ahead of the newest page; they
  *  return in place once the pages covering their time load (or `historyFrom` is undefined because no older history
- *  remains). Sends on their way are always placed.
+ *  remains). An invalid `historyFrom` (a far-future sentinel or a clock more than a day ahead, per `isMeaningfulTime`)
+ *  applies no cutoff, so real failures stay visible. Sends on their way are always placed.
  *  A message sent from this tab goes by its own time (`sentAt`), and one the hub took after the failed one (outbox-receipts.ts)
  *  comes after it, so two sent seconds apart keep their order after a reload. */
 export function placeFailed(lines: ChatLine[], list: OutboxEntry[], historyFrom?: number, sentAt?: SentAt): { before: Map<string, OutboxEntry[]>; rest: OutboxEntry[] } {
-  const cutoff = Number.isFinite(historyFrom) ? historyFrom! - CLOCK_SLACK_MS : undefined;
+  const cutoff = historyCutoff(historyFrom);
   const scoped = cutoff === undefined ? list : list.filter((e) => e.state !== "failed" || e.at >= cutoff);
   const ordered = [...scoped].sort((a, b) => a.at - b.at);
   const before = new Map<string, OutboxEntry[]>();
@@ -326,15 +340,7 @@ export function placeUndelivered(
   sentAt?: SentAt,
 ): UndeliveredPlacement {
   const before = new Map<string, UndeliveredMessage[]>();
-  // Validate the numeric boundary with the same bounds as isMeaningfulTime: a far-future sentinel or a clock more than
-  // a day ahead is unknown, so it applies no cutoff instead of dropping every real failure (#43886). The comparisons
-  // also reject NaN and Infinity without an extra finite check.
-  const cutoff =
-    typeof historyFrom === "number" &&
-    historyFrom >= MEANINGFUL_SINCE_MS &&
-    historyFrom <= Date.now() + MEANINGFUL_FUTURE_SKEW_MS
-      ? historyFrom - CLOCK_SLACK_MS
-      : undefined;
+  const cutoff = historyCutoff(historyFrom);
   const rows = list.map((m) => ({ m, at: m.state === "failed" && isMeaningfulTime(m.at) ? Date.parse(m.at) : undefined, out: false }));
   const terminal = rows.filter((r): r is { m: UndeliveredMessage; at: number; out: boolean } => r.at !== undefined).sort((a, b) => a.at - b.at);
   if (terminal.length) {
@@ -438,6 +444,7 @@ export function list(key: string): OutboxEntry[] {
 
 /** Keep messages until their transcript copy arrives, they expire, or the user deletes them. */
 export function write(key: string, next: OutboxEntry[]) {
+  if (ephemeralChat(key)) return;
   if (conversationKeyDeleted(key)) return;
   const before = list(key);
   setOutbox(key, next);
@@ -476,6 +483,7 @@ export function resetOutboxClaimsForTests() {
   claimedBy.clear();
   lastUsers.clear();
   wentInIds.clear();
+  receiptRefreshes.clear();
 }
 
 /** Drops what the transcript now has and degrades un-echoed accepted sends past SENT_GRACE_MS into unconfirmed bubbles.
@@ -560,16 +568,20 @@ export function degradePendingToUnconfirmed(
   write(key, [...existing.filter((e) => e.id !== sent.id), degraded]);
 }
 
-export const clearFailure = { error: undefined, code: undefined, dialog: undefined, dialogMachine: undefined, dialogSession: undefined };
+export const clearFailure = { error: undefined, code: undefined, autoRetryBlocked: undefined, terminalStop: undefined, dialog: undefined, dialogMachine: undefined, dialogSession: undefined };
 export const clearAutoCheck = { autoCheckStopped: undefined, autoCheckCount: undefined, nextAutoCheckAt: undefined };
 type FailureDetails = Pick<OutboxEntry, keyof typeof clearFailure>;
 
 export function failureDetails(err: unknown): FailureDetails {
   const apiError = err instanceof ApiError ? err : undefined;
   const body = apiError?.code === "dialog_open" ? apiError.body : undefined;
+  const terminalStop = apiError !== undefined && errorObjectHasTerminalStop(apiError.body);
+  const stopsRetry = terminalStop || (apiError !== undefined && errorObjectIsNonRetryable(apiError.body));
   return {
     error: failureText(err),
     code: apiError?.code,
+    autoRetryBlocked: stopsRetry ? true : undefined,
+    terminalStop: terminalStop ? true : undefined,
     dialog: nonEmptyString(body?.dialog),
     dialogMachine: nonEmptyString(body?.machine_id),
     dialogSession: nonEmptyString(body?.session_id),
@@ -577,7 +589,7 @@ export function failureDetails(err: unknown): FailureDetails {
 }
 
 /** A failed entry's fields for the error its send ended with. */
-function failedWith(err: unknown): FailureDetails & Pick<OutboxEntry, "state" | "clearable" | "newId" | "inDoubt" | "relay" | "inChat"> {
+export function failedWith(err: unknown): FailureDetails & Pick<OutboxEntry, "state" | "clearable" | "newId" | "inDoubt" | "relay" | "inChat"> {
   // A retry whose ID is already reserved must check that operation before another send can use a fresh ID.
   const inDoubt = err instanceof ApiError && (unknownMessageDelivery(err) || err.code === "op_id_reused");
   const newId = !inDoubt && !isTransient(err);
@@ -614,7 +626,7 @@ export function canRecoverEdgeAuthToDraft(entry: EdgeAuthPayload): boolean {
 
 /** Recover a plain-text message back into the conversation's draft before dropping an outbox entry on edge auth expiry.
  *  Returns false when the message carries structured payload that a plain draft would lose. */
-function recoverEdgeAuthToDraft(key: string, entry: EdgeAuthPayload): boolean {
+export function recoverEdgeAuthToDraft(key: string, entry: EdgeAuthPayload): boolean {
   if (!canRecoverEdgeAuthToDraft(entry)) return false;
   return recoverUnsentDraft(key, parseUserText(entry.text).text);
 }
@@ -714,6 +726,7 @@ const lastRestore = new Map<string, { revision: number; entries: OutboxEntry[] |
  *  memory for same-tab navigation and is also written to IndexedDB, so an in-flight image survives a full reload when
  *  storage is available; it never fills the localStorage quota. */
 export function keepOutgoing(key: string, e: Outgoing) {
+  if (ephemeralChat(key)) return;
   if (conversationKeyDeleted(key)) return;
   keptRevision++;
   const hasText = Boolean(e.text.trim());
@@ -746,7 +759,7 @@ export function keepOutgoing(key: string, e: Outgoing) {
       id: e.id, text: e.text, at: e.at, launcher: e.launcher, model: e.model, newId: e.newId, inDoubt: e.inDoubt,
       checkFailed: e.checkFailed, autoCheckStopped: e.autoCheckStopped, autoCheckCount: e.autoCheckCount, nextAutoCheckAt: e.nextAutoCheckAt,
       unconfirmedEcho: e.unconfirmedEcho, lostImages: e.lostImages,
-      error: e.error, code: e.code, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
+      error: e.error, code: e.code, autoRetryBlocked: e.autoRetryBlocked, terminalStop: e.terminalStop, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
       relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, rowAt: rowAt(e), wordsOnly: e.wordsOnly, clearable: e.clearable, images: imageCount,
       editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId,
       ...queuedFields,
@@ -835,8 +848,15 @@ function keptEntries(key: string): (Outgoing & { lostImages: boolean })[] {
     for (let i = 0; i < localStorage.length; i++) {
       const name = localStorage.key(i);
       if (!name?.startsWith(prefix)) continue;
-      const { images, ...k } = JSON.parse(storedValue(name) ?? "null") as Omit<Outgoing, "images"> & { images?: number };
-      if (k.id && typeof k.text === "string") {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(storedValue(name) ?? "null");
+      } catch {
+        continue;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const { images, ...k } = parsed as Omit<Outgoing, "images"> & { images?: number };
+      if (typeof k.id === "string" && k.id && typeof k.text === "string") {
         const kept = keptImages.get(name);
         const imageCount = typeof images === "number" && Number.isFinite(images) && images > 0 ? images : undefined;
         out.push({ ...k, images: kept ? cloneImages(kept) : [], imageCount: kept?.length ? undefined : imageCount, lostImages: Boolean(images) && !kept?.length });
@@ -844,7 +864,7 @@ function keptEntries(key: string): (Outgoing & { lostImages: boolean })[] {
       }
     }
   } catch {
-    // storage unavailable or an unreadable entry: nothing to bring back from localStorage
+    // storage unavailable: nothing to bring back from localStorage
   }
   for (const [name, k] of keptImageOnly) {
     if (!name.startsWith(prefix) || seen.has(k.id)) continue;
@@ -1048,94 +1068,33 @@ export function relayNotice(reply?: DeliveryReply): string | undefined {
   return undefined;
 }
 
-export async function deliver(mid: string, sid: string, e: OutboxEntry, clearDraft?: string, flight = beginMessageSend(mid, sid, e.id, e.text, { hasImages: e.images.length > 0 }), previous?: OutboxEntry): Promise<boolean> {
+/** Both message routes use the ID and credentials captured before the write was queued. */
+export function postEntry<T>(mid: string, sid: string, id: string, request: ReturnType<typeof beginMessageSend>["request"], json: unknown, resume = false) {
+  return apiOp<T>(resume ? "/sessions" : `${sessionPath(mid, sid)}/messages`, { ...request, method: "POST", opId: id, json });
+}
+
+// A new send supplies the sender. Only a retry on a fresh page needs to load it.
+let sender: typeof import("./outbox-ask").sendEntry | undefined;
+
+export async function deliver(mid: string, sid: string, e: OutboxEntry, flight: ReturnType<typeof beginMessageSend>,
+  send = sender, previous?: OutboxEntry, clearDraft?: string): Promise<boolean> {
   const key = outboxKey(mid, sid);
   try {
-    // stays sending through a gap (a hub restart); the client_msg_id is the op id
-    const r = await inSendOrder(key, () => {
-      const st = getState();
-      const row = st.sessions?.[mid]?.find((s) => s.session_id === sid);
-      const machine = st.machines?.find((m) => m.id === mid);
-      if (row && !sessionCan(row, "send") && canResumeOnSend(row, { assistant: Boolean(row.assistant), machine })) {
-        return apiOp<({ session?: Session; launcher_note?: string; waits_on_computer?: boolean } & DeliveryReply & KeptReply) | undefined>("/sessions", {
-          ...flight.request,
-          method: "POST",
-          opId: e.id,
-          json: resumeMessageBody(mid, sid, row, { text: e.text, images: e.images, id: e.id, model: e.model }),
-        });
+    const sent = await inSendOrder(key, async () => {
+      if (!send) {
+        try {
+          send = (await import("./outbox-ask")).sendEntry;
+        } catch (err) {
+          flight.finish("failed");
+          if (list(key).includes(e)) update(key, e.id, { ...failedWith(err), newId: false });
+          return false;
+        }
       }
-      return apiOp<({ session?: Session; queued?: boolean; launcher_note?: string; waits_on_computer?: boolean } & DeliveryReply & KeptReply) | undefined>(`${sessionPath(mid, sid)}/messages`, {
-        ...flight.request,
-        method: "POST",
-        opId: e.id,
-        json: {
-          text: e.text,
-          images: e.images.length ? e.images : undefined,
-          client_msg_id: e.id,
-          launcher: e.launcher || undefined,
-          model: e.model || undefined,
-          clear_draft: clearDraft,
-          edit_group_id: e.editGroupId || undefined,
-          reuse_images_from_item_id: e.reuseImagesFromItemId || undefined,
-        },
-      });
+      sender = send;
+      return send(mid, sid, e, flight, previous, clearDraft);
     });
-    assertDelivered(r); // a bare operation receipt is no delivery (#10194)
-    if (!flight.current()) {
-      if (list(key).includes(e)) keepFailed(mid, sid, e, new ApiError(502, "", { delivered: "unknown" }));
-      else doubtInChat(mid, sid, e.id);
-      return true;
-    }
-    if (isKept(r)) {
-      // the assistant keeps it and sends it by itself: the row's bubble shows it on every device from now on
-      flight.finish("failed");
-      write(key, list(key).filter((x) => x.id !== e.id));
-      showKept(mid, sid, r?.undelivered);
-      return true;
-    }
-    const queued = r?.queued === true;
-    flight.finish(queued ? "queued" : "delivered");
-    update(key, e.id, {
-      ...clearFailure,
-      state: "sent",
-      acceptedAt: Date.now(),
-      clearable: undefined,
-      ...(queued ? { queued: true as const, queuedScope: queueEvidenceScope(key) } : {}),
-    });
-    showLauncherNote(`${mid}/${sid}`, r?.launcher_note);
-    // An outside-terminal Claude took it behind a question only the computer can answer (#5890).
-    if (r?.waits_on_computer) toast(t("lib-outbox.waits_on_computer"), "info");
-    const relayed = relayNotice(r);
-    if (relayed) toast(relayed, "info");
-    return true;
-  } catch (err) {
-    if (flight.current() && flight.settled()) return true;
-    if (isEdgeAuthError(err)) {
-      if (flight.current()) flight.finish("failed");
-      if (previous) {
-        // Retrying an existing failed bubble must never delete its text or retry state on edge sign-in expiry.
-        const restored: OutboxEntry = { ...previous, id: e.id, newId: e.id === previous.id ? previous.newId : false };
-        write(key, list(key).map((x) => (x.id === e.id ? restored : x)));
-      } else if (recoverEdgeAuthToDraft(key, e)) {
-        write(key, list(key).filter((x) => x.id !== e.id));
-        forgetOutgoing(key, e.id);
-      } else {
-        // Structured handoff or attachment payload that a plain text draft would lose: keep it retryable across sign-in.
-        update(key, e.id, { ...failedWith(err), newId: false });
-      }
-      toast(failureText(err), "error");
-      return false;
-    }
-    if (!flight.current()) {
-      if (list(key).includes(e)) keepFailed(mid, sid, e, err);
-      else doubtInChat(mid, sid, e.id);
-      return false;
-    }
-    flight.finish("failed");
-    update(key, e.id, failedWith(err));
-    // The chat has its words: whoever sent it hears that it failed, and may send it again, only when the hub says so.
-    if (!flight.echoed() || outboxEntry(mid, sid, e.id)?.newId) return false;
-    return await readDelivery(mid, sid, e.id, false) !== "not_applied";
+    // Release the send queue before checking a message already visible in the transcript.
+    return sent === "check" ? await readDelivery(mid, sid, e.id, false) !== "not_applied" : sent;
   } finally {
     flight.finish();
   }
@@ -1159,8 +1118,18 @@ export interface ClientOperation {
 
 /** "unread": delivered, and nothing says the model read it. */
 export type OutboxCheck = "applied" | "unread" | "not_applied" | "unknown" | "unavailable" | "stale";
-const checks = new WeakMap<OutboxEntry, { at: number; run: Promise<OutboxCheck> }>();
+const checks = new WeakMap<OutboxEntry, { at: number; auto: boolean; run: Promise<OutboxCheck> }>();
 const rechecks = new Map<string, Set<() => void>>();
+export type ReceiptGate = (() => boolean) & { signal: AbortSignal };
+/** Terminal receipts owe one transcript read per chat, even after the last outbox row or watcher is gone. */
+export const receiptRefreshes = new Set<string>();
+let receiptWatcher: { capture: (entry: OutboxEntry) => ReceiptGate; wake: (entry: OutboxEntry) => void } | undefined;
+
+/** Share the current lazy watcher's lifetime and wake it when an older read releases its slot. */
+export function bindAutomaticReceiptChecks(watcher: NonNullable<typeof receiptWatcher>): () => void {
+  receiptWatcher = watcher;
+  return () => { if (receiptWatcher === watcher) receiptWatcher = undefined; };
+}
 
 /** Every mounted view of a conversation receives late Check refreshes, including for a Check started before a leave
  *  and return. Each cleanup removes only its own registration, leaving other mounted views registered. */
@@ -1175,7 +1144,7 @@ export function registerOutboxRecheck(mid: string, sid: string, recheck: () => v
   };
 }
 
-function refreshOutboxTranscript(key: string) {
+export function refreshOutboxTranscript(key: string) {
   // Snapshot the registrations: a reload can mount or unmount a view.
   for (const recheck of [...(rechecks.get(key) ?? [])]) {
     try { recheck(); } catch {
@@ -1201,43 +1170,56 @@ const awaitsReceipt = (e: OutboxEntry): boolean =>
 /** The messages a reload brought back whose receipt this page asked for by itself. */
 const asked = new Set<string>();
 
-function readDelivery(mid: string, sid: string, id: string, refreshTranscript: boolean, since = 0, auto = false): Promise<OutboxCheck> {
+export function confirmDelivery(mid: string, sid: string, id: string) {
+  const key = outboxKey(mid, sid);
+  receiptRefreshes.add(key);
+  wentInIds.add(id);
+  settleMessageEcho(mid, sid, id);
+  write(key, list(key).filter((e) => e.id !== id));
+}
+
+export function unconfirmedReceipt(key: string, entry: OutboxEntry, at: number, result: OutboxCheck, ok: boolean): OutboxCheck {
+  if (entry.state === "sent") return "unknown";
+  setOutbox(key, list(key).map((e) => e === entry ? { ...e, asked: { at, ok }, checkFailed: result === "unread" ? e.checkFailed : true } : e));
+  return result;
+}
+
+function readDelivery(mid: string, sid: string, id: string, refreshTranscript: boolean, since = 0, canStart?: ReceiptGate): Promise<OutboxCheck> {
   const key = outboxKey(mid, sid);
   const entry = list(key).find((x) => x.id === id);
-  if (!entry || !awaitsReceipt(entry)) return Promise.resolve("stale");
-  if (since && entry.asked && entry.asked.at >= since) return Promise.resolve("stale");
+  if (!entry || !awaitsReceipt(entry) || (since && entry.asked && entry.asked.at >= since)) return Promise.resolve("stale");
+  if (since) canStart ??= receiptWatcher?.capture(entry);
+  if (canStart?.() === false) return Promise.resolve("stale");
+  const auto = Boolean(canStart) || since > 0;
   const existing = checks.get(entry);
-  // a read that began earlier can answer with what was true then: ask again after it
-  if (existing) return existing.at >= since ? existing.run : existing.run.then(() => readDelivery(mid, sid, id, refreshTranscript, since, auto));
+  if (existing) {
+    const fresh = existing.at >= since;
+    const manualFallback = !auto && refreshTranscript && existing.auto;
+    if (fresh && !canStart && !manualFallback) return existing.run;
+    const owner = credentialOwner();
+    return existing.run.then((result) => {
+      if (credentialOwner() !== owner || canStart?.() === false) return "stale";
+      // An older read can predate the turn ending. A manual Check can also outlive a cancelled automatic read.
+      if (fresh && (!manualFallback || result !== "stale")) return result;
+      return readDelivery(mid, sid, id, refreshTranscript, since, canStart);
+    });
+  }
   const at = Date.now();
   const token = getToken(), tokenOwner = credentialOwner();
   const current = () => credentialOwner() === tokenOwner && getToken() === token && list(key).find((x) => x.id === id) === entry;
   const run = (async (): Promise<OutboxCheck> => {
     const receipts = await import("./outbox-receipts").catch(() => undefined);
-    const verdict = current() && await receipts?.readReceipt(mid, sid, entry, { token, tokenOwner, isAuthContextCurrent: current }, auto || since > 0);
     if (!current()) return "stale";
+    if (receipts) return receipts.reconcileDelivery(mid, sid, entry, { token, tokenOwner, isAuthContextCurrent: current }, canStart ?? auto, at, refreshTranscript);
     if (refreshTranscript) refreshOutboxTranscript(key);
     if (!current()) return "stale";
-    // it went in, and either the model read it or its words are in the chat already
-    if (verdict && (verdict.gone || (entry.inChat !== undefined && verdict.patch?.delivered && !verdict.patch.cancelled))) {
-      wentInIds.add(id);
-      settleMessageEcho(mid, sid, id);
-      write(key, list(key).filter((e) => e.id !== id));
-      return "applied";
-    }
-    const asked = { at, ok: Boolean(verdict) && verdict !== false && verdict?.result !== "unavailable" && !verdict?.open };
-    if (verdict && verdict.patch) {
-      update(key, id, { ...verdict.patch, asked });
-      return verdict.result;
-    }
-    if (entry.state === "sent") return "unknown"; // accepted when it was sent: it keeps its minute, then asks to be checked
-    // Pending and unknown keep the original id and the read-only fallback. This hint belongs to this page.
-    const result = verdict ? verdict.result : "unavailable";
-    setOutbox(key, list(key).map((e) => e === entry ? { ...e, asked, checkFailed: result === "unread" ? e.checkFailed : true } : e));
-    return result;
+    return unconfirmedReceipt(key, entry, at, "unavailable", false);
   })();
-  checks.set(entry, { at, run });
-  const forget = () => checks.delete(entry);
+  checks.set(entry, { at, auto, run });
+  const forget = () => {
+    checks.delete(entry);
+    if (current()) receiptWatcher?.wake(entry);
+  };
   void run.then(forget, forget);
   return run;
 }
@@ -1248,12 +1230,12 @@ export function startOutboxRechecks(): () => void {
   let loading = false;
   let stopWatching: (() => void) | undefined;
   const start = () => {
-    if (loading || !Object.values(getState().outbox).some((entries) => entries.some(awaitsReceipt))) return;
+    if (loading || (!receiptRefreshes.size && !Object.values(getState().outbox).some((entries) => entries.some(awaitsReceipt)))) return;
     loading = true;
     void import("./outbox-receipts").then(({ watchReceipts }) => {
       if (!active) return;
       unsubscribe();
-      stopWatching = watchReceipts((mid, sid, id, refresh) => readDelivery(mid, sid, id, refresh, 0, true), refreshOutboxTranscript, awaitsReceipt, (entry) => checks.has(entry), asked);
+      stopWatching = watchReceipts((mid, sid, id, canStart) => readDelivery(mid, sid, id, false, 0, canStart), refreshOutboxTranscript, awaitsReceipt, (entry) => checks.has(entry), asked);
     }, () => { loading = false; });
   };
   const unsubscribe = subscribe(start);
@@ -1267,8 +1249,8 @@ export function startOutboxRechecks(): () => void {
 
 /** A send the conversation refused only because it was compacting its context (code compacting, nothing typed): it
  *  waits in the bubble as queued and goes again by itself once compaction ends (#25317), never as a failed send. */
-export function waitsForCompaction(e: Pick<OutboxEntry, "state" | "code" | "inDoubt">): boolean {
-  return e.state === "failed" && !e.inDoubt && e.code === "compacting";
+export function waitsForCompaction(e: Pick<OutboxEntry, "state" | "code" | "inDoubt" | "autoRetryBlocked" | "terminalStop">): boolean {
+  return e.state === "failed" && !e.inDoubt && e.code === "compacting" && !e.autoRetryBlocked && !e.terminalStop;
 }
 
 /** Sends again every message of this conversation that waits for its compaction (waitsForCompaction). */
@@ -1321,7 +1303,7 @@ export function retryOutboxEntry(mid: string, sid: string, id: string, clearDraf
   const flight = beginMessageSend(mid, sid, next.id, next.text, { hasImages: next.images.length > 0 });
   noteWritten(next.id, next.at);
   write(key, list(key).map((x) => (x.id === id ? next : x)));
-  return { id: next.id, sent: deliver(mid, sid, next, clearDraft, flight, e) };
+  return { id: next.id, sent: deliver(mid, sid, next, flight, undefined, e, clearDraft) };
 }
 
 /** Drops one message from the conversation's outbox, and its copy kept for reloads; nothing is sent. A failed one is
@@ -1365,6 +1347,7 @@ onConversationDeleted((mid, sid) => {
 const credentialChanged = credentialChangeTracker();
 onCredentialChange(() => {
   // Keep durable words/op ids for recovery, but no private memory or in-page restore marks cross a credential boundary.
+  receiptRefreshes.clear();
   const clearImages = credentialChanged();
   // One that stood behind a line of the chat is not brought back as unsent: the line can be its own.
   for (const [key, entries] of Object.entries(getState().outbox)) {

@@ -27,21 +27,24 @@ import (
 // (assistantwire.AskView): the card asking it, and the small grey card it becomes once it is over.
 
 const (
-	maxFormQuestions            = 6     // more questions than this are answered in the app (keeps the form under ~200 components)
-	maxFormOptions              = 20    // options shown per question
-	maxQuestionRunes            = 600   // runes of one question's text
-	maxQuestionBodyJSONBytes    = 1200  // serialized text budget per question preview
-	maxQuestionBodiesJSONBytes  = 3600  // serialized text budget across the form
-	maxContextFallbackRunes     = 800   // reserve room in the card for the question and its options
-	maxOptionDescRunes          = 150   // runes of one option's description
-	maxOptionDescBudget         = 800   // runes of all option descriptions of one question
-	maxDialogRunes              = 2000  // runes of a screen dialog's detail and question
-	maxDialogOptions            = 8     // option buttons of a screen dialog
-	maxScreenRunes              = 2500  // runes of the terminal screen kept in its folded raw panel
+	maxFormQuestions           = 6    // more questions than this are answered in the app (keeps the form under ~200 components)
+	maxFormOptions             = 20   // options shown per question
+	maxQuestionRunes           = 600  // runes of one question's text
+	maxQuestionBodyJSONBytes   = 1200 // serialized text budget per question preview
+	maxQuestionBodiesJSONBytes = 3600 // serialized text budget across the form
+	maxContextFallbackRunes    = 800  // reserve room in the card for the question and its options
+	maxOptionDescRunes         = 150  // runes of one option's description
+	maxOptionDescBudget        = 800  // runes of all option descriptions of one question
+	maxDialogRunes             = 2000 // runes of a screen dialog's detail and question
+	maxDialogOptions           = 8    // option buttons of a screen dialog
+	maxScreenRunes             = 2500 // runes of the terminal screen kept in its folded raw panel
+	// The preview and summary caps live with the shared card gate in botcard; these
+	// aliases keep the permission-card helpers and their tests on that single source.
+	maxMessagePreviewRunes      = botcard.MaxMessagePreviewRunes
+	maxPermissionSummaryRunes   = botcard.MaxPermissionSummaryRunes
 	maxScreenBytes              = 6000  // JSON bytes the laid-out screen may take before it is shrunk (it shares the card)
 	minScreenBytes              = 64    // below this the screen is not what makes the card too big: safeCard's fallback is used
 	maxPermissionReason         = 1000  // runes of a permission's reason
-	maxEditInputRunes           = 1000  // matches botcard.Input max_length (Feishu Card 2.0 input cap)
 	maxCardOutboundMessageBytes = 16000 // matches outboundtext.MaxMessageBytes for message_send edited text
 	maxPlanRunes                = 5000  // runes of a plan shown on its card (clipPlan)
 	maxAnsweredQuestions        = 3     // questions shown on an answered card
@@ -161,6 +164,7 @@ func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskV
 		return safeCard(l, c, open)
 	case proto.IxPermission:
 		c := ixCard(l, v, "assistant-feishu_cards.tag_permission", i18n.T(l, "assistant-feishu_cards.permission_summary", i18n.Args{"tool": v.Tool}))
+		effectivePreview := effectivePermissionPreview(ix)
 		var b strings.Builder
 		fmt.Fprintf(&b, "**%s**", botcard.EscapeMarkdown(v.Tool))
 		if ix.Reason != "" {
@@ -171,8 +175,10 @@ func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskV
 			c.Markdown(warnMD)
 		}
 		if sum := strings.TrimSpace(ix.Summary); sum != "" {
-			if !v.ExactProposal {
-				sum = clip(sum, 2500)
+			if !exactOwnerProposal(ix) {
+				if r := []rune(sum); len(r) > maxPermissionSummaryRunes {
+					sum = string(r[:maxPermissionSummaryRunes]) + i18n.T(l, "assistant-feishu_cards.clipped")
+				}
 			}
 			if isProsePermission(ix) {
 				c.Markdown(botcard.EscapeMarkdown(sum))
@@ -184,11 +190,15 @@ func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskV
 		}
 		appendVoiceLintSoftCollapsible(l, c, ix.LintReport)
 		if len(ix.Fields) > 0 {
+			if md := botcard.MessagePreviewMarkdown(l, effectivePreview); md != "" {
+				c.Markdown(md)
+			}
 			if ix.CanClarify && !ix.Private {
 				c.Form("clarify", []any{botcard.Input("question", "", i18n.T(l, "assistant-feishu_cards.question_placeholder"), false)},
 					botcard.Submit(i18n.T(l, "assistant-feishu_cards.have_question"), botcard.Default, "permission_clarify", val(map[string]any{"clarify": "1"})))
 			}
-			if inlinePermissionFields(ix) {
+			blocked := permissionNeedsFullReview(ix)
+			if inlinePermissionFields(ix) && !blocked {
 				var fields []any
 				for i, f := range ix.Fields {
 					input := botcard.Input("field"+strconv.Itoa(i), f.Label, f.Placeholder, false)
@@ -197,6 +207,9 @@ func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskV
 				}
 				c.Form("permission", fields, botcard.Submit(i18n.T(l, "assistant-feishu_cards.allow"), botcard.Primary, "permission_allow", val(map[string]any{"allow": "1"})))
 			} else {
+				if blocked {
+					c.Note(permissionReviewNote(l, ix))
+				}
 				c.Note(i18n.T(l, "assistant-feishu_cards.fields_in_app"))
 				if open != nil && public {
 					open["type"] = botcard.Primary
@@ -215,16 +228,27 @@ func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskV
 			c.AppendToLinks(open)
 			return safeCard(l, c, open)
 		}
+		blocked := permissionNeedsFullReview(ix)
+		if md := botcard.MessagePreviewMarkdown(l, effectivePreview); md != "" {
+			c.Markdown(md)
+		}
+		if blocked {
+			c.Note(permissionReviewNote(l, ix))
+			if open != nil && public {
+				open["type"] = botcard.Primary
+			}
+		}
 		if ix.CanClarify && !ix.Private {
 			// Question-only form: no Resolution.Values, Allow or Deny travels with it.
 			c.Form("clarify", []any{botcard.Input("question", "", i18n.T(l, "assistant-feishu_cards.question_placeholder"), false)},
 				botcard.Submit(i18n.T(l, "assistant-feishu_cards.have_question"), botcard.Default, "permission_clarify", val(map[string]any{"clarify": "1"})))
 		}
-		bs := []botcard.Button{
-			botcard.Btn(i18n.T(l, "assistant-feishu_cards.allow"), botcard.Primary, val(map[string]any{"allow": "1"})),
-			botcard.Btn(i18n.T(l, "assistant-feishu_cards.deny"), botcard.Danger, val(map[string]any{"allow": "0"})),
+		bs := []botcard.Button{}
+		if !blocked {
+			bs = append(bs, botcard.Btn(i18n.T(l, "assistant-feishu_cards.allow"), botcard.Primary, val(map[string]any{"allow": "1"})))
 		}
-		if label := permissionAlwaysLabel(l, ix); label != "" {
+		bs = append(bs, botcard.Btn(i18n.T(l, "assistant-feishu_cards.deny"), botcard.Danger, val(map[string]any{"allow": "0"})))
+		if label := permissionAlwaysLabel(l, ix); label != "" && !blocked {
 			// A permission that stays for the session asks first.
 			bs = append(bs, botcard.Confirm(botcard.Btn(clip(label, 20), botcard.Default, val(map[string]any{"allow": "1", "always": "1"})),
 				i18n.T(l, "assistant-feishu_cards.confirm_always_title"), i18n.T(l, "assistant-feishu_cards.confirm_always_text")))
@@ -476,9 +500,16 @@ func senderOptionsMarkdown(l i18n.Lang, ix proto.Interaction) string {
 // renderInteractivePermission builds the Feishu Card 2.0 interactive form for permission cards with
 // SenderOptions and/or EditableText, keeping strict non-auto-promotion, card nesting rules, and safe edit bounds.
 func renderInteractivePermission(l i18n.Lang, c *botcard.Card, ix proto.Interaction, val func(map[string]any) map[string]any) {
+	if md := botcard.MessagePreviewMarkdown(l, effectivePermissionPreview(ix)); md != "" {
+		c.Markdown(md)
+	}
+	blocked := permissionNeedsFullReview(ix)
+	if blocked {
+		c.Note(permissionReviewNote(l, ix))
+	}
 	hasSenders := len(ix.SenderOptions) > 0
 	avail := availableSenderOptions(ix)
-	canAllow := !hasSenders || len(avail) > 0
+	canAllow := (!hasSenders || len(avail) > 0) && !blocked
 	defOpt, defOK := defaultAvailableSender(ix)
 
 	hasUserAvailable := false
@@ -513,7 +544,7 @@ func renderInteractivePermission(l i18n.Lang, c *botcard.Card, ix proto.Interact
 	}
 
 	var fields []any
-	if hasSenders && len(avail) > 0 {
+	if canAllow && hasSenders && len(avail) > 0 {
 		limit := min(len(avail), maxFormOptions)
 		selectOpts := make([]botcard.Option, 0, limit)
 		hasDefInSelect := false
@@ -535,7 +566,7 @@ func renderInteractivePermission(l i18n.Lang, c *botcard.Card, ix proto.Interact
 
 	hasEditInput := false
 	if canAllow && ix.EditableText != "" {
-		if len([]rune(ix.EditableText)) <= maxEditInputRunes {
+		if len([]rune(ix.EditableText)) <= botcard.MaxEditInputRunes {
 			editInput := botcard.Input("edited_text", i18n.T(l, "assistant-feishu_cards.edit_text_label"), i18n.T(l, "assistant-feishu_cards.edit_text_placeholder"), true)
 			editInput["default_value"] = ix.EditableText
 			fields = append(fields, editInput)
@@ -594,6 +625,79 @@ func renderInteractivePermission(l i18n.Lang, c *botcard.Card, ix proto.Interact
 	}
 
 	c.Form("permission", fields, submits...)
+}
+
+// exactOwnerProposal reports whether ix is an exact owner-action proposal, which shows its
+// complete arguments unclipped in Summary. Card rendering and the allow callback share this
+// test so both exempt the same cards.
+func exactOwnerProposal(ix proto.Interaction) bool {
+	return ix.OwnerProposal && ix.ApprovalBatchID != ""
+}
+
+// permissionSummaryRunes is the rune count of the permission summary the card displays.
+func permissionSummaryRunes(ix proto.Interaction) int {
+	return len([]rune(strings.TrimSpace(ix.Summary)))
+}
+
+// permissionSummaryCapped reports whether an outward permission card that is not an exact
+// proposal carries a Summary longer than maxPermissionSummaryRunes. The shared gate lives in
+// botcard so card rendering and the allow callback use one implementation.
+func permissionSummaryCapped(ix proto.Interaction) bool {
+	return botcard.PermissionSummaryCapped(ix)
+}
+
+// effectivePermissionPreview returns the preview a permission card renders for ix without
+// mutating ix.MessagePreview. When the card clips an over-long outward summary it returns a
+// copy carrying truncation metadata: an existing truncation reason and positive original rune
+// count are kept, missing fields are filled only for a summary cap, and an absent preview
+// becomes a metadata-only copy so the cut is never silent. A body longer than
+// maxMessagePreviewRunes is its own card_cap truncation; the summary length never replaces
+// the body's original rune count, and an upstream reason with an unknown body length keeps
+// OriginalRunes unset so the card shows the unknown-length notice.
+func effectivePermissionPreview(ix proto.Interaction) *proto.ApprovalMessagePreview {
+	if !permissionSummaryCapped(ix) {
+		return ix.MessagePreview
+	}
+	var preview proto.ApprovalMessagePreview
+	if ix.MessagePreview != nil {
+		preview = *ix.MessagePreview
+	}
+	if preview.Truncated {
+		if strings.TrimSpace(preview.TruncationReason) == "" {
+			preview.TruncationReason = proto.MessagePreviewTruncationSummary
+		}
+		if preview.OriginalRunes <= 0 && strings.TrimSpace(preview.TruncationReason) == proto.MessagePreviewTruncationSummary {
+			preview.OriginalRunes = permissionSummaryRunes(ix)
+		}
+		return &preview
+	}
+	if bodyRunes := len([]rune(preview.Body)); bodyRunes > maxMessagePreviewRunes {
+		preview.Truncated = true
+		preview.TruncationReason = proto.MessagePreviewTruncationCard
+		if preview.OriginalRunes < bodyRunes {
+			preview.OriginalRunes = bodyRunes
+		}
+		return &preview
+	}
+	preview.Truncated = true
+	preview.TruncationReason = proto.MessagePreviewTruncationSummary
+	preview.OriginalRunes = permissionSummaryRunes(ix)
+	return &preview
+}
+
+// permissionNeedsFullReview reports an outward permission card that requires full review in the app:
+// the manager review floor or a body the card cannot show in full.
+func permissionNeedsFullReview(ix proto.Interaction) bool {
+	return ix.RequiresReview || !botcard.OutwardBodyFullyVisible(ix)
+}
+
+// permissionReviewNote picks the full-review note: a body the card cannot show uses the outward body note,
+// while a manager review floor without truncation points at full review in Persona.
+func permissionReviewNote(l i18n.Lang, ix proto.Interaction) string {
+	if !botcard.OutwardBodyFullyVisible(ix) {
+		return i18n.T(l, "assistant-feishu_cards.outward_body_in_app")
+	}
+	return i18n.T(l, "assistant-feishu_cards.permission_review_in_app")
 }
 
 func voiceLintHardBlocksMarkdown(l i18n.Lang, report *proto.VoiceLintReport) string {

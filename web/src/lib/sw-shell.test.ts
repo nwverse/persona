@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ASSET_LIMIT, assetsIn } from "./sw-routes";
-import { broughtByPage, dropShellIfMissingAsset, isShell, keepCompleteShell, mustFollow, onKeepShellMessage, shellKeeper, shellResponse, trimAssetCache, verifiedCachedShell, type CacheLike, type ShellDeps } from "./sw-shell";
+import { afterPaintIn, afterPaintTag, ASSET_LIMIT, assetsIn } from "./sw-routes";
+import { broughtByPage, dropShellIfMissingAsset, ensureKeptShell, isShell, keepCompleteShell, mustFollow, onKeepShellMessage, pageFirst, putLiveShell, restoreShellIfCached, shellKeeper, shellResponse, trimAssetCache, verifiedCachedShell, type CacheLike, type ShellDeps } from "./sw-shell";
 
 const html = (body = "<html>new</html>", status = 200) => new Response(body, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
 // What a navigation fetch (redirect: "manual") returns for a redirect: status 0, type "opaqueredirect"; not constructible.
@@ -215,6 +215,46 @@ describe("service worker atomic shell cache and self-healing", () => {
     expect(await shells.store.get("/")?.text()).toContain("main-old.js");
   });
 
+  it("preserves the kept shell's startup chunks when an incomplete shell fetch trims ASSET_CACHE", async () => {
+    const shells = memoryCache([["/", html(shellWithDynamicChunks("old"))]]);
+    const assets = memoryCache([
+      ["/assets/main-old.js", new Response("export {};")],
+      ["/assets/client-old.js", new Response("export {};")],
+      ["/assets/App-old.js", new Response("export {};")],
+      ["/assets/back-close-old.js", new Response("export {};")],
+      ["/assets/stale-v0.js", new Response("export {};")],
+    ]);
+    const ok = await keepCompleteShell(
+      html(shellWithDynamicChunks("new")),
+      shells,
+      assets,
+      async (u) => (u.includes("back-close") ? new Response("503", { status: 503 }) : new Response("export {};", { status: 200, headers: { "Content-Type": "text/javascript" } })),
+      5,
+      assetsIn,
+    );
+    expect(ok).toBe(false);
+    expect(assets.store.size).toBeLessThanOrEqual(5);
+    for (const kept of ["/assets/main-old.js", "/assets/client-old.js", "/assets/App-old.js", "/assets/back-close-old.js"]) {
+      expect(assets.store.has(kept)).toBe(true);
+    }
+    const bootable = await verifiedCachedShell(shells, assets, assetsIn);
+    expect(bootable).toBeDefined();
+    expect(await bootable?.text()).toContain("main-old.js");
+  });
+
+  it("skips trimming after a partial download when reading the previous shell times out", async () => {
+    const shells = memoryCache([["/", html(shellWithDynamicChunks("old"))]]);
+    const assets = memoryCache([["/assets/main-old.js", new Response("old")]]);
+    const timeout = async () => { throw new Error("Cache read timed out"); };
+    const kept = await keepCompleteShell(
+      html(shellWithDynamicChunks("new")), { ...shells, match: timeout }, assets,
+      async () => new Response(null, { status: 503 }), 0, assetsIn,
+    );
+    expect(kept).toBe(false);
+    expect(shells.store.has("/")).toBe(true);
+    expect(assets.store.has("/assets/main-old.js")).toBe(true);
+  });
+
   it("drops an incomplete cached shell so navigation never boots into missing startup chunks", async () => {
     const shells = memoryCache([["/", html(shellWithDynamicChunks("old"))]]);
     const assets = memoryCache([["/assets/main-old.js", new Response("export {};", { status: 200 })]]);
@@ -415,11 +455,381 @@ describe("a file the page asks for later", () => {
     vi.useRealTimers();
   });
 
+  it("takes the page's own copies while it brings them, and fetches the rest once it has gone quiet", async () => {
+    vi.useFakeTimers();
+    const kept = new Map<string, Response>();
+    const fetched: string[] = [];
+    const get = pageFirst(cacheOf(kept), 15_000, async (u) => (fetched.push(u), new Response(u)), ["/assets/all.css"]);
+    // the page brings its own first files (app-first, 2 MB); another language's catalog it never asks for
+    const own = get("/assets/app-first-1.js");
+    const other = get("/assets/client-early-ja-2.js");
+    const sheet = get("/assets/all.css");
+    await vi.advanceTimersByTimeAsync(1_200);
+    const file = new Response("app");
+    kept.set("/assets/app-first-1.js", file);
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(own).resolves.toBe(file);
+    expect(fetched).toEqual([]); // nothing beside the page's first files
+    // 2 s without another file: the rest is fetched, long before 15 s, so a short visit keeps the shell
+    await vi.advanceTimersByTimeAsync(2_000);
+    await other;
+    expect(fetched).toEqual(["/assets/client-early-ja-2.js"]);
+    // the whole stylesheet, which the page asks for after its first messages, still gets the full wait
+    await vi.advanceTimersByTimeAsync(5_000);
+    const whole = new Response("css");
+    kept.set("/assets/all.css", whole);
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(sheet).resolves.toBe(whole);
+    expect(fetched).toEqual(["/assets/client-early-ja-2.js"]);
+    // installing, or a page asking to keep the shell: at once
+    await pageFirst(cacheOf(new Map()), 0, async (u) => (fetched.push(u), new Response(u)))("/assets/main-3.js");
+    expect(fetched).toEqual(["/assets/client-early-ja-2.js", "/assets/main-3.js"]);
+    vi.useRealTimers();
+  });
+
+  it("waits on a file the page is still downloading, however slow, and counts its requests as activity", async () => {
+    vi.useFakeTimers();
+    const kept = new Map<string, Response>();
+    const fetched: string[] = [];
+    let asked = Date.now();
+    let finish: () => void = () => {};
+    const downloads = new Map<string, Promise<unknown>>([["/assets/app-first-1.js", new Promise<void>((resolve) => (finish = resolve))]]);
+    const page = { pending: (u: string) => downloads.get(u), lastAsked: () => asked };
+    const get = pageFirst(cacheOf(kept), 15_000, async (u) => (fetched.push(u), new Response(u)), [], page);
+    // a slow phone network: app-first (2 MB) takes 6 s, nothing else arrives meanwhile
+    const own = get("/assets/app-first-1.js");
+    const font = get("/assets/client-3.js");
+    await vi.advanceTimersByTimeAsync(1_500);
+    asked = Date.now(); // the page asks for client-3 at 1.5 s, also slow
+    downloads.set("/assets/client-3.js", new Promise(() => {}));
+    await vi.advanceTimersByTimeAsync(4_500);
+    expect(fetched).toEqual([]); // neither is fetched beside the page
+    const file = new Response("app");
+    kept.set("/assets/app-first-1.js", file);
+    finish();
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(own).resolves.toBe(file);
+    // a download that never ends is waited for no longer than the patience
+    await vi.advanceTimersByTimeAsync(10_000);
+    await font;
+    expect(fetched).toEqual(["/assets/client-3.js"]);
+    vi.useRealTimers();
+  });
+
+  it("fetches a file the page never brings after 2 s even when the page brought nothing", async () => {
+    vi.useFakeTimers();
+    const fetched: string[] = [];
+    const got = pageFirst(cacheOf(new Map()), 15_000, async (u) => (fetched.push(u), new Response(u)))("/assets/standalone-4.js");
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(fetched).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await got;
+    expect(fetched).toEqual(["/assets/standalone-4.js"]);
+    vi.useRealTimers();
+  });
+
   it("is left to the worker when the page never asks", async () => {
     vi.useFakeTimers();
     const got = broughtByPage(cacheOf(new Map()), "/assets/all.css", 1_000);
     await vi.advanceTimersByTimeAsync(1_000);
     await expect(got).resolves.toBeUndefined();
     vi.useRealTimers();
+  });
+});
+
+// A shell whose page asks for the chunk of views/after-paint.tsx right after its first render, named as the build names it.
+const shellWithAfterPaint = (tag: string) =>
+  shellWithDynamicChunks(tag).replace("</head>", `${afterPaintTag([`assets/after-paint-${tag}.js`])}</head>`);
+const js = () => new Response("export {};", { status: 200, headers: { "Content-Type": "text/javascript" } });
+
+describe("the chunk the page asks for right after its first render (afterPaintIn)", () => {
+  it("is named in the shell's head but is not a file the shell needs to start", () => {
+    const page = shellWithAfterPaint("a");
+    expect(afterPaintIn(page)).toEqual(["/assets/after-paint-a.js"]);
+    expect(assetsIn(page)).not.toContain("/assets/after-paint-a.js");
+    expect(afterPaintIn(shellWithDynamicChunks("a"))).toEqual([]);
+  });
+
+  it("keeps the shell, which then opens offline, when the chunk cannot be fetched", async () => {
+    const shells = memoryCache();
+    const assets = memoryCache();
+    const ok = await keepCompleteShell(
+      html(shellWithAfterPaint("a")),
+      shells,
+      assets,
+      async (u) => {
+        if (u.includes("after-paint")) throw new TypeError("Failed to fetch");
+        return js();
+      },
+      ASSET_LIMIT,
+      assetsIn,
+      afterPaintIn,
+    );
+    expect(ok).toBe(true);
+    expect(assets.store.has("/assets/after-paint-a.js")).toBe(false);
+    // offline: the page load is answered from the kept shell, which has every file it needs to start
+    const offline = await verifiedCachedShell(shells, assets, assetsIn);
+    expect(await offline?.text()).toContain("main-a.js");
+  });
+
+  it("is in the cache with a shell kept after a deploy, before a page of the new version ever ran", async () => {
+    const shells = memoryCache([["/", html(shellWithAfterPaint("old"))]]);
+    const assets = memoryCache([["/assets/after-paint-old.js", js()]]);
+    const fetched: string[] = [];
+    // the hub's keep-shell message after a deploy: only the service worker fetches, no page asks for anything
+    const ok = await keepCompleteShell(html(shellWithAfterPaint("new")), shells, assets, async (u) => (fetched.push(u), js()), ASSET_LIMIT, assetsIn, afterPaintIn);
+    expect(ok).toBe(true);
+    expect(fetched).toContain("/assets/after-paint-new.js");
+    expect(assets.store.has("/assets/after-paint-new.js")).toBe(true);
+  });
+
+  it("is not fetched again when the cache has it", async () => {
+    const shells = memoryCache();
+    const assets = memoryCache([["/assets/after-paint-a.js", js()]]);
+    const fetched: string[] = [];
+    await keepCompleteShell(html(shellWithAfterPaint("a")), shells, assets, async (u) => (fetched.push(u), js()), ASSET_LIMIT, assetsIn, afterPaintIn);
+    expect(fetched).not.toContain("/assets/after-paint-a.js");
+  });
+
+  it("is not evicted with 400 files in the cache, while its shell is kept", async () => {
+    const shells = memoryCache();
+    // the chunk first in the cache, so the oldest, then 400 others the pages fetched since
+    const assets = memoryCache([["/assets/after-paint-a.js", js()], ...Array.from({ length: ASSET_LIMIT }, (_, i): [string, Response] => [`/assets/page-${i}.js`, js()])]);
+    const ok = await keepCompleteShell(html(shellWithAfterPaint("a")), shells, assets, async () => js(), ASSET_LIMIT, assetsIn, afterPaintIn);
+    expect(ok).toBe(true);
+    expect(assets.store.size).toBeLessThanOrEqual(ASSET_LIMIT);
+    expect(assets.store.has("/assets/after-paint-a.js")).toBe(true);
+    for (const needed of assetsIn(shellWithAfterPaint("a"))) expect(assets.store.has(needed)).toBe(true);
+  });
+
+  it("stays with the kept shell when a newer shell could not be kept and the cache is trimmed", async () => {
+    const shells = memoryCache([["/", html(shellWithAfterPaint("old"))]]);
+    const assets = memoryCache([
+      ["/assets/after-paint-old.js", js()],
+      ...assetsIn(shellWithDynamicChunks("old")).map((u): [string, Response] => [u, js()]),
+      ["/assets/stale-v0.js", js()],
+    ]);
+    const ok = await keepCompleteShell(
+      html(shellWithAfterPaint("new")),
+      shells,
+      assets,
+      async (u) => (u.includes("back-close") ? new Response("503", { status: 503 }) : js()),
+      5,
+      assetsIn,
+      afterPaintIn,
+    );
+    expect(ok).toBe(false);
+    expect(assets.store.has("/assets/after-paint-old.js")).toBe(true);
+    expect(assets.store.has("/assets/after-paint-new.js")).toBe(false);
+  });
+
+  it("caches every `/` startup lazy chunk (SidebarSpaces, urgent-calls, voice slots) on keep-shell and survives partial failure (#48635)", async () => {
+    const startupChunks = [
+      "assets/SidebarSpaces-new.js",
+      "assets/tracks-new.js",
+      "assets/urgent-calls-new.js",
+      "assets/chat-early-new.js",
+      "assets/slots-new.js",
+      "assets/module-code-new.js",
+      "assets/_meta.json-voice-en.js",
+      "assets/MainRuntimeBadge-new.js",
+      "assets/CommentMarks-new.js",
+      "assets/ItemsLoadErrorNotice-new.js",
+    ];
+    const deployed = shellWithDynamicChunks("new").replace("</head>", `${afterPaintTag(startupChunks)}</head>`);
+    expect(afterPaintIn(deployed)).toEqual(startupChunks.map((f) => `/${f}`));
+    for (const f of startupChunks) expect(assetsIn(deployed)).not.toContain(`/${f}`);
+
+    // Full keep-shell after a deploy: all startup chunks are fetched (bounded concurrency) and cached before any new page runs.
+    const shells = memoryCache();
+    const assets = memoryCache();
+    let inFlight = 0;
+    let peak = 0;
+    const ok = await keepCompleteShell(
+      html(deployed),
+      shells,
+      assets,
+      async (u) => {
+        if (startupChunks.some((f) => u === `/${f}`)) {
+          peak = Math.max(peak, ++inFlight);
+          await Promise.resolve();
+          inFlight--;
+        }
+        return js();
+      },
+      ASSET_LIMIT,
+      assetsIn,
+      afterPaintIn,
+    );
+    expect(ok).toBe(true);
+    expect(peak).toBeLessThanOrEqual(6);
+    for (const f of startupChunks) expect(assets.store.has(`/${f}`), f).toBe(true);
+
+    // Partial failure in one after-paint chunk still caches all remaining startup chunks and keeps the shell bootable offline.
+    const shells2 = memoryCache();
+    const assets2 = memoryCache();
+    const ok2 = await keepCompleteShell(
+      html(deployed),
+      shells2,
+      assets2,
+      async (u) => {
+        if (u === "/assets/CommentMarks-new.js") throw new TypeError("Failed to fetch");
+        return js();
+      },
+      ASSET_LIMIT,
+      assetsIn,
+      afterPaintIn,
+    );
+    expect(ok2).toBe(true);
+    expect(assets2.store.has("/assets/CommentMarks-new.js")).toBe(false);
+    expect(assets2.store.has("/assets/SidebarSpaces-new.js")).toBe(true);
+    expect(assets2.store.has("/assets/urgent-calls-new.js")).toBe(true);
+    expect(assets2.store.has("/assets/slots-new.js")).toBe(true);
+    expect(await verifiedCachedShell(shells2, assets2, assetsIn)).toBeDefined();
+  });
+});
+
+// Simulates browser CacheStorage semantics: deleting the named cache unlinks it while already-opened handles stay
+// writable as detached instances whose puts never appear in subsequent caches.open() calls (#48590).
+function cacheStorageSlot(initial: [string, Response][] = []) {
+  let live = memoryCache(initial);
+  let opens = 0;
+  return {
+    open: async () => {
+      opens++;
+      return live;
+    },
+    deleteBucket: () => {
+      live = memoryCache();
+    },
+    current: () => live,
+    opens: () => opens,
+  };
+}
+
+describe("surviving concurrent CacheStorage.delete during deploy (#48590)", () => {
+  it("putLiveShell re-opens and rewrites `/` when the first handle is detached mid-put", async () => {
+    const slot = cacheStorageSlot([["/", html(shellWithDynamicChunks("old"))]]);
+    let detachedOnce = false;
+    const openShell = async (): Promise<CacheLike> => {
+      const handle = await slot.open();
+      if (!detachedOnce) {
+        detachedOnce = true;
+        return {
+          ...handle,
+          async put(req, res) {
+            // Another tab deletes the bucket while this handle is writing.
+            slot.deleteBucket();
+            await handle.put(req, res);
+            // The detached handle itself still reports "/" in keys(), hiding the loss unless re-opened.
+            expect((await handle.keys()).map((k) => new URL(k.url).pathname)).toContain("/");
+          },
+        };
+      }
+      return handle;
+    };
+
+    await putLiveShell(openShell, html(shellWithDynamicChunks("new")));
+    const liveSaved = await slot.current().match("/", { ignoreVary: true });
+    expect(await liveSaved?.text()).toContain("main-new.js");
+  });
+
+  it("keepCompleteShell defers opening SHELL_CACHE until assets finish and heals deletions during after-paint fetches", async () => {
+    const slot = cacheStorageSlot([["/", html(shellWithAfterPaint("old"))]]);
+    const assets = memoryCache();
+    const deployed = shellWithAfterPaint("new");
+    let sawStartupDelete = false;
+    let sawAfterPaintDelete = false;
+
+    const ok = await keepCompleteShell(
+      html(deployed),
+      slot.open,
+      assets,
+      async (u) => {
+        if (!sawStartupDelete && u.includes("main-new.js")) {
+          sawStartupDelete = true;
+          // No shell handle should have been opened yet during startup asset downloads.
+          expect(slot.opens()).toBe(0);
+          slot.deleteBucket();
+        }
+        if (!sawAfterPaintDelete && u.includes("after-paint-new.js")) {
+          sawAfterPaintDelete = true;
+          // Even if a stale tab wipes the bucket after `/` was put, after-paint completion heals it.
+          slot.deleteBucket();
+        }
+        return js();
+      },
+      ASSET_LIMIT,
+      assetsIn,
+      afterPaintIn,
+    );
+
+    expect(ok).toBe(true);
+    expect(sawStartupDelete).toBe(true);
+    expect(sawAfterPaintDelete).toBe(true);
+    const liveSaved = await slot.current().match("/", { ignoreVary: true });
+    expect(await liveSaved?.text()).toContain("main-new.js");
+  });
+
+  it("keepCompleteShell restores the new shell if an older worker overwrites `/` during after-paint fetches", async () => {
+    const slot = cacheStorageSlot([["/", html(shellWithAfterPaint("old"))]]);
+    const assets = memoryCache();
+    const ok = await keepCompleteShell(
+      html(shellWithAfterPaint("new")),
+      slot.open,
+      assets,
+      async (u) => {
+        if (u.includes("after-paint-new.js")) {
+          await slot.current().put("/", html(shellWithAfterPaint("old")));
+        }
+        return js();
+      },
+      ASSET_LIMIT,
+      assetsIn,
+      afterPaintIn,
+    );
+    expect(ok).toBe(true);
+    expect(await (await slot.current().match("/", { ignoreVary: true }))?.text()).toContain("main-new.js");
+  });
+
+  it("ensureKeptShell restores a shell wiped or overwritten between install and activate without refetching", async () => {
+    const slot = cacheStorageSlot();
+    const kept = html(shellWithDynamicChunks("new"));
+    const fallback = vi.fn(async () => true);
+
+    // Deleted between install and activate: restored directly from `kept`.
+    await ensureKeptShell(slot.open, kept, fallback);
+    expect(fallback).not.toHaveBeenCalled();
+    expect(await (await slot.current().match("/", { ignoreVary: true }))?.text()).toContain("main-new.js");
+
+    // Overwritten by an older worker: restored directly from `kept`.
+    await slot.current().put("/", html(shellWithDynamicChunks("old")));
+    await ensureKeptShell(slot.open, kept, fallback);
+    expect(fallback).not.toHaveBeenCalled();
+    expect(await (await slot.current().match("/", { ignoreVary: true }))?.text()).toContain("main-new.js");
+
+    // No `kept` response and empty cache: invokes fallback once.
+    slot.deleteBucket();
+    await ensureKeptShell(slot.open, undefined, fallback);
+    expect(fallback).toHaveBeenCalledTimes(1);
+  });
+
+  it("restoreShellIfCached writes `/` immediately only when the shell cache is empty and all startup assets are cached", async () => {
+    const newHtml = shellWithDynamicChunks("new");
+    const slot = cacheStorageSlot();
+    const assets = memoryCache();
+
+    // Missing startup assets: does not cache an incomplete shell.
+    expect(await restoreShellIfCached(slot.open, assets, html(newHtml), assetsIn)).toBe(false);
+    expect(slot.current().store.has("/")).toBe(false);
+
+    // All startup assets already in ASSET_CACHE: restores `/` with zero network fetches.
+    for (const u of assetsIn(newHtml)) assets.store.set(u, js());
+    expect(await restoreShellIfCached(slot.open, assets, html(newHtml), assetsIn)).toBe(true);
+    expect(await (await slot.current().match("/", { ignoreVary: true }))?.text()).toContain("main-new.js");
+
+    // Already populated: leaves existing entry untouched.
+    expect(await restoreShellIfCached(slot.open, assets, html(shellWithDynamicChunks("other")), assetsIn)).toBe(false);
+    expect(await (await slot.current().match("/", { ignoreVary: true }))?.text()).toContain("main-new.js");
   });
 });

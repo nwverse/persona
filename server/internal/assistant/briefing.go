@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -145,32 +147,23 @@ func (s *Service) briefAsked(f *briefFacts, shown []string) {
 	s.setupTold(fromBriefSetup(f.Setup), f.At) // the card carried the week's block
 	asked := map[string]time.Time{}
 	for _, r := range f.Accept {
-		asked[r.ID] = r.Asked
-	}
-	b := &s.accept
-	b.mu.Lock()
-	if s.loadAcceptLocked(ctx) {
-		for _, id := range shown {
-			if a := b.asks[id]; a != nil && a.AskedAt.Equal(asked[id]) {
-				a.RemindedAt = time.Now().UTC()
-				a.toldByBriefing()
-			}
+		if slices.Contains(shown, r.ID) {
+			asked[r.ID] = r.Asked
 		}
-		s.saveAcceptLocked(ctx)
 	}
-	b.mu.Unlock()
+	s.accept.Briefed(ctx, asked, true)
 	s.askChanged(ctx)
 }
 
 // presentBriefAcceptance annotates the response copy of the run's snapshot. Keep unknown
 // sections and row fields intact so that a rolling upgrade can read a newer writer's card.
-func (s *Service) presentBriefAcceptance(ctx context.Context, it FeedItem) FeedItem {
+func (s *Service) presentBriefAcceptance(ctx context.Context, it assistantwire.FeedItem) assistantwire.FeedItem {
 	var body map[string]json.RawMessage
 	var rows []json.RawMessage
 	if json.Unmarshal(it.Body, &body) != nil || json.Unmarshal(body["accept"], &rows) != nil {
 		return it
 	}
-	policy := s.settings(ctx).OrchestrationPolicy
+	policy := s.settings(ctx).Permissions.SavedPolicy()
 	changed := false
 	for i, raw := range rows {
 		var row struct {
@@ -180,7 +173,7 @@ func (s *Service) presentBriefAcceptance(ctx context.Context, it FeedItem) FeedI
 		if json.Unmarshal(raw, &row) != nil || row.ID == "" || row.AskedAt.IsZero() {
 			continue
 		}
-		a, readable, hasAsk := s.askCopyReadable(row.ID)
+		a, readable, hasAsk := s.accept.Read(row.ID)
 		if !readable {
 			break
 		}
@@ -189,7 +182,7 @@ func (s *Service) presentBriefAcceptance(ctx context.Context, it FeedItem) FeedI
 			if err != nil {
 				continue
 			}
-			if found && (ownerPassPending(&a, todo) || a.AcceptedAt.IsZero() && acceptRoundWaits(&a, todo, false, policy)) {
+			if found && (a.PassPending(taskFacts(todo)) || a.AcceptedAt.IsZero() && a.Waits(taskFacts(todo), policy, false)) {
 				continue
 			}
 		}

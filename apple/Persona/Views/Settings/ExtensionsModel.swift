@@ -1,13 +1,14 @@
 import Foundation
 import Observation
 import PersonaWire
+import PersonaExtensionWire
 
 // Settings › Extensions (docs/extensions/extensions.md「The hub's API」): the hub's plugins, each one's switch, its configuration as a form drawn
 // from its schema (`form.fields`), its secrets, write-only, and the pages it draws (`ui`, ExtensionUIModel). Installing,
 // upgrading and removing are done on the hub's machine (`personad plugin`), or from a plugin market the hub has
 // (ExtensionMarketModel: only what a market lists).
 
-/// One of GET /api/v1/plugins.
+/// One of GET /api/v1/extensions.
 nonisolated struct HubExtension: Codable, Hashable, Sendable, Identifiable {
     var id: String
     var name: String
@@ -133,7 +134,7 @@ nonisolated struct ExtensionNodeState: Codable, Hashable, Sendable {
     }
 }
 
-/// A market plugin's newer version and where it stands (ExtensionView.upgrade, GET /api/v1/plugins/-/upgrades).
+/// A market plugin's newer version and where it stands (ExtensionView.upgrade, GET /api/v1/extensions/-/upgrades).
 nonisolated struct ExtensionUpgrade: Codable, Hashable, Sendable, Identifiable {
     var id: String
     var name: String?
@@ -171,7 +172,7 @@ nonisolated struct ExtensionUpgradeNote: Codable, Hashable, Sendable {
     var at: Date
 }
 
-/// GET /api/v1/plugins/-/upgrades: the global switch and the newer versions.
+/// GET /api/v1/extensions/-/upgrades: the global switch and the newer versions.
 nonisolated struct ExtensionUpgrades: Decodable, Hashable, Sendable {
     var auto: Bool
     var upgrades: [ExtensionUpgrade]
@@ -394,7 +395,7 @@ nonisolated struct ExtensionPackEnabledMember: Decodable, Hashable, Sendable {
     }
 }
 
-/// GET /api/v1/plugins/{id}/-/: the plugin with its form, settings, secrets and permissions.
+/// GET /api/v1/extensions/{id}/-/: the plugin with its form, settings, secrets and permissions.
 nonisolated struct HubExtensionDetail: Decodable, Hashable, Sendable {
     var plugin: HubExtension
     var publisher: String?
@@ -425,6 +426,9 @@ nonisolated struct HubExtensionDetail: Decodable, Hashable, Sendable {
     /// A secret provider's: the settings that hold its references, and its Always rules for hand-offs.
     var secretUsers: [ExtensionSecretUser]
     var handoffRules: [HandoffRule]
+    /// Server-localized reason the hub forces data retention (a claimed Health module): the uninstall sheet hides the
+    /// delete choice (#50017). Empty on older hubs and ordinary extensions.
+    var keepDataReason: String?
 
     private struct Form: Decodable { var fields: [ExtensionField]? }
     private enum CodingKeys: String, CodingKey {
@@ -432,6 +436,7 @@ nonisolated struct HubExtensionDetail: Decodable, Hashable, Sendable {
         case extensionPack = "extension_pack", packMembersFollow = "pack_members_follow", packOn = "pack_on", packOff = "pack_off"
         case secretUsers = "secret_users", handoffRules = "handoff_rules"
         case previousVersion = "previous_version", readOnly = "read_only", nodeMachines = "node_machines"
+        case keepDataReason = "keep_data_reason"
     }
 
     init(from decoder: Decoder) throws {
@@ -457,25 +462,27 @@ nonisolated struct HubExtensionDetail: Decodable, Hashable, Sendable {
         packOff = try c.decodeIfPresent([String].self, forKey: .packOff)
         secretUsers = try c.decodeIfPresent([ExtensionSecretUser].self, forKey: .secretUsers) ?? []
         handoffRules = try c.decodeIfPresent([HandoffRule].self, forKey: .handoffRules) ?? []
+        let reason = try c.decodeIfPresent(String.self, forKey: .keepDataReason)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        keepDataReason = reason.isEmpty ? nil : reason
     }
 }
 
-/// GET /api/v1/plugins: the plugins, and whether this hub has plugin markets (`markets`: Settings › Extensions › Extension Market).
+/// GET /api/v1/extensions: the extensions, and whether this hub has extension markets (`markets`: Settings › Extensions › Extension Market).
 nonisolated struct HubExtensionList: Decodable, Sendable {
     var plugins: [HubExtension]
     var canInstall: Bool
     var markets: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case plugins, extensions, markets
+        case plugins = "extensions"
         case canInstall = "can_install"
+        case markets
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        // `extensions` under /api/v1/extensions, `plugins` under the old path (#1844).
-        plugins = try c.decodeIfPresent([HubExtension].self, forKey: .extensions)
-            ?? c.decodeIfPresent([HubExtension].self, forKey: .plugins) ?? []
+        plugins = try c.decodeIfPresent([HubExtension].self, forKey: .plugins) ?? []
         canInstall = try c.decodeIfPresent(Bool.self, forKey: .canInstall) ?? false
         markets = try c.decodeIfPresent(Bool.self, forKey: .markets) ?? false
     }
@@ -499,6 +506,9 @@ extension APIClient {
                          body: (any Encodable)? = nil, timeout: TimeInterval = 30) async throws -> HubExtensionDetail {
         let data = try await request(method, path, query: query, body: body, timeout: timeout,
                                      extraHeaders: extensionUIHeaders)
+        // A change this phone made to an extension (a switch, its settings, a secret): the copies of what the extensions
+        // declare and list are read again (#41159). The hub pushes none of these.
+        if method != "GET" { ExtensionDeclarations.changed() }
         return try JSON.decoder.decode(HubExtensionDetail.self, from: data)
     }
 
@@ -817,6 +827,7 @@ enum ExtensionText {
             if let renameTo = u.renameTo {
                 return why ?? String(localized: "Changes the extension ID from \(u.id) to \(renameTo). Needs your confirmation; its settings and data stay.")
             }
+            if u.addedPermissions?.isEmpty != false, let why { return why }
             return morePermissions(u.addedPermissions ?? [])
         case "waiting_idle": return String(localized: "Updates automatically when the extension is idle")
         case "available": return String(localized: "Updates automatically later")
@@ -963,20 +974,8 @@ enum ExtensionScheduleText {
 
     /// Parses the RFC 3339 strings the wire carries (whole seconds, or fractional seconds).
     static func parse(_ iso: String) -> Date? {
-        iso8601.date(from: iso) ?? iso8601Fractional.date(from: iso)
+        JSON.parseDate(iso)
     }
-
-    nonisolated(unsafe) private static let iso8601: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter
-    }()
-
-    nonisolated(unsafe) private static let iso8601Fractional: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
 }
 
 /// Settings › Extensions: only the current assistant's installed extensions.

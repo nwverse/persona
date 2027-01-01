@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"slices"
 	"strings"
@@ -452,7 +454,7 @@ func TestUserCompletionWinsLateSupervisorAcceptance(t *testing.T) {
 		t.Fatalf("PATCH %d, review closed %v: %v", status, closed, reviewErr)
 	}
 	reloadTodos(t, e.s)
-	e.s.taskWorking(ctx, "box", "s1", startRow{})
+	e.s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	stored, err := g.DB.GetTodo(ctx, todo.ID)
 	got := todoNow(e.s, todo.ID)
 	if err != nil || stored.DoneAt == nil || stored.DoneBy != "" || got.DoneAt == nil || got.DoneBy != "" {
@@ -901,9 +903,7 @@ func TestDelayedDoneCreationStoreKeepsManualChoice(t *testing.T) {
 		t.Fatalf("memory overrode the later manual choice: %+v", got.Agents)
 	}
 	rows, err := database.ListAllTodoAgents(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	for _, row := range rows {
 		if row.MachineID == "box" && row.SessionID == "s_choice" && (row.TodoID != "t_hand" || row.ReleasedAt != nil) {
 			t.Fatalf("database membership = %+v", row)
@@ -936,7 +936,7 @@ func TestColdTodoProgressView(t *testing.T) {
 		t.Fatal("precondition: completed history was not kept cold")
 	}
 	read := func(text string) *TaskProgress {
-		p := &TaskProgress{Kind: upReportProgress, Text: text, Evidence: []string{"reference"}}
+		p := &TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, Evidence: []string{"reference"}}
 		s.todos.mu.Lock()
 		s.todos.todos["history"].Supervision.Progress = p
 		s.todos.mu.Unlock()
@@ -1053,6 +1053,8 @@ func TestProjectTodoColdHistoryAfterRestart(t *testing.T) {
 		_, err := tx.Exec(ctx, `UPDATE todos SET done_at = now() - interval '8 days', updated_at = now() - interval '8 days' WHERE id = $1`, id)
 		return err
 	}))
+	_, err = d.LinkTodoAgentOfDoneTask(ctx, id, mgr, "cold-history-session", "", "/home/owner", "", "", "", "", time.Now().Add(-8*24*time.Hour))
+	must(err)
 	s2 := start() // the restart
 	if mem, ok := s2.todoNow(id); !ok || mem.Notes != "" || !s2.todos.history.Cold(id) {
 		t.Fatalf("precondition: the restarted book keeps it as cold history (notes %q, cold %v)", mem.Notes, s2.todos.history.Cold(id))

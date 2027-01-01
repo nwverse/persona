@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +34,7 @@ func TestAssistantLarkAccountEnvironment(t *testing.T) {
 	_ = os.MkdirAll(skill, 0o755)
 	_ = os.WriteFile(filepath.Join(skill, "ex.sh"), []byte("#!/bin/bash\n"), 0o755)
 	env, _ := n.assistantLarkEnv(cwd, "")
-	if envValue(env, "EXAMPLE_ACCOUNT") != "2" || envValue(env, larkProfileEnvName) != "work" {
+	if envValue(env, "EXAMPLE_ACCOUNT") != "2" || envValue(env, larkgate.LarkProfileEnvName) != "work" {
 		t.Fatal("assistant did not inherit both the gated account and the default CLI profile")
 	}
 }
@@ -48,7 +50,7 @@ func TestGatedCommandOnlyWithTheSkill(t *testing.T) {
 	n.logger = log.New(io.Discard, "", 0)
 	n.setPolicy(olCfg(), time.Now())
 	cwd := prepareAssistantForTest(t, n, ".persona/assistant", nil, nil)
-	ex := filepath.Join(n.assistantBin(cwd), "ex")
+	ex := filepath.Join(toolgate.AssistantBin(n.dir, n.home, cwd), "ex")
 	n.assistantLarkEnv(cwd, "")
 	if _, err := os.Stat(ex); !os.IsNotExist(err) {
 		t.Fatalf("ex without the example skill: %v", err)
@@ -77,7 +79,7 @@ func TestGatedCommandOnlyWithTheSkill(t *testing.T) {
 		t.Fatal("ex stayed after the skill was removed")
 	}
 	// The wrapper an older node wrote for its one gated command goes as well; a file of the user's stays.
-	old, mine := filepath.Join(n.assistantBin(cwd), "ol"), filepath.Join(n.assistantBin(cwd), "mine")
+	old, mine := filepath.Join(toolgate.AssistantBin(n.dir, n.home, cwd), "ol"), filepath.Join(toolgate.AssistantBin(n.dir, n.home, cwd), "mine")
 	_ = os.WriteFile(old, []byte("#!/bin/sh\n# The helper (the skill), on the assistant's PATH (node/larkgate.go).\nexec bash x \"$@\"\n"), 0o755)
 	_ = os.WriteFile(mine, []byte("#!/bin/sh\necho hi\n"), 0o755)
 	n.assistantLarkEnv(cwd, "")
@@ -171,7 +173,7 @@ func TestAssistantLarkSpaceRuntimeSkillPath(t *testing.T) {
 	writeFile(t, filepath.Join(cwd, ".agents", "skills", "example", "scripts", "ol.sh"), "echo example\n")
 	env, release := n.assistantLarkEnv(cwd, testThread)
 	defer release()
-	bin := n.assistantBin(cwd)
+	bin := toolgate.AssistantBin(n.dir, n.home, cwd)
 	if envValue(env, "PERSONA_ASSISTANT_BIN") != bin || !strings.HasPrefix(envValue(env, "PATH"), bin+string(os.PathListSeparator)) {
 		t.Fatal("Space process did not inherit the managed bin first")
 	}

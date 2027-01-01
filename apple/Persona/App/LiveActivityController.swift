@@ -3,6 +3,7 @@ import ActivityKit
 #endif
 import Foundation
 import OSLog
+import PersonaWire
 import Security
 import SwiftUI
 import UIKit
@@ -20,13 +21,175 @@ final class LiveActivityController {
     static let shared = LiveActivityController()
 
     /// Settings › Notifications › Live Activities. Mirrored from the hub prefs so the app can decide without asking.
-    static let enabledKey = "liveActivity.enabled"
-    static let detailsKey = "liveActivity.lockDetails"
-    static let islandKey = "liveActivity.island"
-    var enabled: Bool { UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool ?? true }
-    var lockDetails: Bool { UserDefaults.standard.bool(forKey: Self.detailsKey) }
+    nonisolated static let enabledKey = "liveActivity.enabled"
+    nonisolated static let detailsKey = "liveActivity.lockDetails"
+    nonisolated static let islandKey = "liveActivity.island"
+    nonisolated static let islandCacheName = "live-activity-island"
+    nonisolated static let enabledPref = PrefKey<Bool>(enabledKey, default: true)
+    nonisolated static let detailsPref = PrefKey<Bool>(detailsKey, default: false)
+    /// The hub that owns Live Activity pushes for this phone (the first group's hub).
+    struct ReportTarget: Equatable {
+        var group: String
+        var destination: String
+        var api: APIClient?
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.group == rhs.group && lhs.destination == rhs.destination
+        }
+    }
+
+    /// A running Fleet Live Activity with its current APNs update token.
+    struct RunningActivity: Equatable, Sendable {
+        var id: String
+        var pushToken: String
+    }
+
+    /// What `LiveActivityController` asks of the app and ActivityKit when reporting tokens; a test passes its own.
+    struct ReportSystem {
+        /// The first group's hub that takes Live Activity reports; nil when unpaired, unread, demo, or simulator automation.
+        var target: @MainActor () -> ReportTarget?
+        /// Current ActivityKit push-to-start token (hex), if any.
+        var pushToStartToken: @MainActor () -> String? = { nil }
+        /// Current kept running Live Activity and its push token (hex), if any.
+        var runningActivity: @MainActor () -> RunningActivity? = { nil }
+        /// Sends one Live Activity report to `target`.
+        var send: @MainActor (_ target: ReportTarget, _ body: APIClient.LiveActivityReport) async throws -> Void
+        var now: @MainActor () -> Date = { Date() }
+        /// Waits before a retry that is due while the app stays open; false: cancelled.
+        var sleep: @MainActor (Duration) async -> Bool = { d in (try? await Task.sleep(for: d)) != nil }
+    }
+
+    /// The wait before retrying a failed Live Activity report after `count` failures in a row: 5 s, doubling, capped at 5 min.
+    nonisolated static func reportBackoff(_ count: Int) -> TimeInterval {
+        ExponentialBackoff(base: 5, cap: 300).delay(forAttempt: max(count, 1) - 1)
+    }
+
+    private struct PendingEnded: Equatable {
+        var activityID: String
+        /// Hub destination where this activity was observed (nil if observed before any hub was loaded).
+        var destination: String?
+    }
+
+    private struct ReportFailure {
+        var count: Int
+        var at: Date
+    }
+
+    static let maxPendingEnded = 16
+
+    private let islandDefaults: UserDefaults
+    private let islandFolder: URL?
+    private var cachedIsland: IslandPrefs?
+    private let customReportSystem: ReportSystem?
+
+    private var knownPushToStartToken: String?
+    private var knownRunningActivity: RunningActivity?
+    private var pendingEnded: [PendingEnded] = []
+    private var ignoredEndedActivityIDs: Set<String> = []
+    private var reportDestination: String?
+    private var deliveredPushToStartToken: String?
+    private var deliveredRunningActivity: RunningActivity?
+    private var reportFailure: ReportFailure?
+    private var reportRetryDue: Date?
+    private var reportRetryTask: Task<Void, Never>?
+    private var reportFlushTask: Task<Void, Never>?
+    private var reportGeneration = 0
+    private var reportDeliveryEpoch = 0
+    private var reportFlushID = 0
+    private var reportRetryID = 0
+    private var inFlightRunningActivityID: String?
+    private var inFlightFlushID: Int?
+    private var retryImmediatelyAfterInFlight = false
+
+    init(
+        islandDefaults: UserDefaults = .standard,
+        islandFolder: URL? = nil,
+        reportSystem: ReportSystem? = nil
+    ) {
+        self.islandDefaults = islandDefaults
+        self.islandFolder = islandFolder
+        self.customReportSystem = reportSystem
+    }
+
+    private var usesLiveActivityKit: Bool { customReportSystem == nil }
+
+    private func currentReportTarget() -> ReportTarget? {
+        if let customReportSystem { return customReportSystem.target() }
+        #if DEBUG
+        if UserDefaults.standard.string(forKey: "pairURL") != nil { return nil } // simulator automation is not this phone
+        #endif
+        // To the first group's hub only (docs/protocol/multi-hub.md「Live Activities」): two hubs pushing the same activity would each
+        // overwrite it with their own agents. In the app the activity shows every group (`AppModel.mergedFleet`); in
+        // the background it follows that hub's pushes, and its unqualified ids are that group's (FleetActions).
+        guard let api = AppModel.shared.links.first?.api, !api.config.isDemo else { return nil }
+        return ReportTarget(group: api.group, destination: "\(api.group)|\(api.config.url.absoluteString)", api: api)
+    }
+
+    private func currentLivePushToStartToken() -> String? {
+        if let customReportSystem { return customReportSystem.pushToStartToken() }
+        guard let token = Activity<LegacyFleetActivityAttributes>.pushToStartToken, !token.isEmpty else { return nil }
+        return token.hex
+    }
+
+    private func currentLiveRunningActivity() -> RunningActivity? {
+        if let customReportSystem { return customReportSystem.runningActivity() }
+        return liveRunningActivity()
+    }
+
+    private func sendReport(_ target: ReportTarget, _ body: APIClient.LiveActivityReport) async throws {
+        if let customReportSystem {
+            try await customReportSystem.send(target, body)
+            return
+        }
+        guard let api = target.api else { return }
+        try await api.reportLiveActivity(device: PushRegistrar.deviceID, body)
+    }
+
+    private func reportNow() -> Date {
+        customReportSystem?.now() ?? Date()
+    }
+
+    private func reportSleep(_ duration: Duration) async -> Bool {
+        if let customReportSystem { return await customReportSystem.sleep(duration) }
+        return (try? await Task.sleep(for: duration)) != nil
+    }
+
+    var enabled: Bool { UserDefaults.standard.pref(Self.enabledPref) }
+    var lockDetails: Bool { UserDefaults.standard.pref(Self.detailsPref) }
     var island: IslandPrefs {
-        UserDefaults.standard.data(forKey: Self.islandKey).flatMap { try? JSONDecoder().decode(IslandPrefs.self, from: $0) } ?? IslandPrefs()
+        if let cachedIsland { return cachedIsland }
+        let loaded = Self.loadIsland(from: islandDefaults, folder: islandFolder)
+        cachedIsland = loaded
+        return loaded
+    }
+
+    func updateIsland(_ island: IslandPrefs) {
+        cachedIsland = island
+        Self.saveIsland(island, defaults: islandDefaults, folder: islandFolder)
+    }
+
+    static func loadIsland(from defaults: UserDefaults = .standard, folder: URL? = nil) -> IslandPrefs {
+        StateCacheMigration.loadOrMigrate(
+            cacheName: islandCacheName,
+            as: IslandPrefs.self,
+            legacyKeys: [islandKey],
+            defaults: defaults,
+            folder: folder,
+            legacyDecoder: JSON.plainDecoder
+        ) ?? IslandPrefs()
+    }
+
+    static func saveIsland(_ island: IslandPrefs, defaults: UserDefaults = .standard, folder: URL? = nil) {
+        StateCacheMigration.save(
+            island,
+            cacheName: islandCacheName,
+            legacyKeys: [islandKey],
+            defaults: defaults,
+            folder: folder
+        )
+        if defaults === UserDefaults.standard && folder == nil {
+            shared.cachedIsland = island
+        }
     }
 
     private var watching: Set<String> = []
@@ -62,9 +225,9 @@ final class LiveActivityController {
     /// current fleet.
     func settings(_ prefs: NotifyPrefs) {
         let was = (enabled, lockDetails, island)
-        UserDefaults.standard.set(prefs.liveActivity, forKey: Self.enabledKey)
-        UserDefaults.standard.set(prefs.lockDetails, forKey: Self.detailsKey)
-        UserDefaults.standard.set(try? JSONEncoder().encode(prefs.island), forKey: Self.islandKey)
+        UserDefaults.standard.setPref(prefs.liveActivity, for: Self.enabledPref)
+        UserDefaults.standard.setPref(prefs.lockDetails, for: Self.detailsPref)
+        updateIsland(prefs.island)
         guard was != (prefs.liveActivity, prefs.lockDetails, prefs.island) else { return }
         if !prefs.liveActivity {
             endAll()
@@ -84,20 +247,94 @@ final class LiveActivityController {
     func start() {
         guard !started else { return }
         started = true
-        Task {
+        Task { [weak self] in
             for await token in Activity<LegacyFleetActivityAttributes>.pushToStartTokenUpdates {
-                report(.init(pushToStartToken: token.hex))
+                self?.reportPushToStartToken(token.hex)
             }
         }
-        Task {
-            for await activity in Activity<LegacyFleetActivityAttributes>.activityUpdates { watch(activity) }
+        Task { [weak self] in
+            for await activity in Activity<LegacyFleetActivityAttributes>.activityUpdates { self?.watch(activity) }
         }
-        Task {
-            for await activity in Activity<PersonaActivityAttributes>.activityUpdates { watch(activity) }
+        Task { [weak self] in
+            for await activity in Activity<PersonaActivityAttributes>.activityUpdates { self?.watch(activity) }
         }
         for activity in Activity<LegacyFleetActivityAttributes>.activities { watch(activity) }
         for activity in Activity<PersonaActivityAttributes>.activities { watch(activity) }
         keepOne()
+        _ = captureLiveSnapshot()
+        _ = scheduleFlush(bypassBackoff: false)
+    }
+
+    /// The app returned to the foreground: reconcile duplicate/stale activities and report any unsent or newly
+    /// observed tokens (respecting backoff if a previous attempt to the same hub already failed).
+    @discardableResult
+    func foreground() -> Task<Void, Never>? {
+        if usesLiveActivityKit { keepOne() }
+        let discoveredNew = captureLiveSnapshot()
+        return scheduleFlush(bypassBackoff: discoveredNew)
+    }
+
+    /// A hub WebSocket connected or reconnected: if it is the first group's hub, clear backoff and report any
+    /// staged, failed, or newly observed Live Activity tokens and undelivered ended states immediately.
+    @discardableResult
+    func reconnected(group: String) -> Task<Void, Never>? {
+        guard let target = currentReportTarget(), target.group == group else { return nil }
+        _ = captureLiveSnapshot()
+        resetReportBackoffForRecovery()
+        return scheduleFlush(bypassBackoff: true)
+    }
+
+    /// Saved pairings were unlocked (`retryRegistry`), a hub was paired, or the primary hub changed: flush any
+    /// staged tokens/end reports to the now-available first group's hub immediately.
+    @discardableResult
+    func pairingRecovered() -> Task<Void, Never>? {
+        _ = captureLiveSnapshot()
+        resetReportBackoffForRecovery()
+        return scheduleFlush(bypassBackoff: true)
+    }
+
+    /// `PushRegistrar` registered this device with `groups`. If the first group's hub is among them, flush pending
+    /// Live Activity reports immediately; when `force` is true (e.g., after a 409 retirement or missing-route
+    /// re-registration), re-report current tokens even if previously delivered because the hub may have cleared
+    /// `live_activities` along with the retired push registration.
+    @discardableResult
+    func pushRegistrationRecovered(groups: Set<String>, force: Bool = false) -> Task<Void, Never>? {
+        guard let target = currentReportTarget(), groups.contains(target.group) else { return nil }
+        _ = captureLiveSnapshot()
+        if force {
+            reportDeliveryEpoch += 1
+            deliveredPushToStartToken = nil
+            deliveredRunningActivity = nil
+        }
+        resetReportBackoffForRecovery()
+        return scheduleFlush(bypassBackoff: true)
+    }
+
+    /// Clears hub-scoped delivery state and cancels pending retries (on sign-out / unpair). Keeps the device-level
+    /// `knownPushToStartToken` so pairing a new hub in the same session still reports it right away.
+    func forgetHubReports() {
+        reportGeneration += 1
+        reportDeliveryEpoch += 1
+        reportFlushID += 1
+        reportFlushTask?.cancel()
+        reportFlushTask = nil
+        cancelReportRetry()
+        reportFailure = nil
+        retryImmediatelyAfterInFlight = false
+        ignoredEndedActivityIDs.formUnion(watching)
+        if let id = knownRunningActivity?.id { ignoredEndedActivityIDs.insert(id) }
+        if let id = deliveredRunningActivity?.id { ignoredEndedActivityIDs.insert(id) }
+        if let id = inFlightRunningActivityID { ignoredEndedActivityIDs.insert(id) }
+        if ignoredEndedActivityIDs.count > Self.maxPendingEnded {
+            ignoredEndedActivityIDs = Set(ignoredEndedActivityIDs.prefix(Self.maxPendingEnded))
+        }
+        inFlightRunningActivityID = nil
+        inFlightFlushID = nil
+        reportDestination = nil
+        deliveredPushToStartToken = nil
+        deliveredRunningActivity = nil
+        knownRunningActivity = nil
+        pendingEnded.removeAll()
     }
 
     /// The hub's current fleet (the `fleet` event, or GET /api/v1/fleet on becoming active).
@@ -196,6 +433,14 @@ final class LiveActivityController {
         // A new stale date too: an update identical to what is showing may draw nothing.
         let stale = (content.staleDate ?? .now.addingTimeInterval(15 * 60)).addingTimeInterval(1)
         updateRunning(ActivityContent(state: state, staleDate: stale, relevanceScore: content.relevanceScore))
+    }
+
+    /// Async entry point that decodes package faces off the main actor only when the shared store does not yet hold
+    /// them (or `force` requests a rewrite), avoiding synchronous main-actor image decoding.
+    func lookAsync(_ look: FleetLook, force: Bool = false, persona: Persona, personas: PersonaStore) async {
+        let needsFaces = look.package.map { force || !FleetLookStore.shared.hasFaces($0) } ?? false
+        let loadedFaces = needsFaces ? await FleetFaces.load(persona: persona, personas: personas) : nil
+        self.look(look, force: force) { loadedFaces }
     }
 
     /// The look in the running activity's content: nil without an activity (Dynamic Island Diagnostics).
@@ -326,32 +571,331 @@ final class LiveActivityController {
     private func watch<Attributes: ActivityAttributes>(_ activity: Activity<Attributes>) where Attributes.ContentState == FleetState {
         guard watching.insert(activity.id).inserted else { return }
         let id = activity.id
-        Task {
+        if let token = activity.pushToken, !token.isEmpty, Self.running(activity.activityState), !ending.contains(id) {
+            reportActivityPushToken(activityID: id, token: token.hex)
+        }
+        if activity.activityState == .ended || activity.activityState == .dismissed {
+            reportActivityEnded(activityID: id)
+            watching.remove(id)
+            return
+        }
+        Task { [weak self] in
             for await token in activity.pushTokenUpdates {
                 #if DEBUG
                 // For pushing to the simulator by hand (docs/operations/testing.md, TestManualLiveActivityPush).
                 Logger(subsystem: "persona", category: "live-activity").notice("activity push token \(token.hex, privacy: .public)")
                 #endif
-                report(.init(activityID: id, pushToken: token.hex))
+                guard let self, Self.running(activity.activityState), !self.ending.contains(id) else { continue }
+                self.reportActivityPushToken(activityID: id, token: token.hex)
             }
         }
-        Task {
+        Task { [weak self] in
             for await state in activity.activityStateUpdates where state == .ended || state == .dismissed {
-                report(.init(activityID: id, ended: true))
-                watching.remove(id)
+                self?.reportActivityEnded(activityID: id)
+                self?.watching.remove(id)
             }
         }
     }
 
-    private func report(_ body: APIClient.LiveActivityReport) {
-        #if DEBUG
-        if UserDefaults.standard.string(forKey: "pairURL") != nil { return } // simulator automation is not this phone
-        #endif
-        // To the first group's hub only (docs/protocol/multi-hub.md「Live Activities」): two hubs pushing the same activity would each
-        // overwrite it with their own agents. In the app the activity shows every group (`AppModel.mergedFleet`); in
-        // the background it follows that hub's pushes, and its unqualified ids are that group's (FleetActions).
-        guard let api = AppModel.shared.links.first?.api else { return }
-        Task { try? await api.reportLiveActivity(device: PushRegistrar.deviceID, body) }
+    @discardableResult
+    func reportPushToStartToken(_ token: String) -> Task<Void, Never>? {
+        guard !token.isEmpty else { return nil }
+        let changed = knownPushToStartToken != token
+        knownPushToStartToken = token
+        return scheduleFlush(bypassBackoff: changed)
+    }
+
+    @discardableResult
+    func reportActivityPushToken(activityID: String, token: String) -> Task<Void, Never>? {
+        guard !activityID.isEmpty, !token.isEmpty, !ending.contains(activityID) else { return nil }
+        ignoredEndedActivityIDs.remove(activityID)
+        let next = RunningActivity(id: activityID, pushToken: token)
+        let changed = knownRunningActivity != next
+        knownRunningActivity = next
+        pendingEnded.removeAll { $0.activityID == activityID }
+        return scheduleFlush(bypassBackoff: changed)
+    }
+
+    @discardableResult
+    func reportActivityEnded(activityID: String) -> Task<Void, Never>? {
+        guard !activityID.isEmpty else { return nil }
+        if ignoredEndedActivityIDs.remove(activityID) != nil {
+            return nil
+        }
+        if knownRunningActivity?.id == activityID {
+            knownRunningActivity = nil
+        }
+        let destination = currentReportTarget()?.destination ?? reportDestination
+        if let existing = pendingEnded.firstIndex(where: { $0.activityID == activityID }) {
+            if pendingEnded[existing].destination == nil {
+                pendingEnded[existing].destination = destination
+            }
+        } else {
+            pendingEnded.append(PendingEnded(activityID: activityID, destination: destination))
+            trimPendingEnded()
+        }
+        return scheduleFlush(bypassBackoff: true)
+    }
+
+    /// Bounds `pendingEnded` while preserving the end report for whichever activity the hub currently holds (or is
+    /// about to receive from an in-flight token report) so recovery can always clear a stale hub token (#51500).
+    private func trimPendingEnded() {
+        let deliveredID = deliveredRunningActivity?.id
+        let inFlightID = inFlightRunningActivityID
+        while pendingEnded.count > Self.maxPendingEnded {
+            if let dropIndex = pendingEnded.firstIndex(where: {
+                $0.activityID != deliveredID && $0.activityID != inFlightID
+            }) {
+                pendingEnded.remove(at: dropIndex)
+            } else {
+                pendingEnded.removeFirst()
+            }
+        }
+    }
+
+    private func nextPendingEnded() -> PendingEnded? {
+        if let deliveredID = deliveredRunningActivity?.id,
+           deliveredID != knownRunningActivity?.id,
+           let match = pendingEnded.first(where: { $0.activityID == deliveredID }) {
+            return match
+        }
+        return pendingEnded.first(where: { $0.activityID != knownRunningActivity?.id })
+    }
+
+    private func liveRunningActivity() -> RunningActivity? {
+        let legacy = Activity<LegacyFleetActivityAttributes>.activities.filter { !ending.contains($0.id) }
+        let canonical = Activity<PersonaActivityAttributes>.activities.filter { !ending.contains($0.id) }
+        let candidates = legacy.map {
+            Self.Candidate(id: $0.id, running: Self.running($0.activityState), staleDate: $0.content.staleDate)
+        } + canonical.map {
+            Self.Candidate(id: $0.id, running: Self.running($0.activityState), staleDate: $0.content.staleDate)
+        }
+        guard let keep = Self.kept(candidates) else { return nil }
+        if let match = legacy.first(where: { $0.id == keep }), let token = match.pushToken, !token.isEmpty {
+            return RunningActivity(id: match.id, pushToken: token.hex)
+        }
+        if let match = canonical.first(where: { $0.id == keep }), let token = match.pushToken, !token.isEmpty {
+            return RunningActivity(id: match.id, pushToken: token.hex)
+        }
+        return nil
+    }
+
+    /// Reads the latest ActivityKit tokens synchronously in case an activity started or rotated while suspended.
+    /// Returns true if any newly observed token differs from what was previously known.
+    private func captureLiveSnapshot() -> Bool {
+        var discoveredNew = false
+        if let startToken = currentLivePushToStartToken(), !startToken.isEmpty, knownPushToStartToken != startToken {
+            knownPushToStartToken = startToken
+            discoveredNew = true
+        }
+        if let running = currentLiveRunningActivity(), !running.id.isEmpty, !running.pushToken.isEmpty,
+           !ending.contains(running.id), knownRunningActivity != running {
+            ignoredEndedActivityIDs.remove(running.id)
+            knownRunningActivity = running
+            pendingEnded.removeAll { $0.activityID == running.id }
+            discoveredNew = true
+        }
+        return discoveredNew
+    }
+
+    private func cancelReportRetry() {
+        reportRetryID += 1
+        reportRetryTask?.cancel()
+        reportRetryTask = nil
+        reportRetryDue = nil
+    }
+
+    private func resetReportBackoffForRecovery() {
+        reportFailure = nil
+        cancelReportRetry()
+        if reportFlushTask != nil {
+            retryImmediatelyAfterInFlight = true
+        }
+    }
+
+    private func reconcileDestination(_ destination: String) {
+        if let previous = reportDestination, previous != destination {
+            reportDeliveryEpoch += 1
+            deliveredPushToStartToken = nil
+            deliveredRunningActivity = nil
+            inFlightRunningActivityID = nil
+            inFlightFlushID = nil
+            pendingEnded.removeAll { $0.destination != nil && $0.destination != destination }
+            reportFailure = nil
+            cancelReportRetry()
+        }
+        reportDestination = destination
+    }
+
+    private func hasPendingReport() -> Bool {
+        if nextPendingEnded() != nil {
+            return true
+        }
+        if let startToken = knownPushToStartToken, startToken != deliveredPushToStartToken {
+            return true
+        }
+        if let running = knownRunningActivity, running != deliveredRunningActivity {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    private func scheduleFlush(bypassBackoff: Bool) -> Task<Void, Never>? {
+        guard let target = currentReportTarget() else {
+            // No hub available yet (unpaired, registry unread before first unlock, demo, or automation):
+            // stage tokens/end reports in memory without spinning a retry timer.
+            cancelReportRetry()
+            return nil
+        }
+        reconcileDestination(target.destination)
+        guard hasPendingReport() else {
+            reportFailure = nil
+            cancelReportRetry()
+            return reportFlushTask
+        }
+        if !bypassBackoff, let failure = reportFailure {
+            let due = failure.at.addingTimeInterval(Self.reportBackoff(failure.count))
+            if reportNow() < due {
+                scheduleReportRetry(due: due)
+                return reportFlushTask
+            }
+        }
+        cancelReportRetry()
+        if let existing = reportFlushTask {
+            if bypassBackoff { retryImmediatelyAfterInFlight = true }
+            return existing
+        }
+        reportFlushID += 1
+        let flushID = reportFlushID
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.drainPendingReports(flushID: flushID)
+        }
+        reportFlushTask = task
+        return task
+    }
+
+    private func drainPendingReports(flushID: Int) async {
+        defer {
+            if reportFlushID == flushID {
+                reportFlushTask = nil
+            }
+            if inFlightFlushID == flushID {
+                inFlightRunningActivityID = nil
+                inFlightFlushID = nil
+            }
+        }
+        while !Task.isCancelled {
+            guard let target = currentReportTarget() else {
+                return
+            }
+            reconcileDestination(target.destination)
+
+            // 1. Flush undelivered ended reports first (excluding any currently running activity).
+            if let entry = nextPendingEnded() {
+                let generation = reportGeneration
+                let epoch = reportDeliveryEpoch
+                let body = APIClient.LiveActivityReport(activityID: entry.activityID, ended: true)
+                do {
+                    try await sendReport(target, body)
+                    guard !Task.isCancelled, generation == reportGeneration else { return }
+                    retryImmediatelyAfterInFlight = false
+                    if epoch == reportDeliveryEpoch {
+                        pendingEnded.removeAll { $0.activityID == entry.activityID }
+                        if deliveredRunningActivity?.id == entry.activityID {
+                            deliveredRunningActivity = nil
+                        }
+                        reportFailure = nil
+                    } else {
+                        pendingEnded.removeAll { $0.activityID == entry.activityID && $0.destination == target.destination }
+                    }
+                    continue
+                } catch {
+                    guard !Task.isCancelled, generation == reportGeneration else { return }
+                    if retryImmediatelyAfterInFlight || epoch != reportDeliveryEpoch {
+                        retryImmediatelyAfterInFlight = false
+                        continue
+                    }
+                    if error.isCancellation || currentReportTarget() == nil { return }
+                    recordReportFailure()
+                    return
+                }
+            }
+
+            // 2. Coalesce undelivered push-to-start token and running activity push token into one idempotent POST.
+            let sendStartToken: String? = (knownPushToStartToken != nil && knownPushToStartToken != deliveredPushToStartToken)
+                ? knownPushToStartToken : nil
+            let sendActivity: RunningActivity? = (knownRunningActivity != nil && knownRunningActivity != deliveredRunningActivity)
+                ? knownRunningActivity : nil
+            guard sendStartToken != nil || sendActivity != nil else {
+                reportFailure = nil
+                return
+            }
+
+            let generation = reportGeneration
+            let epoch = reportDeliveryEpoch
+            let body = APIClient.LiveActivityReport(
+                activityID: sendActivity?.id,
+                pushToken: sendActivity?.pushToken,
+                pushToStartToken: sendStartToken
+            )
+            inFlightRunningActivityID = sendActivity?.id
+            inFlightFlushID = sendActivity != nil ? flushID : nil
+            do {
+                try await sendReport(target, body)
+                if inFlightFlushID == flushID {
+                    inFlightRunningActivityID = nil
+                    inFlightFlushID = nil
+                }
+                guard !Task.isCancelled, generation == reportGeneration else { return }
+                retryImmediatelyAfterInFlight = false
+                if epoch == reportDeliveryEpoch {
+                    if let sendStartToken { deliveredPushToStartToken = sendStartToken }
+                    if let sendActivity { deliveredRunningActivity = sendActivity }
+                    reportFailure = nil
+                }
+            } catch {
+                if inFlightFlushID == flushID {
+                    inFlightRunningActivityID = nil
+                    inFlightFlushID = nil
+                }
+                guard !Task.isCancelled, generation == reportGeneration else { return }
+                if retryImmediatelyAfterInFlight || epoch != reportDeliveryEpoch {
+                    retryImmediatelyAfterInFlight = false
+                    continue
+                }
+                if error.isCancellation || currentReportTarget() == nil { return }
+                recordReportFailure()
+                return
+            }
+        }
+    }
+
+    private func recordReportFailure() {
+        let count = (reportFailure?.count ?? 0) + 1
+        let now = reportNow()
+        reportFailure = ReportFailure(count: count, at: now)
+        scheduleReportRetry(due: now.addingTimeInterval(Self.reportBackoff(count)))
+    }
+
+    private func scheduleReportRetry(due: Date) {
+        if reportRetryTask != nil, reportRetryDue == due { return }
+        cancelReportRetry()
+        reportRetryDue = due
+        let wait = max(due.timeIntervalSince(reportNow()), 1)
+        let generation = reportGeneration
+        let retryID = reportRetryID
+        reportRetryTask = Task { [weak self] in
+            guard let self,
+                  await self.reportSleep(.seconds(wait)),
+                  !Task.isCancelled,
+                  self.reportGeneration == generation,
+                  self.reportRetryID == retryID else { return }
+            self.reportRetryTask = nil
+            self.reportRetryDue = nil
+            _ = self.scheduleFlush(bypassBackoff: false)
+        }
     }
 }
 
@@ -366,7 +910,7 @@ extension LiveActivityController {
     /// `offline` is the working sample made stale once it shows; `cleared` is a lone request answered elsewhere two
     /// seconds after it shows (the fleet then empty, the minute before the end, #8636).
     func showSample(_ phase: String, details: Bool, island spec: String?, count: Int = 0) {
-        UserDefaults.standard.set(details, forKey: Self.detailsKey)
+        UserDefaults.standard.setPref(details, for: Self.detailsPref)
         var island = IslandPrefs()
         if let spec {
             let parts = spec.split(separator: ":", maxSplits: 1)
@@ -377,7 +921,7 @@ extension LiveActivityController {
                 island.right = sides.count > 1 ? sides[1] : nil
             }
         }
-        UserDefaults.standard.set(try? JSONEncoder().encode(island), forKey: Self.islandKey)
+        updateIsland(island)
         let now = Date.now.timeIntervalSince1970
         let ask = FleetState.Item(id: "macbook/s1", title: "补齐网络层的单元测试", place: "MacBook · weather", kind: .permission, // i18n-ignore
                                   detail: "Bash: swift test --parallel", interaction: "ix_sample", since: now - 90)
@@ -443,7 +987,6 @@ extension LiveActivityController {
 extension AppModel {
     /// What the Live Activity draws for the persona on screen (docs/apple/live-activity.md「Avatar」).
     var fleetLook: FleetLook { FleetLook(persona: persona, builtinAccent: builtinAccent) }
-    var fleetFaces: FleetFaces? { FleetFaces(persona: persona, personas: personas) }
 }
 
 nonisolated extension FleetLook {
@@ -464,18 +1007,28 @@ nonisolated extension FleetLook {
 extension FleetFaces {
     /// A package's faces for the activity: one picture a state, its first frame (what the top bar's dot holds still),
     /// and the avatar only for states without one, each made at every face size from the package's own pixels. Nil for
-    /// a built-in, or a package not on the phone.
-    @MainActor init?(persona p: Persona, personas: PersonaStore) {
+    /// a built-in, or a package not on the phone. Decodes package frames and avatar off the main actor.
+    @MainActor static func load(persona p: Persona, personas: PersonaStore) async -> FleetFaces? {
         guard let m = p.manifest, personas.isOnPhone(p) else { return nil }
+        let wantedStates = PersonaState.allCases.filter { m.dot.states[$0.rawValue] != nil }
+        let decodedStates = await personas.decodedFrames(p, wantedStates)
         var states: [String: Picture] = [:]
-        for s in PersonaState.allCases where m.dot.states[s.rawValue] != nil {
-            if let first = personas.frames(p, s)?.images.first, let picture = Self.picture(first) { states[s.rawValue] = picture }
+        for s in wantedStates {
+            if let first = decodedStates[s]?.images.first, let picture = Self.picture(first) {
+                states[s.rawValue] = picture
+            }
         }
         // The avatar file at least as large as the largest face, scaled down from it.
-        let avatar = states.count == PersonaState.allCases.count ? nil
-            : personas.avatar(p, points: CGFloat(Self.sizes[Self.sizes.count - 1]), scale: Self.scale).flatMap(Self.picture)
+        let avatar: Picture?
+        if states.count == PersonaState.allCases.count {
+            avatar = nil
+        } else if let face = await personas.loadAvatar(p, points: CGFloat(Self.sizes[Self.sizes.count - 1]), scale: Self.scale) {
+            avatar = Self.picture(face)
+        } else {
+            avatar = nil
+        }
         guard !states.isEmpty || avatar != nil else { return nil }
-        self.init(package: "\(p.id)/\(p.rev)", states: states, avatar: avatar)
+        return FleetFaces(package: "\(p.id)/\(p.rev)", states: states, avatar: avatar)
     }
 }
 

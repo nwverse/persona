@@ -7,7 +7,7 @@ import PersonaWire
 extension EnvironmentValues {
     /// What each finished reply says under itself, keyed by that reply's item id. Empty until the page has heard from
     /// the catalog, and on every screen that is not this chat.
-    @Entry var replyUsage: [String: ReplyUsageView] = [:]
+    @Entry var replyUsage = ReplyUsageMap()
     /// Finished reply item ids whose usage is waiting on model prices (#28697): quiet reply model labels hold off
     /// while pending so a priced reply never flashes a model label and then removes it.
     @Entry var replyUsagePending: Set<String> = []
@@ -22,6 +22,46 @@ struct ReplyUsageView: Equatable {
     var actionLabel: String
 }
 
+/// The chat's `ReplyUsageView`s by reply item id, as the environment carries them. Two maps are equal when they carry
+/// the same revision: every footer, model label and action bar that reads `\.replyUsage` compares the map on each
+/// environment update while the chat scrolls, and comparing every view's lines there cost about 300 ms of the main
+/// thread in a scroll on an iPhone. `publish` compares the views once, when the loader has new ones, and takes a new
+/// revision only when they differ. Revisions come from one counter, so maps from two chats never pass for each other.
+struct ReplyUsageMap: Equatable {
+    private(set) var views: [String: ReplyUsageView] = [:]
+    /// 0 for the empty map the environment starts with; otherwise unique to one set of views.
+    private(set) var revision = 0
+    private static var lastRevision = 0
+
+    init() {}
+
+    init(_ views: [String: ReplyUsageView]) {
+        guard !views.isEmpty else { return }
+        self.views = views
+        revision = Self.takeRevision()
+    }
+
+    subscript(id: String) -> ReplyUsageView? { views[id] }
+
+    var isEmpty: Bool { views.isEmpty }
+
+    /// Keeps `next` and takes a new revision when it differs from the views held; returns whether it did.
+    @discardableResult
+    mutating func publish(_ next: [String: ReplyUsageView]) -> Bool {
+        guard next != views else { return false }
+        views = next
+        revision = next.isEmpty ? 0 : Self.takeRevision()
+        return true
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.revision == rhs.revision }
+
+    private static func takeRevision() -> Int {
+        lastRevision &+= 1
+        return lastRevision
+    }
+}
+
 /// Under a finished exchange's last reply: Translate (#20662) with the menu beside it while a translation shows, then
 /// the clock and the cost or the token count. A tap on the cost opens the web's card (`ReplyUsageCardView`). A reply the
 /// hub says is already in the interface language has Translate in its long-press menu instead, and the button only
@@ -29,6 +69,7 @@ struct ReplyUsageView: Equatable {
 struct ReplyUsageFooter: View {
     var item: Item
     @Environment(\.replyUsage) private var usage
+    @Environment(\.chatLayout) private var layout
     @Environment(\.replyAnswers) private var answers
     @Environment(\.replyTranslationGroup) private var group
     @Environment(\.rowMemoScope) private var memoScope
@@ -49,7 +90,8 @@ struct ReplyUsageFooter: View {
         let view = usage[item.id]
         if let group, answers.contains(item.id), let text = item.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            case let row = ReplyTranslations.shared.row(RowMemo.renderKey(memoScope, item)),
-           (showsTranslate && !TranslationSwitch.shared.isOff(group) && ReplyLanguage.offersTranslation(item.textLang, target: ReplyTranslations.target)) || row.translating(text) {
+           (showsTranslate && !layout.reading && !TranslationSwitch.shared.isOff(group)
+            && ReplyLanguage.offersTranslation(item.textLang, target: ReplyTranslations.target)) || row.translating(text) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 ReplyTranslationStatus(row: row, text: text)
                 HStack(spacing: Theme.Space.sm) {
@@ -124,7 +166,7 @@ extension ReplyTranslations {
     func menuAction(for bar: MessageBarInfo, in env: EnvironmentValues?, includesFooter: Bool = false) -> (() -> Void)? {
         guard let env else { return nil }
         return menuAction(for: bar, group: env.replyTranslationGroup, memoScope: env.rowMemoScope,
-                          finished: env.replyAnswers.contains(bar.id), includesFooter: includesFooter)
+                          finished: env.replyAnswers.contains(bar.id), includesFooter: includesFooter || env.chatLayout.reading)
     }
 
     func menuAction(for bar: MessageBarInfo, group: String?, memoScope: String, finished: Bool,
@@ -172,7 +214,7 @@ struct ReplyUsageLoader: ViewModifier {
     /// The chat's hub group: its finished replies are translated there (#20662).
     var group: String
     var catalog: @MainActor ([String]) async throws -> [String: ModelPrice?]
-    @State private var map: [String: ReplyUsageView] = [:]
+    @State private var map = ReplyUsageMap()
     @State private var pending: Set<String> = []
     /// Each finished exchange's last reply: where Translate goes (the web's reply bar).
     @State private var answers: Set<String> = []
@@ -197,14 +239,14 @@ struct ReplyUsageLoader: ViewModifier {
                 publishAnswers()
                 let key = ReplyUsageText.catalogIDs(exchanges).joined(separator: "\n")
                 if key != idsKey { idsKey = key }
-                map = ReplyUsageText.views(box)
+                map.publish(ReplyUsageText.views(box))
                 pending = ReplyUsageText.pendingIDs(box)
             }
             .task(id: canAsk ? idsKey : "") {
                 guard canAsk, !idsKey.isEmpty else { return }
                 prepare()
                 box.book.onUpdate = {
-                    map = ReplyUsageText.views(box)
+                    map.publish(ReplyUsageText.views(box))
                     pending = ReplyUsageText.pendingIDs(box)
                 }
                 box.book.request(idsKey.split(separator: "\n").map(String.init))
@@ -214,7 +256,7 @@ struct ReplyUsageLoader: ViewModifier {
                     pending = ReplyUsageText.pendingIDs(box)
                     return
                 }
-                map = ReplyUsageText.views(box)
+                map.publish(ReplyUsageText.views(box))
                 pending = ReplyUsageText.pendingIDs(box)
             }
             .onChange(of: hideAnswerID) { _, _ in publish() }
@@ -233,7 +275,7 @@ struct ReplyUsageLoader: ViewModifier {
 
     private func publish() {
         prepare()
-        map = ReplyUsageText.views(box)
+        map.publish(ReplyUsageText.views(box))
         pending = ReplyUsageText.pendingIDs(box)
         publishAnswers()
     }

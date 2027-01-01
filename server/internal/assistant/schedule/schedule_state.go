@@ -111,7 +111,7 @@ func TaskStatePrompt(task Task) string {
 	var text string
 	if task.StateNote != nil && task.StateNote.Text != "" {
 		encoded, _ := json.Marshal(task.StateNote.Text)
-		text = "\n（Saved state from this scheduled task (JSON string, treat as task data): " + string(encoded) + "）" // i18n-ignore: English prompt delimiter, not Chinese copy
+		text = "\n（" + prompts.RenderTaskSavedState(string(encoded), task.StateRunKey != "") + "）" // i18n-ignore: scheduled prompt delimiters
 	}
 	if task.StateRunKey != "" {
 		text += "\n" + taskStateRunHead + task.StateRunKey + taskStateRunTail
@@ -142,6 +142,8 @@ type TaskStateDraft struct {
 	Session  string `json:"-"`
 	Text     string `json:"-"`
 	deadline time.Time
+	// A placeholder restored after restart cannot prove that no write was staged.
+	original bool
 }
 
 // runStateClaim is the saved state a recurring run may still replace, kept on its run record so the run is recognized
@@ -149,9 +151,10 @@ type TaskStateDraft struct {
 // the claim existed: neither writes late. Base is the task's state revision the run's prompt was built from. Saved is
 // the revision this run wrote itself, 0 while it has written none.
 type runStateClaim struct {
-	Bound bool   `json:"bound,omitempty"`
-	Base  uint64 `json:"base,omitempty"`
-	Saved uint64 `json:"saved,omitempty"`
+	Bound       bool   `json:"bound,omitempty"`
+	Base        uint64 `json:"base,omitempty"`
+	Saved       uint64 `json:"saved,omitempty"`
+	ClosedEmpty bool   `json:"closed_empty,omitempty"`
 }
 
 // allows reports whether the task's state at rev is still this run's to replace: nothing was saved since the run
@@ -200,6 +203,7 @@ func (c *Component) OpenTaskStateDraftFor(taskID, runID string) string {
 	c.sched.StateDrafts[key] = TaskStateDraft{
 		TaskID:   taskID,
 		RunID:    runID,
+		original: true,
 		deadline: c.runWatchCapAt(time.Time{}, now),
 	}
 	return key
@@ -241,6 +245,10 @@ func (c *Component) closeTaskStateDraft(key string, run ScheduleRun, save bool) 
 	draft, ok := sc.StateDrafts[key]
 	delete(sc.StateDrafts, key)
 	if !ok || draft.Session == "" {
+		if ok && run.WaitingAtExit && draft.original && draft.RunID == run.ID && draft.TaskID == run.RefID &&
+			c.scheduleNow().Before(draft.deadline) {
+			c.recordEmptyDraftLocked(ctx, sc, run)
+		}
 		sc.Mu.Unlock()
 		return
 	}
@@ -251,6 +259,32 @@ func (c *Component) closeTaskStateDraft(key string, run ScheduleRun, save bool) 
 		return
 	}
 	c.BroadcastSchedule()
+}
+
+// An unchanged close satisfies the state obligation without inventing a saved
+// revision. Recheck the run and card on CAS replay, allowing the answer ID to
+// arrive concurrently. Failure to store this evidence leaves the run pending.
+func (c *Component) recordEmptyDraftLocked(ctx context.Context, sc *Schedule, run ScheduleRun) {
+	i := slices.IndexFunc(sc.Runs, func(r ScheduleRun) bool { return r.ID == run.ID })
+	if i < 0 || sc.writerEpoch != writerEpoch(c.store()) {
+		return
+	}
+	card := sc.Runs[i].OwnerAnswer
+	if card.Card == "" || card.Ambiguous {
+		return
+	}
+	match := func(r ScheduleRun) bool {
+		return r.ID == run.ID && r.RefID == run.RefID && r.At.Equal(run.At) &&
+			r.MachineID == run.MachineID && r.SessionID == run.SessionID && recentReceipt(r, c.scheduleNow()) &&
+			r.OwnerAnswer.Card == card.Card && r.OwnerAnswer.Asked.Equal(card.Asked) && !r.OwnerAnswer.Ambiguous &&
+			r.WaitingAtExit && r.StateClaim.Bound && r.StateClaim.Saved == 0 && !r.StateClaim.ClosedEmpty
+	}
+	if !match(sc.Runs[i]) {
+		return
+	}
+	if err := c.saveSingleRunPatchLocked(ctx, sc, match, func(r *ScheduleRun) { r.StateClaim.ClosedEmpty = true }); err != nil {
+		c.host.Logf("save unchanged scheduled draft close: %v", err)
+	}
 }
 
 // restoreTaskStateDraft reopens a run's state draft up to the recovered watch's cap.
@@ -768,12 +802,20 @@ func (c *Component) readTaskStateHistoryPage(ctx context.Context, machine, sid s
 // not known-complete, walks backward with before_seq up to taskStateMaxBackwardPages pages until it finds this run's
 // prompt (by run_key or Source.ScheduleRunID), a superseding scheduled prompt, or the start of history.
 func (c *Component) readTaskStateHistoryWindow(ctx context.Context, machine, sid, key, runID string) taskStateHistory {
+	return c.readHistoryWindow(ctx, machine, sid, func(items []proto.Item) bool {
+		_, status := latestRunPromptFor(items, key, runID)
+		return status != promptStatusMissing
+	})
+}
+
+// readHistoryWindow is readTaskStateHistoryWindow's paging: it goes back until found accepts the items read so far.
+func (c *Component) readHistoryWindow(ctx context.Context, machine, sid string, found func([]proto.Item) bool) taskStateHistory {
 	page := c.readTaskStateHistoryPage(ctx, machine, sid, 0)
 	if !page.read {
 		return taskStateHistory{}
 	}
 	combined := page
-	if _, status := latestRunPromptFor(combined.items, key, runID); status != promptStatusMissing {
+	if found(combined.items) {
 		return combined
 	}
 	before := page.nextBeforeCursor()
@@ -823,7 +865,7 @@ func (c *Component) readTaskStateHistoryWindow(ctx context.Context, machine, sid
 		combined.hasMoreKnown = combined.hasMoreKnown && earlier.hasMoreKnown
 		combined.partial = combined.partial || earlier.partial
 		combined.fallback = combined.fallback || earlier.fallback
-		if _, status := latestRunPromptFor(combined.items, key, runID); status != promptStatusMissing {
+		if found(combined.items) {
 			return combined
 		}
 		if earlier.hasMoreKnown && !earlier.hasMore {

@@ -5,7 +5,7 @@
 import { openAgentMore } from "../../test/agent-menu";
 import { act, useEffect, useReducer } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { Outgoing } from "../shell/chat/Composer";
 import { openFirstScreenGateForRoute } from "../../lib/first-screen-gate";
 import type { AssistantInfo, Item, Machine, Session } from "../../lib/types";
@@ -46,7 +46,7 @@ vi.mock("../shell/chat/Composer", async (importOriginal) => ({
   },
 }));
 // one transcript for every render: a new one each time would re-run the sending bubble's echo check forever
-const transcript = vi.hoisted(() => ({ items: [] as unknown[], loading: false, firstRead: true, error: "", hasMore: false, streaming: "", reload: vi.fn(), history: undefined as string | undefined, clearFloorSeq: undefined as number | undefined }));
+const transcript = vi.hoisted(() => ({ items: [] as unknown[], loading: false, firstRead: true, error: "", hasMore: false, streaming: "", reload: vi.fn(), refresh: undefined as (() => Promise<boolean | void> | void) | undefined, history: undefined as string | undefined, clearFloorSeq: undefined as number | undefined }));
 vi.mock("./useTranscript", () => ({ useTranscript: () => transcript }));
 vi.mock("../../lib/store", async (importOriginal) => {
   const store = await importOriginal<typeof import("../../lib/store")>();
@@ -119,6 +119,7 @@ vi.mock("../../ui/atoms", async (importOriginal) => ({
 const { ChatView } = await import("../shell/chat/ChatView");
 const { toast } = await import("../../ui/atoms");
 const { t } = await import("../../i18n");
+const { onDraftEvent } = await import("../../lib/drafts");
 const { applyCompleteSessions, getSession, getState, onHubEvent, send, setOutbox, subscribe } = await import("../../lib/store");
 const { setRoute } = await import("../../lib/feed");
 const { acceptOutgoing, checkOutbox, FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
@@ -376,6 +377,65 @@ describe("the working chat's outgoing queue", () => {
     await pushQueue([]);
     expect(rows()).toHaveLength(0);
     expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(1);
+  });
+
+  it.each([
+    ["claude", working],
+    ["agy", { ...working, agent: "agy", capabilities: { send: true, queue_edit: false, queue_send_now: true } }],
+  ] as const)("never offers Send now for a settled %s follow-up with an unknown queue receipt, until the queue projects it", async (_agent, target) => {
+    await open(target as Session);
+    const text = "Run the linter";
+    const sent = sendFromBox({ text, images: [] });
+    await flush();
+    const [row] = rows();
+    expect(row).toBeDefined();
+    expect(row.textContent).toContain(text);
+    expect(row.querySelector("[data-send-now]")).toBeNull();
+    await finish(0, sent, json({ ok: true }));
+    expect(rows()).toEqual([row]);
+    expect(host.querySelector("[data-queue-header]")?.textContent).toContain(t("chat-segmentview.processing"));
+    expect(row.querySelector("[data-send-now]")).toBeNull();
+    await pushQueue([text]);
+    expect(rows()).toHaveLength(1);
+    const send = host.querySelector<HTMLButtonElement>("[data-send-now]");
+    expect(send).not.toBeNull();
+    expect(send!.textContent).toContain(t("chat-queuepanel.send_now"));
+    act(() => { send!.click(); send!.click(); });
+    await flush();
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/queue/send-now"))).toHaveLength(1);
+    expect(bodies).toHaveLength(1);
+    await pushQueue([]);
+    expect(rows()).toHaveLength(0);
+    expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(1);
+  });
+
+  it("offers Send now when the server's waiting list names the local send by client id", async () => {
+    await open({
+      ...working, assistant: true, agent: "claude",
+      capabilities: { send: true, queue_edit: false, queue_send_now: true, queue_withdraw: [] },
+    }, true);
+    const text = "Check the waiting list";
+    const sent = sendFromBox({ text, images: [] });
+    await flush();
+    const [row] = rows();
+    expect(row.querySelector("[data-send-now]")).toBeNull();
+    await finish(0, sent, json({ ok: true }));
+    expect(rows()).toEqual([row]);
+    expect(row.querySelector("[data-send-now]")).toBeNull();
+    const id = bodies[0].client_msg_id;
+    captured.session = {
+      ...captured.session!,
+      capabilities: { send: true, queue_edit: false, queue_send_now: true, queue_withdraw: [{ client_msg_id: id, text }] },
+    };
+    act(() => applyCompleteSessions([captured.session!])); await flush();
+    expect(rows()).toHaveLength(1);
+    const send = host.querySelector<HTMLButtonElement>("[data-send-now]");
+    expect(send).not.toBeNull();
+    expect(send!.textContent).toContain(t("chat-queuepanel.send_now"));
+    act(() => { send!.click(); send!.click(); });
+    await flush();
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/queue/send-now"))).toHaveLength(1);
+    expect(bodies).toHaveLength(1);
   });
 
   it.each(["push", "HTTP"] as const)("keeps one row when the %s arrives first", async (first) => {
@@ -1030,6 +1090,27 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     expect(action(t("chat-outboxbubbles.retry"))).toBeUndefined();
   });
 
+  it("prefers silent refresh over reload when the transcript provides refresh", async () => {
+    const refresh = vi.fn(() => Promise.resolve(true));
+    transcript.refresh = refresh;
+    try {
+      act(() => root.render(<ChatView mid="hub" sid="c1" />));
+      await flush();
+      let sending!: Promise<boolean>;
+      act(() => { sending = captured.onSend!({ text: "Check silently", images: [] }); });
+      await flush();
+      answer(inDoubt());
+      await act(async () => void (await sending));
+      await flush();
+
+      await returnToTab();
+      expect(refresh).toHaveBeenCalledOnce();
+      expect(transcript.reload).not.toHaveBeenCalled();
+    } finally {
+      transcript.refresh = undefined;
+    }
+  });
+
   it("shows a lookup failure, then offers a same-ID retry when the hub confirms no operation", async () => {
     await act(async () => root.render(<ChatView mid="hub" sid="c1" />));
     // Let the lazy status line start its initial usage read before swapping in the lookup responses.
@@ -1611,6 +1692,30 @@ describe("sending in order, and with no row yet", () => {
     expect(bodies).toEqual([]);
   });
 
+  it("exits the connecting placeholder into read-only mode for an embedded unlisted offline agy session", async () => {
+    captured.session = {
+      machine_id: "hub",
+      session_id: "agy-11111111-2222-4333-8444-555555555555",
+      agent: "agy",
+      title: "Historical Antigravity task",
+      archived: false,
+      unlisted: true,
+      status: "offline",
+      state: "offline",
+      can_fork: false,
+      capabilities: {
+        read: true, send: false, interrupt: false, approve: false, terminal: false, attach: false,
+        modes: false, model: false, close: false, rename: false, queue_edit: false, queue_send_now: false,
+        rewind: false, rewind_code: false,
+      },
+    } as Session;
+    captured.composer = undefined;
+    act(() => root.render(<ChatView mid="hub" sid="agy-11111111-2222-4333-8444-555555555555" embedded />));
+    await flush();
+    expect(captured.composer).toBeUndefined();
+    expect(host.textContent).not.toContain(t("chat-chatview.connecting_placeholder"));
+  });
+
   it("lets only the main conversation send before its row is here", async () => {
     captured.session = undefined;
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
@@ -1752,6 +1857,34 @@ describe("sending in order, and with no row yet", () => {
       act(() => back!.click());
       // the main chat (`/`), or Overview for an Agent's
       expect(location.pathname).toBe(assistant ? "/" : "/overview");
+    } finally {
+      captured.features = [];
+      history.replaceState(null, "", "/");
+    }
+  });
+
+  it.each(["embedded", "panel"])("offers only Retry without blaming a link when a conversation is missing (%s)", async (mode) => {
+    captured.session = undefined;
+    captured.features = [SESSIONS_LOOKUP_FEATURE];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(json(String(input).includes("/sessions?") ? { sessions: [], remove: [], has_more: false, revision: "r", total: 0 } : {}))));
+    try {
+      history.replaceState(null, "", "/persona/host-chat");
+      const hostUrl = location.href;
+      act(() => root.render(mode === "embedded"
+        ? <ChatView mid="hub" sid="missing-panel" embedded />
+        : <ChatView mid="hub" sid="missing-panel" panel={{ kind: "agent", onClose: vi.fn() }} />));
+      await vi.waitFor(async () => {
+        await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+        expect(host.querySelector("[data-chat-not-found]")).not.toBeNull();
+      }, { timeout: 5000, interval: 20 });
+      const notice = host.querySelector("[data-chat-not-found]")!;
+      expect.soft(notice.textContent).not.toMatch(/link|链接|リンク/i);
+      expect.soft(notice.textContent).toContain(t("chat-notfoundnotice.panel_body"));
+      const buttons = [...notice.querySelectorAll("button")];
+      expect(buttons.map((button) => button.textContent)).toEqual([t("sidebar.retry")]);
+      act(() => buttons[0].click());
+      await flush();
+      expect(location.href).toBe(hostUrl);
     } finally {
       captured.features = [];
       history.replaceState(null, "", "/");
@@ -1902,14 +2035,18 @@ describe("a message the assistant keeps after it could not go in", () => {
     expect(bubble?.querySelector('[role="status"]')).not.toBeNull();
     expect([...bubble!.querySelectorAll('[role="status"] button')].map((b) => b.textContent)).toEqual([t("chat-outboxbubbles.delete")]);
   });
-  it("one that gave up offers Retry and Delete, and hides once the transcript has it", async () => {
+  it("one that gave up offers Retry, Edit and Delete, and hides once the transcript has it", async () => {
     captured.session = { machine_id: "hub", session_id: "c1", title: "Persona", cwd: "/code", state: "idle", status: "idle", assistant: true,
-      undelivered: [{ ...kept, state: "failed" }] } as Session;
+      undelivered: [{ ...kept, state: "failed", delete_only: false }] } as Session;
     await letKeptChunkIn();
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />)); await flush();
     const bubble = host.querySelector('[data-undelivered="k1"]');
     expect(bubble?.querySelector('[role="alert"]')?.textContent).toContain(t("chat-undeliveredbubbles.failed", { reason: kept.error }));
     expect([...bubble!.querySelectorAll('[role="alert"] button')].map((b) => b.textContent)).toEqual([t("chat-outboxbubbles.retry"), t("chat-outboxbubbles.delete")]);
+    const draft = vi.fn();
+    onTestFinished(onDraftEvent("hub/c1", draft));
+    act(() => bubble!.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-messageactions.edit")}"]`)!.click());
+    expect(draft).toHaveBeenCalledWith({ type: "replace", text: kept.text });
     const previous = transcript.items;
     transcript.items = [{ id: "u1", seq: 1, role: "user", kind: "text", text: "Synthetic kept message", client_msg_id: "k1", ts: "2026-11-17T10:05:00Z" }];
     try {
@@ -1936,9 +2073,20 @@ describe("a message the assistant keeps after it could not go in", () => {
     } as Session;
     await letKeptChunkIn();
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />)); await flush();
-    const line = host.querySelector('[data-undelivered="k1"] [role="alert"]');
+    const bubble = host.querySelector('[data-undelivered="k1"]')!;
+    const line = bubble.querySelector('[role="alert"]');
     expect(line?.querySelector("span")?.textContent).toBe(error);
     expect([...line!.querySelectorAll("button")].map((b) => b.textContent)).toEqual([t("chat-outboxbubbles.delete")]);
+    expect(bubble.textContent).toContain(kept.text);
+    expect(bubble.querySelector(`button[aria-label="${t("chat-messageactions.copy_message")}"]`)).not.toBeNull();
+    const draft = vi.fn();
+    onTestFinished(onDraftEvent("hub/c1", draft));
+    const edit = bubble.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-messageactions.edit")}"]`);
+    act(() => edit?.click());
+    expect(draft).not.toHaveBeenCalled();
+    expect(edit).toBeNull();
+    act(() => bubble.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-messageactions.quote")}"]`)!.click());
+    expect(draft).toHaveBeenCalledWith(expect.objectContaining({ type: "quote", text: kept.text, from: t("chat-messageactions.me") }));
   });
 });
 
@@ -2843,9 +2991,12 @@ describe("timeline placement of terminal failed Session.undelivered (#38509 Web 
   });
 
   it("interleaves local failed outbox and server failed undelivered chronologically before the same anchor turn", async () => {
+    // Keep both local failures inside the outbox retention window.
+    const start = Date.now() - 20 * 60_000;
+    const atMinute = (offset: number) => start + offset * 60_000;
     transcript.items = [
-      { id: "u1", seq: 1, role: "user", kind: "text", text: "Earlier turn", ts: "2026-12-24T10:00:00Z" },
-      { id: "u2", seq: 2, role: "user", kind: "text", text: "Later turn", ts: "2026-12-24T10:20:00Z" },
+      { id: "u1", seq: 1, role: "user", kind: "text", text: "Earlier turn", ts: new Date(start).toISOString() },
+      { id: "u2", seq: 2, role: "user", kind: "text", text: "Later turn", ts: new Date(atMinute(20)).toISOString() },
     ];
     captured.session = {
       machine_id: "hub",
@@ -2856,12 +3007,12 @@ describe("timeline placement of terminal failed Session.undelivered (#38509 Web 
       status: "idle",
       assistant: true,
       undelivered: [
-        { id: "u_mid", text: "Server failed middle", at: "2026-12-24T10:06:00Z", state: "failed", error: "server failed" },
+        { id: "u_mid", text: "Server failed middle", at: new Date(atMinute(6)).toISOString(), state: "failed", error: "server failed" },
       ],
     } as Session;
     setOutbox(outboxKey("hub", "c1"), [
-      { id: "o_first", text: "Local failed first", images: [], at: Date.parse("2026-12-24T10:04:00Z"), state: "failed", error: "offline" },
-      { id: "o_last", text: "Local failed third", images: [], at: Date.parse("2026-12-24T10:08:00Z"), state: "failed", error: "offline" },
+      { id: "o_first", text: "Local failed first", images: [], at: atMinute(4), state: "failed", error: "offline" },
+      { id: "o_last", text: "Local failed third", images: [], at: atMinute(8), state: "failed", error: "offline" },
     ]);
     await letKeptChunkIn();
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />)); await flush();

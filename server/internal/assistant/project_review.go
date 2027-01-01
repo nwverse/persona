@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/projectreview"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -64,7 +66,7 @@ func (p *projectReview) taskBinding(ref SessionRef, task Todo, at time.Time) (pr
 		return projectReviewBinding{}, false
 	}
 	for _, active := range task.Agents {
-		if active.active() && active.MachineID == ref.MachineID && active.SessionID == ref.SessionID && (at.IsZero() || !at.Before(active.LinkedAt)) {
+		if active.Active() && active.MachineID == ref.MachineID && active.SessionID == ref.SessionID && (at.IsZero() || !at.Before(active.LinkedAt)) {
 			// Use the ledger's Postgres precision both before and after the task is reloaded.
 			linked := active.LinkedAt.UTC().Truncate(time.Microsecond)
 			return projectReviewBinding{SessionRef: ref, Project: task.Project, Todo: task.ID, LinkedAt: linked}, true
@@ -144,17 +146,17 @@ func (s *Service) projectReviewOwnerInput(ctx context.Context, in assistantwire.
 	return p.record(ctx, b, "owner_input", projectReviewOwnerRef(string(in.MessageID)), "", time.Time{})
 }
 
-func (s *Service) projectReviewTurn(ctx context.Context, task Todo, row proto.Session, end turnClose, state string) {
+func (s *Service) projectReviewTurn(ctx context.Context, task Todo, row proto.Session, end turns.TurnClose, state string) {
 	p := s.projectReview
 	// The task ledger already decided that this turn is the task's (task_turns.go); end.At is the node's clock.
 	b, ok := p.taskBinding(SessionRef{MachineID: row.MachineID, SessionID: row.SessionID}, task, time.Time{})
 	// A turn without its own id ends at an item; Codex names an aborted turn's item by position (line12#0).
 	if !ok || end.At.IsZero() || !ownconfig.IsProjectReviewRef(end.Key) && !proto.PositionalItemID(end.Key) ||
-		(state != turnDone && state != turnInterrupted) {
+		(state != turns.Done && state != turns.Interrupted) {
 		return
 	}
 	kind, phase := "execution_completed", "completed"
-	if state == turnInterrupted {
+	if state == turns.Interrupted {
 		kind, phase = "execution_interrupted", "blocked"
 	}
 	if err := p.record(ctx, b, kind, end.Key, phase, end.At); err != nil {
@@ -213,8 +215,8 @@ func (s *Service) projectReviewSession(ctx context.Context, row proto.Session, p
 	}
 }
 
-func (s *Service) projectReviewStall(ctx context.Context, g superviseSignal, rows []proto.Session) {
-	if g.Kind != sigStalled && g.Kind != sigNoProgress && g.Kind != sigNeedsYou {
+func (s *Service) projectReviewStall(ctx context.Context, g supervisequeue.Signal, rows []proto.Session) {
+	if g.Kind != supervisequeue.SigStalled && g.Kind != supervisequeue.SigNoProgress && g.Kind != supervisequeue.SigNeedsYou {
 		return
 	}
 	p := s.projectReview
@@ -230,7 +232,7 @@ func (s *Service) projectReviewStall(ctx context.Context, g superviseSignal, row
 			at := projectReviewProgress(row)
 			b, authorized := p.taskBinding(SessionRef{MachineID: g.Machine, SessionID: g.Session}, task, time.Time{})
 			kind := "stalled"
-			if g.Kind == sigNeedsYou {
+			if g.Kind == supervisequeue.SigNeedsYou {
 				kind = "waiting_for_owner"
 			}
 			if authorized && !at.IsZero() && ownconfig.IsProjectReviewRef(g.Key) {

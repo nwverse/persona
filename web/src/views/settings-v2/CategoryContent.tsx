@@ -53,6 +53,7 @@ export interface CategoryNavigationOptions {
 export interface CategoryContentProps {
   category: V2CategoryId;
   sub: string | null;
+  anchor?: string;
   isRecoverySubpage: boolean;
   isAdmissionSubpage?: boolean;
   modelsPage: ModelsPage;
@@ -70,11 +71,13 @@ export interface CategoryContentProps {
   onGoBack: () => void;
   onPageWide: (wide: boolean) => void;
   onOpenSettingsUrl: (url: string, owner?: string) => void;
+  onAssistantProfile?: (manager: string, profile: Record<string, unknown>) => void;
 }
 
 function CategoryPage({
   category,
   sub,
+  anchor,
   isRecoverySubpage,
   isAdmissionSubpage = false,
   modelsPage,
@@ -91,6 +94,7 @@ function CategoryPage({
   onGoBack,
   onPageWide,
   onOpenSettingsUrl,
+  onAssistantProfile,
 }: CategoryContentProps) {
   const navigateForAssistant: CategoryContentProps["onNavigate"] = (cat, opts) =>
     onNavigate(cat, { ...opts, manager: linkedManager });
@@ -99,10 +103,11 @@ function CategoryPage({
     case "general":
       return <GeneralPage onModel={() => onNavigate("models", { sub: "translate", view: "uses" })} />;
     case "appearance":
-      return <AppearancePage onOpenInterfaceLayout={() => onNavigate("interface-layout")} />;
+      return <AppearancePage manager={linkedManager} onOpenInterfaceLayout={() => onNavigate("interface-layout")} />;
     case "interface-layout":
       return (
         <InterfaceLayoutPage
+          targetAnchor={anchor}
           onNavigate={(route: SettingsV2Route, opts) =>
             onNavigate(route.category, {
               sub: route.integrationSub,
@@ -117,7 +122,18 @@ function CategoryPage({
     case "shortcuts":
       return <ShortcutSettings />;
     case "assistant":
-      return <AssistantPage manager={linkedManager} onIntegrations={() => navigateForAssistant("integrations")} />;
+      return (
+        <AssistantPage
+          manager={linkedManager}
+          phone={phone}
+          onIntegrations={() => navigateForAssistant("integrations")}
+          onNavigate={(cat, opts) =>
+            cat === "models" || cat === "integrations" || cat === "safety" || cat === "automation"
+              ? navigateForAssistant(cat, opts)
+              : onNavigate(cat, opts)
+          }
+        />
+      );
     case "memory":
       return (
         <MemoryPage
@@ -134,6 +150,7 @@ function CategoryPage({
           manager={linkedManager}
           onTriageModel={() => navigateForAssistant("models", { sub: "agent.triage", view: "uses" })}
           onOpenAdmission={() => navigateForAssistant("automation", { sub: "admission" })}
+          onAssistantProfile={onAssistantProfile}
         />
       );
     case "safety":
@@ -188,7 +205,7 @@ function CategoryPage({
         />
       );
     case "labs":
-      return <LabsPage />;
+      return <LabsPage manager={linkedManager} />;
     default:
       return null;
   }

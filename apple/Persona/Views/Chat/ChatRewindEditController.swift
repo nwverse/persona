@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 import SwiftUI
 
 /// Per-chat coordinator for in-place message editing and read-only historical branch viewing (#18238).
@@ -142,6 +143,11 @@ final class ChatRewindEditController {
     init() {}
 
     var viewingHistory: Bool { selectedBranch != nil }
+
+    /// Lightweight O(1) check matching `BranchView.project`'s `viewingHistory` flag without building a projection.
+    func isViewingHistory(for key: SessionKey) -> Bool {
+        branchSession == key && selectedBranch.flatMap { branchPayloads[$0.branchID] } != nil
+    }
 
     /// Projects active items & feed with any selected historical branch or in-flight optimistic edit cut.
     func projection(activeItems: [Item], activeFeed: [FeedItem], tailBranches: [BranchSummary], key: SessionKey) -> BranchViewProjection {

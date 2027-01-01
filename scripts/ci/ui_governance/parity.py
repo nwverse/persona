@@ -23,7 +23,7 @@ APPLE_HEADER = APPLE + "ConversationHeaderPlacement.swift"
 APPLE_ACTIONS = APPLE + "ConversationActionPlacements.swift"
 APPLE_PROCESS = APPLE + "MessageProcessPlacement.swift"
 APPLE_SECONDARY = APPLE + "SecondaryPagePlacements.swift"
-APPLE_READERS = {"ios": "apple/Persona/App/HubLinks.swift", "macos": "apple/Mac/Sources/PersonaMac/AppController.swift"}
+APPLE_READERS = {"ios": "apple/Persona/App/HubLinks.swift", "macos": "apple/Persona/App/HubLinks.swift"}
 ANDROID_CHAT = "android/feature/chat/src/main/kotlin/persona/feature/chat/"
 ANDROID_HEADER = ANDROID_CHAT + "ConversationHeaderPlacement.kt"
 ANDROID_ACTIONS = ANDROID_CHAT + "ChatActionPlacement.kt"
@@ -452,6 +452,12 @@ def apple_registry(sources, host, size):
             only = re.search(r"placementScope\s*==\s*\.(\w+)\s*\?\s*\[\s*" + registration, reader)
             if only and only[1] != device:
                 continue
+            excluded = re.search(
+                r"placementScope\s*==\s*\.(\w+)\s*\?\s*\[\s*\]\s*:\s*\[[^\]]*\b" + registration,
+                reader,
+            )
+            if excluded and excluded[1] == device:
+                continue
             region = required(r"UIPlacementRegionID\(\s*" + STRING, enum)
             cases = swift_cases(enum)
             names = cases.keys()
@@ -505,7 +511,8 @@ def apple_registry(sources, host, size):
 
 def kotlin_entries(parameters, enum):
     fallback = required(r"defaultVisibility\s*:\s*UIPlacementVisibility\s*=\s*(?:UIPlacementVisibility\.)?(\w+)", parameters)
-    for item in parts(enum.split(";", 1)[0]):
+    head = re.sub(r"//[^\n]*", "", enum.split(";", 1)[0])
+    for item in parts(head):
         override = re.search(r"(?:UIPlacementVisibility\.)?\b(Pinned|More|Hidden)\s*,?\s*\)$", item)
         yield item, Default(True, visibility((override[1] if override else fallback).lower()))
 

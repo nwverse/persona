@@ -103,7 +103,7 @@ func TestStopContinuedTaskAgentsDoesNotForgiveAnErrorWhileListedLive(t *testing.
 // row (the engine gave the conversation another pane). For this short id form the legacy invalid-id
 // text is otherwise trusted, so alias matching is the one thing that keeps a live conversation fail
 // closed here. (The companion agy-<uuid> form is additionally guarded by
-// stopErrSaysSessionGone's form check.)
+// taskapp.StopErrSaysSessionGone's form check.)
 func TestStopContinuedTaskAgentsDoesNotForgiveALiveAliasRow(t *testing.T) {
 	const oldPaneID = "agy-oldpane01"
 	const newPaneID = "agy-newpane02"
@@ -172,23 +172,23 @@ func TestStopContinuedTaskAgentsDoesNotForgiveCompanionUUIDLegacyText(t *testing
 	})
 }
 
-// When a stopped alias row sorts before the live exact row for one id, presence must still report the
-// agent as not stopped: any live matching row wins.
-func TestTodoAgentStopPresenceLiveRowWinsOverStoppedAlias(t *testing.T) {
-	const id = "agy-deadbeef"
-	e := newTodoEnv(t, nil)
-	stoppedAlias := proto.Session{SessionID: "agy-offline-fork", Status: proto.StatusOffline}
-	stoppedAlias.SetAliases([]string{id})
-	liveExact := proto.Session{SessionID: id, Status: proto.StatusWorking}
-	e.sessions("server", stoppedAlias, liveExact)
-	a := TodoAgent{MachineID: "server", SessionID: id}
-
-	stopped, listed := e.s.todoAgentStopPresence(context.Background(), a)
-	if !listed {
-		t.Fatal("listed = false, want true")
-	}
-	if stopped {
-		t.Fatal("stopped = true with a live exact row, want false (any live match wins)")
+func TestStopContinuedTaskAgentsRechecksTheOwnerAndTheComputer(t *testing.T) { // #12475
+	e, pane, lists := newTodoEnv(t, nil), proto.Session{SessionID: "agy-w1-p1", Status: proto.StatusWorking}, 0
+	pane.SetAliases([]string{"agy-11111111-2222-4333-8444-555555555555"}) // the pane carries the linked companion id
+	e.sessions("server", pane)
+	putTodo(e.s, Todo{ID: "todo_a", Agents: []TodoAgent{{MachineID: "server", SessionID: "agy-11111111-2222-4333-8444-555555555555"}}})
+	putTodo(e.s, Todo{ID: "todo_b"}) // takes the pane's own id during the lookup: only the recheck of every name can see it
+	e.f.beforeNodeCall(DeviceSessionsList, func(ctx context.Context, _ DeviceCall) error {
+		if lists++; lists == 2 { // after the companion pre-check's read, before the stop's
+			return e.s.linkTodoAgent(ctx, "todo_b", "server", "agy-w1-p1", "", "", "agy")
+		}
+		return nil
+	})
+	_, moved := e.s.stopContinuedTaskAgents(t.Context(), todoNow(e.s, "todo_a"))
+	e.f.setMachineDown(e.s, "server", true) // listed but unreachable: its rows are only cached, so nothing is stopped
+	_, down := e.s.stopContinuedTaskAgents(t.Context(), todoNow(e.s, "todo_b"))
+	if !strings.Contains(fmt.Sprint(moved), "changed hands") || !strings.Contains(fmt.Sprint(down), "its computer is unavailable") || len(stopCallIDs(e)) != 0 || e.s.idleCloseFenceActive("server", "agy-w1-p1") {
+		t.Fatalf("moved: %v; unreachable: %v; stops %v", moved, down, stopCallIDs(e))
 	}
 }
 
@@ -198,9 +198,9 @@ func takeAndReplace(t *testing.T, e *todoEnv, oldID string) (string, TodoAgent) 
 	const id = "todo_take"
 	putTodo(e.s, Todo{ID: id, Title: "rework", Origin: "m1", Agents: []TodoAgent{{MachineID: "server", SessionID: oldID}}})
 	task := PlanTask{ReuseTodo: id, Continues: id, TodoID: id}
-	_, err := e.s.takeTodoForTask(t.Context(), "plan_next", "m1", &task)
+	_, hold, err := e.s.takeTodoForTask(t.Context(), "plan_next", "m1", &task)
 	mustDo(t, err)
-	defer e.s.releaseTakenTodo(id)
+	defer e.s.tasks.starts.Finish(hold, proto.Session{}, false)
 	assertOneStopFor(t, e, oldID)
 	if _, ok := findActiveLinkedAgent(todoNow(e.s, id), "server", oldID); !ok {
 		t.Fatal("predecessor released before confirmation")
@@ -337,18 +337,7 @@ func TestStopContinuedCompanionUUIDAliasOwnedByAnotherTodo(t *testing.T) {
 // non-hex otherSession row such as opencode's omp-w1-p2 must stay fail-closed even with the exact text.
 func TestStopContinuedTaskAgentsDoesNotForgiveLegacyTextForNonAgyRow(t *testing.T) {
 	const ompID = "omp-w1-p2"
-
-	// Classifier-level pin: typed not_found is still accepted for the non-agy id, legacy text is not.
 	legacy := &rpc.Error{Message: fmt.Sprintf("invalid session id %q", ompID)}
-	if stopErrSaysSessionGone(legacy, ompID) {
-		t.Fatal("legacy invalid-id text must not be forgiven for a non-agy otherSession id")
-	}
-	if !stopErrSaysSessionGone(&rpc.Error{Code: codeSessionNotFound, Message: "gone"}, ompID) {
-		t.Fatal("typed not_found must remain authoritative for every id form")
-	}
-	if !legacyAgyPaneID(goneAgySessionID) || legacyAgyPaneID("agy-11111111-2222-3333-4444-555555555555") || legacyAgyPaneID(ompID) {
-		t.Fatal("legacyAgyPaneID must accept a short agy pane id and reject companion uuid / non-agy ids")
-	}
 
 	// End-to-end through stopContinuedTaskAgents: exact legacy text for omp-w1-p2 is a hard error,
 	// nothing is released, and the stop was attempted with the right target.

@@ -2,8 +2,7 @@
   "row_header": "会話行に表示する項目",
   "todo_tag": "行 To-Do タグ",
   "direction_badge": "行方向バッジ",
-  "directions_max_visible": "方向の表示数",
-  "directions_order": "方向の並び順",
+  "directions_order": "ピン留めの並び順",
   "time_sort": "時間順の安定化",
   "unlimited": "無制限",
   "save_failed": "表示設定を保存できませんでした。もう一度お試しください。",
@@ -17,5 +16,7 @@
   "reset": "デフォルトに戻す",
   "row_reset_done": "行の表示オプションをデフォルトに戻しました",
   "nav_reset_done": "ナビゲーション表示をデフォルトに戻しました",
-  "undo": "元に戻す"
+  "undo": "元に戻す",
+  "pin_to_sidebar": "サイドバーに固定",
+  "unpin_from_sidebar": "サイドバーの固定を解除"
 }

@@ -15,9 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -51,11 +54,11 @@ func runtimeCLIRig(t *testing.T, mode string, space, remote bool) (*Node, *fakeH
 	real := filepath.Join(t.TempDir(), "lark-cli")
 	calls := filepath.Join(t.TempDir(), "calls.jsonl")
 	// Use an absolute interpreter so replacing PATH in the explicit bypass control works too.
-	code := "#!" + python + "\nimport json,sys\nif '--help' in sys.argv:\n print('Risk: write')\nelse:\n with open(" + fmt.Sprintf("%q", calls) + ",'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n print('{}')\n"
+	code := "#!" + python + "\nimport json,sys\nif '--help' in sys.argv:\n if 'unknown' not in sys.argv: print('Risk: write')\nelse:\n with open(" + fmt.Sprintf("%q", calls) + ",'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n print('{}')\n"
 	writeExecutable(t, real, code)
 	n.setPolicy(proto.AssistantLark{CLI: &proto.LarkCLI{Bin: real, Profile: "work"}}, time.Now().Add(time.Hour))
-	n.larkRisks = map[string]string{"work\x00docs +update": "write", "work\x00docs list": "read", "work\x00docs get": "read", "work\x00docs search": "read", "work\x00im +messages-send": "write", "work\x00drive files delete": "high-risk-write", "work\x00docs dangerous": "high-risk-write", "work\x00custom unknown": ""}
-	n.processes.Register(testThread, "", &assistantProc{id: testThread, agent: "claude", cwd: cwd, exited: make(chan struct{})})
+	knowsRisks(t, n, map[string]string{"work\x00docs +update": "write", "work\x00docs list": "read", "work\x00docs get": "read", "work\x00docs search": "read", "work\x00im +messages-send": "write", "work\x00drive files delete": "high-risk-write", "work\x00docs dangerous": "high-risk-write"})
+	n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Cwd: cwd}))
 	n.noteModes(testThread, mode, "")
 	exe, err := os.Executable()
 	if err != nil {
@@ -63,11 +66,11 @@ func runtimeCLIRig(t *testing.T, mode string, space, remote bool) (*Node, *fakeH
 	}
 	writeExecutable(t, filepath.Join(cwd, "lark-cli"), "#!/bin/sh\nexec "+shellQuote(exe)+" -test.run '^TestLarkCLIShimProcess$' -- lark-cli-run -- \"$@\"\n")
 	gp := n.gates()
-	base, err := gp.openSession("lark-cli", testThread, space, remote)
+	base, err := gp.OpenSession("lark-cli", testThread, space, remote)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { gp.releaseSession(testThread); gp.close() })
+	t.Cleanup(func() { gp.ReleaseSession(testThread); gp.Close() })
 	return n, hub, cwd, base, calls
 }
 
@@ -127,7 +130,7 @@ func TestLarkCLIReadonlySocket(t *testing.T) {
 	})
 	// Even an upstream read rating must not authorize downloads or exports.
 	writeExecutable(t, n.policyConfig().CLI.Bin, "#!/bin/sh\ncase \"$*\" in\n*' --help') echo 'Risk: read';;\n*) echo \"$*\" >> "+shellQuote(calls)+";;\nesac\n")
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	if _, err := n.listenOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -164,15 +167,12 @@ func TestLarkCLIReadonlySocket(t *testing.T) {
 	run("--version", false)
 	hookPeerPID = old
 	const id = "agy-socket-worker"
-	n.state.put(id, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: guestMeeting})
-	h := n.runtimes.add(nil)
-	h.ready, h.pid, h.procID = true, os.Getppid(), osproc.Identify(os.Getppid())
-	h.hello.Runtime, h.hello.Agent, h.hello.Caps.Assistant, h.hello.Caps.GuestIsolation = agyRuntimeID, agyAgent, true, true
-	h.attestedPIDs = map[string]attestedWorker{id: {pid: os.Getpid(), procID: osproc.Identify(os.Getpid())}}
-	h.assistantPIDs = map[string]int{id: os.Getpid()}
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: sessionassistant.GuestMeeting})
+	h := linkAgy(t, n.runtimes, os.Getppid(), "", "guest")
+	attestWorker(t, n.runtimes, h, id, os.Getpid())
 	run("--version", false)
-	n.state.put(id, sessionState{Launcher: agyAgent, RuntimeAssistant: true})
-	n.runtimes.demoteAttestedWorker(h, id)
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: agyAgent, RuntimeAssistant: true})
+	n.runtimes.DemoteAttestedWorker(h, id)
 	run("--version", false)
 }
 
@@ -276,8 +276,8 @@ func TestLarkCLIRuntimeShimBypasses(t *testing.T) {
 
 func TestLarkCLIRuntimeLeaseRevocation(t *testing.T) {
 	n, hub, cwd, base, calls := runtimeCLIRig(t, proto.ModeBypass, false, false)
-	n.gates().releaseSession(testThread)
-	if n.larkCLIRuntimeSession(testThread) {
+	n.gates().ReleaseSession(testThread)
+	if n.gateOwner().Existing().AsksLarkCLI(testThread) {
 		t.Fatal("released session still defers static checks")
 	}
 	if err := runRuntimeScript(t, cwd, base, "import subprocess\nsubprocess.run(['lark-cli','api','GET','/documents/example'],check=True)\n"); err == nil {
@@ -299,8 +299,8 @@ func TestLarkCLIRuntimePreparedEnvironment(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	env, release, _ := n.assistantRuntimeEnv(cwd, testThread)
 	defer release()
-	defer n.gates().close()
-	if _, ok := lookupEnv(env, "PERSONA_LARK_CLI_GATE"); ok || n.larkCLIRuntimeSession(testThread) {
+	defer n.gates().Close()
+	if _, ok := lookupEnv(env, "PERSONA_LARK_CLI_GATE"); ok || n.gateOwner().Existing().AsksLarkCLI(testThread) {
 		t.Fatal("unexpected runtime CLI lease")
 	}
 	cmd := exec.Command("/bin/sh", "-ec", "lark-cli docs get; LARKSUITE_CLI_PROFILE=other lark-cli docs get; lark-cli --profile custom docs get")
@@ -311,11 +311,13 @@ func TestLarkCLIRuntimePreparedEnvironment(t *testing.T) {
 }
 
 func TestLarkCLIRuntimeCodexBypassWithoutCommandCallback(t *testing.T) {
-	if approval, _ := codexPolicy(proto.ModeBypass); approval != "never" {
+	if approval, _ := codex.ThreadPolicy(proto.ModeBypass); approval != "never" {
 		t.Fatal("test must cover native Codex approvals disabled")
 	}
 	n, hub, cwd, base, calls := runtimeCLIRig(t, proto.ModeBypass, false, false)
-	n.processes.Session(testThread).agent = "cx_test"
+	n.mu.Lock()
+	n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "cx_test", Cwd: cwd}))
+	n.mu.Unlock()
 	// Native Codex approvals are disabled, so the child shim itself is the gate. The reconciled owner-send
 	// red line still raises one phone card and, with the test hub refusing, the send never reaches the CLI.
 	err := runRuntimeScript(t, cwd, base, "import subprocess\nsubprocess.run(['lark-cli','im','+messages-send','--as','user','--text','hello'],check=True)\n")

@@ -1,7 +1,9 @@
 import Foundation
 @testable import Persona
 import PersonaWire
+import SwiftUI
 import Testing
+import UIKit
 
 /// The token calendar (#9506, docs/server/machines.md "Token usage history"): the steps by rank, where each day and
 /// hour goes, its token counts in K / M / B, and the reads against a hub in memory.
@@ -160,5 +162,161 @@ struct TokenCalendarTests {
         for (id, name) in names {
             #expect(AgentKind(usageAgent: id)?.name == name, "\(id)")
         }
+    }
+
+    // MARK: Layout & Geometry Safety
+
+    /// An initial or empty hour grid must never propose a negative frame height (previously -2pt when rows == 0),
+    /// and degenerate widths must keep finite positive cell sizes and safe tap hit-testing.
+    @Test func hourGridHeightNeverNegative() {
+        #expect(UsageHourLayout.gridHeight(rows: UsageHourLayout().dates.count) == 0)
+        #expect(UsageHourLayout.gridHeight(rows: 0) == 0)
+        #expect(UsageHourLayout.gridHeight(rows: -1) == 0)
+        #expect(UsageHourLayout.gridHeight(rows: -100) == 0)
+        #expect(UsageHourLayout.gridHeight(rows: 1) == Theme.Heat.hourHeight)
+        #expect(UsageHourLayout.gridHeight(rows: 7) == 7 * Theme.Heat.hourHeight + 6 * Theme.Heat.hourGap)
+
+        #expect(UsageHourLayout.cellWidth(room: 0) == 1)
+        #expect(UsageHourLayout.cellWidth(room: -20) == 1)
+        #expect(UsageHourLayout.cellWidth(room: .nan) == 1)
+        #expect(UsageHourLayout.cellWidth(room: .infinity) == 1)
+        #expect(UsageHourLayout.cellWidth(room: 300) > 1)
+
+        let emptyGrid = HeatGrid(levels: [], rows: 0, cell: CGSize(width: 10, height: Theme.Heat.hourHeight), gap: Theme.Heat.hourGap)
+        #expect(emptyGrid.cell(at: .zero) == nil)
+    }
+
+    /// Quantized width measurement ignores sub-point jitter and degenerate values so geometry callbacks cannot
+    /// form layout <-> state feedback loops across outer/unfolded width transitions.
+    @Test func geometryQuantizationPreventsSubpointFeedback() {
+        #expect(UsageGridGeometry.quantizedWidth(0) == 0)
+        #expect(UsageGridGeometry.quantizedWidth(-10) == 0)
+        #expect(UsageGridGeometry.quantizedWidth(.nan) == 0)
+        #expect(UsageGridGeometry.quantizedWidth(.infinity) == 0)
+        #expect(UsageGridGeometry.quantizedWidth(301.1) == 301)
+        #expect(UsageGridGeometry.quantizedWidth(301.99) == 301)
+
+        #expect(!UsageGridGeometry.shouldUpdateWidth(current: 301, proposed: 301.0))
+        #expect(!UsageGridGeometry.shouldUpdateWidth(current: 301, proposed: 301.49))
+        #expect(!UsageGridGeometry.shouldUpdateWidth(current: 301, proposed: 301.99))
+        #expect(UsageGridGeometry.shouldUpdateWidth(current: 301, proposed: 302.0))
+        #expect(UsageGridGeometry.shouldUpdateWidth(current: 301, proposed: 300.0))
+        #expect(!UsageGridGeometry.shouldUpdateWidth(current: 301, proposed: 0))
+        #expect(!UsageGridGeometry.shouldUpdateWidth(current: 301, proposed: -5))
+        #expect(!UsageGridGeometry.shouldUpdateWidth(current: 301, proposed: .nan))
+
+        #expect(TokenCalendarLayout.weeks(width: 301.0) == TokenCalendarLayout.weeks(width: 301.9))
+        #expect(TokenCalendarLayout.weeks(width: 0) == Theme.Heat.minWeeks)
+        #expect(TokenCalendarLayout.weeks(width: -50) == Theme.Heat.minWeeks)
+        #expect(TokenCalendarLayout.weeks(width: .nan) == Theme.Heat.minWeeks)
+        #expect(TokenCalendarLayout.weeks(width: .infinity) == Theme.Heat.minWeeks)
+    }
+
+    /// Long breakdown lists (computers, agents, project groups) cap initial render at 6 rows until expanded.
+    @Test func truncatesLongUsageBreakdownsUntilExpanded() {
+        let empty = UsageListSlice([Int](), expanded: false)
+        #expect(empty.visible.isEmpty && empty.totalCount == 0 && !empty.canExpand)
+
+        let six = UsageListSlice(Array(1...6), expanded: false)
+        #expect(six.visible == Array(1...6) && six.totalCount == 6 && !six.canExpand)
+
+        let collapsed = UsageListSlice(Array(1...10), expanded: false)
+        #expect(collapsed.visible == Array(1...6) && collapsed.totalCount == 10 && collapsed.canExpand)
+
+        let expanded = UsageListSlice(Array(1...10), expanded: true)
+        #expect(expanded.visible == Array(1...10) && expanded.totalCount == 10 && expanded.canExpand)
+
+        let clampedLimit = UsageListSlice(Array(1...3), limit: -2, expanded: false)
+        #expect(clampedLimit.visible.isEmpty && clampedLimit.canExpand && clampedLimit.totalCount == 3)
+
+        #expect(!UsageBreakdownLayout.usesLazyList(count: 0))
+        #expect(!UsageBreakdownLayout.usesLazyList(count: 6))
+        #expect(UsageBreakdownLayout.usesLazyList(count: 7))
+        #expect(UsageBreakdownLayout.usesLazyList(count: 50))
+    }
+
+    /// Usage endpoints decode off the main actor through `getDecodedOffMain` and still populate `TokenUsageModel`.
+    @Test func decodesUsageEndpointsOffMainActor() async throws {
+        nonisolated struct ThreadProbe: Decodable, Sendable {
+            let decodedOnMainThread: Bool
+            init(from decoder: Decoder) throws {
+                _ = try decoder.singleValueContainer().decode([String: Bool].self)
+                decodedOnMainThread = Thread.isMainThread
+            }
+        }
+
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/test/probe", json: #"{"ok":true}"#)
+        hub.on("GET", "/api/v1/usage/days", json: #"{"usage":{"zone":"UTC","stored":true,"days":[{"date":"2026-11-17","out":12}]}}"#)
+        hub.on("GET", "/api/v1/usage/hours", json: #"{"usage":{"zone":"UTC","stored":true,"hours":[{"t":0,"date":"2026-11-17","hour":0,"out":12}],"machines":[{"id":"m1","name":"Studio","out":12}],"agents":[{"agent":"claude","out":12}],"total":{"out":12}}}"#)
+        hub.on("GET", "/api/v1/usage/projects", json: #"{"usage":{"zone":"UTC","stored":true,"ranges":[{"days":7,"total":{"out":12},"not_split":{},"projects":[{"key":"git:github.com/acme/app","kind":"repo","group":"development","name":"acme/app","machines":1,"share":1,"tokens":{"out":12}}]}]}}"#)
+        hub.on("GET", "/api/v1/usage/projects/detail", json: #"{"usage":{"zone":"UTC","stored":true,"project":{"key":"git:github.com/acme/app","kind":"repo","group":"development","name":"acme/app","machines":1,"share":1,"tokens":{"out":12}},"ranges":[{"days":7,"total":{"out":12},"share":1,"cache_hit":0,"machines":[],"agents":[],"models":[],"launchers":[],"places":[]}],"days":[],"hours":[]}}"#)
+
+        let api = hub.client
+        let probe = try await api.getDecodedOffMain("/api/v1/test/probe", as: ThreadProbe.self)
+        #expect(!probe.decodedOnMainThread)
+
+        let usage = TokenUsageModel(api: { api })
+        await usage.loadAll(daysCount: 7)
+        #expect(usage.days?.days.count == 1)
+        #expect(usage.hours?.total.output == 12)
+        #expect(usage.projects?.ranges.first?.projects.first?.key == "git:github.com/acme/app")
+
+        let detail = try await api.usageProjectDetail("git:github.com/acme/app")
+        #expect(detail.project.name == "acme/app")
+    }
+
+    /// `UsageCalendar` and `TokenCalendarCard` must never lock wide after measuring a full-year container (e.g.
+    /// unfolded Duo landscape without sidebar) and then shrinking into a narrower split detail column or folded screen.
+    @Test func usageCalendarAndCardShrinkCleanlyFromWideToNarrowContainers() async throws {
+        #expect(TokenCalendarLayout.gridWidth(weeks: 0) == 0)
+        #expect(TokenCalendarLayout.gridWidth(weeks: -4) == 0)
+        #expect(TokenCalendarLayout.gridWidth(weeks: Theme.Heat.maxWeeks) > 700)
+
+        let cal = TokenCalendarLayout.calendar(locale: Locale(identifier: "en_US"))
+        let end = try #require(TokenCalendarLayout.date("2026-12-31", cal))
+        let yearDays: [UsageDay] = (0..<365).compactMap { offset in
+            guard let date = cal.date(byAdding: .day, value: -364 + offset, to: end) else { return nil }
+            return UsageDay(date: TokenCalendarLayout.key(date, cal), tokens: UsageTokens(output: Int64(offset + 1) * 1000))
+        }
+        let usageDays = UsageDays(zone: "UTC", days: yearDays)
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 920, height: 400)
+        let container = UIViewController()
+        let host = UIHostingController(rootView: TokenCalendarCard(days: usageDays, open: {}))
+        container.addChild(host)
+        container.view.addSubview(host.view)
+        host.didMove(toParent: container)
+        window.rootViewController = container
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        // Phase 1: lay out at full unfolded Duo landscape width (~900 pt) so `UsageCalendar` expands to maxWeeks (53).
+        host.view.frame = CGRect(x: 0, y: 0, width: 900, height: 220)
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        window.layoutIfNeeded()
+
+        // Phase 2: shrink to split detail column width (sidebar open, ~520 pt) — must fit without horizontal blowout.
+        let splitFit = host.sizeThatFits(in: CGSize(width: 520, height: 300))
+        #expect(splitFit.width <= 520.5, Comment(rawValue: "TokenCalendarCard blew out split width: \(Double(splitFit.width))"))
+        host.view.frame = CGRect(x: 0, y: 0, width: 520, height: 220)
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        window.layoutIfNeeded()
+        let splitSettled = host.sizeThatFits(in: CGSize(width: 520, height: 300))
+        #expect(splitSettled.width <= 520.5, Comment(rawValue: "TokenCalendarCard remained oversized after split settle: \(Double(splitSettled.width))"))
+
+        // Phase 3: shrink further to folded Duo cover width (~340 pt) — must continue shrinking cleanly.
+        let foldedFit = host.sizeThatFits(in: CGSize(width: 340, height: 300))
+        #expect(foldedFit.width <= 340.5, Comment(rawValue: "TokenCalendarCard blew out folded width: \(Double(foldedFit.width))"))
+        host.view.frame = CGRect(x: 0, y: 0, width: 340, height: 220)
+        window.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        window.layoutIfNeeded()
+        let foldedSettled = host.sizeThatFits(in: CGSize(width: 340, height: 300))
+        #expect(foldedSettled.width <= 340.5, Comment(rawValue: "TokenCalendarCard remained oversized after folded settle: \(Double(foldedSettled.width))"))
     }
 }

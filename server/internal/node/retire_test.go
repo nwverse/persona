@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +12,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -39,7 +41,7 @@ func TestHerdrRetire(t *testing.T) {
 			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]},"uuid":"a1","parentUuid":"u1"}`,
 			`{"type":"system","subtype":"turn_duration","uuid":"d1","parentUuid":"a1","durationMs":1000}`)
 	}
-	n.state.put(sidA, sessionState{Launcher: "cc", Cwd: cwd, Model: "opus"})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "cc", Cwd: cwd, Model: "opus"})
 	f.reply("session.snapshot", snapshot(nil, nil, []any{
 		claudeAgent(sidA, proto.StatusDone, "w1:p1", "w1:t1", "w1", cwd, ""),
 		claudeAgent(sidB, proto.StatusWorking, "w1:p2", "w1:t2", "w1", cwd, ""),
@@ -54,7 +56,7 @@ func TestHerdrRetire(t *testing.T) {
 
 	for _, id := range []string{sidB, sidC} {
 		_, err := request(t, n, "session.retire", map[string]any{"session_id": id})
-		if code, _ := refusalOf(t, err); code != notRetirable {
+		if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
 			t.Errorf("%s: code %q", id, code)
 		}
 	}
@@ -67,7 +69,7 @@ func TestHerdrRetire(t *testing.T) {
 	if err != nil || res["closed"] != true {
 		t.Fatalf("retire = %v, %v", res, err)
 	}
-	if st, _ := n.state.get(sidA); st.Launcher != "cc" || st.Cwd != cwd || st.Model != "opus" {
+	if st, _ := recordtest.Get(n.state, sidA); st.Launcher != "cc" || st.Cwd != cwd || st.Model != "opus" {
 		t.Errorf("state after retire = %+v", st)
 	}
 	assertTrace(t, withoutAgentReports(f.trace("pane.send_keys", "tab.close", "pane.close")), []string{
@@ -97,7 +99,7 @@ func TestHerdrRetireAgy(t *testing.T) {
 	idOf := func(pane string) string {
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		for id, a := range n.agents {
+		for id, a := range n.panes.View().Agents() {
 			if a.PaneID == pane {
 				return id
 			}
@@ -112,7 +114,7 @@ func TestHerdrRetireAgy(t *testing.T) {
 		t.Fatalf("agy row id = %q", idle)
 	}
 	_, err := request(t, n, "session.retire", map[string]any{"session_id": busy})
-	if code, _ := refusalOf(t, err); code != notRetirable {
+	if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
 		t.Errorf("working agy: code %q", code)
 	}
 	if _, err := request(t, n, "session.retire", map[string]any{"session_id": other}); err == nil {
@@ -147,11 +149,11 @@ func TestHerdrResumeBringsBackAStoppedCodex(t *testing.T) {
 	}
 
 	_, err := request(t, n, "session.send", map[string]any{"session_id": startThread, "text": "go on"})
-	if code, _ := refusalOf(t, err); code != agentStopped {
+	if code, _ := refusalOf(t, err); code != proto.CodeAgentStopped {
 		t.Fatalf("a message to a stopped Codex: %v", err)
 	}
 
-	n.state.put(startThread, sessionState{Launcher: "cx", Cwd: cwd, Model: "gpt-7"})
+	recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd, Model: "gpt-7"})
 	f.reset()
 	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
@@ -179,7 +181,7 @@ func TestHerdrResumeBringsBackAStoppedCodex(t *testing.T) {
 		file.Prompt != "go on" || file.Agent != "codex" {
 		t.Errorf("ran %q with %q (HERDR_AGENT %q)", file.Argv, file.Prompt, file.Agent)
 	}
-	if st, _ := n.state.get(startThread); st.Pane != "w1:p2" || st.Launcher != "cx" || st.Model != "gpt-7" {
+	if st, _ := recordtest.Get(n.state, startThread); st.Pane != "w1:p2" || st.Launcher != "cx" || st.Model != "gpt-7" {
 		t.Errorf("state = %+v", st)
 	}
 	if a, ok := n.agent(startThread); !ok || a.PaneID != "w1:p2" {
@@ -233,12 +235,12 @@ func TestRetireUsesSessionHostWithRuntimeDefault(t *testing.T) {
 					n.eng.name, n.eng.set = proto.LegacyEngine(choice), &choice
 					cwd := mkdir(t, filepath.Join(home, "proj"))
 					writeTranscript(t, home, cwd, sidA, time.Now(), `{"type":"assistant","message":{"role":"assistant","content":"done"},"uuid":"a1"}`)
-					n.agents[sidA] = host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1", AgentStatus: proto.StatusDone}
-					n.state.put(sidA, sessionState{Pane: "w1:p1", Launcher: "cc", Cwd: cwd})
-					n.runtimes = newRuntimeRegistry()
-					n.runtimes.known[sidB] = knownSession{runtime: proto.EnginePaseo, label: "Paseo", at: time.Now()}
-					n.agents[sidB] = host.Agent{Agent: "claude", PaneID: "w1:p9", AgentStatus: proto.StatusDone}
-					n.state.put(sidB, sessionState{Pane: "w1:p9"}) // stale terminal state cannot override runtime ownership
+					seedLiveAgent(n, sidA, host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1", AgentStatus: proto.StatusDone})
+					recordtest.Put(n.state, sidA, recordtest.Row{Pane: "w1:p1", Launcher: "cc", Cwd: cwd})
+					n.runtimes = newRuntimeDir()
+					rememberRuntimeSession(t, n.runtimes, proto.EnginePaseo, "Paseo", sidB)
+					seedLiveAgent(n, sidB, host.Agent{Agent: "claude", PaneID: "w1:p9", AgentStatus: proto.StatusDone})
+					recordtest.Put(n.state, sidB, recordtest.Row{Pane: "w1:p9"}) // stale terminal state cannot override runtime ownership
 					if !closeTerminal {
 						quitsOn(f, "w1:p1", sidA, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidA))
 					}
@@ -255,7 +257,7 @@ func TestRetireUsesSessionHostWithRuntimeDefault(t *testing.T) {
 					}
 					f.reset()
 					_, err = request(t, n, "session.retire", map[string]any{"session_id": sidB, "close_terminal": closeTerminal})
-					if code, _ := refusalOf(t, err); code != notRetirable {
+					if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
 						t.Fatalf("Paseo session: %v", err)
 					}
 					if got := f.trace("pane.send_keys", "tab.close"); len(got) != 0 {
@@ -313,130 +315,6 @@ func TestRetireHerdrCoreWithRuntimeDefault(t *testing.T) {
 	}
 }
 
-func TestHerdrRetireGuardedActivityVersion(t *testing.T) {
-	n, f, home := herdrNode(t)
-	cwd := mkdir(t, filepath.Join(home, "proj"))
-	updatedAt := time.Date(2026, 11, 26, 0, 10, 0, 0, time.UTC)
-	transcriptPath := writeTranscript(t, home, cwd, sidA, updatedAt,
-		`{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`,
-		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]},"uuid":"a1","parentUuid":"u1"}`,
-		`{"type":"system","subtype":"turn_duration","uuid":"d1","parentUuid":"a1","durationMs":1000}`)
-	n.state.put(sidA, sessionState{Launcher: "cc", Cwd: cwd, Model: "opus"})
-	f.reply("session.snapshot", snapshot(nil, nil, []any{
-		claudeAgent(sidA, proto.StatusDone, "w1:p1", "w1:t1", "w1", cwd, ""),
-	}, nil))
-	list := listSessions(t, n)
-	var row proto.Session
-	for _, s := range list {
-		if s.SessionID == sidA {
-			row = s
-			break
-		}
-	}
-	if row.Rev == 0 || row.UpdatedAt.IsZero() {
-		t.Fatalf("expected populated rev and updated_at, got %+v", row)
-	}
-	waitCalls(t, f, "pane.report_agent_session", 1)
-	f.reset()
-
-	// 0. Guarded retire requires close_terminal=true.
-	_, err := request(t, n, "session.retire_guarded", map[string]any{
-		"session_id":          sidA,
-		"close_terminal":      false,
-		"expected_rev":        row.Rev,
-		"has_expected_rev":    true,
-		"expected_updated_at": row.UpdatedAt,
-		"expected_pane_id":    "w1:p1",
-	})
-	if code, _ := refusalOf(t, err); code != notRetirable {
-		t.Fatalf("close_terminal=false: got %v, want not_retirable", err)
-	}
-
-	// 1. Mismatched expected pane refuses without touching terminal.
-	_, err = request(t, n, "session.retire_guarded", map[string]any{
-		"session_id":          sidA,
-		"close_terminal":      true,
-		"expected_rev":        row.Rev,
-		"has_expected_rev":    true,
-		"expected_updated_at": row.UpdatedAt,
-		"expected_pane_id":    "w1:p99",
-	})
-	if code, _ := refusalOf(t, err); code != notRetirable {
-		t.Fatalf("pane mismatch: got %v, want not_retirable", err)
-	}
-	if got := withoutAgentReports(f.trace("pane.send_keys", "tab.close", "pane.close")); len(got) != 0 {
-		t.Fatalf("pane mismatch touched terminal: %v", got)
-	}
-
-	// 2. Concurrent status change to working (observed via strict host refresh) refuses without touching terminal.
-	f.reply("session.snapshot", snapshot(nil, nil, []any{
-		claudeAgent(sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", cwd, ""),
-	}, nil))
-	_, err = request(t, n, "session.retire_guarded", map[string]any{
-		"session_id":          sidA,
-		"close_terminal":      true,
-		"expected_rev":        row.Rev,
-		"has_expected_rev":    true,
-		"expected_updated_at": row.UpdatedAt,
-		"expected_pane_id":    "w1:p1",
-	})
-	if code, _ := refusalOf(t, err); code != notRetirable {
-		t.Fatalf("working transition: got %v, want not_retirable", err)
-	}
-	if got := withoutAgentReports(f.trace("pane.send_keys", "tab.close", "pane.close")); len(got) != 0 {
-		t.Fatalf("working transition touched terminal: %v", got)
-	}
-
-	// Restore idle status in host snapshot, then simulate concurrent transcript write (activity version change).
-	f.reply("session.snapshot", snapshot(nil, nil, []any{
-		claudeAgent(sidA, proto.StatusDone, "w1:p1", "w1:t1", "w1", cwd, ""),
-	}, nil))
-	listSessions(t, n)
-	f.reset()
-
-	newerAt := updatedAt.Add(time.Minute)
-	writeTranscript(t, home, cwd, sidA, newerAt,
-		`{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`,
-		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]},"uuid":"a1","parentUuid":"u1"}`,
-		`{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"new work"},"uuid":"u2"}`,
-		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]},"uuid":"a2","parentUuid":"u2"}`,
-		`{"type":"system","subtype":"turn_duration","uuid":"d2","parentUuid":"a2","durationMs":1000}`)
-	_, err = request(t, n, "session.retire_guarded", map[string]any{
-		"session_id":          sidA,
-		"close_terminal":      true,
-		"expected_rev":        row.Rev,
-		"has_expected_rev":    true,
-		"expected_updated_at": row.UpdatedAt,
-		"expected_pane_id":    "w1:p1",
-	})
-	if code, _ := refusalOf(t, err); code != notRetirable {
-		t.Fatalf("concurrent transcript rev change: got %v, want not_retirable", err)
-	}
-	if got := withoutAgentReports(f.trace("pane.send_keys", "tab.close", "pane.close")); len(got) != 0 {
-		t.Fatalf("rev change touched terminal: %v", got)
-	}
-
-	// 3. Matching fresh rev, updated_at, and pane closes cleanly and confirms guard_verified.
-	st, statErr := os.Stat(transcriptPath)
-	if statErr != nil {
-		t.Fatal(statErr)
-	}
-	res, err := request(t, n, "session.retire_guarded", map[string]any{
-		"session_id":          sidA,
-		"close_terminal":      true,
-		"expected_rev":        st.Size(),
-		"has_expected_rev":    true,
-		"expected_updated_at": newerAt,
-		"expected_pane_id":    "w1:p1",
-	})
-	if err != nil || res["closed"] != true || res["guard_verified"] != true {
-		t.Fatalf("matching guarded retire: %v, %v", res, err)
-	}
-	if got := f.trace("tab.close"); len(got) != 1 || !strings.Contains(got[0], `"tab_id":"w1:t1"`) {
-		t.Fatalf("expected tab.close after matching guard, got %v", got)
-	}
-}
-
 func TestHerdrRetireGuardedNamedSessionRefusesCachedFallback(t *testing.T) {
 	oldWait := classic.NamedWait
 	classic.NamedWait = 80 * time.Millisecond
@@ -451,7 +329,7 @@ func TestHerdrRetireGuardedNamedSessionRefusesCachedFallback(t *testing.T) {
 		`{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`,
 		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]},"uuid":"a1","parentUuid":"u1"}`,
 		`{"type":"system","subtype":"turn_duration","uuid":"d1","parentUuid":"a1","durationMs":1000}`)
-	n.state.put(sidB, sessionState{Launcher: "cc", Cwd: cwd, Model: "opus"})
+	recordtest.Put(n.state, sidB, recordtest.Row{Launcher: "cc", Cwd: cwd, Model: "opus"})
 
 	namedSnap := func(status string) map[string]any {
 		return snapshot(
@@ -488,7 +366,7 @@ func TestHerdrRetireGuardedNamedSessionRefusesCachedFallback(t *testing.T) {
 	fs.build.reply("session.snapshot", herdrFail{Code: "unavailable", Message: "named snapshot failed"})
 	if _, err := request(t, n, "session.retire_guarded", guardReq); err == nil {
 		t.Fatal("named session snapshot error unexpectedly allowed guarded retire via lastLayout")
-	} else if code, _ := refusalOf(t, err); code != notRetirable {
+	} else if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
 		t.Fatalf("named session snapshot error: got %v, want not_retirable", err)
 	}
 	if got := withoutAgentReports(fs.build.trace("pane.send_keys", "tab.close", "pane.close")); len(got) != 0 {
@@ -508,7 +386,7 @@ func TestHerdrRetireGuardedNamedSessionRefusesCachedFallback(t *testing.T) {
 		release()
 		hungWG.Wait()
 		t.Fatal("named session timeout unexpectedly allowed guarded retire via lastLayout")
-	} else if code, _ := refusalOf(t, err); code != notRetirable {
+	} else if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
 		release()
 		hungWG.Wait()
 		t.Fatalf("named session timeout: got %v, want not_retirable", err)
@@ -528,7 +406,7 @@ func TestHerdrRetireGuardedNamedSessionRefusesCachedFallback(t *testing.T) {
 	ns.Busy.Store(true)
 	_, err := request(t, n, "session.retire_guarded", guardReq)
 	ns.Busy.Store(false)
-	if code, _ := refusalOf(t, err); code != notRetirable {
+	if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
 		t.Fatalf("named session busy: got %v, want not_retirable", err)
 	}
 	if got := withoutAgentReports(fs.build.trace("pane.send_keys", "tab.close", "pane.close")); len(got) != 0 {
@@ -539,7 +417,7 @@ func TestHerdrRetireGuardedNamedSessionRefusesCachedFallback(t *testing.T) {
 	fs.build.reply("session.snapshot", namedSnap(proto.StatusWorking))
 	if _, err := request(t, n, "session.retire_guarded", guardReq); err == nil {
 		t.Fatal("named session resumed working unexpectedly allowed guarded retire")
-	} else if code, _ := refusalOf(t, err); code != notRetirable {
+	} else if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
 		t.Fatalf("named session working: got %v, want not_retirable", err)
 	}
 	if got := withoutAgentReports(fs.build.trace("pane.send_keys", "tab.close", "pane.close")); len(got) != 0 {
@@ -560,28 +438,5 @@ func TestHerdrRetireGuardedNamedSessionRefusesCachedFallback(t *testing.T) {
 	}
 	if got := f.trace("tab.close", "pane.close"); len(got) != 0 {
 		t.Fatalf("default server terminal unexpectedly touched: %v", got)
-	}
-}
-
-// A runtime's session that no runtime lists any more (its companion restarted, the conversation still on disk) is not
-// running here: session.stop and session.retire answer so, instead of refusing its id for not being a hex one, so a
-// continuation that stops its to-do's old Agent first can go on (#16376). An id of another shape is still refused.
-func TestStopOfAnUnlistedRuntimeSessionIsNotRunning(t *testing.T) {
-	n, f, _ := herdrNode(t)
-	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-	const unlisted = "agy-b-a489e5d4-d97e-4a1e-a56b-7e2262c8ddea"
-	res, err := request(t, n, "session.stop", map[string]any{"session_id": unlisted})
-	if err != nil || res["stopped"] != false {
-		t.Fatalf("stop = %v, %v; want not running", res, err)
-	}
-	res, err = request(t, n, "session.retire", map[string]any{"session_id": unlisted})
-	if err != nil || res["closed"] != false {
-		t.Fatalf("retire = %v, %v; want not running", res, err)
-	}
-	if got := withoutAgentReports(f.trace("pane.send_keys", "tab.close", "pane.close")); len(got) != 0 {
-		t.Fatalf("keys or closes sent for a session nothing runs: %v", got)
-	}
-	if _, err := request(t, n, "session.stop", map[string]any{"session_id": "../etc/passwd"}); err == nil || !strings.Contains(err.Error(), "invalid session id") {
-		t.Fatalf("stop of a path-shaped id = %v; want refused", err)
 	}
 }

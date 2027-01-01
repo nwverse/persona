@@ -64,7 +64,7 @@ This was checked against `main` at `e2d04c1791`.
   only by the hub's own update wait.
 - **The incident that started this work was the hub's wait, not the manager's.** `GET /api/v1/hub/update` returned
   `state: "waiting_idle"` with a `busy[]` list. Both come from the hub's `updateBusy()`
-  (`server/internal/hub/selfupdate_install.go`).
+  (`server/internal/hub/selfupdate_check.go`, delegating to `server/internal/hub/updateprogram/activity.go`).
   - `updateBusy()` skips runner-hosted sessions only when all four of these hold: the hub runs under an edge slot, the
     node advertises `node_update`, it advertises `node_runner_v1` or `session_host_v1`, and the machine is not `local`.
   - An automatic update waits with no limit. A manual one gives up after `updateManualIdle` (2 h).
@@ -487,7 +487,7 @@ until then it counts as unregistered.
 | `BusHub.DeviceCall`, `AppCall`, `NotifyRequest`, `Tell`, `Broadcast`, `Snapshot`, and the outbox's `sendPush`, `sendBroadcast` and `handOver` (`server/internal/assistant/bus.go`, `server/internal/assistant/outbox.go`) | everything to the hub, including the in-process `localDeviceCall` and `localAppCall` |
 | `devices.Devices.CallNode` and the devices' send paths (`server/internal/devices/devices.go`) | session start and send, `node.configure`, the resource queue, idle-compact settings, codexq, bundle review, model runs through a node |
 | The `ai` client (`server/internal/ai/ai.go`) | paid model calls made over HTTP |
-| Mail sending (`server/extensions/mail/program/send.go`) | SMTP |
+| Mail sending (`extensions/mail/internal/program/send.go`) | SMTP |
 | extmgr's outbound calls and the extension host's RPC write (`server/internal/extension/host/host.go`) | connectors, bots, Feishu/Lark transport, transcription, extension RPC |
 | Background leases (`ManagerBackgroundLease`) | inbox routing, triage and progress jobs, which stop renewing while frozen |
 
@@ -554,11 +554,11 @@ Freeze. **Snapshot** means the in-memory part goes into the record.
 | Subsystem | Producer | Side effect | Dedup today | Rebuilt from DB? | Handover |
 |---|---|---|---|---|---|
 | schedule | scheduled run dispatch (`ClaimDelayedWait`, `server/internal/assistant/schedule/delayed_waits.go`) | message to a session | `assistant.delayed_waits` claimed before dispatch (fenced); a claim without a run id recovers as `delivery_unknown`, never resent | **Yes** | Drain `Sending`/`Inflight`. Snapshot `held`, `deletedBy`, `Clean`, `rounds`, `WaitTold`, `EndedRounds`. |
-| relays | queued relay (`server/internal/db/assistant_relay_later.go`) | message to a session | fenced; deterministic `once_id` (`server/internal/assistant/relay_once.go`) kept by the node for 10 min | **Yes** (`assistant.relay`) | Drain `relays.inflight`. Snapshot the backoff maps and `ownerTurns` (`server/internal/assistant/conversations.go`). |
+| relays | queued relay (`server/internal/db/assistant_relay_later.go`) | message to a session | fenced; deterministic `once_id` (`server/internal/assistant/relay_once.go`) kept by the node for 10 min | **Yes** (`assistant.relay`) | Drain what is under way (`relay.Ledger.AwaitDelivery`). Snapshot the backoff maps and `ownerTurns` (`ExportMemory`, `server/internal/assistant/conversation/relay/memory.go`). |
 | supervise | digests and signals | message to a session | `assistant.supervision_dedup` reserved before dispatch (fenced); `SupervisePending` in `assistant.relay` | **Yes**, pending signals | Drain `sentinelWg`. Snapshot batch deadlines, `digestUrgency`, `taken`, `endedUncertainHolds` (`server/internal/assistant/supervise_signals.go`). |
 | supervise | Agent-send reply waits (`tasks.agentSendWaits`, `server/internal/assistant/tasks.go`) | supervisor wake | none | **No** | **Snapshot.** |
 | notifications | `notify.request` pushes | push | the hub's `handed_over` per (manager, id); ids are random | Partly (the outbox is durable) | Gate. Drain `notifs.deliveryWG`. Snapshot pending follow-ups. |
-| notifications | owner card reminders (`remindTimer`, `reminded`, `server/internal/assistant/fleet_ix.go`) | reminder push | none | **No** | **Snapshot.** |
+| notifications | owner card reminders (`remindTimer`, `reminded`, `server/internal/assistant/conversation/cardbook`) | reminder push | none | **No** | **Snapshot.** |
 | notifications | finished-turn pushes (`turns`, `stopSig`, `pushedSig`) | push | none | **No** | **Snapshot.** |
 | outbox | replay of queued pushes and `ws.broadcast` | push, app update | `manager_outbox` plus the hub's `handed_over` | **Yes** | Gate. |
 | inbox | external routing, triage, progress jobs | model calls, item writes | one `ManagerBackgroundLease` per job | **Yes** | Leases stop renewing while frozen. |

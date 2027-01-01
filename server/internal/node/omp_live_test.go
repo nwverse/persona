@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"context"
 	"io"
 	"log"
@@ -29,10 +31,13 @@ func TestOmpLiveAttachesToHerdrAndRuntime(t *testing.T) {
 	t.Setenv("PI_CODING_AGENT_DIR", "")
 	n.hosts = herdrHosts(herdr.New()) // HERDR_SOCKET_PATH selects the explicitly isolated real server.
 	n.dir = filepath.Join(home, ".persona")
-	n.panePIDs, n.modes, n.driving = map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
-	n.files, n.metas, n.bgScans = map[string]*transcript.File{}, map[string]quickMeta{}, map[string]*bgScan{}
-	n.cdirs, n.codices = newClaudeDirs(), newCodexRegistry()
-	n.cdirs.scan = func() map[int]procEnv { return nil } // only the explicitly attached herdr, not unrelated processes
+	n.panePIDs = map[string]panePID{}
+	resetSettingsBook(n)
+	n.localTranscripts.Files().Replace(map[string]*transcript.File{})
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.claudeDirs = newTestClaudeDirs(n)
+	resetCodexPool(n)
+	testSetScan(n, func() map[int]claude.ProcEnv { return nil }) // only the explicitly attached herdr, not unrelated processes
 	n.logger = log.New(io.Discard, "", 0)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -58,7 +63,7 @@ func TestOmpLiveAttachesToHerdrAndRuntime(t *testing.T) {
 	}
 	for {
 		if s, ok := findJoinedRow(); ok {
-			if owner, _, known := n.runtimes.belongs(s.SessionID); !known || owner == nil {
+			if owner, _, known := n.runtimes.Belongs(s.SessionID); !known || owner == nil {
 				t.Fatalf("the omp row has a pane but no connected extension: %+v", s)
 			}
 			t.Logf("LIVE omp %s joined herdr pane %s without sending", s.SessionID, s.PaneID)

@@ -11,6 +11,9 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -57,7 +60,7 @@ func TestApprovalMirrorDisplayKeepsOneAuthoritativeRequest(t *testing.T) {
 	if got := ft.s.pendingInteractions(); len(got) != 1 || got[0].ID != ix.ID {
 		t.Fatalf("aggregate pending operations = %+v, want only %s", got, ix.ID)
 	}
-	if got := ft.s.pendingDisplayInteractions(ctx); len(got) != 2 {
+	if got := mirrorsFor(ft.s).Pending(ctx, ft.s.pendingInteractions()); len(got) != 2 {
 		t.Fatalf("display snapshot = %+v, want original and copy", got)
 	}
 	ft.s.FleetUp(ctx)
@@ -92,6 +95,7 @@ func TestDetachableWriteApprovalKeepsMainMirrorAndDirectButtons(t *testing.T) {
 	ix := detachedTestCard("ix_detached_direct")
 	ix.SessionID = "side"
 	ix.WriteOperation = true
+	ix.MessagePreview = &proto.ApprovalMessagePreview{Channel: "larkcli", Operation: "send", Body: "printf approved"}
 	ft.f.answerApp(AppInteractions, assistantwire.InteractionsOwnerAction, func(raw json.RawMessage) (any, error) {
 		var p map[string]any
 		if err := json.Unmarshal(raw, &p); err != nil {
@@ -104,7 +108,7 @@ func TestDetachableWriteApprovalKeepsMainMirrorAndDirectButtons(t *testing.T) {
 	})
 	done := startDetachedTest(t, ft, ix)
 
-	display := ft.s.pendingDisplayInteractions(ctx)
+	display := mirrorsFor(ft.s).Pending(ctx, ft.s.pendingInteractions())
 	if len(display) != 2 || display[0].ID != ix.ID || !display[0].MirrorMain || !display[0].Detachable ||
 		display[1].ID != proto.ApprovalMirrorID(display[0].ID, display[0].CreatedAt) || display[1].MirrorOf != ix.ID || display[1].SessionID != "main" {
 		t.Fatalf("detachable display cards = %+v, want the authoritative original and its main copy", display)
@@ -161,7 +165,7 @@ func TestDetachableWriteApprovalKeepsMainMirrorAndDirectButtons(t *testing.T) {
 		t.Fatalf("direct Allow left the detachable original waiting; response=%+v toast=%+v pending=%+v", response, response.Toast, ft.s.pendingInteractions())
 	}
 	ft.waitPending(0)
-	if display := ft.s.pendingDisplayInteractions(ctx); len(display) != 0 {
+	if display := mirrorsFor(ft.s).Pending(ctx, ft.s.pendingInteractions()); len(display) != 0 {
 		t.Fatalf("resolved direct approval left display copies: %+v", display)
 	}
 }
@@ -192,27 +196,27 @@ func TestApprovalMirrorEligibilityAndSettingOff(t *testing.T) {
 			if tc.edit != nil {
 				tc.edit(&ix)
 			}
-			_, got := ft.s.mainApprovalMirror(ctx, ix)
+			_, got := mirrorsFor(ft.s).Main(ctx, ix)
 			if got != tc.want {
 				t.Fatalf("mirror = %v, want %v", got, tc.want)
 			}
 		})
 	}
-	mirror, ok := ft.s.mainApprovalMirror(ctx, base)
+	mirror, ok := mirrorsFor(ft.s).Main(ctx, base)
 	if !ok {
 		t.Fatal("eligible card has no display copy")
 	}
-	if _, ok := ft.s.mainApprovalMirror(ctx, mirror); ok {
+	if _, ok := mirrorsFor(ft.s).Main(ctx, mirror); ok {
 		t.Fatal("a display copy must not recursively mirror itself")
 	}
 	setSettings(t, ft.s, func(v *Settings) { v.ApprovalMirrorMain = new(false) })
 	view := ft.s.view(ctx, false)
-	if _, ok := ft.s.mainApprovalMirror(ctx, base); ok {
+	if _, ok := mirrorsFor(ft.s).Main(ctx, base); ok {
 		t.Fatal("setting off created a copy for a new card")
 	}
 	existing := base
 	existing.MirrorMain = true
-	if _, ok := ft.s.mainApprovalMirror(ctx, existing); !ok {
+	if _, ok := mirrorsFor(ft.s).Main(ctx, existing); !ok {
 		t.Fatal("setting off withdrew an already-created copy")
 	}
 	if view.ApprovalMirrorMain {
@@ -225,7 +229,7 @@ func TestApprovalMirrorEligibilityAndSettingOff(t *testing.T) {
 	ft.f.mu.Lock()
 	ft.f.hello.ApprovalMirrors = false
 	ft.f.mu.Unlock()
-	if _, ok := ft.s.mainApprovalMirror(ctx, base); ok {
+	if _, ok := mirrorsFor(ft.s).Main(ctx, base); ok {
 		t.Fatal("an older hub without mirror support received a display copy")
 	}
 }
@@ -237,41 +241,36 @@ func TestResolveOccurrenceConstraintRejectsAReplacementAfterNormalization(t *tes
 			preparedTestConversation(ft)
 			current := detachedTestCard("ix_normalized_then_replaced")
 			current.CreatedAt = time.Unix(2000, 0).UTC()
-			p := &pending{ix: current, done: make(chan proto.Resolution, 1)}
+			card := cardbooktest.Card{Ix: current}
 			applies := 0
 			if prepared {
-				current.CanClarify = true
-				p.ix = current
-				p.prepared = &approvaldurable.Prepared{Caller: context.Background(), Deliveries: map[string]approvaldurable.ClarifyDelivery{}, Op: approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
+				card.Ix.CanClarify = true
+				card.Prepared = cardbook.NewPrepared(context.Background(), approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
 					applies++
 					return "must not run", nil
-				}}}
+				}}, false)
 			}
-			ft.s.fleet.mu.Lock()
-			ft.s.fleet.interactions = map[string]*pending{current.ID: p}
-			ft.s.fleet.mu.Unlock()
+			pendCard(ft.s, card)
 			normalizedAt := time.Unix(1000, 0).UTC()
 			allow := true
 			err := ft.s.resolveApprovedAt(context.Background(), current.ID, proto.Resolution{Allow: &allow}, nil, &normalizedAt)
 			if err == nil {
 				t.Fatal("the old normalized click claimed the replacement")
 			}
-			ft.s.fleet.mu.Lock()
-			claimed := p.claimed
-			ft.s.fleet.mu.Unlock()
+			claimed := cardbooktest.Claimed(&ft.s.fleet.cards, current.ID)
 			if claimed || applies != 0 || len(ft.s.pendingInteractions()) != 1 {
 				t.Fatalf("replacement changed after the stale click: claimed=%v applies=%d pending=%d", claimed, applies, len(ft.s.pendingInteractions()))
 			}
 			if prepared {
-				if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), current.ID, "stale question", "stale-question-1", nil, &normalizedAt); err == nil {
+				if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), current.ID, "stale question", "stale-question-1", nil, &normalizedAt); err == nil {
 					t.Fatal("the old normalized clarification reached the replacement")
 				}
-				ft.s.fleet.mu.Lock()
-				attempt := p.prepared.Attempt
-				ft.s.fleet.mu.Unlock()
-				if attempt != nil {
-					t.Fatal("the stale clarification claimed an attempt on the replacement")
+				// A question on its way, or one that was accepted, keeps the card from being withdrawn.
+				held := ft.s.fleet.cards.HoldToWithdraw(current.ID)
+				if held.Found() != cardbook.WithdrawHeld {
+					t.Fatalf("the stale clarification claimed an attempt on the replacement: %v", held.Found())
 				}
+				ft.s.fleet.cards.KeepAsked(held)
 			}
 		})
 	}
@@ -298,16 +297,16 @@ func TestApprovalMirrorRoutesOnlyWriteTools(t *testing.T) {
 			ix := mirrorTestCard("ix_read_" + name)
 			ix.ToolName = name
 			ix.WriteOperation = false
-			if ft.s.nonMainAssistantPermission(ctx, ix) {
+			if mirrorsFor(ft.s).NonMain(ctx, ix) {
 				t.Fatalf("read-only tool %q entered a new route", name)
 			}
 			direct(t, ix, false)
-			if _, ok := ft.s.mainApprovalMirror(ctx, ix); ok {
+			if _, ok := mirrorsFor(ft.s).Main(ctx, ix); ok {
 				t.Fatalf("read-only tool %q gained a main copy", name)
 			}
 			// Narrowing new routing does not strand a copy that already exists.
 			ix.MirrorMain = true
-			if _, ok := ft.s.mainApprovalMirror(ctx, ix); !ok {
+			if _, ok := mirrorsFor(ft.s).Main(ctx, ix); !ok {
 				t.Fatalf("existing copy for %q was withdrawn", name)
 			}
 		})
@@ -332,11 +331,11 @@ func TestApprovalMirrorRoutesOnlyWriteTools(t *testing.T) {
 		t.Run("write "+tc.name, func(t *testing.T) {
 			ix := mirrorTestCard("ix_write_" + tc.name)
 			ix.ToolName, ix.ToolInput = tc.name, json.RawMessage(tc.input)
-			if !ft.s.nonMainAssistantPermission(ctx, ix) {
+			if !mirrorsFor(ft.s).NonMain(ctx, ix) {
 				t.Fatalf("write tool %q missed a new route", tc.name)
 			}
 			direct(t, ix, true)
-			if _, ok := ft.s.mainApprovalMirror(ctx, ix); !ok {
+			if _, ok := mirrorsFor(ft.s).Main(ctx, ix); !ok {
 				t.Fatalf("write tool %q has no main copy", tc.name)
 			}
 		})
@@ -345,7 +344,7 @@ func TestApprovalMirrorRoutesOnlyWriteTools(t *testing.T) {
 	gated.ToolName = "Configured external action"
 	gated.WriteOperation = true
 	gated.AlwaysKeys = nil // bypass-mode writes have no remembered route keys
-	if !ft.s.nonMainAssistantPermission(ctx, gated) {
+	if !mirrorsFor(ft.s).NonMain(ctx, gated) {
 		t.Fatal("a classified command-gate external write was not admitted")
 	}
 	direct(t, gated, true)
@@ -353,19 +352,19 @@ func TestApprovalMirrorRoutesOnlyWriteTools(t *testing.T) {
 	gatedRead.ToolName = "Configured external action"
 	gatedRead.WriteOperation = false
 	gatedRead.AlwaysKeys = []string{"lark:GET /messages"}
-	if ft.s.nonMainAssistantPermission(ctx, gatedRead) {
+	if mirrorsFor(ft.s).NonMain(ctx, gatedRead) {
 		t.Fatal("a GET confirmation entered a write-only route through its Always key")
 	}
 	direct(t, gatedRead, false)
 	unknownBash := mirrorTestCard("ix_unknown_bash")
 	unknownBash.WriteOperation = false
-	if ft.s.nonMainAssistantPermission(ctx, unknownBash) {
+	if mirrorsFor(ft.s).NonMain(ctx, unknownBash) {
 		t.Fatal("an unclassified Bash confirmation entered a write-only route")
 	}
 	mislabelledRead := mirrorTestCard("ix_mislabelled_read")
 	mislabelledRead.ToolName = "Read"
 	mislabelledRead.WriteOperation = true
-	if ft.s.nonMainAssistantPermission(ctx, mislabelledRead) {
+	if mirrorsFor(ft.s).NonMain(ctx, mislabelledRead) {
 		t.Fatal("a known read tool bypassed the default exclusion through write metadata")
 	}
 }
@@ -404,8 +403,8 @@ func TestApprovalMirrorToolNamespacesNormalizeAndRoute(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := approvalMirrorToolName(tc.tool); got != tc.normalized {
-				t.Errorf("approvalMirrorToolName(%q) = %q, want %q", tc.tool, got, tc.normalized)
+			if got := settings.ApprovalMirrorToolName(tc.tool); got != tc.normalized {
+				t.Errorf("settings.ApprovalMirrorToolName(%q) = %q, want %q", tc.tool, got, tc.normalized)
 			}
 			ix := mirrorTestCard("ix_namespace")
 			ix.ToolName = tc.tool
@@ -413,7 +412,7 @@ func TestApprovalMirrorToolNamespacesNormalizeAndRoute(t *testing.T) {
 			// write list can admit them. Reads are deliberately mislabeled as writes.
 			ix.WriteOperation = tc.markedWrite
 			ix.AlwaysKeys = nil
-			if got := ft.s.nonMainAssistantPermission(ctx, ix); got != tc.allowed {
+			if got := mirrorsFor(ft.s).NonMain(ctx, ix); got != tc.allowed {
 				t.Errorf("default routing for %q = %v, want %v (normalized name %q)", tc.tool, got, tc.allowed, tc.normalized)
 			}
 		})
@@ -431,7 +430,7 @@ func TestApprovalMirrorToolAllowlistIsConfigurable(t *testing.T) {
 		ix := mirrorTestCard("ix_ext_" + tc.tool)
 		ix.ToolName = tc.tool
 		ix.WriteOperation = false
-		if got := ft.s.nonMainAssistantPermission(ctx, ix); got != tc.want {
+		if got := mirrorsFor(ft.s).NonMain(ctx, ix); got != tc.want {
 			t.Fatalf("extension tool %s routed=%v, want %v", tc.tool, got, tc.want)
 		}
 	}
@@ -445,22 +444,22 @@ func TestApprovalMirrorToolAllowlistIsConfigurable(t *testing.T) {
 	customWrite := mirrorTestCard("ix_custom_write")
 	customWrite.ToolName = "persona_settings"
 	otherWrite := mirrorTestCard("ix_custom_bash")
-	if ft.s.nonMainAssistantPermission(ctx, read) {
+	if mirrorsFor(ft.s).NonMain(ctx, read) {
 		t.Fatal("a custom allowlist routed a read-only tool")
 	}
-	if !ft.s.nonMainAssistantPermission(ctx, customWrite) || ft.s.nonMainAssistantPermission(ctx, otherWrite) {
+	if !mirrorsFor(ft.s).NonMain(ctx, customWrite) || mirrorsFor(ft.s).NonMain(ctx, otherWrite) {
 		t.Fatal("custom allowlist did not replace the default and extension fallback")
 	}
 	extensionRead := mirrorTestCard("ix_custom_extension_read")
 	extensionRead.ToolName = "lark_chats"
-	if ft.s.nonMainAssistantPermission(ctx, extensionRead) {
+	if mirrorsFor(ft.s).NonMain(ctx, extensionRead) {
 		t.Fatal("a custom allowlist bypassed an extension's read-only declaration")
 	}
 	configuredGET := mirrorTestCard("ix_custom_gate_get")
 	configuredGET.ToolName = "Configured external action"
 	configuredGET.WriteOperation = false
 	configuredGET.AlwaysKeys = []string{"lark:GET /messages"}
-	if ft.s.nonMainAssistantPermission(ctx, configuredGET) {
+	if mirrorsFor(ft.s).NonMain(ctx, configuredGET) {
 		t.Fatal("a custom gate title bypassed the GET classification")
 	}
 	configuredReads := []string{"todo_list", "conversation_read", "phone_notifications_list", "a2a_read"}
@@ -469,13 +468,13 @@ func TestApprovalMirrorToolAllowlistIsConfigurable(t *testing.T) {
 		ix := mirrorTestCard("ix_custom_builtin_read_" + name)
 		ix.ToolName = name
 		ix.WriteOperation = true // even forged write metadata cannot turn a known read into a write
-		if ft.s.nonMainAssistantPermission(ctx, ix) {
+		if mirrorsFor(ft.s).NonMain(ctx, ix) {
 			t.Errorf("custom allowlist routed built-in read-only tool %q", name)
 		}
 	}
 	empty := []string{}
 	setSettings(t, ft.s, func(v *Settings) { v.ApprovalMirrorTools = &empty })
-	if ft.s.nonMainAssistantPermission(ctx, read) || len(ft.s.view(ctx, false).ApprovalMirrorTools) != 0 {
+	if mirrorsFor(ft.s).NonMain(ctx, read) || len(ft.s.view(ctx, false).ApprovalMirrorTools) != 0 {
 		t.Fatal("an explicitly empty allowlist must disable new copies")
 	}
 }
@@ -560,7 +559,7 @@ func TestCodexApprovalMirrorRecordsAuthoritativeIntent(t *testing.T) {
 		t.Fatalf("Codex original/copy identity: original=%+v mirror=%+v", original, mirror)
 	}
 	setSettings(t, ft.s, func(v *Settings) { v.ApprovalMirrorMain = new(false) })
-	if got := ft.s.pendingDisplayInteractions(context.Background()); len(got) != 2 {
+	if got := mirrorsFor(ft.s).Pending(context.Background(), ft.s.pendingInteractions()); len(got) != 2 {
 		t.Fatalf("setting off withdrew an existing Codex copy from reconnects: %+v", got)
 	}
 }
@@ -585,7 +584,7 @@ func TestCodexApprovalMirrorRestoresOnlyTheSamePendingOccurrence(t *testing.T) {
 	same := restarted()
 	listCodex(same, ix)
 	pending := same.pendingInteractions()
-	if len(pending) != 1 || !pending[0].MirrorMain || len(same.pendingDisplayInteractions(context.Background())) != 2 {
+	if len(pending) != 1 || !pending[0].MirrorMain || len(mirrorsFor(same).Pending(context.Background(), same.pendingInteractions())) != 2 {
 		t.Fatalf("same pending occurrence lost its mirror after restart: %+v", pending)
 	}
 
@@ -596,7 +595,7 @@ func TestCodexApprovalMirrorRestoresOnlyTheSamePendingOccurrence(t *testing.T) {
 	}
 	afterCleanup := restarted()
 	listCodex(afterCleanup, ix)
-	if pending := afterCleanup.pendingInteractions(); len(pending) != 1 || !pending[0].MirrorMain || len(afterCleanup.pendingDisplayInteractions(context.Background())) != 2 {
+	if pending := afterCleanup.pendingInteractions(); len(pending) != 1 || !pending[0].MirrorMain || len(mirrorsFor(afterCleanup).Pending(context.Background(), afterCleanup.pendingInteractions())) != 2 {
 		t.Fatalf("the open dialog lost its mirror after startup cleanup: %+v", pending)
 	}
 	ft.st.fmu.Lock()
@@ -652,7 +651,7 @@ func TestCodexLaterOccurrenceIsDurableAcrossRestart(t *testing.T) {
 	same := restarted()
 	listCodex(same, later)
 	if pending := same.pendingInteractions(); len(pending) != 1 || !pending[0].MirrorMain ||
-		len(same.pendingDisplayInteractions(context.Background())) != 2 {
+		len(mirrorsFor(same).Pending(context.Background(), same.pendingInteractions())) != 2 {
 		t.Fatalf("later occurrence lost its own mirror intent after restart: %+v", pending)
 	}
 	// A delayed older scan cannot overwrite the newer durable occurrence.
@@ -704,7 +703,7 @@ func TestHookApprovalMirrorRestoresOnlyTheSamePendingOccurrence(t *testing.T) {
 			if tc.recorded {
 				wantCards = 2
 			}
-			if got := restarted.pendingDisplayInteractions(context.Background()); len(got) != wantCards {
+			if got := mirrorsFor(restarted).Pending(context.Background(), restarted.pendingInteractions()); len(got) != wantCards {
 				t.Fatalf("reclaimed display cards = %+v, want %d", got, wantCards)
 			}
 			yes := true
@@ -762,7 +761,7 @@ func TestDetachedReplayRestoresRecordedMirrorIntent(t *testing.T) {
 			if tc.recorded {
 				wantCards = 2
 			}
-			if got := restarted.pendingDisplayInteractions(context.Background()); len(got) != wantCards {
+			if got := mirrorsFor(restarted).Pending(context.Background(), restarted.pendingInteractions()); len(got) != wantCards {
 				t.Fatalf("replayed display cards = %+v, want %d", got, wantCards)
 			}
 			deny := false
@@ -795,7 +794,7 @@ func TestJustMeCodexApprovalHasNoMainOrDirectChatCopy(t *testing.T) {
 	if len(pending) != 1 || !pending[0].Private {
 		t.Fatalf("Just me Codex card = %+v, want one private original", pending)
 	}
-	if got := ft.s.pendingDisplayInteractions(context.Background()); len(got) != 1 {
+	if got := mirrorsFor(ft.s).Pending(context.Background(), ft.s.pendingInteractions()); len(got) != 1 {
 		t.Fatalf("Just me display cards = %+v, want no main copy", got)
 	}
 	if posts := ft.f.appParams(AppFeishu, FeishuPost); len(posts) != 0 {
@@ -817,12 +816,9 @@ func TestFeishuAssistantApprovalWithTopicRunUsesDirectChat(t *testing.T) {
 	ft.f.answerApp(AppFeishu, FeishuText, func(json.RawMessage) (any, error) {
 		return map[string]any{"message_id": "om_handoff"}, nil
 	})
-	c := &ft.s.chans
-	c.mu.Lock()
-	c.st.Runs = append(c.st.Runs, &channel.Run{ID: "run_topic", Channel: channel.Feishu,
+	keepRuns(ft.s, time.Now, &channel.Run{ID: "run_topic", Channel: channel.Feishu,
 		MachineID: "mac", SessionID: "side", Started: time.Now(), ReplyTo: "om_topic",
 		Ext: map[string]string{"chat": "oc_topic", "thread": "omt_topic"}})
-	c.mu.Unlock()
 	ft.s.feishuInteraction(mirrorTestCard("ix_direct_topic"))
 	posts := ft.f.appParams(AppFeishu, FeishuPost)
 	if len(posts) != 1 {
@@ -851,7 +847,7 @@ func TestFeishuSensitiveAssistantApprovalDoesNotUseDirectChat(t *testing.T) {
 	ctx := context.Background()
 	ix := mirrorTestCard("ix_sensitive_direct")
 	ix.Summary = "Send the quarterly invoice for 100"
-	if !ft.s.nonMainAssistantPermission(ctx, ix) {
+	if !mirrorsFor(ft.s).NonMain(ctx, ix) {
 		t.Fatal("the fixture is not an eligible direct write approval")
 	}
 	if !ft.s.infoTagConfigured(ctx) {
@@ -886,7 +882,7 @@ func TestFeishuDirectWriteApprovalPassesNonOwnerRouting(t *testing.T) {
 	if userApproval(ix) != "" {
 		t.Fatal("the fixture does not exercise the upstream non-owner interception")
 	}
-	if !ft.s.nonMainAssistantPermission(ctx, ix) || !ft.s.feishuCardWanted(ctx, ix) {
+	if !mirrorsFor(ft.s).NonMain(ctx, ix) || !ft.s.feishuCardWanted(ctx, ix) {
 		t.Fatal("the fixture is not an eligible direct write approval")
 	}
 	ready := make(chan error, 1)
@@ -922,7 +918,6 @@ func TestFeishuDirectWriteApprovalPassesNonOwnerRouting(t *testing.T) {
 		t.Fatalf("approval was redirected away from the owner's direct chat: %+v", posts[0])
 	}
 }
-
 func TestFeishuAssistantApprovalUsesDirectChatWithoutAllCards(t *testing.T) {
 	needsLarkLayer(t)
 	ft := newMirrorFleetTest(t)

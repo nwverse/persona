@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const reconcileClockSkew = 5 * time.Second
@@ -173,6 +174,39 @@ func AttemptUnconfirmed(err error, resultUnknown bool, delivered string) bool {
 	}
 }
 
+// BeforeDispatch preserves evidence that a failed status read prevented a node call.
+// Never use this after the operation has been submitted.
+func BeforeDispatch(err error) error {
+	if apierr.NodeCode(err) == "timeout" {
+		return rpc.NotSent(&rpc.Error{Code: devicewire.CodeDeadline, Message: context.DeadlineExceeded.Error(),
+			Data: json.RawMessage(`{"delivered":"none","retryable":true}`)})
+	}
+	return rpc.NotSent(err)
+}
+
+// Unavailable classifies an unreachable target before dispatch.
+func Unavailable(d assistantwire.Device, offline func(string) error) error {
+	if d.StatusTimedOut {
+		return BeforeDispatch(context.DeadlineExceeded)
+	}
+	if d.Online {
+		return apierr.ErrReconnecting
+	}
+	return offline(textfmt.FirstNonEmpty(d.Name, d.ID))
+}
+
+// PlacementTarget preserves inventory failures instead of reporting an unknown machine.
+func PlacementTarget(list []assistantwire.Device, query string, err error) (assistantwire.Device, error) {
+	if err != nil {
+		return assistantwire.Device{}, BeforeDispatch(err)
+	}
+	d, ok := assistantwire.FindMachine(list, query)
+	if !ok {
+		return assistantwire.Device{}, fmt.Errorf("unknown machine %q", query)
+	}
+	return d, nil
+}
+
 // ReconnectStartMatch classifies a start error for reconnect queueing without calling service dependencies.
 func ReconnectStartMatch(err error, hasAttempt, offline, startWaitEnded bool) (immediate, needQueueCap, needMachineDown bool) {
 	if offline || errors.Is(err, apierr.ErrOffline) || errors.Is(err, apierr.ErrReconnecting) {
@@ -192,6 +226,10 @@ func ReconnectStartMatch(err error, hasAttempt, offline, startWaitEnded bool) (i
 		case devicewire.CodeNodeClosed:
 			return hasAttempt, false, false
 		case devicewire.CodeDeadline, "":
+			if re.Code == devicewire.CodeDeadline && errors.Is(err, rpc.ErrNotSent) &&
+				!apierr.HasInDoubtEvidence(err) && apierr.ClassifyDeliveryError(re) == apierr.DeliveryNotReachedTransient {
+				return false, true, false
+			}
 			if re.Message == rpc.ErrClosed.Error() {
 				return hasAttempt, false, false
 			}
@@ -715,6 +753,22 @@ func NormalizeSupersededFailure(superseded bool, err, errSuperseded error) (bool
 		return true, nil
 	}
 	return superseded, err
+}
+
+// SessionReportsWritable reports whether a listed session row says it may write. The rule mirrors the node
+// task-workspace Executor.observedFor (node/taskworkspace/local/task_workspace_launch.go): a read-only start accepts
+// the empty, default, plan, readonly and read-only permission modes; acceptEdits, auto, bypassPermissions and an
+// unknown mode report a writable session. Empty and default are not writable: an enforced read-only start records
+// default on the node (runtimes_start.go) and a starting/unknown row reports an empty mode, so treating either as
+// writable would stop a read-only task reclaiming its own session. ReadOnlyReason is intentionally ignored: it is a
+// UI explanation of why the row cannot accept messages now (stopped, no plugin, ...), not write permission.
+func SessionReportsWritable(c proto.Session) bool {
+	switch c.PermissionMode {
+	case "", proto.ModeDefault, proto.ModePlan, "readonly", "read-only":
+		return false
+	default:
+		return true
+	}
 }
 
 // RetryCandidate prefers a confirmed creation ID in either kind of workspace.

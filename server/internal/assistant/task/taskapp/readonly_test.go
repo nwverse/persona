@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
 
@@ -34,9 +35,16 @@ func TestReadonlyReuseNeedsExplicitScopeChange(t *testing.T) {
 
 func TestOwnerReadonlyApproval(t *testing.T) {
 	at := time.Now().UTC()
-	scoped := db.TodoDecisionRow{Source: db.DecisionCard, CreatedAt: at.Add(time.Minute), ExecutionMode: "default"}
-	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{scoped}, at); ok {
-		t.Fatal("a scoped permission cannot authorize an unrelated writable assignment")
+	for _, scoped := range []db.TodoDecisionRow{
+		{Source: db.DecisionCard, CreatedAt: at.Add(time.Minute), ExecutionMode: "default"},
+		{Source: db.DecisionCard, Choice: "Repair", GrantsExecute: true, ExecutionMode: "bypassPermissions",
+			SourceMachine: "box", ExecutionWorkspace: "/code/app", ExecutionRole: "dev", CreatedAt: at.Add(time.Minute)},
+		{Source: db.DecisionCard, Choice: "Repair", GrantsExecute: true, ExecutionMode: "bypassPermissions",
+			SourceMachine: "mac", ExecutionWorkspace: "/code/other", ExecutionRole: "review", CreatedAt: at.Add(time.Minute)},
+	} {
+		if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{scoped}, at); ok {
+			t.Fatalf("a scoped permission grant cannot authorize an unrelated writable assignment: %+v", scoped)
+		}
 	}
 	for _, tc := range []struct {
 		name           string
@@ -72,6 +80,39 @@ func TestOwnerReadonlyApproval(t *testing.T) {
 	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionManual, Choice: "Approve writable Agent",
 		CreatedAt: at.Add(time.Minute)}}, time.Time{}); ok {
 		t.Fatal("legacy read-only start without a timestamp must fail closed")
+	}
+}
+
+func TestOwnerReadonlyApprovalRequiresOwnerSourceAndUnscopedExecution(t *testing.T) {
+	at := time.Now().UTC()
+	created := at.Add(time.Minute)
+	for _, row := range []db.TodoDecisionRow{
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, SourceMachine: "box", SourceSession: "s1", SourceMessage: "m1", CreatedAt: created},
+		{Source: db.DecisionCard, Choice: "Apply fix", GrantsExecute: true, SourceMachine: "box", SourceSession: "s2", SourceMessage: "m2", CreatedAt: created},
+		{Source: db.DecisionThread, Choice: "Apply fix", GrantsExecute: true, SourceMachine: "box", SourceSession: "s3", SourceMessage: "m3", CreatedAt: created},
+	} {
+		if got, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{row}, at); !ok || !got.Equal(created) {
+			t.Fatalf("owner unscoped grant with provenance rejected: %+v -> (%v, %v)", row, got, ok)
+		}
+	}
+	for _, row := range []db.TodoDecisionRow{
+		{Source: db.DecisionAgent, Choice: "Apply fix", GrantsExecute: true, CreatedAt: created},
+		{Source: db.DecisionOutcome, Choice: "Apply fix", GrantsExecute: true, CreatedAt: created},
+		{Source: "", Choice: "Apply fix", GrantsExecute: true, CreatedAt: created},
+		{Source: "unknown", Choice: "Apply fix", GrantsExecute: true, CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionMode: proto.ModeBypass, CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionSource: "verified", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionRole: "dev", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionLauncher: "claude", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionHost: "herdr", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionAgent: "claude", CreatedAt: created},
+		{Source: db.DecisionManual, Choice: "Apply fix", GrantsExecute: true, ExecutionWorkspace: "/code/app", CreatedAt: created},
+		{Source: db.DecisionCard, Choice: "Apply fix", GrantsExecute: true, SupersededBy: "dec_next", CreatedAt: created},
+		{Source: db.DecisionCard, Choice: "Apply fix", GrantsExecute: true, CreatedAt: at},
+	} {
+		if got, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{row}, at); ok {
+			t.Fatalf("non-owner or scoped row authorized writable work: %+v -> (%v, %v)", row, got, ok)
+		}
 	}
 }
 
@@ -244,6 +285,46 @@ func TestRecordAndCheckNoReportChannel(t *testing.T) {
 	}
 	if empty := RecordNoReportChannel(cleared, "box", "s2", true); empty != nil {
 		t.Fatalf("removing last session = %v, want nil", empty)
+	}
+}
+
+func TestRecordAndHasVerifiedReportChannel(t *testing.T) {
+	if HasVerifiedReportChannel(nil, nil, "box", "s1") {
+		t.Fatal("nil lists must stay unverified (fail-closed)")
+	}
+	if got := RecordVerifiedReportChannel(nil, "", "s1", true); len(got) != 0 {
+		t.Fatalf("empty machine should be ignored: %v", got)
+	}
+	if got := RecordVerifiedReportChannel(nil, "box", "", true); len(got) != 0 {
+		t.Fatalf("empty session should be ignored: %v", got)
+	}
+
+	verified := RecordVerifiedReportChannel(nil, "box", "s1", true)
+	if len(verified) != 1 || verified[0] != "box/s1" {
+		t.Fatalf("RecordVerifiedReportChannel add = %v, want [box/s1]", verified)
+	}
+	if again := RecordVerifiedReportChannel(verified, "box", "s1", true); len(again) != 1 {
+		t.Fatalf("duplicate add grew slice: %v", again)
+	}
+	verified2 := RecordVerifiedReportChannel(verified, "box", "s2", true)
+	if len(verified) != 1 {
+		t.Fatalf("RecordVerifiedReportChannel mutated caller slice: %v", verified)
+	}
+	if !HasVerifiedReportChannel(verified2, nil, "box", "s1") || !HasVerifiedReportChannel(verified2, nil, "box", "s2") {
+		t.Fatalf("positively recorded sessions should verify: %v", verified2)
+	}
+	if HasVerifiedReportChannel(verified2, nil, "box", "s3") {
+		t.Fatal("unmarked session must remain unverified (fail-closed)")
+	}
+	if HasVerifiedReportChannel(verified2, []string{"box/s1"}, "box", "s1") {
+		t.Fatal("negative no-report record must override contradictory positive record")
+	}
+	cleared := RecordVerifiedReportChannel(verified2, "box", "s1", false)
+	if len(cleared) != 1 || cleared[0] != "box/s2" {
+		t.Fatalf("removing s1 = %v, want [box/s2]", cleared)
+	}
+	if empty := RecordVerifiedReportChannel(cleared, "box", "s2", false); empty != nil {
+		t.Fatalf("removing last verified session = %v, want nil", empty)
 	}
 }
 

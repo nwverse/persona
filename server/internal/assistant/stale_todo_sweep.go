@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/radar"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -66,13 +68,13 @@ func (s *Service) sweepStaleTodos(ctx context.Context, now time.Time) {
 			s.escalateStaleTodoOwner(ctx, t, key)
 			continue
 		}
-		if _, readable, _ := s.askCopyReadable(t.ID); !readable {
+		if _, readable, _ := s.accept.Read(t.ID); !readable {
 			s.logf("stale todo: acceptance ledger is unreadable; defer scan")
 			return
 		}
-		g := superviseSignal{
+		g := supervisequeue.Signal{
 			Todo:    t.ID,
-			Kind:    sigStaleTodo,
+			Kind:    supervisequeue.SigStaleTodo,
 			Key:     key,
 			Minutes: minutes,
 			Detail:  staleTodoDetail,
@@ -85,15 +87,13 @@ func (s *Service) sweepStaleTodos(ctx context.Context, now time.Time) {
 // staleOpenTodos copies every open to-do, including Origin=="" personal notes that todosWhere("*") deliberately
 // excludes. Explicit personal item_type and ask/concern rows are filtered by the pure predicate.
 func (s *Service) staleOpenTodos() []Todo {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	out := make([]Todo, 0)
-	for _, t := range s.todos.todos {
-		if t.DoneAt == nil {
-			out = append(out, copyTodoLocked(t))
-		}
-	}
-	return out
+	return s.todos.openTodos()
+}
+
+func (b *todoBook) openTodos() []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.OpenTodos(b.todos)
 }
 
 // staleScheduledTodoIDs returns to-dos with a durable, enabled schedule task explicitly linked by todo_id. An
@@ -132,7 +132,7 @@ func (s *Service) staleQueuedTodoIDs(ctx context.Context) (map[string]bool, erro
 // from being delivered after a real edit/review/link, and the predicate drops the signal as soon as any known next
 // step appears. Queue/acceptance read errors are transient: the caller retains the durable signal for a later retry
 // rather than treating an unreadable store as proof that no next step exists.
-func (s *Service) staleTodoSignalCurrent(ctx context.Context, g superviseSignal, now time.Time) (bool, error) {
+func (s *Service) staleTodoSignalCurrent(ctx context.Context, g supervisequeue.Signal, now time.Time) (bool, error) {
 	cfg := s.settings(ctx)
 	if !staleTodoEnabled(cfg) {
 		return false, nil
@@ -149,7 +149,7 @@ func (s *Service) staleTodoSignalCurrent(ctx context.Context, g superviseSignal,
 	if _, waitingOwner := s.todoAsks(ctx)[t.ID]; waitingOwner {
 		return false, nil
 	}
-	if _, readable, _ := s.askCopyReadable(t.ID); !readable {
+	if _, readable, _ := s.accept.Read(t.ID); !readable {
 		return false, errStaleAcceptanceUnreadable
 	}
 	queued, err := s.staleQueuedTodoIDs(ctx)
@@ -163,7 +163,7 @@ func (s *Service) staleTodoSignalCurrent(ctx context.Context, g superviseSignal,
 	return !queued[t.ID] && !scheduled[t.ID], nil
 }
 
-func (s *Service) staleTodoDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
+func (s *Service) staleTodoDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
 	t, ok := s.todoNow(g.Todo)
 	if !ok || t.DoneAt != nil {
 		return prompts.SuperviseEntry{}, false, false
@@ -185,7 +185,7 @@ func (s *Service) staleTodoDigestEntry(ctx context.Context, g superviseSignal, w
 		doneWhen = t.Supervision.DoneWhen
 	}
 	e := prompts.SuperviseEntry{
-		ID: t.ID, Title: t.Title, Kind: sigStaleTodo, Detail: strings.TrimSpace(g.Detail), Minutes: g.Minutes,
+		ID: t.ID, Title: t.Title, Kind: supervisequeue.SigStaleTodo, Detail: strings.TrimSpace(g.Detail), Minutes: g.Minutes,
 		DoneWhen: doneWhen, Link: todoLink(web, t.ID), Quiet: t.Quiet,
 	}
 	e.Detail = radar.WithOwnership(e.Detail,
@@ -197,7 +197,7 @@ func (s *Service) staleTodoDigestEntry(ctx context.Context, g superviseSignal, w
 // staleBriefWait renders the owner-facing 72h+ row. It is derived from the same deterministic predicate as the
 // supervisor signal, so a current review, Agent, reminder, structured wait or someday marker removes it immediately.
 func staleBriefWait(l i18n.Lang, t Todo, web string, now time.Time, loc *time.Location) prompts.BriefWait {
-	w := prompts.BriefWait{TodoID: t.ID, Title: clip(oneLine(t.Title), 80), Kind: sigStaleTodo,
+	w := prompts.BriefWait{TodoID: t.ID, Title: clip(oneLine(t.Title), 80), Kind: supervisequeue.SigStaleTodo,
 		WaitingOn: "supervisor", Since: staleTodoBaseline(t), Link: todoLink(web, t.ID),
 		Reason: i18n.T(l, "assistant-briefing.wait_stale_no_next_step", nil)}
 	w.Line = briefWaitLine(l, w, now, loc)

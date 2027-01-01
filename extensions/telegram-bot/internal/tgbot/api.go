@@ -326,15 +326,31 @@ func (c *Client) call(ctx context.Context, method string, body any, out any) err
 	return c.doJSON(req, out)
 }
 
+func (c *Client) wrapTransportErr(ctx context.Context, err error) error {
+	message := c.scrub(err.Error())
+	if ctx != nil && ctx.Err() != nil {
+		return fmt.Errorf("%s: %w", message, ctx.Err())
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%s: %w", message, context.Canceled)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%s: %w", message, context.DeadlineExceeded)
+	}
+	var oe *net.OpError
+	if errors.As(err, &oe) && (oe.Op == "dial" || oe.Op == "proxyconnect") {
+		return &unreachedError{message}
+	}
+	return errors.New(message)
+}
+
 func (c *Client) doJSON(req *http.Request, out any) error {
 	resp, err := c.http.Do(req)
 	if err != nil {
-		message := c.scrub(err.Error())
-		var oe *net.OpError
-		if errors.As(err, &oe) && (oe.Op == "dial" || oe.Op == "proxyconnect") {
-			return &unreachedError{message}
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
 		}
-		return errors.New(message)
+		return c.wrapTransportErr(req.Context(), err)
 	}
 	defer resp.Body.Close()
 	if resp.ContentLength > maxAPIResponseBytes {
@@ -342,7 +358,7 @@ func (c *Client) doJSON(req *http.Request, out any) error {
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes+1))
 	if err != nil {
-		return errors.New(c.scrub(err.Error()))
+		return c.wrapTransportErr(req.Context(), err)
 	}
 	if len(raw) > maxAPIResponseBytes {
 		return errors.New("telegram response too large")
@@ -447,6 +463,20 @@ func (c *Client) AnswerCallback(ctx context.Context, id, text string, alert bool
 
 // SendPhoto uploads an image via multipart form-data and returns its message_id.
 func (c *Client) SendPhoto(ctx context.Context, chatID int64, filename, mime string, data []byte, replyTo int64) (int64, error) {
+	return c.sendMedia(ctx, "sendPhoto", "photo", chatID, filename, "image.png", mime, "image/png", data, replyTo)
+}
+
+// SendDocument uploads a general file attachment via multipart form-data and returns its message_id.
+func (c *Client) SendDocument(ctx context.Context, chatID int64, filename, mime string, data []byte, replyTo int64) (int64, error) {
+	return c.sendMedia(ctx, "sendDocument", "document", chatID, filename, "file", mime, "application/octet-stream", data, replyTo)
+}
+
+// SendVideo uploads a video attachment via multipart form-data and returns its message_id.
+func (c *Client) SendVideo(ctx context.Context, chatID int64, filename, mime string, data []byte, replyTo int64) (int64, error) {
+	return c.sendMedia(ctx, "sendVideo", "video", chatID, filename, "video.mp4", mime, "video/mp4", data, replyTo)
+}
+
+func (c *Client) sendMedia(ctx context.Context, method, fieldName string, chatID int64, filename, fallbackName, mime, fallbackMime string, data []byte, replyTo int64) (int64, error) {
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
 	_ = w.WriteField("chat_id", strconv.FormatInt(chatID, 10))
@@ -459,14 +489,14 @@ func (c *Client) SendPhoto(ctx context.Context, chatID int64, filename, mime str
 	}
 	filename = escapeQuotes(filename)
 	if filename == "" {
-		filename = "image.png"
+		filename = fallbackName
 	}
 	mime = sanitizeHeaderValue(mime)
 	if mime == "" {
-		mime = "image/png"
+		mime = fallbackMime
 	}
 	h := make(textproto.MIMEHeader)
-	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="photo"; filename="%s"`, filename))
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, fieldName, filename))
 	h.Set("Content-Type", mime)
 	part, err := w.CreatePart(h)
 	if err != nil {
@@ -478,7 +508,7 @@ func (c *Client) SendPhoto(ctx context.Context, chatID int64, filename, mime str
 	if err := w.Close(); err != nil {
 		return 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/bot"+c.token+"/sendPhoto", &buf)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/bot"+c.token+"/"+method, &buf)
 	if err != nil {
 		return 0, errors.New(c.scrub(err.Error()))
 	}
@@ -536,7 +566,10 @@ func (c *Client) DownloadFile(ctx context.Context, filePath string, maxBytes int
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, errors.New(c.scrub(err.Error()))
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, c.wrapTransportErr(req.Context(), err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -547,7 +580,7 @@ func (c *Client) DownloadFile(ctx context.Context, filePath string, maxBytes int
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, errors.New(c.scrub(err.Error()))
+		return nil, c.wrapTransportErr(req.Context(), err)
 	}
 	if int64(len(data)) > maxBytes {
 		return nil, errors.New("file too large")

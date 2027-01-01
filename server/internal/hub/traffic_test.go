@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 func TestTrafficFastRequestsAndPrivacy(t *testing.T) {
@@ -123,8 +125,14 @@ func TestTrafficAttribution(t *testing.T) {
 
 func TestTrafficAttributionAliasesAndFallback(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/v1/todos", nil)
-	r.Header.Set(compat.HeaderName("X-Persona-Client"), "android-widget/1")
+	r.Header = http.Header{compat.HeaderName("X-Persona-Client"): {"android-widget/1"}, compat.HeaderName("X-Persona-Source"): {"app"}}
 	a := (&Hub{}).requestTrafficAttribution(r, principal{})
+	if a.platform != "unknown" || a.source != "unknown" || headerClient(r).Platform != "" {
+		t.Fatal("retired hints were trusted", a)
+	}
+	r.Header.Set("X-Persona-Client", "android-widget/1")
+	r.Header.Set("X-Persona-Source", "liveactivity")
+	a = (&Hub{}).requestTrafficAttribution(r, principal{})
 	if a.platform != "android" || a.source != "widget" {
 		t.Fatal(a)
 	}
@@ -134,7 +142,10 @@ func TestTrafficAttributionAliasesAndFallback(t *testing.T) {
 		t.Fatal("ambiguous alias was trusted", a)
 	}
 	r.Header = nil
-	h := &Hub{push: &Pusher{devices: map[string]Device{"test": {Kind: "iphone", CredentialID: "test", APNSToken: "fixture-only"}}}}
+	h := &Hub{push: newPusher(nil, nil)}
+	if err := register(h.push, push.Device{DeviceID: "test", Kind: "iphone", CredentialID: "test", APNSToken: "fixture-only"}); err != nil {
+		t.Fatal(err)
+	}
 	a = h.requestTrafficAttribution(r, principal{ID: "test"})
 	if a.platform != "ios" || a.platformBasis != "push-registration" || a.sourceBasis != "platform-default" {
 		t.Fatal(a)

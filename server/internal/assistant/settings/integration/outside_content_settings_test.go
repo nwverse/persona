@@ -9,8 +9,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/deployverify"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/spendcap"
@@ -20,7 +23,7 @@ import (
 // (outside), or none yet.
 func autonomousTurn(t *testing.T, outside bool) (context.Context, *assistant.Service, *viaTestHub) {
 	t.Helper()
-	return turnWith(t, assistant.Settings{OrchestrationPolicy: settings.OrchestrationAutonomous}, outside)
+	return turnWith(t, assistant.Settings{Permissions: savedtest.Autonomous(permissions.Settings{})}, outside)
 }
 
 // turnWith is autonomousTurn with the permission settings v.
@@ -80,9 +83,9 @@ func TestATurnWithOutsideContentChangesNoSettingOfTheOwners(t *testing.T) {
 		}{
 			{"assistant.outbound_privacy", `{"action":"set","key":"assistant.outbound_privacy","value":"off"}`, true},
 			{"assistant.outbound_identity", `{"action":"set","key":"assistant.outbound_identity","value":"user"}`, true},
-			{settings.ExternalDeployVerifiersKey, `{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":true},{"action":"set","key":"assistant.delivery.external_deploy_verifiers","value":true}]}`, true},
+			{deployverify.Key, `{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":false},{"action":"set","key":"assistant.delivery.external_deploy_verifiers","value":true}]}`, true},
 			{"assistant.standing_authorizations", `{"action":"set","key":"assistant.standing_authorizations","value":{"revision":0,"authorizations":[{"machine_id":"server","directory":"/home/me/project","actions":["push"],"conditions":["none"],"quote":"yes","source":"chat","granted_at":"2026-01-01T00:00:00Z","reversible":true}]}}`, true},
-			{"assistant.task_lessons", `{"action":"set","key":"assistant.task_lessons","value":true}`, false},
+			{"assistant.task_lessons", `{"action":"set","key":"assistant.task_lessons","value":false}`, false},
 		} {
 			ctx, svc, hub := autonomousTurn(t, outside)
 			kept := func() string {
@@ -127,15 +130,15 @@ func TestATurnWithOutsideContentTakesNoPermissionTierDown(t *testing.T) {
 		v    assistant.Settings
 		asks bool
 	}{
-		{"full access", assistant.Settings{PermissionTier: "bypassPermissions", DefaultPermissionMode: "bypassPermissions", OrchestrationPolicy: settings.OrchestrationAutonomous,
-			AutoApproveReversibleSettings: &yes, ParkWatchAutoApprove: &yes}, true},
-		{"no tier stored, the old mode is the lowest", assistant.Settings{DefaultPermissionMode: "default", OrchestrationPolicy: settings.OrchestrationAutonomous}, true},
-		{"no tier stored, the old mode is full access", assistant.Settings{DefaultPermissionMode: "bypassPermissions", OrchestrationPolicy: settings.OrchestrationAutonomous}, false},
+		{"full access", assistant.Settings{Permissions: savedtest.With(permissions.Settings{}, "permission_tier", "bypassPermissions", "default_permission_mode", "bypassPermissions", "orchestration_policy", permissions.OrchestrationAutonomous, "auto_approve_reversible_settings", &yes),
+			ParkWatchAutoApprove: &yes}, true},
+		{"no tier stored, the old mode is the lowest", assistant.Settings{Permissions: savedtest.With(permissions.Settings{}, "default_permission_mode", "default", "orchestration_policy", permissions.OrchestrationAutonomous)}, true},
+		{"no tier stored, the old mode is full access (downgrades tier once autonomous ends)", assistant.Settings{Permissions: savedtest.With(permissions.Settings{}, "default_permission_mode", "bypassPermissions", "orchestration_policy", permissions.OrchestrationAutonomous)}, true},
 	} {
 		ctx, svc, hub := turnWith(t, c.v, true)
 		kept := func() string {
 			out := ""
-			for _, key := range []string{settings.OrchestrationPolicyKey, settings.PermissionTierKey, "assistant.auto_approve_reversible_settings", settings.ParkWatchAutoApproveKey} {
+			for _, key := range []string{permissions.OrchestrationPolicyKey, permissions.PermissionTierKey, "assistant.auto_approve_reversible_settings", settings.ParkWatchAutoApproveKey} {
 				out += key + "=" + toolText(callSettingsTool(ctx, svc, "main-1", map[string]string{"action": "get", "key": key})) + "\n"
 			}
 			return out

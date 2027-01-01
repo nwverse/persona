@@ -214,7 +214,7 @@ func TestAGYQuotaProbeRequestsTheFailedModel(t *testing.T) {
 		}
 		return proto.LauncherCheck{OK: true, Agent: "agy", Model: p.Model}, nil
 	})
-	result, ok := s.ProbeLauncherHealth(t.Context(), "l4", "agy")
+	result, ok := s.ProbeLauncherHealth(t.Context(), "l4", "agy", "gemini-4-carbon")
 	if !ok || !result.Ok {
 		t.Fatal("probe failed")
 	}
@@ -989,6 +989,187 @@ func TestAGYUnmodeledSessionLimitOrderPermutationsRapid(t *testing.T) {
 					rt.Fatalf("fresh post-check B unmodeled failure was lost: %+v", h)
 				}
 			}
+		}
+	})
+}
+
+func TestAGYPartialQuotaDoesNotDragDownHealthySiblingPaths(t *testing.T) {
+	ctx := t.Context()
+	reset := time.Now().UTC().Add(72 * time.Hour)
+
+	t.Run("HealthyMachine keeps partial-quota agy wrapper selectable and prefers clean HealthOK", func(t *testing.T) {
+		s, f := launcherHealthHub(t)
+		agyWrapper := proto.Launcher{Name: "agy-work", Agent: "agy", Source: "path"}
+		f.launcherList = append(f.launcherList, agyWrapper)
+		f.devices = []assistantwire.Device{
+			{ID: "box", Name: "box", Home: "/home/box", Online: true, Reachable: true},
+			{ID: "l4", Name: "l4", Home: "/home/l4", Online: true, Reachable: true},
+		}
+		s.RecordHealth(ctx, "l4", "agy-work", HealthResult{
+			Agent: "agy", Model: "claude-opus-4-6-thinking", Kind: ErrKindUsageLimit,
+			Err: "Third-party quota reached. Resets in 72h.", ResetsAt: &reset, Source: HealthSourceSession,
+		})
+		// Without any clean HealthOK machine, l4 (partial AGY quota) is still selectable when moving off box.
+		got, ok := s.HealthyMachine(ctx, "agy-work", "box")
+		if !ok || got.ID != "l4" {
+			t.Fatalf("HealthyMachine(agy-work, except=box) = (%q, %v), want (l4, true)", got.ID, ok)
+		}
+		// Once a clean HealthOK machine exists, it outranks the partial-quota machine.
+		f.sessions["clean"] = nil
+		f.devices = append(f.devices, assistantwire.Device{ID: "clean", Name: "clean", Home: "/home/clean", Online: true, Reachable: true})
+		s.RecordHealth(ctx, "clean", "agy-work", HealthResult{Ok: true, Agent: "agy", Model: "gemini-4-neon-high", Source: HealthSourceCheck})
+		got, ok = s.HealthyMachine(ctx, "agy-work", "box")
+		if !ok || got.ID != "clean" {
+			t.Fatalf("HealthyMachine(agy-work, except=box) with clean peer = (%q, %v), want (clean, true)", got.ID, ok)
+		}
+	})
+
+	t.Run("MachineHealthSummary excludes partial AGY quota from failing_launchers", func(t *testing.T) {
+		s, _ := launcherHealthHub(t)
+		s.RecordHealth(ctx, "l4", "agy", HealthResult{
+			Agent: "agy", Model: "claude-opus-4-6-thinking", Kind: ErrKindUsageLimit,
+			Err: "Third-party quota reached. Resets in 72h.", ResetsAt: &reset, Source: HealthSourceSession,
+		})
+		s.RecordHealth(ctx, "l4", "work", HealthResult{
+			Agent: "claude", Kind: ErrKindAuth, Err: "401 invalid api key", Source: HealthSourceCheck,
+		})
+		failed, failingNames, _, loaded := s.MachineHealthSummary(ctx, "l4")
+		if !loaded {
+			t.Fatal("expected health loaded")
+		}
+		if len(failed) != 1 || len(failingNames) != 1 || failingNames[0] != "work" {
+			t.Fatalf("MachineHealthSummary = (failed=%d, names=%v), want only [work]", len(failed), failingNames)
+		}
+	})
+
+	t.Run("MachineHealthSummary keeps account-wide AGY quota as a whole-channel failure", func(t *testing.T) {
+		s, _ := launcherHealthHub(t)
+		s.RecordHealth(ctx, "l4", "agy", HealthResult{
+			Agent: "agy", Kind: ErrKindUsageLimit,
+			Err: "Third-party quota reached. Resets in 72h.", ResetsAt: &reset, Source: HealthSourceSession,
+		})
+		failed, failingNames, _, loaded := s.MachineHealthSummary(ctx, "l4")
+		if !loaded || len(failed) != 1 || len(failingNames) != 1 || failingNames[0] != "agy" {
+			t.Fatalf("account-wide AGY quota was hidden: failed=%+v names=%v loaded=%v", failed, failingNames, loaded)
+		}
+	})
+
+	t.Run("MachineHealthSummary does not infer model evidence from an Opus error when LimitModels is empty", func(t *testing.T) {
+		s, _ := launcherHealthHub(t)
+		h := s.RecordHealth(ctx, "l4", "agy", HealthResult{
+			Agent: "agy", Kind: ErrKindUsageLimit,
+			Err: "Third-party quota reached", ResetsAt: &reset, Source: HealthSourceSession,
+		})
+		editHealth(s, "l4", "agy", func(r *LauncherHealth) {
+			r.Error = "You've hit your Opus limit"
+			r.LimitModels = nil
+		})
+		h = healthState(s, "l4", "agy")
+		if h.LimitModels != nil || h.AgyModelScopedQuota() {
+			t.Fatalf("error-text family must not become structured model evidence: %+v", h)
+		}
+		failed, failingNames, _, loaded := s.MachineHealthSummary(ctx, "l4")
+		if !loaded || len(failed) != 1 || len(failingNames) != 1 || failingNames[0] != "agy" {
+			t.Fatalf("text-only Opus quota was hidden: failed=%+v names=%v loaded=%v", failed, failingNames, loaded)
+		}
+	})
+
+	t.Run("MachineHealthSummary requires every active endpoint to be model-scoped", func(t *testing.T) {
+		s, _ := launcherHealthHub(t)
+		ctx := t.Context()
+		now := time.Now().UTC()
+		seed := func(endpoints []assistantwire.EndpointHealth) {
+			s.RecordHealth(ctx, "l4", "agy", HealthResult{
+				Agent: "agy", Kind: ErrKindUsageLimit,
+				Err: "Third-party quota reached. Resets in 72h.", Source: HealthSourceSession,
+			})
+			editHealth(s, "l4", "agy", func(r *LauncherHealth) {
+				r.State = HealthFailing
+				r.Kind = ErrKindUsageLimit
+				r.CheckedAt = now
+				r.LimitModels = []string{"model:gemini-4-carbon"}
+				r.Endpoints = endpoints
+			})
+		}
+		authEp := assistantwire.EndpointHealth{
+			Protocol: "anthropic_messages", Runtime: "claude", Launcher: "agy",
+			State: assistantwire.LauncherHealthFailing, Kind: assistantwire.LauncherErrorKind(ErrKindAuth),
+			CheckedAt: now,
+		}
+		quotaEp := func(model string) assistantwire.EndpointHealth {
+			return assistantwire.EndpointHealth{
+				Protocol: "openai_responses", Runtime: "codex", Launcher: "agy-codex",
+				State: assistantwire.LauncherHealthFailing, Kind: assistantwire.LauncherErrorKind(ErrKindUsageLimit),
+				LimitModels: []string{model}, CheckedAt: now,
+			}
+		}
+
+		seed([]assistantwire.EndpointHealth{quotaEp("model:gemini-4-carbon"), authEp})
+		failed, names, _, loaded := s.MachineHealthSummary(ctx, "l4")
+		if !loaded || len(failed) != 1 || len(names) != 1 || names[0] != "agy" {
+			t.Fatalf("non-quota endpoint failure was hidden: failed=%+v names=%v loaded=%v", failed, names, loaded)
+		}
+
+		seed([]assistantwire.EndpointHealth{quotaEp("model:gemini-4-carbon"), quotaEp("model:gemini-4-neon-high")})
+		failed, names, _, loaded = s.MachineHealthSummary(ctx, "l4")
+		if !loaded || len(failed) != 0 || len(names) != 0 {
+			t.Fatalf("all model-scoped endpoints should suppress channel alert: failed=%+v names=%v loaded=%v", failed, names, loaded)
+		}
+
+		seed([]assistantwire.EndpointHealth{quotaEp("model:"), quotaEp("model:gemini-4-neon-high")})
+		failed, names, _, loaded = s.MachineHealthSummary(ctx, "l4")
+		if !loaded || len(failed) != 1 || names[0] != "agy" {
+			t.Fatalf("blank model: endpoint was treated as model-scoped: failed=%+v names=%v loaded=%v", failed, names, loaded)
+		}
+
+		staleAuth := authEp
+		staleAuth.CheckedAt = now.Add(-HealthStale - time.Minute)
+		seed([]assistantwire.EndpointHealth{quotaEp("model:gemini-4-carbon"), staleAuth})
+		failed, names, _, loaded = s.MachineHealthSummary(ctx, "l4")
+		if !loaded || len(failed) != 0 || len(names) != 0 {
+			t.Fatalf("stale non-quota endpoint should not block model-scoped suppression: failed=%+v names=%v loaded=%v", failed, names, loaded)
+		}
+	})
+
+	t.Run("FallbackRestoreBlocked with empty model checks default model instead of blocking all AGY", func(t *testing.T) {
+		s, _ := launcherHealthHub(t)
+		s.CacheLauncherModelRows(ctx, "l4", "agy", []proto.AgentModel{
+			{ID: "gemini-4-neon-high", Default: true},
+			{ID: "claude-opus-4-6-thinking"},
+		})
+		s.RecordHealth(ctx, "l4", "agy", HealthResult{
+			Agent: "agy", Model: "claude-opus-4-6-thinking", Kind: ErrKindUsageLimit,
+			Err: "Third-party quota reached. Resets in 72h.", ResetsAt: &reset, Source: HealthSourceSession,
+		})
+		if _, blocked := s.FallbackRestoreBlocked(ctx, "l4", "agy", ""); blocked {
+			t.Fatal("FallbackRestoreBlocked with healthy default model blocked AGY due to non-default Claude quota")
+		}
+		s.RecordHealth(ctx, "l4", "agy", HealthResult{
+			Agent: "agy", Model: "gemini-4-neon-high", Kind: ErrKindUsageLimit,
+			Err: "Individual quota reached. Resets in 2h.", ResetsAt: &reset, Source: HealthSourceSession,
+		})
+		if _, blocked := s.FallbackRestoreBlocked(ctx, "l4", "agy", ""); !blocked {
+			t.Fatal("FallbackRestoreBlocked did not block when AGY default model is exhausted")
+		}
+	})
+
+	t.Run("inboxBackupReady keeps healthy Gemini AGY model ready when Claude is exhausted", func(t *testing.T) {
+		component, hub, _ := modelService(t)
+		hub.launcherList = []proto.Launcher{{Name: "agy", Agent: "agy", Source: "agy", Assistant: true, BuiltinCompanion: true, InboxPolicy: true}}
+		setModel(t, component, "agent.new", assistantwire.ModelBinding{Provider: "launcher.agy", Model: "gemini-4-neon-high"})
+		component.RecordHealth(ctx, "server", "agy", HealthResult{
+			Agent: "agy", Model: "claude-opus-4-6-thinking", Kind: ErrKindUsageLimit,
+			Err: "Third-party quota reached. Resets in 72h.", ResetsAt: &reset, Source: HealthSourceSession,
+		})
+		if !component.inboxBackupReady(ctx, "server") {
+			t.Fatal("inboxBackupReady disqualified server for healthy Gemini model due to exhausted Claude model")
+		}
+		component.RecordHealth(ctx, "server", "agy", HealthResult{
+			Agent: "agy", Model: "gemini-4-neon-high", Kind: ErrKindUsageLimit,
+			Err: "Individual quota reached. Resets in 2h.", ResetsAt: &reset, Source: HealthSourceSession,
+		})
+		if component.inboxBackupReady(ctx, "server") {
+			t.Fatal("inboxBackupReady kept server ready when configured Gemini model is exhausted")
 		}
 	})
 }

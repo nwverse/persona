@@ -10,10 +10,15 @@ vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
+const extSlotState = vi.hoisted(() => ({ places: [] as import("../lib/extension-ui").UIPlace[] }));
+vi.mock("../lib/extension-slots", async (original) => ({
+  ...(await original<typeof import("../lib/extension-slots")>()),
+  useExtensionSlot: (placement: string) => extSlotState.places.filter((p) => p.placement === placement),
+}));
 import { setSidebarCollapsed } from "../lib/layout";
 import { setLook } from "../lib/looks";
-import { resetLocalEnabledNavPages, restoreLocalEnabledNavPages } from "../lib/sidebar-display";
-import { getSidebarPrefs, resetSidebarPrefs, setPageGroup, setPageShown } from "../lib/sidebar-pages";
+import { resetLocalEnabledNavPages, restoreLocalEnabledNavPages, setLocalEnabledNavPage } from "../lib/sidebar-display";
+import { adoptSidebarEnabled, adoptSidebarOmitted, getSidebarPrefs, resetSidebarPrefs, setPageGroup, setPageShown } from "../lib/sidebar-pages";
 import { addPageGroup } from "../lib/sidebar-page-more";
 import { reset } from "../lib/store";
 import { SidebarPagesGroup } from "./settings-v2/AppearancePagesCard";
@@ -50,6 +55,9 @@ const ALL_BUILTINS = ["home", "inbox", "todos", "routines", "kb", "machines", "s
 
 beforeEach(() => {
   localStorage.clear();
+  extSlotState.places = [];
+  adoptSidebarEnabled([]);
+  adoptSidebarOmitted([]);
   resetLocalEnabledNavPages();
   setSidebarCollapsed(false);
   vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response("{}", { headers: { "Content-Type": "application/json" } }))));
@@ -62,8 +70,11 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  extSlotState.places = [];
   reset();
   resetSidebarPrefs();
+  adoptSidebarEnabled([]);
+  adoptSidebarOmitted([]);
   resetLocalEnabledNavPages();
   vi.unstubAllGlobals();
 });
@@ -75,6 +86,50 @@ describe("更多 in the sidebar", () => {
     expect(host.querySelectorAll("[data-page-list] a").length).toBe(0);
     expect(moreButton()).toBeUndefined();
     expect(await headMenuRows()).toContain("设置");
+  });
+
+  it("hides extension pages (both main section and ∨ 更多) when sidebar_enabled is empty, and shows an opted-in extension page", async () => {
+    extSlotState.places = [
+      {
+        extension: "markets",
+        extension_name: "Markets",
+        id: "watchlist",
+        title: "Watchlist",
+        icon: "chart",
+        placement: "nav_page",
+      },
+      {
+        extension: "weekly-review",
+        extension_name: "Weekly Review",
+        id: "reviews",
+        title: "Weekly Reviews",
+        icon: "read",
+        placement: "nav_page",
+        group: { id: "weekly-review", title: "Weekly Review" },
+      },
+    ];
+    act(() => root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+
+    // Neither main section rows, extension group sections, nor ∨ 更多 are rendered when sidebar_enabled is empty.
+    expect(host.querySelectorAll("[data-page-list] a").length).toBe(0);
+    expect(host.querySelectorAll("[data-page-list] [data-page-group]").length).toBe(0);
+    expect(moreButton()).toBeUndefined();
+
+    // Opting in p:markets/watchlist displays it (under More by default, or in the main list when shown).
+    act(() => setLocalEnabledNavPage("p:markets/watchlist", true));
+    await flush();
+    const more = moreButton();
+    expect(more).toBeDefined();
+    act(() => more!.click());
+    await flush();
+    expect(moreRows()).toEqual(["Watchlist"]);
+    expect(host.textContent).not.toContain("Weekly Reviews");
+
+    act(() => setPageShown("p:markets/watchlist", true));
+    await flush();
+    expect([...host.querySelectorAll<HTMLAnchorElement>("[data-page-list] a")].map((a) => a.textContent?.trim())).toEqual(["Watchlist"]);
+    expect(moreButton()).toBeUndefined();
   });
 
   it("is not there while every enabled page is in the list", async () => {
@@ -104,8 +159,9 @@ describe("更多 in the sidebar", () => {
   it("holds the daily pages put away in a fold at the list's end, folded until opened, and opens to them", async () => {
     restoreLocalEnabledNavPages(ALL_BUILTINS);
     setPageShown("home", true);
-    // #45073 keeps the everyday pages in the list by default; put the ones this case checks under More explicitly.
-    for (const k of ["inbox", "todos", "routines", "kb", "machines", "settings"]) setPageShown(k, false);
+    setPageShown("inbox", false);
+    setPageShown("todos", false);
+    setPageShown("kb", false);
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     const more = moreButton()!;
@@ -170,7 +226,8 @@ describe("更多 in the sidebar", () => {
   it("keeps More available for pages put away in an older arrangement", async () => {
     restoreLocalEnabledNavPages(ALL_BUILTINS);
     setPageShown("home", true);
-    for (const k of ["inbox", "kb", "settings"]) setPageShown(k, false);
+    setPageShown("inbox", false);
+    setPageShown("kb", false);
     localStorage.setItem("sidebar.pages", JSON.stringify({ ...getSidebarPrefs(), more: false }));
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
@@ -186,8 +243,7 @@ describe("更多 in the sidebar", () => {
     restoreLocalEnabledNavPages(ALL_BUILTINS);
     setPageShown("home", true);
     setPageShown("todos", true);
-    // inbox plus the pages used now and then (routines, kb, machines, settings) wait under More explicitly
-    for (const k of ["inbox", "routines", "kb", "machines", "settings"]) setPageShown(k, false);
+    setPageShown("inbox", false);
     act(() => root.render(<SidebarRail route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     const labels = [...host.querySelectorAll("nav a")].map((a) => a.getAttribute("aria-label"));
@@ -220,11 +276,8 @@ describe("设置 › 通用 › 侧栏", () => {
   const rowText = (key: string) => host.querySelector<HTMLLIElement>(`li[data-page="${key}"]`)?.textContent ?? "";
   const topPageLinks = () => [...host.querySelectorAll<HTMLAnchorElement>("[data-page-list] a")].filter((a) => !a.closest("[data-page-group]")).map((a) => a.textContent?.trim() ?? "");
 
-  it("keeps enabled built-in pages movable between Sidebar and More (not locked), and toggling stays 100% in sync", async () => {
+  it("matches the sidebar defaults: enabled built-in pages sit under More (not locked), and toggling stays 100% in sync", async () => {
     restoreLocalEnabledNavPages(ALL_BUILTINS);
-    // #45073 shows the everyday pages in the sidebar by default; move them to More explicitly to check the More state
-    // and the Sidebar/More toggling without depending on that new default.
-    for (const key of ["home", "inbox", "todos", "routines", "kb", "machines", "settings"]) setPageShown(key, false);
     act(() => root.render(<><Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} /><SidebarPagesGroup /></>));
     await flush();
     // enabled built-in pages start under More (not locked) in SidebarPagesGroup

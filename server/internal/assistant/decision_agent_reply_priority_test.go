@@ -5,6 +5,9 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"strings"
 	"testing"
@@ -29,9 +32,9 @@ func TestDecisionReplyInterjectsIntoWorkingSupervisor(t *testing.T) {
 	if a == nil || a.AgentReply == nil || a.AgentReply.ToldAt.IsZero() {
 		t.Fatalf("accepted dispatch did not mark the reply told: %+v", a)
 	}
-	failSupervisionIf(t, s.queuedFor("conv1") != 0, "decision reply stayed queued: %d", s.queuedFor("conv1"))
+	failSupervisionIf(t, s.relays.QueueCount("conv1") != 0, "decision reply stayed queued: %d", s.relays.QueueCount("conv1"))
 	_, again := s.digestEntry(t.Context(), g, "")
-	g.queuedCopy = true // one the queue took with others is marked told too, and still has to go out
+	g.QueuedCopy = true // one the queue took with others is marked told too, and still has to go out
 	_, queued := s.digestEntry(t.Context(), g, "")
 	failSupervisionIf(t, again || !queued, "a reply told holds again %v, the queue's own copy of one %v", again, queued)
 }
@@ -43,7 +46,7 @@ func TestDecisionReplyInterjectDoesNotSendAnsweredRound(t *testing.T) {
 		t.Fatal("task_decided rejected the explicit choice")
 	}
 	before := f.sent()
-	ordinary := superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "fresh-stall", Detail: "no recent progress"}
+	ordinary := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "fresh-stall", Detail: "no recent progress"}
 	dispatchSupervisionNow(t, s, g, ordinary)
 	if got := f.sent(); got != before {
 		t.Fatalf("stale decision sent %d assistant messages", got-before)
@@ -51,8 +54,8 @@ func TestDecisionReplyInterjectDoesNotSendAnsweredRound(t *testing.T) {
 	if a := askOf(s, todo.ID); a == nil || a.AgentReply == nil || !a.AgentReply.ToldAt.IsZero() {
 		t.Fatalf("answered round was marked told by stale dispatch: %+v", a)
 	}
-	if s.queuedFor("conv1") != 1 {
-		t.Fatalf("the still-valid ordinary signal did not retain queue behavior: %d", s.queuedFor("conv1"))
+	if s.relays.QueueCount("conv1") != 1 {
+		t.Fatalf("the still-valid ordinary signal did not retain queue behavior: %d", s.relays.QueueCount("conv1"))
 	}
 }
 func TestMixedDecisionDigestInterjectsWithOnlyCurrentEntries(t *testing.T) {
@@ -64,7 +67,7 @@ func TestMixedDecisionDigestInterjectsWithOnlyCurrentEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.superviseTodo(t.Context(), active.ID, "conv1", []string{"Verified"}, 0)
-	ordinary := superviseSignal{Todo: active.ID, Kind: sigStalled, Key: "fresh-stall", Detail: "no recent progress"}
+	ordinary := supervisequeue.Signal{Todo: active.ID, Kind: supervisequeue.SigStalled, Key: "fresh-stall", Detail: "no recent progress"}
 	before := f.sent()
 	dispatchSupervisionNow(t, s, g, ordinary)
 	if f.sent() != before+1 {
@@ -80,17 +83,17 @@ func TestDecisionReplyInterjectKeepsOlderQueuedSupervision(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	g := pendingDecisionReply(t, s, todo)
 	setSupervisorWorking(f)
-	older := superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "older-review"}
-	s.queueRelay("conv1", relayMsg{From: superviseTool, FromTitle: "督办", Tool: superviseTool, Text: "older supervision", At: time.Now().Add(-time.Minute)})
+	older := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "older-review"}
+	s.queueRelay("conv1", relay.Message{From: relay.SuperviseTool, FromTitle: "督办", Tool: relay.SuperviseTool, Text: "older supervision", At: time.Now().Add(-time.Minute)})
 	s.supervise.mu.Lock()
-	s.supervise.setQueuedLocked("conv1", []superviseSignal{older})
+	s.supervise.setQueuedLocked("conv1", []supervisequeue.Signal{older})
 	s.supervise.mu.Unlock()
 	dispatchSupervisionNow(t, s, g)
 	if queued := queuedRelays(s, "conv1"); len(queued) != 1 || queued[0].Text != "older supervision" {
 		t.Fatalf("older relay was lost while the decision interjected: %+v", queued)
 	}
 	s.supervise.mu.Lock()
-	tracked := append([]superviseSignal(nil), s.supervise.queued["conv1"]...)
+	tracked := append([]supervisequeue.Signal(nil), s.supervise.queued["conv1"]...)
 	s.supervise.mu.Unlock()
 	if len(tracked) != 1 || tracked[0].Key != older.Key {
 		t.Fatalf("older relay tracking was cleared: %+v", tracked)
@@ -108,24 +111,24 @@ func TestDecisionReplyInterjectRefusalRemainsRecoverable(t *testing.T) {
 	if a := askOf(s, todo.ID); a == nil || a.AgentReply == nil || !a.AgentReply.ToldAt.IsZero() || a.DueAt.IsZero() {
 		t.Fatalf("refused dispatch lost the pending pause: %+v", a)
 	}
-	if !strings.Contains(strings.Join(pendingKinds(s, todo.ID), ","), sigDecisionReply) {
+	if !strings.Contains(strings.Join(pendingKinds(s, todo.ID), ","), supervisequeue.SigDecisionReply) {
 		t.Fatalf("refused dispatch did not restore the decision reply: %v", pendingKinds(s, todo.ID))
 	}
 	if f.sent() != before {
 		t.Fatalf("refused dispatch recorded an assistant send: %d -> %d", before, f.sent())
 	}
-	if s.queuedFor("conv1") != 0 {
-		t.Fatalf("refused decision left a rendered notice queued: %d", s.queuedFor("conv1"))
+	if s.relays.QueueCount("conv1") != 0 {
+		t.Fatalf("refused decision left a rendered notice queued: %d", s.relays.QueueCount("conv1"))
 	}
 }
 func TestNonDecisionSupervisionStillQueuesBehindWorkingSupervisor(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	setSupervisorWorking(f)
-	g := superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "ordinary-stall", Detail: "no recent progress"}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "ordinary-stall", Detail: "no recent progress"}
 	before := f.sent()
 	dispatchSupervisionNow(t, s, g)
-	if s.queuedFor("conv1") != 1 || f.sent() != before {
-		t.Fatalf("ordinary signal bypassed the running turn: queued=%d sends=%d before=%d", s.queuedFor("conv1"), f.sent(), before)
+	if s.relays.QueueCount("conv1") != 1 || f.sent() != before {
+		t.Fatalf("ordinary signal bypassed the running turn: queued=%d sends=%d before=%d", s.relays.QueueCount("conv1"), f.sent(), before)
 	}
 }
 
@@ -133,10 +136,9 @@ func TestNonDecisionSupervisionStillQueuesBehindWorkingSupervisor(t *testing.T) 
 func TestDecisionReplyInterjectRespectsAReplacement(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	g := pendingDecisionReply(t, s, todo)
-	s.relays.mu.Lock()
-	s.relayLocked(context.Background())
-	s.relays.replacing["conv1"] = 1
-	s.relays.mu.Unlock()
+	if !s.relays.ReserveIfIdle(context.Background(), "conv1") {
+		t.Fatal("the conversation could not be given up")
+	}
 	before := f.sent()
 	dispatchSupervisionNow(t, s, g)
 	if got := f.sent(); got != before {
@@ -149,13 +151,13 @@ func TestFreshDecisionReplyShowsTheLastReview(t *testing.T) {
 	s, _, todo := decisionAgentReplyService(t)
 	g := pendingDecisionReply(t, s, todo)
 	e, ok := s.digestEntry(context.Background(), g, "")
-	if !ok || e.Kind != sigDecisionReply || e.AgentReply == nil {
+	if !ok || e.Kind != supervisequeue.SigDecisionReply || e.AgentReply == nil {
 		t.Fatalf("the decision reply's entry: %+v %v", e, ok)
 	}
-	if e.LastReview == nil || e.LastReview.Verdict != reviewNeedsUser {
+	if e.LastReview == nil || e.LastReview.Verdict != todobook.ReviewNeedsUser {
 		t.Fatalf("the entry's last review: %+v", e.LastReview)
 	}
-	last := "上次结论（" + e.LastReview.At + "）：" + reviewNeedsUser // i18n-ignore: the supervision message's own words
+	last := "上次结论（" + e.LastReview.At + "）：" + todobook.ReviewNeedsUser // i18n-ignore: the supervision message's own words
 	render := func(fresh bool) string {
 		return prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{e}, Leader: fresh, Background: fresh, Fresh: fresh})
 	}

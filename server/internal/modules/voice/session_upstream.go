@@ -136,7 +136,7 @@ func (c *conversation) connect(woken bool) error {
 		} else if c.version >= 2 {
 			ready["protocol"], ready["features"], ready["target"] = infoProtocol, features, c.target.frame()
 			if c.outboundCall != nil {
-				ready["call_id"] = c.outboundCall.callRef
+				ready["call_id"] = c.outboundCall.packet.Call
 				if line := c.outboundCall.openingLine(); line != "" {
 					ready["opening_line"] = line
 				}
@@ -232,6 +232,12 @@ func (c *conversation) startCallSession(ctx context.Context, up upLink, p *Provi
 		var started event
 		rate, err := c.startSession(ctx, up, w, p, model, upVoice, in, tools, textOnly, func(e event) { started = e })
 		if err == nil {
+			if sk := c.skydive.Load(); sk != nil {
+				if started.skydive != nil {
+					sk.UpdateCaps(*started.skydive)
+				}
+				c.sendApp(map[string]any{"type": "skydive_state", "state": sk.Snapshot()})
+			}
 			if textOnly && nonTextModalities(started.modalities) {
 				// The service started the session but echoed output modalities other than text-only: close it,
 				// remember the refusal and restart without requesting text-only output.
@@ -307,6 +313,9 @@ func (c *conversation) startSession(ctx context.Context, up upLink, w wire, p *P
 		}
 	}
 	s := session{Model: model, Voice: voice, InputRate: p.inputRate(), Instructions: instr, Tools: decls, TextOnly: textOnly}
+	if sk := c.skydive.Load(); sk != nil {
+		s.Skydive = sk.Options()
+	}
 	c.avatarToldAt(up, w, in, tools, s.Instructions)
 	if c.meeting != nil {
 		c.meetingContextToldAt(up, in, tools, arts)
@@ -549,11 +558,19 @@ func (c *conversation) toolSet() []string {
 		// go past it. The measured service hands nothing over without a tool (docs/lessons/voice.md "Other behavior").
 		// A call with the avatar whose service has looks to switch between can change them (change_look), and one whose
 		// service shows expressions can show one the user asks for (avatar_expression).
-		return c.withExpressionTool(c.withLookTool(boundTools))
+		return withSkydiveTools(c, c.withExpressionTool(c.withLookTool(boundTools)))
 	case c.role == "" || c.role == roleFull:
-		return toolNames
+		return withSkydiveTools(c, toolNames)
 	}
 	return []string{"ask_persona"}
+}
+
+// withSkydiveTools adds the co-pilot control tools only when the call negotiated Skydive.
+func withSkydiveTools(c *conversation, tools []string) []string {
+	if c.skydive.Load() == nil || len(tools) == 0 {
+		return tools
+	}
+	return slices.Concat(tools, skydiveTools)
 }
 
 // tools: the session declares function tools (a delegation comes with its call).
@@ -566,7 +583,7 @@ func (c *conversation) toolMode(tools []string) string {
 		return "meeting" // the log's word: voice/meeting has its own (meeting.go)
 	case c.target != nil && len(tools) > 0:
 		return "bound"
-	case len(tools) == len(toolNames):
+	case len(tools) == len(toolNames) || len(tools) == len(toolNames)+len(skydiveTools):
 		return "all"
 	case len(tools) > 0:
 		return "ask_persona"
@@ -804,9 +821,8 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 	case evTurnEnd:
 		wasSilenced := c.silencedTurn
 		c.dropAudio, c.cutAt, c.silencedTurn = false, time.Time{}, false
-		c.turnsEnd = true
+		c.turnsEnd, c.replying = true, false
 		c.avatarTagsReset()
-		c.replying = false
 		if c.createOwed {
 			c.createOwed = false
 			go c.sendUp(gen, responseCreate)
@@ -821,9 +837,7 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 			wasCut := c.ttsDropText || (e.id != "" && e.id == c.ttsCutReply)
 			hadTurn := c.ttsReplyHadTurn || c.ttsCurGen != 0
 			c.endTTSTextLocked()
-			c.ttsReplyHadTurn = false
-			c.ttsDropText = false
-			c.ttsCutReply = ""
+			c.ttsReplyHadTurn, c.ttsDropText, c.ttsCutReply = false, false, ""
 			if !hadTurn && !wasCut && !wasSilenced && e.id != "" && e.id == c.reply && !c.replyVoiced {
 				c.markSilentLocked(e.id)
 			}
@@ -950,21 +964,25 @@ func (c *conversation) handleLocked(gen int, e event) []byte {
 func (c *conversation) sendUp(gen int, frames ...any) bool {
 	c.mu.Lock()
 	up, cur, ready := c.up, c.gen, c.ready
-	if ready && up != nil && (gen < 0 || gen == cur) && c.replying {
-		// A response.create while a reply is under way is refused: it goes when that reply is over (evTurnEnd).
-		frames = slices.DeleteFunc(slices.Clone(frames), func(f any) bool {
-			if isResponseCreate(f) {
-				c.createOwed = true
-				return true
-			}
-			return false
-		})
-	}
 	c.mu.Unlock()
 	if !ready || up == nil || (gen >= 0 && gen != cur) {
 		return false
 	}
 	for _, f := range frames {
+		if isResponseCreate(f) {
+			c.mu.Lock()
+			ok, rep := c.ready && c.up == up && c.gen == cur, c.replying
+			if ok && rep { // deferred until evTurnEnd only after preceding frames succeed
+				c.createOwed = true
+			}
+			c.mu.Unlock()
+			if !ok {
+				return false
+			}
+			if rep {
+				continue
+			}
+		}
 		if err := c.writeUp(up, f); err != nil {
 			return false
 		}
@@ -1003,9 +1021,7 @@ func (c *conversation) lost(gen int, why error) {
 	}
 	if c.reconnects >= maxReconnects {
 		if c.tts != nil {
-			c.ttsDropText = false
-			c.ttsCutReply = ""
-			c.ttsCutAt = time.Time{}
+			c.ttsDropText, c.ttsCutReply, c.ttsCutAt = false, "", time.Time{}
 			c.cancelTTSLocked(false)
 		}
 		c.closeReply(true)
@@ -1023,8 +1039,7 @@ func (c *conversation) lost(gen int, why error) {
 	}
 	c.reconnects++
 	c.count(func(l *callLog) { l.reconnects++ })
-	c.gen++
-	c.ready = false
+	c.gen, c.ready = c.gen+1, false
 	c.cancelMeetingHoldingLocked()
 	c.cancelUnvoicedHoldingTurnLocked()
 	c.replying, c.createOwed = false, false // that session's reply, and what waited on it
@@ -1037,8 +1052,7 @@ func (c *conversation) lost(gen int, why error) {
 	clear(c.unacked) // that session's: an ack or refusal of it never comes
 	c.pace.drop(time.Now())
 	if c.tts != nil {
-		c.ttsDropText = false
-		c.ttsCutReply = ""
+		c.ttsDropText, c.ttsCutReply = false, ""
 		c.cancelTTSLocked(false)
 	}
 	c.clearApp()

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -40,20 +41,20 @@ func TestCodex175RateLimitRestingRefusalAndStaleAnswer(t *testing.T) {
 				}
 				return false
 			})
-			err := n.send(t.Context(), cxID, "Continue checking", nil, sendOpts{})
+			err := n.sender().Send(t.Context(), cxID, "Continue checking", nil, inputwire.SendOptions{})
 			code, data := refusalOf(t, err)
 			if code != screen.DialogOpen || data["dialog"] != "Approaching rate limits" || data["session_id"] != cxID || data["delivered"] != "none" || !strings.Contains(err.Error(), cxID) {
 				t.Fatalf("refusal: %v %v", err, data)
 			}
 			d := screen.ParseDialog(text)
 			for _, o := range d.Options {
-				keys, _, err := n.dialogKeys(t.Context(), cxID, d.Rev, o.Key)
+				_, keys, _, err := n.dialogKeys(t.Context(), cxID, d.Rev, o.Key)
 				if err != nil || strings.Join(keys, ",") != o.Key {
 					t.Fatalf("choice %s: %v %v", o.Key, keys, err)
 				}
 			}
 			f.setScreen(cxPane, strings.ReplaceAll(text, "example-mini", "different-model"))
-			if _, _, err := n.dialogKeys(t.Context(), cxID, d.Rev, "3"); refusalCode(err) != screen.PromptChanged {
+			if _, _, _, err := n.dialogKeys(t.Context(), cxID, d.Rev, "3"); refusalCode(err) != screen.PromptChanged {
 				t.Fatalf("stale answer: %v", err)
 			}
 			f.setScreen(cxPane, cxBox(screen.CodexPlaceholder))

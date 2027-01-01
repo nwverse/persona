@@ -359,7 +359,8 @@ func ApplyRuntimeRowCapabilities(s *proto.Session, rt, agent, cursorAgent, paseo
 	if !modes {
 		s.Efforts = nil
 	}
-	claudeModes := modes && runtimereg.Modes(modesCap, rt, agent, *s, subagentSep, paseoRuntimeID)
+	// Antigravity Desktop switches between its own approval and Turbo alone, never Claude Code's modes or an effort.
+	claudeModes := modes && rt != AgyDesktopRuntimeID && agent != AgyDesktopRuntimeID && runtimereg.Modes(modesCap, rt, agent, *s, subagentSep, paseoRuntimeID)
 	permissionModes := own.PermissionModes
 	if !modes || (claudeModes && s.Agent != agyAgentID && agent != agyAgentID &&
 		s.Agent != cursorAgent && agent != cursorAgent) {
@@ -398,6 +399,9 @@ func ApplyRuntimeRowCapabilities(s *proto.Session, rt, agent, cursorAgent, paseo
 			(s.Status == proto.StatusIdle || s.Status == proto.StatusDone),
 		PermissionModes: permissionModes,
 		StopCause:       own.StopCause,
+	}
+	if localAgy && canSend && !sub && !s.Archived && !s.Starting && len(own.RestartInputHash) == 64 {
+		rowCaps.RestartInputHash = own.RestartInputHash
 	}
 	if own.StopCause != "" {
 		setStopCause(s.SessionID, own.StopCause)
@@ -457,6 +461,7 @@ func NormalizeRuntimeRows(list []proto.Session, panes map[string]string, prevUpd
 			continue
 		}
 		seen[s.SessionID] = true
+		s.SetRestartGone(false) // only node restart classification may attest RestartGone
 		if (s.Status == proto.StatusWorking || s.Status == proto.StatusIdle || s.Status == proto.StatusDone) &&
 			(s.State == proto.StateNeedsYou || s.PendingInteractions > 0) {
 			s.Status = proto.StatusBlocked
@@ -624,8 +629,13 @@ func ResolveAskCwd(rowCwd, stateCwd, rawCwd, home string) (sessionCwd, execCwd, 
 	return sessionCwd, execCwd, raw
 }
 
-// ResolveAskCardIdentity fills the interaction's display agent/label from the handshake and the live row.
-func ResolveAskCardIdentity(ix *proto.Interaction, helloAgent, helloName, runtimeID string, hasRow bool, row proto.Session) {
+// ResolveAskCardIdentity fills the interaction's display agent/label from the handshake and the live row. The bot it says
+// it is from stands only where the runtime runs the bots (ofBots: it is the built-in Orca bridge that runs now): any other
+// could pass for a bot in the Inbox.
+func ResolveAskCardIdentity(ix *proto.Interaction, helloAgent, helloName, runtimeID string, ofBots, hasRow bool, row proto.Session) {
+	if ix.Bot = ix.Bot.Sanitized(); !ofBots {
+		ix.Bot = nil
+	}
 	agent, label := helloAgent, helloName
 	if agent == "" {
 		agent = runtimeID
@@ -1010,4 +1020,52 @@ func CommandGateOutcomeResolution(
 		return CommandGateDenyResolution(pending, dismiss, userDenied, approvalID, reasonCode, reason, userNote, writeBoundaryReason), true
 	}
 	return CommandGateBypassDecision(continueApprovalID, isInbox, nonGuest, nodeMode, rowMode, requestMode)
+}
+
+// Independent-turn evidence is part of the runtime session-row projection.
+type observedTurns map[string]int
+
+// IndependentTurns captures evidence before normalization compacts the list in place.
+// Only a local runtime supporting a native probe can make this assertion.
+func IndependentTurns(list []proto.Session, eligible bool) observedTurns {
+	if !eligible {
+		return nil
+	}
+	var ids observedTurns
+	for i := range list {
+		s := &list[i]
+		if s.Capabilities != nil && s.Capabilities.IndependentTurn && s.Status == proto.StatusWorking &&
+			!s.StartedByPersona && !s.Assistant && s.SessionID != "" {
+			if ids == nil {
+				ids = make(observedTurns)
+			}
+			ids[s.SessionID] = 0
+		}
+	}
+	// Never let a duplicate id transfer evidence to a different row.
+	if len(ids) > 0 {
+		for i := range list {
+			id := list[i].SessionID
+			if _, ok := ids[id]; ok {
+				ids[id]++
+			}
+		}
+	}
+	return ids
+}
+
+// Apply restores evidence to the normalized rows without mutating shared capabilities.
+func (ids observedTurns) Apply(out *[]proto.Session) {
+	if len(ids) == 0 {
+		return
+	}
+	rows := *out
+	for i := range rows {
+		s := &rows[i]
+		if ids[s.SessionID] == 1 && s.Capabilities != nil && s.Status == proto.StatusWorking && !s.StartedByPersona && !s.Assistant {
+			caps := *s.Capabilities
+			caps.IndependentTurn = true
+			s.Capabilities = &caps
+		}
+	}
 }

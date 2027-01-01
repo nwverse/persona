@@ -74,38 +74,43 @@ function hoistedVarBindsName(root, name) {
   return found;
 }
 
-// True when `local` is bound by a lexical or hoisted value declaration in an enclosing scope
-// between `node` and the `SourceFile`, shadowing any file-level import of the same name.
-function isShadowed(node, local) {
+// The nearest enclosing scope, up to the `SourceFile`, whose lexical or hoisted value declaration binds `local`;
+// null when nothing in this file declares it (an import, or an unknown name).
+function bindingScope(node, local) {
   const name = local.split(".")[0];
-  if (!name) return false;
+  if (!name) return null;
   for (let child = node, parent = node.parent; parent; child = parent, parent = parent.parent) {
     if (ts.isBlock(parent) || ts.isModuleBlock(parent) || ts.isSourceFile(parent)) {
-      if (statementsBindName(parent.statements, name)) return true;
-      if (ts.isSourceFile(parent) && hoistedVarBindsName(parent, name)) return true;
+      if (statementsBindName(parent.statements, name)) return parent;
+      if (ts.isSourceFile(parent) && hoistedVarBindsName(parent, name)) return parent;
     } else if (ts.isCaseBlock(parent)) {
-      if (parent.clauses.some(clause => statementsBindName(clause.statements, name))) return true;
+      if (parent.clauses.some(clause => statementsBindName(clause.statements, name))) return parent;
     } else if (ts.isCatchClause(parent)) {
-      if (parent.variableDeclaration && bindsName(parent.variableDeclaration.name, name)) return true;
+      if (parent.variableDeclaration && bindsName(parent.variableDeclaration.name, name)) return parent;
     } else if ((ts.isForStatement(parent) || ts.isForInStatement(parent) || ts.isForOfStatement(parent)) &&
                parent.initializer && ts.isVariableDeclarationList(parent.initializer)) {
-      if (parent.initializer.declarations.some(decl => bindsName(decl.name, name))) return true;
+      if (parent.initializer.declarations.some(decl => bindsName(decl.name, name))) return parent;
     } else if (valueFunctionLike(parent)) {
       if ((ts.isFunctionDeclaration(parent) || ts.isFunctionExpression(parent)) &&
           child !== parent.name && parent.name?.text === name) {
-        return true;
+        return parent;
       }
-      if (parent.parameters?.some(param => bindsName(param.name, name))) return true;
-      if (parent.body && ts.isBlock(parent.body) && hoistedVarBindsName(parent.body, name)) return true;
+      if (parent.parameters?.some(param => bindsName(param.name, name))) return parent;
+      if (parent.body && ts.isBlock(parent.body) && hoistedVarBindsName(parent.body, name)) return parent;
     } else if (ts.isClassLike(parent)) {
-      if (child !== parent.name && parent.name?.text === name) return true;
+      if (child !== parent.name && parent.name?.text === name) return parent;
     } else if (ts.isClassStaticBlockDeclaration(parent)) {
-      if (hoistedVarBindsName(parent.body, name)) return true;
+      if (hoistedVarBindsName(parent.body, name)) return parent;
     } else if (ts.isModuleDeclaration(parent)) {
-      if (child !== parent.name && ts.isIdentifier(parent.name) && parent.name.text === name) return true;
+      if (child !== parent.name && ts.isIdentifier(parent.name) && parent.name.text === name) return parent;
     }
   }
-  return false;
+  return null;
+}
+
+// True when such a declaration shadows any file-level import of the same name.
+function isShadowed(node, local) {
+  return Boolean(bindingScope(node, local));
 }
 
 function ref(node) {
@@ -413,23 +418,107 @@ function placementBindings(source, constants) {
   return out;
 }
 
-// Map each returned projection field to the entry constant whose visibility drives it.
-// Matches the conservative shape `{ field: vis.get(ENTRY_CONST) !== "hidden" }` and
-// direct boolean returns; anything less specific yields no claim (fail closed).
-// Also returns the set of project* builder names found in the module.
+// Whether an assignment target is `name`, a field of it, or a destructuring pattern that holds either.
+function targets(target, name) {
+  target = unwrap(target);
+  if (!target) return false;
+  if (ts.isObjectLiteralExpression(target))
+    return target.properties.some(field => targets(field.initializer ?? field.expression ?? field.name, name));
+  if (ts.isArrayLiteralExpression(target)) return target.elements.some(element => targets(element, name));
+  if (ts.isSpreadElement(target)) return targets(target.expression, name);
+  if (ts.isBinaryExpression(target)) return targets(target.left, name); // `target = default`
+  return ref(ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target) ? target.expression : target) === name;
+}
+
+// Whether a subtree replaces `name` or writes a field of the object it holds: any assignment form, destructuring
+// included, or Object.assign.
+function writesTo(root, name) {
+  if (ts.isBinaryExpression(root) && root.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      root.operatorToken.kind <= ts.SyntaxKind.LastAssignment && targets(root.left, name)) return true;
+  if (ts.isCallExpression(root) && ref(root.expression) === "Object.assign" && ref(root.arguments[0]) === name) return true;
+  return Boolean(ts.forEachChild(root, child => writesTo(child, name)));
+}
+
+// The same for the scope that declares `name`, also through a direct alias (`const flags = name`) declared beside it.
+// One hop only; an alias that is just read changes nothing.
+function changedIn(scope, name) {
+  return writesTo(scope, name) || (scope.statements ?? scope.body?.statements ?? []).filter(ts.isVariableStatement)
+    .flatMap(s => [...s.declarationList.declarations])
+    .some(d => ts.isIdentifier(d.name) && d.initializer && ref(d.initializer) === name && writesTo(scope, d.name.text));
+}
+
+// The initializer of the `const name` that `at` reads. A parameter, `let`, destructured or imported name has none, and
+// neither has an object whose fields are written after construction.
+function constInitializer(at, name) {
+  const scope = bindingScope(at, name);
+  const item = (scope?.statements ?? []).filter(s => ts.isVariableStatement(s) && s.declarationList.flags & ts.NodeFlags.Const)
+    .flatMap(s => [...s.declarationList.declarations]).find(d => ts.isIdentifier(d.name) && d.name.text === name);
+  return item && !changedIn(scope, name) ? unwrap(item.initializer) : undefined;
+}
+
+// The entry constant a positive visibility comparison reads: `vis.get(ENTRY) !== "hidden"`, `=== "pinned"`,
+// `=== "more"`, the same with a `?? "<visibility>"` default, or an `||` of these on one entry. `coldVisible` says the
+// default itself shows the entry. Any other expression, including `=== "hidden"` and `!== "more"`, proves nothing.
+function visibilityGate(node) {
+  node = unwrap(node);
+  if (!node || !ts.isBinaryExpression(node)) return null;
+  const operator = node.operatorToken.kind;
+  if (operator === ts.SyntaxKind.BarBarToken) {
+    const left = visibilityGate(node.left), right = visibilityGate(node.right);
+    return left && right && left.entry === right.entry
+      ? { entry: left.entry, coldVisible: left.coldVisible || right.coldVisible } : null;
+  }
+  const literal = unwrap(node.right);
+  if (!ts.isStringLiteralLike(literal)) return null;
+  const shows = operator === ts.SyntaxKind.ExclamationEqualsEqualsToken && literal.text === "hidden" ? text => text !== "hidden"
+    : operator === ts.SyntaxKind.EqualsEqualsEqualsToken && ["pinned", "more"].includes(literal.text) ? text => text === literal.text
+    : null;
+  let call = unwrap(node.left), coldVisible = false;
+  if (ts.isBinaryExpression(call) && call.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
+    const missing = unwrap(call.right);
+    if (!ts.isStringLiteralLike(missing) || !["hidden", "pinned", "more"].includes(missing.text)) return null;
+    coldVisible = Boolean(shows?.(missing.text));
+    call = unwrap(call.left);
+  }
+  if (!shows || !ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression) ||
+      call.expression.name.text !== "get" || call.arguments.length !== 1 || !ts.isIdentifier(call.arguments[0])) return null;
+  // A local declaration under the constant's name compares some other entry.
+  const entry = call.arguments[0], scope = bindingScope(entry, entry.text);
+  return !scope || ts.isSourceFile(scope) ? { entry: entry.text, coldVisible } : null;
+}
+
+// Map each `project*` builder to its returned fields and the entry constant whose visibility drives each one. The
+// fields come from the builder's final return. Every early return, an object literal or a constant holding one, must
+// give a field `false` or the same comparison; otherwise that path may show the entry and the field is `coldVisible`.
 function projectionGates(source) {
   const gates = Object.create(null);
-  const builders = new Set();
+  function fields(expression) {
+    let value = unwrap(expression);
+    if (value && ts.isIdentifier(value)) value = constInitializer(value, value.text);
+    let out = Object.create(null);
+    if (!value || !ts.isObjectLiteralExpression(value)) return out;
+    for (const member of value.properties) {
+      // An object spread or a computed name may replace every field before it.
+      if (!member.name || ts.isComputedPropertyName(member.name)) { out = Object.create(null); continue; }
+      const field = ts.isPropertyAssignment(member) ? unwrap(member.initializer) : null;
+      out[member.name.text] = field?.kind === ts.SyntaxKind.FalseKeyword ? { entry: "" } : visibilityGate(field);
+    }
+    return out;
+  }
   function scan(fn, name) {
-    if (!fn || !fn.body) return;
-    if (name) builders.add(name);
-    for (const ret of fn.body.statements) {
-      if (!ts.isReturnStatement(ret) || !ret.expression || !ts.isObjectLiteralExpression(ret.expression)) continue;
-      for (const member of ret.expression.properties) {
-        if (!ts.isPropertyAssignment(member) || !member.name.text) continue;
-        const entryConst = visibilityEntryConst(unwrap(member.initializer));
-        if (entryConst) gates[member.name.text] = entryConst;
-      }
+    if (!fn.body || !ts.isBlock(fn.body)) return;
+    const final = fn.body.statements.find(ts.isReturnStatement);
+    const early = [];
+    const visit = node => {
+      if (ts.isReturnStatement(node)) { if (node !== final) early.push(fields(node.expression)); }
+      else if (!valueFunctionLike(node)) ts.forEachChild(node, visit);
+    };
+    visit(fn.body);
+    gates[name] = Object.create(null);
+    for (const [field, gate] of Object.entries(fields(final?.expression))) {
+      if (!gate?.entry) continue;
+      const cold = early.some(path => !path[field] || path[field].coldVisible || path[field].entry && path[field].entry !== gate.entry);
+      gates[name][field] = { entry: gate.entry, coldVisible: gate.coldVisible || cold };
     }
   }
   for (const statement of source.statements) {
@@ -437,88 +526,81 @@ function projectionGates(source) {
       scan(statement, statement.name.text);
     } else if (ts.isVariableStatement(statement)) {
       for (const item of statement.declarationList.declarations) {
-        if (!/^project/.test(item.name.text)) continue;
         const init = unwrap(item.initializer);
-        if (init && functionNode(init)) scan(init, item.name.text);
+        if (ts.isIdentifier(item.name) && /^project/.test(item.name.text) && init && functionNode(init)) scan(init, item.name.text);
       }
     }
   }
-  return { gates, builders: [...builders] };
+  return gates;
 }
 
-// `const p = projectXxx(...)` or `const p = useMemo(() => projectXxx(...), deps)` maps a
-// projection result variable to its builder function. The binding usually lives inside a
-// component body, so walk the whole tree. Only the direct, static shapes are accepted.
-function projectionVariables(source) {
-  const vars = Object.create(null);
-  function builderName(init) {
-    init = unwrap(init);
-    if (!init) return "";
-    if (ts.isCallExpression(init) && /^project/.test(ref(init.expression))) return ref(init.expression);
-    if (ts.isCallExpression(init) && /^(React\.)?useMemo$/.test(ref(init.expression))) {
-      const factory = unwrap(init.arguments[0]);
-      if (factory && functionNode(factory) && factory.body && ts.isBlock(factory.body)) {
-        const ret = factory.body.statements.find(s => ts.isReturnStatement(s));
-        if (ret && ret.expression) return builderName(ret.expression);
-      } else if (factory && functionNode(factory)) {
-        return builderName(factory.body);
-      }
+// The projection builder whose result `name` holds where `at` reads it: the nearest declaration must be
+// `const p = projectXxx(...)`, a `useMemo` whose factory does nothing but return that call, or a prop forwarding one.
+function projectionBuilder(at, name) {
+  return builderCall(at, name) || forwardedBuilder(bindingScope(at, name), name);
+}
+
+function builderCall(at, name) {
+  let value = constInitializer(at, name);
+  if (value && ts.isCallExpression(value) && /^(React\.)?useMemo$/.test(ref(value.expression))) {
+    const factory = unwrap(value.arguments[0]);
+    let body = factory && functionNode(factory) ? factory.body : undefined;
+    if (body && ts.isBlock(body)) {
+      const [only, ...rest] = body.statements;
+      body = !rest.length && only && ts.isReturnStatement(only) ? only.expression : undefined;
     }
-    return "";
+    value = unwrap(body);
   }
-  function visit(node) {
-    if (ts.isVariableDeclaration(node) && node.initializer) {
-      const name = builderName(node.initializer);
-      if (name) vars[node.name.text] = name;
+  const builder = value && ts.isCallExpression(value) ? ref(value.expression) : "";
+  return /^project/.test(builder) && !isShadowed(value, builder) ? builder : "";
+}
+
+// One hop into a component private to this file: `name` is its own destructured prop, and every reference to the
+// component is a JSX mount that passes a variable holding the same builder's result there.
+function forwardedBuilder(component, name) {
+  if (!component || !ts.isFunctionDeclaration(component) || !component.name || component.modifiers ||
+      !ts.isSourceFile(component.parent) || changedIn(component, name)) return "";
+  const pattern = component.parameters[0]?.name;
+  const prop = pattern && ts.isObjectBindingPattern(pattern) && pattern.elements.find(element => ref(element.name) === name);
+  if (!prop || prop.propertyName || prop.initializer || prop.dotDotDotToken) return "";
+  const found = new Set();
+  const visit = node => {
+    if (ts.isIdentifier(node) && node.text === component.name.text && node !== component.name && !ts.isJsxClosingElement(node.parent)) {
+      const mount = node.parent;
+      const direct = ts.isJsxOpeningLikeElement(mount) && !mount.attributes.properties.some(ts.isJsxSpreadAttribute);
+      const value = direct ? props(mount)[name] : undefined;
+      found.add(value && ts.isIdentifier(value) ? builderCall(value, value.text) : "");
     }
     ts.forEachChild(node, visit);
-  }
-  visit(source);
-  return vars;
+  };
+  visit(component.parent);
+  return found.size === 1 ? [...found][0] : "";
 }
 
 // Extract the projection gate from a JSX visibility condition. A credited control
 // must contain a POSITIVE `projectionVar.field` clause; other business clauses
 // (e.g. `taskId && …`) are allowed because they are necessary data preconditions.
 // A negated projection clause would show a hidden-by-default entry and is rejected;
-// a condition with no projection clause yields null (fail closed).
-function conditionProjectionField(condition, vars) {
+// a condition with no projection clause yields null (fail closed). `terms` holds the
+// same condition as expressions: the variable is resolved where its clause reads it.
+function conditionProjectionField(node, condition, terms) {
   const pieces = condition.split("&&").map(p => p.trim()).filter(Boolean);
+  const clauses = terms.flatMap(term => [...conjuncts(term)]);
   let found = null;
   for (const piece of pieces) {
     // A bare literal boolean clause is a constant widening/narrowing (e.g.
     // `true && projected.x`): the gate is no longer a faithful projection condition.
     if (piece === "true" || piece === "false") return null;
     const match = piece.match(/^(!?)\s*([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\b$/);
-    if (!match || !vars[match[2]]) continue;
-    const claim = { var: match[2], field: match[3], project: vars[match[2]], negated: match[1] === "!" };
-    if (claim.negated) return { ...claim, negated: true };
-    found = claim;
+    if (!match) continue;
+    const negated = match[1] === "!";
+    const at = negated ? node : clauses.find(clause => ref(clause) === match[2] + "." + match[3]);
+    const project = at && projectionBuilder(at, match[2]);
+    if (!project) continue;
+    found = { var: match[2], field: match[3], project, negated };
+    if (negated) return found;
   }
   return found;
-}
-
-function visibilityEntryConst(node) {
-  node = unwrap(node);
-  if (!node) return "";
-  // vis.get(ENTRY) !== "hidden" / === "pinned" etc.
-  if (ts.isBinaryExpression(node)) {
-    const left = unwrap(node.left);
-    if (ts.isCallExpression(left) && ts.isPropertyAccessExpression(left.expression) &&
-        left.expression.name.text === "get" && left.arguments.length === 1) {
-      const arg = left.arguments[0];
-      return ts.isIdentifier(arg) ? arg.text : "";
-    }
-    return visibilityEntryConst(node.left) || visibilityEntryConst(node.right);
-  }
-  if (ts.isCallExpression(node)) {
-    const callee = node.expression;
-    if (ts.isPropertyAccessExpression(callee) && callee.name.text === "get" && node.arguments.length === 1) {
-      const arg = node.arguments[0];
-      return ts.isIdentifier(arg) ? arg.text : "";
-    }
-  }
-  return "";
 }
 
 function placementBinding(source, binding, regionId) {
@@ -647,9 +729,10 @@ function canonicalCondition(fileName, text) {
   return kept.join(" && ");
 }
 
-function visibility(node, bannerGates, split = false) {
+function visibility(node, bannerGates, split = false, terms = []) {
   const conditions = [];
   function positive(expr, suffix = "") {
+    terms.push(expr);
     for (const term of split ? conjuncts(expr) : [expr]) {
       conditions.push(compact(term) + suffix);
       if (bannerGates && ts.isPropertyAccessExpression(term) && ref(term.expression) === "chromePlacements")
@@ -928,7 +1011,6 @@ function discover(source, imports, line, offers, config, facts = {}) {
   const entries = [], filters = [];
   const claimedPlacements = new Set();
   const helperCache = new Map();
-  const projectionVars = facts.projectionVars || {};
   const lists = /(?:actions?|tools?|buttons?|filters?|options?|tabs?|shortcuts?|menus?|menuItems|commands?|categories|badges?|features?|toolbar|overflow)$/i;
   const component = /(?:Button|Toggle|Switch|Shortcut|MenuItem|Action|Link|Badge|FilterChip|Launcher)$/;
   const uiObjectRole = /Menu|quit|close|reload|toggleDevTools|^(?:button|switch|link|menuitem|option|dialog|alertdialog|status|alert|banner|root-overlay)$/i;
@@ -1028,26 +1110,20 @@ function discover(source, imports, line, offers, config, facts = {}) {
       (slot ? ref(opening(slot).tagName) : "");
     const guard = ["visible", "hidden", "when", "show"].find(name => fields[name]);
     const bannerGates = banner ? [] : undefined;
-    const gates = visibility(node, bannerGates, Boolean(banner) || kind === "message action");
+    const terms = guard && guard !== "hidden" ? [fields[guard]] : [];
+    const gates = visibility(node, bannerGates, Boolean(banner) || kind === "message action", terms);
     const condition = [gates, guard && guard + "=" + compact(fields[guard])].filter(Boolean).join(" && ");
     const mark = rows && jsx(node) && (kind === "mount" || kind.endsWith("Badge"))
       ? rowMark(node, rows, condition, claimedPlacements) : undefined;
     const entry = { kind, id: id || value, owner: supplier || ref(owner?.name), position, condition, mark, banner, bannerGates,
-      target: operation(fields), local, line: line(node) };
+      target: operation(fields), local, line: line(node), start: node.getStart(source) };
     if (mark && inPlaceTitleEditor(node, localFunctions ??= bindings(source).functions)) entry.inPlaceTitle = true;
     const helper = helperInfo(node);
     if (helper) entry.helper = helper;
     // Cross-file projection correspondence is closed in Python from the parsed
     // binding module. Here we only record the raw references the checker can prove.
-    const attr = fields["data-ui-placement"] ?? fields.placementId;
-    if (attr) {
-      const claim = {};
-      if (ts.isIdentifier(attr)) claim.placementConst = attr.text;
-      else if (ts.isStringLiteralLike(attr)) claim.placementLiteral = attr.text;
-      const gate = conditionProjectionField(condition, projectionVars);
-      if (gate) claim.gate = gate;
-      if (Object.keys(claim).length) entry.projectionRef = claim;
-    }
+    const claim = placementClaim(node, fields, condition, terms);
+    if (claim) entry.projectionRef = claim;
     // Data-driven repetition: a JSX mount returned inside a .map() callback with a
     // stable member/string key is an instance of one component definition, not a new
     // control. A bare index key or a static duplicate is not credited by the checker.
@@ -1065,6 +1141,21 @@ function discover(source, imports, line, offers, config, facts = {}) {
       if (sample) entries.at(-1).previewSample = sample;
     }
   }
+  // The raw placement reference (imported constant or literal) and projection gate of one control. A menu item object
+  // names its entry in `placementId`; one carrying the DOM attribute still occupies an entry but never gets a gate.
+  function placementClaim(node, fields, condition, terms) {
+    const object = ts.isObjectLiteralExpression(node);
+    const dom = fields["data-ui-placement"], attr = object ? fields.placementId ?? dom : dom ?? fields.placementId;
+    const claim = {};
+    // A local declaration under the imported constant's name is another value.
+    const scope = attr && ts.isIdentifier(attr) && bindingScope(node, attr.text);
+    if (attr && ts.isIdentifier(attr) && (!scope || scope === source)) claim.placementConst = attr.text;
+    else if (attr && ts.isStringLiteralLike(attr)) claim.placementLiteral = attr.text;
+    else return null;
+    const gate = object && dom ? null : conditionProjectionField(node, condition, terms);
+    if (gate) claim.gate = gate;
+    return claim;
+  }
   // Find the nearest <select data-ui-placement=…> container of an <option>. Options
   // carry no independent operation here; they are enumeration data of the selector.
   // Returns the placement reference shape (const/literal) or null when unverifiable.
@@ -1073,16 +1164,10 @@ function discover(source, imports, line, offers, config, facts = {}) {
       if (jsx(p)) {
         const tag = ref(opening(p).tagName);
         if (tag === "select") {
-          const sf = props(p);
-          const attr = sf["data-ui-placement"] ?? sf.placementId;
-          if (!attr) return null;
-          const claim = {};
-          if (ts.isIdentifier(attr)) claim.placementConst = attr.text;
-          else if (ts.isStringLiteralLike(attr)) claim.placementLiteral = attr.text;
-          else return null;
-          const gate = conditionProjectionField(visibility(p), projectionVars);
-          if (gate) claim.gate = gate;
-          return claim;
+          const terms = [];
+          const claim = placementClaim(p, props(p), visibility(p, undefined, false, terms), terms);
+          // Every option reports the same container, so the selector occupies its entry once.
+          return claim && { ...claim, containerStart: p.getStart(source) };
         }
       }
       // A .map() callback is data repetition inside the same selector, so cross it.
@@ -1309,6 +1394,25 @@ function discover(source, imports, line, offers, config, facts = {}) {
       }
     }
     return "";
+  }
+  // The only spread the guard may treat as a wrapper around credited menu objects:
+  // `...(p.showXxx ? [{ placementId: CONST, … }] : [])`, optionally with more top-level `&&` clauses. Objects exist only
+  // in the true branch, and each has statically named fields, so nothing can replace its placement.
+  function spreadObjectInfo(spread) {
+    const choice = unwrap(spread.expression);
+    if (!ts.isConditionalExpression(choice)) return null;
+    const shown = unwrap(choice.whenTrue), hidden = unwrap(choice.whenFalse);
+    if (!ts.isArrayLiteralExpression(shown) || !ts.isArrayLiteralExpression(hidden) ||
+        !shown.elements.length || hidden.elements.length) return null;
+    const objects = shown.elements.map(unwrap);
+    for (const object of objects) {
+      if (!ts.isObjectLiteralExpression(object) ||
+          object.properties.some(field => !field.name || ts.isComputedPropertyName(field.name))) return null;
+      const fields = props(object);
+      if (!fields.placementId || fields["data-ui-placement"]) return null;
+    }
+    return { starts: objects.map(object => object.getStart(source)),
+      gates: [...conjuncts(choice.condition)].filter(ts.isPropertyAccessExpression).map(ref) };
   }
   // A projected list can be bypassed without adding a button. Keep its source and
   // compare launches separately so a second call in an existing handler counts too.
@@ -1559,6 +1663,7 @@ function discover(source, imports, line, offers, config, facts = {}) {
     );
   }
   function visit(node) {
+    const firstFilter = filters.length;
     if (checkRoots) rootEntry(node);
     if (config.moduleHosts && (moduleHost || feature || ts.isCallExpression(node))) moduleEntry(node);
     if (composer && ts.isVariableDeclaration(node) && ref(node.name) === "toolbar" && ref(node.initializer) === "composerPlacements.inComposer")
@@ -1659,9 +1764,11 @@ function discover(source, imports, line, offers, config, facts = {}) {
             (rowFields.key || rowFields.id) &&
             (rowFields.title || rowFields.label || rowFields.name);
           if (ts.isStringLiteralLike(item) || ts.isIdentifier(item) || ts.isPropertyAccessExpression(item) ||
-              ts.isCallExpression(item) || ts.isSpreadElement(item) || isRow)
+              ts.isCallExpression(item) || ts.isSpreadElement(item) || isRow) {
             add(item, "item " + list, isRow ? rowFields : {},
                 target(ts.isSpreadElement(item) ? item.expression : item), "", isRow ? list : "");
+            if (ts.isSpreadElement(item)) entries.at(-1).spread = spreadObjectInfo(item);
+          }
         }
       }
     }
@@ -1707,6 +1814,9 @@ function discover(source, imports, line, offers, config, facts = {}) {
       if (name.endsWith(".concat") && /ordered|sorted|\.sort\(|placement/i.test(compact(node.expression)))
         for (const item of node.arguments) add(item, "after ordering", {}, target(item));
     }
+    if (facts.filter) {
+      for (let i = firstFilter; i < filters.length; i++) facts.filter(node, filters[i]);
+    }
     ts.forEachChild(node, visit);
     // Count a placed text span only if no nested mark claimed its placement.
     if (rows && jsx(node) && ref(opening(node).tagName) === "span") {
@@ -1719,7 +1829,260 @@ function discover(source, imports, line, offers, config, facts = {}) {
   return { entries, filters, overlays, contributions };
 }
 
-function analyze(path, text, config, optional, files = { [path]: text }, cache = new Map()) {
+const containsNode = (parent, node) => parent && parent.pos <= node.pos && node.end <= parent.end;
+
+// Follow only literal fields and slots whose destination is known. A default expression
+// belongs to its own binding even when the value being destructured is opaque.
+function destructuredOwner(pattern, initExpr, node) {
+  const nested = pattern.elements.find(item => containsNode(item, node));
+  if (nested && ts.isBindingElement(nested)) {
+    if (!ts.isIdentifier(nested.name)) return destructuredOwner(nested.name, nested.initializer, node);
+    return containsNode(nested.initializer, node) ? nested : undefined;
+  }
+  const init = unwrap(initExpr);
+  if (!init) return;
+  if (ts.isObjectBindingPattern(pattern) && ts.isObjectLiteralExpression(init)) {
+    const field = init.properties.find(item => containsNode(item, node));
+    if (!field || !(ts.isPropertyAssignment(field) || ts.isMethodDeclaration(field))) return;
+    const staticKey = key => ts.isIdentifier(key) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key);
+    if (!staticKey(field.name) || init.properties.some(other => other !== field &&
+        (ts.isSpreadAssignment(other) || !staticKey(other.name) || other.name.text === field.name.text))) return;
+    const elem = pattern.elements.find(item => !item.dotDotDotToken && staticKey(item.propertyName ?? item.name) &&
+      (item.propertyName ?? item.name).text === field.name.text);
+    if (!elem) return;
+    if (ts.isIdentifier(elem.name)) return elem;
+    if (ts.isPropertyAssignment(field)) return destructuredOwner(elem.name, field.initializer, node);
+  }
+  if (ts.isArrayBindingPattern(pattern) && ts.isArrayLiteralExpression(init)) {
+    const idx = init.elements.findIndex(item => containsNode(item, node));
+    const elem = pattern.elements[idx];
+    if (!elem || ts.isOmittedExpression(elem) || init.elements.slice(0, idx + 1).some(ts.isSpreadElement) ||
+        pattern.elements.slice(0, idx + 1).some(item => item.dotDotDotToken)) return;
+    return ts.isIdentifier(elem.name) ? elem : destructuredOwner(elem.name, init.elements[idx], node);
+  }
+}
+
+function valueOwner(owner, node) {
+  return ts.isVariableDeclaration(owner) && !ts.isIdentifier(owner.name)
+    ? destructuredOwner(owner.name, owner.initializer, node) : owner;
+}
+
+// Split proofs are requested only for a lost filter and a possible new file. Bind one snapshot
+// blob at a time. The checker supplies lexical identity (including shadowing and shorthand
+// properties), while Python resolves module edges against that snapshot's Git objects.
+function splitFacts(source, config, withCode) {
+  const path = source.fileName;
+  const program = ts.createProgram([path], { noResolve: true, noLib: true, allowJs: true, types: [] }, {
+    getSourceFile: name => name === path ? source : undefined,
+    getDefaultLibFileName: () => "", getCurrentDirectory: () => "", getDirectories: () => [],
+    fileExists: name => name === path, readFile: name => name === path ? source.text : undefined,
+    getCanonicalFileName: name => name, useCaseSensitiveFileNames: () => true, getNewLine: () => "\n",
+  });
+  const checker = program.getTypeChecker();
+  const uses = [], stars = [], forwards = Object.create(null);
+  const imports = new Map(), definitions = new Map(), exposed = new Map(), parents = new Map();
+  // Dynamic imports and namespace aliases contribute to reachability, but their
+  // declarations are local bindings when comparing statements.
+  const aliases = new Map(), code = new Map(), refs = new Map();
+  const symbol = id => checker.getSymbolAtLocation(id);
+  const has = (node, kind) => node.modifiers?.some(m => m.kind === kind);
+
+  function bind(name, register) {
+    if (ts.isIdentifier(name)) register(name, name.text);
+    else for (const item of name.elements) {
+      if (!ts.isOmittedExpression(item) && !item.dotDotDotToken && ts.isIdentifier(item.name))
+        register(item.name, (item.propertyName ?? item.name).text);
+    }
+  }
+  function namespace(name, spec) {
+    bind(name, (id, key) => aliases.set(symbol(id), [spec, ts.isIdentifier(name) ? null : key]));
+  }
+  function member(node) {
+    const p = node.parent;
+    if (ts.isPropertyAccessExpression(p) && p.expression === node) return p.name.text;
+    if (ts.isElementAccessExpression(p) && p.expression === node && ts.isStringLiteralLike(p.argumentExpression))
+      return p.argumentExpression.text;
+  }
+  function dynamic(call, stmt) {
+    const spec = call.arguments[0];
+    if (!spec || !ts.isStringLiteralLike(spec)) return;
+    refs.get(stmt)?.set("import:" + spec.text, ["dynamic", spec.text, spec.text, null]);
+    let value = call;
+    while (ts.isParenthesizedExpression(value.parent)) value = value.parent;
+    if (ts.isAwaitExpression(value.parent)) {
+      value = value.parent;
+      while (ts.isParenthesizedExpression(value.parent)) value = value.parent;
+      if (ts.isVariableDeclaration(value.parent) && value.parent.initializer === value) namespace(value.parent.name, spec.text);
+      else uses.push([spec.text, member(value) ?? null]);
+    } else if (member(value) === "then" && ts.isCallExpression(value.parent.parent)) {
+      const callback = value.parent.parent.arguments[0];
+      if (callback && functionNode(callback) && callback.parameters.length)
+        namespace(callback.parameters[0].name, spec.text);
+    } else uses.push([spec.text, null]);
+  }
+  function expose(name, local) {
+    const edge = imports.get(local) ?? aliases.get(local);
+    if (edge) {
+      if (edge[1] !== null) forwards[name] = edge;
+    } else if (definitions.has(local)) exposed.set(name, local);
+  }
+  for (const stmt of source.statements) {
+    const spec = stmt.moduleSpecifier?.text;
+    if (withCode && !ts.isImportDeclaration(stmt) && !(ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier) &&
+        !(ts.isExportAssignment(stmt) && ts.isIdentifier(stmt.expression))) {
+      code.set(stmt, statementDigest(stmt, source));
+      refs.set(stmt, new Map());
+    }
+    if (ts.isImportDeclaration(stmt)) {
+      const clause = stmt.importClause;
+      if (!clause) uses.push([spec, null]);
+      if (!clause || clause.isTypeOnly) continue;
+      if (clause.name) imports.set(symbol(clause.name), [spec, "default"]);
+      const named = clause.namedBindings;
+      if (named && ts.isNamespaceImport(named)) imports.set(symbol(named.name), [spec, null]);
+      for (const item of named?.elements ?? []) {
+        if (!item.isTypeOnly) imports.set(symbol(item.name), [spec, (item.propertyName ?? item.name).text]);
+      }
+    } else if (!has(stmt, ts.SyntaxKind.DeclareKeyword)) {
+      function define(id, owner, key = "0") {
+        const local = id ? symbol(id) : owner;
+        definitions.set(local, { owner, stmt, key });
+        if (has(stmt, ts.SyntaxKind.ExportKeyword))
+          exposed.set(has(stmt, ts.SyntaxKind.DefaultKeyword) ? "default" : id.text, local);
+      }
+      if (ts.isVariableStatement(stmt)) {
+        function defineBinding(name, key) {
+          if (ts.isIdentifier(name)) define(name, name.parent, key);
+          else name.elements.forEach((elem, i) => {
+            if (ts.isBindingElement(elem)) defineBinding(elem.name, key + "." + i);
+          });
+        }
+        stmt.declarationList.declarations.forEach((decl, i) => defineBinding(decl.name, String(i)));
+      } else if ((ts.isFunctionDeclaration(stmt) && stmt.body) || ts.isClassDeclaration(stmt) || ts.isEnumDeclaration(stmt)) {
+        define(stmt.name, stmt);
+      } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && !ts.isIdentifier(stmt.expression)) {
+        exposed.set("default", stmt);
+        definitions.set(stmt, { owner: stmt, stmt, key: "0" });
+      }
+    }
+  }
+
+  // The digest covers declarations inside the statement. Record everything it reads
+  // outside that scope, including lexical globals that could be shadowed after a move.
+  function reference(stmt, name, local) {
+    const edge = imports.get(local);
+    if (edge) return ["import", name, ...edge];
+    if (!local) return ["global", name, null, null];
+    const def = definitions.get(local);
+    if (def) {
+      if (def.stmt === stmt) return;
+      if (code.has(def.stmt)) return ["local", name, code.get(def.stmt), def.key];
+    } else if (local.declarations?.every(decl => containsNode(stmt, decl))) return;
+    return ["ambient", name, null, null];
+  }
+  function visit(node, owner, stmt = owner) {
+    if (ts.isPartOfTypeNode(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) ||
+        has(node, ts.SyntaxKind.DeclareKeyword)) return;
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) dynamic(node, stmt);
+    if (ts.isIdentifier(node)) {
+      const shorthand = ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node;
+      const tag = ts.isJsxOpeningLikeElement(node.parent) && node.parent.tagName === node;
+      if (!shorthand && !tag && (ts.isDeclarationName(node) || ts.isIdentifierName(node))) return;
+      const local = shorthand ? checker.getShorthandAssignmentValueSymbol(node.parent) : symbol(node);
+      if (withCode) {
+        const ref = reference(stmt, node.text, local);
+        if (ref) refs.get(stmt).set(node.text, ref);
+      }
+      if (!local) return;
+      const edge = imports.get(local) ?? aliases.get(local);
+      if (edge) {
+        const name = edge[1] ?? member(node);
+        if (name !== undefined) uses.push([edge[0], name]);
+        else if (ts.isVariableDeclaration(node.parent) && node.parent.initializer === node)
+          namespace(node.parent.name, edge[0]);
+      }
+      const dependency = definitions.get(local)?.owner;
+      const parent = withCode && dependency && valueOwner(owner, node);
+      if (parent && dependency !== parent) {
+        if (!parents.has(dependency)) parents.set(dependency, new Set());
+        parents.get(dependency).add(parent);
+      }
+    }
+    ts.forEachChild(node, child => visit(child, owner, stmt));
+  }
+  for (const stmt of source.statements) {
+    if (ts.isImportDeclaration(stmt)) continue;
+    if (ts.isExportDeclaration(stmt)) {
+      if (stmt.isTypeOnly) continue;
+      const spec = stmt.moduleSpecifier?.text;
+      if (stmt.moduleSpecifier) refs.get(stmt)?.set("export:" + spec, ["dynamic", spec, spec, null]);
+      if (!stmt.exportClause) stars.push(spec);
+      for (const item of stmt.exportClause?.elements ?? []) {
+        if (item.isTypeOnly) continue;
+        if (spec) forwards[item.name.text] = [spec, (item.propertyName ?? item.name).text];
+        else expose(item.name.text, checker.getExportSpecifierLocalTargetSymbol(item));
+      }
+    } else if (ts.isExportAssignment(stmt) && ts.isIdentifier(stmt.expression)) {
+      expose("default", symbol(stmt.expression));
+    } else if (ts.isVariableStatement(stmt)) {
+      if (!has(stmt, ts.SyntaxKind.DeclareKeyword))
+        for (const decl of stmt.declarationList.declarations) visit(decl, decl, stmt);
+    } else visit(stmt, stmt);
+  }
+  const result = { uses, forwards, stars, locals: [...exposed.keys()] };
+  if (!withCode) return result;
+
+  // A private helper can supply a public binding, as in toolChip's lookup table. Never
+  // attribute its filter to an unrelated sibling export. A bare statement runs on load.
+  function reachable(owner) {
+    if (ts.isExpressionStatement(owner)) return null;
+    const seen = new Set([owner]);
+    for (const node of seen) for (const parent of parents.get(node) ?? []) seen.add(parent);
+    return [...exposed].filter(([, local]) => seen.has(definitions.get(local).owner)).map(([name]) => name);
+  }
+  const filters = [], occurrences = new Map(), exported = Object.create(null);
+  for (const [name, local] of exposed) {
+    const def = definitions.get(local);
+    if (code.has(def.stmt)) exported[name] = [code.get(def.stmt), def.key];
+  }
+  function filter(node, value) {
+    let owner = node;
+    while (owner.parent !== source && !(ts.isVariableDeclaration(owner) && owner.parent.parent.parent === source))
+      owner = owner.parent;
+    const stmt = owner.parent === source ? owner : owner.parent.parent;
+    if (!code.has(stmt)) return;
+    const binding = ts.isVariableStatement(stmt) ? stmt.declarationList.declarations.indexOf(owner) : 0;
+    // Identical statement tokens preserve traversal order within each declaration.
+    const occurrence = occurrences.get(owner) ?? 0;
+    occurrences.set(owner, occurrence + 1);
+    owner = valueOwner(owner, node);
+    if (!owner) return;
+    filters.push({ value, statement: code.get(stmt), binding, occurrence, names: reachable(owner) });
+  }
+  discover(source, bindings(source).imports, () => 0, new Set(), config, { filter });
+  const references = [...refs.values()].map(items => [...items.keys()].sort().map(key => items.get(key)));
+  return { ...result, code: [...code.values()], refs: references, exported, filters };
+}
+
+// Compare whole statements with ordered tokens. Keep literal contents and line boundaries
+// (including ASI), skipping trivia and the export modifiers that can change on a split.
+function statementDigest(stmt, source) {
+  const hash = createHash("sha256");
+  let lastLine;
+  function scan(node) {
+    if (ts.isJSDoc(node) || (node.parent === stmt &&
+        (node.kind === ts.SyntaxKind.ExportKeyword || node.kind === ts.SyntaxKind.DefaultKeyword))) return;
+    const children = node.getChildren(source);
+    if (children.length) return children.forEach(scan);
+    const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line;
+    hash.update(JSON.stringify([node.kind, line !== lastLine, node.getText(source)]));
+    lastLine = source.getLineAndCharacterOfPosition(node.end).line;
+  }
+  scan(stmt);
+  return hash.digest("hex");
+}
+
+function analyze(path, text, config, optional, files = { [path]: text }, cache = new Map(), split) {
   const offers = new Set();
   const { container = { shellHeaders: {} }, builders = { menu: [], arrays: {} }, bindings: display = {} } = config;
   const host = path === container.path;
@@ -1727,6 +2090,7 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
   const error = source.parseDiagnostics[0];
   const line = node => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
   if (error) throw new Error(`${path}:${source.getLineAndCharacterOfPosition(error.start).line + 1}: ${error.messageText}`);
+  if (split) return splitFacts(source, config, split === "code");
   const { imports, exports, stars, functions } = bindings(source);
   const tables = componentTables(source);
   // Resolve a seam alias only when a JSX binding actually queries it, memoised per analysis, so the snapshot
@@ -1975,14 +2339,11 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
   if (path === config.chromePlacements) registered = bannerSwitches(source, functions);
   const constants = stringConstants(source);
   const projectionBindings = placementBindings(source, constants);
-  const gateInfo = projectionGates(source);
-  const projectionVars = projectionVariables(source);
   const hookAliases = Object.fromEntries([...aliasCache].filter(([, target]) => target));
   const missingSeams = [...seamMissing];
   return { imports, exports, stars, components, slot, supplied, registered, constants, hookAliases, missingSeams,
-    projectionBindings, projectionGates: gateInfo.gates, projectionBuilders: gateInfo.builders,
-    projectionVars, rowComponents: config.rowHosts?.[path] ? rowComponents(functions) : undefined,
-    ...discover(source, imports, line, offers, config, { projectionVars }) };
+    projectionBindings, projectionGates: projectionGates(source), rowComponents: config.rowHosts?.[path] ? rowComponents(functions) : undefined,
+    ...discover(source, imports, line, offers, config) };
 }
 
 for await (const line of createInterface({ input: process.stdin })) {
@@ -1993,7 +2354,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     // `files` is the current snapshot: the primary file plus any seam dependencies loaded from the same tree.
     // Only the primary is analysed as a root; the rest are resolution sources.
     const target = request.path || Object.keys(files)[0];
-    const summary = analyze(target, files[target], config, optional, files, new Map());
+    const summary = analyze(target, files[target], config, optional, files, new Map(), request.split);
     console.log(JSON.stringify({ files: { [target]: summary } }));
   } catch (error) {
     console.log(JSON.stringify({ error: error.message }));

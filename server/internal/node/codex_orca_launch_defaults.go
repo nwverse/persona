@@ -5,6 +5,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // stockOrcaCodexArgv distinguishes the built-in stock launcher from a configured no-op alias
@@ -13,14 +16,7 @@ func stockOrcaCodexArgv(launcher string, argv []string) bool {
 	if launcher != "codex" || len(argv) != 1 || argv[0] != "codex" {
 		return false
 	}
-	launcherCache.Lock()
-	configured := launcherCache.codexAliases["codex"]
-	if launcherCache.codexAliases == nil {
-		// Test fixtures and a start before the first discovery carry no provenance map.
-		_, configured = launcherCache.codex["codex"]
-	}
-	launcherCache.Unlock()
-	return !configured
+	return !mprobe.DefaultDiscovery.CodexAliasConfigured()
 }
 
 // codexOrcaLaunchDefaults follows Orca's stock Codex launch profile. Configured launchers and explicit
@@ -30,7 +26,7 @@ func codexOrcaLaunchDefaults(ctx context.Context, launch host.Launcher, argv []s
 	if !ok {
 		return argv, nil
 	}
-	return h.CodexLaunchDefaults(ctx, argv, shellWords, launchPreferencesRefusal)
+	return h.CodexLaunchDefaults(ctx, argv, osproc.ShellWords, launchPreferencesRefusal)
 }
 
 // launchPreferencesRefusal refuses a stock Codex start whose Orca launch settings Persona cannot follow, reason saying
@@ -38,5 +34,5 @@ func codexOrcaLaunchDefaults(ctx context.Context, launch host.Launcher, argv []s
 // arguments need a shell (shell) or leave a quote open (quoting). The hub words it by its reason (apierr's reasonKeys,
 // #17057); the words here stay English, as they were for a hub that does not.
 func launchPreferencesRefusal(reason string) error {
-	return refusal("codex_launch_preferences", i18n.T(i18n.En, "rpc-errors.codex_launch_preferences_"+reason), map[string]any{"reason": reason})
+	return sessionexec.Refusal("codex_launch_preferences", i18n.T(i18n.En, "rpc-errors.codex_launch_preferences_"+reason), map[string]any{"reason": reason})
 }

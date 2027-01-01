@@ -26,6 +26,8 @@
   let releaseActiveCapture = null;
   let composerSeq = 0;
   let composerSending = false;
+  let composerLocked = false;
+  let composerPendingStop = false;
   let barModeBtn = null;
   let barCancelBtn = null;
   const captureHideCounts = new WeakMap();
@@ -216,7 +218,7 @@
   }
 
   function onMove(e) {
-    if (composerSending || spaceDown) return;
+    if (composerSending || composerLocked || spaceDown) return;
     // Never retarget the highlight onto our own bar/composer/shadow nodes.
     if (e.composedPath?.().some((n) => n === host || (shadow && n.getRootNode && n.getRootNode() === shadow))) return;
     if (mode === "region") {
@@ -237,14 +239,14 @@
 
   function onWheel(e) {
     // Alt + wheel = walk the DOM tree without moving the pointer (Atlas/DevTools-like).
-    if (composerSending || mode !== "inspect" || !e.altKey || spaceDown) return;
+    if (composerSending || composerLocked || mode !== "inspect" || !e.altKey || spaceDown) return;
     e.preventDefault();
     e.stopPropagation();
     navigateTree(e.deltaY < 0 ? "parent" : "child");
   }
 
   function onDown(e) {
-    if (composerSending || spaceDown || e.button !== 0) return;
+    if (composerSending || composerLocked || spaceDown || e.button !== 0) return;
     if (e.composedPath().some((n) => n === host)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -252,7 +254,7 @@
   }
 
   function onUp(e) {
-    if (composerSending || spaceDown || e.button !== 0) return;
+    if (composerSending || composerLocked || spaceDown || e.button !== 0) return;
     if (e.composedPath().some((n) => n === host)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -323,7 +325,7 @@
       stopAnnotation();
       return;
     }
-    if (mode !== "inspect") return;
+    if (composerLocked || mode !== "inspect") return;
     // Arrow keys walk the DOM tree: ↑ parent, ↓ first child, ←/→ siblings.
     const map = { ArrowUp: "parent", ArrowDown: "child", ArrowLeft: "prev", ArrowRight: "next" };
     if (map[e.key]) {
@@ -345,6 +347,9 @@
   }
   function onWindowBlur() {
     clearSpacePassthrough();
+  }
+  function onPageHide(event) {
+    stopAnnotation({ type: "pagehide", persisted: Boolean(event?.persisted) });
   }
   function onVisibilityChange() {
     if (document.hidden || document.visibilityState === "hidden") clearSpacePassthrough();
@@ -373,7 +378,7 @@
   }
 
   function setMode(next) {
-    if (composerSending) return;
+    if (composerSending || composerLocked) return;
     mode = next === "region" ? "region" : "inspect";
     setHit(null);
     setBadge("", null);
@@ -433,13 +438,28 @@
     document.addEventListener("visibilitychange", onVisibilityChange, true);
     if (typeof globalThis.addEventListener === "function") {
       globalThis.addEventListener("blur", onWindowBlur);
+      globalThis.addEventListener("pagehide", onPageHide);
     }
     return true;
   }
 
   function stopAnnotation(event) {
     if (!active) return;
-    if (event && composerSending) return;
+    if (event?.persisted && (composerSending || composerLocked)) {
+      clearSpacePassthrough();
+      return;
+    }
+    if (event?.preservePending && (composerSending || composerLocked)) {
+      composerPendingStop = true;
+      clearSpacePassthrough();
+      return;
+    }
+    const isLifecycle = Boolean(event && (
+      event.type === "pagehide" ||
+      typeof event.persisted === "boolean" ||
+      event.preservePending === true
+    ));
+    if (event && !isLifecycle && composerSending) return;
     active = false;
     spaceDown = false;
     document.removeEventListener("mousemove", onMove, true);
@@ -451,12 +471,15 @@
     document.removeEventListener("visibilitychange", onVisibilityChange, true);
     if (typeof globalThis.removeEventListener === "function") {
       globalThis.removeEventListener("blur", onWindowBlur);
+      globalThis.removeEventListener("pagehide", onPageHide);
     }
     currentEl = null;
     picked = [];
     drag = null;
     composerSeq += 1;
     composerSending = false;
+    composerLocked = false;
+    composerPendingStop = false;
     barModeBtn = null;
     barCancelBtn = null;
     captureSeq += 1;
@@ -543,7 +566,7 @@
     const seq = ++captureSeq;
     const prevRelease = releaseActiveCapture;
     releaseActiveCapture = null;
-    const shotPromise = !hasCropRect ? (prevRelease?.(), Promise.resolve(null)) : (() => {
+    const shotPromise = !hasCropRect ? (prevRelease?.(), null) : (() => {
       const currentHost = host;
       const restoreDrafts = globalThis.PersonaDrafts.hideForCapture();
       const restoreHost = hideHostForCapture(currentHost);
@@ -586,6 +609,7 @@
     // Replace any prior composer.
     const seq = ++composerSeq;
     composerSending = false;
+    composerLocked = false;
     setBarSending(false);
     shadow?.querySelector(".composer")?.remove();
     const box = document.createElement("div");
@@ -605,19 +629,21 @@
     box.innerHTML = `
       <h4></h4>
       <div class="meta"></div>
-      <textarea placeholder="${i18n("annotationPlaceholder", "Add a note about this annotation…")}"></textarea>
+      <textarea></textarea>
       <div class="destination"></div>
       <div class="err" role="alert" hidden></div>
       <div class="row">
-        <button type="button" class="cancel">${i18n("annotationCancel2", "Cancel")}</button>
+        <button type="button" class="cancel"></button>
         <button type="button" class="draft"></button>
-        <button type="button" class="send">${i18n("annotationSend", "Send")}</button>
+        <button type="button" class="send"></button>
       </div>`;
     box.querySelector("h4").textContent = title;
     box.querySelector(".destination").append(destination.section);
     box.querySelector(".meta").textContent = meta;
     let resolvedShot = null;
+    let shotSettled = !shotPromise;
     const ta = box.querySelector("textarea");
+    ta.placeholder = i18n("annotationPlaceholder", "Add a note about this annotation…");
     const err = box.querySelector(".err");
     const placeNear = () => {
       if (!box.isConnected) return;
@@ -635,15 +661,15 @@
     shadow.appendChild(box);
     placeNear();
     const focusComposer = () => {
-      if (!box.isConnected) return;
+      if (!box.isConnected || composerSending) return;
       const vis = host?.style?.getPropertyValue?.("visibility") ?? host?.style?.visibility;
       if (vis === "hidden") return;
       if (shadow?.activeElement && box.contains(shadow.activeElement)) return;
       ta.focus();
     };
-    // Attach the crop whenever capture finishes; send awaits it if still pending.
-    if (shotPromise) {
-      shotPromise.then((s) => {
+    // Attach the crop whenever capture finishes; send and draft await it if still pending.
+    const shotDone = shotPromise
+      ? shotPromise.then((s) => {
         resolvedShot = s;
         if (s && box.isConnected && !box.querySelector("img")) {
           const img = document.createElement("img");
@@ -653,12 +679,17 @@
           box.insertBefore(img, box.querySelector(".meta"));
           placeNear();
         }
-      }).catch(() => {}).finally(focusComposer);
-    } else {
+      }).catch(() => {}).finally(() => {
+        shotSettled = true;
+        focusComposer();
+      })
+      : null;
+    if (!shotDone) {
       focusComposer();
     }
 
     const cancelBtn = box.querySelector(".cancel");
+    cancelBtn.textContent = i18n("annotationCancel2", "Cancel");
     box.querySelector(".cancel").addEventListener("click", () => {
       if (composerSending) return;
       box.remove();
@@ -666,17 +697,31 @@
     });
     const sender = drafts.sender();
     const sendBtn = box.querySelector(".send");
+    sendBtn.textContent = i18n("annotationSend", "Send");
     const addBtn = box.querySelector(".draft");
     const image = () => resolvedShot ? [{ mime: resolvedShot.mime, data: base64FromDataUrl(resolvedShot.dataUrl) }] : [];
     const error = (message) => { err.hidden = false; err.textContent = message; };
-    const failPageChanged = () => {
+    const failPageChanged = (message) => {
       composerSending = false;
       setBarSending(false);
       if (cancelBtn) cancelBtn.disabled = false;
       destination.setDisabled(true);
       sendBtn.disabled = addBtn.disabled = true;
       ta.disabled = false;
-      error(i18n("annotationSendFailed", "Couldn't send annotation"));
+      error(message || i18n("annotationSendFailed", "Couldn't send annotation"));
+    };
+    const commitDraft = (note) => {
+      const failed = drafts.add({ kind, target, targets: list, comment: note }, anchor, image);
+      if (failed) {
+        composerSending = false;
+        setBarSending(false);
+        if (cancelBtn) cancelBtn.disabled = false;
+        destination.setDisabled(false);
+        sendBtn.disabled = addBtn.disabled = ta.disabled = false;
+        error(failed);
+      } else {
+        stopAnnotation();
+      }
     };
     addBtn.textContent = i18n("draftAdd", "Add to drafts");
     addBtn.addEventListener("click", (event) => {
@@ -685,13 +730,35 @@
         failPageChanged();
         return;
       }
+      if (!shotSettled) {
+        const note = ta.value;
+        composerSending = true;
+        setBarSending(true);
+        if (cancelBtn) cancelBtn.disabled = true;
+        destination.setDisabled(true);
+        sendBtn.disabled = addBtn.disabled = ta.disabled = true;
+        err.hidden = true;
+        void shotDone.finally(() => {
+          if (seq !== composerSeq || !box.isConnected) return;
+          if (composerPendingStop) {
+            stopAnnotation();
+            return;
+          }
+          if (location.href !== capturedUrl) {
+            failPageChanged();
+            return;
+          }
+          commitDraft(note);
+        });
+        return;
+      }
       const failed = drafts.add({ kind, target, targets: list, comment: ta.value }, anchor, image);
       if (failed) error(failed);
       else stopAnnotation();
     });
     async function submit() {
       if (composerSending || sendBtn.disabled) return;
-      if (location.href !== capturedUrl) {
+      if (!sender.locked() && location.href !== capturedUrl) {
         failPageChanged();
         return;
       }
@@ -703,13 +770,19 @@
       err.hidden = true;
       const note = ta.value;
       const picked = drafts.destination();
-      if (!sender.locked()) {
-        try { await shotPromise; } catch { /* retain the note without an image */ }
+      if (!sender.locked() && shotDone) {
+        try { await shotDone; } catch { /* retain the note without an image */ }
       }
       if (seq !== composerSeq || !box.isConnected) return;
-      if (location.href !== capturedUrl) {
-        failPageChanged();
-        return;
+      if (!sender.locked()) {
+        if (composerPendingStop) {
+          stopAnnotation();
+          return;
+        }
+        if (location.href !== capturedUrl) {
+          failPageChanged();
+          return;
+        }
       }
       let res;
       try {
@@ -727,10 +800,19 @@
         stopAnnotation();
         globalThis.__personaAnnotationSent?.();
       } else {
+        const locked = sender.locked();
+        composerLocked = locked;
+        if (!locked && composerPendingStop) {
+          stopAnnotation();
+          return;
+        }
+        if (!locked && location.href !== capturedUrl) {
+          failPageChanged(res?.error);
+          return;
+        }
         if (cancelBtn) cancelBtn.disabled = false;
         sendBtn.disabled = false;
         sendBtn.textContent = i18n("popoverRetry", "Retry");
-        const locked = sender.locked();
         destination.setDisabled(locked);
         addBtn.disabled = ta.disabled = locked;
         error(res?.error || i18n("annotationSendFailed", "Couldn't send annotation"));

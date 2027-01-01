@@ -123,6 +123,80 @@ same calendar for more rows. `project_fill_dates` accepts up to twelve
 `due` date from the primary plan. A change to the local day, plan or calendar
 requires another preview. No dates are saved if any selection fails.
 
+### Share time across goals
+
+Ask Assistant “Can I finish both the draft and the handover by Friday if
+I have three hours a day in total? What if I have four?” Select two to
+eight open goals on one project board. Spaces builds a single calendar
+for one person. The time on each day is shared across all selected goals.
+No meeting, deadline or record changes.
+
+For example, on a Friday morning two tasks of two hours each can appear
+to fit when planned separately. With 180 minutes in total on Friday,
+one hour still needs a place on the next working day. With 240 available
+minutes both fit. The comparison assumes you can use the full stated
+budget, even today. Set a later start if today's hours are no longer
+available. Update the effort of ongoing tasks to reflect work remaining.
+
+Use `project_workload` with the IDs of the goals you chose. For example
+
+```json
+{
+  "goal_ids": ["e1", "e2"],
+  "daily_minutes": 180,
+  "compare_minutes": 240,
+  "section": "deadlines"
+}
+```
+
+The same `start`, `weekdays` and `days_off` rules as `project_plan` apply.
+The limit across all selected goals is 300 open tasks and 3,000 links.
+The forecast counts each task once. A task with no deadline can inherit
+one from its own goal or from work that depends on it in another goal.
+The earliest applicable deadline wins for planning. Original dates stay
+unchanged.
+
+#### Interpret the deadline totals
+
+- Each deadline row adds up the work due **through** that date. Do not
+  add the rows together. Compare those minutes with the available workdays
+  times the daily budget. The first positive gap is `first_shortfall`.
+  A gap can appear long before the last deadline.
+- `demand.minimum_daily_minutes` is the highest daily requirement across
+  the dated work and all its prerequisites. The requirement for one date
+  rounds up the cumulative minutes divided by the number of available
+  workdays. Undated work with no dated dependents still appears on the
+  calendar. It does not raise this minimum. A value above 720 exceeds
+  the daily limit. Review the scope or deadlines in that case.
+- A missing effort, dependency cycle, canceled prerequisite or open task
+  outside the selected goals can hold back work. `excluded_tasks` counts
+  tasks left out of deadline totals for these reasons. The totals then
+  describe only the work that could be planned. `known_work_minutes`
+  still includes recorded effort on held tasks.
+- There is no overall minimum when tasks are excluded, no work is dated,
+  a deadline has no working day or a deadline lies beyond 366 calendar
+  dates. A deadline before the first working day has zero capacity.
+  A date beyond the window has unknown capacity. Its shortfall is omitted.
+- A goal with unresolved work has no finish estimate. Independent goals
+  can still have one. A goal without open tasks has no work to schedule.
+  A task's own deadline can be missed even if its goal finishes on time.
+
+#### Inspect the plan
+
+Use `section` to request `deadlines` (default), `days`, `tasks`, `ready`,
+`review`, `late`, `chain` or `dependencies`. Daily blocks give both the goal
+and task IDs. The dependency section covers open links between selected
+tasks. Each task preview shows up to twelve prerequisite IDs per list.
+When `prerequisites_clipped` appears, page through `dependencies` for
+the full list. Unselected open tasks are counted without their titles.
+
+Each page holds up to eight entries with a summary of the same goals.
+Use the returned `next_offset` as `offset` with the same `revision`, goals,
+calendar and section. Request a fresh forecast after changing the inputs
+or after a local date change. The alternative gives separate estimates,
+while daily blocks and task details always reflect the primary budget.
+A workload revision cannot be used to fill dates in a single-goal plan.
+
 ## Plan subscription spending
 
 Start from the subscription template. Ask “What could renew in the next
@@ -213,6 +287,84 @@ or ask Assistant. Your dates and time fields stay available. Upgrading never run
   conversion. Trips with different budget and cost units need matching units before setup.
 - **Packing** counts each linked item once. Only checked items count as packed. Check or
   uncheck one on the page, or open it to change the item itself.
+
+### Reuse packing lists
+
+Ask Assistant “What did I actually pack on both of my last two trips
+that is missing from this one?” Choose the destination and the earlier
+trips. All must belong to the same travel space. This works on the
+original travel template, including trips without a timed itinerary.
+
+For example, use `trip_packing` with the destination `trip_id` and up
+to six distinct reference trips. Replace the example IDs with your own.
+
+```json
+{
+  "trip_id": "e9",
+  "source_ids": ["e1", "e5"],
+  "packed_only": true,
+  "min_trips": 2,
+  "section": "missing"
+}
+```
+
+- Without reference trips, inspect the current list and category totals.
+  Use `current` for all destination items, `unpacked` for unchecked ones
+  and `duplicates` to review possible repeats. Each physical row counts
+  once in progress. A repeated name is a reason to check the list,
+  not a quantity or a reason to delete anything.
+- `packed_only` selects checked reference items. Otherwise all reference
+  items count. `min_trips` applies to an exact title and category, with
+  a default of one. Multiple appearances on one trip count once in
+  `trips`. `packed_trips` counts trips with at least one checked copy.
+- `missing` lists eligible additions. `present` shows items that may
+  already be on this list. Capitalization and repeated whitespace do
+  not make a new name for that check. `variants` shows different exact
+  spellings and categories sharing one name. Review the alternatives
+  before choosing a single version. `all` shows all eligible and
+  already present variants. `summary` is the default.
+- `missing_names` and `present_names` count distinct names after the
+  filters. `candidate_count` counts exact variants. `reference_items`
+  counts all reference rows before filtering. The comparison covers
+  up to 600 entries total, including the destination.
+- Each detail page has at most eight rows. Use `next_offset` as `offset`
+  with the same `revision`, trips, section and filters. Inspecting a
+  different section from the beginning can use the same revision.
+
+#### Confirm packing changes
+
+Choose exact `copy_id` values from missing suggestions and `item_id`
+values from the destination list. Use `trip_packing` again with
+`changes` instead of a section or offset. A batch can include up to
+twelve additions and check mark changes together.
+
+```json
+{
+  "trip_id": "e9",
+  "source_ids": ["e1", "e5"],
+  "packed_only": true,
+  "min_trips": 2,
+  "revision": "<packing revision>",
+  "changes": {
+    "copy_ids": ["e3"],
+    "pack_ids": ["e10"],
+    "unpack_ids": ["e11"]
+  }
+}
+```
+
+Review the exact actions, item names, categories and projected totals.
+To accept them, pass the same request with the resulting `preview` to
+`trip_packing_apply`. The program rechecks the entire batch before
+saving. An existing item can be explicitly checked or unchecked.
+A new item always starts unchecked. It takes only the selected title
+and category. Private notes, other fields, old links and earlier check
+marks stay on the original trip.
+
+The receipt reports new item IDs and resulting progress. A change to
+a source list or the destination after review can invalidate the
+preview. If a reply is lost, read the current list before trying again.
+You can edit an item or correct its check mark in Spaces as usual.
 
 ### Find time for an activity
 
@@ -368,6 +520,83 @@ Each timed start is checked against the latest finish of earlier nonparallel pla
 One start counts at most once. A negative gap is an overlap. A gap from zero up to,
 but excluding, your chosen minimum is a short connection. Setting the minimum to zero
 keeps the overlap checks. The minimum does not estimate travel time between addresses.
+
+### Check a delay
+
+Ask Assistant “My train will arrive 50 minutes late. I can move the
+walk by up to 45 minutes. Can I still reach the timed entry with my
+usual connection allowance?” Start with an enabled itinerary. Check
+the train and walk IDs in `trip_report`. Use `trip_delay` with the
+selected trip and replace the example IDs with the saved ones.
+
+```json
+{
+  "trip_id": "e1",
+  "plan_id": "e2",
+  "mode": "arrival",
+  "delay_minutes": 50,
+  "flexible": [
+    {"plan_id": "e3", "max_delay_minutes": 45}
+  ]
+}
+```
+
+`arrival` changes only the end of the selected plan. Use `whole` when
+departure and arrival move by the same number of elapsed minutes.
+Choose 1–2,880 minutes of delay. By default all other stops remain
+fixed. List up to 12 later activities the traveler would be willing to
+start later and a limit of 1–2,880 minutes for each. Their durations
+stay unchanged. Stays and other entries marked to allow overlap do not
+constrain the sequence.
+
+#### Read the connections
+
+Consider a 10:00 arrival, an 11:00–12:00 walk and a 13:30 reservation,
+all in one zone. With a 45-minute minimum, there are 15 minutes to
+spare before the walk. A 50-minute delay requires starting the walk
+at 11:35. Finishing at 12:35 still leaves 55 minutes for the next
+connection. In this example the maximum absorbable delay rises from
+15 to 60 minutes when the walk can move by 45 minutes.
+
+- `connection_headroom` uses the original gaps, the saved minimum and
+  the explicitly allowed shifts. It considers connections only. The
+  trip boundaries, booking restrictions and live availability are
+  separate. A missing estimate can mean there is no later timed stop,
+  incomplete time information or an existing connection problem.
+- `effects` follows the original order of real instants. Each row
+  shows both local endpoints, including offsets. The latest preceding
+  finish controls a transfer. An overlap has a negative gap. The
+  required extra minutes include any overlap and the saved minimum.
+- The calculation moves a flexible activity only as far as needed to
+  compensate for this delay, up to its limit. Existing short connections
+  stay separate. Check the first new or worse gap before relying on
+  subsequent conditional times. Fixed tickets are never moved silently.
+  Once the projected latest finish returns to the original timeline,
+  later unaffected stops are omitted.
+- Review up to 40 affected rows. If any are missing, `omitted_effects`
+  reports the number and no change can be applied. The report excludes
+  prices, addresses, booking identifiers and private notes. Plan titles
+  can still be sensitive.
+
+#### Save local clock changes
+
+A preview with `can_apply` requires complete trip boundaries, no
+unresolved times on sequential plans, no current or new connection
+problems, and all dates within the trip. Linked calendar bookings
+can be simulated. A proposed edit to one prevents saving. Unchanged
+bookings can still serve as fixed constraints.
+
+After reviewing all local changes, pass the same parameters to
+`trip_delay_apply` along with the returned `revision` and `preview`.
+The storage update rebuilds the scenario and verifies the resulting
+instants before replacing any records. Only the named stop and the
+flexible plans that need adjustment change. Each keeps its own zones,
+with explicit offsets for repeated clock times. A date can roll over
+at midnight. Trip dates, costs, packing and notes are preserved.
+
+Check `trip_report` after a lost response. Applying the same preview
+again cannot add a second delay. These tools have no live transport
+data and make no changes to external reservations or calendars.
 
 ### Move or export dates
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -352,9 +353,7 @@ func lifecycleLinks(set repository.TaskSet) map[string]repository.TaskLink {
 func lifecycleClosedTask(t *testing.T, s *Service, prs ...string) Todo {
 	t.Helper()
 	todo, err := s.createPlainTodo(t.Context(), "closed delivery", "", db.TodoEdit{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	for _, pr := range prs {
 		s.setTaskStage(t.Context(), todo.ID, "review", pr)
 	}
@@ -380,17 +379,13 @@ func TestPRLifecycleAddRoles(t *testing.T) {
 		st := newPRLifecycleStore()
 		s, _ := newQuietServiceOn(t, st)
 		todo, err := s.createPlainTodo(ctx, "research links", "", db.TodoEdit{})
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		args := fmt.Sprintf(`{"id":%q,"role":"reference","urls":[%q]}`, todo.ID, reference)
 		if _, err := s.toolTodoRepositoryLinksAdd(ctx, "", "", "todo_repository_links_add", json.RawMessage(args)); err != nil {
 			t.Fatalf("add reference through legacy urls: %v", err)
 		}
 		set, err := st.TodoRepositories(ctx, todo.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		link := lifecycleLinks(set)[reference]
 		if link.Role != repository.LinkRoleReference || link.Provenance != repository.LinkProvenanceUnbound {
 			t.Fatalf("reference link = %+v, want reference with unbound provenance", link)
@@ -401,9 +396,7 @@ func TestPRLifecycleAddRoles(t *testing.T) {
 		st := newPRLifecycleStore()
 		s, _ := newQuietServiceOn(t, st)
 		todo, err := s.createPlainTodo(ctx, "mixed links", "", db.TodoEdit{})
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		args := fmt.Sprintf(`{"id":%q,"role":"reference","links":[{"url":%q},{"url":%q,"role":"delivery"}]}`, todo.ID, reference, delivery)
 		if _, err := s.toolTodoRepositoryLinksAdd(ctx, "", "", "todo_repository_links_add", json.RawMessage(args)); err != nil {
 			t.Fatalf("add mixed roles: %v", err)
@@ -413,9 +406,7 @@ func TestPRLifecycleAddRoles(t *testing.T) {
 			t.Fatalf("add legacy URL without a role: %v", err)
 		}
 		set, err := st.TodoRepositories(ctx, todo.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		links := lifecycleLinks(set)
 		if links[reference].Role != repository.LinkRoleReference || links[delivery].Role != "" || links[legacy].Role != "" {
 			t.Fatalf("mixed roles = %+v", links)
@@ -430,13 +421,9 @@ func TestPRLifecycleAddRoles(t *testing.T) {
 			st := newPRLifecycleStore()
 			s, _ := newQuietServiceOn(t, st)
 			todo, err := s.createPlainTodo(ctx, "invalid role", "", db.TodoEdit{})
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, err)
 			var in map[string]any
-			if err := json.Unmarshal([]byte(raw), &in); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, json.Unmarshal([]byte(raw), &in))
 			in["id"] = todo.ID
 			args, _ := json.Marshal(in)
 			if _, err := s.toolTodoRepositoryLinksAdd(ctx, "", "", "todo_repository_links_add", args); !errors.Is(err, repository.Problem("invalid")) {
@@ -460,9 +447,7 @@ func TestPRLifecycleDeliveryPRsExcludeRemoved(t *testing.T) {
 		delivery  = "https://github.com/example/project/pull/513"
 	)
 	todo, err := s.createPlainTodo(ctx, "receipt normalization", "", db.TodoEdit{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	todo.PRURL = removed
 	todo.PRs = []string{reference, delivery}
 	st.setRepo(todo.ID, repository.TaskSet{Repositories: []repository.TaskRepository{{
@@ -495,9 +480,9 @@ func TestPRLifecycleFollowupsFilterReferencesAndRemoved(t *testing.T) {
 	newFixture := func(t *testing.T) (*Service, *prLifecycleStore, Todo) {
 		st := newPRLifecycleStore()
 		s, _ := newQuietServiceOn(t, st)
-		s.deploy.forge = &statusForge{status: TodoPRStatus{State: "open", HeadOID: "head-1", Conflicts: true}}
+		s.deploy.forge = &statusForge{status: stages.TodoPRStatus{State: "open", HeadOID: "head-1", Conflicts: true}}
 		todo := lifecycleClosedTask(t, s, reference, removed, delivery, merged)
-		todo.PRStatus = &TodoPRStatus{URL: merged, State: "merged"}
+		todo.PRStatus = &stages.TodoPRStatus{URL: merged, State: "merged"}
 		st.setRepo(todo.ID, repository.TaskSet{Repositories: []repository.TaskRepository{{
 			RepoID: "repo_1",
 			Links: []repository.TaskLink{
@@ -522,9 +507,7 @@ func TestPRLifecycleFollowupsFilterReferencesAndRemoved(t *testing.T) {
 	t.Run("sweep removes invalid subscriptions before notification", func(t *testing.T) {
 		s, st, todo := newFixture(t)
 		createdAt := time.Now().UTC().Add(-48 * time.Hour)
-		if err := st.UpsertPRFollowups(ctx, todo.ID, fupSup, "conv_origin", []string{reference, removed, delivery}, createdAt); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, st.UpsertPRFollowups(ctx, todo.ID, fupSup, "conv_origin", []string{reference, removed, delivery}, createdAt))
 		s.sweepPRFollowups(ctx, time.Now().UTC())
 		rows, err := st.ListPRFollowups(ctx)
 		if err != nil || len(rows) != 1 || rows[0].PRURL != delivery {
@@ -541,9 +524,7 @@ func TestPRLifecycleFollowupsFilterReferencesAndRemoved(t *testing.T) {
 	t.Run("stale briefing removes invalid subscriptions without polling", func(t *testing.T) {
 		s, st, todo := newFixture(t)
 		createdAt := time.Now().UTC().Add(-48 * time.Hour)
-		if err := st.UpsertPRFollowups(ctx, todo.ID, fupSup, "conv_origin", []string{reference, removed, delivery}, createdAt); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, st.UpsertPRFollowups(ctx, todo.ID, fupSup, "conv_origin", []string{reference, removed, delivery}, createdAt))
 		forge := s.deploy.forge.(*statusForge)
 		stale := s.stalePRFollowups(ctx, time.Now().UTC())
 		if len(stale) != 1 || stale[0].PRURL != delivery {
@@ -561,9 +542,7 @@ func TestPRLifecycleFollowupsFilterReferencesAndRemoved(t *testing.T) {
 	t.Run("stale briefing loads todos before filtering", func(t *testing.T) {
 		_, st, todo := newFixture(t)
 		createdAt := time.Now().UTC().Add(-48 * time.Hour)
-		if err := st.UpsertPRFollowups(ctx, todo.ID, fupSup, "conv_origin", []string{reference, removed, delivery}, createdAt); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, st.UpsertPRFollowups(ctx, todo.ID, fupSup, "conv_origin", []string{reference, removed, delivery}, createdAt))
 		reload := &prLifecycleReloadStore{prLifecycleStore: st, rows: []db.TodoRow{{
 			ID: todo.ID, Title: todo.Title, DoneAt: todo.DoneAt, DoneBy: todo.DoneBy,
 			CreatedAt: todo.CreatedAt, UpdatedAt: todo.UpdatedAt, Origin: todo.Origin,

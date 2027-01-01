@@ -5,6 +5,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 )
 
@@ -33,11 +34,11 @@ func herdrPaneFront(h *herdrHost, ctx context.Context, pane host.PaneRef) ([]str
 	}
 	procs, err := t.Client().PaneForeground(ctx, t.PaneID())
 	if err != nil {
-		return nil, herdrPaneError(err)
+		return nil, classic.HerdrPaneError(err)
 	}
 	names := make([]string, 0, len(procs))
 	for _, p := range procs {
-		names = append(names, herdrProcessName(p))
+		names = append(names, classic.HerdrProcessName(p))
 	}
 	if len(procs) == 0 {
 		return names, nil

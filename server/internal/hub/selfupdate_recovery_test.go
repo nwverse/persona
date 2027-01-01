@@ -399,15 +399,23 @@ func TestInstallGoesBackWhenTheRestartFails(t *testing.T) {
 	requireRunningVersionKept(t, h.upd, target, "fixture: cannot run it")
 }
 
+// replaceWithDir blocks a file replacement even as root. Rollback can still remove the empty directory.
+func replaceWithDir(path string) error {
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	return os.Mkdir(path, 0o700)
+}
+
 func TestInstallGoesBackWhenTheFinishedRecordCannotBeSaved(t *testing.T) {
 	h, _, target, execs := updatingHub(t, pausingRelease(t, func(*update.Manifest) {}), "release")
 	r, err := h.upd.Check(t.Context())
 	requireNoError(t, err)
 	installWhilePausing(t, h.upd, r, func() {
 		requireThat(t, update.HasPendingRecovery(h.upd.Dir), "paused writers before the recovery record was saved")
-		requireNoError(t, os.Mkdir(update.PendingPath(h.upd.Dir)+".new", 0o700)) // the record is replaced through this name
+		requireNoError(t, replaceWithDir(update.PendingPath(h.upd.Dir)))
 	})
-	requireRunningVersionKept(t, h.upd, target, "pending.json.new")
+	requireRunningVersionKept(t, h.upd, target, "pending.json")
 	requireThat(t, len(execs()) == 0, "restarted without a finished record")
 }
 
@@ -419,7 +427,7 @@ func TestInstallGivesUpOnAWriteThatNeverEnds(t *testing.T) {
 	requireNoError(t, err)
 	h.upd.Client = newUpdater(h).Client // reads the release from files: an idle connection would hold the fake clock
 	r.Source = "file://" + t.TempDir()
-	requireNoError(t, os.WriteFile(filepath.Join(strings.TrimPrefix(r.Source, "file://"), r.Manifest.Files[runtime.GOOS+"-"+runtime.GOARCH].Name), gz(p.script), 0o600))
+	requireNoError(t, os.WriteFile(filepath.Join(strings.TrimPrefix(r.Source, "file://"), r.Manifest.Files[runtime.GOOS+"-"+runtime.GOARCH].Remote()), gz(p.script), 0o600))
 	synctest.Test(t, func(t *testing.T) {
 		requireThat(t, h.quiesce.begin(), "writes were paused before the switch")
 		h.upd.Running, h.upd.Now = true, true
@@ -482,7 +490,7 @@ func TestInstallGoesBackWhenAControlledSwitchCannotStart(t *testing.T) {
 		atPause func(dir string) error
 	}{
 		"no running hub to stop":   {why: "controlled update needs a running Hub to stop"},
-		"finished record not kept": {why: "pending.json.new", atPause: func(dir string) error { return os.Mkdir(update.PendingPath(dir)+".new", 0o700) }},
+		"finished record not kept": {why: "pending.json", atPause: func(dir string) error { return replaceWithDir(update.PendingPath(dir)) }},
 		"directory not synced":     {why: os.ErrPermission.Error(), atPause: func(dir string) error { return os.Chmod(dir, 0o300) }},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -628,54 +636,54 @@ func ordinaryConfirmation(t *testing.T, failure string) (*updater, *updateSettin
 }
 
 func TestUnfinishedOrdinaryUpdateResumesAtStartAndCheck(t *testing.T) {
-	u, _, _, nodes := ordinaryConfirmation(t, "packages")
-	if err := update.ClaimConfirmation(u.Dir); err != nil {
-		t.Fatal(err)
-	}
-	source := t.TempDir() // a check that works would otherwise clear the message
-	if err := update.Save(filepath.Join(source, "latest.json"), update.Manifest{Version: u.h.version, Build: u.h.build.Number,
-		Files: map[string]update.File{"linux-amd64": {Name: "personad-linux-amd64.gz"}}}); err != nil {
-		t.Fatal(err)
-	}
-	u.h.build.UpdateURL = "file://" + source
-	if bootUpdater(t, u) {
-		t.Fatal("a confirmed update asked for another confirmation")
-	}
+	first, store, p, nodes := ordinaryConfirmation(t, "packages")
+	first.Confirm(t.Context(), p)
+	h, _, _, execs := updatingHub(t, newPublisher(t, "v3-202611021900", 202611021900), "release")
+	h.store, h.build.Number, h.cfg.AutoUpdateNodes = store, p.ToBuild, true
+	h.version, h.build.Version = p.ToVersion, p.ToVersion
+	u := h.upd
+	u.Dir = first.Dir
+	requireThat(t, !bootUpdater(t, u), "a confirmed update asked for another confirmation")
 	u.start(t.Context())
 	waitForUpdate(t, u, "the first try", func() bool { return u.View().Error != "" })
-	if _, err := u.Check(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if v := u.View(); v.State != "updated" || v.Error == "" || !v.Confirmed || !u.AdoptionUnresolved() {
-		t.Fatalf("the unfinished update is not shown after a check: %q %q", v.State, v.Error)
-	}
-	if err := os.Remove(nodes); err != nil {
-		t.Fatal(err)
-	}
-	_, _ = u.Check(t.Context())
+	_, err := u.Check(t.Context())
+	requireNoError(t, err)
+	v := u.View()
+	requireThat(t, v.State == "updated" && v.Error == su(h.userLang(), "err_computer_packages") && v.Confirmed && u.AdoptionUnresolved(),
+		"unfinished update after check: %q %q", v.State, v.Error)
+	err = u.Begin(t.Context(), true)
+	requireThat(t, err != nil && strings.Contains(err.Error(), "update/development/adopting.json"), "next update: %v", err)
+	requireNoError(t, os.Remove(nodes))
+	_, err = u.Check(t.Context())
+	requireNoError(t, err)
 	if history := u.Settings.History; u.AdoptionUnresolved() || len(history) != 2 || history[1].Result != "updated" || history[1].Reason != "" {
 		t.Fatalf("the check did not finish the update: %+v", history)
 	}
+	requireNoError(t, u.Begin(t.Context(), true))
+	waitForUpdate(t, u, "the next release", func() bool { return len(execs()) == 1 })
 }
 
-// This version only reads the record: an ordinary confirmation leaves the same files as before it could.
-func TestOrdinaryConfirmationWritesNoFinishingRecord(t *testing.T) {
+func TestOrdinaryConfirmationClaimsBeforeFinishing(t *testing.T) {
 	for _, failure := range []string{"", "packages", "history"} {
 		t.Run("failure="+failure, func(t *testing.T) {
 			u, store, p, _ := ordinaryConfirmation(t, failure)
 			if failure == "history" {
 				store.writeErr = errors.New("database is down")
 			}
-			unrecorded := func() bool { return !update.HasPendingRecovery(u.Dir) && !u.AdoptionUnresolved() }
-			before := false
-			u.EdgeConfirmed = func() { before = unrecorded() } // the marker goes before any finishing work
+			marker, err := os.Stat(update.PendingPath(u.Dir))
+			requireNoError(t, err)
+			claimed := false
+			u.EdgeConfirmed = func() {
+				receipt, err := os.Stat(update.DevelopmentAdoptionPath(u.Dir))
+				claimed = err == nil && os.SameFile(marker, receipt) && !update.HasPendingRecovery(u.Dir) && update.OwnsAdoption(u.Dir, p)
+			}
 			u.Confirmed.Store(false)
 			u.Confirm(t.Context(), p)
-			_, err := os.Stat(u.StagedDir(p.ToBuild))
-			if v := u.View(); !before || !unrecorded() || v.State != "updated" || !v.Confirmed ||
-				(v.Error != "") != (failure == "packages") || os.IsNotExist(err) != (failure != "packages") {
-				t.Fatalf("the confirmation ended differently: %t %q %q, downloads %v", before, v.State, v.Error, err)
-			}
+			_, err = os.Stat(u.StagedDir(p.ToBuild))
+			v, retained := u.View(), failure != ""
+			requireThat(t, claimed && v.State == "updated" && v.Confirmed && (v.Error != "") == retained &&
+				u.AdoptionUnresolved() == retained && os.IsNotExist(err) == !retained,
+				"claimed %t, state %q %q, downloads %v", claimed, v.State, v.Error, err)
 		})
 	}
 }

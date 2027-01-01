@@ -17,7 +17,8 @@ type ProviderIdentity = modapi.InstallationIdentity
 type Provider = modapi.InstallationProvider
 
 // ProviderStatus is the authority and current selection snapshot. Matched covers provenance, stable space,
-// generation, grants and required contributions; Enabled covers the owner's switches; Active is process readiness.
+// generation, grants and required contributions; Enabled covers the installation's and the module's
+// switches; Active is process readiness.
 type ProviderStatus = modapi.InstallationProviderStatus
 
 // ProviderSource is the Manager's generic module-installation status seam.
@@ -26,14 +27,13 @@ type ProviderSource = modapi.InstallationProviderSource
 // Projection is the Manager's single Health visibility and old-module admission decision.
 type Projection = modapi.ModuleProjection
 
-// ProjectProvider applies the compatibility rules without inferring ownership from a process being alive. LEGACY
-// preserves the old module exactly; FROZEN and an unknown authority stop both writers; CLAIMED never restores the
-// legacy module. A claimed but restarting provider keeps its feature visibility while Writes is false.
-func ProjectProvider(status ProviderStatus, legacy bool) Projection {
+// ProjectProvider applies the compatibility rules without inferring ownership from a process being alive. The
+// legacy module is retired: LEGACY authority keeps the authority identity but grants no Core feature or writes;
+// FROZEN and an unknown authority stop both writers; CLAIMED never restores the legacy module. A claimed but
+// restarting provider keeps its feature visibility while Writes is false.
+func ProjectProvider(status ProviderStatus) Projection {
 	out := Projection{Authority: status.Authority, Epoch: status.Epoch}
 	switch status.Authority {
-	case AuthorityLegacy:
-		out.Feature, out.Legacy, out.Writes = legacy, legacy, legacy
 	case AuthorityClaimed:
 		out.Feature = status.Matched && status.Enabled
 		out.Writes = out.Feature && status.Active
@@ -51,9 +51,11 @@ func ProjectModuleFeatures(features []string, projection Projection) []string {
 	return features
 }
 
-// LegacyToolAvailable denies only the compiled Health tools while ownership is not LEGACY.
-func LegacyToolAvailable(name string, legacy bool) bool {
-	return name != Tool && name != StrengthTool || legacy
+// ReservedHealthTool reports the two legacy compiled Health tool names. Until the extension-first tool directory
+// cutover lands, Core must not expose them through the kernel even while the claimed extension owns Health; the
+// extension contributes the same public names through MCP tools.
+func ReservedHealthTool(name string) bool {
+	return name == Tool || name == StrengthTool
 }
 
 // Projector caches the authority read only briefly so per-request Health gates do not query PostgreSQL each time.
@@ -75,18 +77,25 @@ func WorkoutsBlocked(p Projection) bool {
 }
 
 // Project returns the current projection. Installations without an authority store or provider source are older
-// test/embedder setups and retain the legacy behavior; a present authority store that errors fails closed.
-func (p *Projector) Project(ctx context.Context, legacy bool, source ProviderSource, authority Authority, force bool) Projection {
+// test/embedder setups and retain the LEGACY authority identity but no Core feature; a present authority store that
+// errors fails closed without caching the failed read across unrelated healthy callers.
+func (p *Projector) Project(ctx context.Context, source ProviderSource, authority Authority, force bool) Projection {
 	if source == nil && authority == nil {
-		return ProjectProvider(ProviderStatus{Authority: AuthorityLegacy}, legacy)
+		return ProjectProvider(ProviderStatus{Authority: AuthorityLegacy})
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if force || p.fetched.IsZero() || time.Since(p.fetched) >= healthProjectionTTL {
-		p.status = readProviderStatus(ctx, source, authority)
+		status, err := readProviderStatus(ctx, source, authority)
+		if err != nil {
+			p.status = ProviderStatus{}
+			p.fetched = time.Time{}
+			return ProjectProvider(ProviderStatus{})
+		}
+		p.status = status
 		p.fetched = time.Now()
 	}
-	return ProjectProvider(p.status, legacy)
+	return ProjectProvider(p.status)
 }
 
 // Invalidate forces the next projection to reread authority and installation state.
@@ -96,22 +105,25 @@ func (p *Projector) Invalidate() {
 	p.mu.Unlock()
 }
 
-func readProviderStatus(ctx context.Context, source ProviderSource, authority Authority) ProviderStatus {
+func readProviderStatus(ctx context.Context, source ProviderSource, authority Authority) (ProviderStatus, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	call, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	if err := call.Err(); err != nil {
+		return ProviderStatus{}, err
+	}
 	if source != nil {
 		status, err := source.ModuleProviderStatus(call)
 		if err != nil {
-			return ProviderStatus{}
+			return ProviderStatus{}, err
 		}
-		return status
+		return status, nil
 	}
 	state, epoch, err := authority.HealthAuthorityState(call)
 	if err != nil {
-		return ProviderStatus{}
+		return ProviderStatus{}, err
 	}
-	return ProviderStatus{Authority: state, Epoch: epoch}
+	return ProviderStatus{Authority: state, Epoch: epoch}, nil
 }

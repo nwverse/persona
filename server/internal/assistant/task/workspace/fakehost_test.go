@@ -183,8 +183,15 @@ type traceStore struct {
 	decisions   []db.TodoDecisionRow
 	decisionErr error
 	row         *db.TodoRow
+	feed        []db.FeedRow
+	feedErr     error
 	mu          sync.Mutex
 	reads       []string
+}
+
+func (s *traceStore) FeedByRef(_ context.Context, ref string, _ []string, _ int) ([]db.FeedRow, error) {
+	s.read("feed " + ref)
+	return s.feed, s.feedErr
 }
 
 func (s *traceStore) read(what string) {

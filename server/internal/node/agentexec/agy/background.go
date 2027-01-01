@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/cronrule"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	agytext "github.com/nwverse/persona/server/internal/node/agentexec/agy/agyfulltext"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/filelinks"
@@ -30,19 +31,26 @@ const (
 	agyTimerExpiryGrace     = time.Minute
 )
 
+const agyTimerDurationPattern = `(?:\d+(?:\.\d+)?[hms]\s*)+`
+
 var (
 	agyTaskName        = lazyre.New(`^task-[0-9]+$`)
 	agyTaskEnd         = lazyre.New(`(?i)\bTask id "([^"\n]+)" (?:was )?(finished|failed|canceled|cancelled|killed|stopped)\b`)
 	agyTaskMessage     = lazyre.New(`(?m)^[ \t]*\[Message\] timestamp=(\S+) sender=(\S+) priority=\S+ content=([\s\S]*)`)
 	agyCronIteration   = lazyre.New(`\(iteration ([0-9]+)\)$`)
-	agyTimerDescRe     = lazyre.New(`(?i)^Timer:\s*((?:\d+(?:\.\d+)?[hms]\s*)+)(?:,|$)`)
-	agyTimerUnitRe     = lazyre.New(`(?i)(\d+(?:\.\d+)?)([hms])`)
 	agyTaskHeartbeat   = lazyre.New(`(?i)^(?:\[Notice\]\s+)?Task(?:\s+id\s+"[^"\n]+")?\s+is\s+still\s+running\b`)
 	agyServerRestart   = lazyre.New(`(?i)^(?:\[Notice\]\s+)?All your (subagents and )?background tasks have been stopped due to server restart\b`)
 	agySubagentIdleRe  = lazyre.New(`(?i)^Subagent ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) has gone idle\b`)
 	agyTaskListRow     = lazyre.New("^- .* \\(`([^`\\s]+)`\\)$")
 	agyTaskStatusRe    = lazyre.New(`^Task:\s*(\S+)\r?\nStatus:\s*([A-Za-z_]+)(?:\r?\n|$)`)
 	agyEmptySubagentRe = lazyre.New(`^You have 0 active subagent\(s\):(?:\s*\[\])?$`)
+)
+
+var (
+	agyTimerPrefixRe       = lazyre.New(`(?i)^` + agyTimerDurationPattern + `(?:,|\s|$)`)
+	agySchedulePromptRe    = lazyre.New(`(?i)(?:,|\n)\s*Prompt:[ \t]*`)
+	agyCronNumericFieldRe  = lazyre.New(`^[0-9*?][0-9*?,/-]*$`)
+	agyCronCalendarFieldRe = lazyre.New(`(?i)^(?:[0-9*?,/-]|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|mon|tue|wed|thu|fri|sat|sun)+$`)
 )
 
 // agyTaskEndIn and agyTaskMessageIn look for their patterns only in content holding the literal text every match
@@ -116,32 +124,6 @@ func agyToolStringSlice(raw json.RawMessage) []string {
 		}
 	}
 	return nil
-}
-
-func agyParseTimerDescription(description string) time.Duration {
-	m := agyTimerDescRe.FindStringSubmatch(strings.TrimSpace(description))
-	if m == nil {
-		return 0
-	}
-	var totalSec float64
-	for _, unit := range agyTimerUnitRe.FindAllStringSubmatch(m[1], -1) {
-		n, err := strconv.ParseFloat(unit[1], 64)
-		if err != nil || n <= 0 || math.IsNaN(n) || math.IsInf(n, 0) {
-			continue
-		}
-		switch strings.ToLower(unit[2]) {
-		case "h":
-			totalSec += n * 3600
-		case "m":
-			totalSec += n * 60
-		default:
-			totalSec += n
-		}
-	}
-	if nanos := totalSec * float64(time.Second); totalSec > 0 && totalSec < 1e9 && nanos < 1<<63 {
-		return time.Duration(nanos)
-	}
-	return 0
 }
 
 type agyBackgroundTasks struct {
@@ -391,6 +373,7 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 							record.oneShot = false
 							record.condition = ""
 							record.deadline = time.Time{}
+							record.task.ExpiresAt = nil
 							if n, err := strconv.Atoi(iteration[1]); err == nil && record.maxIterations > 0 && n >= record.maxIterations {
 								record.finish(proto.BackgroundTaskStatusCompleted, msgAt, true)
 								cronCompleted = true
@@ -503,17 +486,33 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 			record := byID[id]
 			if record == nil {
 				task := proto.BackgroundTask{ID: proto.BackgroundTaskID(id), Kind: proto.BackgroundTaskKindShell, StartedAt: at}
-				for line := range strings.SplitSeq(details, "\n") {
+				var promptLine string
+				for rest := details; rest != ""; {
+					line, tail, _ := strings.Cut(rest, "\n")
+					rest = tail
 					line = strings.TrimSpace(line)
 					if value, ok := strings.CutPrefix(line, "Task Description:"); ok && task.Description == "" {
 						task.Description = strings.Clone(strings.TrimSpace(value))
+						// A schedule notice can put its prompt on the next line.
+						if agyHasPrefixFold(task.Description, "Cron:") || agyHasPrefixFold(task.Description, "Timer:") {
+							next, _, _ := strings.Cut(strings.TrimSpace(rest), "\n")
+							if agyHasPrefixFold(next, "Prompt:") {
+								promptLine = strings.TrimSpace(next)
+							}
+						}
 					}
 					if value, ok := strings.CutPrefix(line, "Task logs are available at:"); ok && task.OutputFile == "" {
 						task.OutputFile = agyTaskLog(strings.TrimSpace(value), dir, conversation, name, brain)
 					}
 				}
 				finiteShell := call != nil && setAgyTaskKind(&task, call.Name(), call.Args())
-				oneShot, condition, duration, maxIterations := agyScheduleConfig(task.Description, call, conversation)
+				oneShot, condition, duration, maxIterations, cronExpr := agyScheduleConfig(task.Description, call, conversation)
+				if cronExpr != "" {
+					if promptLine != "" {
+						task.Description += "\n" + promptLine
+					}
+					task.Description = agyCronDescription(task.Description, cronExpr)
+				}
 				record = &agyTaskRecord{
 					task:          task,
 					finiteShell:   finiteShell,
@@ -523,7 +522,9 @@ func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, 
 					maxIterations: maxIterations,
 				}
 				if oneShot && duration > 0 && !at.IsZero() {
-					record.deadline = at.Add(duration)
+					deadline := at.Add(duration)
+					record.deadline = deadline
+					record.task.ExpiresAt = &deadline
 				}
 				if task.Kind == proto.BackgroundTaskKindAgent {
 					record.subagentID = agyFirstForeignUUID(details, conversation)
@@ -878,9 +879,86 @@ func agySubagentAction(step *agyStep, slot agyBackgroundCall, calledAt, at time.
 	return agySubagentOp{}, false
 }
 
+func agyHasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+// HasValidCronDescription reports whether Hub supervision can read a recurring
+// schedule from this task description.
+func HasValidCronDescription(description string) bool {
+	return !cronrule.MonitorCron(description).IsZero()
+}
+
+// MergeCronDescription fills a missing schedule with a valid source schedule.
+// It keeps the target prompt when present and otherwise uses the source description.
+func MergeCronDescription(targetDesc, sourceCronDesc string) string {
+	if HasValidCronDescription(targetDesc) {
+		return targetDesc
+	}
+	expr := cronrule.MonitorCron(sourceCronDesc).Expr()
+	if expr == "" {
+		return targetDesc
+	}
+	if prompt := agySchedulePrompt(targetDesc); prompt != "" {
+		return formatCronDescription(expr, prompt)
+	}
+	return sourceCronDesc
+}
+
+// agyCronDescription adds the schedule tool's cadence when the start notice has
+// no usable cron description.
+func agyCronDescription(description, cronExpr string) string {
+	if HasValidCronDescription(description) {
+		return description
+	}
+	rule, err := cronrule.Parse(cronExpr, 1)
+	if err != nil {
+		return description
+	}
+	return formatCronDescription(rule.Expr(), agySchedulePrompt(description))
+}
+
+func formatCronDescription(expr, prompt string) string {
+	description := "Cron: " + expr
+	if prompt != "" {
+		description += ", Prompt: " + prompt
+	}
+	return description
+}
+
+func agySchedulePrompt(description string) string {
+	description = strings.TrimSpace(description)
+	isTimer := agyHasPrefixFold(description, "Timer:")
+	if !isTimer && !agyHasPrefixFold(description, "Cron:") {
+		return description
+	}
+	if marker := agySchedulePromptRe.FindStringIndex(description); marker != nil {
+		return strings.TrimSpace(description[marker[1]:])
+	}
+	_, rest, _ := strings.Cut(description, ":")
+	rest = strings.TrimSpace(rest)
+	if isTimer {
+		return strings.TrimSpace(agyTimerPrefixRe.ReplaceAllString(rest, ""))
+	}
+
+	// An unmarked cron description may be missing fields. Stop at the first
+	// token that does not look like part of the expression.
+	fields := strings.Fields(rest)
+	if len(fields) > 0 && strings.HasPrefix(fields[0], "@") {
+		return strings.TrimSpace(rest[len(fields[0]):])
+	}
+	for i, field := range fields[:min(5, len(fields))] {
+		if !agyCronNumericFieldRe.MatchString(field) && (i < 3 || !agyCronCalendarFieldRe.MatchString(field)) {
+			break
+		}
+		rest = strings.TrimSpace(rest[len(field):])
+	}
+	return rest
+}
+
 // agyScheduleConfig extracts timer/cron settings from the schedule tool call or task description.
 // Cron takes precedence over one-shot timer classification.
-func agyScheduleConfig(description string, call *agyToolCall, conversation string) (oneShot bool, condition string, duration time.Duration, maxIterations int) {
+func agyScheduleConfig(description string, call *agyToolCall, conversation string) (oneShot bool, condition string, duration time.Duration, maxIterations int, cronExpr string) {
 	var args map[string]json.RawMessage
 	if call != nil && bgAgyToolName(call.Name()) == "schedule" {
 		_ = json.Unmarshal(call.Args(), &args)
@@ -888,12 +966,14 @@ func agyScheduleConfig(description string, call *agyToolCall, conversation strin
 	if rawMax, ok := agyToolFloat(args["MaxIterations"]); ok && rawMax > 0 && rawMax == math.Trunc(rawMax) && rawMax < 1e9 {
 		maxIterations = int(rawMax)
 	}
-	if strings.HasPrefix(description, "Cron:") || strings.TrimSpace(agyToolString(args["CronExpression"])) != "" {
-		return false, "", 0, maxIterations
+	cronExpr = strings.TrimSpace(agyToolString(args["CronExpression"]))
+	trimmedDesc := strings.TrimSpace(description)
+	if agyHasPrefixFold(trimmedDesc, "Cron:") || cronExpr != "" {
+		return false, "", 0, maxIterations, cronExpr
 	}
 	rawDur := args["DurationSeconds"]
 	hasDur := rawDur != nil && string(rawDur) != "null"
-	if hasDur || strings.HasPrefix(description, "Timer:") {
+	if hasDur || agyHasPrefixFold(trimmedDesc, "Timer:") {
 		condition = strings.TrimSpace(agyToolString(args["TimerCondition"]))
 		switch lower := strings.ToLower(condition); lower {
 		case "never":
@@ -910,11 +990,11 @@ func agyScheduleConfig(description string, call *agyToolCall, conversation strin
 		if secs, ok := agyToolFloat(rawDur); ok && secs > 0 && secs < 1e9 {
 			duration = time.Duration(secs * float64(time.Second))
 		} else {
-			duration = agyParseTimerDescription(description)
+			duration = cronrule.MonitorTimerDuration(description)
 		}
-		return true, condition, duration, 0
+		return true, condition, duration, 0, ""
 	}
-	return false, "", 0, maxIterations
+	return false, "", 0, maxIterations, ""
 }
 
 // setAgyTaskKind reports whether this is a finite shell with a verified tool call.

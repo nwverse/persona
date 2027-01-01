@@ -9,8 +9,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/resident/update"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -34,13 +36,8 @@ type ResidentReload struct {
 	servingCond           *sync.Cond
 	logger                *log.Logger
 	draining              *proto.NodeUpdateDraining
-	preflight             nodekit.PreflightSlot
-	bundleMu              sync.Mutex
-	bundleExit            func()
-	bundleParked          bool
-	bundleParkToken       string
-	bundleParkGen         uint64
-	bundleParkTimer       *time.Timer
+	preflight             update.PreflightSlot
+	bundle                *nodeupdate.BundlePark // set before serving; nil takes no .app bundle swap
 }
 
 func (r *ResidentReload) enter() (func(), error) {
@@ -268,7 +265,34 @@ func HandoverAckAbandoned(err error) bool {
 	return err.Error() == rpc.ErrClosed.Error()
 }
 
-func (n *Node) SetResidentReload(r *ResidentReload) { n.reload = r }
+func (n *Node) SetResidentReload(r *ResidentReload) {
+	n.reload = r
+	n.updater.SetGraceSetter(r)
+}
+
+// SetBundlePark lets the resident be parked for an external .app bundle swap. Set it before serving.
+func (r *ResidentReload) SetBundlePark(park *nodeupdate.BundlePark) { r.bundle = park }
+
+// bundleUpdate runs the socket's bundle_update.* calls on this resident; without a park it refuses them.
+func (r *ResidentReload) bundleUpdate() nodeupdate.BundleUpdate {
+	if r == nil || r.bundle == nil {
+		return nodeupdate.BundleUpdate{}
+	}
+	return nodeupdate.NewBundleUpdate(r.bundle, r, MarkRestart)
+}
+
+// Freeze pauses admission for a bundle swap's exit. With onlyIdle it refuses while an RPC, a reload or an assistant
+// turn is under way.
+func (r *ResidentReload) Freeze(onlyIdle bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if onlyIdle && (r.preparing || r.active > 0 || AssistantsBusy()) {
+		return false
+	}
+	r.paused = true
+	r.prepareHeadlessPaused = true
+	return true
+}
 
 func (r *ResidentReload) Resume() {
 	r.mu.Lock()
@@ -280,7 +304,7 @@ func (r *ResidentReload) Resume() {
 // Prepare is the pre-execution step of a resident reload or update. It waits, bounded by the handoff grace, for
 // admitted RPCs to finish so the replacement does not switch the process image mid-RPC, then pauses admission so new
 // work gets node_restarting during the exec gap. It never waits for an answering turn or a background task: every
-// session runs in a detached session host and the exit handover (ArmRunnerHandover plus assistantKeeper.stopAll)
+// session runs in a detached session host and the exit handover (ArmRunnerHandover plus residentShare.end)
 // hands busy conversations to the replacement mid-turn. Conversations this process still owns directly (no runner
 // or not handover-capable) are stopped here as before; runner-hosted, registered sessions are left for the exit
 // handover. A pre-transfer headless pause (SetHeadlessPaused) stays in force until the manager clears it.
@@ -348,14 +372,17 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	var procs []*assistantProc
-	liveAssistants.Range(func(key, _ any) bool {
-		p := key.(*assistantProc)
-		registered := p.registered()
-		if registered && p.handoverCapable() {
-			return true // handed to the next node process at the exit (assistantKeeper.stopAll)
+	var procs []*nodeassistant.Process
+	nodeassistant.EachLive(func(p *nodeassistant.Process) bool {
+		registered := registeredAssistant(p)
+		if registered && handoverCapable(p) {
+			return true // handed to the next node process at the exit (residentShare.end)
 		}
-		p.stopOwned(registered)
+		if registered {
+			p.StopForRestart(restartRecords{})
+		} else {
+			p.Stop()
+		}
 		procs = append(procs, p)
 		return true
 	})
@@ -457,11 +484,11 @@ func (r *ResidentReload) Announce(ctx context.Context) error {
 
 // ReportUpdatePreflightFailure lets the manager stop waiting for a replacement while the current node keeps serving.
 func (r *ResidentReload) ReportUpdatePreflightFailure(ctx context.Context, id string, err error) {
-	failure := r.preflight.Store(id, err)
+	send := r.preflight.Store(id, err)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for peer := range r.peers {
-		go r.preflight.Send(ctx, peer, failure)
+		go send(ctx, peer)
 	}
 }
 

@@ -29,16 +29,17 @@ func (e *APIError) Error() string {
 func TokenGone(code int) bool { return code == 99991663 || code == 99991664 || code == 99991661 }
 
 // Refused: Feishu will not take this message however often it is sent (the card's content refused, content-audit
-// rejection, the bot not in the chat or chat dissolved/encrypted/disallowed, the recipient resigned or unreachable,
-// the topic missing, or the app missing a permission); sending it again cannot help.
+// rejection, the bot not in the chat or chat dissolved/muted/encrypted/disallowed, the recipient resigned/invalid/
+// unreachable or cross-app mismatched, forwarding restricted, the topic missing, invalid reaction emoji_type, or the
+// app missing a permission); sending it again cannot help.
 func Refused(err error) bool {
 	if RecipientInvalid(err) || SensitiveContentRejected(err) {
 		return true
 	}
 	switch ErrorCode(err) {
 	case 230099, 230025, 200621, 200830,
-		230002, 230006, 230013, 230019, 230029, 230038, 230054, 230075, 230111, 232009,
-		311176, 99991672, 99991679:
+		230002, 230006, 230013, 230018, 230019, 230029, 230034, 230038, 230054, 230070, 230075, 230111, 231001, 232009,
+		311176, 99991672, 99991679, 99992361:
 		return true
 	}
 	return false
@@ -69,15 +70,15 @@ func MessageGone(err error) bool {
 }
 
 // Transient: the call failed for a reason that may pass, so trying again later can work: Feishu gave no answer at all
-// (the network, a timeout, the connection to the hub), it limited the rate, a server failed (5xx) or the token had to be
-// renewed. Any other answer is Feishu's word on that message or chat (deleted, past its edit period, not a card, not
-// allowed) and will not change.
+// (the network, a timeout, the connection to the hub), it limited the rate, an identical request is already in flight
+// (230049), a server failed (5xx) or the token had to be renewed. Any other answer is Feishu's word on that message or
+// chat (deleted, past its edit period, not a card, not allowed) and will not change.
 func Transient(err error) bool {
-	if err == nil || RecipientInvalid(err) {
+	if err == nil || Refused(err) {
 		return false
 	}
 	c := ErrorCode(err)
-	return c == 0 || RateLimited(err) || c >= 500 && c < 600 || TokenGone(c)
+	return c == 0 || c == 230049 || RateLimited(err) || c >= 500 && c < 600 || TokenGone(c)
 }
 
 // ChatRefused: Feishu said the bot cannot send into that chat: it is not in it (230002) or the chat was dissolved
@@ -113,7 +114,68 @@ func RecipientInvalidCode(err error) int {
 	return code
 }
 
-// ErrorCode is an APIError's code, also when it came over the bus as text ("feishu <op>: <code> <msg>"); 0 if none.
+const feishuErrorPrefix = "feishu "
+
+func isFeishuPrefixWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+// isValidFeishuOp reports whether op matches the Feishu client operation token format
+// (empty for an unset APIError.Op, or 1..4 space-separated ASCII identifier words) so
+// unrelated prose, URLs, ports, or multi-line text between "feishu " and ": " are rejected.
+func isValidFeishuOp(op string) bool {
+	if op == "" {
+		return true
+	}
+	words := 0
+	for i := 0; i < len(op); {
+		if words >= 4 {
+			return false
+		}
+		if i > 0 {
+			if op[i] != ' ' {
+				return false
+			}
+			i++
+			if i >= len(op) {
+				return false
+			}
+		}
+		c := op[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+		i++
+		for i < len(op) && op[i] != ' ' {
+			c = op[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+				return false
+			}
+			i++
+		}
+		words++
+	}
+	return words > 0
+}
+
+func parsePositiveASCIIInt(s string) (int, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// ErrorCode is an APIError's code, also when it came over the bus as text ("feishu <op>: <code> <msg>" or nested
+// inside "feishu <op>: HTTP <status>: feishu <op>: <code> <msg>"); 0 if none.
 func ErrorCode(err error) int {
 	var e *APIError
 	if errors.As(err, &e) {
@@ -123,35 +185,76 @@ func ErrorCode(err error) int {
 		return 0
 	}
 	msg := err.Error()
-	i := strings.Index(msg, "feishu ")
-	if i < 0 {
-		return 0
+	nextColon := -1
+	for pos := 0; pos < len(msg); {
+		rel := strings.Index(msg[pos:], feishuErrorPrefix)
+		if rel < 0 {
+			return 0
+		}
+		idx := pos + rel
+		afterPrefix := idx + len(feishuErrorPrefix)
+		pos = afterPrefix
+		if idx > 0 && isFeishuPrefixWordChar(msg[idx-1]) {
+			continue
+		}
+		if nextColon < afterPrefix {
+			c := strings.Index(msg[afterPrefix:], ": ")
+			if c < 0 {
+				return 0
+			}
+			nextColon = afterPrefix + c
+		}
+		op := msg[afterPrefix:nextColon]
+		if !isValidFeishuOp(op) {
+			continue
+		}
+		afterColon := msg[nextColon+2:]
+		tok := afterColon
+		if end := strings.IndexFunc(afterColon, unicode.IsSpace); end >= 0 {
+			tok = afterColon[:end]
+		}
+		if n, ok := parsePositiveASCIIInt(tok); ok {
+			return n
+		}
 	}
-	j := strings.Index(msg[i:], ": ")
-	if j < 0 {
-		return 0
-	}
-	f := strings.Fields(msg[i+j+2:])
-	if len(f) == 0 {
-		return 0
-	}
-	n, _ := strconv.Atoi(f[0])
-	return n
+	return 0
 }
 
 // nonContentAPIError reports whether e is a Feishu delivery/access/rate-limit/audit/lifecycle error unrelated to the
-// card or rich-text schema itself (e.g. bot not in chat 230002, chat dissolved 232009, topic missing 230019,
-// message recalled/deleted 230011/230110, user resigned/unreachable, encrypted/restricted chat, content audit,
-// rate limit 230020/230429/99991400, token expired, or missing permission).
+// card or rich-text schema itself (e.g. bot not in chat 230002, chat dissolved 232009, chat muted 230018, topic
+// missing 230019, message recalled/deleted/uneditable/invisible 230011/230110/230031/230050, invalid receive_id
+// 230034, in-flight duplicate 230049, forwarding restricted 230070, invalid reaction emoji_type 231001, user
+// resigned/unreachable or cross-app open_id 99992361, encrypted/restricted chat, content audit, rate limit
+// 230020/230429/99991400, monthly quota 99991403, token expired, or missing permission).
 func nonContentAPIError(e *APIError) bool {
 	if ChatRefused(e) || MessageGone(e) || RateLimited(e) || TokenGone(e.Code) || isSensitiveAuditCode(e.Code) {
 		return true
 	}
 	switch e.Code {
-	case 230006, 230013, 230019, 230027, 230029, 230038, 230054, 230075, 230111, 311176, 99991672, 99991679:
+	case 230006, 230013, 230018, 230019, 230027, 230029, 230031, 230034, 230038, 230049, 230050, 230054, 230070, 230075, 230111, 231001, 311176, 99991403, 99991672, 99991679, 99992361:
 		return true
 	}
 	return false
+}
+
+var invalidUserResourceErrCode = lazyre.New(`\berrcode:\s*100290\b`)
+
+// InvalidUserResource reports whether err indicates a cross-app open_id mismatch (99992361) or a
+// 230099 card creation error caused by an invalid user resource (ErrCode: 100290 or
+// case-insensitive "invalid user resource").
+func InvalidUserResource(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch ErrorCode(err) {
+	case 99992361:
+		return true
+	case 230099:
+		msg := strings.ToLower(err.Error())
+		return invalidUserResourceErrCode.MatchString(msg) || strings.Contains(msg, "invalid user resource")
+	default:
+		return false
+	}
 }
 
 // notCardNeedles are the lower-cased message fragments that prove an update/PATCH target is not an
@@ -262,14 +365,16 @@ func isSensitiveAuditCode(code int) bool {
 
 const sensitiveAuditCodePattern = `(?:230028|230022|11312|11248|18054)`
 
-// sensitiveNetworkPortContext matches URLs, host:port / [ipv6]:port endpoints, and explicit
-// "port N" phrases in lower-cased error text so transport failures on non-standard proxy or
-// self-hosted ports (such as ":11312/", ":11248", ":18054", "[::1]:11312", or "port 11312")
-// are never misclassified as permanent Feishu content-audit rejections when ErrorCode(err) == 0.
+// sensitiveNetworkPortContext matches URLs (including IPv6 [addr] authorities with ports, paths,
+// and query parameters), host:port / [ipv6]:port endpoints, and explicit "port N" phrases in
+// lower-cased error text so transport failures on non-standard proxy or self-hosted ports
+// (such as ":11312/", ":11248", ":18054", "[::1]:11312", "http://[::1]:11312/cb?code=11312", or
+// "port 11312") are never misclassified as permanent Feishu content-audit rejections when
+// ErrorCode(err) == 0.
 var sensitiveNetworkPortContext = lazyre.New(
-	`[a-z][a-z0-9+.-]*://[^\s"'<>)\]]+` +
-		`|\[[0-9a-f]*:[0-9a-f:.]+(?:%[a-z0-9._-]+)?\]:\d+` +
-		`|(?:\d{1,3}\.){3}\d{1,3}:\d+` +
+	`[a-z][a-z0-9+.-]*://(?:[^\s"'<>)\]\[]*\[[0-9a-f]*:[0-9a-f:.]+(?:%[a-z0-9._%-]+)?\][^\s"'<>)\]]*|[^\s"'<>)\]]+)` +
+		`|\[[0-9a-f]*:[0-9a-f:.]+(?:%[a-z0-9._%-]+)?\]:\d+(?:/[^\s"'<>)\]]*)?` +
+		`|(?:\d{1,3}\.){3}\d{1,3}:\d+(?:/[^\s"'<>)\]]*)?` +
 		`|(?:^|[^a-z0-9_-])(?:tcp[46]?|udp[46]?)\s+(?:[^\s:]+)?:\d+` +
 		`|(?:^|[^a-z0-9_.-])[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?:\d+/[^\s"'<>)\]]*` +
 		`|(?:^|[^a-z0-9_.-])(?:[a-z0-9-]+\.)+[a-z0-9-]+:\d+(?:$|[^a-z0-9_-])` +
@@ -279,17 +384,21 @@ var sensitiveNetworkPortContext = lazyre.New(
 // sensitiveCodeBoundary matches Feishu content-audit / sensitive-content codes in lower-cased
 // non-canonical wrapped text only when paired with an explicit error-code context:
 //   - labeled codes: "code=11312", "code: 11248", "code 230028", "errcode 18054", "error_code=230022", `"code":11312`
+//   - explicit error/err/audit wrappers: "upstream error: 11312 rejected", "content audit: 18054", "audit failed (11312)", "err=18054"
 //   - parenthesized wrappers: "upstream (230022)", "status (11312)", "code (11248)", "feishu send (230022): ..."
 //   - canonical-like Feishu/Lark wrappers not parsed by ErrorCode: "feishu send: 11312: ...", "lark reply: 18054: ..."
 //
 // Bare numeric tokens, opaque identifiers ("om_xxx230028xxx", "om_11312_abc", "req-11312"), and
-// network ports are intentionally excluded.
+// network ports / URL paths and queries are intentionally excluded.
 var sensitiveCodeBoundary = lazyre.New(
 	`(?:^|[^a-z0-9_.-])` +
 		`(?:` +
 		`["']?(?:(?:err(?:or)?|status)[ _-]?code|errcode|code|status)["']?(?:\s*[:=]\s*["']?|\s+)` + sensitiveAuditCodePattern + `["']?(?:$|[^a-z0-9_-])` +
-		`|(?:upstream|(?:err(?:or)?|status)[ _-]?code|errcode|code|status|error|err|(?:feishu|lark)(?:\s+[a-z][a-z0-9_-]*){0,3})\s*\(\s*` + sensitiveAuditCodePattern + `\s*\)` +
-		`|(?:feishu|lark)(?:\s+[a-z][a-z0-9_-]*){0,3}:\s+(?:` + sensitiveAuditCodePattern + `(?:$|[^a-z0-9_-])|\(\s*` + sensitiveAuditCodePattern + `\s*\))` +
+		`|["']?(?:error|err|audit)["']?\s*=\s*["']?` + sensitiveAuditCodePattern + `["']?(?:$|[^a-z0-9_-])` +
+		`|["'](?:error|err|audit)["']\s*:\s*["']?` + sensitiveAuditCodePattern + `["']?(?:$|[^a-z0-9_-])` +
+		`|(?:error|err|audit)\s+` + sensitiveAuditCodePattern + `(?:$|[^a-z0-9_-])` +
+		`|(?:upstream|(?:err(?:or)?|status)[ _-]?code|errcode|code|status|(?:error|err|audit)(?:\s+[a-z][a-z0-9_-]*){0,2}|(?:feishu|lark)(?:\s+[a-z][a-z0-9_-]*){0,3})\s*\(\s*` + sensitiveAuditCodePattern + `\s*\)` +
+		`|(?:(?:error|err|audit)(?:\s+[a-z][a-z0-9_-]*){0,2}|(?:feishu|lark)(?:\s+[a-z][a-z0-9_-]*){0,3}):\s+(?:` + sensitiveAuditCodePattern + `(?:$|[^a-z0-9_-])|\(\s*` + sensitiveAuditCodePattern + `\s*\))` +
 		`)`,
 )
 

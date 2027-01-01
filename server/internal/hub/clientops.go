@@ -59,7 +59,8 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 			return
 		}
 		query := r.URL.Query()
-		managerBound := clientop.IsGroup(kind) || kind == "assistant_start" || kind == meetingJustMeOp || kind == meetingFollowupOp
+		receipt, _ := assistantwire.BodyIDReceiptByKind(assistantwire.OperationKind(kind))
+		managerBound := clientop.IsGroup(kind) || kind == "assistant_start" || receipt.ManagerBound
 		if managerBound {
 			// Query credentials do not reach the manager (relayQuery); do not persist them in its receipt target.
 			query.Del("token")
@@ -81,9 +82,10 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 		var timing *hubttft.Timing
 		timing, r = hubttft.Admitted(r, h.logger, kind == "message", id, started)
 		caller := principalOf(r.Context()).ID
+		keyedStart := kind == "assistant_start" && r.Context().Value(assistantStartOpIDKey{}) == true
 		op, claimed, err := h.store.BeginClientOp(clientop.DBContext(r.Context(), kind), db.ClientOp{
 			ID: id, DeviceID: caller, Kind: kind, Digest: digest,
-			Target: clientop.ClaimTarget(kind, target, r.Context().Value(assistantStartOpIDKey{}) == true),
+			Target: clientop.ClaimTarget(kind, target, keyedStart),
 		})
 		timing.Mark("admission_done", err == nil && op != nil)
 		if err != nil || op == nil {
@@ -107,9 +109,10 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 		var original *db.ClientOp
 		var release func()
 		var fence time.Time
+		mayRerun := receipt.MayRerun && !h.moduleChoiceOff(managerOfContext(r), receipt.Feature)
 		if claimed {
 			fence = op.UpdatedAt
-		} else if !clientop.Reclaim(h.store, op, meetingMayRerun(op.Kind)) {
+		} else if !clientop.Reclaim(h.store, op, mayRerun) {
 			if nextFence, ok := h.reopenMessageOp(op); ok {
 				fence = nextFence
 			} else if nextFence, rel := h.clientOps.active.RecoverOrphan(h.store, op); rel != nil {
@@ -120,6 +123,12 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 				h.waitClientOp(w, r, op)
 				return
 			}
+		}
+		if claimed && keyedStart {
+			clientop.ServeStart(w, r, h.requestLang(r), recoverPanics(h, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				h.executeClientOp(w, r, kind, id, next, nil, nil, fence)
+			})))
+			return
 		}
 		h.executeClientOp(w, r, kind, id, next, original, release, fence)
 	}
@@ -178,13 +187,6 @@ func (w *clientOpWriter) Write(b []byte) (int, error) {
 	w.WriteHeader(http.StatusOK)
 	return w.body.Write(b)
 }
-
-// clientOpForgetter drops a receipt claimed for nothing (db.DB): the operation's retry runs it again.
-type clientOpForgetter interface {
-	ForgetClientOp(ctx context.Context, id string) error
-}
-
-var _ clientOpForgetter = (*db.DB)(nil)
 
 // Forget only safe retries. Keep uncertain starts bound and message refusals available until the next POST.
 func clientOpRetry(kind string, body []byte) bool { return clientop.Retry(kind, body) }
@@ -346,8 +348,9 @@ func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *db.Client
 				break // the slot switched away from may still write its outcome: wait for it like a pending one
 			}
 			// Replay recorded outcomes, including refusals. A recovered pending operation has no result.
+			featureReceipt, _ := assistantwire.BodyIDReceiptByKind(assistantwire.OperationKind(op.Kind))
 			if op.Kind == "start" || op.Kind == "assistant_start" || op.Kind == "worktree_create" || op.Kind == "lark_send" || op.Kind == "inbox_reply" || op.Kind == "inbox_handoff" || op.Kind == "lark_thread_reply" ||
-				op.Kind == meetingJustMeOp || op.Kind == meetingFollowupOp || op.Kind == todoAnswerOp || op.Kind == todoRouteOp || op.Kind == todoCreateOp || clientop.IsGroup(op.Kind) {
+				featureReceipt.ReplayUnknown || op.Kind == todoAnswerOp || op.Kind == todoRouteOp || op.Kind == todoCreateOp || clientop.IsGroup(op.Kind) {
 				var result clientOpResult
 				if json.Unmarshal(op.Result, &result) == nil && result.Status >= 200 && result.Status <= 599 {
 					writeClientOpResultForKind(w, op.Kind, result)

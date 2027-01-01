@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -43,12 +45,13 @@ func TestCompactionDeclaredPolicyAndIdleCompactable(t *testing.T) {
 			if got := tt.p.CodexLimit(); got != tt.codex {
 				t.Fatalf("codex limit %d, want %d", got, tt.codex)
 			}
-			proc := &idleReleaseProc{agent: "claude", compactIdleAt: tt.p.IdleThreshold(), contextTokens: tt.p.IdleThreshold() - 1}
-			if IdleCompactable(proc, IdleCompactDefault) {
+			proc := newProcess(agentexec.ProcessStart{Agent: "claude", CompactIdleAt: tt.p.IdleThreshold()})
+			proc.context = tt.p.IdleThreshold() - 1
+			if idleCompactable(proc) {
 				t.Fatal("compacts below idle threshold")
 			}
-			proc.contextTokens++
-			if !IdleCompactable(proc, IdleCompactDefault) {
+			proc.context++
+			if !idleCompactable(proc) {
 				t.Fatal("does not compact at idle threshold")
 			}
 		})
@@ -79,22 +82,19 @@ func TestProviderCapacityAndManagedCompactionPolicy(t *testing.T) {
 			if got := ProviderCapacity(l, tt.model); got != tt.want {
 				t.Fatalf("capacity %d, want %d", got, tt.want)
 			}
-			deps := &fakeCompactionDeps{
-				home:    t.TempDir(),
-				managed: map[string]proto.ManagedLauncher{l.Name: l},
-				agent:   "claude",
+			d := NewCompactLauncher(t.TempDir(), "", "").Managed(l).ForAgent("claude", nil)
+			launch := CompactionPolicy(d, l.Name, t.TempDir(), "", modelswitch.Execution{Model: tt.model}, func(string, string, string) (map[string]any, error) { return nil, os.ErrNotExist })
+			res, _, _ := launch.StartProfile()
+			if !res.Pin || res.Capacity != tt.want {
+				t.Fatalf("policy pin=%v capacity=%d, want true and %d", res.Pin, res.Capacity, tt.want)
 			}
-			res := CompactionPolicy(deps, l.Name, t.TempDir(), "", NewCompactionRequest("", false, "", tt.model, 0))
-			if !res.Pin() || res.Capacity() != tt.want {
-				t.Fatalf("policy pin=%v capacity=%d, want true and %d", res.Pin(), res.Capacity(), tt.want)
-			}
-			pol := sessionassistant.CompactPolicy{Window: res.Window(), Capacity: res.Capacity(), Pin: res.Pin()}
+			pol := sessionassistant.CompactPolicy{Window: res.Window, Capacity: res.Capacity, Pin: res.Pin}
 			if !slices.Contains(pol.Env(), "CLAUDE_CODE_MAX_CONTEXT_TOKENS="+strconv.Itoa(tt.want)) {
 				t.Fatalf("start env %q, want MAX_CONTEXT_TOKENS %d", pol.Env(), tt.want)
 			}
 			// Window must never exceed capacity.
-			if res.Window() > 0 && res.Window() > res.Capacity() {
-				t.Fatalf("window %d exceeded capacity %d", res.Window(), res.Capacity())
+			if res.Window > 0 && res.Window > res.Capacity {
+				t.Fatalf("window %d exceeded capacity %d", res.Window, res.Capacity)
 			}
 		})
 	}
@@ -217,27 +217,55 @@ func TestCapWindowAndMainWindowOn(t *testing.T) {
 	}
 
 	// MainWindowOn applies to managed launchers and unmanaged native Claude, never external or Codex launchers.
-	deps := &fakeCompactionDeps{
-		home:    t.TempDir(),
-		managed: map[string]proto.ManagedLauncher{"gw": {Name: "gw"}},
-		agent:   "claude",
-	}
-	if got := MainWindowOn(deps, "gw", 200_000); got != 200_000 {
+	agentName := "claude"
+	var agentErr error
+	resolve := func(context.Context, string) (string, error) { return agentName, agentErr }
+	if got := MainWindowOn(true, "gw", 200_000, resolve); got != 200_000 {
 		t.Fatalf("managed MainWindowOn = %d, want 200000", got)
 	}
-	if got := MainWindowOn(deps, "claude", 200_000); got != 200_000 {
+	if got := MainWindowOn(false, "claude", 200_000, resolve); got != 200_000 {
 		t.Fatalf("unmanaged claude MainWindowOn = %d, want 200000", got)
 	}
-	if got := MainWindowOn(deps, proto.ExternalLauncherPrefix+strings.Repeat("a", 32), 200_000); got != 0 {
+	if got := MainWindowOn(false, proto.ExternalLauncherPrefix+strings.Repeat("a", 32), 200_000, resolve); got != 0 {
 		t.Fatalf("external MainWindowOn = %d, want 0", got)
 	}
-	deps.agent = "codex"
-	if got := MainWindowOn(deps, "codex", 200_000); got != 0 {
-		t.Fatalf("unmanaged codex MainWindowOn = %d, want 0", got)
+	for _, agent := range []string{"codex", "traex"} {
+		agentName = agent
+		if got := MainWindowOn(false, agent, 200_000, resolve); got != 0 {
+			t.Fatalf("unmanaged %s MainWindowOn = %d, want 0", agent, got)
+		}
 	}
-	deps.agentErr = errors.New("probe failed")
-	if got := MainWindowOn(deps, "unknown", 200_000); got != 0 {
+	agentErr = errors.New("probe failed")
+	if got := MainWindowOn(false, "unknown", 200_000, resolve); got != 0 {
 		t.Fatalf("errored probe MainWindowOn = %d, want 0", got)
+	}
+}
+
+// The threshold of a window the manager holds the conversation to does not rise with a model that has more, and falls
+// with one that has less. Without one it is the model's, or the launcher's own when that is smaller.
+func TestIdleThresholdFollowsTheModel(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		declared, limit int
+		at, at1M, at200 int
+	}{
+		{"nothing declared, held", 0, 400_000, 300_000, 300_000, 150_000},
+		{"1M declared, held", 1_000_000, 400_000, 300_000, 300_000, 150_000},
+		{"200K declared, held", 200_000, 400_000, 150_000, 150_000, 150_000},
+		{"nothing declared", 0, 0, 150_000, 750_000, 150_000},
+		{"1M declared", 1_000_000, 0, 750_000, 750_000, 150_000},
+	} {
+		window, pinned := sessionassistant.CapWindow(tt.declared, tt.limit, true)
+		p := sessionassistant.CompactPolicy{Window: window, PinWindow: pinned}
+		after := func(reported int) int {
+			if next, changed := FollowWindow(p.DeclaredWindow(), p.IdleThreshold(), reported); changed {
+				return next
+			}
+			return p.IdleThreshold()
+		}
+		if got := [3]int{p.IdleThreshold(), after(1_000_000), after(200_000)}; got != [3]int{tt.at, tt.at1M, tt.at200} {
+			t.Errorf("%s: %v, want %v", tt.name, got, [3]int{tt.at, tt.at1M, tt.at200})
+		}
 	}
 }
 
@@ -292,84 +320,26 @@ func TestClaudeEnvLayersAndEndpoint(t *testing.T) {
 	}
 }
 
-type fakeSettingsDoc struct {
-	data map[string]any
-}
-
-func (d *fakeSettingsDoc) EnsureEnv() {
-	if _, ok := d.data["env"].(map[string]any); !ok {
-		d.data["env"] = map[string]any{}
-	}
-}
-func (d *fakeSettingsDoc) SetEnv(k, v string) {
-	d.EnsureEnv()
-	d.data["env"].(map[string]any)[k] = v
-}
-func (d *fakeSettingsDoc) EnvString(k string) (string, bool) {
-	env, _ := d.data["env"].(map[string]any)
-	v, ok := env[k]
-	if !ok {
-		return "", false
-	}
-	s, _ := v.(string)
-	return s, true
-}
-func (d *fakeSettingsDoc) DisablePlugins(names []string) {
-	m := map[string]any{}
-	for _, n := range names {
-		m[n] = false
-	}
-	d.data["enabledPlugins"] = m
-}
-func (d *fakeSettingsDoc) SetSkillOverrides(names []string) {
-	m := map[string]any{}
-	for _, n := range names {
-		m[n] = "off"
-	}
-	d.data["skillOverrides"] = m
-}
-func (d *fakeSettingsDoc) Delete(k string)          { delete(d.data, k) }
-func (d *fakeSettingsDoc) SetString(k, v string)    { d.data[k] = v }
-func (d *fakeSettingsDoc) UserSetup(string, string) {}
-func (d *fakeSettingsDoc) Marshal() ([]byte, error) {
-	return json.Marshal(d.data)
-}
-
-type fakeCompactionSettingsDeps struct {
-	origin      string
-	visitor     bool
-	oneMemory   bool
-	larkMemOff  bool
-	memDir      string
-	writtenData []byte
-}
-
-func (d *fakeCompactionSettingsDeps) LoadSettings(string, string) (SettingsDoc, error) {
-	return &fakeSettingsDoc{data: map[string]any{"env": map[string]any{"KEEP": "yes"}}}, nil
-}
-func (d *fakeCompactionSettingsDeps) MergeOwnSettings(SettingsDoc, string, string) error { return nil }
-func (d *fakeCompactionSettingsDeps) Origin(string) string                               { return d.origin }
-func (d *fakeCompactionSettingsDeps) Visitor(string) bool                                { return d.visitor }
-func (d *fakeCompactionSettingsDeps) OneMemory(string) bool                              { return d.oneMemory }
-func (d *fakeCompactionSettingsDeps) LarkAutoMemoryOff() bool                            { return d.larkMemOff }
-func (d *fakeCompactionSettingsDeps) ConversationMemoryDir(string, string) string        { return d.memDir }
-func (d *fakeCompactionSettingsDeps) InboxOrigin() string                                { return "inbox" }
-func (d *fakeCompactionSettingsDeps) AddNoProxy(base string, lookup func(string) string) (string, string) {
-	return base, base
-}
-func (d *fakeCompactionSettingsDeps) Write(id string, b []byte) (string, error) {
-	d.writtenData = b
-	return "/tmp/" + id + ".json", nil
-}
-
 func TestBuildCompactionSettings(t *testing.T) {
-	deps := &fakeCompactionSettingsDeps{memDir: "/mem/conv"}
-	cs := NewCompactionSettings("", []string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000"}, true, "http://127.0.0.1:43210/x", "127.0.0.1,localhost", "127.0.0.1,localhost", false, "/prof", "", false)
-	if _, err := BuildCompactionSettings(deps, "s1", "/cwd", "", cs); err != nil {
-		t.Fatal(err)
+	cs := NewCompactSettings([]string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000"}, true, false)
+	written := func(c CompactSettings, origin string, visitor bool, cwd string) []byte {
+		isolated := CompactMemoryOff(origin, visitor, cwd, func(_ context.Context, dir string) bool {
+			if origin == "inbox" || visitor {
+				t.Fatal("consulted owner memory on an isolated start")
+			}
+			return dir == "/cwd-private"
+		})
+		doc := map[string]any{"env": map[string]any{"KEEP": "yes"}, "autoMemoryDirectory": "/old"}
+		c.Apply(doc, "http://127.0.0.1:43210/x", loopbackNoProxyBase, loopbackNoProxyBase)
+		SetCompactMemory(doc, isolated, "/mem/conv")
+		b, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
 	}
 	var got map[string]any
-	if err := json.Unmarshal(deps.writtenData, &got); err != nil {
+	if err := json.Unmarshal(written(cs, "", false, "/cwd"), &got); err != nil {
 		t.Fatal(err)
 	}
 	env := got["env"].(map[string]any)
@@ -379,73 +349,39 @@ func TestBuildCompactionSettings(t *testing.T) {
 	if got["autoMemoryDirectory"] != "/mem/conv" {
 		t.Fatalf("autoMemoryDirectory = %v, want /mem/conv", got["autoMemoryDirectory"])
 	}
+	if _, set := env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]; set {
+		t.Fatal("local memory disabled for neighboring directory /cwd")
+	}
 
 	// Inbox origin disables auto-memory and deletes autoMemoryDirectory.
-	inboxCS := NewCompactionSettings("", nil, false, "", "", "", true, "/prof", "inbox", true)
-	if _, err := BuildCompactionSettings(deps, "s2", "/cwd", "", inboxCS); err != nil {
-		t.Fatal(err)
-	}
+	inboxCS := NewCompactSettings(nil, false, true)
 	got = nil
-	if err := json.Unmarshal(deps.writtenData, &got); err != nil {
+	if err := json.Unmarshal(written(inboxCS, "inbox", false, "/cwd"), &got); err != nil {
 		t.Fatal(err)
 	}
 	env = got["env"].(map[string]any)
 	if env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" || got["autoMemoryDirectory"] != nil {
 		t.Fatalf("inbox auto-memory not disabled: %v", got)
 	}
+
 	if _, set := env["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"]; set {
 		t.Fatal("direct profile disabled bundled skills")
 	}
-}
 
-type fakeCompactionDeps struct {
-	home     string
-	managed  map[string]proto.ManagedLauncher
-	agent    string
-	agentErr error
-}
+	got = nil
+	if err := json.Unmarshal(written(cs, "", true, "/cwd"), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["env"].(map[string]any)["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" || got["autoMemoryDirectory"] != nil {
+		t.Fatalf("visitor inherited owner memory: %v", got)
+	}
 
-func (d *fakeCompactionDeps) Home() string { return d.home }
-func (d *fakeCompactionDeps) AssistantAgent(context.Context, string) (string, error) {
-	return d.agent, d.agentErr
-}
-func (d *fakeCompactionDeps) ClaudeConfigPath(dir string) string { return dir }
-func (d *fakeCompactionDeps) ClaudeStartDir() (string, bool)     { return "", false }
-func (d *fakeCompactionDeps) ManagedLauncher(name string) (proto.ManagedLauncher, bool) {
-	l, ok := d.managed[name]
-	return l, ok
-}
-func (d *fakeCompactionDeps) LauncherEnvVars(env string) [][2]string {
-	var out [][2]string
-	for _, line := range strings.Split(env, "\n") {
-		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
-			out = append(out, [2]string{k, v})
-		}
+	// Only the configured directory disables local memory for ordinary conversations.
+	got = nil
+	if err := json.Unmarshal(written(cs, "", false, "/cwd-private"), &got); err != nil {
+		t.Fatal(err)
 	}
-	return out
-}
-func (d *fakeCompactionDeps) ProviderEnv(l proto.ManagedLauncher, _, _ string, _ bool) map[string]string {
-	out := map[string]string{}
-	if l.CompactWindow > 0 {
-		out["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = strconv.Itoa(l.CompactWindow)
+	if got["env"].(map[string]any)["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" || got["autoMemoryDirectory"] != nil {
+		t.Fatalf("local memory off left auto-memory on: %v", got)
 	}
-	for _, kv := range d.LauncherEnvVars(l.Env) {
-		out[kv[0]] = kv[1]
-	}
-	return out
-}
-func (d *fakeCompactionDeps) SettingsArg([]string) string                   { return "" }
-func (d *fakeCompactionDeps) ManagedBaseURL(l proto.ManagedLauncher) string { return l.BaseURL }
-func (d *fakeCompactionDeps) KeptProbe(context.Context, string) (ProbeEnv, bool) {
-	return ProbeEnv{}, false
-}
-func (d *fakeCompactionDeps) CodexHome() string { return filepath.Join(d.home, ".codex") }
-func (d *fakeCompactionDeps) CompactionEnvReader() SettingsEnvReader {
-	return func(string, string, string) (map[string]string, error) { return nil, os.ErrNotExist }
-}
-func (d *fakeCompactionDeps) StringEnvReader() SettingsEnvReader {
-	return func(string, string, string) (map[string]string, error) { return nil, os.ErrNotExist }
-}
-func (d *fakeCompactionDeps) ManagedEnvLayers() ManagedEnvLayers {
-	return func() []string { return nil }
 }

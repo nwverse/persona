@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -263,9 +265,9 @@ func TestTodosV2BlockersProjectionRanksAndRechecks(t *testing.T) {
 		}
 	}
 
-	gen, writes, ids := s.todoViewGen(), s.trevision.writes.Load(), map[string]bool{first: true}
+	gen, writes, ids := s.viewBook.Gen(), s.revision.Writes(), map[string]bool{first: true}
 	hosted, _, hostErr := ownerWordsHost{s, s}.TaskViews(t.Context(), ids) // the progress card's read (#23246, #23240)
-	recheck, err := s.todoViewsOf(t.Context(), ids, s.todoViewNow())
+	recheck, err := s.todoViewsOf(t.Context(), ids, s.viewBook.Now())
 	if err != nil || hostErr != nil || hosted[first].Section != byID[first].Section || hosted[first].Reason != byID[first].Reason {
 		t.Fatal(err, hostErr, hosted)
 	}
@@ -304,16 +306,16 @@ func TestTodosV2BlockersMergedIntoSharedBlockersAndDedup(t *testing.T) {
 	until := doneNow.Add(4 * time.Hour)
 	for _, id := range []string{todo3.ID, todo4.ID} {
 		s.todos.todos[id].Supervision = &Supervision{
-			State:     reviewParked,
+			State:     todobook.ReviewParked,
 			UpdatedAt: parkedAt,
 			Reviews: []TaskReview{{
 				At:        parkedAt,
-				Verdict:   reviewParked,
+				Verdict:   todobook.ReviewParked,
 				Reason:    "waiting on shared PR",
 				Until:     until,
-				WaitingOn: parkExternalEvent,
+				WaitingOn: todobook.ParkExternalEvent,
 				Evidence: &ParkEvidence{
-					Kind: parkExternalEvent,
+					Kind: todobook.ParkExternalEvent,
 					URL:  prURLVariant,
 				},
 			}},
@@ -361,7 +363,7 @@ func TestTodosV2BlockersMergedIntoSharedBlockersAndDedup(t *testing.T) {
 func TestTodosV2BlockersProjectionWithSavedOptOut(t *testing.T) {
 	st := newMemBlockerStore()
 	s, _ := newQuietServiceOn(t, st)
-	setSettings(t, s, func(v *Settings) { v.TodosV2, v.TasksKernel.state = ptr(false), labsOff })
+	setSettings(t, s, func(v *Settings) { v.TodosV2, v.Retired = ptr(false), savedtest.Retired("tasks_kernel", false) })
 	ctx := context.Background()
 
 	todoA := mustCreateTodo(t, ctx, s, "Task A", "")
@@ -418,9 +420,9 @@ func TestTodosV2PrerequisiteTargetsOnListAndDetail(t *testing.T) {
 	now := time.Now().UTC()
 	s.todos.mu.Lock()
 	s.todos.todos[dependent.ID].After = []string{dep.ID}
-	s.todos.todos[parked.ID].Supervision = &Supervision{State: reviewParked, Reviews: []TaskReview{{
-		At: now, Verdict: reviewParked, WaitingOn: parkExternalEvent,
-		Evidence: &ParkEvidence{Kind: parkExternalEvent, Target: dep.ID},
+	s.todos.todos[parked.ID].Supervision = &Supervision{State: todobook.ReviewParked, Reviews: []TaskReview{{
+		At: now, Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent,
+		Evidence: &ParkEvidence{Kind: todobook.ParkExternalEvent, Target: dep.ID},
 		Reason:   "Waiting for " + dep.ID,
 		Until:    now.Add(time.Hour),
 	}}}

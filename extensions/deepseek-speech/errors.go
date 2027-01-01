@@ -28,19 +28,23 @@ type failure struct {
 	err     error
 }
 
-func (f *failure) Error() string {
+func (f *failure) rawMessage(tokens ...string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s", f.service, f.kind)
 	if f.status != 0 {
 		fmt.Fprintf(&b, ", status %d", f.status)
 	}
 	if f.msg != "" {
-		fmt.Fprintf(&b, ": %s", cut(f.msg, 200))
+		fmt.Fprintf(&b, ": %s", cutRedactedMessage(f.msg, 200, tokens...))
 	}
 	if f.err != nil {
-		fmt.Fprintf(&b, ": %v", f.err)
+		fmt.Fprintf(&b, ": %s", rawErrorText(f.err, tokens...))
 	}
-	return redactSecrets(b.String(), "")
+	return b.String()
+}
+
+func (f *failure) Error() string {
+	return redactSecrets(f.rawMessage(), "")
 }
 
 func (f *failure) Unwrap() error { return f.err }
@@ -112,44 +116,82 @@ func classifyHTTP(status int, msg string) string {
 	return failFailed
 }
 
-// readErrorMessage extracts a human-readable error message from OpenAI-style JSON
-// (`{"error":{"message":...}}`, `{"error":"..."}`, `{"detail":"..."}`) or plain text.
-func readErrorMessage(body io.Reader) string {
-	if body == nil {
-		return ""
-	}
-	raw, _ := io.ReadAll(io.LimitReader(body, 2048))
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" {
-		return ""
-	}
+func cutRedactedMessage(msg string, limit int, tokens ...string) string {
+	return cut(redactSecretsMany(msg, tokens...), limit)
+}
+
+func extractErrorMessage(raw []byte, trimmed string) string {
 	var payload struct {
 		Error  json.RawMessage `json:"error"`
 		Detail any             `json:"detail"`
 		Msg    string          `json:"message"`
 	}
 	if json.Unmarshal(raw, &payload) != nil {
-		return cut(trimmed, 200)
+		return trimmed
 	}
 	if len(payload.Error) > 0 {
 		var nested struct {
 			Message string `json:"message"`
 		}
 		if json.Unmarshal(payload.Error, &nested) == nil && strings.TrimSpace(nested.Message) != "" {
-			return cut(strings.TrimSpace(nested.Message), 200)
+			return strings.TrimSpace(nested.Message)
 		}
 		var plain string
 		if json.Unmarshal(payload.Error, &plain) == nil && strings.TrimSpace(plain) != "" {
-			return cut(strings.TrimSpace(plain), 200)
+			return strings.TrimSpace(plain)
 		}
 	}
 	if payload.Msg != "" {
-		return cut(strings.TrimSpace(payload.Msg), 200)
+		return strings.TrimSpace(payload.Msg)
 	}
 	if payload.Detail != nil {
-		return cut(strings.TrimSpace(fmt.Sprint(payload.Detail)), 200)
+		return strings.TrimSpace(fmt.Sprint(payload.Detail))
 	}
-	return cut(trimmed, 200)
+	return trimmed
+}
+
+func readRawErrorMessage(body io.Reader) string {
+	if body == nil {
+		return ""
+	}
+	raw, _ := io.ReadAll(io.LimitReader(body, 4096))
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return ""
+	}
+	return extractErrorMessage(raw, trimmed)
+}
+
+// classifyAndCutErrorMessage classifies an extracted upstream error message
+// before secret redaction can mask auth keywords (for example, "Basic
+// authentication failed" or "Bearer unauthorized"), then scrubs and truncates
+// the text to 200 runes for storage and display.
+func classifyAndCutErrorMessage(status int, rawMsg string, tokens ...string) (kind, msg string) {
+	kind = classifyHTTP(status, rawMsg)
+	if rawMsg == "" {
+		return kind, ""
+	}
+	return kind, cutRedactedMessage(rawMsg, 200, tokens...)
+}
+
+// readClassifiedErrorMessage extracts an upstream error message, classifies it
+// from the unredacted text, and returns only the scrubbed, 200-rune-bounded
+// message so callers never store or expose unredacted upstream text.
+func readClassifiedErrorMessage(status int, body io.Reader, tokens ...string) (kind, msg string) {
+	return classifyAndCutErrorMessage(status, readRawErrorMessage(body), tokens...)
+}
+
+// readErrorMessage extracts a human-readable error message from OpenAI-style JSON
+// (`{"error":{"message":...}}`, `{"error":"..."}`, `{"detail":"..."}`) or plain text.
+// Known secrets and generic credential patterns are scrubbed before truncating to
+// 200 runes so a credential straddling the cutoff cannot leak a partial slice or
+// delimiter-split suffix.
+func readErrorMessage(body io.Reader, tokens ...string) string {
+	rawMsg := readRawErrorMessage(body)
+	if rawMsg == "" {
+		return ""
+	}
+	return cutRedactedMessage(rawMsg, 200, tokens...)
 }
 
 func cut(s string, n int) string {

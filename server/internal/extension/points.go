@@ -28,6 +28,7 @@ type Point struct {
 	Name string // the key under contributes ("connectors")
 	// Namespace is the prefix of its methods ("connector": connector.status).
 	Namespace string
+	exclusive bool // Only one enabled installation can serve this point.
 	Version   int
 	// NeedsRPC / NeedsHTTP: a contribution here needs the plugin to speak the protocol / serve HTTP.
 	NeedsRPC, NeedsHTTP bool
@@ -58,6 +59,11 @@ type ConnectorItem struct {
 	// connector_gate rule allow: the user confirms them on the phone whatever the rules say (a deny rule still denies).
 	// The user's own sends in the app are not gated, so not affected.
 	ConfirmAlways []string `json:"confirm_always,omitempty"`
+	// LocalFileArgs are the action argument names that hold an absolute path on
+	// the hub machine (for example "image"/"file"). When the connector runs in the
+	// extension sandbox, the hub validates the host file and relays only it into the
+	// extension data directory, which the sandbox mounts at the same path.
+	LocalFileArgs []string `json:"local_file_args,omitempty"`
 	// WritePolicies are the connector's promises about some of its write actions (connector.Manifest.WritePolicies,
 	// docs/extensions/connectors.md "Write policies"): reversible, the resource argument and a hub-guarded ledger.
 	WritePolicies []connectorwire.WritePolicy `json:"write_policies,omitempty"`
@@ -155,8 +161,12 @@ func checkShortcut(s ShortcutItem) error {
 		if s.UI != "" || len(s.Params) > 0 {
 			return fmt.Errorf("shortcut %s: a quick action has no page or legacy params", s.ID)
 		}
-		if !slices.Contains(wire.QuickInputKinds, q.InputKind) {
-			return fmt.Errorf("shortcut %s: quick input_kind is one of %s", s.ID, strings.Join(wire.QuickInputKinds, ", "))
+		if !q.InputKind.Valid() {
+			kinds := make([]string, len(wire.QuickInputKinds))
+			for i, k := range wire.QuickInputKinds {
+				kinds[i] = string(k)
+			}
+			return fmt.Errorf("shortcut %s: quick input_kind is one of %s", s.ID, strings.Join(kinds, ", "))
 		}
 		if q.Audience != wire.QuickAudienceFull && q.Audience != wire.QuickAudienceAnswer {
 			return fmt.Errorf("shortcut %s: quick audience is full or answer", s.ID)
@@ -600,6 +610,10 @@ func ValidateGateRules(rules []proto.LarkRule) error {
 
 var namePattern = lazyre.New(`^[a-z][a-z0-9_]{0,47}$`)
 
+// localFileArgPattern is a flat JSON argument name, the kind a connector action
+// uses for a host file path (image, file, attachment_path, …).
+var localFileArgPattern = lazyre.New(`^[a-z][a-z0-9_]{0,47}$`)
+
 // checkPackagePath is a path inside a package: relative, clean, not out of it.
 func checkPackagePath(p string) error {
 	if p == "" || strings.HasPrefix(p, "/") || strings.Contains(p, `\`) || path.Clean(p) != p || p == "." || p == ".." || strings.HasPrefix(p, "../") {
@@ -637,6 +651,14 @@ var Points = map[string]Point{
 		for _, p := range c.ConfirmAlways {
 			if _, err := path.Match(p, ""); err != nil || p == "" {
 				return c.ID, fmt.Errorf("connector %s: confirm_always pattern %q is not a valid action pattern (path.Match)", c.ID, p)
+			}
+		}
+		if len(c.LocalFileArgs) > 4 {
+			return c.ID, errors.New("connector " + c.ID + ": at most 4 local_file_args")
+		}
+		for _, arg := range c.LocalFileArgs {
+			if !localFileArgPattern.MatchString(arg) {
+				return c.ID, fmt.Errorf("connector %s: invalid local_file_arg %q", c.ID, arg)
 			}
 		}
 		if err := connectorwire.CheckWritePolicies(c.ID, c.WritePolicies, connectorwire.KeptVerb); err != nil {
@@ -905,8 +927,11 @@ var Points = map[string]Point{
 		if u.Placement != "launcher_section" && len(u.Hosts) > 0 {
 			return u.ID, fmt.Errorf("ui %s: only a launcher_section has hosts", u.ID)
 		}
-		if u.Icon != "" && (u.Placement != "nav_page" || !slices.Contains(UIIcons, u.Icon)) {
-			return u.ID, fmt.Errorf("ui %s: only a nav_page has an icon, one of %s", u.ID, strings.Join(UIIcons, ", "))
+		if u.Conversation && !SidePanel(u.Placement) {
+			return u.ID, fmt.Errorf("ui %s: only a side_panel opens from a conversation", u.ID)
+		}
+		if u.Icon != "" && (u.Placement != "nav_page" && !u.Conversation || !slices.Contains(UIIcons, u.Icon)) {
+			return u.ID, fmt.Errorf("ui %s: only a nav_page or a side_panel opened from a conversation has an icon, one of %s", u.ID, strings.Join(UIIcons, ", "))
 		}
 		if u.IconColor != "" && (u.Placement != "nav_page" || !slices.Contains(wire.Colors, u.IconColor)) {
 			return u.ID, fmt.Errorf("ui %s: only a nav_page has an icon_color, one of %s", u.ID, strings.Join(wire.Colors, ", "))
@@ -1105,6 +1130,16 @@ var Points = map[string]Point{
 		}
 		return id, nil
 	}},
+	// people_lookup: a provider that resolves exact person identifiers in message text into inline person pills
+	// and profile cards (people_lookup.resolve / card, people_lookup.schema.json; docs/extensions/extensions.md
+	// "Looking up people").
+	"people_lookup": {Name: "people_lookup", Namespace: "people_lookup", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var a PeopleLookupItem
+		if err := strict(raw, &a); err != nil {
+			return "", err
+		}
+		return a.ID.String(), checkPeopleLookup(a)
+	}},
 	// code_intelligence: a provider the built-in file viewer asks where a name is defined, implemented and used, what it
 	// is and what a file holds (code_intel.status / definition / implementation / references / hover / symbols,
 	// code_intelligence.schema.json; docs/extensions/extensions.md "Code intelligence for the file viewer").
@@ -1115,7 +1150,7 @@ var Points = map[string]Point{
 		}
 		return a.ID.String(), checkCodeIntelligence(a)
 	}},
-	"voice": {Name: "voice", Namespace: "voice", Version: 1, NeedsHTTP: true, Item: func(raw json.RawMessage) (string, error) {
+	"voice": {Name: "voice", exclusive: true, Namespace: "voice", Version: 1, NeedsHTTP: true, Item: func(raw json.RawMessage) (string, error) {
 		var v VoiceItem
 		if err := strict(raw, &v); err != nil {
 			return "", err
@@ -1224,7 +1259,7 @@ var Points = map[string]Point{
 		if err := strict(raw, &item); err != nil {
 			return "", err
 		}
-		id := item.ID
+		id := string(item.ID)
 		if !idPattern.MatchString(id) {
 			return id, fmt.Errorf("outbound id %q: 1-32 chars of a-z0-9_- starting with a letter or digit", id)
 		}

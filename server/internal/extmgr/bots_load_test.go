@@ -100,7 +100,7 @@ func newBotLoadWorld(t *testing.T, outage bool, saved bool) *botLoadWorld {
 		set := FeishuBotSettings{Enabled: true, AppID: "cli_test", SecretEnc: secret, Domain: api.srv.URL,
 			Owner:      &BotOwner{OpenID: "ou_owner", ChatID: "oc_owner", Name: "Owner", At: w.now.Add(-time.Hour)},
 			Pairing:    &botPairing{Code: "123456", Expires: w.now.Add(time.Minute)},
-			Features:   BotFeatures{Agents: true, ReadGroup: true, Reports: true},
+			Features:   assistantwire.FeishuFeatures{Agents: true, ReadGroup: true, Reports: true},
 			TopicChats: []BotChat{{ChatID: "oc_topic", Home: true, RequireOwnerMention: true, At: w.now}},
 			NudgeAfter: &nudge, SourceReportDelayMinutes: &delay, LarkCLIProfile: "saved-profile"}
 		if err := st.botStore.PutSetting(context.Background(), botSettingsKey, set); err != nil {
@@ -162,6 +162,12 @@ func TestBotInitialReadRecovery(t *testing.T) {
 			}
 			eventually(t, time.Second, "recovered connection endpoint request", func() bool {
 				return w.api.count("POST /callback/ws/endpoint") > 0
+			})
+			// A second startBots on the loaded world still replaces the connection.
+			started := w.api.count("POST /callback/ws/endpoint")
+			w.h.startBots(w.ctx)
+			eventually(t, 5*time.Second, "a connection on the second start", func() bool {
+				return w.api.count("POST /callback/ws/endpoint") > started
 			})
 			_, set := w.h.botAPI()
 			var saved FeishuBotSettings
@@ -274,7 +280,7 @@ func TestBotInitialReadDecodeFailureAndRepair(t *testing.T) {
 	}
 	// encoding/json can fill several fields before returning a type error. None may become authoritative.
 	w.h.bots.mu.Lock()
-	if w.h.bots.loaded || w.h.bots.set.Enabled || w.h.bots.set.Owner != nil || w.h.bots.api != nil {
+	if w.h.bots.loaded || w.h.bots.set.Enabled || w.h.bots.set.Owner != nil || w.h.bots.link.Client() != nil {
 		t.Error("partially decoded settings were published")
 	}
 	w.h.bots.mu.Unlock()
@@ -463,7 +469,7 @@ func TestBotInitialReadAuthorizationAndConfigFallback(t *testing.T) {
 		t.Fatal(code)
 	}
 	w.h.bots.mu.Lock()
-	connected := w.h.bots.api != nil
+	connected := w.h.bots.link.Client() != nil
 	w.h.bots.mu.Unlock()
 	if !connected {
 		t.Fatal("configured fallback did not start after a successful missing-record read")

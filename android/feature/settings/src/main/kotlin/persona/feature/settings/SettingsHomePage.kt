@@ -36,6 +36,16 @@ internal fun SettingsHomePage(
     val context = LocalContext.current
     val resources = context.resources
     val assistant = currentAssistant()
+    val features = LocalHubFeatures.current
+    val paired by services.pairing.isPaired.collectAsState()
+    val browserLoginConnect = services.deviceSettings.takeUnless { services.demo }
+    val showScanWebSignIn = browserLoginScanAvailable(
+        connect = browserLoginConnect,
+        features = features,
+        paired = paired,
+        demo = services.demo,
+    )
+    val launchBrowserScan = rememberBrowserLoginScanner(browserLoginConnect)
     var defaultDigitalAssistant by remember(context) { mutableStateOf(DigitalAssistantSettings.isDefaultAssistant(context)) }
     val digitalAssistantChoice = services.digitalAssistantModel?.choice?.collectAsState()?.value
     val digitalAssistantSubtitle = digitalAssistantChoice?.takeUnless { it.isDefault }?.fullLabel
@@ -45,6 +55,7 @@ internal fun SettingsHomePage(
         defaultDigitalAssistant = DigitalAssistantSettings.isDefaultAssistant(context)
     }
 
+    val phoneChatsActive = LocalPhoneChatsEnabled.current
     val preferencesHomeRows = listOf(
         pageEntry(SettingsPage.General, R.string.settings_home_general, PersonaIcons.settings, R.string.settings_home_general_detail, R.string.settings_search_general_aliases, updateValue),
         pageEntry(SettingsPage.Appearance, R.string.settings_style_title, PersonaIcons.lightMode, aliases = R.string.settings_search_appearance_aliases, value = PersonaTheme.style.label),
@@ -80,7 +91,7 @@ internal fun SettingsHomePage(
             )
         },
         pageEntry(SettingsPage.Translation, R.string.settings_translation_title, PersonaIcons.translate, R.string.settings_row_translation_subtitle, value = translationValue),
-        pageEntry(SettingsPage.About, R.string.settings_home_about, PersonaIcons.info, R.string.settings_home_about_detail, R.string.settings_search_about_aliases, updateValue),
+        if (!phoneChatsActive) pageEntry(SettingsPage.About, R.string.settings_home_about, PersonaIcons.info, R.string.settings_home_about_detail, R.string.settings_search_about_aliases, updateValue) else null,
         pageEntry(SettingsPage.Capsule, R.string.settings_capsule_title, PersonaIcons.notifications),
         pageEntry(SettingsPage.Desktops, R.string.settings_desktops_title, PersonaIcons.laptop),
     )
@@ -169,8 +180,19 @@ internal fun SettingsHomePage(
         },
         pageEntry(SettingsPage.Storage, R.string.settings_storage_title, PersonaIcons.archive),
         pageEntry(SettingsPage.Labs, R.string.settings_home_labs, PersonaIcons.ai, R.string.settings_home_labs_detail, R.string.settings_search_labs_aliases),
+        // While the compact-phone Chats first trial is active, surface About right beside Labs so users can always
+        // reach both directly from Settings home (aligned with iOS SettingsV2View.phoneLabsAndAbout #43491).
+        if (phoneChatsActive) pageEntry(SettingsPage.About, R.string.settings_home_about, PersonaIcons.info, R.string.settings_home_about_detail, R.string.settings_search_about_aliases, updateValue) else null,
     )
     val systemSearchRows = listOfNotNull(
+        if (showScanWebSignIn) HomeEntry(
+            key = null,
+            title = R.string.settings_browser_login_scan,
+            icon = PersonaIcons.scanCode,
+            aliases = R.string.settings_browser_login_scan_aliases,
+            itemKey = "scan-web-sign-in-search",
+            onClick = launchBrowserScan,
+        ) else null,
         services.managers?.takeUnless { services.demo }?.let { pageEntry(SettingsPage.Managers, R.string.settings_managers_title, PersonaIcons.person, R.string.settings_managers_hint) },
         pageEntry(SettingsPage.Devices, R.string.settings_devices_title, PersonaIcons.thisDevice, R.string.settings_row_devices_subtitle),
         pageEntry(SettingsPage.Pairing, R.string.settings_row_pairing, PersonaIcons.scanCode, R.string.settings_row_pairing_subtitle),
@@ -212,7 +234,9 @@ internal fun SettingsHomePage(
                 PersonaIcons.options,
                 R.string.settings_templates_more_settings_detail,
             ),
-        )
+            if (phoneChatsActive) pageEntry(SettingsPage.Labs, R.string.settings_home_labs, PersonaIcons.ai, R.string.settings_home_labs_detail, R.string.settings_search_labs_aliases) else null,
+            if (phoneChatsActive) pageEntry(SettingsPage.About, R.string.settings_home_about, PersonaIcons.info, R.string.settings_home_about_detail, R.string.settings_search_about_aliases, updateValue) else null,
+        ).filterNotNull()
         listOf(SettingsHomeGroup.Preferences to shortRows)
     } else sections.mapNotNull { section ->
         val groupLabel = resources.getString(section.group.titleRes)
@@ -235,6 +259,19 @@ internal fun SettingsHomePage(
         onClose?.let { JIconButton(PersonaIcons.close, stringResource(persona.core.designsystem.R.string.designsystem_close), it, raised = true) }
     }) {
         item("settings-search") { JSearchField(query, onQuery, stringResource(R.string.settings_search_placeholder), Modifier.fillMaxWidth().testTag("settings-search")) }
+        if (showScanWebSignIn && !searching) {
+            item("settings-scan-web-sign-in") {
+                JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.m).testTag("settings-scan-web-sign-in")) {
+                    JRow(
+                        title = stringResource(R.string.settings_browser_login_scan),
+                        leadingIcon = PersonaIcons.scanCode,
+                        chevron = false,
+                        titleLines = 2,
+                        onClick = launchBrowserScan,
+                    )
+                }
+            }
+        }
         if (services.demo && !searching) {
             item("settings-demo-notice") { JNotice(stringResource(R.string.settings_demo_notice), title = stringResource(R.string.settings_demo_mode)) }
             onExitDemo?.let { exit -> item("settings-demo-exit") { JButton(stringResource(R.string.settings_demo_connect), exit, Modifier.fillMaxWidth().padding(top = Tokens.Space.m)) } }

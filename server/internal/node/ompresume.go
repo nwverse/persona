@@ -11,13 +11,15 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // orcaResumeRefusal refuses a resume Orca does not carry out from the phone: an omp session's. Nothing was started or
 // sent; the hub words it in the request's language (apierr, rpc-errors.orca_resume).
 func orcaResumeRefusal(ctx context.Context) error {
-	return refusal("orca_resume", i18n.T(i18n.From(ctx), "rpc-errors.orca_resume"), nil)
+	return sessionexec.Refusal("orca_resume", i18n.T(i18n.From(ctx), "rpc-errors.orca_resume"), nil)
 }
 
 // ompKnownFile is the session file of id the node knows about: from the disk scan, else what herdr reported.
@@ -95,11 +97,11 @@ func ompResumeParams(ctx context.Context, id, prompt string) json.RawMessage {
 func (n *Node) resumeOmp(ctx context.Context, id string, params json.RawMessage) (any, error) {
 	s, ok := n.ompResumeSession(id)
 	if !ok {
-		return nil, refusal("omp_resume_unknown", light.ResumeUnknownNote, nil)
+		return nil, sessionexec.Refusal("omp_resume_unknown", light.ResumeUnknownNote, nil)
 	}
 	if n.defaultKind() == proto.EngineOrca {
 		return nil, orcaResumeRefusal(ctx)
 	}
 	return n.resumeInTerminal(ctx, s.Cwd, []string{ompAgent, "--resume", s.Path}, id, params,
-		func(owner *runtimeConn) bool { return owner != nil })
+		func(owner *runtimeowner.Conn) bool { return owner != nil })
 }

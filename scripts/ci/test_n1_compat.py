@@ -13,6 +13,8 @@ import n1_compat  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
 import host_bash  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test"))
+import fake_exe  # noqa: E402
 
 
 class ChoosePreviousTests(unittest.TestCase):
@@ -36,12 +38,12 @@ class WorkflowTagTests(unittest.TestCase):
 
     def fetch_steps(self):
         workflow = yaml.safe_load((n1_compat.ROOT / ".github/workflows/server-test.yml").read_text(encoding="utf-8"))
-        for name in ("server", "build"):
+        for name in ("build",):
             steps = workflow["jobs"][name]["steps"]
             names = [step.get("name") for step in steps]
             at = names.index("Fetch the latest stable release tags for the N-1 check")
             self.assertLess(at, names.index("Server checks"))
-            self.assertEqual(steps[at]["if"], "matrix.shard == 'build'")
+            self.assertEqual(steps[at]["if"], "matrix.shard == 'build-n1'")
             yield name, steps[at]["run"]
 
     def test_the_build_shards_fetch_the_previous_stable_release_into_a_shallow_checkout(self):
@@ -59,9 +61,54 @@ class WorkflowTagTests(unittest.TestCase):
                                    capture_output=True, timeout=60)
                     with patch.object(n1_compat, "ROOT", checkout):
                         tags = n1_compat.stable_tags_with_commits()
-                    self.assertEqual(len(tags), 2)
+                    self.assertEqual(len(tags), 1)
                     head = self.git("-C", str(checkout), "rev-parse", "HEAD")
                     self.assertEqual(n1_compat.choose_previous(tags, head), expected)
+
+    def test_stable_tags_with_commits_ignores_non_stable_tags_and_disambiguates_refs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            self.git("init", "-q", "-b", "main", str(repo))
+            self.git("-C", str(repo), "config", "commit.gpgsign", "false")
+            self.git("-C", str(repo), "commit", "-q", "--allow-empty", "-m", "v0.10.0")
+            tag_commit = self.git("-C", str(repo), "rev-parse", "HEAD")
+            self.git("-C", str(repo), "tag", "v0.10.0")
+            self.git("-C", str(repo), "commit", "-q", "--allow-empty", "-m", "v0.11.0")
+            head_commit = self.git("-C", str(repo), "rev-parse", "HEAD")
+            self.git("-C", str(repo), "tag", "v0.11.0")
+            # A branch sharing a stable tag name must not shadow refs/tags/<tag>.
+            self.git("-C", str(repo), "branch", "v0.10.0", head_commit)
+            # A non-stable v* tag pointing at a blob must not abort tag discovery.
+            blob_sha = subprocess.run(
+                ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+                input="not a commit\n", text=True, capture_output=True, check=True, timeout=60,
+            ).stdout.strip()
+            self.git("-C", str(repo), "tag", "v-blob", blob_sha)
+            with patch.object(n1_compat, "ROOT", repo):
+                tags = n1_compat.stable_tags_with_commits()
+            self.assertEqual(tags, [("v0.11.0", head_commit), ("v0.10.0", tag_commit)])
+
+    def test_git_disables_repository_hooks_when_adding_worktree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            worktree = Path(directory) / "previous"
+            marker = Path(directory) / "hook-ran"
+            self.git("init", "-q", "-b", "main", str(repo))
+            self.git("-C", str(repo), "config", "commit.gpgsign", "false")
+            hooks_dir = repo / "scripts" / "hooks"
+            hooks_dir.mkdir(parents=True)
+            hook = hooks_dir / "post-checkout"
+            fake_exe.write(hook, f"#!/bin/sh\necho ran > '{marker}'\n")
+            self.git("-C", str(repo), "add", "-A")
+            self.git("-C", str(repo), "commit", "-q", "-m", "v0.10.0")
+            self.git("-C", str(repo), "tag", "v0.10.0")
+            self.git("-C", str(repo), "config", "core.hooksPath", "scripts/hooks")
+            with patch.object(n1_compat, "ROOT", repo):
+                try:
+                    n1_compat.git("worktree", "add", "--detach", str(worktree), "v0.10.0")
+                finally:
+                    n1_compat.git("worktree", "remove", "--force", str(worktree), check=False)
+            self.assertFalse(marker.exists(), "post-checkout hook must not execute in the disposable worktree")
 
 
 class WireTests(unittest.TestCase):

@@ -3,12 +3,20 @@ package history
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"slices"
 	"strings"
+	"sync"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/prompts"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/triage"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // Shared daily extraction contract reuse: the history executor
@@ -42,6 +50,8 @@ type ContractRequest struct {
 	// Identity fields for logging/report correlation (not sent separately).
 	Chat string `json:"-"`
 	Day  string `json:"-"`
+
+	lowEffort bool
 }
 
 // ContractCaller is the model-call port the executor depends on. The production
@@ -85,13 +95,19 @@ func (c *ModelContractCaller) CallContract(ctx context.Context, req ContractRequ
 		tier = model.Small
 	}
 	mr := model.Request{
-		Step:      req.Step,
-		Tier:      tier,
-		System:    req.System,
-		User:      req.UserJSON,
-		MaxTokens: maxTokens,
-		Schema:    req.Schema,
-		Effort:    c.Effort, CacheSystem: model.BatchCache(req.Step, req.Multiple),
+		Step:                 req.Step,
+		Tier:                 tier,
+		System:               req.System,
+		User:                 req.UserJSON,
+		MaxTokens:            maxTokens,
+		Schema:               req.Schema,
+		Effort:               c.Effort,
+		CacheSystem:          model.BatchCache(req.Step, req.Multiple),
+		RequireValidOutput:   true,
+		RecoverInvalidOutput: validateRecoveredDailyEnvelope,
+	}
+	if req.lowEffort {
+		mr.Effort = "low"
 	}
 	// A dedicated lane model is an explicit single-candidate chain: the Hub tries
 	// exactly that model via model.complete's "models" field and never falls back
@@ -103,7 +119,78 @@ func (c *ModelContractCaller) CallContract(ctx context.Context, req ContractRequ
 	if err != nil {
 		return "", err
 	}
+	if resp.Nonconforming != "" && !isTruncatedOutputProblem(resp.Nonconforming) && validateRecoveredDailyEnvelope(resp.Text) {
+		resp.Nonconforming = ""
+	}
+	if err := resp.OutputError(); err != nil {
+		return "", err
+	}
 	return resp.Text, nil
+}
+
+func isTruncatedOutputProblem(problem string) bool {
+	low := strings.ToLower(problem)
+	return strings.Contains(low, "cut off at max_tokens") ||
+		strings.Contains(low, "output token limit") ||
+		strings.Contains(low, "truncated")
+}
+
+// validateRecoveredDailyEnvelope checks whether a complete valid JSON object
+// returned via ModelErrorCodeInvalidOutput still carries the required top-level
+// daily contract arrays (summary, facts, mentions, assertions, observations).
+// This keeps missing top-level fields, wrong top-level types, and truncated
+// outputs unreadable while allowing responses with only individual malformed
+// elements inside facts[] or observations[] to reach lenient per-element
+// projection.
+func validateRecoveredDailyEnvelope(raw string) bool {
+	var env struct {
+		Summary      []json.RawMessage `json:"summary"`
+		Facts        []json.RawMessage `json:"facts"`
+		Mentions     []json.RawMessage `json:"mentions"`
+		Assertions   []json.RawMessage `json:"assertions"`
+		Observations []json.RawMessage `json:"observations"`
+	}
+	if err := json.Unmarshal([]byte(raw), &env); err != nil {
+		return false
+	}
+	return env.Summary != nil && env.Facts != nil && env.Mentions != nil && env.Assertions != nil && env.Observations != nil
+}
+
+func privatePersonRef(id string, keywords []string) bool {
+	if len(keywords) == 0 {
+		return false
+	}
+	bare := strings.TrimSpace(id)
+	bare = strings.TrimPrefix(bare, "people/")
+	bare = strings.TrimPrefix(bare, "person:")
+	if bare == "" {
+		return false
+	}
+	return triage.PrivateLine(bare, keywords) ||
+		triage.PrivateLine("people/"+bare, keywords) ||
+		triage.PrivateLine("person:"+bare, keywords)
+}
+
+func privateProjectRef(id string, keywords []string) bool {
+	if len(keywords) == 0 {
+		return false
+	}
+	bare := strings.TrimSpace(id)
+	bare = strings.TrimPrefix(bare, "projects/")
+	if bare == "" {
+		return false
+	}
+	return triage.PrivateLine(bare, keywords) ||
+		triage.PrivateLine("projects/"+bare, keywords)
+}
+
+// canLowerEffort reports when a retry can ask the hub for less reasoning.
+func (c *ModelContractCaller) canLowerEffort() bool {
+	hub, ok := c.Model.(model.Hub)
+	if !ok || !hub.SupportsCandidateEffort || (c.LaneModel == "" && !hub.HasActiveRoute()) {
+		return false
+	}
+	return c.Effort == "medium" || c.Effort == "high"
 }
 
 // ErrContractModelMissing is returned when the production caller has no model.
@@ -174,21 +261,456 @@ func BuildDailyInput(item QueueItem, day KBDay, kind, language string, prov *sch
 	return in
 }
 
-// UserWordFor returns the prompt's word for the user in the target language.
-// It is a small deterministic subset of the curate norm.UserWord mapping for
-// the languages the history fixtures and deployments use; unknown tags fall
-// back to the English "the user".
-func UserWordFor(language string) string {
-	switch {
-	case len(language) >= 2 && (language[:2] == "zh" || language == "zh-Hans" || language == "zh-Hant"):
-		return "用户"
-	case len(language) >= 2 && language[:2] == "ja":
-		return "ユーザー"
-	case len(language) >= 2 && language[:2] == "ko":
-		return "사용자"
-	default:
-		return "the user"
+// DailyInputContext carries resolved speaker attribution and chat metadata for
+// one history extraction unit, aligning history requests with the daily lane's
+// ChatName, Kind, Owner, Known and per-line Who context. Missing fields degrade
+// gracefully without error.
+type DailyInputContext struct {
+	// ChatName is the readable chat display name (meta.Name). When empty,
+	// BuildDailyInputWithContext falls back to item.Chat.
+	ChatName string
+	// Kind is the conversation kind from chat metadata ("dm", "group", "mail",
+	// "bot", etc.). When empty, falls back to item.Source.
+	Kind string
+	// Source overrides item.Source for speaker resolution when meta.Source is known.
+	Source string
+	// Entity overrides the KB entity kind (default "chats") for speaker resolution.
+	Entity string
+	// MailSourceID is meta.source_id for mail units.
+	MailSourceID string
+	// Space is the chat's KB space (meta.space, e.g. "health", "work", "family")
+	// used for default sensitivity and standing-exit classification.
+	Space string
+	// Tags are chat metadata tags for speaker resolution.
+	Tags []string
+	// Owner is the resolved user identity (kb.owner + owner_aliases) used by
+	// speaker.Resolve.
+	Owner speaker.Owner
+	// OwnerNames is the deduplicated display name list emitted as owner_names;
+	// when empty, Owner.Names is used.
+	OwnerNames []string
+	// Members are the resolved unit members (meta.people) used by speaker.Resolve
+	// and to populate known_entities.
+	Members []speaker.Person
+	// Projects are resolved project entities (meta.projects) emitted in known_entities.
+	Projects []schema.Entity
+}
+
+// BuildDailyInputWithContext maps one queued history unit, its KB day and its
+// resolved speaker/chat context into schema.DailyInput. It delegates directly
+// to the shared single/multi-day pack builder (1-day special case) so live
+// extraction, multi-day packing, and speaker attribution share one path.
+func BuildDailyInputWithContext(item QueueItem, day KBDay, ictx DailyInputContext, language string, prov *schema.Provenance, privacy ...InputPrivacy) schema.DailyInput {
+	var pf InputPrivacy
+	if len(privacy) > 0 {
+		pf = privacy[0]
 	}
+	comp := buildCompositePackInput([]packCandidate{{
+		Ranked: RankedQueueItem{Item: item},
+		Day:    day,
+	}}, ictx, language, prov, pf)
+	return comp.Input
+}
+
+// ownerNamesOf extracts the deduplicated owner display-name list from kb.owner
+// and configured OwnerAliases, matching curate.ownerNames.
+func ownerNamesOf(o wire.KBOwner, extra []string) []string {
+	var out []string
+	out = append(out, o.Name)
+	out = append(out, o.Aliases...)
+	for _, h := range o.Handles {
+		if h.Kind == "email" {
+			if local, _, ok := strings.Cut(h.Value, "@"); ok && len(local) >= 3 {
+				out = append(out, local)
+			}
+		}
+	}
+	out = append(out, extra...)
+	var clean []string
+	for _, n := range out {
+		n = strings.TrimSpace(n)
+		if n != "" && !slices.ContainsFunc(clean, func(x string) bool { return norm.Q(x) == norm.Q(n) }) {
+			clean = append(clean, n)
+		}
+	}
+	return voice.Names(clean)
+}
+
+// historyFullMembers mirrors curate.fullMembers: chats up to this size resolve
+// per-member details (aliases and handles); larger groups fall back to the
+// single ListPeople map so a huge group never triggers thousands of RPCs.
+const historyFullMembers = 400
+
+// speakerContextCache caches owner, people and project metadata across one
+// RunExecute round so concurrent workers share lookups without redundant RPCs.
+// All lookups degrade gracefully when the KB reader does not implement
+// SpeakerContextReader or when individual entities are missing.
+type speakerContextCache struct {
+	reader       SpeakerContextReader
+	ownerAliases []string
+
+	ownerOnce  sync.Once
+	owner      speaker.Owner
+	ownerNames []string
+	ownerKnown bool
+
+	peopleListOnce sync.Once
+	peopleNames    map[string]string
+
+	mu       sync.Mutex
+	people   map[string]speaker.Person
+	projects map[string]string
+}
+
+func newSpeakerContextCache(kb KBReader, ownerAliases []string) *speakerContextCache {
+	var r SpeakerContextReader
+	if kb != nil {
+		r, _ = kb.(SpeakerContextReader)
+	}
+	return &speakerContextCache{
+		reader:       r,
+		ownerAliases: append([]string(nil), ownerAliases...),
+		people:       map[string]speaker.Person{},
+		projects:     map[string]string{},
+	}
+}
+
+func (c *speakerContextCache) resolveOwner(ctx context.Context) (speaker.Owner, []string) {
+	c.ownerOnce.Do(func() {
+		var o wire.KBOwner
+		fetchedOK := false
+		if c.reader != nil {
+			if fetched, err := c.reader.GetOwner(ctx); err == nil {
+				o = fetched
+				fetchedOK = true
+			}
+		}
+		rawOwner := speaker.OwnerOf(o, nil)
+		c.owner = speaker.OwnerOf(o, c.ownerAliases)
+		c.ownerNames = ownerNamesOf(o, c.ownerAliases)
+		c.ownerKnown = fetchedOK && (len(rawOwner.Names) > 0 || len(rawOwner.Handles) > 0)
+	})
+	return c.owner, c.ownerNames
+}
+
+// resolveOwnerWithStatus returns the resolved owner identity and whether owner
+// attribution was actually fetched and populated (so callers can fail open when
+// owner metadata is unavailable or unconfigured).
+func (c *speakerContextCache) resolveOwnerWithStatus(ctx context.Context) (speaker.Owner, bool) {
+	owner, _ := c.resolveOwner(ctx)
+	return owner, c.ownerKnown
+}
+
+func (c *speakerContextCache) listPeople(ctx context.Context) map[string]string {
+	c.peopleListOnce.Do(func() {
+		if c.reader == nil {
+			return
+		}
+		if names, err := c.reader.ListPeople(ctx); err == nil {
+			c.peopleNames = names
+		}
+	})
+	return c.peopleNames
+}
+
+func (c *speakerContextCache) resolveMembers(ctx context.Context, ids []string, full bool) []speaker.Person {
+	if len(ids) == 0 {
+		return nil
+	}
+	var names map[string]string
+	if !full {
+		names = c.listPeople(ctx)
+	}
+	out := make([]speaker.Person, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		c.mu.Lock()
+		p, cached := c.people[id]
+		c.mu.Unlock()
+		if cached {
+			out = append(out, p)
+			continue
+		}
+		if !full || c.reader == nil {
+			out = append(out, speaker.Person{ID: id, Name: names[id]})
+			continue
+		}
+		fetched, err := c.reader.GetPerson(ctx, id)
+		if err != nil {
+			// Never cache failed reads; fall back gracefully.
+			out = append(out, speaker.Person{ID: id})
+			continue
+		}
+		if fetched.ID == "" {
+			fetched.ID = id
+		}
+		c.mu.Lock()
+		c.people[id] = fetched
+		c.mu.Unlock()
+		out = append(out, fetched)
+	}
+	return out
+}
+
+func (c *speakerContextCache) resolveProjects(ctx context.Context, ids []string) []schema.Entity {
+	if len(ids) == 0 || c.reader == nil {
+		return nil
+	}
+	out := make([]schema.Entity, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		c.mu.Lock()
+		name, cached := c.projects[id]
+		c.mu.Unlock()
+		if !cached {
+			fetched, err := c.reader.GetProjectName(ctx, id)
+			if err != nil {
+				continue
+			}
+			name = strings.TrimSpace(fetched)
+			c.mu.Lock()
+			c.projects[id] = name
+			c.mu.Unlock()
+		}
+		if name != "" {
+			out = append(out, schema.Entity{ID: "projects/" + id, Type: "project", Name: name})
+		}
+	}
+	return out
+}
+
+func (c *speakerContextCache) resolveUnit(ctx context.Context, meta KBMeta) DailyInputContext {
+	owner, ownerNames := c.resolveOwner(ctx)
+	full := len(meta.People) <= historyFullMembers || meta.Kind == "dm" || meta.Kind == "mail"
+	return DailyInputContext{
+		ChatName:     meta.Name,
+		Kind:         meta.Kind,
+		Source:       meta.Source,
+		MailSourceID: meta.SourceID,
+		Space:        meta.Space,
+		Tags:         meta.Tags,
+		Owner:        owner,
+		OwnerNames:   ownerNames,
+		Members:      c.resolveMembers(ctx, meta.People, full),
+		Projects:     c.resolveProjects(ctx, meta.Projects),
+	}
+}
+
+// collectInputMeta snapshots the deduplicated metadata tokens actually sent in
+// a DailyInput (Chat, ChatName, Owner, Known IDs/Names/Aliases, and Who/Speaker
+// labels) so policy-change replays can re-evaluate newly added privacy lists
+// against the exact extraction-time metadata even after renames or deletions.
+func collectInputMeta(in schema.DailyInput) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	add(in.Chat)
+	add(in.ChatName)
+	for _, n := range in.Owner {
+		add(n)
+	}
+	for _, k := range in.Known {
+		add(k.ID)
+		add(k.Name)
+		for _, a := range k.Aliases {
+			add(a)
+		}
+	}
+	for _, l := range in.Lines {
+		add(l.Who)
+		add(l.Speaker)
+	}
+	return out
+}
+
+// ArchivedMetadataMatchesPrivacy checks the extraction-time metadata snapshot
+// recorded on an archived RawEntry against the active privacy lists.
+func ArchivedMetadataMatchesPrivacy(archived RawEntry, pf InputPrivacy) bool {
+	return archivedMetadataMatchesPrivacy(archived, pf)
+}
+
+// archivedMetadataMatchesPrivacy checks the extraction-time metadata snapshot
+// recorded on an archived RawEntry against the active privacy lists.
+func archivedMetadataMatchesPrivacy(archived RawEntry, pf InputPrivacy) bool {
+	if !pf.contentActive() {
+		return false
+	}
+	if len(pf.Keywords) > 0 {
+		for _, tok := range archived.InputMeta {
+			if triage.PrivateLine(tok, pf.Keywords) {
+				return true
+			}
+			if pid := speaker.PersonID(tok); pid != "" && privatePersonRef(pid, pf.Keywords) {
+				return true
+			}
+			if strings.HasPrefix(tok, "people/") && privatePersonRef(tok, pf.Keywords) {
+				return true
+			}
+			if strings.HasPrefix(tok, "projects/") && privateProjectRef(tok, pf.Keywords) {
+				return true
+			}
+		}
+		for _, who := range archived.LineWho {
+			if who == "" {
+				continue
+			}
+			if triage.PrivateLine(who, pf.Keywords) {
+				return true
+			}
+			if pid := speaker.PersonID(who); pid != "" && privatePersonRef(pid, pf.Keywords) {
+				return true
+			}
+		}
+		for _, sp := range archived.LineSpeaker {
+			if sp != "" && triage.PrivateLine(sp, pf.Keywords) {
+				return true
+			}
+		}
+	}
+	if len(pf.BlockSenders) > 0 {
+		for _, sp := range archived.LineSpeaker {
+			if sp != "" && triage.BlockedSender(sp, pf.BlockSenders) {
+				return true
+			}
+		}
+		for _, tok := range archived.InputMeta {
+			if tok != "" && triage.BlockedSender(tok, pf.BlockSenders) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// contextHasPrivacyMatchStrict checks current chat/speaker/entity metadata
+// against active privacy lists, returning an error on any KB metadata lookup
+// failure (owner, people, projects) so policy-change replay fails closed when
+// safety cannot be established.
+func (c *speakerContextCache) contextHasPrivacyMatchStrict(ctx context.Context, meta KBMeta, pf InputPrivacy) (bool, error) {
+	if !pf.contentActive() {
+		return false, nil
+	}
+	if len(pf.Keywords) > 0 && meta.Name != "" && triage.PrivateLine(meta.Name, pf.Keywords) {
+		return true, nil
+	}
+	if c.reader != nil {
+		if o, err := c.reader.GetOwner(ctx); err != nil {
+			if !errors.Is(err, kbsrc.ErrNotFound) {
+				return false, err
+			}
+		} else if len(pf.Keywords) > 0 {
+			for _, n := range ownerNamesOf(o, c.ownerAliases) {
+				if triage.PrivateLine(n, pf.Keywords) {
+					return true, nil
+				}
+			}
+		}
+	} else if len(pf.Keywords) > 0 {
+		for _, n := range ownerNamesOf(wire.KBOwner{}, c.ownerAliases) {
+			if triage.PrivateLine(n, pf.Keywords) {
+				return true, nil
+			}
+		}
+	}
+
+	if len(pf.Keywords) > 0 {
+		for _, pid := range meta.People {
+			if privatePersonRef(pid, pf.Keywords) {
+				return true, nil
+			}
+		}
+		for _, pid := range meta.Projects {
+			if privateProjectRef(pid, pf.Keywords) {
+				return true, nil
+			}
+		}
+	}
+	if c.reader == nil {
+		return false, nil
+	}
+
+	full := len(meta.People) <= historyFullMembers || meta.Kind == "dm" || meta.Kind == "mail"
+	var peopleList map[string]string
+	if len(meta.People) > 0 && !full {
+		var err error
+		peopleList, err = c.reader.ListPeople(ctx)
+		if err != nil {
+			return false, err
+		}
+	}
+	for _, pid := range meta.People {
+		pid = strings.TrimSpace(pid)
+		if pid == "" {
+			continue
+		}
+		var m speaker.Person
+		if full {
+			var err error
+			m, err = c.reader.GetPerson(ctx, pid)
+			if err != nil {
+				return false, err
+			}
+		} else {
+			m = speaker.Person{ID: pid, Name: peopleList[pid]}
+		}
+		if len(pf.Keywords) > 0 {
+			if privatePersonRef(m.ID, pf.Keywords) || triage.PrivateLine(m.Name, pf.Keywords) {
+				return true, nil
+			}
+			for _, a := range m.Aliases {
+				if triage.PrivateLine(a, pf.Keywords) {
+					return true, nil
+				}
+			}
+		}
+		if len(pf.BlockSenders) > 0 {
+			if m.Name != "" && triage.BlockedSender(m.Name, pf.BlockSenders) {
+				return true, nil
+			}
+			for _, a := range m.Aliases {
+				if a != "" && triage.BlockedSender(a, pf.BlockSenders) {
+					return true, nil
+				}
+			}
+		}
+	}
+	for _, pid := range meta.Projects {
+		pid = strings.TrimSpace(pid)
+		if pid == "" {
+			continue
+		}
+		name, err := c.reader.GetProjectName(ctx, pid)
+		if err != nil {
+			return false, err
+		}
+		if len(pf.Keywords) > 0 && (privateProjectRef(pid, pf.Keywords) || triage.PrivateLine(name, pf.Keywords)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// UserWordFor returns the prompt's word for the user in the target language,
+// delegating to the shared norm.UserWord mapping with an English fallback when
+// language is empty.
+func UserWordFor(language string) string {
+	if strings.TrimSpace(language) == "" {
+		return norm.UserWord("en")
+	}
+	return norm.UserWord(language)
 }
 
 // RenderContractRequest renders the fixed daily extraction prompt/schema request for

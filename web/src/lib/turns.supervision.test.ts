@@ -162,11 +162,9 @@ describe("supervision rounds", () => {
     expect(live.kind === "supervision" && live.lines.at(-1)?.id).toBe("live");
   });
 
-  it("keeps interruption and the last reply inside the complete quiet trace", () => {
+  it("shows an interrupted round, its last words before the interruption (#45094)", () => {
     const stop: Item = { id: "n3#0", seq: 3, role: "system", kind: "notice", text: "已中断" }; // i18n-ignore: transcript interrupt marker
-    const [line] = chatLines([user(1), narration(2), stop]);
-    expect(line.kind).toBe("supervision");
-    expect(line.kind === "supervision" && line.lines.map((l) => l.kind)).toEqual(["segment", "notice"]);
+    expect(chatLines([user(1), narration(2), stop]).map((l) => l.kind)).toEqual(["segment", "notice"]);
   });
 
   it.each(["notify_user", "ask_user", "mcp__persona__notify_user", "mcp__persona__ask_user"])("promotes successful %s but never an error", (name) => {
@@ -429,5 +427,39 @@ describe("supervision rounds", () => {
       turn_error_kind: "transient",
     });
     expect(withErr.some((l) => l.kind === "apiError")).toBe(true);
+  });
+
+  it("folds trailing generation errors for atomic silent interaction_answer and keeps promoted/noop/plain fail-visible", () => {
+    const detachOpts = { background: true, main: true, pushGrading: true, detachBackground: true } as const;
+    const answer = call(2, "mcp__persona__interaction_answer", {
+      interaction_id: "ix1", allow: true, reason: "Safe git status", finish_silent: true,
+    });
+    const genErr: Item = {
+      id: "e4#0", seq: 4, role: "assistant", kind: "text", ts: "2026-12-21T11:20:09Z",
+      text: "API Error: response encountered a generation error", is_error: true,
+    };
+
+    const silentReceipt = JSON.stringify({
+      result: "Allowed.", visibility: "silent", level: "triage", summary: "Safe git status", hint: "Output one short closing sentence.",
+    });
+    const folded = chatLines([user(1), answer, result(3, answer, silentReceipt), genErr], detachOpts);
+    expect(folded.some((l) => l.kind === "apiError")).toBe(false);
+    expect(folded[0]?.kind).toBe("supervision");
+    const withErr = withSessionTurnError(folded, {
+      turn_error: "response encountered a generation error",
+      turn_error_kind: "transient",
+    });
+    expect(withErr.some((l) => l.kind === "apiError")).toBe(false);
+
+    for (const badReceipt of [
+      JSON.stringify({ result: "Allowed.", visibility: "user", noop: true, downgraded: true, summary: "Promoted" }),
+      JSON.stringify({ result: "Allowed.", ok: true, noop: true, message: "Not active" }),
+      JSON.stringify({ result: "Allowed.", ok: true, noop: true, finish_error: "hold expired" }),
+      "Allowed; delivered.",
+    ]) {
+      const visible = chatLines([user(1), answer, result(3, answer, badReceipt), genErr], detachOpts);
+      expect(visible.some((l) => l.kind === "apiError")).toBe(true);
+      expect(visible.some((l) => l.kind === "supervision")).toBe(false);
+    }
   });
 });

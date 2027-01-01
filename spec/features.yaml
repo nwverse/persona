@@ -119,6 +119,17 @@ features:
     stored: {field: main_context_menu}
     beta_since: 2026-12-17
     refs: [30067]
+  - id: main_tray_exclude_directions
+    summary: Hide tasks owned by resident directions from the main conversation's task tray while keeping owner escalations visible.
+    stage: dev
+    audience: assistant
+    scope: manager
+    clients: [server, web]
+    kind: replaces
+    cost: none
+    data_when_off: no_data
+    stored: {field: main_tray_exclude_directions}
+    refs: [25810]
   # Graduated in #35466 (Phase 3B of #28869): the permanent direction timeline bar is gone and its
   # background rounds fold into the stream by default; the old hide-bar switch has no surface left.
   - id: hide_leader_view_bar
@@ -127,15 +138,10 @@ features:
     removed: {graduated: true}
     refs: [35466]
   - id: health_main_chat
-    summary: An ongoing Health conversation.
-    stage: beta
-    audience: assistant
-    scope: manager
-    clients: [web]
-    stored: {field: health_main_chat}
-    requires: {modules: [health]}
-    beta_since: 2026-12-17
-    refs: [33377]
+    summary: Ongoing Health conversation, moved to the Health extension settings.
+    stage: removed
+    removed: {graduated: false}
+    refs: [33377, 49019]
 
   # Labs the manager stores (server/internal/assistant/profile.go).
   - id: timeline_highlights
@@ -226,16 +232,14 @@ features:
     stored: {field: covered_by_task}
     beta_since: 2026-12-17
     refs: [31238, 31265]
+  # Graduated in #47663: strength training muscle maps and exercise catalog links stay available when Health is
+  # enabled without a Labs switch. The stored health_strength_atlas field stays decoded for N-1 compatibility
+  # (featurechanneladapt retiredSettingNames).
   - id: health_strength_atlas
     summary: Reference pictures for strength exercises in Health.
-    stage: beta
-    audience: assistant
-    scope: manager
-    clients: [web]
-    stored: {field: health_strength_atlas}
-    requires: {modules: [health]}
-    beta_since: 2026-12-17
-    refs: [31013]
+    stage: removed
+    removed: {graduated: true}
+    refs: [31013, 47663]
   # Graduated in #41320: sidebar layout is configured through UI placements (core/navigation.sidebar-conversations
   # variant, default "default"). The stored sidebar_derived_nav field stays readable for N-1 compatibility so
   # existing opt-in users keep the three-column sidebar until they save an explicit placement variant.
@@ -309,6 +313,15 @@ features:
     stored: {field: side_workspace}
     beta_since: 2026-12-17
     refs: [30419, 31556, 32345]
+  - id: extension_conversation
+    summary: Discuss selected content beside a supported extension page.
+    stage: beta
+    audience: assistant
+    scope: manager
+    clients: [web]
+    stored: {field: extension_conversation}
+    beta_since: 2026-12-31
+    refs: [49019]
   - id: selection_menu
     summary: A Persona menu on right-clicking selected words in a chat.
     stage: beta

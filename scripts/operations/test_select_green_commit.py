@@ -30,8 +30,6 @@ def make_run(run_id, sha, *, branch="main", status="completed", conclusion="succ
 
 def make_full_green_jobs(*, omit_platform=None, skip_optional_ios=True, fail_job=None):
     jobs = [{"name": name, "status": "completed", "conclusion": "success"} for name in selector.REQUIRED_JOBS]
-    # A run with server_tests also lists the routine dispatch's compile-only jobs, skipped.
-    jobs.append({"name": "server / Server ${{ matrix.shard }} (no tests)", "status": "completed", "conclusion": "skipped"})
     if skip_optional_ios:
         jobs.append({
             "name": "iOS and Watch / iOS 18.6 compatibility (Xcode 26.3)",
@@ -77,7 +75,47 @@ class SelectGreenCommitTests(unittest.TestCase):
         jobs = [job for job in make_full_green_jobs() if not job["name"].startswith("server / ")]
         jobs += [
             {"name": "server / Server ${{ matrix.shard }}", "status": "completed", "conclusion": "skipped"},
-            {"name": "server / Server build (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-compile (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-vet-1 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-vet-2 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-vet-3 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-vet-4 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-vet-5 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-vet-6 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-windows (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-windows-vet-1 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-windows-vet-2 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-windows-vet-3 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-windows-vet-4 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-windows-vet-5 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-windows-vet-6 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-tags (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-tags-darwin (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-1 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-2 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-3 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-4 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-5 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-6 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-7 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-8 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-9 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-10 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-test-1 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-test-2 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-test-3 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-test-4 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-test-5 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-test-6 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-test-7 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-test-8 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-test-9 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-modules-test-10 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-archguard (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-smoke (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-core-sample (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-schedule-sample (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-n1 (no tests)", "status": "completed", "conclusion": "success"},
             {"name": "server / Server core-other (no tests)", "status": "completed", "conclusion": "success"},
         ]
         self.assertFalse(selector.is_full_green_run(make_run(210, SHA_NEW_GREEN), jobs))

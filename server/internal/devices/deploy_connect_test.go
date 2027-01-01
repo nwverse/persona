@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/update/updatetest"
 )
 
 // A machine that comes back on another node build is sent this hub's build (deploy.go updateOnConnect): scripts/deploy
@@ -31,8 +30,10 @@ type buildNode struct {
 	calls   []string
 	updates int
 	rows    []proto.Session
-	onList  func(context.Context) ([]proto.Session, error)
-	onStart func() // a call that puts an Agent up (putsAgentUp) answers once this returns
+	// nullSessions answers sessions.list with an explicit JSON null, as nodes up to v0.24 do for an empty inventory.
+	nullSessions bool
+	onList       func(context.Context) ([]proto.Session, error)
+	onStart      func() // a call that puts an Agent up (putsAgentUp) answers once this returns
 }
 
 func (n *buildNode) dial(context.Context) (net.Conn, error) {
@@ -43,6 +44,7 @@ func (n *buildNode) dial(context.Context) (net.Conn, error) {
 		n.calls = append(n.calls, method)
 		info := n.info
 		rows := n.rows
+		nullSessions := n.nullSessions
 		onList, onStart := n.onList, n.onStart
 		if method == "node.update.begin" {
 			n.updates++
@@ -61,6 +63,9 @@ func (n *buildNode) dial(context.Context) (net.Conn, error) {
 					return nil, err
 				}
 				rows = got
+			}
+			if nullSessions {
+				return map[string]any{"sessions": nil}, nil
 			}
 			// Mirror sessions.list's explicit empty array after a clean read.
 			if rows == nil {
@@ -112,7 +117,7 @@ func connectMachine(t *testing.T, d *Devices, cfg MachineConfig, n *buildNode) *
 func hubNodeBinary(t *testing.T, goos, arch, version string) {
 	t.Helper()
 	dir := t.TempDir()
-	copyFile(t, updatetest.VersionedProgram(t, "personad", goos, arch, version), filepath.Join(dir, "personad-"+goos+"-"+arch))
+	copyFile(t, builtVersionedProgram(t, "personad", goos, arch, version), filepath.Join(dir, "personad-"+goos+"-"+arch))
 	t.Setenv("PERSONA_NODE_BINARIES", dir)
 }
 

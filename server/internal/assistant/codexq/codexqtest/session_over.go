@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -28,16 +29,19 @@ type Manager struct {
 	snapshot func(context.Context) []proto.Interaction
 	told     func(event string) []json.RawMessage
 	sweep    func(context.Context)
+	run      func(context.Context)
 }
 
 // NewManager is a manager's Manager: sessions has a machine's node list its sessions, archive writes a session's
 // archive record or its restore, detach ends a machine's node connection, snapshot is the reconnect snapshot the
 // hub gets, told the params of one kind of event the hub was told, and sweep the manager's periodic pass, which
-// runs until its context ends.
+// runs until its context ends. run gives the manager the context it runs under, before it does anything: what a
+// manager scheduled for later, such as a debounced publish of its session list, does not run once that context
+// ended, so a manager a check replaced does not go on acting on the store they share (SkipFleet.Stop).
 func NewManager(sessions func(machine string, rows ...proto.Session), archive func(context.Context, proto.Session, bool) error,
 	detach func(machine string), snapshot func(context.Context) []proto.Interaction, told func(event string) []json.RawMessage,
-	sweep func(context.Context)) Manager {
-	return Manager{sessions: sessions, archive: archive, detach: detach, snapshot: snapshot, told: told, sweep: sweep}
+	sweep, run func(context.Context)) Manager {
+	return Manager{sessions: sessions, archive: archive, detach: detach, snapshot: snapshot, told: told, sweep: sweep, run: run}
 }
 
 // The steps of a session-over sequence. A step that does not apply to the card's state is still sent where the
@@ -65,6 +69,12 @@ const (
 	overDetach         = "detach"          // the node's connection ends
 	overRestart        = "restart"         // the manager restarts on the same store, and the node lists its sessions
 	overRestartOffline = "restart-offline" // the manager restarts on the same store while the computer is offline
+	// The manager restarts and its node's listing of the question reaches it before it restored its stored cards.
+	overRestartListed = "restart-listed-first"
+	// As the first step only (elsewhere nothing): another pass archives the session while the first listing is
+	// saving the new card, right before the save is written or right after it, before the card is shown.
+	overArchiveSaving = "archive-while-saving"
+	overArchiveSaved  = "archive-once-saved"
 )
 
 // The facts a run of sequences must have reached, or it explored too little to mean anything.
@@ -91,6 +101,8 @@ const (
 	reachResumeStays     = "the session runs again after the end"
 	reachReceiptWins     = "a receipt settles a card whose session is over"
 	reachAskingRestores  = "an archived session listed with a card the owner can answer is restored"
+	reachSaveEnds        = "an archive during the first save ends the card once the save is written"
+	reachListedFirstEnds = "a listing before the restore leaves an earlier archive its say"
 )
 
 var overReaches = []string{
@@ -98,6 +110,7 @@ var overReaches = []string{
 	reachLateRefusal, reachLateLoss, reachPartialKeeps, reachListedKeeps, reachOfflineKeeps, reachUnsavedKept,
 	reachUnsavedRetried, reachRelistedStays, reachRestartStays, reachRestoredEnds, reachRestoredKeeps,
 	reachUnarchiveStays, reachResumeStays, reachReceiptWins, reachAskingRestores, reachOfflineEnds,
+	reachSaveEnds, reachListedFirstEnds,
 }
 
 // overRegressions are fixed sequences: the cases the fix is for, and each shape a generated run first failed on.
@@ -127,6 +140,12 @@ var overRegressions = map[string][]string{
 	"unsaved end, then the session list":  {overArchiveUnsaved, overExit, overAnswer, overGone, overUnlist, overTick},
 	"unsaved end, then the periodic pass": {overArchiveUnsaved, overTick, overRestart, overArchiveUnsaved, overUnlistUnsaved, overAnswer, overLost, overExit, overUnlist},
 	"stored card, node connection ends":   {overUnlistUnsaved, overArchiveUnsaved, overRestartOffline, overDetach, overArchive, overAnswer, overTick},
+	// The review of the first two changes: an end between the first save's check and its write, one right after the
+	// write, and a listing that reaches a restarted manager before its stored cards do.
+	"archived while the first listing saves": {overArchiveSaving, overList, overRestart, overList, overTick},
+	"archived once the first listing saved":  {overArchiveSaved, overList, overRestart, overList, overTick},
+	"listing before the restore":             {overRestartListed, overList, overTick},
+	"listing before the restore, archived":   {overAnswer, overArchive, overTick, overRestartListed, overList},
 }
 
 // overOpenings are how a generated sequence starts, before it goes on at random. Each also runs once on its own,
@@ -143,13 +162,16 @@ var overOpenings = [][]string{
 	{overAnswer, overArchive, overReceipt},
 	{overAnswer, overArchive, overRestart},
 	{overVanish, overArchiveUnsaved, overRestartOffline, overTick},
+	{overArchiveSaving},
+	{overArchiveSaved},
+	{overAnswer, overArchive, overTick, overRestartListed},
 }
 
 var overStepWeights = []string{
 	overAnswer, overAnswer, overAnswer, overBusy, overBusy, overDelivered, overLost, overLost, overGone, overTick, overTick,
 	overList, overList, overUnlist, overUnlist, overUnlistUnsaved, overUnreadable, overReceipt, overExit, overExit,
 	overExitUnsaved, overVanish, overResume, overArchive, overArchive, overArchiveUnsaved, overUnarchive, overDetach,
-	overRestart, overRestart, overRestartOffline,
+	overRestart, overRestart, overRestartOffline, overRestartListed,
 }
 
 // CheckSessionOver drives a manager, its node and its store through sequences of a native question's session
@@ -157,6 +179,77 @@ var overStepWeights = []string{
 // restarts, and compares every step with the model below. boot is as in CheckQueuedSkip; its managers carry a
 // Manager.
 func CheckSessionOver(t *testing.T, boot func(*testing.T) func(*Node) SkipFleet) {
+	for _, order := range []string{"connect first", "restore first"} {
+		t.Run("native archive restart "+order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checkNativeArchiveRestart(t, boot(t), order == "connect first")
+			})
+		})
+	}
+	for _, state := range []string{"open", "write failure", "delivered", "refused"} {
+		t.Run("native archive "+state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checkNativeArchive(t, boot(t), state)
+			})
+		})
+	}
+	for _, state := range []string{"open", "unconfirmed", "retrying", "write failure"} {
+		t.Run("expiry "+state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				node := NewNode()
+				defer node.Close()
+				fleet := boot(t)(node)
+				defer fleet.Stop()
+				stop, err := fleet.Manager.sweeping(t)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer stop()
+				ix := overQuestion("cxq_deadline", "call_deadline")
+				ix.ExpiresAt = time.Now().Add(500 * time.Millisecond)
+				list := proto.CodexInteractions{Interactions: []proto.Interaction{ix}, NativeEvidence: true}
+				fleet.List(list)
+				if state == "unconfirmed" || state == "retrying" {
+					PostQueuedAnswer(t, fleet.HTTP, ix.ID, "Green", "", http.StatusAccepted)
+					synctest.Wait()
+					if _, waiting := node.Attempts(); waiting != 1 {
+						t.Fatal("expected an answer attempt")
+					}
+					if state == "retrying" {
+						node.Settle(&rpc.Error{Code: proto.CodexAnswerBusy, Data: json.RawMessage(`{"reason":"native_unavailable"}`)})
+					} else {
+						node.Settle(errors.New("connection lost"))
+					}
+					synctest.Wait()
+				}
+				if state == "write failure" {
+					fleet.FailWrites(errors.New("store unavailable"))
+				}
+				<-time.After(31 * time.Second)
+				synctest.Wait()
+				if state == "write failure" {
+					if _, ok := fleet.Pending(ix.ID); !ok {
+						t.Fatal("failed expiry write lost the pending card")
+					}
+					fleet.FailWrites(nil)
+					<-time.After(30 * time.Second)
+					synctest.Wait()
+				}
+				if status, kept, err := fleet.Outcome(t.Context(), ix.ID); err != nil || status != "expired" || kept != nil {
+					t.Fatalf("stored outcome %q with answer %v (%v), want expired without an answer", status, kept, err)
+				}
+				fleet.List(list)
+				if _, ok := fleet.Pending(ix.ID); ok {
+					t.Fatal("relisting reopened an expired occurrence")
+				}
+			})
+		})
+	}
+	// The manager handles each session list as it arrives. With the coalescing of repeated lists on (the default,
+	// fleetinventory.SessionPublishGate), a list equal to the last one published within its window is handled by a
+	// trailing timer instead, and the pass that follows it comes that much later: the sequences here say what holds
+	// right after a step and keep the clock for the retry delay and the periodic pass.
+	t.Setenv(fleetinventory.EnvDirectionTreeBGThrottle, "0")
 	for name, steps := range overRegressions {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -181,6 +274,23 @@ func CheckSessionOver(t *testing.T, boot func(*testing.T) func(*Node) SkipFleet)
 				t.Fatal(err)
 			}
 		})
+	})
+	t.Run("restored with node clock ahead then archived", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			if err := runRestoredNodeClockAheadArchived(t, boot(t)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+	t.Run("dismiss on offline or gone session succeeds cleanly", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			if err := runDismissOfflineOrGone(t, boot(t)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+	t.Run("force archive clears draft-blocked codex question and preserves boundaries", func(t *testing.T) {
+		CheckForceArchiveDeadlock(t, boot)
 	})
 	t.Run("sequences", func(t *testing.T) {
 		reached := map[string]int{}
@@ -214,6 +324,130 @@ func CheckSessionOver(t *testing.T, boot func(*testing.T) func(*Node) SkipFleet)
 }
 
 const overMachine, overSession = "mac", "s1"
+
+func checkNativeArchiveRestart(t *testing.T, start func(*Node) SkipFleet, connectFirst bool) {
+	old := NewNode()
+	defer old.Close()
+	first := start(old)
+	ix := overQuestion("cxq_restart", "call_restart")
+	first.List(proto.CodexInteractions{Interactions: []proto.Interaction{ix}, NativeEvidence: true})
+	synctest.Wait()
+	first.Stop()
+
+	node := NewNode()
+	defer node.Close()
+	var configs [][]string
+	node.onConfig = func(raw json.RawMessage) {
+		var p struct {
+			Pending []string `json:"pending_interaction_sessions"`
+		}
+		if json.Unmarshal(raw, &p) == nil && p.Pending != nil {
+			node.mu.Lock()
+			configs = append(configs, p.Pending)
+			node.mu.Unlock()
+		}
+	}
+	list := proto.CodexInteractions{Interactions: []proto.Interaction{}, NativeEvidence: true}
+	if connectFirst {
+		node.ListsFirst(list)
+	}
+	fleet := start(node)
+	defer fleet.Stop()
+	fleet.Manager.sessions(overMachine)
+	synctest.Wait()
+	if len(configs) == 0 || connectFirst && len(configs[0]) != 0 {
+		t.Fatalf("unexpected first configuration: %v", configs)
+	}
+	if last := configs[len(configs)-1]; len(last) != 1 || last[0] != overSession {
+		t.Fatalf("the new node did not learn the restored session: %v", configs)
+	}
+	list.ArchivedSessions = []proto.CodexSessionID{overSession}
+	list.ArchivedThrough = map[proto.CodexSessionID]time.Time{overSession: ix.CreatedAt.Add(-time.Second)}
+	fleet.List(list)
+	if _, ok := fleet.Pending(ix.ID); !ok {
+		t.Fatal("an archive preceding the restored question withdrew it")
+	}
+	list.ArchivedThrough[overSession] = ix.CreatedAt
+	fleet.List(list)
+	synctest.Wait()
+	if status, answer, err := fleet.Outcome(t.Context(), ix.ID); err != nil || status != "cancelled" || answer != nil {
+		t.Fatalf("restored outcome = %q %+v (%v), want withdrawn without an answer", status, answer, err)
+	}
+	if seen, _ := node.Attempts(); len(seen) != 0 {
+		t.Fatal("the manager sent an answer on restart")
+	}
+}
+
+// Codex Desktop removes an archived thread from inventory without a Persona archive record.
+// Only the question whose session the node positively identified may end.
+func checkNativeArchive(t *testing.T, start func(*Node) SkipFleet, state string) {
+	node := NewNode()
+	defer node.Close()
+	fleet := start(node)
+	defer fleet.Stop()
+	stop, err := fleet.Manager.sweeping(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	ix := overQuestion("cxq_archived", "call_archived")
+	other := overQuestion("cxq_missing", "call_missing")
+	other.SessionID = "s2"
+	first := proto.CodexInteractions{Interactions: []proto.Interaction{ix, other}, NativeEvidence: true}
+	fleet.List(first)
+	synctest.Wait()
+	atNode := state == "delivered" || state == "refused"
+	if atNode {
+		PostQueuedAnswer(t, fleet.HTTP, ix.ID, "Green", "", http.StatusAccepted)
+		synctest.Wait()
+		if _, waiting := node.Attempts(); waiting != 1 {
+			t.Fatal("expected an answer at the node")
+		}
+	}
+	fleet.Manager.sessions(overMachine)
+	if state == "write failure" {
+		fleet.FailWrites(errors.New("store unavailable"))
+	}
+	fleet.List(proto.CodexInteractions{Interactions: []proto.Interaction{}, NativeEvidence: true, ArchivedSessions: []proto.CodexSessionID{overSession}})
+	synctest.Wait()
+	if atNode || state == "write failure" {
+		if _, ok := fleet.Pending(ix.ID); !ok {
+			t.Fatal("withdrawal did not wait for the answer or a successful save")
+		}
+		switch state {
+		case "delivered":
+			node.Settle(nil)
+		case "refused":
+			node.Settle(&rpc.Error{Code: proto.CodexAnswerBusy})
+		case "write failure":
+			fleet.FailWrites(nil)
+			<-time.After(31 * time.Second)
+		}
+		synctest.Wait()
+	}
+	status, kept, err := fleet.Outcome(t.Context(), ix.ID)
+	if state == "delivered" {
+		if err != nil || status != "resolved" || kept == nil || kept.Answers[skipQuestion] != "Green" {
+			t.Fatalf("confirmed answer lost: %q %+v (%v)", status, kept, err)
+		}
+	} else if err != nil || status != "cancelled" || kept != nil {
+		t.Fatalf("want a durable withdrawal without an answer, got %q %+v (%v)", status, kept, err)
+	}
+	if _, ok := fleet.Pending(ix.ID); ok {
+		t.Fatal("the archived question is still pending")
+	}
+	if _, ok := fleet.Pending(other.ID); !ok {
+		t.Fatal("a missing session without archive evidence lost its question")
+	}
+	fleet.List(first)
+	synctest.Wait()
+	if _, ok := fleet.Pending(ix.ID); ok {
+		t.Fatal("relisting reopened the settled occurrence")
+	}
+	if seen, _ := node.Attempts(); len(seen) > 1 || !atNode && len(seen) != 0 {
+		t.Fatalf("archive sent an extra answer: %v", seen)
+	}
+}
 
 // overQuestion is a native question the session asks now.
 func overQuestion(id, call string) proto.Interaction {
@@ -257,6 +491,7 @@ func runListedAsArchived(t *testing.T, start func(*Node) SkipFleet) error {
 	}
 	row := proto.Session{MachineID: overMachine, SessionID: overSession, Agent: "codex", Status: proto.StatusIdle, PaneID: "p1"}
 	fleet.Manager.sessions(overMachine, row)
+	synctest.Wait() // the manager's start-up reads are done: see runOverSequence
 	if err := fleet.Manager.archive(t.Context(), row, true); err != nil {
 		return err
 	}
@@ -295,6 +530,7 @@ func runAskedAfterArchive(t *testing.T, start func(*Node) SkipFleet, behind time
 	}
 	row := proto.Session{MachineID: overMachine, SessionID: overSession, Agent: "codex", Status: proto.StatusIdle, PaneID: "p1"}
 	fleet.Manager.sessions(overMachine, row)
+	synctest.Wait() // the manager's start-up reads are done: see runOverSequence
 	if err := fleet.Manager.archive(t.Context(), row, true); err != nil {
 		return err
 	}
@@ -329,6 +565,93 @@ func runAskedAfterArchive(t *testing.T, start func(*Node) SkipFleet, behind time
 	}
 	if _, pending := fleet.Pending(ix.ID); pending {
 		return errors.New("the later archive left the question pending")
+	}
+	return nil
+}
+
+// runRestoredNodeClockAheadArchived checks that a restored native Codex question whose node-stamped CreatedAt ran
+// ahead of the hub clock is still withdrawn immediately when its session is archived after restart, even while the
+// session is offline and the node sends no new listing.
+func runRestoredNodeClockAheadArchived(t *testing.T, start func(*Node) SkipFleet) error {
+	node1 := NewNode()
+	defer node1.Close()
+	fleet1 := start(node1)
+	stop1, err := fleet1.Manager.sweeping(t)
+	if err != nil {
+		return err
+	}
+	ix := overQuestion("cxq_ahead", "call_ahead")
+	ix.CreatedAt = time.Now().UTC().Add(5 * time.Minute)
+	row := proto.Session{MachineID: overMachine, SessionID: overSession, Agent: "codex", Status: proto.StatusIdle, PaneID: "p1"}
+	fleet1.Manager.sessions(overMachine, row)
+	fleet1.List(proto.CodexInteractions{Interactions: []proto.Interaction{ix}, NativeEvidence: true})
+	synctest.Wait()
+	stop1()
+	fleet1.Stop()
+
+	node2 := NewNode()
+	defer node2.Close()
+	fleet2 := start(node2)
+	stop2, err := fleet2.Manager.sweeping(t)
+	defer stop2()
+	if err != nil {
+		return err
+	}
+	if _, pending := fleet2.Pending(ix.ID); !pending {
+		return errors.New("the restored question was not pending after restart")
+	}
+	row.Status, row.PaneID = proto.StatusOffline, ""
+	if err := fleet2.Manager.archive(t.Context(), row, true); err != nil {
+		return err
+	}
+	synctest.Wait()
+	if _, pending := fleet2.Pending(ix.ID); pending {
+		return errors.New("archiving the offline session left the clock-ahead restored question pending")
+	}
+	if status, kept, err := fleet2.Outcome(t.Context(), ix.ID); err != nil || status != "cancelled" || kept != nil {
+		return fmt.Errorf("after archive stored outcome = %q with %+v (%v), want cancelled with no answer", status, kept, err)
+	}
+	for _, card := range fleet2.Manager.snapshot(t.Context()) {
+		if card.ID == ix.ID {
+			return errors.New("reconnect snapshot still contains archived question")
+		}
+	}
+	return nil
+}
+
+// runDismissOfflineOrGone checks that dismissing a native Codex question whose target session is already closed or
+// unreachable removes the card cleanly as dismissed instead of failing on Codex delivery.
+func runDismissOfflineOrGone(t *testing.T, start func(*Node) SkipFleet) error {
+	node := NewNode()
+	defer node.Close()
+	fleet := start(node)
+	stop, err := fleet.Manager.sweeping(t)
+	defer stop()
+	if err != nil {
+		return err
+	}
+	ix := overQuestion("cxq_dismiss_offline", "call_dismiss_offline")
+	fleet.List(proto.CodexInteractions{Interactions: []proto.Interaction{ix}, NativeEvidence: true})
+	synctest.Wait()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/interactions/"+ix.ID+"/resolve", strings.NewReader(`{"dismiss":true}`))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fleet.HTTP.ServeHTTP(rec, req)
+	}()
+	synctest.Wait()
+	node.Settle(&rpc.Error{Code: proto.CodexAnswerGone})
+	<-done
+	synctest.Wait()
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok":true`) {
+		return fmt.Errorf("dismiss on gone session returned %d %s, want 200 ok", rec.Code, strings.TrimSpace(rec.Body.String()))
+	}
+	if _, pending := fleet.Pending(ix.ID); pending {
+		return errors.New("dismissed card is still pending")
+	}
+	if status, kept, err := fleet.Outcome(t.Context(), ix.ID); err != nil || status != "dismissed" || kept == nil || !kept.Dismiss {
+		return fmt.Errorf("dismissed outcome = %q with %+v (%v), want dismissed", status, kept, err)
 	}
 	return nil
 }
@@ -409,6 +732,9 @@ func runOverSequence(t *testing.T, start func(*Node) SkipFleet, steps []string, 
 	var fleet SkipFleet
 	boot := func() (err error) {
 		stopSweep()
+		if fleet.Stop != nil {
+			fleet.Stop() // the manager before the restart is gone, with what it had scheduled
+		}
 		fleet = start(node)
 		stopSweep, err = fleet.Manager.sweeping(t)
 		return err
@@ -449,10 +775,57 @@ func runOverSequence(t *testing.T, start func(*Node) SkipFleet, steps []string, 
 		return out.Code, out.Body.String()
 	}
 	fleet.Manager.sessions(machine, rows()...)
-	list(true, true)
+	// The manager's start-up reads are done before the first listing. One of them publishes the session list when it
+	// is back, and a published list restores an archived session that has a card the owner can answer: left running,
+	// it could restore the archive of the steps below between the archive and the pass that follows it.
 	synctest.Wait()
+	if len(steps) > 0 && (steps[0] == overArchiveSaving || steps[0] == overArchiveSaved) {
+		// The session is archived, and so a pass looks at its cards, at one exact point of the listing's first save
+		// of the new card: after the check that the card is still pending and before the write, or after the write
+		// and before the card is shown. The store's hook starts the archive there and goes on only once nothing
+		// else moves: the pass has ended the card, or it waits for its turn. No clock is involved.
+		var archiveErr error
+		archived := make(chan struct{})
+		archive := func(saved proto.Interaction) {
+			if saved.ID != ix.ID || m.archived {
+				return
+			}
+			m.archived = true
+			go func() {
+				defer close(archived)
+				archiveErr = fleet.Manager.archive(t.Context(), proto.Session{MachineID: machine, SessionID: session, Agent: "codex", Status: proto.StatusOffline}, true)
+			}()
+			synctest.Wait()
+		}
+		if steps[0] == overArchiveSaving {
+			fleet.OnSave(archive, nil)
+		} else {
+			fleet.OnSave(nil, archive)
+		}
+		list(true, true)
+		synctest.Wait()
+		fleet.OnSave(nil, nil)
+		select {
+		case <-archived:
+		default:
+			return errors.New("first listing: the archive during its save did not finish")
+		}
+		if archiveErr != nil || !m.archived {
+			return fmt.Errorf("first listing: the archive during its save: archived=%t (%v)", m.archived, archiveErr)
+		}
+		m.ends(true, reached)
+		reached[reachSaveEnds]++
+	} else {
+		list(true, true)
+		synctest.Wait()
+	}
 	if err := m.compare(t, fleet, node, ix.ID); err != nil {
 		return fmt.Errorf("first listing: %w", err)
+	}
+	for _, raw := range fleet.Manager.told(assistantwire.EventFleetInteraction) {
+		if m.card == "" && strings.Contains(string(raw), ix.ID) {
+			return fmt.Errorf("first listing: the apps were shown the question that ended during its save: %s", raw)
+		}
 	}
 	answers := 0
 	for i, step := range steps {
@@ -466,6 +839,8 @@ func runOverSequence(t *testing.T, start func(*Node) SkipFleet, steps []string, 
 			fleet.FailWrites(errors.New("could not save the end"))
 		}
 		switch step {
+		case overArchiveSaving, overArchiveSaved:
+			continue // took effect with the first listing
 		case overAnswer:
 			answers++
 			text := fmt.Sprintf("answer %d", answers)
@@ -525,9 +900,13 @@ func runOverSequence(t *testing.T, start func(*Node) SkipFleet, steps []string, 
 			}
 			m.unknown = m.unknown || m.card != ""
 			m.ends(true, reached)
-		case overRestart, overRestartOffline:
+		case overRestart, overRestartOffline, overRestartListed:
 			node = NewNode()
 			nodes = append(nodes, node)
+			archivedBefore := m.card != "" && m.archived
+			if step == overRestartListed {
+				node.ListsFirst(proto.CodexInteractions{Interactions: []proto.Interaction{ix}, NativeEvidence: true})
+			}
 			if err := boot(); err != nil {
 				return err
 			}
@@ -535,11 +914,19 @@ func runOverSequence(t *testing.T, start func(*Node) SkipFleet, steps []string, 
 			if step == overRestartOffline {
 				break // nothing reaches the new manager: the card waits for the first look at it
 			}
+			if step == overRestartListed && m.card != "" {
+				// The listing brought the card before the store did: the manager has the question and can read it.
+				// It weighs nothing yet, since it has not read the archive ledger or heard the node's sessions.
+				m.unknown, m.unlisted = false, false
+			}
 			fleet.Manager.sessions(machine, rows()...) // the node is connected: the new manager hears its sessions
 			if m.card != "" && !m.archived {
 				reached[reachRestoredKeeps]++
 			}
 			m.listedSession(true, reached)
+			if step == overRestartListed && archivedBefore && m.card == "" {
+				reached[reachListedFirstEnds]++
+			}
 		default:
 			return fmt.Errorf("step %d: unknown step %q", i, step)
 		}

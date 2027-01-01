@@ -14,6 +14,11 @@ import (
 	"time"
 
 	preparedapproval "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -26,29 +31,15 @@ import (
 // question, including one raised by a direction lead or the main conversation.
 func TestInternalAskUserSourceMatrix(t *testing.T) {
 	for _, wait := range []bool{true, false} {
-		for _, source := range []string{"worker-1", "lead1", "conv1"} {
+		for source, to := range map[string]string{"worker-1": "lead1", "lead1": "conv1", "conv1": "bg1"} {
 			t.Run(fmt.Sprintf("wait=%t/%s", wait, source), func(t *testing.T) {
 				e := newRouteEnv(t, nil, true)
-				setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
-				e.f.mu.Lock()
-				e.f.known["bg1"] = true
-				e.f.mu.Unlock()
-				convs := []proto.Session{{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+				withBackgroundBG1(t, e.s, e.f)
+				e.listed("server", []proto.Session{{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
 					{SessionID: "lead1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
-					{SessionID: "bg1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}}
-				e.sessions("server", convs...)
-				e.f.setSessions("server", convs...)
+					{SessionID: "bg1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}}...)
 				ix, done := e.ask("mac", source, fmt.Sprintf(`{"decision_scope":"internal","wait":%t,"questions":[{"question":"Which verification shard?","options":[{"label":"Affected"},{"label":"All"}]}]}`, wait))
-				to := "conv1"
-				if source == "worker-1" {
-					to = "lead1"
-				}
-				if source == "conv1" {
-					to = "bg1"
-				}
-				waitFor(t, "active internal route", func() bool {
-					return hasRelayFrom(e.s, to, cardAskUser, "interaction_id="+ix.ID)
-				})
+				waitFor(t, "active internal route", func() bool { return hasRelayFrom(e.s, to, cardAskUser, "interaction_id="+ix.ID) })
 				e.noticeWith(to, "interaction_id="+ix.ID)
 				if !wait {
 					e.returned(done)
@@ -64,47 +55,68 @@ func TestInternalAskUserSourceMatrix(t *testing.T) {
 				if _, err := runJSON(t, e.s, source, "interaction_answer", args); err == nil {
 					t.Fatal("source answered its own internal question")
 				}
-				if _, err := runJSON(t, e.s, to, "interaction_answer", args); err != nil {
-					t.Fatal(err)
-				}
+				_, err := runJSON(t, e.s, to, "interaction_answer", args)
+				requireSupervisionOK(t, err)
 				if wait {
 					e.returned(done)
 				}
 				waitFor(t, "question reached terminal state", func() bool { return len(e.s.pendingQuestions()) == 0 })
-				if e.pushesOf(ix.ID) != 0 {
-					t.Fatal("internal source pushed to owner")
-				}
+				requireSupervisionEqual(t, e.pushesOf(ix.ID), 0, "internal source pushed %d times")
 			})
 		}
 	}
 }
 
+func TestInternalAskReviewHoldEnds(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	held, done := e.ask("server", "lead1", fmt.Sprintf(unclassifiedAsk, `"decision_scope":"internal",`, false))
+	e.returned(done)
+	failSupervisionIf(t, !held.Delegating || held.Delegate != nil, "held card: delegating=%t delegate=%+v", held.Delegating, held.Delegate)
+	e.s.askTick(time.Now().Add(askHoldFor + time.Second))
+	shown := e.lastShown(held.ID)
+	if shown.Delegating || shown.Delegate == nil || shown.Delegate.Reason == "" || e.pushesOf(held.ID) != 0 {
+		t.Errorf("released: delegating=%t delegate=%+v pushes=%d", shown.Delegating, shown.Delegate, e.pushesOf(held.ID))
+	}
+}
+
 func TestAskUserOwnerDecisionSources(t *testing.T) {
+	const priority = `"why_owner":"priority","prior_decision":"none","new_context":"new case"`
 	for _, wait := range []bool{true, false} {
 		for _, tc := range []struct {
-			meta   string
-			source string
+			meta, source string
+			input        proto.Item
+			private      bool
 		}{
-			{`"owner_action":"personal_unlock"`, cardSecretForm},
-			{`"owner_action":"login"`, cardSecretForm},
-			{`"owner_action":"spending"`, cardPlanMoney},
-			{`"why_owner":"visible_to_others","prior_decision":"none","new_context":"new case"`, cardDecisionOutward},
-			{`"why_owner":"irreversible","prior_decision":"none","new_context":"new case"`, cardDecisionIrreversible},
-			{`"why_owner":"priority","prior_decision":"none","new_context":"new case"`, cardDecisionDirection},
-			{`"why_owner":"only_owner_knows","prior_decision":"none","new_context":"new case"`, cardDecisionOwnerKnows},
+			{`"owner_action":"personal_unlock"`, cardSecretForm, ownerInput(), false},
+			{`"owner_action":"login"`, cardSecretForm, ownerInput(), false},
+			{`"owner_action":"spending"`, cardPlanMoney, ownerInput(), false},
+			{`"why_owner":"visible_to_others","prior_decision":"none","new_context":"new case"`, cardDecisionOutward, ownerInput(), false},
+			{`"why_owner":"irreversible","prior_decision":"none","new_context":"new case"`, cardDecisionIrreversible, ownerInput(), false},
+			{`"why_owner":"irreversible","reversible":false,"prior_decision":"none","new_context":"new case"`, cardDecisionIrreversible, supervisionInput(), false},
+			{priority, cardDecisionDirection, supervisionInput(), false},
+			{priority, cardDecisionDirection, ownerInput(), false},
+			{priority, cardDecisionDirection, proto.Item{}, false},
+			{priority, cardDecisionDirection, supervisionInput(), true},
+			{`"why_owner":"only_owner_knows","prior_decision":"none","new_context":"new case"`, cardDecisionOwnerKnows, ownerInput(), false},
 		} {
-			t.Run(fmt.Sprintf("wait=%t/%s", wait, tc.meta), func(t *testing.T) {
+			t.Run(fmt.Sprintf("wait=%t/%s/%s/private=%t", wait, tc.meta, tc.input.ID, tc.private), func(t *testing.T) {
 				e := newRouteEnv(t, nil, true)
+				withTurn(t, e, tc.input)
+				if tc.private {
+					e.s.meetingHooks().JustMeSent("server", "lead1")
+					e.s.meetingHooks().JustMeStarted("server", "lead1", true, false)
+				}
 				ix, done := e.ask("server", "lead1", fmt.Sprintf(`{%s,"wait":%t,"questions":[{"question":"Owner action required","recommend":"Done","options":[{"label":"Done"},{"label":"Cancel"}]}]}`, tc.meta, wait))
 				waitFor(t, "owner action remains visible", func() bool { return len(e.s.pendingQuestions()) == 1 && e.pushesOf(ix.ID) == 1 })
-				if got := e.s.inputCardSource(ix, false); got != tc.source || e.s.internalCard(ix) {
-					t.Fatalf("owner source = %q, want %q", got, tc.source)
+				wantReason := tc.input.Source != nil && !tc.private
+				if ix.Private != tc.private || ix.Delegating || (ix.Delegate != nil) != wantReason || wantReason && ix.Delegate.Reason == "" {
+					t.Errorf("private=%t delegating=%t delegate=%+v pushes=%d, want reason=%t", ix.Private, ix.Delegating, ix.Delegate, e.pushesOf(ix.ID), wantReason)
 				}
-				if err := e.s.resolve(ix.ID, proto.Resolution{Cancel: true}); err != nil {
-					t.Fatal(err)
-				}
+				failSupervisionIf(t, e.s.inputCardSource(ix, false) != tc.source || e.s.internalCard(ix), "want owner source %q", tc.source)
+				requireSupervisionOK(t, e.s.resolve(ix.ID, proto.Resolution{Cancel: true}))
 				e.returned(done)
 				waitFor(t, "owner cancellation delivered", func() bool { return len(e.s.pendingQuestions()) == 0 })
+				failSupervisionIf(t, e.pushesOf(ix.ID) != 1, "got %d pushes, want one", e.pushesOf(ix.ID))
 			})
 		}
 	}
@@ -144,7 +156,7 @@ func TestInternalRouteRestoresAndRejectsStaleRelay(t *testing.T) {
 	ix.MachineID = "server"
 	ix.ToolInput = json.RawMessage(`{"command":"ls /tmp | head"}`)
 	done := e.raise(ix)
-	var old relayMsg
+	var old relay.Message
 	waitFor(t, "first active relay queued", func() bool {
 		for _, msg := range queuedRelays(e.s, "conv1") {
 			if msg.Card == ix.ID {
@@ -154,13 +166,13 @@ func TestInternalRouteRestoresAndRejectsStaleRelay(t *testing.T) {
 		}
 		return false
 	})
-	e.s.fleet.mu.Lock()
-	e.s.fleet.interactions[ix.ID].route = nil
-	e.s.fleet.mu.Unlock()
+	if _, ok := e.s.fleet.cards.Unroute(ix); !ok { // as the next manager reads it back: with nobody
+		t.Fatal("the routed permission is not pending")
+	}
 	if !e.s.restoreRoute(context.Background(), ix) {
 		t.Fatal("restored supervisor permission lost its route")
 	}
-	if _, ok := e.s.pendingStandalonePermission("conv1", old, time.Now()); ok {
+	if _, ok := e.s.fleet.cards.Woken(cardWakeOf(old, "conv1"), time.Now()); ok {
 		t.Fatal("pre-restart relay can still act on new route")
 	}
 	e.supervisorState(proto.StatusIdle, proto.StatusIdle)
@@ -280,10 +292,10 @@ func TestInternalAsyncQuestionRestoresFromDurableRecord(t *testing.T) {
 	}
 }
 
-func storedInternalQuestionWake(t *testing.T, store *fleetMem, id string) (relayMsg, bool) {
+func storedInternalQuestionWake(t *testing.T, store *fleetMem, id string) (relay.Message, bool) {
 	t.Helper()
-	var state relayState
-	if found, err := store.Setting(t.Context(), relayKey, &state); err != nil || !found {
+	var state savedRelay
+	if found, err := store.Setting(t.Context(), relayStateKey, &state); err != nil || !found {
 		t.Fatalf("read persisted relay queue: found=%t, err=%v", found, err)
 	}
 	for _, msg := range state.Queue["lead1"] {
@@ -291,7 +303,7 @@ func storedInternalQuestionWake(t *testing.T, store *fleetMem, id string) (relay
 			return msg, true
 		}
 	}
-	return relayMsg{}, false
+	return relay.Message{}, false
 }
 
 func snapshotInternalQuestion(t *testing.T, store *fleetMem, id string) *restoreMem {
@@ -331,7 +343,7 @@ func checkRestoredInternalQuestion(t *testing.T, e *routeEnv, restarted *restore
 	// fleetMem keeps to-dos in memory. Seed the existing task and its worker links before
 	// recovery, when a real manager can already read them from the database.
 	putTodo(next.s, todoNow(e.s, e.todo.ID))
-	next.s.restoreInteractions(ctx)
+	next.s.RestoreInteractions(ctx)
 	next.s.loadAskLater(ctx)
 	next.s.publish(ctx)
 	waitFor(t, "durable internal question restored", func() bool {
@@ -438,9 +450,8 @@ func TestInternalQuestionNobodyReviewedStaysInTheApp(t *testing.T) {
 				waitFor(t, "its reviewer has it", func() bool { return hasRelayFrom(e.s, "bg1", cardAskUser, "") })
 				setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor = "" })
 				ix, _ := e.s.pendingIx(e.s.pendingQuestions()[0].ID)
-				e.s.fleet.mu.Lock()
-				head := relayMsg{Card: ix.ID, Tool: cardAskUser, From: cardAskUser, At: e.s.fleet.interactions[ix.ID].route.held, CardCreatedAt: ix.CreatedAt}
-				e.s.fleet.mu.Unlock()
+				held, _ := cardbooktest.RungHeld(t, &e.s.fleet.cards, ix.ID)
+				head := relay.Message{Card: ix.ID, Tool: cardAskUser, From: cardAskUser, At: held, CardCreatedAt: ix.CreatedAt}
 				if out := e.s.fallbackGoneCardReviewerCurrentOutcome(ctx, "server", "bg1", head); !out.terminal {
 					t.Fatalf("the gone reviewer's question: %+v, want it settled", out)
 				}
@@ -599,7 +610,7 @@ func TestPreparedMaintenanceRequiresFreshDecision(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			go func() {
-				_, err := e.s.waitPreparedCard(ctx, ix, preparedapproval.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
+				_, err := preparedFor(e.s).Wait(ctx, ix, preparedapproval.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
 					applied <- struct{}{}
 					return "applied", nil
 				}, Unanswered: "nothing executed"})
@@ -656,7 +667,7 @@ func TestExtensionOwnerOperationCannotEnterMaintenanceRoute(t *testing.T) {
 }
 
 func TestInternalQueuePersistenceFailureEndsWithoutAuthorization(t *testing.T) {
-	store, fail := settingWriteFail(newFleetMem(), relayKey, "synthetic relay queue write failure")
+	store, fail := settingWriteFail(newFleetMem(), relayStateKey, "synthetic relay queue write failure")
 	e := newRouteEnv(t, store, true)
 	fail.Store(true)
 	defer fail.Store(false)
@@ -995,11 +1006,9 @@ func (e *routeEnv) ask(machine, session, args string) (ix proto.Interaction, got
 		got <- text
 	}()
 	waitFor(e.t, "the question is routed", func() bool {
-		e.s.fleet.mu.Lock()
-		defer e.s.fleet.mu.Unlock()
-		for _, p := range e.s.fleet.interactions {
-			if p.ix.SessionID == session && (p.route != nil || p.told) {
-				ix = p.ix
+		for _, v := range e.s.fleet.cards.ViewsOf(session) {
+			if v.Routed() || v.Told() {
+				ix = v.Ix()
 				return true
 			}
 		}
@@ -1010,13 +1019,7 @@ func (e *routeEnv) ask(machine, session, args string) (ix proto.Interaction, got
 
 func (e *routeEnv) returned(got <-chan string) string {
 	e.t.Helper()
-	select {
-	case text := <-got:
-		return text
-	case <-time.After(10 * time.Second):
-		e.t.Fatal("the call still holds the turn")
-		return ""
-	}
+	return recvWithin(e.t, got, 10*time.Second, "the call still holds the turn")
 }
 
 // unreadableGuests is a store whose guest book cannot be read.
@@ -1039,7 +1042,7 @@ func TestUnclassifiedAskUnderASupervisorStaysInternal(t *testing.T) {
 				st = unreadableGuests{st.(*db.DB)}
 			}
 			e := newRouteEnv(t, st, true)
-			e.s.originSet(t.Context(), "server", "inbox1", OriginInbox, "item-1", "")
+			e.s.originSet(t.Context(), "server", "inbox1", conversationhistory.OriginInbox, "item-1", "")
 			e.s.noteExternalWatchWake("server", "woken1", "watch-1", time.Now(), time.Now())
 			withTurn(t, e, ownerInput())
 			if err := e.s.guestSet(t.Context(), "server", "guest1", []string{"ask_user"}); err != nil && asker == "guest1" {
@@ -1105,10 +1108,8 @@ func TestAnswerDuringReleaseGoesToTheCall(t *testing.T) {
 		q := e.s.questions.m[ix.ID]
 		return q == nil || !q.releasing
 	})
-	e.s.fleet.mu.Lock()
-	card := e.s.fleet.interactions[ix.ID] // claimed, and still there until its answer is through
-	changed := card != nil && card.ix.Resumable
-	e.s.fleet.mu.Unlock()
+	card, _ := e.s.fleet.cards.View(ix.ID) // claimed, and still there until its answer is through
+	changed := card.Ix().Resumable
 	close(finish)
 	work.Wait()
 	if text := e.returned(got); w.Code != http.StatusOK || changed || !strings.Contains(text, "The user answered:") || !strings.Contains(text, "North") {
@@ -1141,7 +1142,7 @@ func TestAnswersWhileTheHoldEndsAreSafe(t *testing.T) {
 			})
 			refused.Go(func() {
 				for !over.Load() {
-					if _, err := e.s.Action(t.Context(), Action{Op: "answer", InteractionID: ix.ID, Answer: json.RawMessage(`{"edited_text":"North"}`)}); !errors.Is(err, errInvalidEditedAnswer) {
+					if _, err := e.s.Action(t.Context(), Action{Op: "answer", InteractionID: ix.ID, Answer: json.RawMessage(`{"edited_text":"North"}`)}); !errors.Is(err, cardanswer.ErrInvalidEditedAnswer) {
 						t.Errorf("an edit of a question: %v", err)
 					}
 				}
@@ -1188,9 +1189,7 @@ func TestAnswerTakenByTheCallIsNotReleased(t *testing.T) {
 
 // relistChannels has s read the channel list again, not from its few seconds' cache.
 func relistChannels(s *Service) {
-	s.chans.mu.Lock()
-	s.chans.list = nil
-	s.chans.mu.Unlock()
+	s.channels().ForgetList()
 }
 
 // A mention channel sits in other people's chats. A message there that does not say it is the owner's neither answers a
@@ -1209,16 +1208,18 @@ func TestMentionChannelMessageWithoutOwnerAnswersNoCard(t *testing.T) {
 	e.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
 	e.f.answerApp(AppInteractions, assistantwire.InteractionsOwnerAction, func(json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil })
 	ix, _ := e.ask("server", "lead1", fmt.Sprintf(unclassifiedAsk, `"why_owner":"only_owner_knows",`, false))
-	e.s.chans.mu.Lock()
-	e.s.loadChannelStateLocked(t.Context())
-	e.s.chans.st.Asks = append(e.s.chans.st.Asks, channel.NewAsk("examplechat", ix, time.Now()))
-	e.s.chans.mu.Unlock()
+	listed.Store(true)
+	relistChannels(e.s)
+	e.s.channels().Ask(t.Context(), channelPorts{e.s}, "examplechat", ix)
+	if e.s.channels().Waiting("examplechat").Asks != 1 {
+		t.Fatal("the channel was not asked")
+	}
 	receive := func(raw string) error {
 		var m channel.Message
 		if err := json.Unmarshal([]byte(raw), &m); err != nil {
 			t.Fatal(err)
 		}
-		_, err := e.s.receiveChannelMessage(t.Context(), threadBindingRef{channel: "examplechat"}, m, "owner-action", nil)
+		_, err := e.s.receiveChannelMessage(t.Context(), channelpace.NewBinding("examplechat", "", 0, 0, 0), m, "owner-action", nil)
 		return err
 	}
 	for _, text := range []string{"North", "/status"} {

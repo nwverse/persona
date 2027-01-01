@@ -32,14 +32,28 @@ export function onOpenedOutside(listen: (keys: ReadonlySet<string>) => void): ()
  *  key they get once the range is unfolded (a plan card taken out of it moves the first step). */
 const foldRanges = new Map<string, [number, number][]>();
 
+/** Moves on every write to the three expansion memories (evictions and removals included), so what was derived from
+ *  them can be kept until then. */
+let version = 0;
+export function expansionVersion(): number {
+  return version;
+}
+
+/** Notify fold-state caches after an in-place rekey of `keptOpen` (carry-over.ts). */
+export function bumpExpandedVersion() {
+  version++;
+}
+
 /** Forget what was opened: for tests, whose rows reuse the same ids. */
 export function forgetExpanded() {
   opened.clear();
   liveOverrides.clear();
   foldRanges.clear();
+  version++;
 }
 
 function setCapped<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_EXPANDED_ENTRIES) {
+  version++;
   if (map.has(key)) map.delete(key);
   map.set(key, value);
   while (map.size > limit) {
@@ -48,6 +62,10 @@ function setCapped<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_EXPANDED_
     map.delete(oldest);
   }
 }
+
+/** How many of a summary's steps are drawn at once because the reader is that deep in it, while it mounts under another
+ *  name: set by carry-over.ts. */
+export const drawnTo: { steps?: (key: string | undefined) => number } = {};
 
 export function openFoldRange(scope: string, from: number, through: number) {
   const prev = foldRanges.get(scope) ?? [];
@@ -58,12 +76,18 @@ export function inOpenedFold(scope: string, seq?: number): boolean {
   return seq !== undefined && (foldRanges.get(scope) ?? []).some(([a, b]) => seq >= a && seq <= b);
 }
 
+let lastEntries: { scope: string; version: number; entries: ReadonlyArray<readonly [string, boolean]> } | undefined;
+
 /** Expansion entries under a chat scope (read-only, for the measured height cache's fold state key). */
 export function expandedEntries(scope: string): ReadonlyArray<readonly [string, boolean]> {
+  // One scan of the memories serves a whole pass over a chat's rows.
+  if (lastEntries && lastEntries.scope === scope && lastEntries.version === version) return lastEntries.entries;
   const merged = new Map<string, boolean>();
   for (const [key, open] of opened) if (key.startsWith(scope)) merged.set(key, open);
   for (const [key, open] of liveOverrides) if (key.startsWith(scope)) merged.set(key, open);
-  return [...merged.entries()];
+  const entries = [...merged.entries()];
+  lastEntries = { scope, version, entries };
+  return entries;
 }
 
 /** Fold ranges opened for a chat scope. */
@@ -93,6 +117,8 @@ export function useExpanded(key: string, initial = false): [boolean, (next: bool
 
 /** Manual run overrides for every conversation style: dropped at completion, retained across live remounts. */
 const liveOverrides = new Map<string, boolean>();
+/** All of the reader's choices, for carry-over.ts. */
+export const keptOpen = { choices: [opened, liveOverrides], ranges: foldRanges };
 
 /** Observe the same expansion memory as the header, without owning the live lifecycle. */
 export function useWorkGroupExpansion(key: string | undefined, live: boolean): boolean | undefined {
@@ -128,6 +154,7 @@ export function useLiveOverride(key: string, running: boolean): [boolean | undef
     }
     if (!liveOverrides.has(key)) return;
     liveOverrides.delete(key);
+    version++;
     // An external reveal may also have saved `opened`: completion still collapses the run before paint.
     setCapped(opened, key, false);
     const keys = new Set([key]);

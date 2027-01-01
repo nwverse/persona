@@ -44,7 +44,7 @@ func RecoverableStopCause(cause proto.StopCause) bool {
 
 // SessionPendingWorkVeto reports whether c is starting or has queued input waiting to run.
 func SessionPendingWorkVeto(c proto.Session) bool {
-	return c.Starting || len(c.Queued) > 0 || c.QueuedRelayed > 0
+	return c.Starting || proto.HasQueuedInput(c) || c.QueuedRelayed > 0
 }
 
 // SessionSettleVeto reports whether c has an active compaction, pending interaction, future
@@ -577,7 +577,7 @@ func AllStoppedSinceProven(c proto.Session, now time.Time, provenClosed bool) (t
 	provenStopped := provenClosed && ProvenStoppedRow(c)
 	if !provenStopped && (c.State != proto.StateIdle && c.State != proto.StateUnread && !(c.State == proto.StateWorking && background) ||
 		c.Status != proto.StatusIdle && c.Status != proto.StatusDone) || c.Starting ||
-		c.PendingInteractions > 0 || c.AwaitsReply || len(c.Queued) > 0 || c.Loop != nil ||
+		c.PendingInteractions > 0 || c.AwaitsReply || proto.HasQueuedInput(c) || c.Loop != nil ||
 		c.TurnErrorResumes {
 		return time.Time{}, false
 	}
@@ -607,54 +607,9 @@ func AllStoppedSinceProven(c proto.Session, now time.Time, provenClosed bool) (t
 }
 
 // AllStoppedBackground returns the latest observed background/session activity timestamp and
-// whether a future wake or open interaction still holds c.
+// whether a future wake, open interaction, or scheduled monitor wake still holds c.
 func AllStoppedBackground(c proto.Session, now time.Time) (latest time.Time, waiting bool) {
-	latest = c.UpdatedAt
-	advance := func(at time.Time) {
-		if at.After(latest) {
-			latest = at
-		}
-	}
-	advance(c.StateSince)
-	if c.Work != nil {
-		advance(c.Work.TurnAt)
-	}
-	if c.ActivityAt != nil {
-		advance(*c.ActivityAt)
-	}
-	for b := range c.BlockingBackground() {
-		if b.Kind == "monitor" && b.ExpiresAt != nil && b.ExpiresAt.After(now) {
-			return latest, true
-		}
-		advance(b.StartedAt)
-	}
-	for _, a := range c.Subagents {
-		if a.Running {
-			advance(a.StartedAt)
-			advance(a.UpdatedAt)
-		}
-	}
-	for _, w := range c.Workflows {
-		if w.Running || w.Status == proto.WorkflowRunning {
-			at := w.StartedAt
-			if w.UpdatedAt.After(at) {
-				at = w.UpdatedAt
-			}
-			for _, a := range w.Agents {
-				if a.StartedAt.After(at) {
-					at = a.StartedAt
-				}
-				if a.UpdatedAt.After(at) {
-					at = a.UpdatedAt
-				}
-			}
-			advance(at)
-		}
-	}
-	if w := c.Work; w != nil && (w.InteractionID != "" || !w.WakeAt.IsZero() && w.WakeAt.After(now)) {
-		return latest, true
-	}
-	return latest, false
+	return todoruntime.AllStoppedBackground(c, now)
 }
 
 // AgentSettled checks the turn and any remaining background work. Only a
@@ -995,7 +950,7 @@ func DistinctSessionCount(sessions []proto.Session) int {
 // pending interaction, rate-limit/usage-limit continuation, or a transient wake that must keep
 // recovery from judging its round.
 func SessionBlocksResumedRecovery(c proto.Session, pendingInput, limitWaiting, rateLimited, endHeld bool) bool {
-	return c.Starting || len(c.Queued) > 0 || c.QueuedRelayed > 0 || pendingInput ||
+	return c.Starting || proto.HasQueuedInput(c) || c.QueuedRelayed > 0 || pendingInput ||
 		limitWaiting || rateLimited || endHeld ||
 		c.Work != nil && c.Work.Phase == proto.WorkBlocked && (c.Work.InteractionID != "" || c.Work.On == proto.WaitTransient && !c.Work.WakeAt.IsZero())
 }
@@ -1223,16 +1178,27 @@ func AllStoppedSummary(
 			if child.MachineID != mkey[0] || child.ParentSessionID != mkey[1] && child.RootSessionID != mkey[1] {
 				continue
 			}
-			if child.Starting || len(child.Queued) > 0 ||
+			w := child.Work
+			hasWake := w != nil && !w.WakeAt.IsZero()
+			if child.Starting || proto.HasQueuedInput(child) ||
 				child.PendingInteractions > 0 || child.State == proto.StateNeedsYou || child.AwaitsReply ||
-				child.Loop != nil || child.TurnErrorResumes || child.Work != nil &&
-				(child.Work.InteractionID != "" || !child.Work.WakeAt.IsZero() && child.Work.WakeAt.After(now)) {
+				child.Loop != nil || child.TurnErrorResumes ||
+				w != nil && w.InteractionID != "" || hasWake && w.WakeAt.After(now) {
 				return "", "", 0, false
 			}
-			if child.State == proto.StateWorking || child.Status == proto.StatusWorking ||
-				child.BackgroundWorking || child.BackgroundWaiting || todoruntime.BackgroundRunning(child) {
+			running := child.State == proto.StateWorking || child.Status == proto.StatusWorking ||
+				child.BackgroundWorking || child.BackgroundWaiting || todoruntime.BackgroundRunning(child)
+			// A due wake starts the quiet interval for an idle child, even without
+			// UpdatedAt. Later activity wins. Running work still needs its own timestamp.
+			if running || hasWake {
 				at, waiting := AllStoppedBackground(child, now)
-				if waiting || at.IsZero() || now.Sub(at) < after {
+				if waiting || running && at.IsZero() {
+					return "", "", 0, false
+				}
+				if hasWake && w.WakeAt.After(at) {
+					at = w.WakeAt
+				}
+				if now.Sub(at) < after {
 					return "", "", 0, false
 				}
 				if at.After(since) {

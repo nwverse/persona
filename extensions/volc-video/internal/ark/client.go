@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Paths of the public Ark API this client speaks.
@@ -211,22 +213,30 @@ func New(baseURL, key string, httpClient *http.Client) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(key) == "" {
+	key = strings.TrimSpace(key)
+	if key == "" {
 		return nil, errors.New("ark: no API key")
 	}
+	if !utf8.ValidString(key) || strings.IndexFunc(key, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) >= 0 {
+		return nil, errors.New("ark: API key contains unsupported whitespace or control characters")
+	}
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if httpClient == nil {
 		httpClient = &http.Client{
 			Timeout: 20 * time.Second,
 			// A redirect is not followed: Go would send the API key on to another origin.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			CheckRedirect: noRedirect,
 		}
-	} else if httpClient.CheckRedirect == nil {
-		// The caller's client is copied, not changed, so sharing one client between runs is safe.
+	} else {
+		// Always copy the caller's client and enforce the no-redirect policy so a
+		// caller-supplied CheckRedirect cannot forward Authorization headers to another origin.
 		guarded := *httpClient
-		guarded.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		guarded.CheckRedirect = noRedirect
 		httpClient = &guarded
 	}
-	return &Client{base: base, key: strings.TrimSpace(key), http: httpClient}, nil
+	return &Client{base: base, key: key, http: httpClient}, nil
 }
 
 // BaseURL is the service the client talks to, as ValidateBaseURL left it.
@@ -239,7 +249,7 @@ func ValidateBaseURL(raw string) (string, error) {
 		return DefaultBaseURL, nil
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || u.Hostname() == "" {
 		return "", errors.New("the service URL is not an http(s) address")
 	}
 	if u.Scheme != "https" && u.Scheme != "http" {
@@ -306,7 +316,14 @@ func (c *Client) GetTask(ctx context.Context, id string) (*Task, error) {
 	if err := c.do(ctx, http.MethodGet, tasksPath+"/"+url.PathEscape(id), nil, &raw); err != nil {
 		return nil, err
 	}
-	return c.task(raw)
+	task, err := c.task(raw)
+	if err != nil {
+		return nil, err
+	}
+	if task.ID == "" {
+		return nil, &Error{Kind: KindMalformed, Message: "the service answered without a task id"}
+	}
+	return task, nil
 }
 
 // ListTasks reads one page of tasks.
@@ -332,6 +349,9 @@ func (c *Client) ListTasks(ctx context.Context, p ListParams) (*TaskPage, error)
 		task, err := c.task(item)
 		if err != nil {
 			return nil, err
+		}
+		if task.ID == "" {
+			return nil, &Error{Kind: KindMalformed, Message: "the service answered without a task id"}
 		}
 		out.Tasks = append(out.Tasks, *task)
 	}
@@ -468,7 +488,7 @@ func (c *Client) task(raw apiTask) (*Task, error) {
 		t.VideoURL = video
 	}
 	if raw.Error != nil {
-		t.ErrorCode = safeCode(raw.Error.Code)
+		t.ErrorCode = safeCode(raw.Error.Code, c.key)
 		t.ErrorMessage = clip(Redact(raw.Error.Message, c.key), 500)
 	}
 	if state == StateFailed && t.ErrorMessage == "" {
@@ -477,15 +497,21 @@ func (c *Client) task(raw apiTask) (*Task, error) {
 	return t, nil
 }
 
-// httpsURL says whether raw is an absolute https URL without userinfo.
+// httpsURL says whether raw is an absolute https URL with a non-empty hostname and without userinfo.
 func httpsURL(raw string) bool {
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil
+	return err == nil && u.Scheme == "https" && u.Host != "" && u.Hostname() != "" && u.User == nil
 }
 
-// safeCode bounds a service error code to what can be shown.
-func safeCode(code string) string {
+// safeCode bounds a service error code to what can be shown, checking for API key leakage before truncation.
+func safeCode(code, key string) string {
 	code = strings.TrimSpace(code)
+	if code == "" {
+		return ""
+	}
+	if key != "" && redactKey(code, key) != code {
+		return ""
+	}
 	if len(code) > 64 {
 		code = code[:64]
 	}
@@ -524,7 +550,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 			return ctxErr
 		}
 		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
+		if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, context.DeadlineExceeded) {
 			return &Error{Kind: KindTimeout, Message: "the service did not answer in time"}
 		}
 		return &Error{Kind: KindNetwork, Message: "the service could not be reached"}
@@ -535,6 +561,10 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
+		var netErr net.Error
+		if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, context.DeadlineExceeded) {
+			return &Error{Kind: KindTimeout, Status: res.StatusCode, Message: "the service did not answer in time"}
+		}
 		return &Error{Kind: KindNetwork, Status: res.StatusCode, Message: "the answer was cut short"}
 	}
 	if len(raw) > responseMost {
@@ -544,10 +574,18 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		return apiError(res.StatusCode, raw, c.key)
 	}
 	if out != nil {
-		if err := json.Unmarshal(raw, out); err != nil {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return &Error{Kind: KindMalformed, Status: res.StatusCode, Message: "the answer is not the JSON the API describes"}
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(out); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
+			return &Error{Kind: KindMalformed, Status: res.StatusCode, Message: "the answer is not the JSON the API describes"}
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
 			return &Error{Kind: KindMalformed, Status: res.StatusCode, Message: "the answer is not the JSON the API describes"}
 		}
 	}
@@ -577,9 +615,9 @@ func apiError(status int, body []byte, key string) *Error {
 	_ = json.Unmarshal(body, &shape)
 	switch {
 	case shape.Error != nil:
-		e.Code, e.Message = safeCode(shape.Error.Code), shape.Error.Message
+		e.Code, e.Message = safeCode(shape.Error.Code, key), shape.Error.Message
 	case shape.Code != "" || shape.Message != "":
-		e.Code, e.Message = safeCode(shape.Code), shape.Message
+		e.Code, e.Message = safeCode(shape.Code, key), shape.Message
 	}
 	e.Message = clip(Redact(e.Message, key), 500)
 	if e.Message == "" {
@@ -614,37 +652,140 @@ func clip(s string, n int) string {
 	return string(runes[:n]) + "…"
 }
 
-// urlPattern matches an absolute URL in a message; trailing punctuation is put back after redaction.
+// urlPattern matches an absolute URL (including proxy schemes) in a message; trailing punctuation is put back after redaction.
 var (
-	urlPattern    = regexp.MustCompile(`(?i)https?://[^\s"'<>\\]+`)
-	bearerPattern = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
-	trailing      = ").,;:]>}"
+	urlPattern        = regexp.MustCompile(`(?i)(?:https?|socks5h?|socks4a?|wss?|ftp)://[^\s\x0b\p{Z}"'<>\\]+`)
+	authHeaderPattern = regexp.MustCompile(
+		`(?i)\b((?:proxy-)?authorization(?:[\s\x0b\p{Z}]*[:=][\s\x0b\p{Z}]*))` +
+			`(?:[A-Za-z0-9._~+/-]+(?:[\s\x0b\p{Z}]+|\+|%20))?` +
+			`(?:"[^"]*"|[^\s\x0b\p{Z}"',;]+)` +
+			`(?:[\s\x0b\p{Z}]*,[\s\x0b\p{Z}]*[A-Za-z0-9_.-]+=(?:"[^"]*"|[^\s\x0b\p{Z}"',;]+))*`,
+	)
+	bearerPattern      = regexp.MustCompile(`(?i)\b(bearer|basic)(?:[\s\x0b\p{Z}]+|\+|%20)(?:"[^"]*"|[^\s\x0b\p{Z}"',;]+)`)
+	secretParamPattern = regexp.MustCompile(
+		`(?i)\b((?:x-api-key|api[_-]?key|x-tos-signature|x-tos-security-token|x-tos-credential|x-amz-signature|x-amz-security-token|x-amz-credential|access[_-]?token|refresh[_-]?token|client[_-]?secret|signature)(?:[\s\x0b\p{Z}]*[:=][\s\x0b\p{Z}]*))(?:"[^"]*"|[^\s\x0b\p{Z}"',;&]+)`,
+	)
+	trailing = ").,;:]>}"
 )
 
-// Redact removes the API key and every URL's query and fragment from s (signed URL credentials live there). It is
-// used on every message that leaves an error; nothing it returns carries the key.
+func redactKey(s, key string) string {
+	if s == "" || key == "" {
+		return s
+	}
+	s = strings.ReplaceAll(s, key, "[redacted-key]")
+	if q := url.QueryEscape(key); q != "" && q != key {
+		s = replacePercentEscaped(s, q, "[redacted-key]")
+	}
+	if p := url.PathEscape(key); p != "" && p != key {
+		s = replacePercentEscaped(s, p, "[redacted-key]")
+	}
+	return s
+}
+
+// replacePercentEscaped replaces every occurrence of escaped in s where %XX hex digits are matched
+// ASCII case-insensitively and all other bytes are matched literally.
+func replacePercentEscaped(s, escaped, repl string) string {
+	n := len(escaped)
+	if n == 0 || len(s) < n {
+		return s
+	}
+	var b strings.Builder
+	i := 0
+	last := 0
+	for i <= len(s)-n {
+		if matchPercentEscaped(s[i:i+n], escaped) {
+			b.WriteString(s[last:i])
+			b.WriteString(repl)
+			i += n
+			last = i
+			continue
+		}
+		i++
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+func matchPercentEscaped(seg, escaped string) bool {
+	for i := 0; i < len(escaped); i++ {
+		if escaped[i] == '%' && i+2 < len(escaped) {
+			if seg[i] != '%' || !asciiHexFoldEqual(seg[i+1], escaped[i+1]) || !asciiHexFoldEqual(seg[i+2], escaped[i+2]) {
+				return false
+			}
+			i += 2
+			continue
+		}
+		if seg[i] != escaped[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiHexFoldEqual(a, b byte) bool {
+	if a == b {
+		return true
+	}
+	if a >= 'A' && a <= 'F' {
+		a += 'a' - 'A'
+	}
+	if b >= 'A' && b <= 'F' {
+		b += 'a' - 'A'
+	}
+	return a == b
+}
+
+func earliestEncodedSeparator(escapedPath string) int {
+	lower := strings.ToLower(escapedPath)
+	idx := -1
+	for _, sep := range []string{"?", "#", "%3f", "%23", "%253f", "%2523"} {
+		if pos := strings.Index(lower, sep); pos >= 0 && (idx < 0 || pos < idx) {
+			idx = pos
+		}
+	}
+	return idx
+}
+
+// Redact removes the API key (raw and URL-escaped), auth headers/schemes, sensitive credential parameters, and every
+// URL's userinfo, query, encoded query/fragment separators, and fragment from s (signed URL credentials and proxy
+// passwords live there). It is used on every message that leaves an error; nothing it returns carries the key.
 func Redact(s, key string) string {
 	if s == "" {
 		return s
 	}
-	if key != "" {
-		s = strings.ReplaceAll(s, key, "[redacted-key]")
-	}
-	s = bearerPattern.ReplaceAllString(s, "Bearer [redacted]")
-	return urlPattern.ReplaceAllStringFunc(s, func(match string) string {
+	s = redactKey(s, key)
+	s = urlPattern.ReplaceAllStringFunc(s, func(match string) string {
 		end := len(match)
 		for end > 0 && strings.ContainsRune(trailing, rune(match[end-1])) {
 			end--
 		}
 		u, tail := match[:end], match[end:]
 		parts, err := url.Parse(u)
-		if err != nil || parts.Host == "" {
+		if err != nil || parts.Host == "" || parts.Hostname() == "" || strings.Contains(parts.Host, "@") {
 			return "[redacted-url]" + tail
 		}
-		safe := parts.Scheme + "://" + parts.Host + parts.Path
-		if parts.RawQuery != "" || parts.Fragment != "" {
+		escapedPath := parts.EscapedPath()
+		hasSecretSuffix := parts.RawQuery != "" || parts.Fragment != ""
+		if cut := earliestEncodedSeparator(escapedPath); cut >= 0 {
+			escapedPath = escapedPath[:cut]
+			hasSecretSuffix = true
+		} else if strings.ContainsAny(parts.Path, "?#") {
+			if cut := strings.IndexAny(parts.Path, "?#"); cut >= 0 {
+				escapedPath = (&url.URL{Path: parts.Path[:cut]}).EscapedPath()
+			}
+			hasSecretSuffix = true
+		}
+		safe := strings.ToLower(parts.Scheme) + "://" + parts.Host + escapedPath
+		if hasSecretSuffix {
 			safe += "?[redacted]"
 		}
 		return safe + tail
 	})
+	s = authHeaderPattern.ReplaceAllString(s, "${1}[redacted]")
+	s = bearerPattern.ReplaceAllString(s, "${1} [redacted]")
+	s = secretParamPattern.ReplaceAllString(s, "${1}[redacted]")
+	return s
 }

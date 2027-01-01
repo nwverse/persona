@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -33,7 +35,7 @@ func TestWorkerReportQueueReplaysThroughScopedNode(t *testing.T) {
 	prev := nodeLineage
 	nodeLineage = func() []int { return nil }
 	t.Cleanup(func() { nodeLineage = prev })
-	n.agents["worker-session"] = host.Agent{PaneID: "worker-pane", ForegroundPID: os.Getpid()}
+	seedLiveAgent(n, "worker-session", host.Agent{PaneID: "worker-pane", ForegroundPID: os.Getpid()})
 	n.stateReady = make(chan struct{})
 	close(n.stateReady)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -87,8 +89,8 @@ func TestQueuedReportCannotBorrowWorkerBindingFromAssistant(t *testing.T) {
 	}
 	n, _ := testNode(t)
 	n.panes = boundPanes(map[string]string{"worker-pane": "real-worker"})
-	n.processes.Register("assistant", "", &assistantProc{id: "assistant", cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}, pidStart: procStartMark(os.Getpid())})
-	if n.cliAgentCaller(queued) != "real-worker" {
+	n.processes.Register("assistant", "", testProc(agentexec.ProcessStart{ID: "assistant", Cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}, PIDStart: procStartMark(os.Getpid())}))
+	if n.agentCallers().CLIAgentCaller(queued) != "real-worker" {
 		t.Fatal("fixture did not resolve forged binding")
 	}
 	if n.queuedReportCallerAllowed(queued) {
@@ -108,8 +110,8 @@ func TestBoundWorkerReportSurvivesReconnect(t *testing.T) {
 	}
 	n, hub := runtimeNode(t)
 	const session = "50000000-0000-4000-8000-000000000001"
-	n.agents = map[string]host.Agent{session: {Agent: "codex", PaneID: "w1:p1"}}
-	n.state.Sessions[session] = sessionState{TodoCreationID: "todo_example"}
+	seedLiveAgents(n, map[string]host.Agent{session: {Agent: "codex", PaneID: "w1:p1"}})
+	recordtest.Set(n.state, session, recordtest.Row{TodoCreationID: "todo_example"})
 	token := bindReadonlyReport(t, n, "w1:p1", session)
 	calls := make(chan json.RawMessage, 3)
 	bind := func(h *runtimeHub, offline bool) {
@@ -145,7 +147,7 @@ func TestBoundWorkerReportSurvivesReconnect(t *testing.T) {
 		t.Fatal("invalid transport record")
 	}
 	next, h := runtimeNode(t)
-	next.state.Sessions[session] = sessionState{TodoCreationID: "todo_example"}
+	recordtest.Set(next.state, session, recordtest.Row{TodoCreationID: "todo_example"})
 	bind(h, false)
 	for range 2 {
 		if err := nodeclient.ReplayReports(t.Context(), next.replayWorkerReport); err != nil {
@@ -201,7 +203,7 @@ func TestBoundWorkerReportRejectsChangedScope(t *testing.T) {
 		t.Fatal("initial report was not accepted")
 	}
 	n.mu.Lock()
-	n.panes.Bind(n.paneGrantsLocked(), "w1:p1", "50000000-0000-4000-8000-000000000002")
+	n.panes.Bind(n.paneGrants(), "w1:p1", "50000000-0000-4000-8000-000000000002")
 	n.mu.Unlock()
 	if err := nodeclient.ReplayReports(t.Context(), n.replayWorkerReport); err != nil {
 		t.Fatal(err)

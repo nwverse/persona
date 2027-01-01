@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
@@ -88,10 +89,11 @@ func (s *Service) reorganizeTodos(ctx context.Context, in todoReorganizeRequest)
 		}
 	}
 
+	reads := slices.Clone(ids)
 	var targetPartOf *string
 	if in.PartOf != nil {
 		p := strings.TrimSpace(*in.PartOf)
-		targetPartOf = &p
+		targetPartOf, reads = &p, append(reads, p)
 	}
 	var targetDirection *string
 	lead := ""
@@ -117,13 +119,8 @@ func (s *Service) reorganizeTodos(ctx context.Context, in todoReorganizeRequest)
 		targetDirection = &d
 	}
 
-	idSet := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		idSet[id] = true
-	}
-
-	var transferred []string
-	updated, err := s.writeTodoTopology(ctx, nil, func(w *todoTopologyWrite) error {
+	var transferred, repairs []string
+	updated, err := s.writeTodoTopology(ctx, reads, nil, func(w *todoTopologyWrite) error {
 		hierarchy := s.todoHierarchy()
 		affected, err := hierarchy.Reorganize(ids, targetPartOf, targetDirection != nil && in.IncludeChildren)
 		if err != nil {
@@ -142,22 +139,29 @@ func (s *Service) reorganizeTodos(ctx context.Context, in todoReorganizeRequest)
 		w.ledgers = make(map[string]*Supervision)
 		var command topology.RelationCommand
 		for _, tid := range affected {
-			cur, _ := s.todoNow(tid)
+			cur, _ := s.todos.resident(tid)
 			edit := db.TodoEdit{DirectionID: targetDirection}
-			if targetPartOf != nil && idSet[tid] {
+			if targetPartOf != nil && slices.Contains(ids, tid) {
 				edit.PartOf = targetPartOf
 			}
 			command.Edit(todoRowOf(cur), edit)
-			if lead == "" || cur.closedForGood() || cur.Origin == "" || cur.Supervision == nil || cur.Supervision.Supervisor == lead {
+			if lead == "" || cur.ClosedForGood() || cur.Origin == "" || cur.Supervision == nil {
 				continue
 			}
+			if cur.Supervision.Supervisor == lead {
+				if cur.Supervision.TransferID != "" {
+					repairs = append(repairs, tid)
+				}
+				continue
+			}
+			v := cur.Supervision.Clone()
+			v.AssignSupervisor(lead)
+			v.UpdatedAt = w.at.Truncate(time.Microsecond)
 			if w.pg != nil {
-				if err := w.pg.Transfer(ctx, cur.Supervision.row(tid), lead); err != nil {
+				if err := w.pg.Transfer(ctx, cur.Supervision.Row(tid), lead, v.TransferID); err != nil {
 					return err
 				}
 			}
-			v := cur.Supervision.clone()
-			v.Supervisor, v.SupervisorSource, v.UpdatedAt = lead, "explicit", w.at
 			w.ledgers[tid] = v
 			transferred = append(transferred, tid)
 		}
@@ -168,13 +172,13 @@ func (s *Service) reorganizeTodos(ctx context.Context, in todoReorganizeRequest)
 	}
 
 	// The ledger is durable. These effects retarget work already in the supervision queues.
-	for _, tid := range transferred {
-		if cur, ok := s.todoNow(tid); ok && !cur.closedForGood() && cur.Supervision != nil && cur.Supervision.Supervisor == lead {
-			s.taskCard(ctx, lead, tid, wakeActive)
-			if err := s.transferPendingAsks(ctx, cur); err != nil {
-				s.logf("todo %s: reorganize supervision routing: %v", tid, err)
+	for i, tid := range slices.Concat(transferred, repairs) {
+		if cur, ok := s.todoNow(tid); ok && !cur.ClosedForGood() && cur.Supervision != nil && cur.Supervision.Supervisor == lead {
+			if i < len(transferred) {
+				s.taskCard(ctx, lead, tid, wakeActive)
 			}
+			err = errors.Join(err, s.transferPendingAsks(ctx, cur))
 		}
 	}
-	return todoReorganizeResponse{Updated: updated, TransferredIDs: transferred}, nil
+	return todoReorganizeResponse{Updated: updated, TransferredIDs: transferred}, err
 }

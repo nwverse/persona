@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 )
 
 // Codex started from the phone (docs/integrations/codex.md "Starting from the phone"), the way session.start does it, against real Codex in the
@@ -52,10 +54,8 @@ func TestLiveCodexStart(t *testing.T) {
 	if n.logger == nil {
 		n.logger = log.New(os.Stderr, "node: ", log.Lmicroseconds)
 	}
-	if n.metas == nil {
-		n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
-	}
-	n.panePIDs, n.modes, n.driving = map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
+	n.panePIDs = map[string]panePID{}
+	resetSettingsBook(n)
 	n.dir = t.TempDir()
 	n.bin = os.Getenv("PERSONA_PERSONAD")
 	if n.bin == "" {
@@ -156,15 +156,18 @@ func liveStartRound(t *testing.T, n *Node, c *herdr.Client, work, launcher, vari
 		return fmt.Errorf("%d sessions for the new pane", count)
 	}
 	// Its route: the app-server for a Codex on it, else the terminal and why.
-	wantRoute := codexRouteTerminal
+	wantRoute := codexdaemon.RouteTerminal
 	if variant == "daemon" {
-		wantRoute = codexRouteAppServer
+		wantRoute = codexdaemon.RouteAppServer
 	}
-	if err := lc.until(30*time.Second, "route "+wantRoute, func() bool { route, _ := n.codexRoute(s.SessionID); return route == wantRoute }); err != nil {
-		route, note := n.codexRoute(s.SessionID)
+	if err := lc.until(30*time.Second, "route "+wantRoute, func() bool {
+		route, _ := n.codexPool.Route(s.SessionID, n.state, n.codexArgv)
+		return route == wantRoute
+	}); err != nil {
+		route, note := n.codexPool.Route(s.SessionID, n.state, n.codexArgv)
 		return fmt.Errorf("%v: %s (%s)", err, route, note)
 	}
-	if _, note := n.codexRoute(s.SessionID); variant == "config" && (!strings.Contains(note, launcher) || !strings.Contains(note, "-c")) {
+	if _, note := n.codexPool.Route(s.SessionID, n.state, n.codexArgv); variant == "config" && (!strings.Contains(note, launcher) || !strings.Contains(note, "-c")) {
 		return fmt.Errorf("the note does not say why: %q", note)
 	}
 	// It answers its first message, and the next one from the phone.
@@ -177,7 +180,7 @@ func liveStartRound(t *testing.T, n *Node, c *herdr.Client, work, launcher, vari
 	}
 	off := lc.size()
 	word := fmt.Sprintf("again%d", r)
-	if err := n.send(bg, s.SessionID, "Reply with the single word: "+word, nil, sendOpts{}); err != nil {
+	if err := n.sender().Send(bg, s.SessionID, "Reply with the single word: "+word, nil, inputwire.SendOptions{}); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
 	if err := lc.rolloutAfter(off, 60*time.Second, word, `"final_answer"`); err != nil {

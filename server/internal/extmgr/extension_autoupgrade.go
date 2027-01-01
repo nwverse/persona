@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/autohandoff"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -103,6 +104,7 @@ type ExtensionUpgradeNote struct {
 
 // ExtensionUpgrade is a newer version of a market plugin (GET /api/v1/plugins/-/upgrades, ExtensionView.upgrade).
 type ExtensionUpgrade struct {
+	individual       bool
 	RenameFrom       string                     `json:"rename_from,omitempty"`
 	RenameTo         string                     `json:"rename_to,omitempty"`
 	ID               string                     `json:"id"`
@@ -157,6 +159,9 @@ func (h *Manager) extensionUpgrades() *extensionUpgrades {
 func (h *Manager) extensionBusy(id string) string {
 	if hp := h.extensions.get(id); hp != nil && hp.proc != nil && !hp.proc.Idle() {
 		return i18n.T(h.userLang(), "hub-extension_autoupgrade.busy_extension")
+	}
+	if err := h.checkPackageSwap(context.Background(), id); err != nil {
+		return i18n.Localize(err, h.userLang())
 	}
 	working := func(s *proto.Session) bool {
 		return s.Assistant && (s.State == proto.StateWorking || s.Status == proto.StatusWorking)
@@ -477,7 +482,10 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 		up.RenameFrom, up.RenameTo = p.Record.ID, m.ID
 	}
 	// A pending grant leaves only the explicit handoff. A package refused meanwhile is no candidate, but the owner is told.
-	if fromBuiltin && !(pending && u.h.builtinMarketUpgrade(rec, e)) && !u.h.builtinAutoMarketUpgrade(rec, e) {
+	decision := u.h.extensions.handoffDecision(p, m)
+	individual := len(decision.services) > 0
+	manual := fromBuiltin && (pending || individual) && decision.block == nil && u.h.builtinMarketUpgradePolicy(rec, e, false)
+	if fromBuiltin && !manual && (decision.block != nil || !u.h.builtinAutoMarketUpgrade(rec, e)) {
 		if pending {
 			up.State, up.AddedPermissions = upgradeNeedsConsent, extension.AddedWith(l, p.Full, p.PendingBuiltin, u.h.extensions.reg.SavedConfig(p))
 		}
@@ -529,6 +537,9 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 		up.State, up.Detail = upgradeOff, i18n.T(l, "hub-extension_autoupgrade.moved_to_official")
 	case up.MovedFrom != "":
 		up.State, up.Detail = upgradeNeedsConsent, i18n.T(l, "hub-extension_autoupgrade.moved_to_official")
+	case individual:
+		up.individual = true
+		up.State, up.Detail = upgradeNeedsConsent, i18n.T(l, "hub-extension_autoupgrade.handoff_individual")
 	case pending, extension.AutoUpgradeNeedsConsent(p, m):
 		up.State, up.AddedPermissions = upgradeNeedsConsent, extension.AddedWith(l, p.Full, m, saved)
 	case bundleConsent:
@@ -548,6 +559,29 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 	return up, rec, e, true
 }
 
+// failureNoteFacts reads the current runtime state of p for the failed-upgrade
+// note rule, using the same statuses watchUpgrade and summaryView report.
+func (u *extensionUpgrades) failureNoteFacts(p *extension.Extension) autohandoff.FailureNoteFacts {
+	f := autohandoff.FailureNoteFacts{InstalledVersion: p.Record.Version}
+	hp := u.h.extensions.get(p.Record.ID)
+	if hp == nil {
+		return f
+	}
+	if hp.proc != nil {
+		state, err := hp.proc.Status()
+		return autohandoff.FailureNoteFacts{InstalledVersion: p.Record.Version, HasProgram: true, Running: state == host.StateRunning, StartError: err}
+	}
+	// No process: a declarations-only extension is live, and a call-started one waits for its first call. Mirror
+	// watchUpgrade: a failed creation is hp.status error/incompatible, with hp.err when it explains why.
+	f.ProgramOnDemand = p.Manifest != nil && (p.Manifest.Runtime == nil ||
+		slices.Contains(p.Manifest.Activation(), extension.OnCall))
+	f.StartError = errText(hp.err, "")
+	if f.StartError == "" && (hp.status == host.StateError || hp.status == extensionIncompatible) {
+		f.StartError = hp.status
+	}
+	return f
+}
+
 // upgrade installs every newer version that may go in now, and tells the user once of one that asks for more while
 // automatic upgrades are on for it. With either switch off a version that asks for more is only shown on the plugin's
 // page (#1828): no note, no broadcast, no push, as for any other new version; the user is told once both are on again.
@@ -560,8 +594,15 @@ func (u *extensionUpgrades) upgrade(ctx context.Context) {
 			u.mu.Lock()
 			n, had := u.settings.Last[id]
 			u.mu.Unlock()
-			if had && (n.Kind == upgradeNeedsConsent || n.Kind == upgradeFailed) { // the user upgraded it
+			if had && n.Kind == upgradeNeedsConsent {
+				// The permission request is no longer a candidate: its note is stale.
 				_ = u.change(ctx, func(s *extensionUpgradeSettings) { delete(s.Last, id) })
+			} else if had && n.Kind == upgradeFailed {
+				// The installed build may be the one that failed to come up: keep its note until the owner moves to
+				// another version or this version is observed healthy, instead of assuming it was upgraded.
+				if autohandoff.FailureNoteCleared(n.To, u.failureNoteFacts(p)) {
+					_ = u.change(ctx, func(s *extensionUpgradeSettings) { delete(s.Last, id) })
+				}
 			}
 			continue
 		}
@@ -610,6 +651,9 @@ func upgradeConsentText(l i18n.Lang, up ExtensionUpgrade) string {
 	}
 	if up.MovedFrom != "" {
 		return i18n.T(l, "hub-extension_autoupgrade.moved_to_official")
+	}
+	if up.individual {
+		return i18n.T(l, "hub-extension_autoupgrade.handoff_individual")
 	}
 	if up.Detail != "" {
 		return i18n.T(l, "hub-extension_autoupgrade.bundle_confirmation")

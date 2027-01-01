@@ -1050,6 +1050,10 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 			}
 
 			resEntry, inResolved := resolvedEntryFor(resolved, id)
+			// An entry shown at its released place because nobody chose or confirmed a visibility is not offered hidden.
+			hidden := opt.Some(ParseVisibility("hidden"))
+			keepsShipped := inResolved && recVis == hidden && resEntry.presentation.visibility != hidden &&
+				(resEntry.resolvedSource == resolvedSourceReleased() || effBucket.entry(id).presentation.visibility.IsNone())
 
 			if !scope.accepted(id, effBucket, recBucket) {
 				// Unadopted entry: binding and its required initial presentation are one indivisible option.
@@ -1116,6 +1120,9 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 					if !differs {
 						continue
 					}
+					if keepsShipped {
+						continue
+					}
 				}
 
 				changes = append(changes, PlanChange{
@@ -1139,7 +1146,7 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 			if transientVis, hasTransient := input.transientVisibilityOf(loc, id); hasTransient && curVis == opt.Some(transientVis) {
 				skipTransientVis = true
 			}
-			if !recVis.IsNone() && curVis != recVis && !skipTransientVis {
+			if !recVis.IsNone() && curVis != recVis && !skipTransientVis && !keepsShipped {
 				state := PlanStateUpdate()
 				if hasEntryVisibilityOverride(exactOverride, ancOverrides, id) {
 					state = PlanStateOverrides()

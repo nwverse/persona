@@ -96,8 +96,8 @@ func TestLarkMigrationInventory(t *testing.T) {
 			delete(owners, key)
 		}
 	}
-	// Consume exactly once. A second registration fails even if it is identical.
-	seen := map[string]bool{}
+	// Each contribution has one declaration and a single composition site.
+	occurrences := map[string]int{}
 	check := func(key string) {
 		listed := owners[key] != ""
 		for p := range patterns {
@@ -110,12 +110,14 @@ func TestLarkMigrationInventory(t *testing.T) {
 				listed, patterns[p] = true, true
 			}
 		}
-		if seen[key] {
+		occurrences[key]++
+		if occurrences[key] == 1 {
+			if !listed {
+				t.Errorf("missing Lark owner for %s in lark-migration-inventory.md", key)
+			}
+		} else {
 			t.Errorf("duplicate Lark registration: %s", key)
-		} else if !listed {
-			t.Errorf("missing Lark owner for %s in lark-migration-inventory.md", key)
 		}
-		seen[key] = true
 		delete(owners, key)
 	}
 	// Walk source, including files excluded by build tags on this machine.
@@ -334,9 +336,24 @@ func larkEntries(f *ast.File, file string, add func(string)) {
 			}
 		case *ast.CompositeLit:
 			if root {
+				typeName := types.ExprString(x.Type)
+				capability := ""
+				if typeName == "capabilitywire.SuccessorDecl" {
+					for _, field := range x.Elts {
+						if pair, ok := field.(*ast.KeyValueExpr); ok && types.ExprString(pair.Key) == "Capability" {
+							_, capability, _ = strings.Cut(types.ExprString(pair.Value), ".")
+						}
+					}
+				}
 				for _, field := range x.Elts {
 					if pair, ok := field.(*ast.KeyValueExpr); ok {
-						add(types.ExprString(x.Type) + "." + types.ExprString(pair.Key))
+						key := typeName + "." + types.ExprString(pair.Key)
+						// Several successor declarations share one shape (sync, Inbox and bot); disambiguate
+						// by their capability so each field is owned exactly once.
+						if capability != "" {
+							key += "@" + capability
+						}
+						add(key)
 					}
 				}
 			}

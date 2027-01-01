@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -42,7 +44,7 @@ func TestFinishedPushSourceAncestry(t *testing.T) {
 			}
 			// Completion suppression is not a session mute: both necessary cards still notify.
 			for _, kind := range []string{proto.IxPermission, proto.IxQuestion} {
-				ft.s.announce(proto.Interaction{ID: kind, MachineID: "mac", SessionID: "subject", Kind: kind, OutwardWrite: kind == proto.IxPermission,
+				ft.s.Announce(proto.Interaction{ID: kind, MachineID: "mac", SessionID: "subject", Kind: kind, OutwardWrite: kind == proto.IxPermission,
 					ToolName: "Bash", Questions: []proto.Question{{Question: "Which option?"}}})
 			}
 			if got := ft.pushesOf(assistantwire.NotifyInput, 2, time.Second); len(got) != 2 {
@@ -107,6 +109,14 @@ func TestFinishedPushWaitsForNativeChildren(t *testing.T) {
 	}
 }
 
+// childrenRunning asks the live session filter for root's running descendants.
+func childrenRunning(ft *fleetTest, root proto.Session) bool {
+	return donealert.ChildrenRunning(root, func(keep func(*proto.Session) bool) []proto.Session {
+		running, _ := ft.s.nodeSessionsWhere("mac", keep)
+		return running
+	}, todoruntime.BackgroundRunning)
+}
+
 func TestCompletionChildrenUseScopedAncestry(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	root := proto.Session{SessionID: "home-a-root", SourceThreadID: "raw-root"}
@@ -124,7 +134,7 @@ func TestCompletionChildrenUseScopedAncestry(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ft.d.setSessions("mac", append([]proto.Session{root}, tc.list...))
-			if got := ft.s.completionChildrenRunning("mac", root); got != tc.want {
+			if got := childrenRunning(ft, root); got != tc.want {
 				t.Fatalf("running children = %v, want %v", got, tc.want)
 			}
 		})

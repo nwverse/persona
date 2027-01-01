@@ -8,6 +8,8 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,14 +28,14 @@ func TestPermissionNoHandBackIsTheManagersWord(t *testing.T) {
 
 	ft := newFleetTest(t)
 	s := ft.s
-	m, ok := s.fleetMachine("mac")
+	m, ok := s.fleetMachineByID("mac", false)
 	if !ok {
 		t.Fatal("expected test machine mac")
 	}
 
 	ft.sessions("mac",
 		proto.Session{SessionID: "term-claude", Agent: "claude", Cwd: "/work/repo", PaneID: "%1", Status: proto.StatusWorking},
-		proto.Session{SessionID: "asst-codex", Agent: "codex", Cwd: m.assistantCwd(), Status: proto.StatusWorking},
+		proto.Session{SessionID: "asst-codex", Agent: "codex", Cwd: m.AssistantCwd(), Status: proto.StatusWorking},
 		proto.Session{SessionID: "asst-flagged", Agent: "claude", Cwd: "/work/other", Assistant: true, Status: proto.StatusWorking},
 		proto.Session{SessionID: "agy-agent", Agent: "agy", SourceKind: proto.SourceRuntime, SourceInstanceID: "agy", Cwd: "/work/repo", Status: proto.StatusWorking},
 		proto.Session{SessionID: "agy-custom", Agent: "agy", SourceKind: proto.SourceRuntime, SourceInstanceID: "agy-work", Cwd: "/work/repo", Status: proto.StatusWorking},
@@ -139,7 +141,7 @@ func TestPermissionNoHandBackIsTheManagersWord(t *testing.T) {
 	}{
 		{
 			name: "claude headless assistant by cwd",
-			ix:   proto.Interaction{ID: "ix_asst_cwd", MachineID: "mac", SessionID: "conv-claude", Cwd: m.assistantCwd(), Kind: proto.IxPermission, ToolName: "Bash"},
+			ix:   proto.Interaction{ID: "ix_asst_cwd", MachineID: "mac", SessionID: "conv-claude", Cwd: m.AssistantCwd(), Kind: proto.IxPermission, ToolName: "Bash"},
 		},
 		{
 			name: "codex headless assistant by listed row",
@@ -151,7 +153,7 @@ func TestPermissionNoHandBackIsTheManagersWord(t *testing.T) {
 		},
 		{
 			name: "outward write command gate",
-			ix:   proto.Interaction{ID: "ix_gate_outward", MachineID: "mac", SessionID: "conv-gate", Cwd: m.assistantCwd(), Kind: proto.IxPermission, ToolName: "飞书", OutwardWrite: true},
+			ix:   proto.Interaction{ID: "ix_gate_outward", MachineID: "mac", SessionID: "conv-gate", Cwd: m.AssistantCwd(), Kind: proto.IxPermission, ToolName: "飞书", OutwardWrite: true},
 		},
 		{
 			name: "agy acp listed runtime",
@@ -197,8 +199,8 @@ func TestPermissionNoHandBackIsTheManagersWord(t *testing.T) {
 
 	// Detached assistant command-gate card keeps CanClarify and sets NoHandBack.
 	detached := detachedTestCard("ix_detached_no_hand_back")
-	detached.Cwd = m.assistantCwd()
-	detached.ExecutionCwd = m.assistantCwd()
+	detached.Cwd = m.AssistantCwd()
+	detached.ExecutionCwd = m.AssistantCwd()
 	doneDetached := startDetachedTest(t, ft, detached)
 	gotDetached := ft.waitPending(1)[0]
 	if !gotDetached.NoHandBack || !gotDetached.CanClarify {
@@ -208,10 +210,10 @@ func TestPermissionNoHandBackIsTheManagersWord(t *testing.T) {
 	awaitDetachedTest(t, doneDetached)
 	ft.waitPending(0)
 
-	// Codex TUI cards clear any forged NoHandBack both in codexPending and in syncCodexInteractions broadcasts/records.
-	codexP := s.codexPending("mac", proto.Interaction{ID: "cx_1", MachineID: "mac", SessionID: "cx", Kind: proto.IxPermission, NoHandBack: true})
-	if codexP.ix.NoHandBack {
-		t.Fatal("codexPending must clear NoHandBack for terminal TUI cards")
+	// Codex TUI cards clear any forged NoHandBack both in a node's draft and in syncCodexInteractions broadcasts/records.
+	codexP := cardbook.NewNodeDraft(proto.Interaction{ID: "cx_1", MachineID: "mac", SessionID: "cx", Kind: proto.IxPermission, NoHandBack: true}, s.answerNodeCard)
+	if codexP.Interaction().NoHandBack {
+		t.Fatal("a node's draft must clear NoHandBack for terminal TUI cards")
 	}
 	listCodex(s, proto.Interaction{
 		ID: "cx_sync_forged", MachineID: "mac", SessionID: "cx", Kind: proto.IxPermission, Secret: true,
@@ -257,7 +259,7 @@ func TestPermissionNoHandBackIsTheManagersWord(t *testing.T) {
 	prepDone := make(chan struct{})
 	go func() {
 		defer close(prepDone)
-		_, _ = s.waitPreparedCard(ctx, proto.Interaction{
+		_, _ = preparedFor(s).Wait(ctx, proto.Interaction{
 			ID: "ix_own_prep", MachineID: "mac", SessionID: "asst-codex", Kind: proto.IxPermission,
 			ToolName: "persona_settings", ExpiresAt: time.Now().Add(time.Hour),
 		}, approvalops.Operation{
@@ -294,7 +296,7 @@ func TestPermissionNoHandBackIsTheManagersWord(t *testing.T) {
 	resumable := []proto.Interaction{
 		{ID: "ix_restore_grok", MachineID: "mac", SessionID: "grok-chat-agent", Cwd: "/work/repo", Kind: proto.IxPermission, Secret: true, ToolName: "Bash", Agent: "grok", Resumable: true, ExpiresAt: exp},
 		{ID: "ix_restore_opencode_acp", MachineID: "mac", SessionID: "opencode-acp", Cwd: "/work/repo", Kind: proto.IxPermission, Secret: true, ToolName: "Bash", Agent: "opencode", Resumable: true, ExpiresAt: exp},
-		{ID: "ix_restore_asst", MachineID: "mac", SessionID: "conv-claude", Cwd: m.assistantCwd(), Kind: proto.IxPermission, Secret: true, ToolName: "Bash", Resumable: true, ExpiresAt: exp},
+		{ID: "ix_restore_asst", MachineID: "mac", SessionID: "conv-claude", Cwd: m.AssistantCwd(), Kind: proto.IxPermission, Secret: true, ToolName: "Bash", Resumable: true, ExpiresAt: exp},
 		{ID: "ix_restore_term", MachineID: "mac", SessionID: "term-claude", Cwd: "/work/repo", Kind: proto.IxPermission, Secret: true, ToolName: "Bash", Resumable: true, ExpiresAt: exp},
 		{ID: "ix_restore_opencode_tui", MachineID: "mac", SessionID: "opencode-tui", Cwd: "/work/repo", Kind: proto.IxPermission, Secret: true, ToolName: "Bash", Agent: "opencode", Resumable: true, ExpiresAt: exp},
 	}
@@ -325,16 +327,13 @@ func TestPermissionNoHandBackIsTheManagersWord(t *testing.T) {
 
 	// Reclaiming a resumable card that flips NoHandBack from false to true broadcasts the updated card immediately.
 	reclaimCreatedAt := time.Now().UTC()
-	s.fleet.mu.Lock()
-	s.ixMapLocked()["ix_reclaim_hb"] = &pending{
-		ix: proto.Interaction{
+	pendCard(s, cardbooktest.Card{
+		Ix: proto.Interaction{
 			ID: "ix_reclaim_hb", MachineID: "mac", SessionID: "agy-custom", Cwd: "/work/repo",
 			Kind: proto.IxPermission, ToolName: "Bash", Agent: "agy", Resumable: true, Secret: true,
 			NoHandBack: false, CreatedAt: reclaimCreatedAt, ExpiresAt: exp,
 		},
-		done: make(chan proto.Resolution, 1),
-	}
-	s.fleet.mu.Unlock()
+	})
 	reclaimedReady := make(chan struct{})
 	reclaimedDone := make(chan struct{})
 	go func() {

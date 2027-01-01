@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -107,8 +108,18 @@ func readPrivateLimit(file string, v any, limit int64) bool {
 	if e != nil || !st.Mode().IsRegular() || st.Size() > limit {
 		return false
 	}
-	b, e := os.ReadFile(file)
-	return e == nil && json.Unmarshal(b, v) == nil
+	f, e := os.Open(file)
+	if e != nil {
+		return false
+	}
+	fst, se := f.Stat()
+	if se != nil || !fst.Mode().IsRegular() || !os.SameFile(st, fst) || fst.Size() > limit {
+		_ = f.Close()
+		return false
+	}
+	b, re := io.ReadAll(io.LimitReader(f, limit+1))
+	ce := f.Close()
+	return re == nil && ce == nil && int64(len(b)) <= limit && json.Unmarshal(b, v) == nil
 }
 func saveLine(base string, x line) error {
 	if !hexKey.MatchString(x.Key) || x.At <= 0 || x.End < x.At || x.End > maxMillis || x.Text == "" || len(x.Text) > maxText {
@@ -174,9 +185,12 @@ func dayLines(base string, start time.Time) ([]line, error) {
 }
 func readDay(base string, start time.Time, edits map[string]annotation) ([]line, error) {
 	var out []line
-	end := start.AddDate(0, 0, 1)
+	end := localDayEnd(start)
 	for d := start.UTC().Truncate(24 * time.Hour); d.Before(end); d = d.Add(24 * time.Hour) {
-		dir := filepath.Join(base, d.Format(time.DateOnly))
+		dir, e := pluginkit.JoinUnder(base, d.Format(time.DateOnly))
+		if e != nil {
+			return nil, e
+		}
 		files, e := os.ReadDir(dir)
 		if errors.Is(e, os.ErrNotExist) {
 			continue

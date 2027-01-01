@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -18,7 +20,7 @@ func serveSessionNavigation(ctx context.Context, source sessionNavigation, metho
 	if method == proto.MethodSessionInputPreviews {
 		var p proto.InputPreviewRequest
 		if json.Unmarshal(raw, &p) != nil || p.SessionID == "" || !p.Valid() {
-			return nil, refusal("bad_request", i18n.T(i18n.From(ctx), "chat-navigation.invalid"), nil)
+			return nil, sessionexec.Refusal("bad_request", i18n.T(i18n.From(ctx), "chat-navigation.invalid"), nil)
 		}
 		out, err := source.InputPreviews(ctx, p)
 		if err != nil {
@@ -28,7 +30,7 @@ func serveSessionNavigation(ctx context.Context, source sessionNavigation, metho
 	}
 	var p proto.ItemsWindowRequest
 	if json.Unmarshal(raw, &p) != nil || p.SessionID == "" || !p.Valid() {
-		return nil, refusal("bad_request", i18n.T(i18n.From(ctx), "chat-navigation.invalid"), nil)
+		return nil, sessionexec.Refusal("bad_request", i18n.T(i18n.From(ctx), "chat-navigation.invalid"), nil)
 	}
 	out, err := source.ItemsWindow(ctx, p)
 	if err != nil {
@@ -39,7 +41,7 @@ func serveSessionNavigation(ctx context.Context, source sessionNavigation, metho
 
 func navigationHistory(ctx context.Context, expected, actual string) error {
 	if expected != "" && expected != actual {
-		return refusal(proto.CodeNavigationChanged, i18n.T(i18n.From(ctx), "chat-navigation.history_changed"), nil)
+		return sessionexec.Refusal(proto.CodeNavigationChanged, i18n.T(i18n.From(ctx), "chat-navigation.history_changed"), nil)
 	}
 	return nil
 }
@@ -47,7 +49,7 @@ func navigationHistory(ctx context.Context, expected, actual string) error {
 func (n *Node) transcriptNavigation(ctx context.Context, id, method string, raw json.RawMessage) (any, error) {
 	f, err := n.file(id)
 	if err != nil {
-		if n.startingSession(id) {
+		if n.StartingSession(id) {
 			return serveSessionNavigation(ctx, new(transcript.File), method, raw)
 		}
 		return nil, n.readErr(id, err)
@@ -59,7 +61,7 @@ func (n *Node) transcriptNavigation(ctx context.Context, id, method string, raw 
 	if page, ok := out.(proto.ItemsWindow); ok && err == nil {
 		n.toolViews.attach(id, page.Items, false, nil)
 		n.ttft.annotate(id, page.Items, false)
-		page.Items = n.echoes.tag(id, echoInTranscript, page.Items)
+		page.Items = n.echoes.Tag(id, transcriptindex.EchoInTranscript, page.Items)
 		markTextLang(page.Items)
 		return page, nil
 	}

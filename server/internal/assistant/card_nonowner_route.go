@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -56,7 +57,7 @@ func (s *Service) cardTodoCwd(ctx context.Context, machine, sessionID, cwd strin
 func ownershipOf(t Todo, found, loaded bool) cardpolicy.InboxOwnership {
 	state := ""
 	if t.Supervision != nil {
-		state = t.Supervision.state(t)
+		state = t.Supervision.StateOf(t)
 	}
 	return cardpolicy.OwnershipFromState(loaded, found, t.Supervision != nil, state)
 }
@@ -93,8 +94,8 @@ func (s *Service) cardRouteDecisionCwd(ctx context.Context, machine, sessionID, 
 	}
 	d.ownership, d.standalone = ownershipOf(t, found, loaded), !found
 	if found && t.Supervision != nil {
-		switch t.Supervision.state(t) {
-		case reviewAccepted, reviewCancelled:
+		switch t.Supervision.StateOf(t) {
+		case todobook.ReviewAccepted, todobook.ReviewCancelled:
 		default:
 			if s.agentSupervised(t) {
 				if above, _ := s.supervisorAboveTask(ctx, t); above != "" && above != sessionID {
@@ -118,119 +119,6 @@ func (s *Service) resolveCardTarget(ctx context.Context, machine, sessionID stri
 	return d.target, d.standalone, d.ownership
 }
 
-// replacingLocked reports a held reservation; caller holds b.mu. Both concrete retirement refs and transient
-// drain holds block selection/pruning.
-func (b *relayBook) replacingLocked(id string) bool {
-	return b.replacing[id] > 0 || b.drainHolds[id] > 0
-}
-
-// acquireRef takes one ref from b.replacing (concrete retirement) or b.drainHolds (transient reserve), returning a
-// once-guarded release that decrements/deletes at zero. Lazy init keeps a nil-map book safe.
-func (b *relayBook) acquireRef(transient bool, id string) func() {
-	b.mu.Lock()
-	m := b.replacing
-	if transient {
-		m = b.drainHolds
-	}
-	if m == nil {
-		m = map[string]int{}
-		if transient {
-			b.drainHolds = m
-		} else {
-			b.replacing = m
-		}
-	}
-	m[id]++
-	b.mu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			b.mu.Lock()
-			defer b.mu.Unlock()
-			if m[id] > 1 {
-				m[id]--
-			} else {
-				delete(m, id)
-			}
-		})
-	}
-}
-
-// reserveDrain is the refcount acquire used by the gone-reviewer fallback. It is a TRANSIENT hold: it blocks drain
-// selection/prune but is never read as concrete retirement evidence by reconcileStaleBackgroundRungs.
-func (b *relayBook) reserveDrain(to string) func() { return b.acquireRef(true, to) }
-
-// fallbackGoneCardReviewer takes a confirmed standalone Inbox card over to Main when its durable reviewer vanished,
-func (s *Service) fallbackGoneCardReviewer(ctx context.Context, machine, goneID string, msg relayMsg) bool {
-	if msg.Card == "" || goneID == "" {
-		return false
-	}
-	cfg := s.settings(ctx)
-	main := cfg.Main
-	if main == "" || main == goneID {
-		return false
-	}
-	ix, ok := s.pendingIx(msg.Card)
-	if !ok || ix.SessionID == main {
-		return false
-	}
-	if s.cardOwnershipForCard(ctx, ix) != cardpolicy.OwnershipStandalone {
-		return false
-	}
-	inbox, known := s.inboxOrigin(ctx, ix.MachineID, ix.SessionID)
-	if !known || !inbox {
-		return false
-	}
-	now := goneReviewerNow()
-	s.fleet.mu.Lock()
-	p := s.fleet.interactions[msg.Card]
-	bound := msg.pendingCardWakeAt(p, goneID, now) && p != nil && p.ix.CreatedAt.Equal(ix.CreatedAt)
-	machineOK := p != nil && s.canonical(p.route.machineAt()) == s.canonical(machine)
-	s.fleet.mu.Unlock()
-	if !bound || !machineOK {
-		return false
-	}
-	releaseMainDrain := s.relays.reserveDrain(main) // hold Main until the occurrence-bound switch commits
-	// Durable enqueue first; a persistence failure leaves the route intact and closes the card unanswered.
-	retry := msg
-	retry.clearAttemptState()
-	if _, err := s.queueRelayDurable(main, retry); err != nil {
-		releaseMainDrain()
-		s.workEvent(ix.MachineID, ix.SessionID, "ask_reviewer_gone_fallback_failed", map[string]any{"id": ix.ID, "to": main})
-		// Bind the dismiss to this exact occurrence so a same-ID newer card is not dismissed.
-		_ = s.resolveRememberedOccurrence(ix, proto.Resolution{Dismiss: true, Reason: "internal_reviewer_unavailable"})
-		return false
-	}
-	if goneFallbackAfterEnqueue != nil {
-		goneFallbackAfterEnqueue()
-	}
-	mainMachine := s.canonical(cfg.mainRouteMachine())
-	s.fleet.mu.Lock()
-	now = goneReviewerNow() // re-read the clock immediately before the second check
-	p = s.fleet.interactions[msg.Card]
-	// Re-verify occurrence, CURRENT expiry, reviewer rung and machine; the wake check binds routedAt/held.
-	if p == nil || p.route == nil || p.claimed || p.told || !p.ix.CreatedAt.Equal(ix.CreatedAt) || !now.Before(p.ix.ExpiresAt) || p.route.at() != goneID || !msg.pendingCardWakeAt(p, goneID, now) || s.canonical(p.route.machineAt()) != s.canonical(machine) {
-		s.fleet.mu.Unlock()
-		s.rollbackQueuedRelay(main, retry) // switch failed: remove the not-yet-exposed replacement
-		releaseMainDrain()
-		return false
-	}
-	rout := p.route
-	rout.ladder = []string{main}
-	// Reset per-rung machines too: a stale machines[0] naming the gone reviewer would keep waking it.
-	rout.machines = []string{mainMachine}
-	rout.step = 0
-	rout.machine = mainMachine
-	rout.delivered, rout.wakeInFlight = false, false
-	s.fleet.mu.Unlock()
-	releaseMainDrain()
-	s.workEvent(ix.MachineID, ix.SessionID, "ask_reviewer_gone_fallback_main", map[string]any{"id": ix.ID, "from": goneID, "to": main})
-	return true
-}
-
-// goneReviewerNow is the clock fallback uses; tests advance it to make the post-enqueue expiry recheck deterministic.
-var goneReviewerNow = func() time.Time { return time.Now().UTC() }
-
 // goneFallbackOutcome classifies a terminal-path fallback attempt. committed means the replacement is durably queued;
 // retryable means a transient failure (durable write) that must keep the old head for another pass; terminal means a
 // definitive resolution (no independent reviewer / card gone) after which retiring the head is safe.
@@ -242,7 +130,7 @@ type goneFallbackOutcome struct {
 }
 
 // fallbackGoneCardReviewerCurrentOutcome is the richer form the drain uses to decide whether the old head leaves.
-func (s *Service) fallbackGoneCardReviewerCurrentOutcome(ctx context.Context, machine, goneID string, msg relayMsg) goneFallbackOutcome {
+func (s *Service) fallbackGoneCardReviewerCurrentOutcome(ctx context.Context, machine, goneID string, msg relay.Message) goneFallbackOutcome {
 	if msg.Card == "" || goneID == "" {
 		return goneFallbackOutcome{}
 	}
@@ -258,7 +146,7 @@ func (s *Service) fallbackGoneCardReviewerCurrentOutcome(ctx context.Context, ma
 	// Sample the ownership generation BEFORE resolving ownership: cardRouteDecisionFor can run autoLinkTodos,
 	// which bumps the generation. Sampling afterwards would make the pre-commit compare tautological and commit
 	// a stale decision against the new ownership.
-	gen := s.cardOwnershipGenNow()
+	gen := s.fleet.cards.Ownership()
 	decision := s.cardRouteDecisionFor(ctx, ix)
 	if goneCurrentDecisionHook != nil {
 		goneCurrentDecisionHook()
@@ -287,122 +175,45 @@ func (s *Service) fallbackGoneCardReviewerCurrentOutcome(ctx context.Context, ma
 	if dst == "" || dst == goneID {
 		return goneFallbackOutcome{}
 	}
-	release := s.relays.reserveDrain(dst) // block prune/selection until the atomic switch commits
+	release := s.relays.HoldDrain(dst) // block prune/selection until the atomic switch commits
 	defer release()
 	retry := msg
-	retry.clearAttemptState()
-	b := &s.relays
-	b.mu.Lock()
-	relayUnlocked := false
-	defer func() {
-		if !relayUnlocked {
-			b.mu.Unlock()
-		}
-	}()
-	if !s.relayLocked(ctx) {
-		return goneFallbackOutcome{retryable: true}
-	}
-	now := goneReviewerNow()
-	s.fleet.mu.Lock()
-	p := s.fleet.interactions[msg.Card]
-	if p == nil || p.claimed || p.route == nil || !p.ix.CreatedAt.Equal(ix.CreatedAt) {
-		s.fleet.mu.Unlock()
-		return goneFallbackOutcome{}
-	}
-	cur := p.route.at()
-	wantMachine := s.canonical(machine)
-	if cur == goneID && s.canonical(p.route.machineAt()) != wantMachine {
-		s.fleet.mu.Unlock()
-		return goneFallbackOutcome{retryable: true}
-	}
-	if s.fleet.cardOwnershipGen.Load() != gen { // every terminal branch rechecks ownership under fleet.mu
-		s.fleet.mu.Unlock()
-		return goneFallbackOutcome{retryable: true}
-	}
-	// Capture the exact route instance and its full value before mutating so a failed durable write can restore the
-	// complete structure (todo, machine, ladder, timestamps, flags) without touching a same-ID newer occurrence.
-	routePtr, routeCreatedAt, savedRoute := p.route, p.ix.CreatedAt, *p.route
-	target, targetMachine := dst, dstMachine
-	if cur != "" && cur != goneID {
-		// A concurrent transfer/migration already moved the rung: the live route is current ownership.
-		target, targetMachine = cur, p.route.machineAt()
-		if targetMachine == "" {
-			targetMachine = s.canonical(cfg.mainRouteMachine())
-		}
-	}
-	if target == goneID || target == ix.SessionID {
-		selfClose := target == ix.SessionID
-		if selfClose && (msg.CardCreatedAt.IsZero() || !p.ix.CreatedAt.Equal(msg.CardCreatedAt) || !msg.pendingCardWakeAt(p, cur, now)) {
-			// A zero/unbound identity or stale wake retires only the old head; never dismiss a replacement card.
-			s.fleet.mu.Unlock()
-			return goneFallbackOutcome{}
-		}
-		s.fleet.mu.Unlock()
-		if selfClose {
-			// Close off the relay lock: resolution takes fleet/store locks and must not nest under r.mu.
-			b.mu.Unlock()
-			relayUnlocked = true
-			if !cardpolicy.InternalQuestion(ix) || !s.holdUnroutedInternalAgentCard(ix, "reviewer_self") {
-				_ = s.resolveRememberedOccurrence(ix, proto.Resolution{Dismiss: true, Reason: "internal_reviewer_unavailable"})
-			}
-			return goneFallbackOutcome{terminal: true}
-		}
-		return goneFallbackOutcome{}
-	}
-	movedRoute := false
+	retry.ClearAttemptState()
+	reviewer := cardbook.NewReviewer(dst, dstMachine, todoID)
+	var (
+		found cardbook.Takeover
+		taken cardbook.Taken
+	)
+	saved, duplicate, err := s.relays.TakeOverCard(ctx, retry, func() (string, bool) {
+		found, reviewer, taken = s.fleet.cards.TakeOver(cardWakeOf(msg, goneID), ix, machine, reviewer, s.canonical(cfg.mainRouteMachine()), gen,
+			time.Now().UTC(), func(a, b string) bool { return s.canonical(a) == s.canonical(b) })
+		target, _ := reviewer.At()
+		return target, found == cardbook.TakeoverQueue // a copy the migration already placed there stays the only one
+	}, func() { s.fleet.cards.PutBack(taken) })
+	target, targetMachine := reviewer.At()
 	switch {
-	case cur == goneID:
-		if s.fleet.cardOwnershipGen.Load() != gen {
-			// Ownership moved during resolution: keep the old head and retry against the new generation rather than
-			// dropping the wake.
-			s.fleet.mu.Unlock()
-			return goneFallbackOutcome{retryable: true}
-		}
-		if !msg.pendingCardWakeAt(p, goneID, now) {
-			s.fleet.mu.Unlock()
-			return goneFallbackOutcome{}
-		}
-		moveRouteRung(p.route, target, targetMachine)
-		if todoID != "" {
-			p.route.todo = todoID // bind the current task so a later transfer revokes this reviewer
-		}
-		movedRoute = true
-	case cur == "":
-		moveRouteRung(p.route, target, targetMachine)
-		if todoID != "" {
-			p.route.todo = todoID
-		}
-		movedRoute = true
-	}
-	s.fleet.mu.Unlock()
-	id := relayMsgID(target, retry)
-	if slices.ContainsFunc(b.st.Queue[target], func(m relayMsg) bool { return relayMsgID(target, m) == id }) {
-		return goneFallbackOutcome{dst: target, machine: targetMachine, committed: true} // the migration already placed the copy
-	}
-	prev, had := b.st.Queue[target], len(b.st.Queue[target]) > 0
-	b.st.Queue[target] = append(prev, retry)
-	if err := s.saveRelayLocked(); err != nil {
-		if had {
-			b.st.Queue[target] = prev
-		} else {
-			delete(b.st.Queue, target)
-		}
-		if movedRoute { // durable write failed: restore the full route only if this exact instance still holds our rung
-			s.fleet.mu.Lock()
-			if pp := s.fleet.interactions[msg.Card]; pp != nil && pp.route == routePtr && pp.ix.CreatedAt.Equal(routeCreatedAt) && pp.route.at() == target {
-				*pp.route = savedRoute
-			}
-			s.fleet.mu.Unlock()
-		}
-		// The replacement was NOT durably committed: report retryable so the drain keeps the old head.
+	case errors.Is(err, relay.ErrUnreadable):
+		return goneFallbackOutcome{retryable: true}
+	case err != nil: // the queue and the route were put back; keep the old head and retry
 		return goneFallbackOutcome{dst: target, machine: targetMachine, retryable: true}
+	case found == cardbook.TakeoverRetry:
+		return goneFallbackOutcome{retryable: true}
+	case found == cardbook.TakeoverNobody:
+		// The relay lock is released: resolution takes the cards' and store locks and must not nest under it.
+		if !cardpolicy.InternalQuestion(ix) || !s.holdUnroutedInternalAgentCard(ix, "reviewer_self") {
+			_ = s.resolveRememberedOccurrence(ix, proto.Resolution{Dismiss: true, Reason: "internal_reviewer_unavailable"})
+		}
+		return goneFallbackOutcome{terminal: true}
+	case duplicate:
+		return goneFallbackOutcome{dst: target, machine: targetMachine, committed: true}
+	case !saved:
+		return goneFallbackOutcome{}
 	}
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_reviewer_gone_fallback_current", map[string]any{"id": ix.ID, "from": goneID, "to": target})
 	return goneFallbackOutcome{dst: target, machine: targetMachine, committed: true}
 }
 
-// goneFallbackAfterEnqueue and goneSyncRoutesHook are test barriers in the enqueue->switch / sync windows.
-var goneFallbackAfterEnqueue func()
+// goneSyncRoutesHook is a test barrier before the routes of a gone reviewer are moved.
 var goneSyncRoutesHook func()
 
 // goneDestResolvedHook is a test barrier after off-lock destination resolution and before the migration commit lock.
@@ -414,151 +225,6 @@ var goneCurrentDecisionHook func()
 
 // goneAnnounceAfterRoute is a test barrier after the route rung is assigned and fleet unlocked, before durable enqueue.
 var goneAnnounceAfterRoute func()
-
-// rollbackQueuedRelay removes a durably enqueued replacement whose route switch did not commit.
-func (s *Service) rollbackQueuedRelay(to string, msg relayMsg) {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	q := b.st.Queue[to]
-	id := relayMsgID(to, msg)
-	kept := q[:0]
-	for _, m := range q {
-		if relayMsgID(to, m) != id {
-			kept = append(kept, m)
-		}
-	}
-	b.st.Queue[to] = kept
-	if len(kept) == 0 {
-		delete(b.st.Queue, to)
-	}
-	_ = s.saveRelayLocked()
-}
-
-// goneCardOccurrence pins the deferred instance (card ids recur across occurrences; At+CreatedAt identify it; routed picks held vs routedAt).
-type goneCardOccurrence struct {
-	sampled   bool
-	card      string
-	at        time.Time
-	routed    bool
-	createdAt time.Time
-}
-
-// matches reports whether p is still this same occurrence bound to the old rung.
-func (o goneCardOccurrence) matches(p *pending) bool {
-	if o.card == "" || p == nil || p.route == nil || !p.ix.CreatedAt.Equal(o.createdAt) {
-		return false
-	}
-	if o.routed {
-		return p.route.held.Equal(o.at)
-	}
-	return p.route.routedAt.Equal(o.at)
-}
-
-// moveRouteRung puts a route on one new rung; routedAt/held stay so the migrated relay's At still binds.
-func moveRouteRung(r *askRoute, to, machine string) {
-	r.ladder = []string{to}
-	r.machines = []string{machine}
-	r.step = 0
-	r.machine = machine
-	r.delivered, r.wakeInFlight = false, false
-}
-
-// bumpCardOwnershipGen advances the monotonic ownership generation under fleet.mu. Lock order is routingMu -> fleet.mu.
-func (s *Service) bumpCardOwnershipGen() {
-	s.fleet.mu.Lock()
-	s.fleet.cardOwnershipGen.Add(1)
-	s.fleet.mu.Unlock()
-}
-
-// cardOwnershipGenNow reads the ownership generation.
-func (s *Service) cardOwnershipGenNow() uint64 { return s.fleet.cardOwnershipGen.Load() }
-
-// repointGoneOccurrenceRouteGen additionally rejects the repoint when ownership generation moved after resolution.
-func (s *Service) repointGoneOccurrenceRouteGen(old, dst, dstMachine string, o goneCardOccurrence, gen uint64) bool {
-	return s.repointGoneOccurrenceRouteChecked(old, dst, dstMachine, o, gen, true)
-}
-func (s *Service) repointGoneOccurrenceRouteChecked(old, dst, dstMachine string, o goneCardOccurrence, gen uint64, checkGen bool) bool {
-	if o.card == "" || old == "" || dst == "" || old == dst {
-		return false
-	}
-	main := s.settings(context.Background()).Main
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if checkGen && s.fleet.cardOwnershipGen.Load() != gen {
-		return false
-	}
-	p := s.fleet.interactions[o.card]
-	if p == nil || p.claimed || p.route == nil || p.ix.SessionID == main || p.route.at() != old || !o.matches(p) {
-		return false
-	}
-	if dst == p.ix.SessionID {
-		return false // never repoint a card back to its own session
-	}
-	moveRouteRung(p.route, dst, dstMachine)
-	return true
-}
-func (s *Service) goneBlockedOccurrenceCreatedAt(old string, msg relayMsg) (time.Time, bool) {
-	if msg.Card == "" || old == "" || msg.CardCreatedAt.IsZero() {
-		return time.Time{}, false
-	}
-	wantCreated := msg.CardCreatedAt.UTC()
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[msg.Card]
-	if p == nil || p.route == nil || p.route.at() != old || !p.ix.CreatedAt.UTC().Equal(wantCreated) {
-		return time.Time{}, false
-	}
-	o := goneCardOccurrence{card: msg.Card, at: msg.At, routed: msg.CardRouted, createdAt: wantCreated}
-	if !o.matches(p) {
-		return time.Time{}, false
-	}
-	return wantCreated, true
-}
-
-// migrateCardRouteForMsgOwnedLocked additionally binds the route to todoID (the current owning task for the new rung)
-// and refuses a destination equal to the card's own session so a Main-origin card can never self-approve. interim is the
-// early-sync fallback rung the route may already sit on after a gen-retry (the migration's `to`); any OTHER current rung
-// (e.g. an askTick escalation) is a concurrent owner move and must not be clobbered.
-func (s *Service) migrateCardRouteForMsgOwnedLocked(old, dst, machine, todoID string, msg relayMsg, gen uint64, interim string) bool {
-	if msg.Card == "" || old == "" || dst == "" || old == dst {
-		return true
-	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if s.fleet.cardOwnershipGen.Load() != gen {
-		return false
-	}
-	p := s.fleet.interactions[msg.Card]
-	if p == nil || p.claimed || p.route == nil {
-		return true // no live route to move; the durable queue entry still delivers
-	}
-	if dst == p.ix.SessionID {
-		return false // never make the card's own session its reviewer
-	}
-	if p.route.at() == dst {
-		if todoID != "" {
-			p.route.todo = todoID
-		}
-		return true // an earlier sync/repoint already placed it at the resolved destination
-	}
-	o := goneCardOccurrence{card: msg.Card, at: msg.At, routed: msg.CardRouted, createdAt: cmp.Or(msg.CardCreatedAt, p.ix.CreatedAt)}
-	if !o.matches(p) {
-		return false
-	}
-	cur := p.route.at()
-	if cur != old && cur != interim {
-		return false // a concurrent tick/owner advanced the rung elsewhere; retry against current ownership
-	}
-	// The generation guard above proves no ownership change raced this resolution. When cur==interim the route is on
-	// the early-sync fallback rung after a gen-retry re-resolved a different owner; move it to the SAME dst as the queue
-	// copy so route and queue converge.
-	moveRouteRung(p.route, dst, machine)
-	if todoID != "" {
-		p.route.todo = todoID
-	}
-	return true
-}
 
 // goneDestEffective normalizes a resolved destination: an empty or retired-old result falls back to Main so a migration
 // never leaves a relay without a rung. blocked marks a card whose only resolved reviewer is its own session; it must
@@ -650,7 +316,7 @@ func (s *Service) goneCardDestinations(ctx context.Context, fallback, exclude st
 }
 
 // syncGoneBackgroundCardRoutes repoints routes naming gone old to to (usually Main) with migration; only standalone Inbox cards move; except is the exact deferred occurrence.
-func (s *Service) syncGoneBackgroundCardRoutes(old, to string, except ...goneCardOccurrence) int {
+func (s *Service) syncGoneBackgroundCardRoutes(old, to string, except cardbook.Stay) int {
 	if old == "" || to == "" || old == to {
 		return 0
 	}
@@ -659,45 +325,18 @@ func (s *Service) syncGoneBackgroundCardRoutes(old, to string, except ...goneCar
 	}
 	ctx := context.Background()
 	cfg := s.settings(ctx)
-	mainMachine := s.canonical(cfg.mainRouteMachine())
-	type candidate struct {
-		id        string
-		createdAt time.Time
-	}
-	var candidates []candidate
-	s.fleet.mu.Lock()
-	for id, p := range s.fleet.interactions {
-		if len(except) == 1 && except[0].card == id && except[0].matches(p) {
-			continue // the exact deferred instance is owned by its drain / the migration step
-		}
-		if p == nil || p.claimed || p.route == nil || p.route.at() != old || p.ix.SessionID == cfg.Main {
-			continue
-		}
-		candidates = append(candidates, candidate{id: id, createdAt: p.ix.CreatedAt})
-	}
-	s.fleet.mu.Unlock()
+	main := cardbook.NewReviewer(to, s.canonical(cfg.mainRouteMachine()), "")
 	moved := 0
-	for _, c := range candidates {
-		ix, ok := s.pendingIx(c.id)
-		if !ok || ix.SessionID == cfg.Main {
-			continue
-		}
+	for _, ix := range s.fleet.cards.WaitingAt(old, cfg.Main, except) { // except is its drain's, or the migration's
 		if s.cardOwnershipForCard(ctx, ix) != cardpolicy.OwnershipStandalone {
 			continue
 		}
-		inbox, known := s.inboxOrigin(ctx, ix.MachineID, ix.SessionID)
-		if !known || !inbox {
+		if inbox, known := s.origins().Inbox(ctx, ix.MachineID, ix.SessionID); !known || !inbox {
 			continue
 		}
-		s.fleet.mu.Lock()
-		p := s.fleet.interactions[c.id]
-		if p == nil || p.claimed || p.route == nil || p.route.at() != old || !p.ix.CreatedAt.Equal(c.createdAt) {
-			s.fleet.mu.Unlock()
-			continue
+		if s.fleet.cards.MoveWaiting(ix, old, main) {
+			moved++
 		}
-		moveRouteRung(p.route, to, mainMachine)
-		s.fleet.mu.Unlock()
-		moved++
 	}
 	if moved > 0 {
 		s.logf("supervise: repointed %d pending card route(s) from gone background %s to %s", moved, short(old), short(to))
@@ -707,7 +346,7 @@ func (s *Service) syncGoneBackgroundCardRoutes(old, to string, except ...goneCar
 
 func scheduleTodoOpen(t Todo) bool {
 	v := t.Supervision
-	return taskOpen(t) && (v == nil || v.State != reviewAccepted && v.State != reviewCancelled)
+	return taskOpen(t) && (v == nil || v.State != todobook.ReviewAccepted && v.State != todobook.ReviewCancelled)
 }
 
 // scheduleFailureTarget resolves who handles a failed scheduled run instead of pushing it to the owner.
@@ -765,7 +404,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		return true
 	}
 	// Keep the explicit bot write-approval route; supervising read-only approvals use the same accountable internal route.
-	if src == cardAgentPermission && !s.supervisorConversation(ctx, ix.SessionID) && !unattended && ix.Kind == proto.IxPermission && s.nonMainAssistantPermission(ctx, ix) && s.larkModule().AskWanted(ctx, ix) {
+	if src == cardAgentPermission && !s.supervisorConversation(ctx, ix.SessionID) && !unattended && ix.Kind == proto.IxPermission && mirrorsFor(s).NonMain(ctx, ix) && s.larkModule().AskWanted(ctx, ix) {
 		s.showInteractiveOwnerPermission(ix)
 		return true
 	}
@@ -788,8 +427,9 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	var to, home string
 	var now time.Time
 	var shown proto.Interaction
+	var bounded bool
 	for attempt := 0; attempt < handDispatchGenAttempts; attempt++ {
-		gen := s.cardOwnershipGenNow()
+		gen := s.fleet.cards.Ownership()
 		route := s.cardRouteDecisionFor(ctx, ix)
 		resolvedTo, resolvedHome := s.internalReviewerFor(ctx, ix, route)
 		if resolvedTo == "" || resolvedHome == "" || resolvedTo == ix.SessionID {
@@ -798,51 +438,39 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 			}
 			return s.closeUnavailableInternalReviewer(ix, src, resolvedTo, resolvedHome)
 		}
-		standalone := route.standalone
 		todo := ""
 		if !s.supervisorConversation(ctx, ix.SessionID) {
 			todo = openReviewID(route.todo, route.found)
 		}
-		s.fleet.mu.Lock()
-		p := s.fleet.interactions[ix.ID]
-		if p == nil || p.claimed || p.told || !p.ix.CreatedAt.Equal(ix.CreatedAt) {
-			s.fleet.mu.Unlock()
+		now = time.Now()
+		review := cardbook.NewReview(todo, resolvedHome, resolvedTo).ResolvedAt(gen)
+		// A question takes the hold too: a review that ends with the card is never let go before it.
+		ownPermission := s.supervisorConversation(ctx, ix.SessionID) && src == cardAgentPermission && ix.Kind == proto.IxPermission
+		if bounded = ownPermission || ix.Kind == proto.IxQuestion || src == cardConfirmOutbound || route.standalone && src == cardAgentPermission && !s.supervisorConversation(ctx, ix.SessionID) && !unattended; bounded {
+			review = review.For(askHoldFor, 2*superviseTick)
+		}
+		if unattended {
+			review = review.Unattended()
+		}
+		card, routed := s.fleet.cards.RouteReview(ix, review, now)
+		switch routed {
+		case cardbook.RouteMoved:
+			continue // ownership moved during resolution: recompute the reviewer and task binding
+		case cardbook.RouteNoTime:
+			s.ShowCard(card)
+			return true
+		case cardbook.RouteAttached:
+			shown, to, home = card, resolvedTo, resolvedHome
+		default:
 			return true // a stale internal announcement must never fall through to an owner push
 		}
-		if p.route != nil {
-			s.fleet.mu.Unlock()
-			return true
-		}
-		if s.fleet.cardOwnershipGen.Load() != gen {
-			s.fleet.mu.Unlock()
-			continue // ownership moved during resolution: recompute the reviewer and task binding
-		}
-		now = time.Now()
-		until := ix.ExpiresAt // a question takes the hold below too: askTick never releases a hold ending with the card
-		ownPermission := s.supervisorConversation(ctx, ix.SessionID) && src == cardAgentPermission && ix.Kind == proto.IxPermission
-		if ownPermission || ix.Kind == proto.IxQuestion || src == cardConfirmOutbound || standalone && src == cardAgentPermission && !s.supervisorConversation(ctx, ix.SessionID) && !unattended {
-			remaining := ix.ExpiresAt.Sub(now)
-			if remaining <= 2*superviseTick {
-				p.ix.Delegating = false
-				shown = p.ix
-				s.fleet.mu.Unlock()
-				s.show(shown)
-				return true
-			}
-			until = now.Add(min(askHoldFor, remaining/2))
-		}
-		p.route = &askRoute{todo: todo, machine: resolvedHome, ladder: []string{resolvedTo}, routedAt: now, since: now, held: now, standaloneUntil: until}
-		p.ix.Delegating = true
-		shown = p.ix
-		to, home = resolvedTo, resolvedHome
-		s.fleet.mu.Unlock()
 		break
 	}
 	if to == "" { // every attempt raced an ownership move; reconcile later
 		return true
 	}
-	s.show(shown)
-	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed {
+	s.ShowCard(shown)
+	if v, suppressed := s.cardBurstTracker().ShouldSuppressNonOwnerRelay(ix.ID, unattended || (!bounded && !ix.ExpiresAt.IsZero())); suppressed {
 		s.noteCardBurstCoalesced(ix, v, "nonowner_route")
 		return true
 	}
@@ -856,7 +484,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	}
 	// One r.mu acquisition checks the live rung, appends to it and persists once: no enqueue->relocate gap for the sweep.
 	if cur, curMachine, ok := s.enqueueCardRelayLive(to, home, msg); ok {
-		s.drainAfter(curMachine, cur, 0)
+		s.relays.ArmDrain(curMachine, cur, 0)
 		s.publish(ctx)
 	} else {
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_delivery_failed", map[string]any{"id": ix.ID, "to": to, "reason": "queue_not_durable"})
@@ -917,15 +545,10 @@ func (s *Service) unroutedInternalAgentCard(ix proto.Interaction) bool {
 
 // showInteractiveOwnerPermission shows an owner-present interactive Assistant permission with Allow/Deny immediately
 func (s *Service) showInteractiveOwnerPermission(ix proto.Interaction) {
-	s.fleet.mu.Lock()
-	p := s.fleet.interactions[ix.ID]
-	if p == nil || p.claimed || p.told || !p.ix.CreatedAt.Equal(ix.CreatedAt) {
-		s.fleet.mu.Unlock()
+	shown, ok := s.fleet.cards.Unroute(ix)
+	if !ok {
 		return
 	}
-	p.route, p.ix.Delegating = nil, false
-	shown := p.ix
-	s.fleet.mu.Unlock()
 	shown = s.tellApps(shown)
 	if s.directoryHiddenSession(shown.MachineID, shown.SessionID) {
 		return
@@ -947,7 +570,7 @@ func (s *Service) outboundCardTarget(ctx context.Context, ix proto.Interaction, 
 		return prompts.OutboundCardTarget{}
 	}
 	target := prompts.OutboundCardTarget{Machine: address.Machine, SessionID: address.SessionID}
-	todo, open := s.openTodoOfAgent(s.canonical(address.Machine), address.SessionID)
+	todo, open := s.todos.activeTodo([2]string{s.canonical(address.Machine), address.SessionID})
 	if !open {
 		return target
 	}
@@ -960,15 +583,15 @@ func (s *Service) outboundCardTarget(ctx context.Context, ix proto.Interaction, 
 	target.MainOwnsOrSupervises = main != "" && (todo.Origin == main || supervisor == main)
 	return target
 }
-func routedCardRelay(ix proto.Interaction, src string, now time.Time, data prompts.RoutedCard) relayMsg {
-	msg := relayMsg{From: src, FromTitle: cmp.Or(ix.SessionTitle, ix.ToolName, src), Tool: src, At: now.UTC(), Internal: true, Card: ix.ID, CardCreatedAt: ix.CreatedAt.UTC(), CardRouted: data.Supervisory}
+func routedCardRelay(ix proto.Interaction, src string, now time.Time, data prompts.RoutedCard) relay.Message {
+	msg := relay.Message{From: src, FromTitle: cmp.Or(ix.SessionTitle, ix.ToolName, src), Tool: src, At: now.UTC(), Internal: true, Card: ix.ID, CardCreatedAt: ix.CreatedAt.UTC(), CardRouted: data.Supervisory}
 	data.Source, data.Kind, data.Tool = src, ix.Kind, ix.ToolName
 	data.InteractionID, data.Machine, data.SessionID = ix.ID, ix.MachineID, ix.SessionID
 	data.ConfirmOutbound = src == cardConfirmOutbound
 	if !data.ConfirmOutbound {
 		data.Ask = clip(oneLine(noticeAsk(ix)), 300)
 	}
-	data.Answer = !data.Supervisory && msg.standalonePermission()
+	data.Answer = !data.Supervisory && msg.StandalonePermission()
 	data.Approval = ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan
 	msg.Text = prompts.RenderRoutedCard(data)
 	return msg
@@ -976,76 +599,21 @@ func routedCardRelay(ix proto.Interaction, src string, now time.Time, data promp
 
 var errStandalonePermissionStale = errors.New("the main conversation no longer holds this permission")
 
-func (msg relayMsg) standalonePermission() bool {
-	return msg.Card != "" && cardpolicy.StandalonePermissionTool(msg.Tool)
+// enqueueCardRelayLive queues a freshly routed card relay for the rung its card is at by then.
+func (s *Service) enqueueCardRelayLive(to, homeMachine string, msg relay.Message) (rung, machine string, ok bool) {
+	rung, machine, ok = s.relays.EnqueueRoutedCard(to, s.canonical(homeMachine), msg, relayCards{s})
+	if ok {
+		go s.ReleaseHeldAsks(rung)
+	}
+	return rung, machine, ok
 }
 
-// enqueueCardRelayLive enqueues a freshly routed card relay and reconciles it to the route's CURRENT rung in one r.mu
-func (s *Service) enqueueCardRelayLive(to, homeMachine string, msg relayMsg) (rung, machine string, ok bool) {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return "", "", false
-	}
-	s.fleet.mu.Lock()
-	p := s.fleet.interactions[msg.Card]
-	liveRung, liveMachine := "", ""
-	if p != nil && p.route != nil {
-		liveRung, liveMachine = p.route.at(), p.route.machineAt()
-	}
-	s.fleet.mu.Unlock()
-	target := cmp.Or(liveRung, to)
-	machine = cmp.Or(liveMachine, s.canonical(homeMachine))
-	msg.QueuedAt, msg.Depth = time.Now().UTC(), len(b.st.Queue[target])+1
-	prev, had := b.st.Queue[target], len(b.st.Queue[target]) > 0
-	b.st.Queue[target] = append(prev, msg)
-	if err := s.saveRelayLocked(); err != nil {
-		if had {
-			b.st.Queue[target] = prev
-		} else {
-			delete(b.st.Queue, target)
-		}
-		return target, machine, false
-	}
-	go s.releaseHeldAsks(target)
-	return target, machine, true
+// wake is msg as what carries its card to conversation to.
+func cardWakeOf(msg relay.Message, to string) cardbook.Wake {
+	return cardbook.NewWake(msg.Card, to, msg.CardCreatedAt, msg.At, msg.CardRouted)
 }
 
-// pendingStandalonePermission binds a relay to the same card and route that queued it.
-func (s *Service) pendingStandalonePermission(to string, msg relayMsg, now time.Time) (proto.Interaction, bool) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[msg.Card]
-	if !msg.pendingCardWakeAt(p, to, now) {
-		return proto.Interaction{}, false
-	}
-	return p.ix, true
-}
-
-// standaloneWakeLiveRung reports the card's current route rung when this exact relay occurrence is still bound to it.
-func (s *Service) standaloneWakeLiveRung(msg relayMsg, now time.Time) (string, string, bool) {
-	if msg.Card == "" {
-		return "", "", false
-	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[msg.Card]
-	if p == nil || p.route == nil {
-		return "", "", false
-	}
-	cur, machine := p.route.at(), p.route.machineAt()
-	return cur, machine, msg.pendingCardWakeAt(p, cur, now)
-}
-
-// pendingCardWakeAt checks the original occurrence and the current reviewer
-func (msg relayMsg) pendingCardWakeAt(p *pending, to string, now time.Time) bool {
-	if p == nil || p.claimed || p.told || p.route == nil || p.route.at() != to || !now.Before(p.ix.ExpiresAt) ||
-		(!msg.CardCreatedAt.IsZero() && !p.ix.CreatedAt.Equal(msg.CardCreatedAt)) {
-		return false
-	}
-	if msg.CardRouted {
-		return p.route.held.Equal(msg.At)
-	}
-	return p.route.routedAt.Equal(msg.At) && now.Before(p.route.standaloneUntil)
+// stay is the card's stay at the conversation msg was queued for.
+func cardStayOf(msg relay.Message) cardbook.Stay {
+	return cardbook.NewStay(msg.Card, msg.CardCreatedAt, msg.At, msg.CardRouted)
 }

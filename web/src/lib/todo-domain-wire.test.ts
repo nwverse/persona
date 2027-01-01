@@ -8,13 +8,14 @@ import {
   moduleFeatureEnabled,
   narrowWaitingFallback,
   personalItemToTodo,
-  splitTodoPatchByDomain,
   strictClosedManagerIds,
   taskDetailEnrichmentNeeded,
   taskDetailToTodoRow,
   taskDomainBackboneEnabled,
   taskSummaryToTodo,
+  waitingCardRows,
 } from "./todo-domain-wire";
+import { splitTodoPatchByDomain } from "./todo-patch-split";
 import { failedToStart, todoStatus } from "./todos";
 
 const summary = (over: Partial<TaskSummary> = {}): TaskSummary =>
@@ -28,12 +29,11 @@ const summary = (over: Partial<TaskSummary> = {}): TaskSummary =>
   }) as TaskSummary;
 
 describe("taskDomainBackboneEnabled", () => {
-  it("is on only with the contract feature or kernel flag", () => {
-    expect(taskDomainBackboneEnabled([], false)).toBe(false);
-    expect(taskDomainBackboneEnabled(undefined, undefined)).toBe(false);
-    expect(taskDomainBackboneEnabled(["other"], false)).toBe(false);
-    expect(taskDomainBackboneEnabled(["tasks_contracts_v1"], false)).toBe(true);
-    expect(taskDomainBackboneEnabled([], true)).toBe(true);
+  it("is on only with the contract feature", () => {
+    expect(taskDomainBackboneEnabled([])).toBe(false);
+    expect(taskDomainBackboneEnabled(undefined)).toBe(false);
+    expect(taskDomainBackboneEnabled(["other"])).toBe(false);
+    expect(taskDomainBackboneEnabled(["tasks_contracts_v1"])).toBe(true);
   });
 });
 
@@ -400,5 +400,51 @@ describe("task freshness wire", () => {
     } as unknown as TaskDetailRow);
     expect(detail?.freshness).toBe("recheck");
     expect(detail?.freshness_reason).toBe("needs_recheck_age");
+  });
+});
+
+describe("multi-manager same-ID isolation", () => {
+  it("keeps same-ID Core tasks distinct across managers through waitingCardRows, enrichDomainTaskRows, and mergeDomainTodoRows", () => {
+    const sA = summary({
+      id: "dup" as TaskSummary["id"],
+      manager: "mgr-a" as TaskSummary["manager"],
+      phase: "needs_you",
+      ask_pending: true,
+      updated_at: "2026-12-30T10:00:00Z",
+    });
+    const sB = summary({
+      id: "dup" as TaskSummary["id"],
+      manager: "mgr-b" as TaskSummary["manager"],
+      phase: "needs_you",
+      ask_pending: true,
+      updated_at: "2026-12-30T11:00:00Z",
+    });
+    const cards = [
+      {
+        id: "dup",
+        manager: "mgr-a",
+        version: "va",
+        task: { ...sA, notes: "A notes", ask: { asked_at: "2026-12-30T10:00:00Z", question: "From A" } } as unknown as TaskDetailRow,
+      },
+      {
+        id: "dup",
+        manager: "mgr-b",
+        version: "vb",
+        task: { ...sB, notes: "B notes", ask: { asked_at: "2026-12-30T11:00:00Z", question: "From B" } } as unknown as TaskDetailRow,
+      },
+    ];
+    const details = waitingCardRows([sA, sB], cards);
+    const enriched = enrichDomainTaskRows([sA, sB], details);
+    expect(enriched).toHaveLength(2);
+    expect(enriched[0].manager).toBe("mgr-a");
+    expect(enriched[0].ask?.question).toBe("From A");
+    expect(enriched[1].manager).toBe("mgr-b");
+    expect(enriched[1].ask?.question).toBe("From B");
+
+    const merged = mergeDomainTodoRows(enriched, [
+      personalItemToTodo({ id: "dup", title: "Personal dup", created_at: "2026-12-30T09:00:00Z", updated_at: "2026-12-30T09:00:00Z" }),
+      personalItemToTodo({ id: "p-only", title: "Personal only", created_at: "2026-12-30T09:00:00Z", updated_at: "2026-12-30T09:00:00Z" }),
+    ]);
+    expect(merged.map((r) => `${r.manager ?? ""}:${r.id}`)).toEqual(["mgr-a:dup", "mgr-b:dup", ":p-only"]);
   });
 });

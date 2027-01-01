@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settingcard"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -756,8 +757,8 @@ func BatchConflictGroup(key string) string {
 		return "assistant.agent_card_supervision"
 	case DeliveryGateKey, DoneNeedsDeliveryKey:
 		return DeliveryGateKey
-	case PermissionTierKey, OrchestrationPolicyKey:
-		return PermissionTierKey
+	case permissions.PermissionTierKey, permissions.OrchestrationPolicyKey, permissions.PermissionPolicyKey:
+		return permissions.PermissionTierKey
 	default:
 		return key
 	}
@@ -903,4 +904,25 @@ func FormatBatchNoopResult(skipped []string) string {
 		fmt.Fprintf(&b, "\n- %s", strings.TrimSpace(s))
 	}
 	return b.String()
+}
+
+// ParseRetentionDays reads a retention value of persona_settings: 0 or "forever", or 1-3650 days.
+func ParseRetentionDays(v json.RawMessage) (int, bool) {
+	var word string
+	if json.Unmarshal(v, &word) == nil && strings.EqualFold(strings.TrimSpace(word), "forever") {
+		return 0, true
+	}
+	var days int
+	if strings.TrimSpace(string(v)) == "null" || json.Unmarshal(v, &days) != nil || days < 0 || days > 3650 {
+		return 0, false
+	}
+	return days, true
+}
+
+// MinutesDaysLabel spells out the forever sentinel instead of showing a misleading zero-day retention.
+func MinutesDaysLabel(l i18n.Lang, days int) string {
+	if days == 0 {
+		return i18n.T(l, "assistant-settings_tool.minutes_forever")
+	}
+	return i18n.T(l, "assistant-settings_tool.minutes_days_value", i18n.Args{"days": days})
 }

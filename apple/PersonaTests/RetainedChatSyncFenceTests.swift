@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 private actor DeferredItemPages {
     enum Failure: Error { case requestDidNotStart, noPendingResponse }

@@ -1,241 +1,71 @@
 package node
 
 import (
-	"cmp"
 	"context"
-	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexresume"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Headless Codex Assistant conversation rewind (#18238).
-//
-// Codex Assistant sessions run `codex app-server` (one thread per conversation). Rewinding calls
-// `thread/revert` (falling back to `thread/rollback` on -32601) with conversation-only semantics, verifies
-// the remaining turn list via readback, and refreshes the rollout transcript so truncated turns disappear.
-// TRAE CLI (`traex`) and other unsupported launchers stay refused (`capabilities.rewind = false`).
-
-// codexAssistantRewindSupported reports whether a Codex assistant session row can advertise capabilities.rewind=true.
-func (n *Node) codexAssistantRewindSupported(id, cwd string, st sessionState, pass *codexListPass) bool {
-	return !n.assistantRewindForbidden(id, cwd, st, pass)
+func (c codexCLI) rewindsRow(s *proto.Session, st record.View, pass *listRound) (supported, anyPoint bool) {
+	return !c.n.assistantRewindForbidden(s.SessionID, s.Cwd, st, pass), false
 }
 
-func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
+func (c codexCLI) rewindAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
+	n := c.n
 	defer n.assistantExec().Life().Take(id)()
-
-	n.mu.Lock()
-	p := n.processes.Session(id)
-	_, recovering := n.recoveryReg().Get(id)
-	n.mu.Unlock()
-	if recovering {
-		return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
-	}
-	if p != nil && p.alive() {
-		if err := n.checkLiveAssistantDir(p); err != nil {
-			return nil, rewindError(rewindFailed, "%v", err)
-		}
-		p.refreshIdleCodexTasks(ctx, false)
-		p.mu.Lock()
-		other := p.agent != "codex"
-		busy := p.workingLocked() || len(p.queuedLocked()) > 0
-		cx := p.cx
-		p.mu.Unlock()
-		if other {
-			return nil, rewindError(rewindUnsupported, "This assistant launcher does not support rewinding yet.")
-		}
-		if busy || cx == nil || cx.turn() != "" {
-			return nil, rewindError(rewindBusy, "Wait for Codex to become idle before rewinding.")
-		}
-	}
-
-	resolved := o
-	targetItemID := strings.TrimSpace(o.TargetItemID)
-	if f, err := n.file(id); err == nil {
-		if _, _, rerr := f.RefreshSpan(); rerr == nil {
-			if o.ExpectedHistory != "" {
-				if cur := f.End().History; cur != "" && cur != o.ExpectedHistory {
-					return nil, rewindError(rewindMismatch, "The conversation changed before rewinding. Reload and try again.")
-				}
-			}
-			if targetItemID != "" {
-				prompt, occ, after, itemID, rerr := codexresume.ResolveItem(f, targetItemID)
-				if rerr != nil {
-					return nil, rerr
-				}
-				resolved.Prompt = prompt
-				resolved.Occurrence = occ
-				resolved.PromptsAfter = &after
-				targetItemID = itemID
-			}
-		} else if targetItemID != "" && strings.TrimSpace(o.Prompt) == "" {
-			return nil, rewindError(rewindFailed, "Could not read the Codex conversation history: %v", rerr)
-		}
-	} else if targetItemID != "" && strings.TrimSpace(o.Prompt) == "" {
-		return nil, rewindError(rewindNothing, "There is no message to rewind to.")
-	}
-
-	rctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
-	defer cancel()
-
-	// Resume an idle-reaped Codex assistant process on demand so offline/at-rest threads can still be rewound.
-	if p == nil || !p.alive() {
-		var st sessionState
-		if n.state != nil {
-			st, _ = n.state.get(id)
-		}
-		launcher := cmp.Or(st.Launcher, "codex")
-		if err := n.ensureManaged(rctx, launcher); err != nil {
-			return nil, rewindError(rewindFailed, "Could not resume the Codex assistant to rewind: %v", err)
-		}
-		execution := modelExecution{
-			Source:                  st.ModelSource,
-			Model:                   st.Model,
-			Effort:                  st.ModelEffort,
-			UseEffort:               st.ModelFingerprint != "",
-			Fingerprint:             st.ModelFingerprint,
-			IsMain:                  st.IsMain || n.hasWriteLaunchKept(id), // a kept boundary: its main process left it
-			MainCompactWindow:       st.MainCompactWindow,
-			ConfigDir:               st.ConfigDir,
-			SupervisionInstructions: st.SupervisionInstructions,
-			SupervisionRole:         st.SupervisionRole,
-			StyleInstructions:       st.StyleInstructions,
-			SystemPrompt:            st.SystemPrompt,
-			Origin:                  st.Origin,
-			OriginKnown:             st.OriginKnown,
-			FollowsSetting:          st.FollowsSetting,
-			PersistedModel:          st.Model != "",
-		}
-		if st.Opening.Frozen() {
-			execution.FixedInstructions, execution.SupervisionInstructions, execution.SupervisionRole, execution.StyleInstructions, execution.SystemPrompt = st.Opening.Inputs().Parts()
-			execution.OpeningFrozen = true
-		} else if fixed, ok := nodeassistant.ReadPreparedInstructions(st.Cwd, true); ok {
-			execution.FixedInstructions = fixed
-		}
-		if execution.PersistedModel && execution.Model != "" {
-			n.sanitizePersistedModel(rctx, id, launcher, st, &execution, false, st.IsMain || st.FollowsSetting, "")
-		}
-		if execution.Effort != "" && validModesFor("codex", "", execution.Effort) != nil {
-			execution.Effort = ""
-		}
-		spawned, err := n.spawnCodexWithMode(id, st.Cwd, launcher, true, false, n.codexPermissionMode(id), execution)
-		if err != nil {
-			return nil, rewindError(rewindFailed, "Could not resume the Codex assistant to rewind: %v", err)
-		}
-		p = spawned
-	}
-
-	p.mu.Lock()
-	cx := p.cx
-	busy := p.workingLocked() || len(p.queuedLocked()) > 0
-	p.mu.Unlock()
-	if cx == nil || busy || cx.turn() != "" {
-		return nil, rewindError(rewindBusy, "Wait for Codex to become idle before rewinding.")
-	}
-	cx.mu.Lock()
-	rawID := cx.threadID
-	cx.mu.Unlock()
-	if rawID == "" {
-		return nil, rewindError(rewindFailed, "%v", errCodexAssistantThreadUnresolved)
-	}
-
-	var state struct {
-		Thread remoteThreadData `json:"thread"`
-	}
-	if err := cx.call(rctx, "thread/read", map[string]any{"threadId": rawID, "includeTurns": false}, &state); err != nil {
-		return nil, rewindError(rewindFailed, "Could not read Codex thread status: %v", err)
-	}
-	if state.Thread.ID != "" && state.Thread.ID != rawID {
-		return nil, rewindError(rewindMismatch, "The Codex conversation changed.")
-	}
-	if state.Thread.Status.Type == "active" {
-		return nil, rewindError(rewindBusy, "Wait for Codex to become idle before rewinding.")
-	}
-
-	turns, err := readCodexRewindTurns(rctx, cx, rawID)
-	if err != nil {
-		return nil, rewindError(rewindFailed, "Could not read Codex turns: %v", err)
-	}
-	if len(turns) == 0 {
-		return nil, rewindError(rewindNothing, "There is no message to rewind to.")
-	}
-	target, prompt, err := codexresume.PlanAssistantTarget(codexTurns(turns), codexresume.NewOptions(resolved.Prompt, resolved.Occurrence, resolved.PromptsAfter))
+	p, err := n.recoveries().ForRewind(&n.processes, id)
 	if err != nil {
 		return nil, err
 	}
+	return o.request().Codex(ctx, id, p, n.state, n)
+}
 
-	var reverted struct {
-		Thread remoteThreadData `json:"thread"`
+func (n *Node) VerifyCodexProfile(ctx context.Context, p *nodeassistant.Process) error {
+	if err := n.checkLiveAssistantDir(nodeassistant.RefTo(p)); err != nil {
+		return err
 	}
-	err = cx.call(rctx, "thread/revert", map[string]any{"threadId": rawID, "beforeTurnId": turns[target].ID}, &reverted)
-	if codexMethodMissing(err) {
-		err = cx.call(rctx, "thread/rollback", map[string]any{"threadId": rawID, "numTurns": len(turns) - target}, &reverted)
-	}
-	if err != nil {
-		return nil, rewindError(rewindFailed, "Codex refused to rewind: %v", err)
-	}
+	refreshCodexTasks(ctx, p, false, false)
+	return nil
+}
 
-	if reverted.Thread.ID != "" && reverted.Thread.ID != rawID {
-		return nil, rewindError(rewindFailed, "Codex rewound the conversation and returned an unexpected history segment.")
+func (n *Node) ResumeCodexForRewind(ctx context.Context, id, launcher string, st record.View, requested modelswitch.Execution) (*nodeassistant.Process, error) {
+	if err := n.managed.Ensure(ctx, launcher, n); err != nil {
+		return nil, err
 	}
-	if newPath := reverted.Thread.Path; newPath != "" {
-		deadline := time.Now().Add(3 * time.Second)
-		for {
-			if _, whole := readRolloutMeta(newPath); whole {
-				break
-			}
-			if time.Now().After(deadline) {
-				return nil, rewindError(rewindFailed, "Codex rewound the conversation. Its new history segment is still synchronizing.")
-			}
-			select {
-			case <-rctx.Done():
-				return nil, rctx.Err()
-			case <-time.After(20 * time.Millisecond):
-			}
-		}
-		n.mu.Lock()
-		oldPath := n.paths[id]
-		n.paths[id] = newPath
-		if n.pathsAt == nil {
-			n.pathsAt = map[string]time.Time{}
-		}
-		n.pathsAt[id] = time.Now()
-		if oldPath != newPath {
-			delete(n.files, id)
-			delete(n.metas, oldPath)
-		}
-		n.mu.Unlock()
+	execution := modelExecution{Execution: requested}
+	execution.IsMain = execution.IsMain || n.policy.HasLaunch(id)
+	if execution.PersistedModel && execution.Model != "" {
+		n.sanitizePersistedModel(ctx, id, launcher, st, &execution, false, st.IsMain() || st.FollowsSetting(), "")
+	}
+	if execution.Effort != "" && validModesFor("codex", "", execution.Effort) != nil {
+		execution.Effort = ""
 	}
 
-	// Verify readback before publishing success.
-	remaining, err := readCodexRewindTurns(rctx, cx, rawID)
-	if err != nil {
-		return nil, rewindError(rewindFailed, "Codex rewound the conversation. Could not verify its current history: %v", err)
-	}
-	if len(remaining) != target {
-		return nil, rewindError(rewindFailed, "Codex history changed during rewind. Reload the conversation.")
-	}
-	for i := range remaining {
-		if remaining[i].ID != turns[i].ID {
-			return nil, rewindError(rewindFailed, "Codex history changed during rewind. Reload the conversation.")
-		}
-	}
+	return n.spawnAssistantAppServer("codex", id, st.Cwd(), launcher, true, false, n.codexPermissionMode(id), execution)
+}
 
+func (n *Node) TrackRevertedRollout(id, newPath string) {
+	n.mu.Lock()
+	oldPath := n.localTranscripts.Paths().Path(id)
+	n.localTranscripts.Paths().Set(id, newPath, time.Now())
+	if oldPath != newPath {
+		n.localTranscripts.Files().Delete(id)
+		n.transcriptMetaCache.Metas().Delete(oldPath)
+	}
+	n.mu.Unlock()
+}
+
+func (n *Node) RefreshRevertedThread(id string) string {
 	if n.codexAppHistoryDir() != "" {
-		if source, ok := n.codexSource(id); ok {
-			invalidateCodexPaginated(source.home)
+		if source, ok := n.codexPool.Source(id); ok {
+			invalidateCodexPaginated(source.Home())
 			_ = n.refreshCodexAppHistory(id)
 		}
 	}
-	n.mu.Lock()
-	delete(n.ctxSent, id)
-	n.mu.Unlock()
-	p.mu.Lock()
-	p.partial.Reset()
-	p.supervisionDecisions.Reset()
-	p.turnError, p.turnErrorKind, p.turnInterrupted = "", "", false
-	p.mu.Unlock()
 
 	history := ""
 	if f, ferr := n.file(id); ferr == nil {
@@ -245,18 +75,5 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 	n.emitDelta(id, "")
 	n.notifySessionsSoon()
 
-	res := map[string]any{
-		"prompt":        prompt,
-		"restore":       RestoreConversation,
-		"code_restored": false,
-		"input_cleared": true,
-		"first_message": target == 0,
-	}
-	if history != "" {
-		res["history"] = history
-	}
-	if targetItemID != "" {
-		res["target_item_id"] = targetItemID
-	}
-	return res, nil
+	return history
 }

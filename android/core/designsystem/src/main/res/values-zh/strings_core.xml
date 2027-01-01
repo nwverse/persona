@@ -136,7 +136,10 @@
     <string name="designsystem_core_direction_planned">未开始</string>
     <string name="designsystem_core_direction_secretary">书记官</string>
     <string name="designsystem_core_direction_untitled">对话</string>
+    <string name="designsystem_core_bot_chat_new">新聊天</string>
+    <string name="designsystem_core_bot_chat_earlier">较早的聊天</string>
     <string name="designsystem_core_direction_count_needs_you">待处理 %1$d</string>
+    <string name="designsystem_core_direction_count_deferred">已暂缓 %1$d</string>
     <string name="designsystem_core_inbox_action">需要你</string>
     <string name="designsystem_core_inbox_fyi">知悉即可</string>
     <string name="designsystem_core_inbox_noise">已折叠</string>
@@ -605,4 +608,11 @@
     <string name="designsystem_core_archived_badge">已归档</string>
     <string name="designsystem_core_archive_restore">恢复</string>
     <string name="designsystem_core_archive_restored">已恢复</string>
+    <string name="designsystem_core_outbound_preview_truncated">只显示这条消息的一部分（%1$s）。完整正文共 %2$d 个字符。</string>
+    <string name="designsystem_core_outbound_preview_truncated_count">只显示这条消息的一部分。完整正文共 %1$d 个字符。</string>
+    <string name="designsystem_core_outbound_preview_truncated_generic">消息正文不完整，无法批准。请重新准备完整内容。</string>
+    <string name="designsystem_core_outbound_preview_truncation_transport_cap">超出传输上限</string>
+    <string name="designsystem_core_outbound_preview_truncation_preview_cap">超出预览长度上限</string>
+    <string name="designsystem_core_outbound_preview_truncation_summary_cap">超出摘要长度上限</string>
+    <string name="designsystem_core_outbound_preview_truncation_card_cap">超出卡片长度上限</string>
 </resources>

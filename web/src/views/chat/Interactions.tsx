@@ -1,9 +1,11 @@
+import { lazyPart } from "../LazyPart";
 import { EvidenceLinks } from "../assistant/EvidenceLink";
 // What the agent is waiting on (questions, plans, permissions, terminal dialogs, MCP forms and links), as Beautiful UI's Approval Card.
 import { Component, createContext, Fragment, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ErrorInfo, type ReactNode, type RefObject } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import { cardOffer, offersHandBack } from "../../lib/card-actions";
 import { api, ApiError, enc } from "../../lib/api";
+import { canonicalAskRound } from "../../lib/ask-round";
 import { answerCard, interruptCardAnswer, usePendingLine, type AnswerFrom } from "../../lib/card-answer";
 import { isCommandPrompt } from "../../lib/command-prompt";
 import { cardKeyAction, focusComposer } from "../../lib/card-keys";
@@ -27,7 +29,7 @@ import type { Interaction, ScreenDialog } from "../../lib/types";
 import type { TurnAsk } from "../../lib/turn-asks";
 import { answerLines } from "../../lib/answered";
 import { answerBlock, cardToRead, handsBackOnly, isNativeAsyncQuestion } from "../../lib/answer-target";
-import { safeWebURL, sessionCan } from "../../lib/format";
+import { cardChatName, safeWebURL, sessionCan } from "../../lib/format";
 import { modeTitle, PERMISSION_MODE_IDS } from "../../lib/session-actions";
 import { interactionAskLine } from "../../lib/inbox";
 import { plainMarkdown } from "../../lib/plain-markdown";
@@ -39,6 +41,7 @@ import { useChildRow } from "../../lib/use-child-sessions";
 import { isSide } from "../../lib/side-fold";
 import { loadPreviousPlan, planFeedback, planLinesText, type PlanNote } from "../../lib/plan-review";
 import { Button, Collapse, cx, EASE, IconButton, Kbd, Loading, Menu, SECRET_INPUT, toast, useMenu } from "../../ui/atoms";
+import { AutoGrowingTextarea } from "../../ui/AutoGrowingTextarea";
 import { Icon, type IconName } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
 import { DisclosureButton } from "../../ui/Disclosure";
@@ -46,9 +49,9 @@ import remarkGfm from "../../ui/remark-gfm-parse";
 import type { MenuItem } from "../../ui/menu-model";
 import { cardLine } from "./dock";
 import { ANSWERED_LIST_MAX, cardFold, nextWaiting, showsAnswered } from "./dock-cards";
-import { useCardCut, useFitsAboveRow } from "./card-cut";
+import { scrollBox, useCardCut, useFitsAboveRow } from "./card-cut";
 import { FoldRow } from "./FoldRow";
-import { answeredShown, answeredTally, keptAnswers, latestAnswer, nextRun, runPosition, tallyDetail, answeredHideAt } from "./card-stack";
+import { answeredShown, answeredTally, keepPlaces, keptAnswers, latestAnswer, nextRun, runPosition, tallyDetail, answeredHideAt } from "./card-stack";
 import { CardDetails, CardText, WholeText } from "./CardDetails";
 import { agentName, sessionAgent } from "../../lib/agent-kind";
 import { conversationRoute } from "../../lib/conversation-page";
@@ -71,6 +74,7 @@ import { isChunkError } from "../PageBoundary";
 import { OverlayBoundary } from "../LazyOverlay";
 import { useChatCardTapGuard, useChatTapGuardView } from "./card-tap-guard";
 import { decisionKey } from "../../lib/decision-pager";
+import { readQuestionCardDraft, writeQuestionCardDraft, type TodoAskDraftBinding } from "../../lib/card-drafts";
 import { isConversationReplyCard } from "../../lib/conversation-reply-card";
 import { ApprovalHostChat } from "./chat-context";
 import { DecisionCardContext, editorVersion, useDecisionEditor } from "./decision-card";
@@ -503,7 +507,9 @@ function ToolLoopCard({ ix }: { ix: Interaction }) {
   );
 }
 
-const SessionReviewCard = lazyPage(() => import("./SessionReviewCard").then((m) => m.SessionReviewCard));
+const SessionReviewCard = lazyPart(() => import("./SessionReviewCard").then((m) => m.SessionReviewCard));
+/** Where the answer goes when the bot's chat that asked is closed (#50239): loads with such a card. */
+const BotAnswerPlace = lazyPart(() => import("./BotAnswerPlace").then((m) => m.BotAnswerPlace));
 
 /** Safely renders inline backtick code spans inside plain-text question titles without full markdown parsing; web
  *  addresses outside them are links (card-links.tsx), as the chat links none inside code. */
@@ -633,8 +639,8 @@ const questionBodyLinks: Components = {
 const foldedQuestionBodyLinks: Components = { a: ({ children }) => <>{children}</> };
 
 /** A question's body, or with `option` an option's preview (lib/option-preview.ts): a well folded past the body's limit,
- *  with Show full text. An option's preview is monospace plain text, its lines and indentation kept (a mockup's columns),
- *  under its option and lined up with the option's words. */
+ *  with Show full text right under the fading line, where the text stops. An option's preview is monospace plain text, its
+ *  lines and indentation kept (a mockup's columns), under its option and lined up with the option's words. */
 function QuestionBodyPreview({ text, markdown, option = false }: { text: string; markdown: boolean; option?: boolean }) {
   const id = useId();
   const [open, setOpen] = useState(false);
@@ -642,6 +648,23 @@ function QuestionBodyPreview({ text, markdown, option = false }: { text: string;
   const limit = useRef<HTMLSpanElement>(null);
   const [size, setSize] = useState({ height: 0, limit: 0 });
   const cut = size.height > size.limit;
+  // What stays where it is on screen while the fold moves: the text as it opens, the button as it closes. When the options
+  // under it are taller than the scroll box, the browser alone can open the text above the view or leave the button there.
+  const place = useRef<{ el: Element; top: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const held = place.current;
+    const box = limit.current?.parentElement;
+    const scroller = held && scrollBox(held.el);
+    if (!held || !box || !scroller) return;
+    let frame = 0;
+    const hold = () => {
+      scroller.scrollTop += held.el.getBoundingClientRect().top - held.top;
+      if (box.getAnimations?.().length) frame = requestAnimationFrame(hold);
+    };
+    hold();
+    return () => cancelAnimationFrame(frame);
+  }, [open]);
 
   useLayoutEffect(() => {
     const words = content.current;
@@ -663,10 +686,6 @@ function QuestionBodyPreview({ text, markdown, option = false }: { text: string;
   return (
     <div data-question-body data-option-preview={option || undefined} className={cx("min-w-0 rounded-control bg-inset px-3 py-2 font-normal",
       option ? "ml-3 font-mono text-label leading-snug text-ink-2" : "mb-2 text-meta leading-relaxed text-ink")}>
-      {cut && (
-        <DisclosureButton kind="full" open={open} onToggle={() => setOpen((value) => !value)} controls={id}
-          className="mb-1 -ml-2 motion-reduce:[&_*]:transition-none" />
-      )}
       <div id={id} className="question-body-preview relative overflow-clip" data-folded={cut && !open || undefined}
         style={open && cut ? { maxHeight: size.height } : undefined}>
         <span ref={limit} className="question-body-limit" aria-hidden="true" />
@@ -680,33 +699,71 @@ function QuestionBodyPreview({ text, markdown, option = false }: { text: string;
           ) : cut && !open ? text : cardLinkWords(text)}
         </div>
       </div>
+      {cut && (
+        <DisclosureButton kind="full" open={open} controls={id} className="mt-1 -ml-2 motion-reduce:[&_*]:transition-none"
+          onToggle={() => {
+            const box = limit.current?.parentElement;
+            const el = open ? box?.nextElementSibling : box;
+            place.current = el ? { el, top: el.getBoundingClientRect().top } : null;
+            setOpen((value) => !value);
+          }} />
+      )}
     </div>
   );
 }
 
-export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; canApprove: boolean; onAnswer?: (answers: Record<string, string>) => Promise<boolean> }) {
+export function QuestionCard({ ix, canApprove, onAnswer, todoAsk, persistDraft = true }: { ix: Interaction; canApprove: boolean; onAnswer?: (answers: Record<string, string>) => Promise<boolean>; todoAsk?: TodoAskDraftBinding; persistDraft?: boolean }) {
   const ime = useComposition();
   const qs = ix.questions ?? [];
   const localOnly = ix.tool_name === "persona_triage" && !canApprove;
   const decision = useContext(DecisionCardContext);
-  const draftKey = decision && decisionKey(ix);
-  const version = draftKey ? JSON.stringify(qs) : "";
-  const stored = draftKey ? decision?.drafts.get(draftKey) : undefined;
-  const draft = stored?.version === version ? stored : undefined;
-  const [qi, setQi] = useState(() => draft?.page ?? 0);
-  const [picked, setPicked] = useState<Record<number, string[]>>(() => draft?.picks ?? {});
-  const [custom, setCustom] = useState<Record<number, string>>(() => draft?.custom ?? {});
+  const cardKey = decisionKey(ix);
+  const draftKey = decision && cardKey;
+  const todoAskId = todoAsk?.todoId;
+  const todoAskRound = todoAsk?.round;
+  const canonicalRound = todoAskRound ? canonicalAskRound(todoAskRound) : undefined;
+  const version = `${canonicalRound ?? ix.created_at ?? ""}\0${JSON.stringify(qs)}`;
+  const scopeCardKey = todoAskId && canonicalRound ? `${ix.manager ?? ""}\0${todoAskId}:${canonicalRound}` : cardKey;
+  const readInitial = () => {
+    const pagerDraft = draftKey ? decision?.drafts.get(draftKey) : undefined;
+    if (pagerDraft?.version === version) return pagerDraft;
+    return readQuestionCardDraft(ix, version, todoAskId && todoAskRound ? { todoId: todoAskId, round: todoAskRound } : undefined);
+  };
+  const [scope, setScope] = useState(() => `${scopeCardKey}\0${version}`);
+  const initialDraft = readInitial();
+  const [qi, setQi] = useState(() => {
+    const page = initialDraft?.page ?? 0;
+    return page >= 0 && page < qs.length ? page : 0;
+  });
+  const [picked, setPicked] = useState<Record<number, string[]>>(() => initialDraft?.picks ?? {});
+  const [custom, setCustom] = useState<Record<number, string>>(() => initialDraft?.custom ?? {});
   const [busy, setBusy] = useState(false);
   const [skipError, setSkipError] = useState<string>();
   const submitting = useRef(false);
+  const nextScope = `${scopeCardKey}\0${version}`;
+  if (scope !== nextScope) {
+    const nextDraft = readInitial();
+    const nextPage = nextDraft?.page ?? 0;
+    setScope(nextScope);
+    setQi(nextPage >= 0 && nextPage < qs.length ? nextPage : 0);
+    setPicked(nextDraft?.picks ?? {});
+    setCustom(nextDraft?.custom ?? {});
+    setSkipError(undefined);
+  }
   const q = qs[qi];
   // picking on a single-select slides to the next question by itself, a beat later; going on before that (Enter, the
   // arrow) cancels the slide, or the two would advance a question each and skip one
   const slide = useRef<number | undefined>(undefined);
   const drafts = decision?.drafts;
   useLayoutEffect(() => {
-    if (draftKey) drafts?.set(draftKey, { version, page: qi, picks: picked, custom });
-  }, [drafts, draftKey, version, qi, picked, custom]);
+    if (!persistDraft) {
+      if (draftKey) drafts?.delete(draftKey);
+      return;
+    }
+    const snapshot = { version, page: qi, picks: picked, custom };
+    if (draftKey) drafts?.set(draftKey, snapshot);
+    writeQuestionCardDraft(ix, snapshot, todoAskId && todoAskRound ? { todoId: todoAskId, round: todoAskRound } : undefined);
+  }, [drafts, draftKey, ix, version, qi, picked, custom, todoAskId, todoAskRound, persistDraft]);
   const clearSlide = () => clearTimeout(slide.current);
   useEffect(() => () => clearTimeout(slide.current), [ix.id]);
   const goTo = (next: number | ((i: number) => number)) => {
@@ -803,8 +860,11 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
     }
     try {
       // The caller owns completion: false keeps the picks for retry, and finally only unlocks the form.
-      if (onAnswer) await onAnswer(answers);
-      else await resolve(ix, { answers });
+      const ok = onAnswer ? await onAnswer(answers) : await resolve(ix, { answers });
+      if (ok) {
+        if (draftKey) drafts?.delete(draftKey);
+        writeQuestionCardDraft(ix, undefined, todoAskId && todoAskRound ? { todoId: todoAskId, round: todoAskRound } : undefined);
+      }
     } finally {
       submitting.current = false;
       setBusy(false);
@@ -825,6 +885,10 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
     setBusy(true);
     try {
       const result = await answerCard(ix, { cancel: true });
+      if (result.ok) {
+        if (draftKey) drafts?.delete(draftKey);
+        writeQuestionCardDraft(ix, undefined);
+      }
       setSkipError(result.ok ? undefined : result.error);
     } finally {
       submitting.current = false;
@@ -862,7 +926,12 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
       headerHandBack
       onDismiss={onAnswer || !offersHandBack(ix) ? undefined : () => {
         clearSlide();
-        void resolve(ix, { dismiss: true });
+        void resolve(ix, { dismiss: true }).then((ok) => {
+          if (ok) {
+            if (draftKey) drafts?.delete(draftKey);
+            writeQuestionCardDraft(ix, undefined);
+          }
+        });
       }}
       footerError={skipError}
       scrollCue
@@ -891,6 +960,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
       <DelegateContext lines={context} />
       {q.body?.trim() && <QuestionBodyPreview key={`${ix.id}:${qi}`} text={q.body} markdown={q.body_format?.trim() === "markdown"} />}
       {ix.context_view != null && <ContextView key={ix.id} raw={ix.context_view} />}
+      {ix.bot && !ix.bot.home && <Suspense fallback={null}><BotAnswerPlace ix={ix} /></Suspense>}
       {/* with previews, more room between one option and the next than between an option and its own preview */}
       <div key={qi} className={cx("flex flex-col", q.options?.some((o) => optionPreviewText(o.preview)) ? "gap-3" : "gap-1.5")} style={{ animation: `fade-up 300ms ${EASE} both` }}>
         {(q.options ?? []).map((o, i) => {
@@ -908,23 +978,35 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
         })}
         {/* the answer that is none of the options, lined up with them: what is typed takes the place of a pick */}
         {writeOther && (
-          <label className="flex min-h-11 items-center gap-2.5 rounded-control px-3 py-1.5 transition-colors focus-within:bg-hover hover:bg-hover">
-            <Icon name="pencil" size={14} className="shrink-0 text-ink-3" />
-            <input
+          <label className="flex min-h-11 items-start gap-2.5 rounded-control px-3 py-2.5 transition-colors focus-within:bg-hover hover:bg-hover">
+            <Icon name="pencil" size={14} className="mt-0.5 shrink-0 text-ink-3" />
+            <AutoGrowingTextarea
               value={custom[qi] ?? ""}
+              composing={ime.composing}
+              resizeKey={`${ix.id}:${qi}`}
               onFocus={clearSlide}
+              onBlur={ime.onBlur}
               onChange={(e) => {
                 clearSlide();
                 setCustom((c) => ({ ...c, [qi]: e.target.value }));
                 if (e.target.value) setPicked((p) => ({ ...p, [qi]: [] }));
               }}
               {...ime.handlers}
-              onKeyDown={(e) => e.key === "Enter" && !ime.busy(e.nativeEvent) && (last ? all && void send() : answered(qi) && allowed(qi) && advance())}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter" || e.shiftKey || e.altKey || e.repeat || ime.busy(e.nativeEvent)) return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (last) {
+                  if (all) void send();
+                } else if (answered(qi) && allowed(qi)) {
+                  advance();
+                }
+              }}
               placeholder={t("chat-interactions.custom_placeholder")}
               aria-label={t("chat-interactions.custom_answer")}
               // focused in a box that scrolls, it lands clear of the card's sticky answer row below and of a sticky title
               // above (the assistant's Pending tray), rather than under either
-              className="min-w-0 flex-1 scroll-my-14 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink-3"
+              className="min-h-5 max-h-28 min-w-0 flex-1 scroll-my-14 bg-transparent text-meta leading-5 text-ink outline-none placeholder:text-ink-3"
             />
           </label>
         )}
@@ -964,12 +1046,16 @@ function PlanCard({ ix, canReview }: { ix: Interaction; canReview: boolean }) {
   const ime = useComposition();
   const text = ix.plan ?? "";
   const version = editorVersion(ix) ?? "";
-  const { value: draft, change } = useDecisionEditor(version);
+  const { value: draft, change } = useDecisionEditor(version, ix);
   const { text: feedback, open: rejecting } = draft;
   const notes = draft.planNotes ?? NO_PLAN_NOTES;
   const hasNotes = notes.length > 0;
   const setFeedback = (text: string) => change({ ...draft, text });
-  const setRejecting = (open: boolean) => change({ ...draft, open });
+  const setRejecting = (open: boolean) => {
+    if (open) change({ ...draft, open: true });
+    else if (hasNotes) change({ ...draft, open: false, text: "" });
+    else change(undefined, draft);
+  };
   const saveNote = (note: PlanNote) => {
     const next = notes.filter(({ partStart, section }) => partStart !== note.partStart || section !== note.section);
     if (note.text) next.push(note);
@@ -1041,25 +1127,35 @@ function PlanCard({ ix, canReview }: { ix: Interaction; canReview: boolean }) {
       busy={busy}
       footer={
         rejecting ? (
-          <>
-            <input
+          <div className="flex min-w-0 flex-1 flex-wrap items-end gap-2">
+            <AutoGrowingTextarea
               autoFocus
               value={feedback}
+              composing={ime.composing}
+              resizeKey={version}
+              onBlur={ime.onBlur}
               onChange={(e) => setFeedback(e.target.value)}
               disabled={busy}
               {...ime.handlers}
-              onKeyDown={(e) => e.key === "Enter" && !ime.busy(e.nativeEvent) && revise()}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter" || e.shiftKey || e.altKey || e.repeat || ime.busy(e.nativeEvent)) return;
+                e.preventDefault();
+                e.stopPropagation();
+                void revise();
+              }}
               aria-label={t(hasNotes ? "chat-interactions.plan_more_feedback" : "chat-interactions.feedback_placeholder")}
               placeholder={t(hasNotes ? "chat-interactions.plan_general_optional" : "chat-interactions.feedback_placeholder")}
-              className="h-8 min-w-0 flex-1 rounded-control bg-surface px-2.5 text-[13px] text-ink shadow-btn outline-none placeholder:text-ink-3"
+              className="min-h-8 max-h-28 min-w-0 flex-1 basis-40 scroll-my-14 rounded-control bg-surface px-2.5 py-1.5 text-meta leading-5 text-ink shadow-btn outline-none placeholder:text-ink-3"
             />
-            <Button tone="quiet" disabled={busy} onClick={() => setRejecting(false)}>
-              {t("common.cancel")}
-            </Button>
-            <Button tone="primary" busy={busy} disabled={!canSend} onClick={revise}>
-              {t("chat-interactions.reject")}
-            </Button>
-          </>
+            <span className="ml-auto flex shrink-0 items-center gap-2">
+              <Button tone="quiet" disabled={busy} onClick={() => setRejecting(false)}>
+                {t("common.cancel")}
+              </Button>
+              <Button tone="primary" busy={busy} disabled={!canSend} onClick={revise}>
+                {t("chat-interactions.reject")}
+              </Button>
+            </span>
+          </div>
         ) : (
           <>
             <Button tone={hasNotes ? "primary" : "quiet"} disabled={busy} onClick={() => setRejecting(true)}>
@@ -1152,8 +1248,8 @@ const SecretHandoffCard = lazyPage(() => import("./SecretCards").then((m) => m.S
 const ElicitationCard = lazyPage(() => import("./ElicitationCard").then((m) => m.ElicitationCard));
 const MultiScreenCard = lazyPage(() => import("./MultiScreenCard").then((m) => m.MultiScreenCard));
 // The generic card reuses the command card's warning and live countdown (#23311); its chunk stays lazy.
-const ScreenDeadlineNotice = lazyPage(() => import("./CommandScreenCard").then((m) => m.ScreenDeadlineNotice));
-const ArtifactDraftCard = lazyPage(() => import("../artifacts/ArtifactDraftCard").then((m) => m.ArtifactDraftCard));
+const ScreenDeadlineNotice = lazyPart(() => import("./CommandScreenCard").then((m) => m.ScreenDeadlineNotice));
+const ArtifactDraftCard = lazyPart(() => import("../artifacts/ArtifactDraftCard").then((m) => m.ArtifactDraftCard));
 /** Their chunks loaded, so a card draws at once (tests). */
 export const preloadInteractionCards = () => Promise.all([SecretRunCard.preload(), SecretHandoffCard.preload(), ElicitationCard.preload(), MultiScreenCard.preload(), ScreenDeadlineNotice.preload()]);
 
@@ -1242,8 +1338,9 @@ const FROM_MAX = 48;
 
 /** "From subagent · <type>" for a subagent's card, its type on one line and cut to FROM_MAX; for a child session's card
  *  on its parent's page (#5120, `folded_under`), the child's title the same way, "From worker · <title>" for a lead's
- *  worker's (#5180, `folded_as`) and "From side session · <title>" for a side session's (#7944); empty otherwise. */
-export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" | "folded_under" | "folded_as" | "session_title"> & Partial<Pick<Interaction, "kind" | "tool_name" | "tool_use_id" | "folded_side" | "questions">>): string {
+ *  worker's (#5180, `folded_as`), "From side session · <title>" for a side session's (#7944) and "From <title>" for
+ *  another Persona conversation's (`from_conversation`); empty otherwise. */
+export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" | "folded_under" | "folded_as" | "session_title"> & Partial<Pick<Interaction, "kind" | "tool_name" | "tool_use_id" | "folded_side" | "questions" | "from_conversation" | "bot">>): string {
   if (ix.kind && isConversationReplyCard({
     kind: ix.kind,
     tool_name: ix.tool_name,
@@ -1255,9 +1352,10 @@ export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" |
     return "";
   }
   const oneLine = (s: string | undefined) => (s ?? "").replace(/\s+/g, " ").trim();
-  const name = ix.folded_under ? oneLine(ix.session_title) || t("chat-subagentcard.untitled_task") : ix.agent_id?.trim() ? oneLine(ix.agent_type) : "";
+  const name = ix.folded_under ? oneLine(cardChatName(ix)) || t("chat-subagentcard.untitled_task") : ix.agent_id?.trim() ? oneLine(ix.agent_type) : "";
   if (!name || (!ix.folded_under && name.toLowerCase() === "main")) return "";
   const agent = name.length > FROM_MAX ? `${name.slice(0, FROM_MAX - 1)}…` : name;
+  if (ix.from_conversation) return t("lib-elicitation.from_conversation", { agent });
   if (ix.folded_under && isSide(ix)) return t("lib-elicitation.from_side", { agent });
   return ix.folded_under && ix.folded_as === "worker" ? t("lib-elicitation.from_worker", { agent }) : t("lib-elicitation.from_subagent", { agent });
 }
@@ -1365,7 +1463,7 @@ export function CloseBlockedAgent({ ix, disabled }: { ix: Interaction; disabled:
   };
   if (!confirming) return <Button className="min-h-11" disabled={disabled} onClick={() => setConfirming(true)}>{t("chat-interactions.close_agent")}</Button>;
   return <div className="flex min-w-0 flex-col gap-2">
-    <p className="text-ink-2">{t("chat-interactions.close_agent_hint")}</p>
+    <p className="text-meta text-ink-2">{t("chat-interactions.close_agent_hint")}</p>
     <div className="flex flex-wrap gap-2">
       <Button className="min-h-11" disabled={disabled || closing} onClick={() => setConfirming(false)}>{t("chat-interactions.close_agent_cancel")}</Button>
       <Button className="min-h-11" tone="danger" busy={closing} disabled={disabled || closing} onClick={() => void close()}>{t("chat-interactions.close_agent_confirm")}</Button>
@@ -1375,7 +1473,7 @@ export function CloseBlockedAgent({ ix, disabled }: { ix: Interaction; disabled:
 
 /** Claude Code asking to run a command (#5266), said in plain words: its own chunk, loaded only when a command card
  *  appears, since most chats never show one. Until it is in, the card is the terminal's question as before. */
-const CommandScreenCard = lazyPage(() => import("./CommandScreenCard").then((m) => m.CommandScreenCard));
+const CommandScreenCard = lazyPart(() => import("./CommandScreenCard").then((m) => m.CommandScreenCard));
 
 /** What the assistant filled in on a card it left to the user (`delegate`): what it is about, its recommendation, and why
  *  it is the user's to decide, as on a question; on an approval, plan or terminal dialog that came up from supervisors
@@ -1418,12 +1516,14 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
   const multi = toRead && ix.kind === "question" && isMultiReadQuestion(ix.questions);
   const singleQ = toRead && ix.kind === "question" && !multi ? ix.questions?.[0] : undefined;
   const kicker = toRead
-    ? (ix.kind === "plan" ? t("chat-interactions.plan_kicker")
+    ? (ix.bot?.blocked ? t("chat-interactions.question")
+      : ix.kind === "plan" ? t("chat-interactions.plan_kicker")
       : ix.kind === "permission" ? t("chat-interactions.permission_kicker")
       : (singleQ?.header || t("chat-interactions.question")))
     : t("chat-delegate.supervisor_held");
   const title = toRead
-    ? (ix.kind === "plan" ? t("chat-interactions.plan_title")
+    ? (ix.bot?.blocked ? t("chat-interactions.question")
+      : ix.kind === "plan" ? t("chat-interactions.plan_title")
       : ix.kind === "permission" ? t("chat-delegate.supervisor_held_permission", { tool: cardToolName(ix) || ix.tool_name || "" })
       : multi ? t("chat-interactions.question")
       : singleQ ? singleQ.question
@@ -1440,7 +1540,7 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
       looking={supHeld}
       kicker={kicker}
       title={title}
-      titleContent={multi ? <Suspense fallback={title}><CardToReadMultiTitle /></Suspense> : undefined}
+      titleContent={multi || ix.bot?.blocked ? <Suspense fallback={title}><CardToReadTitle ix={ix} /></Suspense> : undefined}
       footer={toRead ? (
         <Suspense fallback={null}><CardToReadFooter ix={ix} /></Suspense>
       ) : (
@@ -1450,7 +1550,7 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
         </p>
       )}
     >
-      {toRead ? (
+      {ix.bot?.blocked ? null : toRead || ix.kind === "permission" ? (
         <Suspense fallback={<Loading />}><CardToReadBody ix={ix} fallback={detail && detail !== title ? detail : undefined} /></Suspense>
       ) : (
         detail && detail !== title && <p className="text-meta leading-snug break-words whitespace-pre-wrap text-ink-2">{detail}</p>
@@ -1460,7 +1560,7 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
 }
 
 /** A message Claude Code held (#25941), as its own card: its own chunk, loaded only when such a card appears. */
-const HeldMessageCard = lazyPage(() => import("./HeldMessageCard").then((m) => m.HeldMessageCard));
+const HeldMessageCard = lazyPart(() => import("./HeldMessageCard").then((m) => m.HeldMessageCard));
 
 function ScreenCard({ ix, closeBelow, answersOff }: { ix: Interaction; closeBelow: boolean; answersOff: boolean }) {
   // The hub sets `command` only on a shell command's permission prompt (one choice, no free-text field).
@@ -1764,10 +1864,10 @@ export function AnsweredSummary({ answered }: { answered: Answered[] }) {
 
 /** Under a card this page can't answer (#7497): why, and Live link where there is one. Its own chunk, loaded with the
  *  first blocked card, since most cards are answerable; until it is in, the card stays as it is. */
-const CardBlockedLine = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardBlockedLine));
-const CardToReadBody = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardToReadBody));
-const CardToReadFooter = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardToReadFooter));
-const CardToReadMultiTitle = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardToReadMultiTitle));
+const CardBlockedLine = lazyPart(() => import("./CardBlockedLine").then((m) => m.CardBlockedLine));
+const CardToReadBody = lazyPart(() => import("./CardBlockedLine").then((m) => m.CardToReadBody));
+const CardToReadFooter = lazyPart(() => import("./CardBlockedLine").then((m) => m.CardToReadFooter));
+const CardToReadTitle = lazyPart(() => import("./CardBlockedLine").then((m) => m.CardToReadTitle));
 
 function QueuedAnswerAction({ ix }: { ix: Interaction }) {
   const [sending, setSending] = useState(false);
@@ -1833,10 +1933,14 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   const marks = <InteractionMarks interaction={ix} />;
   // a permission card says it in its body (PermissionBody); a secret run's, hand-off's or command input's card has none,
   // so it says it here
-  const from = ix.folded_under && (ix.kind !== "permission" || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix)) ? permissionFrom(ix) : "";
+  // A bot's closed chat is folded too, but on its own page the card is not from elsewhere (#50239).
+  const page = useContext(ApprovalHostChat);
+  const ownPage = Boolean(ix.bot) && page?.sid === ix.session_id && page.mid === ix.machine_id;
+  const from = ix.folded_under && !ownPage && (ix.kind !== "permission" || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix)) ? permissionFrom(ix) : "";
   // what it asks in one line, as the folded cards' line says it (the command of a tool approval, a question)
   const about = cardLine(ix);
-  const disabled = pending || (!canApprove && !managerWork && !toRead && !handBackOnly);
+  // a held or read-only card has no answers to lock, and its Expand and Details must work where the session cannot be answered
+  const disabled = pending || (!canApprove && !managerWork && !held && !handBackOnly);
   // drawn by a module (the last branch above): no Card, so no header or ⋯ to carry the pager's controls
   const moduleDrawn = Boolean(renderer) && !held && !isSessionReview(ix) && !["question", "plan", "permission", "elicitation"].includes(ix.kind) && !isSecretRun(ix) && !isSecretHandoff(ix);
   // To decide's controls go over the card when it has no header for them, or when it cannot be answered here (its
@@ -1866,7 +1970,7 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
               </div>
             )}
             <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined, viewSource: undefined, position: undefined, onCollapse: undefined } : decision}>
-              <fieldset disabled={disabled} className={canApprove || toRead ? "contents" : undefined}>{card}</fieldset>
+              <fieldset disabled={disabled} className={canApprove || held ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
             {!held && ix.kind !== "question" && <DelegateContext lines={delegateLines(ix.delegate)} className="mx-1" />}
             {!held && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}
@@ -1924,7 +2028,7 @@ export function revealPendingCard(bar: HTMLElement, id: string, keepBar: boolean
  * screen (#1996) they sit in a box that scrolls on its own; while the keyboard is up, one line for all of them (tapping
  * it puts the keyboard away), and on a phone on its side one line until tapped.
  */
-export function PendingCards({ interactions, answered, delegated = [], offerNext, narrow, short = false, keyboard, onDismissKeyboard, reveal, onOpenChange }: {
+export function PendingCards({ interactions: waiting, answered, delegated = [], offerNext, narrow, short = false, keyboard, onDismissKeyboard, reveal, onOpenChange }: {
   interactions: Interaction[];
   answered: Answered[];
   /** The questions the assistant answered for the user (#544): shown with the answered ones, until put away. */
@@ -1942,6 +2046,9 @@ export function PendingCards({ interactions, answered, delegated = [], offerNext
   onOpenChange?: (open: boolean) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [placed, setPlaced] = useState(waiting);
+  const interactions = keepPlaces(placed, waiting);
+  if (interactions !== placed) setPlaced(interactions); // as useRun: adjusted while rendering
   const count = interactions.length;
   // stamp the chat the dock belongs to before any card paints, so a card that arrives after opening is judged against
   // the open-grace rather than mistaken for the opening itself

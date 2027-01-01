@@ -1,5 +1,7 @@
 import {
   askHasExecutionOffer,
+  BlockedOfferGuidanceItem,
+  collectBlockedOfferGuidance,
   ExecutionPermissionChoice,
   parseExecutionPermission,
   permissionModeKey,
@@ -27,6 +29,7 @@ import {
   resolveBlockedDecisionRound,
   resolveDecisionCardActions
 } from '../core/CardActions';
+import { sharedMinuteTicker } from '../core/SharedMinuteTicker';
 import { assistantCardResource } from '../models/AssistantCardLinks';
 import { ComposeListItemV2, ContentItemV2, LengthMetrics } from '@kit.ArkUI';
 import {
@@ -83,6 +86,7 @@ import type { ConversationTray } from '../models/ConversationTrayWire';
 import {
   acceptConversationTray,
   assistantBoardRows,
+  needsTrayCount,
   parseConversationTray,
   projectTrayWithServerEntries,
   TaskTrayRow,
@@ -132,8 +136,10 @@ import {
   AssistantActivityCards, AssistantApprovalCard, DirectStartPresentation, TaskQuestionRow,
   asidePillContent, decisionArrow, decisionEntry, directStartCard, directStartPresentation, feedStateLabel,
   messageAsideDismiss, messageAsideLater, receiptAgentContent, receiptAgents, receiptSummaryContent,
-  summaryEntryContent, taskCarryover, taskQuestionRows
+  resolveConversationTaskTarget, resolveTrayEntryTarget, summaryEntryContent, taskCarryover, taskQuestionRows
 } from './AssistantApprovalCard';
+import type { ProgressAgentMeta } from '../core/ProgressAgentMeta';
+import { formatDirectStartA11y, formatTrayRowA11y, resolveTrayRowAgentMeta } from './HandoffAgentVisuals';
 
 @ComponentV2
 export struct AssistantCards {
@@ -409,6 +415,12 @@ export struct AssistantCards {
       orphanedLine:(reason:string):string=>[tr('tray_orphaned'),['error','offline','closed'].includes(reason) ? tr('tray_orphaned_'+reason) : '']
         .filter((part:string)=>!!part).join(' · ') });
   }
+  private openConversationTask(todoRow: ResourceRow | undefined, todoData?: Record<string, Object>): void {
+    const target = resolveConversationTaskTarget(this.model, this.feed, todoRow, todoData);
+    if (!target) return;
+    if (target.kind === 'session') this.onOpenSession(target);
+    else this.onOpenTodo(target);
+  }
   private openBoardRow(entry: TaskTrayRow): void {
     if (!this.boardOpen || this.trayScope()!==this.trayOwner) return;
     const actual=this.boardRows.find((value:TaskTrayRow) => value.key()===entry.key()), row=actual?.resource;
@@ -423,7 +435,7 @@ export struct AssistantCards {
     }
     if (!row) return;
     this.boardOpen=false;
-    if (row.kind==='session') this.onOpenSession(row); else this.onOpenTodo(row);
+    if (row.kind==='session') this.onOpenSession(row); else this.openConversationTask(row, actual.data);
   }
   private openFailedTask(row:ResourceRow, board:boolean):boolean {
     const scope=this.trayScope(), id=row.id;
@@ -583,7 +595,7 @@ export struct AssistantCards {
     const row = this.feed.openCoveringTodo(cleanId) || this.feed.openTodo(cleanId);
     if (row) {
       this.trayOpen = false;
-      this.onOpenTodo(row);
+      this.openConversationTask(row);
     }
   }
 
@@ -634,7 +646,7 @@ export struct AssistantCards {
       if (row) {
         this.trayOpen = false;
         this.boardOpen = false;
-        this.onOpenTodo(row);
+        this.openConversationTask(row);
         return;
       }
     }
@@ -812,7 +824,7 @@ export struct AssistantCards {
     if (!this.active || !this.trayOpen || this.trayBucket!=='needs' ||
       this.trayOwner!==this.trayScope() || !this.expandedEntry.startsWith('plan:')) return undefined;
     return this.trayRows.find((row: TaskTrayRow) => row.kind==='plan' && row.bucket==='needs' &&
-      row.key()===this.expandedEntry && this.feed.planState(row.id)==='open');
+      row.key()===this.expandedEntry && this.feed.planIsPendingStart(row.id));
   }
   private alignOpenedTrayPlan(entry:TaskTrayRow, area:Area): void {
     if (!this.planScrollKey || this.planScrollKey!==entry.key() || this.pinnedTrayPlan?.id!==entry.id) return;
@@ -862,7 +874,7 @@ export struct AssistantCards {
       const at = this.decisionIds.indexOf(actual.id);
       if (at >= 0) { this.decisionPager?.show(); this.decisionPager?.select(this.decisionIds, at); }
     }
-    if (actual.resource && actual.kind==='todo') this.onOpenTodo(actual.resource);
+    if (actual.resource && actual.kind==='todo') this.openConversationTask(actual.resource, actual.data);
     if (actual.resource && actual.kind==='agent') this.onOpenSession(actual.resource);
   }
   private trayLabel(bucket: string): string {
@@ -955,16 +967,20 @@ export struct AssistantCards {
 
   @Local private editorReady: boolean = false;
   @Local private needsTimeNow: number = Date.now();
-  private needsTickTimer: number = -1;
+  private stopNeedsTicker: (() => void) | undefined = undefined;
   aboutToAppear(): void {
     this.images.decisionImagesUnmounted = false;
     this.syncRequests();
     if (this.dockOnly) this.onDockVisibility(this.visibleDock);
     this.needsTimeNow = Date.now();
-    this.needsTickTimer = setInterval(() => { this.needsTimeNow = Date.now(); }, 60000);
+    this.stopNeedsTicker?.();
+    this.stopNeedsTicker = sharedMinuteTicker.subscribe((nowMs: number): void => {
+      this.needsTimeNow = nowMs;
+    });
   }
   aboutToDisappear():void {
-    if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; }
+    this.stopNeedsTicker?.();
+    this.stopNeedsTicker = undefined;
     this.images.decisionImagesUnmounted = true;
     this.setWaveTrayInputFocus(false);
     this.images.releaseDecisionImages();
@@ -989,7 +1005,7 @@ export struct AssistantCards {
   private itemBody(item: Record<string, Object>): Record<string, Object> { return Wire.object(item, 'body'); }
   private openTodo(id: string): void {
     const row = this.feed.openTodo(id);
-    if (row) { this.trayOpen = false; this.onOpenTodo(row); }
+    if (row) { this.trayOpen = false; this.openConversationTask(row); }
   }
   private openAgentSession(todoId: string, agent: Record<string, Object>): void {
     const row = this.feed.openAgent(todoId, agent);
@@ -1333,7 +1349,7 @@ export struct AssistantCards {
     Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
       planSubtaskContent(sub, this.subtaskStateLabel(sub.state), this.environment)
     }
-      .width('100%').padding({ left: 22, right: 12 }).backgroundColor(Color.Transparent)
+      .width('100%').padding({ left: this.trayRows.some((r: TaskTrayRow): boolean => r.key() === this.expandedEntry && !!resolveTrayRowAgentMeta(this.model, this.feed, r, this.needsTimeNow, this.environment.isCompactSlab)) ? 36 : 22, right: 12 }).backgroundColor(Color.Transparent)
       .accessibilityText(tr('w42b2_open_subtask_a11y').replace('{title}', sub.title)
         .replace('{state}', this.subtaskStateLabel(sub.state)))
       .onClick(() => { Haptics.tap(); this.openSubtaskById(sub.id); })
@@ -1345,7 +1361,7 @@ export struct AssistantCards {
       Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
         outlineOpenTaskContent(this.environment)
       }
-        .constraintSize({ minHeight: Tokens.touch }).padding({ left: 42, right: Tokens.page }).backgroundColor(Color.Transparent)
+        .constraintSize({ minHeight: Tokens.touch }).padding({ left: resolveTrayRowAgentMeta(this.model, this.feed, entry, this.needsTimeNow, this.environment.isCompactSlab) ? 56 : 42, right: Tokens.page }).backgroundColor(Color.Transparent)
         .accessibilityText(tr('card_action_open_task') + ' ' + entry.title)
         .onClick(() => { this.trayOpen = false; this.onOpenTodo(entry.resource!); })
         .id('action-tray.open-task.' + entry.id)
@@ -1440,6 +1456,19 @@ export struct AssistantCards {
         })
         .id('tray.decision.option.' + String(idx) + '.' + entry.id)
     }, (opt: Record<string, Object>, idx: number) => String(idx) + ':' + Wire.text(opt, 'label'))
+
+    ForEach(collectBlockedOfferGuidance(todoDecisionOptions(todo), (machine: string): string => this.machineLabel(machine), tr), (note: BlockedOfferGuidanceItem) => {
+      Column({ space: Tokens.spaceXxs }) {
+        Text(note.why)
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(note.unverified ? Colors.working : Colors.danger).wordBreak(WordBreak.BREAK_WORD).width('100%')
+        if (note.next) {
+          Text(note.next)
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary).wordBreak(WordBreak.BREAK_WORD).width('100%')
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start)
+    }, (note: BlockedOfferGuidanceItem) => note.key)
 
     if (this.decisionActionsFor(todo, true).writeOther &&
       !this.feed.isDecisionReplyOpen(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))) {
@@ -1690,9 +1719,10 @@ export struct AssistantCards {
   @Builder trayRowButton(entry: TaskTrayRow, detail: () => string, note: () => string, expandable: () => boolean) {
     Button({type:ButtonType.Normal}) {
       trayRowContent(entry, this.environment, (): string => this.rowState(entry), detail, note,
-        (): NeedsYouTimePart => this.needsTimeInfo(entry), expandable, (): boolean => this.expandedEntry === entry.key())
+        (): NeedsYouTimePart => this.needsTimeInfo(entry), expandable, (): boolean => this.expandedEntry === entry.key(),
+        (): ProgressAgentMeta | undefined => resolveTrayRowAgentMeta(this.model, this.feed, entry, this.needsTimeNow, this.environment.isCompactSlab))
     }.width('100%').padding(0).backgroundColor(Color.Transparent)
-      .id('chat.tasks.'+entry.kind+'.'+entry.id).accessibilityText([entry.title,detail(),note()].filter((v:string) => !!v).join('、'))
+      .id('chat.tasks.'+entry.kind+'.'+entry.id).accessibilityText(formatTrayRowA11y(entry, detail(), note(), resolveTrayRowAgentMeta(this.model, this.feed, entry, this.needsTimeNow, this.environment.isCompactSlab)))
       .onClick(() => { Haptics.tap(); this.activateTray(entry); })
   }
 
@@ -1766,10 +1796,10 @@ export struct AssistantCards {
       replyButtons: (entry: TaskTrayRow, todo: Record<string, Object>): void => this.replyButtons(entry, todo),
       returnButtons: (entry: TaskTrayRow, todo: Record<string, Object>): void => this.returnButtons(entry, todo),
       verifyButtons: (entry: TaskTrayRow, todo: Record<string, Object>): void => this.verifyButtons(entry, todo),
-      expandedTaskButtons: (entry: TaskTrayRow): void => this.expandedTaskButtons(entry),
+      expandedTaskButtons: (entry: TaskTrayRow): void => this.expandedTaskButtons(resolveTrayEntryTarget(this.model, this.feed, entry)),
       headerButtons: (): void => this.headerButtons(),
       traySubtaskButton: (sub: RowStepsSubtask): void => this.traySubtaskButton(sub),
-      trayOpenTaskButton: (entry: TaskTrayRow): void => this.trayOpenTaskButton(entry),
+      trayOpenTaskButton: (entry: TaskTrayRow): void => this.trayOpenTaskButton(resolveTrayEntryTarget(this.model, this.feed, entry)),
       rowButton: (entry: TaskTrayRow, detail: () => string, note: () => string, expandable: () => boolean): void =>
         this.trayRowButton(entry, detail, note, expandable),
       message: (item: Record<string, Object>): void => this.renderActivity((): Record<string, Object> =>
@@ -1869,6 +1899,7 @@ export struct AssistantCards {
     await presentation.performPageAction(found.key, spec.id, found.page, false).catch(() => {});
   }
   private trayCount(bucket: string): number {
+    if (bucket === 'needs') return needsTrayCount(this.trayRows);
     if (bucket === 'progress' && this.trayProjection.running.fromServer) return this.trayProjection.running.n;
     if (bucket === 'verify' && this.trayProjection.verify.fromServer) return this.trayProjection.verify.n;
     if (bucket === 'parked' && this.trayProjection.parked.fromServer) return this.trayProjection.parked.n;
@@ -2267,8 +2298,7 @@ export struct AssistantCards {
       .backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard)
       .border({ width: PhoneStyle.surfaceEdgeWidth(Tokens.hairline), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.radiusCard })
       .enabled(this.active && !!receipt()?.destination)
-      .accessibilityText([receipt()?.title, receipt()?.binding, receipt()?.status]
-        .filter((line: string | undefined): boolean => !!line).join(' · '))
+      .accessibilityText(formatDirectStartA11y(receipt()?.title, receipt()?.binding, receipt()?.status, receipt()?.meta))
       .onClick((): void => this.openDirectStart()).id('assistant.dispatch.task.' + Wire.text(item, 'id'))
   }
 
@@ -2309,7 +2339,7 @@ export struct AssistantCards {
       }
       if (summary.todoId) {
         const todoRow = this.feed.openTodo(summary.todoId);
-        if (todoRow) this.onOpenTodo(todoRow);
+        if (todoRow) this.openConversationTask(todoRow);
       }
     })
     .id('assistant.carryover.task.' + Wire.text(item, 'id'))
@@ -2421,13 +2451,13 @@ export struct AssistantCards {
           })
       } else if (this.item) {
         if (this.detailOnly) {
-          Column() { this.activity() }.width('100%')
+          Column() { this.activity() }.width('100%').alignItems(HorizontalAlign.Start)
             .bindSheet($$this.feed.editing, this.planEditor(), {
               title: { title: tr('assistant_feed_edit_plan') }, height: SheetSize.LARGE, showClose: true,
               onAppear: () => { this.editorReady = true; }, onDisappear: () => this.editorReady = false,
             onWillDismiss: () => this.feed.cancelPlanEdit()
             })
-        } else this.activity()
+        } else Column() { this.activity() }.width('100%').alignItems(HorizontalAlign.Start)
       }
       Column().width(0).height(0).bindSheet($$this.boardOpen,this.renderTaskBoard(),{height:'97.4%',preferType:SheetType.BOTTOM,
         dragBar:false,showClose:false,onDisappear:()=>this.boardClosed()})

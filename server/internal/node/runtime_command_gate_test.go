@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -58,7 +60,7 @@ func TestAgyAssistantCommandGateUsesModeAtPermissionRequest(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "runtime row mode "+mode, func() bool {
-			row, _, ok := n.runtimes.rowOf(sid)
+			row, _, ok := n.runtimes.RowOf(sid)
 			return ok && row.PermissionMode == mode
 		})
 	}
@@ -106,7 +108,7 @@ func TestAgyAssistantCommandGateUsesModeAtPermissionRequest(t *testing.T) {
 	publishMode(proto.ModeBypass)
 	t.Run("node restart reloads the saved mode", func(t *testing.T) {
 		n.mu.Lock()
-		delete(n.modes, sid)
+		n.settings.Delete(sid)
 		n.mu.Unlock()
 		ask(t, proto.ModeBypass, screenshot, 0)
 	})
@@ -123,7 +125,7 @@ func TestAgyAssistantCommandGateUsesModeAtPermissionRequest(t *testing.T) {
 		ask(t, proto.ModeBypass, screenshot, 1)
 	})
 	setMode(proto.ModeBypass)
-	n.state.update(sid, func(st *sessionState) bool {
+	recordtest.Edit(n.state, sid, func(st *recordtest.Row) bool {
 		st.Guest = []string{"ask_user"}
 		return true
 	})
@@ -181,7 +183,7 @@ func TestRuntimeHelloAdvertisesAssistantCommandGate(t *testing.T) {
 		})
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		go n.runtimeHost.serveConn(ctx, serverConn, "remote-daemon", "")
+		go n.runtimeHost.serveConn(ctx, serverConn, "remote-daemon")
 
 		peer := rpc.New("t", clientConn)
 		go func() { _ = peer.Serve(ctx, clientConn) }()
@@ -204,15 +206,15 @@ func TestRuntimeHelloAdvertisesAssistantCommandGate(t *testing.T) {
 }
 
 func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
-	oldCtx := larkContextFromCLI
-	larkContextFromCLI = func(context.Context, *Node, proto.AssistantLark, larkCall) larkCardContext {
-		return larkCardContext{}
+	oldCtx := larkgate.LarkContextFromCLI
+	larkgate.LarkContextFromCLI = func(context.Context, larkgate.RelayPeer, proto.AssistantLark, larkgate.LarkCall) larkgate.LarkCardContext {
+		return larkgate.LarkCardContext{}
 	}
-	t.Cleanup(func() { larkContextFromCLI = oldCtx })
+	t.Cleanup(func() { larkgate.LarkContextFromCLI = oldCtx })
 
 	api := newFakeAPI(t)
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().close() })
+	t.Cleanup(func() { n.gates().Close() })
 	assistantHub(hub)
 	cwd := prepareRuntimeAssistantEnvironment(t, n, true)
 	n.mu.Lock()
@@ -244,8 +246,8 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "both sessions listed", func() bool {
-		_, _, a := n.runtimes.rowOf(sid)
-		_, _, b := n.runtimes.rowOf("session-regular")
+		_, _, a := n.runtimes.RowOf(sid)
+		_, _, b := n.runtimes.RowOf("session-regular")
 		return a && b
 	})
 
@@ -448,7 +450,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "row permission_mode plan updated", func() bool {
-			row, _, ok := n.runtimes.rowOf(sid)
+			row, _, ok := n.runtimes.RowOf(sid)
 			return ok && row.PermissionMode == "plan"
 		})
 		resetAsked()
@@ -464,7 +466,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 			{SessionID: "session-regular", Title: "Regular Agent", Cwd: regularDir, Status: proto.StatusIdle},
 		}})
 		waitFor(t, "row permission_mode reset", func() bool {
-			row, _, ok := n.runtimes.rowOf(sid)
+			row, _, ok := n.runtimes.RowOf(sid)
 			return ok && row.PermissionMode == ""
 		})
 	})
@@ -477,7 +479,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "row permission_mode bypass updated", func() bool {
-			row, _, ok := n.runtimes.rowOf(sid)
+			row, _, ok := n.runtimes.RowOf(sid)
 			return ok && row.PermissionMode == proto.ModeBypass
 		})
 		t.Cleanup(func() {
@@ -507,11 +509,11 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 
 		// Clear both live and persisted mode so node mode is genuinely unset.
 		n.mu.Lock()
-		delete(n.modes, sid)
+		n.settings.Delete(sid)
 		n.mu.Unlock()
-		if st, ok := n.state.get(sid); ok {
+		if st, ok := recordtest.Get(n.state, sid); ok {
 			st.AppMode = ""
-			n.state.put(sid, st)
+			recordtest.Put(n.state, sid, st)
 		}
 		resetAsked()
 		res, err = askBash(sid, "Bash", "call-row-bypass-ls", "ls -la", "")
@@ -644,7 +646,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 
 	t.Run("hub disconnect while waiting on Lark card returns node_gone", func(t *testing.T) {
 		n2, hub2 := runtimeNode(t)
-		t.Cleanup(func() { n2.gates().close() })
+		t.Cleanup(func() { n2.gates().Close() })
 		assistantHub(hub2)
 		cwd2 := prepareRuntimeAssistantEnvironment(t, n2, true)
 		hello2 := assistantRuntimeHello()
@@ -724,7 +726,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 				_ = host2.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 					{SessionID: sid2, Title: "Main Assistant", Cwd: cwd2, Status: proto.StatusIdle},
 				}})
-				waitFor(t, "listed", func() bool { _, _, ok := n2.runtimes.rowOf(sid2); return ok })
+				waitFor(t, "listed", func() bool { _, _, ok := n2.runtimes.RowOf(sid2); return ok })
 
 				allow := true
 				hub2.mu.Lock()
@@ -753,7 +755,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 
 	t.Run("space session after node restart still confirms writes even when per-call cwd is outside space", func(t *testing.T) {
 		n2, hub2 := runtimeNode(t)
-		t.Cleanup(func() { n2.gates().close() })
+		t.Cleanup(func() { n2.gates().Close() })
 		assistantHub(hub2)
 		prepareRuntimeAssistantEnvironment(t, n2, true)
 		healthDir := filepath.Join(n2.home, ".persona", "health")
@@ -767,13 +769,12 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 		_ = host2.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: spaceSid, Title: "Health", Cwd: healthDir, Space: "health", Status: proto.StatusIdle},
 		}})
-		waitFor(t, "space session listed", func() bool { _, _, ok := n2.runtimes.rowOf(spaceSid); return ok })
+		waitFor(t, "space session listed", func() bool { _, _, ok := n2.runtimes.RowOf(spaceSid); return ok })
 		n2.noteModes(spaceSid, proto.ModeBypass, "")
-		// Ensure gateProxy.spaces is empty (as immediately after a personad restart).
 		gp := n2.gates()
-		gp.mu.Lock()
-		gp.spaces = nil
-		gp.mu.Unlock()
+		if gp.SpaceSession(spaceSid) {
+			t.Fatal("the proxy knows of the space already: it knows none right after a personad restart")
+		}
 
 		allow := true
 		hub2.mu.Lock()
@@ -796,20 +797,20 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 		if len(got) != 1 || got[0].ToolName != "示例" || got[0].Cwd != healthDir {
 			t.Fatalf("space session with outside per-call cwd must confirm in space, got %+v", got)
 		}
-		if !gp.spaceSession(spaceSid) {
-			t.Fatalf("expected gateProxy to latch markSpace(%q)", spaceSid)
+		if !gp.SpaceSession(spaceSid) {
+			t.Fatalf("expected the gate proxy to latch MarkSpace(%q)", spaceSid)
 		}
 	})
 
 	t.Run("blocked agent directory cannot be bypassed by per-call cwd and nil node state does not panic", func(t *testing.T) {
 		n2, hub2 := runtimeNode(t)
 		blockedDir := t.TempDir()
-		n2.setBlockedAgentDirs([]string{blockedDir})
+		testSetBlockedAgent(n2, []string{blockedDir})
 		host2 := dialRuntime(t, n2, dshHello())
 		_ = host2.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: "session-blocked", Title: "Secret Bot", Cwd: blockedDir, Status: proto.StatusIdle},
 		}})
-		waitFor(t, "blocked session listed", func() bool { _, _, ok := n2.runtimes.rowOf("session-blocked"); return ok })
+		waitFor(t, "blocked session listed", func() bool { _, _, ok := n2.runtimes.RowOf("session-blocked"); return ok })
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -837,8 +838,8 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 		_ = host3.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: "session-nil-state", Title: "Plain", Cwd: t.TempDir(), Status: proto.StatusIdle},
 		}})
-		waitFor(t, "nil-state session listed", func() bool { _, _, ok := n3.runtimes.rowOf("session-nil-state"); return ok })
-		h3, _, ok := n3.runtimes.belongs("session-nil-state")
+		waitFor(t, "nil-state session listed", func() bool { _, _, ok := n3.runtimes.RowOf("session-nil-state"); return ok })
+		h3, _, ok := n3.runtimes.Belongs("session-nil-state")
 		if !ok || h3 == nil {
 			t.Fatal("missing runtime conn for session-nil-state")
 		}
@@ -871,11 +872,11 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 }
 
 func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
-	oldCtx := larkContextFromCLI
-	larkContextFromCLI = func(context.Context, *Node, proto.AssistantLark, larkCall) larkCardContext {
-		return larkCardContext{}
+	oldCtx := larkgate.LarkContextFromCLI
+	larkgate.LarkContextFromCLI = func(context.Context, larkgate.RelayPeer, proto.AssistantLark, larkgate.LarkCall) larkgate.LarkCardContext {
+		return larkgate.LarkCardContext{}
 	}
-	t.Cleanup(func() { larkContextFromCLI = oldCtx })
+	t.Cleanup(func() { larkgate.LarkContextFromCLI = oldCtx })
 
 	const original = "original runtime draft"
 	edited := "Edited $HOME `printf nope` $(printf nope) \\\" ' ;\n第二行 😀"
@@ -886,7 +887,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 	t.Run("direct HTTP proxy rewrites body, preserves mentions and large ints, enforces one-use, and reports ledger", func(t *testing.T) {
 		api := newFakeAPI(t)
 		n, hub := runtimeNode(t)
-		t.Cleanup(func() { n.gates().close() })
+		t.Cleanup(func() { n.gates().Close() })
 		assistantHub(hub)
 		cwd := prepareRuntimeAssistantEnvironment(t, n, true)
 
@@ -930,7 +931,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "assistant session listed", func() bool { _, _, ok := n.runtimes.rowOf(sid); return ok })
+		waitFor(t, "assistant session listed", func() bool { _, _, ok := n.runtimes.RowOf(sid); return ok })
 
 		ask := func(toolUseID, command string) (proto.Resolution, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1010,11 +1011,11 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 			t.Fatalf("replayed rewritten body = %d, want 403", code)
 		}
 
-		oldFields, _, ok := editableTextFields(body)
+		oldFields, _, ok := larkgate.EditableTextFields(body)
 		if !ok {
 			t.Fatal("original body not editable")
 		}
-		gotFields, gotText, ok := editableTextFields(reqs[0].Body)
+		gotFields, gotText, ok := larkgate.EditableTextFields(reqs[0].Body)
 		if !ok || gotText != edited {
 			t.Fatalf("upstream body text = %q (ok=%v), want %q; raw=%s", gotText, ok, edited, reqs[0].Body)
 		}
@@ -1052,7 +1053,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 			t.Fatalf("short edit proxied write = %d, want 200", code)
 		}
 		reqs = api.requests()
-		if _, gotText, ok := editableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "ok" {
+		if _, gotText, ok := larkgate.EditableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "ok" {
 			t.Fatalf("short edit upstream text = %q (ok=%v), want ok", gotText, ok)
 		}
 
@@ -1119,7 +1120,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 			t.Fatalf("exact literal-dollar original body = %d, want 200", code)
 		}
 		reqs = api.requests()
-		if _, gotText, ok := editableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "price $10" {
+		if _, gotText, ok := larkgate.EditableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "price $10" {
 			t.Fatalf("dollar edit upstream text = %q (ok=%v), want price $10", gotText, ok)
 		}
 
@@ -1174,7 +1175,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 			t.Fatalf("detached retry proxied write = %d, want 200", code)
 		}
 		reqs = api.requests()
-		if _, gotText, ok := editableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "detached edited text" {
+		if _, gotText, ok := larkgate.EditableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "detached edited text" {
 			t.Fatalf("detached retry upstream text = %q (ok=%v)", gotText, ok)
 		}
 		waitFor(t, "detached edited LarkSent report", func() bool {
@@ -1228,7 +1229,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 
 	t.Run("relayed gate forwards rewritten body and records ledger", func(t *testing.T) {
 		n, hub := runtimeNode(t)
-		t.Cleanup(func() { n.gates().close() })
+		t.Cleanup(func() { n.gates().Close() })
 		assistantHub(hub)
 		cwd := prepareRuntimeAssistantEnvironment(t, n, false)
 
@@ -1276,7 +1277,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 		g.Relay = true
 		g.Env = map[string]string{"RELAY_SOCKET": "/run/fake.sock"}
 		cfg := proto.AssistantLark{Gates: []proto.CommandGate{g}}
-		relayGates(&cfg)
+		larkgate.RelayGates(&cfg)
 		n.setPolicy(cfg, time.Now().Add(time.Hour))
 
 		hello := assistantRuntimeHello()
@@ -1290,7 +1291,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "relay session listed", func() bool { _, _, ok := n.runtimes.rowOf(sid); return ok })
+		waitFor(t, "relay session listed", func() bool { _, _, ok := n.runtimes.RowOf(sid); return ok })
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1319,7 +1320,7 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 		if len(gotRelayed) != 1 {
 			t.Fatalf("relayed count = %d, want 1", len(gotRelayed))
 		}
-		if fields, text, ok := editableTextFields(string(gotRelayed[0].Body)); !ok || text != "relayed edited text" || string(fields["large"]) != "9007199254740993" {
+		if fields, text, ok := larkgate.EditableTextFields(string(gotRelayed[0].Body)); !ok || text != "relayed edited text" || string(fields["large"]) != "9007199254740993" {
 			t.Fatalf("relayed body = %s, want edited text + preserved large int", gotRelayed[0].Body)
 		}
 		waitFor(t, "relayed LarkSent report", func() bool {
@@ -1337,15 +1338,15 @@ func TestRuntimeAssistantLarkEditRewritesViaGateProxy(t *testing.T) {
 }
 
 func TestRuntimeAssistantLarkPendingAndDenyPropagation(t *testing.T) {
-	oldCtx := larkContextFromCLI
-	larkContextFromCLI = func(context.Context, *Node, proto.AssistantLark, larkCall) larkCardContext {
-		return larkCardContext{}
+	oldCtx := larkgate.LarkContextFromCLI
+	larkgate.LarkContextFromCLI = func(context.Context, larkgate.RelayPeer, proto.AssistantLark, larkgate.LarkCall) larkgate.LarkCardContext {
+		return larkgate.LarkCardContext{}
 	}
-	t.Cleanup(func() { larkContextFromCLI = oldCtx })
+	t.Cleanup(func() { larkgate.LarkContextFromCLI = oldCtx })
 
 	api := newFakeAPI(t)
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().close() })
+	t.Cleanup(func() { n.gates().Close() })
 	assistantHub(hub)
 	cwd := prepareRuntimeAssistantEnvironment(t, n, true)
 	n.mu.Lock()
@@ -1367,7 +1368,7 @@ func TestRuntimeAssistantLarkPendingAndDenyPropagation(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "session listed", func() bool { _, _, ok := n.runtimes.rowOf(sid); return ok })
+	waitFor(t, "session listed", func() bool { _, _, ok := n.runtimes.RowOf(sid); return ok })
 
 	ask := func(toolUseID, command string) proto.Resolution {
 		t.Helper()

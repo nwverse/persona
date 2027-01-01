@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import {
   uIPlacementID,
@@ -21,6 +21,7 @@ import {
   DEVICES_PAIRED_DEVICES,
   DEVICES_SHARE_SETUP,
   DEVICES_VIEW_MODE,
+  DEVICES_WORK_DIR,
   projectDevicesActions,
 } from "./devices-actions-placements";
 
@@ -44,8 +45,12 @@ vi.mock("../../ui/media-query", async (importOriginal) => {
 });
 
 import { initI18n } from "../../i18n";
-import { ConnectionPill } from "../ConnectionPill";
+import { ConnectionPill, preloadConnectionDetails } from "../ConnectionPill";
 import { NoComputers } from "./AddComputerEntry";
+
+beforeAll(async () => {
+  await preloadConnectionDetails();
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -130,11 +135,11 @@ describe("core/devices.actions projection & runtime wiring", () => {
         DEVICES_PAIRED_DEVICES,
       ]);
       expect(res.more).toEqual([]);
-      expect([...res.hidden]).toEqual([DEVICES_LOAD_DEFINITION]);
+      expect([...res.hidden]).toEqual([DEVICES_LOAD_DEFINITION, DEVICES_WORK_DIR]);
     }
-    // Accepted before #44011: what was accepted stays.
+    // Accepted before #44011: what was accepted stays, while newer default-hidden entries stay hidden.
     expect(adopted.pinned).toContain(DEVICES_LOAD_DEFINITION);
-    expect(adopted.hidden.size).toBe(0);
+    expect([...adopted.hidden]).toEqual([DEVICES_WORK_DIR]);
   });
 
   it("applies visibility overrides, ordering, and limit overflow", () => {

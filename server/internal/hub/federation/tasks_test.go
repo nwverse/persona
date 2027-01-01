@@ -7,8 +7,11 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -192,7 +195,7 @@ func TestCardsFollowTheirTasks(t *testing.T) {
 		answer := assistantwire.WaitingCardList{TaskList: list}
 		for _, task := range list.Tasks {
 			answer.Cards = append(answer.Cards, assistantwire.WaitingCard{ID: task.ID, Manager: "assistant",
-				Version: assistantwire.WaitingCardVersion(id.String() + "-" + task.ID.String()), Task: json.RawMessage(`{}`)})
+				Version: assistantwire.WaitingCardVersion(id.String() + "-" + task.ID.String()), Task: assistantwire.RawPayload(`{}`)})
 		}
 		body, err := json.Marshal(answer)
 		if err != nil {
@@ -240,5 +243,152 @@ func TestCloseGuardHeaderRequiresAllManagers(t *testing.T) {
 	_, mixedHeaders := readList(t, nil, withHeader("personal", true), withHeader("team", false))
 	if mixedHeaders.Get(assistantwire.TaskCloseGuardHeader) != "" {
 		t.Fatalf("expected %s omitted for mixed fleet, got %q", assistantwire.TaskCloseGuardHeader, mixedHeaders.Get(assistantwire.TaskCloseGuardHeader))
+	}
+}
+
+func TestMergedRevisionOrderIndependenceAndEmptyReaders(t *testing.T) {
+	t.Run("revision_is_invariant_across_reader_orderings", func(t *testing.T) {
+		empty := assistantwire.TaskList{Tasks: []assistantwire.TaskSummary{}}
+		a := healthy(t, "personal", empty)
+		b := healthy(t, "team", empty)
+
+		_, hdrAB := readList(t, nil, a, b)
+		_, hdrBA := readList(t, nil, b, a)
+		tagAB := hdrAB.Get(assistantwire.TaskRevisionHeader)
+		tagBA := hdrBA.Get(assistantwire.TaskRevisionHeader)
+		if tagAB == "" || tagAB != tagBA {
+			t.Fatalf("List revision differed by reader order: [a,b]=%q vs [b,a]=%q", tagAB, tagBA)
+		}
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/revision", nil)
+		req.Header.Set("If-None-Match", tagAB)
+		rec := httptest.NewRecorder()
+		Revision(rec, req, []Reader{b, a})
+		if rec.Code != http.StatusNotModified {
+			t.Fatalf("Revision with If-None-Match from opposite reader order returned %d (%s), want 304", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("empty_readers_report_unavailable_revision_and_omit_capability_headers", func(t *testing.T) {
+		reqRev := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/revision", nil)
+		recRev := httptest.NewRecorder()
+		Revision(recRev, reqRev, nil)
+		if recRev.Code != http.StatusConflict {
+			t.Fatalf("Revision(nil) status = %d body=%s, want 409", recRev.Code, recRev.Body.String())
+		}
+
+		query := url.Values{"include": {"owner_rows"}}
+		_, hdrs := readList(t, query)
+		if got := hdrs.Get(assistantwire.TaskRevisionHeader); got != "" {
+			t.Fatalf("List(nil) emitted bogus revision header %q, want empty", got)
+		}
+		if got := hdrs.Get(assistantwire.TaskOwnerRowsHeader); got != "" {
+			t.Fatalf("List(nil) emitted %s=%q with zero managers, want empty", assistantwire.TaskOwnerRowsHeader, got)
+		}
+		if got := hdrs.Get(assistantwire.TaskCloseGuardHeader); got != "" {
+			t.Fatalf("List(nil) emitted %s=%q with zero managers, want empty", assistantwire.TaskCloseGuardHeader, got)
+		}
+	})
+}
+
+func TestMergedRevisionPermutationProperties(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		n := rapid.IntRange(2, 5).Draw(rt, "managers")
+		names := []assistantwire.TaskManagerID{"alpha", "beta", "gamma", "delta", "epsilon"}[:n]
+		base := make([]Reader, n)
+		for i, id := range names {
+			rev := rapid.StringMatching(`[a-z0-9]{4,10}`).Draw(rt, "rev_"+id.String())
+			base[i] = manager(id, assistantwire.HTTPResponse{
+				Status: http.StatusOK,
+				Header: http.Header{assistantwire.TaskRevisionHeader: {`W/"` + rev + `"`}},
+				Body:   []byte(`{"tasks":[]}`),
+			})
+		}
+		perm := slices.Clone(base)
+		for i := n - 1; i > 0; i-- {
+			j := rapid.IntRange(0, i).Draw(rt, "swap")
+			perm[i], perm[j] = perm[j], perm[i]
+		}
+
+		tagOf := func(readers []Reader) string {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/revision", nil)
+			Revision(rec, req, readers)
+			if rec.Code != http.StatusOK {
+				rt.Fatalf("Revision status = %d, want 200", rec.Code)
+			}
+			return rec.Header().Get(assistantwire.TaskRevisionHeader)
+		}
+
+		tagA := tagOf(base)
+		tagB := tagOf(perm)
+		if tagA == "" || tagA != tagB {
+			rt.Fatalf("mergedRevision not permutation-invariant: %q != %q", tagA, tagB)
+		}
+	})
+}
+
+// The first manager can only send its newest row. An older, small row from
+// the other manager would fit beside it but would skip the next large row.
+func TestPlanningMergeStopsAtUnfinishedManager(t *testing.T) {
+	row := func(manager assistantwire.TaskManagerID, id assistantwire.TaskID, at int64, size int) assistantwire.TaskSummary {
+		return assistantwire.TaskSummary{ID: id, Manager: manager, Title: "Draft", UpdatedAt: time.Unix(at, 0).UTC(), Phase: assistantwire.CoreTaskPhaseDone,
+			Planning: &assistantwire.TaskPlanning{Notes: strings.Repeat("a", size), After: []assistantwire.TaskID{}, Agents: []assistantwire.TaskPlanningAgent{}, PrerequisiteBlockers: []assistantwire.TaskPrerequisiteID{}, DependenciesComplete: true}}
+	}
+	a := []assistantwire.TaskSummary{row("a", "same", 4, 2<<20), row("a", "next", 3, 2<<20)}
+	b := []assistantwire.TaskSummary{row("b", "same", 2, 10), row("b", "tail", 1, 2<<20)}
+	q := url.Values{"include": {"planning"}, "limit": {"200"}}
+	for i, want := range [][]string{{"a/same"}, {"a/next", "b/same"}, {"b/tail"}} {
+		page, err := assistantwire.ReadTaskPage(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		part := func(rows []assistantwire.TaskSummary) Reader {
+			tasks, next, err := page.ListPage(slices.Clone(rows), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return healthy(t, rows[0].Manager, assistantwire.TaskList{Tasks: tasks, NextCursor: next, Counts: assistantwire.TaskListCounts{Closed: len(rows)}})
+		}
+		list, _ := readList(t, q, part(b), part(a))
+		var got []string
+		for _, r := range list.Tasks {
+			if r.Planning == nil || !r.Planning.DependenciesComplete || r.Planning.Agents == nil {
+				t.Fatal("planning lost in merge")
+			}
+			got = append(got, r.Manager.String()+"/"+r.ID.String())
+		}
+		if !slices.Equal(got, want) || list.Counts.Closed != 4 || (list.NextCursor == "") != (i == 2) {
+			t.Fatalf("page %d: %v, cursor=%s", i, got, list.NextCursor)
+		}
+		q.Set("cursor", list.NextCursor.String())
+	}
+}
+
+func TestPlanningMergeRejectsInvalidRows(t *testing.T) {
+	page, _ := assistantwire.ReadTaskPage(url.Values{"include": {"planning"}})
+	for _, tc := range []struct {
+		planning *assistantwire.TaskPlanning
+		status   int
+	}{
+		{nil, http.StatusBadGateway},
+		{&assistantwire.TaskPlanning{Notes: strings.Repeat("a", 3<<20), After: []assistantwire.TaskID{}, Agents: []assistantwire.TaskPlanningAgent{}, PrerequisiteBlockers: []assistantwire.TaskPrerequisiteID{}}, http.StatusRequestEntityTooLarge},
+	} {
+		row := assistantwire.TaskSummary{ID: "task", Manager: "a", Phase: assistantwire.CoreTaskPhaseDone, UpdatedAt: time.Unix(1, 0).UTC(), Planning: tc.planning}
+		rec := httptest.NewRecorder()
+		List(rec, httptest.NewRequest(http.MethodGet, "/api/v1/tasks?include=planning", nil), page, []Reader{healthy(t, "a", assistantwire.TaskList{Tasks: []assistantwire.TaskSummary{row}})})
+		if rec.Code != tc.status {
+			t.Fatalf("invalid row: %d %.200s", rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestPlanningMergeDoesNotInventMissingFlags(t *testing.T) {
+	page, _ := assistantwire.ReadTaskPage(url.Values{"include": {"planning"}})
+	broken := manager("a", assistantwire.HTTPResponse{Status: 200, Body: []byte(`{"tasks":[{"manager":"a","id":"one","title":"Review","phase":"done","updated_at":"2026-01-01T00:00:00Z","planning":{"notes":"","after":[],"agents":[],"prerequisite_blockers":[],"dependencies_complete":true}}],"counts":{"open":0,"closed":1,"needs_you":0}}`)})
+	rec := httptest.NewRecorder()
+	List(rec, httptest.NewRequest(http.MethodGet, "/api/v1/tasks?include=planning", nil), page, []Reader{broken})
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("missing boolean: %d %s", rec.Code, rec.Body)
 	}
 }

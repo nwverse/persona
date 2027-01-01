@@ -1,3 +1,4 @@
+import { isInboxTwinSettingsRoute } from './InboxTwinSettings.ts';
 import { parseSettingsV2CategoryPage, settingsV2CategoryMeta } from './SettingsV2Registry.ts';
 import type { AssistantStripLayout } from './AssistantStripSwipe.ts';
 import {
@@ -125,8 +126,60 @@ export function isCompactPairingSheet(sheetKind: string, isWide: boolean): boole
   return sheetKind === 'connect' && !isWide;
 }
 
+export interface WidePairingStateSnapshot {
+  readonly isWideConnect: boolean;
+  readonly pairByPassword: boolean;
+  readonly passwordAuthorizing: boolean;
+  readonly editingPairSsh: boolean;
+  readonly pairAccessID: string;
+  readonly pairAccessSecret: string;
+  readonly pairAccessExpanded: boolean;
+  readonly pairSshConfigured: boolean;
+  readonly verifyingTrust: boolean;
+  readonly confirmingScan: boolean;
+  readonly compactScanActive?: boolean;
+  readonly scanAllowWide?: boolean;
+}
+
+export interface WidePairingReconciliationPlan {
+  readonly reconcile: boolean;
+  readonly bumpPairingRevision: boolean;
+  readonly clearTransport: boolean;
+  readonly cancelPasswordLogin: boolean;
+  readonly retireCompactScan: boolean;
+}
+
+/**
+ * Reconcile compact-only pairing state when the connect sheet runs in wide mode
+ * (`!isCompactPairingSheet`), where password login, Cloudflare Access, SSH
+ * tunnel controls, and compact-only QR scan/confirmation flows are incompatible
+ * and would otherwise leak invisibly or wedge wide buttons.
+ */
+export function planWidePairingReconciliation(state: WidePairingStateSnapshot): WidePairingReconciliationPlan {
+  if (!state.isWideConnect) {
+    return { reconcile: false, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: false, retireCompactScan: false };
+  }
+  const hasCompactOnlyScan = Boolean(state.compactScanActive) || (state.confirmingScan && !state.scanAllowWide);
+  const hasInvisibleAuth = state.pairByPassword || state.passwordAuthorizing || state.editingPairSsh ||
+    !!state.pairAccessID || !!state.pairAccessSecret || state.pairAccessExpanded || state.pairSshConfigured;
+  if (!hasInvisibleAuth && !hasCompactOnlyScan) {
+    return { reconcile: false, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: false, retireCompactScan: false };
+  }
+  const hasInFlightOrCreds = state.passwordAuthorizing || state.pairSshConfigured || state.editingPairSsh ||
+    !!state.pairAccessID || !!state.pairAccessSecret ||
+    (state.pairByPassword && (state.verifyingTrust || state.confirmingScan));
+  return {
+    reconcile: true,
+    bumpPairingRevision: hasInFlightOrCreds,
+    clearTransport: hasInFlightOrCreds,
+    cancelPasswordLogin: state.pairByPassword || state.passwordAuthorizing,
+    retireCompactScan: hasCompactOnlyScan
+  };
+}
+
 export function usesCustomSheetHeader(sheetKind: string, isWide: boolean): boolean {
-  return sheetKind === 'newagent' || sheetKind === 'tour' || isCompactPairingSheet(sheetKind, isWide);
+  void isWide;
+  return sheetKind === 'newagent' || sheetKind === 'tour' || sheetKind === 'connect';
 }
 
 export function resolveSheetTitleKey(sheetKind: string): string {
@@ -350,6 +403,7 @@ export function resolveSettingsLabelKey(page: string): string {
   if (page === 'phone_meeting_options') return 'meetings';
   if (page === 'labs') return 'labs_title';
   if (page === 'assistant_watches') return 'assistant_watches_title';
+  if (isInboxTwinSettingsRoute(page)) return 'inbox_twin_title';
   if (page === 'integrations') return 'integrations_v2_title';
   if (page === 'assistant_notifications') return 'notif_center_title';
   if (page === 'weekly_review') return 'weekly_review_title';
@@ -428,4 +482,50 @@ export function isListShortcutContextActiveForState(
 /** Whether narrow sidebar menu offers the local Full screen toggle (`#25741`), hidden when wide or computer fullscreen. */
 export function shouldShowNarrowSidebarFullscreen(isWide: boolean, computerFullscreen: boolean): boolean {
   return !isWide && !computerFullscreen;
+}
+
+export interface SplitEmptyDetailInput {
+  readonly connected: boolean;
+  readonly demo: boolean;
+  readonly peer: number;
+  readonly projectPlace: boolean;
+  readonly modelError: string;
+  readonly projectCatalogPartial: boolean;
+  readonly hasProjects: boolean;
+}
+
+export interface SplitEmptyDetailState {
+  readonly symbol: 'persona' | 'agents' | 'folder' | 'offline';
+  readonly titleKey: string;
+  readonly messageKey: string;
+  readonly loading: boolean;
+}
+
+/** Resolve the status/empty surface shown behind an empty NavigationMode.Split detail pane. */
+export function resolveSplitEmptyDetailState(input: SplitEmptyDetailInput): SplitEmptyDetailState {
+  if (!input.connected && !input.demo) {
+    return { symbol: 'offline', titleKey: 'offline', messageKey: 'shell_empty_offline_hint', loading: true };
+  }
+  if (input.projectPlace) {
+    return {
+      symbol: 'folder',
+      titleKey: 'projects',
+      messageKey: input.projectCatalogPartial && !input.hasProjects ? 'project_catalog_unavailable' : 'shell_empty_agents_hint',
+      loading: false
+    };
+  }
+  if (input.peer === 1) {
+    return {
+      symbol: 'agents',
+      titleKey: 'agents',
+      messageKey: input.projectCatalogPartial && !input.hasProjects ? 'project_catalog_unavailable' : 'shell_empty_agents_hint',
+      loading: false
+    };
+  }
+  return {
+    symbol: 'persona',
+    titleKey: 'main_chat',
+    messageKey: input.modelError ? input.modelError : 'shell_empty_assistant_hint',
+    loading: false
+  };
 }

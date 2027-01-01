@@ -112,11 +112,7 @@ func (m *Machine) listForUpdate(ctx context.Context, handoff bool) (updateList, 
 	if handoff {
 		params["update_handoff"] = true
 	}
-	var list struct {
-		Sessions   []proto.Session `json:"sessions"`
-		Incomplete bool            `json:"incomplete"`
-		UpdateBusy *bool           `json:"update_busy"` // the node's own commit check (node_update_idle)
-	}
+	var list devicewire.SessionsListReply
 	snapshot := new(sessionSnapshot)
 	check, cancel := context.WithTimeout(ctx, cmp.Or(m.deployIdleCheckTimeout, deployIdleCheckTimeout))
 	err := m.callWithSnapshot(check, "sessions.list", params, &list, snapshot)
@@ -124,13 +120,13 @@ func (m *Machine) listForUpdate(ctx context.Context, handoff bool) (updateList, 
 	if err != nil {
 		return updateList{}, explain(i18n.Err("devices-deploy.idle_check_failed", i18n.Args{"err": err.Error()}), err)
 	}
-	complete := !list.Incomplete && list.Sessions != nil
+	complete := list.Complete()
 	_, accepted := m.acceptSessionsListWithCompleteness(snapshot, list.Sessions, complete, false)
 	// An event may have superseded the RPC. Only the current complete list
 	// on that same connection can stand in for its rows. A peer's own
 	// update_busy answer belongs exclusively to the RPC that supplied it.
 	m.mu.Lock()
-	ownCheck := nodeHas(m.info, nodeproto.NodeUpdateIdle) && list.UpdateBusy != nil
+	ownCheck := nodeHas(m.info, nodeproto.NodeUpdateIdle) && list.UpdateBusy != proto.BoolUnset
 	live := snapshot.peer == m.peer && m.currentConnectionListCompleteLocked(time.Now())
 	if ownCheck && (!accepted || snapshot.revision != m.sessionRevision || snapshot.seq != m.appliedListSeq) {
 		live = false
@@ -142,7 +138,8 @@ func (m *Machine) listForUpdate(ctx context.Context, handoff bool) (updateList, 
 	}
 	if ownCheck {
 		// Only the node knows whether a conversation it runs headless is busy: its rows do not say so (#6364).
-		out.ownBusy = list.UpdateBusy
+		busy := list.UpdateBusy == proto.BoolTrue
+		out.ownBusy = &busy
 	}
 	return out, nil
 }
@@ -191,7 +188,7 @@ func uncertainUpdateRow(s proto.Session) bool {
 
 // sessionAtWork: the old commit check (nodes before node_update_idle) refuses while s is at work.
 func sessionAtWork(s proto.Session) bool {
-	if s.Starting || s.BlocksSteer() || s.State == proto.StateWorking || s.Status == proto.StatusWorking || len(s.Queued) > 0 || len(s.Background) > 0 {
+	if s.Starting || s.BlocksSteer() || s.State == proto.StateWorking || s.Status == proto.StatusWorking || proto.HasQueuedInput(s) || len(s.Background) > 0 {
 		return true
 	}
 	return slices.ContainsFunc(s.Subagents, func(sub proto.Subagent) bool { return sub.Running })

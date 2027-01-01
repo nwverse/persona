@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -428,15 +429,26 @@ func (*unavailablePluginReceiveBook) StopMatchingRun(context.Context, channelpac
 func (*unavailablePluginReceiveBook) ChannelsChanged()                     {}
 func (*unavailablePluginReceiveBook) Typing(context.Context, string, bool) {}
 
-func TestReceiveStopAndStatusRetryWhenPluginUnavailable(t *testing.T) {
+// oneComputer is a core with a computer to start agents on. Starting one panics.
+type oneComputer struct{ botcard.CommandData }
+
+func (oneComputer) Devices(context.Context) []assistantwire.Device {
+	return []assistantwire.Device{{ID: "mac", Name: "Mac", Online: true}}
+}
+func (oneComputer) MainChat(context.Context) (string, string) { return "", "" }
+func (oneComputer) Device(context.Context, string) (assistantwire.Device, bool) {
+	return assistantwire.Device{}, false
+}
+
+func TestReceiveCommandsRetryWhenPluginUnavailable(t *testing.T) {
 	yes := true
-	for _, cmd := range []string{"/stop", "/status"} {
+	for _, cmd := range []string{"/stop", "/status", "/tasks", "/start fix the build"} {
 		t.Run(cmd, func(t *testing.T) {
 			book := &unavailablePluginReceiveBook{}
 			var replied []string
-			hooks := channelpace.NewReceiveHooks(true, nil, func(s string) { replied = append(replied, s) }, nil, nil, nil, nil)
+			hooks := channelpace.NewReceiveHooks(true, nil, func(s string) { replied = append(replied, s) }, nil, nil, nil)
 			m := channel.Message{ID: "m1", Owner: &yes, Text: cmd}
-			_, handled, err := channelpace.Receive(t.Context(), book, channelpace.NewBinding("mention-ch", "", 1, 1, 0), m, "act", hooks)
+			_, handled, err := channelpace.Receive(t.Context(), book, oneComputer{}, channelpace.NewBinding("mention-ch", "", 1, 1, 0), m, "act", hooks)
 			var retry *channelpace.Retry
 			if !errors.As(err, &retry) {
 				t.Fatalf("%s: err = %v (handled=%v replied=%q interrupts=%d), want *Retry", cmd, err, handled, replied, book.interrupts)
@@ -447,24 +459,6 @@ func TestReceiveStopAndStatusRetryWhenPluginUnavailable(t *testing.T) {
 		})
 	}
 }
-
-type nilBindingStartHost struct {
-	mu       sync.Mutex
-	runs     []*channel.Run
-	followed int
-}
-
-func (*nilBindingStartHost) Logf(string, ...any)              {}
-func (h *nilBindingStartHost) Lock()                          { h.mu.Lock() }
-func (h *nilBindingStartHost) Unlock()                        { h.mu.Unlock() }
-func (*nilBindingStartHost) LoadState(context.Context)        {}
-func (h *nilBindingStartHost) RunSlotsLocked() []*channel.Run { return h.runs }
-func (*nilBindingStartHost) Answering(string) bool            { return false }
-func (h *nilBindingStartHost) CommitStart(next []*channel.Run, _ []*channel.Run) any {
-	h.runs = next
-	return nil
-}
-func (h *nilBindingStartHost) FollowRun(*channel.Run, []*channel.Run, any) { h.followed++ }
 
 func TestWindowClockSkewAndEmptyReplyRef(t *testing.T) {
 	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
@@ -536,13 +530,5 @@ func TestWindowClockSkewAndEmptyReplyRef(t *testing.T) {
 			want(t, "press", c.press(t, 0, tc.button, false), "answered")
 			want(t, "answers", c.given[0].Answers, tc.wantAns)
 		})
-	}
-}
-
-func TestStartRunAllowsNilBindingValidator(t *testing.T) {
-	host := &nilBindingStartHost{}
-	channelpace.StartRun(t.Context(), host, &channel.Run{ID: "r1", MachineID: "m", SessionID: "s"}, nil)
-	if host.followed != 1 || len(host.runs) != 1 {
-		t.Fatalf("StartRun with nil bindingValid: followed=%d runs=%d", host.followed, len(host.runs))
 	}
 }

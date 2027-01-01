@@ -84,5 +84,13 @@
   "direct_fallback": "このページを直接表示できなかったため、コンピュータ経由で表示しています。",
   "direct_connecting": "ページを開いています…",
   "switched_for_pick": "要素を選択するため、コンピュータ経由での表示に切り替えました。",
-  "switched_for_shot": "スクリーンショットを撮るため、コンピュータ経由での表示に切り替えました。"
+  "switched_for_shot": "スクリーンショットを撮るため、コンピュータ経由での表示に切り替えました。",
+  "remote_title": "リモートブラウザー",
+  "remote_blocked_detail": "{origin} はリンクの安全ポリシーによりブロックされています。",
+  "private_confirm_title": "プライベートまたはローカルネットワークのアドレス",
+  "private_confirm_detail": "{host} はプライベートまたはローカルネットワークのアドレスです。{machine} のブラウザーで開くには明示的な許可が必要です。",
+  "allow_private": "プライベートネットワークを許可",
+  "blocked_metadata": "クラウドメタデータのアドレスはブロックされています。",
+  "blocked_private": "このプライベートまたはローカルネットワークのアドレスには明示的な許可が必要です。",
+  "blocked_invalid": "このアドレスはリモートブラウザーで開けません。"
 }

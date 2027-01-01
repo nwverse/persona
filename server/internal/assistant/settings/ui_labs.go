@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -17,7 +18,6 @@ type uiLabField struct {
 var mainContextMenu = &uiLabField{"main_context_menu", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.MainContextMenu }}
 
 var uiLabFields = []*uiLabField{
-	{"health_main_chat", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.HealthMainChat }},
 	{"todo_detail_layout", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.TodoDetailLayout }},
 	{"verify_drawer", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.VerifyDrawer }},
 	{"review_report", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.ReviewReport }},
@@ -27,14 +27,21 @@ var uiLabFields = []*uiLabField{
 	{"task_detail_tabs", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.TaskDetailTabs }},
 	{"rpg_role_icons", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.RPGRoleIcons }},
 	mainContextMenu,
+	{"main_tray_exclude_directions", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.MainTrayExcludeDirections }},
 	{"hide_leader_view_bar", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.HideLeaderViewBar }}, {"sidebar_derived_click_popover", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.SidebarDerivedClickPopover }},
 	{"kb_topic_tree", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.KBTopicTree }},
 	{"side_workspace", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.SideWorkspace }},
+	{"extension_conversation", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.ExtensionConversation }},
 	{"session_insights", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.SessionInsights }},
 	{"selection_menu", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.SelectionMenu }},
 }
 
-// UILabIDs returns the shared UI preferences advertised by the assistant profile.
+// Older clients can still patch the stored Health choice used for the extension's one-time import.
+var profileUILabFields = append([]*uiLabField{
+	{"health_main_chat", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.HealthMainChat }},
+}, uiLabFields...)
+
+// UILabIDs returns the shared UI preferences listed in the Labs catalog.
 func UILabIDs() []string {
 	ids := make([]string, len(uiLabFields))
 	for i, lab := range uiLabFields {
@@ -46,7 +53,7 @@ func UILabIDs() []string {
 // UILabResets distinguishes an explicit null with an expectation from an omitted field.
 func UILabResets(raw json.RawMessage, patch assistantwire.UILabs, expected map[string]*bool) map[string]bool {
 	var resets map[string]bool
-	for _, lab := range uiLabFields {
+	for _, lab := range profileUILabFields {
 		if _, ok := expected[lab.id]; ok && *lab.field(&patch) == assistantwire.LabUnset && HasPatchKey(raw, lab.id) {
 			if resets == nil {
 				resets = make(map[string]bool)
@@ -86,7 +93,7 @@ func menuIntent(patch assistantwire.UILabs, expected map[string]*bool, resets ma
 // PatchUILabs checks the device's last read inside the settings transaction.
 func PatchUILabs(current *assistantwire.UILabs, patch assistantwire.UILabs, expected map[string]*bool, resets map[string]bool) error {
 	updated := *current
-	for _, lab := range uiLabFields {
+	for _, lab := range profileUILabFields {
 		next := *lab.field(&patch)
 		if lab == mainContextMenu {
 			plan, err := PlanMenu(updated.MainContextMenu, menuIntent(patch, expected, resets))
@@ -109,9 +116,16 @@ func PatchUILabs(current *assistantwire.UILabs, patch assistantwire.UILabs, expe
 	return nil
 }
 
-// UILabsChanged distinguishes an explicit opt-out from an unset preference.
-func UILabsChanged(before, after assistantwire.UILabs) bool {
-	return before != after
+// PatchLabs is PatchUILabs on features, then the edit's feature channel and per-feature choices
+// (featurechoice.Settings.Edit). A stale expected value is ErrLabsConflict, and the caller drops features.
+func PatchLabs(features *featurechoice.Settings, patch assistantwire.UILabs, expected map[string]*bool, resets map[string]bool, e assistantwire.FeatureEdit) error {
+	if err := features.EditLabs(func(labs *assistantwire.UILabs) error { return PatchUILabs(labs, patch, expected, resets) }); err != nil {
+		return err
+	}
+	if err := features.Edit(e); err != nil {
+		return fmt.Errorf("%w: %v", ErrLabsConflict, err)
+	}
+	return nil
 }
 
 // HasPatchKey reports whether top-level JSON object raw contains key, using case-insensitive

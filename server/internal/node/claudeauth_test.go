@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"context"
 	"encoding/json"
 	"io"
@@ -13,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
+	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
 // authNode is a node in the fake home fakeClaudeHome made, its claude at version (cached, as the self-check reads it).
@@ -194,11 +198,10 @@ exit 1
 	t.Setenv("PERSONA_ASSISTANT", "")
 	_ = os.Unsetenv("PERSONA_ASSISTANT")
 	n := authNode(t, "2.1.308")
-	n.state = newState()
+	n.state = newRecords()
 
-	n.paths = map[string]string{}
-	n.cdirs = newClaudeDirs()
-	n.cdirs.scan = func() map[int]procEnv { return nil }
+	n.localTranscripts.Paths().Replace(map[string]string{}, nil)
+	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 	private := filepath.Join(n.dir, "profiles", "claude")
 	if err := os.MkdirAll(private, 0o700); err != nil {
 		t.Fatal(err)
@@ -363,7 +366,7 @@ func TestClaudeAuthStatusAssistantConversationProfile(t *testing.T) {
 		f := newAuthProfileFixture(t)
 		startDir := filepath.Join(f.home, "start-profile")
 		f.n.claudeStartDir.Store(&startDir)
-		f.n.state.put("c-default", sessionState{Launcher: "claude", ConfigDir: "default"})
+		recordtest.Put(f.n.state, "c-default", recordtest.Row{Launcher: "claude", ConfigDir: "default"})
 
 		f.setSignedIn(t, "unset")
 		st, seen := f.call(t, map[string]any{"name": "claude", "purpose": "assistant", "conversation": "c-default"})
@@ -380,7 +383,7 @@ func TestClaudeAuthStatusAssistantConversationProfile(t *testing.T) {
 
 	t.Run("recorded-private", func(t *testing.T) {
 		f := newAuthProfileFixture(t)
-		f.n.state.put("c-private", sessionState{Launcher: "claude", ConfigDir: f.private})
+		recordtest.Put(f.n.state, "c-private", recordtest.Row{Launcher: "claude", ConfigDir: f.private})
 
 		f.setSignedIn(t, f.private)
 		st, seen := f.call(t, map[string]any{
@@ -411,7 +414,7 @@ func TestClaudeAuthStatusAssistantConversationProfile(t *testing.T) {
 		if err := os.MkdirAll(otherProfile, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		f.n.state.put("c-other", sessionState{Launcher: "gateway", ConfigDir: otherProfile})
+		recordtest.Put(f.n.state, "c-other", recordtest.Row{Launcher: "gateway", ConfigDir: otherProfile})
 
 		// Checking claude must inspect claude's own private profile, not gateway's signed-out private profile.
 		f.setSignedIn(t, f.private)
@@ -505,7 +508,7 @@ func TestClaudeAuthStatusAssistantScopedNode(t *testing.T) {
 		}
 	}
 	t.Setenv("PERSONA_HOME", workDir)
-	t.Setenv(nodeSessionDirEnv, scopeDir)
+	t.Setenv(usagemeterlocal.NodeSessionDirEnv, scopeDir)
 	t.Setenv("CLAUDE_CONFIG_DIR", scopedClaude)
 	t.Setenv("CODEX_HOME", scopedCodex)
 	scope, err := readNodeSessionScope(f.home, workDir)
@@ -518,7 +521,7 @@ func TestClaudeAuthStatusAssistantScopedNode(t *testing.T) {
 	outsideDir := filepath.Join(f.home, "outside-profile")
 	f.n.claudeStartDir.Store(&outsideDir)
 	writeFile(t, filepath.Join(f.home, ".zshrc"), "export CLAUDE_CONFIG_DIR="+shellQuote(outsideDir)+"\n")
-	f.n.state.put("c-outside", sessionState{Launcher: "claude", ConfigDir: outsideDir})
+	recordtest.Put(f.n.state, "c-outside", recordtest.Row{Launcher: "claude", ConfigDir: outsideDir})
 
 	f.setSignedIn(t, scopedClaude)
 	for _, params := range []map[string]any{
@@ -601,7 +604,7 @@ exit 1
 
 	// Existing conversation recorded in recordedDir: assistant auth_status runs with PERSONA_ASSISTANT=1 and strips
 	// CLAUDE_CONFIG_DIR from merged settings so recordedDir wins over the managed launcher's Env.
-	f.n.state.put("c-managed", sessionState{Launcher: "gwenv", ConfigDir: recordedDir})
+	recordtest.Put(f.n.state, "c-managed", recordtest.Row{Launcher: "gwenv", ConfigDir: recordedDir})
 	f.setSignedIn(t, recordedDir)
 	st, dir := f.call(t, map[string]any{"name": "gwenv", "purpose": "assistant", "conversation": "c-managed"})
 	if st.State != proto.ClaudeLoggedIn || dir != recordedDir {
@@ -641,7 +644,7 @@ exit 1
 		}
 	}
 	t.Setenv("PERSONA_HOME", workDir)
-	t.Setenv(nodeSessionDirEnv, scopeDir)
+	t.Setenv(usagemeterlocal.NodeSessionDirEnv, scopeDir)
 	t.Setenv("CLAUDE_CONFIG_DIR", scopedClaude)
 	t.Setenv("CODEX_HOME", scopedCodex)
 	scope, err := readNodeSessionScope(f.home, workDir)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -28,6 +29,7 @@ type Entry struct {
 	record       wire.MemoryEntry
 	id           string
 	source       string
+	workerShared bool
 	sceneMatched bool
 	where        *proto.AssistantEntryWhere
 	who          *proto.AssistantEntryWho
@@ -60,12 +62,16 @@ func (e Entry) AllSources(allowed func(string) bool) bool {
 	return true
 }
 
-// AtObservation uses the time of a verified local source revision.
-func (e Entry) AtObservation(stamp time.Time) Entry {
-	if !stamp.IsZero() {
-		e.record.UpdatedAt = stamp.UTC().Format(time.RFC3339Nano)
-	}
+// WithVerifiedWorkerShare records a verified grant for display only.
+func (e Entry) WithVerifiedWorkerShare() Entry {
+	e.workerShared = true
 	return e
+}
+
+// SourceTime is when the source was recorded, or zero if the provider gave no time.
+func (e Entry) SourceTime() time.Time {
+	at, _ := time.Parse(time.RFC3339Nano, e.record.UpdatedAt)
+	return at
 }
 
 func (e Entry) SourceRef() string { return e.record.SourceRef }
@@ -73,10 +79,9 @@ func (e Entry) Inferred() bool    { return e.record.Observation }
 func (e Entry) IsStanding() bool  { return e.record.Standing }
 
 // AtSource attaches the authenticated source and the page-level trust decision.
+// Internal source coordinates stay in SourceRef/SourceRefs: they are provenance
+// for the UI and authorization, never text shown to the model or the user.
 func (e Entry) AtSource(source string, tagged, sceneMatched bool) Entry {
-	if e.record.Observation {
-		e.record.Text = inferencePrefix(e.record.SourceRefs) + e.record.Text
-	}
 	e.source, e.sceneMatched = source, sceneMatched && tagged
 	if !tagged {
 		e.record.OriginSpace = UnknownTrack
@@ -127,10 +132,6 @@ func FromWire(w wire.MemoryEntry) (Entry, bool, map[string]int) {
 	if w.Topic == "" && len(w.Subjects) > 0 {
 		w.Topic = w.Subjects[0]
 	}
-	if w.SpeakerVerified != nil {
-		verified := *w.SpeakerVerified
-		w.SpeakerVerified = &verified
-	}
 	// Only the validated applicability blocks survive the wire boundary.
 	w.Where, w.Who, w.When = nil, nil, nil
 	return Entry{record: w, where: where, who: who, when: when}, true, drops
@@ -145,7 +146,7 @@ func (e Entry) domain() string {
 	switch {
 	case e.record.OriginSpace == "health" || slices.Contains(e.record.Categories, "health") || slices.Contains(e.record.Subjects, "track:health"):
 		return "health"
-	case e.record.OriginSpace == "life" || slices.Contains(e.record.Subjects, "track:life") || slices.Contains(e.record.Subjects, "track:portrait"):
+	case slices.Contains(e.record.Subjects, "track:life") || slices.Contains(e.record.Subjects, "track:portrait"):
 		return "life"
 	case slices.Contains(e.record.Subjects, "track:work"):
 		return "work"
@@ -154,7 +155,7 @@ func (e Entry) domain() string {
 }
 
 func (e Entry) Guarded(lang string) string {
-	if e.record.SpeakerVerified == nil || *e.record.SpeakerVerified {
+	if e.record.SpeakerVerified != wire.MemorySpeakerVerifiedFalse {
 		return e.record.Text
 	}
 	l := i18n.Lang(lang)
@@ -278,7 +279,7 @@ func ResolveAssemblyCallerScene(assemblyRole int, memoryRole, space string, spac
 		return wire.MemoryCallerSceneWorkSpace
 	}
 	if sp != "" {
-		if dom == "life" || dom == "personal" || dom == "health" || (dom == "" && (sp == "life" || sp == "personal" || sp == "health")) {
+		if dom == "life" || dom == "personal" || dom == "health" || (dom == "" && sp == "health") {
 			return wire.MemoryCallerSceneOwnerPrivateSpace
 		}
 		return wire.MemoryCallerSceneWorkSpace
@@ -494,12 +495,34 @@ type turnKey struct{}
 
 // WithTurn retains the resolved space on a first turn before the conversation
 // index knows the new session. An empty index result must never widen the scope.
-func WithTurn(ctx context.Context, space, query string) context.Context {
-	return context.WithValue(ctx, turnKey{}, [2]string{space, query})
+type turnFacts struct {
+	space string
+	query string
+	known bool
 }
+
+func WithTurn(ctx context.Context, space, query string) context.Context {
+	return context.WithValue(ctx, turnKey{}, turnFacts{space: space, query: query, known: space != ""})
+}
+
+func WithTurnKnown(ctx context.Context, space string, spaceKnown bool, query string) context.Context {
+	return context.WithValue(ctx, turnKey{}, turnFacts{space: space, query: query, known: space != "" || spaceKnown})
+}
+
 func Turn(ctx context.Context) (string, string) {
-	facts, _ := ctx.Value(turnKey{}).([2]string)
-	return facts[0], facts[1]
+	facts, _ := ctx.Value(turnKey{}).(turnFacts)
+	return facts.space, facts.query
+}
+
+func TurnKnown(ctx context.Context) (string, bool, string) {
+	facts, _ := ctx.Value(turnKey{}).(turnFacts)
+	return facts.space, facts.known, facts.query
+}
+
+// WithTrustedStartContext marks ctx as a personal-memory assembly read so trusted
+// non-outward starts are allowed while Start() is still in flight.
+func WithTrustedStartContext(ctx context.Context) context.Context {
+	return requestrole.WithTrustedStartContext(ctx)
 }
 
 // Searchable requires live, tagged query results. A provider fallback pool
@@ -509,15 +532,21 @@ func (e Entry) Searchable() bool {
 	return e.sceneMatched && r.Status == "active" && e.domain() != "health" && !slices.Contains(r.Subjects, "track:health") && len(r.Categories) == 0
 }
 
-// AutoFact is for authenticated main-conversation owner reads only.
-func (e Entry) AutoFact() bool { return e.automaticFact("", true) }
+// StandaloneWorkflow identifies a provider-local workflow with no archive or project references.
+func (e Entry) StandaloneWorkflow() bool {
+	r := e.record
+	return r.Layer == "" && r.SourceRef == "" && len(r.SourceRefs) == 0 && !r.Observation && e.where == nil && len(r.Subjects) == 0
+}
+
+// AutoFact admits conditional entries only for the main turn, where SelectEntities checks them.
+func (e Entry) AutoFact(main bool) bool { return e.automaticFact("", true, main) }
 
 // WorkerFact requires the authenticated project to match any location grant.
-func (e Entry) WorkerFact(project string) bool { return e.automaticFact(project, false) }
+func (e Entry) WorkerFact(project string) bool { return e.automaticFact(project, false, false) }
 
-func (e Entry) automaticFact(project string, owner bool) bool {
+func (e Entry) automaticFact(project string, owner, main bool) bool {
 	r := e.record
-	if !e.Searchable() || r.Layer != "fact" || r.OriginSpace != "" || r.Standing || e.who != nil || e.when != nil {
+	if !e.Searchable() || r.OriginSpace != "" || r.Standing || e.who != nil || !main && (r.Layer != "fact" || e.when != nil) {
 		return false
 	}
 	w := e.where
@@ -529,4 +558,21 @@ func (e Entry) automaticFact(project string, owner bool) bool {
 	}
 	place := w.Places[0]
 	return place.Kind == proto.AssistantEntryPlaceProject && place.ID != "" && (owner || string(place.ID) == project)
+}
+
+// SharedWorkerFact checks applicability against verified source projects.
+// All explicit project tags must agree, even if one location already matches.
+func (e Entry) SharedWorkerFact(projects []string) bool {
+	for _, tag := range e.record.Subjects {
+		if strings.HasPrefix(strings.TrimPrefix(strings.ToLower(tag), "scope:"), "project:") && !projectIn(projects, tag) {
+			return false
+		}
+	}
+	if !NewScene("", "", projects, "").ForTask().Includes(e) {
+		return false
+	}
+	if len(projects) == 0 {
+		return e.WorkerFact("")
+	}
+	return slices.ContainsFunc(projects, e.WorkerFact)
 }

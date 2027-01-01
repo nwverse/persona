@@ -10,13 +10,15 @@
 // lark_meeting_join, Sound offers a Feishu meeting as before (LarkJoin.tsx), whose card takes the quick start's place
 // meanwhile.
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { ModulePageProps } from "../../../core/module-host";
 import { formatDate, t } from "../../../i18n";
-import { api } from "../../../lib/api";
+import { api, credentialOwner, subscribeCredentialOwner } from "../../../lib/api";
 import type { KBEntry, KBList } from "../../../lib/kb";
+import { shownManager, useChosenManager, useKnownDefault } from "../../../lib/manager-choice";
 import { navigate } from "../../../lib/router";
 import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
 import { PHONE, useMedia } from "../../../lib/viewport";
-import { Button, cx, Dialog, Menu, Spinner, Switch, useMenu, useNow, type MenuItem } from "../../../ui/atoms";
+import { Button, cx, Dialog, IconButton, Menu, Spinner, Switch, useMenu, useNow, type MenuItem } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { DictationWave } from "../../../views/chat/DictationWave";
 import { ONLINE_MEETINGS, projectOnlineMeetings } from "../../../views/meetings/online-meetings-placements";
@@ -37,6 +39,7 @@ import { MeetingsExtensionSections } from "./MeetingsExtensionSections";
 import { OnlineMeetings, useOnlineMeetingsShown } from "./OnlineMeetings";
 import { PhotoButton, PhotoStrip, usePhotosOn } from "./LivePhotos";
 import { RecordingCalendarBadge, TodayMeetingsSection } from "./TodayMeetingsSection";
+import { JumpToLatestButton, useAutoScroll } from "./use-auto-scroll";
 
 const SOURCE_KEY = "persona.meetings.source";
 const TRANSCRIBE_KEY = "persona.meetings.transcribe";
@@ -63,6 +66,14 @@ export function useRecording(): Recording | null {
   return useSyncExternalStore(subscribeRecording, recording, recording);
 }
 
+function useMeetingAuthScope(): { owner: string; manager: string; scope: string } {
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const picked = useChosenManager();
+  const knownDefault = useKnownDefault();
+  const manager = picked ?? (knownDefault || shownManager());
+  return { owner, manager, scope: `${owner}\0${manager}` };
+}
+
 function storedSource(): PageSource {
   const v = localStorage.getItem(SOURCE_KEY);
   return v === "tab" || v === "screen" || v === "lark" ? v : "mic";
@@ -75,7 +86,7 @@ function storedTranscribeMode(deviceSupported: boolean): MeetingTranscriptionMod
   return "device";
 }
 
-export function MeetingsPage() {
+export function MeetingsPage({ onToggleSidebar }: Partial<ModulePageProps> = {}) {
   const rec = useRecording();
   const [prefillTitle, setPrefillTitle] = useState<{ text: string; seq: number } | null>(null);
   const [initialExplainer, setInitialExplainer] = useState<MeetingExplainerStart | undefined>(undefined);
@@ -89,11 +100,25 @@ export function MeetingsPage() {
   const placed = useMemo(() => projectOnlineMeetings(placements, phone ? "compact" : "regular"), [placements, phone]);
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <header className="flex h-14 shrink-0 items-center border-b border-line px-3 sm:px-4">
+      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
+        {onToggleSidebar && (
+          <IconButton
+            icon="sidebar"
+            label={t("app.sidebar")}
+            onClick={onToggleSidebar}
+            className="lg:hidden"
+          />
+        )}
         <h1 className="text-card-title font-semibold text-ink">{t("recording.meet_meetings_title")}</h1>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className={cx("mx-auto flex w-full flex-col gap-4 px-4 py-5", live ? "max-w-5xl" : "max-w-xl")}>
+        <div
+          data-testid={live ? "meeting-live-stage" : undefined}
+          className={cx(
+            "flex w-full flex-col",
+            live ? "gap-3 px-3 py-3 sm:px-5 sm:py-4 lg:h-full lg:min-h-136" : "mx-auto max-w-xl gap-4 px-4 pb-4 pt-5",
+          )}
+        >
           <FinishingNotices />
           <ElsewhereRows list={others} />
           <MeetingsExtensionSections />
@@ -109,13 +134,20 @@ export function MeetingsPage() {
               onExplainerStart={setInitialExplainer}
             />
           )}
+        </div>
+        <div
+          className={cx(
+            "mx-auto flex w-full flex-col gap-4 pb-6",
+            live ? "max-w-6xl border-t border-line/60 px-3 pt-5 sm:px-5" : "max-w-xl px-4",
+          )}
+        >
           <TodayMeetingsSection
             onPrepareRecord={(text) => setPrefillTitle((prev) => ({ text, seq: (prev?.seq ?? 0) + 1 }))}
             refreshKey={refreshKey}
             disabled={Boolean(live)}
           />
           {placed.shown && <OnlineMeetings data-ui-placement={ONLINE_MEETINGS} />}
-          <MeetingList />
+          <MeetingList refreshKey={refreshKey} />
         </div>
       </div>
     </div>
@@ -170,13 +202,56 @@ function QuickStart({
   const titleInputRef = useRef<HTMLInputElement>(null);
   const [source, setSource] = useState<PageSource>(storedSource);
   const [mode, setMode] = useState<MeetingTranscriptionMode>(() => storedTranscribeMode(deviceSupported));
-  const [explainerSupported, setExplainerSupported] = useState(false);
-  const [explainerOn, setExplainerOn] = useState(false);
-  const [explainerContext, setExplainerContext] = useState(() => localStorage.getItem(EXPLAINER_CONTEXT_KEY) ?? "");
+  const { owner, manager, scope } = useMeetingAuthScope();
+  const [assistantState, setAssistantState] = useState<{
+    scope: string;
+    ready: boolean | null;
+    explainerSupported: boolean;
+    explainerOn: boolean;
+    explainerContext: string;
+  }>(() => ({
+    scope,
+    ready: null,
+    explainerSupported: false,
+    explainerOn: false,
+    explainerContext: localStorage.getItem(EXPLAINER_CONTEXT_KEY) ?? "",
+  }));
+  const sameScope = assistantState.scope === scope;
+  const ready = sameScope ? assistantState.ready : null;
+  const explainerSupported = sameScope ? assistantState.explainerSupported : false;
+  const explainerOn = sameScope ? assistantState.explainerOn : false;
+  const explainerContext = sameScope
+    ? assistantState.explainerContext
+    : (localStorage.getItem(EXPLAINER_CONTEXT_KEY) ?? "");
+  const setExplainerOn = (next: boolean) => {
+    setAssistantState((prev) =>
+      prev.scope === scope
+        ? { ...prev, explainerOn: next }
+        : {
+            scope,
+            ready: null,
+            explainerSupported: false,
+            explainerOn: next,
+            explainerContext: localStorage.getItem(EXPLAINER_CONTEXT_KEY) ?? "",
+          },
+    );
+  };
+  const setExplainerContext = (next: string) => {
+    setAssistantState((prev) =>
+      prev.scope === scope
+        ? { ...prev, explainerContext: next }
+        : {
+            scope,
+            ready: null,
+            explainerSupported: false,
+            explainerOn: false,
+            explainerContext: next,
+          },
+    );
+  };
   const explainerTouchedRef = useRef(false);
   const contextTouchedRef = useRef(localStorage.getItem(EXPLAINER_CONTEXT_KEY) !== null);
   const [asking, setAsking] = useState(false);
-  const [ready, setReady] = useState<boolean | null>(null);
   const menu = useMenu();
   const transcribeMenu = useMenu();
   // while the owner has Online meetings on, a hub that joins meetings at any provider lists them there; otherwise the
@@ -207,30 +282,75 @@ function QuickStart({
   }, [prefillTitle]);
   useEffect(() => {
     let live = true;
+    const ac = new AbortController();
+    const requestOwner = owner;
+    const requestManager = manager;
+    const targetScope = scope;
+    const savedContext = localStorage.getItem(EXPLAINER_CONTEXT_KEY);
+    explainerTouchedRef.current = false;
+    contextTouchedRef.current = savedContext !== null;
+    setAssistantState((prev) =>
+      prev.scope === targetScope
+        ? prev
+        : {
+            scope: targetScope,
+            ready: null,
+            explainerSupported: false,
+            explainerOn: false,
+            explainerContext: savedContext ?? "",
+          },
+    );
     api<{
       meeting_transcription_ready?: boolean;
       meeting_live_explainer?: boolean;
       meeting_live_explainer_context?: string;
-    }>("/assistant").then(
+    }>("/assistant", { signal: ac.signal, dedupe: false }).then(
       (r) => {
-        if (!live || !r) return;
-        setReady(r.meeting_transcription_ready ?? null);
-        if (typeof r.meeting_live_explainer === "boolean") {
-          setExplainerSupported(true);
-          if (!explainerTouchedRef.current) {
-            setExplainerOn(r.meeting_live_explainer);
-          }
+        if (
+          !live ||
+          ac.signal.aborted ||
+          !r ||
+          credentialOwner() !== requestOwner ||
+          shownManager() !== requestManager
+        ) {
+          return;
         }
-        if (!contextTouchedRef.current && typeof r.meeting_live_explainer_context === "string" && r.meeting_live_explainer_context) {
-          setExplainerContext(r.meeting_live_explainer_context);
-        }
+        setAssistantState((prev) => {
+          const base =
+            prev.scope === targetScope
+              ? prev
+              : {
+                  scope: targetScope,
+                  ready: null,
+                  explainerSupported: false,
+                  explainerOn: false,
+                  explainerContext: savedContext ?? "",
+                };
+          const hasExplainer = typeof r.meeting_live_explainer === "boolean";
+          const nextExplainerOn =
+            hasExplainer && !explainerTouchedRef.current ? r.meeting_live_explainer! : base.explainerOn;
+          const nextContext =
+            !contextTouchedRef.current &&
+            typeof r.meeting_live_explainer_context === "string" &&
+            r.meeting_live_explainer_context
+              ? r.meeting_live_explainer_context
+              : base.explainerContext;
+          return {
+            scope: targetScope,
+            ready: r.meeting_transcription_ready ?? null,
+            explainerSupported: hasExplainer ? true : base.explainerSupported,
+            explainerOn: nextExplainerOn,
+            explainerContext: nextContext,
+          };
+        });
       },
       () => {},
     );
     return () => {
       live = false;
+      ac.abort();
     };
-  }, []);
+  }, [scope, owner, manager]);
   const effectiveMode: MeetingTranscriptionMode = deviceSupported ? mode : "hub";
   const support = sourceSupport();
   const deviceSource: MeetingSource = source === "lark" ? "mic" : source;
@@ -473,34 +593,59 @@ function QuickStart({
 function LiveMeeting({ rec, initialExplainer }: { rec: Recording; initialExplainer?: MeetingExplainerStart }) {
   const [ending, setEnding] = useState(false);
   const [followUp, setFollowUp] = useState<JustMeRef | null>(null);
-  const [defaultAskPrefs, setDefaultAskPrefs] = useState<{
-    explainerSupported?: boolean;
-    enabled?: boolean;
-    mode?: "direct" | "main_chat";
-  }>({});
+  const { owner, manager, scope } = useMeetingAuthScope();
+  const [askPrefsState, setAskPrefsState] = useState<{
+    scope: string;
+    prefs: {
+      explainerSupported?: boolean;
+      enabled?: boolean;
+      mode?: "direct" | "main_chat";
+    };
+  }>(() => ({ scope, prefs: {} }));
+  const defaultAskPrefs = askPrefsState.scope === scope ? askPrefsState.prefs : {};
   const photosOn = usePhotosOn();
   const justMeOn = useJustMeOn();
   const active = rec.phase === "recording" || rec.phase === "paused";
 
   useEffect(() => {
     let alive = true;
-    api<{ meeting_live_explainer?: boolean; meeting_private_ask_enabled?: boolean; meeting_private_ask_mode?: string }>("/assistant").then(
+    const ac = new AbortController();
+    const requestOwner = owner;
+    const requestManager = manager;
+    const targetScope = scope;
+    setAskPrefsState((prev) => (prev.scope === targetScope ? prev : { scope: targetScope, prefs: {} }));
+    api<{ meeting_live_explainer?: boolean; meeting_private_ask_enabled?: boolean; meeting_private_ask_mode?: string }>(
+      "/assistant",
+      { signal: ac.signal, dedupe: false },
+    ).then(
       (r) => {
-        if (!alive || !r) return;
-        setDefaultAskPrefs({
-          ...(typeof r.meeting_live_explainer === "boolean" ? { explainerSupported: true } : {}),
-          ...(typeof r.meeting_private_ask_enabled === "boolean" ? { enabled: r.meeting_private_ask_enabled } : {}),
-          ...(r.meeting_private_ask_mode === "direct" || r.meeting_private_ask_mode === "main_chat"
-            ? { mode: r.meeting_private_ask_mode }
-            : {}),
+        if (
+          !alive ||
+          ac.signal.aborted ||
+          !r ||
+          credentialOwner() !== requestOwner ||
+          shownManager() !== requestManager
+        ) {
+          return;
+        }
+        setAskPrefsState({
+          scope: targetScope,
+          prefs: {
+            ...(typeof r.meeting_live_explainer === "boolean" ? { explainerSupported: true } : {}),
+            ...(typeof r.meeting_private_ask_enabled === "boolean" ? { enabled: r.meeting_private_ask_enabled } : {}),
+            ...(r.meeting_private_ask_mode === "direct" || r.meeting_private_ask_mode === "main_chat"
+              ? { mode: r.meeting_private_ask_mode }
+              : {}),
+          },
         });
       },
       () => {},
     );
     return () => {
       alive = false;
+      ac.abort();
     };
-  }, []);
+  }, [scope, owner, manager]);
 
   const companion = useMeetingCompanionLive(rec.id, active, {
     explainerSupported: defaultAskPrefs.explainerSupported ?? Boolean(initialExplainer),
@@ -510,77 +655,137 @@ function LiveMeeting({ rec, initialExplainer }: { rec: Recording; initialExplain
     privateAskMode: defaultAskPrefs.mode,
   });
 
-  const shown = [...rec.lines.slice(-16), ...(rec.interim ? [{ ...rec.interim, n: -1 }] : [])];
+  const shown = [...rec.lines, ...(rec.interim ? [{ ...rec.interim, n: -1 }] : [])];
+  const lastLine = rec.lines.at(-1);
+  const captionsKey = `${rec.lines.length}:${lastLine?.n ?? ""}:${lastLine?.start ?? ""}:${lastLine?.text ?? ""}|${rec.interim?.start ?? ""}:${rec.interim?.text ?? ""}`;
+  const captionsScroll = useAutoScroll({ contentKey: captionsKey, resetKey: rec.id });
   const paused = rec.phase === "paused";
   const privateAskVisible = justMeOn && companion.privateAskEnabled;
-  const companionColumnVisible = companion.explainerSupported || companion.explanations.length > 0 || privateAskVisible;
+  const explainerVisible = companion.explainerSupported || companion.explanations.length > 0;
 
   return (
-    <section data-testid="meeting-live" data-phase={rec.phase} className="flex flex-col gap-3 rounded-card bg-surface p-4 shadow-card">
-      <div className="flex min-w-0 items-center gap-2">
-        <span className={cx("size-2 shrink-0 rounded-full", paused ? "bg-ink-3" : "bg-red")} />
-        <span className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink">{rec.title || t("recording.meet_meeting_now")}</span>
-        <span className="shrink-0 text-meta text-ink-2 tabular-nums">{liveClock(rec.seconds * 1000)}</span>
-      </div>
-      <div className="flex min-w-0 items-center gap-2">
-        <div className="flex flex-wrap items-center gap-1.5 text-label">
-          <span className="rounded-full bg-field px-2 py-0.5 text-ink-2">{sourceWords(rec.source, sourceSupport()).label}</span>
-          {rec.transcription === "device" && <span className="rounded-full bg-field px-2 py-0.5 text-ink-2">{t("recording.meet_on_device_mac")}</span>}
-          {rec.source !== "mic" && !rec.shared && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_no_shared_sound")}</span>}
-          {rec.link !== "live" && rec.phase !== "starting" && (
-            <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">
-              {rec.transcription === "device" ? t("recording.meet_link_down_device") : t("recording.meet_link_down")}
-            </span>
-          )}
-          {rec.problem && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_transcription_problem")}</span>}
-          {rec.error && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_transcription_stopped")}</span>}
+    <section
+      data-testid="meeting-live"
+      data-phase={rec.phase}
+      className="flex min-w-0 flex-col gap-3 rounded-card border border-line bg-surface p-3.5 shadow-card sm:p-4 lg:min-h-0 lg:flex-1"
+    >
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className={cx("size-2 shrink-0 rounded-full", paused ? "bg-ink-3" : "bg-red")} />
+          <span className="min-w-0 truncate text-card-title font-semibold text-ink">{rec.title || t("recording.meet_meeting_now")}</span>
+          <span className="shrink-0 text-meta text-ink-2 tabular-nums">{liveClock(rec.seconds * 1000)}</span>
         </div>
-        {/* what the microphone hears, the dictation bar's wave: a level, never a progress bar */}
-        <DictationWave level={meterLevel} paused={paused || rec.phase === "starting"} />
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 text-label">
+            <span className="rounded-full bg-field px-2 py-0.5 text-ink-2">{sourceWords(rec.source, sourceSupport()).label}</span>
+            {rec.transcription === "device" && <span className="rounded-full bg-field px-2 py-0.5 text-ink-2">{t("recording.meet_on_device_mac")}</span>}
+            {rec.source !== "mic" && !rec.shared && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_no_shared_sound")}</span>}
+            {rec.link !== "live" && rec.phase !== "starting" && (
+              <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">
+                {rec.transcription === "device" ? t("recording.meet_link_down_device") : t("recording.meet_link_down")}
+              </span>
+            )}
+            {rec.problem && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_transcription_problem")}</span>}
+            {rec.error && <span className="rounded-full bg-orange-tint px-2 py-0.5 text-orange">{t("recording.meet_transcription_stopped")}</span>}
+          </div>
+          {/* what the microphone hears, the dictation bar's wave: a level, never a progress bar */}
+          <DictationWave level={meterLevel} paused={paused || rec.phase === "starting"} />
+        </div>
       </div>
-      <MeetingReminder rec={rec} onEnd={() => setEnding(true)} />
+      <div className="shrink-0 empty:hidden">
+        <MeetingReminder rec={rec} onEnd={() => setEnding(true)} />
+      </div>
 
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
-        <div className={cx("flex min-w-0 flex-col gap-2.5 rounded-card border border-line bg-inset/40 p-3", companionColumnVisible ? "lg:col-span-5" : "lg:col-span-12")}>
-          <h3 className="text-meta font-semibold text-ink">{t("recording.meet_captions_title")}</h3>
-          <div data-testid="meeting-captions" className="flex max-h-96 min-h-24 flex-col gap-1.5 overflow-y-auto">
-            {shown.length === 0 ? (
-              <p className="text-meta text-ink-3">{t("recording.meet_live_empty")}</p>
-            ) : (
-              shown.map((l) => (
-                <p key={`${l.n ?? "c"}:${l.start}`} className={cx("flex gap-2 text-meta leading-relaxed", l.n === -1 ? "text-ink-3" : "text-ink")}>
-                  <span className="w-10 shrink-0 text-label text-ink-3 tabular-nums">{liveClock(l.start * 1000)}</span>
-                  <span className="min-w-0">{l.text}</span>
-                </p>
-              ))
+      <div
+        data-testid="meeting-live-workbench"
+        data-side-chat={privateAskVisible ? "open" : "hidden"}
+        data-explainer={explainerVisible ? "open" : "hidden"}
+        className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 lg:flex-row lg:items-stretch"
+      >
+        <div
+          data-testid="meeting-reading-area"
+          className={cx(
+            "grid min-h-0 min-w-0 flex-1 grid-cols-1 gap-3",
+            explainerVisible && "lg:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)]",
+          )}
+        >
+          <div
+            data-testid="meeting-captions-panel"
+            className="flex min-h-0 min-w-0 flex-col overflow-clip rounded-card border border-line bg-inset/40"
+          >
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line/80 px-4 py-2.5">
+              <h3 className="truncate text-card-title font-semibold text-ink">{t("recording.meet_captions_title")}</h3>
+              {rec.lines.length > 0 && (
+                <span className="shrink-0 rounded-full bg-field px-2 py-0.5 text-submeta text-ink-3 tabular-nums">
+                  {rec.lines.length}
+                </span>
+              )}
+            </div>
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              <div
+                ref={captionsScroll.scrollRef}
+                onScroll={captionsScroll.onScroll}
+                data-testid="meeting-captions"
+                className="min-h-64 max-h-96 flex-1 overflow-y-auto px-4 py-3 lg:min-h-0 lg:max-h-none"
+              >
+                <div ref={captionsScroll.contentRef} className="flex flex-col gap-2.5">
+                  {shown.length === 0 ? (
+                    <p className="text-meta leading-relaxed text-ink-3">{t("recording.meet_live_empty")}</p>
+                  ) : (
+                    shown.map((l) => (
+                      <p
+                        key={`${l.n ?? "c"}:${l.start}`}
+                        className={cx(
+                          "flex items-baseline gap-3 text-[length:var(--chat-body)] leading-relaxed",
+                          l.n === -1 ? "italic text-ink-2" : "text-ink",
+                        )}
+                      >
+                        <span className="w-12 shrink-0 font-mono text-label text-ink-3 tabular-nums">{liveClock(l.start * 1000)}</span>
+                        <span className="min-w-0 flex-1 break-words">{l.text}</span>
+                      </p>
+                    ))
+                  )}
+                </div>
+              </div>
+              <JumpToLatestButton
+                visible={captionsScroll.paused}
+                hasNew={captionsScroll.hasNew}
+                onClick={captionsScroll.jumpToLatest}
+                testId="meeting-captions-jump-latest"
+              />
+            </div>
+            {photosOn && (
+              <div className="shrink-0 px-4 pb-3 empty:hidden">
+                <PhotoStrip rec={rec} />
+              </div>
             )}
           </div>
-          {photosOn && <PhotoStrip rec={rec} />}
-        </div>
 
-        {companionColumnVisible && (
-          <div className="flex min-w-0 flex-col gap-3 lg:col-span-7">
+          {explainerVisible && (
             <LiveExplainer
               companion={companion}
               disabled={rec.phase === "starting"}
               canFollowUp={privateAskVisible}
               onFollowUp={(ref) => setFollowUp(ref)}
+              className="lg:h-full lg:min-h-0"
             />
-            {privateAskVisible && (
-              <LiveAsk
-                rec={rec}
-                enabled={companion.privateAskEnabled}
-                mode={companion.privateAskMode}
-                followUp={followUp}
-                onClearFollowUp={() => setFollowUp(null)}
-                onAfterSend={companion.refreshNow}
-              />
-            )}
-          </div>
+          )}
+        </div>
+
+        {privateAskVisible && (
+          <LiveAsk
+            rec={rec}
+            enabled={companion.privateAskEnabled}
+            mode={companion.privateAskMode}
+            followUp={followUp}
+            onClearFollowUp={() => setFollowUp(null)}
+            onAfterSend={companion.refreshNow}
+            className="w-full shrink-0 lg:w-80 2xl:w-96"
+          />
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-line/80 pt-3">
         <Button tone="secondary" icon="flag" testId="meeting-bookmark" onClick={bookmark} disabled={rec.phase === "starting"}>{t("recording.meet_bookmark")}</Button>
         <Button tone="secondary" icon={paused ? "play" : "pause"} testId="meeting-pause" onClick={() => pauseRecording(!paused)} disabled={rec.phase === "starting"}>
           {paused ? t("recording.meet_resume") : t("recording.meet_pause")}
@@ -649,19 +854,55 @@ function EndedMeeting({ rec }: { rec: Recording }) {
   );
 }
 
-function MeetingList() {
-  const [items, setItems] = useState<KBEntry[] | null>(null);
+function MeetingList({ refreshKey }: { refreshKey?: string | number }) {
+  const { owner, manager, scope } = useMeetingAuthScope();
+  const [data, setData] = useState<{ scope: string; items: KBEntry[] | null }>(() => ({ scope, items: null }));
+  const items = data.scope === scope ? data.items : null;
   const now = useNow(60_000, true);
   useEffect(() => {
     let live = true;
-    api<KBList>("/kb/recordings").then(
-      (r) => live && setItems((r.items ?? []).filter((x) => x.recording_kind === "meeting")),
-      () => live && setItems([]),
+    let seq = 0;
+    const ac = new AbortController();
+    const requestSeq = ++seq;
+    const requestOwner = owner;
+    const requestManager = manager;
+    const targetScope = scope;
+    setData((prev) => (prev.scope === targetScope ? prev : { scope: targetScope, items: null }));
+    api<KBList>("/kb/recordings", { signal: ac.signal, dedupe: false }).then(
+      (r) => {
+        if (
+          !live ||
+          ac.signal.aborted ||
+          requestSeq !== seq ||
+          credentialOwner() !== requestOwner ||
+          shownManager() !== requestManager
+        ) {
+          return;
+        }
+        setData({ scope: targetScope, items: (r.items ?? []).filter((x) => x.recording_kind === "meeting") });
+      },
+      () => {
+        if (
+          !live ||
+          ac.signal.aborted ||
+          requestSeq !== seq ||
+          credentialOwner() !== requestOwner ||
+          shownManager() !== requestManager
+        ) {
+          return;
+        }
+        setData((prev) => ({
+          scope: targetScope,
+          items: prev.scope === targetScope && prev.items !== null ? prev.items : [],
+        }));
+      },
     );
     return () => {
       live = false;
+      seq += 1;
+      ac.abort();
     };
-  }, []);
+  }, [scope, owner, manager, refreshKey]);
   if (!items) return null;
   return (
     <section className="flex flex-col gap-1.5">

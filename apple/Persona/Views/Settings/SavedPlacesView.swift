@@ -289,19 +289,14 @@ struct SavedPlaceEditor: View {
 
     /// A search field like the sidebar's: suggestions follow what is typed, the Search key looks further.
     private var searchField: some View {
-        HStack(spacing: Theme.Space.s) {
-            ThemedIcon(Theme.Icon.search).foregroundStyle(.secondary).accessibilityHidden(true)
-            TextField("Search for an Address or Place", text: $query)
-                .submitLabel(.search)
-                .autocorrectionDisabled()
-                .onSubmit { Task { await search() } }
-                .accessibilityIdentifier("saved-place-search")
-            if !query.isEmpty {
-                Button { query = "" } label: { ThemedIcon(Theme.Icon.clear).foregroundStyle(.tertiary) }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear Search")
-            }
-        }
+        SearchCapsuleField(
+            prompt: String(localized: "Search for an Address or Place"),
+            text: $query,
+            surface: .plain(adaptBeautifulUI: true),
+            iconHiddenFromAccessibility: true,
+            fieldID: "saved-place-search",
+            onSubmit: { Task { await search() } }
+        )
     }
 
     private func candidate(_ title: String, detail: String?) -> some View {
@@ -449,22 +444,26 @@ struct SavedPlaceEditor: View {
     private(set) var found: [MKLocalSearchCompletion] = []
     /// The last query couldn't be completed (offline, too many requests): the editor says the search couldn't run.
     private(set) var failed = false
-    @ObservationIgnored private let completer = MKLocalSearchCompleter()
+    @ObservationIgnored private var completerLoaded = false
+    @ObservationIgnored private lazy var completer: MKLocalSearchCompleter = {
+        completerLoaded = true
+        let c = MKLocalSearchCompleter()
+        c.delegate = self
+        c.resultTypes = [.address, .pointOfInterest]
+        return c
+    }()
 
     /// As many as fit above the keyboard on a phone.
     private static let shown = 6
 
-    override init() {
-        super.init()
-        completer.delegate = self
-        completer.resultTypes = [.address, .pointOfInterest]
-    }
+    /// True once the underlying `MKLocalSearchCompleter` has been created lazily by a non-empty query.
+    var hasCreatedCompleter: Bool { completerLoaded }
 
     func update(_ query: String, near region: MKCoordinateRegion?) {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         failed = false
         guard !q.isEmpty else {
-            completer.cancel()
+            if completerLoaded { completer.cancel() }
             found = []
             return
         }

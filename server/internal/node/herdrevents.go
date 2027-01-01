@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
@@ -31,10 +32,6 @@ func newHerdrEvents() *herdrEvents { return &herdrEvents{Events: termherdr.NewEv
 
 func (e *herdrEvents) isLive() bool { return e.Events.IsLive() }
 
-func nextChange(ctx context.Context, tick <-chan time.Time, sigs map[string]*watcherSignals, listed time.Time) (map[string]bool, bool) {
-	return termherdr.NextChange(ctx, tick, sigs, listed)
-}
-
 // watchHerdr keeps the Herdr event subscription open; the loop is the extracted
 // core, the Node supplies hosts/panes/logging.
 func (n *Node) watchHerdr(ctx context.Context) {
@@ -43,10 +40,9 @@ func (n *Node) watchHerdr(ctx context.Context) {
 
 // livePanes are the herdr panes of the last snapshot's agents, sorted.
 func (n *Node) livePanes() []string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	panes := make([]string, 0, len(n.agents))
-	for _, a := range n.agents {
+	v := n.panes.View()
+	panes := make([]string, 0, v.AgentCount())
+	for _, a := range v.Agents() {
 		if a.PaneID != "" && n.hosts.Ref(a.PaneID).Kind == host.Herdr && !slices.Contains(panes, a.PaneID) {
 			panes = append(panes, a.PaneID)
 		}
@@ -70,7 +66,7 @@ func (n *Node) hostDue(kind string, last time.Time, kicked bool) bool {
 	if !ok {
 		// TmuxHost supplies no inventory. Its empty tick would supersede a
 		// switch probe every second. Native CLI discovery still runs each tick.
-		_, passive := n.hosts.Get(kind).(*tmuxHost)
+		_, passive := n.hosts.Get(kind).(*termhost.TmuxHost)
 		return !passive || last.IsZero() || kicked
 	}
 	return termherdr.HostDue(sig, last, kicked, n.hostHasTraex(kind))
@@ -79,9 +75,7 @@ func (n *Node) hostDue(kind string, last time.Time, kicked bool) bool {
 // hostHasTraex reports whether the host's last snapshot holds a live compatible
 // CLI agent whose spinner title emits no event.
 func (n *Node) hostHasTraex(kind string) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, a := range n.agents {
+	for _, a := range n.panes.View().Agents() {
 		if a.Agent == traexAgent && n.hosts.Ref(a.PaneID).Kind == kind {
 			return true
 		}

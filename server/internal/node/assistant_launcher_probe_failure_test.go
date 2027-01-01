@@ -4,6 +4,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -13,6 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,12 +32,15 @@ func TestAssistantLauncherProbeFailureClosesStart(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := cliTest(t)
 			n := f.n
-			n.home, n.managed.byID = os.Getenv("HOME"), map[string]map[string]proto.ManagedLauncher{"listed": {}}[tc.listed]
-			old := launcherProbeTimeout
-			if tc.name == "timeout" {
-				launcherProbeTimeout = 100 * time.Millisecond
+			n.home = os.Getenv("HOME")
+			if tc.listed == "listed" {
+				setManagedEntries(n, map[string]proto.ManagedLauncher{"listed": {}})
 			}
-			t.Cleanup(func() { launcherProbeTimeout = old })
+			if tc.name == "timeout" {
+				old := localShell
+				localShell = launchers.NewShell(launcherShellOutput, 100*time.Millisecond)
+				t.Cleanup(func() { localShell = old })
+			}
 			writeFile(t, filepath.Join(n.home, ".zshrc"), tc.rc+"\n")
 			settleFile(t, filepath.Join(n.home, ".zshrc"))
 			refused := func(err error, start bool) { // start: a start's step, whose timeout sent nothing and may go again (#34479)
@@ -47,14 +54,14 @@ func TestAssistantLauncherProbeFailureClosesStart(t *testing.T) {
 			}
 			for _, resume := range []bool{false, true} {
 				for _, asked := range []string{"", "default", "legacy", t.TempDir()} {
-					got, err := n.assistantProfileSelection(t.Context(), "", "probe_failure", asked, resume)
+					got, err := n.selectProfile(t.Context(), "", "probe_failure", asked, resume)
 					refused(err, true)
 					if got != "" {
 						t.Fatalf("failed probe selected %q", got)
 					}
 				}
 			}
-			authGot, _, err := n.assistantAuthProfile(t.Context(), "probe_failure", "", "")
+			authGot, _, err := n.authProfile(t.Context(), "probe_failure", "", "")
 			if refused(err, true); authGot != "" {
 				t.Fatalf("auth selected %q", authGot)
 			}
@@ -103,7 +110,7 @@ func TestAssistantLauncherProbeCallerStopsWaiting(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
-				got, err := n.assistantProfileSelection(ctx, "", "probe_failure", "", false)
+				got, err := n.selectProfile(ctx, "", "probe_failure", "", false)
 				if got != "" {
 					err = errors.New("failed probe selected a profile")
 				}
@@ -118,7 +125,7 @@ func TestAssistantLauncherProbeCallerStopsWaiting(t *testing.T) {
 				t.Errorf("caller failure = %v, want %v", err, want)
 			}
 			writeFile(t, release, "release\n")
-			got, err := n.assistantProfileSelection(t.Context(), "", "probe_failure", "", false)
+			got, err := n.selectProfile(t.Context(), "", "probe_failure", "", false)
 			if err != nil || got != profile {
 				t.Fatalf("probe did not recover: %q, %v", got, err)
 			}
@@ -141,7 +148,7 @@ func TestLauncherProbeFailureIsNotCached(t *testing.T) {
 	if agent, err := n.launcherModelCheck(t.Context(), "probe_failure", "test-model"); agent != "" || err == nil || !strings.Contains(err.Error(), "probe did not answer") {
 		t.Fatalf("model probe failure: %q, %v", agent, err)
 	}
-	first, _ := n.launcherProbeCached(t.Context(), "probe_failure")
+	first, _ := n.launcherConfig().ProbeCached(t.Context(), "probe_failure", n.keptProbe)
 	if first.Error == "" || first.Agent != "" {
 		t.Fatalf("failed discovery = %+v", first)
 	}
@@ -151,25 +158,25 @@ func TestLauncherProbeFailureIsNotCached(t *testing.T) {
 	if agent, err := n.launcherModelCheck(t.Context(), "probe_failure", "test-model"); agent != "claude" || err != nil {
 		t.Fatalf("model probe failure was cached: %q, %v", agent, err)
 	}
-	second, _ := n.launcherProbeCached(t.Context(), "probe_failure")
+	second, _ := n.launcherConfig().ProbeCached(t.Context(), "probe_failure", n.keptProbe)
 	if second.Error != "" || second.Agent != "claude" {
 		t.Fatalf("failure was cached: %+v", second)
 	}
-	got, err := n.assistantProfileSelection(t.Context(), "", "probe_failure", "", false)
+	got, err := n.selectProfile(t.Context(), "", "probe_failure", "", false)
 	want := filepath.Join(n.dir, "profiles", "probe_failure")
 	if err != nil || got != want {
 		t.Fatalf("successful probe with no profile: %q, %v; want %q", got, err, want)
 	}
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	if got, err := n.assistantProfileSelection(canceled, "", "probe_failure", "", false); got != "" || !errors.Is(err, context.Canceled) {
+	if got, err := n.selectProfile(canceled, "", "probe_failure", "", false); got != "" || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled caller reused cached profile: %q, %v", got, err)
 	}
 	if agent, err := n.assistantAgent(canceled, "probe_failure"); agent != "" || err == nil {
 		t.Fatalf("canceled caller reused cached agent: %q, %v", agent, err)
 	}
 	id := sendFirst(t, f, map[string]any{"launcher": "probe_failure", "cwd": filepath.Join(n.dir, "assistant"), "text": "hello", "model_fingerprint": "probe-test"})
-	if st, _ := n.state.get(id); st.ConfigDir != want {
+	if st, _ := recordtest.Get(n.state, id); st.ConfigDir != want {
 		t.Fatalf("successful empty profile started in %q, want %q", st.ConfigDir, want)
 	}
 }
@@ -210,15 +217,15 @@ func TestLauncherProbeMissingCommandAndShellFailures(t *testing.T) {
 						writeFile(t, filepath.Join(home, rc), tc.rc+"\n")
 					}
 					n := &Node{home: home}
-					_, err := n.launcherProbe(t.Context(), "probe_missing")
+					_, err := n.launcherConfig().Probe(t.Context(), "probe_missing")
 					if tc.status == 0 {
-						if !errors.Is(err, errProbeUnseen) {
-							t.Fatalf("completed probe = %v, want errProbeUnseen", err)
+						if !errors.Is(err, usagequota.ErrProbeUnseen) {
+							t.Fatalf("completed probe = %v, want usagequota.ErrProbeUnseen", err)
 						}
 						return
 					}
 					var exit *exec.ExitError
-					if errors.Is(err, errProbeUnseen) || !errors.As(err, &exit) || exit.ExitCode() != tc.status {
+					if errors.Is(err, usagequota.ErrProbeUnseen) || !errors.As(err, &exit) || exit.ExitCode() != tc.status {
 						t.Fatalf("failed probe = %v, want exit status %d", err, tc.status)
 					}
 				})
@@ -230,8 +237,24 @@ func TestLauncherProbeMissingCommandAndShellFailures(t *testing.T) {
 func TestAssistantResumeLauncherProbeFailurePreservesSelection(t *testing.T) {
 	n := kindTestNode(t)
 	cachedAssistantProbe(t, "broken", proto.LauncherDetail{Error: "probe failed"})
-	got, switched, err := n.assistantResumeLauncher(t.Context(), claudeConversation, "broken", sessionState{Launcher: "claude"})
+	got, switched, err := n.assistantResumeLauncher(t.Context(), claudeConversation, "broken", recordtest.View(t, claudeConversation, recordtest.Row{Launcher: "claude"}))
 	if got != "" || switched || err == nil || !strings.Contains(err.Error(), "probe did not answer") {
 		t.Fatalf("failed probe changed launcher: %q, %v, %v", got, switched, err)
 	}
+}
+
+func sendFirst(t *testing.T, f *cliFixture, params map[string]any) string {
+	t.Helper()
+	answer, err := nodeCall(t, f.n, "assistant.send", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(answer, &res); err != nil || res.SessionID == "" {
+		t.Fatalf("send: %s (%v)", answer, err)
+	}
+	f.idle(t, res.SessionID)
+	return res.SessionID
 }

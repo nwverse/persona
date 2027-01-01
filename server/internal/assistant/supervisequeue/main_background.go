@@ -7,21 +7,21 @@ import (
 
 // Which messages into the main conversation may wait for the owner instead of starting a round there. With
 // assistant.main_background_holds_turn on (off by default) a background message into the main conversation waits
-// beside the chat (relayState.Later, as a conversation_send with wake: false is kept) and goes in with the owner's own
+// beside the chat (relay.Ledger.KeepQuiet, as a conversation_send with wake: false is kept) and goes in with the owner's own
 // next message there. Nothing is lost: the message is delivered, only not on a turn of its own.
 //
 // The policy is a pure function of what the message says of itself — no store, no clock — so the caller decides before
 // it sends anything. Everything a hold would cost the owner is sent at once:
 //
-//   - a message that waits on a decision (relayMsg.Urgent: needs_you, an ask, an escalated or failed start, a stuck
+//   - a message that waits on a decision (relay.Message.Urgent: needs_you, an ask, an escalated or failed start, a stuck
 //     task), an urgent conversation_send relay (relaypriority.IsUrgent(msg.Priority, false)), a quiet task's needs /
 //     interrupted / failed notice, and a spawned conversation's failed notice: the supervisor has to act on it whether
 //     the owner is there or not;
-//   - a message carrying the owner's own words (relayMsg.Quote, Handover) or answering them (Answers, Interject);
-//   - the owner's own answer to a card (relayMsg.Owner);
-//   - a card relay (relayMsg.Card, routed or standalone): an agent is blocked on that card, and its rung's ladder
+//   - a message carrying the owner's own words (relay.Message.Quote, Handover) or answering them (Answers, Interject);
+//   - the owner's own answer to a card (relay.Message.Owner);
+//   - a card relay (relay.Message.Card, routed or standalone): an agent is blocked on that card, and its rung's ladder
 //     reminders race the hold, so a card keeps today's delivery;
-//   - a delivery-tracked supervision digest (relayMsg.TodoDeliveryID != "", or structured signals with todo_deliveries
+//   - a delivery-tracked supervision digest (relay.Message.TodoDeliveryID != "", or structured signals with todo_deliveries
 //     or task_result_id, exempted in holdMainBackground via HasDeliveryTrackedSignal): it stays on the durable
 //     queue/transcript path so outbox replay fencing and deferred task-result delivery outcomes are recorded accurately;
 //   - and any tool not named here, so a message kind added later reaches the owner as it does today.
@@ -36,7 +36,7 @@ var heldBackgroundTools = []string{
 }
 
 // HoldsMainTurn reports whether a message into the main conversation is background work that may wait for the owner:
-// tool, state and card are relayMsg.Tool, .State and .Card, and the flags are relayMsg's Urgent, whether it carries the
+// tool, state and card are relay.Message.Tool, .State and .Card, and the flags are relay.Message's Urgent, whether it carries the
 // owner's own words (Quote, Handover), whether it answers them (Answers) or is a decision reply to them (Interject),
 // and whether it is the owner's own answer (Owner).
 func HoldsMainTurn(tool, state, card string, urgent, ownerWords, answers, interject, owner bool) bool {

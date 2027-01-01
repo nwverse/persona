@@ -161,7 +161,7 @@ func RowSafeIdle(row proto.Session) bool {
 	if row.State == proto.StateWorking || row.State == proto.StateNeedsYou {
 		return false
 	}
-	if row.PendingInteractions > 0 || len(row.Queued) > 0 {
+	if row.PendingInteractions > 0 || proto.HasQueuedInput(row) {
 		return false
 	}
 	if row.BackgroundWorking || row.BackgroundWaiting || len(row.Background) > 0 || row.WokeByTask || row.Loop != nil {
@@ -180,10 +180,9 @@ func RowSafeIdle(row proto.Session) bool {
 	return true
 }
 
-// skipPreInputCommand reports whether the pre-input text is a bare control
-// command (/compact, /clear, …) or carries images, which must not trigger the
-// idle compaction gate.
-func skipPreInputCommand(text string, images int) bool {
+// SkipIdleInput reports whether an input never waits for a compaction: an empty
+// one, or a bare control command (/compact, /clear, …) without images.
+func SkipIdleInput(text string, images int) bool {
 	if images > 0 {
 		return false
 	}

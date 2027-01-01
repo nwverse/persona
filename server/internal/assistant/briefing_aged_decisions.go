@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -24,10 +25,10 @@ func (s *Service) agedDecisionBrief(ctx context.Context, now time.Time) string {
 			continue
 		}
 		t, ok := s.todoNow(w.todo)
-		if !ok || t.Supervision.state(t) != reviewNeedsUser || !decisionOpen(a, t) {
+		if !ok || t.Supervision.StateOf(t) != todobook.ReviewNeedsUser || !a.Open(taskFacts(t)) {
 			continue
 		}
-		if dismissed, err := s.decisionDismissed(ctx, t); dismissed || err != nil {
+		if dismissed, err := s.dismissals.Dismissed(ctx, t.ID, currentDecisionReview(t)); dismissed || err != nil {
 			continue
 		}
 		agedSeen[w.todo] = struct{}{}

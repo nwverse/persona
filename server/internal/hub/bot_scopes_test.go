@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 // A bot uses the established personal-Agent scopes and device roles; no new chat route or broader credential is introduced.
@@ -27,13 +28,13 @@ func TestRegisteredBotEndpointKeepsAgentScopesAndDeviceRoles(t *testing.T) {
 		{http.MethodPost, extwire.ScopeAgentsControl},
 	} {
 		r := httptest.NewRequest(tc.method, messages, nil)
-		if got := h.scopedDeviceRoute(r); got != tc.scope {
+		if got := httpauth.ScopedDeviceRoute(h.apiMux, r); got != tc.scope {
 			t.Errorf("%s scope %q, want %q", tc.method, got, tc.scope)
 		}
-		if allowed(principal{Role: roleAnswer}, tc.method, messages) {
+		if httpauth.Allowed(roleAnswer, tc.method, messages) {
 			t.Errorf("%s answer-only device reached bot history or free-form send", tc.method)
 		}
-		if !allowed(principal{Role: roleFull}, tc.method, messages) {
+		if !httpauth.Allowed(roleFull, tc.method, messages) {
 			t.Errorf("%s full device lost existing Agents access", tc.method)
 		}
 	}

@@ -54,10 +54,13 @@ Each call goes to one of them (`callPhoneWithWait` in `server/internal/hub/hub.g
   `ReplacePhoneTools`).
 - **Health and workout tools follow the owner's Health switch**: while it is off, or while the default manager is not
   connected, the hub neither lists nor calls them. Installing or claiming the Health extension is not required
-  (`docs/architecture/core-and-modules.md`, "Health").
+  (`docs/architecture/core-and-modules.md`, "Health"). The hub advertises the manager-only `phone_health` feature while
+  the switch is on, and iOS gates the Apple Health toggle and `phone_health_*` / `phone_workout*` / `phone_medications`
+  registration on `allowsPhoneHealth` (`modules` plus either `phone_health` or `module.health` for older hubs), keeping
+  Health extension pages and routes gated on `loadsHealth` (`module.health`).
 - **Health and workout tools prefer iOS and skip iPadOS**: HealthKit tools (`phone_health_*`, `phone_workouts_*`,
   `phone_workout_*`, `phone_medications`) skip `iPadOS` devices (identified from `client_hello.os.name`, saved `hub.client_apps`, or push
-  device kind) and prefer `iOS` (iPhone) devices for both live routing and silent-push wake (`phone_health_route.go`).
+  device kind) and prefer `iOS` (iPhone) devices for both live routing and silent-push wake (`server/internal/hub/phone_tool_policy.go`, `server/internal/hub/phone_primary.go`).
   When a paired iPhone is offline or fails to wake while an iPad stays connected, the hub reports the iPhone's
   offline/wake failure instead of falling back to the connected iPad's `tools/phone_tool_not_offered.md`. When only an
   iPad is connected and no paired HealthKit-capable phone exists, the hub returns `tools/phone_health_no_ios_device.md`.
@@ -307,7 +310,7 @@ Photos tools support browsing, batch visual inspection, owner-confirmed library 
 - **Batch visual inspection**: `phone_photos_contact_sheet` renders a numbered JPEG contact sheet grid alongside JSON tile-to-asset mappings (`ToolContent.image` + `ToolContent.text`). In Code Mode (`server/internal/toolfold/code_primary.go`), `phone_photos_contact_sheet` stays directly callable alongside `phone_photo_get`.
 - **Confirmed library writes (never autonomous)**: `phone_photos_favorite`, `phone_photos_album_create`, `phone_photos_album_add`, `phone_photos_album_remove`, and `phone_photos_delete` are registered in `phonefallback.ConfirmedTools` (`server/internal/hub/taskcaps/phonefallback/fallback.go`) so the hub grants them the 30-minute `phoneConfirmWait` window and `queue_if_offline` semantics. Both `EvaluatePhoneWrite` (`server/internal/assistant/autonomy/redact.go`) and `AutonomousEligible` (`server/internal/hub/taskcaps/phonefallback/fallback.go`) explicitly deny autonomous approval for every `phone_photos_*` write/delete tool, so photo mutations and deletions always stay owner-confirmed.
 - **On-device visual review flow**: `phone_photos_review_create` creates a local review draft on the phone (grouping candidate items for visual review in Persona) without mutating or deleting anything in PhotoKit, and `phone_photos_review_status` reads back the draft's state and owner decisions.
-- **Inbox and autonomy read-only boundaries**: `phone_photos_albums`, `phone_photos_contact_sheet`, and `phone_photos_review_status` join `phone_photos_recent` and `phone_photo_get` in `inboxReadOnlyPhoneTools` (`server/internal/assistant/inbox_policy.go`) and `phoneReadOnlyTools` (`server/internal/assistant/autonomy/redact.go`). All photo write/delete tools and `phone_photos_review_create` stay fail-closed behind owner confirmation / `inbox_suggest` and never bypass confirmation under autonomous mode.
+- **Inbox and autonomy read-only boundaries**: `phone_photos_albums`, `phone_photos_contact_sheet`, and `phone_photos_review_status` join `phone_photos_recent` and `phone_photo_get` in `inboxReadOnlyPhoneTools` (`server/internal/assistant/inbox/assist/access/policy.go`) and `phoneReadOnlyTools` (`server/internal/assistant/autonomy/redact.go`). All photo write/delete tools and `phone_photos_review_create` stay fail-closed behind owner confirmation / `inbox_suggest` and never bypass confirmation under autonomous mode.
 
 ### Reminders by place (#6564)
 
@@ -508,7 +511,7 @@ safety checks. `trim` (default true) removes line breaks at both ends, since key
 
 ## Mail tools (mail_*)
 
-The standard Mail program in `server/extensions/mail/program` supplies the tools and connects to IMAP and SMTP on the manager machine. The phone never needs mailbox credentials.
+The standard Mail program in `extensions/mail/internal/program` supplies the tools and connects to IMAP and SMTP on the manager machine. The phone never needs mailbox credentials.
 Both the assistant and Agents can use them (connector `AgentTools: mail_*`). See `docs/extensions/mail.md` for accounts and credentials.
 
 | Tool | Confirmation | Description |

@@ -10,7 +10,9 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
@@ -57,7 +59,11 @@ type Peers struct {
 	host       atomic.Pointer[generation]
 	report     func(error)
 	runDevices func(context.Context) error
-	startGate  <-chan struct{}
+	agentDirs  func(ctx context.Context, machine string) ([]proto.HiddenAgentDir, string, error)
+	blocks     agents.BlocksSession
+	// blocksFolder is the same of a folder alone (agents.BlocksFolder).
+	blocksFolder agents.BlocksFolder
+	startGate    <-chan struct{}
 }
 
 // SetStartGate delays launching devices and extension hosts until ready closes (Stage-B post-Confirm).
@@ -75,7 +81,7 @@ type generation struct {
 func New(opts devices.Options, report func(error)) (*Peers, *devices.Devices) {
 	peers := &Peers{report: report}
 	fleet := devices.New(peers.devices(opts))
-	peers.runDevices = fleet.Run
+	peers.runDevices, peers.agentDirs, peers.blocks, peers.blocksFolder = fleet.Run, fleet.HiddenAgentDirs, fleet.BlocksAgentSession, fleet.BlocksAgentFolder
 	return peers, fleet
 }
 
@@ -85,15 +91,19 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 	opts.DispatchCollabTurn = assistant.DispatchCollabTurn
 	opts.Ask, opts.AskPrepared = assistant.AskCard, assistant.AskPreparedCard
 	opts.SecretFillReady, opts.ApproveSecretFill = assistant.SecretFillReady, assistant.ApproveSecretFill
-	opts.AssistantSocket = assistant.ServeSocket
+	opts.AssistantSocket, opts.BlocksAgentSession, opts.BlocksAgentFolder = assistant.ServeSocket, peers.blocks, peers.blocksFolder
+	if policy, ok := assistant.(titlePolicy); ok {
+		opts.KeepsChatTitle = keepsChatTitle(policy, peers.agentDirs)
+	}
 	opts.RecordingCapture = func() any { return assistant.RecordingCapture() }
 	if bridge, ok := assistant.(interface{ RecordingBridge() any }); ok {
 		opts.RecordingBridge = bridge.RecordingBridge
 	}
+	var recordingWriter *meetingbook.RecordingRuntime
 	if runtime, ok := assistant.(interface {
 		RecordingRuntime() *meetingbook.RecordingRuntime
 	}); ok {
-		opts.RecordingRuntime = runtime.RecordingRuntime()
+		recordingWriter = runtime.RecordingRuntime()
 	}
 	if opts.ClaimedModule == nil {
 		if store, ok := opts.Store.(healthhost.OwnershipStore); ok {
@@ -107,12 +117,14 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 			managerID = assistantwire.AssistantID
 		}
 		healthSource := &healthMigrationManagerForwarder{current: &healthManager}
-		opts.ClaimMigration = newHealthClaimMigrationService(managerID, opts.Store, healthSource)
+		opts.ClaimMigration = newHealthClaimMigrationService(managerID, opts.Store, healthSource, opts.Logf)
 	}
 	// The Health builtin-space policy is composed here; extmgr itself stays domain-neutral. The Manager is created
 	// after the closures, so the policy binds to the live Manager through this forwarder.
 	var healthSpace *healthtell.SpacePolicy
-	opts.HostSpaceBound = healthtell.Bound
+	// Keep the whole provider isolated even on a store without a claim policy.
+	// Only the manager can admit a manifest offer against a verified claim.
+	opts.HostSpaceBound = func(id, _ string) bool { return id == healthhost.ProviderID }
 	opts.HostTools = func(extensionID string) []extmgr.HostToolDecl {
 		if extensionID != healthhost.ProviderID {
 			return nil
@@ -133,11 +145,43 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 		}
 		return healthSpace.Admit(ctx, extensionID, toolID, call, binding)
 	}
+	// The recording module owns its private bridges and run credentials; this
+	// is the single composition registration the extension manager reaches
+	// through the generic Runtime seam.
+	var currentManager *extmgr.Manager
+	AttachRecording(&opts, recordingWriter, func() *extmgr.Manager { return currentManager })
 	healthManager = extmgr.New(opts)
+	currentManager = healthManager
 	host := healthManager
 	healthSpace = healthtell.NewSpacePolicy(host)
 	peers.host.Store(&generation{host, host.Run})
 	return host
+}
+
+// titlePolicy is the assistant's policy on the title of a session (assistant.Service.TitlePolicy), the one its cards go by.
+type titlePolicy interface {
+	TitlePolicy(machine, session, cwd string) (row proto.Session, listed, known, kept bool)
+}
+
+// titleRulesWait bounds the read of a computer's folder rules, which is from memory but for the first one.
+const titleRulesWait = 2 * time.Second
+
+// keepsChatTitle is policy for the chats of the bots (agents.KeepsChatTitle): a title is kept back also where the policy
+// cannot tell. A chat that a list has is judged as its card is, by what the list says of it; folder is for one no list has. It
+// goes by the folder rules as they were read last, so they are read first; while that fails it cannot tell.
+func keepsChatTitle(policy titlePolicy, rules func(ctx context.Context, machine string) ([]proto.HiddenAgentDir, string, error)) agents.KeepsChatTitle {
+	return func(machine, session, folder string) bool {
+		ctx, cancel := context.WithTimeout(context.Background(), titleRulesWait)
+		defer cancel()
+		if _, _, err := rules(ctx, machine); err != nil {
+			return true
+		}
+		_, listed, known, kept := policy.TitlePolicy(machine, session, "")
+		if !listed {
+			_, _, known, kept = policy.TitlePolicy(machine, session, folder)
+		}
+		return kept || !known
+	}
 }
 
 func (peers *Peers) contain() {

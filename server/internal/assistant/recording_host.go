@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -32,7 +33,7 @@ func (s *Service) attendeeMachine(ctx context.Context, machine string) (ours, on
 
 func (s *Service) attendeeRow(ctx context.Context, machine, id string) (proto.Session, bool, error) {
 	if s.fleetOn() {
-		if _, ok := s.fleetMachine(machine); !ok {
+		if _, ok := s.fleetMachineByID(machine, false); !ok {
 			return proto.Session{}, false, nil
 		}
 		sess, ok := s.decoratedSession(machine, id)
@@ -54,7 +55,7 @@ func (s *Service) attendeeRow(ctx context.Context, machine, id string) (proto.Se
 }
 
 func (s *Service) turnSettling(machine, id string, now time.Time) bool {
-	ended, ok := s.turnsBook().EndedAt(machine + "/" + id)
+	ended, ok := s.fleet.done.EndedAt(machine + "/" + id)
 	return ok && now.Sub(ended) < s.notifyTimings().doneDelay()+15*time.Second
 }
 
@@ -72,12 +73,9 @@ func (h recordingHost) Logf(format string, args ...any) { h.s.logf(format, args.
 func (h recordingHost) Handle(pattern string, fn http.HandlerFunc) {
 	next := fn
 	fn = func(w http.ResponseWriter, r *http.Request) {
-		release, ok := h.s.enterRecordingWriter(w, r)
-		if !ok {
-			return
+		if h.s.enterRecordingWriter(w, r) {
+			next(w, r)
 		}
-		defer release()
-		next(w, r)
 	}
 	if wrapped, handled := h.s.knowledge.ResidentRecordingRoute(pattern, fn); handled {
 		if wrapped != nil {
@@ -152,10 +150,10 @@ func (h recordingHost) ChannelsPushed(machine, session, title, body string) {
 	h.s.channelsPushed(machine, session, title, body)
 }
 func (h recordingHost) FeishuPushKeyed(ctx context.Context, machine, session, title, body, key string) error {
-	return h.s.feishuPushKeyed(ctx, machine, session, title, body, key)
+	return h.s.feishuPushToldFor(ctx, "", machine, session, title, body, key, nil)
 }
 func (h recordingHost) ChannelPushTo(ctx context.Context, machine, session, title, body, ref string, took func(id string) bool) (map[string]error, error) {
-	return h.s.channelPushTo(ctx, machine, session, title, body, ref, took)
+	return channelpace.PushTold(ctx, channelPorts{h.s}, machine, session, title, body, ref, took, nil)
 }
 
 func (h recordingHost) ApplyModel(ctx context.Context, purpose string, params map[string]any) error {
@@ -211,13 +209,13 @@ func (h recordingHost) LastSeq(ctx context.Context, machine, sid string) int {
 	return h.s.lastSeq(ctx, machine, sid)
 }
 func (h recordingHost) ConversationOrigins() (map[string]recordingwire.ConversationOrigin, bool) {
-	m, ok := h.s.conversationOrigins()
+	m, ok := h.s.origins().All(context.Background())
 	if !ok {
 		return nil, false
 	}
 	out := make(map[string]recordingwire.ConversationOrigin, len(m))
 	for id, o := range m {
-		out[id] = recordingwire.ConversationOrigin{Origin: o.origin, Ref: o.ref, Machine: o.machine, Ext: o.ext}
+		out[id] = recordingwire.ConversationOrigin{Origin: o.Kind(), Ref: o.Ref(), Machine: o.Machine(), Ext: o.Extension()}
 	}
 	return out, true
 }
@@ -227,7 +225,11 @@ func (h recordingHost) BeginRoomStart(machine string) func() {
 func (h recordingHost) OriginSet(ctx context.Context, machine, id, origin, ref, ext string) {
 	h.s.originSet(ctx, machine, id, origin, ref, ext)
 }
-func (h recordingHost) OriginDrop(ctx context.Context, id string) { h.s.originDrop(ctx, id) }
+func (h recordingHost) OriginDrop(ctx context.Context, id string) {
+	if h.s.origins().Drop(ctx, id) {
+		h.s.publish(ctx)
+	}
+}
 func (h recordingHost) TranscriptionTarget(ctx context.Context) (ref, choice string, err error) {
 	return h.s.transcriptionTarget(ctx)
 }

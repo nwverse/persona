@@ -66,7 +66,7 @@ func ApplyConfirmationFence(prev archiveread.Record, hasPrev bool, snapshot prot
 	if closing {
 		changedAt := archiveread.NextChangedAt(prev.ChangedAt, now)
 		rec := archiveread.Record{
-			Session:   snapshot,
+			Session:   archiveread.KeepSession(snapshot),
 			Archived:  true,
 			ChangedAt: changedAt,
 			ClosedAt:  now.Add(fenceTTL),
@@ -132,7 +132,7 @@ func ShouldQueueNativeArchive(next, prev archiveread.Record, archived, nativeAsk
 func BuildArchiveRecord(prev archiveread.Record, snapshot, original proto.Session, archived bool, now time.Time, src *proto.ArchiveSource) (archiveread.Record, time.Time) {
 	changedAt := archiveread.NextChangedAt(prev.ChangedAt, now)
 	return archiveread.Record{
-		Session:       snapshot,
+		Session:       archiveread.KeepSession(snapshot),
 		Archived:      archived,
 		ReadOnlyCodex: archived && archiveread.ReadOnlyCodexWait(original),
 		ChangedAt:     changedAt,
@@ -150,12 +150,14 @@ func NormalizeLoadedArchiveTitles(records map[string]archiveread.Record) {
 	}
 }
 
-// StampArchiveWrites stamps write sequence n onto every record that changed compared to prev.
+// StampArchiveWrites stamps write sequence n onto every record that changed compared to prev, and has it keep whose chat it is and where
+// it came from (Replaces): every write goes through here.
 func StampArchiveWrites(prev, next map[string]archiveread.Record, n uint64) {
 	for key, rec := range next {
 		if old, ok := prev[key]; !ok || old.Archived != rec.Archived ||
 			!old.ChangedAt.Equal(rec.ChangedAt) || !old.ClosedAt.Equal(rec.ClosedAt) ||
 			!old.Source.Equal(rec.Source) {
+			rec.Replaces(old)
 			rec.StampWrite(n)
 			next[key] = rec
 		}
@@ -169,7 +171,7 @@ func CancelCapturedConfirmations(pending []proto.Interaction, machineID, sid str
 		if ix.MachineID != machineID || ix.SessionID != sid || !captured[ix.ID] {
 			continue
 		}
-		r, ok := CancelResolution(ix.Kind)
+		r, ok := CancelResolutionFor(ix)
 		if !ok {
 			r = proto.Resolution{Dismiss: true}
 		}

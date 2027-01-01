@@ -2,10 +2,12 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../i18n";
 import { conversationPage, spacePage } from "../lib/conversation-page";
 import { shortTime } from "../lib/format";
+import { savedInputTarget } from "../lib/message-pin-store";
+import { snapshotDigest } from "../lib/star-snapshot";
 import { healthModuleOff, healthReadOnly } from "../lib/health-archive";
 import { href, navigate, onLinkClick, type Route } from "../lib/router";
 import { restoredStarKey } from "../lib/starred-backup";
-import { positionalStar, starProof, type Star, useStarMark, verifiedStarSource } from "../lib/starred-rows";
+import { numericInputID, positionalStar, starProof, type Star, useStarMark, verifiedStarSource } from "../lib/starred-rows";
 import { checkStarSource, reloadStarred, removeStar, useStarredList } from "../lib/starred";
 import { useStore, type State } from "../lib/store";
 import type { Session } from "../lib/types";
@@ -26,7 +28,10 @@ const PREVIEW_LINES = 6;
 export function starRoute(star: Star, row?: Session): Route {
   const { machine_id: mid, session_id: sid, item_id: item } = star;
   const proof = starProof(item, star.source_fingerprint);
-  const at = proof === undefined ? undefined : proof ? `star:${proof}:${item}` : item;
+  const digest = star.role === "user" && numericInputID(item)
+    ? (star.input_generation ? star.input_generation + ":" : "") + snapshotDigest(star.text, star.omitted_chars)
+    : undefined;
+  const at = proof === undefined ? undefined : proof ? `star:${proof}:${item}` : savedInputTarget(item, star.role, star.written_at, digest);
   // A stored Health conversation whose module is off opens in the read-only archive, at the starred message; the
   // writer chat its conversation address would open is not there while the module is off.
   if (star.conversation === "assistant" && row?.assistant && row.space && healthReadOnly(row.space)) {
@@ -91,7 +96,7 @@ export function StarredMessages({ onToggleSidebar }: { onToggleSidebar?: () => v
     <div className="flex h-full min-h-0 flex-col bg-page">
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line bg-surface px-3 sm:px-4">
         {onToggleSidebar && <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />}
-        <h1 className="min-w-0 flex-1 truncate text-base font-semibold text-ink">{t("starred.title")}</h1>
+        <h1 className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink">{t("starred.title")}</h1>
         {list.status === "ready" && <Button onClick={() => setBackupOpen(true)}>{t("starred.backup")}</Button>}
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto">

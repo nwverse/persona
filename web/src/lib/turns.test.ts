@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { CONTEXT_TOO_LONG_CODE, MEDIA_BUDGET_CODE } from "./api-errors";
+import { lineOfItem } from "./chat-search";
 import { PERSONA_SERVERS } from "./compatibility";
 import { readPersonaToolCall } from "./persona-tool-call";
-import { chatLines, foldAPIErrors, freshWords, humanizeTool, insideFold, isLoopTick, mcpServerName, mergeItems, withoutFolded, withoutTrailingEmptyResponse, emptyResponseKey, exhaustedEmptyOwnerIds, retryEmptyAllowed, unconfirmedEmptyResponses, withoutEmptyResponses, parseUserText, pickSubject, segments, openRecap, personaToolVerb, supervisionVisible, toolChip, toolDisplayName, toolLabel, withSessionTurnError } from "./turns";
+import { chatLines, foldAPIErrors, sortItems, freshWords, humanizeTool, insideFold, isLoopTick, mcpServerName, mergeItems, withoutFolded, withoutTrailingEmptyResponse, emptyResponseKey, exhaustedEmptyOwnerIds, retryEmptyAllowed, unconfirmedEmptyResponses, withoutEmptyResponses, parseUserText, segments, openRecap, supervisionVisible, toolDisplayName, toolLabel, trailingTurnError, withSessionTurnError } from "./turns";
+import { pickSubject, personaToolVerb, toolChip } from "./tool-chips";
 import { formatDuration } from "./turn-words";
 import type { Item, Session } from "./types";
 
@@ -72,6 +74,78 @@ describe("freshWords", () => {
 });
 
 describe("mergeItems", () => {
+  describe("background activity arriving in pieces", () => {
+    const owner = [u(1, "Question"), a(2, "Actual reply")];
+    const opening = u(3, "Review", { injected: { kind: "system", state: "supervise", line: "Check a task" } });
+    const closing = a(5, "Nothing to report");
+    const fold: Item = {
+      id: `fold:${opening.id}`, seq: opening.seq, role: "assistant", kind: "fold",
+      fold: { scope: "background", rounds: 1, items: 3, tools: 0, thoughts: 0, through_seq: closing.seq, through_id: closing.id },
+    };
+
+    it("does not turn a replayed closing sentence into the answer to the preceding question", () => {
+      const have = mergeItems([], [...owner, fold]);
+      const next = mergeItems(have, [closing]);
+      expect(segments(next)[0]?.answer?.text).toBe("Actual reply");
+      expect(chatLines(next).filter(line => line.kind === "background_fold").map(line => line.id)).toEqual([fold.id]);
+      expect(next).toBe(have);
+    });
+
+    it("keeps a partial page folded but accepts the round when its opening arrives", () => {
+      const progress = a(4, "Checking");
+      const partial = mergeItems([progress], [fold, closing]);
+      expect(partial).toEqual([fold]);
+      expect(mergeItems(partial, [opening, progress, closing])).toEqual([opening, progress, closing]);
+    });
+
+    it("ends after the numeric blocks on a line with a turn duration", () => {
+      const duration: Item = { ...closing, id: "a5#turn_duration", role: "system", kind: "turn_duration" as Item["kind"] };
+      const last = { ...closing, id: "a5#11" };
+      const timed = { ...fold, fold: { ...fold.fold!, through_id: duration.id, items: 4 } };
+      expect(insideFold(last, timed)).toBe(true);
+      expect(insideFold(duration, timed)).toBe(true);
+      expect(insideFold(duration, fold)).toBe(false);
+      expect(mergeItems([timed], [duration, last])).toEqual([timed]);
+      expect(mergeItems([timed], [duration, last, opening])).toEqual([opening, last, duration]);
+      expect(withoutFolded([last, duration], [timed])).toEqual([]);
+    });
+
+    it("does not absorb a later block on the end line or the next person's turn", () => {
+      const after = { ...closing, id: "a5#1", text: "Outside" };
+      expect(mergeItems([fold], [closing, after])).toEqual([fold, after]);
+      const followUp = u(4, "Another question");
+      expect(mergeItems([fold], [followUp, closing])).toEqual([fold, followUp, closing]);
+    });
+
+    it("hides a silent tool replay but keeps requests for the owner", () => {
+      const silent = { ...tool(4, "finish"), tool_name: "supervision_finish", tool_input: { visibility: "silent" } };
+      const ask = { ...tool(4, "ask"), tool_name: "ask_user", tool_input: { question: "Continue?" } };
+      expect(mergeItems([fold], [silent, closing])).toEqual([fold]);
+      expect(mergeItems([fold], [ask, closing])).toContainEqual(ask);
+    });
+
+    it("carries a work fold's owner alert through an overlapping background replay", () => {
+      const work: Item = {
+        id: "fold:t4#0", seq: 4, role: "assistant", kind: "fold",
+        fold: { items: 2, tools: 1, thoughts: 0, through_seq: closing.seq, through_id: closing.id, owner_alert: "attempt" },
+      };
+      const next = mergeItems([fold, work], [closing]);
+      expect(next.find(item => item.id === closing.id)).toMatchObject({ ownerAlertAttempt: true });
+    });
+
+    it("recognizes the opening by id, even with multiple blocks at its sequence", () => {
+      const second = { ...a(opening.seq, "Still replaying"), id: "u3#1" };
+      expect(mergeItems([fold], [second, closing])).toEqual([fold]);
+      expect(mergeItems([fold], [opening, second, closing])).toEqual([opening, second, closing]);
+    });
+
+    it("keeps a visible failure and a promoted owner alert inside a stale range", () => {
+      const failure = { ...closing, is_error: true };
+      const alert = { ...a(4, "Please decide"), ownerAlertAttempt: true };
+      expect(mergeItems([fold], [alert, failure])).toEqual(expect.arrayContaining([alert, failure]));
+    });
+  });
+
   it("drops a fold once the steps of its range arrive", () => {
     const f: Item = { id: "fold:t3#0", seq: 3, role: "assistant", kind: "fold", fold: { items: 2, tools: 1, thoughts: 0, through_seq: 4 } };
     const have = mergeItems([], [u(1, "go"), f, a(5, "ok")]);
@@ -933,6 +1007,23 @@ describe("withSessionTurnError", () => {
     expect(noOut[1].kind === "apiError" && noOut[1].info.reason).toBe("This turn had no output");
 
     expect(withSessionTurnError(base, { turn_error: "Stopped in the agent", turn_error_kind: "user_stopped" })).toBe(base);
+
+    for (const raw of [
+      'API Error: 429 {"error":{"type":"account_suspended"}}',
+      'API Error: 503 {"error":{"code":"account_disabled"}}',
+    ]) {
+      const restricted = withSessionTurnError(base, { turn_error: raw, turn_error_kind: "transient" });
+      expect(restricted[1].kind === "apiError" && restricted[1].info.code).toBe("account_restricted");
+      expect(restricted[1].kind === "apiError" && restricted[1].info.transient).toBe(false);
+    }
+
+    // Synthetic retry prefixing must not promote plain status prose containing an account_disabled key into account_restricted.
+    const statusReport = withSessionTurnError(base, {
+      turn_error: 'Status report: {"status":"ok","code":"account_disabled"}',
+      turn_error_kind: "transient",
+    });
+    expect(statusReport[1].kind === "apiError" && statusReport[1].info.code).toBeUndefined();
+    expect(statusReport[1].kind === "apiError" && statusReport[1].info.transient).toBe(true);
   });
 
   it("does not mark a normally completed answer cut when a no_output error follows", () => {
@@ -943,6 +1034,105 @@ describe("withSessionTurnError", () => {
     expect(out.map((l) => l.kind)).toEqual(["segment", "apiError"]);
     expect(out[0].kind === "segment").toBe(true);
     if (out[0].kind === "segment") expect(out[0].seg.cut).toBeUndefined();
+  });
+
+  it("keeps one timeline error and preserves trailing refusal notices, timestamps, and search anchors (#51638)", () => {
+    const text = "API Error: Safeguards flagged this message.";
+    const records: Item[] = [
+      { id: "demo-1#0", seq: 1, role: "user", kind: "text", text: "Adjust a button", ts: "2024-04-15T09:03:00Z", turn_id: "same" },
+      { id: "demo-2#0", seq: 2, role: "assistant", kind: "text", is_error: true, text, ts: "2024-04-15T09:03:01Z", turn_id: "same" },
+      { id: "demo-3#0", seq: 3, role: "system", kind: "notice", model_refusal: { subtype: "model_refusal_no_fallback" }, ts: "2024-04-15T09:03:02Z", turn_id: "same" },
+      { id: "demo-4#0", seq: 4, role: "system", kind: "notice", model_refusal: { subtype: "model_refusal_no_fallback" }, ts: "2024-04-15T09:03:03Z", turn_id: "same" },
+    ];
+    const base = chatLines(records);
+    const lines = withSessionTurnError(base, {
+      turn_error: text,
+      turn_error_kind: "user",
+      state_since: "2024-04-15T09:03:01Z",
+      updated_at: "2024-04-15T09:03:03Z",
+    });
+    expect(lines).toBe(base);
+    const errors = lines.filter((line) => line.kind === "apiError");
+    expect(errors).toHaveLength(1);
+    expect(errors[0].id).toBe("err-demo-2#0");
+    expect(trailingTurnError(lines)?.id).toBe("err-demo-2#0");
+
+    const notices = lines.filter((line) => line.kind === "notice");
+    expect(notices.map((line) => ({ id: line.id, ts: line.item.ts }))).toEqual([
+      { id: "demo-3#0", ts: "2024-04-15T09:03:02Z" },
+      { id: "demo-4#0", ts: "2024-04-15T09:03:03Z" },
+    ]);
+    expect(lineOfItem(lines, records, "demo-2#0")).toBe("err-demo-2#0");
+    expect(lineOfItem(lines, records, "demo-3#0")).toBe("demo-3#0");
+    expect(lineOfItem(lines, records, "demo-4#0")).toBe("demo-4#0");
+  });
+
+  it("handles missing turn IDs, separate requests, and late refusal notices without merging distinct turns (#51638)", () => {
+    const refusalText = "API Error: Safeguards flagged this message.";
+    const ts = "2024-04-15T09:03:00Z";
+    const refusal = (seq: number, extra: Partial<Item> = {}): Item => ({
+      id: `n${seq}#0`, seq, role: "system", kind: "notice",
+      model_refusal: { subtype: "model_refusal_no_fallback" }, ts, ...extra,
+    });
+
+    // Older hub without turn_id: same failed turn keeps one apiError when session.turn_error matches.
+    const noTurnIdBase = chatLines([
+      u(1, "Adjust a button", { ts }),
+      { id: "e2#0", seq: 2, role: "assistant", kind: "text", is_error: true, text: refusalText, ts },
+      refusal(3),
+      refusal(4),
+    ]);
+    const noTurnIdLines = withSessionTurnError(noTurnIdBase, { turn_error: refusalText, turn_error_kind: "user", state_since: ts, updated_at: ts });
+    expect(noTurnIdLines).toBe(noTurnIdBase);
+    expect(noTurnIdLines.filter((line) => line.kind === "apiError")).toHaveLength(1);
+
+    // Separate user turn whose refusal notice lacks turn_id still gets its own synthetic error.
+    const separateTurn = withSessionTurnError(chatLines([
+      u(1, "First request", { ts }),
+      { id: "e2#0", seq: 2, role: "assistant", kind: "text", is_error: true, text: refusalText, ts },
+      refusal(3),
+      u(4, "Second request", { ts }),
+      refusal(5),
+    ]), { turn_error: refusalText, turn_error_kind: "user", state_since: ts, updated_at: ts });
+    expect(separateTurn.filter((line) => line.kind === "apiError").map((line) => line.id)).toEqual([
+      "err-e2#0",
+      `err-turn:n5#0:${refusalText}`,
+    ]);
+
+    // Trailing refusal notice with a distinct unseen turn_id directly after an error stays a separate request.
+    const distinctTurnId = withSessionTurnError(chatLines([
+      u(1, "First request", { ts, turn_id: "turn-1" }),
+      { id: "e2#0", seq: 2, role: "assistant", kind: "text", is_error: true, text: refusalText, ts, turn_id: "turn-1" },
+      refusal(3, { turn_id: "turn-2" }),
+    ]), { turn_error: refusalText, turn_error_kind: "user", state_since: ts, updated_at: ts });
+    expect(distinctTurnId.filter((line) => line.kind === "apiError")).toHaveLength(2);
+    expect(trailingTurnError(distinctTurnId)?.id).toBe(`err-turn:n3#0:${refusalText}`);
+
+    // Late refusal notice from turn-1 arriving after turn-2's own apiError does not append a third duplicate error.
+    const latePriorBase = chatLines([
+      u(1, "First request", { ts, turn_id: "turn-1" }),
+      { id: "e2#0", seq: 2, role: "assistant", kind: "text", is_error: true, text: refusalText, ts, turn_id: "turn-1" },
+      u(3, "Second request", { ts, turn_id: "turn-2" }),
+      { id: "e4#0", seq: 4, role: "assistant", kind: "text", is_error: true, text: "API Error: 502 bad gateway", ts, turn_id: "turn-2" },
+      refusal(5, { turn_id: "turn-1" }),
+    ]);
+    const latePriorLines = withSessionTurnError(latePriorBase, {
+      turn_error: "API Error: 502 bad gateway",
+      turn_error_kind: "transient",
+      state_since: ts,
+      updated_at: ts,
+    });
+    expect(latePriorLines).toBe(latePriorBase);
+    expect(latePriorLines.filter((line) => line.kind === "apiError").map((line) => line.id)).toEqual(["err-e2#0", "err-e4#0"]);
+    expect(trailingTurnError(latePriorLines)?.id).toBe("err-e4#0");
+
+    // Untagged refusal notice following an unrelated 502 error does not swallow a different safeguards session error.
+    const differentErr = withSessionTurnError(chatLines([
+      u(1, "Adjust a button", { ts }),
+      { id: "e2#0", seq: 2, role: "assistant", kind: "text", is_error: true, text: "API Error: 502 bad gateway", ts },
+      refusal(3),
+    ]), { turn_error: refusalText, turn_error_kind: "user", state_since: ts, updated_at: ts });
+    expect(differentErr.filter((line) => line.kind === "apiError")).toHaveLength(2);
   });
 });
 
@@ -1160,5 +1350,31 @@ describe("empty-turn auto nudge exhaustion anchor", () => {
     );
     expect(legacyIds.has("u1#0")).toBe(true);
     expect(exhaustedEmptyOwnerIds(feed).has("u1#0")).toBe(true);
+  });
+});
+
+describe("named block suffixes", () => {
+  const step = "55@step";
+  const block = (suffix: string, extra: Partial<Item>): Item => ({ id: `${step}#${suffix}`, seq: 55, role: "assistant", kind: "text", ...extra });
+  const thinking = block("thinking", { kind: "thinking", text: "Checking the notes" });
+  const reply = block("text", { text: "All three files are updated." });
+  const agent = block("tool1", { kind: "tool_use", tool_use_id: "call_1", tool_name: "Agent", tool_input: { prompt: "Review" } });
+  const workFold = (throughID: string): Item => ({
+    id: "fold:41@step#thinking", seq: 41, role: "assistant", kind: "fold",
+    fold: { items: 12, tools: 4, thoughts: 3, through_seq: 55, through_id: throughID },
+  });
+
+  it("orders the blocks of one step the way the server emits them", () => {
+    const ids = ["#1", "#media0", "#tool10", "#tool2", "#viz0", "#text", "#thinking", "#0", "#-1"].map(suffix => `${step}${suffix}`);
+    const items = ids.map(id => ({ id, seq: 55, role: "assistant", kind: "text" }) as Item);
+    expect(sortItems(items).map(it => it.id.slice(step.length))).toEqual(["#-1", "#0", "#thinking", "#text", "#viz0", "#tool2", "#tool10", "#media0", "#1"]);
+  });
+
+  it("keeps the final reply and later tool calls outside a fold that ends on an earlier block", () => {
+    expect(insideFold(thinking, workFold(thinking.id))).toBe(true);
+    expect(insideFold(reply, workFold(thinking.id))).toBe(false);
+    expect(insideFold(agent, workFold(`${step}#tool0`))).toBe(false);
+    expect(withoutFolded([thinking, reply], [workFold(thinking.id)])).toEqual([reply]);
+    expect(mergeItems([workFold(thinking.id)], [reply])).toEqual([workFold(thinking.id), reply]);
   });
 });

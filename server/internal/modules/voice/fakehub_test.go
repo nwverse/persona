@@ -54,9 +54,8 @@ type fakeHub struct {
 	onPageSent     func(string, []proto.Item) // observes the after_seq response snapshot; called with mu held
 
 	cards      []proto.Interaction // GET /api/v1/interactions
-	calls      map[string]map[string]any
-	interrupts []string // the sessions POST …/interrupt stopped
-	offline    bool     // the machine is not connected
+	interrupts []string            // the sessions POST …/interrupt stopped
+	offline    bool                // the machine is not connected
 	// resolved are the cards POST /api/v1/interactions/{id}/resolve answered; onResolve answers one instead (status
 	// 0: take it; below 0: the connection drops with no answer).
 	resolved  []resolvedCard
@@ -90,6 +89,20 @@ type fakeHub struct {
 	// (live_call.go).
 	liveSeen   []liveSeen
 	liveEnding map[string]bool
+	// skydive control-plane state the voice extension reaches through the hub HTTP API.
+	skydiveMode         string
+	skydivePhase        string
+	skydiveBatches      []map[string]any
+	skydiveModes        []map[string]any
+	skydiveStops        int
+	skydivePreempt      bool
+	skydiveHold         chan struct{}
+	skydiveCancelled    int
+	skydiveStateReads   int
+	skydiveUnavailable  bool
+	skydiveBatchError   string
+	skydiveModeError    string
+	skydiveHumanPreempt bool
 }
 
 type liveSeen struct {
@@ -185,17 +198,6 @@ func (h *fakeHub) server(t *testing.T) *httptest.Server {
 	})
 	mux.HandleFunc("GET /api/v1/kb-search", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"hits": []map[string]string{{"path": "people/x.md", "line": "x likes " + r.URL.Query().Get("q")}}})
-	})
-	mux.HandleFunc("GET /api/v1/assistant/calls/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id := r.PathValue("id")
-		h.mu.Lock()
-		call, ok := h.calls[id]
-		h.mu.Unlock()
-		if !ok {
-			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(call)
 	})
 	mux.HandleFunc("GET /api/v1/assistant", func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
@@ -478,6 +480,76 @@ func (h *fakeHub) server(t *testing.T) *httptest.Server {
 		h.liveSeen = append(h.liveSeen, liveSeen{what: "delete " + r.PathValue("id")})
 		h.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /api/v1/skydive/state", func(w http.ResponseWriter, r *http.Request) {
+		h.mu.Lock()
+		h.skydiveStateReads++
+		state := h.skydiveStateLocked()
+		available := !h.skydiveUnavailable
+		h.mu.Unlock()
+		writeTestJSON(w, http.StatusOK, map[string]any{"state": state, "available": available})
+	})
+	mux.HandleFunc("POST /api/v1/skydive/mode", func(w http.ResponseWriter, r *http.Request) {
+		var in map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		h.mu.Lock()
+		h.skydiveModes = append(h.skydiveModes, in)
+		if h.skydiveModeError != "" {
+			state := h.skydiveStateLocked()
+			code := h.skydiveModeError
+			h.mu.Unlock()
+			writeTestJSON(w, http.StatusConflict, map[string]any{"code": code, "error": code, "state": state})
+			return
+		}
+		mode, _ := in["mode"].(string)
+		if mode == "emergency_stop" {
+			h.skydiveMode, h.skydivePhase = "emergency_stop", "stopped"
+		} else {
+			h.skydiveMode, h.skydivePhase = mode, "running"
+		}
+		state := h.skydiveStateLocked()
+		h.mu.Unlock()
+		writeTestJSON(w, http.StatusOK, map[string]any{"report": map[string]any{"state": state}, "available": true})
+	})
+	mux.HandleFunc("POST /api/v1/skydive/emergency-stop", func(w http.ResponseWriter, r *http.Request) {
+		h.mu.Lock()
+		h.skydiveStops++
+		h.skydiveMode, h.skydivePhase = "emergency_stop", "stopped"
+		state := h.skydiveStateLocked()
+		h.mu.Unlock()
+		writeTestJSON(w, http.StatusOK, map[string]any{"report": map[string]any{"state": state}, "available": true})
+	})
+	mux.HandleFunc("POST /api/v1/machines/{mid}/skydive/batch", func(w http.ResponseWriter, r *http.Request) {
+		var in map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		h.mu.Lock()
+		h.skydiveBatches = append(h.skydiveBatches, in)
+		if h.skydiveBatchError != "" {
+			state := h.skydiveStateLocked()
+			code := h.skydiveBatchError
+			h.mu.Unlock()
+			writeTestJSON(w, http.StatusConflict, map[string]any{"code": code, "error": code, "state": state})
+			return
+		}
+		preempt := h.skydivePreempt
+		hold := h.skydiveHold
+		state := h.skydiveStateLocked()
+		h.mu.Unlock()
+		if hold != nil {
+			select {
+			case <-hold:
+			case <-r.Context().Done():
+				h.mu.Lock()
+				h.skydiveCancelled++
+				h.mu.Unlock()
+				return
+			}
+		}
+		if preempt {
+			writeTestJSON(w, http.StatusConflict, map[string]any{"code": "human_preempted", "error": "human input preempted", "state": state})
+			return
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"receipt": map[string]any{"ok": true, "executed": 2}, "state": state})
 	})
 	mux.HandleFunc("GET /api/v1/ws", func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
@@ -776,4 +848,29 @@ func (h *fakeHub) subscribed(sid string) {
 func isVoiceID(id string) bool {
 	rest, ok := strings.CutPrefix(id, "voice-")
 	return ok && len(rest) == 16 && strings.Trim(rest, "0123456789abcdef") == ""
+}
+
+func writeTestJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func (h *fakeHub) skydiveStateLocked() map[string]any {
+	mode := h.skydiveMode
+	if mode == "" {
+		mode = "copilot"
+	}
+	phase := h.skydivePhase
+	if phase == "" {
+		phase = "running"
+	}
+	state := map[string]any{"mode": mode, "phase": phase, "lease_epoch": 5, "approval_revision": 2, "human_epoch": 0, "queued": 0}
+	if h.skydiveHumanPreempt {
+		state["mode"], state["phase"] = "copilot", "paused"
+		state["human_preempted"] = true
+		state["revoked_lease"] = true
+		state["reason"] = "human_preempted"
+	}
+	return state
 }

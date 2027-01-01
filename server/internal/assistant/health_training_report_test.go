@@ -3,19 +3,25 @@
 package assistant
 
 import (
-	"context"
 	"crypto/sha256"
 	"fmt"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/workouts"
+	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice/choicetest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// trainingChatPointer is the training chat's setting as it is stored.
+type trainingChatPointer struct {
+	Day       string `json:"day"`
+	MachineID string `json:"machine_id"`
+	SessionID string `json:"session_id"`
+}
 
 func strengthReportTestID(seed string) string {
 	v := sha256.Sum256([]byte(seed))
@@ -36,10 +42,10 @@ func checkDisabledWorkout(t *testing.T, s *Service, f *fakeHub, task schedule.Ta
 	}
 }
 
-func trainingReportFixture(t *testing.T) (*Service, *fakeHub, Store, schedule.Task, workouts.WorkoutReport) {
+func trainingReportFixture(t *testing.T) (*Service, *fakeHub, Store, schedule.Task, platformtest.WorkoutUpload) {
 	t.Helper()
 	s, f, _ := healthExecutionService(t)
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Tokyo" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Tokyo") })
 	w := sampleWorkout()
 	w.ID = strengthReportTestID("training-report-" + randomHex(6))
 	w.Activity = assistantwire.WorkoutActivityStrength
@@ -61,9 +67,7 @@ func trainingReportFixture(t *testing.T) (*Service, *fakeHub, Store, schedule.Ta
 			return "", "", false
 		}
 	}
-	if err := s.workouts().AcceptForTest(t.Context(), w); err != nil {
-		t.Fatal(err)
-	}
+	platformtest.UploadWorkout(t, s, w)
 	task, ok := taskByID(s, "workout-"+w.ID)
 	if !ok {
 		t.Fatal("report task missing")
@@ -99,10 +103,7 @@ func TestStrengthReportContinuesTrainingChat(t *testing.T) {
 	if before.SessionID != after.SessionID || before.Prompt != after.Prompt {
 		t.Fatal("transient selection changed stored task")
 	}
-	s.fleet.mu.Lock()
-	marked := !s.fleet.reportSent["training-source"].IsZero()
-	s.fleet.mu.Unlock()
-	if !marked {
+	if !s.fleet.done.ConsumeReportTurn("training-source", time.Now()) {
 		t.Fatal("report completion push not marked")
 	}
 }
@@ -120,8 +121,8 @@ func TestStrengthReportStartsTrainingChat(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var kept healthtell.TrainingChatPointer
-			if ok, err := d.Setting(t.Context(), healthtell.TrainingChatSetting, &kept); err != nil || !ok || kept.Day != day || kept.SessionID != sess.SessionID || kept.SessionID == "gone-training" || kept.MachineID != "server" {
+			var kept trainingChatPointer
+			if ok, err := d.Setting(t.Context(), "health.training_chat", &kept); err != nil || !ok || kept.Day != day || kept.SessionID != sess.SessionID || kept.SessionID == "gone-training" || kept.MachineID != "server" {
 				t.Fatalf("new training pointer: %+v %v", kept, err)
 			}
 			if p := f.lastSend(t); p["session_id"] != nil || p["cwd"] != "/home/me/"+s.healthRel() {
@@ -146,8 +147,8 @@ func TestStrengthReportReplacesDeletedTrainingChat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var kept healthtell.TrainingChatPointer
-	if ok, err := d.Setting(t.Context(), healthtell.TrainingChatSetting, &kept); err != nil || !ok || kept.SessionID != sess.SessionID || kept.SessionID == "deleted-training-report" || kept.Day != day {
+	var kept trainingChatPointer
+	if ok, err := d.Setting(t.Context(), "health.training_chat", &kept); err != nil || !ok || kept.SessionID != sess.SessionID || kept.SessionID == "deleted-training-report" || kept.Day != day {
 		t.Fatalf("deleted report chat was not replaced: %+v %v", kept, err)
 	}
 	if p := f.lastSend(t); p["session_id"] != nil {
@@ -163,9 +164,7 @@ func TestNonStrengthReportUnchanged(t *testing.T) {
 			if absent {
 				w.Activity = assistantwire.WorkoutActivityStrength
 			}
-			if err := s.workouts().AcceptForTest(context.Background(), w); err != nil {
-				t.Fatal(err)
-			}
+			platformtest.UploadWorkout(t, s, w)
 			if absent {
 				s.SetExtensions(nil)
 			}
@@ -175,8 +174,8 @@ func TestNonStrengthReportUnchanged(t *testing.T) {
 			}
 			day := w.Start.In(s.location(t.Context())).Format("2006-01-02")
 			putTrainingReportChat(t, s, f, day, "unrelated-training")
-			var kept healthtell.TrainingChatPointer
-			if _, err := s.store().Setting(t.Context(), healthtell.TrainingChatSetting, &kept); err != nil {
+			var kept trainingChatPointer
+			if _, err := s.store().Setting(t.Context(), "health.training_chat", &kept); err != nil {
 				t.Fatal(err)
 			}
 			got, selectedDay := s.workouts().PromptNow(t.Context(), task)
@@ -193,8 +192,8 @@ func TestNonStrengthReportUnchanged(t *testing.T) {
 					t.Fatalf("non-strength used training pointer: %v", p)
 				}
 			}
-			var after healthtell.TrainingChatPointer
-			if _, err := s.store().Setting(t.Context(), healthtell.TrainingChatSetting, &after); err != nil || after != kept {
+			var after trainingChatPointer
+			if _, err := s.store().Setting(t.Context(), "health.training_chat", &after); err != nil || after != kept {
 				t.Fatalf("ordinary report changed pointer: %+v %v", after, err)
 			}
 		})
@@ -204,7 +203,9 @@ func TestNonStrengthReportUnchanged(t *testing.T) {
 func TestHealthMainChatContinuesStrengthAndAerobicReports(t *testing.T) {
 	s, f, d, strength, _ := trainingReportFixture(t)
 	ctx := t.Context()
-	setSettings(t, s, func(v *Settings) { v.HealthMainChat = assistantwire.LabOn })
+	setSettings(t, s, func(v *Settings) {
+		v.Features = choicetest.Labs(assistantwire.UILabs{HealthMainChat: assistantwire.LabOn})
+	})
 	const sid = "ongoing-workout-chat"
 	putTrainingReportChat(t, s, f, "2001-01-01", sid)
 	if err := d.PutSetting(ctx, "health.main_chat", SessionRef{MachineID: "server", SessionID: sid}); err != nil {
@@ -212,9 +213,7 @@ func TestHealthMainChatContinuesStrengthAndAerobicReports(t *testing.T) {
 	}
 	aerobic := sampleWorkout()
 	aerobic.ID = strengthReportTestID("aerobic-ongoing-" + randomHex(6))
-	if err := s.workouts().AcceptForTest(ctx, aerobic); err != nil {
-		t.Fatal(err)
-	}
+	platformtest.UploadWorkout(t, s, aerobic)
 	report, ok := taskByID(s, "workout-"+aerobic.ID)
 	if !ok {
 		t.Fatal("aerobic workout did not enqueue a report")

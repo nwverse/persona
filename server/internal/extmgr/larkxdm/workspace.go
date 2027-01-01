@@ -81,16 +81,25 @@ func (s *Service) withWorkspaceContext(ctx context.Context) (context.Context, fu
 	}
 }
 
-// CancelWorkspace cancels registered operations for the channel or the workspace provider.
-func (s *Service) CancelWorkspace(id string) {
-	if id != Channel && id != WorkspaceProviderID {
-		return
+// CancelWorkspace cancels registered operations when any changed installation is
+// the visitor channel itself or the private workspace provider. It reports
+// whether a dependency changed so the root can notify the assistant.
+func (s *Service) CancelWorkspace(extensionIDs ...string) bool {
+	affected := false
+	for _, id := range extensionIDs {
+		if id == channelID || id == WorkspaceProviderID {
+			affected = true
+		}
+	}
+	if !affected {
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, cancel := range s.workspace {
 		cancel()
 	}
+	return true
 }
 
 // applyWorkspaceConfig reads the workspace grant block from the same extension config. The legacy backend switch is
@@ -218,7 +227,7 @@ func (s *Service) WorkspaceCall(ctx context.Context, h WorkspaceHost, req assist
 			})
 			return out, ErrWorkspaceUnavailable
 		}
-		q, err := guestworkspace.Parse(req.Tool, req.Args)
+		q, err := guestworkspace.Parse(req.Tool, req.Args.Raw())
 		reason := classifyParseError(err, q, req)
 		if err != nil || q.RequestID != req.RequestID {
 			h.Audit("workspace_read", reason, map[string]any{

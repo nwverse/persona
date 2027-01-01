@@ -47,9 +47,9 @@ import {
   type MessageFooterEntryID,
 } from "./chat/message-footer-placements";
 import {
-  DEFAULT_PROCESS_BLOCK_ORDER,
   MESSAGE_BACKGROUND_ACTIVITY,
   MESSAGE_PROCESS_BLOCKS_REGION,
+  RELEASED_PROCESS_BLOCK_ORDER,
   messageProcessBlocksPlacementBinding,
   type MessageProcessBlockID,
 } from "./chat/message-process-blocks-placements";
@@ -193,7 +193,7 @@ export function releasedMessageProcessBlocksSpec(): ReleasedRegionSpec<MessagePr
   return {
     regionId: MESSAGE_PROCESS_BLOCKS_REGION,
     countRule: "none",
-    entries: DEFAULT_PROCESS_BLOCK_ORDER.map((id) => ({
+    entries: RELEASED_PROCESS_BLOCK_ORDER.map((id) => ({
       id,
       visibility: messageProcessBlocksPlacementBinding.entries[id].defaultVisibility,
     })),
@@ -241,9 +241,9 @@ export function releasedSidebarConversationsSpec(): ReleasedRegionSpec<SidebarCo
 
 export function releasedSidebarAgentsSpec(): ReleasedRegionSpec<SidebarAgentsEntryID> {
   // Web shows archives and mark-all-seen without anyone accepting them, unlike the recommendation. The pinned chip, the
-  // history (#44011) and the snoozed Agents (#44352) start hidden.
+  // history (#44011), the snoozed Agents (#44352), and the show-hidden toggle start hidden.
   const ids = Object.keys(sidebarAgentsPlacementBinding.entries) as readonly SidebarAgentsEntryID[];
-  const hidden = new Set<SidebarAgentsEntryID>([NAV_SIDEBAR_AGENTS_PINNED_CHIP, NAV_SIDEBAR_HISTORY, "core/navigation.sidebar-agents-snoozed"]);
+  const hidden = new Set<SidebarAgentsEntryID>([NAV_SIDEBAR_AGENTS_PINNED_CHIP, NAV_SIDEBAR_HISTORY, "core/navigation.sidebar-agents-snoozed", "core/navigation.sidebar-agents-hidden"]);
   return {
     regionId: SIDEBAR_AGENTS_REGION,
     countRule: "none",

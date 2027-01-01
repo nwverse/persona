@@ -202,8 +202,8 @@ func (s *backlogStore) InsertTodoDecision(context.Context, db.TodoDecisionRow) (
 func (s *backlogStore) CommitTodoAnswer(context.Context, string, []db.TodoDecisionRow, map[string]any, time.Time) (*db.TodoRow, []db.TodoDecisionRow, error) {
 	return nil, nil, nil
 }
-func (s *backlogStore) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, error) {
-	return nil, nil
+func (s *backlogStore) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, time.Time, error) {
+	return nil, time.Time{}, nil
 }
 func (s *backlogStore) ReportConcern(context.Context, db.TodoDecisionRow, string) (*db.TodoRow, bool, error) {
 	return nil, false, nil
@@ -355,24 +355,6 @@ func (s *backlogLaterStore) DeleteRelayLaterItems(_ context.Context, deleteItemI
 	return nil
 }
 
-func (s *backlogLaterStore) ImportLegacyRelayLater(_ context.Context, items []db.RelayLaterRow, sends []db.RelayLaterSendRow) ([]db.RelayLaterRow, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]db.RelayLaterRow, 0, len(items))
-	for _, row := range items {
-		s.nextLaterID++
-		row.ID = s.nextLaterID
-		row.Payload = slices.Clone(row.Payload)
-		s.laterItems[row.ID] = row
-		out = append(out, row)
-	}
-	for _, row := range sends {
-		row.Payload = slices.Clone(row.Payload)
-		s.laterSends[row.CarryKey] = row
-	}
-	return out, nil
-}
-
 var _ keptwatch.LaterStore = (*backlogLaterStore)(nil)
 
 type recordedSend struct {
@@ -384,6 +366,8 @@ type recordedSend struct {
 }
 
 type backlogHub struct {
+	sendError  func(string) error
+	readPage   func(json.RawMessage) (json.RawMessage, error)
 	mu         sync.Mutex
 	sessions   []proto.Session
 	sends      []recordedSend
@@ -418,6 +402,9 @@ func (h *backlogHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (j
 		}
 		return json.Marshal(map[string]any{"ok": false})
 	case assistant.DeviceSessionItems:
+		if h.readPage != nil {
+			return h.readPage(call.Params)
+		}
 		var in struct {
 			SessionID string `json:"session_id"`
 		}
@@ -448,6 +435,12 @@ func (h *backlogHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (j
 			Text:      in.Text,
 			Source:    srcKind,
 		})
+		if h.sendError != nil {
+			if err := h.sendError(in.OnceID); err != nil {
+				h.mu.Unlock()
+				return nil, err
+			}
+		}
 		h.transcript[in.SessionID] = append(h.transcript[in.SessionID], proto.Item{
 			Role: "user",
 			Kind: proto.KindText,

@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"os"
@@ -59,7 +60,11 @@ type node struct {
 	repeats  int           // sends answered from a kept receipt
 	lag      time.Duration // how late the transcript shows a line
 	unread   bool          // reading the transcript fails, sending works
+	away     bool          // the computer is offline: nothing is answered
 	reads    int
+	page     int    // how many of a transcript's last items one answer has, 0: all of them
+	asked    []ask  // every send that got here, in order
+	onRead   func() // as a transcript is asked for, before the answer
 	pushes   []assistant.NotifyRequest
 	cards    []proto.Interaction              // as the apps last saw them
 	later    bool                             // a send is answered "queued": the conversation takes it up some time, if at all
@@ -67,6 +72,9 @@ type node struct {
 	onSend   func(session, text string) bool  // before a send is taken; false: the node never gets it
 	onTaken  func(session, text string) error
 }
+
+// ask is one send as the node was asked for it, whatever came of it.
+type ask struct{ session, once, text string }
 
 func newNode(c *clock) *node {
 	n := &node{clock: c, receipts: map[string]time.Time{}, took: map[string][]proto.Item{}}
@@ -101,6 +109,18 @@ func (n *node) status(id, status string) {
 	}
 }
 
+// asks are the sends the node was asked for.
+func (n *node) asks() []ask {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.asked)
+}
+
+// line has the transcript of conversation id show a line nobody sent: text, as of at.
+func (n *node) line(id, text string, at time.Time) {
+	n.took[id] = append(n.took[id], proto.Item{Seq: len(n.took[id]) + 1, Role: "user", Kind: proto.KindText, Text: text, TS: at})
+}
+
 // arrived is how often conversation id was given a message containing mark.
 func (n *node) arrived(id, mark string) (count int) {
 	n.mu.Lock()
@@ -119,8 +139,15 @@ func (n *node) call(method string, params json.RawMessage) (json.RawMessage, err
 		Text        string `json:"text"`
 		OnceID      string `json:"once_id"`
 		ClientMsgID string `json:"client_msg_id"`
+		Before      *int   `json:"before_seq"`
 	}
 	_ = json.Unmarshal(params, &in)
+	n.mu.Lock()
+	away := n.away && in.SessionID != ""
+	n.mu.Unlock()
+	if away && method != assistant.DeviceSessionGet {
+		return nil, &rpc.Error{Code: assistantwire.CodeMachineOffline, Message: "the computer is not connected"}
+	}
 	switch method {
 	case assistant.DeviceDevicesList:
 		return json.Marshal(map[string]any{"devices": []assistant.Device{{ID: "server", Name: "server", Online: true, Reachable: true}}})
@@ -135,6 +162,12 @@ func (n *node) call(method string, params json.RawMessage) (json.RawMessage, err
 		return json.Marshal(map[string]any{"ok": false})
 	case assistant.DeviceSessionItems:
 		n.mu.Lock()
+		during := n.onRead
+		n.mu.Unlock()
+		if during != nil {
+			during()
+		}
+		n.mu.Lock()
 		defer n.mu.Unlock()
 		n.reads++
 		if n.unread {
@@ -142,13 +175,18 @@ func (n *node) call(method string, params json.RawMessage) (json.RawMessage, err
 		}
 		items := []proto.Item{}
 		for _, it := range n.took[in.SessionID] {
-			if !it.TS.Add(n.lag).After(n.clock.Now()) {
+			if !it.TS.Add(n.lag).After(n.clock.Now()) && (in.Before == nil || it.Seq < *in.Before) {
 				items = append(items, it)
 			}
 		}
-		return json.Marshal(map[string]any{"items": items})
+		more := n.page > 0 && len(items) > n.page
+		if more {
+			items = items[len(items)-n.page:]
+		}
+		return json.Marshal(map[string]any{"items": items, "has_more": more})
 	case assistant.DeviceSessionSend, assistant.DeviceSessionSendOnce, assistantwire.DeviceAssistantSend:
 		n.mu.Lock()
+		n.asked = append(n.asked, ask{in.SessionID, cmp.Or(in.OnceID, in.ClientMsgID), in.Text})
 		before, after, refuse, later := n.onSend, n.onTaken, n.refuse, n.later
 		n.mu.Unlock()
 		if refuse != nil {
@@ -209,6 +247,21 @@ type process struct {
 	dead                   atomic.Bool
 	calls                  atomic.Int64
 	save                   atomic.Pointer[func(key string, value any) string]
+	readFault              atomic.Bool // the next relay read fails, simulating a lost read after an uncertain write
+}
+
+func (p *process) SettingsPrefix(ctx context.Context, prefix string) (map[string]json.RawMessage, error) {
+	if p.readFault.Load() && strings.HasPrefix(prefix, relayKey+".conv:") {
+		return nil, errSave
+	}
+	return p.Store.SettingsPrefix(ctx, prefix)
+}
+
+func (p *process) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if p.readFault.Load() && isRelay(key) {
+		return false, errSave
+	}
+	return p.Store.Setting(ctx, key, out)
 }
 
 // kill is the process gone at this instant: no more calls out, no more writes, nothing flushed.

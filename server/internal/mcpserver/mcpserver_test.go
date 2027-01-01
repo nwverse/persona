@@ -13,10 +13,119 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolschema"
 )
 
 func listRequest() request {
 	return request{JSONRPC: "2.0", ID: json.RawMessage(`2`), Method: "tools/list"}
+}
+
+func TestToolsCallWholeJSONPage(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "1")
+	t.Setenv("PERSONA_MCP_PLAIN", "")
+	t.Setenv("PERSONA_MCP_MAX_RESULT_BYTES", "768")
+	const tool = "phone_health_samples"
+	const note = "This page comes from a saved snapshot."
+	const small = `{ "rows": [ { "id": "first" }, { "id": "last" } ], "next": "next-page" }`
+	const compact = `{"rows":[{"id":"first"},{"id":"last"}],"next":"next-page"}`
+	padding := strings.Repeat(" ", 800)
+	large := `{"rows":[{"id":"first"},{"id":"` + strings.Repeat("x", 900) + `"}],"next":"next-page"}`
+	tools := append(foldMainLikeTools(), foldNodeTool{
+		Name:         tool,
+		Description:  "Read one page of records.",
+		InputSchema:  json.RawMessage(`{"type":"object","properties":{"limit":{"type":"integer"}}}`),
+		DeferLoading: true,
+	})
+	list := foldReplyBody(t, "page-revision", true, tools)
+	for _, tc := range []struct {
+		name, input, want string
+		folded, upstream  bool
+		errorKind         string
+	}{
+		{"unchanged", small, small, false, false, ""},
+		{"compacted", padding + small, compact, true, false, ""},
+		{"oversized", padding + large, "", false, false, ""},
+		{"folded oversized", padding + large, "", true, false, ""},
+		{"upstream error", "Source unavailable", "Source unavailable", false, true, "unavailable"},
+		{"folded upstream error", "Source unavailable", "Source unavailable", true, true, "unavailable"},
+		{"folded argument error", "Invalid limit", "Invalid limit\nparams: limit", true, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := proto.TextResult(note, tc.upstream)
+			if tc.errorKind != "" {
+				reply = proto.ErrorResult(tc.errorKind, note, 0)
+			}
+			reply.Content = append(reply.Content, proto.Content{Type: "text", Text: tc.input})
+			body, err := json.Marshal(reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := installFoldRecorder(t, list, body)
+			args := map[string]any{"limit": 8}
+			req := foldCallRequest(t, tool, args)
+			if tc.folded {
+				req = foldCallRequest(t, foldCallTool, map[string]any{"name": tool, "arguments": args})
+			}
+			result, rpcErr := handle(t.Context(), "test", req)
+			if rpcErr != nil {
+				t.Fatal(rpcErr)
+			}
+			if calls := rec.callRequests(); len(calls) != 1 || calls[0]["name"] != tool {
+				t.Fatalf("unexpected calls: %v", calls)
+			}
+			envelope := result.(map[string]any)
+			blocks := envelope["content"].([]map[string]any)
+			if len(blocks) != 2 || blocks[0]["text"] != note || blocks[1]["type"] != "text" {
+				t.Fatal("expected the original note followed by one text block")
+			}
+			got := blocks[1]["text"].(string)
+			if tc.want != "" {
+				if envelope["isError"] != tc.upstream || got != tc.want {
+					t.Fatalf("unexpected result: isError=%v text=%.240q", envelope["isError"], got)
+				}
+				return
+			}
+			sizes := fmt.Sprintf("original %d bytes, compacted %d bytes, maximum 768 bytes", len(note)+len(tc.input), len(note)+len(large))
+			if envelope["isError"] != true || !strings.Contains(got, sizes) || !strings.Contains(got, "smaller limit") ||
+				strings.ContainsAny(got, "{}") || strings.Contains(got, "next-page") || strings.Contains(got, "params:") {
+				t.Fatalf("expected a retryable page error, got %.240q", got)
+			}
+		})
+	}
+}
+
+func TestWholeJSONPageRefreshesOutdatedSchema(t *testing.T) {
+	const tool = "repositories_list"
+	old := json.RawMessage(`{"type":"object"}`)
+	fresh := json.RawMessage(`{"type":"object","properties":{"limit":{"type":"integer"}}}`)
+	list := foldReplyBody(t, "current", false, []proto.Tool{{Name: tool, InputSchema: fresh}})
+	body, err := json.Marshal(proto.ErrorResult(toolschema.Outdated, "Refresh the declaration.", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := installFoldRecorder(t, list, body)
+	staged := schemaViews{}
+	ctx := context.WithValue(t.Context(), stagedSchemasKey{}, staged)
+	req := foldCallRequest(t, tool, map[string]any{})
+	req.seen = schemaViews{tool: {hash: toolschema.Fingerprint(old)}}
+	result, rpcErr := handle(ctx, "test", req)
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	envelope := result.(map[string]any)
+	blocks := envelope["content"].([]map[string]any)
+	if envelope["isError"] != true || len(blocks) != 2 || blocks[0]["text"] != "Refresh the declaration." {
+		t.Fatalf("missing schema recovery response: %v", envelope)
+	}
+	raw, ok := strings.CutPrefix(blocks[1]["text"].(string), "Current inputSchema for "+tool+": ")
+	want := toolschema.Fingerprint(fresh)
+	if !ok || want == "" || toolschema.Fingerprint(json.RawMessage(raw)) != want || staged[tool].hash != want {
+		t.Fatalf("fresh schema and staged fingerprint disagree: %q, %v", raw, staged)
+	}
+	if calls := rec.callRequests(); len(calls) != 1 || calls[0]["client_schema_hash"] != toolschema.Fingerprint(old) {
+		t.Fatalf("expected one call using the original fingerprint: %v", calls)
+	}
 }
 
 // fakeNode answers the n-th dial (from 1) with dial(n).
@@ -198,6 +307,12 @@ func TestToolsCallFailureSaysWhetherTheToolMayHaveRun(t *testing.T) {
 		{"deadline", expired,
 			func(int) ([]byte, error) { return nil, errors.New("node closed connection: read unix: i/o timeout") },
 			[]string{"timed out", "may still have run", "check"}, []string{"not reachable"}},
+		{"child deadline", context.Background(),
+			func(int) ([]byte, error) { return nil, context.DeadlineExceeded },
+			[]string{"timed out before returning the result", "may still have run", "check"}, []string{"Lost the connection", "not reachable"}},
+		{"wrapped child deadline", context.Background(),
+			func(int) ([]byte, error) { return nil, fmt.Errorf("node call: %w", context.DeadlineExceeded) },
+			[]string{"timed out before returning the result", "may still have run", "check"}, []string{"Lost the connection", "not reachable"}},
 		{"non-JSON reply", context.Background(),
 			func(int) ([]byte, error) { return []byte("panic: oops\n"), nil },
 			[]string{"bad response from Persona node", "invalid character"}, []string{"not reachable"}},
@@ -985,5 +1100,83 @@ func TestCodexThreadIDForwardedOnMCPRequests(t *testing.T) {
 		if m["codex_thread_id"] != thread {
 			t.Fatalf("request %d codex_thread_id = %v, want %q", i, m["codex_thread_id"], thread)
 		}
+	}
+}
+
+func TestServeParallelToolCallsChildDeadlineKeepsConnectionOpen(t *testing.T) {
+	old := dialNode
+	t.Cleanup(func() { dialNode = old })
+	started := make(chan struct{})
+	release := make(chan struct{})
+	dialNode = func(ctx context.Context, req any) ([]byte, error) {
+		name := req.(map[string]any)["name"].(string)
+		if name == "mail_send" {
+			close(started)
+			select {
+			case <-release:
+				return nil, context.DeadlineExceeded
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		select {
+		case <-started:
+			return json.Marshal(proto.TextResult(name, false))
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	in, w := io.Pipe()
+	out := &syncBuf{}
+	done := make(chan error, 1)
+	go func() { done <- Serve(t.Context(), "test", in, out) }()
+	defer func() {
+		_ = w.Close()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	enc := json.NewEncoder(w)
+	send := func(id string, req request) {
+		t.Helper()
+		req.ID = json.RawMessage(id)
+		if err := enc.Encode(req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send("1", toolsCallRequest("mail_send"))
+	send("2", toolsCallRequest("phone_location_current"))
+	send("3", toolsCallRequest("notify_user"))
+	waitFor(t, "both concurrent calls", func() bool {
+		return strings.Count(out.String(), "\n") == 2
+	})
+	close(release)
+	waitFor(t, "child timeout", func() bool { return strings.Count(out.String(), "\n") == 3 })
+	send("4", request{JSONRPC: "2.0", Method: "ping"})
+	waitFor(t, "ping after timeout", func() bool { return strings.Count(out.String(), "\n") == 4 })
+
+	replies := map[string]response{}
+	for line := range strings.SplitSeq(strings.TrimSpace(out.String()), "\n") {
+		var reply response
+		if err := json.Unmarshal([]byte(line), &reply); err != nil {
+			t.Fatal(err)
+		}
+		if reply.Error != nil || reply.Result == nil {
+			t.Fatalf("unexpected RPC response: %s", line)
+		}
+		replies[string(reply.ID)] = reply
+	}
+	text, failed := resultTextAndError(t, replies["1"].Result)
+	if !failed || !strings.Contains(text, "timed out before returning the result") || !strings.Contains(text, "may still have run") {
+		t.Fatalf("mail_send timeout: isError=%v, text=%q", failed, text)
+	}
+	for id, want := range map[string]string{"2": "phone_location_current", "3": "notify_user"} {
+		if got, failed := resultTextAndError(t, replies[id].Result); failed || got != want {
+			t.Errorf("response %s: isError=%v, got %q, want %q", id, failed, got, want)
+		}
+	}
+	if _, ok := replies["4"]; !ok {
+		t.Fatal("missing ping response")
 	}
 }

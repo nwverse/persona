@@ -57,19 +57,19 @@ func (h *Hub) previewOriginDeps() previeworigin.OriginDeps {
 				PrivateNetworkOnly:    h.cfg.Security.PrivateNetworkOnly,
 				PlaintextLoopbackOnly: h.cfg.Security.PlaintextLoopbackOnly,
 				AllowPublicPlaintext:  h.cfg.Security.AllowPublicPlaintext,
-				CheckPreview:          h.cfg.checkPreview,
+				CheckPreview:          func() error { return h.cfg.originSite().CheckPreview() },
 				TLSPin:                func() int { port, _ := h.tlsPin(); return port },
 			}
 		},
 		DeriveBoxKey:      h.previewDeriveBoxKey,
 		LegacySeed:        h.previewLegacySeed,
 		Principal:         h.previewPrincipal,
-		IsDeviceRevoked:   h.isDeviceRevoked,
+		IsDeviceRevoked:   h.devtok.devices.Revoked,
 		CheckDeviceActive: h.previewCheckDeviceActive,
 		CheckMasterHash:   h.previewCheckMasterHash,
 		SourceOf:          h.previewSource,
 		MachineByID: func(id string) (previeworigin.OriginMachine, bool) {
-			m := h.localMachine(id)
+			m := h.reg().MachineByID(id)
 			if m == nil {
 				return previeworigin.OriginMachine{}, false
 			}

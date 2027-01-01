@@ -39,6 +39,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/conformance/imessagetest"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -344,7 +345,6 @@ func TestIMessageHandoffShape(t *testing.T) {
 		{"node machines field named computers", func(m *extension.Manifest) { m.Node.Machines = "computers" }, false},
 		{"a linux node build", func(m *extension.Manifest) { m.Node.Command.ByPlatform["linux-amd64"] = "bin/imessage" }, false},
 		{"node http", func(m *extension.Manifest) { m.Node.HTTP = true }, false},
-		{"node agent runtimes", func(m *extension.Manifest) { m.Node.Permissions.AgentRuntimes = true }, false},
 		{"an extra configuration property", func(m *extension.Manifest) {
 			m.Configuration = json.RawMessage(`{"type":"object","properties":{` +
 				`"machines":{"type":"array","items":{"type":"string"}},"extra":{"type":"string"}}}`)
@@ -636,19 +636,16 @@ func savedIMessageBuiltin() extension.Record {
 	}
 }
 
-// Run the production Manager over stdio under the real manifest. The synthetic
+// Run the standalone extensions/imessage binary over stdio under its real manifest. The synthetic
 // Darwin node records the launch and answers reader calls over the RPC pipe.
 func standardIMessagePackage(t *testing.T) string {
 	t.Helper()
-	raw, err := os.ReadFile("../../extensions/imessage/manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	bin, raw := imessagetest.BuildBinary(t)
 	m, err := extension.Parse(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	self, err := os.Executable()
+	binBytes, err := os.ReadFile(bin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -659,8 +656,7 @@ func standardIMessagePackage(t *testing.T) string {
 			if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
 				t.Fatal(err)
 			}
-			launcher := fmt.Sprintf("#!/bin/sh\nPERSONA_TEST_PLUGIN=imessage exec %q \"$@\"\n", self)
-			if err := os.WriteFile(file, []byte(launcher), 0755); err != nil {
+			if err := os.WriteFile(file, binBytes, 0755); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1445,6 +1441,32 @@ func TestIMessageMigrationCommitsChoiceAndEnableTogether(t *testing.T) {
 	}
 }
 
+func TestIMessageMigrationLeavesUninstallStopShellUntouched(t *testing.T) {
+	h, store := imessageMigrationHub(t)
+	ctx := context.Background()
+	h.cfg.IMessage = &imessagewire.Config{Machine: "mac"}
+	if err := store.PutSetting(ctx, "migrations.builtin_stop_shell."+imessagewire.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	before := h.imessageRow().Record
+	h.migrateIMessage(ctx)
+	assertStopped := func(t *testing.T, row *extension.Extension) {
+		t.Helper()
+		if row == nil || row.Record.Enabled || imessageRowPickedMac(row) != "" || !row.Record.UpdatedAt.Equal(before.UpdatedAt) {
+			t.Fatalf("legacy migration reopened the uninstall stop shell: %+v", row)
+		}
+	}
+	assertStopped(t, h.imessageRow())
+	h2 := newTestManager(t)
+	h2.store, h2.cfg.IMessage = store, &imessagewire.Config{Machine: "mac"}
+	_, _ = imessageNode(t, h2, imessageConnectorAnswer)
+	startTestExtensions(t, h2)
+	assertStopped(t, h2.imessageRow())
+	if machine, legacy := h2.imessageSelection(h2.imessageRow()); machine != "" || legacy {
+		t.Fatalf("uninstall stop shell selected legacy Messages: machine=%q legacy=%t", machine, legacy)
+	}
+}
+
 func TestIMessageMigrationWriteFailuresStayReentrant(t *testing.T) {
 	h, store := imessageMigrationHub(t)
 	ctx := context.Background()
@@ -1819,7 +1841,7 @@ func TestIMessageMigrationCommittedRowSurvivesRestart(t *testing.T) {
 	}
 }
 
-func TestIMessageReaderRejectsAgentRuntimesAndAttachedProcess(t *testing.T) {
+func TestIMessageReaderRejectsAttachedProcess(t *testing.T) {
 	h := &Manager{}
 	base := imessageLike("1.0.0")
 	if !h.trustedIMessageReader(&extension.Extension{
@@ -1828,16 +1850,6 @@ func TestIMessageReaderRejectsAgentRuntimesAndAttachedProcess(t *testing.T) {
 		Full:     base,
 	}) {
 		t.Fatal("precondition: the compiled local reader shape is trusted")
-	}
-
-	agent := imessageLike("1.0.0")
-	agent.Node.Permissions.AgentRuntimes = true
-	if h.trustedIMessageReader(&extension.Extension{
-		Record:   extension.Record{ID: imessagewire.ID, Source: extension.SourceBuiltin, Enabled: true},
-		Manifest: agent,
-		Full:     agent,
-	}) {
-		t.Fatal("an agent_runtimes program may read Messages")
 	}
 
 	attached := &extension.Extension{
@@ -1853,8 +1865,5 @@ func TestIMessageReaderRejectsAgentRuntimesAndAttachedProcess(t *testing.T) {
 	}
 	if h.approvedIMessageReader(attached.Record, base) {
 		t.Fatal("approved reader admission accepted an attached process")
-	}
-	if h.approvedIMessageReader(extension.Record{ID: imessagewire.ID}, agent) {
-		t.Fatal("approved reader admission accepted agent_runtimes")
 	}
 }

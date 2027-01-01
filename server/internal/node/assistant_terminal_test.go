@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 // A directory is only a fallback signal: a real host pane can run from the same directory as a headless assistant.
@@ -31,7 +33,7 @@ func TestAssistantClassificationRespectsHostPane(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n, home := testNode(t)
 			id := "11111111-2222-4333-8444-555555555555"
-			n.agents[id] = host.Agent{PaneID: tc.pane}
+			seedLiveAgent(n, id, host.Agent{PaneID: tc.pane})
 			if tc.transcript {
 				p := filepath.Join(home, ".claude", "projects", projectName(filepath.Join(home, ".persona", "assistant")), id+".jsonl")
 				if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
@@ -40,12 +42,12 @@ func TestAssistantClassificationRespectsHostPane(t *testing.T) {
 				if err := os.WriteFile(p, nil, 0o600); err != nil {
 					t.Fatal(err)
 				}
-				n.paths[id] = p
+				n.localTranscripts.Paths().SetNow(id, p)
 			} else {
-				n.state.put(id, sessionState{Cwd: filepath.Join(home, ".persona", "assistant")})
+				recordtest.Put(n.state, id, recordtest.Row{Cwd: filepath.Join(home, ".persona", "assistant")})
 			}
 			if tc.process {
-				n.processes.Register(id, "", &assistantProc{})
+				n.processes.Register(id, "", testProc(agentexec.ProcessStart{}))
 			}
 			if got := n.isAssistantSession(id); got != tc.want {
 				t.Fatalf("isAssistantSession = %v, want %v", got, tc.want)
@@ -56,7 +58,7 @@ func TestAssistantClassificationRespectsHostPane(t *testing.T) {
 
 func TestTerminalWatchStillRejectsHeadlessAssistant(t *testing.T) {
 	n, home := testNode(t)
-	n.state.put("headless", sessionState{Cwd: filepath.Join(home, ".persona", "assistant")})
+	recordtest.Put(n.state, "headless", recordtest.Row{Cwd: filepath.Join(home, ".persona", "assistant")})
 	if _, err := n.terminalWatch(context.Background(), "headless", nil); err == nil || !strings.Contains(err.Error(), "has no terminal") {
 		t.Fatalf("watch headless assistant: %v", err)
 	}

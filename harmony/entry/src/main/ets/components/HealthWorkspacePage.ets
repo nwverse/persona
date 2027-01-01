@@ -43,6 +43,10 @@ export struct HealthWorkspacePage {
   @Param row: ResourceRow | undefined = undefined;
   @Param list: boolean = true;
   @Param showReadOnlyHistory: boolean = true;
+  // True only for the companion workspace tab of an active health extension home (#41710).
+  // The extension home already owns water/protein intake, so the legacy gauge is hidden there;
+  // every legacy/offline/demo/old-Manager path leaves this false and renders the gauge unchanged.
+  @Param extensionHome: boolean = false;
   @Event onOpenResource: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onChat: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onLink: (url: string) => void = (_url: string) => {};
@@ -121,9 +125,9 @@ export struct HealthWorkspacePage {
   @Builder reportUploadMenu() {
     Menu() {
       MenuItem({ content: tr('health_upload_pdf') }).enabled(!this.pickerBusy && this.workspace.canUploadReports())
-        .onClick(() => this.pickReportDocuments())
+        .onClick(() => { void this.pickReportDocuments(); })
       MenuItem({ content: tr('health_upload_photos') }).enabled(!this.pickerBusy && this.workspace.canUploadReports())
-        .onClick(() => this.pickReportPhotos())
+        .onClick(() => { void this.pickReportPhotos(); })
     }
   }
 
@@ -144,24 +148,29 @@ export struct HealthWorkspacePage {
     return failure.message === 'health_report_file_too_large' ? 'health_report_file_too_large' : 'health_report_file_read_failed';
   }
 
-  private readReport(uri: string, name: string = ''): HealthPickedReport {
-    const info = fileIo.statSync(uri);
+  private async readReport(uri: string, name: string = ''): Promise<HealthPickedReport> {
+    const info = await fileIo.stat(uri);
     if (!Number.isSafeInteger(info.size) || info.size <= 0) throw new Error('health_report_file_read_failed');
     if (info.size > HEALTH_REPORT_LIMIT) throw new Error('health_report_file_too_large');
-    const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+    const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
     try {
       const bytes = new ArrayBuffer(info.size);
       let offset = 0;
       while (offset < info.size) {
         const chunk = new ArrayBuffer(Math.min(256 * 1024, info.size - offset));
-        const read = fileIo.readSync(file.fd, chunk, { length: chunk.byteLength });
+        const read = await fileIo.read(file.fd, chunk, { length: chunk.byteLength });
         if (read <= 0 || read > chunk.byteLength) throw new Error('health_report_file_read_failed');
         new Uint8Array(bytes, offset, read).set(new Uint8Array(chunk, 0, read));
         offset += read;
       }
       if (offset !== info.size) throw new Error('health_report_file_read_failed');
       return new HealthPickedReport(name || this.reportName(uri), bytes);
-    } finally { fileIo.closeSync(file.fd); }
+    } finally {
+      try { await fileIo.close(file.fd); } catch (err) {
+        const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+        console.warn('cleanup:health_report_close', typeof code === 'number' ? code : 0);
+      }
+    }
   }
 
   private appendReportPath(path: string): void {
@@ -181,7 +190,8 @@ export struct HealthWorkspacePage {
       if (!this.pickerCurrent(scope, manager, revision)) return;
       for (const uri of uris) {
         if (!this.pickerCurrent(scope, manager, revision)) return;
-        const report = this.readReport(uri);
+        const report = await this.readReport(uri);
+        if (!this.pickerCurrent(scope, manager, revision)) return;
         const path = await this.workspace.uploadReport(report.name, report.bytes);
         if (!this.pickerCurrent(scope, manager, revision)) return;
         if (!path) return;
@@ -218,7 +228,8 @@ export struct HealthWorkspacePage {
         } finally { result.close(); }
         if (!this.pickerCurrent(scope, manager, revision)) return;
         if (!asset || asset.photoType !== photoAccessHelper.PhotoType.IMAGE || asset.uri !== uri) throw new Error('health_report_file_read_failed');
-        const report = this.readReport(asset.uri, asset.displayName || this.reportName(asset.uri));
+        const report = await this.readReport(asset.uri, asset.displayName || this.reportName(asset.uri));
+        if (!this.pickerCurrent(scope, manager, revision)) return;
         const path = await this.workspace.uploadReport(report.name, report.bytes);
         if (!this.pickerCurrent(scope, manager, revision)) return;
         if (!path) return;
@@ -271,6 +282,14 @@ export struct HealthWorkspacePage {
     return workspaceHorizontalPadding(this.paneWidth);
   }
 
+  @Builder private memoryDeleteButton(binding: Binding<HealthMemoryFile>) {
+    Button({ type: ButtonType.Circle }) {
+      SymbolGlyph(IconActions.symbol('delete')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('delete', false)])
+    }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('delete')).bindTips(tr('delete'))
+      .enabled(this.workspace.canEditMemory() && !this.workspace.busy)
+      .onClick(() => { Haptics.attention(); this.confirmDeleteMemory(binding.value); }).id('health.memory.delete')
+  }
+
   @Builder memoryDetail(binding: Binding<HealthMemoryFile>) {
     Column({ space: Tokens.gap }) {
       Row({ space: Tokens.gap }) {
@@ -296,16 +315,14 @@ export struct HealthWorkspacePage {
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(this.workspace.canSaveMemory())
             .onClick(() => this.workspace.saveMemory().then((saved: boolean) => { if (saved) { Haptics.success(); this.editingMemory = false; } }).catch(() => false))
             .id('health.memory.save')
-          Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('delete')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('delete', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('delete')).bindTips(tr('delete')).enabled(this.workspace.canEditMemory() && !this.workspace.busy)
-            .onClick(() => { Haptics.attention(); this.confirmDeleteMemory(binding.value); }).id('health.memory.delete')
+          this.memoryDeleteButton(binding)
         }.width('100%')
       } else {
         MarkdownText({ text: this.workspace.memoryDraft, chatReply: true, onLink: (url: string) => this.safeLink(url) })
         if (this.workspace.memoryError) Text(tr(this.workspace.memoryError))
           .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('app.color.persona_danger')).width('100%')
-        if (binding.value.name !== 'MEMORY.md') Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('delete')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('delete', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('delete')).bindTips(tr('delete')).enabled(this.workspace.canEditMemory() && !this.workspace.busy)
-          .onClick(() => { Haptics.attention(); this.confirmDeleteMemory(binding.value); }).id('health.memory.delete')
+        if (binding.value.name !== 'MEMORY.md') this.memoryDeleteButton(binding)
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.inset)
       .backgroundColor($r('sys.color.comp_background_tertiary')).borderRadius(PhoneStyle.cardRadius)
@@ -399,12 +416,14 @@ export struct HealthWorkspacePage {
         .minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader')).fontWeight(600).fontColor(Colors.secondary)
         .width('100%').constraintSize({minHeight:PhoneStyle.formSize(40.3,47.7,this.environment.fontScale)}).padding({left:20,right:20})
       Column() {
-        Button({type:ButtonType.Normal}) { this.suggestionLabel('health_upload_report', true) }
-          .width('100%').constraintSize({minHeight:PhoneStyle.formSize(52.3,59.3,this.environment.fontScale)})
-          .padding(0).buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent)
-          .overlay(this.suggestionDivider('health_upload_report'),{align:Alignment.Bottom})
-          .accessibilityText(tr('health_upload_report')).bindMenu(this.reportUploadMenu)
-          .enabled(!this.pickerBusy && this.workspace.canUploadReports()).id('health.report.upload')
+        Stack({ alignContent: Alignment.Bottom }) {
+          Button({type:ButtonType.Normal}) { this.suggestionLabel('health_upload_report', true) }
+            .width('100%').constraintSize({minHeight:PhoneStyle.formSize(52.3,59.3,this.environment.fontScale)})
+            .padding(0).buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent)
+            .accessibilityText(tr('health_upload_report')).bindMenu(this.reportUploadMenu)
+            .enabled(!this.pickerBusy && this.workspace.canUploadReports()).id('health.report.upload')
+          this.suggestionDivider('health_upload_report')
+        }.width('100%')
         if (this.workspace.error) Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.listCompact()))
           .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary).width('100%').padding({left:20,right:20})
@@ -417,12 +436,14 @@ export struct HealthWorkspacePage {
           .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.danger).width('100%').padding({left:20,right:20})
         ForEach(HEALTH_SUGGESTIONS, (key: string) => {
-          Button({type:ButtonType.Normal}) { this.suggestionLabel(key, false) }
-            .width('100%').constraintSize({minHeight:PhoneStyle.formSize(52.3,59.3,this.environment.fontScale)})
-            .padding(0).buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent)
-            .overlay(this.suggestionDivider(key),{align:Alignment.Bottom})
-            .accessibilityText(tr(key)).enabled(this.workspace.canStartConversation() && !this.pickerBusy)
-            .onClick(() => this.send(tr(key))).id('health.suggestion.'+key)
+          Stack({ alignContent: Alignment.Bottom }) {
+            Button({type:ButtonType.Normal}) { this.suggestionLabel(key, false) }
+              .width('100%').constraintSize({minHeight:PhoneStyle.formSize(52.3,59.3,this.environment.fontScale)})
+              .padding(0).buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent)
+              .accessibilityText(tr(key)).enabled(this.workspace.canStartConversation() && !this.pickerBusy)
+              .onClick(() => this.send(tr(key))).id('health.suggestion.'+key)
+            this.suggestionDivider(key)
+          }.width('100%')
         }, (key: string) => key)
       }.width('100%').alignItems(HorizontalAlign.Start).backgroundColor(Colors.surface).borderRadius(Tokens.radiusPanel)
         .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:Tokens.radiusPanel})
@@ -471,10 +492,13 @@ export struct HealthWorkspacePage {
   }
 
   @Builder home() {
-    Refresh({ refreshing: $$this.refreshing }) {
-    Scroll() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      Refresh({ refreshing: $$this.refreshing }) {
+      Scroll() {
       Column({ space: 14 }) {
-        HealthToday({intake:this.workspace.intake,model:this.model,resolving:this.workspace.loading,unavailable:this.workspace.error,onLink:(link:string) => this.onLink(link)})
+        if (!this.extensionHome) {
+          HealthToday({intake:this.workspace.intake,model:this.model,resolving:this.workspace.loading,unavailable:this.workspace.error,onLink:(link:string) => this.onLink(link)})
+        }
         if (this.healthColumns() > 1) {
           GridRow({ columns: this.healthColumns(), gutter: { x: workspaceGridGutter(this.healthColumns()), y: 14 } }) {
             GridCol({ span: 1 }) { this.suggestions() }
@@ -508,12 +532,14 @@ export struct HealthWorkspacePage {
         }
       }.padding({left:this.healthSidePadding(),right:this.healthSidePadding(),bottom:Tokens.spaceXl,top:PhoneStyle.formSize(4,0,this.environment.fontScale)})
         .width('100%').alignItems(HorizontalAlign.Start)
-    }.scrollable(ScrollDirection.Vertical).scrollBar(BarState.Off).height('100%').width('100%')
-    }.layoutWeight(1).width('100%').onRefreshing(() => {
-      this.refreshing = true;
-      (this.model.connected ? this.workspace.refresh().catch(() => undefined) : Promise.resolve())
-        .finally(() => { this.refreshing = false; });
-    }).overlay(this.healthBottomScrim(), { align: Alignment.Bottom })
+      }.scrollable(ScrollDirection.Vertical).scrollBar(BarState.Off).height('100%').width('100%')
+      }.width('100%').height('100%').onRefreshing(() => {
+        this.refreshing = true;
+        (this.model.connected ? this.workspace.refresh().catch(() => undefined) : Promise.resolve())
+          .finally(() => { this.refreshing = false; });
+      })
+      this.healthBottomScrim()
+    }.layoutWeight(1).width('100%')
   }
 
   private draftOwner(): string {

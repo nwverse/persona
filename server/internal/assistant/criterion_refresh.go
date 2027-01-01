@@ -10,11 +10,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // Only task-bound forge links can be refreshed; arbitrary provider URLs are never fetched.
 func (s *Service) criterionEvidenceRefreshRoutes() {
-	taskRoutesOf(s).HandleWave0S1("POST /api/v1/todos/{id}/evidence/refresh", func(w http.ResponseWriter, r *http.Request) {
+	taskRoutesOf(s).HandleTask(assistantwire.RouteTaskEvidenceRefresh, func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("full device role required"))
 			return
@@ -44,7 +46,7 @@ func (s *Service) criterionEvidenceRefreshRoutes() {
 			apierr.Write(w, http.StatusBadRequest, errors.New("PR is not linked to this task"))
 			return
 		}
-		match := ciPRURL.FindStringSubmatch(in.URL)
+		match := todobook.CiPRURL.FindStringSubmatch(in.URL)
 		forge, supported := s.forge().(prStatusForge)
 		if match == nil || !supported {
 			apierr.Write(w, http.StatusServiceUnavailable, errors.New("PR status provider unavailable"))
@@ -70,6 +72,6 @@ func (s *Service) criterionEvidenceRefreshRoutes() {
 			apierr.Write(w, http.StatusNotFound, errors.New("to-do not found"))
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"todo": s.withBrief(formatTodo(current))})
+		apierr.WriteJSON(w, map[string]any{"todo": s.withBrief(formatTodo(*current.Told(r.Context(), s.taskRunLinks)))})
 	})
 }

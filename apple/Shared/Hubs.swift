@@ -1,4 +1,5 @@
 import Foundation
+import PersonaClientInfo
 import PersonaWire
 
 // Several hubs on one device (docs/protocol/multi-hub.md, docs/archive/operations/plan-hub-mesh.md 4). Every hub paired is kept with its own
@@ -84,7 +85,22 @@ nonisolated struct HubHello: Hashable, Sendable {
 nonisolated struct PairedHub: Codable, Hashable, Sendable, Identifiable {
     /// The app's own id for the pairing (stable; the hub's `hub_id` is only known once it answered).
     var id: String
-    var config: ServerConfig
+    private var savedConfig: ServerConfig
+    private enum CodingKeys: String, CodingKey {
+        case id, savedConfig = "config", group, hubID, hubName, deviceID, watch, watchDeviceID, mesh
+        case addedAt, ssh, inAppTunnel, localProxy, tradedPairing, addresses, automaticAddresses
+    }
+
+    // Plain direct connections retain their original configuration.
+    private var routeID: String? { ssh != nil || inAppTunnel != nil || localProxy != nil ? id : nil }
+
+    // The pairing ID survives reconnects and credential rotation. A copied configuration
+    // must not carry its previous owner's route into this pairing or the keychain.
+    var config: ServerConfig {
+        get { savedConfig.scoped(to: routeID) }
+        set { savedConfig = newValue.scoped(to: nil) }
+    }
+
     /// The group it is in ("" = the default group).
     var group: String = ""
     var hubID: String?
@@ -118,7 +134,7 @@ nonisolated struct PairedHub: Codable, Hashable, Sendable, Identifiable {
     init(id: String = PairedHub.newID(), config: ServerConfig, group: String = "", hubID: String? = nil, hubName: String? = nil,
          deviceID: String? = nil, watch: ServerConfig? = nil, mesh: [MeshHub]? = nil, addedAt: Date = .now) {
         self.id = id
-        self.config = config
+        self.savedConfig = config.scoped(to: nil)
         self.group = group
         self.hubID = hubID
         self.hubName = hubName
@@ -146,7 +162,8 @@ nonisolated struct PairedHub: Codable, Hashable, Sendable, Identifiable {
     /// credential and only its own Cloudflare Access token.
     var configs: [ServerConfig] {
         [config] + (addresses ?? []).map {
-            ServerConfig(url: $0.url, token: config.token, access: $0.access, spkiPin: $0.spkiPin, spkiPinNext: $0.spkiPinNext)
+            ServerConfig(url: $0.url, token: savedConfig.token, access: $0.access, spkiPin: $0.spkiPin, spkiPinNext: $0.spkiPinNext)
+                .scoped(to: routeID)
         }
     }
 
@@ -932,12 +949,22 @@ nonisolated enum HubRoute {
         return (obj["ok"] as? Bool == true ? .answers : .unreachable, identity)
     }
 
+    /// Shorter probe timeout for private/LAN/link-local addresses so unreachable home IPs off-LAN fail fast,
+    /// while preserving the 3s budget for public/tunnel endpoints.
+    static let privateProbeTimeout: TimeInterval = 0.9
+    static let publicProbeTimeout: TimeInterval = 3.0
+
+    static func probeTimeout(for url: URL) -> TimeInterval {
+        HubAddressScope.isPrivate(url) ? privateProbeTimeout : publicProbeTimeout
+    }
+
     /// Runs `GET /api/v1/health` for `candidate`, returning both its `HubOutcome` and parsed `HealthIdentity`.
     static func healthInspect(_ candidate: Candidate, direct: Bool = true, session: URLSession = .shared)
         async -> (outcome: HubOutcome, identity: HealthIdentity?) {
         let config = candidate.config
         var req = URLRequest(url: APIClient(config: config).url("/api/v1/health", direct: direct),
-                             cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+                             cachePolicy: .reloadIgnoringLocalCacheData,
+                             timeoutInterval: Self.probeTimeout(for: candidate.url))
         req.httpMethod = "GET"
         RequestClientMetadata.current.apply(to: &req)
         CloudflareAccess.apply(config.access, to: &req, hub: config.url) // Access in front would answer with its login
@@ -1030,7 +1057,7 @@ nonisolated enum HubStore {
     static func read(_ kc: KeychainAccess = .system, defaults: UserDefaults = .standard) -> Loaded {
         switch kc.read(account) {
         case .found(let data):
-            guard let r = try? JSONDecoder().decode(HubRegistry.self, from: data) else { return .unreadable }
+            guard let r = try? JSON.plainDecoder.decode(HubRegistry.self, from: data) else { return .unreadable }
             return .registry(r)
         case .failed:
             return .unreadable
@@ -1056,7 +1083,7 @@ nonisolated enum HubStore {
             dropLegacy(kc, defaults: defaults)
             return true
         }
-        guard let data = try? JSONEncoder().encode(registry), kc.write(data, account),
+        guard let data = try? JSON.plainEncoder.encode(registry), kc.write(data, account),
               case .found(let back) = kc.read(account), back == data else { return false }
         dropLegacy(kc, defaults: defaults)
         return true
@@ -1078,12 +1105,12 @@ nonisolated enum HubStore {
         case .missing: return .registry(HubRegistry())
         case .failed: return .unreadable
         case .found(let data):
-            guard let c = try? JSONDecoder().decode(ServerConfig.self, from: data) else { return .registry(HubRegistry()) }
+            guard let c = try? JSON.plainDecoder.decode(ServerConfig.self, from: data) else { return .registry(HubRegistry()) }
             legacy = c
         }
         var watch: ServerConfig?
         switch kc.read(Keychain.legacyWatchAccount) {
-        case .found(let data): watch = try? JSONDecoder().decode(ServerConfig.self, from: data)
+        case .found(let data): watch = try? JSON.plainDecoder.decode(ServerConfig.self, from: data)
         case .missing: watch = nil
         case .failed: return .unreadable // not now: the watch's credential would be lost
         }
@@ -1118,7 +1145,7 @@ nonisolated enum HubStore {
         guard let g = group.flatMap({ registry.primary($0) != nil ? $0 : nil }) ?? registry.groups.first,
               let config = registry.primary(g)?.config else { throw NotPaired() }
         var client = APIClient(config: config, group: g)
-        TaskRouteCapabilities.apply(TaskRouteCapabilities.remembered(g), to: &client)
+        TaskRouteCapabilities.applyRemembered(TaskRouteCapabilities.remembered(g), to: &client)
         return client
     }
 

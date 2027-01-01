@@ -273,6 +273,7 @@ func FinishDelivery(ctx context.Context, h DeliveryHost, op *assistantwire.RoleS
 		return ErrConflict
 	}
 	target := p.Delivery.Target
+	target.ReadonlyMode = op.Target.ReadonlyMode // what the start settled on, not what was planned
 	p.Delivery = nil
 	if settled(p) {
 		if target.SessionID == "" && session != "" && session != op.Previous {
@@ -377,14 +378,17 @@ func ReconcileDelivery(ctx context.Context, h RecoveryHost, p *assistantwire.Rol
 	}
 	op := p.Delivery
 	if op.SendPending {
-		if deliveryRecovery(p, op.Key) != nil {
+		if recovery := deliveryRecovery(p, op.Key); recovery != nil {
+			if !settled(p) && recovery.Pending && !recovery.Stale && !claimReady(*recovery, now) {
+				return nil
+			}
 			// A crash or late gate before the final send authorization leaves no device effect.
 			// Restore the pending recovery so it can retry under the same key once unblocked.
-			return resetUnsubmittedSend(ctx, h, p, now)
+			return resetUnsubmittedSend(ctx, h, Clone(p), now)
 		}
 		facts := taskFactsOf(h, ctx)
 		if settled(p) || taskFactsClosed(facts) || p.HandedOffToSupervisor {
-			return resetUnsubmittedSend(ctx, h, p, now)
+			return resetUnsubmittedSend(ctx, h, Clone(p), now)
 		}
 		if len(managers) == 0 || !delivering(p) || deliveryBlocked(p, facts) {
 			return nil
@@ -680,13 +684,18 @@ func reconcilePendingHandoff(ctx context.Context, h RecoveryHost, p *assistantwi
 
 // Outstanding snapshots only unresolved deliveries while the manager holds its cache lock.
 func Outstanding(byTodo map[string]*assistantwire.RolePipeline) map[string]*assistantwire.RolePipeline {
+	return outstanding(byTodo, Clone)
+}
+
+// outstanding is Outstanding with the copy function that suits the documents of byTodo.
+func outstanding(byTodo map[string]*assistantwire.RolePipeline, copyDoc func(*assistantwire.RolePipeline) *assistantwire.RolePipeline) map[string]*assistantwire.RolePipeline {
 	var out map[string]*assistantwire.RolePipeline
 	for id, p := range byTodo {
 		if p != nil && (p.Delivery != nil || needsStageHandoff(p) || NeedsReceiptWatch(p) || automaticNudgeNeedsProbe(p) || hasPendingRecovery(p) || PendingParallelStarts(p) || mayHandOver(p)) {
 			if out == nil {
 				out = map[string]*assistantwire.RolePipeline{}
 			}
-			out[id] = Clone(p)
+			out[id] = copyDoc(p)
 		}
 	}
 	return out

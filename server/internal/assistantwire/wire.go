@@ -77,6 +77,9 @@ type Hello struct {
 	// Notify is hub.json's notify: the finished push's timings; HookTimeoutMS, how long a hook's card waits by default,
 	// is manager.json's hook_timeout_minutes, over the hello (the interactions and the pushes are the manager's).
 	Notify NotifyTimings `json:"notify,omitzero"`
+	// Todos is manager.json's todos section: optional switches for soft binding, multi-agent reuse, and decision bridge
+	// callbacks (todos_config.go). Omitted / nil keeps all switches off.
+	Todos *TodosConfig `json:"todos,omitempty"`
 	// SecretHandoffGate: the hub lets only a device that may approve a hand-off card say yes to one, and names it in
 	// HTTPRequest.HandoffApprover. An older hub never sends it; a manager then shows no hand-off card at all.
 	SecretHandoffGate bool `json:"secret_handoff_gate,omitempty"`
@@ -86,6 +89,8 @@ type Hello struct {
 	// SessionsPatch: the hub takes incremental machine lists (EventFleetSessionsPatch, #24003). An older hub
 	// omits it, and the manager tells whole lists as before.
 	SessionsPatch bool `json:"sessions_patch,omitempty"`
+	// SessionsPageBytes is the hub's RPC line limit for resumable whole session lists. Zero means legacy events only.
+	SessionsPageBytes int `json:"sessions_page_bytes,omitempty"`
 	// IncompleteSessions: the hub merges incomplete machine lists (FleetSessions.Incomplete and
 	// FleetArchived.Incomplete) without evicting previously known sessions or dropping muted and space
 	// metadata for retained rows. An older hub omits it, and the manager rejects partial replacement
@@ -113,12 +118,29 @@ type Hello struct {
 	// push grading would push the downgraded P1 level. An older hub ignores the marker and could dispatch it; the
 	// manager then holds the notice locally instead of sending it.
 	UnverifiedP0Held bool `json:"unverified_p0_held,omitempty"`
+	// LookBundles: the hub reads lightweight look descriptors (extwire.Report.LookRefs) and pulls each look's
+	// validated files on demand over extwire.HubLookBundle instead of receiving inline file bytes inside every
+	// extensions.report. An older hub omits it, and the manager keeps sending inline Report.Looks.
+	LookBundles bool `json:"look_bundles,omitempty"`
+	// SlimSnapshot: the hub accepts slimmed manager.snapshot payloads containing only the fields keepSnapshot
+	// reads (session routing/OpenedBy, profile, todo links, and tasks_kernel), omitting Work, Tasks, Channels,
+	// Inbox, Interactions, and unused SessionView/TodoReport fields. An older hub omits it, and the manager
+	// keeps sending full snapshots.
+	SlimSnapshot bool `json:"slim_snapshot,omitempty"`
+	// ArchivedPatch: the hub accepts incremental archived session patches (EventFleetArchivedPatch) after a
+	// complete EventFleetArchived baseline and asks for a full baseline via EventFleetArchivedResync if a patch
+	// cannot apply. An older hub omits it, and the manager keeps sending whole EventFleetArchived lists.
+	ArchivedPatch bool `json:"archived_patch,omitempty"`
 	// PushGradingCards is the effective cards section of the hub's push grading configuration for this manager when
 	// QuietPush is on. Nil from an older hub or while push grading is off for the manager.
 	PushGradingCards *PushGradingCards `json:"push_grading_cards,omitempty"`
 	// PushGrading carries the effective and owner-only base rules a manager needs for local notifications to reach
 	// the same verdict as notify_user. Nil from an older hub or while push grading is off for the manager.
 	PushGrading *PushGradingSnapshot `json:"push_grading,omitempty"`
+	// CacheInvalidationEvents means this hub emits EventPhoneToolsChanged and EventDevicesChanged on
+	// every mutation that can affect phone.tools or devices.list. Older hubs omit it; managers then fall
+	// back to the legacy bounded cache windows.
+	CacheInvalidationEvents bool `json:"cache_invalidation_events,omitempty"`
 }
 
 // PushGradingSnapshot is the per-manager push grading configuration for local notification decisions. Base excludes
@@ -195,8 +217,12 @@ type Placement struct {
 	Standby bool `json:"standby,omitempty"`
 	// DRQuarantine: this hub is in disaster-recovery quarantine or self-fenced safe mode; managers halt autonomous
 	// outbound side effects and outbox delivery until cleared.
-	DRQuarantine         bool                        `json:"dr_quarantine,omitempty"`
-	MemoryDreaming       bool                        `json:"memory_dreaming,omitempty"`
+	DRQuarantine   bool `json:"dr_quarantine,omitempty"`
+	MemoryDreaming bool `json:"memory_dreaming,omitempty"`
+	// MemoryDreamingOff: manager.json explicitly set "assistant.memory_dreaming": false. Default (false) leaves
+	// memory dreaming on unless a saved setting turns it off. MemoryDreaming above stays for rolling-upgrade wire
+	// compatibility with older hubs/managers.
+	MemoryDreamingOff    bool                        `json:"memory_dreaming_off,omitempty"`
 	OutboundVoiceGate    proto.OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
 	OutboundComposeMode  string                      `json:"outbound_compose_mode,omitempty"`
 	OutboundDocBriefMode string                      `json:"outbound_doc_brief_mode,omitempty"`
@@ -221,7 +247,9 @@ type Placement struct {
 	// NodeUpdateHandoffGraceSeconds bounds natural-idle update waits before new headless turns are refused (default 60).
 	NodeUpdateHandoffGraceSeconds *int `json:"node_update_handoff_grace_seconds,omitempty"`
 	// InfoTagExitTimeoutSeconds bounds the synchronous info.tag classification of text on its way out (a push, a
-	// send, a card), in seconds. Nil keeps the built-in default (3). The short-budget threshold is 10s of remaining
+	// send, a card), in seconds. Nil keeps the built-in default (3). KB writes (kb_update/kb_relations) use a
+	// separate 15s floor; an explicit value above it raises the KB budget, while a smaller one does not shrink it.
+	// The short-budget threshold is 10s of remaining
 	// deadline: the default stays under it, so a deadline is a best-effort timeout_fallback exempt from failure and
 	// circuit accounting; raising the budget to around or above 10s moves timeouts onto the normal failure ledger.
 	InfoTagExitTimeoutSeconds *int `json:"info_tag_exit_timeout_seconds,omitempty"`
@@ -294,6 +322,8 @@ type Device struct {
 	Online  bool   `json:"online"`
 	// Reachable: a call to it would go out now (its link is up; Online can lag a reconnect).
 	Reachable bool `json:"reachable"`
+	// StatusTimedOut means the last connection check timed out. Older hubs omit it.
+	StatusTimedOut bool `json:"status_timed_out,omitempty"`
 	// Version is its node's build ("" while not reported); ModelConfiguration: that node takes a launcher's model
 	// (--model) and effort, which "Models" needs of the machine a launcher purpose runs on.
 	Version            string `json:"version,omitempty"`
@@ -323,6 +353,9 @@ type Device struct {
 	// herdr, orca, paseo…); "" while it has not said. The manager holds a new Agent to what that host can run
 	// (launcher_fit.go, #8140).
 	Engine string `json:"engine,omitempty"`
+	// BrowserDesktop is the macOS console desktop state reported for this machine's browser (active, locked, away),
+	// falling back to computer control's desktop state on older nodes. Empty off macOS, on Linux CDP, or when unreported.
+	BrowserDesktop string `json:"browser_desktop,omitempty"`
 }
 
 // ClientApp is one Persona app as it last described itself in client_hello (docs/protocol/protocol.md "Client
@@ -510,6 +543,11 @@ type Notification struct {
 	// carries it as `interaction_id`, and once the manager says the card is over (EventFleetResolved with it) the hub
 	// takes the push back from the devices it went to, as an interaction's (#4349). Older hubs drop it.
 	CardID string `json:"card_id,omitempty"`
+	// ForCard: CardID is a card that the manager reported, and the push goes in the place of that card's own (NotifyInput). It goes to
+	// the devices that want cards, without a sound in their quiet hours, and to none once the card is over. Older hubs drop the field:
+	// every device gets it.
+	ForCard       bool      `json:"for_card,omitempty"`
+	CardCreatedAt time.Time `json:"card_created_at,omitzero"`
 	// GateClass is the server-determined decision-rights class used when push grading is off (default):
 	// decision, subscribed, urgent, or silent. Older hubs drop it; newer hubs ignore it when push grading
 	// or an owner attention mode is active.

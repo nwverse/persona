@@ -208,6 +208,21 @@ describe("ChatView queue-to-turn handoff continuity", () => {
     expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(1);
     expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(0);
 
+    // The same full row with a failed queue read is not a dequeue.
+    const verified = { ...captured.session, agent: "codex", state: "working", status: "working",
+      capabilities: { ...captured.session.capabilities, queue_revision: "original" } } as Session;
+    captured.session = { ...verified, queued: undefined,
+      capabilities: { ...verified.capabilities, queue_revision: undefined, queue_unverified: true } };
+    await act(async () => render());
+    await act(async () => { await vi.advanceTimersByTimeAsync(SENT_GRACE_MS + 1); });
+    expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(1);
+    expect(host.querySelector("[data-send-now], [data-queue-delete], [data-queue-edit], [data-user-bubble], [data-in-doubt]")).toBeNull();
+    captured.session = verified;
+    await act(async () => render());
+    expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(1);
+    expect(host.querySelector("[data-send-now]")).not.toBeNull();
+    expect(host.querySelector("[data-user-bubble]")).toBeNull();
+
     // Server shifts queue and spends seconds preparing turn before USER_INPUT echoes:
     // UserBubble + Processing feedback must appear immediately with zero blackout frame.
     captured.session = { ...captured.session, state: "working", status: "working", queued: [] };
@@ -478,9 +493,12 @@ describe("withWaitingInputs", () => {
       .toEqual([["typed", "T"], ["here", "A"], ["elsewhere", "B"], ["next", "N"]]);
   });
 
-  it("adds nothing already drawn or taken back, and leaves other conversations alone", () => {
+  it("marks a local row named by the server's waiting list as queued and adds nothing already drawn or taken back", () => {
     const own = [typed, here];
-    expect(withWaitingInputs(own, waiting, new Set(["here", "elsewhere"]))).toBe(own);
+    const marked = withWaitingInputs(own, waiting, new Set(["here", "elsewhere"]));
+    expect(marked.map((p) => [p.id, p.raw, "queued" in p ? p.queued : undefined])).toEqual([["typed", "T", undefined], ["here", "A", true]]);
+    expect("queued" in here).toBe(false);
+    expect(withWaitingInputs(own, [{ client_msg_id: "elsewhere", text: "B" }], new Set(["here", "elsewhere"]))).toBe(own);
     expect(withWaitingInputs(own, undefined, new Set())).toBe(own);
   });
 });

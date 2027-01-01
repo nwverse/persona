@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 import UserNotifications
 
 /// Taking back the pushes about interactions, assistant cards, and to-do asks that are settled (#3513, #13916, #14388):
@@ -127,6 +128,12 @@ nonisolated enum NotificationWithdrawal {
             guard !d.ownerCard, let at = listedAt[d.group], let uid = d.uid else { return false }
             return d.date < at && !pending.contains(uid)
         }.map(\.identifier)
+    }
+
+    /// The alerts of cards that are withheld now (`Interaction.isWithheld`, by uid): each came before its bot was blocked and has
+    /// what the card asked. The card goes on waiting, listed and counted as before, and nothing is told in the alert's place.
+    static func withheld(_ cards: Set<String>, delivered: [Delivered]) -> [String] {
+        delivered.filter { d in !d.ownerCard && d.uid.map(cards.contains) == true }.map(\.identifier)
     }
 
     struct Resolved: Sendable, Equatable {
@@ -258,13 +265,20 @@ extension AppModel {
         }
     }
 
-    /// A group's whole list came (reconnected, back in front): the pushes delivered before it that it does not have.
+    /// A group's whole list came (reconnected, back in front): the pushes delivered before it that it does not have, and those
+    /// of withheld cards, one of which can have come while the app was away.
     func withdrawStaleNotifications() {
         guard !interactionsListedAt.isEmpty else { return }
         withdrawDelivered { model, delivered in
             NotificationWithdrawal.stale(listedAt: model.interactionsListedAt, pending: Set(model.interactions.keys),
                                          delivered: delivered)
+                + NotificationWithdrawal.withheld(model.withheldCards, delivered: delivered)
         }
+    }
+
+    /// Cards went quiet in their places: a blocked bot's (`BotBlocks`).
+    func withdrawWithheld() {
+        withdrawDelivered { model, delivered in NotificationWithdrawal.withheld(model.withheldCards, delivered: delivered) }
     }
 
     /// A hub's occurrence-bound withdrawal push (#4349): the cards and to-do asks it names are over, answered or withdrawn

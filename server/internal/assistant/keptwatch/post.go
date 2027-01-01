@@ -63,7 +63,7 @@ func QuietMessageHandler(
 	}
 }
 
-// PostQuietMessage validates and keeps one external quiet message in relayState.Later without waking the target
+// PostQuietMessage validates and keeps one external quiet message in the relay ledger without waking the target
 // conversation. Destination checks run in their strict short-circuit order so missing targets return 404 immediately.
 func PostQuietMessage(
 	ctx context.Context,

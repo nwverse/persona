@@ -289,6 +289,9 @@ type start struct {
 	PostLater             func(d time.Duration, f func())
 	// ErrOffline is the error of a call made while the hub is not connected.
 	ErrOffline error
+	// The host checks the destination and reads images for channel answers.
+	CanSendLocalImage  func(ctx context.Context, run *channel.Run, sessionCwd string, isNew bool) bool
+	ResolveAnswerImage func(ctx context.Context, id string, run *channel.Run, address string) (channel.Blob, bool)
 }
 
 // Start is what the core gives the module once, when it makes the layer. It never changes afterwards, so it is no
@@ -625,11 +628,11 @@ func (noBook) ProposalFor(string) string { return "" }
 func (noBook) Current() assistantwire.ChatTarget {
 	return assistantwire.ChatTarget{Kind: assistantwire.ChatMain}
 }
-func (noBook) Board() *assistantwire.ChatBoardRef         { return nil }
-func (noBook) SetBoard(*assistantwire.ChatBoardRef)       {}
-func (noBook) Pairing() *string                           { return nil }
-func (noBook) Companions() []assistantwire.CompanionBot   { return nil }
-func (noBook) SetCompanions([]assistantwire.CompanionBot) {}
+func (noBook) Board() *assistantwire.ChatBoardRef               { return nil }
+func (noBook) SetBoard(*assistantwire.ChatBoardRef)             {}
+func (noBook) Pairing() *string                                 { return nil }
+func (noBook) Companions() []assistantwire.CompanionBot         { return nil }
+func (noBook) SetCompanions([]assistantwire.CompanionBot) error { return ErrNoChannel }
 
 // The workbench without a channel: no command is one of its, no button answers, no home card.
 func (None) WorkbenchCommand(context.Context, assistantwire.FeishuFeatures, string) bool {

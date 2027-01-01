@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -25,6 +26,9 @@ func (h *Hub) taskWriteRelay(pattern string) http.HandlerFunc {
 			writeErrCode(w, http.StatusConflict, assistantwire.CodeTaskContractsUnavailable, i18n.Err("assistant-task_reads.contracts_unavailable"))
 			return
 		}
+		if kind == todoAnswerOp && !httpauth.GuardDecisionReplyImages(w, r, targets[0].replyImages) {
+			return
+		}
 		r = withTaskConnection(r, targets[0])
 		if kind == todoAnswerOp || kind == todoCreateOp && r.Header.Get("X-Persona-Op-Id") != "" {
 			h.forwardSend(w, r, id)
@@ -41,7 +45,7 @@ func (h *Hub) taskWriteRelay(pattern string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		by := h.byRequest
 		if routeowner.TodoOwnerRoute(pattern) {
-			by = h.byTodo
+			by = h.managerSelector().ByTodo
 		}
 		if id, ok := h.owner(w, r, by); ok {
 			relay(w, withManager(r, id))

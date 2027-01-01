@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -16,9 +19,9 @@ import (
 // ringHub is a hub whose "phone" takes "needs you" and every "Finished", with no push route (an Android phone).
 func ringHub(t *testing.T) *Hub {
 	t.Helper()
-	h := &Hub{clients: map[*client]struct{}{}, push: newPusher(t.TempDir(), nil, t.Logf)}
+	h := testPush(&Hub{clients: map[*client]struct{}{}})
 	disablePushGradingForTest(t, h.push)
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneAlways}); err != nil {
+	if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneAlways}); err != nil {
 		t.Fatal(err)
 	}
 	return h
@@ -84,34 +87,29 @@ func ringDecoded(t *testing.T, raws [][]byte) []map[string]any {
 }
 
 func ringAlert(h *Hub, title string) {
-	alert := notifyPayload(notifyRequest{Title: title, Level: levelActive}, "", "")
-	h.notifyWSFrom("", kindAlert, func(i18n.Lang) map[string]any { return alert }, nil, quietNone)
+	alert := pushburst.NotifyPayload(extwire.NotifyRequest{Title: title, Level: extwire.LevelActive}, "", "")
+	h.notifyWSFrom("", push.KindAlert, func(i18n.Lang) map[string]any { return alert }, nil, push.QuietNone)
 }
 
 func ringPending(h *Hub, ixs ...proto.Interaction) {
-	f := &h.reported
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.interactions == nil {
-		f.interactions = map[string]proto.Interaction{}
-	}
 	for _, ix := range ixs {
-		f.interactions[ix.ID] = ix
+		_, _, _ = h.reported.cards.Announce(ix)
 	}
 }
 
 func ringResolve(h *Hub, id string) {
-	f := &h.reported
-	f.mu.Lock()
-	delete(f.interactions, id)
-	f.mu.Unlock()
+	owner := ""
+	if ix, ok := h.reported.cards.Find(id); ok {
+		owner = ix.Manager
+	}
+	_, _ = h.reported.cards.Resolve(owner, id, time.Time{})
 }
 
 // A question asked and a turn finished while the phone's socket was down reach it after its next client_hello, as
 // the same events a connected socket got, once.
 func TestNotifyRingReplaysWhatAnOfflineDeviceMissed(t *testing.T) {
 	h := ringHub(t)
-	if err := h.push.setPrefs("tablet", NotifyPrefs{Input: true, Done: DoneAlways}); err != nil {
+	if err := setPrefs(h.push, "tablet", push.NotifyPrefs{Input: true, Done: push.DoneAlways}); err != nil {
 		t.Fatal(err)
 	}
 	tablet := ringConnect(t, h, "tablet", "ws_notify") // connected all along: what a live socket gets
@@ -121,7 +119,7 @@ func TestNotifyRingReplaysWhatAnOfflineDeviceMissed(t *testing.T) {
 	ix := proto.Interaction{ID: "ix1", MachineID: "m", SessionID: "s", Kind: proto.IxQuestion, SessionTitle: "Fix login", Summary: "Push to beta?"}
 	ringPending(h, ix)
 	h.notifyInteraction(assistantwire.AssistantID, ix, "box", false)
-	h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s", "Fix login", "", pushWants{Kind: "done", Took: time.Hour, Long: time.Minute})
+	h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s", "Fix login", "", push.Wants{Kind: "done", Took: time.Hour, Long: time.Minute})
 	if got := ringSent(phone); len(got) != 0 {
 		t.Fatalf("a closed connection was sent %q", got)
 	}
@@ -184,26 +182,26 @@ func TestNotifyRingReplaysOnlyTheDisplayedOccurrence(t *testing.T) {
 // again on replay.
 func TestNotifyRingKeepsWhatTheSettingsTookThen(t *testing.T) {
 	h := ringHub(t)
-	h.push.now = func() time.Time { return time.Date(2026, 11, 6, 23, 30, 0, 0, time.UTC) }
+	setPushClock(h, func() time.Time { return time.Date(2026, 11, 6, 23, 30, 0, 0, time.UTC) })
 	ringDisconnect(h, ringConnect(t, h, "phone", "ws_notify")) // no elicitation
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneLong, MutedManagers: []string{"other-manager"},
-		Quiet: QuietHours{Enabled: true, Start: "23:00", End: "07:00", TZ: "UTC"}}); err != nil {
+	if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneLong, MutedManagers: []string{"other-manager"},
+		Quiet: push.QuietHours{Enabled: true, Start: "23:00", End: "07:00", TZ: "UTC"}}); err != nil {
 		t.Fatal(err)
 	}
 	question := proto.Interaction{ID: "ix1", MachineID: "m", SessionID: "s", Kind: proto.IxQuestion, Summary: "pick"}
 	form := proto.Interaction{ID: "ix2", MachineID: "m", SessionID: "s", Kind: proto.IxElicitation, Summary: "fill in"}
 	ringPending(h, question, form)
 
-	h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s", "short", "", pushWants{Kind: "done", Took: time.Second, Long: time.Minute})
-	h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s", "long, inside quiet hours", "", pushWants{Kind: "done", Took: time.Hour, Long: time.Minute})
-	h.notifyDone("other-manager", "assistant", "", "Persona", "s", "muted manager", "", pushWants{})
+	h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s", "short", "", push.Wants{Kind: "done", Took: time.Second, Long: time.Minute})
+	h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s", "long, inside quiet hours", "", push.Wants{Kind: "done", Took: time.Hour, Long: time.Minute})
+	h.notifyDone("other-manager", "assistant", "", "Persona", "s", "muted manager", "", push.Wants{})
 	h.notifyInteraction(assistantwire.AssistantID, form, "box", false)     // it cannot show a form
 	h.notifyInteraction(assistantwire.AssistantID, question, "box", false) // quiet
-	h.notifyDone(assistantwire.AssistantID, "assistant", "", "Persona", "s", "reminder", "now", pushWants{})
+	h.notifyDone(assistantwire.AssistantID, "assistant", "", "Persona", "s", "reminder", "now", push.Wants{})
 
 	// The quiet hours are over and every switch is off by the time it comes back: what was selected still comes, as it was.
-	h.push.now = func() time.Time { return time.Date(2026, 11, 7, 9, 0, 0, 0, time.UTC) }
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: false, Done: DoneOff}); err != nil {
+	setPushClock(h, func() time.Time { return time.Date(2026, 11, 7, 9, 0, 0, 0, time.UTC) })
+	if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: false, Done: push.DoneOff}); err != nil {
 		t.Fatal(err)
 	}
 	got := ringDecoded(t, ringSent(ringConnect(t, h, "phone", "ws_notify")))
@@ -218,12 +216,10 @@ func TestNotifyRingKeepsWhatTheSettingsTookThen(t *testing.T) {
 func TestNotifyRingLeavesADeviceWithPushToIt(t *testing.T) {
 	h := ringHub(t)
 	ringDisconnect(h, ringConnect(t, h, "phone", "ws_notify"))
-	pushed := Device{DeviceID: "push-registration", CredentialID: "phone", APNSToken: "token",
+	pushed := push.Device{DeviceID: "push-registration", CredentialID: "phone", APNSToken: "token",
 		RelayURL: "https://relay.example", RelayGrant: "grant", PushKey: "key"}
-	h.push.mu.Lock()
-	h.push.devices[pushed.DeviceID] = pushed
-	h.push.mu.Unlock()
-	if !h.push.routed("phone") {
+	requireNoError(t, register(h.push, pushed))
+	if !h.push.Routed("phone") {
 		t.Fatal("the relayed registration is no push route")
 	}
 	ringAlert(h, "while pushed")
@@ -236,9 +232,7 @@ func TestNotifyRingLeavesADeviceWithPushToIt(t *testing.T) {
 		delete(h.clients, c)
 	}
 	h.mu.Unlock()
-	h.push.mu.Lock()
-	delete(h.push.devices, pushed.DeviceID)
-	h.push.mu.Unlock()
+	h.push.SignedOut(pushed.CredentialID)
 	ringAlert(h, "no push")
 	got := ringDecoded(t, ringSent(ringConnect(t, h, "phone", "ws_notify")))
 	if len(got) != 1 || got[0]["title"] != "no push" {
@@ -300,7 +294,7 @@ func TestNotifyRingSkipsACardResolvedMeanwhile(t *testing.T) {
 	ringPending(h, answered, open)
 	h.notifyInteraction(assistantwire.AssistantID, answered, "box", false)
 	h.notifyInteraction(assistantwire.AssistantID, open, "box", false)
-	h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s1", "finished", "", pushWants{Kind: "done", Took: time.Hour, Long: time.Minute})
+	h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s1", "finished", "", push.Wants{Kind: "done", Took: time.Hour, Long: time.Minute})
 	ringResolve(h, answered.ID)
 
 	got := ringDecoded(t, ringSent(ringConnect(t, h, "phone", "ws_notify")))
@@ -381,7 +375,7 @@ func TestNotifyRingRemembersOnlyTheDevicesThatTakeIt(t *testing.T) {
 	if remembered("device-1") {
 		t.Fatal("a hello without ws_notify kept the device")
 	}
-	h.revoked("device-2")
+	h.devtok.devices.RevokeCredential("device-2", h.revocationDeps())
 	if remembered("device-2") {
 		t.Fatal("revoking the credential kept its ring")
 	}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistantskills"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,7 +58,7 @@ func personaDir(home string) string { return filepath.Join(home, ".persona") }
 // waitReports waits until the resume report for pane has completed its per-pane turn. It follows the actual
 // asynchronous work rather than sleeping for a guessed amount of time before asserting that nothing was sent.
 func waitReports(n *Node, pane string) {
-	unlock := n.resumes.Lock(pane)
+	unlock := n.launches.Turn(pane)
 	unlock()
 }
 
@@ -79,10 +78,6 @@ func sendKeys(pane string, keys ...string) string {
 	return call("pane.send_keys", map[string]any{"pane_id": pane, "keys": keys})
 }
 
-func paneGet(pane string) string { return call("pane.get", map[string]any{"pane_id": pane}) }
-
-func agentGet(pane string) string { return call("agent.get", map[string]any{"target": pane}) }
-
 func readANSI(pane string) string {
 	return call("pane.read", map[string]any{"pane_id": pane, "source": "visible", "lines": 60, "format": "ansi", "strip_ansi": false})
 }
@@ -92,7 +87,7 @@ func readVisible(pane string) string {
 }
 
 func pluginToolsRule(dir string) string {
-	return ownToolsRule + ",Bash(sh " + filepath.Join(assistantskills.PluginPath(filepath.Join(dir, "agent-plugin")), "skills", "persona-office", "scripts", "office.sh") + " *)"
+	return ownToolsRule
 }
 
 const startID = "0e000000-0000-4000-8000-0000000000aa"
@@ -124,23 +119,6 @@ const noConfig = "\x00no config file"
 // connDeadline bounds one connection: a client that never writes its line cannot hold up the calls behind it.
 // PaneCloseIf keeps its connection idle during the final safety checks.
 const connDeadline = 30 * time.Second
-
-func powerShellStartFileCommand(file string) (string, bool) {
-	if !strings.HasPrefix(filepath.Base(file), startScriptPrefix) || filepath.Ext(file) != ".ps1" {
-		return "", false
-	}
-	b, err := os.ReadFile(file)
-	if err != nil {
-		return "", false
-	}
-	// powerShellStartScript wraps the prelude and command in a try block to restore the pane's environment.
-	_, body, ok := strings.Cut(string(b), "\ntry {\n")
-	end := strings.LastIndex(body, "\n} catch {")
-	if !ok || end < 0 {
-		return "", false
-	}
-	return body[:end], true
-}
 
 // W10-1e1: shared cluster fixtures/helpers referenced across shard boundaries or by untagged
 // tests. Moved here (not copied) from the cluster test files; every shard compiles this file.
@@ -180,7 +158,7 @@ type lockedLog struct {
 	b  bytes.Buffer
 }
 
-// fakeModelRunCLIHome creates a temporary HOME with a fake executable named bin (and registers it in launcherCache with agent)
+// fakeModelRunCLIHome creates a temporary HOME with a fake executable named bin (and registers it in the discovery cache with agent)
 // so model.run executes the script through the real login shell without touching host CLIs or user config.
 
 // freshOffline drops the cached scan of offline transcripts (20 s), so the next list sees the ones a test just wrote.

@@ -84,5 +84,13 @@
   "direct_fallback": "无法直接显示这个页面，已改为通过电脑显示。",
   "direct_connecting": "正在打开页面…",
   "switched_for_pick": "已切换到通过电脑查看，以便选择页面元素。",
-  "switched_for_shot": "已切换到通过电脑查看，以便截取页面截图。"
+  "switched_for_shot": "已切换到通过电脑查看，以便截取页面截图。",
+  "remote_title": "远端浏览器",
+  "remote_blocked_detail": "{origin} 已被链接安全策略阻止。",
+  "private_confirm_title": "私有或本地网络地址",
+  "private_confirm_detail": "{host} 是私有或本地网络地址。在 {machine} 的浏览器中打开它需要你的明确许可。",
+  "allow_private": "允许访问私有网络",
+  "blocked_metadata": "云元数据地址已被阻止。",
+  "blocked_private": "访问该私有或本地网络地址需要明确许可。",
+  "blocked_invalid": "无法在远端浏览器中打开此地址。"
 }

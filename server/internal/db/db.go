@@ -55,19 +55,17 @@ var setDirs = []struct {
 }{{HubSet, "hub"}, {ManagerSet, "manager"}}
 
 type DB struct {
-	hubSettings   hubSettingCache
-	pool          *guardedPool // the pools and their guards (guardedpool.go)
-	sets          Sets
-	compatibility CompatibilityPolicy
-	stepCatalog   func(MigrationTrack) []ControlledMigration
-	todoStateOnce sync.Once
-	todoState     TodoStateMachine
-	// olderHub: the hub's database is shared with the default manager's settings table, which a hub build from before
-	// hub_settings reads (followOlderHub): the hub's keys are kept there too.
-	olderHub  atomic.Bool
-	olderMu   sync.Mutex // one syncOlderHub at a time
-	closeOnce sync.Once
-	closeDone chan struct{}
+	renewals        backgroundRenewals
+	hubSettings     hubSettingCache
+	managerSettings managerSettingCache
+	pool            *guardedPool // the pools and their guards (guardedpool.go)
+	sets            Sets
+	compatibility   CompatibilityPolicy
+	stepCatalog     func(MigrationTrack) []ControlledMigration
+	todoStateOnce   sync.Once
+	todoState       TodoStateMachine
+	closeOnce       sync.Once
+	closeDone       chan struct{}
 	// pids are the server processes of this pool's connections (OtherManagers tells them from another process's).
 	pids *pidSet
 	// writerLease, when set on a manager pool, fences all setting writes against the active epoch (writer_lease.go).
@@ -183,14 +181,12 @@ func Open(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, 
 		pool.Close()
 		return nil, err
 	}
-	if sets == HubSet {
-		if err := d.followOlderHub(ctx); err != nil {
+	if sets&ManagerSet != 0 {
+		if err := d.repairDetachedHealthMigrationRuns(ctx); err != nil {
 			pool.Close()
 			return nil, err
 		}
-	}
-	if sets&ManagerSet != 0 {
-		if err := d.repairDetachedHealthMigrationRuns(ctx); err != nil {
+		if err := d.installTodoListSeqTriggers(WithAcquireWait(ctx, 0)); err != nil {
 			pool.Close()
 			return nil, err
 		}
@@ -198,7 +194,7 @@ func Open(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, 
 	return d, nil
 }
 
-// Attach connects the way Open does for sets, migrating nothing and taking up nothing (a tool that looks at a database
+// Attach connects the way Open does for sets, without running migrations (a tool that looks at a database
 // another build owns: assistant drop-shared-tables).
 func Attach(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, error) {
 	return attach(ctx, url, sets, opts)
@@ -727,8 +723,11 @@ func migrateSet(ctx context.Context, conn migrationConn, layout migrationLayout,
 }
 
 // applyMigration records a migration in the same transaction as its changes and assertions.
+// SET CONSTRAINTS ALL IMMEDIATE fires any deferred constraint triggers (such as todo_list_seq_*
+// installed on existing tables at startup) at statement end so a later ALTER TABLE in the same
+// migration cannot fail with SQLSTATE 55006 (pending trigger events).
 func applyMigration(ctx context.Context, tx pgx.Tx, relation, part string, f migrationFile, change func() error) error {
-	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '0'; SET LOCAL lock_timeout = '0'; SET LOCAL idle_in_transaction_session_timeout = '0'`); err != nil {
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '0'; SET LOCAL lock_timeout = '0'; SET LOCAL idle_in_transaction_session_timeout = '0'; SET CONSTRAINTS ALL IMMEDIATE`); err != nil {
 		return err
 	}
 	if err := change(); err != nil {
@@ -811,6 +810,7 @@ func renumberMigration(ctx context.Context, conn migrationConn, relation, from, 
 // TruncateForTest clears business tables in a test database and preserves its migration ledger.
 func (d *DB) TruncateForTest(ctx context.Context) error {
 	defer d.hubSettings.invalidate()
+	defer d.managerSettings.invalidate()
 	tables, err := d.tablesToTruncateForTest(ctx, false)
 	if err != nil {
 		return fmt.Errorf("discover test tables: %w", err)
@@ -882,8 +882,8 @@ END $$`
 	statements := []string{disableHealthTruncateGuards, `TRUNCATE ` + strings.Join(names, ", ") + ` CASCADE`,
 		strings.Replace(disableHealthTruncateGuards, "DISABLE TRIGGER", "ENABLE TRIGGER", 1)}
 	for _, name := range names {
-		if strings.HasSuffix(name, ".health_authority") {
-			// A migration makes this row, and Health is off without it: put back the state of a new database.
+		if strings.HasSuffix(name, ".health_authority") || strings.HasSuffix(name, ".todo_list_seq") {
+			// A migration seeds these singleton rows: put back the state of a new database.
 			statements = append(statements, `INSERT INTO `+name+` DEFAULT VALUES`)
 		}
 	}

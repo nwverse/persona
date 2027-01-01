@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
+	"github.com/nwverse/persona/server/internal/extmgr/spacetools"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -29,11 +31,13 @@ import (
 // after the owner approves runs mcp_tools.do once with a fresh hub request_id. When the owner opts in per extension
 // (PUT /api/v1/extensions/{id}/-/write-approval, extension_write_approval.go), non-outward write tools run the same
 // describe → recheckMCPWriteOffer → payload-hash → one-shot mcp_tools.do path without an approval card; outward writes
-// (audience: human_external, mcpOutward) always remain owner-gated. Extensions cannot declare themselves auto-approved
+// (audience: human_external, mcpOutward) never skip via per-extension write-approval and remain owner-gated by default,
+// following global autonomous orchestration + assistant.outbound_user_confirm=false (+ approval_inline_preview and all
+// hard boundaries). Extensions cannot declare themselves auto-approved
 // in their manifest; a denial, an expired card or a failed do is reported and the call is never retried
 // (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)", "Serving the write tools"). Write tools never
 // reach coding Agents: offeredTools forces their effective Agents flag off, so this path is reached from assistant
-// main-space callers only.
+// owner conversations only. Protected writes always require a fresh owner decision.
 
 // mcpWriteDescribeTimeout bounds one mcp_tools.describe call. The describe has no side effect and only returns the
 // card text; the approved mcp_tools.do keeps the full two-minute mcpToolCallTimeout. It is a variable like the host's
@@ -85,19 +89,23 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 	dctx, dcancel := context.WithTimeout(ctx, mcpWriteDescribeTimeout)
 	defer dcancel()
 	var describeRaw json.RawMessage
-	if err := hp.proc.Call(host.WithCallTimeout(dctx, mcpWriteDescribeTimeout), extwire.MCPToolsDescribeMethod, params, &describeRaw); err != nil {
+	if err := t.run.Call(host.WithCallTimeout(dctx, mcpWriteDescribeTimeout), hp.proc, extwire.MCPToolsDescribeMethod, params, &describeRaw); err != nil {
 		return mcpWriteCallError(name, err)
 	}
 	var describe wire.MCPToolDescribeResult
 	if err := json.Unmarshal(describeRaw, &describe); err != nil {
 		return proto.TextResult(name+": invalid describe answer: "+err.Error(), true)
 	}
-	summary := strings.TrimSpace(describe.Summary)
-	if summary == "" {
+	fullSummary := strings.TrimSpace(describe.Summary)
+	if fullSummary == "" {
 		return proto.TextResult(name+": the extension did not say what this would do", true)
 	}
-	if runes := []rune(summary); len(runes) > mcpWriteSummaryRunes {
-		summary = string(runes[:mcpWriteSummaryRunes])
+	summaryRunes := []rune(fullSummary)
+	fullSummaryRunes := len(summaryRunes)
+	summary := fullSummary
+	summaryTruncated := fullSummaryRunes > mcpWriteSummaryRunes
+	if summaryTruncated {
+		summary = string(summaryRunes[:mcpWriteSummaryRunes])
 	}
 
 	// One request id per card/call. The program runs mcp_tools.do at most once for it; the hub never resends a do
@@ -114,7 +122,9 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 		"summary":   summary,
 	})
 	now := time.Now().UTC()
+	protected := h.toolGate().Protected(t.ext, name)
 	ix := proto.Interaction{
+		Private:       protected,
 		ID:            "ix_" + randomHex(6),
 		MachineID:     by.machine,
 		SessionID:     by.session,
@@ -128,9 +138,18 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 		CreatedAt:     now,
 		ExpiresAt:     now.Add(mcpWriteCardTTL),
 	}
-	// An outward write (audience human_external) takes the owner's own answer with its text editable on the card
-	// (mcp_tools_outward.go).
-	outward, textField := mcpOutward(t.item), mcpOutwardCard(&ix, t.item, approvedArgs)
+	outward := mcpOutward(t.item)
+	var textField string
+	if outward {
+		preview, complete, editField, editText := outwardwrite.PreviewWithEdit(name, extName, approvedArgs, mcpOutwardFields(t.item), t.item.VisibleTextFields)
+		textField = editField
+		ix.OutwardWrite, ix.EditableText = true, editText
+		if !complete && len(t.item.VisibleTextFields) > 0 {
+			return proto.TextResult(name+": "+i18n.T(h.userLang(), "extmgr-assistant_tools.text_fields_unreadable"), true)
+		}
+		ix.MessagePreview, ix.RequiresReview = preview, true
+		ix.MessagePreview = applySummaryCapPreview(ix.MessagePreview, fullSummaryRunes, summaryTruncated)
+	}
 	unansweredText := prompts.RenderSettingUnanswered()
 	// The replacement scope names the tool so a newer card for the same conversation/tool replaces a pending one,
 	// exactly as the subscription and connector prepared cards scope theirs.
@@ -158,15 +177,20 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 	// params from the Apply ctx would drop categories, conversation_id and origin_device_id. The single do must carry
 	// the same original context the describe/call did.
 	callCC, callCCOK := connector.CallContextOf(ctx)
-	callScope := mcpCallScopeOf(ctx)
+	callScope := spacetools.FromContext(ctx, true)
 
 	op := approval.Operation{
-		Replacement: repScope,
-		Denied:      mcpWriteDeniedText,
-		Unanswered:  unansweredText,
-		OwnerOnly:   outward,
+		Replacement:            repScope,
+		Denied:                 mcpWriteDeniedText,
+		Unanswered:             unansweredText,
+		OwnerOnly:              protected || outward,
+		OutwardUserConfirmable: outward && !protected,
 		Apply: func(actx context.Context, res proto.Resolution) (string, error) {
 			recordApply(func() { applyRan = true })
+			if protected && (!res.UserAllowed() || res.Remembered) {
+				recordApply(func() { applyErr = approval.ErrNotApplied })
+				return "", approval.ErrNotApplied
+			}
 			// approval.Operation requires Apply to recheck current state immediately before changing anything. The
 			// card was built from the call-time offeredTool snapshot; while it waits the contribution can be switched
 			// off, replaced by an upgrade/manifest/config/reinstall change or shadowed by another offer. Re-resolve
@@ -206,7 +230,7 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 			// The same per-call two-minute override as reads: an mcp_tools-only package has no Spec.CallTimeout and
 			// the host default is 30s. Call the live proc from the recheck; Proc.Call itself holds and starts an
 			// on_call program, including after a clarified card's original wait released its call-time Hold.
-			if err := proc.Call(host.WithCallTimeout(dctx, mcpToolCallTimeout), extwire.MCPToolsDoMethod, doParams, &raw); err != nil {
+			if err := t.run.Call(host.WithCallTimeout(dctx, mcpToolCallTimeout), proc, extwire.MCPToolsDoMethod, doParams, &raw); err != nil {
 				settle(false)
 				recordApply(func() { applyErr = err })
 				return "", err
@@ -227,7 +251,7 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 		op.InitialWait = mcpOutwardInitialWait
 	}
 	var outcome approval.Outcome
-	if mixedRead(ctx, t, approvedArgs, describeRaw, describe) || (!outward && ps.skipWriteApproval(ctx, t.ext)) {
+	if !protected && (mixedRead(ctx, t, approvedArgs, describeRaw, describe) || !outward && ps.skipWriteApproval(ctx, t.ext)) {
 		outcome.Text, err = op.Apply(ctx, proto.Resolution{})
 	} else {
 		outcome, err = h.waitPrepared(ctx, ix, op)
@@ -267,6 +291,26 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 	// id and status), or the card was cancelled. mcp_tools.do never ran; report the coordinator's honest text as an
 	// error so the model does not retry unless the owner asks again.
 	return proto.TextResult(name+": "+outcome.Text, true)
+}
+
+// applySummaryCapPreview records that the describe summary was cut to mcpWriteSummaryRunes on an outward card's
+// preview. It keeps a body truncation reason and its original rune count when the preview already carried one, and
+// synthesizes a metadata-only preview when extraction produced none so the truncation is never lost.
+func applySummaryCapPreview(preview *proto.ApprovalMessagePreview, fullSummaryRunes int, summaryTruncated bool) *proto.ApprovalMessagePreview {
+	if !summaryTruncated {
+		return preview
+	}
+	if preview == nil {
+		preview = &proto.ApprovalMessagePreview{}
+	}
+	if !preview.Truncated || preview.OriginalRunes == 0 {
+		preview.OriginalRunes = fullSummaryRunes
+	}
+	preview.Truncated = true
+	if preview.TruncationReason == "" {
+		preview.TruncationReason = proto.MessagePreviewTruncationSummary
+	}
+	return preview
 }
 
 func mcpWritePayloadHash(extID, toolName string, args json.RawMessage) string {
@@ -316,13 +360,13 @@ func attachMCPWriteDoContext(cc connector.CallContext, ok bool, params *wire.MCP
 // returns approval.ErrNotApplied (the offer is still current but its program is unavailable); the prepared-approval
 // coordinator and callMCPWrite map both to a "nothing was applied; ask for a fresh approval" result. On success it
 // returns the live process so Apply never calls the handle captured at call time.
-func (h *Manager) recheckMCPWriteOffer(ctx context.Context, captured offeredTool, callScope mcpCallScope) (*host.Proc, error) {
+func (h *Manager) recheckMCPWriteOffer(ctx context.Context, captured offeredTool, callScope spacetools.Scope) (*host.Proc, error) {
 	name := string(captured.item.ID)
 	fresh, ok := h.offered(ctx, name, true)
 	if !ok {
 		return nil, fmt.Errorf("%w: tool %s is no longer offered to the assistant", approval.ErrStale, name)
 	}
-	if !h.scopeAllows(ctx, callScope, fresh, true) {
+	if run, ok := h.toolGate().Dispatch(ctx, callScope, fresh.ext, name, true, callScope.Session()); !ok || run != captured.run {
 		return nil, fmt.Errorf("%w: %s's space binding is no longer authorized", approval.ErrStale, name)
 	}
 	curRec, oldRec := fresh.ext.Record, captured.ext.Record

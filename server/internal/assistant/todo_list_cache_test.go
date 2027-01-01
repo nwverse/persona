@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -179,12 +180,12 @@ func TestTodoListResponseCacheRefreshesChangedInputs(t *testing.T) {
 		t.Fatalf("supervision was not assigned as expected: %+v", got.Supervision)
 	}
 	if _, _, err := env.s.updateSupervision(t.Context(), row.ID, func(supervision *Supervision) bool {
-		supervision.State = reviewPending
+		supervision.State = todobook.ReviewPending
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := read(); got.Supervision == nil || got.Supervision.State != reviewPending {
+	if got := read(); got.Supervision == nil || got.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("supervision state not visible: %+v", got.Supervision)
 	}
 	if !env.s.noteProgress(t.Context(), row.ID, TaskProgress{Kind: "progress", Text: "Reading the notes", At: time.Now()}) {
@@ -205,22 +206,22 @@ func TestTodoListResponseCacheRefreshesChangedInputs(t *testing.T) {
 		t.Fatalf("answered decision still pending: %+v", ask)
 	}
 
-	before := env.s.trevision.listRevision()
+	before := env.s.revision.ListRevision()
 	blocker, err := env.s.AddTodoBlocker(t.Context(), row.ID, todoBlockerKindTodoDone, target.ID, "")
 	if err != nil || blocker == nil {
 		t.Fatalf("write blocker without issuing a list push: %+v %v", blocker, err)
 	}
-	if before != env.s.trevision.listRevision() {
+	if before != env.s.revision.ListRevision() {
 		t.Fatal("blocker fixture unexpectedly advanced the in-process revision")
 	}
 	if got := read(); len(got.ActiveBlockers) != 1 || string(got.ActiveBlockers[0].ID) != blocker.ID {
 		t.Fatalf("independently written blocker not visible: %+v", got.ActiveBlockers)
 	}
-	before = env.s.trevision.listRevision()
+	before = env.s.revision.ListRevision()
 	storeTodoViewState(t, database, target.ID, db.TodoStateRecord{
 		Lifecycle: "open", ExecutionState: "waiting_external", WaitSource: "todo_done", WaitReference: row.ID, Wake: "on_event",
 	})
-	if before != env.s.trevision.listRevision() {
+	if before != env.s.revision.ListRevision() {
 		t.Fatal("canonical-state fixture unexpectedly advanced the in-process revision")
 	}
 	var current todosList
@@ -264,11 +265,11 @@ func TestTodoListResponseCacheRefreshesProjectRename(t *testing.T) {
 	}
 	read("Release", 1)
 	read("Release", 1)
-	before := env.s.trevision.listRevision()
+	before := env.s.revision.ListRevision()
 	if _, err := engine.Apply(kb.KindProject, project, kb.Update{Name: "Release planning"}); err != nil {
 		t.Fatal(err)
 	}
-	if env.s.trevision.listRevision() != before {
+	if env.s.revision.ListRevision() != before {
 		t.Fatal("project rename unexpectedly advanced the to-do revision")
 	}
 	read("Release planning", 2)
@@ -434,10 +435,10 @@ func TestTodoListResponseCacheChecksLiveSessions(t *testing.T) {
 	if read() != assistantwire.TodoListSectionWorking || entry == nil || env.s.todoListResponses.replies.Entry(key) != entry {
 		t.Fatal("unchanged live run did not reuse the cached response")
 	}
-	version := env.s.trevision.listRevision()
+	version := env.s.revision.ListRevision()
 	session.State, session.Status = proto.StateIdle, proto.StatusIdle
 	env.f.setSessions("server", session)
-	if version != env.s.trevision.listRevision() {
+	if version != env.s.revision.ListRevision() {
 		t.Fatal("session fixture advanced the todo revision")
 	}
 	if after := read(); after != assistantwire.TodoListSectionTodo {

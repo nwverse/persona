@@ -1,7 +1,5 @@
-// Resume launch-record shapes for the Herdr resume cluster. The node owns the
-// live launch map (n.launches) and its mutex; these types are the execution
-// domain's view of what an agent in a pane was started with so the resume
-// command builders and report/backfill orchestration can live here.
+// Resume launch-record shapes for the Herdr resume cluster: what an agent in a
+// pane was started with. The LaunchBook owns the live records.
 //
 // The concrete structs are unexported and the exported names are aliases
 // (`type Launch = launchRecord`). The archguard app-exported-record rule only
@@ -12,18 +10,10 @@
 
 package herdr
 
-import "github.com/nwverse/persona/server/internal/modelhttp"
-
-// mcpPolicy is one launch's exposure of third-party MCP configuration. A nil
-// policy means the historical behavior (inherit), not persona-only.
-type mcpPolicy struct {
-	Mode       string   `json:"mode,omitempty"`
-	Servers    []string `json:"servers,omitempty"`
-	ConfigFile *string  `json:"config_file,omitempty"`
-}
-
-// MCPPolicy is the node's agentMCPPolicy shape (alias).
-type MCPPolicy = mcpPolicy
+import (
+	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+)
 
 // launchRecord is what an agent in a pane was started with, to start it again
 // the same way.
@@ -37,8 +27,13 @@ type launchRecord struct {
 	Launcher, Settings, Hooks, Model string
 	ConfigDir                        string // a pinned Claude profile for a fork or takeover
 	// Cwd and MCPPolicy select and describe this launch's third-party MCP exposure.
-	Cwd       string
-	MCPPolicy *MCPPolicy
+	Cwd string
+	// ResumeCwd is the Claude transcript project directory to cd into before
+	// `claude --resume` when the pane's current cwd has drifted away from it.
+	// Empty when the pane cwd already matches (no prefix added to resume_argv).
+	ResumeCwd       string
+	driftCheckedCwd string // last pane cwd checked for drift when ResumeCwd stayed empty
+	MCPPolicy       *recordwire.MCPPolicy
 	// Managed says a refresh must run through personad launch even if a later
 	// catalog omits it. Exported so the node's launch map (aliased type) can set it.
 	Managed bool
@@ -51,6 +46,7 @@ type launchRecord struct {
 	PlanThen         string
 	DispatchReadonly bool   // carry PERSONA_DISPATCH_READONLY=1 into Claude
 	Visitor          bool   // visitor-isolated Claude: no built-ins, no auto-memory, Persona MCP only
+	SkipLiveReplies  bool   // per-session opt-in: never inject the MessageDisplay live replies plugin
 	Display          string // the live replies plugin's directory, "" for none
 	Plugins          bool   // claude loads plugins: Persona's plugin dir and office rule
 	ID               string
@@ -62,17 +58,3 @@ type launchRecord struct {
 
 // Launch is the node's agentLaunch/claudeLaunch shape (alias).
 type Launch = launchRecord
-
-// CloneMCPPolicy returns a deep copy of p, or nil for nil.
-func CloneMCPPolicy(p *MCPPolicy) *MCPPolicy {
-	if p == nil {
-		return nil
-	}
-	out := *p
-	out.Servers = append([]string(nil), p.Servers...)
-	if p.ConfigFile != nil {
-		value := *p.ConfigFile
-		out.ConfigFile = &value
-	}
-	return &out
-}

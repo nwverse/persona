@@ -239,6 +239,21 @@ func startWatchdog(backup, path, id string) error {
 	return startDetachedWatchdog(backup, path, id)
 }
 
+// defaultWatchdogReadyTimeout bounds how long the rollback watchdog has to confirm startup
+// (over fd 3 or the transaction marker). Even after pre-warming the backup binary, loaded hosts
+// with endpoint protection can exceed 5 seconds when launching a large executable (#50427).
+const defaultWatchdogReadyTimeout = 30 * time.Second
+
+// watchdogReadyTimeout is overridden in tests to exercise readiness timeouts without waiting 30s.
+var watchdogReadyTimeout = defaultWatchdogReadyTimeout
+
+func watchdogReadyLimit() time.Duration {
+	if watchdogReadyTimeout > 0 {
+		return watchdogReadyTimeout
+	}
+	return defaultWatchdogReadyTimeout
+}
+
 // startDetachedWatchdog spawns the watchdog in a session of its own with an inherited readiness pipe. It stays in the
 // parent's cgroup, so it is the right isolation only when nothing tears that cgroup down around it: launchd, or a
 // supervisor explicitly declared with node --attach --supervised. Under systemd a separate transient unit is used
@@ -257,12 +272,15 @@ func startDetachedWatchdog(backup, path, id string) error {
 		return err
 	}
 	_ = w.Close()
-	_ = r.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = r.SetReadDeadline(time.Now().Add(watchdogReadyLimit()))
 	var ready [1]byte
 	_, err = io.ReadFull(r, ready[:])
 	if err != nil || ready[0] != 1 {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		if err == nil {
+			err = fmt.Errorf("unexpected readiness byte %d", ready[0])
+		}
 		return fmt.Errorf("watchdog did not become ready: %w", err)
 	}
 	p, err := loadPending(path)
@@ -325,13 +343,34 @@ func startSystemSystemdWatchdog(backup, path, id string) error {
 	return startSystemdUnitWatchdog("--system", "system", backup, path, id)
 }
 
+// systemdUnitWatchdogArgs builds the systemd-run invocation for a transient rollback watchdog service.
+// Transient services inherit the systemd manager's global environment rather than the node's own unit drop-ins,
+// so UnsetEnvironment=GODEBUG clears removed knobs (such as GODEBUG=tlskyber=0 from /etc/profile.d on Go 1.24+)
+// before the Go watchdog binary starts.
+func systemdUnitWatchdogArgs(scopeFlag, backup, path, id string) []string {
+	return []string{
+		scopeFlag,
+		"--quiet",
+		"--collect",
+		"--no-block",
+		"--unit=persona-node-update-" + id,
+		"--property=Type=exec",
+		"--property=UnsetEnvironment=GODEBUG",
+		"--",
+		backup,
+		"node-update-watch",
+		path,
+		id,
+		"--managed-ready",
+	}
+}
+
 func startSystemdUnitWatchdog(scopeFlag, scopeName, backup, path, id string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), watchdogReadyLimit())
 	defer cancel()
 	var stderr limitedStderr
 	stderr.limit = maxSystemdRunStderr
-	cmd := exec.CommandContext(ctx, "systemd-run", scopeFlag, "--quiet", "--collect", "--no-block",
-		"--unit=persona-node-update-"+id, "--property=Type=exec", "--", backup, "node-update-watch", path, id, "--managed-ready")
+	cmd := exec.CommandContext(ctx, "systemd-run", systemdUnitWatchdogArgs(scopeFlag, backup, path, id)...)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -357,7 +396,7 @@ func startDetachedManagedWatchdog(backup, path, id string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), watchdogReadyLimit())
 	defer cancel()
 	if err := waitManagedReady(ctx, path, id); err != nil {
 		_ = cmd.Process.Kill()

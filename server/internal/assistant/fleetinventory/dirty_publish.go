@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -146,15 +147,10 @@ func InteractionDigestFromProto(ix, disp proto.Interaction) InteractionDigestIte
 }
 
 // HashPendingInteractions returns a stable digest over one machine's pending interaction map.
-func HashPendingInteractions[P any](
-	machine string, pending map[string]P, unpack func(P) (ix, disp proto.Interaction),
-) uint64 {
-	var items []InteractionDigestItem
-	for _, p := range pending {
-		ix, disp := unpack(p)
-		if ix.MachineID == machine {
-			items = append(items, InteractionDigestFromProto(ix, disp))
-		}
+func HashPendingInteractions(pending []fleetstate.ActiveCardView) uint64 {
+	items := make([]InteractionDigestItem, 0, len(pending))
+	for _, v := range pending {
+		items = append(items, InteractionDigestFromProto(v.Ix(), v.Display()))
 	}
 	return HashInteractions(items)
 }
@@ -284,32 +280,53 @@ func hashReportedModels(m map[string]string) uint64 {
 // archive/attention flags, computed AgentView (phase/counted/rank/reason), full
 // Undelivered message content (state/text/error/retry), and configured ReportedModels.
 type rowProjectionSig struct {
-	underMachine       string
-	under              string
-	as                 string
-	side               string
-	hasChildren        bool
-	children           proto.SessionChildren
-	state              string
-	quiet              bool
-	unseenResult       bool
-	archived           bool
-	attentionReason    string
-	viewPhase          string
-	viewCounted        bool
-	viewRank           int
-	viewReasonKind     string
-	undeliveredHash    uint64
-	reportedModelsHash uint64
+	underMachine              string
+	under                     string
+	as                        string
+	side                      string
+	hasChildren               bool
+	children                  proto.SessionChildren
+	state                     string
+	quiet                     bool
+	unseenResult              bool
+	archived                  bool
+	attentionReason           string
+	viewPhase                 string
+	viewCounted               bool
+	viewRank                  int
+	viewReasonKind            string
+	undeliveredHash           uint64
+	queuedHash                uint64
+	queuedRelayed             uint16
+	queuedInternal            int
+	queuedInternalUnconfirmed int
+	reportedModelsHash        uint64
 }
 
 func rowProjectionSigOf(r *proto.Session) rowProjectionSig {
 	sig := rowProjectionSig{
-		state:           r.State,
-		quiet:           r.Quiet,
-		unseenResult:    r.UnseenResult,
-		archived:        r.Archived,
-		attentionReason: r.AttentionReason,
+		state:                     r.State,
+		quiet:                     r.Quiet,
+		unseenResult:              r.UnseenResult,
+		archived:                  r.Archived,
+		attentionReason:           r.AttentionReason,
+		queuedRelayed:             r.QueuedRelayed,
+		queuedInternal:            r.QueuedInternal(),
+		queuedInternalUnconfirmed: r.QueuedInternalUnconfirmed(),
+	}
+	if len(r.Queued) != 0 || r.QueuedInternal() != 0 {
+		digest := fnv.New64a()
+		var size [8]byte
+		for _, message := range r.Queued {
+			binary.LittleEndian.PutUint64(size[:], uint64(len(message)))
+			digest.Write(size[:])
+			digest.Write([]byte(message))
+		}
+		binary.LittleEndian.PutUint64(size[:], uint64(r.QueuedInternal()))
+		digest.Write(size[:])
+		binary.LittleEndian.PutUint64(size[:], uint64(r.QueuedInternalUnconfirmed()))
+		digest.Write(size[:])
+		sig.queuedHash = digest.Sum64()
 	}
 	if r.Undelivered != nil {
 		sig.undeliveredHash = hashUndelivered(*r.Undelivered)

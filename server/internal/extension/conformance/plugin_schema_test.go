@@ -331,6 +331,7 @@ var goTypes = map[string]any{
 	"SpeechSpeakParams":      wire.SpeechSpeakParams{},
 	"MachinesExecParams":     wire.MachinesExecParams{},
 	"MachinesExecResult":     wire.MachinesExecResult{},
+	"NodesCallParams":        wire.NodesCallParams{},
 
 	// Interactive PTY terminal session calls and events (extmgr/extension_terminal.go, #16741).
 	"TerminalOpenParams":   wire.TerminalOpenParams{},
@@ -400,6 +401,13 @@ var goTypes = map[string]any{
 	"RecordsScanResult":   wire.RecordsScanResult{},
 	"RecordsCommitParams": wire.RecordsCommitParams{},
 	"RecordsCommitResult": wire.RecordsCommitResult{},
+
+	// The manager calls a people_lookup provider with the generated wire types and reads its answers into them
+	// (extmgr/peoplelookup/service.go), re-checking each answer before it is cached or returned.
+	"PeopleLookupResolveParams": wire.PeopleLookupResolveParams{},
+	"PeopleLookupResolveResult": wire.PeopleLookupResolveResult{},
+	"PeopleLookupCardParams":    wire.PeopleLookupCardParams{},
+	"PeopleLookupCardResult":    wire.PeopleLookupCardResult{},
 }
 
 // The calls of the server the schemas must list: the connector methods connector/serve answers and calls (the bare
@@ -494,6 +502,9 @@ var storageCalls = []string{"storage.request", "storage.get", "storage.list", "s
 	"storage.queue.list", "storage.queue.enqueue", "storage.queue.claim", "storage.queue.renew", "storage.queue.ack", "storage.queue.forget", "storage.queue.retry",
 	"storage.blob.create", "storage.blob.write", "storage.blob.finish", "storage.blob.delete", "storage.blob.read"}
 
+// The calls the manager makes to a people_lookup contribution's program (people_lookup.schema.json).
+var peopleLookupCalls = []string{extension.PeopleLookupNamespace + ".resolve", extension.PeopleLookupNamespace + ".card"}
+
 var deviceRelayCalls = []string{"device.relay.devices", "device.relay.call", "device.relay.cancel"}
 
 func TestPluginSchemasListTheServersCalls(t *testing.T) {
@@ -522,6 +533,7 @@ func TestPluginSchemasListTheServersCalls(t *testing.T) {
 	want = append(want, modelChannelCalls...)
 	want = append(want, styleCalls...)
 	want = append(want, appointmentCalls...)
+	want = append(want, peopleLookupCalls...)
 	for _, name := range want {
 		if _, ok := wire.Calls[name]; !ok {
 			t.Errorf("%s: the server has it, schema/extension does not list it (x-methods / x-events)", name)
@@ -529,7 +541,7 @@ func TestPluginSchemasListTheServersCalls(t *testing.T) {
 	}
 	for name := range wire.Calls {
 		if (strings.HasPrefix(name, serve.Namespace+".") || strings.HasPrefix(name, channel.Namespace+".") ||
-			strings.HasPrefix(name, "kb.") || strings.HasPrefix(name, "event.kb.") || strings.HasPrefix(name, "event.todo.") || strings.HasPrefix(name, "event.leader.") || strings.HasPrefix(name, "sent.") || strings.HasPrefix(name, "model.") || strings.HasPrefix(name, "model_channel.") || strings.HasPrefix(name, "transcription.") || strings.HasPrefix(name, "assistant.") || strings.HasPrefix(name, "storage.") || strings.HasPrefix(name, "device.relay.") || strings.HasPrefix(name, ext.RepositoryNamespace+".") || strings.HasPrefix(name, ext.DeployNamespace+".") || strings.HasPrefix(name, ext.OffloadNamespace+".") || strings.HasPrefix(name, ext.CloudNamespace+".") || strings.HasPrefix(name, ext.CodeIntelNamespace+".") || strings.HasPrefix(name, "routine_facts.") || strings.HasPrefix(name, "style.") || strings.HasPrefix(name, "appointments.")) &&
+			strings.HasPrefix(name, "kb.") || strings.HasPrefix(name, "event.kb.") || strings.HasPrefix(name, "event.todo.") || strings.HasPrefix(name, "event.leader.") || strings.HasPrefix(name, "sent.") || strings.HasPrefix(name, "model.") || strings.HasPrefix(name, "model_channel.") || strings.HasPrefix(name, "transcription.") || strings.HasPrefix(name, "assistant.") || strings.HasPrefix(name, "storage.") || strings.HasPrefix(name, "device.relay.") || strings.HasPrefix(name, ext.RepositoryNamespace+".") || strings.HasPrefix(name, ext.DeployNamespace+".") || strings.HasPrefix(name, ext.OffloadNamespace+".") || strings.HasPrefix(name, ext.CloudNamespace+".") || strings.HasPrefix(name, ext.CodeIntelNamespace+".") || strings.HasPrefix(name, extension.PeopleLookupNamespace+".") || strings.HasPrefix(name, "routine_facts.") || strings.HasPrefix(name, "style.") || strings.HasPrefix(name, "appointments.")) &&
 			!slices.Contains(want, name) {
 			t.Errorf("%s: schema/extension lists it, the server has no such call", name)
 		}

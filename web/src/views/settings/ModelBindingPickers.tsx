@@ -1,15 +1,15 @@
 // Shared model, provider, and effort picker controls used by both ModelConfiguration and ModelProfileEditor
 // so profile editing uses the exact same candidate filtering, labels, and /model list behavior.
-import { Suspense, useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { api, errorText } from "../../lib/api";
+import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { providerModels } from "../../lib/launcher-models";
 import type { launcherBindingState } from "../../lib/launcher-model-binding";
 import { lazyPage } from "../../lib/lazy-page";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { providerName, type ModelBinding, type ModelProvider, type ModelPurpose } from "../../lib/model-config";
 import { providersFor } from "../../lib/model-config-execution";
-import { modelProviderOptionLabels } from "../../lib/model-provider-labels";
+import { modelProviderOptionLabels, runtimeModelProvider } from "../../lib/model-provider-labels";
 import { EFFORT_LEVELS, type ProviderModel } from "../../lib/providers";
 import { Loading } from "../../ui/atoms";
 import { LauncherEffortSelect } from "../../ui/LauncherEffortSelect";
@@ -27,16 +27,34 @@ export const pickerInputClass =
 
 export type LauncherModelState = ModelList & { machine?: string; provider?: string };
 
+/** An unbound Agent default may read a runtime catalog only on the one computer named by this provider. */
+export function purposeLauncherCatalog(providerId: string, purpose?: Pick<ModelPurpose, "id" | "machine_id">, provider?: ModelProvider) {
+  const machine = purpose?.machine_id;
+  if (purpose?.id !== "agent.new") return { providerId, machine };
+  const modelPurpose = "agent.new" as const;
+  if (!runtimeModelProvider(provider)) return { providerId, machine, purpose: modelPurpose };
+  const eligible = provider?.machines ?? [];
+  const reader = provider?.runtime_machine;
+  const target = reader
+    ? (!machine || machine === reader ? reader : undefined)
+    : machine ? (eligible.includes(machine) ? machine : undefined) : eligible.length === 1 ? eligible[0] : undefined;
+  return { providerId: target ? providerId : "", machine: target, purpose: modelPurpose };
+}
+
 /** Loads a launcher provider's /model list (`providerModels`), keeping the previous list during explicit reloads. */
 export function useLauncherModels(
   providerId: string,
-  opts: { manager?: string; machine?: string; onProviderChange?: () => void } = {},
+  opts: { manager?: string; machine?: string; purpose?: "agent.new"; onProviderChange?: () => void } = {},
 ): { list: LauncherModelState; reload: () => void; hasPicker: boolean } {
-  const key = JSON.stringify([providerId, opts.manager, opts.machine]);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const key = JSON.stringify([owner, providerId, opts.manager ?? "", opts.machine ?? "", opts.purpose ?? ""]);
   const [loaded, setList] = useState<LauncherModelState & { key?: string }>({ status: "idle" });
   const list: LauncherModelState = loaded.key === key ? loaded : { status: providerId ? "loading" : "idle", provider: providerId };
   const [reloadSeq, setReloadSeq] = useState(0);
   const refreshNext = useRef(false);
+  const seqRef = useRef(0);
+  const keyRef = useRef(key);
+  keyRef.current = key;
   const onChangeRef = useRef(opts.onProviderChange);
   onChangeRef.current = opts.onProviderChange;
 
@@ -46,21 +64,32 @@ export function useLauncherModels(
     if (!refresh) onChangeRef.current?.();
     if (!providerId) return;
     const controller = new AbortController();
+    const reqSeq = ++seqRef.current;
+    const reqKey = key;
+    const reqOwner = owner;
+    const isCurrent = () =>
+      !controller.signal.aborted &&
+      reqSeq === seqRef.current &&
+      keyRef.current === reqKey &&
+      credentialOwner() === reqOwner;
     setList((prev) => ({
       status: "loading",
-      key,
+      key: reqKey,
       provider: providerId,
-      list: refresh && prev.key === key ? prev.list : undefined,
+      list: refresh && prev.key === reqKey ? prev.list : undefined,
     }));
-    providerModels(providerId, { manager: opts.manager, refresh, machine: opts.machine, signal: controller.signal })
+    providerModels(providerId, { manager: opts.manager, refresh, machine: opts.machine, purpose: opts.purpose, signal: controller.signal })
       .then((res) => {
-        if (!controller.signal.aborted) setList({ status: "ready", list: res, key, machine: res?.machine, provider: providerId });
+        if (isCurrent()) setList({ status: "ready", list: res, key: reqKey, machine: res?.machine, provider: providerId });
       })
       .catch((e) => {
-        if (!controller.signal.aborted) setList({ status: "error", error: errorText(e), key, provider: providerId });
+        if (isCurrent()) setList({ status: "error", error: errorText(e), key: reqKey, provider: providerId });
       });
-    return () => controller.abort();
-  }, [providerId, reloadSeq, opts.manager, opts.machine, key]);
+    return () => {
+      controller.abort();
+      seqRef.current += 1;
+    };
+  }, [owner, providerId, reloadSeq, opts.manager, opts.machine, opts.purpose, key]);
 
   const reload = () => {
     refreshNext.current = true;
@@ -75,43 +104,61 @@ export function useDiscoveredApiModels(
   provider: ModelProvider | undefined,
   manager?: string,
 ): { models: ProviderModel[]; listing: boolean; error: string; reload: () => void } {
-  const [discovered, setDiscovered] = useState<ProviderModel[]>([]);
-  const [listing, setListing] = useState(false);
-  const [error, setError] = useState("");
-  const [reloadSeq, setReloadSeq] = useState(0);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const name = provider?.kind === "api" && provider.id.startsWith("launcher.") ? provider.id.slice("launcher.".length) : "";
+  const scopeKey = name ? JSON.stringify([owner, manager ?? "", name, provider?.api ?? ""]) : "";
+  const [state, setState] = useState<{ key: string; models: ProviderModel[]; listing: boolean; error: string }>({
+    key: scopeKey,
+    models: [],
+    listing: Boolean(name),
+    error: "",
+  });
+  const [reloadSeq, setReloadSeq] = useState(0);
+  const seqRef = useRef(0);
+  const scopeRef = useRef(scopeKey);
+  scopeRef.current = scopeKey;
 
   useEffect(() => {
-    setDiscovered([]);
-    setError("");
-    if (!name) {
-      setListing(false);
+    if (!name || !scopeKey) {
+      setState({ key: "", models: [], listing: false, error: "" });
       return;
     }
     const controller = new AbortController();
-    setListing(true);
+    const reqSeq = ++seqRef.current;
+    const reqKey = scopeKey;
+    const reqOwner = owner;
+    const isCurrent = () =>
+      !controller.signal.aborted &&
+      reqSeq === seqRef.current &&
+      scopeRef.current === reqKey &&
+      credentialOwner() === reqOwner;
+    setState({ key: reqKey, models: [], listing: true, error: "" });
     api<{ models: ProviderModel[]; error?: string }>("/launchers/discover", {
       method: "POST",
       json: { name },
       signal: controller.signal,
       timeout: 35_000,
       headers: manager ? { [MANAGER_HEADER]: manager } : undefined,
-      isAuthContextCurrent: () => !controller.signal.aborted,
+      isAuthContextCurrent: isCurrent,
     })
       .then((res) => {
-        if (controller.signal.aborted) return;
-        setDiscovered(res.models ?? []);
-        setError(res.error ?? "");
+        if (!isCurrent()) return;
+        setState({ key: reqKey, models: res.models ?? [], listing: false, error: res.error ?? "" });
       })
       .catch((e) => {
-        if (!controller.signal.aborted) setError(errorText(e));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setListing(false);
+        if (!isCurrent()) return;
+        setState({ key: reqKey, models: [], listing: false, error: errorText(e) });
       });
-    return () => controller.abort();
-  }, [manager, name, provider?.api, reloadSeq]);
+    return () => {
+      controller.abort();
+      seqRef.current += 1;
+    };
+  }, [owner, manager, name, provider?.api, reloadSeq, scopeKey]);
 
+  const matched = Boolean(scopeKey) && state.key === scopeKey;
+  const discovered = matched ? state.models : [];
+  const listing = name ? (matched ? state.listing : true) : false;
+  const error = matched ? state.error : "";
   const models = discovered.length > 0 ? discovered : (provider?.models ?? []);
   return { models, listing, error, reload: () => setReloadSeq((n) => n + 1) };
 }

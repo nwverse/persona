@@ -29,6 +29,7 @@ import { closeSideQuestion, openSideQuestion, sideQuestionTabs } from "../../lib
 import type { Session } from "../../lib/types";
 import { sideHint } from "./TeamPanel";
 import { SidesPanel } from "./SideQuestionPanel";
+import { placedEntries, placeEntries } from "../../test/placed-entries";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const row = (id: string, extra: Partial<Session> = {}): Session => ({ machine_id: "mac", session_id: id, title: id, cwd: "/code", status: "idle", state: "idle", ...extra }) as Session;
 const parent = () => row("review", { title: "Review example", children: { total: 3, sides: 3 } });
@@ -164,4 +165,152 @@ describe("Side question tabs", () => {
     expect(getComposerImages("mac/side-err-2")[0]).toMatchObject({ mime: "image/png", data: img.data });
     setComposerImages("mac/side-err-2", []);
   });
+  it("falls back quietly when a kept saved side is missing once loaded", async () => {
+    const onClose = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      new Response(JSON.stringify({ sessions: [side("chat", { title: "Side chat" })], remove: [], has_more: false, total: 1, revision: "r1" }), { headers: { "Content-Type": "application/json" } }),
+    ));
+    function KeptHarness() {
+      const panel = usePanel();
+      return <SidesPanel mid="mac" sid="review" side={panel?.kind === "sides" ? panel.side : undefined} kept={panel?.kind === "sides" ? panel.kept : undefined} onClose={onClose} />;
+    }
+    act(() => {
+      applyCompleteSessions([row("review")], [], { loaded: true, features: ["sessions_list", "sessions_hierarchy"] });
+      openPanel({ kind: "sides", mid: "mac", sid: "review", side: "gone", kept: true });
+      root.render(<KeptHarness />);
+    });
+    for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(getPanel()).toMatchObject({ kind: "sides", side: "chat" });
+    expect(host.querySelector("[data-side-chat]")?.getAttribute("data-side-chat")).toBe("chat");
+  });
+  it("closes quietly when a kept saved side is missing and no sides remain", async () => {
+    const onClose = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      new Response(JSON.stringify({ sessions: [], remove: [], has_more: false, total: 0, revision: "r1" }), { headers: { "Content-Type": "application/json" } }),
+    ));
+    act(() => {
+      applyCompleteSessions([row("review")], [], { loaded: true, features: ["sessions_list", "sessions_hierarchy"] });
+      root.render(<SidesPanel mid="mac" sid="review" side="gone" kept onClose={onClose} />);
+    });
+    for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+  it("falls back quietly when a kept draft id is missing", () => {
+    const onClose = vi.fn();
+    function KeptHarness() {
+      const panel = usePanel();
+      return <SidesPanel mid="mac" sid="review" side={panel?.kind === "sides" ? panel.side : undefined} kept={panel?.kind === "sides" ? panel.kept : undefined} onClose={onClose} />;
+    }
+    act(() => {
+      openPanel({ kind: "sides", mid: "mac", sid: "review", side: "draft:stale", kept: true });
+      root.render(<KeptHarness />);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(getPanel()).toMatchObject({ kind: "sides", side: "btw" });
+    expect(host.querySelector("[data-side-chat]")?.getAttribute("data-side-chat")).toBe("btw");
+  });
+  it("does not reopen a closed kept sides panel when children finish loading during close motion", async () => {
+    const onClose = vi.fn();
+    let resolveFetch: ((res: Response) => void) | undefined;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((r) => { resolveFetch = r; })));
+    act(() => {
+      applyCompleteSessions([row("review")], [], { loaded: true, features: ["sessions_list", "sessions_hierarchy"] });
+      openPanel({ kind: "sides", mid: "mac", sid: "review", side: "gone", kept: true });
+      root.render(<SidesPanel mid="mac" sid="review" side="gone" kept onClose={onClose} />);
+    });
+    for (let i = 0; i < 4 && !resolveFetch; i++) await act(async () => { await Promise.resolve(); });
+    expect(resolveFetch).toBeTypeOf("function");
+    // User closes the panel while child sessions are still loading; motion keeps it mounted with leaving=true.
+    act(() => {
+      openPanel(null);
+      root.render(<SidesPanel mid="mac" sid="review" side="gone" kept leaving onClose={onClose} />);
+    });
+    await act(async () => {
+      resolveFetch!(new Response(JSON.stringify({ sessions: [side("chat", { title: "Side chat" })], remove: [], has_more: false, total: 1, revision: "r1" }), { headers: { "Content-Type": "application/json" } }));
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    });
+    expect(getPanel()).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+  it("does not clobber another conversation's panel when stale sides finish loading", async () => {
+    const onClose = vi.fn();
+    let resolveFetch: ((res: Response) => void) | undefined;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((r) => { resolveFetch = r; })));
+    act(() => {
+      applyCompleteSessions([row("review"), row("other")], [], { loaded: true, features: ["sessions_list", "sessions_hierarchy"] });
+      openPanel({ kind: "sides", mid: "mac", sid: "review", side: "gone", kept: true });
+      root.render(<SidesPanel mid="mac" sid="review" side="gone" kept onClose={onClose} />);
+    });
+    for (let i = 0; i < 4 && !resolveFetch; i++) await act(async () => { await Promise.resolve(); });
+    expect(resolveFetch).toBeTypeOf("function");
+    // User switches to another conversation's panel before the old parent's child-session fetch settles.
+    act(() => {
+      openPanel({ kind: "sides", mid: "mac", sid: "other", side: "other-side" });
+    });
+    await act(async () => {
+      resolveFetch!(new Response(JSON.stringify({ sessions: [side("chat", { title: "Side chat" })], remove: [], has_more: false, total: 1, revision: "r1" }), { headers: { "Content-Type": "application/json" } }));
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    });
+    expect(getPanel()).toMatchObject({ kind: "sides", mid: "mac", sid: "other", side: "other-side" });
+    expect(onClose).not.toHaveBeenCalled();
+  });
+  it("does not reopen on stale draft while leaving, and resumes fallback if reopened before unmount", () => {
+    const onClose = vi.fn();
+    act(() => {
+      openPanel(null);
+      root.render(<SidesPanel mid="mac" sid="review" side="draft:stale" kept leaving onClose={onClose} />);
+    });
+    expect(getPanel()).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    act(() => {
+      openPanel({ kind: "sides", mid: "mac", sid: "review", side: "draft:stale", kept: true });
+      root.render(<SidesPanel mid="mac" sid="review" side="draft:stale" kept leaving={false} onClose={onClose} />);
+    });
+    expect(getPanel()).toMatchObject({ kind: "sides", mid: "mac", sid: "review", side: "btw" });
+  });
+  it("replaces the draft tab without reopening a panel that closed while sending", async () => {
+    let resolveSend!: (res: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((r) => { resolveSend = r; })));
+    const agentParent = row("review", { title: "Review example", agent: "codex" });
+    act(() => {
+      applyCompleteSessions([agentParent], [], { loaded: true, features: [SIDE_CHAT_FEATURE] });
+      openSideQuestion(agentParent);
+      root.render(<Harness />);
+    });
+    let sendPromise!: Promise<boolean>;
+    act(() => {
+      sendPromise = capturedComposerOnSend!({ text: "async question", images: [] });
+    });
+    act(() => openPanel(null));
+    await act(async () => {
+      resolveSend(new Response(JSON.stringify({ session_id: "side-bg-1" }), { headers: { "Content-Type": "application/json" } }));
+      await sendPromise;
+    });
+    expect(getPanel()).toBeNull();
+    expect(sideQuestionTabs("mac", "review").map((tab) => tab.id)).toContain("side-bg-1");
+  });
+});
+
+it("hides New and the list on their own, and brings them back", () => {
+  const read = placeEntries({});
+  const agentParent = row("review", { title: "Review example", agent: "codex" });
+  act(() => { applyCompleteSessions([agentParent], [], { loaded: true, features: [SIDE_CHAT_FEATURE] }); root.render(<Harness />); });
+  const shown = () => [t("side-question.new"), t("side-question.history")].filter((name) => button(name));
+  const both = [t("side-question.new"), t("side-question.history")];
+  expect(shown()).toEqual(both);
+  act(() => button(t("side-question.history")).click());
+  const list = () => host.querySelector('div[aria-label="' + t("side-question.history") + '"]');
+  expect(list()).not.toBeNull();
+  read.mockReturnValue(placedEntries({ "core/conversation.side-chat-history": "hidden" }));
+  act(() => root.render(<Harness />));
+  expect(shown()).toEqual([t("side-question.new")]);
+  expect(list()).toBeNull();
+  read.mockReturnValue(placedEntries({ "core/conversation.side-chat-new": "hidden" }));
+  act(() => root.render(<Harness />));
+  expect(shown()).toEqual([t("side-question.history")]);
+  expect(byText(t("side-question.new"))).toBeUndefined();
+  read.mockReturnValue(undefined);
+  act(() => root.render(<Harness />));
+  expect(shown()).toEqual(both);
 });

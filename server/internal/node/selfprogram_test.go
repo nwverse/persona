@@ -3,12 +3,13 @@ package node
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -45,51 +46,6 @@ func writeProgram(t *testing.T, p string) string {
 	return p
 }
 
-// The node's program installed under the legacy data directory, ~/.persona an alias of it, on a linked home: the
-// resolved file is R/<legacy name>/bin/personad, which a terminal that sees only H cannot run; the data directory's
-// spelling of the same file is handed out.
-func TestAgentProgramPrefersDataDirSpellingOfSameFile(t *testing.T) {
-	home, real := linkedHome(t)
-	exe := writeProgram(t, filepath.Join(real, compat.StateDir, "bin", "personad"))
-	if err := os.Symlink(compat.StateDir, filepath.Join(real, ".persona")); err != nil {
-		t.Fatal(err)
-	}
-	dir := filepath.Join(home, ".persona")
-	if got, want := agentProgram(exe, home, dir), filepath.Join(dir, "bin", "personad"); got != want {
-		t.Fatalf("agentProgram = %q, want %q", got, want)
-	}
-}
-
-// Without a same file in the data directory, the home's spelling of the program; a program outside the home, a home
-// that is no link and a missing program stay as they are.
-func TestAgentProgramFallsBackToHomeSpellingThenExe(t *testing.T) {
-	home, real := linkedHome(t)
-	dir := filepath.Join(home, ".persona")
-	writeProgram(t, filepath.Join(real, ".persona", "bin", "personad")) // another build in the data directory
-	exe := writeProgram(t, filepath.Join(real, ".local", "bin", "personad"))
-	if got, want := agentProgram(exe, home, dir), filepath.Join(home, ".local", "bin", "personad"); got != want {
-		t.Fatalf("home spelling: %q, want %q", got, want)
-	}
-	outside := writeProgram(t, filepath.Join(t.TempDir(), "personad"))
-	if got := agentProgram(outside, home, dir); got != outside {
-		t.Fatalf("a program outside the home moved: %q", got)
-	}
-	plain := t.TempDir()
-	plainExe := writeProgram(t, filepath.Join(plain, "bin", "personad"))
-	if realHome(plain) == "" {
-		if got := agentProgram(plainExe, plain, filepath.Join(plain, ".persona")); got != plainExe {
-			t.Fatalf("a home that is no link changed the spelling: %q", got)
-		}
-	}
-	missing := filepath.Join(real, "gone", "personad")
-	if got := agentProgram(missing, home, dir); got != missing {
-		t.Fatalf("a missing program changed: %q", got)
-	}
-	if got := agentProgram(exe, "", ""); got != exe {
-		t.Fatalf("no home: %q", got)
-	}
-}
-
 // Everything that runs the node's program in a terminal names the visible spelling, and the start probe compares the
 // shell's words with that same spelling: a managed launcher's typed command, a managed Codex launcher's argv (and the
 // checks that recognise it), and the probe's program.
@@ -99,7 +55,7 @@ func TestManagedLauncherCommandAndProbeUseVisibleProgram(t *testing.T) {
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), exe: exe, bin: agentProgram(exe, home, filepath.Join(home, ".persona"))}
 	n.setManaged([]proto.ManagedLauncher{{Name: "gw", BaseURL: "http://gw.example.com", Model: "m1", APIKey: "k"},
 		{Name: "cx", Agent: "codex", BaseURL: "http://gw.example.com/v1", APIKey: "k"}})
-	if cmd := n.launcherCommand("gw"); cmd != n.bin+" launch gw" || strings.Contains(cmd, real) {
+	if cmd := n.launcherConfig().LauncherCommand("gw"); cmd != n.bin+" launch gw" || strings.Contains(cmd, real) {
 		t.Fatalf("managed launcher command %q names the resolved path (bin %q)", cmd, n.bin)
 	}
 	p := n.probeFor(t.Context(), probeID, "gw", []string{"/bin/bash"})
@@ -115,7 +71,7 @@ func TestManagedLauncherCommandAndProbeUseVisibleProgram(t *testing.T) {
 	if !ok || len(argv) != 3 || argv[0] != n.bin || argv[1] != "launch" || argv[2] != "cx" {
 		t.Fatalf("managed codex argv = %v", argv)
 	}
-	if n.codexOnSharedDaemon(argv) {
+	if codexdaemon.UsesSharedDaemon(argv, n.bin) {
 		t.Fatalf("the managed wrapper was taken for a codex on the shared daemon: %v", argv)
 	}
 }
@@ -154,10 +110,10 @@ func TestDoctorAgreesWithNodeOnProgramSpelling(t *testing.T) {
 
 	dir := filepath.Join(home, ".persona")
 	_, bin, _ := selfProgram(home, dir)
-	if err := writeGeneratedConfig(dir, bin, true); err != nil {
+	if err := (&Node{dir: dir, bin: bin}).writeClaudeConfig(); err != nil {
 		t.Fatal(err)
 	}
-	files, err := generatedFiles(bin, dir, true)
+	files, err := generatedFiles(bin, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +129,7 @@ func TestDoctorAgreesWithNodeOnProgramSpelling(t *testing.T) {
 	if opts.Bin != bin || opts.Dir != dir {
 		t.Fatalf("doctor bin %q dir %q, node bin %q dir %q", opts.Bin, opts.Dir, bin, dir)
 	}
-	for _, c := range checkGenerated(DoctorOptions{Dir: opts.Dir, Bin: opts.Bin}) {
+	for _, c := range checkGeneratedTest(doctor.Options{Dir: opts.Dir, Bin: opts.Bin}) {
 		if c.State != "current" && c.Name != agentPluginGroup {
 			t.Errorf("doctor: %s is %s: %v", c.Name, c.State, c.Items)
 		}

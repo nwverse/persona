@@ -30,6 +30,7 @@ var visitorStarts = map[string]string{
 	"startTaskSuccessor":       "startTaskSuccessor",       // the to-do its stopped Agents were on
 	"tryWorkTurn1Failover":     "startResolved",            // Turn-1 zero-progress 503/529 replacement bound to the same to-do (startTaskAgent/startResolved)
 	"startRoleWorker":          "startResolved",            // a role stage's or verification seat's to-do
+	"startManualReview":        "startResolved",            // the original task and its supervisor
 	"runAutoReview":            "runAutoReview",            // the reviewed to-do
 	"startSessionReview":       "startResolved",            // started from the reviewed session
 	"A2ALaunch":                "startResolved",            // started from the session that sent the task (a2ahop, its Host's StartResolved)
@@ -62,7 +63,7 @@ var visitorOutOfReach = map[string]string{
 	"startSession":              "the apps' POST /api/v1/sessions (the hub's): an app starting an Agent for the owner",
 	"busReplayHeldStart":        "the owner's own start from the app, held while its computer was away and played again",
 	// Only the main conversation or an app asks for a progress run (Progress.mainCaller); else the owner coming back.
-	"assistant/ownerwords/progress.begin": "the owner's progress run's own conversation",
+	"begin": "the owner's progress run's own conversation",
 }
 
 // visitorRefusals are the start entries of the owner's own features that start from a session the app names, the

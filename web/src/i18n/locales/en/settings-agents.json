@@ -1,4 +1,6 @@
 {
+  "sidebar_agents_always_show": "Show Agents in navigation",
+  "sidebar_agents_always_show_hint": "Off by default to keep Agents hidden from the sidebar and mobile tab bar. Turn it on to show Agents in both; direct links to /agents, the command palette, and chat cards always work. This browser only.",
   "sidebar_terminals": "List shells under each computer",
   "sidebar_terminals_off": "Turn it off to list only Agents under each computer.",
   "sidebar_shell": "Add a Terminal shortcut to the sidebar",

@@ -1,8 +1,8 @@
+import { lazyPart } from "../../LazyPart";
 import { Fragment, Suspense, type ComponentProps, type ReactNode } from "react";
 import type { ShellHost } from "../../../core/ui-contracts";
-import { lazyPage } from "../../../lib/lazy-page";
 import {
-  MESSAGE_ANSWER_BODY, MESSAGE_PROCESS_BLOCKS_REGION, MESSAGE_THINKING_BLOCK, MESSAGE_WORK_STEPS,
+  MESSAGE_ANSWER_BODY, MESSAGE_PROCESS_BLOCKS_REGION, MESSAGE_THINKING_BLOCK, MESSAGE_TURN_MEMORY, MESSAGE_WORK_STEPS,
   type MessageProcessBlockID, type ProjectedMessageProcessBlocks,
 } from "../../chat/message-process-blocks-placements";
 
@@ -12,19 +12,21 @@ type StreamRegion = Extract<ShellHost, { role: "message-stream" }>["region"];
 function renderProcessBlocks(
   projection: ProjectedMessageProcessBlocks, extras: ReactNode, render: (id: MessageProcessBlockID) => ReactNode,
 ) {
-  return projection.order.map((id) => {
+  return projection.renderOrder.map((id) => {
     if (id === MESSAGE_THINKING_BLOCK && projection.combineThinkingAndWork) return null;
+    const body = render(id);
+    if (id === MESSAGE_TURN_MEMORY && !body) return null;
     return (
       <Fragment key={id}>
         {id === MESSAGE_ANSWER_BODY && !projection.showWorkSteps && extras}
-        {render(id)}
+        {body}
         {id === MESSAGE_WORK_STEPS && extras}
       </Fragment>
     );
   });
 }
 
-const PendingCards = lazyPage(() => import("../../chat/Interactions").then((m) => m.PendingCards));
+const PendingCards = lazyPart(() => import("../../chat/Interactions").then((m) => m.PendingCards));
 export const preloadInteractiveCards = PendingCards.preload;
 
 // This surface is protected. Its presence also decides whether the dock can show a task decision.

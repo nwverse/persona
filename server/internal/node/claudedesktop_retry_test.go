@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 func desktopRetryTerminalCall(f *fakeHerdr) string {
@@ -72,9 +74,9 @@ func TestClaudeDesktopOpenFailureNeverResumesTerminal(t *testing.T) {
 			n, terminal, home := herdrNode(t)
 			noPaneEnv(t)
 			first, _ := useDesktopDirs(t)
-			n.paths[sidA] = writeTranscript(t, home, home, sidA, time.Now(), fmt.Sprintf(`{"type":"user","cwd":%q,"sessionId":%q,"message":{"role":"user","content":"hello"}}`, home, sidA))
+			n.localTranscripts.Paths().SetNow(sidA, writeTranscript(t, home, home, sidA, time.Now(), fmt.Sprintf(`{"type":"user","cwd":%q,"sessionId":%q,"message":{"role":"user","content":"hello"}}`, home, sidA)))
 			if pending {
-				n.state.put(sidA, sessionState{Launcher: claudeDesktopLauncher, Cwd: home})
+				recordtest.Put(n.state, sidA, recordtest.Row{Launcher: claudeDesktopLauncher, Cwd: home})
 			} else {
 				writeDesktopEntry(t, first, sidA, sidA, false, nil, "")
 			}
@@ -87,7 +89,7 @@ func TestClaudeDesktopOpenFailureNeverResumesTerminal(t *testing.T) {
 			terminal.reset()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := n.send(ctx, sidA, "continue", nil, sendOpts{}); refusalCode(err) != desktop.DesktopOpenFailedCode {
+			if err := n.sender().Send(ctx, sidA, "continue", nil, inputwire.SendOptions{}); refusalCode(err) != desktop.DesktopOpenFailedCode {
 				t.Fatalf("opener failure was not refused: %v", err)
 			}
 			if len(links) != 1 {
@@ -115,7 +117,7 @@ func TestClaudeDesktopPendingImportChecksBeforeOpening(t *testing.T) {
 			n, home := testNode(t)
 			noPaneEnv(t)
 			first, _ := useDesktopDirs(t)
-			n.state.put(sidA, sessionState{Launcher: claudeDesktopLauncher, Cwd: home})
+			recordtest.Put(n.state, sidA, recordtest.Row{Launcher: claudeDesktopLauncher, Cwd: home})
 			switch tc.name {
 			case "open elsewhere":
 				writeOutsideClaude(t, home, sidA, "cli", "idle", nil, nil)
@@ -153,8 +155,8 @@ func TestClaudeDesktopPendingImportWaitsForPersistedOwnership(t *testing.T) {
 	n, home := testNode(t)
 	noPaneEnv(t)
 	useDesktopDirs(t)
-	n.state.beginLoad()
-	defer n.state.endLoad()
+	n.state.BeginLoad()
+	defer n.state.EndLoad()
 	opened := make(chan string, 1)
 	t.Cleanup(desktop.OverrideOpenLinkForTest(func(_ context.Context, link string) error {
 		opened <- link
@@ -178,8 +180,8 @@ func TestClaudeDesktopPendingImportWaitsForPersistedOwnership(t *testing.T) {
 		t.Fatal("send opened the app before ownership loaded")
 	case <-time.After(100 * time.Millisecond):
 	}
-	n.state.merge(map[string]sessionState{sidA: {Launcher: claudeDesktopLauncher, Cwd: home}})
-	n.state.endLoad()
+	recordtest.Load(n.state, map[string]recordtest.Row{sidA: {Launcher: claudeDesktopLauncher, Cwd: home}})
+	n.state.EndLoad()
 	select {
 	case got := <-done:
 		if !got.handled || refusalCode(got.err) != desktop.DesktopOpenFailedCode {
@@ -216,7 +218,7 @@ func TestClaudeDesktopPartialSeedRecoveryKeepsStartSettings(t *testing.T) {
 	for _, mode := range []string{"default", "acceptEdits"} {
 		t.Run(mode, func(t *testing.T) {
 			n, home := testNode(t)
-			n.modes = map[string]sessionModes{}
+			resetSettingsBook(n)
 			t.Setenv("CLAUDE_CONFIG_DIR", "")
 			app := newFakeDesktopApp(t, home)
 			fakeClaudeOnPath(t)
@@ -234,7 +236,7 @@ func TestClaudeDesktopPartialSeedRecoveryKeepsStartSettings(t *testing.T) {
 				t.Fatalf("the partial seed lost the session: %v", err)
 			}
 			checkDesktopCreationError(t, err, s.SessionID)
-			if got := importedDesktopMode(t, n.transcriptPath(s.SessionID)); got != mode {
+			if got := importedDesktopMode(t, n.TranscriptPath(s.SessionID)); got != mode {
 				t.Fatalf("partial seed mode = %q, want %q", got, mode)
 			}
 			n.ccPlugins.Mu.Lock()

@@ -33,8 +33,7 @@ type endedSeen map[[2]string]bool
 
 // closeEndedTerminals: assistant.close_ended_terminals is on (off by default).
 func (s *Service) closeEndedTerminals(ctx context.Context) bool {
-	v := s.settings(ctx).CloseEndedTerminals
-	return v != nil && *v
+	return s.settings(ctx).Closing.ClosesEnded()
 }
 
 // closeEndedTerminal asks machine's node to close session's terminal: the running, idle Agent and its tab, or with
@@ -101,7 +100,7 @@ func (s *Service) closeEndedAgentTerminals(ctx context.Context, seen endedSeen) 
 				if err := s.ensureTodosLoaded(ctx); err != nil {
 					continue
 				}
-				if _, active := s.openTodoOfAgent(d.ID, c.SessionID); active {
+				if _, active := s.todos.activeTodo([2]string{d.ID, c.SessionID}); active {
 					s.logf("ended agent %s/%s: kept its terminal for the open task (unknown stop cause)", d.ID, short(c.SessionID))
 					continue
 				}

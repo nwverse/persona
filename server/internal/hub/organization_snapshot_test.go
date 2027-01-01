@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"io"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 )
 
 func TestOrganizationSnapshotRouteIsFullCredentialsOnly(t *testing.T) {
@@ -32,8 +34,8 @@ func TestOrganizationSnapshotRouteIsFullCredentialsOnly(t *testing.T) {
 		t.Errorf("route_scopes.txt lacks %q", line)
 	}
 	_, path, _ := strings.Cut(pattern, " ")
-	for _, role := range []string{roleAnswer, roleLink, roleLinkPair, rolePeer, rolePeerPair} {
-		if allowed(principal{Role: role}, http.MethodGet, path) {
+	for _, role := range []string{roleAnswer, roleLink, roleLinkPair, federation.RolePeer, federation.RolePeerPair} {
+		if httpauth.Allowed(role, http.MethodGet, path) {
 			t.Errorf("%s may read the organization snapshot", role)
 		}
 	}

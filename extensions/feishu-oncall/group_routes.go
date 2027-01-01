@@ -118,54 +118,160 @@ func (b *feishuBot) notifyAlert(ctx context.Context, chat, incident string, now 
 	return err
 }
 
+const maxAlertHistoryPages = 20
+
 // Some apps only expose bot cards through chat history. Use the same bot
 // identity, trust checks and message IDs as the live subscription.
 func (b *feishuBot) pollAlerts(ctx context.Context, chat string, start, end int64) error {
+	_, _, err := b.pollAlertsWindow(ctx, chat, start, end)
+	return err
+}
+
+// pollAlertsWindow fetches up to maxAlertHistoryPages pages in [start, end]
+// ordered ascending by create_time and returns the next checkpoint to resume from.
+// When a large backlog exceeds the per-tick page cap, it advances nextStart from
+// observed item timestamps and evaluates pendingAlerts up to the ingested horizon
+// so recovery drains across ticks instead of stalling indefinitely.
+func (b *feishuBot) pollAlertsWindow(ctx context.Context, chat string, start, end int64) (int64, bool, error) {
+	startup := b.createdAt.Unix()
+	// Zero marks the first tick. A later page can land on the exact startup
+	// second and must continue forward rather than rewinding again.
+	if start == 0 {
+		resume, err := b.store.alertResumeTime(chat, startup, b.cfg)
+		if err != nil {
+			return start, false, err
+		}
+		start = resume
+	}
 	params := map[string]string{"container_id_type": "chat", "container_id": chat, "sort_type": "ByCreateTimeAsc",
 		"page_size": "50", "start_time": strconv.FormatInt(start, 10), "end_time": strconv.FormatInt(end, 10)}
-	for {
+	seenTokens := map[string]bool{}
+	var maxItemSec int64
+	truncated := false
+	for pageNum := 0; ; pageNum++ {
+		if err := ctx.Err(); err != nil {
+			return start, false, err
+		}
 		if b.isChatBlocked(chat) || len(b.alertGroups[chat]) == 0 {
-			return nil
+			next := end - 5
+			if next < 0 {
+				next = 0
+			}
+			return next, false, nil
 		}
 		page, err := b.larkAPI(ctx, "GET", "/open-apis/im/v1/messages", params, nil)
 		if err != nil {
-			return err
+			return start, false, err
 		}
 		items, ok := page["items"].([]any)
 		if !ok {
-			return fmt.Errorf("missing group history")
+			return start, false, fmt.Errorf("missing group history")
 		}
 		for _, item := range items {
 			m, _ := item.(map[string]any)
+			ms, _ := strconv.ParseInt(strField(m, "create_time"), 10, 64)
+			if ms > 0 {
+				if sec := ms / 1000; sec > maxItemSec {
+					maxItemSec = sec
+				}
+			}
 			if !b.trustedHistoryCard(chat, m) {
 				continue
 			}
 			body, _ := m["body"].(map[string]any)
-			ms, _ := strconv.ParseInt(strField(m, "create_time"), 10, 64)
-			if _, err := b.store.recordAlert(chat, strField(m, "message_id"), strField(body, "content"), ms, ""); err != nil {
-				return err
+			topic := b.store.matcher.parse(strField(body, "content"))
+			if topic == nil {
+				continue
+			}
+			// Backfill only known incidents. Rewinding for one delayed warning
+			// must not page the owner for unrelated historical cards.
+			if start < startup && ms > 0 && ms/1000 < startup {
+				previous, err := b.store.AlertByID(chat, topic.ID)
+				if err != nil {
+					return start, false, err
+				}
+				if previous == nil {
+					continue
+				}
+			}
+			if _, err := b.store.recordAlertTopic(chat, strField(m, "message_id"), topic, ms, ""); err != nil {
+				return start, false, err
 			}
 		}
 		if page["has_more"] != true {
 			break
 		}
 		token := strField(page, "page_token")
-		if token == "" || token == params["page_token"] {
-			return fmt.Errorf("invalid group history cursor")
+		if token == "" || seenTokens[token] {
+			return start, false, fmt.Errorf("invalid group history cursor")
 		}
+		if pageNum+1 >= maxAlertHistoryPages {
+			if maxItemSec <= 0 {
+				return start, false, fmt.Errorf("group history exceeded maximum page limit")
+			}
+			truncated = true
+			break
+		}
+		seenTokens[token] = true
 		params["page_token"] = token
 	}
-	// Process recoveries from all pages before escalating, even on a quiet tick.
-	ids, err := b.store.pendingAlerts(chat, b.createdAt.Unix()*1000)
-	if err != nil {
-		return err
+	evalEnd := end
+	nextStart := end - 5
+	if nextStart < 0 {
+		nextStart = 0
 	}
-	for _, id := range ids {
-		if err := b.notifyAlert(ctx, chat, id, end*1000); err != nil {
-			return err
+	if truncated {
+		if maxItemSec > end {
+			maxItemSec = end
+		}
+		if maxItemSec > start {
+			nextStart = maxItemSec
+			evalEnd = maxItemSec
+		} else {
+			evalEnd = start
+			if start < end {
+				nextStart = start + 1
+			} else {
+				nextStart = end
+			}
 		}
 	}
-	return nil
+	// Process recoveries from all fetched pages before escalating, even on a quiet tick.
+	var since int64
+	if truncated {
+		// Older pending alerts may still have a recovery on an unread page.
+		since = startup * 1000
+	}
+	ids, err := b.store.pendingAlerts(chat, b.cfg, since)
+	if err != nil {
+		return start, false, err
+	}
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return start, false, err
+		}
+		if err := b.notifyAlert(ctx, chat, id, evalEnd*1000); err != nil {
+			return start, false, err
+		}
+	}
+	return nextStart, truncated, nil
+}
+
+func (b *feishuBot) pollAlertGroupsTick(ctx context.Context, since map[string]int64, now int64) {
+	for chat, start := range since {
+		if ctx.Err() != nil {
+			return
+		}
+		nextStart, truncated, err := b.pollAlertsWindow(ctx, chat, start, now)
+		if err != nil {
+			log.Printf("[feishu-oncall] alert history unavailable (%T), check bot membership and read permission", err)
+			continue
+		}
+		since[chat] = nextStart
+		if truncated {
+			log.Printf("[feishu-oncall] alert history reached page cap; advancing checkpoint to continue backlog recovery")
+		}
+	}
 }
 
 func (b *feishuBot) watchGroups(ctx context.Context, stop <-chan struct{}) {
@@ -183,7 +289,7 @@ func (b *feishuBot) watchGroups(ctx context.Context, stop <-chan struct{}) {
 	defer ticker.Stop()
 	since := make(map[string]int64)
 	for chat := range b.alertGroups {
-		since[chat] = b.createdAt.Unix()
+		since[chat] = 0
 	}
 	for {
 		// Config may be saved after invitation, or before the source card arrives.
@@ -207,16 +313,7 @@ func (b *feishuBot) watchGroups(ctx context.Context, stop <-chan struct{}) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			for chat, start := range since {
-				if ctx.Err() != nil {
-					return
-				}
-				if err := b.pollAlerts(ctx, chat, start, now.Unix()); err != nil {
-					log.Printf("[feishu-oncall] alert history unavailable (%T), check bot membership and read permission", err)
-					continue
-				}
-				since[chat] = now.Unix() - 5
-			}
+			b.pollAlertGroupsTick(ctx, since, now.Unix())
 		}
 	}
 }

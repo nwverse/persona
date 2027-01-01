@@ -11,7 +11,7 @@ final class LarkChatOutbox {
         let key = CacheKey(identity: identity, base: base)
         if let existing = chats[key]?[feed] { return existing }
         let result = LarkChatOutbox(store: LarkOutboxStore(identity: identity, feed: feed, base: base))
-        result.writes = cleanups[base]
+        result.writeRunner.seed(after: cleanups[base])
         chats[key, default: [:]][feed] = result
         return result
     }
@@ -48,35 +48,37 @@ final class LarkChatOutbox {
         return (snapshot.draft, snapshot.attachments)
     }
     @ObservationIgnored private let store: LarkOutboxStore?
-    @ObservationIgnored private var writes: Task<Void, Never>?
-    @ObservationIgnored private var chain: Task<Void, Never>?
+    @ObservationIgnored private let persistSnapshot: (@Sendable (LarkOutboxStore, LarkOutboxSnapshot) async throws -> LarkOutboxSnapshot)?
+    @ObservationIgnored private let writeRunner = OutboxQueueEngine.SerialRunner()
+    @ObservationIgnored private let deliveryRunner = OutboxQueueEngine.SerialRunner()
     @ObservationIgnored private var pendingDraft: (LarkDraft, [LarkAttachment])?
-    @ObservationIgnored private var draftRevision = 0
-    @ObservationIgnored private var draftTimer: Task<Void, Never>?
+    @ObservationIgnored private let draftDebouncer: OutboxQueueEngine.AsyncDebouncer
     @ObservationIgnored private var refreshTasks: [UUID: Task<Void, Never>] = [:]
 
-    init(store: LarkOutboxStore? = nil) {
+    init(
+        store: LarkOutboxStore? = nil,
+        draftDelay: Duration = .seconds(1),
+        persist: (@Sendable (LarkOutboxStore, LarkOutboxSnapshot) async throws -> LarkOutboxSnapshot)? = nil
+    ) {
         self.store = store
+        self.draftDebouncer = OutboxQueueEngine.AsyncDebouncer(delay: draftDelay)
+        self.persistSnapshot = persist
         ready = store == nil
     }
 
     /// Old text-only drafts are imported once. A corrupt/newer record is never treated as an empty composer.
     func prepare(legacy: LarkDraft = LarkDraft()) async throws {
-        let before = writes
-        let next = Task {
-            await before?.value
-            guard !invalidated else { throw LarkOutboxIdentity.Failure.removed }
-            guard !ready, let store else { return }
-            let saved: LarkOutboxSnapshot
-            if let existing = try await store.load() { saved = existing }
-            else { saved = try await store.save(LarkOutboxSnapshot(draft: legacy)) }
-            guard !invalidated else { throw LarkOutboxIdentity.Failure.removed }
-            snapshot = saved
-            ready = true
-        }
-        writes = Task { _ = try? await next.value }
         do {
-            try await next.value
+            try await writeRunner.enqueue { [self] in
+                guard !invalidated else { throw LarkOutboxIdentity.Failure.removed }
+                guard !ready, let store else { return }
+                let saved: LarkOutboxSnapshot
+                if let existing = try await store.load() { saved = existing }
+                else { saved = try await store.save(LarkOutboxSnapshot(draft: legacy)) }
+                guard !invalidated else { throw LarkOutboxIdentity.Failure.removed }
+                snapshot = saved
+                ready = true
+            }
             preparationProblem = nil
             canRecover = false
         } catch {
@@ -93,9 +95,7 @@ final class LarkChatOutbox {
     }
 
     func recover() async throws {
-        let before = writes
-        let next = Task {
-            await before?.value
+        try await writeRunner.enqueue { [self] in
             guard !invalidated else { throw LarkOutboxIdentity.Failure.removed }
             guard canRecover, let store else { throw LarkOutboxStore.Failure.notReady }
             let saved = try await store.recover()
@@ -105,51 +105,107 @@ final class LarkChatOutbox {
             preparationProblem = nil
             canRecover = false
         }
-        writes = Task { _ = try? await next.value }
-        try await next.value
     }
 
     func saveDraft(_ draft: LarkDraft, attachments: [LarkAttachment]) async throws {
+        draftDebouncer.cancel()
+        pendingDraft = nil
         try await change { $0.draft = draft; $0.attachments = attachments }
     }
 
     /// Typing coalesces into one transaction. Attachments and lifecycle boundaries flush immediately.
     func scheduleDraft(_ draft: LarkDraft, attachments: [LarkAttachment], immediately: Bool = false) {
         guard !invalidated else { return }
-        draftRevision += 1
         pendingDraft = (draft, attachments)
-        draftTimer?.cancel()
-        draftTimer = Task {
-            if !immediately {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
-            }
-            await flushDraft()
+        draftDebouncer.schedule(immediately: immediately) { [weak self] in
+            await self?.flushDraft()
         }
     }
 
     func flushDraft() async {
-        draftTimer?.cancel()
-        draftTimer = nil
-        guard let (draft, attachments) = pendingDraft else { return }
-        let revision = draftRevision
-        pendingDraft = nil
-        do { try await saveDraft(draft, attachments: attachments) }
-        catch {
-            if !invalidated, draftRevision == revision, pendingDraft == nil { pendingDraft = (draft, attachments) }
-            storageProblem = String(localized: "Draft not saved. Check this device's storage.")
+        draftDebouncer.cancel(bumpRevision: false)
+        guard pendingDraft != nil else { return }
+        _ = try? await writeRunner.enqueue { [self] in
+            guard !invalidated else { return }
+            guard let (draft, attachments) = pendingDraft else { return }
+            let revision = draftDebouncer.revision
+            do {
+                guard ready else { throw LarkOutboxStore.Failure.notReady }
+                var candidate = snapshot
+                candidate.draft = draft
+                candidate.attachments = attachments
+                candidate = try await persist(candidate)
+                guard !invalidated else { return }
+                withAnimation(Theme.Motion.standard) { snapshot = candidate }
+                if draftDebouncer.revision == revision {
+                    draftDebouncer.cancel(bumpRevision: false)
+                    pendingDraft = nil
+                }
+                if pendingDraft == nil { storageProblem = nil }
+            } catch {
+                // Keep pendingDraft and surface storageProblem without arming an unbounded
+                // background timer; the next edit, enqueue, or lifecycle flush retries.
+                if !invalidated, pendingDraft != nil {
+                    storageProblem = String(localized: "Draft not saved. Check this device's storage.")
+                }
+            }
         }
     }
 
+    /// True when every outgoing item targets a thread rather than the parent chat's composer.
+    static func preservesParentDraft(for batch: [LarkOutgoing]) -> Bool {
+        batch.isEmpty || batch.allSatisfy(isThreadScoped)
+    }
+
+    private static func isThreadScoped(_ item: LarkOutgoing) -> Bool {
+        item.thread || !(item.threadRoot?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
     /// Acknowledged on disk before clearing the input or performing the first network write.
-    func enqueue(_ batch: [LarkOutgoing]) async throws {
-        draftRevision += 1
-        draftTimer?.cancel()
-        draftTimer = nil
-        pendingDraft = nil
-        try await change {
-            $0.items += batch
-            $0.draft = LarkDraft()
-            $0.attachments = []
+    /// Thread-scoped batches preserve the parent chat's unsent draft unless `clearsDraft` is explicitly true.
+    func enqueue(_ batch: [LarkOutgoing], clearsDraft: Bool? = nil) async throws {
+        let shouldClearDraft = clearsDraft ?? !Self.preservesParentDraft(for: batch)
+        if shouldClearDraft {
+            draftDebouncer.cancel()
+            pendingDraft = nil
+            try await change {
+                $0.items += batch
+                $0.draft = LarkDraft()
+                $0.attachments = []
+            }
+            return
+        }
+        try await writeRunner.enqueue { [self] in
+            guard !invalidated else { throw LarkOutboxIdentity.Failure.removed }
+            guard ready else { throw LarkOutboxStore.Failure.notReady }
+            let mergedDraft = pendingDraft
+            let draftRevision = draftDebouncer.revision
+            var candidate = snapshot
+            if let (draft, attachments) = mergedDraft {
+                candidate.draft = draft
+                candidate.attachments = attachments
+            }
+            candidate.items += batch
+            do {
+                candidate = try await persist(candidate)
+            } catch {
+                if !invalidated, mergedDraft != nil, pendingDraft != nil {
+                    storageProblem = String(localized: "Draft not saved. Check this device's storage.")
+                    if draftDebouncer.revision == draftRevision {
+                        draftDebouncer.schedule(immediately: false) { [weak self] in
+                            await self?.flushDraft()
+                        }
+                    }
+                }
+                throw error
+            }
+            guard !invalidated else { throw LarkOutboxIdentity.Failure.removed }
+            withAnimation(Theme.Motion.standard) { snapshot = candidate }
+            if mergedDraft != nil, draftDebouncer.revision == draftRevision {
+                draftDebouncer.cancel(bumpRevision: false)
+                pendingDraft = nil
+            }
+            if pendingDraft == nil { storageProblem = nil }
         }
     }
 
@@ -166,8 +222,8 @@ final class LarkChatOutbox {
     }
 
     func restore(_ id: UUID, draft: LarkDraft, attachments: [LarkAttachment]) async throws {
-        draftRevision += 1
-        draftTimer?.cancel(); draftTimer = nil; pendingDraft = nil
+        draftDebouncer.cancel()
+        pendingDraft = nil
         try await change {
             $0.items.removeAll { $0.id == id }
             $0.draft = draft
@@ -189,9 +245,7 @@ final class LarkChatOutbox {
     }
 
     func deliver(_ id: UUID, client: @escaping () -> APIClient?, feed: String, refresh: @escaping () async -> Void) {
-        let before = chain
-        chain = Task {
-            await before?.value
+        deliveryRunner.enqueue { [self] in
             guard !invalidated, !Task.isCancelled,
                   let outgoing = items.first(where: { $0.id == id }), outgoing.state == .sending else { return }
             let api: APIClient
@@ -304,10 +358,10 @@ final class LarkChatOutbox {
 
     private func invalidate() {
         invalidated = true
-        draftRevision += 1
         ready = false
-        draftTimer?.cancel(); draftTimer = nil; pendingDraft = nil
-        chain?.cancel()
+        draftDebouncer.cancel()
+        pendingDraft = nil
+        deliveryRunner.cancel()
         for task in refreshTasks.values { task.cancel() }
         refreshTasks.removeAll()
         snapshot = LarkOutboxSnapshot()
@@ -320,21 +374,23 @@ final class LarkChatOutbox {
         return message.isMine && items.contains { message.id == "local:" + $0.clientID || message.clientID?.lowercased() == $0.clientID }
     }
 
+    private func persist(_ candidate: LarkOutboxSnapshot) async throws -> LarkOutboxSnapshot {
+        guard let store else { return candidate }
+        if let persistSnapshot { return try await persistSnapshot(store, candidate) }
+        return try await store.save(candidate)
+    }
+
     private func change(_ mutate: @escaping @MainActor (inout LarkOutboxSnapshot) throws -> Void) async throws {
-        let before = writes
-        let next = Task {
-            await before?.value
+        try await writeRunner.enqueue { [self] in
             guard !invalidated else { throw LarkOutboxIdentity.Failure.removed }
             guard ready else { throw LarkOutboxStore.Failure.notReady }
             var candidate = snapshot
             try mutate(&candidate)
-            if let store { candidate = try await store.save(candidate) }
+            candidate = try await persist(candidate)
             guard !invalidated else { throw LarkOutboxIdentity.Failure.removed }
             withAnimation(Theme.Motion.standard) { snapshot = candidate }
-            storageProblem = nil
+            if pendingDraft == nil { storageProblem = nil }
         }
-        writes = Task { _ = try? await next.value }
-        try await next.value
     }
 }
 

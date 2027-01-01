@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import PersonaWire
+import PersonaExtensionWire
 
 // A plugin's declarative UI (docs/extensions/extensions.md「Declarative UI」): the plugin sends a View made of a few fixed kinds of items, the
 // app draws them with its own design system (ExtensionViewRenderer) and sends the buttons back. Nothing of the plugin
@@ -10,12 +11,12 @@ import PersonaWire
 // schema/extension/view.schema.json); what follows is how the app reads them.
 
 nonisolated extension ExtensionUIPlace: Identifiable {
-    /// The extension that draws it: `extension` under /api/v1/extensions, `plugin` under the old path (#1844).
-    var owner: String { self.extension?.isEmpty == false ? self.extension! : (plugin ?? "") }
+    /// The extension that draws it: `extension` in `/api/v1/extensions` responses.
+    var owner: String { self.extension ?? "" }
     /// Stable identity for lists containing slots from more than one extension.
     var scopedID: String { owner + "/" + id }
     /// The extension's name (its entries say whose they are).
-    var ownerName: String? { extensionName?.isEmpty == false ? extensionName : pluginName }
+    var ownerName: String? { extensionName }
 
     /// The slots this app draws (anything else from a newer hub is ignored). `extension_page` is UI version 3's name for
     /// `plugin_page` (docs/extensions/extensions.md「UI version 3」, compatibility).
@@ -317,18 +318,24 @@ extension APIClient {
     @ObservationIgnored weak var conversationHost: (any ExtensionConversationHost)?
     @ObservationIgnored var mountedAccess: ConversationAccess?
     @ObservationIgnored var conversation: ExtensionConversation?
+    @ObservationIgnored var pendingConversation: ExtensionConversation.Pending?
+    @ObservationIgnored var completedConversation: ExtensionConversation.Pending?
     private(set) var confirmation: ExtensionPageStream.Frozen?
     @ObservationIgnored private var confirmReply: CheckedContinuation<Outcome, Never>?
     var managesConfirmation: Bool { stream?.supported == true }
     var fieldsEnabled: Bool { true } // Local drafts remain editable during snapshot recovery.
     func isEnabled(_ action: ExtensionAction) -> Bool { action.copy != nil || running == nil && (stream == nil || stream?.supported == false || stream?.ready == true) }
 
-    private func revokeConversationAccess() {
+    func revokeConversationAccess() {
+        pendingConversation = nil
+        completedConversation = nil
         mountedAccess = nil
         closeConversation()
     }
 
     func leaveConversationPage() {
+        pendingConversation = nil
+        completedConversation = nil
         generation += 1
         closeConversation()
     }

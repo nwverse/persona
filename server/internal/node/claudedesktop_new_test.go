@@ -213,7 +213,7 @@ func TestTheDesktopLauncherIsOfferedWhereTheAppKeepsSessions(t *testing.T) {
 	if err != nil || models.Agent != "claude" || len(models.Models) != 0 || models.Locked != "" {
 		t.Fatalf("models %+v, %v", models, err)
 	}
-	if c := n.launcherCheck(context.Background(), "claude-desktop"); c.Error != desktop.DesktopCheckMsg {
+	if c := n.launcherCheckWith(context.Background(), "claude-desktop", launcherCheckOpts{}); c.Error != desktop.DesktopCheckMsg {
 		t.Fatalf("check: %+v", c)
 	}
 
@@ -247,7 +247,7 @@ func TestADesktopStartWithNoFolderRunsInTheScratchFolder(t *testing.T) {
 		id := strings.Replace("ffffffff-0000-4000-8000-00000000000x", "x", string(rune('1'+i)), 1)
 		writeDesktopEntry(t, app.index, id, id, false, nil, fmt.Sprintf(`,"cwd":%q`, cwd))
 	}
-	if got, want := n.desktopScratchDir(), filepath.Join(projects, desktop.DesktopScratchName); got != want {
+	if got, want := desktop.DesktopNewScratchDir(n.home, desktop.ReadIndex(n.home).About), filepath.Join(projects, desktop.DesktopScratchName); got != want {
 		t.Fatalf("scratch %s, want %s", got, want)
 	}
 	s, err := startDesktop(t, n, map[string]any{"cwd": "", "launcher": "claude-desktop"})
@@ -264,13 +264,13 @@ func TestADesktopStartWithNoFolderRunsInTheScratchFolder(t *testing.T) {
 	// No session in the app yet: in Documents, or the home folder without one.
 	n2, home2 := testNode(t)
 	useDesktopDirs(t)
-	if got := n2.desktopScratchDir(); got != filepath.Join(home2, desktop.DesktopScratchName) {
+	if got := desktop.DesktopNewScratchDir(n2.home, desktop.ReadIndex(n2.home).About); got != filepath.Join(home2, desktop.DesktopScratchName) {
 		t.Fatalf("scratch with no Documents: %s", got)
 	}
 	if err := os.MkdirAll(filepath.Join(home2, "Documents"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got := n2.desktopScratchDir(); got != filepath.Join(home2, "Documents", desktop.DesktopScratchName) {
+	if got := desktop.DesktopNewScratchDir(n2.home, desktop.ReadIndex(n2.home).About); got != filepath.Join(home2, "Documents", desktop.DesktopScratchName) {
 		t.Fatalf("scratch: %s", got)
 	}
 }
@@ -300,7 +300,7 @@ func TestADesktopStartRefusesWhatTheAppCannotRun(t *testing.T) {
 		{map[string]any{"cwd": filepath.Join(dir, "missing", "new"), "launcher": "claude-desktop", "prompt": "hi"}, "", "does not exist"},
 		{map[string]any{"cwd": "relative-new", "launcher": "claude-desktop", "prompt": "hi"}, "", "does not exist"},
 		{map[string]any{"cwd": file, "launcher": "claude-desktop", "prompt": "hi"}, "", "is not a directory"},
-		{map[string]any{"cwd": dir, "launcher": "claude-desktop", "prompt": "hi", "secret_ticket": strings.Repeat("a", 64)}, secretEnvAgentCode, ""},
+		{map[string]any{"cwd": dir, "launcher": "claude-desktop", "prompt": "hi", "secret_ticket": strings.Repeat("a", 64)}, "secret_env_agent", ""},
 	} {
 		_, err := startDesktop(t, n, c.params)
 		var re *rpc.Error
@@ -528,44 +528,6 @@ func TestADesktopStartIsImportedInAutoMode(t *testing.T) {
 	}
 }
 
-// stampDesktopMode puts the mode on the user lines that name none and keeps every other byte of the transcript.
-func TestStampDesktopModeKeepsTheRestOfTheTranscript(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "s.jsonl")
-	before := `{"type":"custom-title","customTitle":"周报 <整理> & co"}` + "\n" +
-		`{"type":"user","message":{"role":"user","content":"<command-name>/rename</command-name>"}}` + "\n" +
-		`{"type":"user","permissionMode":"acceptEdits","message":{"role":"user","content":"kept"}}` + "\r\n" +
-		`not json` + "\n" +
-		`{"type":"system","content":"<local-command-stdout>x</local-command-stdout>"}` + "\n" +
-		`{"type":"user","message":{"role":"user","content":"last, no newline"}}`
-	if err := os.WriteFile(path, []byte(before), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	beforeStat, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := stampDesktopMode(path, "auto"); err != nil {
-		t.Fatal(err)
-	}
-	b, _ := os.ReadFile(path)
-	want := strings.Replace(strings.Replace(before,
-		`{"type":"user","message":{"role":"user","content":"<command`, `{"permissionMode":"auto","type":"user","message":{"role":"user","content":"<command`, 1),
-		`{"type":"user","message":{"role":"user","content":"last`, `{"permissionMode":"auto","type":"user","message":{"role":"user","content":"last`, 1)
-	if string(b) != want {
-		t.Fatalf("stamped:\n%s\nwant:\n%s", b, want)
-	}
-	if st, _ := os.Stat(path); st.Mode().Perm() != beforeStat.Mode().Perm() {
-		t.Errorf("mode %v, want original %v", st.Mode().Perm(), beforeStat.Mode().Perm())
-	}
-
-	if err := os.WriteFile(path, []byte(`{"type":"custom-title","customTitle":"x"}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := stampDesktopMode(path, "auto"); err == nil {
-		t.Fatal("a transcript with no user line was stamped")
-	}
-}
-
 // A new session of the app is written under its folder's name, never its first message or the start's name hint: the
 // transcript's title is the one the app and the lists show, and a long instruction made an unreadable one. The manager
 // names it from that message with the model once the start has ended (assistant/agentnaming/desktop_start_naming.go,
@@ -591,20 +553,6 @@ func TestADesktopStartIsSeededUnderItsFolderNotItsFirstMessage(t *testing.T) {
 	}
 	if b, err := os.ReadFile(findTranscript(t, home, s.SessionID)); err != nil || strings.Contains(string(b), "PDF") {
 		t.Fatalf("the first message is in the seeded transcript (%v):\n%s", err, b)
-	}
-}
-
-func TestDesktopTitleIsTheFirstLineOfTheFirstMessage(t *testing.T) {
-	long := strings.Repeat("长", desktop.TitleMax+5)
-	for _, c := range []struct{ prompt, want string }{
-		{"  fix   the\tlogin page \nand more", "fix the login page"},
-		{"\n\n  第二行开始\n", "第二行开始"},
-		{long, strings.Repeat("长", desktop.TitleMax) + "…"},
-		{"   \n ", "report"},
-	} {
-		if got := desktopTitle(c.prompt, "/src/report"); got != c.want {
-			t.Errorf("%q: %q, want %q", c.prompt, got, c.want)
-		}
 	}
 }
 

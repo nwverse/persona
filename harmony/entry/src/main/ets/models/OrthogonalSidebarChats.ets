@@ -5,7 +5,7 @@ import {
   AllChatGroup,
   allAssistantChatGroups,
   assistantChatSource,
-  assistantChatState,
+  visibleSidebarRecents,
   ScheduledChatOrigins,
   SidebarChats
 } from './AssistantRecentChats';
@@ -48,11 +48,13 @@ export function orthogonalSidebarChats(
   group: string,
   manager: string,
   order: readonly string[] = [],
-  runningIds?: ReadonlySet<string>
+  runningIds?: ReadonlySet<string>,
+  groupedIds?: ReadonlySet<string>,
+  limit?: number
 ): SidebarChats {
   const result = new SidebarChats();
   const background = Wire.text(options, 'background_supervisor');
-  const pinEntries = effectiveConversationPins(options);
+  const pinEntries = effectiveConversationPins(options, groupedIds);
   const pinnedById = new Map<string, ConversationPin>();
   for (const pin of pinEntries) pinnedById.set(pin.conversation_id, pin);
   const showScheduled = Wire.bool(options, 'recent_task_chats');
@@ -82,10 +84,7 @@ export function orthogonalSidebarChats(
     }
   }
   const ordered = sortByConversationOrder(newestFirst(result.recent), order, (row: ResourceRow): string => row.session || row.id);
-  result.recent = runningIds ? ordered.filter((row: ResourceRow, index: number) => {
-    const state = assistantChatState(row);
-    return index < 5 || runningIds.has(row.session || row.id) || state === 'working' || state === 'running';
-  }) : ordered.slice(0, 5);
+  result.recent = visibleSidebarRecents(ordered, runningIds, limit);
   return result;
 }
 

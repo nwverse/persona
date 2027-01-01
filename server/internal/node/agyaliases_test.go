@@ -10,8 +10,8 @@ import (
 	"slices"
 	"sync"
 	"testing"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -28,10 +28,9 @@ func TestAgyConversationAliases(t *testing.T) {
 		secondPane = "w1:p2"
 		secondRow  = "agy-w1-p2"
 	)
-	n.runtimes = newRuntimeRegistry()
-	runtime := n.runtimes.add(nil)
-	runtime.ready, runtime.hello.Runtime = true, agyAgent
-	n.runtimes.setSessions(runtime, []proto.Session{
+	n.runtimes = newRuntimeDir()
+	runtime := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(runtime, []proto.Session{
 		{SessionID: convRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle, Title: "Release notes"},
 		{SessionID: otherRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle, Title: "Login page"},
 	})
@@ -65,26 +64,6 @@ func TestAgyConversationAliases(t *testing.T) {
 		}
 		if !maps.EqualFunc(got, step.want, slices.Equal) {
 			t.Fatalf("%s: aliases %v, want %v", step.name, got, step.want)
-		}
-	}
-}
-
-// A change of aliases alone changes the list key (#14395): the manager gets a row's new aliases with no other change.
-// Pure pane-remembrance cap and alias-ordering white-box tests live in server/internal/node/agentexec/agy/panebind/aliases_test.go.
-func TestListKeyNamesAliases(t *testing.T) {
-	key := func(aliases ...string) string {
-		s := proto.Session{SessionID: agyTestRow, Agent: agyAgent}
-		s.SetStartedAt(time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)) // a hierarchy with or without aliases
-		s.SetAliases(aliases)
-		return listKey([]proto.Session{s})
-	}
-	conv := "agy-" + agyTestID
-	if key(conv) != key(conv) {
-		t.Fatal("the same aliases keyed differently")
-	}
-	for _, other := range [][]string{nil, {"agy-" + agyOtherTestID}, {conv, "agy-w1-p2"}} {
-		if key(other...) == key(conv) {
-			t.Fatalf("aliases %v keyed as %v", other, []string{conv})
 		}
 	}
 }
@@ -127,14 +106,14 @@ func TestAgyGonePanePlaceholderResolvesToCompanion(t *testing.T) {
 	go func() { _ = compPeer.Serve(ctx, compSide) }()
 	go func() { _ = nodePeer.Serve(ctx, nodeSide) }()
 
-	n.runtimes = newRuntimeRegistry()
-	companion := n.runtimes.add(nodePeer)
-	hello := runtimeHello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
+	n.runtimes = newRuntimeDir()
+	companion := n.runtimes.Add(nodePeer)
+	hello := runtimewire.Hello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
 	hello.Caps.Send, hello.Caps.Close = true, true
-	if _, _, err := n.runtimes.registerHello(companion, hello, nil, nil); err != nil {
+	if _, _, err := n.runtimes.RegisterHello(companion, hello, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	n.runtimes.setSessions(companion, []proto.Session{
+	n.runtimes.SetSessions(companion, []proto.Session{
 		{SessionID: convRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone, Title: "Done work"},
 	})
 

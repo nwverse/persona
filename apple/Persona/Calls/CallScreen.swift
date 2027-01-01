@@ -1,4 +1,5 @@
 #if os(iOS)
+import PersonaWire
 import SwiftUI
 
 // The call to Persona's own page (#9290, docs/design/DESIGN_SYSTEM.md "Call screen"): full screen over the app, as the
@@ -184,6 +185,7 @@ struct CallScreen: View {
         .animation(reduceMotion ? nil : Theme.Motion.layout, value: place)
         .accessibilityElement(children: .contain)
         .accessibilityAction(.escape) { calls.minimise() }
+        .devScreen("voice")
         .accessibilityIdentifier("call-screen")
         .modifier(CallAnnouncements(state: state))
         .sheet(item: $details) { opened in CallDetailsSheet(call: call, opened: opened) }

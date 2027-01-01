@@ -5,7 +5,6 @@ package node
 import (
 	"io"
 	"log"
-
 	"runtime"
 	"slices"
 	"strings"
@@ -20,10 +19,11 @@ func windowsScriptNode(t *testing.T, bin string, managed ...string) *Node {
 	shellScriptGOOS = "windows"
 	t.Cleanup(func() { shellScriptGOOS = old })
 	n := &Node{bin: bin, home: t.TempDir(), dir: t.TempDir(), logger: log.New(io.Discard, "", 0)}
-	n.managed.byID = map[string]proto.ManagedLauncher{}
+	entries := map[string]proto.ManagedLauncher{}
 	for _, name := range managed {
-		n.managed.byID[name] = proto.ManagedLauncher{Name: name}
+		entries[name] = proto.ManagedLauncher{Name: name}
 	}
+	setManagedEntries(n, entries)
 	return n
 }
 
@@ -76,7 +76,7 @@ func TestAgentModelsCommandWindowsPathsUseForwardSlashes(t *testing.T) {
 		t.Skip("Windows native process boundary")
 	}
 	n := windowsScriptNode(t, `C:\Program Files\Persona\personad.exe`, "box")
-	cmd, err := n.agentModelsCommand(t.Context(), "box", "codex", t.TempDir())
+	cmd, err := modelsCommand(t.Context(), n, "box", "codex", t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestAgentModelsCommandWindowsPathsUseForwardSlashes(t *testing.T) {
 	}
 	start := `C:\Users\O'Example\profile`
 	n.claudeStartDir.Store(&start)
-	cmd, err = n.agentModelsCommand(t.Context(), "claude", "claude", t.TempDir())
+	cmd, err = modelsCommand(t.Context(), n, "claude", "claude", t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,25 +132,5 @@ func TestLauncherInDirScriptWindowsPaths(t *testing.T) {
 	}
 	if !strings.Contains(script, " </dev/null") {
 		t.Fatal(script)
-	}
-}
-
-func TestScannedConfigDirsWindowsAreOneDirectory(t *testing.T) {
-	old := claudeScanGOOS
-	claudeScanGOOS = "windows"
-	t.Cleanup(func() { claudeScanGOOS = old })
-	const native = `C:\Users\Example User\.persona\profiles\claude`
-	n := &Node{home: t.TempDir(), paths: map[string]string{}, cdirs: newClaudeDirs()}
-	scanned := map[int]procEnv{1: {ConfigDir: native}, 2: {ConfigDir: slashed(native)}}
-	if runtime.GOOS == "windows" {
-		scanned[3] = procEnv{ConfigDir: slashed(native) + "/"}
-	}
-	n.cdirs.scan = func() map[int]procEnv { return scanned }
-	n.refreshClaudeDirs()
-	if !slices.Equal(n.cdirs.found, []string{native}) {
-		t.Fatalf("found %q, want only %q", n.cdirs.found, native)
-	}
-	if got := scannedConfigDir("darwin", "/Users/a/b/"); got != "/Users/a/b/" {
-		t.Fatalf("off Windows the directory changed: %q", got)
 	}
 }

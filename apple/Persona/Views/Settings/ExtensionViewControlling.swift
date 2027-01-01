@@ -1,5 +1,7 @@
 import Foundation
+import PersonaSettings
 import PersonaWire
+import PersonaExtensionWire
 #if os(iOS)
 import UIKit
 #endif

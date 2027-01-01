@@ -8,49 +8,77 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// Record the same card traffic as reportServiceWith, on inBubble's service.
+func bubbleReportCards(t *testing.T, s *Service, f *fakeHub, onlyConclusions bool) func() []string {
+	t.Helper()
+	tapReports(t, s, testReportDelay, 0, false)
+	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
+		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_me", PublicURL: "https://hub.example.com",
+			Features: FeishuFeatures{Main: true, Cards: true, Reports: true, ReportSteps: true, OnlyConclusions: onlyConclusions}}, nil
+	})
+	f.answerApp(AppFeishu, FeishuUpdateCard, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
+	f.answerApp(AppFeishu, FeishuText, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
+	return recordPosts(f, func(string) error { return nil })
+}
+
+func acceptBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, posts func() []string)) {
+	t.Helper()
+	inBubble(true, func(t *testing.T) {
+		s, f := quietIn(t, nil)
+		endFleetQueue(t, s)
+		s.ownerVerifiesAll = true
+		f.judge = `{"changed":"飞书机器人多了任务进展开关","link":"https://hub.example.com/settings?tab=feishu","how":"打开设置 › 飞书机器人，应看到「任务进展发到飞书」"}`
+		fn(t, s, f, bubbleReportCards(t, s, f, false))
+	})(t)
+}
+
 // A turn that says the work is deployed gets a "Please verify" card: what changed, a link straight to the page (one from the reply, never made up), how to check, and "Pass". "Pass" marks the task verified.
 func TestDeployedTaskAsksForAcceptance(t *testing.T) {
 	needsLarkLayer(t)
-	s, f, posts := acceptService(t)
-	todo := startedTask(t, s, f)
-	agentTurn(s, f, proto.StatusWorking, "", 0)
-	turnWithRecordedDeployment(t, s, f)
-	waitAcceptCard(t, s, todo.ID, posts)
-	card := acceptCardOf(posts())
-	for _, want := range []string{"改了什么", "飞书机器人多了任务进展开关", "去哪看", "https://hub.example.com/settings?tab=feishu", "怎么验", "通过", `"a":"accept"`} {
-		if !strings.Contains(card, want) {
-			t.Errorf("card lacks %q:\n%s", want, card)
+	acceptBubble(t, func(t *testing.T, s *Service, f *fakeHub, posts func() []string) {
+		todo := startedTask(t, s, f)
+		agentTurn(s, f, proto.StatusWorking, "", 0)
+		turnWithRecordedDeployment(t, s, f)
+		waitAcceptCard(t, s, todo.ID, posts)
+		card := acceptCardOf(posts())
+		for _, want := range []string{"改了什么", "飞书机器人多了任务进展开关", "去哪看", "https://hub.example.com/settings?tab=feishu", "怎么验", "通过", `"a":"accept"`} {
+			if !strings.Contains(card, want) {
+				t.Errorf("card lacks %q:\n%s", want, card)
+			}
 		}
-	}
-	mid := askOf(s, todo.ID).MessageID
-	if !s.acceptReply(context.Background(), "om_reply", "通过", false, mid, "") {
-		t.Fatal("a reply to the card was not taken as one")
-	}
-	if got := onlyTodo(s); got.Stage != "verify" {
-		t.Fatalf("stage %q", got.Stage)
-	}
-	// Another turn that says deployed again does not ask twice.
-	agentTurn(s, f, proto.StatusWorking, "", 0)
-	turnWithRecordedDeployment(t, s, f)
-	time.Sleep(6 * testReportDelay)
-	n := 0
-	for _, p := range posts() {
-		if strings.Contains(p, "请验收") {
-			n++
+		mid := askOf(s, todo.ID).MessageID
+		if !s.acceptReply(context.Background(), "om_reply", "通过", false, mid, "") {
+			t.Fatal("a reply to the card was not taken as one")
 		}
-	}
-	if n != 1 {
-		t.Fatalf("%d 请验收 cards", n)
-	}
+		if got := onlyTodo(s); got.Stage != "verify" {
+			t.Fatalf("stage %q", got.Stage)
+		}
+		// Another turn that says deployed again does not ask twice.
+		elapse(time.Millisecond) // Give the next turn its own timestamp.
+		agentTurn(s, f, proto.StatusWorking, "", 0)
+		turnWithRecordedDeployment(t, s, f)
+		elapse(6 * testReportDelay)
+		n := 0
+		for _, p := range posts() {
+			if strings.Contains(p, "请验收") {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("%d 请验收 cards", n)
+		}
+	})
 }
 
 // Anything else said to the card goes to the task's agent (and the todo's decisions with a store); the next deploy asks again. A model that makes up a link is not believed.
@@ -93,9 +121,7 @@ func TestAcceptanceReminderNextMorning(t *testing.T) {
 	turnWithRecordedDeployment(t, s, f)
 	waitAcceptCard(t, s, todo.ID, posts)
 	loc := s.location(context.Background())
-	s.accept.mu.Lock()
-	s.accept.asks[todo.ID].AskedAt = time.Now().Add(-30 * time.Hour)
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.AskedAt = time.Now().Add(-30 * time.Hour) })
 	now := time.Now().In(loc)
 	morning := time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, loc)
 	waitReportQueue(t, s) // report cards go out on their own timer: count only after them (#14138)
@@ -135,9 +161,7 @@ func TestUnacceptedInTheMorningBriefing(t *testing.T) {
 	if hh, mm := s.briefingClock(ctx); hh != 8 || mm != 30 {
 		t.Fatalf("briefing at %d:%02d", hh, mm)
 	}
-	s.accept.mu.Lock()
-	s.accept.asks[todo.ID].AskedAt = time.Now().Add(-30 * time.Hour)
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.AskedAt = time.Now().Add(-30 * time.Hour) })
 	now := time.Now().In(loc)
 	waitReportQueue(t, s) // report cards go out on their own timer: count only after them (#14138)
 	n := len(posts())
@@ -250,9 +274,7 @@ func TestAcceptanceAskEndedElsewhere(t *testing.T) {
 			ctx := context.Background()
 			s, _, posts, id := setup(t)
 			c.end(ctx, s, id)
-			s.accept.mu.Lock()
-			s.accept.asks[id].AskedAt = time.Now().Add(-30 * time.Hour)
-			s.accept.mu.Unlock()
+			acceptancetest.Edit(s.accept, id, func(a *acceptance.Ask) { a.AskedAt = time.Now().Add(-30 * time.Hour) })
 			now := time.Now().In(s.location(ctx))
 			waitReportQueue(t, s) // report cards go out on their own timer: count only after them (#14138)
 			n := len(posts())
@@ -454,9 +476,7 @@ func TestAcceptanceReopenRound(t *testing.T) {
 		t.Run("reminder", func(t *testing.T) {
 			s, _, posts, _, id := setup(t)
 			closeReopen(s, id)
-			s.accept.mu.Lock()
-			s.accept.asks[id].AskedAt = time.Now().Add(-30 * time.Hour)
-			s.accept.mu.Unlock()
+			acceptancetest.Edit(s.accept, id, func(a *acceptance.Ask) { a.AskedAt = time.Now().Add(-30 * time.Hour) })
 			now := time.Now().In(s.location(ctx))
 			waitReportQueue(t, s) // report cards go out on their own timer: count only after them (#14138)
 			n := len(posts())
@@ -476,31 +496,31 @@ func TestAcceptanceReopenRound(t *testing.T) {
 			s, _, _, _, id := setup(t)
 			mid := askOf(s, id).MessageID
 			closeReopen(s, id)
-			var stop atomic.Bool
-			var wg sync.WaitGroup
-			loop := func(fn func()) {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					for !stop.Load() {
+			// Start four replies and one sweep together each round, even on a slow builder.
+			for range 60 {
+				start := make(chan struct{})
+				var ready, done sync.WaitGroup
+				race := func(fn func()) {
+					ready.Add(1)
+					done.Go(func() {
+						ready.Done()
+						<-start
 						fn()
-					}
-				}()
-			}
-			for i := 0; i < 4; i++ {
-				loop(func() { s.acceptReply(ctx, "om_race", "通过", false, mid) })
-			}
-			loop(func() {
-				s.accept.mu.Lock()
-				if s.accept.asks[id] == nil {
-					s.accept.asks[id] = &acceptAsk{MessageID: mid, Messages: []string{mid}, AskedAt: time.Now().Add(-time.Hour)}
+					})
 				}
-				s.accept.mu.Unlock()
-				s.snapshotUnaccepted(ctx, s.location(ctx))
-			})
-			time.Sleep(150 * time.Millisecond)
-			stop.Store(true)
-			wg.Wait()
+				for range 4 {
+					race(func() { s.acceptReply(ctx, "om_race", "通过", false, mid) })
+				}
+				race(func() {
+					if askOf(s, id) == nil {
+						acceptancetest.Put(s.accept, id, acceptance.Ask{MessageID: mid, Messages: []string{mid}, AskedAt: time.Now().Add(-time.Hour)})
+					}
+					s.snapshotUnaccepted(ctx, s.location(ctx))
+				})
+				ready.Wait()
+				close(start)
+				done.Wait()
+			}
 		})
 	})
 
@@ -554,9 +574,7 @@ func TestAcceptanceSweepKeepsANewRound(t *testing.T) {
 		s.todos.mu.Lock()
 		s.todos.todos[id].DoneAt, s.todos.todos[id].DoneBy, s.todos.todos[id].DoneReason = &done, "", ""
 		s.todos.mu.Unlock()
-		s.accept.mu.Lock()
-		s.accept.asks[id].AskedAt = time.Now().Add(-30 * time.Hour)
-		s.accept.mu.Unlock()
+		acceptancetest.Edit(s.accept, id, func(a *acceptance.Ask) { a.AskedAt = time.Now().Add(-30 * time.Hour) })
 		s.acceptSweepHook = hook
 		start := time.Now()
 		now := time.Now().In(s.location(ctx))
@@ -594,7 +612,7 @@ func deployedForReview(t *testing.T, s *Service, f *fakeHub, todo string) {
 	f.judge = `{"verdict":"done","reason":"已部署"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	turnWithRecordedDeployment(t, s, f)
-	waitFor(t, "the review", func() bool { return todoNow(s, todo).Supervision.State == reviewPending })
+	waitFor(t, "the review", func() bool { return todoNow(s, todo).Supervision.State == todobook.ReviewPending })
 }
 
 func waitingForOwner(s *Service) int {
@@ -637,9 +655,7 @@ func TestSupervisorAcceptedPassesPleaseVerify(t *testing.T) {
 		t.Fatalf("the card is not redrawn as passed by the supervisor: %q", updated())
 	}
 	// Reminded the next morning: nothing, it is passed.
-	s.accept.mu.Lock()
-	s.accept.asks[todo.ID].AskedAt = time.Now().Add(-30 * time.Hour)
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.AskedAt = time.Now().Add(-30 * time.Hour) })
 	waitReportQueue(t, s) // report cards go out on their own timer: count only after them (#14138)
 	n := len(posts())
 	ctx := context.Background()
@@ -656,9 +672,7 @@ func TestSupervisedBacklogIsPassedBySweep(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	deployedForReview(t, s, f, todo.ID)
 	reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "note": "上线了", "checks": completeReviewChecks(todoNow(s, todo.ID))})
-	s.accept.mu.Lock()
-	s.accept.asks[todo.ID].AcceptedAt, s.accept.asks[todo.ID].BySupervisor = time.Time{}, false // as the old hub left it
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.AcceptedAt, a.BySupervisor = time.Time{}, false }) // as the old hub left it
 	if n := waitingForOwner(s); n != 1 {
 		t.Fatalf("%d waiting before the sweep", n)
 	}
@@ -708,7 +722,7 @@ func TestSupervisorUserCheckStillAsksTheOwner(t *testing.T) {
 		f.judge = `{"verdict":"done","reason":"已部署"}`
 		agentTurn(s, f, proto.StatusWorking, "", 0)
 		turnWithRecordedDeployment(t, s, f)
-		waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+		waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 		f.judge = `{"changed":"飞书机器人多了任务进展开关","link":"https://hub.example.com/settings?tab=feishu","how":"打开设置看开关"}`
 		reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "note": "界面改好了", "user_check": true, "checks": completeReviewChecks(todoNow(s, todo.ID))})
 		waitFor(t, "the 请验收 card", func() bool { a := askOf(s, todo.ID); return a != nil && a.MessageID != "" })
@@ -762,13 +776,13 @@ func TestSupervisorAcceptedLeavesABigFeatureToTheOwner(t *testing.T) {
 		t.Fatalf("%d waiting for the owner", n)
 	}
 	ctx := context.Background()
-	if got := s.todoStages(ctx)[todo.ID]; got.Stage != "deploy" || got.Verified {
+	if got := s.taskStage(ctx, todo.ID); got.Stage != "deploy" || got.Verified {
 		t.Fatalf("waiting for owner: %+v", got)
 	}
 	if ok, err := s.acceptTry(ctx, todo.ID, ""); err != nil || !ok.taken {
 		t.Fatalf("owner acceptance: %v %v", ok, err)
 	}
-	if got := s.todoStages(ctx)[todo.ID]; got.Stage != "verify" || !got.Verified {
+	if got := s.taskStage(ctx, todo.ID); got.Stage != "verify" || !got.Verified {
 		t.Fatalf("accepted by owner: %+v", got)
 	}
 }
@@ -810,7 +824,7 @@ func acceptedAfterJudgeDelivery(t *testing.T, s *Service, f *fakeHub, todo strin
 	f.mu.Unlock()
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "做完了，两条都核对过，结论见上面的报告", 0)
-	waitFor(t, "delivered for review", func() bool { return todoNow(s, todo).Supervision.State == reviewPending })
+	waitFor(t, "delivered for review", func() bool { return todoNow(s, todo).Supervision.State == todobook.ReviewPending })
 	if todoNow(s, todo).DoneAt != nil {
 		t.Fatal("the judge closed the task")
 	}
@@ -818,7 +832,7 @@ func acceptedAfterJudgeDelivery(t *testing.T, s *Service, f *fakeHub, todo strin
 		"checks": completeReviewChecks(todoNow(s, todo))})
 	if userCheck {
 		// main's user_check keeps the task open for the owner's own verification rather than closing it.
-		waitFor(t, "the owner's verification", func() bool { return todoNow(s, todo).Supervision.State == reviewUserCheck })
+		waitFor(t, "the owner's verification", func() bool { return todoNow(s, todo).Supervision.State == todobook.ReviewUserCheck })
 		if todoNow(s, todo).DoneAt != nil {
 			t.Fatal("user_check closed the task before the owner verified it")
 		}
@@ -881,9 +895,7 @@ func TestRemindAcceptanceSkipsAskAcceptedBeforePost(t *testing.T) {
 	waitReportQueue(t, s)
 
 	loc := s.location(ctx)
-	s.accept.mu.Lock()
-	s.accept.asks[todo.ID].AskedAt = time.Now().Add(-30 * time.Hour)
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.AskedAt = time.Now().Add(-30 * time.Hour) })
 
 	acceptedInHook := false
 	s.acceptSweepHook = func(id string) {
@@ -917,9 +929,7 @@ func TestRemindAcceptanceReplacedRoundDuringPostRecordsEarlier(t *testing.T) {
 	waitReportQueue(t, s)
 
 	round1 := askOf(s, todo.ID)
-	s.accept.mu.Lock()
-	s.accept.asks[todo.ID].AskedAt = time.Now().Add(-30 * time.Hour).UTC()
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.AskedAt = time.Now().Add(-30 * time.Hour).UTC() })
 
 	const staleRemID, round2ID = "om_stale_reminder", "om_round2_card"
 	round2At := time.Now().UTC()
@@ -931,10 +941,8 @@ func TestRemindAcceptanceReplacedRoundDuringPostRecordsEarlier(t *testing.T) {
 			if err := s.reopenTodo(ctx, todo.ID); err != nil {
 				t.Errorf("reopenTodo: %v", err)
 			}
-			s.accept.mu.Lock()
-			s.accept.asks[todo.ID] = &acceptAsk{MessageID: round2ID, Messages: []string{round2ID}, Earlier: []string{round1.MessageID},
-				MachineID: round1.MachineID, SessionID: round1.SessionID, Changed: "round 2 change", How: "check round 2", AskedAt: round2At}
-			s.accept.mu.Unlock()
+			acceptancetest.Put(s.accept, todo.ID, acceptance.Ask{MessageID: round2ID, Messages: []string{round2ID}, Earlier: []string{round1.MessageID},
+				MachineID: round1.MachineID, SessionID: round1.SessionID, Changed: "round 2 change", How: "check round 2", AskedAt: round2At})
 			return map[string]any{"message_id": staleRemID}, nil
 		}
 		return map[string]any{"message_id": "om_other"}, nil

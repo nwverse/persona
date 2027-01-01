@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -104,11 +106,8 @@ func TestRuntimeSessionIsItsCodexThread(t *testing.T) {
 	}
 	// Then another program takes the thread up (a shared app-server has it loaded): its own row is listed, drivable
 	// there, and its subagents are under it again. The runtime's session stays, not running.
-	shared := &codexRemote{n: n, spec: proto.CodexServer{ID: "shared", Home: home}, ready: true,
-		threads: map[string]remoteThread{thread: {id: thread, status: proto.StatusIdle}}}
-	n.codices.mu.Lock()
-	n.codices.remotes["shared"] = shared
-	n.codices.mu.Unlock()
+	shared := fixtureOwner(t, n, home, "shared", thread, false)
+
 	waitFor(t, "the thread's own row, where it is open", func() bool { return threads()[thread].SourceKind == "codex_app_server" })
 	if got := threads(); got[sub].ParentSessionID != got[thread].SessionID || got[deep].RootSessionID != got[thread].SessionID {
 		t.Fatalf("its subagents: under %q and %q, want the thread's own row %q", got[sub].ParentSessionID, got[deep].RootSessionID, got[thread].SessionID)
@@ -120,9 +119,9 @@ func TestRuntimeSessionIsItsCodexThread(t *testing.T) {
 	status = "working"
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": rows(true)})
 	waitFor(t, "one row again", func() bool { _, twice := threads()[thread]; return !twice })
-	n.codices.mu.Lock()
-	delete(n.codices.remotes, "shared")
-	n.codices.mu.Unlock()
+
+	fixtureDisconnect(shared)
+	waitFor(t, "app-server removed", func() bool { return fixtureRemote(n, "shared") == nil })
 
 	// The runtime gone: its sessions are, and the thread is history again.
 	host.conn.Close()
@@ -138,16 +137,15 @@ func TestRuntimeSessionIsItsCodexThread(t *testing.T) {
 func TestCodexThreadNamedTwice(t *testing.T) {
 	const thread = "0e000000-0000-4000-8000-0000000000b1"
 	at := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
-	reg := newRuntimeRegistry()
-	h := reg.add(nil)
-	h.hello, h.ready = runtimeHello{Runtime: "paseo", Name: "Paseo"}, true
+	reg := newRuntimeDir()
+	h := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: "paseo", Name: "Paseo"})
 	list := []proto.Session{
 		{SessionID: "paseo-a", Status: proto.StatusOffline, UpdatedAt: at.Add(time.Hour)},
 		{SessionID: "paseo-b", Status: proto.StatusIdle, UpdatedAt: at},
 		{SessionID: "paseo-c", Status: proto.StatusIdle, UpdatedAt: at},
 		{SessionID: "paseo-d", Status: proto.StatusWorking, UpdatedAt: at},
 	}
-	reg.setSessions(h, list)
+	reg.SetSessions(h, list)
 	for _, c := range []struct {
 		name  string
 		named []string
@@ -163,14 +161,14 @@ func TestCodexThreadNamedTwice(t *testing.T) {
 		for _, id := range c.named {
 			m[id] = thread
 		}
-		h.setCodexThreads(m)
+		reg.TakeSessionList(h, runtimeowner.NewListPush(list).WithExtras(&runtimewire.RowExtras{Threads: m}), nil)
 		for range 20 { // map order must not show
-			if got := reg.codexThreads()[thread]; got.session != c.want || got.live != (c.want != "" && c.want != "paseo-a") {
+			if got := reg.CodexThreads()[thread]; got.Session != c.want || got.Live != (c.want != "" && c.want != "paseo-a") {
 				t.Fatalf("%s: listed as %+v, want %q", c.name, got, c.want)
 			}
 		}
 	}
-	if (*runtimeRegistry)(nil).codexThreads() != nil || (*codexListPass)(nil).runtimeOf(thread) != (codexClaim{}) {
+	if (*runtimeowner.Directory)(nil).CodexThreads() != nil || (*listRound)(nil).runtimeOf(thread) != (runtimewire.CodexThreadClaim{}) {
 		t.Fatal("no registry, no pass: nothing named")
 	}
 }

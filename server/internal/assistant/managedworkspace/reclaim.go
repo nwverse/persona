@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
@@ -17,6 +18,37 @@ type reclaimStore interface {
 	SaveWorkspaceReclaim(context.Context, taskworkspace.ReclaimCandidate, taskworkspace.Record) error
 	SaveWorkspaceReclaimAt(context.Context, taskworkspace.ReclaimCandidate, taskworkspace.Record, time.Time, bool, bool) error
 	TakeWorkspaceMergeProbes(context.Context, taskworkspace.ReclaimCandidate) ([]string, error)
+}
+
+// MergeProofStore is the manager repository's post-commit delivery-fact surface.
+type MergeProofStore interface {
+	SaveWorkspaceDeliveryMerge(ctx context.Context, manager, todo string, proof taskworkspace.MergeProof) (changed bool, err error)
+}
+
+// SaveWorkspaceDeliveryMerge persists a terminal merge observation and wakes
+// workspace reclaim only when the evidence changed. The proof is saved as
+// observed: the canonical-delivery confirmation gate belongs to the retired
+// module event confirmation and must not filter evidence writes.
+func SaveWorkspaceDeliveryMerge(
+	ctx context.Context,
+	st platform.Store,
+	managerID, todoID string,
+	proof taskworkspace.MergeProof,
+	wake *ReclaimWake,
+	logf func(format string, args ...any),
+) {
+	store, ok := st.(MergeProofStore)
+	if !ok || store == nil {
+		return
+	}
+	changed, err := store.SaveWorkspaceDeliveryMerge(ctx, managerID, todoID, proof)
+	if err != nil {
+		if logf != nil {
+			logf("task %s: save workspace merge evidence: %v", todoID, err)
+		}
+	} else if changed && wake != nil {
+		wake.Notify()
+	}
 }
 
 // ReclaimWake coalesces task, PR and policy changes while a pass is running.
@@ -154,11 +186,11 @@ func (c Component) PolicyEdit(ctx context.Context, st platform.Store, patch task
 	if patch.Retention != nil {
 		saved.Override = *patch.Retention
 	}
-	if patch.ReclaimOnPRMerged != nil {
-		saved.ReclaimOnPRMerged = *patch.ReclaimOnPRMerged
+	if patch.ReclaimOnPRMerged != proto.BoolUnset {
+		saved.ReclaimOnPRMerged = patch.ReclaimOnPRMerged == proto.BoolTrue
 	}
-	if patch.ReclaimOnArchive != nil {
-		saved.ReclaimOnArchive = *patch.ReclaimOnArchive
+	if patch.ReclaimOnArchive != proto.BoolUnset {
+		saved.ReclaimOnArchive = patch.ReclaimOnArchive == proto.BoolTrue
 	}
 	return saved, nil
 }
@@ -170,7 +202,7 @@ func (c Component) PolicyRows(ctx context.Context, st platform.Store, patch task
 		return nil, err
 	}
 	rows := map[string]any{}
-	writePolicy := patch.ReclaimOnPRMerged != nil || patch.ReclaimOnArchive != nil
+	writePolicy := patch.ReclaimOnPRMerged != proto.BoolUnset || patch.ReclaimOnArchive != proto.BoolUnset
 	if patch.Retention != nil {
 		rows[taskworkspace.RetentionSettingKey] = taskworkspace.RetentionSetting{
 			Override: saved.Override,
@@ -253,15 +285,25 @@ func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate
 	if abort && r.ReclaimClaim == nil {
 		return nil
 	}
-	if r.ReclaimDeferred(closedAt, now) {
-		return nil
-	}
 	source := r.Plan.Source
+	const pendingStart = "task_starting"
+	if r.ReclaimDeferred(closedAt, now) {
+		// A start can finish without releasing a persisted lease.
+		if r.ReclaimError == nil || r.ReclaimError.Code != "worktree_in_use" ||
+			r.ReclaimError.Reason != pendingStart || c.host.TaskStartOnWay(source.TodoID) {
+			return nil
+		}
+	}
 	problem := func(code string) *taskworkspace.Problem {
 		return taskworkspace.Failure(code, taskworkspace.ReclaimMethod, r.OperationID, "", r.Plan.RootPath)
 	}
 	skip := func(p *taskworkspace.Problem) error {
-		return st.SaveWorkspaceReclaim(ctx, candidate, taskworkspace.Record{Error: p})
+		return st.SaveWorkspaceReclaimAt(ctx, candidate, taskworkspace.Record{Error: p}, now, false, false)
+	}
+	skipStart := func() error {
+		p := problem("worktree_in_use")
+		p.Reason = pendingStart
+		return skip(p)
 	}
 	if device, ok := c.host.Device(ctx, source.MachineID); !ok || !device.Reachable {
 		return skip(problem("node_unavailable"))
@@ -275,8 +317,11 @@ func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate
 	}
 	inspected, inspectDrift := false, false
 	if r.ReclaimClaim == nil {
-		if !r.OnlyLaunchUses() || c.host.TaskStartOnWay(source.TodoID) {
+		if !r.OnlyLaunchUses() {
 			return skip(problem("worktree_in_use"))
+		}
+		if c.host.TaskStartOnWay(source.TodoID) {
+			return skipStart()
 		}
 		// Establish that the operation has a physical receipt before fencing
 		// reopening. The actual safety checks happen during the removal RPC.
@@ -309,7 +354,7 @@ func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate
 	var merges []taskworkspace.MergeProof
 	if !abort {
 		if c.host.TaskStartOnWay(source.TodoID) {
-			return skip(problem("worktree_in_use"))
+			return skipStart()
 		}
 		claimed, evidence, err := st.ClaimWorkspaceReclaim(ctx, candidate, window)
 		if err != nil {

@@ -1,4 +1,4 @@
-package supervisequeue
+package supervisequeue_test
 
 // Rapid independent-oracle property tests for the supervisequeue hold,
 // release, gate, timer, queue-order, drain, parked, select, delivery, timeout
@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
@@ -61,15 +62,15 @@ func superviseRapidRequireBranchHits(t *testing.T, witnessHits, genHits map[stri
 // ---------------------------------------------------------------------------
 
 func superviseOracleHoldBackoff(n int) time.Duration {
-	d := HoldMin
+	d := supervisequeue.HoldMin
 	for i := 0; i < n; i++ {
-		if d >= HoldMax/2 {
-			return HoldMax
+		if d >= supervisequeue.HoldMax/2 {
+			return supervisequeue.HoldMax
 		}
 		d *= 2
 	}
-	if d > HoldMax {
-		return HoldMax
+	if d > supervisequeue.HoldMax {
+		return supervisequeue.HoldMax
 	}
 	return d
 }
@@ -79,13 +80,13 @@ func superviseOracleHoldNotable(count int) bool {
 		return true
 	}
 	return count > 1 &&
-		superviseOracleHoldBackoff(count-1) == HoldMax &&
-		superviseOracleHoldBackoff(count-2) < HoldMax
+		superviseOracleHoldBackoff(count-1) == supervisequeue.HoldMax &&
+		superviseOracleHoldBackoff(count-2) < supervisequeue.HoldMax
 }
 
 func superviseHoldBackoffCheck(tb superviseRapidTB, hits map[string]int, steps int, retrySoon bool, busy string) {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
-	h := Hold{}
+	h := supervisequeue.Hold{}
 	for i := 1; i <= steps; i++ {
 		var retry time.Time
 		if retrySoon && i == 1 {
@@ -109,7 +110,7 @@ func superviseHoldBackoffCheck(tb superviseRapidTB, hits map[string]int, steps i
 		if i == 1 {
 			hits["defer_first"]++
 		}
-		if got := h.Due(time.Time{}).Sub(now); got > HoldMin {
+		if got := h.Due(time.Time{}).Sub(now); got > supervisequeue.HoldMin {
 			hits["defer_growth"]++
 		}
 		if retrySoon && i == 1 {
@@ -121,8 +122,8 @@ func superviseHoldBackoffCheck(tb superviseRapidTB, hits map[string]int, steps i
 			hits["defer_notable"]++
 		}
 	}
-	short := Hold{}.Defer(now, now.Add(time.Second), "")
-	long := Hold{}.Defer(now, time.Time{}, "")
+	short := supervisequeue.Hold{}.Defer(now, now.Add(time.Second), "")
+	long := supervisequeue.Hold{}.Defer(now, time.Time{}, "")
 	if got := short.Later(long).Due(time.Time{}); !got.Equal(long.Due(time.Time{})) {
 		tb.Fatalf("short.Later(long) Due = %v, want %v", got, long.Due(time.Time{}))
 	}
@@ -184,7 +185,7 @@ func superviseOracleRelease(status, to string, listed, starting bool) bool {
 func superviseReleaseCheck(tb superviseRapidTB, hits map[string]int, sc superviseReleaseScenario, holdsKind string) {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	session := proto.Session{SessionID: "conv", Status: sc.status, Starting: sc.starting}
-	to := InTurn(session, sc.listed, "conv")
+	to := supervisequeue.InTurn(session, sc.listed, "conv")
 	wantTo := ""
 	if sc.listed && (sc.status == proto.StatusWorking || sc.starting) {
 		wantTo = "conv"
@@ -201,7 +202,7 @@ func superviseReleaseCheck(tb superviseRapidTB, hits map[string]int, sc supervis
 	} else {
 		hits["inturn_not_in_turn"]++
 	}
-	h := Hold{}.Defer(now, time.Time{}, sc.to)
+	h := supervisequeue.Hold{}.Defer(now, time.Time{}, sc.to)
 	var list []proto.Session
 	if sc.listed {
 		list = []proto.Session{session}
@@ -227,8 +228,8 @@ func superviseReleaseCheck(tb superviseRapidTB, hits map[string]int, sc supervis
 		hits["release_keeps_busy"]++
 	}
 	next := released.Defer(now, time.Time{}, "")
-	if got := next.Due(time.Time{}).Sub(now); got != 2*HoldMin {
-		tb.Fatalf("%s next backoff = %v, want %v", sc.name, got, 2*HoldMin)
+	if got := next.Due(time.Time{}).Sub(now); got != 2*supervisequeue.HoldMin {
+		tb.Fatalf("%s next backoff = %v, want %v", sc.name, got, 2*supervisequeue.HoldMin)
 	}
 
 	var notBefore time.Time
@@ -251,7 +252,7 @@ func superviseReleaseCheck(tb superviseRapidTB, hits map[string]int, sc supervis
 	} else {
 		wantHolds = notBefore.After(now.Add(time.Second))
 	}
-	gotHolds := Holds(notBefore, now, exact)
+	gotHolds := supervisequeue.Holds(notBefore, now, exact)
 	if gotHolds != wantHolds {
 		tb.Fatalf("%s Holds(%v, exact=%v) = %v, want %v", sc.name, notBefore, exact, gotHolds, wantHolds)
 	}
@@ -326,7 +327,7 @@ func superviseOracleGate(row *proto.Session, supervision, continuation bool) boo
 func superviseGateCheck(tb superviseRapidTB, hits map[string]int, sc superviseGateScenario, prefill time.Duration) {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	want := superviseOracleGate(sc.row, sc.supervision, sc.continuation)
-	got := HoldForSessionAt(sc.row, sc.supervision, sc.continuation, now)
+	got := supervisequeue.HoldForSessionAt(sc.row, sc.supervision, sc.continuation, now)
 	if got != want {
 		tb.Fatalf("%s HoldForSessionAt = %v, want %v", sc.name, got, want)
 	}
@@ -334,23 +335,23 @@ func superviseGateCheck(tb superviseRapidTB, hits map[string]int, sc superviseGa
 	if prefill > 0 {
 		held["conv"] = prefill
 	}
-	gotInto := HoldForSessionInto(held, "conv", sc.row, sc.supervision, sc.continuation, now)
+	gotInto := supervisequeue.HoldForSessionInto(held, "conv", sc.row, sc.supervision, sc.continuation, now)
 	if gotInto != want {
 		tb.Fatalf("%s HoldForSessionInto = %v, want %v", sc.name, gotInto, want)
 	}
 	recorded := want && sc.row != nil && sc.row.TurnErrorKind == proto.TurnErrorUsageLimit &&
 		sc.row.Status != proto.StatusWorking && sc.row.TurnError != ""
 	if recorded {
-		wantWait := UsageLimitUnknownRecheck
+		wantWait := supervisequeue.UsageLimitUnknownRecheck
 		if prefill > 0 && prefill < wantWait {
 			wantWait = prefill
 		}
 		if held["conv"] != wantWait {
 			tb.Fatalf("%s held wait = %v, want %v", sc.name, held["conv"], wantWait)
 		}
-		if prefill > 0 && prefill < UsageLimitUnknownRecheck {
+		if prefill > 0 && prefill < supervisequeue.UsageLimitUnknownRecheck {
 			hits["into_kept_smaller"]++
-		} else if prefill > UsageLimitUnknownRecheck {
+		} else if prefill > supervisequeue.UsageLimitUnknownRecheck {
 			hits["into_replaced_larger"]++
 		}
 	} else if prefill > 0 {
@@ -564,7 +565,7 @@ func TestRapidQueueOrdering(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// DrainTurns lifecycle
+// relay.Occupancy turn lifecycle
 // ---------------------------------------------------------------------------
 
 type superviseDrainOracle struct {
@@ -631,13 +632,13 @@ func (o *superviseDrainOracle) remaining(now time.Time) time.Duration {
 
 func superviseDrainModeCheck(tb superviseRapidTB, hits map[string]int, mode string, limit time.Duration) {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
-	var d DrainTurns
+	var d relay.Occupancy
 	var o superviseDrainOracle
 	working := []proto.Session{{SessionID: "conv", Status: proto.StatusWorking}}
 	idle := []proto.Session{{SessionID: "conv", Status: proto.StatusIdle}}
 
 	checkEnd := func(waitForStart bool, at time.Time) bool {
-		got := d.End("conv", waitForStart, at, limit)
+		got := d.TurnEnded("conv", waitForStart, at, limit)
 		want := o.end(waitForStart, at, limit)
 		if got != want {
 			tb.Fatalf("%s End = %v, want %v", mode, got, want)
@@ -645,7 +646,7 @@ func superviseDrainModeCheck(tb superviseRapidTB, hits map[string]int, mode stri
 		return got
 	}
 	checkRemaining := func(at time.Time) time.Duration {
-		got := d.Remaining("conv", at)
+		got := d.TurnWait("conv", at)
 		want := o.remaining(at)
 		if got != want {
 			tb.Fatalf("%s Remaining = %v, want %v", mode, got, want)
@@ -661,7 +662,7 @@ func superviseDrainModeCheck(tb superviseRapidTB, hits map[string]int, mode stri
 		o.observe(workingNow, at)
 	}
 	begin := func() {
-		d.Begin("conv")
+		relay.Begin(&d, "conv", []string{"msg"}, 0)
 		o.begin()
 	}
 	settling := func(at time.Time) {
@@ -771,7 +772,7 @@ func TestRapidHeldBackConservation(t *testing.T) {
 	}
 	ids := []string{"a", "b", "c"}
 	check := func(tb superviseRapidTB, hits map[string]int, picks []int) {
-		var h HeldBack
+		var h supervisequeue.HeldBack
 		oracle := map[string]bool{}
 		hadNew, hadDup := false, false
 		for _, p := range picks {
@@ -921,7 +922,7 @@ func TestRapidParkedClassification(t *testing.T) {
 			s.Capabilities = nil
 		}
 		want := superviseOracleIdleParked(s)
-		got := IdleParkedRuntimeQueue(s)
+		got := supervisequeue.IdleParkedRuntimeQueue(s)
 		if got != want {
 			tb.Fatalf("%s IdleParkedRuntimeQueue = %v, want %v", c.name, got, want)
 		}
@@ -997,7 +998,7 @@ func TestRapidParkedSelect(t *testing.T) {
 		get := func(i int) (bool, bool, time.Time) {
 			return sc.withdrawn[i], sc.queued[i], sc.lookAfter[i]
 		}
-		gotIdx, gotWait := SelectForParkedRuntimeQueue(n, sc.picked, now, get)
+		gotIdx, gotWait := supervisequeue.SelectForParkedRuntimeQueue(n, sc.picked, now, get)
 		wantIdx, wantWait := superviseOracleSelectParked(n, sc.picked, now, sc.withdrawn, sc.queued, sc.lookAfter)
 		if gotIdx != wantIdx || gotWait != wantWait {
 			tb.Fatalf("%s SelectForParkedRuntimeQueue = (%d, %v), want (%d, %v)", sc.name, gotIdx, gotWait, wantIdx, wantWait)
@@ -1048,7 +1049,7 @@ func TestRapidParkedRecheckWait(t *testing.T) {
 	gaps := []time.Duration{0, 10 * time.Second, 30 * time.Second, 90 * time.Second}
 	maxWaits := []time.Duration{0, 20 * time.Second, 30 * time.Second, 45 * time.Second, 2 * time.Minute}
 	check := func(tb superviseRapidTB, hits map[string]int, gap, maxWait time.Duration) {
-		got := ParkedDeliveryQueuedRecheckWait(gap, maxWait)
+		got := supervisequeue.ParkedDeliveryQueuedRecheckWait(gap, maxWait)
 		want := superviseOracleRecheckWait(gap, maxWait)
 		if got != want {
 			tb.Fatalf("ParkedDeliveryQueuedRecheckWait(%v, %v) = %v, want %v", gap, maxWait, got, want)
@@ -1098,8 +1099,8 @@ func superviseOraclePickRelay(items []supervisePickCandidate, now time.Time, max
 	normalize := func(m supervisePickCandidate) supervisePickCandidate {
 		if !urgentRelay {
 			m.urgentConv = false
-			if m.rank == RankUrgentP0 || m.rank == RankUrgent {
-				m.rank = RankOther
+			if m.rank == supervisequeue.RankUrgentP0 || m.rank == supervisequeue.RankUrgent {
+				m.rank = supervisequeue.RankOther
 			}
 		}
 		return m
@@ -1130,7 +1131,7 @@ func superviseOraclePickRelay(items []supervisePickCandidate, now time.Time, max
 			}
 			continue
 		}
-		if min(m.rank, picked.rank) <= RankDecision && m.rank != picked.rank {
+		if min(m.rank, picked.rank) <= supervisequeue.RankDecision && m.rank != picked.rank {
 			if m.rank < picked.rank {
 				idx = j
 			}
@@ -1169,7 +1170,7 @@ func superviseOraclePickRelay(items []supervisePickCandidate, now time.Time, max
 	return idx, wait
 }
 
-func TestRapidPickRelayIndex(t *testing.T) {
+func TestRapidpickRelay(t *testing.T) {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	type mode struct {
 		name        string
@@ -1181,57 +1182,57 @@ func TestRapidPickRelayIndex(t *testing.T) {
 		{
 			name: "answer_over_report", urgentRelay: true, branch: "pick_decision_rank",
 			candidates: []supervisePickCandidate{
-				{rank: RankReport},
-				{rank: RankAnswer},
+				{rank: supervisequeue.RankReport},
+				{rank: supervisequeue.RankAnswer},
 			},
 		},
 		{
 			name: "owner_over_answer", urgentRelay: true, branch: "pick_owner",
 			candidates: []supervisePickCandidate{
-				{rank: RankReport, owner: true},
-				{rank: RankAnswer},
+				{rank: supervisequeue.RankReport, owner: true},
+				{rank: supervisequeue.RankAnswer},
 			},
 		},
 		{
 			name: "aged_oldest", urgentRelay: true, branch: "pick_aged",
 			candidates: []supervisePickCandidate{
-				{rank: RankReport, queuedSince: now},
-				{rank: RankOther, queuedSince: now.Add(-10 * time.Minute)},
+				{rank: supervisequeue.RankReport, queuedSince: now},
+				{rank: supervisequeue.RankOther, queuedSince: now.Add(-10 * time.Minute)},
 			},
 		},
 		{
 			name: "urgent_conv_first", urgentRelay: true, branch: "pick_urgent_conv",
 			candidates: []supervisePickCandidate{
-				{rank: RankReport},
-				{rank: RankOther, urgentConv: true},
+				{rank: supervisequeue.RankReport},
+				{rank: supervisequeue.RankOther, urgentConv: true},
 			},
 		},
 		{
 			name: "report_before_other", urgentRelay: true, branch: "pick_rank",
 			candidates: []supervisePickCandidate{
-				{rank: RankReport},
-				{rank: RankOther},
+				{rank: supervisequeue.RankReport},
+				{rank: supervisequeue.RankOther},
 			},
 		},
 		{
 			name: "held_wait", urgentRelay: true, branch: "pick_all_held",
 			candidates: []supervisePickCandidate{
-				{hold: 30 * time.Second, rank: RankOther},
-				{hold: 60 * time.Second, rank: RankOther},
+				{hold: 30 * time.Second, rank: supervisequeue.RankOther},
+				{hold: 60 * time.Second, rank: supervisequeue.RankOther},
 			},
 		},
 		{
 			name: "stuck_after_held", urgentRelay: true, branch: "pick_stuck_fallback",
 			candidates: []supervisePickCandidate{
-				{stuck: true, rank: RankOther},
-				{hold: 30 * time.Second, rank: RankOther},
+				{stuck: true, rank: supervisequeue.RankOther},
+				{hold: 30 * time.Second, rank: supervisequeue.RankOther},
 			},
 		},
 		{
 			name: "urgent_disabled_report_first", urgentRelay: false, branch: "pick_urgent_disabled",
 			candidates: []supervisePickCandidate{
-				{rank: RankReport},
-				{rank: RankUrgent},
+				{rank: supervisequeue.RankReport},
+				{rank: supervisequeue.RankUrgent},
 			},
 		},
 		{
@@ -1244,11 +1245,11 @@ func TestRapidPickRelayIndex(t *testing.T) {
 		"pick_rank", "pick_all_held", "pick_stuck_fallback", "pick_urgent_disabled", "pick_empty",
 	}
 	check := func(tb superviseRapidTB, hits map[string]int, m mode) {
-		candidates := make([]RelayCandidate, len(m.candidates))
+		candidates := make([]relayCandidate, len(m.candidates))
 		for i, c := range m.candidates {
-			candidates[i] = NewRelayCandidate(c.hold, c.stuck, c.owner, c.urgentConv, c.rank, c.queuedSince)
+			candidates[i] = relayCandidate{c.hold, c.stuck, c.owner, c.urgentConv, c.rank, c.queuedSince}
 		}
-		gotIdx, gotWait := PickRelayIndex(candidates, now, 5*time.Minute, m.urgentRelay)
+		gotIdx, gotWait := pickRelay(candidates, now, 5*time.Minute, m.urgentRelay)
 		wantIdx, wantWait := superviseOraclePickRelay(m.candidates, now, 5*time.Minute, m.urgentRelay)
 		if gotIdx != wantIdx || gotWait != wantWait {
 			tb.Fatalf("%s PickRelayIndex = (%d, %v), want (%d, %v)", m.name, gotIdx, gotWait, wantIdx, wantWait)
@@ -1314,13 +1315,13 @@ func (o *superviseOracleDelivered) snapshot(target string) map[string]time.Time 
 	return out
 }
 
-func superviseDeliveredCompare(tb superviseRapidTB, tracker *DeliveredTracker, oracle *superviseOracleDelivered, target string, keys []string) {
+func superviseDeliveredCompare(tb superviseRapidTB, tracker *supervisequeue.DeliveredTracker, oracle *superviseOracleDelivered, target string, keys []string) {
 	for _, key := range keys {
 		if got, want := tracker.Has(target, key), oracle.has(target, key); got != want {
 			tb.Fatalf("Has(%q, %q) = %v, want %v", target, key, got, want)
 		}
 	}
-	got := tracker.Snapshot(target)
+	got := tracker.Snapshot()[target]
 	want := oracle.snapshot(target)
 	if len(got) != len(want) {
 		tb.Fatalf("Snapshot(%q) len = %d, want %d", target, len(got), len(want))
@@ -1334,7 +1335,7 @@ func superviseDeliveredCompare(tb superviseRapidTB, tracker *DeliveredTracker, o
 
 func TestRapidDeliveredTracker(t *testing.T) {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
-	keys := []string{SignalKey("sig", "k1"), SignalKey("sig", "k2")}
+	keys := []string{supervisequeue.SignalKey("sig", "k1"), supervisequeue.SignalKey("sig", "k2")}
 	required := []string{
 		"record_new", "record_duplicate", "record_second_key", "record_pruned_old",
 		"record_ignored_empty", "query_hit", "query_miss", "snapshot_isolated",
@@ -1344,7 +1345,7 @@ func TestRapidDeliveredTracker(t *testing.T) {
 		"ignore_empty_keys", "ignore_empty_target", "query_miss_and_hit",
 	}
 	check := func(tb superviseRapidTB, hits map[string]int, mode string) {
-		var tracker DeliveredTracker
+		var tracker supervisequeue.DeliveredTracker
 		oracle := &superviseOracleDelivered{}
 		record := func(target string, batch []string, at time.Time) {
 			before := map[string]bool{}
@@ -1379,7 +1380,7 @@ func TestRapidDeliveredTracker(t *testing.T) {
 		case "two_keys_then_snapshot":
 			record("target", []string{keys[0]}, now)
 			record("target", []string{keys[1]}, now)
-			snap := tracker.Snapshot("target")
+			snap := tracker.Snapshot()["target"]
 			delete(snap, keys[0])
 			snap["injected"] = now
 			superviseDeliveredCompare(tb, &tracker, oracle, "target", keys)
@@ -1470,7 +1471,7 @@ func (o *superviseOracleUnconfirmed) due(s proto.Session, now time.Time, after t
 	return false
 }
 
-func superviseUnconfirmedStep(tb superviseRapidTB, tracker *SetupTracker, oracle *superviseOracleUnconfirmed, s proto.Session, now time.Time, after time.Duration) bool {
+func superviseUnconfirmedStep(tb superviseRapidTB, tracker *supervisequeue.SetupTracker, oracle *superviseOracleUnconfirmed, s proto.Session, now time.Time, after time.Duration) bool {
 	due := tracker.UnconfirmedRestDue([]proto.Session{s}, now, after)
 	want := oracle.due(s, now, after)
 	if len(due) != 0 && len(due) != 1 {
@@ -1496,7 +1497,7 @@ func superviseRestSession(status string, starting bool, texts []string, unconfir
 
 func superviseUnconfirmedModeCheck(tb superviseRapidTB, hits map[string]int, mode string, after time.Duration) {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
-	var tracker SetupTracker
+	var tracker supervisequeue.SetupTracker
 	oracle := &superviseOracleUnconfirmed{}
 	step := func(s proto.Session, at time.Time) bool {
 		return superviseUnconfirmedStep(tb, &tracker, oracle, s, at, after)
@@ -1732,7 +1733,7 @@ func TestRapidAdvanceRelayLook(t *testing.T) {
 		case "at":
 			at = since
 		}
-		if got := DeliveryQueuedSince(triedAt, doubtedAt, queuedAt, at); !got.Equal(since) {
+		if got := supervisequeue.DeliveryQueuedSince(triedAt, doubtedAt, queuedAt, at); !got.Equal(since) {
 			tb.Fatalf("%s DeliveryQueuedSince = %v, want %v", sinceMode, got, since)
 		}
 		switch sinceMode {
@@ -1748,7 +1749,7 @@ func TestRapidAdvanceRelayLook(t *testing.T) {
 		deliveryQueued := true
 		lookAfter := now.Add(-time.Hour)
 		gotLooks := looks
-		gotWait, gotElapsed, gotReleased := AdvanceRelayLook(
+		gotWait, gotElapsed, gotReleased := supervisequeue.AdvanceRelayLook(
 			&deliveryQueued, &gotLooks, &lookAfter, triedAt, doubtedAt, queuedAt, at, now,
 			lookGap, m.maxWait, lookLimit,
 		)
@@ -1813,7 +1814,7 @@ func TestRapidWakePhase(t *testing.T) {
 		"wake_decode_delivered", "wake_decode_unknown_default",
 	}
 	check := func(tb superviseRapidTB, hits map[string]int, token string) {
-		var phase WakePhase
+		var phase supervisequeue.WakePhase
 		if err := phase.UnmarshalText([]byte(token)); err != nil {
 			tb.Fatalf("UnmarshalText(%q) error: %v", token, err)
 		}
@@ -1830,7 +1831,7 @@ func TestRapidWakePhase(t *testing.T) {
 		if string(text) != wantCode {
 			tb.Fatalf("UnmarshalText(%q) marshaled to %q, want %q", token, text, wantCode)
 		}
-		var roundtrip WakePhase
+		var roundtrip supervisequeue.WakePhase
 		if err := roundtrip.UnmarshalText(text); err != nil {
 			tb.Fatalf("roundtrip UnmarshalText error: %v", err)
 		}
@@ -1839,12 +1840,12 @@ func TestRapidWakePhase(t *testing.T) {
 			tb.Fatalf("roundtrip MarshalText = %q, %v, want %q", roundtripText, err, wantCode)
 		}
 		constructors := []struct {
-			phase WakePhase
+			phase supervisequeue.WakePhase
 			code  string
 		}{
-			{WakeQueued(), "queued"},
-			{WakeConfirming(), "pending_confirmation"},
-			{WakeDelivered(), "delivered"},
+			{supervisequeue.WakeQueued(), "queued"},
+			{supervisequeue.WakeConfirming(), "pending_confirmation"},
+			{supervisequeue.WakeDelivered(), "delivered"},
 		}
 		for _, c := range constructors {
 			got, err := c.phase.MarshalText()
@@ -1974,7 +1975,7 @@ func TestRapidOfflineTracker(t *testing.T) {
 	advancesPool := []time.Duration{0, 5 * time.Minute, 10 * time.Minute}
 	check := func(tb superviseRapidTB, hits map[string]int, steps int, base, maxCap, logInterval time.Duration, advances []time.Duration) {
 		now := now0
-		var tracker OfflineTracker
+		var tracker supervisequeue.OfflineTracker
 		oracle := &superviseOracleOfflineTracker{}
 		for i := 0; i < steps; i++ {
 			now = now.Add(advances[i])
@@ -2088,10 +2089,10 @@ func TestRapidOfflineErrorClassification(t *testing.T) {
 	check := func(tb superviseRapidTB, hits map[string]int, m mode) {
 		want := m.err != nil && (errors.Is(m.err, apierr.ErrOffline) ||
 			(m.machineOfflineCode != "" && m.code == m.machineOfflineCode))
-		if got := IsOfflineRelayError(m.err, m.code, m.machineOfflineCode); got != want {
+		if got := supervisequeue.IsOfflineRelayError(m.err, m.code, m.machineOfflineCode); got != want {
 			tb.Fatalf("%s IsOfflineRelayError = %v, want %v", m.name, got, want)
 		}
-		var tracker OfflineTracker
+		var tracker supervisequeue.OfflineTracker
 		delay, line, handled := tracker.RecordIfOffline("conv", "conv", m.err, m.code, m.machineOfflineCode, 30*time.Second, now)
 		if handled != want {
 			tb.Fatalf("%s RecordIfOffline handled = %v, want %v", m.name, handled, want)

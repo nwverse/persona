@@ -1,30 +1,30 @@
 package extmgr
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
-	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 type storageRouteFixture struct {
 	Store
-	called  int
-	failure error
+	called             int
+	mailReads          int
+	mailRestores       int
+	restoredAccount    string
+	restoredGeneration time.Time
+	failure            error
+	view               db.MailNameRecoveryView
 }
 
 func (s *storageRouteFixture) ExtensionStorage(context.Context, extension.StorageScope, json.RawMessage, db.StorageUpdate) (any, error) {
@@ -42,10 +42,22 @@ func (s *storageRouteFixture) RestoreExtensionStorage(context.Context, extension
 	return storage.ErrConflict
 }
 
+func (s *storageRouteFixture) DisplayNameRecoveryAccounts(context.Context, extension.Record) (db.MailNameRecoveryView, error) {
+	s.mailReads++
+	return s.view, nil
+}
+
+func (s *storageRouteFixture) RestoreDisplayNameRecovery(_ context.Context, _ extension.Record, account string, generation time.Time) error {
+	s.mailRestores++
+	s.restoredAccount, s.restoredGeneration = account, generation
+	return nil
+}
+
 func storageRouteManager(t *testing.T) (*Manager, *storageRouteFixture, *http.ServeMux) {
 	h, base := extensionTestHub(t)
 	backend := &storageRouteFixture{Store: base}
 	h.opts.Store = backend
+	h.store = backend
 	manifest := `{"manifest_version":1,"id":"fixture-storage-ui","name":"Storage fixture","version":"1.0.0","permissions":{"storage":{"keys":["state"]}},"contributes":{"ui":[{"id":"status","title":"Status","placement":"nav_page"}]}}`
 	at := time.Now().UTC().Truncate(time.Microsecond)
 	row := extension.Record{ID: "fixture-storage-ui", Source: extension.SourceInstalled, Version: "1.0.0", Manifest: json.RawMessage(manifest), Enabled: true, InstalledAt: at, UpdatedAt: at, Granted: extension.Permissions{Storage: &extension.StoragePermission{Keys: []string{"state"}}}}
@@ -62,7 +74,7 @@ func storageRouteManager(t *testing.T) (*Manager, *storageRouteFixture, *http.Se
 
 func TestStorageOwnerRoutesRejectForgedOwnersAndNeverExposeRetainedMetadata(t *testing.T) {
 	_, backend, mux := storageRouteManager(t)
-	for _, p := range []principal{{}, {ID: "fixture-phone", Role: roleFull}, {Owner: true, Extension: "malicious-extension"}, {ID: "fixture-paired", Role: roleFull, Paired: true}, {Role: roleAnswer}} {
+	for _, p := range []principal{{}, {Admin: true, Role: roleFull}, {ID: "fixture-phone", Role: roleFull}, {Owner: true, Extension: "malicious-extension"}, {ID: "fixture-paired", Role: roleFull, Paired: true}, {Role: roleAnswer}} {
 		for _, action := range []string{"retained", "restore", "purge"} {
 			path := "/api/v1/extensions/fixture-storage-ui/-/storage/" + action
 			method, body := "GET", ""
@@ -82,8 +94,62 @@ func TestStorageOwnerRoutesRejectForgedOwnersAndNeverExposeRetainedMetadata(t *t
 			}
 		}
 	}
-	if backend.called != 0 {
-		t.Fatal("denied principal reached persistence", backend.called)
+	if backend.called != 0 || backend.mailReads != 0 || backend.mailRestores != 0 {
+		t.Fatal("denied principal reached persistence", backend.called, backend.mailReads, backend.mailRestores)
+	}
+}
+
+func TestMailNameRecoveryAdminOnlyAndDeviceIsolation(t *testing.T) {
+	h, backend, mux := storageRouteManager(t)
+	base := backend.Store.(*extensionStore)
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	row := extension.Record{ID: mailID, Source: extension.SourceInstalled, Version: "1.0.0", Manifest: json.RawMessage(`{"id":"mail"}`), Enabled: true, InstalledAt: at, UpdatedAt: at}
+	if err := base.PutExtension(t.Context(), row); err != nil {
+		t.Fatal(err)
+	}
+	h.extensions.reg.HoldModule(mailID, false)
+	if err := h.extensions.reg.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	generation := at.Add(-time.Hour)
+	backend.view = db.MailNameRecoveryView{Pending: true}
+	body := `{"account_id":"current","generation":"` + generation.Format(time.RFC3339Nano) + `","confirm_same_account":true}`
+
+	for _, principal := range []principal{{Owner: true, Role: roleFull}, {ID: "paired", Role: roleFull, Paired: true}, {Role: roleAnswer}, {Role: roleExtension, Extension: "mail"}} {
+		for _, request := range []struct{ method, path, body string }{
+			{"GET", "/api/v1/extensions/mail/-/storage/mail-names", ""},
+			{"POST", "/api/v1/extensions/mail/-/storage/mail-names/restore", body},
+		} {
+			r := httptest.NewRequest(request.method, request.path, strings.NewReader(request.body))
+			r = r.WithContext(withPrincipal(r.Context(), principal))
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			if w.Code != http.StatusNotFound {
+				t.Fatalf("principal %+v %s %s: status=%d body=%s", principal, request.method, request.path, w.Code, w.Body.String())
+			}
+			for _, secret := range []string{"old-private@example.com", "Old Private Name", generation.Format(time.RFC3339Nano)} {
+				if strings.Contains(w.Body.String(), secret) {
+					t.Fatalf("denied response leaked %q: %s", secret, w.Body.String())
+				}
+			}
+		}
+	}
+	if backend.mailReads != 0 || backend.mailRestores != 0 {
+		t.Fatalf("denied devices reached recovery: reads=%d restores=%d", backend.mailReads, backend.mailRestores)
+	}
+	admin := b1SignedIn(t, h)
+	anon := &b1Admin{t: t, h: h.routes(), remote: b1AdminLAN}
+	if code, _, response := anon.do("GET", "/api/v1/admin/extensions/mail/storage/mail-names", ""); code != http.StatusUnauthorized {
+		t.Fatalf("anonymous admin view: code=%d body=%s", code, response.Body.String())
+	}
+	if code, out, response := admin.do("GET", "/api/v1/admin/extensions/mail/storage/mail-names", ""); code != http.StatusOK || out["pending"] != true {
+		t.Fatalf("admin view: code=%d body=%s", code, response.Body.String())
+	}
+	if code, _, response := admin.do("POST", "/api/v1/admin/extensions/mail/storage/mail-names/restore", body); code != http.StatusOK {
+		t.Fatalf("admin restore: code=%d body=%s", code, response.Body.String())
+	}
+	if backend.mailReads != 1 || backend.mailRestores != 1 || backend.restoredAccount != "current" || !backend.restoredGeneration.Equal(generation) {
+		t.Fatalf("admin routes did not reach store once: reads=%d restores=%d backend=%+v", backend.mailReads, backend.mailRestores, backend)
 	}
 }
 
@@ -142,28 +208,12 @@ func TestStorageRuntimeContextOutlivesRestoreRequestAndEndsWithManager(t *testin
 	}
 }
 
-func TestStoragePublicErrorCategoriesHaveAllThreeLocales(t *testing.T) {
-	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		if message := i18n.T(lang, "extension-storage.cleanup_failed", i18n.Args{"path": "fixture-path"}); !strings.Contains(message, "fixture-path") {
-			t.Fatal("missing cleanup path", lang, message)
-		}
-		for _, err := range []error{storage.ErrDenied, storage.ErrInvalid, storage.ErrQuota, storage.ErrConflict, storage.ErrNotFound, storage.ErrStale, storage.ErrExpired, storage.ErrCorrupt, storage.ErrUnavailable, context.Canceled, context.DeadlineExceeded, &extension.CommitUnknownError{Err: errors.New("secret SQL")}} {
-			value := storeError(i18n.With(t.Context(), lang), err)
-			if strings.Contains(value.Error(), "extension-storage.") || strings.Contains(value.Error(), "secret SQL") {
-				t.Fatal("untranslated or private storage error", lang, value)
-			}
-		}
-	}
-}
-
 // storageMemory is an in-memory backend with DB.ExtensionStorage's write rule:
-// it keeps next and bumps the revision only for a change or a new run. It also
-// keeps what the last update handed back, whether it was written or not.
+// it keeps next and bumps the revision only for a change or a new run.
 type storageMemory struct {
 	data     json.RawMessage
 	run      string
 	revision int
-	next     json.RawMessage
 }
 
 func (s *storageMemory) ExtensionStorage(_ context.Context, scope extension.StorageScope, _ json.RawMessage, update db.StorageUpdate) (any, error) {
@@ -171,7 +221,6 @@ func (s *storageMemory) ExtensionStorage(_ context.Context, scope extension.Stor
 	if err != nil {
 		return nil, err
 	}
-	s.next = next
 	if changed || s.run != scope.Run {
 		s.data, s.run = next, scope.Run
 		s.revision++
@@ -185,106 +234,79 @@ func (s *storageMemory) RestoreExtensionStorage(context.Context, extension.Stora
 	return storage.ErrUnavailable
 }
 
-func storageMemoryScope() storage.Scope {
-	at := time.Now().UTC()
-	return storage.Scope{Plugin: "fixture-storage", PublicID: "fixture-storage", InstalledAt: at, UpdatedAt: at, Run: "fixture-run", Granted: &extension.StoragePermission{Patterns: []string{"state/*"}}}
-}
-
-// storageMemoryCall runs a guest call the way storageCall does, minus the
-// process run identity, which only the trusted transport can set.
-func storageMemoryCall(t testing.TB, backend businessStorage, scope storage.Scope, method string, params any) any {
-	t.Helper()
-	raw, err := json.Marshal(params)
-	if err != nil || wire.ValidateParams(method, raw) != nil {
-		t.Fatal("invalid fixture params", method, err)
-	}
-	value, err := backend.ExtensionStorage(t.Context(), scope, nil, storage.CallUpdate(scope, method, raw))
-	if err != nil {
-		t.Fatal(method, err)
-	}
-	return value
-}
-
-func TestStorageCallReadsHandTheStoredDocumentBackAndWritesPersist(t *testing.T) {
-	scope := storageMemoryScope()
-	state := storage.NewState()
-	state.Entries["state/progress"] = storage.Entry{Revision: "fixture-revision", Data: base64.StdEncoding.EncodeToString([]byte("stored progress"))}
-	// Indented, so an encoded copy of the state cannot pass for these bytes.
-	document, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	backend := &storageMemory{data: document, run: scope.Run}
-	unchanged := func(method string, revision int, data json.RawMessage) {
-		t.Helper()
-		if backend.revision != revision || !bytes.Equal(backend.data, data) {
-			t.Fatal(method, "wrote the document", backend.revision, revision)
-		}
-		if !bytes.Equal(backend.next, data) {
-			t.Fatal(method, "handed back a re-encoded document instead of the stored one")
-		}
-	}
-	reads := func(want storage.Entry) {
-		t.Helper()
-		revision, data := backend.revision, backend.data
-		if value, ok := storageMemoryCall(t, backend, scope, "storage.get", wire.StorageKeyParams{Key: "state/progress"}).(storage.Entry); !ok || value != want {
-			t.Fatal("get returned", value, "want", want)
-		}
-		unchanged("storage.get", revision, data)
-		list, _ := storageMemoryCall(t, backend, scope, "storage.list", wire.StorageListParams{Prefix: "state/"}).(map[string]any)
-		if items, _ := list["items"].([]storage.Item); !slices.Equal(items, []storage.Item{{Key: "state/progress", Revision: want.Revision}}) || list["more"] != false {
-			t.Fatal("list returned", list)
-		}
-		unchanged("storage.list", revision, data)
-	}
-	reads(state.Entries["state/progress"])
-
-	id, _ := storageMemoryCall(t, backend, scope, "storage.request", wire.StorageEmptyParams{}).(map[string]string)
-	if id["request_id"] == "" {
-		t.Fatal("request returned no request ID", id)
-	}
-	unchanged("storage.request", 0, document)
-	put := wire.StorageTransactionParams{RequestID: id["request_id"], Operations: []wire.StorageOperation{{Kind: "put", Key: "state/progress", Data: base64.StdEncoding.EncodeToString([]byte("new progress"))}}}
-	storageMemoryCall(t, backend, scope, "storage.transaction", put)
-	saved, err := storage.Load(backend.data)
-	if err != nil || backend.revision != 1 || saved.Entries["state/progress"].Data != put.Operations[0].Data || len(saved.Receipts) != 1 {
-		t.Fatal("put did not persist", backend.revision, saved, err)
-	}
-	reads(saved.Entries["state/progress"])
-	// The replayed put answers from its receipt and writes nothing.
-	storageMemoryCall(t, backend, scope, "storage.transaction", put)
-	unchanged("replayed storage.transaction", 1, backend.data)
-}
-
-// BenchmarkStorageCallRead reads from a ~4.3 MB document, a third of what one
-// space may hold, the way storageCall runs inside its Postgres transaction.
-func BenchmarkStorageCallRead(b *testing.B) {
-	scope := storageMemoryScope()
-	state := storage.NewState()
-	for i := range 50 {
-		data := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{byte(i)}, storage.ValueMost))
-		state.Entries[fmt.Sprintf("state/%02d", i)] = storage.Entry{Revision: fmt.Sprintf("revision-%02d", i), Data: data}
-	}
-	if err := state.Validate(); err != nil {
-		b.Fatal(err)
-	}
-	document, err := json.Marshal(state)
-	if err != nil {
-		b.Fatal(err)
-	}
-	backend := &storageMemory{data: document, run: scope.Run}
-	for _, read := range []struct {
-		method string
-		params any
-	}{{"storage.get", wire.StorageKeyParams{Key: "state/07"}}, {"storage.list", wire.StorageListParams{Prefix: "state/"}}} {
-		b.Run(read.method, func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				storageMemoryCall(b, backend, scope, read.method, read.params)
+func TestWithMailNameRuntimeHoldsWriteLockAndReleasesIt(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		hadProc    bool
+		restoreErr error
+	}{
+		{name: "running", hadProc: true},
+		{name: "restore-failed", hadProc: true, restoreErr: errors.New("restore failed")},
+		{name: "not-running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, backend, _ := storageRouteManager(t)
+			base := backend.Store.(*extensionStore)
+			at := time.Now().UTC().Truncate(time.Microsecond)
+			row := extension.Record{ID: mailID, Source: extension.SourceInstalled, Version: "1.0.0", Manifest: json.RawMessage(`{"id":"mail"}`), Enabled: true, InstalledAt: at, UpdatedAt: at}
+			if err := base.PutExtension(t.Context(), row); err != nil {
+				t.Fatal(err)
 			}
-			b.ReportMetric(float64(len(document)), "doc-bytes")
-			if backend.revision != 0 {
-				b.Fatal("a read wrote the document")
+			h.extensions.reg.HoldModule(mailID, false)
+			if err := h.extensions.reg.Load(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			proc := host.Start(t.Context(), host.Spec{ID: mailID})
+			old := &hubExtension{id: mailID, proc: proc}
+			if tc.hadProc {
+				h.extensions.mu.Lock()
+				h.extensions.byID[mailID] = old
+				h.extensions.mu.Unlock()
+			}
+			ch := h.connectorChange(mailID)
+			restore := func() error {
+				if ch.mu.TryLock() {
+					ch.mu.Unlock()
+					t.Error("restore ran without the connector write lock")
+				}
+				if h.extensions.packageMu.TryLock() {
+					h.extensions.packageMu.Unlock()
+					t.Error("restore ran without the package lock")
+				}
+				if tc.hadProc {
+					if state, _ := proc.Status(); state != host.StateStopped {
+						t.Errorf("old process state during restore = %q", state)
+					}
+				}
+				return tc.restoreErr
+			}
+			err := h.withMailNameRuntime(t.Context(), restore)
+			if !errors.Is(err, tc.restoreErr) {
+				t.Fatalf("restore error = %v, want %v", err, tc.restoreErr)
+			}
+			if ch.mu.TryLock() {
+				ch.mu.Unlock()
+			} else {
+				t.Fatal("connector write lock remained held")
+			}
+			if h.extensions.packageMu.TryLock() {
+				h.extensions.packageMu.Unlock()
+			} else {
+				t.Fatal("package lock remained held")
+			}
+			h.extensions.mu.Lock()
+			runtimeLocks := len(h.extensions.runtimeLocks)
+			h.extensions.mu.Unlock()
+			if runtimeLocks != 0 {
+				t.Fatalf("runtime locks remained referenced: %d", runtimeLocks)
+			}
+			current := h.extensions.runtimeAt(mailID)
+			if tc.hadProc {
+				if current == old || current == nil || current.proc != nil {
+					t.Fatalf("stopped runtime was not rebuilt without a program: %+v", current)
+				}
+			} else if current != nil {
+				t.Fatalf("inactive runtime was created: %+v", current)
 			}
 		})
 	}

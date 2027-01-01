@@ -6,11 +6,17 @@ import { lineItemIds } from "./chat-search";
 import { parseCommentBlock, rangeLabel } from "./comments";
 import { splitQuotes, type DraftQuote } from "./drafts";
 import { splitInlineTrailer } from "./inline-mentions";
-import { isInternalCardReviewLine } from "./internal-card-review";
-import type { MessagePin } from "./message-pins";
+import { parseInternalCardReview } from "./internal-card-review";
+import { matchesPin, type MessagePin } from "./message-pin-store";
 import { isLoopTick, isOwnMessage, parseUserText, type ChatLine, type Segment, type UserMessage } from "./turns";
 import type { Item } from "./types";
 import { hasInputExcerpt, inputEntry, type UserInputIndex, type UserInputPosition } from "./user-input-index";
+
+/** Any segment whose prompt is a routed internal card review, regardless of its turn state. Used by the nav rail so an
+ *  internal automated turn never becomes a dead target once its row is folded into a group. */
+export function isInternalCardReviewLine(line: ChatLine): boolean {
+  return line.kind === "segment" && parseInternalCardReview(line.seg.user) !== null;
+}
 
 export interface NavRailPin {
   /** Pinned message/item identifier to jump directly to on click. */
@@ -433,7 +439,11 @@ export function overlayPinnedTicks(
   if (ticks.length === 0 || pins.length === 0) return ticks as NavRailTick[];
 
   const itemToLine = new Map<string, string>();
+  const inputs = new Map<string, Item>();
   for (const line of lines) {
+    if (line.kind === "segment") {
+      for (const input of line.seg.user?.rawInput ?? []) inputs.set(input.id, input);
+    }
     for (const id of lineItemIds(line)) {
       itemToLine.set(id, line.id);
       itemToLine.set(inputEntry(id), line.id);
@@ -454,6 +464,8 @@ export function overlayPinnedTicks(
 
   const byTick = new Map<number, { latest: MessagePin; count: number }>();
   for (const pin of pins) {
+    const input = inputs.get(pin.id);
+    if (!matchesPin(pin, input?.input_generation, input?.ts)) continue;
     const resolvedLine = itemToLine.get(pin.id) ?? itemToLine.get(inputEntry(pin.id)) ?? pin.lineId;
     const tickIndex =
       (resolvedLine !== undefined ? lineToTick.get(resolvedLine) : undefined) ??

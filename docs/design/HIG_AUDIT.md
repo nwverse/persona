@@ -457,7 +457,7 @@ Each block lists: Severity, Platform, Location, Violates, Problem, Evidence, Fix
 
 #### HIG-046 BeautifulUI loops run without a Reduce Motion check
 - **Severity**: P2. **Platform**: iOS.
-- **Location**: `apple/Packages/BeautifulUI/Sources/BeautifulUI/Components/AgentScreen.swift:192`, `apple/Packages/BeautifulUI/Sources/BeautifulUI/Components/AgentScreen.swift:262`, `apple/Packages/BeautifulUI/Sources/BeautifulUI/Components/RecordsTable.swift:540`, `apple/Packages/BeautifulUI/Sources/BeautifulUI/Components/PromptBar.swift:811`, `apple/Packages/BeautifulUI/Sources/BeautifulUI/Support/SpinningArc.swift:244`.
+- **Location**: `apple/Packages/BeautifulUI/Sources/BeautifulUI/Components/PromptBar.swift:811`, `apple/Packages/BeautifulUI/Sources/BeautifulUI/Support/SpinningArc.swift:244`.
 - **Violates**: [Accessibility][a11y]: reduce automatic and repetitive animation.
 - **Problem**: recording pulse, connecting spinner and a "calculating" dot repeat forever. AgentScreen and RecordsTable have no app caller, so they are latent. The live one is the dictation level meter, a 30 fps timeline (small, only while dictating, carries level information). Spinner, shimmer and others in the package are correctly guarded.
 - **Evidence**: `.onAppear { withAnimation(.easeInOut(duration: 0.55).repeatForever()) { pulse = true } }`.
@@ -545,7 +545,7 @@ Each block lists: Severity, Platform, Location, Violates, Problem, Evidence, Fix
 
 #### HIG-057 Number-pad fields cannot be dismissed
 - **Severity**: P2. **Platform**: iOS.
-- **Location**: `apple/Persona/Views/Mail/MailViews.swift:635`, `apple/Persona/Views/Settings/ProviderWizardView.swift:782`, `apple/Persona/Views/Settings/SSHTunnelView.swift:317`, `apple/Persona/Views/Settings/LocalProxyView.swift:203`, `apple/Persona/Views/Settings/ExtensionsViews.swift:609`, `apple/Persona/Views/Settings/ExtensionComponents.swift:538`, `apple/Persona/Views/Settings/ConnectorSignInViews.swift:575`, `apple/Packages/BeautifulUI/Sources/BeautifulUI/Components/FineTuneCard.swift:266`.
+- **Location**: `apple/Persona/Views/Mail/MailViews.swift:635`, `apple/Persona/Views/Settings/ProviderWizardView.swift:782`, `apple/Persona/Views/Settings/SSHTunnelView.swift:317`, `apple/Persona/Views/Settings/LocalProxyView.swift:203`, `apple/Persona/Views/Settings/ExtensionsViews.swift:609`, `apple/Persona/Views/Settings/ExtensionComponents.swift:538`, `apple/Persona/Views/Settings/ConnectorSignInViews.swift:575`.
 - **Violates**: [Entering data][enter]: general guidance on making entry easy; the page does not mention number-pad Done keys, so this is polish.
 - **Problem**: number and decimal pads have no Return key and no keyboard toolbar with Done exists anywhere. The mail form's Connect button is in the nav bar, so the keyboard does not hide it, and Form scrolling dismisses by default.
 - **Evidence**: `TextField(String(localized: "IMAP port"), text: $form.imapPort).keyboardType(.numberPad)`.
@@ -666,12 +666,12 @@ Each block lists: Severity, Platform, Location, Violates, Problem, Evidence, Fix
 
 #### HIG-072 Time Sensitive is set on every interaction push
 - **Severity**: P2. **Platform**: iOS, watchOS.
-- **Location**: `server/internal/hub/push_payload.go:85`, `server/internal/hub/push_payload.go:250`, `apple/Persona/Resources/Persona.entitlements:11`, `apple/Persona/App/PushRegistrar.swift:26`, `server/internal/hub/quiethours.go:151`, `apple/Persona/Views/Settings/NotificationSettingsView.swift:174`.
+- **Location**: `server/internal/hub/push/push_payload.go:85`, `server/internal/hub/push/push_payload.go:250`, `apple/Persona/Resources/Persona.entitlements:11`, `apple/Persona/App/PushRegistrar.swift:26`, `server/internal/hub/push/quiethours.go:151`, `apple/Persona/Views/Settings/NotificationSettingsView.swift:174`.
 - **Violates**: [Managing notifications][notif]: represent urgency honestly.
 - **Problem**: approvals, questions, plans, screens, elicitations and the to-do decision push all break through Focus. Defensible when an agent is blocked on a person, and quiet hours downgrade to passive, but form-fill and recommendation cards are lower urgency. The per-kind selection code was not reviewed. No in-app per-kind setting exists; the view points to system Settings.
 - **Evidence**: `"interruption-level": "time-sensitive"`.
 - **Fix**: keep time-sensitive for permission and plan approvals; use active for the rest; optionally add a per-kind break-through preference.
-- **Resolved** (#18008): `time-sensitive` only for P0 permissions and screen dialogs; questions, plans, forms and decisions are `active`, P2 cards and summaries `passive` (`server/internal/hub/push_interruption.go`). Plans stay `active`: a plan waits for the user without holding a tool call. In the foreground, another chat's non-urgent notification is an in-app banner (`apple/Persona/App/ForegroundNotice.swift`).
+- **Resolved** (#18008): `time-sensitive` only for P0 permissions and screen dialogs; questions, plans, forms and decisions are `active`, P2 cards and summaries `passive` (`server/internal/hub/push/push_interruption.go`). Plans stay `active`: a plan waits for the user without holding a tool call. In the foreground, another chat's non-urgent notification is an in-app banner (`apple/Persona/App/ForegroundNotice.swift`).
 
 #### HIG-073 Notification Deny action is styled destructive
 - **Severity**: P2. **Platform**: iOS.

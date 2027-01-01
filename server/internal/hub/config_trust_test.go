@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 )
 
 func TestLoadConfigMachineTrust(t *testing.T) {
@@ -47,8 +48,7 @@ func TestAssistantPlacementTreatsWorkAsPersonal(t *testing.T) {
 			h := newTestHub(t)
 			for _, cfg := range []MachineConfig{{ID: "local", Kind: "local", Trust: trust}, {ID: "personal", Kind: "ssh"}} {
 				m := &Machine{cfg: cfg, hub: h}
-				h.machines = append(h.machines, m)
-				h.byID[cfg.ID] = m
+				h.reg().AddRosterMachine(cfg.ID, m)
 				h.cfg.Machines = append(h.cfg.Machines, cfg)
 			}
 			hello, err := (assistantLink{h}).Hello(context.Background())
@@ -59,7 +59,7 @@ func TestAssistantPlacementTreatsWorkAsPersonal(t *testing.T) {
 				t.Fatalf("placement: %+v", hello.Assistant)
 			}
 			// A manager that owns only the legacy work computer still places the assistant on it.
-			h.devices.assign = map[string]string{"personal": "other"}
+			h.restoreOwner("personal", "other")
 			placed := h.placedFor(hello, assistantwire.AssistantID)
 			if placed.Assistant.MachineID != "local" || len(placed.Assistant.WorkMachines) != 0 {
 				t.Fatalf("placement for own manager: %+v", placed.Assistant)
@@ -72,9 +72,9 @@ func TestAbsorbedWorkAliasDoesNotBlockAssistantPlacement(t *testing.T) {
 	h := newTestHub(t)
 	cfg := MachineConfig{ID: "personal", Kind: "local"}
 	m := &Machine{cfg: cfg, hub: h}
-	h.machines, h.byID[cfg.ID] = []*Machine{m}, m
+	h.reg().SetRosterMachine(cfg.ID, m)
 	h.cfg.Machines = []MachineConfig{cfg, {ID: "work-alias", Trust: "work"}}
-	h.devices.absorbed = map[string]string{"work-alias": cfg.ID}
+	h.reg().SetAbsorbed(map[string]string{"work-alias": cfg.ID})
 	if got := h.defaultAssistantMachine(); got != "personal" {
 		t.Fatalf("assistant default %q, want personal", got)
 	}
@@ -119,9 +119,9 @@ func TestMemberHubWorkPathDoesNotBlockAssistantPlacement(t *testing.T) {
 	h := newTestHub(t)
 	m := &Machine{cfg: MachineConfig{ID: "remote", Kind: "hub"}, hub: h, derived: true,
 		paths: []pathInfo{{Via: viaHub, HubID: "member", ID: "computer"}}}
-	h.machines, h.byID[m.cfg.ID] = []*Machine{m}, m
+	h.reg().SetRosterMachine(m.cfg.ID, m)
 	for _, trust := range []string{"", "work", "personal"} {
-		h.mesh.view.Store(newTopologyView("", map[string]*topologyViewHub{"member": {Rec: &hubRecord{Machines: []recMachine{{ID: "computer", Cfg: MachineConfig{Trust: trust}}}}}}))
+		h.mesh.view.Store(federation.NewTopologyView("", map[string]*federation.ViewHub{"member": {Rec: &federation.Record{Machines: []federation.RecMachine{{ID: "computer", Cfg: MachineConfig{Trust: trust}}}}}}))
 		if got := h.defaultAssistantMachine(); got != "remote" {
 			t.Fatalf("trust %q: assistant %q, want remote", trust, got)
 		}

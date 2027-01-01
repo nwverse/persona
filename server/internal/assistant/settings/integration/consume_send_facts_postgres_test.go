@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -118,6 +119,38 @@ func (h *sendFactsPgHub) DeviceCall(ctx context.Context, call assistant.DeviceCa
 	}
 }
 
+func (h *sendFactsPgHub) prepareOutbound(_ context.Context, p assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+	h.sfMu.Lock()
+	scope := h.prepareScope[p.Target]
+	customOpts := h.prepareOpts[p.Target]
+	h.sfMu.Unlock()
+	if len(customOpts) > 0 {
+		return assistantwire.InboxOutboundPrepareResult{
+			HasCapOutboundSend: true,
+			Options:            customOpts,
+		}, nil
+	}
+	if scope == "" {
+		scope = connectorwire.OutboundChatScopeGroup
+	}
+	return assistantwire.InboxOutboundPrepareResult{
+		HasCapOutboundSend: true,
+		Options: []assistantwire.InboxOutboundOption{
+			{
+				Key:            proto.SenderKey("larkcli:user"),
+				Connector:      "larkcli",
+				OptionKey:      "user",
+				Label:          "You (larkcli)",
+				Identity:       connectorwire.OutboundIdentityUser,
+				ChatScope:      scope,
+				DispatchTarget: p.Target,
+				ResolvedTarget: p.Target,
+				ResolvedName:   "Test Chat",
+			},
+		},
+	}, nil
+}
+
 func (h *sendFactsPgHub) AppCall(_ context.Context, call assistant.AppCall) (json.RawMessage, error) {
 	if call.AppID != assistantwire.AppInbox {
 		return json.RawMessage(`{}`), nil
@@ -137,38 +170,6 @@ func (h *sendFactsPgHub) AppCall(_ context.Context, call assistant.AppCall) (jso
 		h.legacyReplyParams = append(h.legacyReplyParams, p)
 		h.sfMu.Unlock()
 		return json.Marshal(map[string]any{"message_ref": fmt.Sprintf("om_legacy_%d", h.nextMsgSeq.Add(1))})
-	case assistantwire.InboxOutboundPrepare:
-		var p assistantwire.InboxOutboundPrepareParams
-		_ = json.Unmarshal(call.Params, &p)
-		h.sfMu.Lock()
-		scope := h.prepareScope[p.Target]
-		customOpts := h.prepareOpts[p.Target]
-		h.sfMu.Unlock()
-		if len(customOpts) > 0 {
-			return json.Marshal(assistantwire.InboxOutboundPrepareResult{
-				HasCapOutboundSend: true,
-				Options:            customOpts,
-			})
-		}
-		if scope == "" {
-			scope = connectorwire.OutboundChatScopeGroup
-		}
-		return json.Marshal(assistantwire.InboxOutboundPrepareResult{
-			HasCapOutboundSend: true,
-			Options: []assistantwire.InboxOutboundOption{
-				{
-					Key:            proto.SenderKey("larkcli:user"),
-					Connector:      "larkcli",
-					OptionKey:      "user",
-					Label:          "You (larkcli)",
-					Identity:       connectorwire.OutboundIdentityUser,
-					ChatScope:      scope,
-					DispatchTarget: p.Target,
-					ResolvedTarget: p.Target,
-					ResolvedName:   "Test Chat",
-				},
-			},
-		})
 	case assistantwire.InboxOutboundSend:
 		var p assistantwire.InboxOutboundSendParams
 		_ = json.Unmarshal(call.Params, &p)
@@ -212,7 +213,7 @@ func (h *sendFactsPgHub) relaysFor(session string) []string {
 func seedInboxItemPostgres(t *testing.T, database *db.DB, id, kind, feedID, lastMsgID, draftText string, draftSeq int64, isGroup bool) {
 	t.Helper()
 	now := time.Now().UTC().Add(-2 * time.Minute)
-	item := assistant.InboxItem{
+	item := record.InboxItem{
 		ID:        id,
 		Source:    "lark",
 		Kind:      kind,
@@ -220,15 +221,15 @@ func seedInboxItemPostgres(t *testing.T, database *db.DB, id, kind, feedID, last
 		Last:      lastMsgID,
 		UpdatedAt: now,
 		ArrivedAt: now,
-		Tier:      assistant.TierAction,
+		Tier:      record.TierAction,
 		Lark: &assistant.InboxLark{
 			FeedID:    feedID,
 			AccountID: 1,
 			IsGroup:   isGroup,
 			ReplyTo:   lastMsgID,
 		},
-		Suggestion: &assistant.InboxSuggestion{
-			Kind:          assistant.SuggestReply,
+		Suggestion: &record.InboxSuggestion{
+			Kind:          record.SuggestReply,
 			Version:       1,
 			Text:          draftText,
 			At:            now,
@@ -261,11 +262,12 @@ func newSendFactsPgService(t *testing.T, st *guidedPgStore, hub *sendFactsPgHub)
 	var ended atomic.Bool
 	t.Cleanup(func() { ended.Store(true) })
 	return assistant.New(assistant.Options{
-		Hub:     hub,
-		Store:   func() assistant.Store { return st },
-		Devices: &sendFactsPgDevices{fleetTestDevices: &fleetTestDevices{hub: hub.fleetTestHub}, sfHub: hub},
-		Trust:   &fleetTestTrust{},
-		Modules: []modapi.Module{},
+		Hub:             hub,
+		PrepareOutbound: hub.prepareOutbound,
+		Store:           func() assistant.Store { return st },
+		Devices:         &sendFactsPgDevices{fleetTestDevices: &fleetTestDevices{hub: hub.fleetTestHub}, sfHub: hub},
+		Trust:           &fleetTestTrust{},
+		Modules:         []modapi.Module{},
 		Logf: func(format string, args ...any) {
 			if !ended.Load() {
 				t.Logf(format, args...)
@@ -334,11 +336,11 @@ func confirmInboxSuggestionHTTP(t *testing.T, s *assistant.Service, id, text str
 	return w
 }
 
-func readInboxItemFromPostgres(t *testing.T, database *db.DB, id string) assistant.InboxItem {
+func readInboxItemFromPostgres(t *testing.T, database *db.DB, id string) record.InboxItem {
 	t.Helper()
-	var found *assistant.InboxItem
+	var found *record.InboxItem
 	if err := database.InboxItems(t.Context(), time.Time{}, func(raw []byte) error {
-		var it assistant.InboxItem
+		var it record.InboxItem
 		if err := json.Unmarshal(raw, &it); err != nil {
 			return err
 		}
@@ -743,10 +745,10 @@ func (s *sendFactsHookStore) SentAsUserWatermark(ctx context.Context, q db.SendF
 func seedConnectorInboxItemPostgres(t *testing.T, database *db.DB, id, kind, thread, lastMsgID, draftText string, draftSeq int64, draftSeqKnown bool) {
 	t.Helper()
 	now := time.Now().UTC().Add(-2 * time.Minute)
-	var sug *assistant.InboxSuggestion
+	var sug *record.InboxSuggestion
 	if draftText != "" {
-		sug = &assistant.InboxSuggestion{
-			Kind:          assistant.SuggestReply,
+		sug = &record.InboxSuggestion{
+			Kind:          record.SuggestReply,
 			Version:       1,
 			Text:          draftText,
 			At:            now,
@@ -754,7 +756,7 @@ func seedConnectorInboxItemPostgres(t *testing.T, database *db.DB, id, kind, thr
 			DraftSeqKnown: draftSeqKnown,
 		}
 	}
-	item := assistant.InboxItem{
+	item := record.InboxItem{
 		ID:        id,
 		Source:    "larkcli",
 		Kind:      kind,
@@ -762,7 +764,7 @@ func seedConnectorInboxItemPostgres(t *testing.T, database *db.DB, id, kind, thr
 		Last:      lastMsgID,
 		UpdatedAt: now,
 		ArrivedAt: now,
-		Tier:      assistant.TierAction,
+		Tier:      record.TierAction,
 		Connector: &assistant.InboxConnector{
 			Thread:   thread,
 			CanReply: true,
@@ -820,10 +822,10 @@ func TestConsumeSendFactsReviewFixesScopeSymmetricAndPreLLMDraftSeqPostgres(t *t
 
 	// Seed pre-draft item with NO suggestion yet on empty sent_as_user (CurrentSentAsUserSeq == 0).
 	now := time.Now().UTC().Add(-2 * time.Minute)
-	preDraftItem := assistant.InboxItem{
+	preDraftItem := record.InboxItem{
 		ID: "it_predraft", Source: "lark", Kind: "group", Title: "PreDraft Group",
 		Context: "Can someone confirm Q4 release?", Preview: "Can someone confirm Q4 release?",
-		Last: "om_predraft_1", UpdatedAt: now, ArrivedAt: now, Tier: assistant.TierAction,
+		Last: "om_predraft_1", UpdatedAt: now, ArrivedAt: now, Tier: record.TierAction,
 		Lark: &assistant.InboxLark{FeedID: "feed_predraft", AccountID: 1, IsGroup: true, ReplyTo: "om_predraft_1"},
 	}
 	rawPre, _ := json.Marshal(preDraftItem)
@@ -986,11 +988,12 @@ func TestConsumeSendFactsConfirmTOCTOUUnlockWindowPostgres(t *testing.T) {
 	var ended atomic.Bool
 	t.Cleanup(func() { ended.Store(true) })
 	svc := assistant.New(assistant.Options{
-		Hub:     hub,
-		Store:   func() assistant.Store { return hookSt },
-		Devices: &sendFactsPgDevices{fleetTestDevices: &fleetTestDevices{hub: hub.fleetTestHub}, sfHub: hub},
-		Trust:   &fleetTestTrust{},
-		Modules: []modapi.Module{},
+		Hub:             hub,
+		PrepareOutbound: hub.prepareOutbound,
+		Store:           func() assistant.Store { return hookSt },
+		Devices:         &sendFactsPgDevices{fleetTestDevices: &fleetTestDevices{hub: hub.fleetTestHub}, sfHub: hub},
+		Trust:           &fleetTestTrust{},
+		Modules:         []modapi.Module{},
 		Logf: func(format string, args ...any) {
 			if !ended.Load() {
 				t.Logf(format, args...)

@@ -3,6 +3,7 @@
 // a double click / tap zooms in there and back, + / - / 0 from the keyboard; "Edit" (box + pen, then into the composer
 // for the next message), "Copy" where the browser allows it, "Download", "Open in new tab". Esc or a click beside the picture
 // closes it (not while zoomed).
+import { PartBoundary } from "../LazyPart";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { fileDownloadURL, imageURL } from "../../lib/api";
@@ -24,7 +25,9 @@ import type { QuoteComment } from "../../lib/comments";
 import type { CommentBarAnchor } from "./CommentBar";
 import { CommentBarOverlay } from "./CommentBarOverlay";
 import { clampView, doubleTapView, fingers, fitRect, IDENTITY, isZoomed, panView, zoomAt, type Point, type Rect, type Size, type View } from "../../lib/image-zoom";
+import { useFixedPlacements } from "../../lib/ui-placements-fixed";
 import { listenZoomGestures } from "../../lib/zoom-gestures";
+import { attachmentActionsPlacementBinding } from "./attachment-tools-placements";
 import { useChatActions } from "./chat-actions";
 import { t } from "../../i18n";
 
@@ -491,6 +494,7 @@ export function ImageViewer({
     await openInNewTabSource(effectiveSrc, effectiveName);
   };
 
+  const placed = useFixedPlacements(attachmentActionsPlacementBinding);
   // the bottom bar; more than three don't fit a phone with their words, so there they are icons
   const canComment = Boolean(chat?.canCompose && cur.image);
   const startNote = () => {
@@ -500,15 +504,15 @@ export function ImageViewer({
     setNote({ image: cur.image, draftKey: chat.draftKey, number, anchor: { x: (left + right) / 2, top, bottom } });
   };
   const bar: (ViewerAction & { disabled?: boolean })[] = [
-    ...(attach ? [{ key: "edit", icon: "pencil" as const, label: t("chat-imageviewer.edit"), run: () => setEditing(true), disabled: failed }] : []),
+    ...(placed["core/message.attachment-edit"] ? (attach ? [{ key: "edit", icon: "pencil" as const, label: t("chat-imageviewer.edit"), run: () => setEditing(true), disabled: failed }] : []) : []),
     ...(canCopyImage() ? [{ key: "copy", icon: "copy" as const, label: t("chat-imageviewer.copy"), run: () => void copy(), disabled: failed }] : []),
-    { key: "download", icon: "download", label: t("chat-imageviewer.download"), run: () => void download(), disabled: failed },
-    ...(canComment ? [{ key: "comment", icon: "chat" as const, label: t("chat-comments.comment_image"), run: startNote, disabled: failed }] : []),
+    ...(placed["core/message.attachment-download"] ? [{ key: "download", icon: "download" as const, label: t("chat-imageviewer.download"), run: () => void download(), disabled: failed }] : []),
+    ...(placed["core/message.attachment-comment"] ? (canComment ? [{ key: "comment", icon: "chat" as const, label: t("chat-comments.comment_image"), run: startNote, disabled: failed }] : []) : []),
     ...(actions?.(safeIndex) ?? []),
-    ...(openInFiles ? [{ key: "open-in-files", icon: "folder" as const, label: t("chat-turnimages.open_in_files"), run: () => {
+    ...(placed["core/message.attachment-open-in-files"] ? (openInFiles ? [{ key: "open-in-files", icon: "folder" as const, label: t("chat-turnimages.open_in_files"), run: () => {
       onClose();
       openInFiles(safeIndex);
-    } }] : []),
+    } }] : []) : []),
   ];
 
   return createPortal(
@@ -712,15 +716,17 @@ export function ImageViewer({
             </div>
           }
         >
-          <ImageEditor
-            src={effectiveSrc}
-            doneTitle={t("chat-imageviewer.add_to_composer")}
-            onCancel={() => setEditing(false)}
-            onDone={(img, state, fullBlob) => {
-              setEditing(false);
-              if (attach(img, { source: effectiveSrc, ...state }, fullBlob)) onClose();
-            }}
-          />
+          <PartBoundary requested>
+            <ImageEditor
+              src={effectiveSrc}
+              doneTitle={t("chat-imageviewer.add_to_composer")}
+              onCancel={() => setEditing(false)}
+              onDone={(img, state, fullBlob) => {
+                setEditing(false);
+                if (attach(img, { source: effectiveSrc, ...state }, fullBlob)) onClose();
+              }}
+            />
+          </PartBoundary>
         </Suspense>
       )}
     </div>,

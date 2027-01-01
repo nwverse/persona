@@ -12,21 +12,12 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 func (s *Service) loadRecording() {
-	enabled := meetingbook.RecordingInBuild(s.moduleSwitch)
-	runtime, err := meetingbook.NewConfiguredRecordingRuntime(context.Background(), enabled, s.currentStore(), s.recordingPorts())
-	s.backgroundComponents.recordingRuntime = runtime
-	if err != nil {
-		if s.logf != nil {
-			s.logf("recording: writer selection or same-directory verification failed; all business writes are closed: %v", err)
-		}
-		return
-	}
+	s.backgroundComponents.recordingRuntime = meetingbook.NewRecordingRuntime(s.moduleSwitch.On("recording"), meetingbook.RecordingCompiled(), s.recordingPorts())
 }
 
 func (s *Service) RecordingRuntime() *meetingbook.RecordingRuntime {
@@ -45,21 +36,20 @@ func (s *Service) recordingModuleOn() bool {
 	return false
 }
 
-func (s *Service) enterRecordingWriter(w http.ResponseWriter, r *http.Request) (func(), bool) {
+func (s *Service) enterRecordingWriter(w http.ResponseWriter, r *http.Request) bool {
 	runtime := s.RecordingRuntime()
 	if runtime == nil {
-		return func() {}, true
+		return true
 	}
-	release, err := runtime.Enter(r.Context())
-	if err != nil {
-		http.Error(w, "recording writer is unavailable for cutover", http.StatusServiceUnavailable)
-		return func() {}, false
+	if _, _, err := runtime.Enter(r.Context()); err != nil {
+		http.Error(w, "recording writer is unavailable", http.StatusServiceUnavailable)
+		return false
 	}
-	return release, true
+	return true
 }
 
 func withRecording(caps []string, svc *Service) []string {
-	on := meetingbook.RecordingInBuild(moduleswitch.Set{})
+	on := meetingbook.RecordingCompiled()
 	if svc != nil {
 		on = svc.recordingOn()
 	}
@@ -99,7 +89,7 @@ func meetingSource(p map[string]any) bool {
 }
 
 func (s *Service) recordingAudioSocket(w http.ResponseWriter, r *http.Request) {
-	if runtime := s.RecordingRuntime(); runtime != nil && runtime.RoutesControlled() {
+	if s.RecordingRuntime().Enabled() {
 		http.Error(w, "recording candidate unavailable", http.StatusServiceUnavailable)
 		return
 	}
@@ -145,7 +135,7 @@ func (s *Service) recordingPorts() *meetingbook.Ports {
 		ReadTurn: func(ctx context.Context, r *channel.Run) (channel.Reading, error) {
 			return channel.ReadTurn(ctx, s.transcript(r), r)
 		}, RoomOf: host.RoomOf, GuestOf: host.GuestOf, RoomHost: host,
-	}, ports)).WithRoomHost(s.moduleSwitch, s.lang, s.actionTodo, s.RecordingRuntime)
+	}, ports)).WithRoomHost(s.lang, s.actionTodo, s.RecordingRuntime)
 }
 
 func (s *Service) RecordingBridge() any        { return s.recordingPorts() }

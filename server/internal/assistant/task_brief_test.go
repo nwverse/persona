@@ -10,8 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,35 +22,12 @@ import (
 // a negative override is still invalid. Refusals name what is missing and plan nothing.
 func TestTaskPlanRequiresABrief(t *testing.T) {
 	s, _, _ := briefService(t, "please fix the login crash")
-	for _, c := range []struct {
-		name string
-		over map[string]any
-		want []string
-	}{
-		{"writable, nothing", map[string]any{"readonly": false, "done_when": nil, "expect_minutes": nil}, []string{"a writable task needs", "done_when"}},
-		{"writable, blank criteria", map[string]any{"readonly": false, "done_when": []string{" ", ""}}, []string{"done_when"}},
-		{"negative time", map[string]any{"expect_minutes": -1}, []string{"expect_minutes"}},
-		{"read-only, no goal", map[string]any{"goal": nil, "done_when": nil}, []string{"a read-only task needs", "goal"}},
-		{"continues without why", map[string]any{"continues": "todo_x"}, []string{"continues_why"}},
-	} {
-		got, isErr := tool(t, s, "task_plan", briefTask(c.over))
-		if !isErr {
-			t.Fatalf("%s: accepted: %s", c.name, got)
-		}
-		for _, w := range c.want {
-			if !strings.Contains(got, w) {
-				t.Errorf("%s: the refusal does not say %q: %s", c.name, w, got)
-			}
-		}
+	// Invalid numeric input remains a hard validation error.
+	if got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"title": "negative time only", "readonly": false, "expect_minutes": -1})); !isErr ||
+		!strings.Contains(got, "expect_minutes") {
+		t.Fatalf("negative time must be refused: isErr=%v %s", isErr, got)
 	}
-	got, _ := tool(t, s, "task_plan", briefTask(map[string]any{"readonly": false, "expect_minutes": -1}))
-	if strings.Contains(got, "done_when (") {
-		t.Fatal("a refusal for an invalid time must not ask for criteria that were given")
-	}
-	if n := todoCount(s); n != 0 {
-		t.Fatalf("%d to-dos were made by refused plans", n)
-	}
-	// A read-only task needs no criteria; a writable one with criteria is planned with an automatic estimate (its card waits).
+	// A read-only plan with a goal and a time is planned and starts first in the turn.
 	if got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"done_when": nil})); isErr {
 		t.Fatalf("read-only with a goal and a time: %s", got)
 	}
@@ -56,13 +35,36 @@ func TestTaskPlanRequiresABrief(t *testing.T) {
 	if !ok {
 		t.Fatal("the read-only plan made no to-do")
 	}
-	// Both plans answer the same request, so the second one says why it is separate work (#18725). The read-only
-	// Wait for the first Agent to link before planning the separate writable task.
 	waitFor(t, "the read-only look's Agent", func() bool { look, _ := todoByTitle(s, "fix the login crash"); return len(look.Agents) == 1 })
-	const reason = "the read-only look stays apart from the fix"
+	// A writable follow-up may be planned beside the read-only look; the read-only approval gate runs at Start.
 	if got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"readonly": false, "goal": nil,
-		"distinct_from": []TaskDistinctFrom{{TodoID: first.ID, Reason: reason}}})); isErr {
-		t.Fatalf("writable with criteria and a time: %s", got)
+		"distinct_from": []briefs.TaskDistinctFrom{{TodoID: first.ID, Reason: "the read-only look stays apart from the fix"}}})); isErr {
+		t.Fatalf("writable follow-up plan refused: %s", got)
+	}
+
+	// Missing description fields are advisory and never refuse planning. The done_when hint is only for writable
+	// tasks: a read-only task's acceptance is enforced by its read-only gate, not by the owner-facing hint.
+	for _, c := range []struct {
+		name         string
+		title        string
+		over         map[string]any
+		wantDoneWhen bool
+	}{
+		{"writable, nothing", "missing criteria one", map[string]any{"readonly": false, "cwd": "/code/missing-one", "done_when": nil, "expect_minutes": nil}, true},
+		{"writable, blank criteria", "missing criteria two", map[string]any{"readonly": false, "cwd": "/code/missing-two", "done_when": []string{" ", ""}}, true},
+		{"read-only, no goal", "missing goal one", map[string]any{"cwd": "/code/missing-three", "goal": nil, "done_when": nil}, false},
+	} {
+		over := map[string]any{"title": c.title}
+		for k, v := range c.over {
+			over[k] = v
+		}
+		got, isErr := tool(t, s, "task_plan", briefTask(over))
+		if isErr {
+			t.Fatalf("%s: refused: %s", c.name, got)
+		}
+		if strings.Contains(got, "without done_when criteria") != c.wantDoneWhen {
+			t.Errorf("%s: done_when advisory present=%v, want %v: %s", c.name, !c.wantDoneWhen, c.wantDoneWhen, got)
+		}
 	}
 }
 
@@ -85,11 +87,11 @@ func testTaskBriefContractWithSavedLabsPreferences(t *testing.T, store Store) {
 	}
 	waitFor(t, "the agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
-	brief, ok := s.briefOfTodo(todo.ID)
+	brief, ok := s.tbriefs.OfTodo(s, todo.ID)
 	if !ok {
 		t.Fatal("missing brief")
 	}
-	assertBriefFields := func(brief TaskBrief, fields ...string) {
+	assertBriefFields := func(brief briefs.TaskBrief, fields ...string) {
 		t.Helper()
 		raw, err := json.Marshal(brief)
 		mustDo(t, err)
@@ -105,12 +107,12 @@ func testTaskBriefContractWithSavedLabsPreferences(t *testing.T, store Store) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	changed, _ := s.briefOfTodo(todo.ID)
-	if !changed.scopeRevision().After(brief.scopeRevision()) || changed.ExpectNow != 50 {
+	changed, _ := s.tbriefs.OfTodo(s, todo.ID)
+	if !changed.ScopeRevision().After(brief.ScopeRevision()) || changed.ExpectNow != 50 {
 		t.Fatalf("the combined contract and estimate change did not advance the scope: %+v", changed)
 	}
 	event := changed.Log[len(changed.Log)-1]
-	if event.Why != "The draft is complete" || event.Kind != briefEventScope {
+	if event.Why != "The draft is complete" || event.Kind != briefs.EventScope {
 		t.Fatalf("scope change was not audited: %+v", event)
 	}
 
@@ -147,7 +149,7 @@ func testTaskBriefContractWithSavedLabsPreferences(t *testing.T, store Store) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	after, _ := s.briefOfTodo(todo.ID)
+	after, _ := s.tbriefs.OfTodo(s, todo.ID)
 	last := after.Log[len(after.Log)-1]
 	if after.WorkModeNow != assistantwire.WorkModeResearch || after.CompletionModeNow != assistantwire.CompletionModeInherit ||
 		last.WorkMode != "" || last.CompletionMode != assistantwire.CompletionModeInherit {
@@ -156,7 +158,7 @@ func testTaskBriefContractWithSavedLabsPreferences(t *testing.T, store Store) {
 	if store != nil {
 		restored, _, _ := briefServiceOn(t, store, "")
 		mustDo(t, restored.ensureTodosLoaded(ctx))
-		got, ok := restored.briefOfTodo(todo.ID)
+		got, ok := restored.tbriefs.OfTodo(restored, todo.ID)
 		if !ok || got.ID != after.ID || got.WorkMode != after.WorkMode || got.CompletionMode != after.CompletionMode ||
 			got.WorkModeNow != after.WorkModeNow || got.CompletionModeNow != after.CompletionModeNow ||
 			len(got.Log) != len(after.Log) || got.Log[len(got.Log)-1].CompletionMode != last.CompletionMode {
@@ -199,7 +201,7 @@ func TestTaskBriefContractToolValidationAndAdoption(t *testing.T) {
 		t.Fatal(got)
 	}
 	todo := onlyTodo(s)
-	brief, ok := s.briefOfTodo(todo.ID)
+	brief, ok := s.tbriefs.OfTodo(s, todo.ID)
 	if !ok || brief.WorkMode != assistantwire.WorkModeCoordinate || brief.WorkModeNow != brief.WorkMode ||
 		brief.CompletionMode != assistantwire.CompletionModeVerified || brief.CompletionModeNow != brief.CompletionMode {
 		t.Fatalf("adopted brief = %+v", brief)
@@ -211,13 +213,13 @@ func TestTaskBriefContractToolValidationAndAdoption(t *testing.T) {
 			t.Fatalf("task_scope %s: %s", mode, got)
 		}
 	}
-	if got, _ := s.briefOfTodo(todo.ID); len(got.Log) != len(brief.Log) || got.CompletionModeNow != brief.CompletionModeNow {
+	if got, _ := s.tbriefs.OfTodo(s, todo.ID); len(got.Log) != len(brief.Log) || got.CompletionModeNow != brief.CompletionModeNow {
 		t.Fatalf("invalid scope change was recorded: %+v", got)
 	}
 }
 
-func TestScopeContractKeepsOwnerApproval(t *testing.T) {
-	s, f, asked := briefService(t, "Prepare a draft PR. Do not merge it.")
+func TestScopeContractChangeAppliesWithoutKeywordApproval(t *testing.T) {
+	s, _, asked := briefService(t, "Prepare a draft PR. Do not merge it.")
 	setDeliveryGate(t, s, deliveryGateOff)
 	if got, failed := tool(t, s, "task_plan", briefTask(map[string]any{
 		"work_mode": "coordinate", "completion_mode": "draft",
@@ -227,27 +229,20 @@ func TestScopeContractKeepsOwnerApproval(t *testing.T) {
 	}
 	waitFor(t, "the agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
-	before, _ := s.briefOfTodo(todo.ID)
 	args := map[string]any{
 		"todo_id": todo.ID, "change": "Require landed delivery", "why": "The review is complete",
 		"work_mode": "execute", "completion_mode": "landed", "expect_minutes": 40,
 	}
-	if _, err := runJSON(t, s, "conv1", "task_scope", args); err == nil || !strings.Contains(err.Error(), "only the owner may allow (merge") {
-		t.Fatalf("scope change ignored the owner's restriction: %v", err)
+	// The wording gate is gone: the contract change applies on the supervisor's own authority; the actual
+	// merge/land action still runs through its own delivery and owner confirmations.
+	if got, err := runJSON(t, s, "conv1", "task_scope", args); err != nil {
+		t.Fatalf("scope change refused: %s (%v)", got, err)
 	}
-	if got, _ := s.briefOfTodo(todo.ID); len(got.Log) != len(before.Log) || got.CompletionModeNow != before.CompletionModeNow {
-		t.Fatalf("refused scope change was applied: %+v", got)
+	after, _ := s.tbriefs.OfTodo(s, todo.ID)
+	if after.WorkModeNow != assistantwire.WorkModeExecute || after.CompletionModeNow != assistantwire.CompletionModeLanded {
+		t.Fatalf("scope change was not applied: %+v", after)
 	}
-	f.setItems(proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText, Text: "Yes, merge the PR now."})
-	if got, failed := tool(t, s, "task_scope", args); failed {
-		t.Fatal(got)
-	}
-	after, _ := s.briefOfTodo(todo.ID)
-	event := after.Log[len(after.Log)-1]
-	if event.Approval == nil || event.Approval.MessageID != "m2" || event.Kind != briefEventScope ||
-		after.WorkModeNow != assistantwire.WorkModeExecute || after.CompletionModeNow != assistantwire.CompletionModeLanded {
-		t.Fatalf("approved scope change was not recorded: %+v", after)
-	}
+	_ = asked
 }
 
 // The plan card carries the brief before anything starts: the owner's words as the hub read them, the criteria and the
@@ -259,77 +254,28 @@ func TestPlanCardCarriesTheBrief(t *testing.T) {
 	if got, isErr := tool(t, s, "task_plan", args); isErr || !strings.Contains(got, "nothing has started") {
 		t.Fatalf("task_plan: %s", got)
 	}
-	s.tasks.mu.Lock()
 	var plan *TaskPlan
-	for _, p := range s.tasks.plans {
+	for _, p := range s.queueCandidatePlans(t.Context()) {
 		plan = p
 	}
-	s.tasks.mu.Unlock()
 	if plan == nil || plan.State != planOpen || plan.Tasks[0].Brief == nil {
 		t.Fatalf("plan = %+v", plan)
 	}
 	b := plan.Tasks[0].Brief
 	if b.Request == nil || b.Request.Text != "please fix the login crash before Friday" || !b.Request.At.Equal(asked) ||
-		b.Request.Conversation != "conv1" || b.Request.MessageID != "m1" || b.StartedBy != briefByOwner {
+		b.Request.Conversation != "conv1" || b.Request.MessageID != "m1" || b.StartedBy != briefs.ByOwner {
 		t.Fatalf("request = %+v (%s)", b.Request, b.StartedBy)
 	}
 	if b.Goal != "the login page no longer crashes in landscape" || len(b.DoneWhen) != 2 || b.ExpectMinutes != 30 ||
 		len(b.OutOfBounds) != 1 || len(b.Criteria) != 2 {
 		t.Fatalf("brief = %+v", b)
 	}
-	if n := len(s.briefTodos(b.ID)); n != 0 {
+	if n := len(s.tbriefs.Todos(b.ID)); n != 0 {
 		t.Fatalf("a brief was kept before the plan started (%d to-dos)", n)
 	}
 }
 
 // A rejected takeover scope aborts the adoption: the new card cannot keep the unapproved criterion or a linked Agent.
-func TestRiskyTakeOverScopeAbortsAdoption(t *testing.T) {
-	s, f, asked := briefService(t, "please fix the login crash before Friday")
-	closed := time.Now().UTC()
-	putTodo(s, Todo{ID: "todo_previous", Title: "fix the login crash", Origin: "conv1", DoneAt: &closed,
-		Supervision: &Supervision{Supervisor: "conv1", DoneWhen: []string{"a test covers landscape"}, ExpectMinutes: 30},
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: "agent-old-1"}}})
-	first := todoNow(s, "todo_previous")
-	_, err := s.ensureTaskBrief(context.Background(), first)
-	mustDo(t, err)
-	f.setSessions("box", proto.Session{SessionID: "agent-old-1", MachineID: "box", Cwd: "/code/app", Agent: "claude",
-		Title: "fix the login crash", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()})
-	f.setItems(
-		proto.Item{ID: "m1", Seq: 1, TS: asked, Role: "user", Kind: proto.KindText, Text: "please fix the login crash before Friday"},
-		proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
-			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: first.ID, Title: first.Title, Kind: sigOrphaned}}})},
-	)
-	res, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{
-		"machine": "box", "session_id": "agent-old-1",
-		"done_when": []string{"PR merged to main", "send the release note to the customers"}, "expect_minutes": 5,
-	})
-	if err == nil || !strings.Contains(err.Error(), "only the owner may allow") {
-		t.Fatalf("risky takeover was not refused: %s (%v)", res, err)
-	}
-	if got := todoCount(s); got != 2 {
-		t.Fatalf("todos = %d, want the closed original and aborted card", got)
-	}
-	for _, todo := range s.todosOf(context.Background(), "*") {
-		if todo.ID == first.ID {
-			continue
-		}
-		if len(todo.Agents) != 0 {
-			t.Fatalf("aborted takeover linked an Agent: %+v", todo.Agents)
-		}
-		if todo.Supervision != nil && strings.Contains(strings.Join(todo.Supervision.DoneWhen, "\n"), "deployed to production") {
-			t.Fatalf("aborted takeover kept the unapproved scope: %+v", todo.Supervision)
-		}
-		if todo.DoneAt == nil {
-			t.Fatalf("aborted takeover left an open card: %+v", todo)
-		}
-		if _, linked := s.briefOfTodo(todo.ID); linked {
-			t.Fatalf("aborted takeover stayed on the previous task's brief: %+v", todo)
-		}
-	}
-	if lineage := s.taskLineage(first.ID); len(lineage) != 1 || lineage[0].SupersededBy != "" {
-		t.Fatalf("aborted takeover rewrote the previous task's lineage: %+v", lineage)
-	}
-}
 
 // A task taken over twice still has the owner's original message and date, its criteria, and one lineage; each
 // take-over's prompt is its own, and the review is against the original criteria.
@@ -340,14 +286,14 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 	}
 	waitFor(t, "the first agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	first := onlyTodo(s)
-	brief, ok := s.briefOfTodo(first.ID)
+	brief, ok := s.tbriefs.OfTodo(s, first.ID)
 	if !ok || brief.Request == nil || brief.Request.Text != "please fix the login crash before Friday" || brief.Reconstructed {
 		t.Fatalf("brief = %+v", brief)
 	}
 	// Later turns of the conversation are the supervisor's own: the take-overs follow a supervision message.
 	f.setItems(proto.Item{ID: "m1", Seq: 1, TS: asked, Role: "user", Kind: proto.KindText, Text: "please fix the login crash before Friday"},
 		proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
-			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: first.ID, Title: first.Title, Kind: sigOrphaned}}})})
+			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: first.ID, Title: first.Title, Kind: supervisequeue.SigOrphaned}}})})
 	takeOver := func(title, prompt, from, why string) Todo {
 		t.Helper()
 		before := len(todoNow(s, first.ID).Agents)
@@ -369,7 +315,7 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 		if todo.ID != first.ID || todoCount(s) != 1 {
 			t.Fatalf("take-over split the original task: %+v", todo)
 		}
-		got, ok := s.briefOfTodo(todo.ID)
+		got, ok := s.tbriefs.OfTodo(s, todo.ID)
 		if !ok || got.ID != brief.ID || got.Request.Text != brief.Request.Text || !got.Request.At.Equal(asked) {
 			t.Fatalf("%s: brief = %+v", todo.Title, got)
 		}
@@ -387,8 +333,8 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 	raw, err := s.todoView(context.Background(), third.ID)
 	mustDo(t, err)
 	var view struct {
-		Brief   *TaskBrief    `json:"brief"`
-		Lineage []LineageStep `json:"lineage"`
+		Brief   *briefs.TaskBrief `json:"brief"`
+		Lineage []LineageStep     `json:"lineage"`
 	}
 	if err := json.Unmarshal(raw, &view); err != nil || view.Brief == nil || view.Brief.Request.Text != brief.Request.Text {
 		t.Fatalf("view = %s (%v)", raw, err)
@@ -397,7 +343,7 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 		view.Lineage[0].SupersededBy != "" || view.Lineage[0].Session == "" || len(third.Agents) != 3 {
 		t.Fatalf("lineage = %+v", view.Lineage)
 	}
-	if b, _ := s.briefOfTodo(third.ID); b.Result != nil {
+	if b, _ := s.tbriefs.OfTodo(s, third.ID); b.Result != nil {
 		t.Fatalf("cancelling a superseded task ended the brief: %+v", b.Result)
 	}
 	now := time.Now()
@@ -414,7 +360,7 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 	if cur := todoNow(s, third.ID); cur.DoneAt != nil || len(cur.Supervision.Reviews) != 0 {
 		t.Fatalf("the refused review changed the task: %+v %+v", cur, cur.Supervision)
 	}
-	if b, _ := s.briefOfTodo(first.ID); b.Result != nil {
+	if b, _ := s.tbriefs.OfTodo(s, first.ID); b.Result != nil {
 		t.Fatalf("the refused review recorded a result: %+v", b.Result)
 	}
 	// A complete acceptance has exactly one met check with evidence for each current criterion.
@@ -429,8 +375,8 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 		!strings.Contains(got, "Also done: removed a dead flag") {
 		t.Fatalf("task_review: %s", got)
 	}
-	done, _ := s.briefOfTodo(first.ID)
-	if r := done.Result; r == nil || len(r.Criteria) != 2 || r.Criteria[0].State != criterionMet || r.Criteria[1].State != criterionMet ||
+	done, _ := s.tbriefs.OfTodo(s, first.ID)
+	if r := done.Result; r == nil || len(r.Criteria) != 2 || r.Criteria[0].State != "met" || r.Criteria[1].State != "met" ||
 		r.Todo != third.ID || len(r.AlsoDone) != 1 {
 		t.Fatalf("result = %+v", done.Result)
 	}
@@ -438,7 +384,7 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 	now = time.Now()
 	_, ended := s.briefDigest(context.Background(), now, now.Add(-time.Hour), time.UTC)
 	if len(ended) != 1 || ended[0].Words != "please fix the login crash before Friday" || len(ended[0].Result) != 2 ||
-		ended[0].Result[0].State != criterionMet || ended[0].Result[1].State != criterionMet || len(ended[0].AlsoDone) != 1 {
+		ended[0].Result[0].State != "met" || ended[0].Result[1].State != "met" || len(ended[0].AlsoDone) != 1 {
 		t.Fatalf("digest = %+v", ended)
 	}
 	s.briefDigestTold(context.Background(), now)
@@ -458,13 +404,13 @@ func TestLegacyBriefLineageSurvivesSupersededTaskCancellation(t *testing.T) {
 	mustDo(t, err)
 	second, err := s.createTaskTodo(ctx, "Legacy successor", "Finish login", "conv1", "", "")
 	mustDo(t, err)
-	mustDo(t, s.linkTaskBrief(ctx, brief.ID, second.ID, first.ID, "The old Agent stopped"))
+	mustDo(t, s.tbriefs.Link(ctx, s, brief.ID, second.ID, first.ID, "The old Agent stopped"))
 	if got, isErr := tool(t, s, "task_review", map[string]any{
 		"todo_id": first.ID, "verdict": "cancelled", "note": "superseded",
 	}); isErr {
 		t.Fatal(got)
 	}
-	if got, _ := s.briefOfTodo(second.ID); got.Result != nil {
+	if got, _ := s.tbriefs.OfTodo(s, second.ID); got.Result != nil {
 		t.Fatalf("cancelling a historical predecessor ended its open successor's brief: %+v", got.Result)
 	}
 	lineage := s.taskLineage(second.ID)
@@ -481,13 +427,13 @@ func TestBriefOfAssistantInitiatedWork(t *testing.T) {
 	f.setItems(proto.Item{ID: "m1", Seq: 1, TS: asked, Role: "user", Kind: proto.KindText, Text: "what is on my calendar today?"},
 		proto.Item{ID: "a1", Seq: 2, TS: asked.Add(time.Minute), Role: "assistant", Kind: proto.KindText, Text: "Two meetings."},
 		proto.Item{ID: "m2", Seq: 3, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
-			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: "todo_1", Title: "deploy", Kind: sigReview}}})})
+			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: "todo_1", Title: "deploy", Kind: supervisequeue.SigReview}}})})
 	if got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"started_why": "the deploy task left its issue open"})); isErr {
 		t.Fatal(got)
 	}
 	waitFor(t, "the agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
-	b, ok := s.briefOfTodo(onlyTodo(s).ID)
-	if !ok || b.Request != nil || b.StartedBy != briefByAssistant || b.Trigger != "supervision" || b.Reason != "the deploy task left its issue open" {
+	b, ok := s.tbriefs.OfTodo(s, onlyTodo(s).ID)
+	if !ok || b.Request != nil || b.StartedBy != briefs.ByAssistant || b.Trigger != "supervision" || b.Reason != "the deploy task left its issue open" {
 		t.Fatalf("brief = %+v", b)
 	}
 	// A scheduled routine's run is a routine's; a conversation that cannot be read names nobody.
@@ -496,10 +442,10 @@ func TestBriefOfAssistantInitiatedWork(t *testing.T) {
 		by    string
 	}{
 		{[]proto.Item{{ID: "m1", Role: "user", Kind: proto.KindText, Text: "hello", TS: asked},
-			{ID: "m2", Role: "user", Kind: proto.KindText, TS: asked, Text: "run", Source: &proto.MessageSource{Kind: proto.SourcePatrol, Title: "evening review"}}}, briefByRoutine},
+			{ID: "m2", Role: "user", Kind: proto.KindText, TS: asked, Text: "run", Source: &proto.MessageSource{Kind: proto.SourcePatrol, Title: "evening review"}}}, briefs.ByRoutine},
 		{[]proto.Item{{ID: "m1", Role: "user", Kind: proto.KindText, Text: "hello", TS: asked},
-			{ID: "m2", Role: "user", Kind: proto.KindText, TS: asked, Text: "from a leader", Source: &proto.MessageSource{Kind: proto.SourceConversation, Title: "billing"}}}, briefByAssistant},
-		{nil, briefByUnknown},
+			{ID: "m2", Role: "user", Kind: proto.KindText, TS: asked, Text: "from a leader", Source: &proto.MessageSource{Kind: proto.SourceConversation, Title: "billing"}}}, briefs.ByAssistant},
+		{nil, briefs.ByUnknown},
 	} {
 		f.setItems(c.items...)
 		if got := s.briefOrigin(context.Background(), "server", "conv1"); got.StartedBy != c.by || got.Request != nil {
@@ -508,10 +454,10 @@ func TestBriefOfAssistantInitiatedWork(t *testing.T) {
 	}
 	// The owner's words come without the context blocks the app put before them, and a long message is cut with a
 	// pointer to the rest.
-	long := strings.Repeat("x", briefRequestMax+50)
+	long := strings.Repeat("x", briefs.RequestMax+50)
 	f.setItems(proto.Item{ID: "m9", Role: "user", Kind: proto.KindText, TS: asked, Text: "<persona-context>snapshot</persona-context>\n" + long})
 	got := s.briefOrigin(context.Background(), "server", "conv1")
-	if got.Request == nil || !got.Request.Truncated || len([]rune(got.Request.Text)) != briefRequestMax || got.Request.MessageID != "m9" ||
+	if got.Request == nil || !got.Request.Truncated || len([]rune(got.Request.Text)) != briefs.RequestMax || got.Request.MessageID != "m9" ||
 		strings.Contains(got.Request.Text, "snapshot") {
 		t.Fatalf("request = %+v", got.Request)
 	}
@@ -524,12 +470,12 @@ func TestBriefOriginAfterPolicyContinuation(t *testing.T) {
 	continuation := proto.Item{ID: "policy", Seq: 3, Role: "user", Kind: proto.KindText,
 		Text: prompts.MessageSourceText("Choose a compliant alternative.", &proto.MessageSource{Kind: proto.SourceAutoContinue})}
 	f.setItems(owner, wake, continuation)
-	if got := s.briefOrigin(t.Context(), "server", "conv1"); got.StartedBy != briefByAssistant || got.Trigger != "wake" || got.Request != nil {
+	if got := s.briefOrigin(t.Context(), "server", "conv1"); got.StartedBy != briefs.ByAssistant || got.Trigger != "wake" || got.Request != nil {
 		t.Fatalf("origin = %+v, want a wake without an owner request", got)
 	}
 
 	f.setItems(owner, continuation)
-	if got := s.briefOrigin(t.Context(), "server", "conv1"); got.StartedBy != briefByOwner || got.Request == nil ||
+	if got := s.briefOrigin(t.Context(), "server", "conv1"); got.StartedBy != briefs.ByOwner || got.Request == nil ||
 		got.Request.Text != owner.Text || got.Request.MessageID != owner.ID {
 		t.Fatalf("origin = %+v with request %+v, want owner message %q from %q", got, got.Request, owner.Text, owner.ID)
 	}
@@ -546,7 +492,7 @@ func TestTaskScopeIsLogged(t *testing.T) {
 	waitFor(t, "the agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
 	supervision := proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
-		Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: sigStalled}}})}
+		Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigStalled}}})}
 	f.setItems(supervision)
 
 	if got, isErr := tool(t, s, "task_scope", map[string]any{"todo_id": todo.ID, "change": "", "why": "x"}); !isErr {
@@ -558,9 +504,9 @@ func TestTaskScopeIsLogged(t *testing.T) {
 	if isErr || !strings.Contains(got, "Logged") {
 		t.Fatalf("task_scope: %s", got)
 	}
-	b, _ := s.briefOfTodo(todo.ID)
+	b, _ := s.tbriefs.OfTodo(s, todo.ID)
 	if len(b.DoneWhen) != 2 || len(b.Criteria) != 1 || b.ExpectMinutes != 30 || b.ExpectNow != 90 || len(b.Log) != 2 ||
-		b.Log[1].Kind != briefEventScope || strings.Join(b.Log[1].Dropped, "|") != "a test covers landscape" || b.Log[1].By != "conv1" ||
+		b.Log[1].Kind != briefs.EventScope || strings.Join(b.Log[1].Dropped, "|") != "a test covers landscape" || b.Log[1].By != "conv1" ||
 		!b.ClockAt.Equal(b.Log[1].At) {
 		t.Fatalf("brief = %+v", b)
 	}
@@ -573,23 +519,16 @@ func TestTaskScopeIsLogged(t *testing.T) {
 	if got, isErr := tool(t, s, "task_scope", deploy); isErr || !strings.Contains(got, "Logged") {
 		t.Fatalf("a deploy added by the supervisor was refused: %s", got)
 	}
-	// Speaking for the owner to other people: only the owner's, refused after a supervision message.
+	// Wording no longer gates scope changes: the outward step is logged, and the actual send still needs its own
+	// action authorization when the Agent performs it.
 	risky := map[string]any{"todo_id": todo.ID, "change": "also send the release note to the customers", "why": "it is ready",
 		"done_when": []string{"PR merged to main", "deployed to production and checked", "send the release note to the customers"}}
-	if got, isErr := tool(t, s, "task_scope", risky); !isErr || !strings.Contains(got, "only the owner may allow") || !strings.Contains(got, "ask_user") {
-		t.Fatalf("a risky change after a supervision message: %s", got)
+	if got, isErr := tool(t, s, "task_scope", risky); isErr || !strings.Contains(got, "Logged") {
+		t.Fatalf("wording-only scope gate should be gone: %s", got)
 	}
-	if b, _ := s.briefOfTodo(todo.ID); len(b.Log) != 3 || len(b.Criteria) != 2 {
-		t.Fatalf("the refused change was applied: %+v", b)
-	}
-	// The owner says yes: the turn their message starts may add the step, and the message stays on the entry.
-	f.setItems(supervision, proto.Item{ID: "m3", Seq: 3, TS: asked.Add(2 * time.Hour), Role: "user", Kind: proto.KindText, Text: "yes, send the release note to the customers too"})
-	if got, isErr := tool(t, s, "task_scope", risky); isErr {
-		t.Fatalf("the approved change: %s", got)
-	}
-	b, _ = s.briefOfTodo(todo.ID)
-	if e := b.Log[len(b.Log)-1]; e.Approval == nil || e.Approval.Text != "yes, send the release note to the customers too" || e.Approval.MessageID != "m3" {
-		t.Fatalf("approval = %+v", e)
+	b, _ = s.tbriefs.OfTodo(s, todo.ID)
+	if len(b.Log) != 4 || len(b.Criteria) != 3 {
+		t.Fatalf("the applied change was not logged: %+v", b)
 	}
 	// Another conversation is not its supervisor.
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "change": "x", "why": "y"})
@@ -622,21 +561,18 @@ func TestAgentSuperviseRescopesThroughTheLog(t *testing.T) {
 		t.Fatal(got)
 	}
 	todo := onlyTodo(s)
-	b, ok := s.briefOfTodo(todo.ID)
+	b, ok := s.tbriefs.OfTodo(s, todo.ID)
 	if !ok || b.Reconstructed || b.Request == nil || b.Request.Text != "keep an eye on the weekly report agent" || len(b.DoneWhen) != 1 || len(b.Log) != 0 {
 		t.Fatalf("brief = %+v, %v", b, ok)
 	}
-	// A turn the owner did not start: a risky criterion is refused, a plain one is logged.
+	// Wording no longer blocks adoption scope changes: the full criterion list is logged and applied.
 	f.setItems(proto.Item{ID: "m2", Role: "user", Kind: proto.KindText, TS: time.Now(),
-		Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: sigStalled}}})})
-	if got, isErr := tool(t, s, "agent_supervise", args("the table link is posted", "send the table to the whole team")); !isErr || !strings.Contains(got, "only the owner may allow") {
-		t.Fatalf("agent_supervise with a risky criterion: %s", got)
+		Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigStalled}}})})
+	if got, isErr := tool(t, s, "agent_supervise", args("the table link is posted", "send the table to the whole team")); isErr {
+		t.Fatalf("agent_supervise wording gate should be gone: %s", got)
 	}
-	if got, isErr := tool(t, s, "agent_supervise", args("the table link is posted", "last week's column is there")); isErr {
-		t.Fatalf("agent_supervise: %s", got)
-	}
-	b, _ = s.briefOfTodo(todo.ID)
-	if len(b.Log) != 1 || strings.Join(b.Log[0].Added, "|") != "last week's column is there" || len(b.DoneWhen) != 1 || len(b.Criteria) != 2 {
+	b, _ = s.tbriefs.OfTodo(s, todo.ID)
+	if len(b.Log) != 1 || strings.Join(b.Log[0].Added, "|") != "send the table to the whole team" || len(b.DoneWhen) != 1 || len(b.Criteria) != 2 {
 		t.Fatalf("agent_supervise did not go through the log: %+v", b)
 	}
 	if v := onlyTodo(s).Supervision; len(v.DoneWhen) != 2 {
@@ -653,14 +589,14 @@ func TestBriefClockRaisesOverdueOnce(t *testing.T) {
 	}
 	waitFor(t, "the agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
-	b, _ := s.briefOfTodo(todo.ID)
+	b, _ := s.tbriefs.OfTodo(s, todo.ID)
 	if want := b.ClockAt.Add(24 * time.Hour); !b.DueAt.Equal(want) { // 30 min × 3 is under a day
 		t.Fatalf("due %s, want %s", b.DueAt, want)
 	}
-	pending := func() (superviseSignal, bool) {
+	pending := func() (supervisequeue.Signal, bool) {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
-		g, ok := s.supervise.pending[todo.ID+"|"+sigOverdue]
+		g, ok := s.supervise.pending[todo.ID+"|"+supervisequeue.SigOverdue]
 		return g, ok
 	}
 	ctx := context.Background()
@@ -675,7 +611,7 @@ func TestBriefClockRaisesOverdueOnce(t *testing.T) {
 		t.Fatalf("signal = %+v, %v", g, ok)
 	}
 	e, ok := s.digestEntry(ctx, g, "")
-	if !ok || e.Kind != sigOverdue || e.Asked != "please fix the login crash before Friday" || e.AskedAt != "2026-11-03" {
+	if !ok || e.Kind != supervisequeue.SigOverdue || e.Asked != "please fix the login crash before Friday" || e.AskedAt != "2026-11-03" {
 		t.Fatalf("entry = %+v, %v", e, ok)
 	}
 	if text := prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{e}, Overdue: true}); !strings.Contains(text, "signal=overdue") ||
@@ -687,8 +623,8 @@ func TestBriefClockRaisesOverdueOnce(t *testing.T) {
 	if _, ok := pending(); ok {
 		t.Fatal("raised a second time for the same clock")
 	}
-	b, _ = s.briefOfTodo(todo.ID)
-	if b.Overdue == nil || len(b.Log) != 2 || b.Log[1].Kind != briefEventOverdue {
+	b, _ = s.tbriefs.OfTodo(s, todo.ID)
+	if b.Overdue == nil || len(b.Log) != 2 || b.Log[1].Kind != briefs.EventOverdue {
 		t.Fatalf("brief = %+v", b)
 	}
 	if open, _ := s.briefDigest(ctx, late, late.Add(-time.Hour), time.UTC); len(open) != 1 || !open[0].Overdue {
@@ -698,7 +634,7 @@ func TestBriefClockRaisesOverdueOnce(t *testing.T) {
 	if got, isErr := tool(t, s, "task_scope", map[string]any{"todo_id": todo.ID, "change": "still right, it needs the weekend's data", "why": "the data comes in on Monday", "expect_minutes": 600}); isErr {
 		t.Fatal(got)
 	}
-	b, _ = s.briefOfTodo(todo.ID)
+	b, _ = s.tbriefs.OfTodo(s, todo.ID)
 	if b.Overdue != nil || !b.DueAt.Equal(b.ClockAt.Add(30*time.Hour)) { // 600 min × 3
 		t.Fatalf("after the scope change: overdue %v, due %s (clock %s)", b.Overdue, b.DueAt, b.ClockAt)
 	}
@@ -722,12 +658,12 @@ func TestBriefReconstructedForOldTasks(t *testing.T) {
 	s.superviseTodo(ctx, todo.ID, "conv1", []string{"old logs are gone"}, 45)
 	f.setSessions("box", proto.Session{SessionID: "s9", MachineID: "box", Status: proto.StatusIdle})
 	mustDo(t, s.linkTodoAgent(ctx, todo.ID, "box", "s9", "migrate the logs", "/code", ""))
-	if _, ok := s.briefOfTodo(todo.ID); ok {
+	if _, ok := s.tbriefs.OfTodo(s, todo.ID); ok {
 		t.Fatal("it has a brief already")
 	}
 	s.superviseWatch(ctx, time.Now())
-	b, ok := s.briefOfTodo(todo.ID)
-	if !ok || !b.Reconstructed || b.Request != nil || b.StartedBy != briefByUnknown || b.Goal != "migrate the logs" ||
+	b, ok := s.tbriefs.OfTodo(s, todo.ID)
+	if !ok || !b.Reconstructed || b.Request != nil || b.StartedBy != briefs.ByUnknown || b.Goal != "migrate the logs" ||
 		b.Handover != "you are taking over a session that stopped half-way" || strings.Join(b.Criteria, "|") != "old logs are gone" ||
 		b.ExpectNow != 45 || !b.CreatedAt.Equal(todo.CreatedAt) {
 		t.Fatalf("brief = %+v, %v", b, ok)
@@ -751,9 +687,9 @@ func TestGoldenTaskDoneAgainstTheBrief(t *testing.T) {
 // criteria, and an overdue task with what to do about it.
 func TestGoldenSuperviseBrief(t *testing.T) {
 	golden(t, "supervise.brief", prompts.RenderSupervise(prompts.Supervise{Overdue: true, Entries: []prompts.SuperviseEntry{
-		{ID: "todo_1", Title: "接手登录修复", Kind: sigOverdue, Minutes: 1500, DoneWhen: []string{"PR 合并到 main"},
+		{ID: "todo_1", Title: "接手登录修复", Kind: supervisequeue.SigOverdue, Minutes: 1500, DoneWhen: []string{"PR 合并到 main"},
 			Asked: "登录页横屏会崩，周五前修好", AskedAt: "2026-11-03", Dropped: []string{"横屏有测试覆盖"}},
-		{ID: "todo_2", Title: "清理旧日志", Kind: sigReview, DoneWhen: []string{"旧日志已删除"}, Started: briefByAssistant, StartedWhy: "部署任务留下的尾巴"},
+		{ID: "todo_2", Title: "清理旧日志", Kind: supervisequeue.SigReview, DoneWhen: []string{"旧日志已删除"}, Started: briefs.ByAssistant, StartedWhy: "部署任务留下的尾巴"},
 	}}))
 }
 
@@ -764,12 +700,12 @@ func TestGoldenBriefFactsBriefs(t *testing.T) {
 		Briefs: []prompts.BriefTask{
 			{Date: "2026-11-03", Words: "登录页横屏会崩，周五前修好", Now: "测试补完了，等合并", Status: "not_done", Need: "要不要今天合并", Overdue: true,
 				Scope: []string{"不再要求横屏测试"}},
-			{Date: "2026-11-05", By: briefByAssistant, Goal: "清理旧日志", Now: "在做", Decide: true},
+			{Date: "2026-11-05", By: briefs.ByAssistant, Goal: "清理旧日志", Now: "在做", Decide: true},
 		},
 		BriefsDone: []prompts.BriefTask{
 			{Date: "2026-11-01", Words: "把周报整理一下", Now: "验收通过", Result: []prompts.BriefCriterion{{Criterion: "周报发到群里", State: "met"},
 				{Criterion: "附上数据表", State: "dropped", Change: "数据表下周才有"}, {Criterion: "配图", State: "unchecked"}}, AlsoDone: []string{"顺手修了模板"}},
-			{Date: "2026-11-02", By: briefByRoutine, Goal: "巡检", Now: "不做了", Cancelled: true},
+			{Date: "2026-11-02", By: briefs.ByRoutine, Goal: "巡检", Now: "不做了", Cancelled: true},
 		}}))
 }
 
@@ -804,7 +740,7 @@ func TestContinuationUsesAuthorizedScope(t *testing.T) {
 	if isErr || !strings.Contains(reply, "Effective criteria:") || !strings.Contains(reply, "Dropped criteria:") {
 		t.Fatalf("task_scope: %s", reply)
 	}
-	brief, _ := s.briefOfTodo(todo.ID)
+	brief, _ := s.tbriefs.OfTodo(s, todo.ID)
 	if _, err := s.startPlan(ctx, plan.ID, nil, false); err == nil || !strings.Contains(err.Error(), "scope of "+todo.ID+" changed") {
 		t.Fatalf("stale card start: %v", err)
 	}
@@ -844,10 +780,10 @@ func TestContinuationSurvivesEstimateUpdate(t *testing.T) {
 	todo := onlyTodo(s)
 	tasks := []PlanTask{{Title: "Continue", Machine: "box", Prompt: "Same inspection", Continues: todo.ID, ContinuesWhy: "Agent stopped"}}
 	mustDo(t, s.planBriefs(t.Context(), "", "conv1", tasks))
-	rev := tasks[0].Brief.scopeRevision()
+	rev := tasks[0].Brief.ScopeRevision()
 	// Quoting an operation in a schedule note grants no authority to carry it out.
 	b, err := s.applyScope(t.Context(), todo, scopeChange{By: "conv1", Expect: 42, Change: "Waiting for the merge report", Why: "More time needed"})
-	if err != nil || !b.scopeRevision().Equal(rev) || !b.ClockAt.After(rev) || b.Log[len(b.Log)-1].Kind != briefEventEstimate {
+	if err != nil || !b.ScopeRevision().Equal(rev) || !b.ClockAt.After(rev) || b.Log[len(b.Log)-1].Kind != briefs.EventEstimate {
 		t.Fatalf("estimate changed authorized scope: %+v, %v", b, err)
 	}
 	if err := s.checkContinuationScope(&tasks[0]); err != nil || tasks[0].ExpectMinutes != 42 {
@@ -857,40 +793,7 @@ func TestContinuationSurvivesEstimateUpdate(t *testing.T) {
 	if failed || !strings.Contains(got, "scope_revision: "+rev.Format(time.RFC3339Nano)) {
 		t.Fatalf("todo_get: %s", got)
 	}
-	if _, err = s.applyScope(t.Context(), todo, scopeChange{By: "conv1", Change: "Send the release note to the customers", DoneWhen: []string{"Send the release note to the customers"}, Expect: 42}); err == nil {
-		t.Fatal("adding an owner-only criterion needs owner approval")
-	}
-}
-
-// Decision rights: merging and deploying work the owner ordered is the
-// supervisor's, so a scope may add it without asking, unless the owner's words on record hold it off. Speaking for the
-// owner to others is theirs, unless their words on record already say it. A lead hands an owner's step to the main
-// conversation; only the main conversation asks the owner.
-func TestScopeRiskFollowsDecisionRights(t *testing.T) {
-	for _, c := range []struct {
-		text, known string
-		want        string
-	}{
-		{"deploy it to production", "", ""},
-		{"merge the PR and release it", "fix the crash", ""},
-		{"send the release note to the customers", "", "send"},
-		{"send the release note to the customers", "the owner: send the release note to the customers when it ships", ""},
-		{"merge the PR", "do not merge; stop at a PR", "merge"},
-		{"delete the old exports", "", "delete"},
-	} {
-		if got := strings.Join(scopeRisk(c.text, c.known), ","); got != c.want {
-			t.Errorf("scopeRisk(%q, %q) = %q, want %q", c.text, c.known, got, c.want)
-		}
-	}
-	s, _ := newQuietService(t)
-	setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "conv1", []string{"lead1"} })
-	ctx := context.Background()
-	if got := s.ownerStepRoute(ctx, "conv1"); !strings.Contains(got, "ask_user") {
-		t.Errorf("the main conversation's route: %s", got)
-	}
-	if got := s.ownerStepRoute(ctx, "lead1"); !strings.Contains(got, "main conversation") || strings.Contains(got, "ask_user") {
-		t.Errorf("a lead's route: %s", got)
-	}
+	// Wording no longer blocks a scope edit; the estimate revision checks above still hold.
 }
 
 // An estimate change is logged as an estimate, which authorizes nothing new, and still reaches the owner in the next
@@ -908,13 +811,13 @@ func TestEstimateChangeReachesTheDigestAndLessons(t *testing.T) {
 	if isErr || !strings.Contains(got, "the owner sees it in the next digest") {
 		t.Fatalf("task_scope: %s", got)
 	}
-	b, _ := s.briefOfTodo(todo.ID)
-	if last := b.Log[len(b.Log)-1]; last.Kind != briefEventEstimate || b.ExpectNow != 90 {
+	b, _ := s.tbriefs.OfTodo(s, todo.ID)
+	if last := b.Log[len(b.Log)-1]; last.Kind != briefs.EventEstimate || b.ExpectNow != 90 {
 		t.Fatalf("not logged as an estimate: %+v", b)
 	}
 	_, err := s.rescope(context.Background(), todoNow(s, todo.ID), "conv1", "conv1", "agent_send", nil, 120)
 	mustDo(t, err)
-	if b, _ = s.briefOfTodo(todo.ID); b.ExpectNow != 120 || b.Log[len(b.Log)-1].Kind != briefEventEstimate || b.Log[len(b.Log)-1].Change != "" {
+	if b, _ = s.tbriefs.OfTodo(s, todo.ID); b.ExpectNow != 120 || b.Log[len(b.Log)-1].Kind != briefs.EventEstimate || b.Log[len(b.Log)-1].Change != "" {
 		t.Fatalf("agent_send's estimate: %+v", b)
 	}
 	now := time.Now()
@@ -951,8 +854,8 @@ func TestReceiptListsTheBriefsCriteria(t *testing.T) {
 		}
 		return receipt.State == "done"
 	})
-	if len(receipt.Criteria) != 2 || receipt.Criteria[0].Criterion != "PR 合并到 master" || receipt.Criteria[0].State != criterionMet ||
-		receipt.Criteria[0].Evidence != "pull/12 merged" || receipt.Criteria[1].State != criterionUnchecked || receipt.CriteriaMore != 0 {
+	if len(receipt.Criteria) != 2 || receipt.Criteria[0].Criterion != "PR 合并到 master" || receipt.Criteria[0].State != "met" ||
+		receipt.Criteria[0].Evidence != "pull/12 merged" || receipt.Criteria[1].State != "unchecked" || receipt.CriteriaMore != 0 {
 		t.Fatalf("receipt = %+v", receipt)
 	}
 	before := len(posts())
@@ -976,36 +879,17 @@ func TestReceiptListsTheBriefsCriteria(t *testing.T) {
 	if strings.Contains(card, "未达成") {
 		t.Errorf("every criterion was met, yet the card names a shortfall:\n%s", card)
 	}
-	if brief, ok := s.briefOfTodo(todo.ID); !ok || brief.Result == nil || brief.Result.Todo != todo.ID || len(brief.Result.Criteria) != 2 ||
-		brief.Result.Criteria[0].State != criterionMet || brief.Result.Criteria[1].State != criterionMet ||
+	if brief, ok := s.tbriefs.OfTodo(s, todo.ID); !ok || brief.Result == nil || brief.Result.Todo != todo.ID || len(brief.Result.Criteria) != 2 ||
+		brief.Result.Criteria[0].State != "met" || brief.Result.Criteria[1].State != "met" ||
 		len(brief.Result.AlsoDone) != 1 {
 		t.Fatalf("the task's result was not kept for its page: %+v", brief.Result)
 	}
 	// A decision's card is about what to choose: it names no result.
 	if a := askOf(s, todo.ID); a != nil {
 		decide := *a
-		decide.Outcome = outcomeDecide
+		decide.Outcome = acceptance.OutcomeDecide
 		if raw, _ := json.Marshal(s.conclusionCard(ctx, todoNow(s, todo.ID), decide)); strings.Contains(string(raw), "PR 合并到 master") {
 			t.Errorf("a decision's card lists the result:\n%s", raw)
 		}
-	}
-}
-
-// The card's one line for a shortfall: only criteria not met, the first three and how many more; nothing when all
-// were met or only some were not checked (#10380).
-func TestNotMetLine(t *testing.T) {
-	r := &BriefResult{Criteria: []BriefCriterion{{Criterion: "PR merged", State: criterionMet},
-		{Criterion: "a test covers it", State: criterionNotMet}, {Criterion: "changelog", State: criterionUnchecked}}}
-	if got, want := notMetLine(i18n.En, r), "**Not met**: a test covers it"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-	for _, c := range []string{"b", "c", "d", "e"} {
-		r.Criteria = append(r.Criteria, BriefCriterion{Criterion: c, State: criterionNotMet})
-	}
-	if got, want := notMetLine(i18n.En, r), "**Not met**: a test covers it; b; c and 2 more"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-	if notMetLine(i18n.En, nil) != "" || notMetLine(i18n.En, &BriefResult{Criteria: []BriefCriterion{{Criterion: "x", State: criterionUnchecked}}}) != "" {
-		t.Fatal("a line with nothing missed")
 	}
 }

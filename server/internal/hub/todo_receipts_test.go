@@ -195,7 +195,7 @@ func TestTodoAnswerCutOffStaysUnknown(t *testing.T) {
 // extension's report cannot add it.
 func TestTodoAsksFeatureWhileEveryManagerNamesIt(t *testing.T) {
 	h, _, a, b, _, _ := todoViewHub(t)
-	listed := func() bool { return slices.Contains(h.features(), featureTodoAsks) }
+	listed := func() bool { return slices.Contains(h.features(), assistantwire.CapabilityTodoAsks) }
 	if listed() {
 		t.Fatal("listed before any manager named it")
 	}
@@ -213,8 +213,8 @@ func TestTodoAsksFeatureWhileEveryManagerNamesIt(t *testing.T) {
 	}
 
 	r := newTestHub(t)
-	r.keepExtReport(assistantwire.AssistantID, &extwire.Report{Features: []string{featureTodoAsks, "fa"}})
-	if f := r.features(); slices.Contains(f, featureTodoAsks) || !slices.Contains(f, "fa") {
+	r.keepExtReport(assistantwire.AssistantID, &extwire.Report{Features: []string{assistantwire.CapabilityTodoAsks, "fa"}})
+	if f := r.features(); slices.Contains(f, assistantwire.CapabilityTodoAsks) || !slices.Contains(f, "fa") {
 		t.Fatalf("a report decided todo_asks: %v", f)
 	}
 }

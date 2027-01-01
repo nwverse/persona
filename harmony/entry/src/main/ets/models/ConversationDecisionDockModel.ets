@@ -255,16 +255,24 @@ export class ConversationDecisionDockModel {
       const space = this.expandedComposer() || this.assistantDockVisible && resting ? this.compactDraftSpace : undefined;
       const stack = space && this.stackedAgentDraft();
       // The native Agent tray has two units of bottom padding when its keyboard is closed.
+      const ui: UIContext | undefined = this.getUIContext();
       const top = stack ? Math.max(0, Tokens.fine - (this.environment.keyboardHeightPx > 0 ? 0 : 2) -
-        (this.getUIContext()?.px2vp(this.restingStrokePx()) ?? 0)) : Tokens.gap;
-      return { left: side, right: side, top: top, bottom: (resting || this.expandedComposer() ? Tokens.gap : Tokens.footer) + (space?.bottomLift ?? 0) };
+        (ui?.px2vp(this.restingStrokePx()) ?? 0)) : Tokens.gap;
+      const baseBottom = (resting || this.expandedComposer() ? Tokens.gap : Tokens.footer) + (space?.bottomLift ?? 0);
+      const bottom = (resting || this.expandedComposer()) && typeof this.environment.unfoldedComposerBottomVp === 'function'
+        ? this.environment.unfoldedComposerBottomVp(baseBottom, ui ? (px: number): number => ui.px2vp(px) : undefined)
+        : baseBottom;
+      return { left: side, right: side, top: top, bottom: bottom };
     } catch (_) { return { left: Tokens.inset, right: Tokens.inset, top: Tokens.gap, bottom: Tokens.gap }; }
   }
   verticalActions(): boolean {
     // The tools are icon buttons with vp touch targets. Only wrap when their actual slots cannot fit.
     if (this.composerWidth < Tokens.composerNarrowActions) return true;
     const middle = this.composerColumns() - this.leftColumns() - this.sendColumns();
-    return this.expandedComposer() && middle * this.composerWidth / this.composerColumns() < Tokens.page;
+    const minMiddle = !this.orderedComposerTools.length && this.composerPinned('core/composer.model')
+      ? Tokens.touch
+      : Tokens.page;
+    return this.expandedComposer() && middle * this.composerWidth / this.composerColumns() < minMiddle;
   }
   // The native grid keeps one editor mounted in both layouts. Pixel columns place each
   // control at its measured target even when it is wider than one twelfth of a phone.

@@ -136,7 +136,7 @@ func TestShouldAutoEscalateAndAutoStartTierBoundaries(t *testing.T) {
 	}
 }
 
-func TestCheckAgentTierAdmissionAndShallowLookupGuard(t *testing.T) {
+func TestCheckAgentTierAdmissionAndShallowLookupHint(t *testing.T) {
 	// L1 blocks automatic kind="agent" proposals unless an escape hatch applies.
 	if err := CheckAgentTierAdmission(assistantwire.ResponseTierDirectReply, "agent", "Inspect code and logs", "", "/repo", false, false, false); err == nil {
 		t.Fatal("expected L1 kind=agent to be rejected")
@@ -161,21 +161,45 @@ func TestCheckAgentTierAdmissionAndShallowLookupGuard(t *testing.T) {
 		t.Fatalf("owner-instructed L1 agent unexpectedly rejected: %v", err)
 	}
 
-	// Shallow lookup-only agent instructions are rejected even under L2 or legacy empty response_tier.
+	// Shallow lookup-only instructions are no longer rejected under L2 or legacy empty response_tier:
+	// admission passes and the keyword hint is returned instead.
 	for _, shallow := range []string{
 		"Search the knowledge base and draft a reply about the expense policy",
 		"帮我查一下知识库和聊天记录，然后起草回复告诉他结果",
 		"ナレッジベースを検索して返信を作成してください",
 	} {
-		if err := CheckAgentTierAdmission(assistantwire.ResponseTierAgentEligible, "agent", shallow, "", "", false, false, false); err == nil {
-			t.Errorf("expected shallow lookup instruction %q to be rejected", shallow)
+		if err := CheckAgentTierAdmission(assistantwire.ResponseTierAgentEligible, "agent", shallow, "", "", false, false, false); err != nil {
+			t.Errorf("shallow lookup instruction %q must start with a hint, got rejection: %v", shallow, err)
 		}
-		if err := CheckAgentTierAdmission("", "agent", shallow, "", "", false, false, false); err == nil {
-			t.Errorf("expected legacy shallow lookup instruction %q to be rejected", shallow)
+		if hint := ShallowLookupAgentHint(assistantwire.ResponseTierAgentEligible, "agent", shallow, "", "", false, false, false); hint == "" {
+			t.Errorf("expected shallow lookup hint for %q", shallow)
+		}
+		if err := CheckAgentTierAdmission("", "agent", shallow, "", "", false, false, false); err != nil {
+			t.Errorf("legacy shallow lookup instruction %q must start with a hint, got rejection: %v", shallow, err)
+		}
+		if hint := ShallowLookupAgentHint("", "agent", shallow, "", "", false, false, false); hint == "" {
+			t.Errorf("expected shallow lookup hint for legacy tier %q", shallow)
 		}
 	}
 
-	// Real multi-step / code / log / script / artifact / legacy neutral instructions are accepted.
+	// Padded or uppercase kind is normalized before matching: a stored suggestion like " agent "
+	// still gets the hint instead of being silently skipped.
+	for _, padded := range []string{" agent ", "AGENT", "\tagent\n"} {
+		if hint := ShallowLookupAgentHint(assistantwire.ResponseTierAgentEligible, padded,
+			"Search the knowledge base and draft a reply", "", "", false, false, false); hint == "" {
+			t.Errorf("expected hint for normalized kind %q", padded)
+		}
+	}
+
+	// The hint stays out of escape-hatch and explicit-cwd paths.
+	if hint := ShallowLookupAgentHint(assistantwire.ResponseTierAgentEligible, "agent", "Search the knowledge base", "sess-1", "", false, false, false); hint != "" {
+		t.Errorf("continuation must not carry the shallow hint: %q", hint)
+	}
+	if hint := ShallowLookupAgentHint(assistantwire.ResponseTierAgentEligible, "agent", "Search the knowledge base", "", "/repo", false, false, false); hint != "" {
+		t.Errorf("explicit cwd must not carry the shallow hint: %q", hint)
+	}
+
+	// Real multi-step / code / log / script / artifact / legacy neutral instructions are accepted without a hint.
 	for _, deep := range []string{
 		"Inspect the request and report the result",
 		"查一下报价单",
@@ -185,6 +209,9 @@ func TestCheckAgentTierAdmissionAndShallowLookupGuard(t *testing.T) {
 	} {
 		if err := CheckAgentTierAdmission(assistantwire.ResponseTierAgentEligible, "agent", deep, "", "", false, false, false); err != nil {
 			t.Errorf("unexpectedly rejected valid agent instruction %q: %v", deep, err)
+		}
+		if hint := ShallowLookupAgentHint(assistantwire.ResponseTierAgentEligible, "agent", deep, "", "", false, false, false); hint != "" {
+			t.Errorf("deep instruction %q unexpectedly got hint %q", deep, hint)
 		}
 	}
 }
@@ -243,6 +270,14 @@ func TestChatSessionReuseTrackerSelectionAndHealth(t *testing.T) {
 	cand, ok := SelectReusableChatSession(items, "b", "lark\x00lark:c1", "m1", now, 20*time.Minute, MaxSameChatSessionReuses, nil, nil, &tracker, &brakes, inspect)
 	if !ok || cand.SourceItemID() != "a" || cand.SessionID() != "twin-a" {
 		t.Fatalf("SelectReusableChatSession = (%+v, %v), want item a / twin-a", cand, ok)
+	}
+
+	for _, machine := range []string{"m2", ""} {
+		previous := items["a"]
+		previous.machine = machine
+		if _, ok := SelectReusableChatSession(map[string]mockItem{"a": previous}, "b", previous.chatKey, "m1", now, 20*time.Minute, MaxSameChatSessionReuses, nil, nil, &tracker, &brakes, inspect); ok {
+			t.Fatalf("reused session from %q on m1", machine)
+		}
 	}
 
 	// Reservation prevents a second concurrent adopter from selecting the same session.

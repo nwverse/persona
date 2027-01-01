@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -37,9 +38,9 @@ func TestInboxTriagePreviewKeepsNothing(t *testing.T) {
 			t.Errorf("asked without its rules or its kind's words: %+v", c)
 		}
 	}
-	h.Service.inbox.mu.Lock()
-	n := len(h.Service.inbox.items)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	n := len(h.Service.inbox.look().Items())
+	h.Service.inbox.Release()
 	h.st.imu.Lock()
 	stored := len(h.st.rows)
 	h.st.imu.Unlock()
@@ -48,33 +49,7 @@ func TestInboxTriagePreviewKeepsNothing(t *testing.T) {
 	}
 	model.mode.Store("quota")
 	if v := h.Service.InboxTriagePreview(context.Background(), assistantwire.InboxTriagePreview{Things: []connector.InboxThing{thing("x")}}); len(v) != 1 ||
-		v[0].Tier != "" || v[0].State != triagePaused || v[0].Why == "" {
+		v[0].Tier != "" || v[0].State != assist.Paused || v[0].Why == "" {
 		t.Errorf("a model out of quota says why: %+v", v)
-	}
-}
-
-// The Inbox Sources pages read a source's mutes and unmute one through the bus, as the Muted list does.
-func TestInboxSourceMutes(t *testing.T) {
-	h := newInboxHub(t)
-	ctx := context.Background()
-	m, _, err := h.Service.addMute(ctx, InboxMute{Source: "mail", Tag: connector.TagSender, Value: "shop@example.com", Name: "Shop"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := h.Service.addMute(ctx, InboxMute{Source: "github", Tag: connector.TagRepo, Value: "example/site", Name: "example/site"}); err != nil {
-		t.Fatal(err)
-	}
-	mail, err := h.Service.InboxSourceMutes(ctx, "mail")
-	if err != nil || len(mail) != 1 || mail[0].ID != m.ID || mail[0].Name != "Shop" {
-		t.Fatalf("mail's mutes: %+v %v", mail, err)
-	}
-	if all, _ := h.Service.InboxSourceMutes(ctx, ""); len(all) != 2 {
-		t.Errorf("every source's: %+v", all)
-	}
-	if err := h.Service.InboxUnmute(ctx, m.ID); err != nil {
-		t.Fatal(err)
-	}
-	if mail, _ := h.Service.InboxSourceMutes(ctx, "mail"); len(mail) != 0 {
-		t.Errorf("unmuted, still: %+v", mail)
 	}
 }

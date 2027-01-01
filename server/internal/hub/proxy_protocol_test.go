@@ -22,6 +22,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proxyproto"
 )
@@ -196,9 +198,9 @@ func prepareProxyTestHub(t *testing.T, pp *ProxyProtocolConfig) (*Hub, *syncBuff
 	logs := &syncBuffer{}
 	h.logger = log.New(logs, "", 0)
 	h.cfg.Security = SecurityConfig{AuthFailures: 2, ProxyProtocol: pp}
-	h.cfg.Admin = AdminConfig{Access: accessCIDRs, CIDRs: []string{"192.0.2.0/24"}}
+	h.cfg.Admin = httpauth.AdminConfig{Access: httpauth.AccessCIDRs, CIDRs: []string{"192.0.2.0/24"}}
 	h.admin.container = func() bool { return false }
-	h.admin.prefixes = func() []ifacePrefix { return []ifacePrefix{} }
+	h.admin.prefixes = func() []httpauth.InterfacePrefix { return []httpauth.InterfacePrefix{} }
 	h.devtok.onLink = func() []netip.Prefix { return []netip.Prefix{} }
 	web := filepath.Join(h.cfg.dir, "web")
 	requireNoError(t, os.MkdirAll(filepath.Join(web, "admin"), 0o755))
@@ -430,27 +432,27 @@ func TestProxyProtocolPublicAdminScope(t *testing.T) {
 		url     string
 		inScope bool
 	}{
-		{"loopback", accessLoopback, nil, "https://example.com/admin", false},
-		{"lan", accessLAN, nil, "https://example.com/admin", false},
-		{"any with TLS", accessAny, nil, "https://example.com/admin", true},
-		{"any on plaintext", accessAny, nil, "http://example.com/admin", false},
-		{"matching CIDR", accessCIDRs, []string{clientRange}, "https://example.com/admin", true},
-		{"different CIDR", accessCIDRs, []string{"192.0.2.0/24"}, "https://example.com/admin", false},
+		{"loopback", httpauth.AccessLoopback, nil, "https://example.com/admin", false},
+		{"lan", httpauth.AccessLAN, nil, "https://example.com/admin", false},
+		{"any with TLS", httpauth.AccessAny, nil, "https://example.com/admin", true},
+		{"any on plaintext", httpauth.AccessAny, nil, "http://example.com/admin", false},
+		{"matching CIDR", httpauth.AccessCIDRs, []string{clientRange}, "https://example.com/admin", true},
+		{"different CIDR", httpauth.AccessCIDRs, []string{"192.0.2.0/24"}, "https://example.com/admin", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newPublicTestHub(t)
-			h.cfg.Admin = AdminConfig{Access: tc.access, CIDRs: tc.cidrs}
+			h.cfg.Admin = httpauth.AdminConfig{Access: tc.access, CIDRs: tc.cidrs}
 			h.cfg.Security.TrustedCIDRs = []string{clientRange}
 			r := httptest.NewRequest(http.MethodGet, tc.url, nil)
 			r.RemoteAddr = net.JoinHostPort(clientIP, "50000")
-			requireThat(t, h.adminLANSource(r), "direct trusted source is outside the admin LAN")
+			requireThat(t, h.adminCore().LANSource(r), "direct trusted source is outside the admin LAN")
 			r = r.WithContext(context.WithValue(r.Context(), publicProxyKey{}, true))
-			requireEqual(t, h.adminInScope(r), tc.inScope, "adminInScope")
-			requireThat(t, !h.adminLANSource(r), "relayed source is exempt from shared public admin limits")
-			requireThat(t, h.adminCanSetup(r) == (tc.access == accessCIDRs && tc.inScope), "setup must require an explicit CIDR match")
-			if tc.access == accessCIDRs && tc.inScope {
+			requireEqual(t, h.adminCore().InScope(r), tc.inScope, "adminInScope")
+			requireThat(t, !h.adminCore().LANSource(r), "relayed source is exempt from shared public admin limits")
+			requireThat(t, h.adminCore().CanSetup(r) == (tc.access == httpauth.AccessCIDRs && tc.inScope), "setup must require an explicit CIDR match")
+			if tc.access == httpauth.AccessCIDRs && tc.inScope {
 				r.Header.Set("X-Forwarded-For", "192.0.2.7")
-				requireThat(t, !h.adminInScope(r), "an out-of-scope forwarding address did not narrow access")
+				requireThat(t, !h.adminCore().InScope(r), "an out-of-scope forwarding address did not narrow access")
 			}
 		})
 	}
@@ -459,7 +461,7 @@ func TestProxyProtocolPublicAdminScope(t *testing.T) {
 func TestProxyProtocolPublicMemberForwarding(t *testing.T) {
 	center := newPublicTestHub(t)
 	clientIP := ip4(10, 20, 30, 7)
-	center.mesh.centerAPI.Store(center.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	center.mesh.centerAPI.Store(center.requestAuth().Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -476,9 +478,9 @@ func TestProxyProtocolPublicMemberForwarding(t *testing.T) {
 	}
 	member := newPublicTestHub(t)
 	centerID := center.hubID()
-	member.peerComponent().SetRunningGroup(true, meshGroup{Center: centerID})
-	member.peerComponent().SetLink(centerID, &peerLink{Ctx: t.Context(), Proxy: linkProxy})
-	member.mesh.view.Store(newTopologyView(member.hubID(), map[string]*topologyViewHub{centerID: {Reachable: true, Next: centerID}}))
+	member.peerComponent().SetRunningGroup(true, federation.Group{Center: centerID})
+	member.peerComponent().SetLink(centerID, &federation.Link{Ctx: t.Context(), Proxy: linkProxy})
+	member.mesh.view.Store(federation.NewTopologyView(member.hubID(), map[string]*federation.ViewHub{centerID: {Reachable: true, Next: centerID}}))
 	r := httptest.NewRequest(http.MethodGet, "https://example.com/api/v1/machines", nil)
 	r.RemoteAddr = net.JoinHostPort(clientIP, "50000")
 	r.Header.Set("Authorization", "Bearer "+center.cfg.Token)

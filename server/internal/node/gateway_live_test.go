@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -188,7 +189,7 @@ func liveProvider(t *testing.T) (proto.ManagedLauncher, *url.URL) {
 		t.Skipf("launcher %s: not a managed claude provider here", name)
 	}
 	up, err := url.Parse(envValue(resp.Env, "ANTHROPIC_BASE_URL"))
-	if err != nil || up.Host == "" || anthropicEndpoint(up.String()) {
+	if err != nil || up.Host == "" || modelswitch.AnthropicEndpoint(up.String()) {
 		t.Skipf("launcher %s: no gateway Base URL", name)
 	}
 	if token := envValue(resp.Env, "ANTHROPIC_AUTH_TOKEN"); token != "" {
@@ -199,9 +200,9 @@ func liveProvider(t *testing.T) (proto.ManagedLauncher, *url.URL) {
 	l.Headers = envValue(resp.Env, "ANTHROPIC_CUSTOM_HEADERS")
 	l.Model = os.Getenv("GATEWAYLIVE_MODEL")
 	if l.Model == "" {
-		l.Model = strings.TrimSuffix(envValue(resp.Env, "ANTHROPIC_MODEL"), oneMillionSuffix)
+		l.Model = strings.TrimSuffix(envValue(resp.Env, "ANTHROPIC_MODEL"), modelswitch.OneMillionSuffix)
 	}
-	if l.Model == "" || isTierAlias(l.Model) {
+	if l.Model == "" || modelswitch.IsTierAlias(l.Model) {
 		t.Skipf("launcher %s names no model of its gateway: set GATEWAYLIVE_MODEL", name)
 	}
 	return l, up
@@ -273,18 +274,18 @@ func gatewayLiveSetup(t *testing.T) *gatewayLive {
 
 // run is `personad launch` of l with args as Launch builds it, without the node: the provider's environment over the
 // inherited one (its clear list, ENABLE_TOOL_SEARCH among it when the provider sets one), its settings env as the
-// --settings a start passes, and, with guard, a tier alias on the command line mapped (gatewayModelArgs). It answers
+// --settings a start passes, and, with guard, a tier alias on the command line mapped (modelswitch.GatewayModelArgsFor). It answers
 // claude's result and the requests the edge saw.
 func (g *gatewayLive) run(l proto.ManagedLauncher, env map[string]string, guard bool, args ...string) (map[string]any, []edgeRequest) {
 	g.t.Helper()
-	list := envList(env)
-	settings, _ := json.Marshal(map[string]any{"env": unpinnedOutput(pinnedEnv(env)), "enableArtifact": false})
+	list := modelswitch.EnvList(env)
+	settings, _ := json.Marshal(map[string]any{"env": modelswitch.UnpinnedOutput(modelswitch.PinnedEnv(env)), "enableArtifact": false})
 	file := filepath.Join(g.scratch, "settings.json")
 	if err := os.WriteFile(file, settings, 0o600); err != nil {
 		g.t.Fatal(err)
 	}
 	if guard {
-		args = gatewayModelArgs(args, list, func(msg string) { g.t.Log("personad launch: " + msg) })
+		args = modelswitch.GatewayModelArgsFor(args, list, false, func(msg string) { g.t.Log("personad launch: " + msg) })
 	}
 	argv := append([]string{"-p", "Reply with OK only.", "--output-format", "json", "--settings", file}, args...)
 	if mcp := os.Getenv("GATEWAYLIVE_MCP"); mcp != "" {
@@ -294,7 +295,7 @@ func (g *gatewayLive) run(l proto.ManagedLauncher, env map[string]string, guard 
 	defer cancel()
 	cmd := exec.CommandContext(ctx, g.claude, argv...)
 	cmd.Dir = g.cwd
-	cmd.Env = append(withoutEnv(g.base, withProviderToolSearch(envClearFor(l), list)), list...)
+	cmd.Env = append(modelswitch.WithoutEnv(g.base, modelswitch.WithProviderToolSearch(modelswitch.EnvClearFor(l), list)), list...)
 	g.edge.mu.Lock()
 	before := len(g.edge.seen)
 	g.edge.mu.Unlock()
@@ -316,7 +317,7 @@ func TestGatewayToolSearchLive(t *testing.T) {
 
 	// As before #10365: the process carries tool search on, and so does its settings env. The edge refuses, and the
 	// words are what the node resends once and the hub gives tool_search_unsupported.
-	before := providerEnv(l, "", "", false)
+	before := modelswitch.ProviderEnv(l, "", "", false)
 	before[toolSearchEnv] = "true"
 	r, seen := g.run(l, before, false)
 	refused := 0
@@ -333,7 +334,7 @@ func TestGatewayToolSearchLive(t *testing.T) {
 	}
 
 	// The provider's environment now: tool search off over the inherited true, every tool up front, nothing refused.
-	env := providerEnv(l, "", "", false)
+	env := modelswitch.ProviderEnv(l, "", "", false)
 	if env[toolSearchEnv] != "false" {
 		t.Fatalf("providerEnv %s=%q", toolSearchEnv, env[toolSearchEnv])
 	}
@@ -350,7 +351,7 @@ func TestGatewayToolSearchLive(t *testing.T) {
 
 	// --model opus: before, the Opus tier variable held the provider's Opus field ("opus") and the gateway was asked for
 	// "opus" (404 on a real one); now the provider's own model.
-	old := providerEnv(l, "", "", false)
+	old := modelswitch.ProviderEnv(l, "", "", false)
 	old["ANTHROPIC_DEFAULT_OPUS_MODEL"] = "opus"
 	if _, seen = g.run(l, old, false, "--model", "opus"); len(seen) == 0 || seen[0].model != "opus" {
 		t.Fatalf("as before: the gateway was asked for %+v, want \"opus\"", seen)
@@ -361,7 +362,7 @@ func TestGatewayToolSearchLive(t *testing.T) {
 		t.Fatal("--model opus: no request reached the edge")
 	}
 	for _, s := range seen {
-		if isTierAlias(strings.TrimSuffix(s.model, oneMillionSuffix)) {
+		if modelswitch.IsTierAlias(strings.TrimSuffix(s.model, modelswitch.OneMillionSuffix)) {
 			t.Fatalf("--model opus: the gateway was asked for %q", s.model)
 		}
 	}

@@ -34,6 +34,20 @@ func EntryIDs(entries []proto.AssistantEntry) []string {
 	return out
 }
 
+// FilterDeliveredIDs keeps only ids that were actually delivered, preserving order.
+func FilterDeliveredIDs(ids, delivered []string) []string {
+	if len(ids) == 0 || len(delivered) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if slices.Contains(delivered, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // MemoryExecutor keeps the historical "any" unless applicability checks are on and the
 // entry carries a triple; then the actual receiving role is reported.
 func MemoryExecutor(e proto.AssistantEntry, check bool, role string) string {
@@ -44,10 +58,10 @@ func MemoryExecutor(e proto.AssistantEntry, check bool, role string) string {
 }
 
 // EntryApplicable checks an extension entry's applicability triple. Ledger entries and
-// the switch-off path are unchanged; unknown facts fail open inside Allows.
-func EntryApplicable(e proto.AssistantEntry, check bool, place [4]string, main bool, role string, now time.Time, todoClosed func(string) bool) bool {
+// the switch-off path are unchanged; an unresolved to-do reference fails closed inside Allows.
+func EntryApplicable(e proto.AssistantEntry, check bool, place [4]string, main bool, role string, now time.Time, todoState func(string) int) bool {
 	return !check || !strings.HasPrefix(string(e.ID), ExtensionEntryIDPrefix) ||
-		Allows(e.Where, e.Who, e.When, place, main, role, now, todoClosed)
+		Allows(e.Where, e.Who, e.When, place, main, role, now, todoState)
 }
 
 // OnTopic reports whether every information category is known and carried by
@@ -72,6 +86,34 @@ func HandoffRulesOn(applicability, handoff bool) bool {
 	return applicability && handoff
 }
 
+// ResolveHandoffProject chooses the project coordinate for worker memory in
+// precedence order: an explicit task project, a unique project matched from
+// the task directory, then the dispatching leader's bound project. The
+// inherited slug is accepted only when validate confirms it is a live,
+// non-sensitive, worker-shareable project; callers never guess.
+func ResolveHandoffProject(explicit, dirSlug, leaderSlug string, validate func(string) bool) string {
+	if slug := strings.TrimSpace(explicit); slug != "" {
+		return slug
+	}
+	if slug := strings.TrimSpace(dirSlug); slug != "" {
+		return slug
+	}
+	leaderSlug = strings.TrimSpace(leaderSlug)
+	if leaderSlug != "" && validate != nil && validate(leaderSlug) {
+		return leaderSlug
+	}
+	return ""
+}
+
+// HandoffTodoProjectAllowed reports whether the live todo's project permits
+// the handoff coordinate. An empty todo project is the legacy case and allows
+// directory/leader inheritance; a named todo project must match the resolved
+// task project.
+func HandoffTodoProjectAllowed(todoProject, taskProject string) bool {
+	todoProject = strings.TrimSpace(todoProject)
+	return todoProject == "" || todoProject == strings.TrimSpace(taskProject)
+}
+
 // UniqueProjectSlug is the one distinct non-empty project slug among a task
 // directory's matches. No match, or more than one distinct project, returns ""
 // so assembly fails open instead of choosing one arbitrarily. Repeated copies
@@ -93,6 +135,26 @@ func UniqueProjectSlug(slugs []string) string {
 		}
 	}
 	return found
+}
+
+// HandoffRuleIDs are the assembler ids of the extension's standing entries, the dispatch rule channel.
+func HandoffRuleIDs(ext []Entry) []string {
+	var ids []string
+	for _, e := range ext {
+		if e.IsStanding() {
+			ids = append(ids, ExtensionEntryIDPrefix+e.ID())
+		}
+	}
+	return ids
+}
+
+// HandoffTextBytes is the UTF-8 byte total of selected dispatch entry text, including provenance tails.
+func HandoffTextBytes(entries []proto.AssistantEntry) int {
+	total := 0
+	for _, e := range entries {
+		total += len(e.Text)
+	}
+	return total
 }
 
 // PartitionHandoff splits entries into the standing-rule channel and the fact
@@ -152,19 +214,12 @@ func MergeIDs(groups ...[]string) []string {
 
 func SharedOpening(entries []Entry, lang string) []proto.AssistantEntry {
 	var out []proto.AssistantEntry
-	seen := map[string]bool{}
+
 	for _, e := range entries {
 		row := e.Assistant(lang)
-		row.Text = FactLine(row.Text)
-		key := strings.ToLower(strings.Join(strings.Fields(row.Text), " "))
-		if seen[key] || len(RenderEntries(append(out, row), lang)) > HandoffFactMax {
-			continue
-		}
-		seen[key] = true
+		row.Text = FactLine(e.PromptText(lang))
 		out = append(out, row)
-		if len(out) == FactCount {
-			break
-		}
+
 	}
 	return out
 }

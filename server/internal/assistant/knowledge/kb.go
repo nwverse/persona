@@ -272,7 +272,7 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 			return nil, err
 		}
 		e := &kb.Engine{Store: st, Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, RecordingDaysFunc: c.host.RecordingTextDaysNow, AudioDaysFunc: c.host.RecordingAudioDaysNow, MinutesDaysFunc: c.host.MinutesDaysNow, ExtraDirs: kbReadDirs(set.ExtraDirs), LexiconDir: c.kb.dir, AliasExpand: set.AliasExpand,
-			Selection: c.kbSelectionNow, TopicsOn: c.host.TopicsNow}
+			Selection: c.kbSelectionNow, ConsentSelection: c.historySelection, TopicsOn: c.host.TopicsNow}
 		e.ArchiveFence = c.archiveFence()
 		k.cur.Store(&Opened{eng: e, set: set})
 		return e, nil
@@ -312,7 +312,7 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 	// Retries: the steps' backoffs carry over to the engine after this one (the hub's settings changed; #4247).
 	e := &kb.Engine{Store: k.store, Retries: &k.retries, Model: kbCounted("kb", c.kbModel("kb")), ModelFor: func(id string) kb.Model { return kbCounted(id, c.kbModel(id)) },
 		Owner: c.host.Owner(ctx), Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, HandleKey: k.key, Index: c.kbIndexEntity, Unindex: c.kbUnindex, RecordingDaysFunc: c.host.RecordingTextDaysNow, AudioDaysFunc: c.host.RecordingAudioDaysNow, MinutesDaysFunc: c.host.MinutesDaysNow, TranscriptionReady: c.host.TranscriptionReadyCached, EarlierMeetingsInAnswers: true, Changed: c.kbChanged, MineObserved: c.kbObserveOwner,
-		Selection: c.kbSelectionNow, TopicsOn: c.host.TopicsNow, AliasExpand: set.AliasExpand, LexiconDir: c.kb.dir,
+		Selection: c.kbSelectionNow, ConsentSelection: c.historySelection, TopicsOn: c.host.TopicsNow, AliasExpand: set.AliasExpand, LexiconDir: c.kb.dir,
 		ProjectsExistingOnly: func() bool { return set.ProjectsExistingOnly },
 		Pacing:               c.kbPacingNow, // how often the steps may rewrite (kb_pacing.go)
 		// All-day recordings: the recap time from the evening routine's; their names and the day's
@@ -352,6 +352,7 @@ func (c *Component) Close() {
 // it as the module's stop hook (module.go); outside this package only tests call it, a test hook as Request is
 // (kb_bus.go).
 func (c *Component) End() {
+	c.archiveControl.stop()
 	c.kb.chatCompression.stop()
 	c.host.RecordingWait(5 * time.Second) // the recording module's sockets, runs and answers first (they write into it)
 	k := &c.kb
@@ -558,6 +559,8 @@ func (c *Component) loop(ctx context.Context) {
 		case <-soon:
 		case l := <-lanes.done:
 			lanes.ended(l) // a lane that became due while it ran starts now
+		case <-c.archiveControl.resume:
+			lanes.resumeArchive()
 		case <-c.kb.wake:
 			lanes.tick()
 		case <-t.C:
@@ -641,7 +644,7 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 	// Compression maintenance (RetagMail, ClearStaleCompressBackoff) belongs to the selected writer in the
 	// chat-compression lane; only archive-wide maintenance runs here.
 	for step := c.kb.startupStep; step < 7; step++ {
-		if ctx.Err() != nil || memorypurge.CheckWork(ctx) != nil {
+		if c.archiveControl.paused() || ctx.Err() != nil || memorypurge.CheckWork(ctx) != nil {
 			return
 		}
 		// Each pass may list or rewrite the whole archive. Do not start the next one while a search is active, a
@@ -681,8 +684,10 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 				c.host.Logf("kb: removed %d duplicate larksync message(s) already archived by the gateway", n)
 			}
 		case 6:
-			if rep, err := e.ReconcileLegacyItemMetadata(ctx); err != nil {
-				if ctx.Err() != nil {
+			scan, done := c.archiveControl.scan(ctx)
+			defer done()
+			if rep, err := e.ReconcileLegacyItemMetadata(scan); err != nil {
+				if scan.Err() != nil {
 					c.kb.startupStep = step
 					return
 				}
@@ -711,7 +716,7 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 	}
 	var availableItems []string
 	s.guarded(ctx, func() { availableItems = s.Connectors(ctx, e) })
-	if !runMaintenance {
+	if !runMaintenance || s.archiveControl.paused() {
 		s.guarded(ctx, func() {
 			s.host.MeetingRoomsSweep(ctx, e) // the rooms of transcripts cut, and of recordings gone (meeting_room.go)
 			s.host.HubSweep(e)               // the audio sockets and jobs of transcripts cut (meeting_transcribe.go)
@@ -720,7 +725,7 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 		return
 	}
 	// The chat compression and project scan steps moved to the dedicated chat-compression lane (kb_lanes.go), where
-	// they share the selected writer and the kbHeavyScan heavy-disk lock.
+	// they share the disk lock and track pressure deferrals separately.
 	// Recordings: those past recording_days go, or keep only their minutes until minutes_days (every run: a setting may
 	// just have shortened), complete ones get their summary (their minutes are the minutes lane's). The retention is
 	// the knowledge base's own and runs without the recording module too (kb.RetentionWithoutRecordingModule); the
@@ -733,12 +738,18 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 		})
 		s.host.MeetingRoomsSweep(ctx, e) // the rooms of transcripts cut, and of recordings gone (meeting_room.go)
 		s.host.HubSweep(e)               // the audio sockets and jobs of transcripts cut (meeting_transcribe.go)
-		e.RecordingProvider().SummarizeRecordings(ctx, 3)
+		if !s.archiveControl.paused() {
+			e.RecordingProvider().SummarizeRecordings(ctx, 3)
+		}
 	})
-	s.guarded(ctx, func() { s.collectDueItems(ctx, e, r, availableItems) })
+	if !s.archiveControl.paused() {
+		s.guarded(ctx, func() { s.collectDueItems(ctx, e, r, availableItems) })
+	}
 	// The owner's Lark minutes and document titles, through lark-cli (kb.lark_minutes, off by default).
-	s.guarded(ctx, func() { s.LarkMinutes(ctx, e, r) })
-	daily := time.Since(r.prune) >= 24*time.Hour
+	if !s.archiveControl.paused() {
+		s.guarded(ctx, func() { s.LarkMinutes(ctx, e, r) })
+	}
+	daily := !s.archiveControl.paused() && time.Since(r.prune) >= 24*time.Hour
 	if daily { // a day's prune deferred for the heavy-disk lock or pressure stays due, the posts' daily upkeep with it
 		daily = s.heavyDiskStep(ctx, e, kbHeavyPrune, true, func(context.Context) {
 			r.prune = time.Now()
@@ -748,6 +759,10 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 				}
 			})
 		})
+	}
+	if daily && s.archiveControl.paused() {
+		daily = false
+		r.prune = time.Time{} // retry the daily pair after an interrupted prune
 	}
 	s.guarded(ctx, func() { s.PostsUpkeep(e, daily) })
 }

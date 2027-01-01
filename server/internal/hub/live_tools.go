@@ -21,7 +21,7 @@ func (m *Machine) setLiveTools(id string, state proto.LiveToolState) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	m.mu.Lock()
-	if _, deleted := m.deletedConversations[id]; deleted || m.watchers[id] == 0 || !m.online {
+	if m.conversations.Contains(id) || m.watchers[id] == 0 || !m.online {
 		m.mu.Unlock()
 		return
 	}
@@ -63,7 +63,7 @@ func (h *Hub) replaySubscribedLiveTools(c *client) {
 	keys := slices.Collect(maps.Keys(c.subs))
 	c.mu.Unlock()
 	for _, key := range keys {
-		if m := h.localMachine(key[0]); m != nil {
+		if m := h.reg().MachineByID(key[0]); m != nil {
 			m.replayLiveTools(c, key[1])
 		}
 	}

@@ -4,13 +4,45 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// tokenSyncWaiters holds the WaitGroup that tracks each Service's token reconcile loops, keyed by Service.
+var tokenSyncWaiters sync.Map // *Service -> *sync.WaitGroup
+// installTokenSyncWaiter re-wires token sync's goroutine launcher so every reconcile loop is counted; tokenSendDone
+// waits for the whole loop to end. It returns s for chaining directly after New.
+func installTokenSyncWaiter(t testing.TB, s *Service) *Service {
+	t.Helper()
+	wg := &sync.WaitGroup{}
+	tokenSyncWaiters.Store(s, wg)
+	t.Cleanup(func() { tokenSyncWaiters.Delete(s) })
+	s.wireTokenSync(func(run func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			run()
+		}()
+	})
+	return s
+}
+
+// tokenSyncWaiter returns the WaitGroup installed for s, failing when the fixture did not register it.
+func tokenSyncWaiter(t *testing.T, s *Service) *sync.WaitGroup {
+	t.Helper()
+	v, ok := tokenSyncWaiters.Load(s)
+	if !ok {
+		t.Fatal("token sync waiter is not registered for this Service; build it through a fixture that installs one")
+	}
+	return v.(*sync.WaitGroup)
+}
 
 // delegationMachineTrust gives s devices with machine at trust. The environment's todo link started a token send to
 // the machine, which reads s.devs (#6545), and its first publish started the backfill's read of the to-dos, whose own
@@ -24,23 +56,19 @@ func delegationMachineTrust(t *testing.T, s *Service, machine, trust string) {
 	s.devs = d
 }
 
-// tokenSendDone waits until no todo-token send to machine runs (syncTodoTokens). The send clears sending under ts.mu
-// after its last read, so what the test writes next comes after it.
+// tokenSendDone waits for every token sync loop the service started to finish.
 func tokenSendDone(t *testing.T, s *Service, machine string) {
 	t.Helper()
-	ts := s.tokenSyncOf(machine)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		ts.mu.Lock()
-		sending := ts.sending
-		ts.mu.Unlock()
-		if !sending {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the todo-token send to %s did not end", machine)
-		}
-		time.Sleep(time.Millisecond)
+	wg := tokenSyncWaiter(t, s)
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("token sync loop for %s did not finish", machine)
 	}
 }
 
@@ -109,15 +137,15 @@ func TestInboxAgentTreatsLegacyWorkAsPersonal(t *testing.T) {
 				machine := "server"
 				cfg := InboxAgentConfig{Enabled: true}
 				if explicit {
-					machine, cfg.Machine = "twin", "twin"
+					machine, cfg.Machine, h.f.inbox.cfg.Agent.Machine = "twin", "twin", "twin"
 					h.f.setSessions(machine)
 				}
 				delegationMachineTrust(t, h.Service, machine, trust)
 				it := actionItem("event", time.Now())
-				it.Agent = &InboxAgent{State: AgentRunning, ProcessingTurn: "machine-trust"}
-				h.Service.inbox.mu.Lock()
-				h.Service.inbox.items[it.ID] = it
-				h.Service.inbox.mu.Unlock()
+				it.Agent = &record.InboxAgent{State: record.AgentRunning, ProcessingTurn: "machine-trust"}
+				h.Service.inbox.Hold()
+				h.Service.inbox.look().Items()[it.ID] = it
+				h.Service.inbox.Release()
 				mid, sid, err := h.Service.startInboxAgent(context.Background(), cfg, it, "Handle this message")
 				if err != nil || mid != machine || sid == "" || h.f.made != 1 {
 					t.Fatalf("trust %q start: %s/%s, %v", trust, mid, sid, err)
@@ -135,22 +163,22 @@ func TestInboxResumesOnLegacyWorkMachine(t *testing.T) {
 	h.f.setSessions("work", twin)
 	delegationMachineTrust(t, h.Service, "work", "work")
 	h.Service.devs.(*fleetDevs).setSessions("work", []proto.Session{twin})
-	if m, ok := h.Service.fleetMachine("work"); !ok || m.ID != "work" {
+	if m, ok := h.Service.fleetMachineByID("work", false); !ok || m.ID != "work" {
 		t.Fatalf("legacy work machine missing from fleet: m=%+v ok=%v", m, ok)
 	}
 	now := time.Now()
 	it := actionItem("event", now)
-	it.Agent = &InboxAgent{State: AgentRunning, MachineID: "work", SessionID: "twin-session", StartedAt: &now}
-	it.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingLooking, MachineID: "work", SessionID: "twin-session"}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.tell(it, inboxNote{Name: prompts.NoteInstructed, Text: "Update"}, true, now)
-	h.Service.inbox.mu.Unlock()
-	h.Service.originSet(ctx, "work", "twin-session", OriginInbox, it.ID, "")
+	it.Agent = &record.InboxAgent{State: record.AgentRunning, MachineID: "work", SessionID: "twin-session", StartedAt: &now}
+	it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "work", SessionID: "twin-session"}
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	it.Tell(record.InboxNote{Name: prompts.NoteInstructed, Text: "Update"}, true, now)
+	h.Service.inbox.Release()
+	h.Service.originSet(ctx, "work", "twin-session", conversationhistory.OriginInbox, it.ID, "")
 	if _, found := h.Service.conversationsByEvent(ctx)[it.ID]; !found {
 		t.Fatal("legacy work conversation not eligible for adoption")
 	}
-	h.Service.deliverNotes(ctx, it)
+	h.Service.deliverNotes(ctx, h.Service.inbox.inboxRef(it))
 	h.f.mu.Lock()
 	sent := append([]map[string]any(nil), h.f.agentSent...)
 	h.f.mu.Unlock()
@@ -165,7 +193,7 @@ func TestInboxResumesOnLegacyWorkMachine(t *testing.T) {
 	}
 	// A running twin on a legacy work computer stays listed and active across sweeps.
 	h.Service.sweepInboxAgents(ctx, InboxAgentConfig{Enabled: true}, now)
-	if it.Handling == nil || it.Handling.State != HandlingLooking || it.Agent.MachineID != "work" || it.Agent.SessionID != "twin-session" {
+	if it.Handling == nil || it.Handling.State != record.HandlingLooking || it.Agent.MachineID != "work" || it.Agent.SessionID != "twin-session" {
 		t.Fatalf("sweep dropped legacy work conversation: agent=%+v handling=%+v", it.Agent, it.Handling)
 	}
 }

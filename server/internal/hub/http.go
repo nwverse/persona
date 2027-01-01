@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -31,9 +30,9 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/hub/artifactrules"
-	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	devicerelay "github.com/nwverse/persona/server/internal/hub/device/relay"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
@@ -47,6 +46,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
@@ -55,13 +55,10 @@ import (
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/hubhealth"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/sessionlist"
 	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -94,7 +91,7 @@ func (h *Hub) routes() http.Handler {
 	// Members check ingress before forwarding to the center's shared API.
 	authedAPI := h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))
 	h.mesh.localAuthedAPI.Store(authedAPI)
-	protected := h.centerArtifacts(h.sharing().CenterSharing(h.auth(authedAPI)))
+	protected := h.artifactOwner().CenterArtifacts(h.sharing().CenterSharing(h.requestAuth().Wrap(authedAPI)))
 	centerAPI := h.centerSignInIdentity(httpauth.CenterLogins(browserAPI, passwordAPI, protected))
 	h.mesh.centerAPI.Store(centerAPI)
 	appAPI := h.gate(h.memberForward(centerAPI))
@@ -105,8 +102,10 @@ func (h *Hub) routes() http.Handler {
 	mux.Handle("/api/", appAPI)
 	mux.Handle("/", h.adminRoutes(mux, appAPI, h.webHandler(filepath.Join(h.cfg.dir, "web"))))
 	local := h.plaintextLoopbackOnly(h.peerComponent().LinkTunnelDispatcher(jsonRouteErrors(mux)))
-	shared := h.artifactsDispatcher(h.sharing().SharingDispatcher(local))
+	shared := h.artifactOwner().Dispatcher(h.sharing().SharingDispatcher(local))
 	root := h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(shared)))
+	probe := h.readOnlySessionDeps().ProbeHandler(webApp(filepath.Join(h.cfg.dir, "web"), nil))
+	root = httpauth.ProbeIngress(root, h.privateNetworkOnly(h.plaintextLoopbackOnly(h.transportGate(probe))))
 	tunnelBase := hubedge.IdleBodies(root)
 	h.tunnel.Handler.Store(&tunnelBase)
 	return root
@@ -128,7 +127,7 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 		Service: h.recoveryForRequest,
 		Principal: func(r *http.Request) (string, bool) {
 			who := principalOf(r.Context())
-			return who.ID, who.Role == roleFull
+			return who.ID, who.facts().Full()
 		},
 		Logf: h.logf,
 	})
@@ -137,33 +136,24 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	sharing := h.sharing()
 	register(h.deviceRoutesRelayed, sharing.SharingRoutes, sharing.RegisterSiteRoutes)
 	reviewshares.RegisterOwnerRoutes(api, h.reviewOwnerDeps())
-	artifactapp.RegisterRoutes(api, h.artifactRoutesDeps())
-	artifactapp.RegisterStateRoutes(api, h.artifactStateRoutesDeps())
+	h.artifactOwner().RegisterOwnerRoutes(api)
+	h.artifactOwner().RegisterStateRoutes(api)
 	register(h.fileRoutes, h.machineFileRoutes, h.gitRoutes)
 	register(h.agentSettingsRoutes, h.sessionRoutes, h.paneRoutes, h.nodeDoctorRoutes)
-	register(h.machineProcRoutes, h.machineToolchainRoutes, h.machineServicesRoutes,
-		h.machineNetworkRoutes, h.machineStorageRoutes, h.nodeUpdateRelayRoutes)
+	register(h.machineProcRoutes, h.machineToolchainRoutes, h.machineServicesRoutes, h.machineNetworkRoutes, h.machineStorageRoutes, h.nodeUpdateRelayRoutes)
 	api.HandleFunc("GET /api/v1/interactions", func(w http.ResponseWriter, r *http.Request) {
-		ixs := visibleInteractions(h.pendingInteractions(), h.requestHasElicitation(r))
+		pendingCards, _ := h.reported.cards.Snapshot()
+		ixs := visibleInteractions(pendingCards, h.requestHasElicitation(r))
 		if !h.requestHasApprovalMirrors(r) {
 			ixs = slices.DeleteFunc(ixs, func(ix proto.Interaction) bool { return ix.MirrorOf != "" })
 		}
-		if restrictedAgentData(r) {
-			em := extensionManager(r)
-			ro := principalOf(r.Context()).Role == roleReadOnly
-			ixs = slices.DeleteFunc(ixs, func(ix proto.Interaction) bool {
-				return em != "" && cmp.Or(ix.Manager, assistantwire.AssistantID) != em ||
-					ix.Private ||
-					(ro && ix.ToolName == proto.SecretHandoffTool) ||
-					h.spacesHidden(r) && h.hiddenFromExtensions(ix)
-			})
-		}
+		ixs = h.sessionAccess().FilterCards(r, ixs, func(ix proto.Interaction) bool { return extsocket.HiddenFromExtensions(ix, h.extensionSessionSpace) })
 		writeJSON(w, map[string]any{"interactions": h.withMuted(h.toldTo(r).Cards(ixs))})
 	})
 	api.HandleFunc("GET /api/v1/ops/{id}", h.getClientOp)
 	register(h.fleetRoutesRelayed, h.phoneWriteRoutes, h.phonePrimaryRoutes, h.deviceRoutes)
-	push.RegisterRoutes(api, h.pushDeviceDeps())
-	push.RegisterWebPushRoutes(api, h.webPushDeps())
+	push.RegisterRoutes(api, h.push.DeviceRoutes())
+	push.RegisterWebPushRoutes(api, h.push.WebRoutes(webPushCredential))
 	register(h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
 	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingLegacyRoutes)
 	push.RegisterGradingRoutes(api, h.pushGradingDeps())
@@ -173,255 +163,25 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	lookupload.RegisterRoutes(api, h.lookUploadDeps())
 	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed, h.contentSearchRouteRelayed)
 	api.HandleFunc("GET /api/v1/ws", h.serveWS)
-	register(h.tokenRoutes, h.readOnlySessionRoutes, h.portRoutes, h.pairRoutes)
+	register(h.tokenRoutes, h.readOnlySessionRoutes, h.portRoutes, h.pairRoutes, func(api *http.ServeMux) {
+		httpauth.RegisterLinkRoutingRoutes(api, httpauth.NewLinkRouting(func(fn func(http.ResponseWriter, *http.Request, httpauth.LinkMachine)) http.HandlerFunc {
+			return h.withMachine(func(w http.ResponseWriter, r *http.Request, m *Machine) {
+				fn(w, r, httpauth.MachineAdapter(m.call, m.announces))
+			})
+		}, func(r *http.Request) bool { return principalOf(r.Context()).facts().UserDeviceWrite() }, func(r *http.Request, mid string) string { return principalOf(r.Context()).ID + "|" + mid }, h.auditRequest, callErr))
+	})
 	previeworigin.RegisterRoutes(api, h.previewDeps())
 	register(h.managerRoutes, h.linkRoutes, h.publicRoutes, h.androidAppRoutes, h.peerRoutes, h.runtimeCLIRoutes)
 	register(h.componentRoutes)
 }
 
+// auditRequest records a security-sensitive machine action as the actor behind the request's credential.
+func (h *Hub) auditRequest(r *http.Request, id, action string, raw []byte) {
+	h.machineTrust().Audit(r.Context(), id, action, principalOf(r.Context()).machineCaller().Actor, raw)
+}
+
 func (h *Hub) outerLayers(routes http.Handler) http.Handler {
 	return httpauth.AuthMarks(compatibilityRequests(gzipResponses(h.logf, logRequests(h, recoverPanics(h, routes)))))
-}
-
-func (h *Hub) authRateLimited(w http.ResponseWriter, r *http.Request, extension bool) bool {
-	key, now := authSourceKey(r), time.Now()
-	retry := h.devtok.failures.retry(key, now, h.cfg.Security)
-	if extension {
-		retry = max(retry, h.devtok.extFailures.retry(key, now, h.cfg.Security))
-	}
-	if peer := authProxyPeerKey(r); peer != "" {
-		retry = max(retry, h.devtok.proxyFailures.retry(peer, now, h.publicAdminLimits()))
-		if extension {
-			retry = max(retry, h.devtok.proxyExtFailures.retry(peer, now, h.publicAdminLimits()))
-		}
-	}
-	if retry > 0 {
-		retryAfter(w, retry)
-		h.securityError(w, r, http.StatusTooManyRequests, "rate_limited", 0)
-	}
-	return retry > 0
-}
-
-func (h *Hub) authFailed(r *http.Request, extension bool) int {
-	failed, total := &h.devtok.failures, &h.devtok.proxyFailures
-	if extension {
-		failed, total = &h.devtok.extFailures, &h.devtok.proxyExtFailures
-	}
-	now := time.Now()
-	count := failed.fail(authSourceKey(r), now, h.cfg.Security)
-	if peer := authProxyPeerKey(r); peer != "" {
-		total.fail(peer, now, h.publicAdminLimits())
-	}
-	return count
-}
-
-// authFailure is what every failed credential from the internet goes through, once the credential has been checked
-// (#25557): a blocked source or proxy is refused 429 (refused true, the response written); otherwise the failure is
-// counted and failures is the source's count for the caller's refusal. Requests that are not public, and those a mesh
-// member forwarded (it counts them itself, peer_http.go memberForward), are neither refused nor counted here. presented:
-// the request carried a credential this hub read and refused (not a request without one); only then is the member
-// told to count it (peerAuthRefused).
-func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension, presented bool) (failures int, refused bool) {
-	if _, forwarded := forwardedOf(r); forwarded {
-		if presented {
-			federation.NotePeerAuthRefused(r.Context())
-		}
-		return 0, false
-	}
-	if h.sourceOf(r) != sourcePublic {
-		return 0, false
-	}
-	if h.authRateLimited(w, r, extension) {
-		return 0, true
-	}
-	return h.authFailed(r, extension), false
-}
-
-func (h *Hub) auth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == extwire.ComponentNotifyPath &&
-			strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+busTokenPrefix) {
-			ident, ok := h.busCaller(w, r, bus.RoleComponent)
-			if ok {
-				w.Header().Set("Cache-Control", "no-store")
-				p := principal{ID: ident.ID, Name: ident.Name, Role: ident.Role}
-				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
-			}
-			return
-		}
-		public := h.sourceOf(r) == sourcePublic
-		tok, signedAuth, r := httpauth.Credential(r)
-		if tok == "" && httpauth.ReadOnlySessionRoute(r.URL.Path) {
-			if r2, handled, authorized := h.tryAdminReadOnlyAuth(w, r); handled {
-				if !authorized {
-					return
-				}
-				w.Header().Set("Cache-Control", "no-store")
-				h.observeClientRequest(next, w, r2, principal{Role: "admin"})
-				return
-			}
-		}
-		// Extension failures use a separate budget so a manager's extensions cannot lock out user devices.
-		ext := strings.HasPrefix(tok, extTokenPrefix)
-		webBundle := h.isWebBundleOwnerRoute(r)
-		if _, forwarded := forwardedOf(r); webBundle && (forwarded || ext || strings.HasPrefix(tok, viewLinkPrefix)) {
-			refuseWebBundleOwner(w)
-			return
-		}
-		// A manager's proof is read here and goes no further: not to a manager, a log or anything that copies headers.
-		proof, r := httpauth.TakeManagerProof(r)
-		// An offline manager cannot verify its extension proof. Return a retryable result without charging the address.
-		if ext && public && h.proofOfAManagerAway(r.Context(), proof) {
-			retryAfter(w, 5*time.Second)
-			httpauth.MarkRefused(w, r, extwire.RefusedManagerOffline)
-			h.securityError(w, r, http.StatusServiceUnavailable, codeManagerOffline, 0)
-			return
-		}
-		var p principal
-		var ok, sure bool
-		if forwardedLocal(r) {
-			p, ok = principal{Role: roleFull}, true
-		} else if signedAuth {
-			var err error
-			if p, ok, err = h.verifySignedURL(r); err != nil {
-				retryAfter(w, 5*time.Second)
-				h.securityError(w, r, http.StatusServiceUnavailable, codeTokenStoreUnavailable, 0)
-				return
-			}
-		} else if ext {
-			p, ok, p.extOpens, p.extScope, sure = h.authorizeExtension(r.Context(), tok, r)
-		} else {
-			var err error
-			if p, ok, err = h.lookupToken(r.Context(), tok); err != nil {
-				// A store failure must not cause paired apps to forget valid credentials.
-				retryAfter(w, 5*time.Second)
-				h.securityError(w, r, http.StatusServiceUnavailable, codeTokenStoreUnavailable, 0)
-				return
-			}
-		}
-		if !ok && ext && !sure && (!public || h.proofVouches(r, proof, tok)) {
-			// Count unverified public traffic, but let a vouched-for caller retry when its manager is unavailable.
-			retryAfter(w, 5*time.Second)
-			h.securityError(w, r, http.StatusServiceUnavailable, codeAuthorizeUnsure, 0)
-			return
-		}
-		if !ok {
-			failures, refused := h.authFailure(w, r, ext, tok != "" || signedAuth)
-			if refused {
-				return
-			}
-			if ext && sure { // nobody's: a manager's relay holds its extensions' requests till its next bus connection
-				if h.proofNamesAnAwayManager(r.Context(), proof) {
-					// Still enrolled but unreachable: the relay may turn the 401 into a retryable 503. Revocation
-					// removes the roster identity first, so its token refusal stays terminal.
-					httpauth.MarkRefused(w, r, extwire.RefusedManagerOffline)
-				} else {
-					httpauth.MarkRefused(w, r, extwire.RefusedToken)
-				}
-			}
-			h.securityError(w, r, http.StatusUnauthorized, "", failures)
-			return
-		}
-		if p.ptc != nil && httpauth.PTCRouteRefused(h.apiMux, r) { // a ptc_ credential reaches the integration routes only
-			h.securityError(w, r, http.StatusForbidden, "route_forbidden", 0)
-			return
-		}
-		if public && p.ID == "" {
-			h.securityError(w, r, http.StatusForbidden, "master_token_local_only", 0)
-			return
-		}
-		if webBundle && p.Role != roleFull {
-			refuseWebBundleOwner(w)
-			return
-		}
-		if p.Role == roleExtension {
-			// Public extensions must also present a fresh, single-use manager proof.
-			if public {
-				switch h.extensionProof(r, proof, tok, p.Manager) {
-				case proofOK:
-				case proofSkew:
-					h.securityError(w, r, http.StatusForbidden, codeClockSkew, 0)
-					return
-				case proofReplayed:
-					h.securityError(w, r, http.StatusForbidden, codeProofReplayed, 0)
-					return
-				case proofBusy:
-					retryAfter(w, extwire.ProofWindow)
-					h.securityError(w, r, http.StatusTooManyRequests, codeProofBusy, 0)
-					return
-				default:
-					failures, refused := h.authFailure(w, r, ext, true)
-					if refused {
-						return
-					}
-					h.securityError(w, r, http.StatusForbidden, "extension_token_local_only", failures)
-					return
-				}
-			}
-			if ok, scope := p.extOpens, p.extScope; !ok {
-				if scope == extwire.ScopeAgentsPermissionMode { // audited like every refused mode (extension_modes.go)
-					h.refuseModeScope(w, r, p)
-					return
-				}
-				body := errorBody(http.StatusForbidden, "permission_denied", errors.New("this extension was not granted this part of the hub's API"))
-				if scope != "" {
-					body["scope"] = scope
-				}
-				writeErrorBody(w, http.StatusForbidden, body)
-				return
-			}
-			// Its manager's machines, sessions and cards only (ownership.go extensionReach).
-			if err := h.extensionReach(r, p); err != nil {
-				writeErrCode(w, http.StatusForbidden, codeOtherManager, err)
-				return
-			}
-		} else if p.Role == roleScoped {
-			if !h.authorizeScopedDevice(w, r, p) {
-				return
-			}
-		} else if p.Role == roleReadOnly {
-			if !h.readOnlyPrincipalAllowed(p.Kind) {
-				h.disconnectReadOnlyClients()
-				h.securityError(w, r, http.StatusForbidden, "readonly_sessions_disabled", 0)
-				return
-			}
-			if !h.authorizeReadOnly(w, r, p) {
-				return
-			}
-		} else if p.ptc == nil && !allowed(p, r.Method, r.URL.Path) { // ptc_: already held to its routes above
-			msg := "this device can only read and answer"
-			if p.Role == roleLink || p.Role == roleLinkPair {
-				msg = "a Persona Link credential only opens its machine's link"
-			} else if p.Role == rolePeer || p.Role == rolePeerPair {
-				msg = "a peer credential only opens the mesh link"
-			}
-			writeErr(w, http.StatusForbidden, errors.New(msg))
-			return
-		}
-		// Only the user's own device may send messaging writes.
-		if refuseMessagingWrite(w, r, p) {
-			return
-		}
-		if r = h.admitClient(w, r, p); r == nil {
-			return
-		}
-		if p.registeredDevice && !signedAuth {
-			h.touchDeviceToken(p.ID)
-		}
-		federation.NotePeerAuth(r.Context(), peerIdentityOf(p))
-		if p.PairHash != "" && r.URL.Path == "/api/v1/ws" {
-			ctx, cancel := h.pairContext(r.Context(), p)
-			defer cancel()
-			r = r.WithContext(ctx)
-		} else if !p.ExpiresAt.IsZero() && r.URL.Path != "/api/v1/ws" {
-			ctx, cancel := expiringContext(r.Context(), p.ExpiresAt)
-			defer cancel()
-			r = r.WithContext(ctx)
-		}
-		// Live responses default to no-store. Media can opt back into caching unless authenticated by a short-lived signed URL.
-		w = httpauth.AuthenticatedWriter(w, signedAuth)
-		h.observeClientRequest(next, w, r, p)
-	})
 }
 
 type statusWriter struct {
@@ -525,29 +285,24 @@ func loggedPath(p string) string {
 
 // requestLogPath also tells the request logger when to omit the query on a credential-bearing route.
 func requestLogPath(p string) (path string, hideQuery bool) {
-	for _, prefix := range []string{"/share/", publicshare.AgentSharePrefix, publicArtifactSitePrefix, publicArtifactPreviewPrefix, assistantwire.HealthCatalogMediaPrefix} {
+	for _, prefix := range []string{"/share/", publicshare.AgentSharePrefix, assistantwire.HealthCatalogMediaPrefix} {
 		if strings.HasPrefix(p, prefix) {
 			return prefix + "<capability>", true
 		}
 	}
-	for _, prefix := range []string{"/s/", "/p/"} {
-		if rest, ok := strings.CutPrefix(p, prefix); ok {
-			tok, _, _ := strings.Cut(rest, "/")
-			if artifactrules.WellFormedToken(tok) {
-				return prefix + "<capability>", true
-			}
-		}
+	if prefix, ok := artifactrules.CapabilityPathPrefix(p); ok {
+		return prefix + "<capability>", true
 	}
 	if strings.HasPrefix(p, publicshare.PagePrefix) || strings.HasPrefix(p, publicshare.Prefix) {
 		return publicshare.RedactPath(p), true
 	}
-	if rest, ok := strings.CutPrefix(p, installScriptPath); ok {
+	if rest, ok := strings.CutPrefix(p, federation.InstallScriptPath); ok {
 		code, tail, _ := strings.Cut(rest, "/")
 		if code != "" {
 			if tail != "" {
 				tail = (&url.URL{Path: "/" + tail}).EscapedPath()
 			}
-			return installScriptPath + "<code>" + tail, true
+			return federation.InstallScriptPath + "<code>" + tail, true
 		}
 		return p, true
 	}
@@ -606,11 +361,9 @@ func atoi(s string) int {
 	return n
 }
 
-var agentTypeRe = lazyre.New(`^[a-z][a-z0-9_-]{0,31}$`)
-
 func (h *Hub) withMachine(fn func(http.ResponseWriter, *http.Request, *Machine)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		m := h.localMachine(r.PathValue("mid"))
+		m := h.reg().MachineByID(r.PathValue("mid"))
 		if m == nil {
 			writeErr(w, http.StatusNotFound, i18n.Err("devices-api.unknown_machine"))
 			return
@@ -621,14 +374,10 @@ func (h *Hub) withMachine(fn func(http.ResponseWriter, *http.Request, *Machine))
 		}
 		w = apierr.WithMachine(w, m.name())
 		if sid := r.PathValue("sid"); sid != "" {
-			w = conversationWriter(w, m, sid)
+			w = m.conversations.Writer(w, sid, m.conversationDeleted)
 		}
 		fn(w, r, m)
 	}
-}
-
-func conversationWriter(w http.ResponseWriter, m *Machine, sid string) *conversationResponseWriter {
-	return &conversationResponseWriter{ResponseWriter: w, machine: m, id: sid, header: w.Header().Clone()}
 }
 
 func callErr(w http.ResponseWriter, r *http.Request, err error) {
@@ -717,8 +466,8 @@ func (h *Hub) formatHTTPItems(r *http.Request, rows []proto.Item) []proto.Item {
 	return transcripttext.ClientItems(lang, h.requestDraws(r), transcripttext.Items(lang, h.toldTo(r).Items(h.withInjected(rows))))
 }
 
-// markSettledReplyPlaceholders asks the owning manager's existing feed for the recovery notice. The manager remains
-// the source of the recovery state; the hub only changes the client projection after recovery has settled.
+// markSettledReplyPlaceholders asks the owning manager's feed for the recovery notice while no kept answer holds
+// (transcripttext.Notices). The manager stays the source of recovery; the hub only changes the client projection.
 func (h *Hub) markSettledReplyPlaceholders(ctx context.Context, m *Machine, sid string, rows []proto.Item) []proto.Item {
 	if m == nil || sid == "" || len(rows) == 0 {
 		return rows
@@ -727,11 +476,9 @@ func (h *Hub) markSettledReplyPlaceholders(ctx context.Context, m *Machine, sid 
 	if !listed || !m.isAssistant(row) {
 		return rows
 	}
-	owner := h.sessionOwner(m.cfg.ID, sid)
-	call := transcripttext.Caller(h.managerCaller(owner))
 	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return transcripttext.MarkPage(callCtx, m.cfg.ID, sid, rows, m.call, call)
+	return h.assistant.replyNotices.MarkPage(callCtx, m.cfg.ID, sid, rows, m.call, transcripttext.Caller(h.managerCaller(h.sessionOwner(m.cfg.ID, sid))))
 }
 
 // refreshSettledReplyProjection publishes only the changed item after the manager's missing-reply notice settles a
@@ -770,102 +517,60 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if h.sessionNavigation(w, r, m, q, queryErr) {
 		return
 	}
-	params := map[string]any{"session_id": r.PathValue("sid")}
-	if q.Get("include_before_clear") == "1" {
-		params["include_before_clear"] = true
-	}
-	strict := q.Get("strict") == "1"
-	if strict {
-		params["strict_read"] = true
-	}
-	userInputs := q.Get("user_inputs") == "1"
-	metaOnly := q.Get("meta_only") == "1"
-	if userInputs { // the index carries positions and bounded excerpts
-		for _, key := range [...]string{"user_inputs", "meta_only", "highlights"} {
-			if q.Get(key) == "1" {
-				params[key] = true
-			}
-		}
-	}
-	// An omitted or empty paging parameter differs from sequence zero on older runtimes.
-	for _, k := range []string{"before_seq", "limit", "turns"} {
-		if userInputs && k == "before_seq" {
-			continue // the public index spans the conversation independently of page cursors
-		}
-		if v := q.Get(k); v != "" {
-			params[k] = atoi(v)
-		}
-	}
-	sessioncache.ApplyItemsRPCParams(params, q)
-	if classes := q.Get("fold_classes"); classes != "" {
-		params["fold_classes"] = classes
-	}
-	if q.Has("through_seq") { // opening a fold: its lines, from_seq through through_seq
-		params["from_seq"], params["through_seq"] = atoi(q.Get("from_seq")), atoi(q.Get("through_seq"))
-	}
+	read := sessioncache.PlanItems(r.PathValue("sid"), q)
+	params := read.Params
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	defer h.enterForegroundRead(m)()
 	sid := r.PathValue("sid")
 	key, session := m.cacheSession(sid)
-	if userInputs {
-		var index proto.UserInputIndex
-		if err := m.call(ctx, "session.items", params, &index); err != nil {
+	if read.UserInputs {
+		index, err := sessioncache.ReadInputIndex(ctx, params, m.indexWarmUntil, m.call)
+		if err != nil {
 			callErr(w, r, err)
 			return
 		}
-		if index.Inputs == nil || index.Total != len(index.Inputs) {
+		if !read.CompleteIndex(index) {
 			writeErr(w, http.StatusBadGateway, errors.New("incomplete user input index"))
 			return
-		}
-		if metaOnly {
-			// An older node may have returned the legacy index with excerpts.
-			for i := range index.Inputs {
-				index.Inputs[i] = index.Inputs[i].WithoutExcerpts()
-			}
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		telemetry.ItemsRead(r.Context(), "user_inputs", h.sessionCache.ObserveIndexHistory(key, session, index.History).String())
 		writeJSON(w, index)
 		return
 	}
-	cacheQuery := sessioncache.QueryFrom(q)
+	cacheQuery := read.Query
 	res, cached := h.sessionCache.Answer(key, session, cacheQuery, !m.reachable())
 	if !cached.Served() {
 		// One remote read per page and read fence, shared by the requests asking for it meanwhile (sessioncache Read).
 		var err error
-		res, err = h.sessionCache.Read(ctx, key, session, cacheQuery, func(ctx context.Context) (p sessioncache.Page, err error) {
-			err = m.call(ctx, "session.items", params, &p)
-			return p, err
+		res, err = h.sessionCache.Read(ctx, key, session, cacheQuery, func(ctx context.Context) (sessioncache.Page, error) {
+			return sessioncache.ReadItemsPage(ctx, params, m.indexWarmUntil, m.call)
 		})
 		if err != nil {
 			callErr(w, r, err)
 			return
 		}
-		if res.Stale() {
-			cached = sessioncache.AnswerStale
-		}
-		if strict && !res.StrictRead() {
+		var valid bool
+		cached, valid = read.Remote(res, cached)
+		if !valid {
 			writeErrCode(w, http.StatusConflict, proto.CodeNodeOutdated, i18n.Err("chatexport.node_version"))
 			return
 		}
 	}
-	if !strict && !res.Stale() {
-		hasNewer := res.MoreAfter() || res.More() || atoi(q.Get("before_seq")) > 0 || atoi(q.Get("through_seq")) > 0
+	if note, hasNewer := read.Inline(res); note {
 		h.noteInlineViewPage(m.cfg.ID, sid, res.Items(), res.History(), hasNewer)
 	}
-	latestPage := atoi(q.Get("before_seq")) == 0 && atoi(q.Get("through_seq")) == 0
+	latestPage := read.Latest()
 	rows := res.Items()
 	if latestPage {
 		rows = h.markSettledReplyPlaceholders(r.Context(), m, r.PathValue("sid"), rows)
 	}
 	res.SetItems(h.formatHTTPItems(r, rows))
 	// Allow binding a pending live Hub TTFT on latest-page / incremental reads while keeping historical pages read-only.
-	allowBind := latestPage && principalOf(r.Context()).Role != roleReadOnly && !res.Stale()
+	allowBind := read.Bind(res, principalOf(r.Context()).facts().ReadOnly())
 	h.ttft.Annotate(m.cfg.ID, sid, res.Items(), allowBind)
-	if q.Get("lazy_images") == "1" {
-		res.SetItems(proto.WithoutImageData(res.Items()))
-	}
+	read.Project(&res)
 	telemetry.ItemsRead(r.Context(), cacheQuery.Kind(), cached.String())
 	writeItemsJSON(w, res)
 }
@@ -885,8 +590,7 @@ func (h *Hub) noteInlineViewPage(machine, sid string, items []proto.Item, histor
 			text = "" // the manager must read and validate the complete item
 		}
 		cards = append(cards, proto.Item{
-			ID: it.ID, Seq: it.Seq, Role: it.Role, Kind: it.Kind,
-			Text: text, TS: it.TS, FullSize: it.FullSize, RetiredSegment: it.RetiredSegment,
+			ID: it.ID, Seq: it.Seq, Role: it.Role, Kind: it.Kind, Text: text, TS: it.TS, FullSize: it.FullSize, RetiredSegment: it.RetiredSegment,
 		})
 		if allSettledSoFar && settled[i] {
 			settledCount++
@@ -896,8 +600,7 @@ func (h *Hub) noteInlineViewPage(machine, sid string, items []proto.Item, histor
 	}
 	if len(cards) > 0 {
 		h.asstOf(h.sessionOwner(machine, sid)).notify(assistantwire.EventInlineViewPage, assistantwire.SessionItems{
-			MachineID: machine, SessionID: sid, Items: cards,
-			History: history, SettledCount: settledCount, HasNewer: hasNewer,
+			MachineID: machine, SessionID: sid, Items: cards, History: history, SettledCount: settledCount, HasNewer: hasNewer,
 		})
 	}
 }
@@ -932,7 +635,7 @@ func (h *Hub) sessionItemFull(w http.ResponseWriter, r *http.Request, m *Machine
 		return
 	}
 	it := full.Item
-	if !strict && principalOf(r.Context()).Role != roleReadOnly {
+	if !strict && !principalOf(r.Context()).facts().ReadOnly() {
 		// A client opened an item whole. Let the channels following its view see it too (fleet_follow.go).
 		h.asstOf(h.sessionOwner(m.cfg.ID, r.PathValue("sid"))).notify(assistantwire.EventSessionItems, assistantwire.SessionItems{MachineID: m.cfg.ID, SessionID: r.PathValue("sid"),
 			Items: []proto.Item{it}})
@@ -959,20 +662,20 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	query := r.URL.Query()
-	params := map[string]any{"session_id": r.PathValue("sid"), "item_id": r.PathValue("iid")}
-	var preview int
-	if query.Has("preview") {
-		preview = atoi(query.Get("preview"))
-		if preview <= 0 || preview > proto.ThumbMax {
-			writeErr(w, http.StatusBadRequest, errors.New("invalid image preview size"))
-			return
-		}
-		params["preview"] = preview
+	sid, iid := r.PathValue("sid"), r.PathValue("iid")
+	params, preview, err := sessioncache.SessionImageParams(sid, iid, query)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	var img proto.Image
-	if err := m.call(ctx, "session.image", params, &img); err != nil {
+	key, session := m.cacheSession(sid)
+	img, err := h.sessionCache.ReadImage(ctx, key, session, iid, preview, func(callCtx context.Context) (proto.Image, error) {
+		var got proto.Image
+		return got, m.call(callCtx, "session.image", params, &got)
+	})
+	if err != nil {
 		callErr(w, r, err)
 		return
 	}
@@ -1032,7 +735,7 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	}
 	w.Header().Set("Cache-Control", cache)
 	w.Header().Set("ETag", tag)
-	if tagMatches(r.Header.Values("If-None-Match"), tag) {
+	if lists.TagMatches(r.Header.Values("If-None-Match"), tag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -1107,94 +810,37 @@ func (h *Hub) listSessions(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Only include_inactive selects the historical window; cursor pagination stays on the indexed list.
-	if history, err := historyMode(r); err != nil {
+	plan, err := sessioncache.PlanList(r.URL.Query())
+	if err != nil {
 		sessionListErr(w, err)
 		return
-	} else if history {
+	}
+	switch {
+	case plan.History():
 		h.historySessions(w, r, named)
 		return
-	}
-	_, lookup := r.URL.Query()["session_id"]
-	if lookup || sessionlist.Enabled(r.URL.Query()) {
+	case plan.Paged():
 		h.pagedSessions(w, r, named)
 		return
 	}
-	mid := r.URL.Query().Get("machine_id")
-	em := extensionManager(r) // an extension's token: its manager's machines only
-	if em != "" && mid != "" && h.machineOwner(mid) != em {
+	mid, em, p, told := r.URL.Query().Get("machine_id"), extensionManager(r), principalOf(r.Context()), h.toldTo(r)
+	if !sessioncache.LegacyAllowed(mid, em, h.reg().MachineOwner) {
 		writeErrCode(w, http.StatusForbidden, codeOtherManager, errOtherManager)
 		return
 	}
-	// Stream each kept list to avoid copying the fleet before encoding.
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	out := sessioncache.NewLegacyList(w, h.requestLang(r))
-	for _, m := range h.machinesNow() {
-		owner := h.machineOwner(m.cfg.ID)
-		if mid != "" && m.cfg.ID != mid || em != "" && owner != em || named != "" && owner != named {
-			continue
+	scope := sessioncache.NewLegacyListScope(named, mid, em, p.Extension, h.requestLang(r), p.Role, h.sessionAccess().HideSpaces(r), told != nil)
+	var stack [8]sessioncache.LegacyMachineInput
+	inputs := stack[:0]
+	for _, m := range h.reg().MachinesNow() {
+		if owner := h.reg().MachineOwner(m.cfg.ID); scope.Includes(m.cfg.ID, owner) {
+			inputs = append(inputs, h.deletions().For(m.cfg.ID).LegacyInput(m.cfg.ID, owner, m.keptSessions(), told.Of(m.cfg.ID)))
 		}
-		out.Add(h.toldTo(r).Rows(m.cfg.ID, h.withoutSpaceSessions(r, h.shown(m.cfg.ID, m.keptSessions()))), owner)
 	}
-	out.Close()
-}
-
-type sessionStartRequest struct {
-	Via json.RawMessage `json:"via,omitempty"` // HTTP provenance, consumed before forwarding or persisting the start.
-	// Runtime and Channel are the requested execution dimensions; the manager resolves their legacy launcher.
-	Runtime          string             `json:"runtime,omitempty"`
-	Channel          string             `json:"channel,omitempty"`
-	Tier             string             `json:"tier,omitempty"`
-	Capability       string             `json:"capability,omitempty"`
-	ModelAliases     proto.ModelAliases `json:"model_aliases,omitempty"`
-	MachineID        string             `json:"machine_id"`
-	Cwd              string             `json:"cwd"`
-	Launcher         string             `json:"launcher"`
-	AgentType        string             `json:"agent_type,omitempty"`
-	WorkSession      bool               `json:"work_session,omitempty"`
-	Model            string             `json:"model,omitempty"` // picked in "New agent" for this start; empty: applyModel's
-	Prompt           string             `json:"prompt"`
-	ClientMsgID      string             `json:"client_msg_id,omitempty"`
-	Images           []proto.Image      `json:"images,omitempty"`
-	ResumeSessionID  string             `json:"resume_session_id"`
-	WorkspaceID      string             `json:"workspace_id"`
-	DesktopProjectID string             `json:"desktop_project_id"`
-	// Host selects the machine's enabled engine, defaulting to its configured host.
-	Host           string                    `json:"host,omitempty"`
-	PermissionMode string                    `json:"permission_mode,omitempty"`
-	Effort         string                    `json:"effort,omitempty"`
-	Orchestrator   *proto.OrchestratorConfig `json:"orchestrator,omitempty"`
-	// LauncherDefaultEffort keeps an explicit launcher's effort at its native default.
-	LauncherDefaultEffort bool   `json:"launcher_default_effort,omitempty"`
-	Speed                 string `json:"speed,omitempty"`
-	ServiceTier           string `json:"service_tier,omitempty"`
-	Ultracode             *bool  `json:"ultracode,omitempty"`
-	// Goal is applied after the first input. An unsupported goal must refuse the start.
-	Goal    string `json:"goal,omitempty"`
-	TabName string `json:"tab_name,omitempty"`
-	// Async permits input before readiness. NameHint names sessions whose first input the app sends separately.
-	Async    bool   `json:"async,omitempty"`
-	NameHint string `json:"name_hint,omitempty"`
-	TodoID   string `json:"todo_id,omitempty"`
-	// Pool resolves the execution target and per-machine directory.
-	Pool            string            `json:"pool,omitempty"`
-	AllowedMachines []string          `json:"allowed_machines,omitempty"`
-	MachineDirs     map[string]string `json:"machine_dirs,omitempty"`
-	StickyMachine   string            `json:"sticky_machine,omitempty"`
-	// Parent becomes an incoming parent link after the new session exists.
-	Parent proto.EntityRef `json:"parent,omitempty"`
-	// Links optionally attaches additional Core peer EntityLinks once the session starts.
-	Links           []proto.EntityLinkInput `json:"links,omitempty"`
-	IsSubagent      bool                    `json:"is_subagent,omitempty"`
-	ParentSessionID string                  `json:"parent_session_id,omitempty"`
-	ParentMachineID string                  `json:"parent_machine_id,omitempty"`
-	SubagentOrigin  string                  `json:"subagent_origin,omitempty"`
-	Origin          string                  `json:"origin,omitempty"`
-	Purpose         string                  `json:"purpose,omitempty"`
+	h.listCache.Legacy().Serve(w, r, scope, inputs, gzipWanted(r))
 }
 
 func (h *Hub) startSession(w http.ResponseWriter, r *http.Request) {
-	var input sessionStartRequest
+	var input startplan.Request
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, proto.MessageBodyLimit)) // a first message with its pictures
 	if err == nil {
 		err = json.Unmarshal(body, &input)
@@ -1210,226 +856,33 @@ func (h *Hub) startSession(w http.ResponseWriter, r *http.Request) {
 }
 
 // Neither a generated handoff nor an indirect request counts as the owner's input.
-func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p sessionStartRequest, handoff, indirect bool) {
-	if err := p.ModelAliases.Validate(); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	if len(p.ModelAliases) != 0 && p.ResumeSessionID != "" {
-		writeErr(w, http.StatusBadRequest, errors.New("model_aliases require a new Claude Code session"))
-		return
-	}
-	if err := p.Orchestrator.Validate(); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	p.Orchestrator = p.Orchestrator.Normalized()
-	if p.Orchestrator != nil && p.ResumeSessionID != "" {
-		writeErr(w, http.StatusBadRequest, errors.New("orchestrator settings require a new Antigravity session"))
-		return
-	}
-	orig := p
+func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p startplan.Request, handoff, indirect bool) {
 	replay := heldStartReplayOf(r.Context())
-	if strings.HasPrefix(p.ClientMsgID, proto.A2ADeliveryPrefix) || strings.HasPrefix(p.ClientMsgID, proto.SegmentOnceIDPrefix) {
-		writeErrCode(w, http.StatusBadRequest, "client_msg_id_reserved", i18n.Err("hub-send.reserved_id"))
-		return
-	}
-	if p.WorkSession && (p.Launcher == "" || p.AgentType == "" || strings.TrimSpace(p.Cwd) == "" ||
-		p.ResumeSessionID != "" || p.TodoID != "" || p.WorkspaceID != "" || p.Host != "") {
-		writeErrCode(w, http.StatusBadRequest, "work_target_required", errors.New("Choose a computer, project folder, harness and launcher for the new session."))
-		return
+	var replayID *string
+	if replay != nil {
+		replayID = &replay.opID
 	}
 	pr := principalOf(r.Context())
-	startOrigin, startOriginRef, originStatus, err := assistantwire.ValidateSessionStartOrigin(pr.Role == roleExtension, pr.Extension, p.Origin, p.Purpose, p.ResumeSessionID != "")
-	if err != nil {
-		writeErr(w, originStatus, err)
+	var plan startplan.Admission[Machine]
+	defer plan.Reservation.Release(h.releaseExecutionPoolSlot)
+	if !plan.Prepare(w, r, p, pr.facts(), handoff, replayID, h.captureHumanSubmission) {
 		return
 	}
-	hasSubagent, subStatus, err := assistantwire.NormalizeSubagentStart(pr.Role == roleFull || pr.Role == roleExtension, p.ResumeSessionID != "", &p.IsSubagent, &p.ParentSessionID, &p.ParentMachineID, &p.SubagentOrigin, string(p.Parent))
-	if err != nil {
-		writeErr(w, subStatus, err)
+	r = plan.HTTP
+	if !plan.Select(w, startplan.Pool{
+		Owner: func(w http.ResponseWriter, r *http.Request) (string, bool) { return h.owner(w, r, h.byRequest) }, Reserve: h.reserveExecutionPool, CallError: callErr,
+		Wait: h.waitManagerOf, Offers: h.managerCan, Offline: func(w http.ResponseWriter) { callErrNoRequest(w, errManagerOffline) },
+	}, startplan.Target[Machine]{
+		Owner: h.sessionOwner, Own: h.managerSelector().Own, Machine: h.reg().MachineByID, ID: func(m *Machine) string { return m.cfg.ID },
+		Cwd: startCwd, Revoked: h.machineAccess().RevokedID, Untrusted: h.trust.Untrusted, Announces: (*Machine).announces,
+		Modes: h.modeAccess(), Sessions: h.privateSessions(),
+	}) {
 		return
 	}
-	if hasSubagent {
-		indirect = true
-	}
-	if apierr.ImagesOverLimit(w, proto.HubImageLimits.For(p.AgentType), len(p.Images)) {
-		return
-	}
-	if !handoff && !hasSubagent && replay == nil {
-		r = h.captureHumanSubmission(r, p.Prompt)
-	}
-	// Taken before the to-do handoff adds its own words and images: only the owner's own input counts.
-	firstInput := p.ResumeSessionID == "" && (strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0)
-	if p.TodoID != "" && principalOf(r.Context()).Role != roleFull {
-		writeErr(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
-		return
-	}
-	// A start that attaches links changes the entity graph, which takes the role its own routes take (the manager's
-	// todoWriter): a full device or an extension, never a scoped token that may only start agents.
-	hasLinks := p.Parent != "" || len(p.Links) > 0
-	if hasLinks {
-		if role := principalOf(r.Context()).Role; role != roleFull && role != roleExtension {
-			writeErr(w, http.StatusForbidden, errors.New("this role cannot attach entity links"))
-			return
-		}
-	}
-	requirePoolLauncher := false
-	var poolOwner string
-	var poolReservation assistantwire.ExecutionPoolReservationID
-	defer func() { h.releaseExecutionPoolSlot(poolOwner, poolReservation, "", "") }()
-	// Resolve an optional Execution Pool before machine lookup so callers can omit machine_id and let Core route.
-	if poolName := strings.TrimSpace(p.Pool); poolName != "" && p.ResumeSessionID == "" {
-		explicitMachine := strings.TrimSpace(p.MachineID)
-		var allowed []string
-		for _, m := range p.AllowedMachines {
-			if m = strings.TrimSpace(m); m != "" {
-				allowed = append(allowed, m)
-			}
-		}
-		if explicitMachine != "" {
-			if len(allowed) > 0 && !slices.Contains(allowed, explicitMachine) {
-				writeErr(w, http.StatusBadRequest, fmt.Errorf("machine_id %q is not in allowed_machines", explicitMachine))
-				return
-			}
-			allowed = []string{explicitMachine}
-		}
-		// The pool is the request's manager's, the one whose pools the caller listed: the same name on another manager
-		// is another pool, on other computers.
-		var ok bool
-		poolOwner, ok = h.owner(w, r, h.byRequest)
-		if !ok {
-			return
-		}
-		if !h.requireStartCapability(w, r.Context(), poolOwner, assistantwire.CapabilityExecutionPools) {
-			return
-		}
-		resolved, reservationID, rerr := h.reserveExecutionPool(r.Context(), poolOwner, proto.ExecutionPoolResolveRequest{
-			Pool:            poolName,
-			StickyMachine:   cmp.Or(strings.TrimSpace(p.StickyMachine), explicitMachine),
-			AllowedMachines: allowed,
-			MachineDirs:     p.MachineDirs,
-			SpecOverride: proto.ExecutionSpec{
-				Runtime: strings.TrimSpace(p.Runtime),
-				Channel: strings.TrimSpace(p.Channel),
-				Model:   strings.TrimSpace(p.Model),
-				Effort:  strings.TrimSpace(p.Effort),
-			},
-		})
-		poolReservation = reservationID
-		if rerr != nil {
-			var refused *startRefused
-			if errors.As(rerr, &refused) {
-				writeErr(w, http.StatusBadRequest, rerr)
-				return
-			}
-			callErr(w, r, rerr)
-			return
-		}
-		if resolved.Saturated {
-			writeErrCode(w, http.StatusConflict, "pool_saturated", i18n.Err("assistant-execution.err_pool_saturated", i18n.Args{"pool": cmp.Or(resolved.PoolName, poolName)}))
-			return
-		}
-		if resolved.Kind == proto.ExecutionPoolAPI {
-			writeErr(w, http.StatusBadRequest, errors.New("direct API pool cannot start a machine session"))
-			return
-		}
-		if resolved.Machine == "" || resolved.Verdict.Level == proto.CombinationBlocked {
-			msg := "execution pool has no ready machine"
-			if len(resolved.Verdict.Reasons) > 0 && resolved.Verdict.Reasons[0].Text != "" {
-				msg = resolved.Verdict.Reasons[0].Text
-			}
-			writeErr(w, http.StatusBadRequest, errors.New(msg))
-			return
-		}
-		if len(allowed) > 0 && !slices.Contains(allowed, resolved.Machine) {
-			writeErr(w, http.StatusBadRequest, fmt.Errorf("execution pool resolved to %q outside the allowed machines", resolved.Machine))
-			return
-		}
-		p.MachineID = resolved.Machine
-		p.Cwd = cmp.Or(strings.TrimSpace(p.Cwd), resolved.ResolvedCwd)
-		explicitLauncher := strings.TrimSpace(p.Launcher)
-		explicitRuntime := strings.TrimSpace(p.Runtime)
-		explicitChannel := strings.TrimSpace(p.Channel)
-		requirePoolLauncher = explicitLauncher == "" && resolved.Launcher != ""
-		p.Launcher = cmp.Or(explicitLauncher, resolved.Launcher)
-		if explicitLauncher == "" || explicitRuntime != "" || explicitChannel != "" {
-			p.Runtime = cmp.Or(explicitRuntime, resolved.Spec.Runtime)
-			p.Channel = cmp.Or(explicitChannel, resolved.Spec.Channel)
-		}
-		p.Model = cmp.Or(strings.TrimSpace(p.Model), resolved.Spec.Model)
-		p.Effort = cmp.Or(strings.TrimSpace(p.Effort), resolved.Spec.Effort)
-		p.Speed = cmp.Or(strings.TrimSpace(p.Speed), resolved.Speed)
-		p.PermissionMode = cmp.Or(strings.TrimSpace(p.PermissionMode), resolved.PermissionMode)
-	}
-	// An extension's token starts (or resumes) agents on its own manager's machines only (ownership.go).
-	owner := h.sessionOwner(p.MachineID, p.ResumeSessionID)
-	if _, err := h.extensionsOwn(r, owner); err != nil {
-		writeErrCode(w, http.StatusForbidden, codeOtherManager, err)
-		return
-	}
-	// Resuming with a permission mode changes that session's mode: an extension's token, only of a conversation its
-	// extension opened (extension_modes.go).
-	modeRestricted := pr.Role == roleScoped && !slices.Contains(pr.Scopes, extwire.ScopeAgentsPermissionMode)
-	if modeRestricted && (p.PermissionMode != "" || p.ResumeSessionID != "") {
-		scopedPermissionDenied(w, extwire.ScopeAgentsPermissionMode)
-		return
-	}
-	m := h.localMachine(p.MachineID)
-	if m == nil {
-		writeErr(w, http.StatusNotFound, i18n.Err("devices-api.unknown_machine"))
-		return
-	}
-	if pr.Role == roleExtension && p.ResumeSessionID != "" && p.PermissionMode != "" {
-		if why := h.extensionModeRefused(pr, p.MachineID, p.ResumeSessionID, map[string]any{"permission_mode": p.PermissionMode}); why != "" {
-			h.refuseExtensionMode(w, r, pr, p.MachineID, p.ResumeSessionID, p.PermissionMode, why)
-			return
-		}
-	}
-	if restrictedAgentData(r) {
-		// A scoped token resumes only a chat its computer lists, shown and outside any space. An extension's
-		// resume is decided last (extensionResume): one its computer no longer lists goes to the computer's check (#10941).
-		if pr.Role == roleScoped && p.ResumeSessionID != "" && !h.publicSessionForControl(m, p.ResumeSessionID) {
-			writeErr(w, http.StatusNotFound, errDeleteUnknown)
-			return
-		}
-		if identity.InSpace(startCwd(m, p.Cwd)) {
-			writeErrCode(w, http.StatusForbidden, "permission_denied", i18n.Err("apierr-apierr.health_start_forbidden"))
-			return
-		}
-	}
-	if h.isRevokedID(m.cfg.ID) {
-		writeErrCode(w, http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
-		return
-	}
-	if h.machineUntrusted(m.cfg.ID) { // not confirmed yet (machine_trust.go)
-		writeErrCode(w, http.StatusConflict, "machine_pending", i18n.Err("hub-machine_trust.start_pending"))
-		return
-	}
-	if p.AgentType != "" && !agentTypeRe.MatchString(p.AgentType) {
-		writeErr(w, http.StatusBadRequest, errors.New("unsupported agent type"))
-		return
-	}
-	if p.ServiceTier != "" && !m.announces(nodeproto.SessionStartServiceTier) {
-		writeErrCode(w, http.StatusConflict, proto.CodeNodeOutdated, i18n.Err("hub-machine.node_no_session_start_speed"))
-		return
-	}
-	if len(p.ModelAliases) != 0 && !m.announces(nodeproto.SessionStartModelAliases) {
-		writeErrCode(w, http.StatusConflict, proto.CodeNodeOutdated, i18n.Err("hub-machine.node_no_model_aliases"))
-		return
-	}
-	if poolOwner != "" && owner != poolOwner && !h.requireStartCapability(w, r.Context(), owner, assistantwire.CapabilityExecutionPools) {
-		return
-	}
-	if hasLinks && !h.requireStartCapability(w, r.Context(), owner, assistantwire.CapabilityEntityLinks) {
-		return
-	}
-	opID := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Persona-Op-Id")))
-	if replay != nil {
-		opID = replay.opID
-	}
-	canHold := replay == nil && !handoff && p.ResumeSessionID == "" && opID != "" &&
-		clientop.IsUUID(opID) && personSent(r.Context()) && h.requestWants(r, proto.FeatureAgentStartHold)
+	p, orig, m, owner := plan.Request, plan.Original, plan.Machine, plan.Owner
+	hasLinks, hasSubagent, firstInput := plan.Links, plan.Subagent, plan.FirstInput
+	indirect = indirect || hasSubagent
+	opID, canHold := plan.Hold(replayID, handoff, personSent, h.requestWants)
 	if canHold && !m.isConnected() && h.tryHoldStart(r.Context(), w, r, m, orig, opID, true) {
 		return
 	}
@@ -1479,7 +932,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		name = nameFrom // Claude's desktop app has no tab: its manager names the session once the start has ended
 	}
 	// Resolve the agent parameters with the time remaining since the original start.
-	if requirePoolLauncher {
+	if plan.RequireLauncher {
 		params["require_launcher"] = true
 	}
 	start := assistantwire.StartKey(randomHex(8)) // this start, to its manager: from its params to its end and to-do link
@@ -1488,7 +941,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	delete(params, "capability")
 	cancel()
 	if err != nil {
-		var refused *startRefused
+		var refused *startplan.Refused
 		if errors.As(err, &refused) {
 			writeErr(w, 400, err)
 			return
@@ -1496,19 +949,9 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		startErr(err) // 503 assistant_offline without the manager (the machine is its to reach), else 502
 		return
 	}
-	// Account for the launcher the manager actually chose.
 	resolvedLauncher, _ := params["launcher"].(string)
-	if requirePoolLauncher && resolvedLauncher != p.Launcher {
-		writeErrCode(w, http.StatusConflict, proto.CodeLauncherMissing, i18n.Err("apierr-apierr.launcher_missing", i18n.Args{"machine": m.name(), "launcher": p.Launcher}))
-		return
-	}
 	resolvedAgent, _ := params["agent_type"].(string)
-	if resolvedAgent != "" && !agentTypeRe.MatchString(resolvedAgent) {
-		writeErr(w, http.StatusBadRequest, errors.New("unsupported agent type"))
-		return
-	}
-	if mode, _ := params["permission_mode"].(string); modeRestricted && mode != "" {
-		scopedPermissionDenied(w, extwire.ScopeAgentsPermissionMode)
+	if !plan.CheckResolved(w, params, resolvedLauncher, resolvedAgent, m.name) {
 		return
 	}
 	if resolvedAgent == "" && p.ResumeSessionID != "" {
@@ -1533,49 +976,20 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			mergeTodoImages(params, handoffImages)
 		}
 	}
-	if handoff {
-		if resolvedLauncher != p.Launcher {
-			writeErr(w, http.StatusConflict, i18n.Err("hub-context_handoff.launcher_missing"))
-			return
-		}
-		params["require_launcher"] = true
+	if !plan.CheckHandoff(w, params, resolvedLauncher, handoff) {
+		return
 	}
 	async, _ = params["async"].(bool)
 	ctx, cancel = context.WithDeadline(parent, startedAt.Add(startBudgetForLauncher(async && !p.WorkSession, resolvedLauncher)))
 	defer cancel()
-	method := "session.start"
-	if p.WorkSession {
-		method = devicewire.MethodStartWorkSession // An old node must refuse, never silently ignore strict start options.
-		if params["launcher"] != p.Launcher || (strings.TrimSpace(p.Model) != "" && params["model"] != strings.TrimSpace(p.Model)) {
-			writeErrCode(w, http.StatusConflict, "work_target_changed", errors.New("The selected launcher or model changed."))
-			return
-		}
-		if strings.TrimSpace(p.Model) == "" {
-			// Launcher default leaves model and process fingerprints unspecified.
-			delete(params, "model")
-			delete(params, "model_fingerprint")
-			delete(params, "proc_fingerprint")
-		}
-		if p.Effort == "" {
-			delete(params, "effort")
-		}
-		setWorkLauncherConfig(m, p.Launcher, params)
-	}
-	// A delegated resume requires a public, known conversation on the target machine.
-	checkedResume := false
-	if pr.Role == roleExtension && p.ResumeSessionID != "" {
-		var ok bool
-		if checkedResume, ok = h.extensionResume(w, m, p.ResumeSessionID); !ok {
-			return
-		}
-	}
-	if checkedResume {
-		params["resume_outside_health"] = true // nodeproto.ResumeOutsideHealth: set after the manager's fill, never the caller's
+	method, allowed := plan.NodeRequest(w, params, h.privateSessions(), setWorkLauncherConfig)
+	if !allowed {
+		return
 	}
 	if p.ResumeSessionID == "" && opID != "" {
 		params["op_id"] = opID // nodeproto.StartOpID: recorded by the node for reconnect reconciliation (#10674)
 	}
-	if h.machineOwner(m.cfg.ID) != owner {
+	if h.reg().MachineOwner(m.cfg.ID) != owner {
 		startErr(errManagerOffline)
 		return
 	}
@@ -1584,9 +998,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	report := assistantwire.StartEnded{MachineID: m.cfg.ID, SessionID: p.ResumeSessionID, Launcher: resolvedLauncher, OK: err == nil, Start: start}
 	if results != nil {
 		report.Result = &assistantwire.AgentStartResult{
-			ID: assistantwire.AgentStartResultID(randomHex(16)), SessionID: wireids.SessionID(res.Session.SessionID),
-			Starting: res.Session.Starting, PickedModel: p.Model, PlannedModel: model,
-			Launcher: res.Session.Launcher, Model: res.Session.Model, Instead: res.Instead,
+			ID: assistantwire.AgentStartResultID(randomHex(16)), SessionID: wireids.SessionID(res.Session.SessionID), Starting: res.Session.Starting, PickedModel: p.Model, PlannedModel: model, Launcher: res.Session.Launcher, Model: res.Session.Model, Instead: res.Instead,
 		}
 	}
 	if replay != nil {
@@ -1598,9 +1010,9 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			return
 		}
 		h.startEnded(owner, results, report, err)
-		if re := (*rpc.Error)(nil); checkedResume && errors.As(err, &re) && re.Code == proto.CodeResumeUnknown {
+		if plan.ResumeHidden(err) {
 			// Use the same hidden-session error when the node rejects the guarded resume.
-			writeErr(w, http.StatusNotFound, errDeleteUnknown)
+			writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 			return
 		}
 		startErr(apierr.OnMachine(err, m.name())) // a launcher the new tab cannot run "on <name>'s MacBook"
@@ -1638,16 +1050,10 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	}
 	res.Session.MachineID = m.cfg.ID
 	res.Session.Origin, res.Session.OriginRef, res.Session.OpenedBy = "", "", ""
-	if res.Session.SessionID != "" && (pr.Role == roleExtension || pr.Role == roleScoped) {
-		extRole := assistantwire.AgentExternalRoleExtension
-		if pr.Role == roleScoped {
-			extRole = assistantwire.AgentExternalRoleScoped
-		}
+	if extRole := pr.facts().ExternalRole(); res.Session.SessionID != "" && extRole != "" {
 		recCtx, recCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		recRes, recErr := callAssistant(recCtx, h.asstOf(owner), assistantwire.AgentExternalOriginMethod, assistantwire.AgentExternalOriginParams{
-			MachineID: wireids.MachineID(m.cfg.ID), SessionID: wireids.SessionID(res.Session.SessionID),
-			Role: extRole, Extension: wireids.ExtensionID(pr.Extension), Origin: startOrigin, OriginRef: startOriginRef,
-			Create: p.ResumeSessionID == "", Resume: p.ResumeSessionID != "",
+			MachineID: wireids.MachineID(m.cfg.ID), SessionID: wireids.SessionID(res.Session.SessionID), Role: extRole, Extension: wireids.ExtensionID(pr.Extension), Origin: plan.Origin, OriginRef: plan.OriginRef, Create: p.ResumeSessionID == "", Resume: p.ResumeSessionID != "",
 		})
 		recCancel()
 		if recErr != nil {
@@ -1666,9 +1072,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			parentMachine = ""
 		}
 		res.Session.SetSubagentProvenance(
-			cmp.Or(res.Session.ParentMachineID(), parentMachine),
-			res.Session.A2ATaskID(),
-			cmp.Or(res.Session.SubagentOrigin(), p.SubagentOrigin),
+			cmp.Or(res.Session.ParentMachineID(), parentMachine), res.Session.A2ATaskID(), cmp.Or(res.Session.SubagentOrigin(), p.SubagentOrigin),
 		)
 	}
 	if hasLinks && res.Session.SessionID != "" {
@@ -1726,14 +1130,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 				Sender:     assistantwire.UserSpokeSenderPerson,
 			})
 	}
-	if poolReservation != "" {
-		if async && res.Session.SessionID != "" && res.Session.Starting && (!listed || namingSession.Starting) {
-			go h.releasePoolSlotOnceSettled(poolOwner, m.cfg.ID, res.Session.SessionID, poolReservation)
-		} else {
-			h.releaseExecutionPoolSlot(poolOwner, poolReservation, m.cfg.ID, res.Session.SessionID)
-		}
-		poolReservation = ""
-	}
+	plan.Reservation.Started(m.cfg.ID, res.Session, async, listed, namingSession.Starting, h.releaseExecutionPoolSlot, h.releasePoolSlotOnceSettled)
 	m.mu.Lock()
 	engine := proto.EngineNames[cmp.Or(p.Host, startEngine(m.info))]
 	m.mu.Unlock()
@@ -1745,7 +1142,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	writeJSON(w, res)
 	if p.TabName == "" && p.ResumeSessionID == "" && !desktopStartLauncher(resolvedLauncher) {
 		requested, _ := params["tab_name"].(string)
-		_ = h.notifyBus(h.machineOwner(m.cfg.ID), assistantwire.EventAgentTabNameStarted, assistantwire.AgentTabNameStart{
+		_ = h.notifyBus(h.reg().MachineOwner(m.cfg.ID), assistantwire.EventAgentTabNameStarted, assistantwire.AgentTabNameStart{
 			MachineID: assistantwire.AgentMachineID(m.cfg.ID), SessionID: assistantwire.AgentSessionID(res.Session.SessionID),
 			TabID:           assistantwire.AgentTabID(cmp.Or(namingSession.SlotID, namingSession.TabID)),
 			ExpectedTabName: cmp.Or(namingSession.RenamableTabName(), requested), NameFrom: nameFrom,
@@ -1820,12 +1217,14 @@ type client struct {
 	traffic        trafficAttribution   // inferred once from the upgrade; hello may refine platform
 	indexedSubs    map[[2]string]uint64 // subscription generation under Hub.mu
 	subs           map[[2]string]bool
+	subWG          sessioncache.BacklogWorkers
 	termSubs       map[[3]string]bool       // canonical machine, session, requested machine; independent of stream retries
 	fsw            map[[3]string]fsWatchReq // {machine id, cwd, asked id} -> the folders this browser has open there (fswatch.go)
 	phone          bool
 	phoneID        string
 	phoneToolNames map[string]bool
-	relayChannels  map[string]*deviceRelayChannel
+	phonePhysical  bool
+	relay          *devicerelay.Connection
 	activeAt       time.Time
 	sim            bool // a simulator registered as phone: only used when no real iPhone is connected
 	// runtimeCLI: the phone's DEBUG app offers its runtime CLI (runtime_cli.go); never one of the phone's tools.
@@ -1834,7 +1233,6 @@ type client struct {
 	desktop bool
 	// device, role and kind: whose credential opened the connection (devicetokens.go); device is empty for the pairing token.
 	device, role, kind string
-	devicePrefs        devicePrefSocket
 	scopes             []string
 	expiresAt          time.Time
 	uiConnection       string // hub-owned identity for targeted extension page transport
@@ -1908,6 +1306,7 @@ func (h *Hub) broadcast(v any) {
 	if carries {
 		elicitation = ix.Kind == proto.IxElicitation
 		approvalMirror = ix.MirrorOf != ""
+		h.leaveToOrca(ix)
 	}
 	h.broadcastToApprovalMirror(typ, b, elicitation, approvalMirror)
 }
@@ -1934,14 +1333,11 @@ func (h *Hub) broadcastToApprovalMirror(typ string, b []byte, elicitation, appro
 	h.bus.audience.broadcast.Lock()
 	defer h.bus.audience.broadcast.Unlock()
 	h.mu.Lock()
-	if h.deletedConversationEventLocked(typ, b) {
+	b, accepted := h.replay.Append(typ, b, elicitation, approvalMirror, time.Now(), randomHex)
+	if !accepted {
 		h.mu.Unlock()
 		return
 	}
-	if h.events == nil {
-		h.events = newEventLog()
-	}
-	b = h.events.addApprovalMirror(b, elicitation, approvalMirror, time.Now())
 	targets := make([]*client, 0, len(h.clients))
 	for c := range h.clients {
 		targets = append(targets, c)
@@ -1955,7 +1351,7 @@ func (h *Hub) broadcastToApprovalMirror(typ string, b []byte, elicitation, appro
 	for _, c := range targets {
 		c.mu.Lock()
 		features := c.meta.features
-		if (c.role != roleScoped || typ == "sessions") && (!elicitation || features["elicitation"]) &&
+		if httpauth.Socket(c.role).Broadcast(typ) && (!elicitation || features["elicitation"]) &&
 			(!approvalMirror || features[featureApprovalMirrors] || c.urlFeatures[featureApprovalMirrors]) &&
 			(typ != legacyLarkEvent || !features[featureLarkViaMessaging]) {
 			l := c.frameLangLocked()
@@ -2158,7 +1554,7 @@ func (h *Hub) toSubscribersWith(machineID, sessionID, feature string, v any) {
 	defer h.mu.Unlock()
 	// The node remembers a delta before publishing it. A disconnect may have
 	// cleared that text even before this publisher obtained the session lock.
-	if d, ok := v.(deltaPush); ok && h.deltas != nil && d.Text != h.deltas[key] {
+	if d, ok := v.(deltaPush); ok && h.deltas != nil && (d.Text != h.deltas[key] || d.ItemID != h.deltaItems[key]) {
 		return
 	}
 	for _, to := range targets {
@@ -2228,6 +1624,7 @@ func (h *Hub) toSubscribersLocked(machineID, sessionID, feature string, v any) {
 // Sorted fields preserve legacy frame bytes without map allocation.
 type (
 	deltaPush struct {
+		ItemID    string `json:"item_id,omitempty"`
 		MachineID string `json:"machine_id"`
 		SessionID string `json:"session_id"`
 		Text      string `json:"text"`
@@ -2381,7 +1778,7 @@ func (h *Hub) phoneClient(tool ...string) *client {
 }
 
 func (h *Hub) socketUnavailableLocked(c *client) bool {
-	return h.wsStopping || h.stopping.Load() || h.quiesce.switching.Load() || h.isDeviceRevoked(c.device) || c.role == roleReadOnly && !h.readOnlyPrincipalAllowed(c.kind)
+	return h.wsStopping || h.stopping.Load() || h.quiesce.switching.Load() || h.devtok.devices.Revoked(c.device) || httpauth.Socket(c.role).Disabled(c.kind, h.readOnlySessionsAllowed)
 }
 
 func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
@@ -2405,7 +1802,8 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(64 << 20)
 	ctx, cancel := context.WithCancel(r.Context())
 	who := principalOf(r.Context())
-	if who.Role == roleReadOnly && (!h.readOnlyPrincipalAllowed(who.Kind) || who.ExpiresAt.IsZero() || !time.Now().Before(who.ExpiresAt)) {
+	access := httpauth.Socket(who.Role)
+	if access.Expired(who.Kind, who.ExpiresAt, h.readOnlySessionsAllowed) {
 		cancel()
 		_ = conn.Close(wsCloseReadOnlyExpired, "read-only session expired")
 		return
@@ -2423,14 +1821,13 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 	c := &client{cancel: cancel, done: ctx.Done(), hub: h, conn: conn, subs: map[[2]string]bool{}, since: time.Now(),
 		device: who.ID, role: who.Role, kind: who.Kind, scopes: slices.Clone(who.Scopes), expiresAt: who.ExpiresAt,
-		delta:    who.Role != roleScoped && who.Role != roleReadOnly && who.Role != roleExtension && wantsFeature(r, featureSessionsDelta),
-		listMode: who.Role != roleScoped && who.Role != roleExtension && wantsFeature(r, featureSessionsList), have: map[string]map[string][]byte{},
+		delta:    access.Delta() && wantsFeature(r, featureSessionsDelta),
+		listMode: access.List() && wantsFeature(r, featureSessionsList), have: map[string]map[string][]byte{},
 		urlFeatures: urlFeatures(r), acceptLang: i18n.FromRequest(r), meta: requestClientOf(r.Context()).socketMeta(ctx.Done())}
-	c.extSocket = extsocket.New(who.Manager, c.scopes, who.Role == roleExtension && h.spacesHidden(r), h.machineOwner,
+	c.extSocket = extsocket.New(who.Manager, c.scopes, access.HideSpaces(func() bool { return h.sessionAccess().HideSpaces(r) }), h.reg().MachineOwner,
 		h.extensionSessionSpace, c.socketSubscribed, h.toldTo(r).Socket())
-	c.devicePrefs.target.Name = clip(who.Name, 80)
 	appCtx := ctx
-	if c.role == roleReadOnly {
+	if access.ReadOnly() {
 		// A 4001 handshake owns the transport until its close frame goes out.
 		// Cancel subscriptions and other application work as soon as access ends.
 		var stopWork context.CancelFunc
@@ -2460,7 +1857,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	if h.socketUnavailableLocked(c) {
 		h.mu.Unlock()
 		cancel()
-		if c.role == roleReadOnly {
+		if access.ReadOnly() {
 			_ = conn.Close(wsCloseReadOnlyExpired, "read-only session unavailable")
 		} else {
 			_ = conn.CloseNow()
@@ -2469,7 +1866,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 	putEntry(&h.wsConnections, c, struct{}{})
 	h.mu.Unlock()
-	var session *deviceSessionConnection
+	var session *httpauth.DeviceSession
 	var writerDone chan struct{}
 	defer func() {
 		cancel()
@@ -2478,14 +1875,14 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 			<-writerDone
 		}
 		c.rotateSocketTraffic(time.Now(), true)
-		session.disconnected(err)
+		h.deviceSessionDisconnected(session, c, err)
 		h.dropClient(c)
 		c.mu.Lock()
 		subs := c.subs
 		c.subs = map[[2]string]bool{}
 		c.mu.Unlock()
 		for k := range subs {
-			if m := h.localMachine(k[0]); m != nil {
+			if m := h.reg().MachineByID(k[0]); m != nil {
 				// Each unwatch on its own: one node slow to answer holds up neither the others nor what follows here.
 				m.watcherLeft(k[1])
 				go m.syncUnwatch(k[1])
@@ -2500,22 +1897,23 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		for _, manager := range c.extTerm.Managers() {
 			_ = h.notifyBus(manager, extwire.EventExtTerminalConnectionGone, h.uiPrincipal(c))
 		}
+		c.subWG.Wait()
 	}()
 
 	// Track registration too: shutdown must not miss a newly hijacked connection.
-	session = h.deviceSessionConnected(r.WithContext(ctx), c)
+	session = h.deviceSessionConnected(r.WithContext(ctx))
 	if session != nil {
 		// Normal client cancellation is not a hub shutdown.
-		session.ctx = r.Context()
-		c.deviceSessionID = session.id
+		session.SetContext(r.Context())
+		c.deviceSessionID = session.ID()
 	}
 	if !h.registerAndReplay(r, c, h.helloFor(who)) {
-		if c.role == roleReadOnly {
+		if access.ReadOnly() {
 			_ = conn.Close(wsCloseReadOnlyExpired, "read-only session unavailable")
 		}
 		return
 	}
-	if c.role != roleReadOnly {
+	if !access.ReadOnly() {
 		go h.fleetClientsChanged() // an app that takes elicitations (fleet_link.go)
 	}
 
@@ -2523,15 +1921,15 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer close(writerDone)
 		defer c.cancel()
-		session.writerStopped(c.writeWS(ctx, conn, func(hb heartbeatConfig) {
-			session.heartbeat(hb)
+		session.WriterStopped(c.writeWS(ctx, conn, func(hb heartbeatConfig) {
+			session.Heartbeat(h.deviceSessionWriter(), hb.Interval)
 			if err := setHeartbeatKeepAlive(upgrade.conn, hb); err != nil {
 				h.logf("websocket keepalive: %v", err)
 			}
 		}))
 	}()
 
-	c.sendJSON(proto.NewMachinesEvent(localizedMachines(c.lang(), h.machineList())))
+	c.sendJSON(proto.NewMachinesEvent(localizedMachines(c.lang(), h.reg().MachineList())))
 	if wantsCounts(c) {
 		h.mu.Lock()
 		for _, frame := range h.countsMessages() {
@@ -2542,7 +1940,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	if c.listMode {
 		h.sessionListNotice(c)
 	} else {
-		for _, m := range h.machinesNow() {
+		for _, m := range h.reg().MachinesNow() {
 			h.snapshotSessions(c, m)
 		}
 	}
@@ -2593,7 +1991,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		DeviceName    string          `json:"device_name"`
 		DeviceID      string          `json:"device_id"` // register_phone / register_desktop: the app's id for pushes
 		Platform      string          `json:"platform"`
-		Simulator     bool            `json:"simulator"`
+		Simulator     *bool           `json:"simulator"`
 		Tools         []proto.Tool    `json:"tools"`
 		CallID        string          `json:"call_id"`
 		Content       []proto.Content `json:"content"`
@@ -2635,24 +2033,26 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	if json.Unmarshal(data, &msg) != nil {
 		return
 	}
-	if c.role == roleScoped && !httpauth.ScopedSocketCommand(msg.Type) || c.role == roleExtension && !extsocket.Command(msg.Type) {
-		return
-	}
-	if c.role == roleReadOnly && (h.rejectDisabledReadOnly(c) || !httpauth.ReadOnlySocketCommand(msg.Type)) {
+	access := httpauth.Socket(c.role)
+	if !access.Accept(msg.Type, extsocket.Command, func() bool { return h.rejectDisabledReadOnly(c) }) {
 		return
 	}
 	h.mu.Lock()
 	c.activeAt = time.Now()
+	h.syncDeviceRelayPresence(c)
 	h.mu.Unlock()
+	if !access.Dispatch(msg.Type) {
+		return
+	}
 	switch msg.Type {
 	case string(devicewire.DevicePrefFrameDevicePrefReady):
-		c.readyDevicePrefs(data)
+		h.readyDevicePrefs(c, data)
 	case string(devicewire.DevicePrefFrameDevicePrefReceipt):
-		c.receiveDevicePref(data)
+		c.relay.Receipt(data)
 	case "extension_ui_stream":
 		h.forwardUIStream(ctx, c, data)
 	case string(extwire.ExtTerminalActionOpen), string(extwire.ExtTerminalActionSubscribe), string(extwire.ExtTerminalActionInput), string(extwire.ExtTerminalActionResize), string(extwire.ExtTerminalActionClose):
-		c.extTerm.Forward(ctx, c.role == roleFull && c.uiConnection != "", data, c.sendJSON, h.defaultOwner, h.extTerminalCall(c))
+		c.extTerm.Forward(ctx, access.ExtensionTerminal(c.uiConnection), data, c.sendJSON, h.defaultOwner, h.extTerminalCall(c))
 	case "client_hello":
 		h.onClientHello(c, data)
 		c.rotateSocketTraffic(time.Now(), false)
@@ -2661,13 +2061,10 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	case "ping":
 		h.onAppPing(c, data)
 	case "terminal_subscribe":
-		if c.role != roleFull && paneAddress(msg.SessionID) { // a shell by pane: full devices only (panes.go)
-			c.sendJSON(map[string]any{"type": "terminal", "machine_id": msg.MachineID, "session_id": msg.SessionID, "error": "forbidden: a terminal opened by pane needs a full device"})
-			return
-		}
-		if c.role != roleFull && msg.Control != nil { // driving a terminal is typing into it: an answer-only device only watches
-			msg.Control, msg.Takeover = nil, false
+		if !extterminal.AdmitSubscription(access.Full(), paneAddress(msg.SessionID), msg.MachineID, msg.SessionID, &msg.Control, &msg.Takeover, func(e proto.TerminalErrorEvent) { c.sendJSON(e) }, func() {
 			c.sendTerm(termControlMessage(msg.MachineID, msg.SessionID, "unsupported", nil, i18n.T(c.lang(), "hub-http.watch_only")))
+		}) {
+			return
 		}
 		h.terminalSubscribeFit(ctx, c, msg.MachineID, msg.SessionID, msg.Epoch, msg.AfterSeq, msg.Control, msg.Takeover, msg.Fit && msg.Control != nil, msg.Pace)
 	case "terminal_input":
@@ -2684,10 +2081,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		h.terminalOutputAuth(ctx, c, msg.MachineID, msg.SessionID, msg.LocalMachineID, msg.Nonce)
 	case "terminal_replay":
 		h.terminalReplay(c, msg.MachineID, msg.SessionID, msg.RequestID, msg.Epoch, msg.AfterSeq)
-	case "fs_watch": // #2439: full devices only, like listing the folders (an answer-only device cannot)
-		if c.role != roleFull {
-			return
-		}
+	case "fs_watch":
 		h.fsWatchSet(c, msg.MachineID, cleanFsWatch(msg.Cwd, msg.Paths, msg.Git))
 	case "herdr_open":
 		h.herdrOpen(ctx, c, msg.MachineID, msg.ID, msg.SessionID, msg.Cols, msg.Rows, msg.Focus)
@@ -2702,11 +2096,11 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	case "herdr_focus": // a view shows another session or pane: herdr's focus moves with it (herdrclient.go)
 		h.herdrFocus(c, msg.ID, msg.SessionID)
 	case "subscribe":
-		m := h.localMachine(msg.MachineID)
+		m := h.reg().MachineByID(msg.MachineID)
 		if m == nil {
 			return
 		}
-		if (c.role == roleScoped || c.role == roleReadOnly) && !h.scopedPublicSession(m.cfg.ID, msg.SessionID) || c.role == roleExtension && !c.extSocket.SessionVisible(m.cfg.ID, msg.SessionID) {
+		if !access.Subscribe(m.cfg.ID, msg.SessionID, h.scopedPublicSession, c.extSocket.SessionVisible) {
 			return
 		}
 		// A deletion either clears this watch or is visible before it is added.
@@ -2714,7 +2108,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		h.mu.Lock()
 		if m.conversationDeleted(msg.SessionID) {
 			h.mu.Unlock()
-			c.sendJSON(deletedConversationEvent(m.cfg.ID, msg.SessionID))
+			c.sendJSON(sessioncache.DeletedConversationEvent(m.cfg.ID, msg.SessionID))
 			return
 		}
 		a := h.audienceLocked()
@@ -2732,12 +2126,11 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		h.sendLiveText(c, m.cfg.ID, msg.SessionID)
 		m.replayLiveTools(c, msg.SessionID)
 		// Watch setup can wait for the node and must leave the socket reader free.
-		go func() {
-			m.syncWatchWithRetry(ctx, msg.SessionID)
-			h.sendBacklog(ctx, c, m, msg.SessionID, msg.SinceSeq)
-		}()
+		c.subWG.Start(ctx, key, func() { m.syncWatchWithRetry(ctx, msg.SessionID) }, func(sub context.Context) {
+			h.sendBacklog(sub, c, m, msg.SessionID, msg.SinceSeq)
+		})
 	case "unsubscribe":
-		m := h.localMachine(msg.MachineID)
+		m := h.reg().MachineByID(msg.MachineID)
 		if m == nil {
 			return
 		}
@@ -2749,36 +2142,45 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		c.mu.Unlock()
 		h.bus.audience.unsubscribe(c, key)
 		h.mu.Unlock()
+		c.subWG.Cancel(key)
 		if had {
 			m.watcherLeft(msg.SessionID)
 			h.fleetClientsChanged()
 			go m.syncUnwatch(msg.SessionID)
 		}
 	case "register_phone":
-		if c.role != roleFull { // runs tools on behalf of claude: not for an answer-only device
-			return
-		}
-		tools, cli := splitRuntimeCLI(msg.Tools)
+		simulator := msg.Simulator != nil && *msg.Simulator
+		tools, cli := httpauth.SplitRuntimeCLI(msg.Tools)
 		if cli && len(tools) == 0 {
 			// Only a script-driven simulator gets runtime CLI access.
 			h.mu.Lock()
-			c.runtimeCLI, c.sim, c.name, c.since = true, msg.Simulator, msg.DeviceName, time.Now()
+			wasPhone := c.phone
+			c.runtimeCLI, c.sim, c.name, c.since = true, simulator, msg.DeviceName, time.Now()
+			h.syncDeviceRelayPresence(c)
+			c.phone, c.phonePhysical, c.phoneToolNames = false, false, nil
+			h.ext.phoneReady.Drop(c, c.device, c.since)
 			h.mu.Unlock()
-			h.noteClientAppSimulator(c, msg.Simulator)
+			h.noteClientAppSimulator(c, simulator)
+			if wasPhone {
+				h.devicesChanged()
+			}
 			return
 		}
 		deviceID := cmp.Or(msg.DeviceID, c.device, "legacy")
 		h.mu.Lock()
-		c.phone, c.sim, c.name, c.since, c.pushDevice = true, msg.Simulator, msg.DeviceName, time.Now(), msg.DeviceID
-		c.runtimeCLI = cli
-		c.phoneID = deviceID
+		c.phone, c.sim, c.name, c.since, c.pushDevice = true, simulator, msg.DeviceName, time.Now(), msg.DeviceID
+		c.runtimeCLI, c.phoneID = cli, deviceID
+		h.syncDeviceRelayPresence(c)
+		c.phonePhysical = msg.Simulator != nil && !simulator && principalOf(ctx).facts().UserDeviceWrite()
 		c.phoneToolNames = map[string]bool{}
 		for _, tool := range tools {
 			c.phoneToolNames[tool.Name] = true
 		}
+		h.phoneReadyLocked(c, msg.Platform)
 		h.mu.Unlock()
-		h.noteClientAppSimulator(c, msg.Simulator)
-		if strings.HasPrefix(c.device, "pair_") {
+		h.noteClientAppSimulator(c, simulator)
+		h.devicesChanged()
+		if !httpauth.PersistPhone(c.device) {
 			// Pairing registrations are transient. The device re-registers after exchanging its token.
 			return
 		}
@@ -2790,24 +2192,28 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	case "unregister_desktop":
 		h.unregisterDesktop(c)
 	case "seen":
-		if m := h.localMachine(msg.MachineID); m != nil && msg.SessionID != "" && h.allowSeen(ctx, msg.Manual) {
+		if m := h.reg().MachineByID(msg.MachineID); m != nil && msg.SessionID != "" && h.allowSeen(ctx, msg.Manual) {
 			h.markSeen(m.cfg.ID, msg.SessionID, msg.Manual, msg.ObservedAt)
 		}
 	case "interaction_seen":
-		if c.role == roleFull && !c.runtimeCLI && msg.InteractionID != "" {
+		if c.isHeadset() {
+			h.reported.headsets.Seen(c, c.device, data)
+		}
+		if access.UserSeen(c.runtimeCLI, msg.InteractionID) {
 			h.markInteractionSeen(msg.InteractionID)
 		}
-	case "tool_result":
-		if c.role != roleFull {
-			return
+	case "wearing_state":
+		if c.isHeadset() && access.Wearing(c.runtimeCLI) {
+			h.reported.headsets.Wearing(c, c.device, data)
 		}
-		h.toolResult(msg.CallID, proto.ToolResult{Content: msg.Content, IsError: msg.IsError})
+	case "tool_result":
+		h.phoneReplies.Deliver(msg.CallID, proto.ToolResult{Content: msg.Content, IsError: msg.IsError})
 	case "device_relay_register":
 		h.onDeviceRelayRegister(c, data)
 	case "device_relay_unregister":
-		h.onDeviceRelayUnregister(c, data)
+		h.deviceRelay.Unregister(c.relay, data)
 	case "device_relay_result":
-		h.onDeviceRelayResult(c, data)
+		h.deviceRelay.Result(c.relay, data)
 	}
 }
 
@@ -2856,14 +2262,12 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 				opts.hasMore = &hasMore
 			}
 			if frames, err := marshalItemsFrames(opts); err == nil {
-				if !m.queueConversationBacklog(sid, func() {
-					for _, b := range frames {
-						if !c.queue(b) {
-							break
-						}
-					}
+				if !m.conversations.QueueBacklog(sid, m.conversationDeleted, func() {
+					sessioncache.QueueBacklog(ctx, frames, c.queue)
 				}) {
-					c.sendJSON(deletedConversationEvent(m.cfg.ID, sid))
+					if ctx.Err() == nil {
+						c.sendJSON(sessioncache.DeletedConversationEvent(m.cfg.ID, sid))
+					}
 					return false
 				}
 			}
@@ -2883,118 +2287,6 @@ type itemSpan struct {
 	ToSeq          *int   `json:"to_seq,omitempty"`
 	ClearFloorSeq  *int   `json:"clear_floor_seq,omitempty"`
 	CommittedToSeq *int   `json:"committed_to_seq,omitempty"`
-}
-
-// The outward write gate of the messaging routes: what goes out to other people through a messaging source (a message,
-// a reply, an attachment, a reaction, a pin, a document comment, a message action) is the user's own hand. The apps
-// send them with their own device credential, and an agent's write goes through its connector gate, which asks the
-// user on the phone (connector.Confirm, node/larkgate.go) before it runs. Neither comes here with anything else, so a
-// write under /api/v1/messaging/<source>/ or the old /api/v1/lark/ is refused to every credential that is not a
-// signed-in device of the user's: the hub's own token (on loopback too: any process that read hub.json has it), an
-// extension's token whatever its scopes, a pairing code not yet traded, and any other role.
-
-// codeMessagingWriteNeedsDevice is the 403 such a write gets.
-const codeMessagingWriteNeedsDevice = "messaging_write_needs_device"
-
-// errMessagingWriteNeedsDevice is what the 403 says.
-var errMessagingWriteNeedsDevice = errors.New("sending through a messaging source needs one of your own signed-in devices; agents send through their connector, which you confirm on the phone")
-
-// messagingOutwardWrite says whether a request is a write under a messaging source or the old Lark API. Every method
-// other than GET, HEAD and OPTIONS is one: the routes are the extension's, and a write it adds later is gated from the
-// start instead of open until someone lists it.
-func messagingOutwardWrite(method, p string) bool {
-	switch method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
-		return false
-	}
-	// The path as the mux will route it: "//", "." and ".." do not take a write past the gate.
-	if p = path.Clean("/" + p); p == "/api/v1/messaging" {
-		return false // the list of sources; nothing to write there
-	}
-	return strings.HasPrefix(p, "/api/v1/messaging/") || p == "/api/v1/lark" || strings.HasPrefix(p, "/api/v1/lark/")
-}
-
-// userDeviceWrite says whether p is one of the user's own signed-in devices with a full credential: a device token the
-// store holds, never the hub's token, a pairing code, an extension's token or a scoped, read-only or answer-only one.
-func userDeviceWrite(p principal) bool {
-	return p.registeredDevice && p.Role == roleFull && p.ID != "" && p.PairHash == "" && p.Extension == ""
-}
-
-// refuseMessagingWrite answers 403 when r is an outward messaging write p may not make, and says whether it did.
-func refuseMessagingWrite(w http.ResponseWriter, r *http.Request, p principal) bool {
-	if !messagingOutwardWrite(r.Method, r.URL.Path) || userDeviceWrite(p) {
-		return false
-	}
-	writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)
-	return true
-}
-
-// An authenticated URL supplies the entire declaration, even when a legacy signature carries none.
-func (h *Hub) admitClient(w http.ResponseWriter, r *http.Request, who principal) *http.Request {
-	var client requestClient
-	if who.signed != nil {
-		client = who.signed.client()
-	} else {
-		client = declaredClient(r)
-	}
-	ctx := context.WithValue(r.Context(), principalKey{}, who)
-	r = r.WithContext(context.WithValue(ctx, requestClientKey{}, client))
-	switch who.Role {
-	case roleLink, roleLinkPair, rolePeer, rolePeerPair, roleExtension:
-		return r
-	}
-	if h.stopping.Load() || h.quiesce.switching.Load() {
-		if h.recoveryRequest(r) {
-			return r
-		}
-		writeErr(w, http.StatusServiceUnavailable, i18n.Err("hub-selfupdate.err_restarting"))
-		return nil
-	}
-	if r.URL.Path != "/api/v1/ws" { // the app's events show what the hub has at once; its requests need the manager
-		h.slot.AwaitManager(r.Context()) // a slot that just started: its built-in manager is not on the bus yet
-	}
-	code, err := client.incompatibility(h.admissionPolicy())
-	if err == nil || h.recoveryRequest(r) || h.scopedDeviceRoute(r) == assistantwire.ScopeA2A {
-		return r
-	}
-	if allow, selfList := h.recoveryAdmitted(r, who, code); allow {
-		if selfList {
-			r = r.WithContext(compat.WithRecoverySelfList(r.Context()))
-		}
-		return r
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	if r.Method == http.MethodGet && r.URL.Path == "/api/v1/ws" {
-		h.rejectClientWS(w, r, code, err)
-	} else {
-		apierr.WriteProtocolConflict(w, code, err)
-	}
-	return nil
-}
-
-// recoveryAdmitted applies the code-aware part of the recovery whitelist: hub_too_old opens the
-// update lifecycle, and both rejection codes let a device reach its own credential.
-func (h *Hub) recoveryAdmitted(r *http.Request, who principal, code string) (allow, selfList bool) {
-	if h.apiMux == nil {
-		return false, false
-	}
-	_, pattern := h.apiMux.Handler(r)
-	id := r.PathValue("id") // populated when admission runs inside a routed handler (tests/voice)
-	if id == "" {
-		id = compat.SelfTokenID(r.URL.Path)
-	}
-	return compat.RecoveryAdmit(code, pattern, id, who.ID)
-}
-
-func (h *Hub) recoveryRequest(r *http.Request) bool {
-	if r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/browser-login/approve" {
-		return true
-	}
-	if h.apiMux == nil {
-		return false
-	}
-	_, pattern := h.apiMux.Handler(r)
-	return compat.IsStaticRecoveryPattern(pattern)
 }
 
 func (h *Hub) rejectClientWS(w http.ResponseWriter, r *http.Request, code string, reason error) {
@@ -3020,4 +2312,70 @@ func (h *Hub) rejectClientHello(c *client, code string, reason error) {
 	defer cancel()
 	_ = wsjson.Write(ctx, c.conn, compat.ProtocolRejectionError(code, i18n.Localize(reason, c.lang())))
 	_ = c.conn.Close(websocket.StatusPolicyViolation, code)
+}
+
+func (h *Hub) failureBudget() httpauth.FailureBudget {
+	book := func(l *authLimiter, config func() SecurityConfig) httpauth.FailureBook {
+		return httpauth.FailureBook{
+			Retry: func(k string, t time.Time) time.Duration { return l.retry(k, t, config()) },
+			Fail:  func(k string, t time.Time) int { return l.fail(k, t, config()) },
+		}
+	}
+	limits := func() SecurityConfig { return h.cfg.Security }
+	return httpauth.FailureBudget{
+		Device:         book(&h.devtok.failures, limits),
+		Extension:      book(&h.devtok.extFailures, limits),
+		Proxy:          book(&h.devtok.proxyFailures, h.publicAdminLimits),
+		ProxyExtension: book(&h.devtok.proxyExtFailures, h.publicAdminLimits),
+		SourceKey:      authSourceKey, ProxyKey: authProxyPeerKey,
+		Public:      func(r *http.Request) bool { return h.sourceOf(r) == sourcePublic },
+		Forwarded:   func(r *http.Request) bool { _, ok := forwardedOf(r); return ok },
+		PeerRefused: federation.NotePeerAuthRefused,
+		Error:       h.securityError,
+	}
+}
+
+func (h *Hub) clientAdmission() httpauth.ClientAdmission[principal] {
+	return httpauth.ClientAdmission[principal]{
+		Mux: h.apiMux, Facts: principal.facts,
+		Bind: func(r *http.Request, who principal) *http.Request {
+			var c requestClient
+			if who.signed != nil {
+				c = who.signed.client()
+			} else {
+				c = declaredClient(r)
+			}
+			ctx := context.WithValue(r.Context(), principalKey{}, who)
+			return r.WithContext(context.WithValue(ctx, requestClientKey{}, c))
+		},
+		Stopping:     func() bool { return h.stopping.Load() || h.quiesce.switching.Load() },
+		AwaitManager: h.slot.AwaitManager, Check: func(ctx context.Context) (string, error) {
+			return requestClientOf(ctx).incompatibility(h.admissionPolicy())
+		},
+		RejectWS: h.rejectClientWS,
+	}
+}
+
+func (h *Hub) requestAuth() httpauth.RequestAuth[principal] {
+	return httpauth.RequestAuth[principal]{
+		Client: h.clientAdmission(), Budget: h.failureBudget(), Proof: h.proofSource(), Modes: h.modeAccess(),
+		Component: h.busCaller, BindComponent: func(r *http.Request, p httpauth.Principal) *http.Request {
+			return r.WithContext(context.WithValue(r.Context(), principalKey{}, principalFromIdentity(p)))
+		},
+		Admin: func(w http.ResponseWriter, r *http.Request) (*http.Request, bool, bool) {
+			return h.adminCore().TryReadOnlyAuth(w, r)
+		},
+		Local: forwardedLocal, VerifyURL: h.verifySignedURL, Resolve: func(ctx context.Context, tok string) (principal, bool, error) {
+			return h.devtok.devices.Resolve[principal](ctx, tok, h.credentialLookupDeps())
+		},
+		Extension: h.authorizeExtension, FromIdentity: principalFromIdentity,
+		Reach: func(r *http.Request, manager string) error {
+			return h.managerSelector().Reach(r, manager, h.apiMux, h.reg().MachineOwner, h.interactionOwner, h.conversationOwner)
+		},
+		Signed:          signedURLOf,
+		ReadOnlyEnabled: h.readOnlySessionsAllowed, DisconnectReadOnly: h.disconnectReadOnlyClients,
+		Spoken: h.spoken, Touch: h.touchDeviceToken,
+		Peer:        func(ctx context.Context, p principal) { federation.NotePeerAuth(ctx, peerIdentityOf(p)) },
+		PairContext: h.pairContext, Expiring: expiringContext, Observe: h.observeClientRequest,
+	}
 }

@@ -3,6 +3,7 @@ package launch
 import (
 	"cmp"
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/agentref"
 	"github.com/nwverse/persona/server/internal/domainkit/defect"
@@ -213,7 +214,7 @@ func (r ResolvedLaunch) SameExplicitChoices(other ResolvedLaunch) bool {
 	if (isExplicitSource(r.sources.channel) || isExplicitSource(other.sources.channel)) && r.spec.channel != other.spec.channel {
 		return false
 	}
-	if (isExplicitSource(r.sources.model) || isExplicitSource(other.sources.model)) && r.spec.model != other.spec.model {
+	if (isExplicitSource(r.sources.model) || isExplicitSource(other.sources.model)) && !sameResolvedModel(r, other) {
 		return false
 	}
 	if (isExplicitSource(r.sources.effort) || isExplicitSource(other.sources.effort)) && r.spec.effort != other.spec.effort {
@@ -233,6 +234,104 @@ func (r ResolvedLaunch) known(op string) {
 	if r.machine == noMachine {
 		defect.Raise(op, "the zero ResolvedLaunch")
 	}
+}
+
+func sameResolvedModel(r, other ResolvedLaunch) bool {
+	if r.spec.model == other.spec.model {
+		return true
+	}
+	if optionRuntimeString(r.spec.runtime) != "claude" || optionRuntimeString(other.spec.runtime) != "claude" {
+		return false
+	}
+	rModel, rOK := optionModelString(r.spec.model)
+	oModel, oOK := optionModelString(other.spec.model)
+	if !rOK || !oOK {
+		return false
+	}
+	rWire, rWireOK := optionModelString(r.wireModel)
+	oWire, oWireOK := optionModelString(other.wireModel)
+	if !rWireOK {
+		rWire = rModel
+	}
+	if !oWireOK {
+		oWire = oModel
+	}
+	if toggle1M(rWire) != toggle1M(oWire) {
+		return false
+	}
+	rTier := claudeTierAliasOf(rModel)
+	oTier := claudeTierAliasOf(oModel)
+	if rTier != "" && oTier != "" {
+		return rTier == oTier
+	}
+	if rTier != "" {
+		return claudeModelMatchesTierName(oModel, rTier)
+	}
+	if oTier != "" {
+		return claudeModelMatchesTierName(rModel, oTier)
+	}
+	return false
+}
+
+func optionRuntimeString(o opt.Option[RuntimeName]) string {
+	var val string
+	o.Match(func(r RuntimeName) { val = r.runtimeName }, func() {})
+	return val
+}
+
+func optionModelString(o opt.Option[ModelID]) (string, bool) {
+	var val string
+	var ok bool
+	o.Match(func(m ModelID) { val, ok = m.modelID, true }, func() {})
+	return val, ok
+}
+
+func claudeTierAliasOf(raw string) string {
+	switch strings.ToLower(trimModelWindow(strings.TrimSpace(raw))) {
+	case "opus":
+		return "opus"
+	case "sonnet":
+		return "sonnet"
+	case "haiku":
+		return "haiku"
+	case "fable":
+		return "fable"
+	default:
+		return ""
+	}
+}
+
+func claudeModelMatchesTierName(model, tier string) bool {
+	base := strings.ToLower(trimModelWindow(strings.TrimSpace(model)))
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = base[idx+1:]
+	}
+	if base == "" {
+		return false
+	}
+	if base == tier {
+		return true
+	}
+	if !strings.HasPrefix(base, "claude") && !strings.HasPrefix(base, tier) {
+		return false
+	}
+	tokens := strings.FieldsFunc(base, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == ' '
+	})
+	matched := false
+	for _, tok := range tokens {
+		if tok == "opusplan" {
+			return false
+		}
+		if tok == tier || (strings.HasPrefix(tok, tier) && len(tok) > len(tier) && tok[len(tier)] >= '0' && tok[len(tier)] <= '9') {
+			matched = true
+			continue
+		}
+		if tok == "opus" || tok == "sonnet" || tok == "haiku" || tok == "fable" {
+			return false
+		}
+	}
+	return matched
 }
 
 // --- Internal resolution structs (all fields are domain types; zero primitive fields) ---
@@ -862,10 +961,7 @@ func pickBestMachine(candidates []MachineFact, merged mergedDraft, finalCap Capa
 			cands := buildPairCandidates(m, rtDecl, chDecl, merged.model.val, finalCap, facts)
 			matched, mErr := outcome.Unpack(MatchModel(q, opt.None[Effort](), cands))
 			if mErr == nil {
-				score = matched.tier.rank()
-				if matched.verification != VerificationVerified() {
-					score += 4
-				}
+				score = matched.routeRank(chDecl.kind)
 			} else if isExplicitSource(merged.model.src) {
 				continue
 			} else {
@@ -1321,23 +1417,8 @@ func selectBestUnhealthyFallbackPair(
 			if launcherForPair(machine, rt, ch, sourcedLauncher{}, req.capability, facts).blocksReadonly() {
 				continue
 			}
-			score := pairTierRank(machine, rt, ch)
-			tier := EdgeTierNative()
-			if !req.model.IsNone() {
-				q := unwrapModelQuery(req.model)
-				mc := buildPairCandidatesNoAlts(machine, rt, ch)
-				matched, mErr := outcome.Unpack(MatchModel(q, opt.None[Effort](), mc))
-				if mErr == nil {
-					tier = matched.tier
-					score = matched.tier.rank()
-					if matched.verification != VerificationVerified() {
-						score += 5
-					}
-				} else {
-					score += 20
-				}
-			}
-			candidates = append(candidates, pairCandidate{runtime: rt.name, channel: ch.name, tier: tier, rank: Count{count: score}})
+			cand := rankPair(machine, rt, ch, req.model)
+			candidates = append(candidates, cand)
 		}
 	}
 	if len(candidates) == 0 {
@@ -1410,6 +1491,35 @@ func channelBlockOnMachine(machine MachineFact, ch ChannelDecl, unhealthy bool) 
 	return ChannelBlockIncompatible(), "launch.channel.incompatible"
 }
 
+// routeRank keeps verified edges (0..2) ahead of speculative routes. A verbatim
+// ID has no offer: its wire tier says nothing about whether a gateway serves it.
+// Prefer the runtime's own sign-in before breaking ties by channel name.
+func (m ModelMatch) routeRank(kind ChannelKind) int {
+	if m.IsVerified() {
+		return m.tier.rank()
+	}
+	if kind == ChannelKindNative() {
+		return 4
+	}
+	return 5
+}
+
+func rankPair(machine MachineFact, rt RuntimeDecl, ch ChannelDecl, model opt.Option[ModelQuery]) pairCandidate {
+	cand := pairCandidate{runtime: rt.name, channel: ch.name, tier: EdgeTierNative()}
+	if !model.IsNone() {
+		mc := buildPairCandidatesNoAlts(machine, rt, ch)
+		matched, err := outcome.Unpack(MatchModel(unwrapModelQuery(model), opt.None[Effort](), mc))
+		if err == nil {
+			cand.tier = matched.tier
+			cand.rank = Count{count: matched.routeRank(ch.kind)}
+			return cand
+		}
+		cand.rank = Count{count: 20}
+	}
+	cand.rank.count += pairTierRank(machine, rt, ch)
+	return cand
+}
+
 func comparePairCandidate(a, b pairCandidate) int {
 	return cmp.Or(
 		cmp.Compare(a.rank.count, b.rank.count),
@@ -1466,28 +1576,7 @@ func pickBestPair(
 			if !pairCompatible(rt, ch) {
 				continue
 			}
-			score := pairTierRank(machine, rt, ch)
-			tier := EdgeTierNative()
-			if !req.model.IsNone() {
-				q := unwrapModelQuery(req.model)
-				mc := buildPairCandidatesNoAlts(machine, rt, ch)
-				matched, mErr := outcome.Unpack(MatchModel(q, opt.None[Effort](), mc))
-				if mErr == nil {
-					tier = matched.tier
-					score = matched.tier.rank()
-					if matched.verification != VerificationVerified() {
-						score += 5
-					}
-				} else {
-					score += 20
-				}
-			}
-			cand := pairCandidate{
-				runtime: rt.name,
-				channel: ch.name,
-				tier:    tier,
-				rank:    Count{count: score},
-			}
+			cand := rankPair(machine, rt, ch, req.model)
 			if !runtimeSupportsCapability(machine, rt, req.capability, facts.caller.promptReadonly) {
 				skippedReadonly = append(skippedReadonly, cand)
 				continue
@@ -1634,21 +1723,11 @@ func readonlyAlternatives(
 			if machine.isPairUnhealthy(rt.name, ch.name) {
 				continue
 			}
-			tier := EdgeTierNative()
+			cand := pairCandidate{runtime: rt.name, channel: ch.name, tier: EdgeTierNative()}
 			if !wantModel.IsNone() {
-				q := unwrapModelQuery(wantModel)
-				mc := buildPairCandidatesNoAlts(machine, rt, ch)
-				matched, mErr := outcome.Unpack(MatchModel(q, opt.None[Effort](), mc))
-				if mErr == nil {
-					tier = matched.tier
-				}
+				cand = rankPair(machine, rt, ch, wantModel)
 			}
-			list = append(list, pairCandidate{
-				runtime: rt.name,
-				channel: ch.name,
-				tier:    tier,
-				rank:    Count{count: tier.rank()},
-			})
+			list = append(list, cand)
 		}
 	}
 	slices.SortStableFunc(list, comparePairCandidate)

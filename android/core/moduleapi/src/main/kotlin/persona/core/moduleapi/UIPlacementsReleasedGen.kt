@@ -36,10 +36,14 @@ object UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id = "core/conversation.new-chat", visibility = UIPlacementVisibility.Pinned),
                     UIPlacementReleasedEntry(id = "core/conversation.share", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.find", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.context-details", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.knowledge", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.rename", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.topics", visibility = UIPlacementVisibility.Pinned),
                     UIPlacementReleasedEntry(id = "core/conversation.terminal", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.git", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.background-activity", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.bot-chats", visibility = UIPlacementVisibility.Hidden),
                 ),
             ),
             "android:regular" to UIPlacementReleasedRegion(
@@ -52,10 +56,50 @@ object UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id = "core/conversation.new-chat", visibility = UIPlacementVisibility.Pinned),
                     UIPlacementReleasedEntry(id = "core/conversation.share", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.find", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.context-details", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.knowledge", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.rename", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/conversation.topics", visibility = UIPlacementVisibility.Pinned),
                     UIPlacementReleasedEntry(id = "core/conversation.terminal", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.git", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.background-activity", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.bot-chats", visibility = UIPlacementVisibility.Hidden),
+                ),
+            ),
+        ),
+        "core/conversation.header-overflow" to mapOf(
+            "android:compact" to UIPlacementReleasedRegion(
+                regionId = "core/conversation.header-overflow",
+                scope = "android:compact",
+                countRule = UIPlacementCountRule.None,
+                entries = listOf(
+                    UIPlacementReleasedEntry(id = "core/conversation.todo-detail", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.attach-live", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.side-sessions", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.resume-terminal", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.take-over", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.continue-takeover", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.review-session", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.review-session-with", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.peers", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.fork-session", visibility = UIPlacementVisibility.More),
+                ),
+            ),
+            "android:regular" to UIPlacementReleasedRegion(
+                regionId = "core/conversation.header-overflow",
+                scope = "android:regular",
+                countRule = UIPlacementCountRule.None,
+                entries = listOf(
+                    UIPlacementReleasedEntry(id = "core/conversation.todo-detail", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.attach-live", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.side-sessions", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.resume-terminal", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.take-over", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.continue-takeover", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.review-session", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.review-session-with", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.peers", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/conversation.fork-session", visibility = UIPlacementVisibility.More),
                 ),
             ),
         ),
@@ -140,6 +184,8 @@ object UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id = "core/composer.expand", visibility = UIPlacementVisibility.Pinned),
                     UIPlacementReleasedEntry(id = "core/composer.model", visibility = UIPlacementVisibility.Pinned, variant = "full"),
                     UIPlacementReleasedEntry(id = "module/voice/dictation", visibility = UIPlacementVisibility.Pinned),
+                    UIPlacementReleasedEntry(id = "core/composer.permission-mode", visibility = UIPlacementVisibility.Pinned),
+                    UIPlacementReleasedEntry(id = "module/voice/call", visibility = UIPlacementVisibility.Pinned),
                 ),
             ),
             "android:regular" to UIPlacementReleasedRegion(
@@ -154,6 +200,8 @@ object UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id = "core/composer.expand", visibility = UIPlacementVisibility.Pinned),
                     UIPlacementReleasedEntry(id = "core/composer.model", visibility = UIPlacementVisibility.Pinned, variant = "full"),
                     UIPlacementReleasedEntry(id = "module/voice/dictation", visibility = UIPlacementVisibility.Pinned),
+                    UIPlacementReleasedEntry(id = "core/composer.permission-mode", visibility = UIPlacementVisibility.Pinned),
+                    UIPlacementReleasedEntry(id = "module/voice/call", visibility = UIPlacementVisibility.Pinned),
                 ),
             ),
         ),
@@ -179,6 +227,24 @@ object UIPlacementsReleasedGen {
                 ),
             ),
         ),
+        "core/navigation.sidebar-header" to mapOf(
+            "android:compact" to UIPlacementReleasedRegion(
+                regionId = "core/navigation.sidebar-header",
+                scope = "android:compact",
+                countRule = UIPlacementCountRule.Overflow,
+                entries = listOf(
+                    UIPlacementReleasedEntry(id = "core/navigation.search-chats", visibility = UIPlacementVisibility.More),
+                ),
+            ),
+            "android:regular" to UIPlacementReleasedRegion(
+                regionId = "core/navigation.sidebar-header",
+                scope = "android:regular",
+                countRule = UIPlacementCountRule.Overflow,
+                entries = listOf(
+                    UIPlacementReleasedEntry(id = "core/navigation.search-chats", visibility = UIPlacementVisibility.More),
+                ),
+            ),
+        ),
         "core/navigation.sidebar-conversations" to mapOf(
             "android:compact" to UIPlacementReleasedRegion(
                 regionId = "core/navigation.sidebar-conversations",
@@ -194,6 +260,24 @@ object UIPlacementsReleasedGen {
                 countRule = UIPlacementCountRule.Content,
                 entries = listOf(
                     UIPlacementReleasedEntry(id = "core/navigation.conversation-row-direction-badge", visibility = UIPlacementVisibility.Hidden),
+                ),
+            ),
+        ),
+        "core/navigation.sidebar-conversation-menu" to mapOf(
+            "android:compact" to UIPlacementReleasedRegion(
+                regionId = "core/navigation.sidebar-conversation-menu",
+                scope = "android:compact",
+                countRule = UIPlacementCountRule.Overflow,
+                entries = listOf(
+                    UIPlacementReleasedEntry(id = "core/navigation.main-edit-tags", visibility = UIPlacementVisibility.More),
+                ),
+            ),
+            "android:regular" to UIPlacementReleasedRegion(
+                regionId = "core/navigation.sidebar-conversation-menu",
+                scope = "android:regular",
+                countRule = UIPlacementCountRule.Overflow,
+                entries = listOf(
+                    UIPlacementReleasedEntry(id = "core/navigation.main-edit-tags", visibility = UIPlacementVisibility.More),
                 ),
             ),
         ),
@@ -548,6 +632,26 @@ object UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id = "core/tasks.done-check", visibility = UIPlacementVisibility.Pinned),
                     UIPlacementReleasedEntry(id = "core/tasks.quiet", visibility = UIPlacementVisibility.More),
                     UIPlacementReleasedEntry(id = "core/tasks.delete", visibility = UIPlacementVisibility.More),
+                ),
+            ),
+        ),
+        "core/projects.spaces-actions" to mapOf(
+            "android:compact" to UIPlacementReleasedRegion(
+                regionId = "core/projects.spaces-actions",
+                scope = "android:compact",
+                countRule = UIPlacementCountRule.Overflow,
+                entries = listOf(
+                    UIPlacementReleasedEntry(id = "core/projects.space-edit-readme", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/projects.space-archive", visibility = UIPlacementVisibility.More),
+                ),
+            ),
+            "android:regular" to UIPlacementReleasedRegion(
+                regionId = "core/projects.spaces-actions",
+                scope = "android:regular",
+                countRule = UIPlacementCountRule.Overflow,
+                entries = listOf(
+                    UIPlacementReleasedEntry(id = "core/projects.space-edit-readme", visibility = UIPlacementVisibility.More),
+                    UIPlacementReleasedEntry(id = "core/projects.space-archive", visibility = UIPlacementVisibility.More),
                 ),
             ),
         ),

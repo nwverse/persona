@@ -12,11 +12,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/shellcmd"
@@ -42,7 +51,7 @@ var codexModelArgsMinVersion = [3]int{0, 169, 0}
 
 var (
 	// codexSettingsWait bounds how long the rollout has to record a typed /model; codexSettingsLook is the pause between
-	// two looks at the rollout and the screen. Tests shorten both.
+	// two looks at the rollout and the screen. Tests doctor.Shorten both.
 	codexSettingsWait = 15 * time.Second
 	codexSettingsLook = 250 * time.Millisecond
 	// codexStartingRetry is the wait before the one retry a Codex that says it is still starting gets.
@@ -69,25 +78,23 @@ func (n *Node) codexOnTerminal(id string) (t codexTerminal, why error, ok bool) 
 }
 
 func (n *Node) codexOnTerminalCtx(ctx context.Context, id string, fresh bool) (t codexTerminal, why error, ok bool) {
-	n.mu.Lock()
-	a, live := n.agents[id]
-	n.mu.Unlock()
+	a, live := n.panes.View().AgentOK(id)
 	if !live || a.Agent != "codex" || a.PaneID == "" || host.ParsePane(a.PaneID).Kind == host.Botmux {
 		return codexTerminal{}, nil, false
 	}
-	_, thread, err := n.codexOwner(id)
+	_, thread, err := n.codexPool.Owner(id)
 	switch {
-	case err == nil && (thread.joined || thread.parent != ""):
+	case err == nil && (thread.Joined() || thread.Parent() != ""):
 		return codexTerminal{}, nil, false // driven through its app-server, or a subagent
-	case err != nil && !errors.Is(err, errCodexNoOwner):
+	case err != nil && !errors.Is(err, codexdaemon.ErrNoOwner):
 		return codexTerminal{}, nil, false // which session this is, or what runs it, is in doubt
 	}
 	path := n.codexPath(id)
 	if path == "" {
-		return codexTerminal{}, refusal(proto.CodeModesCodexNoRollout, i18n.T(i18n.Default, "rpc-errors.modes_codex_no_rollout"), nil), true
+		return codexTerminal{}, sessionexec.Refusal(proto.CodeModesCodexNoRollout, i18n.T(i18n.Default, "rpc-errors.modes_codex_no_rollout"), nil), true
 	}
 	if !versionAtLeast(n.codexTerminalVersion(ctx, a, path, fresh), codexModelArgsMinVersion) {
-		return codexTerminal{}, refusal(proto.CodeModesCodexVersion, i18n.T(i18n.Default, "rpc-errors.modes_codex_version"), nil), true
+		return codexTerminal{}, sessionexec.Refusal(proto.CodeModesCodexVersion, i18n.T(i18n.Default, "rpc-errors.modes_codex_version"), nil), true
 	}
 	return codexTerminal{pane: a.PaneID, rollout: path, home: codexHomeOf(path)}, nil, true
 }
@@ -101,11 +108,11 @@ func (n *Node) codexTerminalRow(id string, s *proto.Session, m quickMeta) {
 	s.Capabilities.Model = proto.Bool(true)
 	settings := n.codexTerminalSettingsOf(id, t, m)
 	s.Model, s.Effort, s.ServiceTier = cmp.Or(settings.model, s.Model), settings.effort, settings.tier
-	s.Efforts = codexEffortLevels
+	s.Efforts = codex.EffortLevels
 	if e, listed := codexModelEffortsIn(t.home, s.Model); listed {
-		s.Efforts = e.levels
+		s.Efforts = e.Levels
 		if n.terminalSpeedAvailable(s) {
-			s.ServiceTiers = codexSpeedChoices(e.tiers)
+			s.ServiceTiers = codex.SpeedChoices(e.Tiers)
 		}
 	}
 	if len(s.Efforts) == 0 {
@@ -116,7 +123,7 @@ func (n *Node) codexTerminalRow(id string, s *proto.Session, m quickMeta) {
 // codexTerminalSettingsOf uses native settings as soon as the rollout records a model. A rollout with only startup
 // metadata has no turn settings yet, so read the launcher's options in the home identified by that rollout.
 func (n *Node) codexTerminalSettingsOf(id string, t codexTerminal, m quickMeta) codexTerminalSettings {
-	settings := codexTerminalSettings{model: m.model, effort: m.effort, tier: codexTierID(m.serviceTier)}
+	settings := codexTerminalSettings{model: m.model, effort: m.effort, tier: codex.TierID(m.serviceTier)}
 	if m.speed.Model != "" && !m.speed.At.Before(m.modelAt) {
 		settings.model = m.speed.Model
 	}
@@ -126,28 +133,28 @@ func (n *Node) codexTerminalSettingsOf(id string, t codexTerminal, m quickMeta) 
 	if settings.model != "" {
 		return settings
 	}
-	st, _ := n.state.get(id)
-	settings.tier = cmp.Or(settings.tier, st.CodexStartTier)
+	st, _ := n.state.Get(id)
+	settings.tier = cmp.Or(settings.tier, st.CodexStartTier())
 	a, _ := n.agent(id)
 	argv := a.ForegroundArgv
 	var launcherModel string
 	if len(argv) == 0 || progName(argv[0]) != "codex" {
-		if launcher, ok := n.managedLauncher(st.Launcher); ok && launcher.AgentType() == "codex" {
+		if launcher, ok := n.managed.Launcher(st.Launcher()); ok && launcher.AgentType() == "codex" {
 			argv = append([]string{"codex"}, launcher.Args...)
 			launcherModel = launcher.Model
 		} else {
-			argv, _ = n.codexArgv(st.Launcher)
+			argv, _ = n.codexArgv(st.Launcher())
 			for len(argv) > 0 && shellcmd.AssignRe.MatchString(argv[0]) {
 				argv = argv[1:]
 			}
 		}
 	}
-	settings.model = cmp.Or(st.Model, modelArg(argv), launcherModel)
-	settings.effort = cmp.Or(settings.effort, st.ModelEffort)
+	settings.model = cmp.Or(st.Model(), modelswitch.ModelArg(argv), launcherModel)
+	settings.effort = cmp.Or(settings.effort, st.ModelEffort())
 	if t.home == "" {
 		return settings
 	}
-	cfg, err := codexSourceConfig(argv, []string{"CODEX_HOME=" + t.home}, cmp.Or(st.Cwd, a.Cwd, m.start), n.home)
+	cfg, err := codexSourceConfig(argv, []string{"CODEX_HOME=" + t.home}, cmp.Or(st.Cwd(), a.Cwd, m.start), n.home)
 	if err != nil {
 		return settings
 	}
@@ -156,9 +163,9 @@ func (n *Node) codexTerminalSettingsOf(id string, t codexTerminal, m quickMeta) 
 	tier, _ := cfg["service_tier"].(string)
 	settings.model = cmp.Or(settings.model, model)
 	settings.effort = cmp.Or(settings.effort, effort)
-	settings.tier = codexTierID(cmp.Or(settings.tier, tier, "default"))
+	settings.tier = codex.TierID(cmp.Or(settings.tier, tier, "default"))
 	if settings.model == "" {
-		for _, entry := range readCodexHomeModels(t.home) {
+		for _, entry := range codexmodel.ReadHomeModels(t.home) {
 			if entry.Default {
 				settings.model = entry.ID
 				break
@@ -167,7 +174,7 @@ func (n *Node) codexTerminalSettingsOf(id string, t codexTerminal, m quickMeta) 
 	}
 	if settings.effort == "" {
 		if entry, listed := codexModelEffortsIn(t.home, settings.model); listed {
-			settings.effort = entry.def
+			settings.effort = entry.Def
 		}
 	}
 	return settings
@@ -183,10 +190,10 @@ func (n *Node) setCodexTerminalSettings(ctx context.Context, id string, t codexT
 	if model != "" && !proto.ValidModelID(model) {
 		return false, fmt.Errorf("invalid model %q", model)
 	}
-	n.forgetMeta(n.transcriptPath(id)) // a change made at the computer a moment ago counts
+	n.forgetMeta(n.TranscriptPath(id)) // a change made at the computer a moment ago counts
 	now := n.codexTerminalSettingsOf(id, t, n.metaOf(id))
 	target, listed := codexModelEffortsIn(t.home, cmp.Or(model, now.model))
-	effort, err := target.metadata().TerminalEffort(listed, effort, now.effort)
+	effort, err := codex.EffortsOf(target).TerminalEffort(listed, effort, now.effort)
 	if err != nil {
 		return false, err
 	}
@@ -212,18 +219,18 @@ func (n *Node) applyCodexTerminalSettings(ctx context.Context, id string, t code
 				if target.model != "" {
 					n.noteModel(id, target.model, "")
 				}
-				n.forgetMeta(n.transcriptPath(id)) // the row shows what Codex just recorded, not a read from before it
+				n.forgetMeta(n.TranscriptPath(id)) // the row shows what Codex just recorded, not a read from before it
 				n.notifySessions()
 				return true, nil
 			}
 			return false, err
 		}
 		if try > 0 {
-			return false, refusal(proto.CodeModesCodexRefused, starting.Words, nil)
+			return false, sessionexec.Refusal(proto.CodeModesCodexRefused, starting.Words, nil)
 		}
 		select { // nothing was applied: typed once more after a moment
 		case <-ctx.Done():
-			return false, refusal(proto.CodeModesCodexRefused, starting.Words, nil)
+			return false, sessionexec.Refusal(proto.CodeModesCodexRefused, starting.Words, nil)
 		case <-time.After(codexStartingRetry):
 		}
 	}
@@ -249,11 +256,11 @@ func (n *Node) typeCodexSettings(ctx context.Context, id string, t codexTerminal
 	if st, err := os.Stat(t.rollout); err == nil {
 		from = st.Size()
 	}
-	if err := n.prompt(ctx, t.pane, cmd); err != nil {
-		if r := deliveryRefusal(err); r != nil {
+	if err := n.terminalInput().Prompt(ctx, t.pane, cmd); err != nil {
+		if r := termflow.Botmux(botmuxRejection).Refusal(err); r != nil {
 			return r
 		}
-		return uncertain(err)
+		return sessionexec.Uncertain(err)
 	}
 	if err := n.codexSubmitted(ctx, t.pane); err != nil {
 		return err // the command may still be in the box: never typed again
@@ -288,9 +295,9 @@ func (n *Node) typeCodexSettings(ctx context.Context, id string, t codexTerminal
 func (n *Node) forgetMeta(path string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if m, ok := n.metas[path]; ok {
+	if m, ok := n.transcriptMetaCache.Metas().Get(path); ok {
 		m.readAt = time.Time{}
-		n.metas[path] = m
+		n.transcriptMetaCache.Metas().Put(path, m)
 	}
 }
 
@@ -322,7 +329,7 @@ func codexTerminalOutcome(before, after string, target codexTerminalSettings) er
 	case codexmodel.OutcomeStarting:
 		return codexStarting{Words: out.Words}
 	case codexmodel.OutcomeRefused:
-		return refusal(proto.CodeModesCodexRefused, out.Words, nil)
+		return sessionexec.Refusal(proto.CodeModesCodexRefused, out.Words, nil)
 	}
 	return nil
 }
@@ -337,7 +344,7 @@ func codexSettingsRecorded(path string, from int64, target codexTerminalSettings
 // codexSettingsUnconfirmed is the answer when the command went in and the rollout did not show the change in time: it
 // may yet take, so it is not called a failure, and nothing is typed again.
 func codexSettingsUnconfirmed() error {
-	data, _ := json.Marshal(map[string]any{"delivered": deliveredUnknown})
+	data, _ := json.Marshal(map[string]any{"delivered": sessionexec.DeliveredUnknown})
 	return &rpc.Error{Code: proto.CodeModesCodexUnconfirmed, Message: i18n.T(i18n.Default, "rpc-errors.modes_codex_unconfirmed"), Data: data}
 }
 
@@ -420,10 +427,8 @@ func (n *Node) codexPaneExecutable(ctx context.Context, a host.Agent, fresh bool
 			pid, exe = codexExecutableOfPIDs(pids)
 		}
 	}
-	if exe == "" && n.codices != nil {
-		n.codices.mu.Lock()
-		rpid := n.codices.byPanePID[a.PaneID]
-		n.codices.mu.Unlock()
+	if exe == "" && n.codexPool != nil {
+		rpid, _ := n.codexPool.PaneProcess(a.PaneID)
 		if rpid > 0 {
 			pid, exe = codexExecutableOfPIDs([]int{rpid})
 		}
@@ -473,13 +478,13 @@ func codexSessionVersion(path string) string {
 // codexHomeEfforts caches what each Codex home's models_cache.json says about its models' efforts, read again when the
 // file changes: the session list asks on every refresh of a terminal-route Codex row. The generic file cache lives in
 // codexmodel; the node keeps the root model record type and its parser.
-var codexHomeEfforts = codexmodel.NewHomeFileCache[codexModelEfforts]()
+var codexHomeEfforts = codexmodel.NewHomeFileCache[agentexec.CodexModelEfforts]()
 
 // codexModelEffortsIn is what home's models_cache.json says about model's efforts (hidden models too); listed is false
 // when it names no such model, or home has no cache to read.
-func codexModelEffortsIn(home, model string) (e codexModelEfforts, listed bool) {
-	return codexHomeEfforts.Lookup(codexmodel.ModelsCachePath(home), home, model, func(home string) map[string]codexModelEfforts {
-		models, _ := readCodexHomeModelEfforts(home)
+func codexModelEffortsIn(home, model string) (e agentexec.CodexModelEfforts, listed bool) {
+	return codexHomeEfforts.Lookup(codexmodel.ModelsCachePath(home), home, model, func(home string) map[string]agentexec.CodexModelEfforts {
+		models, _ := codexdesktop.ReadHomeModelEfforts(home)
 		return models
 	})
 }

@@ -221,7 +221,7 @@ func IsGuardrailExempt(e *Entry) bool {
 // IsFocusContact reports whether c belongs to the Focus Roster for deep people portraits.
 // Explicit user removal or exclusion always takes precedence over focus/added markers.
 func IsFocusContact(c *Contact) bool {
-	if c == nil {
+	if !IsRankableContact(c) {
 		return false
 	}
 	tier := strings.ToLower(strings.TrimSpace(c.PortraitTier))
@@ -383,6 +383,11 @@ func IsUntrustedAgentOnlyWithFlag(e *Entry, hasEvidence, allUntrusted bool) bool
 // Legacy 0.4.3 entries whose Evidence items carry neither SessionClass nor Authority preserve exact 0.4.3
 // semantics: pure S3/S4 (SrcAgent/SrcTools) evidence returns true, while any non-S3/S4 source returns false.
 func IsUntrustedAgentOnly(e *Entry) bool {
+	return IsUntrustedAgentOnlyWithLookup(e, nil)
+}
+
+// IsUntrustedAgentOnlyWithLookup is IsUntrustedAgentOnly resolving persisted session hints via lookup.
+func IsUntrustedAgentOnlyWithLookup(e *Entry, lookup SessionHintLookup) bool {
 	if e == nil || IsTrueUserOwned(e) || len(e.Evidence) == 0 {
 		return false
 	}
@@ -393,7 +398,7 @@ func IsUntrustedAgentOnly(e *Entry) bool {
 		return false
 	}
 	for _, ev := range e.Evidence {
-		if !IsUntrustedAgentEvidence(ev) {
+		if !IsUntrustedAgentEvidenceWithHint(ev, LookupSessionHint(lookup, ev.Ref)) {
 			return false
 		}
 	}
@@ -402,32 +407,38 @@ func IsUntrustedAgentOnly(e *Entry) bool {
 
 // IsUntrustedAgentEvidence reports whether a single evidence row is untrusted-agent-only.
 func IsUntrustedAgentEvidence(ev Evidence) bool {
-	return isUntrustedAgentEvidence(ev)
+	return IsUntrustedAgentEvidenceWithHint(ev, SessionQuoteHint{})
 }
 
-func isUntrustedAgentEvidence(ev Evidence) bool {
-	// T3 automated dispatch templates and scheduled runs are always untrusted regardless of source.
-	if ev.Authority == AuthAutomatedDispatch || ev.SessionClass == SessionScheduled {
+// IsUntrustedAgentEvidenceWithHint resolves ev with its persisted SessionQuoteHint via the unified provenance predicate.
+func IsUntrustedAgentEvidenceWithHint(ev Evidence, hint SessionQuoteHint) bool {
+	p := ResolveEvidenceSessionProvenance(ev, hint)
+	if p.Unverified || (p.Managed && (p.Class != SessionMetaDev || isPersonaDispatchedHint(hint) || ev.Authority == AuthAutomatedDispatch)) {
 		return true
 	}
-	// Confirmed seeds and direct user corrections outside scheduled sessions are trusted.
-	if ev.Authority == AuthUserConfirmedSeed || ev.Authority == AuthDirectSelfCorrection {
+	if ev.Authority == AuthUserConfirmedSeed {
 		return false
 	}
-	// Explicit v0.5 session classification takes precedence over legacy source-code heuristics.
-	if ev.SessionClass != "" {
-		if ev.SessionClass == SessionDirectHuman {
+	if ev.Authority == AuthDirectSelfCorrection {
+		if !ev.Reported &&
+			!IsNonOwnerOrUnverifiedSpeaker(ev.Speaker) &&
+			!strings.EqualFold(strings.TrimSpace(ev.Era), EraHistory) &&
+			ev.Ch != ChannelASR &&
+			(strings.TrimSpace(ev.Quote) == "" || !IsRelayedOrNonDirectQuote(ev.Quote)) {
+			return false
+		}
+	}
+	if p.Class != "" {
+		if p.Class == SessionDirectHuman {
 			return ev.Authority == AuthAIInferred
 		}
-		if ev.SessionClass.IsUntrusted() {
+		if p.Class.IsUntrusted() {
 			return true
 		}
 	}
-	// No SessionClass (legacy 0.4.3 evidence or non-S3 sources): honor explicit Authority when present.
 	if ev.Authority == AuthDirectSelfStatement {
 		return false
 	}
-	// Legacy 0.4.3 fallback: treat pure S3/S4 (SrcAgent/SrcTools) evidence without trusted authority as untrusted.
 	return ev.Source == SrcAgent || ev.Source == SrcTools
 }
 
@@ -459,6 +470,7 @@ type ResidentLedgerItem struct {
 	ID              string       `json:"id"`
 	Kind            string       `json:"kind"`                       // rule | guardrail | cognitive_pattern | principle
 	Scope           string       `json:"scope,omitempty"`            // "global" | "project:<name>" | "runtime:<name>"
+	Executors       []string     `json:"executors,omitempty"`        // optional supervisor allowlist for wire who
 	Polarity        string       `json:"polarity,omitempty"`         // act | check | communicate | route
 	Text            string       `json:"text"`                       // full canonical rule wording
 	CompactText     string       `json:"compact_text,omitempty"`     // curated compact wording for resident compilation
@@ -480,17 +492,20 @@ type ResidentLedgerItem struct {
 	LastEvidenceAt  string       `json:"last_evidence_at,omitempty"`  // YYYY-MM-DD or RFC 3339
 	LastViolationAt string       `json:"last_violation_at,omitempty"` // YYYY-MM-DD or RFC 3339
 	UserEdited      bool         `json:"user_edited,omitempty"`       // T0 user-edited wording lock
+	PrivacyTier     PrivacyTier  `json:"-"`                           // in-memory scene privacy tier computed per publish snapshot
 
 	// v0.6 standing qualification, Band 0 hot-slot, conflict, and ranking metadata (all omitempty).
-	StandingDisqualified bool    `json:"standing_disqualified,omitempty"` // legacy StatusActive failing the automatic standing promotion gate (stays recall/hot-slot only)
-	HotSlotEligible      bool    `json:"hot_slot_eligible,omitempty"`     // 7-day Band 0 high-start correction passing all safety & shadow gates
-	RankScore            float64 `json:"rank_score,omitempty"`            // tie-breaking rank score (never a promotion threshold)
-	PermissionPolarity   string  `json:"permission_polarity,omitempty"`   // grant_or_relax | restrict_or_verify | neutral
-	SupersedesRuleID     string  `json:"supersedes_rule_id,omitempty"`    // conflict-winner chain
-	DemotedByConflict    bool    `json:"demoted_by_conflict,omitempty"`   // loser in conflict resolution
-	MemoryClassV06       string  `json:"memory_class_v06,omitempty"`      // universal_contract | workflow_policy | env_procedure | ephemeral
+	StandingDisqualified bool     `json:"standing_disqualified,omitempty"` // legacy StatusActive failing the automatic standing promotion gate (stays recall/hot-slot only)
+	HotSlotEligible      bool     `json:"hot_slot_eligible,omitempty"`     // 7-day Band 0 high-start correction passing all safety & shadow gates
+	RankScore            float64  `json:"rank_score,omitempty"`            // tie-breaking rank score (never a promotion threshold)
+	PermissionPolarity   string   `json:"permission_polarity,omitempty"`   // grant_or_relax | restrict_or_verify | neutral
+	SupersedesRuleID     string   `json:"supersedes_rule_id,omitempty"`    // legacy primary conflict-winner pointer
+	SupersedesRuleIDs    []string `json:"supersedes_rule_ids,omitempty"`   // full canonical set of superseded conflicting rule IDs
+	DemotedByConflict    bool     `json:"demoted_by_conflict,omitempty"`   // loser in conflict resolution
+	MemoryClassV06       string   `json:"memory_class_v06,omitempty"`      // universal_contract | workflow_policy | env_procedure | ephemeral
 
 	StandingDisqualifiedReason string `json:"standing_disqualified_reason,omitempty"` // ExitReason* when StandingDisqualified; declared for a follow-up projection change
+	ReopenStandingQualified    bool   `json:"reopen_standing_qualified,omitempty"`    // true only when superseded rule passed full ordinary standing eligibility (safety + corroboration + policy)
 
 	// Recall projection metadata (all omitempty). These fields enrich the on-demand
 	// recall channel without changing the wire contract or legacy JSON when unset.
@@ -624,6 +639,9 @@ type PersonPortraitExport struct {
 	EvidenceIDs      []string       `json:"evidence_ids,omitempty"`
 	OriginSpace      string         `json:"origin_space,omitempty"`
 	UpdatedAt        string         `json:"updated_at,omitempty"`
+
+	FactPrivacyTier    PrivacyTier `json:"-"`
+	PrivatePrivacyTier PrivacyTier `json:"-"`
 }
 
 // ExitTrace disposition and exclusion reason constants.
@@ -660,6 +678,14 @@ const (
 	ExitReasonAutoHardSafetyBlocked = "auto_hard_safety_blocked"
 	ExitReasonAutoHardNoUserQuote   = "auto_hard_no_user_quote"
 	ExitReasonNoGroupUserRejected   = "no_group_user_rejected"
+
+	ExitReasonNucleus4KNonNucleusRecallOnly     = "nucleus4k_non_nucleus_recall_only"
+	ExitReasonNucleus4KPersonalDetailRecallOnly = "nucleus4k_personal_detail_recall_only"
+	ExitReasonNucleus4KToolsRecallOnly          = "nucleus4k_tools_recall_only"
+	ExitReasonNucleus4KScopedRecallOnly         = "nucleus4k_scoped_recall_only"
+	ExitReasonNucleus4KDomainRecallOnly         = "nucleus4k_domain_recall_only"
+	ExitReasonSupersededConflict                = "superseded_conflict"
+	ExitReasonRetiredSourceRef                  = "retired_source_ref"
 )
 
 // ExitTraceItem records the deterministic exit-routing decision for an important entry, ledger rule,

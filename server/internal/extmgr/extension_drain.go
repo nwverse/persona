@@ -17,7 +17,10 @@ import (
 const (
 	defaultDrainTimeout = 30 * time.Second
 	maxDrainTimeout     = 10 * time.Minute
-	shutdownDrainGrace  = 4 * time.Second
+	// shutdownDrainGrace gives in-flight extension handovers (e.g. context/media fetch plus channel.receive)
+	// enough room to finish cleanly during manager shutdown while staying safely inside systemd TimeoutStopSec=20.
+	// Idle extensions report SafeToCutover=true immediately without consuming this budget.
+	shutdownDrainGrace = 8 * time.Second
 )
 
 type ExtensionDrainRequest = extwire.ExtensionDrainRequest
@@ -28,9 +31,6 @@ type ExtensionDrainReport = extwire.ExtensionDrainReport
 func (h *Manager) DrainExtensions(ctx context.Context, req ExtensionDrainRequest) ExtensionDrainReport {
 	if req.Action == "" {
 		req.Action = extension.DrainActionDrain
-	}
-	if req.RecordingWriter != "" {
-		return h.switchRecordingWriter(ctx, req)
 	}
 	budget := defaultDrainTimeout
 	if req.TimeoutMS > 0 {

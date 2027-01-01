@@ -5,7 +5,10 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -48,8 +51,8 @@ type alwaysCopyStore interface {
 
 // isInboxSession reports whether session is Inbox-origin; fail closed when the origin book cannot be loaded.
 func (s *Service) isInboxSession(ctx context.Context, session string) bool {
-	o, known := s.originOf(ctx, session)
-	return !known || o != nil && o.Origin == OriginInbox
+	o, known := s.origins().Of(ctx, session)
+	return !known || o.Is(conversationhistory.OriginInbox)
 }
 
 func (s *Service) mainAlwaysCopyAllowed(ctx context.Context, from, to string) bool {
@@ -203,11 +206,7 @@ func (s *Service) handOverTask(ctx context.Context, t Todo, from, to string, at 
 			s.logf("task %s: hand over to the main conversation: origin: %v", t.ID, err)
 			return false
 		}
-		s.todos.mu.Lock() // the stored row moved; memory follows (setTodoRow leaves the origin alone for every other writer)
-		if m := s.todos.todos[t.ID]; m != nil {
-			m.Origin = to
-		}
-		s.todos.unlockMutated(t.ID)
+		s.todos.setOrigin(t.ID, to) // the stored row moved; memory follows
 		s.todosChanged(ctx)
 		moved = true
 	}
@@ -218,7 +217,7 @@ func (s *Service) handOverTask(ctx context.Context, t Todo, from, to string, at 
 				return false // a leader's, or moved meanwhile
 			}
 			v.Supervisor = to
-			pending = v.state(t) == reviewPending
+			pending = v.StateOf(t) == todobook.ReviewPending
 			return true
 		})
 		switch {
@@ -232,7 +231,7 @@ func (s *Service) handOverTask(ctx context.Context, t Todo, from, to string, at 
 				}
 			}
 			if pending { // the old conversation was told; the new one has not been
-				g := superviseSignal{Todo: t.ID, Kind: sigReview, Key: reviewKey(&v), Recipient: to, Detail: "主对话换了，这个任务转给你验收"} // i18n-ignore: the supervision message is the assistant's prompt
+				g := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Recipient: to, Detail: "主对话换了，这个任务转给你验收"} // i18n-ignore: the supervision message is the assistant's prompt
 				// A handover can keep the same external-PR review key. Its previous supervisor's
 				// early admission and delivery fingerprint do not acknowledge the new supervisor.
 				s.supervise.mu.Lock()

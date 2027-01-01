@@ -14,7 +14,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -89,14 +95,8 @@ func TestStartDefaultsAgyModeRouteValidationAndMerge(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET start-defaults: %d %s", rec.Code, rec.Body.String())
 		}
-		var got struct {
-			StartDefaults StartDefaultsPolicy `json:"start_defaults"`
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-			t.Fatal(err)
-		}
-		if len(got.StartDefaults.Rules) != 1 || got.StartDefaults.Rules[0].Then.AgyMode != mode {
-			t.Fatalf("round-trip agy_mode = %+v, want %q", got.StartDefaults.Rules, mode)
+		if n := strings.Count(rec.Body.String(), `"agy_mode":"`+mode+`"`); n != 1 {
+			t.Fatalf("round-trip agy_mode %q: %s", mode, rec.Body)
 		}
 	}
 
@@ -175,13 +175,13 @@ func TestStartDefaultsPreviewAgyModeAndGuardrails(t *testing.T) {
 		body       string
 		wantReason string
 	}{
-		{name: "non-agy claude launcher", body: `{"task":{"machine":"box"},"caller":{"launcher":"claude"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantReason: agyModeIgnoredNonAgy},
-		{name: "non-agy codex launcher", body: `{"task":{"machine":"box"},"caller":{"launcher":"cx"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: agyModeIgnoredNonAgy},
-		{name: "origin:inbox blocked for teamwork", body: `{"task":{"machine":"box","origin":"inbox"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: agyModeIgnoredOriginInbox},
-		{name: "origin:inbox blocked for boost", body: `{"task":{"machine":"box","origin":"inbox"},"caller":{"launcher":"agy","agy_mode":"goal"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantReason: agyModeIgnoredOriginInbox},
-		{name: "guest session blocked", body: `{"task":{"machine":"box","guest":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantReason: agyModeIgnoredGuestSession},
-		{name: "research work_mode blocks teamwork", body: `{"task":{"machine":"box","work_mode":"research"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: agyModeIgnoredReadonly},
-		{name: "lightweight workload blocks teamwork", body: `{"task":{"machine":"box","workload":"light"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: agyModeIgnoredLightweight},
+		{name: "non-agy claude launcher", body: `{"task":{"machine":"box"},"caller":{"launcher":"claude"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantReason: startdefaults.AgyModeIgnoredNonAgy},
+		{name: "non-agy codex launcher", body: `{"task":{"machine":"box"},"caller":{"launcher":"cx"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: startdefaults.AgyModeIgnoredNonAgy},
+		{name: "origin:inbox blocked for teamwork", body: `{"task":{"machine":"box","origin":"inbox"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: startdefaults.AgyModeIgnoredOriginInbox},
+		{name: "origin:inbox blocked for boost", body: `{"task":{"machine":"box","origin":"inbox"},"caller":{"launcher":"agy","agy_mode":"goal"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantReason: startdefaults.AgyModeIgnoredOriginInbox},
+		{name: "guest session blocked", body: `{"task":{"machine":"box","guest":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantReason: startdefaults.AgyModeIgnoredGuestSession},
+		{name: "research work_mode blocks teamwork", body: `{"task":{"machine":"box","work_mode":"research"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: startdefaults.AgyModeIgnoredReadonly},
+		{name: "lightweight workload blocks teamwork", body: `{"task":{"machine":"box","workload":"light"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: startdefaults.AgyModeIgnoredLightweight},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, out := postAgyPreview(t, s, tc.body)
@@ -270,8 +270,8 @@ func TestTaskPlanAgyModeCardSnapshotAndEdits(t *testing.T) {
 		}
 		setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 		if defaultRuleMode != "" {
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-				return StartDefaults{AgyMode: defaultRuleMode, By: "Policy"}, true
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{AgyMode: defaultRuleMode, By: "Policy"}, true
 			})
 		}
 		task := map[string]any{
@@ -512,8 +512,8 @@ func TestAgyModeEngineIsolationNonAgyLaunchersNeverInject(t *testing.T) {
 	for _, launcher := range []string{"claude", "gateway", "cx", "cursor"} {
 		t.Run("via start_defaults/"+launcher, func(t *testing.T) {
 			s, f := agyDefaultsHub(t)
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-				return StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
 			})
 			task := defaultsTask()
 			task.Launcher = launcher
@@ -555,8 +555,8 @@ func TestStartDefaultsAgyModeNotStoredAndRetryBehavior(t *testing.T) {
 	ctx := context.Background()
 	s, f := agyDefaultsHub(t)
 	policy := true
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{AgyMode: "boost", By: "Policy"}, policy
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{AgyMode: "boost", By: "Policy"}, policy
 	})
 	res, err := s.toolTaskPlan(ctx, "conv9", json.RawMessage(`{"tasks":[{"title":"Refactor sync","prompt":"split sync layer",
 		"machine":"box","cwd":"/Users/me/code/app","launcher":"agy","why":"repo is on box",
@@ -622,9 +622,9 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 
 	t.Run("origin:inbox blocks all agy_mode paths", func(t *testing.T) {
 		s, f := agyDefaultsHub(t)
-		s.originSet(ctx, "server", "inbox-conv", OriginInbox, "lark:msg1", "")
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-			return StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
+		s.originSet(ctx, "server", "inbox-conv", conversationhistory.OriginInbox, "lark:msg1", "")
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
 		})
 
 		// 1. task_plan rejects explicit agy_mode in origin:inbox conversation.
@@ -674,9 +674,9 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		}
 
 		// 5. Inbox item agent session (even without origin book entry) and literal "inbox" are blocked.
-		s.inbox.mu.Lock()
-		s.inbox.items["item-1"] = &InboxItem{ID: "item-1", Agent: &InboxAgent{SessionID: "inbox-agent-sess"}}
-		s.inbox.mu.Unlock()
+		s.inbox.Hold()
+		s.inbox.look().Items()["item-1"] = &record.InboxItem{ID: "item-1", Agent: &record.InboxAgent{SessionID: "inbox-agent-sess"}}
+		s.inbox.Release()
 		putTodo(s, Todo{ID: "todo_inbox_item", Origin: "inbox-agent-sess"})
 		viaItem := agyDefaultsTask()
 		viaItem.TodoID = "todo_inbox_item"
@@ -715,8 +715,8 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		if err := s.guestSet(ctx, "server", "guest-conv", []string{"lark_agent_reply"}); err != nil {
 			t.Fatal(err)
 		}
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-			return StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
 		})
 
 		// 1. task_plan rejects explicit agy_mode.
@@ -770,7 +770,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 	})
 
 	t.Run("store outage fails closed and blocks agy_mode", func(t *testing.T) {
-		for _, failKey := range []string{originsKey, guestsKey, inboxMutesKey} {
+		for _, failKey := range []string{origins.Key, guestsKey, ledger.MutesKey} {
 			t.Run(failKey, func(t *testing.T) {
 				f := newFakeHub().withMachine()
 				f.sessions["box"] = nil
@@ -783,8 +783,8 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 				}
 				st := &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}, failKey: failKey}
 				s := newServiceOn(t, f, st)
-				stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-					return StartDefaults{AgyMode: "boost", By: "Policy"}, true
+				stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+					return models.StartDefaults{AgyMode: "boost", By: "Policy"}, true
 				})
 				putTodo(s, Todo{ID: "todo_outage", Origin: "conv_any"})
 				task := agyDefaultsTask()
@@ -792,7 +792,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 				// While the origins or the guests cannot be read, whose tree the to-do is in cannot be told, and an agy
 				// start (which picks its own session id) is refused with nothing started (larkxdm.Service.KeepStart).
 				_, _, err := s.startTaskAgent(ctx, &task, false)
-				if unreadable := failKey != inboxMutesKey; unreadable != (err != nil) || unreadable && len(startsOf(f)) > 0 {
+				if unreadable := failKey != ledger.MutesKey; unreadable != (err != nil) || unreadable && len(startsOf(f)) > 0 {
 					t.Fatalf("store outage on %s: start err=%v, starts %d", failKey, err, len(startsOf(f)))
 				}
 				if starts := startsOf(f); len(starts) > 0 && strings.HasPrefix(starts[0]["prompt"].(string), "/boost") {
@@ -804,8 +804,8 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 
 	t.Run("unreadable planID fails closed and blocks agy_mode", func(t *testing.T) {
 		s, f := agyDefaultsHub(t)
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-			return StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
 		})
 		for _, explicit := range []*string{nil, strp("boost")} {
 			task := agyDefaultsTask()
@@ -826,7 +826,7 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 
 	t.Run("startPlan and task_plan reject agy_mode when task linked todo is restricted", func(t *testing.T) {
 		s, _ := agyDefaultsHub(t)
-		s.originSet(ctx, "server", "inbox-conv-2", OriginInbox, "lark:msg2", "")
+		s.originSet(ctx, "server", "inbox-conv-2", conversationhistory.OriginInbox, "lark:msg2", "")
 		// An inbox-origin todo supervised by an ordinary conversation: both task_plan and startPlan must refuse agy_mode.
 		putTodo(s, Todo{ID: "todo_from_inbox", Origin: "inbox-conv-2", Title: "Inbox Todo", Supervision: &Supervision{Supervisor: "conv_ordinary"}})
 		withModeArgs, _ := json.Marshal(map[string]any{"tasks": []any{map[string]any{
@@ -865,13 +865,13 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		}{
 			{name: "readonly=true", edit: func(p *PlanTask) { p.Readonly = true; p.DoneWhen = nil }, wantRefused: true},
 			{name: "permission=plan", edit: func(p *PlanTask) { p.Permission = "plan" }, wantRefused: true},
-			{name: "work_mode=research", edit: func(p *PlanTask) { p.Brief = &TaskBrief{WorkModeNow: assistantwire.WorkModeResearch} }},
+			{name: "work_mode=research", edit: func(p *PlanTask) { p.Brief = &briefs.TaskBrief{WorkModeNow: assistantwire.WorkModeResearch} }},
 			{name: "workload=light", edit: func(p *PlanTask) { p.PlacementConstraints = &assistantwire.PlacementConstraints{Workload: "light"} }},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				s, f := agyDefaultsHub(t)
-				stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-					return StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
+				stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+					return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
 				})
 				task := agyDefaultsTask()
 				tc.edit(&task)
@@ -898,8 +898,8 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		}
 
 		s, f := agyDefaultsHub(t)
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-			return StartDefaults{AgyMode: "boost", By: "Policy"}, true
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{AgyMode: "boost", By: "Policy"}, true
 		})
 		ro := agyDefaultsTask()
 		ro.Readonly = true

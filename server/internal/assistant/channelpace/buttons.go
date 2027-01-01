@@ -7,6 +7,8 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
+	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,6 +57,18 @@ func ButtonApprovable(ix proto.Interaction, settingsCard bool, uiConfirmTool str
 // that a yes typed for it reaches no earlier question (channel.Ask.Refused).
 func ButtonAsk(l i18n.Lang, ix proto.Interaction, a *channel.Ask, settingsCard bool, uiConfirmTool string) (text string, waits bool, ask *wire.ChannelAsk) {
 	text, waits = channel.AskText(l, ix, a)
+	if botport.ChannelHold(a.Channel, 0) != nil && ix.IsOutwardCard() {
+		defer func() {
+			if md := botcard.MessagePreviewMarkdown(l, ix.MessagePreview); md != "" {
+				text += "\n\n" + md
+			} else if ix.EditableText != "" {
+				text += "\n\n" + botcard.EscapeMarkdown(ix.EditableText)
+			}
+		}()
+		if !botcard.OutwardBodyFullyVisible(ix) {
+			return channel.RefuseInApp(l, ix, a), true, nil
+		}
+	}
 	if !waits || a.Refused != "" {
 		return text, waits, nil
 	}
@@ -96,6 +110,9 @@ func drawnAsk(l i18n.Lang, ch string, ix proto.Interaction, step int) *wire.Chan
 // (of several, the one at step). Not ok: another card's or an earlier occurrence's token, or an action the card does
 // not have now. confirm is the sentence the owner has to confirm first. The caller has checked that the owner pressed.
 func ButtonPress(l i18n.Lang, ch string, ix proto.Interaction, step int, settingsCard bool, uiConfirmTool, token, action string, confirmed bool) (r proto.Resolution, confirm string, ok bool) {
+	if botport.ChannelHold(ch, 0) != nil && !botcard.OutwardBodyFullyVisible(ix) {
+		return r, "", false
+	}
 	if token != channel.AskToken(ch, ix.ID, ix.CreatedAt) || !ButtonApprovable(ix, settingsCard, uiConfirmTool) {
 		return r, "", false
 	}

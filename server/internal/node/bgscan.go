@@ -11,6 +11,7 @@ import (
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -39,10 +40,10 @@ func (n *Node) backgroundTasks(path string) (tasks []proto.BackgroundTask, loop 
 		return nil, nil, nil, false
 	}
 	n.mu.Lock()
-	sc := n.bgScans[path]
+	sc := n.transcriptMetaCache.Scans().Value(path)
 	if sc == nil {
 		sc = &bgScan{}
-		n.bgScans[path] = sc
+		n.transcriptMetaCache.Scans().Put(path, sc)
 	}
 	n.mu.Unlock()
 	sc.mu.Lock()
@@ -103,7 +104,7 @@ func activeLoop(l *proto.LoopInfo, now time.Time) *proto.LoopInfo {
 func (n *Node) backgroundScan(path string) *bgScan {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.bgScans[path]
+	return n.transcriptMetaCache.Scans().Value(path)
 }
 
 // bgWorkflows is the workflow runs the last backgroundTasks scan of path found, and their script files.
@@ -137,7 +138,7 @@ func (n *Node) bgEnded(path string) []proto.BackgroundTask {
 func recentBackgroundEnded(tasks []proto.BackgroundTask) []proto.BackgroundTask {
 	var ended []proto.BackgroundTask
 	for _, t := range tasks {
-		if t.EndedAt != nil && time.Since(*t.EndedAt) < workflowKeep {
+		if t.EndedAt != nil && time.Since(*t.EndedAt) < subagentlife.WorkflowKeep {
 			ended = append(ended, t)
 		}
 	}
@@ -180,4 +181,20 @@ func (n *Node) scanBackgroundLater(path string, sc *bgScan, off int64, m transcr
 	seen.carried = sc.seen.carried // handed to the next connection's Node meanwhile: checked on its first use there
 	sc.off, sc.meta, sc.seen, sc.pending = off, m, seen, false
 	sc.mu.Unlock()
+}
+
+// bgUltracode is what path's background scan saw last of the ultracode switch, nothing while its first read runs.
+func (n *Node) bgUltracode(path string) (*bool, time.Time) {
+	n.mu.Lock()
+	sc := n.transcriptMetaCache.Scans().Value(path)
+	n.mu.Unlock()
+	if sc == nil {
+		return nil, time.Time{}
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if sc.pending {
+		return nil, time.Time{}
+	}
+	return sc.meta.Ultracode, sc.meta.UltracodeAt
 }

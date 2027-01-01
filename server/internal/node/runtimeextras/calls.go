@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -57,13 +58,17 @@ type RuntimeDispatchCtx struct {
 	hasDesktopRev bool
 }
 
-func (d RuntimeDispatchCtx) Gen() uint64         { return d.gen }
-func (d RuntimeDispatchCtx) HasGen() bool        { return d.hasGen }
-func (d RuntimeDispatchCtx) Leased() bool        { return d.leased }
-func (d RuntimeDispatchCtx) LiveHandover() bool  { return d.liveHandover }
-func (d RuntimeDispatchCtx) Handover() bool      { return d.handover }
-func (d RuntimeDispatchCtx) HandoverFrom() any   { return d.handoverFrom }
-func (d RuntimeDispatchCtx) DesktopRev() uint64  { return d.desktopRev }
+func (d RuntimeDispatchCtx) Gen() uint64 { return d.gen }
+
+func (d RuntimeDispatchCtx) HasGen() bool { return d.hasGen }
+func (d RuntimeDispatchCtx) Leased() bool { return d.leased }
+
+func (d RuntimeDispatchCtx) LiveHandover() bool { return d.liveHandover }
+func (d RuntimeDispatchCtx) Handover() bool     { return d.handover }
+
+func (d RuntimeDispatchCtx) HandoverFrom() any  { return d.handoverFrom }
+func (d RuntimeDispatchCtx) DesktopRev() uint64 { return d.desktopRev }
+
 func (d RuntimeDispatchCtx) HasDesktopRev() bool { return d.hasDesktopRev }
 
 // WithRuntimeDispatchCtx binds generation and lease provenance to ctx.
@@ -206,20 +211,6 @@ func HasScopedSession[V any](m map[string]V, sessionID string, keep func(V) bool
 	return false
 }
 
-// RetirementTokenFromClose extracts an optional retirement_token string from a companion session.close response.
-func RetirementTokenFromClose(answer json.RawMessage) string {
-	if len(answer) == 0 || !bytes.Contains(answer, []byte("retirement_token")) {
-		return ""
-	}
-	var res struct {
-		Token string `json:"retirement_token"`
-	}
-	if json.Unmarshal(answer, &res) != nil {
-		return ""
-	}
-	return strings.TrimSpace(res.Token)
-}
-
 // MergeRetireGuardResult formats the session.retire_guarded response map, carrying any companion retirement token.
 func MergeRetireGuardResult(closed bool, token string) map[string]any {
 	out := map[string]any{"closed": closed, "guard_verified": true}
@@ -341,41 +332,6 @@ func CloseCancelMeta(force, idleRetire, allowIdleRetire bool, source, reason str
 		defaultReason = "force_close"
 	}
 	return nodekit.ResolveCancelMeta("session_close", defaultReason, source, reason)
-}
-
-// RuntimeCloseParams constructs the companion session.close RPC payload with optional force, guarded idle-retire, and cancel metadata fields.
-func RuntimeCloseParams(sessionID string, force, idleRetire, allowIdleRetire bool, expectedRev *int64, expectedUpdatedAt, interactionID string, interactionIDs []string, sourceReason ...string) map[string]any {
-	closeParams := map[string]any{"session_id": sessionID}
-	if force {
-		closeParams["force"] = true
-		if expectedRev != nil {
-			closeParams["expected_rev"] = *expectedRev
-		}
-		if interactionID != "" {
-			closeParams["interaction_id"] = interactionID
-		}
-		if len(interactionIDs) > 0 {
-			closeParams["interaction_ids"] = interactionIDs
-		}
-	}
-	if idleRetire && allowIdleRetire {
-		closeParams["idle_retire"] = true
-		if expectedRev != nil {
-			closeParams["expected_rev"] = *expectedRev
-		}
-		if expectedUpdatedAt != "" {
-			closeParams["expected_updated_at"] = expectedUpdatedAt
-		}
-	}
-	var source, reason string
-	if len(sourceReason) > 0 {
-		source = sourceReason[0]
-	}
-	if len(sourceReason) > 1 {
-		reason = sourceReason[1]
-	}
-	nodekit.ApplyCancelMeta(closeParams, source, reason)
-	return closeParams
 }
 
 // RuntimeSendNowParams builds the companion session.queue.send_now RPC payload along with resolved cancel metadata.
@@ -508,7 +464,7 @@ func RuntimeCloseRowEligible(row proto.Session, reversibleOnly bool) bool {
 	if row.Status != proto.StatusIdle && row.Status != proto.StatusDone {
 		return false
 	}
-	return !row.Starting && !row.AwaitsReply && row.PendingInteractions == 0 && len(row.Queued) == 0 &&
+	return !row.Starting && !row.AwaitsReply && row.PendingInteractions == 0 && !proto.HasQueuedInput(row) &&
 		row.State != proto.StateWorking && row.State != proto.StateNeedsYou
 }
 
@@ -525,7 +481,7 @@ func BuildRetireExtra(hasExpectedRev bool, expectedRev int64, expectedUpdatedAt 
 }
 
 // BuildRuntimeSessionInfo builds the session.info response map for a runtime session.
-func BuildRuntimeSessionInfo(sessionID, agent string, stopCause proto.StopCause, row *proto.Session, mode string, isAgy bool, workers any, hasWorkers bool, summary *proto.SwarmSummary) map[string]any {
+func BuildRuntimeSessionInfo(sessionID, agent string, stopCause proto.StopCause, row *proto.Session, workers any, hasWorkers bool, summary *proto.SwarmSummary) map[string]any {
 	info := map[string]any{
 		"session_id": sessionID, "agent": agent, "context_tokens": 0, "output_tokens": 0,
 		"compactions": 0, "turns": 0, "usage_unknown": true, "stop_cause": stopCause,
@@ -541,17 +497,7 @@ func BuildRuntimeSessionInfo(sessionID, agent string, stopCause proto.StopCause,
 		if row.State != "" {
 			info["state"] = row.State
 		}
-		info["permission_mode"], info["effort"] = mode, row.Effort
-		if isAgy {
-			if row.ContextTokens > 0 || row.OutputTokensValue() > 0 {
-				info["context_tokens"] = int(row.ContextTokens)
-				info["output_tokens"] = int(row.OutputTokensValue())
-				delete(info, "usage_unknown")
-			}
-			if bd := row.ContextBreakdown(); bd != nil {
-				info["context_breakdown"] = bd
-			}
-		}
+		info["permission_mode"], info["effort"] = row.PermissionMode, row.Effort
 	}
 	if hasWorkers {
 		info["swarm_workers"] = workers
@@ -563,29 +509,29 @@ func BuildRuntimeSessionInfo(sessionID, agent string, stopCause proto.StopCause,
 }
 
 // ValidateRuntimeModesCaps checks static capability, orchestrator, and mode-syntax rules for session.modes.
-func ValidateRuntimeModesCaps(capsModes, capsModel bool, label, agent, agyAgent, subagentSep, sessionID, model, permMode, effort string, orch *proto.OrchestratorConfig, validModes func(string, string) error, unsupportedOp func() error, unsupported func(string, string) error, modesUnsupported func() error, refusalFn func(string, string, map[string]any) error) error {
+func ValidateRuntimeModesCaps(capsModes, capsModel bool, label string, orchestrator bool, subagentSep, sessionID, model, permMode, effort string, orch *proto.OrchestratorConfig, validModes func(string, string) error, unsupportedOp func() error, unsupported func(string, string) error, modesUnsupported func() error) error {
 	if !capsModes {
 		return modesUnsupported()
 	}
 	if model != "" && !capsModel || strings.Contains(sessionID, subagentSep) {
 		return unsupportedOp()
 	}
-	if !orch.Empty() && agent != agyAgent {
+	if !orch.Empty() && !orchestrator {
 		return unsupported(label, "Orchestrator")
 	}
-	if err := ValidateRuntimeOrchestratorModel(model, orch, refusalFn); err != nil {
+	if err := ValidateRuntimeOrchestratorModel(model, orch); err != nil {
 		return err
 	}
 	return validModes(permMode, effort)
 }
 
 // ValidateRuntimeOrchestratorModel checks role IDs and any explicit base model.
-func ValidateRuntimeOrchestratorModel(model string, orch *proto.OrchestratorConfig, refusalFn func(string, string, map[string]any) error) error {
+func ValidateRuntimeOrchestratorModel(model string, orch *proto.OrchestratorConfig) error {
 	if err := orch.Validate(); err != nil {
-		return refusalFn("invalid_orchestrator_model", err.Error(), nil)
+		return sessionexec.Refusal("invalid_orchestrator_model", err.Error(), nil)
 	}
 	if !orch.Empty() && model != "" && !proto.IsOrchestratorModelID(model) {
-		return refusalFn("orchestrator_requires_orchestrator_model", "Orchestrator planner and executor settings require an Orchestrator model", nil)
+		return sessionexec.Refusal("orchestrator_requires_orchestrator_model", "Orchestrator planner and executor settings require an Orchestrator model", nil)
 	}
 	return nil
 }
@@ -611,23 +557,19 @@ func ValidateRuntimeModesOrigin(model, permMode string, orch *proto.Orchestrator
 
 // RuntimeSendBase is a message to a runtime's session before the launcher, Cursor and steering add to it. An empty
 // client_msg_id is sent as one, except for a segment's message, whose id is the node's own.
-func RuntimeSendBase(text, model, permMode string, images []proto.Image, clientMsgID string, syntheticSegment, isAgy, capsModel, enforceRO, isAssistant bool, rowPermMode, savedAgyMode string, modesUnsupported func() error) (agentexec.SendRequest, error) {
+func RuntimeSendBase(text, permMode string, images []proto.Image, clientMsgID string, syntheticSegment bool, enforcedMode string, modesUnsupported func() error) (agentexec.SendRequest, error) {
 	req := agentexec.SendRequest{Delivery: agentexec.Delivery{Text: text, Images: images}, EmptyID: !syntheticSegment}
 	if !syntheticSegment {
 		req.ClientMsgID = wireids.ClientMsgID(clientMsgID)
 	}
-	if isAgy && capsModel {
-		req.Model = model
-	}
 	switch {
-	case enforceRO && permMode != "" && permMode != proto.ModeDefault:
-		return agentexec.SendRequest{}, modesUnsupported()
-	case enforceRO:
-		req.Mode = proto.ModeDefault
+	case enforcedMode != "":
+		if !modelpool.ReadonlyModeAllowed(permMode, enforcedMode, false) {
+			return agentexec.SendRequest{}, modesUnsupported()
+		}
+		req.EnforceReadonly, req.Mode = true, enforcedMode
 	case permMode != "":
 		req.Mode = permMode
-	case isAgy && !isAssistant:
-		req.Mode = AgySendMode(rowPermMode, savedAgyMode)
 	}
 	return req, nil
 }

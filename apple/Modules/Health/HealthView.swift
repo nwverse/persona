@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // Health (docs/assistant/health.md, #2691): the health space, apart from Persona's other conversations, like ChatGPT's Health. Its
@@ -274,6 +275,10 @@ struct HealthView: View {
     var failed: FailedStart.Message? = nil
     var resend: () -> Void = {}
     var delete: () -> Void = {}
+    /// The host page shows the official Health extension home as a tab next to this workspace
+    /// (`HealthPlacePage`'s extension-home layout). Only then are today's intake and strength retired
+    /// here; direct sidebar, drawer and iPad openings keep the full dashboard (#41753).
+    var besideExtensionHome: Bool = false
     @State private var page = HealthModel()
     @State private var items = HealthItemsModel()
     #if DEBUG
@@ -301,6 +306,16 @@ struct HealthView: View {
     /// The default manager's assistant machine (the hub's unless set otherwise), where the health space's directory is.
     private var machine: MachineRef { model.hubRef(model.healthMachineID) }
 
+    /// Sections of the legacy dashboard that stay visible for a page with the extension home beside it.
+    /// When the extension home is the sibling tab, it owns today's intake and strength; activity and
+    /// trends stay until the extension serves `AreaActivity`. Direct openings (sidebar, drawer, iPad)
+    /// pass `false` and keep every section.
+    static func visibleDashboardSections(_ sections: [HealthItemsModel.SectionID],
+                                         besideExtensionHome: Bool) -> [HealthItemsModel.SectionID] {
+        guard besideExtensionHome else { return sections }
+        return sections.filter { $0 != .today && $0 != .strength }
+    }
+
     private func uploadReports(_ urls: [URL]) {
         guard model.loadsHealth else { return }
         let send = send
@@ -320,16 +335,17 @@ struct HealthView: View {
             VStack(spacing: Theme.Space.s) {
                 // Health's own first message that did not start a conversation (#19500), over the composer it holds.
                 if let failed { FailedFirstMessage(message: failed, resend: resend, delete: delete) }
-                if ChatComposerKind.padCard {
-                    // iPhone and iPad, every style: Persona's new conversation's composer (#3825), with the attach panel and
-                    // + menu (#3225, #3805) and the launcher, effort and permission mode in its model button.
-                    StarterComposer(disabled: disabled, shell: StarterComposer.ShellModes(launcher: $launcher, launcherModel: $launcherModel, mode: $mode, effort: $effort, health: true),
-                                    placeholder: String(localized: "Ask about your health…"), uploadDest: Session.healthSpace, send: send)
-                } else if AppStyle.current.usesBeautifulUI {
-                    BeautifulStarterComposer(disabled: disabled, launcher: $launcher, placeholder: String(localized: "Ask about your health…"), uploadDest: Session.healthSpace, send: send)
-                } else {
-                    StarterComposer(disabled: disabled, placeholder: String(localized: "Ask about your health…"), uploadDest: Session.healthSpace, send: send)
-                }
+                StarterComposerDeck(
+                    disabled: disabled,
+                    launcher: $launcher,
+                    launcherModel: $launcherModel,
+                    mode: $mode,
+                    effort: $effort,
+                    health: true,
+                    placeholder: String(localized: "Ask about your health…"),
+                    uploadDest: Session.healthSpace,
+                    send: send
+                )
             }
             .padding(.horizontal, Theme.Space.m)
             .padding(.top, Theme.Space.s)
@@ -438,10 +454,27 @@ struct HealthView: View {
                     Section { HealthWaterMigrationCard(page: page) }
                 }
                 #endif
+                if besideExtensionHome {
+                    // The sibling extension home already provides intake and strength. Activity/trends are not
+                    // registered by the extension yet (`AreaActivity` is a later slice), so they stay below.
+                    Section {
+                        Text("Daily intake and strength training now live in Health Home. Activity and trends remain here for now; checkup reports, health chats and Health Memory stay on this page.")
+                            .font(Theme.Font.secondary)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("health-dashboard-relocated")
+                        #if os(iOS)
+                        HealthIntakeSyncLink()
+                        #endif
+                    }
+                }
                 if items.supported {
-                    if items.question { Section { HealthItemsQuestion(page: items) } }
-                    if !items.question, let error = items.error { Section { LoadProblem(text: error) } }
-                    ForEach(items.sections) { section in
+                    // Only the one-time question is retired with the extension-owned intake/strength
+                    // setup; the read/save error must stay visible. When the question is shown it
+                    // already carries the same error inline, so do not duplicate it.
+                    let questionVisible = !besideExtensionHome && items.question
+                    if questionVisible { Section { HealthItemsQuestion(page: items) } }
+                    if !questionVisible, let error = items.error { Section { LoadProblem(text: error) } }
+                    ForEach(Self.visibleDashboardSections(items.sections, besideExtensionHome: besideExtensionHome)) { section in
                         switch section {
                         case .today:
                             Section {
@@ -467,12 +500,14 @@ struct HealthView: View {
                         }
                     }
                 } else {
-                    Section {
-                        HealthTodaySection(page: page) { intakeDetail = .init(kind: $0) }
-                        #if os(iOS)
-                        HealthIntakeSyncLink()
-                        #endif
-                    } header: { Text("Today") }
+                    if !besideExtensionHome {
+                        Section {
+                            HealthTodaySection(page: page) { intakeDetail = .init(kind: $0) }
+                            #if os(iOS)
+                            HealthIntakeSyncLink()
+                            #endif
+                        } header: { Text("Today") }
+                    }
                     #if os(iOS)
                     if UIDevice.current.userInterfaceIdiom == .phone {
                         #if DEBUG

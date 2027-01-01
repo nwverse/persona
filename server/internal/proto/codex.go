@@ -42,6 +42,9 @@ type SessionCapabilities struct {
 	PermissionModes PermissionModeSet `json:"permission_modes,omitempty"`
 	// StopCause qualifies stopped-session recovery; absent/unknown never permits a supervisor resume.
 	StopCause StopCause `json:"stop_cause,omitempty"`
+	// RestartInputHash is the SHA-256 of the exact continuation client message
+	// ID interrupted at runtime shutdown. Older runtimes omit it.
+	RestartInputHash string `json:"restart_input_hash,omitempty"`
 	// A2AWakeOnSend lets a runtime accept task updates for an idle-retired session.
 	A2AWakeOnSend bool `json:"a2a_wake_on_send,omitempty"`
 	// SupervisionPolicy reports that a runtime-hosted session accepts manager-owned supervision_instructions
@@ -91,6 +94,10 @@ type SessionCapabilities struct {
 	// QueueExpected: session.queue.edit compares expected_queue with the queue under the lock it edits it with, and
 	// refuses with queue_changed. Absent, a message that arrives with the edit can be dropped by its keep list.
 	QueueExpected bool `json:"queue_expected,omitempty"`
+	// QueueRevision binds an edit or Send now to the ordered submissions displayed in this row.
+	QueueRevision string `json:"queue_revision,omitempty"`
+	// QueueUnverified distinguishes a failed read from an authoritative dequeue.
+	QueueUnverified bool `json:"queue_unverified,omitempty"`
 	// Takeover is advertised for eligible local, read-only Codex CLI and idle unowned Codex App threads.
 	Takeover *CodexTakeover `json:"takeover,omitempty"`
 	// ClaudeTakeover is the opt-in for the signed-in device's Claude takeover route. Older peers omit it.

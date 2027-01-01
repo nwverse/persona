@@ -63,9 +63,9 @@ changes modes, switches logical segments, sends input, archives, or deletes.
 | Operation | HTTP route | Data and state contract | Source evidence |
 | --- | --- | --- | --- |
 | Start or resume an Agent | `POST /api/v1/sessions` | Body includes machine, working directory, launcher and agent type, optional prompt, model, permission mode, effort, speed, ultracode, goal, tab name, images, resume id, workspace and project references, and async start. It uses the `start` operation receipt; an accepted async start finishes even if the caller disconnects. | `server/internal/hub/httpauth/session_routes.go`, `server/internal/hub/session_routes.go`, `server/internal/hub/http.go`, `web/src/lib/new-agent-delivery.ts` |
-| Read logical switch availability | `GET /api/v1/assistant/conversations/{id}/segments` | Full role only; `machine_id` is required. Returns `enabled`, current `epoch`, any in-flight switch, and whether supervision applies. An unavailable or private segment is refused rather than guessed from a launcher. | `server/internal/assistant/logical_switch.go` |
-| Switch a logical conversation | `POST /api/v1/assistant/conversations/{id}/switch` | Full role only. Body carries `operation_id`, `expected_epoch`, source and target machines, launcher, model, effort, and permission mode. The epoch is an optimistic concurrency fence; preparing does not send model input. | `server/internal/assistant/logical_switch.go`, `server/internal/assistant/convswitch/logical_http.go`, `web/src/lib/conversation-switch.ts` |
-| Read switch operation state | `GET /api/v1/assistant/conversations/{id}/switch/{operation}` | Full role only. Returns the operation phase, expected epoch, and error so a retry after uncertainty keeps the same operation rather than starting another. | `server/internal/assistant/logical_switch.go`, `server/internal/assistant/convswitch/logical_http.go` |
+| Read logical switch availability | `GET /api/v1/assistant/conversations/{id}/segments` | Full role only; `machine_id` is required. Returns `enabled`, current `epoch`, any in-flight switch, and whether supervision applies. An unavailable or private segment is refused rather than guessed from a launcher. | `server/internal/assistant/logical_calls.go`, `server/internal/assistant/logicalhistory/conversation_switch.go` |
+| Switch a logical conversation | `POST /api/v1/assistant/conversations/{id}/switch` | Full role only. Body carries `operation_id`, `expected_epoch`, source and target machines, launcher, model, effort, and permission mode. The epoch is an optimistic concurrency fence; preparing does not send model input. | `server/internal/assistant/logicalhistory/conversation_switch.go`, `server/internal/assistant/convswitch/logical_http.go`, `web/src/lib/conversation-switch.ts` |
+| Read switch operation state | `GET /api/v1/assistant/conversations/{id}/switch/{operation}` | Full role only. Returns the operation phase, expected epoch, and error so a retry after uncertainty keeps the same operation rather than starting another. | `server/internal/assistant/logicalhistory/conversation_switch.go`, `server/internal/assistant/convswitch/logical_http.go` |
 | Change a running session's modes | `POST /api/v1/sessions/{mid}/{sid}/modes` | Changes model, permission, effort, service tier, ultracode, or launcher/engine fields. Launcher and engine switches can become `pending_switch` until the next message; the launcher `from` token detects stale or in-flight switches. | `server/internal/hub/httpauth/session_routes.go`, `server/internal/hub/session_routes.go`, `web/src/lib/session-panel.ts` |
 
 The default web prepares a logical switch only when the segment endpoint reports an enabled feature and a valid
@@ -168,7 +168,7 @@ messages; cancellation is a supervisor review verdict, not `PATCH done` or DELET
 Scope commits and their propagation are ordered so an older writer cannot overwrite newer criteria. A criteria change
 can reopen accepted or cancelled work. `scope_revision` fences continuations: when it changes, the panel or supervisor
 must re-read and re-plan rather than reuse the old brief. See `server/internal/assistant/task_brief_scope.go`,
-`server/internal/assistant/task_brief_plan.go`, and `server/internal/assistant/task_brief.go`.
+`server/internal/assistant/task_brief_plan.go`, and `server/internal/assistant/task/briefs/brief.go`.
 
 The default web consumes plans and controls through `web/src/lib/feed.ts`, `web/src/lib/supervision.ts`, and
 `web/src/lib/brief.ts`. Its current supervision and pull-request TypeScript types are narrower than Core's additive
@@ -186,7 +186,7 @@ completion, delivery, observations, and repository-related data. List rows can a
 
 Unless paginated, the hub merges the list across managers and stamps non-default-manager rows with `manager`. Detail
 and mutation routes resolve the owning manager before forwarding. A non-default-manager WebSocket broadcast likewise
-carries a top-level `manager`; the built-in assistant's broadcasts omit it (`server/internal/hub/ownership_lists.go`,
+carries a top-level `manager`; the built-in assistant's broadcasts omit it (`server/internal/hub/routeowner/lists/ownership_lists.go`,
 `server/internal/hub/assistant_link.go`, and `server/internal/hub/bus_broadcast.go`).
 
 | Operation | HTTP route | Data and state contract | Source evidence |
@@ -210,7 +210,7 @@ carries a top-level `manager`; the built-in assistant's broadcasts omit it (`ser
 | Mark restored | `PUT /api/v1/todos/{id}/restored` | Changes the restored mark. This registered Core mutation is not called by the current default web. | `server/internal/assistant/todo_marks.go` |
 | Move to someday | `PUT /api/v1/todos/{id}/someday` | Sets the someday mark for legacy clients. | `server/internal/assistant/todo_marks.go` |
 | Clear someday | `DELETE /api/v1/todos/{id}/someday` | Clears the someday mark for legacy clients. | `server/internal/assistant/todo_marks.go` |
-| Retitle a batch | `POST /api/v1/todos/retitle` | Applies the batch retitle operation. This registered Core mutation is not called by the current default web. | `server/internal/assistant/todo_titles.go` |
+| Retitle a batch | `POST /api/v1/modules/task-workspace/retitle` | Applies the batch retitle operation. This registered Core mutation is not called by the current default web. | `server/internal/modules/task-workspace/module.json`, `server/internal/assistant/todo_titles.go` |
 | Import reminders | `POST /api/v1/todos/import/reminders` | Runs the reminders import. This registered Core mutation is not called by the current default web. | `server/internal/assistant/todo_imports.go` |
 
 ### Stable page cursor
@@ -227,7 +227,7 @@ is returned whole with `oversized:true`. See `server/internal/assistant/todo_pag
 
 Pages are never merged across managers. The caller selects one with `X-Persona-Manager` or `?manager=`, except when
 exactly one installed manager exists. Otherwise the hub returns `400 todos_pagination_manager_required`; an older
-manager returns `501 todos_pagination_unsupported` (`server/internal/hub/ownership_lists.go`).
+manager returns `501 todos_pagination_unsupported` (`server/internal/hub/routeowner/lists/ownership_lists.go`).
 Web's read-only legacy link adapter uses a complete-mode read scoped to the target Manager (`web/src/views/TodosLinkPages.tsx`).
 The closed-history helper (`web/src/features/tasks/closed-history.ts`) still pages older closed rows with `limit:"50"`
 and per-Manager cursors for the derived chats popover (`web/src/views/assistant/DerivedChatsPopover.tsx`).
@@ -317,8 +317,8 @@ means the opt-in operation protocol above, not an unconditional guarantee for ca
 | Replace queued input | `POST /api/v1/sessions/{mid}/{sid}/queue` | `{keep}` replaces the queue in the supplied order. There is no operation receipt; queue races are reported as `queue_taken` or `queue_changed`. The web serializes edits behind sends and checks observed queue IDs. | `server/internal/hub/httpauth/session_routes.go`, `server/internal/hub/session_routes.go`, `web/src/views/shell/chat/QueuePanel.tsx` |
 | Send queued input now | `POST /api/v1/sessions/{mid}/{sid}/queue/send-now` | Sends the current queued item with a `send_now` receipt, preventing duplicate delivery. | `server/internal/hub/httpauth/session_routes.go`, `server/internal/hub/session_routes.go` |
 | Rename | `POST /api/v1/sessions/{mid}/{sid}/rename` | Changes `title` and/or `tab_name`. Uses a `rename` receipt. | `server/internal/hub/httpauth/session_routes.go`, `server/internal/hub/session_routes.go` |
-| Delete a session | `DELETE /api/v1/sessions/{mid}/{sid}` | Deletes only an eligible offline session. Running, starting, blocked, assistant, unknown, and held-message cases are refused. The persisted deletion mark is idempotent in effect, without an operation receipt. | `server/internal/hub/httpauth/session_routes.go`, `server/internal/hub/session_routes.go`, `server/internal/hub/deleted_sessions.go` |
-| Change modes | `POST /api/v1/sessions/{mid}/{sid}/modes` | Changes permission, model, effort, service tier, ultracode, or launcher fields. Uses a `modes` receipt. Launcher `from` is an optimistic-concurrency token; a stale or in-flight switch returns `switch_stale`. | `server/internal/hub/httpauth/session_routes.go`, `server/internal/hub/session_routes.go`, `server/internal/hub/ultracode.go`, `server/internal/node/launcher_switch.go` |
+| Delete a session | `DELETE /api/v1/sessions/{mid}/{sid}` | Deletes only an eligible offline session. Running, starting, blocked, assistant, unknown, and held-message cases are refused. The persisted deletion mark is idempotent in effect, without an operation receipt. | `server/internal/hub/httpauth/session_routes.go`, `server/internal/hub/session_routes.go`, `server/internal/hub/sessioncache/deleted_sessions.go` |
+| Change modes | `POST /api/v1/sessions/{mid}/{sid}/modes` | Changes permission, model, effort, service tier, ultracode, or launcher fields. Uses a `modes` receipt. Launcher `from` is an optimistic-concurrency token; a stale or in-flight switch returns `switch_stale`. | `server/internal/hub/httpauth/session_routes.go`, `server/internal/hub/session_routes.go`, `server/internal/hub/ultracode.go`, `server/internal/node/sessionexec/switchflow/launcher.go` |
 | Mark a session seen | `POST /api/v1/sessions/{mid}/{sid}/seen` | Sets the seen mark and returns `{ok:true}`. It is naturally idempotent and has no operation receipt. | `server/internal/assistant/fleet_routes.go` |
 | Read earlier screen content | `POST /api/v1/sessions/{mid}/{sid}/screen/before` | Requests read-only scrollback; it changes no session state and has no receipt. | `server/internal/hub/httpauth/session_routes.go`, `server/internal/hub/session_routes.go` |
 | Archive | `POST /api/v1/sessions/{mid}/{sid}/archive` | Persists archived visibility without deleting the transcript. `close=1` also requests close; `force=1` handles an eligible stuck confirmation without approving it. Archive/close completion is generation-fenced so an older close cannot overwrite a newer restore. | `server/internal/assistant/agent_archives.go` |

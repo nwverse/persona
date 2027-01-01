@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -223,9 +224,7 @@ func TestScheduledPromptDeliveryThroughNode(t *testing.T) {
 
 func TestScheduledPromptFirstUseOfDefaultDirectory(t *testing.T) {
 	f := cliTestBash(t)
-	// The preview checks "claude" against the launchers the node lists, which the package caches for a minute. A test
-	// before this one in the same process may have listed another shell's (TestOrcaResumesAnOfflineSession lists the
-	// machine's own, which has no plain claude): list this fixture's shell instead.
+	// The preview checks "claude" against the node's cached launchers; an earlier test may have listed another shell's.
 	emptyLauncherCache(t)
 	f.n.machineID = "remote-fixture"
 	hub := &schedulePromptHub{node: f.n}
@@ -268,10 +267,12 @@ func TestScheduledPromptFirstUseOfDefaultDirectory(t *testing.T) {
 
 	assertMissing(cwd)
 	hub.offline = true
+	service.FleetEvent(context.Background(), assistantwire.EventDevicesChanged, nil)
 	if rec := preview(""); rec.Code == http.StatusOK {
 		t.Fatalf("offline preview accepted: %s", rec.Body)
 	}
 	hub.offline = false
+	service.FleetEvent(context.Background(), assistantwire.EventDevicesChanged, nil)
 	assertMissing(cwd)
 
 	custom := t.TempDir()
@@ -288,7 +289,7 @@ func TestScheduledPromptFirstUseOfDefaultDirectory(t *testing.T) {
 	}
 	var selected inputContext
 	decode(preview(custom), &selected)
-	if !selected.TaskInput || selected.Execution.Cwd != resolved(t, custom) || f.n.assistantDirectoryPrepared(custom) {
+	if !selected.TaskInput || selected.Execution.Cwd != resolved(t, custom) || f.n.preparations.Prepared(custom) {
 		t.Fatalf("custom directory lost its own environment or was prepared: %+v", selected)
 	}
 	assertMissing(cwd)
@@ -304,7 +305,7 @@ func TestScheduledPromptFirstUseOfDefaultDirectory(t *testing.T) {
 			skill = entry.ID
 		}
 	}
-	if skill == "" || !f.n.assistantDirectoryPrepared(cwd) {
+	if skill == "" || !f.n.preparations.Prepared(cwd) {
 		t.Fatalf("default preview did not prepare the directory and discover the fixture skill: %+v", first.Catalog)
 	}
 	// Reopen an existing selection after the managed directory has disappeared.
@@ -502,12 +503,12 @@ func TestScheduledInboxSourceRefusesSelectedFilesWithoutChangingTask(t *testing.
 	}
 
 	// An existing saved selection is checked again when the source acquires the Inbox policy.
-	state, ok := f.n.state.get(source.SessionID)
+	state, ok := recordtest.Get(f.n.state, source.SessionID)
 	if !ok {
 		t.Fatal("source has no Node state")
 	}
 	state.Origin, state.OriginKnown = originInbox, true
-	f.n.state.put(source.SessionID, state)
+	recordtest.Put(f.n.state, source.SessionID, state)
 	if rec := call(http.MethodPut, route, map[string]any{"structured_prompt": selection + "\n\nEdited prompt"}); rec.Code == http.StatusOK || !strings.Contains(rec.Body.String(), "file_unavailable") {
 		t.Errorf("Inbox source did not refuse the edit with the file error: %d %s", rec.Code, rec.Body)
 	}
@@ -605,8 +606,8 @@ func TestScheduledRuntimeSourceRejectsFileSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "both runtime conversations listed", func() bool {
-		_, _, first := n.runtimes.rowOf(id)
-		_, _, second := n.runtimes.rowOf(uuid)
+		_, _, first := n.runtimes.RowOf(id)
+		_, _, second := n.runtimes.RowOf(uuid)
 		return first && second
 	})
 

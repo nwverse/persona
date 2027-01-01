@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 struct MachineRoute: Hashable {
@@ -134,7 +135,7 @@ private struct BusySpaceRow: View {
                     Text(WhenText.text(of: group.updatedAt)).foregroundStyle(.tertiary).lineLimit(1).fixedSize()
                 }
                 .font(Theme.Font.label)
-                .padding(.leading, 28)
+                .padding(.leading, Theme.Size.wellXS)
             }
         }
         .padding(.vertical, Theme.Space.xxs)

@@ -13,13 +13,14 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestRuntimeList8000OverHTTPAndSocket(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo", Kind: "local"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	for i := range 8000 {
 		m.sessions = append(m.sessions, proto.Session{MachineID: "demo", SessionID: fmt.Sprintf("s%04d", i),
 			Title: "Demo task", State: "idle", Status: proto.StatusIdle,

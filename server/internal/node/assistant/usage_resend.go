@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
@@ -19,79 +20,110 @@ const (
 	UsageResendTimeout = time.Minute
 )
 
-// UsageRetryCooldownDue reports whether enough time has passed since lastRetry
-// to allow another automatic retry after transcript usage repair.
-func UsageRetryCooldownDue(lastRetry, now time.Time) bool {
-	return now.Sub(lastRetry) > UsageRetryEvery
+// UsageRetries tracks when a conversation's refused message was last sent again after its transcript's usage was
+// repaired. Its zero value is ready for use and safe for concurrent callers.
+type UsageRetries struct {
+	mu sync.Mutex
+	at map[string]time.Time
 }
 
-// UsageTurnDeps bridges node/process state into CheckTurnUsage so the
-// impossible-usage repair and retry cadence stays testable without *Node.
-type UsageTurnDeps interface {
-	TranscriptPath() string
-	UsageChecked() int64
-	SetUsageChecked(end int64)
-	LogRepairError(err error)
-	LogRepaired(lines, largest int, backup string)
-	IsBusy() bool
-	TryStopIdleAndCleanup() bool
-	WaitExited(timeout time.Duration)
-	ClaimTooLongRetry(now time.Time) (mine bool, retry bool)
-	StopProcess()
-	SendRetry(ctx context.Context, text string) error
-	LogResendError(err error)
-	LogResent()
+// Take says whether conversation id's message may go again now, and counts it when it may.
+func (r *UsageRetries) Take(id string, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if now.Sub(r.at[id]) <= UsageRetryEvery {
+		return false
+	}
+	if r.at == nil {
+		r.at = map[string]time.Time{}
+	}
+	r.at[id] = now
+	return true
 }
 
-// CheckTurnUsage repairs impossible usage entries in a finished Claude turn's
-// transcript, stops an idle process holding the inflated count, and resends a
-// too-long refusal at most once per UsageRetryEvery.
-func CheckTurnUsage(d UsageTurnDeps, tooLong bool) {
-	CheckTurnUsageAt(d, tooLong, time.Now)
+// TurnUsageActions supplies the three node-side process lifecycle actions needed by CheckTurnUsage.
+type TurnUsageActions struct {
+	stopIdle     func(id string, p *Process) bool
+	takeForRetry func(id string, p *Process) bool
+	resend       func(ctx context.Context, p *Process, text string, again *Again) error
 }
 
-// CheckTurnUsageAt is CheckTurnUsage with an injected clock for deterministic
-// unit tests.
-func CheckTurnUsageAt(d UsageTurnDeps, tooLong bool, nowFn func() time.Time) {
-	path := d.TranscriptPath()
+// NewTurnUsageActions constructs TurnUsageActions for CheckTurnUsage.
+func NewTurnUsageActions(
+	stopIdle func(id string, p *Process) bool,
+	takeForRetry func(id string, p *Process) bool,
+	resend func(ctx context.Context, p *Process, text string, again *Again) error,
+) TurnUsageActions {
+	return TurnUsageActions{
+		stopIdle:     stopIdle,
+		takeForRetry: takeForRetry,
+		resend:       resend,
+	}
+}
+
+// CheckTurnUsage runs after a Claude turn ends: it repairs replies whose reported usage is impossible, lets an idle
+// process go that holds the inflated count, and resends a message refused as too long because of it, at most once per
+// UsageRetryEvery unless a Stop, close or newer message comes first. again was registered before the refused turn ended;
+// nil when it was not refused as too long.
+func CheckTurnUsage(p *Process, path string, again *Again, retries *UsageRetries, warm *WarmPool, actions TurnUsageActions, logf func(string, ...any)) {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	id := p.ID()
 	if path == "" {
 		return
 	}
-	from := d.UsageChecked()
-	r, err := assistantrecovery.RepairUsage(path, from)
-	d.SetUsageChecked(r.End())
+	lines, largest, backup, err := p.RepairUsage(path)
 	if err != nil {
-		d.LogRepairError(err)
+		logf("assistant %s: repair the transcript's usage: %v", id[:8], err)
 		return
 	}
-	if r.Lines() == 0 {
+	if lines == 0 {
 		return
 	}
-	d.LogRepaired(r.Lines(), r.Largest(), r.Backup())
-	if !tooLong {
-		if !d.TryStopIdleAndCleanup() {
-			return
+	logf("assistant %s: %d replies reported an impossible usage (up to %d tokens), set to 0 (copy: %s)", id[:8], lines, largest, backup)
+	if again == nil {
+		if actions.stopIdle != nil && actions.stopIdle(id, p) {
+			if warm != nil {
+				warm.Forget(id)
+			}
+			p.AwaitExit(UsageStopWaitTimeout)
 		}
-		d.WaitExited(UsageStopWaitTimeout)
 		return
 	}
-	if d.IsBusy() {
+	if actions.takeForRetry == nil || !actions.takeForRetry(id, p) {
 		return
 	}
-	mine, retry := d.ClaimTooLongRetry(nowFn())
-	if !mine {
-		return
+	mayRetry := retries != nil && retries.Take(id, time.Now())
+	if warm != nil {
+		warm.Forget(id)
 	}
-	d.StopProcess()
-	d.WaitExited(UsageStopWaitTimeout)
-	if !retry {
+	p.Stop()
+	p.AwaitExit(UsageStopWaitTimeout)
+	if !mayRetry {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), UsageResendTimeout)
 	defer cancel()
-	if err := d.SendRetry(ctx, prompts.RenderUsageRetry()); err != nil {
-		d.LogResendError(err)
+	if err := actions.resend(ctx, p, prompts.RenderUsageRetry(), again); err != nil {
+		logf("assistant %s: send the refused message again: %v", id[:8], err)
 		return
 	}
-	d.LogResent()
+	logf("assistant %s: refused as too long because of it, sent again", id[:8])
+}
+
+// RepairUsage sets the impossible usage that replies in p's transcript reported since the last look to 0: how many there
+// were, the largest, and the copy of the file as it was.
+func (p *Process) RepairUsage(path string) (lines, largest int, backup string, err error) {
+	r, err := assistantrecovery.RepairUsage(path, p.usageCheckedTo())
+	p.usageCheckedUpTo(r.End())
+	return r.Lines(), r.Largest(), r.Backup(), err
+}
+
+// AwaitExit waits for p to exit, at most wait.
+func (p *Process) AwaitExit(wait time.Duration) {
+	select {
+	case <-p.Exited():
+	case <-time.After(wait):
+	}
 }

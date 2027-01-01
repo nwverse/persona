@@ -37,24 +37,26 @@ var sandboxProgramBuild struct {
 	err  error
 }
 
-// sandboxProgram is testdata/sandboxprogram built for this machine; PERSONA_TEST_PLUGIN says which of its programs runs.
+// sandboxProgram is testdata/sandboxprogram built for this machine, or PERSONA_TEST_SANDBOX_PROGRAM where there is no Go
+// toolchain (scripts/ci/extension-container.py); PERSONA_TEST_PLUGIN says which of its programs runs.
 func sandboxProgram(t *testing.T) []byte {
 	t.Helper()
 	b := &sandboxProgramBuild
 	b.once.Do(func() {
-		if b.dir, b.err = os.MkdirTemp("", "extmgr-sandboxprogram-"); b.err != nil {
-			return
+		out := os.Getenv("PERSONA_TEST_SANDBOX_PROGRAM")
+		if b.dir, b.err = os.MkdirTemp("", "extmgr-sandboxprogram-"); out == "" && b.err == nil {
+			out = filepath.Join(b.dir, "sandboxprogram")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			build := exec.CommandContext(ctx, "go", "build", "-o", out, "./testdata/sandboxprogram")
+			build.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
+			if output, err := build.CombinedOutput(); err != nil {
+				b.err = fmt.Errorf("%v: %s", err, output)
+			}
 		}
-		out := filepath.Join(b.dir, "sandboxprogram")
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		build := exec.CommandContext(ctx, "go", "build", "-o", out, "./testdata/sandboxprogram")
-		build.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
-		if output, err := build.CombinedOutput(); err != nil {
-			b.err = fmt.Errorf("%v: %s", err, output)
-			return
+		if b.err == nil {
+			b.bin, b.err = os.ReadFile(out)
 		}
-		b.bin, b.err = os.ReadFile(out)
 	})
 	if b.err != nil {
 		t.Fatalf("building testdata/sandboxprogram: %v", b.err)
@@ -62,12 +64,8 @@ func sandboxProgram(t *testing.T) []byte {
 	return b.bin
 }
 
-// removeSandboxProgram removes what sandboxProgram built (TestMain, once the tests ran).
-func removeSandboxProgram() {
-	if dir := sandboxProgramBuild.dir; dir != "" {
-		_ = os.RemoveAll(dir)
-	}
-}
+// removeSandboxProgram removes what sandboxProgram built (TestMain, once the tests ran; RemoveAll("") is a no-op).
+func removeSandboxProgram() { _ = os.RemoveAll(sandboxProgramBuild.dir) }
 
 // boxedPackage is a package with the boxed program of sandboxProgram in it (a sandbox sees its package only).
 func boxedPackage(t *testing.T) string {
@@ -427,9 +425,7 @@ func TestExtensionSandboxDefault(t *testing.T) {
 func TestExtensionSandboxMissing(t *testing.T) {
 	for _, why := range []string{"This machine has no bwrap (bubblewrap)", "bwrap cannot set up the sandbox mounts: operation not permitted"} {
 		t.Run(why, func(t *testing.T) {
-			old := sandboxProbe
-			sandboxProbe = func() sandbox.Support { return sandbox.Support{OS: "linux", Why: why} }
-			t.Cleanup(func() { sandboxProbe = old })
+			useSandboxProbe(t, func() sandbox.Support { return sandbox.Support{OS: "linux", Why: why} })
 			h, _ := extensionTestHub(t)
 			ps := h.extensions
 			ps.sandboxes.noDefault = false
@@ -445,7 +441,7 @@ func TestExtensionSandboxMissing(t *testing.T) {
 				t.Fatalf("install: %d %v", code, d)
 			}
 			hp := ps.get("boxed")
-			if hp == nil || hp.proc != nil || hp.status != host.StateError || !strings.Contains(hp.err, "bwrap") {
+			if hp == nil || hp.proc != nil || hp.status != host.StateError || !strings.Contains(errText(hp.err, ""), "bwrap") {
 				t.Fatalf("required isolation did not prevent process creation: %+v", hp)
 			}
 			if ps.sandboxes.proxyIfStarted() != nil {
@@ -476,12 +472,10 @@ func TestExtensionSandboxMissingOfficialExemption(t *testing.T) {
 	oldKeys := officialMarketKeys
 	officialMarketKeys = []string{keyIDOf(key.text)}
 	t.Cleanup(func() { officialMarketKeys = oldKeys })
-	old := sandboxProbe
-	sandboxProbe = func() sandbox.Support {
+	useSandboxProbe(t, func() sandbox.Support {
 		t.Fatal("an exempt extension must not depend on sandbox support")
 		return sandbox.Support{}
-	}
-	t.Cleanup(func() { sandboxProbe = old })
+	})
 	ps := h.extensions
 	ps.sandboxes.noDefault = false
 	ms := h.marketsState()
@@ -556,9 +550,7 @@ func loopbackManifest(id string) *extension.Manifest {
 func TestExtensionSandboxLoopbackRewrite(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	ps := h.extensions
-	old := sandboxProbe
-	sandboxProbe = func() sandbox.Support { return sandbox.Support{OS: "linux", Bwrap: "/usr/bin/bwrap"} }
-	t.Cleanup(func() { sandboxProbe = old })
+	useSandboxProbe(t, func() sandbox.Support { return sandbox.Support{OS: "linux", Bwrap: "/usr/bin/bwrap"} })
 	check := func(id, network, config string, want string) {
 		t.Helper()
 		p := &extension.Extension{Record: extension.Record{ID: id, Source: extension.SourceInstalled, Config: json.RawMessage(config),

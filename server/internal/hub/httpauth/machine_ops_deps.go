@@ -1,6 +1,7 @@
 package httpauth
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -32,8 +33,7 @@ type machineNodeCall func(
 type MachineOpsDeps = machineOpsDeps
 
 type machineOpsDeps struct {
-	// FullDevice reports whether the request principal is a signed-in full device (roleFull).
-	FullDevice func(r *http.Request) bool
+	Role func(r *http.Request) string
 	// Actor is the credential id the audit log line records (an empty principal id for the master token).
 	Actor func(r *http.Request) string
 	// WithMachine runs fn after the root's unknown-machine, conversation-deleted and response-writer
@@ -41,6 +41,10 @@ type machineOpsDeps struct {
 	WithMachine func(fn func(w http.ResponseWriter, r *http.Request, machineID string, call MachineNodeCall)) http.HandlerFunc
 	// Logf writes the hub request log line after a successful process kill.
 	Logf func(format string, args ...any)
+
+	// CallBus invokes a bus RPC on a connected manager (used by machine routes for best-effort
+	// cache invalidation after local mutations such as Agent CLI installation).
+	CallBus func(ctx context.Context, managerID, method string, params, out any) error
 
 	// GET /api/v1/machines projection. MachineList builds the fleet cards; ExtensionManager reports the
 	// extension token's manager (empty for other credentials); MachineOwner is the manager carrying a machine;
@@ -58,3 +62,5 @@ func writeRawJSON(w http.ResponseWriter, out json.RawMessage) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write(out)
 }
+
+func (d machineOpsDeps) FullDevice(r *http.Request) bool { return d.Role(r) == RoleFull }
