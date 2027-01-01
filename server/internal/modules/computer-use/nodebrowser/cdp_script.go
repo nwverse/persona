@@ -72,7 +72,8 @@ func isCDPMethodBlocked(method string, allowlist bool) (bool, string) {
 }
 
 // cdpSnapshotExpr returns a self-contained JS expression that generates an accessible [ref=N] snapshot of the target
-// document and records element references on globalThis.__personaRefs. It never reads password input values.
+// document, records element references on globalThis.__personaRefs, and records the structured semantic payload on
+// globalThis.__personaSemanticRaw for cdpCollectSemanticTree. It never reads password input values.
 func cdpSnapshotExpr(full bool) string {
 	fullLit := "false"
 	if full {
@@ -80,7 +81,10 @@ func cdpSnapshotExpr(full bool) string {
 	}
 	return `(function(full) {
   const refs = Object.create(null);
+  const semantic = [];
+  globalThis.__personaSemanticRefs = Object.create(null);
   let nextRef = 1;
+  let sawSecure = false;
   const lines = [];
   const vw = window.innerWidth || 1280;
   const vh = window.innerHeight || 800;
@@ -102,7 +106,7 @@ func cdpSnapshotExpr(full bool) string {
   };
   const roleOf = (el) => {
     const r = el.getAttribute("role");
-    if (r) return r.toLowerCase();
+    if (r) return r.trim().toLowerCase();
     const tag = el.tagName.toLowerCase();
     if (tag === "a" && el.hasAttribute("href")) return "link";
     if (tag === "button") return "button";
@@ -119,29 +123,114 @@ func cdpSnapshotExpr(full bool) string {
     if (/^h[1-6]$/.test(tag)) return "heading";
     return "";
   };
-  const labelOf = (el) => {
+  const labelOf = (el, secure) => {
     const aria = el.getAttribute("aria-label");
     if (aria) return clip(aria, 120);
-    if (el.id) {
-      try {
-        const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-        if (lbl) return clip(lbl.innerText || lbl.textContent, 120);
-      } catch (_) {}
+    if (!secure) {
+      const labelledBy = el.getAttribute("aria-labelledby");
+      if (labelledBy) {
+        try {
+          const ids = String(labelledBy).split(/\s+/).filter(Boolean);
+          const parts = [];
+          for (const id of ids) {
+            const refEl = document.getElementById ? document.getElementById(id) : null;
+            if (refEl) parts.push(refEl.innerText || refEl.textContent || "");
+          }
+          const joined = clip(parts.join(" "), 120);
+          if (joined) return joined;
+        } catch (_) {}
+      }
+      if (el.id) {
+        try {
+          const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+          if (lbl) return clip(lbl.innerText || lbl.textContent, 120);
+        } catch (_) {}
+      }
     }
     const ph = el.getAttribute("placeholder");
     if (ph) return clip(ph, 120);
     const alt = el.getAttribute("alt") || el.getAttribute("title");
     if (alt) return clip(alt, 120);
+    if (secure) {
+      const name = el.getAttribute("name");
+      return name ? clip(name, 120) : "";
+    }
     return clip(el.innerText || el.textContent, 120);
   };
-  const interactiveSel = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="combobox"],[role="tab"],[role="menuitem"],[contenteditable="true"],h1,h2,h3,h4';
+  const secureOf = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const roleTokens = String(el.getAttribute("role") || "").trim().toLowerCase().split(/\s+/);
+    const tag = el.tagName.toLowerCase();
+    const typeAttr = String(el.getAttribute("type") || "").toLowerCase();
+    return roleTokens.indexOf("password") >= 0 || (tag === "input" && (typeAttr === "password" || el.type === "password"));
+  };
+  const hasSecureDomMatch = () => {
+    const selectors = ['input[type="password"]', '[role]', '[role="password"]', '[role="password" i]'];
+    for (const sel of selectors) {
+      try {
+        if (document.querySelector) {
+          const found = document.querySelector(sel);
+          if (found && secureOf(found)) return true;
+        }
+      } catch (_) {}
+      try {
+        if (document.querySelectorAll) {
+          const foundList = document.querySelectorAll(sel);
+          if (foundList) {
+            for (let j = 0; j < foundList.length; j++) {
+              if (secureOf(foundList[j])) return true;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    return false;
+  };
+  const identifierOf = (el) => {
+    const raw = el.id || el.getAttribute("name") || el.getAttribute("data-testid") || el.getAttribute("data-test") || el.getAttribute("data-qa") || "";
+    return clip(raw, 120);
+  };
+  const helpOf = (el) => clip(el.getAttribute("placeholder") || el.getAttribute("aria-description") || "", 120);
+  const domPathOf = (el) => {
+    const parts = [];
+    let cur = el;
+    for (let depth = 0; cur && cur.nodeType === 1 && cur !== document.documentElement && depth < 16; depth++) {
+      const tag = cur.tagName.toLowerCase();
+      let idx = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) {
+        if (sib.tagName === cur.tagName) idx++;
+        sib = sib.previousElementSibling;
+      }
+      let part = tag + ":" + idx;
+      if (cur.id) part += "#" + clip(cur.id, 40);
+      parts.push(part);
+      cur = cur.parentElement;
+    }
+    parts.reverse();
+    return clip(parts.join("/"), 300);
+  };
+  const safeNum = (v, d) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : d;
+  };
+  const clampCoord = (v) => {
+    const n = safeNum(v, 0);
+    return Math.max(-100000, Math.min(100000, Math.round(n)));
+  };
+  const interactiveSel = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="combobox"],[role="tab"],[role="menuitem"],[role="password"],[contenteditable="true"],h1,h2,h3,h4';
   const nodes = document.querySelectorAll(interactiveSel);
-  for (let i = 0; i < nodes.length && lines.length < 400; i++) {
+  for (let i = 0; i < nodes.length && lines.length < 400 && semantic.length < 400; i++) {
     const el = nodes[i];
+    if (!el || el.nodeType !== 1) continue;
+    const preSecure = secureOf(el);
+    if (preSecure) sawSecure = true;
     if (!visible(el)) continue;
     const role = roleOf(el);
     if (!role) continue;
-    const label = labelOf(el);
+    const tag = el.tagName.toLowerCase();
+    const secure = preSecure || role === "password";
+    const label = labelOf(el, secure);
     if (role === "heading") {
       if (label) lines.push("heading " + JSON.stringify(label));
       continue;
@@ -150,26 +239,55 @@ func cdpSnapshotExpr(full bool) string {
     refs[ref] = el;
     let line = "[ref=" + ref + "] " + role;
     if (label) line += " " + JSON.stringify(label);
-    const tag = el.tagName.toLowerCase();
     if (tag === "a" && el.href) line += " (" + clip(el.href, 120) + ")";
     if (tag === "input") {
       const t = (el.getAttribute("type") || el.type || "text").toLowerCase();
-      if (role !== "password" && t !== "password" && el.type !== "password") {
+      if (!secure && role !== "password" && t !== "password" && el.type !== "password") {
         if (t === "checkbox" || t === "radio") {
           line += el.checked ? " [checked]" : " [unchecked]";
         } else if (el.value) {
           line += " value=" + JSON.stringify(clip(el.value, 80));
         }
       }
-    } else if (tag === "textarea" && el.value) {
+    } else if (!secure && tag === "textarea" && el.value) {
       line += " value=" + JSON.stringify(clip(el.value, 80));
-    } else if (tag === "select" && el.selectedIndex >= 0 && el.options[el.selectedIndex]) {
+    } else if (!secure && tag === "select" && el.selectedIndex >= 0 && el.options[el.selectedIndex]) {
       line += " value=" + JSON.stringify(clip(el.options[el.selectedIndex].text, 80));
     }
     lines.push(line);
+    const rect = el.getBoundingClientRect();
+    semantic.push({
+      n: ref,
+      role: role,
+      title: label,
+      identifier: identifierOf(el),
+      help: helpOf(el),
+      enabled: !(el.disabled || el.getAttribute("aria-disabled") === "true"),
+      focused: document.activeElement === el,
+      secure: secure,
+      x: clampCoord(rect.left),
+      y: clampCoord(rect.top),
+      width: clampCoord(rect.width),
+      height: clampCoord(rect.height),
+      path: domPathOf(el)
+    });
   }
-  const bodyText = clip(document.body && (document.body.innerText || document.body.textContent) || "", 4000);
+  if (!sawSecure && hasSecureDomMatch()) sawSecure = true;
+  const bodyText = sawSecure ? "" : clip(document.body && (document.body.innerText || document.body.textContent) || "", 4000);
   if (bodyText && lines.length < 5) lines.push("text: " + bodyText);
+  const scale = safeNum(window.devicePixelRatio, 1);
+  globalThis.__personaSemanticRaw = {
+    url: String(location.href || ""),
+    title: title,
+    window: {
+      x: safeNum(window.screenX, 0),
+      y: safeNum(window.screenY, 0),
+      width: safeNum(window.innerWidth, vw),
+      height: safeNum(window.innerHeight, vh),
+      scale: scale > 0 ? scale : 1
+    },
+    elements: semantic
+  };
   globalThis.__personaRefs = refs;
   return lines.join("\n");
 })(` + fullLit + `)`
@@ -215,12 +333,22 @@ const cdpResolveElementHelperJS = `
   const __resolveTarget = (target) => {
     const raw = String(target || "").trim();
     if (!raw) return { error: "empty target" };
-    const refMatch = raw.match(/^(?:@|ref=)(\d+)$/);
+    const refMatch = raw.match(/^(?:@|ref=)(\d+|e_[A-Za-z0-9_]+)$/);
     if (refMatch) {
-      const n = Number(refMatch[1]);
+      const token = refMatch[1];
+      if (/^\d+$/.test(token)) {
+        const n = Number(token);
+        const refs = globalThis.__personaRefs || {};
+        const el = refs[n];
+        if (!el || !el.isConnected) return { error: "Stale ref @" + n };
+        return { el: el };
+      }
       const refs = globalThis.__personaRefs || {};
-      const el = refs[n];
-      if (!el || !el.isConnected) return { error: "Stale ref @" + n };
+      const semantic = globalThis.__personaSemanticRefs || {};
+      let el = semantic[token];
+      if (el === undefined || el === null) el = refs[token];
+      if (typeof el === "number" || (typeof el === "string" && /^\d+$/.test(el))) el = refs[Number(el)];
+      if (!el || !el.isConnected) return { error: "Stale ref @" + token };
       return { el: el };
     }
     if (raw.startsWith("text=")) {

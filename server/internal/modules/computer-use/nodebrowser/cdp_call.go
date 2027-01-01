@@ -142,11 +142,14 @@ func cdpBrowserCall(ctx context.Context, params json.RawMessage) (*proto.Compute
 
 	result := map[string]any{}
 	if p.Look {
-		snap, snapErr := cdpEvalString(cctx, client, p1SessionID, cdpSnapshotExpr(p.Full))
+		snap, tree, snapErr := cdpSnapshotAndSemantic(cctx, client, p1SessionID, p.Session, "p1", p.Full)
 		if snapErr != nil {
 			result["error"] = snapErr.Error()
 		} else {
 			result["snapshot"] = snap
+			if tree != nil {
+				result["semantic_tree"] = tree
+			}
 		}
 		u, title := cdpReadPageMeta(cctx, client, p1SessionID)
 		if denied := guard.denied(); denied != "" {
@@ -845,7 +848,15 @@ func dispatchCDPHostOp(ctx context.Context, client *cdpClient, tabs *cdpCallTabs
 			_ = json.Unmarshal(req.Args[0], &opts)
 		}
 		full := opts.Full || opts.Scope == "full_page"
-		return cdpEvalString(ctx, client, tabSID, cdpSnapshotExpr(full))
+		alias := req.Page
+		if alias == "" {
+			alias = "p1"
+		}
+		snap, _, err := cdpSnapshotAndSemantic(ctx, client, tabSID, tabs.session, alias, full)
+		if err != nil {
+			return nil, err
+		}
+		return snap, nil
 
 	case "click":
 		var target string
