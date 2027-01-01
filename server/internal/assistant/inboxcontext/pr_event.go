@@ -364,6 +364,15 @@ func NotifyMergedPRRework(ctx context.Context, c proto.Session, method, title, t
 	return err == nil, err
 }
 
+// NotifyMergedPRReworkAndFeed records a successful notice while suppressing feed output for skipped or failed sends.
+func NotifyMergedPRReworkAndFeed(ctx context.Context, c proto.Session, method, title, todoID, prURL, clientID string, call func(context.Context, string, string, any, any) error, sameTurn func() bool, feed func()) (bool, error) {
+	sent, err := NotifyMergedPRRework(ctx, c, method, title, todoID, prURL, clientID, call, sameTurn)
+	if sent && err == nil && feed != nil {
+		feed()
+	}
+	return sent, err
+}
+
 // StopMergedPRRework stops or notifies active workers running an automated pre-merge PR-event rework turn
 // for prURL, revalidates the turn identity before acting to prevent turn-switch races, propagates fallback
 // delivery errors for durable claim retry, and calls clearResumed only when every active rework turn was
