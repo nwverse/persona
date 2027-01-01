@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
@@ -84,11 +83,8 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 	if !n.execution().ObserveIdle(ctx, id, func(ctx context.Context) bool {
 		st, saved := n.state.Get(id)
 		path := n.TranscriptPath(id)
-		src, registered := n.codexPool.Source(id)
-		if !registered {
-			src = codexdaemon.NewSource(n.legacyCodexHome(), id, "")
-		}
-		if !rolloutUUID(src.Thread()) || src.Home() == "" || !n.codexPool.MatchesSourceID(id, src) {
+		src, registered, opaqueUnregistered, ok := n.codexPool.ResolveStopSource(id, path)
+		if !ok {
 			return false
 		}
 		missing = !saved && !registered && path == ""
@@ -100,15 +96,14 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 			return false
 		}
 		archived := path != "" && codexPathArchived(src.Home(), path, nil)
-		if !n.stopInventoryClear(ctx, id, archived) {
-			return false
-		}
-		if n.RefreshHostInventory(ctx, true) != nil || !n.codexThreadUnheld(ctx, id, src) {
+		if !n.stopInventoryClear(ctx, id, archived) || n.RefreshHostInventory(ctx, true) != nil || !n.codexStopUnheld(ctx, id, src, opaqueUnregistered) {
 			return false
 		}
 		history = nodekit.StoppedHistory(id, path, st.StopCause(), st.IsSubagent())
 		now, ok := n.state.Get(id)
-		return saved == ok && now.StartedAt().Equal(st.StartedAt()) && now.StopCauseAt() == st.StopCauseAt() && n.stopInventoryClear(ctx, id, archived)
+		_, nowRegistered := n.codexPool.Source(id)
+		return saved == ok && now.StartedAt().Equal(st.StartedAt()) && now.StopCauseAt() == st.StopCauseAt() &&
+			n.stopInventoryClear(ctx, id, archived) && (!opaqueUnregistered || !nowRegistered)
 	}) {
 		return out, nil
 	}

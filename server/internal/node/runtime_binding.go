@@ -61,6 +61,7 @@ func (n *Node) useRuntimeHost(rh *RuntimeHost) {
 	if n.runtimeHost != rh {
 		n.runtimeHost = rh
 	}
+	rh.reg.noteCodexHomes(n.codexPool.KnownExternalHomes()...)
 }
 func (n *Node) runtimePeer() *rpc.Peer                 { return n.peer }
 func (n *Node) runtimePaths() (string, string, string) { return n.home, n.bin, n.dir }
