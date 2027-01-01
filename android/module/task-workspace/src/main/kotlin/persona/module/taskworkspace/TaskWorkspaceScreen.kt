@@ -17,6 +17,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
+import persona.core.contracts.generated.CoreTaskPhase
+import persona.core.contracts.generated.TaskSummary
 import persona.core.contracts.generated.TodoBoardSectionKey
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
@@ -133,10 +135,10 @@ fun TaskWorkspaceScreen(
         },
         onDismissDecisionReceipt = model::dismissDecisionReceipt,
         onRefreshOkr = { scope.launch { model.refreshDirectionOkr() } },
-        onSelectOkrMetric = model::selectOkrMetric,
-        onToggleOkrPresentation = { scope.launch { model.toggleOkrPresentationExpanded() } },
-        onGoToOkrPresentationPage = { page -> scope.launch { model.goToOkrPresentationPage(page) } },
-        onReloadLatestOkrPresentation = { scope.launch { model.reloadLatestOkrPresentation() } },
+        onToggleKr = model::toggleKrExpanded,
+        onLoadMoreNotes = { krId -> scope.launch { model.loadMoreKrNotes(krId) } },
+        onLoadMorePoints = { metricId -> scope.launch { model.loadMoreMetricPoints(metricId) } },
+        onEnsureLinkedTasks = { taskIds -> scope.launch { model.loadLinkedTaskDetails(taskIds) } },
         modifier = modifier,
     )
 }
@@ -173,10 +175,10 @@ internal fun TaskWorkspaceContent(
     onDismissDecisionReceipt: () -> Unit,
     modifier: Modifier = Modifier,
     onRefreshOkr: () -> Unit = {},
-    onSelectOkrMetric: (String) -> Unit = {},
-    onToggleOkrPresentation: () -> Unit = {},
-    onGoToOkrPresentationPage: (Int) -> Unit = {},
-    onReloadLatestOkrPresentation: () -> Unit = {},
+    onToggleKr: (String) -> Unit = {},
+    onLoadMoreNotes: (String) -> Unit = {},
+    onLoadMorePoints: (String) -> Unit = {},
+    onEnsureLinkedTasks: (List<String>) -> Unit = {},
     initialFilterSheetOpen: Boolean = false,
     initialOrganizingTask: WorkspaceTaskCard? = null,
     initialOrganizeTool: OrganizeTool = OrganizeTool.Direction,
@@ -189,6 +191,35 @@ internal fun TaskWorkspaceContent(
         state.effectiveBoard?.let { board ->
             TaskWorkspaceProjection.buildOpenTaskCards(board, state.taskSummaries, state.directions)
         } ?: LinkedHashMap()
+    }
+    // OKR linked tasks resolve only from this round's active-task snapshot (plus the live board
+    // projection) and lazily fetched details. The accumulated taskSummaries map feeds board,
+    // decision and hierarchy rows but must never leak stale titles into OKR rows.
+    val okrCardsById = remember(state.effectiveBoard, state.activeTaskSummaries, state.directions) {
+        state.effectiveBoard?.let { board ->
+            TaskWorkspaceProjection.buildOpenTaskCards(board, state.activeTaskSummaries, state.directions)
+        } ?: LinkedHashMap()
+    }
+    // Resolve linked-task titles and status from the active workspace snapshot, then from
+    // lazily fetched live details. OKR state never persists titles; unresolved ids fail closed.
+    val okrTaskResolver: (String) -> OkrLinkedTask? = remember(
+        okrCardsById,
+        state.activeTaskSummaries,
+        state.okr.linkedTaskDetails,
+    ) {
+        { taskId ->
+            resolveOkrLinkedTask(
+                taskId,
+                okrCardsById,
+                state.activeTaskSummaries,
+                state.okr.linkedTaskDetails,
+            )
+        }
+    }
+    // Only fetch ids missing from every known source; the model deduplicates in-flight ids.
+    val ensureOkrLinkedTasks: (List<String>) -> Unit = { taskIds ->
+        val missing = taskIds.distinct().filter { id -> okrTaskResolver(id) == null }
+        if (missing.isNotEmpty()) onEnsureLinkedTasks(missing)
     }
     val directionOptions = remember(state.effectiveBoard, state.directions) {
         TaskWorkspaceProjection.buildDirectionOptions(state.effectiveBoard, state.directions)
@@ -365,10 +396,11 @@ internal fun TaskWorkspaceContent(
                         onRetryHistory = onRetryHistory,
                         onRetryBoard = onRefresh,
                         onRefreshOkr = onRefreshOkr,
-                        onSelectOkrMetric = onSelectOkrMetric,
-                        onToggleOkrPresentation = onToggleOkrPresentation,
-                        onGoToOkrPresentationPage = onGoToOkrPresentationPage,
-                        onReloadLatestOkrPresentation = onReloadLatestOkrPresentation,
+                        onToggleKr = onToggleKr,
+                        onLoadMoreNotes = onLoadMoreNotes,
+                        onLoadMorePoints = onLoadMorePoints,
+                        onEnsureLinkedTasks = ensureOkrLinkedTasks,
+                        okrTaskResolver = okrTaskResolver,
                     )
                 }
             }
@@ -510,6 +542,44 @@ internal fun bucketStatus(key: TodoBoardSectionKey): Status = when (key) {
     TodoBoardSectionKey.Todo, TodoBoardSectionKey.Someday -> Status.Idle
     TodoBoardSectionKey.Done, TodoBoardSectionKey.Cancelled -> Status.Muted
     is TodoBoardSectionKey.Unknown -> Status.Unknown
+}
+
+internal fun phaseStatus(phase: CoreTaskPhase): Status = when (phase) {
+    CoreTaskPhase.NeedsYou -> Status.NeedsYou
+    CoreTaskPhase.Working -> Status.Working
+    CoreTaskPhase.PendingReview -> Status.Unread
+    CoreTaskPhase.Waiting -> Status.Waiting
+    CoreTaskPhase.Idle -> Status.Idle
+    CoreTaskPhase.Done, CoreTaskPhase.Cancelled -> Status.Muted
+    is CoreTaskPhase.Unknown -> Status.Unknown
+}
+
+/**
+ * Resolves a linked KR task from the current workspace projection. A board entry whose title was
+ * not hydrated (`hasResolvedTitle == false`, title is only the raw id) does not qualify; the caller
+ * then renders the non-interactive short-ID placeholder instead of a clickable raw id.
+ */
+internal fun resolveOkrLinkedTask(
+    taskId: String,
+    cards: Map<String, WorkspaceTaskCard>,
+    summaries: Map<String, TaskSummary>,
+    details: Map<String, OkrLinkedTask> = emptyMap(),
+): OkrLinkedTask? {
+    val card = cards[taskId]
+    val summary = summaries[taskId]
+    val title = if (card?.hasResolvedTitle == true) {
+        card.title.takeIf { it.isNotBlank() }
+    } else {
+        summary?.title?.raw?.trim()?.takeIf { it.isNotEmpty() }
+    }
+    if (title != null) {
+        val status = card?.let { bucketStatus(it.bucket) }
+            ?: summary?.let { phaseStatus(it.phase) }
+            ?: Status.Unknown
+        return OkrLinkedTask(id = taskId, title = title, status = status)
+    }
+    // Lazy live detail only resolves after a successful fetch; pending/failed ids stay null.
+    return details[taskId]
 }
 
 private fun readGroupingPref(context: Context): WorkspaceGrouping {

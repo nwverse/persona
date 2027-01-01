@@ -444,3 +444,89 @@ func TestWriteBatchesFailClosedAndNonHandleExecutor(t *testing.T) {
 			stub.txCalls, spTx.subBegins, spTx.subCommits, spTx.subRollback)
 	}
 }
+
+type stubTxOptionsExecutor struct {
+	Executor
+	calls int
+	opts  pgx.TxOptions
+	err   error
+}
+
+func (s *stubTxOptionsExecutor) BeginTxWithOptions(_ context.Context, opts pgx.TxOptions, fn func(pgx.Tx) error) error {
+	s.calls++
+	s.opts = opts
+	if s.err != nil {
+		return s.err
+	}
+	return fn(nil)
+}
+
+func TestBeginTxWithOptionsFailClosedAndCustomExecutors(t *testing.T) {
+	ctx := context.Background()
+	wantOpts := pgx.TxOptions{IsoLevel: pgx.Serializable}
+
+	for _, tc := range []struct {
+		name string
+		exec Executor
+	}{
+		{"nil_interface", nil},
+		{"zero_handle", SQLHandle{}},
+		{"nil_db", NewExecutor(nil)},
+		{"detached_db", NewExecutor(&DB{})},
+		{"nil_ptr_handle", (*SQLHandle)(nil)},
+		{"detached_ptr_handle", &SQLHandle{db: &DB{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			if err := BeginTxWithOptions(ctx, tc.exec, wantOpts, func(pgx.Tx) error {
+				called = true
+				return nil
+			}); !errors.Is(err, ErrNilExecutor) {
+				t.Fatalf("BeginTxWithOptions() = %v, want ErrNilExecutor", err)
+			}
+			if called {
+				t.Fatal("callback invoked on nil/detached executor")
+			}
+		})
+	}
+
+	// Custom executor implementing optional BeginTxWithOptions receives opts directly.
+	optStub := &stubTxOptionsExecutor{}
+	called := false
+	if err := BeginTxWithOptions(ctx, optStub, wantOpts, func(pgx.Tx) error {
+		called = true
+		return nil
+	}); err != nil {
+		t.Fatalf("BeginTxWithOptions(optStub) = %v", err)
+	}
+	if !called || optStub.calls != 1 || optStub.opts != wantOpts {
+		t.Fatalf("optStub: called=%v calls=%d opts=%+v, want true 1 %+v", called, optStub.calls, optStub.opts, wantOpts)
+	}
+
+	// Plain custom executor falls back to Transaction.
+	plainStub := &stubWriteBatchesExecutor{tx: &stubSavepointTx{}}
+	called = false
+	if err := BeginTxWithOptions(ctx, plainStub, wantOpts, func(pgx.Tx) error {
+		called = true
+		return nil
+	}); err != nil {
+		t.Fatalf("BeginTxWithOptions(plainStub) = %v", err)
+	}
+	if !called || plainStub.txCalls != 1 {
+		t.Fatalf("plainStub: called=%v txCalls=%d, want true 1", called, plainStub.txCalls)
+	}
+}
+
+func TestBeginTxWithOptionsSerializablePostgres(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	var iso string
+	if err := BeginTxWithOptions(ctx, NewExecutor(d), pgx.TxOptions{IsoLevel: pgx.Serializable}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SHOW transaction_isolation`).Scan(&iso)
+	}); err != nil {
+		t.Fatalf("BeginTxWithOptions(Serializable) = %v", err)
+	}
+	if iso != "serializable" {
+		t.Fatalf("transaction_isolation = %q, want %q", iso, "serializable")
+	}
+}

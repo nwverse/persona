@@ -1223,3 +1223,32 @@ type ComputerResult struct {
 	WindowID   int                       `json:"window_id,omitempty"`
 	Ambiguous  *ComputerInspectAmbiguous `json:"ambiguous,omitempty"`
 }
+
+// ComputerClipboardResult is the wire reply of computer.clipboard (built-in cua clipboard):
+// {"ok":true} when setting the clipboard, or {"text":"..."} when reading it (preserving {"text":""} when empty).
+type ComputerClipboardResult struct {
+	OK   bool    `json:"ok,omitempty"`
+	Text *string `json:"text,omitempty"`
+}
+
+// ComputerClipboardSet returns the wire reply for a successful clipboard write ({"ok":true}).
+func ComputerClipboardSet() ComputerClipboardResult {
+	return ComputerClipboardResult{OK: true}
+}
+
+// ComputerClipboardText returns the wire reply for a clipboard read ({"text":"..."}, including {"text":""}).
+func ComputerClipboardText(text string) ComputerClipboardResult {
+	return ComputerClipboardResult{Text: &text}
+}
+
+// ComputerCursorResult is the wire reply of computer.cursor (built-in cua cursor): whether the Cua Driver daemon was
+// restarted to toggle its agent cursor overlay.
+type ComputerCursorResult struct {
+	Restarted bool `json:"restarted"`
+}
+
+// ComputerNoLockResult is the wire reply of computer.nolock (built-in cua nolock): whether the "do not auto-lock"
+// hold is currently active on the node.
+type ComputerNoLockResult struct {
+	Held bool `json:"held"`
+}

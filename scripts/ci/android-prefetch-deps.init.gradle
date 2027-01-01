@@ -1,0 +1,82 @@
+// Pre-resolve every external Maven dependency configuration and detached AGP/KSP/guard tool
+// classpath across all Android subprojects (compile, runtime, debug/release unitTest and
+// androidTest, KSP, Kotlin compiler plugins, Android Lint runtime tool/checks, AAPT2, and
+// moduleGuard lexer) so ~/.gradle/caches/modules-2/files-2.1 is complete for cross-runner
+// Gradle Configuration Cache reuse without touching android/build-logic/** (#52827).
+//
+// Resolution is strictly fail-closed (lenient(false), no swallowed exceptions): any transient
+// repository or network failure fails the prefetch task so the workflow never saves an
+// incomplete gradle-deps-v3 primary cache entry.
+gradle.projectsEvaluated { g ->
+    g.rootProject.allprojects.each { p ->
+        p.tasks.register("personaPrefetchExternalDeps") {
+            doLast {
+                int resolved = 0
+                int files = 0
+                def resolveConf = { org.gradle.api.artifacts.Configuration conf ->
+                    if (!conf.canBeResolved) return
+                    // Hilt's hiltCompileOnly* configurations contain only task-output FileCollectionDependencies
+                    // pointing at local compile outputs (e.g. hiltCollectClasses*.classesJars) and zero external
+                    // Maven module dependencies; querying them without compiling fails on unexecuted task providers.
+                    boolean hasExternalDeps = conf.allDependencies.any { dep ->
+                        !(dep instanceof org.gradle.api.artifacts.FileCollectionDependency) &&
+                        !(dep instanceof org.gradle.api.artifacts.ProjectDependency)
+                    }
+                    if (conf.name.startsWith("hiltCompileOnly") && !hasExternalDeps) return
+                    def view = conf.incoming.artifactView { v ->
+                        v.lenient(false)
+                        v.componentFilter { id ->
+                            id instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier
+                        }
+                    }
+                    files += view.files.files.size()
+                    resolved++
+                }
+                p.buildscript.configurations.each(resolveConf)
+                p.configurations.each(resolveConf)
+
+                // Resolve detached tool configurations wired directly onto AGP / KSP / guard tasks
+                // (e.g., AAPT2 linux binary, KSP symbol-processing-aa-embeddable, moduleGuard lexer).
+                if (g.parent == null && p.path == ":app") {
+                    def mergeTask = p.tasks.findByName("mergeDebugResources")
+                    if (mergeTask == null || !mergeTask.hasProperty("aapt2")) {
+                        throw new org.gradle.api.GradleException("Missing :app:mergeDebugResources aapt2 tool input")
+                    }
+                    def aapt2Files = mergeTask.aapt2.binaryDirectory.files
+                    if (aapt2Files.isEmpty()) {
+                        throw new org.gradle.api.GradleException("Resolved empty :app:mergeDebugResources aapt2 tool input")
+                    }
+                    files += aapt2Files.size()
+                    resolved++
+
+                    def kspTask = p.tasks.findByName("kspDebugKotlin")
+                    if (kspTask == null || !kspTask.hasProperty("kspClasspath")) {
+                        throw new org.gradle.api.GradleException("Missing :app:kspDebugKotlin kspClasspath tool input")
+                    }
+                    def kspFiles = kspTask.kspClasspath.files
+                    if (kspFiles.isEmpty()) {
+                        throw new org.gradle.api.GradleException("Resolved empty :app:kspDebugKotlin kspClasspath tool input")
+                    }
+                    files += kspFiles.size()
+                    resolved++
+
+                    def guardTask = p.tasks.findByName("moduleGuard")
+                    if (guardTask == null || !guardTask.hasProperty("lexer")) {
+                        throw new org.gradle.api.GradleException("Missing :app:moduleGuard lexer tool input")
+                    }
+                    def lexerFiles = guardTask.lexer.files
+                    if (lexerFiles.isEmpty()) {
+                        throw new org.gradle.api.GradleException("Resolved empty :app:moduleGuard lexer tool input")
+                    }
+                    files += lexerFiles.size()
+                    resolved++
+                }
+
+                logger.lifecycle(
+                    "personaPrefetchExternalDeps {}: resolved={} files={}",
+                    p.path, resolved, files
+                )
+            }
+        }
+    }
+}
