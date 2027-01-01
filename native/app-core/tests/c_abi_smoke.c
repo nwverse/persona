@@ -1825,7 +1825,7 @@ static void check_needs_you(const char *fixtures) {
 
 static void check_entries(const char *fixtures, const char *manifest_path) {
     static const struct { const char *file; size_t count; int tray_only; } suites[] = {
-        {"cases.json", 52, 0}, {"tray/cases.json", 10, 1},
+        {"cases.json", 64, 0}, {"tray/cases.json", 13, 1},
     };
     char path[4096];
     JValue *manifest = load_json(manifest_path);
@@ -1858,7 +1858,7 @@ static void check_entries(const char *fixtures, const char *manifest_path) {
             }
             JValue *actual = project_case(persona_core_project_entries, jget(c, "input"));
             JValue *expected = jget(c, "expected");
-            /* Only the ten grouping cases leave the mobile lists unspecified. */
+            /* Only the tray suite leaves the mobile lists unspecified. */
             JValue *got = suites[f].tray_only ? jget(actual, "tray") : actual;
             JValue *want = suites[f].tray_only ? jget(expected, "tray") : expected;
             if (!got || !want || (suites[f].tray_only && jcount(expected) != 1) || !jequal(got, want)) {
@@ -1882,6 +1882,9 @@ static void check_entries(const char *fixtures, const char *manifest_path) {
     expect_empty(persona_core_project_entries, "entries", "invalid_utf8", "\xff");
     expect_empty(persona_core_project_entries, "entries", "invalid_json", "not JSON");
     expect_empty(persona_core_project_entries, "entries", "missing_fields", "{}");
+    expect_empty(persona_core_project_entries, "entries", "invalid_space_policy",
+        "{\"conversation\":\"a\",\"main\":\"a\",\"now\":\"2026-11-10T10:00:00Z\",\"todos\":[],\"sessions\":[],"
+        "\"interactions\":[],\"plans\":{},\"feed\":[],\"excluded_cross_chat_spaces\":\"local\"}");
     expect_empty(persona_core_project_entries, "entries", "invalid_time",
         "{\"conversation\":\"a\",\"main\":\"a\",\"now\":\"invalid\",\"todos\":[],\"sessions\":[],\"interactions\":[],\"plans\":{},\"feed\":[]}");
 }
@@ -2668,6 +2671,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 52+10, triage 75+14+3, session-search 32+2 Web, inbox 65, sidebar-chats 39, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, inbox 65, sidebar-chats 39, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

@@ -6,19 +6,22 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use crate::ids_wire::{ConversationID, InteractionID, TodoID};
+use crate::ids_wire::{ConversationID, InteractionID, MachineID, SessionID, TodoID};
 pub(super) use crate::todo::{ReviewState, SessionKey as Key};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub(super) conversation: ConversationID,
+    pub(super) conversation_machine: Option<MachineID>,
     pub(super) main: ConversationID,
     pub(super) now: Time,
     pub(super) todos: Vec<Todo>,
     pub(super) sessions: Vec<Session>,
     pub(super) interactions: Vec<Card>,
     pub(super) plans: BTreeMap<String, Plan>,
+    /// Caller policy for Main. Absent on older snapshots, where only unscoped plans cross chats.
+    pub(super) excluded_cross_chat_spaces: Option<HashSet<String>>,
     pub(super) feed: Vec<FeedItem>,
     #[serde(default)]
     pub(super) views: HashMap<TodoID, View>,
@@ -62,6 +65,14 @@ impl Time {
     }
 }
 
+pub(super) type Pair<'a> = (&'a MachineID, &'a SessionID);
+
+impl Key {
+    pub fn pair(&self) -> Pair<'_> {
+        (&self.machine_id, &self.session_id)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct Binding {
     #[serde(flatten)]
@@ -70,8 +81,36 @@ pub(super) struct Binding {
     pub start_error: Option<String>,
 }
 
+/// Session rows and their cards use the same fold target. Entries snapshots do not enable side folding.
+#[derive(Debug, Deserialize)]
+pub(super) struct Fold {
+    folded_under: Option<SessionID>,
+    folded_under_machine_id: Option<MachineID>,
+    folded_as: Option<String>,
+    folded_side: Option<SessionID>,
+}
+
+impl Fold {
+    pub fn parent<'a>(&'a self, key: &'a Key) -> Option<Pair<'a>> {
+        if self.folded_as.as_deref() == Some("side") {
+            return None;
+        }
+        if let Some(side) = self.folded_side.as_ref().filter(|id| !id.as_str().is_empty()) {
+            return Some((&key.machine_id, side));
+        }
+        let id = self.folded_under.as_ref().filter(|id| !id.as_str().is_empty())?;
+        let machine = self
+            .folded_under_machine_id
+            .as_ref()
+            .filter(|id| !id.as_str().is_empty());
+        Some((machine.unwrap_or(&key.machine_id), id))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct Card {
+    #[serde(flatten)]
+    pub fold: Fold,
     pub id: InteractionID,
     pub kind: String,
     pub mirror_of: Option<InteractionID>,
@@ -87,6 +126,11 @@ pub(super) struct Card {
 pub(super) struct Session {
     #[serde(flatten)]
     pub key: Key,
+    #[serde(flatten)]
+    pub fold: Fold,
+    pub is_subagent: Option<bool>,
+    pub awaits_reply: Option<bool>,
+    pub view: Option<crate::agent_view_wire::AgentView>,
     pub state: Option<String>,
     pub status: Option<String>,
     pub state_since: Option<Time>,
@@ -133,6 +177,7 @@ pub(super) struct Background {
 #[derive(Debug, Deserialize)]
 pub(super) struct Children {
     pub working: Option<u32>,
+    pub needs_you: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,8 +264,19 @@ pub(super) struct Supervision {
     // Old hubs sometimes sent non-dates. They mean "unknown age", never updated_at.
     pub pending_since: Option<String>,
     pub updated_at: Option<Time>,
+    pub progress: Option<Progress>,
+    pub parked: Option<Parked>,
     #[serde(default)]
     pub reviews: Vec<Review>,
+}
+
+// Only the presence of a current hold matters to the tray, not its waiting text or fallback time.
+#[derive(Debug, Deserialize)]
+pub(super) struct Parked {}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct Progress {
+    pub at: Option<Time>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -275,6 +331,13 @@ impl Input {
         if self.conversation.as_str().trim().is_empty() || self.main.as_str().trim().is_empty() {
             return Err("missing conversation identity");
         }
+        if self
+            .excluded_cross_chat_spaces
+            .as_ref()
+            .is_some_and(|spaces| spaces.iter().any(|id| id.trim().is_empty()))
+        {
+            return Err("empty excluded space identity");
+        }
         let mut ids = HashSet::new();
         for t in &self.todos {
             if t.id.as_str().trim().is_empty() || !ids.insert(&t.id) || t.agents.iter().any(|a| !a.key.valid()) {
@@ -283,7 +346,8 @@ impl Input {
         }
         let mut keys = HashSet::new();
         for s in &self.sessions {
-            if !s.key.valid() || !keys.insert(&s.key) || s.state.is_none() && s.status.is_none() {
+            let missing_state = s.view.is_none() && s.state.is_none() && s.status.is_none();
+            if !s.key.valid() || !keys.insert(&s.key) || missing_state {
                 return Err("invalid or duplicate session");
             }
         }

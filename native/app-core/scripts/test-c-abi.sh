@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compile an independent C client against the exact release library and check its dynamic C exports (#8560, #8912).
 # The client replays the unchanged spec fixtures through every pure C projection: sort's empty_list, Needs You (18),
-# Assistant entries (52 snapshots + 10 grouped trays), triage (75 decisions + 14 lists + 3 related-key sets),
+# Assistant entries (64 snapshots + 13 grouped trays), triage (75 decisions + 14 lists + 3 related-key sets),
 # session search (32 shared arrays + 2 Web regressions), Inbox (65), sidebar chats (39), answer and
 # display_answer (15 + 9 cases), stream_chunks (21), stream_repair (80 complete objects, #9241),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
