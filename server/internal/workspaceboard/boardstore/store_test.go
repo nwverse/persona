@@ -1,12 +1,9 @@
-package db
+package boardstore
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/nwverse/persona/server/internal/workspaceboard"
 	"os"
 	"reflect"
 	"slices"
@@ -14,20 +11,85 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/workspaceboard"
 )
 
-func openWorkspaceBoard(t testing.TB) *DB {
+// TestMain gives this package an isolated database so concurrent server test lanes do not share state.
+func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
+
+func connectTestDB(t testing.TB) *db.DB {
 	t.Helper()
-	d := open(t)
-	if _, err := d.pool.Exec(context.Background(), `TRUNCATE workspace_board_activity, workspace_board, workspace_snapshots`); err != nil {
+	url := os.Getenv(dbtest.Env)
+	if url == "" {
+		t.Skip(dbtest.Env + " not set")
+	}
+	d, err := db.Open(context.Background(), url, db.AllSets)
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(d.Close)
 	return d
 }
-func TestWorkspaceBoardPersistenceConflictAndRestart(t *testing.T) {
-	d := openWorkspaceBoard(t)
+
+func openWorkspaceBoard(t testing.TB) (*Store, *db.DB) {
+	t.Helper()
+	d := connectTestDB(t)
+	if err := d.TruncateForTest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewExecutor(d).Exec(context.Background(), `TRUNCATE workspace_board_activity, workspace_board, workspace_snapshots`); err != nil {
+		t.Fatal(err)
+	}
+	return New(d), d
+}
+
+func TestStoreZeroAndNilFailClosed(t *testing.T) {
 	ctx := context.Background()
-	initial, err := d.WorkspaceBoard(ctx)
+	for _, tc := range []struct {
+		name  string
+		store *Store
+	}{
+		{"nil_store", nil},
+		{"zero_store", &Store{}},
+		{"nil_db", New(nil)},
+		{"nil_exec", NewWithExecutor(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := tc.store.WorkspaceBoard(ctx); !errors.Is(err, db.ErrNilExecutor) {
+				t.Errorf("WorkspaceBoard() err = %v, want ErrNilExecutor", err)
+			}
+			if _, err := tc.store.WorkspaceBoardInUse(ctx); !errors.Is(err, db.ErrNilExecutor) {
+				t.Errorf("WorkspaceBoardInUse() err = %v, want ErrNilExecutor", err)
+			}
+			if _, err := tc.store.SaveWorkspaceBoard(ctx, 0, workspaceboard.Default()); !errors.Is(err, db.ErrNilExecutor) {
+				t.Errorf("SaveWorkspaceBoard() err = %v, want ErrNilExecutor", err)
+			}
+			if _, err := tc.store.WorkspaceBoardActivity(ctx, 0, 20, ""); !errors.Is(err, db.ErrNilExecutor) {
+				t.Errorf("WorkspaceBoardActivity() err = %v, want ErrNilExecutor", err)
+			}
+			if _, err := tc.store.WorkspaceBoardActivityDetail(ctx, 1, 0, 30); !errors.Is(err, db.ErrNilExecutor) {
+				t.Errorf("WorkspaceBoardActivityDetail() err = %v, want ErrNilExecutor", err)
+			}
+			if _, err := tc.store.ListWorkspaceSnapshots(ctx); !errors.Is(err, db.ErrNilExecutor) {
+				t.Errorf("ListWorkspaceSnapshots() err = %v, want ErrNilExecutor", err)
+			}
+			if err := tc.store.SaveWorkspaceSnapshot(ctx, "machine-a", json.RawMessage(`{}`)); !errors.Is(err, db.ErrNilExecutor) {
+				t.Errorf("SaveWorkspaceSnapshot() err = %v, want ErrNilExecutor", err)
+			}
+		})
+	}
+}
+
+func TestWorkspaceBoardPersistenceConflictAndRestart(t *testing.T) {
+	st, _ := openWorkspaceBoard(t)
+	ctx := context.Background()
+	initial, err := st.WorkspaceBoard(ctx)
 	if err != nil || !reflect.DeepEqual(initial, workspaceboard.Default()) {
 		t.Fatalf("default: %+v %v", initial, err)
 	}
@@ -37,7 +99,7 @@ func TestWorkspaceBoardPersistenceConflictAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	next.Revision = 999
-	saved, err := d.SaveWorkspaceBoard(ctx, 0, next)
+	saved, err := st.SaveWorkspaceBoard(ctx, 0, next)
 	if err != nil || saved.Revision != 1 || len(saved.Cards) != 1 {
 		t.Fatalf("save: %+v %v", saved, err)
 	}
@@ -45,40 +107,45 @@ func TestWorkspaceBoardPersistenceConflictAndRestart(t *testing.T) {
 	if saved.Cards[0].Title != "Project" {
 		t.Fatal("save aliases input")
 	}
-	if _, err := d.SaveWorkspaceBoard(ctx, 0, initial); !errors.Is(err, ErrWorkspaceBoardConflict) {
+	if _, err := st.SaveWorkspaceBoard(ctx, 0, initial); !errors.Is(err, ErrWorkspaceBoardConflict) {
 		t.Fatalf("stale: %v", err)
 	}
 	invalid := saved
 	invalid.Columns = nil
-	if _, err := d.SaveWorkspaceBoard(ctx, 1, invalid); !errors.Is(err, workspaceboard.ErrInvalid) {
+	if _, err := st.SaveWorkspaceBoard(ctx, 1, invalid); !errors.Is(err, workspaceboard.ErrInvalid) {
 		t.Fatalf("invalid: %v", err)
 	}
-	reopened, err := Open(ctx, os.Getenv("PERSONA_TEST_DATABASE_URL"), AllSets)
+	reopenedDB, err := db.Open(ctx, os.Getenv(dbtest.Env), db.AllSets)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	defer reopenedDB.Close()
+	reopened := New(reopenedDB)
 	reloaded, err := reopened.WorkspaceBoard(ctx)
 	if err != nil || !reflect.DeepEqual(saved, reloaded) {
 		t.Fatalf("restart: %+v %v", reloaded, err)
 	}
-	if err := reopened.migrate(ctx); err != nil {
+	// Re-running Open applies pending migrations (none) and must never reseed an existing board.
+	remigratedDB, err := db.Open(ctx, os.Getenv(dbtest.Env), db.AllSets)
+	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := reopened.WorkspaceBoard(ctx)
+	defer remigratedDB.Close()
+	again, err := New(remigratedDB).WorkspaceBoard(ctx)
 	if err != nil || !reflect.DeepEqual(saved, again) {
 		t.Fatalf("reseeded: %+v %v", again, err)
 	}
 }
+
 func TestWorkspaceBoardConcurrentSeedAndCAS(t *testing.T) {
-	d := openWorkspaceBoard(t)
+	st, _ := openWorkspaceBoard(t)
 	ctx := context.Background()
 	const writers = 16
 	var wg sync.WaitGroup
 	failures := make(chan error, writers)
 	for range writers {
 		wg.Go(func() {
-			s, err := d.WorkspaceBoard(ctx)
+			s, err := st.WorkspaceBoard(ctx)
 			if err != nil {
 				failures <- err
 			} else if !reflect.DeepEqual(s, workspaceboard.Default()) {
@@ -94,7 +161,7 @@ func TestWorkspaceBoardConcurrentSeedAndCAS(t *testing.T) {
 	results := make(chan error, writers)
 	start := make(chan struct{})
 	for range writers {
-		wg.Go(func() { <-start; _, err := d.SaveWorkspaceBoard(ctx, 0, workspaceboard.Default()); results <- err })
+		wg.Go(func() { <-start; _, err := st.SaveWorkspaceBoard(ctx, 0, workspaceboard.Default()); results <- err })
 	}
 	close(start)
 	wg.Wait()
@@ -112,32 +179,33 @@ func TestWorkspaceBoardConcurrentSeedAndCAS(t *testing.T) {
 	if success != 1 || conflicts != writers-1 {
 		t.Fatalf("lost update: %d success %d conflict", success, conflicts)
 	}
-	s, err := d.WorkspaceBoard(ctx)
+	s, err := st.WorkspaceBoard(ctx)
 	if err != nil || s.Revision != 1 {
 		t.Fatalf("revision: %d %v", s.Revision, err)
 	}
 }
+
 func TestWorkspaceSnapshotsMachineScopedAndIndependent(t *testing.T) {
-	d := openWorkspaceBoard(t)
+	st, _ := openWorkspaceBoard(t)
 	ctx := context.Background()
 	for machine, data := range map[string]json.RawMessage{"machine-b": json.RawMessage(`{"workspaces":[]}`), "machine-a": json.RawMessage(`{"workspaces":[{"id":"old"}]}`)} {
-		if err := d.SaveWorkspaceSnapshot(ctx, machine, data); err != nil {
+		if err := st.SaveWorkspaceSnapshot(ctx, machine, data); err != nil {
 			t.Fatal(err)
 		}
 	}
 	replacement := json.RawMessage(`{"workspaces":[{"id":"new"}]}`)
-	if err := d.SaveWorkspaceSnapshot(ctx, "machine-a", replacement); err != nil {
+	if err := st.SaveWorkspaceSnapshot(ctx, "machine-a", replacement); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range []json.RawMessage{nil, json.RawMessage(`{broken`)} {
-		if err := d.SaveWorkspaceSnapshot(ctx, "machine-a", bad); err == nil {
+		if err := st.SaveWorkspaceSnapshot(ctx, "machine-a", bad); err == nil {
 			t.Fatal("invalid snapshot accepted")
 		}
 	}
-	if err := d.SaveWorkspaceSnapshot(ctx, "", replacement); err == nil {
+	if err := st.SaveWorkspaceSnapshot(ctx, "", replacement); err == nil {
 		t.Fatal("empty machine accepted")
 	}
-	rows, err := d.ListWorkspaceSnapshots(ctx)
+	rows, err := st.ListWorkspaceSnapshots(ctx)
 	if err != nil || len(rows) != 2 || rows[0].MachineID != "machine-a" || rows[1].MachineID != "machine-b" || rows[0].UpdatedAt.IsZero() {
 		t.Fatalf("snapshots: %+v %v", rows, err)
 	}
@@ -151,7 +219,7 @@ func TestWorkspaceSnapshotsMachineScopedAndIndependent(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("replacement: %s", rows[0].Data)
 	}
-	state, err := d.WorkspaceBoard(ctx)
+	state, err := st.WorkspaceBoard(ctx)
 	if err != nil || state.Revision != 0 || len(state.Cards) != 0 {
 		t.Fatalf("discovery mutated board: %+v %v", state, err)
 	}
@@ -174,22 +242,22 @@ func TestDecodeWorkspaceBoardUsesSQLRevisionAndRejectsCorruption(t *testing.T) {
 }
 
 func TestWorkspaceBoardInUseIgnoresTheSeededBoard(t *testing.T) {
-	d := openWorkspaceBoard(t)
+	st, _ := openWorkspaceBoard(t)
 	ctx := context.Background()
-	if used, err := d.WorkspaceBoardInUse(ctx); err != nil || used {
+	if used, err := st.WorkspaceBoardInUse(ctx); err != nil || used {
 		t.Fatalf("no board: %v %v", used, err)
 	}
-	initial, err := d.WorkspaceBoard(ctx) // opening the page seeds revision 0
+	initial, err := st.WorkspaceBoard(ctx) // opening the page seeds revision 0
 	if err != nil {
 		t.Fatal(err)
 	}
-	if used, err := d.WorkspaceBoardInUse(ctx); err != nil || used {
+	if used, err := st.WorkspaceBoardInUse(ctx); err != nil || used {
 		t.Fatalf("seeded board: %v %v", used, err)
 	}
-	if _, err := d.SaveWorkspaceBoard(ctx, initial.Revision, initial); err != nil {
+	if _, err := st.SaveWorkspaceBoard(ctx, initial.Revision, initial); err != nil {
 		t.Fatal(err)
 	}
-	if used, err := d.WorkspaceBoardInUse(ctx); err != nil || !used {
+	if used, err := st.WorkspaceBoardInUse(ctx); err != nil || !used {
 		t.Fatalf("changed board: %v %v", used, err)
 	}
 }
@@ -219,16 +287,42 @@ func (l *statementLog) take() []string {
 	return out
 }
 
-// tracedWorkspaceBoard is a second handle on the test database whose pool logs the statements it sends.
-func tracedWorkspaceBoard(t *testing.T) (*DB, *statementLog) {
-	t.Helper()
-	return tracedDB(t, os.Getenv("PERSONA_TEST_DATABASE_URL"))
+type poolExecutor struct {
+	pool *pgxpool.Pool
 }
 
-// tracedDB is a handle on database url whose pool logs the statements it sends.
-func tracedDB(t *testing.T, url string) (*DB, *statementLog) {
+func (p poolExecutor) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return p.pool.Exec(ctx, sql, args...)
+}
+
+func (p poolExecutor) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return p.pool.Query(ctx, sql, args...)
+}
+
+func (p poolExecutor) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return p.pool.QueryRow(ctx, sql, args...)
+}
+
+func (p poolExecutor) SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults {
+	return p.pool.SendBatch(ctx, b)
+}
+
+func (p poolExecutor) Transaction(ctx context.Context, fn func(pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, p.pool, fn)
+}
+
+func (p poolExecutor) TransactionContext(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+	return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error { return fn(ctx, tx) })
+}
+
+func (p poolExecutor) ReadSnapshot(ctx context.Context, fn func(pgx.Tx) error) error {
+	return pgx.BeginTxFunc(ctx, p.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, fn)
+}
+
+// tracedWorkspaceBoard is a second Store handle on the test database whose pool logs the statements it sends.
+func tracedWorkspaceBoard(t *testing.T) (*Store, *statementLog) {
 	t.Helper()
-	cfg, err := pgxpool.ParseConfig(url)
+	cfg, err := pgxpool.ParseConfig(os.Getenv(dbtest.Env))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,13 +333,13 @@ func tracedDB(t *testing.T, url string) (*DB, *statementLog) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	return &DB{pool: wrapPool(pool), stepCatalog: MigrationSteps}, log
+	return NewWithExecutor(poolExecutor{pool: pool}), log
 }
 
 // The first read seeds the default board; later reads are one SELECT and leave the row alone (the web board polls
 // every 10 s).
 func TestWorkspaceBoardSeedsOnlyAMissingRow(t *testing.T) {
-	d := openWorkspaceBoard(t)
+	_, d := openWorkspaceBoard(t)
 	traced, log := tracedWorkspaceBoard(t)
 	ctx := context.Background()
 	first, err := traced.WorkspaceBoard(ctx)
@@ -257,7 +351,7 @@ func TestWorkspaceBoardSeedsOnlyAMissingRow(t *testing.T) {
 	}
 	var revision int64
 	var seededAt time.Time
-	if err := d.pool.QueryRow(ctx, `SELECT revision, updated_at FROM workspace_board WHERE id = true`).Scan(&revision, &seededAt); err != nil || revision != 0 {
+	if err := db.NewExecutor(d).QueryRow(ctx, `SELECT revision, updated_at FROM workspace_board WHERE id = true`).Scan(&revision, &seededAt); err != nil || revision != 0 {
 		t.Fatalf("seeded row: revision %d %v", revision, err)
 	}
 	for range 2 {
@@ -270,16 +364,16 @@ func TestWorkspaceBoardSeedsOnlyAMissingRow(t *testing.T) {
 		}
 	}
 	var updatedAt time.Time
-	if err := d.pool.QueryRow(ctx, `SELECT updated_at FROM workspace_board WHERE id = true`).Scan(&updatedAt); err != nil || !updatedAt.Equal(seededAt) {
+	if err := db.NewExecutor(d).QueryRow(ctx, `SELECT updated_at FROM workspace_board WHERE id = true`).Scan(&updatedAt); err != nil || !updatedAt.Equal(seededAt) {
 		t.Fatalf("read rewrote the row: %s -> %s %v", seededAt, updatedAt, err)
 	}
 }
 
 // An edited board comes back as stored: a read never reseeds or overwrites it.
 func TestWorkspaceBoardReadKeepsAnEditedBoard(t *testing.T) {
-	d := openWorkspaceBoard(t)
+	st, _ := openWorkspaceBoard(t)
 	ctx := context.Background()
-	initial, err := d.WorkspaceBoard(ctx)
+	initial, err := st.WorkspaceBoard(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +382,7 @@ func TestWorkspaceBoardReadKeepsAnEditedBoard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	saved, err := d.SaveWorkspaceBoard(ctx, initial.Revision, next)
+	saved, err := st.SaveWorkspaceBoard(ctx, initial.Revision, next)
 	if err != nil || saved.Revision != 1 {
 		t.Fatalf("save: %+v %v", saved, err)
 	}
@@ -307,14 +401,14 @@ func TestWorkspaceBoardReadKeepsAnEditedBoard(t *testing.T) {
 // BenchmarkWorkspaceBoardRead reads an existing board, which every open web board does twice every 10 s (the board and
 // the workspace list).
 func BenchmarkWorkspaceBoardRead(b *testing.B) {
-	d := openWorkspaceBoard(b)
+	st, _ := openWorkspaceBoard(b)
 	ctx := context.Background()
-	if _, err := d.WorkspaceBoard(ctx); err != nil {
+	if _, err := st.WorkspaceBoard(ctx); err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := d.WorkspaceBoard(ctx); err != nil {
+		if _, err := st.WorkspaceBoard(ctx); err != nil {
 			b.Fatal(err)
 		}
 	}

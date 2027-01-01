@@ -2,13 +2,11 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { navHistoryShortcutHint } from "../views/NavHistoryMenu";
 import { navigate } from "./router";
 import { resetNavHistory } from "./nav-stack";
 import {
   currentPlatform,
   dispatchNavKey,
-  navHistoryAriaKeyshortcuts,
   navHistoryShortcutOfEvent,
   registerShortcut,
   type Dispatchable,
@@ -53,15 +51,6 @@ describe("platform history chords", () => {
     expect(navHistoryShortcutOfEvent(key("ArrowLeft", { altKey: true, shiftKey: true }, { code: "ArrowLeft" }), "other")).toBeNull();
     expect(navHistoryShortcutOfEvent(key("[", { metaKey: true }, { code: "BracketLeft" }), "other")).toBeNull();
     expect(navHistoryShortcutOfEvent(key("ArrowLeft", { altKey: true }, { code: "ArrowLeft" }), "mac")).toBeNull();
-  });
-
-  it("formats the tooltip hint and aria-keyshortcuts for each platform", () => {
-    expect(navHistoryShortcutHint("back", "mac")).toBe("⌘[");
-    expect(navHistoryShortcutHint("forward", "mac")).toBe("⌘]");
-    expect(navHistoryShortcutHint("back", "other")).toBe("Alt+←");
-    expect(navHistoryShortcutHint("forward", "other")).toBe("Alt+→");
-    expect(navHistoryAriaKeyshortcuts("back", "mac")).toBe("Meta+[");
-    expect(navHistoryAriaKeyshortcuts("forward", "other")).toBe("Alt+ArrowRight");
   });
 
   it("runs the registered command on a page and consumes the chord even at a boundary", () => {

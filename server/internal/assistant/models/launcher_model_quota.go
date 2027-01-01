@@ -266,7 +266,7 @@ func (c *Component) agyModelCatalogAliases(ctx context.Context, machine, launche
 	}
 	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
 	if len(rows) == 0 {
-		if canon := c.host.Canonical(machine); canon != "" && canon != machine {
+		if canon := c.canonicalMachine(machine); canon != "" && canon != machine {
 			rows = c.cachedLauncherModelRows(ctx, canon, launcher)
 		}
 	}
@@ -341,7 +341,7 @@ func (c *Component) forgetPreviousAgyAccountQuota(ctx context.Context, machine s
 	if len(current) == 0 {
 		return
 	}
-	canon := c.host.Canonical(machine)
+	canon := c.canonicalMachine(machine)
 	type change struct {
 		out    LauncherHealth
 		before string

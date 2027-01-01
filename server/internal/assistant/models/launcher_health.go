@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -959,7 +960,7 @@ type healthDeviceInventory struct {
 }
 
 func (c *Component) readHealthDeviceInventory(ctx context.Context) healthDeviceInventory {
-	if c.host.Standalone() || c.host.InRequestDeviceMemo(ctx) {
+	if c.host.Standalone() || devicelist.HasInventoryMemo(ctx) {
 		return healthDeviceInventory{}
 	}
 	var res struct {
@@ -980,7 +981,7 @@ func (c *Component) readHealthDeviceInventory(ctx context.Context) healthDeviceI
 		if d.ID != "" {
 			inv.paired[d.ID] = d
 		}
-		if canon := c.host.Canonical(d.ID); canon != "" {
+		if canon := c.canonicalMachine(d.ID); canon != "" {
 			inv.paired[canon] = d
 		}
 	}
@@ -988,7 +989,7 @@ func (c *Component) readHealthDeviceInventory(ctx context.Context) healthDeviceI
 		if id != "" {
 			inv.others[id] = true
 		}
-		if canon := c.host.Canonical(id); canon != "" {
+		if canon := c.canonicalMachine(id); canon != "" {
 			inv.others[canon] = true
 		}
 	}
@@ -999,13 +1000,13 @@ func (inv healthDeviceInventory) deviceOf(c *Component, machine string) (assista
 	if d, ok := inv.paired[machine]; ok {
 		return d, true
 	}
-	if canon := c.host.Canonical(machine); canon != "" {
+	if canon := c.canonicalMachine(machine); canon != "" {
 		if d, ok := inv.paired[canon]; ok {
 			return d, true
 		}
 	}
 	for _, d := range inv.devices {
-		if c.host.SameMachine(machine, d.ID) {
+		if c.samePhysicalMachine(machine, d.ID) {
 			return d, true
 		}
 	}
@@ -1016,7 +1017,7 @@ func (inv healthDeviceInventory) isOther(c *Component, machine string) bool {
 	if inv.others[machine] {
 		return true
 	}
-	if canon := c.host.Canonical(machine); canon != "" && inv.others[canon] {
+	if canon := c.canonicalMachine(machine); canon != "" && inv.others[canon] {
 		return true
 	}
 	return false

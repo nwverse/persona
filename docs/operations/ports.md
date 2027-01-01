@@ -118,7 +118,7 @@ The Electron Desktop app uses the same Hub port stream for the cross-machine lin
 - A stream uses `stream.data`, `stream.ack` and `stream.close` events on the hub↔node JSON-RPC connection (`docs/protocol/protocol.md`). Each direction allows at most 512 KB
   unacknowledged; at that point the sender waits. A large file from a page can't fill the connection and starve other RPCs, and a slow reader can't make the other end buffer without limit.
   Event handling (`Mux.Event`) never blocks, because it runs in the RPC read loop.
-- TCP endpoints that negotiate stream version 1 can send `stream.eof` to half-close one direction. The App's binary WebSocket path uses full close.
+- Endpoints that negotiate stream version 1 can send `stream.eof` to half-close one direction. For WebSocket port forwarding (`…/ports/{port}/connect`), clients that offer subprotocol `persona-port-halfclose.1` (with `binary` fallback, e.g. Android `PortForwarder`) signal write-EOF with a `{"t":"eof"}` text frame while binary frames carry stream bytes; older peers and clients fall back to `binary` full close.
 - At most 64 streams per machine at once (a page typically uses about 6); when a machine disconnects all its streams are closed.
 - The slow-request log skips `…/connect` (it is long by nature).
 

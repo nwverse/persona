@@ -372,6 +372,14 @@ var movedClusters = []struct {
 		"toDBStatuses", "toWireStatuses",
 		"InsertCapture", "Captures", "CapturesToSort", "SetCaptureResult",
 	}},
+	// Workspace board, activity journal, and machine snapshot persistence (#34788, #52638): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/workspaceboard from internal/db.
+	{"db", "workspaceboard/boardstore", []string{"workspace_board"}, []string{
+		"ErrWorkspaceBoardConflict", "seedWorkspaceBoard", "readWorkspaceBoard", "decodeWorkspaceBoard",
+		"WorkspaceBoard", "WorkspaceBoardInUse", "SaveWorkspaceBoard",
+		"WorkspaceBoardActivity", "WorkspaceBoardActivityDetail",
+		"ListWorkspaceSnapshots", "SaveWorkspaceSnapshot",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

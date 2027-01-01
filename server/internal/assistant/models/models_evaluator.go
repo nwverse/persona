@@ -204,7 +204,7 @@ func (e modelEvaluator) rootBaseline(p ModelPurpose) (assistantwire.ModelBinding
 	}
 	if p.ID == "assistant" {
 		if e.persisted != nil {
-			launcher, ok := s.host.SavedEffectiveLauncher(ctx)
+			launcher, ok := s.savedEffectiveLauncher(ctx)
 			if !ok {
 				return assistantwire.ModelBinding{}, "", errors.New("the assistant's settings could not be read")
 			}
