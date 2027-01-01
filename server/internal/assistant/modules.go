@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
+	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
@@ -68,7 +69,11 @@ func (host settingsHost) CurrentModuleSnapshot() settings.ModuleSnapshot {
 // loadModules seals the Core route bindings and supplies the ports once per Manager.
 func (s *Service) loadModules(mods []modapi.Module, off []string) {
 	s.backgroundComponents.briefing = s.newBriefing(briefingadapt.Installed(func() any { return s.ext }))
-	s.webPublish.port = webpublishadapt.Bind(webPublishHost{s, s, s, s}, func() any { return s.ext }, s.appCall).WithExternalReviews(func(ctx context.Context) bool { return s.moduleKernel(ctx).Loaded("external-review") })
+	s.webPublish.port = webpublishadapt.Bind(webPublishHost{s, s}, func() any { return s.ext }, s.appCall,
+		webpublishadapt.WithAssistantID(func() string { return s.id }),
+		webpublishadapt.WithHubClient(func() webpublishadapt.HubClient { return webpublishadapt.BusHubClientFrom(s.currentHub()) }),
+		webpublishadapt.WithPhysicalDevices(func() filetransfer.Physical { return s.logicalHistory().PhysicalDevices() }),
+	).WithExternalReviews(func(ctx context.Context) bool { return s.moduleKernel(ctx).Loaded("external-review") })
 	s.moduleChanges.SetPublish(func(ctx context.Context, sw ModuleSwitch) error {
 		before := s.moduleRuntime.Current()
 		return s.moduleRuntime.Publish(sw, func(toolsChanged bool) {

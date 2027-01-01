@@ -21,7 +21,7 @@ func TestReadonlyPlanExitDenialKeepsClaudeReadOnly(t *testing.T) {
 		approve := false
 		return proto.Resolution{Approve: &approve, Feedback: "This task is read-only. Return findings to your supervisor."}
 	}
-	out, _ := runPermissionHook(t, n, hookInput{HookEventName: "PermissionRequest", SessionID: decidedSession,
+	out, _ := runPermissionHook(t, n, hookwire.Input{HookEventName: "PermissionRequest", SessionID: decidedSession,
 		PermissionMode: "plan", ToolName: "ExitPlanMode", ToolInput: hookwire.Payload(`{"plan":"Inspection complete."}`)})
 	raw, err := json.Marshal(out)
 	if err != nil {
@@ -54,7 +54,7 @@ func TestReadonlyReportAllowKeepsClaudeReadOnly(t *testing.T) {
 		return proto.Resolution{Allow: &allow}
 	}
 	args := json.RawMessage(`{"kind":"done","text":"Inspection complete."}`)
-	out, _ := runPermissionHook(t, n, hookInput{HookEventName: "PermissionRequest", SessionID: decidedSession,
+	out, _ := runPermissionHook(t, n, hookwire.Input{HookEventName: "PermissionRequest", SessionID: decidedSession,
 		PermissionMode: "plan", ToolName: "mcp__persona__report_to_supervisor", ToolInput: hookwire.Payload(args)})
 	raw, err := json.Marshal(out)
 	if err != nil {

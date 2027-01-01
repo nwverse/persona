@@ -6,6 +6,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/node/localext/program"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"net"
@@ -117,6 +118,11 @@ func TestCliCallAllowsVerifiedAgentOnePasswordMetadataAndRejectsUnverified(t *te
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("no local peer process lookup")
 	}
+	// Model a Claude caller even when the test runner itself belongs to a
+	// different Agent. Keep the real socket peer, PID and session file checks.
+	previous := paneEnvOfPID
+	paneEnvOfPID = func(int) map[string]string { return nil }
+	t.Cleanup(func() { paneEnvOfPID = previous })
 	n, hub := runtimeNode(t)
 	var seen []map[string]any
 	hub.mu.Lock()
@@ -152,7 +158,7 @@ func TestCliCallAllowsVerifiedAgentOnePasswordMetadataAndRejectsUnverified(t *te
 	}
 	defer serverConn.Close()
 	// 1. Unverified caller (not an assistant and no matching local Agent session): rejected cleanly.
-	for _, tool := range onePasswordReadTools {
+	for _, tool := range nodekit.OnePasswordReadTools {
 		res := n.toolCLI().Call(context.Background(), serverConn, sockRequest{Name: tool, Args: json.RawMessage(`{}`)})
 		if !res.IsError {
 			t.Fatalf("%s unverified caller succeeded: %+v", tool, res)
@@ -166,18 +172,26 @@ func TestCliCallAllowsVerifiedAgentOnePasswordMetadataAndRejectsUnverified(t *te
 	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
 	const agentSession = "44444444-4444-4444-8444-444444444444"
 	writeFile(t, filepath.Join(claudeDir, "sessions", strconv.Itoa(os.Getpid())+".json"), `{"sessionId":"`+agentSession+`"}`)
-	for _, tool := range onePasswordReadTools {
+	// A caller claiming a different, unverified Codex thread must not
+	// borrow this Claude session, even with a valid peer process.
+	spoof := n.toolCLI().Call(context.Background(), serverConn, sockRequest{
+		Name: "onepassword_vaults", Args: json.RawMessage(`{}`), CodexThreadID: "33333333-3333-4333-8333-333333333333",
+	})
+	if !spoof.IsError || len(seen) != 0 {
+		t.Fatalf("unverified thread borrowed the Claude session: %+v, calls %d", spoof, len(seen))
+	}
+	for _, tool := range nodekit.OnePasswordReadTools {
 		res := n.toolCLI().Call(context.Background(), serverConn, sockRequest{Name: tool, Args: json.RawMessage(`{}`)})
 		if res.IsError {
 			t.Fatalf("%s verified agent call failed: %+v", tool, res)
 		}
 	}
-	if len(seen) != len(onePasswordReadTools) {
-		t.Fatalf("hub received %d calls, want %d", len(seen), len(onePasswordReadTools))
+	if len(seen) != len(nodekit.OnePasswordReadTools) {
+		t.Fatalf("hub received %d calls, want %d", len(seen), len(nodekit.OnePasswordReadTools))
 	}
 	for i, p := range seen {
-		if p["name"] != onePasswordReadTools[i] || p["session_id"] != agentSession || p["assistant"] != false {
-			t.Errorf("hub call %d = %+v, want name=%s session=%s assistant=false", i, p, onePasswordReadTools[i], agentSession)
+		if p["name"] != nodekit.OnePasswordReadTools[i] || p["session_id"] != agentSession || p["assistant"] != false {
+			t.Errorf("hub call %d = %+v, want name=%s session=%s assistant=false", i, p, nodekit.OnePasswordReadTools[i], agentSession)
 		}
 	}
 }

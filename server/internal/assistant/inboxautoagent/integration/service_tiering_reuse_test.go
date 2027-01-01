@@ -96,7 +96,7 @@ func TestServiceL0NotifyOnlySkipsAutoTwinAndHonorsTwinFirstPolicy(t *testing.T) 
 	if code != http.StatusOK {
 		t.Fatalf("GET /api/v1/inbox/l0-personal = %d", code)
 	}
-	if l0Item["status"] != assistant.StatusAction || l0Item["response_tier"] != string(assistantwire.ResponseTierNotifyOnly) {
+	if l0Item["status"] != record.StatusAction || l0Item["response_tier"] != string(assistantwire.ResponseTierNotifyOnly) {
 		t.Fatalf("l0 item = status:%v response_tier:%v, want action/notify_only", l0Item["status"], l0Item["response_tier"])
 	}
 	if l0Item["agent"] != nil {

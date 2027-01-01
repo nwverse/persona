@@ -232,6 +232,7 @@ func (d *Devices) enforceRevokedMachines(forceAll bool) (disconnected bool, link
 			continue
 		}
 		d.cancelCenterStreams(wireids.MachineID(m.cfg.ID))
+		d.modelRelayCutMachine(m, "machine revoked")
 		for _, peer := range d.netCutMachinePeers(m, nodeproto.NetCutCredentialRevoked) {
 			if peer != nil && peer != m && !d.isMachineRevoked(peer) {
 				flushPeers[peer] = true
@@ -363,8 +364,8 @@ func (m *Machine) forceRevokeDisconnect() bool {
 	m.svc.pairGen++
 	m.svc.probeSeq++
 	m.svc.attRev = ""
+	m.d.bumpSessionsSeq(m.cfg.ID)
 	m.mu.Unlock()
-	m.d.bumpSessionsSeq()
 
 	hadActive := len(conns) > 0 || peer != nil
 	for _, c := range conns {

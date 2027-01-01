@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -18,7 +17,7 @@ func TestExternalReviewToolsGatedIndependentlyFromWebPublish(t *testing.T) {
 	hub.cfg = assistantwire.ArtifactBusConfig{Enabled: true, PublicOrigin: "https://pages.example.com"}
 
 	externalOn := false
-	port := webpublishadapt.Bind(newFakeHost(hub), func() any { return manager }, func(_ context.Context, _, _ string, _, out any) error {
+	port := bindTestPort(newFakeHost(hub), func() any { return manager }, func(_ context.Context, _, _ string, _, out any) error {
 		if dst, ok := out.(*assistantwire.ReviewsListResult); ok {
 			dst.Reviews = []assistantwire.ReviewShareSummary{{ID: "rev_1", Title: "Spec"}}
 		}

@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -78,7 +79,7 @@ func (n *Node) startPluginReview(ctx context.Context, claude claudeProc, request
 		return ccplugin.Passthrough()
 	}
 	if startAsk {
-		n.rememberTranscript(in)
+		n.RememberTranscript(in)
 		go n.runCCPluginPermission(entry, claude, in)
 	}
 
@@ -99,9 +100,9 @@ func (n *Node) startPluginReview(ctx context.Context, claude claudeProc, request
 	}
 }
 
-func (n *Node) runCCPluginPermission(entry *resident.Perm, claude claudeProc, in hookInput) {
+func (n *Node) runCCPluginPermission(entry *resident.Perm, claude claudeProc, in hookwire.Input) {
 	sid := entry.SessionID()
-	defer n.hookFlights.enter(sid)()
+	defer n.flow.EnterFlight(sid)()
 
 	permTTL := nodeclient.HookTimeout
 	baseCtx := context.WithValue(context.Background(), hooks.TerminalKey{}, entry.Decided())
@@ -110,10 +111,7 @@ func (n *Node) runCCPluginPermission(entry *resident.Perm, claude claudeProc, in
 	if !entry.AttachCancel(cancel) {
 		return // already cancelled before goroutine started
 	}
-	watchCtx, stopWatch := n.watchAgent(askCtx, sockRequest{
-		AgentPID:   claude.pid,
-		AgentStart: claudeFileStart(claude.ProcStart),
-	})
+	watchCtx, stopWatch := hooks.WatchAgent(askCtx, claude.pid, claudeFileStart(claude.ProcStart), agentWatch, agentGone)
 	defer stopWatch()
 
 	ix := ccplugin.Card(in, entry.PID(), entry.ReqID(), entry.CreatedAt(), time.Now())
@@ -140,12 +138,12 @@ func (n *Node) runCCPluginPermission(entry *resident.Perm, claude claudeProc, in
 }
 
 func (n *Node) BeforePluginQuestion(ctx context.Context, sid string) {
-	if n.cx.hasOutsideAsk(sid) {
-		n.syncCodexCards(ctx)
+	if n.questionBook.HasOutsideAsk(sid) {
+		n.codexQuestions().Publish(ctx)
 	}
 }
 
-func (n *Node) encodePluginDecision(in hookInput, c claudeProc, answer ccplugin.Answer) map[string]any {
+func (n *Node) encodePluginDecision(in hookwire.Input, c claudeProc, answer ccplugin.Answer) map[string]any {
 	res := answer.Resolution()
 	switch answer.Kind() {
 	case ccplugin.Elicitation:
@@ -154,7 +152,7 @@ func (n *Node) encodePluginDecision(in hookInput, c claudeProc, answer ccplugin.
 	case ccplugin.RejectPlan:
 		return map[string]any{"behavior": "deny", "message": secgate.PlanDenyMessage(res)}
 	case ccplugin.ApprovePlan:
-		mode := n.resolvePlanApproval(string(in.SessionID), in.PermissionMode, answer.Card(), res, claudeowner.IsDesktopEntrypoint(c.Entrypoint))
+		mode := n.ResolvePlanApproval(string(in.SessionID), in.PermissionMode, answer.Card(), res, claudeowner.IsDesktopEntrypoint(c.Entrypoint))
 		return secgate.PlanAllowDecision(in.ToolInput, mode)
 	case ccplugin.AnswerQuestions:
 		var input map[string]any
@@ -213,12 +211,12 @@ func (n *Node) outsideAskIDFor(sessionID, toolUseID string) string {
 
 func (n *Node) DismissOutsideAskFor(sessionID, toolUseID string) {
 	if id := n.outsideAskIDFor(sessionID, toolUseID); id != "" {
-		n.cx.dismiss(sessionID, id)
+		n.questionBook.Dismiss(sessionID, id)
 	}
 }
 
 func (n *Node) HoldOutsideAskFor(sessionID, toolUseID string) {
 	if id := n.outsideAskIDFor(sessionID, toolUseID); id != "" {
-		n.cx.hold(sessionID, id)
+		n.questionBook.Hold(sessionID, id)
 	}
 }

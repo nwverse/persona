@@ -153,15 +153,15 @@ func TestRetireRuntimeEndsOnlyWhatWasJudged(t *testing.T) {
 	if _, _, err := n.runtimes.RegisterHello(h, hello, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	judged := n.runtimes.Peers()[0]
+	judged := n.runtimes.Candidates()[0]
 	hello.CompanionHash = "new"
 	if _, _, err := n.runtimes.RegisterHello(h, hello, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if n.runtimes.Retire(judged) || !h.Facts().Ready() {
+	if n.runtimes.RetireOutdated(judged) || !h.Facts().Ready() {
 		t.Fatal("a connection was retired for what it said before")
 	}
-	if !n.runtimes.Retire(n.runtimes.Peers()[0]) || h.Facts().Ready() {
+	if !n.runtimes.RetireOutdated(n.runtimes.Candidates()[0]) || h.Facts().Ready() {
 		t.Fatal("the connection that was judged stays")
 	}
 }

@@ -8,9 +8,64 @@ package writerlease
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
+
+// Store is the subset of a writer-lease-backed store needed to reclaim a lost lease after a fenced write error.
+type Store interface {
+	WriterLease() *db.ManagerWriterLease
+	ReclaimManagerWriterLease(ctx context.Context, lease *db.ManagerWriterLease, ttl time.Duration) error
+}
+
+// ObserveWriteErr coalesces background reclaim checks after a fenced write reports db.ErrWriterLeaseLost, skipping
+// while a planned handover or paused renewal is active.
+func (w *Watch) ObserveWriteErr(ctx context.Context, store Store, err error, ttl, timeout time.Duration, logf func(string, ...any)) {
+	if w == nil || !errors.Is(err, db.ErrWriterLeaseLost) || w.InPlannedHandover() || store == nil {
+		return
+	}
+	onLost := w.OnLost()
+	lease := store.WriterLease()
+	paused := w.RenewPaused()
+	if onLost == nil || ctx.Err() != nil || lease == nil || (paused != nil && paused.Load()) || !w.BeginReclaim() {
+		return
+	}
+	go func() {
+		defer w.EndReclaim()
+		if paused != nil && paused.Load() {
+			return
+		}
+		rctx, cancel := context.WithTimeout(ctx, timeout)
+		rerr := store.ReclaimManagerWriterLease(rctx, lease, ttl)
+		cancel()
+		if rerr == nil && logf != nil {
+			logf("writer lease reclaimed (epoch %d)", lease.Epoch)
+		}
+		if rerr == nil || ctx.Err() != nil || (paused != nil && paused.Load()) {
+			return
+		}
+		if !errors.Is(rerr, db.ErrWriterLeaseLost) {
+			if logf != nil {
+				logf("writer lease reclaim after state write failed (epoch %d): %v", lease.Epoch, rerr)
+			}
+			return
+		}
+		cur := store.WriterLease()
+		if cur == nil || cur.Holder != lease.Holder || cur.Token != lease.Token || cur.Epoch != lease.Epoch {
+			return
+		}
+		w.LostOnce(func() {
+			if logf != nil {
+				logf("writer lease lost during state write (epoch %d): stopping manager", lease.Epoch)
+			}
+			onLost()
+		})
+	}()
+}
 
 // Watch is one service's watch over its writer lease. The zero Watch has no handler and is ready to use.
 type Watch struct {

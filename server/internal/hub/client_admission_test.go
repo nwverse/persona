@@ -369,7 +369,7 @@ func TestClientAdmissionRecovery(t *testing.T) {
 	}
 	hub.upd.Loaded, hub.upd.Settings.Source = true, "web-dev"
 	hub.upd.Target = func() (string, error) { return filepath.Join(hub.cfg.dir, "personad"), nil }
-	hub.upd.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
+	hub.upd.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, _ any, _ update.DevelopmentPause, _ func(update.DevelopmentProgress)) error {
 		if operation != "backup_scope" {
 			t.Fatalf("unexpected operation: %s", operation)
 		}

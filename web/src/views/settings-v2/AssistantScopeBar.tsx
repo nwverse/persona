@@ -537,6 +537,9 @@ function SettingsCopyDialog({
           <Icon name="shield" size={13} className="mt-0.5 shrink-0" />
           <span>{t("settings-v2.copy_isolation_note")}</span>
         </p>
+        <p data-settings-copy-boundary-note="" className="text-submeta leading-snug text-ink-3">
+          {t("settings-v2.copy_permission_boundary_note")}
+        </p>
       </div>
     </Dialog>
   );

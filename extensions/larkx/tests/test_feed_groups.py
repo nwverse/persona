@@ -191,6 +191,162 @@ class FeedGroupParserAndRealTests(unittest.TestCase):
         self.assertFalse(out2["complete"])
         self.assertEqual(out2["reason"], "groups_page_limit")
 
+    def _strict_server_handler(self, groups_pages, items_pages_by_gid):
+        """Enforce feed-group RPC count bounds: groups in 1..49, items in 1..199."""
+        def handler(req_name, payload):
+            if req_name == "feed.PullFeedGroupsRequest":
+                count = payload.get("count")
+                if not isinstance(count, int) or count <= 0 or count >= 50:
+                    raise RuntimeError(f"HTTP 400 invalid PullFeedGroups count: {count!r}")
+                cursor = payload.get("cursor", "")
+                return groups_pages[cursor]
+            if req_name == "feed.PullFeedGroupItemsRequest":
+                args = payload.get("args") or {}
+                if not args or len(args) > 10:
+                    raise RuntimeError(f"HTTP 400 invalid PullFeedGroupItems args len: {len(args)}")
+                data = {}
+                for gid, item_args in args.items():
+                    count = item_args.get("count")
+                    if not isinstance(count, int) or count <= 0 or count >= 200:
+                        raise RuntimeError(f"HTTP 400 invalid PullFeedGroupItems count: {count!r}")
+                    cursor = item_args.get("cursor", "")
+                    data[str(gid)] = items_pages_by_gid[str(gid)][cursor]
+                return {"data": data}
+            raise AssertionError(f"unexpected rpc: {req_name}")
+        return handler
+
+    def test_real_feed_groups_clamps_counts_independently_under_strict_server_bounds(self):
+        groups_pages = {
+            "": {
+                "feedGroups": [{"id": 501, "name": "listen", "type": 1, "isDefault": False}],
+                "hasMore": False,
+                "nextCursor": "",
+            }
+        }
+        items_pages = {
+            "501": {
+                "": {
+                    "feedGroupItems": [{"feedCardId": 9001, "feedCardType": 1}],
+                    "hasMore": False,
+                    "nextCursor": "",
+                }
+            }
+        }
+        cases = [
+            ({}, 49, 100),
+            ({"page_size": None}, 49, 100),
+            ({"page_size": 0}, 49, 100),
+            ({"page_size": -5}, 1, 1),
+            ({"page_size": 1}, 1, 1),
+            ({"page_size": 20}, 20, 20),
+            ({"page_size": 49}, 49, 49),
+            ({"page_size": 50}, 49, 50),
+            ({"page_size": 100}, 49, 100),
+            ({"page_size": 199}, 49, 199),
+            ({"page_size": 200}, 49, 199),
+            ({"page_size": 500}, 49, 199),
+        ]
+        for kwargs, want_groups_count, want_items_count in cases:
+            with self.subTest(kwargs=kwargs):
+                real = RealBackend.__new__(RealBackend)
+                real._lark = None
+                fake_client = _FakeClientAPI(self._strict_server_handler(groups_pages, items_pages))
+                real._client = fake_client
+                out = real.feed_groups(["listen"], **kwargs)
+                self.assertTrue(out["complete"])
+                self.assertEqual(out["groups"], {"listen": frozenset({"9001"})})
+                self.assertEqual(len(fake_client.calls), 2)
+                req1_name, req1_payload = fake_client.calls[0]
+                req2_name, req2_payload = fake_client.calls[1]
+                self.assertEqual(req1_name, "feed.PullFeedGroupsRequest")
+                self.assertEqual(req1_payload, {
+                    "count": want_groups_count,
+                    "isRebuilding": True,
+                    "version": 1,
+                })
+                self.assertEqual(req2_name, "feed.PullFeedGroupItemsRequest")
+                self.assertEqual(req2_payload, {
+                    "args": {"501": {"count": want_items_count, "isRebuilding": True}},
+                    "version": 1,
+                })
+
+    def test_real_feed_groups_small_page_multipage_and_six_group_set_match(self):
+        expected_six = frozenset({"7001", "7002", "7003", "7004", "7005", "7006"})
+        groups_pages = {
+            "": {
+                "feedGroups": [
+                    {"id": 100, "name": "listen", "type": 1, "isDefault": True},
+                    {"id": 502, "name": "temp", "type": 1, "isDefault": False},
+                ],
+                "hasMore": True,
+                "nextCursor": "1000_502",
+            },
+            "1000_502": {
+                "feedGroups": [
+                    {"id": 501, "name": "listen", "type": 1, "isDefault": False},
+                    {"id": 503, "name": "archived", "type": 1, "isDefault": False},
+                ],
+                "deletedGroups": [{"id": 503}],
+                "hasMore": False,
+                "nextCursor": "",
+            },
+        }
+        items_pages = {
+            "501": {
+                "": {
+                    "feedGroupItems": [
+                        {"feedCardId": 7001, "feedCardType": 1},
+                        {"feedCardId": 7002, "feedCardType": "CHAT"},
+                    ],
+                    "hasMore": True,
+                    "nextCursor": "2000_7002",
+                },
+                "2000_7002": {
+                    "feedGroupItems": [
+                        {"feedCardId": 7003, "feedCardType": 1},
+                        {"feedCardId": 7004, "feedCardType": 1},
+                        {"feedCardId": 7099, "feedCardType": "DOC"},
+                    ],
+                    "hasMore": True,
+                    "nextCursor": "2001_7004",
+                },
+                "2001_7004": {
+                    "feedGroupItems": [
+                        {"feedCardId": 7005, "feedCardType": 1},
+                        {"feedCardId": 7006, "feedCardType": 1},
+                        {"feedCardId": 7007, "feedCardType": 1, "exclude": True},
+                    ],
+                    "deletedFeedGroupItems": [{"feedCardId": 7008, "feedCardType": 1}],
+                    "hasMore": False,
+                    "nextCursor": "",
+                },
+            }
+        }
+
+        real = RealBackend.__new__(RealBackend)
+        real._lark = None
+        fake_client = _FakeClientAPI(self._strict_server_handler(groups_pages, items_pages))
+        real._client = fake_client
+        out = real.feed_groups(["listen"], page_size=2)
+        self.assertTrue(out["complete"])
+        resolved = out["groups"]["listen"]
+        self.assertEqual(resolved, expected_six)
+        self.assertEqual(len(resolved & expected_six), 6)
+        self.assertEqual(len(resolved - expected_six), 0)
+        self.assertEqual(len(expected_six - resolved), 0)
+
+        group_calls = [p for name, p in fake_client.calls if name == "feed.PullFeedGroupsRequest"]
+        item_calls = [p for name, p in fake_client.calls if name == "feed.PullFeedGroupItemsRequest"]
+        self.assertEqual(group_calls, [
+            {"count": 2, "isRebuilding": True, "version": 1},
+            {"count": 2, "isRebuilding": True, "version": 1, "cursor": "1000_502"},
+        ])
+        self.assertEqual(item_calls, [
+            {"args": {"501": {"count": 2, "isRebuilding": True}}, "version": 1},
+            {"args": {"501": {"count": 2, "isRebuilding": True, "cursor": "2000_7002"}}, "version": 1},
+            {"args": {"501": {"count": 2, "isRebuilding": True, "cursor": "2001_7004"}}, "version": 1},
+        ])
+
 
 class _FeedGroupBackend(FixtureBackend):
     def __init__(self, feed_groups_fn=None):

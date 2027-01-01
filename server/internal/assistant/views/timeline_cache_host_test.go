@@ -25,16 +25,19 @@ type timelineCacheHost struct {
 	calls       int
 }
 
-func (h *timelineCacheHost) RunCtx() context.Context                        { return h.life }
-func (h *timelineCacheHost) TimelineHighlightsEnabled(context.Context) bool { return true }
-func (h *timelineCacheHost) ModelPaused(error) (bool, bool)                 { return false, false }
-func (h *timelineCacheHost) InfoTagFailure(error) string                    { return "synthetic" }
+func (h *timelineCacheHost) RunCtx() context.Context { return h.life }
+func (h *timelineCacheHost) ViewSettings(context.Context) SettingsView {
+	return NewSettingsView(false, true, "")
+}
 func (h *timelineCacheHost) ConversationEvent(context.Context, string, any) {}
-func (h *timelineCacheHost) PurposeModelFingerprint(context.Context, string) (string, error) {
+func (h *timelineCacheHost) ModelFingerprint(context.Context, string) (string, error) {
 	return h.fp, nil
 }
-func (h *timelineCacheHost) TimelineHistory(context.Context) TimelineHistoryStore {
-	return h.hist
+func (h *timelineCacheHost) newComponent() *Component {
+	return New(h,
+		WithTimelineModels(func() TimelineModels { return h }),
+		WithTimelineHistory(func(context.Context) TimelineHistoryStore { return h.hist }),
+	)
 }
 
 // LogicalTimelinePage serves the fixture's items as one page for tests that adopt a logical conversation.
@@ -57,7 +60,7 @@ func (h *timelineCacheHost) Chat(ctx context.Context, r ai.Request) (ai.Reply, e
 	b, _ := json.Marshal(out)
 	return ai.Reply{Text: string(b)}, nil
 }
-func (h *timelineCacheHost) TimelineImportancePurposeModel() *ai.Client {
+func (h *timelineCacheHost) PurposeModel(string) *ai.Client {
 	return ai.NewRun(ai.Config{}, h.Chat)
 }
 func newTimelineCacheHost(n int) *timelineCacheHost {

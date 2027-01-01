@@ -377,6 +377,13 @@ type ClientApp struct {
 	SeenAt         time.Time `json:"seen_at"` // its last client_hello
 }
 
+// DevicesListReply is the hub's response to DeviceDevicesList (devices.list).
+type DevicesListReply struct {
+	Devices     []Device    `json:"devices"`
+	PhoneOnline bool        `json:"phone_online"`
+	Apps        []ClientApp `json:"apps"`
+}
+
 // ErrNoDevice: the hub has no machine by the id a DeviceCall gave.
 var ErrNoDevice = errors.New("no such machine")
 

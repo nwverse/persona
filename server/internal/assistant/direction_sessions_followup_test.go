@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -452,7 +453,7 @@ func TestDirectionEntryUnderAnAbsorbedComputerIDIsReplaced(t *testing.T) {
 	st := newFleetMem()
 	filedAt := time.Now().Add(-time.Hour).UTC()
 	if err := st.PutSetting(ctx, directionSessionsSettingKey, map[string]map[string]any{
-		runtimeListID("a-mac", "chat-a"): {"direction": "conv_lead_a", "by": titleByUser, "at": filedAt, "title": "Original chat title"},
+		archiveread.RuntimeListID("a-mac", "chat-a"): {"direction": "conv_lead_a", "by": titleByUser, "at": filedAt, "title": "Original chat title"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +475,7 @@ func TestDirectionEntryUnderAnAbsorbedComputerIDIsReplaced(t *testing.T) {
 	if _, err := st.Setting(ctx, directionSessionsSettingKey, &book); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := book[runtimeListID("mac", "chat-a")]; len(book) != 1 || !ok {
+	if _, ok := book[archiveread.RuntimeListID("mac", "chat-a")]; len(book) != 1 || !ok {
 		t.Fatalf("the session has more than its one canonical entry: %v", book)
 	}
 }
@@ -575,7 +576,7 @@ func (st *directionCountingStore) ledger(ctx context.Context) map[string]json.Ra
 
 func (st *directionCountingStore) PutConversationDeletion(ctx context.Context, machine, session string, row json.RawMessage) error {
 	rows := st.ledger(ctx)
-	rows[runtimeListID(machine, session)] = row
+	rows[archiveread.RuntimeListID(machine, session)] = row
 	return st.memStore.PutSetting(ctx, deletedConversationsKey, rows)
 }
 
@@ -587,7 +588,7 @@ func (st *directionCountingStore) ConversationDeletion(ctx context.Context, mach
 	if failing {
 		return nil, false, errDirectionDeletionRecord
 	}
-	raw, ok := st.ledger(ctx)[runtimeListID(machine, session)]
+	raw, ok := st.ledger(ctx)[archiveread.RuntimeListID(machine, session)]
 	return raw, ok, nil
 }
 
@@ -1050,7 +1051,7 @@ func TestDirectionRemovalMarkerPastItsWeekIsNoUndo(t *testing.T) {
 			removed := time.Now().Add(-tc.age).UTC()
 			filed := removed.Add(-time.Hour)
 			if err := e.s.store().PutSetting(ctx, directionSessionsSettingKey, map[string]map[string]any{
-				runtimeListID("box", "agent-gone"): {"direction": "conv_lead_a", "by": titleByUser, "at": filed, "title": "Filed title", "removed_at": removed},
+				archiveread.RuntimeListID("box", "agent-gone"): {"direction": "conv_lead_a", "by": titleByUser, "at": filed, "title": "Filed title", "removed_at": removed},
 			}); err != nil {
 				t.Fatal(err)
 			}

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+
 	"github.com/nwverse/persona/server/internal/identity"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -47,7 +49,7 @@ func ompResumeHerdr(t *testing.T, f *fakeHerdr, cwd, id string, rt *fakeRuntime)
 			return
 		}
 		b, _ := os.ReadFile(m[1])
-		var file codexStartFile
+		var file codexstart.StartFile
 		_ = json.Unmarshal(b, &file)
 		mu.Lock()
 		argv = file.Argv

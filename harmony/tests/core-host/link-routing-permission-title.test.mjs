@@ -124,15 +124,20 @@ test('NativeCore: both optional hooks replay 50 + 16 and distinguish unavailabil
     assert.equal(hook('not JSON'), '');
     assert.equal(hook(`{"${duplicate}":"a","${duplicate}":"b"}`), '');
   }
+  // A real title fallback may have submitted a task. Finish it before replacing its binding.
+  await new Promise(resolve => setImmediate(resolve));
   for (const result of ['', 'not JSON', '{}', '"unknown"']) {
     for (const { symbol } of suites) native[symbol] = () => result;
     unavailable();
+    await new Promise(resolve => setImmediate(resolve));
   }
   for (const { symbol } of suites) {
     native[symbol] = () => { throw new Error('unavailable'); };
     assert.equal(getCoreProjections()[symbol]('{}'), '');
   }
   unavailable();
+  // The real title fallback can submit a task. Drain it before removing this test's bindings.
+  await new Promise(resolve => setImmediate(resolve));
   resetNativeCoreProjections();
   for (const { symbol } of suites) assert.equal(hasCoreProjection(symbol), false);
   unavailable();

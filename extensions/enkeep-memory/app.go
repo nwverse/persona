@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -463,10 +464,14 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	route := a.buildRoute(cfg, dir, loc)
 	a.route = route
 	a.routeRef = model.NewRouteRef(route)
+	hubBuild := ""
+	if in.Hub.Build != 0 {
+		hubBuild = strconv.FormatInt(in.Hub.Build, 10)
+	}
 	a.c = &curate.Curator{Src: src, Model: model.Hub{H: hub, Extension: info.ID, Route: route, RouteRef: a.routeRef,
 		SupportsCandidateEffort: model.SupportsCandidateEffort(a.hubCapabilities()),
 		SupportsCacheSystem:     model.SupportsCacheSystem(a.hubCapabilities())}, St: st, Cfg: cfg, Loc: loc,
-		Lang: in.Hub.Locale, Extension: info.ID, Logf: func(f string, args ...any) { log.Printf(f, args...) }, Live: &curate.Live{},
+		Lang: in.Hub.Locale, HubBuild: hubBuild, Extension: info.ID, Logf: func(f string, args ...any) { log.Printf(f, args...) }, Live: &curate.Live{},
 		Collect: collect, Hub: a.hubAPI, Cards: curate.PeopleCards{}, Workers: cfg.CurationConcurrency}
 	if hub != nil {
 		// The daily pass gives way to the hub's foreground through the typed Hub.HostPressure; a hub without
@@ -1926,6 +1931,7 @@ func (a *app) tick(ctx context.Context) {
 			log.Printf("enkeep-memory: weekly report: %v", err)
 		}
 	}
+	gaps := a.dailyGapPlan(now, false)
 	if weeklyEnabled {
 		nextDue := next != "" && next <= lastWeek && !pending && !weeklyBackoff &&
 			!a.dailyInBackoff(triedKey("weekly", next), nowFn()) &&
@@ -1936,7 +1942,7 @@ func (a *app) tick(ctx context.Context) {
 				dailySet[yesterday] = true
 			}
 			rerun, _, locked := a.rerunTickDays(today)
-			for _, day := range rerun {
+			for _, day := range slices.Concat(gaps.waiting, rerun) {
 				dailySet[day] = true
 			}
 			if ready, missing := a.weeklyDaysReady(next, dailySet); locked && ready {
@@ -1956,6 +1962,15 @@ func (a *app) tick(ctx context.Context) {
 	// The days asked for by the enkeep_rerun tool (State.RerunQueue) run the same way.
 	if c.DailyInFlight() {
 		return
+	}
+	if !pressureBlocked {
+		for _, day := range gaps.waiting {
+			if a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
+				continue
+			}
+			a.startPass(withBackgroundCuration(ctx), "daily", day)
+			return
+		}
 	}
 	rerun, days, locked := a.rerunTickDays(today)
 	if !locked || c.DailyInFlight() {
@@ -2436,7 +2451,8 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 	yesterday := nowFn().In(loc).AddDate(0, 0, -1).Format("2006-01-02")
 	forced := a.forcedDailyReruns()[period]
 	unfinished := slices.Contains(a.pendingUnfinishedDailyDays(nowFn().In(loc)), period) || slices.Contains(a.owedDays(), period)
-	scheduledDaily := kind == "daily" && !a.ran("daily", period) && !forced && (period == yesterday || unfinished)
+	scheduledCatchup := isBackgroundCuration(ctx)
+	scheduledDaily := kind == "daily" && !a.ran("daily", period) && !forced && (period == yesterday || unfinished || scheduledCatchup)
 	rerun := kind == "backfill" || kind == "synth" || kind == "daily" && !scheduledDaily
 	if rerun {
 		runCtx = model.WithPriority(model.WithClass(runCtx, model.ClassRerun), model.PriorityLow)

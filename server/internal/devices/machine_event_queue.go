@@ -734,6 +734,9 @@ func (m *Machine) dispatchPeerEventWithEpoch(peer *rpc.Peer, mgrEpoch uint64, ev
 	if m.onNetStreamEvent(event, params) {
 		return // tunnel stream events stay on the O(1) in-memory bridge path
 	}
+	if m.onModelStreamEvent(event, params) {
+		return // model relay stream events stay on the O(1) in-memory relay path
+	}
 	if peer != nil {
 		select {
 		case <-peer.Done():

@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -58,7 +60,7 @@ func TestRuntimeAssistantFirstMessageIsVerbatimWithoutAutomaticCommands(t *testi
 				return ok && proto.ContextNearlyFull(int(got.ContextTokens), int(got.ContextWindow))
 			})
 			if engine == "agy" {
-				n.contextCompacted(id)
+				n.processes.ContextCompacted(n.recoveryRecords(), newUUID, id)
 			}
 			const next = "Continue with the same request."
 			if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": next, "compact_if_full": true}); err != nil {
@@ -762,7 +764,8 @@ func TestAssistantOnARuntimeSendsASlashCommandOnItsOwn(t *testing.T) {
 	seen := func() map[string]string {
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		return n.ctxSent[sid]
+		seen, _ := n.processes.TurnContextBaseline(sid)
+		return seen
 	}
 	if seen() == nil {
 		t.Fatal("the first message did not record the snapshot as sent")
@@ -1485,7 +1488,7 @@ func TestRemoteAgentMemoryToolsSymlinkDirAndWorkspaceScoping(t *testing.T) {
 	if hasTool(emptyTools.Tools, "memory_read") || hasTool(emptyTools.Tools, "memory_write") {
 		t.Fatalf("session with empty cwd should not be advertised memory tools: %+v", emptyTools.Tools)
 	}
-	res := n.assistantMemoryTool(context.Background(), "memory_read", "pac-empty-cwd", rawRead)
+	res := nodeassistant.AssistantMemoryTool(memoryToolsDeps{n}, "memory_read", "pac-empty-cwd", rawRead)
 	if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "assistant workspace") {
 		t.Fatalf("expected empty cwd to fail closed without falling back to assistant dir, got: %+v", res)
 	}

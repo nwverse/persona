@@ -121,7 +121,7 @@ func (n *Node) rewinds() nodeassistant.Rewinds {
 }
 
 func (n *Node) RewindActivity(p *nodeassistant.Process) bool {
-	return n.hasRunningSubagent(p.ID()) || n.hookFlights.active(p.ID())
+	return n.hasRunningSubagent(p.ID()) || n.flow.InFlight(p.ID())
 }
 
 func (n *Node) FreshClaudeVersion(ctx context.Context) string {
@@ -138,9 +138,7 @@ func (n *Node) ResetRewindContext(id string, clearWarm bool) {
 	if clearWarm {
 		n.forgetCacheWarm(id)
 	}
-	n.mu.Lock()
-	delete(n.ctxSent, id)
-	n.mu.Unlock()
+	n.processes.ForgetTurnContext(id)
 }
 
 func (c claudeCLI) rewindAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {

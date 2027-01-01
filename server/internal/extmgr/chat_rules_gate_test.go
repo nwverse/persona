@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -61,13 +61,13 @@ func TestChatRulesReachTheLarkCommandGate(t *testing.T) {
 	allow := func(conv string) proto.LarkRule {
 		return proto.LarkRule{Method: "POST", Path: "/conversations/" + conv + "/messages", Action: "allow"}
 	}
-	row := func(conv, command string) db.SentAsUser {
+	row := func(conv, command string) connectorwire.SentAsUser {
 		target := map[string]any{"method": "POST", "path": "/conversations/" + conv + "/messages", "conversation": conv}
 		if command != "" {
 			target["command"] = command
 		}
 		raw, _ := json.Marshal(target)
-		return db.SentAsUser{Connector: "lark", Action: "POST /conversations/" + conv + "/messages", Target: raw}
+		return connectorwire.SentAsUser{Connector: "lark", Action: "POST /conversations/" + conv + "/messages", Target: raw}
 	}
 	join := func(parts ...[]proto.LarkRule) (out []proto.LarkRule) {
 		for _, p := range parts {
@@ -100,7 +100,7 @@ func TestChatRulesReachTheLarkCommandGate(t *testing.T) {
 	}
 
 	// The ledger page says the same: a row of the gate's own command can give a rule, another gate's or none cannot.
-	got := h.chatRuleStates(ctx, []db.SentAsUser{row("oc_8", "feed"), row("oc_9", "othergate"), row("oc_6", "")})
+	got := h.chatRuleStates(ctx, []connectorwire.SentAsUser{row("oc_8", "feed"), row("oc_9", "othergate"), row("oc_6", "")})
 	if !got[0].Can || got[1].Can || got[1].Reason != connector.NoChatCommand || got[2].Can || got[2].Reason != connector.NoChatCommand {
 		t.Fatalf("what the ledger page says of rows of the gate's command: %+v", got)
 	}

@@ -72,6 +72,7 @@ internal fun formatSemanticPermissionTitle(
     resources: Resources,
 ): String {
     val action = approvalAction(interaction)
+    if (persona.core.data.ProjectionAdapters.enabled) observePermissionTitle(interaction, action)
     if (interaction.toolName == "persona_settings" && action.verbs.size == 1) {
         return resources.getString(R.string.chat_approval_action_settings)
     }

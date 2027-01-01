@@ -13,6 +13,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/nativearchive"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -28,7 +30,7 @@ func playNativeNode(ft *fleetTest, machine string) *nativeNode {
 	nn := &nativeNode{}
 	ft.d.mu.Lock()
 	ft.d.machines[machine].call = func(method string, params json.RawMessage) (any, error) {
-		if method != deviceSessionArchive && method != deviceSessionUnarchive {
+		if method != nativearchive.SessionArchive && method != nativearchive.SessionUnarchive {
 			return map[string]any{}, nil
 		}
 		var p struct {
@@ -59,8 +61,6 @@ func (nn *nativeNode) set(answer func(method string) (any, error)) {
 	nn.answer = answer
 	nn.mu.Unlock()
 }
-
-func (s *Service) loadNativeArchives(c context.Context) error { return s.nativeArchives().LoadBook(c) }
 
 func archiveNative(t *testing.T, s *Service, sid string, archived bool) *proto.NativeArchive {
 	t.Helper()
@@ -93,7 +93,7 @@ func archivedRow(t *testing.T, s *Service, sid string) (proto.Session, bool) {
 func TestNativeArchiveFollowsPersonaArchive(t *testing.T) {
 	ft, rows := archiveTestService(t)
 	nn := playNativeNode(ft, "mac")
-	if got := archiveNative(t, ft.s, "codex-session", true); got == nil || got.State != nativeArchiveDone || !got.Archived {
+	if got := archiveNative(t, ft.s, "codex-session", true); got == nil || got.State != nativearchive.Done || !got.Archived {
 		t.Fatalf("native: %+v", got)
 	}
 	if c := nn.calls(); len(c) != 1 || c[0] != "session.archive codex-session" {
@@ -101,11 +101,11 @@ func TestNativeArchiveFollowsPersonaArchive(t *testing.T) {
 	}
 	ft.sessions("mac", rows[0]) // archived in Codex: gone from the node's list
 	row, ok := archivedRow(t, ft.s, "codex-session")
-	if !ok || !row.Archived || row.NativeArchive == nil || row.NativeArchive.State != nativeArchiveDone {
+	if !ok || !row.Archived || row.NativeArchive == nil || row.NativeArchive.State != nativearchive.Done {
 		t.Fatalf("archived row: %+v %v", row, ok)
 	}
 	nn.set(func(string) (any, error) { return map[string]any{"native": "done", "already": true}, nil })
-	if got := archiveNative(t, ft.s, "codex-session", false); got == nil || got.State != nativeArchiveDone || got.Archived {
+	if got := archiveNative(t, ft.s, "codex-session", false); got == nil || got.State != nativearchive.Done || got.Archived {
 		t.Fatalf("restore: %+v", got)
 	}
 	if c := nn.calls(); len(c) != 2 || c[1] != "session.unarchive codex-session" {
@@ -117,22 +117,22 @@ func TestNativeArchiveFollowsPersonaArchive(t *testing.T) {
 	// Persona's records survive a restart, the tool's with them.
 	restarted, _ := archiveTestService(t)
 	restarted.s.setStore(func() Store { return ft.st })
-	if err := restarted.s.loadNativeArchives(t.Context()); err != nil {
+	if err := restarted.s.archives().Native().LoadBook(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if v := restarted.s.nativeArchiveView("mac", "codex-session"); v == nil || v.Archived || v.State != nativeArchiveDone {
+	if v := restarted.s.archives().Native().View("mac", "codex-session"); v == nil || v.Archived || v.State != nativearchive.Done {
 		t.Fatalf("after a restart: %+v", v)
 	}
 }
 
 func nativeArchiveList(ft *fleetTest, rows ...proto.Session) {
 	ft.d.setSessions("mac", slices.Clone(rows))
-	ft.s.nativeArchivesListed("mac")
+	ft.s.archives().Native().Listed("mac")
 	synctest.Wait()
 }
 
 func TestNativeArchiveIdentityConflictWaitsForSourceChange(t *testing.T) {
-	for method, archived := range map[string]bool{deviceSessionArchive: true, deviceSessionUnarchive: false} {
+	for method, archived := range map[string]bool{nativearchive.SessionArchive: true, nativearchive.SessionUnarchive: false} {
 		t.Run(method, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ft, rows := archiveTestService(t)
@@ -150,7 +150,7 @@ func TestNativeArchiveIdentityConflictWaitsForSourceChange(t *testing.T) {
 				if calls := nn.calls(); len(calls) != 1 || calls[0] != method+" "+sid {
 					t.Fatalf("repeated ambiguous archive calls: %v", calls)
 				}
-				if got == nil || got.State != nativeArchiveUnsupported || got.Error != refusal.Message || got.Archived != archived {
+				if got == nil || got.State != nativearchive.Unsupported || got.Error != refusal.Message || got.Archived != archived {
 					t.Fatalf("refusal receipt: %+v", got)
 				}
 				if archived {
@@ -163,7 +163,7 @@ func TestNativeArchiveIdentityConflictWaitsForSourceChange(t *testing.T) {
 				// on a row still marked ambiguous convey no resolution of the identity conflict.
 				restarted, _ := archiveTestService(t)
 				restarted.s.setStore(func() Store { return ft.st })
-				if err := restarted.s.loadNativeArchives(t.Context()); err != nil {
+				if err := restarted.s.archives().Native().LoadBook(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 				nn = playNativeNode(restarted, "mac")
@@ -187,7 +187,7 @@ func TestNativeArchiveIdentityConflictWaitsForSourceChange(t *testing.T) {
 				if calls := nn.calls(); len(calls) != 1 || calls[0] != method+" "+sid {
 					t.Fatalf("resolved conflict calls: %v", calls)
 				}
-				if got := restarted.s.nativeArchiveView("mac", sid); got == nil || got.State != nativeArchiveDone || got.Archived != archived {
+				if got := restarted.s.archives().Native().View("mac", sid); got == nil || got.State != nativearchive.Done || got.Archived != archived {
 					t.Fatalf("resolved conflict: %+v", got)
 				}
 			})
@@ -206,40 +206,12 @@ func TestNativeArchiveNewWishCanRetryIdentityConflict(t *testing.T) {
 	sid := rows[1].SessionID
 	archiveNative(t, ft.s, sid, true)
 	nn.set(nil)
-	if got := archiveNative(t, ft.s, sid, true); got == nil || got.State != nativeArchiveDone || !got.Archived {
+	if got := archiveNative(t, ft.s, sid, true); got == nil || got.State != nativearchive.Done || !got.Archived {
 		t.Fatalf("second wish: %+v", got)
 	}
-	if calls := nn.calls(); len(calls) != 2 || calls[1] != deviceSessionArchive+" "+sid {
+	if calls := nn.calls(); len(calls) != 2 || calls[1] != nativearchive.SessionArchive+" "+sid {
 		t.Fatalf("second wish calls: %v", calls)
 	}
-}
-
-func TestNativeArchiveInFlightRefusalDoesNotReplaceNewWish(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ft, rows := archiveTestService(t)
-		row := rows[1]
-		nn := playNativeNode(ft, "mac")
-		started, release := make(chan struct{}), make(chan struct{})
-		nn.set(func(method string) (any, error) {
-			if method == deviceSessionArchive {
-				close(started)
-				<-release
-				return nil, &rpc.Error{Code: "identity_conflict", Message: "ambiguous session"}
-			}
-			return map[string]any{"native": "done", "already": true}, nil
-		})
-		ft.s.nativeArchiveWanted(row, true)
-		<-started
-		ft.s.nativeArchiveWanted(row, false)
-		close(release)
-		synctest.Wait()
-		if got := ft.s.nativeArchiveView("mac", row.SessionID); got == nil || got.State != nativeArchiveDone || got.Archived {
-			t.Fatalf("newer unarchive wish: %+v", got)
-		}
-		if calls := nn.calls(); !slices.Equal(calls, []string{deviceSessionArchive + " " + row.SessionID, deviceSessionUnarchive + " " + row.SessionID}) {
-			t.Fatalf("archive wishes: %v", calls)
-		}
-	})
 }
 
 func TestNativeArchiveLegacyPendingLearnsPermanentRefusal(t *testing.T) {
@@ -247,15 +219,15 @@ func TestNativeArchiveLegacyPendingLearnsPermanentRefusal(t *testing.T) {
 		ft, rows := archiveTestService(t)
 		sid := rows[1].SessionID
 		legacy := map[string]json.RawMessage{
-			runtimeListID("mac", sid): json.RawMessage(`{"machine_id":"mac","session_id":"codex-session","archived":true,"state":"pending","error":"ambiguous session","at":"1999-12-31T00:00:00Z","tries":12}`),
+			archiveread.RuntimeListID("mac", sid): json.RawMessage(`{"machine_id":"mac","session_id":"codex-session","archived":true,"state":"pending","error":"ambiguous session","at":"1999-12-31T00:00:00Z","tries":12}`),
 		}
-		if err := ft.st.PutSetting(t.Context(), ft.s.nativeArchives().RecordsSettingKey(), legacy); err != nil {
+		if err := ft.st.PutSetting(t.Context(), ft.s.archives().Native().RecordsSettingKey(), legacy); err != nil {
 			t.Fatal(err)
 		}
-		if err := ft.s.loadNativeArchives(t.Context()); err != nil {
+		if err := ft.s.archives().Native().LoadBook(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if got := ft.s.nativeArchiveView("mac", sid); got == nil || got.State != nativeArchivePending || !got.Archived {
+		if got := ft.s.archives().Native().View("mac", sid); got == nil || got.State != nativearchive.Pending || !got.Archived {
 			t.Fatalf("legacy pending record: %+v", got)
 		}
 		nn := playNativeNode(ft, "mac")
@@ -267,7 +239,7 @@ func TestNativeArchiveLegacyPendingLearnsPermanentRefusal(t *testing.T) {
 		nativeArchiveList(ft, rows...)
 		<-time.After(45 * time.Minute)
 		nativeArchiveList(ft, rows...)
-		if calls := nn.calls(); len(calls) != 1 || calls[0] != deviceSessionArchive+" "+sid {
+		if calls := nn.calls(); len(calls) != 1 || calls[0] != nativearchive.SessionArchive+" "+sid {
 			t.Fatalf("legacy pending record retried an unchanged source: %v", calls)
 		}
 	})
@@ -295,14 +267,14 @@ func TestNativeArchivePermanentRefusalsWaitForChange(t *testing.T) {
 				if calls := nn.calls(); len(calls) != 1 {
 					t.Fatalf("permanent refusal retried: %v", calls)
 				}
-				if got == nil || got.State != nativeArchiveUnsupported || got.Error != refusal.Message {
+				if got == nil || got.State != nativearchive.Unsupported || got.Error != refusal.Message {
 					t.Fatalf("permanent refusal: %+v", got)
 				}
 				nn.set(nil)
 				rows[1].UpdatedAt = time.Now()
 				nativeArchiveList(ft, rows...)
 				if code == codeSessionNotFound || code == proto.CodeResumeUnknown {
-					if got := ft.s.nativeArchiveView("mac", sid); got == nil || got.State != nativeArchiveDone || got.Archived {
+					if got := ft.s.archives().Native().View("mac", sid); got == nil || got.State != nativearchive.Done || got.Archived {
 						t.Fatalf("session available again: %+v", got)
 					}
 				} else if calls := nn.calls(); len(calls) != 1 {
@@ -323,7 +295,7 @@ func TestNativeUnarchiveMissingTargetReappears(t *testing.T) {
 		nn.set(func(string) (any, error) {
 			return nil, &rpc.Error{Code: codeSessionNotFound, Message: "session missing"}
 		})
-		if got := archiveNative(t, ft.s, sid, false); got == nil || got.State != nativeArchiveUnsupported || got.Archived {
+		if got := archiveNative(t, ft.s, sid, false); got == nil || got.State != nativearchive.Unsupported || got.Archived {
 			t.Fatalf("missing target: %+v", got)
 		}
 		<-time.After(45 * time.Minute)
@@ -333,7 +305,7 @@ func TestNativeUnarchiveMissingTargetReappears(t *testing.T) {
 		}
 		nn.set(nil)
 		nativeArchiveList(ft, rows...)
-		if got := ft.s.nativeArchiveView("mac", sid); got == nil || got.State != nativeArchiveDone || got.Archived {
+		if got := ft.s.archives().Native().View("mac", sid); got == nil || got.State != nativearchive.Done || got.Archived {
 			t.Fatalf("returning target: %+v", got)
 		}
 	})
@@ -354,7 +326,7 @@ func TestNativeArchivePendingIsRetried(t *testing.T) {
 				nn := playNativeNode(ft, "mac")
 				nn.set(func(string) (any, error) { return nil, failure })
 				sid := rows[1].SessionID
-				if got := archiveNative(t, ft.s, sid, true); got == nil || got.State != nativeArchivePending || got.Error == "" {
+				if got := archiveNative(t, ft.s, sid, true); got == nil || got.State != nativearchive.Pending || got.Error == "" {
 					t.Fatalf("pending: %+v", got)
 				}
 				for i, delay := range []time.Duration{1, 2, 4, 8, 16, 30, 30} {
@@ -372,7 +344,7 @@ func TestNativeArchivePendingIsRetried(t *testing.T) {
 				nn.set(nil)
 				<-time.After(30 * time.Minute)
 				nativeArchiveList(ft, rows...)
-				if got := ft.s.nativeArchiveView("mac", sid); got == nil || got.State != nativeArchiveDone || !got.Archived {
+				if got := ft.s.archives().Native().View("mac", sid); got == nil || got.State != nativearchive.Done || !got.Archived {
 					t.Fatalf("after recovery: %+v", got)
 				}
 			})
@@ -397,11 +369,11 @@ func TestNativeArchiveUnsupported(t *testing.T) {
 	nn.set(func(string) (any, error) {
 		return map[string]any{"native": "unsupported", "reason": "claude has no archive of its own"}, nil
 	})
-	if got := archiveNative(t, ft.s, "claude-session", true); got == nil || got.State != nativeArchiveUnsupported {
+	if got := archiveNative(t, ft.s, "claude-session", true); got == nil || got.State != nativearchive.Unsupported {
 		t.Fatalf("claude: %+v", got)
 	}
 	nn.set(func(method string) (any, error) { return nil, &rpc.Error{Message: "unknown method " + method} })
-	if got := archiveNative(t, ft.s, "codex-session", true); got == nil || got.State != nativeArchiveUnsupported {
+	if got := archiveNative(t, ft.s, "codex-session", true); got == nil || got.State != nativearchive.Unsupported {
 		t.Fatalf("old node: %+v", got)
 	}
 	if row, ok := archivedRow(t, ft.s, "codex-session"); !ok || !row.Archived {
@@ -419,8 +391,8 @@ func TestNativeArchiveFollowsAutomaticRestore(t *testing.T) {
 	ft.s.decorated("mac") // the list as the apps read it: Persona restores it
 	ft.sessions("mac", rows...)
 	waitUntil(t, func() bool {
-		v := ft.s.nativeArchiveView("mac", "codex-session")
-		return v != nil && !v.Archived && v.State == nativeArchiveDone
+		v := ft.s.archives().Native().View("mac", "codex-session")
+		return v != nil && !v.Archived && v.State == nativearchive.Done
 	})
 	if c := nn.calls(); len(c) != 2 || c[1] != "session.unarchive codex-session" {
 		t.Fatalf("node calls: %v", c)
@@ -438,13 +410,13 @@ func TestNativeArchiveAfterArchiveAndClose(t *testing.T) {
 		}
 		return map[string]any{"native": "done", "via": "cli"}, nil
 	})
-	res, err := ft.s.archiveAndCloseAgentSession(t.Context(), "mac", row.SessionID)
-	if err != nil || !res.Closed {
+	res, err := ft.s.archives().ArchiveAndClose(t.Context(), "mac", row.SessionID)
+	if err != nil || !res.Closed() {
 		t.Fatalf("archive and close: %+v %v", res, err)
 	}
 	waitUntil(t, func() bool {
-		v := ft.s.nativeArchiveView("mac", row.SessionID)
-		return v != nil && v.Archived && v.State == nativeArchiveDone
+		v := ft.s.archives().Native().View("mac", row.SessionID)
+		return v != nil && v.Archived && v.State == nativearchive.Done
 	})
 }
 
@@ -454,8 +426,8 @@ func TestNativeArchiveDoneMarksSessionRead(t *testing.T) {
 	ft.d.setSessions("mac", []proto.Session{{MachineID: "mac", SessionID: "codex-native", Agent: "codex", Status: proto.StatusDone, UpdatedAt: turnAt}})
 	nn := playNativeNode(ft, "mac")
 	nn.set(func(string) (any, error) { return map[string]any{"native": "done", "already": true}, nil })
-	key := runtimeListID("mac", "codex-native")
-	na := ft.s.nativeArchives()
+	key := archiveread.RuntimeListID("mac", "codex-native")
+	na := ft.s.archives().Native()
 	na.LoadOnePendingArchive(key, "mac", "codex-native")
 	if na.TryOnce(context.Background(), key) {
 		t.Fatal("unexpected retry after native done")

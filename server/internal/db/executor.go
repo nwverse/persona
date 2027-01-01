@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -129,4 +130,140 @@ func RequireWriterLeaseTx(ctx context.Context, tx pgx.Tx) error {
 		return ErrWriterLeaseLost
 	}
 	return w.db.checkWriterLeaseTx(ctx, w, w.lease)
+}
+
+// FencedWriteTx runs fn in a transaction over exec and, when exec is a SQLHandle backed by a leased
+// manager *DB, fences the write with fenceWriterTx under the DB's observe/enforce WriterFenceMode
+// (with zero extra lock/query overhead on HubSet or when unleased). Any other non-nil Executor runs
+// fn via TransactionContext; a nil or detached executor fails closed with ErrNilExecutor.
+func FencedWriteTx(ctx context.Context, exec Executor, tableName string, fn func(context.Context, pgx.Tx) error) error {
+	if exec == nil {
+		return ErrNilExecutor
+	}
+	switch h := exec.(type) {
+	case SQLHandle:
+		if h.db == nil || h.db.pool == nil {
+			return ErrNilExecutor
+		}
+		return h.db.fencedWriteTx(ctx, tableName, fn)
+	case *SQLHandle:
+		if h == nil || h.db == nil || h.db.pool == nil {
+			return ErrNilExecutor
+		}
+		return h.db.fencedWriteTx(ctx, tableName, fn)
+	default:
+		return exec.TransactionContext(ctx, fn)
+	}
+}
+
+// BeginTxWithOptions runs fn in a transaction with explicit pgx.TxOptions (such as pgx.Serializable)
+// over exec's underlying guarded pool, preserving #18578 pool-guard and role-bulkhead semantics.
+// A nil or detached executor fails closed with ErrNilExecutor. Non-SQLHandle executors that implement
+// BeginTxWithOptions(context.Context, pgx.TxOptions, func(pgx.Tx) error) error receive opts directly;
+// all other non-nil Executors fall back to exec.Transaction.
+func BeginTxWithOptions(ctx context.Context, exec Executor, opts pgx.TxOptions, fn func(pgx.Tx) error) error {
+	if exec == nil {
+		return ErrNilExecutor
+	}
+	switch h := exec.(type) {
+	case SQLHandle:
+		if h.db == nil || h.db.pool == nil {
+			return ErrNilExecutor
+		}
+		return pgx.BeginTxFunc(ctx, h.db.pool, opts, fn)
+	case *SQLHandle:
+		if h == nil || h.db == nil || h.db.pool == nil {
+			return ErrNilExecutor
+		}
+		return pgx.BeginTxFunc(ctx, h.db.pool, opts, fn)
+	default:
+		if runner, ok := exec.(interface {
+			BeginTxWithOptions(ctx context.Context, opts pgx.TxOptions, fn func(pgx.Tx) error) error
+		}); ok {
+			return runner.BeginTxWithOptions(ctx, opts, fn)
+		}
+		return exec.Transaction(ctx, fn)
+	}
+}
+
+func sqlHandleDB(exec Executor) *DB {
+	switch h := exec.(type) {
+	case SQLHandle:
+		return h.db
+	case *SQLHandle:
+		if h == nil {
+			return nil
+		}
+		return h.db
+	default:
+		return nil
+	}
+}
+
+// WriterLeaseInfo subscribes to writer-lease renewal notifications before reading the current
+// binding so a renewal racing a failed write cannot be missed. A notification is only a hint;
+// writes still verify the epoch in PostgreSQL. Returns zero values when exec is not backed by
+// a *DB or has no bound lease (probation returns the epoch with zero takeBackFrom and expires).
+func WriterLeaseInfo(exec Executor) (epoch, takeBackFrom int64, expires time.Time, renewed <-chan struct{}) {
+	d := sqlHandleDB(exec)
+	if d == nil {
+		return 0, 0, time.Time{}, nil
+	}
+	ch := d.writerRenewed.Load()
+	for ch == nil {
+		next := make(chan struct{})
+		if d.writerRenewed.CompareAndSwap(nil, &next) {
+			ch = &next
+		} else {
+			ch = d.writerRenewed.Load()
+		}
+	}
+	l := d.writerLease.Load()
+	if l == nil {
+		return 0, 0, time.Time{}, *ch
+	}
+	if l.Probation {
+		return l.Epoch, 0, time.Time{}, *ch
+	}
+	return l.Epoch, l.takeBackFrom, l.ExpiresAt, *ch
+}
+
+// CheckWriterLeaseEpochTx verifies inside tx that exec's currently bound manager writer lease
+// (if any) is live in PostgreSQL, optionally pinning it to expectedEpoch when expectedEpoch != 0.
+// When expectedEpoch == 0 and no lease is bound, it succeeds without a query; when expectedEpoch != 0
+// and no lease is bound or the bound lease epoch differs, it returns ErrWriterLeaseLost.
+// Nil or detached SQLHandle executors fail closed with ErrNilExecutor.
+func CheckWriterLeaseEpochTx(ctx context.Context, exec Executor, tx pgx.Tx, expectedEpoch int64) error {
+	if exec == nil {
+		return ErrNilExecutor
+	}
+	switch h := exec.(type) {
+	case SQLHandle:
+		if h.db == nil || h.db.pool == nil {
+			return ErrNilExecutor
+		}
+		return h.db.checkWriterLeaseEpochTx(ctx, tx, expectedEpoch)
+	case *SQLHandle:
+		if h == nil || h.db == nil || h.db.pool == nil {
+			return ErrNilExecutor
+		}
+		return h.db.checkWriterLeaseEpochTx(ctx, tx, expectedEpoch)
+	default:
+		w, ok := tx.(*writerTx)
+		if !ok || w.db == nil {
+			if expectedEpoch != 0 {
+				return ErrWriterLeaseLost
+			}
+			return nil
+		}
+		return w.db.checkWriterLeaseEpochTx(ctx, tx, expectedEpoch)
+	}
+}
+
+func (d *DB) checkWriterLeaseEpochTx(ctx context.Context, tx pgx.Tx, expectedEpoch int64) error {
+	lease := d.writerLease.Load()
+	if expectedEpoch != 0 && (lease == nil || lease.Epoch != expectedEpoch) {
+		return ErrWriterLeaseLost
+	}
+	return d.checkWriterLeaseTx(ctx, tx, lease)
 }

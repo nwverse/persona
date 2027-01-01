@@ -400,7 +400,7 @@ describe("ChatView scroll anchor and loadEarlierNearTop guards", () => {
     const scroller = host.querySelector<HTMLElement>("[data-chat-scroll]")!;
     // Reader leaves the bottom while the view is tall.
     act(() => { scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true })); });
-    scroller.scrollTop = 450;
+    scroller.scrollTop = 650;
     act(() => scroller.dispatchEvent(new Event("scroll")));
     expect(loadEarlier).not.toHaveBeenCalled();
 
@@ -423,8 +423,8 @@ describe("ChatView scroll anchor and loadEarlierNearTop guards", () => {
     expect(scroller.scrollTop).toBe(1600);
     expect(loadEarlier).toHaveBeenCalledTimes(1);
 
-    // After a history rewrite shrinks content to non-scrollable, a browser-clamped scroll event (delta < 0)
-    // must NOT clear suppressAutoEarlier or trigger a cascade.
+    // After a history rewrite shrinks content to an under-filled non-scrollable page, auto-fill requests the older
+    // page once; a browser-clamped scroll event (delta < 0) must not cascade into repeated paging.
     size = { scrollHeight: 350, clientHeight: 800 };
     Object.assign(transcript, {
       items: currentItems,
@@ -434,8 +434,9 @@ describe("ChatView scroll anchor and loadEarlierNearTop guards", () => {
       hasMore: true,
     });
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    expect(loadEarlier).toHaveBeenCalledTimes(2);
     scroller.scrollTop = 0;
     act(() => scroller.dispatchEvent(new Event("scroll")));
-    expect(loadEarlier).toHaveBeenCalledTimes(1);
+    expect(loadEarlier).toHaveBeenCalledTimes(2);
   });
 });

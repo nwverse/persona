@@ -31,6 +31,8 @@ export interface PersonaCoreNative {
   coreProjectCardActions(input: string): string;
   coreProjectLinkRouting(input: string): string;
   coreProjectPermissionTitle(input: string): string;
+  coreProjectInjected(input: string): string;
+  coreProjectStarPrompt(input: string): string;
   coreProjectModelNames(input: string): string;
   coreProjectFileKinds(input: string): string;
   coreProjectCountsViews(input: string): string;
@@ -38,6 +40,23 @@ export interface PersonaCoreNative {
   coreProjectToolNames(input: string): string;
   coreProjectReplyLanguage(input: string): string;
   coreProjectLookColors(rgba: Uint8Array): string;
+  coreProjectNavigation(input: string): string;
+  coreProjectUsageWindows(input: string): string;
+  coreProjectAgentNames(input: string): string;
+  coreProjectForward(input: string): string;
+  coreProjectTimeRule(input: string): string;
+  coreProjectInputClip(input: string): string;
+  coreProjectRewindEdit(input: string): string;
+  coreProjectGraphLayout(input: string): string;
+  coreProjectMinutesWait(input: string): string;
+  coreProjectPromptCache(input: string): string;
+  coreProjectSessionInfo(input: string): string;
+  coreProjectProviderImportLink(input: string): string;
+  coreProjectInboxSources(input: string): string;
+  coreProjectTodoCounts(input: string): string;
+  coreProjectPrefScope(input: string): string;
+  coreProjectFileTypesExt(input: string): string;
+  coreProjectFileTypes(head: Uint8Array): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;
   coreProjectStreamChunks(input: string): string;
@@ -48,6 +67,8 @@ export interface PersonaCoreNative {
   coreProjectTaskIndex(input: string): string;
   coreProjectTurns(input: string): string;
   coreProjectMarkdown(input: string): string;
+  coreProjectAgentBots(input: string): string;
+  coreProjectAttention(input: string): string;
 }
 
 declare const native: PersonaCoreNative;

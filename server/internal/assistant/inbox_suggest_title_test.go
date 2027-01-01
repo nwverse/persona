@@ -42,8 +42,8 @@ func TestInboxSuggestWritesTitleAndSummary(t *testing.T) {
 	if summary != "张三问报价 等他说能不能周四给" || strings.Contains(summary, "\n") {
 		t.Fatalf("summary %q", summary)
 	}
-	if by != TitleByAssistant {
-		t.Fatalf("title_by %q, want %q", by, TitleByAssistant)
+	if by != record.TitleByAssistant {
+		t.Fatalf("title_by %q, want %q", by, record.TitleByAssistant)
 	}
 	if out == "" {
 		t.Fatal("the tool answered nothing")
@@ -72,7 +72,7 @@ func TestInboxSuggestClipsTitleAndSummary(t *testing.T) {
 func TestInboxSuggestBlankTitleChangesNothing(t *testing.T) {
 	h, _, it := handledHub(t)
 	h.Service.inbox.Hold()
-	it.TitleBy, it.Title, it.Summary = TitleByModel, "张三", "张三问报价"
+	it.TitleBy, it.Title, it.Summary = record.TitleByModel, "张三", "张三问报价"
 	h.Service.inbox.Release()
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"好的","title":"   ","summary":"\n\t "}`); err != nil {
 		t.Fatal(err)
@@ -82,7 +82,7 @@ func TestInboxSuggestBlankTitleChangesNothing(t *testing.T) {
 	if it.Title != "张三" || it.Summary != "张三问报价" {
 		t.Fatalf("blank fields changed the item: title %q, summary %q", it.Title, it.Summary)
 	}
-	if it.TitleBy != TitleByModel {
+	if it.TitleBy != record.TitleByModel {
 		t.Fatalf("title_by %q: blank fields were recorded as a name", it.TitleBy)
 	}
 }
@@ -91,14 +91,14 @@ func TestInboxSuggestBlankTitleChangesNothing(t *testing.T) {
 func TestInboxSuggestSummaryOnlyRecordsAssistant(t *testing.T) {
 	h, _, it := handledHub(t)
 	h.Service.inbox.Hold()
-	it.TitleBy, it.Title = TitleByModel, "张三"
+	it.TitleBy, it.Title = record.TitleByModel, "张三"
 	h.Service.inbox.Release()
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"好的","summary":"等张三确认周四能不能给"}`); err != nil {
 		t.Fatal(err)
 	}
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
-	if it.Summary != "等张三确认周四能不能给" || it.TitleBy != TitleByAssistant || it.Title != "张三" {
+	if it.Summary != "等张三确认周四能不能给" || it.TitleBy != record.TitleByAssistant || it.Title != "张三" {
 		t.Fatalf("summary %q, title_by %q, title %q", it.Summary, it.TitleBy, it.Title)
 	}
 }
@@ -111,7 +111,7 @@ func TestInboxSuggestRecapAloneWritesTitle(t *testing.T) {
 	}
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
-	if it.Title != "报价已发，等张三回" || it.Summary != "等张三答复" || it.TitleBy != TitleByAssistant || it.Recap != "已发出报价，等张三回" {
+	if it.Title != "报价已发，等张三回" || it.Summary != "等张三答复" || it.TitleBy != record.TitleByAssistant || it.Recap != "已发出报价，等张三回" {
 		t.Fatalf("title %q, summary %q, title_by %q, recap %q", it.Title, it.Summary, it.TitleBy, it.Recap)
 	}
 }
@@ -170,7 +170,7 @@ func TestInboxSuggestKeepsSourceTitles(t *testing.T) {
 			if title != "来源自己的标题" {
 				t.Fatalf("title %q: the source's own title was overwritten", title)
 			}
-			if by == TitleByAssistant && summary == "" {
+			if by == record.TitleByAssistant && summary == "" {
 				t.Fatalf("title_by %q yet no summary was written", by)
 			}
 			if summary != "等对方回复" {
@@ -198,7 +198,7 @@ func TestInboxSuggestNamesGroupedChat(t *testing.T) {
 	}
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
-	if it.Title != "发布改到周三" || it.TitleBy != TitleByAssistant || it.Summary != "等对方确认时间" {
+	if it.Title != "发布改到周三" || it.TitleBy != record.TitleByAssistant || it.Summary != "等对方确认时间" {
 		t.Fatalf("title %q, title_by %q, summary %q", it.Title, it.TitleBy, it.Summary)
 	}
 }
@@ -210,7 +210,7 @@ func TestInboxSuggestFiledItemTitle(t *testing.T) {
 	done := time.Now().Add(-time.Minute).UTC()
 	h.Service.inbox.Hold()
 	h.Service.inbox.File(it, done, "user")
-	it.TitleBy, it.Title, it.Summary = TitleByModel, "张三", "张三问报价"
+	it.TitleBy, it.Title, it.Summary = record.TitleByModel, "张三", "张三问报价"
 	before := string(record.StateOf(it))
 	h.Service.inbox.Release()
 	if _, err := suggestTool(t, h, `{"kind":"reply","text":"好的","title":"不该写进去","summary":"也不该"}`); !errors.Is(err, errSuggestFiled) {
@@ -228,7 +228,7 @@ func TestInboxSuggestFiledItemTitle(t *testing.T) {
 	}
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
-	if it.Title != "对方道谢" || it.Summary != "不用再回" || it.TitleBy != TitleByAssistant || it.DoneAt == nil {
+	if it.Title != "对方道谢" || it.Summary != "不用再回" || it.TitleBy != record.TitleByAssistant || it.DoneAt == nil {
 		t.Fatalf("title %q, summary %q, title_by %q, done %v", it.Title, it.Summary, it.TitleBy, it.DoneAt)
 	}
 }
@@ -244,7 +244,7 @@ func TestInboxSuggestHandoffWritesTitle(t *testing.T) {
 	}
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
-	if it.Title != "张三的报价请求" || it.Summary != "等张三确认金额" || it.TitleBy != TitleByAssistant {
+	if it.Title != "张三的报价请求" || it.Summary != "等张三确认金额" || it.TitleBy != record.TitleByAssistant {
 		t.Fatalf("title %q, summary %q, title_by %q", it.Title, it.Summary, it.TitleBy)
 	}
 }
@@ -291,7 +291,7 @@ func TestInboxSuggestedTitleSurvivesRestart(t *testing.T) {
 	if back == nil {
 		t.Fatal("the item was not stored")
 	}
-	if back.Title != "等张三定时间" || back.Summary != "等张三答复" || back.TitleBy != TitleByAssistant {
+	if back.Title != "等张三定时间" || back.Summary != "等张三答复" || back.TitleBy != record.TitleByAssistant {
 		t.Fatalf("reloaded title %q, summary %q, title_by %q", back.Title, back.Summary, back.TitleBy)
 	}
 }

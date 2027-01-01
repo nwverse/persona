@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
@@ -256,11 +257,10 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			}
 		}
 	}
-	reused := map[string]bool{}
-	modes := map[string]string{} // each computer's Claude Code default mode, read once for this plan
-	dispatchSession := sessionID
+	reused, modes := map[string]bool{}, map[string]string{} // each computer's Claude Code default mode, read once for this plan
+	dispatchMachine, dispatchSession := machine, sessionID
 	if scope != nil && scope.task.Origin != "" {
-		dispatchSession = scope.task.Origin
+		dispatchMachine, dispatchSession = s.conversationMachine(ctx, scope.task.Origin, ""), scope.task.Origin
 	}
 	quotaPreviews := make([]string, len(a.Tasks))
 	requestedTerminalCleanup := false
@@ -297,7 +297,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		requestedTerminalCleanup = requestedTerminalCleanup || t.CloseTabOnAccept || t.TerminalCleanup != "" || t.TerminalTarget != (taskTerminalTarget{}) || t.TerminalAuthorized
 		t.CloseTabOnAccept, t.TerminalTarget, t.TerminalCleanup, t.TerminalAuthorized = false, taskTerminalTarget{}, "", false
 		// The hub's too: the scheduled round this plan comes from is the hub's to tell (scheduledRoundOf, #8045).
-		t.Schedule, t.ScheduleTitle, t.ScheduleBasis = "", "", ""
+		t.Schedule, t.ScheduleTitle = "", ""
 		// Reroute is hub-owned: drop any reroute a model passes in task_plan args, so healthyPlace seeds it only from a
 		// real health detour and its first-detour guard keeps the true original machine (#2271).
 		t.Reroute, t.Placement, t.Turn1Failover = nil, nil, nil
@@ -438,7 +438,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		if capCeiling, _ := s.callerCapabilityCeiling(ctx, machine, caller, scope == nil); true {
-			t.Capability = dispatchcap.InheritFullAccessOverBareWorkspace(t.Capability, asked, t.Readonly, s.settings(ctx).Permissions.SavedTier(), capCeiling, s.callerRestrictions(ctx, s.canonical(machine), dispatchSession) != (callerRestrictions{}) || t.InboxItem != "" || (scope != nil && (scope.task.InboxItem != "" || s.callerRestrictions(ctx, s.canonical(machine), caller) != (callerRestrictions{}))), t.ExecutionDecisionID != "" || t.ReadonlyScopeChange)
+			t.Capability = dispatchcap.InheritFullAccessOverBareWorkspace(t.Capability, asked, t.Readonly, s.settings(ctx).Permissions.SavedTier(), capCeiling, s.callerRestrictions(ctx, s.canonical(dispatchMachine), dispatchSession, true) != (callerRestrictions{}) || t.InboxItem != "" || (scope != nil && (scope.task.InboxItem != "" || s.callerRestrictions(ctx, s.canonical(machine), caller) != (callerRestrictions{}))), t.ExecutionDecisionID != "" || t.ReadonlyScopeChange)
 		}
 		if err := t.ModelAliases.Validate(); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
@@ -724,7 +724,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			}
 		}
 	}
-	orchestrates := scope == nil && s.planSupervisorOrchestrates(ctx, machine, sessionID, a.Tasks)
+	unattendedRun := scope == nil && s.supervisionRoleOf(ctx, sessionID) == supervisionrole.RoleSide() && s.schedule().UnattendedRunConversation(ctx, sessionID, turnProv)
+	orchestrates := scope == nil && !unattendedRun && s.planSupervisorOrchestrates(ctx, machine, sessionID, a.Tasks)
 	var redact, confirmOutbound bool
 	var space string
 	if scope == nil {
@@ -733,9 +734,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	var round schedule.Task
 	var inRound bool
 	if scope == nil && !confirmOutbound {
-		if round, inRound = s.schedule().ScheduledRoundOf(ctx, machine, sessionID); inRound && round.GrantEligible() && s.schedule().ClaudeConversation(ctx, machine, sessionID) {
-			for i := range a.Tasks { // the card offers to let this schedule start these by itself
-				a.Tasks[i].Schedule, a.Tasks[i].ScheduleTitle, a.Tasks[i].ScheduleBasis = round.ID, round.LabelIn(s.lang(ctx)), round.RunGrantBasis
+		if round, inRound = s.schedule().ScheduledRoundOf(ctx, machine, sessionID); inRound && s.schedule().ClaudeConversation(ctx, machine, sessionID) {
+			for i := range a.Tasks { // the round names the schedule that planned it
+				a.Tasks[i].Schedule, a.Tasks[i].ScheduleTitle = round.ID, round.LabelIn(s.lang(ctx))
 			}
 		}
 	}
@@ -760,9 +761,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	now := time.Now().UTC()
 	p := &TaskPlan{ID: "plan_" + randomHex(6), Conversation: sessionID, Tasks: a.Tasks, State: planOpen, CreatedAt: now, UpdatedAt: now}
-	var granted func() func(PlanTask) bool
+	var scheduleCover func() func(PlanTask) bool
 	if inRound {
-		granted = func() func(PlanTask) bool { return s.scheduleGrantCover(ctx, round, machine, sessionID) }
+		scheduleCover = func() func(PlanTask) bool { return s.scheduleTrustedStartCover(ctx, machine, sessionID) }
 	}
 	standingRevoked, _ := standingRevocationBlocksAutoStart(ctx, s, p.Tasks)
 	if scope != nil && standingRevoked {
@@ -776,7 +777,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	needsOwner := hardGate || readonlyChange
 	var autoStartReasons []string
 	if scope == nil && !needsOwner && !orchestrates {
-		autoStartReasons = s.planAutoStartReasons(ctx, p.Tasks, granted)
+		autoStartReasons = s.planAutoStartReasons(ctx, p.Tasks, scheduleCover)
 	}
 	automatic := scope == nil && !needsOwner && (orchestrates || autoStartReasons != nil)
 	auditedFleet := false
@@ -893,7 +894,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				b.WriteString(i18n.T(s.lang(ctx), dispatchmatch.ReadonlyScopeWaitHintKey(prev.ClosedForGood()), i18n.Args{"todo": tid}) + "\n")
 			}
 		}
-		b.WriteString(startfailure.PlanWaitReceiptFooter(p.ID, hasWritable && !s.hasPlanSupervisionRole(ctx, machine, sessionID)))
+		b.WriteString(startfailure.PlanWaitReceiptFooter(p.ID, hasWritable && (unattendedRun || !s.hasPlanSupervisionRole(ctx, machine, sessionID))))
 		b.WriteString(s.planReceiptNotes(ctx, p.Tasks, reuse+dups, conflictHints))
 		b.WriteString(quotaPreviewNotes(s.lang(ctx), p.Tasks, quotaPreviews))
 		if _, talking := s.relays.Presence(time.Now())[sessionID]; talking {

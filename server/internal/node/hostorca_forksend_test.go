@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -55,7 +56,7 @@ func TestOrcaForkAndResumeStayOnTheProcessSession(t *testing.T) {
 	stubOrcaPaneEnv(t, pid, "tab1:leaf1")
 	writeTranscript(t, home, orcaCwd, sidB, time.Now(), `{"type":"custom-title","customTitle":"parent"}`)
 	n.mu.Lock()
-	n.panes.Bind(n.paneGrants(), pane, sidB) // the start/hook binding still names the parent
+	n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), pane, sidB) // the start/hook binding still names the parent
 	n.mu.Unlock()
 
 	listed := byID(listSessions(t, n))
@@ -106,8 +107,8 @@ func TestOrcaSendTypesIntoTheDrivenPane(t *testing.T) {
 	n.mu.Lock()
 	seedLiveAgents(n, map[string]host.Agent{})
 	seedHostAnswer(n, host.Orca, 1, nil, nil)
-	n.observations.ResetLocked()
-	n.panes.Bind(n.paneGrants(), pane, sidB)
+	n.observations.Reset()
+	n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), pane, sidB)
 	n.panePIDs[pane] = panePID{pid: 0, checked: time.Now()}
 	n.mu.Unlock()
 

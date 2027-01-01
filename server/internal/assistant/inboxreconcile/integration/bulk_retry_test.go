@@ -77,7 +77,7 @@ func retryFixture(t *testing.T, enabled bool) (*assistant.Service, *retryStore) 
 	for _, id := range []string{"first", "second", "closed", "running", "suggested", "lost", "hidden", "private", "mixed", "legacy"} {
 		item := record.InboxItem{ID: id, Last: "1", Source: "mail", Kind: "mail", UpdatedAt: past,
 			Agent:    &record.InboxAgent{State: assistant.AgentFailed, MachineID: "server", SessionID: id},
-			Handling: &assistantwire.InboxHandling{State: assistant.HandlingFailed}}
+			Handling: &assistantwire.InboxHandling{State: record.HandlingFailed}}
 		switch id {
 		case "closed":
 			item.DoneAt = &past
@@ -235,8 +235,8 @@ func TestInboxBulkRetryLinkedAgentConcurrency(t *testing.T) {
 				child := "child-" + id
 				seedFailedInboxItem(t, store.failingReconcileStore, id, id, now)
 				item := readStoredInboxItem(t, store.failingReconcileStore, id)
-				item.Chain = append(item.Chain, record.InboxChainEntry{Kind: assistant.ChainAgent, At: now,
-					Link: &record.InboxChainLink{Type: assistant.LinkSession, MachineID: "server", SessionID: child}})
+				item.Chain = append(item.Chain, record.InboxChainEntry{Kind: record.ChainAgent, At: now,
+					Link: &record.InboxChainLink{Type: record.LinkSession, MachineID: "server", SessionID: child}})
 				store.items[id], _ = json.Marshal(item)
 				hub.sessions["server"] = append(hub.sessions["server"], proto.Session{MachineID: "server", SessionID: id, Assistant: true,
 					Agent: "claude", Launcher: "claude", Status: proto.StatusIdle, Capabilities: &proto.SessionCapabilities{Read: true, Send: true}})

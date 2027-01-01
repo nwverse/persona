@@ -36,15 +36,15 @@ def expected_tasks(source, android_root=None):
                 ":app:testReleaseUnitTestShots",
                 ":app:testReleaseUnitTestCore",
             ])
-        elif project == ":feature:settings":
-            # :feature:settings splits Shots into two strictly complementary prefix sub-shards (ShotsA / ShotsB)
-            # plus Core so ShotsA U ShotsB U Core covers 100% of unit tests with zero overlap (#52374).
+        elif project in (":feature:settings", ":feature:assistant"):
+            # Heavy Shots suites split into two strictly complementary prefix sub-shards (ShotsA / ShotsB)
+            # plus Core so ShotsA U ShotsB U Core covers 100% of unit tests with zero overlap (#52374, #52694).
             unit_tests.extend([
-                ":feature:settings:testDebugUnitTestShotsA",
-                ":feature:settings:testDebugUnitTestShotsB",
-                ":feature:settings:testDebugUnitTestCore",
+                f"{project}:testDebugUnitTestShotsA",
+                f"{project}:testDebugUnitTestShotsB",
+                f"{project}:testDebugUnitTestCore",
             ])
-        elif project in (":feature:chat", ":feature:assistant"):
+        elif project == ":feature:chat":
             # Heavy Robolectric feature suites split across two complementary, cacheable Test tasks
             # (include vs exclude **/*Shots*.class) so both halves run in parallel (#51464, #52100).
             unit_tests.extend([f"{project}:testDebugUnitTestShots", f"{project}:testDebugUnitTestCore"])
@@ -58,7 +58,7 @@ def expected_tasks(source, android_root=None):
 
 
 class ShardTests(unittest.TestCase):
-    def test_thirty_three_lanes_run_every_test_lint_and_build_task_disjointly(self):
+    def test_thirty_four_lanes_run_every_test_lint_and_build_task_disjointly(self):
         synthetic = (
             'include(":app", ":core:hub", ":core:new", ":feature:chat", ":feature:settings", '
             '":feature:agents", ":feature:assistant", ":feature:a", ":feature:b", '
@@ -75,7 +75,7 @@ class ShardTests(unittest.TestCase):
         projects = shards.modules(SETTINGS)
         lintable = shards.lintable_modules(projects, ANDROID_ROOT)
         lanes = {lane: shards.tasks(SETTINGS, lane, android_root=ANDROID_ROOT) for lane in CI_LANES}
-        self.assertEqual(len(lanes), 33)
+        self.assertEqual(len(lanes), 34)
         for task in expected_tasks(SETTINGS, android_root=ANDROID_ROOT):
             self.assertEqual(sum(task in selected for selected in lanes.values()), 1, task)
         special_empty = (
@@ -106,7 +106,8 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(lanes["test-feature-settings-shots-1"], [":feature:settings:testDebugUnitTestShotsA"])
         self.assertEqual(lanes["test-feature-settings-shots-2"], [":feature:settings:testDebugUnitTestShotsB"])
         self.assertEqual(lanes["test-feature-settings-core"], [":feature:settings:testDebugUnitTestCore"])
-        self.assertEqual(lanes["test-feature-assistant-shots"], [":feature:assistant:testDebugUnitTestShots"])
+        self.assertEqual(lanes["test-feature-assistant-shots-1"], [":feature:assistant:testDebugUnitTestShotsA"])
+        self.assertEqual(lanes["test-feature-assistant-shots-2"], [":feature:assistant:testDebugUnitTestShotsB"])
         self.assertEqual(lanes["test-feature-assistant-core"], [":feature:assistant:testDebugUnitTestCore"])
         self.assertEqual(lanes["test-feature-agents"], [":feature:agents:test"])
         self.assertIn(":feature:inbox:test", lanes["test-feature-other"])
@@ -154,7 +155,8 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(shards.tasks(source, "test-feature-settings-shots-1"), [])
         self.assertEqual(shards.tasks(source, "test-feature-settings-shots-2"), [])
         self.assertEqual(shards.tasks(source, "test-feature-settings-core"), [])
-        self.assertEqual(shards.tasks(source, "test-feature-assistant-shots"), [])
+        self.assertEqual(shards.tasks(source, "test-feature-assistant-shots-1"), [])
+        self.assertEqual(shards.tasks(source, "test-feature-assistant-shots-2"), [])
         self.assertEqual(shards.tasks(source, "test-feature-assistant-core"), [])
         self.assertEqual(shards.tasks(source, "test-feature-agents"), [])
         self.assertEqual(shards.tasks(source, "test-feature-other"), [":feature:new:deep:test"])
@@ -238,12 +240,50 @@ class ShardTests(unittest.TestCase):
         self.assertIn("~/.gradle/caches/9.8.2/kotlin-dsl", workflow)
         self.assertIn("id: gradle-kotlin-dsl", workflow)
         self.assertIn("-gradle-kotlin-dsl-v1-", workflow)
+        self.assertIn("id: gradle-cc-base", workflow)
+        self.assertIn("~/.gradle/caches/jars-9", workflow)
+        self.assertIn("-gradle-cc-base-v3-", workflow)
+        self.assertNotIn("-gradle-cc-base-v1-", workflow)
+        self.assertNotIn("-gradle-cc-base-v2-", workflow)
+        # gradle-cc-base-v3 uses a prefix restore-keys fallback to warm accessors/transforms/jars-9/build-logic on
+        # cold build-script edits; actions/cache/restore@v4 reports cache-hit='false' on prefix fallbacks, so
+        # exact-hit gating on gradle-cc-v3 and main cache saves remain intact (#52936).
+        gradle_cc_base_restore = workflow.split("- name: Restore Gradle configuration-time base cache", 1)[1].split("- name: Restore per-lane Gradle Configuration Cache", 1)[0]
+        self.assertIn("restore-keys: |\n            ${{ runner.os }}-gradle-cc-base-v3-\n", gradle_cc_base_restore)
+        self.assertIn("id: gradle-cc", workflow)
+        self.assertIn("-gradle-cc-v3-${{ matrix.lane }}-", workflow)
+        self.assertNotIn("-gradle-cc-v1-", workflow)
+        self.assertNotIn("-gradle-cc-v2-", workflow)
+        # Configuration Cache restoration requires exact primary hits on BOTH gradle-deps-v3 and gradle-cc-base-v3
+        # so an incomplete fallback modules-2 or gradle-cc-base archive can never be paired with a deserialized CC task graph (#52827, #52936).
+        gradle_cc_restore = workflow.split("- name: Restore per-lane Gradle Configuration Cache", 1)[1].split("uses: gradle/actions/setup-gradle", 1)[0]
+        self.assertIn("steps.gradle-deps.outputs.cache-hit == 'true'", gradle_cc_restore)
+        self.assertIn("steps.gradle-cc-base.outputs.cache-hit == 'true'", gradle_cc_restore)
+        self.assertNotIn("restore-keys:", gradle_cc_restore)
+        gradle_cc_base_save = workflow.split("- name: Save Gradle configuration-time base cache", 1)[1].split("- name: Clean per-lane Gradle Configuration Cache locks before saving", 1)[0]
+        self.assertIn("steps.gradle-cc-base.outputs.cache-hit != 'true'", gradle_cc_base_save)
+        self.assertIn("key: ${{ steps.gradle-cc-base.outputs.cache-primary-key }}", gradle_cc_base_save)
+        rustcore_build = (ANDROID_ROOT / "core/rustcore/build.gradle.kts").read_text()
+        self.assertIn('fileTree(coreWorkspace.dir("tests")) { include("*_manifest.json", "*_cases.py") }', rustcore_build)
+        self.assertIn('.withPropertyName("coreTestManifests").withPathSensitivity(PathSensitivity.RELATIVE)', rustcore_build)
+        self.assertNotIn('coreWorkspace.file("tests/', rustcore_build)
+        self.assertIn("GRADLE_ENCRYPTION_KEY:", android_job)
         self.assertIn("matrix.lane == 'test-platform-spacepro' || matrix.lane == 'lint-spacepro'", workflow)
-        self.assertIn("spacepro-v2", workflow)
-        self.assertIn("-gradle-deps-v2-", workflow)
-        self.assertIn("max-parallel: 33", workflow)
+        self.assertIn("spacepro-v3", workflow)
+        self.assertNotIn("spacepro-v2", workflow)
+        self.assertIn("-gradle-deps-v3-", workflow)
+        self.assertIn("scripts/ci/android-prefetch-deps.init.gradle", workflow)
+        self.assertIn("personaPrefetchExternalDeps", workflow)
+        prefetch_script = (ROOT / "scripts/ci/android-prefetch-deps.init.gradle").read_text()
+        self.assertIn("lenient(false)", prefetch_script)
+        self.assertNotIn("lenient(true)", prefetch_script)
+        self.assertNotIn("catch (Throwable", prefetch_script)
+        self.assertIn("max-parallel: 34", workflow)
         self.assertIn("compression-level: 1", android_job)
-        self.assertIn("matrix.lane == 'test-feature-assistant-shots'", android_job)
+        self.assertIn("matrix.lane == 'test-feature-assistant-shots-1'", android_job)
+        self.assertIn("matrix.lane == 'test-feature-assistant-shots-2'", android_job)
+        self.assertIn("matrix.lane == 'lint-spacepro' && '8'", android_job)
+        self.assertIn("matrix.lane == 'lint-spacepro' && '3'", android_job)
         self.assertIn("matrix.lane == 'test-app-debug-shots'", android_job)
         self.assertIn("matrix.lane == 'test-app-release-shots'", android_job)
         self.assertIn("matrix.lane == 'core-alone-test-shots'", android_job)
@@ -499,7 +539,7 @@ class ShellLaneTests(unittest.TestCase):
             "build-apk", "build-guards",
             "test-feature-chat-shots", "test-feature-chat-core",
             "test-feature-settings-shots-1", "test-feature-settings-shots-2", "test-feature-settings-core",
-            "test-feature-assistant-shots", "test-feature-assistant-core",
+            "test-feature-assistant-shots-1", "test-feature-assistant-shots-2", "test-feature-assistant-core",
             "test-app-debug-shots", "test-app-debug-core",
             "test-app-release-shots", "test-app-release-core",
             "core-alone-test-shots", "core-alone-test-core", "core-alone-lint",

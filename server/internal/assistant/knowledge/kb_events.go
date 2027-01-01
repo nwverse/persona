@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/eventstore"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
@@ -19,13 +20,24 @@ type durableKBEventStore interface {
 	AdvanceKBEventCheckpoint(context.Context, kbwire.EventStreamID, kbwire.EventConsumer, kbwire.EventPosition) error
 }
 
+func (c *Component) durableEventStore() (durableKBEventStore, bool) {
+	raw := c.host.Store()
+	if store, ok := raw.(durableKBEventStore); ok {
+		return store, true
+	}
+	if es := eventstore.StoreOf(raw); es != nil {
+		return es, true
+	}
+	return nil, false
+}
+
 // reconcileSourceEvents mirrors one bounded page of file receipts. The file
 // writer and connector cursor never wait for the database or an engine.
 func (c *Component) reconcileSourceEvents(ctx context.Context, e *kb.Engine) (bool, error) {
 	if e.Store.ReadOnly() {
 		return false, nil
 	}
-	store, ok := c.host.Store().(durableKBEventStore)
+	store, ok := c.durableEventStore()
 	if !ok {
 		return false, errors.New("source event database unavailable")
 	}
@@ -62,7 +74,7 @@ func (c *Component) consumeSourceEvents(ctx context.Context, e *kb.Engine, consu
 	if limit <= 0 || limit > kbwire.SourceEventPageMost || settle == nil {
 		return 0, errors.New("invalid source event consumption")
 	}
-	store, ok := c.host.Store().(durableKBEventStore)
+	store, ok := c.durableEventStore()
 	if !ok {
 		return 0, errors.New("source event database unavailable")
 	}
@@ -120,7 +132,7 @@ func (c *Component) sourceEventsLane() *Lane {
 		if !c.MemoryRetainConfigured() || time.Now().Before(due) {
 			return
 		}
-		if _, ok := c.host.Store().(durableKBEventStore); !ok {
+		if _, ok := c.durableEventStore(); !ok {
 			return
 		}
 		more, err := c.reconcileSourceEvents(ctx, e)
@@ -159,7 +171,8 @@ func (c *Component) kbForgotten(source string) {
 // kbQueueEvent keeps writes independent of a slow or disconnected bus. Identical pending invalidations coalesce;
 // overload drops an older hint. These notifications are best effort, like the existing extension events.
 func (c *Component) kbQueueEvent(n kbNotice) {
-	if c.host.EventPublisher() == nil {
+	publisher := c.eventPublisher()
+	if publisher == nil {
 		return
 	}
 	q := &c.kb.events
@@ -176,12 +189,11 @@ func (c *Component) kbQueueEvent(n kbNotice) {
 	q.pending = append(q.pending, n)
 	if !q.running {
 		q.running = true
-		go c.kbSendEvents()
+		go c.kbSendEvents(publisher)
 	}
 }
 
-func (c *Component) kbSendEvents() {
-	publisher := c.host.EventPublisher()
+func (c *Component) kbSendEvents(publisher EventPublisher) {
 	q := &c.kb.events
 	for {
 		q.mu.Lock()

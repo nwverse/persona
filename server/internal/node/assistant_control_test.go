@@ -285,7 +285,7 @@ func TestAssistantControlStartRetryKeepsRequestedSettings(t *testing.T) {
 fi
 ` + fakeCLI
 	replaceFakeClaude(t, script)
-	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high", startTries: tries})
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high", input: nodeassistant.NewSendInput(nil, tries)})
 	if err != nil {
 		t.Fatalf("retry with settings: %v", err)
 	}

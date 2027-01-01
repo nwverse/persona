@@ -72,20 +72,21 @@ func (h *Hub) layerInputs() ([]updatelayers.ManagerInput, []updatelayers.NodeInp
 // lock is released before the next machine is read; no node RPC happens here.
 func (h *Hub) busyFleet() updateprogram.BusyFleet {
 	pendingCards, _ := h.reported.cards.Snapshot()
-	f := updateprogram.BusyFleet{Cards: pendingCards, LocalSlot: h.slot != nil,
-		HubOnly: h.slot != nil && !h.upd.nodesEnabled(), Lang: h.userLang()}
+	f := updateprogram.BusyFleet{Cards: pendingCards, Lang: h.userLang()}
 	for _, m := range h.reg().MachinesNow() {
-		deploying := m.snapshot().Deploying
-		m.mu.Lock()
-		info := m.info
-		m.mu.Unlock()
-		list, archived := m.keptWhole()
-		f.Machines = append(f.Machines, updateprogram.MachineActivity{
-			ID: m.cfg.ID, Name: m.name(), Info: info, Local: m.cfg.Kind == "local", Deploying: deploying,
-			Sessions: list, Archived: archived,
-		})
+		f.Machines = append(f.Machines, m.activity())
 	}
 	return f
+}
+
+func (m *Machine) activity() updateprogram.MachineActivity {
+	deploying := m.snapshot().Deploying
+	list, archived := m.keptWhole()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return updateprogram.MachineActivity{ID: m.cfg.ID, Name: m.name(), Info: m.info, Local: m.cfg.Kind == "local",
+		LocalSlot: m.hub != nil && m.hub.slot != nil, Deploying: deploying,
+		Offline: !m.online && !m.warmLocked(time.Now()), Sessions: list, Archived: archived}
 }
 
 func (h *Hub) updateBusy() []busyItem { return updateprogram.ActivityBusy(h.busyFleet()) }
@@ -112,25 +113,17 @@ func (h *Hub) idleRefusalBusy(err error, shown []busyItem) []busyItem {
 	return updateprogram.ActivityRefusalBusy(err, shown, name, sessions, lang)
 }
 
-// verifyIdleRoster checks the live fleet. Only the final check reserves admission. The computers of a built-in
-// assistant that this update stopped have answered before (AssistantGate.Asked) and are left out.
-func (h *Hub) verifyIdleRoster(reserve bool) error {
-	return h.verifyIdleOf(reserve, func(owner string) bool { return owner != busAssistant || !h.assistantProc.Asked() })
+// verifyIdleOf checks the live fleet; only the final check (reserve) reserves admission. A non-zero deadline is the
+// ordinary update switch (hosted nodes exempt), zero is the controlled-migration roster (all must prove idle).
+func (h *Hub) verifyIdleOf(reserve bool, until time.Time, asked func(owner string) bool) error {
+	return updateprogram.VerifyIdleOf(until, h.idleFleet(!until.IsZero()), asked, reserve)
 }
 
-// verifyIdleOf supplies the Hub's roster and connection facts to updateprogram's idle checker. Source is called under
-// m.mu and only constructs an IdleSource; the checker performs every RPC after releasing that lock.
-func (h *Hub) verifyIdleOf(reserve bool, asked func(owner string) bool) error {
-	f := updateprogram.IdleFleet[*Machine]{
-		Machines: h.reg().MachinesNow,
-		MissingEntry: func() (string, bool) {
-			for _, entry := range h.knownEntries() {
-				if h.reg().MachineByID(entry.ID) == nil {
-					return entry.ID, true
-				}
-			}
-			return "", false
-		},
+// idleFleet supplies the roster facts; Source runs under m.mu and only assembles the IdleSource; RPCs happen after unlock.
+func (h *Hub) idleFleet(hubSwitch bool) updateprogram.IdleFleet[*Machine] {
+	return updateprogram.IdleFleet[*Machine]{
+		Machines:     h.reg().MachinesNow,
+		MissingEntry: h.reg().MissingEntry,
 		DevicesOwner: h.devicesOwner,
 		DevicesUp:    h.devicesUp,
 		Owner:        func(m *Machine) string { return m.ownerOrCarrier() },
@@ -139,10 +132,12 @@ func (h *Hub) verifyIdleOf(reserve bool, asked func(owner string) bool) error {
 			cards := updateprogram.UnwaitedCards(pendingCards)
 			m.mu.Lock()
 			defer m.mu.Unlock()
-			return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.info, m.owner, m.cfg.ID, m.sessions, cards,
-				m.online, m.listedOnce && !time.Now().Before(m.warmUntil))
+			activity := updateprogram.MachineActivity{ID: m.cfg.ID, Name: m.name(), Info: m.info, Local: m.cfg.Kind == "local",
+				LocalSlot: m.hub != nil && m.hub.slot != nil,
+				Offline:   !m.online && !m.warmLocked(time.Now()), Sessions: m.sessions}
+			return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.owner, activity, cards,
+				m.online, m.listedOnce && !time.Now().Before(m.warmUntil), hubSwitch)
 		},
-		Busy: h.updateBusy,
+		Activity: (*Machine).activity, Fleet: h.busyFleet, BuiltinUp: func() bool { return !h.cfg.Assistant.StartsBuiltin() || h.devicesUpFor(busAssistant) },
 	}
-	return updateprogram.VerifyIdleOf(f, asked, reserve)
 }

@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -39,7 +41,7 @@ type runtimeEndpoint interface {
 	ensureAgyDesktopMCPForRuntime()
 	releaseClaimedCodex()
 	cursorDefaultPermissionMode() string
-	cursorBridgeHost() cursor.AssistantBridgeHost
+	cursorBridgeBindings() *cursor.AssistantBridgeBindings
 	runtimeAsk(context.Context, *runtimeowner.Conn, json.RawMessage) (any, error)
 	runtimeTools(context.Context, *runtimeowner.Directory, *runtimeowner.Conn, json.RawMessage) (any, error)
 	callRuntimeTool(context.Context, *runtimeowner.Directory, *runtimeowner.Conn, runtimeToolCall) (any, error)
@@ -47,7 +49,7 @@ type runtimeEndpoint interface {
 	attestSessionGuest(*runtimeowner.Directory, *runtimeowner.Conn, json.RawMessage) (any, error)
 	allowRuntimeToken(*runtimeowner.Conn, string) error
 	visitorCommandSource(context.Context) (string, func(string) bool, error)
-	recordsLoaded() bool
+	RecordsLoaded() bool
 	assistantCallers() toolgate.Assistants[runtimeowner.Conn]
 	foundTranscripts(map[string]string) map[string]string
 	normalizeRuntimeSessionsWithForkDenied(*runtimeowner.Conn, []proto.Session, map[string]bool) ([]proto.Session, runtimeowner.RowNotes)
@@ -130,19 +132,19 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeowner.Directory, h 
 	}
 	if assistant && !p.LeaderOnly && !isGuest && !isVisitor {
 		visibility := localext.DiscoveryVisibility(res)
-		res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
+		res.Tools = append(res.Tools, visibility.Filter(nodeassistant.GateTools(gateCatalogDeps{n}), compat.MCPToolIdentity)...)
 		if h.RemoteAgent() {
 			if p.SessionID == "" {
-				res.Tools = append(res.Tools, visibility.Filter(n.memoryTools(), compat.MCPToolIdentity)...)
-			} else if _, ok := n.sessionAllowsMemoryTools(p.SessionID); ok {
-				res.Tools = append(res.Tools, visibility.Filter(n.memoryTools(), compat.MCPToolIdentity)...)
+				res.Tools = append(res.Tools, visibility.Filter(nodeassistant.MemoryTools(), compat.MCPToolIdentity)...)
+			} else if _, ok := nodeassistant.SessionAllowsMemoryTools(memoryToolsDeps{n}, p.SessionID); ok {
+				res.Tools = append(res.Tools, visibility.Filter(nodeassistant.MemoryTools(), compat.MCPToolIdentity)...)
 			}
 		}
 	}
 	if isVisitor {
 		res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool {
 			name := compat.MCPToolIdentity(tool.Name)
-			return name == toolMemoryRead || name == toolMemoryWrite || n.gateTool(name) != nil
+			return nodeassistant.IsMemoryTool(name) || nodeassistant.GateTool(gateCatalogDeps{n}, name) != nil
 		})
 	}
 	if isGuest {
@@ -224,7 +226,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeowner.Directory,
 		return n.saveMailAttachment(ctx, p.Args, saveSID, assistant, isGuest), nil
 	}
 	isVisitor := !isGuest && p.SessionID != "" && n.sessionFlags().Visitor(p.SessionID)
-	if g := n.gateTool(p.Name); assistant && g != nil {
+	if g := nodeassistant.GateTool(gateCatalogDeps{n}, p.Name); assistant && g != nil {
 		if isGuest || isVisitor {
 			return toolgate.Denied(), nil
 		}
@@ -235,16 +237,16 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeowner.Directory,
 			reg.MarkRemote(p.SessionID)
 			n.commandLink().Proxy().MarkRemote(p.SessionID)
 		}
-		return n.assistantGateTool(ctx, g, p.SessionID, p.Args), nil
+		return nodeassistant.AssistantGateTool(ctx, gateExecDeps{gateCatalogDeps{n}}, g, p.SessionID, p.Args), nil
 	}
-	if isMemoryTool(p.Name) {
+	if nodeassistant.IsMemoryTool(p.Name) {
 		if !h.RemoteAgent() || !assistant || isGuest {
 			return proto.TextResult("Memory tools require a remote assistant session", true), nil
 		}
 		if !n.catalog().Visible(ctx, p.SessionID, p.Name) {
 			return toolgate.Denied(), nil
 		}
-		return n.assistantMemoryTool(ctx, p.Name, p.SessionID, p.Args), nil
+		return nodeassistant.AssistantMemoryTool(memoryToolsDeps{n}, p.Name, p.SessionID, p.Args), nil
 	}
 	var res json.RawMessage
 	mcpSID := ""
@@ -339,7 +341,7 @@ func runtimeRows(n runtimeEndpoint, h *runtimeowner.Conn, list []proto.Session, 
 // OS process-tree ancestry when peer PID is available, persists Origin=inbox in node state, and binds the worker PID
 // before replying so the first MCP or permission callback sees the attested Inbox boundary with zero startup window.
 func (n *Node) attestSessionOrigin(reg *runtimeowner.Directory, h *runtimeowner.Conn, params json.RawMessage) (any, error) {
-	if n.state != nil && !n.recordsLoaded() {
+	if n.state != nil && !n.RecordsLoaded() {
 		return nil, &rpc.Error{Code: "state_loading", Message: "session state is temporarily unavailable"}
 	}
 	if !n.runtimeSupportsInbox(h) {
@@ -457,7 +459,7 @@ func (n *Node) attestSessionOrigin(reg *runtimeowner.Directory, h *runtimeowner.
 // GuestRoomID in node state, and binds the worker PID before replying so the first MCP callback sees the attested
 // guest boundary with zero startup window.
 func (n *Node) attestSessionGuest(reg *runtimeowner.Directory, h *runtimeowner.Conn, params json.RawMessage) (any, error) {
-	if n.state != nil && !n.recordsLoaded() {
+	if n.state != nil && !n.RecordsLoaded() {
 		return nil, &rpc.Error{Code: "state_loading", Message: "session state is temporarily unavailable"}
 	}
 	if !n.runtimeSupportsGuest(h) {

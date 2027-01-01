@@ -20,7 +20,7 @@ import (
 )
 
 func (n *Node) claudeAssistantMCPAndTools(id, cwd string) []string {
-	flags, _ := n.claudeAssistantMCPFlags(id, cwd, "", n.assistantOrigin(id) == originInbox, n.assistantState.mcpMounts.Get(cwd), false)
+	flags, _ := n.claudeAssistantMCPFlags(id, cwd, "", n.assistantOrigin(id) == originInbox, n.processes.MCPMounts(cwd), false)
 	return flags
 }
 

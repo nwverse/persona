@@ -141,7 +141,7 @@ func (e *Engine) hasProjectCreateMarker(slug, opID string) (bool, error) {
 		return false, nil
 	}
 	var fields map[string]json.RawMessage
-	found, err := readRegularJSONStrict(e.Store.entityPath(KindProject, slug), &fields)
+	found, err := e.Store.readCodecJSONStrict(e.Store.entityPath(KindProject, slug), &fields)
 	if err != nil || !found || fields[replayMetadataKey] == nil {
 		return false, err
 	}
@@ -160,7 +160,7 @@ func (e *Engine) hasProjectCreateMarker(slug, opID string) (bool, error) {
 
 func (e *Engine) checkProjectCreateTarget(id, opID, payload string) (bool, error) {
 	var fields map[string]json.RawMessage
-	found, err := readRegularJSONStrict(e.Store.entityPath(KindProject, id), &fields)
+	found, err := e.Store.readCodecJSONStrict(e.Store.entityPath(KindProject, id), &fields)
 	if err != nil {
 		return false, err
 	}
@@ -485,7 +485,7 @@ func (e *Engine) replayUserUpdate(kind, id string, update UserUpdate) (string, e
 		}
 		if projectCreate {
 			var fields map[string]json.RawMessage
-			found, ferr := readRegularJSONStrict(e.Store.entityPath(KindProject, id), &fields)
+			found, ferr := e.Store.readCodecJSONStrict(e.Store.entityPath(KindProject, id), &fields)
 			if ferr != nil {
 				updateErr = ferr
 			} else if found {
@@ -610,15 +610,17 @@ func (s *Store) protectReplayCopy(slug string, record projectLogRecord, cats []s
 	// Preserve other fields, including pending operation markers.
 	s.metaMu.Lock()
 	changed := false
+	var committedMeta []byte
 	defer func() {
 		s.metaMu.Unlock()
 		if changed && err == nil {
 			s.notify(KindProject, slug, "metadata")
+			s.notifyContextPut(KindProject, slug, committedMeta, "", false)
 		}
 	}()
 	path := s.entityPath(KindProject, slug)
 	var fields map[string]json.RawMessage
-	ok, err := readRegularJSONStrict(path, &fields)
+	ok, err := s.readCodecJSONStrict(path, &fields)
 	if err != nil {
 		return err
 	}
@@ -635,7 +637,10 @@ func (s *Store) protectReplayCopy(slug string, record projectLogRecord, cats []s
 	slices.Sort(merged)
 	fields["sensitive_categories"], _ = json.Marshal(merged)
 	changed = true
-	return writeJSON(path, fields)
+	if err = s.writeEntityJSON(KindProject, slug, path, fields); err == nil {
+		committedMeta, _ = json.Marshal(fields)
+	}
+	return err
 }
 
 // Follow only stored merge links under applyMu. Looking up a name or alias

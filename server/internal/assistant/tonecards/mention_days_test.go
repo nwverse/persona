@@ -2,7 +2,6 @@ package tonecards_test
 
 import (
 	"context"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,10 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -31,35 +28,19 @@ type styleHub struct {
 	kb *knowledge.Component
 }
 
-func (h *styleHub) HandleFallback(string, http.HandlerFunc)                           {}
-func (h *styleHub) Connected() bool                                                   { return true }
-func (h *styleHub) EventPublisher() knowledge.EventPublisher                          { return nil }
-func (h *styleHub) Owner(context.Context) string                                      { return "Sam" }
-func (h *styleHub) OwnerLanguage() i18n.Lang                                          { return i18n.Default }
-func (h *styleHub) SavedZone(context.Context) (*time.Location, bool)                  { return time.UTC, true }
-func (h *styleHub) SavedOwnerAliases(context.Context) ([]string, bool)                { return nil, true }
-func (h *styleHub) TopicsNow() bool                                                   { return false }
-func (h *styleHub) ModuleSwitch() moduleswitch.Set                                    { return moduleswitch.Set{} }
+func (h *styleHub) SavedProfile(context.Context) (knowledge.SavedProfileView, bool) {
+	return knowledge.NewSavedProfileView(time.UTC, nil), true
+}
+func (h *styleHub) RecordingRetention() knowledge.RecordingRetentionView {
+	return knowledge.NewRecordingRetentionView(0, 0, 0)
+}
 func (h *styleHub) PurposeModel(string) *ai.Client                                    { return ai.New(ai.Config{}) }
 func (h *styleHub) ExtensionGrant(context.Context, string) knowledge.DocGrant         { return nil }
 func (h *styleHub) OpenTodoProjects(context.Context) ([]string, error)                { return nil, nil }
 func (h *styleHub) InboxOfKBChat(context.Context, *kb.Chat) []knowledge.ChatInboxItem { return nil }
-func (h *styleHub) AttendResume(*kb.Engine)                                           {}
-func (h *styleHub) DaySent(context.Context, *kb.Engine, assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
-	return assistantwire.KBDayResult{}, nil
-}
-func (h *styleHub) EveningClock() (int, int)                      { return 21, 0 }
-func (h *styleHub) FinalPasses(context.Context)                   {}
-func (h *styleHub) HubSweep(*kb.Engine)                           {}
-func (h *styleHub) MeetingRoomsSweep(context.Context, *kb.Engine) {}
-func (h *styleHub) MinutesDaysNow() int                           { return 0 }
-func (h *styleHub) RecordingAudioDaysNow() int                    { return 0 }
-func (h *styleHub) RecordingHook(*kb.Engine)                      {}
-func (h *styleHub) RecordingOn() bool                             { return false }
-func (h *styleHub) RecordingModuleOn() bool                       { return false }
-func (h *styleHub) RecordingTextDaysNow() int                     { return 0 }
-func (h *styleHub) RecordingWait(time.Duration)                   {}
-func (h *styleHub) TranscriptionReadyCached() bool                { return false }
+func (h *styleHub) EveningClock() (int, int)                                          { return 21, 0 }
+func (h *styleHub) FinalPasses(context.Context)                                       {}
+func (h *styleHub) TranscriptionReadyCached() bool                                    { return false }
 func (h *styleHub) TaskLessonSources(context.Context, []string) (bool, map[string]string) {
 	return false, nil
 }
@@ -82,7 +63,7 @@ func (h *styleHub) VisibilityProviderAllowed(*assistantwire.InboxVisibilityConfi
 // sentLedger is the assistant's store with an empty sent-as-user ledger: nothing was sent in the owner's name.
 type sentLedger struct{ *platformtest.MemStore }
 
-func (sentLedger) SentAsUsersForArchive(context.Context, string, time.Time, time.Time) ([]db.SentAsUser, error) {
+func (sentLedger) SentAsUsersForArchive(context.Context, string, time.Time, time.Time) ([]connectorwire.SentAsUser, error) {
 	return nil, nil
 }
 

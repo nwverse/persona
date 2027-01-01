@@ -40,7 +40,7 @@ func (n *Node) BatchIdentity(checkPolicy bool) (machine string, valid bool) {
 }
 
 func (n *Node) BatchAccess(session string) (origin, mode string, guest bool) {
-	origin, cwd := n.assistantOriginCwd(session)
+	origin, cwd := n.AssistantOriginCwd(session)
 	guest, _, _, _, _ = n.guests(nil).Resolve(session, cwd)
 	mode, _ = n.modesOf(session)
 	return origin, mode, guest
@@ -75,7 +75,7 @@ func (n *Node) commandGate() approval.Gate {
 func (n *Node) CommandContext(session string, withOrigin bool) (mode, origin, launchCwd string) {
 	mode, _ = n.modesOf(session)
 	if withOrigin {
-		origin, launchCwd = n.assistantOriginCwd(session)
+		origin, launchCwd = n.AssistantOriginCwd(session)
 	}
 	return
 }
@@ -112,5 +112,5 @@ func (n *Node) DocPreparePermAllowed(ctx context.Context, sid, cwd string) bool 
 
 func (n *Node) commandLaunch() approval.Launch {
 	return approval.NewLaunch(n.commandLink(), n.commands.Lookup(larkShellOutput), n.home, n.dir).
-		WithSkills(&n.preparations, &n.assistantState.assistantSkillsMu, n.logger, n.processCategories)
+		WithSkills(&n.preparations, n.logger, n.processCategories)
 }

@@ -1,9 +1,11 @@
 package machinecards
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/link"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -58,4 +60,10 @@ func NodeMismatch(hub, node string) bool {
 		return false
 	}
 	return hub != node
+}
+
+// RemoteBrowserCookies reports whether a node's handshake advertises the isolated remote browser cookie profiles
+// (nodeproto.RemoteBrowserCookiesV1). A node from before the handshake (protocol 0) never does.
+func RemoteBrowserCookies(protocol int, capabilities []string) bool {
+	return protocol > 0 && slices.Contains(capabilities, nodeproto.RemoteBrowserCookiesV1)
 }

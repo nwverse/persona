@@ -188,12 +188,12 @@ func TestModelStartKeyKeepsConfiguredSmallModelRouteAndLiveSwitches(t *testing.T
 	sonnetKey := f.n.processKey("gw", modelExecution{Model: "claude-sonnet-5-5", Fingerprint: "fp-s", ProcFingerprint: "proc"})
 	haikuKey := f.n.processKey("gw", modelExecution{Model: "claude-haiku-5-5", Fingerprint: "fp-h", ProcFingerprint: "proc"})
 	if sonnetKey != haikuKey {
-		t.Fatalf("small_model match drifted processKey: diff=%s", f.n.processKeyDiff("gw", modelExecution{Model: "claude-sonnet-5-5", ProcFingerprint: "proc"}, modelExecution{Model: "claude-haiku-5-5", ProcFingerprint: "proc"}))
+		t.Fatalf("small_model match drifted processKey: diff=%s", nodeassistant.ProcessKeyDiff(&f.n.managed, "gw", (modelExecution{Model: "claude-sonnet-5-5", ProcFingerprint: "proc"}).Execution, (modelExecution{Model: "claude-haiku-5-5", ProcFingerprint: "proc"}).Execution))
 	}
 	gHighKey := f.n.processKey("gw", modelExecution{Model: "gemini-4-neon-high", Fingerprint: "fp-gh", ProcFingerprint: "proc"})
 	gXHighKey := f.n.processKey("gw", modelExecution{Model: "gemini-4-neon-xhigh", Fingerprint: "fp-gx", ProcFingerprint: "proc"})
 	if gHighKey != gXHighKey {
-		t.Fatalf("same-window folded gemini variants drifted processKey: diff=%s", f.n.processKeyDiff("gw", modelExecution{Model: "gemini-4-neon-high", ProcFingerprint: "proc"}, modelExecution{Model: "gemini-4-neon-xhigh", ProcFingerprint: "proc"}))
+		t.Fatalf("same-window folded gemini variants drifted processKey: diff=%s", nodeassistant.ProcessKeyDiff(&f.n.managed, "gw", (modelExecution{Model: "gemini-4-neon-high", ProcFingerprint: "proc"}).Execution, (modelExecution{Model: "gemini-4-neon-xhigh", ProcFingerprint: "proc"}).Execution))
 	}
 
 	// End-to-end live switch: claude-sonnet-5-5 -> claude-haiku-5-5 -> launcher default "" stays in 1 process.
@@ -254,7 +254,7 @@ func foldedEffortFixture(t *testing.T, models []string) testkit.FoldedEffortHarn
 		Effort:     func() string { _, eff := f.n.modesOf(id); return eff },
 		ProcEffort: func() string { return nowOf(f.proc(id)).Effort },
 		LiveSwitch: func(model, effort, fp string) bool {
-			return f.n.liveSwitch(context.Background(), first, "claude", modelExecution{Model: model, Effort: effort, UseEffort: true, Fingerprint: fp, ProcFingerprint: "proc"})
+			return first.SwitchLive(context.Background(), "claude", (modelExecution{Model: model, Effort: effort, UseEffort: true, Fingerprint: fp, ProcFingerprint: "proc"}).Execution, &f.n.managed, f.n.launcherConfig())
 		},
 		SameProcess: func() bool { return f.proc(id) == first },
 		Starts:      f.starts,
@@ -272,19 +272,19 @@ func TestLiveSwitchFallsBackWhereItCannotSwitchLive(t *testing.T) {
 	f, _, p := liveSwitchStart(t)
 
 	// 1. procKey mismatch.
-	if f.n.liveSwitch(context.Background(), p, "claude", modelExecution{Model: "m2", Fingerprint: "fp-m2", ProcFingerprint: "other"}) {
+	if p.SwitchLive(context.Background(), "claude", (modelExecution{Model: "m2", Fingerprint: "fp-m2", ProcFingerprint: "other"}).Execution, &f.n.managed, f.n.launcherConfig()) {
 		t.Fatal("procKey mismatch should not live switch")
 	}
 
 	// 2. a working process.
 	p.HoldTurn()
-	if f.n.liveSwitch(context.Background(), p, "claude", modelExecution{Model: "m2", Fingerprint: "fp-m2", ProcFingerprint: "proc"}) {
+	if p.SwitchLive(context.Background(), "claude", (modelExecution{Model: "m2", Fingerprint: "fp-m2", ProcFingerprint: "proc"}).Execution, &f.n.managed, f.n.launcherConfig()) {
 		t.Fatal("working process should not live switch")
 	}
 	p.ReleaseTurn()
 
 	// 3. empty wire model (unmanaged launcher default "").
-	if f.n.liveSwitch(context.Background(), p, "claude", modelExecution{Model: "", Fingerprint: "fp-def", ProcFingerprint: "proc"}) {
+	if p.SwitchLive(context.Background(), "claude", (modelExecution{Model: "", Fingerprint: "fp-def", ProcFingerprint: "proc"}).Execution, &f.n.managed, f.n.launcherConfig()) {
 		t.Fatal("empty wire model should not live switch")
 	}
 }
@@ -466,9 +466,9 @@ func conversationHolds(n *Node) map[string]func(on bool) {
 				n.processes.Recoveries().Drop(testThread)
 			}
 		},
-		"hook": codexapptest.Lasting(func() func() { return n.hookFlights.enter(testThread) }),
+		"hook": codexapptest.Lasting(func() func() { return n.flow.EnterFlight(testThread) }),
 		"live question": codexapptest.Lasting(func() func() {
-			_, leave := n.activeAskTable().Enter(context.Background(), proto.Interaction{SessionID: testThread})
+			_, leave := n.flow.Asks().Enter(context.Background(), proto.Interaction{SessionID: testThread})
 			return func() { leave() }
 		}),
 	}

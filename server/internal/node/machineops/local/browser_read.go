@@ -24,7 +24,7 @@ import (
 // Roots returns quick root shortcuts: $HOME, drive roots, workspaces and common
 // config directories.
 func (e *BrowserEngine) Roots(ctx context.Context) proto.MachineFileRootsResponse {
-	home := e.host.Home()
+	home := e.guard.Home()
 	resp := proto.MachineFileRootsResponse{
 		Home:  home,
 		OS:    runtime.GOOS,
@@ -60,34 +60,36 @@ func (e *BrowserEngine) Roots(ctx context.Context) proto.MachineFileRootsRespons
 	if home != "" {
 		add(proto.MachineFileRootID("home"), "$HOME", home, proto.MachineFileRootKindHome)
 	}
-	for _, drive := range e.host.LogicalDriveRoots() {
+	for _, drive := range e.driveRoots() {
 		label := strings.TrimSuffix(drive, `\`)
 		add(proto.MachineFileRootID("drive:"+strings.ToLower(label)), label, drive, proto.MachineFileRootKindDrive)
 	}
 
-	if ws, err := e.host.ListWorkspaces(ctx); err == nil {
-		wsCount := 0
-		for _, w := range ws.Workspaces {
-			if w.Cwd == "" {
-				continue
+	if e.shortcuts != nil {
+		if ws, err := e.shortcuts.ListWorkspaces(ctx); err == nil {
+			wsCount := 0
+			for _, w := range ws.Workspaces {
+				if w.Cwd == "" {
+					continue
+				}
+				label := strings.TrimSpace(w.Title)
+				if label == "" {
+					label = filepath.Base(w.Cwd)
+				}
+				add(proto.MachineFileRootID("ws:"+w.ID), label, w.Cwd, proto.MachineFileRootKindWorkspace)
+				wsCount++
+				if wsCount >= 8 {
+					break
+				}
 			}
-			label := strings.TrimSpace(w.Title)
-			if label == "" {
-				label = filepath.Base(w.Cwd)
-			}
-			add(proto.MachineFileRootID("ws:"+w.ID), label, w.Cwd, proto.MachineFileRootKindWorkspace)
-			wsCount++
-			if wsCount >= 8 {
+		}
+
+		for i, d := range e.shortcuts.RecentDirs() {
+			if i >= 6 {
 				break
 			}
+			add(proto.MachineFileRootID(fmt.Sprintf("recent:%d", i)), d.Name, d.Path, proto.MachineFileRootKindWorkspace)
 		}
-	}
-
-	for i, d := range e.host.RecentDirs() {
-		if i >= 6 {
-			break
-		}
-		add(proto.MachineFileRootID(fmt.Sprintf("recent:%d", i)), d.Name, d.Path, proto.MachineFileRootKindWorkspace)
 	}
 
 	if home != "" {
@@ -122,14 +124,14 @@ func (e *BrowserEngine) List(req proto.MachineFileListRequest) (*proto.MachineFi
 	}
 	st, err := os.Stat(res.CanonicalPath)
 	if err != nil {
-		return nil, e.host.ExplainDenied(res.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(res.DisplayPath, err)
 	}
 	if !st.IsDir() {
 		return nil, fmt.Errorf("path is not a directory")
 	}
 	ents, err := os.ReadDir(res.CanonicalPath)
 	if err != nil {
-		return nil, e.host.ExplainDenied(res.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(res.DisplayPath, err)
 	}
 
 	limit := req.Limit
@@ -168,7 +170,7 @@ func (e *BrowserEngine) List(req proto.MachineFileListRequest) (*proto.MachineFi
 			if target, rerr := os.Readlink(entryReal); rerr == nil {
 				item.LinkTarget = target
 			}
-			resolvedTarget, tst, serr := e.host.StatSafe(entryReal)
+			resolvedTarget, tst, serr := e.statSafe(entryReal)
 			switch {
 			case serr == nil:
 				if res.RootPath != "" && !machinefile.WithinCanonicalRoot(resolvedTarget, res.RootPath) {
@@ -182,7 +184,7 @@ func (e *BrowserEngine) List(req proto.MachineFileListRequest) (*proto.MachineFi
 				} else {
 					item.TargetKind = proto.MachineFileTargetKindOther
 				}
-			case errors.Is(serr, fs.ErrNotExist), e.host.IsLinkLoopError(serr):
+			case errors.Is(serr, fs.ErrNotExist), browserIsLinkLoopError(serr):
 				item.LinkBroken = true
 			}
 		case isDir:
@@ -194,7 +196,7 @@ func (e *BrowserEngine) List(req proto.MachineFileListRequest) (*proto.MachineFi
 		}
 
 		sensitive, reason := machinefile.ClassifySensitivePath(entryDisplay, entryReal)
-		if !sensitive && e.host.OffLimitsResolved(entryReal) != nil {
+		if !sensitive && e.guard.OffLimitsResolved(entryReal) != nil {
 			sensitive = true
 			reason = "protected"
 		}
@@ -300,7 +302,7 @@ func (e *BrowserEngine) Preview(req proto.MachineFilePreviewRequest) (*proto.Mac
 			}
 		}
 
-		if hook := e.host.PreviewAfterRead(); hook != nil {
+		if hook := e.previewAfterRead; hook != nil {
 			hook()
 		}
 
@@ -314,7 +316,7 @@ func (e *BrowserEngine) Preview(req proto.MachineFilePreviewRequest) (*proto.Mac
 			}
 			pathNow, perr := os.Stat(res.CanonicalPath)
 			if perr != nil {
-				return nil, e.host.ExplainDenied(res.DisplayPath, perr)
+				return nil, e.guard.ExplainDenied(res.DisplayPath, perr)
 			}
 			if int64(len(buf)) != want || !sameFileRead(st, after) || !sameFileRead(st, pathNow) {
 				if attempt+1 < maxPreviewAttempts {

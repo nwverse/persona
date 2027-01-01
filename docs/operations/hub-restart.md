@@ -33,7 +33,7 @@ Verified on 2026-11-04 against master `2fe55f92`, before the work below. Code lo
 | Local node | A child process of the hub (`node --stdio`), killed together with the hub by systemd's cgroup | `command` in `devices/machine.go` (the `local` branch) |
 | Extensions (the Lark extension and others) | Child processes of the hub (stdio RPC), killed with the hub's cgroup and respawned by the new hub; login state lives in each extension's own directory, so a restart only loses the hub-side session and readiness state | `spawn` in `extension/host/host.go` |
 | Connector programs (telegram, wechat) | Same, restarted with a 5 s backoff | `Conn.Run` in `connector/proc/proc.go` (`restartFirst`) |
-| persona-link (computers of kind link) | Receives 1001, reconnects with 1–60 s exponential backoff, status text "hub restarted" | `backoff` in `link/client.go`, `summary` in `link/client_race.go` |
+| persona-link (computers of kind link) | A hub or manager stop closes the control connection with 1001; the Link redials at once. While the manager is away, `503 assistant_offline` and the same planned outage keep a short bounded retry instead of growing to the 1–60 s backoff | `backoff` and `managerOffline` in `link/client.go`, `summary` in `link/client_race.go` |
 
 After the new hub comes up: the local node connects within 0.2 s; a Mac over ssh takes 2–8 s (measured: one at +2.4 s, another at +8 s). During that time the machine shows as offline and its session list is empty.
 
@@ -118,7 +118,7 @@ One switch (self-update, `personad hub switch`, deploy.sh), in order:
    The hold only covers new connections: a connection a client already has (HTTP keep-alive, HTTP/2) stays on the slot it was made to. So the released slot first drains its HTTP servers (`hubedge.Slot.Drain`, #36386): it stops listening, sends HTTP/2 GOAWAY, closes idle HTTP/1 connections and closes an answering one after its answer, so a client's next request opens a new connection that the edge holds for the next slot.
    It waits up to 2 seconds (`hubedge.DrainWait`) for the requests already under way to be answered while its manager is still up, then goes on with the stop. A request that still reaches it after that is answered 503 "restarting".
 3. It tells the new slot to **activate**: migrate the database, take over machines, start listening, report ready. The edge switches routing over and releases the queued connections to it.
-   The built-in manager dials the hub through the edge's port, so it can only connect after this step. Until its first bus connection, the new slot's client requests wait for it, up to 5 seconds after the first one waited (`hubedge.Slot.AwaitManager`), instead of getting `assistant_offline`. The app's event WebSocket, the bus, nodes, Persona Link, peers and extensions do not wait, and neither does a hub that listens itself (no edge).
+   The built-in manager dials the hub through the edge's port, so it can only connect after this step. Until its first bus connection, the new slot's client requests wait for it, up to 5 seconds after the first one waited (`hubedge.Slot.AwaitManager`), instead of getting `assistant_offline`. The bus, nodes, Persona Link, peers and extensions bypass this startup wait, as does ordinary HTTP on a hub that listens itself (no edge). Realtime app WebSockets have an independent safety check before upgrade: an expected default manager must have live capabilities or a valid retained module snapshot. Each handshake waits at most 5 seconds, then returns a non-cacheable `503 assistant_offline` with `Retry-After: 1`; later retries remain protected. This includes independently supervised built-in services and registered external default managers, with or without an edge. A hub with neither a configured built-in manager nor a registered default manager does not wait. The bus can therefore establish the manager connection while clients are waiting.
 4. If the new slot fails to take over (migration failure, exit, timeout), it switches back to the previous version: `--prev`, or during self-update the edge swaps back the files recorded in the pending marker.
 
 Other points:
@@ -128,14 +128,51 @@ Other points:
 - A slot exits unexpectedly: the edge holds connections and restarts it with backoff; after 5 failed starts in a row, the edge exits itself and leaves it to the service manager.
 - The LAN address set in `public.tls_listen` is no longer on this machine (DHCP changed it): the edge does not hold that port, the slot cannot get its socket either (`ErrNoSocket`),
   so it starts normally with TLS off, the same as when the hub listens itself (`docs/assistant/onboarding.md` 4.1).
-- After a self-update confirms and finishes cleanup, the local slot waits for idle before asking the edge to reload
-  its replaced executable. The edge checks that it is the confirmed slot's file, runs `upgrade check` and asks about
+- After a self-update confirms and finishes cleanup, the local slot asks the edge to reload its replaced executable.
+  It first asks the computers whose sessions that would cut to confirm that they are idle ([below](#what-the-edges-replacement-waits-for)).
+  The edge checks that it is the confirmed slot's file, runs `upgrade check` and asks the slot about
   idle again. It stops accepting, releases the slot and execs the installed `hub run` under the same PID. Both
   systemd and self-bound ports keep their TCP backlogs. Existing clients reconnect after the planned shutdown.
   A failed check leaves the slot serving; a failed exec restarts it behind the old edge. Neither retries that file.
+  A program that starts and then fails is the service manager's to restart, as at any other start.
+- Once the slot has exited for that replacement, the connections left get 100 ms (`handoffLinger`) together. Before,
+  each had up to 5 seconds, so one client that lost its network without closing disconnected everybody for that long.
+  The edge that is being replaced decides this, so the update that brings the change still has the old limit.
 - A manual `hub switch` alone does not reload the edge. A resident edge that predates the refresh request needs
   one service restart to pick up the capability. `personad hub doctor` (or `persona-hub doctor`) can report a
   replaced executable while the old edge still runs. Docker continues to manage its edge separately.
+
+#### What the edge's replacement waits for
+
+The replacement restarts the slot, as a switch does. It ends the connections to the computers and nothing else there
+(`VerifyRefreshIdle` and `restartCuts` in `hub/updateprogram/activity.go`):
+
+| Computer | Waits | Why |
+| --- | --- | --- |
+| Its node announces `node_resume_v1` | No | Only a resident node does. It keeps its sessions for the next connection, and an update of the node is taken up again |
+| Offline | No | Without a resident node, its node ended with the connection, so nothing there is left to cut |
+| Offline while a node is installed there over ssh | Yes | The restart would stop the installation |
+| Expected back after a restart | Yes | It may be running sessions. This passes within about 30 seconds |
+| Any, while the manager that the hub starts itself is not connected | Yes | Its computers show offline although sessions may run there. The hub starts it again |
+| Offline because another manager is away | No | That manager and its computers run on while the hub restarts ([below](#the-manager-while-the-hub-is-away-assistantoutboxgo-huboutbox_relaygo)) |
+| Any other, also one that does not say | Until it confirms that it is idle | Its node and the sessions in it end with the connection |
+
+The slot answers this, not the edge, so an edge from before the rule follows it as soon as the new slot serves.
+An update's own switch still asks every computer.
+
+A request under way has up to 2 seconds to finish (`hubedge.DrainWait`), and new requests wait for it. An upload or
+download that needs longer is cut, as at a slot switch. A tool call that was already sent gets an error, and the Agent decides whether to repeat it.
+
+Measured in an isolated namespace (2027-01-01, two computers that each stream a conversation all along): an update from
+v0.32.0 replaced the front process 32 seconds after confirmation, and clients were back on the same event stream after
+0.6 seconds. The next update took 32 seconds too, with 0.9 seconds for the clients while three stale connections were
+open. Under v0.32.0 one such connection made it 5.8 seconds. Both conversation processes went on, and every message
+arrived once.
+
+Rejected: passing the live connections through the exec so that nobody reconnects. A prototype carried 300 busy
+connections through five replacements without a break. It saves about half a second per update, right after a slot
+switch that reconnects everybody anyway. It would need a format for connections and unwritten bytes that stays compatible
+across versions, and a program that fails after it took the connections over could not go back to the old one.
 
 Why not two hubs serving at once (that gateway's parallel switch): the hub has many things that can only exist once at a time: machine connections, assistant processes, bots, connectors, extensions, and database migrations.
 Old and new coexist only during the standby self-check, with a 1–2 second hold at handover. Measured (NAS, 2026-11-06): one switch took 0.68 seconds, with 607 requests across 4 concurrent streams during it and 0 failures.
@@ -293,7 +330,12 @@ The shared client approach (done on web and Android; for iOS / Mac see the issue
   reconnect. A planned `node.restarting` announcement avoids failure backoff on the old path; interruptions of the initial engine/node.info handshake retry within
   its existing 40-second budget instead of producing an immediate offline report. Only an explicit pre-execution `node_restarting` refusal or a call suspended
   before writing can retry; writes whose result is unknown cannot. A node still absent after the existing grace is genuinely offline. Persona Link computers
-  retain their immediate-offline behavior when their link leaves.
+  retain their immediate-offline behavior when their link leaves. When the manager itself stops for planned maintenance, its links receive 1001; a Link that
+  finds the hub answering `assistant_offline` while waiting for that manager retries on a short bounded schedule until the manager is back; after 15 minutes
+  of one uninterrupted outage it returns to the ordinary exponential backoff, so a long hub outage does not keep every laptop retrying every second. A node-stream handshake is also a fresh connection: if it times out while new
+  connections are being lost, the manager retries that handshake inside its existing connect budget instead of marking the path unavailable and waiting out
+  path backoff; TCP connection setup is bounded to 2 seconds and replaced with a fresh source port, while the later
+  TLS/WebSocket handshake keeps its original timeout.
 - A resident reload passes the attach listener and run lock through exec, so the same socket stays listening and reconnects queue in its backlog.
   Idle-process shutdown happens before that handover, not during its transport gap. Relays also retain the previous bounded refusal/missing-socket retry for older
   resident nodes; without a socket file (no resident node installed) they serve the connection themselves, as before.

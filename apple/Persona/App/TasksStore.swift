@@ -1847,7 +1847,7 @@ final class TasksStore {
     }
 
     @discardableResult
-    func start(_ plan: TaskPlan, edits: [PlanTask]? = nil, remember: Bool = false, scheduleGrant: Bool = false,
+    func start(_ plan: TaskPlan, edits: [PlanTask]? = nil, remember: Bool = false,
                permissions: [TaskPermissionPreview]? = nil, startReadyOnly: Bool = false, confirmUnverified: [Int] = [],
                skipIndices: [Int] = [], allowOverlapIndices: [Int] = [],
                api injected: APIClient? = nil) async -> PlanStartResult {
@@ -1858,7 +1858,7 @@ final class TasksStore {
         busyPlans.insert(plan.id)
         defer { if generation == ticket { busyPlans.remove(plan.id) } }
         do {
-            var started = try await api.startPlan(plan.id, edits: edits, remember: remember, scheduleGrant: scheduleGrant,
+            var started = try await api.startPlan(plan.id, edits: edits, remember: remember,
                                                   permissions: permissions, startReadyOnly: startReadyOnly,
                                                   confirmUnverified: confirmUnverified,
                                                   skipIndices: skipIndices,

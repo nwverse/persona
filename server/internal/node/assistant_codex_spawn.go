@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexspare"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -115,6 +117,10 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		writePolicy = n.writes().Launch(context.Background(), id, execution.Execution)
 	}
 	args := n.codexAssistantArgs(key, !writePolicy.IsZero())
+	guest, _, _, _, _ := n.guests(nil).Resolve(id, cwd)
+	if writePolicy.IsZero() && !visitor && !guest && !execution.IsRouter() && !n.sessionFlags().Router(id) && procOrigin != originInbox && n.commandLink().HasCommandGates(context.Background()) {
+		args = append(args, codexhooks.GateArgs(n.codexBoundaryCommand(key))...)
+	}
 	if visitor {
 		args = agentexec.VisitorCodexArgs(n.bin, n.dir, firstNonEmpty(visitorID, id, key), true)
 	}
@@ -158,12 +164,12 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if processExecution.IsRouter() || n.sessionFlags().Router(id) {
 		processExecution.SessionProfile = assistantwire.SessionProfileRouter
 	}
-	p, err := n.startPrepared(context.Background(), id, cwd, launcher, nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: agent, Cmd: cmd,
+	p, err := n.seat().StartPrepared(context.Background(), id, cwd, launcher, spare, nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: agent, Cmd: cmd,
 		Fingerprint: n.executionFingerprint(launcher, processExecution), ProcKey: n.processKey(launcher, processExecution),
 		CatalogDigest: catalog, CodexRoutine: nodeassistant.CodexRoutineScope(processExecution.Execution, firstNonEmpty(mode, n.codexPermissionMode(id))),
-		WritePolicy: writePolicy, Categories: categories.Value, CategoriesKnown: categories.Known, Origin: procOrigin, Visitor: visitor},
+		WritePolicy: writePolicy, Categories: categories.Value, CategoriesKnown: categories.Known, Origin: procOrigin, Guest: guest, Visitor: visitor},
 		processExecution.Execution, processExecution.opening, runner,
-		assistantCodexStart{n: n, id: id, root: root, resume: resume, spare: spare, main: execution.IsMain, startup: startup, timing: timing, proc: &proc}).
+		assistantCodexStart{n: n, id: id, root: root, resume: resume, main: execution.IsMain, startup: startup, timing: timing, proc: &proc}).
 		Resumes(resume).Holds(releaseGates).AsAppServer(agentexec.CodexLink{Key: key, VisitorID: agentexec.VisitorID(visitorID), MemDir: memDir,
 		ResumeHome: source.Home(), ResumeThread: source.Thread(), ResumePath: source.Path()}, nameGates))
 	started = p != nil
@@ -176,12 +182,12 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 
 // assistantCodexStart is what a start of an app-server changes on n outside its process.
 type assistantCodexStart struct {
-	n                   *Node
-	id, root            string // the conversation, "" for a new one; its workspace as Codex gets it
-	resume, spare, main bool
-	startup             codexThreadOptions
-	timing              telemetry.NodeSendTiming
-	proc                *atomic.Pointer[nodeassistant.Process] // whose record its runner's end removes (codexRunnerRetire)
+	n            *Node
+	id, root     string // the conversation, "" for a new one; its workspace as Codex gets it
+	resume, main bool
+	startup      codexThreadOptions
+	timing       telemetry.NodeSendTiming
+	proc         *atomic.Pointer[nodeassistant.Process] // whose record its runner's end removes (codexRunnerRetire)
 }
 
 func (s assistantCodexStart) Launched(string, *nodeassistant.Runner) {
@@ -190,11 +196,7 @@ func (s assistantCodexStart) Launched(string, *nodeassistant.Runner) {
 
 func (s assistantCodexStart) Installed(p *nodeassistant.Process) {
 	s.proc.Store(p)
-	s.n.mu.Lock()
-	s.n.processes.Register("", p.Codex().StartedWith().Key, p)
-	s.n.mu.Unlock()
-	s.n.seat().Connects(p)
-	p.Lives()
+
 }
 
 func (s assistantCodexStart) OpenThread(p *nodeassistant.Process) error {
@@ -209,8 +211,8 @@ func (s assistantCodexStart) OpenThread(p *nodeassistant.Process) error {
 	return err
 }
 
-func (s assistantCodexStart) ThreadOpened(p *nodeassistant.Process) {
-	if !s.spare && s.n.publishSession(p) && p.StartedWith().Agent == "codex" { // with its thread id, a new thread's too (write_boundary_starts.go)
+func (s assistantCodexStart) Published(p *nodeassistant.Process) {
+	if p.StartedWith().Agent == "codex" { // with its thread id, a new thread's too (write_boundary_starts.go)
 		s.n.recordWriteBoundaryStart(p.ID(), s.main, p.Origin() == originInbox, p.StartedWith().WritePolicy)
 	}
 }
@@ -235,20 +237,14 @@ func (n *Node) realDir(dir string) string {
 	return real
 }
 
-// codexSparePort is one send's access to the node primitives codexspare needs
-// to reconcile a fresh Codex cold start after a recycled adopted spare.
-type codexSparePort struct{ n *Node }
-
-func (p codexSparePort) AbandonFreshStart(id string) {
-	p.n.state.AbandonStart(id)
-	p.n.mu.Lock()
-	p.n.localTranscripts.Paths().Delete(id)
-	p.n.settings.Delete(id)
-	p.n.mu.Unlock()
-	p.n.ultracodeBook.Forget(id)
+func (n *Node) abandonFreshStart(id string) {
+	n.state.AbandonStart(id)
+	n.mu.Lock()
+	n.localTranscripts.Paths().Delete(id)
+	n.settings.Delete(id)
+	n.mu.Unlock()
+	n.ultracodeBook.Forget(id)
 }
-
-func (p codexSparePort) Lock(id string) func() { return p.n.assistantExec().Life().Take(id) }
 
 // codexCommandDeps adapts the node's launcher registry and shell lookup to
 // the Codex command builder.
@@ -274,4 +270,19 @@ func (d codexCommandDeps) LaunchArgv(provider proto.ManagedLauncher, args []stri
 func (d codexCommandDeps) ShellFlag(shell string) string { return shellFlag(shell) }
 func (d codexCommandDeps) AppServerScript(launcher string) string {
 	return d.n.codexAppServerScript(launcher)
+}
+
+func (n *Node) coldAssistantID(resume bool, agent, id string) string {
+	start, abandoned := codexspare.BeforeColdStart(resume, agent, id)
+	if abandoned != "" {
+		n.abandonFreshStart(abandoned)
+	}
+	return start
+}
+
+func spawnedAssistantID(p *nodeassistant.Process, id, locked string) (string, bool) {
+	if id == "" {
+		id = p.ID()
+	}
+	return id, codexspare.NeedsFinalLock(locked, id)
 }

@@ -15,6 +15,11 @@ import {
   type AwaitingStepCandidate,
 } from "./approval-wait";
 import {
+  REPIN_AT_BOTTOM,
+  decideEmbeddedResizeSettle,
+  type EmbeddedResizeSettle,
+} from "./disclosure";
+import {
   canAutoLoadEarlier,
   canPinEndInLayout,
   createScrollWriterState,
@@ -1095,5 +1100,267 @@ describe("real Web UX state machines (MBT)", () => {
     expect(coverage.scrollReleaseComplete).toBeGreaterThan(0);
     expect(coverage.offscreenResizes).toBeGreaterThan(0);
     expect(coverage.nonScrollableShrinks).toBeGreaterThan(0);
+  });
+
+  it("model-checks embedded resize settle invariants (0px delayed jump, bottom-only silent resume, navigation priority)", () => {
+    type SettleAction =
+      | { kind: "embed_resize"; deltaHeight: number }
+      | { kind: "timer_settle" }
+      | { kind: "reader_scroll"; deltaTop: number }
+      | { kind: "start_navigation"; keepPendingTimer?: boolean }
+      | { kind: "end_navigation" }
+      | { kind: "jump_to_bottom" };
+
+    interface SettleState {
+      atEnd: boolean;
+      anchored: boolean;
+      resizeWasAtEnd: boolean;
+      detachedByResize: boolean;
+      readerMoved: boolean;
+      navigationActive: boolean;
+      scrollHeight: number;
+      scrollTop: number;
+      clientHeight: number;
+    }
+
+    interface SettleObserved {
+      kind: SettleAction["kind"];
+      scrollTopBefore: number;
+      scrollTopAfter: number;
+      outcome?: EmbeddedResizeSettle;
+      atEndAfter: boolean;
+      navigationActiveAfter: boolean;
+    }
+
+    const DELTAS = [-110, -84, -40, 40, 84, 96, 100, 260] as const;
+    const SCROLL_DELTAS = [-300, -80, 40, 120] as const;
+
+    const model: MbtModel<SettleState, SettleAction, SettleObserved> = {
+      name: "embedded-resize-settle",
+      initial: () => ({
+        atEnd: true,
+        anchored: false,
+        resizeWasAtEnd: false,
+        detachedByResize: false,
+        readerMoved: false,
+        navigationActive: false,
+        scrollHeight: 2000,
+        scrollTop: 1200,
+        clientHeight: 800,
+      }),
+      actions: (_state, rng) => [
+        { kind: "embed_resize", deltaHeight: rng.pick(DELTAS) },
+        { kind: "timer_settle" },
+        { kind: "reader_scroll", deltaTop: rng.pick(SCROLL_DELTAS) },
+        { kind: "start_navigation", keepPendingTimer: rng.bool(0.5) },
+        { kind: "end_navigation" },
+        { kind: "jump_to_bottom" },
+      ],
+      step: (state, action) => {
+        const scrollTopBefore = state.scrollTop;
+        if (action.kind === "embed_resize") {
+          const nextHeight = Math.max(state.clientHeight + 200, state.scrollHeight + action.deltaHeight);
+          const nextTop = Math.min(state.scrollTop, Math.max(0, nextHeight - state.clientHeight));
+          if (state.navigationActive) {
+            const next = { ...state, scrollHeight: nextHeight, scrollTop: nextTop };
+            return {
+              state: next,
+              observed: {
+                kind: action.kind,
+                scrollTopBefore,
+                scrollTopAfter: next.scrollTop,
+                atEndAfter: next.atEnd,
+                navigationActiveAfter: next.navigationActive,
+              },
+            };
+          }
+          const was = state.atEnd || state.resizeWasAtEnd || state.detachedByResize;
+          const next: SettleState = {
+            ...state,
+            atEnd: false,
+            anchored: true,
+            resizeWasAtEnd: was,
+            readerMoved: false,
+            scrollHeight: nextHeight,
+            scrollTop: nextTop,
+          };
+          return {
+            state: next,
+            observed: {
+              kind: action.kind,
+              scrollTopBefore,
+              scrollTopAfter: next.scrollTop,
+              atEndAfter: next.atEnd,
+              navigationActiveAfter: next.navigationActive,
+            },
+          };
+        }
+        if (action.kind === "timer_settle") {
+          if (!state.anchored) {
+            return {
+              state,
+              observed: {
+                kind: action.kind,
+                scrollTopBefore,
+                scrollTopAfter: state.scrollTop,
+                atEndAfter: state.atEnd,
+                navigationActiveAfter: state.navigationActive,
+              },
+            };
+          }
+          const gap = Math.max(0, state.scrollHeight - state.scrollTop - state.clientHeight);
+          const outcome = decideEmbeddedResizeSettle(
+            state.resizeWasAtEnd,
+            state.readerMoved,
+            gap,
+            state.navigationActive,
+          );
+          let next: SettleState = { ...state, anchored: false, resizeWasAtEnd: false };
+          if (outcome === 1) {
+            next = { ...next, atEnd: true, detachedByResize: false };
+          } else if (outcome === 2 && !next.atEnd) {
+            next = { ...next, atEnd: false, detachedByResize: !state.readerMoved };
+          }
+          return {
+            state: next,
+            observed: {
+              kind: action.kind,
+              scrollTopBefore,
+              scrollTopAfter: next.scrollTop,
+              outcome,
+              atEndAfter: next.atEnd,
+              navigationActiveAfter: next.navigationActive,
+            },
+          };
+        }
+        if (action.kind === "reader_scroll") {
+          const maxTop = Math.max(0, state.scrollHeight - state.clientHeight);
+          const nextTop = Math.max(0, Math.min(maxTop, state.scrollTop + action.deltaTop));
+          const gap = maxTop - nextTop;
+          const next: SettleState = {
+            ...state,
+            anchored: false,
+            resizeWasAtEnd: false,
+            detachedByResize: false,
+            readerMoved: true,
+            navigationActive: false,
+            scrollTop: nextTop,
+            atEnd: action.deltaTop > 0 && gap < 100 ? true : action.deltaTop < 0 ? false : state.atEnd,
+          };
+          return {
+            state: next,
+            observed: {
+              kind: action.kind,
+              scrollTopBefore,
+              scrollTopAfter: next.scrollTop,
+              atEndAfter: next.atEnd,
+              navigationActiveAfter: next.navigationActive,
+            },
+          };
+        }
+        if (action.kind === "start_navigation") {
+          const next: SettleState = {
+            ...state,
+            atEnd: false,
+            anchored: action.keepPendingTimer ? state.anchored : false,
+            resizeWasAtEnd: action.keepPendingTimer ? state.resizeWasAtEnd : false,
+            detachedByResize: false,
+            navigationActive: true,
+          };
+          return {
+            state: next,
+            observed: {
+              kind: action.kind,
+              scrollTopBefore,
+              scrollTopAfter: next.scrollTop,
+              atEndAfter: next.atEnd,
+              navigationActiveAfter: next.navigationActive,
+            },
+          };
+        }
+        if (action.kind === "end_navigation") {
+          const next: SettleState = { ...state, navigationActive: false };
+          return {
+            state: next,
+            observed: {
+              kind: action.kind,
+              scrollTopBefore,
+              scrollTopAfter: next.scrollTop,
+              atEndAfter: next.atEnd,
+              navigationActiveAfter: next.navigationActive,
+            },
+          };
+        }
+        const maxTop = Math.max(0, state.scrollHeight - state.clientHeight);
+        const next: SettleState = {
+          ...state,
+          atEnd: true,
+          anchored: false,
+          resizeWasAtEnd: false,
+          detachedByResize: false,
+          readerMoved: false,
+          navigationActive: false,
+          scrollTop: maxTop,
+        };
+        return {
+          state: next,
+          observed: {
+            kind: action.kind,
+            scrollTopBefore,
+            scrollTopAfter: next.scrollTop,
+            atEndAfter: next.atEnd,
+            navigationActiveAfter: next.navigationActive,
+          },
+        };
+      },
+      invariants: ({ stateBefore, action, observed }) => {
+        const problems: string[] = [];
+        if (action.kind === "timer_settle") {
+          // Core U4 invariant: delayed timer settlement must NEVER rewrite scrollTop (0px drift).
+          if (observed.scrollTopAfter !== observed.scrollTopBefore) {
+            problems.push(`timer_settle drifted scrollTop: ${observed.scrollTopBefore} -> ${observed.scrollTopAfter}`);
+          }
+          if (stateBefore.navigationActive && observed.outcome !== undefined && observed.outcome !== 0) {
+            problems.push(`timer_settle hijacked active navigation with outcome ${observed.outcome}`);
+          }
+          const gap = Math.max(0, stateBefore.scrollHeight - stateBefore.scrollTop - stateBefore.clientHeight);
+          if (observed.outcome === 1 && gap > REPIN_AT_BOTTOM) {
+            problems.push(`timer_settle resumed following while gap=${gap} > REPIN_AT_BOTTOM (${REPIN_AT_BOTTOM})`);
+          }
+          if (observed.outcome === 1 && stateBefore.readerMoved) {
+            problems.push("timer_settle resumed following despite reader movement");
+          }
+        }
+        return problems;
+      },
+    };
+
+    const coverage = {
+      resumedAtBottom: 0,
+      stayedReadingSmallGrowth: 0,
+      ignoredDuringNav: 0,
+      steps: 0,
+    };
+    for (let i = 0; i < 100; i++) {
+      const seed = 5000 + i;
+      const result = runMbt(model, seed, { steps: 40 });
+      expect(result.ok, `seed ${seed}: ${result.violation?.message ?? ""}`).toBe(true);
+      for (const step of result.steps) {
+        coverage.steps++;
+        if (step.action.kind === "timer_settle" && step.observed.outcome !== undefined) {
+          const gap = Math.max(0, step.stateBefore.scrollHeight - step.stateBefore.scrollTop - step.stateBefore.clientHeight);
+          if (step.observed.outcome === 1) coverage.resumedAtBottom++;
+          else if (step.observed.outcome === 2 && gap > REPIN_AT_BOTTOM && gap <= 100) {
+            coverage.stayedReadingSmallGrowth++;
+          } else if (step.observed.outcome === 0 && step.stateBefore.navigationActive) {
+            coverage.ignoredDuringNav++;
+          }
+        }
+      }
+    }
+    expect(coverage.steps).toBe(4000);
+    expect(coverage.resumedAtBottom).toBeGreaterThan(0);
+    expect(coverage.stayedReadingSmallGrowth).toBeGreaterThan(0);
+    expect(coverage.ignoredDuringNav).toBeGreaterThan(0);
   });
 });

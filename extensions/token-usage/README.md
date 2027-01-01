@@ -45,6 +45,18 @@ Every budget also reports how the current period is going at the average pace so
 
 ## The assistant
 
+For “Did my usage double over the last seven days?”, call `usage_summary` with
+`{"range":"7d","include_coverage":true}`. If the previous seven days have records
+on only one date, mention that alongside the totals. Today is still in progress.
+
+For any summary, `coverage.current` describes the dates behind `total`.
+`coverage.previous` appears only when the summary includes `before`.
+Each period gives inclusive `start_date` and `end_date` in `coverage.time_zone`,
+the distinct `recorded_days` and a chronological list of `dates_without_records`.
+The same filters apply to counts and dates. A date with requests and zero tokens
+counts once, even across computers. An empty list means every date had a matching
+record. Records may still be incomplete. Omit `include_coverage` for the usual reply.
+
 For “Which model used the most tokens yesterday?”, call `usage_summary` with
 `{"range":"yesterday","group_by":"model"}`. Use `usage_top` with the same range
 for a short list. Both use the previous calendar date in the reporting time zone.

@@ -7,10 +7,14 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.api.CoreTaskContent
+import persona.core.contracts.api.CoreTaskDetail
+import persona.core.contracts.api.CoreTaskDetailRow
 import persona.core.contracts.generated.ConversationID
 import persona.core.contracts.generated.CoreTaskPhase
 import persona.core.contracts.generated.TaskID
@@ -37,6 +41,7 @@ import persona.core.contracts.generated.TodoID
 import persona.core.contracts.generated.TodoRepositoryID
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
+import persona.core.designsystem.Status
 
 class TaskWorkspaceModelsTest {
     private fun summary(id: String, title: String, phase: CoreTaskPhase = CoreTaskPhase.Working) = TaskSummary(
@@ -312,470 +317,1001 @@ class TaskWorkspaceModelsTest {
         )
     }
 
-    @Test
-    fun okrPresentationValidationEnforcesAtomicWholeViewDegradation() {
-        val validTable = TaskWorkspaceJson.parseToJsonElement(
-            """
-            {
-              "title": "Coverage",
-              "fallback": "Coverage rows 1-2 of 2",
-              "sections": [
-                {
-                  "key": "facts",
-                  "title": "Coverage",
-                  "items": [
-                    {
-                      "type": "table",
-                      "columns": [{"title": "Package"}, {"title": "Score"}],
-                      "rows": [["core", "92%"], ["ui", "88%"]]
-                    }
-                  ]
-                }
-              ]
-            }
-            """.trimIndent(),
-        ) as JsonObject
-        val validResult = TaskWorkspaceOkrProjection.validatePresentationView(validTable)
-        assertNotNull(validResult.view)
-        assertNull(validResult.degradeReason)
-        assertEquals("Coverage rows 1-2 of 2", validResult.fallback)
-        // Redundant section title matching root title is deduplicated.
-        assertNull(validResult.view?.sections?.single()?.title)
-
-        // Unsupported component alongside a valid component degrades the entire view atomically.
-        val mixedUnsupported = TaskWorkspaceJson.parseToJsonElement(
-            """
-            {
-              "title": "Mixed",
-              "fallback": "Plain summary fallback",
-              "sections": [
-                {
-                  "items": [
-                    {"type": "text", "text": "Supported"},
-                    {"type": "future_widget", "text": "Unsupported"}
-                  ]
-                }
-              ]
-            }
-            """.trimIndent(),
-        ) as JsonObject
-        val mixedResult = TaskWorkspaceOkrProjection.validatePresentationView(mixedUnsupported)
-        assertNull(mixedResult.view)
-        assertEquals(OkrPresentationDegradeReason.UnsupportedComponent, mixedResult.degradeReason)
-        assertEquals("Plain summary fallback", mixedResult.fallback)
-
-        // Forbidden active keys ($expr / action) degrade atomically.
-        val activePayload = TaskWorkspaceJson.parseToJsonElement(
-            """
-            {
-              "title": "Active",
-              "fallback": "Safe text fallback",
-              "sections": [
-                {
-                  "items": [
-                    {"type": "row", "title": "Row", "action": {"id": "mutate"}}
-                  ]
-                }
-              ]
-            }
-            """.trimIndent(),
-        ) as JsonObject
-        val activeResult = TaskWorkspaceOkrProjection.validatePresentationView(activePayload)
-        assertNull(activeResult.view)
-        assertEquals("Safe text fallback", activeResult.fallback)
-
-        // Fail-closed: malformed hidden section also triggers whole-view degradation.
-        val malformedHidden = TaskWorkspaceJson.parseToJsonElement(
-            """
-            {
-              "title": "Hidden malformed",
-              "fallback": "Fallback for malformed hidden",
-              "sections": [
-                {"visible": false, "items": "not-an-array"},
-                {"items": [{"type": "text", "text": "Visible"}]}
-              ]
-            }
-            """.trimIndent(),
-        ) as JsonObject
-        val hiddenResult = TaskWorkspaceOkrProjection.validatePresentationView(malformedHidden)
-        assertNull(hiddenResult.view)
-        assertEquals("Fallback for malformed hidden", hiddenResult.fallback)
-
-        // Null view payload degrades with MissingPayload.
-        val missing = TaskWorkspaceOkrProjection.validatePresentationView(null)
-        assertNull(missing.view)
-        assertEquals(OkrPresentationDegradeReason.MissingPayload, missing.degradeReason)
-    }
+    private fun snapshotWire(
+        directionId: String = "dir_1",
+        okrEnabled: Boolean = true,
+        metricsEnabled: Boolean = false,
+        legacyChanged: Boolean = false,
+        linkedTaskIds: List<String> = listOf("task_a"),
+        keyResults: List<OkrKeyResultWire> = listOf(
+            OkrKeyResultWire(
+                id = "kr_1",
+                title = "P95 under 400ms",
+                scale = "0-100%",
+                status = "met",
+                criteria = listOf("Benchmark passes"),
+                linkedTaskIds = linkedTaskIds,
+            ),
+        ),
+        notes: Map<String, OkrNotePageWire> = mapOf(
+            "kr_1" to OkrNotePageWire(
+                items = listOf(
+                    OkrProgressNoteWire(id = "n_1", krId = "kr_1", text = "First"),
+                    OkrProgressNoteWire(id = "n_2", krId = "kr_1", text = "Second"),
+                ),
+                nextCursor = "cursor_notes",
+            ),
+        ),
+        metrics: DirectionMetricsWire? = null,
+        points: Map<String, OkrPointPageWire> = emptyMap(),
+    ): DirectionOkrSnapshotWire = DirectionOkrSnapshotWire(
+        directionId = directionId,
+        okr = if (okrEnabled) {
+            DirectionOkrWire(
+                directionId = directionId,
+                enabled = true,
+                objective = "Cut latency",
+                keyResults = keyResults,
+            )
+        } else {
+            null
+        },
+        notes = notes,
+        metrics = metrics,
+        points = points,
+        legacyChanged = legacyChanged,
+    )
 
     @Test
-    fun okrPaginationRangeDriftDetectionAndServerScalarFormatting() {
-        val page1 = OkrPresentationViewWire(
-            status = OkrPresentationStatus.Active,
-            layoutRevision = 2L,
-            contractFingerprint = "fp_a",
-            observationId = "obs_1",
-            factDigest = "dig_1",
-            kind = OkrPresentationKind.Table,
-            page = 1,
-            pageSize = 100,
-            totalRows = 144,
-            hasMore = true,
+    fun okrMapperPreservesZeroAndDropsMalformedEntries() {
+        val wire = DirectionOkrSnapshotWire(
+            directionId = "d1",
+            okr = DirectionOkrWire(
+                enabled = true,
+                keyResults = listOf(
+                    OkrKeyResultWire(id = "", title = ""),
+                    OkrKeyResultWire(id = "kr_x", title = "Keep", status = "future_status"),
+                ),
+            ),
+            metrics = DirectionMetricsWire(
+                enabled = true,
+                metrics = listOf(
+                    OkrMetricWire(id = "m1", title = "Zero baseline", baseline = 0.0, target = 0.0),
+                ),
+            ),
+            points = mapOf(
+                "m1" to OkrPointPageWire(
+                    items = listOf(OkrMetricPointWire(id = "p1", metricId = "m1", value = 0.0)),
+                ),
+            ),
         )
-        val range1 = TaskWorkspaceOkrProjection.computePageRange(page1)
-        assertEquals(1, range1.startRow)
-        assertEquals(100, range1.endRow)
-        assertEquals(2, range1.totalPages)
-        assertFalse(range1.isCompleteScope)
-        assertFalse(range1.hasPrev)
-        assertTrue(range1.hasNext)
+        val mapped = OkrMapper.snapshot(wire)
+        assertEquals(1, mapped.okr?.keyResults?.size)
+        assertEquals(OkrKrStatus.Unknown, mapped.okr?.keyResults?.single()?.status)
+        assertEquals(0.0, mapped.metrics?.metrics?.single()?.baseline ?: Double.NaN, 0.0)
+        assertEquals(0.0, mapped.metrics?.metrics?.single()?.target ?: Double.NaN, 0.0)
+        assertEquals(0.0, mapped.points["m1"]?.items?.single()?.value ?: Double.NaN, 0.0)
 
-        val anchor = requireNotNull(TaskWorkspaceOkrProjection.extractAnchor(page1))
-        assertNull(TaskWorkspaceOkrProjection.detectDrift(anchor, page1.copy(page = 2, hasMore = false)))
-        assertEquals(
-            OkrPresentationDriftKind.SnapshotChanged,
-            TaskWorkspaceOkrProjection.detectDrift(anchor, page1.copy(observationId = "obs_2")),
-        )
-        assertEquals(
-            OkrPresentationDriftKind.SnapshotChanged,
-            TaskWorkspaceOkrProjection.detectDrift(anchor, page1.copy(factDigest = "dig_2")),
-        )
-        assertEquals(
-            OkrPresentationDriftKind.LayoutChanged,
-            TaskWorkspaceOkrProjection.detectDrift(anchor, page1.copy(layoutRevision = 3L)),
-        )
-        assertEquals(
-            OkrPresentationDriftKind.LayoutChanged,
-            TaskWorkspaceOkrProjection.detectDrift(anchor, page1.copy(status = OkrPresentationStatus.ContractChanged)),
-        )
-
-        // Server progress ratio is formatted as provided; missing ratio never fabricates a number.
-        assertEquals("80%", TaskWorkspaceOkrProjection.formatServerProgressPercent(0.8))
-        assertNull(TaskWorkspaceOkrProjection.formatServerProgressPercent(null))
-        assertNull(TaskWorkspaceOkrProjection.formatServerProgressPercent(Double.NaN))
-
-        // Missing measurement with configured baseline must hide current/delta fallback while keeping baseline.
-        val configuredMetric = OkrMetricSpecWire(
-            id = "m_p95",
-            title = "Cold start P95",
-            unit = "ms",
-            baseline = 640.0,
-            target = 400.0,
-        )
-        val missingWithBaseline = OkrSeriesStateWire(
-            series = OkrMetricSeriesWire(id = "s_1", rawRole = "primary"),
-            baseline = 640.0,
-            current = 640.0,
-            netChange = 0.0,
-            rawMeasurementTrust = "missing",
-            rawTargetStatus = "no_measurement",
-            rawFreshnessState = "missing",
-        )
-        assertFalse(TaskWorkspaceOkrProjection.hasCurrentMeasurement(missingWithBaseline))
-        assertTrue(TaskWorkspaceOkrProjection.hasBaselineValue(configuredMetric, missingWithBaseline))
-        assertEquals("—", TaskWorkspaceOkrProjection.formatCurrentValue(missingWithBaseline, "ms", java.util.Locale.US))
-        assertEquals("640 ms", TaskWorkspaceOkrProjection.formatBaselineValue(configuredMetric, missingWithBaseline, "ms", java.util.Locale.US))
-        assertEquals("—", TaskWorkspaceOkrProjection.formatNetChange(configuredMetric, missingWithBaseline, "ms", java.util.Locale.US))
-
-        // Missing measurement without configured baseline must hide zero fallback for baseline as well.
-        val unconfiguredMetric = OkrMetricSpecWire(id = "m_raw", title = "Errors", unit = null, baseline = null, target = 0.0)
-        val missingNoBaseline = OkrSeriesStateWire(
-            series = OkrMetricSeriesWire(id = "s_2", rawRole = "primary"),
-            baseline = 0.0,
-            current = 0.0,
-            netChange = 0.0,
-            rawMeasurementTrust = "missing",
-            rawTargetStatus = "no_baseline",
-            rawFreshnessState = "missing",
-        )
-        assertFalse(TaskWorkspaceOkrProjection.hasCurrentMeasurement(missingNoBaseline))
-        assertFalse(TaskWorkspaceOkrProjection.hasBaselineValue(unconfiguredMetric, missingNoBaseline))
-        assertEquals("—", TaskWorkspaceOkrProjection.formatCurrentValue(missingNoBaseline, null, java.util.Locale.US))
-        assertEquals("—", TaskWorkspaceOkrProjection.formatBaselineValue(unconfiguredMetric, missingNoBaseline, null, java.util.Locale.US))
-        assertEquals("—", TaskWorkspaceOkrProjection.formatNetChange(unconfiguredMetric, missingNoBaseline, null, java.util.Locale.US))
-
-        // Untrusted series with no valid current observation hides fallback; untrusted after a valid observation keeps last valid reading.
-        val untrustedNoObs = OkrSeriesStateWire(
-            series = OkrMetricSeriesWire(id = "s_3", rawRole = "primary"),
-            baseline = 640.0,
-            current = 640.0,
-            netChange = 0.0,
-            rawMeasurementTrust = "untrusted",
-            rawTargetStatus = "not_configured",
-            rawFreshnessState = "missing",
-        )
-        assertFalse(TaskWorkspaceOkrProjection.hasCurrentMeasurement(untrustedNoObs))
-        assertEquals("—", TaskWorkspaceOkrProjection.formatCurrentValue(untrustedNoObs, "ms", java.util.Locale.US))
-
-        val untrustedAfterValid = OkrSeriesStateWire(
-            series = OkrMetricSeriesWire(id = "s_4", rawRole = "primary"),
-            baseline = 640.0,
-            current = 510.0,
-            netChange = -130.0,
-            rawMeasurementTrust = "untrusted",
-            rawTargetStatus = "not_achieved",
-            currentObservationId = "obs_prev_valid",
-            lastMeasuredAt = "2026-12-20T00:00:00Z",
-            rawFreshnessState = "stale",
-        )
-        assertTrue(TaskWorkspaceOkrProjection.hasCurrentMeasurement(untrustedAfterValid))
-        assertEquals("510 ms", TaskWorkspaceOkrProjection.formatCurrentValue(untrustedAfterValid, "ms", java.util.Locale.US))
-
-        // Server-omitted current and net_change decode to null and show no-data placeholders while keeping baseline.
-        val omittedWire = TaskWorkspaceJson.decodeFromString(
-            OkrSeriesStateWire.serializer(),
-            """
-            {
-              "series": { "id": "s_omitted", "role": "primary" },
-              "baseline": 640.0,
-              "measurement_trust": "missing",
-              "target_status": "no_measurement",
-              "freshness_state": "missing"
-            }
-            """.trimIndent(),
-        )
-        assertNull(omittedWire.current)
-        assertNull(omittedWire.netChange)
-        assertFalse(TaskWorkspaceOkrProjection.hasCurrentMeasurement(omittedWire))
-        assertEquals("—", TaskWorkspaceOkrProjection.formatCurrentValue(omittedWire, "ms", java.util.Locale.US))
-        assertEquals("640 ms", TaskWorkspaceOkrProjection.formatBaselineValue(configuredMetric, omittedWire, "ms", java.util.Locale.US))
-        assertEquals("—", TaskWorkspaceOkrProjection.formatNetChange(configuredMetric, omittedWire, "ms", java.util.Locale.US))
-
-        // Definition-migration fallback without a backing observation hides baseline/zero fallback even without a target.
-        val migrationNoObs = OkrSeriesStateWire(
-            series = OkrMetricSeriesWire(id = "s_mig_none", rawRole = "primary"),
-            baseline = 640.0,
-            current = 640.0,
-            netChange = 0.0,
-            rawMeasurementTrust = "definition_changed",
-            rawTargetStatus = "not_configured",
-            rawFreshnessState = "missing",
-        )
-        assertFalse(TaskWorkspaceOkrProjection.hasCurrentMeasurement(migrationNoObs))
-        assertEquals("—", TaskWorkspaceOkrProjection.formatCurrentValue(migrationNoObs, "ms", java.util.Locale.US))
-        assertEquals("—", TaskWorkspaceOkrProjection.formatNetChange(configuredMetric, migrationNoObs, "ms", java.util.Locale.US))
-
-        // Definition-changed series with an earlier comparable current observation keeps that valid reading.
-        val migrationWithObs = OkrSeriesStateWire(
-            series = OkrMetricSeriesWire(id = "s_mig_prev", rawRole = "primary"),
-            baseline = 640.0,
-            current = 520.0,
-            netChange = -120.0,
-            rawMeasurementTrust = "definition_changed",
-            rawTargetStatus = "incomparable",
-            currentObservationId = "obs_prev_v1",
-            rawFreshnessState = "fresh",
-        )
-        assertTrue(TaskWorkspaceOkrProjection.hasCurrentMeasurement(migrationWithObs))
-        assertEquals("520 ms", TaskWorkspaceOkrProjection.formatCurrentValue(migrationWithObs, "ms", java.util.Locale.US))
-
-        // Order-only ledger (trusted measurement without timestamps) still displays current value.
-        val orderOnlyTrusted = OkrSeriesStateWire(
-            series = OkrMetricSeriesWire(id = "s_5", rawRole = "primary"),
-            baseline = 640.0,
-            current = 480.0,
-            netChange = -160.0,
-            rawMeasurementTrust = "trusted",
-            rawTargetStatus = "not_achieved",
-            currentObservationId = "obs_order_1",
-            rawFreshnessState = "missing",
-        )
-        assertTrue(TaskWorkspaceOkrProjection.hasCurrentMeasurement(orderOnlyTrusted))
-        assertEquals("480 ms", TaskWorkspaceOkrProjection.formatCurrentValue(orderOnlyTrusted, "ms", java.util.Locale.US))
-    }
-
-    @Test
-    fun modelOkrOptInPagingDriftReloadAndDirectionAccountSwitchClearing() = runTest {
-        val sampleViewJson = TaskWorkspaceJson.parseToJsonElement(
-            """{"title":"Facts","fallback":"Facts page","sections":[{"items":[{"type":"text","text":"Row"}]}]}""",
-        ) as JsonObject
-        val okrCalls = mutableListOf<Triple<String, WorkspaceOkrBoardQuery, String?>>()
-        var nextPage2ObservationId = "obs_1"
-
-        val fake = FakeTaskWorkspaceApi(board = sampleBoard()).apply {
-            okrHandler = { dirId, query, mgr ->
-                okrCalls += Triple(dirId, query, mgr)
-                val baseBoard = OkrBoardWire(
-                    directionId = dirId,
-                    tenureId = "ten_$dirId",
-                    controls = OkrControlsWire(uiVisible = true),
-                    metrics = listOf(
-                        OkrMetricBoardWire(
-                            metric = OkrMetricSpecWire(id = "m_$dirId", title = "Latency $dirId", unit = "ms"),
-                            primarySeriesId = "s_$dirId",
-                            series = listOf(
-                                OkrSeriesStateWire(
-                                    series = OkrMetricSeriesWire(id = "s_$dirId", rawRole = "primary"),
-                                    current = 120.0,
-                                    baseline = 200.0,
-                                    netChange = -80.0,
-                                    progressRatio = 0.8,
-                                    rawFreshnessState = "fresh",
-                                ),
-                            ),
+        val overview = OkrMapper.overview(
+            OkrOverviewResponseWire(
+                items = listOf(
+                    OkrOverviewItemWire(
+                        directionId = "dir_a",
+                        directionName = "",
+                        objective = "O",
+                        keyResults = listOf(
+                            OkrOverviewKeyResultWire(id = "k1", title = "KR", status = "partial"),
                         ),
                     ),
-                )
-                if (!query.presentation) {
-                    baseBoard
-                } else {
-                    val page = query.page ?: 1
-                    val obsId = if (page == 2) nextPage2ObservationId else "obs_1"
-                    baseBoard.copy(
-                        presentation = OkrPresentationViewWire(
-                            status = OkrPresentationStatus.Active,
-                            layoutRevision = 1L,
-                            observationId = obsId,
-                            factDigest = "dig_$obsId",
-                            kind = OkrPresentationKind.Table,
-                            page = page,
-                            pageSize = 100,
-                            totalRows = 144,
-                            hasMore = page == 1,
-                            view = sampleViewJson,
-                        ),
-                    )
-                }
-            }
-        }
+                    OkrOverviewItemWire(directionId = ""),
+                ),
+            ),
+        )
+        assertEquals(1, overview.size)
+        assertEquals("dir_a", overview.single().directionName)
+        assertEquals(OkrKrStatus.Partial, overview.single().keyResults.single().status)
+    }
 
-        val model = TaskWorkspaceModel(api = fake, accountScope = "acct_a", manager = "mgr_1")
-        model.selectDirection("dir_android")
+    @Test
+    fun tableMappingPreservesEmptyCellPositionsAndBlankHeadings() {
+        val table = OkrMapper.table(
+            OkrMetricTableWire(
+                title = "By day",
+                columns = listOf("", "P95"),
+                rows = listOf(listOf("", "42"), listOf("Mon", "")),
+            ),
+        )
+        assertEquals(listOf("", "P95"), table?.columns)
+        assertEquals(listOf(listOf("", "42"), listOf("Mon", "")), table?.rows)
 
-        // Default fetch must not request presentation=view, and detail remains collapsed.
-        assertEquals(1, okrCalls.size)
-        assertFalse(okrCalls[0].second.presentation)
-        assertFalse(model.state.value.okr.presentationExpanded)
-        assertEquals("dir_android", model.state.value.okr.directionId)
-        assertEquals("m_dir_android", model.state.value.okr.activeMetricBoard?.metric?.id)
+        // A wholly empty table is still dropped.
+        assertNull(OkrMapper.table(OkrMetricTableWire(columns = emptyList(), rows = emptyList())))
+    }
 
-        // Explicit expand requests presentation=view&page=1 and captures anchor.
-        model.toggleOkrPresentationExpanded()
-        assertTrue(model.state.value.okr.presentationExpanded)
-        assertEquals(2, okrCalls.size)
-        assertTrue(okrCalls[1].second.presentation)
-        assertEquals(1, okrCalls[1].second.page)
-        assertNull(okrCalls[1].second.observationId)
-        assertEquals("obs_1", model.state.value.okr.presentationAnchor?.observationId)
+    @Test
+    fun modelLoadsDirectionSnapshotAndClearsExpansionOnDirectionSwitch() = runTest {
+        val calls = mutableListOf<String>()
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                calls += dir
+                snapshotWire(dir)
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
 
-        // Paging to page 2 pins observation_id = obs_1.
-        model.goToOkrPresentationPage(2)
-        assertEquals(3, okrCalls.size)
-        assertEquals(2, okrCalls[2].second.page)
-        assertEquals("obs_1", okrCalls[2].second.observationId)
-        assertEquals(2, model.state.value.okr.presentation?.page)
-        assertNull(model.state.value.okr.presentationDrift)
+        model.selectDirection("dir_1")
+        assertEquals(listOf("dir_1"), calls)
+        val okr = model.state.value.okr
+        assertEquals("dir_1", okr.directionId)
+        assertTrue(okr.visible)
+        assertEquals("kr_1", okr.snapshot?.okr?.keyResults?.single()?.id)
+        assertTrue(okr.expandedKrIds.isEmpty())
 
-        // Snapshot drift during paging triggers drift banner instead of mixing batches.
-        nextPage2ObservationId = "obs_2"
-        model.goToOkrPresentationPage(2)
-        assertEquals(OkrPresentationDriftKind.SnapshotChanged, model.state.value.okr.presentationDrift)
+        model.toggleKrExpanded("kr_1")
+        assertTrue("kr_1" in model.state.value.okr.expandedKrIds)
 
-        // One-click reload latest clears drift and fetches page=1 without pinned observation_id.
-        model.reloadLatestOkrPresentation()
-        assertNull(model.state.value.okr.presentationDrift)
-        assertEquals(1, okrCalls.last().second.page)
-        assertNull(okrCalls.last().second.observationId)
-
-        // Switching direction synchronously clears old OKR presentation state before loading new direction.
-        model.selectDirection("dir_other")
-        assertEquals("dir_other", model.state.value.okr.directionId)
-        assertFalse(model.state.value.okr.presentationExpanded)
-        assertNull(model.state.value.okr.presentation)
-        assertNull(model.state.value.okr.presentationAnchor)
-
-        // Switching account/manager creates an isolated scopeKey with clean OKR state.
-        val switchedAccountModel = TaskWorkspaceModel(api = fake, accountScope = "acct_b", manager = "mgr_2")
-        assertTrue(switchedAccountModel.state.value.scopeKey != model.state.value.scopeKey)
-        assertNull(switchedAccountModel.state.value.okr.effectiveBoard)
-        assertFalse(switchedAccountModel.state.value.okr.presentationExpanded)
+        model.selectDirection("dir_2")
+        assertEquals(listOf("dir_1", "dir_2"), calls)
+        val switched = model.state.value.okr
+        assertEquals("dir_2", switched.directionId)
+        assertTrue("expansion must clear on direction switch", switched.expandedKrIds.isEmpty())
+        assertEquals("dir_2", switched.snapshot?.directionId)
     }
 
     @Test
     fun modelDropsStaleInFlightOkrResponseAfterDirectionSwitch() = runTest {
-        val gateDirA = CompletableDeferred<OkrBoardWire>()
-        val fake = FakeTaskWorkspaceApi(board = sampleBoard()).apply {
-            okrHandler = { dirId, _, _ ->
-                if (dirId == "dir_a") {
-                    gateDirA.await()
-                } else {
-                    OkrBoardWire(
-                        directionId = dirId,
-                        metrics = listOf(OkrMetricBoardWire(metric = OkrMetricSpecWire(id = "m_b", title = "Metric B"))),
-                    )
-                }
-            }
-        }
+        val gateDirA = CompletableDeferred<DirectionOkrSnapshotWire>()
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                if (dir == "dir_a") gateDirA.await() else snapshotWire(dir)
+            },
+        )
         val model = TaskWorkspaceModel(api = fake)
+
         val firstJob = async { model.selectDirection("dir_a") }
-        // Advance until dir_a is awaiting its OKR response, then switch to dir_b.
         testScheduler.runCurrent()
         model.selectDirection("dir_b")
-        assertEquals("dir_b", model.state.value.okr.directionId)
-        assertEquals("m_b", model.state.value.okr.activeMetricBoard?.metric?.id)
+        assertEquals("dir_b", model.state.value.okr.snapshot?.directionId)
 
-        // Completing dir_a late must NOT overwrite dir_b's state.
-        gateDirA.complete(
-            OkrBoardWire(
-                directionId = "dir_a",
-                metrics = listOf(OkrMetricBoardWire(metric = OkrMetricSpecWire(id = "m_a", title = "Stale Metric A"))),
-            ),
-        )
-        firstJob.await()
-        assertEquals("dir_b", model.state.value.okr.directionId)
-        assertEquals("m_b", model.state.value.okr.activeMetricBoard?.metric?.id)
+        gateDirA.complete(snapshotWire("dir_a"))
+        firstJob.join()
+
+        val state = model.state.value
+        assertEquals("dir_b", state.selectedDirectionId)
+        assertEquals("dir_b", state.okr.directionId)
+        assertEquals("dir_b", state.okr.snapshot?.directionId)
     }
 
     @Test
-    fun okrBoardDecodesUnknownKeyResultsAndEmptyMetrics() {
-        // PR 甲 adds optional key_results and allows cycles without metrics. kotlinx is configured
-        // with ignoreUnknownKeys/coerceInputValues, so older clients ignore the new field and an
-        // empty metrics array decodes to an empty list.
-        val body = """
-            {
-              "direction_id": "dir-1",
-              "tenure_id": "ten-1",
-              "controls": { "ui_visible": true },
-              "controls_revision": 1,
-              "metrics": [],
-              "cycle": {
-                "cycle": {
-                  "id": "cycle-1",
-                  "direction_id": "dir-1",
-                  "tenure_id": "ten-1",
-                  "title": "Objective",
-                  "phase": "tracking",
-                  "period_start": "2026-12-20T00:00:00Z",
-                  "period_end": "2027-01-05T00:00:00Z",
-                  "status": "active",
-                  "revision": 1
-                },
-                "key_results": [
-                  {
-                    "id": "kr-1",
-                    "title": "Result",
-                    "status": "partial",
-                    "acceptance": "Accepted by a second agent",
-                    "reason": "Measured on the isolated hub"
-                  }
-                ],
-                "metrics": [],
-                "revision": 1,
-                "updated_at": "2026-12-28T10:00:00Z"
-              }
-            }
-        """.trimIndent()
+    fun overviewAndDirectionSnapshotAreMutuallyExclusive() = runTest {
+        val overviewCalls = mutableListOf<String?>()
+        val directionCalls = mutableListOf<String>()
+        val fake = FakeTaskWorkspaceApi(
+            overview = { manager ->
+                overviewCalls += manager
+                OkrOverviewResponseWire(
+                    items = listOf(
+                        OkrOverviewItemWire(
+                            directionId = "dir_a",
+                            directionName = "Mobile",
+                            objective = "Fast",
+                            keyResults = listOf(
+                                OkrOverviewKeyResultWire(id = "k1", title = "Startup"),
+                            ),
+                        ),
+                    ),
+                )
+            },
+            directionOkr = { dir, _ ->
+                directionCalls += dir
+                snapshotWire(dir, metricsEnabled = false)
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake, manager = "mgr_1")
 
-        val board = decodeOkrBoard(body)
-        assertEquals("cycle-1", board.cycle?.cycle?.id)
-        assertTrue(board.metrics.isEmpty())
+        model.selectDirection(null)
+        assertEquals(1, overviewCalls.size)
+        assertEquals(listOf("dir_a"), model.state.value.okrOverview.items.map { it.directionId })
+        assertNull(model.state.value.selectedDirectionId)
+
+        model.selectDirection("dir_1")
+        // Entering a direction loads the single snapshot and never another overview page.
+        assertEquals(1, overviewCalls.size)
+        assertEquals(listOf("dir_1"), directionCalls)
+        assertTrue(model.state.value.okr.visible)
+        assertEquals("dir_1", model.state.value.selectedDirectionId)
+
+        model.selectDirection(null)
+        assertEquals(2, overviewCalls.size)
+        assertEquals(1, model.state.value.okrOverview.items.size)
+    }
+
+    @Test
+    fun staleOverviewResponseIsDroppedWhenADirectionOpens() = runTest {
+        val gate = CompletableDeferred<OkrOverviewResponseWire>()
+        val fake = FakeTaskWorkspaceApi(
+            overview = { gate.await() },
+            directionOkr = { dir, _ -> snapshotWire(dir) },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+
+        val overviewJob = async { model.selectDirection(null) }
+        testScheduler.runCurrent()
+        model.selectDirection("dir_1")
+        gate.complete(
+            OkrOverviewResponseWire(items = listOf(OkrOverviewItemWire(directionId = "late"))),
+        )
+        overviewJob.join()
+
+        // The stale overview must not repopulate state after the mode switch.
+        assertTrue(model.state.value.okrOverview.items.isEmpty())
+        assertTrue(model.state.value.okr.visible)
+    }
+
+    @Test
+    fun notesAndPointsPagesMergeByUniqueIdAndAdvanceCursor() = runTest {
+        val notesRequests = mutableListOf<Triple<String, String, String?>>()
+        val pointsRequests = mutableListOf<Triple<String, String, String?>>()
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                snapshotWire(
+                    dir,
+                    metricsEnabled = true,
+                    metrics = DirectionMetricsWire(
+                        directionId = dir,
+                        enabled = true,
+                        metrics = listOf(OkrMetricWire(id = "m_1", title = "P95", unit = "ms")),
+                    ),
+                    points = mapOf(
+                        "m_1" to OkrPointPageWire(
+                            items = listOf(OkrMetricPointWire(id = "p_1", metricId = "m_1", value = 10.0)),
+                            nextCursor = "cursor_points",
+                        ),
+                    ),
+                )
+            },
+            notesPage = { dir, kr, cursor, _ ->
+                notesRequests += Triple(dir, kr, cursor)
+                OkrNotePageWire(
+                    items = listOf(
+                        OkrProgressNoteWire(id = "n_2", krId = kr, text = "Dup"),
+                        OkrProgressNoteWire(id = "n_3", krId = kr, text = "Third"),
+                    ),
+                    nextCursor = null,
+                )
+            },
+            pointsPage = { dir, metric, cursor, _ ->
+                pointsRequests += Triple(dir, metric, cursor)
+                OkrPointPageWire(
+                    items = listOf(
+                        OkrMetricPointWire(id = "p_1", metricId = metric, value = 10.0),
+                        OkrMetricPointWire(id = "p_2", metricId = metric, value = 9.5),
+                    ),
+                    nextCursor = "cursor_points_2",
+                )
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        model.loadMoreKrNotes("kr_1")
+        assertEquals(
+            listOf("n_1", "n_2", "n_3"),
+            model.state.value.okr.notesFor("kr_1").map { it.id },
+        )
+        assertNull(model.state.value.okr.nextNoteCursor("kr_1"))
+        assertEquals("cursor_notes", notesRequests.single().third)
+
+        model.loadMoreMetricPoints("m_1")
+        assertEquals(
+            listOf("p_1", "p_2"),
+            model.state.value.okr.pointsFor("m_1").map { it.id },
+        )
+        assertEquals("cursor_points_2", model.state.value.okr.nextPointCursor("m_1"))
+        assertEquals("cursor_points", pointsRequests.single().third)
+    }
+
+    @Test
+    fun notesPageStartedDuringSnapshotRefreshIsBlockedUntilCommit() = runTest {
+        val refreshGate = CompletableDeferred<DirectionOkrSnapshotWire>()
+        var snapshotCalls = 0
+        val pageCursors = mutableListOf<String?>()
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                snapshotCalls += 1
+                if (snapshotCalls == 1) {
+                    snapshotWire(dir)
+                } else {
+                    refreshGate.await()
+                }
+            },
+            notesPage = { _, _, cursor, _ ->
+                pageCursors += cursor
+                OkrNotePageWire(
+                    items = listOf(OkrProgressNoteWire(id = "late_old", krId = "kr_1", text = "old page")),
+                    nextCursor = "cursor_old_next",
+                )
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        val refreshJob = async { model.loadDirectionOkr("dir_1") }
+        testScheduler.runCurrent()
+        assertTrue(model.state.value.okr.refreshing)
+
+        // A tap during the in-flight refresh must not request the stale cursor or set loading.
+        model.loadMoreKrNotes("kr_1")
+        assertTrue(pageCursors.isEmpty())
+        assertFalse("kr_1" in model.state.value.okr.loadingNotesKrIds)
+
+        refreshGate.complete(
+            snapshotWire(
+                "dir_1",
+                notes = mapOf(
+                    "kr_1" to OkrNotePageWire(
+                        items = listOf(
+                            OkrProgressNoteWire(id = "n_new", krId = "kr_1", text = "new first page"),
+                        ),
+                        nextCursor = "cursor_new",
+                    ),
+                ),
+            ),
+        )
+        refreshJob.join()
+        assertFalse(model.state.value.okr.refreshing)
+
+        // Paging resumes against the replacement snapshot's cursor.
+        model.loadMoreKrNotes("kr_1")
+        assertEquals(listOf("cursor_new"), pageCursors)
+    }
+
+    @Test
+    fun pointsPageStartedDuringSnapshotRefreshIsBlockedUntilCommit() = runTest {
+        val refreshGate = CompletableDeferred<DirectionOkrSnapshotWire>()
+        var snapshotCalls = 0
+        val pageCursors = mutableListOf<String?>()
+        val metrics = DirectionMetricsWire(
+            directionId = "dir_1",
+            enabled = true,
+            metrics = listOf(OkrMetricWire(id = "m_1", title = "P95", unit = "ms")),
+        )
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                snapshotCalls += 1
+                if (snapshotCalls == 1) {
+                    snapshotWire(
+                        dir,
+                        metricsEnabled = true,
+                        metrics = metrics,
+                        points = mapOf(
+                            "m_1" to OkrPointPageWire(
+                                items = listOf(OkrMetricPointWire(id = "p_1", metricId = "m_1", value = 10.0)),
+                                nextCursor = "cursor_points",
+                            ),
+                        ),
+                    )
+                } else {
+                    refreshGate.await()
+                }
+            },
+            pointsPage = { _, metric, cursor, _ ->
+                pageCursors += cursor
+                OkrPointPageWire(
+                    items = listOf(OkrMetricPointWire(id = "p_old", metricId = metric, value = 1.0)),
+                    nextCursor = null,
+                )
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        val refreshJob = async { model.loadDirectionOkr("dir_1") }
+        testScheduler.runCurrent()
+        assertTrue(model.state.value.okr.refreshing)
+
+        model.loadMoreMetricPoints("m_1")
+        assertTrue(pageCursors.isEmpty())
+        assertFalse("m_1" in model.state.value.okr.loadingPointsMetricIds)
+
+        refreshGate.complete(
+            snapshotWire(
+                "dir_1",
+                metricsEnabled = true,
+                metrics = metrics,
+                points = mapOf(
+                    "m_1" to OkrPointPageWire(
+                        items = listOf(OkrMetricPointWire(id = "p_new", metricId = "m_1", value = 11.0)),
+                        nextCursor = "cursor_points_new",
+                    ),
+                ),
+            ),
+        )
+        refreshJob.join()
+
+        model.loadMoreMetricPoints("m_1")
+        assertEquals(listOf("cursor_points_new"), pageCursors)
+    }
+
+    @Test
+    fun metricsOnlyDirectionRendersObservationWithoutOkR() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                snapshotWire(
+                    dir,
+                    okrEnabled = false,
+                    metricsEnabled = true,
+                    metrics = DirectionMetricsWire(
+                        directionId = dir,
+                        enabled = true,
+                        metrics = listOf(
+                            OkrMetricWire(id = "m_1", title = "Build time", unit = "s", baseline = 12.0),
+                        ),
+                    ),
+                )
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+        val okr = model.state.value.okr
+        assertTrue(okr.visible)
+        assertNull(okr.snapshot?.okr)
+        assertTrue(okr.snapshot?.metrics?.enabled == true)
+        assertEquals("Build time", okr.snapshot?.metrics?.metrics?.single()?.title)
+    }
+
+    @Test
+    fun unavailableHubHidesDirectionAndOverviewSilently() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            okrFailure = HubFailure(
+                HubError.Server,
+                message = "not found",
+                status = 404,
+                code = "not_found",
+            ),
+            overviewFailure = HubFailure(
+                HubError.Server,
+                message = "not implemented",
+                status = 501,
+            ),
+        )
+        val directionModel = TaskWorkspaceModel(api = fake)
+        directionModel.selectDirection("dir_1")
+        val okr = directionModel.state.value.okr
+        assertTrue(okr.unavailable)
+        assertNull(okr.snapshot)
+        assertFalse(okr.visible)
+
+        val overviewModel = TaskWorkspaceModel(api = fake)
+        overviewModel.selectDirection(null)
+        assertTrue(overviewModel.state.value.okrOverview.unavailable)
+        assertTrue(overviewModel.state.value.okrOverview.items.isEmpty())
+    }
+
+    @Test
+    fun scopeKeyIsIsolatedByAccountAndManager() {
+        val modelA = TaskWorkspaceModel(api = FakeTaskWorkspaceApi(), accountScope = "acct_a", manager = "mgr_1")
+        val modelB = TaskWorkspaceModel(api = FakeTaskWorkspaceApi(), accountScope = "acct_b", manager = "mgr_2")
+        assertEquals("acct_a\u0000mgr_1", modelA.state.value.scopeKey)
+        assertEquals("acct_b\u0000mgr_2", modelB.state.value.scopeKey)
+        assertNotEquals(modelA.state.value.scopeKey, modelB.state.value.scopeKey)
+    }
+
+    @Test
+    fun linkedTaskResolverFailsClosedForUnhydratedBoardEntries() {
+        val hydrated = WorkspaceTaskCard(
+            id = "t1", title = "Known title", hasResolvedTitle = true,
+            bucket = TodoBoardSectionKey.InProgress,
+        )
+        val unhydrated = WorkspaceTaskCard(
+            id = "t2", title = "t2", hasResolvedTitle = false,
+            bucket = TodoBoardSectionKey.InProgress,
+        )
+        val cards = mapOf("t1" to hydrated, "t2" to unhydrated)
+        val summaries = mapOf("t1" to summary("t1", "Known title"))
+
+        assertEquals("Known title", resolveOkrLinkedTask("t1", cards, summaries)?.title)
+        // Raw-id fallback must not be presented as a clickable task.
+        assertNull(resolveOkrLinkedTask("t2", cards, emptyMap()))
+        // A summary alone is enough even without a board card.
+        assertEquals("Known title", resolveOkrLinkedTask("t1", emptyMap(), summaries)?.title)
+        assertNull(resolveOkrLinkedTask("missing", cards, summaries))
+    }
+
+    @Test
+    fun taskSummariesAccumulateAcrossRefreshesWhileActiveSnapshotIsReplaced() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            openTasks = TaskList(
+                tasks = listOf(summary("t1", "First title")),
+                counts = TaskListCounts(open = 1, closed = 0, needsYou = 0),
+            ),
+        )
+        val model = TaskWorkspaceModel(api = fake)
+
+        model.loadAll(active = true)
+        assertEquals("First title", model.state.value.taskSummaries["t1"]?.title?.raw)
+        assertEquals("First title", model.state.value.activeTaskSummaries["t1"]?.title?.raw)
+
+        // A later active page omits the task: the authoritative snapshot is replaced, but the
+        // accumulated map keeps the title so board/decision/governance rows do not regress.
+        fake.openTasks = TaskList(
+            tasks = emptyList(),
+            counts = TaskListCounts(open = 0, closed = 0, needsYou = 0),
+        )
+        model.loadAll(active = true)
+        assertEquals("First title", model.state.value.taskSummaries["t1"]?.title?.raw)
+        assertNull(model.state.value.activeTaskSummaries["t1"])
+    }
+
+    @Test
+    fun taskSummariesBeyondSinglePageSurviveLaterRefresh() = runTest {
+        val firstPage = (1..205).map { summary("t_$it", "Title $it") }
+        val fake = FakeTaskWorkspaceApi(
+            openTasks = TaskList(
+                tasks = firstPage,
+                counts = TaskListCounts(open = 205, closed = 0, needsYou = 0),
+            ),
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.loadAll(active = true)
+        assertEquals(205, model.state.value.taskSummaries.size)
+        assertEquals(205, model.state.value.activeTaskSummaries.size)
+
+        // The next page only carries two tasks (one renamed). Merge must retain every prior id
+        // while the active snapshot contains exactly this page.
+        fake.openTasks = TaskList(
+            tasks = listOf(
+                summary("t_1", "Renamed one"),
+                summary("t_2", "Renamed two"),
+            ),
+            counts = TaskListCounts(open = 205, closed = 0, needsYou = 0),
+        )
+        model.loadAll(active = true)
+
+        assertEquals(205, model.state.value.taskSummaries.size)
+        assertEquals("Renamed one", model.state.value.taskSummaries["t_1"]?.title?.raw)
+        assertEquals("Title 205", model.state.value.taskSummaries["t_205"]?.title?.raw)
+        assertEquals(setOf("t_1", "t_2"), model.state.value.activeTaskSummaries.keys)
+    }
+
+    @Test
+    fun hierarchyHydratedSummariesSurviveActiveRefresh() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            openTasks = TaskList(
+                tasks = emptyList(),
+                counts = TaskListCounts(open = 0, closed = 0, needsYou = 0),
+            ),
+            hierarchy = WorkspaceHierarchy(
+                taskId = "t_parent",
+                parent = summary("t_root", "Root task"),
+                childItems = listOf(summary("t_child", "Child task")),
+            ),
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.loadAll(active = true)
+
+        model.loadHierarchy("t_parent")
+        assertEquals("Root task", model.state.value.taskSummaries["t_root"]?.title?.raw)
+        assertEquals("Child task", model.state.value.taskSummaries["t_child"]?.title?.raw)
+
+        fake.openTasks = TaskList(
+            tasks = listOf(summary("t_other", "Other active task")),
+            counts = TaskListCounts(open = 1, closed = 0, needsYou = 0),
+        )
+        model.loadAll(active = true)
+
+        // Hierarchy-hydrated parent/child titles survive the refresh for board/hierarchy rows.
+        assertEquals("Root task", model.state.value.taskSummaries["t_root"]?.title?.raw)
+        assertEquals("Child task", model.state.value.taskSummaries["t_child"]?.title?.raw)
+        assertEquals(setOf("t_other"), model.state.value.activeTaskSummaries.keys)
+    }
+
+    @Test
+    fun okrLinkedTaskInActiveSnapshotSkipsDetailFetch() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            openTasks = TaskList(
+                tasks = listOf(summary("t_active", "Active title")),
+                counts = TaskListCounts(open = 1, closed = 0, needsYou = 0),
+            ),
+            directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_active")) },
+            taskDetail = { id, _ -> sampleTaskDetail(id, "Should not be fetched") },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.loadAll(active = true)
+        model.selectDirection("dir_1")
+
+        model.loadLinkedTaskDetails(listOf("t_active"))
+
+        assertTrue("active snapshot must resolve without a detail request", fake.taskDetailCallIds.isEmpty())
+        assertNull(model.state.value.okr.linkedTaskDetails["t_active"])
+        val resolved = resolveOkrLinkedTask(
+            "t_active",
+            emptyMap(),
+            model.state.value.activeTaskSummaries,
+            emptyMap(),
+        )
+        assertEquals("Active title", resolved?.title)
+    }
+
+    @Test
+    fun okrLinkedTaskLeavingActiveSnapshotFetchesLiveDetailInsteadOfCachedSummary() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            openTasks = TaskList(
+                tasks = listOf(summary("t_closed", "Stale cached title")),
+                counts = TaskListCounts(open = 1, closed = 0, needsYou = 0),
+            ),
+            directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_closed")) },
+            taskDetail = { id, _ -> sampleTaskDetail(id, "Fresh live title", CoreTaskPhase.Done) },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.loadAll(active = true)
+
+        // The task leaves the active page; its title remains only in the accumulated cache.
+        fake.openTasks = TaskList(
+            tasks = emptyList(),
+            counts = TaskListCounts(open = 0, closed = 0, needsYou = 0),
+        )
+        model.loadAll(active = true)
+        assertEquals("Stale cached title", model.state.value.taskSummaries["t_closed"]?.title?.raw)
+        assertNull(model.state.value.activeTaskSummaries["t_closed"])
+
+        model.selectDirection("dir_1")
+
+        // The OKR resolver must not read the accumulated cache; it fails closed before fetch.
+        assertNull(
+            resolveOkrLinkedTask(
+                "t_closed",
+                emptyMap(),
+                model.state.value.activeTaskSummaries,
+                model.state.value.okr.linkedTaskDetails,
+            ),
+        )
+
+        model.loadLinkedTaskDetails(listOf("t_closed"))
+
+        assertEquals(listOf("t_closed"), fake.taskDetailCallIds)
+        assertEquals(
+            "Fresh live title",
+            model.state.value.okr.linkedTaskDetails["t_closed"]?.title,
+        )
+        // The board-facing accumulated cache stays untouched by the OKR detail fetch.
+        assertEquals(
+            "Stale cached title",
+            model.state.value.taskSummaries["t_closed"]?.title?.raw,
+        )
+    }
+
+    @Test
+    fun okrLinkedTaskDetail404KeepsPlaceholderAndPreservesAccumulatedSummary() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            openTasks = TaskList(
+                tasks = listOf(summary("t_gone", "Cached title")),
+                counts = TaskListCounts(open = 1, closed = 0, needsYou = 0),
+            ),
+            directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_gone")) },
+            taskDetailFailure = HubFailure(
+                HubError.Server,
+                message = "not found",
+                status = 404,
+                code = "not_found",
+            ),
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.loadAll(active = true)
+        fake.openTasks = TaskList(
+            tasks = emptyList(),
+            counts = TaskListCounts(open = 0, closed = 0, needsYou = 0),
+        )
+        model.loadAll(active = true)
+        model.selectDirection("dir_1")
+
+        model.loadLinkedTaskDetails(listOf("t_gone"))
+
+        assertNull(model.state.value.okr.linkedTaskDetails["t_gone"])
+        assertTrue("loading cleared", "t_gone" !in model.state.value.okr.loadingLinkedTaskIds)
+        // Board/decision/hierarchy still own the accumulated title independently of OKR.
+        assertEquals("Cached title", model.state.value.taskSummaries["t_gone"]?.title?.raw)
+    }
+
+    @Test
+    fun staleNotesPageIsDiscardedAfterSnapshotRefresh() = runTest {
+        val gate = CompletableDeferred<OkrNotePageWire>()
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ -> snapshotWire(dir) },
+            notesPage = { _, _, _, _ -> gate.await() },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        val pageJob = async { model.loadMoreKrNotes("kr_1") }
+        testScheduler.runCurrent()
+
+        // A snapshot refresh starts a new generation and invalidates the in-flight page token.
+        model.loadDirectionOkr("dir_1")
+        gate.complete(
+            OkrNotePageWire(
+                items = listOf(
+                    OkrProgressNoteWire(id = "late_1", krId = "kr_1", text = "stale generation"),
+                ),
+                nextCursor = null,
+            ),
+        )
+        pageJob.join()
+
+        val ids = model.state.value.okr.notesFor("kr_1").map { it.id }
+        assertEquals(listOf("n_1", "n_2"), ids)
+        assertTrue("stale page must not merge", "late_1" !in ids)
+    }
+
+    @Test
+    fun detailSeqTokensStayMonotonicAcrossRefreshAndNewPageLoads() = runTest {
+        val firstGate = CompletableDeferred<OkrNotePageWire>()
+        var pageCalls = 0
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ -> snapshotWire(dir) },
+            notesPage = { _, _, _, _ ->
+                pageCalls += 1
+                if (pageCalls == 1) {
+                    firstGate.await()
+                } else {
+                    OkrNotePageWire(
+                        items = listOf(OkrProgressNoteWire(id = "n_3", krId = "kr_1", text = "next page")),
+                        nextCursor = null,
+                    )
+                }
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        val first = async { model.loadMoreKrNotes("kr_1") }
+        testScheduler.runCurrent()
+
+        // Refresh bumps the generation; the pre-refresh token is still outstanding.
+        model.loadDirectionOkr("dir_1")
+        firstGate.complete(
+            OkrNotePageWire(
+                items = listOf(OkrProgressNoteWire(id = "old", krId = "kr_1", text = "stale")),
+                nextCursor = null,
+            ),
+        )
+        first.join()
+        assertEquals(listOf("n_1", "n_2"), model.state.value.okr.notesFor("kr_1").map { it.id })
+        assertTrue("kr_1" !in model.state.value.okr.loadingNotesKrIds)
+
+        // A post-refresh page mints a larger global token and merges normally (no seq collision).
+        model.loadMoreKrNotes("kr_1")
+        assertEquals(
+            listOf("n_1", "n_2", "n_3"),
+            model.state.value.okr.notesFor("kr_1").map { it.id },
+        )
+        assertTrue("kr_1" !in model.state.value.okr.loadingNotesKrIds)
+    }
+
+    @Test
+    fun failedRefreshReleasesPageLoadingStateAndDiscardsStalePage() = runTest {
+        val gate = CompletableDeferred<OkrNotePageWire>()
+        var failRefresh = false
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                if (failRefresh) throw HubFailure(HubError.Server, message = "boom", status = 500)
+                snapshotWire(dir)
+            },
+            notesPage = { _, _, _, _ -> gate.await() },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        val pageJob = async { model.loadMoreKrNotes("kr_1") }
+        testScheduler.runCurrent()
+        assertTrue("kr_1" in model.state.value.okr.loadingNotesKrIds)
+
+        failRefresh = true
+        model.loadDirectionOkr("dir_1")
+        assertTrue(
+            "failed refresh must release the loading bit",
+            "kr_1" !in model.state.value.okr.loadingNotesKrIds,
+        )
+
+        gate.complete(
+            OkrNotePageWire(
+                items = listOf(OkrProgressNoteWire(id = "late", krId = "kr_1", text = "late")),
+                nextCursor = null,
+            ),
+        )
+        pageJob.join()
+        assertEquals(listOf("n_1", "n_2"), model.state.value.okr.notesFor("kr_1").map { it.id })
+    }
+
+    @Test
+    fun initialOkrLoadFailureExposesErrorAndRetrySucceeds() = runTest {
+        var fail = true
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                if (fail) throw HubFailure(HubError.Server, message = "boom", status = 500)
+                snapshotWire(dir)
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+
+        model.selectDirection("dir_1")
+
+        val failed = model.state.value.okr
+        assertNull(failed.snapshot)
+        assertTrue("transient initial failure must offer retry", failed.loadError)
+        assertFalse(failed.unavailable)
+
+        fail = false
+        model.refreshDirectionOkr()
+
+        val recovered = model.state.value.okr
+        assertFalse(recovered.loadError)
+        assertTrue(recovered.snapshot != null)
+        assertTrue(recovered.visible)
+    }
+
+    @Test
+    fun unavailableOkrFailureStaysSilentWithoutLoadError() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { _, _ ->
+                throw HubFailure(HubError.Server, message = "not found", status = 404, code = "not_found")
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+
+        model.selectDirection("dir_1")
+
+        val okr = model.state.value.okr
+        assertTrue(okr.unavailable)
+        assertFalse(okr.loadError)
+        assertNull(okr.snapshot)
+    }
+
+    @Test
+    fun refreshFailureKeepsSnapshotAndMarksLoadError() = runTest {
+        var failRefresh = false
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ ->
+                if (failRefresh) throw HubFailure(HubError.Server, message = "boom", status = 500)
+                snapshotWire(dir)
+            },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+        assertNotNull(model.state.value.okr.snapshot)
+
+        failRefresh = true
+        model.refreshDirectionOkr()
+
+        val okr = model.state.value.okr
+        assertNotNull("last snapshot stays visible", okr.snapshot)
+        assertTrue(okr.loadError)
+        assertFalse(okr.refreshing)
+    }
+
+    @Test
+    fun snapshotGenerationNeverRepeatsAcrossDirectionRevisits() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ -> snapshotWire(dir) },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+
+        model.selectDirection("dir_a")
+        val genA = model.state.value.okr.okrSnapshotGen
+        model.selectDirection("dir_b")
+        val genB = model.state.value.okr.okrSnapshotGen
+        model.selectDirection("dir_a")
+        val genARevisit = model.state.value.okr.okrSnapshotGen
+
+        assertTrue("A gen $genA must be > 0", genA > 0L)
+        assertTrue("B gen $genB must exceed A $genA", genB > genA)
+        assertTrue(
+            "revisit gen $genARevisit must exceed B $genB and never reuse A",
+            genARevisit > genB,
+        )
+    }
+
+    @Test
+    fun linkedTaskDetailHydratesTaskAbsentFromActiveMap() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_closed")) },
+            taskDetail = { id, _ -> sampleTaskDetail(id, "Closed after release") },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        model.loadLinkedTaskDetails(listOf("t_closed"))
+
+        val linked = model.state.value.okr.linkedTaskDetails["t_closed"]
+        assertEquals("Closed after release", linked?.title)
+        assertEquals(Status.Muted, linked?.status)
+        assertTrue("loading cleared", "t_closed" !in model.state.value.okr.loadingLinkedTaskIds)
+    }
+
+    @Test
+    fun linkedTaskDetailFailureKeepsPlaceholderAndClearsLoading() = runTest {
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_missing")) },
+            taskDetailFailure = HubFailure(
+                HubError.Server,
+                message = "not found",
+                status = 404,
+                code = "not_found",
+            ),
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        model.loadLinkedTaskDetails(listOf("t_missing"))
+
+        assertNull(model.state.value.okr.linkedTaskDetails["t_missing"])
+        assertTrue("loading cleared", "t_missing" !in model.state.value.okr.loadingLinkedTaskIds)
+    }
+
+    @Test
+    fun staleLinkedTaskDetailIsDiscardedAfterSnapshotRefresh() = runTest {
+        val gate = CompletableDeferred<CoreTaskDetail>()
+        val fake = FakeTaskWorkspaceApi(
+            directionOkr = { dir, _ -> snapshotWire(dir, linkedTaskIds = listOf("t_late")) },
+            taskDetail = { id, _ -> gate.await() },
+        )
+        val model = TaskWorkspaceModel(api = fake)
+        model.selectDirection("dir_1")
+
+        val job = async { model.loadLinkedTaskDetails(listOf("t_late")) }
+        testScheduler.runCurrent()
+        val generationBeforeRefresh = model.state.value.okr.okrSnapshotGen
+        model.loadDirectionOkr("dir_1")
+        gate.complete(sampleTaskDetail("t_late", "Late title"))
+        job.join()
+
+        assertNull(model.state.value.okr.linkedTaskDetails["t_late"])
+        assertEquals(generationBeforeRefresh + 1, model.state.value.okr.okrSnapshotGen)
     }
 }
+
+private fun sampleTaskDetail(
+    id: String,
+    title: String,
+    phase: CoreTaskPhase = CoreTaskPhase.Done,
+): CoreTaskDetail = CoreTaskDetail(
+    task = CoreTaskDetailRow(
+        summary = TaskSummary(
+            id = TaskID(id),
+            manager = TaskManagerID("assistant"),
+            title = TaskTitle(title),
+            phase = phase,
+            updatedAt = "2026-12-15T08:00:00Z",
+        ),
+        content = CoreTaskContent(
+            notes = "",
+            createdAt = "2026-12-15T08:00:00Z",
+            quiet = false,
+        ),
+    ),
+    criteria = emptyList(),
+    rounds = emptyList(),
+    decisions = emptyList(),
+)
 
 internal class FakeTaskWorkspaceApi(
     var board: TodoBoardProjection = TodoBoardProjection(),
     var boardError: Throwable? = null,
     var reorganizeError: Throwable? = null,
-    var okrHandler: (suspend (String, WorkspaceOkrBoardQuery, String?) -> OkrBoardWire)? = null,
+    var directionOkr: (suspend (String, String?) -> DirectionOkrSnapshotWire)? = null,
+    var notesPage: (suspend (String, String, String?, String?) -> OkrNotePageWire)? = null,
+    var pointsPage: (suspend (String, String, String?, String?) -> OkrPointPageWire)? = null,
+    var overview: (suspend (String?) -> OkrOverviewResponseWire)? = null,
+    var okrFailure: Throwable? = null,
+    var overviewFailure: Throwable? = null,
+    var taskDetail: (suspend (String, String?) -> CoreTaskDetail)? = null,
+    var taskDetailFailure: Throwable? = null,
+    var hierarchy: WorkspaceHierarchy = WorkspaceHierarchy(),
+    var taskDetailCallIds: MutableList<String> = mutableListOf(),
+    var openTasks: TaskList = TaskList(
+        tasks = emptyList(),
+        counts = TaskListCounts(open = 0, closed = 0, needsYou = 0),
+    ),
 ) : TaskWorkspaceApi {
     override suspend fun getBoard(query: WorkspaceBoardQuery, manager: String?): TodoBoardProjection {
         boardError?.let { throw it }
@@ -794,8 +1330,7 @@ internal class FakeTaskWorkspaceApi(
     override suspend fun getRepositories(manager: String?): WorkspaceRepositoriesResponse =
         WorkspaceRepositoriesResponse()
 
-    override suspend fun getOpenTasks(limit: Int, manager: String?): TaskList =
-        TaskList(tasks = emptyList(), counts = TaskListCounts(open = 0, closed = 0, needsYou = 0))
+    override suspend fun getOpenTasks(limit: Int, manager: String?): TaskList = openTasks
 
     override suspend fun reorganize(request: WorkspaceReorganizeRequest, manager: String?): WorkspaceReorganizeResult {
         reorganizeError?.let { throw it }
@@ -803,7 +1338,7 @@ internal class FakeTaskWorkspaceApi(
     }
 
     override suspend fun getHierarchy(taskId: String, manager: String?): WorkspaceHierarchy =
-        WorkspaceHierarchy(taskId = taskId)
+        hierarchy.copy(taskId = taskId)
 
     override suspend fun setParent(taskId: String, partOf: String, manager: String?): WorkspaceHierarchyLink =
         WorkspaceHierarchyLink(taskId = taskId, partOf = partOf)
@@ -829,9 +1364,39 @@ internal class FakeTaskWorkspaceApi(
     override suspend fun getMergeTrain(manager: String?): WorkspaceMergeTrainSnapshot =
         WorkspaceMergeTrainSnapshot()
 
-    override suspend fun getDirectionOkrBoard(
+    override suspend fun getDirectionOkr(
         directionId: String,
-        query: WorkspaceOkrBoardQuery,
         manager: String?,
-    ): OkrBoardWire = okrHandler?.invoke(directionId, query, manager) ?: OkrBoardWire(directionId = directionId)
+    ): DirectionOkrSnapshotWire {
+        okrFailure?.let { throw it }
+        return directionOkr?.invoke(directionId, manager)
+            ?: DirectionOkrSnapshotWire(directionId = directionId)
+    }
+
+    override suspend fun getOkrNotesPage(
+        directionId: String,
+        krId: String,
+        cursor: String?,
+        limit: Int?,
+        manager: String?,
+    ): OkrNotePageWire = notesPage?.invoke(directionId, krId, cursor, manager) ?: OkrNotePageWire()
+
+    override suspend fun getOkrPointsPage(
+        directionId: String,
+        metricId: String,
+        cursor: String?,
+        limit: Int?,
+        manager: String?,
+    ): OkrPointPageWire = pointsPage?.invoke(directionId, metricId, cursor, manager) ?: OkrPointPageWire()
+
+    override suspend fun getOkrOverview(manager: String?): OkrOverviewResponseWire {
+        overviewFailure?.let { throw it }
+        return overview?.invoke(manager) ?: OkrOverviewResponseWire()
+    }
+
+    override suspend fun getTaskDetail(taskId: String, manager: String?): CoreTaskDetail {
+        taskDetailCallIds += taskId
+        taskDetailFailure?.let { throw it }
+        return taskDetail?.invoke(taskId, manager) ?: sampleTaskDetail(taskId, taskId)
+    }
 }

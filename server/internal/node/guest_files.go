@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 
 	"github.com/nwverse/persona/server/internal/localpath"
@@ -46,7 +47,7 @@ func (n *Node) sessionFlags() nodeassistant.SessionFlags {
 	if n == nil {
 		return nodeassistant.SessionFlags{}
 	}
-	return nodeassistant.NewSessionFlags(n.state, &n.processes, &n.mu, subagentSep)
+	return nodeassistant.NewSessionFlags(n.state, &n.processes, subagentSep)
 }
 
 func (n *Node) guestPaths(pass *listRound) assistantguest.Paths {
@@ -77,7 +78,7 @@ func (n *Node) deleteRoom(ctx context.Context, params json.RawMessage) (any, err
 	if err != nil {
 		return nil, err
 	}
-	n.cancelAssistantRecovery(room.SessionID())
+	n.seat().CancelRecovery(room.SessionID())
 	err = room.Remove(func(id string, remote bool) bool {
 		if remote {
 			if n.runtimes != nil {
@@ -87,8 +88,8 @@ func (n *Node) deleteRoom(ctx context.Context, params json.RawMessage) (any, err
 			}
 			return false
 		}
-		p := n.takeAssistant(id)
-		return p != nil && stopAndWait([]*nodeassistant.Process{p}) > 0
+		p := n.seat().Take(id)
+		return p != nil && nodeassistant.StopAndWait([]*nodeassistant.Process{p}, keeperStopGrace, keeperKillWait) > 0
 	})
 	if err != nil {
 		return nil, err

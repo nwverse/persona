@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -475,10 +476,17 @@ func TestAgyCompanionPlanStartNeedsReadonly(t *testing.T) {
 			n.logger = log.New(io.Discard, "", 0)
 			path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
 			ctx, cancel := context.WithCancel(t.Context())
-			t.Cleanup(cancel)
-			if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
+			rh, err := listenNodeTestRuntime(ctx, n, path)
+			if err != nil {
+				cancel()
 				t.Fatal(err)
 			}
+			// Removing the companion reads the presence clock. Finish before
+			// another test can replace that clock.
+			t.Cleanup(func() {
+				cancel()
+				rh.waitDone()
+			})
 			hello := assistantRuntimeHello()
 			hello["runtime"], hello["agent"], hello["launcher"] = agyAgent, agyAgent, agyAgent
 			hello["launchers"] = []map[string]any{{"name": agyAgent, "agent": agyAgent}}
@@ -492,7 +500,7 @@ func TestAgyCompanionPlanStartNeedsReadonly(t *testing.T) {
 				return map[string]any{"ok": true}, nil
 			}
 			companion.mu.Unlock()
-			_, err := nodeCall(t, n, "session.start", map[string]any{"cwd": home, "launcher": agyAgent, "host": proto.HostAgy,
+			_, err = nodeCall(t, n, "session.start", map[string]any{"cwd": home, "launcher": agyAgent, "host": proto.HostAgy,
 				"permission_mode": "plan", "prompt": "Inspect the project"})
 			starts := companion.got("session.start")
 			var start map[string]any
@@ -757,7 +765,7 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 			return map[string]any{"agent": "agy", "models": []map[string]any{{"id": "acct-model"}}}, nil
 		case "session.check_resume":
 			var p struct {
-				Channel agyChannelSpec `json:"channel"`
+				Channel panebind.ChannelSpec `json:"channel"`
 			}
 			_ = json.Unmarshal(raw, &p)
 			switch p.Channel.Env["AGY_ACCOUNT"] {
@@ -932,8 +940,8 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 	}
 	sends := host.got("session.send")
 	var resumed struct {
-		Session string         `json:"session_id"`
-		Channel agyChannelSpec `json:"channel"`
+		Session string               `json:"session_id"`
+		Channel panebind.ChannelSpec `json:"channel"`
 	}
 	if len(host.got("session.start")) != 1 || len(sends) != 2 || json.Unmarshal(sends[1], &resumed) != nil || resumed.Session != sid || resumed.Channel.Env["AGY_ACCOUNT"] != "b" {
 		t.Fatal("resume must send the original session to account B without starting another session")
