@@ -39,8 +39,32 @@ class PersonRefsTest {
             PersonCandidate("persona://person/lark/u_42", "lark"),
             PersonRefs.codePersonCandidate("persona://person/lark/u_42"),
         )
+        assertEquals(
+            PersonCandidate("github:octocat", "github"),
+            PersonRefs.codePersonCandidate("github:octocat"),
+        )
+        assertEquals(
+            PersonCandidate("gh:octo-cat", "gh"),
+            PersonRefs.codePersonCandidate("gh:octo-cat"),
+        )
+        assertEquals(
+            PersonCandidate("gh:octocat", "gh"),
+            PersonRefs.codePersonCandidate("GH:@octocat"),
+        )
+        assertEquals(
+            PersonCandidate("lark:alice_chen", "lark"),
+            PersonRefs.codePersonCandidate("lark:alice_chen"),
+        )
+        assertEquals(
+            PersonCandidate("feishu:ou_12345", "feishu"),
+            PersonRefs.codePersonCandidate("feishu:ou_12345"),
+        )
+        assertEquals(
+            PersonCandidate("larkx:alice.42", "larkx"),
+            PersonRefs.codePersonCandidate("larkx:alice.42"),
+        )
 
-        // Rejected noise: paths, multi-dot domains, file extensions, numbers, hashes, versions, constants, camel/PascalCase, stopwords, too long.
+        // Rejected noise: paths, multi-dot domains, file extensions, numbers, hashes, versions, constants, camel/PascalCase, stopwords, too long, key:val/host:port.
         val rejected = listOf(
             "",
             "a",
@@ -64,6 +88,18 @@ class PersonRefsTest {
             "return",
             "kotlin",
             "localhost",
+            "localhost:8080",
+            "http://example.com",
+            "https://github.com/octocat",
+            "C:\\Users\\alice",
+            "a:b",
+            "foo:bar",
+            "type:string",
+            "github:a",
+            "github:-bad",
+            "github:bad-",
+            "github:a..b",
+            "github:foo/bar",
             "android",
             "alice.",
             "alice_",
@@ -89,8 +125,8 @@ class PersonRefsTest {
 
     @Test fun extractsMarkdownCandidatesAndSkipsFencedCodeBlocks() {
         val md = """
-            Ask `morganlin`, `taylor.1024`, @alice_chen and [Bob](persona://person/lark/ou_bob).
-            Also ignore `useState`, `README.md`, `MAX_RETRIES`, `deadbeef`, `a.b.c`, `12345`, `kotlin`.
+            Ask `morganlin`, `taylor.1024`, `github:octocat`, `lark:bob_li`, @alice_chen and [Bob](persona://person/lark/ou_bob).
+            Also ignore `useState`, `README.md`, `MAX_RETRIES`, `deadbeef`, `a.b.c`, `12345`, `kotlin`, `localhost:8080`, `type:string`.
 
             ```kotlin
             val ignored = "@fenced_user"
@@ -111,6 +147,8 @@ class PersonRefsTest {
                 "persona://person/lark/ou_bob",
                 "morganlin",
                 "taylor.1024",
+                "github:octocat",
+                "lark:bob_li",
                 "@alice_chen",
             ),
             candidates,

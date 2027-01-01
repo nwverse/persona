@@ -304,3 +304,152 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 		t.Fatalf("over-limit batch = %d, want 400", w.Code)
 	}
 }
+
+func TestServicePrioritizesMessagingDirectoryProvidersOverNonMessaging(t *testing.T) {
+	var callOrder []string
+	var mu sync.Mutex
+	record := func(name string) {
+		mu.Lock()
+		callOrder = append(callOrder, name)
+		mu.Unlock()
+	}
+
+	svc := New(
+		func() []Provider {
+			return []Provider{
+				// Alphabetically first ("github" < "larkx"), but no messagingSource.
+				NewProvider(
+					"github",
+					wire.PeopleLookupContributionID("github"),
+					"GitHub",
+					[]string{"github", "gh"},
+					"github",
+					"",
+					func(ctx context.Context, method string, params, out any) error {
+						if method != methodResolve {
+							return nil
+						}
+						record("github")
+						p := params.(wire.PeopleLookupResolveParams)
+						res := out.(*wire.PeopleLookupResolveResult)
+						for _, q := range p.Queries {
+							if q == "alice" || q == "github:octocat" || q == "@octocat" {
+								res.Matches = append(res.Matches, wire.PeopleLookupMatch{
+									Query:       q,
+									ID:          wire.PeopleLookupPersonID("gh_" + q),
+									Name:        "GitHub " + q,
+									SourceLabel: "GitHub",
+								})
+							}
+						}
+						return nil
+					},
+				),
+				// Alphabetically after "github", but owns a messagingSource (org directory).
+				NewProvider(
+					"larkx",
+					wire.PeopleLookupContributionID("larkx"),
+					"Lark",
+					[]string{"lark", "feishu", "larkx"},
+					"larkx",
+					"larkx",
+					func(ctx context.Context, method string, params, out any) error {
+						if method != methodResolve {
+							return nil
+						}
+						record("larkx")
+						p := params.(wire.PeopleLookupResolveParams)
+						res := out.(*wire.PeopleLookupResolveResult)
+						for _, q := range p.Queries {
+							if q == "alice" {
+								res.Matches = append(res.Matches, wire.PeopleLookupMatch{
+									Query:       q,
+									ID:          wire.PeopleLookupPersonID("ou_alice"),
+									Name:        "Alice (Org)",
+									SourceLabel: "Lark",
+								})
+							}
+						}
+						return nil
+					},
+				),
+			}
+		},
+		func(r *http.Request) string { return "en" },
+		func(r *http.Request) bool { return true },
+		nil,
+	)
+
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+
+	// State endpoint reflects priority order: messaging directory ("larkx") before non-messaging ("github").
+	w := do("GET", "/api/v1/people-lookup/state", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("state = %d %s", w.Code, w.Body.String())
+	}
+	var st stateResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Providers) != 2 || st.Providers[0].Extension != "larkx" || st.Providers[1].Extension != "github" {
+		t.Fatalf("provider order = %+v, want [larkx, github]", st.Providers)
+	}
+
+	// When "alice" is matched by the messaging directory, github is never queried for "alice".
+	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["alice"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resolve alice = %d %s", w.Code, w.Body.String())
+	}
+	var res resolveResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Extension != "larkx" || res.Matches[0].Name != "Alice (Org)" {
+		t.Fatalf("alice match = %+v, want larkx org match", res.Matches)
+	}
+	if len(callOrder) != 1 || callOrder[0] != "larkx" {
+		t.Fatalf("callOrder for alice = %v, want [larkx] only", callOrder)
+	}
+
+	// Unmatched queries fall through from larkx to github in priority order.
+	callOrder = nil
+	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["@octocat"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resolve @octocat = %d %s", w.Code, w.Body.String())
+	}
+	res = resolveResponse{}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Extension != "github" {
+		t.Fatalf("@octocat match = %+v, want github fallback match", res.Matches)
+	}
+	if len(callOrder) != 2 || callOrder[0] != "larkx" || callOrder[1] != "github" {
+		t.Fatalf("callOrder for @octocat = %v, want [larkx github]", callOrder)
+	}
+
+	// Explicit source filter still targets only the requested provider.
+	callOrder = nil
+	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["github:octocat"],"source":"gh"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resolve source=gh = %d %s", w.Code, w.Body.String())
+	}
+	res = resolveResponse{}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].Extension != "github" {
+		t.Fatalf("source=gh match = %+v, want github", res.Matches)
+	}
+	if len(callOrder) != 1 || callOrder[0] != "github" {
+		t.Fatalf("callOrder for source=gh = %v, want [github]", callOrder)
+	}
+}

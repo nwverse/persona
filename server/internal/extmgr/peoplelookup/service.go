@@ -226,7 +226,15 @@ func (s *Service) providers() []Provider {
 		return nil
 	}
 	list := slices.Clone(s.listProviders())
+	// Query messaging/directory providers (which hold the user's own organization contacts)
+	// before non-messaging providers (such as public connectors), keeping deterministic
+	// (extension, contribution) ordering within each group.
 	sort.Slice(list, func(i, j int) bool {
+		iDir := list[i].messagingSource != ""
+		jDir := list[j].messagingSource != ""
+		if iDir != jDir {
+			return iDir
+		}
 		if list[i].extension != list[j].extension {
 			return list[i].extension < list[j].extension
 		}

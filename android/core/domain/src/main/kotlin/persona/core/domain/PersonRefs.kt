@@ -23,6 +23,7 @@ data class PersonCandidate(
  *
  * Supports:
  * - Bare inline code handles (e.g. `` `alice_chen` ``, `` `alice.1024` ``, `` `@alice` ``)
+ * - Explicit inline code shorthands with allowlisted prefixes (e.g. `` `github:octocat` ``, `` `gh:octocat` ``, `` `lark:alice` ``)
  * - Plain-text `@handle` mentions outside code, links, and email addresses
  * - Explicit `persona://person/<source>/<id>` or `persona://person/<id>` URIs
  *
@@ -91,6 +92,11 @@ object PersonRefs {
         RegexOption.IGNORE_CASE,
     )
 
+    private val EXPLICIT_PREFIX_RE = Regex(
+        """^(github|gh|lark|feishu|larkx):@?([A-Za-z0-9][A-Za-z0-9._-]{0,62}[A-Za-z0-9])$""",
+        RegexOption.IGNORE_CASE,
+    )
+
     private val TEXT_AT_MENTION_RE = Regex(
         """(^|[^A-Za-z0-9._%+-])@([A-Za-z][A-Za-z0-9._-]{0,38}[A-Za-z0-9])(?![A-Za-z0-9_-]|\.[A-Za-z0-9])""",
     )
@@ -106,6 +112,14 @@ object PersonRefs {
     )
 
     private val INLINE_CODE_SCAN_RE = Regex("""(?<!`)`([^`\n]{2,64})`(?!`)""")
+
+    private fun parseExplicitPrefixPerson(raw: String): PersonCandidate? {
+        val m = EXPLICIT_PREFIX_RE.matchEntire(raw) ?: return null
+        val source = m.groupValues[1].lowercase(Locale.ROOT)
+        val id = m.groupValues[2]
+        if (".." in id || "__" in id || "--" in id) return null
+        return PersonCandidate(query = "$source:$id", source = source)
+    }
 
     /** Parses an explicit `persona://person/<source>/<id>` or `persona://person/<id>` URI. */
     fun parsePersonaPersonHref(href: String): PersonCandidate? {
@@ -125,7 +139,7 @@ object PersonRefs {
         val s = raw.trim()
         if (s.length < 2 || s.length > 64) return null
         if (DISALLOWED_CODE_CHARS_RE.containsMatchIn(s)) {
-            return parsePersonaPersonHref(s)
+            return parsePersonaPersonHref(s) ?: parseExplicitPrefixPerson(s)
         }
         val hasAt = s.startsWith("@")
         val core = if (hasAt) s.substring(1) else s

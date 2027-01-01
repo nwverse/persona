@@ -108,6 +108,19 @@ describe("Markdown inline person pills and profile card popover", () => {
         source_label: "GitHub",
         has_card: false,
       },
+      {
+        query: "github:octocat",
+        extension: "github",
+        contribution: "github",
+        id: "octocat",
+        name: "The Octocat",
+        handle: "@octocat",
+        subtitle: "GitHub",
+        avatar_url: "/api/v1/avatars/github/b2N0b2NhdA",
+        url: "https://github.com/octocat",
+        source_label: "GitHub",
+        has_card: false,
+      },
     ];
     const fullCard: PeopleLookupCard = {
       found: true,
@@ -150,14 +163,14 @@ describe("Markdown inline person pills and profile card popover", () => {
 
     act(() => {
       root.render(
-        <Markdown text="Sync with `alice_chen`, @octocat, and keep `return` and `plain_var` as code." />,
+        <Markdown text="Sync with `alice_chen`, `github:octocat`, @octocat, and keep `return`, `localhost:8080`, and `plain_var` as code." />,
       );
     });
 
     await flush(150);
 
     const pills = [...host.querySelectorAll<HTMLButtonElement>("[data-person-pill]")];
-    expect(pills).toHaveLength(2);
+    expect(pills).toHaveLength(3);
 
     // Displays real display `name`, NOT raw id/handle.
     expect(pills[0].textContent).toBe("Alice Chen");
@@ -165,11 +178,14 @@ describe("Markdown inline person pills and profile card popover", () => {
     expect(pills[0].querySelector("img")?.getAttribute("src")).toContain("/api/v1/avatars/larkx/YWxpY2U");
 
     expect(pills[1].textContent).toBe("The Octocat");
-    expect(pills[1].querySelector("img")?.getAttribute("src")).toContain("/api/v1/avatars/github/b2N0b2NhdA");
+    expect(pills[1].getAttribute("data-person-query")).toBe("github:octocat");
+
+    expect(pills[2].textContent).toBe("The Octocat");
+    expect(pills[2].querySelector("img")?.getAttribute("src")).toContain("/api/v1/avatars/github/b2N0b2NhdA");
 
     // Unmatched code tokens remain ordinary <code> elements.
     const remainingCode = [...host.querySelectorAll("code")].map((el) => el.textContent);
-    expect(remainingCode).toEqual(["return", "plain_var"]);
+    expect(remainingCode).toEqual(["return", "localhost:8080", "plain_var"]);
 
     // Clicking pill opens the profile card popover and loads on-demand details.
     await act(async () => {

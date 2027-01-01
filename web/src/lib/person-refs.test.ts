@@ -12,6 +12,12 @@ describe("person-refs candidate extraction", () => {
     expect(codePersonCandidate("octo-cat")).toEqual({ query: "octo-cat" });
     expect(codePersonCandidate("@octocat")).toEqual({ query: "@octocat" });
     expect(codePersonCandidate("alice.z")).toEqual({ query: "alice.z" });
+    expect(codePersonCandidate("github:octocat")).toEqual({ query: "github:octocat", source: "github" });
+    expect(codePersonCandidate("gh:octo-cat")).toEqual({ query: "gh:octo-cat", source: "gh" });
+    expect(codePersonCandidate("GH:@octocat")).toEqual({ query: "gh:octocat", source: "gh" });
+    expect(codePersonCandidate("lark:alice_chen")).toEqual({ query: "lark:alice_chen", source: "lark" });
+    expect(codePersonCandidate("feishu:ou_12345")).toEqual({ query: "feishu:ou_12345", source: "feishu" });
+    expect(codePersonCandidate("larkx:alice.42")).toEqual({ query: "larkx:alice.42", source: "larkx" });
 
     for (const bad of [
       "src/app.tsx",
@@ -27,6 +33,18 @@ describe("person-refs candidate extraction", () => {
       "return",
       "const",
       "localhost",
+      "localhost:8080",
+      "http://example.com",
+      "https://github.com/octocat",
+      "C:\\Users\\alice",
+      "a:b",
+      "foo:bar",
+      "type:string",
+      "github:a",
+      "github:-bad",
+      "github:bad-",
+      "github:a..b",
+      "github:foo/bar",
       "foo bar",
       "--flag",
       "a",
@@ -58,8 +76,8 @@ describe("person-refs candidate extraction", () => {
 
   it("extracts candidates from Markdown while skipping fenced code blocks", () => {
     const md = [
-      "Please sync with `alice_chen`, @octocat, and [Carol](persona://person/lark/u_carol).",
-      "Ignore `src/index.ts`, `useState`, and `return`.",
+      "Please sync with `alice_chen`, `github:octocat`, `lark:bob_li`, @octocat, and [Carol](persona://person/lark/u_carol).",
+      "Ignore `src/index.ts`, `useState`, `return`, `localhost:8080`, and `type:string`.",
       "```ts",
       "const secret_user = '@inside_fence';",
       "```",
@@ -67,6 +85,8 @@ describe("person-refs candidate extraction", () => {
     expect(extractMarkdownPersonCandidates(md)).toEqual([
       "persona://person/lark/u_carol",
       "alice_chen",
+      "github:octocat",
+      "lark:bob_li",
       "@octocat",
     ]);
   });

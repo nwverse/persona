@@ -64,6 +64,20 @@ const MULTI_DOT_RE = /\..*\./;
 /** Explicit persona://person/<source>/<id> or persona://person/<id> URL. */
 const PERSONA_PERSON_RE = /^persona:\/\/person\/(?:([a-z0-9][a-z0-9_-]{0,31})\/)?([^/?#\s]{1,128})$/i;
 
+/** Explicit `<prefix>:<id>` shorthand in inline code (only allowlisted prefixes so `host:port`,
+ *  `type:string`, `http://...`, and JSON/YAML `key:val` pairs are never treated as person refs). */
+const EXPLICIT_PREFIX_RE = /^(github|gh|lark|feishu|larkx):@?([A-Za-z0-9][A-Za-z0-9._-]{0,62}[A-Za-z0-9])$/i;
+
+/** Parse an explicit `<prefix>:<id>` shorthand (e.g. `github:octocat`, `gh:@octo-cat`, `lark:alice`). */
+function parseExplicitPrefixPerson(raw: string): { query: string; source: string } | null {
+  const m = EXPLICIT_PREFIX_RE.exec(raw);
+  if (!m) return null;
+  const source = m[1].toLowerCase();
+  const id = m[2];
+  if (id.includes("..") || id.includes("__") || id.includes("--")) return null;
+  return { query: `${source}:${id}`, source };
+}
+
 /** Parse an explicit persona://person/... URI. Returns null for any other URI. */
 export function parsePersonaPersonHref(href: string): { query: string; source?: string } | null {
   const m = PERSONA_PERSON_RE.exec(href.trim());
@@ -83,10 +97,10 @@ export function parsePersonaPersonHref(href: string): { query: string; source?: 
 export function codePersonCandidate(raw: string): { query: string; source?: string } | null {
   const s = raw.trim();
   if (!s || s.length < 2 || s.length > 64) return null;
-  // Never match whitespace, paths, URLs, flags, env vars, or punctuation-heavy expressions.
+  // Never match whitespace, paths, URLs, flags, env vars, or punctuation-heavy expressions,
+  // except explicit `persona://person/...` URIs and allowlisted `<prefix>:<id>` shorthands.
   if (/[\s/\\:=<>()[\]{};,'"`!?*#$%^&+|~]/.test(s)) {
-    const explicit = parsePersonaPersonHref(s);
-    return explicit;
+    return parsePersonaPersonHref(s) ?? parseExplicitPrefixPerson(s);
   }
   const hasAt = s.startsWith("@");
   const core = hasAt ? s.slice(1) : s;
