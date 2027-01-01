@@ -74,7 +74,7 @@ const REGISTRY_BUDGET_REGIONS = [
   "core/composer.actions", "core/composer.attachments-menu", "core/composer.draft-tools",
   "core/composer.input-and-delivery", "core/composer.status-bar", "core/composer.trailing-actions",
   "core/conversation.activity-status", "core/conversation.background-drawer", "core/conversation.checkpoint-fork",
-  "core/conversation.chrome", "core/conversation.header", "core/conversation.header-actions",
+  "core/conversation.chrome", "core/conversation.front-lane-receipt", "core/conversation.header", "core/conversation.header-actions",
   "core/conversation.header-overflow", "core/conversation.interactive-cards", "core/conversation.nav-rail-bucket", "core/conversation.task-tray",
   "core/devices.actions", "core/devices.screen-sharing-session", "core/devices.status",
   "core/files.browser-toolbar", "core/files.preview-toolbar", "core/files.workspace-tabs",
