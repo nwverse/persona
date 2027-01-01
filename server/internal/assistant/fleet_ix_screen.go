@@ -36,7 +36,7 @@ func (s *Service) taskScreenStale(ctx context.Context, machine string, row proto
 	if !screencard.IdleTaskWait(row) || idleclose.BlockedAtTaskStartup(row) || !s.todosLoaded() {
 		return false // the startup path still requires the node to confirm the stop
 	}
-	links := s.sessionLinks()
+	links := s.archiveSessionLinks()
 	open, _, _, _, done := links.Row(machine, s.canonical(machine), row, nil)
 	var peers []screencard.TaskPeer
 	for _, a := range s.doneTaskAgents() {
@@ -50,7 +50,7 @@ func (s *Service) taskScreenStale(ctx context.Context, machine string, row proto
 // syncScreenAfterHookExpiry checks the session of a card that expired or ended in the terminal: it can stay blocked with no
 // new status event. The screen read and the checks for a newer card or user handback are shared with the session-list path.
 func (s *Service) syncScreenAfterHookExpiry(machine, session string) {
-	if sess, ok := s.nodeSession(machine, session); ok && screencard.Readable(sess) && !screencard.Ended(sess) && !s.agentArchives.snapshot.Archived(machine, sess) {
+	if sess, ok := s.nodeSession(machine, session); ok && screencard.Readable(sess) && !screencard.Ended(sess) && !s.agentArchives.Published().Archived(machine, sess) {
 		s.fleet.cards.Screens().Schedule(machine, sess, s.createScreenInteraction)
 	}
 }
@@ -59,7 +59,7 @@ func (s *Service) syncScreenAfterHookExpiry(machine, session string) {
 // Keep the same occurrence through brief Codex history-only observations.
 func (s *Service) syncScreenInteractions(machine string, list []proto.Session) {
 	gone, read := s.fleet.cards.SyncScreens(cardbook.NewScreenList(machine, list, func(row proto.Session) bool {
-		return s.agentArchives.snapshot.Archived(machine, row)
+		return s.agentArchives.Published().Archived(machine, row)
 	}, resumeGrace, screenHandedBackFor), time.Now())
 	for _, card := range gone {
 		s.finishScreen(card)
@@ -77,7 +77,7 @@ func (s *Service) createScreenInteraction(machine string, sess proto.Session) {
 		time.Sleep(wait)
 	}
 	cur, ok := s.nodeSession(machine, sess.SessionID)
-	if !ok || !screencard.CanProbe(cur) || cur.Agent != sess.Agent || s.agentArchives.snapshot.Archived(machine, cur) {
+	if !ok || !screencard.CanProbe(cur) || cur.Agent != sess.Agent || s.agentArchives.Published().Archived(machine, cur) {
 		return
 	}
 	connected := s.devs.ConnectedAt(machine)
@@ -91,7 +91,7 @@ func (s *Service) createScreenInteraction(machine string, sess proto.Session) {
 		return
 	}
 	if latest, found := s.nodeSession(machine, cur.SessionID); !found || !screencard.SameCapture(cur, latest) ||
-		!screencard.CanProbe(latest) || s.agentArchives.snapshot.Archived(machine, latest) {
+		!screencard.CanProbe(latest) || s.agentArchives.Published().Archived(machine, latest) {
 		return
 	}
 	if s.taskScreenStale(ctx, machine, cur, time.Now()) {
@@ -123,7 +123,7 @@ func (s *Service) createScreenInteraction(machine string, sess proto.Session) {
 	fresh := func() bool {
 		latest, found := s.logicalHistory().NodeSessionNoDB(machine, cur.SessionID)
 		return found && screencard.SameCapture(cur, latest) && screencard.CanProbe(latest) &&
-			s.devs.ConnectedAt(machine).Equal(connected) && !s.agentArchives.snapshot.Archived(machine, latest)
+			s.devs.ConnectedAt(machine).Equal(connected) && !s.agentArchives.Published().Archived(machine, latest)
 	}
 	reading := cardbook.NewReading(machine, cur, text, d, ix, observed, fresh, resumeGrace).Owned(owned).Idle(idle).Native(approval, rows)
 	got := s.fleet.cards.ReadScreen(reading, time.Now(), func(_ context.Context, _ *cardbook.Card, r proto.Resolution) error {
@@ -260,7 +260,7 @@ func (s *Service) upgradeScreenCard(machine, session string, ix proto.Interactio
 			return
 		}
 		cur, ok := s.nodeSession(machine, session)
-		if ok && (screencard.Ended(cur) || s.agentArchives.snapshot.Archived(machine, cur)) {
+		if ok && (screencard.Ended(cur) || s.agentArchives.Published().Archived(machine, cur)) {
 			s.withdrawScreenCards(cur, func(open proto.Interaction) bool { return open.ID == ix.ID && open.CreatedAt.Equal(ix.CreatedAt) })
 			return
 		}
@@ -302,7 +302,7 @@ func (s *Service) ringScreenUpgradeIfDue(ix proto.Interaction, card *cardbook.Ca
 		return false
 	}
 	if cur, ok := s.logicalHistory().NodeSessionNoDB(ix.MachineID, ix.SessionID); ok &&
-		(screencard.Ended(cur) || s.agentArchives.snapshot.Archived(ix.MachineID, cur)) {
+		(screencard.Ended(cur) || s.agentArchives.Published().Archived(ix.MachineID, cur)) {
 		s.withdrawScreenCards(cur, func(open proto.Interaction) bool { return open.ID == ix.ID && open.CreatedAt.Equal(ix.CreatedAt) })
 		return true
 	}
@@ -326,7 +326,7 @@ const screenHandedBackFor = 24 * time.Hour
 
 func (s *Service) retryScreenAfterQuiet(machine, session string, wait time.Duration) {
 	time.AfterFunc(wait, func() {
-		if cur, ok := s.nodeSession(machine, session); ok && screencard.Readable(cur) && !screencard.Ended(cur) && !s.agentArchives.snapshot.Archived(machine, cur) {
+		if cur, ok := s.nodeSession(machine, session); ok && screencard.Readable(cur) && !screencard.Ended(cur) && !s.agentArchives.Published().Archived(machine, cur) {
 			s.fleet.cards.Screens().Schedule(machine, cur, s.createScreenInteraction)
 		}
 	})

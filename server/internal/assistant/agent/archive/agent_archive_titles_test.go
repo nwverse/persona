@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_fleet
-
-package assistant
+package archive
 
 import (
 	"context"
@@ -29,25 +27,25 @@ func TestArchiveRowsCarryBoundedTitles(t *testing.T) {
 		t.Errorf("a title that fits changed: %q", got)
 	}
 
-	saved, _ := archiveTestService(t)
-	records := map[string]agentArchive{runtimeListID("mac", "old-session"): {
+	saved, _ := archiveFixture(t)
+	records := map[string]archiveread.Record{archiveread.RuntimeListID("mac", "old-session"): {
 		Session: archiveread.StoredSession{MachineID: "mac", SessionID: "old-session", Agent: "codex", Title: long,
 			Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: time.Now().Add(-48 * time.Hour),
 			Capabilities: &proto.SessionCapabilities{Read: true}},
 		Archived: true, ChangedAt: time.Now().Add(-24 * time.Hour),
 	}}
-	if err := saved.st.PutSetting(context.Background(), agentArchivesKey, records); err != nil {
+	if err := saved.st.PutSetting(context.Background(), SettingKey, records); err != nil {
 		t.Fatal(err)
 	}
-	restarted, _ := archiveTestService(t)
-	restarted.s.setStore(func() Store { return saved.st })
-	restarted.d.setSessions("mac", nil)
-	rows := archiveRows(t, restarted.s)
+	restarted, _ := archiveFixture(t)
+	restarted.h.SetStore(saved.st)
+	restarted.list(nil)
+	rows := archiveRows(t, restarted.o)
 	if len(rows) != 1 || rows[0].SessionID != "old-session" {
 		t.Fatalf("archived rows: %d, want the saved record's", len(rows))
 	}
 	cut("GET /api/v1/sessions/archived", rows[0].Title)
-	for _, row := range restarted.s.decorated("mac") {
+	for _, row := range inventory(t, restarted.o) {
 		if row.SessionID == "old-session" {
 			cut("the whole list", row.Title)
 		}

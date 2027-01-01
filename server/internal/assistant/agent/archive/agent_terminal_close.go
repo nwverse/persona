@@ -1,10 +1,12 @@
-package assistant
+package archive
 
 import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Closing an Agent's terminal when its session ends (#10355): the owner's setting assistant.close_ended_terminals,
@@ -26,22 +28,22 @@ import (
 // conversations, other tools' sessions, Agents Persona did not start, and panes Persona did not open for the session
 // (the node checks its mark). The node checks again under the session's locks before it closes anything.
 
-// endedSeen: (machine, session) → seen running in a pane by closeEndedAgentTerminals. In memory: after a manager
+// EndedSeen: (machine, session) → seen running in a pane by CloseEndedAgents. In memory: after a manager
 // restart an Agent has to be seen running again before its end closes anything, so a terminal is closed later or
 // not at all, never by mistake.
-type endedSeen map[[2]string]bool
+type EndedSeen struct{ running map[[2]string]bool }
 
-// closeEndedTerminals: assistant.close_ended_terminals is on (off by default).
-func (s *Service) closeEndedTerminals(ctx context.Context) bool {
-	return s.settings(ctx).Closing.ClosesEnded()
+// ClosesEnded: assistant.close_ended_terminals is on (off by default).
+func (s *Owner) ClosesEnded(ctx context.Context, h EndedHost) bool {
+	return h.ClosesEnded(ctx)
 }
 
-// closeEndedTerminal asks machine's node to close session's terminal: the running, idle Agent and its tab, or with
+// CloseEnded asks machine's node to close session's terminal: the running, idle Agent and its tab, or with
 // it already gone the shell it left (after_exit). cause is what the close records (an automatic cause keeps the
 // supervisor's resume, node retire.go); empty for an Agent that already quit, whose own cause stays. closed false
 // with no error: it was not running and left no shell the node could close.
-func (s *Service) closeEndedTerminal(ctx context.Context, machine, session string, cause proto.StopCause) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentArchiveCloseTimeout)
+func (s *Owner) CloseEnded(ctx context.Context, h EndedHost, machine, session string, cause proto.StopCause) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), CloseTimeout)
 	defer cancel()
 	params := map[string]any{"session_id": session, "close_terminal": true, "after_exit": true}
 	if cause != proto.StopUnknown {
@@ -50,8 +52,8 @@ func (s *Service) closeEndedTerminal(ctx context.Context, machine, session strin
 	var out struct {
 		Closed bool `json:"closed"`
 	}
-	if err := s.call(ctx, machine, deviceSessionRetire, params, &out); err != nil {
-		if retirementPaneMissing(err) {
+	if err := h.Call(ctx, machine, "session.retire", params, &out); err != nil {
+		if taskapp.RetirementPaneMissing(err) {
 			return true, nil
 		}
 		return false, err
@@ -59,19 +61,23 @@ func (s *Service) closeEndedTerminal(ctx context.Context, machine, session strin
 	return out.Closed, nil
 }
 
-// closeEndedAgentTerminals closes, with the setting on, the terminals Agents left when they quit (archiveread.EndedOnItsOwn):
+// CloseEndedAgents closes, with the setting on, the terminals Agents left when they quit (archiveread.EndedOnItsOwn):
 // each once, after seen saw it running in a pane. Off, it forgets what it saw and asks nothing.
-func (s *Service) closeEndedAgentTerminals(ctx context.Context, seen endedSeen) {
-	if !s.closeEndedTerminals(ctx) {
+func (s *Owner) CloseEndedAgents(ctx context.Context, h EndedHost, observation *EndedSeen) {
+	if observation.running == nil {
+		observation.running = make(map[[2]string]bool)
+	}
+	seen := observation.running
+	if !s.ClosesEnded(ctx, h) {
 		clear(seen)
 		return
 	}
 	listed := map[[2]string]bool{}
-	for _, d := range s.devices(ctx) {
+	for _, d := range h.DeviceList(ctx) {
 		var list []proto.Session
 		var err error
 		if d.Reachable {
-			list, err = s.listedSessions(ctx, d.ID)
+			list, err = h.ListedSessions(ctx, d.ID)
 		}
 		if !d.Reachable || err != nil {
 			for k := range seen { // an unreachable machine keeps what was seen
@@ -97,20 +103,20 @@ func (s *Service) closeEndedAgentTerminals(ctx context.Context, seen endedSeen) 
 				continue
 			}
 			if c.Capabilities.StopCause == proto.StopUnknown {
-				if err := s.ensureTodosLoaded(ctx); err != nil {
+				if err := h.EnsureTodosLoaded(ctx); err != nil {
 					continue
 				}
-				if _, active := s.todos.activeTodo([2]string{d.ID, c.SessionID}); active {
-					s.logf("ended agent %s/%s: kept its terminal for the open task (unknown stop cause)", d.ID, short(c.SessionID))
+				if h.TodoActive([2]string{d.ID, c.SessionID}) {
+					h.Logf("ended agent %s/%s: kept its terminal for the open task (unknown stop cause)", d.ID, textfmt.Short(c.SessionID))
 					continue
 				}
 			}
-			closed, err := s.closeEndedTerminal(ctx, d.ID, c.SessionID, proto.StopUnknown)
+			closed, err := s.CloseEnded(ctx, h, d.ID, c.SessionID, proto.StopUnknown)
 			switch {
 			case err != nil:
-				s.logf("ended agent %s/%s: its terminal stays: %v", d.ID, short(c.SessionID), err)
+				h.Logf("ended agent %s/%s: its terminal stays: %v", d.ID, textfmt.Short(c.SessionID), err)
 			case closed:
-				s.logf("ended agent %s/%s: closed its terminal (close_ended_terminals)", d.ID, short(c.SessionID))
+				h.Logf("ended agent %s/%s: closed its terminal (close_ended_terminals)", d.ID, textfmt.Short(c.SessionID))
 			}
 		}
 	}

@@ -642,7 +642,9 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			set: s.setMemoryDreaming},
 		s.offByDefaultBoolSetting(settings.MemoryTurnDisplayKey, "assistant-settings_tool.change_memory_turn_display", getSet, func(v *Settings) **bool { return &v.MemoryTurnDisplay }),
 		{Setting: settings.ManagerEntry("assistant.close_ended_terminals", getSet),
-			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.closeEndedTerminals(ctx)), nil },
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(s.archives().ClosesEnded(ctx, s.agentArchiveHost())), nil
+			},
 			set: s.setCloseEndedTerminals},
 		{Setting: settings.ManagerEntry("assistant.agent_card_supervision", getSet),
 			get: func(ctx context.Context) (string, error) { return s.agentCardSupervision(ctx), nil },
@@ -2256,7 +2258,7 @@ func (s *Service) setMemoryHandoffStanding(ctx context.Context, v json.RawMessag
 }
 
 func (s *Service) setCloseEndedTerminals(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSettingWith(ctx, v, s.closeEndedTerminals, "assistant.close_ended_terminals is unchanged", settings.BoolChangeCard("change_close_ended_terminals"), func(v Settings) any { return v.Closing.CloseEndedImage() }, func(v *Settings, on bool) { v.Closing.CloseEnded(on) }, "assistant.close_ended_terminals is %v for Agents that end from now on (terminals already left open stay).")
+	return s.setBoolSettingWith(ctx, v, func(ctx context.Context) bool { return s.archives().ClosesEnded(ctx, s.agentArchiveHost()) }, "assistant.close_ended_terminals is unchanged", settings.BoolChangeCard("change_close_ended_terminals"), func(v Settings) any { return v.Closing.CloseEndedImage() }, func(v *Settings, on bool) { v.Closing.CloseEnded(on) }, "assistant.close_ended_terminals is %v for Agents that end from now on (terminals already left open stay).")
 }
 
 // setAgentCardsToOwner is the older on/off form: true is scope off, false is main_only (the default).

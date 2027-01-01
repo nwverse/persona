@@ -549,7 +549,7 @@ func (s *Service) agentNaming() *agentnaming.Component {
 		return c
 	}
 	s.agentNames.CompareAndSwap(nil, assembly.NewAgentNaming(s, s, s, assembly.AgentNamingPorts{
-		ArchivedRow: s.archivedRow,
+		ArchivedRow: s.archives().Lookup,
 		Ask:         s.Ask,
 		FindAgent:   s.findAgent,
 		FleetMachine: func(id string) (string, func(proto.Session) bool, bool) {

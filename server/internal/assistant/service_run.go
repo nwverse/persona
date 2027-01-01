@@ -48,7 +48,7 @@ func (s *Service) Run(ctx context.Context) {
 	}
 	s.recoverSendsOut(recoverCtx) // sends of more for accepted tasks the manager before this one left out (tasks_sends_out.go)
 	s.approvals.RecoverManager(journalPort(s), taskFailTimeout)
-	s.recoverIdleArchiveAudit(recoverCtx)
+	s.idleArchives().RecoverAudit(recoverCtx)
 	s.recoverHeldTodoWork(recoverCtx)
 	s.convswitch().Warm(recoverCtx)
 	cancel()
@@ -132,7 +132,7 @@ func shutdown(s *Service, budget time.Duration) {
 	s.viewBook.Stop()
 	s.directions().Stop()
 	s.directionTreeStop()
-	s.stopIdleArchiveAuditRetry()
+	s.idleArchives().StopRetry()
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	s.drainInflight(budget)

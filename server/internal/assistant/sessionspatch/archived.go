@@ -24,7 +24,7 @@ func (h *History) ForgetArchived(machine string) { delete(h.archived, machine) }
 // archivedSentKey tracks the fast-path inputs to tellArchived so unchanged
 // node+archive inputs skip building rows and attaching views altogether.
 type archivedSentKey struct {
-	of         *map[string]archiveread.Record
+	of         archiveread.Version
 	listed     string
 	hidden     string
 	incomplete bool
@@ -64,27 +64,20 @@ func (h *History) tellArchived(machine string, part archiveread.Part, hide map[[
 	for _, id := range hidden {
 		withheld = append(withheld, wireids.SessionID(id))
 	}
-	rows := make([]proto.Session, 0, len(part.Rows))
-	for _, r := range part.Rows {
+	rows := make([]proto.Session, 0, len(part.Rows()))
+	for _, r := range part.Rows() {
 		if !hide[[2]string{machine, r.SessionID}] {
 			rows = append(rows, r)
 		}
 	}
 	b, _ := json.Marshal(rows)
-	key := archivedSentKey{of: part.Of, listed: part.Listed, hidden: strings.Join(hidden, "\n"), incomplete: incomplete, n: len(b), sum: sha256.Sum256(b)}
+	key := archivedSentKey{of: part.Version(), listed: part.Listed(), hidden: strings.Join(hidden, "\n"), incomplete: incomplete, n: len(b), sum: sha256.Sum256(b)}
 	canPatch := allowPatch && !incomplete
 	last, hadLast := h.archived[machine]
 	if hadLast && last.key == key && (!canPatch || last.patched) {
 		return true
 	}
-	rows = slices.Grow(rows, len(part.Keys))
-	release := part.Read()
-	for _, key := range part.Keys {
-		if r := archiveread.Row(part.Records[key]); !hide[[2]string{machine, r.SessionID}] {
-			rows = append(rows, r)
-		}
-	}
-	release()
+	rows = part.AppendVisible(rows, machine, hide)
 	if h.archived == nil {
 		h.archived = map[string]archivedSent{}
 	}

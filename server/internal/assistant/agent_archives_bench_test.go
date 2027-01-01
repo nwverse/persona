@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -29,14 +30,14 @@ func BenchmarkPublishListWithArchive(b *testing.B) {
 				d.add("box", "Computer")
 				st := newFleetMem()
 				s := New(Options{Hub: f, Devices: d, Store: func() Store { return st }})
-				archive := map[string]agentArchive{}
+				archive := map[string]archiveread.Record{}
 				for i := range records {
 					at := time.Unix(1600000000+int64(i), 0)
 					sess := archiveread.Snapshot(proto.Session{MachineID: "box", SessionID: fmt.Sprintf("a%05d", i), Title: "An archived task",
 						Cwd: "/code/example", Agent: "claude", UpdatedAt: at, LastText: strings.Repeat("x", 180)})
-					archive[runtimeListID("box", sess.SessionID)] = agentArchive{Session: archiveread.KeepSession(sess), Archived: true, ChangedAt: at}
+					archive[archiveread.RuntimeListID("box", sess.SessionID)] = archiveread.Record{Session: archiveread.KeepSession(sess), Archived: true, ChangedAt: at}
 				}
-				if err := st.PutSetting(context.Background(), agentArchivesKey, archive); err != nil {
+				if err := st.PutSetting(context.Background(), agentarchive.SettingKey, archive); err != nil {
 					b.Fatal(err)
 				}
 				list := make([]proto.Session, 200)
@@ -65,73 +66,6 @@ func BenchmarkPublishListWithArchive(b *testing.B) {
 				b.ReportMetric(float64(told)/float64(n), "told-B/op")
 				f.mu.Unlock()
 			})
-		}
-	}
-}
-
-func BenchmarkApplyArchives_500Sessions(b *testing.B) {
-	ctx := context.Background()
-	f := newFakeHub()
-	f.devices = []Device{{ID: "box", Home: "/home/u"}}
-	d := newFleetDevs()
-	d.add("box", "Computer")
-	st := newFleetMem()
-	s := New(Options{Hub: f, Devices: d, Store: func() Store { return st }})
-
-	at := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
-	archive := map[string]agentArchive{}
-	list := make([]proto.Session, 500)
-	for i := range list {
-		sid := fmt.Sprintf("claude-11111111-2222-4333-8444-%012d", i)
-		sess := proto.Session{
-			MachineID: "box",
-			SessionID: sid,
-			Cwd:       "/code/example",
-			Agent:     "claude",
-			Status:    proto.StatusIdle,
-			Title:     "Example session",
-			UpdatedAt: at,
-		}
-		if i < 20 {
-			sess.SetAliases([]string{fmt.Sprintf("pane-w1-p%02d", i)})
-		}
-		list[i] = sess
-		if i < 50 {
-			archive[runtimeListID("box", sid)] = agentArchive{
-				Session:   archiveread.KeepSession(archiveread.Snapshot(sess)),
-				Archived:  i < 25,
-				ChangedAt: at,
-			}
-		}
-	}
-	for i := range 200 {
-		sid := fmt.Sprintf("archived-tail-%04d", i)
-		sess := archiveread.Snapshot(proto.Session{
-			MachineID: "box",
-			SessionID: sid,
-			Cwd:       "/code/example",
-			Agent:     "claude",
-			UpdatedAt: at,
-		})
-		archive[runtimeListID("box", sid)] = agentArchive{
-			Session:   archiveread.KeepSession(sess),
-			Archived:  true,
-			ChangedAt: at,
-		}
-	}
-	if err := st.PutSetting(ctx, agentArchivesKey, archive); err != nil {
-		b.Fatal(err)
-	}
-
-	mark := s.archiveMark()
-	if _, _, err := s.applyArchives(ctx, "box", list, mark, true); err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		if _, _, err := s.applyArchives(ctx, "box", list, mark, true); err != nil {
-			b.Fatal(err)
 		}
 	}
 }

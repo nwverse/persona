@@ -1163,7 +1163,7 @@ after this read. An explicit assistant resume still verifies the node's current 
 While a node row is still listed, the read-only archive overlay preserves that row's own stop cause and terminal
 viewability, dropping live controls. It does not replace a current unknown or user stop with an older archive's cause.
 
-**Agents a continuation replaced** (#25467, `assistant/tasks_close_superseded.go`): a `continues` or `todo_id` takeover
+**Agents a continuation replaced** (#25467, `assistant/agent/archive/tasks_close_superseded.go`): a `continues` or `todo_id` takeover
 stops the earlier Agents and releases their links, so the pass above, which reads only current links, never reached
 them. Once the task is done, the same pass also archives (never stops) such an Agent with the `task_retired` source:
 only when the same to-do released it for a later Agent of its own and no other to-do has linked it since. It must be
@@ -1237,7 +1237,7 @@ offers an explicit preview and confirmation for eligible items.
 
 ## Closed sessions archive themselves
 
-#3618 (`assistant/agent_archive_auto.go`). A stopped or closed Agent stays in the lists as not running, so after a few weeks most of the list is finished tasks' sessions that no longer run and the Agents that matter are hard to find. Every five minutes, in the loop that stops Agents, the manager archives a session when all of these hold:
+#3618 (`assistant/agent/archive/agent_archive_auto.go`). A stopped or closed Agent stays in the lists as not running, so after a few weeks most of the list is finished tasks' sessions that no longer run and the Agents that matter are hard to find. Every five minutes, in the loop that stops Agents, the manager archives a session when all of these hold:
 
 - it is **closed**: its Agent runs in no host (its terminal may still hold the shell it ran in, #4754): no `pane_id`, no `host`, and it is neither working nor starting. The status does not decide it. A closed session reads `offline`, but just as often `interrupted` with state `unknown`: a node that restarts marks the sessions it had running in a pane as interrupted so the apps offer **Continue**, the mark stays until a message resumes the session, and the unified state has no value for it. Some keep the `idle` or `unknown` their host last reported. A session another tool lists (`source_kind`) counts as closed only when that tool says `offline`;
 - it has been **idle for `archive_closed_days`** (assistant setting, default 3, `0` turns the pass off, 0–3650, `GET` / `PUT /api/v1/assistant`), counted from the latest of its last step, the moment its latest to-do was done, and the last time its archive state changed (so a session the user restored is not taken straight back);

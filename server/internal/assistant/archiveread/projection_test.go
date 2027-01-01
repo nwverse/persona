@@ -198,14 +198,14 @@ func TestAppliedWholeAndApart(t *testing.T) {
 	if got := sessionIDs(shown); strings.Join(got, ",") != "visible,tail-rest" {
 		t.Fatalf("Apart shown = %v, want visible,tail-rest", got)
 	}
-	if got := sessionIDs(part.Rows); strings.Join(got, ",") != "listed-arch" {
-		t.Fatalf("Apart part.Rows = %v, want listed-arch", got)
+	if got := sessionIDs(part.rows); strings.Join(got, ",") != "listed-arch" {
+		t.Fatalf("Apart part.rows = %v, want listed-arch", got)
 	}
-	if strings.Join(part.Keys, ",") != RuntimeListID("mac", "tail-arch") {
-		t.Fatalf("Part.Keys = %v", part.Keys)
+	if strings.Join(part.keys, ",") != RuntimeListID("mac", "tail-arch") {
+		t.Fatalf("Part.Keys = %v", part.keys)
 	}
-	if part.Records == nil || len(part.Records) != 2 {
-		t.Fatalf("Part did not carry the record set: %+v", part.Records)
+	if part.records == nil || len(part.records) != 2 {
+		t.Fatalf("Part did not carry the record set: %+v", part.records)
 	}
 }
 
@@ -332,7 +332,7 @@ func TestThePublishedRow(t *testing.T) {
 	if _, archived, read := p.Row("studio", "old"); archived || read {
 		t.Errorf("nothing published: %t, %t", archived, read)
 	}
-	if all := p.All(); all.Of != nil || len(all.Records) != 0 {
+	if all := p.All(); all.of != nil || len(all.records) != 0 {
 		t.Errorf("all of nothing: %+v", all)
 	}
 	records := map[string]Record{RuntimeListID("studio", "old"): {Session: KeepSession(proto.Session{MachineID: "studio", SessionID: "old", Cwd: "/work/site"}), Archived: true}}
@@ -340,7 +340,7 @@ func TestThePublishedRow(t *testing.T) {
 	if row, archived, read := p.Row("studio", "old"); !archived || !read || row.Cwd != "/work/site" || !row.Archived {
 		t.Errorf("its record: %+v, %t, %t", row, archived, read)
 	}
-	if all := p.All(); all.Of != &records || len(all.Records) != 1 || len(all.Keys)+len(all.Rows) != 0 {
+	if all := p.All(); all.of != &records || len(all.records) != 1 || len(all.keys)+len(all.rows) != 0 {
 		t.Errorf("all of it: %+v", all)
 	}
 	for _, of := range [][2]string{{"studio", "other"}, {"laptop", "old"}} {

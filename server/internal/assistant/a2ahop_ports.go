@@ -81,7 +81,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		SelfSpace:       s.selfSpace,
 		NodeExecutable:  s.nodeExecutable,
 		IsA2ASubagent:   s.isA2ASubagent,
-		ArchivedRow:     s.archivedRow,
+		ArchivedRow:     s.archives().Lookup,
 		DeletedConversation: func(ctx context.Context, machine, id string) (a2ahop.DeletedConvView, bool, error) {
 			dc, ok, err := s.deletedConversation(ctx, machine, id)
 			return a2ahop.DeletedConvView{Hidden: dc.Hidden}, ok, err
