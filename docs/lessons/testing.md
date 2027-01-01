@@ -832,6 +832,12 @@ An unrecognized transcript line returns the four JSON bytes `null`. Compare the 
 assert that the C buffer or JNI string is present. In the ArkTS decoder, only `undefined` asks for a fallback.
 Replaying a known user line with a fallback that fails the test catches accidental `null` coalescing.
 
+## Preserve empty output in timeline receipt comparisons (#52876)
+
+A result ending in `Output:` and a newline after a timestamp header is empty to the Go reader. Trimming
+before removing that header leaves the word `Output:` in the older HarmonyOS decision reader. Pass the original
+bytes to each reader and pin both results for question and plan tools. Trimming in the test adapter hides the difference.
+
 ## Stream a large projection batch into Node (#52648)
 
 A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous

@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents`, `timeline_highlights` / `todo_wait` / `onboarding`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -146,6 +146,7 @@ emulator results never fill the physical-device column.
 | `rewind_edit` | [36 edit decisions, 26 rewind points and 8 branch views](../../spec/fixtures/rewind-edit/README.md), bounded matrices and malformed inputs | All 70 under CheckJNI, plus Kotlin edit and branch comparisons | All 70, independent C11 client | | All 70 through the helper, optional hook and TypeScript fallback | Compile and declaration checks only | No production reader switch (#52822) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `todo_counts` / `pref_scope` / `file_types` | [11 filed lists](../../spec/fixtures/todo-counts/README.md), [nine snapshots](../../spec/fixtures/pref-scope/cases.json), [two real files](../../spec/fixtures/file-types/README.md), bounded matrices and refusals | All 22, host/debug only | All 22, independent C11 client | | All 22 through the helper and optional hooks | Exports and declarations checked, module not loaded | Replay only (#52668) | No device run |
+| `timeline_highlights` / `todo_wait` / `onboarding` | [7 transcripts and 3 cold overlays](../../spec/fixtures/timeline-highlights/README.md), [14 wait reasons](../../spec/fixtures/todo-wait/README.md), [8 setup traces](../../spec/fixtures/onboarding/cases.json) and bounded matrices | All 32 under CheckJNI, host/debug only | All 32, independent C11 client | | All 32 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52876) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `stream_chunks` / `stream_repair` | Split 21; repair covers fence, table, final-marker, inline, math-end and plain-open-fence source-derived assertions | Split 21; repair 21 fence + 6 end, 22 table + 15 end, 14 final-marker, 51 explicit inline + 13 boundary, 6 explicit math end + 57 boundary expectations and 342 mixed-reply prefixes; plain fence 5 explicit + 31 boundary | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split 21 on macOS; repair not implemented | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split NAPI unexecuted; repair and plain-fence NAPI exports committed, real NAPI not executed | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -1080,6 +1081,50 @@ Node.js 24, the Go version in `server/go.mod` and Swift 6.2+ (`swiftc` on PATH o
 cargo test --locked -p persona-core --test todo_counts_pref_scope_file_types -- --include-ignored --nocapture
 ```
 
+## Timeline highlights, waiting reasons and resumable setup (#52876)
+
+These synchronous functions are for native maintainers replaying snapshots off the main thread. They do not
+replace any live reader. The server still owns authentication, durable history, placement, writes and notifications.
+Rust, the independent C11 client, host JNI and ArkTS compare every result in [manifest order](tests/timeline_wait_onboarding_manifest.json).
+
+- `timeline_highlights` accepts one ordered `{items, pending_tool_use_ids?, starred_item_ids?}` transcript or
+  `{inputs, stars}` for one cold session (up to 8 MiB). Both return `{inputs}` with compact positions only.
+  Text and image blocks share an entry stem. A hidden exchange still ends the preceding turn. Only live calls,
+  stars and owner answers introduce marks. Existing `conclusion` marks survive normalization; obsolete marks and
+  `changed_files` do not. Origins use the client's `scheduled` and `relay` spellings. Stable star IDs match before
+  sequence numbers. Positional IDs need a 32-hex proof with the same segment prefix and a sequence on a cold node.
+  This is not the manager's durable fingerprint lookup, historical interaction lookup, model judgment or density cap.
+  `receipt_reader` defaults to `hub`. Use `harmony` only to reproduce the TypeScript decision reader's handling of
+  timestamp headers and bracketed prefixes. It trims before stripping headers, so a wrapped empty `Output:` can count
+  as an answer for a question or plan. The differential pins both answers instead of pre-trimming the source data.
+- `todo_wait` takes `{now, todo, sessions?, steps?}` (up to 4 MiB) and returns the reason itself or JSON `null`.
+  It reads the waiting facts in the shared cases, not a complete list or board. Parent ties favor the parent;
+  child ties use creation time, then ID. An open pull request must have a matching observation less than 15 minutes
+  old. A usage reset has ten minutes of grace. Dates are absolute UTC instants, never local labels or relative timers.
+  Watch commands are data only. No probe, link or wake runs here.
+- `onboarding` takes `{enabled, operations}` (up to 256 events and 1 MiB). Submit only `op` and the applicable
+  `owner`, `device`, `receipt` and `step`, never fixture `want_*` keys. Each non-restart operation returns one entry
+  in an array: `{enabled, status, next, steps, receipt?, duplicate, writes}`. `steps` maps each ordered ID to its
+  disposition; `next` is empty at completion. `writes` counts new receipts across owners. A fresh key for the same
+  disposition returns the first receipt, but reusing a key with another device, action or step fails. Restart restores
+  a versioned logical receipt log from bytes. It is **not** the server's timestamped settings format. A disabled
+  request returns the initial view without reading progress or recording a receipt. Hosts never write settings here.
+
+Failures return an empty C buffer, a non-null empty JNI string or a NAPI error. A successful non-wait returns
+four bytes (`null`). Only an unavailable hook, a failed call or an unsupported decode selects the caller's TypeScript
+fallback. Neither the C nor the JNI projections ship in Android Release.
+
+The [opt-in comparison](tests/timeline_wait_onboarding_differential.mjs) installs three temporary Go test overlays.
+It runs the transcript classifier, the real manager overlay with an in-memory star setting and no history,
+`ViewsAndWaits` with the fixture adapter, and the setup service with its serialized test store. It also compares the
+HarmonyOS timeline classifier and star mapper, then feeds the waiting reasons to `TodoWaitText` in three locales.
+The additional to-do view corpus passes the original input to Go and only the supported wait facts to Rust.
+From `native/app-core` with Node.js 24 and the Go toolchain in `server/go.mod`:
+
+```sh
+cargo test --locked -p persona-core --test timeline_wait_onboarding -- --include-ignored --nocapture
+```
+
 ## Android comparisons and HarmonyOS consumers (#52150)
 
 Android Debug builds opt in with `-Ppersona.projections=shadow`. The Kotlin results stay authoritative. All
@@ -1387,6 +1432,8 @@ snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 
 for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_todo_counts` for 11 lists, `persona_core_project_pref_scope` for nine snapshots and both reports,
 `persona_core_project_file_types` for two raw files and `persona_core_project_file_types_ext` for eight extensions,
+`persona_core_project_timeline_highlights` for ten turn and star cases, `persona_core_project_todo_wait` for 14 rows,
+`persona_core_project_onboarding` for eight traces with 31 replies and three restarts,
 `persona_core_project_inbox` for 65 item, list and bar results, `persona_core_project_sidebar_chats` for the 39 sidebar
 snapshots, `persona_core_project_fold_changes` and `persona_core_project_fold_sources` for the 13 and 11 work
 summaries (including swapped-manifest controls), `persona_core_project_side_fold` for all 15 inventories and pages,
@@ -1705,6 +1752,7 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectNavigation`, `coreProjectUsageWindows`, `coreProjectAgentNames`,
 `coreProjectForward`, `coreProjectTimeRule`, `coreProjectInputClip`, `coreProjectRewindEdit`,
 `coreProjectTodoCounts`, `coreProjectPrefScope`, `coreProjectFileTypesExt`, `coreProjectFileTypes`,
+`coreProjectTimelineHighlights`, `coreProjectTodoWait`, `coreProjectOnboarding`,
 `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
 `coreProjectViewedImages` (#9577), `coreProjectRecents` (#9584), `coreProjectTaskIndex` and `coreProjectTurns`; their
