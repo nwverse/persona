@@ -498,12 +498,12 @@ func testTaskSilentTurnFailsAndRetriesOnce(t *testing.T, prompt string, selected
 		t.Fatalf("save: %d %s (%v)", got.Code, got.Body, err)
 	}
 
-	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
-		Cwd: "/home/me/.persona/assistant"})
 	from := n.callCount()
-	if _, err := runNow(t, h, saved.Task.ID); err != nil {
+	started, err := runNow(t, h, saved.Task.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
+	n.setSessions("server", proto.Session{SessionID: started.SessionID, Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true, Cwd: "/home/me/.persona/assistant"})
 	sent, _ := n.lastSend(t)["text"].(string)
 	if !strings.Contains(sent, "早报") || selected && !strings.Contains(sent, reviewSelection) ||
 		!selected && !strings.Contains(sent, prompt) {
@@ -512,7 +512,7 @@ func testTaskSilentTurnFailsAndRetriesOnce(t *testing.T, prompt string, selected
 	n.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: sent},
 		proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText}, turnDurationItem())
 	// The turn ends after the first poll saw it working.
-	waitFor(t, "the watcher to read the turn working", func() bool { return n.watcherReadAfter(from, "s1") != "" })
+	waitFor(t, "the watcher to read the turn working", func() bool { return n.watcherReadAfter(from, started.SessionID) != "" })
 	n.mu.Lock()
 	for i := range n.sessions["server"] {
 		n.sessions["server"][i].Status, n.sessions["server"][i].State = proto.StatusOffline, proto.StateIdle
@@ -524,11 +524,11 @@ func testTaskSilentTurnFailsAndRetriesOnce(t *testing.T, prompt string, selected
 			return r.RefID == saved.Task.ID && r.Status == schedule.RunFailed && r.Error == want
 		})
 	})
-	if p := n.pushedBy(time.Now().Add(15 * time.Second)); len(p) == 0 || p[0].Title != "定时任务失败：早报" || p[0].SessionID != "s1" {
+	if p := n.pushedBy(time.Now().Add(15 * time.Second)); len(p) == 0 || p[0].Title != "定时任务失败：早报" || p[0].SessionID != started.SessionID {
 		t.Fatalf("the failure is pushed: %+v", p)
 	}
 	h.fleet.done.Working("held", time.Now())
-	if v, _ := h.fleet.done.SettleTurn("held", "s1", h.fleet.done.Ended("held", time.Now(), false), proto.Session{Status: proto.StatusDone}, false, false, time.Now(), time.Hour); v != donealert.FinishDrop {
+	if v, _ := h.fleet.done.SettleTurn("held", started.SessionID, h.fleet.done.Ended("held", time.Now(), false), proto.Session{Status: proto.StatusDone}, false, false, time.Now(), time.Hour); v != donealert.FinishDrop {
 		t.Fatal("the turn's own 「早报 · 完成了」 push is held back (the failure was pushed instead)")
 	}
 	waitFor(t, "the silent run retried", func() bool {

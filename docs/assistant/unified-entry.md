@@ -2055,7 +2055,7 @@ Table `task_plans`: `id`, `conversation`, `tasks` (JSON: each item's `title`, `n
 
 A round the hub starts for an owner-subscribed scheduled task (a routine or follow-up whose own run conversation is
 the task's, with no wake-on, inbox source or space) starts its writable tasks without an extra authorization
-(#51797): the schedule itself is the owner's standing request. Two server checks decide this:
+(#51797): the schedule itself is the owner's standing request. Three server checks decide this:
 
 - **Owner-attested configuration fingerprint.** The hub writes a fingerprint of the prompt and run location (run
   computer, working directory, conversation and space; not the model or effort) when the owner creates the task in
@@ -2067,6 +2067,16 @@ the task's, with no wake-on, inbox source or space) starts its writable tasks wi
   fingerprint (including every pre-change task and old kind grants) wait for the owner's Start; the next owner
   prompt/location save attests them. A prompt or run-location change made by a turn that read external content does
   not update the fingerprint, so the changed task waits.
+- **Conversation free of the live snapshot since its first turn.** The transcript does not show the snapshot (chats,
+  Inbox, other Agents' work), so the hub settles this when the conversation starts, for a manual run and an automatic
+  one alike, by the Agent type the launcher runs rather than its name (`schedule/schedule_run_proof.go`). Claude Code
+  takes an id the hub registered first; Codex opens an empty thread, which reads no context, and the hub registers it
+  before the prompt. Other Agents start as usual and keep their conversation, and their tasks wait for Start. So does a
+  conversation the node gave another id or Agent than asked, which the task does not keep. A proven conversation never
+  gets the snapshot, and a launcher whose type cannot be read now starts nothing but keeps the snapshot out. Each save
+  of the task list lets a trusted task go of any conversation that ran without that trust or proof (the first owner
+  save, another prompt or location, facts or a state note removed, an earlier definition restored), so a kept
+  conversation is still proven after a hub restart without further stored state.
 - **Whole-conversation content check.** The hub reads the whole conversation (failing closed when coverage is
   incomplete) and rejects any turn that read web, mail, Inbox, chat/agent-transcript or other external content,
   carries a relayed/injected source, or contains a non-text item in the run conversation. Reading local files or

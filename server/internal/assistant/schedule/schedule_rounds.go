@@ -98,6 +98,7 @@ type schedRound struct {
 	basis    string
 	label    string
 	briefing bool
+	proof    runProof // of the conversation this round started (schedule_run_proof.go)
 }
 
 func (r schedRound) matchesRun(run ScheduleRun) bool {
@@ -121,23 +122,37 @@ func (c *Component) NoteRound(machine, session, task, basis string, at time.Time
 }
 
 func (c *Component) noteRunRound(machine, session, task, basis, runID string, at time.Time, snapshot ...Task) {
+	c.sched.Mu.Lock()
+	defer c.sched.Mu.Unlock()
+	c.sched.noteRoundLocked(machine, session, schedRound{Task: task, runID: runID, at: at, basis: basis}, snapshot...)
+}
+
+// noteStartRound is noteRunRound for the conversation a run of task starts, with what the start proves of it. A task
+// that lost the owner's trust since the start was planned gets the snapshot, so nothing is proven.
+func (c *Component) noteStartRound(machine, session string, task Task, at time.Time, snapshot Task, proof runProof) {
+	c.sched.Mu.Lock()
+	defer c.sched.Mu.Unlock()
+	if i := c.sched.IndexLocked(task.ID); proof == runClean && (i < 0 || !c.sched.Tasks[i].ownerTrusted()) {
+		proof = runUnproven
+	}
+	c.sched.noteRoundLocked(machine, session, schedRound{Task: task.ID, runID: task.promptRunID, at: at, proof: proof}, snapshot)
+}
+
+func (sc *Schedule) noteRoundLocked(machine, session string, round schedRound, snapshot ...Task) {
 	if machine == "" || session == "" {
 		return
 	}
-	c.sched.Mu.Lock()
-	defer c.sched.Mu.Unlock()
-	if c.sched.rounds == nil {
-		c.sched.rounds = map[string][]schedRound{}
+	if sc.rounds == nil {
+		sc.rounds = map[string][]schedRound{}
 	}
 	k := RoundKey(machine, session)
 	// The latest occurrence owns the live round even while the previous watcher is still settling.
-	list := slices.DeleteFunc(c.sched.rounds[k], func(r schedRound) bool { return r.Task == task || at.Sub(r.at) > RoundTTL })
-	round := schedRound{Task: task, runID: runID, at: at, basis: basis}
-	if len(snapshot) == 1 && snapshot[0].ID == task {
+	list := slices.DeleteFunc(sc.rounds[k], func(r schedRound) bool { return r.Task == round.Task || round.at.Sub(r.at) > RoundTTL })
+	if len(snapshot) == 1 && snapshot[0].ID == round.Task {
 		round.label = snapshot[0].Label()
 		round.briefing = snapshot[0].ScheduledBriefingAllowed()
 	}
-	c.sched.rounds[k] = append(list, round)
+	sc.rounds[k] = append(list, round)
 }
 
 // ScheduledBriefingTurn reports whether the turn under way in session on machine is a scheduled briefing's own first
@@ -302,9 +317,9 @@ func (c *Component) TrustedOwnerScheduleRound(ctx context.Context, machine, sess
 		return Task{}, false
 	}
 	// The owner must have attested this exact prompt and run location, the task must add no hub content to its
-	// prompt (facts/report/state note), and the whole conversation must be free of external content. A changed
-	// prompt/location or an old task without a usable fingerprint waits for Start.
-	if !round.ownerRoundEligible() || !ownerConfigTrusted(round) ||
+	// prompt (facts/report/state note), its conversation must be proven never to have carried the live snapshot, which
+	// the transcript does not show, and the transcript must be free of external content. Everything else waits for Start.
+	if round.RunSessionID != session || c.boundRunProof(ctx, round) != runClean ||
 		!c.conversationClean(ctx, machine, session, round.Label()) {
 		return Task{}, false
 	}

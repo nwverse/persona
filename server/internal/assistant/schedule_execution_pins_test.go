@@ -117,26 +117,25 @@ func TestTaskExecutionOverridePinsAcrossRestart(t *testing.T) {
 						t.Errorf("computer pin missing after restart: %+v", stored)
 					}
 					// Assert at the real outbound RPC, including a strict resume on the second run.
-					sends := 0
+					sends, pinned := 0, ""
 					f.answerNode(DeviceAssistantSend, func(machine string, raw json.RawMessage) (any, error) {
 						var p map[string]any
 						_ = json.Unmarshal(raw, &p)
-						sends++
-						model, effort := "", ""
-						if tc.field == "model" {
-							model = tc.value
-						} else {
-							effort = tc.value
+						model, effort := tc.value, ""
+						if tc.field != "model" {
+							model, effort = "", tc.value
 						}
 						gotModel, _ := p["model"].(string)
 						gotEffort, _ := p["effort"].(string)
 						if machine != "server" || p["launcher"] != "claude" || gotModel != model || gotEffort != effort || p["task_execution"] != true {
 							t.Errorf("saved override moved at send: machine=%s payload=%v", machine, p)
 						}
-						if sends == 2 && (p["session_id"] != "pinned-task" || p["resume_only"] != true) {
-							t.Errorf("second run lost strict resume: %v", p)
+						if sends++; sends == 1 {
+							pinned, _ = p["new_session_id"].(string) // the node takes the id it is given
+						} else if pinned == "" || p["session_id"] != pinned || p["resume_only"] != true {
+							t.Errorf("second run lost strict resume of %q: %v", pinned, p)
 						}
-						return map[string]string{"session_id": "pinned-task"}, nil
+						return map[string]string{"session_id": pinned}, nil
 					})
 					if r := request(restarted, "POST", "/api/v1/assistant/tasks/"+id+"/run", `{}`); r.Code != 200 {
 						t.Fatalf("manual run: %d %s", r.Code, r.Body.String())

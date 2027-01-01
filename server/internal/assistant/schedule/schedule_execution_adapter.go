@@ -394,7 +394,6 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	}
 	run.Execution = &ex
 	launcherAgent := c.host.Models().LauncherAgent(ctx, here, launcher)
-	canNameSession := launcherAgent == "claude"
 	if t.RunSessionID != "" {
 		m, ok := c.host.Device(ctx, t.RunMachineID)
 		switch {
@@ -478,8 +477,8 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			c.host.Logf("task %s into its conversation %s: %v; starting a new one", t.ID, textfmt.Short(t.RunSessionID), err)
 		}
 	}
-	// A trust rotation cleared the conversation binding while keeping the execution snapshot: label an execution
-	// transition for history even though the next run opens a fresh session.
+	// A released conversation (releaseUnprovenRunsLocked) leaves the execution snapshot: label an execution transition
+	// for history even though the next run opens a fresh session.
 	if t.RunSessionID == "" && t.RunExecution != nil {
 		if reason := taskExecutionChangeReason(t, ex, model.override); reason != "" {
 			run.ConversationReason = reason
@@ -492,7 +491,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	if err := dispatch.check(ctx); err != nil {
 		return taskAttemptResult{err: err, handled: true}
 	}
-	sess, unknown, adopt, err := c.startScheduledConversation(ctx, t, briefingSnapshot, text, ex, canNameSession, launcherAgent, manual, dispatch)
+	sess, unknown, err := c.startScheduledConversation(ctx, t, briefingSnapshot, text, ex, launcherAgent, dispatch)
 	if err != nil {
 		c.host.Logf("task %s: %v", t.ID, err)
 		return taskAttemptResult{task: t, run: run, err: err, unknown: unknown}
@@ -501,13 +500,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	run.MachineID, run.SessionID = sess.MachineID, sess.SessionID
 	c.host.Logf("task %s ran %s after its time (new conversation %s, kept for the next runs)", t.ID, lateness(due, time.Now()), textfmt.Short(sess.SessionID))
 	if fallback == nil {
-		if adopt {
-			c.AdoptConversation(t.ID, t.Visitor, sess.MachineID, sess.SessionID, sess.Launcher, ex)
-		} else {
-			// The node returned an id other than the pre-registered clean id (or cannot name sessions): the first
-			// turn cannot be proven snapshot-free. Do not bind/reuse this conversation for later rounds.
-			c.RotateRunConversationAfterTrust(t.ID)
-		}
+		c.AdoptConversation(t.ID, t.Visitor, sess.MachineID, sess.SessionID, sess.Launcher, ex)
 		if permissionSwitchOld != "" {
 			c.notePermissionRerun(t.ID, permissionSwitchMachine, permissionSwitchOld, sess.SessionID)
 		}

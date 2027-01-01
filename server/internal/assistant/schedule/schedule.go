@@ -919,6 +919,7 @@ func (c *Component) SaveScheduleLocked(sc *Schedule, tasks []Task, addedRuns []S
 	if tasks == nil {
 		tasks = []Task{} // null would read as "never moved over"
 	}
+	sc.releaseUnprovenRunsLocked(tasks)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if st := c.host.Store(); st != nil {
@@ -2283,10 +2284,8 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		}
 		// Tool writes attest the prompt/location only from a verified clean owner turn; stamp before copying t into
 		// the tasks slice, which stores task values.
-		trustRotated := false
 		if (i < 0 || ownerConfigChanged(prev, t)) && ownerTurnClean {
 			t.OwnerConfigTrust = encodeOwnerConfigTrust(ownerConfigFingerprint(t))
-			trustRotated = i >= 0
 		}
 		tasks := slices.Clone(sc.Tasks)
 		if i < 0 {
@@ -2321,9 +2320,6 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				_, _ = s.DeleteTask(context.WithoutCancel(applyCtx), t.ID)
 			}
 			return "", saveErr
-		}
-		if trustRotated {
-			s.RotateRunConversationAfterTrust(t.ID)
 		}
 		draft := isDraftPage
 		if pageTarget != nil {
@@ -4458,7 +4454,8 @@ func (t *Task) markNotOwner(ctx context.Context) {
 }
 
 // AdoptConversation makes a new conversation task id's own, and keeps it listed on
-// its machine however quiet it gets (keepListed), so the app can open it and the next run can see it is busy.
+// its machine however quiet it gets (keepListed), so the app can open it and the next run can see it is busy. The save
+// drops one a trusted round could not prove free of the live snapshot (releaseUnprovenRunsLocked).
 func (c *Component) AdoptConversation(id string, visitor bool, machine, session, launcher string, execution ...TaskExecution) {
 	if sc, err := c.LockedSchedule(context.Background()); err == nil {
 		// A conversation not the owner's changed the task while this run started the owner's (markNotOwner): the next
@@ -5062,15 +5059,11 @@ func (c *Component) ScheduleRoutes() {
 			t.NoticeGrant = t.NoticeBasis()
 		}
 		// The owner editor save attests the definition even when unchanged (a full form is an owner attestation);
-		// a toggle/metadata-only body leaves the fingerprint untouched. A new/changed fingerprint rotates the run
-		// conversation so the next round never inherits a conversation that carried the live snapshot (#51797).
-		trustRotated := c.attestOwnerConfigForClientEdit(old, &t, ownerDefinitionField(raw))
+		// a toggle/metadata-only body leaves the fingerprint untouched (#51797).
+		attestOwnerConfigForClientEdit(old, &t, ownerDefinitionField(raw))
 		if err := c.commitTaskExecutionEdit(r.Context(), &old, t, edit); err != nil {
 			writeTaskExecutionCommitError(w, err)
 			return
-		}
-		if trustRotated {
-			c.RotateRunConversationAfterTrust(t.ID)
 		}
 		if t.PageID != "" {
 			c.pages.Refresh(r.Context(), t.PageID)
@@ -5160,7 +5153,6 @@ func (c *Component) ScheduleRoutes() {
 			}
 		}
 		kept := map[string]bool{}
-		rotatedTrust := map[string]bool{}
 		for _, rt := range in.Routines {
 			prev, ok := old[rt.ID]
 			if !ok {
@@ -5203,9 +5195,7 @@ func (c *Component) ScheduleRoutes() {
 			}
 			// The legacy app list is owner-authenticated and always carries the definition: attest it only for
 			// edits the owner is allowed to save.
-			if c.attestOwnerConfigForClientEdit(prev, &t, true) {
-				rotatedTrust[t.ID] = true
-			}
+			attestOwnerConfigForClientEdit(prev, &t, true)
 			out = append(out, t)
 		}
 		var droppedPageRoutines []string
@@ -5222,9 +5212,6 @@ func (c *Component) ScheduleRoutes() {
 		}
 		for _, id := range droppedPageRoutines {
 			c.pages.Unbound(r.Context(), id)
-		}
-		for id := range rotatedTrust {
-			c.RotateRunConversationAfterTrust(id)
 		}
 		c.BroadcastSchedule()
 		apierr.WriteJSON(w, map[string]any{"routines": c.TasksView(r.Context(), func(t Task) bool { return t.Repeat == RepeatDaily })})

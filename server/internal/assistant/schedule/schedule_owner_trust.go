@@ -324,82 +324,6 @@ func (c *Component) currentTurnOwnerClean(ctx context.Context, machine, session 
 	return true
 }
 
-// OwnerRunCleanConversation reports whether session is a clean owner round conversation of an eligible,
-// fingerprint-matched task. Two proofs are accepted, both checked against the current task fingerprint:
-// the persisted adopted run conversation (survives restart), or the round registered before the node starts
-// the conversation under the hub-provided session id (covers the agent's first context fetch before adoption).
-func (c *Component) OwnerRunCleanConversation(ctx context.Context, machine, session string) bool {
-	if session == "" {
-		return false
-	}
-	sc, err := c.LockedSchedule(ctx)
-	if err != nil {
-		return false
-	}
-	defer sc.Mu.Unlock()
-	for i := range sc.Tasks {
-		t := sc.Tasks[i]
-		if t.RunSessionID != session {
-			continue
-		}
-		if machine != "" && t.RunMachineID != "" && t.RunMachineID != machine {
-			continue
-		}
-		if !t.ownerRoundEligible() || !ownerConfigTrusted(t) {
-			return false
-		}
-		if !cleanRoundLauncherAgent(t.RunLauncher) {
-			return false // executor cannot prove a snapshot-free first turn
-		}
-		return true
-	}
-	// Pre-start registration window: the node may fetch context before AdoptConversation persists the session.
-	// Only capable executors register before sending; an unsupported executor's ordinary registration happens after
-	// its first fetch, and once adopted the saved RunLauncher gate above denies it.
-	if machine == "" {
-		return false
-	}
-	round, ok := sc.liveRoundLocked(machine, session, c.scheduleNow())
-	if !ok {
-		return false
-	}
-	for i := range sc.Tasks {
-		t := sc.Tasks[i]
-		if t.ID != round.Task || !t.ownerRoundEligible() || !ownerConfigTrusted(t) {
-			continue
-		}
-		if t.RunLauncher != "" && !cleanRoundLauncherAgent(t.RunLauncher) {
-			return false
-		}
-		return true
-	}
-	return false
-}
-
-// RotateRunConversationAfterTrust clears the task's adopted run conversation after the owner fingerprint is first
-// written or its configuration changed, so the next run starts a fresh conversation that never carried the live
-// snapshot. It is a no-op when there is no adopted conversation.
-func (c *Component) RotateRunConversationAfterTrust(taskID string) {
-	sc, err := c.LockedSchedule(context.Background())
-	if err != nil {
-		return
-	}
-	defer sc.Mu.Unlock()
-	i := sc.IndexLocked(taskID)
-	if i < 0 {
-		return
-	}
-	t := &sc.Tasks[i]
-	if t.RunSessionID == "" && t.RunMachineID == "" {
-		return
-	}
-	// Clear the adopted conversation binding so the next run opens a fresh chat. RunExecution is only the execution
-	// binding snapshot (machine/model/cwd, no conversation content): keeping it lets the next run label the execution
-	// transition; it cannot make the run reuse the old session.
-	t.RunMachineID, t.RunSessionID, t.RunLauncher = "", "", ""
-	_ = c.SaveLocked(sc, sc.Tasks)
-}
-
 // ownerDefinitionField reports whether a client edit body carries the prompt or a run-location field. The web/app
 // editor sends the whole definition even when unchanged; a toggle-only request (enabled/push/time…) does not.
 func ownerDefinitionField(raw map[string]json.RawMessage) bool {
@@ -412,14 +336,11 @@ func ownerDefinitionField(raw map[string]json.RawMessage) bool {
 }
 
 // attestOwnerConfigForClientEdit writes the owner fingerprint for an editor save that carries the definition. A
-// definition-less toggle/metadata-only edit keeps the previous attestation. It reports whether the trust was newly
-// written or its configuration changed, so the caller can rotate the run conversation.
-func (c *Component) attestOwnerConfigForClientEdit(old Task, next *Task, fullDefinition bool) bool {
+// definition-less toggle/metadata-only edit keeps the previous attestation.
+func attestOwnerConfigForClientEdit(old Task, next *Task, fullDefinition bool) {
 	if !fullDefinition {
 		next.OwnerConfigTrust = old.OwnerConfigTrust
-		return false
+		return
 	}
-	transitioned := !old.HasOwnerTrust() || ownerConfigChanged(old, *next)
 	next.OwnerConfigTrust = encodeOwnerConfigTrust(ownerConfigFingerprint(*next))
-	return transitioned
 }
