@@ -14,13 +14,13 @@ import (
 func TestExternalSupervisorDirectionLead(t *testing.T) {
 	target := w.ExternalInboxTarget{Kind: w.ExternalTargetDirection, ID: "dir-x"}
 	cases := []struct {
-		name        string
-		lead        string
-		found       bool
-		ended       bool
-		outside     bool
-		want        string
-		wantOrigin  string
+		name       string
+		lead       string
+		found      bool
+		ended      bool
+		outside    bool
+		want       string
+		wantOrigin string
 	}{
 		{name: "unchanged", lead: "dir-x", found: true, want: "dir-x", wantOrigin: "dir-x"},
 		{name: "after takeover", lead: "lead-y", found: true, want: "lead-y", wantOrigin: "lead-y"},
