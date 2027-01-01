@@ -95,8 +95,9 @@ export interface RunningStatusProps {
 export function RunningStatusBar({ mid, sid, wait, ...props }: RunningStatusProps & { mid: string; sid: string; wait?: WaitLine | null }) {
   const live = useSessionLive(mid, sid);
   const offline = useStore((s) => s.conn !== "online");
+  const speedKey = `${mid}/${sid}`;
   if (wait && props.working) return <WaitingRow onShown={props.onShown}><WaitingView wait={wait} offline={offline} /></WaitingRow>;
-  return <RunningStatusView key={`${mid}/${sid}`} {...props} live={live} offline={offline} speedKey={`${mid}/${sid}`} />;
+  return <RunningStatusView key={speedKey} {...props} live={live} offline={offline} speedKey={speedKey} />;
 }
 
 /** The still line of a wait is always drawn. */
