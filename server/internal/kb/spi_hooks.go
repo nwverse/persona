@@ -457,7 +457,13 @@ func (s *Store) dispatchContextPut(kind, id string, metaJSON []byte, summary str
 		}
 		return
 	}
-	env := s.buildEntityEnvelope(string(ref.Kind), string(ref.ID), metaJSON, summary, hasSummary)
+	env, err := s.buildEntityEnvelope(string(ref.Kind), string(ref.ID), metaJSON, summary, hasSummary)
+	if err != nil {
+		if errHandler != nil {
+			errHandler("put", ref, err)
+		}
+		return
+	}
 	if err := backend.PutEntity(context.Background(), env); err != nil && errHandler != nil {
 		errHandler("put", ref, err)
 	}
@@ -500,7 +506,7 @@ func (s *Store) dispatchContextDelete(kind, id string) {
 	}
 }
 
-func (s *Store) buildEntityEnvelope(kind, id string, metaJSON []byte, summary string, hasSummary bool) EntityEnvelope {
+func (s *Store) buildEntityEnvelope(kind, id string, metaJSON []byte, summary string, hasSummary bool) (EntityEnvelope, error) {
 	env := EntityEnvelope{
 		Kind: ContextEntityKind(kind),
 		ID:   ContextEntityID(id),
@@ -508,15 +514,23 @@ func (s *Store) buildEntityEnvelope(kind, id string, metaJSON []byte, summary st
 	if len(metaJSON) > 0 {
 		env.MetaJSON = append([]byte(nil), metaJSON...)
 	} else {
-		// Summary-only mutation: read the committed metadata unlocked (safe because all Store locks are released).
-		if raw, ok, err := s.readEntityMetaBytes(kind, id); err == nil && ok {
+		// Summary-only or refresh mutation: read the committed metadata unlocked (safe because all Store locks are released).
+		raw, ok, err := s.readEntityMetaBytes(kind, id)
+		if err != nil {
+			return EntityEnvelope{}, err
+		}
+		if ok {
 			env.MetaJSON = raw
 		}
 	}
 	if hasSummary {
 		env.Summary = summary
 	} else if kind == KindChat || kind == KindPerson || kind == KindProject || kind == KindTopic || kind == KindRecording {
-		if raw, ok, err := s.readSummaryBytes(kind, id); err == nil && ok {
+		raw, ok, err := s.readSummaryBytes(kind, id)
+		if err != nil {
+			return EntityEnvelope{}, err
+		}
+		if ok {
 			env.Summary = string(raw)
 		}
 	}
@@ -551,7 +565,7 @@ func (s *Store) buildEntityEnvelope(kind, id string, metaJSON []byte, summary st
 	if env.UpdatedAt.IsZero() {
 		env.UpdatedAt = time.Now().UTC()
 	}
-	return env
+	return env, nil
 }
 
 func (s *Store) readEntityMetaBytes(kind, id string) ([]byte, bool, error) {

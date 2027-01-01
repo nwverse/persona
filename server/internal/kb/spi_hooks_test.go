@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/history"
 	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -1515,5 +1516,143 @@ func TestStoreSPIRound5FullItemBodyTagPreviewSummaryPreserveTrimAndReactionPrune
 	_ = st.PruneBySource(now, 7, func(string) int { return 7 })
 	if !reactPrunePutSeen.Load() {
 		t.Fatalf("expected PruneBySource reaction_refs pruning to emit ContextBackend.PutEntity after locks release")
+	}
+}
+
+func TestStoreSPIRound6FailClosedTopicSummarySkipBrokenSnapshotDirectIngestAndUndoGroupDelete(t *testing.T) {
+	codec := newTestAEADCodec(t, ScopePersonal)
+	backend := &recordedContextBackend{}
+
+	var errEvents atomic.Int64
+	st, err := NewStoreWithOptions(
+		t.TempDir(),
+		nil,
+		WithBlobCodec(codec, nil),
+		WithContextBackend(backend),
+		WithContextBackendErrorHandler(func(op string, ref EntityRef, err error) {
+			errEvents.Add(1)
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &Engine{Store: st}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. saveTopicSummary must fail closed when existing summary.md fails codec Open, preserving on-disk bytes.
+	topic := &Topic{Slug: "fail-closed-topic", Name: "Fail Closed Topic", Created: now, Updated: now}
+	if err := st.putEntity(KindTopic, topic.Slug, topic, &topic.Tagging, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.saveTopicSummary(topic, []TopicPoint{{ID: "tp1", Kind: "fact", Text: "original sealed fact"}}); err != nil {
+		t.Fatal(err)
+	}
+	origSumPath := st.path(KindTopic, topic.Slug, "summary.md")
+	origSumBytes, err := os.ReadFile(origSumPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codec.failOpen.Store(true)
+	if err := st.saveTopicSummary(topic, []TopicPoint{{ID: "tp1", Kind: "fact", Text: "replacement fact"}}); err == nil {
+		t.Fatalf("saveTopicSummary succeeded while codec Open failed")
+	}
+	codec.failOpen.Store(false)
+	afterSumBytes, err := os.ReadFile(origSumPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(origSumBytes, afterSumBytes) {
+		t.Fatalf("saveTopicSummary overwrote unreadable sealed summary.md")
+	}
+
+	// 2. ContextBackend PutEntity is suppressed (and error handler notified) when snapshot read fails.
+	if err := st.PutProject(&Project{Slug: "broken-snap", Name: "Broken Snap", Kind: "short", Status: "active", Created: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSummary(KindProject, "broken-snap", "Initial summary"); err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	putsBeforeFail := len(backend.puts)
+	backend.mu.Unlock()
+	errBefore := errEvents.Load()
+	codec.failOpen.Store(true)
+	st.notifyContextPut(KindProject, "broken-snap", []byte(`{"slug":"broken-snap","name":"Broken Snap"}`), "", false)
+	codec.failOpen.Store(false)
+	backend.mu.Lock()
+	putsAfterFail := len(backend.puts)
+	backend.mu.Unlock()
+	if putsAfterFail != putsBeforeFail {
+		t.Fatalf("notifyContextPut emitted incomplete PutEntity despite summary Open failure (before=%d after=%d)", putsBeforeFail, putsAfterFail)
+	}
+	if errEvents.Load() <= errBefore {
+		t.Fatalf("expected error handler to observe snapshot read failure")
+	}
+
+	// 3. Reaction-only update through direct installIngestLocked emits ContextBackend.PutEntity after locks release.
+	sc := SourceChat{ID: "oc_react_direct", Kind: "dm", Name: "Direct React Chat"}
+	if _, err := eng.Ingest(context.Background(), named("mail"), sc, []SourceMessage{
+		{ID: "m1", At: now, SenderName: "Alice", Text: "hello reaction"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chatID := ChatID("mail", sc.ID)
+	var directReactPut atomic.Bool
+	backend.mu.Lock()
+	backend.onPut = func(env EntityEnvelope) error {
+		if env.Kind == ContextEntityKindChat && string(env.ID) == chatID && bytes.Contains(env.MetaJSON, []byte(`"reaction_refs"`)) {
+			st.ingestMu.Lock()
+			st.chatMu.Lock()
+			st.metaMu.Lock()
+			st.metaMu.Unlock()
+			st.chatMu.Unlock()
+			st.ingestMu.Unlock()
+			directReactPut.Store(true)
+		}
+		return nil
+	}
+	backend.mu.Unlock()
+	if _, err := eng.Ingest(context.Background(), named("mail"), sc, []SourceMessage{
+		{
+			ID:               "m1",
+			At:               now,
+			SenderName:       "Alice",
+			Text:             "hello reaction",
+			Reactions:        []history.SourceReaction{{Key: "THUMBSUP", Count: 1, Mine: true}},
+			ReactionsUpdated: true,
+		},
+	}); err != nil {
+		t.Fatalf("reaction-only Ingest: %v", err)
+	}
+	if !directReactPut.Load() {
+		t.Fatalf("expected reaction-only direct ingest commit to emit ContextBackend.PutEntity")
+	}
+
+	// 4. Undoing a topic group creation via UndoTopicBatch emits ContextBackend.DeleteEntity after locks release.
+	var undoneGroupDeleted atomic.Bool
+	backend.mu.Lock()
+	backend.onPut = nil
+	backend.onDelete = func(ref EntityRef) error {
+		if ref.Kind == ContextEntityKindTopic && string(ref.ID) == "undo-group" {
+			st.applyMu.Lock()
+			st.topicMu.Lock()
+			st.topicMu.Unlock()
+			st.applyMu.Unlock()
+			undoneGroupDeleted.Store(true)
+		}
+		return nil
+	}
+	backend.mu.Unlock()
+	res, err := eng.OrganizeTopic("undo-group", TopicOrganize{
+		TopicEdits: TopicEdits{NewGroup: &TopicGroup{Name: "Undo Group", Note: "temp group"}},
+	}, ExtensionWriter("organizer"), false, now)
+	if err != nil {
+		t.Fatalf("OrganizeTopic(NewGroup): %v", err)
+	}
+	if _, err := eng.UndoTopicBatch("undo-group", res.Batch, ExtensionWriter("organizer"), now.Add(time.Minute)); err != nil {
+		t.Fatalf("UndoTopicBatch: %v", err)
+	}
+	if !undoneGroupDeleted.Load() {
+		t.Fatalf("expected UndoTopicBatch(NewGroup) to emit ContextBackend.DeleteEntity after locks release")
 	}
 }

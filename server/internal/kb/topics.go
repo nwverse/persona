@@ -192,11 +192,15 @@ func (s *Store) writeTopicSummary(t *Topic, points []TopicPoint) error {
 
 func (s *Store) saveTopicSummary(t *Topic, points []TopicPoint) error {
 	next := clampSummaryBytes([]byte(topicSummary(t, points)))
-	if old, ok, err := s.readSummaryBytes(KindTopic, t.Slug); err == nil && ok && string(old) == string(next) {
+	old, ok, err := s.readSummaryBytes(KindTopic, t.Slug)
+	if err != nil {
+		return err
+	}
+	if ok && string(old) == string(next) {
 		return nil
 	}
 	s.metaMu.Lock()
-	err := s.writeSummaryBytes(KindTopic, t.Slug, next)
+	err = s.writeSummaryBytes(KindTopic, t.Slug, next)
 	s.metaMu.Unlock()
 	if err != nil {
 		return err
@@ -516,6 +520,7 @@ func (e *Engine) forgetTopicSourcesWithPurge(chats, projects []string, unindex f
 			if err := os.RemoveAll(s.path(KindTopic, t.Slug)); err != nil {
 				return removed, err
 			}
+			s.notifyContextDelete(KindTopic, t.Slug)
 			if err := s.publishPrivateSummary(KindTopic, t.Slug); err != nil {
 				return removed, err
 			}

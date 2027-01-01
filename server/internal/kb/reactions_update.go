@@ -399,6 +399,7 @@ func (e *Engine) updateMessageReactions(src Source, sc SourceChat, cut time.Time
 	modifiedCount := 0
 	refsChanged := false
 	var finalChat Chat
+	var committedMeta []byte
 	commitErr := func() error {
 		s.chatMu.Lock()
 		defer s.chatMu.Unlock()
@@ -652,6 +653,7 @@ func (e *Engine) updateMessageReactions(src Source, sc SourceChat, cut time.Time
 		if err := s.installIngestLocked(&in, c); err != nil {
 			return err
 		}
+		committedMeta = in.Meta
 		if err := json.Unmarshal(in.Meta, &finalChat); err != nil {
 			return err
 		}
@@ -667,6 +669,7 @@ func (e *Engine) updateMessageReactions(src Source, sc SourceChat, cut time.Time
 		s.notify(KindChat, id, "messages")
 	}
 	s.notify(KindChat, id, "metadata")
+	s.notifyContextPut(KindChat, id, committedMeta, "", false)
 	if finalChat.ID != "" {
 		e.index(KindChat, finalChat.ID, finalChat.Name, finalChat.Tagging, finalChat.OneLine, finalChat.LastAt)
 	}
