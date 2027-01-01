@@ -3,8 +3,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"encoding/json"
 	"testing"
 	"time"
@@ -12,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -47,7 +46,7 @@ func TestModelRetryRefusesUserStop(t *testing.T) {
 			resetSettingsBook(n)
 			recordtest.Put(n.state, "11111111-2222-3333-4444-555555555555", recordtest.Row{StopCause: cause})
 			_, err := n.admitAssistant(runtimeextras.WithClientMsgID(t.Context(), "model-retry:11111111-2222-3333-4444-555555555555:1:1"), assistantMessage{id: "11111111-2222-3333-4444-555555555555", launcher: "claude", text: "Continue"}, modelExecution{})
-			if code, data := refusalOf(t, err); code != agentStopped || data["delivered"] != "none" {
+			if code, data := refusalOf(t, err); code != proto.CodeAgentStopped || data["delivered"] != "none" {
 				t.Fatalf("automatic continuation bypassed %s: code=%q data=%v err=%v", cause, code, data, err)
 			}
 		})
@@ -65,7 +64,7 @@ func TestModelRetryRPCRefusesUserStop(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, err = n.handle(t.Context(), "session.send", params)
-			if code, data := refusalOf(t, err); code != agentStopped || data["delivered"] != "none" {
+			if code, data := refusalOf(t, err); code != proto.CodeAgentStopped || data["delivered"] != "none" {
 				t.Fatalf("RPC continuation bypassed %s: code=%q data=%v err=%v", cause, code, data, err)
 			}
 		})

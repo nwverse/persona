@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,7 +31,7 @@ func agyBackgroundStep(index int, status, started string, task int, description,
 }
 
 func TestAgyRuntimeBackgroundWaitingFromQuietShell(t *testing.T) {
-	n := &Node{home: t.TempDir(), runtimes: newRuntimeRegistry()}
+	n := &Node{home: t.TempDir(), runtimes: newRuntimeDir()}
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
 	dir := n.agyDataRoot()
 	at := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
@@ -55,9 +56,7 @@ func TestAgyRuntimeBackgroundWaitingFromQuietShell(t *testing.T) {
 	if err := os.Chtimes(logPath, at, at); err != nil {
 		t.Fatal(err)
 	}
-	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime, h.pid = true, agyRuntimeID, 100
-	saidHello(h)
+	h := linkRuntime(t, n.runtimes, nil, 100, runtimewire.Hello{Runtime: agyRuntimeID})
 	s := proto.Session{SessionID: agyAgent + "-" + agyTestID, Status: proto.StatusDone,
 		Background: []proto.BackgroundTask{
 			{ID: agyTestID + "/task-1", Kind: "shell", StartedAt: at},
@@ -65,7 +64,7 @@ func TestAgyRuntimeBackgroundWaitingFromQuietShell(t *testing.T) {
 			{ID: agyTestID + "/task-3", Kind: "shell", StartedAt: at},
 		}}
 	extras := agyRowExtrasFrom(fmt.Appendf(nil, `{"sessions":[{"session_id":%q,"agy_acp_pid":101}]}`, s.SessionID))
-	n.runtimes.setSessionList(h, []proto.Session{s}, extras, nil)
+	n.runtimes.SetSessionList(h, []proto.Session{s}, extras, nil)
 
 	var cpu time.Duration
 	processes := func(age time.Duration) map[int]subagentlife.ProcessRow {
@@ -144,9 +143,8 @@ func TestAgyBackgroundSessionListMerge(t *testing.T) {
 		agyBackgroundStep(1, "RUNNING", stamp, 1, "Timer: 2h, Prompt: Check status", logURI))
 
 	const sid = "agy-" + agyTestID
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
 	runtimeHost := &RuntimeHost{reg: n.runtimes}
 	setRuntimeRow := func(status, backgroundField string) {
 		t.Helper()
@@ -202,14 +200,13 @@ func TestAgyPaneKeepsCompanionBackgroundAfterRewind(t *testing.T) {
 			fmt.Sprintf(`{"step_index":3,"type":"SYSTEM_MESSAGE","created_at":%q,"content":%q}`+"\n", stamp,
 				fmt.Sprintf(`Task id "%s" was killed.`, kept)))
 	seedAgents(t, n, herdr, agyTestAgent(agyTestPane, home, agyTestID))
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
 
 	companion := proto.Session{SessionID: agyAgent + "-" + agyTestID, Status: proto.StatusIdle, Cwd: home}
 	companion.Background = []proto.BackgroundTask{{ID: kept, Kind: "monitor", StartedAt: now}}
 	companion.SetBackgroundEnded([]proto.BackgroundTask{{ID: ended, Kind: "workflow", Status: proto.BackgroundTaskStatusCompleted, EndedAt: &now}})
-	n.runtimes.setSessions(h, normalizeRuntimeSessions(h, []proto.Session{companion}))
+	n.runtimes.SetSessions(h, normalizeRuntimeSessions(h, []proto.Session{companion}))
 
 	row := listed(t, n)[agyTestRow]
 	if len(row.Background) != 1 || row.Background[0].ID != kept || row.Background[0].Kind != "monitor" || row.Background[0].OutputFile != logPath {
@@ -221,13 +218,13 @@ func TestAgyPaneKeepsCompanionBackgroundAfterRewind(t *testing.T) {
 
 	companion.Background = nil
 	companion.SetBackgroundEnded(nil)
-	n.runtimes.setSessions(h, normalizeRuntimeSessions(h, []proto.Session{companion}))
+	n.runtimes.SetSessions(h, normalizeRuntimeSessions(h, []proto.Session{companion}))
 	row = listed(t, n)[agyTestRow]
 	if len(row.Background) != 0 || len(row.BackgroundEnded()) != 0 {
 		t.Errorf("a full rewind should keep the pane inventory empty: %+v / %+v", row.Background, row.BackgroundEnded())
 	}
 
-	n.runtimes.setSessions(h, nil)
+	n.runtimes.SetSessions(h, nil)
 	row = listed(t, n)[agyTestRow]
 	if len(row.Background) != 1 || row.Background[0].ID != abandoned || len(row.BackgroundEnded()) != 2 {
 		t.Errorf("pane without a companion row should still read local tasks: %+v / %+v", row.Background, row.BackgroundEnded())

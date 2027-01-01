@@ -88,6 +88,7 @@ function macroStages(s: HubUpdateStatus, restoringBackup: boolean) {
     case "waiting_idle": active = s.state; break;
   }
   const done = active ? stages.slice(0, stages.indexOf(active)) : [];
+  if (active === "waiting_idle" && s.waiting_after_backup) done.push("backing_up");
   return { stages, active, done };
 }
 

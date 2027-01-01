@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -134,9 +135,10 @@ func BuildWorkTurn1AgentStartParams(
 		"todo_creation_id":  todoID,
 		"model_source":      models.PlanModelSource(todoID, ""),
 	}
-	// A prompt-only Claude snapshot still limits what its replacement may inherit.
 	if readonly || prev.Capability == "readonly" || backup.Capability == "readonly" {
-		params["enforce_readonly"] = true
+		if backupFit.TakesModes() {
+			params["permission_mode"] = dispatchcap.PromptOnlyReadonlyMode(backupFit, false)
+		}
 	} else if mode := backupFit.StartMode(cmp.Or(prev.LegacyMode, sess.PermissionMode)); mode != "" &&
 		(mode != proto.ModeBypass || prev.Capability != "workspace" && backup.Capability != "workspace") {
 		params["permission_mode"] = mode

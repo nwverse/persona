@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 
 	"github.com/nwverse/persona/server/internal/localpath"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -16,7 +17,7 @@ import (
 // conversation, not a second one. A state alone is not: a guest's is written before its first process starts, and
 // one that failed to start left nothing to resume; its start asked again starts it.
 func (n *Node) knowsConversation(id string) bool {
-	return n.localSessionProc(id) != nil || n.transcriptPath(id) != ""
+	return n.localSessionProc(id) != nil || n.TranscriptPath(id) != ""
 }
 
 func (n *Node) localSessionProc(id string) *nodeassistant.Process {
@@ -68,22 +69,11 @@ func (n *Node) guests(pass *listRound) assistantguest.Sessions {
 	return assistantguest.NewSessions(n.guestPaths(pass), n.state, n.runtimes, n.claudeTranscript, subagentSep)
 }
 
-func (b *runtimeRegistry) GuestLocation(id string, checkOwner bool) (string, bool, bool) {
-	if row, _, ok := b.rowOf(id); ok {
-		return row.Cwd, true, true
-	}
-	if checkOwner {
-		h, _, _ := b.belongs(id)
-		return "", false, h != nil
-	}
-	return "", false, false
-}
-
 func (n *Node) deleteRoom(ctx context.Context, params json.RawMessage) (any, error) {
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return nil, err
 	}
-	room, err := n.guests(nil).CheckDeletion(params, runtimeIDRe, n.transcriptPath)
+	room, err := n.guests(nil).CheckDeletion(params, runtimeowner.ValidID, n.TranscriptPath)
 	if err != nil {
 		return nil, err
 	}
@@ -91,8 +81,8 @@ func (n *Node) deleteRoom(ctx context.Context, params json.RawMessage) (any, err
 	err = room.Remove(func(id string, remote bool) bool {
 		if remote {
 			if n.runtimes != nil {
-				n.runtimes.revokeGuestStartsForSession(nil, id)
-				h, _, _ := n.runtimes.belongs(id)
+				n.runtimes.RevokeGuestStartsForSession(nil, id)
+				h, _, _ := n.runtimes.Belongs(id)
 				_ = n.closeUnattestedRuntimeSession(context.Background(), h, id)
 			}
 			return false

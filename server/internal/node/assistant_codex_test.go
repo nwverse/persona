@@ -6,12 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"io"
 	"log"
 	"maps"
@@ -26,8 +20,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -679,6 +679,7 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 
 func codexTestNode(t testing.TB) *Node {
 	n, _ := testNode(t)
+	n.runtimes = newRuntimeDir()
 
 	resetSettingsBook(n)
 	n.transcriptMetaCache.ClearMetaAndScans()
@@ -729,12 +730,12 @@ func TestCodexStartAndTurns(t *testing.T) {
 	f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread, "path": rollout}}
 	f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "turn-1", "status": "inProgress"}}
 
-	ctx, queued := withSendQueued(t.Context())
+	ctx, queued := sessionexec.WithQueuedFlag(t.Context())
 	if err := n.openAssistantCodex(ctx, c, "", cwd, false); err != nil {
 		t.Fatal(err)
 	}
-	if p.ID() != testThread || n.transcriptPath(testThread) != rollout || c.ThreadTitle() == nil {
-		t.Fatalf("thread not adopted: id %q path %q naming %t", p.ID(), n.transcriptPath(testThread), c.ThreadTitle() != nil)
+	if p.ID() != testThread || n.TranscriptPath(testThread) != rollout || c.ThreadTitle() == nil {
+		t.Fatalf("thread not adopted: id %q path %q naming %t", p.ID(), n.TranscriptPath(testThread), c.ThreadTitle() != nil)
 	}
 	var start struct {
 		Params struct {
@@ -1565,7 +1566,7 @@ func (n *Node) failTurn(p *nodeassistant.Process) *nodeassistant.Attempt {
 	}
 	failure := "API Error: 503 no eligible upstream account is currently available"
 	verdict := assistantrecovery.ClassifyFailure(true, true, false, false, true, false, "", failure, "", time.Time{}, time.Now(), 0, nil)
-	attempt, _ := n.recoveries().Next(owner, p, nil, nodeassistant.NewFailure(failure, nil), verdict)
+	attempt, _ := n.processes.Recoveries().Next(owner, p, nil, nodeassistant.NewFailure(failure, nil), verdict)
 	return attempt
 }
 

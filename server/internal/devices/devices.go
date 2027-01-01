@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"slices"
 	"strconv"
@@ -201,6 +202,11 @@ type Options struct {
 	StopLossSnapshot func(ctx context.Context) (proto.StopLossSnapshot, error)
 	// StopLossCheck evaluates active stop-loss directives before replaying held messages or held starts.
 	StopLossCheck func(ctx context.Context, target stoploss.Target) stoploss.Decision
+	// ModelRelayResolve authorizes and resolves a remote node's model.relay.dial call for provider on machine.
+	// Nil disables model relay on this manager (refused fail-closed).
+	ModelRelayResolve func(ctx context.Context, machine, provider string) (ModelRelayTarget, error)
+	// ModelRelayTransport optionally overrides the upstream HTTP RoundTripper for model relay (tests).
+	ModelRelayTransport func(target ModelRelayTarget) (http.RoundTripper, error)
 }
 
 // Devices is every computer the manager carries.
@@ -208,11 +214,12 @@ type Devices struct {
 	opts Options
 	logf func(format string, args ...any)
 
-	transfers  transfers     // computer to computer file transfers running or just over (transfer.go)
-	net        netBridge     // tunnels between computers bridged in memory (net_bridge.go)
-	held       heldBook      // the owner's messages held for Agents whose computer is away (held.go)
-	heldStarts heldStartBook // the owner's new-Agent starts held while their computer is away (held_starts.go)
-	replay     replayBook    // where the nodes' events were read, handed to the next manager (replay.go)
+	transfers  transfers      // computer to computer file transfers running or just over (transfer.go)
+	net        netBridge      // tunnels between computers bridged in memory (net_bridge.go)
+	modelRelay modelRelayHost // hub-relayed model gateway streams terminated on the manager (model_relay.go)
+	held       heldBook       // the owner's messages held for Agents whose computer is away (held.go)
+	heldStarts heldStartBook  // the owner's new-Agent starts held while their computer is away (held_starts.go)
+	replay     replayBook     // where the nodes' events were read, handed to the next manager (replay.go)
 
 	mu    sync.Mutex
 	cfg   devicewire.Config
@@ -314,7 +321,6 @@ type Devices struct {
 	// reqPrefix and reqSeq make the nodes' requests' keys for the hub (devices.request), unique across managers.
 	reqPrefix     string
 	reqSeq        atomic.Uint64
-	backfillGate  readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
 	jitterFn      func(max time.Duration) time.Duration
 	resyncGate    resyncGate // bounds concurrent fleet resync handshakes / rehooks (resync_throttle.go)
 	stateLoadGate resyncGate // independent leaf gate for state.load DB reads (resync_throttle.go)
@@ -406,6 +412,7 @@ func (d *Devices) Run(ctx context.Context) error {
 	<-ctx.Done()
 	d.stopping.Store(true)
 	d.netCutAll(nodeproto.NetCutManagerRestart)
+	d.modelRelayCutAll("manager stopping")
 	sctx, cancel := context.WithTimeout(mctx, 5*time.Second)
 	d.saveWarm(sctx)
 	cancel()
@@ -906,6 +913,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	if strings.HasPrefix(p.Method, "net.") {
 		return nil, errReservedNetMethod
 	}
+	if strings.HasPrefix(p.Method, nodeproto.ModelRelayMethodPrefix) {
+		return nil, errReservedModelRelayMethod
+	}
 	if p.Method == proto.MethodTelemetrySpans {
 		return nil, errReservedTelemetrySpans
 	}
@@ -1004,7 +1014,7 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	var out json.RawMessage
 	var err error
 	var routeMeta routeWriteMeta
-	if p.Method == "session.items" && isBackfillItemsParams(params) {
+	if isBackfillRead(p.Method, p.Backfill || devicewire.IsBackfillRead(ctx)) {
 		release, acqErr := d.acquireBackfillRead(ctx, m)
 		if acqErr != nil {
 			return nil, acqErr
@@ -1448,6 +1458,9 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	if strings.HasPrefix(method, "net.") {
 		return nil, errReservedNetMethod
 	}
+	if strings.HasPrefix(method, nodeproto.ModelRelayMethodPrefix) {
+		return nil, errReservedModelRelayMethod
+	}
 	if method == proto.MethodDebugTraceQuery {
 		return nil, errReservedDebugTraceQuery
 	}
@@ -1527,7 +1540,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	}
 	actor := devicewire.ModeActorOf(ctx)
 	sid, from, to, record := m.modeSetFrom(devicewire.NodeCall{Method: method, Actor: actor}, params)
-	if method == "session.items" && isBackfillItemsParams(params) {
+	if isBackfillRead(method, devicewire.IsBackfillRead(ctx)) {
 		release, err := d.acquireBackfillRead(ctx, m)
 		if err != nil {
 			return nil, err

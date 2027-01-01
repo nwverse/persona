@@ -64,7 +64,8 @@ func (d *stopLossA2ADeps) Session(_ context.Context, m, sid string) (proto.Sessi
 func (d *stopLossA2ADeps) Sessions(context.Context, string) ([]proto.Session, error) {
 	return []proto.Session{d.targetSess}, nil
 }
-func (d *stopLossA2ADeps) FleetOn() bool { return true }
+func (d *stopLossA2ADeps) FleetOn() bool        { return true }
+func (d *stopLossA2ADeps) PhysicalDevices() any { return nil }
 func (d *stopLossA2ADeps) SessionNow(context.Context, string, string) (proto.Session, bool, error) {
 	return d.targetSess, true, nil
 }

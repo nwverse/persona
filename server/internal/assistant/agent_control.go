@@ -45,14 +45,6 @@ func (s *Service) AgentTools() []proto.Tool {
 	names := slices.DeleteFunc(slices.Clone(agentToolNames), func(name string) bool { return name == assistantwire.WaitUntilTool })
 	return toolsNamed(names)
 }
-func isAgentTool(name string) bool {
-	for _, n := range agentToolNames {
-		if n == name {
-			return true
-		}
-	}
-	return false
-}
 func (s *Service) externalSessionRefusal(ctx context.Context, self string, am Device, c proto.Session) error {
 	if c.SourceKind != proto.SourceRuntime || c.StartedByPersona {
 		return nil
@@ -1016,6 +1008,9 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	a, decodeErr := supervisequeue.DecodeWorkerReport(args)
 	if decodeErr != nil && (a.ReportID == "" || readonlyStop) {
 		return "", supervisequeue.InvalidReport(supervisequeue.FormatReportArgsError(decodeErr))
+	}
+	if ref, ok := s.manualReviewer(ctx, machine, session); ok && decodeErr == nil && !readonlyStop {
+		return s.reviewHost().Report(ctx, ref, a, now)
 	}
 	if readonlyStop {
 		if a.ReportID == "" || a.ReportTask == "" {

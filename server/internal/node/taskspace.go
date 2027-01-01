@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
@@ -99,7 +101,7 @@ func startPlaceOf(ctx context.Context, launch host.Launcher, pane, id string) re
 		at.Task = &recordwire.StartTask{ID: ts.taskID(), Label: ts.label, Adopted: ts.adopted, Workspace: ts.current}
 	}
 	if h, ok := launch.(*orcaHost); ok {
-		at.TaskHost, at.Owner, at.Backend = host.Orca, h.ClaimTerminalOwner(pane, id), localws.LaunchFrom(ctx) != nil
+		at.TaskHost, at.Owner, at.Backend = host.Orca, h.agentTabs.Claim(&h.mu, pane, id), localws.LaunchFrom(ctx) != nil
 	}
 	at.Legs, at.SwitchedFrom = switchflow.EngineHistoryOf(ctx)
 	return record.NewStartPlace(at, clearedBy(ctx), retryStartFrom(ctx))
@@ -178,7 +180,7 @@ func (n *Node) reopenWorktreeTab(ctx context.Context, h *herdrHost, staleID, cwd
 		if (space.Cwd != "" && realPath(space.Cwd) == dir) ||
 			(space.Worktree != nil && space.Worktree.CheckoutPath != "" && realPath(space.Worktree.CheckoutPath) == dir) {
 			id := target.Qualify(space.ID)
-			created, err := createStartSlotWithDir(ctx, h, n.dir, id, cwd, tabLabel(tabName, n.tabLabels(ctx, h, id)))
+			created, err := createStartSlotWithDir(ctx, h, n.dir, id, cwd, scan.TabLabel(tabName, n.tabLabels(ctx, h, id)))
 			if err == nil && created.SpaceID == "" {
 				created.SpaceID = id
 			}
@@ -191,7 +193,7 @@ func (n *Node) reopenWorktreeTab(ctx context.Context, h *herdrHost, staleID, cwd
 	}
 	created := classic.FromHerdrCreated(target.SessionName(), c)
 	if created.SlotID != "" {
-		_ = renameSlot(ctx, h, created.SlotID, tabLabel(tabName, nil))
+		_ = renameSlot(ctx, h, created.SlotID, scan.TabLabel(tabName, nil))
 	}
 	return created, nil
 }
@@ -209,10 +211,10 @@ func (n *Node) closeTaskSpace(ctx context.Context, task, id string) (map[string]
 	}
 	h, ok := n.hosts.Get(host.Herdr).(*herdrHost)
 	if session, _ := herdr.SplitID(id); !ok || session != "" {
-		return nil, refusal(notTaskSpace, "only a task workspace on this computer's own herdr is closed", nil)
+		return nil, sessionexec.Refusal(notTaskSpace, "only a task workspace on this computer's own herdr is closed", nil)
 	}
 	if !n.state.OwnsTaskSpace(task, id) {
-		return nil, refusal(notTaskSpace, "the workspace is not the one this node recorded for the task", nil)
+		return nil, sessionexec.Refusal(notTaskSpace, "the workspace is not the one this node recorded for the task", nil)
 	}
 	layout, err := h.Snapshot(ctx)
 	if err != nil {
@@ -233,7 +235,7 @@ func (n *Node) closeTaskSpace(ctx context.Context, task, id string) (map[string]
 		busy = busy || pane.Agent != "" && pane.WorkspaceID == id && pane.PaneID != ""
 	}
 	if busy {
-		return nil, refusal(taskSpaceBusyCode, fmt.Sprintf("task workspace %s still has a live Agent", id), nil)
+		return nil, sessionexec.Refusal(taskSpaceBusyCode, fmt.Sprintf("task workspace %s still has a live Agent", id), nil)
 	}
 	if err := h.Client().WorkspaceClose(ctx, id); err != nil {
 		if herdr.IsNotFound(err) {

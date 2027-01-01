@@ -492,7 +492,7 @@ func TestRunDueDispatchedRunRebuildsWatcherAfterRestart(t *testing.T) {
 			first := newServiceOn(t, n, st)
 			first.running.Store(&ctx1)
 			first.schedule().SetTurnPoll(20 * time.Millisecond)
-			first.runRetry = time.Hour
+			first.schedule().SchedState().RunRetry = time.Hour
 
 			now := time.Now().UTC()
 			due := now.Add(-time.Minute)
@@ -525,7 +525,7 @@ func TestRunDueDispatchedRunRebuildsWatcherAfterRestart(t *testing.T) {
 			t.Cleanup(cancel2)
 			second := newServiceOn(t, n, st)
 			second.schedule().SetTurnPoll(20 * time.Millisecond)
-			second.runRetry = time.Hour
+			second.schedule().SchedState().RunRetry = time.Hour
 			go second.Run(ctx2)
 
 			waitFor(t, "rebuilt watcher to mark the recorded run failed", func() bool {
@@ -575,7 +575,7 @@ func TestRunDueClaimedDispatchAlreadyRecordedRebuildsWatcher(t *testing.T) {
 	t.Cleanup(cancel2)
 	second := newServiceOn(t, n, st)
 	second.schedule().SetTurnPoll(20 * time.Millisecond)
-	second.runRetry = time.Hour
+	second.schedule().SchedState().RunRetry = time.Hour
 	go second.Run(ctx2)
 
 	waitFor(t, "upgraded watcher to record the session error without delivery_unknown", func() bool {
@@ -641,7 +641,7 @@ func TestRunDueSurvivesRestartAndPreservesStateDraft(t *testing.T) {
 	})
 	first := newServiceOn(t, n, st)
 	first.schedule().SetTurnPoll(20 * time.Millisecond)
-	first.runRetry = time.Hour
+	first.schedule().SchedState().RunRetry = time.Hour
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	t.Cleanup(cancel1)
 	first.running.Store(&ctx1)
@@ -680,7 +680,7 @@ func TestRunDueSurvivesRestartAndPreservesStateDraft(t *testing.T) {
 	t.Cleanup(cancel2)
 	second := newServiceOn(t, n, st)
 	second.schedule().SetTurnPoll(20 * time.Millisecond)
-	second.runRetry = time.Hour
+	second.schedule().SchedState().RunRetry = time.Hour
 	go second.Run(ctx2)
 
 	waitFor(t, "rebuilt watcher to restore state draft", func() bool {
@@ -726,7 +726,7 @@ func TestRunDueRestartSkipsStateDraftWhenRevisionAdvanced(t *testing.T) {
 	})
 	first := newServiceOn(t, n, st)
 	first.schedule().SetTurnPoll(20 * time.Millisecond)
-	first.runRetry = time.Hour
+	first.schedule().SchedState().RunRetry = time.Hour
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	t.Cleanup(cancel1)
 	first.running.Store(&ctx1)
@@ -769,7 +769,7 @@ func TestRunDueRestartSkipsStateDraftWhenRevisionAdvanced(t *testing.T) {
 	t.Cleanup(cancel2)
 	second := newServiceOn(t, n, st)
 	second.schedule().SetTurnPoll(20 * time.Millisecond)
-	second.runRetry = time.Hour
+	second.schedule().SchedState().RunRetry = time.Hour
 	go second.Run(ctx2)
 
 	// Wait for recovery to launch the watcher, then confirm the stale run key is NOT reopened.

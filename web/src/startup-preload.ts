@@ -62,12 +62,23 @@ export function standalonePages(dir = fileURLToPath(new URL("./modules/", import
  *  kept shell opens `/` offline or with static assets unreachable (#48635). Paths are relative to `web/src/`. */
 export const STARTUP_AFTER_PAINT: readonly string[] = [
   "app-after-render.ts",
+  "lib/background-wait-detail.ts",
+  "lib/compact-resend.ts",
   "lib/feed-cache-idb.ts",
+  "lib/navigation-sync.ts",
+  "lib/sidebar-frames.ts",
+  "lib/smart-agent-sort.ts",
   "ui/toast-lift.tsx",
+  "views/AssistantSwitcher.tsx",
+  "views/SectionAdd.tsx",
+  "views/SidebarDirections.tsx",
+  "views/SidebarPageList.tsx",
   "views/SidebarSpaces.tsx",
   "views/SidebarTagGroups.tsx",
+  "views/SidebarTree.tsx",
   "views/UsageBars.tsx",
   "views/agents/AgentIntroducedUnreadControl.tsx",
+  "views/agents/AgentsAdd.tsx",
   "views/agents/ClearSeenButton.tsx",
   "views/agents/HerdrNotices.tsx",
   "views/agents/PinnedQuickChip.tsx",
@@ -75,11 +86,17 @@ export const STARTUP_AFTER_PAINT: readonly string[] = [
   "views/assistant/AssistantLoadFailed.tsx",
   "views/assistant/MainChatAgentNotice.tsx",
   "views/assistant/MainRuntimeBadge.tsx",
+  "views/assistant/MochiFace.tsx",
+  "views/assistant/Tasks.tsx",
   "views/assistant/urgent-calls.ts",
   "views/chat/ChatEmptyState.tsx",
   "views/chat/ChatNavRail.tsx",
   "views/chat/CommentMarks.tsx",
   "views/chat/ConversationTopicsBar.tsx",
+  "views/chat/ModelPill.tsx",
+  "views/chat/PermissionPicker.tsx",
+  "views/chat/background-round-summary.ts",
+  "views/shell/chat/Messages.tsx",
   "views/shell/navigation/PhoneTabBar.tsx",
 ];
 
@@ -971,7 +988,27 @@ export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Pr
 // clean Linux Node v22.16.0 build measures en 488,880 B, ja 490,621 B, zh-Hans 489,509 B. Move the ceiling to
 // measured ja plus the standard 10 B room: 488,938 -> 490,631 (+1,693). Accounting only; the counting rule is
 // unchanged.
-export const FIRST_SCREEN_BUDGET = 490_631;
+// 2027-01-01 the Back/Forward arrows and their history menu are removed (#52532); the platform history shortcuts
+// and mouse side buttons still walk the bounded NavStack. The arrow-only first-screen icons move back to the later
+// set and their trilingual copy leaves the catalog. Clean Linux Node v22 build measures en 487,072 B,
+// ja 488,315 B, zh-Hans 487,309 B (the icon-label tool-group wrap restores a few bytes over the first removal
+// measure). Ceiling moves to measured ja plus the standard 10 B room: 490,631 -> 488,325.
+// Accounting only; the counting rule is unchanged.
+// #52515: structurally slim the cold first-screen bundle by >30 KB on ja via on-demand lazy boundaries for
+// secondary chat/assistant/sidebar UI and post-paint helpers: ModelPill + PermissionPicker + Tasks (assistant feed/
+// tray/action bar) + SidebarTree/SidebarDirections/SidebarPageList/AssistantSwitcher/SectionAdd/AgentsAdd,
+// after-paint MessagesAfterPaint (InjectedHint/MergedBubble) + MochiFace + compact-resend, on-demand
+// background-round-summary + routine-supervision, on-demand turn-changes, lazy navigation-sync (/api/v1/navigation
+// reconciliation + overview-cards.ts), lazy lib/hubs.ts from App.tsx, lazy sidebar-frames.ts + sidebar-lazy-helpers
+// (smart-agent-sort + background-wait-detail), lazy SearchField in ViewBody6 (preserving IDLE_TIER_BUDGET), and
+// removing surplus startup i18n/icon entries.
+// Paired clean Linux Node v22.16.0 production builds on latest origin/main (41ec77ea72) measure:
+//   - origin/main (41ec77ea72): en 487,072 B, ja 488,315 B, zh-Hans 487,309 B (budget 488,325 B)
+//   - branch:                   en 456,833 B, ja 458,087 B, zh-Hans 457,076 B (-30,228 B ja vs latest main;
+//     -31,514 B ja vs original 0be156dbb6 489,601 B; app-first 1,843.26 kB raw / 484,830 B .br)
+// Tighten FIRST_SCREEN_BUDGET from 488,325 B to 461,300 B (-27,025 B vs latest main, -29,331 B vs original 490,631 B),
+// keeping 3,213 B headroom above ja (over FIRST_SCREEN_LOW_ROOM = 3,000 B so routine cross-runner variance stays green).
+export const FIRST_SCREEN_BUDGET = 461_300;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;

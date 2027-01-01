@@ -29,7 +29,7 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 	}
 	c.Noticed(method, params)
 	n, p := ownerOf(c.Process(), n), c.Process()
-	ev, ok := nodeassistant.ParseW123CodexNotification(params)
+	ev, ok := nodeassistant.ParseCodexNotification(params)
 	if !ok {
 		return
 	}
@@ -134,7 +134,7 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 		c.TurnEnded(ev.TurnObjectID())
 		var failure, failureKind string
 		modelServiceFailure := false
-		failure, failureKind, modelServiceFailure = nodeassistant.W123CodexTurnFailure(ev.TurnStatus(), ev.TurnError())
+		failure, failureKind, modelServiceFailure = nodeassistant.CodexTurnFailure(ev.TurnStatus(), ev.TurnError())
 		if stop, model := c.EndTurnLoop(); stop != "" {
 			// The loop's interrupt (assistant/codex_compaction_loop.go): the user's to act on, never a "Continue".
 			if failure == "" {
@@ -148,7 +148,7 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 		if failure != "" {
 			n.logger.Printf("assistant codex %s: turn %s: %s", short(p.ID()), ev.TurnStatus(), failure)
 		}
-		failureKinds, failureKind := nodeassistant.W123CodexFailureKinds(failureKind, modelServiceFailure, assistantrecovery.ModelServiceFailure)
+		failureKinds, failureKind := nodeassistant.CodexFailureKinds(failureKind, modelServiceFailure, assistantrecovery.ModelServiceFailure)
 		recovering := n.recoverAssistantResult(p, failure != "", failure, failureKinds...)
 		if !recovering {
 			n.clearAssistantRecovery(p, failure == "")

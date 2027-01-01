@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 const (
@@ -204,7 +205,7 @@ func (h *Hub) forwardArchiveList(w http.ResponseWriter, r *http.Request, owner s
 	out := make([]proto.Session, 0, len(rows))
 	deletes := map[string]sessioncache.DeletionView{}
 	for _, row := range rows {
-		if h.spacesHidden(r) && spaceSession(&row) {
+		if h.sessionAccess().HideSpaces(r) && sessionlist.SpaceSession(&row) {
 			continue
 		}
 		if h.reg().MachineOwner(row.MachineID) != owner {

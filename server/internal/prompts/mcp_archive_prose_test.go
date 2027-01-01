@@ -67,8 +67,8 @@ func TestDispatchCapabilitySchemaGuidance(t *testing.T) {
 		{"task_plan", []string{"Omit to inherit", "permission=acceptEdits"}},
 		{"agent_start", []string{"Omit to inherit", "permission_mode=acceptEdits"}},
 		{"leader_task_plan", []string{"omit on routine writable tasks to inherit", "bare workspace inherits Full access", `permission=\"acceptEdits\"`}},
-		{"dispatch_start", []string{"omit on routine writable tasks to inherit", "bare workspace inherits Full access", "acceptEdits"}},
-		{"a2a_send", []string{"omitting both capability and permission_mode defaults to readonly/plan", "full", "workspace", "acceptEdits"}},
+		{"dispatch_start", []string{"inherit your verified current permissions", "both your current call and global settings, workspace keeps Full access", "readonly"}},
+		{"a2a_send", []string{"inherited permissions", "workspace to narrow full access", "readonly"}},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			blob := string(Tool(tc.tool).InputSchema)

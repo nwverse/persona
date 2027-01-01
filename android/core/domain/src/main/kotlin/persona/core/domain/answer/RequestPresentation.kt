@@ -22,15 +22,16 @@ fun Interaction.requestSourceLabel(): CoreText? = listOfNotNull(
 ).takeIf { it.isNotEmpty() }?.let { CoreText.joined("\n", it) }
 
 /**
- * "Always allow" for this card: never offered when the card carries selectable outbound senders ([hasSenderOptions])
- * or blocking voice-lint findings ([hasVoiceLintHardBlocks]); else as the manager says where it does
+ * "Always allow" for this card: never offered when the card carries selectable outbound senders ([hasSenderOptions]),
+ * blocking voice-lint findings ([hasVoiceLintHardBlocks]) or a declared non-message outbound review state
+ * ([blocksAlwaysForOutboundReviewState]: only a one-shot full-card Allow); else as the manager says where it does
  * ([Interaction.alwaysHonored], #3590); else Claude's offers it ("Always allow this session"), and another agent's
  * card (Codex, a compatible CLI, a runtime's) only when its TUI names what it would allow ([Interaction.alwaysLabel]),
  * as on iOS and the web.
  */
 val Interaction.offersAlways: Boolean
     get() = when {
-        isTerminalOnly || hasSenderOptions || hasVoiceLintHardBlocks -> false
+        isTerminalOnly || hasSenderOptions || hasVoiceLintHardBlocks || blocksAlwaysForOutboundReviewState -> false
         isSecretHandoff -> !alwaysLabel.isNullOrBlank() && secretHandoff?.variables?.isNotEmpty() == true
         else -> alwaysHonored ?: (!fromOtherAgent || !alwaysLabel.isNullOrBlank())
     }
@@ -71,11 +72,12 @@ val Interaction.needsFieldValues: Boolean
  * manager cards (tone proposals, #28614) are the newest case: notifications, the ongoing status, tray and list rows
  * may only open the complete card; Allow stays on that full card. Outward cards ([isOutboundCard]: `outward_write`,
  * non-blank `editable_text`, `message_preview`, outward `decision_class`, or one of the eight outward channels) are
- * the same: no one-tap Allow without full body review (U1-V2).
+ * the same: no one-tap Allow without full body review (U1-V2). Any declared `outbound_review_state` blocks one-tap
+ * Allow on every quick entry even when `requires_review` is false, no outward flag or preview is present; Deny stays.
  */
 val Interaction.blocksQuickAllow: Boolean
     get() = isTerminalOnly || needsFieldValues || hasSenderOptions || hasVoiceLintHardBlocks || requiresReview ||
-        isOutboundCard
+        isOutboundCard || outboundReviewState != null
 
 /**
  * A permission card that declares fields, other than a password card: in its conversation it is a form, one field per

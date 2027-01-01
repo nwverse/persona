@@ -84,9 +84,11 @@ func (a artifactHost) StripPeerHeaders(r *http.Request) {
 	compat.DelHeader(r.Header, hdrPeerLocal)
 	r.Header.Del(federation.PeerAuthHeader)
 }
-func (a artifactHost) MemberRefuses(w http.ResponseWriter) bool { return a.h.memberRefuses(w) }
+func (a artifactHost) MemberRefuses(w http.ResponseWriter) bool {
+	return a.h.adminCore().MemberRefuses(w)
+}
 func (a artifactHost) AdminSession(w http.ResponseWriter, r *http.Request) (*db.AdminSession, bool) {
-	return a.h.adminSession(w, r)
+	return a.h.adminCore().Session(w, r)
 }
 func (a artifactHost) MemberForward(next http.Handler) http.Handler { return a.h.memberForward(next) }
 func (a artifactHost) Logf(format string, args ...any)              { a.h.logf(format, args...) }

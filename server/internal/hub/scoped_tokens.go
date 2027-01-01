@@ -2,20 +2,18 @@ package hub
 
 import (
 	"encoding/json"
-	"errors"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 func (h *Hub) scopedQuestion(ix proto.Interaction) bool {
-	return ix.Kind == proto.IxQuestion && ix.ToolName != proto.SecretHandoffTool && !h.hiddenFromExtensions(ix)
+	return ix.Kind == proto.IxQuestion && ix.ToolName != proto.SecretHandoffTool && !extsocket.HiddenFromExtensions(ix, h.extensionSessionSpace)
 }
 
 func (h *Hub) scopedPublicSession(machine, session string) bool {
@@ -24,48 +22,7 @@ func (h *Hub) scopedPublicSession(machine, session string) bool {
 		return false
 	}
 	s, ok := m.session(session)
-	return ok && !spaceSession(&s)
-}
-
-// scopedDeviceRoute uses the same registered route pattern as extension
-// authorization. A scoped device can receive only scopes for Agent integration.
-func (h *Hub) scopedDeviceRoute(r *http.Request) string {
-	if h.apiMux == nil {
-		return ""
-	}
-	_, pattern := h.apiMux.Handler(r)
-	return httpauth.DeviceScope(pattern)
-}
-
-// deviceAgentScope: a scope a scoped device token may hold. Besides the Agent integration's, health.archive.read lets
-// a consumer read the Health archive and nothing else (docs/assistant/health-archive.md "Credentials for a consumer").
-// Each token is its own row: a new one leaves the old working until the owner revokes it, so a consumer rotates
-// without a gap.
-func deviceAgentScope(scope string) bool {
-	switch scope {
-	case extwire.ScopeAgentsRead, extwire.ScopeAgentsControl, extwire.ScopeAgentsPermissionMode, assistantwire.ScopeA2A,
-		extwire.ScopeHealthArchiveRead, extwire.ScopeConversationsQuietWrite:
-		return true
-	default:
-		return false
-	}
-}
-
-func scopedPermissionDenied(w http.ResponseWriter, scope string) {
-	body := errorBody(http.StatusForbidden, "permission_denied", errors.New("this credential cannot access this part of the hub API"))
-	if scope != "" {
-		body["scope"] = scope
-	}
-	writeErrorBody(w, http.StatusForbidden, body)
-}
-
-func (h *Hub) authorizeScopedDevice(w http.ResponseWriter, r *http.Request, p principal) bool {
-	scope := h.scopedDeviceRoute(r)
-	if deviceAgentScope(scope) && slices.Contains(p.Scopes, scope) {
-		return true
-	}
-	scopedPermissionDenied(w, scope)
-	return false
+	return ok && !sessionlist.SpaceSession(&s)
 }
 
 func scopedSendNeedsPermissionMode(s proto.Session, fields map[string]any) bool {
@@ -129,7 +86,7 @@ func (c *client) scopedSocketFrame(data []byte) []byte {
 		}
 		summaries := make([]scopedSessionSummary, 0, len(rows))
 		for _, row := range rows {
-			if !spaceSession(&row) && !row.Archived {
+			if !sessionlist.SpaceSession(&row) && !row.Archived {
 				summaries = append(summaries, scopedSessionSummary{row.SessionID, row.MachineID, row.Title, row.Agent, row.Status})
 			}
 		}
@@ -183,7 +140,7 @@ func validDeviceScopes(scopes []string) bool {
 		return false
 	}
 	for index, scope := range scopes {
-		if !deviceAgentScope(scope) || slices.Contains(scopes[:index], scope) {
+		if !httpauth.DeviceAgentScope(scope) || slices.Contains(scopes[:index], scope) {
 			return false
 		}
 	}

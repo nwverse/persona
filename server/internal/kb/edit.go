@@ -763,7 +763,7 @@ func protectUpdate(u Update, t *Tagging, le linkEdit) {
 	for key, set := range map[string]bool{
 		"name": u.Name != "", "project_kind": u.Kind != "", "status": u.Status != "", "goal": u.Goal != "", "my_role": u.MyRole != "", "note": u.Note != "", "summary": u.Summary != "",
 		"communication_style": u.CommunicationStyle != nil,
-		"importance":          u.Importance != "", "relevance": u.Relevance != nil, "tags": u.Tags != nil, "dirs": len(u.Dirs) > 0,
+		"importance":          u.Importance != "", "relevance": u.Relevance != nil, "tags": u.Tags != nil, "dirs": len(u.Dirs)+len(u.RemoveDirs) > 0,
 		"aliases": len(u.Aliases)+len(u.RemoveAliases) > 0, "chats": len(u.Chats)+len(u.RemoveChats) > 0, "people": len(u.People)+len(u.RemovePeople) > 0, "projects": len(u.Projects)+len(u.RemoveProjects) > 0,
 	} {
 		if set {

@@ -1,5 +1,18 @@
 # HarmonyOS client lessons
 
+## A file icon cannot choose a preview (#52757)
+
+The shared `sheet` kind includes both CSV and spreadsheets. MIME can even select a notebook for a CSV name.
+Check the entire kind/color pair against the local preview choice before reuse. Key the slot by name, MIME
+and text flag even though only the name goes to the worker. Leave text, binary and edit permissions local.
+
+## Check the cold fold before reusing native line counts (#52366)
+
+For two changed lines separated by an unchanged line, the local edit estimate can count three replacements
+while the shared diff counts two. Validate the entire result against the first synchronous read before
+admitting a fold to the cache. On a repeat read, check both the returned file records and whether the old
+aggregation actually ran. Use `work_fold` for the raw reader and `fold` for inspection steps.
+
 ## Reuse a permutation, not the rows (#52150)
 
 Two searches in different accounts can have the same timestamp sequence. A cached order must index the current

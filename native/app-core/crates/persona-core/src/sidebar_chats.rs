@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +33,9 @@ struct Snapshot {
     running: BTreeSet<SessionID>,
     #[serde(default, deserialize_with = "nullable")]
     needs_you: BTreeSet<SessionID>,
+    // Resolved legacy task membership, after excluding chats continued by a task.
+    #[serde(default, deserialize_with = "nullable")]
+    task_chats: Vec<SessionID>,
     #[serde(default, deserialize_with = "nullable")]
     filed: BTreeMap<SessionID, Vec<SessionID>>,
     recent_limit: Option<usize>,
@@ -202,7 +205,8 @@ impl Chat {
 
         // With no view, explicit state wins over old status and card inference. A stale
         // awaits_reply flag on a working, stopped-on-error or still-carded turn is not an ask.
-        let state = AgentState::from_client(self.state.as_deref(), self.status.as_deref());
+        let explicit = self.state.as_deref().filter(|s| !s.trim().is_empty());
+        let state = AgentState::from_client(explicit, self.status.as_deref());
         let cards = self.pending_interactions.unwrap_or_default() > 0;
         let turn_error = self.turn_error.as_deref().is_some_and(|s| !s.is_empty())
             && self.turn_error_kind.as_deref() != Some("stopped");
@@ -213,13 +217,13 @@ impl Chat {
             && matches!(state, AgentState::Idle | AgentState::Unread)
             && !cards
             && !failed;
-        if state == AgentState::NeedsYou || (self.state.is_none() && cards) || asks {
+        if state == AgentState::NeedsYou || (explicit.is_none() && cards) || asks {
             return Ok(Attention::Waiting);
         }
         if running || state == AgentState::Working {
             return Ok(Attention::RunningOrUnread);
         }
-        if state != AgentState::Unread || (self.state.is_none() && failed) {
+        if state != AgentState::Unread || (explicit.is_none() && failed) {
             return Ok(Attention::Ordinary);
         }
         if turn_error && self.turn_error_kind.as_deref() == Some("usage_limit") {
@@ -235,7 +239,7 @@ impl Chat {
 }
 
 impl Snapshot {
-    fn open_chats(&self) -> Result<BTreeMap<&SessionID, &Chat>, &'static str> {
+    fn open_chats(&self) -> Result<HashMap<&str, &Chat>, &'static str> {
         let a = &self.assistant;
         let mut references = a
             .main
@@ -246,21 +250,23 @@ impl Snapshot {
             .chain(a.pinned_conversations.iter().map(|pin| &pin.conversation_id))
             .chain(&self.running)
             .chain(&self.needs_you)
+            .chain(&self.task_chats)
             .chain(self.filed.keys())
             .chain(self.filed.values().flatten());
         if a.machine_id.as_str().trim().is_empty() || references.any(|id| id.as_str().trim().is_empty()) {
             return Err("blank sidebar identity");
         }
-        let mut chats = BTreeMap::new();
+        // Lookup only. The final sort includes the unique session ID even for equal timestamps.
+        let mut chats = HashMap::with_capacity(self.conversations.len());
         for row in &self.conversations {
             if row.machine_id.as_str().trim().is_empty()
                 || row.session_id.as_str().trim().is_empty()
-                || chats.insert(&row.session_id, &**row).is_some()
+                || chats.insert(row.session_id.as_str(), &**row).is_some()
             {
                 return Err("invalid or duplicate sidebar conversation");
             }
         }
-        chats.retain(|id, row| row.listed() && Some(*id) != a.main.as_ref());
+        chats.retain(|_, row| row.listed() && Some(&row.session_id) != a.main.as_ref());
         Ok(chats)
     }
 }
@@ -284,7 +290,7 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     };
     if !a.conversation_pins_orthogonal {
         for id in &a.leaders {
-            if Some(id) != a.background_supervisor.as_ref() && open.remove(id).is_some() {
+            if Some(id) != a.background_supervisor.as_ref() && open.remove(id.as_str()).is_some() {
                 out.directions.push(id);
                 show_direction(id);
             }
@@ -292,9 +298,9 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     }
     // Resolve before filtering scheduled chats. Removing the row also deduplicates repeated pins.
     for pin in &a.pinned_conversations {
-        let id = SessionID::new(pin.conversation_id.as_str().trim());
-        if Some(&id) != a.background_supervisor.as_ref()
-            && let Some(row) = open.remove(&id)
+        let id = pin.conversation_id.as_str().trim();
+        if Some(id) != a.background_supervisor.as_ref().map(SessionID::as_str)
+            && let Some(row) = open.remove(id)
         {
             out.pinned.push(&row.session_id);
             if leaders.contains(&row.session_id) {
@@ -304,26 +310,35 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     }
 
     // Normalize preferences like the hub: if a stale list repeats a row, its first place wins.
-    let mut rank = BTreeMap::new();
+    let mut rank = HashMap::with_capacity(a.conversation_order.len());
     for (i, id) in a.conversation_order.iter().enumerate() {
         rank.entry(id.as_str().trim()).or_insert(i);
     }
-    let mut rows: Vec<_> = open
-        .into_values()
-        .filter(|row| {
-            a.recent_task_chats
-                || (Some(&row.session_id) != a.background_supervisor.as_ref()
-                    && row.origin.as_deref().map(str::trim) != Some("task"))
-        })
-        .collect();
-    rows.sort_by_cached_key(|row| {
-        (
-            rank.get(row.session_id.as_str()).copied().unwrap_or(usize::MAX),
-            // Unlike session search, the shared sidebar breaks ties at millisecond precision.
-            Reverse(row.updated_at.map(|time| time.0.div_euclid(1_000_000))),
-            &row.session_id,
-        )
-    });
+    let tasks: BTreeSet<_> = snapshot.task_chats.iter().map(|id| id.as_str().trim()).collect();
+    let mut rows = Vec::with_capacity(open.len());
+    rows.extend(
+        open.into_values()
+            .filter(|row| {
+                if a.recent_task_chats {
+                    return true;
+                }
+                if Some(&row.session_id) == a.background_supervisor.as_ref() {
+                    return false;
+                }
+                match row.origin.as_deref().unwrap_or_default().trim() {
+                    "task" => false,
+                    "" => !tasks.contains(row.session_id.as_str().trim()),
+                    _ => true,
+                }
+            })
+            .map(|row| {
+                let position = rank.get(row.session_id.as_str()).copied().unwrap_or(usize::MAX);
+                // Unlike session search, the shared sidebar breaks ties at millisecond precision.
+                let updated = Reverse(row.updated_at.map(|time| time.0.div_euclid(1_000_000)));
+                (position, updated, row)
+            }),
+    );
+    rows.sort_unstable_by_key(|&(position, updated, row)| (position, updated, &row.session_id));
 
     let mut group_index = BTreeMap::new();
     for (index, group) in out.groups.iter().enumerate() {
@@ -334,7 +349,7 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
         Some(0) => usize::MAX,
         Some(n) => n,
     };
-    for row in rows {
+    for (_, _, row) in rows {
         let id = &row.session_id;
         if let Some(&index) = row.tags.iter().filter_map(|tag| group_index.get(tag.as_str())).min() {
             out.groups[index].chats.push(id);

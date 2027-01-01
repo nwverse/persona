@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -46,7 +48,7 @@ func TestSwitchNowRefusedAndDroppedWhenItCannotGoNow(t *testing.T) {
 		n.state.QueueLauncher(sidA, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
 		f.reset()
 		err := tellNow(t, n, sidA, "go on")
-		if code, data := refusalOf(t, err); code != proto.CodeSwitchBusy || data["delivered"] != deliveredNone {
+		if code, data := refusalOf(t, err); code != proto.CodeSwitchBusy || data["delivered"] != sessionexec.DeliveredNone {
 			t.Fatalf("refused with %q (%v)", code, err)
 		}
 		if got := drove(f); len(got) != 0 {
@@ -154,7 +156,7 @@ func TestSessionSwitchPointsAStoppedSessionAtTheLauncher(t *testing.T) {
 	if st, _ := recordtest.Get(n.state, sidA); st.Launcher != "work" || st.Model != "opus" {
 		t.Fatalf("record = %+v", st)
 	}
-	if r := n.resumeWith(sidA, sendOpts{}); r.launcher != "work" || r.execution.Model != "opus" {
+	if r := n.resumeWith(sidA, inputwire.SendOptions{}); r.launcher != "work" || r.execution.Model != "opus" {
 		t.Errorf("resumes with %s %q", r.launcher, r.execution.Model)
 	}
 	_, err := request(t, n, "session.switch", map[string]any{"session_id": sidA, "launcher": "bare", "from": "claude", "model": "m"})

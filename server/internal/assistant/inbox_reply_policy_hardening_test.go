@@ -711,7 +711,7 @@ func TestInboxReplyPolicyMergedContextInvalidatesDraft(t *testing.T) {
 	cfg := replyPolicyTestConfig()
 	for _, revision := range []string{"test-v1", "test-v2"} {
 		cfg.Revision = revision
-		h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Time{})
+		h.Service.inbox.replyPolicy.GateQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Time{})
 		if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != "owner_only" {
 			t.Fatalf("clipped merge was reauthorized under %s: category=%q mode=%q", revision, replyPolicyTestCategory(it), replyPolicyTestRoute(it))
 		}
@@ -738,7 +738,7 @@ func TestInboxReplyPolicyMergePropagatesTruncation(t *testing.T) {
 		}
 		model, calls := captureModel(t, `{"category":"ordinary_coordination"}`)
 		h.in.model = model
-		h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(replyPolicyTestConfig()), time.Time{})
+		h.Service.inbox.replyPolicy.GateQueue(t.Context(), record.CompileReplyPolicy(replyPolicyTestConfig()), time.Time{})
 		if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != "owner_only" || len(calls()) != 0 {
 			t.Fatalf("incomplete member text regained owner-draft authorization: category=%q mode=%q calls=%d", replyPolicyTestCategory(it), replyPolicyTestRoute(it), len(calls()))
 		}
@@ -757,7 +757,7 @@ func TestInboxReplyPolicyMergePropagatesTruncation(t *testing.T) {
 		h.Service.inbox.Release()
 		model, calls := captureModel(t, `{"category":"ordinary_coordination"}`)
 		h.in.model = model
-		h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(replyPolicyTestConfig()), time.Time{})
+		h.Service.inbox.replyPolicy.GateQueue(t.Context(), record.CompileReplyPolicy(replyPolicyTestConfig()), time.Time{})
 		if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != "owner_only" || len(calls()) != 0 {
 			t.Fatalf("pre-upgrade clipped row was authorized from its retained prefix: category=%q mode=%q calls=%d", replyPolicyTestCategory(it), replyPolicyTestRoute(it), len(calls()))
 		}

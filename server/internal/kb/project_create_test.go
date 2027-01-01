@@ -280,6 +280,11 @@ func TestProjectCreateValidationRejectsInvalidInputs(t *testing.T) {
 			update: UserUpdate{Create: new(true), OpID: "op-rem-chats", Update: Update{Name: "R", RemoveChats: []string{"c1"}}},
 		},
 		{
+			name:   "remove_dirs",
+			id:     "proj-rem-dirs",
+			update: UserUpdate{Create: new(true), OpID: "op-rem-dirs", Update: Update{Name: "R", RemoveDirs: []string{"box:/code"}}},
+		},
+		{
 			name:   "allow_people",
 			id:     "proj-allow-people",
 			update: UserUpdate{Create: new(true), OpID: "op-allow-people", AllowPeople: []string{"p1"}, Update: Update{Name: "A"}},

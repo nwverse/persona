@@ -486,7 +486,7 @@ func (c *Component) kbDayRPC(ctx context.Context, day assistantwire.KBDayParams,
 		if kbEntityHiddenForGrant(e, c.kbRPCReaderGrant(ctx), kb.KindChat, day.ID.String()) {
 			return nil, kbRPCError(kb.ErrNotFound)
 		}
-		out, dayErr := c.host.DaySent(ctx, e, day)
+		out, dayErr := c.daySent(ctx, e, day)
 		return &out, kbRPCError(dayErr)
 	}
 	return doExtRead(c, ctx, e, method, kbDayParamsKey(day), cloneKBDayResult, costKBDayResult, func(rctx context.Context, grant DocGrant) (*assistantwire.KBDayResult, error) {

@@ -453,7 +453,7 @@ repository and the facade; and the client steps wait for the client domain guard
 - **Change:** the five tools register as one block after ask_escalate, through the tool placement the registry stage
   shares with `Kernel.Tool`, and leave `toolNames` (`assistant/tools.go:38-39`) and `runTool` (221-230);
   `toolInboxDraft` moves out of `assistant/tools_apps.go`. The model-call gate (`assistant/tools.go:81`),
-  `inboxAgentStarted` after agent_start and the read-only lists in `assistant/inbox_policy.go` stay. A rebase note for
+  `inboxAgentStarted` after agent_start and the read-only lists stayed in the root at that step; the PR4 ownership slice moved them to `assistant/inbox/assist/access/policy.go`. A rebase note for
   #6539 and #9782: inbox_replay registers with the Inbox, message_send stays in `toolNames`. The order the models see
   does not change, because the block is inserted right after its anchor.
 - **Done when:** `go test ./internal/hub -run TestGoldenMCPTools` passes with every `mcp_tools.*.golden` unchanged, and

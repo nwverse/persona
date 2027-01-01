@@ -77,8 +77,8 @@ func switchHub(t *testing.T) (*Hub, *db.DB, *syncLog) {
 	h.cfg.Machines = slices.Clone(switchMachines)
 	requireNoError(t, os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(switchHubJSON), 0o600))
 	h.reg().ReplaceConfigEntries(h.cfg.Machines, true)
-	h.loadMachineTrust(context.Background())
-	h.trust.pending = map[string]time.Time{} // only this test's
+	h.machineTrust().Load(context.Background())
+	pendingFixture(h) // only this test's
 	switchReport(h, time.Time{}, nil)
 	return h, database, logs
 }
@@ -233,7 +233,7 @@ func TestLinkSwitchBeginsOnAKeptComputer(t *testing.T) {
 	h.cfg.PublicURL = "https://hub.example.com"
 	requireNoError(t, os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(`{"public_url":"https://hub.example.com","machines":[]}`), 0o600))
 	h.startDevices(ctx)
-	h.trust.pending = map[string]time.Time{}
+	pendingFixture(h)
 	srv := newHubServer(t, h)
 	far := json.RawMessage(`{"id":"lsw-far","name":"Far","kind":"ssh","ssh_host":"far.example","tailcat_addr":"tc-s3cret","note":"kept as it is"}`)
 	k := connectKeeper(t, h, srv, "m-0f0f0f", far)
@@ -285,9 +285,9 @@ func TestLinkSwitchBeginRefusals(t *testing.T) {
 	refusedWith(t, "a link computer", begin(nil, "lsw-link", ""), devicewire.LinkSwitchCodeNotSSH)
 	refusedWith(t, "another ssh_host", begin(nil, "lsw-box", "me@old.example"), devicewire.LinkSwitchCodeChanged)
 
-	h.setPendingLocal("lsw-box", time.Now(), true)
+	pendingFixture(h, "lsw-box")
 	refusedWith(t, "not confirmed", begin(nil, "lsw-box", "me@box.example"), devicewire.LinkSwitchCodePending)
-	h.setPendingLocal("lsw-box", time.Time{}, false)
+	pendingFixture(h)
 
 	h.cfg.PublicURL = "http://hub.example.com" // no TLS port either
 	refusedWith(t, "no Persona Link", begin(nil, "lsw-box", "me@box.example"), devicewire.LinkSwitchCodeUnavailable)
@@ -379,7 +379,7 @@ func TestLinkSwitchSucceeded(t *testing.T) {
 		t.Fatal("a switch that succeeded lost its credential or its kind")
 	}
 	requireThat(t, !h.linkSwitch.live("lsw-bare", time.Now()), "still switching")
-	h.nameAfterSystem(ctx, "lsw-bare", "bare-host")
+	h.naming().NameAfterSystem(ctx, "lsw-bare", "bare-host")
 	requireEqual(t, listedName(h, "lsw-bare"), "bare-host", "not named after its system once the switch ended")
 	audits, _ := database.MachineAudits(ctx, "lsw-bare")
 	var steps []string
@@ -492,8 +492,10 @@ func TestLinkSwitchRollbackOnlyUndoesABegunSwitch(t *testing.T) {
 	// Begun, but put back to ssh meanwhile and paired by its user: a rollback without the hash leaves that alone.
 	held := newSwitchOp()
 	requireNoError(t, resultError(beginFixtureSwitch(h, "lsw-bare", held)))
-	h.kindLive("lsw-bare", "ssh")
-	requireNoError(t, editHubJSON(h.cfg.dir, func(o *jsonObject) error { return setMachineField(o, "lsw-bare", "kind", "ssh") }))
+	func() {
+		defer h.reg().BeginSwitchRollback()()
+		requireNoError(t, h.machineTrust().SwapKind(ctx, "lsw-bare", "ssh", func(MachineConfig) error { return nil }))
+	}()
 	ownTok, _ := linkToken(t, h, "lsw-bare")
 	requireNoError(t, rollBack("lsw-bare", held, ""))
 	requireThat(t, switchCredentialWorks(h, ctx, ownTok), "a rollback without the hash revoked a credential of a computer no longer on Persona Link")
@@ -657,8 +659,8 @@ func TestLinkSwitchRollbackClosesItsLink(t *testing.T) {
 	requireNoError(t, os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(`{"machines":[{"id":"lsw-desk","name":"Desk","kind":"link"},`+
 		`{"id":"lsw-box","name":"Box","kind":"ssh","ssh_host":"box.example"}]}`), 0o600))
 	h.reg().ReplaceConfigEntries(h.cfg.Machines, true)
-	h.loadMachineTrust(ctx)
-	h.trust.pending = map[string]time.Time{}
+	h.machineTrust().Load(ctx)
+	pendingFixture(h)
 	srv := httptest.NewTLSServer(h.routes())
 	t.Cleanup(srv.Close)
 	port := srv.Listener.Addr().(*net.TCPAddr).Port
@@ -779,7 +781,7 @@ func TestAdminMachinesCarryTheLinkSwitch(t *testing.T) {
 		{Machine: proto.Machine{ID: "lsw-box", Kind: "ssh", LinkSwitch: &proto.MachineLinkSwitch{Available: true}}},
 		{Machine: proto.Machine{ID: "lsw-bare", Kind: "ssh"}},
 		{Machine: proto.Machine{ID: "lsw-link", Kind: kindLink}}}})
-	for _, a := range h.adminMachines() {
+	for _, a := range h.adminCore().Machines() {
 		switch a.ID {
 		case "lsw-box":
 			if a.LinkSwitch == nil || !a.LinkSwitch.Available {
@@ -791,7 +793,7 @@ func TestAdminMachinesCarryTheLinkSwitch(t *testing.T) {
 			}
 		}
 	}
-	b, _ := json.Marshal(h.adminMachines())
+	b, _ := json.Marshal(h.adminCore().Machines())
 	requireThat(t, strings.Contains(string(b), `"link_switch":{"available":true`), "the admin list %s", b)
 }
 

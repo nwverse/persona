@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -117,20 +118,20 @@ func TestExtensionSendMessagePermissionModeRefusedAndAudited(t *testing.T) {
 		reason string
 		mode   string
 	}{
-		{"unscoped send with bypassPermissions on own session", unscoped, m, "b1", `{"text":"hi","permission_mode":"bypassPermissions"}`, modeRefusedScope, "bypassPermissions"},
-		{"unscoped send with mixed-case Permission_Mode on own session", unscoped, m, "b1", `{"text":"hi","Permission_Mode":"bypassPermissions"}`, modeRefusedScope, "bypassPermissions"},
-		{"unscoped send with bypassPermissions on other session", unscoped, m, "b2", `{"text":"hi","permission_mode":"bypassPermissions"}`, modeRefusedScope, "bypassPermissions"},
-		{"every-scope send with plan on own session", every, m, "b1", `{"text":"hi","permission_mode":"plan"}`, modeRefusedScope, "plan"},
-		{"scoped send with bypassPermissions on other extension session", scoped, m, "b2", `{"text":"hi","permission_mode":"bypassPermissions"}`, modeRefusedNotOpened, "bypassPermissions"},
-		{"scoped send with bypassPermissions on user session", scoped, m, "b3", `{"text":"hi","permission_mode":"bypassPermissions"}`, modeRefusedNotOpened, "bypassPermissions"},
-		{"scoped send with bypassPermissions on unknown session", scoped, m, "b9", `{"text":"hi","permission_mode":"bypassPermissions"}`, modeRefusedNotOpened, "bypassPermissions"},
-		{"scoped send with plan on main session it opened", scoped, m, "b4", `{"text":"hi","permission_mode":"plan"}`, modeRefusedNotOpened, "plan"},
-		{"scoped send with plan on wrong machine", scoped, m2, "b1", `{"text":"hi","permission_mode":"plan"}`, modeRefusedNotOpened, "plan"},
-		{"scoped send with non-string permission_mode on own session", scoped, m, "b1", `{"text":"hi","permission_mode":123}`, modeRefusedFields, ""},
+		{"unscoped send with bypassPermissions on own session", unscoped, m, "b1", `{"text":"hi","permission_mode":"bypassPermissions"}`, httpauth.ModeRefusedScope, "bypassPermissions"},
+		{"unscoped send with mixed-case Permission_Mode on own session", unscoped, m, "b1", `{"text":"hi","Permission_Mode":"bypassPermissions"}`, httpauth.ModeRefusedScope, "bypassPermissions"},
+		{"unscoped send with bypassPermissions on other session", unscoped, m, "b2", `{"text":"hi","permission_mode":"bypassPermissions"}`, httpauth.ModeRefusedScope, "bypassPermissions"},
+		{"every-scope send with plan on own session", every, m, "b1", `{"text":"hi","permission_mode":"plan"}`, httpauth.ModeRefusedScope, "plan"},
+		{"scoped send with bypassPermissions on other extension session", scoped, m, "b2", `{"text":"hi","permission_mode":"bypassPermissions"}`, httpauth.ModeRefusedNotOpened, "bypassPermissions"},
+		{"scoped send with bypassPermissions on user session", scoped, m, "b3", `{"text":"hi","permission_mode":"bypassPermissions"}`, httpauth.ModeRefusedNotOpened, "bypassPermissions"},
+		{"scoped send with bypassPermissions on unknown session", scoped, m, "b9", `{"text":"hi","permission_mode":"bypassPermissions"}`, httpauth.ModeRefusedNotOpened, "bypassPermissions"},
+		{"scoped send with plan on main session it opened", scoped, m, "b4", `{"text":"hi","permission_mode":"plan"}`, httpauth.ModeRefusedNotOpened, "plan"},
+		{"scoped send with plan on wrong machine", scoped, m2, "b1", `{"text":"hi","permission_mode":"plan"}`, httpauth.ModeRefusedNotOpened, "plan"},
+		{"scoped send with non-string permission_mode on own session", scoped, m, "b1", `{"text":"hi","permission_mode":123}`, httpauth.ModeRefusedFields, ""},
 	} {
 		code, out := doSend(tc.pr, tc.mach, tc.sid, tc.body)
-		if code != http.StatusForbidden || out["code"] != codeModeRefused || out["reason"] != tc.reason {
-			t.Fatalf("%s: got %d %v, want 403 %s (%s)", tc.name, code, out, codeModeRefused, tc.reason)
+		if code != http.StatusForbidden || out["code"] != httpauth.CodeModeRefused || out["reason"] != tc.reason {
+			t.Fatalf("%s: got %d %v, want 403 %s (%s)", tc.name, code, out, httpauth.CodeModeRefused, tc.reason)
 		}
 		refusals++
 		auditMu.Lock()
@@ -146,8 +147,8 @@ func TestExtensionSendMessagePermissionModeRefusedAndAudited(t *testing.T) {
 		}
 	}
 	// Extension of same ID on another manager must also be refused.
-	if code, out := doSend(otherMgr, m, "b1", `{"text":"hi","permission_mode":"plan"}`); code != http.StatusForbidden || out["code"] != codeModeRefused || out["reason"] != modeRefusedNotOpened {
-		t.Fatalf("other manager extension send: got %d %v, want 403 %s (%s)", code, out, codeModeRefused, modeRefusedNotOpened)
+	if code, out := doSend(otherMgr, m, "b1", `{"text":"hi","permission_mode":"plan"}`); code != http.StatusForbidden || out["code"] != httpauth.CodeModeRefused || out["reason"] != httpauth.ModeRefusedNotOpened {
+		t.Fatalf("other manager extension send: got %d %v, want 403 %s (%s)", code, out, httpauth.CodeModeRefused, httpauth.ModeRefusedNotOpened)
 	}
 	if got := nodeSends.Load(); got != 0 {
 		t.Fatalf("refused extension sends reached node %d times", got)
@@ -245,7 +246,7 @@ func TestOptionalObjectAndSendMessageRejectMixedCaseAndUnicodeFoldKeys(t *testin
 	})
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/box/s1/modes", strings.NewReader(`{"permission_mode":"default","Permission_Mode":"bypassPermissions"}`))
-	h.refuseModeScope(w, req, principal{Role: roleExtension, Extension: "bx", Manager: "m-audit"})
+	h.modeAccess().RefuseModeScope(w, req, principal{Role: roleExtension, Extension: "bx", Manager: "m-audit"}.facts())
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("refuseModeScope code = %d, want 403", w.Code)
 	}

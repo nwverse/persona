@@ -8,6 +8,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.FeedItem
 import persona.core.contracts.ImagePayload
 import persona.core.contracts.Interaction
 import persona.core.contracts.Injected
@@ -16,6 +17,16 @@ import persona.core.contracts.MessageSource
 import persona.core.contracts.ModelRefusal
 import persona.core.contracts.PlanTask
 import persona.core.contracts.TaskPlan
+import persona.core.contracts.generated.TimelineAnchor
+import persona.core.contracts.generated.TimelineEligibility
+import persona.core.contracts.generated.TimelineEntryClass
+import persona.core.contracts.generated.TimelineEntryID
+import persona.core.contracts.generated.TimelineEntryMeta
+import persona.core.contracts.generated.TimelineItemID
+import persona.core.contracts.generated.TimelineLockReason
+import persona.core.contracts.generated.TimelineSourceKind
+import persona.core.contracts.generated.UIPlacementScope
+import persona.core.contracts.generated.UIPlacementTimelineGrouping
 import persona.core.contracts.generated.UIPlacementVisibility
 import persona.core.domain.lines.ChatLine
 import persona.core.domain.lines.LineItem
@@ -1139,5 +1150,243 @@ class UnifiedBackgroundFoldTest {
         assertFalse(BackgroundActivityFold.folds(UIPlacementVisibility.More, legacyFolded = false))
         assertEquals("core/message.background-activity", BackgroundActivityFold.PLACEMENT_ID)
         assertEquals("core/message.process-blocks", BackgroundActivityFold.REGION_ID)
+    }
+
+    // #52315: automated assistant routed receipts coalesce into unified background groups without splitting adjacent rounds.
+
+    private fun routedFeed(
+        id: String,
+        sec: Int,
+        body: kotlinx.serialization.json.JsonObject = buildJsonObject {
+            put("from", "assistant")
+            put("text", "Automated PR / rework update")
+        },
+        kind: String = "routed",
+    ) = FeedItem(
+        id = id,
+        conversation = "c1",
+        at = "2026-12-20T10:00:${sec.toString().padStart(2, '0')}Z",
+        kind = kind,
+        ref = "todo-1",
+        body = body,
+    )
+
+    @Test fun automatedRoutedReceiptsBetweenSupervisionAndPatrolRoundsCoalesceIntoOneGroup() {
+        val supervision = MessageSource("supervision")
+        val patrol = MessageSource("patrol", title = "Routine check")
+        val items = listOf(
+            user(1, "Owner request"), reply(2, "Started"),
+            user(10, "Review PR", supervision),
+            use(11, "task_review", buildJsonObject { put("verdict", "rework") }),
+            result(12, 11, """{"background":true}"""),
+            reply(13, "Requested rework"),
+            user(30, "Patrol tick 1", patrol), reply(31, "Still running"),
+            user(40, "Patrol tick 2", patrol), reply(41, "All quiet"),
+            user(50, "Owner follow-up"), reply(51, "Done"),
+        )
+        val prRouted = routedFeed("r-pr", 20, buildJsonObject { put("from", "assistant"); put("text", "PR event: CI failed") })
+        val reworkRouted = routedFeed("r-rework", 25, buildJsonObject { put("from", "assistant"); put("text", "Please address comments") })
+        val folding = BackgroundFolding(unified = true)
+        val raw = AssistantConversation.project(chatLines(items.map(::LineItem), LineOptions()).lines, items, folding, inline = true).foreground
+        val interleaved = AssistantTaskCards.lines(raw, listOf(prRouted, reworkRouted), emptyMap(), emptyList(), inline = true, zone = java.time.ZoneOffset.UTC)
+        val coalesced = coalesceBackgroundLines(interleaved, folding)
+
+        val merged = groups(coalesced)
+        assertEquals("Expected one merged UnifiedBackgroundGroup spanning rounds + automated routed receipts", 1, merged.size)
+        val group = merged.single()
+        assertEquals(5, group.count)
+        assertEquals(
+            listOf(BackgroundFoldCategories.SUPERVISION to 1, BackgroundFoldCategories.PATROL to 2, BackgroundFoldCategories.AUTO_ROUTED to 2),
+            group.counts.map { it.kind to it.count },
+        )
+        assertFalse(group.open)
+        // Collapsed group hides member feed cards and rounds while keeping owner exchanges intact.
+        assertTrue(coalesced.none { ((it as? ChatLine.Extra)?.payload as? AssistantExtra.Feed)?.item?.id in setOf("r-pr", "r-rework") })
+        assertTrue(coalesced.any { it.id == "u1" } && coalesced.any { it.id == "u50" })
+
+        // Expanding the group reveals members in chronological order: round1, r-pr, r-rework, round2, round3.
+        val opened = coalesceBackgroundLines(interleaved, folding.copy(open = setOf(group.id)))
+        val openedGroup = groups(opened).single()
+        assertTrue(openedGroup.open)
+        val groupIdx = opened.indexOfFirst { (it as? ChatLine.Extra)?.payload is UnifiedBackgroundGroup }
+        val ownerFollowIdx = opened.indexOfFirst { it.id == "u50" }
+        val memberIds = opened.subList(groupIdx + 1, ownerFollowIdx).map { it.id }
+        assertEquals(listOf("bg-u10", "feed-r-pr", "feed-r-rework", "bg-u30", "bg-u40"), memberIds)
+    }
+
+    @Test fun adoptedTimelinePolicyRespectsServerFeedVerdictsForAdjacentAndSameClassAndFailsClosed() {
+        val supervision = MessageSource("supervision")
+        val items = listOf(
+            user(1, "Owner"), reply(2, "Ack"),
+            user(10, "Supervise 1", supervision), reply(11, "Sent rework"),
+            user(30, "Supervise 2", supervision), reply(31, "Checked"),
+            user(50, "Next owner"),
+        )
+        val transcriptMeta = listOf(
+            TimelineEntryMeta(
+                id = TimelineEntryID("transcript:round:u10"),
+                classId = TimelineEntryClass.Supervision,
+                eligibility = TimelineEligibility.Movable,
+                anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Transcript, seq = 10L, throughSeq = 11L),
+            ),
+            TimelineEntryMeta(
+                id = TimelineEntryID("transcript:round:u30"),
+                classId = TimelineEntryClass.Supervision,
+                eligibility = TimelineEligibility.Movable,
+                anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Transcript, seq = 30L, throughSeq = 31L),
+            ),
+        )
+        val prRouted = routedFeed("r-pr", 20)
+        val feedMeta = listOf(
+            TimelineEntryMeta(
+                id = TimelineEntryID("feed:r-pr"),
+                classId = TimelineEntryClass.Supervision,
+                eligibility = TimelineEligibility.Movable,
+                anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Feed, itemId = TimelineItemID("r-pr")),
+            ),
+        )
+
+        for (grouping in listOf(UIPlacementTimelineGrouping.Adjacent, UIPlacementTimelineGrouping.SameClass)) {
+            val policy = TimelineReadPolicy(
+                scope = UIPlacementScope("android:compact"),
+                insideClasses = setOf(TimelineEntryClass.Supervision),
+                valid = true,
+                grouping = grouping,
+            )
+            val folding = BackgroundFolding(unified = true, timelinePolicy = policy, timelineEntries = transcriptMeta)
+            val raw = AssistantConversation.project(chatLines(items.map(::LineItem), LineOptions()).lines, items, folding, inline = true).foreground
+            val interleaved = AssistantTaskCards.lines(raw, listOf(prRouted), emptyMap(), emptyList(), inline = true, zone = java.time.ZoneOffset.UTC)
+            val coalesced = coalesceBackgroundLines(interleaved, folding, feedTimelineEntries = feedMeta)
+            val g = groups(coalesced).single()
+            assertEquals("grouping=$grouping should merge all 3 members", 3, g.count)
+            assertEquals(listOf("bg-u10", "feed-r-pr", "bg-u30"), g.members.map { it.id })
+        }
+
+        // Missing feed metadata or locked_outside metadata under adopted policy fails closed and keeps the card outside.
+        val policy = TimelineReadPolicy(
+            scope = UIPlacementScope("android:compact"),
+            insideClasses = setOf(TimelineEntryClass.Supervision),
+            valid = true,
+            grouping = UIPlacementTimelineGrouping.Adjacent,
+        )
+        val folding = BackgroundFolding(unified = true, timelinePolicy = policy, timelineEntries = transcriptMeta)
+        val raw = AssistantConversation.project(chatLines(items.map(::LineItem), LineOptions()).lines, items, folding, inline = true).foreground
+        val interleaved = AssistantTaskCards.lines(raw, listOf(prRouted), emptyMap(), emptyList(), inline = true, zone = java.time.ZoneOffset.UTC)
+
+        val withoutMeta = coalesceBackgroundLines(interleaved, folding, feedTimelineEntries = emptyList())
+        assertTrue(withoutMeta.any { ((it as? ChatLine.Extra)?.payload as? AssistantExtra.Feed)?.item?.id == "r-pr" })
+
+        val lockedMeta = listOf(
+            TimelineEntryMeta(
+                id = TimelineEntryID("feed:r-pr"),
+                classId = TimelineEntryClass.Supervision,
+                eligibility = TimelineEligibility.LockedOutside,
+                lockReason = TimelineLockReason.FailureOrAlert,
+                anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Feed, itemId = TimelineItemID("r-pr")),
+            ),
+        )
+        val withLocked = coalesceBackgroundLines(interleaved, folding, feedTimelineEntries = lockedMeta)
+        assertTrue(withLocked.any { ((it as? ChatLine.Extra)?.payload as? AssistantExtra.Feed)?.item?.id == "r-pr" })
+    }
+
+    @Test fun unsafeRoutedAndDispatchFeedCardsNeverFold() {
+        val unsafeCases = listOf(
+            routedFeed("user-typed", 10, buildJsonObject { put("text", "Owner typed directly") }),
+            routedFeed("answer-relay", 11, buildJsonObject { put("from", "assistant"); put("relay", "answer"); put("text", "Chose A") }),
+            routedFeed("interrupted", 12, buildJsonObject { put("from", "assistant"); put("interrupted", true); put("text", "Stop now") }),
+            routedFeed("still-running", 13, buildJsonObject { put("from", "assistant"); put("still_running", true); put("text", "Working") }),
+            routedFeed("new-agent", 14, buildJsonObject { put("from", "assistant"); put("new_agent", "agent-2"); put("text", "Started") }),
+            routedFeed("owner-quoted", 15, buildJsonObject { put("from", "assistant"); put("owner_quoted", true); put("text", "Quoted") }),
+            routedFeed("nested-owner-quoted", 15, buildJsonObject {
+                put("from", "assistant")
+                put("text", "Nested quote")
+                put("source", buildJsonObject { put("owner_quoted", true) })
+            }),
+            routedFeed("failed-forward", 16, buildJsonObject { put("from", "assistant"); put("todo_forward_status", "failed"); put("text", "Inbox auto-forward (failed): err") }),
+            routedFeed("fallback-forward", 17, buildJsonObject { put("from", "assistant"); put("todo_forward_status", "fallback"); put("text", "Inbox auto-forward (fallback): err") }),
+            routedFeed("empty-text", 17, buildJsonObject { put("from", "assistant"); put("text", "") }),
+            routedFeed("whitespace-text", 17, buildJsonObject { put("from", "assistant"); put("text", "   \n\t  ") }),
+            routedFeed("missing-text", 17, buildJsonObject { put("from", "assistant") }),
+            routedFeed("active-plan", 18, buildJsonObject { put("from", "assistant"); put("text", "Plan") }, kind = "plan"),
+            routedFeed("active-task", 19, buildJsonObject { put("from", "assistant"); put("text", "Task") }, kind = "task"),
+        )
+        for (card in unsafeCases) {
+            assertFalse("Must never fold ${card.id}", isAutomatedBackgroundFeedItem(card))
+        }
+        // Confirmed Inbox auto-forward and routine automated routed receipt pass body safety.
+        assertTrue(isAutomatedBackgroundFeedItem(routedFeed("ok-routed", 20)))
+        assertTrue(isAutomatedBackgroundFeedItem(routedFeed("ok-fwd", 21, buildJsonObject {
+            put("from", "assistant"); put("todo_forward_status", "forwarded"); put("text", "Inbox auto-forward (forwarded): sent")
+        })))
+
+        // A lone automated routed receipt stays standalone instead of wrapping into a 1-item group.
+        val lone = listOf(ChatLine.Extra("feed-r1", AssistantExtra.Feed(routedFeed("r1", 22))))
+        val afterLone = coalesceBackgroundLines(lone, BackgroundFolding(unified = true))
+        assertEquals(listOf("feed-r1"), afterLone.map { it.id })
+        assertTrue(groups(afterLone).isEmpty())
+    }
+
+    @Test fun openPreCoalescedGroupWithInterleavedRoutedFeedEmitsUniqueKeysInChronologicalOrder() {
+        val supervision = MessageSource("supervision")
+        val items = listOf(
+            user(1, "Owner"), reply(2, "Ack"),
+            user(10, "Supervise 1", supervision), reply(11, "Rework"),
+            user(30, "Supervise 2", supervision), reply(31, "Checked"),
+            user(50, "Next owner"),
+        )
+        val prRouted = routedFeed("r-mid", 20)
+        val groupId = unifiedGroupId("bg-u10")
+        // Same open set passed into BOTH AssistantConversation.project and coalesceBackgroundLines (matching ChatPageState).
+        val folding = BackgroundFolding(unified = true, open = setOf(groupId))
+        val raw = AssistantConversation.project(chatLines(items.map(::LineItem), LineOptions()).lines, items, folding, inline = true).foreground
+        val interleaved = AssistantTaskCards.lines(raw, listOf(prRouted), emptyMap(), emptyList(), inline = true, zone = java.time.ZoneOffset.UTC)
+        val coalesced = coalesceBackgroundLines(interleaved, folding)
+
+        val g = groups(coalesced).single()
+        assertEquals(3, g.count)
+        assertTrue(g.open)
+        assertEquals(listOf("bg-u10", "feed-r-mid", "bg-u30"), g.members.map { it.id })
+        // Every emitted line id must be unique so LazyColumn never crashes on duplicate keys.
+        val ids = coalesced.map { it.id }
+        assertEquals("Duplicate ChatLine ids emitted: $ids", ids.size, ids.toSet().size)
+        val groupIdx = coalesced.indexOfFirst { (it as? ChatLine.Extra)?.payload is UnifiedBackgroundGroup }
+        val nextOwnerIdx = coalesced.indexOfFirst { it.id == "u50" }
+        assertEquals(listOf("bg-u10", "feed-r-mid", "bg-u30"), coalesced.subList(groupIdx + 1, nextOwnerIdx).map { it.id })
+    }
+
+    @Test fun adoptedSingleAndSameClassGroupingRespectedDuringTranscriptPreCoalescing() {
+        val supervision = MessageSource("supervision")
+        val patrol = MessageSource("patrol", title = "Routine")
+        val items = listOf(
+            user(10, "Supervise", supervision), reply(11, "Done"),
+            user(20, "Patrol", patrol), reply(21, "Quiet"),
+        )
+        val meta = listOf(
+            TimelineEntryMeta(
+                id = TimelineEntryID("transcript:round:u10"),
+                classId = TimelineEntryClass.Supervision,
+                eligibility = TimelineEligibility.Movable,
+                anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Transcript, seq = 10L, throughSeq = 11L),
+            ),
+            TimelineEntryMeta(
+                id = TimelineEntryID("transcript:round:u20"),
+                classId = TimelineEntryClass.PatrolFollowup,
+                eligibility = TimelineEligibility.Movable,
+                anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Transcript, seq = 20L, throughSeq = 21L),
+            ),
+        )
+        val inside = setOf(TimelineEntryClass.Supervision, TimelineEntryClass.PatrolFollowup)
+        for (grouping in listOf(UIPlacementTimelineGrouping.Single, UIPlacementTimelineGrouping.SameClass)) {
+            val policy = TimelineReadPolicy(UIPlacementScope("android:compact"), inside, valid = true, grouping = grouping)
+            val folding = BackgroundFolding(unified = true, timelinePolicy = policy, timelineEntries = meta)
+            val lines = AssistantConversation.project(
+                chatLines(items.map(::LineItem), LineOptions()).lines,
+                items,
+                folding,
+                inline = true,
+            ).foreground
+            assertTrue("grouping=$grouping must not merge mixed/single rounds", groups(lines).isEmpty())
+            assertEquals(listOf("bg-u10", "bg-u20"), rounds(lines).map { it.id })
+        }
     }
 }

@@ -15,7 +15,7 @@ func (h *Hub) previewDeps() previeworigin.Deps {
 		},
 		Grant:           h.withMachine(h.previewGrant),
 		Full:            func(r *http.Request) bool { return principalOf(r.Context()).Role == roleFull },
-		UserDeviceWrite: func(r *http.Request) bool { return userDeviceWrite(principalOf(r.Context())) },
+		UserDeviceWrite: func(r *http.Request) bool { return principalOf(r.Context()).facts().UserDeviceWrite() },
 		TrackRelayed:    h.trackRelayed,
 		CallErr:         callErr,
 		StreamID:        func() string { return hubStreamIDs.next("v") },

@@ -7,23 +7,24 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type runtimeUsageStore struct {
 	*usageMemStore
-	saved []db.UsageWrite
+	saved []usagestore.UsageWrite
 }
 
 func (s *runtimeUsageStore) AddUsage(_ context.Context, m string, b []proto.UsageBucket) error {
-	s.saved = append(s.saved, db.UsageWrite{Machine: m, Buckets: b, Add: true})
+	s.saved = append(s.saved, usagestore.UsageWrite{Machine: wireids.MachineID(m), Buckets: b, Add: true})
 	return nil
 }
 
 type runtimeUsageBatchStore struct{ *runtimeUsageStore }
 
-func (s *runtimeUsageBatchStore) PutUsages(_ context.Context, w []db.UsageWrite) ([]error, error) {
+func (s *runtimeUsageBatchStore) PutUsages(_ context.Context, w []usagestore.UsageWrite) ([]error, error) {
 	s.saved = append(s.saved, w...)
 	return nil, nil
 }

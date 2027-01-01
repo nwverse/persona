@@ -13,9 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // What the model-configuration, tier, pick, provider and agent tests that moved here from fifteen root test files
@@ -223,16 +221,6 @@ func withRootHostM8(f *serviceHost) {
 	}
 }
 
-// LogicalRefusal is the root's logicalRefusal (logical_calls.go): a bad request carrying the non-delivery receipt, and
-// for explicit_switch_required its reason, which the apps answer with a switch.
-func (r rootHostM8) LogicalRefusal(ctx context.Context, code string) error {
-	data := json.RawMessage(`{"delivered":"none"}`)
-	if code == "explicit_switch_required" {
-		data = json.RawMessage(`{"delivered":"none","reason":"explicit_switch_required"}`)
-	}
-	return &rpc.Error{Code: assistantwire.CodeBadRequest, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments."+code), Data: data}
-}
-
 // logicalStoreM8 is what the root's logical conversation stores (ports.LogicalConversationStore, and the
 // logicalPickStore over it) have and no store in these tests has: a store without it is neither.
 type logicalStoreM8 interface {
@@ -294,14 +282,6 @@ func (r rootHostM8) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.
 // StoreInstalled is the root's storeInstalled (service.go) for a Service made by New, as every one here is: New
 // installs the store accessor even when it hands out no store.
 func (r rootHostM8) StoreInstalled() bool { return true }
-
-// WithRequestDevices is the root's withRequestDevices (devices_list_cache.go): ctx carries a request's device memo
-// that holds the devices given, so reads under it ask the hub for no list. serviceHost reads its devices without
-// asking a hub, and every caller here hands in the list it just read from the host, so the memo is serviceHost's
-// marker (requestDeviceMemoKey) with no settings memo, as the root's has none.
-func (r rootHostM8) WithRequestDevices(ctx context.Context, _ ...assistantwire.Device) context.Context {
-	return context.WithValue(ctx, requestDeviceMemoKey{}, true)
-}
 
 // pickFixtureM8 is the root's pickFixture (testkit_models): pickFixture on a host with the root's answers
 // (withRootHostM8).

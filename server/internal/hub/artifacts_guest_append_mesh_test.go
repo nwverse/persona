@@ -22,6 +22,7 @@ import (
 	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -54,7 +55,7 @@ func newArtifactStateMeshFixture(t *testing.T) *artifactStateMeshFixture {
 		t.Fatalf("CreateOwnerSubject: %v", err)
 	}
 	devID := "dev_" + randomHex(6)
-	ownerTok := "jd_" + randomToken()
+	ownerTok := "jd_" + httpauth.RandomToken()
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "web", Kind: "web", Role: roleFull}, hashToken(ownerTok)); err != nil {
 		t.Fatalf("CreateDeviceToken: %v", err)
 	}
@@ -115,7 +116,7 @@ func newArtifactStateMeshFixture(t *testing.T) *artifactStateMeshFixture {
 			"asst-entry-1": {MachineID: "machine-entry", SessionID: "asst-entry-1", Title: "Main Chat", Assistant: true},
 		},
 	}
-	p := webpublishadapt.NewPort(host)
+	p := webpublishadapt.NewPort(host, host.portOptions()...)
 	portMu.Lock()
 	port = p
 	portMu.Unlock()

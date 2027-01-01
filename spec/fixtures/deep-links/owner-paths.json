@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "parse": [
+    {
+      "name": "the list belongs to the path owner",
+      "url": "persona://open/settings/connectors@work",
+      "page": { "page": "settings", "tab": "connectors", "manager": "work" }
+    },
+    {
+      "name": "a source state is decoded once and never takes an item suffix",
+      "url": "persona://open/settings/sources@work/a%2Fb%252Fc/",
+      "page": { "page": "settings", "tab": "sources", "manager": "work", "item": "a/b%2Fc/" }
+    },
+    {
+      "name": "a conflicting query owner remains first",
+      "url": "persona://open/settings/sources@work/feed?manager=home",
+      "page": { "page": "settings", "tab": "sources", "item": "feed", "manager": "home", "otherManager": "work" }
+    },
+    {
+      "name": "legacy host and encoded owner on a detail",
+      "url": "persona://settings/extensions%40work/tools/ui/status/",
+      "page": { "page": "settings", "tab": "extensions", "item": "tools@work/ui/status", "manager": "work" }
+    },
+    {
+      "name": "an item can name a different owner",
+      "url": "persona://open/settings/channels@work/thread@home?manager=work",
+      "page": { "page": "settings", "tab": "channels", "manager": "work", "item": "thread@home" }
+    },
+    {
+      "name": "market items take the owner on the third segment",
+      "url": "persona://open/settings/integrations@work/-market/catalog/tools",
+      "page": { "page": "settings", "tab": "integrations", "manager": "work", "item": "-market/catalog/tools@work" }
+    },
+    {
+      "name": "channel items take the owner on the second segment",
+      "url": "persona://open/settings/integrations@work/-channels/thread",
+      "page": { "page": "settings", "tab": "integrations", "manager": "work", "item": "-channels/thread@work" }
+    },
+    {
+      "name": "the integration codec keeps the inner source state escaped",
+      "url": "persona://open/settings/integrations@work/-sources%3Arules/a%2Fb%252Fc",
+      "page": { "page": "settings", "tab": "integrations", "manager": "work", "item": "-sources:rules@work/a%2Fb%252Fc" }
+    },
+    {
+      "name": "the first at sign splits the owner",
+      "url": "persona://open/settings/connectors@work@team/-sent",
+      "page": { "page": "settings", "tab": "connectors", "manager": "work@team", "item": "-sent@work@team" }
+    },
+    {
+      "name": "an empty suffix supplies no owner",
+      "url": "persona://open/settings/connectors@/mail?manager=&manager=home",
+      "page": { "page": "settings", "tab": "connectors", "manager": "home", "item": "mail" }
+    },
+    {
+      "name": "the plugins alias must be literal",
+      "url": "persona://open/settings/plugins@work/tools",
+      "page": null, "reason": "not-a-page"
+    },
+    {
+      "name": "the sent alias must be literal",
+      "url": "persona://open/settings/sent@work",
+      "page": null, "reason": "not-a-page"
+    }
+  ]
+}

@@ -5,9 +5,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/agentdesc"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
-
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,18 +19,16 @@ import (
 // of its own of that kind and says so, or refuses. A terminal host keeps its own rules (runtimeOf).
 
 // sameKind: runtime h runs only its own launchers (caps.same_kind).
-func sameKind(h *runtimeConn) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.hello.Caps.SameKind
+func sameKind(h *runtimeowner.Conn) bool {
+	return h.Facts().Hello().Caps.SameKind
 }
 
 // exclusiveRuntime is the engine runtime every start in ctx goes to when it runs only its own launchers: the start's
 // host (the one it named, else the machine's default) is an enabled engine whose runtime is connected, starts sessions
 // and declares caps.same_kind. nil otherwise: a terminal host, an engine runtime away, one the machine does not
 // enable, or one that takes a launcher it does not have as its default (shell_launcher: Cindy).
-func (n *Node) exclusiveRuntime(ctx context.Context) *runtimeConn {
-	if !n.hostEnabled(n.startKind(ctx)) {
+func (n *Node) exclusiveRuntime(ctx context.Context) *runtimeowner.Conn {
+	if !n.hostEnabled(n.StartKind(ctx)) {
 		return nil
 	}
 	h := n.engineRuntime(ctx)
@@ -42,24 +39,18 @@ func (n *Node) exclusiveRuntime(ctx context.Context) *runtimeConn {
 }
 
 // runtimeOfIn resolves an explicitly selected AGY companion or an exclusive engine runtime before the default lookup.
-func (n *Node) runtimeOfIn(ctx context.Context, name string) *runtimeConn {
+func (n *Node) runtimeOfIn(ctx context.Context, name string) *runtimeowner.Conn {
 	if strings.HasPrefix(name, agyProfilePrefix) {
 		return n.runtimeOf(name)
 	}
 	if launchers.AssistantPurpose(ctx) {
 		return n.assistantRuntime(name)
 	}
-	if name == n.startKind(ctx) && companionAgent(name) {
-		runtimes := n.runtimes
-		if runtimes == nil {
-			return nil
-		}
-		runtimes.mu.Lock()
-		defer runtimes.mu.Unlock()
-		return runtimes.byRuntime(name)
+	if name == n.StartKind(ctx) && runtimeowner.CompanionAgent(name) {
+		return n.runtimes.Runtime(name)
 	}
 	if h := n.exclusiveRuntime(ctx); h != nil {
-		if _, own := h.launcherNamed(name); own {
+		if _, own := h.LauncherNamed(name); own {
 			return h
 		}
 	}
@@ -68,20 +59,10 @@ func (n *Node) runtimeOfIn(ctx context.Context, name string) *runtimeConn {
 
 // companionAgent: the node runs agent beside its terminal CLI, in a companion whose runtime id and start host are the
 // agent's name. Only a built-in agent has one: what a runtime says of itself does not count.
-func companionAgent(agent string) bool {
-	d, ok := agentdesc.DescriptorForFamily(agent)
-	return ok && string(d.Identity.Family) == agent && d.Dispatch.Companion
-}
 
 // agyRuntimeConnected: a start naming host agy has a companion to go to (runtimeOfIn's), a connected agy runtime.
 func (n *Node) agyRuntimeConnected() bool {
-	runtimes := n.runtimes
-	if runtimes == nil {
-		return false
-	}
-	runtimes.mu.Lock()
-	defer runtimes.mu.Unlock()
-	return runtimes.byRuntime(agyAgent) != nil
+	return n.runtimes.Runtime(agyAgent) != nil
 }
 
 // agyBridgeLastError returns the agy companion bridge's latest startup reason (for example the embedded runtime
@@ -103,17 +84,17 @@ func (n *Node) agyBridgeLastError() string {
 // else what a terminal host's start would go to. An explicit Companion host (agy) accepts only an Antigravity CLI
 // companion: the built-in one or an external one on its own launcher (agyCompanion, #32589); a launcher another
 // runtime owns is refused there (checkStartHost), and a shell wrapper never resolves to a runtime (#24393).
-func (n *Node) startRuntimeIn(ctx context.Context, name string) (*runtimeConn, string) {
+func (n *Node) startRuntimeIn(ctx context.Context, name string) (*runtimeowner.Conn, string) {
 	if strings.HasPrefix(name, agyProfilePrefix) {
 		return n.runtimeOf(name), ""
 	}
 	if h := n.exclusiveRuntime(ctx); h != nil {
-		if _, own := h.launcherNamed(name); own {
+		if _, own := h.LauncherNamed(name); own {
 			return h, ""
 		}
 	}
 	h, model := n.startRuntime(name)
-	if kind := n.startKind(ctx); companionAgent(kind) && h != nil && h.id() != kind && h.traits().companionHost != kind {
+	if kind := n.StartKind(ctx); runtimeowner.CompanionAgent(kind) && h != nil && h.ID() != kind && h.Traits().CompanionHost != kind {
 		return nil, ""
 	}
 	return h, model
@@ -128,8 +109,8 @@ func (n *Node) usesAgyPane(ctx context.Context, name, agentType string) bool {
 	if strings.HasPrefix(name, agyProfilePrefix) {
 		return false
 	}
-	kind, agent := n.startKind(ctx), n.launcherConfig().AgentKind(name, agentType)
-	if launchers.AssistantPurpose(ctx) || (kind != proto.EngineHerdr && kind != proto.EngineHerdrCore) || !companionAgent(agent) {
+	kind, agent := n.StartKind(ctx), n.launcherConfig().AgentKind(name, agentType)
+	if launchers.AssistantPurpose(ctx) || (kind != proto.EngineHerdr && kind != proto.EngineHerdrCore) || !runtimeowner.CompanionAgent(agent) {
 		return false
 	}
 	if host, _ := ctx.Value(startHostKey{}).(string); host != "" {
@@ -142,7 +123,7 @@ func (n *Node) usesAgyPane(ctx context.Context, name, agentType string) bool {
 	if slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == name }) {
 		return true
 	}
-	if h := n.runtimeOf(name); h != nil && h.id() != agent {
+	if h := n.runtimeOf(name); h != nil && h.ID() != agent {
 		return false
 	}
 	return slices.ContainsFunc(list, func(l proto.Launcher) bool {
@@ -160,18 +141,16 @@ func (n *Node) runtimeLauncherModelsIn(ctx context.Context, name string) (proto.
 // (exclusiveRuntime): its launchers in its own order (its default first), then the other runtimes' (a start with one
 // goes to its runtime, whatever the host). The login shell's launchers and the providers kept in Persona are left out:
 // h would run one of its own in their place. Claude's desktop app and the Codex App come after, as on any host.
-func (n *Node) engineHostLaunchers(h *runtimeConn) []proto.Launcher {
-	own := h.launcherList()
+func (n *Node) engineHostLaunchers(h *runtimeowner.Conn) []proto.Launcher {
+	own := h.LauncherList()
 	out := make([]proto.Launcher, 0, len(own))
 	taken := make(map[string]bool, len(own))
-	h.mu.Lock()
 	for _, l := range own {
-		out = append(out, h.formLauncherLocked(l))
+		out = append(out, h.FormLauncher(l))
 		taken[l.Name] = true
 	}
-	runtime := h.hello.Runtime
-	h.mu.Unlock()
-	for _, l := range n.runtimes.launchers() {
+	runtime := h.ID()
+	for _, l := range n.runtimes.Launchers() {
 		if l.Source != runtime && !taken[l.Name] {
 			out = append(out, l)
 		}

@@ -42,9 +42,9 @@ func TestAssistantExecutionUsesOwningRuntimeOnly(t *testing.T) {
 			hello["caps"].(map[string]any)["execution"] = capable
 			host := dialRuntime(t, n, hello)
 			id := startedAssistant(t, n, host)
-			row, conn, _ := n.runtimes.rowOf(id)
+			row, conn, _ := n.runtimes.RowOf(id)
 			row.Status = proto.StatusOffline
-			n.runtimes.setSessions(conn, []proto.Session{row})
+			n.runtimes.SetSessions(conn, []proto.Session{row})
 			host.answer = func(method string, params json.RawMessage) (any, error) {
 				var p map[string]string
 				_ = json.Unmarshal(params, &p)

@@ -37,10 +37,6 @@ type historyMeta = sessioncache.HistoryMeta
 
 // historyMode reports whether a list request asks for history; an include_inactive that is neither on nor off is an
 // error, as the indexed list refuses a malformed parameter rather than answering something else.
-func historyMode(r *http.Request) (bool, error) {
-	return sessioncache.HistoryModeValues(r.URL.Query()["include_inactive"])
-}
-
 func (h *Hub) historySessions(w http.ResponseWriter, r *http.Request, named string) {
 	q, err := sessioncache.ParseHistoryQuery(r.URL.Query(), time.Now())
 	if err != nil {
@@ -54,7 +50,7 @@ func (h *Hub) historySessions(w http.ResponseWriter, r *http.Request, named stri
 		writeErrCode(w, http.StatusForbidden, codeOtherManager, errOtherManager)
 		return
 	}
-	noSpaces := h.spacesHidden(r)
+	noSpaces := h.sessionAccess().HideSpaces(r)
 	var machines []historyread.Machine
 	for _, m := range h.reg().MachinesNow() {
 		owner := h.reg().MachineOwner(m.cfg.ID)
@@ -69,7 +65,7 @@ func (h *Hub) historySessions(w http.ResponseWriter, r *http.Request, named stri
 		row := &ans.Rows[i].Session
 		row.AttentionReason = sessioncache.AttentionReason(lang, row.AttentionReason)
 	}
-	if restrictedAgentData(r) {
+	if principalOf(r.Context()).facts().Restricted() {
 		now := time.Now()
 		for _, r := range ans.Rows {
 			h.historyReads.Remember(r.Session.MachineID, r.Session.SessionID, now)
@@ -94,7 +90,7 @@ func (h *Hub) historyMachine(m *Machine, manager string, noSpaces bool) historyr
 		}
 		ans.Rows = sessioncache.FilterHistoryRows(ans.Rows,
 			func(s proto.Session) bool { return deleted.Hides(s) },
-			noSpaces, manager, spaceSession, transcript.ListTitle)
+			noSpaces, manager, sessionlist.SpaceSession, transcript.ListTitle)
 		return ans, nil
 	})
 }

@@ -3,18 +3,20 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
-
 	"context"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
 // fakeCodexQueue is the native queue of a thread that works on "review-turn", as its app-server "one" serves it.
@@ -31,7 +33,7 @@ func workingCodexQueue(t *testing.T, entries ...map[string]any) (*Node, *fakeCod
 	f, _ := connectRemoteFixture(t, n, home, "one", remoteRaw)
 	q := &fakeCodexQueue{Server: f, id: n.codexPool.Register(home, remoteRaw, "")}
 	q.SeedInputs(entries...)
-	if err := n.send(t.Context(), q.id, "seed", nil, sendOpts{}); err != nil {
+	if err := n.sender().Send(t.Context(), q.id, "seed", nil, inputwire.SendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	fixtureTurn(fixtureRemote(n, "one"), remoteRaw, "review-turn")
@@ -55,7 +57,7 @@ func TestCodexSendNowUnderAppServerRouteWithoutPaneAgent(t *testing.T) {
 	n.echoes.Expect(transcriptindex.EchoRecord{SessionID: id, ClientMsgID: "sent-now", SentAt: time.Now()})
 
 	// Pure app-server session (no entry in the live rows) must still dispatch send_now directly to sendCodexQueuedNow.
-	ctx := withSessionRoute(t.Context(), proto.SessionRouteRef{
+	ctx := sessionexec.WithSessionRoute(t.Context(), proto.SessionRouteRef{
 		Kind: proto.SessionRouteAppServer, ID: "one",
 	})
 	if _, err := n.handleMethod(ctx, "session.queue.send_now", []byte(`{"session_id":"`+id+`","expected_queue_revision":"`+terminalRevision("q1")+`"}`)); err != nil {
@@ -70,12 +72,12 @@ func TestCodexSendNowUnderAppServerRouteWithoutPaneAgent(t *testing.T) {
 	}
 
 	// A stale leased app_server route must surface route_unavailable rather than send_now_unsupported.
-	staleCtx := withSessionRoute(t.Context(), proto.SessionRouteRef{
+	staleCtx := sessionexec.WithSessionRoute(t.Context(), proto.SessionRouteRef{
 		Kind: proto.SessionRouteAppServer, ID: "gone",
 	})
 	_, err := n.handleMethod(staleCtx, "session.queue.send_now", []byte(`{"session_id":"`+id+`","expected_queue_revision":"`+terminalRevision("q1")+`"}`))
-	if got := rpcCode(err); got != codeRouteUnavailable {
-		t.Fatalf("stale app_server route: want %s, got %q (%v)", codeRouteUnavailable, got, err)
+	if got := runtimeextras.RPCCode(err); got != sessionexec.CodeRouteUnavailable {
+		t.Fatalf("stale app_server route: want %s, got %q (%v)", sessionexec.CodeRouteUnavailable, got, err)
 	}
 }
 
@@ -122,7 +124,7 @@ func TestCodexSendNowSerializesConcurrentCallsWithInputTurn(t *testing.T) {
 	if e1 != nil {
 		t.Fatalf("first sendCodexQueuedNow failed: %v", e1)
 	}
-	if rpcCode(e2) != "nothing_queued" {
+	if runtimeextras.RPCCode(e2) != "nothing_queued" {
 		t.Fatalf("second concurrent sendCodexQueuedNow must see empty queue (nothing_queued), got %v", e2)
 	}
 	if steer, del := f.Count("turn/steer"), f.Count("thread/queue/delete"); steer != 1 || del != 1 {
@@ -176,7 +178,7 @@ func TestCodexQueueEditUpdatesProjectionCacheSynchronouslyAndUnblocksSendNow(t *
 		}
 	}
 
-	ctx := withSessionRoute(t.Context(), proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: "one"})
+	ctx := sessionexec.WithSessionRoute(t.Context(), proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: "one"})
 	if _, err := n.editCodexQueue(ctx, id, []int{1}, []string{"drop me", "send me next"}); err != nil {
 		t.Fatalf("editCodexQueue delete index 0: %v", err)
 	}

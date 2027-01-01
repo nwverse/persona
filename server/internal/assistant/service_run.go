@@ -48,7 +48,7 @@ func (s *Service) Run(ctx context.Context) {
 	}
 	s.recoverSendsOut(recoverCtx) // sends of more for accepted tasks the manager before this one left out (tasks_sends_out.go)
 	s.approvals.RecoverManager(journalPort(s), taskFailTimeout)
-	s.recoverIdleArchiveAudit(recoverCtx)
+	s.idleArchives().RecoverAudit(recoverCtx)
 	s.recoverHeldTodoWork(recoverCtx)
 	s.convswitch().Warm(recoverCtx)
 	cancel()
@@ -100,7 +100,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.schedule().WakeOnLoop(ctx)        // follow-ups that wait for a reply in a chat (schedule_wake_on.go)
 	go s.commandGate.Run(ctx)
 	go healthtell.TellToClaim(ctx, s.store(), s.lang(ctx), func(ctx context.Context, title, body string) error {
-		return s.ownerNotice(ctx, cardHealthClaim, healthtell.ClaimNoticeID, title, body, cardHealthClaim, healthtell.ClaimNoticeLink())
+		return s.ownerNotice(ctx, cardHealthClaim, healthtell.ClaimNoticeID, title, body, cardHealthClaim, healthtell.ClaimNoticeLinkFor(ctx, s.store()))
 	}, s.logf)
 	go inboxrun.NewRunner(inboxRunHost{s}).LoopWithStore(ctx, s.Store()) // opt-in command sources + run-script rules (#32702, off until configured)
 	s.kernel.StartLoops(ctx)                                             // the loops the modules registered through the kernel (kernel/seam: knowledge, capture sort, rulebook views)
@@ -132,7 +132,7 @@ func shutdown(s *Service, budget time.Duration) {
 	s.viewBook.Stop()
 	s.directions().Stop()
 	s.directionTreeStop()
-	s.stopIdleArchiveAuditRetry()
+	s.idleArchives().StopRetry()
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	s.drainInflight(budget)

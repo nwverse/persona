@@ -840,7 +840,7 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 		WithNormalizedDisplayMirror: h.withNormalizedDisplayMirror,
 		WithClientOp:                h.withClientOp,
 		WithReplyReceipt:            h.withReplyReceipt,
-		PostSeen:                    h.extensionControllable(h.withMachine(h.postSeen)),
+		PostSeen:                    h.privateSessions().Controllable(h.withMachine(h.postSeen)),
 		Principal: func(r *http.Request) httpauth.Principal {
 			p := principalOf(r.Context())
 			return httpauth.Principal{ID: p.ID, Role: p.Role}
@@ -855,14 +855,14 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 		},
 		PendingInteraction:              h.reported.cards.Find,
 		ScopedQuestion:                  h.scopedQuestion,
-		ScopedPermissionDenied:          scopedPermissionDenied,
-		PendingCardHiddenFromExtensions: h.pendingCardHiddenFromExtensions,
-		ActionCardHiddenFromExtensions:  h.actionCardHiddenFromExtensions,
+		ScopedPermissionDenied:          httpauth.ScopedPermissionDenied,
+		PendingCardHiddenFromExtensions: extsocket.SessionSpace(h.extensionSessionSpace).PendingAction(h.reported.cards.Find),
+		ActionCardHiddenFromExtensions:  extsocket.SessionSpace(h.extensionSessionSpace).ActionHidden,
 		ExtensionResolveRefused: func(r *http.Request, id string, res proto.Resolution) (why, mode, mid, sid string) {
-			return h.extensionResolveRefused(principalOf(r.Context()), id, res)
+			return h.modeAccess().ExtensionResolveRefused(principalOf(r.Context()).facts(), id, res)
 		},
 		RefuseExtensionMode: func(w http.ResponseWriter, r *http.Request, mid, sid, mode, why string) {
-			h.refuseExtensionMode(w, r, principalOf(r.Context()), mid, sid, mode, why)
+			h.modeAccess().RefuseExtensionMode(w, r, principalOf(r.Context()).facts(), mid, sid, mode, why)
 		},
 		CaptureOwnerAnswer: func(r *http.Request) *http.Request {
 			return h.captureOwnerAnswer(r)
@@ -895,7 +895,7 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 		Owner: func(w http.ResponseWriter, r *http.Request, by func(*http.Request) (string, error)) (string, bool) {
 			return h.owner(w, r, ownerOf(by))
 		},
-		ExtensionsOwn: h.extensionsOwn,
+		ExtensionsOwn: h.managerSelector().Own,
 		ForwardSendRecorded: func(fwd *http.Request, manager string) (int, http.Header, []byte) {
 			got := &clientOpWriter{header: make(http.Header)}
 			h.forwardSend(routeLanguageWriter{ResponseWriter: got, language: h.requestLang(fwd)}, fwd, manager)
@@ -946,13 +946,13 @@ func (h *Hub) fleetAppCall(ctx context.Context, from string, p assistantwire.App
 	case assistantwire.AppPhone + " " + assistantwire.PhoneTools:
 		out = map[string]any{"tools": h.phoneToolList()}
 	case assistantwire.AppPhone + " " + assistantwire.PhoneCall:
-		if a.Name == runtimeCLITool || !strings.HasPrefix(a.Name, "phone_") {
+		if a.Name == httpauth.RuntimeCLITool || !strings.HasPrefix(a.Name, "phone_") {
 			out = proto.TextResult("unknown tool "+a.Name, true)
 		} else {
 			out = h.callPhoneWithWaitAutonomous(ctx, a.Name, a.Args, h.mcpWaitReporter(from, a.MachineID, callID), a.Autonomous)
 		}
 	case assistantwire.AppPhone + " " + assistantwire.PhoneCallV2:
-		if a.Name == runtimeCLITool || !strings.HasPrefix(a.Name, "phone_") {
+		if a.Name == httpauth.RuntimeCLITool || !strings.HasPrefix(a.Name, "phone_") {
 			out = assistantwire.PhoneCallResponse{Result: proto.TextResult("unknown tool "+a.Name, true)}
 		} else {
 			out = h.callPhoneWithWaitAutonomousV2(ctx, a.Name, a.Args, h.mcpWaitReporter(from, a.MachineID, callID), a.Autonomous)

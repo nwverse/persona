@@ -121,7 +121,7 @@ func TestStartDispatchedPlanReturnsExistingHandoff(t *testing.T) {
 	waitFor(t, "the first agent to link", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	original := onlyTodo(s)
 	for range 2 {
-		w := request(s, http.MethodPost, "/api/v1/task-plans/"+id+"/start", `{"remember":true,"schedule_grant":true,"tasks":[{"title":"Wrong title","model":"invalid model id"}]}`)
+		w := request(s, http.MethodPost, "/api/v1/task-plans/"+id+"/start", `{"remember":true,"tasks":[{"title":"Wrong title","model":"invalid model id"}]}`)
 		var out struct{ Plan *TaskPlan }
 		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Plan == nil {
 			t.Fatalf("stale Start: %d %s", w.Code, w.Body)

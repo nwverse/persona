@@ -342,7 +342,7 @@ func (c *Component) resolveDiscoveredMachine(query string, devByID map[string]as
 		}
 	}
 	for _, mid := range machineIDs {
-		if c.host.SameMachine(mid, query) {
+		if c.samePhysicalMachine(mid, query) {
 			return mid, devByID[mid], nil
 		}
 	}

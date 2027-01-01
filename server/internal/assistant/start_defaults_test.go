@@ -18,7 +18,6 @@ import (
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -1142,26 +1141,24 @@ func codexFallsBack(f *fakeHub, failure error) {
 // The terminal fallback is said once on the task that can ask for approval, never in a conversation.
 func TestCodexTerminalFallbackNotedOnTaskOnly(t *testing.T) {
 	for _, tc := range []struct {
-		name, permission, readonlyMode string
-		readonly                       bool
-		starts, notes                  int
-		fallback                       any // what the start that ran said of the fallback
+		name, permission string
+		readonly         bool
+		starts, notes    int
+		fallback         any // what the start that ran said of the fallback
 	}{
 		{name: "default", permission: "default", starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
 		{name: "plan", permission: "plan", starts: 1},
 		{name: "bypassPermissions", permission: "bypassPermissions", starts: 1, fallback: proto.CodexFallbackAnnounced},
-		{name: "read-only sandbox", readonly: true, readonlyMode: permissions.ReadonlySandbox, starts: 1},
-		// Instructions only: the launcher's own approval policy stays, so Codex can still ask.
-		{name: "read-only prompt", readonly: true, readonlyMode: permissions.ReadonlyPrompt, starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
+		// Prompt-constrained read-only keeps normal launcher permissions, so Codex can still ask.
+		{name: "read-only", readonly: true, starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := defaultsHub(t)
-			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "readonly_mode", tc.readonlyMode) })
 			note := i18n.T(s.lang(t.Context()), taskapp.CodexRouteNoticeKey)
 			codexFallsBack(f, nil)
 			task := defaultsTask()
 			task.Launcher, task.Effort, task.Permission, task.Readonly, task.TodoID = "cx", "high", tc.permission, tc.readonly, "todo_effort"
-			task.normalizeReadonlyPermission(tc.readonlyMode)
+			task.normalizeReadonlyPermission()
 			putTodo(s, Todo{ID: task.TodoID, Origin: "owner", Supervision: &Supervision{Supervisor: "supervisor"}})
 			// The second start is a retry of the same task: it adds no second note.
 			for range 2 {

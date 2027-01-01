@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -61,7 +62,7 @@ func (m *Machine) isConnected() bool {
 // handled is true when tryHoldStart already wrote the HTTP response (202 Accepted or a coded refusal like
 // held_start_full); false means the caller should continue the normal online/error path (e.g. machine just came online
 // or the manager/store could not hold it).
-func (h *Hub) tryHoldStart(ctx context.Context, w http.ResponseWriter, r *http.Request, m *Machine, orig sessionStartRequest, opID string, onlyIfOffline bool) bool {
+func (h *Hub) tryHoldStart(ctx context.Context, w http.ResponseWriter, r *http.Request, m *Machine, orig startplan.Request, opID string, onlyIfOffline bool) bool {
 	owner := h.reg().MachineOwner(m.cfg.ID)
 	if err := h.waitDevicesFor(ctx, owner); err != nil {
 		return false
@@ -148,7 +149,7 @@ func (h *Hub) busReplayHeldStart(ctx context.Context, c *busConn, req devicewire
 	if err := h.reg().OwnsMachine(c, req.Call.MachineID); err != nil {
 		return devicewire.ReplayHeldStartReply{}, err
 	}
-	var p sessionStartRequest
+	var p startplan.Request
 	if err := json.Unmarshal(req.Call.Params, &p); err != nil {
 		return devicewire.ReplayHeldStartReply{
 			Outcome: devicewire.ReplayOutcomeRefused,
@@ -239,7 +240,7 @@ func heldStartErrorText(body []byte) string {
 	return textfmt.Clip(textfmt.OneLine(apierr.Reason(body)), 300)
 }
 
-func (h *Hub) finalizeReconciledHeldStart(ctx context.Context, mid, sid string, p sessionStartRequest) {
+func (h *Hub) finalizeReconciledHeldStart(ctx context.Context, mid, sid string, p startplan.Request) {
 	m := h.reg().MachineByID(mid)
 	if m == nil || p.TodoID == "" {
 		return

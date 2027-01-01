@@ -25,7 +25,7 @@ func TestReclaimExternallyRemovedCheckout(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			home := workspaceTemp(t)
 			s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
-			s.host = reclaimHost{}
+			bindTestHost(s, reclaimHost{})
 			repo := initLocalTestRepo(t, "trunk")
 			ready, req := executeLocalPrepare(t, t.Context(), s, repo)
 			if ready.State != "ready" {
@@ -67,7 +67,7 @@ func TestReclaimExternallyRemovedCheckout(t *testing.T) {
 func TestReclaimMissingAndDirtySiblingLeavesReceiptReady(t *testing.T) {
 	home := workspaceTemp(t)
 	s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
-	s.host = reclaimHost{}
+	bindTestHost(s, reclaimHost{})
 	plan := workspacePlan(t, home, repository.LayoutContainer, workspaceRemote(t, "main"), workspaceRemote(t, "main"))
 	req := taskworkspace.Request{WorkspaceID: "ws_siblings", OperationID: "op_siblings", Plan: plan}
 	call := func(method string) taskworkspace.Record {

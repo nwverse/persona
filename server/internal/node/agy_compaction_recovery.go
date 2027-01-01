@@ -4,17 +4,18 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 )
 
 type agyCompactionCursor = agy.CompactionCursor
 
-func localAgyCompactionRuntime(h *runtimeConn) bool {
+func localAgyCompactionRuntime(h *runtimeowner.Conn) bool {
 	if h == nil {
 		return false
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return agy.IsLocalCompactionRuntime(h.hello.Agent, h.hello.Runtime, h.daemon, h.hello.Caps.RemoteAgent)
+	at := h.Facts()
+	hello := at.Hello()
+	return agy.IsLocalCompactionRuntime(hello.Agent, hello.Runtime, at.Daemon(), hello.Caps.RemoteAgent)
 }
 
 func (n *Node) refreshAgyCompactions(id string, assistant bool, pass *agyRound) {
@@ -22,7 +23,7 @@ func (n *Node) refreshAgyCompactions(id string, assistant bool, pass *agyRound) 
 		return
 	}
 	st, ok := n.state.Get(id)
-	h := n.runtimes.ownerOf(id)
+	h := n.runtimes.OwnerOf(id)
 	if !ok || !agy.CompactionSessionEligible(st.RemoteAgent(), assistant, st.RuntimeAssistant(), st.TaskExecution(), st.IsMain()) || !localAgyCompactionRuntime(h) {
 		return
 	}
@@ -32,7 +33,7 @@ func (n *Node) refreshAgyCompactions(id string, assistant bool, pass *agyRound) 
 	}
 }
 
-func (n *Node) observeAgyCompactionsLocked(h *runtimeConn, id string, startedNew bool) *agyCompactionCursor {
+func (n *Node) observeAgyCompactionsLocked(h *runtimeowner.Conn, id string, startedNew bool) *agyCompactionCursor {
 	return n.observeAgyCompactions(h, id, startedNew, nil, nil)
 }
 
@@ -40,14 +41,14 @@ func (n *Node) observeAgyCompactionsLockedIn(id string, startedNew bool, pass *a
 	return n.observeAgyCompactions(nil, id, startedNew, pass, nil)
 }
 
-func (n *Node) observeAgyCompactions(h *runtimeConn, id string, startedNew bool, pass *agyRound, snapshotSeq *uint64) *agyCompactionCursor {
+func (n *Node) observeAgyCompactions(h *runtimeowner.Conn, id string, startedNew bool, pass *agyRound, snapshotSeq *uint64) *agyCompactionCursor {
 	if h == nil {
-		h = n.runtimes.ownerOf(id)
+		h = n.runtimes.OwnerOf(id)
 	}
 	var conversation, dir string
 	var ok bool
 	if localAgyCompactionRuntime(h) {
-		dir = h.agyDataDir()
+		dir = h.AgyDataDir()
 		n.rememberAgyRoot(dir)
 		conversation, _, ok = n.agyRuntimeConversation(h, id)
 	} else {

@@ -65,6 +65,7 @@ export interface UserMessage {
   inlineTrailer?: string;
   images: Item[];
   queued?: boolean;
+  deleteOnly?: boolean;
   ts?: string;
   contexts: Context[];
   /** Sent by another Claude session (cross-session messaging): its name. */

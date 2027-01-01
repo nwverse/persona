@@ -17,8 +17,8 @@ func TestBotSendCardNeverNamesARouteAlwaysKey(t *testing.T) {
 	n, fh, _, work := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{}, proto.ModeDefault, false)
 	res := autoApproveCheck(t, n, work, `lark-cli im +messages-send --as bot --chat-id oc_1 --text hi --json`)
 	cards := fh.interactions()
-	if len(cards) != 1 || res.decision == "allow" {
-		t.Fatalf("default-mode bot send: decision=%q cards=%d, want one card", res.decision, len(cards))
+	if len(cards) != 1 || res.Decision() == "allow" {
+		t.Fatalf("default-mode bot send: decision=%q cards=%d, want one card", res.Decision(), len(cards))
 	}
 	for _, card := range cards {
 		if len(card.AlwaysKeys) != 0 || len(card.FamilyKeys) != 0 {
@@ -54,8 +54,8 @@ func TestFullAccessInterspersedAndEncodedSendsStillConfirm(t *testing.T) {
 			n, fh, _, work := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{}, proto.ModeBypass, false)
 			res := autoApproveCheck(t, n, work, cmd)
 			cards := fh.interactions()
-			if len(cards) != 1 || res.decision == "allow" {
-				t.Fatalf("decision=%q cards=%d, want one confirmation card", res.decision, len(cards))
+			if len(cards) != 1 || res.Decision() == "allow" {
+				t.Fatalf("decision=%q cards=%d, want one confirmation card", res.Decision(), len(cards))
 			}
 			for _, card := range cards {
 				if len(card.AlwaysKeys) != 0 || len(card.FamilyKeys) != 0 {

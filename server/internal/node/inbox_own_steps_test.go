@@ -103,7 +103,7 @@ func TestAgyInboxReadsOwnStepOutputs(t *testing.T) {
 			Origin: originInbox, OriginKnown: true, RuntimeAssistant: true,
 		})
 	}
-	n.runtimes.setSessions(conn, []proto.Session{
+	n.runtimes.SetSessions(conn, []proto.Session{
 		{SessionID: sid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking, PermissionMode: proto.ModeBypass},
 		{SessionID: otherSid, Agent: agyAgent, Cwd: cwd, Status: proto.StatusWorking, PermissionMode: proto.ModeBypass},
 	})

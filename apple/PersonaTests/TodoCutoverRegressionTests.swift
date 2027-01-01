@@ -276,6 +276,212 @@ struct TodoCutoverRegressionTests {
 
     // MARK: - P1 3 & 4: owner rows opt-in, honoring header fallback and cursor paging
 
+    @Test func conversationTasksPageOnlyThisManagerAndChatWithoutReplacingTheLedger() async throws {
+        let hub = FakeHub()
+        hub.taskRouteManagers = ["work": TaskRouteFeatures([coreRead, "tasks_conversation_filter_v1"])]
+        hub.on("GET", "/api/v1/tasks") { req in
+            if req.query["cursor"] == "c2" {
+                return Data(self.taskList([self.taskSummary("child", phase: "done")]).utf8)
+            }
+            return Data(self.taskList([self.taskSummary("parent", phase: "working")], next: "c2").utf8)
+        }
+        let cached = try JSON.decoder.decode(TodoItem.self, from: Data(#"{"id":"other","title":"Keep","origin":"elsewhere"}"#.utf8))
+        let ledger = store(hub, cached: [cached])
+        defer { ledger.forget() }
+        let tasks = TasksStore(todoStore: ledger)
+        let api = hub.client.manager("work")
+        let scope = TasksStore.ConversationScope(group: api.group, conversation: "chat", manager: nil)
+        await tasks.refreshConversationTasks(scope, api: api)
+        let reads = hub.sent("GET", "/api/v1/tasks")
+        #expect(reads.count == 2)
+        #expect(reads.allSatisfy { $0.query["related_conversation_id"] == "chat" && $0.query["include"] == "owner_rows" })
+        #expect(hub.sent("GET", "/api/v1/todos").isEmpty)
+        #expect(hub.sent("GET", "/api/v1/modules/personal-todos/items").isEmpty)
+        #expect(ledger.todos == [cached])
+        #expect(tasks.todos["other"] == cached)
+        #expect(Set(tasks.tasks(of: "chat", group: api.group).map(\.id)) == ["parent", "child"])
+        #expect(tasks.tasks(of: "another", group: api.group).isEmpty)
+        #expect(tasks.tasks(of: "chat", group: "different").isEmpty)
+        tasks.forget(conversation: "chat", group: api.group)
+        #expect(tasks.membership(for: scope).ids.isEmpty)
+    }
+
+    @Test func conversationTasksNeverFallBackToAnUnfilteredRequest() async throws {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = [coreRead]
+        #expect(try await hub.client.conversationTasks("chat") == nil)
+        hub.taskRouteFeatures.insert("tasks_conversation_filter_v1")
+        #expect(try await hub.client.conversationTasks("  ") == nil)
+        #expect(hub.sent("GET", "/api/v1/tasks").isEmpty)
+        hub.honorsTaskOwnerRows = false
+        hub.on("GET", "/api/v1/tasks", json: taskList([]))
+        #expect(try await hub.client.conversationTasks("chat") == nil)
+        #expect(hub.sent("GET", "/api/v1/tasks").count == 1)
+        #expect(hub.sent("GET", "/api/v1/todos").isEmpty)
+    }
+
+    @Test func conversationReadRetriesAfterDeletionAndDoesNotRestoreTheOldTask() async throws {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = [coreRead, "tasks_conversation_filter_v1"]
+        let old = TodoItem(id: "removed", title: "Removed", origin: "chat")
+        let ledger = store(hub, cached: [old])
+        defer { ledger.forget() }
+        let tasks = TasksStore(todoStore: ledger)
+        let api = hub.client
+        let scope = TasksStore.ConversationScope(group: api.group, conversation: "chat", manager: nil)
+        hub.on("GET", "/api/v1/tasks") { _ in
+            if ledger.todos.isEmpty { return Data(self.taskList([]).utf8) }
+            ledger.apply([])
+            return Data(self.taskList([self.taskSummary("removed", phase: "done")]).utf8)
+        }
+        await tasks.refreshConversationTasks(scope, api: api)
+        #expect(hub.sent("GET", "/api/v1/tasks").count == 2)
+        #expect(tasks.todos["removed"] == nil)
+        #expect(tasks.membership(for: scope).ids.isEmpty)
+    }
+
+    @Test func conversationReadWaitsForAnOlderHubSyncWithoutStartingAnother() async {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = ["todo_related_conversation"]
+        let started = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        hub.onAsync("GET", "/api/v1/todos") { req in
+            if req.query["related_conversation_id"] == "chat" {
+                return Data(#"{"todos":[{"id":"same","title":"Done","origin":"chat","done_at":"2026-12-21T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"}]}"#.utf8)
+            }
+            started.continuation.finish()
+            for await _ in release.stream {}
+            return Data(#"{"todos":[{"id":"same","title":"Running","origin":"chat"}]}"#.utf8)
+        }
+        let ledger = store(hub)
+        defer { ledger.forget() }
+        let tasks = TasksStore(todoStore: ledger)
+        let api = hub.client
+        let scope = TasksStore.ConversationScope(group: api.group, conversation: "chat", manager: nil)
+        let initial = Task { await ledger.refresh(api: api) }
+        for await _ in started.stream {}
+        let scoped = Task { await tasks.refreshConversationTasks(scope, api: api) }
+        await Task.yield()
+        release.continuation.finish()
+        await initial.value
+        await scoped.value
+        #expect(hub.sent("GET", "/api/v1/todos").count == 2)
+        #expect(tasks.todos["same"]?.isDone == true)
+    }
+
+    @Test func aNewerFinishSurvivesAnEditToAnotherRow() async {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = [coreRead, "tasks_conversation_filter_v1"]
+        let old = TodoItem(id: "same", title: "Running", origin: "chat")
+        let ledger = store(hub, cached: [old])
+        defer { ledger.forget() }
+        let tasks = TasksStore(todoStore: ledger)
+        let api = hub.client
+        let scope = TasksStore.ConversationScope(group: api.group, conversation: "chat", manager: nil)
+        hub.on("GET", "/api/v1/tasks", json: taskList([taskSummary("same", phase: "done",
+            extra: #""origin":"chat","done_at":"2026-12-21T08:00:00Z""#)]))
+        await tasks.refreshConversationTasks(scope, api: api)
+        #expect(ledger.todos.count == 1)
+        ledger.apply(ledger.todos + [TodoItem(id: "other", title: "Other")])
+        #expect(tasks.todos["same"]?.isDone == true)
+    }
+
+    @Test func aForgottenConversationDropsAnInflightPage() async {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = [coreRead, "tasks_conversation_filter_v1"]
+        let ledger = store(hub)
+        defer { ledger.forget() }
+        let tasks = TasksStore(todoStore: ledger)
+        let api = hub.client
+        let scope = TasksStore.ConversationScope(group: api.group, conversation: "gone", manager: nil)
+        hub.on("GET", "/api/v1/tasks") { _ in
+            tasks.forget(conversation: "gone", group: api.group)
+            return Data(self.taskList([self.taskSummary("late")]).utf8)
+        }
+        await tasks.refreshConversationTasks(scope, api: api)
+        #expect(hub.sent("GET", "/api/v1/tasks").count == 1)
+        #expect(tasks.todos["late"] == nil)
+        #expect(tasks.membership(for: scope).ids.isEmpty)
+    }
+
+    @Test func aStaleCoreCapabilityOnlyFallsBackToProvenLegacyRelations() async {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = [coreRead, "tasks_conversation_filter_v1", "todo_related_conversation"]
+        hub.on("GET", "/api/v1/tasks") { _ in
+            throw APIError(status: 409, message: "unsupported", fields: ["code": "task_conversation_filter_unavailable"])
+        }
+        hub.on("GET", "/api/v1/todos", json: #"""
+        {"todos":[{"id":"a","title":"Here","origin":"chat","manager":"work"},
+                  {"id":"b","title":"Elsewhere","origin":"other","manager":"work"},
+                  {"id":"c","title":"Other manager","origin":"chat","manager":"home"}]}
+        """#)
+        let ledger = store(hub)
+        defer { ledger.forget() }
+        let tasks = TasksStore(todoStore: ledger)
+        let api = hub.client.manager("work")
+        let scope = TasksStore.ConversationScope(group: api.group, conversation: "chat", manager: "work")
+        await tasks.refreshConversationTasks(scope, api: api)
+        #expect(hub.sent("GET", "/api/v1/tasks").count == 1)
+        #expect(hub.sent("GET", "/api/v1/todos").map { $0.query["related_conversation_id"] } == ["chat"])
+        #expect(Set(tasks.todos.keys) == ["a"])
+    }
+
+    @Test func legacyConversationPagesKeepTheSameFilter() async throws {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = ["todo_related_conversation"]
+        hub.on("GET", "/api/v1/todos") { req in
+            if req.query["cursor"] == "older" {
+                return Data(#"""
+                {"todos":[{"id":"b","title":"Older","item_type":"task","part_of":"a","done_at":"2026-11-10T09:00:00Z"},
+                          {"id":"wrong","title":"Different direction","part_of":"a","direction_id":"other"}]}
+                """#.utf8)
+            }
+            return Data(#"{"todos":[{"id":"a","title":"Recent","conversation_id":"chat"}],"has_more":true,"next_cursor":"older"}"#.utf8)
+        }
+        let ledger = store(hub)
+        defer { ledger.forget() }
+        let tasks = TasksStore(todoStore: ledger)
+        let api = hub.client
+        let scope = TasksStore.ConversationScope(group: api.group, conversation: "chat", manager: nil)
+        await tasks.refreshConversationTasks(scope, api: api)
+        let reads = hub.sent("GET", "/api/v1/todos")
+        #expect(reads.count == 2)
+        #expect(reads.allSatisfy { $0.query["related_conversation_id"] == "chat" && $0.query["fields"] == "list" })
+        #expect(hub.sent("GET", "/api/v1/tasks").isEmpty)
+        #expect(Set(tasks.todos.keys) == ["a", "b"])
+        hub.on("PUT", "/api/v1/todos/b/seen", json: #"{"todo":{"id":"b","title":"Older","seen_at":"2026-11-10T10:00:00Z"}}"#)
+        try await ledger.setSeen(id: "b", true, api: api)
+        let unrelated = try JSON.decoder.decode(TodoItem.self, from: Data(#"{"id":"x","title":"Other","origin":"elsewhere"}"#.utf8))
+        ledger.apply([unrelated])
+        #expect(ledger.todos == [unrelated])
+        #expect(tasks.todos["b"]?.seenAt != nil)
+        #expect(Set(tasks.tasks(of: "chat", group: api.group).map(\.id)) == ["a", "b"])
+        hub.on("DELETE", "/api/v1/todos/b", json: "{}")
+        try await ledger.delete(id: "b", api: api)
+        #expect(tasks.todos["b"] == nil)
+    }
+
+    @Test func conversationSummaryRespectsNewDecisionAtTheSameUpdatedAt() async throws {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = [coreRead, "tasks_conversation_filter_v1"]
+        func round(_ since: String) -> String {
+            taskList([taskSummary("t1", phase: "needs_you",
+                extra: #""ask_pending":true,"needs":{"kind":"decision","since":"\#(since)"}"#)])
+        }
+        let ledger = store(hub)
+        defer { ledger.forget() }
+        let tasks = TasksStore(todoStore: ledger)
+        let api = hub.client
+        let scope = TasksStore.ConversationScope(group: api.group, conversation: "chat", manager: nil)
+        hub.on("GET", "/api/v1/tasks", json: round("2026-12-01T01:00:00Z"))
+        await tasks.refreshConversationTasks(scope, api: api)
+        let first = try #require(tasks.todos["t1"]?.coreNeeds)
+        hub.on("GET", "/api/v1/tasks", json: round("2026-12-01T02:00:00Z"))
+        await tasks.refreshConversationTasks(scope, api: api)
+        let second = try #require(tasks.todos["t1"]?.coreNeeds)
+        #expect(first != second)
+    }
+
     @Test func legacyManagerPagesClosedHistoryWithoutRepeatingOpenRows() async throws {
         let hub = FakeHub()
         hub.on("GET", "/api/v1/todos") { req in

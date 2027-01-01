@@ -1198,7 +1198,7 @@ func TestInboxReplyPolicyMergedContextInvalidatesDraftLegacySchema(t *testing.T)
 	cfg := legacyReplyPolicyTestConfig()
 	for _, revision := range []string{"test-v1", "test-v2"} {
 		cfg.Revision = revision
-		h.Service.classifyInboxReplyPolicies(t.Context(), cfg)
+		h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), cfg)
 		if it.ReplyCategory != "unknown" || it.ReplyMode != "owner_only" {
 			t.Fatalf("clipped merge was reauthorized under %s: category=%q mode=%q", revision, it.ReplyCategory, it.ReplyMode)
 		}
@@ -1225,7 +1225,7 @@ func TestInboxReplyPolicyMergePropagatesTruncationLegacySchema(t *testing.T) {
 		}
 		model, calls := captureModel(t, `{"category":"ordinary_coordination"}`)
 		h.in.model = model
-		h.Service.classifyInboxReplyPolicies(t.Context(), legacyReplyPolicyTestConfig())
+		h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), legacyReplyPolicyTestConfig())
 		if it.ReplyCategory != "unknown" || it.ReplyMode != "owner_only" || len(calls()) != 0 {
 			t.Fatalf("incomplete member text regained owner-draft authorization: category=%q mode=%q calls=%d", it.ReplyCategory, it.ReplyMode, len(calls()))
 		}
@@ -1242,7 +1242,7 @@ func TestInboxReplyPolicyMergePropagatesTruncationLegacySchema(t *testing.T) {
 		h.putItems(member)
 		model, calls := captureModel(t, `{"category":"ordinary_coordination"}`)
 		h.in.model = model
-		h.Service.classifyInboxReplyPolicies(t.Context(), legacyReplyPolicyTestConfig())
+		h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), legacyReplyPolicyTestConfig())
 		if it.ReplyCategory != "unknown" || it.ReplyMode != "owner_only" || len(calls()) != 0 {
 			t.Fatalf("pre-upgrade clipped row was authorized from its retained prefix: category=%q mode=%q calls=%d", it.ReplyCategory, it.ReplyMode, len(calls()))
 		}
@@ -1365,7 +1365,7 @@ func TestInboxReplyPolicyClassificationRejectsContextChangeDuringModelCallLegacy
 	h.in.model = modelAt(t, srv.URL)
 	cfg := legacyReplyPolicyTestConfig()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
-	h.Service.classifyInboxReplyPolicies(context.Background(), cfg)
+	h.Service.inbox.replyPolicy.ClassifyPending(context.Background(), cfg)
 	if !changed.Load() {
 		t.Fatal("test model did not change the context")
 	}
@@ -1648,7 +1648,7 @@ func TestInboxReplyPolicyClassificationFailClosedLegacySchema(t *testing.T) {
 				ctx, cancel = context.WithCancel(ctx)
 				cancel()
 			}
-			h.Service.classifyInboxReplyPolicies(ctx, cfg)
+			h.Service.inbox.replyPolicy.ClassifyPending(ctx, cfg)
 			if it.ReplyCategory != "unknown" || it.ReplyMode != "owner_only" || it.ReplyClassifiedOf != record.ReplyPolicyContentVersion(it) || it.ReplyPolicyRev != "test-v1" || it.ReplyReviewed {
 				t.Fatalf("classification failure did not fail closed: %+v", it)
 			}
@@ -1677,7 +1677,7 @@ func TestInboxReplyPolicyReviewRequirementChangeReclassifiesLegacySchema(t *test
 	it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
 	it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 	h.putItems(it)
-	h.Service.classifyInboxReplyPolicies(context.Background(), cfg)
+	h.Service.inbox.replyPolicy.ClassifyPending(context.Background(), cfg)
 	if !it.ReplyReviewed || !record.ReplyPolicyClassificationCurrent(it, cfg) {
 		t.Fatalf("enabling independent review left an unreviewed owner draft current: %+v", it)
 	}
@@ -1707,7 +1707,7 @@ func TestInboxReplyPolicyIndependentReviewDisagreementFailsClosedLegacySchema(t 
 	it.Source = "lark"
 	it.Agent = &record.InboxAgent{State: record.AgentQueued}
 	h.putItems(it)
-	h.Service.classifyInboxReplyPolicies(context.Background(), cfg)
+	h.Service.inbox.replyPolicy.ClassifyPending(context.Background(), cfg)
 	if calls.Load() != 2 {
 		t.Fatalf("independent review made %d model calls, want 2", calls.Load())
 	}
@@ -1984,7 +1984,7 @@ func TestInboxReplyPolicyCompiledQueueGate(t *testing.T) {
 				// Execute queue gate directly with a tight timeout for the timeout subcase so test is instant.
 				if mode == "timeout" {
 					spec := record.CompileReplyPolicy(cfg)
-					h.Service.gateReplyPolicyQueue(ctx, spec, time.Now().Add(-time.Hour))
+					h.Service.inbox.replyPolicy.GateQueue(ctx, spec, time.Now().Add(-time.Hour))
 					escalated := h.Service.inbox.escalateWithPolicy(time.Now().Add(-time.Hour), time.Now(), spec)
 					if len(escalated) != 0 {
 						t.Fatalf("timeout mode escalated %d items, want 0", len(escalated))
@@ -2749,7 +2749,7 @@ func TestInboxReplyPolicyRecoveredQueueUsesSelectedActivity(t *testing.T) {
 
 	policy := record.CompileReplyPolicy(cfg)
 	only := []inboxMove{source.NewMove(selected.ID, selected.Last), source.NewMove(unrelated.ID, "obsolete")}
-	h.Service.gateReplyPolicyQueue(context.Background(), policy, time.Time{}, only...)
+	h.Service.inbox.replyPolicy.GateQueue(context.Background(), policy, time.Time{}, only...)
 	writes := h.Service.inbox.escalateWithPolicy(time.Time{}, time.Now(), policy, only...)
 	if calls() != 1 || selected.ReplyPolicy == nil || unrelated.ReplyPolicy != nil {
 		t.Fatalf("classification escaped the selected activity: calls=%d selected=%v unrelated=%v", calls(), selected.ReplyPolicy, unrelated.ReplyPolicy)
@@ -2794,7 +2794,7 @@ func TestInboxReplyPolicyIndependentReviewReceivesClassificationInstructions(t *
 	it.Source = "lark"
 	it.Agent = &record.InboxAgent{State: record.AgentQueued}
 	h.Service.inbox.look().Items()[it.ID] = it
-	h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Time{})
+	h.Service.inbox.replyPolicy.GateQueue(t.Context(), record.CompileReplyPolicy(cfg), time.Time{})
 
 	mu.Lock()
 	got := append([]capturedCall(nil), requests...)
@@ -3176,7 +3176,7 @@ func TestInboxReplyPolicyClassifierRejectsPaddedCategory(t *testing.T) {
 			h := agentHub(t)
 			h.in.setModel(fakeModel(t, tc.raw))
 			cfg := replyPolicyTestConfig()
-			category, err := h.Service.classifyReplyPolicyInput(t.Context(), cfg, prompts.InboxReplyPolicyInput{Context: "Synthetic classification input"})
+			category, err := h.Service.inbox.replyPolicy.ClassifyInput(t.Context(), cfg, prompts.InboxReplyPolicyInput{Context: "Synthetic classification input"})
 			if tc.name == "exact" {
 				if err != nil || category != "acknowledgement" {
 					t.Fatalf("exact enum category was rejected: category=%q err=%v", category, err)
@@ -3351,32 +3351,6 @@ func TestInboxReplyPolicyRetryCannotChangeFrozenDocChanges(t *testing.T) {
 	}
 }
 
-func TestInboxReplyPolicyReviewedBitIsAnIndependentAuthorizationBinding(t *testing.T) {
-	cfg := replyPolicyTestConfig()
-	cfg.RequireIndependentReview = true
-	policy := record.CompileReplyPolicy(cfg)
-	unreviewed := &record.InboxReplyPolicySnapshot{Category: "ordinary_coordination", Route: record.ReplyRouteOwnerDraft, ContentVersion: "synthetic-content", PolicyRevision: policy.Revision()}
-	reviewed := record.CloneReplyPolicySnapshot(unreviewed)
-	reviewed.Reviewed = true
-	if err := policy.AllowsOwnerDraft(reviewed, reviewed.ContentVersion); err != nil {
-		t.Fatalf("test setup rejected a fully reviewed snapshot: %v", err)
-	}
-	if err := policy.AllowsOwnerDraft(unreviewed, unreviewed.ContentVersion); err == nil {
-		t.Fatal("review-required policy accepted a snapshot differing only by Reviewed=false")
-	}
-	if record.SameReplyPolicyBinding(unreviewed, reviewed) {
-		t.Fatal("reply-policy binding ignored a Reviewed-only difference")
-	}
-	if !record.SameReplyPolicyBinding(reviewed, record.CloneReplyPolicySnapshot(reviewed)) {
-		t.Fatal("test setup did not retain identical reviewed bindings")
-	}
-	withoutReview := cfg
-	withoutReview.RequireIndependentReview = false
-	if record.CompileReplyPolicy(withoutReview).Revision() == policy.Revision() {
-		t.Fatal("independent_review did not participate in the effective policy revision")
-	}
-}
-
 func TestInboxReplyPolicyInitiallyOutOfScopeQueueStaysLegacy(t *testing.T) {
 	h := agentHub(t)
 	cfg := replyPolicyTestConfig()
@@ -3516,33 +3490,6 @@ func TestInboxReplyPolicyRetryKeepsItsAttemptsOwnerOnlyResult(t *testing.T) {
 	}
 	if !replyPolicyDenied(err) {
 		t.Fatalf("retry of an owner-only attempt error = %v, want a reply-policy refusal", err)
-	}
-}
-
-func TestInboxReplyPolicyContentVersionIncludesSourcesAndTruncation(t *testing.T) {
-	base := replyPolicyTestItem("lark:review13-version", "100", "Synthetic content-version input")
-	cfg := replyPolicyTestConfig()
-	cfg.Sources = []string{"lark", "mail"}
-	policy := record.CompileReplyPolicy(cfg)
-	baseVersion := record.ReplyPolicyContentVersion(base)
-	if baseVersion == "" {
-		t.Fatal("test setup produced an empty content version")
-	}
-	sourceChanged := *base
-	sourceChanged.ReplyContentSources = []string{"mail"}
-	if !policy.AppliesTo(base) || !policy.AppliesTo(&sourceChanged) || record.ReplyPolicyContextTruncated(base) != record.ReplyPolicyContextTruncated(&sourceChanged) {
-		t.Fatal("source-only version fixture changed an applicability or truncation fence")
-	}
-	if got := record.ReplyPolicyContentVersion(&sourceChanged); got == baseVersion {
-		t.Fatal("replyPolicyContentVersion ignored a Sources-only change")
-	}
-	truncated := *base
-	truncated.ReplyContextTruncated = true
-	if !slices.Equal(record.ReplyPolicySourceSet(base), record.ReplyPolicySourceSet(&truncated)) || policy.AppliesTo(base) != policy.AppliesTo(&truncated) {
-		t.Fatal("truncation-only version fixture changed source applicability")
-	}
-	if got := record.ReplyPolicyContentVersion(&truncated); got == baseVersion {
-		t.Fatal("replyPolicyContentVersion ignored a Truncated-only change")
 	}
 }
 

@@ -23,7 +23,7 @@ type inboxTaskLinkResult struct {
 
 func (s *Service) inboxTaskLinkRoutes() {
 	s.handle("POST /api/v1/inbox/{id}/task-link/recheck", func(w http.ResponseWriter, r *http.Request) {
-		if !inboxItemUp(s, w, r) {
+		if !s.inboxAccess().ItemUp(w, r) {
 			return
 		}
 		out, code, err := s.recheckInboxTask(r.Context(), r.PathValue("id"))
@@ -68,7 +68,7 @@ func (s *Service) recheckInboxTask(ctx context.Context, id string) (inboxTaskLin
 		return out, http.StatusOK, nil
 	}
 	snapshot := r.Snap()
-	allowed, visibilityErr := s.inboxItemModelAllowed(ctx, id)
+	allowed, visibilityErr := s.inboxAccess().IDAllowed(ctx, id)
 	if visibilityErr != nil {
 		return out, http.StatusServiceUnavailable, visibilityErr
 	}

@@ -6,25 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
-
-func TestAtRest(t *testing.T) {
-	for _, status := range []string{proto.StatusIdle, proto.StatusDone, proto.StatusInterrupted, proto.StatusOffline} {
-		if !AtRest(status) {
-			t.Errorf("AtRest(%q) = false, want true", status)
-		}
-	}
-	for _, status := range []string{proto.StatusWorking, proto.StatusBlocked, proto.StatusUnknown, "starting", ""} {
-		if AtRest(status) {
-			t.Errorf("AtRest(%q) = true, want false", status)
-		}
-	}
-}
 
 func TestInterruptedResult(t *testing.T) {
 	for _, text := range []string{

@@ -50,17 +50,20 @@ func (s ResourceSnapshot) Summary() assistantwire.MachineResourceSummary { retur
 const machineSilentAfter = 3 * time.Minute
 
 // SilentNode reports a reachable node that has sent no sample for machineSilentAfter, counted from the later of its
-// last sample and current connection. A machine that never sampled is not judged.
+// last sample and current connection, or from connectedAt when the connection has never delivered a sample.
 func SilentNode(d assistantwire.Device, sample *proto.MetricSample, connectedAt, now time.Time) (bool, time.Duration) {
-	if !d.Reachable || sample == nil {
+	if !d.Reachable {
 		return false, 0
 	}
-	last := sample.ObservedAt()
-	if last.IsZero() {
-		return false, 0
+	var last time.Time
+	if sample != nil {
+		last = sample.ObservedAt()
 	}
 	if connectedAt.After(last) {
 		last = connectedAt
+	}
+	if last.IsZero() {
+		return false, 0
 	}
 	silent := now.Sub(last)
 	return silent > machineSilentAfter, silent

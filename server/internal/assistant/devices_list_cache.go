@@ -9,11 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devices"
 )
 
-type devicesListReply struct {
-	Devices     []Device    `json:"devices"`
-	PhoneOnline bool        `json:"phone_online"`
-	Apps        []ClientApp `json:"apps"`
-}
+type devicesListReply = devicelist.InventoryReply
 
 type requestDeviceMemoKey = devicelist.MemoKey[devicesListReply]
 
@@ -21,12 +17,12 @@ var withCachedDevices, requestDevicesMemo = devicelist.WithCachedDevices, device
 
 // withRequestDeviceMemo shares the first inventory read and memoizes settings for this request (#22794).
 func withRequestDeviceMemo(ctx context.Context) context.Context {
-	return devicelist.WithMemo[devicesListReply](models.WithSettingsMemo(ctx))
+	return models.WithRequestDeviceMemo(ctx)
 }
 
 // withRequestDevices is ctx with a request's device memo seeded with devs (no hub list read).
 func withRequestDevices(ctx context.Context, devs ...Device) context.Context {
-	return devicelist.WithSeededMemo(ctx, devicesListReply{Devices: devs})
+	return devicelist.WithSeededDevices(ctx, devs...)
 }
 
 // withTaskViewMemo shares the hub's inventory, settings, and launcher views across task rows (#22219).
@@ -36,10 +32,7 @@ func withTaskViewMemo(ctx context.Context) context.Context {
 
 // withoutRequestDeviceMemo keeps caller metadata for a launcher refresh while clearing read-only snapshots.
 func withoutRequestDeviceMemo(ctx context.Context) context.Context {
-	if requestDevicesMemo(ctx) == nil {
-		return ctx
-	}
-	return context.WithValue(devicelist.WithoutMemo[devicesListReply](ctx), models.SettingsMemoKey{}, nil)
+	return models.WithoutRequestDeviceMemo(ctx)
 }
 
 func (s *Service) invalidateDevicesList() {

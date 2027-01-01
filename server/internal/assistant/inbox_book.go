@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/post"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/organize"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
@@ -89,8 +90,10 @@ type inboxBook struct {
 	// replies being translated: inboxtranslate() reads it and makes it at its first use (inbox_hub.go).
 	translation atomic.Pointer[inboxtranslate.Component]
 
-	sources *source.Desk   // takes what the sources hand over into the items
-	sorter  *assist.Sorter // gives the items what the model answers about them
+	sources     *source.Desk       // takes what the sources hand over into the items
+	sorter      *assist.Sorter     // gives the items what the model answers about them
+	replyPolicy *assist.ReplyGates // classifies owner drafts and enforces the reply-policy gates
+	posts       *post.Posts        // the assistant's own rows (inbox_post.go)
 
 	// admitting is one triage of a round's new plugin items at a time (admitInbox): a round meanwhile does not start
 	// them again.
@@ -134,13 +137,15 @@ func (b *inboxBook) assemble(host inboxHost) {
 	}
 	b.Book = ledger.New(host, host, host, &b.hardBrakes, new(taskapp.MainHandoffTitleState), host, host)
 	b.Book.SetThreadTargets(host)
-	b.organizer = organize.New(b.Book, organizerHost{host.s}, inboxVisGate(host.s), errInboxUnavailable)
+	b.organizer = organize.New(b.Book, organizerHost{host.s}, host.s.inboxAccess().Gate(), errInboxUnavailable)
 	b.externalWake = make(chan struct{}, 1)
 	sh := sourceHost{Base: host.s, s: host.s, b: b}
 	b.sources = source.NewDesk(b.Book, sh, source.ExtensionRules(func() any { return host.s.ext })).
 		WithFacts(sh.inboxConfig, sh.entityReconContext)
 	b.links = inboxlink.NewLinker(b.Book, b.sources.Rules)
 	b.sorter = assist.NewSorter(b.Book, b.sources, &b.pace)
+	b.replyPolicy = assist.NewReplyGates(b.Book, replyPolicyHost{host.s})
+	b.posts = post.New(b.Book, b.sources, postHost{host.s})
 }
 
 // inboxLinks is what the tasks know the Inbox's items by.
@@ -164,7 +169,7 @@ func (h sourceHost) entityReconContext(ctx context.Context) source.EntityStates 
 		return source.EntityStates{}
 	}
 	return source.NewEntityStates(cfg.Visibility, cfg.Agent.Enabled, func(src string) bool {
-		return h.s.inboxVisibilityProviderAllowed(cfg.Visibility, src)
+		return h.s.inboxAccess().ProviderAllowed(cfg.Visibility, src)
 	})
 }
 

@@ -27,7 +27,7 @@ type recoveryAttempts struct {
 
 func (r *recoveryAttempts) look() {
 	r.n.mu.Lock()
-	recoveries := r.n.recoveries()
+	recoveries := r.n.processes.Recoveries()
 	r.n.mu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -167,7 +167,7 @@ func TestAssistantCarriedFailureWithoutFallbackEndsTurn(t *testing.T) {
 			b.resumeAdoptedFailures(true)
 			attempts.wait(t)
 			b.mu.Lock()
-			recovery, current := b.recoveries().Of(id), b.processes.Session(id)
+			recovery, current := b.processes.Recoveries().Of(id), b.processes.Session(id)
 			b.mu.Unlock()
 			busy := nowOf(p).Busy
 			if strings.Contains(logs.String(), "stopped on") {
@@ -207,7 +207,7 @@ func TestAssistantRecoveryCrossGenerationRace(t *testing.T) {
 	burst(1, func() { _ = b.takeOverAssistants() })
 	burst(8, func() {
 		for range 200 {
-			_ = b.recoveries().Of(id)
+			_ = b.processes.Recoveries().Of(id)
 		}
 	})
 	done := make(chan struct{})
@@ -217,7 +217,7 @@ func TestAssistantRecoveryCrossGenerationRace(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("concurrent gap claim/adopt/readopt deadlocked on the recovery locks")
 	}
-	if b.recoveries().Of(id) == nil {
+	if b.processes.Recoveries().Of(id) == nil {
 		t.Fatal("the cross-generation recovery chain was lost during the concurrent handover")
 	}
 	release()
@@ -246,7 +246,7 @@ func TestAssistantRecoveryForwardsGapFailureAfterAdoptionOwnerChange(t *testing.
 	}
 	waitFor(t, "recovery clears its row and busy", func() bool {
 		b.mu.Lock()
-		gone := b.recoveries().Of(id) == nil
+		gone := b.processes.Recoveries().Of(id) == nil
 		b.mu.Unlock()
 		return gone && !p.Turning()
 	})
@@ -264,7 +264,7 @@ func TestAssistantKeepDiscardsRecoveryWithTheProcess(t *testing.T) {
 	a.handOverAssistants()
 	p.WaitedFor() // the exit the moment Wait returns
 	a.detachReaped(p)
-	if b.recoveries().Of("conv") != nil || k.holder("conv") != nil {
+	if b.processes.Recoveries().Of("conv") != nil || k.holder("conv") != nil {
 		t.Fatal("the exit left the dead process or its recovery row for the next generation")
 	}
 }
@@ -280,7 +280,7 @@ func TestAStopFollowsTheProcessToTheNextConnection(t *testing.T) {
 		a.failTurn(p)
 		release, stopped := a.execution().Writes().Take(id), make(chan error, 1)
 		go func() { stopped <- a.interruptAssistantTarget(id) }()
-		waitFor(t, "the Stop to drop the chain", func() bool { return a.recoveries().Of(id) == nil })
+		waitFor(t, "the Stop to drop the chain", func() bool { return a.processes.Recoveries().Of(id) == nil })
 		a.handOverAssistants()
 		if taken && len(b.takeOverAssistants()) != 1 {
 			t.Fatal("the next connection did not take the process over")
@@ -387,8 +387,8 @@ func TestAnAttemptThatHungThroughATakeOverEndsItsTurn(t *testing.T) {
 			release()
 		}
 		<-over
-		if strings.Contains(logs.String(), "stopped on primary-model") == noModel || (b.recoveries().Of(id) != nil) != followed || p.Turning() != followed || p.Stopped() {
-			t.Errorf("%s: chain %v, turn held %v, stopped %v: %s", name, b.recoveries().Of(id) != nil, p.Turning(), p.Stopped(), logs.String())
+		if strings.Contains(logs.String(), "stopped on primary-model") == noModel || (b.processes.Recoveries().Of(id) != nil) != followed || p.Turning() != followed || p.Stopped() {
+			t.Errorf("%s: chain %v, turn held %v, stopped %v: %s", name, b.processes.Recoveries().Of(id) != nil, p.Turning(), p.Stopped(), logs.String())
 		}
 	}
 }

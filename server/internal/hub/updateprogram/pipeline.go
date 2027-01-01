@@ -36,7 +36,7 @@ type installDeps struct {
 	Judge    func(ctx context.Context, r *update.Published, found PreflightResult, approval *Approval, auto bool) (risk proto.HubUpgradeRisk, asks bool)
 	ShowBusy func([]BusyItem) (now, autoOn bool) // now: the user does not want to wait
 	AutoOn   func() bool
-	Status   func(state string)
+	Waiting  func(afterBackup bool)
 	// Failed ends the update: record goes into the history before anybody sees the failure. retained: files stay for
 	// recovery, so a cancelled update is a failure too.
 	Failed func(ctx context.Context, r *update.Published, record HistoryRecord, err error, retained bool)
@@ -204,7 +204,7 @@ func (p *pipeline) waitForIdle() *ending {
 		if time.Since(p.waitSince) > p.deps.MaxWait {
 			return failure(WaitEnded(shown, ErrUpdateBusy))
 		}
-		p.deps.Status("waiting_idle")
+		p.deps.Waiting(p.backup != nil)
 		select {
 		case <-p.ctx.Done():
 			return failure(p.ctx.Err())
@@ -237,6 +237,9 @@ func (p *pipeline) recheck() (SwitchPlan, *ending) {
 		return none, end
 	}
 	if p.policy.takesSnapshot() && p.cutover.Empty() && p.backup == nil {
+		if end := p.checkIdle(); end != nil {
+			return none, end
+		}
 		if p.auto && !p.deps.AutoOn() {
 			return none, failure(errAutoOff)
 		}
@@ -253,17 +256,23 @@ func (p *pipeline) recheck() (SwitchPlan, *ending) {
 			return none, failure(err)
 		}
 	}
-	// Don't replace files or close writer admission on display-only
-	// evidence. This first pass never reserves the nodes.
+	if end := p.checkIdle(); end != nil {
+		return none, end
+	}
+	return PlanSwitch(p.artifacts, target, p.cutover, p.backup), nil
+}
+
+// Ask without reserving the computers. Work can start during the snapshot, so check again before switching.
+func (p *pipeline) checkIdle() *ending {
 	if err := p.deps.CheckIdle(); err != nil {
-		return none, &ending{waitsAgain, err}
+		return &ending{waitsAgain, err}
 	}
 	if p.refusal != nil {
 		// The fleet is quiet again: drop the projected refusal before the switch proceeds.
 		p.refusal = nil
 		p.deps.ShowBusy(nil)
 	}
-	return PlanSwitch(p.artifacts, target, p.cutover, p.backup), nil
+	return nil
 }
 
 func (p *pipeline) switchOver(plan SwitchPlan) *ending {

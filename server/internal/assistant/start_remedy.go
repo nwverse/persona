@@ -407,7 +407,7 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 	}
 	s.remedyStep(ctx, p.Conversation, todo.ID, step)
 	start := *pt.Start
-	start.Attempt, start.By = attempt, step.By
+	start.Attempt, start.By, start.AutoAttempt = attempt, step.By, 0
 	pt.Start = &start
 	pt.inPane = inPane
 	pt.startClaim = st

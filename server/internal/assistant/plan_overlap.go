@@ -160,14 +160,11 @@ func (s *Service) cachedTaskRepo(machine, dir string) string {
 		return ""
 	}
 	key := taskDirCacheKey(machine, dir)
-	now := s.taskMetaNow()
-	s.tasks.dirMeta.worktree.mu.Lock()
-	entry, ok := s.tasks.dirMeta.worktree.entries[key]
-	s.tasks.dirMeta.worktree.mu.Unlock()
-	if !ok || (!entry.exp.IsZero() && now.After(entry.exp)) {
+	entry, ok := s.tasks.dirMeta.worktree.Lookup(s.taskMetaNow(), key)
+	if !ok {
 		return ""
 	}
-	return strings.TrimSpace(repoOfStatus(entry.val))
+	return strings.TrimSpace(repoOfStatus(entry))
 }
 
 func (s *Service) samePlanScopeMachine(ctx context.Context, a, b string) bool {
@@ -249,7 +246,7 @@ func supersededContinuation(planCreatedAt time.Time, t Todo) bool {
 
 // deterministicTaskOverlap is the O(N) in-memory matcher: confirmed overlaps may auto-reconcile, suspected ones need review.
 func (s *Service) deterministicTaskOverlap(ctx context.Context, self, excludePlanID string, taskIndex int, task PlanTask, candidates []Todo, planCreatedAt ...time.Time) *planOverlapMatch {
-	if task.Skipped {
+	if task.Skipped || task.manualReview {
 		return nil
 	}
 	if continuesID := strings.TrimSpace(task.Continues); continuesID != "" {

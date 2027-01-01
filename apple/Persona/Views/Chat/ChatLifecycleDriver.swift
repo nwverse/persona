@@ -138,7 +138,9 @@ extension ChatView {
         }
         .task(id: FeedScope(key: key, manager: feedManager)) {
             guard style == .assistant else { return }
-            TasksStore.shared.load(key.sessionID, api: model.api(key.group)?.manager(feedManager))
+            // The iPhone action bar reads just this conversation once its Manager advertises support.
+            TasksStore.shared.load(key.sessionID, refreshTodos: !AssistantActionBar.usesConversationTasks,
+                                   api: model.api(key.group)?.manager(feedManager))
             if key == model.assistantMain { TasksStore.shared.loadToday(key.sessionID) }
             #if DEBUG
             // `-showTaskDetail <todo id>` / `-showTaskBoard YES`: a task's detail or the board, for screenshots.
@@ -229,6 +231,7 @@ extension ChatView {
         guard replySpeechContext != nil, style == .assistant, !backgroundActivity, key == model.assistantMain else { return nil }
         return link != nil || viewingImages != nil || file != nil || openedKnowledge != nil
             || hubSheet != nil || previewing || planOpen || showAssistantModel || readinessRoute != nil || showTodoDetail
+            || personCard.activePerson != nil || personCard.openedConversation != nil
     }
     #endif
 
@@ -465,6 +468,8 @@ extension ChatView {
         var openFile: (String) -> Void = { _ in }
         /// A path linked in a message (`PathLinkURL`), at its line.
         var openFileAt: (String, Int?) -> Void = { _, _ in }
+        /// An inline person pill tapped in a message (`PersonPillURL`), by its resolve query.
+        var openPerson: (String) -> Void = { _ in }
         var openLink: (URL) -> Void = { _ in }
         var openPort: (PortLink) -> Void = { _ in }
         var viewImages: (ImageViewing) -> Void = { _ in }
@@ -527,6 +532,14 @@ extension ChatView {
             return .handled
         }
         #endif
+        if let query = PersonPillURL.parse(url) { // inline person pill: open profile card (#51808)
+            self?.handlers.openPerson(query)
+            return .handled
+        }
+        if let explicit = PersonRefs.parsePersonaPersonHref(url.absoluteString) {
+            self?.handlers.openPerson(explicit.query)
+            return .handled
+        }
         if let ref = PathLinkURL.parse(url) { // a path in a message: the file viewer, at its line
             self?.handlers.openFileAt(ref.path, ref.line)
             return .handled

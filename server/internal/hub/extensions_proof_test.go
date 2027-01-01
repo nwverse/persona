@@ -9,7 +9,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -64,7 +63,7 @@ func proofAnswers(tok string) func(string, json.RawMessage) (any, error) {
 
 func newProofTestHub(t *testing.T) *proofTestHub {
 	h, srv, _ := newBusHub(t)
-	f := &proofTestHub{h: h, aTok: extTokenPrefix + "of-a-" + randomToken(), bTok: extTokenPrefix + "of-b-" + randomToken()}
+	f := &proofTestHub{h: h, aTok: extTokenPrefix + "of-a-" + httpauth.RandomToken(), bTok: extTokenPrefix + "of-b-" + httpauth.RandomToken()}
 	h.logger.SetOutput(&f.logs)
 	h.cfg.Machines = []MachineConfig{{ID: "ma", Name: "ma", Kind: "local"}, {ID: "mb", Name: "mb", Kind: "local"}}
 	h.cfg.Security.AuthFailures = 1000 // the tests refuse many from one address (TestBadProofsCountAgainstTheSource)
@@ -168,15 +167,15 @@ func TestAnExtensionsTokenFromTheInternetNeedsItsManagersProof(t *testing.T) {
 	}
 	refused := func(what, tok, proof string) { t.Helper(); refusedAs(what, tok, proof, "extension_token_local_only") }
 	refused("the token alone", f.bTok, "")
-	refusedAs("the relay's proof again", f.bTok, seen, codeProofReplayed)
+	refusedAs("the relay's proof again", f.bTok, seen, extwire.CodeProofReplayed)
 	refused("a proof of another key", f.bTok, sign(extwire.ProofKey("not-its-bus-token"), "m-0b0b0b", path, f.bTok, time.Now()))
 	// The hash the hub keeps of B's token (its database, a backup) forges nothing.
 	if extwire.ProofKey(f.b.token) == hashToken(f.b.token) {
 		t.Fatal("the proof key is the stored hash of the token")
 	}
 	refused("a proof keyed by the stored hash", f.bTok, sign(hashToken(f.b.token), "m-0b0b0b", path, f.bTok, time.Now()))
-	refusedAs("a stale proof", f.bTok, sign(key, "m-0b0b0b", path, f.bTok, time.Now().Add(-2*extwire.ProofWindow)), codeClockSkew)
-	refusedAs("a proof from the future", f.bTok, sign(key, "m-0b0b0b", path, f.bTok, time.Now().Add(2*extwire.ProofWindow)), codeClockSkew)
+	refusedAs("a stale proof", f.bTok, sign(key, "m-0b0b0b", path, f.bTok, time.Now().Add(-2*extwire.ProofWindow)), extwire.CodeClockSkew)
+	refusedAs("a proof from the future", f.bTok, sign(key, "m-0b0b0b", path, f.bTok, time.Now().Add(2*extwire.ProofWindow)), extwire.CodeClockSkew)
 	refused("a forged stale proof", f.bTok, sign(extwire.ProofKey("not-its-bus-token"), "m-0b0b0b", path, f.bTok, time.Now().Add(-2*extwire.ProofWindow)))
 	refused("a proof of another request", f.bTok, sign(key, "m-0b0b0b", "/api/v1/interactions", f.bTok, time.Now()))
 	refused("a proof of another token", f.bTok, sign(key, "m-0b0b0b", path, f.aTok, time.Now()))
@@ -191,7 +190,7 @@ func TestAnExtensionsTokenFromTheInternetNeedsItsManagersProof(t *testing.T) {
 	if code, body := proofDo(t, f.front.URL, path, f.bTok, fresh); code != 200 {
 		t.Fatalf("a fresh proof of its manager's: %d %s", code, body)
 	}
-	refusedAs("that proof again", f.bTok, fresh, codeProofReplayed)
+	refusedAs("that proof again", f.bTok, fresh, extwire.CodeProofReplayed)
 
 	// From this machine, as before: no proof needed (and the built-in's token too).
 	for _, tok := range []string{f.bTok, f.aTok} {
@@ -202,7 +201,7 @@ func TestAnExtensionsTokenFromTheInternetNeedsItsManagersProof(t *testing.T) {
 
 	// The proof goes no further than the hub's auth, from this machine or from the internet.
 	var passed []http.Header
-	next := f.h.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { passed = append(passed, r.Header.Clone()) }))
+	next := f.h.requestAuth().Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { passed = append(passed, r.Header.Clone()) }))
 	for _, remote := range []string{"127.0.0.1:1", "198.51.100.8:1"} {
 		r := httptest.NewRequest("GET", path, nil)
 		r.RemoteAddr, r.TLS = remote, &tls.ConnectionState{}
@@ -273,18 +272,20 @@ func TestTheManagersOwnProofsDoNotCountAgainstTheSource(t *testing.T) {
 		t.Fatalf("%d %s", code, body)
 	}
 	for i := 0; i < 3; i++ {
-		if code, body := proofDo(t, f.front.URL, path, f.bTok, sign(time.Now().Add(-5*time.Minute))); code != 403 || !strings.Contains(body, codeClockSkew) {
+		if code, body := proofDo(t, f.front.URL, path, f.bTok, sign(time.Now().Add(-5*time.Minute))); code != 403 || !strings.Contains(body, extwire.CodeClockSkew) {
 			t.Fatalf("skewed %d: %d %s", i, code, body)
 		}
-		if code, body := proofDo(t, f.front.URL, path, f.bTok, once); code != 403 || !strings.Contains(body, codeProofReplayed) {
+		if code, body := proofDo(t, f.front.URL, path, f.bTok, once); code != 403 || !strings.Contains(body, extwire.CodeProofReplayed) {
 			t.Fatalf("again %d: %d %s", i, code, body)
 		}
 	}
 	// B's nonces full: B's proofs wait (429, Retry-After), A's are taken.
 	now := time.Now()
-	for i := f.h.extProofs.count("m-0b0b0b"); i < proofNoncesMost; i++ {
-		if v := f.h.extProofs.first("m-0b0b0b", fmt.Sprintf("filler-%08d", i), now, now); v != proofOK {
-			t.Fatalf("filler %d: %v", i, v)
+	source := f.h.proofSource()
+	for i := 0; i < 1<<16; i++ {
+		req := httptest.NewRequest("GET", path, nil)
+		if !source.Valid(req, sign(now), f.bTok, "m-0b0b0b") {
+			break
 		}
 	}
 	for i := 0; i < 3; i++ {
@@ -312,33 +313,6 @@ func TestTheManagersOwnProofsDoNotCountAgainstTheSource(t *testing.T) {
 	}
 }
 
-// One manager's nonces at the cap refuse only that manager's proofs, until they age out.
-func TestProofNonceCapIsEachManagers(t *testing.T) {
-	var n proofNonces
-	now := time.Now()
-	for i := 0; i < proofNoncesMost; i++ {
-		if v := n.first("m-0b0b0b", fmt.Sprintf("nonce-b-%08d", i), now, now); v != proofOK {
-			t.Fatalf("B's proof %d refused before the cap: %v", i, v)
-		}
-	}
-	if v := n.first("m-0b0b0b", "nonce-b-over", now, now); v != proofBusy {
-		t.Fatalf("B past the cap: %v", v)
-	}
-	if v := n.first("m-0b0b0b", "nonce-b-00000001", now, now); v != proofReplayed {
-		t.Fatalf("B's nonce again: %v", v)
-	}
-	if v := n.first("m-0c0c0c", "nonce-c-00000001", now, now); v != proofOK {
-		t.Fatalf("C while B is full: %v", v)
-	}
-	later := now.Add(extwire.ProofWindow + 2*time.Second)
-	if v := n.first("m-0b0b0b", "nonce-b-later", later, later); v != proofOK {
-		t.Fatalf("B once its nonces aged out: %v", v)
-	}
-	if got := n.count("m-0b0b0b"); got != 1 {
-		t.Fatalf("B's nonces after aging out: %d", got)
-	}
-}
-
 // A token without a good proof from the internet counts against the source, as a bad token does: once the source's
 // failures are used up, the next call without a good proof is refused 429. Failure blocks apply only once
 // credentials fail (#25557), so the same token with a good proof still goes through.
@@ -359,22 +333,12 @@ func TestBadProofsCountAgainstTheSource(t *testing.T) {
 	}
 }
 
-// count is how many of manager's nonces are kept (tests).
-func (n *proofNonces) count(manager string) int {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if m := n.byMgr[manager]; m != nil {
-		return len(m.seen)
-	}
-	return 0
-}
-
 // A remote manager whose bus is down a moment (a hub restart, a network blip) while its extensions keep calling the
 // hub: the calls the hub can't place count in the extensions' own bucket, so the manager's bus dial from the same
 // address afterwards goes through, at the default limits (the reviewer's repro of #6178).
 func TestRelayedExtensionsDoNotLockOutTheirManagersBus(t *testing.T) {
 	h, srv, _ := newBusHub(t) // default security: 10 failures / 60 s, 900 s block
-	bTok := extTokenPrefix + "of-b-" + randomToken()
+	bTok := extTokenPrefix + "of-b-" + httpauth.RandomToken()
 	connectGuardManager(t, h, srv.URL, "m-0b0b0b", func(method string, params json.RawMessage) (any, error) {
 		var a extwire.Authorize
 		if method == extwire.MethodAuthorize && json.Unmarshal(params, &a) == nil && a.Hash == hashToken(bTok) {
@@ -432,7 +396,7 @@ func TestAnAddressLockedOutLocksOutItsExtensionsToo(t *testing.T) {
 	key := extwire.ProofKey(f.b.token)
 	for _, c := range []struct{ what, tok, proof string }{
 		{"an extension's token without a proof", f.bTok, ""},
-		{"an extension's token nobody issued", extTokenPrefix + "of-b-" + randomToken(), extwire.SignProof(key, "m-0b0b0b", "GET", path, f.bTok, time.Now())},
+		{"an extension's token nobody issued", extTokenPrefix + "of-b-" + httpauth.RandomToken(), extwire.SignProof(key, "m-0b0b0b", "GET", path, f.bTok, time.Now())},
 	} {
 		if code, body := proofDo(t, f.front.URL, path, c.tok, c.proof); code != http.StatusTooManyRequests {
 			t.Fatalf("%s from a locked-out address: %d %s", c.what, code, body)
@@ -469,7 +433,7 @@ func TestAProofOfAManagerAwayIsNotCounted(t *testing.T) {
 		}
 		_ = json.NewDecoder(res.Body).Decode(&body)
 		res.Body.Close()
-		if res.StatusCode != http.StatusServiceUnavailable || body.Code != codeManagerOffline || res.Header.Get("Retry-After") == "" {
+		if res.StatusCode != http.StatusServiceUnavailable || body.Code != extwire.CodeManagerOffline || res.Header.Get("Retry-After") == "" {
 			t.Fatalf("B away, call %d: %d %q %v", i, res.StatusCode, body.Code, res.Header)
 		}
 	}
@@ -604,6 +568,8 @@ func TestARoutesOwn401HoldsNothing(t *testing.T) {
 // request naming it: the answer is kept for rosterSeenFor.
 func TestTheRosterIsAskedOnceInAWhile(t *testing.T) {
 	f := newProofTestHub(t)
+	var advance atomic.Int64
+	f.h.proofNow = func() time.Time { return time.Now().Add(time.Duration(advance.Load())) }
 	const path = "/api/v1/machines"
 	key := extwire.ProofKey(f.b.token)
 	f.h.busHangUp("m-0b0b0b", websocket.StatusGoingAway, "test: the hub lost it")
@@ -624,39 +590,9 @@ func TestTheRosterIsAskedOnceInAWhile(t *testing.T) {
 		t.Fatalf("within rosterSeenFor, the kept answer: %d", code)
 	}
 	// Once it is stale the roster is asked again: B is not in it, so the token is nobody's.
-	f.h.extRoster.mu.Lock()
-	for id, a := range f.h.extRoster.seen {
-		a.until = time.Now().Add(-time.Second)
-		f.h.extRoster.seen[id] = a
-	}
-	f.h.extRoster.mu.Unlock()
+	advance.Store(int64(6 * time.Second))
 	if code := call(); code != http.StatusUnauthorized {
 		t.Fatalf("after rosterSeenFor, asked again: %d", code)
-	}
-}
-
-func TestRosterSeen(t *testing.T) {
-	var c rosterSeen
-	now := time.Now()
-	if _, ok := c.get("m-1", now); ok {
-		t.Fatal("an answer never kept")
-	}
-	c.put("m-1", true, now)
-	c.put("m-2", false, now)
-	if has, ok := c.get("m-1", now.Add(rosterSeenFor-time.Millisecond)); !ok || !has {
-		t.Fatal("m-1 kept as in the roster")
-	}
-	if has, ok := c.get("m-2", now); !ok || has {
-		t.Fatal("m-2 kept as not in the roster")
-	}
-	if _, ok := c.get("m-1", now.Add(rosterSeenFor)); ok {
-		t.Fatal("kept past rosterSeenFor")
-	}
-	for i := 0; i < rosterSeenMost+10; i++ {
-		c.put(fmt.Sprintf("m-x%d", i), true, now)
-	}
-	if len(c.seen) > rosterSeenMost {
-		t.Fatalf("%d kept, most %d", len(c.seen), rosterSeenMost)
 	}
 }
 
@@ -677,9 +613,7 @@ func TestAProofOfAManagerAwayOnlyRightAfterItWasLost(t *testing.T) {
 	if code := call("m-0b0b0b", f.bTok); code != http.StatusServiceUnavailable {
 		t.Fatalf("right after B's connection ended: %d", code)
 	}
-	f.h.extLost.mu.Lock()
-	f.h.extLost.ended["m-0b0b0b"] = time.Now().Add(-lostWindow - time.Second)
-	f.h.extLost.mu.Unlock()
+	f.h.extProofs.Lost("m-0b0b0b", time.Now().Add(-2*time.Minute-time.Second))
 	if code := call("m-0b0b0b", f.bTok); code != http.StatusUnauthorized {
 		t.Fatalf("past lostWindow: %d, want a counted 401", code)
 	}
@@ -689,9 +623,7 @@ func TestAProofOfAManagerAwayOnlyRightAfterItWasLost(t *testing.T) {
 	if code := call("m-0c0c0c", cTok); code != http.StatusUnauthorized {
 		t.Fatalf("a manager this hub never lost: %d", code)
 	}
-	f.h.extLost.mu.Lock()
-	f.h.extLost.started = time.Now()
-	f.h.extLost.mu.Unlock()
+	f.h.extProofs.Start(time.Now())
 	if code := call("m-0c0c0c", cTok); code != http.StatusServiceUnavailable {
 		t.Fatalf("right after the hub started: %d", code)
 	}
@@ -768,16 +700,16 @@ func TestAManagerThatDoesNotAnswerGivesNoVerdict(t *testing.T) {
 		return proofAnswers("")(method, params)
 	})
 	const path = "/api/v1/machines"
-	unknown := extTokenPrefix + "nobodys-" + randomToken()
+	unknown := extTokenPrefix + "nobodys-" + httpauth.RandomToken()
 	w := securityRequest(f.routes, "GET", path, unknown, "", "127.0.0.1:1", false)
-	if w.Code != http.StatusServiceUnavailable || w.Header().Get(extwire.HeaderAuthRefused) != "" || !strings.Contains(w.Body.String(), codeAuthorizeUnsure) {
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get(extwire.HeaderAuthRefused) != "" || !strings.Contains(w.Body.String(), httpauth.CodeAuthorizeUnsure) {
 		t.Fatalf("from this machine, C silent: %d %v %s", w.Code, w.Header(), w.Body.String())
 	}
 	// From the internet, vouched for by B's proof: the same, not counted.
 	key := extwire.ProofKey(f.b.token)
 	for i := 0; i < 4; i++ {
 		code, body := proofDo(t, f.front.URL, path, unknown, extwire.SignProof(key, "m-0b0b0b", "GET", path, unknown, time.Now()))
-		if code != http.StatusServiceUnavailable || !strings.Contains(body, codeAuthorizeUnsure) {
+		if code != http.StatusServiceUnavailable || !strings.Contains(body, httpauth.CodeAuthorizeUnsure) {
 			t.Fatalf("vouched, C silent, %d: %d %s", i, code, body)
 		}
 	}

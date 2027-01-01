@@ -324,7 +324,7 @@ func TestAssistantCodexStructuredRecoveryClasses(t *testing.T) {
 				t.Fatal(err)
 			}
 			n.codexNotified(c, "turn/completed", params)
-			if n.recoveries().Of(testThread) != nil {
+			if n.processes.Recoveries().Of(testThread) != nil {
 				t.Fatal("model service error bypassed the durable scheduler")
 			}
 			busy := nowOf(p).Busy
@@ -415,7 +415,7 @@ func TestCLIFixtureIdleWaitsOutTheModelSwitch(t *testing.T) {
 		t.Fatalf("the node publishes the model switch as %+v, want working", sessions)
 	}
 	n.mu.Lock()
-	n.recoveries().Drop(id) // finishAssistantRecovery ends the recovery before it clears busy
+	n.processes.Recoveries().Drop(id) // finishAssistantRecovery ends the recovery before it clears busy
 	n.mu.Unlock()
 	if !f.turnOver(id) {
 		t.Fatal("an idle process with no recovery did not end the turn")
@@ -433,13 +433,13 @@ func TestAssistantStartupRetryKeepsItsRecovery(t *testing.T) {
 	// the install finishes half a second in, while the start is being retried
 	time.AfterFunc(500*time.Millisecond, func() { back <- os.Rename(moved, claude) })
 	n := codexTestNode(t)
-	n.startTries = nodeassistant.NewStartTries(3, 300*time.Millisecond)
+	tries := nodeassistant.NewStartTries(3, 300*time.Millisecond)
 	withFakeHub(t, n)
 	const id = "11111111-2222-3333-4444-555555555555"
 	cwd := t.TempDir()
 	p := keptProc(t, n, id, "claude", func(v *procNow) { v.Launcher, v.Cwd = "claude", cwd; v.TasksObserved = true })
 	r := n.failTurn(p).Recovery()
-	_, err := n.admitAssistant(withAssistantRecovery(context.Background(), r, true), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "retry"})
+	_, err := n.admitAssistant(withAssistantRecovery(context.Background(), r, true), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "retry", startTries: tries})
 	if err := <-back; err != nil {
 		t.Fatal(err)
 	}
@@ -447,7 +447,7 @@ func TestAssistantStartupRetryKeepsItsRecovery(t *testing.T) {
 		t.Fatalf("the launcher's internal startup retry failed: %v", err)
 	}
 	n.mu.Lock()
-	current, recovery := n.processes.Session(id), n.recoveries().Of(id)
+	current, recovery := n.processes.Session(id), n.processes.Recoveries().Of(id)
 	n.mu.Unlock()
 	if current == nil || !current.Alive() {
 		t.Fatal("the launcher retry did not leave a live process")
@@ -456,7 +456,7 @@ func TestAssistantStartupRetryKeepsItsRecovery(t *testing.T) {
 		n.stopAssistant(id)
 		t.Fatal("the failed starter's exit watcher finalized the recovery before its replacement was delivered")
 	}
-	if n.recoveries().Standing()[id] != current {
+	if n.processes.Recoveries().Standing()[id] != current {
 		n.stopAssistant(id)
 		t.Fatal("the recovery still follows the starter that exited, not its replacement (#3495)")
 	}
@@ -472,14 +472,15 @@ func TestRunnerExitOwnership(t *testing.T) {
 		n.processes.Register(p.ID(), "", p)
 		refused := assistantrecovery.ClassifyFailure(true, false, false, false, false, false, "claude",
 			"API Error: 400 ToolSearch is not supported on this endpoint (defer_loading:true, tool_search_*, tool_reference)", "", time.Time{}, time.Now(), 0, nil)
-		attempt, _ := n.recoveries().Next(&n.processes, p, nil, nodeassistant.Failure{}, refused) // with every tool, which keeps no words
+		attempt, _ := n.processes.Recoveries().Next(&n.processes, p, nil, nodeassistant.Failure{}, refused) // with every tool, which keeps no words
 		r := attempt.Recovery()
 		if last != "" {
-			n.recoveries().Next(&n.processes, p, nil, nodeassistant.NewFailure(last, nil), refused)
+			n.processes.Recoveries().Next(&n.processes, p, nil, nodeassistant.NewFailure(last, nil), refused)
 		}
 		n.processes.Forget(p.ID(), "", p)
 		n.finishAssistantRecoveryOnExit(p, r, err)
-		return n.exitErrors[p.ID()].text, n.recoveries().Of(p.ID()) != nil
+		s := decoratedAssistantRow(n, p.ID(), proto.StatusOffline)
+		return s.TurnError, n.processes.Recoveries().Of(p.ID()) != nil
 	})
 }
 
@@ -498,7 +499,7 @@ func TestAssistantProcessExitClearsItsRecovery(t *testing.T) {
 	cliWait(t, "the exited process to publish its final state", func() bool {
 		f.n.mu.Lock()
 		defer f.n.mu.Unlock()
-		return f.n.processes.Session(id) == nil && f.n.recoveries().Of(id) == nil
+		return f.n.processes.Session(id) == nil && f.n.processes.Recoveries().Of(id) == nil
 	})
 }
 
@@ -542,11 +543,11 @@ func TestAssistantRecoveryIgnoresAReplacedProcessCleanup(t *testing.T) {
 	n.processes.Register(id, "", current)
 	n.failTurn(current)
 	n.clearAssistantRecovery(old, true)
-	if n.recoveries().Of(id) == nil {
+	if n.processes.Recoveries().Of(id) == nil {
 		t.Fatal("a replaced process cleared its replacement's recovery")
 	}
 	n.clearAssistantRecovery(current, true)
-	if n.recoveries().Of(id) != nil {
+	if n.processes.Recoveries().Of(id) != nil {
 		t.Fatal("the current process did not clear its completed recovery")
 	}
 }
@@ -618,7 +619,7 @@ func TestAssistantHandoverKeepsTheDeliveredRecoveryTurnWorking(t *testing.T) {
 	}
 	p.MessageStarted(0, "primary-model", true) // the later answer does not name what the alias stands for
 	attempt := b.failTurn(p)
-	if b.recoveries().Of(id) != r || !attempt.Switches() {
+	if b.processes.Recoveries().Of(id) != r || !attempt.Switches() {
 		t.Fatal("handover lost the recovery's per-model retry budget")
 	}
 	list := proto.LauncherModels{Models: []proto.AgentModel{{ID: "primary-model"}, {ID: "resolved-primary"}, {ID: "fallback-model"}}}
@@ -644,12 +645,12 @@ func TestAssistantHandoverResumesPendingFailureWithTheSameBudget(t *testing.T) {
 	if adopted := b.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p {
 		t.Fatalf("the live conversation was not adopted: %+v", adopted)
 	}
-	if _, sending := b.recoveries().Sending(id); sending {
+	if _, sending := b.processes.Recoveries().Sending(id); sending {
 		t.Fatal("the carried failure resumed before the new connection's session state loaded")
 	}
 	logs, release := sendsStop(t, b, id), b.execution().Writes().Take(id)
 	b.resumeAdoptedFailures(true) // startState, once the state is in
-	if b.recoveries().Of(id) != r {
+	if b.processes.Recoveries().Of(id) != r {
 		t.Fatal("the pending handover lost its original recovery budget")
 	}
 	release()
@@ -674,8 +675,8 @@ func TestAssistantSuccessAroundAdoptionEndsTheRecovery(t *testing.T) {
 			a.clearAssistantRecovery(p, true)
 		}
 		p.ReleaseTurn()
-		if len(adopted) != 1 || b.recoveries().Of(id) != nil {
-			t.Fatalf("success before adoption %v: adopted %+v, left recovering %v", before, adopted, b.recoveries().Of(id) != nil)
+		if len(adopted) != 1 || b.processes.Recoveries().Of(id) != nil {
+			t.Fatalf("success before adoption %v: adopted %+v, left recovering %v", before, adopted, b.processes.Recoveries().Of(id) != nil)
 		}
 	}
 }
@@ -726,7 +727,7 @@ func TestAssistantRecoveryCannotRestartOnTheOldNodeAfterHandover(t *testing.T) {
 		defer a.execution().Writes().Take(id)()
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.recoveries().Of(id) == r && a.processes.Session(id) == nil {
+		if a.processes.Recoveries().Of(id) == r && a.processes.Session(id) == nil {
 			a.processes.Register(id, "", testProc(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}))
 			spawned.Add(1)
 		}
@@ -760,7 +761,7 @@ func TestAssistantRecoveryCannotRestartOnTheOldNodeAfterHandover(t *testing.T) {
 	if left != 0 {
 		t.Fatal("the old Node retained a process after handover")
 	}
-	if b.recoveries().Of(id) != r {
+	if b.processes.Recoveries().Of(id) != r {
 		t.Fatal("the new Node did not retain the handed-over recovery")
 	}
 }
@@ -790,7 +791,7 @@ func TestAssistantPendingFailureUsesTheReplacementProcess(t *testing.T) {
 	n.attemptSent(old, attempt, nil)
 	attempt.Ended()
 	waitFor(t, "the replacement's recovery send", func() bool { return strings.Contains(logs.String(), "stopped on second-fallback") })
-	waitFor(t, "recovery workers finish", func() bool { return n.recoveries().Of(id) == nil })
+	waitFor(t, "recovery workers finish", func() bool { return n.processes.Recoveries().Of(id) == nil })
 }
 
 // A task's explicit execution choice keeps the same-model retry, then surfaces the error without a model switch.
@@ -818,8 +819,8 @@ func TestTaskExecutionEachTurnCanRetryWithoutModelFallback(t *testing.T) {
 		})
 		// Exercise result handling after the recovery send returns. Early results take the pending-failure path.
 		cliWait(t, "the recovery send to return", func() bool {
-			_, sending := f.n.recoveries().Sending(id)
-			return f.n.recoveries().Of(id) != nil && !sending
+			_, sending := f.n.processes.Recoveries().Sending(id)
+			return f.n.processes.Recoveries().Of(id) != nil && !sending
 		})
 		if err := os.WriteFile(retryResult, nil, 0600); err != nil {
 			t.Fatal(err)
@@ -935,7 +936,7 @@ func TestAssistantRecoveryCancelKeepsADeliveredTurnBusy(t *testing.T) {
 		{"delivered and answering", func(n *Node, p *nodeassistant.Process) { n.retried(p) }, true},
 		{"still sending", func(n *Node, p *nodeassistant.Process) { n.failTurn(p) }, false},
 		{"carried, not resumed yet", func(n *Node, p *nodeassistant.Process) {
-			n.recoveries().Park(&n.processes, p, nil, nodeassistant.NewFailure("API Error: 503", nil), false)
+			n.processes.Recoveries().Park(&n.processes, p, nil, nodeassistant.NewFailure("API Error: 503", nil), false)
 		}, false},
 	} {
 		n := assistantNode(t)
@@ -947,7 +948,7 @@ func TestAssistantRecoveryCancelKeepsADeliveredTurnBusy(t *testing.T) {
 		if busy != tc.busy {
 			t.Errorf("%s: busy %v after a newer message, want %v", tc.name, busy, tc.busy)
 		}
-		if n.recoveries().Of(id) != nil {
+		if n.processes.Recoveries().Of(id) != nil {
 			t.Errorf("%s: the newer message did not cancel the recovery", tc.name)
 		}
 	}
@@ -970,7 +971,7 @@ func TestAssistantAdoptedFailureEndsWhenItCannotResume(t *testing.T) {
 		old.publishSession(p)
 		old.handOverAssistants()
 		failure := nodeassistant.NewFailure("API Error: 503 no eligible upstream account is currently available", nil)
-		if parked, _ := old.seat().Park(p, nil, failure, old.recoveries()); !parked || len(n.takeOverAssistants()) != 1 {
+		if parked, _ := old.seat().Park(p, nil, failure, old.processes.Recoveries()); !parked || len(n.takeOverAssistants()) != 1 {
 			t.Fatalf("%s: the failure did not come with the conversation", tc.name)
 		}
 		if tc.manual {
@@ -978,8 +979,8 @@ func TestAssistantAdoptedFailureEndsWhenItCannotResume(t *testing.T) {
 		}
 		n.resumeAdoptedFailures(tc.loaded)
 		busy := nowOf(p).Busy
-		if busy || n.recoveries().Of(id) != nil {
-			t.Errorf("%s: the conversation stays Working (busy %v, recovery %v)", tc.name, busy, n.recoveries().Of(id) != nil)
+		if busy || n.processes.Recoveries().Of(id) != nil {
+			t.Errorf("%s: the conversation stays Working (busy %v, recovery %v)", tc.name, busy, n.processes.Recoveries().Of(id) != nil)
 		}
 	}
 }
@@ -1047,7 +1048,7 @@ func TestAssistantInterruptCancelsBeforeWaiting(t *testing.T) {
 	waitWithin(t, time.Second, "Stop cancels the recovery before the send lock is released", func() bool {
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		return n.recoveries().Of(id) == nil
+		return n.processes.Recoveries().Of(id) == nil
 	})
 	unlock()
 	if err := <-done; err != nil {

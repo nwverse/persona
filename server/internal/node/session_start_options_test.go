@@ -67,7 +67,7 @@ func TestWorkSessionNativeCatalogAndStart(t *testing.T) {
 func TestWorkSessionRuntimeDoesNotAcceptModelOverride(t *testing.T) {
 	n, _ := runtimeNode(t)
 	rt := dialRuntime(t, n, dshHello())
-	name := n.runtimes.launchers()[0].Name
+	name := n.runtimes.Launchers()[0].Name
 	ctx := context.Background()
 	opts, err := n.workSessionOptions(ctx, name, "", "", false, true)
 	if err != nil || opts.ModelMode != "default" || !opts.InlinePrompt || len(opts.Models) != 0 {

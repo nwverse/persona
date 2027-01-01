@@ -9,9 +9,6 @@ import "github.com/nwverse/persona/server/internal/lazyre"
 // has not been told of since it started (a process resumed before the first prepare), or a manager from before, gives
 // none: such a command takes the kind as unknown.
 
-// trackKindEnv is the variable.
-const trackKindEnv = "PERSONA_TRACK_KIND"
-
 // trackKindPattern is a kind's slug (a track slug's form).
 var trackKindPattern = lazyre.New(`^[a-z][a-z0-9-]{1,31}$`)
 

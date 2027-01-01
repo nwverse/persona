@@ -16,6 +16,24 @@ DEFINITION = re.compile(r'^ {0,3}\[([^\]\n]+)\]:\s*(<[^>\n]*>|\S+)', re.MULTILIN
 REFERENCE = re.compile(r'!?\[([^\]\n]+)\]\[([^\]\n]*)\]')
 CONTROL_CHARACTERS = re.compile(r'[\x00-\x1f\x7f]')
 
+# Prompt templates under server/internal/prompts show Markdown syntax to the
+# model with placeholder targets (e.g. ![description](/absolute/path.png),
+# [text](url)). They are instruction examples, not repository links, and the
+# exemption is limited to those files and the exact placeholder targets below
+# so real links in prompts stay checked.
+PROMPT_DIR_PARTS = ('server', 'internal', 'prompts')
+PROMPT_EXAMPLE_PATH = re.compile(
+    r'^(?:/absolute/path|/絶対パス|/绝对路径)(?:\.png)?$'
+)
+PROMPT_EXAMPLE_TARGETS = frozenset({'url'})
+
+
+def is_prompt_example(relative_source, target):
+    if relative_source.parts[:3] != PROMPT_DIR_PARTS:
+        return False
+    return (target in PROMPT_EXAMPLE_TARGETS
+            or PROMPT_EXAMPLE_PATH.match(target) is not None)
+
 
 def prose(text):
     """Exclude fenced code while keeping line numbers stable."""
@@ -57,6 +75,7 @@ def check(root, paths):
         except (OSError, UnicodeDecodeError) as exc:
             errors.append('%s: cannot read Markdown source: %s' % (source.relative_to(root), exc))
             continue
+        relative_source = source.relative_to(root)
         text = re.sub(r'(`+)(.*?)\1', lambda m: re.sub(r'[^\n]', ' ', m[0]),
                       prose(source_text), flags=re.DOTALL)
         definitions = {m[1].strip().lower(): m[2] for m in DEFINITION.finditer(text)}
@@ -80,8 +99,10 @@ def check(root, paths):
                 continue
             if url.scheme or url.netloc:
                 continue
-            total += 1
             path = urllib.parse.unquote(url.path)
+            if is_prompt_example(relative_source, path):
+                continue
+            total += 1
             if CONTROL_CHARACTERS.search(target) or CONTROL_CHARACTERS.search(path):
                 errors.append('%s: link target contains a control character: %s' % (location, target))
                 continue

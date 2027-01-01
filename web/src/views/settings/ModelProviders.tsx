@@ -1162,6 +1162,16 @@ export function LauncherDetailDialog({ name, machine = null, onClose, onChanged,
               {l.kind === "api" && <KVRow k={t("settings.protocol")} v={l.api === "chat" ? t("settings-providerwizard.protocol_chat") : l.api === "responses" ? "Responses" : "Messages"} />}
               {l.base_url && <KVRow k="Base URL" v={l.base_url} mono />}
               {l.remote_base_url && <KVRow k={t("settings.remote_base_url")} v={l.remote_base_url} mono />}
+              {(l.kind !== "api" || !l.api || l.api === "messages") && (l.hub_relay === "all" || l.hub_relay === "selected") && (
+                <KVRow
+                  k={t("settings.hub_relay")}
+                  v={
+                    l.hub_relay === "selected" && l.hub_relay_machines?.length
+                      ? formatList(l.hub_relay_machines.map(mname), { type: "conjunction", style: "narrow" })
+                      : t("settings.hub_relay_all")
+                  }
+                />
+              )}
               {l.machine_base_urls && Object.keys(l.machine_base_urls).length > 0 && (
                 <KVRow
                   k={t("settings.machine_base_urls")}

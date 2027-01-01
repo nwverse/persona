@@ -23,7 +23,7 @@ import (
 )
 
 type workDirTestHost struct {
-	Host
+	testHost
 	offLimits func(string) error
 	scope     func(string) bool
 }
@@ -78,7 +78,7 @@ func TestWorkDirOverrideRoutesManagedDirectories(t *testing.T) {
 	t.Setenv(identity.WorkDirEnv, work)
 
 	host := workDirTestHost{}
-	svc := New(&State{}, home, state, nil, false, host)
+	svc := newTestService(&State{}, home, state, nil, false, host)
 
 	// Managed control dirs for task-workspaces and repos move to workDir; others stay in state.
 	tw, err := svc.ControlDir("task-workspaces")
@@ -140,7 +140,7 @@ func TestWorkDirLegacyScratchAndReceiptCompatibility(t *testing.T) {
 	// 1. Create a legacy scratch workspace before PERSONA_WORK_DIR is set.
 	_ = os.Unsetenv(identity.WorkDirEnv)
 	_ = os.Unsetenv("JARVIS_WORK_DIR")
-	legacySvc := New(&State{}, home, state, nil, false, host)
+	legacySvc := newTestService(&State{}, home, state, nil, false, host)
 	legRes, err := legacySvc.PrepareScratch(context.Background(), host, nodeproto.ScratchWorkspaceRequest{TodoID: "todo_legacy1"})
 	if err != nil {
 		t.Fatalf("legacy PrepareScratch: %v", err)
@@ -151,7 +151,7 @@ func TestWorkDirLegacyScratchAndReceiptCompatibility(t *testing.T) {
 
 	// 2. Enable PERSONA_WORK_DIR: continuation of todo_legacy1 reuses legacy path; new todo goes to workDir.
 	t.Setenv(identity.WorkDirEnv, work)
-	svc := New(&State{}, home, state, nil, false, host)
+	svc := newTestService(&State{}, home, state, nil, false, host)
 	reused, err := svc.PrepareScratch(context.Background(), host, nodeproto.ScratchWorkspaceRequest{TodoID: "todo_legacy1"})
 	if err != nil {
 		t.Fatalf("legacy reuse PrepareScratch: %v", err)
@@ -204,7 +204,7 @@ func TestWorkDirLegacyWholeTreePinCleanupAndSharedLock(t *testing.T) {
 
 	// Prepare a valid legacy plan and non-empty legacy task-workspaces dir with a ready receipt.
 	repo := initLocalTestRepo(t, "main")
-	legacySvc := New(&State{}, home, state, nil, false, host)
+	legacySvc := newTestService(&State{}, home, state, nil, false, host)
 	rawSrc, err := json.Marshal(taskworkspace.LocalSourceRequest{Cwd: repo})
 	if err != nil {
 		t.Fatal(err)
@@ -260,7 +260,7 @@ func TestWorkDirLegacyWholeTreePinCleanupAndSharedLock(t *testing.T) {
 	}
 
 	// Startup-pinned service keeps task-workspaces on legacy state dir while empty repos moves to workDir.
-	svc := New(&State{}, home, state, nil, false, host).WithWorkDirResolved(work, nil, true, false)
+	svc := newTestService(&State{}, home, state, nil, false, host).WithWorkDirResolved(work, nil, true, false)
 
 	// 1. Fresh repos dir (absent in legacy state) goes to workDir.
 	reposDir, err := svc.ControlDir("repos")
@@ -334,7 +334,7 @@ func TestWorkDirFailsClosedOnUnsafeValuesAndLinks(t *testing.T) {
 
 	// Relative path rejected by both ControlDir and PrepareScratch.
 	t.Setenv(identity.WorkDirEnv, "relative/work")
-	svc := New(&State{}, home, state, nil, false, host)
+	svc := newTestService(&State{}, home, state, nil, false, host)
 	if _, err := svc.ControlDir("task-workspaces"); err == nil {
 		t.Fatal("ControlDir accepted relative PERSONA_WORK_DIR")
 	}
@@ -354,7 +354,7 @@ func TestWorkDirFailsClosedOnUnsafeValuesAndLinks(t *testing.T) {
 		}
 		return nil
 	}}
-	offSvc := New(&State{}, home, state, nil, false, offHost)
+	offSvc := newTestService(&State{}, home, state, nil, false, offHost)
 	if _, err := offSvc.ControlDir("repos"); err == nil {
 		t.Fatal("ControlDir accepted off-limits PERSONA_WORK_DIR")
 	}
@@ -378,7 +378,7 @@ func TestWorkDirFailsClosedOnUnsafeValuesAndLinks(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.Remove(junction) })
 		t.Setenv(identity.WorkDirEnv, realWork)
-		jSvc := New(&State{}, home, state, nil, false, host)
+		jSvc := newTestService(&State{}, home, state, nil, false, host)
 		if _, err := jSvc.PrepareScratch(context.Background(), host, nodeproto.ScratchWorkspaceRequest{TodoID: "todo_junc1"}); testRPCCode(err) != "scratch_path_unsafe" {
 			t.Fatalf("PrepareScratch accepted NTFS junction target: err=%v code=%q", err, testRPCCode(err))
 		}

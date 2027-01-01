@@ -543,11 +543,6 @@ func (s *Service) conversationsInScope(ctx context.Context, withArchived bool, c
 	return s.dedupeAssistantConversations(here, list), here.Main
 }
 
-// ListScopeIncludes lets the schedule host share the conversation tool's scope validation.
-func (scheduleHost) ListScopeIncludes(scope spaceprofile.ListScope, raw string) bool {
-	return spaceprofileadapt.CheckListScope(scope, raw) == nil
-}
-
 func (s *Service) resolveListScopeJSON(ctx context.Context, self string, raw json.RawMessage) (string, spaceprofile.ListScope, error) {
 	callerSpace, _ := s.knownSpace(ctx, self)
 	resolved, f := kitoutcome.Unpack(spaceprofileadapt.ResolveListScopeJSON(callerSpace, string(raw)))
@@ -1061,7 +1056,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return "", err
 	}
 	fanoutAccepted, fanoutAt := false, time.Now()
-	if quote == nil && !openHandover && (!cfg.UrgentRelay || !effectiveUrgent) {
+	if quote == nil && !openHandover && (!cfg.UrgentRelay || !effectiveUrgent) && !relay.SenderExempt(cfg.Main, self, s.isLeader(ctx, self)) {
 		admitted, prev, hadPrev := s.admitFanout(ctx, self, c.SessionID, fanoutAt)
 		if !admitted {
 			n, ok := s.keepRelayLater(c.SessionID, relay.Message{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, At: fanoutAt.UTC(), DeferredWake: true, ContentTaint: ct})

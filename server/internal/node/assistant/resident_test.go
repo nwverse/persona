@@ -50,7 +50,7 @@ func TestTakingOverBindsTheConnectionOnce(t *testing.T) {
 		if i > 0 {
 			first.HandOver()
 		}
-		if taken, _ := s.TakeOver(); len(taken) != 2 || p.Connection() != Connection(s.testConnection) || r.router.Snapshot().Generation() != at+uint64(i) {
+		if taken := s.TakeOver(); len(taken) != 2 || p.Connection() != Connection(s.testConnection) || r.router.Snapshot().Generation() != at+uint64(i) {
 			t.Fatalf("%s took %d over, on %v, generation %d after %d", s.name, len(taken), p.Connection(), r.router.Snapshot().Generation(), at)
 		}
 		if s.owner.Session("p") != p || s.owner.Provisional("q-key") != q {
@@ -59,6 +59,30 @@ func TestTakingOverBindsTheConnectionOnce(t *testing.T) {
 	}
 	if first.owner.Count() != 0 || first.owner.Provisional("p-key") != nil {
 		t.Fatal("the ended connection still has a process")
+	}
+}
+
+func TestKeepDoesNotRetainAReapedProcess(t *testing.T) {
+	r := newTestResident()
+	seat := seatAt(r, "first")
+	p := appServer("conv", "key")
+	r.kept.Set(p.ID(), p)
+	r.recoveries.byID[p.ID()] = &Recovery{proc: p}
+	p.WaitedFor()
+
+	seat.Keep(p)
+	if _, ok := r.kept.Get(p.ID()); ok {
+		t.Fatal("a reaped process stayed in the handover table")
+	}
+	if r.recoveries.Of(p.ID()) != nil {
+		t.Fatal("a reaped process kept its recovery entry after late Keep")
+	}
+
+	other := appServer("other", "other-key")
+	other.WaitedFor()
+	seat.Keep(other)
+	if _, ok := r.kept.Get(other.ID()); ok {
+		t.Fatal("a late publish put a reaped process into the handover table")
 	}
 }
 
@@ -141,7 +165,7 @@ func TestAConversationIsFoundOnEveryConnection(t *testing.T) {
 				next := seatAt(r, "next")
 				node.Lock()
 				seats = append(seats, next)
-				taken, _ := next.TakeOver()
+				taken := next.TakeOver()
 				node.Unlock()
 				if over = false; p != nil && (len(taken) != 1 || taken[0] != p) {
 					t.Fatalf("the running process was not taken over: %v", taken)
@@ -199,7 +223,9 @@ func TestALateEndLeavesTheSuccessor(t *testing.T) {
 		}
 		end(last)
 		after := seatAt(r, "after")
-		if taken, failed := after.TakeOver(); len(taken)+len(failed) != 0 || after.Holder("conv") != nil || after.owner.Provisional("last") != nil {
+		taken := after.TakeOver()
+		failed := after.owner.TakeCarried()
+		if len(taken)+len(failed) != 0 || after.Holder("conv") != nil || after.owner.Provisional("last") != nil {
 			t.Fatalf("a process %s between two connections was taken over: %v", name, taken)
 		}
 		if r.recoveries.Of("conv") != nil {
@@ -216,7 +242,7 @@ func TestTakingOverForgetsARestoredProcessThatExited(t *testing.T) {
 		t.Fatal("a running process was not published")
 	}
 	p.WaitedFor()
-	if taken, _ := s.TakeOver(); len(taken) != 0 || s.owner.Session("conv") != nil || s.owner.Provisional("key") != nil || s.Holder("conv") != nil {
+	if taken := s.TakeOver(); len(taken) != 0 || s.owner.Session("conv") != nil || s.owner.Provisional("key") != nil || s.Holder("conv") != nil {
 		t.Fatalf("took over %v; by the conversation %p, by the key %p, for the next connection %p", taken, s.owner.Session("conv"), s.owner.Provisional("key"), s.Holder("conv"))
 	}
 }

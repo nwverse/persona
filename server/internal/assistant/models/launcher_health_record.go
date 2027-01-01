@@ -1039,7 +1039,7 @@ func LimitResetOf(r HealthResult, at time.Time) *time.Time {
 func (c *Component) LauncherLimitTurnEnded(ctx context.Context, machine, sid string) {
 	// Once the turn stayed still, as a task's end is judged (settleDelay): right after a write the node's list may not
 	// have read the transcript yet (its meta is read again at most every few seconds), and says no error meanwhile.
-	time.Sleep(c.host.SettleDelay(ctx))
+	time.Sleep(c.settleDelay(ctx))
 	c.LauncherLimitTurnSettled(ctx, machine, sid)
 }
 
@@ -1049,13 +1049,13 @@ func (c *Component) LauncherLimitTurnSettled(ctx context.Context, machine, sid s
 	// As the node lists it, when the fleet is here: the fields below are the node's, and the decorated copy
 	// session.get answers with costs a pass over the machine's whole list.
 	sess, ok := c.host.NodeSession(machine, sid)
-	if !c.host.FleetOn() {
+	if !c.fleetOn() {
 		sess, ok = c.host.Session(ctx, machine, sid)
 	}
 	if !ok || sess.Launcher == "" {
 		return
 	}
-	errText, errKind := c.host.LatestTurnError(sess)
+	errText, errKind := LatestTurnError(sess)
 	if (sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone) && errText == "" && errKind == "" {
 		// An empty stop can establish a baseline for a newly reported start. Only a non-empty reply can recover.
 		c.recoverTerminalReviews(ctx, machine, []proto.Session{sess}, nil, true)
@@ -1103,7 +1103,7 @@ func (c *Component) RecordLauncherSessionLimit(ctx context.Context, machine stri
 		c.recordAccountQuota(ctx, machine, []proto.Session{sess}, time.Now())
 		return
 	}
-	lim := c.host.LimitOfTurn(sess)
+	lim := LimitOfTurn(sess)
 	if lim.TurnErrorKind != proto.TurnErrorUsageLimit || lim.TurnError == "" {
 		return
 	}

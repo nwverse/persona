@@ -42,7 +42,7 @@ func TestLarkCheckTagsConnectorOutwardWrites(t *testing.T) {
 			})
 			// Every case runs in default mode: Full access lets these through without a card (#25228).
 			n.writeModes(testThread, "", proto.ModeDefault, "", false, false)
-			_, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), tc.command,
+			_, _, err := n.commandGate().Check(context.Background(), testThread, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil {
 				t.Fatal(err)
@@ -64,7 +64,7 @@ func TestLarkCheckTagsConnectorOutwardWrites(t *testing.T) {
 		n, fh := readCardBypassNode(t, cfg)
 		knowsRisks(t, n, map[string]string{"\x00im +chat-messages-list": "read"})
 		n.writeModes(testThread, "", proto.ModeDefault, "", false, false) // Full access would let it through (#25228)
-		_, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), readScriptCommand(t),
+		_, _, err := n.commandGate().Check(context.Background(), testThread, t.TempDir(), readScriptCommand(t),
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil {
 			t.Fatal(err)
@@ -120,7 +120,7 @@ func TestLarkDownloadApprovalImpact(t *testing.T) {
 			})
 			n.writeModes(testThread, "", tc.mode, "", false, false)
 			ctx := i18n.With(t.Context(), i18n.En)
-			decision, _, err := n.larkCheck(ctx, testThread, t.TempDir(), tc.command,
+			decision, _, err := n.commandGate().Check(ctx, testThread, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil {
 				t.Fatal(err)
@@ -162,7 +162,7 @@ func TestRuntimeAskStripsSpoofedConnectorMetadata(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "runtime session registered", func() bool { return n.runtimes.ownerOf("s-spoof") != nil })
+	waitFor(t, "runtime session registered", func() bool { return n.runtimes.OwnerOf("s-spoof") != nil })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

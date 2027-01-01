@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -143,7 +144,7 @@ func (c *Component) StartRepairAgent(ctx context.Context, broken assistantwire.D
 	if where == "" {
 		where = c.host.Settings(ctx).machineID
 	}
-	am, ok := c.host.MachineByName(ctx, where)
+	am, ok := c.machineByName(ctx, where)
 	if !ok || !am.Reachable {
 		return fmt.Errorf("the machine to repair from (%s) is not reachable", where)
 	}
@@ -193,9 +194,9 @@ func (c *Component) StartRepairAgent(ctx context.Context, broken assistantwire.D
 	}
 	prompt := prompts.RenderLauncherRepair(in)
 	params := map[string]any{"cwd": cwd, "prompt": prompt, "tab_name": "launcher-repair", "permission_mode": cfg.Repair.Permission}
-	sctx, cancel := context.WithTimeout(ctx, c.host.TaskStartTimeout())
+	sctx, cancel := context.WithTimeout(ctx, c.taskStartTimeout())
 	defer cancel()
-	resolved, _, err := c.ResolveLaunch(c.host.WithRequestDevices(sctx, am), LaunchResolveReq{
+	resolved, _, err := c.ResolveLaunch(devicelist.WithSeededDevices(sctx, am), LaunchResolveReq{
 		Draft: assistantwire.LaunchDraftInput{
 			Machine: am.ID, Workdir: cwd, Launcher: launcher, LegacyPermissionMode: cfg.Repair.Permission,
 		},

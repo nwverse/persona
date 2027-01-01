@@ -2,10 +2,8 @@ package hub
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -16,9 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The hub journals SSH-to-Link changes so a manager can complete or undo its last switch after restart.
@@ -379,11 +377,11 @@ func (h *Hub) beginLinkSwitch(ctx context.Context, c *busConn, p devicewire.Link
 		return devicewire.LinkSwitchBegun{}, linkSwitchRefusal(devicewire.LinkSwitchCodeChanged, errLinkSwitchHeld.Error())
 	}
 	// Asked, before anything changes: a hub that stops from here on finds the switch in the audit.
-	if err := h.linkSwitchRecord(ctx, c, mid, run.operation, run.by, switchBegin, nil); err != nil {
+	if err := h.machineTrust().RecordSwitch(ctx, c.managerID(), mid, run.operation, run.by, switchBegin, nil); err != nil {
 		h.linkSwitch.drop(mid, run.operation)
 		return devicewire.LinkSwitchBegun{}, fmt.Errorf("the switch's audit: %w", err)
 	}
-	err := h.swapMachineKind(ctx, mid, kindLink, func(mc MachineConfig) error {
+	err := h.machineTrust().SwapKind(ctx, mid, kindLink, func(mc MachineConfig) error {
 		switch {
 		case kindOf(mc) != "ssh":
 			return errSwapKind
@@ -402,7 +400,7 @@ func (h *Hub) beginLinkSwitch(ctx context.Context, c *busConn, p devicewire.Link
 		return devicewire.LinkSwitchBegun{}, fmt.Errorf("the computer's pairing code: %w", err)
 	}
 	hash := hashToken(code.Token)
-	if err := h.linkSwitchRecord(ctx, c, mid, run.operation, run.by, switchBegun, map[string]any{"pair_hash": hash}); err != nil {
+	if err := h.machineTrust().RecordSwitch(ctx, c.managerID(), mid, run.operation, run.by, switchBegun, map[string]any{"pair_hash": hash}); err != nil {
 		h.undoBegin(ctx, c, mid, run, hash)
 		return devicewire.LinkSwitchBegun{}, fmt.Errorf("the switch's audit: %w", err)
 	}
@@ -416,12 +414,12 @@ func (h *Hub) undoBegin(ctx context.Context, c *busConn, mid string, run *linkSw
 	ctx = context.WithoutCancel(ctx)
 	if hash != "" {
 		h.linkSwitch.begun(mid, run.operation, hash)
-		if _, err := h.revokeLinkSwitch(ctx, mid, hash); err != nil {
+		if _, err := h.machineTrust().RevokeLinkSwitch(ctx, mid, hash, h.store); err != nil {
 			h.logf("[%s] link switch %s: its begin failed, and its code could not be revoked: %v", mid, run.operation, err)
 			return
 		}
 	}
-	if err := h.swapMachineKind(ctx, mid, "ssh", linkSwitchBack); err != nil && !errors.Is(err, errSwapDone) {
+	if err := h.machineTrust().SwapKind(ctx, mid, "ssh", linkSwitchBack); err != nil && !errors.Is(err, errSwapDone) {
 		h.logf("[%s] link switch %s: its begin failed, and its kind could not be put back to ssh: %v", mid, run.operation, err)
 		return
 	}
@@ -430,7 +428,7 @@ func (h *Hub) undoBegin(ctx context.Context, c *busConn, mid string, run *linkSw
 
 // beginFailed ends a begin that changed nothing in the end (begin_failed). The machine's switch is held.
 func (h *Hub) beginFailed(ctx context.Context, c *busConn, mid string, run *linkSwitchRun) {
-	if err := h.linkSwitchRecord(context.WithoutCancel(ctx), c, mid, run.operation, run.by, switchBeginFailed, nil); err != nil {
+	if err := h.machineTrust().RecordSwitch(context.WithoutCancel(ctx), c.managerID(), mid, run.operation, run.by, switchBeginFailed, nil); err != nil {
 		h.logf("[%s] link switch %s: its begin changed nothing, which the audit could not record: %v", mid, run.operation, err)
 	}
 	h.linkSwitch.finish(mid, linkSwitchEnded{run.operation, switchBeginFailed, run.manager, run.pairHash})
@@ -450,10 +448,11 @@ func (h *Hub) linkSwitchReady(ctx context.Context, c *busConn, p devicewire.Link
 		return linkSwitchRefusal(devicewire.LinkSwitchCodeNotSSH, "the computer is not reached over ssh")
 	case mc.SSHHost != p.SSHHost:
 		return linkSwitchRefusal(devicewire.LinkSwitchCodeChanged, "the computer's entry changed")
-	case h.isMachineRevoked(wireids.MachineID(mid), ""):
-		return linkSwitchRefusal("machine_revoked", "machine is revoked")
-	case h.machineUntrusted(mid):
-		return linkSwitchRefusal(devicewire.LinkSwitchCodePending, i18n.T(h.userLang(), "hub-machine_trust.pending"))
+	}
+	if err := h.machineAccess().CheckSwitch(mid, h.userLang); err != nil {
+		return err
+	}
+	switch {
 	case !h.linkPairable():
 		return linkSwitchRefusal(devicewire.LinkSwitchCodeUnavailable, i18n.T(h.userLang(), "hub-pairing.tls_required"))
 	case h.store == nil:
@@ -493,7 +492,7 @@ func linkSwitchBack(mc MachineConfig) error {
 }
 
 func missingSwitchMachine(err error) bool {
-	return errors.Is(err, errNoMachine) || rpcCodeOf(err) == devicewire.CodeNoDevice
+	return errors.Is(err, trust.ErrNoMachine) || rpcCodeOf(err) == devicewire.CodeNoDevice
 }
 
 // linkSwitchSwapErr is what a refused compare-and-swap answers the manager.
@@ -580,7 +579,7 @@ func (h *Hub) endLinkSwitch(ctx context.Context, c *busConn, p devicewire.LinkSw
 	} else {
 		step = switchRolledBack
 		defer h.reg().BeginSwitchRollback()()
-		revoked, err := h.revokeLinkSwitch(ctx, mid, st.pairHash)
+		revoked, err := h.machineTrust().RevokeLinkSwitch(ctx, mid, st.pairHash, h.store)
 		if err != nil {
 			return err
 		}
@@ -589,7 +588,7 @@ func (h *Hub) endLinkSwitch(ctx context.Context, c *busConn, p devicewire.LinkSw
 			detail["moved"] = true
 			refused = linkSwitchGone()
 		} else {
-			switch err := h.swapMachineKind(ctx, mid, "ssh", linkSwitchBack); {
+			switch err := h.machineTrust().SwapKind(ctx, mid, "ssh", linkSwitchBack); {
 			case err == nil, errors.Is(err, errSwapDone):
 			case missingSwitchMachine(err):
 				refused = linkSwitchGone()
@@ -600,7 +599,7 @@ func (h *Hub) endLinkSwitch(ctx context.Context, c *busConn, p devicewire.LinkSw
 			}
 		}
 	}
-	if err := h.linkSwitchRecord(ctx, c, mid, op, "", step, detail); err != nil {
+	if err := h.machineTrust().RecordSwitch(ctx, c.managerID(), mid, op, "", step, detail); err != nil {
 		return fmt.Errorf("the switch's audit: %w", err)
 	}
 	h.linkSwitch.finish(mid, linkSwitchEnded{op, step, st.manager, st.pairHash})
@@ -614,99 +613,10 @@ func (h *Hub) endLinkSwitch(ctx context.Context, c *busConn, p devicewire.LinkSw
 	return refused
 }
 
-// revokeLinkSwitch revokes a specific pair or recovers an unrecorded hash while the entry is still a Link.
-func (h *Hub) revokeLinkSwitch(ctx context.Context, mid, pairHash string) (int, error) {
-	if h.store == nil {
-		return 0, errors.New("no database")
-	}
-	if pairHash != "" {
-		id, _, err := h.store.RevokeLinkPair(ctx, pairHash, mid)
-		if err != nil || id == "" {
-			return 0, err
-		}
-		h.devtok.devices.RevokeCredential(id, h.revocationDeps())
-		return 1, nil
-	}
-	if mc := h.knownEntry(mid); mc == nil || mc.Kind != kindLink {
-		return 0, nil // not on Persona Link: what it has of one is not this switch's
-	}
-	cr, _ := h.store.(credentialRevoker)
-	if cr == nil {
-		return 0, errors.New("this store cannot revoke a computer's credentials")
-	}
-	ids, err := cr.RevokeMachineCredentials(ctx, mid)
-	if err != nil {
-		return 0, err
-	}
-	for _, id := range ids {
-		h.devtok.devices.RevokeCredential(id, h.revocationDeps())
-	}
-	return len(ids), nil
-}
-
-// linkSwitchRecord persists an audit step independently of the caller's lifetime.
-func (h *Hub) linkSwitchRecord(ctx context.Context, c *busConn, mid, op, by, step string, more map[string]any) error {
-	ts := h.trustStore()
-	if ts == nil {
-		return nil
-	}
-	detail := map[string]any{"operation": op, "step": step}
-	if by != "" {
-		detail["by"] = by
-	}
-	maps.Copy(detail, more)
-	b, _ := json.Marshal(detail)
-	return ts.AddMachineAudit(context.WithoutCancel(ctx), mid, "link_switch", "manager:"+c.managerID(), b)
-}
-
 // linkSwitchRoute is the apps' start of a switch (devicewire.Routes): a signed-in full device's only (deviceRoutesRelayed).
 const linkSwitchRoute = "POST /api/v1/machines/{mid}/link-switch"
 
-var errLinkSwitchInProgress = refuseAdd(http.StatusConflict, "link_switch_in_progress", i18n.Err("hub-link_switch.in_progress"))
-
-// swapMachineKind compares and updates the keeper or disk entry before publishing the new kind.
-func (h *Hub) swapMachineKind(ctx context.Context, mid, kind string, check func(MachineConfig) error) error {
-	decoded := func(raw json.RawMessage) error {
-		var mc MachineConfig
-		if err := json.Unmarshal(raw, &mc); err != nil {
-			return err
-		}
-		return check(mc)
-	}
-	if kept, err := h.editKeptMachineIf(ctx, mid, decoded, map[string]any{"kind": kind}); kept {
-		if err == nil {
-			h.broadcastMachines() // its manager replaces the machine; its next report shows it so
-		}
-		return err
-	}
-	// Serialize the disk edit with adds and renames.
-	err := editHubJSON(h.cfg.dir, func(o *jsonObject) error {
-		list, err := machineEntries(o)
-		if err != nil {
-			return err
-		}
-		for _, raw := range list {
-			if machineEntryID(raw) == mid {
-				if err := decoded(raw); err != nil {
-					return err
-				}
-				return setMachineField(o, mid, "kind", kind)
-			}
-		}
-		return errNoMachine
-	})
-	if err != nil {
-		return err
-	}
-	h.kindLive(mid, kind)
-	return nil
-}
-
-func (h *Hub) kindLive(mid, kind string) {
-	h.editEntryLive(mid, func(mc *MachineConfig) { mc.Kind = kind })
-	h.devicesConfigChanged()
-	h.broadcastMachines() // and the mesh record
-}
+var errLinkSwitchInProgress = trust.Refuse(http.StatusConflict, "link_switch_in_progress", i18n.Err("hub-link_switch.in_progress"))
 
 // adminLinkSwitchRoutes is the white-box registration seam tests call directly; the relay HTTP
 // mechanics live in hub/httpauth behind adminLinkSwitchDeps.

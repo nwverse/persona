@@ -150,7 +150,7 @@ func (h *Hub) fetchManagerSharingInventory(ctx context.Context, managerID, admin
 
 func (h *Hub) machineNamesAndLiveSessions() (map[string]string, map[string]proto.Session) {
 	names := map[string]string{}
-	for _, m := range h.adminMachines() {
+	for _, m := range h.adminCore().Machines() {
 		if m.Name != "" {
 			names[m.ID] = m.Name
 		}
@@ -167,7 +167,7 @@ func (h *Hub) machineNamesAndLiveSessions() (map[string]string, map[string]proto
 			live[m.cfg.ID+"\x00"+s.SessionID] = s
 		}
 	}
-	for _, m := range h.adminMachines() {
+	for _, m := range h.adminCore().Machines() {
 		if names[m.ID] == "" {
 			names[m.ID] = m.ID
 		}
@@ -185,9 +185,9 @@ func (h *Hub) adminOwnerRoutes(mux *http.ServeMux) {
 func (h *Hub) ownerSubjectDeps() httpauth.OwnerSubjectDeps {
 	return httpauth.OwnerSubjectDeps{
 		HubID:         h.hubID,
-		MemberRefuses: h.memberRefuses,
+		MemberRefuses: h.adminCore().MemberRefuses,
 		AdminIDHash: func(w http.ResponseWriter, r *http.Request) (string, bool) {
-			admin, ok := h.adminSession(w, r)
+			admin, ok := h.adminCore().Session(w, r)
 			if !ok {
 				return "", false
 			}
@@ -300,4 +300,14 @@ func ownerInventoryToHTTP(in managerInventoryResponse) httpauth.OwnerInventory {
 		}
 	}
 	return out
+}
+
+func (h *Hub) ownerBindingsStore() httpauth.OwnerBindingStore {
+	s, _ := h.store.(httpauth.OwnerBindingStore)
+	return s
+}
+
+func (h *Hub) ownerAutoEnrollmentsStore() httpauth.OwnerAutoStore {
+	s, _ := h.store.(httpauth.OwnerAutoStore)
+	return s
 }

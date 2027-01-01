@@ -108,6 +108,10 @@ func TestAnExtensionsTokenActsOnlyAsItsManager(t *testing.T) {
 		name, method, path, body string
 		header                   map[string]string
 	}{
+		{"names A: skydive state", "GET", "/api/v1/skydive/state", "", namesA},
+		{"names A: skydive mode", "POST", "/api/v1/skydive/mode", "{}", namesA},
+		{"names A: skydive stop", "POST", "/api/v1/skydive/emergency-stop", "{}", namesA},
+		{"A's machine: skydive batch", "POST", "/api/v1/machines/ma/skydive/batch", "{}", nil},
 		{"names A: a merged list", "GET", "/api/v1/inbox", "", namesA},
 		{"names A: a paged list", "GET", "/api/v1/inbox/done", "", namesA},
 		{"names A by query: a manager route", "GET", "/api/v1/assistant?manager=assistant", "", nil},

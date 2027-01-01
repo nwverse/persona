@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -571,12 +572,12 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		}
 		t = s.reconcileUndispatchedWait(ctx, t, now)
 		return "Created under your direction (you supervise it; to have an Agent do it, use task_plan with todo_id " + t.ID +
-			"): " + saved(t, reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3))), nil
+			"): " + saved(t, duphints.ReuseText(duphints.ReuseCreate(), s.activeReuseHints(ctx, self, 3))), nil
 	case piece:
 		return "Created as a piece of " + t.PartOf + " (to have an Agent do it when its turn comes, use task_plan with todo_id " + t.ID +
 			"): " + saved(t, ""), nil
 	default:
-		return "Created: " + saved(t, reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3))), nil
+		return "Created: " + saved(t, duphints.ReuseText(duphints.ReuseCreate(), s.activeReuseHints(ctx, self, 3))), nil
 	}
 }
 

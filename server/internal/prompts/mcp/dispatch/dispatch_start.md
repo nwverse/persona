@@ -47,7 +47,7 @@ Give `worktree.branch` when the work needs a branch and checkout of its own on t
     "capability": {
       "type": "string",
       "enum": ["readonly", "plan", "workspace", "full"],
-      "description": "optional capability ceiling (capped at your own level); omit on routine writable tasks to inherit your/global permission tier (bare workspace inherits Full access when unrestricted; otherwise narrows to acceptEdits)"
+      "description": "Omit to inherit your verified current permissions. With unrestricted Full access in both your current call and global settings, workspace keeps Full access. Use readonly to prevent writes. If verification fails, nothing starts."
     },
     "tier": {
       "type": "string",

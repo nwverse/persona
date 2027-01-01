@@ -51,7 +51,7 @@ func managersHub(t *testing.T) (*Hub, *httptest.Server, *db.DB) {
 		for _, c := range list {
 			_, _ = store.DropManagerInstallCodes(context.Background(), c.ManagerID)
 		}
-		_ = store.PutSetting(context.Background(), managerDefaultKey, nil)
+		_ = store.PutSetting(context.Background(), federation.ManagerDefaultKey, nil)
 	}
 	clear()
 	t.Cleanup(clear)
@@ -181,7 +181,7 @@ func TestManagersRosterAndInstall(t *testing.T) {
 // on, it is not the default and it owns no machine; a machine that falls back to it shows it again by itself.
 func TestManagersHideTheBuiltinWhileUnused(t *testing.T) {
 	h, srv, store := managersHub(t)
-	t.Cleanup(func() { _ = store.PutSetting(context.Background(), managerBuiltinHideKey, nil) })
+	t.Cleanup(func() { _ = store.PutSetting(context.Background(), federation.ManagerBuiltinHideKey, nil) })
 	busToken(t, h, assistantwire.AssistantID, "助手")
 	busToken(t, h, "m-abc123", "家")
 	builtin := func() federation.ManagerInfo {

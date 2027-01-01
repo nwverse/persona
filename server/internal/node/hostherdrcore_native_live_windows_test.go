@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // Explicit opt-in only: real CLI credentials, model calls, and an owned core.
@@ -68,7 +69,7 @@ func TestHerdrCoreNativeLive(t *testing.T) {
 			command := "claude --session-id " + newUUID()
 			if agent == "codex" {
 				file := filepath.Join(cwd, "start.json")
-				data, _ := json.Marshal(codexStartFile{Argv: []string{"codex", "--no-alt-screen"}, Prompt: "Reply exactly ok", Dir: cwd})
+				data, _ := json.Marshal(codexstart.StartFile{Argv: []string{"codex", "--no-alt-screen"}, Prompt: "Reply exactly ok", Dir: cwd})
 				if err := os.WriteFile(file, data, 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -87,7 +88,7 @@ func TestHerdrCoreNativeLive(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			t.Logf("terminal=%s argv=%q", created.Pane.ID, herdrCoreProgramIn(ctx).Argv())
+			t.Logf("terminal=%s argv=%q", created.Pane.ID, termherdr.CoreProgramFromContext(ctx).Argv())
 			// The existing startup-dialog matcher only answers recognized trust dialogs.
 			// No arbitrary permissions, commands, or key sequences are sent.
 			ready := false

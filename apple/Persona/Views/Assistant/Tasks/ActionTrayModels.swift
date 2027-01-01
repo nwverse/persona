@@ -4,16 +4,16 @@ import PersonaExtensionWire
 import SwiftUI
 
 // The row above the assistant's composer on iPhone, iPad and Mac (#3393, docs/assistant/unified-entry.md "Needs you and In
-// progress: each thing once"): two entries, Needs You and In Progress, each thing in exactly one of them, and Finished
-// while the conversation has tasks that finished in the last 24 hours (#10922). The split is
+// progress: each thing once"): Needs You and In Progress each hold distinct work. Finished lets the owner revisit
+// completed tasks. The split is
 // `AssistantEntries`, a port of the web's `assistantEntries` (web/src/lib/assistant-entries.ts, Android's
 // AssistantEntries.kt, #3387) replaying the shared fixture spec/fixtures/entries/cases.json. Each entry opens a tray above
 // the bar, one at a time; the entries are drawn as the old dock's capsules (`DockCapsule`), so the bar is as low. What
 // Persona told you (silent and held notifications included) is the Inbox's History tab (#22964), not an entry here: the
-// bar holds only what needs you or is under way.
+// bar holds the conversation's work.
 
 /// One of the bar's entries, and the tray it opens. To Verify appears while there are `user_check` items to verify
-/// (or its tray is open); Finished appears on the bar only while its tray is open (reachable from any open tray header);
+/// (or its tray is open). On iPhone, Finished stays beside the other entries while this conversation has history.
 /// Summary, last, while the conversation has a progress summary the hub pins (#25535, `SummaryCard`).
 nonisolated enum ActionTray: String, CaseIterable, Identifiable, Sendable {
     case needsYou = "needs-you", running, verify, finished, summary, canWait = "can-wait"
@@ -90,9 +90,13 @@ nonisolated enum AssistantEntries {
         }
     }
 
-    /// A task the conversation handed out that finished in the last 24 hours (Finished, #10922): `fresh` while the
-    /// owner has not opened it since it finished (the To-dos page's Just Finished), so it is drawn as new; seeing it
-    /// changes only that. `at`: when it finished (`TodoTriageLogic.finishedAt`).
+    /// The shared recent list includes work supervised from the main chat. The iPhone history uses the
+    /// same membership as All Tasks, even in the main conversation, and has no time limit.
+    enum FinishedScope: Sendable {
+        case recent, conversation
+    }
+
+    /// Only recent, unseen finishes are fresh. Opening one clears that mark and keeps the row.
     struct Finished: Equatable, Sendable, Identifiable {
         var row: Row
         var fresh: Bool
@@ -111,14 +115,15 @@ nonisolated enum AssistantEntries {
         var running: [Row] = []
         /// Open tasks with no progress for 48 hours and nothing running: folded under In Progress, not counted.
         var shelved: [Row] = []
-        /// Handed-out tasks that finished in the last 24 hours (`TodoTriageLogic.justDone`, the To-dos page's Just
-        /// Finished window), seen or not, newest finished first: the Finished entry (#10922). How a task ended is told
-        /// here, not by a card in the chat (#8237). Not open work: its count is its rows. Until #10922 only the unseen
-        /// ones were listed, as a group under In Progress that went as soon as one was opened.
+        var finishedScope: FinishedScope = .recent
+        /// Finished tasks in the requested scope, newest first, including rows already seen.
         var finished: [Finished] = []
         /// To-do IDs with no Agent up whose dispatch is still in flight (#7552). Their status and open rank stay notStarted.
         var starting: Set<String> = []
         var placementWaits: [String: String] = [:]
+        /// Row ids listed in a tray but counted nowhere on owner-attention surfaces (U8-LISTED-NOT-COUNTED): a quiet
+        /// task's row, a dock-owned cardless pipeline, or a row outside this conversation's owner scope on Main.
+        var listedNotCounted: Set<String> = []
     }
 
     /// A task's status, failed too when only its plan says the start failed (a hub from before #1077): the web's
@@ -323,6 +328,19 @@ nonisolated enum AssistantEntries {
         item.kind == .message && item.ref != nil && item.sentAt == nil && item.filedAt == nil
     }
 
+    struct Membership: Equatable, Sendable {
+        var ids: Set<String> = []
+        var authoritative = false
+        /// Keep indirect Core matches across unrelated pushes, never after the task itself changes.
+        var indirect: [String: Date] = [:]
+
+        func contains(_ todo: TodoItem, conversation: String) -> Bool {
+            if authoritative { return ids.contains(todo.id) }
+            return belongsToConversation(todo, conversation: conversation)
+                || indirect[todo.id] == (todo.updatedAt ?? .distantPast)
+        }
+    }
+
     /// Whether a task belongs in this conversation's tray: its origin, its current supervisor in any state (#28499),
     /// or its direction (`effectiveDirectionID` / `directionID`).
     static func belongsToConversation(_ todo: TodoItem, conversation: String, everyTodo: Bool = false) -> Bool {
@@ -359,7 +377,8 @@ nonisolated enum AssistantEntries {
                         interactions: [Interaction], plans: [String: TaskPlan], feed: [FeedItem], now: Date,
                         restored: [String: Date], going: [DockAgent], views: [String: TodoSummary], superseded: Set<String>?,
                         messageWaits: (FeedItem) -> Bool, decisionHidden: (TodoItem) -> Bool, directUserOnly: Bool,
-                        shown: AssistantLists.Shown? = nil) -> Result {
+                        shown: AssistantLists.Shown? = nil, finishedScope: FinishedScope = .recent,
+                        membership: Membership = .init()) -> Result {
         // A function, not a closure value: Swift 6.2.4 (Xcode 26.3) rejects capturing a closure value in the `listed`
         // closure below ("sending 'pair' risks causing data races").
         func pair(_ m: String, _ s: String) -> String { m + "/" + s }
@@ -416,7 +435,7 @@ nonisolated enum AssistantEntries {
         }
         // #28499 / #40070: a task handed to this conversation for supervision or owned by this direction belongs to its
         // tray in every state; the origin keeps it too, as does the main conversation for every task.
-        for todo in todos where belongsToConversation(todo, conversation: conversation, everyTodo: isMain) && at[todo.id] == nil {
+        for todo in todos where (isMain || membership.contains(todo, conversation: conversation)) && at[todo.id] == nil {
             at[todo.id] = todo.createdAt ?? .distantPast
         }
 
@@ -452,6 +471,107 @@ nonisolated enum AssistantEntries {
         // failed starts whose work is covered by a related active or finished to-do: closed, as the To-dos page has them (#3713, #21809)
         let superseded = superseded ?? TodoTriageLogic.supersededFailedStarts(todos, now: now, views: views)
         let activeSubtasks = TodosLogic.activeSubtaskStatuses(in: todos, lookup: lookup, views: views)
+        let conversationScope = conversation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mainScope = (main ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        func trimmed(_ value: String?) -> String { (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        func isClosedTodo(_ todo: TodoItem) -> Bool {
+            todo.effectiveDoneAt != nil || todo.isCancelled || superseded.contains(todo.id) || todo.isSuperseded(view: views[todo.id])
+        }
+        func isParkedTodo(_ todo: TodoItem) -> Bool {
+            todo.supervision?.state == "parked" || views[todo.id]?.section == .waiting
+        }
+        func deliveryOwner(_ todo: TodoItem) -> Bool {
+            !superseded.contains(todo.id) && !todo.isSuperseded(view: views[todo.id]) && todo.effectiveDoneAt == nil
+                && todo.delivery?.waitsForOwner == true
+        }
+        func quietOwnerRequestSupervisor(_ todo: TodoItem) -> String? {
+            guard todo.quiet, !todo.isDone, !todo.isCancelled, !isClosedTodo(todo) else { return nil }
+            let outcome = todo.openAsk?.outcome ?? ""
+            if deliveryOwner(todo) || todo.reviewState == .needsUser || outcome == "decide" || outcome == "cannot" {
+                let supervisor = trimmed(todo.supervision?.supervisor)
+                return supervisor.isEmpty ? nil : supervisor
+            }
+            return nil
+        }
+        /// Main gathers requests across Assistant unless Main itself handed the task to another supervisor.
+        func ownerRequestElsewhere(_ todo: TodoItem) -> Bool {
+            guard let supervisor = quietOwnerRequestSupervisor(todo) else { return false }
+            return supervisor != conversationScope && (!isMain || trimmed(todo.origin) == conversationScope)
+        }
+        func liveAgentQuestion(_ todo: TodoItem) -> Bool {
+            todo.activeAgents.contains { agent in
+                let key = pair(agent.machineID, agent.sessionID)
+                return home[key] == todo.id && (asksOf[key] ?? []).contains { $0.delegating != true }
+            }
+        }
+        func pipelineOwnerAction(_ todo: TodoItem) -> Bool {
+            RolePipelineDockLogic.needsOwner(todo, deferredDecision: decisionHidden(todo),
+                                             canWait: views[todo.id]?.section == .canWait || views[todo.id]?.canWait == true,
+                                             view: views[todo.id])
+        }
+        func todoHasOpenDecision(_ todo: TodoItem) -> Bool {
+            if todo.isDone || todo.isCancelled || isParkedTodo(todo) { return false }
+            if decisionHidden(todo) || heldForBriefing(todo, view: views[todo.id]) { return false }
+            let blocked = superseded.contains(todo.id) || todo.isSuperseded(view: views[todo.id])
+            let review = todo.reviewState
+            if review == .userCheck { return userCheckEscalates(todo) || (!blocked && pipelineOwnerAction(todo)) }
+            return openAsk(todo) != nil || review == .needsUser || (!blocked && pipelineOwnerAction(todo))
+        }
+        /// An open, un-suppressed task that waits on the owner (U8-PARENT-CHILD-ONCE carrier eligibility).
+        func ownerWaitEligible(_ todo: TodoItem) -> Bool {
+            if isClosedTodo(todo) || todo.isCancelled || todo.failedStartSuperseded == true { return false }
+            if deliveryOwner(todo) { return true }
+            if isParkedTodo(todo) { return false }
+            if decisionHidden(todo) || heldForBriefing(todo, view: views[todo.id]) { return false }
+            if todoHasOpenDecision(todo) || liveAgentQuestion(todo) { return true }
+            if isCalmUserCheck(todo) { return false }
+            return views[todo.id]?.section == .needsYou
+        }
+        /// One owner-attention home per task (U8-SCOPE-DISJOINT): a quiet task's owner request follows its supervisor;
+        /// a home-less task belongs to Main; every other task counts only on its scope home.
+        func scopeAllows(_ todo: TodoItem, scope: String, mainIs: Bool) -> Bool {
+            let homeScope = RolePipelineDockLogic.scopeHome(todo)
+            if todo.quiet, let supervisor = quietOwnerRequestSupervisor(todo) {
+                let origin = trimmed(todo.origin)
+                if origin == scope || supervisor == scope || homeScope == scope || (mainIs && homeScope.isEmpty) { return true }
+            }
+            if homeScope.isEmpty { return mainIs || mainScope.isEmpty || scope == mainScope }
+            return homeScope == scope
+        }
+        func parentCanCarry(_ parent: TodoItem) -> Bool {
+            if isClosedTodo(parent) || parent.isCancelled || isParkedTodo(parent) { return false }
+            if ownerRequestElsewhere(parent) { return false }
+            if parent.quiet && !deliveryOwner(parent) { return false }
+            if !ownerWaitEligible(parent) { return false }
+            if RolePipelineDockLogic.dockOwnsCount(parent, liveAsk: liveAgentQuestion(parent), view: views[parent.id],
+                                                  decisionHidden: decisionHidden(parent)) { return false }
+            let validHere = at[parent.id] != nil && scopeAllows(parent, scope: conversationScope, mainIs: isMain)
+            let validMain = !isMain && !mainScope.isEmpty && scopeAllows(parent, scope: mainScope, mainIs: true)
+            return validHere || validMain
+        }
+        /// The highest visible open waiting parent that carries `step`'s action, if any (U8-PARENT-CHILD-ONCE). A
+        /// parked, quiet, suppressed, dock-owned or out-of-scope parent carries nothing, so the child surfaces alone.
+        func visibleWaitingParentID(_ step: TodoItem) -> String? {
+            let parentID = trimmed(step.partOf)
+            if parentID.isEmpty || parentID == step.id || step.id.hasPrefix("todo_od_") { return nil }
+            if isClosedTodo(step) || step.isCancelled { return nil }
+            if !ownerWaitEligible(step) { return nil }
+            var seen: Set<String> = [step.id]
+            var root: String?
+            var id = parentID
+            while !id.isEmpty, seen.insert(id).inserted {
+                guard let parent = byID[id] else { break }
+                if parent.isDone || isClosedTodo(parent) { break }
+                if parentCanCarry(parent) { root = id }
+                if id.hasPrefix("todo_od_") { break }
+                let next = trimmed(parent.partOf)
+                if next == id { break }
+                id = next
+            }
+            return root
+        }
+
+        var listedNotCounted = Set<String>()
         for todo in todos {
             guard let when = at[todo.id] else { continue }
             let isSuperseded = superseded.contains(todo.id) || todo.isSuperseded(view: views[todo.id])
@@ -476,6 +596,15 @@ nonisolated enum AssistantEntries {
             let held = supervised && !routed.isEmpty && asks.isEmpty
             let row = Row.task(id: todo.id, status: status, agents: active.count)
             let listed = { folded.formUnion(active.map { pair($0.machineID, $0.sessionID) }) }
+            let liveAsk = !asks.isEmpty || liveAgentQuestion(todo)
+            let pipelineNeedsOwner = pipelineOwnerAction(todo)
+            let dockOwned = pipelineNeedsOwner && RolePipelineDockLogic.dockOwnsCount(
+                todo, liveAsk: liveAsk, view: views[todo.id], decisionHidden: decisionHidden(todo))
+            let pipelineActive = RolePipelineDockLogic.trayActive(todo, view: views[todo.id], decisionHidden: decisionHidden(todo))
+            let pipelineTray = dockOwned || pipelineActive
+            // U8-PARENT-CHILD-ONCE: a step whose action a visible waiting parent carries is listed and counted nowhere
+            // of its own; the parent counts once.
+            if visibleWaitingParentID(todo) != nil { listed(); continue }
             let triage = TodoTriageLogic.triage(todo, lookup: lookup, now: now, restoredAt: restored[todo.id],
                                                 superseded: isSuperseded, view: views[todo.id])
             let bucket = TodoTriageLogic.bucket(todo, triage)
@@ -497,21 +626,49 @@ nonisolated enum AssistantEntries {
                 continue
             }
             if briefingHeld, status != .working, status != .waiting { listed(); continue }
+            // A supervised failed start or interruption is its supervisor's to retry or hand back, never an owner wait
+            // (U8-P1-3: a supervised interruption does not count in the Needs You decision path).
+            let supervisedInterrupted = status == .interrupted && supervised
+            let supervisedInterruptionWithoutAsk = supervisedInterrupted && openAsk(todo) == nil
             let legacyWaits = briefingHeld ? false : status == .failed ? bucket == .open && !supervised
                 : !isSuperseded && todo.effectiveDoneAt == nil && (status == .needsYou || status == .interrupted) && !held
-            let legacyDecision = !briefingHeld && !isSuperseded && awaitsDecision(todo, now: now, view: views[todo.id])
+                    && !supervisedInterrupted
+            let legacyDecision = !briefingHeld && !isSuperseded && !supervisedInterruptionWithoutAsk
+                && awaitsDecision(todo, now: now, view: views[todo.id])
             let userCheck = isCalmUserCheck(todo)
             let waits = !directAttention && legacyWaits
-            let decision = briefingHeld ? false : directAttention ? (status != .failed && !isSuperseded && directUserDecision(todo)) : legacyDecision
-            let deliveryApproval = (!directAttention || status != .failed) && legacyDelivery
-            if !asks.isEmpty, !directAttention || status != .failed { asking.append((row, asks.map { $0.createdAt ?? .distantPast }.min())); listed() }
-            else if legacyWaits || legacyDecision || legacyDelivery {
+            let decision = briefingHeld ? false : directAttention
+                ? (status != .failed && !isSuperseded && !supervisedInterruptionWithoutAsk && directUserDecision(todo))
+                : legacyDecision
+            let deliveryApproval = (!directAttention || status != .failed) && legacyDelivery && !ownerRequestElsewhere(todo)
+            let inScope = scopeAllows(todo, scope: conversationScope, mainIs: isMain)
+            // Main keeps out-of-scope rows as uncounted entries; direction trays exclude other scopes strictly
+            // (U8-SCOPE-DISJOINT).
+            let outOfScopeMain = isMain && !inScope
+            let candidateNeeds = (!asks.isEmpty && (!directAttention || status != .failed)) || waits || decision
+                || deliveryApproval || pipelineTray
+            if (candidateNeeds || userCheck) && !inScope && !isMain { listed(); continue }
+            // U8-LISTED-NOT-COUNTED: quiet tasks, dock-owned cardless pipelines and Main's out-of-scope rows are listed
+            // with a zero owner-attention count.
+            let rowUncounted = (todo.quiet && !deliveryApproval) || dockOwned || outOfScopeMain
+            if !asks.isEmpty, !directAttention || status != .failed {
+                asking.append((row, asks.map { $0.createdAt ?? .distantPast }.min()))
+                if rowUncounted { listedNotCounted.insert(row.id) }
+                listed()
+            } else if pipelineTray {
+                // U8-PIPELINE-ONCE: a scope-homed cardless pipeline counts once on its owning surface; when the dock
+                // owns it (no scope home), the tray row is listed but uncounted and the dock counts it once.
+                deciding.append((row, rank(todo, status), when))
+                if rowUncounted { listedNotCounted.insert(row.id) }
+                listed()
+            } else if legacyWaits || legacyDecision || legacyDelivery {
                 if waits || decision || deliveryApproval {
                     // Delivery acceptance is its own gate. A dismissed direct decision leaves; a live direct question stays.
                     let hidden = directAttention ? decisionHidden(todo) : (status != .needsYou && decision && decisionHidden(todo))
                     if deliveryApproval || !hidden {
                         let needsStatus: Status = deliveryApproval && status != .interrupted ? .needsYou : status
                         deciding.append((.task(id: todo.id, status: needsStatus, agents: active.count), rank(todo, status), when))
+                        if rowUncounted { listedNotCounted.insert(row.id) }
                     }
                 }
                 listed()
@@ -526,13 +683,16 @@ nonisolated enum AssistantEntries {
             // its supervisor's review is under way (not the owner's yet): in progress, whatever the To-dos page files it under
             else if !isSuperseded, bucket == .open || supervisorReviewing(todo, now: now) || (!todo.isDone && !todo.isCancelled && activeSubtasks[todo.id] != nil) { open.append((row, rank(todo, status), when)); listed() }
             else if !isSuperseded, bucket == .shelved { shelved.append((row, rank(todo, status), when)); listed() }
-            // finished work handed out by a conversation, for a day after it finished, seen or not (#10922); a failed start
-            // that a related to-do covered is history, not news
-            else if !isSuperseded, triage.section == .justDone || triage.section == .done, triage.rule != .superseded, status != .failed, !(todo.origin ?? "").isEmpty {
+            else if !isSuperseded, triage.section == .justDone || triage.section == .done, triage.rule != .superseded, status != .failed {
                 let ended = TodoTriageLogic.finishedAt(todo, triage)
-                if ended > .distantPast, now.timeIntervalSince(ended) < TodoTriageLogic.justDone {
-                    finished.append(Finished(row: row, fresh: showsJustFinished(todo, triage, now: now), at: ended))
+                switch finishedScope {
+                case .recent:
+                    guard !(todo.origin ?? "").isEmpty, ended > .distantPast,
+                          now.timeIntervalSince(ended) < TodoTriageLogic.justDone else { continue }
+                case .conversation:
+                    guard membership.contains(todo, conversation: conversation) else { continue }
                 }
+                finished.append(Finished(row: row, fresh: showsJustFinished(todo, triage, now: now), at: ended))
             }
         }
 
@@ -576,9 +736,10 @@ nonisolated enum AssistantEntries {
                       canWait: stable(deferred, newest).map(\.row),
                       running: stable(open, newest).map(\.row) + running,
                       shelved: stable(shelved, newest).map(\.row),
+                      finishedScope: finishedScope,
                       // newest finished first; the same moment by id, so every client lists them in one order (the web's)
                       finished: finished.sorted { a, b in a.at != b.at ? a.at > b.at : a.row.id < b.row.id },
-                      starting: starting, placementWaits: placementWaits)
+                      starting: starting, placementWaits: placementWaits, listedNotCounted: listedNotCounted)
     }
 }
 
@@ -626,9 +787,12 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
     var shelved: [AssistantEntries.Row] = []
     /// The Finished tray's rows, newest finished first (`AssistantEntries.Result.finished`).
     var finished: [AssistantEntries.Finished] = []
+    private(set) var finishedScope: AssistantEntries.FinishedScope = .recent
     /// Needs You's rows grouped by supervising conversation (`grouped`); empty when the tray is one list, as it always
     /// was. Grouping never changes the rows or the count.
     var needsYouGroups: [NeedsYouGroup] = []
+    /// Row ids listed in a tray but counted nowhere on owner-attention surfaces (U8-LISTED-NOT-COUNTED).
+    var listedNotCounted: Set<String> = []
     /// The progress summary the hub pins in this conversation (#25535): the Summary entry's card; nil without one.
     var summary: ExtensionAssistantView?
     /// In Progress rows folded into their parent's row (`foldRunning`): still counted.
@@ -651,6 +815,8 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
         placementWaits = entries.placementWaits
         shelved = entries.shelved
         finished = entries.finished
+        finishedScope = entries.finishedScope
+        listedNotCounted = entries.listedNotCounted
     }
 
     func rows(_ tray: ActionTray) -> [Row] {
@@ -664,31 +830,30 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
         }
     }
 
-    /// The number its entry shows: its rows (shelved ones are not counted). Finished's is its rows nobody has opened yet
-    /// (fresh: the hub's `seen_at` before it finished), as the web's (#25668): finished work, never open work;
+    /// The phone counts the whole conversation history. Recent lists count only unseen completions (#25668).
     /// Summary's the hub's `entry_count` (0, no number, from a hub without it).
     func count(_ tray: ActionTray) -> Int {
         switch tray {
         case .summary: SummaryCard.count(summary)
         case .running: running.count + runningFolded
-        case .finished: finished.filter(\.fresh).count
+        case .finished: finishedScope == .conversation ? finished.count : finished.filter(\.fresh).count
+        case .needsYou: needsYou.filter { !listedNotCounted.contains($0.id) }.count
         default: rows(tray).count
         }
     }
 
     /// The entries the bar shows: hide empty 0-count summary entries (`needsYou`, `running`, `verify`) unless their
     /// tray is currently open so the collapsed bar never wastes vertical/horizontal space on empty zero chips;
-    /// `finished` appears only while its tray is open; `summary` appears when a summary card exists (or is open).
+    /// On iPhone the conversation's history stays accessible even after the last running task ends.
     func entries(open: ActionTray?, reading: Bool = false) -> [ActionTray] {
         ActionTray.allCases.filter {
             switch $0 {
             case .needsYou: !needsYou.isEmpty || open == .needsYou
             case .running:
-                // In the phone trial this tray is also the way back to finished or shelved work.
-                count(.running) > 0 || open == .running || (reading && (!finished.isEmpty || !shelved.isEmpty))
+                count(.running) > 0 || open == .running || (reading && (!shelved.isEmpty || offersFinishedLink(for: .running)))
             case .verify: !verify.isEmpty || open == .verify
             case .canWait: !canWait.isEmpty || open == .canWait
-            case .finished: open == .finished
+            case .finished: open == .finished || (finishedScope == .conversation && !finished.isEmpty)
             case .summary: summary != nil || open == .summary
             }
         }
@@ -696,7 +861,7 @@ nonisolated struct ActionTrayContent: Equatable, Sendable {
 
     /// Whether the open tray header offers a one-tap link into the 24-hour Finished list (never the summary's).
     func offersFinishedLink(for tray: ActionTray) -> Bool {
-        tray != .finished && tray != .summary && !finished.isEmpty
+        finishedScope == .recent && tray != .finished && tray != .summary && !finished.isEmpty
     }
 
     /// In Progress lists one row per group of related tasks (#25668, the web's since #25173): a subtask whose ancestor is
@@ -782,13 +947,15 @@ extension ActionTray {
         }
     }
 
-    var empty: String {
+    func empty(finishedScope: AssistantEntries.FinishedScope) -> String {
         switch self {
         case .needsYou: String(localized: "All Caught Up")
         case .running: String(localized: "Nothing in progress right now")
         case .verify: String(localized: "Nothing waiting for your verification [Action Bar]")
         case .canWait: String(localized: "Nothing deferred for the briefing [Action Bar]")
-        case .finished: String(localized: "Nothing finished in the last 24 hours")
+        case .finished: finishedScope == .conversation
+            ? String(localized: "No finished tasks yet")
+            : String(localized: "Nothing finished in the last 24 hours")
         case .summary: String(localized: "No summary yet. [Action Bar]")
         }
     }

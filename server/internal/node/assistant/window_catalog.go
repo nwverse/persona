@@ -9,24 +9,24 @@ import (
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 )
 
-// w122WindowCatalog caches a launcher's declared model windows. A failed
+// windowCatalog caches a launcher's declared model windows. A failed
 // read is cached as well, so a Codex without the debug subcommand is not
 // invoked on every recovery attempt.
-type w122WindowCatalog struct {
+type windowCatalog struct {
 	mu  sync.Mutex
 	at  map[string]time.Time
 	got map[string]map[string]int
 }
 
-// W122NewWindowCatalog builds an empty window catalog cache.
-func W122NewWindowCatalog() *w122WindowCatalog {
-	return &w122WindowCatalog{at: map[string]time.Time{}, got: map[string]map[string]int{}}
+// NewWindowCatalog builds an empty window catalog cache.
+func NewWindowCatalog() *windowCatalog {
+	return &windowCatalog{at: map[string]time.Time{}, got: map[string]map[string]int{}}
 }
 
 // Windows returns key's cached windows while fresh; otherwise it loads the
 // raw `codex debug models` output through load and parses it. The load/parse
 // error is returned alongside the (possibly nil) windows so the node can log.
-func (c *w122WindowCatalog) Windows(key string, now time.Time, ttl time.Duration, load func() ([]byte, error)) (map[string]int, error) {
+func (c *windowCatalog) Windows(key string, now time.Time, ttl time.Duration, load func() ([]byte, error)) (map[string]int, error) {
 	c.mu.Lock()
 	if at, ok := c.at[key]; ok && !now.Before(at) && now.Sub(at) < ttl {
 		w := maps.Clone(c.got[key])

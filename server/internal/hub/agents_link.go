@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -14,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
 	"github.com/nwverse/persona/server/internal/hub/startplan"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -104,19 +102,6 @@ func (h *Hub) managerConnected() {
 	}
 }
 
-// requireStartCapability keeps the ordinary startup wait and distinguishes an offline manager from an older one.
-func (h *Hub) requireStartCapability(w http.ResponseWriter, ctx context.Context, owner, capability string) bool {
-	if !h.waitManagerOf(ctx, owner) {
-		callErrNoRequest(w, errManagerOffline)
-		return false
-	}
-	if !h.managerCan(owner, capability) {
-		writeErrCode(w, http.StatusConflict, "manager_outdated", i18n.Err("assistant-execution.err_start_manager_outdated"))
-		return false
-	}
-	return true
-}
-
 // Capture capability and connection together. A status update can change either
 // while an HTTP request is in flight.
 func (h *Hub) startConnection(owner, capability string) (*busConn, bool) {
@@ -156,7 +141,7 @@ func (h *Hub) reserveExecutionPool(ctx context.Context, owner string, req proto.
 	}
 	var re *rpc.Error
 	if errors.As(err, &re) && re.Code == assistantwire.CodeBadRequest {
-		err = &startRefused{re.Message}
+		err = &startplan.Refused{Message: re.Message}
 	}
 	return out.Result, out.ReservationID, assistantOffline(err)
 }
@@ -224,7 +209,7 @@ func (h *Hub) attachSessionLinks(ctx context.Context, owner, machineID, sessionI
 
 // agentStartParams selects the protocol once, on the connection that will take
 // the request. The manager cannot replace the admitted input in a typed plan.
-func (h *Hub) agentStartParams(ctx context.Context, owner string, m *Machine, p sessionStartRequest, params map[string]any, nameFrom string, start assistantwire.StartKey) (note string, results *busConn, err error) {
+func (h *Hub) agentStartParams(ctx context.Context, owner string, m *Machine, p startplan.Request, params map[string]any, nameFrom string, start assistantwire.StartKey) (note string, results *busConn, err error) {
 	if !h.waitManagerOf(ctx, owner) {
 		return "", nil, errManagerOffline
 	}
@@ -286,17 +271,12 @@ func (h *Hub) agentStartParams(ctx context.Context, owner string, m *Machine, p 
 	var re *rpc.Error
 	switch {
 	case errors.As(err, &re) && re.Code == assistantwire.CodeBadRequest:
-		return "", nil, &startRefused{re.Message}
+		return "", nil, &startplan.Refused{Message: re.Message}
 	case errors.Is(err, errBusOffline):
 		return "", nil, fmt.Errorf("%s: %w", m.cfg.ID, errManagerOffline)
 	}
 	return note, results, err
 }
-
-// startRefused is the manager's refusal of a start (the request itself is wrong: 400).
-type startRefused struct{ msg string }
-
-func (e *startRefused) Error() string { return e.msg }
 
 // applyResumeLauncher adds "New agent"'s launcher and model to p, a message that resumes sid on m (the manager's
 // agents.resume_params: asked with no params, what it answers goes over p's). Without the manager nothing is added:

@@ -9,7 +9,7 @@ import { chatLines, mergeItems, segments, type ChatLine } from "../../lib/turns"
 import { emptyTaskIndex } from "../../lib/tasks";
 import type { Item, Machine } from "../../lib/types";
 import { ChatContext } from "./chat-context";
-import { ChatLineView } from "./Lines";
+import { ChatLineView, preloadBackgroundRoundSummary } from "./Lines";
 import SupervisionInput from "./SupervisionInput";
 import { preloadWorkDetails } from "./WorkGroup";
 
@@ -66,7 +66,7 @@ let scope: string;
 let n = 0;
 
 // an opened summary's rows load on demand (#43969)
-beforeAll(() => preloadWorkDetails());
+beforeAll(() => Promise.all([preloadWorkDetails(), preloadBackgroundRoundSummary()]));
 beforeEach(async () => {
   await initI18n("zh-Hans");
   host = document.createElement("div");

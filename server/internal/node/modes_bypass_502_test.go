@@ -11,6 +11,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -31,7 +33,7 @@ func httpStatusForRPC(err error) (int, string) {
 // switches directly without restarting.
 func TestBypassDiscoversLiveProcessViaPaneProcessesAndSwitchesDirectly(t *testing.T) {
 	n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-	n.hooks = newHookTurns()
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 	run := withProcesses(t)
 	run(4101, true)
 
@@ -81,7 +83,7 @@ func TestBypassDiscoversLiveProcessViaPaneProcessesAndSwitchesDirectly(t *testin
 func TestBypassDiscoversLiveProcessViaPaneProcessesAndQueuesRestart(t *testing.T) {
 	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-	n.hooks = newHookTurns()
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 	run := withProcesses(t)
 	run(4102, true)
 
@@ -123,7 +125,7 @@ func TestBypassDiscoversLiveProcessViaPaneProcessesAndQueuesRestart(t *testing.T
 // (HTTP 409 via apierr.Call), never an uncoded HTTP 502.
 func TestBypassUnknownProcessReturnsCoded409Not502(t *testing.T) {
 	n, _, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-	n.hooks = newHookTurns()
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 	err := pick(t, n, map[string]any{"permission_mode": proto.ModeBypass})
 	if err == nil {
 		t.Fatal("expected refusal when Claude process is unknown")
@@ -167,7 +169,7 @@ func TestCursorPaneGetsNoModeKeys(t *testing.T) {
 	f.reset()
 	for _, picked := range []struct{ mode, effort string }{{mode: "acceptEdits"}, {mode: proto.ModeBypass}, {effort: "high"}, {mode: "plan", effort: "high"}} {
 		err := setModes(t, n, id, picked.mode, picked.effort)
-		if got := drove(f); rpcCode(err) != proto.CodeModesUnsupported || len(got) != 0 {
+		if got := drove(f); runtimeextras.RPCCode(err) != proto.CodeModesUnsupported || len(got) != 0 {
 			t.Fatalf("%+v: %v, want %s with nothing driven: %q", picked, err, proto.CodeModesUnsupported, got)
 		}
 	}
@@ -176,7 +178,7 @@ func TestCursorPaneGetsNoModeKeys(t *testing.T) {
 // One listing without the agent's row is not an exit: the pane counts as stopped only once its shell is back in front.
 func TestOneMissingRowIsNotAnExit(t *testing.T) {
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-	n.hooks = newHookTurns()
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 	front := func(name string) {
 		f.reply("pane.process_info", map[string]any{"process_info": map[string]any{"foreground_processes": []any{map[string]any{"pid": 999999, "name": name}}}})
 	}

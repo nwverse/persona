@@ -17,8 +17,9 @@ func PreserveWritablePlanTask(stageReadOnly, taskReadonly bool) bool {
 
 // SkipReadonlyStageConfirmation reports whether a Stage 0 read-only plan preview should not overwrite
 // a writable role-pipeline task's persisted permission fields during owner Start confirmation.
-func SkipReadonlyStageConfirmation(pipelineEnabled, taskReadonly bool, previewEffective string) bool {
-	return pipelineEnabled && !taskReadonly && previewEffective == proto.ModePlan
+// The mode a reading stage starts in, plan or another, is never the later stages'.
+func SkipReadonlyStageConfirmation(pipelineEnabled, taskReadonly, readingStage bool, previewEffective string) bool {
+	return pipelineEnabled && !taskReadonly && (readingStage || previewEffective == proto.ModePlan)
 }
 
 // AgentEmitter emits (machine, session) pairs linked to a to-do.
@@ -59,9 +60,10 @@ func ResolveAutonomousStagePermission(
 //     bypassPermissions or when the caller ceiling is full and neither the plan nor a prior writer restricts it.
 //   - When no prior writer has run yet (no bypass custody, no restricted custody) and no plan/caller boundary
 //     restricts writes: if the global permission tier is Full access (bypassPermissions) and the caller has
-//     full capability without guest/outward/inbox/taint restrictions, return ("", "") when the target role sets
-//     an explicit lower PermissionMode (so launch resolution respects the role's ceiling without escalating it),
-//     or return (bypassPermissions, full) when no lower role PermissionMode restricts it.
+//     full capability without guest/outward/inbox/taint restrictions (eligible owner channels cleared via ownerChannel=true),
+//     return ("", "") when the target role sets an explicit lower PermissionMode (so launch resolution respects
+//     the role's ceiling without escalating it), or return (bypassPermissions, full) when no lower role
+//     PermissionMode restricts it.
 //   - Otherwise fail closed to ("", "workspace") so restricted contexts, non-full tiers, unread/ambiguous plans,
 //     explicitly restricted plans, or restricted prior writers can never silently escalate.
 func StagePermissionDecision(

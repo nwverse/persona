@@ -101,7 +101,7 @@ func (s *Service) InboxTaskSources(ctx context.Context, ids []assistantwire.Exte
 	if err := s.inboxReady(ctx); err != nil {
 		return nil, taskapp.ErrInboxUnavailable
 	}
-	s.inboxOrganizer().Restore(ctx, inboxTaskIDs(ids))
+	s.inboxOrganizer().Restore(ctx, inboxreconcile.InboxTaskIDs(ids))
 	items := make([]taskapp.InboxSource, 0, len(ids))
 	for _, id := range ids {
 		if it, ok := s.inbox.ItemCopy(string(id)); ok && !it.VisibilityExcluded {
@@ -115,10 +115,6 @@ func (s *Service) InboxTaskSources(ctx context.Context, ids []assistantwire.Exte
 		}
 	}
 	return items, nil
-}
-
-func inboxTaskIDs(ids []assistantwire.ExternalInboxItemID) []string {
-	return inboxreconcile.InboxTaskIDs(ids)
 }
 
 // FileTaskInbox uses Inbox's regular filing and rollback path, with an exact archive credential for Undo.
@@ -182,7 +178,7 @@ func (s *Service) SyncInboxTaskLink(ctx context.Context, item assistantwire.Exte
 
 func (s *Service) inboxReconcileTools(ctx context.Context, machine, session string) []proto.Tool {
 	start, identified, pending := s.startingToolCatalog(ctx, machine, session)
-	if machine == "" || session == "" || pending && (!identified || start.Origin() == conversationhistory.OriginInbox) || s.isPageRoutineConversation(ctx, machine, session) || s.isGuest(ctx, machine, session) || s.isInboxModelCall(ctx, machine, session, "") {
+	if machine == "" || session == "" || pending && (!identified || start.Origin() == conversationhistory.OriginInbox) || s.isPageRoutineConversation(ctx, machine, session) || s.isGuest(ctx, machine, session) || s.inboxAccess().IsModelCall(ctx, machine, session, "") {
 		return nil
 	}
 	return localizedMCPTools(toolsNamed([]string{inboxreconcile.ToolName}), s.toolLanguage(ctx))

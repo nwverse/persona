@@ -29,7 +29,7 @@ func (h *Hub) forwardModelSwitchAll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) forwardManagerModelWrite(w http.ResponseWriter, r *http.Request, capability string) {
-	if !userDeviceWrite(principalOf(r.Context())) && (!legacyAppOwner(r.Context()) || forwardedLocal(r)) {
+	if !principalOf(r.Context()).facts().UserDeviceWrite() && (!legacyAppOwner(r.Context()) || forwardedLocal(r)) {
 		writeErr(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
 		return
 	}
@@ -96,7 +96,7 @@ type settingsCopyAdmission struct {
 }
 
 func (h *Hub) forwardSettingsCopy(w http.ResponseWriter, r *http.Request) {
-	if !userDeviceWrite(principalOf(r.Context())) && (!legacyAppOwner(r.Context()) || forwardedLocal(r)) {
+	if !principalOf(r.Context()).facts().UserDeviceWrite() && (!legacyAppOwner(r.Context()) || forwardedLocal(r)) {
 		writeErr(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
 		return
 	}

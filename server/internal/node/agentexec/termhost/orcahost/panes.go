@@ -132,7 +132,7 @@ func (h *Host) CloseSlot(ctx context.Context, slot string) error {
 			delete(h.made, key)
 			delete(h.launches, key)
 			h.clearFallbackLocked(key)
-			h.local.ForgetOwner(key)
+			h.probes.ForgetOwner(key)
 		}
 	}
 	for key := range h.fallback {

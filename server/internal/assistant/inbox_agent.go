@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/feed"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/access"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
@@ -98,11 +99,11 @@ func (s *Service) handPass(ctx context.Context) {
 	}
 	cfg := fullCfg.Agent
 	policy := record.CompileReplyPolicy(fullCfg.ReplyPolicy)
-	s.quarantineInboxVisibility(ctx, fullCfg.Visibility)
+	s.inboxAccess().Quarantine(ctx, fullCfg.Visibility)
 	if inboxsend.IsLegacyReplyPolicyConfig(fullCfg.ReplyPolicy) {
 		// The legacy pass classifies every actionable row before passHook. The compiled schema keeps upstream's narrower
 		// queue pass below; running both would classify a failed snapshot twice before the queue gate can release it.
-		s.classifyInboxReplyPolicies(ctx, fullCfg.ReplyPolicy)
+		s.inbox.replyPolicy.ClassifyPending(ctx, fullCfg.ReplyPolicy)
 	}
 	b := &s.inbox
 	s.forwardInboxToTodos(ctx)
@@ -119,7 +120,7 @@ func (s *Service) handPass(ctx context.Context) {
 	s.sweepInboxAgents(ctx, cfg, now)
 	clearInboxDebouncesForCfg(ctx, s, cfg, now)
 	checkInboxAutoAgents(ctx, s, now, false)
-	s.gateReplyPolicyQueue(ctx, policy, now.Add(-inboxreconcile.AgentMaxAge(cfg.MaxAgeHours)))
+	s.inbox.replyPolicy.GateQueue(ctx, policy, now.Add(-inboxreconcile.AgentMaxAge(cfg.MaxAgeHours)))
 	// The legacy queue gate runs in startInboxAgents below; filter escalated rows under b.mu while escalating so held/blocked
 	// items stay out of task judging and supervision without racing concurrent inbox writes.
 	escalated, taskWrites := b.escalateWithPolicyAndDebounce(now.Add(-inboxreconcile.AgentMaxAge(cfg.MaxAgeHours)), now, policy, fullCfg.ReplyPolicy, cfg)
@@ -183,7 +184,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 	}
 	// Tests and internal callers may start a queue pass without a preceding handPass. Apply the same fresh visibility
 	// configuration as reply-policy admission, so a newly listed stored chat cannot start or keep an AI session.
-	s.quarantineInboxVisibility(ctx, fullCfg.Visibility)
+	s.inboxAccess().Quarantine(ctx, fullCfg.Visibility)
 	clearInboxDebouncesForCfg(ctx, s, fullCfg.Agent, now, only...)
 	var among func(id, last string) bool
 	if len(only) > 0 {
@@ -216,7 +217,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		// captured in the prompt.
 		first, hidden := r.FirstMessage(ctx, ledger.NewReplyRules(jobCfg.ReplyPolicy, jobCfg.Visibility), turnDraftSeq, turnDraftSeqErr == nil, filedSince)
 		if hidden {
-			s.quarantineInboxVisibility(ctx, jobCfg.Visibility)
+			s.inboxAccess().Quarantine(ctx, jobCfg.Visibility)
 		}
 		if first == nil {
 			continue
@@ -227,7 +228,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		promptAgent.ResponseTier = string(item.ResponseTier)
 		promptAgent.ReplyPolicy = record.ReplyPolicyApplies(jobCfg.ReplyPolicy, item)
 		promptAgent.AutoStartAgent, promptAgent.AutoStartDelayMinutes, promptAgent.AutoStartDelaySeconds = inboxautoagent.PromptAutoStartDelayForTier(jobCfg.Agent, first.AutoAgent(), item.ResponseTier, now, loc)
-		styleTarget := b.ownerStyleTargetLocked(item)
+		styleTarget := access.TargetLocked(b.sources, item)
 		styleTarget.TargetLang = outboundvoice.InferTargetLang(item.Context, item.Summary, item.Title, item.Agent.Task)
 		var richSnap inboxcontext.ItemSnapshot
 		if allowKBContext {
@@ -319,7 +320,7 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 	}
 	authorized, visibilityDenied := r.Allowed(cfg, freshCfg.Agent, ledger.NewReplyRules(freshCfg.ReplyPolicy, freshCfg.Visibility))
 	if visibilityDenied {
-		s.quarantineInboxVisibility(ctx, freshCfg.Visibility)
+		s.inboxAccess().Quarantine(ctx, freshCfg.Visibility)
 	}
 	if !authorized {
 		return "", "", errInboxStartAuthorization
@@ -378,7 +379,7 @@ func tryReuseInboxChatSession(
 		func(cand inboxautoagent.ReusableChatSession) (bool, bool) {
 			t := r.TakeOver(cand, cfg, freshCfg.Agent, ledger.NewReplyRules(freshCfg.ReplyPolicy, freshCfg.Visibility))
 			if t.Hidden() {
-				s.quarantineInboxVisibility(ctx, freshCfg.Visibility)
+				s.inboxAccess().Quarantine(ctx, freshCfg.Visibility)
 			}
 			prevItem = t.From()
 			return prevItem.ID() != "", t.Refused()
@@ -501,7 +502,7 @@ func (s *Service) twinPlace(sessionID string, twin bool) (p assistantwire.TonePl
 	if !known {
 		return p, first, false, busy
 	}
-	return ownerstyle.TonePlace(s.inbox.ownerStyleTargetLocked(&it)), it.Agent.ToneCard, true, false
+	return ownerstyle.TonePlace(access.TargetLocked(s.inbox.sources, &it)), it.Agent.ToneCard, true, false
 }
 
 // inboxDraftWait bounds how long a draft waits for its agent's start to record the conversation (agentStarting).
@@ -585,7 +586,7 @@ func (s *Service) inboxRetryRoutes() {
 			apierr.Write(w, http.StatusForbidden, errAnswerOnly)
 			return
 		}
-		if !inboxItemUp(s, w, r) {
+		if !s.inboxAccess().ItemUp(w, r) {
 			return
 		}
 		it, status, code, err := s.retryInboxHandling(r.Context(), r.PathValue("id"))

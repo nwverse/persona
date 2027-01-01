@@ -314,6 +314,10 @@ func TestPhoneToolsPersist(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer database.Close()
+	// Other socket tests persist registrations into the same test database.
+	if err := database.TruncateForTest(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	h := newTestHub(t)
 	h.store = database
 	tools := []proto.Tool{{Name: "phone_device_info", Description: "info", InputSchema: json.RawMessage(`{"type":"object"}`)}}

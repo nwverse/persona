@@ -34,13 +34,17 @@ export function useSubtaskPreview({ kind, status, enabled }: {
     stop();
     timer.current = window.setTimeout(() => setOpen(false), 150);
   };
+  const phase = status?.phase;
   const running = kind === "running";
-  const starting = status?.phase === "starting";
-  const badge = running ? (starting ? "starting" : "running") : "deferred";
+  const starting = phase === "starting";
+  const queued = phase === "queued";
+  const badge = running ? (starting || queued ? phase : "running") : "deferred";
   const count = running ? (status?.activeCount ?? 0) : (status?.deferred ?? 0);
-  const title = running
-    ? t(starting ? "sidebar.subtask_starting_count" : "sidebar.subtask_running_count", { count })
-    : `${t("assistant-tasks.tray_can_wait")} ${count}`;
+  const title = !running
+    ? `${t("assistant-tasks.tray_can_wait")} ${count}`
+    : queued
+      ? `${t("lib-state-labels.queued")} ${count}`
+      : t(starting ? "sidebar.subtask_starting_count" : "sidebar.subtask_running_count", { count });
   const onAnchorPointerEnter = (event: ReactPointerEvent<HTMLSpanElement>) => {
     if (event.pointerType === "touch") return;
     event.stopPropagation();
@@ -80,7 +84,7 @@ export function useSubtaskPreview({ kind, status, enabled }: {
       >
         {kind === "running" ? (
           <>
-            <SubtaskRunMark starting={running && starting} />
+            <SubtaskRunMark starting={running && starting} queued={running && queued} />
             {count}
           </>
         ) : (
