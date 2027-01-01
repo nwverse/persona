@@ -160,6 +160,12 @@ internal object NativeBridge {
     /** Host/debug tool replay only. Failure is empty, unlike JSON null, an empty subject or an empty list. */
     @JvmStatic external fun projectToolNames(input: String): String
 
+    /** Host/debug only. A successful result includes lang (possibly null) and all three translation offers. */
+    @JvmStatic external fun projectReplyLanguage(input: String): String
+
+    /** Host/debug only. Straight sRGB RGBA8 in, JSON seed string out. Invalid buffers return an empty string. */
+    @JvmStatic external fun projectLookColors(rgba: ByteArray): String
+
     /** Off-thread host/debug replays only. A non-null empty string signals failure, not JSON null, false or []. */
     @JvmStatic external fun projectNavigation(input: String): String
 

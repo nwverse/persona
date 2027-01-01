@@ -164,13 +164,13 @@ function ensureProjectionTargetsAttached(): void {
 }
 
 // Probe each optional export separately. An older module can throw on lookup as well as on call.
-function displayReplay(available: () => boolean, project: (input: string) => string): ((input: string) => string) | undefined {
+function displayReplay<I>(available: () => boolean, project: (input: I) => string): ((input: I) => string) | undefined {
   try {
     if (!available()) return undefined;
   } catch (_) {
     return undefined;
   }
-  return (input: string): string => {
+  return (input: I): string => {
     try {
       return project(input);
     } catch (_) {
@@ -195,6 +195,10 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectTokenCount(input));
   hooks.coreProjectToolNames = displayReplay(() => typeof native.coreProjectToolNames === 'function',
     (input: string): string => native.coreProjectToolNames(input));
+  hooks.coreProjectReplyLanguage = displayReplay(() => typeof native.coreProjectReplyLanguage === 'function',
+    (input: string): string => native.coreProjectReplyLanguage(input));
+  hooks.coreProjectLookColors = displayReplay(() => typeof native.coreProjectLookColors === 'function',
+    (rgba: Uint8Array): string => native.coreProjectLookColors(rgba));
   hooks.coreProjectNavigation = displayReplay(() => typeof native.coreProjectNavigation === 'function',
     (input: string): string => native.coreProjectNavigation(input));
   hooks.coreProjectUsageWindows = displayReplay(() => typeof native.coreProjectUsageWindows === 'function',
@@ -414,6 +418,8 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectCountsViews) names.push('coreProjectCountsViews');
   if (hooks.coreProjectTokenCount) names.push('coreProjectTokenCount');
   if (hooks.coreProjectToolNames) names.push('coreProjectToolNames');
+  if (hooks.coreProjectReplyLanguage) names.push('coreProjectReplyLanguage');
+  if (hooks.coreProjectLookColors) names.push('coreProjectLookColors');
   if (hooks.coreProjectNavigation) names.push('coreProjectNavigation');
   if (hooks.coreProjectUsageWindows) names.push('coreProjectUsageWindows');
   if (hooks.coreProjectAgentNames) names.push('coreProjectAgentNames');

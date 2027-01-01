@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `recents`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `recents`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -140,6 +140,7 @@ emulator results never fill the physical-device column.
 | `model_names` / `file_kinds` | [164 model operations](../../spec/fixtures/model-names/README.md), [208 extensions in two spellings and 10 plain files](../../spec/fixtures/file-kinds/README.md), rejection and bounded matrices | All 590, debug/test only | All 590, independent C11 client | | All 590 through both the helper and registered hooks | Export and declaration checked, module not loaded | Android Debug compares model operations; HarmonyOS reuses validated model results only. File kinds remain replay-only (#52423, #52492) | No device run |
 | `counts_views` / `token_count` | [14 kept-view events](../../spec/fixtures/counts/README.md#kept-views), [26 labels](../../spec/fixtures/token-count/README.md), malformed requests and bounded matrices | All 40, debug/test only | All 40, independent C11 client | | All 40 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52479) | No device run |
 | `tool_names` | [81 shared tool call cases](../../spec/fixtures/tool-names/README.md), malformed requests and bounded matrices | All 81 and a Kotlin differential, debug/test only | All 81, independent C11 client | | All 81 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52404) | No device run |
+| `reply_language` / `look_colors` | [22 replies](../../spec/fixtures/reply-language/README.md), [five PNGs](../../spec/fixtures/look-colors/README.md), malformed inputs and bounded matrices | All 27 and 66 Kotlin offers, debug/test only | All 27, independent C11 client | | All 27 through the helper and registered hooks | Exports and declarations checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52572) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `stream_chunks` / `stream_repair` | Split 21; repair covers fence, table, final-marker, inline, math-end and plain-open-fence source-derived assertions | Split 21; repair 21 fence + 6 end, 22 table + 15 end, 14 final-marker, 51 explicit inline + 13 boundary, 6 explicit math end + 57 boundary expectations and 342 mixed-reply prefixes; plain fence 5 explicit + 31 boundary | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split 21 on macOS; repair not implemented | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split NAPI unexecuted; repair and plain-fence NAPI exports committed, real NAPI not executed | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -792,6 +793,46 @@ than graphemes, uses scalar formatting for nested negative zero and large intege
 built-ins and whitespace differently. ArkTS uses the inner server of a relay for its browser labels. Neither
 reader is changed. Run `scripts/ci/core.sh` at the repository root and `./gradlew :core:rustcore:test` in `android/`.
 
+## Reply language and avatar seed (#52572)
+
+For native maintainers comparing existing readers offline. These synchronous projections run off the UI thread.
+They neither replace the node's `text_lang` on live replies nor change a client's image pipeline.
+
+- `reply_language` takes `{text, full_size?}` and returns `{lang, offer}` with all three keys (`zh-Hans`, `en`, `ja`).
+  `full_size` must fit the node's nonnegative signed 64-bit byte count. As in `transcript.Unclipped`, only a
+  positive size removes the last clip note. `textlang.Of` samples the first
+  8 KiB at a UTF-8 boundary. Fences, code spans, link targets and tags are removed before address-like runs.
+  Han and kana count individually, Latin by word. The leader needs twice the other units combined. Six or more
+  Han and kana give Japanese at 20% kana or above, Chinese below 10%. English needs four Latin words, at least
+  two common words and a common-word share of at least 20%. No decision returns `lang: null` with all offers true.
+  The script ranges follow the server's Unicode 17.0, including the letter and digit additions to the locked
+  Unicode 16 category table. Compare the first hyphen-separated subtag without regard to case, as on Web and Apple.
+  Android and HarmonyOS also trim and split on underscores. A future family such as `fr` compared with `fr-CA`
+  would hide the button on Web; the typed native reader keeps it for an unknown family on either side.
+- `look_colors` takes **bytes**, not a JSON array or an encoded image. Pass a nonempty whole number of straight
+  sRGB RGBA8 pixels, at most 1,048,576 (one 1024-square still crop). The first pass selects a peak in 36 hue bins,
+  favoring the lowest tied index. The second counts channel values in the peak and its two circular neighbors.
+  Taking the lower median in each 256-value histogram needs no per-pixel allocation. The JSON string `"#787878"`
+  is a valid sparse crop, not the response to a partial pixel. Web ignores trailing bytes and has no crop-size
+  guard in its pixel function; the native boundary rejects empty, misaligned and over-budget buffers.
+
+Rust, C11, host JNI and the ArkTS host check [the ordered cases](tests/reply_language_look_colors_manifest.json).
+PNG decoding is test-only: Python 3 standard-library zlib for Rust and the ArkTS host, system zlib for the
+independent Linux C11 client, and ImageIO for the JVM. The C ABI returns an empty owned buffer on failure,
+JNI a non-null empty string, and NAPI an error. Android Release exports none of these C or JNI functions.
+`coreProjectReplyLanguage` and `coreProjectLookColors` are optional. The ArkTS helpers use a caller-supplied
+pure TypeScript fallback on absence, failure or unusable output. The host uses the Rust helper, not a device module.
+
+The bounded tests cover 56,056 language mixtures and 12,776 filter and hue cases. The optional
+[differential](tests/reply_language_look_colors_differential.mjs) adds the fixtures, prose probes and 2,048
+mixed samples per domain. It calls the Go node and hub functions via a test overlay, then Web's `offersTranslation`
+on the Go languages and `extractLookColor` on the same bytes. Run from `native/app-core` with the Go toolchain
+required by `server/go.mod` (Unicode 17.0), Node.js 24 and the locked Web dependencies installed:
+
+```sh
+cargo test --locked -p persona-core --test reply_language_look_colors differential_against_go_and_web -- --ignored --nocapture
+```
+
 ## Android comparisons and HarmonyOS consumers (#52150)
 
 Android Debug builds opt in with `-Ppersona.projections=shadow`. The Kotlin results stay authoritative. All
@@ -1021,6 +1062,7 @@ snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 
 `persona_core_project_file_kinds` for 426 filename results including explicit null colors,
 `persona_core_project_counts_views` for 14 transitions and `persona_core_project_token_count` for 26 labels,
 `persona_core_project_tool_names` for all 81 tool display results,
+`persona_core_project_reply_language` for 22 replies and `persona_core_project_look_colors` for five decoded PNGs,
 `persona_core_project_inbox` for 65 item, list and bar results, `persona_core_project_sidebar_chats` for the 39 sidebar
 snapshots, `persona_core_project_fold_changes` and `persona_core_project_fold_sources` for the 13 and 11 work
 summaries (including swapped-manifest controls), `persona_core_project_side_fold` for all 15 inventories and pages,
@@ -1052,8 +1094,8 @@ inputs and the executable stay under the ignored `native/app-core/target/` direc
 Android's `:core:rustcore` tests build a host copy of
 the library and replay the same continuity, transport, sort, Needs You, entries, triage, sidebar chats, session search,
 chat search, Inbox, fold changes and sources, deep links, side fold, card actions, background folds, model names,
-file kinds, link classification, permission titles, kept views, token counts, tool names, state and static-turn fixtures through the real JNI
-binding. `StateBindingFixtureTest` (#9691) compares the exact two `session_state` and eleven `hub_state` complete
+file kinds, link classification, permission titles, kept views, token counts, tool names, reply language, avatar seeds,
+state and static-turn fixtures through the real JNI binding under CheckJNI. `StateBindingFixtureTest` (#9691) compares the exact two `session_state` and eleven `hub_state` complete
 expected objects through `NativeBridge.projectState`. The pure fixture adapter in `persona_core::state` is shared with
 the ArkTS host helper; no second state machine, persisted client state or production adapter is introduced. The JNI
 entry is debug/test-only and excluded from the Release Android export. The
@@ -1330,12 +1372,12 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectEntries`, `coreProjectTriage`, `coreProjectSidebarChats`, `coreProjectFoldChanges`, `coreProjectFoldSources`,
 `coreProjectBackgroundFold`, `coreProjectSessionSearch`, `coreProjectChatSearch`,
 `coreProjectInbox`, `coreProjectDeepLinks`, `coreProjectSideFold`, `coreProjectCardActions`, `coreProjectLinkRouting`,
-`coreProjectPermissionTitle`, `coreProjectModelNames`, `coreProjectFileKinds`, `coreProjectToolNames`, `coreProjectAnswer`,
-`coreDisplayAnswer`, `coreProjectMarkdown`,
+`coreProjectPermissionTitle`, `coreProjectModelNames`, `coreProjectFileKinds`, `coreProjectToolNames`,
+`coreProjectReplyLanguage`, `coreProjectLookColors`, `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
 `coreProjectViewedImages` (#9577), `coreProjectRecents` (#9584), `coreProjectTaskIndex` and `coreProjectTurns`; their
-generated declarations are checked for drift. `coreDisplayAnswer` takes a bare option label, while the others take
-JSON documents.
+generated declarations are checked for drift. `coreDisplayAnswer` takes a bare option label and `coreProjectLookColors`
+takes a straight RGBA8 `Uint8Array`; the other projections take JSON documents.
 `harmony/tests/core-host/recents.test.mjs` (#9584) replays all 11 conversation and 10 setup fixture cases through the
 real `recents` host dispatcher, comparing complete expected objects and exact manifests. The fixture supplies the shown
 operation's existing-key list in place of a persistence closure; no storage, clock or production adapter is introduced.

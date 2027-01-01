@@ -174,7 +174,7 @@ func (n *Node) startingSessionHoldAfter(id string, stoppedAt int64) bool {
 	n.mu.Lock()
 	proc := n.processes.Has(id)
 	n.mu.Unlock()
-	if _, live := n.agent(id); proc || live || n.externalStarts.has(id) || n.starts.get(id) != nil ||
+	if _, live := n.agent(id); proc || live || n.processes.ExternalStartPending(id) || n.starts.get(id) != nil ||
 		n.startsBegun.Within(id, time.Now(), n.startWait(), stoppedAt) {
 		return true
 	}

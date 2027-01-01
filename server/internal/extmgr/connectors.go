@@ -159,7 +159,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		moveCall = newMailMoveCall()
 		ctx = context.WithValue(ctx, mailMoveKey{}, moveCall)
 	}
-	class := connectorApprovalDecisionClass(name, args)
+	class := outwardwrite.ApprovalDecisionClass(name, args)
 	privacyReview, privacyChecked, screenedText, argsText := false, false, "", ""
 	screenPrivacy := func(ctx context.Context, text string) bool {
 		if text == "" || h.opts.Assistant == nil || (privacyChecked && text == screenedText) {
@@ -179,7 +179,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		return privacyReview
 	}
 	if class == proto.DecisionOutward {
-		argsText = connectorPrivacyText(args)
+		argsText = outwardwrite.ArgsPrivacyText(args)
 		ctx = connector.WithOutboundPreviewCheck(ctx, func(ctx context.Context, preview *proto.ApprovalMessagePreview) bool {
 			return screenPrivacy(ctx, outwardwrite.ConnectorPrivacyText(argsText, preview))
 		})
@@ -220,7 +220,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		Kind: proto.IxPermission, ToolName: name, Summary: summary, Format: prep.Format(), ToolInput: prep.Input(),
 		SessionTitle: "Persona", Cwd: cwd,
 		DecisionClass: class, OutwardWrite: class == proto.DecisionOutward, Private: privacyReview || files,
-		MessagePreview: preview, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
+		OutboundReviewState: prep.OutboundReviewState(), MessagePreview: preview, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
 	}
 	ix.EnforceMessagePreviewReviewFloor()
 	var followRule connector.UserRule
@@ -232,7 +232,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		yes := true
 		ix.AlwaysLabel, ix.AlwaysHonored = clubFollowAlwaysLabel, &yes
 	} else if !workspace && !files {
-		ix.AutoAllowOptions = h.autoAllowOptions(ctx, by, name, prep.Input(), privacyReview)
+		ix.AutoAllowOptions = h.autoAllowOptions(ctx, by, name, prep.Input(), privacyReview, ix)
 	}
 	moveSummary := ""
 	if moveCall != nil {
@@ -357,36 +357,6 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		prep.Discard()
 	}
 	return waitRes
-}
-
-func connectorPrivacyText(args json.RawMessage) string {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(args, &fields) != nil {
-		return ""
-	}
-	var parts []string
-	for _, key := range []string{"subject", "title", "body", "text", "html", "message", "content", "comment"} {
-		if raw := fields[key]; len(raw) > 0 {
-			var value string
-			if json.Unmarshal(raw, &value) != nil {
-				value = string(raw) // also screen structured connector message payloads
-			}
-			parts = append(parts, value)
-		}
-	}
-	return strings.Join(parts, "\n")
-}
-
-// connectorApprovalDecisionClass stamps genuine external connector writes with their owner decision class
-// while leaving explicit local maintenance operations (InternalMaintenanceApproval) untagged for supervisor routing.
-func connectorApprovalDecisionClass(name string, input json.RawMessage) proto.DecisionClass {
-	if proto.InternalMaintenanceApproval(proto.Interaction{Kind: proto.IxPermission, ToolName: name, ToolInput: input}) {
-		return ""
-	}
-	if class := proto.ConnectorVerbDecisionClass(connector.WriteVerb(name)); class.Valid() {
-		return class
-	}
-	return proto.DecisionOutward
 }
 
 func (h *Manager) connectorRoutes(api *http.ServeMux) {

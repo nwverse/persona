@@ -583,7 +583,7 @@ func TestBatchWaitersNotDeclinedWhenLeaderAutoConfirms(t *testing.T) {
 				close(leaderInDescribe)
 				<-releaseLeader
 			}
-			return Action{Name: name}, "Write " + name, &AutoConfirmGrant{
+			return Action{Name: name, OutboundReviewState: proto.OutboundReviewStateExternalOperationComplete}, "Write " + name, &AutoConfirmGrant{
 				Token:     "tok-valid-123",
 				ExpiresAt: now.Add(30 * time.Second),
 			}, nil

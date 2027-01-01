@@ -15,7 +15,7 @@ import (
 // themselves, never a decoded copy.
 func init() {
 	nodeRPC(proto.MethodSecretStage, func(n *Node, _ context.Context, params json.RawMessage) (any, error) {
-		return secrets.Process().Answer(params, n.handsOn != nil)
+		return secrets.Process().Answer(params, n.processes.Resident() != nil)
 	})
 	nodeRPC(proto.MethodSecretRun, func(n *Node, ctx context.Context, params json.RawMessage) (any, error) {
 		return secrets.Run(ctx, n.home, params)

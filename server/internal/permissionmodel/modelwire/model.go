@@ -104,11 +104,27 @@ type TriggerPolicy struct {
 	ExternalAllowedActions []string             `json:"external_allowed_actions,omitempty"`
 }
 
-// TriggerContext describes one request's origin for rule matching.
+// ContentProvenance names where the content an action acts on came from: owner-authored content, trusted
+// internal content (for example an owner-configured automation's own output), or untrusted external content
+// (inbox messages, web pages, external mail, third-party extension results). The empty value is unspecified and
+// keeps the legacy trigger-source behavior for callers that predate content provenance.
+type ContentProvenance string
+
+// Content provenance values.
+const (
+	ProvenanceUnspecified       ContentProvenance = ""
+	ProvenanceOwner             ContentProvenance = "owner"
+	ProvenanceTrusted           ContentProvenance = "trusted"
+	ProvenanceUntrustedExternal ContentProvenance = "untrusted_external"
+)
+
+// TriggerContext describes one request's origin for rule matching and its content provenance for the trigger
+// trust ceiling.
 type TriggerContext struct {
-	Source TriggerSource
-	RuleID RuleID
-	Origin string
+	Source     TriggerSource
+	RuleID     RuleID
+	Origin     string
+	Provenance ContentProvenance
 }
 
 // WorkspaceTier is Track 1's three-tier workspace and device authority.
@@ -294,6 +310,7 @@ type SubDomain string
 
 // Sub-domain values for action descriptors.
 const (
+	SubWorkspaceDevice        SubDomain = "workspace_device"
 	SubMoneySpending          SubDomain = "money_spending"
 	SubHealthPrivacy          SubDomain = "health_privacy"
 	SubSpeakingAsOwner        SubDomain = "speaking_as_owner"
@@ -332,6 +349,16 @@ const (
 	TargetKindGeneric       TargetKind = "generic"
 )
 
+// ToolSourceClass names the tool registry a capability descriptor belongs to.
+type ToolSourceClass string
+
+// Tool source classes.
+const (
+	ToolSourceBuiltin   ToolSourceClass = "builtin"
+	ToolSourceExtension ToolSourceClass = "extension"
+	ToolSourceDispatch  ToolSourceClass = "dispatch"
+)
+
 // TargetInfo is the normalized target metadata an action carries or an extractor returns.
 type TargetInfo struct {
 	Target          string
@@ -355,6 +382,23 @@ type ActionDescriptor struct {
 	TargetKind      TargetKind
 	TargetMetadata  string
 	TargetExtractor TargetExtractor
+}
+
+// ToolCapability is one tool registry entry: its source class and the declarative action descriptor the evaluator
+// uses. ProducesUntrustedData marks a tool whose result is third-party content.
+type ToolCapability struct {
+	Source                ToolSourceClass
+	Descriptor            ActionDescriptor
+	ProducesUntrustedData bool
+}
+
+// ExtensionToolMeta is the manifest metadata an extension mcp_tools item declares: access (read, write or mixed),
+// optional audience, optional sensitivity and whether the tool returns third-party content.
+type ExtensionToolMeta struct {
+	Access       string
+	Audience     string
+	Sensitivity  string
+	ExternalData bool
 }
 
 // Outcome is one evaluator verdict, ordered from least to most restrictive.
@@ -419,6 +463,10 @@ const (
 	ReasonDenyInheritedCeiling             ReasonCode = "deny_inherited_ceiling_clamped"
 	ReasonDenyAgentBrowserUnregistered     ReasonCode = "deny_agent_browser_unregistered_action"
 	ReasonDenyAgentBrowserBlocked          ReasonCode = "deny_agent_browser_blocked_action"
+	ReasonDenyUnregisteredTool             ReasonCode = "deny_unregistered_tool"
+	ReasonDenyInvalidToolDescriptor        ReasonCode = "deny_invalid_tool_descriptor"
+	ReasonDenyInvalidProvenance            ReasonCode = "deny_invalid_provenance"
+	ReasonConfirmExternalUntrustedAction   ReasonCode = "confirm_external_untrusted_action"
 )
 
 // EvalRequest is one deterministic evaluation request.

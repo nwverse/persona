@@ -69,6 +69,8 @@ SIGNATURES = {
     "coreProjectCountsViews": [("input", "string")],
     "coreProjectTokenCount": [("input", "string")],
     "coreProjectToolNames": [("input", "string")],
+    "coreProjectReplyLanguage": [("input", "string")],
+    "coreProjectLookColors": [("rgba", "Uint8Array")],
     "coreProjectNavigation": [("input", "string")],
     "coreProjectUsageWindows": [("input", "string")],
     "coreProjectAgentNames": [("input", "string")],

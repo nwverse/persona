@@ -113,7 +113,7 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 
 		n.mu.Lock()
 		got := n.processes.Session(sid)
-		rec := n.recoveries().Of(sid)
+		rec := n.processes.Recoveries().Of(sid)
 		n.mu.Unlock()
 		if got != p || rec == nil {
 			t.Fatalf("process or recovery dropped during active recovery: proc=%v rec=%v", got != nil, rec != nil)

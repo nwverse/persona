@@ -17,7 +17,7 @@ func (c codexCLI) rewindsRow(s *proto.Session, st record.View, pass *listRound) 
 func (c codexCLI) rewindAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
 	n := c.n
 	defer n.assistantExec().Life().Take(id)()
-	p, err := n.recoveries().ForRewind(&n.processes, id)
+	p, err := n.processes.Recoveries().ForRewind(&n.processes, id)
 	if err != nil {
 		return nil, err
 	}

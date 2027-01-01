@@ -95,7 +95,7 @@ func (b *Book) HandBack(id, machine, session string, presence *Presence, now tim
 
 func (b *Book) ClaimQuestion(native, captured proto.Interaction, now time.Time) bool {
 	dialog := captured.Dialog
-	if dialog == nil || !native.IsNativeCodexQuestion() {
+	if dialog == nil || len(dialog.Options) == 0 || !native.IsNativeCodexQuestion() {
 		return false
 	}
 	visible := func(text string) string {

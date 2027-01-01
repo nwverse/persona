@@ -1615,7 +1615,16 @@ func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 	}
 	// guessedOff: the retry asks for thinking off in the caller's place; these are the caller's own settings.
 	var guessedOff *[2]bool
+	var execCfg Config
+	origOnConfig := req.OnConfig
+	req.OnConfig = func(cfg Config) {
+		execCfg = cfg
+		if origOnConfig != nil {
+			origOnConfig(cfg)
+		}
+	}
 	for attempt := 0; ; attempt++ {
+		execCfg = c.cfg
 		r, err := c.Chat(ctx, req)
 		if err != nil && guessedOff != nil && offGuessRefused(err) {
 			// The upstream took the caller's request and refused only the guess: ask once more as the caller did,
@@ -1623,6 +1632,7 @@ func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 			logf("ai: upstream refused thinking off on the retry (%s); retrying once with the caller's settings", LogReason(err))
 			req.DisableThinking, req.thoughtThrough = guessedOff[0], guessedOff[1]
 			guessedOff = nil
+			execCfg = c.cfg
 			r, err = c.Chat(ctx, req)
 		}
 		if err != nil {
@@ -1643,9 +1653,11 @@ func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 			return uerr
 		}
 		if err == ErrUnterminated && !r.Truncated {
-			if alt, aerr := tolerantFirstObject(r.Text); aerr == nil && unmarshalReply([]byte(alt), out) == nil {
-				return nil
+			if alt, aerr := tolerantFirstObject(r.Text); aerr == nil {
+				return unmarshalReply([]byte(alt), out)
 			}
+			logUnterminatedJSON(cmp.Or(execCfg.API, c.cfg.API), cmp.Or(r.Model, execCfg.Model, c.cfg.Model), req.MaxTokens, req.DisableThinking, r)
+			return err
 		}
 		if !r.Truncated {
 			return err
@@ -2139,16 +2151,24 @@ func closesJSONString(data []byte, quoteAt int, inKey bool, stack []jsonFrame, a
 // escape JSON lacks (#2151: \' as JavaScript and Python write a quote, a lone backslash as in a Windows path), a
 // control character written as it is (#4872: the line breaks of a summary in paragraphs, a tab), or an unescaped
 // interior double quote inside a string. Those are repaired only when the object does not parse as it is, so valid
-// JSON is never touched; when the repair does not help, the first error stands, as it is the one that says what the
-// model wrote.
+// JSON is never touched; when the repaired JSON parses cleanly and fails with a non-syntax decode error (such as a
+// type mismatch), that decode error is returned, and when the repaired JSON still has a syntax error, the first error
+// stands as it is the one that says what the model wrote.
 func unmarshalReply(data []byte, out any) error {
 	err := json.Unmarshal(data, out)
 	var syntax *json.SyntaxError
 	if err == nil || !errors.As(err, &syntax) {
 		return err
 	}
-	if fixed, changed := fixEscapes(data); changed && json.Unmarshal(fixed, out) == nil {
-		return nil
+	if fixed, changed := fixEscapes(data); changed {
+		ferr := json.Unmarshal(fixed, out)
+		if ferr == nil {
+			return nil
+		}
+		var fixedSyntax *json.SyntaxError
+		if !errors.As(ferr, &fixedSyntax) {
+			return ferr
+		}
 	}
 	return err
 }
