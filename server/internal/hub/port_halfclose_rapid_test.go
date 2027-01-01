@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -106,6 +107,7 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 		clientChunks := rapid.SliceOfN(rapid.SliceOfN(rapid.Byte(), 1, 64), 0, 4).Draw(t, "clientChunks")
 		serverChunks := rapid.SliceOfN(rapid.SliceOfN(rapid.Byte(), 1, 64), 0, 4).Draw(t, "serverChunks")
 		serverFirst := rapid.Bool().Draw(t, "serverFirst")
+		serverClosesWrite := rapid.Bool().Draw(t, "serverClosesWrite")
 		mode := rapid.SampledFrom([]string{
 			"graceful",
 			"duplicate_eof",
@@ -135,8 +137,12 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 		}
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/ws-fsm" {
+				http.NotFound(w, r)
+				return
+			}
 			defer handlerOnce.Do(func() { close(handlerDone) })
-			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			c, transportErr, err := acceptPortWebSocket(w, r, &websocket.AcceptOptions{
 				InsecureSkipVerify: true,
 				Subprotocols:       []string{portHalfCloseSubprotocol},
 			})
@@ -151,7 +157,7 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 			conn = newWSHalfCloseConn(ctx, c, cancel, func(error) {
 				aborted.Store(true)
 				_ = conn.Close()
-			})
+			}, transportErr)
 			defer conn.wait()
 			defer conn.Close()
 
@@ -193,7 +199,7 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 
 			go func() {
 				defer wg.Done()
-				// Exercise concurrent server writes even under violation/abort modes (do not pause writes).
+				// Exercise concurrent server writes and both CloseWrite orderings even under violation modes.
 				select {
 				case <-serverWriteGate:
 				case <-ctx.Done():
@@ -206,10 +212,7 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 						return
 					}
 				}
-				// In post-EOF violation/premature-close modes, only omit CloseWrite when no server chunks
-				// completed before violation so watchAfterEOF exercises active-response abort; otherwise
-				// allow server writes to run freely and only close gracefully in graceful mode.
-				if mode == "duplicate_eof" || mode == "binary_after_eof" || mode == "premature_close_after_eof" {
+				if mode != "graceful" && !serverClosesWrite {
 					<-ctx.Done()
 					return
 				}
@@ -231,7 +234,8 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{
+		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/ws-fsm", &websocket.DialOptions{
+			HTTPClient:   srv.Client(),
 			Subprotocols: []string{portHalfCloseSubprotocol, "binary"},
 		})
 		if err != nil {
@@ -325,25 +329,46 @@ func TestPortHalfCloseWebSocketFSMRapid(t *testing.T) {
 				t.Fatalf("client data mismatch: got %x, want %x", gotClientData.Bytes(), wantClientData.Bytes())
 			}
 		} else {
-			if !aborted.Load() {
+			if !serverClosesWrite && !aborted.Load() {
 				t.Fatalf("mode=%s: expected protocol violation / premature close to abort", mode)
 			}
 			if mode == "invalid_control" || mode == "oversized_control" || mode == "premature_close_before_eof" {
 				if gotClientEOF.Load() {
 					t.Fatalf("mode=%s: violation must never be treated as graceful client EOF", mode)
 				}
+				if !aborted.Load() {
+					t.Fatalf("mode=%s: pre-EOF violation must always abort", mode)
+				}
 			}
 		}
 	})
 }
 
-// TestPortHalfCloseBackpressureCancelRapid exercises cancellation while a half-closed streams.Mux +
-// wsHalfCloseConn pair is stalled on the real 512 KiB stream credit window (peer stops reading after client EOF),
-// verifying bounded abort teardown, zero leaked streams, and closed underlying connections.
+type countingHalfCloseConn struct {
+	streams.HalfCloseConn
+	readBytes *atomic.Int64
+	onRead    func(total int64)
+}
+
+func (c *countingHalfCloseConn) Read(p []byte) (int, error) {
+	n, err := c.HalfCloseConn.Read(p)
+	if n > 0 {
+		total := c.readBytes.Add(int64(n))
+		if c.onRead != nil {
+			c.onRead(total)
+		}
+	}
+	return n, err
+}
+
+// TestPortHalfCloseBackpressureCancelRapid explicitly withholds stream.ack from nodeMux and waits
+// on a deterministic barrier proving nodeMux has filled the 512 KiB window and already read the next
+// chunk (blocking in streams.go:305 s.inflight+n > window) before cancelling, then asserts the blocked
+// upstream write returns a non-timeout error, the underlying WS closes, and both muxes drain to zero.
 func TestPortHalfCloseBackpressureCancelRapid(t *testing.T) {
+	const streamWindow = 512 << 10
 	rapid.Check(t, func(t *rapid.T) {
-		// Exceed the 512 KiB streams.Mux window so the sender actually hits window backpressure.
-		totalBytes := rapid.IntRange(600<<10, 800<<10).Draw(t, "totalBytes")
+		chunkSize := rapid.IntRange(16<<10, 64<<10).Draw(t, "chunkSize")
 		abortBy := rapid.SampledFrom([]string{"client_close_now", "client_post_eof_violation", "hub_ctx_cancel"}).Draw(t, "abortBy")
 
 		rpcCtx, rpcCancel := context.WithCancel(context.Background())
@@ -351,7 +376,43 @@ func TestPortHalfCloseBackpressureCancelRapid(t *testing.T) {
 		h2nR, h2nW := io.Pipe()
 		n2hR, n2hW := io.Pipe()
 		hubPeer, nodePeer := rpc.New("h", h2nW), rpc.New("n", n2hW)
-		hubMux, nodeMux := streams.New(hubPeer.Notify), streams.New(nodePeer.Notify)
+
+		var nodeSentBytes atomic.Int64
+		var nodeReadBytes atomic.Int64
+		backpressured := make(chan struct{})
+		var bpOnce sync.Once
+		checkBackpressured := func() {
+			// streams.Mux reads up to 32 KiB per chunk and blocks at streams.go:305 when
+			// inflight+n > 512 KiB. With all stream.ack withheld, once nodeConn has read >512 KiB
+			// and sent bytes are in [480 KiB, 512 KiB], s.read() is deterministically blocked on
+			// the 512 KiB credit window.
+			sent := nodeSentBytes.Load()
+			if nodeReadBytes.Load() > streamWindow && sent >= streamWindow-(32<<10) && sent <= streamWindow {
+				bpOnce.Do(func() { close(backpressured) })
+			}
+		}
+
+		// Withhold stream.ack from hub -> node so nodeMux is guaranteed to hit the 512 KiB credit window.
+		hubMux := streams.New(func(event string, params any) error {
+			if event == streams.EventAck {
+				return nil
+			}
+			return hubPeer.Notify(event, params)
+		})
+		nodeMux := streams.New(func(event string, params any) error {
+			err := nodePeer.Notify(event, params)
+			if err == nil && event == streams.EventData {
+				raw, _ := json.Marshal(params)
+				var msg struct {
+					Data []byte `json:"data"`
+				}
+				if json.Unmarshal(raw, &msg) == nil {
+					nodeSentBytes.Add(int64(len(msg.Data)))
+					checkBackpressured()
+				}
+			}
+			return err
+		})
 		hubPeer.OnEvent = func(e string, p json.RawMessage) { hubMux.Event(e, p) }
 		nodePeer.OnEvent = func(e string, p json.RawMessage) { nodeMux.Event(e, p) }
 		var rpcWG sync.WaitGroup
@@ -373,32 +434,48 @@ func TestPortHalfCloseBackpressureCancelRapid(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Node side: loopback TCP pair where upstream waits for client EOF, then floods >512 KiB while
-		// the WebSocket client deliberately stops reading to force streams.Mux window backpressure.
 		ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer ln.Close()
 		_ = ln.SetDeadline(time.Now().Add(5 * time.Second))
-		nodeConn, err := net.DialTCP("tcp", nil, ln.Addr().(*net.TCPAddr))
+		rawNodeConn, err := net.DialTCP("tcp", nil, ln.Addr().(*net.TCPAddr))
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer nodeConn.Close()
-		upstream, err := ln.AcceptTCP()
-		if err != nil {
-			t.Fatal(err)
+		defer rawNodeConn.Close()
+		var upstream *net.TCPConn
+		for {
+			c, err := ln.AcceptTCP()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.RemoteAddr().String() == rawNodeConn.LocalAddr().String() {
+				upstream = c
+				break
+			}
+			_ = c.Close()
 		}
 		defer upstream.Close()
 		_ = upstream.SetDeadline(time.Now().Add(5 * time.Second))
+		nodeConn := &countingHalfCloseConn{
+			HalfCloseConn: rawNodeConn,
+			readBytes:     &nodeReadBytes,
+			onRead:        func(int64) { checkBackpressured() },
+		}
 		nodeMux.StartHalfClose(streamID, nodeConn, true)
 
 		handlerDone := make(chan struct{})
+		var handlerDoneOnce sync.Once
 		handlerReady := make(chan context.CancelFunc, 1)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			defer close(handlerDone)
-			c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			if r.URL.Path != "/ws-bp" {
+				http.NotFound(w, r)
+				return
+			}
+			defer handlerDoneOnce.Do(func() { close(handlerDone) })
+			c, transportErr, err := acceptPortWebSocket(w, r, &websocket.AcceptOptions{
 				InsecureSkipVerify: true,
 				Subprotocols:       []string{portHalfCloseSubprotocol},
 			})
@@ -412,7 +489,7 @@ func TestPortHalfCloseBackpressureCancelRapid(t *testing.T) {
 			defer reqCancel()
 			ctx, done := context.WithCancel(reqCtx)
 			defer done()
-			conn := newWSHalfCloseConn(ctx, c, done, func(err error) { hubMux.Abort(streamID, err) })
+			conn := newWSHalfCloseConn(ctx, c, done, func(err error) { hubMux.Abort(streamID, err) }, transportErr)
 			defer conn.wait()
 			defer conn.Close()
 			hubMux.StartHalfClose(streamID, conn, false)
@@ -426,7 +503,8 @@ func TestPortHalfCloseBackpressureCancelRapid(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{
+		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/ws-bp", &websocket.DialOptions{
+			HTTPClient:   srv.Client(),
 			Subprotocols: []string{portHalfCloseSubprotocol, "binary"},
 		})
 		if err != nil {
@@ -445,19 +523,44 @@ func TestPortHalfCloseBackpressureCancelRapid(t *testing.T) {
 			t.Fatalf("upstream read: %q, %v", got, err)
 		}
 
-		// Flood >512 KiB from upstream while client stops reading WebSocket frames so credit window saturates.
+		// Continuously write from upstream with all stream.ack withheld until abort tears down the socket;
+		// once nodeMux blocks at the 512 KiB window, loopback TCP buffers fill and upstream.Write stays blocked.
 		upstreamDone := make(chan error, 1)
+		chunk := bytes.Repeat([]byte("A"), chunkSize)
 		go func() {
-			_, err := upstream.Write(bytes.Repeat([]byte("A"), totalBytes))
-			upstreamDone <- err
+			for {
+				if _, err := upstream.Write(chunk); err != nil {
+					upstreamDone <- err
+					return
+				}
+			}
 		}()
 
-		// Trigger cancellation / violation while backpressured.
+		// Deterministic barrier: wait until nodeMux has sent the full 512 KiB window AND read the next
+		// chunk from nodeConn (proving s.read() is blocked at streams.go:305 s.inflight+n > window).
+		select {
+		case <-backpressured:
+		case err := <-upstreamDone:
+			t.Fatalf("upstream write failed early before hitting window backpressure: %v (sent=%d read=%d)",
+				err, nodeSentBytes.Load(), nodeReadBytes.Load())
+		case <-time.After(3 * time.Second):
+			t.Fatalf("did not reach 512 KiB backpressure barrier (sent=%d read=%d hub=%d node=%d)",
+				nodeSentBytes.Load(), nodeReadBytes.Load(), hubMux.Len(), nodeMux.Len())
+		}
+		select {
+		case err := <-upstreamDone:
+			t.Fatalf("upstream write should still be blocked under window backpressure, got %v", err)
+		default:
+		}
+
+		// Trigger cancellation / violation while deterministically blocked on window backpressure.
 		switch abortBy {
 		case "client_close_now":
 			_ = ws.CloseNow()
 		case "client_post_eof_violation":
-			_ = ws.Write(ctx, websocket.MessageText, []byte(portHalfCloseEOFMessage))
+			if err := ws.Write(ctx, websocket.MessageText, []byte(portHalfCloseEOFMessage)); err != nil {
+				t.Fatalf("write post-EOF violation under backpressure: %v", err)
+			}
 		case "hub_ctx_cancel":
 			reqCancel()
 		}
@@ -468,7 +571,10 @@ func TestPortHalfCloseBackpressureCancelRapid(t *testing.T) {
 			t.Fatalf("abortBy=%s: hub handler deadlocked under window backpressure", abortBy)
 		}
 		select {
-		case <-upstreamDone:
+		case writeErr := <-upstreamDone:
+			if writeErr == nil || errors.Is(writeErr, context.DeadlineExceeded) || errors.Is(writeErr, os.ErrDeadlineExceeded) {
+				t.Fatalf("abortBy=%s: expected non-timeout error from blocked upstream write, got %v", abortBy, writeErr)
+			}
 		case <-time.After(3 * time.Second):
 			t.Fatalf("abortBy=%s: upstream write remained blocked after backpressure abort", abortBy)
 		}
@@ -481,6 +587,18 @@ func TestPortHalfCloseBackpressureCancelRapid(t *testing.T) {
 		}
 		if hubMux.Len() != 0 || nodeMux.Len() != 0 {
 			t.Fatalf("abortBy=%s: leaked streams hub=%d node=%d", abortBy, hubMux.Len(), nodeMux.Len())
+		}
+		if abortBy != "client_close_now" {
+			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer rcancel()
+			for {
+				if _, _, err := ws.Read(rctx); err != nil {
+					if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+						t.Fatalf("abortBy=%s: expected closed client websocket, got timeout %v", abortBy, err)
+					}
+					break
+				}
+			}
 		}
 	})
 }
