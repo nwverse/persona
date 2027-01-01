@@ -23,9 +23,9 @@ const v06FixtureToday = "2026-10-25"
 
 func v06Evidence() []entry.Evidence {
 	return []entry.Evidence{
-		{Source: entry.SrcAssistant, Ref: "chats/persona-1", Day: "2026-10-05", Role: "user", Authority: entry.AuthDirectSelfCorrection, Quote: "Check primary logs first"},
-		{Source: entry.SrcAsk, Ref: "asks/card-2", Day: "2026-10-14", Role: "user", Authority: entry.AuthDirectSelfStatement, Quote: "Verify logs before reporting"},
-		{Source: entry.SrcAgent, Ref: "agents/sess-3", Day: "2026-10-22", SessionClass: entry.SessionDirectHuman, Role: "user", Quote: "Check source records first"},
+		{Source: entry.SrcAssistant, Ref: "chats/persona-1", Day: "2026-10-05", Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection, Quote: "Check primary logs first"},
+		{Source: entry.SrcAsk, Ref: "asks/card-2", Day: "2026-10-14", Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement, Quote: "Verify logs before reporting"},
+		{Source: entry.SrcAgent, Ref: "agents/sess-3", Day: "2026-10-22", Who: entry.WhoSelf, SessionClass: entry.SessionDirectHuman, Role: "user", Authority: entry.AuthDirectSelfStatement, Quote: "Check source records first"},
 	}
 }
 
@@ -75,7 +75,8 @@ func buildV06FixtureDir(t *testing.T) string {
 	ls.Rules["lr-prop-a"] = &ledger.LedgerRule{
 		ID: "lr-prop-a", Kind: ledger.KindRule, Scope: "global", Text: "Verify jar labels before stocking pantry shelves",
 		Status: ledger.StatusProposed, Origin: ledger.OriginExtracted, EvidenceIDs: []string{"i-a"}, EvidenceCount: 3,
-		DistinctDays: []string{"2026-10-05"}, FirstSeen: "2026-10-05", LastEvidenceAt: "2026-10-22",
+		PermissionPolarity: ledger.PermissionRestrictOrVerify,
+		DistinctDays:       []string{"2026-10-05"}, FirstSeen: "2026-10-05", LastEvidenceAt: "2026-10-22",
 	}
 	ls.Rules["lr-hard-a"] = &ledger.LedgerRule{
 		ID: "lr-hard-a", Kind: ledger.KindRule, Scope: "global", Text: "Never fake jam labels when the printer fails",
@@ -403,7 +404,8 @@ func TestStandingAutoPromoteSwitch(t *testing.T) {
 		s.Rules["lr-prop-a"] = &ledger.LedgerRule{
 			ID: "lr-prop-a", Kind: ledger.KindRule, Scope: "global", Text: "Verify jar labels before stocking pantry shelves",
 			Status: ledger.StatusProposed, Origin: ledger.OriginExtracted, EvidenceIDs: []string{"i-a"}, EvidenceCount: 3,
-			DistinctDays: []string{"2026-10-05"}, HydratedDays: []string{"2026-10-05", "2026-10-14", "2026-10-22"},
+			PromotionBasis: &ledger.PromotionBasis{ISOWeeks: 3, SceneTypes: []string{entry.SceneAssistantChat, entry.SceneDecisionCard}, QuoteIDs: []string{"i-a"}, Method: ledger.PromotionMethod1107Strict},
+			DistinctDays:   []string{"2026-10-05"}, HydratedDays: []string{"2026-10-05", "2026-10-14", "2026-10-22"},
 			HydratedWeeks:      []string{"2026-W41", "2026-W42", "2026-W43"},
 			HydratedSceneTypes: []string{entry.SceneAssistantChat, entry.SceneDecisionCard},
 			FirstSeen:          "2026-10-05", LastEvidenceAt: "2026-10-22",
@@ -414,6 +416,7 @@ func TestStandingAutoPromoteSwitch(t *testing.T) {
 			EvidenceCount: 4, DistinctDays: []string{"2026-10-05"}, HydratedDays: []string{"2026-10-05", "2026-10-14", "2026-10-22"},
 			HydratedWeeks:      []string{"2026-W41", "2026-W42", "2026-W43"},
 			HydratedSceneTypes: []string{entry.SceneAssistantChat, entry.SceneHumanSession},
+			PromotionBasis:     &ledger.PromotionBasis{ISOWeeks: 3, SceneTypes: []string{entry.SceneAssistantChat, entry.SceneHumanSession}, QuoteIDs: []string{"i-h"}, Method: ledger.PromotionMethod1107Strict},
 			ViolationCount:     2, ViolationDays: []string{"2026-10-20", "2026-10-22"},
 			ViolationEvents: []ledger.SightingEvent{{ID: "vh1", Day: "2026-10-20"}, {ID: "vh2", Day: "2026-10-22"}},
 			RecentViol14d:   2, FirstSeen: "2026-10-05", LastEvidenceAt: "2026-10-22", LastViolationAt: "2026-10-22",
@@ -531,12 +534,16 @@ func TestWritePoliciesMatchInitializeManifest(t *testing.T) {
 	var actions []string
 	for _, p := range c.WritePolicies {
 		actions = append(actions, p.Action)
-		if p != (policy{Action: p.Action, Reversible: true, ResourceArg: "rulebook", Ledger: "rulebook"}) {
+		if p.Action == "enkeep_correction_decide" {
+			if !p.Reversible || p.ResourceArg != "" || p.Ledger != "" {
+				t.Errorf("correction policy %+v must be reversible without a managed rulebook ledger", p)
+			}
+		} else if p != (policy{Action: p.Action, Reversible: true, ResourceArg: "rulebook", Ledger: "rulebook"}) {
 			t.Errorf("policy %+v is not {reversible, rulebook, rulebook}", p)
 		}
 	}
 	sort.Strings(actions)
-	if want := []string{"enkeep_rule_import", "enkeep_rule_retire", "enkeep_rule_upsert"}; !reflect.DeepEqual(actions, want) {
+	if want := []string{"enkeep_correction_decide", "enkeep_rule_import", "enkeep_rule_retire", "enkeep_rule_upsert"}; !reflect.DeepEqual(actions, want) {
 		t.Fatalf("write_policies actions = %v, want %v", actions, want)
 	}
 
@@ -573,15 +580,17 @@ func TestWritePoliciesMatchInitializeManifest(t *testing.T) {
 		if err := json.Unmarshal(raw, &sch); err != nil {
 			t.Fatal(err)
 		}
-		if sch.Properties["rulebook"]["type"] != "string" {
-			t.Errorf("%s has no top-level string rulebook argument", act)
-		}
-		required := false
-		for _, r := range sch.Required {
-			required = required || r == "rulebook"
-		}
-		if !required {
-			t.Errorf("%s does not require rulebook", act)
+		if act != "enkeep_correction_decide" {
+			if sch.Properties["rulebook"]["type"] != "string" {
+				t.Errorf("%s has no top-level string rulebook argument", act)
+			}
+			required := false
+			for _, r := range sch.Required {
+				required = required || r == "rulebook"
+			}
+			if !required {
+				t.Errorf("%s does not require rulebook", act)
+			}
 		}
 	}
 	hasScope := false

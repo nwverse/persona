@@ -5,17 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// standbyAway is what standby says it cannot do.
-const standbyAway = "the manager is not connected to this computer"
 
 // standbyHold is how long after the manager went away hooks that wait on the phone are told to retry.
 var standbyHold = 10 * time.Minute
@@ -92,7 +92,7 @@ func (s *standby) serve(ctx context.Context, c net.Conn) {
 			_, _ = r.ReadByte()
 			cancel()
 		}()
-		resp, postWrite, _ := handleBundleSockRequest(ctx, s.reload, req)
+		resp, postWrite, _ := s.reload.bundleUpdate().HandleSock(ctx, req.Kind, req.Input)
 		b, _ := json.Marshal(resp)
 		if written, err := c.Write(append(b, '\n')); err == nil && written == len(b)+1 && postWrite != nil {
 			postWrite()
@@ -106,7 +106,7 @@ func (s *standby) serve(ctx context.Context, c net.Conn) {
 // answer is standby's reply to req (one line on the socket, what a Node would answer when it could).
 func (s *standby) answer(req sockRequest) any {
 	if strings.HasPrefix(req.Kind, "net.") {
-		return standbyNetAnswer(req.Kind)
+		return netdiag.StandbyNetAnswer(req.Kind, identity.HomeDir())
 	}
 	switch req.Kind {
 	case "hook":
@@ -126,19 +126,15 @@ func (s *standby) answer(req sockRequest) any {
 	case "hook.decided":
 		return map[string]any{"ok": true, "standby": true}
 	case "ping": // which program and build answer, as a Node's does: persona-link node switch waits for it
-		return map[string]any{"ok": true, "standby": true, "program": residentProgram.Load(), "version": residentVersion.Load(), "pid": pidPayload()}
+		return map[string]any{"ok": true, "standby": true, "program": residentProgram.Load(), "version": residentVersion.Load(), "pid": os.Getpid()}
 	case "ask":
 		if req.Attempt != "" && s.holding() {
 			return nodeclient.AskReply{Retry: true}
 		}
-		return nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: standbyAway}
+		return nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: netdiag.ManagerAway}
 	case "notify":
-		var nr nodeclient.NotifyRequest
-		if json.Unmarshal(req.Input, &nr) != nil {
-			return nodeclient.NotifyReply{Error: "bad request"}
-		}
-		if strings.TrimSpace(nr.Title) == "" && strings.TrimSpace(nr.Body) == "" {
-			return nodeclient.NotifyReply{Error: "the notification is empty"}
+		if problem := hooks.NoticeProblem(req.Input); problem != "" {
+			return nodeclient.NotifyReply{Error: problem}
 		}
 		if err := s.keep("notify", req); err != nil {
 			return nodeclient.NotifyReply{Error: "could not keep it for the manager: " + err.Error()}
@@ -146,11 +142,11 @@ func (s *standby) answer(req sockRequest) any {
 		return nodeclient.NotifyReply{Queued: true}
 	case "mcp.tools": // an older `personad mcp` (no away_ok): what a node says when it cannot reach its manager
 		if !req.AwayOK {
-			return map[string]any{"tools": []proto.Tool{}, "error": standbyAway}
+			return map[string]any{"tools": []proto.Tool{}, "error": netdiag.ManagerAway}
 		}
 	case "mcp.call":
 		if !req.AwayOK {
-			return proto.TextResult("Persona hub error: "+standbyAway+"; the call was not run", true)
+			return proto.TextResult("Persona hub error: "+netdiag.ManagerAway+"; the call was not run", true)
 		}
 	}
 	return map[string]any{"away": true} // the client takes it for no node (nodeclient.dial)

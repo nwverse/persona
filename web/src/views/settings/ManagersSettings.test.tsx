@@ -176,7 +176,7 @@ describe("设置 › 助手", () => {
     expect(host.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it("新建：起名字 → 安装码和命令，能复制", async () => {
+  it("新建：起名字 → 命令置顶在安装码之前，多条命令用复数说明", async () => {
     await render();
     await answer(0, ROSTER);
     await click(button("新建助手"));
@@ -190,12 +190,39 @@ describe("设置 › 助手", () => {
       expires_at: soon(10),
       commands: { service: "curl -fsSL <hub 地址>/i/mi_abc | sh", docker: "docker run … mi_abc" },
     });
-    expect(text()).toContain("安装「书房」");
-    expect(text()).toContain("mi_abc");
-    expect(text()).toContain("作为服务安装");
-    expect(text()).toContain("使用 Docker");
-    expect(text()).toMatch(/\d:\d\d 后过期/);
+    const dialogText = document.querySelector('[role="dialog"]')?.textContent ?? "";
+    expect(dialogText).toContain("安装「书房」");
+    expect(dialogText).toContain("mi_abc");
+    expect(dialogText).toContain("直接运行安装");
+    expect(dialogText).toContain("用 Docker 运行");
+    expect(dialogText).toContain("运行其中一条命令");
+    expect(dialogText).toMatch(/\d:\d\d 后过期/);
+    const codes = [...document.querySelectorAll('[role="dialog"] code')].map((el) => el.textContent);
+    expect(codes).toEqual(["curl -fsSL <hub 地址>/i/mi_abc | sh", "docker run … mi_abc", "mi_abc"]);
     expect(calls[2].path).toBe("/managers"); // the list again
+  });
+
+  it("新建：只有一条安装命令时命令置顶、用直白标题和单数说明", async () => {
+    await render();
+    await answer(0, ROSTER);
+    await click(button("新建助手"));
+    await type("书房");
+    await click(button("创建"));
+    await answer(1, {
+      manager: { id: "m-9", name: "书房", online: false, installing: soon(10) },
+      code: "mi_only",
+      expires_at: soon(10),
+      commands: { service: "curl -fsSL <hub 地址>/i/mi_only | sh" },
+    });
+    const dialogText = document.querySelector('[role="dialog"]')?.textContent ?? "";
+    expect(dialogText).toContain("在目标电脑运行以下命令安装");
+    expect(dialogText).not.toContain("直接运行安装");
+    expect(dialogText).not.toContain("用 Docker 运行");
+    expect(dialogText).not.toContain("其中一条");
+    expect(dialogText).toContain("安装完成后该助手将出现在列表中。安装码仅限使用一次。");
+    expect(dialogText).toMatch(/\d:\d\d 后过期/);
+    const codes = [...document.querySelectorAll('[role="dialog"] code')].map((el) => el.textContent);
+    expect(codes).toEqual(["curl -fsSL <hub 地址>/i/mi_only | sh", "mi_only"]);
   });
 
   it("没有命令的 hub：只给码和一句说明", async () => {
@@ -205,8 +232,14 @@ describe("设置 › 助手", () => {
     await type("书房");
     await click(button("创建"));
     await answer(1, { manager: { id: "m-9", name: "书房", online: false }, code: "mi_abc", expires_at: soon(10) });
-    expect(text()).not.toContain("作为服务安装");
-    expect(text()).toContain("使用此安装码安装助手");
+    const dialogText = document.querySelector('[role="dialog"]')?.textContent ?? "";
+    expect(dialogText).not.toContain("在目标电脑运行以下命令安装");
+    expect(dialogText).not.toContain("直接运行安装");
+    expect(dialogText).not.toContain("用 Docker 运行");
+    expect(dialogText).toContain("使用此安装码安装助手");
+    expect(dialogText).toMatch(/\d:\d\d 后过期/);
+    const codes = [...document.querySelectorAll('[role="dialog"] code')].map((el) => el.textContent);
+    expect(codes).toEqual(["mi_abc"]);
   });
 
   it("默认的不能删，说为什么；别的确认后删，hub 拒绝时说大白话", async () => {
@@ -383,5 +416,231 @@ describe("设置 › 助手", () => {
     await click(row("助手"));
     const dialog = [...document.body.querySelectorAll('[role="dialog"]')].at(-1);
     expect(dialog?.textContent).not.toContain("待空闲重启");
+  });
+});
+
+describe("ManagersSettings concurrency, out-of-order loads, and dialog fencing", () => {
+  it("drops stale out-of-order listManagers responses so older pushes never overwrite a newer roster", async () => {
+    await render();
+    await act(async () => listeners.get("managers")!({ type: "managers" }));
+    expect(calls).toHaveLength(2);
+
+    await answer(1, {
+      ...ROSTER,
+      managers: ROSTER.managers.map((m) => (m.id === "m-1" ? { ...m, name: "办公室" } : m)),
+    });
+    expect(row("办公室")).toBeDefined();
+
+    await answer(0, ROSTER);
+    expect(row("办公室")).toBeDefined();
+    expect(row("工作")).toBeUndefined();
+  });
+
+  it("prevents duplicate delete/renew submits and isolates ManagerDetail across switching open managers", async () => {
+    await render();
+    await answer(0, ROSTER);
+
+    await click(row("工作"));
+    await click(button("更换安装位置"));
+    const moveConfirm = [...document.body.querySelectorAll("button")].filter((b) => b.textContent?.trim() === "更换安装位置").at(-1)!;
+    await act(async () => {
+      moveConfirm.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      moveConfirm.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    const codeCalls = calls.filter((c) => c.path === "/managers/m-1/code");
+    expect(codeCalls).toHaveLength(1);
+
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await click(row("家里"));
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("家里");
+
+    await act(async () => codeCalls[0]!.resolve({ code: "mi_from_m1", expires_at: soon(10) }));
+    expect(text()).not.toContain("安装「家里」");
+    expect(text()).toContain("安装「工作」");
+
+    await click(button("完成"));
+    await click(row("工作"));
+    await click(button("设为默认"));
+    const patchM1 = calls.find((c) => c.path === "/managers/m-1" && c.method === "PATCH")!;
+    expect(patchM1).toBeDefined();
+    await click(button("完成"));
+    await click(row("家里"));
+    await act(async () => patchM1.reject(new ApiError(500, "m1-stale-error", { error: "m1-stale-error" })));
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("家里");
+    expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain("m1-stale-error");
+  });
+
+  it("preserves roster monotonicity, duplicate-submit guards, and dialog isolation across seeded interleavings", async () => {
+    const mulberry32 = (seed: number) => {
+      let state = seed >>> 0;
+      return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let value = state;
+        value = Math.imul(value ^ (value >>> 15), value | 1);
+        value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+        return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+
+    const hits = {
+      outOfOrderRosterDropped: 0,
+      duplicateMutationBlocked: 0,
+      switchedDialogWhilePending: 0,
+      staleDialogFailureSuppressed: 0,
+    };
+
+    for (let seed = 1; seed <= 16; seed++) {
+      const rng = mulberry32(seed * 2654435761);
+      calls.length = 0;
+      listeners.clear();
+
+      await render();
+      let rosterVer = 0;
+      let highestAppliedRosterVer = 0;
+      const pendingRosters: { idx: number; ver: number }[] = [{ idx: 0, ver: ++rosterVer }];
+      const pendingMutations: { idx: number; targetId: string; kind: "default" | "code" }[] = [];
+      let openManagerId: string | null = null;
+
+      const makeRoster = (ver: number) => ({
+        default: "assistant",
+        managers: [
+          { id: "assistant", name: "助手", online: true, default: true, builtin: true, host: "server", os: "linux", deploy: "child" },
+          { id: "m-1", name: `Work-v${ver}`, online: true, host: "MacBook", os: "darwin", deploy: "service" },
+          { id: "m-2", name: `Home-v${ver}`, online: false, host: "NAS", os: "linux", deploy: "docker" },
+        ],
+      });
+
+      const settleRoster = async (pIdx: number) => {
+        const [item] = pendingRosters.splice(pIdx, 1);
+        if (!item) return;
+        const stale = item.ver < highestAppliedRosterVer;
+        if (stale) hits.outOfOrderRosterDropped++;
+        await answer(item.idx, makeRoster(item.ver));
+        if (item.ver > highestAppliedRosterVer) highestAppliedRosterVer = item.ver;
+
+        const match = (host.textContent ?? "").match(/Work-v(\d+)/);
+        if (match) {
+          expect(Number(match[1]), `seed=${seed}: roster regressed`).toBeGreaterThanOrEqual(highestAppliedRosterVer);
+        }
+      };
+
+      await settleRoster(0);
+
+      for (let step = 0; step < 10; step++) {
+        const roll = rng();
+        if (roll < 0.28) {
+          const beforeLen = calls.length;
+          await act(async () => listeners.get("managers")!({ type: "managers" }));
+          await act(async () => listeners.get("managers")!({ type: "managers" }));
+          for (let i = beforeLen; i < calls.length; i++) {
+            if (calls[i]!.path === "/managers" && calls[i]!.method === "GET") {
+              pendingRosters.push({ idx: i, ver: ++rosterVer });
+            }
+          }
+          if (pendingRosters.length >= 2) {
+            pendingRosters.sort((a, b) => b.ver - a.ver);
+            await settleRoster(0);
+            if (pendingRosters.length > 0) await settleRoster(pendingRosters.length - 1);
+          }
+        } else if (roll < 0.62) {
+          const targetId = rng() < 0.5 ? "m-1" : "m-2";
+          const prefix = targetId === "m-1" ? "Work-v" : "Home-v";
+          const rowBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(prefix));
+          if (rowBtn) {
+            if (openManagerId && openManagerId !== targetId && pendingMutations.some((m) => m.targetId === openManagerId)) {
+              hits.switchedDialogWhilePending++;
+            }
+            const doneBtn = button("完成");
+            if (doneBtn) await click(doneBtn);
+            await click(rowBtn);
+            openManagerId = targetId;
+
+            if (rng() < 0.55) {
+              const defBtn = button("设为默认");
+              if (defBtn && !defBtn.disabled) {
+                const before = calls.length;
+                await act(async () => {
+                  defBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+                  defBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+                });
+                const added = calls.slice(before).filter((c) => c.method === "PATCH");
+                expect(added).toHaveLength(1);
+                hits.duplicateMutationBlocked++;
+                pendingMutations.push({ idx: calls.length - 1, targetId, kind: "default" });
+              }
+            } else {
+              const moveBtn = button("更换安装位置");
+              if (moveBtn && !moveBtn.disabled) {
+                await click(moveBtn);
+                const confirmBtn = [...document.body.querySelectorAll("button")].filter((b) => b.textContent?.trim() === "更换安装位置").at(-1);
+                if (confirmBtn && !confirmBtn.disabled) {
+                  const before = calls.length;
+                  await act(async () => {
+                    confirmBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+                    confirmBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+                  });
+                  const added = calls.slice(before).filter((c) => c.path.endsWith("/code"));
+                  expect(added).toHaveLength(1);
+                  hits.duplicateMutationBlocked++;
+                  pendingMutations.push({ idx: calls.length - 1, targetId, kind: "code" });
+                }
+              }
+            }
+          }
+        } else if (pendingMutations.length > 0) {
+          const [mut] = pendingMutations.splice(Math.floor(rng() * pendingMutations.length), 1);
+          if (openManagerId === mut.targetId && rng() < 0.65) {
+            const otherPrefix = mut.targetId === "m-1" ? "Home-v" : "Work-v";
+            const doneBtn = button("完成");
+            if (doneBtn) await click(doneBtn);
+            const otherRow = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(otherPrefix));
+            if (otherRow) {
+              await click(otherRow);
+              openManagerId = mut.targetId === "m-1" ? "m-2" : "m-1";
+              hits.switchedDialogWhilePending++;
+            }
+          }
+          const isStale = openManagerId !== mut.targetId;
+          const fail = rng() < 0.5;
+          const beforeCalls = calls.length;
+          if (fail) {
+            await refuse(mut.idx, new ApiError(500, `stale-err-${mut.targetId}`, { error: `stale-err-${mut.targetId}` }));
+            if (isStale) {
+              expect(document.querySelector('[role="dialog"]')?.textContent ?? "").not.toContain(`stale-err-${mut.targetId}`);
+              hits.staleDialogFailureSuppressed++;
+            }
+          } else if (mut.kind === "code") {
+            await answer(mut.idx, { code: `mi_${mut.targetId}`, expires_at: soon(10) });
+            if (isStale) {
+              const wrongPrefix = mut.targetId === "m-1" ? "Home-v" : "Work-v";
+              expect(text()).not.toContain(`安装「${wrongPrefix}`);
+            }
+          } else {
+            await answer(mut.idx, { manager: {} });
+          }
+          for (let i = beforeCalls; i < calls.length; i++) {
+            if (calls[i]!.path === "/managers" && calls[i]!.method === "GET") {
+              pendingRosters.push({ idx: i, ver: ++rosterVer });
+            }
+          }
+        }
+      }
+
+      while (pendingRosters.length > 0) {
+        pendingRosters.sort((a, b) => b.ver - a.ver);
+        await settleRoster(0);
+      }
+
+      act(() => root.unmount());
+      document.body.innerHTML = "";
+      root = createRoot(host);
+    }
+
+    expect(hits.outOfOrderRosterDropped).toBeGreaterThanOrEqual(4);
+    expect(hits.duplicateMutationBlocked).toBeGreaterThanOrEqual(5);
+    expect(hits.switchedDialogWhilePending).toBeGreaterThanOrEqual(4);
+    expect(hits.staleDialogFailureSuppressed).toBeGreaterThanOrEqual(2);
   });
 });

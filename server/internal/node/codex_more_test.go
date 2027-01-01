@@ -5,89 +5,30 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestCodexRemoteSharedNotifications(t *testing.T) {
-	n := remoteTestNode(t)
-	c := &codexRemote{n: n, ready: true, threads: map[string]remoteThread{
-		remoteRaw: {publicID: remoteRaw, turn: "t1", partial: "streaming", buffer: &strings.Builder{}},
-	}}
-	t.Cleanup(c.refreshWG.Wait)
-	c.message(codexMessage{Method: "item/started", Params: json.RawMessage(`{"threadId":"` + remoteRaw + `","item":{"type":"plan"}}`)})
-	for _, tc := range []struct {
-		method, fields string
-		check          func(remoteThread) bool
-	}{
-		{"thread/status/changed", `,"status":{"type":"active","activeFlags":[]}`, func(th remoteThread) bool { return th.status == proto.StatusWorking }},
-		{"thread/status/changed", `,"status":{"type":"active","activeFlags":["waitingOnApproval"]}`, func(th remoteThread) bool { return th.status == proto.StatusBlocked }},
-		{"thread/status/changed", `,"status":{"type":"idle"}`, func(th remoteThread) bool { return th.status == proto.StatusDone }},
-		{"thread/status/changed", `,"status":{"type":"active","activeFlags":["waitingOnUserInput"]}`, func(th remoteThread) bool { return th.status == proto.StatusBlocked }},
-		{"thread/name/updated", `,"threadName":"New title"`, func(th remoteThread) bool { return th.title == "New title" }},
-		{"thread/name/updated", `,"threadName":null`, func(th remoteThread) bool { return th.title == "New title" }},
-		{"thread/queue/changed", "", nil},
-		{"item/plan/delta", `,"itemId":"plan1","delta":"Plan"`, func(th remoteThread) bool { return th.partial == "Plan" }},
-		{"item/plan/delta", `,"itemId":"plan1","delta":" text"`, func(th remoteThread) bool { return th.partial == "Plan text" }},
-		{"turn/plan/updated", `,"turnId":"t1","plan":[{"step":"Run tests","status":"inProgress"}]`, func(th remoteThread) bool {
-			return th.checklist.plan != nil && th.checklist.plan.Current == "Run tests"
-		}},
-		{"thread/closed", "", func(th remoteThread) bool {
-			return th.status == proto.StatusDone && th.turn == "" && th.partial == "" && th.buffer == nil
-		}},
-	} {
-		c.message(codexMessage{Method: tc.method, Params: json.RawMessage(`{"threadId":"` + remoteRaw + `"` + tc.fields + `}`)})
-		if got := threadOf(c, remoteRaw); tc.check != nil && !tc.check(got) {
-			t.Fatalf("%s%s did not update and notify: %+v", tc.method, tc.fields, got)
-		}
-		select {
-		case <-n.codices.kick:
-		default:
-			t.Fatalf("%s did not notify", tc.method)
-		}
-	}
-}
-
-func TestCodexRemoteRefreshPreservesBlocked(t *testing.T) {
-	n := remoteTestNode(t)
-	f, c := connectRemoteFixture(t, n, t.TempDir(), "shared", remoteRaw, remoteOther)
-	f.mu.Lock()
-	f.active = true // Both thread/read snapshots now report Working.
-	f.mu.Unlock()
-	c.mu.Lock()
-	th := c.threads[remoteRaw]
-	th.status, th.turn = proto.StatusBlocked, "t1"
-	c.threads[remoteRaw] = th
-	c.asks["request"] = &remoteAsk{thread: remoteOther, cancel: func() {}}
-	c.mu.Unlock()
-	if err := c.refresh(); err != nil {
-		t.Fatal(err)
-	}
-	for _, raw := range []string{remoteRaw, remoteOther} {
-		if got := threadOf(c, raw).status; got != proto.StatusBlocked {
-			t.Errorf("%s: got %s, want Blocked", raw, got)
-		}
-	}
-}
-
 func TestCodexRemoteInterruptWaitsForLiveTurn(t *testing.T) {
 	n, f, c, _ := daemonPane(t)
-	c.message(codexMessage{Method: "turn/started", Params: json.RawMessage(`{"threadId":"` + remoteRaw + `","turn":{"id":"t1"}}`)})
-	f.mu.Lock()
-	f.response = func(method string, _ map[string]any) (any, bool) {
+	fixtureNotice(c, agentexec.CodexMessage{Method: "turn/started", Params: agentexec.CodexPayload(json.RawMessage(`{"threadId":"` + remoteRaw + `","turn":{"id":"t1"}}`))})
+	f.Mu.Lock()
+	f.Response = func(method string, _ map[string]any) (any, bool) {
 		if method == "turn/interrupt" {
-			c.message(codexMessage{Method: "turn/completed", Params: json.RawMessage(`{"threadId":"` + remoteRaw + `","turn":{"id":"t1","status":"interrupted"}}`)})
+			fixtureNotice(c, agentexec.CodexMessage{Method: "turn/completed", Params: agentexec.CodexPayload(json.RawMessage(`{"threadId":"` + remoteRaw + `","turn":{"id":"t1","status":"interrupted"}}`))})
 		}
 		return nil, false
 	}
-	f.mu.Unlock()
-	start := time.Now()
-	if !n.interruptCodexActiveTurn(context.Background(), remoteRaw) || time.Since(start) >= 350*time.Millisecond {
+	f.Mu.Unlock()
+	defer n.execution().Writes().Take(remoteRaw)() // whoever quits an Agent holds it already
+	if start := time.Now(); !n.codexPool.InterruptActiveTurn(context.Background(), remoteRaw) || time.Since(start) >= 350*time.Millisecond {
 		t.Fatalf("interrupt should return as soon as the completed turn is observed, took %v", time.Since(start))
 	}
 }
@@ -97,44 +38,18 @@ func TestCodexRemotePendingReplayWhileJoining(t *testing.T) {
 	hub := withFakeHub(t, n)
 	home := t.TempDir()
 	f, _ := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	f.mu.Lock()
-	f.resumeRequest = true
-	f.mu.Unlock()
-	id := n.registerCodex(home, remoteRaw, "")
-	if err := n.attachCodex(context.Background(), id); err != nil {
+	f.Mu.Lock()
+	f.ResumeRequest = true
+	f.Mu.Unlock()
+	id := n.codexPool.Register(home, remoteRaw, "")
+	if err := n.codexPool.Attach(context.Background(), id); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "replayed approval answered", func() bool { return f.replyCount() == 1 })
-	f.push(map[string]any{"id": 71, "method": "item/commandExecution/requestApproval", "params": map[string]any{"threadId": remoteRaw, "itemId": "cmd-1", "command": "printf synthetic"}})
+	waitFor(t, "replayed approval answered", func() bool { return f.ReplyCount() == 1 })
+	f.Push(map[string]any{"id": 71, "method": "item/commandExecution/requestApproval", "params": map[string]any{"threadId": remoteRaw, "itemId": "cmd-1", "command": "printf synthetic"}})
 	time.Sleep(80 * time.Millisecond)
-	if f.replyCount() != 1 || len(hub.interactions()) != 1 {
+	if f.ReplyCount() != 1 || len(hub.interactions()) != 1 {
 		t.Fatal("replayed request was answered twice")
-	}
-}
-
-func TestCodexRemoteThreadDeltasAndWrappedItem(t *testing.T) {
-	n := remoteTestNode(t)
-	home := t.TempDir()
-	f, c := connectRemoteFixture(t, n, home, "one", remoteRaw, remoteOther)
-	for raw, text := range map[string]string{remoteRaw: "第一线程", remoteOther: "第二线程"} {
-		f.push(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": raw, "delta": text}})
-	}
-	waitFor(t, "separate thread deltas", func() bool {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.threads[remoteRaw].partial == "第一线程" && c.threads[remoteOther].partial == "第二线程"
-	})
-	f.push(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": remoteOther, "item": map[string]any{"payload": map[string]any{"type": "agentMessage", "id": "message2", "text": "第二线程完成"}}}})
-	waitFor(t, "wrapped item decoded", func() bool {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.threads[remoteOther].partial == "第二线程完成"
-	})
-	c.mu.Lock()
-	first := c.threads[remoteRaw].partial
-	c.mu.Unlock()
-	if first != "第一线程" {
-		t.Fatal("second thread overwrote first")
 	}
 }
 
@@ -151,9 +66,11 @@ func TestCodexStdioOpenRolloutIsVisibleButNeverWritable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	n.codices.scan = func() []codexProcess { return []codexProcess{{pid: os.Getpid(), home: home, endpoint: "stdio://"}} }
-	n.discoverCodex()
-	id := n.registerCodex(home, remoteRaw, path)
+	setProcesses(n, func() []codexdiscovery.Process {
+		return []codexdiscovery.Process{{PID: os.Getpid(), Home: home, Endpoint: "stdio://"}}
+	})
+	n.codexPool.Discover()
+	id := n.codexPool.Register(home, remoteRaw, path)
 	list := n.codexSessions(map[string]bool{})
 	for _, s := range list {
 		if s.SessionID == id {
@@ -210,9 +127,11 @@ func TestCodexStdioOpenRolloutStatusFollowsItsTurn(t *testing.T) {
 			home := t.TempDir()
 			lines := append([]string{`{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"` + remoteRaw + `","cwd":"/work"}}`}, c.events...)
 			path := holdSyntheticRollout(t, home, lines)
-			n.codices.scan = func() []codexProcess { return []codexProcess{{pid: os.Getpid(), home: home, endpoint: "stdio://"}} }
-			n.discoverCodex()
-			id := n.registerCodex(home, remoteRaw, path)
+			setProcesses(n, func() []codexdiscovery.Process {
+				return []codexdiscovery.Process{{PID: os.Getpid(), Home: home, Endpoint: "stdio://"}}
+			})
+			n.codexPool.Discover()
+			id := n.codexPool.Register(home, remoteRaw, path)
 			for _, s := range n.codexSessions(map[string]bool{}) {
 				if s.SessionID == id {
 					if s.Status != c.want || s.Capabilities.Send || s.ReadOnlyReason == "" {
@@ -257,9 +176,11 @@ func TestCodexHeldOpenRolloutGoesOfflineWhenUntouched(t *testing.T) {
 			if err := os.Chtimes(path, at, at); err != nil {
 				t.Fatal(err)
 			}
-			n.codices.scan = func() []codexProcess { return []codexProcess{{pid: os.Getpid(), home: home, endpoint: c.endpoint}} }
-			n.discoverCodex()
-			id := n.registerCodex(home, remoteRaw, path)
+			setProcesses(n, func() []codexdiscovery.Process {
+				return []codexdiscovery.Process{{PID: os.Getpid(), Home: home, Endpoint: c.endpoint}}
+			})
+			n.codexPool.Discover()
+			id := n.codexPool.Register(home, remoteRaw, path)
 			for _, s := range n.codexSessions(map[string]bool{}) {
 				if s.SessionID == id {
 					if s.Status != c.wantStatus || s.ReadOnlyReason != c.wantReason || s.Capabilities.Send {
@@ -288,15 +209,15 @@ func TestCodexRolloutNoLongerHeldGoesOffline(t *testing.T) {
 			t.Fatal(err)
 		}
 		held, complete := true, true
-		n.codices.checked = func() ([]codexProcess, bool) {
+		setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) {
 			if !held {
 				return nil, complete
 			}
-			return []codexProcess{{pid: os.Getpid(), home: home, endpoint: "stdio://"}}, complete
-		}
+			return []codexdiscovery.Process{{PID: os.Getpid(), Home: home, Endpoint: "stdio://"}}, complete
+		})
 		status := func() string {
-			n.discoverCodex()
-			id := n.registerCodex(home, remoteRaw, path)
+			n.codexPool.Discover()
+			id := n.codexPool.Register(home, remoteRaw, path)
 			for _, s := range n.codexSessions(map[string]bool{}) {
 				if s.SessionID == id {
 					return s.Status
@@ -308,7 +229,7 @@ func TestCodexRolloutNoLongerHeldGoesOffline(t *testing.T) {
 			t.Fatalf("held: %q", got)
 		}
 		held, complete = false, false
-		if got := status(); got != want || !n.sessionListIncomplete(nil, true) || !n.codexLiveCannotQuit(n.registerCodex(home, remoteRaw, path)) {
+		if got := status(); got != want || !n.sessionListIncomplete(nil, true) || !n.codexLiveCannotQuit(n.codexPool.Register(home, remoteRaw, path)) {
 			t.Fatalf("partial discovery lost hold: %q", got)
 		}
 		complete = true
@@ -362,15 +283,15 @@ func TestCodexHeldRolloutIsTheHoldersNotAnUnrelatedAppServers(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer f.Close()
-			n.codices.scan = func() []codexProcess {
-				return []codexProcess{
-					{pid: os.Getppid(), home: other, endpoint: "stdio://"}, // an app-server holding none of these
-					{pid: os.Getpid(), home: home},                         // a codex TUI, its home through the symlink
+			setProcesses(n, func() []codexdiscovery.Process {
+				return []codexdiscovery.Process{
+					{PID: os.Getppid(), Home: other, Endpoint: "stdio://"}, // an app-server holding none of these
+					{PID: os.Getpid(), Home: home},                         // a codex TUI, its home through the symlink
 				}
-			}
-			n.discoverCodex()
-			id := n.registerCodex(home, remoteRaw, path)
-			if alias := n.registerCodex(real, remoteRaw, path); alias != id {
+			})
+			n.codexPool.Discover()
+			id := n.codexPool.Register(home, remoteRaw, path)
+			if alias := n.codexPool.Register(real, remoteRaw, path); alias != id {
 				t.Fatalf("one rollout, two ids through the alias: %s %s", id, alias)
 			}
 			for _, s := range n.codexSessions(map[string]bool{}) {

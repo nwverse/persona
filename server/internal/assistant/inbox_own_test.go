@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -21,15 +22,15 @@ func TestInboxRepliesGoToTheirConnector(t *testing.T) {
 	h.in.mail = m
 	rc := &replierConnector{}
 	h.addConnector(rc, false)
-	put := func(it *InboxItem) {
+	put := func(it *record.InboxItem) {
 		it.UpdatedAt = time.Now()
-		h.Service.inbox.mu.Lock()
-		h.Service.inbox.items[it.ID] = it
-		h.Service.inbox.mu.Unlock()
+		h.Service.inbox.Hold()
+		h.Service.inbox.look().Items()[it.ID] = it
+		h.Service.inbox.Release()
 	}
-	put(&InboxItem{ID: "mail:acc1:t:9", Source: "mail", Kind: KindMail, Mail: &InboxMail{AccountID: "acc1", Mailbox: "INBOX", UIDs: []uint32{7, 9}}})
-	put(&InboxItem{ID: "orphan", Kind: KindMail})
-	put(&InboxItem{ID: "example:1", Source: "example", Last: "m2", Connector: &InboxConnector{Thread: "example-org/example-repo#12", CanReply: true}})
+	put(&record.InboxItem{ID: "mail:acc1:t:9", Source: "mail", Kind: record.KindMail, Mail: &record.InboxMail{AccountID: "acc1", Mailbox: "INBOX", UIDs: []uint32{7, 9}}})
+	put(&record.InboxItem{ID: "orphan", Kind: record.KindMail})
+	put(&record.InboxItem{ID: "example:1", Source: "example", Last: "m2", Connector: &InboxConnector{Thread: "example-org/example-repo#12", CanReply: true}})
 
 	if _, err := h.Service.replyInbox(ctx, "mail:acc1:t:9", "收到", DocChange{Ref: "r", Field: "f", Value: "v"}); err == nil {
 		t.Fatal("a mail item moved a status")
@@ -39,7 +40,7 @@ func TestInboxRepliesGoToTheirConnector(t *testing.T) {
 		m.sent[0]["mailbox"] != "INBOX" || m.sent[0]["text"] != "收到" {
 		t.Fatalf("mail reply: %v %+v %+v", err, out, m.sent)
 	}
-	if _, err := h.Service.replyInbox(ctx, "orphan", "x"); err != errCannotReply {
+	if _, err := h.Service.replyInbox(ctx, "orphan", "x"); err != record.ErrCannotReply {
 		t.Fatalf("orphan: %v", err)
 	}
 	if _, err := h.Service.replyInbox(ctx, "example:1", "看过了"); err != nil || len(rc.got) != 1 ||

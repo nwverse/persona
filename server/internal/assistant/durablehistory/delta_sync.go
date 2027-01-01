@@ -216,6 +216,7 @@ func (c *Component) persistHistoryDelta(ctx context.Context, st PageStore, machi
 	if latest.TailSeq != nil && *latest.TailSeq > through {
 		return nil, deltaFallback, false, nil // a concurrent writer already moved further; never lower the stored tail
 	}
+	items = proto.WithoutMemoryInjections(items)
 	err = st.PutConversationPage(persistCtx, db.ConversationPage{
 		MachineID: machine, SessionID: sid, History: h.History, ExpectedHistory: h.History,
 		Revision: revision, FromSeq: from, ThroughSeq: through, Tail: tail, Items: items,
@@ -316,6 +317,7 @@ func (c *Component) noteDeltaSynced(k searchKey, change uint64, revision int64) 
 	if r, ok := c.history.retry[k]; ok && r.revision <= revision && r.change <= change {
 		delete(c.history.retry, k)
 	}
+	delete(c.history.commitWait, k)
 	c.history.mu.Unlock()
 }
 
@@ -458,6 +460,10 @@ func (c *Component) syncActiveConversationDelta(k searchKey) {
 	if c.MachineOffline(ctx, k.machine) {
 		return
 	}
+	machineKey := c.historyMachineKey(k.machine)
+	if c.historyMachineBackedOff(machineKey, c.historyNow()) || c.historyForegroundBusy(machineKey) {
+		return
+	}
 	listed, ok := c.host.ListedSession(ctx, k.machine, k.session)
 	if !ok || !listed.Assistant || listed.PaneID != "" || listed.IsDeleted() || listed.Rev <= 0 {
 		return
@@ -472,7 +478,7 @@ func (c *Component) syncActiveConversationDelta(k searchKey) {
 	if st == nil {
 		return
 	}
-	_, force, idle := c.historyState(k, listed, c.historyNow())
+	change, force, idle := c.historyState(k, listed, c.historyNow())
 	if idle || !force {
 		return
 	}
@@ -491,10 +497,14 @@ func (c *Component) syncActiveConversationDelta(k searchKey) {
 	if c.history.pressure.Holding(c.historyNow()) {
 		return
 	}
-	res := c.catchUpHistoryDelta(ctx, st, k.machine, k.session, h)
+	res := c.catchUpHistoryDelta(withHistoryBackgroundRead(ctx), st, k.machine, k.session, h)
 	switch res.kind {
 	case deltaPersisted:
 		if res.updated == nil {
+			if res.commitPending {
+				c.recordHistoryCommitWait(k, listed, change, false, c.historyNow())
+				return
+			}
 			c.Wake()
 			return
 		}
@@ -503,12 +513,13 @@ func (c *Component) syncActiveConversationDelta(k searchKey) {
 			c.Wake()
 			return
 		}
+		c.clearHistoryMachineBackoff(machineKey)
 		c.startDeltaUpgrade(ctx, st, k.machine, k.session, res.updated, res)
 		c.notifyAfterHistorySync(ctx, st, k.machine, listed)
 		if res.commitPending {
-			// Only the committed prefix landed; the live projection tail is not yet exported. Do not clear the
-			// change as synced: wake the sweep so a later pass settles the replacement.
-			c.Wake()
+			// Only the committed prefix landed; the live projection tail is not yet exported. Keep the
+			// conversation dirty and pace background re-polling via commitWait instead of spinning every second.
+			c.recordHistoryCommitWait(k, listed, res.change, true, c.historyNow())
 			return
 		}
 		if res.summaryPending {
@@ -527,14 +538,9 @@ func (c *Component) noteDeltaFailure(k searchKey, listed proto.Session, err erro
 	if err == nil || errors.Is(err, context.Canceled) {
 		return
 	}
-	now := c.historyNow()
-	c.history.mu.Lock()
-	if c.history.retry == nil {
-		c.history.retry = map[searchKey]historyRetry{}
+	if errors.Is(err, db.ErrConversationHistoryChanged) {
+		c.recordHistoryRewriteConflict(k, c.historyNow())
+		return
 	}
-	c.history.retry[k] = historyRetry{until: now.Add(time.Minute), revision: listed.Rev, change: c.history.changes[k]}
-	c.history.mu.Unlock()
-	if !errors.Is(err, ErrGenerationUnavailable) {
-		c.host.Logf("assistant: synchronize durable conversation: %v", err)
-	}
+	c.recordHistoryFailure(c.historyMachineKey(k.machine), k, listed.Rev, err)
 }

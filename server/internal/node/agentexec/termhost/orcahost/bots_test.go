@@ -1,6 +1,7 @@
 package orcahost
 
 import (
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -142,6 +143,42 @@ func TestLinkOrcaBotRuns(t *testing.T) {
 	if unlisted[0].ParentAgentID() != "" {
 		t.Fatal("folded under a Home Chat that is not listed")
 	}
+
+	// Unannotated Claude transcripts in a bot's home folder inherit the bot mark (home=false) and clear guessed Asks,
+	// while sessions outside the folder stay unmarked.
+	withID := &BotHomes{
+		homes: []orcaBotHome{{folder: orcaisotest.BotFolder, session: "home", botID: orcaisotest.BotID, botName: "Helper"}},
+		keep:  map[string]bool{"home": true},
+	}
+	disk := []proto.Session{
+		{SessionID: "home", Cwd: orcaisotest.BotFolder},
+		{SessionID: "transcript-run", Cwd: orcaisotest.BotFolder, Asks: "Proceed?"},
+		{SessionID: "other-project", Cwd: "/home/example/project", Asks: "Proceed?"},
+	}
+	disk[0].SetBot(&proto.BotRef{ID: orcaisotest.BotID, Name: "Helper", Home: true})
+	LinkBotRuns(disk, withID)
+	if b := disk[0].Bot(); b == nil || !b.Home {
+		t.Fatalf("home chat bot mark changed: %+v", b)
+	}
+	if b := disk[1].Bot(); b == nil || *b != (proto.BotRef{ID: orcaisotest.BotID, Name: "Helper", Home: false}) || disk[1].Asks != "" || !disk[1].AsksRead {
+		t.Fatalf("disk transcript under bot folder: bot=%+v asks=%q read=%v", b, disk[1].Asks, disk[1].AsksRead)
+	}
+	if disk[2].IsBot() || disk[2].Asks != "Proceed?" {
+		t.Fatalf("non-bot session modified: bot=%+v asks=%q", disk[2].Bot(), disk[2].Asks)
+	}
+
+	// While Orca is away (homes == nil), a closed Home Chat from the book still lets disk-only Claude transcripts in
+	// that bot's home folder keep their bot mark (without folding under a closed Home Chat).
+	away := []proto.Session{
+		{SessionID: "home", Host: proto.EngineOrca, Status: proto.StatusOffline, Cwd: orcaisotest.BotFolder},
+		{SessionID: "claude-away", Cwd: orcaisotest.BotFolder + "/work", Asks: "Should I continue?"},
+	}
+	away[0].SetBot(&proto.BotRef{ID: orcaisotest.BotID, Name: "Helper", Home: true})
+	LinkBotRuns(away, nil)
+	if b := away[1].Bot(); b == nil || *b != (proto.BotRef{ID: orcaisotest.BotID, Name: "Helper", Home: false}) ||
+		away[1].Asks != "" || !away[1].AsksRead || away[1].ParentAgentID() != "" {
+		t.Fatalf("away disk transcript: bot=%+v asks=%q read=%v parent=%q", b, away[1].Asks, away[1].AsksRead, away[1].ParentAgentID())
+	}
 }
 
 func TestResolveChatTitle(t *testing.T) {
@@ -273,5 +310,71 @@ func TestReadBotsPreservesMetaOnBotChatsError(t *testing.T) {
 	}
 	if meta := b.bots.botMeta(); !meta.isHome(orcaisotest.BotHome) || meta.isHome("orca_side_s1") {
 		t.Fatalf("the Home Chat after a bots.chats error: %v", meta.homes)
+	}
+}
+
+// A chat that is open is seen to be nobody's when Orca has just listed all chats of all its bots without it, and it is in no workspace of
+// a bot's. That is not said of any while the list of one bot is not read, nor of a chat that is not open.
+func TestWhichOpenChatsAreNobodys(t *testing.T) {
+	o := orcaisotest.NewBots(t)
+	var fails atomic.Bool
+	o.Fake.Handle("bots.roster", func(map[string]any) any {
+		return map[string]any{"bots": []any{map[string]any{"id": "b1", "name": "Helper"}, map[string]any{"id": "b2", "name": "Second"}}}
+	})
+	o.Fake.Handle("bots.chats", func(p map[string]any) any {
+		if p["botId"] == "b2" {
+			if fails.Load() {
+				return orcarttest.Fail{Code: "bot_busy"}
+			}
+			return map[string]any{"chats": []any{map[string]any{"id": "of second", "closed": true}}}
+		}
+		return map[string]any{"chats": []any{map[string]any{"id": "home", "title": "Home", "home": true}, map[string]any{"id": "run"}}}
+	})
+	o.Fake.Handle("bots.items.list", func(map[string]any) any { return map[string]any{"items": []any{}} })
+	open := func(id, path string, more orcart.Worktree) orcaChat {
+		more.Path = path
+		return orcaChat{orca: id, agent: "claude", tree: more}
+	}
+	chats := []orcaChat{open("home", "/bots/helper", orcart.Worktree{Bot: "Helper", BotHome: true}), open("run", "/work/site", orcart.Worktree{}),
+		open("of second", "/work/site", orcart.Worktree{}), open("plain", "/work/site", orcart.Worktree{}), open("in its folder", "/bots/helper/notes", orcart.Worktree{}),
+		open("in its workspace", "/work/tree", orcart.Worktree{Bot: "Helper"}), open("in a home", "/work/other", orcart.Worktree{BotHome: true}), open("nowhere", "", orcart.Worktree{})}
+	local := &listLocal{}
+	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, local, t.Logf)
+	seen := func() (ids []string) {
+		for id, name := range chatNames(chats, nil, nil, b.bots.botMeta()) {
+			if name.nobodys {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
+	if got := seen(); len(got) != 0 {
+		t.Errorf("before the bots are read: %q", got)
+	}
+	fails.Store(true)
+	b.readBots(t.Context(), chats, nil, nil)
+	if got := seen(); len(got) != 0 {
+		t.Errorf("without one bot's list: %q", got)
+	}
+	fails.Store(false)
+	b.readBots(t.Context(), chats, nil, nil)
+	if got := seen(); !slices.Equal(got, []string{"plain"}) {
+		t.Errorf("with all lists: %q", got)
+	}
+	fails.Store(true)
+	chats = append(chats, open("later", "/work/site", orcart.Worktree{}))
+	b.readBots(t.Context(), chats, nil, nil)
+	if got := seen(); !slices.Equal(got, []string{"plain"}) { // what was seen of it before stands
+		t.Errorf("without one bot's list again: %q", got)
+	}
+
+	local.told = 0
+	for i, step := range []struct {
+		seen map[string]bool
+		told int
+	}{{map[string]bool{"p1": false}, 0}, {map[string]bool{"p1": true, "p2": false}, 1}, {map[string]bool{"p1": true}, 1}, {nil, 1}, {map[string]bool{"p1": true, "p2": true}, 2}, {map[string]bool{"p1": false}, 3}, {map[string]bool{"p1": false}, 3}} {
+		if b.tellNobodys(step.seen); local.told != step.told {
+			t.Errorf("step %d: the manager is told %d times, want %d", i, local.told, step.told)
+		}
 	}
 }

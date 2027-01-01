@@ -2,11 +2,14 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/echomatch"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -109,8 +112,8 @@ func TestStartTypesADroppedFirstMessageAgain(t *testing.T) {
 // A first message that stays in the box (typed, not submitted) gets one Enter, and is not typed a second time.
 func TestStartEntersAFirstMessageLeftInTheBox(t *testing.T) {
 	useSignedInClaudeProbe(t)
-	withSubmitGrace(t, 100*time.Millisecond)
 	n, f, home := herdrNode(t)
+	n.claudeTiming.Grace = 100 * time.Millisecond
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	startPane(t, f, screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 	typedTxt, typedANSI := screenFixture(t, "claude-2.1.312-typed-162.txt"), screenFixture(t, "claude-2.1.312-typed-162.ansi")
@@ -159,7 +162,7 @@ func TestStartSubmitsImageAndLongPaste(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			useSignedInClaudeProbe(t)
 			n, f, home := herdrNode(t)
-			withSubmitGrace(t, 60*time.Millisecond)
+			n.claudeTiming.Grace = 60 * time.Millisecond
 			withFirstPromptWaits(t, 500*time.Millisecond, 3*time.Second)
 			cwd := mkdir(t, filepath.Join(home, "proj"))
 			empty, emptyANSI := screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi")
@@ -261,7 +264,7 @@ func TestFirstWatchAttachesLateWithoutCountingOldImagePrompt(t *testing.T) {
 	n, _, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	text := "fix the flaky test"
-	watch := &promptWatch{want: echoWords(text), after: time.Now()}
+	watch := &promptWatch{want: echomatch.Words(text), after: time.Now()}
 	if n.firstWatchTaken(startID, watch) {
 		t.Fatal("a nonexistent transcript confirmed delivery")
 	}
@@ -307,7 +310,7 @@ func TestStartLeavesOtherPasteAndDialogAlone(t *testing.T) {
 		t.Run(draft, func(t *testing.T) {
 			useSignedInClaudeProbe(t)
 			n, f, home := herdrNode(t)
-			withSubmitGrace(t, 60*time.Millisecond)
+			n.claudeTiming.Grace = 60 * time.Millisecond
 			cwd := mkdir(t, filepath.Join(home, "proj"))
 			startPane(t, f, screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 			f.after(func(c herdrCall) {
@@ -334,8 +337,8 @@ func TestStartLeavesOtherPasteAndDialogAlone(t *testing.T) {
 // its Enter.
 func TestStartEntersAnInertFirstMessageLeftInTheBox(t *testing.T) {
 	useSignedInClaudeProbe(t)
-	withSubmitGrace(t, 100*time.Millisecond)
 	n, f, home := herdrNode(t)
+	n.claudeTiming.Grace = 100 * time.Millisecond
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	startPane(t, f, screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 	inert := func(s string) string {
@@ -365,7 +368,7 @@ func TestStartEntersAnInertFirstMessageLeftInTheBox(t *testing.T) {
 func TestStartDecodesImageAttachments(t *testing.T) {
 	useSignedInClaudeProbe(t)
 	n, f, home := herdrNode(t)
-	withSubmitGrace(t, 60*time.Millisecond)
+	n.claudeTiming.Grace = 60 * time.Millisecond
 	withFirstPromptWaits(t, 500*time.Millisecond, 3*time.Second)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	empty, emptyANSI := screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi")
@@ -419,8 +422,8 @@ func TestStartDecodesImageAttachments(t *testing.T) {
 // needing the user, saying why, until a message from the phone goes in.
 func TestStartMarksANeverDeliveredFirstMessage(t *testing.T) {
 	useSignedInClaudeProbe(t)
-	withSubmitGrace(t, 50*time.Millisecond)
 	n, f, home := herdrNode(t)
+	n.claudeTiming.Grace = 50 * time.Millisecond
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	plain, ansi := updatedScreen(t)
 	startPane(t, f, plain, ansi)
@@ -487,5 +490,66 @@ func TestStartDoesNotRetypeForAWorkingClaude(t *testing.T) {
 	}
 	if _, ok := n.lostFirst.get(startedID(f)); ok {
 		t.Error("marked as lost")
+	}
+}
+
+func paneGet(pane string) string { return call("pane.get", map[string]any{"pane_id": pane}) }
+
+func agentGet(pane string) string { return call("agent.get", map[string]any{"target": pane}) }
+
+// Messages sent while a start runs in the background go in after its first prompt, in the order they were sent.
+func TestSendsDuringAnAsyncStartGoInInOrder(t *testing.T) {
+	n, f, home := herdrNode(t)
+	n.claudeTiming.Grace = 50 * time.Millisecond
+	cwd := mkdir(t, filepath.Join(home, "project"))
+	startPane(t, f, screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
+	f.after(func(c herdrCall) {
+		if c.Method != "agent.prompt" {
+			return
+		}
+		id := startedID(f)
+		writeUserLine(t, home, cwd, id, str(c.Params["text"]))
+		f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(id, proto.StatusWorking, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
+	})
+	s, err := n.startAsync("", cwd, "claude", "first task", "w1", "", "", "", modelExecution{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail := func() <-chan struct{} {
+		return n.execution().Waiting(s.SessionID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, text := range []string{"second task", "third task", "fourth task"} {
+		prev := tail()
+		done := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(done)
+			if err := n.send(ctx, s.SessionID, text, nil, sendOpts{}); err != nil {
+				t.Errorf("%s: %v", text, err)
+			}
+		}()
+		waitFor(t, "in line", func() bool {
+			select {
+			case <-done:
+				return true
+			default:
+				return tail() != prev
+			}
+		})
+	}
+	wg.Wait()
+	n.firstWait.Wait()
+	var texts []string
+	for _, c := range f.calls() {
+		if c.Method == "agent.prompt" {
+			texts = append(texts, str(c.Params["text"]))
+		}
+	}
+	if !slices.Equal(texts, []string{"first task", "second task", "third task", "fourth task"}) {
+		t.Fatalf("order: %q", texts)
 	}
 }

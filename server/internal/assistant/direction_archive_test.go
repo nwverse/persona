@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -31,11 +33,11 @@ func TestArchiveEndsDirection(t *testing.T) {
 			} else if w := serve(s, "POST", path+"/archive", ""); w.Code != 200 {
 				t.Fatalf("archive: %d %s", w.Code, w.Body)
 			}
-			if !s.isArchived("side1") || !slices.Equal(s.settings(ctx).Leaders, []string{"side2"}) || !slices.Equal(readBack().Leaders, []string{"side2"}) {
-				t.Fatalf("archived=%v, leaders=%v", s.isArchived("side1"), s.settings(ctx).Leaders)
+			if !s.archive().Has("side1") || !slices.Equal(s.settings(ctx).Leaders, []string{"side2"}) || !slices.Equal(readBack().Leaders, []string{"side2"}) {
+				t.Fatalf("archived=%v, leaders=%v", s.archive().Has("side1"), s.settings(ctx).Leaders)
 			}
 			s.directionsSync(ctx)
-			if d := s.directionOf("side1"); d == nil || d.EndedAt == nil {
+			if d := s.directions().Of("side1"); d == nil || d.EndedAt == nil {
 				t.Fatalf("direction record after archive: %+v", d)
 			}
 			if _, err := s.makeDirection(ctx, "side1", "", "", ""); err == nil {
@@ -45,7 +47,7 @@ func TestArchiveEndsDirection(t *testing.T) {
 				if _, err := runJSON(t, s, "conv1", "conversation_unarchive", map[string]any{"id": "side1"}); err != nil {
 					t.Fatal(err)
 				}
-				if s.isLeader(ctx, "side1") || s.isArchived("side1") {
+				if s.isLeader(ctx, "side1") || s.archive().Has("side1") {
 					t.Fatal("restoring a chat must leave it an ordinary conversation")
 				}
 			}
@@ -68,17 +70,16 @@ func TestLegacyArchivedDirectionSlots(t *testing.T) {
 	f.mu.Lock()
 	f.offline["laptop"] = true
 	f.mu.Unlock()
-	b := &s.directions
-	b.mu.Lock()
-	s.directionsLocked(ctx)
-	b.m[active[0]] = &direction{MachineID: "laptop", By: directionByUser}
-	s.saveDirectionsLocked(ctx)
-	b.mu.Unlock()
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		m[active[0]] = &directionowner.Direction{MachineID: "laptop", By: directionowner.ByUser}
+	})
+	saved, _ := s.directions().All(ctx)
+	mustDo(t, s.store().PutSetting(ctx, settings.DirectionsKey, saved))
 	if err := s.commitConversationDeletion(ctx, deletedConversation{Machine: "other", ID: active[0]}); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"old-a", "old-b", "old-c"} {
-		if _, err := s.setArchived(ctx, "server", id, true, titleByUser); err != nil {
+		if _, err := s.archive().Set(ctx, "server", id, true, titleByUser); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -148,11 +149,11 @@ func TestDirectionArchiveFailureAndStaleApproval(t *testing.T) {
 	}
 	store := s.store().(*memStore)
 	store.FailPuts(errors.New("write failed"))
-	if _, err := s.setArchived(ctx, "server", "first", true, titleByUser); err == nil || s.isArchived("first") || !s.isLeader(ctx, "first") {
+	if _, err := s.archive().Set(ctx, "server", "first", true, titleByUser); err == nil || s.archive().Has("first") || !s.isLeader(ctx, "first") {
 		t.Fatalf("archive write failure: %v, leaders %v", err, s.settings(ctx).Leaders)
 	}
 	store.FailPuts(nil)
-	if _, err := s.setArchived(ctx, "server", "second", true, titleByUser); err != nil {
+	if _, err := s.archive().Set(ctx, "server", "second", true, titleByUser); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := proposal.apply(ctx); err == nil || s.isLeader(ctx, "second") {
@@ -167,7 +168,7 @@ func TestOutsideDirectionReusesArchivedSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.setArchived(ctx, "server", "old", true, titleByUser); err != nil {
+	if _, err := e.s.archive().Set(ctx, "server", "old", true, titleByUser); err != nil {
 		t.Fatal(err)
 	}
 	leaders := []string{first.ID, "old"}
@@ -183,7 +184,7 @@ func TestOutsideDirectionReusesArchivedSlot(t *testing.T) {
 	if len(got) != leadersMost || got[0] != first.ID || got[len(got)-1] != next.ID || slices.Contains(got, "old") {
 		t.Fatalf("outside directions after repair: %q", got)
 	}
-	if _, err := e.s.createOutsideDirection(ctx, directionCreateInput{Name: "Too many", Project: "release"}); !errors.Is(err, errDirectionConflict) {
+	if _, err := e.s.createOutsideDirection(ctx, directionCreateInput{Name: "Too many", Project: "release"}); !errors.Is(err, directionowner.ErrConflict) {
 		t.Fatalf("real limit: %v", err)
 	}
 }

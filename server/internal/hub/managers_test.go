@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -87,17 +88,17 @@ func managersDo(t *testing.T, h *Hub, srv *httptest.Server, method, path string,
 }
 
 type managersReply struct {
-	Managers []managerInfo `json:"managers"`
-	Default  string        `json:"default"`
+	Managers []federation.ManagerInfo `json:"managers"`
+	Default  string                   `json:"default"`
 }
 
-func (r managersReply) find(id string) (managerInfo, bool) {
+func (r managersReply) find(id string) (federation.ManagerInfo, bool) {
 	for _, m := range r.Managers {
 		if m.ID == id {
 			return m, true
 		}
 	}
-	return managerInfo{}, false
+	return federation.ManagerInfo{}, false
 }
 
 // The assistant the hub starts is the first manager and the default; a new one is made with a name, waits as
@@ -116,9 +117,9 @@ func TestManagersRosterAndInstall(t *testing.T) {
 	}
 
 	var made struct {
-		Manager   managerInfo `json:"manager"`
-		Code      string      `json:"code"`
-		ExpiresAt time.Time   `json:"expires_at"`
+		Manager   federation.ManagerInfo `json:"manager"`
+		Code      string                 `json:"code"`
+		ExpiresAt time.Time              `json:"expires_at"`
 	}
 	if code := managersDo(t, h, srv, "POST", "/api/v1/managers", map[string]any{"name": " "}, nil); code != 400 {
 		t.Fatalf("empty name: %d", code)
@@ -127,7 +128,7 @@ func TestManagersRosterAndInstall(t *testing.T) {
 		t.Fatalf("make: %d", code)
 	}
 	id := made.Manager.ID
-	if !installCodeShape.MatchString(made.Code) || time.Until(made.ExpiresAt) > installCodeTTL+time.Minute || time.Until(made.ExpiresAt) < 9*time.Minute {
+	if !federation.ValidInstallCode(made.Code) || time.Until(made.ExpiresAt) > federation.InstallCodeTTL+time.Minute || time.Until(made.ExpiresAt) < 9*time.Minute {
 		t.Fatalf("code %q until %v", made.Code, made.ExpiresAt)
 	}
 	managersDo(t, h, srv, "GET", "/api/v1/managers", nil, &list)
@@ -183,7 +184,7 @@ func TestManagersHideTheBuiltinWhileUnused(t *testing.T) {
 	t.Cleanup(func() { _ = store.PutSetting(context.Background(), managerBuiltinHideKey, nil) })
 	busToken(t, h, assistantwire.AssistantID, "助手")
 	busToken(t, h, "m-abc123", "家")
-	builtin := func() managerInfo {
+	builtin := func() federation.ManagerInfo {
 		t.Helper()
 		var list managersReply
 		managersDo(t, h, srv, "GET", "/api/v1/managers", nil, &list)
@@ -323,8 +324,8 @@ func TestManagersPatchAndRevoke(t *testing.T) {
 
 	// A pending install is called off: its code no longer trades.
 	var made struct {
-		Manager managerInfo `json:"manager"`
-		Code    string      `json:"code"`
+		Manager federation.ManagerInfo `json:"manager"`
+		Code    string                 `json:"code"`
 	}
 	managersDo(t, h, srv, "POST", "/api/v1/managers", map[string]any{"name": "临时"}, &made)
 	if code := managersDo(t, h, srv, "DELETE", "/api/v1/managers/"+made.Manager.ID, nil, nil); code != 200 {
@@ -354,13 +355,13 @@ func TestManagersRevokeWithdrawsItsCards(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, 5*time.Second, "the interaction", func() bool { return h.interactionOwner("ix-gone") == "m-abc123" })
-	h.takeFleetInteractions([]proto.Interaction{{ID: "ix-keep", MachineID: "ma", SessionID: "s2", Kind: "question", CreatedAt: time.Now()}})
+	h.takeFleetInteractionsFrom(assistantwire.AssistantID, []proto.Interaction{{ID: "ix-keep", MachineID: "ma", SessionID: "s2", Kind: "question", CreatedAt: time.Now()}})
 	app := wsApp(t, h)
 
 	if code := managersDo(t, h, srv, "DELETE", "/api/v1/managers/m-abc123", nil, nil); code != 200 {
 		t.Fatalf("delete: %d", code)
 	}
-	if _, ok := h.pendingInteraction("ix-gone"); ok {
+	if _, ok := h.reported.cards.Find("ix-gone"); ok {
 		t.Fatal("the removed manager's card is still pending")
 	}
 	if h.interactionOwner("ix-keep") != assistantwire.AssistantID {
@@ -415,8 +416,8 @@ func TestManagersEventIsOptIn(t *testing.T) {
 func TestManagersInstallCodeSurvivesAFailedSave(t *testing.T) {
 	h, srv, _ := managersHub(t)
 	var made struct {
-		Manager managerInfo `json:"manager"`
-		Code    string      `json:"code"`
+		Manager federation.ManagerInfo `json:"manager"`
+		Code    string                 `json:"code"`
 	}
 	if code := managersDo(t, h, srv, "POST", "/api/v1/managers", map[string]any{"name": "工作"}, &made); code != 201 {
 		t.Fatalf("make: %d", code)
@@ -479,8 +480,8 @@ func TestManagersExpiredInstallIsRenewed(t *testing.T) {
 		}
 	}
 	type madeReply struct {
-		Manager managerInfo `json:"manager"`
-		Code    string      `json:"code"`
+		Manager federation.ManagerInfo `json:"manager"`
+		Code    string                 `json:"code"`
 	}
 	var made madeReply
 	if code := managersDo(t, h, srv, "POST", "/api/v1/managers", map[string]any{"name": "工作"}, &made); code != 201 {
@@ -507,7 +508,7 @@ func TestManagersExpiredInstallIsRenewed(t *testing.T) {
 		Code      string    `json:"code"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}
-	if code := managersDo(t, h, srv, "POST", "/api/v1/managers/"+id+"/code", nil, &renewed); code != 200 || !installCodeShape.MatchString(renewed.Code) {
+	if code := managersDo(t, h, srv, "POST", "/api/v1/managers/"+id+"/code", nil, &renewed); code != 200 || !federation.ValidInstallCode(renewed.Code) {
 		t.Fatalf("a new code for the expired install: %d %+v", code, renewed)
 	}
 	managersDo(t, h, srv, "GET", "/api/v1/managers", nil, &list)
@@ -568,7 +569,7 @@ func TestManagerWithoutConfigOwnNeedsUpdate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	builtin := func() managerInfo {
+	builtin := func() federation.ManagerInfo {
 		var list managersReply
 		if code := managersDo(t, h, srv, "GET", "/api/v1/managers", nil, &list); code != 200 {
 			t.Fatalf("list: %d", code)
@@ -1039,7 +1040,7 @@ func TestManagerJoinBlockedDuringDRQuarantine(t *testing.T) {
 	h := newTestHub(t)
 	store := newDRJoinManagerStore()
 	h.bus.idents = store
-	code := installCodePrefix + strings.Repeat("a", 32)
+	code := federation.InstallCodePrefix + strings.Repeat("a", 32)
 	if err := store.AddManagerInstallCode(context.Background(), hashToken(code), db.ManagerInstallCode{
 		ManagerID: "m-123456",
 		Name:      "Worker",

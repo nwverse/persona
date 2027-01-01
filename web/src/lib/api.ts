@@ -1,8 +1,11 @@
-import { type SignOutDiagnostics, type SignOutReason, storedCredentials, storeCredentials, OP_HEADERS, compatibleEnvelope, requestForHub } from "./compatibility";
+import { botNews } from "./bot-shut";
+import { errorObjectHasTerminalStop } from "./api-errors";
+import { type SignOutDiagnostics, type SignOutReason, storedCredentials, storeCredentials, compatibleEnvelope } from "./compatibility";
 // REST client for the hub. The page is served by the hub itself (same origin), so every path is relative.
 
 import { MANAGER_HEADER, defaultManager, managerHeaderFor, shownManager } from "./manager-choice";
 import { BASE } from "./base";
+import { afterStartupSidebar, isMainFirstScreenPending } from "./first-screen-gate";
 import { clearEdgeAuthReloadLock, EDGE_AUTH_ERROR_CODE, edgeAuthStatus, hubAuthRejected, hubRequestId, intercepted, reloadForSignIn, responseContentType } from "./edge-auth";
 import { noteSignInRecovered } from "./sign-in-preservation";
 import { requestCrumb } from "./error-hook";
@@ -12,7 +15,7 @@ import type { Item } from "./types";
 import { clearFeedCache } from "./feed-cache";
 import { credentialEpoch, renewCredentialEpoch } from "./credential-epoch";
 import { clientInstance } from "./device-id";
-import { CLIENT_FEATURES, CLIENT_HEADERS, READ_TIMEOUT_MS, setClientHeaders } from "./early-contract";
+import { CLIENT_FEATURES, CLIENT_HEADER, READ_TIMEOUT_MS, setClientHeaders } from "./early-contract";
 import { settleSidebarConversationTreeMigration } from "./sidebar-conversation-tree";
 import { thumbEpoch } from "./thumb-epoch";
 
@@ -127,8 +130,6 @@ let ownerGeneration = 0;
 const credentialListeners = new Set<(owner: string) => void>();
 interface SharedGetResult {
   data: unknown;
-  rawText: string;
-  isJson: boolean;
   headers: Headers;
   status: number;
 }
@@ -396,7 +397,7 @@ const BACKGROUND_READ_LIMIT = 2;
 let activeBackgroundReads = 0;
 const pendingBackgroundReads = new Set<() => void>();
 
-function queueBackgroundRead<T>(signal: AbortSignal | null | undefined, run: () => Promise<T>): Promise<T> {
+function queueBackgroundRead<T>(signal: AbortSignal | null | undefined, run: () => Promise<T>, discovery: boolean): Promise<T> {
   if (signal?.aborted) return Promise.reject(abortError(signal.reason));
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
@@ -416,15 +417,20 @@ function queueBackgroundRead<T>(signal: AbortSignal | null | undefined, run: () 
         pendingBackgroundReads.values().next().value?.();
       }
     };
-    if (activeBackgroundReads < BACKGROUND_READ_LIMIT) void start();
-    else {
-      pendingBackgroundReads.add(start);
-      signal?.addEventListener("abort", onAbort, { once: true });
-    }
+    const enqueue = () => {
+      if (signal?.aborted) return;
+      if (activeBackgroundReads < BACKGROUND_READ_LIMIT) void start();
+      else pendingBackgroundReads.add(start);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    // Priority cannot take a connection back from an in-flight discovery
+    // read. Let the first task windows and transcript catch-up dispatch first.
+    if (discovery) void afterStartupSidebar().then(() => setTimeout(enqueue, 0));
+    else enqueue();
   });
 }
 
-function backgroundContext(path: string, init: ApiOptions) {
+function backgroundContext(path: string, init: ApiOptions, discovery: boolean) {
   const owner = credentialOwner();
   const shown = shownManager();
   const fallback = defaultManager();
@@ -439,6 +445,7 @@ function backgroundContext(path: string, init: ApiOptions) {
   if (route) init.headers.set(MANAGER_HEADER, route);
   init.skipManagerSelection = true;
   return {
+    discovery,
     managers: [shown, fallback],
     check() {
       // Fence both the ambient login and the effective route, including a changed conversation pin.
@@ -458,10 +465,8 @@ function buildHeaders(path: string, init: ApiOptions): Headers {
   if (!headers.has("Accept-Language")) headers.set("Accept-Language", currentLanguage());
   setClientHeaders(headers);
   // Match client_hello.instance so approval_mirrors cannot be borrowed from another tab.
-  headers.set(CLIENT_HEADERS[0] + "-Instance", clientInstance);
+  headers.set(CLIENT_HEADER + "-Instance", clientInstance);
   if (!headers.has("X-Persona-Features")) headers.set("X-Persona-Features", CLIENT_FEATURES.join(","));
-  const op = OP_HEADERS.map(name => headers.get(name)).find(Boolean);
-  if (op) OP_HEADERS.forEach(name => headers.set(name, op));
   // the manager the assistant page shows, on the assistant's requests (lib/manager-choice.ts); none for the default
   if (!init.skipManagerSelection && !headers.has(MANAGER_HEADER)) {
     const manager = managerHeaderFor(path);
@@ -500,6 +505,30 @@ export function apiBlob(path: string, init: CallOptions = {}): Promise<Blob> {
   return call<Blob>(path, init, true);
 }
 
+// Discovery shares the existing two background slots only while the main
+// conversation is waiting for its first page. An explicit priority wins.
+const startupDiscovery = new Set([
+  "/agents/prefs", "/channels", "/execution/channels", "/assistant/directions/tree",
+  "/launchers", "/extensions/-/ui", "/plugins/-/ui",
+]);
+
+function isStartupDiscovery(path: string): boolean {
+  const query = path.indexOf("?");
+  const endpoint = query < 0 ? path : path.slice(0, query);
+  return startupDiscovery.has(endpoint) || /^[/]machines[/][^/]+[/]launchers$/.test(endpoint);
+}
+
+function liveWindow(path: string): boolean {
+  if (!path.startsWith("/tasks?") && !/^\/sessions\/[^/]+\/[^/]+\/items\?/.test(path)) return false;
+  const q = new URLSearchParams(path.slice(path.indexOf("?") + 1));
+  if (path.startsWith("/tasks?")) {
+    return q.get("include") === "owner_rows" && !q.has("cursor") && !q.has("q")
+      && (q.get("filter") === "active" || q.get("filter") === "closed");
+  }
+  if (q.has("before_seq") || q.has("from_seq") || q.has("through_seq")) return false;
+  return q.has("after_seq") || q.get("user_inputs") === "1" || q.get("turns") === "2";
+}
+
 async function call<T>(path: string, init: CallOptions, binary: boolean): Promise<T> {
   const { timeout, dedupe, lane, query, ...rest } = init;
   const requestPath = withQuery(path, query);
@@ -512,11 +541,13 @@ async function call<T>(path: string, init: CallOptions, binary: boolean): Promis
   const limit = timeout ?? (read ? READ_TIMEOUT_MS : 0);
   if (init.passiveReport) return runRequest<T>(requestPath, rest, binary, false, limit);
   const canDedupe = !binary && read && dedupe !== false && init.body === undefined && init.json === undefined && !init.isAuthContextCurrent;
-  const context = read && lane === "background" ? backgroundContext(requestPath, rest) : undefined;
+  const discovery = read && !binary && !rest.priority && isMainFirstScreenPending() && isStartupDiscovery(requestPath);
+  const context = read && (lane === "background" || discovery) ? backgroundContext(requestPath, rest, discovery) : undefined;
   if (context) rest.priority ??= "low";
+  else if (read && !binary && !rest.priority && liveWindow(requestPath)) rest.priority = "high";
   if (canDedupe) return callSharedGet<T>(requestPath, rest, limit, context);
   const run = () => runRequest<T>(requestPath, rest, binary, read, limit, context?.check);
-  return context ? queueBackgroundRead(rest.signal, run) : run();
+  return context ? queueBackgroundRead(rest.signal, run, context.discovery) : run();
 }
 
 async function runRequest<T>(path: string, init: ApiOptions, binary: boolean, read: boolean, limit: number, checkContext?: () => void): Promise<T> {
@@ -587,7 +618,7 @@ function callSharedGet<T>(path: string, init: ApiOptions, limit: number, context
     };
     if (context) {
       created.startWaiters = new Set();
-      created.promise = queueBackgroundRead(controller.signal, run);
+      created.promise = queueBackgroundRead(controller.signal, run, context.discovery);
     } else created.promise = run();
     // Prevent unhandled rejections if all waiters leave and cancel the shared controller.
     created.promise.catch(() => {});
@@ -628,8 +659,8 @@ function callSharedGet<T>(path: string, init: ApiOptions, limit: number, context
       (result) => {
         if (!detach(false)) return;
         init.onResponse?.(result.headers, result.status);
-        const value = active.delivered++ > 0 && result.isJson && result.rawText
-          ? compatibleEnvelope(JSON.parse(result.rawText))
+        const value = active.delivered++ > 0 && result.data && typeof result.data === "object"
+          ? (typeof structuredClone === "function" ? structuredClone(result.data) : JSON.parse(JSON.stringify(result.data)))
           : result.data;
         resolve(value as T);
       },
@@ -727,6 +758,7 @@ function throwHttpError(
   }
   const msg = typeof data.error === "string" && data.error ? data.error : `HTTP ${res.status}`;
   noteCompat409(res.status, data);
+  if (data.code === "bot_blocked" && authMatches(owner, token, false, isAuthContextCurrent)) botNews({ refused: path });
   throw new ApiError(res.status, msg, data, isJson, hubRequestId(res), path, retryAfterOf(res.headers), readFailed);
 }
 
@@ -765,7 +797,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
           throwHttpError(method, path, res, data, isJson, readFailed, owner, init.token);
         }
         noteObservedSelfToken(method, path, owner, data);
-        return { data: compatibleEnvelope(data), rawText: text, isJson, headers: res.headers, status: res.status };
+        return { data: compatibleEnvelope(data), headers: res.headers, status: res.status };
       } catch (e) {
         if (isAbort(e)) throw e;
         if (tries >= readRetryMs().length || !isTransient(e)) throw e;
@@ -785,7 +817,7 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
   let body = init.body;
   if (init.json !== undefined) {
     headers.set("Content-Type", "application/json");
-    body = JSON.stringify(requestForHub(path, init.json));
+    body = JSON.stringify(init.json);
   }
   const method = init.method ?? "GET";
   if (isRequestBlockedByCompat(method, path)) throw compatBlockedError(path);
@@ -886,9 +918,29 @@ export function isAbort(e: unknown): e is DOMException {
 /** Whether the request may not have reached a running hub: fetch failed, or something in front of it answered 502/503/504. */
 export function isTransient(e: unknown): boolean {
   if (isNetworkFailure(e)) return true; // fetch: the connection failed (an abort is a DOMException); a page bug is no gap
-  // the hub's own errors carry a code or say what was delivered (a machine offline, a node timing out): those are
-  // answers, not gaps
-  return e instanceof ApiError && [502, 503, 504].includes(e.status) && (!e.isJson || (!e.code && e.body.delivered === undefined));
+  if (!(e instanceof ApiError) || ![502, 503, 504].includes(e.status)) return false;
+  if (!e.isJson) return true;
+  if (e.code || e.body.delivered !== undefined || e.body.retryable === false) return false;
+  return !errorObjectHasTerminalStop(e.body);
+}
+
+const RESTART_GAP_CODES = new Set([
+  "tasks_contracts_unavailable",
+  "revision_expired",
+  "cursor_expired",
+  "assistant_offline",
+]);
+
+/** A hub restart gap: the index epoch/capability is temporarily gone while the new slot comes up. The held list is
+ *  still valid and the read retries, instead of replacing it with an error (#45541). */
+export function isRestartGapError(e: unknown): boolean {
+  return e instanceof ApiError && RESTART_GAP_CODES.has(e.code ?? "");
+}
+
+/** The manager is not connected. A restart passes through this for a moment with the same code, so the read still
+ *  retries, but the error is shown at once: only a 409 says the manager is back and merely not ready (#45541). */
+export function isManagerOfflineError(e: unknown): boolean {
+  return e instanceof ApiError && e.code === "assistant_offline";
 }
 
 /** A coded business refusal is an answer, not evidence of a hub outage. `delivered: none` marks a plainly offline

@@ -117,7 +117,7 @@ func ReadClaudeManagedSettings(macFiles, macDirs, linuxFiles, linuxDirs []string
 			}
 		}
 		for _, file := range files {
-			// readSettingsFile gives a missing file as an empty map (no policy) and nil only for a file that holds null.
+			// ReadClaudeSettingsFile gives a missing file as an empty map (no policy) and nil only for a file that holds null.
 			settings, err := readSettings(file)
 			if err == nil && settings == nil {
 				err = errors.New(file + " is not a JSON object")

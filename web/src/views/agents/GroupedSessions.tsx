@@ -5,7 +5,7 @@
 // a section reads its own sessions while it is open, a page at a time, and stops when it is folded, so the groups of a
 // long list cost nothing until someone looks into one. By space on several computers, each computer is a section of
 // its own around its spaces (#13522); a space's heading starts a new Agent in its folder (#13523).
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { neverConnected } from "../../lib/add-computer";
 import { openCloseSpace, SPACE_CLOSE_FEATURE, spaceCloseScope, type SpaceCloseTarget } from "../../lib/close-space-request";
@@ -18,10 +18,11 @@ import { getState, onHubEvent, useStore } from "../../lib/store";
 import { SectionList } from "../../lib/section-list";
 import { selectSidebarMachines } from "../../lib/sidebar-machines";
 import { computerSections, groupMachines, holdsPlace, JUST_FINISHED_KEY, type ComputerSection, type GroupDimension, type SessionGroup, type SessionPlace } from "../../lib/session-groups";
+import { drawnFrom } from "../../lib/drawn-list";
 import { onShownHint } from "../../lib/shown-hints";
 import { useFolded } from "../../lib/use-folded";
 import { nestUnderParents, type StableRowOrder } from "../../lib/side-sessions";
-import { useHeldOrder } from "../../lib/sidebar-engaged";
+import { useHeldOrder } from "../../lib/held-order";
 import { useSidebarTimeSort, useStabilizedTimeOrder } from "../../lib/sidebar-time-sort";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { PHONE, useMedia } from "../../lib/viewport";
@@ -74,6 +75,12 @@ export interface GroupedSource<T> {
   noteRows?: (rows: readonly T[]) => void;
 }
 
+/** Per-section rendered row identities reported up to `PagedSessionList` while filtered (`#42034`). */
+export interface SectionVisibleRows {
+  settled: boolean;
+  ids: readonly string[];
+}
+
 export interface GroupedSessionsProps<T> {
   groups: SessionGroup[];
   dimension: GroupDimension;
@@ -109,9 +116,12 @@ export interface GroupedSessionsProps<T> {
   placeOf?: (row: T) => SessionPlace;
   justFinished?: boolean;
   chipless?: boolean;
+  /** Reports each open section's currently drawn row identities, or `null` when that section folds or unmounts. */
+  onSectionVisibleRows?: (groupKey: string, state: SectionVisibleRows | null) => void;
 }
 
 const NO_HELD: readonly never[] = [];
+const NO_IDS: readonly string[] = [];
 /** Keep concurrent open-section fetches below HTTP/1.1's 6-connection origin limit so active-route APIs and static chunks stay unblocked. */
 const MAX_CONCURRENT_SECTION_LOADS = 2;
 
@@ -177,7 +187,7 @@ function scheduleSectionLoad(priority: number, run: () => Promise<void>, signal:
   });
 }
 
-type SectionProps<T> = Pick<GroupedSessionsProps<T>, "dimension" | "kind" | "scope" | "source" | "renderRow" | "groupName" | "groupLead" | "groupTip" | "machineName" | "open" | "isOpen" | "locating" | "onLocateMiss" | "foldScope" | "heldSeen" | "placeOf" | "justFinished" | "chipless"> & { closeSpaces: boolean; allowNewInGroup: boolean };
+type SectionProps<T> = Pick<GroupedSessionsProps<T>, "dimension" | "kind" | "scope" | "source" | "renderRow" | "groupName" | "groupLead" | "groupTip" | "machineName" | "open" | "isOpen" | "locating" | "onLocateMiss" | "foldScope" | "heldSeen" | "placeOf" | "justFinished" | "chipless" | "onSectionVisibleRows"> & { closeSpaces: boolean; allowNewInGroup: boolean };
 type SidebarMachine = ReturnType<typeof selectSidebarMachines>[number];
 
 export function GroupedSessions<T>({ groups, byComputer = false, machineOrder, ...p }: GroupedSessionsProps<T>) {
@@ -206,7 +216,7 @@ function startIn(group: SessionGroup, kind: string, dimension: GroupDimension, m
 }
 
 /** A run of sections, a bounded number of them at first (a computer's spaces, or the whole list). */
-function GroupList<T>({ groups, onExcluded, dimension, kind, scope, source, renderRow, groupName, groupLead, groupTip, machineName, open, isOpen, locating, onLocateMiss, foldScope, heldSeen, placeOf, closeSpaces, allowNewInGroup, nested = false }: SectionProps<T> & { groups: readonly SessionGroup[]; onExcluded?: (key: string, n: number) => void; nested?: boolean }) {
+function GroupList<T>({ groups, onExcluded, dimension, kind, scope, source, renderRow, groupName, groupLead, groupTip, machineName, open, isOpen, locating, onLocateMiss, foldScope, heldSeen, placeOf, onSectionVisibleRows, closeSpaces, allowNewInGroup, nested = false }: SectionProps<T> & { groups: readonly SessionGroup[]; onExcluded?: (key: string, n: number) => void; nested?: boolean }) {
   const machines = useStore(selectSidebarMachines);
   const [all, setAll] = useState(false);
   const adjusted = groups;
@@ -226,7 +236,7 @@ function GroupList<T>({ groups, onExcluded, dimension, kind, scope, source, rend
         renderRow={renderRow} name={groupName(group)} lead={groupLead?.(group)} tip={groupTip?.(group)} machineName={machineName} several={several}
         holds={Boolean((open && holdsPlace(group, dimension, open)) || (dimension === "todo" && !group.rest && group.needs > 0))}
         holdsOpen={Boolean(open && holdsPlace(group, dimension, open))} isOpen={isOpen} locating={locating} onLocateMiss={onLocateMiss}
-        foldScope={foldScope} onExcluded={onExcluded}
+        foldScope={foldScope} onExcluded={onExcluded} onSectionVisibleRows={onSectionVisibleRows}
         heldRows={sectionHeld} hideIds={hideIds} onClearSeen={heldSeen?.onClear} onRows={heldSeen?.onRows}
         closeSpaces={closeSpaces && !group.rest && Boolean(group.spaceId || group.filters.group && group.filters.machine_id)
           && machines.some((machine) => machine.online && machine.id === (group.places[0]?.machine || group.filters.machine_id))}
@@ -295,11 +305,13 @@ const STEP_ASIDE = "transition-transform duration-150 group-hover/sec:-translate
 const MENU_ROOM = "transition-transform duration-150 group-hover/sec:-translate-x-6 group-has-[[data-row-menu]:focus-visible]/sec:-translate-x-6 [@media(hover:none)]:mr-9";
 const BOTH_ROOM = "transition-transform duration-150 group-hover/sec:-translate-x-12 group-has-[[data-space-add]_:focus-visible]/sec:-translate-x-12 group-has-[[data-row-menu]:focus-visible]/sec:-translate-x-12 [@media(hover:none)]:mr-15";
 
-function GroupSection<T>({ group, first, startsOpen, dimension, kind, scope, source, renderRow, name, lead, tip, machineName, several, holds, holdsOpen, isOpen, locating, onLocateMiss, foldScope, onExcluded, start, closeSpaces, heldRows, hideIds, onClearSeen, onRows }: {
+function GroupSection<T>({ group, first, startsOpen, dimension, kind, scope, source, renderRow, name, lead, tip, machineName, several, holds, holdsOpen, isOpen, locating, onLocateMiss, foldScope, onExcluded, onSectionVisibleRows, start, closeSpaces, heldRows, hideIds, onClearSeen, onRows }: {
   group: SessionGroup; first: boolean; startsOpen: boolean; dimension: GroupDimension; kind: string; scope: ListFilters; source: GroupedSource<T>;
   renderRow: (row: T, within: GroupDimension, group: SessionGroup) => ReactNode; name: string; lead?: ReactNode; tip?: string; machineName: (id: string) => string; several: boolean; holds: boolean; holdsOpen?: boolean; isOpen?: (row: T) => boolean; locating?: boolean; onLocateMiss?: () => void; foldScope?: string;
   /** Hears how many of its rows it leaves out while open (a computer's heading counts without them too). */
   onExcluded?: (key: string, n: number) => void;
+  /** Reports this section's currently drawn row identities while open. */
+  onSectionVisibleRows?: (groupKey: string, state: SectionVisibleRows | null) => void;
   /** Its heading's + (#13523): a new Agent where its sessions are. */
   start?: () => void;
   closeSpaces: boolean;
@@ -358,7 +370,7 @@ function GroupSection<T>({ group, first, startsOpen, dimension, kind, scope, sou
         </>}>
         {!folded && <>
           {dimension === "project" && <GroupPlaces group={group} machineName={machineName} />}
-          <GroupRows group={group} dimension={dimension} scope={scope} source={source} renderRow={renderRow} onExcluded={setExcluded} heldRows={heldRows} hideIds={hideIds} onRows={onRows} priority={group.needs > 0 || holds ? 1 : 0} isOpen={holdsOpen ? isOpen : undefined} locating={Boolean(holdsOpen && locating)} onLocateMiss={holdsOpen ? onLocateMiss : undefined} />
+          <GroupRows group={group} dimension={dimension} scope={scope} source={source} renderRow={renderRow} onExcluded={setExcluded} onSectionVisibleRows={onSectionVisibleRows} heldRows={heldRows} hideIds={hideIds} onRows={onRows} priority={group.needs > 0 || holds ? 1 : 0} isOpen={holdsOpen ? isOpen : undefined} locating={Boolean(holdsOpen && locating)} onLocateMiss={holdsOpen ? onLocateMiss : undefined} />
         </>}
       </Section>
       {showMenu && menu && (
@@ -400,8 +412,9 @@ function GroupPlaces({ group, machineName }: { group: SessionGroup; machineName:
 }
 
 /** An open section's sessions: the list's own rows in presentation order. A few at first, then a page at a time. */
-function GroupRows<T>({ group, dimension, scope, source, renderRow, onExcluded, heldRows, hideIds, onRows, priority, isOpen, locating = false, onLocateMiss }: {
+function GroupRows<T>({ group, dimension, scope, source, renderRow, onExcluded, onSectionVisibleRows, heldRows, hideIds, onRows, priority, isOpen, locating = false, onLocateMiss }: {
   group: SessionGroup; dimension: GroupDimension; scope: ListFilters; source: GroupedSource<T>; renderRow: (row: T, within: GroupDimension, group: SessionGroup) => ReactNode; onExcluded?: (n: number) => void;
+  onSectionVisibleRows?: (groupKey: string, state: SectionVisibleRows | null) => void;
   heldRows: readonly T[]; hideIds?: ReadonlySet<string>; onRows?: (rows: readonly T[]) => void; priority: number;
   isOpen?: (row: T) => boolean; locating?: boolean; onLocateMiss?: () => void;
 }) {
@@ -412,9 +425,14 @@ function GroupRows<T>({ group, dimension, scope, source, renderRow, onExcluded, 
   const priorityRef = useRef(priority);
   priorityRef.current = priority;
   const list = useMemo(() => new (follows ? SectionList : SessionList)<T>(path, identity, compare, undefined, removeIdentity, {
-    summary, roots, crossMachineHierarchy, counts: false, presentation: rowOrder ? { ...rowOrder, parentOf } : undefined,
+    summary, roots, crossMachineHierarchy, counts: false,
     schedule: (run, signal) => scheduleSectionLoad(priorityRef.current, run, signal),
-  }), [path, identity, compare, removeIdentity, summary, roots, crossMachineHierarchy, follows, rowOrder, parentOf]);
+  }), [path, identity, compare, removeIdentity, summary, roots, crossMachineHierarchy, follows]);
+  // An archive refreshes pins and mutes, which can rebuild the comparator. Reorder in place so open groups
+  // keep their loaded pages and the scroller never collapses to the headings (#51341).
+  useLayoutEffect(() => {
+    list.setPresentation(rowOrder ? { ...rowOrder, parentOf } : undefined);
+  }, [list, rowOrder, parentOf]);
   // the groups are built again with every read: the list follows what they select, not which object says it
   const selected = filterQuery({ ...scope, ...group.filters }, {});
   const filters = useMemo(() => ({ ...scope, ...group.filters }), [selected]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -427,31 +445,7 @@ function GroupRows<T>({ group, dimension, scope, source, renderRow, onExcluded, 
   const heading = `${group.count}/${group.needs}`;
   const countAtStart = useRef(group.count);
   const headingRead = useRef<string | null>(null);
-  useEffect(() => {
-    countAtStart.current = group.count;
-    headingRead.current = null;
-    void list.setFilters(filters).catch(() => {});
-    // the hub's message for the hint onShownHint acts on (registered first, so it is the one the hint is for); after a
-    // hidden stretch pass no hint so SectionList always reconciles instead of skipping a chain across hidden time
-    let hint: ListChangeHint | undefined;
-    const offHint = onHubEvent(event, (msg) => { hint = msg; });
-    const off = onShownHint(event, (replayed) => list.invalidate(replayed ? undefined : hint));
-    return () => { offHint(); off(); list.reset(); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- countAtStart captures the group count at filter start; later heading changes run the effect below
-  }, [list, filters, event]);
-  // What no hint names, a session joining the section, shows in its heading's numbers (the read that named the groups):
-  // when they change, the section reads. If the group's count changes while the first read is still in flight, catch up
-  // once `page.loaded` flips true (without treating the initial async `needs` badge fetch as a stale read).
-  useEffect(() => {
-    if (!page.loaded) return;
-    const prev = headingRead.current;
-    headingRead.current = heading;
-    if (prev === null) {
-      if (group.count !== countAtStart.current) list.invalidate();
-      return;
-    }
-    if (prev !== heading) list.invalidate();
-  }, [list, heading, group.count, page.loaded]);
+  const activeQuery = useRef<string | null>(null);
   const [limit, setLimit] = useState<number>(SESSION_LIST_METRICS.groupPreview);
   const unheldRows = useMemo(
     () => excludeIdentities?.size || excludeRow
@@ -496,6 +490,43 @@ function GroupRows<T>({ group, dimension, scope, source, renderRow, onExcluded, 
   const openIndex = isOpen ? arranged.findIndex(isOpen) : -1;
   const effectiveLimit = openIndex >= limit ? openIndex + 1 : limit;
   const rows = arranged.length > effectiveLimit ? arranged.slice(0, effectiveLimit) : arranged;
+  // Declared before the filter-reset effect so a filter change sees `activeQuery` cleared by cleanup and never
+  // reports the previous query's rows as settled for the new query.
+  useEffect(() => {
+    if (!onSectionVisibleRows) return;
+    const settled = activeQuery.current === selected && Boolean(page.loaded || page.error);
+    onSectionVisibleRows(group.key, { settled, ids: settled && page.loaded ? rows.map(identity) : NO_IDS });
+  }, [onSectionVisibleRows, group.key, selected, page.loaded, page.error, rows, identity]);
+  useEffect(() => {
+    if (!onSectionVisibleRows) return;
+    return () => onSectionVisibleRows(group.key, null);
+  }, [onSectionVisibleRows, group.key]);
+  useEffect(() => {
+    activeQuery.current = selected;
+    countAtStart.current = group.count;
+    headingRead.current = null;
+    void list.setFilters(filters).catch(() => {});
+    // the hub's message for the hint onShownHint acts on (registered first, so it is the one the hint is for); after a
+    // hidden stretch pass no hint so SectionList always reconciles instead of skipping a chain across hidden time
+    let hint: ListChangeHint | undefined;
+    const offHint = onHubEvent(event, (msg) => { hint = msg; });
+    const off = onShownHint(event, (replayed) => list.invalidate(replayed ? undefined : hint));
+    return () => { activeQuery.current = null; offHint(); off(); list.reset(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- countAtStart captures the group count at filter start; later heading changes run the effect below
+  }, [list, filters, event]);
+  // What no hint names, a session joining the section, shows in its heading's numbers (the read that named the groups):
+  // when they change, the section reads. If the group's count changes while the first read is still in flight, catch up
+  // once `page.loaded` flips true (without treating the initial async `needs` badge fetch as a stale read).
+  useEffect(() => {
+    if (!page.loaded) return;
+    const prev = headingRead.current;
+    headingRead.current = heading;
+    if (prev === null) {
+      if (group.count !== countAtStart.current) list.invalidate();
+      return;
+    }
+    if (prev !== heading) list.invalidate();
+  }, [list, heading, group.count, page.loaded]);
   const autoLoadCount = useRef(0);
   useEffect(() => {
     if (!locating || !isOpen || !page.loaded || page.loading || page.loadingMore || page.error) return;
@@ -513,12 +544,13 @@ function GroupRows<T>({ group, dimension, scope, source, renderRow, onExcluded, 
     }
     onLocateMiss?.();
   }, [locating, isOpen, page.loaded, page.loading, page.loadingMore, page.error, page.hasMore, page.rows.length, arranged, list, onLocateMiss]);
+  const drawn = useMemo(() => drawnFrom(list), [list]);
   const more = () => {
     if (visibleRows.length <= effectiveLimit) void list.more().catch(() => {});
     setLimit(effectiveLimit + PAGE_SIZE);
   };
   return <>
-    {rows.map((row) => <div key={identity(row)} data-session-row="">
+    {rows.map((row) => <div key={identity(row)} ref={drawn} data-session-row="">
       {nesting?.nested.has(row) ? <div data-nested-session className={SESSION_LIST_STYLE.nestedRow}>{renderRow(row, dimension, group)}</div> : renderRow(row, dimension, group)}
     </div>)}
     {page.loading && (!page.loaded || page.loadingMore) && !rows.length && <ListLoading />}

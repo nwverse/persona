@@ -10,9 +10,12 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -54,6 +57,7 @@ func TestTriageRules(t *testing.T) {
 // the error, which the node reported with Codex's kind.
 func codexFailedTurn(id, errText, kind string) proto.Session {
 	c := stopped(id, "我先跑一下测试")
+	c.StartedByPersona = true
 	c.Agent, c.TurnError, c.TurnErrorKind = "codex", errText, kind
 	return c
 }
@@ -444,6 +448,16 @@ func TestTriageOff(t *testing.T) {
 	}
 }
 
+func waitForTriage(t *testing.T, s *Service, sid string) {
+	t.Helper()
+	key := [2]string{"box", sid}
+	waitFor(t, "triage of "+sid, func() bool {
+		s.work.mu.Lock()
+		defer s.work.mu.Unlock()
+		return !s.work.triaging[key] && s.work.entries[key] != nil
+	})
+}
+
 // Turns that ended while the manager could not hear of them are triaged when it looks.
 func TestBackfillTriagesUnread(t *testing.T) {
 	s, f := workService(t)
@@ -455,14 +469,7 @@ func TestBackfillTriagesUnread(t *testing.T) {
 	seen.UpdatedAt, seen.State = time.Now().Add(-time.Hour), proto.StateIdle
 	f.setSessions("box", c, old, seen)
 	s.workTick(context.Background(), time.Now())
-	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if _, ok := s.workEntry([2]string{"box", "s1"}); ok {
-			break
-		}
-		if time.Now().After(end) {
-			t.Fatal("recent unread turn not triaged")
-		}
-	}
+	waitForTriage(t, s, "s1")
 	for _, sid := range []string{"s2", "s3"} {
 		if _, ok := s.workEntry([2]string{"box", sid}); ok {
 			t.Fatalf("%s was triaged", sid)
@@ -473,24 +480,20 @@ func TestBackfillTriagesUnread(t *testing.T) {
 	}
 
 	// It connects again: the next tick looks again at once, not a minute later.
+	base := time.Now()
 	later := apiErrorTurn("s6", "API Error: 503 upstream")
-	later.UpdatedAt = time.Now().Add(-time.Minute)
+	later.UpdatedAt = base.Add(-time.Minute)
 	f.setSessions("box", c, old, seen, later)
-	s.workTick(context.Background(), time.Now().Add(time.Second))
-	time.Sleep(200 * time.Millisecond)
-	if _, ok := s.workEntry([2]string{"box", "s6"}); ok {
-		t.Fatal("looked again before a minute without a reconnect")
-	}
-	s.workReconnected()
-	s.workTick(context.Background(), time.Now().Add(2*time.Second))
-	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+	synctest.Test(t, func(t *testing.T) {
+		s.workTick(context.Background(), base.Add(time.Second))
+		elapse(200 * time.Millisecond)
 		if _, ok := s.workEntry([2]string{"box", "s6"}); ok {
-			break
+			t.Fatal("looked again before a minute without a reconnect")
 		}
-		if time.Now().After(end) {
-			t.Fatal("a turn that ended while it was away was not caught up after it connected")
-		}
-	}
+	})
+	s.workReconnected()
+	s.workTick(context.Background(), base.Add(2*time.Second))
+	waitForTriage(t, s, "s6")
 }
 
 // Off until the user turns it on; turning a part off stops what it had going.
@@ -1123,7 +1126,7 @@ func pendingModelCard(t *testing.T, s *Service, row proto.Session) proto.Interac
 	s.work.cards[ix.ID] = ix
 	s.work.loaded = true
 	s.work.mu.Unlock()
-	putPending(s, &pending{ix: ix, local: func(ctx context.Context, r proto.Resolution) error {
+	pendCard(s, cardbooktest.Card{Ix: ix, Local: func(ctx context.Context, r proto.Resolution) error {
 		_, err := s.workAnswer(ctx, ix.ID, r)
 		return err
 	}})
@@ -1180,9 +1183,7 @@ func TestModelRouteCustomAnswerHandsOffToSupervisor(t *testing.T) {
 	if !ok || !stored.Work.Deferred {
 		t.Fatalf("expected deferred work entry after handoff, got ok=%v work=%+v", ok, stored.Work)
 	}
-	s.supervise.mu.Lock()
-	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-	s.supervise.mu.Unlock()
+	g, pending := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigIdle)
 	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
 		t.Fatalf("supervisor signal missing replacement instruction: pending=%v signal=%+v", pending, g)
 	}
@@ -1219,9 +1220,7 @@ func TestModelRouteReanswerHandsOffToSupervisor(t *testing.T) {
 	if !strings.Contains(f.eventTypes(), "interaction_reanswered") {
 		t.Fatalf("missing interaction_reanswered event: %s", f.eventTypes())
 	}
-	s.supervise.mu.Lock()
-	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-	s.supervise.mu.Unlock()
+	g, pending := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigIdle)
 	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
 		t.Fatalf("supervisor signal missing reanswer handoff: pending=%v signal=%+v", pending, g)
 	}

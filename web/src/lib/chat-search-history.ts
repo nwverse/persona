@@ -1,4 +1,5 @@
 // Paging and folded-work reads start only when the chat needs earlier search or navigation results.
+import { t } from "../i18n";
 import type { Item } from "./types";
 
 /** How many pages one "Load earlier and keep searching" loads (Android: 20). */
@@ -6,6 +7,21 @@ export const SEARCH_PAGES = 20;
 
 /** How a run of loading earlier history ended: `start` reached the start of the chat; the others say why it stopped. */
 export type SearchLoadOutcome = "start" | "stopped" | "busy" | "load_failed" | "no_progress" | "page_cap";
+
+const SEARCH_NOTICE: Record<SearchLoadOutcome, string | null> = {
+  start: null,
+  stopped: "chat-chatview.search_stopped",
+  busy: "chat-chatview.search_busy",
+  load_failed: "chat-chatview.search_load_failed",
+  no_progress: "chat-chatview.search_no_progress",
+  page_cap: "chat-chatview.search_page_cap",
+};
+
+/** Only the search dialog needs the text explaining why paging stopped. */
+export async function loadSearchNotice(options: Parameters<typeof loadEarlierForSearch>[0]) {
+  const key = SEARCH_NOTICE[await loadEarlierForSearch(options)];
+  return key ? t(key) : null;
+}
 
 /** What of the transcript the run looks at between pages. */
 export interface SearchLoadState {
@@ -35,11 +51,16 @@ export async function loadEarlierForSearch(o: {
     if (now.loading || (now.loadingEarlier && !o.joinEarlier)) return "busy";
     const firstSeq = now.items[0]?.seq ?? Infinity;
     await o.load();
+    if (o.stopped()) return "stopped";
     await o.frame();
+    if (o.stopped()) return "stopped";
     await o.frame();
+    if (o.stopped()) return "stopped";
     const after = o.get();
+    const nowFirst = after.items[0]?.seq ?? Infinity;
+    if (nowFirst > firstSeq && !after.error) continue; // newer rows took the place of these: on from the first of them
     // nothing older came: failed if an error stands (the same text as an earlier failure counts), else just nothing
-    if ((after.items[0]?.seq ?? Infinity) >= firstSeq) return after.error ? "load_failed" : "no_progress";
+    if (nowFirst >= firstSeq) return after.error ? "load_failed" : "no_progress";
     o.onPage(page + 1);
     if (!after.hasMore) return "start";
   }
@@ -126,11 +147,14 @@ export async function fetchFoldsForSearch(o: {
         left -= foldItemsSize(items);
         o.onFold(f, items);
       } catch {
+        if (o.stopped()) return;
         failed++;
       }
     }
   };
-  await Promise.all(Array.from({ length: Math.max(1, o.concurrency ?? 2) }, worker));
+  const rawConcurrency = o.concurrency ?? 2;
+  const workers = Math.max(1, Number.isFinite(rawConcurrency) ? Math.floor(rawConcurrency) : 2);
+  await Promise.all(Array.from({ length: workers }, worker));
   return { failed, capped: capped || (left <= 0 && queue.length > 0), stopped: o.stopped() };
 }
 

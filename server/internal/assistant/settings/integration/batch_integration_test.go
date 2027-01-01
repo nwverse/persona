@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"slices"
 	"strings"
 	"sync"
@@ -13,9 +12,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
-	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/convpins/pintest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	publishingtest "github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -204,40 +205,24 @@ func (st *durableBatchMemStore) MarkResolvedInteractionOutcome(context.Context, 
 	return nil
 }
 
-func newBatchService(t *testing.T, hub *batchTestHub, store assistant.Store) *assistant.Service {
+// newBatchService takes the modules off at startup, as the manager does. Without them a store whose opt-in modules are
+// off reports restart_required from the first read.
+func newBatchService(t *testing.T, hub *batchTestHub, store assistant.Store, off ...string) *assistant.Service {
 	t.Helper()
 	return assistant.New(assistant.Options{
-		Hub:     hub,
-		Store:   func() assistant.Store { return store },
-		Modules: []modapi.Module{},
-		Logf:    safeBatchLogf(t),
+		Hub:        hub,
+		Store:      func() assistant.Store { return store },
+		Modules:    []modapi.Module{},
+		ModulesOff: off,
+		Logf:       safeBatchLogf(t),
 	})
 }
 
-// safeBatchLogf returns the Service logger for a batch fixture. Background timers outlive the test: the direction-tree
-// settle timer (about a second, direction_tree.go) can fire after the test function and its cleanups have finished, and
-// its error path logs through the Service Logf. Calling t.Logf then panics the whole binary ("Log in goroutine after …
-// has completed", #28919). While the test is running every line goes to t.Logf unchanged; once it has ended, late lines
-// go to the standard logger instead, so a real background error stays visible rather than being dropped. The mutex
-// serializes the flag with the logger, so a line in flight cannot call t.Logf after testing marks the test done.
+// safeBatchLogf returns the Service logger for a batch fixture: the direction-tree settle timer (about a second,
+// direction_tree.go) can fire after the test and its cleanups have finished.
 func safeBatchLogf(t *testing.T) func(format string, args ...any) {
 	t.Helper()
-	var mu sync.Mutex
-	ended := false
-	t.Cleanup(func() {
-		mu.Lock()
-		ended = true
-		mu.Unlock()
-	})
-	return func(format string, args ...any) {
-		mu.Lock()
-		defer mu.Unlock()
-		if !ended {
-			t.Logf(format, args...)
-			return
-		}
-		log.Print("assistant background log after " + t.Name() + " ended: " + fmt.Sprintf(format, args...))
-	}
+	return publishingtest.Logf(t)
 }
 
 func callSettingsTool(ctx context.Context, s *assistant.Service, sessionID string, payload any) proto.ToolResult {
@@ -277,8 +262,8 @@ func answerCard(t *testing.T, ctx context.Context, s *assistant.Service, cardID 
 func answerCardExpectEnded(t *testing.T, ctx context.Context, s *assistant.Service, cardID string, allow bool) {
 	t.Helper()
 	err := tryAnswerCard(ctx, s, cardID, allow)
-	if !errors.Is(err, approvaldurable.ErrNotPending) {
-		t.Fatalf("answer card %s: err = %v, want approvaldurable.ErrNotPending", cardID, err)
+	if !errors.Is(err, cardanswer.ErrNotPending) {
+		t.Fatalf("answer card %s: err = %v, want cardanswer.ErrNotPending", cardID, err)
 	}
 	got := i18n.Localize(err, i18n.En)
 	wantStale := i18n.T(i18n.En, "assistant-answered.ended_stale")
@@ -320,13 +305,13 @@ func TestPersonaSettingsBatchMultiKeyAndMixedTrustAtomicApply(t *testing.T) {
 	}()
 
 	card := awaitBatchCard(t, hub)
-	if card.ToolName != "persona_settings" || card.DecisionClass != proto.DecisionDirection {
+	if card.ToolName != "persona_settings" || card.DecisionClass != proto.DecisionInPerson {
 		t.Fatalf("unexpected card metadata: tool=%q class=%q", card.ToolName, card.DecisionClass)
 	}
 	for _, want := range []string{
 		"Apply 5 setting changes:",
 		"1. ", "2. ", "3. ", "4. ", "5. ",
-		"sandbox -> prompt",
+		"sandbox → prompt",
 		guidance,
 		"Work Box", "/srv/dev/projects/demo",
 		"retired-node", "/srv/old/app",
@@ -600,7 +585,7 @@ func TestPersonaSettingsBatchSecurityBoundariesAndLocales(t *testing.T) {
 	go func() {
 		done <- callSettingsTool(ctx, s, "c1", map[string]any{
 			"changes": []map[string]any{
-				{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"},
+				{"action": "set", "key": "assistant.max_rework_rounds", "value": 3},
 				{"action": "set", "key": "assistant.recording_audio_days", "value": 7},
 			},
 		})
@@ -944,10 +929,10 @@ func TestPersonaSettingsBatchNotes(t *testing.T) {
 			revs, err := st.SettingsWithRevisions(ctx, map[string]any{"assistant": &saved})
 			wantNotes, wantMode, wantText := "new notes", "prompt", "Applied 2 setting changes"
 			if stale {
-				wantNotes, wantMode, wantText = "concurrent", "", "fresh approval"
+				wantNotes, wantMode, wantText = "concurrent", "sandbox", "fresh approval"
 			}
-			if err != nil || revs["assistant"] != 1 || saved.Notes == nil || *saved.Notes != wantNotes || saved.ReadonlyMode != wantMode || !strings.Contains(toolResultText(got), wantText) {
-				t.Fatalf("notes=%v mode=%q revs=%v err=%v result=%s", saved.Notes, saved.ReadonlyMode, revs, err, toolResultText(got))
+			if err != nil || revs["assistant"] != 1 || saved.Notes == nil || *saved.Notes != wantNotes || saved.Permissions.Readonly() != wantMode || !strings.Contains(toolResultText(got), wantText) {
+				t.Fatalf("notes=%v mode=%q revs=%v err=%v result=%s", saved.Notes, saved.Permissions.Readonly(), revs, err, toolResultText(got))
 			}
 		})
 	}
@@ -959,7 +944,7 @@ func TestPersonaSettingsBatchChatRelay(t *testing.T) {
 			ctx := t.Context()
 			st := &menuMCPStore{labsTestStore: &labsTestStore{durableBatchMemStore: newDurableBatchMemStore()}}
 			on := true
-			profile := assistant.Settings{ChatReplyRelay: &on, PinnedDirectionsMigrated: true}
+			profile := assistant.Settings{ChatReplyRelay: &on, Lists: pintest.Migrated()}
 			if err := st.PutSettings(ctx, map[string]any{"assistant": profile, "assistant.relay": json.RawMessage(`{"queue":{"target":[{"tool":"chat_reply"},{"tool":"conversation_send"}]}}`)}); err != nil {
 				t.Fatal(err)
 			}

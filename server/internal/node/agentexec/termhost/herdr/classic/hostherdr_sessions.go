@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // The account's other herdr sessions (#2196, herdr/sessions.go). A node on the default herdr server drives every
@@ -74,20 +75,14 @@ func (s *Session) Name() string { return s.name }
 // Client is the named session's herdr client.
 func (s *Session) Client() *herdr.Client { return s.c }
 
-// newHerdrSessions are the named sessions next to own: nil when own is not the default server at its usual socket (a
+// NewSessions are the named sessions next to own: nil when own is not the default server at its usual socket (a
 // node on a session of its own, or pointed elsewhere by HERDR_SOCKET_PATH) or on Windows (herdr's named-pipe layout
 // there is not checked).
-func newHerdrSessions(own *herdr.Client, logf func(format string, args ...any)) *Sessions {
-	if runtime.GOOS == "windows" || !own.OnDefaultServer() {
+func NewSessions(own *herdr.Client, logf func(format string, args ...any)) *Sessions {
+	if runtime.GOOS == "windows" || osproc.IsHarmonyOS() || !own.OnDefaultServer() {
 		return nil
 	}
 	return &Sessions{Own: own, List: own.ListSessions, Logf: logf}
-}
-
-// NewSessions builds the named-session tracker next to own, or nil when own
-// is not the default server or on Windows.
-func NewSessions(own *herdr.Client, logf func(format string, args ...any)) *Sessions {
-	return newHerdrSessions(own, logf)
 }
 
 func (s *Sessions) log(format string, args ...any) {
@@ -260,19 +255,10 @@ func (s *Sessions) sortedLocked() []*Session {
 	return out
 }
 
+// sameSocket reports whether two socket paths identify the same listener.
 func sameSocket(a, b string) bool {
 	return a != "" && b != "" && filepath.Clean(a) == filepath.Clean(b)
 }
-
-// SameSocket reports whether two socket paths identify the same listener.
-func SameSocket(a, b string) bool { return sameSocket(a, b) }
-
-// FromNamed asks every named session through the compatibility name used by the layout snapshot.
-func FromNamed[T any](ctx context.Context, until time.Time, sessions []*Session, get func(context.Context, *Session) (T, error), last func(*Session) (T, bool)) []T {
-	return fromNamed(ctx, until, sessions, get, last)
-}
-
-func normalizeHerdrAgent(name string) string { return NormalizeHerdrAgent(name) }
 
 func (ns *Session) LastLayout() (*host.Layout, bool) {
 	ns.mu.Lock()

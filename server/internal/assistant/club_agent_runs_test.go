@@ -11,6 +11,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -160,7 +163,7 @@ func TestClubAgentStartFollowsATodoAndWakesSupervision(t *testing.T) {
 	if len(sent) != 1 || strings.Contains(string(sent[0]), "todo_") {
 		t.Fatalf("the connector got %s", sent)
 	}
-	todo, ok := s.clubAgentRunOf(clubTestKey)
+	todo, ok := s.todos.clubRun(clubTestKey)
 	if !ok || todo.Title != "Port the parser to Go" || todo.ExternalRun.Status != assistantwire.TodoExternalRunStatusRunning {
 		t.Fatalf("followed to-do = %+v (%v)", todo, ok)
 	}
@@ -182,7 +185,7 @@ func TestClubAgentStartFollowsATodoAndWakesSupervision(t *testing.T) {
 	ext.setRead(clubRead("waiting", clubMsg{Role: "assistant", At: stretch.Add(time.Minute).Format(time.RFC3339), Text: "Allow running make test?"}))
 	s.pollClubAgentRuns(ctx, time.Now())
 	waiting := todoNow(s, todo.ID)
-	if waiting.ExternalRun.Status != assistantwire.TodoExternalRunStatusWaiting || !clubHasKind(s, todo.ID, sigIdle) {
+	if waiting.ExternalRun.Status != assistantwire.TodoExternalRunStatusWaiting || !clubHasKind(s, todo.ID, supervisequeue.SigIdle) {
 		t.Fatalf("waiting: run=%+v pending=%v", waiting.ExternalRun, pendingKinds(s, todo.ID))
 	}
 	afterWait := pendingCount(s, todo.ID)
@@ -213,7 +216,7 @@ func TestClubAgentStartFollowsATodoAndWakesSupervision(t *testing.T) {
 	s.pollClubAgentRuns(ctx, time.Now())
 	done := todoNow(s, todo.ID)
 	if done.ExternalRun.Status != assistantwire.TodoExternalRunStatusDone || done.ExternalRun.Summary != "Ported; 42 tests pass." ||
-		done.Supervision.State != reviewPending || !clubHasKind(s, todo.ID, sigReview) {
+		done.Supervision.State != todobook.ReviewPending || !clubHasKind(s, todo.ID, supervisequeue.SigReview) {
 		t.Fatalf("done: run=%+v ledger=%+v pending=%v", done.ExternalRun, done.Supervision, pendingKinds(s, todo.ID))
 	}
 	reviews := pendingCount(s, todo.ID)
@@ -255,7 +258,7 @@ func TestClubAgentSendLinksTheNamedTodoAndRestarts(t *testing.T) {
 	}
 
 	// The owner asks for more on the same session with no todo_id: the to-do that followed it follows it again.
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = reviewRework; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewRework; return true }); err != nil {
 		t.Fatal(err)
 	}
 	clubCallTool(t, s, clubAgentSendTool, map[string]any{"session_key": clubTestKey, "text": "Also check errors"})
@@ -282,7 +285,7 @@ func TestClubAgentTrackingIsOptional(t *testing.T) {
 	ext.fail = true
 	ext.mu.Unlock()
 	clubCallTool(t, s, clubAgentStartTool, map[string]any{"account_id": "acc_1", "text": "Do it"})
-	if _, ok := s.clubAgentRunOf(clubTestKey); ok || len(s.todosOf(context.Background(), "*")) != 0 {
+	if _, ok := s.todos.clubRun(clubTestKey); ok || len(s.todosOf(context.Background(), "*")) != 0 {
 		t.Fatalf("an untracked call made a to-do: %+v", s.todosOf(context.Background(), "*"))
 	}
 
@@ -294,7 +297,7 @@ func TestClubAgentTrackingIsOptional(t *testing.T) {
 		}
 		return ""
 	}
-	setSettings(t, s, func(v *Settings) { v.TodosV2, v.TasksKernel.state = ptr(false), labsOff })
+	setSettings(t, s, func(v *Settings) { v.TodosV2, v.Retired = ptr(false), savedtest.Retired("tasks_kernel", false) })
 	if got := schema(); !strings.Contains(got, `"todo_id"`) || !strings.Contains(got, `"todo_title"`) || !strings.Contains(got, `"account_id"`) ||
 		!strings.Contains(got, `"required":["account_id","text"]`) {
 		t.Fatalf("schema with saved Tasks Labs opt-outs: %s", got)
@@ -303,7 +306,7 @@ func TestClubAgentTrackingIsOptional(t *testing.T) {
 	ext.fail = false
 	ext.mu.Unlock()
 	clubCallTool(t, s, clubAgentStartTool, map[string]any{"account_id": "acc_1", "text": "Do it"})
-	if _, ok := s.clubAgentRunOf(clubTestKey); !ok {
+	if _, ok := s.todos.clubRun(clubTestKey); !ok {
 		t.Fatal("a saved Labs opt-out blocked default tracking")
 	}
 }
@@ -332,18 +335,18 @@ func TestClubAgentAsyncAnswerAfterAcknowledgementWakesAgain(t *testing.T) {
 	s, ext := clubService(t)
 	ctx, now := context.Background(), time.Now()
 	clubCallTool(t, s, clubAgentStartTool, map[string]any{"account_id": "acc_1", "text": "Write the plan"})
-	todo, _ := s.clubAgentRunOf(clubTestKey)
+	todo, _ := s.todos.clubRun(clubTestKey)
 	supervised(t, s, todo.ID)
 	stretch := todoNow(s, todo.ID).ExternalRun.UpdatedAt
 	ack := clubMsg{Role: "assistant", At: stretch.Add(10 * time.Second).Format(time.RFC3339), Text: "好，就按你给的这份资料来做方案，不读仓库。"} // i18n-ignore
 	ext.setRead(clubRead("", ack))
 	s.pollClubAgentRuns(ctx, now)
 	s.pollClubAgentRuns(ctx, now)
-	if got := todoNow(s, todo.ID); got.ExternalRun.Summary != ack.Text || !clubHasKind(s, todo.ID, sigReview) {
+	if got := todoNow(s, todo.ID); got.ExternalRun.Summary != ack.Text || !clubHasKind(s, todo.ID, supervisequeue.SigReview) {
 		t.Fatalf("the acknowledgement: run=%+v pending=%v", got.ExternalRun, pendingKinds(s, todo.ID))
 	}
 	// The supervisor sends the work back; its wake is consumed.
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = reviewRework; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewRework; return true }); err != nil {
 		t.Fatal(err)
 	}
 	s.supervise.mu.Lock()
@@ -360,7 +363,7 @@ func TestClubAgentAsyncAnswerAfterAcknowledgementWakesAgain(t *testing.T) {
 	s.pollClubAgentRuns(ctx, now.Add(clubagentread.AfterDoneEvery)) // the next read agrees: done
 	done := todoNow(s, todo.ID)
 	if done.ExternalRun.Status != assistantwire.TodoExternalRunStatusDone || done.ExternalRun.Summary != answer.Text ||
-		done.Supervision.State != reviewPending || !clubHasKind(s, todo.ID, sigReview) {
+		done.Supervision.State != todobook.ReviewPending || !clubHasKind(s, todo.ID, supervisequeue.SigReview) {
 		t.Fatalf("the late answer: run=%+v ledger=%+v pending=%v", done.ExternalRun, done.Supervision, pendingKinds(s, todo.ID))
 	}
 }

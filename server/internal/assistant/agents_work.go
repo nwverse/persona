@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/authrelay"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -29,12 +31,10 @@ import (
 // on the session lists), the cards among the snapshot's interactions (answered with manager.action); what the manager
 // sends an agent goes through device.call session.send.
 
-// TriageSwitches turn the triage and each of its actions on, all off until the user turns them on (Settings › Session Triage,
-// settings agents.triage): the triage calls a model on every stopped turn, and a "Continue" or a wake runs a turn of the
-// agent on its own model (docs/assistant/agent-work.md "Switches").
+// TriageSwitches controls session check-ins. Only the token-free reply reminder defaults to on.
 type TriageSwitches struct {
 	Enabled      bool `json:"enabled"`       // triage stopped turns: the lists' line, done no longer unread
-	AutoContinue bool `json:"auto_continue"` // "Continue" after a transient model error, and once a usage limit reset
+	AutoContinue bool `json:"auto_continue"` // "Continue" once a usage limit resets
 	Wake         bool `json:"wake"`          // wake agents whose wait should be over
 	Decide       bool `json:"decide"`        // cards for what the user is to decide
 	ToolLoop     bool `json:"tool_loop"`     // detect repeated tool calls while a turn runs
@@ -51,19 +51,16 @@ type TriageSwitches struct {
 	// ReplyReminderMinutes: after how long since the user looked. 0: 30 (a PUT with 0 keeps it, a negative one clears it).
 	ReplyReminderMinutes int `json:"reply_reminder_minutes,omitempty"`
 	// TransientRetry: "Continue" after a transient model error, with bounded attempts and backoff.
-	// A rule with no triage model call, independent of Enabled and on when unset.
+	// A rule with no triage model call, independent of Enabled and off when unset.
 	TransientRetry *bool `json:"transient_retry,omitempty"`
 }
 
-// transientOn: a transient model error is continued automatically (the switch unset counts as on).
-func (sw TriageSwitches) transientOn() bool { return sw.TransientRetry == nil || *sw.TransientRetry }
+func (sw TriageSwitches) transientOn() bool { return set(sw.TransientRetry) }
 
 // active: the manager follows stopped turns at all: the triage, or only the transient errors it continues.
 func (sw TriageSwitches) active() bool { return sw.Enabled || sw.transientOn() }
 
-// wakes: w's pending wake still goes under sw. A transient error's "Continue" is transient_retry's alone; everything
-// else needs the main switch, then closeout_ask for a status question, auto_continue for a usage limit's continue and
-// wake for a wait's wake.
+// Only transient retries can wake a session independently of the main switch.
 func (sw TriageSwitches) wakes(w proto.WorkState) bool {
 	switch {
 	case w.CloseoutAsk == closeoutAskPending:
@@ -240,6 +237,7 @@ type workBook struct {
 	testEvents []db.WorkEvent
 	// eventWrites are the work events and model counts still on their way to the store (the tests wait on them).
 	eventWrites sync.WaitGroup
+	events      agentdelivery.WorkEventQueue
 }
 
 func (b *workBook) init() {
@@ -274,11 +272,11 @@ type approval struct {
 
 func (a approval) covers(w *proto.WorkState) bool { return cardpolicy.ApprovalCovers(a.then, w) }
 
-// triedTurn is a turn a triage was attempted on: a failed one is tried again after workRetryTriage, not every tick.
-// read is what an attempt read of the turn (triageRead), which the attempts after it on the same turn use again.
+// triedTurn keeps the last attempt and its transcript for retries of the same turn.
 type triedTurn struct {
-	turn, at time.Time
-	read     *turnRead
+	turn, at    time.Time
+	read        *turnRead
+	modelFailed bool // a skipped turn also records an attempt, but never needs an idle retry
 }
 
 // turnRead is a session's latest turn as triage read it: what the user asked, its last reply and the exact items.
@@ -482,8 +480,8 @@ func workRetiredForTurn(w proto.WorkState, turnAt time.Time) bool {
 }
 
 func retiredRetry(c proto.Session, e db.SessionWork) (db.SessionWork, bool) {
-	failure, _ := latestTurnError(c)
-	return agentdelivery.RetiredRetry(c, e, failure, transientRateLimited(c))
+	failure, _ := models.LatestTurnError(c)
+	return agentdelivery.RetiredRetry(c, e, failure, models.TransientRateLimited(c))
 }
 
 // loadWork reads session_work back (once; false while it cannot be read). A card the hub still has up (only the
@@ -545,7 +543,7 @@ func (s *Service) loadWork(ctx context.Context) bool {
 			forgot = append(forgot, e)
 			continue
 		}
-		if c, ok := v.session(e.MachineID, e.SessionID); ok {
+		if c, ok := agentdelivery.RetrySession(e, v.session); ok {
 			if retired, recovered := retiredRetry(c, e); recovered {
 				rows[i] = retired
 				forgot = append(forgot, retired)
@@ -602,7 +600,7 @@ func (s *Service) loadWork(ctx context.Context) bool {
 	for _, id := range retiredInferredIDs {
 		// The interaction inventory can restore a legacy card before work loads.
 		// Ending history alone would leave that live card keeping sessionBusy true.
-		s.finishInteraction(id)
+		s.FinishInteraction(id)
 	}
 	return true
 }
@@ -640,26 +638,14 @@ func (s *Service) saveWork(e db.SessionWork) {
 // startEventWrite serializes new event writes with fixture teardown. A stopped service starts no new write.
 func (s *Service) startEventWrite(write func()) {
 	s.work.mu.Lock()
-	if s.runCtx().Err() != nil {
-		s.work.mu.Unlock()
-		return
+	defer s.work.mu.Unlock()
+	if s.runCtx().Err() == nil {
+		s.work.eventWrites.Go(write)
 	}
-	s.work.eventWrites.Add(1)
-	s.work.mu.Unlock()
-	go func() {
-		defer s.work.eventWrites.Done()
-		write()
-	}()
 }
 
 func (s *Service) workEvent(machine, session, kind string, detail map[string]any) {
-	e := db.WorkEvent{At: time.Now().UTC(), MachineID: machine, SessionID: session, Kind: kind, Detail: detail}
-	st := s.workDB()
-	if st == nil {
-		s.rememberWorkEvent(e)
-		return
-	}
-	s.startEventWrite(func() { s.writeWorkEvent(context.Background(), st, e) })
+	s.workEventAt(machine, session, kind, time.Now(), detail)
 }
 
 // workEventAt is workEvent for something that happened at a time the caller knows (the hub's report of when it took
@@ -671,7 +657,9 @@ func (s *Service) workEventAt(machine, session, kind string, at time.Time, detai
 		s.rememberWorkEvent(e)
 		return
 	}
-	s.startEventWrite(func() { s.writeWorkEvent(context.Background(), st, e) })
+	s.work.mu.Lock()
+	defer s.work.mu.Unlock()
+	s.work.events.Enqueue(s.runCtx(), st, e, &s.work.eventWrites, s.logf)
 }
 
 // workEventNow writes on the caller's stack: a synchronous hub report is already bounded by its caller, while an
@@ -867,7 +855,7 @@ func (s *Service) loadedWorkReport(ctx context.Context) *WorkReport {
 		s.work.mu.Unlock()
 		return r
 	}
-	r.Sessions = agentdelivery.CollectWorkReportSessions(s.work.entries, r.On, workShown, transientReported)
+	r.Sessions = agentdelivery.CollectWorkReportSessions(s.work.entries, r.On, fleetview.WorkShown, fleetview.TransientReported)
 	s.work.mu.Unlock()
 	r.Sessions = agentdelivery.FinalizeWorkReportSessions(r.Sessions, func(sw SessionWork) bool {
 		return s.staleRuntimeExternalWork(sw.MachineID, sw.SessionID, sw.Work)

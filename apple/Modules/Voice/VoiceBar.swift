@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// The voice conversation's bar (docs/assistant/voice.md 6.2): the composer turned into it in place, in the composer's own shape
@@ -150,7 +151,7 @@ struct VoiceBar: View {
     private func statusText(_ status: VoiceBarStatus) -> some View {
         Text(status.text)
             .font(Theme.Font.secondaryStrong)
-            .foregroundStyle(AppStyle.current.usesBeautifulUI ? theme.colors.ink : Color.primary)
+            .foregroundStyle(ComposerInk.primary(theme))
             .lineLimit(1)
             .accessibilityIdentifier("voice-status")
     }

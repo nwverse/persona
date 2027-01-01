@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -97,7 +98,6 @@ func TestRuntimeBotmuxSentinelPreviews(t *testing.T) {
 		t.Errorf("empty update: got %q / %q", s.LastText, s.Subagents[1].LastText)
 	}
 }
-
 func TestRuntimeBotmuxSentinelNewOwner(t *testing.T) {
 	rh, h, _ := runtimePush(t, 0)
 	rh.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"sample","last_text":"first owner's words","subagents":[{"id":"child","last_text":"earlier child"}]}]}`))
@@ -109,7 +109,6 @@ func TestRuntimeBotmuxSentinelNewOwner(t *testing.T) {
 		t.Errorf("new owner's preview: got owner %q, text %q, children %+v", s.SourceInstanceID, s.LastText, s.Subagents)
 	}
 }
-
 func TestRuntimeBotmuxSentinelPaneMerges(t *testing.T) {
 	for name, merge := range map[string]func(*Node, *proto.Session){"opencode": (*Node).mergeOpencodeRow, "pi": (*Node).mergePiRow} {
 		t.Run(name, func(t *testing.T) {
@@ -132,7 +131,6 @@ func TestRuntimeBotmuxSentinelPaneMerges(t *testing.T) {
 		})
 	}
 }
-
 func TestRuntimeSessionsAreListedAndPushed(t *testing.T) {
 	n, hub := runtimeNode(t)
 	host := dialRuntime(t, n, dshHello())
@@ -322,28 +320,9 @@ func TestRuntimeRowCanNarrowSendCapability(t *testing.T) {
 	}
 }
 
-// A row's modes capability (#1843): what the runtime declared, for a row whose agent takes Claude Code's modes or is the
-// runtime's own, never a subagent's. Rows of a runtime that did not declare it say false, not nothing.
+// A row's modes capability (#1843): rows of a runtime that did not declare modes say false, not nothing.
+// Pure runtimereg.Modes rule matrix lives in node/agentexec/runtimereg/routing_rules_bot_test.go.
 func TestRuntimeModesCapability(t *testing.T) {
-	for _, c := range []struct {
-		declared        bool
-		rt, rtAgent, id string
-		agent           string
-		want            bool
-	}{
-		{true, "orca", "", "session-1", "claude", true},
-		{true, "agy", "agy", "session-1", "agy", true},
-		{true, "opencode-4242", "opencode", "session-1", "opencode", true},
-		{true, "paseo", "", "session-1", "codex", false},
-		{true, "paseo", "", "session-1", "claude", true},
-		{true, "paseo", "paseo", "session-1", "paseo", false}, // Paseo's catch-all (opencode, grok, ...): its modes refuses them
-		{true, "orca", "", "session-1" + subagentSep + "a1", "claude", false},
-		{false, "dsh", "dsh", "session-1", "dsh", false},
-	} {
-		if got := runtimeModes(c.declared, c.rt, c.rtAgent, proto.Session{SessionID: c.id, Agent: c.agent}); got != c.want {
-			t.Errorf("%+v: modes %v", c, got)
-		}
-	}
 	n, _ := runtimeNode(t)
 	host := dialRuntime(t, n, map[string]any{"runtime": "dsh"})
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "session-4"}}})
@@ -520,8 +499,8 @@ func TestRuntimeItemsAndDeltasReachTheHub(t *testing.T) {
 	if err := json.Unmarshal(hub.items[0], &pushed); err != nil || !pushed.Update {
 		t.Fatalf("in-place update flag lost: %s (%v)", hub.items[0], err)
 	}
-	if n.runtimes.watching["session-4"] != 7 {
-		t.Fatalf("watched seq %d", n.runtimes.watching["session-4"])
+	if got := n.runtimes.watches.Load().Cursor("session-4"); got != 7 {
+		t.Fatalf("watched seq %d", got)
 	}
 }
 
@@ -761,12 +740,9 @@ func testRuntimeStartForwardsAgyImageOnlyPrompt(t *testing.T, runtimeID string) 
 func TestPollAgentsPublishesWithoutHerdr(t *testing.T) {
 	n, hub := runtimeNode(t)
 	n.events = newHerdrEvents()
-	n.metas = map[string]quickMeta{}
-	n.bgScans = map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	n.panePIDs = map[string]panePID{}
-	n.modes = map[string]sessionModes{}
-	n.driving = map[string]bool{}
-	n.panes = map[string]string{}
+	resetSettingsBook(n)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go n.pollAgents(ctx)
@@ -1223,10 +1199,10 @@ func TestAgyPlanApprovalUpdatesPersistedMode(t *testing.T) {
 	if err := os.MkdirAll(asstDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	n.state.put(nonAsstID, sessionState{
+	recordtest.Put(n.state, nonAsstID, recordtest.Row{
 		Launcher: agyAgent, Cwd: "/w/app", AppMode: proto.ModePlan,
 	})
-	n.state.put(asstID, sessionState{
+	recordtest.Put(n.state, asstID, recordtest.Row{
 		Launcher: agyAgent, Cwd: asstDir, AppMode: proto.ModePlan, AppModeExplicit: true, RuntimeAssistant: true,
 	})
 	n.noteModes(asstID, proto.ModePlan, "")
@@ -1287,7 +1263,7 @@ func TestAgyPlanApprovalUpdatesPersistedMode(t *testing.T) {
 		if res.Approve == nil || !*res.Approve || res.Mode != "acceptEdits" {
 			t.Fatalf("unexpected resolution for %s: %+v", sid, res)
 		}
-		if st, _ := n.state.get(sid); st.AppMode != proto.ModePlan {
+		if st, _ := recordtest.Get(n.state, sid); st.AppMode != proto.ModePlan {
 			t.Fatalf("%s mutated AppMode speculatively to %q before companion mode.set confirmation", sid, st.AppMode)
 		}
 	}
@@ -1322,7 +1298,7 @@ func TestAgyPlanApprovalUpdatesPersistedMode(t *testing.T) {
 			t.Fatalf("follow-up send reverted AGY back to plan mode: %v", gotModes)
 		}
 	}
-	if st, ok := n.state.get(asstID); !ok || st.AppMode != "acceptEdits" {
+	if st, ok := recordtest.Get(n.state, asstID); !ok || st.AppMode != "acceptEdits" {
 		t.Fatalf("assistant persisted AppMode = %q (ok=%v), want acceptEdits", st.AppMode, ok)
 	}
 	if m := n.assistantModeOf(asstID); m != "acceptEdits" {
@@ -1381,13 +1357,13 @@ func TestAgyPlanApprovalUpdatesPersistedMode(t *testing.T) {
 	if m := n.assistantModeOf(asstID); m != proto.ModeBypass {
 		t.Fatalf("assistantModeOf after auto degrade = %q, want bypassPermissions", m)
 	}
-	if st, _ := n.state.get(asstID); st.AppMode != proto.ModeBypass || !st.AutoDegraded {
+	if st, _ := recordtest.Get(n.state, asstID); st.AppMode != proto.ModeBypass || !st.AutoDegraded {
 		t.Fatalf("assistant state after auto degrade = %+v, want AppMode=bypassPermissions AutoDegraded=true", st)
 	}
 
 	// Negative cases: rejected, dismissed, empty/plan mode, spoofed mode.set mismatch, and same-mode (default->default) no-op.
 	const rejectID = "agy-11111111-2222-4333-8444-555555555553"
-	n.state.put(rejectID, sessionState{Launcher: agyAgent, Cwd: "/w/app", AppMode: proto.ModePlan})
+	recordtest.Put(n.state, rejectID, recordtest.Row{Launcher: agyAgent, Cwd: "/w/app", AppMode: proto.ModePlan})
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
 		{"session_id": rejectID, "agent": agyAgent, "cwd": "/w/app", "permission_mode": proto.ModePlan, "status": proto.StatusWorking},
 	}})
@@ -1410,7 +1386,7 @@ func TestAgyPlanApprovalUpdatesPersistedMode(t *testing.T) {
 		}, &got); err != nil {
 			t.Fatalf("negative %s: %v", tc.name, err)
 		}
-		if st, _ := n.state.get(rejectID); st.AppMode != proto.ModePlan {
+		if st, _ := recordtest.Get(n.state, rejectID); st.AppMode != proto.ModePlan {
 			t.Fatalf("negative case %q mutated AppMode to %q, want plan", tc.name, st.AppMode)
 		}
 	}
@@ -1442,7 +1418,7 @@ func TestAgyPlanApprovalUpdatesPersistedMode(t *testing.T) {
 	})
 	// Flush notification processing via a round-trip RPC.
 	_, _ = nodeCall(t, n, "session.send", map[string]any{"session_id": rejectID, "text": "ping"})
-	if st, _ := n.state.get(rejectID); st.AppMode != proto.ModePlan {
+	if st, _ := recordtest.Get(n.state, rejectID); st.AppMode != proto.ModePlan {
 		t.Fatalf("spoofed bypassPermissions mutated AppMode to %q, want plan", st.AppMode)
 	}
 	hub.mu.Lock()
@@ -1453,7 +1429,7 @@ func TestAgyPlanApprovalUpdatesPersistedMode(t *testing.T) {
 
 	// Same-mode (default -> default) plan approval reconciles state without emitting a redundant hub audit row.
 	const sameID = "agy-11111111-2222-4333-8444-555555555554"
-	n.state.put(sameID, sessionState{Launcher: agyAgent, Cwd: "/w/app", AppMode: "default"})
+	recordtest.Put(n.state, sameID, recordtest.Row{Launcher: agyAgent, Cwd: "/w/app", AppMode: "default"})
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
 		{"session_id": sameID, "agent": agyAgent, "cwd": "/w/app", "permission_mode": "default", "status": proto.StatusWorking},
 	}})
@@ -1485,7 +1461,7 @@ func TestAgyPlanApprovalUpdatesPersistedMode(t *testing.T) {
 	// Lightweight node with n.state == nil and n.modes == nil must never panic on plan approval or mode.set.
 	light := &Node{runtimes: newRuntimeRegistry(), home: n.home}
 	lightConn := light.runtimes.add(nil)
-	lightConn.ready, lightConn.hello.Runtime, lightConn.hello.Agent = true, agyRuntimeID, agyAgent
+	readyAs(lightConn, agyRuntimeID, agyAgent)
 	light.runtimes.setSessions(lightConn, []proto.Session{{SessionID: extID, Agent: agyAgent}})
 	lightConn.notePendingPlanMode(extID, "acceptEdits", nil)
 	if !light.applyAgyPlanApprovedMode(lightConn, extID, pendingPlanMode{requested: "acceptEdits"}, "acceptEdits") {

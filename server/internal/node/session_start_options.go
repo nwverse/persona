@@ -6,6 +6,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,7 +32,7 @@ type workStartOptions struct {
 
 func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, host string, configured, readCatalog bool) (workStartOptions, error) {
 	opts := workStartOptions{ModelMode: "default"}
-	if !validNodeLauncherName(name) && n.runtimeOf(name) == nil {
+	if !launchers.ValidName(name) && n.runtimeOf(name) == nil {
 		return opts, workStartRefused("work_launcher_unavailable", "Choose an available launcher on this computer.")
 	}
 	ctx = withStartHost(ctx, host)
@@ -46,15 +51,17 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 		if own && opts.AgentType == "" {
 			opts.AgentType = l.Agent
 		}
-		if m, ok := n.managedLauncher(name); ok && opts.AgentType == "" {
+		if m, ok := n.managed.Launcher(name); ok && opts.AgentType == "" {
 			opts.AgentType = m.AgentType()
 		}
 		if opts.AgentType == "" {
 			opts.AgentType = launcherAgentType(name)
 		}
 		// A Codex the runtime creates with no first message (Paseo's) does not need one.
-		opts.PromptRequired = opts.AgentType == "codex" && !(own && l.PromptOptional)
-		opts.InlinePrompt = true
+		runtimeFamily := agentexec.Family(opts.AgentType)
+		runtimePolicy := agentexec.WorkStartPolicyFor(runtimeFamily, l.PromptOptional, own, true)
+		opts.PromptRequired = runtimePolicy.PromptRequired
+		opts.InlinePrompt = runtimePolicy.InlinePrompt
 		return opts, nil
 	}
 	kind := n.startKind(ctx)
@@ -70,7 +77,7 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 	if _, err := n.launcherFor(kind); err != nil {
 		return opts, workStartRefused("work_launcher_unavailable", "No session host can start this launcher.")
 	}
-	managed, isManaged := n.managedLauncher(name)
+	managed, isManaged := n.managed.Launcher(name)
 	if isManaged && managed.AgentType() == "agy" {
 		return opts, workStartRefused("work_launcher_unavailable", "The launcher runtime is offline.")
 	}
@@ -99,25 +106,26 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 	if codex {
 		opts.AgentType = "codex"
 	}
-	if !slices.Contains([]string{"claude", "codex", traexAgent, ompAgent}, opts.AgentType) ||
-		(opts.AgentType == "codex" && !codex) || (opts.AgentType == ompAgent && name != ompAgent) {
+	family := agentexec.Family(opts.AgentType)
+	if !agentexec.WorkStartSupported(family, name, codex) {
 		return opts, workStartRefused("work_launcher_unavailable", "This harness cannot start through the selected launcher.")
 	}
 	command := name
 	if isManaged {
 		command = opts.AgentType
 	}
-	check := localCallableCommand(command)
+	check := hostproc.LocalCallableCommand(command)
 	if isManaged && managed.Local {
-		check = localProgramCommand(proto.ExpandHome(cmp.Or(managed.Program, "claude"), n.home))
+		check = hostproc.LocalProgramCommand(proto.ExpandHome(cmp.Or(managed.Program, "claude"), n.home))
 	}
-	if err := loginShell(ctx, check).Run(); err != nil {
+	if err := oneShot(loginShell(ctx, check)).Run(); err != nil {
 		return opts, workStartRefused("work_launcher_unavailable", "The launcher command is missing on this computer.")
 	}
 	// A Codex in a terminal starts with no first message too: it waits in its box for one (codex_waiting.go).
-	opts.PromptRequired = false
-	opts.InlinePrompt = opts.AgentType != "claude"
-	opts.Attachments = opts.AgentType == "claude"
+	policy := agentexec.WorkStartPolicyFor(family, false, false, false)
+	opts.PromptRequired = policy.PromptRequired
+	opts.InlinePrompt = policy.InlinePrompt
+	opts.Attachments = policy.Attachments
 	if !codex && opts.AgentType != "claude" {
 		return opts, nil
 	}
@@ -127,12 +135,12 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 		return opts, nil
 	}
 	if !codex && !isManaged {
-		probe, err := n.launcherProbe(ctx, name, "--model", modelCheckProbe)
+		probe, err := n.launcherConfig().Probe(ctx, name, "--model", modelCheckProbe)
 		if err != nil {
 			if !nativeClaudeFile(name, probe.File) {
 				return opts, nil // no positive proof this launcher forwards the flag
 			}
-			probe = Probe{Agent: "claude", Args: []string{"--model", modelCheckProbe}}
+			probe = mprobe.Probe{Agent: "claude", Args: []string{"--model", modelCheckProbe}}
 		}
 		if probe.Agent != "claude" {
 			return opts, workStartRefused("work_launcher_unavailable", "The launcher does not start the advertised harness.")
@@ -141,7 +149,7 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 			opts.ModelMode, opts.FixedModel = "fixed", fixed
 			return opts, nil
 		}
-		if forwardedModel(probe, modelCheckProbe) != nil {
+		if modelswitch.ForwardedModel(probe.Agent, probe.Args, modelCheckProbe) != nil {
 			return opts, nil
 		}
 	}
@@ -168,7 +176,7 @@ func nativeClaudeFile(name, path string) bool {
 	if name != "claude" || path == "" {
 		return false
 	}
-	head, err := scriptHead(path)
+	head, err := launchers.ScriptHead(path)
 	if err != nil {
 		return err.Error() == "not a script"
 	}

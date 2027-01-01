@@ -18,23 +18,25 @@ import (
 // feed kept, no card pending, no store.
 type fakeHost struct {
 	*platformtest.FakeBase
-	hiddenSpaces  map[string]bool   // the spaces extensions may not see
-	hiddenTodos   map[string]bool   // the to-dos judged, true for hidden
-	hiddenCalls   [][]string        // ids asked through TodosHidden
-	titles        map[string]string // to-do → its title
-	todosErr      error             // the to-dos cannot be read
-	openTodos     map[string]bool   // the to-dos in memory and not done
-	noted         map[string]string // conversation → its noted space
-	spaces        map[string]string // conversation → its space as ConversationSpace tells it
-	machines      map[string]string // conversation → its machine
-	assistantRows map[string]bool   // the sessions a computer lists as the assistant's
-	kept          []assistantwire.FeedItem
-	plans         map[string]keptPlan
-	shown         []string // the conversations Shown was asked for, in order
-	pending       []proto.Interaction
-	interactions  InteractionStore  // the cards' store; nil: the manager keeps none
-	fleetNames    map[string]string // an id → the id of the computer the fleet names by it
-	sessionReads  []string          // the machines whose sessions were read, in order
+	hiddenSpaces    map[string]bool   // the spaces extensions may not see
+	hiddenTodos     map[string]bool   // the to-dos judged, true for hidden
+	hiddenCalls     [][]string        // ids asked through TodosHidden
+	titles          map[string]string // to-do → its title
+	todosErr        error             // the to-dos cannot be read
+	openTodos       map[string]bool   // the to-dos in memory and not done
+	noted           map[string]string // conversation → its noted space
+	spaces          map[string]string // conversation → its space as ConversationSpace tells it
+	machines        map[string]string // conversation → its machine
+	assistantRows   map[string]bool   // the sessions a computer lists as the assistant's
+	kept            []assistantwire.FeedItem
+	plans           map[string]keptPlan
+	shown           []string // the conversations Shown was asked for, in order
+	pending         []proto.Interaction
+	interactions    InteractionStore  // the cards' store; nil: the manager keeps none
+	fleetNames      map[string]string // an id → the id of the computer the fleet names by it
+	sessionReads    []string          // the machines whose sessions were read, in order
+	routineSessions map[string]string // routine id → conversation id
+	scheduleFailed  bool              // simulate schedule read failure (RoutineSessions returns ok=false)
 }
 
 // keptPlan is a plan of the feed kept without a database: its last change and whether it is open.
@@ -52,7 +54,11 @@ func (h *fakeHost) ConversationMachine(_ context.Context, sid, machine string) s
 	return machine
 }
 
-func (h *fakeHost) ConversationSpace(_ context.Context, id string) (string, bool) {
+func (h *fakeHost) ConversationSpace(_ context.Context, id string, notedOnly bool) (string, bool) {
+	if notedOnly {
+		sp, ok := h.noted[id]
+		return sp, ok
+	}
 	sp, ok := h.spaces[id]
 	return sp, ok
 }
@@ -76,12 +82,16 @@ func (h *fakeHost) InteractionStore(machine string) (InteractionStore, string) {
 	return h.interactions, machine
 }
 
-func (h *fakeHost) IsAssistantRow(c proto.Session) bool { return h.assistantRows[c.SessionID] }
+func (h *fakeHost) AssistantRow(c proto.Session) (bool, bool) {
+	return h.assistantRows[c.SessionID], false
+}
 
-func (h *fakeHost) IsLogicalOfflineRow(proto.Session) bool { return false }
-
-func (h *fakeHost) KeptFeed(conversation string, keep func(assistantwire.FeedItem, *time.Time, bool) bool) []assistantwire.FeedItem {
+func (h *fakeHost) KeptFeed(conversation string, w Window) ([]assistantwire.FeedItem, map[string]bool) {
 	var items []assistantwire.FeedItem
+	var openPlans map[string]bool
+	if w.cursor == nil {
+		openPlans = map[string]bool{}
+	}
 	for _, it := range h.kept {
 		if it.Conversation != conversation {
 			continue
@@ -91,35 +101,33 @@ func (h *fakeHost) KeptFeed(conversation string, keep func(assistantwire.FeedIte
 		if ok {
 			at = &p.at
 		}
-		if keep(it, at, ok && p.open) {
+		if w.keep(it, at, ok && p.open, openPlans) {
 			items = append(items, it)
 		}
 	}
-	return items
+	return items, openPlans
 }
 
 func (h *fakeHost) LaterTodos(context.Context) (map[string]string, bool) {
 	return map[string]string{}, true
 }
 
-func (h *fakeHost) LogicalRowSpace(context.Context, proto.Session) (string, bool) { return "", false }
+func (h *fakeHost) LogicalRowSpace(context.Context, proto.Session) (string, bool, bool) {
+	return "", false, false
+}
 
 func (h *fakeHost) MachineAllowed(context.Context, string, string) bool { return true }
-
-func (h *fakeHost) NotedSpaces(_ context.Context, ids []string) map[string]string {
-	out := map[string]string{}
-	for _, id := range ids {
-		if sp, ok := h.noted[id]; ok {
-			out[id] = sp
-		}
-	}
-	return out
-}
 
 func (h *fakeHost) PendingInteractions() []proto.Interaction { return h.pending }
 
 func (h *fakeHost) RoutineSessions(context.Context) (map[string]string, bool) {
-	return map[string]string{}, true
+	if h.scheduleFailed {
+		return nil, false
+	}
+	if h.routineSessions == nil {
+		return map[string]string{}, true
+	}
+	return h.routineSessions, true
 }
 
 func (h *fakeHost) Sessions(ctx context.Context, machine string) ([]proto.Session, error) {
@@ -131,7 +139,15 @@ func (h *fakeHost) SessionTodos(map[[2]string]bool) map[[2]string][]string {
 	return map[[2]string][]string{}
 }
 
-func (h *fakeHost) Shown(_ context.Context, conversation string, items []assistantwire.FeedItem) []assistantwire.FeedItem {
+func (h *fakeHost) PresentItem(_ context.Context, item assistantwire.FeedItem) assistantwire.FeedItem {
+	return item
+}
+
+func (h *fakeHost) CardDoneAt(context.Context, []string, bool) map[string]time.Time {
+	return map[string]time.Time{}
+}
+
+func (h *fakeHost) ArchivedFeed(_ context.Context, conversation string, items []assistantwire.FeedItem) []assistantwire.FeedItem {
 	h.shown = append(h.shown, conversation)
 	return items
 }

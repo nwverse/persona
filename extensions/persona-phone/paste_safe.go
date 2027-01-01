@@ -60,15 +60,61 @@ func deviceAdvertisesCapability(dev deviceEntry, capability string) bool {
 }
 
 // pasteElementSensitive reports whether an element is a password, PIN,
-// verification-code or CAPTCHA target that must never receive a paste.
+// verification-code, payment security-code or CAPTCHA target that must never
+// receive a paste or direct text entry.
 func pasteElementSensitive(el screenElement) bool {
 	if el.Secret {
 		return true
 	}
-	lower := strings.ToLower(el.Name + " " + el.Placeholder + " " + el.ResourceID)
-	for _, needle := range []string{"password", "passwd", "pin code", "pin码", "pin 码", "_pin", "pin_", "密码", "口令", "验证码", "校验码", "动态码", "otp", "sms", "verify", "verification", "captcha", "滑块"} {
+	raw := el.Name + " " + el.Placeholder + " " + el.ResourceID + " " + el.Role + " " + strings.Join(el.States, " ")
+	lower := strings.ToLower(raw)
+	for _, needle := range []string{
+		"password", "passwd", "passcode", "pin code", "pin码", "pin 码",
+		"security code", "安全码", "密码", "口令", "验证码", "校验码", "动态码",
+		"sms", "verify", "verification", "captcha", "滑块",
+	} {
 		if strings.Contains(lower, needle) {
 			return true
+		}
+	}
+	for _, word := range []string{"pin", "pwd", "cvv", "cvc", "secret"} {
+		if containsIdentifierWord(raw, word) {
+			return true
+		}
+	}
+	return forEachIdentifierToken(raw, isOTPFieldToken)
+}
+
+// otpFieldSuffixes are the identifier suffixes that, after "hotp", still name
+// an OTP field ("hotpcode", "hotpinput") without matching ordinary words such
+// as "hotpot", "hotplate" or "hotpants".
+var otpFieldSuffixes = []string{
+	"code", "input", "field", "edit", "text", "box", "view", "widget",
+	"token", "secret", "key", "pin", "auth", "login", "form", "entry",
+	"cell", "digit", "number", "num", "value", "verify", "verification",
+	"seed", "id", "ui", "layout",
+}
+
+// isOTPFieldToken reports whether a lowercased identifier token names a
+// one-time-password field: otp/totp/hotp themselves, tokens starting with otp
+// or totp, tokens ending with otp, and hotp-prefixed field identifiers such as
+// hotpcode or hotpinput.
+func isOTPFieldToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	if strings.HasSuffix(token, "otp") {
+		return true
+	}
+	if strings.HasPrefix(token, "otp") || strings.HasPrefix(token, "totp") {
+		return true
+	}
+	if strings.HasPrefix(token, "hotp") {
+		rest := token[len("hotp"):]
+		for _, suffix := range otpFieldSuffixes {
+			if strings.HasPrefix(rest, suffix) {
+				return true
+			}
 		}
 	}
 	return false
@@ -121,6 +167,13 @@ func pastePreflight(proof string, dev deviceEntry, obs screenObserveResponse, pa
 	}
 	if pasteElementSensitive(el) {
 		return "Action paste blocked: password, PIN, verification-code and CAPTCHA fields never accept paste. Use fill_verification_code only for an OTP field, otherwise hand_to_user."
+	}
+	if !el.Focused {
+		for _, other := range obs.Elements {
+			if other.Focused && pasteElementSensitive(other) {
+				return "Action paste blocked: a sensitive password, PIN, verification-code or CAPTCHA field currently has focus. Focus the intended non-sensitive input first, re-observe, then retry paste, or call hand_to_user."
+			}
+		}
 	}
 	return ""
 }

@@ -4,6 +4,7 @@
     python3 scripts/ci/check_fast_compare.py rerun --work <log dir> --job <n> [--root <repo>]
     python3 scripts/ci/check_fast_compare.py compare --work <log dir> --base <sha> --changed <file> [--root <repo>]
         [--base-ref <ref>] [--tip <sha>] [--timeout-go <s>] [--timeout-other <s>] [--timeout-bin <timeout>]
+    python3 scripts/ci/check_fast_compare.py tests [--base-ref <ref>] [--module <dir>] <./package> <TestName>...
 
 scripts/test/check-fast.sh records each step that fails or times out in its log directory, as job.<n>.step.<m>: NUL-
 separated fields, the status (FAIL or TIMEOUT), the exit code, the directory it ran in (relative to the repository),
@@ -23,8 +24,8 @@ rerun prints the command that reruns just that, one line per failing package, su
 summary's "rerun:" lines. A timed-out step reruns whole.
 
 compare reruns the failures of every job in a detached worktree of the merge base (<log dir>/compare/base, made with
-git worktree add and removed with git worktree remove --force by that path); the ones that pass there once more in
-this working tree, each on its own; and with --tip the ones that also fail at the base at the base ref's tip
+git worktree add and removed with git worktree remove --force by that path); the ones that pass there in
+this working tree; and with --tip the ones that also fail at the base at the base ref's tip
 (<log dir>/compare/tip). It prints one line per failing test, suite or command:
 
   ALREADY   also fails at <base>
@@ -48,6 +49,13 @@ since go fails on such a pattern before it checks anything; a command left with 
 named test whose package the base does not have is. This file does not import the watcher: it runs where
 check-fast runs, with no watcher configuration. It decides nothing from hosted CI, whose runs are hours old.
 
+tests asks the same about Go tests you name, without a check-fast run: whether they fail at the merge base too.
+
+The named Go tests' answers at a commit are shared by the worktrees of this machine (scripts/ci/base_results.py), so
+one that another worktree has is not run again, and with every answer there no checkout is made.
+
+Independent commands run concurrently within the machine's CPU and slot limits. A potential NEW from parallel
+worktree reruns needs one more check with the other reruns stopped. Reports and logs stay in input order.
 Go tests rerun with -count=1, as every go test of check-fast's does, and in a go slot (scripts/heavy_slot.py, as
 check-fast's own go steps; PERSONA_HEAVY_SLOTS=0 turns the slots off). Each rerun has the timeout of its check-fast
 step. The exit code is 0 when the comparison ran, whatever it found, and 2 when it could not (no record, no checkout).
@@ -55,16 +63,26 @@ step. The exit code is 0 when the comparison ran, whatever it found, and 2 when 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+import functools
+import importlib.util
 import os
 from pathlib import Path
 import posixpath
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _proc  # noqa: E402
+from base_results import BaseResults  # noqa: E402
+
 HEAVY_SLOT = ROOT / "scripts" / "heavy_slot.py"
 TIMEOUT_CODES = (124, 137)  # GNU timeout's own code, and its -k kill (or the OOM killer)
 
@@ -190,8 +208,12 @@ class Checkout:
         if self.path.exists():
             raise CompareError("%s is in the way; remove it with git worktree remove --force %s" % (self.path, self.path))
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        code, output = self.run(["git", "-C", str(self.root), "worktree", "add", "--detach", "--quiet", str(self.path),
-                                 self.commit.sha], cwd=self.root, timeout=600)
+        try:
+            code, output = self.run(["git", "-C", str(self.root), "worktree", "add", "--detach", "--quiet", str(self.path),
+                                     self.commit.sha], cwd=self.root, timeout=600)
+        except BaseException:
+            self.remove()
+            raise
         if code:
             self.remove()  # a checkout cut short can leave the worktree registered
             raise CompareError("git worktree add %s failed: %s" % (short(self.commit.sha), last_line(output)))
@@ -250,7 +272,15 @@ class Failure:
 
     def compare(self, checkout, run, timeouts, log):
         """One Verdict per subject at checkout.commit (ALREADY, NEW or UNKNOWN)."""
+        return self.run_at(checkout, run, timeouts)(log)
+
+    def run_at(self, checkout, run, timeouts):
+        """Run the command and return a function of log. Only the reporting thread numbers and writes logs."""
         raise NotImplementedError
+
+    def kept(self, results, commit, timeouts, log):
+        """compare's verdicts from the answers this machine already has for the commit, or None."""
+        return None
 
     def only(self, subjects):
         """The same failure narrowed to some of its subjects, or None for none of them."""
@@ -258,12 +288,14 @@ class Failure:
 
 
 class GoTests(Failure):
-    """The named Go tests that failed in one package of a module, rerun with -run '^(A|B)$'."""
+    """The named Go tests that failed in one package of a module, rerun with -run '^(A|B)$'. environment is the env
+    command the step ran go with (the guards' env CI_BASE_SHA=<sha>), which every rerun keeps."""
 
-    def __init__(self, module, package, names):
+    def __init__(self, module, package, names, environment=()):
         if not names or not package.startswith("."):
             raise ValueError("a Go failure needs a package and the tests that failed in it")
         self.module, self.package, self.names = module, package, list(dict.fromkeys(names))
+        self.environment = list(environment)
 
     def directory(self):
         """The package's directory, relative to the repository."""
@@ -272,11 +304,12 @@ class GoTests(Failure):
     def subjects(self):
         return ["%s %s" % (self.directory(), name) for name in self.names]
 
-    def pattern(self):
-        return "^(%s)$" % "|".join(re.escape(name) for name in self.names)
+    @staticmethod
+    def pattern(names):
+        return "^(%s)$" % "|".join(re.escape(name) for name in names)
 
     def argv(self):
-        return ["go", "test", "-count=1", "-run", self.pattern(), self.package]
+        return self.environment + ["go", "test", "-count=1", "-run", self.pattern(self.names), self.package]
 
     def rerun(self):
         return shell_line(self.module, self.argv())
@@ -290,17 +323,27 @@ class GoTests(Failure):
 
     def only(self, subjects):
         names = [name for name, subject in zip(self.names, self.subjects()) if subject in subjects]
-        return GoTests(self.module, self.package, names) if names else None
+        return GoTests(self.module, self.package, names, self.environment) if names else None
 
-    def compare(self, checkout, run, timeouts, log):
+    def run_at(self, checkout, run, timeouts):
         at = checkout.commit
         if not checkout.within(self.directory()).is_dir():
-            return [Verdict("UNKNOWN", subject, "not compared: %s has no %s" % (at, self.directory()))
-                    for subject in self.subjects()]
-        argv = ["go", "test", "-count=1", "-v", "-timeout", "%ds" % timeouts.go_inner(), "-run", self.pattern(),
-                self.package]
-        code, output = run(argv, cwd=checkout.within(self.module), timeout=timeouts.go, slot="go")
-        where = log(self.subjects()[0], output)
+            return lambda log: [Verdict("UNKNOWN", subject, "not compared: %s has no %s" % (at, self.directory()))
+                                for subject in self.subjects()]
+        code, output = run(self.verbose_argv(timeouts), cwd=checkout.within(self.module), timeout=timeouts.go, slot="go")
+        return lambda log: self.verdicts(at, code, output, log(self.subjects()[0], output))
+
+    def verbose_argv(self, timeouts):
+        # Parallel Go tests can finish in either order. The same set should run under one cache key even when
+        # its FAIL lines moved. Keep self.names in the original order for the rerun line, logs and verdicts.
+        return self.environment + ["go", "test", "-count=1", "-v", "-timeout", "%ds" % timeouts.go_inner(), "-run",
+                                   self.pattern(sorted(self.names)), self.package]
+
+    def kept(self, results, commit, timeouts, log):
+        found = results.find(commit.sha, self.module, self.verbose_argv(timeouts))
+        return found and self.verdicts(commit, *found, log(self.subjects()[0], found[1]))
+
+    def verdicts(self, at, code, output, where):
         results = {}
         for line in output.splitlines():
             match = GO_TEST_RESULT.match(line)  # top-level tests only: a subtest's line is indented
@@ -366,13 +409,15 @@ class PythonTests(Failure):
         ids = [test for test, subject in zip(self.ids, self.subjects()) if subject in subjects]
         return PythonTests(self.directory, self.module, ids, self.python, self.root) if ids else None
 
-    def compare(self, checkout, run, timeouts, log):
+    def run_at(self, checkout, run, timeouts):
         at = checkout.commit
         if not checkout.within(self.suite()).is_file():
-            return [Verdict("UNKNOWN", subject, "not compared: %s has no %s" % (at, self.suite()))
-                    for subject in self.subjects()]
+            return lambda log: [Verdict("UNKNOWN", subject, "not compared: %s has no %s" % (at, self.suite()))
+                                for subject in self.subjects()]
         code, output = run(self.argv(), cwd=checkout.within(self.directory), timeout=timeouts.other)
-        where = log(self.subjects()[0], output)
+        return lambda log: self.verdicts(at, code, output, log(self.subjects()[0], output))
+
+    def verdicts(self, at, code, output, where):
         failed, unloaded = unittest_failures(output)
         verdicts = []
         for test, subject in zip(self.ids, self.subjects()):
@@ -449,22 +494,25 @@ class Command(Failure):
             (kept if checkout.within(self.directory).joinpath(directory).is_dir() else missing).append(index)
         return kept, missing
 
-    def compare(self, checkout, run, timeouts, log):
+    def run_at(self, checkout, run, timeouts):
         at = checkout.commit
         subject = self.description
         if not checkout.within(self.directory).is_dir():
-            return [Verdict("UNKNOWN", subject, "not compared: %s has no %s" % (at, self.directory))]
+            return lambda log: [Verdict("UNKNOWN", subject, "not compared: %s has no %s" % (at, self.directory))]
         kept, missing = self.packages(checkout)
         absent = [posixpath.normpath(posixpath.join(self.directory, package_directory(self.argv[index])))
                   for index in missing]
         if missing and not kept:
-            return [Verdict("UNKNOWN", subject, "not compared: %s has no %s" % (at, ", ".join(absent)))]
+            return lambda log: [Verdict("UNKNOWN", subject, "not compared: %s has no %s" % (at, ", ".join(absent)))]
         argv = [argument.replace(str(self.root), str(checkout.path)) for index, argument in enumerate(self.argv)
                 if index not in missing]
         go = go_command(argv) is not None
         code, output = run(argv, cwd=checkout.within(self.directory), timeout=timeouts.go if go else timeouts.other,
                            slot="go" if go else None)
-        where = log(subject, output)
+        return lambda log: self.verdicts(checkout, absent, code, output, log(subject, output))
+
+    def verdicts(self, checkout, absent, code, output, where):
+        at, subject = checkout.commit, self.description
         if code in TIMEOUT_CODES:
             return [Verdict("UNKNOWN", subject, "not compared: the rerun at %s timed out (%s)" % (at, where))]
         if code == 0:
@@ -557,8 +605,7 @@ class Step:
         if self.status != "FAIL":
             return [self.whole(root, "it timed out here")]
         argv = self.argv
-        # A go test that env runs reruns whole: the named tests' reruns would lose its environment.
-        if (go_command(argv) or [])[:2] == ["go", "test"] and posixpath.basename(argv[0]) != "env":
+        if (go_command(argv) or [])[:2] == ["go", "test"]:
             return self.go_failures(root)
         modules = unittest_modules(argv)
         if modules is not None:
@@ -579,10 +626,11 @@ class Step:
     def go_failures(self, root):
         module = posixpath.normpath(self.directory)
         failed = go_failures(self.output, module_path(Path(root) / module))
-        found = [GoTests(module, package, names) for package, names in sorted(failed.items()) if names]
+        environment = self.argv[:self.argv.index("go")] if posixpath.basename(self.argv[0]) == "env" else []
+        found = [GoTests(module, package, names, environment) for package, names in sorted(failed.items()) if names]
         for package in sorted(package for package, names in failed.items() if not names):
             directory = posixpath.normpath(posixpath.join(module, package))
-            found.append(Command(module, ["go", "test", "-count=1", package], "%s (no named test failed)" % directory,
+            found.append(Command(module, environment + ["go", "test", "-count=1", package], "%s (no named test failed)" % directory,
                                  "no named test failed (a build failure, or a panic outside a test); the PR watcher "
                                  "compares named tests only", root))
         return found or [self.whole(root, "no named test failed in its output")]
@@ -622,11 +670,14 @@ def rerun_lines(steps, root):
 class Comparison:
     """The failures of a run, compared with the merge base and, for the ones it fails too, with the tip."""
 
-    def __init__(self, steps, root, changed, checkouts, base, tip=None, run=None, timeouts=None, out=None):
+    def __init__(self, steps, root, changed, checkouts, base, tip=None, run=None, timeouts=None, out=None, results=None):
         self.root, self.changed, self.checkouts = Path(root), list(changed), Path(checkouts)
         self.base, self.tip = base, tip
         self.run, self.timeouts = run or Runner(), timeouts or Timeouts()
+        self.cancel = self.run.cancel if isinstance(self.run, Runner) else threading.Event()
+        self.workers = worker_count(os.environ)
         self.out = out or sys.stdout
+        self.results = results or BaseResults(None)
         self.failures = [failure for step in steps if step.status == "FAIL" for failure in step.failures(self.root)]
         self.verdicts = []
         self.logs = 0
@@ -670,31 +721,86 @@ class Comparison:
         """Rerun failures at the merge base. ALREADY and UNKNOWN are said at once; the ones that pass there are held
         back for confirm. Returns both, each narrowed to those subjects."""
         already, passed = [], []
-        if not failures:
-            return already, passed
-        with self.checkout(self.base, "base", failures) as checkout:
-            for failure in failures:
-                verdicts = failure.compare(checkout, self.run, self.timeouts, self.log)
-                for verdict in verdicts:
-                    if verdict.kind != "NEW":
-                        self.record(verdict)
-                for kind, kept in (("ALREADY", already), ("NEW", passed)):
-                    narrowed = failure.only([verdict.subject for verdict in verdicts if verdict.kind == kind])
-                    if narrowed is not None:
-                        kept.append(narrowed)
+        for failure, verdicts in self.at_commit(self.base, "base", failures):
+            for verdict in verdicts:
+                if verdict.kind != "NEW":
+                    self.record(verdict)
+            for kind, kept in (("ALREADY", already), ("NEW", passed)):
+                narrowed = failure.only([verdict.subject for verdict in verdicts if verdict.kind == kind])
+                if narrowed is not None:
+                    kept.append(narrowed)
         return already, passed
 
+    def at_commit(self, commit, name, failures):
+        """(failure, its verdicts at the commit) for each: the ones this machine has answers for first, then the
+        others in a checkout of the commit."""
+        pending = []
+        for failure in failures:
+            verdicts = failure.kept(self.results, commit, self.timeouts, self.log)
+            if verdicts:
+                self.say("check-fast --compare-main: %d answer(s) at %s come from an earlier run on this machine"
+                         % (len(verdicts), commit))
+                yield failure, verdicts
+            else:
+                pending.append(failure)
+        if not pending:
+            return
+        with self.checkout(commit, name, pending) as checkout:
+            def run(argv, cwd, timeout, slot=None):
+                def compute():
+                    return self.run(argv, cwd=cwd, timeout=timeout, slot=slot)
+                if (go_command(argv) or [])[:2] != ["go", "test"] or "-v" not in argv:
+                    return compute()  # only the named Go tests' runs say which tests they answer for
+                module = Path(cwd).relative_to(checkout.path).as_posix()
+                # The cache lock encloses compute, including both runs of a failure. Only the child takes a slot.
+                return self.results.run(commit.sha, module, argv, compute, cancel=self.cancel)
+            yield from self.reruns(pending, checkout, run)
+
+    def reruns(self, failures, checkout, run):
+        """Run independent commands together, but report them in order, including any that produced no log."""
+        if self.workers == 1 or len(failures) < 2:
+            for failure in failures:
+                yield failure, failure.compare(checkout, run, self.timeouts, self.log)
+            return
+
+        def execute(failure):
+            if self.cancel.is_set():
+                raise CancelledError
+            return failure.run_at(checkout, run, self.timeouts)
+
+        try:
+            with ThreadPoolExecutor(max_workers=min(self.workers, len(failures))) as pool:
+                try:
+                    for failure, report in zip(failures, pool.map(execute, failures)):
+                        yield failure, report(self.log)
+                except BaseException:
+                    # Stop children and cache waiters before joining the pool and removing their checkout.
+                    self.cancel.set()
+                    raise
+        finally:
+            self.cancel.clear()  # git worktree remove still has to run
+
     def confirm(self, failures):
-        """A failure that passes at the base is rerun here on its own before it is called this change's: one that
-        failed only in the full run (under load, or after another test) passes again, and is FLAKY, not NEW."""
+        """A parallel pass clears a failure. Recheck every other result alone before attributing it to the change."""
         if not failures:
             return
         here = WorkingTree(self.root)
         count = sum(len(failure.subjects()) for failure in failures)
         self.say("check-fast --compare-main: rerunning %d failure(s) that pass at %s here on their own"
                  % (count, short(self.base.sha)))
-        for failure in failures:
-            for verdict in failure.compare(here, self.run, self.timeouts, self.log):
+        # Drain the pool first: even a timeout here would otherwise become NEW because of competing reruns.
+        parallel = self.workers > 1 and len(failures) > 1
+        results = self.reruns(failures, here, self.run)
+        if parallel:
+            results = list(results)
+        for failure, verdicts in results:
+            if parallel:
+                suspect = failure.only([v.subject for v in verdicts if v.kind != "NEW"])
+                if suspect is not None:
+                    isolated = suspect.compare(here, self.run, self.timeouts, self.log)
+                    by_subject = {v.subject: v for v in isolated}
+                    verdicts = [by_subject.get(v.subject, v) for v in verdicts]
+            for verdict in verdicts:
                 if verdict.kind == "NEW":  # it passes here too
                     self.record(Verdict("FLAKY", verdict.subject, "passes at %s and when rerun here on its own: it "
                                                                   "failed only in the full run (load, timing or test "
@@ -709,10 +815,9 @@ class Comparison:
 
     def at_tip_of(self, failures):
         """Rerun what also fails at the base at the base ref's tip: has main fixed it since?"""
-        with self.checkout(self.tip, "tip", failures) as checkout:
-            for failure in failures:
-                for verdict in failure.compare(checkout, self.run, self.timeouts, self.log):
-                    self.record(self.at_tip(verdict))
+        for _, verdicts in self.at_commit(self.tip, "tip", failures):
+            for verdict in verdicts:
+                self.record(self.at_tip(verdict))
 
     def checkout(self, commit, name, failures):
         path = self.checkouts / name
@@ -756,6 +861,7 @@ class Runner:
 
     def __init__(self, timeout_bin=None, heavy_slot=HEAVY_SLOT):
         self.timeout_bin, self.heavy_slot = timeout_bin, Path(heavy_slot)
+        self.cancel = threading.Event()
 
     def __call__(self, argv, cwd, timeout, slot=None):
         command = list(argv)
@@ -766,8 +872,9 @@ class Runner:
             command = [sys.executable, str(self.heavy_slot), "run", "--kind", slot, "--"] + command
             limit += slot_wait()
         try:
-            done = subprocess.run(command, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, timeout=limit)
+            # A slot supervisor forwards TERM to GNU timeout in its own group. Leave it time for the 5s kill.
+            done = _proc.run(command, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, timeout=limit, cancel=self.cancel, grace=6)
         except subprocess.TimeoutExpired as error:
             return 124, output_text(error.output)
         except OSError as error:
@@ -784,6 +891,57 @@ def output_text(output):
 def interrupted(number, _frame):
     # TERM and HUP end the run through SystemExit, so the checkout is still removed on the way out.
     raise SystemExit(128 + number)
+
+
+@functools.lru_cache(maxsize=1)
+def slot_helper():
+    if not HEAVY_SLOT.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("heavy_slot", HEAVY_SLOT)
+    heavy_slot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(heavy_slot)
+    return heavy_slot
+
+
+def worker_count(env):
+    """Keep a CPU bound even with unlimited or disabled slots. A nested call shares its caller's one slot."""
+    slots = slot_helper()
+    if slots is None or env.get("PERSONA_HEAVY_SLOT_HELD"):
+        return 1
+    capacity = slots.default_count("go")
+    try:
+        if not slots.enabled(env):
+            return capacity
+        counts = slots.slot_counts("go", env, slots.slot_dir(env), nested=False)
+    except slots.SettingError:
+        return 1  # the slot command itself reports bad settings
+    return min([capacity] + [count for count in counts.values() if count])
+
+
+def default_directory(env):
+    """Where this machine's answers are: base-results beside the slot directory, or None without the slot helper."""
+    slots = slot_helper()
+    return Path(slots.slot_dir(env)).parent / "base-results" if slots else None
+
+
+def compare_tests(args):
+    """The tests subcommand: a comparison of the named tests, as if a check-fast run had just failed them."""
+    def git(*command):
+        done = subprocess.run(["git", "-C", args.root, *command], capture_output=True, text=True)
+        if done.returncode:
+            raise CompareError("git %s failed: %s" % (command[0], last_line(done.stderr)))
+        return done.stdout.strip()
+
+    base = git("merge-base", "HEAD", args.base_ref)
+    changed = git("diff", "--name-only", "--no-renames", "-z", base).split("\0")
+    changed += git("ls-files", "--others", "--exclude-standard", "-z").split("\0")  # as check-fast's changed_files
+    work = Path(tempfile.mkdtemp(prefix="check-fast-tests."))
+    comparison = Comparison([], args.root, changed, work / "compare", Commit(base, "merge base with", ref_name(args.base_ref)),
+                            run=Runner(args.timeout_bin), timeouts=Timeouts(args.timeout_go),
+                            results=BaseResults(default_directory(os.environ)))
+    comparison.failures = [GoTests(args.module, args.package, args.names)]
+    comparison.compare()
+    print("check-fast --compare-main: logs in %s" % work)
 
 
 def main(argv=None):
@@ -803,6 +961,15 @@ def main(argv=None):
     compare.add_argument("--timeout-go", type=int, default=300)
     compare.add_argument("--timeout-other", type=int, default=120)
     compare.add_argument("--timeout-bin")
+    tests = commands.add_parser("tests", help="say whether Go tests you name fail at the merge base too")
+    tests.add_argument("package", help="./internal/<package>, relative to the module")
+    tests.add_argument("names", nargs="+", metavar="TestName")
+    tests.add_argument("--module", default="server")
+    tests.add_argument("--root", default=str(ROOT))
+    tests.add_argument("--base-ref", default="origin/main")
+    # check-fast's own default: the limit is part of the command, so another one would not share its answers.
+    tests.add_argument("--timeout-go", type=int, default=int(os.environ.get("CHECK_FAST_TIMEOUT_GO_TEST") or 1200))
+    tests.add_argument("--timeout-bin", default=shutil.which("timeout") or shutil.which("gtimeout"))
     args = parser.parse_args(argv)
     if args.command is None:
         parser.print_help()
@@ -814,13 +981,17 @@ def main(argv=None):
             return 0
         for number in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, interrupted)
+        if args.command == "tests":
+            compare_tests(args)
+            return 0
         steps = job_steps(args.work)
         changed = [line.strip() for line in Path(args.changed).read_text(encoding="utf-8").splitlines() if line.strip()]
         ref = ref_name(args.base_ref)
         base = Commit(args.base, "merge base with", ref)
         tip = Commit(args.tip, "tip of", ref) if args.tip else None
         Comparison(steps, args.root, changed, Path(args.work) / "compare", base, tip,
-                   Runner(args.timeout_bin), Timeouts(args.timeout_go, args.timeout_other)).compare()
+                   Runner(args.timeout_bin), Timeouts(args.timeout_go, args.timeout_other),
+                   results=BaseResults(default_directory(os.environ))).compare()
         return 0
     except (CompareError, OSError) as error:
         if args.command == "rerun":

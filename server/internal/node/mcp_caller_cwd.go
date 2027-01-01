@@ -2,6 +2,7 @@ package node
 
 import (
 	"net"
+	"slices"
 
 	"github.com/nwverse/persona/server/internal/node/localext"
 )
@@ -26,42 +27,21 @@ func (n *Node) mcpCallerCwdIn(pids []int, session string) string {
 	if session == "" {
 		return ""
 	}
-	roots := map[int]localext.CallerRoot{}
-	n.mu.Lock()
-	add := func(id string, p *assistantProc) {
-		if p == nil || p.cmd == nil || p.cmd.Process == nil {
-			return
-		}
-		select {
-		case <-p.exited:
-			return
-		default:
-		}
-		if id == "" && p.cx != nil {
-			id = p.cx.key
-		}
-		if id != "" {
-			roots[p.cmd.Process.Pid] = localext.NewCallerRoot(id, p.cwd)
-		}
+	roots := localext.NewCallerRoots()
+	for _, r := range n.Assistants().PIDRoots() {
+		roots.AddProcess(r)
 	}
-	for id, p := range n.processes.Active() {
-		add(id, p)
-	}
-	for _, p := range n.processes.Keys() {
-		if p != nil {
-			add(p.id, p)
-		}
-	}
-	if n.spare != nil {
-		add(n.spare.id, n.spare)
-	}
-	n.mu.Unlock()
 	n.cursor.roots.CollectCallerRoots(n.cursorACPEnabled(), func(pid int, sid, cwd, start string) {
-		if _, exists := roots[pid]; !exists && (start == "" || procStartMarkOf(pid) == start) {
-			roots[pid] = localext.NewCallerRoot(sid, cwd)
+		if start == "" || procStartMarkOf(pid) == start {
+			roots.PutIfAbsent(pid, sid, cwd)
 		}
 	})
-	return localext.ResolveCallerCwd(pids, roots, session, func(key string) string {
+	for _, w := range n.runtimes.allAssistantWorkers() {
+		lineageOK := slices.Contains(pids, w.pid) && runtimeWorkerLineageValid(w, parentPID)
+		bound := !w.closed && !w.revoked && lineageOK && n.runtimeWorkerBoundToSession(w.host, w.session)
+		roots.AddRuntimeWorker(w.pid, w.session, lineageOK, bound, func() string { return n.recordedRuntimeSessionCwd(w.session) })
+	}
+	return roots.Resolve(pids, session, func(key string) string {
 		return n.canonicalAssistantSession(n.resolveAssistantKey(key))
 	})
 }

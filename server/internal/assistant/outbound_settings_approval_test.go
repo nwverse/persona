@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"strings"
 	"testing"
@@ -42,7 +43,7 @@ func TestOutboundOwnerApprovalCardShowsScopeAndDoesNotSelfApprove(t *testing.T) 
 	if _, err := old.nodeInteraction(t.Context(), card); err == nil {
 		t.Fatal("a node must not use the settings-card ID namespace")
 	}
-	before, err := old.standingAuthorizations(t.Context())
+	before, err := standing.Read(t.Context(), old)
 	if err != nil || len(before.Authorizations) != 0 {
 		t.Fatalf("active before the owner approved: %+v %v", before, err)
 	}
@@ -50,14 +51,8 @@ func TestOutboundOwnerApprovalCardShowsScopeAndDoesNotSelfApprove(t *testing.T) 
 	// The original HTTP context is cancelled, and the new process starts with
 	// no waiter or closure from the old one. Only the database is shared.
 	restarted, _ := newTaskServiceOn(t, database)
-	restarted.restoreInteractions(t.Context())
-	t.Cleanup(func() {
-		restarted.fleet.mu.Lock()
-		defer restarted.fleet.mu.Unlock()
-		if p := restarted.fleet.interactions[card.ID]; p != nil && p.orphaned != nil {
-			p.orphaned.Stop()
-		}
-	})
+	restarted.RestoreInteractions(t.Context())
+	t.Cleanup(func() { restarted.fleet.cards.TakeID(card.ID) }) // with its timer
 	back, ok := restarted.pendingIx(card.ID)
 	if !ok || back.Summary != card.Summary {
 		t.Fatalf("pending scope was lost on restart: %+v", back)
@@ -72,7 +67,7 @@ func TestOutboundOwnerApprovalCardShowsScopeAndDoesNotSelfApprove(t *testing.T) 
 	// outcome and revision must prevent it from writing another grant.
 	_ = answerOutboundSettingsCard(old, card.ID, true, `{"allow":true}`)
 	readback := serve(restarted, "GET", "/api/v1/assistant/standing-authorizations", "")
-	var registry StandingAuthorizations
+	var registry standing.StandingAuthorizations
 	if readback.Code != http.StatusOK || json.Unmarshal(readback.Body.Bytes(), &registry) != nil || len(registry.Authorizations) != 1 ||
 		registry.Authorizations[0].Messages == nil || registry.Authorizations[0].Messages.Target != "oc_example_group" || registry.Revision != 1 {
 		t.Fatalf("one exact grant must survive refresh: %d %s", readback.Code, readback.Body)
@@ -103,18 +98,18 @@ func TestOutboundSettingsDeclineAndStaleApproval(t *testing.T) {
 			t.Fatalf("expected %s, got %d %s", tc.want, w.Code, w.Body)
 		}
 	}
-	list, err := s.standingAuthorizations(t.Context())
+	list, err := standing.Read(t.Context(), s)
 	if err != nil || len(list.Authorizations) != 1 || list.Revision != 1 {
 		t.Fatalf("stale card changed the registry: %+v %v", list, err)
 	}
-	if sender, err := s.outboundIdentity(t.Context()); err != nil || sender != "bot" {
+	if sender, err := standing.Identity(t.Context(), s); err != nil || sender != "bot" {
 		t.Fatalf("declined identity changed the setting: %q %v", sender, err)
 	}
 	identity = postOutboundSettingsCard(t, s, `{"identity":"user"}`)
 	if w := answerOutboundSettingsCard(s, identity.ID, true, `{"allow":true}`); w.Code != http.StatusOK {
 		t.Fatalf("approve identity: %d %s", w.Code, w.Body)
 	}
-	if sender, err := s.outboundIdentity(t.Context()); err != nil || sender != "user" {
+	if sender, err := standing.Identity(t.Context(), s); err != nil || sender != "user" {
 		t.Fatalf("approved identity was not applied: %q %v", sender, err)
 	}
 }
@@ -124,9 +119,7 @@ func TestOutboundSettingsOnlyAdvertisesAnswerableCards(t *testing.T) {
 	s, _ := newTaskServiceOn(t, database)
 	first := postOutboundSettingsCard(t, s, outboundScopeRequest)
 	latest := postOutboundSettingsCard(t, s, `{"identity":"user"}`)
-	s.fleet.mu.Lock()
-	s.fleet.interactions[latest.ID].claimed = true
-	s.fleet.mu.Unlock()
+	claimAnswer(t, s, latest.ID, proto.Resolution{Allow: proto.Bool(true)}, true)
 	w := serve(s, "GET", outboundSettingsPath, "")
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), first.ID) || strings.Contains(w.Body.String(), latest.ID) {
 		t.Fatalf("should return only the answerable card: %d %s", w.Code, w.Body)
@@ -137,7 +130,7 @@ func TestOutboundSettingsConcurrentIdentityChangeReturnsConflict(t *testing.T) {
 	database := taskRecoveryDatabase(t)
 	s, _ := newTaskServiceOn(t, database)
 	card := postOutboundSettingsCard(t, s, `{"identity":"user"}`)
-	if err := s.store().PutSetting(t.Context(), outboundIdentityKey, "user"); err != nil {
+	if err := s.store().PutSetting(t.Context(), standing.IdentityKey, "user"); err != nil {
 		t.Fatal(err)
 	}
 	w := answerOutboundSettingsCard(s, card.ID, true, `{"allow":true}`)
@@ -178,8 +171,7 @@ func TestOutboundPrivacySettingsRequireOwnerAndPersist(t *testing.T) {
 
 // A tone card proposal (style.propose) is the owner's settings card (ix_tone_proposal_): nothing changes until the
 // owner allows it on a device of their own; no extension token, internal answer or node can; a denied one changes
-// nothing; an allowed one commits the next revision; one planned on an older revision fails. Only the proposing
-// extension follows it (style.proposal).
+// nothing; an allowed one commits the next revision; one planned on an older revision fails. Only the proposing extension follows it (style.proposal).
 func TestToneProposalCardCommitsOnlyOnTheOwnersAllow(t *testing.T) {
 	s, _ := newTaskServiceOn(t, taskRecoveryDatabase(t))
 	ctx := assistantwire.WithToneCaller(t.Context(), "example-style")
@@ -195,23 +187,18 @@ func TestToneProposalCardCommitsOnlyOnTheOwnersAllow(t *testing.T) {
 	other := assistantwire.WithToneCaller(t.Context(), "example-other")
 	propose := func(ctx context.Context, name string, use assistantwire.ToneDefaultUse, class proto.DecisionClass) proto.Interaction {
 		t.Helper()
-		out, err := call(ctx, assistantwire.MethodStylePropose, assistantwire.ToneProposal{Cards: []assistantwire.ToneCardDraft{{
+		s.titleSet("server", "conv_known", "Project review", "user")
+		out, err := call(ctx, assistantwire.MethodStylePropose, assistantwire.ToneProposal{Conversation: "conv_known", Cards: []assistantwire.ToneCardDraft{{
 			Name: name, Rules: "Short sentences, no emoji.", Source: assistantwire.ToneCardSourceHandWritten, DefaultUse: use}}})
 		status, _ := out.(assistantwire.ToneProposalStatus)
-		if err != nil || status.State != assistantwire.ToneProposalPending || !strings.HasPrefix(string(status.Approval), toneProposalCardPrefix) {
+		if err != nil || status.State != assistantwire.ToneProposalPending || !strings.HasPrefix(string(status.Approval), tonecards.ProposalCardPrefix) {
 			t.Fatalf("propose %s: %+v %v", name, out, err)
 		}
 		card, ok := s.pendingIx(string(status.Approval))
-		if !ok || !outboundSettingsCard(card) || card.DecisionClass != class || card.Summary == "" || card.ExpiresAt.Sub(card.CreatedAt) != outboundSettingsCardTTL {
+		if title, known := s.toneConversationTitle(ctx, "missing-session"); known || title != "" || !ok || !approvaldurable.OwnerCard(card) || card.DecisionClass != class || !card.RequiresReview || card.Summary == "" || !strings.Contains(card.Summary, "Project review") || strings.Contains(card.Summary, "conv_known") || card.ExpiresAt.Sub(card.CreatedAt) != approvaldurable.OutboundSettingsCardTTL {
 			t.Fatalf("missing owner card for %s: %+v", name, card)
 		}
-		t.Cleanup(func() {
-			s.fleet.mu.Lock()
-			defer s.fleet.mu.Unlock()
-			if p := s.fleet.interactions[card.ID]; p != nil && p.orphaned != nil {
-				p.orphaned.Stop()
-			}
-		})
+		t.Cleanup(func() { s.fleet.cards.TakeID(card.ID) }) // with its timer
 		return card
 	}
 	state := func(ctx context.Context, card proto.Interaction) assistantwire.ToneProposalStatus {
@@ -306,9 +293,9 @@ func TestInboxAutomationDocumentCardAppliesOnOwnerApproval(t *testing.T) {
 	if w := answerOutboundSettingsCard(s, id, true, `{"allow":true}`); w.Code != http.StatusOK {
 		t.Fatalf("owner approval %d %s", w.Code, w.Body)
 	}
-	s.approvals.Sends.Wait()
+	s.approvals.Stop()
 	var entries []approvaldurable.JournalEntry
-	if _, err := s.Store().Setting(t.Context(), approvaldurable.JournalSetting, &entries); err != nil || len(entries) != 0 || approvalResultRetryScheduled(s) {
+	if _, err := s.Store().Setting(t.Context(), approvaldurable.JournalSetting, &entries); err != nil || len(entries) != 0 {
 		t.Fatalf("web approval still queued for delivery: %d entries, err=%v", len(entries), err)
 	}
 	var got map[string]any

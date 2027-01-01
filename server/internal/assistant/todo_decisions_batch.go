@@ -11,7 +11,10 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -129,7 +132,7 @@ func cleanBatchDecisionItem(it batchDecisionItem) batchDecisionItem {
 // only_owner_knows, non-reversible, or non-recommended decisions on a Feishu batch card).
 var errBatchDecisionIneligible = i18n.ErrEnglish("assistant-reports.batch_item_ineligible")
 
-type batchDecisionGuard func(ctx context.Context, t Todo, ask *acceptAsk, item batchDecisionItem) error
+type batchDecisionGuard func(ctx context.Context, t Todo, ask *acceptance.Ask, item batchDecisionItem) error
 
 func (s *Service) resolveBatchDecisions(ctx context.Context, items []batchDecisionItem) batchDecisionResponse {
 	return s.resolveBatchDecisionsGuarded(ctx, items, nil)
@@ -174,8 +177,8 @@ func (s *Service) answerBatchDecision(ctx context.Context, item batchDecisionIte
 	// a reply. Mark both branches here; the text path also marks itself for non-batch callers (#24559).
 	ctx = withOwnerDecisionAnswer(ctx)
 	id := item.TodoID
-	s.reviewDismissals.actions.acquire(id)
-	defer s.reviewDismissals.actions.release(id)
+	turn := s.accept.BeginTurn(id)
+	defer turn.End()
 	t, ok := s.todoNow(id)
 	if !ok {
 		return db.ErrTodoNotFound
@@ -199,15 +202,15 @@ func (s *Service) answerBatchDecision(ctx context.Context, item batchDecisionIte
 	var result acceptResult
 	if item.Option != "" {
 		// Batch approval does not individually inspect each follow-up message preview; fail closed.
-		result, err = s.chooseOptionLocked(withoutCompositeOneShot(ctx), id, round, item.Option)
+		result, err = s.chooseOptionLocked(approvaldurable.WithoutCompositeOneShot(ctx), id, round, item.Option)
 	} else {
 		result, err = s.answerDecisionTextFromAppLocked(ctx, id, round, item.Reply)
 	}
 	if errors.Is(err, db.ErrTodoCompleted) && writeDelivered(err) == "none" {
-		return errAskStale
+		return acceptance.ErrRoundOver
 	}
 	if err == nil && !result.taken {
-		return errAskStale
+		return acceptance.ErrRoundOver
 	}
 	return err
 }
@@ -219,11 +222,11 @@ func batchDecisionErrStatus(err error) int {
 	switch {
 	case errors.Is(err, errBatchDecisionIneligible):
 		return http.StatusForbidden
-	case errors.Is(err, errAskStale), errors.Is(err, db.ErrTodoCompleted), errors.As(err, new(answerRecorded)):
+	case errors.Is(err, acceptance.ErrRoundOver), errors.Is(err, db.ErrTodoCompleted), errors.As(err, new(answerRecorded)):
 		return http.StatusConflict
 	case errors.Is(err, errDecisionOption):
 		return http.StatusBadRequest
-	case errors.Is(err, errAcceptStore):
+	case errors.Is(err, acceptance.ErrStore):
 		return http.StatusServiceUnavailable
 	case errors.Is(err, db.ErrTodoNotFound):
 		return http.StatusNotFound
@@ -246,7 +249,7 @@ type pendingDecisionEntry struct {
 
 func batchDecisionCandidate(todo Todo, ask *todoAsk) bool {
 	// A blocked round (#25490) waits for its own answer to be sent again, not for a pick among its options.
-	return todo.DoneAt == nil && ask != nil && ask.Outcome == outcomeDecide && len(ask.Questions) == 0 && ask.Delivery == "" &&
+	return todo.DoneAt == nil && ask != nil && ask.Outcome == acceptance.OutcomeDecide && len(ask.Questions) == 0 && ask.Delivery == "" &&
 		slices.ContainsFunc(ask.Options, func(o DecisionOption) bool { return strings.TrimSpace(o.Label) != "" })
 }
 
@@ -256,16 +259,7 @@ func (s *Service) pendingDecisionGroups(ctx context.Context, isExtension bool) a
 }
 
 func (s *Service) pendingDecisionEntries(ctx context.Context, isExtension bool) ([]pendingDecisionEntry, map[string]string) {
-	s.todos.mu.RLock()
-	openTodos := make([]Todo, 0, len(s.todos.todos))
-	titlesByID := make(map[string]string, len(s.todos.todos))
-	for _, t := range s.todos.todos {
-		titlesByID[t.ID] = strings.TrimSpace(t.Title)
-		if t.DoneAt == nil {
-			openTodos = append(openTodos, copyTodoLocked(t))
-		}
-	}
-	s.todos.mu.RUnlock()
+	openTodos, titlesByID := s.todos.pendingDecisionInputs()
 
 	asks := s.todoAsks(ctx)
 	pending := make([]pendingDecisionEntry, 0, len(asks))
@@ -274,7 +268,7 @@ func (s *Service) pendingDecisionEntries(ctx context.Context, isExtension bool) 
 		if !batchDecisionCandidate(t, &ask) {
 			continue
 		}
-		if dismissed, err := s.decisionDismissed(ctx, t); dismissed || err != nil {
+		if dismissed, err := s.dismissals.Dismissed(ctx, t.ID, currentDecisionReview(t)); dismissed || err != nil {
 			continue
 		}
 		if round, err := s.askRound(ctx, t.ID, ask.AskedAt.Format(timeKeyLayout)); err != nil || round == nil {
@@ -298,6 +292,12 @@ func (s *Service) pendingDecisionEntries(ctx context.Context, isExtension bool) 
 		pending = filtered
 	}
 	return pending, titlesByID
+}
+
+func (b *todoBook) pendingDecisionInputs() ([]Todo, map[string]string) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.PendingDecisionInputs(b.todos)
 }
 
 func (s *Service) groupPendingDecisions(ctx context.Context, pending []pendingDecisionEntry, titlesByID map[string]string, _ bool) assistantwire.TodoDecisionGroupsResponse {

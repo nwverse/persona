@@ -40,16 +40,21 @@ func (t *DeliveredTracker) Record(target string, keys []string, now time.Time) {
 	if t.byTarget == nil {
 		t.byTarget = map[string]map[string]time.Time{}
 	}
+	cutoff := now.Add(-24 * time.Hour)
+	for other, entries := range t.byTarget {
+		for k, at := range entries {
+			if at.Before(cutoff) {
+				delete(entries, k)
+			}
+		}
+		if len(entries) == 0 && other != target {
+			delete(t.byTarget, other)
+		}
+	}
 	m := t.byTarget[target]
 	if m == nil {
 		m = map[string]time.Time{}
 		t.byTarget[target] = m
-	}
-	cutoff := now.Add(-24 * time.Hour)
-	for k, at := range m {
-		if at.Before(cutoff) {
-			delete(m, k)
-		}
 	}
 	for _, k := range keys {
 		m[k] = now
@@ -65,9 +70,13 @@ func (t *DeliveredTracker) Has(target, key string) bool {
 	return ok
 }
 
-// Snapshot returns a shallow copy of the delivered key set for target.
-func (t *DeliveredTracker) Snapshot(target string) map[string]time.Time {
-	return maps.Clone(t.byTarget[target])
+// Snapshot is a copy of what was recently delivered, by target, also to one nothing waits for any more.
+func (t *DeliveredTracker) Snapshot() map[string]map[string]time.Time {
+	out := make(map[string]map[string]time.Time, len(t.byTarget))
+	for target, keys := range t.byTarget {
+		out[target] = maps.Clone(keys)
+	}
+	return out
 }
 
 // SignalKey returns the deduplication key for a supervision signal id and key.
@@ -96,9 +105,20 @@ func QueueHasSignal[M any, S any](
 	msgSignals func(M) ([]S, bool),
 	sigID func(S) string,
 ) bool {
+	legacy := LegacyPendingSlot(id)
 	for _, pend := range []map[string]S{pending, live} {
 		if p, ok := pend[id]; ok && sigKey(p) == key && sigFor(p, target) {
 			return true
+		}
+		if legacy != "" && legacy != id {
+			if p, ok := pend[legacy]; ok && sigID(p) == id && sigKey(p) == key && sigFor(p, target) {
+				return true
+			}
+		}
+		for slot, p := range pend {
+			if slot != id && IsLegacySlotFor(slot, id) && sigID(p) == id && sigKey(p) == key && sigFor(p, target) {
+				return true
+			}
 		}
 	}
 	for _, m := range q {
@@ -110,8 +130,8 @@ func QueueHasSignal[M any, S any](
 }
 
 // WithDeferred stages deferred signals alongside a queue rewrite. Only newly staged
-// signals should be restored in memory, so an older retry cannot overwrite newer work.
-func WithDeferred[S any](pending map[string]S, deferred []S, id func(S) string) (map[string]S, []S) {
+// signals should be restored in memory, so an older retry cannot overwrite newer work; over is what the newer one takes over from it.
+func WithDeferred[S any](pending map[string]S, deferred []S, id func(S) string, over func(newer, older S) S) (map[string]S, []S) {
 	if len(deferred) == 0 {
 		return pending, nil
 	}
@@ -120,11 +140,19 @@ func WithDeferred[S any](pending map[string]S, deferred []S, id func(S) string) 
 		next = make(map[string]S, len(deferred))
 	}
 	var staged []S
+	stagedIdx := make(map[string]int, len(deferred))
 	for _, g := range deferred {
 		key := id(g)
-		if _, exists := next[key]; !exists {
+		if newer, exists := next[key]; !exists {
 			next[key] = g
+			stagedIdx[key] = len(staged)
 			staged = append(staged, g)
+		} else {
+			merged := over(newer, g)
+			next[key] = merged
+			if idx, ok := stagedIdx[key]; ok {
+				staged[idx] = merged
+			}
 		}
 	}
 	return next, staged

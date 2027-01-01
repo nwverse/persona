@@ -3,6 +3,7 @@ package hub
 import (
 	"cmp"
 	"context"
+	"net/http"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -11,46 +12,27 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/federation"
 )
 
-const (
-	meshRecordKeep = federation.MeshRecordKeep // a record not heard of for this long is forgotten
-	meshTTL        = federation.MeshTTL        // hops a forwarded message or request may take
-)
-
 // Refresh round trips and expire stale records at this interval.
 var meshRefreshEvery = 30 * time.Second
 
-// meshState holds only root-owned gateway, credential-handover, LAN-discovery,
-// routing-view, and peer-stream-server state. All federation runtime state
+// meshState holds root-owned gateway, LAN-discovery and routing-view state. All federation runtime state
 // (peers, links, records, dialers, election, snapshot persistence) is owned
 // solely by Hub.peerFed (server/internal/hub/federation).
 type meshState struct {
-	// mu guards handedTo, handoverRetry, handoverGen, discovered, server,
-	// peerAuth, and peerAuthRevoked. It is never nested with federation.Peer's
-	// internal mutex.
+	// mu guards discovered; it is never nested with federation.Peer's mutexes.
 	mu sync.Mutex
-
-	// handedTo: the center (and term) this hub last handed its device credentials to.
-	handedTo      meshGroup
-	handoverRetry *time.Timer
-	handoverGen   uint64
 
 	view atomic.Pointer[federation.TopologyView]
 	// kick coalesces work for viewLoop outside the link reader.
 	kick chan struct{}
 
-	discovered map[string]discoveredHub // mDNS (mesh_discovery.go)
-
-	server *peerServer
+	discovered map[string]federation.DiscoveredHub // mDNS (mesh_discovery.go)
 
 	// centerAPI is the API as the center serves it (http.go): the requests members pass on go there.
 	centerAPI atomic.Value
 	// localAuthedAPI is the post-auth API stack (quiesceGate -> extensionAPIs -> api) used by standby local voice
 	// fallback after the caller has been verified by the primary hub over the authenticated mesh link.
 	localAuthedAPI atomic.Value
-	// peerAuth holds in-memory primary-verified full device principals on a member hub for standby voice fallback
-	// during primary outages; peerAuthRevoked fences revoked device IDs and token hashes (never written to store).
-	peerAuth        map[string]cachedPeerAuth
-	peerAuthRevoked map[string]struct{}
 }
 
 // Load durable group membership before the machines reconnect.
@@ -66,70 +48,18 @@ func (h *Hub) initMesh(ctx context.Context) {
 
 // startMesh starts what needs the hub's TLS identity and addresses: the dialers, discovery and the record loop.
 func (h *Hub) startMesh(ctx context.Context) {
-	h.startPeerServer(ctx)
+	h.peerComponent().StartPeerHTTPServer(ctx, http.HandlerFunc(h.servePeerHTTP))
 	h.peerComponent().StartLinkTunnelServer(ctx)
 	h.peerComponent().StartAllPairedDialers()
 	go h.meshLoop(ctx)
 	if h.cfg.Mesh.discovery() {
 		go h.runDiscovery(ctx)
 	}
-	h.meshTouch()
+	h.peerComponent().MeshTouch()
 }
-
-type keptRecord = federation.KeptRecord
 
 // topologyView is the current lock-free routing picture; nil while the mesh is not running.
 func (h *Hub) topologyView() *federation.TopologyView { return h.mesh.view.Load() }
-
-// meshTouch schedules this hub's record to be built and, when it changed, sent.
-func (h *Hub) meshTouch() { h.peerComponent().MeshTouch() }
-
-// meshPublish builds this hub's record and floods it when it differs from the last one (or always, when forced).
-func (h *Hub) meshPublish(force bool) { h.peerComponent().MeshPublish(force) }
-
-func (h *Hub) meshPublishRecord(force bool, build func() *hubRecord) {
-	h.peerComponent().MeshPublishRecord(force, build)
-}
-
-// buildRecord is this hub's record as things are now (epoch and rev are set when it is published).
-func (h *Hub) buildRecord() *hubRecord {
-	port, fp, fpNext := h.tlsPins()
-	rec := &hubRecord{HubID: h.hubID(), Name: h.hubName(), Version: h.version, TLSPort: port, FP: fp, FPNext: fpNext, PlainEndpoints: h.plainEndpoints(), Instance: h.drInstance(), CenterInstance: h.drCenterInstance()}
-	rec.Endpoints = h.meshEndpoints(false)
-	rec.Neighbors, rec.Center, rec.Term = h.peerComponent().RecordHeader()
-	rec.Machines = h.recordEntries() // how the manager reaches each (devices_link.go)
-	rec.AppOrigins = h.localArtifactAppOrigins()
-	rec.ShareOrigins = h.sharing().LocalPublicShareOrigins()
-	if h.isCenter() {
-		if origin, _, dedicated := h.sharing().SharingOriginTarget(); origin != "" {
-			rec.SharingOrigin = origin
-			rec.SharingDedicated = dedicated
-		}
-		if origin := h.artifactsOrigin(); origin != "" {
-			rec.ArtifactsOrigin = origin
-			rec.ArtifactsAliasOrigins = h.localArtifactsAliasOrigins()
-			rec.ArtifactsAllowIndexing = h.cfg != nil && h.cfg.Artifacts != nil && h.cfg.Artifacts.AllowIndexing
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), meshSignInTimeout)
-		rec.SignIn = h.meshSignInIdentity(ctx)
-		cancel()
-		rec.RevokedSync = true
-		rec.RevokedMachines, rec.RevokedNodeUIDs = h.trust.revocations.Snapshot()
-		rec.RevokedEntries = h.trust.revocations.SnapshotEntries(h.machinesWithUID)
-	}
-	return rec
-}
-
-// Flood newer records to every link except their sender.
-func (h *Hub) meshRecord(from *peerLink, rec *hubRecord) {
-	h.peerComponent().MeshRecord(from, rec)
-}
-
-func (h *Hub) maybeSyncCenterRevocations(from *peerLink, rec *hubRecord) {
-	if from != nil && from.HubID == rec.HubID && !h.isCenter() && rec.HubID == h.centerID() && rec.RevokedSync {
-		go h.syncCenterMachineRevocations(rec)
-	}
-}
 
 func meshWake(ch chan<- struct{}) {
 	select {
@@ -144,12 +74,6 @@ func meshPut[K comparable, V any](m *map[K]V, key K, value V) {
 	}
 	(*m)[key] = value
 }
-
-// A slow database must not hold up routing, credential handover or failover.
-func (h *Hub) peerSeenLoop(ctx context.Context) { h.peerComponent().RunPeerSeenLoop(ctx) }
-
-// flushPeerSeen runs on the peer metadata worker. A failed write can retry on the next refresh.
-func (h *Hub) flushPeerSeen(ctx context.Context) { h.peerComponent().FlushPeerSeen(ctx) }
 
 // meshRebuild works the picture out again from the records and acts on what changed.
 func (h *Hub) meshRebuild() {
@@ -179,16 +103,16 @@ func (h *Hub) viewLoop(ctx context.Context) {
 		if federation.ReachableHubs(applied) != federation.ReachableHubs(v) {
 			h.sendLinkEndpoints()
 		}
-		if h.isCenter() {
+		if h.peerComponent().IsCenter() {
 			shareOrigin, _, shareDedicated := h.sharing().SharingOriginTarget()
 			if shareOrigin != lastShareOrigin || shareDedicated != lastShareDedicated {
 				lastShareOrigin, lastShareDedicated = shareOrigin, shareDedicated
 				h.devicesConfigChanged()
-				h.meshTouch()
+				h.peerComponent().MeshTouch()
 			}
 		}
 		h.fleetRegroup()
-		h.handOverCredentials()
+		h.peerComponent().HandOverCredentials()
 		h.peerComponent().SendRevocations(federation.NewlyReachable(applied, v))
 		applied = v
 	}
@@ -209,9 +133,6 @@ func (h *Hub) meshLoop(ctx context.Context) {
 	}
 }
 
-// Persist fresh remote records at most once a minute unless forced.
-func (h *Hub) meshPersist(force bool) { h.peerComponent().MeshPersist(force) }
-
 func (h *Hub) resumeMeshPersist() {
 	if h.store == nil || !h.peerComponent().TakeDeferredPersist() {
 		return
@@ -219,7 +140,7 @@ func (h *Hub) resumeMeshPersist() {
 	h.nodeWorkers.Add(1)
 	go func() {
 		defer h.nodeWorkers.Done()
-		h.meshPersist(true)
+		h.peerComponent().MeshPersist(true)
 	}()
 }
 
@@ -248,7 +169,7 @@ func (h *Hub) meshEndpoints(includePlain bool) []string {
 
 func (h *Hub) meshHubs() []meshHub {
 	self := h.hubID()
-	center := h.centerID()
+	center := h.peerComponent().CenterID()
 	port, fp, fpNext := h.tlsPins()
 	me := meshHub{HubID: self, Name: h.hubName(), Online: true, Self: true, Center: center == self,
 		TLSPort: port, FP: fp, FPNext: fpNext}
@@ -290,9 +211,6 @@ func (h *Hub) meshHubs() []meshHub {
 	})
 	return append(out, rest...)
 }
-
-// meshWait returns a channel closed at the next change of the picture.
-func (h *Hub) meshWait() <-chan struct{} { return h.peerComponent().Wait() }
 
 // hubLabel is a hub for the log: its name and the start of its id.
 func (h *Hub) hubLabel(id string) string {

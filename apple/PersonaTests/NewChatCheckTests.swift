@@ -1,5 +1,6 @@
 import Foundation
 @testable import Persona
+import PersonaWire
 import Testing
 
 /// New Chat's check (#2189): a miss is written only when no new-conversation page appeared within the grace, with labels
@@ -113,7 +114,7 @@ import Testing
     }
 
     @Test func startRequestHasTraexAgentTypeCoding() throws {
-        let api = try Self.source("Shared/APIClient.swift")
+        let api = try Self.source("Shared/APIClient+Sessions.swift")
         let request = Self.block("struct StartRequest: Encodable", in: api)
         #expect(request?.contains("var agentType: String?") == true)
         #expect(request?.contains("agentType = \"agent_type\"") == true)

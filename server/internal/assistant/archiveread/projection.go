@@ -1,9 +1,11 @@
 package archiveread
 
 import (
+	"maps"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -21,7 +23,8 @@ func RowOf(machine, sid string, records map[string]Record) (proto.Session, bool)
 // Row is a record's row in its machine's list: the stored identity/display snapshot with the archive marks and the
 // read-only closed overlay settled onto it.
 func Row(rec Record) proto.Session {
-	s := rec.Session
+	s := rec.Session.Expand()
+	s.SetBot(keptBot(s)) // an earlier version kept more of it
 	s.Archived = rec.Archived
 	s.ArchiveChangedAt = ChangedAt(rec.ChangedAt)
 	if rec.Archived {
@@ -54,17 +57,89 @@ func MarkSessions(machine string, list []proto.Session, records map[string]Recor
 		if len(pending) > 0 {
 			restoring, _ = LookupRuntimeListID(pending, machine, SessionIDOf(list[i])) // under its archive key
 		}
-		list[i].Archived = rec.Archived && !restoring && !active
-		list[i].ArchiveChangedAt = ChangedAt(rec.ChangedAt)
-		if list[i].Archived {
-			list[i].SetArchiveSource(rec.Source)
-		} else {
-			list[i].SetArchiveSource(nil)
-		}
-		OverlayClosed(&list[i], rec.ClosedAt, rec.Session.ReadOnlyReason, ArchiveBusy(list[i]))
-		Settle(&list[i])
+		markRow(&list[i], rec, rec.Archived && !restoring && !active)
 	}
 	return listed.String()
+}
+
+func markRow(row *proto.Session, rec Record, archived bool) {
+	row.Archived = archived
+	row.ArchiveChangedAt = ChangedAt(rec.ChangedAt)
+	if archived {
+		row.SetArchiveSource(rec.Source)
+	} else {
+		row.SetArchiveSource(nil)
+	}
+	OverlayClosed(row, rec.ClosedAt, rec.Session.ReadOnlyReason, ArchiveBusy(*row))
+	Settle(row)
+}
+
+// Project uses the most recent published records when the archive gate is busy.
+func (p *Publication) Project(machine string, list []proto.Session, mark uint64, rest bool) Applied {
+	defer p.Read()()
+	records := p.Load()
+	if records == nil {
+		return Applied{List: list}
+	}
+	listed := MarkSessions(machine, list, *records, nil, mark)
+	var tail Tail
+	if rest {
+		tail = NewTail(machine, records, *records, listed)
+	}
+	return Applied{Publication: p, List: list, Records: *records, Of: records, Listed: listed,
+		Tail: tail.Keys, Restored: tail.Restored, Archived: tail.Archived}
+}
+
+// PlanRestores marks rows during publication and records pending activity restores.
+// Activity includes a busy-to-idle transition without a timestamp change. The mark
+// excludes records changed since the inventory read began.
+// If it returns a new ledger, call MarkSessions after attempting to save it.
+func PlanRestores(machine string, list []proto.Session, records map[string]Record, pending map[string]bool, mark uint64, now func() time.Time) (map[string]Record, string) {
+	var next map[string]Record
+	var listedBuf strings.Builder
+	for i := range list {
+		var listedOut *strings.Builder
+		if next == nil {
+			listedOut = &listedBuf
+		}
+		rec, ok := RowRecord(machine, &list[i], records, listedOut)
+		if !ok {
+			Settle(&list[i])
+			continue
+		}
+		if rec.Archived {
+			// The restore goes under the row's archive key, newer than the record that archived it (under that key, or
+			// under an id the row went by, which stays as it was).
+			active := rec.Active(list[i], mark)
+			if active || len(pending) > 0 {
+				sid := SessionIDOf(list[i])
+				key := RuntimeListID(machine, sid)
+				if active {
+					pending[key] = true
+				}
+				if pending[key] {
+					restored := rec
+					restored.Archived = false
+					restored.ChangedAt = NextChangedAt(restored.ChangedAt, now().UTC())
+					restored.Source = &proto.ArchiveSource{
+						Kind:   proto.ArchiveSourceAutoActive,
+						Action: proto.ArchiveActionActivityRestore,
+					}
+					restored.Session = KeepSession(Snapshot(list[i]))
+					restored.Session.MachineID, restored.Session.SessionID = machine, sid
+					if next == nil {
+						next = maps.Clone(records)
+					}
+					next[key] = restored.Continues(machine, list[i], records)
+					continue
+				}
+			}
+		}
+		if next == nil && !list[i].Assistant {
+			markRow(&list[i], rec, rec.Archived)
+		}
+	}
+	return next, listedBuf.String()
 }
 
 // LookupKey finds machine/session's record under the canonical ["machine","session"] key, writing every found key to
@@ -121,6 +196,55 @@ func (p *Publication) Archived(machine string, row proto.Session) bool {
 		}
 	}
 	return row.Archived
+}
+
+// ArchivedAt reports that the ledger holds machine's session archived, and when its record was written, on the
+// manager's clock: what the session asked before then went with it, and what it asks afterwards is new activity. A
+// ledger that was not read yet reports nothing.
+func (p *Publication) ArchivedAt(machine, session string) (time.Time, bool) {
+	if records := p.Load(); records != nil {
+		defer p.Read()()
+		row := proto.Session{SessionID: session}
+		if rec, ok := RowRecord(machine, &row, *records, nil); ok && rec.Archived {
+			return rec.ChangedAt, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// ArchivedAtSession is ArchivedAt across both session's live aliases and archive records whose saved session names
+// session or one of aliases, picking the newest matching record so a newer restore still beats an older archive.
+func (p *Publication) ArchivedAtSession(machine, session string, aliases ...string) (time.Time, bool) {
+	if session == "" && !slices.ContainsFunc(aliases, func(a string) bool { return a != "" }) {
+		return time.Time{}, false
+	}
+	if records := p.Load(); records != nil {
+		defer p.Read()()
+		row := proto.Session{SessionID: session}
+		if len(aliases) > 0 {
+			row.SetAliases(aliases)
+		}
+		best, ok := RowRecord(machine, &row, *records, nil)
+		for _, rec := range *records {
+			if rec.Session.MachineID != machine {
+				continue
+			}
+			matched := session != "" && proto.SessionNamesID(rec.Session.Expand(), session)
+			for _, alias := range aliases {
+				if matched {
+					break
+				}
+				matched = alias != "" && proto.SessionNamesID(rec.Session.Expand(), alias)
+			}
+			if matched && (!ok || rec.ChangedAt.After(best.ChangedAt) || rec.ChangedAt.Equal(best.ChangedAt) && !rec.Archived && best.Archived) {
+				best, ok = rec, true
+			}
+		}
+		if ok && best.Archived {
+			return best.ChangedAt, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // TailKeys are the keys of machine's records that are not among listed (MarkSessions's newline-joined keys), sorted:

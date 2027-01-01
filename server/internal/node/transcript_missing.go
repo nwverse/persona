@@ -3,12 +3,10 @@ package node
 import (
 	"sync"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A live Claude whose transcript the node cannot find (#28383). session.items answers a session that may not have
-// written its first line yet with an empty page (startingSession), and a live agent is always one of those: right after
+// written its first line yet with an empty page (StartingSession), and a live agent is always one of those: right after
 // its first message, Claude has not written its file yet, and an error then flashed on the chat page. But a Claude can
 // run for hours with a file the node never finds: run by another OS user, with a CLAUDE_CONFIG_DIR the node has not seen
 // in its own user's processes. Its page stayed empty for good, and nobody was told why.
@@ -58,22 +56,15 @@ func (t *missingTranscripts) keepOnly(live func(id string) bool) {
 	}
 }
 
-// claudeWorked says a live Claude's status shows it took a message: working on it, or done with a turn.
-func claudeWorked(agent, status string) bool {
-	return agent == "claude" && (status == proto.StatusWorking || status == proto.StatusDone)
-}
-
 // transcriptOverdue says session id is a live Claude that has worked for noTranscriptGrace with no transcript the node
 // can find. Called where its transcript was not found, it goes by its host's status: with no transcript there is no
-// more to tell it by (liveStatus would look for the file again, and read the terminal).
+// more to tell it by (liveStatusIn would look for the file again, and read the terminal).
 func (n *Node) transcriptOverdue(id string) bool {
-	n.mu.Lock()
-	a, live := n.agents[id]
-	n.mu.Unlock()
+	a, live := n.panes.View().AgentOK(id)
 	if !live {
 		return false
 	}
 	now := time.Now()
-	since := n.missingTranscripts.observe(id, claudeWorked(a.Agent, a.AgentStatus), now)
+	since := n.missingTranscripts.observe(id, n.cli(a.Agent).owesTranscript(a.AgentStatus), now)
 	return !since.IsZero() && now.Sub(since) >= noTranscriptGrace
 }

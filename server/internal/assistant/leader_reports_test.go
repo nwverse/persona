@@ -4,13 +4,19 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/directionidle"
+	"github.com/nwverse/persona/server/internal/assistant/leaderdown"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -32,9 +38,9 @@ func TestLeaderReportsReachedAndDecisionOncePerReview(t *testing.T) {
 	e.s.todos.mu.Lock()
 	e.s.todos.todos[a].PRURL = "https://example.com/pull/7"
 	e.s.todos.mu.Unlock()
-	e.review(a, reviewAccepted, "")
-	e.review(b, reviewNeedsUser, "Ship behind a flag, or wait for the SDK?")
-	e.review(mainTask, reviewAccepted, "")
+	e.review(a, todobook.ReviewAccepted, "")
+	e.review(b, todobook.ReviewNeedsUser, "Ship behind a flag, or wait for the SDK?")
+	e.review(mainTask, todobook.ReviewAccepted, "")
 
 	got := e.reports(time.Now(), false)
 	if len(got) != 2 {
@@ -68,8 +74,8 @@ func TestLeaderReportsReachedAndDecisionOncePerReview(t *testing.T) {
 	}
 
 	// A new review is news: reworked, then accepted again.
-	e.review(b, reviewRework, "")
-	e.review(b, reviewAccepted, "")
+	e.review(b, todobook.ReviewRework, "")
+	e.review(b, todobook.ReviewAccepted, "")
 	if got = e.reports(time.Now(), false); len(got) != 1 || got[0].Todo != b || got[0].Kind != "reached" {
 		t.Fatalf("a new review: %+v", got)
 	}
@@ -156,12 +162,12 @@ func TestLeaderStuckMasksPrivateDirection(t *testing.T) {
 				t.Fatalf("stuck report: %+v", got)
 			}
 			waitForLeaderStuck(t, e.s, id, "")
-			for _, kind := range []string{sigLeaderDown, sigDirectionIdle} { // the direction-level notices without a to-do (#35196)
-				e.s.signal(superviseSignal{To: "conv_main", RaisedBy: "conv_lead_a", Kind: kind, Key: kind, Detail: "Secret " + kind})
+			for _, kind := range []string{leaderdown.Kind, supervisequeue.SigDirectionIdle} { // the direction-level notices without a to-do (#35196)
+				e.s.signal(supervisequeue.Signal{To: "conv_main", RaisedBy: "conv_lead_a", Kind: kind, Key: kind, Detail: "Secret " + kind})
 			}
 			flushSuperviseDigest(t, context.Background(), e.s)
 			line := strings.Join(e.f.noticesTo("conv_main"), "\n")
-			for _, secret := range []string{"Secret stuck task", "Secret " + sigLeaderDown, "Secret " + sigDirectionIdle} {
+			for _, secret := range []string{"Secret stuck task", "Secret " + leaderdown.Kind, "Secret " + supervisequeue.SigDirectionIdle} {
 				if strings.Contains(line, secret) == tc.masked {
 					t.Fatalf("%q in main's line is %v: %q", secret, !tc.masked, line)
 				}
@@ -181,7 +187,7 @@ func TestLeaderReportsStuckWaitingAndEndedLeader(t *testing.T) {
 	e.leaders("conv_lead_a")
 	e.s.leaderReportsSync(context.Background(), time.Now(), false)
 	a := e.leaderTask("Pick the release branch", "conv_lead_a")
-	e.review(a, reviewNeedsUser, "")
+	e.review(a, todobook.ReviewNeedsUser, "")
 	if got := e.reports(time.Now(), false); len(got) != 1 || got[0].Kind != "decision" {
 		t.Fatalf("decision: %+v", got)
 	}
@@ -192,7 +198,7 @@ func TestLeaderReportsStuckWaitingAndEndedLeader(t *testing.T) {
 
 	e.leaders()
 	b := e.leaderTask("Another", "conv_lead_a")
-	e.review(b, reviewAccepted, "")
+	e.review(b, todobook.ReviewAccepted, "")
 	if got = e.reports(time.Now().Add(80*time.Hour), true); len(got) != 0 {
 		t.Fatalf("an ended leader's tasks: %+v", got)
 	}
@@ -346,7 +352,7 @@ func TestDirectionIdleLeaderReportsSmoke(t *testing.T) {
 		gone := func() {
 			e.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "conv_main", Assistant: true})
 		}
-		directionidle.Run(context.Background(), now, directionidle.NewConfig(cfg.DirectionIdleHours, false, cfg.Main, cfg.BackgroundSupervisor), goneAfterTurn{h, gone})
+		directionidle.Run(context.Background(), now, directionidle.NewConfig(cfg.DirectionIdle.IdleHours(), false, cfg.Main, cfg.BackgroundSupervisor), goneAfterTurn{h, gone})
 		flushSuperviseDigest(t, context.Background(), e.s)
 		if got := strings.Join(e.f.noticesTo("conv_main"), "\n"); !strings.Contains(got, "direction_idle") || strings.Contains(got, "Secret") {
 			t.Fatalf("a direction whose space could not be read must be masked: %q", got)
@@ -358,32 +364,20 @@ func TestDirectionIdleLeaderReportsSmoke(t *testing.T) {
 	}{
 		{"hours zero", func(t *testing.T, e *todoEventEnv, _ time.Time) {
 			z := 0
-			setSettings(t, e.s, func(v *Settings) { v.DirectionIdleHours = &z })
+			setSettings(t, e.s, func(v *Settings) { mustDo(t, json.Unmarshal(mustJSON(map[string]int{"direction_idle_hours": z}), v)) })
 		}},
 		{"quiet hours", func(t *testing.T, e *todoEventEnv, now time.Time) {
 			hm := now.In(e.s.location(context.Background())).Format("15:04")
 			setSettings(t, e.s, func(v *Settings) { v.TodosV2QuietHours = hm + "-23:59" })
 		}},
 		{"archived", func(t *testing.T, e *todoEventEnv, _ time.Time) {
-			b := &e.s.archived
-			b.mu.Lock()
-			if !e.s.archivedLocked(context.Background()) {
-				b.mu.Unlock()
-				t.Fatal("archive book unreadable")
-			}
-			b.m["conv_lead_a"] = &convArchived{MachineID: "server", At: time.Now(), By: "user"}
-			b.mu.Unlock()
+			mustDo(t, e.s.archive().SaveBeside(context.Background(), archive.NewEntry("server", "conv_lead_a", time.Now(), titleByUser), nil, func(map[string]any) error { return nil }))
 		}},
 		{"ended", func(t *testing.T, e *todoEventEnv, now time.Time) {
-			b := &e.s.directions
-			b.mu.Lock()
-			if e.s.directionsLocked(context.Background()) {
+			editDirections(t, e.s, func(m map[string]*directionowner.Direction) {
 				end := now.Add(-time.Hour)
-				if d := b.m["conv_lead_a"]; d != nil {
-					d.EndedAt = &end
-				}
-			}
-			b.mu.Unlock()
+				m["conv_lead_a"].EndedAt = &end
+			})
 		}},
 		{"fresh each run follow-up blocks", func(t *testing.T, e *todoEventEnv, _ time.Time) {
 			task := schedule.Task{ID: "fu-fresh", Title: "fu", Prompt: "p", Repeat: schedule.RepeatOnce,

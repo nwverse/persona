@@ -226,7 +226,7 @@ func TestRuntimeWorktreeDeleteWhileAtWork(t *testing.T) {
 	}
 	session("done", false)
 	r.n.mu.Lock()
-	r.n.agents = map[string]host.Agent{"herdr-1": {Agent: "claude", AgentStatus: proto.StatusIdle, Cwd: filepath.Join(tree, "web")}}
+	seedLiveAgents(r.n, map[string]host.Agent{"herdr-1": {Agent: "claude", AgentStatus: proto.StatusIdle, Cwd: filepath.Join(tree, "web")}})
 	r.n.mu.Unlock()
 	if _, err := del(map[string]any{"preview_token": prev["preview_token"]}); err == nil || !strings.Contains(err.Error(), busy) {
 		t.Fatalf("confirmed with a herdr Agent in the folder: %v", err)
@@ -238,7 +238,7 @@ func TestRuntimeWorktreeDeleteWhileAtWork(t *testing.T) {
 		t.Fatal("a worktree at work reached the archive")
 	}
 	r.n.mu.Lock()
-	r.n.agents = nil
+	seedLiveAgents(r.n, nil)
 	r.n.mu.Unlock()
 	if res, err := del(map[string]any{"preview_token": prev["preview_token"]}); err != nil || res["removed"] != true {
 		t.Fatalf("delete once nothing works in it: %v %v", res, err)
@@ -354,13 +354,13 @@ func TestRuntimeAgentWorktreeRemove(t *testing.T) {
 	}
 	r.tellSessions(t, map[string]any{"session_id": "paseo-other", "status": "offline", "workspace_id": id})
 	r.n.mu.Lock()
-	r.n.agents = map[string]host.Agent{"herdr-1": {Agent: "claude", AgentStatus: proto.StatusIdle, Cwd: tree}}
+	seedLiveAgents(r.n, map[string]host.Agent{"herdr-1": {Agent: "claude", AgentStatus: proto.StatusIdle, Cwd: tree}})
 	r.n.mu.Unlock()
 	if _, err := remove(map[string]any{}); rpcCode(err) != "worktree_in_use" {
 		t.Fatalf("with a herdr Agent in the folder: %v", err)
 	}
 	r.n.mu.Lock()
-	r.n.agents = nil
+	seedLiveAgents(r.n, nil)
 	r.n.mu.Unlock()
 	if err := os.WriteFile(filepath.Join(tree, "draft.txt"), []byte("draft\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -427,9 +427,7 @@ func TestRuntimeAgentWorktreeRemoveFails(t *testing.T) {
 	})
 	remove("refused", "Paseo could not archive it")
 
-	old := runtimeRemoveDeadline
-	t.Cleanup(func() { runtimeRemoveDeadline = old })
-	runtimeRemoveDeadline = time.Second
+	r.n.runtimes.removeWait = time.Second
 	// no answer until the test ends (or after 4 s, so that a node that never gives up fails the test rather than hangs)
 	held := make(chan struct{})
 	t.Cleanup(func() { close(held) })
@@ -445,7 +443,7 @@ func TestRuntimeAgentWorktreeRemoveFails(t *testing.T) {
 	if took := time.Since(start); took > 3*time.Second {
 		t.Fatalf("no answer took %s", took)
 	}
-	runtimeRemoveDeadline = old
+	r.n.runtimes.removeWait = 0
 
 	archive(func() (any, error) { return map[string]any{"archived_at": "2026-11-12T00:00:00.000Z"}, nil }) // the folder left
 	remove("folder kept", "archived the workspace but kept its folder")

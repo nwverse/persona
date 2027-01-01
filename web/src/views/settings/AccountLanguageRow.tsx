@@ -3,9 +3,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { api, errorText, isAbort, onCredentialChange } from "../../lib/api";
-import { Button, cx, Spinner, toast } from "../../ui/atoms";
-import { controlClass, LanguageOptions } from "./LanguageRow";
+import { isDesktopApp } from "../../lib/desktop-runtime";
+import { Button, Spinner, toast } from "../../ui/atoms";
+import { languageSelectOptions } from "./LanguageRow";
 import { Row, RowFailed } from "./SettingsParts";
+import { SettingsSelect } from "./SettingsSelect";
 
 type AccountLanguage = { locale: string; configured: boolean };
 type State = "loading" | "unsupported" | AccountLanguage | { error: string };
@@ -69,7 +71,9 @@ export function AccountLanguageRow() {
   const choose = (locale: string) => void save(locale, false);
 
   const label = t("language.account_label");
-  const hint = typeof state === "object" && "locale" in state && !state.configured ? t("language.account_unset_hint") : t("language.account_hint");
+  const hint = typeof state === "object" && "locale" in state && !state.configured
+    ? t("language.account_unset_hint")
+    : t(isDesktopApp() ? "language.account_hint_app" : "language.account_hint");
   if (typeof state === "object" && "error" in state) {
     return (
       <div data-settings-row="account-language">
@@ -83,15 +87,13 @@ export function AccountLanguageRow() {
         <Spinner />
       ) : state === "unsupported" ? null : (
         <>
-          <select
+          <SettingsSelect
             value={state.locale}
-            onChange={(e) => choose(e.target.value)}
+            options={languageSelectOptions()}
+            onChange={choose}
             disabled={busy}
-            className={cx(controlClass, "min-w-[140px] disabled:opacity-60 max-sm:w-full")}
-            aria-label={label}
-          >
-            <LanguageOptions />
-          </select>
+            ariaLabel={label}
+          />
           {state.configured ? null : (
             <Button tone="secondary" disabled={busy} onClick={() => void save(state.locale, true)} className="max-sm:w-full">
               {t("language.account_apply")}

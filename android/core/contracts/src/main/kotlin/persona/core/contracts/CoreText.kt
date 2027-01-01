@@ -132,7 +132,10 @@ data class CoreText(val key: Key, val args: List<Any> = emptyList()) {
         DirectionPlanned("Not started"),
         DirectionSecretary("Secretary"),
         DirectionUntitled("Chat"),
+        BotChatNew("New chat"),
+        BotChatEarlier("Earlier chat"),
         DirectionCountNeedsYou("%1\$d need you"),
+        DirectionCountDeferred("%1\$d deferred"),
         InboxAction("Needs you"),
         InboxFyi("FYI"),
         InboxNoise("Folded"),
@@ -565,6 +568,13 @@ data class CoreText(val key: Key, val args: List<Any> = emptyList()) {
         ArchivedBadge("Archived"),
         ArchiveRestore("Restore"),
         ArchiveRestored("Restored"),
+        OutboundPreviewTruncated("Part of this message is hidden (%1\$s). The full text is %2\$d characters."),
+        OutboundPreviewTruncatedCount("Part of this message is hidden. The full text is %1\$d characters."),
+        OutboundPreviewTruncatedGeneric("The message body is incomplete and can't be allowed. Prepare the full content again."),
+        OutboundPreviewTruncationTransportCap("cut for transport"),
+        OutboundPreviewTruncationPreviewCap("message too long for the preview"),
+        OutboundPreviewTruncationSummaryCap("message too long for the summary"),
+        OutboundPreviewTruncationCardCap("message too long for the card"),
     }
 
     /** The English words with [args] filled in, for logs and messages; the screen uses the app's resources. */

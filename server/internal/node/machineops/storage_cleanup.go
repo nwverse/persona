@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -25,7 +26,7 @@ import (
 
 const (
 	StorageCodeBadRequest        = "bad_request"
-	StorageCodeConfirmNeeded     = "confirmation_required"
+	storageCodeConfirmNeeded     = "confirmation_required"
 	storageDockerCmdTimeout      = 5 * time.Second
 	storageDockerPruneTimeout    = 45 * time.Second
 	storageGitCmdTimeout         = 5 * time.Second
@@ -89,7 +90,7 @@ func RunStorageCleanup(ctx context.Context, deps CleanupDeps, params proto.Stora
 		}
 	}
 	if !params.DryRun && !params.Confirm {
-		return proto.StorageCleanupResult{}, &rpc.Error{Code: StorageCodeConfirmNeeded, Message: "selective cleanup requires dry_run=true or confirm=true"}
+		return proto.StorageCleanupResult{}, &rpc.Error{Code: storageCodeConfirmNeeded, Message: "selective cleanup requires dry_run=true or confirm=true"}
 	}
 
 	overallTimeout := deps.CleanupTimeout
@@ -345,4 +346,13 @@ func makeStorageDirWritable(root string) {
 		}
 		return nil
 	})
+}
+
+// StorageCleanupCall decodes machine.storage.cleanup and runs the cleanup engine with the supplied host deps.
+func StorageCleanupCall(ctx context.Context, raw json.RawMessage, deps CleanupDeps) (any, error) {
+	var p proto.StorageCleanupParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &rpc.Error{Code: StorageCodeBadRequest, Message: err.Error()}
+	}
+	return RunStorageCleanup(ctx, deps, p)
 }

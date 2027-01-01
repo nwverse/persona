@@ -43,7 +43,7 @@ beforeEach(async () => {
     if (init?.method === "POST" || init?.method === "PATCH") {
       return new Response(JSON.stringify({ ok: true, todo: { ...(todos[0] ?? {}), done_at: now.toISOString() } }), { headers: { "Content-Type": "application/json" } });
     }
-    const body = path.includes("/push/ln-mode") ? { enabled: false }
+    const body = path.includes("/push/grading") ? { enabled: false }
       : path.includes("/feed") ? { items: feed, plans: { [plan.id]: plan }, task_cards: [] }
       : path.includes("/todos") ? { todos }
       : path.includes("/sessions") ? { sessions }
@@ -118,13 +118,13 @@ describe("To verify (user_check) visual layering and one-click Pass", () => {
     });
     act(() => root.render(<StrictMode><AssistantActionBar conversation={conversation} /></StrictMode>));
 
-    // Red Needs you has 0 items; To verify has 2 items in calm non-attention styling.
-    expect(entry("needs")?.textContent).toBe(t("lib-state-labels.needs_you"));
+    // Red Needs you has 0 items so its capsule is not drawn (progressive disclosure); To verify has 2 items.
+    expect(entry("needs")).toBeNull();
     const verifyBtn = entry("verify");
     expect(verifyBtn).not.toBeNull();
     expect(verifyBtn!.textContent).toBe(`${t("assistant-tasks.tray_verify")}2`);
     expect(verifyBtn!.querySelector(".bg-status-needs")).toBeNull();
-    expect(verifyBtn!.querySelector(".bg-orange")).not.toBeNull();
+    expect(verifyBtn!.querySelector(".bg-green")).not.toBeNull();
 
     // Opening To verify shows both rows cleanly without red attention text, and expanding exposes one-click actions.
     act(() => verifyBtn!.click());

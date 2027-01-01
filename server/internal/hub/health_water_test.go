@@ -3,10 +3,10 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 func syntheticWaterNotification() assistantwire.Notification {
@@ -15,65 +15,32 @@ func syntheticWaterNotification() assistantwire.Notification {
 		Health: &assistantwire.NotifyHealth{Reminder: "synthetic-water-reminder"}}
 }
 
-func TestHealthWaterPayloadPolicyAndFixedCollapse(t *testing.T) {
-	h, f := gradingHub(t)
-	disablePushGradingForTest(t, h.push)
-	// This is a user-requested reminder, so quiet hours must not silence it.
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneOff, Quiet: QuietHours{Enabled: true, Start: "00:00", End: "23:59", TZ: "UTC"}}); err != nil {
-		t.Fatal(err)
-	}
-	for i := range 2 {
-		n := syntheticWaterNotification()
-		if i == 1 {
-			n.ID, n.Health.Reminder = "synthetic-next-reminder", "synthetic-next-reminder"
-		}
-		out, err := h.deliverPushFrom(assistantwire.AssistantID, n)
-		if err != nil || out == nil || out.devices != 1 || out.held != "" {
-			t.Fatalf("delivery: %+v %v", out, err)
-		}
-		calls := f.calls(t, i+1)
-		var payload map[string]any
-		if err := json.Unmarshal(calls[i].Body, &payload); err != nil {
-			t.Fatal(err)
-		}
-		aps := payload["aps"].(map[string]any)
-		if aps["category"] != "HEALTH_WATER" || aps["sound"] != "default" || aps["interruption-level"] != "active" || calls[i].Collapse != "health-water" || payload["health"].(map[string]any)["reminder"] != n.ID {
-			t.Fatalf("payload: %s; collapse %s", calls[i].Body, calls[i].Collapse)
-		}
-		for _, key := range []string{"todo", "extension_notification", "session_id", "machine_id"} {
-			if _, ok := payload[key]; ok {
-				t.Fatalf("water reminder exposed %s", key)
-			}
-		}
-	}
-}
-
 func TestHealthWaterHeldForBriefingWithoutRelatedKey(t *testing.T) {
 	h, f := gradingHub(t)
-	if err := h.push.setPushGrading(context.Background(), true); err != nil {
+	if err := h.push.SetGrading(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	attempts := gradingAttempts(h)
 	out, err := h.deliverPushFrom(assistantwire.AssistantID, syntheticWaterNotification())
-	if err != nil || out.held != interceptReasonP1 || *attempts != 0 || len(f.calls(t, 0)) != 0 {
+	if err != nil || out.Held != interceptReasonP1 || *attempts != 0 || len(f.calls(t, 0)) != 0 {
 		t.Fatalf("not held: %+v %v", out, err)
 	}
-	view := h.push.heldPushesView("", 0)
+	view := heldPushes(t, h)
 	if len(view) != 1 || view[0].Level != assistantwire.LevelP1 || view[0].RelatedKey != "" {
 		t.Fatalf("briefing: %+v", view)
 	}
 }
 
-func TestHealthWaterWSPreferencesAndValidation(t *testing.T) {
+func TestHealthWaterWSPreferences(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		prefs NotifyPrefs
+		prefs push.NotifyPrefs
 		want  bool
 	}{
-		{"input on", NotifyPrefs{Input: true, Done: DoneOff}, true},
-		{"input off", NotifyPrefs{Input: false, Done: DoneAlways}, false},
-		{"muted manager", NotifyPrefs{Input: true, MutedManagers: []string{assistantwire.AssistantID}}, false},
-		{"phone muted while desktop present", NotifyPrefs{Input: true, MuteWhileDesktop: true}, false},
+		{"input on", push.NotifyPrefs{Input: true, Done: push.DoneOff}, true},
+		{"input off", push.NotifyPrefs{Input: false, Done: push.DoneAlways}, false},
+		{"muted manager", push.NotifyPrefs{Input: true, MutedManagers: []string{assistantwire.AssistantID}}, false},
+		{"phone muted while desktop present", push.NotifyPrefs{Input: true, MuteWhileDesktop: true}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newTestHub(t)
@@ -85,7 +52,7 @@ func TestHealthWaterWSPreferencesAndValidation(t *testing.T) {
 			}
 			h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 			<-c.out
-			if err := h.push.setPrefs(c.device, tc.prefs); err != nil {
+			if err := setPrefs(h.push, c.device, tc.prefs); err != nil {
 				t.Fatal(err)
 			}
 			out, err := h.deliverPushFrom(assistantwire.AssistantID, syntheticWaterNotification())
@@ -107,21 +74,47 @@ func TestHealthWaterWSPreferencesAndValidation(t *testing.T) {
 		})
 	}
 	h := newTestHub(t)
-	for _, change := range []func(*assistantwire.Notification){
-		func(n *assistantwire.Notification) { n.Health = nil },
-		func(n *assistantwire.Notification) { n.Health.Reminder = "" },
-		func(n *assistantwire.Notification) { n.Health.Reminder = strings.Repeat("r", 129) },
-		func(n *assistantwire.Notification) { n.Level = assistantwire.LevelP0 },
-		func(n *assistantwire.Notification) { n.RelatedKey = "synthetic-key" },
-		func(n *assistantwire.Notification) { n.SessionID = "synthetic-session" },
-	} {
-		n := syntheticWaterNotification()
-		change(&n)
-		if _, err := h.deliverPushFrom(assistantwire.AssistantID, n); err == nil {
-			t.Fatalf("invalid reminder accepted: %+v", n)
-		}
-	}
 	if _, err := h.deliverPushFrom("synthetic-other-manager", syntheticWaterNotification()); err == nil {
 		t.Fatal("another manager forged the default manager's water buttons")
+	}
+}
+
+// The legacy health_water notification is retained for old managers, but an explicit Health switch-off drops an
+// upstream reminder that arrives anyway. Missing handshake state follows the modules-marker rule (no marker: every
+// module is on) and keeps delivering; the handshake predicate itself is tested in hub/taskcaps.
+func TestHealthWaterGateFollowsModuleSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		features    []string
+		connect     bool
+		wantDropped bool
+	}{
+		{"explicitly disabled", []string{"modules", "module.voice"}, true, true},
+		{"old built-in Health on", []string{"modules", "module.health"}, true, false},
+		{"no handshake state", nil, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, f := gradingHub(t)
+			disablePushGradingForTest(t, h.push)
+			if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneAlways}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.connect {
+				setDefaultManagerFeatures(h, tc.features)
+			}
+			out, err := h.deliverPushFrom(assistantwire.AssistantID, syntheticWaterNotification())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantDropped {
+				if out == nil || out.Dropped == "" || len(f.calls(t, 0)) != 0 {
+					t.Fatalf("health off must drop without a push: %+v calls=%d", out, len(f.calls(t, 0)))
+				}
+				return
+			}
+			if out == nil || len(f.calls(t, 1)) == 0 {
+				t.Fatalf("expected the legacy reminder to deliver: %+v", out)
+			}
+		})
 	}
 }

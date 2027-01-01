@@ -17,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -30,20 +31,20 @@ func TestRoutesAreTheWireOnes(t *testing.T) {
 	needsLarkLayer(t)
 	s := newTestService(t, newFakeHub())
 	got, want := s.Routes(), slices.Concat(assistantwire.Routes, assistantwire.InboxRoutes)
-	if !s.recordingOn() { // the recording module's routes are served only with it (recording.go)
-		want = slices.DeleteFunc(want, func(r string) bool {
-			// Stored photos and shared artifacts' lists and images are the core's own routes (kb_recording_media.go): they stay.
-			return strings.Contains(r, " /api/v1/recordings") && r != "GET /api/v1/recordings/{id}/photos" && r != "GET /api/v1/recordings/{id}/photos/{n}" &&
-				r != "GET /api/v1/recordings/{id}/artifacts" && r != "GET /api/v1/recordings/{id}/artifacts/{n}"
-		})
+	if !s.recordingOn() { // no ready writer: the core's own reads stay in every build, and the phone's sync entries while the module is on (#39166)
+		kept := assistantwire.CoreReservedRecordingReadRoutes
+		if s.RecordingRuntime().ModuleOn() {
+			kept = assistantwire.CoreReservedRecordingRoutes
+		}
+		want = slices.DeleteFunc(want, func(r string) bool { return strings.Contains(r, " /api/v1/recordings") && !slices.Contains(kept, r) })
 	}
-	if !s.healthOn() { // the Health module's routes likewise (health_layer.go); Tell Health and workouts stay in the core
+	if !s.healthOn() { // legacy Health module retired; compat routes are intercepted by serveHealthCompat in CLAIMED, while permanent history and workouts routes stay in Core
 		want = slices.DeleteFunc(want, func(r string) bool {
-			// Every /health route is the module's except the core's own Tell Health (assistant/healthtell) and workout
-			// upload (assistant/workouts); the archive routes (assistantwire/health_intake.go) go with the module too.
 			_, path, _ := strings.Cut(r, " ")
-			return strings.HasPrefix(path, "/api/v1/assistant/health/") &&
-				path != "/api/v1/assistant/health/tell" && path != "/api/v1/assistant/health/workouts"
+			if path == "/api/v1/assistant/health/workouts" || strings.HasPrefix(path, "/api/v1/assistant/health/history/") {
+				return false
+			}
+			return strings.HasPrefix(path, "/api/v1/assistant/health/") || path == "/api/v1/extensions/-health-intake/-/image/{token}"
 		})
 	}
 	if _, bundled := builtinext.LookupProgram("weekly-review"); !bundled {
@@ -318,19 +319,15 @@ func TestBusUpdatedSourceConsumers(t *testing.T) {
 	}
 	update()
 	s.supervise.mu.Lock()
-	s.supervise.pending = map[string]superviseSignal{"held": {Kind: sigStalled, NotBefore: time.Now().Add(time.Hour)}}
+	s.supervise.pending = map[string]supervisequeue.Signal{"held": {Kind: supervisequeue.SigStalled, NotBefore: time.Now().Add(time.Hour)}}
 	s.supervise.mu.Unlock()
 	check := func(t *testing.T, deliver func(), watch, resume, schedule bool) {
 		t.Helper()
 		before, _ := s.mcpChanges.Snapshot()
-		s.relays.mu.Lock()
-		s.relays.setup.Record("held", "a", "no_launcher", time.Minute, time.Hour, time.Now())
-		s.relays.mu.Unlock()
+		s.relays.PaceFailure("a", "a", "held", &rpc.Error{Code: "launcher_missing"})
 		deliver()
 		after, _ := s.mcpChanges.Snapshot()
-		s.relays.mu.Lock()
-		resumed := s.relays.setup.Len() == 0
-		s.relays.mu.Unlock()
+		resumed := len(s.relays.SetupTargets()) == 0
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
 		if (before != after) != watch || resumed != resume || (s.supervise.timer != nil) != schedule {

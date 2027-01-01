@@ -85,6 +85,7 @@ type TodoStoryOrigin struct {
 	PlanID         TodoJourneyID       `json:"plan_id,omitempty"`
 	StartedBy      string              `json:"started_by,omitempty"`
 	Trigger        string              `json:"trigger,omitempty"`
+	TriggerTitle   string              `json:"trigger_title,omitempty"`
 	Reason         string              `json:"reason,omitempty"`
 	Request        *TodoStoryRequest   `json:"request,omitempty"`
 	Evidence       []TodoStoryEvidence `json:"evidence"`
@@ -101,6 +102,19 @@ const (
 	TodoStoryCriterionNotMet    TodoStoryCriterionState = "not_met"
 	TodoStoryCriterionDropped   TodoStoryCriterionState = "dropped"
 )
+
+// TodoListCriterion is the legacy compact checklist. Keep the lookup key whole
+// (#22450), but leave the author's identity and raw evidence on the detail.
+type TodoListCriterion struct {
+	Criterion    string                  `json:"criterion"`
+	State        TodoStoryCriterionState `json:"state"`
+	Artifacts    []TodoListArtifact      `json:"artifacts,omitempty"`
+	Verification TodoStoryVerification   `json:"verification,omitempty"`
+}
+
+type TodoListArtifact struct {
+	Stale bool `json:"stale"`
+}
 
 // TodoStoryCriterion preserves the recorded criterion state separately from who supplied it. An Agent's met state remains reported.
 type TodoStoryCriterion struct {
@@ -233,6 +247,8 @@ type TodoStory struct {
 	Current              TodoStorySituation        `json:"current"`
 	NextAction           TodoStoryNextAction       `json:"next_action"`
 	LatestChange         *TodoStoryChange          `json:"latest_change"`
+	LatestVerifiedChange *TodoStoryChange          `json:"latest_verified_change,omitempty"`
+	LatestReport         *TodoStoryChange          `json:"latest_report,omitempty"`
 	BlockersKnown        bool                      `json:"blockers_known"`
 	Blockers             []TodoStoryBlocker        `json:"blockers"`
 	PendingDecisionKnown bool                      `json:"pending_decision_known"`

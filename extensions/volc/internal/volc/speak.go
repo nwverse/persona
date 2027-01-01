@@ -1,7 +1,6 @@
 package volc
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -54,12 +53,14 @@ func (pl *Plugin) serveSpeechInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info := SpeechInfo{Protocol: SpeechProtocol, Rate: ttsRate}
+	cfg := pl.snapshot()
+	print := fingerprint(cfg.cred, cfg.form)
 	switch {
-	case !pl.cred.set():
+	case !cfg.cred.set():
 		info.Setup = setupKey
-	case pl.keyRejected(serviceTTS):
+	case pl.keyRejected(print, serviceTTS):
 		info.Setup = setupKeyRejected
-	case !pl.form.readAnswers():
+	case !cfg.form.readAnswers():
 		info.Setup = setupOff
 	}
 	writeJSON(w, http.StatusOK, info)
@@ -79,7 +80,8 @@ func (pl *Plugin) serveSpeak(w http.ResponseWriter, r *http.Request) {
 		Voice string `json:"voice"`
 		Lang  string `json:"lang"`
 	}
-	if body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10)); err != nil {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSpeakBodyBytes))
+	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			speakError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "the request body exceeds 64 KB")
@@ -87,12 +89,23 @@ func (pl *Plugin) serveSpeak(w http.ResponseWriter, r *http.Request) {
 		}
 		speakError(w, http.StatusBadRequest, "bad_request", "the body is JSON: {text, voice?, lang?}")
 		return
-	} else if dec := json.NewDecoder(bytes.NewReader(body)); dec.Decode(&req) != nil || dec.Decode(&struct{}{}) != io.EOF {
+	}
+	if err := decodeSpeakRequest(json.RawMessage(body), &req); err != nil {
 		speakError(w, http.StatusBadRequest, "bad_request", "the body is JSON: {text, voice?, lang?}")
+		return
+	}
+	if lang := strings.TrimSpace(req.Lang); lang != "" && (!languagePattern.MatchString(lang) || !validToken(lang, maxLanguageRunes)) {
+		speakError(w, http.StatusBadRequest, "bad_request", "invalid language")
 		return
 	}
 	text := strings.TrimSpace(req.Text)
 	n := utf8.RuneCountInString(text)
+	if n > 0 && !validFreeText(text, speakMostRunes) {
+		speakError(w, http.StatusBadRequest, "bad_request", "the text contains invalid control characters")
+		return
+	}
+	cfg := pl.snapshot()
+	print := fingerprint(cfg.cred, cfg.form)
 	switch {
 	case n == 0:
 		speakError(w, http.StatusBadRequest, "bad_request", "no text to read")
@@ -100,14 +113,14 @@ func (pl *Plugin) serveSpeak(w http.ResponseWriter, r *http.Request) {
 	case n > speakMostRunes:
 		speakError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("the text is longer than %d characters", speakMostRunes))
 		return
-	case !pl.cred.set():
+	case !cfg.cred.set():
 		speakError(w, http.StatusServiceUnavailable, "no_upstream", "no Volcengine key is saved")
 		return
-	case !pl.form.readAnswers():
+	case !cfg.form.readAnswers():
 		speakError(w, http.StatusServiceUnavailable, "off", "reading answers aloud is turned off in the settings")
 		return
 	}
-	voice := pl.form.voice()
+	voice := cfg.form.voice()
 	if v := strings.TrimSpace(req.Voice); v != "" && slices.Contains(Voices, v) {
 		voice = v // only one of the voices offered: a device's pick of another extension's voice is not ours
 	}
@@ -115,8 +128,12 @@ func (pl *Plugin) serveSpeak(w http.ResponseWriter, r *http.Request) {
 	began := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), speakMost)
 	defer cancel()
+	// Stop reading aloud when the program stops, instead of holding the HTTP
+	// drain until its deadline.
+	stopLife := context.AfterFunc(pl.lifeCtx(), cancel)
+	defer stopLife()
 	bytes, first := 0, time.Duration(0)
-	err := synthesize(ctx, pl.client, pl.cred, voice, text, func(pcm []byte) error {
+	err = synthesize(ctx, cfg.client, cfg.cred, voice, text, func(pcm []byte) error {
 		if bytes == 0 {
 			first = time.Since(began)
 			h := w.Header()
@@ -136,19 +153,31 @@ func (pl *Plugin) serveSpeak(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, errHungUp), err != nil && r.Context().Err() != nil:
 		outcome = "the app hung up"
+	case err != nil && errors.Is(ctx.Err(), context.Canceled):
+		// The program stopped while reading aloud: no failure of the saved
+		// settings is recorded, and a reply not yet started says so.
+		outcome = "stopped"
+		if bytes == 0 {
+			speakError(w, http.StatusServiceUnavailable, "upstream_unavailable", "the extension is stopping")
+		}
 	case err != nil && bytes > 0:
 		outcome = "cut off: " + kindOf(err)
-		pl.board.set(serviceTTS, err, 0, sourceUse)
+		pl.board.recordIfCurrent(print, serviceTTS, err, 0, sourceUse)
+	case err != nil && errors.Is(err, errNoAudio):
+		// The stream was valid but silent: keep the established 504 no_audio
+		// contract instead of reporting a generic upstream failure.
+		outcome = "done (quiet)"
+		speakError(w, http.StatusGatewayTimeout, "no_audio", "Volcengine sent no audio")
 	case err != nil:
 		status, code := speakStatus(err)
 		outcome = fmt.Sprintf("failed, %d %s", status, code)
-		pl.board.set(serviceTTS, err, 0, sourceUse)
+		pl.board.recordIfCurrent(print, serviceTTS, err, 0, sourceUse)
 		speakError(w, status, code, "Volcengine did not read it: "+kindOf(err))
 	case bytes == 0:
 		outcome = "done (quiet)"
 		speakError(w, http.StatusGatewayTimeout, "no_audio", "Volcengine sent no audio")
 	default:
-		pl.board.set(serviceTTS, nil, first, sourceUse)
+		pl.board.recordIfCurrent(print, serviceTTS, nil, first, sourceUse)
 	}
 	pl.logf("speak %d: voice %s, %d characters: %s; %d bytes at %d Hz in %v (first audio %v)%s", id, voice, n, outcome, bytes,
 		ttsRate, since(began), first.Round(time.Millisecond), errNote(err))

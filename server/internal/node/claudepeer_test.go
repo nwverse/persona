@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+
 	"context"
 	"encoding/json"
 	"os"
@@ -92,7 +94,7 @@ func TestOutsideClaudeQueueCallsWithoutPane(t *testing.T) {
 	if err := n.sendQueuedNow(ctx, sidA); refusalCode(err) != "send_now_unsupported" {
 		t.Errorf("send now: %v", err)
 	}
-	if _, err := n.editQueue(ctx, sidA, []int{0}); refusalCode(err) != "queue_edit_unsupported" {
+	if _, err := n.editQueue(ctx, sidA, []int{0}, nil); refusalCode(err) != "queue_edit_unsupported" {
 		t.Errorf("edit: %v", err)
 	}
 	if err := n.sendQueuedNow(ctx, sidB); err == nil || refusalCode(err) != "" {
@@ -174,7 +176,7 @@ func TestOutsideClaudeSend(t *testing.T) {
 	inbox.mu.Lock()
 	first := inbox.lines[0]
 	inbox.mu.Unlock()
-	if peerAuthRequired && (first["type"] != "auth" || first["token"] != inbox.token) {
+	if peer.AuthRequired && (first["type"] != "auth" || first["token"] != inbox.token) {
 		t.Errorf("first line %v, want the auth line", first)
 	}
 	if c := herdrAsked(f); c != "" {
@@ -264,6 +266,7 @@ func TestOutsideClaudeStatesBypassOnlyForTheOwner(t *testing.T) {
 	if h := envelopeHead(t, inbox, 0); h != owner {
 		t.Errorf("the owner's message to a bypass session: %q", h)
 	}
+	shortPeerWait(t, 500*time.Millisecond) // the next ones are held: each waits all of it
 	for i, params := range []map[string]any{
 		{"text": "a worker's report"},
 		{"text": "claims bypass", "from_mode": "bypass"},
@@ -282,6 +285,7 @@ func TestOutsideClaudeStatesBypassOnlyForTheOwner(t *testing.T) {
 	if h := envelopeHead(t, inbox, 6); h != bare || refusalCode(err) != peerHeld {
 		t.Errorf("unmarked Stop: %q, %v", h, err)
 	}
+	shortPeerWait(t, 2*time.Second)
 	_, err = request(t, n, nodeproto.OwnerInterrupt, map[string]any{"session_id": sidA})
 	if h := envelopeHead(t, inbox, 7); h != owner || err != nil {
 		t.Errorf("owner Stop: %q, %v", h, err)
@@ -319,7 +323,7 @@ func TestOutsideClaudeOwnerClassFromNewestCopy(t *testing.T) {
 	if !ok {
 		t.Fatal("no outside claude")
 	}
-	if got := peerSessionClass(n, c, sidA); got != peerModeBypass {
+	if got := peerSessionClass(t.Context(), n, c, sidA); got != peerModeBypass {
 		t.Errorf("class with an older copy cached: %q", got)
 	}
 }
@@ -397,7 +401,7 @@ func TestOutsideClaudeSendRefusals(t *testing.T) {
 	if err := send("/model opus"); !isRefusal(err, peerCommand) {
 		t.Errorf("slash command: %v", err)
 	}
-	if err := send(strings.Repeat("x", peerLineMax)); !isRefusal(err, peer.CodeTooLong) {
+	if err := send(strings.Repeat("x", peer.LineMax)); !isRefusal(err, peer.CodeTooLong) {
 		t.Errorf("too long: %v", err)
 	}
 
@@ -406,7 +410,7 @@ func TestOutsideClaudeSendRefusals(t *testing.T) {
 		t.Errorf("no inbox there: %v", err)
 	}
 
-	if peerAuthRequired {
+	if peer.AuthRequired {
 		writeOutsideClaude(t, home, sidA, "cli", "idle", inbox, nil)
 		_ = os.Remove(filepath.Join(home, ".claude", "sessions", peer.KeyName(os.Getpid(), inbox.path)))
 		if err := send("hi"); !isRefusal(err, peerUnreachable) {
@@ -429,9 +433,9 @@ func TestOutsideClaudeSendRefusals(t *testing.T) {
 // client_msg_id, while another Claude session's message with the same words is not.
 func TestEchoTiesAPeerSend(t *testing.T) {
 	t0 := time.Now()
-	var l echoLog
-	l.expect(echoRecord{SessionID: "s", ClientMsgID: "P", Text: "reply with OK", SentAt: t0, AfterSeq: 1})
-	l.expect(echoRecord{SessionID: "s", ClientMsgID: "Q", Text: "and then stop", SentAt: t0, AfterSeq: 1})
+	var l transcriptindex.EchoLog
+	l.Expect(transcriptindex.EchoRecord{SessionID: "s", ClientMsgID: "P", Text: "reply with OK", SentAt: t0, AfterSeq: 1})
+	l.Expect(transcriptindex.EchoRecord{SessionID: "s", ClientMsgID: "Q", Text: "and then stop", SentAt: t0, AfterSeq: 1})
 	peer := func(uuid, from, body string) string {
 		return `{"type":"user","uuid":"` + uuid + `","timestamp":"` + t0.Add(time.Second).UTC().Format(time.RFC3339Nano) +
 			`","isMeta":true,"message":{"role":"user","content":"Another Claude session sent a message:\n<cross-session-message from-name=\"` +
@@ -445,8 +449,8 @@ func TestEchoTiesAPeerSend(t *testing.T) {
 		peer("p1", "Persona", "reply with OK"),
 		queued,
 	)
-	l.match("s", echoInTranscript, items)
-	sameTags(t, l.tag("s", echoInTranscript, items), map[string]string{"p1#0": "P", "q1#0": "Q"})
+	l.Match("s", transcriptindex.EchoInTranscript, items)
+	sameTags(t, l.Tag("s", transcriptindex.EchoInTranscript, items), map[string]string{"p1#0": "P", "q1#0": "Q"})
 }
 
 // A mode or effort change for a Claude outside Persona's terminals is refused with a reason that says where to change

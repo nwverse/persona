@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,7 +38,7 @@ func TestSessionListMatchesColdAgyMetadata(t *testing.T) {
 	n.mu.Lock()
 	n.agyMetas = nil
 	n.mu.Unlock()
-	list := func(pass *codexListPass) string {
+	list := func(pass *listRound) string {
 		t.Helper()
 		rows := n.sessionListIn(context.Background(), false, pass)
 		if len(rows) != 2 || rows[0].OutputTokensValue() != 30 || rows[1].OutputTokensValue() != 10 {
@@ -48,11 +51,11 @@ func TestSessionListMatchesColdAgyMetadata(t *testing.T) {
 		return string(raw)
 	}
 	cold := list(nil)
-	pass := newCodexListPass()
+	pass := newListRound()
 	if warm := list(pass); warm != cold {
 		t.Fatalf("session rows changed on a warm pass\n got %s\nwant %s", warm, cold)
 	}
-	if len(pass.agyMetas) != 2 || !pass.agyMetas[agyTestID].readable || !pass.agyMetas[agyOtherTestID].readable {
+	if len(pass.agy.agyMetas) != 2 || !pass.agy.agyMetas[agyTestID].readable || !pass.agy.agyMetas[agyOtherTestID].readable {
 		t.Fatal("the list pass did not retain both transcript lookups")
 	}
 }
@@ -67,14 +70,14 @@ func TestAgyListPassReadsMetadataOncePerConversation(t *testing.T) {
 		queries++
 		return n.agyTranscriptMeta(conversation)
 	}
-	check := func(pass *codexListPass, conversation string, wantOutput int, wantReadable bool) {
+	check := func(pass *listRound, conversation string, wantOutput int, wantReadable bool) {
 		t.Helper()
-		meta, readable := pass.agyMetaOf(conversation, read)
+		meta, readable := pass.agyFacts().agyMetaOf(conversation, read)
 		if meta.OutputTokens() != wantOutput || readable != wantReadable {
 			t.Fatalf("metadata = (%d, %t), want (%d, %t)", meta.OutputTokens(), readable, wantOutput, wantReadable)
 		}
 	}
-	first := newCodexListPass()
+	first := newListRound()
 	check(first, agyTestID, 10, true)
 	check(first, agyOtherTestID, 0, false)
 	agyTestAppend(t, file, pollAgySecond)
@@ -86,7 +89,7 @@ func TestAgyListPassReadsMetadataOncePerConversation(t *testing.T) {
 	if queries != 2 {
 		t.Fatalf("first round made %d metadata queries, want 2", queries)
 	}
-	second := newCodexListPass()
+	second := newListRound()
 	check(second, agyTestID, 30, true)
 	check(second, agyOtherTestID, 10, true)
 	if queries != 4 {
@@ -98,8 +101,8 @@ func TestAgyListCompactionRefreshesPassMetadata(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
 	n := &Node{home: t.TempDir()}
 	file := agyTestFile(t, n.agyDataRoot(), agyTestID, pollAgyFirst)
-	pass := newCodexListPass()
-	if meta, ok := n.agyTranscriptMetaForList(agyTestID, pass); !ok || meta.OutputTokens() != 10 {
+	pass := newListRound()
+	if meta, ok := n.agyTranscriptMetaForList(agyTestID, pass.agyFacts()); !ok || meta.OutputTokens() != 10 {
 		t.Fatal("could not warm the list pass")
 	}
 	agyTestAppend(t, file, pollAgySecond)
@@ -109,10 +112,10 @@ func TestAgyListCompactionRefreshesPassMetadata(t *testing.T) {
 		t.Fatal("could not acquire the typing lock")
 	}
 	defer unlock()
-	if cursor := n.observeAgyCompactionsLockedIn(id, false, pass); cursor == nil {
+	if cursor := n.observeAgyCompactionsLockedIn(id, false, pass.agyFacts()); cursor == nil {
 		t.Fatal("compaction observation did not read the transcript")
 	}
-	if meta, ok := n.agyTranscriptMetaForList(agyTestID, pass); !ok || meta.OutputTokens() != 30 {
+	if meta, ok := n.agyTranscriptMetaForList(agyTestID, pass.agyFacts()); !ok || meta.OutputTokens() != 30 {
 		t.Fatalf("metadata after the locked observation = (%d, %t), want (30, true)", meta.OutputTokens(), ok)
 	}
 }
@@ -433,19 +436,23 @@ func TestAgyMetaCacheRejectsEscapingLogsLink(t *testing.T) {
 }
 
 // codexDirBlockedBeforePollCache reproduces the previous ordering for the per-row baseline.
-func codexDirBlockedBeforePollCache(n *Node, home string) bool {
-	n.codices.mu.Lock()
-	patterns := slices.Clone(n.codices.blockedDirs)
-	def, legacy := n.defaultCodexHomesLocked(nil)
-	n.codices.mu.Unlock()
+func codexDirBlockedBeforePollCache(n *Node, home string, blocked []string) bool {
+
+	patterns := slices.Clone(blocked)
+	def := canonicalCodexHome(n.codexHome(), n.home)
+	legacy := n.codexPool.Inventory().LegacyHome
+
 	if len(patterns) == 0 {
 		return false
 	}
-	return n.codexDirBlockedBy(home, canonicalCodexHome(home, n.home), def, legacy, patterns, nil)
+	return codexhome.BlockedCanonical(n.home, home, canonicalCodexHome(home, n.home), def, legacy, patterns, func(raw string) string {
+		return canonicalCodexHome(raw, n.home)
+	})
 }
 
 func BenchmarkCodexPollDirectoryFilter(b *testing.B) {
-	n := &Node{home: b.TempDir(), codices: newCodexRegistry()}
+	n := &Node{home: b.TempDir(), codexPool: codexdaemon.NewRegistry()}
+	n.bindCodex()
 	home := n.codexHome()
 	if err := os.Mkdir(home, 0o700); err != nil {
 		b.Fatal(err)
@@ -458,12 +465,12 @@ func BenchmarkCodexPollDirectoryFilter(b *testing.B) {
 		{"configured-blocklist", []string{home}},
 	} {
 		b.Run(config.name, func(b *testing.B) {
-			n.codices.blockedDirs = config.patterns
+			n.codexPool.SetBlockedDirs(config.patterns)
 			b.Run("before", func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
 					for range 400 {
-						if codexDirBlockedBeforePollCache(n, home) {
+						if codexDirBlockedBeforePollCache(n, home, config.patterns) {
 							b.Fatal("default home was blocked")
 						}
 					}
@@ -472,9 +479,9 @@ func BenchmarkCodexPollDirectoryFilter(b *testing.B) {
 			b.Run("list-pass", func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					pass := newCodexListPass()
+					pass := newListRound()
 					for range 400 {
-						if n.codexDirBlockedIn(home, pass) {
+						if n.codexPool.DirBlocked(home, pass.files().realPath) {
 							b.Fatal("default home was blocked")
 						}
 					}
@@ -497,9 +504,9 @@ func BenchmarkAgyPollTranscriptMetadata(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				var pass *codexListPass
+				var pass *listRound
 				if name == "list-pass" {
-					pass = newCodexListPass()
+					pass = newListRound()
 				}
 				for _, id := range conversations {
 					for range 3 {
@@ -509,7 +516,7 @@ func BenchmarkAgyPollTranscriptMetadata(b *testing.B) {
 							key := filepath.Join(root, id)
 							_, ok = n.readAgyTranscriptMeta(root, id, time.Now().UTC(), agyTranscriptPath, key, n.cachedAgyMeta(key), agyMetaFiles{})
 						} else {
-							_, ok = n.agyTranscriptMetaForList(id, pass)
+							_, ok = n.agyTranscriptMetaForList(id, pass.agyFacts())
 						}
 						if !ok {
 							b.Fatal("unreadable export")
@@ -546,12 +553,12 @@ func BenchmarkListAssistantChecks(b *testing.B) {
 		id := "agy-" + conversation
 		room := filepath.Join(roomRoot, conversation)
 		mkdir(room)
-		n.state.put(id, sessionState{Cwd: room, Launcher: agyAgent})
+		recordtest.Put(n.state, id, recordtest.Row{Cwd: room, Launcher: agyAgent})
 		fixture[i] = proto.Session{SessionID: id, Cwd: room, Agent: agyAgent, SourceKind: proto.SourceRuntime, Status: proto.StatusDone, UpdatedAt: now}
 	}
 	n.runtimes = newRuntimeRegistry()
 	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, agyRuntimeID
+	readyAs(h, agyRuntimeID, "")
 	n.runtimes.setSessions(h, fixture[:runtimeCount])
 	for i := range stoppedCount {
 		id := fmt.Sprintf("22222222-2222-4222-8222-%012d", i)
@@ -563,8 +570,8 @@ func BenchmarkListAssistantChecks(b *testing.B) {
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
 			b.Fatal(err)
 		}
-		n.setPath(id, path)
-		n.state.put(id, sessionState{Cwd: cwd})
+		n.localTranscripts.Paths().SetNow(id, path)
+		recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd})
 		fixture[runtimeCount+i] = proto.Session{SessionID: id, Cwd: cwd, Agent: "claude", Status: proto.StatusOffline}
 	}
 
@@ -577,9 +584,9 @@ func BenchmarkListAssistantChecks(b *testing.B) {
 				n.runtimeAssistant(s.SessionID)
 			}
 			for i := runtimeCount; i < len(rows); i++ {
-				n.markStopped(&rows[i])
+				n.markStoppedIn(&rows[i], nil)
 			}
-			n.markAgyExited(rows[:])
+			n.markAgyExitedIn(rows[:], nil)
 		}
 	})
 	b.Run("in_pass", func(b *testing.B) {
@@ -587,7 +594,7 @@ func BenchmarkListAssistantChecks(b *testing.B) {
 		rows := fixture
 		for b.Loop() {
 			rows = fixture
-			pass := newCodexListPass()
+			pass := newListRound()
 			for _, s := range n.boundQuietAgyAssistantsIn(rows[:runtimeCount], now, pass) {
 				n.runtimeAssistantIn(s.SessionID, pass)
 			}

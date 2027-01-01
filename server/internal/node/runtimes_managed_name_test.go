@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -31,6 +33,12 @@ func TestManagedLauncherNamedLikeARuntimeProviderIsNotTheRuntimes(t *testing.T) 
 		t.Fatal("the runtime's own launcher: the runtime runs it")
 	}
 	n.setManaged([]proto.ManagedLauncher{{Name: "dsh", BaseURL: "https://gw.example", Model: "m"}})
+	// The unique selection point keys the name to the managed row, never to
+	// the runtime advertising the same name.
+	plan, err := n.launcherResolver("dsh").Plan(context.Background(), proto.Launcher{Name: "dsh"}, agentexec.HealthProbe)
+	if err != nil || plan.Adapter.Family != agentexec.FamilyClaude {
+		t.Fatalf("resolveLauncherPlan(dsh) = %+v, %v; want the managed claude row", plan.Adapter, err)
+	}
 	if n.runtimeOf("dsh") != nil || n.assistantRuntime("dsh") != nil {
 		t.Fatal("a managed launcher of the runtime's name went to the runtime")
 	}
@@ -108,7 +116,7 @@ func TestManagedLauncherOnDefaultPaseoUsesPaseosProviderOfThatName(t *testing.T)
 	// The start still runs in Paseo, so ultracode is refused before another provider start rather than being checked as
 	// a terminal Claude launch.
 	_, err := nodeCall(t, n, "session.start", map[string]any{"cwd": "/w", "launcher": "paseo-claude", "ultracode": true, "async": true})
-	if rpcCode(err) != ultracodeUnsupportedCode || !strings.Contains(err.Error(), "只有 Claude Code Agent") {
+	if rpcCode(err) != ultracode.UnsupportedCode || !strings.Contains(err.Error(), "只有 Claude Code Agent") {
 		t.Fatalf("ultracode did not follow the runtime start: %v", err)
 	}
 	if got := len(host.got("session.start")); got != 1 {
@@ -169,7 +177,7 @@ func TestManagedAgyLauncherUsesUnderlyingRuntimeModels(t *testing.T) {
 		t.Fatalf("managed agy start %v", start)
 	}
 	_, err = nodeCall(t, n, "session.start", map[string]any{"cwd": cwd, "launcher": "agy", "ultracode": true, "async": true})
-	if rpcCode(err) != ultracodeUnsupportedCode || len(host.got("session.start")) != 1 {
+	if rpcCode(err) != ultracode.UnsupportedCode || len(host.got("session.start")) != 1 {
 		t.Fatalf("ultracode on a managed agy start: %v, starts %d", err, len(host.got("session.start")))
 	}
 }
@@ -255,7 +263,7 @@ func TestDisabledEngineRuntimeDoesNotClaimLauncherName(t *testing.T) {
 	t.Run("ultracode follows start", func(t *testing.T) {
 		before := len(dsh.got("session.start"))
 		_, err := nodeCall(t, n, "session.start", map[string]any{"cwd": cwd, "launcher": "shared", "ultracode": true, "async": true})
-		if rpcCode(err) != ultracodeUnsupportedCode || !strings.Contains(err.Error(), "只有 Claude Code Agent") {
+		if rpcCode(err) != ultracode.UnsupportedCode || !strings.Contains(err.Error(), "只有 Claude Code Agent") {
 			t.Fatalf("ultracode did not follow the DSH start: %v", err)
 		}
 		if len(dsh.got("session.start")) != before {

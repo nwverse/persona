@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -10,11 +11,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -44,23 +48,23 @@ func TestWSNotifyDone(t *testing.T) {
 		took    time.Duration
 		receive bool
 	}{
-		{"capable long task", `{"type":"client_hello","features":["ws_notify"]}`, DoneLong, time.Minute, true},
-		{"legacy", "", DoneAlways, time.Minute, false},
-		{"other capability", `{"type":"client_hello","features":["app_ping"]}`, DoneAlways, time.Minute, false},
-		{"short task", `{"type":"client_hello","features":["ws_notify"]}`, DoneLong, time.Second, false},
-		{"always", `{"type":"client_hello","features":["ws_notify"]}`, DoneAlways, time.Second, true},
-		{"off uses authenticated device", `{"type":"client_hello","device_id":"other-device","features":["ws_notify"]}`, DoneOff, time.Hour, false},
+		{"capable long task", `{"type":"client_hello","features":["ws_notify"]}`, push.DoneLong, time.Minute, true},
+		{"legacy", "", push.DoneAlways, time.Minute, false},
+		{"other capability", `{"type":"client_hello","features":["app_ping"]}`, push.DoneAlways, time.Minute, false},
+		{"short task", `{"type":"client_hello","features":["ws_notify"]}`, push.DoneLong, time.Second, false},
+		{"always", `{"type":"client_hello","features":["ws_notify"]}`, push.DoneAlways, time.Second, true},
+		{"off uses authenticated device", `{"type":"client_hello","device_id":"other-device","features":["ws_notify"]}`, push.DoneOff, time.Hour, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &client{device: "test-device", out: make(chan []byte, 4)}
-			h := &Hub{clients: map[*client]struct{}{c: {}}, push: newPusher(t.TempDir(), nil, t.Logf)}
+			h := testPush(&Hub{clients: map[*client]struct{}{c: {}}})
 			disablePushGradingForTest(t, h.push)
-			requireNoError(t, h.push.setPrefs(c.device, NotifyPrefs{Done: tc.done}))
+			requireNoError(t, setPrefs(h.push, c.device, push.NotifyPrefs{Done: tc.done}))
 			if tc.hello != "" {
 				h.onClientMessage(context.Background(), c, []byte(tc.hello))
 				<-c.out // client_hello_ack
 			}
-			h.notifyDone(assistantwire.AssistantID, "done", "test-machine", "测试设备", "test-session", "任务完成", "", pushWants{Kind: "done", Took: tc.took, Long: time.Minute})
+			h.notifyDone(assistantwire.AssistantID, "done", "test-machine", "测试设备", "test-session", "任务完成", "", push.Wants{Kind: "done", Took: tc.took, Long: time.Minute})
 			if got := queuedNotify(t, c, tc.receive); tc.receive {
 				want := map[string]string{
 					"type": "notify", "kind": "done", "machine_id": "test-machine", "session_id": "test-session",
@@ -77,18 +81,18 @@ func TestWSNotifyUsesPushRegistrationPreferences(t *testing.T) {
 	now := time.Date(2026, time.December, 5, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name    string
-		prefs   NotifyPrefs
-		wants   pushWants
-		rule    quietRule
+		prefs   push.NotifyPrefs
+		wants   push.Wants
+		rule    push.QuietRule
 		deliver bool
 		quiet   bool
 	}{
-		{name: "muted manager", prefs: NotifyPrefs{Input: true, MutedManagers: []string{"manager"}}, wants: pushWants{Kind: "input"}},
-		{name: "disabled", prefs: NotifyPrefs{Input: false}, wants: pushWants{Kind: "input"}},
-		{name: "quiet hours skip done", prefs: NotifyPrefs{Input: true, Done: DoneAlways,
-			Quiet: QuietHours{Enabled: true, Start: "00:00", End: "23:59", TZ: "UTC"}}, wants: pushWants{Kind: "done", Took: time.Hour}, rule: quietSkip},
-		{name: "quiet hours hush input", prefs: NotifyPrefs{Input: true,
-			Quiet: QuietHours{Enabled: true, Start: "00:00", End: "23:59", TZ: "UTC"}}, wants: pushWants{Kind: "input"}, rule: quietHush, deliver: true, quiet: true},
+		{name: "muted manager", prefs: push.NotifyPrefs{Input: true, MutedManagers: []string{"manager"}}, wants: push.Wants{Kind: "input"}},
+		{name: "disabled", prefs: push.NotifyPrefs{Input: false}, wants: push.Wants{Kind: "input"}},
+		{name: "quiet hours skip done", prefs: push.NotifyPrefs{Input: true, Done: push.DoneAlways,
+			Quiet: push.QuietHours{Enabled: true, Start: "00:00", End: "23:59", TZ: "UTC"}}, wants: push.Wants{Kind: "done", Took: time.Hour}, rule: push.QuietSkip},
+		{name: "quiet hours hush input", prefs: push.NotifyPrefs{Input: true,
+			Quiet: push.QuietHours{Enabled: true, Start: "00:00", End: "23:59", TZ: "UTC"}}, wants: push.Wants{Kind: "input"}, rule: push.QuietHush, deliver: true, quiet: true},
 	} {
 		for _, offline := range []bool{false, true} {
 			name := tc.name + "/websocket"
@@ -97,9 +101,9 @@ func TestWSNotifyUsesPushRegistrationPreferences(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				h := newTestHub(t)
-				h.push.now = func() time.Time { return now }
-				requireNoError(t, h.push.register(Device{DeviceID: registration, CredentialID: credential, Credential: credential}))
-				requireNoError(t, h.push.setPrefs(registration, tc.prefs))
+				setPushClock(h, func() time.Time { return now })
+				requireNoError(t, register(h.push, push.Device{DeviceID: registration, CredentialID: credential, Credential: credential}))
+				requireNoError(t, setPrefs(h.push, registration, tc.prefs))
 				c := &client{device: credential, out: make(chan []byte, 8)}
 				addTestClient(h, c)
 				hello, _ := json.Marshal(map[string]any{"type": "client_hello", "device_id": registration, "features": []string{"ws_notify"}})
@@ -108,8 +112,8 @@ func TestWSNotifyUsesPushRegistrationPreferences(t *testing.T) {
 				if offline {
 					ringDisconnect(h, c)
 				}
-				payload := notifyPayload(notifyRequest{Title: "notice"}, "", "")
-				h.notifyWSFrom("manager", kindAlert, func(i18n.Lang) map[string]any { return payload }, tc.wants.fn(), tc.rule)
+				payload := pushburst.NotifyPayload(extwire.NotifyRequest{Title: "notice"}, "", "")
+				h.notifyWSFrom("manager", push.KindAlert, func(i18n.Lang) map[string]any { return payload }, tc.wants.Takes(), tc.rule)
 
 				frames := ringDecoded(t, ringSent(c))
 				ring := h.rings.devices[credential]
@@ -138,8 +142,8 @@ func TestWSNotifyUsesPushRegistrationPreferences(t *testing.T) {
 func TestWSNotifyCredentialUsesNewestConfiguredRegistration(t *testing.T) {
 	const credential = "shared-credential"
 	now := time.Date(2026, time.December, 5, 12, 0, 0, 0, time.UTC)
-	configured, _ := json.Marshal(NotifyPrefs{Input: true, Done: DoneAlways, MutedManagers: []string{"manager"},
-		Quiet: QuietHours{Enabled: true, Start: "00:00", End: "23:59", TZ: "UTC"}})
+	configured, _ := json.Marshal(push.NotifyPrefs{Input: true, Done: push.DoneAlways, MutedManagers: []string{"manager"},
+		Quiet: push.QuietHours{Enabled: true, Start: "00:00", End: "23:59", TZ: "UTC"}})
 	for _, order := range []struct {
 		name    string
 		reverse bool
@@ -147,29 +151,31 @@ func TestWSNotifyCredentialUsesNewestConfiguredRegistration(t *testing.T) {
 		for _, check := range []struct {
 			name    string
 			manager string
-			wants   pushWants
-			rule    quietRule
+			wants   push.Wants
+			rule    push.QuietRule
 		}{
-			{name: "mute", manager: "manager", wants: pushWants{Kind: "input"}},
-			{name: "quiet", manager: "other-manager", wants: pushWants{Kind: "done", Took: time.Hour}, rule: quietSkip},
+			{name: "mute", manager: "manager", wants: push.Wants{Kind: "input"}},
+			{name: "quiet", manager: "other-manager", wants: push.Wants{Kind: "done", Took: time.Hour}, rule: push.QuietSkip},
 		} {
 			t.Run(order.name+"/"+check.name, func(t *testing.T) {
 				h := newTestHub(t)
-				h.push.now = func() time.Time { return now }
-				rows := []Device{
+				setPushClock(h, func() time.Time { return now })
+				rows := []push.Device{
 					{DeviceID: "old-registration", Credential: credential, UpdatedAt: now.Add(-time.Hour)},
 					{DeviceID: "new-registration", CredentialID: credential, UpdatedAt: now, Prefs: configured},
 				}
 				if order.reverse {
 					rows[0], rows[1] = rows[1], rows[0]
 				}
+				kept := &deviceRows{rows: map[string]push.Device{}}
 				for _, d := range rows {
-					h.push.devices[d.DeviceID] = d
+					kept.rows[d.DeviceID] = d
 				}
+				testPush(h, withStore(kept))
 				c := ringConnect(t, h, credential, "ws_notify")
-				payload := notifyPayload(notifyRequest{Title: "notice"}, "", "")
+				payload := pushburst.NotifyPayload(extwire.NotifyRequest{Title: "notice"}, "", "")
 				for iteration := range 128 {
-					h.notifyWSFrom(check.manager, kindAlert, func(i18n.Lang) map[string]any { return payload }, check.wants.fn(), check.rule)
+					h.notifyWSFrom(check.manager, push.KindAlert, func(i18n.Lang) map[string]any { return payload }, check.wants.Takes(), check.rule)
 					frames := ringSent(c)
 					kept := 0
 					if ring := h.rings.devices[credential]; ring != nil {
@@ -187,7 +193,8 @@ func TestWSNotifyCredentialUsesNewestConfiguredRegistration(t *testing.T) {
 func TestWSNotifyInteractionAndAssistant(t *testing.T) {
 	c := &client{device: "test-device", out: make(chan []byte, 4)}
 	h := newTestHub(t)
-	h.clients, h.push = map[*client]struct{}{c: {}}, newPusher(t.TempDir(), nil, t.Logf)
+	h.clients = map[*client]struct{}{c: {}}
+	testPush(h)
 	connectAssistant(t, h, &settingsStore{vals: map[string][]byte{"assistant.tasks": []byte(`[{"id":"rt_test","title":"Daily","prompt":"Report","repeat":"interval","every_minutes":15,"enabled":true,"run_machine_id":"test-machine","run_session_id":"test-session"}]`)}}) // notify_user is its tool; the push is the hub's (notify.request)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-c.out
@@ -196,14 +203,14 @@ func TestWSNotifyInteractionAndAssistant(t *testing.T) {
 		Kind: proto.IxQuestion, SessionTitle: "测试会话", Summary: "请选择",
 	}
 	for _, input := range []bool{false, true} {
-		requireNoError(t, h.push.setPrefs(c.device, NotifyPrefs{Input: input, Done: DoneOff}))
+		requireNoError(t, setPrefs(h.push, c.device, push.NotifyPrefs{Input: input, Done: push.DoneOff}))
 		h.notifyInteraction(assistantwire.AssistantID, ix, "测试设备", false)
 		if got := queuedNotify(t, c, input); input {
 			requireThat(t, got["kind"] == "interaction" && got["interaction_id"] == ix.ID && got["body"] == ix.Summary, "interaction notification: %v", got)
 		}
 	}
 	// Explicit assistant notifications from an owner-subscribed task qualify under the decision-rights gate and reach every opted-in device.
-	requireNoError(t, h.push.setPrefs(c.device, NotifyPrefs{Input: false, Done: DoneOff}))
+	requireNoError(t, setPrefs(h.push, c.device, push.NotifyPrefs{Input: false, Done: push.DoneOff}))
 	m := &Machine{cfg: MachineConfig{ID: "test-machine"}}
 	if r := h.callAssistantTool(context.Background(), m, "test-session", "notify_user", json.RawMessage(`{"title":"提醒","body":"任务有新进展","push_level":"P0"}`)); r.IsError {
 		t.Fatal(r.Content[0].Text)
@@ -244,13 +251,13 @@ func TestWSNotifyDropsASlowClientWithoutHoldingTheHub(t *testing.T) {
 	phone, conn := slowNotifySocket(t)
 
 	c := &client{device: "test-device", conn: conn, out: make(chan []byte, 1)}
-	h := &Hub{clients: map[*client]struct{}{c: {}}, push: newPusher(t.TempDir(), nil, t.Logf)}
+	h := testPush(&Hub{clients: map[*client]struct{}{c: {}}})
 	disablePushGradingForTest(t, h.push)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`)) // its ack fills the queue
 	notified := make(chan struct{})
 	go func() {
 		defer close(notified)
-		h.notifyDone(assistantwire.AssistantID, "done", "test-machine", "测试设备", "test-session", "任务完成", "", pushWants{Kind: "done", Took: time.Hour, Long: time.Minute})
+		h.notifyDone(assistantwire.AssistantID, "done", "test-machine", "测试设备", "test-session", "任务完成", "", push.Wants{Kind: "done", Took: time.Hour, Long: time.Minute})
 	}()
 	receiveWithin(t, notified, 2*time.Second, "notifying held the hub while a slow client's socket closed")
 
@@ -279,12 +286,12 @@ func TestASlowClientIsClosedOnce(t *testing.T) {
 func TestWSNotifyMuteWhileDesktop(t *testing.T) {
 	phone := &client{device: "test-device", out: make(chan []byte, 8)}
 	mac := &client{device: "mac-device", desktop: true, out: make(chan []byte, 8)}
-	h := &Hub{clients: map[*client]struct{}{phone: {}}, push: newPusher(t.TempDir(), nil, t.Logf)}
+	h := testPush(&Hub{clients: map[*client]struct{}{phone: {}}})
 	disablePushGradingForTest(t, h.push)
 	setGradingClock(h, time.Now()) // the burst caps' clock, moved past their window below
 	h.onClientMessage(context.Background(), phone, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-phone.out // client_hello_ack
-	requireNoError(t, h.push.setPrefs(phone.device, NotifyPrefs{Input: true, Done: DoneAlways, MuteWhileDesktop: true}))
+	requireNoError(t, setPrefs(h.push, phone.device, push.NotifyPrefs{Input: true, Done: push.DoneAlways, MuteWhileDesktop: true}))
 	ix := proto.Interaction{ID: "ix1", MachineID: "m", SessionID: "s", Kind: proto.IxQuestion, Summary: "请选择"}
 	got := func() string {
 		t.Helper()
@@ -307,13 +314,13 @@ func TestWSNotifyMuteWhileDesktop(t *testing.T) {
 	addTestClient(h, mac)
 	h.notifyInteraction(assistantwire.AssistantID, ix, "box", false)
 	requireEqual(t, got(), "", "notification while the desktop is online")
-	h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s", "任务完成", "", pushWants{Kind: "done", Took: time.Hour, Long: time.Minute})
+	h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s", "任务完成", "", push.Wants{Kind: "done", Took: time.Hour, Long: time.Minute})
 	requireEqual(t, got(), "", "notification while the desktop is online")
-	alert := notifyPayload(notifyRequest{Title: "t", Level: levelActive}, "", "")
-	h.notifyWSFrom("", kindAlert, func(i18n.Lang) map[string]any { return alert }, pushWants{Kind: "input"}.fn(), quietNone)
+	alert := pushburst.NotifyPayload(extwire.NotifyRequest{Title: "t", Level: extwire.LevelActive}, "", "")
+	h.notifyWSFrom("", push.KindAlert, func(i18n.Lang) map[string]any { return alert }, push.Wants{Kind: "input"}.Takes(), push.QuietNone)
 	requireEqual(t, got(), "", "notification while the desktop is online")
 	// An explicit one still goes.
-	h.notifyDone(assistantwire.AssistantID, "assistant", "", "Persona", "s", "提醒", "有新进展", pushWants{})
+	h.notifyDone(assistantwire.AssistantID, "assistant", "", "Persona", "s", "提醒", "有新进展", push.Wants{})
 	requireEqual(t, got(), "assistant", "explicit notification while muted")
 
 	// The desktop goes: alerts come back.
@@ -323,8 +330,8 @@ func TestWSNotifyMuteWhileDesktop(t *testing.T) {
 	addTestClient(h, mac)
 
 	// Without Mute phone the desktop being online changes nothing.
-	moveGradingClock(h, h.push.now().Add(pushburst.DefaultWindow)) // ix1 rang twice: a third would hit the per-card cap
-	requireNoError(t, h.push.setPrefs(phone.device, NotifyPrefs{Input: true, Done: DoneAlways}))
+	moveGradingClock(h, pushNow(h).Add(pushburst.DefaultWindow)) // ix1 rang twice: a third would hit the per-card cap
+	requireNoError(t, setPrefs(h.push, phone.device, push.NotifyPrefs{Input: true, Done: push.DoneAlways}))
 	h.notifyInteraction(assistantwire.AssistantID, ix, "box", false)
 	requireEqual(t, got(), "interaction", "not muted, interaction")
 }
@@ -333,8 +340,8 @@ func TestWSNotifyMuteWhileDesktop(t *testing.T) {
 func TestWSNotifyReplyTakesTheInputSwitch(t *testing.T) {
 	for _, input := range []bool{true, false} {
 		c := &client{device: "test-device", out: make(chan []byte, 4)}
-		h := &Hub{clients: map[*client]struct{}{c: {}}, push: newPusher(t.TempDir(), nil, t.Logf)}
-		requireNoError(t, h.push.setPrefs(c.device, NotifyPrefs{Done: DoneOff, Input: input}))
+		h := testPush(&Hub{clients: map[*client]struct{}{c: {}}})
+		requireNoError(t, setPrefs(h.push, c.device, push.NotifyPrefs{Done: push.DoneOff, Input: input}))
 		h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 		<-c.out
 		requireNoError(t, h.deliverPush(assistantwire.Notification{Kind: assistantwire.NotifyReply, DeviceID: "m", SessionID: "s",
@@ -345,30 +352,79 @@ func TestWSNotifyReplyTakesTheInputSwitch(t *testing.T) {
 	}
 }
 
-func (h *Hub) notifyDone(owner, kind, machineID, machine, sessionID, title, text string, wants pushWants) {
-	h.notifyDoneUnder(owner, kind, machineID, machine, sessionID, title, text, wants, "", "", pushPolicy{level: levelFor(kind, ""), done: kind == assistantwire.NotifyDone})
-}
-
-func (h *Hub) notifyReply(owner, machineID, machine, sessionID, title, text string) {
-	h.notifyReplyKeyed(owner, machineID, machine, sessionID, title, text, "")
-}
-
-func (h *Hub) notifyReplyKeyed(owner, machineID, machine, sessionID, title, text, key string) string {
-	return h.notifyReplyFor(owner, "", machineID, machine, sessionID, title, text, key).held
-}
-
-func (h *Hub) notifyDecide(owner, machineID, machine, sessionID, title, text string, todo assistantwire.NotifyTodo) {
-	h.notifyDecideKeyed(owner, machineID, machine, sessionID, title, text, todo, "")
-}
-
-func (h *Hub) notifyDecideKeyed(owner, machineID, machine, sessionID, title, text string, todo assistantwire.NotifyTodo, relatedKey string) string {
-	return h.notifyDecideFor(owner, "", machineID, machine, sessionID, title, text, todo, relatedKey).held
-}
-
-func (h *Hub) notifyInteraction(owner string, ix proto.Interaction, machine string, linkCovered bool) {
-	h.notifyInteractionAt(owner, ix, machine, linkCovered, "", "")
-}
-
-func (h *Hub) notifyInteractionAt(owner string, ix proto.Interaction, machine string, linkCovered bool, level, key string) {
-	h.notifyInteractionFor(owner, "", ix, machine, linkCovered, level, key, "", "", "")
+// A card reaches the worn headset first, over the Space Pro client's own frames, byte for byte as
+// SpatialResidentAssistantTest expects them. The phone and the Mac wait for its receipt; the timing is hub/push/headsetalert's.
+func TestXRHeadsetFirst(t *testing.T) {
+	const (
+		wearing = `{"type":"wearing_state","state":"on_head","can_present":true,"seq":1800000000000,"ttl_ms":45000,"source":"screen"}`
+		shown   = `{"type":"interaction_seen","interaction_id":"card-1","created_at":"2026-12-29T08:00:00.123456789Z","surface":"headset_card","engagement":"shown"}`
+		card    = "notify card-1 card"
+	)
+	ix := proto.Interaction{ID: "card-1", MachineID: "box", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash", Summary: "run",
+		CreatedAt: time.Date(2026, 12, 29, 8, 0, 0, 123456789, time.UTC)}
+	for _, tc := range []struct {
+		name  string
+		left  time.Duration // until the card expires
+		act   func(h *Hub, headset *client)
+		wait  time.Duration
+		phone bool
+		mac   string
+	}{
+		{"shown", time.Hour, func(h *Hub, c *client) { h.onClientMessage(t.Context(), c, []byte(shown)) }, 14 * time.Second, false, "held true"},
+		{"shown but left alone", time.Hour, func(h *Hub, c *client) { h.onClientMessage(t.Context(), c, []byte(shown)) }, 15 * time.Second, true, "held true, released false, " + card},
+		{"never shown", time.Hour, func(*Hub, *client) {}, 2 * time.Second, true, "released false, " + card},
+		{"disconnected", time.Hour, (*Hub).dropClient, 0, true, "released false, " + card},
+		{"resolved", time.Hour, func(h *Hub, _ *client) { h.broadcastInteractionResolved(ix, proto.NewInteractionResolvedEvent(ix)) }, time.Minute, false, "ended false, interaction_resolved card-1"},
+		{"about to expire", 30 * time.Second, func(*Hub, *client) {}, 0, true, card},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, sink, stop := localFleetLoop(t)
+				stop()
+				disablePushGradingForTest(t, h.push)
+				connect := func(device, form string) *client {
+					c := &client{device: device, role: roleFull, desktop: form == "mac", out: make(chan []byte, 32)}
+					addTestClient(h, c)
+					h.onClientMessage(t.Context(), c, []byte(`{"type":"client_hello","features":["ws_notify","xr_presence_v1"],"device_form_factor":"`+form+`"}`))
+					return c
+				}
+				headset, phone, mac := connect("headset", "xr"), connect("phone", "phone"), connect("mac", "mac")
+				defer h.reported.headsets.Gone(headset)
+				h.onClientMessage(t.Context(), headset, []byte(wearing))
+				got := func(c *client) string {
+					var frames []string
+					synctest.Wait()
+					for len(c.out) > 0 {
+						var m map[string]any
+						requireNoError(t, json.Unmarshal(<-c.out, &m))
+						switch m["type"] {
+						case "client_hello_ack":
+						case "alert_lease":
+							frames = append(frames, fmt.Sprint(m["phase"], " ", m["mute_mac_banner"]))
+						case "notify":
+							frames = append(frames, fmt.Sprint("notify ", m["interaction_id"], " ", m["proactive_surface"]))
+						default:
+							frames = append(frames, fmt.Sprint(m["type"], " ", m["id"]))
+						}
+					}
+					return strings.Join(frames, ", ")
+				}
+				ix.ExpiresAt = time.Now().Add(tc.left)
+				h.notifyInteraction(assistantwire.AssistantID, ix, "box", false)
+				requireEqual(t, got(headset), card, "the headset")
+				if tc.left >= time.Minute {
+					requireEqual(t, len(phone.out)-1+len(mac.out)-1+sink.count("phone", "alert", ""), 0, "alerts before the receipt")
+				}
+				tc.act(h, headset)
+				<-time.After(tc.wait)
+				requireEqual(t, got(mac), tc.mac, "the Mac")
+				requireEqual(t, strings.Contains(got(phone), card), tc.phone, "the phone's socket")
+				requireEqual(t, sink.count("phone", "alert", "") > 0, tc.phone, "the phone's push")
+				if tc.name == "shown" { // a to-do that waits for the owner goes the same way
+					h.notifyDecide(assistantwire.AssistantID, "box", "box", "s2", "Decide", "Do it?", assistantwire.NotifyTodo{ID: "td_1", AskedAt: time.Now(), Recommend: "yes"})
+					requireEqual(t, got(headset) != "" && got(phone) == "" && sink.count("phone", "alert", "") == 0, true, "the to-do is on the headset alone")
+				}
+			})
+		})
+	}
 }

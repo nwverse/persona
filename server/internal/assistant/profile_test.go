@@ -15,6 +15,9 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools/kbtoolstest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -24,26 +27,28 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// probeProfileWrite adds two members this build does not know to the stored profile. The returned check reads the profile
+// back and fails if a write since then changed them.
 func probeProfileWrite(t *testing.T, store Store) func() Settings {
 	t.Helper()
-	type probe struct {
-		Settings
-		Future  json.RawMessage `json:"future_policy"`
-		Retired *bool           `json:"retired_choice"`
-	}
-	var before Settings
-	if _, err := store.Setting(t.Context(), settingsKey, &before); err != nil {
+	const future, retired = `{"steps":[null,false,9007199254740993]}`, `false`
+	row := map[string]json.RawMessage{}
+	if _, err := store.Setting(t.Context(), settingsKey, &row); err != nil {
 		t.Fatal(err)
 	}
-	const future = `{"steps":[null,false,9007199254740993]}`
-	mustDo(t, store.PutSetting(t.Context(), settingsKey, probe{before, json.RawMessage(future), new(false)}))
+	row["future_policy"], row["retired_choice"] = json.RawMessage(future), json.RawMessage(retired)
+	mustDo(t, store.PutSetting(t.Context(), settingsKey, row))
 	return func() Settings {
 		t.Helper()
-		var after probe
-		if _, err := store.Setting(t.Context(), settingsKey, &after); err != nil || string(mustJSON(after.Future)) != future || after.Retired == nil || *after.Retired {
-			t.Fatalf("profile write changed unknown fields: future=%s retired=%v err=%v", after.Future, after.Retired, err)
+		after := map[string]json.RawMessage{}
+		var saved Settings
+		if _, err := store.Setting(t.Context(), settingsKey, &after); err != nil || !kbtoolstest.JSONEqual(future, after["future_policy"]) || !kbtoolstest.JSONEqual(retired, after["retired_choice"]) {
+			t.Fatalf("profile write changed unknown fields: future=%s retired=%s err=%v", after["future_policy"], after["retired_choice"], err)
 		}
-		return after.Settings
+		if _, err := store.Setting(t.Context(), settingsKey, &saved); err != nil {
+			t.Fatal(err)
+		}
+		return saved
 	}
 }
 
@@ -75,7 +80,7 @@ func TestSettingsAndTheProfile(t *testing.T) {
 	}
 	notes := "我自己写的"
 	setSettings(t, s, func(v *Settings) {
-		v.MachineID, v.Main, v.Notes, v.Timezone = "gone", "main-1", &notes, "Asia/Shanghai"
+		v.MachineID, v.Main, v.Notes, v.Zone = "gone", "main-1", &notes, timezone.Named("Asia/Shanghai")
 		v.Former = []FormerMain{{MachineID: "box", SessionID: "old-1"}}
 	})
 	if v := s.settings(ctx); v.MachineID != "server" || s.notes(ctx) != notes || s.location(ctx).String() != "Asia/Shanghai" {
@@ -200,7 +205,7 @@ func TestPickedTimezoneStays(t *testing.T) {
 		if out["timezone"] != st.zone || out["timezone_picked"] != st.picked {
 			t.Fatalf("%s: timezone %v, timezone_picked %v; want %s, %v", st.body, out["timezone"], out["timezone_picked"], st.zone, st.picked)
 		}
-		if got := s.settings(context.Background()).Timezone; got != st.zone {
+		if got := s.settings(context.Background()).Zone.Name(); got != st.zone {
 			t.Fatalf("%s: the hub reads %s", st.body, got)
 		}
 	}
@@ -340,7 +345,7 @@ func TestSendParams(t *testing.T) {
 	// The main conversation put away, the next one started empty: its first message carries the old one's summary.
 	setSettings(t, s, func(v *Settings) { v.Main = "main-0" })
 	f.setSessions("server", proto.Session{SessionID: "main-0", Assistant: true, Status: proto.StatusIdle})
-	if old, carried, err := s.newMain(ctx, false, "main-0"); err != nil || old != "main-0" || carried {
+	if old, carried, err := s.mainConversation().Renew(ctx, false, "main-0"); err != nil || old != "main-0" || carried {
 		t.Fatalf("new main: %q %v %v", old, carried, err)
 	}
 	sess, err := s.start(ctx, StartParams{Main: true})
@@ -393,7 +398,7 @@ func TestSettingsTool(t *testing.T) {
 		return assistantwire.SettingsCatalog{Settings: []Setting{{Key: "notifications.low_distraction"}}}, nil
 	})
 	s := newTestService(t, f)
-	setSettings(t, s, func(v *Settings) { v.SettingsV2.state = labsOff })
+	setSettings(t, s, func(v *Settings) { v.Retired = savedtest.Retired("settings_v2", false) })
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", Model: "chosen", Effort: "high"})
 	tool := func(args string) string {
 		r := s.Tool(ctx, ToolCall{Name: "persona_settings", Arguments: json.RawMessage(args), MachineID: "server", SessionID: "c1"})
@@ -483,7 +488,7 @@ func TestBoolSettingsSet(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		def  bool
-	}{{"main_tasks_quiet", true}, {"promise_check", true}, {"approval_mirror_main", true}, {"approval_plain_explain", false}, {"start_requested_tasks", true}, {"interject_background", false}, {"agent_tasks", false}, {"task_lessons", false}, {"memory_dreaming", false}, {"close_ended_terminals", false}, {"main_background_folded", true}, {"fold_routine_relay_replies", false}, {"recent_task_chats", false}, {"inbox_signals", false}, {"main_supervises_own_tasks", false}, {"memory_entity_non_main", false}, {"memory_applicability", false}, {"memory_handoff_standing", false}} {
+	}{{"main_tasks_quiet", true}, {"promise_check", true}, {"approval_mirror_main", true}, {"approval_plain_explain", false}, {"start_requested_tasks", true}, {"interject_background", false}, {"agent_tasks", false}, {"task_lessons", true}, {"memory_dreaming", true}, {"close_ended_terminals", false}, {"main_background_folded", true}, {"fold_routine_relay_replies", false}, {"recent_task_chats", false}, {"inbox_signals", false}, {"main_supervises_own_tasks", true}, {"memory_entity_non_main", false}, {"memory_applicability", false}, {"memory_handoff_standing", false}} {
 		key := "assistant." + c.name
 		get := func() string { out, _ := tool(`{"action":"get","key":"` + key + `"}`); return out }
 		set := func(value string) (string, bool) {
@@ -698,7 +703,7 @@ func TestLabsSeenSettingsRouteAndBroadcast(t *testing.T) {
 	if got := readLabsSeen(t, e.do("PUT", path, `{"main_tasks_quiet":false}`)); !slices.Equal(got, want) {
 		t.Fatalf("unrelated settings update lost receipts: %v, want %v", got, want)
 	}
-	if v := s.settings(context.Background()); v.RecentTaskChats == nil || !*v.RecentTaskChats {
+	if v := s.settings(context.Background()); v.Lists.SavedRecentTasks() == nil || !*v.Lists.SavedRecentTasks() {
 		t.Fatal("mixed update did not apply the other setting")
 	}
 }

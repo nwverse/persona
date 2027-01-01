@@ -2,7 +2,9 @@ package extmgr
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/denohost"
 	"github.com/nwverse/persona/server/internal/extension/host"
@@ -39,6 +42,19 @@ func useSandboxProbe(t *testing.T, probe func() sandbox.Support) {
 	old := sandboxProbe
 	sandboxProbe = probe
 	t.Cleanup(func() { sandboxProbe = old })
+}
+
+// sandboxThatMayWork has the probes cut short until works is set, and workingSandbox's answer from then on.
+func sandboxThatMayWork(t *testing.T) (works *atomic.Bool, real bool) {
+	works = new(atomic.Bool)
+	sup, real := workingSandbox()
+	useSandboxProbe(t, func() sandbox.Support {
+		if works.Load() {
+			return sup
+		}
+		return killedProbe
+	})
+	return works, real
 }
 
 // installBoxed installs the boxed package from its directory with the sandbox's default on.
@@ -96,14 +112,7 @@ func checkStarted(t *testing.T, h *Manager, real bool) {
 // A probe cut short by a busy machine leaves the extension waiting, and it starts by itself once a probe answers; the
 // hub is told, or it would not relay the extension's API.
 func TestSandboxedExtensionStartsAfterCutShortProbe(t *testing.T) {
-	sup, real := workingSandbox()
-	var works atomic.Bool
-	useSandboxProbe(t, func() sandbox.Support {
-		if works.Load() {
-			return sup
-		}
-		return killedProbe
-	})
+	works, real := sandboxThatMayWork(t)
 	h, _ := extensionTestHub(t)
 	mux := installBoxed(t, h)
 	checkWaiting(t, h, mux)
@@ -119,14 +128,7 @@ func TestSandboxedExtensionStartsAfterCutShortProbe(t *testing.T) {
 
 // The clients are told once the pages of an extension that waited are there: the places they read meanwhile lack them.
 func TestSandboxRetryTellsClientsOfPages(t *testing.T) {
-	sup, real := workingSandbox()
-	var works atomic.Bool
-	useSandboxProbe(t, func() sandbox.Support {
-		if works.Load() {
-			return sup
-		}
-		return killedProbe
-	})
+	works, real := sandboxThatMayWork(t)
 	dir := boxedPackage(t)
 	file := filepath.Join(dir, extension.ManifestFile)
 	raw, err := os.ReadFile(file)
@@ -162,14 +164,7 @@ func TestSandboxRetryTellsClientsOfPages(t *testing.T) {
 
 // A restart, a sandbox switched off or an upgrade that comes as the retry ends keeps the runtime it started.
 func TestSandboxRetryLeavesNewerRuntime(t *testing.T) {
-	sup, _ := workingSandbox()
-	var works atomic.Bool
-	useSandboxProbe(t, func() sandbox.Support {
-		if works.Load() {
-			return sup
-		}
-		return killedProbe
-	})
+	works, _ := sandboxThatMayWork(t)
 	h, _ := extensionTestHub(t)
 	installBoxed(t, h)
 	ps := h.extensions
@@ -270,10 +265,101 @@ func TestSandboxRetryEndsAtDefiniteFailure(t *testing.T) {
 	want := i18n.T(i18n.Default, "hub-extension_sandbox.start_blocked", i18n.Args{"why": refused.Why})
 	waitLong(t, "the definite failure", func() bool {
 		hp := h.extensions.get("boxed")
-		return hp != nil && hp.status == host.StateError && hp.err == want
+		return hp != nil && hp.status == host.StateError && errText(hp.err, "") == want
 	})
 	if hp := h.extensions.get("boxed"); hp.proc != nil || hp.sandboxRetry != nil {
 		t.Fatalf("a machine without a sandbox: %+v", hp)
+	}
+}
+
+// A package that took over what its built-in left and cannot be started, at once or once its sandbox check settled, has
+// failed: nobody is told it was upgraded, and the installation and its data stay.
+func TestAdoptedPackageCannotStart(t *testing.T) {
+	refused := sandbox.Support{OS: "linux", Why: i18n.T(i18n.Default, "extension-status.sandbox_no_bwrap")}
+	for _, first := range []sandbox.Support{refused, killedProbe} {
+		var settled atomic.Bool
+		useSandboxProbe(t, func() sandbox.Support {
+			if settled.Load() {
+				return refused
+			}
+			return first
+		})
+		ctx := t.Context()
+		h, phone, reg, _ := autoHandoffHub(t, true)
+		kept := filepath.Join(reg.DataDir(standardID), "kept")
+		if err := errors.Join(os.MkdirAll(filepath.Dir(kept), 0o755), os.WriteFile(kept, []byte("x"), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+		reg = restartWithBuiltin(t, h, standardID, builtinext.StandardExtension{})
+		h.extensions.sandboxes.settings.On = map[string]bool{standardID: true}
+		publishFixtureMarket(t, h, phone, fixtureMarketDir(t, "9.9.9"))
+		h.extensionUpgrades().upgrade(ctx)
+		settled.Store(true)
+		h.extensions.ops.mu.Lock()
+		ids := slices.Collect(maps.Keys(h.extensions.ops.byID))
+		h.extensions.ops.mu.Unlock()
+		if len(ids) != 1 {
+			t.Fatalf("operations = %v, want the one that took it over", ids)
+		}
+		if v := waitOp(t, h, ids[0], opFailed, opSucceeded); v.ErrorCode != "start_failed" || !strings.Contains(v.Error, refused.Why) {
+			t.Errorf("transient %v: operation %+v", first.Transient, v)
+		}
+		s, err := h.extensionUpgrades().settingsForTest(ctx)
+		if n := s.Last[standardID]; err != nil || n.Kind != upgradeFailed || !strings.Contains(n.Detail, refused.Why) {
+			t.Errorf("transient %v: note %+v, %v", first.Transient, n, err)
+		}
+		u := h.extensionUpgrades()
+		// The installed build is exactly the failed one: later looks must not mistake it for an upgrade and drop the note.
+		for range 2 {
+			u.upgrade(ctx)
+			s, err = u.settingsForTest(ctx)
+			if n := s.Last[standardID]; err != nil || n.Kind != upgradeFailed || !strings.Contains(n.Detail, refused.Why) {
+				t.Fatalf("transient %v: note dropped after another look: %+v, %v", first.Transient, n, err)
+			}
+		}
+		th := hubOf(h)
+		th.mu.Lock()
+		if told := fmt.Sprint(th.pushes); strings.Contains(told, "kind:upgraded") {
+			t.Errorf("transient %v: told %s", first.Transient, told)
+		}
+		th.mu.Unlock()
+		if got := reg.SnapshotExact(standardID).Record; got.Version != "9.9.9" || !got.Enabled || !got.VerifiedLegacyDataOwner() {
+			t.Errorf("transient %v: record %+v", first.Transient, got)
+		}
+		if _, err := os.Stat(kept); err != nil {
+			t.Error(err)
+		}
+		// The cut-short probe branch retries in the background; let it settle before replacing the runtime, as
+		// watchUpgrade does, so its applyOver cannot race the injected process.
+		if hp := h.extensions.get(standardID); hp != nil {
+			h.extensions.afterSandboxRetry(ctx, reg.SnapshotExact(standardID), hp)
+		}
+		// Once that same build is observed running, the failure note is stale.
+		proc := host.Start(ctx, host.Spec{
+			ID: standardID, Name: standardID, Command: selfExecutable(),
+			Args: []string{"run-fixture", "9.9.9"}, RPC: true, Startup: true, CleanEnv: true,
+		})
+		t.Cleanup(proc.Stop)
+		h.extensions.mu.Lock()
+		h.extensions.byID[standardID] = &hubExtension{id: standardID, proc: proc}
+		h.extensions.mu.Unlock()
+		waitLong(t, "the adopted build to run", func() bool {
+			state, _ := proc.Status()
+			return state == host.StateRunning
+		})
+		u.upgrade(ctx)
+		if s, err = u.settingsForTest(ctx); err != nil || s.Last[standardID].Kind != "" {
+			t.Fatalf("transient %v: a running version kept the failure note: %+v, %v", first.Transient, s.Last[standardID], err)
+		}
+		// A note naming a version the owner no longer has installed is stale as well.
+		_ = u.change(ctx, func(st *extensionUpgradeSettings) {
+			st.note(standardID, ExtensionUpgradeNote{Kind: upgradeFailed, To: "9.9.9", Detail: refused.Why})
+		})
+		h.extensions.reg.GetExact(standardID).Record.Version = "10.0.0"
+		u.upgrade(ctx)
+		if s, err = u.settingsForTest(ctx); err != nil || s.Last[standardID].Kind != "" {
+			t.Fatalf("transient %v: another installed version kept the failure note: %+v, %v", first.Transient, s.Last[standardID], err)
+		}
 	}
 }
 

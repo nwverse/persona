@@ -472,7 +472,7 @@ type Session struct {
 	SuggestionRisky bool `json:"suggestion_risky,omitempty"`
 	// BypassPending: Allow All was picked for this Claude Code while it cannot reach it with shift+tab (BypassAvailable
 	// false), so the node restarts it in that mode once its turn is over: it quits the agent and resumes the same
-	// conversation in the same terminal with --permission-mode bypassPermissions (node/mode_restart.go, #6476). Until
+	// conversation in the same terminal with --permission-mode bypassPermissions (node/sessionexec/switchflow/restart.go, #6476). Until
 	// then PermissionMode is the mode it still runs in. Kept here, in the flags' padding, as SuggestionRisky is.
 	BypassPending bool `json:"bypass_pending,omitempty"`
 	// TurnError: the agent's latest turn ended in a model API error (the connection lost mid-response, overloaded,
@@ -561,10 +561,14 @@ type Session struct {
 
 // Session.TurnErrorKind values.
 const (
-	TurnErrorTransient     = "transient"     // the model service failed for a moment: worth a "Continue"
-	TurnErrorUser          = "user"          // sign-in, context window, the model…: the user must act
-	TurnErrorUsageLimit    = "usage_limit"   // a subscription's usage limit: it goes on once the limit resets (TurnErrorResetsAt)
-	TurnErrorUnrecoverable = "unrecoverable" // this conversation cannot continue; start a new one
+	// StartReasonHooksReview is the structured agent_start_stalled detail for Codex waiting at its terminal hooks review.
+	StartReasonHooksReview = "hooks_review"
+	// StartReasonTerminalActionReview is the generic start reason for a terminal prompt awaiting human review.
+	StartReasonTerminalActionReview = "terminal_action_review"
+	TurnErrorTransient              = "transient"     // the model service failed for a moment: worth a "Continue"
+	TurnErrorUser                   = "user"          // sign-in, context window, the model…: the user must act
+	TurnErrorUsageLimit             = "usage_limit"   // a subscription's usage limit: it goes on once the limit resets (TurnErrorResetsAt)
+	TurnErrorUnrecoverable          = "unrecoverable" // this conversation cannot continue; start a new one
 	// The hub's word on a task Agent's turn that ended with no reply, tool call or image (#2349, #10187): no error the
 	// model service reported, and no "Done" either.
 	TurnErrorNoOutput = "no_output" // the model service answered nothing: interrupted, worth a "Continue"
@@ -579,6 +583,7 @@ func SilentTurnKind(kind string) bool { return kind == TurnErrorNoOutput || kind
 const (
 	TurnErrorNotLoggedIn              = "not_logged_in"              // Claude Code on that machine is not signed in
 	TurnErrorAuthFailed               = "auth_failed"                // the key or token was refused or has expired
+	TurnErrorAccountRestricted        = "account_restricted"         // the provider explicitly suspended or disabled the account
 	TurnErrorModelRoute               = "model_route"                // the model name is not one the service or gateway knows
 	TurnErrorRateLimited              = "rate_limited"               // too many requests, or a usage limit
 	TurnErrorModelFallbackUnavailable = "model_fallback_unavailable" // a refusal selected a model the service cannot use
@@ -616,6 +621,10 @@ const (
 	// overflow turn from the Claude Code transcript before a compaction. Like images_too_large it is a user error
 	// with no automatic Continue or retry.
 	TurnErrorContextTooLong = "context_too_long"
+	// TurnErrorRuntimeRetryStopped marks a transient failure whose runtime exhausted
+	// its retry budget or could not verify that continuing was safe. Only a new
+	// user action may resume it, even after the session is reloaded.
+	TurnErrorRuntimeRetryStopped = "runtime_retry_stopped"
 	// TurnErrorRuntimeStepDesync: the agent runtime itself cancelled the turn's queued tool steps and then failed on them
 	// (agy 1.5.19's "expected pending tool step at index N, got status CORTEX_STEP_STATUS_CANCELED" when another agy
 	// process revived the running conversation, #18239). The runtime sets it only when it did not cancel the turn itself
@@ -766,7 +775,8 @@ const (
 	// CodeModesNoComposer: Claude Code's input box / footer is not visible in the terminal (for example scrolled away
 	// or covered by a menu), so Persona pressed nothing.
 	CodeModesNoComposer = "modes_no_composer"
-	// CodeModesTUIFailed: cycling shift+tab in the terminal did not reach the requested permission mode.
+	// CodeModesTUIFailed: cycling shift+tab in the terminal did not reach the requested permission mode, or the effect of
+	// a key did not show in time (delivered "unknown": the terminal may be in another mode than it shows).
 	CodeModesTUIFailed = "modes_tui_failed"
 	// A Codex on the terminal route, whose model and effort the node types as `/model <model> --reasoning=<level>`
 	// (node/codex_terminal_modes.go, #12572). CodeModesCodexVersion: a Codex older than 0.169 started the session, and
@@ -923,12 +933,15 @@ func (s *Session) SetUpdatesPaused(paused bool, count int) {
 	s.SessionPending = &pending
 }
 
+// QueuedModelError holds the reason a queued model change was dropped on the wire.
+type QueuedModelError string
+
 // QueuedModel is an in-place model change waiting for the Agent to rest. Error marks a dropped change.
 type QueuedModel struct {
-	Model  string    `json:"model"`
-	Effort string    `json:"effort,omitempty"`
-	At     time.Time `json:"at"`
-	Error  string    `json:"error,omitempty"`
+	Model  string           `json:"model"`
+	Effort string           `json:"effort,omitempty"`
+	At     time.Time        `json:"at"`
+	Error  QueuedModelError `json:"error,omitempty"`
 }
 
 // PendingSwitch records the launcher the Agent moves to, the model and effort to run it with ("":
@@ -945,7 +958,7 @@ type PendingSwitch struct {
 	At       time.Time `json:"at"`
 }
 
-// Codes a launcher switch of a running Agent refuses with (node/launcher_switch.go, #5035): 409, nothing typed, the
+// Codes a launcher switch of a running Agent refuses with (node/sessionexec/switchflow/launcher.go, #5035): 409, nothing typed, the
 // text in the request's language (apierr.Call, rpc-errors.<code>); the node's own words, with the names, are the
 // body's detail. switch_stale comes only from POST …/modes; the not-stopped and failed ones only from the user's
 // message that carries a switch out; the rest from both, a message's when something changed since the pick. A message
@@ -1161,7 +1174,13 @@ func (r UndeliveredReason) Valid() bool {
 type QueueEdit struct {
 	Queue  []string  `json:"queue"`
 	Images [][]Image `json:"images,omitempty"`
+	// ClientMsgID names the message session.queue.withdraw took back, the only one in Queue.
+	ClientMsgID wireids.ClientMsgID `json:"client_msg_id,omitempty"`
 }
+
+// MethodSessionQueueWithdraw takes back one message by its client_msg_id. It is no form of session.queue.edit: a node
+// that knows positions only must refuse it, not read a missing keep list as an empty one.
+const MethodSessionQueueWithdraw = "session.queue.withdraw"
 
 // ServiceTier is an advertised running-session speed or a native Codex catalog tier.
 type ServiceTier struct {

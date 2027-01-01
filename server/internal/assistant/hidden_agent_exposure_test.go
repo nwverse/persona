@@ -5,11 +5,11 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
@@ -180,7 +180,7 @@ func TestHiddenDirectoryColdSupervision(t *testing.T) {
 	}
 	// Finish first-load publication before the synthetic database closes.
 	published := make(chan struct{})
-	ft.s.inOrder(func() { close(published) })
+	ft.s.logicalHistory().InOrder(func() { close(published) })
 	select {
 	case <-published:
 	case <-time.After(5 * time.Second):
@@ -188,18 +188,9 @@ func TestHiddenDirectoryColdSupervision(t *testing.T) {
 	}
 }
 
-type visibilityTodoReadFailure struct{}
-
-func (*visibilityTodoReadFailure) ListTodos(context.Context) ([]db.TodoRow, error) {
-	return nil, errors.New("task inventory unavailable")
-}
-
-// setStore binds the to-do state machine on a store with UseTodoState (#18538); this unreadable one has no database.
-func (*visibilityTodoReadFailure) UseTodoState(db.TodoStateMachine) {}
-
 func TestHiddenDirectoryKeepsUnknownSupervisionVisible(t *testing.T) {
 	ft := newFleetTest(t)
-	ft.s.setStore(func() Store { return overrideDB(nil, &visibilityTodoReadFailure{}) })
+	ft.s.setStore(func() Store { return newFailTodoLoadStore() })
 	if !ft.s.directorySessionSupervised("mac", "agent") {
 		t.Fatal("unreadable inventory must not hide potentially supervised work")
 	}
@@ -259,17 +250,16 @@ func TestHiddenDirectoryKeepsStandingApproval(t *testing.T) {
 			ix.Questions[0].Question = "Merge?"
 			ix.Questions[0].Options = []proto.QuestionOption{{Label: "Continue"}, {Label: "Not now"}}
 			ix.ToolInput, _ = json.Marshal(map[string]any{"questions": ix.Questions})
-			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-			putPending(e.s, p)
-			e.s.record(ix)
-			e.s.announce(ix)
+			p := pendCard(e.s, cardbooktest.Card{Ix: ix})
+			e.s.Record(ix)
+			e.s.Announce(ix)
 			record, err := database.InteractionRecord(t.Context(), ix.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if covered {
 				select {
-				case answer := <-p.done:
+				case answer := <-cardbooktest.AnswersTo(t, &e.s.fleet.cards, p):
 					if answer.AnsweredBy != proto.AnsweredByAssistant || !strings.Contains(answer.Reason, grant.ID) {
 						t.Fatalf("answer lacks authority: %+v", answer)
 					}

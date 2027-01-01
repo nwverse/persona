@@ -19,10 +19,10 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
-	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
@@ -161,14 +161,68 @@ func TestScreenCardAfterHookExpires(t *testing.T) {
 					if len(cards) != 1 || cards[id] != proto.IxScreen || len(reads) != 1 {
 						t.Fatalf("after hook expiry, cards %v and %d screen reads, want %s", cards, len(reads), id)
 					}
-					ft.s.fleet.mu.Lock()
-					told := ft.s.fleet.interactions[id].told
-					ft.s.fleet.mu.Unlock()
+					v, _ := ft.s.fleet.cards.View(id)
+					told := v.Told()
 					if tc.ownerHad && (!told || pushCount(ft.f) != pushed) {
 						t.Fatalf("the owner had the hook card, yet its screen card told=%v after %d more pushes", told, pushCount(ft.f)-pushed)
 					}
 				} else if len(cards) != 0 || len(reads) != 0 {
 					t.Fatalf("after hook expiry, cards %v and %d screen reads, want neither", cards, len(reads))
+				}
+			})
+		})
+	}
+}
+
+// A hook card dismissed as answered in the terminal, while the session stays blocked on a dialog: the terminal is read
+// again at once, with no session-list change to start it. The rest of the asking message does not end the card.
+func TestScreenCardAfterATerminalEnd(t *testing.T) {
+	const hook = "ix_hook"
+	dialog := "scr_mac_s1_" + screen.ParseDialog(dialogScreen).Rev
+	for _, tc := range []struct {
+		name, status, round string // round: of the call written after the card
+		nodeDismisses       bool   // the node says it, instead of the transcript
+		want                string // the one card left
+	}{
+		{"a later message, dialog open", proto.StatusBlocked, "round-2", false, dialog},
+		{"a later message, working again", proto.StatusWorking, "round-2", false, ""},
+		{"a parallel call of the same message", proto.StatusBlocked, "round-1", false, hook},
+		{"dismissed by the node, dialog open", proto.StatusBlocked, "round-1", true, dialog},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ft, node := bubbleCardFleet(t)
+				node.setScreen(dialogScreen)
+				at, input := time.Now(), json.RawMessage(`{"command":"printf example"}`)
+				items := append(terminalPermissionItems(at, input)[:1], proto.Item{ID: "call#1", Seq: 11, TS: at.Add(time.Second),
+					Role: "assistant", Kind: proto.KindToolUse, ToolName: "Read", ToolUseID: "read-call", AssistantRound: tc.round})
+				items[0].AssistantRound = "round-1"
+				ft.d.mu.Lock()
+				call := ft.d.machines["mac"].call
+				ft.d.machines["mac"].call = func(method string, params json.RawMessage) (any, error) {
+					if method == "session.items" {
+						return map[string]any{"items": items}, nil
+					}
+					return call(method, params)
+				}
+				ft.d.mu.Unlock()
+				p := pendCard(ft.s, cardbooktest.Card{Ix: proto.Interaction{ID: hook, MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash",
+					ToolInput: input, CreatedAt: at, ExpiresAt: at.Add(time.Hour), Resumable: true}})
+				sess := proto.Session{SessionID: "s1", Agent: "claude", StartedByPersona: true}
+				blockSession(ft, sess)
+				sess.Status = tc.status
+				ft.d.setSessions("mac", []proto.Session{sess})
+				elapse(2 * time.Second)
+				if tc.nodeDismisses {
+					ft.event("mac", "interaction.dismiss", map[string]any{"id": hook, "created_at": at})
+				} else if ft.s.checkPlanInteraction("mac", p); tc.want != hook {
+					if r := cardbooktest.Answer(t, &ft.s.fleet.cards, p); !r.Dismiss || r.Allow != nil || r.Always {
+						t.Fatalf("continued activity must not invent an approval: %+v", r)
+					}
+				}
+				elapse(2 * time.Second)
+				if cards := pendingIDs(ft.s); len(cards) > 1 || tc.want == "" && len(cards) != 0 || tc.want != "" && cards[tc.want] == "" {
+					t.Fatalf("cards %v, want %q", cards, tc.want)
 				}
 			})
 		})
@@ -242,22 +296,24 @@ func TestScreenCardUpgradesWhenTheDialogShows(t *testing.T) {
 // When a screen card is ended while upgradeScreenCard is polling, the replacement check
 // must not re-finish or recreate the card (#5013).
 func TestScreenCardUpgradeAbortedWhenCardEnded(t *testing.T) {
-	ft, n := newCardFleet(t, false)
-	s := ft.s
-	shortScreenUpgrade(s)
-	n.setScreen("  ✢ Percolating…\n")
-	blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
-	got, _ := waitCards(s, 1, 2*time.Second)
-	if len(got) != 1 || got["scr_mac_s1"] == "" {
-		t.Fatalf("card before dialog: %v", got)
-	}
-	// Finish the card before the dialog is parsed.
-	s.finishInteraction("scr_mac_s1")
-	n.setScreen(pickModel)
-	time.Sleep(100 * time.Millisecond)
-	if list := s.pendingInteractions(); len(list) != 0 {
-		t.Fatalf("expected no replacement card created after card was ended, got: %+v", list)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ft, n := bubbleCardFleet(t)
+		s := ft.s
+		shortScreenUpgrade(s)
+		n.setScreen("  ✢ Percolating…\n")
+		blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
+		got, _ := waitCards(s, 1, 2*time.Second)
+		if len(got) != 1 || got["scr_mac_s1"] == "" {
+			t.Fatalf("card before dialog: %v", got)
+		}
+		// Finish the card before the dialog is parsed.
+		s.FinishInteraction("scr_mac_s1")
+		n.setScreen(pickModel)
+		elapse(100 * time.Millisecond)
+		if list := s.pendingInteractions(); len(list) != 0 {
+			t.Fatalf("expected no replacement card created after card was ended, got: %+v", list)
+		}
+	})
 }
 
 // Cancellation stops future polls, but an accepted upgrade whose notification window already expired still rings its
@@ -280,15 +336,16 @@ func TestScreenCardUpgradeCancellationRingsOnlyDueCurrentCard(t *testing.T) {
 			s.fleet.upgradeEvery, s.fleet.upgradeFor = time.Hour, c.window
 			runCtx, cancel := context.WithCancel(context.Background())
 			s.running.Store(&runCtx)
-			p := &pending{ix: proto.Interaction{ID: "scr_mac_s1", MachineID: "mac", SessionID: "s1", Kind: proto.IxScreen}, announced: c.announced}
-			s.fleet.mu.Lock()
-			s.ixMapLocked()[p.ix.ID] = p
-			if !c.current {
-				s.ixMapLocked()[p.ix.ID] = &pending{}
+			ix := proto.Interaction{ID: "scr_mac_s1", MachineID: "mac", SessionID: "s1", Kind: proto.IxScreen}
+			p := pendCard(s, cardbooktest.Card{Ix: ix})
+			if c.announced {
+				s.fleet.cards.Ring(p)
 			}
-			s.fleet.mu.Unlock()
+			if !c.current {
+				pendCard(s, cardbooktest.Card{Ix: ix})
+			}
 			cancel()
-			s.upgradeScreenCard("mac", "s1", p.ix.ID, p)
+			s.upgradeScreenCard("mac", "s1", ix, p)
 			if got := ft.pushesOf(assistantwire.NotifyInput, c.want, 50*time.Millisecond); len(got) != c.want {
 				t.Fatalf("pushes after cancellation = %d, want %d", len(got), c.want)
 			}
@@ -575,12 +632,6 @@ func placeholderBack(t *testing.T) (*fleetTest, *cardNode) {
 	if back, _ := waitCards(s, 1, 2*time.Second); len(back) != 1 || back["scr_mac_s1"] == "" {
 		t.Fatalf("the placeholder did not come back: %v", back)
 	}
-	s.fleet.mu.Lock()
-	left := len(s.fleet.screenDetached)
-	s.fleet.mu.Unlock()
-	if left != 0 {
-		t.Fatalf("not an exact-id return: %d marks left", left)
-	}
 	return ft, n
 }
 
@@ -638,19 +689,21 @@ func TestScreenCardPlaceholderThatRangBackStaysQuiet(t *testing.T) {
 // Away longer than resumeGrace: the dialog read once the node is back is pushed again.
 func TestScreenCardBackAfterTheGraceIsPushed(t *testing.T) {
 	shorten(t, &resumeGrace, 50*time.Millisecond)
-	ft, n := newCardFleet(t, false)
-	s := ft.s
-	n.setScreen(pickModel)
-	blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
-	onlyCard(t, s)
-	ft.d.setSessions("mac", []proto.Session{{SessionID: "s1", Agent: "claude", Status: proto.StatusUnknown}})
-	s.NodeDetached("mac")
-	time.Sleep(2 * resumeGrace)
-	blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
-	onlyCard(t, s)
-	if pushes := ft.pushesOf(assistantwire.NotifyInput, 2, time.Second); len(pushes) != 2 {
-		t.Fatalf("back after the grace: pushed %d times", len(pushes))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ft, n := bubbleCardFleet(t)
+		s := ft.s
+		n.setScreen(pickModel)
+		blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
+		onlyCard(t, s)
+		ft.d.setSessions("mac", []proto.Session{{SessionID: "s1", Agent: "claude", Status: proto.StatusUnknown}})
+		s.NodeDetached("mac")
+		elapse(2 * resumeGrace)
+		blockSession(ft, proto.Session{SessionID: "s1", Agent: "claude"})
+		onlyCard(t, s)
+		if pushes := ft.pushesOf(assistantwire.NotifyInput, 2, time.Second); len(pushes) != 2 {
+			t.Fatalf("back after the grace: pushed %d times", len(pushes))
+		}
+	})
 }
 
 // A runtime's session (docs/integrations/runtimes.md) has no terminal: blocked there, no screen is read; a session with a terminal
@@ -754,23 +807,25 @@ func TestCodexNativeApprovalOwnsItsScreen(t *testing.T) {
 // must not get an empty screen placeholder from the #25972 probe: createScreenInteraction reads the screen, finds no
 // held payload and returns without a card. The session row itself still carries its normal attention/capabilities.
 func TestPaneLessBlockedClaudeWithoutHeldPayloadMakesNoCard(t *testing.T) {
-	ft, n := newCardFleet(t, false)
-	n.setScreen("") // empty/offline read, no held map
-	sess := proto.Session{
-		SessionID: "desk-2", Title: "Desktop Claude", Agent: "claude",
-		SourceKind:   proto.SourceClaudeDesktop,
-		Status:       proto.StatusBlocked,
-		Capabilities: &proto.SessionCapabilities{Read: true, Send: true},
-	}
-	blockSession(ft, sess)
-	// The probe runs as a goroutine; wait long enough for it to have completed its (immediate) read and card path.
-	time.Sleep(300 * time.Millisecond)
-	if cards := pendingIDs(ft.s); len(cards) != 0 {
-		t.Fatalf("pane-less blocked Claude without a held payload got a placeholder card: %v", cards)
-	}
-	if reads := ft.d.callsTo("mac", "session.screen"); len(reads) != 1 {
-		t.Fatalf("expected exactly one held-probe screen read, got %d", len(reads))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ft, n := bubbleCardFleet(t)
+		n.setScreen("") // empty/offline read, no held map
+		sess := proto.Session{
+			SessionID: "desk-2", Title: "Desktop Claude", Agent: "claude",
+			SourceKind:   proto.SourceClaudeDesktop,
+			Status:       proto.StatusBlocked,
+			Capabilities: &proto.SessionCapabilities{Read: true, Send: true},
+		}
+		blockSession(ft, sess)
+		// Wait on the virtual clock for the async probe goroutine to finish its read and card path.
+		elapse(300 * time.Millisecond)
+		if cards := pendingIDs(ft.s); len(cards) != 0 {
+			t.Fatalf("pane-less blocked Claude without a held payload got a placeholder card: %v", cards)
+		}
+		if reads := ft.d.callsTo("mac", "session.screen"); len(reads) != 1 {
+			t.Fatalf("expected exactly one held-probe screen read, got %d", len(reads))
+		}
+	})
 }
 
 // A message a pane-less Claude (the desktop app / an IDE extension, #25972) holds is projected from the node's
@@ -778,67 +833,69 @@ func TestPaneLessBlockedClaudeWithoutHeldPayloadMakesNoCard(t *testing.T) {
 // Deliver/Deny options. Its only action is Dismiss (hand back to the computer), which presses no keys and suppresses
 // the card on the next sync while the session stays blocked.
 func TestReadOnlyHeldCardForPaneLessClaude(t *testing.T) {
-	ft, n := newCardFleet(t, true)
-	rev := "ro0123456789abcdef"
-	n.dialogRev = &rev
-	n.setScreen("") // no readable pane: the node's read is empty/offline
-	n.held = map[string]any{
-		"cause":        "no_mode",
-		"from":         "Release lead",
-		"from_runtime": "Antigravity",
-		"from_session": "agy-lead",
-		"text":         "Pause the migration and wait for my backup confirmation.",
-	}
-	sess := proto.Session{
-		SessionID: "desk-1", Title: "Desktop Claude", Agent: "claude",
-		SourceKind:   proto.SourceClaudeDesktop,
-		Status:       proto.StatusBlocked,
-		Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, // no Terminal: no pane screen/keys
-	}
-	blockSession(ft, sess)
-	got, _ := waitCards(ft.s, 1, 5*time.Second)
-	id := "scr_mac_desk-1_" + rev
-	if len(got) != 1 || got[id] != proto.IxScreen {
-		t.Fatalf("cards %v, want one read-only held card %s", got, id)
-	}
-	ixs := ft.s.pendingInteractions()
-	ix := ixs[0]
-	if ix.Dialog == nil || ix.Dialog.Held == nil {
-		t.Fatalf("card has no held dialog: %+v", ix)
-	}
-	d := ix.Dialog
-	if d.Rev != rev || d.Held.From != "Release lead" || d.Held.FromRuntime != "Antigravity" ||
-		d.Held.FromSession != "agy-lead" || d.Held.Text != "Pause the migration and wait for my backup confirmation." ||
-		d.Held.Cause != dialogwire.HeldNoMode || d.Held.Deliver != "" || d.Held.Deny != "" || len(d.Options) != 0 {
-		t.Fatalf("read-only held dialog wrong: %+v", d)
-	}
-	// Dismiss is the card's only action: it is a hand-back, so no session.keys call is made.
-	if err := ft.s.resolve(id, proto.Resolution{Dismiss: true}); err != nil {
-		t.Fatalf("dismiss: %v", err)
-	}
-	if keys := ft.d.callsTo("mac", "session.keys"); len(keys) != 0 {
-		t.Fatalf("read-only dismiss must press no keys, got %d calls", len(keys))
-	}
-	if cards := pendingIDs(ft.s); len(cards) != 0 {
-		t.Fatalf("dismissed card still pending: %v", cards)
-	}
-	// The session stays blocked (the owner has not answered on the computer): the hand-back mark suppresses the same
-	// occurrence when the next sync's probe runs instead of recreating the card.
-	ft.s.syncScreenInteractions("mac", []proto.Session{sess})
-	waitFor(t, "the handed-back read-only card stays suppressed", func() bool {
-		return len(pendingIDs(ft.s)) == 0
+	synctest.Test(t, func(t *testing.T) {
+		ft, n := bubbleCardFleetWithStore(t, true)
+		rev := "ro0123456789abcdef"
+		n.dialogRev = &rev
+		n.setScreen("") // no readable pane: the node's read is empty/offline
+		n.held = map[string]any{
+			"cause":        "no_mode",
+			"from":         "Release lead",
+			"from_runtime": "Antigravity",
+			"from_session": "agy-lead",
+			"text":         "Pause the migration and wait for my backup confirmation.",
+		}
+		sess := proto.Session{
+			SessionID: "desk-1", Title: "Desktop Claude", Agent: "claude",
+			SourceKind:   proto.SourceClaudeDesktop,
+			Status:       proto.StatusBlocked,
+			Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, // no Terminal: no pane screen/keys
+		}
+		blockSession(ft, sess)
+		got, _ := waitCards(ft.s, 1, 5*time.Second)
+		id := "scr_mac_desk-1_" + rev
+		if len(got) != 1 || got[id] != proto.IxScreen {
+			t.Fatalf("cards %v, want one read-only held card %s", got, id)
+		}
+		ixs := ft.s.pendingInteractions()
+		ix := ixs[0]
+		if ix.Dialog == nil || ix.Dialog.Held == nil {
+			t.Fatalf("card has no held dialog: %+v", ix)
+		}
+		d := ix.Dialog
+		if d.Rev != rev || d.Held.From != "Release lead" || d.Held.FromRuntime != "Antigravity" ||
+			d.Held.FromSession != "agy-lead" || d.Held.Text != "Pause the migration and wait for my backup confirmation." ||
+			d.Held.Cause != dialogwire.HeldNoMode || d.Held.Deliver != "" || d.Held.Deny != "" || len(d.Options) != 0 {
+			t.Fatalf("read-only held dialog wrong: %+v", d)
+		}
+		// Dismiss is the card's only action: it is a hand-back, so no session.keys call is made.
+		if err := ft.s.resolve(id, proto.Resolution{Dismiss: true}); err != nil {
+			t.Fatalf("dismiss: %v", err)
+		}
+		if keys := ft.d.callsTo("mac", "session.keys"); len(keys) != 0 {
+			t.Fatalf("read-only dismiss must press no keys, got %d calls", len(keys))
+		}
+		if cards := pendingIDs(ft.s); len(cards) != 0 {
+			t.Fatalf("dismissed card still pending: %v", cards)
+		}
+		// The session stays blocked (the owner has not answered on the computer): the hand-back mark suppresses the same
+		// occurrence when the next sync's probe runs instead of recreating the card.
+		ft.s.syncScreenInteractions("mac", []proto.Session{sess})
+		waitFor(t, "the handed-back read-only card stays suppressed", func() bool {
+			return len(pendingIDs(ft.s)) == 0
+		})
+		// Give a wrongly-recreated async card a moment to appear on the bubble's clock, then assert once more.
+		elapse(50 * time.Millisecond)
+		if cards := pendingIDs(ft.s); len(cards) != 0 {
+			t.Fatalf("handed-back read-only card recreated: %v", cards)
+		}
+		// Once the session moves on (the owner delivered or denied on the computer), the blocked set no longer covers it
+		// and the sync cleanup withdraws any card and clears stale hand-back bookkeeping.
+		working := sess
+		working.Status = proto.StatusWorking
+		ft.d.setSessions("mac", []proto.Session{working})
+		ft.s.syncScreenInteractions("mac", []proto.Session{working})
 	})
-	// Give a wrongly-recreated async card a moment to appear, then assert once more.
-	time.Sleep(50 * time.Millisecond)
-	if cards := pendingIDs(ft.s); len(cards) != 0 {
-		t.Fatalf("handed-back read-only card recreated: %v", cards)
-	}
-	// Once the session moves on (the owner delivered or denied on the computer), the blocked set no longer covers it
-	// and the sync cleanup withdraws any card and clears stale hand-back bookkeeping.
-	working := sess
-	working.Status = proto.StatusWorking
-	ft.d.setSessions("mac", []proto.Session{working})
-	ft.s.syncScreenInteractions("mac", []proto.Session{working})
 }
 
 // A message an outside Claude holds (#25941) is a card naming its sender with all of it, and only its two choices;
@@ -858,7 +915,7 @@ func TestHeldMessageCardDeclineTellsTheSender(t *testing.T) {
 	if err := ft.s.resolve(ixs[0].ID, proto.Resolution{Option: ixs[0].Dialog.Held.Deny}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the sender told", func() bool { q, _ := ft.s.queuedRelays(); return len(q["agy-lead"]) == 1 })
+	waitFor(t, "the sender told", func() bool { q, _ := ft.s.relays.WaitingSenders(context.Background()); return len(q["agy-lead"]) == 1 })
 }
 
 // #5538: the node refuses an answer because it reads another dialog than the card's (prompt_changed). The card made
@@ -1001,9 +1058,7 @@ func TestResolveScreenChanged(t *testing.T) {
 	s := ft.s
 	changed := &rpc.Error{Code: screen.PromptChanged, Message: "变了", Data: json.RawMessage(`{"delivered":"none"}`)}
 	put := func(id string) {
-		s.fleet.mu.Lock()
-		s.ixMapLocked()[id] = &pending{ix: proto.Interaction{ID: id, Kind: proto.IxScreen}, local: func(context.Context, proto.Resolution) error { return changed }}
-		s.fleet.mu.Unlock()
+		pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: id, Kind: proto.IxScreen}, Local: func(context.Context, proto.Resolution) error { return changed }})
 	}
 	put("scr_a")
 	err := s.resolve("scr_a", proto.Resolution{Option: "1"})
@@ -1014,7 +1069,7 @@ func TestResolveScreenChanged(t *testing.T) {
 	if len(s.pendingInteractions()) != 0 {
 		t.Fatal("the old card stays gone (a new one follows)")
 	}
-	if err := s.resolve("scr_a", proto.Resolution{}); !errors.Is(err, errNotPending) {
+	if err := s.resolve("scr_a", proto.Resolution{}); !errors.Is(err, cardanswer.ErrNotPending) {
 		t.Fatalf("second answer: %v", err)
 	}
 	put("scr_b")
@@ -1036,10 +1091,8 @@ func TestResolveScreenChanged(t *testing.T) {
 func TestCodexCardsFollowTheNodesList(t *testing.T) {
 	ft, n := newCardFleet(t, false)
 	s := ft.s
-	s.fleet.mu.Lock()
-	s.ixMapLocked()["scr_mac_s1"] = &pending{ix: proto.Interaction{ID: "scr_mac_s1", MachineID: "mac", SessionID: "s1", Kind: proto.IxScreen},
-		local: func(context.Context, proto.Resolution) error { return nil }}
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "scr_mac_s1", MachineID: "mac", SessionID: "s1", Kind: proto.IxScreen},
+		Local: func(context.Context, proto.Resolution) error { return nil }})
 	ended := endedCards(s)
 	q := proto.Interaction{ID: "cxq_1", SessionID: "s1", Kind: proto.IxQuestion, Agent: "codex", ExpiresAt: time.Now().Add(time.Hour),
 		Questions: []proto.Question{{Question: "Which color?", Options: []proto.QuestionOption{{Label: "Red"}}}}}
@@ -1241,8 +1294,8 @@ func TestTerminalDismissalHistoryNamesTerminal(t *testing.T) {
 	at := time.Now()
 	ix := proto.Interaction{ID: "terminal-plan", MachineID: "mac", SessionID: "session", Kind: proto.IxPlan,
 		ToolName: "ExitPlanMode", CreatedAt: at, ExpiresAt: at.Add(time.Hour), Resumable: true}
-	putPending(ft.s, &pending{ix: ix})
-	ft.s.record(ix)
+	pendCard(ft.s, cardbooktest.Card{Ix: ix})
+	ft.s.Record(ix)
 	ft.event("mac", "interaction.dismiss", map[string]any{"id": ix.ID})
 	status, res, err := ft.st.InteractionOutcome(context.Background(), ix.ID)
 	if err != nil {
@@ -1261,9 +1314,8 @@ func TestTerminalPlanResultClearsTheCardWithoutApprovingAnything(t *testing.T) {
 			s := ft.s
 			ix := proto.Interaction{ID: "plan", MachineID: "mac", SessionID: "session", Kind: proto.IxPlan,
 				ToolName: "ExitPlanMode", CreatedAt: at, ExpiresAt: at.Add(time.Hour), Resumable: true}
-			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-			putPending(s, p)
-			s.record(ix)
+			p := pendCard(s, cardbooktest.Card{Ix: ix})
+			s.Record(ix)
 			if trigger == "sessions" {
 				ft.sessions("mac", proto.Session{SessionID: "session", Status: proto.StatusWorking})
 			} else {
@@ -1274,7 +1326,7 @@ func TestTerminalPlanResultClearsTheCardWithoutApprovingAnything(t *testing.T) {
 			}
 			ft.waitPending(0)
 			select {
-			case r := <-p.done:
+			case r := <-cardbooktest.AnswersTo(t, &s.fleet.cards, p):
 				if !r.Dismiss || r.Approve != nil || r.Allow != nil || r.Mode != "" {
 					t.Fatalf("external completion must only release the obsolete hook: %+v", r)
 				}
@@ -1304,17 +1356,13 @@ func TestPlanReconcileCrossesAPageAndKeepsUnrelatedApprovals(t *testing.T) {
 		return items[:1], false, nil
 	})
 	s := ft.s
-	putPending(s, &pending{ix: proto.Interaction{ID: "old-plan", MachineID: "mac", SessionID: "session", Kind: proto.IxPlan,
-		ToolName: "ExitPlanMode", CreatedAt: at}, done: make(chan proto.Resolution, 1)})
-	permission := &pending{ix: proto.Interaction{ID: "permission", MachineID: "mac", SessionID: "session", Kind: proto.IxPermission}}
-	question := &pending{ix: proto.Interaction{ID: "question", MachineID: "mac", SessionID: "session", Kind: proto.IxQuestion}}
-	putPending(s, permission)
-	putPending(s, question)
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "old-plan", MachineID: "mac", SessionID: "session", Kind: proto.IxPlan,
+		ToolName: "ExitPlanMode", CreatedAt: at}})
+	permission := pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "permission", MachineID: "mac", SessionID: "session", Kind: proto.IxPermission}})
+	question := pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "question", MachineID: "mac", SessionID: "session", Kind: proto.IxQuestion}})
 	s.syncPlanInteractions("mac")
 	ft.waitPending(2)
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if s.fleet.interactions["permission"] != permission || s.fleet.interactions["question"] != question {
+	if !s.fleet.cards.IsCurrent(permission) || !s.fleet.cards.IsCurrent(question) {
 		t.Fatal("finishing a plan must not answer unrelated questions or permissions")
 	}
 }
@@ -1332,16 +1380,14 @@ func TestTerminalPermissionResultClearsTheCard(t *testing.T) {
 	s := ft.s
 	ix := proto.Interaction{ID: "perm", MachineID: "mac", SessionID: "session", Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash",
 		ToolUseID: "bash-call", CreatedAt: at, ExpiresAt: at.Add(time.Hour), Resumable: true}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	putPending(s, p)
-	s.record(ix)
-	noID := &pending{ix: proto.Interaction{ID: "perm-no-id", MachineID: "mac", SessionID: "session", Kind: proto.IxPermission, OutwardWrite: true,
-		ToolName: "Bash", CreatedAt: at}, done: make(chan proto.Resolution, 1)}
-	putPending(s, noID)
+	p := pendCard(s, cardbooktest.Card{Ix: ix})
+	s.Record(ix)
+	noID := pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "perm-no-id", MachineID: "mac", SessionID: "session", Kind: proto.IxPermission, OutwardWrite: true,
+		ToolName: "Bash", CreatedAt: at}})
 	ft.sessions("mac", proto.Session{SessionID: "session", Status: proto.StatusWorking})
 	ft.waitPending(1)
 	select {
-	case r := <-p.done:
+	case r := <-cardbooktest.AnswersTo(t, &s.fleet.cards, p):
 		if !r.Dismiss || r.Allow != nil || r.Always {
 			t.Fatalf("a terminal answer must only release the hook: %+v", r)
 		}
@@ -1352,34 +1398,8 @@ func TestTerminalPermissionResultClearsTheCard(t *testing.T) {
 		res.AnsweredBy != "terminal" || res.Allow != nil || res.Always {
 		t.Fatalf("terminal decision must name its source without a made-up phone answer: %s %+v", status, res)
 	}
-	s.fleet.mu.Lock()
-	kept := s.fleet.interactions["perm-no-id"] == noID
-	s.fleet.mu.Unlock()
-	if !kept {
+	if !s.fleet.cards.IsCurrent(noID) {
 		t.Fatal("a permission card without its tool call's id was dismissed by another call's result")
-	}
-}
-
-func TestPermissionCallIsNeverGuessed(t *testing.T) {
-	at := time.Now()
-	// A plan's call and result right before and after the card: a plan without an id takes them, a permission does not.
-	if turnread.PlanCallFinished(proto.Interaction{Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash", CreatedAt: at}, planItems(at)) {
-		t.Fatal("a permission card without its tool call's id was ended by another call's result")
-	}
-	withExactInput := &pending{ix: proto.Interaction{Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash",
-		ToolInput: json.RawMessage(`{"command":"synthetic"}`), Resumable: true}}
-	if !terminalReconciled(withExactInput) {
-		t.Fatal("a Claude Code permission with exact input was not eligible for reconciliation")
-	}
-	for _, p := range []*pending{
-		{ix: proto.Interaction{Kind: proto.IxPermission, OutwardWrite: true, ToolUseID: "c", Resumable: true, Agent: "codex"}},
-		{ix: proto.Interaction{Kind: proto.IxPermission, OutwardWrite: true, ToolUseID: "c"}},
-		{ix: proto.Interaction{Kind: proto.IxPermission, OutwardWrite: true, Resumable: true}},
-		{ix: proto.Interaction{Kind: proto.IxPermission, OutwardWrite: true, ToolUseID: "c", Resumable: true}, prepared: &approvaldurable.Prepared{}},
-	} {
-		if terminalReconciled(p) {
-			t.Fatalf("a permission without a safe Claude Code call identity was reconciled: %+v", p.ix)
-		}
 	}
 }
 
@@ -1400,15 +1420,14 @@ func TestTerminalPermissionWithoutIDClearsBuiltInDenial(t *testing.T) {
 	s := ft.s
 	ix := proto.Interaction{ID: "builtin-denial", MachineID: "mac", SessionID: "session", Kind: proto.IxPermission, OutwardWrite: true,
 		ToolName: "Bash", ToolInput: input, CreatedAt: at, ExpiresAt: at.Add(time.Hour), Resumable: true}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), route: &askRoute{routedAt: at}}
-	putPending(s, p)
+	p := pendCard(s, cardbooktest.Card{Ix: ix, Route: cardbooktest.HeldBy("", "", nil, nil, at)})
 	ft.d.setSessions("mac", []proto.Session{{MachineID: "mac", SessionID: "session", Status: proto.StatusWorking}})
 	s.checkPlanInteraction("mac", p)
 	if got := s.pendingInteractions(); len(got) != 0 {
 		t.Fatalf("built-in denial left the permission card pending: %+v", got)
 	}
 	select {
-	case r := <-p.done:
+	case r := <-cardbooktest.AnswersTo(t, &s.fleet.cards, p):
 		if !r.Dismiss || r.Allow != nil || r.Always {
 			t.Fatalf("runtime denial must only dismiss the obsolete card: %+v", r)
 		}
@@ -1426,41 +1445,6 @@ func TestTerminalPermissionWithoutIDClearsBuiltInDenial(t *testing.T) {
 	}
 }
 
-func TestPermissionContinuedPastCallClearsCard(t *testing.T) {
-	for _, later := range []proto.Item{
-		{ID: "text#0", Seq: 11, Role: "assistant", Kind: proto.KindText, Text: "Continuing without that removal."},
-		{ID: "thinking#0", Seq: 11, Role: "assistant", Kind: proto.KindThinking, Text: "Trying another read-only approach."},
-		{ID: "call#1", Seq: 11, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Read", ToolUseID: "read-call"},
-	} {
-		t.Run(later.Kind, func(t *testing.T) {
-			at := time.Now()
-			input := json.RawMessage(`{"command":"rm -f /tmp/persona-stale-permission-test/*"}`)
-			later.TS = at.Add(2 * time.Minute)
-			items := append(terminalPermissionItems(at, input)[:1], later)
-			if !turnread.PlanCallFinished(proto.Interaction{Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash", ToolInput: input, CreatedAt: at}, items) {
-				t.Fatal("later session activity did not finish the obsolete permission call")
-			}
-			ft := planFleet(t, false, func(int) ([]proto.Item, bool, error) { return items, false, nil })
-			ix := proto.Interaction{ID: "continued-" + later.Kind, MachineID: "mac", SessionID: "session", Kind: proto.IxPermission, OutwardWrite: true,
-				ToolName: "Bash", ToolInput: input, CreatedAt: at, ExpiresAt: at.Add(time.Hour), Resumable: true}
-			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-			putPending(ft.s, p)
-			ft.s.checkPlanInteraction("mac", p)
-			if got := ft.s.pendingInteractions(); len(got) != 0 {
-				t.Fatalf("continued session left the permission card pending: %+v", got)
-			}
-			select {
-			case r := <-p.done:
-				if !r.Dismiss || r.Allow != nil || r.Always {
-					t.Fatalf("continued activity must not invent an approval: %+v", r)
-				}
-			default:
-				t.Fatal("the permission hook stayed blocked")
-			}
-		})
-	}
-}
-
 func TestTerminalPermissionWithoutIDKeepsWaitingCard(t *testing.T) {
 	at := time.Now()
 	input := json.RawMessage(`{"command":"rm -f /tmp/persona-stale-permission-test/*"}`)
@@ -1468,14 +1452,13 @@ func TestTerminalPermissionWithoutIDKeepsWaitingCard(t *testing.T) {
 	ft := planFleet(t, false, func(int) ([]proto.Item, bool, error) { return items, false, nil })
 	ix := proto.Interaction{ID: "really-waiting", MachineID: "mac", SessionID: "session", Kind: proto.IxPermission, OutwardWrite: true,
 		ToolName: "Bash", ToolInput: input, CreatedAt: at, ExpiresAt: at.Add(time.Hour), Resumable: true}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), route: &askRoute{routedAt: at}}
-	putPending(ft.s, p)
+	p := pendCard(ft.s, cardbooktest.Card{Ix: ix, Route: cardbooktest.HeldBy("", "", nil, nil, at)})
 	ft.s.checkPlanInteraction("mac", p)
 	if _, ok := ft.s.pendingIx(ix.ID); !ok {
 		t.Fatal("a permission call with no result or later activity was dismissed")
 	}
 	select {
-	case r := <-p.done:
+	case r := <-cardbooktest.AnswersTo(t, &ft.s.fleet.cards, p):
 		t.Fatalf("a genuinely pending hook was released: %+v", r)
 	default:
 	}
@@ -1490,18 +1473,14 @@ func TestTerminalReconcileKeepsAPhoneAnswer(t *testing.T) {
 	at := time.Now()
 	ft := planFleet(t, false, func(int) ([]proto.Item, bool, error) { return planItems(at), false, nil })
 	s := ft.s
-	p := &pending{ix: proto.Interaction{ID: "plan", MachineID: "mac", SessionID: "session", Kind: proto.IxPlan,
-		ToolName: "ExitPlanMode", ToolUseID: "plan-call", CreatedAt: at}, done: make(chan proto.Resolution, 1), claimed: true}
-	putPending(s, p)
+	p := pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "plan", MachineID: "mac", SessionID: "session", Kind: proto.IxPlan,
+		ToolName: "ExitPlanMode", ToolUseID: "plan-call", CreatedAt: at}, Claimed: true})
 	s.checkPlanInteraction("mac", p)
-	s.fleet.mu.Lock()
-	still := s.fleet.interactions["plan"] == p
-	s.fleet.mu.Unlock()
-	if !still {
+	if !s.fleet.cards.IsCurrent(p) {
 		t.Fatal("a card the phone answered was dismissed under its answer")
 	}
 	select {
-	case r := <-p.done:
+	case r := <-cardbooktest.AnswersTo(t, &s.fleet.cards, p):
 		t.Fatalf("the hook got a dismiss instead of the phone's answer: %+v", r)
 	default:
 	}
@@ -1516,22 +1495,18 @@ func TestAnInFlightPlanReadDoesNotDismissANewerCard(t *testing.T) {
 		return planItems(at), false, nil
 	})
 	s := ft.s
-	old := &pending{ix: proto.Interaction{ID: "plan", Kind: proto.IxPlan, ToolName: "ExitPlanMode", CreatedAt: at}}
-	putPending(s, old)
+	old := pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "plan", Kind: proto.IxPlan, ToolName: "ExitPlanMode", CreatedAt: at}})
 	done := make(chan struct{})
 	go func() { s.checkPlanInteraction("mac", old); close(done) }()
 	<-started
-	newer := &pending{ix: proto.Interaction{ID: "plan", Kind: proto.IxPlan, ToolName: "ExitPlanMode", CreatedAt: at.Add(time.Minute)}}
-	putPending(s, newer)
+	newer := pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "plan", Kind: proto.IxPlan, ToolName: "ExitPlanMode", CreatedAt: at.Add(time.Minute)}})
 	close(release)
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("read did not finish")
 	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if s.fleet.interactions["plan"] != newer {
+	if !s.fleet.cards.IsCurrent(newer) {
 		t.Fatal("an old read removed a new pending plan")
 	}
 }
@@ -1543,9 +1518,8 @@ func TestPlanProbeFailureKeepsTheCardAndIsThrottled(t *testing.T) {
 		return nil, false, fmt.Errorf("node read failed")
 	})
 	s := ft.s
-	p := &pending{ix: proto.Interaction{ID: "plan", MachineID: "mac", SessionID: "session", Kind: proto.IxPlan,
-		ToolName: "ExitPlanMode", CreatedAt: time.Now()}, done: make(chan proto.Resolution, 1)}
-	putPending(s, p)
+	p := pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "plan", MachineID: "mac", SessionID: "session", Kind: proto.IxPlan,
+		ToolName: "ExitPlanMode", CreatedAt: time.Now()}})
 	s.syncPlanInteractions("mac")
 	deadline := time.Now().Add(time.Second)
 	for calls.Load() == 0 && time.Now().Before(deadline) {
@@ -1559,7 +1533,7 @@ func TestPlanProbeFailureKeepsTheCardAndIsThrottled(t *testing.T) {
 	}
 	ft.waitPending(1)
 	select {
-	case r := <-p.done:
+	case r := <-cardbooktest.AnswersTo(t, &s.fleet.cards, p):
 		t.Fatalf("a failed read must not release the hook: %+v", r)
 	default:
 	}
@@ -1644,24 +1618,26 @@ func TestCodexCardAskedAgainIsAnnounced(t *testing.T) {
 // screen lagging the answer) it stays quiet.
 func TestCodexCardAnsweredOnThePhoneAskedAgainIsAnnounced(t *testing.T) {
 	shorten(t, &codexAskedAgain, 50*time.Millisecond)
-	ft, _ := newCardFleet(t, false)
-	s := ft.s
-	a := proto.Interaction{ID: "cxa_1", SessionID: "s2", Kind: proto.IxPermission, OutwardWrite: true, Agent: "codex", Summary: "send project update",
-		ExpiresAt: time.Now().Add(time.Hour)}
-	yes := true
-	listCodex(s, a)
-	if got := ft.pushesOf(assistantwire.NotifyInput, 1, time.Second); len(got) != 1 {
-		t.Fatalf("first: pushed %d times", len(got))
-	}
-	if err := s.resolve("cxa_1", proto.Resolution{Allow: &yes}); err != nil {
-		t.Fatal(err)
-	}
-	listCodex(s)
-	time.Sleep(2 * codexAskedAgain)
-	listCodex(s, a)
-	if got := ft.pushesOf(assistantwire.NotifyInput, 2, time.Second); len(got) != 2 {
-		t.Fatalf("asked again later: pushed %d times", len(got))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ft, _ := bubbleCardFleet(t)
+		s := ft.s
+		a := proto.Interaction{ID: "cxa_1", SessionID: "s2", Kind: proto.IxPermission, OutwardWrite: true, Agent: "codex", Summary: "send project update",
+			ExpiresAt: time.Now().Add(time.Hour)}
+		yes := true
+		listCodex(s, a)
+		if got := ft.pushesOf(assistantwire.NotifyInput, 1, time.Second); len(got) != 1 {
+			t.Fatalf("first: pushed %d times", len(got))
+		}
+		if err := s.resolve("cxa_1", proto.Resolution{Allow: &yes}); err != nil {
+			t.Fatal(err)
+		}
+		listCodex(s)
+		elapse(2 * codexAskedAgain)
+		listCodex(s, a)
+		if got := ft.pushesOf(assistantwire.NotifyInput, 2, time.Second); len(got) != 2 {
+			t.Fatalf("asked again later: pushed %d times", len(got))
+		}
+	})
 }
 
 // An approval answered on the phone and asked again at once rings at once (#4585): the node lists it again only after
@@ -1694,20 +1670,30 @@ func TestCodexApprovalAskedAgainAtOnceIsAnnounced(t *testing.T) {
 	})
 }
 
-// codexEnded is pruned on its own, also for an id codexAnnounced no longer holds.
+// When a Codex card ended is forgotten on its own time, not with when it was announced: a card listed again rings only
+// while its end is remembered, and was long enough ago.
 func TestCodexEndedPrunedOnItsOwn(t *testing.T) {
 	ft, _ := newCardFleet(t, false)
 	s := ft.s
-	s.fleet.mu.Lock()
-	s.fleet.codexEnded = map[string]time.Time{"cxa_old": time.Now().Add(-2 * codexAnnouncedFor), "cxa_new": time.Now()}
-	s.fleet.mu.Unlock()
+	card := func(id, session string) proto.Interaction {
+		return proto.Interaction{ID: id, SessionID: session, Kind: proto.IxPermission, OutwardWrite: true, Agent: "codex", Summary: "send project update",
+			ExpiresAt: time.Now().Add(time.Hour)}
+	}
+	old, fresh := card("cxa_old", "s2"), card("cxa_new", "s3")
+	listCodex(s, old, fresh)
+	if got := ft.pushesOf(assistantwire.NotifyInput, 2, time.Second); len(got) != 2 {
+		t.Fatalf("first: pushed %d times", len(got))
+	}
+	oldCard, _ := s.fleet.cards.PinNamed(old.ID)
+	freshCard, _ := s.fleet.cards.PinNamed(fresh.ID)
 	listCodex(s)
-	s.fleet.mu.Lock()
-	_, old := s.fleet.codexEnded["cxa_old"]
-	_, fresh := s.fleet.codexEnded["cxa_new"]
-	s.fleet.mu.Unlock()
-	if old || !fresh {
-		t.Fatalf("pruned wrong: old kept %v, new kept %v", old, fresh)
+	ft.waitPending(0)
+	s.fleet.cards.NoteEnded(oldCard, time.Now().Add(-2*codexAnnouncedFor))
+	s.fleet.cards.NoteEnded(freshCard, time.Now().Add(-2*codexAskedAgain))
+	listCodex(s, old, fresh)
+	got := ft.pushesOf(assistantwire.NotifyInput, 4, 300*time.Millisecond)
+	if len(got) != 3 || got[2].Interaction == nil || got[2].Interaction.ID != fresh.ID {
+		t.Fatalf("pruned wrong: pushed %+v, want only %s again, whose end is still remembered", got, fresh.ID)
 	}
 }
 
@@ -1716,14 +1702,18 @@ func TestCodexEndedPrunedOnItsOwn(t *testing.T) {
 // looks after an answer (recheckScreen, the quiet time's) and at a card without a dialog (upgradeScreenCard) run out on
 // the bubble's clock, then the fleet queue (inOrder) ends.
 func bubbleCardFleet(t *testing.T) (*fleetTest, *cardNode) {
-	ft, n := newCardFleet(t, false)
+	return bubbleCardFleetWithStore(t, false)
+}
+
+func bubbleCardFleetWithStore(t *testing.T, store bool) (*fleetTest, *cardNode) {
+	ft, n := newCardFleet(t, store)
 	t.Cleanup(func() {
 		time.Sleep(screenAnsweredQuiet + screenRecheckFor) // sleep-ok: on the bubble's clock: a retry and the looks again run out
+		// An upgrade is counted under upgradeMu, as in drainFleetBackground.
+		ft.s.fleet.upgradeMu.Lock()
+		ft.s.fleet.upgradeMu.Unlock()
 		ft.s.fleet.upgrades.Wait()
 		synctest.Wait()
-		q := &ft.s.fleet.q
-		q.once.Do(func() { q.ch = make(chan func()) }) // never started: none may start now
-		close(q.ch)
 	})
 	return ft, n
 }

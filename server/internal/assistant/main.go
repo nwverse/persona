@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -380,15 +381,19 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		},
 		Detached:               func(machine string) { svc.NodeDetached(machine) },
 		HiddenAgentDirsChanged: func(machine string) { svc.HiddenAgentDirsChanged(machine) },
+		ArchivedRow:            func(m, id string) (proto.Session, bool, bool) { return svc.agentArchives.snapshot.Row(m, id) },
 		Location:               func() *time.Location { return svc.location(context.Background()) },
 		UpdateHandoffGrace:     func() time.Duration { return nodeupdate.HandoffGrace(svc.hello(context.Background())) },
 		PromptLanguage:         func() string { return answerLanguage(svc.hello(context.Background()).Locale) },
 		OnConnected:            func(machine string) { svc.NodeConnected(ctx, machine) },
 		OnResumed:              func(machine string) { svc.NodeConnected(ctx, machine) },
 		// The messages held for a machine's Agents changed (devices held.go): its rows again, nothing else of a list.
-		HeldChanged: func(machine string) { svc.publishSessions(machine) },
+		HeldChanged: func(machine string) {
+			svc.publishSessions(machine)
+			svc.publish(context.Background()) // rebuild logical-root views that merge this machine's held rows
+		},
 		NodeUpdateFailed: func(machine, name, from, target string) { // an automatic update failed for good (#24921): the owner is pushed
-			svc.deliverCard(cardNodeUpdateFailed, nodeupdate.FailedNotice(svc.lang(context.Background()), machine, name, from, target))
+			svc.deliverCardThen(cardNodeUpdateFailed, nodeupdate.FailedNotice(svc.lang(context.Background()), machine, name, from, target), nil)
 		},
 		// Manager-side checks appended to node.doctor / node.doctor.fix (execution_doctor.go).
 		DoctorChecks: func(ctx context.Context, machine string, lang i18n.Lang, fix bool) []devicewire.DoctorCheck {
@@ -422,7 +427,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		peers.SetStartGate(stageBReady)
 	}
 	assistantStore := repositorystore.New(database)
-	modulesOff := ReadModuleSwitch(ctx, assistantStore, logf)
+	modulesOff := ReadStartupModules(ctx, assistantStore, o.KBDir, logf)
 	var stopForRestart func()
 	if managerhost.RestartSupervised(o.ID, deploy, os.Getpid()) {
 		stopForRestart = stop
@@ -453,8 +458,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		ModulesOff: modulesOff,
 		KB:         &knowledge.Options{Dir: o.KBDir, KeyDir: o.HandlesDir}, SecretKey: o.SecretKey,
 		Trust: devs, AgentDirs: devs, HerdrSessions: devs, OrcaChats: devs, ID: o.ID, Build: version, RepositoryConfig: o.ConfigFile,
-		RemoteImageCache: filepath.Join(home, "cache", "remote-images"),
-		HealthCatalogDir: filepath.Join(home, "health-assets", "catalog")})
+		RemoteImageCache: filepath.Join(home, "cache", "remote-images")})
 	// Bind document delivery before exposing the service to requests or reconnects.
 	svc.initSpaceDocs(ctx)
 	_ = stopLossCtrl(svc)
@@ -467,23 +471,22 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	// The extensions, connectors and bots (internal/extmgr): the data directory here, its own sections in manager.json
 	// (as moveConfig read and checked them) and its own secret.key.
 	ext := peers.NewExtensions(extmgr.Options{Modules: moduleswitch.Off(modulesOff...), Dir: home, ConfigFile: o.ConfigFile, Config: o.ExtConfig, SecretKey: o.SecretKey,
-		// Composition root wires the concrete visitor-DM component behind the
-		// neutral extmgr/guestdm port; the manager root never imports larkxdm.
-		GuestDM:              &larkxdm.Service{},
+		// The larkx component assembles its own channel policy behind the neutral guestdm port.
+		GuestDM:              larkxdm.NewService(),
 		ScopedReview:         svc.sessionReviews.scoped,
-		BuiltinBootstraps:    settings.BuiltinBootstraps(reviews.WeeklyBootstrap(svc.location(ctx))),
+		BuiltinBootstraps:    settings.BuiltinBootstraps(reviews.WeeklyBootstraps(svc.location(ctx))),
 		BuiltinModuleAliases: settings.BuiltinModuleAliases(),
 		ModuleAliasesChanged: bh.PublishManagerStatus,
+		EnableModule:         func(ctx context.Context, id string) error { return svc.moduleChanges.Enable(ctx, svc.store(), id) },
 		Store:                database, Build: build, ManagerID: o.ID, HubURL: hub, HubClient: httpClient, HubProofKey: extwire.ProofKey(token), HubRemote: deploy != "child",
-		WorkspaceTurns: func() extmgr.WorkspaceTurns {
-			return svc.workspaceTurns()
-		},
-		Logf: log.New(stderr, "extensions: ", log.LstdFlags).Printf,
-		Hub:  lazyHost{c: bh.Client, b: func() *BusHub { return bh }}, Devices: devs,
+		WorkspaceTurns: func() extmgr.WorkspaceTurns { return svc.workspaceTurns() },
+		Logf:           log.New(stderr, "extensions: ", log.LstdFlags).Printf,
+		Hub:            lazyHost{c: bh.Client, b: func() *BusHub { return bh }}, Devices: devs,
 		TranscriptionChanged: svc.transcriptionReadinessChanged,
 		TracksChanged:        svc.tracksChanged,
 		MCPToolsChanged:      svc.extensionToolsChanged,
 		AssistantTools:       svc.toolsNow,
+		AnswerableCalls:      urgentcall.AnswerableCalls(svc.urgentcall(), database, time.Now, svc.extensionReadableSpaces),
 		// The model providers' keys that are references, for their provider extensions' details (launcher_secrets.go).
 		LauncherReferences: svc.models().LauncherReferences,
 		AssistantMachine:   func() string { return svc.mainMachine(context.Background()) },
@@ -496,9 +499,10 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		},
 		Lang:         func() i18n.Lang { return svc.lang(context.Background()) },
 		Timezone:     svc.userTZ,
-		OnSendFact:   svc.approvalDurable().NotifySentRow,
-		DRQuarantine: bh.drQuarantined, RestartManager: stopForRestart,
-		Pages: pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
+		OnSendFact:   svc.Durable().NotifySentRow,
+		DRQuarantine: bh.drQuarantined,
+		Pages:        pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
+	svc.backgroundComponents.prepareOutbound = extmgr.OutboundPreparer(ext)
 	bh.opts.Extensions = ext.SocketRelay(extmgr.Options{DialRelay: dialRelay, AssistantSocket: svc.ServeSocket, Logf: logf})
 	if ext != nil {
 		svc.SetExtensions(ext)
@@ -693,26 +697,23 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 		return nil, err
 	}
 	for key := range special {
-		if d := s.directionOf(key[1]); d != nil && d.Outside != nil {
+		if d := s.directions().Of(key[1]); d != nil && d.Outside != nil {
 			delete(special, key) // registered for workers, no leader conversation
 		}
 	}
-	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, known, sessions, s.physicalAliases)
+	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, known, sessions, s.PhysicalAliases)
 	if err != nil {
 		return nil, err
 	}
 	for key, e := range s.directionEntries(records) {
 		owners.File(key, e.Direction, e.live())
 	}
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		for _, a := range t.Agents {
-			owners.Link(a.MachineID, a.SessionID, t.ID, t.DirectionID, t.directionStored, a.LinkedAt, a.ReleasedAt, a.DismissedAt)
-		}
+	links, _ := s.todos.agentLinks()
+	for _, l := range links {
+		owners.Link(l.MachineID, l.SessionID, l.todo, l.direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
 	}
-	s.todos.mu.RUnlock()
-	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.physicalAliases), func(directions map[string]string) map[string]string {
+	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(directions map[string]string) map[string]string {
 		items := s.treeTodos()
-		return s.directionOwners(items).resolveEffectiveDirections(items, directions)
+		return s.directionOwners(items, true).resolveEffectiveDirections(items, directions)
 	}), nil
 }

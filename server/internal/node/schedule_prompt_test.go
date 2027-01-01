@@ -14,13 +14,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -224,20 +224,8 @@ func TestScheduledPromptDeliveryThroughNode(t *testing.T) {
 
 func TestScheduledPromptFirstUseOfDefaultDirectory(t *testing.T) {
 	f := cliTestBash(t)
-	// The preview checks "claude" against the launchers the node lists, which the package caches for a minute. A test
-	// before this one in the same process may have listed another shell's (TestOrcaResumesAnOfflineSession lists the
-	// machine's own, which has no plain claude): list this fixture's shell instead.
-	launcherCache.Lock()
-	at, list := launcherCache.at, launcherCache.list
-	codex, aliases, settings, scripts := launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts
-	launcherCache.at, launcherCache.list = time.Time{}, nil
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = at, list
-		launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts = codex, aliases, settings, scripts
-		launcherCache.Unlock()
-	})
+	// The preview checks "claude" against the node's cached launchers; an earlier test may have listed another shell's.
+	emptyLauncherCache(t)
 	f.n.machineID = "remote-fixture"
 	hub := &schedulePromptHub{node: f.n}
 	service := assistant.New(assistant.Options{Hub: hub})
@@ -279,10 +267,12 @@ func TestScheduledPromptFirstUseOfDefaultDirectory(t *testing.T) {
 
 	assertMissing(cwd)
 	hub.offline = true
+	service.FleetEvent(context.Background(), assistantwire.EventDevicesChanged, nil)
 	if rec := preview(""); rec.Code == http.StatusOK {
 		t.Fatalf("offline preview accepted: %s", rec.Body)
 	}
 	hub.offline = false
+	service.FleetEvent(context.Background(), assistantwire.EventDevicesChanged, nil)
 	assertMissing(cwd)
 
 	custom := t.TempDir()
@@ -366,17 +356,7 @@ func TestScheduledRunInALinkedDataDirectoryKeepsItsSelections(t *testing.T) {
 	f := cliTestBash(t)
 	// As in TestScheduledPromptFirstUseOfDefaultDirectory: the preview checks "claude" against this fixture's launchers,
 	// not ones an earlier test of the process cached for a minute.
-	launcherCache.Lock()
-	at, list := launcherCache.at, launcherCache.list
-	codex, aliases, settings, scripts := launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts
-	launcherCache.at, launcherCache.list = time.Time{}, nil
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = at, list
-		launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts = codex, aliases, settings, scripts
-		launcherCache.Unlock()
-	})
+	emptyLauncherCache(t)
 	// The linked data path must stay short enough for the runner's AF_UNIX sockets
 	// (<dataDir>/run/runners/<conv>.gate is 108 chars max on Linux). t.TempDir() embeds the long test name and
 	// would push the unconditional runner gate socket past the limit once every conversation is runner-hosted.
@@ -523,12 +503,12 @@ func TestScheduledInboxSourceRefusesSelectedFilesWithoutChangingTask(t *testing.
 	}
 
 	// An existing saved selection is checked again when the source acquires the Inbox policy.
-	state, ok := f.n.state.get(source.SessionID)
+	state, ok := recordtest.Get(f.n.state, source.SessionID)
 	if !ok {
 		t.Fatal("source has no Node state")
 	}
 	state.Origin, state.OriginKnown = originInbox, true
-	f.n.state.put(source.SessionID, state)
+	recordtest.Put(f.n.state, source.SessionID, state)
 	if rec := call(http.MethodPut, route, map[string]any{"structured_prompt": selection + "\n\nEdited prompt"}); rec.Code == http.StatusOK || !strings.Contains(rec.Body.String(), "file_unavailable") {
 		t.Errorf("Inbox source did not refuse the edit with the file error: %d %s", rec.Code, rec.Body)
 	}

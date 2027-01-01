@@ -14,6 +14,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,13 +37,13 @@ func TestRestingClaudeHosts(t *testing.T) {
 }
 
 func TestClaudeStatusLiveHosts(t *testing.T) {
-	n := &Node{hosts: host.NewRegistry(), agents: map[string]host.Agent{}}
+	n := &Node{hosts: host.NewRegistry(), panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil)}
 	for _, kind := range []string{host.Herdr, host.HerdrCore, host.Orca, host.Tmux, host.Botmux} {
 		pane, want := kind+":pane", kind+":pane"
 		if kind == host.Botmux {
 			want = ""
 		}
-		n.agents[sidA] = host.Agent{Agent: "claude", AgentStatus: proto.StatusWorking, PaneID: pane}
+		seedLiveAgent(n, sidA, host.Agent{Agent: "claude", AgentStatus: proto.StatusWorking, PaneID: pane})
 		if got := n.livePane(sidA); got != want {
 			t.Errorf("%s live pane: got %q, want %q", kind, got, want)
 		}
@@ -124,8 +126,8 @@ func TestClaudeStatusSessionListHealsStaleBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusBlocked, "w1:p1", "w1:t1", "w1", home, ""))
-	n.paths = map[string]string{sidA: p}
-	n.pathsAt = map[string]time.Time{sidA: now}
+	n.localTranscripts.Paths().Replace(map[string]string{sidA: p}, nil)
+	n.localTranscripts.Paths().ReplaceTimestamps(map[string]time.Time{sidA: now})
 	f.setScreen("w1:p1", boxed("Working"))
 	if row := paneRow(t, n, sidA); row.Status != proto.StatusBlocked {
 		t.Fatalf("initial blocked must remain during grace: %+v", row)
@@ -135,9 +137,9 @@ func TestClaudeStatusSessionListHealsStaleBlocked(t *testing.T) {
 		t.Fatalf("fresh Claude transcript must heal stale blocked: %+v", row)
 	}
 	for _, kind := range []string{host.HerdrCore, host.Tmux, host.Botmux} {
-		a := n.agents[sidA]
+		a := n.panes.View().Agent(sidA)
 		a.PaneID = kind + ":pane"
-		n.agents[sidA] = a
+		seedLiveAgent(n, sidA, a)
 		n.hosts = host.NewRegistry(&screenHost{bareHost: bareHost{kind: kind}, screen: boxed("Working")})
 		want := proto.StatusWorking
 		if kind == host.Botmux {
@@ -452,4 +454,111 @@ func TestWatchLiveOnHerdrCore(t *testing.T) {
 	if l := nextLive(t, pushes); l == nil || l.Verb != "Frosting" || l.ElapsedS != 7 || l.TokensDown != 2100 || !l.Thinking {
 		t.Fatalf("herdr-core line: %+v", l)
 	}
+}
+
+// Synthetic transcripts exercise the same corrected status used by the list.
+func TestAgentStatusOfAForegroundTurn(t *testing.T) {
+	const id = "aaaaaaaa-0000-4000-8000-000000000099"
+	// written just now: a fresh turn is one whose lines are recent, not only its file (#5967)
+	at := time.Now().UTC().Format(time.RFC3339Nano)
+	prompt := `{"type":"user","uuid":"u1","timestamp":"` + at + `","message":{"role":"user","content":"check the example"}}`
+	done := `{"type":"system","subtype":"turn_duration","uuid":"d1","timestamp":"` + at + `","durationMs":2000}`
+	// the turn that ended long before the hook's prompt
+	doneLongAgo := `{"type":"system","subtype":"turn_duration","uuid":"d1","timestamp":"2026-01-01T00:00:02Z","durationMs":2000}`
+	for _, tc := range []struct {
+		name, status, title, body string
+		hookOpen, want            bool
+	}{
+		{"host done but fresh turn open", proto.StatusDone, "✳ example", prompt, false, true},
+		{"host idle but fresh turn open", proto.StatusIdle, "✳ example", prompt, false, true},
+		{"host unknown with working title", proto.StatusUnknown, "◐ example", "{}", false, true},
+		{"closed turn clears stale title", proto.StatusDone, "◐ example", prompt + "\n" + done, false, false},
+		{"resting after a closed turn", proto.StatusIdle, "✳ example", prompt + "\n" + done, false, false},
+		{"blocked remains queued", proto.StatusBlocked, "✳ example", done, false, true},
+		{"host working remains queued", proto.StatusWorking, "✳ example", done, false, true},
+		{"hook prompt precedes transcript", proto.StatusDone, "", doneLongAgo, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), id+".jsonl")
+			if err := os.WriteFile(path, []byte(tc.body+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			n := &Node{hooks: newHookTurns(),
+				panes: panes.SeededForTest(nil, map[string]host.Agent{id: {Agent: "claude", AgentStatus: tc.status, RawTitle: tc.title}}, nil)}
+			n.localTranscripts.Paths().Replace(map[string]string{id: path}, nil)
+			if tc.hookOpen {
+				now := time.Now()
+				old := now.Add(-time.Hour)
+				if err := os.Chtimes(path, old, old); err != nil {
+					t.Fatal(err)
+				}
+				n.hooks.Prompt(id, old)
+				n.hooks.Stop(id, old)
+				n.hooks.Prompt(id, now.Add(-time.Second))
+			}
+			if got := busyAgent(n, id); got != tc.want {
+				t.Fatalf("busy = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Only the foreground turn holds a switch back (#5510): a dynamic workflow that runs on after the turn ended, or a
+// background read not done yet, leaves the input box free, and a message must not wait tens of minutes behind it.
+func TestAgentStatusIgnoresBackgroundWork(t *testing.T) {
+	for _, ended := range []bool{false, true} {
+		name := "running after foreground turn"
+		if ended {
+			name = "ended workflow"
+		}
+		t.Run(name, func(t *testing.T) {
+			n, id, sess := workflowSession(t)
+			n.transcriptMetaCache.ClearMetaAndScans()
+			seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", AgentStatus: proto.StatusDone, RawTitle: "✳ example"}})
+			writeRun(t, sess, "wf_ultra", `{"type":"started","agentId":"a1","label":"check"}`+"\n", map[string]string{"a1": "checking"}, time.Second)
+			if ended {
+				if err := os.WriteFile(filepath.Join(sess, "workflows", "wf_ultra.json"), []byte(`{"runId":"wf_ultra","taskId":"w1","status":"killed"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			at := time.Now().UTC().Format(time.RFC3339)
+			body := strings.Join([]string{
+				`{"type":"assistant","uuid":"a1","timestamp":"` + at + `","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Workflow","input":{"name":"example"}}]}}`,
+				`{"type":"user","uuid":"u1","timestamp":"` + at + `","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Workflow launched in background. Task ID: w1\nSummary: check\nRun ID: wf_ultra\n"}]}}`,
+				`{"type":"system","subtype":"turn_duration","timestamp":"` + at + `","durationMs":1000,"pendingWorkflowCount":1}`,
+			}, "\n") + "\n"
+			if err := os.WriteFile(n.localTranscripts.Paths().Path(id), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if !ended {
+				running := false
+				m := n.metaOf(id)
+				for _, w := range subagentlife.Workflows(subagentlife.Directory(n.transcriptPath(id)), id, m.wf, m.wfScript) {
+					running = running || w.Running
+				}
+				if !running {
+					t.Fatal("fixture: the workflow should still run")
+				}
+			}
+			if busyAgent(n, id) {
+				t.Fatalf("a background workflow (ended = %v) held the switch back", ended)
+			}
+		})
+	}
+}
+
+func TestAgentStatusIgnoresBackgroundScan(t *testing.T) {
+	n, id, _ := workflowSession(t)
+	n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{})
+	n.transcriptMetaCache.Scans().Replace(map[string]*bgScan{n.localTranscripts.Paths().Path(id): {pending: true}})
+	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", AgentStatus: proto.StatusIdle}})
+	if busyAgent(n, id) {
+		t.Fatal("a background read not done yet held the switch back")
+	}
+}
+
+// busyAgent: id's agent is at work on a turn of its own, or waits on the user, which holds a queued ultracode switch back.
+func busyAgent(n *Node, id string) bool {
+	a, _ := n.agent(id)
+	return a.AgentStatus == proto.StatusWorking || a.AgentStatus == proto.StatusBlocked
 }

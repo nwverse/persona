@@ -5,6 +5,8 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"testing"
 	"time"
@@ -51,7 +53,7 @@ func TestPersonReplyPersistsAndRecovers(t *testing.T) {
 			calls, afterJSON, beforeJSON, err)
 	}
 	rows, err := database.DB.ListTodoSupervision(ctx)
-	if err != nil || len(rows) != 1 || rows[0].State != reviewParked ||
+	if err != nil || len(rows) != 1 || rows[0].State != todobook.ReviewParked ||
 		string(rows[0].Reviews) != string(beforeRows[0].Reviews) {
 		t.Fatalf("a failed ledger write partially committed the reply: %+v, %v", rows, err)
 	}
@@ -79,9 +81,9 @@ func TestPersonReplyPersistsAndRecovers(t *testing.T) {
 	again.sweepDeploys(now.Add(time.Minute))
 	wokeBy := wakeBound(now.Add(time.Minute))
 	cur := todoNow(again, task.ID)
-	if reads != 1 || cur.DoneAt != nil || cur.Supervision.State != reviewPending ||
+	if reads != 1 || cur.DoneAt != nil || cur.Supervision.State != todobook.ReviewPending ||
 		cur.Supervision.Supervisor != before.Supervision.Supervisor ||
-		!slices.Equal(pendingKinds(again, task.ID), []string{sigReview}) {
+		!slices.Equal(pendingKinds(again, task.ID), []string{supervisequeue.SigReview}) {
 		t.Fatalf("reconstruction did not retry the exact saved park: reads=%d state=%s supervisor=%q signals=%v",
 			reads, cur.Supervision.State, cur.Supervision.Supervisor, pendingKinds(again, task.ID))
 	}
@@ -115,7 +117,7 @@ func TestPersonReplyPersistsAndRecovers(t *testing.T) {
 		t.Fatalf("reply rewrote the supervisor's review: %s/%s", unchanged, oldJSON)
 	}
 	again.sweepDeploys(now.Add(2 * time.Minute))
-	if reads != 1 || !slices.Equal(pendingKinds(again, task.ID), []string{sigReview}) {
+	if reads != 1 || !slices.Equal(pendingKinds(again, task.ID), []string{supervisequeue.SigReview}) {
 		t.Fatal("the same receipt was read or logically signaled again")
 	}
 	// Let the old manager's pending review reach its durable delivery queue before
@@ -139,15 +141,15 @@ func TestPersonReplyPersistsAndRecovers(t *testing.T) {
 	}
 	stored := todoNow(third, task.ID)
 	storedRaw, _ := json.Marshal(stored.Supervision.Reviews)
-	if stored.Supervision.State != reviewPending || string(storedRaw) != string(raw) {
+	if stored.Supervision.State != todobook.ReviewPending || string(storedRaw) != string(raw) {
 		t.Fatalf("the atomic receipt/transition did not survive restart: %s", storedRaw)
 	}
 	signals := watchSignals(stored, nil, now.Add(3*time.Minute))
-	if len(signals) != 1 || signals[0].Kind != sigReview {
+	if len(signals) != 1 || signals[0].Kind != supervisequeue.SigReview {
 		t.Fatalf("post-commit reconstruction did not recover review: %+v", signals)
 	}
 	third.signal(signals[0])
-	if !slices.Equal(pendingKinds(third, task.ID), []string{sigReview}) {
+	if !slices.Equal(pendingKinds(third, task.ID), []string{supervisequeue.SigReview}) {
 		t.Fatal("the persisted review was not recoverable by the existing signal path")
 	}
 	decisions, err := database.DB.ListTodoDecisions(ctx, task.ID, false)

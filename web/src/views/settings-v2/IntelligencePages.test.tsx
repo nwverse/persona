@@ -671,11 +671,9 @@ describe("Settings v2 KnowledgePage", () => {
       "Per-source rule overrides",
     ]);
 
-    // Toggle kb_topics sends PUT /assistant
-    const topicsSwitch = host.querySelector<HTMLButtonElement>('[data-settings-row="knowledge-topics-switch"] [role="switch"]')!;
-    await act(async () => topicsSwitch.click());
-    await flush();
-    expect(requests.some((r) => r.method === "PUT" && r.path.endsWith("/assistant") && (r.body as { kb_topics?: boolean })?.kb_topics === false)).toBe(true);
+    // Topic curation is always on: no kb_topics switch row, only the Knowledge map entry remains.
+    expect(host.querySelector('[data-settings-row="knowledge-topics-switch"]')).toBeNull();
+    expect(host.querySelector('[data-settings-row="knowledge-map"]')).not.toBeNull();
 
     // Editing a rule after one outer click enables Save selection and submits PUT /kb/selection
     await expandSettingsGroup("knowledge-messages");
@@ -904,7 +902,7 @@ describe("Settings v2 Knowledge expert folds", () => {
     expect(host.querySelector('[data-selection-rule="messages/mentions"]')!.closest("[inert]")).toBeNull();
   });
 
-  it("reveals both matrices for Modified only without undoing a later manual fold during edit and save", async () => {
+  it("keeps knowledge matrices folded under Modified only when kb_topics=true no longer marks Knowledge modified", async () => {
     const { requests } = installHubFetch();
     await renderSettings();
     for (const anchor of knowledgeFoldAnchors) expectSettingsGroupOpen(anchor, false);
@@ -912,9 +910,11 @@ describe("Settings v2 Knowledge expert folds", () => {
     await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]")!.click());
     await flush();
     expect(host.querySelector("[data-settings-modified-filter]")?.getAttribute("aria-pressed")).toBe("true");
-    expect(host.querySelector('[data-settings-v2-tab="knowledge"]')).not.toBeNull();
-    for (const anchor of knowledgeFoldAnchors) expectSettingsGroupOpen(anchor, true);
+    // kb_topics=true is always on and no longer marks knowledge as modified.
+    expect(host.querySelector('[data-settings-v2-tab="knowledge"]')).toBeNull();
+    for (const anchor of knowledgeFoldAnchors) expectSettingsGroupOpen(anchor, false);
 
+    await expandSettingsGroup("knowledge-messages");
     await act(async () => settingsGroupToggle("knowledge-messages").click());
     await settleSettingsFold();
     expectSettingsGroupOpen("knowledge-messages", false);
@@ -975,7 +975,7 @@ describe("Settings v2 Knowledge expert folds", () => {
     for (const anchor of knowledgeFoldAnchors) expectSettingsGroupOpen(anchor, false);
   });
 
-  it("keeps a manually folded deep link closed through selection save and an unrelated topic update", async () => {
+  it("keeps a manually folded deep link closed through selection save", async () => {
     const { requests } = installHubFetch();
     await renderSettings("/settings?tab=knowledge#knowledge-messages");
     expectSettingsGroupOpen("knowledge-messages", true);
@@ -991,9 +991,91 @@ describe("Settings v2 Knowledge expert folds", () => {
     await flush();
     expect(requests.some((r) => r.method === "PUT" && r.path.endsWith("/kb/selection"))).toBe(true);
     expectSettingsGroupOpen("knowledge-messages", false);
+  });
+});
 
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-row="knowledge-topics-switch"] [role="switch"]')!.click());
+describe("Settings v2 KnowledgePage error recovery", () => {
+  const selectionAlert = (needle: string) =>
+    [...host.querySelectorAll<HTMLElement>('[role="alert"]')].find((node) =>
+      node.textContent?.includes(needle),
+    ) ?? null;
+
+  it("strips the half-width HTTP tail from the selection load and keeps Reload busy", async () => {
+    const base = installHubFetch();
+    let gets = 0;
+    let resolveReload!: (response: Response) => void;
+    const reloadResponse = new Promise<Response>((resolve) => {
+      resolveReload = resolve;
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/kb/selection") && (init?.method ?? "GET") === "GET") {
+        gets += 1;
+        if (gets === 1) return json({ user_message: "Knowledge could not be read" }, 500);
+        return reloadResponse;
+      }
+      return base.fetchMock(input, init);
+    }));
+
+    await renderSettings("/settings?tab=knowledge");
+
+    const alert = selectionAlert("Knowledge could not be read");
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).not.toMatch(/HTTP\s*\d{3}/);
+    const reloadButton = alert!.querySelector<HTMLButtonElement>("button")!;
+    expect(reloadButton.textContent).toContain(t("settings-knowledge.reload"));
+
+    await act(async () => reloadButton.click());
+    await flush(3);
+
+    // The error row stays mounted while the reload is in flight and the button reports busy.
+    const pendingAlert = selectionAlert("Knowledge could not be read");
+    expect(pendingAlert).not.toBeNull();
+    const busyButton = pendingAlert!.querySelector<HTMLButtonElement>("button")!;
+    expect(busyButton.disabled).toBe(true);
+    expect(busyButton.getAttribute("aria-busy")).toBe("true");
+
+    await act(async () => {
+      resolveReload(json(SAMPLE_KB_SELECTION));
+      await Promise.resolve();
+    });
     await flush();
-    expectSettingsGroupOpen("knowledge-messages", false);
+
+    expect(selectionAlert("Knowledge could not be read")).toBeNull();
+    expect(host.querySelector('[data-settings-group="knowledge-items"]')).not.toBeNull();
+  });
+
+  it("strips the full-width HTTP tail from the selection load in zh-Hans", async () => {
+    await initI18n("zh-Hans");
+    const base = installHubFetch();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/kb/selection") && (init?.method ?? "GET") === "GET") {
+        return json({}, 500);
+      }
+      return base.fetchMock(input, init);
+    }));
+
+    await renderSettings("/settings?tab=knowledge");
+
+    const alert = selectionAlert("服务出现异常");
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).not.toMatch(/HTTP\s*\d{3}/);
+  });
+
+  it("keeps the Knowledge map entry available without reading /assistant for topic config", async () => {
+    const base = installHubFetch();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/assistant") && (init?.method ?? "GET") === "GET") {
+        return json({ user_message: "Topics could not be read" }, 500);
+      }
+      return base.fetchMock(input, init);
+    }));
+
+    await renderSettings("/settings?tab=knowledge");
+
+    expect(host.querySelector('[data-settings-row="knowledge-topics-switch"]')).toBeNull();
+    expect(host.querySelector('[data-settings-row="knowledge-map"]')).not.toBeNull();
   });
 });

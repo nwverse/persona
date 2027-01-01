@@ -8,7 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
+
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -17,10 +21,10 @@ func TestStoppedCodexNativeArchiveAndGuardedResume(t *testing.T) {
 	n, f, cwd := codexHistoryNode(t)
 	provenanceHerdr(n)
 	withStop(t, 1, 50*time.Millisecond)
-	n.state.put(startThread, sessionState{Launcher: "cx", Cwd: cwd, Model: "gpt-7",
+	recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd, Model: "gpt-7",
 		AppMode: "plan", Pane: "w1:p1", StartedAt: time.Now().Add(-time.Hour)})
-	n.agents[startThread] = host.Agent{Agent: "codex", PaneID: "w1:p1", TabID: "w1:t1",
-		WorkspaceID: "w1", AgentStatus: proto.StatusIdle}
+	seedLiveAgent(n, startThread, host.Agent{Agent: "codex", PaneID: "w1:p1", TabID: "w1:t1",
+		WorkspaceID: "w1", AgentStatus: proto.StatusIdle})
 	quitsOn(f, "w1:p1", startThread, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, startThread))
 	if res, err := request(t, n, "session.stop", map[string]any{
 		"session_id": startThread, "retire": true, "stop_cause": proto.StopTaskCompleted,
@@ -82,17 +86,15 @@ func TestArchivedCodexResumeRestoresBeforeOpeningTerminal(t *testing.T) {
 			provenanceHerdr(n)
 			listSessions(t, n)
 			home := canonicalCodexHome(n.codexHome(), n.home)
-			n.state.put(startThread, sessionState{Launcher: "cx", Cwd: cwd, Model: "gpt-7",
+			recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd, Model: "gpt-7",
 				AppMode: "plan", StopCause: proto.StopTaskCompleted})
 			command := stubCodexArchiveCommand(t)
-			var server *remoteFixture
+			var server *codexdriver.Server
 			if tc.server {
 				server, _ = connectRemoteFixture(t, n, home, "resume-archive")
-				server.mu.Lock()
-				server.archive = func(method, thread string) {
-					moveCodexRollout(t, home, thread, method == "thread/archive")
-				}
-				server.mu.Unlock()
+				server.Mu.Lock()
+				server.Archive = rolloutMover{t: t, home: home}
+				server.Mu.Unlock()
 			}
 			if tc.archived {
 				moveCodexRollout(t, home, startThread, true)
@@ -121,8 +123,8 @@ func TestArchivedCodexResumeRestoresBeforeOpeningTerminal(t *testing.T) {
 			command.mu.Unlock()
 			switch {
 			case tc.server:
-				if server.count("thread/unarchive") != 1 || len(runs) != 0 {
-					t.Fatalf("did not use the existing app server: calls=%d commands=%v", server.count("thread/unarchive"), runs)
+				if server.Count("thread/unarchive") != 1 || len(runs) != 0 {
+					t.Fatalf("did not use the existing app server: calls=%d commands=%v", server.Count("thread/unarchive"), runs)
 				}
 			case tc.archived:
 				if len(runs) != 1 || runs[0][0] != "cx" || runs[0][1] != home ||
@@ -160,7 +162,7 @@ func TestArchivedCodexResumeRefusesFailedUnarchive(t *testing.T) {
 			n, f, cwd := codexHistoryNode(t)
 			provenanceHerdr(n)
 			listSessions(t, n)
-			n.state.put(startThread, sessionState{Launcher: "cx", Cwd: cwd, StopCause: proto.StopTaskCompleted})
+			recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd, StopCause: proto.StopTaskCompleted})
 			moveCodexRollout(t, n.codexHome(), startThread, true)
 			command := stubCodexArchiveCommand(t)
 			command.move, command.fail, command.out = false, tc.fail, tc.out
@@ -189,7 +191,7 @@ func TestArchivedCodexResumeChecksStopCauseBeforeUnarchive(t *testing.T) {
 			n, f, cwd := codexHistoryNode(t)
 			provenanceHerdr(n)
 			listSessions(t, n)
-			n.state.put(startThread, sessionState{Launcher: "cx", Cwd: cwd, StopCause: cause})
+			recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd, StopCause: cause})
 			moveCodexRollout(t, n.codexHome(), startThread, true)
 			command := stubCodexArchiveCommand(t)
 			f.reset()
@@ -214,12 +216,12 @@ func TestArchivedCodexResumeChecksHoldersBeforeUnarchive(t *testing.T) {
 	n, f, cwd := codexHistoryNode(t)
 	provenanceHerdr(n)
 	listSessions(t, n)
-	n.state.put(startThread, sessionState{Launcher: "cx", Cwd: cwd, StopCause: proto.StopTaskCompleted})
+	recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd, StopCause: proto.StopTaskCompleted})
 	moveCodexRollout(t, n.codexHome(), startThread, true)
 	command := stubCodexArchiveCommand(t)
-	n.codices.mu.Lock()
-	n.codices.checked = func() ([]codexProcess, bool) { return []codexProcess{{pid: os.Getpid()}}, true }
-	n.codices.mu.Unlock()
+
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return []codexdiscovery.Process{{PID: os.Getpid()}}, true })
+
 	held, err := os.Open(n.codexPath(startThread))
 	if err != nil {
 		t.Fatal(err)
@@ -244,10 +246,10 @@ func TestArchivedCodexResumableWithStaleCachedPath(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": {"codex"}})
 	n, f, cwd := codexHistoryNode(t)
 	provenanceHerdr(n)
-	listSessions(t, n) // caches the pre-archive sessions/... path in n.codices
+	listSessions(t, n) // caches the pre-archive sessions/... path in n.codexPool
 	home := canonicalCodexHome(n.codexHome(), n.home)
 	moveCodexRollout(t, home, startThread, true)
-	if !n.codexResumable(t.Context(), startThread) {
+	if !n.codexResumableIn(t.Context(), startThread, nil) {
 		t.Fatal("codexResumable returned false after rollout moved to archived_sessions")
 	}
 	command := stubCodexArchiveCommand(t)
@@ -271,7 +273,7 @@ func TestCodexResumePaneFailureReturnsCodexResumeRefusal(t *testing.T) {
 	n, f, cwd := codexHistoryNode(t)
 	provenanceHerdr(n)
 	listSessions(t, n)
-	n.state.put(startThread, sessionState{Launcher: "cx", Cwd: cwd})
+	recordtest.Put(n.state, startThread, recordtest.Row{Launcher: "cx", Cwd: cwd})
 	f.reset()
 	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))

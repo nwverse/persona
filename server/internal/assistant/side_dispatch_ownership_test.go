@@ -5,12 +5,16 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -56,7 +60,7 @@ func TestSideConversationAgentStartOwnedAndSignalledThere(t *testing.T) {
 	agentSessionID := todo.Agents[0].SessionID
 	f.setSessions("box", proto.Session{SessionID: agentSessionID, MachineID: "box", Cwd: "/code/app", Agent: "claude",
 		Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
-	s.taskWorking(ctx, "box", agentSessionID, startRow{})
+	s.taskWorking(ctx, "box", agentSessionID, turns.StartRow{})
 	f.setSessions("box", proto.Session{SessionID: agentSessionID, MachineID: "box", Cwd: "/code/app", Agent: "claude",
 		Status: proto.StatusDone, State: proto.StateUnread, LastText: "Fixed the timeout and added unit tests.", UpdatedAt: time.Now()})
 	s.taskTurnEnded(ctx, "box", agentSessionID)
@@ -177,14 +181,14 @@ func TestSideConversationSupervisionRoundPushesUserLevelOnly(t *testing.T) {
 		ft, todo := setupFleet(t)
 		ctx := context.Background()
 		v, _, err := ft.s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-			v.State = reviewPending
+			v.State = todobook.ReviewPending
 			return true
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		g := superviseSignal{Todo: todo.ID, Kind: sigReview, Key: reviewKey(&v), At: time.Now()}
-		msg := relayMsg{From: superviseTool, FromTitle: "督办", Tool: superviseTool, Text: "Review ready", Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now()}
+		g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), At: time.Now()}
+		msg := relay.Message{From: relay.SuperviseTool, FromTitle: "督办", Tool: relay.SuperviseTool, Text: "Review ready", Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g}), At: time.Now()}
 		if err := ft.s.deliverRelay(ctx, "mac", "side1", msg); err != nil {
 			t.Fatal(err)
 		}
@@ -210,8 +214,8 @@ func TestSideConversationSupervisionRoundPushesUserLevelOnly(t *testing.T) {
 	t.Run("info-level signal stays unpushed", func(t *testing.T) {
 		ft, todo := setupFleet(t)
 		ctx := context.Background()
-		g := superviseSignal{Todo: todo.ID, Kind: sigParkedSummary, Key: "2026-11-23|dep", To: "side1", At: time.Now()}
-		msg := relayMsg{From: superviseTool, FromTitle: "督办", Tool: superviseTool, Text: "Daily parked summary", Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now()}
+		g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigParkedSummary, Key: "2026-11-23|dep", To: "side1", At: time.Now()}
+		msg := relay.Message{From: relay.SuperviseTool, FromTitle: "督办", Tool: relay.SuperviseTool, Text: "Daily parked summary", Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g}), At: time.Now()}
 		if err := ft.s.deliverRelay(ctx, "mac", "side1", msg); err != nil {
 			t.Fatal(err)
 		}
@@ -251,7 +255,7 @@ func TestMainChatShowsSideTaskWithOriginAndCannotReviewIt(t *testing.T) {
 	}
 	todo := onlyTodo(s)
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.State = reviewPending
+		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -268,7 +272,7 @@ func TestMainChatShowsSideTaskWithOriginAndCannotReviewIt(t *testing.T) {
 	}
 
 	// SuperviseEntry carries origin conversation id, title, and link.
-	entry, ok := s.digestEntry(ctx, superviseSignal{Todo: todo.ID, Kind: sigReview, Key: reviewKey(todoNow(s, todo.ID).Supervision)}, "https://hub.example.com")
+	entry, ok := s.digestEntry(ctx, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(todoNow(s, todo.ID).Supervision)}, "https://hub.example.com")
 	if !ok {
 		t.Fatal("digestEntry returned ok=false")
 	}
@@ -292,7 +296,7 @@ func TestMainChatShowsSideTaskWithOriginAndCannotReviewIt(t *testing.T) {
 			}
 		}
 	}
-	if cur := todoNow(s, todo.ID); cur.DoneAt != nil || cur.Supervision.State != reviewPending {
+	if cur := todoNow(s, todo.ID); cur.DoneAt != nil || cur.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("unauthorized review mutated task: done=%v supervision=%+v", cur.DoneAt, cur.Supervision)
 	}
 
@@ -322,7 +326,7 @@ func TestGoneOrArchivedSideConversationMovesTaskToMainOnceWithNotice(t *testing.
 			}
 			todo := onlyTodo(s)
 			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-				v.State = reviewPending
+				v.State = todobook.ReviewPending
 				return true
 			}); err != nil {
 				t.Fatal(err)
@@ -331,7 +335,7 @@ func TestGoneOrArchivedSideConversationMovesTaskToMainOnceWithNotice(t *testing.
 			now := time.Now()
 			switch mode {
 			case "archived":
-				if _, err := s.setArchived(ctx, "server", "side1", true, titleByUser); err != nil {
+				if _, err := s.archive().Set(ctx, "server", "side1", true, titleByUser); err != nil {
 					t.Fatal(err)
 				}
 			case "gone":
@@ -431,7 +435,7 @@ func TestExactlyOneConversationReviewsTaskDuringHandover(t *testing.T) {
 		}
 		todo := onlyTodo(s)
 		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-			v.State = reviewPending
+			v.State = todobook.ReviewPending
 			return true
 		}); err != nil {
 			t.Fatal(err)
@@ -496,7 +500,7 @@ func TestExactlyOneConversationReviewsTaskDuringHandover(t *testing.T) {
 		}
 		accepted := 0
 		for _, r := range cur.Supervision.Reviews {
-			if r.Verdict == reviewAccepted {
+			if r.Verdict == todobook.ReviewAccepted {
 				accepted++
 			}
 		}

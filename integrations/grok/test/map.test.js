@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { blankItems, modelOptions, parseTranscript, updateItems } from '../lib/map.js'
+import { blankItems, modelOptions, parseTranscript, parseTsMs, updateItems } from '../lib/map.js'
 
 test('parseTranscript skips null and non-object JSONL records instead of throwing', () => {
   const data = [
@@ -118,4 +118,71 @@ test('tool_call_update preserves prior rawInput, title, kind, and nested x.ai/to
   assert.deepEqual(afterNull.rawInput, { command: 'rm -rf /tmp/demo' })
   assert.equal(afterNull._meta?.['x.ai/tool']?.name, 'run_terminal_command')
   assert.equal(afterNull._meta?.['x.ai/tool']?.read_only, false)
+})
+
+test('parseTsMs rejects out-of-range Date timestamps and updateItems deduplicates whitespace-padded echoes', () => {
+  assert.ok(Number.isNaN(parseTsMs(1.7e16)), 'microsecond-scale numbers exceed Date range and must return NaN')
+  assert.ok(Number.isNaN(parseTsMs('99999999999999999')), 'out-of-range numeric strings must return NaN')
+  assert.ok(Number.isNaN(parseTsMs(-9e15)), 'negative out-of-range timestamps must return NaN')
+  assert.equal(parseTsMs(1700000000), 1700000000000)
+
+  const state = { ...blankItems(), echo: { text: '  hello world\n', id: 'm1' } }
+  updateItems(state, {
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'text', text: '<persona-context>ctx</persona-context>\n\n  hello world\n' },
+  })
+  assert.equal(state.items.length, 0, 'live echo matching visibleText(state.echo.text) must not duplicate user message')
+})
+
+test('tool_call and tool_call_update clip oversized tool_input while preserving rawInput for runtime gates', () => {
+  const huge = 'x'.repeat(40 * 1024)
+
+  const s1 = blankItems()
+  updateItems(s1, {
+    sessionUpdate: 'tool_call',
+    toolCallId: 'tc-big-1',
+    title: 'write_file',
+    rawInput: { file_path: '/tmp/out.txt', content: huge },
+  })
+  const encoded1 = Buffer.byteLength(JSON.stringify(s1.items[0].tool_input), 'utf8')
+  assert.ok(encoded1 <= 24 * 1024, `tool_call tool_input must be bounded to MAX_INPUT, got ${encoded1}`)
+  assert.equal(s1.tools.get('tc-big-1').rawInput.content.length, huge.length, 'stored rawInput remains intact for shell gates')
+
+  const s2 = blankItems()
+  updateItems(s2, {
+    sessionUpdate: 'tool_call',
+    toolCallId: 'tc-big-2',
+    title: 'write_file',
+    rawInput: {},
+  })
+  updateItems(s2, {
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'tc-big-2',
+    status: 'in_progress',
+    rawInput: { file_path: '/tmp/out2.txt', content: huge },
+  })
+  const encoded2 = Buffer.byteLength(JSON.stringify(s2.items[0].tool_input), 'utf8')
+  assert.ok(encoded2 <= 24 * 1024, `tool_call_update tool_input must be bounded to MAX_INPUT, got ${encoded2}`)
+  assert.equal(s2.tools.get('tc-big-2').rawInput.content.length, huge.length, 'stored rawInput remains intact for shell gates')
+})
+
+test('user_message_chunk containing only whitespace or context blocks emits no empty user item and keeps lastText', () => {
+  const state = blankItems()
+  updateItems(state, {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'Previous assistant reply' },
+  })
+  assert.equal(state.lastText, 'Previous assistant reply')
+
+  updateItems(state, {
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'text', text: '  <persona-context>state</persona-context>  \n' },
+  }, { replay: true })
+  updateItems(state, {
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'text', text: '   \n\t  ' },
+  })
+
+  assert.equal(state.items.length, 1, 'empty visible user chunks must not add blank user bubbles')
+  assert.equal(state.lastText, 'Previous assistant reply', 'ignored empty user chunks must not erase lastText')
 })

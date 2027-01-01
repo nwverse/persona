@@ -219,6 +219,7 @@ type hubQueuedSteer struct {
 
 type hubManagedTask struct {
 	mu                    sync.Mutex
+	sessionMu             sync.Mutex
 	deviceID              string
 	deviceName            string
 	deviceModel           string
@@ -241,9 +242,11 @@ type hubManagedTask struct {
 	pendingSteer          []hubQueuedSteer
 	answerCh              chan string
 	cancelFn              context.CancelFunc
+	cancelDone            chan struct{}
 	activeCallID          string
 	startedOnPhone        bool
 	skipFinalSession      bool
+	terminalSessionSent   bool // guarded by sessionMu; at most one terminal session per task
 	modelName             string
 	modelCalls            int
 	modelDurationMs       int64
@@ -289,20 +292,58 @@ func (mt *hubManagedTask) setActiveCallID(callID string) {
 	mt.mu.Unlock()
 }
 
-func (mt *hubManagedTask) snapshotLocked() remoteTask {
-	cp := mt.task
-	if mt.task.Step != nil {
-		v := *mt.task.Step
+// sendSession serializes phone session RPCs for a single task, prevents
+// non-terminal session updates from racing with or arriving after a terminal
+// state, and enforces at-most-one terminal session matching the task's
+// terminal status. Lock order is always sessionMu -> mu.
+func (mt *hubManagedTask) sendSession(ctx context.Context, req screenSessionRequest) (screenSessionResponse, error) {
+	if mt.bridge == nil {
+		return screenSessionResponse{}, errUnavailable
+	}
+	mt.sessionMu.Lock()
+	defer mt.sessionMu.Unlock()
+	if mt.terminalSessionSent {
+		return screenSessionResponse{}, errCancelled
+	}
+	mt.mu.Lock()
+	curStatus := mt.task.Status
+	mt.mu.Unlock()
+	if isTerminalStatus(req.Status) {
+		if isTerminalStatus(curStatus) && curStatus != req.Status {
+			return screenSessionResponse{}, errCancelled
+		}
+		res, err := mt.bridge.Session(ctx, mt.deviceID, req)
+		mt.terminalSessionSent = true
+		return res, err
+	}
+	if isTerminalStatus(curStatus) || ctx.Err() != nil {
+		return screenSessionResponse{}, errCancelled
+	}
+	return mt.bridge.Session(ctx, mt.deviceID, req)
+}
+
+func cloneRemoteTask(src remoteTask) remoteTask {
+	cp := src
+	if src.Step != nil {
+		v := *src.Step
 		cp.Step = &v
 	}
-	if mt.task.Verified != nil {
-		v := *mt.task.Verified
+	if src.Verified != nil {
+		v := *src.Verified
 		cp.Verified = &v
 	}
-	cp.Options = slices.Clone(mt.task.Options)
-	cp.Unconfirmed = slices.Clone(mt.task.Unconfirmed)
-	cp.Steers = slices.Clone(mt.task.Steers)
+	if src.Changed != nil {
+		v := *src.Changed
+		cp.Changed = &v
+	}
+	cp.Options = slices.Clone(src.Options)
+	cp.Unconfirmed = slices.Clone(src.Unconfirmed)
+	cp.Steers = slices.Clone(src.Steers)
 	return cp
+}
+
+func (mt *hubManagedTask) snapshotLocked() remoteTask {
+	return cloneRemoteTask(mt.task)
 }
 
 func (mt *hubManagedTask) signalLocked() {
@@ -351,8 +392,25 @@ type hubRunner struct {
 	handoverReminder time.Duration
 	preferredModels  []string
 	locale           string // the hub user's language (initialize's hub.locale)
+	baseCtx          context.Context
 	terminalGrace    time.Duration
 	notifyScheduler  notifyScheduler // nil uses real timers; tests inject a fake
+}
+
+func (r *hubRunner) setBaseContext(ctx context.Context) {
+	r.mu.Lock()
+	r.baseCtx = ctx
+	r.mu.Unlock()
+}
+
+func (r *hubRunner) baseContext() context.Context {
+	r.mu.RLock()
+	ctx := r.baseCtx
+	r.mu.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }
 
 // notifyTimer is the part of *time.Timer the terminal wake grace needs.
@@ -461,7 +519,9 @@ func (r *hubRunner) getHandoverBudgets() (timeout time.Duration, reminder time.D
 
 type hubIdemEntry struct {
 	taskID    string
+	deviceID  string
 	signature string
+	evicted   *remoteTask
 }
 
 func newHubRunner() *hubRunner {
@@ -595,26 +655,47 @@ func (r *hubRunner) startWithOriginAndMaxStepsWithProof(
 	onDeviceError func(string, error),
 ) (remoteTask, error) {
 	if hub == nil || bridge == nil {
-		return remoteTask{}, errors.New("Persona Hub bridge is unavailable; ensure models and device.relay:phone_control permissions are granted")
+		return remoteTask{}, asPreWriteErr(errors.New("Persona Hub bridge is unavailable; ensure models and device.relay:phone_control permissions are granted"))
 	}
 
 	sig := fmt.Sprintf("%s\x00%s\x00%d\x00%s\x00%s", goal, conversationID, maxStepsOverride, clipboardProof, clipboardNonce)
+
+	r.mu.Lock()
 	if requestID != "" {
 		key := dev.id + ":" + requestID
-		r.mu.RLock()
-		existing, ok := r.idempotency[key]
-		r.mu.RUnlock()
-		if ok {
+		if existing, ok := r.idempotency[key]; ok {
 			if existing.signature != sig {
+				r.mu.Unlock()
 				return remoteTask{}, errConflict
 			}
-			if mt := r.find(dev.id, existing.taskID); mt != nil {
+			if mt, ok := r.tasks[existing.taskID]; ok && mt.deviceID == dev.id {
+				r.mu.Unlock()
 				mt.mu.Lock()
 				snap := mt.snapshotLocked()
 				mt.mu.Unlock()
 				return snap, nil
 			}
+			if existing.evicted != nil {
+				snap := cloneRemoteTask(*existing.evicted)
+				r.mu.Unlock()
+				return snap, nil
+			}
+			r.mu.Unlock()
+			return remoteTask{}, errConflict
 		}
+		if other, exists := r.tasks[requestID]; exists && other.deviceID != dev.id {
+			r.mu.Unlock()
+			return remoteTask{}, fmt.Errorf("%w: request_id %q is already assigned to another device", errConflict, requestID)
+		}
+	}
+
+	parentCtx := r.baseCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if err := parentCtx.Err(); err != nil {
+		r.mu.Unlock()
+		return remoteTask{}, asPreWriteErr(err)
 	}
 
 	taskID := requestID
@@ -627,13 +708,19 @@ func (r *hubRunner) startWithOriginAndMaxStepsWithProof(
 		convID = newHubConversationID()
 	}
 
-	runCtx, cancel := context.WithCancel(context.Background())
+	runCtx, cancel := context.WithCancel(parentCtx)
 	step0 := 0
 	var initPolicy safetyPolicy
 	if dev.safetyPolicy != nil {
 		initPolicy = *dev.safetyPolicy
 	}
-	txt := r.texts()
+	txt := runTextsFor(r.locale)
+	resolvedMaxSteps := r.maxSteps
+	if maxStepsOverride > 0 {
+		resolvedMaxSteps = maxStepsOverride
+	} else if resolvedMaxSteps <= 0 {
+		resolvedMaxSteps = hubDefaultMaxSteps
+	}
 	mt := &hubManagedTask{
 		txt:                   txt,
 		deviceID:              dev.id,
@@ -663,13 +750,12 @@ func (r *hubRunner) startWithOriginAndMaxStepsWithProof(
 		clipboardNonce:   clipboardNonce,
 		notifyCh:         make(chan struct{}),
 	}
-	mt.addEventLocked(0, "task_start", fmt.Sprintf("Started Hub-hosted task on %s (model_mode=hub_proxy, max_steps=%d)", dev.name, r.resolveMaxSteps(maxStepsOverride)))
+	mt.addEventLocked(0, "task_start", fmt.Sprintf("Started Hub-hosted task on %s (model_mode=hub_proxy, max_steps=%d)", dev.name, resolvedMaxSteps))
 
-	r.mu.Lock()
 	r.tasks[taskID] = mt
 	r.order = append([]string{taskID}, r.order...)
 	if requestID != "" {
-		r.idempotency[dev.id+":"+requestID] = hubIdemEntry{taskID: taskID, signature: sig}
+		r.idempotency[dev.id+":"+requestID] = hubIdemEntry{taskID: taskID, deviceID: dev.id, signature: sig}
 	}
 	r.trimLocked()
 	r.mu.Unlock()
@@ -683,15 +769,40 @@ func (r *hubRunner) startWithOriginAndMaxStepsWithProof(
 }
 
 func (r *hubRunner) trimLocked() {
-	for len(r.order) > hubMaxStoredTasks {
-		oldest := r.order[len(r.order)-1]
-		r.order = r.order[:len(r.order)-1]
-		if mt, ok := r.tasks[oldest]; ok {
-			mt.mu.Lock()
-			term := isTerminalStatus(mt.task.Status)
-			mt.mu.Unlock()
-			if term {
-				delete(r.tasks, oldest)
+	for i := len(r.order) - 1; i >= 0 && len(r.order) > hubMaxStoredTasks; i-- {
+		id := r.order[i]
+		mt, ok := r.tasks[id]
+		if !ok {
+			r.order = append(r.order[:i], r.order[i+1:]...)
+			continue
+		}
+		mt.mu.Lock()
+		term := isTerminalStatus(mt.task.Status)
+		var snap remoteTask
+		if term {
+			snap = mt.snapshotLocked()
+		}
+		mt.mu.Unlock()
+		if !term {
+			continue
+		}
+		r.order = append(r.order[:i], r.order[i+1:]...)
+		delete(r.tasks, id)
+		idemKey := mt.deviceID + ":" + id
+		if entry, exists := r.idempotency[idemKey]; exists && entry.taskID == id {
+			cp := snap
+			entry.evicted = &cp
+			r.idempotency[idemKey] = entry
+		}
+	}
+	const maxIdempotencyEntries = hubMaxStoredTasks * 4
+	if len(r.idempotency) > maxIdempotencyEntries {
+		for k, entry := range r.idempotency {
+			if _, live := r.tasks[entry.taskID]; !live {
+				delete(r.idempotency, k)
+				if len(r.idempotency) <= maxIdempotencyEntries {
+					break
+				}
 			}
 		}
 	}
@@ -752,11 +863,19 @@ func (r *hubRunner) wait(ctx context.Context, deviceID, taskID string, timeoutS 
 		return remoteTask{}, false, errNotFound
 	}
 	readerConversationID := originConversationIDFrom(ctx)
+	isOrigin := readerConversationID != "" && readerConversationID == mt.originConversationID
 	mt.activeWaiters.Add(1)
 	defer mt.activeWaiters.Add(-1)
-	if readerConversationID != "" && readerConversationID == mt.originConversationID {
+	originReleased := false
+	releaseOrigin := func() {
+		if isOrigin && !originReleased {
+			originReleased = true
+			mt.originWaiters.Add(-1)
+		}
+	}
+	defer releaseOrigin()
+	if isOrigin {
 		mt.originWaiters.Add(1)
-		defer mt.originWaiters.Add(-1)
 	}
 	mt.mu.Lock()
 	initial := mt.snapshotLocked()
@@ -785,6 +904,10 @@ func (r *hubRunner) wait(ctx context.Context, deviceID, taskID string, timeoutS 
 			terminal := isTerminalStatus(cur.Status)
 			if terminal {
 				mt.ackTerminalReadLocked(readerConversationID)
+			} else if changed {
+				// Release originWaiters before unlocking mt.mu so a concurrent
+				// finishFailed cannot observe originWaiters > 0 and drop its wake.
+				releaseOrigin()
 			}
 			mt.mu.Unlock()
 			if changed || terminal {
@@ -798,14 +921,37 @@ func (r *hubRunner) wait(ctx context.Context, deviceID, taskID string, timeoutS 
 			terminal := isTerminalStatus(cur.Status)
 			if terminal {
 				mt.ackTerminalReadLocked(readerConversationID)
+			} else {
+				// Release originWaiters under mt.mu before returning a non-terminal
+				// snapshot so concurrent terminal failures still wake the origin.
+				releaseOrigin()
 			}
 			changed := cur.Status != initial.Status
 			mt.mu.Unlock()
 			cur.Changed = &changed
 			return cur, true, nil
 		case <-ctx.Done():
+			// The caller leaves without reading the terminal snapshot. Release the
+			// origin waiter before re-checking, so a terminal transition that
+			// deferred its wake to this wait is still delivered.
+			if isOrigin {
+				releaseOrigin()
+				r.abandonOriginWait(mt)
+			}
 			return remoteTask{}, true, ctx.Err()
 		}
+	}
+}
+
+// abandonOriginWait re-checks a task after its origin wait left without reading
+// the terminal snapshot, so a wake that was deferred to that wait still fires.
+func (r *hubRunner) abandonOriginWait(mt *hubManagedTask) {
+	mt.mu.Lock()
+	terminal := isTerminalStatus(mt.task.Status)
+	step := stepVal(mt.task.Step)
+	mt.mu.Unlock()
+	if terminal {
+		r.maybeNotifyTerminal(mt, step)
 	}
 }
 
@@ -815,16 +961,21 @@ func (r *hubRunner) answer(deviceID, taskID, text string) (answerResponse, bool,
 		return answerResponse{}, false, nil
 	}
 	mt.mu.Lock()
+	defer mt.mu.Unlock()
 	status := mt.task.Status
-	mt.mu.Unlock()
 	if status == "waiting_on_phone" {
 		return answerResponse{}, true, &bridgeError{Status: 409, Code: "conflict", Message: onPhoneGateNote, Err: errConflict}
 	}
 	if status != "waiting_for_answer" {
 		return answerResponse{}, true, &bridgeError{Status: 409, Code: "conflict", Message: fmt.Sprintf("task %s is not waiting for an answer (status %s)", taskID, status), Err: errConflict}
 	}
+	if !mt.task.Answerable {
+		return answerResponse{}, true, &bridgeError{Status: 409, Code: "conflict", Message: "question was already answered", Err: errConflict}
+	}
 	select {
 	case mt.answerCh <- text:
+		mt.task.Answerable = false
+		mt.signalLocked()
 		return answerResponse{TaskID: taskID, Accepted: true}, true, nil
 	default:
 		return answerResponse{}, true, &bridgeError{Status: 409, Code: "conflict", Message: "question was already answered", Err: errConflict}
@@ -857,10 +1008,11 @@ func (r *hubRunner) cancel(deviceID, taskID string) (cancelResponse, bool, error
 		return cancelResponse{}, false, nil
 	}
 	mt.mu.Lock()
+	canonTaskID := mt.task.TaskID
 	if isTerminalStatus(mt.task.Status) {
 		st := mt.task.Status
 		mt.mu.Unlock()
-		return cancelResponse{TaskID: taskID, Accepted: false, Status: st}, true, nil
+		return cancelResponse{TaskID: canonTaskID, Accepted: false, Status: st}, true, nil
 	}
 	cancelFn := mt.cancelFn
 	activeCallID := mt.activeCallID
@@ -868,6 +1020,14 @@ func (r *hubRunner) cancel(deviceID, taskID string) (cancelResponse, bool, error
 	bridge := mt.bridge
 	devID := mt.deviceID
 	curStep := stepVal(mt.task.Step)
+	var cancelDone chan struct{}
+	if bridge != nil && startedOnPhone {
+		// Prevent runLoop's final-session defer from sending a duplicate cancel
+		// session and block device semaphore release until cancel teardown finishes.
+		mt.skipFinalSession = true
+		cancelDone = make(chan struct{})
+		mt.cancelDone = cancelDone
+	}
 	mt.task.Status = "cancelled"
 	mt.task.Reason = mt.text().cancelledRemotely
 	mt.task.Answerable = false
@@ -875,6 +1035,9 @@ func (r *hubRunner) cancel(deviceID, taskID string) (cancelResponse, bool, error
 	mt.addEventLocked(curStep, "cancelled", "Cancelled remotely")
 	mt.signalLocked()
 	mt.mu.Unlock()
+	if cancelDone != nil {
+		defer close(cancelDone)
+	}
 
 	if cancelFn != nil {
 		cancelFn()
@@ -885,14 +1048,14 @@ func (r *hubRunner) cancel(deviceID, taskID string) (cancelResponse, bool, error
 		if activeCallID != "" {
 			_ = bridge.Cancel(bgCtx, devID, activeCallID, "caller_cancelled")
 		}
-		_, _ = bridge.Session(bgCtx, devID, screenSessionRequest{
-			TaskID:  taskID,
+		_, _ = mt.sendSession(bgCtx, screenSessionRequest{
+			TaskID:  canonTaskID,
 			Status:  "cancelled",
 			Step:    curStep,
 			Summary: mt.text().cancelledRemotelySummary,
 		})
 	}
-	return cancelResponse{TaskID: taskID, Accepted: true}, true, nil
+	return cancelResponse{TaskID: canonTaskID, Accepted: true}, true, nil
 }
 
 func (r *hubRunner) export(deviceID, taskOrRunID, readerConversationID string) (exportRecord, bool, error) {
@@ -1040,7 +1203,8 @@ func isFatalDeviceErr(err error) bool {
 		errors.Is(err, errControlDisabled) ||
 		errors.Is(err, errAccessibilityOffline) ||
 		errors.Is(err, errPermissionDenied) ||
-		errors.Is(err, errDeviceNotFound)
+		errors.Is(err, errDeviceNotFound) ||
+		errors.Is(err, ext.ErrClosed)
 }
 
 // formatDeviceFailureReason is a device error's failure kind and its reason in the task's language.
@@ -1086,13 +1250,24 @@ func (r *hubRunner) runLoop(ctx context.Context, mt *hubManagedTask, dev deviceE
 		}
 	}
 	defer func() { <-sem }()
+	defer func() {
+		mt.mu.Lock()
+		mt.startedOnPhone = false
+		ch := mt.cancelDone
+		mt.mu.Unlock()
+		if ch != nil {
+			<-ch
+		}
+	}()
 
-	if ctx.Err() != nil {
+	mt.sessionMu.Lock()
+	mt.mu.Lock()
+	if ctx.Err() != nil || isTerminalStatus(mt.task.Status) || mt.terminalSessionSent {
+		mt.mu.Unlock()
+		mt.sessionMu.Unlock()
 		r.finishCancelled(mt, 0, mt.text().cancelled)
 		return
 	}
-
-	mt.mu.Lock()
 	mt.startedOnPhone = true
 	mt.mu.Unlock()
 
@@ -1104,6 +1279,7 @@ func (r *hubRunner) runLoop(ctx context.Context, mt *hubManagedTask, dev deviceE
 		Summary:    mt.text().connected,
 		ClearFlags: true,
 	})
+	mt.sessionMu.Unlock()
 	r.reportDeviceErr(mt, initErr)
 	if initErr != nil {
 		if ctx.Err() != nil {
@@ -1127,12 +1303,12 @@ func (r *hubRunner) runLoop(ctx context.Context, mt *hubManagedTask, dev deviceE
 		finalStep := stepVal(mt.task.Step)
 		finalSummary := mt.scrubLocked(firstNonEmpty(mt.task.Answer, mt.task.Reason, finalStatus))
 		mt.mu.Unlock()
-		if skip {
+		if skip || r.baseContext().Err() != nil {
 			return
 		}
 		syncCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		_, _ = bridge.Session(syncCtx, dev.id, screenSessionRequest{
+		_, _ = mt.sendSession(syncCtx, screenSessionRequest{
 			TaskID:  mt.task.TaskID,
 			Status:  finalStatus,
 			Step:    finalStep,
@@ -1752,29 +1928,35 @@ func (r *hubRunner) runLoop(ctx context.Context, mt *hubManagedTask, dev deviceE
 			if planned.Verified != nil {
 				verified = *planned.Verified
 			}
+			transitioned := false
 			mt.mu.Lock()
-			s := step
-			mt.task.Status = "done"
-			mt.task.Step = &s
-			mt.task.Answer = mt.scrubLocked(ans)
-			mt.task.Verified = &verified
-			mt.task.VerificationNote = mt.scrubLocked(planned.VerificationNote)
-			if len(planned.Unconfirmed) > 0 {
-				scrubbedUnconfirmed := make([]string, len(planned.Unconfirmed))
-				for i, item := range planned.Unconfirmed {
-					scrubbedUnconfirmed[i] = mt.scrubLocked(item)
+			if !isTerminalStatus(mt.task.Status) {
+				s := step
+				mt.task.Status = "done"
+				mt.task.Step = &s
+				mt.task.Answer = mt.scrubLocked(ans)
+				mt.task.Verified = &verified
+				mt.task.VerificationNote = mt.scrubLocked(planned.VerificationNote)
+				if len(planned.Unconfirmed) > 0 {
+					scrubbedUnconfirmed := make([]string, len(planned.Unconfirmed))
+					for i, item := range planned.Unconfirmed {
+						scrubbedUnconfirmed[i] = mt.scrubLocked(item)
+					}
+					mt.task.Unconfirmed = scrubbedUnconfirmed
+				} else {
+					mt.task.Unconfirmed = nil
 				}
-				mt.task.Unconfirmed = scrubbedUnconfirmed
-			} else {
-				mt.task.Unconfirmed = nil
+				mt.task.Progress = mt.text().done
+				mt.task.Answerable = false
+				mt.finishedAtMs = time.Now().UnixMilli()
+				mt.addEventLocked(step, "done", fmt.Sprintf("Task completed (verified=%t)", verified))
+				mt.signalLocked()
+				transitioned = true
 			}
-			mt.task.Progress = mt.text().done
-			mt.task.Answerable = false
-			mt.finishedAtMs = time.Now().UnixMilli()
-			mt.addEventLocked(step, "done", fmt.Sprintf("Task completed (verified=%t)", verified))
-			mt.signalLocked()
 			mt.mu.Unlock()
-			r.maybeNotifyTerminal(mt, step)
+			if transitioned {
+				r.maybeNotifyTerminal(mt, step)
+			}
 			return
 
 		case "ask_user":
@@ -1782,14 +1964,34 @@ func (r *hubRunner) runLoop(ctx context.Context, mt *hubManagedTask, dev deviceE
 			if q == "" {
 				q = mt.text().needMoreInfo
 			}
-			r.setState(mt, func(t *remoteTask) {
-				t.Status = "waiting_for_answer"
-				t.Question = q
-				t.Options = planned.Options
-				t.Note = "Persona Phone 正在向你追问，请通过 personaphone_answer 回复。"
-				t.Answerable = true
-			})
-			_, _ = bridge.Session(ctx, dev.id, screenSessionRequest{
+			var scrubbedOpts []string
+			if len(planned.Options) > 0 {
+				scrubbedOpts = make([]string, len(planned.Options))
+				for i, opt := range planned.Options {
+					scrubbedOpts[i] = mt.scrub(opt)
+				}
+			}
+			mt.mu.Lock()
+			if isTerminalStatus(mt.task.Status) {
+				mt.mu.Unlock()
+				return
+			}
+			for {
+				select {
+				case <-mt.answerCh:
+				default:
+					goto answerDrained
+				}
+			}
+		answerDrained:
+			mt.task.Status = "waiting_for_answer"
+			mt.task.Question = mt.scrubLocked(q)
+			mt.task.Options = scrubbedOpts
+			mt.task.Note = "Persona Phone 正在向你追问，请通过 personaphone_answer 回复。"
+			mt.task.Answerable = true
+			mt.signalLocked()
+			mt.mu.Unlock()
+			_, _ = mt.sendSession(ctx, screenSessionRequest{
 				TaskID:  mt.task.TaskID,
 				Status:  "waiting_for_answer",
 				Step:    step,
@@ -1824,7 +2026,7 @@ func (r *hubRunner) runLoop(ctx context.Context, mt *hubManagedTask, dev deviceE
 						}
 						continue
 					}
-					if ds.OverlayControl != nil && ds.OverlayControl.StopRequested {
+					if ds.OverlayControl != nil && (ds.OverlayControl.StopRequested || ds.OverlayControl.UserCancelled) {
 						answerPoll.Stop()
 						r.finishCancelled(mt, step, mt.text().stoppedFromOverlay)
 						return
@@ -1832,6 +2034,13 @@ func (r *hubRunner) runLoop(ctx context.Context, mt *hubManagedTask, dev deviceE
 				}
 			}
 			answerPoll.Stop()
+			r.setState(mt, func(t *remoteTask) {
+				t.Status = "running"
+				t.Question = ""
+				t.Options = nil
+				t.Note = ""
+				t.Answerable = false
+			})
 			history = append(history,
 				wire.ModelMessage{Role: wire.ModelRoleUser, Content: obsText},
 				wire.ModelMessage{Role: wire.ModelRoleAssistant, Content: fmt.Sprintf(`{"action":"ask_user","question":%q}`, q)},
@@ -2359,7 +2568,7 @@ func (r *hubRunner) waitPhoneResume(
 		t.Answerable = false
 	})
 
-	_, _ = bridge.Session(ctx, dev.id, req)
+	_, _ = mt.sendSession(ctx, req)
 
 	pollInterval := r.overlayPollMs
 	if pollInterval <= 0 {
@@ -2385,18 +2594,30 @@ func (r *hubRunner) waitPhoneResume(
 			r.finishCancelled(mt, step, mt.text().cancelledWaitingPhone)
 			return false
 		case <-timeoutCh:
+			if ctx.Err() != nil {
+				r.finishCancelled(mt, step, mt.text().cancelledWaitingPhone)
+				return false
+			}
 			mt.mu.Lock()
+			if isTerminalStatus(mt.task.Status) {
+				mt.mu.Unlock()
+				return false
+			}
 			mt.addEventLocked(step, "handover_timeout", fmt.Sprintf("Handover timed out after %ds waiting on phone", timeoutS))
+			transitioned := mt.finishFailedLocked(step, "user_handover_timeout", fmt.Sprintf(mt.text().handoverTimeoutFmt, timeoutS))
 			mt.mu.Unlock()
+			if !transitioned {
+				return false
+			}
+			r.maybeNotifyTerminal(mt, step)
 			tctx, tcancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_, _ = bridge.Session(tctx, dev.id, screenSessionRequest{
+			_, _ = mt.sendSession(tctx, screenSessionRequest{
 				TaskID:  mt.task.TaskID,
 				Status:  "failed",
 				Step:    step,
 				Summary: mt.text().handoverTimedOut,
 			})
 			tcancel()
-			r.finishFailed(mt, step, "user_handover_timeout", fmt.Sprintf(mt.text().handoverTimeoutFmt, timeoutS))
 			return false
 		case <-ticker.C:
 			if status == "waiting_on_phone" && !reminded && reminderAfter > 0 && time.Since(waitStarted) >= reminderAfter {
@@ -2406,10 +2627,18 @@ func (r *hubRunner) waitPhoneResume(
 				})
 			}
 			// Poll overlay_control without overwriting phone-side step or status.
-			res, err := bridge.Session(ctx, dev.id, screenSessionRequest{
+			res, err := mt.sendSession(ctx, screenSessionRequest{
 				TaskID: mt.task.TaskID,
 			})
 			if err != nil {
+				if errors.Is(err, ext.ErrClosed) {
+					mt.mu.Lock()
+					mt.skipFinalSession = true
+					mt.mu.Unlock()
+					kind, msg := formatDeviceFailureReason(mt.text(), "session", err)
+					r.finishFailed(mt, step, kind, msg)
+					return false
+				}
 				// Per SINGLE_APP_BRIDGE_DESIGN.md §4.2: keep waiting_on_phone / paused
 				// on transient disconnect/disabled until phone resumes or caller cancels.
 				continue
@@ -2430,7 +2659,7 @@ func (r *hubRunner) waitPhoneResume(
 				})
 			}
 			if status == "paused" && !ctrl.Paused {
-				_, _ = bridge.Session(ctx, dev.id, screenSessionRequest{
+				_, _ = mt.sendSession(ctx, screenSessionRequest{
 					TaskID:     mt.task.TaskID,
 					Status:     "running",
 					Step:       step,
@@ -2445,7 +2674,7 @@ func (r *hubRunner) waitPhoneResume(
 					t.HandoverPhase = ""
 					t.HandoverMode = ""
 				})
-				_, _ = bridge.Session(ctx, dev.id, screenSessionRequest{
+				_, _ = mt.sendSession(ctx, screenSessionRequest{
 					TaskID:     mt.task.TaskID,
 					Status:     "running",
 					Step:       step,
@@ -2488,27 +2717,39 @@ func (r *hubRunner) setState(mt *hubManagedTask, mutate func(*remoteTask)) {
 		mt.task.Progress = mt.scrubLocked(mt.task.Progress)
 		mt.task.Reason = mt.scrubLocked(mt.task.Reason)
 		mt.task.Message = mt.scrubLocked(mt.task.Message)
+		mt.task.Question = mt.scrubLocked(mt.task.Question)
+		if len(mt.task.Options) > 0 {
+			scrubbed := make([]string, len(mt.task.Options))
+			for i, opt := range mt.task.Options {
+				scrubbed[i] = mt.scrubLocked(opt)
+			}
+			mt.task.Options = scrubbed
+		}
 		mt.signalLocked()
 	}
 	mt.mu.Unlock()
 }
 
-func (r *hubRunner) finishFailed(mt *hubManagedTask, step int, kind, reason string) {
-	transitioned := false
-	mt.mu.Lock()
-	if !isTerminalStatus(mt.task.Status) {
-		s := step
-		scrubbed := mt.scrubLocked(reason)
-		mt.task.Status = "failed"
-		mt.task.Step = &s
-		mt.task.FailureKind = kind
-		mt.task.Reason = scrubbed
-		mt.task.Answerable = false
-		mt.finishedAtMs = time.Now().UnixMilli()
-		mt.addEventLocked(step, "failed", scrubbed)
-		mt.signalLocked()
-		transitioned = true
+func (mt *hubManagedTask) finishFailedLocked(step int, kind, reason string) bool {
+	if isTerminalStatus(mt.task.Status) {
+		return false
 	}
+	s := step
+	scrubbed := mt.scrubLocked(reason)
+	mt.task.Status = "failed"
+	mt.task.Step = &s
+	mt.task.FailureKind = kind
+	mt.task.Reason = scrubbed
+	mt.task.Answerable = false
+	mt.finishedAtMs = time.Now().UnixMilli()
+	mt.addEventLocked(step, "failed", scrubbed)
+	mt.signalLocked()
+	return true
+}
+
+func (r *hubRunner) finishFailed(mt *hubManagedTask, step int, kind, reason string) {
+	mt.mu.Lock()
+	transitioned := mt.finishFailedLocked(step, kind, reason)
 	mt.mu.Unlock()
 	if transitioned {
 		r.maybeNotifyTerminal(mt, step)
@@ -2523,11 +2764,8 @@ func (r *hubRunner) maybeNotifyHandback(mt *hubManagedTask, step int) {
 	if mt == nil || mt.hub == nil || mt.originConversationID == "" {
 		return
 	}
-	if mt.originWaiters.Load() > 0 {
-		return
-	}
 	mt.mu.Lock()
-	if isTerminalStatus(mt.task.Status) {
+	if mt.originWaiters.Load() > 0 || isTerminalStatus(mt.task.Status) {
 		mt.mu.Unlock()
 		return
 	}
@@ -2564,7 +2802,7 @@ func (r *hubRunner) maybeNotifyHandback(mt *hubManagedTask, step int) {
 	}
 
 	go func() {
-		evCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		evCtx, cancel := context.WithTimeout(r.baseContext(), 10*time.Second)
 		defer cancel()
 		if _, err := hub.AssistantEvent(evCtx, params); err != nil {
 			mt.mu.Lock()
@@ -2698,7 +2936,7 @@ func (r *hubRunner) dispatchTerminalNotification(mt *hubManagedTask, step int) {
 	}
 
 	go func() {
-		evCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		evCtx, cancel := context.WithTimeout(r.baseContext(), 10*time.Second)
 		defer cancel()
 		if _, err := hub.AssistantEvent(evCtx, params); err != nil {
 			mt.mu.Lock()
@@ -2895,8 +3133,11 @@ func normalizeActionParams(action string, params map[string]any, obs screenObser
 		}
 	}
 
-	if action == "input_text" || action == "fill_verification_code" || action == "paste" {
+	if action == "input_text" || action == "fill_verification_code" {
 		// An explicit ref is binding, including non-editable parents and stale refs.
+		// Do not synthesize a ref for "paste": pastePreflight enforces that an unnamed
+		// paste requires exactly one focused element across the entire tree (including
+		// non-editable custom or secret views).
 		if _, named := params["ref"]; !named {
 			var focused, only string
 			count, focusedCount := 0, 0
@@ -2984,7 +3225,7 @@ func directTextAllowed(plan hubPlannedAction, obs screenObserveResponse) bool {
 	// The legacy relay truncates its element list at 100, hiding possible fallback targets.
 	return len(obs.Elements) < 100 && obs.ImeVisible != nil && *obs.ImeVisible && !obs.HasPasswordField &&
 		!reLikelyOTPOnly.MatchString(strings.TrimSpace(plan.Text)) &&
-		!slices.ContainsFunc(obs.Elements, func(el screenElement) bool { return el.Editable || el.Secret })
+		!slices.ContainsFunc(obs.Elements, func(el screenElement) bool { return el.Editable || pasteElementSensitive(el) })
 }
 
 func normalizePlannedAction(planned hubPlannedAction, obs screenObserveResponse) (string, map[string]any) {
@@ -3643,8 +3884,14 @@ func formatRedactedHistoryAction(
 	if v, ok := params["clear_first"].(bool); ok {
 		rec.ClearFirst = &v
 	}
+	scrubStr := func(s string) string {
+		if scrub == nil {
+			return s
+		}
+		return scrub(s)
+	}
 	if v, ok := params["app"].(string); ok && v != "" {
-		rec.App = v
+		rec.App = scrubStr(v)
 	}
 	if v, ok := params["prefer_virtual_display"].(bool); ok {
 		rec.PreferVirtualDisplay = &v
@@ -3653,10 +3900,10 @@ func formatRedactedHistoryAction(
 		rec.Ms = &v
 	}
 	if v, ok := params["otp_id"].(string); ok && v != "" {
-		rec.OtpID = v
+		rec.OtpID = scrubStr(v)
 	}
 	if v, ok := params["app_hint"].(string); ok && v != "" {
-		rec.AppHint = v
+		rec.AppHint = scrubStr(v)
 	}
 	if action == "input_text" {
 		rec = redactedHistoryAction{Action: action, Ref: rec.Ref, ClearFirst: rec.ClearFirst}
@@ -3673,14 +3920,8 @@ func targetElementIsSecret(ref string, elements []screenElement) bool {
 		return false
 	}
 	for _, el := range elements {
-		if strings.EqualFold(el.Ref, ref) {
-			if el.Secret {
-				return true
-			}
-			lower := strings.ToLower(el.Name + " " + el.Placeholder + " " + el.ResourceID)
-			if strings.Contains(lower, "password") || strings.Contains(lower, "passwd") || strings.Contains(lower, "密码") || strings.Contains(lower, "验证码") || strings.Contains(lower, "otp") {
-				return true
-			}
+		if strings.EqualFold(el.Ref, ref) && pasteElementSensitive(el) {
+			return true
 		}
 	}
 	return false
@@ -3760,7 +4001,11 @@ func summarizeEmptyScreenDiagnostic(obs screenObserveResponse) string {
 	var b strings.Builder
 	b.WriteString("Empty-screen diagnostic: ")
 	if obs.Screenshot != nil && strings.TrimSpace(obs.Screenshot.DataBase64) != "" {
-		if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(obs.Screenshot.DataBase64)); err == nil {
+		b64 := strings.TrimSpace(obs.Screenshot.DataBase64)
+		maxB64 := base64.StdEncoding.EncodedLen(hubVisionMaxImageBytes) + 4
+		if len(b64) > maxB64 {
+			fmt.Fprintf(&b, "diagnostic screenshot exceeds %d byte cap.", hubVisionMaxImageBytes)
+		} else if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
 			if nonBlack, avgLuma, ok := analyzeScreenshotLuma(raw); ok {
 				if nonBlack < 1.0 {
 					fmt.Fprintf(&b, "diagnostic screenshot is all-black (%dx%d, non_black=%.1f%%, avg_luma=%.1f/255) — likely FLAG_SECURE protected screen or display off. Do NOT press_back blindly; call hand_to_user with requires_foreground=true if this is a secure/protected page.",
@@ -3789,37 +4034,14 @@ func inferRequiresForeground(waitingFor, reason, pkg string) bool {
 	if strings.EqualFold(strings.TrimSpace(waitingFor), "screen_locked") {
 		return true
 	}
-	blob := strings.ToLower(waitingFor + " " + reason + " " + pkg)
+	raw := waitingFor + " " + reason + " " + pkg
+	blob := strings.ToLower(raw)
 	for _, kw := range []string{"screen_locked", "biometric", "fingerprint", "faceid", "指纹", "面容", "刷脸", "人脸", "flag_secure", "protected"} {
 		if strings.Contains(blob, kw) {
 			return true
 		}
 	}
-	return containsASCIIWord(blob, "face")
-}
-
-func containsASCIIWord(s, word string) bool {
-	if word == "" || len(s) < len(word) {
-		return false
-	}
-	isWordChar := func(b byte) bool {
-		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
-	}
-	for i := 0; i <= len(s)-len(word); {
-		idx := strings.Index(s[i:], word)
-		if idx < 0 {
-			return false
-		}
-		start := i + idx
-		end := start + len(word)
-		leftOK := start == 0 || !isWordChar(s[start-1])
-		rightOK := end == len(s) || !isWordChar(s[end])
-		if leftOK && rightOK {
-			return true
-		}
-		i = start + 1
-	}
-	return false
+	return containsIdentifierWord(raw, "face")
 }
 
 func handoverHintFor(requiresForeground bool) string {

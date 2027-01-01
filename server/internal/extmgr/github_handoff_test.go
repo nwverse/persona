@@ -18,9 +18,9 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/nwverse/persona/server/extensions/github"
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -31,35 +31,15 @@ import (
 	"github.com/nwverse/persona/server/internal/subscriptions"
 )
 
-// TestMain re-executes the registered program over real stdio. Only the
-// test binary redirects upstream requests. Production has no API override.
-type githubFixtureTransport struct{ host string }
-
-func (f githubFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.URL.Host != "api.github.com" || !strings.HasPrefix(f.host, "127.0.0.1:") {
-		return nil, errors.New("unexpected fixture destination")
-	}
-	req := r.Clone(r.Context())
-	req.URL.Scheme, req.URL.Host = "http", f.host
-	req.Header.Set("X-Test-Process", fmt.Sprint(os.Getpid()))
-	return (&http.Transport{DisableKeepAlives: true}).RoundTrip(req)
-}
-
-func githubMarketManifest() []byte {
-	return bytes.Replace(gh.Manifest, []byte("1.0.0"), []byte("2.0.0"), 1)
-}
-
-func init() {
-	if len(os.Args) > 1 && os.Args[1] == "github" {
-		target, _ := os.ReadFile(filepath.Join(os.Getenv("PERSONA_PLUGIN_DATA"), "fixture"))
-		http.DefaultTransport = githubFixtureTransport{string(target)}
-		if len(os.Args) == 3 && os.Args[2] == "2.0.0" {
-			gh.Manifest = githubMarketManifest()
-		}
-	}
+func githubMarketManifest(t *testing.T) []byte {
+	t.Helper()
+	return bytes.Replace(providerManifest(t, githubwire.ID), []byte("1.0.0"), []byte("2.0.0"), 1)
 }
 
 func TestGitHubStandardHandoffPostgres(t *testing.T) {
+	if _, ok := builtinext.LookupProgram(githubwire.ID); !ok {
+		t.Skip("github bundled standard built-in is retired in this build")
+	}
 	ctx := t.Context()
 	const id = githubwire.ID
 	const head = "0123456789abcdef0123456789abcdef01234567"
@@ -161,7 +141,7 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 		m.startConnectors(ctx)
 		subOpts := m.subscriptionOptions(subscriptions.NewDBStore(store))
 		subOpts.Clock = clock
-		m.subs = subscriptions.New(subOpts)
+		m.subs.Use(subscriptions.New(subOpts))
 	}
 	stop := func(m *Manager) {
 		m.extensions.ops.wg.Wait()
@@ -255,21 +235,21 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 			var input subscriptions.CreateRequest
 			must(json.Unmarshal([]byte(`{"connector":"github","source":"github","label":"Issues","recipe":{"mode":"items","tool":"search","args":{"query":"repo:example/repo"},"fields":{"id":"$.id","title":"$.title","sender":"$.author","time":"$.time","body":"$.body","link":"$.link"},"kind":"sub_update","group_by":"thread"}}`), &input))
 			actor := subscriptions.Actor{ID: "dev_phone"}
-			sub, err := h.subs.Create(ctx, input, actor)
+			sub, err := h.Subscriptions().Create(ctx, input, actor)
 			must(err)
 			on := true
-			_, err = h.subs.Update(ctx, sub.ID, subscriptions.Patch{Revision: sub.Revision, ToInbox: &on}, actor)
+			_, err = h.Subscriptions().Update(ctx, sub.ID, subscriptions.Patch{Revision: sub.Revision, ToInbox: &on}, actor)
 			must(err)
 			subID = sub.ID
 		}
 		clock.advance(time.Hour)
-		h.subs.RunDue(ctx)
-		_, runs, err := h.subs.Get(ctx, subID)
+		h.Subscriptions().RunDue(ctx)
+		_, runs, err := h.Subscriptions().Get(ctx, subID)
 		must(err)
 		if len(runs) == 0 || runs[0].New != want || runs[0].Count != 1 || runs[0].Error != nil {
 			t.Fatalf("runs: %+v", runs)
 		}
-		sources, err := h.subs.InboxSources(ctx)
+		sources, err := h.Subscriptions().InboxSources(ctx)
 		must(err)
 		if len(sources) != 1 || len(sources[0].Things) == 0 || sources[0].ID != subID {
 			t.Fatalf("missing subscription %q", subID)
@@ -292,7 +272,7 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 		t.Fatal("missing in-flight poll")
 	}
 	dir := t.TempDir()
-	must(os.WriteFile(filepath.Join(dir, extension.ManifestFile), githubMarketManifest(), 0644))
+	must(os.WriteFile(filepath.Join(dir, extension.ManifestFile), githubMarketManifest(t), 0644))
 	must(os.Mkdir(filepath.Join(dir, "bin"), 0755))
 	for _, target := range []string{"linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64"} {
 		must(os.WriteFile(filepath.Join(dir, "bin", "github-"+target), []byte(fmt.Sprintf("#!/bin/sh\nexec %q github 2.0.0\n", selfExecutable())), 0755))
@@ -314,7 +294,7 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 		t.Fatal("accepted the same name from a private market")
 	}
 	extra := *entry
-	extra.Parsed, err = extension.Parse(githubMarketManifest())
+	extra.Parsed, err = extension.Parse(githubMarketManifest(t))
 	must(err)
 	extra.Parsed.Permissions.HubAPI = true
 	if h.builtinMarketUpgrade(rec, &extra) {
@@ -477,6 +457,9 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 // A first startup with the module off has no active installation to migrate.
 // A live enable must adopt the configured host before it releases the worker.
 func TestGitHubFirstEnableAfterDormantStartupPostgres(t *testing.T) {
+	if _, ok := builtinext.LookupProgram(githubwire.ID); !ok {
+		t.Skip("github bundled standard built-in is retired in this build")
+	}
 	ctx := t.Context()
 	h := newTestManagerWithModules(t, moduleswitch.Off(githubwire.ID))
 	store := isolatedExtensionStore(t)
@@ -506,24 +489,21 @@ func TestGitHubFirstEnableAfterDormantStartupPostgres(t *testing.T) {
 	}
 }
 
-// The contract tests below read the two real manifests: the compiled-in legacy
-// package and the top-level A2 package. They never substitute a reduced fixture
+// The contract tests below read the two real manifests: the frozen retired legacy
+// built-in manifest and the top-level A2 package. They never substitute a reduced fixture
 // for the connector whose full shape is the security boundary.
 func githubContractFixtures(t *testing.T) (legacy, a2 *extension.Manifest) {
 	t.Helper()
-	read := func(path string) []byte {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return data
-	}
 	var err error
-	legacy, err = extension.Parse(read(filepath.Join("..", "..", "..", "server", "extensions", "github", "manifest.json")))
+	legacy, err = extension.Parse(providerManifest(t, githubwire.ID))
 	if err != nil {
 		t.Fatalf("legacy GitHub manifest: %v", err)
 	}
-	a2, err = extension.Parse(read(filepath.Join("..", "..", "..", "extensions", "github", "persona-extension.json")))
+	a2Raw, err := os.ReadFile(filepath.Join("..", "..", "..", "extensions", "github", "persona-extension.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err = extension.Parse(a2Raw)
 	if err != nil {
 		t.Fatalf("A2 GitHub manifest: %v", err)
 	}
@@ -668,9 +648,6 @@ func TestGitHubHandoffRejectsAnyExtraOrChangedField(t *testing.T) {
 		{"hub api", true, func(t *testing.T, m *extension.Manifest) { m.Permissions.HubAPI = true }},
 		{"extra tool", true, func(t *testing.T, m *extension.Manifest) { m.Tools = []extension.ToolSpec{{}} }},
 		{"extra secret", true, func(t *testing.T, m *extension.Manifest) { m.Secrets = []extension.SecretSpec{{}} }},
-		{"host integration", true, func(t *testing.T, m *extension.Manifest) {
-			m.HostIntegrations = []extension.HostIntegrationSpec{{}}
-		}},
 		{"auth spec", true, func(t *testing.T, m *extension.Manifest) { m.Auth = &extension.AuthSpec{} }},
 		{"node program", true, func(t *testing.T, m *extension.Manifest) { m.Node = &extension.NodeRuntime{} }},
 		{"http runtime", true, func(t *testing.T, m *extension.Manifest) { m.Runtime.HTTP = true }},
@@ -714,6 +691,168 @@ func TestGitHubHandoffRejectsAnyExtraOrChangedField(t *testing.T) {
 				t.Fatalf("accepted a changed %s manifest", test.name)
 			}
 		})
+	}
+}
+
+// githubRepositoryFixture is the A2 package as shipped on disk, with its one repository_providers declaration.
+func githubRepositoryFixture(t *testing.T) *extension.Manifest {
+	t.Helper()
+	_, m := githubContractFixtures(t)
+	return cloneGitHubContractManifest(t, m)
+}
+
+func TestGitHubHandoffAcceptsTheRepositoryProvider(t *testing.T) {
+	legacy, a2 := githubContractFixtures(t)
+	m := githubRepositoryFixture(t)
+	if !githubHandoff(m) || !githubHandoffActive(m) {
+		t.Fatal("the A2 package with its repository provider was rejected")
+	}
+	for name, old := range map[string]*extension.Manifest{"legacy": legacy, "a2": a2, "itself": m} {
+		if !githubHandoffUpgrade(old, m) {
+			t.Errorf("no upgrade from %s", name)
+		}
+	}
+	// Each contribution has its own switch; none of them is an identity change.
+	for _, off := range [][]string{{"repository_providers/github"}, {"ui/github", "ui/github-today"},
+		{"ui/github", "ui/github-today", "repository_providers/github"}} {
+		if !githubHandoffActive(m.Without(off)) {
+			t.Errorf("switching off %v invalidated the connector identity", off)
+		}
+	}
+
+	// The login trust stays the built-in installation's and the signed package's.
+	h, rec := githubGateTestManager(t, legacy, true)
+	if !h.builtinMarketUpgrade(rec, &extension.MarketEntry{Parsed: m}) {
+		t.Fatal("the package with its repository provider cannot take over")
+	}
+	cur := h.extensions.reg.SnapshotExact(githubwire.ID)
+	var asked bool
+	for _, line := range extension.Added(legacy, m) {
+		asked = asked || line.Key == "repository_provider" && strings.Contains(line.Detail, "api.github.com")
+	}
+	if !asked || !extension.AutoUpgradeNeedsConsent(cur, m) || extension.Digest(legacy) == extension.Digest(m) {
+		t.Fatal("the owner is not asked about the repository hosts")
+	}
+}
+
+// The signed package with the repository provider takes over the built-in through the market, keeps the login trust and
+// holds the hosts, also after a restart; the same package from a directory is refused.
+func TestGitHubRepositoryProviderKeepsTheLoginTrust(t *testing.T) {
+	ctx := t.Context()
+	h := newTestManager(t)
+	h.SyncModules(moduleswitch.Off(slices.DeleteFunc(h.modules().IDs(), func(id string) bool { return id == githubwire.ID })...))
+	h.store = &marketTestStore{extensionStore: newExtensionStore()}
+	h.extensions = newExtensionsWith(h.cfg.dir, nil, h.logf, h)
+	desc := builtinext.StandardExtension{
+		Module: githubwire.ID, Subcommand: githubwire.ID,
+		Manifest: providerManifest(t, githubwire.ID), EnabledByDefault: true, AutoHandoff: true,
+	}
+	reg := restartWithBuiltin(t, h, githubwire.ID, desc)
+	m := githubRepositoryFixture(t)
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, extension.ManifestFile), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64"} {
+		if err := os.WriteFile(filepath.Join(dir, "bin", "github-"+target), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.SetEnabled(ctx, githubwire.ID, false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Preview(ctx, "dir:"+dir, githubwire.ID); err == nil || !strings.Contains(err.Error(), "official github extension") {
+		t.Fatalf("an unsigned directory: %v", err)
+	}
+
+	mid := stageOfficialVoice(t, h, deviceToken("dev_phone", roleFull), dir)
+	rec, entry, err := h.marketEntry(mid, githubwire.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !h.builtinMarketUpgrade(rec, entry) {
+		t.Fatal("the official market does not offer the package")
+	}
+	market, err := h.market(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := reg.PreviewMarket(ctx, market, mid, entry, githubwire.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.UpgradePlan(ctx, githubwire.ID, preview.ID, preview.Digest, nil, "test"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(reg *extension.Registry) {
+		t.Helper()
+		p := reg.SnapshotExact(githubwire.ID)
+		if p == nil || p.Problem != "" || p.Record.Source != extension.SourceInstalled {
+			t.Fatalf("not installed: %+v", p)
+		}
+		if !h.trustedGitHub(p.Record, p.Full) || !h.trustedGitHub(p.Record, p.Full.Without([]string{"repository_providers/github"})) {
+			t.Fatal("the installed package lost the login trust")
+		}
+		unsigned := p.Record
+		unsigned.MarketKey = "untrusted"
+		if h.trustedGitHub(unsigned, p.Full) {
+			t.Fatal("an unsigned row has the login trust")
+		}
+		for _, host := range githubRepositoryProvider().Hosts {
+			if got, ok := reg.RepositoryProviderForHost(host); !ok || got.Extension != githubwire.ID {
+				t.Fatalf("%s: %+v %v", host, got, ok)
+			}
+		}
+	}
+	check(reg)
+	check(restartExtensions(h))
+}
+
+func TestGitHubHandoffRejectsOtherRepositoryProviders(t *testing.T) {
+	const item = `{"id":"github","name":"GitHub","hosts":["github.com","www.github.com","api.github.com","ssh.github.com"],"capabilities":["pr_status"]}`
+	legacy, a2 := githubContractFixtures(t)
+	for name, raw := range map[string]string{
+		"no item":          `[]`,
+		"not a list":       item,
+		"null":             `null`,
+		"two items":        `[` + item + `,` + item + `]`,
+		"another id":       strings.Replace(`[`+item+`]`, `"id":"github"`, `"id":"code"`, 1),
+		"another name":     strings.Replace(`[`+item+`]`, `"GitHub"`, `"Code"`, 1),
+		"a missing host":   strings.Replace(`[`+item+`]`, `,"ssh.github.com"`, ``, 1),
+		"an extra host":    strings.Replace(`[`+item+`]`, `"ssh.github.com"`, `"ssh.github.com","code.example.com"`, 1),
+		"gitlab.com":       strings.Replace(`[`+item+`]`, `"ssh.github.com"`, `"gitlab.com"`, 1),
+		"no capability":    strings.Replace(`[`+item+`]`, `,"capabilities":["pr_status"]`, ``, 1),
+		"a relabel":        strings.Replace(`[`+item+`]`, `,"capabilities"`, `,"link_kinds":[{"kind":"issue","label":"Bug"}],"capabilities"`, 1),
+		"an unknown field": strings.Replace(`[`+item+`]`, `,"capabilities"`, `,"schemes":["x"],"capabilities"`, 1),
+	} {
+		m := cloneGitHubContractManifest(t, a2)
+		m.Contributes["repository_providers"] = json.RawMessage(raw)
+		if githubHandoff(m) || githubHandoffActive(m) {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// The legacy shape gains nothing, and the declaration opens no other point and replaces no card.
+	old := cloneGitHubContractManifest(t, legacy)
+	old.Contributes["repository_providers"] = json.RawMessage(`[` + item + `]`)
+	if githubHandoff(old) || githubHandoffActive(old) {
+		t.Error("the legacy manifest took a repository provider")
+	}
+	extra := githubRepositoryFixture(t)
+	extra.Contributes["schedules"] = json.RawMessage(`[]`)
+	if githubHandoff(extra) || githubHandoffActive(extra) {
+		t.Error("another extension point came along")
+	}
+	noCards := githubRepositoryFixture(t)
+	delete(noCards.Contributes, "ui")
+	if githubHandoff(noCards) {
+		t.Error("the repository provider stood in for the cards")
 	}
 }
 

@@ -88,8 +88,8 @@ enum PhoneToolRegistry {
     /// A Mac has HealthKit's API but no health data: no health tools there.
     private static var healthTools: [PhoneTool] {
         #if os(iOS)
-        // The generic type, sample, source, access and watch tools (#13740) are iPhone only.
-        HealthTool.tools + WorkoutTool.tools + HealthRecords.tools
+        // The generic type, sample, source, access and watch tools (#13740) and the medications (#70) are iPhone only.
+        HealthTool.tools + WorkoutTool.tools + HealthRecords.tools + MedicationTool.tools
         #elseif os(visionOS)
         HealthTool.tools + WorkoutTool.tools
         #else
@@ -100,6 +100,8 @@ enum PhoneToolRegistry {
     /// The tool definitions announced to the hub in `register_phone`; `eventKit`: calendar's and reminders'
     /// authorizations asked already (off the main thread, `CalendarAccess.statusesOffMain`). Each source is asked once.
     /// A source iOS hasn't asked about yet is offered when its first use asks (`PhoneDataSource.offered`, #7659).
+    /// `healthLoaded`: whether the connected hub allows phone health tools (`HubLink.allowsPhoneHealth` — `phone_health`
+    /// or `module.health` alongside `modules`).
     static func enabledSpecs(eventKit: (events: PhoneAuthStatus, reminders: PhoneAuthStatus)? = nil, healthLoaded: Bool = false) -> [ToolSpec] {
         var active: [PhoneDataSource: Bool] = [:]
         func usable(_ source: PhoneDataSource) -> Bool {

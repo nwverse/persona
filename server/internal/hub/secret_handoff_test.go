@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -320,7 +321,7 @@ func TestOnlyADeviceThatShowsTheHandoffCardApprovesIt(t *testing.T) {
 				}
 			}
 		}
-		if _, ok := h.pendingInteraction("ix_handoff"); !ok {
+		if _, ok := h.reported.cards.Find("ix_handoff"); !ok {
 			t.Fatalf("%s: a refused approval took the card", c.name)
 		}
 	}
@@ -404,8 +405,8 @@ func TestOnlyADeviceThatShowsTheHandoffCardApprovesIt(t *testing.T) {
 	ask := handoffCard("ix_handoff_ask", proto.IxQuestion)
 	ask.Questions = []proto.Question{{Question: "Hand it over?", Options: []proto.QuestionOption{{Label: "Yes"}, {Label: "No"}}}}
 	reportInteraction(t, h, ask)
-	q, _ := askQuestion(proto.Interaction{Kind: proto.IxQuestion, Questions: ask.Questions})
-	body, _ := json.Marshal(map[string]any{"option": 0, "rev": askRev(q)})
+	q, _ := pushburst.AskQuestion(proto.Interaction{Kind: proto.IxQuestion, Questions: ask.Questions})
+	body, _ := json.Marshal(map[string]any{"option": 0, "rev": pushburst.AskRev(q)})
 	if code, out := call(t, mux, "POST", "/api/v1/interactions/ix_handoff_ask/choose", phoneTok, string(body)); code != http.StatusBadRequest {
 		t.Fatalf("choose: %d %v", code, out)
 	}
@@ -448,7 +449,7 @@ func TestOnlyADeviceThatShowsTheHandoffCardApprovesIt(t *testing.T) {
 	m.took()
 
 	// Its push has no buttons: a tap opens the card.
-	aps := interactionPayloadIn(i18n.En, handoffCard("ix_handoff", proto.IxPermission), "box")["aps"].(map[string]any)
+	aps := pushburst.InteractionPayloadIn(i18n.En, handoffCard("ix_handoff", proto.IxPermission), "box")["aps"].(map[string]any)
 	if aps["category"] != "INTERACTION_INPUT" {
 		t.Fatalf("the push's category is %v", aps["category"])
 	}
@@ -487,7 +488,7 @@ func TestAnExtensionNeverApprovesAHandoffCard(t *testing.T) {
 		got[0].Detail["device_name"] != nil || got[0].Extension != "vault" || got[1].Extension != "keys" {
 		t.Fatalf("recorded %+v", got)
 	}
-	if _, ok := h.pendingInteraction("ix_handoff"); !ok {
+	if _, ok := h.reported.cards.Find("ix_handoff"); !ok {
 		t.Fatal("the refused approval took the card")
 	}
 	// Its no reaches the manager (which holds no such card here).

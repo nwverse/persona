@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,36 +25,30 @@ func TestFailedStartWithoutAMainConversationGoesToTheDispatchingConversation(t *
 	f.setSessions("server", proto.Session{SessionID: "side1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	f.setFailStart(errors.New("the new task's workspace was not created; no Agent was started"))
 	raw, err := json.Marshal(briefTask(nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.toolTaskPlan(ctx, "side1", raw); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
+	requireSupervisionOK(t, supervisionEditError(s.toolTaskPlan(ctx, "side1", raw)))
 	waitFor(t, "the failed start", func() bool { return onlyTodo(s).StartError != "" })
 	todo := onlyTodo(s)
 	if v := todo.Supervision; v == nil || v.Supervisor != "side1" || todo.Origin != "side1" {
 		t.Fatalf("live side dispatcher should own its task even without main: ledger = %+v (origin %q)", v, todo.Origin)
 	}
 
-	waitFor(t, "the failed start told to the dispatching conversation", func() bool { return len(supervisionTo(f, "side1", sigFailed)) == 1 })
-	if n := supervisionTo(f, "side1", sigFailed)[0]; !strings.Contains(n, todo.ID) || !strings.Contains(n, "workspace was not created") {
+	waitFor(t, "the failed start told to the dispatching conversation", func() bool { return len(supervisionTo(f, "side1", supervisequeue.SigFailed)) == 1 })
+	if n := supervisionTo(f, "side1", supervisequeue.SigFailed)[0]; !strings.Contains(n, todo.ID) || !strings.Contains(n, "workspace was not created") {
 		t.Fatalf("message:\n%s", n)
 	}
 	b := &s.supervise
 	b.mu.Lock()
 	pending := len(b.pending)
-	told := b.sent[superviseSignal{Todo: todo.ID, Kind: sigFailed}.id()] != ""
+	told := b.sent[supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigFailed}.ID()] != ""
 	b.mu.Unlock()
-	if pending != 0 || !told {
-		t.Fatalf("after the message: %d signal(s) still pending, failed start marked told %v", pending, told)
-	}
+	failSupervisionIf(t, pending != 0 || !told, "after the message: %d signal(s) still pending, failed start marked told %v", pending, told)
 
 	// And it is told once: later passes have nothing to send.
 	for range 5 {
 		s.sendDigest(ctx)
 	}
-	if n := supervisionTo(f, "side1", sigFailed); len(n) != 1 {
+	if n := supervisionTo(f, "side1", supervisequeue.SigFailed); len(n) != 1 {
 		t.Fatalf("%d supervision messages about the failed start, want 1", len(n))
 	}
 }
@@ -70,19 +65,17 @@ func TestWithoutAMainConversationOnlyWhatNobodyCanBeToldWaits(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "side1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	task := func(title, conversation string) Todo {
 		todo, err := s.createTodo(ctx, title, "做"+title, conversation, "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireSupervisionOK(t, err)
 		s.superviseTodo(ctx, todo.ID, conversation, []string{"PR 合并"}, 0)
 		return todo
 	}
 	here, away := task("甲", "side1"), task("乙", "side2") // side2 is listed nowhere
 	at := time.Now().Add(-time.Minute)
-	s.signal(superviseSignal{Todo: here.ID, Kind: sigFailed, Key: "1", Detail: "工作区未创建成功", At: at})
-	s.signal(superviseSignal{Todo: away.ID, Kind: sigFailed, Key: "1", Detail: "工作区未创建成功", At: at})
+	s.signal(supervisequeue.Signal{Todo: here.ID, Kind: supervisequeue.SigFailed, Key: "1", Detail: "工作区未创建成功", At: at})
+	s.signal(supervisequeue.Signal{Todo: away.ID, Kind: supervisequeue.SigFailed, Key: "1", Detail: "工作区未创建成功", At: at})
 
-	waitFor(t, "the reachable task's message", func() bool { return len(supervisionTo(f, "side1", sigFailed)) == 1 })
-	if n := supervisionTo(f, "side1", sigFailed)[0]; !strings.Contains(n, here.ID) || strings.Contains(n, away.ID) {
+	waitFor(t, "the reachable task's message", func() bool { return len(supervisionTo(f, "side1", supervisequeue.SigFailed)) == 1 })
+	if n := supervisionTo(f, "side1", supervisequeue.SigFailed)[0]; !strings.Contains(n, here.ID) || strings.Contains(n, away.ID) {
 		t.Fatalf("side1's message:\n%s", n)
 	}
 	for range 10 { // the watch's passes
@@ -90,12 +83,10 @@ func TestWithoutAMainConversationOnlyWhatNobodyCanBeToldWaits(t *testing.T) {
 	}
 	b := &s.supervise
 	b.mu.Lock()
-	_, waiting := b.pending[superviseSignal{Todo: away.ID, Kind: sigFailed}.id()]
-	told := b.sent[superviseSignal{Todo: away.ID, Kind: sigFailed}.id()] != ""
+	_, waiting := b.pending[supervisequeue.Signal{Todo: away.ID, Kind: supervisequeue.SigFailed}.ID()]
+	told := b.sent[supervisequeue.Signal{Todo: away.ID, Kind: supervisequeue.SigFailed}.ID()] != ""
 	b.mu.Unlock()
-	if !waiting || told {
-		t.Fatalf("the unreachable task's signal: pending %v, marked told %v; want it waiting, untold", waiting, told)
-	}
+	failSupervisionIf(t, !waiting || told, "the unreachable task's signal: pending %v, marked told %v; want it waiting, untold", waiting, told)
 	if n := f.noticesTo("side2"); len(n) != 0 {
 		t.Fatalf("sent into a conversation that is not there: %q", n)
 	}
@@ -104,8 +95,8 @@ func TestWithoutAMainConversationOnlyWhatNobodyCanBeToldWaits(t *testing.T) {
 	f.known["side2"] = true
 	f.setSessions("server", proto.Session{SessionID: "side1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "side2", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	waitFor(t, "the waiting task's message", func() bool { return len(supervisionTo(f, "side2", sigFailed)) == 1 })
-	if n := supervisionTo(f, "side2", sigFailed)[0]; !strings.Contains(n, away.ID) {
+	waitFor(t, "the waiting task's message", func() bool { return len(supervisionTo(f, "side2", supervisequeue.SigFailed)) == 1 })
+	if n := supervisionTo(f, "side2", supervisequeue.SigFailed)[0]; !strings.Contains(n, away.ID) {
 		t.Fatalf("side2's message:\n%s", n)
 	}
 	b.mu.Lock()
@@ -114,9 +105,7 @@ func TestWithoutAMainConversationOnlyWhatNobodyCanBeToldWaits(t *testing.T) {
 	for range 3 {
 		s.sendDigest(ctx)
 	}
-	if n := logged("no main conversation"); n != 1 {
-		t.Fatalf("no-main lines: %d, want only the first", n)
-	}
+	requireSupervisionEqual(t, logged("no main conversation"), 1, "no-main lines: %d, want only the first")
 }
 
 // With no main conversation set, a worker's signal whose task leader cannot be reached, with no conversation above the
@@ -128,9 +117,7 @@ func TestUnreachableLeaderWithNobodyAboveWaitsWithoutAMainConversation(t *testin
 	todo := startTaskLeader(t, s, f)
 	w := planWorker(t, s, f, nil)
 	setSettings(t, s, func(v *Settings) { v.Main = "" })
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = ""; return true }); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = ""; return true })))
 	// The leader's agent row is released (it was replaced): there is no leader agent to reach.
 	s.todos.mu.Lock()
 	for i := range s.todos.todos[todo.ID].Agents {
@@ -148,19 +135,17 @@ func TestUnreachableLeaderWithNobodyAboveWaitsWithoutAMainConversation(t *testin
 	}
 	f.setSessions("box", proto.Session{SessionID: w.Agents[0].SessionID, MachineID: "box", Cwd: "/code/app", Agent: "claude",
 		Status: proto.StatusDone, State: proto.StateUnread, LastText: "做完了", UpdatedAt: time.Now()})
-	s.signal(superviseSignal{Todo: w.ID, Kind: sigReview, Key: "review@1", Detail: "做完了，等你验收", At: time.Now().Add(-time.Minute)})
+	s.signal(supervisequeue.Signal{Todo: w.ID, Kind: supervisequeue.SigReview, Key: "review@1", Detail: "做完了，等你验收", At: time.Now().Add(-time.Minute)})
 	for range 5 { // the watch's passes
 		s.sendDigest(ctx)
 	}
-	id := superviseSignal{Todo: w.ID, Kind: sigReview}.id()
+	id := supervisequeue.Signal{Todo: w.ID, Kind: supervisequeue.SigReview}.ID()
 	b := &s.supervise
 	b.mu.Lock()
 	_, waiting := b.pending[id]
 	told := b.sent[id] != ""
 	b.mu.Unlock()
-	if !waiting || told {
-		t.Fatalf("the worker's signal: pending %v, marked told %v; want it waiting, untold", waiting, told)
-	}
+	failSupervisionIf(t, !waiting || told, "the worker's signal: pending %v, marked told %v; want it waiting, untold", waiting, told)
 	if n := f.notices(); len(n) != 0 {
 		t.Fatalf("told while nobody could be: %q", n)
 	}

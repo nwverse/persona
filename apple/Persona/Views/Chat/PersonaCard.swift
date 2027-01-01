@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import PersonaWire
+import PersonaExtensionWire
 
 /// The assistant's cards in a reply (docs/extensions/extensions.md「Assistant cards: `persona-view` and `persona-card`」): a ```persona-view block holds a View or one
 /// component, a ```persona-card block (#886, the older way) one card that becomes components by the rules every app
@@ -11,6 +12,7 @@ import PersonaWire
 enum AssistantCardBlock {
     static let viewLanguage = "persona-view"
     static let cardLanguage = "persona-card"
+    private static let decoder = JSONDecoder()
 
     /// The View in a fenced block of `language`, nil when it is not one the app can draw.
     static func parse(language: String?, _ text: String) -> ExtensionView? {
@@ -19,14 +21,14 @@ enum AssistantCardBlock {
         case viewLanguage:
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
             if json["sections"] != nil {
-                guard let v = try? JSONDecoder().decode(ExtensionView.self, from: data), v.drawable else { return nil }
+                guard let v = try? Self.decoder.decode(ExtensionView.self, from: data), v.drawable else { return nil }
                 return v
             }
-            guard json["type"] is String, let c = try? JSONDecoder().decode(ExtensionComponent.self, from: data) else { return nil }
+            guard json["type"] is String, let c = try? Self.decoder.decode(ExtensionComponent.self, from: data) else { return nil }
             let v = ExtensionView(sections: [ExtensionSection(items: [c])])
             return v.drawable ? v : nil
         case cardLanguage:
-            guard let card = try? JSONDecoder().decode(ExtensionPersonaCard.self, from: data) else { return nil }
+            guard let card = try? Self.decoder.decode(ExtensionPersonaCard.self, from: data) else { return nil }
             return card.view()
         default:
             return nil
@@ -40,7 +42,7 @@ enum AssistantCardBlock {
     /// the block does not parse or says nothing, so it stays the code block it is.
     static func words(language: String?, _ text: String) -> CardWords? {
         guard language == cardLanguage, let data = text.data(using: .utf8),
-              let card = try? JSONDecoder().decode(ExtensionPersonaCard.self, from: data) else { return nil }
+              let card = try? Self.decoder.decode(ExtensionPersonaCard.self, from: data) else { return nil }
         let w = card.words()
         return w.title == nil && w.lines.isEmpty ? nil : w
     }

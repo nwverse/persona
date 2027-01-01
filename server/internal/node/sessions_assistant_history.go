@@ -2,8 +2,10 @@ package node
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,34 +21,25 @@ import (
 // waits least (20 s, durablehistory's quietScanTimeout): a stuck runtime costs its own rows, not the whole page.
 const assistantRuntimesTimeout = 12 * time.Second
 
-// assistantSessionsHistory answers sessions.history with assistant:true: the Persona assistant conversations
-// behind the assistant.conversations history window. The default sessions.history
-// lists coding-Agent sessions and deliberately leaves assistant conversations out (claudeHistory skips the
-// assistant projects, codexHistory skips assistant routes); this window lists them across every source with no
-// 7-day / 100-row live bound:
-//
-//   - Claude Code transcripts in this node's own assistant/health project directories (full disk scan);
-//   - Codex assistant rollouts resolved from the node's session state, including files moved to
-//     archived_sessions (the live at-rest scan hard-skips those, sessions_offline.go);
-//   - the assistant-classified rows of every connected runtime that declares caps.history (agy,
-//     antigravity-desktop, dsh-files and later runtimes), with no runtime whitelist.
-//
-// The answer uses the same window/merge/cursor machinery as the Agent history; the manager merges it with the
-// decorated live inventory and applies the extension's visibility rules. after is the caller's cursor key.
-func (n *Node) assistantSessionsHistory(ctx context.Context, q historywire.Query, after *sessionhistory.Key, ownedOnly bool, exclude func(*proto.Session) bool) historywire.Answer {
-	claudeItems, claudeState := n.claudeAssistantHistory(q, ownedOnly)
-	codexItems, codexState := n.codexAssistantHistory(q, ownedOnly)
+// assistantSessionsHistory answers sessions.history with assistant:true across Claude, Codex and history runtimes.
+func (n *Node) assistantSessionsHistory(ctx context.Context, q historywire.Query, after *sessionhistory.Key, ownedOnly bool, exclude func(*proto.Session) bool) (historywire.Answer, error) {
+	claudeItems, claudeState, err := n.claudeAssistantHistory(ctx, q, ownedOnly)
+	if err != nil {
+		return historywire.Answer{}, err
+	}
+	codexItems, codexState, err := n.codexAssistantHistory(ctx, q, ownedOnly)
+	if err != nil {
+		return historywire.Answer{}, err
+	}
 	parts := []sessionhistory.Part[historywire.Row]{sessionhistory.After(claudeItems, after), sessionhistory.After(codexItems, after)}
 	sources := []historywire.SourceState{claudeState, codexState}
-
 	if n.runtimes != nil {
 		ctx, cancel := context.WithTimeout(ctx, assistantRuntimesTimeout)
 		defer cancel()
 		read, states := n.runtimesHistory(ctx, n.runtimes.ready(), q, exclude, n.assistantHistoryRuntimeKeep)
 		parts, sources = append(parts, read...), append(sources, states...)
 	}
-	ans := historyread.Answer(parts, sources, q.Limit)
-	return sessionexec.FinalizeAssistantHistoryAnswer(ans)
+	return sessionexec.FinalizeAssistantHistoryAnswer(historyread.Answer(parts, sources, q.Limit)), nil
 }
 
 // assistantHistoryRuntimeKeep classifies a normalized runtime history row as an assistant conversation.
@@ -55,121 +48,117 @@ func (n *Node) assistantHistoryRuntimeKeep(s *proto.Session) bool {
 }
 
 // claudeAssistantHistory lists every Claude Code transcript in this node's own assistant/health project
-// directories updated in the window, whatever its age or count. The filters mirror scanOffline's assistants
-// category and claudeHistory's scope/ownership checks.
-func (n *Node) claudeAssistantHistory(q historywire.Query, ownedOnly bool) ([]sessionhistory.Item[historywire.Row], historywire.SourceState) {
+// directories updated in the window, whatever its age or count.
+func (n *Node) claudeAssistantHistory(ctx context.Context, q historywire.Query, ownedOnly bool) ([]sessionhistory.Item[historywire.Row], historywire.SourceState, error) {
 	state := historywire.SourceState{Source: historywire.SourceClaude, Honored: true, Complete: true}
-	own := n.lazyOwnPersona()
-	keep := n.keptSessions()
-	var out []sessionhistory.Item[historywire.Row]
+	ownVal := n.ownPersonaOf()
+	own, keep := func() ownPersona { return ownVal }, n.listPolicy.KeepSnapshot()
+	type cand struct {
+		id, path, base string
+		st             os.FileInfo
+	}
+	newest := map[string]cand{} // an older copy in another config directory is the same session
 	for _, p := range n.globProjects("*", "*.jsonl") {
-		id := strings.TrimSuffix(filepath.Base(p), ".jsonl")
-		if !validID(id) {
-			continue
+		if err := ctx.Err(); err != nil {
+			state.Complete = false
+			return nil, state, err
 		}
-		base := filepath.Base(filepath.Dir(p))
-		if !own().assistantProject(base) {
-			continue // another Persona manager's assistant project on this computer (#22961)
+		id, base := strings.TrimSuffix(filepath.Base(p), ".jsonl"), filepath.Base(filepath.Dir(p))
+		if !validID(id) || !ownVal.assistantProject(base) { // another Persona manager's assistant project (#22961)
+			continue
 		}
 		st, err := os.Stat(p)
-		if err != nil {
+		if err != nil || (!q.Since.IsZero() && st.ModTime().Before(q.Since.Truncate(time.Millisecond))) || (ownedOnly && !n.state.OwnsLaunch(id)) {
 			continue
 		}
-		if ownedOnly && !n.state.ownsLaunch(id) {
+		if c, ok := newest[id]; ok && !st.ModTime().After(c.st.ModTime()) {
 			continue
 		}
-		m := n.meta(p, st)
-		updated := lastUsed(m, st)
+		newest[id] = cand{id: id, path: p, base: base, st: st}
+	}
+	out, err := historyread.CollectBounded(ctx, slices.Collect(maps.Values(newest)), 0, func(c cand) (item sessionhistory.Item[historywire.Row], ok bool) {
+		m := n.metaQuick(c.path, c.st)
+		updated := lastUsed(m, c.st)
 		if !q.In(updated) {
-			continue
+			return item, false
 		}
-		cwd := n.assistantHome(id, m.cwd)
+		cwd := n.assistantHome(c.id, m.cwd)
 		if !identity.IsAssistantDir(cwd) && !identity.InSpace(cwd) {
-			if dir := n.assistantDirOfProject(base); dir != "" {
+			if dir := n.assistantDirOfProject(c.base); dir != "" {
 				cwd = dir
 			} else {
 				cwd = identity.AssistantDir(n.home)
 			}
 		}
-		if !n.sessionScopeAllows(cwd) || n.restBlocked(id, cwd, keep) {
-			continue
-		}
-		if n.foreignAssistantRow(id, "", cwd, own) {
-			continue
+		if !n.sessionScopeAllows(cwd) || n.restBlocked(c.id, cwd, keep) || n.foreignAssistantRow(c.id, "", cwd, own) {
+			return item, false
 		}
 		s := proto.Session{
-			SessionID: id, Title: m.title, Cwd: cwd, Status: proto.StatusOffline, Model: m.model,
+			SessionID: c.id, Title: m.title, Cwd: cwd, Status: proto.StatusOffline, Model: m.model,
 			Agent: "claude", AgentSurface: m.surface, LastText: snippet(m.lastText), UpdatedAt: updated,
-			Rev: st.Size(), Assistant: true, Capabilities: &proto.SessionCapabilities{Read: true},
+			Rev: c.st.Size(), Assistant: true, Capabilities: &proto.SessionCapabilities{Read: true},
 		}
 		untitled(&s, m)
-		var r historywire.Row
-		r.Session = s
-		r.Source = historywire.SourceClaude
-		r.ActiveAt = updated
-		out = append(out, n.historyItem(r))
+		return n.historyItem(historywire.Row{Session: s, Source: historywire.SourceClaude, ActiveAt: updated}), true
+	})
+	if err != nil {
+		state.Complete = false
+		return nil, state, err
 	}
-	return sessionhistory.Sorted(out), state
+	return sessionhistory.Sorted(out), state, nil
 }
 
-// codexAssistantHistory lists the Codex assistant conversations resolved from the node's session state and
-// updated in the window, including rollouts the Codex app moved to archived_sessions (marked Archived). It is the
-// uncapped, windowed counterpart of codexAssistantsAtRestIn, which keeps only the last offlineWindow and
-// maxAssistantOffline quiet rows and hard-skips archived paths.
-func (n *Node) codexAssistantHistory(q historywire.Query, ownedOnly bool) ([]sessionhistory.Item[historywire.Row], historywire.SourceState) {
+// codexAssistantHistory lists Codex assistant rollouts resolved from node state (including archived_sessions).
+func (n *Node) codexAssistantHistory(ctx context.Context, q historywire.Query, ownedOnly bool) ([]sessionhistory.Item[historywire.Row], historywire.SourceState, error) {
 	state := historywire.SourceState{Source: historywire.SourceCodex, Honored: true, Complete: true}
-	if n.state == nil || n.codices == nil {
-		return nil, state
+	if n.state == nil || n.codexPool == nil {
+		return nil, state, ctx.Err()
 	}
-	n.state.mu.Lock()
-	cwds := map[string]string{}
-	for id, st := range n.state.Sessions {
-		if validID(id) && (st.Cwd != "" || canRestoreCodexAssistant(st)) {
-			cwds[id] = st.Cwd
-		}
+	cwds, keep, pass := n.state.CodexAssistantCwds(), n.listPolicy.KeepSnapshot(), newListRound()
+	type cand struct {
+		id, cwd, path, home, thread string
+		st                          os.FileInfo
+		archived                    bool
 	}
-	n.state.mu.Unlock()
-	keep := n.keptSessions()
-	pass := newCodexListPass()
-	var out []sessionhistory.Item[historywire.Row]
+	cands := make([]cand, 0, len(cwds))
 	for id, storedCwd := range cwds {
-		cwd := n.resolvedCodexAssistantDir(id, sessionState{Cwd: storedCwd}, pass)
-		if cwd == "" {
+		if err := ctx.Err(); err != nil {
+			state.Complete = false
+			return nil, state, err
+		}
+		cwd := n.resolvedCodexAssistantDir(id, storedCwd, pass.codexFacts())
+		if cwd == "" || (ownedOnly && !n.state.OwnsLaunch(id)) || n.codexBlocked(id) || !n.sessionScopeAllows(cwd) || n.restBlocked(id, cwd, keep) {
 			continue
 		}
-		src, ok := n.codexAssistantResumeSource(id, pass)
-		if !ok || src.path == "" {
+		src, ok := n.codexAssistantResumeSource(id, pass.rolloutFacts())
+		if !ok || src.Path() == "" {
 			continue
 		}
-		path := src.path // the resolved rollout, which may live under archived_sessions
-		st, err := pass.stat(path)
-		if err != nil || !st.Mode().IsRegular() {
+		path := src.Path() // the resolved rollout, which may live under archived_sessions
+		st, err := pass.files().stat(path)
+		if err != nil || !st.Mode().IsRegular() || (!q.Since.IsZero() && st.ModTime().Before(q.Since.Truncate(time.Millisecond))) {
 			continue
 		}
-		archived := filepath.Base(filepath.Dir(path)) == "archived_sessions"
-		m := n.meta(path, st)
-		updated := lastUsed(m, st)
+		cands = append(cands, cand{id, cwd, path, src.Home(), src.Thread(), st, filepath.Base(filepath.Dir(path)) == "archived_sessions"})
+	}
+	out, err := historyread.CollectBounded(ctx, cands, 0, func(c cand) (item sessionhistory.Item[historywire.Row], ok bool) {
+		m := n.metaQuick(c.path, c.st)
+		updated := lastUsed(m, c.st)
 		if !q.In(updated) {
-			continue
-		}
-		if ownedOnly && !n.state.ownsLaunch(id) {
-			continue
-		}
-		if n.codexBlocked(id) || !n.sessionScopeAllows(cwd) || n.restBlocked(id, cwd, keep) {
-			continue
+			return item, false
 		}
 		s := proto.Session{
-			SessionID: id, Title: threadTitle(src.home, src.thread), Cwd: cwd, Status: proto.StatusOffline,
-			Model: m.model, LastText: snippet(m.lastText), UpdatedAt: updated, Rev: st.Size(),
-			AgentName: filepath.Base(src.home), Archived: archived, Assistant: true,
+			SessionID: c.id, Title: threadTitle(c.home, c.thread), Cwd: c.cwd, Status: proto.StatusOffline,
+			Model: m.model, LastText: snippet(m.lastText), UpdatedAt: updated, Rev: c.st.Size(),
+			AgentName: filepath.Base(c.home), Archived: c.archived, Assistant: true,
 			Capabilities: &proto.SessionCapabilities{Read: true},
 		}
 		untitled(&s, m)
-		var r historywire.Row
-		r.Session = s
-		r.Source = historywire.SourceCodex
-		r.ActiveAt = updated
-		out = append(out, n.historyItem(r))
+		return n.historyItem(historywire.Row{Session: s, Source: historywire.SourceCodex, ActiveAt: updated}), true
+	})
+	if err != nil {
+		state.Complete = false
+		return nil, state, err
 	}
-	return sessionhistory.Sorted(out), state
+	return sessionhistory.Sorted(out), state, nil
 }

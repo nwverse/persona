@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 // Regression tests for waiting-count alignment across Overview, Main Chat, To-dos badge, visible direction rows,
 // and the sidebar "Persona chats" section header using synthetic direction fixtures.
+import { showFullSidebar } from "../test/placed-entries";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
@@ -11,6 +12,8 @@ vi.hoisted(() => {
 import { initI18n, t } from "../i18n";
 import { assistantEntries, decisionLaterKey } from "../lib/assistant-entries";
 import { asBackgroundSupervisorCard } from "../lib/background-supervisor";
+import { mainChatCards } from "../lib/main-chat-cards";
+import { stateCount } from "../lib/state-labels";
 import { directUserWaiting, directWaitingCount } from "../lib/direct-waiting";
 import { resetDirectionNames } from "../lib/direction-names";
 import { directionStateName, readDirectionTreeOnce, refreshDirectionTree, resetDirectionTree } from "../lib/direction-tree";
@@ -19,8 +22,10 @@ import { conversationID } from "../lib/ids-wire";
 import { loadPages } from "../lib/lazy-page";
 import { defaultManager, resetManagerChoice } from "../lib/manager-choice";
 import { writeSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
+import { resetLocalEnabledNavPages, restoreLocalEnabledNavPages } from "../lib/sidebar-display";
+import { resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
 import { setRecentCount } from "../lib/sidebar-recent";
-import { cardWithdrawn, connect, dropSession, endInteraction, flushPushes, getState, refresh, refreshAssistant, refreshTodos, reset, subscribe, upsertSession, useStore } from "../lib/store";
+import { cardWithdrawn, connect, dropSession, endInteraction, flushPushes, getState, refresh, refreshAssistant, refreshTodos, reset, saveMutes, subscribe, upsertSession, useStore } from "../lib/store";
 import { taskID, taskManagerID } from "../lib/task-core-wire";
 import { taskDetailToTodoRow, taskSummaryToTodo } from "../lib/todo-domain-wire";
 import type { Todo } from "../lib/todos";
@@ -74,7 +79,9 @@ const flush = async () => {
 };
 
 beforeEach(async () => {
+  showFullSidebar();
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   FakeSocket.last = undefined;
   vi.stubGlobal("WebSocket", FakeSocket);
   writeSidebarConversationTreeEnabled(true);
@@ -202,6 +209,11 @@ describe("sidebar waiting counts and cross-surface agreement", () => {
     if (second) rows.push("task:delivery-second");
     if (live) rows.unshift("agent:studio/worker");
     if (independent) rows.push("task:todo_od_date");
+    // Progressive disclosure: with nothing to list, no empty Needs you capsule is drawn.
+    if (!rows.length) {
+      expect(tray).toBeNull();
+      return;
+    }
     expect(Number(tray?.querySelector("[data-tray-entry-count]")?.textContent ?? 0)).toBe(rows.length);
     await act(async () => tray!.click());
     await flush();
@@ -1706,9 +1718,53 @@ describe("sidebar waiting counts and cross-surface agreement", () => {
     const answers = fetchHub.mock.calls.filter(([url, init]) => String(url) === resolvePath && init?.method === "POST");
     expect(answers.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ allow: true }]);
     expect(host.querySelector(row)).toBeNull();
-    expect(needs.textContent).toBe(needsLabel);
+    expect(host.querySelector('[data-assistant-actionbar] [data-tray-entry="needs"]')).toBeNull();
     expect(badge()).toBeNull();
   }, 60_000); // the first test loads the sidebar's on-demand chunks cold (3–5 s here under load)
+
+  it.each([
+    { listed: true, badge: undefined },
+    { listed: false, badge: "1" },
+  ])("counts a direction's passed-up question once in the sidebar and lists it in Main's tray (direction listed: $listed)", async ({ listed, badge }) => {
+    const lead: Session = { ...conv("garden", "Garden"), state: "needs_you", status: "blocked", pending_interactions: 1 };
+    const question: Interaction = {
+      id: "budget", kind: "question", machine_id: "hub", session_id: "garden", session_title: "Garden", created_at: AT,
+      questions: [{ question: "Which budget?", options: [{ label: "Small" }] }], delegate: { reason: "Only you know." },
+    };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const path = new URL(url, "http://hub.example.com").pathname;
+      if (path === "/api/v1/assistant") return Response.json({
+        machine_id: "hub", main: "main", sidebar_derived_nav: false, leaders: ["garden"], conversations: [conv("main", "Persona"), lead],
+      });
+      if (path === "/api/v1/assistant/directions/tree") return Response.json({
+        directions: [{ id: "main", name: "", secretary: true, tasks: [] }, ...(listed ? [{ id: "garden", name: "Garden", tasks: [] }] : [])], conversations: [],
+      });
+      if (path === "/api/v1/interactions") return Response.json({ interactions: [question] });
+      if (path === "/api/v1/machines") return Response.json({ machines: [{ id: "hub", online: true }] });
+      if (path === "/api/v1/todos") return Response.json({ todos: [] });
+      return Response.json({});
+    }));
+    function MainActionBar() {
+      const ownAsks = useStore((s) => mainChatCards(s.assistant, s.interactions, "main", "hub"));
+      return <AssistantActionBar conversation="main" ownAsks={ownAsks} />;
+    }
+    await act(async () => { await refresh(); await refreshTodos(); });
+    act(() => root.render(<><Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} /><MainActionBar /></>));
+    await flush();
+    expect(host.querySelector('[data-tray-entry="needs"] [data-tray-entry-count]')?.textContent).toBe("1");
+    expect(host.querySelector("[data-main-waiting]")?.getAttribute("data-main-waiting")).toBe(badge);
+    if (listed) expect(host.querySelector('a[href="/persona/garden"]')?.textContent).toContain(stateCount("needs_you", 1));
+    act(() => host.querySelector<HTMLButtonElement>('[data-assistant-actionbar] [data-tray-entry="needs"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-own-ask="budget"]')?.textContent).toContain("Which budget?");
+    // once the direction is muted its card is no longer Main's to count
+    act(() => void saveMutes({ spaces: [], sessions: ["hub/garden"] }));
+    await flush();
+    expect(host.querySelector("[data-main-waiting]")).toBeNull();
+    act(() => void saveMutes({ spaces: [], sessions: [] }));
+    await flush();
+    expect(host.querySelector("[data-main-waiting]")?.getAttribute("data-main-waiting")).toBe(badge);
+  });
 
   it("sums only visible rows in the Persona chats header, excluding hidden directions, main plans, and folded recent rows", async () => {
     setRecentCount(5);
@@ -1785,17 +1841,28 @@ describe("sidebar waiting counts and cross-surface agreement", () => {
 
     act(() => root.render(<SidebarRail route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
+    // 4 anonymous tree tasks + 3 open plans outside visible homes (pMain, folded pVisibleRecent, truncated pTruncatedRecent) => main badge count 7.
     const railMain = [...host.querySelectorAll("[data-sidebar-rail] a")]
-      .find((link) => link.getAttribute("aria-label") === t("sidebar.main_waiting_badge_title", { count: 4 }));
+      .find((link) => link.getAttribute("aria-label") === t("sidebar.main_waiting_badge_title", { count: 7 }));
     expect(railMain).toBeDefined();
-    expect(railMain?.querySelector('[data-state="working"][data-shape="arc"]')).not.toBeNull();
+    // one mark on the 28 px icon (#51485): the waiting dot while something waits, no working arc beside it
+    expect(railMain?.querySelector("[data-rail-waiting]")).not.toBeNull();
+    expect(railMain?.querySelector('[data-state="working"][data-shape="arc"]')).toBeNull();
 
     act(() => { writeSidebarConversationTreeEnabled(false); });
     expect(railMain?.querySelector('[data-state="working"][data-shape="arc"]')).toBeNull();
-    expect(railMain?.getAttribute("aria-label")).not.toBe(t("sidebar.main_waiting_badge_title", { count: 4 }));
+    expect(railMain?.getAttribute("aria-label")).toBe(t("sidebar.main_waiting_badge_title", { count: 3 }));
+    expect(railMain?.getAttribute("aria-label")).not.toBe(t("sidebar.main_waiting_badge_title", { count: 7 }));
   });
 
   it("keeps Overview, Main Chat, To-dos, visible directions, and section header aligned at 1 when 4 internal read-only permission cards are supervisor-held", async () => {
+    restoreLocalEnabledNavPages(["home", "todos"]);
+    setPageShown("home", true);
+    setPageShown("todos", true);
+    onTestFinished(() => {
+      resetLocalEnabledNavPages();
+      resetSidebarPrefs();
+    });
     const conversations: Session[] = [
       conv("main", "Persona", "2026-11-25T10:09:00Z"),
       conv("dir-alpha", "Alpha Direction", "2026-11-25T10:08:00Z"),

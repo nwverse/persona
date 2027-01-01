@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,13 +49,18 @@ type site struct {
 	http *http.Client
 	gate chan struct{} // at most parallel requests at once
 
-	mu    sync.Mutex
-	cache map[string]cached
+	mu            sync.Mutex
+	cache         map[string]cached
+	seq           uint64
+	inFlight      map[string]int
+	fence         map[string]uint64
+	notFoundFence map[string]uint64
 }
 
 type cached struct {
 	body []byte
 	at   time.Time
+	seq  uint64
 }
 
 // reading is what get answers.
@@ -62,11 +69,20 @@ type reading struct {
 	at    time.Time // when it was read from the site
 	live  bool      // this call read it, not the cache
 	stale error     // why an older copy stands in for a failed read
+	seq   uint64    // monotonic fetch sequence for cache/health ordering
 }
 
 func newSite(base string) *site {
 	// The default transport, so the proxy a sandboxed extension is given still applies.
-	return &site{base: base, http: ext.NewSafeHTTPClient(15 * time.Second), gate: make(chan struct{}, parallel), cache: map[string]cached{}}
+	return &site{
+		base:          base,
+		http:          ext.NewSafeHTTPClient(15 * time.Second),
+		gate:          make(chan struct{}, parallel),
+		cache:         map[string]cached{},
+		inFlight:      map[string]int{},
+		fence:         map[string]uint64{},
+		notFoundFence: map[string]uint64{},
+	}
 }
 
 func listPath(endpoint string) string { return "/" + endpoint + ".json" }
@@ -76,23 +92,47 @@ func itemURL(id int64) string         { return fmt.Sprintf("%s/item?id=%d", webB
 // get reads path, from the cache when it is younger than fresh (0 always reads). When the site fails, an older copy
 // stands in and says why in stale, unless the thing is gone or the caller gave up.
 func (s *site) get(ctx context.Context, path string, fresh time.Duration, validate func([]byte) error) (reading, error) {
-	old, had := s.lookup(path)
-	if had && fresh > 0 && time.Since(old.at) < fresh {
-		return reading{body: old.body, at: old.at}, nil
+	if err := ctx.Err(); err != nil {
+		reqErr := requestError(err)
+		if errors.Is(reqErr, context.Canceled) {
+			return reading{}, context.Canceled
+		}
+		return reading{seq: s.nextSeq()}, reqErr
 	}
+	old, had, seq, freshHit := s.startFetch(path, fresh)
+	if freshHit {
+		return reading{body: old.body, at: old.at, seq: old.seq}, nil
+	}
+	defer s.endFetch(path)
 	body, err := s.fetch(ctx, path)
 	if err == nil && validate != nil {
 		err = validate(body)
 	}
 	if err == nil {
 		now := time.Now()
-		s.store(path, body, now)
-		return reading{body: body, at: now, live: true}, nil
+		stored, outcome := s.storeSeq(path, body, now, seq)
+		if outcome == storeSuperseded {
+			return reading{body: stored.body, at: stored.at, live: true, seq: stored.seq}, nil
+		}
+		return reading{body: body, at: now, live: true, seq: seq}, nil
 	}
-	if had && !errors.Is(err, errNotFound) && !errors.Is(err, context.Canceled) {
-		return reading{body: old.body, at: old.at, stale: err}, nil
+	if errors.Is(err, context.Canceled) {
+		return reading{seq: seq}, context.Canceled
 	}
-	return reading{}, err
+	if errors.Is(err, errNotFound) {
+		if newer, ok := s.evictSeq(path, seq); ok {
+			return reading{body: newer.body, at: newer.at, live: true, seq: newer.seq}, nil
+		}
+		return reading{seq: seq}, err
+	}
+	switch fb, outcome := s.fallbackOnError(path, seq, old, had); outcome {
+	case fallbackNewer:
+		return reading{body: fb.body, at: fb.at, live: true, seq: fb.seq}, nil
+	case fallbackStale:
+		return reading{body: fb.body, at: fb.at, stale: err, seq: seq}, nil
+	default:
+		return reading{seq: seq}, err
+	}
 }
 
 func (s *site) fetch(ctx context.Context, path string) ([]byte, error) {
@@ -110,7 +150,10 @@ func (s *site) fetch(ctx context.Context, path string) ([]byte, error) {
 	req.Header.Set("Accept", "application/json")
 	res, err := s.http.Do(req)
 	if err != nil {
-		return nil, requestError(err)
+		if res != nil && res.Body != nil {
+			_ = res.Body.Close()
+		}
+		return nil, requestErrorCtx(ctx, err)
 	}
 	defer res.Body.Close()
 	body, err := ext.ReadBounded(res.Body, answerMost)
@@ -118,6 +161,9 @@ func (s *site) fetch(ctx context.Context, path string) ([]byte, error) {
 		if errors.Is(err, ext.ErrResponseTooLarge) {
 			return nil, errBadAnswer
 		}
+		return nil, requestErrorCtx(ctx, err)
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, requestError(err)
 	}
 	switch {
@@ -133,6 +179,69 @@ func (s *site) fetch(ctx context.Context, path string) ([]byte, error) {
 	return body, nil
 }
 
+var authHeaderSecretRe = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[^\s"'` + "`" + `,;)\]]+`)
+
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
+func scrubTransportText(text string) string {
+	if strings.Contains(text, "://") && strings.Contains(text, "@") {
+		var out strings.Builder
+		out.Grow(len(text))
+		for i := 0; i < len(text); {
+			idx := strings.Index(text[i:], "://")
+			if idx < 0 {
+				out.WriteString(text[i:])
+				break
+			}
+			authStart := i + idx + 3
+			out.WriteString(text[i:authStart])
+			rest := text[authStart:]
+			// Stop only at RFC 3986 authority delimiters (/, ?, #), whitespace,
+			// backslashes, double quotes, and angle brackets so valid userinfo
+			// punctuation such as ', (, ), [, ] before '@' is still redacted.
+			end := strings.IndexAny(rest, "/?#\\ \t\r\n\v\f\"<>")
+			if end < 0 {
+				end = len(rest)
+			}
+			// Preserve an immediately following "scheme://" when two URLs are
+			// separated only by punctuation (e.g. a comma) without whitespace.
+			if end > 0 && end < len(rest) && rest[end-1] == ':' && strings.HasPrefix(rest[end:], "//") {
+				end--
+			}
+			authority := rest[:end]
+			if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+				out.WriteString("[redacted]@")
+				out.WriteString(authority[at+1:])
+				i = authStart + end
+			} else {
+				i = authStart
+			}
+		}
+		text = out.String()
+	}
+	return authHeaderSecretRe.ReplaceAllString(text, "${1} [redacted]")
+}
+
+// requestErrorCtx prefers the caller's context cancellation or deadline over wrapped
+// transport errors (such as net.ErrClosed or io.ErrUnexpectedEOF) before falling back to requestError.
+func requestErrorCtx(ctx context.Context, err error) error {
+	if ctx != nil {
+		switch {
+		case errors.Is(ctx.Err(), context.Canceled):
+			return context.Canceled
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			return errSlow
+		}
+	}
+	return requestError(err)
+}
+
 // requestError says a failed request in words: too slow, the caller gone, or no way there.
 func requestError(err error) error {
 	var neterr net.Error
@@ -142,7 +251,44 @@ func requestError(err error) error {
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &neterr) && neterr.Timeout():
 		return errSlow
 	}
-	return fmt.Errorf("cannot reach Hacker News: %w", err)
+	return &redactedError{msg: "cannot reach Hacker News: " + scrubTransportText(err.Error()), err: err}
+}
+
+func (s *site) nextSeq() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq++
+	return s.seq
+}
+
+func (s *site) startFetch(path string, fresh time.Duration) (old cached, had bool, seq uint64, freshHit bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, had = s.cache[path]
+	if had && fresh > 0 && time.Since(old.at) < fresh {
+		return old, true, old.seq, true
+	}
+	s.seq++
+	if s.inFlight == nil {
+		s.inFlight = map[string]int{}
+	}
+	s.inFlight[path]++
+	return old, had, s.seq, false
+}
+
+func (s *site) endFetch(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inFlight == nil {
+		return
+	}
+	if n := s.inFlight[path] - 1; n > 0 {
+		s.inFlight[path] = n
+		return
+	}
+	delete(s.inFlight, path)
+	delete(s.fence, path)
+	delete(s.notFoundFence, path)
 }
 
 func (s *site) lookup(path string) (cached, bool) {
@@ -152,12 +298,44 @@ func (s *site) lookup(path string) (cached, bool) {
 	return c, ok
 }
 
+type storeOutcome int
+
+const (
+	storeWritten storeOutcome = iota
+	storeSuperseded
+	storeFenced
+)
+
 // store keeps an answer; past cacheEntries the oldest go first.
 func (s *site) store(path string, body []byte, at time.Time) {
+	s.storeSeq(path, body, at, 0)
+}
+
+func (s *site) storeSeq(path string, body []byte, at time.Time, seq uint64) (cached, storeOutcome) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.cache[path] = cached{body: body, at: at}
-	for len(s.cache) > cacheEntries {
+	if s.cache == nil {
+		s.cache = map[string]cached{}
+	}
+	if seq > 0 {
+		if prev, ok := s.cache[path]; ok && prev.seq > seq {
+			return prev, storeSuperseded
+		}
+		if seq < s.fence[path] {
+			return cached{}, storeFenced
+		}
+		if s.inFlight[path] > 0 && seq > s.fence[path] {
+			if s.fence == nil {
+				s.fence = map[string]uint64{}
+			}
+			s.fence[path] = seq
+		}
+	} else if prev, ok := s.cache[path]; ok && prev.at.After(at) {
+		return prev, storeSuperseded
+	}
+	entry := cached{body: body, at: at, seq: seq}
+	s.cache[path] = entry
+	for len(s.cache) > cacheEntries && len(s.cache) > 0 {
 		var oldest string
 		var when time.Time
 		for p, c := range s.cache {
@@ -167,4 +345,55 @@ func (s *site) store(path string, body []byte, at time.Time) {
 		}
 		delete(s.cache, oldest)
 	}
+	return entry, storeWritten
+}
+
+func (s *site) evictSeq(path string, seq uint64) (cached, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if prev, ok := s.cache[path]; ok && prev.seq > seq {
+		return prev, true
+	}
+	if seq < s.fence[path] {
+		return cached{}, false
+	}
+	if s.inFlight[path] > 0 {
+		if seq > s.fence[path] {
+			if s.fence == nil {
+				s.fence = map[string]uint64{}
+			}
+			s.fence[path] = seq
+		}
+		if seq > s.notFoundFence[path] {
+			if s.notFoundFence == nil {
+				s.notFoundFence = map[string]uint64{}
+			}
+			s.notFoundFence[path] = seq
+		}
+	}
+	delete(s.cache, path)
+	return cached{}, false
+}
+
+type fallbackOutcome int
+
+const (
+	fallbackNone fallbackOutcome = iota
+	fallbackNewer
+	fallbackStale
+)
+
+func (s *site) fallbackOnError(path string, seq uint64, old cached, had bool) (cached, fallbackOutcome) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.cache[path]; ok {
+		if cur.seq > seq {
+			return cur, fallbackNewer
+		}
+		return cur, fallbackStale
+	}
+	if had && s.notFoundFence[path] <= old.seq {
+		return old, fallbackStale
+	}
+	return cached{}, fallbackNone
 }

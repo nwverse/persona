@@ -3,6 +3,7 @@ package channelpace
 import (
 	"context"
 	"errors"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -51,11 +52,22 @@ func SameAskOccurrence(a *channel.Ask, ix proto.Interaction) bool {
 // question again (and the answers given before it are kept). Other ask kinds
 // record no per-question progress.
 func RewindLastAnswer(a *channel.Ask) {
-	if a.Kind != proto.IxQuestion || a.Step == 0 || a.Step > len(a.Questions) {
+	if a.Kind != proto.IxQuestion || a.Step <= 0 || a.Step > len(a.Questions) {
 		return
 	}
 	delete(a.Answers, a.Questions[a.Step-1].Question)
 	a.Step--
+}
+
+// takeBack puts back what an answer changes on a, for one that is not kept. Which card a is for stays unwritten: whoever
+// dropped a reads that without the lock.
+func takeBack(a *channel.Ask) (undo func()) {
+	gen := a.OwnerGeneration
+	answers, step, at, text, message := maps.Clone(a.Answers), a.Step, a.At, a.Text, a.MessageID
+	return func() {
+		a.OwnerGeneration = gen
+		a.Answers, a.Step, a.At, a.Text, a.MessageID = answers, step, at, text, message
+	}
 }
 
 // LastBaseCursor picks the tail cursor for a conversation. When the runtime
@@ -130,4 +142,14 @@ func FanOut(parent context.Context, ids []string, send func(ctx context.Context,
 // back (worth trying again).
 func Unreachable(err error) bool {
 	return errors.Is(err, bus.ErrOffline) || errors.Is(err, rpc.ErrClosed) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// ConnectedIM are the connected chat app channels among list that plugins contribute, each as fill returns it.
+func ConnectedIM(list []channel.View, fill func(channel.View) channel.View) (out []channel.View) {
+	for _, v := range list {
+		if v.Source == channel.SourcePlugin && v.Kind == channel.KindIM && v.State == channel.StateConnected {
+			out = append(out, fill(v))
+		}
+	}
+	return out
 }

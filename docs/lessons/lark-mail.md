@@ -2,6 +2,13 @@
 
 Pitfalls, odd behavior and the trade-offs made at the time (originally in `CLAUDE.md`; index in `docs/lessons/README.md`). Put new lessons in the matching section; if none fits, start a new one.
 
+## Feishu mentions across the account and bot APIs
+
+LarkAgentX reports numeric message ids. The bot replies to open-platform message ids, including messages
+sent before it joined. Correlate using the verified sender, group, structured mention, question and Unix
+milliseconds. Inspect the gateway packet status for invitation writes because a decoded protobuf payload
+alone can come from a refused request.
+
 ## Bot HTTP rejections with JSON bodies
 
 A gateway can reject a bot request with valid JSON that omits Feishu's `code`, or even contains `code: 0` (#12643).
@@ -158,6 +165,8 @@ When mainline hides the send button for an empty composer, attachment drafts sti
 - Build a mail server's dial address with `serverAddr`, never `fmt.Sprintf("%s:%d")`: a server set as an IPv6 literal (`2001:db8::1`, with or without brackets) needs brackets before the port; `2001:db8::1:993` is no address, for the dialer or in the `CONNECT` line to the Google proxy.
 - SMTPUTF8 is declared on `MAIL FROM` for the whole envelope, recipients included: a server that implements RFC 6531 refuses a non-ASCII address in `RCPT TO` unless `MAIL FROM` declared it, even when the sender's address is ASCII.
 - Check the capabilities the server advertises before using IMAP extensions: QQ Mail doesn't advertise LIST-EXTENDED and simply never answers a `LIST` with `RETURN`, so you can only wait for the timeout (`docs/extensions/mail.md` ("Known limitations")).
+- A successful keyword search can also return the entire mailbox. For QQ Mail, bypass TEXT for both ASCII and non-ASCII queries. Adding CHARSET alone cannot repair an ignored ASCII filter. Test a body-only decoy, a matching older header and an empty first page with a continuation.
+- A full MIME read can still lose data at the tool boundary. Check both renderings of multipart/alternative and reconstruct each decoded part from its byte offsets, including whitespace and characters crossing page boundaries.
 - A server answering "search succeeded, 0 results" doesn't mean there really are none: 163 returns 0 for any keyword `SEARCH` (`TEXT`, `BODY`, `SUBJECT`, `FROM`, Chinese or English, with or without `CHARSET UTF-8`); only conditions like `ALL` and dates work (tested 2026-11-03). So when a keyword search returns 0, match headers locally (`docs/extensions/mail.md` ("Known limitations")); tests simulate this kind of server with `blindSearch`.
 - 163 is also slow to fetch, slower and more erratic the older the mail: 200 summaries per page, 4 seconds for the newest page, 6 to 20 seconds after that, over 20 seconds for the page around message 1000 (tested 2026-11-03). One IMAP operation gets only 20 seconds (`withConn`), so finding headers and fetching summaries must be done in small batches, with time counted from the start of the operation, connecting included (#858); batches of 500 with time counted from the start of the scan time out.
 - A malformed IMAP `BODYSTRUCTURE` can close the connection mid-batch (#19436). Resume the summary page on a new
@@ -169,7 +178,7 @@ When mainline hides the send button for an empty composer, attachment drafts sti
   rejects the command itself. Test by letting the fake server apply the command before replacing or dropping the
   reply (#16742).
 - A cursor kept by UID must also record UIDVALIDITY: after the server rebuilds / migrates a mailbox, UIDs are renumbered from the start (RFC 3501 2.3.1.1), new mail's UIDs are all smaller than the old cursor, and comparing UIDs alone archives nothing until the new UIDs pass the old maximum.
-  The cursor also can't jump straight to "the max UID of the newest page": if more than a page arrives between two runs, the ones in the middle are never read. The knowledge base's mail archiving (`server/extensions/mail/imap_archive.go`) now records `<account>#v`;
+  The cursor also can't jump straight to "the max UID of the newest page": if more than a page arrives between two runs, the ones in the middle are never read. The knowledge base's mail archiving (`extensions/mail/internal/mail/imap_archive.go`) now records `<account>#v`;
   when a page doesn't reach the old cursor it records the gap (`#f` < UID < `#h`) and fills it page by page; when UIDVALIDITY changes it starts again from the newest page and only takes mail later than the newest archived one (`#t`) (#2633).
 - Resetting the UID cursor alone does not change knowledge-base receipt identity: a reused UID from the same sender can be skipped as already archived. Keep old decimal IDs until a known validity change, then persist a per-inbox epoch and include both that epoch and validity in IDs. The validity distinguishes another change before the first checkpoint is published; the epoch distinguishes later changes after checkpoints. A missing or zero validity cannot prove a change, and an already advanced old cursor cannot recover a lost message. Older writers ignore the epoch and are not safe to mix with the new writer. The existing timestamp filter and newest-page restart remain separate limits.
 - @mentions of me and comments to me in Lark docs / sheets / Base don't go into the IM chat list (there's no "Docs Assistant" chat); they're only in the Lark gateway's document notification center
@@ -397,7 +406,7 @@ clock (`fakeClock` in `server/extensions/lark/larkcli/wake_test.go`), never with
 `POST /open-apis/search/v2/message` gives at most 100 distinct messages of a time window and then answers
 `has_more: false` as if that were all, or repeats hits and refuses page 5 with `1278001 invalid param`. A cursor moved to
 the window's end after the last page skips messages without an error. Treat an answer that reaches the limit as cut off,
-split the window, and save progress per window (`server/internal/modules/lark/larksync/search_messages.go`). A test fake
+split the window, and save progress per window (`server/extensions/lark/syncread/search_messages.go`). A test fake
 that pages through everything it holds hides this: give it the platform's limit.
 
 ## Mail refresh during account deletion (#31852)
@@ -422,3 +431,9 @@ against the same subscription and folder keys. An empty account list must preser
 
 Keep one `ErrMaybeSent` identity from SMTP through the program. Two errors with the same text can take different
 branches in `errors.Is` and drop the Message-ID before the manager records the outcome.
+
+## Bot mentions before joining a group
+
+`PullChatsByIdsRequest` can omit the open chat ID on both sides of a successful invite. Test membership and ID
+availability independently. Keep the numeric IDs for the invitation and require a unique official event or owner
+history match before replying to the original message.

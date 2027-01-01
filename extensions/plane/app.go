@@ -1,14 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 )
@@ -22,42 +27,115 @@ type app struct {
 	workspace string
 	hub       hubNotifier
 	receipts  *writeStore
+	gen       uint64
 	lastOK    time.Time
 	lastErr   error
+	now       func() time.Time
 }
 
 type hubNotifier interface{ Invalidate(string) error }
 
 func newApp() *app { return &app{client: newClient("", ""), receipts: newWriteStore("")} }
 
+func toHubNotifier(hub *ext.Hub) hubNotifier {
+	if hub == nil {
+		return nil
+	}
+	return hub
+}
+
+func (a *app) snapshot() (*client, string, hubNotifier, *writeStore, uint64) {
+	if a == nil {
+		return nil, "", nil, nil, 0
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.client, a.workspace, a.hub, a.receipts, a.gen
+}
+
+func (a *app) install(cli *client, workspace string, hub *ext.Hub, receipts *writeStore) {
+	if a == nil {
+		return
+	}
+	if cli == nil {
+		cli = newClient("", "")
+	}
+	if receipts == nil {
+		receipts = newWriteStore("")
+	}
+	a.mu.Lock()
+	prev := a.client
+	a.gen++
+	a.client = cli
+	a.workspace = workspace
+	a.hub = toHubNotifier(hub)
+	a.receipts = receipts
+	a.lastOK, a.lastErr = time.Time{}, nil
+	a.mu.Unlock()
+	if prev != nil && prev != cli && prev.http != nil {
+		prev.http.CloseIdleConnections()
+	}
+}
+
 func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
+	if a == nil {
+		return nil, errors.New("missing application state")
+	}
+	clearState := func() {
+		a.install(newClient("", ""), "", nil, newWriteStore(""))
+	}
+	if in == nil {
+		clearState()
+		return nil, errors.New("missing initialization parameters")
+	}
 	var cfg struct {
 		InstanceURL   string `json:"instance_url"`
 		WorkspaceSlug string `json:"workspace_slug"`
 	}
+	if rawCfg := bytes.TrimSpace(in.InitializeParams.Config); len(rawCfg) > 0 && !bytes.Equal(rawCfg, []byte("null")) {
+		if err := checkStrictJSONObject(rawCfg, maxArgsBytes, true, false); err != nil {
+			clearState()
+			return nil, errors.New("invalid Plane configuration JSON")
+		}
+	}
 	if err := in.Config(&cfg); err != nil {
+		clearState()
 		return nil, err
 	}
-	if cfg.InstanceURL == "" {
-		cfg.InstanceURL = "https://api.plane.so"
+	apiKey, err := parseAPIKey(in.Secrets["api_key"])
+	if err != nil {
+		clearState()
+		return nil, err
 	}
-	if strings.TrimSpace(in.Secrets["api_key"]) == "" && strings.TrimSpace(cfg.WorkspaceSlug) == "" {
+	rawURL := strings.TrimSpace(cfg.InstanceURL)
+	if rawURL != "" {
+		if _, err := instanceURL(rawURL); err != nil {
+			clearState()
+			return nil, err
+		}
+	}
+	if apiKey == "" && strings.TrimSpace(cfg.WorkspaceSlug) == "" {
+		a.install(newClient("", ""), "", hub, newWriteStore(""))
 		return nil, nil
 	}
-	base, err := instanceURL(cfg.InstanceURL)
+	if rawURL == "" {
+		rawURL = "https://api.plane.so"
+	}
+	base, err := instanceURL(rawURL)
 	if err != nil {
+		clearState()
 		return nil, err
 	}
 	if err := validSlug(cfg.WorkspaceSlug); err != nil {
+		clearState()
 		return nil, err
 	}
 	store, err := openWriteStore(in.Info().DataDir)
 	if err != nil {
+		clearState()
 		return nil, err
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.client, a.workspace, a.hub, a.receipts = newClient(base, in.Secrets["api_key"]), cfg.WorkspaceSlug, hub, store
+	a.install(newClient(base, apiKey), cfg.WorkspaceSlug, hub, store)
 	return nil, nil
 }
 
@@ -74,19 +152,63 @@ func instanceURL(raw string) (string, error) {
 }
 
 func cleanURL(raw string) (*url.URL, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxURLLen || !utf8.ValidString(trimmed) {
 		return nil, errors.New("invalid URL")
 	}
-	if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1")) {
+	if strings.ContainsAny(trimmed, "?#\\") {
+		return nil, errors.New("invalid URL")
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || isBiDiControl(r) {
+			return nil, errors.New("invalid URL")
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil || u.Opaque != "" || u.Host == "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
+		return nil, errors.New("invalid URL")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return nil, errors.New("invalid URL")
+	}
+	if port := u.Port(); port != "" {
+		p, perr := strconv.Atoi(port)
+		if perr != nil || p < 1 || p > 65535 {
+			return nil, errors.New("invalid port")
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+			return nil, errors.New("disallowed network address")
+		}
+	}
+	isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
+	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback) {
 		return nil, errors.New("HTTPS is required")
+	}
+	escapedLower := strings.ToLower(u.EscapedPath())
+	if strings.Contains(escapedLower, "%2f") || strings.Contains(escapedLower, "%5c") || strings.Contains(escapedLower, "%2e") {
+		return nil, errors.New("invalid URL path")
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return nil, errors.New("invalid URL path")
+		}
 	}
 	return u, nil
 }
 
-func (a *app) record(err error) {
+func (a *app) record(gen uint64, err error) {
+	if a == nil || errors.Is(err, context.Canceled) {
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if gen != a.gen {
+		return
+	}
 	if err == nil {
 		a.lastOK, a.lastErr = time.Now(), nil
 	} else {
@@ -95,39 +217,75 @@ func (a *app) record(err error) {
 }
 
 func (a *app) status() map[string]any {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
 	state := "ok"
-	if a.client.token == "" || a.workspace == "" {
+	workspace := ""
+	token := ""
+	var lastOK time.Time
+	var lastErr error
+	if a == nil {
 		state = "not_configured"
-	}
-	out := map[string]any{"state": state, "account": "Plane 工作区 " + a.workspace}
-	if a.lastErr != nil {
-		out["error"] = clipText(a.lastErr.Error(), 200)
+	} else {
+		a.mu.RLock()
+		workspace, lastOK, lastErr = a.workspace, a.lastOK, a.lastErr
 		switch {
-		case errors.Is(a.lastErr, errToken):
+		case a.client == nil:
+			state = "not_configured"
+		case a.client.tokenInvalid:
+			state = "not_signed_in"
+		case a.client.token == "" || a.workspace == "":
+			state = "not_configured"
+		default:
+			token = a.client.token
+		}
+		a.mu.RUnlock()
+	}
+	out := map[string]any{"state": state, "account": "Plane 工作区 " + workspace}
+	if lastErr != nil {
+		out["error"] = clipText(redactSecrets(lastErr.Error(), token), 200)
+		switch {
+		case errors.Is(lastErr, errToken) || errors.Is(lastErr, errInvalidToken):
 			out["state"] = "not_signed_in"
-		case errors.Is(a.lastErr, errRateLimited):
+		case errors.Is(lastErr, errRateLimited):
 			out["state"] = "rate_limited"
 		case state == "ok":
 			out["state"] = "error"
 		}
+	} else if state == "not_signed_in" {
+		out["error"] = errInvalidToken.Error()
 	}
-	if !a.lastOK.IsZero() {
-		out["last_sync"] = a.lastOK
+	if !lastOK.IsZero() {
+		out["last_sync"] = lastOK
 	}
 	return out
 }
 
+type toolsListResult struct {
+	Tools []tool `json:"tools"`
+}
+
+type toolCallResult struct {
+	Text string `json:"text"`
+}
+
 func (a *app) connector(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var in struct {
 		Contribution string          `json:"contribution"`
 		Name         string          `json:"name"`
 		Args         json.RawMessage `json:"args"`
 		RequestID    string          `json:"request_id"`
 	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
+	if len(raw) > maxConnectorParamBytes {
+		return nil, &ext.Error{Code: "invalid", Message: "connector parameters exceed limit"}
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := checkStrictJSONObject(trimmed, maxConnectorParamBytes, true, false); err != nil {
+			return nil, &ext.Error{Code: "invalid", Message: "invalid connector parameters"}
+		}
+		if err := json.Unmarshal(trimmed, &in); err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: "invalid connector parameters"}
 		}
 	}
@@ -138,7 +296,7 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 	case "status":
 		return a.status(), nil
 	case "tools.list":
-		return map[string]any{"tools": readTools}, nil
+		return toolsListResult{Tools: readTools}, nil
 	case "tools.call":
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -146,14 +304,22 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"text": text}, nil
+		return toolCallResult{Text: text}, nil
 	case "actions.list":
-		return map[string]any{"tools": actionTools}, nil
+		return toolsListResult{Tools: actionTools}, nil
 	case "actions.describe":
-		return describeAction(in.Name, in.Args)
+		res, err := describeAction(in.Name, in.Args)
+		if err != nil {
+			return nil, err
+		}
+		c, _, _, _, _ := a.snapshot()
+		if c != nil {
+			res.Summary = redactSecretsMultiline(res.Summary, c.token)
+		}
+		return res, nil
 	case "actions.do":
-		if len(in.RequestID) == 0 || len(in.RequestID) > 128 || strings.TrimSpace(in.RequestID) == "" {
-			return nil, errors.New("actions.do needs a nonempty request_id of at most 128 characters")
+		if err := validRequestID(in.RequestID); err != nil {
+			return nil, err
 		}
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -170,6 +336,9 @@ func main() {
 var about = func() (out struct{ ID, Version string }) {
 	if err := json.Unmarshal(manifest, &out); err != nil {
 		panic(err)
+	}
+	if out.ID == "" || out.Version == "" {
+		panic("invalid embedded extension manifest: missing id or version")
 	}
 	return out
 }()

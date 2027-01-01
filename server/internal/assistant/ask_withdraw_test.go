@@ -12,6 +12,8 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -187,9 +189,7 @@ func TestAskUserWithdrawRejectsCrossOriginAndUserOwnedCards(t *testing.T) {
 		{ID: "ix_agent_q", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, ToolName: "AskUserQuestion", CanCancel: true, Questions: []proto.Question{{Question: "Agent question?"}}, ExpiresAt: time.Now().Add(time.Hour)},
 	}
 	for _, ix := range otherCards {
-		ft.s.fleet.mu.Lock()
-		ft.s.ixMapLocked()[ix.ID] = &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-		ft.s.fleet.mu.Unlock()
+		pendCard(ft.s, cardbooktest.Card{Ix: ix})
 		if _, err := runAskWithdraw(ft.s, "mac", "s1", map[string]any{"interaction_id": ix.ID, "reason": "obsolete"}); err == nil {
 			t.Errorf("withdrawal of %s (%s/%s) succeeded, want rejection", ix.ID, ix.Kind, ix.ToolName)
 		}
@@ -293,7 +293,7 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 			t.Fatalf("invalidation notice leaked raw tool input: %q", notice)
 		}
 		// Running recoverApprovalJournals afterward must not emit a duplicate notice.
-		s2.approvals.Recover(journalPort(s2), context.Background())
+		s2.approvals.RecoverManager(journalPort(s2), taskFailTimeout)
 		f2.mu.Lock()
 		count := 0
 		for _, p := range f2.sends {
@@ -329,7 +329,7 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 
 		s2 := newRestartedService(t, Options{Hub: f2, Store: func() Store { return st }, Logf: testLogf(t), Devices: d2})
 		s2.FleetUp(context.Background())
-		s2.approvals.Recover(journalPort(s2), context.Background())
+		s2.approvals.RecoverManager(journalPort(s2), taskFailTimeout)
 
 		if status, _, _ := st.InteractionOutcome(context.Background(), asked.ID); status != "pending" {
 			t.Fatalf("resumable ask_user status = %q, want pending", status)
@@ -357,7 +357,7 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 			ExpiresAt: time.Now().Add(time.Hour),
 		}
 		done := startPreparedInteraction(t, ft, ix, approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) { return "applied", nil }})
-		if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), ix.ID, "Why?", "owner-restart-summary", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), ix.ID, "Why?", "owner-restart-summary", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		awaitPreparedTest(t, done)
@@ -374,7 +374,7 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 		f2.mu.Unlock()
 
 		restarted := newRestartedService(t, Options{Hub: f2, Store: func() Store { return ft.st }, Logf: testLogf(t), Devices: d2})
-		restarted.approvals.Recover(journalPort(restarted), context.Background())
+		restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 
 		result := waitFakeApprovalResult(t, f2, ix.ID)
 		for _, want := range []string{ix.ID, "Change assistant.load_all_tools from off to on", "nothing was applied", "fresh approval"} {
@@ -400,13 +400,13 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 			ToolInput: json.RawMessage(`{"raw_arg":"MUST_NOT_LEAK"}`),
 			ExpiresAt: time.Now().Add(time.Hour),
 		}
-		ft.s.record(ix)
+		ft.s.Record(ix)
 		// Simulate an older binary's journal entry that had no Summary field.
 		putApprovalJournal(t, ft, approvaldurable.JournalEntry{
 			ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID, UpdatedAt: time.Now().UTC(),
 		})
 
-		ft.s.approvals.Recover(journalPort(ft.s), context.Background())
+		ft.s.approvals.RecoverManager(journalPort(ft.s), taskFailTimeout)
 		result := waitApprovalResult(t, ft, ix.ID)
 		for _, want := range []string{ix.ID, "Enable quiet evening briefing", "nothing was applied", "fresh approval"} {
 			if !strings.Contains(result, want) {
@@ -443,12 +443,12 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				got := safeInteractionSummary(tc.ix)
+				got := cardpolicy.SafeInteractionSummary(tc.ix)
 				if strings.Contains(got, tc.deny) {
-					t.Fatalf("safeInteractionSummary(%s) = %q leaked %q", tc.name, got, tc.deny)
+					t.Fatalf("cardpolicy.SafeInteractionSummary(%s) = %q leaked %q", tc.name, got, tc.deny)
 				}
 				if got == "" {
-					t.Fatalf("safeInteractionSummary(%s) returned empty label", tc.name)
+					t.Fatalf("cardpolicy.SafeInteractionSummary(%s) returned empty label", tc.name)
 				}
 			})
 		}
@@ -460,8 +460,8 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 			{ID: "ix_agent_ask", MachineID: "mac", SessionID: "agent1", Kind: proto.IxQuestion, ToolName: "AskUserQuestion", Questions: []proto.Question{{Question: "Continue?"}}},
 			{ID: "ix_oneshot", MachineID: "mac", SessionID: "", Kind: proto.IxPermission, ToolName: "persona_settings", CanClarify: true},
 		} {
-			if shouldNotifyRestartInvalidated(ix) {
-				t.Errorf("shouldNotifyRestartInvalidated(%s) = true, want false", ix.ID)
+			if cardpolicy.RestartInvalidationNotified(ix) {
+				t.Errorf("cardpolicy.RestartInvalidationNotified(%s) = true, want false", ix.ID)
 			}
 		}
 		if !slices.Contains(toolNames, "ask_user_withdraw") {
@@ -494,8 +494,8 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 			ToolName: "persona_settings", Summary: "Switch default launcher", CanClarify: true,
 			ExpiresAt: time.Now().Add(time.Hour),
 		}
-		ft.s.record(applyingIx)
-		ft.s.record(preClarifyIx)
+		ft.s.Record(applyingIx)
+		ft.s.Record(preClarifyIx)
 		if err := ft.s.approvals.Started(journalPort(ft.s), context.Background(), applyingIx); err != nil {
 			t.Fatal(err)
 		}
@@ -516,8 +516,11 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 
 		s2 := newRestartedService(t, Options{Hub: f2, Store: func() Store { return st }, Logf: testLogf(t), Devices: d2})
 		s2.FleetUp(context.Background())
-		s2.approvals.Recover(journalPort(s2), context.Background())
+		s2.approvals.RecoverManager(journalPort(s2), taskFailTimeout)
 
+		waitFor(t, "the first result", func() bool { return f2.sentTo("s1") == 1 })
+		s2.drainRelays("mac", []proto.Session{{MachineID: "mac", SessionID: "s1", Assistant: true, Status: proto.StatusWorking}}) // the other goes in after this turn
+		s2.drainRelays("mac", []proto.Session{sess})
 		applyingResult := waitFakeApprovalResult(t, f2, applyingIx.ID)
 		for _, want := range []string{applyingIx.ID, "Update morning routine time", "uncertain"} {
 			if !strings.Contains(applyingResult, want) {

@@ -3,16 +3,14 @@ package node
 import (
 	"errors"
 
+	"github.com/nwverse/persona/server/internal/localpath"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
-	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/cmdrules"
+	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// inboxReadOnlyMaxBytes is the root test/script alias of the secgate Layer-0 size bound.
-const inboxReadOnlyMaxBytes = secgate.InboxReadOnlyMaxBytes
 
 // inboxBashHost binds the secgate Inbox read-only Bash core to the authoritative Node
 // environment: home/state directories, symlink resolution, the Node secret-path guard,
@@ -22,9 +20,10 @@ func (n *Node) inboxBashHost() secgate.InboxBashHost {
 	return secgate.NewInboxBashHost(
 		secgate.WithInboxHome(n.home),
 		secgate.WithInboxDir(n.dir),
+		secgate.WithInboxStateDirs(n.workRoots.StateAndWorkDirs(n.home, n.dir), n.workRoots.Err(n.home, n.dir)),
 		secgate.WithInboxRealPath(func(p string) (string, error) {
 			real, err := n.realPath(p)
-			if err != nil && (errors.Is(err, errOffLimits) || errors.Is(err, errTooManyLinks)) {
+			if err != nil && (errors.Is(err, localpath.ErrOffLimits) || errors.Is(err, localpath.ErrTooManyLinks)) {
 				return real, secgate.ErrPathResolutionDenied
 			}
 			return real, err
@@ -37,10 +36,10 @@ func (n *Node) inboxBashHost() secgate.InboxBashHost {
 		secgate.WithInboxSearchCovers(nodeassistant.SearchCovers),
 		secgate.WithInboxGrepReadsCredentials(nodeassistant.GrepReadsCredentials),
 		secgate.WithInboxCredentialName(larkgate.CredentialName),
-		secgate.WithInboxJoinUncleaned(inboxJoinUncleaned),
-		secgate.WithInboxExpandHomeUncleaned(inboxExpandHomeUncleaned),
-		secgate.WithInboxLiteralTildePresent(inboxLiteralTildePresent),
-		secgate.WithInboxOriginalAndResolved(inboxOriginalAndResolved),
+		secgate.WithInboxJoinUncleaned(inboxpolicy.JoinUncleaned),
+		secgate.WithInboxExpandHomeUncleaned(inboxpolicy.ExpandHomeUncleaned),
+		secgate.WithInboxLiteralTildePresent(inboxpolicy.LiteralTildePresent),
+		secgate.WithInboxOriginalAndResolved(inboxpolicy.OriginalAndResolved),
 	)
 }
 
@@ -49,7 +48,7 @@ func (n *Node) inboxBashHost() secgate.InboxBashHost {
 // in server/internal/node/secgate/inbox_readonly_bash.go. This adapter precomputes the
 // Lark gate verdict (the one piece that closes over internal/node/larkgate) into the strong
 // typed secgate.InboxGateVerdict and supplies the Node host.
-func (n *Node) inboxLocalReadOnlyBash(command, cwd, launchCwd string, cfg proto.AssistantLark, v larkVerdict) bool {
+func (n *Node) inboxLocalReadOnlyBash(command, cwd, launchCwd string, cfg proto.AssistantLark, v larkgate.LarkVerdict) bool {
 	clean := len(v.Deny) == 0 && !v.CliWrite && len(v.Unread) == 0 && !v.Unparsed && !v.Dynamic && !v.Unsure
 	allCallsReadOnlyAllowed := true
 	calls := make([]secgate.InboxGateCall, 0, len(v.Calls))
@@ -74,16 +73,4 @@ func (n *Node) inboxReadOnlyLocalCommand(cmd string, args []string, baseCwd stri
 // pathguard climb tests) to the secgate core with the Node host bound.
 func (n *Node) inboxReadOnlyPathAllowed(arg, baseCwd string, recursive bool) bool {
 	return secgate.CheckInboxPathAllowed(n.inboxBashHost(), arg, baseCwd, recursive)
-}
-
-// inboxHelpOrVersionAllowed keeps the root white-box test entry point; the rule itself lives
-// in secgate.
-func inboxHelpOrVersionAllowed(words []string, gates []proto.CommandGate) bool {
-	return secgate.InboxHelpOrVersionAllowed(words, gates)
-}
-
-// inboxSedScriptReadsOnly keeps the root AST test entry point; the allowlist scanner lives
-// in node/larkgateport.
-func inboxSedScriptReadsOnly(code string) bool {
-	return larkgateport.SedScriptReadsOnly(code)
 }

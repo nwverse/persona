@@ -3,7 +3,6 @@ package node
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,10 +13,13 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/secgate/cmdrules"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/voicelint"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
@@ -25,24 +27,18 @@ import (
 // Assistant Bash gate for skill command gates and lark-cli (docs/assistant/assistant.md, #25228).
 // Gated calls follow their rules/risk levels; secret exposure and Inbox limits always deny; other commands pass through.
 
-// larkGate decides an assistant Bash call (see the top of the file); nil leaves it to the usual permission flow.
-func (n *Node) larkGate(ctx context.Context, in hookInput, ix proto.Interaction) (any, error) {
-	var a struct {
-		Command string `json:"command"`
-	}
-	if json.Unmarshal(in.ToolInput, &a) != nil || a.Command == "" {
-		return nil, nil
-	}
-	out, err := n.larkCheckOutcomeWithMode(ctx, string(in.SessionID), in.Cwd, a.Command, ix, in.PermissionMode)
+// larkGate decides command, an assistant Bash call's (see the top of the file); zero leaves it to the usual permission flow.
+func (n *Node) larkGate(ctx context.Context, in hookInput, command string, ix proto.Interaction) (hooks.Decision, error) {
+	out, err := n.larkCheckOutcomeWithMode(ctx, string(in.SessionID), in.Cwd, command, ix, in.PermissionMode)
 	if err != nil || out.decision == "" {
-		return nil, err
+		return hooks.Decision{}, err
 	}
 	if out.decision == "allow" && out.card.Kind != proto.LarkThroughCard {
-		if guest, _, _, _, _ := n.guestSessionInfo(string(in.SessionID), in.Cwd); guest {
-			return nil, nil
+		if guest, _, _, _, _ := n.guests(nil).Resolve(string(in.SessionID), in.Cwd); guest {
+			return hooks.Decision{}, nil
 		}
 	}
-	return preToolDecision(out.decision, out.reason), nil
+	return hooks.ParseDecision(out.decision, out.reason), nil
 }
 
 // larkCheckOutcome carries the full decision details from larkCheckOutcome for callers that apply edited text or
@@ -80,7 +76,7 @@ func (n *Node) larkCheckOutcomeWithMode(ctx context.Context, session, cwd, comma
 		return out, err
 	}
 	mode, _ := n.modesOf(session)
-	if tout, handled, terr := n.taintPivotOutcome(ctx, session, cwd, command, mode, ix); handled || terr != nil {
+	if tout, handled, terr := n.taintPivotOutcome(ctx, session, cwd, command, mode, hooks.SecondCard(ix)); handled || terr != nil {
 		return tout, terr
 	}
 	return out, nil
@@ -98,17 +94,17 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 	if slices.ContainsFunc(cfg.Gates, func(g proto.CommandGate) bool { return g.Auth != nil }) {
 		n.gates() // the proxy goes by this Node's config from now on (a resident node's next connection)
 	}
-	inSpace := n.gates().spaceSession(session) || identity.InSpace(cwd)
+	inSpace := n.gates().SpaceSession(session) || identity.InSpace(cwd)
 	remote := n.isRemoteRuntimeSession(session)
-	guest, _, _, _, _ := n.guestSessionInfo(session, cwd)
+	guest, _, _, _, _ := n.guests(nil).Resolve(session, cwd)
 	restricted := n.taintEnforcesSession(session) || n.isDispatchReadonly(session)
 	confirmWrites := inSpace || remote || guest || restricted
 	mode, _ := n.modesOf(session)
 	origin, launchCwd := n.assistantOriginCwd(session)
 	explicit := false
 	if n.state != nil {
-		st, ok := n.state.get(session)
-		explicit = ok && (st.AppModeExplicit || st.AppMode != "")
+		st, ok := n.state.Get(session)
+		explicit = ok && (st.AppModeExplicit() || st.AppMode() != "")
 	}
 	mode = larkgateport.ResolveHookBypassMode(mode, hookMode, explicit, restricted || remote, guest, origin == originInbox, n.isAssistantSession(session))
 	bypassAssistant := !confirmWrites && mode == proto.ModeBypass && n.isAssistantSession(session)
@@ -125,22 +121,22 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 		!n.assistantLarkInvalid() && n.isAssistantSession(session)
 	writeBoundary := n.fileBoundaryDecision(ctx, session, cwd, "Bash", nil, nil)
 	writeRestricted := writeBoundary.Action() == writeboundary.Confirm || writeBoundary.Action() == writeboundary.Deny
-	downloadOpts := larkDownloadOpts{
+	downloadOpts := larkgate.LarkDownloadOpts{
 		Remote:      remote,
 		RelaxedPath: effectivePolicy.AllowLocalDownloadPaths && access.LocalNonInbox(),
 		Cwd:         cwd,
 		Home:        n.home,
-		StateDirs:   []string{n.dir, identity.DataDir(n.home)},
+		StateDirs:   n.workRoots.StateAndWorkDirs(n.home, n.dir),
 		SecretCheck: n.inboxSecretPathDeniedIn,
 	}
 	// Only bypass reads file-driven read loops and notes through path variables as what they are (#15860): every
 	// other mode keeps the usual reading and its cards.
-	v := larkgate.ClassifyLarkRelaxedWithPolicy(command, cfg.Gates, cwd, n.larkCLIRisk(cfg), n.larkTrustedPATH(cfg), bypass, downloadOpts)
+	v := larkgate.ClassifyLarkRelaxedWithPolicy(command, cfg.Gates, cwd, n.larkCLI().Risk(cfg), n.larkCLI().TrustedPATH(cfg), bypass, downloadOpts)
 	// Also allow verified static read-only inline Python lark-cli scripts in Full Access inside owner Spaces
 	// (without relaxing shell file loops that still require confirmation in Spaces).
 	if !bypass && !restricted && n.isAssistantSession(session) && mode == proto.ModeBypass && inSpace && !remote && !guest && origin != originInbox &&
 		v.Deny == "" && v.Other && v.Unknown && len(v.Calls) == 0 && len(v.Unread) == 0 && larkgate.LarkCLIRe.MatchString(v.AnalysisCommand) {
-		if relaxed := larkgate.ClassifyLarkRelaxedWithPolicy(command, cfg.Gates, cwd, n.larkCLIRisk(cfg), n.larkTrustedPATH(cfg), true, downloadOpts); larkgate.VerifiedCLIReads(cfg.Gates, relaxed) {
+		if relaxed := larkgate.ClassifyLarkRelaxedWithPolicy(command, cfg.Gates, cwd, n.larkCLI().Risk(cfg), n.larkCLI().TrustedPATH(cfg), true, downloadOpts); larkgate.VerifiedCLIReads(cfg.Gates, relaxed) {
 			v = relaxed
 		}
 	}
@@ -151,7 +147,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 	g, write, knownGateWrite := larkgate.GateWriteDepth(cfg.Gates, analysisCommand, 0)
 	// A local CLI query has no proxy backstop. In isolated sessions and
 	// opaque pipelines retain the original unknown-command approval path.
-	if (confirmWrites || origin == originInbox || v.Other || v.Unsure || v.Dynamic || v.Unparsed || v.Unknown) && slices.ContainsFunc(v.Calls, func(c larkCall) bool { return c.LocalQuery }) {
+	if (confirmWrites || origin == originInbox || v.Other || v.Unsure || v.Dynamic || v.Unparsed || v.Unknown) && slices.ContainsFunc(v.Calls, func(c larkgate.LarkCall) bool { return c.LocalQuery }) {
 		v.Other, v.Unknown = true, true
 	}
 	// Custom allow rules are strictly a static safe allowlist: any dynamic/unknown/unparsed/unsure command,
@@ -193,8 +189,8 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 		if larkgate.GateUsagePipeline(command, cfg.Gates, g.Command) {
 			if launchCwd == "" && bypass && n.state != nil {
 				// A local runtime records its assistant directory in session state.
-				st, _ := n.state.get(session)
-				launchCwd = st.Cwd
+				st, _ := n.state.Get(session)
+				launchCwd = st.Cwd()
 			}
 			if n.hasGateUsageWrapper(launchCwd, g) {
 				return larkCheckOutcome{decision: "allow", reason: "读操作"}, nil
@@ -207,14 +203,14 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 	if v.Deny != "" {
 		return larkCheckOutcome{decision: "deny", reason: v.Deny}, nil
 	}
-	if !slices.ContainsFunc(v.Calls, func(c larkCall) bool { return larkgate.LarkDecision(cfg, c) == "deny" }) {
+	if !slices.ContainsFunc(v.Calls, func(c larkgate.LarkCall) bool { return larkgate.LarkDecision(cfg, c) == "deny" }) {
 		if reason, deny := n.docWriteRedirect(ctx, session, cwd, command, ""); deny {
 			return larkCheckOutcome{decision: "deny", reason: reason}, nil
 		}
 	}
 	// Prepared CLI-only scripts defer to actual argv checks. Keep any identified
 	// explicit deny here; other shell-dependent validation belongs to execution.
-	if !writeRestricted && n.larkCLIRuntimeSession(session) && larkCLIOnlyCommand(cfg, v, command) {
+	if !writeRestricted && n.gateOwner().Existing().AsksLarkCLI(session) && larkCLIOnlyCommand(cfg, v, command) {
 		for _, c := range v.Calls {
 			if larkgate.LarkDecision(cfg, c) == "deny" {
 				return larkCheckOutcome{decision: "deny", reason: i18n.T(i18n.From(ctx), "node-larkgate.runtime_denied")}, nil
@@ -235,7 +231,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 	}
 	// classified: every call read off the command and nothing else in it that the gate cannot follow.
 	classified := !v.Unparsed && !v.Unknown && !v.Unsure
-	canBypass := func(c larkCall) bool { return larkgate.LarkCallCanBypass(cfg.Gates, c) }
+	canBypass := func(c larkgate.LarkCall) bool { return larkgate.LarkCallCanBypass(cfg.Gates, c) }
 	for _, c := range v.Calls {
 		decision := larkgate.LarkDecision(cfg, c)
 		if decision == "deny" {
@@ -263,7 +259,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 		classified = classified && canBypass(c)
 	}
 	safe := len(v.Calls) > 0 && classified
-	boundary := slices.ContainsFunc(v.Calls, func(c larkCall) bool { return !canBypass(c) })
+	boundary := slices.ContainsFunc(v.Calls, func(c larkgate.LarkCall) bool { return !canBypass(c) })
 	// Command-family grants apply only to statically bound calls. A message send is an absolute
 	// confirmation boundary: it is never covered by a family and never swept in by Full access.
 	staticBound := !v.Unparsed && !v.Unknown && !v.Unsure
@@ -332,7 +328,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 		hasUserMessageSend, v.SuspectOutbound, write, boundary, len(v.Unread) > 0, larkgate.VerifiedCLIReads(cfg.Gates, v), larkgate.LarkCLIRe.MatchString(analysisCommand),
 	)); allow {
 		if grantCalls {
-			n.grantGateCalls(snapshot, cfg, session, v.Calls, proto.LarkLetThrough{Kind: proto.LarkThroughBypass})
+			n.gates().Issue(snapshot, session, v.Calls, proto.LarkLetThrough{Kind: proto.LarkThroughBypass}, time.Now())
 		}
 		n.observeCLIWrites(session, cfg.Gates, v.Calls)
 		return larkCheckOutcome{decision: "allow", reason: reason}, nil
@@ -365,7 +361,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 		case proto.CommandGateActionAllow:
 			n.observeCLIWrites(session, cfg.Gates, v.Calls)
 			if grant {
-				n.grantGateCalls(snapshot, cfg, session, v.Calls, proto.LarkLetThrough{Kind: proto.LarkThroughBypass})
+				n.gates().Issue(snapshot, session, v.Calls, proto.LarkLetThrough{Kind: proto.LarkThroughBypass}, time.Now())
 				return larkCheckOutcome{decision: "allow", reason: "Full access allows this command."}, nil
 			}
 			return larkCheckOutcome{decision: "allow", reason: "Conversation permission mode allows these classified calls."}, nil
@@ -386,6 +382,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 			ix.WriteOperation = knownGateWrite || slices.ContainsFunc(v.Calls, larkgate.LarkKnownWrite)
 			ix.OutwardWrite = larkgate.WholeCommandOutwardWrite(cfg.Gates, v, write, title)
 			ix.MessagePreview = n.larkMessagePreviewForVerdict(ctx, cfg, v)
+			larkgate.EnforceOutboundPreviewReviewFloor(&ix)
 			larkgate.DescribeLarkDownloadApproval(&ix, cfg.Gates, v, command, write, i18n.From(ctx))
 			if familyScope && !confirmWrites {
 				ix.FamilyKeys = larkgate.LarkFamilyKeys(v.Calls, staticBound)
@@ -400,7 +397,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 			access.InboxReadOnly() &&
 			!n.assistantLarkInvalid() &&
 			cuaBashVerdict(ctx, command) == "" &&
-			opBashVerdict(command) == "" &&
+			secrets.OpRefusal(command) == "" &&
 			n.inboxLocalReadOnlyBash(command, cwd, launchCwd, cfg, v) {
 			return larkCheckOutcome{decision: "allow", reason: "读操作"}, nil
 		}
@@ -411,8 +408,8 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 	// not the directory the hook says: that is where the model's last `cd` left it. A hook directory in a space
 	// (the space's own or one inside it, identity.InSpace) counts too, so a mix-up can only ask more.
 	// ask: the calls to confirm on the phone; covered: those "Always allow for this session" covers. Once let through
-	// here, the gate proxy lets each go once (gateproxy.go).
-	var ask, covered, bypassed []larkCall
+	// here, the gate proxy lets each go once (larkgate.Proxy).
+	var ask, covered, bypassed []larkgate.LarkCall
 	for _, c := range v.Calls {
 		decision := larkgate.LarkDecision(cfg, c)
 		if decision != "allow" && decision != "deny" && mode == proto.ModeBypass &&
@@ -428,7 +425,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 			return larkCheckOutcome{decision: "deny", reason: "这个操作按配置不允许（" + c.Method + " " + c.Path + "）。"}, nil
 		case "allow":
 		default:
-			if confirmWrites || c.IsCLIResourceDownload() || n.isAssistantSession(session) || larkgate.LarkCallHasVoiceHardBlocks(cfg, c) || !n.larkAlways(session, larkgate.LarkPattern(c)) {
+			if confirmWrites || c.IsCLIResourceDownload() || n.isAssistantSession(session) || larkgate.LarkCallHasVoiceHardBlocks(cfg, c) || !n.gateAlways.Covers(session, larkgate.LarkPattern(c)) {
 				ask = append(ask, c)
 			} else {
 				covered = append(covered, c)
@@ -436,8 +433,8 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 		}
 	}
 	if len(ask) == 0 {
-		n.grantGateCalls(snapshot, cfg, session, bypassed, proto.LarkLetThrough{Kind: proto.LarkThroughBypass})
-		n.grantGateCalls(snapshot, cfg, session, covered, proto.LarkLetThrough{Kind: proto.LarkThroughAlways}) // "Always allow for this session" covers them
+		n.gates().Issue(snapshot, session, bypassed, proto.LarkLetThrough{Kind: proto.LarkThroughBypass}, time.Now())
+		n.gates().Issue(snapshot, session, covered, proto.LarkLetThrough{Kind: proto.LarkThroughAlways}, time.Now()) // "Always allow for this session" covers them
 		if v.Unsure && !bypass {
 			return larkCheckOutcome{}, nil // reads, but $(…) could run anything: the usual flow asks about the whole command
 		}
@@ -460,7 +457,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 	if ix.GatedCommand.Risk == proto.GatedCommandUnknown {
 		ix.Summary = larkgate.GatedCommandFallback(lang, ix.GatedCommand, command)
 	} else {
-		contexts := n.larkCardContexts(ctx, cfg, ask)
+		contexts := larkgate.LarkCardContexts(ctx, n, cfg, ask)
 		ix.Summary = larkgate.LarkSummaryWithContext(cfg.Gates, ask, contexts, lang)
 		if larkgate.LarkPreviewVerdictEligible(v) && len(ask) == 1 && ask[0].Gate == v.Calls[0].Gate && larkgate.LarkPreviewCallStatic(ask[0]) {
 			ix.MessagePreview = larkgate.LarkMessagePreviewForCalls(cfg, ask, contexts)
@@ -468,8 +465,8 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 	}
 	ix.WriteOperation = slices.ContainsFunc(ask, larkgate.LarkKnownWrite)
 	remember := ask
-	if confirmWrites || bypass || slices.ContainsFunc(ask, larkCall.IsCLIResourceDownload) ||
-		slices.ContainsFunc(ask, func(c larkCall) bool { return larkgate.LarkCallHasVoiceHardBlocks(cfg, c) }) {
+	if confirmWrites || bypass || slices.ContainsFunc(ask, larkgate.LarkCall.IsCLIResourceDownload) ||
+		slices.ContainsFunc(ask, func(c larkgate.LarkCall) bool { return larkgate.LarkCallHasVoiceHardBlocks(cfg, c) }) {
 		// The download's destination is a flag, outside the route-based remembered scope; hard-blocked drafts never cache Always.
 		remember = nil
 	} else {
@@ -492,7 +489,8 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 	if familyScope && !confirmWrites {
 		ix.FamilyKeys = larkgate.LarkFamilyKeys(ask, staticBound)
 	}
-	ix.OutwardWrite = slices.ContainsFunc(ask, func(c larkCall) bool { return larkgate.LarkCallOutwardWrite(cfg.Gates, c) })
+	ix.OutwardWrite = slices.ContainsFunc(ask, func(c larkgate.LarkCall) bool { return larkgate.LarkCallOutwardWrite(cfg.Gates, c) })
+	larkgate.EnforceOutboundPreviewReviewFloor(&ix)
 	larkgate.DescribeLarkDownloadApproval(&ix, cfg.Gates, v, command, false, lang)
 	out, err := n.confirmLark(ctx, session, ix, remember, confirmWrites, cfg.OutboundVoiceGate == proto.OutboundVoiceGateModeStrict, ix.ToolName)
 	if out.decision == "allow" {
@@ -503,15 +501,15 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 		if ix.EditableText == "" || out.editedText == "" || out.editedText == ix.EditableText {
 			if ix.EditableText != "" && out.editedText != "" && out.editedText == ix.EditableText && out.editedFrom != "" &&
 				len(ask) == 1 && !ask[0].CLI && ask[0].Gate >= 0 && ask[0].Gate < len(cfg.Gates) && cfg.Gates[ask[0].Gate].Auth != nil {
-				if err := n.grantEdited(snapshot, cfg, session, ask[0], nil, out.card); err != nil {
+				if err := n.gates().IssueEdited(snapshot, session, ask[0], nil, out.card, time.Now()); err != nil {
 					return larkCheckOutcome{decision: "deny", reason: err.Error()}, nil
 				}
 			} else {
-				n.grantGateCalls(snapshot, cfg, session, ask, out.card)
+				n.gates().Issue(snapshot, session, ask, out.card, time.Now())
 			}
 		}
-		n.grantGateCalls(snapshot, cfg, session, bypassed, proto.LarkLetThrough{Kind: proto.LarkThroughBypass})
-		n.grantGateCalls(snapshot, cfg, session, covered, proto.LarkLetThrough{Kind: proto.LarkThroughAlways})
+		n.gates().Issue(snapshot, session, bypassed, proto.LarkLetThrough{Kind: proto.LarkThroughBypass}, time.Now())
+		n.gates().Issue(snapshot, session, covered, proto.LarkLetThrough{Kind: proto.LarkThroughAlways}, time.Now())
 		n.observeCLIWrites(session, cfg.Gates, v.Calls)
 	}
 	return out, err
@@ -520,7 +518,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 // confirmCustomRule raises a confirmation card for a matched custom command_gate rule with action "confirm".
 // When the command also contains parsed gated calls that require one-use proxy grants, it mints grants upon
 // approval (respecting the editable_text guard so edited sends only mint their rewritten grant).
-func (n *Node) confirmCustomRule(ctx context.Context, snapshot execpolicy.Snapshot, cfg proto.AssistantLark, session string, ix proto.Interaction, v larkVerdict, command, analysisCommand string, g proto.CommandGate, write, knownGateWrite, confirmWrites bool, rule proto.CommandGateRule) (larkCheckOutcome, error) {
+func (n *Node) confirmCustomRule(ctx context.Context, snapshot execpolicy.Snapshot, cfg proto.AssistantLark, session string, ix proto.Interaction, v larkgate.LarkVerdict, command, analysisCommand string, g proto.CommandGate, write, knownGateWrite, confirmWrites bool, rule proto.CommandGateRule) (larkCheckOutcome, error) {
 	lang := i18n.From(ctx)
 	ix.Kind = proto.IxPermission
 	ix.AlwaysKeys = nil
@@ -536,6 +534,7 @@ func (n *Node) confirmCustomRule(ctx context.Context, snapshot execpolicy.Snapsh
 	ix.WriteOperation = knownGateWrite || slices.ContainsFunc(v.Calls, larkgate.LarkKnownWrite)
 	ix.OutwardWrite = larkgate.WholeCommandOutwardWrite(cfg.Gates, v, write, title)
 	ix.MessagePreview = n.larkMessagePreviewForVerdict(ctx, cfg, v)
+	larkgate.EnforceOutboundPreviewReviewFloor(&ix)
 	out, err := n.confirmLark(ctx, session, ix, nil, confirmWrites, cfg.OutboundVoiceGate == proto.OutboundVoiceGateModeStrict, title)
 	if err != nil || out.decision != "allow" {
 		return out, err
@@ -543,11 +542,11 @@ func (n *Node) confirmCustomRule(ctx context.Context, snapshot execpolicy.Snapsh
 	if len(v.Calls) > 0 && (ix.EditableText == "" || out.editedText == "" || out.editedText == ix.EditableText) {
 		if ix.EditableText != "" && out.editedText != "" && out.editedText == ix.EditableText && out.editedFrom != "" &&
 			len(v.Calls) == 1 && !v.Calls[0].CLI && v.Calls[0].Gate >= 0 && v.Calls[0].Gate < len(cfg.Gates) && cfg.Gates[v.Calls[0].Gate].Auth != nil {
-			if err := n.grantEdited(snapshot, cfg, session, v.Calls[0], nil, out.card); err != nil {
+			if err := n.gates().IssueEdited(snapshot, session, v.Calls[0], nil, out.card, time.Now()); err != nil {
 				return larkCheckOutcome{decision: "deny", reason: err.Error()}, nil
 			}
 		} else {
-			n.grantGateCalls(snapshot, cfg, session, v.Calls, out.card)
+			n.gates().Issue(snapshot, session, v.Calls, out.card, time.Now())
 		}
 	}
 	n.observeCLIWrites(session, cfg.Gates, v.Calls)
@@ -555,19 +554,22 @@ func (n *Node) confirmCustomRule(ctx context.Context, snapshot execpolicy.Snapsh
 }
 
 func (n *Node) docPreparePermAllowed(ctx context.Context, sid, cwd string) bool {
-	if n.peer == nil || webBundleSessionReserved(sid) || n.isRoundFork(sid) || isAgyDesktopSessionID(sid) || n.isVisitorSession(sid) || n.isRouterSession(sid) {
+	if n.peer == nil || webBundleSessionReserved(sid) || n.processes.RoundParent(n.state, sid) != "" || isAgyDesktopSessionID(sid) || n.sessionFlags().Visitor(sid) || n.sessionFlags().Router(sid) {
 		return false
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(sid); ok && st.EngineRuntime == agyDesktopRuntimeID {
+		if st, ok := n.state.Get(sid); ok && st.EngineRuntime() == agyDesktopRuntimeID {
 			return false
 		}
 	}
-	n.mu.Lock()
-	proc := n.processes.Session(sid)
-	n.mu.Unlock()
-	guest, _, _, _, _ := n.guestSessionInfo(sid, cwd)
-	return !guest && (proc == nil || proc.toolSet == "") && n.localToolVisibleThrough(ctx, n.canonicalAssistantSession(sid), larkgateport.OutboundDocPrepareToolName, larkgateport.OutboundDocPrepareToolName)
+	toolSet := ""
+	if ref, ok := n.Assistants().Current(sid); ok {
+		if idn, _ := n.Assistants().Read(ref); idn.ToolSet != "" {
+			toolSet = idn.ToolSet
+		}
+	}
+	guest, _, _, _, _ := n.guests(nil).Resolve(sid, cwd)
+	return !guest && toolSet == "" && n.localToolVisibleThrough(ctx, n.canonicalAssistantSession(sid), larkgateport.OutboundDocPrepareToolName, larkgateport.OutboundDocPrepareToolName)
 }
 
 func (n *Node) docWriteRedirect(ctx context.Context, sid, cwd, command string, actionID proto.OutboundActionID) (string, bool) {
@@ -581,8 +583,8 @@ func (n *Node) docWriteRedirect(ctx context.Context, sid, cwd, command string, a
 	return larkgateport.UncoveredDocWriteRedirectMessage(), true
 }
 
-func (n *Node) observeCLIWrites(session string, gates []proto.CommandGate, calls []larkCall) {
-	if n.larkCLIRuntimeSession(session) {
+func (n *Node) observeCLIWrites(session string, gates []proto.CommandGate, calls []larkgate.LarkCall) {
+	if n.gateOwner().Existing().AsksLarkCLI(session) {
 		return
 	}
 	for _, c := range calls {
@@ -592,27 +594,12 @@ func (n *Node) observeCLIWrites(session string, gates []proto.CommandGate, calls
 	}
 }
 
-// grantGateCalls lets calls larkCheck let through for session go once through the gate proxy: those of gates with
-// Auth (lark-cli and the others carry their own credentials). through is how they were let through, which the proxy
-// tells the manager once the API has taken one (the sent-as-user ledger).
-
-func (n *Node) grantGateCalls(snapshot execpolicy.Snapshot, cfg proto.AssistantLark, session string, calls []larkCall, through proto.LarkLetThrough) {
-	for _, c := range calls {
-		if c.QueryUnknown {
-			continue // rule-allowed calls need no grant; larkCheck refused every confirmation-required unknown query
-		}
-		if !c.CLI && c.Gate >= 0 && c.Gate < len(cfg.Gates) && cfg.Gates[c.Gate].Auth != nil {
-			n.gates().issue(snapshot, cfg.Gates[c.Gate], session, c, through, time.Now())
-		}
-	}
-}
-
 // confirmLark asks the phone after larkCheck has applied the permission mode and action classification.
 // Always grants cover routes, not whole commands. title is what the card names as the place it acts on, for the
 // reason a refusal gives the model ("" for a card that names none).
 // When it allows, card is how: the card, with who answered it, or that "Always allow" covered it (the manager's
 // answer says it kept one).
-func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interaction, ask []larkCall, confirmWrites, voiceGateStrict bool, title string) (larkCheckOutcome, error) {
+func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interaction, ask []larkgate.LarkCall, confirmWrites, voiceGateStrict bool, title string) (larkCheckOutcome, error) {
 	if confirmWrites {
 		ix.AlwaysKeys, ix.FamilyKeys = nil, nil
 	}
@@ -660,7 +647,7 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 	hasVoiceHardBlocks := ix.HasVoiceLintHardBlocks() || (voiceGateStrict && ix.EditableText != "" && len(voicelint.LintMessage(ix.EditableText, voicelint.WithHardBlocksOnly()).HardBlocks) > 0)
 	if res.Always && !confirmWrites && !hasVoiceHardBlocks && !n.isAssistantSession(session) {
 		for _, c := range ask {
-			n.rememberLarkAlways(session, larkgate.LarkPattern(c))
+			n.gateAlways.Remember(session, larkgate.LarkPattern(c))
 		}
 	}
 	approvalID := ix.ID
@@ -693,27 +680,6 @@ func (n *Node) confirmLark(ctx context.Context, session string, ix proto.Interac
 	}, nil
 }
 
-func preToolDecision(decision, reason string) any {
-	return map[string]any{"hookSpecificOutput": map[string]any{
-		"hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": reason,
-	}}
-}
-
-func (n *Node) larkAlways(session, pattern string) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.larkAllowed[session+" "+pattern]
-}
-
-func (n *Node) rememberLarkAlways(session, pattern string) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.larkAllowed == nil {
-		n.larkAllowed = map[string]bool{}
-	}
-	n.larkAllowed[session+" "+pattern] = true
-}
-
 // assistantLark asks the hub for the assistant's Lark config (gate rules, lark-cli, plugins' command gates), at
 // most once a minute (it may change). An ordinary refresh outage keeps the last good config; an explicit invalidation or
 // transport replacement instead leaves deny-only metadata until pullAssistantLark commits a fresh response.
@@ -729,12 +695,7 @@ func (n *Node) assistantLarkKnown(ctx context.Context) (proto.AssistantLark, boo
 }
 
 func (n *Node) policySnapshot(ctx context.Context) execpolicy.Snapshot {
-	n.observeAssistantLarkTransport()
-	snap := n.policy.Snapshot()
-	if time.Since(snap.FetchedAt()) < time.Minute || n.peer == nil {
-		return snap
-	}
-	return n.pullPolicy(ctx)
+	return n.pullPolicyWithAge(ctx, time.Minute)
 }
 
 // pullAssistantLark commits a response only at the generation at which its call started. An invalidation during the
@@ -745,78 +706,40 @@ func (n *Node) pullAssistantLark(ctx context.Context) proto.AssistantLark {
 }
 
 func (n *Node) pullPolicy(ctx context.Context) execpolicy.Snapshot {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	for attempt := 0; attempt < 2; attempt++ {
-		before := n.policy.Snapshot()
-		if n.peer == nil {
-			return before
-		}
-		var cfg proto.AssistantLark
-		err := n.peer.Call(ctx, "assistant.lark", struct{}{}, &cfg)
-		n.observeAssistantLarkTransport()
-		if err != nil {
-			current := n.policy.Snapshot()
-			if attempt == 0 && current.Generation() != before.Generation() {
-				continue
-			}
-			n.logf("assistant: Feishu gate config from hub: %v", err)
-			return current
-		}
-		relayGates(&cfg)
-		snap, changed, ok := n.policy.Publish(before, cfg, time.Now())
-		if !ok {
-			if attempt == 0 {
-				continue
-			}
-			return snap
-		}
-		policy, generation, _ := snap.Boundary()
-		n.recordWriteBoundary(policy, snap.Sequence())
-		if changed {
-			go n.refreshRuntimeWriteProfiles(policy, generation)
-		}
+	return n.pullPolicyWithAge(ctx, 0)
+}
+
+func (n *Node) pullPolicyWithAge(ctx context.Context, maxAge time.Duration) execpolicy.Snapshot {
+	n.observeAssistantLarkTransport()
+	if snap := n.policy.Snapshot(); (maxAge > 0 && snap.Fresh(maxAge)) || n.peer == nil {
 		return snap
 	}
-	panic("unreachable")
-}
-
-// gateRefreshInterval: how often gatePolicy asks the hub again when a gate's address is missing.
-const gateRefreshInterval = 2 * time.Second
-
-// gatePolicy is assistantLark for a request at a gate's address: when the config has no such gate, or its
-// address is not in its environment yet (a gate added or re-configured on the hub after the process started), the hub is
-// asked again at most every gateRefreshInterval instead of waiting out assistantLark's minute (#13540).
-func (n *Node) gatePolicy(ctx context.Context, command string) execpolicy.Snapshot {
-	snapshot := n.policySnapshot(ctx)
-	cfg := snapshot.Config()
-	missing := command == ""
-	for i := range cfg.Gates {
-		g := cfg.Gates[i]
-		if g.Command != command {
-			continue
-		}
-		missing = !g.Relay && g.Env[g.BaseEnv] == ""
-		break
-	}
-	if !missing || n.peer == nil {
-		return snapshot
-	}
-	// Both the last success and the last attempt throttle it, so an outage does not call the hub on every gate request.
-	if !n.policy.BeginRefresh(time.Now(), gateRefreshInterval) {
-		return snapshot
-	}
-	return n.pullPolicy(ctx)
-}
-
-// relayGates makes each relayed gate (proto.CommandGate.Relay, #12904) one the gate proxy stands in for: an Auth of
-// its own (no header: the manager puts the credentials on the call), so that everything that holds a gate with Auth to
-// the proxy (larkgate.go, larkgate_env.go, gateproxy.go) holds this one too. Its socket and token stay out of the
-// assistant's process (larkgate_env.go).
-func relayGates(cfg *proto.AssistantLark) {
-	for i := range cfg.Gates {
-		if g := &cfg.Gates[i]; g.Relay && g.BaseEnv != "" && g.Auth == nil {
-			g.Auth = &proto.GateAuth{}
-		}
-	}
+	return execpolicy.Refresh(ctx, &n.policy, 10*time.Second, maxAge,
+		func() (*rpc.Peer, uint64, bool, bool) {
+			peer := n.peer
+			if peer == nil {
+				return nil, 0, false, false
+			}
+			n.observeAssistantLarkTransport()
+			epoch, live := peer.TransportEpoch()
+			return peer, epoch, live, true
+		},
+		func(callCtx context.Context, peer *rpc.Peer) (proto.AssistantLark, error) {
+			var cfg proto.AssistantLark
+			if err := peer.Call(callCtx, "assistant.lark", struct{}{}, &cfg); err != nil {
+				return proto.AssistantLark{}, err
+			}
+			larkgate.RelayGates(&cfg)
+			return cfg, nil
+		},
+		n.observeAssistantLarkTransport,
+		func(snap execpolicy.Snapshot, changed bool) {
+			policy, generation, _ := snap.Boundary()
+			n.recordWriteBoundary(policy, snap.Sequence())
+			if changed {
+				go n.refreshRuntimeWriteProfiles(policy, generation)
+			}
+		},
+		func(err error) { n.logf("assistant: Feishu gate config from hub: %v", err) },
+	)
 }

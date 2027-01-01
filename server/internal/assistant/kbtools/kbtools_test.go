@@ -38,7 +38,7 @@ type fakeHost struct {
 	asked []string
 }
 
-func newHost(t *testing.T) *fakeHost {
+func newHost(t testing.TB) *fakeHost {
 	t.Helper()
 	st, err := kb.NewStore(t.TempDir())
 	if err != nil {
@@ -662,7 +662,7 @@ func TestKBToolErrors(t *testing.T) {
 
 // A conversation that writes to other people finds only the facts and commitments of a person's profile: kb_search
 // passes over the private lines, so they do not take up its limit. (What kb_get shows such a conversation of a
-// profile is the root's to cut, outward_reader.go.) The owner's own conversations find them all.
+// profile is the root's to cut, guest.go.) The owner's own conversations find them all.
 func TestKBSearchPrivateProfileForAnOutwardReader(t *testing.T) {
 	h := newHost(t)
 	ctx := context.Background()

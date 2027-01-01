@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -172,6 +173,34 @@ func Within(p, dir string) bool {
 	return p == dir || strings.HasPrefix(p, dir+string(filepath.Separator))
 }
 
+// MatchesWorkspace reports whether cwd is root or lies inside root, normalizing
+// Windows verbatim prefixes, slash direction, and case while preserving realPath
+// resolution on Unix filesystems.
+func MatchesWorkspace(cwd, root string) bool {
+	cwd = localpath.StripWinExtendedPath(cwd)
+	root = localpath.StripWinExtendedPath(root)
+	if cwd == "" || root == "" {
+		return false
+	}
+	if proto.WindowsPath(cwd) && proto.WindowsPath(root) {
+		cwdKey, rootKey := proto.NodeKey(cwd), proto.NodeKey(root)
+		if cwdKey == rootKey {
+			return true
+		}
+		prefix := rootKey
+		if !strings.HasSuffix(prefix, `\`) {
+			prefix += `\`
+		}
+		if strings.HasPrefix(cwdKey, prefix) {
+			return true
+		}
+	}
+	if managedworkspace.SamePath(cwd, root) {
+		return true
+	}
+	return Within(realPath(filepath.Clean(cwd)), realPath(root))
+}
+
 // CreateFixedWorktree leaves native host creation intact. When the node is
 // responsible for Git and opening a terminal, persist the checkout first.
 func (n *Service) CreateFixedWorktree(ctx context.Context, h host.Host, workspace string, repo Repo, in WorktreeCreateParams) (proto.WorktreeCreateResult, error) {
@@ -192,7 +221,7 @@ func (n *Service) CreateFixedWorktree(ctx context.Context, h host.Host, workspac
 		}
 		return result, err
 	}
-	checkoutOnly := in.OpenWorkspace != nil && !*in.OpenWorkspace
+	checkoutOnly := in.OpenWorkspace == proto.BoolFalse
 	w, native := h.(host.Worktreer)
 	if checkoutOnly || native && w.CanWorktree() && nativeWorktreeSource(h, workspace, repo) {
 		return n.CreateWorktreeOnce(ctx, in, checkoutOnly, create)
@@ -230,7 +259,7 @@ func nativeWorktreeSource(h host.Host, workspace string, repo Repo) bool {
 }
 
 // worktreeCreate makes the checkout and, unless a grouped task requests checkout only, opens it as a workspace of the host.
-func (n *Service) worktreeCreate(ctx context.Context, h host.Host, workspace string, repo Repo, branch, path, parentWorkspace string, openWorkspace *bool) (proto.WorktreeCreateResult, error) {
+func (n *Service) worktreeCreate(ctx context.Context, h host.Host, workspace string, repo Repo, branch, path, parentWorkspace string, openWorkspace proto.OptionalBool) (proto.WorktreeCreateResult, error) {
 	var res proto.WorktreeCreateResult
 	var err error
 	if err = RequireCommit(ctx, repo); err != nil {
@@ -244,7 +273,7 @@ func (n *Service) worktreeCreate(ctx context.Context, h host.Host, workspace str
 		return res, err
 	}
 	var created *host.Created
-	checkoutOnly := openWorkspace != nil && !*openWorkspace
+	checkoutOnly := openWorkspace == proto.BoolFalse
 	parent := parentWorkspace
 	if parent == "" {
 		parent = workspace
@@ -348,7 +377,7 @@ func (n *Service) WorktreeCreateAutomatic(ctx context.Context, h host.Host, work
 			if BranchExists(ctx, repo.root, branch) || PathTaken(path) {
 				continue
 			}
-			return n.worktreeCreate(ctx, h, workspace, repo, branch, path, parent, nil)
+			return n.worktreeCreate(ctx, h, workspace, repo, branch, path, parent, proto.BoolUnset)
 		}
 		return res, errors.New("Could not find an unused worktree name")
 	}
@@ -433,14 +462,20 @@ func gitCause(lines []string) string {
 	return cause
 }
 
-// clip keeps the end of long output (where git says why it stopped).
+// ClipGitOutput keeps the end of long output (where git says why it stopped) as valid UTF-8.
 func ClipGitOutput(s string) string {
 	if len(s) <= maxGitOutput {
-		return s
+		if utf8.ValidString(s) {
+			return s
+		}
+		return strings.ToValidUTF8(s, "\uFFFD")
 	}
 	s = s[len(s)-maxGitOutput:]
-	for !utf8.ValidString(s) && len(s) > 0 {
+	for skipped := 0; len(s) > 0 && skipped < utf8.UTFMax-1 && !utf8.RuneStart(s[0]); skipped++ {
 		s = s[1:]
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
 	}
 	return "…" + s
 }

@@ -14,7 +14,7 @@ import { useChatActions } from "./chat-actions";
 import { matchesQueuedEntry } from "./queue-match";
 import { t } from "../../i18n";
 
-function matchesInboxHandoff(raw: string, entry: OutboxEntry): boolean {
+export function matchesInboxHandoff(raw: string, entry: Pick<OutboxEntry, "inboxItemId" | "text">): boolean {
   if (!entry.inboxItemId) return false;
   const payload = entry.text.trim();
   const queued = raw.trim();
@@ -34,7 +34,7 @@ export function dedupeQueuedOutbox(entries: OutboxEntry[], queued?: string[]): O
   const remaining = queued.slice();
   return entries.filter((entry) => {
     if (!canRepresentQueued(entry)) return true;
-    const i = remaining.findIndex((raw) => matchesInboxHandoff(raw, entry) || matchesQueuedEntry(raw, { raw: entry.text, images: entry.images }));
+    const i = remaining.findIndex((raw) => matchesInboxHandoff(raw, entry) || matchesQueuedEntry(raw, { raw: entry.text, images: entry.images, imageCount: entry.imageCount }));
     if (i === -1) return true;
     remaining.splice(i, 1);
     return false;
@@ -94,7 +94,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, sett
       {visible.map((e) => {
         const confirming = outdated(e) || Boolean(e.unconfirmedEcho && e.restored && !e.delivered && !e.checkFailed && !e.autoCheckStopped);
         const waiting = !confirming && waits(e) && (e.delivered || e.acceptedAt !== undefined);
-        const canResend = Boolean(((e.autoCheckStopped && !heldOnComputer(e)) || (e.unconfirmedEcho && !confirming && !waits(e) && e.asked?.ok !== false)) && canRetry && !e.lostImages);
+        const canResend = Boolean(e.inDoubt && ((e.autoCheckStopped && !heldOnComputer(e)) || (e.unconfirmedEcho && !confirming && !waits(e) && e.asked?.ok !== false)) && canRetry && !e.lostImages);
         const canUseCurrent = hasCurrentTerminal && (!e.dialogMachine || e.dialogMachine === mid) && (!e.dialogSession || e.dialogSession === sid);
         const target = e.dialogMachine && e.dialogSession
           ? { mid: e.dialogMachine, sid: e.dialogSession }

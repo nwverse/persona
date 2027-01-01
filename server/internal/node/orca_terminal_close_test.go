@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +13,10 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,7 +28,7 @@ type orcaCloseFixture struct {
 	o     *orcarttest.Fake
 	procs *fakeProcs
 	cwd   string
-	owner orcaTerminalOwner
+	owner recordwire.OrcaTerminal
 }
 
 func newOrcaCloseFixture(t *testing.T) orcaCloseFixture {
@@ -40,9 +45,9 @@ func newOrcaCloseFixture(t *testing.T) orcaCloseFixture {
 		t.Fatal(err)
 	}
 	pane := created.Pane.String()
-	n.putAgentState(ctx, h, sidA, sessionState{Pane: pane, Cwd: cwd, Launcher: "claude"})
-	n.bindPane(pane, sidA)
-	st, _ := n.state.get(sidA)
+	n.state.StartOtherAgent(sidA, n.resolveAlias, startPlaceOf(ctx, h, pane, sidA), "claude", cwd, "", "", false)
+	n.bindPaneSeen(pane, sidA, time.Now)
+	st, _ := recordtest.Get(n.state, sidA)
 	if st.OrcaTerminal == nil || mark.pane != pane {
 		t.Fatalf("new Orca tab has no ownership record: %+v", st.OrcaTerminal)
 	}
@@ -59,9 +64,9 @@ func newOrcaCloseFixture(t *testing.T) orcaCloseFixture {
 }
 
 func (f orcaCloseFixture) idleShell() {
-	f.h.inspectCloseShell = func(_ context.Context, owner orcaTerminalOwner, _ int) (orcaShell, bool) {
-		return orcaShell{pid: 42, start: "original-shell", cwd: f.cwd},
-			owner == f.owner
+	f.h.inspectCloseShell = func(_ context.Context, owner orca.TerminalOwner, _ int) (orca.Shell, bool) {
+		return orca.NewShell(42, "original-shell", f.cwd),
+			owner == reclaim.OrcaOwner(f.owner)
 	}
 }
 
@@ -82,17 +87,17 @@ func TestOrcaCloseAfterExitVerifiesIdleOriginal(t *testing.T) {
 	for _, scenario := range []string{"closed", "user terminal", "old record", "missing shell mark", "old runtime", "unverifiable", "shell with jobs", "missing shell identity", "different shell", "reincarnated", "moved", "rebound during check", "process changed", "directory changed", "inventory failed", "truncated", "unknown completeness", "already gone", "close failed", "no close receipt"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newOrcaCloseFixture(t)
-			st, _ := f.n.state.get(sidA)
 			var before func() error
 			switch scenario {
 			case "user terminal":
-				st.Pane, st.OrcaTerminal = "orca:tab_user:leaf_user", nil
-				f.n.state.put(sidA, st)
+				recordtest.Edit(f.n.state, sidA, func(s *recordtest.Row) bool {
+					s.Pane, s.OrcaTerminal = "orca:tab_user:leaf_user", nil
+					return true
+				})
 			case "old record":
-				f.n.state.update(sidA, func(s *sessionState) bool { s.OrcaTerminal = nil; return true })
-				st.OrcaTerminal = nil
+				recordtest.Edit(f.n.state, sidA, func(s *recordtest.Row) bool { s.OrcaTerminal = nil; return true })
 			case "missing shell mark":
-				f.h.inspectCloseShell = func(context.Context, orcaTerminalOwner, int) (orcaShell, bool) { return orcaShell{}, false }
+				f.h.inspectCloseShell = func(context.Context, orca.TerminalOwner, int) (orca.Shell, bool) { return orca.Shell{}, false }
 			case "old runtime":
 				f.o.Handle("terminal.inspectProcess", func(map[string]any) any { return orcarttest.Fail{Code: "method_not_found"} })
 			case "unverifiable":
@@ -108,17 +113,17 @@ func TestOrcaCloseAfterExitVerifiesIdleOriginal(t *testing.T) {
 			case "moved":
 				f.o.Move(f.owner.Handle, "tab_elsewhere", "leaf_elsewhere")
 			case "rebound during check":
-				before = func() error { f.n.bindPane(f.owner.Pane, sidB); return nil }
+				before = func() error { f.n.bindPaneSeen(f.owner.Pane, sidB, time.Now); return nil }
 			case "process changed":
 				before = func() error {
-					f.h.inspectCloseShell = func(context.Context, orcaTerminalOwner, int) (orcaShell, bool) {
-						return orcaShell{pid: 42, start: "reused-pid", cwd: f.cwd}, true
+					f.h.inspectCloseShell = func(context.Context, orca.TerminalOwner, int) (orca.Shell, bool) {
+						return orca.NewShell(42, "reused-pid", f.cwd), true
 					}
 					return nil
 				}
 			case "directory changed":
-				f.h.inspectCloseShell = func(context.Context, orcaTerminalOwner, int) (orcaShell, bool) {
-					return orcaShell{pid: 42, start: "original-shell", cwd: f.cwd + "/elsewhere"}, true
+				f.h.inspectCloseShell = func(context.Context, orca.TerminalOwner, int) (orca.Shell, bool) {
+					return orca.NewShell(42, "original-shell", f.cwd+"/elsewhere"), true
 				}
 			case "inventory failed":
 				f.o.Handle("terminal.list", func(map[string]any) any { return orcarttest.Fail{Code: "unavailable"} })
@@ -136,7 +141,8 @@ func TestOrcaCloseAfterExitVerifiesIdleOriginal(t *testing.T) {
 				})
 			}
 			f.o.Reset()
-			_, err := f.n.closeAfterExit(t.Context(), sidA, st, before)
+			st, _ := f.n.state.Get(sidA)
+			_, err := f.n.reclaimer().AfterExit(t.Context(), sidA, st, before)
 			wantSuccess := scenario == "closed" || scenario == "already gone"
 			if (err == nil) != wantSuccess {
 				t.Fatalf("close error = %v, want success %v", err, wantSuccess)
@@ -174,28 +180,59 @@ func TestOrcaRekeyedFinishedTerminalKeepsItsOwner(t *testing.T) {
 			}
 			switch mode {
 			case "manual":
-				preview, err := f.n.closeFinished(t.Context(), f.owner.Pane, true)
-				if err != nil || len(preview["closed"].([]finishedTerminal)) != 1 {
-					t.Fatalf("close preview = %v, %v", preview, err)
+				preview, keptPreview := f.n.reclaimer().CloseFinished(t.Context(), f.owner.Pane, true)
+				if len(preview) != 1 {
+					t.Fatalf("close preview = %v, %v", preview, keptPreview)
 				}
 				f.closeCalls(t, 0)
-				closed, err := f.n.closeFinished(t.Context(), f.owner.Pane, false)
-				if err != nil || len(closed["closed"].([]finishedTerminal)) != 1 {
-					t.Fatalf("manual close = %v, %v", closed, err)
+				closed, keptClosed := f.n.reclaimer().CloseFinished(t.Context(), f.owner.Pane, false)
+				if len(closed) != 1 {
+					t.Fatalf("manual close = %v, %v", closed, keptClosed)
 				}
 			case "grace":
 				got := rounds(t, f.n, time.Now(), 0, testGrace)
 				if len(got[0]) != 0 || !slices.Equal(got[1], []string{f.owner.Pane}) {
 					t.Fatalf("grace close = %v", got)
 				}
+				staysBound(t, f.n, f.owner.Pane)
 			case "after exit":
-				closed, err := f.n.closeExited(t.Context(), sidA)
+				closed, err := f.n.reclaimer().CloseExited(t.Context(), sidA, nil)
 				if !closed || err != nil {
 					t.Fatalf("close after exit = %v, %v", closed, err)
 				}
 			}
 			f.closeCalls(t, 1)
 		})
+	}
+}
+
+// Each look of the round that would close the terminal, the last one right before the close included, sees who came.
+func TestOrcaGraceCloseLooksAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		looks int // at the shell: at rest, original, screen unchanged, still original
+		comes func(n *Node, pane string)
+	}{
+		{"viewer", 4, func(n *Node, pane string) { n.terms.Set(panePrefix+pane, newTestStream(func() {}, nil)) }},
+		{"Codex start", 3, markStarting},
+	} {
+		for at := 1; at <= tc.looks; at++ {
+			t.Run(fmt.Sprintf("%s at look %d", tc.name, at), func(t *testing.T) {
+				f := newOrcaCloseFixture(t)
+				t0, look, looks := time.Now(), f.h.inspectCloseShell, 0
+				rounds(t, f.n, t0, 0)
+				f.h.inspectCloseShell = func(ctx context.Context, owner orca.TerminalOwner, pid int) (orca.Shell, bool) {
+					if looks++; looks == at {
+						tc.comes(f.n, f.owner.Pane)
+					}
+					return look(ctx, owner, pid)
+				}
+				if got := rounds(t, f.n, t0, testGrace); len(got[0]) != 0 || looks < at {
+					t.Fatalf("closed %v after %d looks", got[0], looks)
+				}
+				f.closeCalls(t, 0)
+			})
+		}
 	}
 }
 
@@ -221,8 +258,8 @@ func TestOrcaRekeyedTerminalNeedsLiveProof(t *testing.T) {
 				tab, leaf, _ := strings.Cut(key, ":")
 				f.o.Move("term_user", tab, leaf)
 			}
-			st, _ := f.n.state.get(sidA)
-			if _, err := f.n.closeAfterExit(t.Context(), sidA, st, nil); err == nil {
+			st, _ := f.n.state.Get(sidA)
+			if _, err := f.n.reclaimer().AfterExit(t.Context(), sidA, st, nil); err == nil {
 				t.Fatal("an unverifiable re-key was not refused")
 			}
 			f.closeCalls(t, 0)
@@ -233,7 +270,7 @@ func TestOrcaRekeyedTerminalNeedsLiveProof(t *testing.T) {
 func TestOrcaCloseDoesNotUseCachedLiveAgentAfterExit(t *testing.T) {
 	f := newOrcaCloseFixture(t)
 	f.n.mu.Lock()
-	f.n.agents[sidA] = host.Agent{PaneID: f.owner.Pane, Agent: "claude", AgentStatus: proto.StatusIdle}
+	seedLiveAgent(f.n, sidA, host.Agent{PaneID: f.owner.Pane, Agent: "claude", AgentStatus: proto.StatusIdle})
 	f.n.mu.Unlock()
 	if _, err := request(t, f.n, "session.close", map[string]any{"session_id": sidA}); err != nil {
 		t.Fatal(err)
@@ -248,7 +285,7 @@ func TestOrcaCloseWhenAgentEnds(t *testing.T) {
 	f := newOrcaCloseFixture(t)
 	refused := errors.New("fixture input arrived")
 	checks := 0
-	closed, err := f.n.closeExitedChecked(t.Context(), sidA, func() error {
+	closed, err := f.n.reclaimer().CloseExited(t.Context(), sidA, func() error {
 		checks++
 		if checks > 1 {
 			return refused
@@ -259,7 +296,7 @@ func TestOrcaCloseWhenAgentEnds(t *testing.T) {
 		t.Fatalf("automatic close after input: closed=%v, error=%v", closed, err)
 	}
 	f.closeCalls(t, 0)
-	closed, err = f.n.closeExited(t.Context(), sidA)
+	closed, err = f.n.reclaimer().CloseExited(t.Context(), sidA, nil)
 	if !closed || err != nil {
 		t.Fatalf("automatic close: closed=%v, error=%v", closed, err)
 	}
@@ -268,7 +305,7 @@ func TestOrcaCloseWhenAgentEnds(t *testing.T) {
 
 func TestOrcaFinishedTerminalSurvivesNodeRestart(t *testing.T) {
 	f := newOrcaCloseFixture(t)
-	st, _ := f.n.state.get(sidA)
+	st, _ := recordtest.Get(f.n.state, sidA)
 	// Exercise both ends of the state.put/state.load JSON contract; the new
 	// node and Orca host have no memory of having created the terminal.
 	var manager db.NodeSession
@@ -286,8 +323,8 @@ func TestOrcaFinishedTerminalSurvivesNodeRestart(t *testing.T) {
 	f.h.scan = f.procs.scan
 	f.idleShell()
 	n.hosts = host.NewRegistry(f.h)
-	n.state.merge(map[string]sessionState{sidA: st})
-	n.panes = n.state.panes()
+	recordtest.Load(n.state, map[string]recordtest.Row{sidA: st})
+	n.panes = boundPanes(n.state.Panes())
 	listed, err := n.listPanes(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -345,7 +382,7 @@ func (f orcaCloseFixture) task(t *testing.T, pid int) devicewire.TaskTerminal {
 	f.o.SetAgentStatus(term.Handle, true, "idle")
 	f.o.SetProcess(term.Handle, orcarttest.Running("claude", 42))
 	f.o.SetScreen(term.Handle, "Fixture finished.\n\n❯ ")
-	f.procs.set(l, orcaProc{pid: pid, agent: "claude", cwd: f.cwd})
+	f.procs.set(l, orca.NewProc(pid, "claude", f.cwd, time.Time{}, ""))
 	writeClaudePID(t, f.n.home, pid, sidA)
 	writeTranscript(t, f.n.home, f.cwd, sidA, time.Now().Add(-time.Hour),
 		`{"type":"user","message":{"role":"user","content":"Finish fixture"},"uuid":"u1"}`,
@@ -355,8 +392,8 @@ func (f orcaCloseFixture) task(t *testing.T, pid int) devicewire.TaskTerminal {
 		t.Fatal(err)
 	}
 	mark := taskTerminalStart{token: f.owner.TaskToken, pane: f.owner.Pane}
-	target := f.n.taskTerminalReceipt(t.Context(), &proto.Session{SessionID: sidA, PaneID: f.owner.Pane,
-		TabID: term.TabID, WorkspaceID: term.WorktreeID, Agent: "claude"}, mark)
+	target := f.n.reclaimer().TaskReceipt(t.Context(), f.n, &proto.Session{SessionID: sidA, PaneID: f.owner.Pane,
+		TabID: term.TabID, WorkspaceID: term.WorktreeID, Agent: "claude"}, mark.pane, mark.token)
 	if target == nil || target.PID != pid {
 		t.Fatalf("start receipt = %+v, want process %d", target, pid)
 	}
@@ -364,11 +401,11 @@ func (f orcaCloseFixture) task(t *testing.T, pid int) devicewire.TaskTerminal {
 }
 
 func TestOrcaTaskTerminalCloseAfterAcceptance(t *testing.T) {
-	fastBoxProbe(t)
 	for _, scenario := range []string{"closed", "no authorization", "orphaned during check", "focus changes", "split", "last tab", "process replaced", "live work", "inspection changes", "draft", "typed draft", "suggestion", "viewer", "wrong session", "write fails"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newOrcaCloseFixture(t)
 			target := f.task(t, idleTaskTerminalPID(t))
+			grant := bindReadonlyReport(t, f.n, target.PaneID, sidA)
 			allow := func() bool { return true }
 			want := devicewire.TaskTerminalSkipped
 			switch scenario {
@@ -407,7 +444,7 @@ func TestOrcaTaskTerminalCloseAfterAcceptance(t *testing.T) {
 			case "process replaced":
 				target.Process = "other process"
 			case "live work":
-				f.h.inspectCloseShell = func(context.Context, orcaTerminalOwner, int) (orcaShell, bool) { return orcaShell{}, false }
+				f.h.inspectCloseShell = func(context.Context, orca.TerminalOwner, int) (orca.Shell, bool) { return orca.Shell{}, false }
 			case "inspection changes":
 				allow = func() bool {
 					f.o.SetProcess(f.owner.Handle, orcarttest.Running("vi", 42))
@@ -417,18 +454,19 @@ func TestOrcaTaskTerminalCloseAfterAcceptance(t *testing.T) {
 				f.o.SetBoxScreen(f.owner.Handle, "❯", "unfinished draft")
 			case "viewer":
 				f.n.mu.Lock()
-				f.n.terms = map[string]*termStream{panePrefix + target.PaneID: {}}
+				f.n.terms.Set(panePrefix+target.PaneID, &termStream{})
 				f.n.mu.Unlock()
 			case "wrong session":
 				writeClaudePID(t, f.n.home, target.PID, sidB)
 			case "write fails":
 				f.o.Handle("terminal.close", func(map[string]any) any { return orcarttest.Fail{Code: "terminal_handle_stale"} })
 			}
-			if got := f.n.closeTaskTerminal(t.Context(), target, allow); got != want {
+			if got := f.n.reclaimer().Automatic(terminalGrace()).CloseTaskTerminal(t.Context(), f.n, target, allow); got != want {
 				t.Fatalf("close-on-accept = %s, want %s; calls %v", got, want, f.o.Trace())
 			}
 			if scenario == "closed" || scenario == "suggestion" || scenario == "write fails" {
 				f.closeCalls(t, 1)
+				staysBound(t, f.n, target.PaneID, grant)
 			} else {
 				f.closeCalls(t, 0)
 			}

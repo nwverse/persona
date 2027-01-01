@@ -51,6 +51,9 @@ type CountsViewTotals struct {
 type CountsViewCount struct {
 	// The number drawn: the counted rows, as many as keys lists plus more.
 	N int `json:"n"`
+	// How many of n are bots' open Home Chats (Session.bot.home, #42034): clients showing bots in their own section
+	// subtract this from n. Absent when 0.
+	BotHomes int `json:"bot_homes,omitempty"`
 	// The counted rows, oldest first, at most 200; absent when none.
 	Keys []CountsRow `json:"keys,omitempty"`
 	// Rows the list keeps but the count leaves out, oldest first, at most 200; absent when none.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -186,7 +187,7 @@ func readBack(t *testing.T, path string) []byte {
 
 func TestInstallReplacesEntriesWhenTheBinaryMoves(t *testing.T) {
 	path := seedSettings(t, otherToolsSettings)
-	if _, err := installGlobalHooks(path, "/old/personad hook "+globalHookFlag); err != nil {
+	if _, err := installGlobalHooks(path, "/old/personad hook "+nodeclient.GlobalHookFlag); err != nil {
 		t.Fatal(err)
 	}
 	if changed, err := installGlobalHooks(path, testGlobalCmd); err != nil || !changed {
@@ -211,7 +212,7 @@ func TestUninstallRemovesOnlyOurs(t *testing.T) {
 	if a, b := jsonString(t, parseSettings(t, []byte(otherToolsSettings))), jsonString(t, after); a != b {
 		t.Errorf("not back to what it was:\n%s\n%s", a, b)
 	}
-	if strings.Contains(string(readBack(t, path)), globalHookFlag) {
+	if strings.Contains(string(readBack(t, path)), nodeclient.GlobalHookFlag) {
 		t.Error("an entry of ours is left")
 	}
 	// Nothing left to remove: no write, no backup.
@@ -289,7 +290,7 @@ func TestAHookOfTheUsersBesideOursStays(t *testing.T) {
 		t.Fatalf("uninstall = %v, %v", changed, err)
 	}
 	text := string(readBack(t, path))
-	if !strings.Contains(text, `"mine"`) || strings.Contains(text, globalHookFlag) {
+	if !strings.Contains(text, `"mine"`) || strings.Contains(text, nodeclient.GlobalHookFlag) {
 		t.Errorf("settings = %s", text)
 	}
 }
@@ -307,23 +308,8 @@ func TestASymlinkedSettingsFileStaysASymlink(t *testing.T) {
 	if st, _ := os.Lstat(link); st.Mode()&os.ModeSymlink == 0 {
 		t.Error("the symlink was replaced by a file")
 	}
-	if !strings.Contains(string(readBack(t, real)), globalHookFlag) {
+	if !strings.Contains(string(readBack(t, real)), nodeclient.GlobalHookFlag) {
 		t.Error("the real file was not written")
-	}
-}
-
-func TestIsGlobalHookCommand(t *testing.T) {
-	for cmd, want := range map[string]bool{
-		"/p/personad hook --persona-global":        true,
-		"'/my dir/personad' hook --persona-global": true,
-		"/p/personad hook":                         false, // Persona's own plugin hook, which may block
-		"other-tool hook --global":                 false,
-		"other-tool --persona-global":              false,
-		"":                                         false,
-	} {
-		if got := isGlobalHookCommand(cmd); got != want {
-			t.Errorf("isGlobalHookCommand(%q) = %v", cmd, got)
-		}
 	}
 }
 
@@ -379,7 +365,7 @@ func TestConfigureInstallsOnlyWhenAsked(t *testing.T) {
 		t.Errorf("a second configure wrote again: %v", settingsBackups(t, path))
 	}
 	configureNode(t, n, map[string]any{"claude_global_hooks": false})
-	if strings.Contains(string(readBack(t, path)), globalHookFlag) {
+	if strings.Contains(string(readBack(t, path)), nodeclient.GlobalHookFlag) {
 		t.Fatal("off did not remove")
 	}
 }
@@ -474,15 +460,12 @@ func TestReportOnlyReportsAndNeverAsks(t *testing.T) {
 		}
 	}
 	n.mu.Lock()
-	path := n.paths[reportSession]
+	path := n.localTranscripts.Paths().Path(reportSession)
 	n.mu.Unlock()
 	if path != "/work/t.jsonl" {
 		t.Errorf("transcript path = %q", path)
 	}
-	n.mu.Lock()
-	bound := len(n.panes)
-	n.mu.Unlock()
-	if bound != 0 {
+	if boundTo(n, "p_1") != "" {
 		t.Error("a report-only hook bound a pane to the session")
 	}
 }
@@ -490,7 +473,7 @@ func TestReportOnlyReportsAndNeverAsks(t *testing.T) {
 func TestReportOnlySkipsWhatPersonaAlreadyReports(t *testing.T) {
 	n, _ := testNode(t)
 	rec := hookHub(t, n)
-	n.state.put(reportSession, sessionState{Pane: "p_1", Launcher: "claude"}) // started by Persona: its plugin reports
+	recordtest.Put(n.state, reportSession, recordtest.Row{Pane: "p_1", Launcher: "claude"}) // started by Persona: its plugin reports
 
 	for _, tc := range []struct {
 		name string
@@ -540,7 +523,7 @@ func TestReportOnlyDrivesTheTurnCounters(t *testing.T) {
 
 	// Persona's own session is counted by its plugin's hooks; the report-only copy must not count it a second time.
 	ours := "88888888-2222-3333-4444-555555555555"
-	n.state.put(ours, sessionState{Pane: "p_2", Launcher: "claude"})
+	recordtest.Put(n.state, ours, recordtest.Row{Pane: "p_2", Launcher: "claude"})
 	report(ours, "UserPromptSubmit", "")
 	if _, ok := n.hooks.Get(ours); ok {
 		t.Error("a report-only prompt of a Persona session was counted")
@@ -565,5 +548,56 @@ func TestReportHookReturnsAtOnceWithoutAPaneOrASocket(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("ReportHook waited")
+	}
+}
+
+// A Claude the user started has a SessionStart with a source (startup or resume) first. Taking its process boundary
+// must not make it Persona's: its prompts and Stops are still reported and counted, and nothing goes to the hub's
+// node_sessions for it.
+func TestReportOnlyAfterSessionStartWithSourceKeepsReporting(t *testing.T) {
+	for _, source := range []string{"startup", "resume"} {
+		t.Run(source, func(t *testing.T) {
+			n, _ := testNode(t)
+			n.hooks = newHookTurns()
+			rec := hookHub(t, n)
+			puts := recordtest.Saves(n.state, reportSession)
+			report := func(event, reply string) {
+				in := hookInput{HookEventName: event, SessionID: reportSession, Cwd: "/work/project", TranscriptPath: "/work/t.jsonl"}
+				if event == "SessionStart" {
+					in.Source = source
+				}
+				if reply != "" {
+					in.LastAssistantMessage = reply
+				}
+				b, _ := json.Marshal(in)
+				if out, _ := n.handleHook(context.Background(), sockRequest{Kind: "hook", Pane: "p_1", ReportOnly: true, Input: b}); out != nil {
+					t.Fatalf("%s: output %v", event, out)
+				}
+			}
+			report("SessionStart", "")
+			report("UserPromptSubmit", "")
+			if tr, _ := n.hooks.Get(reportSession); !tr.Open() {
+				t.Fatalf("the prompt after SessionStart(%s) did not open a turn: %+v", source, tr)
+			}
+			report("Stop", "all done")
+			if tr, _ := n.hooks.Get(reportSession); tr.Open() || !tr.Stopped() {
+				t.Fatalf("the Stop did not close the turn: %+v", tr)
+			}
+			waitFor(t, "three reports", func() bool { return len(rec.all()) == 3 })
+			for i, want := range []string{"SessionStart", "UserPromptSubmit", "Stop"} {
+				if got := rec.all()[i]; got["event"] != want || got["report_only"] != true || got["session_id"] != reportSession {
+					t.Errorf("report %d = %v, want %s", i, got, want)
+				}
+			}
+			if _, ours := recordtest.Get(n.state, reportSession); ours {
+				t.Fatal("the user's session got a record of Persona's")
+			}
+			if got := puts(); len(got) != 0 {
+				t.Fatalf("written to the hub: %+v", got)
+			}
+			if n.ultraSwitches().Since(reportSession).IsZero() {
+				t.Fatal("the process boundary was not kept in memory")
+			}
+		})
 	}
 }

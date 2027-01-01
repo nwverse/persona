@@ -14,6 +14,9 @@ package curate
 //	  stage4c-export.jsonl      append+fsync: the exit rewrite and emptiness replies
 //	  stage6-stance.jsonl       append+fsync: the stance replies and the pass summary
 //
+// Beside the days' directories, checkpoints/usage.jsonl keeps what the passes' model calls used until a saved state
+// holds it (usage_journal.go).
+//
 // Until Stage 5 commits, a daily pass writes nothing to state.json (nor to events.jsonl, items-v3.json, the Done
 // index, the cold tier or the exits: the store's transaction, daily_txn.go): everything it changes stays in memory, and
 // every model reply it receives is appended to the running stage's file before it is used. A pass stopped at any
@@ -55,6 +58,7 @@ import (
 const (
 	// DailyCheckpointRoot is the directory under the data directory that holds the per-day checkpoints.
 	DailyCheckpointRoot = "checkpoints"
+	dailyStage1Sources  = "stage1-sources.json"
 	// DailyCheckpointVersion is the on-disk format of meta.json and the stage files.
 	DailyCheckpointVersion = 1
 	// dailyCheckpointKeepDays bounds how long a completed day's checkpoint is kept.
@@ -148,6 +152,7 @@ type DailyCheckpointMeta struct {
 	// from an unfinished day and remains eligible for the normal age cleanup.
 	Finished        bool                                 `json:"finished,omitempty"`
 	Counts          map[string]int                       `json:"counts,omitempty"`
+	Digest          *DailyDigestProgress                 `json:"digest,omitempty"`
 	RecordingByKind map[string]*store.RecordingKindStats `json:"recording_by_kind,omitempty"`
 	ActiveDayMarked bool                                 `json:"active_day_marked,omitempty"`
 	// Running is true while a process is inside the pass; a graceful stop or the end of the pass clears it. PID is
@@ -169,6 +174,25 @@ type DailyCheckpointMeta struct {
 	SideBaseline string `json:"side_baseline,omitempty"`
 }
 
+// DailyDigestProgress counts work in the last Stage 2 attempt. Saved parts are validated raw
+// answers on disk. The checkpoint's Done field counts completed units.
+type DailyDigestProgress struct {
+	ModelAttempts int `json:"model_attempts"`
+	VisitedUnits  int `json:"visited_units"`
+	SavedParts    int `json:"saved_parts"`
+	PendingParts  int `json:"pending_parts"`
+}
+
+func (cp *dailyCheckpoint) setDigestProgress(progress DailyDigestProgress) {
+	if cp == nil {
+		return
+	}
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	cp.meta.Digest = &progress
+	cp.metaDirty = true
+}
+
 // HasCompleted reports whether stage is recorded as completed.
 func (m *DailyCheckpointMeta) HasCompleted(stage string) bool {
 	return m != nil && slices.Contains(m.CompletedStages, stage)
@@ -177,7 +201,7 @@ func (m *DailyCheckpointMeta) HasCompleted(stage string) bool {
 // dailyCkptRecord is one line of a stage file.
 type dailyCkptRecord struct {
 	Seq   int64          `json:"seq"`
-	Kind  string         `json:"kind"` // reply | unit | pass
+	Kind  string         `json:"kind"` // reply | unit | pass | usage
 	Key   string         `json:"key,omitempty"`
 	Step  string         `json:"step,omitempty"`
 	Text  string         `json:"text,omitempty"`
@@ -186,6 +210,7 @@ type dailyCkptRecord struct {
 	Done  []string       `json:"done,omitempty"`
 	Stats map[string]int `json:"stats,omitempty"`
 	At    string         `json:"at,omitempty"`
+	Usage *ckptUsage     `json:"usage,omitempty"` // kind usage (usage_journal.go)
 }
 
 // dailyStage1 is stage1-triage.json.
@@ -292,6 +317,66 @@ func (cp *dailyCheckpoint) writeSignalsFrame(f *signals.Frame) {
 	}
 }
 
+type stage1SourceCache struct {
+	cp            *dailyCheckpoint
+	reused        int
+	Day           string                     `json:"day"`
+	Since         string                     `json:"since"`
+	Until         string                     `json:"until"`
+	PromptVersion string                     `json:"prompt_version"`
+	Ruleset       string                     `json:"ruleset"`
+	Sources       map[string]json.RawMessage `json:"sources"`
+}
+
+func (cp *dailyCheckpoint) openStage1Sources(since, until time.Time, promptVersion, ruleset string) *stage1SourceCache {
+	if cp == nil {
+		return nil
+	}
+	sc := &stage1SourceCache{
+		cp:            cp,
+		Day:           cp.day,
+		Since:         since.UTC().Format(time.RFC3339),
+		Until:         until.UTC().Format(time.RFC3339),
+		PromptVersion: promptVersion,
+		Ruleset:       ruleset,
+		Sources:       map[string]json.RawMessage{},
+	}
+	path := filepath.Join(cp.dir, dailyStage1Sources)
+	if b, err := os.ReadFile(path); err == nil {
+		var got stage1SourceCache
+		if json.Unmarshal(b, &got) == nil && got.Day == sc.Day && got.Since == sc.Since &&
+			got.Until == sc.Until && got.PromptVersion == sc.PromptVersion && got.Ruleset == sc.Ruleset && got.Sources != nil {
+			sc.Sources = got.Sources
+		} else {
+			_ = os.Remove(path)
+		}
+	}
+	return sc
+}
+
+func (sc *stage1SourceCache) load(key string, dst any) bool {
+	sc.cp.mu.Lock()
+	defer sc.cp.mu.Unlock()
+	if raw := sc.Sources[key]; len(raw) == 0 || json.Unmarshal(raw, dst) != nil {
+		return false
+	}
+	sc.reused++
+	return true
+}
+
+func (sc *stage1SourceCache) save(key string, val any) {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return
+	}
+	sc.cp.mu.Lock()
+	defer sc.cp.mu.Unlock()
+	sc.Sources[key] = raw
+	if !sc.cp.closed {
+		_ = store.WriteJSONAtomic(filepath.Join(sc.cp.dir, dailyStage1Sources), sc)
+	}
+}
+
 // dailyGather is stage4a-gather.json: what the signals gather read, for the status probe and the resume log.
 type dailyGather struct {
 	Version      int    `json:"version"`
@@ -377,6 +462,9 @@ func openDailyCheckpoint(dataDir, day string, forced bool, now func() time.Time,
 	cp := &dailyCheckpoint{dir: DailyCheckpointDir(dataDir, day), day: day, now: now, logf: logf,
 		replies: map[string]dailyReply{}, occ: map[string]int{},
 		priorStepReplies: map[string]int{}, priorStepMatched: map[string]int{}, priorCompleted: map[string]bool{}}
+	if err := verifyCheckpointDirSafe(cp.dir); err != nil {
+		return nil, err
+	}
 	meta, err := readDailyMeta(cp.dir)
 	switch {
 	case err == nil && meta.Version == DailyCheckpointVersion && meta.Day == day && meta.PromptVer == schema.DailyPrompt &&
@@ -409,11 +497,14 @@ func openDailyCheckpoint(dataDir, day string, forced bool, now func() time.Time,
 	default:
 		cp.reset(forced)
 	}
-	if err := os.MkdirAll(cp.dir, 0o700); err != nil {
+	if err := ensureRealPrivateDir(cp.dir); err != nil {
 		return nil, err
 	}
-	_ = os.Chmod(cp.dir, 0o700)
 	ensureDailyCheckpointCacheTag(filepath.Dir(cp.dir))
+	if !cp.resumed {
+		// A fresh or reset checkpoint must never inherit an orphan refusal-retry snapshot.
+		cp.removeStage1RefusalRetrySnapshot()
+	}
 	if cp.resumed {
 		cp.meta.Resumes++
 		cp.meta.GracefulStop = false
@@ -1041,11 +1132,18 @@ func (cp *dailyCheckpoint) finish() {
 		return
 	}
 	cp.mu.Lock()
+	if err := verifyCheckpointDirSafe(cp.dir); err != nil {
+		cp.closed = true
+		cp.logf("daily %s checkpoint skipped removal: directory is not safe", cp.day)
+		cp.mu.Unlock()
+		return
+	}
 	cp.meta.Finished = true
 	_ = cp.writeMetaLocked()
 	// The frozen read material is removed before the directory itself so a
 	// failure to remove the directory still does not retain it.
 	cp.removeStage1Snapshot()
+	cp.removeStage1RefusalRetrySnapshot()
 	cp.closed = true
 	if err := os.RemoveAll(cp.dir); err != nil {
 		// Do not log the directory path or filesystem error here.
@@ -1055,6 +1153,16 @@ func (cp *dailyCheckpoint) finish() {
 	pruneDailyCheckpoints(root, cp.now(), cp.logf)
 	_ = os.Remove(root) // only when no other day's checkpoint is left
 	cp.mu.Unlock()
+}
+
+func (cp *dailyCheckpoint) removeStage1Sources() {
+	if cp == nil {
+		return
+	}
+	if err := verifyCheckpointDirSafe(cp.dir); err != nil {
+		return
+	}
+	_ = os.Remove(filepath.Join(cp.dir, dailyStage1Sources))
 }
 
 // signalsSideFile is the signals package's side ledger in the data directory.
@@ -1457,6 +1565,7 @@ type DailyCheckpointStatus struct {
 	Done             int                                  `json:"done"`
 	Total            int                                  `json:"total"`
 	Pending          bool                                 `json:"pending"`
+	Digest           *DailyDigestProgress                 `json:"digest,omitempty"`
 	GracefulStop     bool                                 `json:"graceful_stop"`
 	Committing       bool                                 `json:"committing"`
 	Stale            bool                                 `json:"stale,omitempty"`
@@ -1468,6 +1577,7 @@ type DailyCheckpointStatus struct {
 	Resumes          int                                  `json:"resumes,omitempty"`
 	Replayed         int                                  `json:"replayed,omitempty"`
 	ReplayedUnits    int                                  `json:"replayed_units,omitempty"`
+	StopReason       string                               `json:"stop_reason,omitempty"`
 	LastError        string                               `json:"last_error,omitempty"`
 	RecordingByKind  map[string]*store.RecordingKindStats `json:"recording_by_kind,omitempty"`
 }
@@ -1518,9 +1628,9 @@ func ReadDailyProbe(dataDir string) DailyProbe {
 			continue
 		}
 		st := DailyCheckpointStatus{Day: day, Stage: m.Stage, CompletedStages: slices.Clone(m.CompletedStages), Done: m.Done, Total: m.Total,
-			Pending: !m.HasCompleted(DailyStageS6), GracefulStop: m.GracefulStop, Committing: m.Committing,
+			Pending: !m.HasCompleted(DailyStageS6), Digest: m.Digest, GracefulStop: m.GracefulStop, Committing: m.Committing,
 			LastCheckpointAt: m.UpdatedAt, CheckpointBytes: dirBytes(dir), StateFileBytes: p.StateFileBytes,
-			Resumes: m.Resumes, Replayed: m.Replayed, ReplayedUnits: m.ReplayedUnits, LastError: m.LastError,
+			Resumes: m.Resumes, Replayed: m.Replayed, ReplayedUnits: m.ReplayedUnits, StopReason: m.StopReason, LastError: m.LastError,
 			RecordingByKind: store.CloneRecordingByKind(m.RecordingByKind)}
 		if m.Running && !pidAlive(m.PID) {
 			// The process that ran it is gone (a crash or a kill): nothing is running, the checkpoint waits to resume.
@@ -1649,12 +1759,40 @@ func forgetInDailyCheckpoints(dataDir string, needles [][]byte, from func(ref st
 	return errors.Join(errs...)
 }
 
+// isCompressedStage1File identifies every gzip-compressed Stage-1 snapshot file
+// (both the frozen S1 snapshot and the refusal-retry snapshot, plus any orphan
+// atomic-write temp files left behind by a crash).
+func isCompressedStage1File(name string) bool {
+	return name == dailyStage1SnapshotFile ||
+		name == dailyStage1RefusalRetryFile ||
+		strings.HasPrefix(name, dailyStage1SnapshotTempPrefix) ||
+		strings.HasPrefix(name, dailyStage1RefusalRetryTempPrefix)
+}
+
 // forgetInCommittedCheckpoint drops the stance units from or about a forgotten source from a committed day's
 // stage1-triage.json, and Stage 6's replies; whatever else still names the source goes with them.
 func forgetInCommittedCheckpoint(dir string, from func(ref string) bool) error {
+	if err := verifyCheckpointDirSafe(dir); err != nil {
+		return errors.New("checkpoint directory is not a real directory")
+	}
 	// A committed day no longer needs its frozen read material, whatever it held.
 	if err := os.Remove(filepath.Join(dir, dailyStage1SnapshotFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errors.New("frozen stage-1 snapshot removal failed")
+	}
+	if err := os.Remove(filepath.Join(dir, dailyStage1RefusalRetryFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.New("stage-1 refusal-retry snapshot removal failed")
+	}
+	ents, rerr := os.ReadDir(dir)
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return errors.New("stage-1 snapshot directory scan failed")
+	}
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Name(), dailyStage1SnapshotTempPrefix) ||
+			strings.HasPrefix(ent.Name(), dailyStage1RefusalRetryTempPrefix) {
+			if err := os.Remove(filepath.Join(dir, ent.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return errors.New("stage-1 snapshot temp removal failed")
+			}
+		}
 	}
 	path := filepath.Join(dir, dailyStage1File)
 	b, err := os.ReadFile(path)
@@ -1693,7 +1831,7 @@ func dirContainsAny(dir string, needles [][]byte) (bool, error) {
 		if err != nil || hit || d.IsDir() {
 			return err
 		}
-		if d.Name() == dailyStage1SnapshotFile && !d.Type().IsRegular() {
+		if isCompressedStage1File(d.Name()) && !d.Type().IsRegular() {
 			// Never follow a symlink or another non-regular snapshot entry. An
 			// unauthentic snapshot is treated as containing the forgotten source so
 			// the whole uncommitted checkpoint is removed.
@@ -1703,7 +1841,7 @@ func dirContainsAny(dir string, needles [][]byte) (bool, error) {
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		if d.Name() == dailyStage1SnapshotFile {
+		if isCompressedStage1File(d.Name()) {
 			f, oerr := os.Open(path)
 			if oerr != nil {
 				hit = true // fail closed: an unreadable snapshot must not preserve the source

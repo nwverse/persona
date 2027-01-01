@@ -1,16 +1,36 @@
 {
+  "feishu-oncall": {
+    "en": {
+      "name": "Feishu On-Call",
+      "description": "Triage alerts and requests that mention the bot in Feishu groups. Track each incident and share findings and key evidence in a card in the original chat.",
+      "tags": [
+        "Feishu",
+        "On-call",
+        "Alerts"
+      ]
+    },
+    "ja": {
+      "name": "Feishu オンコール",
+      "description": "Feishu グループのアラートやボット宛てのメンションを受け取り、問題ごとに調査の進捗を追跡します。調査結果と主な根拠は元のグループにカードで共有できます。",
+      "tags": [
+        "Feishu",
+        "オンコール",
+        "アラート"
+      ]
+    }
+  },
   "rsi-collect": {
     "en": {
-      "name": "RSI Collect",
-      "description": "Archive troubleshooting logs from selected group chats after redacting credentials.",
+      "name": "Trace Collector",
+      "description": "Collect troubleshooting traces from selected group chats, including messages and tool calls. Redact detected credentials and archive traces on demand or on a schedule for later review.",
       "tags": [
         "Troubleshooting",
         "Archives"
       ]
     },
     "ja": {
-      "name": "RSI Collect",
-      "description": "選択したグループチャットの調査ログから認証情報を除いてアーカイブします。",
+      "name": "トレース収集ツール",
+      "description": "指定したグループの会話やツール呼び出しなど、調査の記録を収集します。検出した認証情報をマスクし、振り返りのために手動または定期的に保存できます。",
       "tags": [
         "トラブルシューティング",
         "アーカイブ"
@@ -1281,6 +1301,26 @@
       ]
     }
   },
+  "meeting-times": {
+    "en": {
+      "name": "Meeting Times",
+      "description": "Find shared time across cities, check a proposed start and prepare a private calendar file. Uses only the schedules you provide.",
+      "tags": [
+        "Meetings",
+        "Time zones",
+        "Planning"
+      ]
+    },
+    "ja": {
+      "name": "時差を考慮した日程調整",
+      "description": "指定した予定から都市間で共通の空き時間を探し、候補を確認して非公開のカレンダーファイルを作成します。",
+      "tags": [
+        "会議",
+        "タイムゾーン",
+        "日程調整"
+      ]
+    }
+  },
   "memos": {
     "en": {
       "name": "Memos Notes",
@@ -1810,14 +1850,14 @@
   "custom-looks": {
     "en": {
       "name": "Custom Looks",
-      "description": "Six custom assistant looks to make Persona your own. After installing, pick one in Settings › Looks.",
+      "description": "Seven custom assistant looks to make Persona your own, including Milk Frog with NWVERSE tiers and Apple Watch pet. After installing, pick one in Settings › Looks.",
       "tags": [
         "Looks"
       ]
     },
     "ja": {
       "name": "カスタムルック",
-      "description": "Persona を自分好みにする6種類のオリジナルアシスタントルックです。インストール後、設定 › ルックから選べます。",
+      "description": "Persona を自分好みにする7種類のオリジナルアシスタントルックです（NWVERSE ランクと Apple Watch ペット対応のミルクカエルを含む）。インストール後、設定 › ルックから選べます。",
       "tags": [
         "ルック"
       ]
@@ -2985,6 +3025,26 @@
       ]
     }
   },
+  "hindsight-memory": {
+    "en": {
+      "name": "Hindsight Memory",
+      "description": "Connect explicitly authorized project memory to a self-managed Hindsight service with isolated recall and experimental memory lifecycle operations. Disabled by default; credentials are managed by Persona.",
+      "tags": [
+        "Hindsight",
+        "Memory",
+        "Self-hosted"
+      ]
+    },
+    "ja": {
+      "name": "Hindsight メモリ",
+      "description": "明示的に許可されたプロジェクトの記憶を自主管理の Hindsight サービスに接続し、分離された検索と実験的なライフサイクル操作を利用できます。既定では無効で、認証情報は Persona が管理します。",
+      "tags": [
+        "Hindsight",
+        "メモリ",
+        "セルフホスト"
+      ]
+    }
+  },
   "recording": {
     "en": {
       "name": "Meeting recording",
@@ -3004,6 +3064,162 @@
         "録音",
         "議事録",
         "文字起こし"
+      ]
+    }
+  },
+  "graft": {
+    "en": {
+      "name": "Graft Conflict Radar",
+      "description": "Inspect self-hosted Graft pull requests in Persona: browse deterministic PR mergeability (never UNKNOWN), merge proofs, delivery gates, cross-PR Conflict Radar overlaps/hotspots, and rolling shadow telemetry. Post comments only after explicit confirmation. An API token is encrypted in the Hub. Never merges, closes, or deletes PRs.",
+      "tags": [
+        "Graft",
+        "Conflict Radar",
+        "PR",
+        "Self-hosted"
+      ]
+    },
+    "ja": {
+      "name": "Graft 競合レーダー",
+      "description": "Persona でセルフホスト Graft のプルリクエストを確認します。確定的なマージ可否（UNKNOWN なし）、マージ証明、配信ゲート、PR 間の競合レーダー、シャドウ観測レポートを閲覧できます。コメント投稿は明示的な確認後のみ実行されます。トークンは Hub に暗号化保存され、PR のマージ・クローズ・削除は行いません。",
+      "tags": [
+        "Graft",
+        "競合レーダー",
+        "PR",
+        "セルフホスト"
+      ]
+    }
+  },
+  "direction-workspace": {
+    "en": {
+      "name": "Direction workspace",
+      "description": "Keep a brief, decisions and selected files for each direction. Review suggestions and choose what to share.",
+      "tags": [
+        "Planning",
+        "Decisions",
+        "Handoffs"
+      ]
+    },
+    "ja": {
+      "name": "方針ワークスペース",
+      "description": "方針ごとに概要、決定事項、選んだファイルを整理します。提案を確認し、共有する内容を選べます。",
+      "tags": [
+        "計画",
+        "決定事項",
+        "引き継ぎ"
+      ]
+    }
+  },
+  "model-vitals": {
+    "en": {
+      "name": "Model Vitals",
+      "description": "Compare local model speed (TTFT and estimated step TPS), reasoning behavior (reasoning tokens vs visible thinking proxy), and tool usage across Codex, Claude Code, and Antigravity runtimes on your selected computers. Read-only derived numeric telemetry; no prompts or transcripts leave your computer.",
+      "tags": [
+        "Telemetry",
+        "Speed",
+        "Reasoning",
+        "Tools",
+        "Models"
+      ]
+    },
+    "ja": {
+      "name": "モデルバイタル",
+      "description": "選択したコンピューター上の Codex、Claude Code、Antigravity を横断し、モデル別の応答速度（TTFT・ステップ全体からの推定 TPS）、推論挙動（推論トークンと可視推論プロキシ）、ツール利用と並列重複率を比較します。派生数値のみを集計し、プロンプトや会話本文は送信しません。",
+      "tags": [
+        "テレメトリ",
+        "速度",
+        "推論",
+        "ツール",
+        "モデル"
+      ]
+    }
+  },
+  "hub-backup": {
+    "en": {
+      "name": "Hub Backup",
+      "description": "Run scheduled and on-demand Persona Hub backups directly inside the extension (verified PostgreSQL dumps, hardlinked ~/.persona snapshots, optional off-site SSH rsync, retention pruning) with live status, redacted logs, and Inbox alerts; also supports external mode for persona_backup.py and systemd units.",
+      "tags": [
+        "Backup",
+        "Operations",
+        "Alerts"
+      ]
+    },
+    "ja": {
+      "name": "Hub バックアップ",
+      "description": "拡張機能内で Persona Hub の定期・手動バックアップ（PostgreSQL 検証付きダンプ、~/.persona ハードリンクスナップショット、任意の SSH オフサイト同期、世代管理）を直接実行し、マスク済みログや異常時の受信トレイ通知を提供します。persona_backup.py や systemd と連携する外部モードにも対応します。",
+      "tags": [
+        "バックアップ",
+        "運用",
+        "アラート"
+      ]
+    }
+  },
+  "project-hub": {
+    "en": {
+      "name": "Project Hub",
+      "description": "Coordinate multi-session projects on a causal evolution topology board with a sandbox-safe leader drawer, two-tier causal/inferred edges, time-budgeted Feishu/Lark minutes sync, and controlled KB write-back.",
+      "tags": [
+        "Project Management",
+        "Topology",
+        "Workspace",
+        "Automation"
+      ]
+    },
+    "ja": {
+      "name": "プロジェクトワークベンチ",
+      "description": "サンドボックス安全なリーダー会話ドロワー、全体の因果トポロジー可視化、因果/推論の二層エッジ、Feishu/Lark 議事録の時間予算付き同期、制御された KB 書き戻しを備えたプロジェクト推進ワークベンチです。",
+      "tags": [
+        "プロジェクト管理",
+        "因果トポロジー",
+        "ワークスペース",
+        "自動化"
+      ]
+    }
+  },
+  "doubao-asr": {
+    "en": {
+      "name": "Doubao ASR",
+      "description": "Transcribe meetings, dictation and audio files through the non-official private speech endpoint used by the Doubao IME Android client. Audio is sent to Doubao servers; the built-in fixed client identifier is not an account or device secret. No official stability is promised; for personal learning and local use only.",
+      "tags": [
+        "Speech",
+        "Transcription",
+        "Doubao"
+      ]
+    },
+    "ja": {
+      "name": "Doubao ASR",
+      "description": "Doubao IME Android クライアントが使う非公式のプライベート音声エンドポイントで、会議・音声入力・音声ファイルを文字起こしします。音声は Doubao サーバーへ送信されます。内蔵の固定クライアント ID はアカウントや端末の秘密情報ではありません。公式の安定性保証はなく、個人の学習・ローカル利用のみを目的とします。",
+      "tags": [
+        "音声",
+        "文字起こし",
+        "Doubao"
+      ]
+    }
+  },
+  "catbus": {
+    "en": {
+      "name": "catbus: Drive Any Platform",
+      "description": "Drive any platform from Persona or your agents with one CLI and unified JSON. Search, read, download, publish, comment, react, message, watch live chats, check tickets, and more across RedNote, Douyin, TikTok, Bilibili, Kuaishou, Weibo, Xianyu, Taobao, JD, X, YouTube, 12306, Maoyan, Jimeng, M-Team, Discord, and more as new platforms land. Install catbus-cli (https://github.com/cv-cat/catbus) and sign in locally (~/.catbus/ is never read); destructive CLI commands emit CONFIRM_REQUIRED unless -y is passed; most platforms use unofficial web protocols.",
+      "tags": [
+        "CLI",
+        "Every Platform",
+        "RedNote",
+        "Bilibili",
+        "Douyin",
+        "Search",
+        "Publish"
+      ]
+    },
+    "ja": {
+      "name": "catbus：あらゆるプラットフォームを操作",
+      "description": "1 つの CLI と統一 JSON であらゆるプラットフォームを操作。小紅書・Douyin・TikTok・Bilibili・快手・Weibo・閑魚・淘宝・京東・X・YouTube・12306・猫眼・即夢・M-Team・Discord などで、検索・閲覧・ダウンロード・投稿・コメント・いいね・DM・ライブ監視・チケット照会などを一貫して実行できます（対応プラットフォームは随時拡大）。端末に catbus-cli（https://github.com/cv-cat/catbus）を導入しローカル端末でログインして利用します（~/.catbus/ は読みません）。破壊的操作は CLI が CONFIRM_REQUIRED を返します。",
+      "tags": [
+        "CLI",
+        "全プラットフォーム",
+        "小紅書",
+        "Bilibili",
+        "Douyin",
+        "検索",
+        "投稿"
       ]
     }
   }

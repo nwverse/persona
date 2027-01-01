@@ -105,11 +105,13 @@ type docRef struct {
 // searchSnap is the index as one search sees it. Never changed once published.
 type searchSnap struct {
 	segs  []*indexSeg
-	where map[string]docRef    // by path: the file's entry in the newest segment that has one
+	where locations            // by path: the file's entry in the newest segment that has one
 	log   map[string]*builtDoc // by path: the files in the log; they come before where
 }
 
-func (s *searchSnap) empty() bool { return s == nil || len(s.where) == 0 && len(s.log) == 0 }
+func (s *searchSnap) empty() bool {
+	return s == nil || len(s.where.base)+len(s.where.delta) == 0 && len(s.log) == 0
+}
 
 // indexState is what a store knows of the index on disk: the snapshot searches use, and what the next update goes
 // on from. Never changed once stored: loading and publishing store another.
@@ -125,7 +127,8 @@ type indexState struct {
 
 // searchIndex is a store's index.
 type searchIndex struct {
-	hybrid v2Cache
+	directory atomic.Pointer[searchDirectory]
+	hybrid    v2Cache
 	// update: one writer at a time (UpdateSearchIndex), for the whole of its run. A run takes the state it starts
 	// from and keeps its own manifest and log length from there on (indexUpdate), so a search that reads the index
 	// from disk again while it runs (reload: the index was removed under both) changes nothing the run reads.
@@ -146,7 +149,9 @@ type searchIndex struct {
 	purge atomic.Bool
 	// content remembers recent files' content digests and the stat that produced them, so a metadata-only rewrite
 	// can avoid tokenization and a new index entry. Only UpdateSearchIndex accesses it, under update.
-	content map[string]indexedContent
+	content      map[string]indexedContent
+	contentOrder []string
+	contentBytes int64
 	// Unlike the pending flag, this changes on every purge, even before an update.
 	purgeEpoch atomic.Uint64
 	// hook is nil but in a test, which sets it before the store is used: it is called at the moments named below
@@ -221,23 +226,33 @@ func (ix *searchIndex) snapshotContext(ctx context.Context, dir string, follow b
 // lockMutexContext waits for a short critical section without making a canceled caller wait on a sync.Mutex that
 // another goroutine holds while reading the index or walking directories.
 func lockMutexContext(ctx context.Context, mu *sync.Mutex) bool {
+	if mu.TryLock() {
+		return true
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if ctx.Err() != nil {
+		return false
+	}
+	delay := 50 * time.Microsecond
+	const maxDelay = 10 * time.Millisecond
+	t := time.NewTimer(delay)
+	defer t.Stop()
 	for {
-		if mu.TryLock() {
-			return true
-		}
-		if err := ctx.Err(); err != nil {
-			return false
-		}
-		t := time.NewTimer(10 * time.Millisecond)
 		select {
 		case <-ctx.Done():
-			t.Stop()
 			return false
 		case <-t.C:
 		}
+		if mu.TryLock() {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		delay = min(delay*2, maxDelay)
+		t.Reset(delay)
 	}
 }
 
@@ -374,7 +389,7 @@ func indexNamed(name, kind, ext string) bool {
 }
 
 // whereOf maps every path of segs to its entry in the newest segment that has one.
-func whereOf(segs []*indexSeg) map[string]docRef {
+func whereOf(segs []*indexSeg) locations {
 	n := 0
 	for _, s := range segs {
 		n += len(s.docs)
@@ -385,7 +400,7 @@ func whereOf(segs []*indexSeg) map[string]docRef {
 			where[d.name] = docRef{seg: int32(i), id: uint32(id), mod: d.mod, size: d.size}
 		}
 	}
-	return where
+	return locations{base: where}
 }
 
 // readIndexLog reads the log at path: its files (the last entry of each), how many of its bytes are whole entries,
@@ -523,7 +538,7 @@ func (f *searchFilter) skip(name string, st fileTime) bool {
 		}
 		return !keysMay(d.keys, f.clauses)
 	}
-	r, ok := f.snap.where[name]
+	r, ok := f.snap.where.lookup(name)
 	return ok && r.mod == st.mod && r.size == st.size && !f.cand[r.seg].has(r.id)
 }
 
@@ -689,6 +704,7 @@ func (s *Store) SearchIndexPurge() {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	s.search.purgeEpoch.Add(1)
+	s.search.replaceDirectory(nil)
 	if cache.purged != nil {
 		close(cache.purged)
 		cache.purged = nil
@@ -697,6 +713,33 @@ func (s *Store) SearchIndexPurge() {
 	clear(cache.slots[:])
 	cache.sources = nil
 	cache.bytes = 0
+}
+
+// DiscardSearchIndex removes the rebuildable FTS cache after a durable
+// purge. Its old segments can contain terms from removed artifacts.
+func (s *Store) DiscardSearchIndex() error {
+	if s.ReadOnly() {
+		return ErrReadOnly
+	}
+	s.SearchIndexPurge()
+	ix := &s.search
+	ix.update.Lock()
+	defer ix.update.Unlock()
+	ix.mu.Lock()
+	if err := os.RemoveAll(s.searchDir()); err != nil {
+		ix.mu.Unlock()
+		return err
+	}
+	ix.state.Store(nil)
+	ix.content = nil
+	ix.contentOrder = nil
+	ix.contentBytes = 0
+	ix.ready.Store(false)
+	ix.broken.Store(false)
+	ix.purge.Store(true)
+	ix.mu.Unlock()
+	s.SearchIndexPurge()
+	return nil
 }
 
 // writeIndexFile replaces path with data through a temporary file, synced before it is renamed. A segment is synced
@@ -759,13 +802,41 @@ func SearchIndexFileKind(path string) string {
 }
 
 // cloneWhere copies where for a new snapshot that adds seg (at index i) to it.
-func cloneWhere(where map[string]docRef, i int, seg *indexSeg) map[string]docRef {
-	out := maps.Clone(where)
-	if out == nil {
-		out = make(map[string]docRef, len(seg.docs))
+func cloneWhere(where locations, i int, seg *indexSeg) locations {
+	if len(where.base) == 0 && i == 0 {
+		return whereOf([]*indexSeg{seg})
 	}
+	out := make(map[string]docRef, len(where.delta)+len(seg.docs))
+	maps.Copy(out, where.delta)
 	for id, d := range seg.docs {
 		out[d.name] = docRef{seg: int32(i), id: uint32(id), mod: d.mod, size: d.size}
 	}
-	return out
+	return locations{base: where.base, delta: out}
+}
+
+// Opening or merging segments establishes an immutable base. Only the newer
+// names are copied on append. Log entries still take priority over both.
+type locations struct {
+	base, delta map[string]docRef
+}
+
+func (w locations) lookup(name string) (docRef, bool) {
+	if r, ok := w.delta[name]; ok {
+		return r, true
+	}
+	r, ok := w.base[name]
+	return r, ok
+}
+
+func (w locations) entries(yield func(string, docRef) bool) {
+	for name, r := range w.delta {
+		if !yield(name, r) {
+			return
+		}
+	}
+	for name, r := range w.base {
+		if _, shadowed := w.delta[name]; !shadowed && !yield(name, r) {
+			return
+		}
+	}
 }

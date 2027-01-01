@@ -122,6 +122,30 @@ describe("projectOverviewHeader", () => {
     expect(projectOverviewHeader(snap, "regular").showFollowAll).toBe(false);
     expect(projectOverviewHeader(snap, "compact").showFollowAll).toBe(true);
   });
+
+  it("ignores region limit (including limit: 0) because overview header has no More menu", () => {
+    const snap = makeSnapshot([
+      {
+        scope: uIPlacementScope("global"),
+        region_id: uIPlacementRegionID(OVERVIEW_HEADER_REGION),
+        limit: 0,
+        entries: [webEntry(OVERVIEW_FOLLOW_ALL, "pinned")],
+      },
+    ]);
+    expect(projectOverviewHeader(snap, "regular").showFollowAll).toBe(true);
+    expect(projectOverviewHeader(snap, "compact").showFollowAll).toBe(true);
+
+    const hiddenWithLimit = makeSnapshot([
+      {
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(OVERVIEW_HEADER_REGION),
+        limit: 0,
+        entries: [{ id: uIPlacementID(OVERVIEW_FOLLOW_ALL), visibility: "hidden" }],
+      },
+    ]);
+    expect(projectOverviewHeader(hiddenWithLimit, "regular").showFollowAll).toBe(false);
+    expect(projectOverviewHeader(hiddenWithLimit, "compact").showFollowAll).toBe(true);
+  });
 });
 
 describe("Home core/overview.header runtime placement wiring", () => {
@@ -192,6 +216,22 @@ describe("Home core/overview.header runtime placement wiring", () => {
     });
     expect(host.querySelector("[data-overview-needs-you]")).toBeNull();
     expect(host.querySelectorAll(`[data-ui-placement="${OVERVIEW_FOLLOW_ALL}"]`)).toHaveLength(1);
+  });
+
+  it("orders the ordinary left column as Follow-ups, Today, then Yesterday", async () => {
+    localStorage.removeItem(DIRECTION_OUTLINE_LAB_KEY);
+    await (await import("../lib/lazy-page")).loadPages();
+    state.todos = [];
+    await act(async () => {
+      root.render(<Home onToggleSidebar={() => {}} />);
+    });
+    const ids = ["overview-follow", "overview-today", "overview-yesterday"];
+    const sections = ids.map((id) => host.querySelector<HTMLElement>(`#${id}`)!);
+    expect(sections.every(Boolean)).toBe(true);
+    expect(sections.map((section) => section.id)).toEqual(ids);
+    for (let i = 1; i < sections.length; i++) {
+      expect(sections[i - 1].compareDocumentPosition(sections[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
   });
 
   it("with the outline Labs switch on, the outline replaces the follow-up list and the digest", async () => {

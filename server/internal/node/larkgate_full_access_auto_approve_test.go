@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -65,9 +66,7 @@ func TestFullAccessUnknownSendSuffixWithWriteRiskStillConfirms(t *testing.T) {
 	// A send-like shortcut the exact action table does not name can still be labeled Risk: write by the CLI.
 	// The broad send-suffix boundary must keep it on the per-use card even though risk=write is bypass-safe.
 	n, fh, _, work := newBypassScriptPolicyTestNode(t, autoApprovePolicy, proto.ModeBypass, false)
-	n.mu.Lock()
-	n.larkRisks["\x00im +invented-send"] = "write"
-	n.mu.Unlock()
+	knowsRisks(t, n, map[string]string{"\x00im +invented-send": "write"})
 	res := autoApproveCheck(t, n, work, `lark-cli im +invented-send --text hello`)
 	if len(fh.interactions()) != 1 || res.decision == "allow" {
 		t.Fatalf("send-like write-risk shortcut: decision=%q cards=%d, want one confirmed card", res.decision, len(fh.interactions()))
@@ -109,17 +108,17 @@ func TestFullAccessAutoApproveOnlyInLocalFullAccess(t *testing.T) {
 	wantCard(t, "space", n, fh, space)
 
 	n, fh, _, work = newBypassScriptPolicyTestNode(t, autoApprovePolicy, proto.ModeBypass, false)
-	n.gates().markRemote(testThread)
+	n.gates().MarkRemote(testThread)
 	wantCard(t, "remote runtime", n, fh, work)
 
 	n, fh, _, work = newBypassScriptPolicyTestNode(t, autoApprovePolicy, proto.ModeBypass, false)
-	st, _ := n.state.get(testThread)
+	st, _ := recordtest.Get(n.state, testThread)
 	st.Guest = []string{"kb_search"}
-	n.state.put(testThread, st)
+	recordtest.Put(n.state, testThread, st)
 	wantCard(t, "guest", n, fh, work)
 
 	n, fh, _, work = newBypassScriptPolicyTestNode(t, autoApprovePolicy, proto.ModeBypass, false)
-	n.processes.Session(testThread).origin = originInbox
+	n.processes.Session(testThread).TakenFor(originInbox)
 	wantCard(t, "inbox", n, fh, work)
 }
 
@@ -139,7 +138,7 @@ func TestFullAccessSpaceReadHook(t *testing.T) {
 			for _, sub := range []string{"+cells-get", "+csv-get"} {
 				cmd := "python3 - <<'PY'\nimport subprocess\nsubprocess.run(['lark-cli', 'sheets', '" + sub + "', '--range', 'A1:B3'])\nPY"
 				in := hookInput{HookEventName: "PreToolUse", SessionID: testThread, ToolName: "Bash", PermissionMode: proto.ModeBypass, Cwd: cwd, ToolInput: hookwire.Payload(mustRaw(map[string]string{"command": cmd}))}
-				out, err := n.larkGateWithEdit(context.Background(), in, proto.Interaction{SessionID: testThread})
+				out, err := preToolOutput(n.larkGateWithEdit(context.Background(), in, proto.Interaction{SessionID: testThread}))
 				if err != nil || len(fh.interactions()) != 0 {
 					t.Fatalf("%s unexpected card or error: %d, %v", sub, len(fh.interactions()), err)
 				}
@@ -177,7 +176,7 @@ func TestUnattendedOwnerGateHonorsModeAndDenials(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n, fh, _, cwd := newBypassScriptPolicyTestNode(t, policy, tc.mode, false)
 			if tc.remote {
-				n.gates().markRemote(testThread)
+				n.gates().MarkRemote(testThread)
 			}
 			res := autoApproveCheck(t, n, cwd, send)
 			cards := len(fh.interactions())

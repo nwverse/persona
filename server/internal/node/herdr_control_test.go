@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -62,8 +64,8 @@ func resumeHeld(pane, id, cmd string) [2]string {
 
 func resumeHeldAgent(agent, pane, id, cmd string) [2]string {
 	return [2]string{
-		call("pane.clear_agent_authority", map[string]any{"pane_id": pane, "source": resumeSource, "seq": 7}),
-		call("pane.report_agent_session", map[string]any{"pane_id": pane, "source": resumeSource, "agent": agent, "seq": 8,
+		call("pane.clear_agent_authority", map[string]any{"pane_id": pane, "source": termherdr.ResumeSource, "seq": 7}),
+		call("pane.report_agent_session", map[string]any{"pane_id": pane, "source": termherdr.ResumeSource, "agent": agent, "seq": 8,
 			"agent_session_id": id, "resume_argv": []string{"eval", cmd}}),
 	}
 }
@@ -205,11 +207,11 @@ func TestHerdrResumeOfAnIDTheComputerNeverHadIsRefused(t *testing.T) {
 			t.Fatalf("the refused resume reached herdr: %s", c)
 		}
 	}
-	if _, ok := n.state.get(forged); ok {
+	if _, ok := recordtest.Get(n.state, forged); ok {
 		t.Fatal("the refused resume left a record")
 	}
 
-	n.state.put(forged, sessionState{Launcher: "claude", Cwd: cwd}) // Persona started it once; its transcript is gone
+	recordtest.Put(n.state, forged, recordtest.Row{Launcher: "claude", Cwd: cwd}) // Persona started it once; its transcript is gone
 	if _, err := request(t, n, "session.start", map[string]any{"cwd": cwd, "launcher": "claude", "resume_session_id": forged}); err != nil {
 		t.Fatalf("a resume of an id with a record: %v", err)
 	}
@@ -256,18 +258,18 @@ func TestHerdrAnExtensionsResumeOfAnUnlistedChat(t *testing.T) {
 	writeTranscript(t, home, work, own, quiet, prompt(work, "file the receipts"))
 	writeTranscript(t, home, charts, run, quiet, prompt(charts, "chart the resting heart rate"), prompt("/tmp/elsewhere", "and log it"))
 	writeTranscript(t, home, health, chat, quiet, prompt(health, "what do you remember about my sleep"))
-	n.state.put(recorded, sessionState{Launcher: "claude", Cwd: charts, TaskInstructions: "Log the dose every night"})
+	recordtest.Put(n.state, recorded, recordtest.Row{Launcher: "claude", Cwd: charts, TaskInstructions: "Log the dose every night"})
 	writeTranscript(t, home, work, movedIn, quiet, prompt(work, "start here"))
-	n.state.put(movedIn, sessionState{Launcher: "claude", Cwd: health}) // resumed in the space by the owner since
+	recordtest.Put(n.state, movedIn, recordtest.Row{Launcher: "claude", Cwd: health}) // resumed in the space by the owner since
 	writeRollout(t, home, rollout, charts, quiet, quiet)
 	writeTranscript(t, home, private, blocked, quiet, prompt(private, "private things"))
-	n.setBlockedAgentDirs([]string{private})
+	testSetBlockedAgent(n, []string{private})
 	// A first prompt too big for the head read (an inline image) hides where the session started: its tail is outside.
 	big := strings.Repeat("x", 300*1024)
 	writeTranscript(t, home, work, headless, quiet, prompt(charts, "chart this "+big), prompt(work, "and file it"))
-	n.state.put(recordedOut, sessionState{Launcher: "claude", Cwd: work}) // Persona started it; its transcript is gone
+	recordtest.Put(n.state, recordedOut, recordtest.Row{Launcher: "claude", Cwd: work}) // Persona started it; its transcript is gone
 	writeRollout(t, home, rolloutOut, work, quiet, quiet)
-	n.state.put(bigHeadOut, sessionState{Launcher: "claude", Cwd: work})
+	recordtest.Put(n.state, bigHeadOut, recordtest.Row{Launcher: "claude", Cwd: work})
 	if err := n.starts.add(startedOut, &startRec{done: make(chan struct{}), session: proto.Session{SessionID: startedOut, Cwd: work, Starting: true}}); err != nil {
 		t.Fatal(err)
 	}
@@ -301,10 +303,10 @@ func TestHerdrAnExtensionsResumeOfAnUnlistedChat(t *testing.T) {
 			t.Fatalf("a refused resume reached herdr: %s", c)
 		}
 	}
-	if st, _ := n.state.get(recorded); st.Cwd != charts || st.TaskInstructions == "" {
+	if st, _ := recordtest.Get(n.state, recorded); st.Cwd != charts || st.TaskInstructions == "" {
 		t.Fatalf("a refused resume changed the record: %+v", st)
 	}
-	if _, ok := n.state.get(forged); ok {
+	if _, ok := recordtest.Get(n.state, forged); ok {
 		t.Fatal("a refused resume left a record")
 	}
 
@@ -328,7 +330,7 @@ func TestHerdrAResumeElsewhereDoesNotLetAnExtensionPastAHealthRunsRecord(t *test
 		return `{"type":"user","timestamp":"2026-11-05T07:31:12Z","cwd":"` + cwd + `","message":{"role":"user","content":"` + text + `"}}`
 	}
 	writeTranscript(t, home, charts, run, time.Now().Add(-9*24*time.Hour), prompt(charts, "chart the resting heart rate"), prompt(elsewhere, "and log it"))
-	n.state.put(run, sessionState{Launcher: "claude", Cwd: charts, TaskInstructions: "Log the dose every night"})
+	recordtest.Put(n.state, run, recordtest.Row{Launcher: "claude", Cwd: charts, TaskInstructions: "Log the dose every night"})
 	if n.resumeOutsideHealth(t.Context(), run) {
 		t.Fatal("the run with its transcript: resumable")
 	}
@@ -341,7 +343,7 @@ func TestHerdrAResumeElsewhereDoesNotLetAnExtensionPastAHealthRunsRecord(t *test
 	if _, err := request(t, n, "session.start", map[string]any{"cwd": elsewhere, "launcher": "claude", "resume_session_id": run}); err != nil {
 		t.Fatalf("the owner's resume: %v", err)
 	}
-	if st, _ := n.state.get(run); st.Cwd != charts || st.TaskInstructions == "" {
+	if st, _ := recordtest.Get(n.state, run); st.Cwd != charts || st.TaskInstructions == "" {
 		t.Fatalf("the record after the owner's resume elsewhere: %+v", st)
 	}
 	// Claude Code's cleanup takes the transcript.
@@ -362,7 +364,7 @@ func TestHerdrAResumeElsewhereDoesNotLetAnExtensionPastAHealthRunsRecord(t *test
 	}) {
 		t.Fatalf("the refused resume reached herdr: %v", after)
 	}
-	if st, _ := n.state.get(run); st.Cwd != charts || st.TaskInstructions == "" {
+	if st, _ := recordtest.Get(n.state, run); st.Cwd != charts || st.TaskInstructions == "" {
 		t.Fatalf("the refused resume changed the record: %+v", st)
 	}
 }
@@ -383,7 +385,7 @@ func TestHerdrResumeWithoutTranscriptDropsTaskInstructionsAndKeepsSpaceFolder(t 
 			n, f, home := herdrNode(t)
 			charts := mkdir(t, filepath.Join(home, ".persona", "health", "charts"))
 			elsewhere := mkdir(t, filepath.Join(home, "elsewhere"))
-			n.state.put(run, sessionState{
+			recordtest.Put(n.state, run, recordtest.Row{
 				Launcher:               "claude",
 				Cwd:                    charts,
 				TaskInstructions:       rules,
@@ -392,7 +394,7 @@ func TestHerdrResumeWithoutTranscriptDropsTaskInstructionsAndKeepsSpaceFolder(t 
 			if tc.refusalOnly {
 				path := writePruneFile(t, refusalTurnLines("one"))
 				n.mu.Lock()
-				n.paths[run] = path
+				n.localTranscripts.Paths().SetNow(run, path)
 				n.mu.Unlock()
 			}
 			f.reply("workspace.list", map[string]any{"workspaces": []any{}})
@@ -416,7 +418,7 @@ func TestHerdrResumeWithoutTranscriptDropsTaskInstructionsAndKeepsSpaceFolder(t 
 			if strings.Contains(sent, "--append-system-prompt-file") || strings.Contains(sent, rules) {
 				t.Fatalf("transcriptless resume carried task instructions:\n%s", sent)
 			}
-			st, ok := n.state.get(run)
+			st, ok := recordtest.Get(n.state, run)
 			if !ok {
 				t.Fatal("missing session state after resume")
 			}
@@ -436,7 +438,7 @@ func TestHerdrResumeWithoutTranscriptDropsTaskInstructionsAndKeepsSpaceFolder(t 
 		n, f, home := herdrNode(t)
 		charts := mkdir(t, filepath.Join(home, ".persona", "health", "charts"))
 		elsewhere := mkdir(t, filepath.Join(home, "elsewhere"))
-		n.state.put(run, sessionState{
+		recordtest.Put(n.state, run, recordtest.Row{
 			Launcher:               "fallback_wrapper",
 			Cwd:                    charts,
 			TaskInstructions:       rules,
@@ -470,36 +472,9 @@ func TestHerdrResumeWithoutTranscriptDropsTaskInstructionsAndKeepsSpaceFolder(t 
 		if sent := strings.Join(f.trace("pane.send_input"), "\n"); strings.Contains(sent, rules) || strings.Contains(sent, "--append-system-prompt-file") {
 			t.Fatalf("fallback transcriptless resume carried task instructions:\n%s", sent)
 		}
-		st, _ := n.state.get(run)
+		st, _ := recordtest.Get(n.state, run)
 		if st.Cwd != charts || st.TaskInstructions != "" || st.TaskInstructionChannel != "" {
 			t.Fatalf("unexpected state after fallback transcriptless resume: %+v", st)
-		}
-	})
-
-	t.Run("keepSpaceCwd", func(t *testing.T) {
-		home := t.TempDir()
-		charts := filepath.Join(home, ".persona", "health", "charts")
-		notes := filepath.Join(home, ".persona", "health", "notes")
-		otherSpace := filepath.Join(home, ".persona", "tracks", "work", "sub")
-		outside := filepath.Join(home, "proj")
-		otherOutside := filepath.Join(home, "other")
-
-		cases := []struct {
-			name string
-			prev string
-			next string
-			want string
-		}{
-			{"space to outside stays in space", charts, outside, charts},
-			{"space to another space stays in original space", charts, otherSpace, charts},
-			{"space to same space updates", charts, notes, notes},
-			{"outside to outside updates", outside, otherOutside, otherOutside},
-			{"outside to space updates", outside, charts, charts},
-		}
-		for _, tc := range cases {
-			if got := keepSpaceCwd(tc.prev, tc.next); got != tc.want {
-				t.Errorf("%s: keepSpaceCwd(%q, %q) = %q, want %q", tc.name, tc.prev, tc.next, got, tc.want)
-			}
 		}
 	})
 }
@@ -657,6 +632,7 @@ func TestHerdrStartThatNeverRunsClaudeClosesItsTab(t *testing.T) {
 func TestHerdrStartThatNeverGetsReady(t *testing.T) {
 	n, f, home := herdrNode(t)
 	withStartWaits(n, time.Minute, 1500*time.Millisecond)
+	n.readyPoll = 20 * time.Millisecond
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	startHerdr(f, "w1:p2", proto.StatusWorking)
@@ -685,6 +661,7 @@ func TestHerdrStartThatNeverGetsReady(t *testing.T) {
 func TestHerdrStartWhoseClaudeExitsFailsAtOnce(t *testing.T) {
 	n, f, home := herdrNode(t)
 	withStartWaits(n, time.Minute, time.Minute)
+	n.readyPoll = 20 * time.Millisecond
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	f.reply("pane.list", map[string]any{"panes": []any{map[string]any{"pane_id": "w1:p2", "tab_id": "w1:t2"}}})
@@ -840,8 +817,8 @@ func TestHerdrSendFallsBackToTyping(t *testing.T) {
 // session.send to a claude: the box is checked first (a draft refuses the send, nothing typed); after the prompt a
 // box still showing it after the grace period gets one Enter.
 func TestHerdrSendChecksThePaneAndPressesEnterForAStuckPrompt(t *testing.T) {
-	withSubmitGrace(t, 200*time.Millisecond)
 	n, f, _ := herdrNode(t)
+	n.claudeTiming.Grace = 200 * time.Millisecond
 	seedAgents(t, n, f,
 		claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/s", ""),
 		claudeAgent(sidB, proto.StatusIdle, "w1:p2", "w1:t2", "w1", "/tmp/s", ""))
@@ -926,7 +903,7 @@ func TestHerdrSendResumesWithTheHubsLauncher(t *testing.T) {
 			writeTranscript(t, home, cwd, sidA, time.Now(),
 				`{"type":"user","timestamp":"2026-01-01T00:00:00Z","cwd":"`+cwd+`","message":{"role":"user","content":"hello"}}`)
 			if tc.recorded != "" {
-				n.state.put(sidA, sessionState{Launcher: tc.recorded, Cwd: cwd})
+				recordtest.Put(n.state, sidA, recordtest.Row{Launcher: tc.recorded, Cwd: cwd})
 			}
 			n.freshForks = map[string]bool{sidA: true} // only a branch is started by a message (#4754)
 			f.reply("workspace.list", map[string]any{"workspaces": []any{}})

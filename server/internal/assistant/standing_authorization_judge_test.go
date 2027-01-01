@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing/standingtest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -101,7 +104,7 @@ func TestStandingAuthorizationJudgeConservativeFailures(t *testing.T) {
 			ix := proto.Interaction{Kind: proto.IxPlan, Plan: "Merge the pull request and verify it locally."}
 			m := &standingJudgeTestModel{reply: test.reply, err: test.err}
 			a, err := assessStandingWith(t.Context(), m, ix, "Finish the existing task.")
-			if err == nil && standingAssessmentAllowed(routeStandingGrant(), a, ix) {
+			if err == nil && standing.AllowsAssessment(routeStandingGrant(), a.WithinTask, a.Complete, a.Proceed, a.Actions, ix) {
 				t.Fatalf("unclear or failed assessment was approved: %+v", a)
 			}
 		})
@@ -172,15 +175,15 @@ func TestStandingAuthorizationNaturalCardsDatabase(t *testing.T) {
 			grant.Actions = test.granted
 			grant.Conditions = []string{"ci_green", "no_conflicts"}
 			if test.worktree {
-				fixture := newStandingRepositoryFixture(t)
-				grant.Directory = fixture.main
+				fixture := standingtest.NewRepositoryFixture(t)
+				grant.Directory = fixture.Main
 				standingFixtureNode(t, e.f)
 				agents := append([]proto.Session(nil), e.agents...)
-				agents[0].Cwd = fixture.tree
+				agents[0].Cwd = fixture.Tree
 				e.sessions("mac", agents...)
 				e.f.setSessions("mac", agents...)
 				e.s.todos.mu.Lock()
-				e.s.todos.todos[e.todo.ID].Agents[0].Cwd = fixture.tree
+				e.s.todos.todos[e.todo.ID].Agents[0].Cwd = fixture.Tree
 				e.s.todos.mu.Unlock()
 			} else {
 				e.f.answerNode("git.status", func(_ string, args json.RawMessage) (any, error) {
@@ -241,10 +244,9 @@ func TestStandingAuthorizationNaturalCardsDatabase(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-			putPending(e.s, p)
-			e.s.record(ix)
-			e.s.announce(ix)
+			p := pendCard(e.s, cardbooktest.Card{Ix: ix})
+			e.s.Record(ix)
+			e.s.Announce(ix)
 			record, err := database.InteractionRecord(t.Context(), ix.ID)
 			if err != nil {
 				t.Fatal(err)
@@ -253,16 +255,15 @@ func TestStandingAuthorizationNaturalCardsDatabase(t *testing.T) {
 				if (!test.simple && (m.calls != 1 || m.budget <= 0 || m.budget > 5*time.Second)) || (test.simple && m.calls != 0) || record.Status != "resolved" || record.Resolution == nil {
 					t.Fatalf("natural card did not reach the judge within the route's 5 s and persist: calls=%d budget=%s record=%+v", m.calls, m.budget, record)
 				}
-				select {
-				case answer := <-p.done:
-					if answer.AnsweredBy != proto.AnsweredByAssistant || !strings.Contains(answer.Reason, grant.ID) {
-						t.Fatalf("hook authority missing: %+v", answer)
-					}
-					if !test.question && (answer.Approve == nil || !*answer.Approve || answer.Mode != "default") {
-						t.Fatalf("plan granted permissions or remained unapproved: %+v", answer)
-					}
-				default:
+				answer, heard := cardbooktest.Heard(t, &e.s.fleet.cards, p)
+				if !heard {
 					t.Fatal("the hook received no answer")
+				}
+				if answer.AnsweredBy != proto.AnsweredByAssistant || !strings.Contains(answer.Reason, grant.ID) {
+					t.Fatalf("hook authority missing: %+v", answer)
+				}
+				if !test.question && (answer.Approve == nil || !*answer.Approve || answer.Mode != "default") {
+					t.Fatalf("plan granted permissions or remained unapproved: %+v", answer)
 				}
 				rows := decisionsOf(t, database, e.todo.ID)
 				if len(rows) != 1 || rows[0].Source != db.DecisionAgent || !strings.Contains(rows[0].Reason, grant.ID) {

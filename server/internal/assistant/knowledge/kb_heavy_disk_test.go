@@ -205,26 +205,30 @@ func TestStartupPassesWaitForTheHeavyDiskLock(t *testing.T) {
 	if !c.kb.passed {
 		t.Fatal("startup passes did not finish once the lock was free")
 	}
+	if report, err := e.ReconcileLegacyItemMetadata(t.Context()); err != nil || !report.Skipped {
+		t.Fatalf("startup did not complete legacy metadata reconciliation: %+v, %v", report, err)
+	}
 }
 
 func TestArchiveScanStaysDueWhileTheLockIsHeld(t *testing.T) {
 	c, e, _, tool := heavyDiskFixture(t)
-	var r Rounds
+	// The archive scan's cadence moved to the chat-compression/project lanes; their scans embed kbScans.
+	r := &kbScans{}
 	tool.lock()
-	if _, _, ok := c.dueHeavyDisk(context.Background(), e, kbHeavyScan, r.scan.due); ok {
+	if _, _, ok := c.dueHeavyDisk(context.Background(), e, kbHeavyScan, r.due); ok {
 		t.Fatal("the archive scan started while the host tool held the lock")
 	}
-	if !r.scan.due(time.Now()) {
+	if !r.due(time.Now()) {
 		t.Fatal("a deferred archive scan is no longer due")
 	}
 	tool.unlock()
-	_, s, ok := c.dueHeavyDisk(context.Background(), e, kbHeavyScan, r.scan.due)
+	_, s, ok := c.dueHeavyDisk(context.Background(), e, kbHeavyScan, r.due)
 	if !ok || !s.Held() {
 		t.Fatalf("the archive scan did not start once the lock was free: ok=%v", ok)
 	}
 	s.End()
-	r.scan.ran(time.Now(), false)
-	if _, _, ok := c.dueHeavyDisk(context.Background(), e, kbHeavyScan, r.scan.due); ok {
+	r.ran(time.Now(), false)
+	if _, _, ok := c.dueHeavyDisk(context.Background(), e, kbHeavyScan, r.due); ok {
 		t.Fatal("a scan that is not due took the lock")
 	}
 }
@@ -549,4 +553,88 @@ func TestIndexLaneReleasesTheLockWhenTheUpdatePanics(t *testing.T) {
 	}()
 	tool.lock() // the deferred End gave the share back
 	tool.unlock()
+}
+
+func TestProjectScanAfterCompressionPressureCap(t *testing.T) {
+	t.Setenv(kbArchiveMaintenanceEnv, "normal")
+	c, e, _, _ := heavyDiskFixture(t)
+	c.kbPressure.sample = func() kbResourceSample { return kbResourceSample{ioFull10: 99} }
+	now := time.Now()
+	c.heavyDisk.now = func() time.Time { return now }
+	scans := &kbScanMaintenance{}
+	c.kbMaintainScans(t.Context(), e, scans)
+	if !scans.compression.last.IsZero() || !scans.projects.last.IsZero() {
+		t.Fatal("heavy scans must initially defer under pressure")
+	}
+	now = now.Add(kbHeavyDiskPressureMax)
+	c.kbMaintainScans(t.Context(), e, scans)
+	if scans.compression.last.IsZero() {
+		t.Fatal("compression did not run first at the pressure cap")
+	}
+	if scans.projects.last.IsZero() {
+		t.Fatal("compression reset the due project scan's pressure budget")
+	}
+}
+
+func TestSummaryScanUnderPressureAndHostLock(t *testing.T) {
+	t.Setenv(kbArchiveMaintenanceEnv, "normal")
+	c, e, _, tool := heavyDiskFixture(t)
+	c.kbPressure.sample = func() kbResourceSample { return kbResourceSample{ioFull10: 99} }
+	now := time.Now()
+	c.heavyDisk.now = func() time.Time { return now }
+	e.Store.RecordSourceEvents = func() bool { return true }
+	putRetainSummary(t, e, "bridge", "Original.", nil)
+	putRetainSummary(t, e, "garden", "Unchanged.", nil)
+	path := e.Store.Path(kb.KindProject, "bridge", "summary.md")
+	edit := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stamp := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scans := &kbScanMaintenance{}
+	scan := func(want int) {
+		t.Helper()
+		c.kbMaintainScans(t.Context(), e, scans)
+		if !scans.projects.last.IsZero() {
+			t.Fatal("full project scan ran under pressure before its cap")
+		}
+		events, err := e.Store.SourceEventReceipts(0, 10)
+		if err != nil || len(events) != want {
+			t.Fatalf("got %d receipts, want %d: %v", len(events), want, err)
+		}
+		for _, event := range events[2:] {
+			ref := event.SourceRefs[0]
+			if ref.SourceID != "project:bridge" {
+				t.Fatal("unchanged project was republished")
+			}
+		}
+	}
+	edit("Changed.")
+	tool.lock()
+	scan(2)
+	tool.unlock()
+	scan(3)
+	edit("Changed again.")
+	scan(3) // Repeated kicks while the full scan is due must respect the summary interval.
+	scans.summaries = scans.summaries.Add(-kbScanEvery)
+	scan(4)
+	scans.summaries = scans.summaries.Add(-kbScanEvery)
+	scan(4)
+
+	edit("Changed while offline.")
+	st, err := kb.NewStore(e.Store.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.RecordSourceEvents = func() bool { return true }
+	e = &kb.Engine{Store: st}
+	scans = &kbScanMaintenance{}
+	scan(5)
+	scans.summaries = scans.summaries.Add(-kbScanEvery)
+	scan(5)
 }

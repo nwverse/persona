@@ -37,15 +37,7 @@ revision-checked `PATCH /api/v1/model-config/purposes/assistant.supervise`. Its 
 The background conversation uses this default unless the owner has picked a model for that chat.
 See [Background supervisor](unified-entry.md#background-supervisor-4927).
 
-For an automatic supervision message, an explicit supervision provider, model, pool or backup chain takes priority
-for that turn, even when the main chat or a leader receives it. Without one, the recipient keeps its own choice.
-A custom role prompt alone never selects a different model. The owner's next message retains the conversation's pick.
-If the dedicated model is incompatible with the receiving conversation, Persona keeps the message queued
-and notifies the owner once per affected conversation. Change or clear the Background supervisor model in
-Settings, or switch the conversation to a compatible engine. Retries back off from 30 seconds to one hour.
-A settings change can wake the queue early. Ordinary relays can still use the conversation's own model.
-Successful supervision delivery clears the notice so a later mismatch can be reported again. The node also
-waits if a busy process would have to run the message on a different model.
+Only the independent background conversation and its verified round forks use `assistant.supervise` (#48764). Its own saved conversation pick takes priority. Main, direction leads and other recipients use their own settings for supervision. Changing the model alone leaves task routing unchanged. An incompatible independent binding keeps the message queued until setup is corrected.
 
 The manager checks the selected account and model before dispatch. During a known quota wait, a queued message
 keeps its delivery ID and a pending decision stays available for revalidation. Both wait until the reset.
@@ -387,7 +379,7 @@ only the prompt and the answer travel.
 - **To-do titles on a launcher wait longer** (#13443): the title `todo.title` gives a to-do a task opens is asked for
   in the background (`docs/assistant/todos.md`, "To-do titles"), within 15 s on an API connection and 50 s on a
   launcher, inside that naming's one minute: agy runs that answered took 12 to 48 s in the issue's logs, so 15 s cut
-  off runs that would have answered. `POST /api/v1/todos/retitle`, which its caller waits for, keeps 15 s.
+  off runs that would have answered. `POST /api/v1/modules/task-workspace/retitle`, which its caller waits for, keeps 15 s.
 - **Background dispatch similarity checks on a launcher wait longer** (#34497): the overlap check (`inbox.judge`,
   operation `dispatch_reuse`) resolves once and keeps 18 s on direct API connections and on synchronous foreground
   callers (`task_plan`, `agent_start`, and plan Start) so interactive requests stay within client timeouts; background
@@ -494,6 +486,14 @@ samples live in `schema/wire/model-switch-all.schema.json` and
   overrides along with the other defaults even when `include_background` is omitted. All clients disclose this legacy
   behavior and require an explicit confirmation before Apply; they still omit `include_background` so strict older
   Managers accept the request. Confirmation resets when the Manager or page changes or sources are reloaded.
+- **Machine runtimes** (#50078): full-access clients that opt in with `runtime_sources=1` can offer a compatible live
+  runtime in single-model mode without a managed account. Opening the source menu reads launcher availability, not
+  every model list. Selecting such a runtime asks `GET /api/v1/model-config/switch-sources?runtime_sources=1&provider=<id>`
+  for the advertised model IDs and thinking levels on the Assistant computer. Without opt-in, the existing source list
+  is unchanged. A `single_source_only` row cannot join balanced pools or change Agent presets. To apply a runtime-only
+  switch, echo the `runtime_preview` token from the dry run; HTTP 409 means another preview is needed, including when
+  the live plan changes with no settings edit. Runtime-only switches reject `follow_defaults: true`; existing
+  conversations keep their model choices. This never grants background invocation or changes pinned settings.
 - `POST /api/v1/model-config/switch-all` takes `provider`, an optional `model` and `effort`, optional `sources`
   (2–3 distinct `{provider, model?, effort?}` entries with at least two launcher or managed sources for a balanced
   pool), `include_background` (off by default; clients omit it unless the Manager advertises `background_opt_in: true`
@@ -661,7 +661,7 @@ Each category shows both “In Effect” and “Model Settings”:
 - Changing providers clears the previous model and thinking effort, preventing fields from different providers being combined.
 - “Restore defaults” clears the choices in the edited row when saved. Each dependent purpose keeps its own saved fields.
 - The web provider wizard can test all three direct API protocols and discover paginated model lists. Catalog context windows take precedence over server-reported values; a server value fills a missing catalog window. If discovery fails, a valid model ID can be entered. Saving is not a paid-availability test. Chat Completions uses Bearer authentication and supports direct model purposes; the server accepts reasoning effort for Responses, Messages and Chat Completions. The web purpose editor offers the same saved and cleared effort controls for Chat Completions on direct categories and purposes with their own records, using stored model capabilities with discovery as a fallback in the direct editor and the direct-purpose protocol levels when metadata is unknown. `providers[].models` carries the stored capabilities used by Chat requests and named probes; `providers[].model_aliases` resolves legacy Chat tier aliases to those stored model IDs. Current hubs mark Chat providers with `chat_effort: true`; an unmarked hub that already lists `effort` for the effective Chat provider remains supported. When an older hub lists effort only for Messages or Responses, switching to a different Chat provider hides the field and omits it from purpose saves. Voice uses its own real-time provider configuration, independently of these model connections.
-- Offline, protocol mismatch, missing provider, and similar states are explicit. An invalid explicit configuration never silently switches providers. Direct-API Messages, Responses and Chat Completions providers carry sealed custom headers on saving, named connection testing/discovery and real calls, including Send Through and compatible launcher HTTP fallback. Values never return through the read API; `header_names` identifies configured fields without exposing them. Reserved protocol and credential fields are rejected, same-origin redirects retain headers, cross-origin redirects omit them, and probes never follow redirects. Direct-API proxy and no_proxy remain rejected because the manager cannot honor those settings. Existing stored entries remain available for repair: explicitly clear these proxy fields in the provider settings; saving, named connection testing/discovery, and direct calls otherwise refuse the unsupported configuration. Antigravity and omp outside its documented Anthropic-compatible custom-gateway path cannot launch with arbitrary headers, so their header-dependent checks fail explicitly instead of implying runtime support.
+- Offline, protocol mismatch, missing provider, and similar states are explicit. An invalid explicit configuration never silently switches providers. Direct-API Messages, Responses and Chat Completions providers carry sealed custom headers on saving, named connection testing/discovery and real calls, including compatible launcher HTTP fallback. Values never return through the read API; `header_names` identifies configured fields without exposing them. Reserved protocol and credential fields are rejected, same-origin redirects retain headers, cross-origin redirects omit them, and probes never follow redirects. The provider's proxy and no_proxy settings likewise apply to direct tests, discovery and inference; `no_proxy: "*"` forces a direct connection past the process-wide HTTP(S) proxy, and an explicit proxy routes through the given HTTP, HTTPS or SOCKS proxy even to loopback addresses when no_proxy is empty. Invalid proxy URLs and ports fail closed. Persisted provider/channel proxy URLs cannot contain userinfo; historical values are masked in settings projections. Launcher updates preserve the stored value when the unchanged proxy field is omitted or the mask is echoed. Channel saves are full replacements: echoing the unchanged mask without `proxy_changed:true`, or omitting `proxy` with `proxy_changed:false`, preserves it, while an explicit empty proxy or a changed proxy is validated and stored as entered. For N-1 Android compatibility, omitting `proxy` from a channel PUT without explicitly sending `proxy_changed:false` also clears it, because installed Android clients omit a blank field when the user clears the proxy. Proxy credentials and their Basic-authorization encodings are redacted from probe and runtime errors. Send Through is the explicit exception: a remote node's `model.http` transport cannot apply manager-side proxy fields, so a nonempty proxy or no_proxy with `via_machine` is rejected rather than ignored. These routing values stay in memory and are not serialized into model configuration. Antigravity and omp outside its documented Anthropic-compatible custom-gateway path cannot launch with arbitrary headers, so their header-dependent checks fail explicitly instead of implying runtime support.
 - **The main chat on a computer's own launcher** (#11772): `provider_ids` lists Model providers only, and they leave out a runtime's launchers. A main-chat purpose (`assistant`, `schedule`, `assistant.supervise`, a task's) set to a launcher that its computer's main-chat picker offers (`?purpose=assistant`, "A conversation's own model (#5033)": a runtime that declares the assistant capability, or a hub.json wrapper only that computer names) gets the status any launcher there gets (unverified, computer offline, node outdated), not "Provider missing or incompatible". The check reads the computer's launchers as last seen and asks no node, by the picker's rule: a Persona-managed provider in that computer's scope takes the place of the computer's own launcher by the same name, so the provider's own compatibility decides. It does not ask whether a provider that skips computers with their own service is used there either: an answer missing or out of date counts as no own service, so reading Model settings never waits on a node (the pickers still ask). A launcher gone from that list, or one there that can't run assistant chats (a runtime without the capability), is still reported incompatible. `meeting.room` keeps its own status for a runtime ("Meeting minutes and the in-meeting conversation (#7980)"). Code: `mainChatOffers` in `server/internal/assistant/models/launcher_mainchat.go`.
 - Concurrent edits to the same item from two devices use revision checks. Conflicts retain the draft and require reloading before saving again.
 
@@ -791,6 +791,15 @@ with no migration of the usage table and nothing new for clients to learn. The f
   - Agent session naming stops before it reads a dialogue: the background pass and a desktop start leave the ledger as
     it is (no lease, no failure counted), so switched back on, sessions are named as before, and a requested name
     answers 409 `model_switched_off`.
+
+  Translation (`translate`) is a category of its own rather than one of Sorting's operations, and can be switched off
+  the same way. It is the master switch: the background pass over new mail does not start (one under way ends before
+  its next mail), and `/api/v1/translate`, `/translate/message` (streamed or not) and `/translate/mail` answer 409
+  `model_switched_off`. Translations made before are still read: from memory, and the one an Inbox item keeps,
+  whichever model made it. `inbox_translate_enabled` keeps its meaning, the background pass alone, and applies only
+  while translation is on. Apps read `can_disable` and `disabled` from
+  `GET /api/v1/model-config/purposes/translate` to hide their Translate buttons; an app from before shows the 409's
+  sentence.
 
   Sorting one item cannot be switched off: it is what the Inbox is for, and without it a connector's item with no rule
   fallback would wait for a model on every round. Routing cannot either: external updates would wait to be routed and
@@ -985,7 +994,7 @@ An Agent preset (a model profile's tier) may list several ordered candidates (`d
 Model configuration belongs to the **manager** (the assistant process `personad assistant`, `docs/assistant/assistant.md`, “Boundary with hub”). hub neither uses models nor stores model configuration:
 
 - The manager owns the model bindings and upgrade marker, providers added in Persona and their sealed keys
-  (`launchers.managed`), hidden launchers (`launchers.hidden`), each computer's last launcher report
+  (`launchers.managed`), which of them were deleted (`launchers.removed`), hidden launchers (`launchers.hidden`), each computer's last launcher report
   (`launchers.zshrc`), presets, and rate-limit pauses. The code is in `server/internal/assistant/models/`.
 - Routes: CRUD for `/api/v1/model-config…`, `/api/v1/launchers`, and `…/check`, `…/restore`, `/api/v1/launchers/presets`, `…/quota`, `…/test`, `…/discover`, `…/import`, plus the new-Agent picker
   `GET /api/v1/machines/{mid}/launchers…`, belong to the manager (`assistantwire.Routes`). hub forwards them unchanged: paths, fields, and errors stay the same; no app changes needed.
@@ -1055,7 +1064,12 @@ Advanced per-machine `machines[].launcher_recovery` in `hub.json` configures the
 - A direction lead's pin comes first: a pinned managed launcher that can't run on the computer is refused in its own words, without a substitute.
 - A switched conversation follows the default when it is the main chat, a direction lead without a pin, the background supervisor, a task's or one Switch all models made follow, and its segment has no model of its own. A follow-up of a task with a model or tier of its own does not. While the default itself is what can't run there (not listed, over its limit, or a composite's failing member), a message goes to the default's backup, role fallback or other member, as in a conversation that never switched. When the segment runs another launcher, which the owner may have picked, that one's wait and substitutes come first, and the default takes the message only when there are none (with a `launcher_note`). Either way for that message only.
 - Clearing the pick of such a conversation writes the default as it is set (a composite as the member it runs now, an execution pool as its candidate), never the backup of the moment. When that can't take the conversation right now, its launcher stays.
-- Deleting a launcher or switching it off moves its switched conversations at once to a default of the same engine. One that follows the default goes to the default's backup when the default isn't there; one that doesn't stays, and it also stays when the owner configured substitutes for the launcher: its next message takes those.
+- Deleting a managed launcher or a channel (#42076) records its launchers (`launchers.removed`, written with the deletion: name, time, and what could resume the private profile their conversations live in; the newest 200, for a year). With a record the default may take the conversation's messages, without the wait, on the same terms whether the deletion moves a switched conversation or a later message asks (`models/launcher_removed.go`, `defaultFor`). Two limits: while the default is over its limit, one that asks later goes to its backup, but one that was moved stays when the default is a gateway with a private profile, or the message a follow-up that keeps its task's model. And a switched conversation that the deletion did not move (its computer was offline, the default could not take it then, or its launcher has substitutes) is not moved later: each message finds its launcher as described here, also one that is relayed to the conversation (supervision, notices, another conversation's message; `models/relay.go`, `Relay`, #42355). Where the owner's message would be refused, or would hand the conversation over to another agent, a relayed one that is queued waits with the growing gap of any setup problem. The owner is told once until one is delivered there, and so is each conversation that sent one.
+  - A conversation that follows the default (here also one with a model of its own or a pin, which the deletion clears, and a follow-up that keeps its task's model) goes to a default of the same engine, or to what stands in for it now, before any substitute. Only a private profile that holds a sign-in keeps it: the computer resumes that on nothing else. A visitor's conversation never goes to the default; it is refused unless a substitute takes it.
+  - Any other goes to the substitutes the owner configured for the launcher, and to the default only without any. Its private profile counts as if the launcher were still there: from a gateway on an API key only to another one on a key.
+  - When only the private profile is against it, the message is refused and names the conversation's model panel. A pick the owner makes there may leave the profile; out of one that holds a sign-in it asks for a switch, as it does while the gateway is there.
+- There is no record, and the message is refused as for a launcher that is only missing, when an older version deleted the launcher, the record was dropped, or it can't be read. A launcher of the same name that is managed again counts over the record, and the next report of a computer drops the record then, as it does when any computer has one of its own. Two gaps remain after going back to an older version and up again: a launcher of a computer's own that came and went in between is not seen, and a gateway that was added again and deleted there keeps the earlier record's profile.
+- Switching a discovered launcher off moves its switched conversations in the same way, but leaves no record.
 - While the managed launchers can't be read, none of them counts as gone (`StoredLaunchersKnown`), and clearing a pick writes no other launcher.
 
 The policy is deliberately an advanced machine configuration for people operating Agent launchers, not another everyday model or account choice in Assistant. Removing the recovery section does not restore the old implicit-default behavior; a full rollback restores the previous hub, manager and node binaries together.
@@ -1082,9 +1096,11 @@ model is chosen and scanned by a name for people; the name a gateway or runtime 
 
 - **One formatter**: `server/internal/modelname` (`Display`, `ContextSize`, `Same`) and its web twin
   `web/src/lib/model-display.ts`, both pinned by `spec/fixtures/model-names/names.json`. A name leaves out where the model
-  runs (a gateway's route `vendor/model`, Bedrock's region and vendor, Vertex's `@date`, a snapshot's date stamp) and its
+  runs (a gateway's route `vendor/model`, Bedrock's region and vendor, Vertex's `@date`, a snapshot's 8-digit `-YYYYMMDD`
+  or valid 6-digit `-YYMMDD` date stamp, each with optional `-N` build counter) and its
   context-window marker (`[1m]`, said as "1M context" on the picker row instead): `seed-ultrafast[1m]` is "Seed
-  Ultrafast", `claude-opus-5-5` "Opus 5.5", `gpt-6.2-sol` "GPT-6.2 Sol". A name a list gives that is not its id stays as
+  Ultrafast", `claude-opus-5-5` "Opus 5.5", `gpt-6.2-sol` "GPT-6.2 Sol". Six-digit stamps require a non-empty model
+  prefix plus valid month (`01`..`12`) and day (`01`..`31`), leaving non-date 6-digit suffixes untouched. A name a list gives that is not its id stays as
   the list wrote it. Requests always carry the raw id; a name never flows back. A model written as a name rather than
   an id (Claude Code's "Set model to `Opus 5.5` and saved as your default for new sessions", a stored "`seed Lite`") is
   read without its Markdown, quotes, terminal styling and that tail (`Clean`), and its lower-case words as a name's
@@ -1115,10 +1131,14 @@ model is chosen and scanned by a name for people; the name a gateway or runtime 
 - **Session info** has the whole chain: the model picked (name and id), the launcher and channel, the model that
   answered exactly as reported, the effort and the context window.
 - **A tier alias is described by what it runs**: Claude Code describes a tier alias a launcher points at another model
-  by its tier ("Custom Opus model (1M context)" for a gateway's model in the Opus tier). The manager rewrites that
-  description by the model's own family where it is a Claude model ("Custom Sonnet model (…)"), else without a family
-  ("Custom model (…)"), before the rows fold (`assistant/models` `tierDescriptions`), so the picker never calls a model
-  Opus that is not.
+  by its tier ("Custom Opus model (1M context)" for a gateway's model in the Opus tier). On a managed non-Anthropic
+  gateway launcher, the manager replaces that generic boilerplate (and generic "From gateway" placeholders) with the
+  launcher's display name (`assistant/models` `gatewayTierDescriptions`) so tier-bound models match sibling rows from
+  the same gateway, and backfills a model's configured display name when Claude Code reported only a raw ID
+  (`withProviderModels`). Elsewhere (native Anthropic / official `claude` and unmanaged shell launchers), the manager
+  rewrites that description by the model's own family where it is a Claude model ("Custom Sonnet model (…)"), else
+  without a family ("Custom model (…)"), before the rows fold (`assistant/models` `tierDescriptions`), so the picker
+  never calls a model Opus that is not.
 - **Public share pages** name only the picked model by its name (`devices/sharing.go` `sessionShareModel`); a routed
   name a transcript reported, or a share stored before names were kept, is never shown to visitors.
 
@@ -1126,7 +1146,7 @@ model is chosen and scanned by a name for people; the name a gateway or runtime 
 
 The model panel of a Persona chat switches that conversation to another launcher, model or reasoning effort, and the choice stays with the conversation: its next messages run on it, on every device, until the user switches again or goes back to the default (the user's ask on 2026-11-12). Model configuration › Main chat stays the default: a conversation without a pick follows it (the main chat, a scheduled task's own conversation, a leader conversation and the background supervisor) or keeps what it runs (the others), as before.
 
-- **Private-profile launcher switches** (#10453): a Claude conversation whose newest transcript is still in another catalogued managed connection's private assistant profile cannot resume on the selected launcher there. The node refuses before replacing its existing process or delivering input, including a model ID from the previous provider. It does not copy sign-in credentials, move transcripts or silently substitute a model. Choose the previous connection to continue, or start a new conversation with the desired connection and one of its models. The hub's saved pick remains visible and can be changed back. Continuing on the same launcher, legacy shell-launcher profiles, and resuming a transcript already moved to the user's profile retain the existing rules. The guard needs the managed catalog; it does not infer ownership of a removed or unknown connection.
+- **Private-profile launcher switches** (#10453): a Claude conversation whose newest transcript is still in another catalogued managed connection's private assistant profile cannot resume on the selected launcher there. The node refuses before replacing its existing process or delivering input, including a model ID from the previous provider. It does not copy sign-in credentials, move transcripts or silently substitute a model. Choose the previous connection to continue, or start a new conversation with the desired connection and one of its models. The hub's saved pick remains visible and can be changed back. Continuing on the same launcher, legacy shell-launcher profiles, and resuming a transcript already moved to the user's profile retain the existing rules. The guard needs the managed catalog; it does not infer ownership of an unknown connection, or of a removed one beyond what its record says (#42076).
 - **The hub keeps conversations inside a managed private profile** (#33900): it applies the node's rule above before
   anything reaches the node (`models.LeavesPrivateProfile`, from the transcript's managed connection to another Claude Code
   connection that can't resume it, such as native `claude` or a signed-in managed profile; API-key connections resume
@@ -1212,7 +1232,7 @@ Only `?purpose=assistant` also includes `main_default`. Its value matches `defau
 After choosing a launcher for a new Agent, select this run's model from the “Model” list. It is the same list shown by `/model` in the terminal when that launcher runs Claude Code / Codex on this computer.
 
 - **Start host**: New Agent requests the catalog for the selected host and keeps separate lists for each host on the same computer. Without an explicit selection, the catalog and the start both use the machine's default host. Changing the host, including by selecting or clearing a workspace, clears Antigravity's selected model, effort, and preset. An explicit Antigravity pick uses the launcher's native effort unless the user picks an effort for this start.
-- **Ask the CLI, not configuration files**: settings.json, config.toml, and launcher environment variables contain only defaults and gateway addresses. The CLI combines its own aliases with the gateway's `/models` response; parsing configuration yourself misses variables set by ~/.zshrc launchers and alias mappings. node starts the CLI once using the launcher as-is (`node/launcher_models.go`): Claude Code receives an `initialize` control request in headless streaming-JSON mode; the response's `models` is the `/model` menu (default / opus / sonnet / haiku resolve to actual models under this launcher's settings, plus every gateway model). Codex uses `model/list` from `codex app-server` (paginated, excluding `hidden`). Kill the entire process group once the list arrives; no messages are sent and no model is called. This Claude run uses `disableAllHooks` (merged with the launcher's own `--settings`), so neither Persona nor user hooks mistake it for a session start.
+- **Ask the CLI, not configuration files**: settings.json, config.toml, and launcher environment variables contain only defaults and gateway addresses. The CLI combines its own aliases with the gateway's `/models` response; parsing configuration yourself misses variables set by ~/.zshrc launchers and alias mappings. node starts the CLI once using the launcher as-is (`node/machineops/launchers/launcher_models.go` keeps the list; each CLI's source under `node/agentexec` asks for it): Claude Code receives an `initialize` control request in headless streaming-JSON mode; the response's `models` is the `/model` menu (default / opus / sonnet / haiku resolve to actual models under this launcher's settings, plus every gateway model). Codex uses `model/list` from `codex app-server` (paginated, excluding `hidden`). Kill the entire process group once the list arrives; no messages are sent and no model is called. This Claude run uses `disableAllHooks` (merged with the launcher's own `--settings`), so neither Persona nor user hooks mistake it for a session start.
 - **In the user's shell**: a shell launcher runs in the shell the node runs every launcher in (`interactiveShell`; `docs/integrations/launchers.md`, "Which shell"). On a Mac that is the account's own bash or zsh as a login shell (`-lic`), so a `claude` that nvm puts on PATH only from `~/.bash_profile`, or Homebrew from `~/.zprofile`, is found as in Terminal; before #16217 the launchd node ran `zsh -ic` and the list failed with `command not found: claude` while sessions, typed into a login tab, started.
 - **A managed provider's gateway models, read by the node** (#8417): with `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` on, Claude Code adds the gateway's `/v1/models` entries to `/model`. Its cache is per config directory and discovery runs in the background, so `initialize` can reflect an earlier run. A managed custom gateway with no explicit `CLAUDE_CONFIG_DIR` uses a temporary profile for probes, keeping the user's model settings and cache out of the result.
   The node also asks that gateway directly while the CLI starts. The discovery switch and proxy still follow the launcher, user settings, and process environment in that order. Credentials come from the launcher. For a custom gateway without an explicit profile, custom headers for this request also come from the launcher. An explicitly selected profile retains its header inheritance. The node adds missing chat models after the CLI's results, matching IDs and resolved aliases with or without `[1m]`. When discovery is off, the launcher has no credential, or the request fails, the CLI's answer stands alone.
@@ -1235,6 +1255,10 @@ After choosing a launcher for a new Agent, select this run's model from the “M
 ## Choosing a model in model configuration (#943)
 
 When a Claude Code / Codex launcher provider is selected in “Model Settings,” “Specific model” also selects from that launcher's `/model` list, using the same list and picker as new-Agent creation (web `ui/ModelPicker.tsx`, Android design-system `JModelSheet`).
+
+**Conversation defaults and Main chat** also offer compatible runtime launchers from the Assistant's online computer (#49394). For example, a connected DSH runtime can be selected without registering another model account. Its models are read from that computer, not from a different computer with a launcher of the same name. Opening the editor does not select a runtime or change what Main chat inherits.
+
+**Connections and Agent defaults** (#50078) use the machine runtime inventory too. Connections shows the computer and which operations are available there: Assistant conversations, Agent starts, and single model calls. A runtime that can start an Agent can be selected for the coding default when the launcher identity is unambiguous. This does not make its session API a background model service: lightweight processing still requires a compatible direct API or a verified single-call driver. Opening or refreshing Connections never changes a default.
 
 - **Which computer is asked**: Model configuration belongs to the manager, not a computer. `GET /api/v1/model-config/providers/{id}/models` chooses an online computer with this launcher and asks node's `launchers.models`: the one specified by `?machine=`, the assistant's computer, the local hub computer, then the others, in that order (`pickMachine` in `assistant/models/models_launchers_routes.go`). ~/.zshrc launchers exist only on the computer defining them; Persona-managed launchers (`personad launch`) run on every computer in their device scope, and “Claude Code default” on every computer. The response includes `machine`, and the page identifies the source computer.
 - **“Default” means empty**: Empty here means inherit. If neither provider nor model was selected, the “Default” row shows the inherited model (the one under “In Effect”); with a selected provider, it shows that provider's default model (the list's default entry).
@@ -1278,7 +1302,19 @@ The `/model` list is not every model a launcher can run: a gateway behind a `~/.
 
 ## Upstream rate limits
 
-Direct-API purposes (knowledge processing, Inbox triage / assessment / drafting, translation, titles) all run in the manager and share the client in `server/internal/ai`. Each connection (address + key, regardless of purpose) has its own gate (`ai/limit.go`):
+Direct-API purposes (knowledge processing, Inbox triage / assessment / drafting, translation, titles) all run in the manager and share the client in `server/internal/ai`. Each normalized model on a connection (address + key) has its own gate across purposes. Explicit account-wide holds still apply to all models using that credential.
+
+Operators can optionally set `agents.triage.channel_429.model_limits` in `manager.json`. For example, this array allows two simultaneous calls and up to twelve starts in any rolling minute for one provider and model.
+
+```json
+[{"provider":"launcher.relay","model":"example-small","max_concurrent":2,"rpm":12}]
+```
+
+The first matching entry wins. Use the concrete provider ID and resolved model ID (model case and surrounding spaces are ignored). Omit an entry to remove its limits. A missing or non-positive number leaves that dimension unlimited. The list defaults to empty and `channel_429.mode` set to `disabled` bypasses it.
+
+Limits are shared in one manager process across purposes and routes, including requests sent through a node. Each HTTP attempt counts, including compatibility retries. A headless launcher call counts once, regardless of requests inside the CLI. Calls made independently by interactive runtimes are outside this gate. The slot lasts through the stream or launcher call. Excess requests return the existing busy pause immediately, with the next available time for a full minute window. A refusal spends no start and leaves upstream recovery unchanged.
+
+Upstream responses still control the adaptive gate (`ai/limit.go`).
 
 | Upstream response | Interpreted as | Pause behavior |
 | --- | --- | --- |

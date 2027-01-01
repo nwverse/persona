@@ -1,9 +1,10 @@
 // One folded execution summary while running or completed; manual expansion reveals its complete trace (#2602): with
 // intermediate narration and flat action groups, with one rail and one latest-text slot (#10247).
-import { lazy, memo, type ReactElement, type ReactNode, type RefObject, Suspense, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { lazy } from "../LazyPart";
+import { type ComponentProps, memo, type ReactElement, type ReactNode, type RefObject, Suspense, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { childMachineOf, childSessionOf, isChildSessionStep } from "../../lib/child-cards";
 import { useSessionLive, useSessionLiveRetry } from "../../lib/live";
-import type { Item } from "../../lib/types";
+import type { Interaction, Item } from "../../lib/types";
 import { actionSummary, groupTitle, isThinkingOnlyGroup, thinkingOnlyTitle, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isCollaborationStep, isPlanStep, isRowStep, isWorkflowStep, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
 import type { WorkflowCalls } from "../../lib/workflow-reads";
 import type { Segment, Step } from "../../lib/turns";
@@ -11,7 +12,6 @@ import { Collapse, cx, Spinner } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 
 export const WORK_GROUP_HEADER_BASE = "flex w-full min-w-0 items-center gap-1.5 py-[2px] text-left select-none [@media(pointer:coarse)]:-my-[7.5px] [@media(pointer:coarse)]:min-h-10";
-import { ActionRow } from "./ActionRow";
 import { useFreshWords } from "./fresh-words";
 import { inOpenedFold, openFoldRange, useExpanded, useLiveOverride } from "./expanded";
 import { useReveal } from "./search-reveal";
@@ -19,29 +19,57 @@ import { stepWeight, useStepBudget, withinBudget } from "./work-budget";
 import { nodeItemIds } from "../../lib/chat-search";
 import { useStore } from "../../lib/store";
 import { onDemand } from "../../lib/on-demand";
-import { assignAwaitingSteps, candidatesFromToolSteps } from "../../lib/approval-wait";
+import { assignAwaitingSteps, candidatesFromToolSteps, NO_AWAITING, reuseAwaiting } from "../../lib/approval-wait";
 import { AwaitingMapContext } from "../../lib/awaiting-context";
 import type { LatestPlan } from "./latest-plan";
 
 /** Re-exported for callers/tests that resolve the shared map from the chat view module. */
 export { AwaitingMapContext };
 import { Answer } from "./SegmentView";
-import { NoticeRow, Thumb } from "./Steps";
+import { Thumb } from "./LazyPhotos";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
-import { TaskCardGroup } from "./TaskCard";
-import { WorkflowCallCard } from "./WorkflowCard";
 import { LiveThinking as LiveThinkingLine } from "./ThinkingCard";
 import { retryWords } from "./running-status-words";
 import { t } from "../../i18n";
 
+// Tool rows, workflow call cards and their grouped task shell stay behind the collapsed summary (super rule 2) and
+// preload on pointer/focus intent over the summary header so opening stays immediate without suspending the chat.
+export const workActionRow = onDemand(() => import("./ActionRow"));
+export const workWorkflowCard = onDemand(() => import("./WorkflowCard"));
+export const workTaskCard = onDemand(() => import("./TaskCard"));
+const workNoticeRow = onDemand(() => import("./Steps"));
+
+/** Preloads the opened-summary row and task card chunks (used by tests that assert synchronously after expand). */
+export const preloadWorkDetails = () => Promise.all([workActionRow.load(), workWorkflowCard.load(), workTaskCard.load(), workNoticeRow.load()]);
+
+function ActionRow(props: ComponentProps<typeof import("./ActionRow").ActionRow>) {
+  const mod = workActionRow.useModule(true);
+  return mod ? <mod.ActionRow {...props} /> : null;
+}
+
+function NoticeRow(props: ComponentProps<typeof import("./Steps").NoticeRow>) {
+  const mod = workNoticeRow.useModule(true);
+  return mod ? <mod.NoticeRow {...props} /> : null;
+}
+
+function WorkflowCallCard(props: ComponentProps<typeof import("./WorkflowCard").WorkflowCallCard>) {
+  const mod = workWorkflowCard.useModule(true);
+  return mod ? <mod.WorkflowCallCard {...props} /> : null;
+}
+
+function TaskCardGroup(props: ComponentProps<typeof import("./TaskCard").TaskCardGroup>) {
+  const mod = workTaskCard.useModule(true);
+  return mod ? <mod.TaskCardGroup {...props} /> : <>{props.children}</>;
+}
+
 // Subagent cards load when their row is drawn, including standalone collaboration rows.
-const SubagentCard = lazy(() => import("./SubagentCard").then((m) => ({ default: m.SubagentCard })));
+const SubagentCard = lazy(() => import("./SubagentCard").then((m) => m.SubagentCard));
 // the header with the plan's chip after it loads with the plan, off the first screen
-const PlanHead = lazy(() => import("./PlanCard").then((m) => ({ default: m.PlanHead })));
+const PlanHead = lazy(() => import("./PlanCard").then((m) => m.PlanHead));
 // Thought rows too (#5155), with their emphasis parser: only an opened summary draws them.
-const ThinkingRow = lazy(() => import("./ThinkingRow").then((m) => ({ default: m.ThinkingRow })));
+const ThinkingRow = lazy(() => import("./ThinkingRow").then((m) => m.ThinkingRow));
 // A child session's card (#5120) the same way: drawn only once the work summary it sits in is opened.
-const ChildSessionCard = lazy(() => import("./ChildSessionCard").then((m) => ({ default: m.ChildSessionCard })));
+const ChildSessionCard = lazy(() => import("./ChildSessionCard").then((m) => m.ChildSessionCard));
 // A Codex visualization fragment (#10321) the same way: its runtime is a lazy chunk off the first screen.
 const VisualizationCard = lazy(() => import("./VisualizationCard"));
 
@@ -236,8 +264,15 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
   const rowsLive = p.nested ? Boolean(p.rowsLive) : g.live;
   const foldFailed = p.nested ? Boolean(p.foldFailed) : failed && !loading;
   const inside = useMemo(() => ({ ...p, nested: true, rowsLive, foldFailed }), [p, rowsLive, foldFailed]);
+  const preloadWorkIntent = () => {
+    void workActionRow.load().catch(() => {});
+    const tools = collectToolSteps(g.children);
+    if (tools.some((s) => drawnAsTask(s, p))) void workTaskCard.load().catch(() => {});
+    if (tools.some((s) => workflowCard(s, p))) void workWorkflowCard.load().catch(() => {});
+  };
   const toggle = () => {
     const next = !open;
+    if (next) preloadWorkIntent();
     setOpen(next);
     if (next) for (const f of foldsOf(g)) if (f.fold) openFoldRange(p.scope, f.seq, f.fold.through_seq);
   };
@@ -352,12 +387,16 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
             opens={opens}
             open={open}
             onClick={toggle}
+            onIntent={opens ? preloadWorkIntent : undefined}
             title={titleText}
           />
         ) : (
           <button
             type="button"
             onClick={opens ? toggle : undefined}
+            onPointerEnter={opens ? preloadWorkIntent : undefined}
+            onPointerDown={opens ? preloadWorkIntent : undefined}
+            onFocus={opens ? preloadWorkIntent : undefined}
             disabled={!opens}
             aria-expanded={opens ? open : undefined}
             title={titleText}
@@ -480,17 +519,14 @@ type TaskRun = { kind: "tasks"; steps: ToolStep[] };
  *  now (an open group's budget, work-budget.ts); absent, all of them. */
 export function WorkNodes({ nodes, p, live, fade, limit, liveAnswerTarget }: { nodes: WorkNode[]; p: WorkProps; live?: boolean; fade?: boolean; limit?: number; liveAnswerTarget?: RefObject<HTMLDivElement | null> }) {
   const { shown, limits } = withinBudget(nodes, limit);
-  const interactions = useStore((s) => s.interactions);
   const inheritedAwaiting = useContext(AwaitingMapContext);
+  // Under a shared map the cards are not read here, so their changes do not redraw these nodes.
+  const interactions = useStore((s) => (inheritedAwaiting ? undefined : s.interactions));
   // Resolve command-only approval cards once against every tool step in this subtree, one-to-one, so two identical
   // in-flight calls do not both read as waiting for the same card (review r2/r3). When a parent already resolved the
   // whole session/segment, share that map instead of reassigning.
-  const localAwaiting = useMemo(() => {
-    if (inheritedAwaiting) return inheritedAwaiting;
-    const steps = collectToolSteps(nodes);
-    const candidates = candidatesFromToolSteps(steps);
-    return assignAwaitingSteps(interactions, candidates, { mid: p.mid, sid: p.sid });
-  }, [interactions, nodes, p.sid, p.mid, inheritedAwaiting]);
+  const localSteps = useMemo(() => (inheritedAwaiting ? [] : collectToolSteps(nodes)), [nodes, inheritedAwaiting]);
+  const localAwaiting = useAwaitingSteps(interactions, localSteps, p.mid, p.sid);
   const awaitingKeys = inheritedAwaiting ?? localAwaiting;
   const runs: (WorkNode | ToolStep[] | TaskRun)[] = [];
   for (const n of shown) {
@@ -530,15 +566,23 @@ export function WorkNodes({ nodes, p, live, fade, limit, liveAnswerTarget }: { n
   );
 }
 
+/** The waiting step keys among `steps`: the same set object for as long as its keys are the same. */
+function useAwaitingSteps(interactions: readonly Interaction[] | undefined, steps: readonly Step[], mid: string, sid: string): ReadonlySet<string> {
+  const previous = useRef(NO_AWAITING);
+  const value = useMemo(() => {
+    if (!interactions?.length) return NO_AWAITING;
+    const candidates = () => candidatesFromToolSteps(steps.filter((s): s is ToolStep => s.kind === "tool"));
+    return reuseAwaiting(previous.current, assignAwaitingSteps(interactions, candidates, { mid, sid }));
+  }, [interactions, steps, mid, sid]);
+  previous.current = value;
+  return value;
+}
+
 /** Session/segment-wide provider that resolves command-only cards once over every tool step and shares the resulting
  *  set through {@link AwaitingMapContext}, so nested groups and adjacent segments/WorkNodes never re-claim a card. */
 export function SessionAwaitingProvider({ mid, sid, steps, children }: { mid: string; sid: string; steps: readonly Step[]; children: ReactNode }) {
   const interactions = useStore((s) => s.interactions);
-  const value = useMemo(() => {
-    const toolSteps = steps.filter((s): s is ToolStep => s.kind === "tool");
-    const candidates = candidatesFromToolSteps(toolSteps);
-    return assignAwaitingSteps(interactions, candidates, { mid, sid });
-  }, [interactions, steps, mid, sid]);
+  const value = useAwaitingSteps(interactions, steps, mid, sid);
   return <AwaitingMapContext.Provider value={value}>{children}</AwaitingMapContext.Provider>;
 }
 

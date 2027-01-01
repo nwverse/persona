@@ -1,5 +1,7 @@
 package ledger
 
+import "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+
 // v0.6 -> 0.5.4 lossless rollback of ledger-state.json.
 //
 // The rollback runs while the 0.6 binary is still installed. It removes every v0.6-only omitempty field so a
@@ -14,19 +16,11 @@ func IsAutoPromotionMethod(method string) bool {
 	return method == PromotionMethod1107Strict || method == PromotionMethod2w2sRelaxed
 }
 
-// explicitlyConfirmed reports whether r holds an explicit user or confirmed-seed decision that a rollback must
-// keep. Unlike IsUserOrSeedConfirmed it does not treat a wording edit (UserEdited) as a status confirmation.
+// explicitlyConfirmed reports whether r holds an explicit user, seed or
+// supervisor decision that a rollback must keep. Unlike IsExplicitlyConfirmed
+// it does not treat a wording edit (UserEdited) as a status confirmation.
 func explicitlyConfirmed(r *LedgerRule) bool {
-	if r == nil {
-		return false
-	}
-	if r.Origin == OriginUserAuthored || r.Origin == OriginSeedConfirmed {
-		return true
-	}
-	if r.ConfirmedBy == "user" || r.ConfirmedBy == "seed" {
-		return true
-	}
-	return r.HardReason == HardUserConfirmed || r.HardReason == HardSeedHard
+	return r != nil && entry.HasExplicitConfirmation(r.Origin, r.ConfirmedBy, r.HardReason)
 }
 
 // RollbackV06Stats counts what RollbackV06 changed.
@@ -83,11 +77,15 @@ func (s *State) RollbackV06() RollbackV06Stats {
 			stats.HardEscalationsReverted++
 			reverted = true
 		}
+		hadAutoRetiredBasis := r.Status == StatusRetired && r.PromotionBasis != nil && IsAutoPromotionMethod(r.PromotionBasis.Method) && !explicitlyConfirmed(r)
 		if reverted {
 			stats.RevertedRuleIDs = append(stats.RevertedRuleIDs, r.ID)
 		}
 		if stripV06RuleFields(r) {
 			stats.RulesStripped++
+		}
+		if reverted || hadAutoRetiredBasis {
+			r.Revision++
 		}
 	}
 	return stats
@@ -96,13 +94,14 @@ func (s *State) RollbackV06() RollbackV06Stats {
 // stripV06RuleFields clears every v0.6-only omitempty field of r and reports whether any was set.
 func stripV06RuleFields(r *LedgerRule) bool {
 	changed := len(r.HydratedDays) > 0 || len(r.HydratedWeeks) > 0 || len(r.HydratedSceneTypes) > 0 ||
-		r.PromotionBasis != nil || r.PermissionPolarity != "" || r.SupersedesRuleID != "" || r.ReviewBy != ""
+		r.PromotionBasis != nil || r.PermissionPolarity != "" || r.SupersedesRuleID != "" || len(r.SupersedesRuleIDs) > 0 || r.ReviewBy != ""
 	r.HydratedDays = nil
 	r.HydratedWeeks = nil
 	r.HydratedSceneTypes = nil
 	r.PromotionBasis = nil
 	r.PermissionPolarity = ""
 	r.SupersedesRuleID = ""
+	r.SupersedesRuleIDs = nil
 	r.ReviewBy = ""
 	return changed
 }
@@ -117,7 +116,7 @@ func (s *State) HasV06Fields() bool {
 			continue
 		}
 		if len(r.HydratedDays) > 0 || len(r.HydratedWeeks) > 0 || len(r.HydratedSceneTypes) > 0 ||
-			r.PromotionBasis != nil || r.PermissionPolarity != "" || r.SupersedesRuleID != "" || r.ReviewBy != "" {
+			r.PromotionBasis != nil || r.PermissionPolarity != "" || r.SupersedesRuleID != "" || len(r.SupersedesRuleIDs) > 0 || r.ReviewBy != "" {
 			return true
 		}
 	}

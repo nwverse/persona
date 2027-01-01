@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -49,7 +50,7 @@ type UsageHost interface {
 	// TrashDirs returns the trash files dir and optional info dir.
 	TrashDirs() (files, info string, err error)
 	// RestoreOne restores one decoded trash record into its original location.
-	RestoreOne(files, info string, t TrashID) error
+	RestoreOne(files, info string, t machinefile.TrashID) error
 	// VerifyTrashDirs refuses symlinked or non-directory trash components.
 	VerifyTrashDirs() error
 }
@@ -58,12 +59,13 @@ type UsageHost interface {
 // the trash. Its concrete record is unexported and exposed by alias so the
 // package adds no app-exported-record.
 type usageService struct {
-	host UsageHost
+	host    UsageHost
+	workDir string
 
 	once sync.Once
 	m    *workspace.Map
 
-	ledger TrashLedger
+	ledger machinefile.TrashLedger
 }
 
 // UsageService is the construction alias for usageService.
@@ -74,9 +76,9 @@ func NewUsageService(host UsageHost) *UsageService {
 	return &usageService{host: host}
 }
 
-// DiskMap builds the usage map on first use with the node's home/data/cache
+// diskMap builds the usage map on first use with the node's home/data/cache
 // configuration.
-func (s *UsageService) DiskMap() *workspace.Map {
+func (s *UsageService) diskMap() *workspace.Map {
 	s.once.Do(func() {
 		var agents []string
 		for _, v := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME"} {
@@ -89,6 +91,9 @@ func (s *UsageService) DiskMap() *workspace.Map {
 		persona := []string{data}
 		if home != "" {
 			persona = append(persona, identity.DataDir(home))
+		}
+		if wd := filepath.Clean(s.workDir); s.workDir != "" && wd != "" {
+			persona = append(persona, wd)
 		}
 		s.m = workspace.New(workspace.Options{Home: home, Caches: netdiag.CacheFolders(runtime.GOOS, home, os.Getenv),
 			CachesInUse: netdiag.CachesInUse, AgentDirs: agents, PersonaDirs: persona})
@@ -103,7 +108,7 @@ func (s *UsageService) Usage(ctx context.Context, p proto.StorageUsageParams) (p
 	if s.host.Home() == "" {
 		return proto.StorageUsageReport{}, errors.New("no home folder")
 	}
-	r, err := s.DiskMap().Usage(ctx, p)
+	r, err := s.diskMap().Usage(ctx, p)
 	if errors.Is(err, workspace.ErrBadPath) {
 		return r, storageBadRequest("not a folder the map opens")
 	}
@@ -118,7 +123,7 @@ func (s *UsageService) Check(_ context.Context, p proto.StorageCheckParams) (pro
 	if p.Purpose != proto.StoragePurposeTrash && p.Purpose != proto.StoragePurposeOffload {
 		return proto.StorageCheckResult{}, storageBadRequest("purpose is trash or offload")
 	}
-	items := s.DiskMap().Check(p.Paths, p.Purpose)
+	items := s.diskMap().Check(p.Paths, p.Purpose)
 	for i := range items {
 		if items[i].OK && s.host.OffLimitsResolved(items[i].Path) != nil {
 			items[i].OK, items[i].Refusal = false, proto.RefusalPersonaData
@@ -138,7 +143,7 @@ func (s *UsageService) Trash(_ context.Context, p proto.StorageTrashParams) (pro
 	if s.host.Home() == "" {
 		return proto.StorageTrashResult{}, errors.New("no home folder")
 	}
-	m := s.DiskMap()
+	m := s.diskMap()
 	out := proto.StorageTrashResult{DryRun: p.DryRun, Items: []proto.StorageTrashItem{}}
 	out.AvailableBefore = m.Free()
 	var seen []string
@@ -217,7 +222,7 @@ func (s *UsageService) Untrash(_ context.Context, p proto.StorageUntrashParams) 
 	}
 	out := proto.StorageUntrashResult{Restored: []proto.StorageRestoredItem{}}
 	for _, raw := range p.TrashIDs {
-		t, err := DecodeTrashID(string(raw))
+		t, err := machinefile.DecodeTrashID(string(raw))
 		if err != nil {
 			return out, storageBadRequest("bad trash_id")
 		}
@@ -226,7 +231,7 @@ func (s *UsageService) Untrash(_ context.Context, p proto.StorageUntrashParams) 
 		}
 		if real, bytes, ok := s.ledger.Take(string(raw)); ok {
 			_ = real
-			s.DiskMap().Restored(t.Real, bytes)
+			s.diskMap().Restored(t.Real, bytes)
 		}
 		out.Restored = append(out.Restored, proto.StorageRestoredItem{Path: t.Shown})
 	}
@@ -242,7 +247,7 @@ func (s *UsageService) Purge(_ context.Context, p proto.StoragePurgeParams) (pro
 	if !p.Confirm {
 		return proto.StoragePurgeResult{}, &rpc.Error{Code: proto.CodeConfirmationRequired, Message: "a purge needs confirm"}
 	}
-	m := s.DiskMap()
+	m := s.diskMap()
 	out := proto.StoragePurgeResult{Items: []proto.StoragePurgeItem{}}
 	out.AvailableBefore = m.Free()
 	purged := 0
@@ -278,7 +283,7 @@ func (s *UsageService) purgeOne(id proto.StorageTrashID) proto.StoragePurgeItem 
 		it.Status = proto.StoragePurgeUnsupported
 		return it
 	}
-	t, err := DecodeTrashID(string(id))
+	t, err := machinefile.DecodeTrashID(string(id))
 	if err != nil {
 		return it
 	}
@@ -310,4 +315,23 @@ func (s *UsageService) purgeOne(id proto.StorageTrashID) proto.StoragePurgeItem 
 	}
 	it.Status = proto.StoragePurgePurged
 	return it
+}
+
+// UsageServiceHolder builds the disk-usage service once for a node connection.
+// The host is supplied on the first Get; later calls return the same service.
+type UsageServiceHolder struct {
+	once sync.Once
+	svc  *UsageService
+}
+
+// Get returns the cached service, constructing it with host on first use.
+func (h *UsageServiceHolder) Get(host UsageHost) *UsageService {
+	return h.GetWithWorkDir(host, "")
+}
+
+// GetWithWorkDir returns the cached service, constructing it with host and the
+// node's effective work directory (counted as a Persona directory) on first use.
+func (h *UsageServiceHolder) GetWithWorkDir(host UsageHost, workDir string) *UsageService {
+	h.once.Do(func() { h.svc = &usageService{host: host, workDir: workDir} })
+	return h.svc
 }

@@ -5,12 +5,15 @@ import { SecondaryMore } from './SecondaryPlacementActions';
 import {
   askHasExecutionOffer,
   ExecutionPermissionChoice,
+  ExecutionPermissionOffer,
+  formatPermissionGuidanceText,
   parseExecutionPermission,
   permissionBlockedReasonKey,
   permissionDescriptionKey,
   permissionModeKey,
   permissionSourceKey,
-  resolveExecutionChoice
+  resolveExecutionChoice,
+  unverifiedOfferCopy
 } from '../core/ExecutionPermission';
 import { LengthMetrics } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
@@ -26,7 +29,11 @@ import {
   buildCoreTaskDoneCheckRequest,
   buildCoreTaskEditRequest,
   buildCoreTaskHandOffMessage,
+  buildCoreTaskPipelineCancelRequest,
+  buildCoreTaskPipelineRecoverRequest,
   buildCoreTaskPipelineRequest,
+  buildCoreTaskPipelineResumeRequest,
+  rolePipelineRecoveryErrorKey,
   buildCoreTaskQuietRequest,
   buildCoreTaskRemoveGateRequest,
   buildCoreTaskRetryRequest,
@@ -87,6 +94,7 @@ import type {
   TasksKernelDetailResponse,
   TasksKernelGateItem,
   TasksKernelGateKind,
+  TasksKernelHttpRequest,
   TasksKernelItemSummary,
   TasksKernelLinkItem,
   TasksKernelWaitPrerequisite
@@ -1152,6 +1160,78 @@ export struct CoreTasksView {
     }
   }
 
+  private async recoverPipeline(detail: TasksKernelDetailResponse, action: string): Promise<void> {
+    const t = detail.task;
+    const revision = t.role_pipeline && t.role_pipeline.revision > 0
+      ? t.role_pipeline.revision
+      : (this.rolePipeline ? this.rolePipeline.revision : undefined);
+    const req = buildCoreTaskPipelineRecoverRequest(
+      t.id,
+      t.manager,
+      action,
+      revision,
+      util.generateRandomUUID()
+    );
+    await this.runPipelineAction(req, t.id, t.manager, 'role_pipeline_recovery_done');
+  }
+
+  private async cancelPipeline(detail: TasksKernelDetailResponse): Promise<void> {
+    const t = detail.task;
+    const revision = t.role_pipeline && t.role_pipeline.revision > 0
+      ? t.role_pipeline.revision
+      : (this.rolePipeline ? this.rolePipeline.revision : undefined);
+    const req = buildCoreTaskPipelineCancelRequest(t.id, t.manager, revision, util.generateRandomUUID());
+    await this.runPipelineAction(req, t.id, t.manager, '');
+  }
+
+  private async resumePipeline(detail: TasksKernelDetailResponse): Promise<void> {
+    const t = detail.task;
+    const req = buildCoreTaskPipelineResumeRequest(t.id, t.manager);
+    await this.runPipelineAction(req, t.id, t.manager, '');
+  }
+
+  private async runPipelineAction(
+    req: TasksKernelHttpRequest,
+    taskId: string,
+    manager: string,
+    successToastKey: string
+  ): Promise<void> {
+    const selection = this.selectionRevision;
+    if (this.actionBusy || !this.matchesSelection(taskId, manager, selection) || !this.canWriteTasks(manager)) return;
+    const owner = this.model;
+    const gen = owner.connectionGeneration();
+    const scope = owner.scope();
+    this.actionBusy = true;
+    Haptics.tap();
+    try {
+      const admit = (): boolean => this.mounted && owner === this.model && owner.owns(gen, scope) &&
+        this.matchesSelection(taskId, manager, selection);
+      await owner.repo().call(req.path, req.method, req.body || {}, '', admit, false, undefined, false, undefined, req.headers);
+      if (!this.mounted || owner !== this.model || !owner.owns(gen, scope)) return;
+      Haptics.success();
+      if (successToastKey) toastCenter.success(tr(successToastKey));
+      await Promise.all([
+        this.loadList(true),
+        this.loadTaskDetail(taskId, manager)
+      ]);
+    } catch (err) {
+      if (this.mounted && owner === this.model && owner.owns(gen, scope) && selection === this.selectionRevision) {
+        Haptics.error();
+        const status = err instanceof HttpFailure ? err.status : undefined;
+        const failure = rolePipelineRecoveryErrorKey(status);
+        toastCenter.error(tr(failure.key));
+        if (failure.refresh) {
+          await Promise.all([
+            this.loadList(true),
+            this.loadTaskDetail(taskId, manager)
+          ]);
+        }
+      }
+    } finally {
+      if (this.mounted && owner === this.model && owner.owns(gen, scope)) this.actionBusy = false;
+    }
+  }
+
   private async createNewTask(): Promise<void> {
     const selection = this.selectionRevision;
     const title = this.newTitle.trim();
@@ -1230,11 +1310,38 @@ export struct CoreTasksView {
   @Local private execOverrides: Record<string, string> = {};
   @Local private execAdjusting: Record<string, boolean> = {};
 
+  private execMachineLabel(id: string): string {
+    return id ? (this.model.machineName(id) || id) : '';
+  }
+
+  private execOffer(opt: TasksKernelAskOption): ExecutionPermissionOffer | null {
+    return parseExecutionPermission(opt.execution_permission);
+  }
+
   private execChoice(opt: TasksKernelAskOption): ExecutionPermissionChoice | null {
-    const offer = parseExecutionPermission(opt.execution_permission);
+    const offer = this.execOffer(opt);
     if (!offer) return null;
     const override = this.execOverrides[offer.revision] || '';
-    return resolveExecutionChoice(offer, offer.machine, override);
+    return resolveExecutionChoice(offer, this.execMachineLabel(offer.machine), override);
+  }
+
+  private execBlockedWhy(opt: TasksKernelAskOption): string {
+    const offer = this.execOffer(opt);
+    const choice = this.execChoice(opt);
+    if (!offer || !choice || !choice.isBlocked) return '';
+    if (choice.reason === 'unverified') {
+      const copy = unverifiedOfferCopy(offer);
+      return formatPermissionGuidanceText(tr(copy.why), this.execMachineLabel(offer.machine) || offer.machine, offer.launcher);
+    }
+    const key = permissionBlockedReasonKey(choice.reason);
+    return key ? tr(key) : '';
+  }
+
+  private execBlockedNext(opt: TasksKernelAskOption): string {
+    const offer = this.execOffer(opt);
+    const choice = this.execChoice(opt);
+    if (!offer || !choice || !choice.isBlocked || choice.reason !== 'unverified') return '';
+    return tr(unverifiedOfferCopy(offer).next);
   }
 
   private setExecOverride(revision: string, mode: string): void {
@@ -1662,6 +1769,7 @@ export struct CoreTasksView {
             void this.loadList(true);
           })
           .id('core_tasks.refresh')
+            .visibility(this.boardPlacement.visibility.get('core/tasks.board-refresh') !== 'hidden' ? Visibility.Visible : Visibility.None)
 
           if (this.canWriteTasks()) {
             Button({ type: ButtonType.Circle }) {
@@ -1674,6 +1782,7 @@ export struct CoreTasksView {
               this.composerOpen = true;
             })
             .id('core_tasks.add')
+            .visibility(this.boardPlacement.visibility.get('core/tasks.create') !== 'hidden' ? Visibility.Visible : Visibility.None)
           }
         }
       }
@@ -2186,12 +2295,23 @@ export struct CoreTasksView {
                             }, (m: string) => m)
                           }.width('100%')
                         }
-                        if (this.execChoice(opt)!.isBlocked && permissionBlockedReasonKey(this.execChoice(opt)!.reason)) {
-                          Text(tr(permissionBlockedReasonKey(this.execChoice(opt)!.reason)))
+                        if (this.execChoice(opt)!.isBlocked && this.execBlockedWhy(opt)) {
+                          Text(this.execBlockedWhy(opt))
                             .fontSize(Tokens.typeSize('caption', this.isCompact))
                             .minFontScale(Tokens.typeMinScale('caption'))
                             .maxFontScale(Tokens.typeMaxScale('caption'))
-                            .fontColor(Colors.danger).width('100%')
+                            .fontColor(this.execChoice(opt)!.reason === 'unverified' ? Colors.working : Colors.danger)
+                            .wordBreak(WordBreak.BREAK_WORD)
+                            .width('100%')
+                        }
+                        if (this.execChoice(opt)!.isBlocked && this.execBlockedNext(opt)) {
+                          Text(this.execBlockedNext(opt))
+                            .fontSize(Tokens.typeSize('caption', this.isCompact))
+                            .minFontScale(Tokens.typeMinScale('caption'))
+                            .maxFontScale(Tokens.typeMaxScale('caption'))
+                            .fontColor(Colors.secondary)
+                            .wordBreak(WordBreak.BREAK_WORD)
+                            .width('100%')
                         }
                         if (this.execChoice(opt)!.isBlocked && this.execChoice(opt)!.canFallbackToDefault) {
                           Button(tr('perm_use_default_once'), { type: ButtonType.Capsule })
@@ -2304,6 +2424,7 @@ export struct CoreTasksView {
                 .maxFontScale(Tokens.typeMaxScale('caption'))
                 .onClick(() => { this.openTaskLink(d.task.external_run?.url || '', d.task.manager); })
                 .id('core_tasks.detail.external_url')
+            .visibility(this.taskPlacement.visibility.get('core/tasks.external-run') !== 'hidden' ? Visibility.Visible : Visibility.None)
             }
           }
           .width('100%')
@@ -2335,7 +2456,10 @@ export struct CoreTasksView {
             pipeline: this.rolePipeline,
             summary: d.task.role_pipeline,
             taskRawPhase: d.task.rawPhase,
-            compact: this.isCompact
+            compact: this.isCompact,
+            onRecover: (action: string) => { void this.recoverPipeline(d, action); },
+            onCancel: () => { void this.cancelPipeline(d); },
+            onResume: () => { void this.resumePipeline(d); }
           })
         }
 
@@ -2432,6 +2556,7 @@ export struct CoreTasksView {
                 .enabled(!this.actionBusy)
                 .onClick(() => { this.openAddBlockerSheet(d); })
                 .id('core_tasks.detail.add_blocker')
+            .visibility(this.taskPlacement.visibility.get('core/tasks.add-gate') !== 'hidden' ? Visibility.Visible : Visibility.None)
             }
 
             Button(tr('core_tasks_mark_seen'), { type: ButtonType.Capsule })
@@ -2445,6 +2570,7 @@ export struct CoreTasksView {
               .enabled(!this.actionBusy)
               .onClick(() => { void this.markSeen(d); })
               .id('core_tasks.detail.seen')
+            .visibility(this.taskPlacement.visibility.get('core/tasks.mark-seen') !== 'hidden' ? Visibility.Visible : Visibility.None)
 
             if (d.task.start_error) {
               Button(tr('retry'), { type: ButtonType.Capsule })
@@ -2717,6 +2843,7 @@ export struct CoreTasksView {
             .enabled(!this.actionBusy)
             .onClick(() => { this.openAddBlockerSheet(d); })
             .id('core_tasks.detail.blockers.add')
+            .visibility(this.taskPlacement.visibility.get('core/tasks.add-gate') !== 'hidden' ? Visibility.Visible : Visibility.None)
         }
       }
       .width('100%')

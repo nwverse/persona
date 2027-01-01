@@ -1,5 +1,11 @@
 # HarmonyOS client lessons
 
+## Check which badge projection answered (#51905)
+
+A correct badge count can hide a rejected Needs You snapshot: the AgentView fallback may return the same number.
+Replay the registered hook with mixed RFC 3339 offsets from session and card fields, compare the complete ordered
+rows, and assert that the fallback was not called. The hub's `time.RFC3339Nano` writer preserves numeric offsets.
+
 ## Check every Live View publisher
 
 The quick command preview and recording updates can publish independently of the session list. Check the saved
@@ -50,6 +56,11 @@ A native TLS fixture that rotates its final certificate needs a fresh fixture be
 rotate a paired Hub's certificate. SDK test HAPs stop the normal Ability; reopen the application before taking UI
 evidence. With several emulators running, use the device inventory and observed dimensions rather than assuming an
 emulator table's serial column still names the device expected by the test.
+
+New product strings belong in a dedicated `element/<feature>.json` catalog in all four locales, not in the
+shared `element/string.json`: the Wave 117 node test freezes that file against the merge base and fails any
+edit, including legitimate copy changes. Dynamic `tr(key)` keys are fine when the literal key ships in the catalog;
+a code-to-key mapper in a zero-import TypeScript module keeps the mapping unit-testable without the ArkUI runtime.
 
 Use an owned application directory for local Codex/Agent validation. Removing its node-session-directory override
 can cause the node to scan normal personal Agent histories. Keep the override through service rebuilds and restarts.
@@ -125,6 +136,12 @@ on paged items. If an earlier-page read first sees the change, discard the old s
 replacement's latest page. Fold ranges have no history field, so keep the request's owner through delivery.
 Exercise both orders in which the page and the replacement WebSocket batch can arrive.
 
+## Replace the retry owner when a network path changes (#51872)
+
+A path change invalidates the pending dial's epoch. Drop its retry lease as well. Seed a new driver with the current
+path, including offline startup, and replace an unowned retry if recovery and a socket failure cross. A live route
+with writes can defer replacement; a dead one still needs a retry. Test both orders with a retained voice socket.
+
 ## Size socket limits per stream, not per read
 
 The Hub's session list on `/api/v1/ws` grows with the fleet and can pass 1 MiB in one event; a client-wide 1 MiB
@@ -159,6 +176,13 @@ changes the set while the chosen filter keeps its key at a new position. Give th
 (a one-element `ForEach` keyed by the joined filter keys) so a different set builds a new button. Fixed segment lists
 need nothing. Reproduce it by launching with a filter selected while another state's count changes, not only by tapping.
 
+## An intact cache file may already be obsolete (#51976)
+
+The launch file coalesces writes for up to a minute. A committed held receipt or a roster deletion can be newer
+even within the same second. A valid checksum and timestamp prove neither ownership nor freshness. Check the
+current scoped row before accepting a file, and capture the pairing epoch before dispatching an asynchronous
+transcript packer: checking only at completion can admit an old page into a newly paired hub.
+
 ## Bound every value the relational store must read back
 
 The relational store writes a value it cannot read back: past about 2 MB the insert succeeds and the read fails. The
@@ -167,3 +191,14 @@ prompts produced a value cut at 8 MiB. Every launch failed to restore it, so the
 Agents list started empty until the Hub answered, with no visible cause. Bound anything that grows with Hub data before
 writing it (`core/SessionSnapshot.ts`: short display text, then a byte budget), and treat an unreadable value as absent
 so the next write replaces it. Measure on the device: `hdc file recv -b <bundle>` copies a debug build's database.
+
+## A feature list can change without a new hello (#28869)
+
+`features_changed` replaces the hello's features and public layout owner on the same socket. It has no `hub_id`, so the
+event handler adds the paired one before the layout step checks the owner. When the owner leaves, the event still names it
+but lists no view: `UIPlacementReads` then only marks the carrier away, because a lookup by the empty view would clear the
+layout on screen. Run what only a new socket needs (`client_hello`, the outbox, the session list) on the hello alone.
+
+A missing `module.personal-todos` flag has two meanings. Next to the `modules` marker the module is switched off; without
+the marker the manager predates modules. Only the second may use `/api/v1/todos`, so keep three states
+(`personalTodosRoute`) instead of a yes/no check. An absent route alone does not tell them apart (#34278).

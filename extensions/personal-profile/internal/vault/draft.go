@@ -7,6 +7,8 @@ import (
 	"maps"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona-extensions/extensions/personal-profile/internal/store"
 )
 
 var (
@@ -29,6 +31,32 @@ type Draft struct {
 type pendingDraft struct {
 	Draft
 	record Record
+}
+
+const (
+	maxPendingDrafts     = 64
+	maxUncertainRequests = 1024
+)
+
+// ClearPendingDrafts discards all uncommitted in-memory drafts.
+func (service *Service) ClearPendingDrafts() {
+	service.draftMu.Lock()
+	defer service.draftMu.Unlock()
+	clear(service.drafts)
+}
+
+func (service *Service) evictOldestDraftLocked() {
+	var oldestID string
+	var oldestExpiry time.Time
+	for id, pending := range service.drafts {
+		if oldestID == "" || pending.ExpiresAt.Before(oldestExpiry) || (pending.ExpiresAt.Equal(oldestExpiry) && id < oldestID) {
+			oldestID = id
+			oldestExpiry = pending.ExpiresAt
+		}
+	}
+	if oldestID != "" {
+		delete(service.drafts, oldestID)
+	}
 }
 
 func (service *Service) PrepareDraft(input Record) (Draft, error) {
@@ -87,6 +115,9 @@ func (service *Service) PrepareDraft(input Record) (Draft, error) {
 	service.draftMu.Lock()
 	defer service.draftMu.Unlock()
 	maps.DeleteFunc(service.drafts, func(_ string, pending pendingDraft) bool { return !now.Before(pending.ExpiresAt) })
+	for len(service.drafts) >= maxPendingDrafts {
+		service.evictOldestDraftLocked()
+	}
 	service.drafts[draft.DraftID] = pending
 	return draft, nil
 }
@@ -128,6 +159,23 @@ type Receipt struct {
 	Version  uint64
 }
 
+// commitNotWritten reports errors returned by commit/store.Save before any
+// atomic rename onto the vault file is attempted, so the write outcome is
+// known not to have persisted rather than uncertain.
+func commitNotWritten(err error) bool {
+	return errors.Is(err, ErrConflict) ||
+		errors.Is(err, ErrInvalid) ||
+		errors.Is(err, store.ErrVersionConflict) ||
+		errors.Is(err, store.ErrLocked) ||
+		errors.Is(err, store.ErrVaultTooLarge) ||
+		errors.Is(err, store.ErrCorruptedVault) ||
+		errors.Is(err, store.ErrKeyMode) ||
+		errors.Is(err, store.ErrMissingKey) ||
+		errors.Is(err, store.ErrInvalidKey) ||
+		errors.Is(err, store.ErrPassphraseRequired) ||
+		errors.Is(err, store.ErrUnsupportedFormat)
+}
+
 func (service *Service) CommitDraft(id string, expectedVersion uint64, requestID string) (Receipt, error) {
 	if strings.TrimSpace(requestID) == "" {
 		return Receipt{}, ErrInvalid
@@ -138,7 +186,7 @@ func (service *Service) CommitDraft(id string, expectedVersion uint64, requestID
 	if err != nil {
 		return Receipt{}, err
 	}
-	if state.AppliedRequests[requestID] || service.uncertain[requestID] {
+	if state.AppliedRequests[requestID] || service.ledger.isUncertain(requestID) {
 		return Receipt{}, ErrReplay
 	}
 	delete(service.drafts, id)
@@ -152,10 +200,10 @@ func (service *Service) CommitDraft(id string, expectedVersion uint64, requestID
 	state.AppliedRequests[requestID] = true
 	version, err := service.commit(state, expectedVersion, ActorAssistant, action)
 	if err != nil {
-		if service.uncertain == nil {
-			service.uncertain = make(map[string]bool)
+		if commitNotWritten(err) {
+			return Receipt{}, err
 		}
-		service.uncertain[requestID] = true
+		service.ledger.recordUncertain(requestID)
 		return Receipt{}, errors.Join(ErrUncertain, err)
 	}
 	return Receipt{RecordID: pending.RecordID, Version: version}, nil

@@ -202,7 +202,7 @@ func TestRecordStoreAddReplayConflictUndoAndRange(t *testing.T) {
 	at := time.Date(2026, 12, 23, 10, 0, 0, 0, time.FixedZone("Tokyo", 9*3600))
 	command := AddEntry{
 		Operation: "op-replay", ID: "entry-replay", Kind: KindWater,
-		Amount: testAmount(t, KindWater, 2500), At: at, Note: "water", Zone: "Asia/Tokyo",
+		Amount: testAmount(t, KindWater, 2500), At: at, Note: "water", Zone: "Asia/Tokyo", Source: sourceManual,
 	}
 	first, changed, err := store.AddEntry(context.Background(), command)
 	if err != nil || !changed || first.Seq == 0 || first.CreatedAt.IsZero() || first.Amount.Tenths() != 2500 {
@@ -221,7 +221,7 @@ func TestRecordStoreAddReplayConflictUndoAndRange(t *testing.T) {
 		t.Fatalf("operation conflict = %v", err)
 	}
 	entries, err := store.EntriesBetween(context.Background(), at.Add(-time.Hour), at.Add(time.Hour))
-	if err != nil || len(entries) != 1 || entries[0].ID != first.ID {
+	if err != nil || len(entries) != 1 || entries[0].ID != first.ID || entries[0].Source != sourceManual {
 		t.Fatalf("range = %+v, %v", entries, err)
 	}
 	undone, changed, err := store.UndoEntry(context.Background(), first.ID)
@@ -243,6 +243,23 @@ func TestRecordStoreAddReplayConflictUndoAndRange(t *testing.T) {
 	missing, changed, err := store.UndoEntry(context.Background(), "missing")
 	if err != nil || changed || missing != nil {
 		t.Fatalf("missing undo = %+v, %v, %v", missing, changed, err)
+	}
+}
+
+func TestRecordStoreReadsSavedEmptyItems(t *testing.T) {
+	in, err := New(Options{Store: newRecordTestHub(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := in.SaveItems(t.Context(), 0, []ItemID{}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := in.Items(t.Context())
+	if err != nil || !state.Saved || state.Revision != 1 || state.Items == nil || len(state.Items) != 0 {
+		t.Fatalf("read saved empty items = %+v, %v", state, err)
+	}
+	if _, err := in.SaveItems(t.Context(), state.Revision, []ItemID{ItemWater}); err != nil {
+		t.Fatalf("re-enable water: %v", err)
 	}
 }
 

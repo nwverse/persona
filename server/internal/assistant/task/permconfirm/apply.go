@@ -175,14 +175,20 @@ func ApplyConfirmedTask(
 }
 
 // BindGrantFields writes a verified execution decision grant onto task fields.
+// A grant recorded from a read-only role keeps the writable role a continuation chose; every other grant pins the
+// recorded role.
 func BindGrantFields(
 	grant db.TodoDecisionRow,
+	readonlyGrant bool,
 	machine, machinePolicy, tier, launcher, execDecisionID, permSource, permission *string,
 	callerPermission **string,
 	readonlyApproved, preservePermission *bool,
 	fixedMachine string,
 ) {
-	*machine, *machinePolicy, *tier = grant.SourceMachine, fixedMachine, grant.ExecutionRole
+	*machine, *machinePolicy = grant.SourceMachine, fixedMachine
+	if !readonlyGrant {
+		*tier = grant.ExecutionRole
+	}
 	if *tier == "" {
 		*launcher = grant.ExecutionLauncher
 	}
@@ -263,6 +269,39 @@ func ResumedUnchanged[T any](current, reviewed []T, excluded map[int]bool, encod
 	for i := range current {
 		if !excluded[i] && (i >= len(reviewed) || !slices.Equal(encode(current[i:i+1]), encode(reviewed[i:i+1]))) {
 			return false
+		}
+	}
+	return true
+}
+
+// PendingRows is a decision about some rows of a plan, as its caller read them.
+type PendingRows[T any] struct {
+	seen []T
+	kept map[int]bool
+}
+
+// PickPending picks the rows a decision is about and returns their titles.
+func PickPending[T any](seen []T, pick func(int, T) (title string, pending bool)) (PendingRows[T], []string) {
+	r, titles := PendingRows[T]{seen: seen, kept: map[int]bool{}}, []string{}
+	for i, row := range seen {
+		if title, pending := pick(i, row); pending {
+			titles = append(titles, title)
+		} else {
+			r.kept[i] = true
+		}
+	}
+	return r, titles
+}
+
+// Settle settles the picked rows of current, unless one of them changed since it was read. A started plan's other rows
+// keep saving their progress, so a decision about some rows writes over the plan's current save.
+func (r PendingRows[T]) Settle(current []T, encode func([]T) json.RawMessage, settle func(int, *T)) bool {
+	if !ResumedUnchanged(current, r.seen, r.kept, encode) {
+		return false
+	}
+	for i := range current {
+		if !r.kept[i] {
+			settle(i, &current[i])
 		}
 	}
 	return true

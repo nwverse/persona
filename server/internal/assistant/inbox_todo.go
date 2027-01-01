@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -31,16 +33,6 @@ import (
 const doneByTodo = "todo"
 
 const inboxTodoTitleMax = 200 // characters of a to-do's title taken from a row
-
-// fileTodo files an item as turned into todoID and records it on the chain. Under b.mu.
-func (b *inboxBook) fileTodo(it *InboxItem, at time.Time, todoID string) {
-	it.done(at, doneByTodo)
-	e := InboxChainEntry{Kind: ChainDone, At: at.UTC(), Text: i18n.T(b.userLang(), "assistant-inbox_chain.done_todo"), By: doneByTodo}
-	if todoID != "" {
-		e.Link = &InboxChainLink{Type: LinkTodo, ID: todoID}
-	}
-	b.chainAdd(it, e)
-}
 
 type inboxTodoTarget struct {
 	ID      string `json:"id"`
@@ -76,7 +68,7 @@ type inboxTodoUndoItem struct {
 	Todo string `json:"todo_id"`
 }
 
-func todoFromItem(it *InboxItem, title string) (string, string) {
+func todoFromItem(it *record.InboxItem, title string) (string, string) {
 	openURL := ""
 	if it.Connector != nil && it.Connector.OwnerPromise != nil {
 		openURL = it.Connector.OpenURL
@@ -92,29 +84,26 @@ func (s *Service) addInboxTodos(ctx context.Context, targets []inboxTodoTarget, 
 	var bulk []inboxBulkTarget
 	seen := map[string]bool{}
 	todoOf := map[string]string{}
-	b := &s.inbox
 	for _, t := range targets {
 		if seen[t.ID] {
 			continue
 		}
 		seen[t.ID] = true
-		b.mu.Lock()
-		it, ok := b.items[t.ID]
+		it, ok := s.inbox.ItemCopy(t.ID)
 		var title, notes string
 		var promise *connectorwire.OwnerPromise
 		var message string
-		if ok && it.open() {
-			title, notes = todoFromItem(it, t.Title)
+		if ok && it.Open() {
+			title, notes = todoFromItem(&it, t.Title)
 			if it.Connector != nil {
 				promise, message = it.Connector.OwnerPromise, it.Last
 			}
 		}
-		b.mu.Unlock()
 		if title == "" {
 			bulk = append(bulk, inboxBulkTarget{ID: t.ID, Version: t.Version}) // reported as missing / unchanged by the filing
 			continue
 		}
-		td, newTodo, err := s.createTodoForInbox(ctx, t.ID, title, notes, plan, fields, promise, message)
+		td, newTodo, err := s.createTodoForInbox(ctx, it.Source, t.ID, title, notes, plan, fields, promise, message)
 		if err != nil {
 			s.rollbackTodos(ctx, created)
 			return inboxTodoReply{}, err
@@ -145,7 +134,7 @@ func (s *Service) addInboxTodos(ctx context.Context, targets []inboxTodoTarget, 
 
 func (s *Service) rollbackTodos(ctx context.Context, made map[string]Todo) {
 	for _, td := range made {
-		if err := s.deleteTodo(context.WithoutCancel(ctx), td.ID); err != nil {
+		if err := s.deleteTodoIn(context.WithoutCancel(ctx), s.personalStore(), td.ID, nil); err != nil {
 			s.logf("inbox: to-do %s made for a row not kept, not deleted: %v", td.ID, err)
 		}
 	}
@@ -253,45 +242,43 @@ func (s *Service) inboxTodoRoutes() {
 
 // confirmTodo adds the confirmed to-do suggestion (title text, due as the user left it) and files the row as turned into
 // it, as the manual way does: one tap, nothing more to ask.
-func (s *Service) confirmTodo(ctx context.Context, it *InboxItem, text, due string, fields db.PersonalTodoFieldsEdit, sourceNote *string) (InboxItem, error) {
+func (s *Service) confirmTodo(ctx context.Context, r ledger.Ref, text, due string, fields db.PersonalTodoFieldsEdit, sourceNote *string) (record.InboxItem, error) {
 	title := clipRunesTo(strings.TrimSpace(text), inboxTodoTitleMax)
 	if err := inboxreconcile.CheckSuggestedDue(due); err != nil || title == "" {
-		return InboxItem{}, errTodoSuggestion
+		return record.InboxItem{}, errTodoSuggestion
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return InboxItem{}, errTodosUnavailable
+		return record.InboxItem{}, errTodosUnavailable
 	}
-	b := &s.inbox
+	now := s.inbox.CopyOf(r)
 	var notes string
-	b.mu.Lock()
 	if sourceNote != nil {
 		notes = *sourceNote
 	} else {
-		_, notes = todoFromItem(it, "")
+		_, notes = todoFromItem(&now, "")
 	}
 	var promise *connectorwire.OwnerPromise
-	message := it.Last
-	if it.Connector != nil {
-		promise = it.Connector.OwnerPromise
+	message := now.Last
+	if now.Connector != nil {
+		promise = now.Connector.OwnerPromise
 	}
-	b.mu.Unlock()
-	td, newTodo, err := s.createTodoForInbox(ctx, it.ID, title, notes, inboxreconcile.PlanOfDue(due), fields, promise, message)
+	td, newTodo, err := s.createTodoForInbox(ctx, now.Source, r.ID(), title, notes, inboxreconcile.PlanOfDue(due), fields, promise, message)
 	if err != nil {
-		return InboxItem{}, err
+		return record.InboxItem{}, err
 	}
-	res := s.setInboxBulkTodos(ctx, bulkTodo, []inboxBulkTarget{{ID: it.ID}}, nil, time.Time{}, time.Now(), map[string]string{it.ID: td.ID})
+	res := s.setInboxBulkTodos(ctx, bulkTodo, []inboxBulkTarget{{ID: r.ID()}}, nil, time.Time{}, time.Now(), map[string]string{r.ID(): td.ID})
 	if len(res.Changed) == 0 {
 		if newTodo && promise == nil {
-			s.rollbackTodos(ctx, map[string]Todo{it.ID: td})
+			s.rollbackTodos(ctx, map[string]Todo{r.ID(): td})
 		}
-		return InboxItem{}, errInboxNotPersisted
+		return record.InboxItem{}, ledger.ErrNotPersisted
 	}
 	return res.Changed[0], nil
 }
 
 // A promise's stable task id makes a repeated tap or a restart after task
 // creation retry the filing without creating a second to-do.
-func (s *Service) createTodoForInbox(ctx context.Context, inboxID, title, notes string, plan db.TodoEdit,
+func (s *Service) createTodoForInbox(ctx context.Context, source, inboxID, title, notes string, plan db.TodoEdit,
 	fields db.PersonalTodoFieldsEdit, promise *connectorwire.OwnerPromise, message string) (Todo, bool, error) {
 	row := newPlannedTodo(title, notes, plan)
 	row.InboxItem, row.ItemType = inboxID, db.ItemTypePersonal
@@ -303,18 +290,13 @@ func (s *Service) createTodoForInbox(ctx context.Context, inboxID, title, notes 
 			s.todos.writing.Unlock()
 			return existing, false, nil
 		}
-		if s.ownerPromiseCovered(promise, message, inboxID) {
+		requestItems, _ := s.inbox.sources.PromiseRequestItems(source, promise)
+		if s.ownerPromiseCovered(requestItems, promise, message, inboxID) {
 			s.todos.writing.Unlock()
 			return Todo{}, false, i18n.Err("assistant-owner_promise.covered")
 		}
 	}
-	var td Todo
-	var err error
-	if store, ok := s.store().(personalTodoCreator); ok {
-		td, err = s.putPersonalTodo(ctx, store, row, fields)
-	} else {
-		td, err = s.putNewTodo(ctx, row)
-	}
+	td, err := s.putPersonalTodo(ctx, s.personalStore(), row, &fields)
 	s.todos.writing.Unlock()
 	if err == nil {
 		s.categoryAfterTodoWrite(ctx, td.ID)

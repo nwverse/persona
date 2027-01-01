@@ -9,17 +9,18 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCodexRewindPreservesNativePaneOperations(t *testing.T) {
-	for _, route := range []string{codexRouteTerminal, codexRouteAppServer} {
+	for _, route := range []string{codexdaemon.RouteTerminal, codexdaemon.RouteAppServer} {
 		t.Run(route, func(t *testing.T) {
 			var n *Node
-			if route == codexRouteAppServer {
+			if route == codexdaemon.RouteAppServer {
 				n, _, _, _ = daemonPane(t)
-				n.joinCodexPanes(context.Background())
-				waitFor(t, "joined", func() bool { return n.codexJoined(remoteRaw) })
+				n.codexPool.JoinPanes(context.Background(), n.codexPool.ObserveExits(&n.codexPanes))
+				waitFor(t, "joined", func() bool { return n.codexPool.Joined(remoteRaw) })
 			} else {
 				n = remoteTestNode(t)
 				// A terminal pane is bound to its raw thread only with the thread's rollout found (#13827,
@@ -31,11 +32,11 @@ func TestCodexRewindPreservesNativePaneOperations(t *testing.T) {
 					t.Fatalf("rollout: %v %v", rollouts, err)
 				}
 				n.mu.Lock()
-				n.paths[remoteRaw] = rollouts[0]
+				n.localTranscripts.Paths().SetNow(remoteRaw, rollouts[0])
 				n.mu.Unlock()
 			}
 			n.mu.Lock()
-			n.agents[remoteRaw] = host.Agent{Agent: "codex", PaneID: "w1:p1", Cwd: n.home, AgentStatus: proto.StatusWorking}
+			seedLiveAgent(n, remoteRaw, host.Agent{Agent: "codex", PaneID: "w1:p1", Cwd: n.home, AgentStatus: proto.StatusWorking})
 			n.mu.Unlock()
 			rows := n.sessionList(context.Background(), false)
 			row := byID(decodeSessions(t, rows))[remoteRaw]

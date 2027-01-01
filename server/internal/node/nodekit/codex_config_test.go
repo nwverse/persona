@@ -132,7 +132,7 @@ func TestCodexRoutineScopeAndToolPolicy(t *testing.T) {
 				t.Fatalf("scope=%q", scope)
 			}
 			env := AssistantMCPEnv("thread", "home")
-			servers := append(CodexAssistantServers(false), "other")
+			servers := []string{"persona", "other"}
 			config := CodexAssistantConfig(CodexThreadConfig(0, ""), servers, "/example/personad", env, 86400, scope)
 			for _, server := range servers {
 				e := config["mcp_servers."+server+".env"].(map[string]string)
@@ -145,10 +145,8 @@ func TestCodexRoutineScopeAndToolPolicy(t *testing.T) {
 			}
 			want, got := map[string]any{}, map[string]any{}
 			if tc.want {
-				for _, server := range CodexAssistantServers(false) {
-					for _, name := range []string{"persona_tools_search", "kb_get", "kb_list", "kb_search", "kb_update", "inbox_post", "notify_user", "schedule_run_quiet", "schedule_state_set"} {
-						want["mcp_servers."+server+".tools."+name+".approval_mode"] = "approve"
-					}
+				for _, name := range []string{"persona_tools_search", "kb_get", "kb_list", "kb_search", "kb_update", "inbox_post", "notify_user", "schedule_run_quiet", "schedule_state_set"} {
+					want["mcp_servers.persona.tools."+name+".approval_mode"] = "approve"
 				}
 			}
 			for key, value := range config {
@@ -163,19 +161,7 @@ func TestCodexRoutineScopeAndToolPolicy(t *testing.T) {
 	}
 }
 
-func TestPreserveRouterStateKeepsUnknownProfile(t *testing.T) {
-	profile := ""
-	prompt := ""
-	preassigned := ""
-	startOp := ""
-	PreserveRouterState(&profile, &prompt, &preassigned, &startOp, "future-restricted", "Strict rules", "pre-1", "op-1")
-	if profile != "future-restricted" {
-		t.Fatalf("PreserveRouterState cleared unknown stored profile: got %q, want future-restricted", profile)
-	}
-	if prompt != "Strict rules" || preassigned != "pre-1" || startOp != "op-1" {
-		t.Fatalf("PreserveRouterState lost metadata: prompt=%q pre=%q op=%q", prompt, preassigned, startOp)
-	}
-
+func TestSessionProfileAttestationKeepsUnknownProfile(t *testing.T) {
 	att := NewSessionProfileAttestation("future-restricted", false, "op-1", "pre-1")
 	q := assistantwire.MCPToolsQuery{}
 	att.ApplyQuery(&q)

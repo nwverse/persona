@@ -9,8 +9,9 @@
 // it and starts picking there with that message picked (lib/message-pick.ts, views/shell/chat/Picking.tsx: they come with this
 // dialog, so the chat draws them at once); opened for the picked ones, it shows them as
 // one card, and each goes as a block of its own, in the chat's order, each cut at its share (forward-block.ts forwardLimit).
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
+import { useComposition } from "../../lib/ime";
 import { useCanPickMessages } from "../shell/chat/message-action-model";
 import { errorText, fullItem, imageURL } from "../../lib/api";
 import { fetchWithAuth } from "../../lib/url-sign";
@@ -188,8 +189,26 @@ function StartNow({ batch, onClose }: { batch: ForwardBatch; onClose: () => void
 
 function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: boolean; onClose: () => void }) {
   const [query, setQuery] = useState("");
+  const ime = useComposition();
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const mountedRef = useRef(true);
+  const epochRef = useRef(0);
+  const busyRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      epochRef.current += 1;
+    };
+  }, []);
+  useEffect(() => {
+    epochRef.current += 1;
+    busyRef.current = false;
+    setBusy("");
+    setError("");
+    setQuery("");
+  }, [open, batch]);
   const drafts = useMemo(() => batch.drafts ?? batch.from?.picks.map((p) => forwardDraftOf(batch.from!.chat, p)) ?? [], [batch]);
   const draft = drafts[0];
   // what the page holds as it opens (iOS reads the list once): rows don't move under the pointer while it is open
@@ -224,17 +243,24 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
   const machineOf = rowMachine(held.machines);
 
   const pick = async (target: Target) => {
-    if (busy) return;
+    if (!open || busyRef.current) return;
+    const epoch = epochRef.current;
+    busyRef.current = true;
     setBusy(targetId(target));
     setError("");
     let done: Awaited<ReturnType<typeof complete>>;
     try {
       done = await complete(drafts);
     } catch (e) {
+      if (!mountedRef.current || epochRef.current !== epoch) return;
+      busyRef.current = false;
       setBusy("");
       setError(t("chat-forwardto.failed", { error: errorText(e) }));
       return;
     }
+    if (!mountedRef.current || epochRef.current !== epoch) return;
+    busyRef.current = false;
+    setBusy("");
     onClose();
     deliver(target, done.refs, done.images, done.lost);
     batch.sent?.();
@@ -247,18 +273,20 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
   return (
     <Dialog open={open} onClose={onClose} title={t("chat-forwardto.title")} width={480}>
       <div className="flex flex-col gap-2.5" data-forward-dialog aria-busy={Boolean(busy) || undefined}>
-        <SearchField
-          autoFocus={hasFinePointer()}
-          value={query}
-          onChange={setQuery}
-          placeholder={t("chat-forwardto.search")}
-          tone="inset"
-          onKeyDown={(e) => {
-            if (e.key !== "Enter" || e.nativeEvent.isComposing || !first) return;
-            e.preventDefault();
-            void pick(first);
-          }}
-        />
+        <div className="contents" {...ime.handlers} onBlur={ime.onBlur}>
+          <SearchField
+            autoFocus={hasFinePointer()}
+            value={query}
+            onChange={setQuery}
+            placeholder={t("chat-forwardto.search")}
+            tone="inset"
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" || ime.busy(e.nativeEvent) || !first) return;
+              e.preventDefault();
+              void pick(first);
+            }}
+          />
+        </div>
         <div aria-label={t("chat-forwardto.preview")} role="group" className="flex flex-col gap-1.5">
           {preview.map((g) => (g.length > 1 ? <ForwardGroupBar key={g[0].id} forwards={g} /> : <ForwardBar key={g[0].id} forward={g[0]} />))}
         </div>

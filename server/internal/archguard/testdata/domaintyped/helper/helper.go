@@ -49,3 +49,6 @@ func Logf(string, ...any) {}
 
 // Print models a helper taking a single any value that forwards it to reflection-based formatting.
 func Print(any) {}
+
+// VisitBotHomes completes Peek's method set. It stands at the end because the test names the lines above.
+func (p Peek[S, W, I, T]) VisitBotHomes(T) {}

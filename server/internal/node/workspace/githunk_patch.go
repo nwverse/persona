@@ -224,6 +224,18 @@ func parseDiffGitHeader(line string) (string, string, error) {
 	if !strings.HasPrefix(rest, "a/") {
 		return "", "", errors.New("invalid diff --git header")
 	}
+	// When old and new paths are identical (the only form ParseSingleFilePatch permits),
+	// check the exact symmetric midpoint first so paths containing " b/" parse unambiguously.
+	if len(rest) >= 7 && (len(rest)-5)%2 == 0 {
+		mid := (len(rest) - 5) / 2
+		if rest[2+mid:2+mid+3] == " b/" {
+			p1 := rest[2 : 2+mid]
+			p2 := rest[2+mid+3:]
+			if p1 == p2 {
+				return p1, p2, nil
+			}
+		}
+	}
 	sep := strings.Index(rest, " b/")
 	if sep < 0 {
 		return "", "", errors.New("invalid diff --git header")
@@ -240,7 +252,10 @@ func parseFileHeaderPath(line, prefix string) (string, error) {
 	if !strings.HasPrefix(line, prefix) {
 		return "", fmt.Errorf("invalid file header (expected %s): %q", prefix, line)
 	}
-	p := strings.TrimPrefix(line, prefix)
+	// Git appends a single trailing tab to unquoted --- / +++ headers when a path contains spaces.
+	// Stripping only one trailing tab preserves rejection of embedded tabs, repeated tabs, and
+	// trailing timestamps in validateRelPath.
+	p := strings.TrimSuffix(strings.TrimPrefix(line, prefix), "\t")
 	if p == "" || p == "/dev/null" {
 		return "", errors.New("file creation or deletion patches are not allowed")
 	}
@@ -309,7 +324,7 @@ func parseRangeCount(spec string) (int, error) {
 	return count, nil
 }
 
-// VerifyContainedPath ensures relPath does not traverse out of root via symlinks and is not itself a symlink.
+// VerifyContainedPath ensures relPath stays within root and traverses no symlinks along any component.
 func VerifyContainedPath(root, relPath string) error {
 	if err := validateRelPath(relPath); err != nil {
 		return err
@@ -318,15 +333,18 @@ func VerifyContainedPath(root, relPath string) error {
 	if err != nil {
 		return fmt.Errorf("resolve repository root: %w", err)
 	}
-	target := filepath.Join(root, filepath.FromSlash(relPath))
-	if info, err := os.Lstat(target); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to patch symlink %q", relPath)
+	cur := realRoot
+	for _, seg := range strings.Split(relPath, "/") {
+		cur = filepath.Join(cur, seg)
+		if info, err := os.Lstat(cur); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to patch symlink %q", relPath)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
-	parent := filepath.Dir(target)
+	parent := filepath.Dir(filepath.Join(realRoot, filepath.FromSlash(relPath)))
 	realParent, err := filepath.EvalSymlinks(parent)
 	if err != nil {
 		return fmt.Errorf("resolve parent of %q: %w", relPath, err)
@@ -334,6 +352,11 @@ func VerifyContainedPath(root, relPath string) error {
 	rel, err := filepath.Rel(realRoot, realParent)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return fmt.Errorf("patch path %q escapes repository root", relPath)
+	}
+	if rel != "." {
+		if err := validateRelPath(filepath.ToSlash(rel)); err != nil {
+			return fmt.Errorf("patch parent %q is disallowed: %w", relPath, err)
+		}
 	}
 	return nil
 }
@@ -374,7 +397,9 @@ func Apply(
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
-		if runCtx.Err() != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			err = fmt.Errorf("git apply timed out after %s", applyTimeout)
 		}
 		return out.String(), errb.String(), err

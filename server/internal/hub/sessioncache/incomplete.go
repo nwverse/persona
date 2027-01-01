@@ -38,6 +38,16 @@ func RawsByID(list []proto.Session, raws []string) map[string]string {
 	return byID
 }
 
+// LiveRawsByID is RawsByID without the deleted sessions: a delayed list still names them with the bytes they had, which
+// must never stand for their tombstones. list is the one raws came with, before the tombstones are laid over it.
+func LiveRawsByID(list []proto.Session, raws []string, deleted map[string]proto.Session) map[string]string {
+	byID := RawsByID(list, raws)
+	for id := range deleted {
+		delete(byID, id)
+	}
+	return byID
+}
+
 // MergeIncompleteArchived merges an incomplete fleet.archived snapshot into the
 // previously known archived rows for the same manager without evicting unlisted
 // archived sessions. Incoming rows always win for their session IDs.
@@ -245,7 +255,7 @@ func collectRetainedRows(machine string, incoming, kept []proto.Session) (map[st
 // countsForRetainedSpace mirrors assistant/spaceorder/spaceorderadapt's listing
 // and presence rules (excluding pins, which are applied dynamically).
 func countsForRetainedSpace(machine string, row *proto.Session, running map[string]bool) bool {
-	if row.Assistant || row.Archived || row.HiddenByDirectory() || row.State == proto.StateOffline {
+	if row.Assistant || row.Archived || row.IsHidden() || row.State == proto.StateOffline {
 		return false
 	}
 	if under := row.FoldedUnder(); under != "" && (row.FoldedUnderMachineID() == "" || row.FoldedUnderMachineID() == machine) && row.FoldedAs() != proto.FoldedAsWorker && running[under] {

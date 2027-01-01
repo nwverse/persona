@@ -16,7 +16,7 @@ import { LineCache } from "../../lib/code-review";
 import { NativeMediaContext } from "./native-media";
 import { t } from "../../i18n";
 import { mergeBoundModel, RefreshAnchor } from "./extension-refresh";
-import { evaluateActionValues } from "../../lib/view-expr";
+import { evaluateActionValues } from "../../lib/view-expr-data";
 import "./ExtensionSheet.css";
 const reviewCaches = new WeakMap<ExtensionUIStreamSession, { epoch: string; lines: Map<string, LineCache> }>();
 
@@ -134,7 +134,7 @@ function AvailableSections(props: ExtensionStreamSectionsProps & { session: Exte
           finally { if (session.getState().snapshot?.root_key === before.root_key) local.set("confirming", false); }
           if (session.getState().snapshot !== before) throw new Error("Displayed version changed during confirmation");
         }
-        if (callback.push) { navigate?.(callback, displayed); return null; }
+        if (callback.open || callback.push) { navigate?.(callback, displayed); return null; }
         return await session.eventDisplayed(before, key, action.id, registered.event, value);
       } catch (error) { onError?.(error); return null; }
     };

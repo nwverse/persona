@@ -10,6 +10,7 @@ package assembly
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/entitylinks"
@@ -18,8 +19,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/questionreads"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
+	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/savedplaces"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,21 +31,34 @@ import (
 // rather than captured, so replacing the assistant's store after New keeps the components on the current one. base is
 // the platform port they share; the functions are the few questions the root alone can answer, supplied as functions
 // rather than a root Host type.
-func Register(reg *seam.Registry, store func() platform.Store, base platform.Base,
+func Register[S any](reg *seam.Registry, store func() platform.Store, base platform.Base,
 	naming *agentnaming.Component, readiness *readiness.Component,
 	fleetMachine func(id string) (string, bool),
 	extensionReader func(r *http.Request) *http.Request,
 	hidesSession func(ctx context.Context, c proto.Session) bool,
 	todoWriter func(r *http.Request) bool,
-	machineAndMain func(ctx context.Context) (machine, main string),
+	machines MachinePorts[S],
 	spaceCwd func(ctx context.Context, d assistantwire.Device, space string) string,
 ) {
 	reg.Register(savedplaces.New(store)) // /api/v1/assistant/places, list_places and save_place
 	reg.Register(questionReadsModule{base: base, fleetMachine: fleetMachine})
 	reg.Register(entityLinksModule{base: base, extensionReader: extensionReader, hidesSession: hidesSession, todoWriter: todoWriter})
-	reg.Register(memorymerge.New(memoryMergeHost{Base: base, machineAndMain: machineAndMain, spaceCwd: spaceCwd}))
+	reg.Register(memorymerge.New(memoryMergeHost{Base: base, machineAndMain: machines.machineAndMain, spaceCwd: spaceCwd}))
+	registerMigration(reg, store, base, machines)
 	reg.Register(agentNamingRoutes{component: naming})
 	reg.Register(readinessRoutes{component: readiness})
+}
+
+// The production database must support revision checks. Other platform stores may
+// serve prompts without supporting atomic edits to searches and starred messages.
+var _ saved.RevisionedSettings = (*db.DB)(nil)
+
+// SavedRevisions adapts the optional capability each time the assistant's store is read.
+func SavedRevisions(store func() platform.Store) func() saved.RevisionedSettings {
+	return func() saved.RevisionedSettings {
+		st, _ := store().(saved.RevisionedSettings)
+		return st
+	}
 }
 
 type agentNamingRoutes struct{ component *agentnaming.Component }
@@ -56,6 +73,10 @@ type readinessRoutes struct{ component *readiness.Component }
 func (m readinessRoutes) Name() seam.ModuleName { return seam.NewModuleName("readiness") }
 func (m readinessRoutes) Register(k seam.Kernel) {
 	m.component.RoutesOn(kernelRoutes{k})
+	k.Bus(seam.NewTypedBusMethod(assistantwire.ReadinessInvalidateMethod, func(ctx context.Context, p assistantwire.ReadinessInvalidateParams) (buswire.None, error) {
+		m.component.InvalidateMachine(ctx, strings.TrimSpace(string(p.MachineID)))
+		return buswire.None{}, nil
+	}))
 }
 
 // kernelRoutes is platform.Routes over the kernel: the components keep their existing Host port while their routes are

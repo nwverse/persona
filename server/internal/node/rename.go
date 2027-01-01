@@ -1,10 +1,10 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 )
 
 // renameWorktree targets a listed host container, including one with no Agents.
@@ -77,7 +78,7 @@ func (n *Node) renameSpace(ctx context.Context, workspaceID, name string) (strin
 	}
 	if _, ok := org.(*herdrHost); ok {
 		if session, _ := herdr.SplitID(workspaceID); session != "" {
-			return sessionLabel(session, strings.TrimPrefix(name, session+sessionLabelSep)), nil
+			return classic.SessionLabel(session, strings.TrimPrefix(name, session+classic.SessionLabelSep)), nil
 		}
 		return ordinarySpaceLabel(name), nil
 	}
@@ -166,63 +167,98 @@ func (n *Node) renameSession(ctx context.Context, id string, tab, title *string)
 	if t == "" {
 		return fmt.Errorf("empty title")
 	}
-	if err := n.renameNativeTitle(ctx, id, t, a, live); err != nil {
+	// Recognize the title source once: a registered Codex thread, else the selected CLI source, else the
+	// Claude transcript fallback.
+	if home, thread, known := n.codexThread(id); known {
+		handled, err := codexCLI{plainCLI{n}}.renameThread(ctx, id, home, thread, t, live)
+		if err != nil {
+			return err
+		}
+		if handled {
+			n.state.FollowRename(id, t)
+			return nil
+		}
+	}
+	if source, ok := n.cli(a.Agent).(renameTitleSource); ok {
+		handled, err := source.renameTitle(ctx, id, t, a, live)
+		if err != nil {
+			return err
+		}
+		if handled {
+			n.state.FollowRename(id, t)
+			return nil
+		}
+	}
+	if err := n.retitle(id, t); err != nil {
 		return err
 	}
 	// Persona's carried title is also the fallback while the runtime's own title is catching up.
-	n.state.update(id, func(st *sessionState) bool {
-		if st.InheritedTitle == "" || st.InheritedTitle == t {
-			return false
-		}
-		st.InheritedTitle = t
-		return true
-	})
+	n.state.FollowRename(id, t)
 	return nil
 }
 
-func (n *Node) renameNativeTitle(ctx context.Context, id, title string, a host.Agent, live bool) error {
-	if home, thread, codex := n.codexThread(id); codex {
-		if server := n.codexArchiveServer(id, home); server != nil {
-			call, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
-			return server.wire.call(call, "thread/name/set", map[string]any{"threadId": thread, "name": title}, nil)
-		}
+// renameTitleSource is the terminal source that can name a live conversation itself (/rename or its own app-server).
+type renameTitleSource interface {
+	// renameTitle answers whether the source handled the rename; false lets the caller keep the Claude transcript fallback.
+	renameTitle(ctx context.Context, id, title string, a host.Agent, live bool) (handled bool, err error)
+}
+
+// renameThread names the Codex thread on its app-server. Without a connected server and while the pane is live, it
+// declines so the shared terminal source can type /rename; offline it refuses as before.
+func (c codexCLI) renameThread(ctx context.Context, id, home, thread, title string, live bool) (bool, error) {
+	server := c.n.codexPool.ArchiveServer(id, home)
+	if server == nil {
 		if !live {
-			return fmt.Errorf("%w: connect this Codex session before renaming it", host.ErrUnsupported)
+			return true, fmt.Errorf("%w: connect this Codex session before renaming it", host.ErrUnsupported)
 		}
+		return false, nil
 	}
-	if a.Agent == agyAgent {
-		conversation := n.agyConversation(id, a.PaneID)
-		h := n.runtimes.agyPaneRenameConn(conversation, n.agyRootKnownFor(conversation), n.agyDataRoot())
-		if h == nil || h.peer == nil {
-			return fmt.Errorf("%w: Antigravity rename requires a linked conversation and companion", host.ErrUnsupported)
-		}
-		runtimeID := agyAgent + "-" + conversation
-		callCtx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
-		defer cancel()
-		var out json.RawMessage
-		if err := h.peer.Call(callCtx, "session.rename", map[string]any{"session_id": runtimeID, "title": title}, &out); err != nil {
-			if !isRPCError(err) {
-				err = fmt.Errorf("%s: %w", h.label(), err)
-			}
-			return err
-		}
-		h.setSessionManualTitle(runtimeID, title)
-		n.publishSessionsSoon()
-		return nil
+	call, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return true, server.Call(call, "thread/name/set", map[string]any{"threadId": thread, "name": title}, nil)
+}
+
+// renameTitle renames an Antigravity conversation through its verified local companion and writes the manual title
+// only while that connection still owns its generation.
+func (c agyCLI) renameTitle(ctx context.Context, id, title string, a host.Agent, _ bool) (bool, error) {
+	conversation := c.n.agyConversation(id, a.PaneID)
+	rootDir := c.n.agyRootKnownFor(conversation)
+	h := c.n.runtimes.agyPaneRenameConn(conversation, rootDir, c.n.agyDataRoot())
+	if h == nil || h.peer == nil {
+		return true, fmt.Errorf("%w: Antigravity rename requires a linked conversation and companion", host.ErrUnsupported)
 	}
-	if live && !n.isAssistantSession(id) {
+	runtimeID := cmp.Or(c.n.agyPrefixForRoot(rootDir), agyAgent+"-") + conversation
+	gen := h.currentProfileGen()
+	callCtx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
+	defer cancel()
+	var out json.RawMessage
+	if err := h.peer.Call(callCtx, "session.rename", map[string]any{"session_id": runtimeID, "title": title}, &out); err != nil {
+		if !isRPCError(err) {
+			err = fmt.Errorf("%s: %w", h.label(), err)
+		}
+		return true, err
+	}
+	if c.n.runtimes.setSessionManualTitleAtGen(h, runtimeID, gen, true, title) {
+		c.n.publishSessionsSoon()
+	}
+	return true, nil
+}
+
+// renameTitle types /rename into a live terminal for every CLI with input; a non-live or assistant session falls back
+// to appending the Claude custom-title line.
+func (c plainCLI) renameTitle(ctx context.Context, id, title string, a host.Agent, live bool) (bool, error) {
+	if live && !c.n.isAssistantSession(id) {
 		// As with other Persona commands, refuse to type /rename into a dialog or a draft (#19353, #17042).
 		kind := a.Agent
 		if kind == "" {
 			kind = "claude"
 		}
-		if err := n.checkPaneFor(ctx, a.PaneID, kind, sendOpts{}); err != nil {
-			return err
+		if err := c.n.checkPaneFor(ctx, a.PaneID, kind, sendOpts{}); err != nil {
+			return true, err
 		}
-		return n.prompt(ctx, a.PaneID, "/rename "+title)
+		return true, c.n.prompt(ctx, a.PaneID, "/rename "+title)
 	}
-	return n.retitle(id, title)
+	return false, nil
 }
 
 // guardedSlotRenamer is a host that renames a tab only while it still shows the expected name, read fresh from the
@@ -260,96 +296,26 @@ func (n *Node) renameObservedTab(ctx context.Context, id, tab, expected, name st
 	return org.RenameSlot(ctx, tab, name)
 }
 
-// titleRetry is how often a title given before its conversation's transcript existed looks for it again, titleWait how
-// long it looks (a conversation that has not written its first turn by then is not going to). Tests shorten them.
-var (
-	titleRetry = 500 * time.Millisecond
-	titleWait  = 5 * time.Minute
-)
-
 // retitle appends the custom-title line Claude Code writes for /rename to the session's transcript. An assistant
 // conversation renamed right after it started (the Feishu /agent names its conversation at once) has no transcript
-// yet: Claude writes it with the first turn. Its title is kept and written once the transcript is there, the newest
-// one if it is renamed again meanwhile; one whose process ends first is dropped (#5866). titleMu orders the writes, so
-// a kept title never lands after a newer one written directly.
+// yet: the title is kept by the shared Claude title book and written once the transcript is there, the newest one
+// if it is renamed again meanwhile; one whose process ends first is dropped (#5866).
 func (n *Node) retitle(id, title string) error {
-	n.titleMu.Lock()
-	defer n.titleMu.Unlock()
-	s := n.switches()
-	s.mu.Lock()
-	_, waiting := s.titles[id]
-	if waiting {
-		s.titles[id] = title
-	}
-	s.mu.Unlock()
-	if waiting {
-		return nil
-	}
-	if p := n.transcriptPath(id); p != "" {
-		return appendCustomTitle(p, id, title)
-	}
-	n.mu.Lock()
-	proc := n.processes.Session(id)
-	n.mu.Unlock()
-	if proc == nil {
-		return fmt.Errorf("transcript for session %s not found", id)
-	}
-	s.mu.Lock()
-	if s.titles == nil {
-		s.titles = map[string]string{}
-	}
-	s.titles[id] = title
-	s.mu.Unlock()
-	go n.titleWhenWritten(id, proc.exited)
-	return nil
-}
-
-// titleWhenWritten waits for the transcript of a conversation retitle kept a title for, then writes the newest one.
-// When the process ends first, it looks once more (the last turn may have just been written) and drops the title.
-func (n *Node) titleWhenWritten(id string, exited <-chan struct{}) {
-	tick := time.NewTicker(titleRetry)
-	defer tick.Stop()
-	giveUp := time.NewTimer(titleWait)
-	defer giveUp.Stop()
-	s := n.switches()
-	for last := false; ; {
-		if p := n.transcriptPath(id); p != "" {
-			n.titleMu.Lock()
-			s.mu.Lock()
-			title := s.titles[id]
-			delete(s.titles, id)
-			s.mu.Unlock()
-			if err := appendCustomTitle(p, id, title); err != nil {
-				n.logf("rename %s: %v", id, err)
-			}
-			n.titleMu.Unlock()
-			return
+	titles := n.books().Titles()
+	path := func() string { return n.transcriptPath(id) }
+	current := func() (<-chan struct{}, bool) {
+		ref, ok := n.Assistants().Current(id)
+		if !ok {
+			return nil, false
 		}
-		if last {
-			s.mu.Lock()
-			delete(s.titles, id)
-			s.mu.Unlock()
-			n.logf("rename %s: no transcript appeared, the title is dropped", id)
-			return
-		}
-		select {
-		case <-tick.C:
-		case <-exited:
-			last = true
-		case <-giveUp.C:
-			last = true
-		}
+		return ref.ExitSignal(), true
 	}
-}
-
-// appendCustomTitle appends to a transcript the custom-title line Claude Code writes for /rename.
-func appendCustomTitle(p, id, title string) error {
-	line, _ := json.Marshal(map[string]string{"type": "custom-title", "customTitle": title, "sessionId": id})
-	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+	exited, queued, err := titles.Rename(id, title, path, current)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = f.Write(append(line, '\n'))
-	return err
+	if queued {
+		go titles.Watch(id, path, exited, current, n.logf)
+	}
+	return nil
 }

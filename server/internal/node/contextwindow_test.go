@@ -1,6 +1,9 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+
 	"context"
 	"os"
 	"path/filepath"
@@ -10,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -41,8 +45,8 @@ func TestContextWindowOf(t *testing.T) {
 		{"synthetic is unknown", "<synthetic>", 0, 5_000, 0},
 		{"empty is unknown", "", 0, 5_000, 0},
 	} {
-		if got := contextWindowOf(c.model, c.recorded, c.used); got != c.want {
-			t.Errorf("%s: contextWindowOf(%q, %d, %d) = %d, want %d", c.name, c.model, c.recorded, c.used, got, c.want)
+		if got := transcriptindex.ContextWindowOf(c.model, c.recorded, c.used); got != c.want {
+			t.Errorf("%s: transcriptindex.ContextWindowOf(%q, %d, %d) = %d, want %d", c.name, c.model, c.recorded, c.used, got, c.want)
 		}
 	}
 }
@@ -82,8 +86,8 @@ func TestContextWindowOfClaudeCodesModels(t *testing.T) {
 		// an id with a version that is not a model's is not a newer one
 		"claude-opus-500": 200_000, "claude-sonnet-x-5": 200_000,
 	} {
-		if got := contextWindowOf(model, 0, 1_000); got != want {
-			t.Errorf("contextWindowOf(%q) = %d, want %d", model, got, want)
+		if got := transcriptindex.ContextWindowOf(model, 0, 1_000); got != want {
+			t.Errorf("transcriptindex.ContextWindowOf(%q) = %d, want %d", model, got, want)
 		}
 	}
 }
@@ -275,7 +279,7 @@ func TestLookupProviderModelAndLauncherWindow(t *testing.T) {
 		{"bracketed placeholder stays 0 on bare catalog", &catalog, "<synthetic>", 0, 5_000, nil, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := contextWindowWithLauncher(tc.launcher, tc.model, tc.recorded, tc.used, tc.fallbacks...); got != tc.want {
+			if got := transcriptindex.ContextWindowWithLauncher(tc.launcher, tc.model, tc.recorded, tc.used, tc.fallbacks...); got != tc.want {
 				t.Fatalf("got %d, want %d", got, tc.want)
 			}
 		})
@@ -284,13 +288,10 @@ func TestLookupProviderModelAndLauncherWindow(t *testing.T) {
 
 func TestTerminalSessionManagedLauncherContextWindow(t *testing.T) {
 	n, _ := runtimeNode(t)
-	launcherCache.Lock()
-	launcherCache.list, launcherCache.at, launcherCache.fetching = []proto.Launcher{}, time.Now(), false
-	launcherCache.Unlock()
+	useTestDiscovery(t)
+	tkSetDiscoveryList([]proto.Launcher{})
+	tkSetDiscoveryLoaded(true)
 	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.list, launcherCache.at, launcherCache.fetching = nil, time.Time{}, false
-		launcherCache.Unlock()
 		freshOffline()
 	})
 
@@ -311,18 +312,14 @@ func TestTerminalSessionManagedLauncherContextWindow(t *testing.T) {
 	}
 
 	// Prime the offline cache before the launcher catalog arrives, verifying setCatalog invalidates it.
-	n.state.put(liveID, sessionState{Launcher: "gw-ag", Cwd: cwd, Model: "gemini-4-carbon", StartedAt: time.Now()})
-	n.state.put(offlineID, sessionState{Launcher: "gw-ag", Cwd: cwd, Model: "gemini-4-carbon", StartedAt: time.Now()})
-	n.agents = map[string]host.Agent{
+	recordtest.Put(n.state, liveID, recordtest.Row{Launcher: "gw-ag", Cwd: cwd, Model: "gemini-4-carbon", StartedAt: time.Now()})
+	recordtest.Put(n.state, offlineID, recordtest.Row{Launcher: "gw-ag", Cwd: cwd, Model: "gemini-4-carbon", StartedAt: time.Now()})
+	seedLiveAgents(n, map[string]host.Agent{
 		liveID:     {Agent: "claude", PaneID: "w1:p1", Cwd: cwd, AgentStatus: proto.StatusWorking},
 		inferredID: {Agent: "claude", PaneID: "w1:p2", Cwd: cwd, AgentStatus: proto.StatusIdle},
-	}
-	n.cdirs = &claudeDirs{
-		byPID:     map[int]string{},
-		bySession: map[string]procEnv{inferredID: {BaseURL: gwURL, Model: "gemini-4-carbon[1m]"}},
-		scanned:   time.Now(),
-		scan:      func() map[int]procEnv { return nil },
-	}
+	})
+	testSeedBySession(n, map[string]claude.ProcEnv{inferredID: {BaseURL: gwURL, Model: "gemini-4-carbon[1m]"}})
+	testConfigDirs(n, nil)
 
 	before := n.sessionList(context.Background(), false)
 	byID := map[string]proto.Session{}
@@ -389,7 +386,7 @@ func TestRuntimeSessionManagedLauncherContextWindow(t *testing.T) {
 			Models: []proto.ProviderModel{{ID: "kimi-k3.1-pro", ContextWindow: 1_000_000}},
 		},
 	})
-	n.state.put("paseo-max", sessionState{Launcher: "gw-max", Cwd: "/w/app", Model: "gemini-4-carbon", StartedAt: time.Now()})
+	recordtest.Put(n.state, "paseo-max", recordtest.Row{Launcher: "gw-max", Cwd: "/w/app", Model: "gemini-4-carbon", StartedAt: time.Now()})
 
 	writeTranscript(t, n.home, "/w/app", txMax, time.Now().Add(-time.Minute),
 		`{"type":"user","uuid":"u1","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/w/app","message":{"role":"user","content":"hi"}}`,
@@ -421,18 +418,6 @@ func TestRuntimeSessionManagedLauncherContextWindow(t *testing.T) {
 	}
 	if s := got["paseo-over"]; s.ContextWindow != 200_000 {
 		t.Fatalf("paseo-over overload fallback window=%d, want 200000", s.ContextWindow)
-	}
-}
-
-func TestClaudeDesktopUsesProcessCompactionBudget(t *testing.T) {
-	s := proto.Session{ContextTokens: 180000, ContextWindow: 1000000}
-	setClaudeProcessWindow(&s, pickedEnv("CLAUDE_CODE_AUTO_COMPACT_WINDOW=500000 CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000"))
-	if s.ContextWindow != 500000 || s.ContextTokens != 180000 {
-		t.Fatal(s.ContextWindow, s.ContextTokens)
-	}
-	setClaudeProcessWindow(&s, nil)
-	if s.ContextWindow != 500000 {
-		t.Fatal("unknown override erased the budget")
 	}
 }
 

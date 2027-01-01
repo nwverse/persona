@@ -5,11 +5,14 @@ package node
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/orcart"
@@ -17,7 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The manager update inventory with Orca among the hosts (#17049): Orca's update read (hostorca_update.go) against a
+// The manager update inventory with Orca among the hosts (#17049): Orca's update read (hostorca_launch.go) against a
 // fake Orca runtime and a fake process table. No test here talks to a real Orca.
 
 // orcaUpdateFixture is an update inventory node whose hosts are Orca (plus extra), on a fake runtime with no
@@ -36,14 +39,14 @@ func orcaUpdateFixture(t *testing.T, extra ...host.Host) (*Node, nodeclient.Upda
 // orcaArgv makes the update read find these kernel argvs, by pid.
 func orcaArgv(t *testing.T, argv map[int][]string) {
 	t.Helper()
-	old := orcaUpdateArgv
-	orcaUpdateArgv = func(pid int) ([]string, error) {
+	old := processArgv
+	processArgv = func(pid int) ([]string, error) {
 		if a, ok := argv[pid]; ok {
 			return a, nil
 		}
 		return nil, errors.New("no such process")
 	}
-	t.Cleanup(func() { orcaUpdateArgv = old })
+	t.Cleanup(func() { processArgv = old })
 }
 
 // An idle machine with Orca among its hosts gets complete evidence, alone or next to herdr; Orca not running is an
@@ -61,7 +64,7 @@ func TestOrcaUpdateInventoryCompletes(t *testing.T) {
 			if name == "not-running" {
 				h.c.MetaPath = t.TempDir() + "/missing.json"
 			}
-			out, err := n.collectUpdateInventory(context.Background(), target, emptyUpdateCensus)
+			out, err := doctor.CollectUpdateInventory(context.Background(), inventoryOwners{n}, target, emptyUpdateCensus)
 			if err != nil || !out.Complete {
 				t.Fatalf("idle machine with Orca: %+v %v", out, err)
 			}
@@ -87,26 +90,26 @@ func TestOrcaUpdateInventoryCoversRemoteCodex(t *testing.T) {
 		t.Run(form, func(t *testing.T) {
 			n, target, o, procs, _ := orcaUpdateFixture(t, &inventoryHost{bareHost: bareHost{kind: host.Herdr}})
 			f, c := connectRemoteFixture(t, n, t.TempDir(), "terminal-source", remoteRaw)
-			n.codices.mu.Lock()
-			n.codices.config.Servers = append(n.codices.config.Servers, c.spec)
-			n.codices.mu.Unlock()
+
+			n.codexPool.Configure(proto.CodexConfig{Servers: append(n.codexPool.Inventory().Servers, c.Spec())})
+
 			o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "codex"))
 			o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 				orcarttest.Agent("tab1:leaf1", "codex", "done")))
-			procs.set("tab1:leaf1", orcaProc{pid: 120, agent: "codex"}, orcaProc{pid: 123, agent: "codex"}) // npm's wrapper, then codex
+			procs.set("tab1:leaf1", orca.NewProc(120, "codex", "", time.Time{}, ""), orca.NewProc(123, "codex", "", time.Time{}, "")) // npm's wrapper, then codex
 			argv := map[string][]string{
-				"subcommand":           {"/usr/bin/codex", "resume", "--remote", c.spec.Endpoint, remoteRaw},
-				"global":               {"codex", "--remote", c.spec.Endpoint, "resume", remoteRaw},
-				"global-no-alt-screen": {"codex", "--remote", c.spec.Endpoint, "--no-alt-screen", "resume", remoteRaw},
+				"subcommand":           {"/usr/bin/codex", "resume", "--remote", c.Spec().Endpoint, remoteRaw},
+				"global":               {"codex", "--remote", c.Spec().Endpoint, "resume", remoteRaw},
+				"global-no-alt-screen": {"codex", "--remote", c.Spec().Endpoint, "--no-alt-screen", "resume", remoteRaw},
 			}[form]
 			orcaArgv(t, map[int][]string{120: {"node", "/usr/lib/node_modules/codex/bin/codex.js"}, 123: argv})
 			endpoint, thread := doctor.UpdateRemoteResume(argv)
 			p := doctor.UpdateProcess{PID: 123, Signature: strings.Repeat("b", 64), RemoteEndpoint: endpoint, RemoteThread: thread}
-			out, err := n.collectUpdateInventory(context.Background(), target, func(context.Context) ([]doctor.UpdateProcess, error) { return []doctor.UpdateProcess{p}, nil })
+			out, err := doctor.CollectUpdateInventory(context.Background(), inventoryOwners{n}, target, func(context.Context) ([]doctor.UpdateProcess, error) { return []doctor.UpdateProcess{p}, nil })
 			if err != nil || !out.Complete {
 				t.Fatalf("remote Codex in Orca: %+v %v", out, err)
 			}
-			found, id := false, codexSourceID(c.spec.Home, remoteRaw, n.codices.config.LegacyHome)
+			found, id := false, codexhome.SourceID(c.Spec().Home, remoteRaw, n.codexPool.Inventory().LegacyHome)
 			for _, row := range out.Rows {
 				found = found || row.Source == "app-server:terminal-source" && row.Session == id && row.Live
 			}
@@ -114,7 +117,7 @@ func TestOrcaUpdateInventoryCoversRemoteCodex(t *testing.T) {
 				t.Fatalf("Orca's Codex not reported through its app-server: %+v", out)
 			}
 			for _, method := range []string{"thread/resume", "turn/start"} {
-				if f.count(method) != 0 {
+				if f.Count(method) != 0 {
 					t.Fatalf("inventory mutated runtime through %s", method)
 				}
 			}
@@ -134,18 +137,18 @@ func TestOrcaUpdateInventoryRefusesWhatItCannotCover(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			n, target, o, procs, _ := orcaUpdateFixture(t)
 			_, c := connectRemoteFixture(t, n, t.TempDir(), "terminal-source", remoteRaw)
-			n.codices.mu.Lock()
-			n.codices.config.Servers = append(n.codices.config.Servers, c.spec)
-			n.codices.mu.Unlock()
+
+			n.codexPool.Configure(proto.CodexConfig{Servers: append(n.codexPool.Inventory().Servers, c.Spec())})
+
 			o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "codex"))
 			trees := []map[string]any{orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x")}
-			procs.set("tab1:leaf1", orcaProc{pid: 123, agent: "codex"})
-			bound := []string{"codex", "--remote", c.spec.Endpoint, "resume", remoteRaw}
+			procs.set("tab1:leaf1", orca.NewProc(123, "codex", "", time.Time{}, ""))
+			bound := []string{"codex", "--remote", c.Spec().Endpoint, "resume", remoteRaw}
 			argv := map[int][]string{123: bound}
-			p := doctor.UpdateProcess{PID: 123, Signature: strings.Repeat("b", 64), RemoteEndpoint: c.spec.Endpoint, RemoteThread: remoteRaw}
+			p := doctor.UpdateProcess{PID: 123, Signature: strings.Repeat("b", 64), RemoteEndpoint: c.Spec().Endpoint, RemoteThread: remoteRaw}
 			switch name {
 			case "claude":
-				procs.set("tab1:leaf1", orcaProc{pid: 123, agent: "claude"})
+				procs.set("tab1:leaf1", orca.NewProc(123, "claude", "", time.Time{}, ""))
 				p = doctor.UpdateProcess{PID: 123, Signature: strings.Repeat("b", 64)}
 			case "local-codex":
 				argv[123] = []string{"codex", "--no-daemon"}
@@ -153,8 +156,8 @@ func TestOrcaUpdateInventoryRefusesWhatItCannotCover(t *testing.T) {
 			case "argv-unreadable":
 				delete(argv, 123)
 			case "two-threads":
-				procs.set("tab1:leaf1", orcaProc{pid: 123, agent: "codex"}, orcaProc{pid: 124, agent: "codex"})
-				argv[124] = []string{"codex", "--remote", c.spec.Endpoint, "resume", remoteOther}
+				procs.set("tab1:leaf1", orca.NewProc(123, "codex", "", time.Time{}, ""), orca.NewProc(124, "codex", "", time.Time{}, ""))
+				argv[124] = []string{"codex", "--remote", c.Spec().Endpoint, "resume", remoteOther}
 			case "chat":
 				trees[0] = orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 					orcarttest.Agent(orcart.SessionPanePrefix+"chat-1", "claude", "done"))
@@ -173,14 +176,14 @@ func TestOrcaUpdateInventoryRefusesWhatItCannotCover(t *testing.T) {
 			case "foreign-orca-runtime":
 				n.runtimeHost = &RuntimeHost{}
 				n.runtimeHost.orca().instance = "bridge-instance"
-				n.runtimes.conns[1] = &runtimeConn{ready: true, hello: runtimeHello{Runtime: orcaRuntimeID, Instance: "another-instance"}}
+				n.runtimes.conns[1] = saidHello(&runtimeConn{ready: true, hello: runtimeHello{Runtime: orcaRuntimeID, Instance: "another-instance"}})
 			case "orca-known-without-orca-host":
 				n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr}})
 				n.runtimes.known["chat-session"] = knownSession{runtime: orcaRuntimeID}
 			}
 			o.SetWorktrees(trees...)
 			orcaArgv(t, argv)
-			out, err := n.collectUpdateInventory(context.Background(), target, func(context.Context) ([]doctor.UpdateProcess, error) { return []doctor.UpdateProcess{p}, nil })
+			out, err := doctor.CollectUpdateInventory(context.Background(), inventoryOwners{n}, target, func(context.Context) ([]doctor.UpdateProcess, error) { return []doctor.UpdateProcess{p}, nil })
 			if err == nil || out.Complete {
 				t.Fatalf("uncovered Orca state became complete: %+v %v", out, err)
 			}
@@ -195,23 +198,23 @@ func TestOrcaUpdateInventoryCoversTheOrcaBridge(t *testing.T) {
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x"))
 	n.runtimeHost = &RuntimeHost{}
 	n.runtimeHost.orca().instance = "bridge-instance"
-	n.runtimes.conns[1] = &runtimeConn{ready: true, hello: runtimeHello{Runtime: orcaRuntimeID, Instance: "bridge-instance"}}
+	n.runtimes.conns[1] = saidHello(&runtimeConn{ready: true, hello: runtimeHello{Runtime: orcaRuntimeID, Instance: "bridge-instance"}})
 	n.runtimes.known["chat-session"] = knownSession{runtime: orcaRuntimeID}
-	out, err := n.collectUpdateInventory(context.Background(), target, emptyUpdateCensus)
+	out, err := doctor.CollectUpdateInventory(context.Background(), inventoryOwners{n}, target, emptyUpdateCensus)
 	if err != nil || !out.Complete {
 		t.Fatalf("the built-in bridge with no chats: %+v %v", out, err)
 	}
 	// A chat in Orca now: the same read refuses.
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent(orcart.SessionPanePrefix+"chat-1", "claude", "done")))
-	if out, err := n.collectUpdateInventory(context.Background(), target, emptyUpdateCensus); err == nil || out.Complete {
+	if out, err := doctor.CollectUpdateInventory(context.Background(), inventoryOwners{n}, target, emptyUpdateCensus); err == nil || out.Complete {
 		t.Fatalf("an Orca chat became complete: %+v", out)
 	}
 	// A chat on an SSH target is that machine's.
 	remote := orcarttest.Worktree("ssh-repo::/srv/x", "/srv/x", "refs/heads/main", orcarttest.Agent(orcart.SessionPanePrefix+"chat-2", "claude", "done"))
 	remote["hostId"] = "ssh-test-host"
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x"), remote)
-	if out, err := n.collectUpdateInventory(context.Background(), target, emptyUpdateCensus); err != nil || !out.Complete {
+	if out, err := doctor.CollectUpdateInventory(context.Background(), inventoryOwners{n}, target, emptyUpdateCensus); err != nil || !out.Complete {
 		t.Fatalf("another machine's chat refused this one's evidence: %+v %v", out, err)
 	}
 }
@@ -228,10 +231,10 @@ func TestOrcaUpdateInventoryWithTheRunningBridge(t *testing.T) {
 	n.machineID, n.uid = "fixture-machine", "fixture-uid"
 	n.stateReady = make(chan struct{})
 	close(n.stateReady)
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	n.codexPool.Configure(proto.CodexConfig{})
 	n.configured()
 	off := false
 	n.eng.botmux = &off
@@ -259,14 +262,14 @@ func TestOrcaUpdateInventoryWithTheRunningBridge(t *testing.T) {
 	})
 	target := nodeclient.UpdateInventoryTarget{Manager: "m-fixture", Main: remoteRaw, Machine: n.machineID, MachineUID: n.uid,
 		AuthorityRevision: strings.Repeat("a", 64)}
-	out, err := n.collectUpdateInventory(context.Background(), target, emptyUpdateCensus)
+	out, err := doctor.CollectUpdateInventory(context.Background(), inventoryOwners{n}, target, emptyUpdateCensus)
 	if err != nil || !out.Complete {
 		t.Fatalf("the running Orca bridge refused an idle machine: %+v %v", out, err)
 	}
 	n.runtimes.mu.Lock()
-	n.runtimes.conns[1<<20] = &runtimeConn{ready: true, hello: runtimeHello{Runtime: "dsh", Instance: "x"}}
+	n.runtimes.conns[1<<20] = saidHello(&runtimeConn{ready: true, hello: runtimeHello{Runtime: "dsh", Instance: "x"}})
 	n.runtimes.mu.Unlock()
-	if out, err := n.collectUpdateInventory(context.Background(), target, emptyUpdateCensus); err == nil || out.Complete {
+	if out, err := doctor.CollectUpdateInventory(context.Background(), inventoryOwners{n}, target, emptyUpdateCensus); err == nil || out.Complete {
 		t.Fatal("another runtime next to the bridge became complete")
 	}
 }

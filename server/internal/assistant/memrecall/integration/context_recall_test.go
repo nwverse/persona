@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools/kbtoolstest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
@@ -224,7 +225,13 @@ func (s *recallTestStore) ConversationSpaces(_ context.Context, ids []string) (m
 
 func TestContextUnifiedRecallDecoupledFromEntityRecallOpen(t *testing.T) {
 	ctx := t.Context()
-	st := &platformtest.MemStore{}
+	st := &recallTestStore{
+		MemStore: &platformtest.MemStore{},
+		spaces: map[string]string{
+			"qa-main":   "",
+			"qa-leader": "",
+		},
+	}
 	if err := st.PutSetting(ctx, settings.ProfileKey, map[string]any{
 		"main":    "qa-main",
 		"leaders": []string{"qa-leader"},
@@ -277,8 +284,8 @@ func TestContextUnifiedRecallDecoupledFromEntityRecallOpen(t *testing.T) {
 		if len(calls) != 1 {
 			t.Fatalf("direction leader recall calls = %d, want 1", len(calls))
 		}
-		if calls[0].Domain != wire.MemoryBriefDomainWork || calls[0].IsOwnerPrivateSpace {
-			t.Fatalf("direction leader params = %+v, want domain=work private=false", calls[0])
+		if calls[0].Domain != wire.MemoryBriefDomainGeneral || !calls[0].IsOwnerPrivateSpace || calls[0].CallerScene != wire.MemoryCallerSceneOwnerLeader {
+			t.Fatalf("direction leader params = %+v, want domain=general private=true caller_scene=owner_leader", calls[0])
 		}
 		if !strings.Contains(leaderCtx, "qa-recall: verify canary metrics before rollout") {
 			t.Fatalf("direction leader context missing unified recall item:\n%s", leaderCtx)
@@ -328,6 +335,16 @@ func newBackfillFixture(t *testing.T, nonMainLegacy bool) *backfillFixture {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := kbStore.PutChat(&kb.Chat{
+		ID:                 kb.ChatID("lark", "ops"),
+		Source:             "lark",
+		SourceID:           "ops",
+		Name:               "Orchard",
+		Kind:               "group",
+		CommunicationStyle: "Keep updates short",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	spaceKindCfg, err := json.Marshal(assistantwire.TrackKindConfig{
 		Schema:            assistantwire.TrackKindSchema,
@@ -355,6 +372,7 @@ func newBackfillFixture(t *testing.T, nonMainLegacy bool) *backfillFixture {
 			{Slug: "qa-ops", Kind: "space", Title: "QA Ops", Template: "space"},
 		},
 		spaces: map[string]string{
+			"qa-main":  "",
 			"qa-ops-1": "qa-ops",
 		},
 	}
@@ -424,6 +442,21 @@ func newBackfillFixture(t *testing.T, nonMainLegacy bool) *backfillFixture {
 	}
 	ext.resetCalls()
 	return &backfillFixture{svc: svc, ext: ext}
+}
+
+func TestMainTurnKeepsLocalContactAndChatStyles(t *testing.T) {
+	f := newBackfillFixture(t, false)
+	r := &kbtoolstest.TurnReader{}
+	r.Configured = true
+	f.svc.SetExtensions(r)
+	got := f.svc.Context(t.Context(), assistant.ContextParams{
+		MachineID: "qa-machine",
+		SessionID: "qa-main",
+		Query:     "Update Morgan Avery and Orchard",
+	}).Text
+	if !strings.Contains(got, "Lead with status then blockers") || !strings.Contains(got, "Keep updates short") || r.Primary != 1 {
+		t.Fatalf("primary reads = %d, context = %q", r.Primary, got)
+	}
 }
 
 func startSyntheticTaskSession(t *testing.T, svc *assistant.Service, space, prompt string) string {
@@ -506,10 +539,13 @@ func TestContextUnifiedRecallNoLegacyBackfill(t *testing.T) {
 			if got1 != got2 {
 				t.Fatalf("switch-off golden mismatch:\ngot1:\n%s\ngot2:\n%s", got1, got2)
 			}
-			for _, want := range []string{standingMarker, entityMarker, styleMarker} {
+			for _, want := range []string{standingMarker, styleMarker} {
 				if !strings.Contains(got1, want) {
 					t.Fatalf("switch-off main context missing %q:\n%s", want, got1)
 				}
+			}
+			if strings.Contains(got1, entityMarker) {
+				t.Fatalf("switch-off main context unexpectedly included legacy entity entry:\n%s", got1)
 			}
 			if len(f1.ext.snapshotCalls()) != 0 {
 				t.Fatalf("expected 0 recall calls when switch off, got %d", len(f1.ext.snapshotCalls()))
@@ -558,15 +594,18 @@ func TestContextUnifiedRecallNoLegacyBackfill(t *testing.T) {
 			{name: "unsupported undeclared", handle: recallUndeclared},
 			{name: "unsupported unknown", handle: recallUnknown},
 		} {
-			t.Run(tc.name+" falls back to legacy entity and styles", func(t *testing.T) {
+			t.Run(tc.name+" keeps standing and styles without legacy entity", func(t *testing.T) {
 				f := newBackfillFixture(t, false)
 				f.ext.handle = tc.handle
 				t.Setenv(memrecall.EnvMemoryRecall, "1")
 				got := f.svc.Context(ctx, assistant.ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: queryWithStyle}).Text
-				for _, want := range []string{standingMarker, entityMarker, styleMarker} {
+				for _, want := range []string{standingMarker, styleMarker} {
 					if !strings.Contains(got, want) {
 						t.Fatalf("main context %s fallback missing %q:\n%s", tc.name, want, got)
 					}
+				}
+				if strings.Contains(got, entityMarker) {
+					t.Fatalf("main context %s fallback unexpectedly included legacy entity entry:\n%s", tc.name, got)
 				}
 			})
 		}
@@ -591,16 +630,21 @@ func TestContextUnifiedRecallNoLegacyBackfill(t *testing.T) {
 			if got1 != got2 {
 				t.Fatalf("switch-off special-space golden mismatch:\ngot1:\n%s\ngot2:\n%s", got1, got2)
 			}
-			for _, want := range []string{standingMarker, sceneMarker, entityMarker, bodyMarker} {
+			for _, want := range []string{standingMarker} {
 				if !strings.Contains(got1, want) {
 					t.Fatalf("switch-off special-space context missing %q:\n%s", want, got1)
+				}
+			}
+			for _, forbidden := range []string{sceneMarker, entityMarker, bodyMarker} {
+				if strings.Contains(got1, forbidden) {
+					t.Fatalf("switch-off special-space context included legacy %q:\n%s", forbidden, got1)
 				}
 			}
 			if strings.Contains(got1, styleMarker) {
 				t.Fatalf("special space must not include communication styles:\n%s", got1)
 			}
-			if f1.ext.snapshotSceneCalls() != 1 || len(f1.ext.snapshotCalls()) != 0 {
-				t.Fatalf("sceneCalls=%d recallCalls=%d, want 1 and 0", f1.ext.snapshotSceneCalls(), len(f1.ext.snapshotCalls()))
+			if f1.ext.snapshotSceneCalls() != 0 || len(f1.ext.snapshotCalls()) != 0 {
+				t.Fatalf("sceneCalls=%d recallCalls=%d, want 0 and 0", f1.ext.snapshotSceneCalls(), len(f1.ext.snapshotCalls()))
 			}
 		})
 
@@ -650,28 +694,31 @@ func TestContextUnifiedRecallNoLegacyBackfill(t *testing.T) {
 			{name: "error", handle: recallError},
 			{name: "unsupported", handle: recallUndeclared},
 		} {
-			t.Run(tc.name+" falls back to scene, entity, and body-match", func(t *testing.T) {
+			t.Run(tc.name+" keeps standing without legacy backfill", func(t *testing.T) {
 				f := newBackfillFixture(t, false)
 				f.ext.handle = tc.handle
 				t.Setenv(memrecall.EnvMemoryRecall, "1")
 				got := f.svc.Context(ctx, params).Text
-				for _, want := range []string{standingMarker, sceneMarker, entityMarker, bodyMarker} {
-					if !strings.Contains(got, want) {
-						t.Fatalf("special-space %s fallback missing %q:\n%s", tc.name, want, got)
+				if !strings.Contains(got, standingMarker) {
+					t.Fatalf("special-space %s fallback missing %q:\n%s", tc.name, standingMarker, got)
+				}
+				for _, forbidden := range []string{sceneMarker, entityMarker, bodyMarker} {
+					if strings.Contains(got, forbidden) {
+						t.Fatalf("special-space %s fallback included legacy %q:\n%s", tc.name, forbidden, got)
 					}
 				}
 				if strings.Contains(got, styleMarker) {
 					t.Fatalf("special-space %s fallback must not include styles:\n%s", tc.name, got)
 				}
-				if f.ext.snapshotSceneCalls() != 1 {
-					t.Fatalf("special-space %s fallback sceneCalls = %d, want 1", tc.name, f.ext.snapshotSceneCalls())
+				if f.ext.snapshotSceneCalls() != 0 {
+					t.Fatalf("special-space %s fallback sceneCalls = %d, want 0", tc.name, f.ext.snapshotSceneCalls())
 				}
 			})
 		}
 	})
 
 	t.Run("task conversation path", func(t *testing.T) {
-		t.Run("special-space task normal with items and 0 items suppress legacy while fallback restores it", func(t *testing.T) {
+		t.Run("special-space task normal with items and 0 items suppress legacy; failures also omit it", func(t *testing.T) {
 			runTask := func(env string, handle func(context.Context, string, wire.MemoryRecallParams) (wire.MemoryRecallResult, error)) (string, int) {
 				f := newBackfillFixture(t, false)
 				sid := startSyntheticTaskSession(t, f.svc, "qa-ops", "TASK_SYNTH_SPACE_MARKER")
@@ -691,13 +738,18 @@ func TestContextUnifiedRecallNoLegacyBackfill(t *testing.T) {
 			if offA != offB {
 				t.Fatalf("switch-off task conversation golden mismatch:\noffA:\n%s\noffB:\n%s", offA, offB)
 			}
-			for _, want := range []string{"TASK_SYNTH_SPACE_MARKER", standingMarker, sceneMarker, entityMarker, bodyMarker} {
+			for _, want := range []string{"TASK_SYNTH_SPACE_MARKER", standingMarker} {
 				if !strings.Contains(offA, want) {
 					t.Fatalf("switch-off task context missing %q:\n%s", want, offA)
 				}
 			}
-			if sceneOffA != 1 {
-				t.Fatalf("switch-off task sceneCalls = %d, want 1", sceneOffA)
+			for _, forbidden := range []string{sceneMarker, entityMarker, bodyMarker} {
+				if strings.Contains(offA, forbidden) {
+					t.Fatalf("switch-off task context included legacy %q:\n%s", forbidden, offA)
+				}
+			}
+			if sceneOffA != 0 {
+				t.Fatalf("switch-off task sceneCalls = %d, want 0", sceneOffA)
 			}
 
 			withItems, sceneItems := runTask("1", recallWithItems)
@@ -737,13 +789,18 @@ func TestContextUnifiedRecallNoLegacyBackfill(t *testing.T) {
 				{name: "unsupported", handle: recallUndeclared},
 			} {
 				fb, sceneFB := runTask("1", tc.handle)
-				for _, want := range []string{"TASK_SYNTH_SPACE_MARKER", standingMarker, sceneMarker, entityMarker, bodyMarker} {
+				for _, want := range []string{"TASK_SYNTH_SPACE_MARKER", standingMarker} {
 					if !strings.Contains(fb, want) {
 						t.Fatalf("task context %s fallback missing %q:\n%s", tc.name, want, fb)
 					}
 				}
-				if sceneFB != 1 {
-					t.Fatalf("task context %s fallback sceneCalls = %d, want 1", tc.name, sceneFB)
+				for _, forbidden := range []string{sceneMarker, entityMarker, bodyMarker} {
+					if strings.Contains(fb, forbidden) {
+						t.Fatalf("task context %s fallback included legacy %q:\n%s", tc.name, forbidden, fb)
+					}
+				}
+				if sceneFB != 0 {
+					t.Fatalf("task context %s fallback sceneCalls = %d, want 0", tc.name, sceneFB)
 				}
 			}
 		})
@@ -769,4 +826,40 @@ func TestContextUnifiedRecallNoLegacyBackfill(t *testing.T) {
 			}
 		})
 	})
+}
+
+// Restrict the provider's method set to entries when recall is absent.
+type entriesOnly interface {
+	assistant.ExtensionTools
+	MemorySourceReads(context.Context, extmgr.MemoryReadBounds) []extmgr.MemorySourceRead
+	MemorySourcesGeneration() uint64
+}
+
+func TestUnifiedRecallQueryPrivacy(t *testing.T) {
+	for _, tc := range []struct {
+		name, query, flag string
+		entriesOnly       bool
+		want              int
+	}{
+		{"credential", "my API key", "1", false, 0},
+		{"credential with local match", "service-alpha my API key", "1", false, 0},
+		{"ordinary", "service-alpha deployment", "1", false, 1},
+		{"disabled", "service-alpha deployment", "", false, 0},
+		{"undeclared", "service-alpha deployment", "1", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBackfillFixture(t, false)
+			if tc.entriesOnly {
+				f.svc.SetExtensions(struct{ entriesOnly }{f.ext})
+			}
+			t.Setenv(memrecall.EnvMemoryRecall, tc.flag)
+			got := f.svc.Context(t.Context(), assistant.ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: tc.query}).Text
+			if calls := f.ext.snapshotCalls(); len(calls) != tc.want || tc.want == 1 && calls[0].Query != tc.query {
+				t.Errorf("MemoryRecall calls = %d, want %d with original query", len(calls), tc.want)
+			}
+			if strings.Contains(got, "service-alpha listens on port 9090") {
+				t.Error("non-space conversation included a legacy entity")
+			}
+		})
+	}
 }

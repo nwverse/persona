@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -77,7 +78,7 @@ func TestAdmissionQueueTimeoutSkipsIncompatibleRecommendations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, d := supervisedQueueHub(t)
 			stopSupervisionTimers(s)
-			swapSampleOS(d, "darwin", 36*gib, 30*gib, 12*gib, 16*gib)
+			busyStale(d)
 			healthyIdle(d)
 			d.machines["idle"].System.OS = "linux"
 			d.samples["idle"] = admissionSample(0.1, 16*gib, 6*gib, 1)
@@ -148,7 +149,7 @@ func TestAdmissionQueueRecoveryPinnedSignalsOnce(t *testing.T) {
 			s.sendDigest(t.Context())
 			notices := f.notices()
 			rec := strings.TrimSpace(admissionText(s, "admission_recommend", i18n.Args{"machine": "Idle"}))
-			if len(notices) != 1 || !strings.Contains(notices[0], "signal="+sigAdmissionWait) ||
+			if len(notices) != 1 || !strings.Contains(notices[0], "signal="+supervisequeue.SigAdmissionWait) ||
 				!strings.Contains(notices[0], second.Queue.Reason) || !strings.Contains(notices[0], rec) {
 				t.Fatalf("expected one admission notice with %q, got %q", second.Queue.Reason, notices)
 			}
@@ -201,7 +202,7 @@ func TestAdmissionQueueRecoveryDropsNoticeAfterAdmission(t *testing.T) {
 		t.Fatalf("expected second resource refusal, got %+v", second.Queue)
 	}
 	s.supervise.mu.Lock()
-	pending := s.supervise.pending[todo.ID+"|"+sigAdmissionWait]
+	pending := s.supervise.pending[todo.ID+"|"+supervisequeue.SigAdmissionWait]
 	s.supervise.mu.Unlock()
 	if pending.Key == "" {
 		t.Fatal("sustained refusal did not queue the supervision signal")
@@ -217,21 +218,21 @@ func TestAdmissionQueueRecoveryDeduplicatesAfterRestart(t *testing.T) {
 	s, _ := newQuietServiceOn(t, &memStore{})
 	stopSupervisionTimers(s)
 	ctx, now := t.Context(), time.Now()
-	g := superviseSignal{Todo: "todo_example", Kind: sigAdmissionWait, Key: "plan_example@first-wait", At: now}
+	g := supervisequeue.Signal{Todo: "todo_example", Kind: supervisequeue.SigAdmissionWait, Key: "plan_example@first-wait", At: now}
 	entry := prompts.SuperviseEntry{ID: g.Todo, Kind: g.Kind, Detail: "Memory is low."}
 	s.signal(g)
-	if entries, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now); err != nil || len(entries) != 1 {
+	if entries, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now); err != nil || len(entries) != 1 {
 		t.Fatalf("initial reservation returned %d entries, %v", len(entries), err)
 	}
 	s.supervise.dedupMu.Lock()
-	s.ackLeaderSourceDedup(ctx, []superviseSignal{g})
+	s.ackLeaderSourceDedup(ctx, []supervisequeue.Signal{g})
 	s.supervise.dedupMu.Unlock()
-	s.ackSupervisePending([]superviseSignal{g})
+	s.ackSupervisePending([]supervisequeue.Signal{g})
 
 	simulateSupervisionRestart(t, s)
 	g.Detail, entry.Detail = "Swap is full.", "Swap is full."
 	s.signal(g)
-	if entries, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now.Add(time.Minute)); err != nil || len(entries) != 0 {
+	if entries, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now.Add(time.Minute)); err != nil || len(entries) != 0 {
 		t.Fatalf("acknowledged episode repeated after restart: %d entries, %v", len(entries), err)
 	}
 }

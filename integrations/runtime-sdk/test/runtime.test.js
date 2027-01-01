@@ -420,6 +420,66 @@ test('content rewritten under another history goes out even where its seq did no
   assert.equal(n.all('session.items').length, 3)
 })
 
+test('append carries committed_to_seq including zero, and omits it when absent or not below to_seq', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal({ cursor: async () => ({ history: 'h', to_seq: 2 }) }), { runtime: 'toy', socketPath: n.path, retryMs: 20 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  await n.peer.call('session.watch', { session_id: 's1' })
+  rt.append('s1', { items: [{ id: 'i3', seq: 3 }], fromSeq: 2, toSeq: 3, history: 'h', committedToSeq: 0 })
+  await until('zero watermark frame', () => n.all('session.items').length === 1)
+  assert.equal(n.all('session.items')[0].committed_to_seq, 0, 'zero is a valid committed watermark')
+  assert.equal(n.all('session.items')[0].to_seq, 3)
+  rt.append('s1', { items: [{ id: 'i4', seq: 4 }], fromSeq: 3, toSeq: 4, history: 'h', committedToSeq: 4 })
+  await until('watermark equal to to_seq frame', () => n.all('session.items').length === 2)
+  assert.equal('committed_to_seq' in n.all('session.items')[1], false)
+  rt.append('s1', { items: [{ id: 'i5', seq: 5 }], fromSeq: 4, toSeq: 5, history: 'h' })
+  await until('omitted watermark frame', () => n.all('session.items').length === 3)
+  assert.equal('committed_to_seq' in n.all('session.items')[2], false)
+})
+
+test('a change of committed watermark does not merge into the same frame', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal({ cursor: async () => ({ history: 'h', to_seq: 2 }) }), { runtime: 'toy', socketPath: n.path, retryMs: 20 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  await n.peer.call('session.watch', { session_id: 's1' })
+  rt.append('s1', {
+    items: [{ id: 'synthetic#3', seq: 3 }, { id: 'synthetic#4', seq: 4 }],
+    fromSeq: 2, toSeq: 4, history: 'h', committedToSeq: 2,
+  })
+  rt.append('s1', {
+    items: [{ id: 'exported#3', seq: 3 }, { id: 'exported#4', seq: 4 }],
+    fromSeq: 4, toSeq: 4, history: 'h', update: true,
+  })
+  await until('two frames', () => n.all('session.items').length === 2)
+  const [synthetic, settled] = n.all('session.items')
+  assert.deepEqual(synthetic.items.map((i) => i.id), ['synthetic#3', 'synthetic#4'])
+  assert.equal(synthetic.committed_to_seq, 2)
+  assert.deepEqual(settled.items.map((i) => i.id), ['exported#3', 'exported#4'])
+  assert.equal('committed_to_seq' in settled, false)
+})
+
+test('a pure watermark promotion with the same to_seq and no items is still queued and flushed', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal({ cursor: async () => ({ history: 'h', to_seq: 2 }) }), { runtime: 'toy', socketPath: n.path, retryMs: 20 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  await n.peer.call('session.watch', { session_id: 's1' })
+  rt.append('s1', { items: [], fromSeq: 2, toSeq: 4, history: 'h', committedToSeq: 2 })
+  await until('synthetic watermark frame', () => n.all('session.items').length === 1)
+  assert.equal(n.all('session.items')[0].committed_to_seq, 2)
+  rt.append('s1', { items: [], fromSeq: 4, toSeq: 4, history: 'h' })
+  await until('promoted watermark frame', () => n.all('session.items').length === 2)
+  const promoted = n.all('session.items')[1]
+  assert.equal(promoted.to_seq, 4)
+  assert.equal(promoted.items.length, 0)
+  assert.equal('committed_to_seq' in promoted, false)
+})
+
 test('a wake batch reaches a watcher before the first live text of the new exchange', async (t) => {
   const n = await startFakeNode(t)
   const rt = createRuntime(minimal({ items: async () => ({ items: [], history: 'h', to_seq: 0 }) }), { runtime: 'toy', socketPath: n.path })
@@ -865,6 +925,40 @@ for (const loss of ['hub', 'node']) {
     if (loss === 'hub') n.setHub(true)
     await until('cancel delivered after recovery', () => n.last('interaction.cancel')?.id === `cancel-after-${loss}`)
     assert.equal(n.asked.length, 1, 'the aborted ask is not resumed')
+  })
+}
+
+// The node may have no card up when a request is cancelled: it still checks the call, or the owner has answered the
+// first of its two cards. The notice that takes a card down then finds none, so the request itself has to end.
+for (const [gap, firstCard] of [['before its first card is up', false], ['between its two cards', true]]) {
+  test(`an ask aborted ${gap} puts no card up afterwards`, async (t) => {
+    const n = await startFakeNode(t)
+    const rt = createRuntime(minimal(), { runtime: 'toy-cancel-gap', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+    t.after(() => rt.stop())
+    rt.start()
+    await n.ready
+    await until('listed', () => n.last('runtime.sessions'))
+    const cards = [] // that went up, in order
+    const inGap = Promise.withResolvers()
+    const goOn = Promise.withResolvers()
+    const ended = Promise.withResolvers()
+    n.resolve = async (ix, signal) => {
+      if (firstCard) cards.push('first') // answered at once
+      inGap.resolve()
+      await goOn.promise
+      if (!signal.aborted) cards.push('late')
+      ended.resolve()
+      return { dismiss: true }
+    }
+    const ac = new AbortController()
+    const asking = rt.ask({ id: 'cancel-in-gap', kind: 'permission', session_id: 's1', tool_name: 'Bash' }, { signal: ac.signal })
+    await inGap.promise
+    ac.abort(new Error('turn stopped'))
+    await assert.rejects(asking, /turn stopped/)
+    await until('the notice for nodes that go by it alone', () => n.last('interaction.cancel')?.id === 'cancel-in-gap')
+    goOn.resolve()
+    await ended.promise
+    assert.deepEqual(cards, firstCard ? ['first'] : [])
   })
 }
 
@@ -1378,6 +1472,55 @@ test('an in-doubt send expires after ten minutes', async (t) => {
   t.mock.timers.tick(1)
   assert.deepEqual(await n.peer.call('session.send', params), { ok: true })
   assert.equal(calls, 2, 'an expired in-doubt outcome no longer blocks a resend')
+})
+
+test('send dedup TTL starts at settlement for slow sends (success and in-doubt)', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] })
+  const n = await startFakeNode(t)
+  const calls = { ok: 0, unknown: 0 }
+  const rt = createRuntime({ ...minimal(), send: async ({ client_msg_id: id }) => {
+    if (id === 'm-slow-ok') {
+      calls.ok++
+      if (calls.ok === 1) {
+        await new Promise((resolve) => setImmediate(resolve))
+        t.mock.timers.tick(12 * 60 * 1000)
+        return { queued: false }
+      }
+      return { queued: true }
+    }
+    if (id === 'm-slow-unknown') {
+      calls.unknown++
+      if (calls.unknown === 1) {
+        await new Promise((resolve) => setImmediate(resolve))
+        t.mock.timers.tick(12 * 60 * 1000)
+        throw new RpcError('send outcome is unknown', 'send_failed', { delivered: 'unknown' })
+      }
+      return { queued: true }
+    }
+  } }, { runtime: 'toy', socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => rt.stop())
+  await rt.start()
+  await n.ready
+
+  const okParams = { session_id: 's1', text: 'slow-ok', client_msg_id: 'm-slow-ok' }
+  assert.deepEqual(await n.peer.call('session.send', okParams), { ok: true })
+  // Immediately after settlement (5m < 10m post-settlement TTL), retry must deduplicate.
+  t.mock.timers.tick(5 * 60 * 1000)
+  assert.deepEqual(await n.peer.call('session.send', okParams), { ok: true })
+  assert.equal(calls.ok, 1, 'slow send retry within post-settlement TTL must not re-execute')
+  // Past 10m after settlement, retry expires and executes again.
+  t.mock.timers.tick(5 * 60 * 1000 + 1)
+  assert.deepEqual(await n.peer.call('session.send', okParams), { ok: true, queued: true })
+  assert.equal(calls.ok, 2)
+
+  const unknownParams = { session_id: 's1', text: 'slow-unknown', client_msg_id: 'm-slow-unknown' }
+  await assert.rejects(n.peer.call('session.send', unknownParams), (err) => err.data?.delivered === 'unknown')
+  t.mock.timers.tick(5 * 60 * 1000)
+  await assert.rejects(n.peer.call('session.send', unknownParams), (err) => err.data?.delivered === 'unknown')
+  assert.equal(calls.unknown, 1, 'slow in-doubt retry within post-settlement TTL must stay cached')
+  t.mock.timers.tick(5 * 60 * 1000 + 1)
+  assert.deepEqual(await n.peer.call('session.send', unknownParams), { ok: true, queued: true })
+  assert.equal(calls.unknown, 2)
 })
 
 test('recent: pinned and phone-touched sessions always, the rest by age up to the limit, newest first', async (t) => {
@@ -1897,6 +2040,21 @@ test('supervision_policy and assistant_environment are explicit assistant-only c
   assert.equal(noSend.hello.caps.assistant_environment, undefined)
 })
 
+test('opening_record is advertised only beside supervision_policy', async (t) => {
+  const hello = async (options) => {
+    const node = await startFakeNode(t)
+    const rt = createRuntime(minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
+      { runtime: 'opening', socketPath: node.path, retryMs: 20, ...options })
+    t.after(() => rt.stop())
+    rt.start()
+    await node.ready
+    return node.hello.caps
+  }
+  assert.equal((await hello({ assistant: true, supervisionPolicy: true, openingRecord: true })).opening_record, true)
+  assert.equal((await hello({ assistant: true, supervisionPolicy: true })).opening_record, undefined, 'absent unless opted in')
+  assert.equal((await hello({ assistant: true, openingRecord: true })).opening_record, undefined, 'never without a policy channel')
+})
+
 test('session.send passes on context_reset, queued and the timing marks, and nothing else the driver returns', async (t) => {
   const node = await startFakeNode(t)
   const answers = [{ context_reset: true, queued_durable: true }, { queued: true, context_reset: true, queued_durable: 'yes' }, { context_reset: 'yes', secret: 1 }, undefined,
@@ -1932,6 +2090,21 @@ test('supervision_policy_rotates is advertised only beside supervision_policy', 
   assert.equal((await hello({ assistant: true, supervisionPolicy: true })).supervision_policy_rotates, undefined, 'absent unless opted in')
   assert.equal((await hello({ assistant: true, supervisionPolicyRotates: true })).supervision_policy_rotates, undefined, 'never without a policy channel')
   assert.equal((await hello({ assistant: false, supervisionPolicy: true, supervisionPolicyRotates: true })).supervision_policy_rotates, undefined)
+})
+
+test('task_instructions is advertised only when opted in with start support', async (t) => {
+  const hello = async (driverOverrides, options) => {
+    const node = await startFakeNode(t)
+    const rt = createRuntime(minimal(driverOverrides), { runtime: 'task-inst', socketPath: node.path, retryMs: 20, ...options })
+    t.after(() => rt.stop())
+    rt.start()
+    await node.ready
+    return node.hello.caps
+  }
+  const start = async () => ({ session: { session_id: 's1', status: 'idle' } })
+  assert.equal((await hello({ start }, { taskInstructions: true })).task_instructions, true)
+  assert.equal((await hello({ start }, {})).task_instructions, undefined, 'absent unless opted in')
+  assert.equal((await hello({}, { taskInstructions: true })).task_instructions, undefined, 'never without start')
 })
 
 test('remote_agent is an explicit assistant-only capability that excludes a local environment and listening', async (t) => {
@@ -2880,6 +3053,28 @@ test('session.archive_guarded rejects without fallback and sendGuard fences sync
   rt2.stop()
 })
 
+test('launchers.check passes RPC cancellation to the opted-in driver', { timeout: 5000 }, async t => {
+  const n = await startFakeNode(t)
+  const entered = Promise.withResolvers()
+  const rt = createRuntime(minimal({
+    check(params, signal) {
+      entered.resolve({ params, signal })
+      return new Promise(resolve => signal.addEventListener('abort', () => resolve({ ok: false }), { once: true }))
+    },
+  }), { runtime: 'toy', socketPath: n.path })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  assert.equal(n.hello.caps.check, true)
+  const ac = new AbortController()
+  const request = n.peer.call('launchers.check', { launcher: 'toy' }, { signal: ac.signal, cancel: true })
+  const { params, signal } = await entered.promise
+  assert.deepEqual(params, { launcher: 'toy' })
+  ac.abort()
+  await assert.rejects(request)
+  await until('driver check cancelled', () => signal.aborted)
+})
+
 test('an idle probe reads the driver again and checks native activity even when the visible list is empty', async t => {
   const n = await startFakeNode(t)
   let rows = [{ session_id: 's', status: 'idle' }]
@@ -2921,6 +3116,33 @@ test('an idle probe reads the driver again and checks native activity even when 
   assert.deepEqual(await check(), { idle: true })
 })
 
+test('an observed working turn needs fresh native confirmation and cannot hide other work', async t => {
+  const n = await startFakeNode(t)
+  const observed = { session_id: 'external', status: 'working', capabilities: { independent_turn: true } }
+  let rows = [observed]
+  let native = true
+  const driver = minimal({ listSessions: async () => rows, checkIdle: snapshot => native && snapshot === rows })
+  const rt = createRuntime(driver, { runtime: 'observer', name: 'Observer', agent: 'claude', socketPath: n.path })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  const idle = async () => (await n.peer.call('runtime.check_idle', {})).idle
+  assert.equal(await idle(), true)
+  native = false
+  assert.equal(await idle(), false)
+  native = true
+  for (const patch of [{ started_by_persona: true }, { assistant: true }, { pending_interactions: 1 },
+    { starting: true }, { queued: ['next'] }, { background_working: true }, { capabilities: {} }]) {
+    rows = [{ ...observed, ...patch }]
+    assert.equal(await idle(), false)
+  }
+  rows = [observed, { session_id: 'another', status: 'working' }]
+  assert.equal(await idle(), false)
+  rows = [observed]
+  delete driver.checkIdle
+  assert.equal(await idle(), false)
+})
+
 test('the processes sessions run in are told when they change, and again to a node that comes back', async (t) => {
   const n = await startFakeNode(t)
   const rt = createRuntime({ listSessions: () => [] }, { runtime: 'fake', socketPath: n.path, retryMs: 20, pushDelayMs: 5, refreshMs: 0 })
@@ -2942,3 +3164,53 @@ test('the processes sessions run in are told when they change, and again to a no
   await until('ready after a stop', () => rt.ready)
   assert.equal(n.last('runtime.session_pids'), undefined, 'none run after a stop')
 })
+
+for (const retryMs of [undefined, 750]) {
+  test(`local socket replacement after a hello respects ${retryMs ?? 'bounded fast'} retry`,
+    { skip: process.platform === 'win32', timeout: 5000 }, async t => {
+      const node = await startFakeNode(t)
+      const hello = Promise.withResolvers()
+      const closed = Promise.withResolvers()
+      let socket, attempts = 0, now = 0
+      t.mock.method(performance, 'now', () => now)
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      const rt = createRuntime(minimal(), {
+        runtime: 'toy', socketPath: node.path, retryMs, refreshMs: 0, onHello: hello.resolve,
+        log(line) { if (line.includes('node connection closed')) closed.resolve() },
+        connect(path) {
+          attempts++
+          if (attempts === 1) return (socket = createConnection(path))
+          if (attempts === 2) throw Object.assign(new Error('replacing socket'), { code: 'ENOENT' })
+          const refused = new EventEmitter()
+          queueMicrotask(() => {
+            refused.emit('error', Object.assign(new Error('not listening'), { code: 'ECONNREFUSED' }))
+            refused.emit('close')
+          })
+          return refused
+        },
+      })
+      t.after(() => rt.stop())
+      await rt.start()
+      await hello.promise
+      socket.destroy()
+      await closed.promise
+      const step = retryMs ?? 100
+      for (let n = 1; n <= 3; n++) {
+        now += step
+        t.mock.timers.tick(step - 1)
+        assert.equal(attempts, n)
+        t.mock.timers.tick(1)
+        await Promise.resolve()
+        assert.equal(attempts, n + 1)
+      }
+      now += 5000
+      t.mock.timers.tick(step)
+      await Promise.resolve()
+      assert.equal(attempts, 5)
+      t.mock.timers.tick(step - 1)
+      assert.equal(attempts, 5, 'ordinary backoff resumes')
+      await rt.stop()
+      t.mock.timers.tick(10_000)
+      assert.equal(attempts, 5, 'stop cancels reconnect')
+    })
+}

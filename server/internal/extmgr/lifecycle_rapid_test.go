@@ -2,96 +2,20 @@ package extmgr
 
 // Property tests for extension lifecycle rules: install/module gating,
 // upgrade/rollback settings and version guards, package swap identity and
-// drain receipts, uninstall guards, and the job runner's generation and queue
-// lifecycle. Pure and deterministic: injected clock, in-memory stores, no
-// goroutines, sleeps, database or network.
+// drain receipts, and uninstall guards. Pure and deterministic: injected clock,
+// in-memory stores, no goroutines, sleeps, database or network.
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
-	contract "github.com/nwverse/persona/server/internal/extension/hostmodule"
-	hostmodule "github.com/nwverse/persona/server/internal/extmgr/hostmodule"
-	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
+	"github.com/nwverse/persona/server/internal/extmgr/autohandoff"
 	"pgregory.net/rapid"
 )
-
-// NewQueueDeclaration accepts only bounded extension/key names and lease and
-// concurrency ranges, defaults zero values, rejects non-hub targets fail-closed
-// and returns the zero declaration on error.
-func TestRapidQueueDeclarationBounds(t *testing.T) {
-	validExts := []contract.ModuleExtensionID{"ext-a", "q1", "a-b_c", contract.ModuleExtensionID(strings.Repeat("a", contract.ExtensionIDMost))}
-	invalidExts := []contract.ModuleExtensionID{"", "-bad", "Bad", "a b", contract.ModuleExtensionID(strings.Repeat("a", contract.ExtensionIDMost+1))}
-	validKeys := []string{"queue/jobs", "a", "A.b-c_1/x", strings.Repeat("k", extension.StorageKeyMost)}
-	invalidKeys := []string{"", "/abs", "end/", "a//b", "a/../b", "a b", "/", strings.Repeat("k", extension.StorageKeyMost+1)}
-	rapid.Check(t, func(rt *rapid.T) {
-		var ext contract.ModuleExtensionID
-		if rapid.Bool().Draw(rt, "valid_ext") {
-			ext = rapid.SampledFrom(validExts).Draw(rt, "ext")
-		} else {
-			ext = rapid.SampledFrom(invalidExts).Draw(rt, "bad_ext")
-		}
-		var key string
-		if rapid.Bool().Draw(rt, "valid_key") {
-			key = rapid.SampledFrom(validKeys).Draw(rt, "key")
-		} else {
-			key = rapid.SampledFrom(invalidKeys).Draw(rt, "bad_key")
-		}
-		dispatch := rapid.Bool().Draw(rt, "dispatch")
-		lease := rapid.SampledFrom([]int{-1, 0, 1, jobrunner.DefaultLeaseSeconds, jobrunner.MaxLeaseSeconds, jobrunner.MaxLeaseSeconds + 1, 9999}).Draw(rt, "lease")
-		conc := rapid.SampledFrom([]int{-1, 0, 1, jobrunner.DefaultMaxConcurrency, jobrunner.MaxQueueConcurrency, jobrunner.MaxQueueConcurrency + 1, 9}).Draw(rt, "concurrency")
-		target := rapid.SampledFrom([]string{"", jobrunner.TargetHubOnCall, "node", "hub_on_call ", "machine"}).Draw(rt, "target")
-
-		decl, err := jobrunner.NewQueueDeclaration(ext, key, dispatch, lease, conc, target)
-		var wantErr error
-		normalizedTarget := target
-		if normalizedTarget == "" {
-			normalizedTarget = jobrunner.TargetHubOnCall
-		}
-		normalizedLease := lease
-		if normalizedLease == 0 {
-			normalizedLease = jobrunner.DefaultLeaseSeconds
-		}
-		normalizedConc := conc
-		if normalizedConc == 0 {
-			normalizedConc = jobrunner.DefaultMaxConcurrency
-		}
-		switch {
-		case !ext.Valid() || !extension.ValidStorageKey(key):
-			wantErr = jobrunner.ErrInvalidQueue
-		case normalizedTarget != jobrunner.TargetHubOnCall:
-			wantErr = jobrunner.ErrUnsupportedTarget
-		case normalizedLease < 1 || normalizedLease > jobrunner.MaxLeaseSeconds:
-			wantErr = jobrunner.ErrInvalidQueue
-		case normalizedConc < 1 || normalizedConc > jobrunner.MaxQueueConcurrency:
-			wantErr = jobrunner.ErrInvalidQueue
-		}
-		if wantErr != nil {
-			if !errors.Is(err, wantErr) {
-				rt.Fatalf("NewQueueDeclaration(ext=%q,key=%q,lease=%d,conc=%d,target=%q) error = %v, want %v",
-					ext, key, lease, conc, target, err, wantErr)
-			}
-			if decl != (jobrunner.QueueDeclaration{}) {
-				rt.Fatalf("failed declaration returned %+v, want zero", decl)
-			}
-			return
-		}
-		if err != nil {
-			rt.Fatalf("NewQueueDeclaration error = %v, want nil", err)
-		}
-		if decl.Extension() != ext || decl.Key() != key || decl.Dispatch() != dispatch ||
-			decl.LeaseSeconds() != normalizedLease || decl.MaxConcurrency() != normalizedConc || decl.Target() != normalizedTarget {
-			rt.Fatalf("declaration = (%q,%q,%v,%d,%d,%q), want normalized values", decl.Extension(), decl.Key(), decl.Dispatch(), decl.LeaseSeconds(), decl.MaxConcurrency(), decl.Target())
-		}
-	})
-}
 
 // The market handoff/version guard is monotonic: after cutover only a strictly
 // newer parseable version is accepted, so a sequence of accepted upgrades
@@ -113,16 +37,16 @@ func TestRapidHandoffVersionGateMonotonic(t *testing.T) {
 			rt.Fatalf("ParseVersion failed: %v %v %v", errA, errB, errC)
 		}
 		// Post-cutover acceptance is exactly strictly-newer SemVer.
-		if got, want := HandoffVersionAccepted(false, b, a), pb.Compare(pa) > 0; got != want {
+		if got, want := extension.HandoffVersionAccepted(false, b, a), pb.Compare(pa) > 0; got != want {
 			rt.Fatalf("post-cutover acceptance for %s -> %s = %v, want %v", a, b, got, want)
 		}
-		if HandoffVersionAccepted(false, a, a) {
+		if extension.HandoffVersionAccepted(false, a, a) {
 			rt.Fatalf("equal version %s accepted as an upgrade", a)
 		}
-		if HandoffVersionAccepted(false, b, a) && HandoffVersionAccepted(false, a, b) {
+		if extension.HandoffVersionAccepted(false, b, a) && extension.HandoffVersionAccepted(false, a, b) {
 			rt.Fatalf("both %s -> %s and %s -> %s accepted", a, b, b, a)
 		}
-		if pb.Compare(pa) > 0 && HandoffVersionAccepted(false, a, b) {
+		if pb.Compare(pa) > 0 && extension.HandoffVersionAccepted(false, a, b) {
 			rt.Fatalf("downgrade %s -> %s accepted", b, a)
 		}
 		// Ordering is transitive.
@@ -131,7 +55,7 @@ func TestRapidHandoffVersionGateMonotonic(t *testing.T) {
 		}
 		// First handoff accepts every non-empty market version.
 		for _, market := range []string{"", a, b, "not-a-version"} {
-			if got, want := HandoffVersionAccepted(true, market, b), market != ""; got != want {
+			if got, want := extension.HandoffVersionAccepted(true, market, b), market != ""; got != want {
 				rt.Fatalf("first handoff acceptance(%q) = %v, want %v", market, got, want)
 			}
 		}
@@ -144,7 +68,7 @@ func TestRapidHandoffVersionGateMonotonic(t *testing.T) {
 			if err != nil {
 				rt.Fatalf("ParseVersion(%q): %v", candidate, err)
 			}
-			if HandoffVersionAccepted(false, candidate, installed) {
+			if extension.HandoffVersionAccepted(false, candidate, installed) {
 				if parsed.Compare(prev) <= 0 {
 					rt.Fatalf("accepted non-increasing upgrade %s -> %s", installed, candidate)
 				}
@@ -217,7 +141,7 @@ func TestRapidUpgradeSettingsRollbackPrecedence(t *testing.T) {
 		blocked, skipped, failed := false, false, false
 		for step := range rapid.IntRange(1, 12).Draw(rt, "steps") {
 			v := rapid.SampledFrom(verdicts).Draw(rt, "verdict")
-			tr := RollbackTransition(v)
+			tr := autohandoff.RollbackTransition(v)
 			effects := 0
 			if tr.SkipVersion != "" {
 				effects++
@@ -239,7 +163,7 @@ func TestRapidUpgradeSettingsRollbackPrecedence(t *testing.T) {
 			}
 			switch v {
 			case watchSuperseded:
-				if tr != (rollbackTransition{}) {
+				if tr != (autohandoff.RollbackEffect{}) {
 					rt.Fatalf("step %d: superseded verdict recorded %+v", step, tr)
 				}
 			case watchConfirmed:
@@ -282,18 +206,18 @@ func TestRapidUpgradeSettingsRollbackPrecedence(t *testing.T) {
 			// skips the withdrawn version.
 			switch {
 			case tr.BlockReason != "":
-				if got := CandidateState(candidateFacts{
+				if got := autohandoff.CandidateState(autohandoff.CandidateFacts{
 					Blocked: true, SkippedVersion: true, Disabled: true, Rename: true, AutoOff: true,
 					NeedsConsent: true, BundleConsent: true, Failed: true, Busy: true,
 				}); got != upgradeFailed {
 					rt.Fatalf("step %d: blocking failure %q did not block the slot: %q", step, tr.BlockReason, got)
 				}
 			case tr.ClearBlock:
-				if got := CandidateState(candidateFacts{}); got != upgradeAvailable {
+				if got := autohandoff.CandidateState(autohandoff.CandidateFacts{}); got != upgradeAvailable {
 					rt.Fatalf("step %d: confirmed upgrade left a clear slot %q, want available", step, got)
 				}
 			case tr.SkipVersion != "":
-				if got := CandidateState(candidateFacts{SkippedVersion: true, Disabled: true, Failed: true, Busy: true}); got != upgradeSkipped {
+				if got := autohandoff.CandidateState(autohandoff.CandidateFacts{SkippedVersion: true, Disabled: true, Failed: true, Busy: true}); got != upgradeSkipped {
 					rt.Fatalf("step %d: rolled-back version %q did not skip the slot: %q", step, tr.SkipVersion, got)
 				}
 			}
@@ -301,7 +225,7 @@ func TestRapidUpgradeSettingsRollbackPrecedence(t *testing.T) {
 			// Candidate precedence: bias the generator toward the high-priority
 			// tail states (available, failed, waiting_idle) while still checking
 			// the persisted block/skip state and the earlier precedence arms.
-			var facts candidateFacts
+			var facts autohandoff.CandidateFacts
 			switch rapid.SampledFrom([]string{
 				"available", "available", "available",
 				"failed", "failed", "failed",
@@ -310,13 +234,13 @@ func TestRapidUpgradeSettingsRollbackPrecedence(t *testing.T) {
 				"incompatible", "disabled", "skipped", "rename", "consent", "auto_off", "blocked",
 			}).Draw(rt, "candidate_kind") {
 			case "available":
-				facts = candidateFacts{}
+				facts = autohandoff.CandidateFacts{}
 			case "failed":
-				facts = candidateFacts{Failed: true, Busy: rapid.Bool().Draw(rt, "failed_busy")}
+				facts = autohandoff.CandidateFacts{Failed: true, Busy: rapid.Bool().Draw(rt, "failed_busy")}
 			case "busy":
-				facts = candidateFacts{Busy: true}
+				facts = autohandoff.CandidateFacts{Busy: true}
 			case "persisted":
-				facts = candidateFacts{
+				facts = autohandoff.CandidateFacts{
 					NoPackage:      rapid.Bool().Draw(rt, "no_package"),
 					Incompatible:   rapid.Bool().Draw(rt, "incompatible"),
 					Blocked:        blocked,
@@ -330,27 +254,27 @@ func TestRapidUpgradeSettingsRollbackPrecedence(t *testing.T) {
 					Busy:           rapid.Bool().Draw(rt, "busy"),
 				}
 			case "incompatible":
-				facts = candidateFacts{NoPackage: rapid.Bool().Draw(rt, "no_package"), Incompatible: true, Blocked: blocked, SkippedVersion: skipped, Failed: true, Busy: true}
+				facts = autohandoff.CandidateFacts{NoPackage: rapid.Bool().Draw(rt, "no_package"), Incompatible: true, Blocked: blocked, SkippedVersion: skipped, Failed: true, Busy: true}
 				if rapid.Bool().Draw(rt, "incompatible_swap") {
 					facts.NoPackage, facts.Incompatible = true, rapid.Bool().Draw(rt, "incompatible_also")
 				}
 			case "disabled":
-				facts = candidateFacts{Disabled: true, Rename: rapid.Bool().Draw(rt, "rename"), NeedsConsent: true, AutoOff: true, Failed: true, Busy: true}
+				facts = autohandoff.CandidateFacts{Disabled: true, Rename: rapid.Bool().Draw(rt, "rename"), NeedsConsent: true, AutoOff: true, Failed: true, Busy: true}
 			case "skipped":
-				facts = candidateFacts{SkippedVersion: true, Disabled: true, Rename: true, AutoOff: true, NeedsConsent: true, BundleConsent: true, Failed: true, Busy: true}
+				facts = autohandoff.CandidateFacts{SkippedVersion: true, Disabled: true, Rename: true, AutoOff: true, NeedsConsent: true, BundleConsent: true, Failed: true, Busy: true}
 			case "rename":
-				facts = candidateFacts{Rename: true, AutoOff: rapid.Bool().Draw(rt, "rename_auto_off"), Failed: true, Busy: true}
+				facts = autohandoff.CandidateFacts{Rename: true, AutoOff: rapid.Bool().Draw(rt, "rename_auto_off"), Failed: true, Busy: true}
 			case "consent":
-				facts = candidateFacts{NeedsConsent: true, BundleConsent: rapid.Bool().Draw(rt, "bundle"), Failed: true, Busy: true}
+				facts = autohandoff.CandidateFacts{NeedsConsent: true, BundleConsent: rapid.Bool().Draw(rt, "bundle"), Failed: true, Busy: true}
 				if rapid.Bool().Draw(rt, "bundle_only") {
 					facts.NeedsConsent, facts.BundleConsent = false, true
 				}
 			case "auto_off":
-				facts = candidateFacts{AutoOff: true, Failed: true, Busy: true}
+				facts = autohandoff.CandidateFacts{AutoOff: true, Failed: true, Busy: true}
 			case "blocked":
-				facts = candidateFacts{Blocked: true, SkippedVersion: skipped, Disabled: true, Rename: true, AutoOff: true, NeedsConsent: true, BundleConsent: true, Failed: failed, Busy: true}
+				facts = autohandoff.CandidateFacts{Blocked: true, SkippedVersion: skipped, Disabled: true, Rename: true, AutoOff: true, NeedsConsent: true, BundleConsent: true, Failed: failed, Busy: true}
 			}
-			got := CandidateState(facts)
+			got := autohandoff.CandidateState(facts)
 			valid := map[string]bool{
 				upgradeAvailable: true, upgradeWaitingIdle: true, upgradeNeedsConsent: true,
 				upgradeOff: true, upgradeSkipped: true, upgradeFailed: true, upgradeIncompatible: true,
@@ -382,14 +306,14 @@ func TestRapidUpgradeSettingsRollbackPrecedence(t *testing.T) {
 				want = upgradeWaitingIdle
 			}
 			if got != want {
-				rt.Fatalf("step %d: CandidateState(%+v) = %q, want %q", step, facts, got, want)
+				rt.Fatalf("step %d: autohandoff.CandidateState(%+v) = %q, want %q", step, facts, got, want)
 			}
 			// A disabled candidate outranks every lower-priority signal.
 			negative := facts
 			negative.NoPackage, negative.Incompatible = false, false
 			negative.Blocked, negative.SkippedVersion = false, false
 			negative.Disabled = true
-			if got := CandidateState(negative); got != upgradeOff {
+			if got := autohandoff.CandidateState(negative); got != upgradeOff {
 				rt.Fatalf("step %d: disabled candidate = %q, want off", step, got)
 			}
 		}
@@ -498,458 +422,6 @@ func TestRapidPackageSwapIdentityAndGuards(t *testing.T) {
 		}
 		if deviceCanUninstall(nil) {
 			rt.Fatal("deviceCanUninstall(nil) = true")
-		}
-	})
-}
-
-type rapidJobTarget struct {
-	eligible   bool
-	dispatched []jobrunner.ClaimedJob
-	handler    func(ctx context.Context, claimed jobrunner.ClaimedJob) (jobrunner.Outcome, error)
-}
-
-func (t *rapidJobTarget) IsHubOnCall(contract.ModuleExtensionID, string) bool { return t.eligible }
-
-func (t *rapidJobTarget) DispatchJob(ctx context.Context, claimed jobrunner.ClaimedJob) (jobrunner.Outcome, error) {
-	t.dispatched = append(t.dispatched, claimed)
-	if t.handler != nil {
-		return t.handler(ctx, claimed)
-	}
-	return jobrunner.AckOutcome(), nil
-}
-
-func rapidInvokeGuard(guard *hostmodule.Guard, ext contract.ModuleExtensionID, inv contract.InvocationID, gen contract.Generation) (bool, error) {
-	cctx, err := contract.NewContext(ext, inv, contract.Method(jobrunner.MethodDispatch), gen, jobrunner.PermissionDispatch)
-	if err != nil {
-		return false, err
-	}
-	called := false
-	err = guard.Invoke(context.Background(), cctx, func(context.Context) error {
-		called = true
-		return nil
-	})
-	return called, err
-}
-
-// Runner lifecycle: disabled by default; EnableExtension mints strictly
-// increasing generations; disable/remove/set-enabled(false) withdraw them
-// (old generations stay stale or disabled); invalid declarations are refused
-// without changing state; RunOnce dispatches only eligible due pending jobs
-// exactly once; terminal jobs never revisit pending.
-func TestRapidJobRunnerGenerationAndQueueLifecycle(t *testing.T) {
-	rapid.Check(t, func(rt *rapid.T) {
-		t0 := time.Unix(1_700_000_000, 0).UTC()
-		now := t0
-		store := jobrunner.NewStateStore()
-		target := &rapidJobTarget{eligible: true}
-		guard := hostmodule.NewGuard(nil)
-		runner := jobrunner.NewRunner(store, target,
-			jobrunner.WithClock(func() time.Time { return now }),
-			jobrunner.WithOwner("rapid-owner"),
-			jobrunner.WithGuard(guard))
-		exts := []contract.ModuleExtensionID{"ext-a", "ext-b"}
-		keys := []string{"queue/a", "queue/b"}
-
-		type jobInfo struct {
-			ext, key, id, state string
-		}
-		jobs := map[string]*jobInfo{}
-		var jobOrder []string
-		for _, ext := range exts {
-			for _, key := range keys {
-				for i := 0; i < rapid.IntRange(0, 2).Draw(rt, "jobs"); i++ {
-					id, err := store.Enqueue(context.Background(), ext, key,
-						fmt.Sprintf("dedup-%s-%s-%d", ext, key, i), []byte("payload"), t0.UnixMilli(), t0)
-					if err != nil {
-						rt.Fatalf("Enqueue error = %v", err)
-					}
-					jobs[id] = &jobInfo{ext: string(ext), key: key, id: id, state: "pending"}
-					jobOrder = append(jobOrder, id)
-				}
-			}
-		}
-
-		runnerEnabled := false
-		extActive := map[contract.ModuleExtensionID]bool{}
-		currentGen := map[contract.ModuleExtensionID]contract.Generation{}
-		declared := map[contract.ModuleExtensionID]map[string]bool{}
-		acked := map[string]bool{}
-		lastGen := contract.Generation(0)
-		invSeq := 0
-		nextInv := func() contract.InvocationID {
-			invSeq++
-			return contract.InvocationID(fmt.Sprintf("rapid-inv-%d", invSeq))
-		}
-		checkStates := func() {
-			rt.Helper()
-			for _, id := range jobOrder {
-				info := jobs[id]
-				state, ok := store.StoredJobState(contract.ModuleExtensionID(info.ext), info.key, id)
-				if !ok || state != info.state {
-					rt.Fatalf("job %s stored state = (%q,%v), model %q", id, state, ok, info.state)
-				}
-				if info.state == "completed" && !acked[id] {
-					rt.Fatalf("job %s completed without an ack", id)
-				}
-			}
-		}
-
-		for step := 0; step < rapid.IntRange(1, 18).Draw(rt, "steps"); step++ {
-			switch rapid.SampledFrom([]string{
-				"set_enabled", "set_enabled", "enable", "enable", "disable", "remove",
-				"declare", "declare", "declare_invalid", "run", "run", "advance", "fence",
-			}).Draw(rt, "op") {
-			case "set_enabled":
-				v := rapid.Bool().Draw(rt, "enabled")
-				runner.SetEnabled(v)
-				runnerEnabled = v
-				if !v {
-					for ext, gen := range currentGen {
-						extActive[ext] = false
-						if _, err := rapidInvokeGuard(guard, ext, nextInv(), gen); !errors.Is(err, hostmodule.ErrDisabled) {
-							rt.Fatalf("step %d: disabled runner admitted generation %d of %s: %v", step, gen, ext, err)
-						}
-					}
-					clear(currentGen)
-				}
-			case "enable":
-				ext := rapid.SampledFrom(exts).Draw(rt, "ext")
-				oldGen, hadOld := currentGen[ext]
-				gen, err := runner.EnableExtension(ext)
-				if !runnerEnabled {
-					if !errors.Is(err, jobrunner.ErrRunnerDisabled) || gen != 0 {
-						rt.Fatalf("step %d: EnableExtension while disabled = (%d, %v), want ErrRunnerDisabled", step, gen, err)
-					}
-				} else {
-					if err != nil || !gen.Valid() || gen <= lastGen {
-						rt.Fatalf("step %d: EnableExtension(%s) = (%d, %v), last generation %d", step, ext, gen, err, lastGen)
-					}
-					lastGen = gen
-					currentGen[ext] = gen
-					extActive[ext] = true
-					if hadOld && oldGen != 0 {
-						called, err := rapidInvokeGuard(guard, ext, nextInv(), oldGen)
-						if called || !errors.Is(err, hostmodule.ErrStaleGeneration) {
-							rt.Fatalf("step %d: old generation %d admitted after re-enable to %d: called=%v err=%v", step, oldGen, gen, called, err)
-						}
-					}
-					if called, err := rapidInvokeGuard(guard, ext, nextInv(), gen); err != nil || !called {
-						rt.Fatalf("step %d: current generation %d refused: called=%v err=%v", step, gen, called, err)
-					}
-				}
-			case "disable":
-				ext := rapid.SampledFrom(exts).Draw(rt, "ext")
-				gen, hadGen := currentGen[ext]
-				runner.DisableExtension(ext)
-				extActive[ext] = false
-				delete(currentGen, ext)
-				if hadGen && runnerEnabled {
-					called, err := rapidInvokeGuard(guard, ext, nextInv(), gen)
-					if called || !errors.Is(err, hostmodule.ErrDisabled) {
-						rt.Fatalf("step %d: disabled extension generation %d admitted: called=%v err=%v", step, gen, called, err)
-					}
-				}
-			case "remove":
-				ext := rapid.SampledFrom(exts).Draw(rt, "ext")
-				gen, hadGen := currentGen[ext]
-				runner.RemoveExtension(ext)
-				extActive[ext] = false
-				delete(currentGen, ext)
-				delete(declared, ext)
-				if hadGen && runnerEnabled {
-					called, err := rapidInvokeGuard(guard, ext, nextInv(), gen)
-					if called || !errors.Is(err, hostmodule.ErrDisabled) {
-						rt.Fatalf("step %d: removed extension generation %d admitted: called=%v err=%v", step, gen, called, err)
-					}
-				}
-			case "declare":
-				ext := rapid.SampledFrom(exts).Draw(rt, "ext")
-				key := rapid.SampledFrom(keys).Draw(rt, "key")
-				dispatch := rapid.Bool().Draw(rt, "dispatch")
-				lease := rapid.SampledFrom([]int{0, 1, jobrunner.DefaultLeaseSeconds, jobrunner.MaxLeaseSeconds}).Draw(rt, "lease")
-				conc := rapid.SampledFrom([]int{0, 1, jobrunner.MaxQueueConcurrency}).Draw(rt, "conc")
-				decl, err := jobrunner.NewQueueDeclaration(ext, key, dispatch, lease, conc, "")
-				if err != nil {
-					rt.Fatalf("step %d: valid declaration error = %v", step, err)
-				}
-				if err := runner.DeclareQueue(decl); err != nil {
-					rt.Fatalf("step %d: DeclareQueue error = %v", step, err)
-				}
-				if declared[ext] == nil {
-					declared[ext] = map[string]bool{}
-				}
-				if dispatch {
-					declared[ext][key] = true
-				} else {
-					delete(declared[ext], key)
-				}
-			case "declare_invalid":
-				if err := runner.DeclareQueue(jobrunner.QueueDeclaration{}); !errors.Is(err, jobrunner.ErrInvalidQueue) {
-					rt.Fatalf("step %d: zero declaration error = %v, want ErrInvalidQueue", step, err)
-				}
-				ext := rapid.SampledFrom(exts).Draw(rt, "ext")
-				if _, err := jobrunner.NewQueueDeclaration(ext, "queue/a", true, 30, 1, "node"); !errors.Is(err, jobrunner.ErrUnsupportedTarget) {
-					rt.Fatalf("step %d: non-hub target error = %v, want ErrUnsupportedTarget", step, err)
-				}
-			case "run":
-				want := map[string]bool{}
-				for _, id := range jobOrder {
-					info := jobs[id]
-					ext := contract.ModuleExtensionID(info.ext)
-					if info.state == "pending" && runnerEnabled && extActive[ext] && declared[ext][info.key] && target.eligible {
-						want[id] = true
-					}
-				}
-				before := len(target.dispatched)
-				got, err := runner.RunOnce(context.Background())
-				if err != nil {
-					rt.Fatalf("step %d: RunOnce error = %v", step, err)
-				}
-				if got != len(want) || len(target.dispatched)-before != len(want) {
-					rt.Fatalf("step %d: RunOnce dispatched %d (observed %d), want %d", step, got, len(target.dispatched)-before, len(want))
-				}
-				seen := map[string]bool{}
-				for _, claimed := range target.dispatched[before:] {
-					id := claimed.Job().ID
-					if !want[id] || seen[id] || acked[id] {
-						rt.Fatalf("step %d: ineligible or duplicate dispatch of job %s", step, id)
-					}
-					seen[id] = true
-					info := jobs[id]
-					if contract.ModuleExtensionID(info.ext) != claimed.Extension() || info.key != claimed.Queue() {
-						rt.Fatalf("step %d: job %s dispatched under %s/%s, want %s/%s", step, id, claimed.Extension(), claimed.Queue(), info.ext, info.key)
-					}
-					info.state = "completed"
-					acked[id] = true
-				}
-				// A second immediate pass has nothing left to dispatch.
-				if again, err := runner.RunOnce(context.Background()); err != nil || again != 0 {
-					rt.Fatalf("step %d: repeat RunOnce = (%d, %v), want (0, nil)", step, again, err)
-				}
-			case "advance":
-				now = now.Add(time.Duration(rapid.IntRange(1, 3600).Draw(rt, "secs")) * time.Second)
-			case "fence":
-				ext := rapid.SampledFrom(exts).Draw(rt, "ext")
-				if err := runner.FencePreviousRuns(context.Background(), ext); err != nil {
-					rt.Fatalf("step %d: FencePreviousRuns error = %v", step, err)
-				}
-			}
-			if runner.Enabled() != runnerEnabled {
-				rt.Fatalf("step %d: runner enabled=%v, model=%v", step, runner.Enabled(), runnerEnabled)
-			}
-			checkStates()
-			// For every extension, the guard admits only the currently active
-			// generation while the runner is enabled.
-			for _, ext := range exts {
-				if runnerEnabled && extActive[ext] {
-					if called, err := rapidInvokeGuard(guard, ext, nextInv(), currentGen[ext]); err != nil || !called {
-						rt.Fatalf("step %d: active generation of %s refused: called=%v err=%v", step, ext, called, err)
-					}
-				} else if called, err := rapidInvokeGuard(guard, ext, nextInv(), 1); called || !errors.Is(err, hostmodule.ErrDisabled) {
-					rt.Fatalf("step %d: inactive %s admitted a call: called=%v err=%v", step, ext, called, err)
-				}
-			}
-		}
-
-		// Drain: enable the runner and every extension, opt every queue into
-		// dispatch, and verify all pending jobs complete exactly once.
-		if !runnerEnabled {
-			runner.SetEnabled(true)
-			runnerEnabled = true
-		}
-		for _, ext := range exts {
-			if !extActive[ext] {
-				gen, err := runner.EnableExtension(ext)
-				if err != nil || !gen.Valid() || gen <= lastGen {
-					rt.Fatalf("drain EnableExtension(%s) = (%d, %v), last %d", ext, gen, err, lastGen)
-				}
-				lastGen = gen
-				extActive[ext] = true
-				currentGen[ext] = gen
-			}
-			for _, key := range keys {
-				decl, err := jobrunner.NewQueueDeclaration(ext, key, true, 30, 1, "")
-				if err != nil {
-					rt.Fatalf("drain declaration error = %v", err)
-				}
-				if err := runner.DeclareQueue(decl); err != nil {
-					rt.Fatalf("drain DeclareQueue error = %v", err)
-				}
-				if declared[ext] == nil {
-					declared[ext] = map[string]bool{}
-				}
-				declared[ext][key] = true
-			}
-		}
-		got, err := runner.RunOnce(context.Background())
-		if err != nil {
-			rt.Fatalf("drain RunOnce error = %v", err)
-		}
-		pending := 0
-		for _, info := range jobs {
-			if info.state == "pending" {
-				pending++
-			}
-		}
-		if got != pending {
-			rt.Fatalf("drain dispatched %d jobs, want %d pending", got, pending)
-		}
-		for _, id := range jobOrder {
-			jobs[id].state = "completed"
-			acked[id] = true
-		}
-		checkStates()
-		if again, err := runner.RunOnce(context.Background()); err != nil || again != 0 {
-			rt.Fatalf("final RunOnce = (%d, %v), want (0, nil)", again, err)
-		}
-		// Every job was dispatched at most once across the entire run.
-		seenJob := map[string]bool{}
-		for _, claimed := range target.dispatched {
-			id := claimed.Job().ID
-			if seenJob[id] {
-				rt.Fatalf("job %s was dispatched more than once", id)
-			}
-			seenJob[id] = true
-		}
-		if len(seenJob) != len(jobOrder) {
-			rt.Fatalf("dispatched %d distinct jobs, want %d", len(seenJob), len(jobOrder))
-		}
-	})
-}
-
-// Unknown outcomes and disable-during-dispatch fail closed: the lease is
-// frozen as unknown (never auto-replayed even after the lease expires and a new
-// generation is enabled), and a re-enable gets a strictly newer generation.
-func TestRapidJobRunnerUnknownAndFenceFailClosed(t *testing.T) {
-	rapid.Check(t, func(rt *rapid.T) {
-		t0 := time.Unix(1_700_000_000, 0).UTC()
-		now := t0
-		store := jobrunner.NewStateStore()
-		ext := contract.ModuleExtensionID("ext-fence")
-		key := "queue/jobs"
-		n := rapid.IntRange(1, 4).Draw(rt, "n")
-		jobIDs := make([]string, n)
-		modeOf := map[string]string{}
-		for i := range n {
-			id, err := store.Enqueue(context.Background(), ext, key, fmt.Sprintf("d-%d", i), []byte("payload"), t0.UnixMilli(), t0)
-			if err != nil {
-				rt.Fatalf("Enqueue error = %v", err)
-			}
-			jobIDs[i] = id
-			modeOf[id] = rapid.SampledFrom([]string{"ack", "unknown", "fence"}).Draw(rt, "mode")
-		}
-		dispatches := map[string]int{}
-		var runner *jobrunner.Runner
-		target := &rapidJobTarget{eligible: true}
-		target.handler = func(_ context.Context, claimed jobrunner.ClaimedJob) (jobrunner.Outcome, error) {
-			id := claimed.Job().ID
-			dispatches[id]++
-			switch modeOf[id] {
-			case "ack":
-				return jobrunner.AckOutcome(), nil
-			case "unknown":
-				return jobrunner.UnknownOutcome(), nil
-			default:
-				runner.DisableExtension(claimed.Extension())
-				return jobrunner.AckOutcome(), nil
-			}
-		}
-		runner = jobrunner.NewRunner(store, target,
-			jobrunner.WithClock(func() time.Time { return now }),
-			jobrunner.WithOwner("rapid-outcome"))
-		runner.SetEnabled(true)
-		decl, err := jobrunner.NewQueueDeclaration(ext, key, true, 30, 1, "")
-		if err != nil {
-			rt.Fatalf("NewQueueDeclaration error = %v", err)
-		}
-		if err := runner.DeclareQueue(decl); err != nil {
-			rt.Fatalf("DeclareQueue error = %v", err)
-		}
-		gen, err := runner.EnableExtension(ext)
-		if err != nil {
-			rt.Fatalf("EnableExtension error = %v", err)
-		}
-		lastGen := gen
-		extEnabled := true
-		terminal := map[string]string{}
-		for round := 0; round < n+4; round++ {
-			pending := 0
-			for _, id := range jobIDs {
-				if terminal[id] == "" {
-					pending++
-				}
-			}
-			if pending == 0 {
-				break
-			}
-			if !extEnabled {
-				next, err := runner.EnableExtension(ext)
-				if err != nil || !next.Valid() || next <= lastGen {
-					rt.Fatalf("re-enable = (%d, %v), last %d", next, err, lastGen)
-				}
-				lastGen = next
-				extEnabled = true
-			}
-			countsBefore := map[string]int{}
-			totalBefore := 0
-			for _, c := range dispatches {
-				totalBefore += c
-			}
-			for _, id := range jobIDs {
-				countsBefore[id] = dispatches[id]
-			}
-			got, err := runner.RunOnce(context.Background())
-			if err != nil {
-				rt.Fatalf("RunOnce error = %v", err)
-			}
-			totalAfter := 0
-			for _, c := range dispatches {
-				totalAfter += c
-			}
-			if got != totalAfter-totalBefore || got == 0 {
-				rt.Fatalf("round %d: RunOnce = %d, observed %d dispatches", round, got, totalAfter-totalBefore)
-			}
-			for _, id := range jobIDs {
-				if dispatches[id] == countsBefore[id] {
-					continue
-				}
-				if dispatches[id] != 1 {
-					rt.Fatalf("job %s dispatched %d times", id, dispatches[id])
-				}
-				wantState := "completed"
-				if modeOf[id] != "ack" {
-					wantState = "unknown"
-				}
-				terminal[id] = wantState
-				state, ok := store.StoredJobState(ext, key, id)
-				if !ok || state != wantState {
-					rt.Fatalf("job %s (%s) state = (%q,%v), want %q", id, modeOf[id], state, ok, wantState)
-				}
-				if modeOf[id] == "fence" {
-					extEnabled = false
-				}
-			}
-			// Advance beyond the lease timeout: unknown jobs must never become
-			// due again or be redispatched.
-			now = now.Add(2 * time.Hour)
-		}
-		for _, id := range jobIDs {
-			if terminal[id] == "" || dispatches[id] != 1 {
-				rt.Fatalf("job %s terminal=%q dispatches=%d", id, terminal[id], dispatches[id])
-			}
-			view, ok := store.InspectJob(ext, key, id, now)
-			if !ok || view.State != terminal[id] {
-				rt.Fatalf("job %s inspect = (%+v, %v), want state %q", id, view, ok, terminal[id])
-			}
-		}
-		if !extEnabled {
-			next, err := runner.EnableExtension(ext)
-			if err != nil || next <= lastGen {
-				rt.Fatalf("final re-enable = (%d, %v), last %d", next, err, lastGen)
-			}
-		}
-		if got, err := runner.RunOnce(context.Background()); err != nil || got != 0 {
-			rt.Fatalf("terminal RunOnce = (%d, %v), want (0, nil)", got, err)
 		}
 	})
 }

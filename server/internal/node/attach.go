@@ -18,11 +18,11 @@ import (
 	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/link"
-	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/resident/ownerlines"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -49,7 +49,7 @@ func Relay(ctx context.Context, r io.Reader, w io.Writer) (ok bool, err error) {
 		if ctx.Err() != nil {
 			return true, ctx.Err()
 		}
-		if residentRunLocked(path) {
+		if errors.Is(probeResidentRunLock(path), link.ErrLocked) {
 			return true, fmt.Errorf("resident node holds %s.run but cannot be reached: %w", path, err)
 		}
 		return false, nil
@@ -83,28 +83,27 @@ func Relay(ctx context.Context, r io.Reader, w io.Writer) (ok bool, err error) {
 	}
 }
 
-// residentRestartWait: how long a relay waits for a resident node that is restarting (its socket is there, nobody
-// answers: it is exec'ing a new binary, cmd/personad runResident) before serving the connection itself. Serving it
-// here would put the assistant's conversations under this process, which ends with the hub's connection.
+// Allow a restarting resident to take back the connection. Serving it here
+// ties the assistant's conversations to the lifetime of this relay.
 var residentRestartWait = 8 * time.Second
 
 var residentReplyWait = 15 * time.Second
 
-// residentRunLocked checks contention; fallback still takes the lock at bind
-// time. Opening a missing lock would create one even for a relay-only caller.
-func residentRunLocked(path string) bool {
+// A nil result proves the existing run lock was free. Never create a missing
+// lock just to probe it. Standalone startup still takes the lock at bind time.
+func probeResidentRunLock(path string) error {
 	if _, err := os.Stat(path + ".run"); err != nil {
-		return false
+		return err
 	}
 	release, err := link.LockFile(path+".run", false)
 	if err == nil {
 		release()
 	}
-	return errors.Is(err, link.ErrLocked)
+	return err
 }
 
-// dialResident retries while the socket refuses or its run lock is held. An
-// installation without a resident can serve standalone immediately.
+// A refused socket can outlive its owner. Keep waiting for a held lock or a
+// legacy restart where the lock cannot be probed, including the rebind gap.
 func dialResident(ctx context.Context, path string, wait time.Duration) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
@@ -116,7 +115,8 @@ func dialResident(ctx context.Context, path string, wait time.Duration) (net.Con
 			return c, nil
 		}
 		restarting = restarting || connectionRefused(err)
-		if ctx.Err() != nil || !(restarting || residentRunLocked(path)) {
+		lockErr := probeResidentRunLock(path)
+		if ctx.Err() != nil || lockErr == nil || (!restarting && !errors.Is(lockErr, link.ErrLocked)) {
 			return nil, err
 		}
 		select {
@@ -173,18 +173,12 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 	// directory and the injectable generic slots. It is shared by every Node generation.
 	kernel := resident.New(filepath.Join(config.DataDir, "run", "perm-occurrences.json"))
 	defer kernel.HandoverHold().Close()
-	// Process-long singleton: publish the empty recovery table before any process handoff, shared by keeper and all Nodes (#33387).
-	recoveryReg := assistantrecovery.NewRegistry[*assistantTurnRecovery]()
-	keeper := newAssistantKeeper()
-	keeper.recovery = recoveryReg
-	// The directory and switch share are process-long singletons injected into every new Node.
-	directory := kernel.Directory()
-	switches := &switchShare{sessions: assistant.NewSessions(directory)}
+	share := newResidentShare()
 	carry := &connectionCarry{
-		bg:         &bgCarry{},
+		bg:         &transcriptindex.Carry[quickMeta, *bgScan]{},
 		finished:   &finishedCarry{},
-		ownerLines: newOwnerLineReport(filepath.Join(config.DataDir, ownerLinesFile), logf),
-		readonly:   readonlyreport.NewShared(),
+		ownerLines: ownerlines.New(config.DataDir, logf),
+		readonly:   readonlyreport.OpenShared(filepath.Join(config.DataDir, "run", "readonly-report-grants.json"), logf),
 	}
 	defer carry.readonly.RevokeAll() // process exit ends every carried reporting grant
 	var filesOnce sync.Once          // generated local configuration belongs to the process
@@ -194,9 +188,9 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 	var current context.CancelFunc
 	var wg sync.WaitGroup
 	// Finish the last periodic snapshot before the keeper transfers ownership.
-	wg.Go(func() { recordRunners(ctx, keeper) })
-	defer keeper.stopAll() // after the last connection handed them over: this resident node is ending
-	defer carry.ownerLines.stop()
+	wg.Go(func() { recordRunners(ctx) })
+	defer share.end() // after the last connection handed them over: this resident node is ending
+	defer carry.ownerLines.Stop()
 	defer wg.Wait()
 	defer cancel() // cancel a served connection before waiting for it
 	// A new transport is served once its first line says what it is (attach_resume.go): read beside the loop, so one
@@ -326,16 +320,15 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 			cc := *carry // per-connection copy: unread is this replacement's one-shot DTO
 			cc.unread = unread
 			cc.adopt(n)
-			n.share.Store(switches)
-			n.resident = kernel // the shared process-long kernel (resident package)
+			n.resident, n.carriedBooks = kernel, kernel.Books() // the shared process-long kernel (resident package)
 			// W6-3b: Claude plugin permission ledger and session-level active-ask
 			// book outlive this Connection generation. Every Node of the process
 			// binds the same tables before serving plugin/hook requests.
 			n.ccPlugins.bindPermLedger(kernel.Approvals())
 			n.activeAsksShared = kernel.ActiveAsks()
-			n.keeperState = keeper                  // conversations go on from one connection to the next (assistant_keep.go)
-			n.assistantState.recovery = recoveryReg // the same cross-generation table the keeper uses
-			n.spool = sp                            // what standby took goes to this connection first (spool.go)
+			n.codexPool.BindResident(kernel.KeptAnswers(), kernel.QuestionArchives())
+			share.joins(n) // conversations go on from one connection to the next (assistant_keep.go)
+			n.spool = sp   // what standby took goes to this connection first (spool.go)
 			// The connection outlives a transport that ends, for the manager to resume (attach_resume.go). It writes on c
 			// until a resume gives its frame writer the new transport (rpc.Peer.AcceptResume).
 			n.resumeWindow, n.onPeer = resumeWindow, a.setPeer

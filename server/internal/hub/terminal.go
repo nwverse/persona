@@ -9,12 +9,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -48,9 +48,11 @@ func (t *terminals) callLock(key [2]string) *sync.Mutex {
 type termRelay struct {
 	// Each subscriber with the machine ids it asked by: the computer's own id, or one it absorbed. Everything an app
 	// gets carries the id it asked with, which is what its page matches a push by (web/src/views/session/terminal/feed.ts).
-	subs   map[*client]map[string]devicewire.TerminalPace
-	epoch  string
-	frames []termFrame // from the latest whole frame on
+	subs        map[*client]map[string]devicewire.TerminalPace
+	epoch       string
+	frames      []termFrame // complete replay chain or nil after overflow
+	frameBytes  int
+	staleReplay bool
 
 	// Local output belongs to the exact acknowledged watch and subscription.
 	outputWatch terminalOutputWatch
@@ -109,10 +111,6 @@ type termFrame = extterminal.Frame
 
 type termPush = extterminal.FramePush
 
-func termMessage(machineID, sessionID, epoch string, f termFrame) termPush {
-	return extterminal.FrameMessage(machineID, sessionID, epoch, f)
-}
-
 type termLeaveOutcome struct {
 	r                        *termRelay
 	last, drove, paceChanged bool
@@ -137,7 +135,7 @@ func (h *Hub) queueTerminalLocked(c *client, key [2]string, asked string, b []by
 		leave := h.leaveTerminalLocked(c, key, asked)
 		return func() {
 			h.finishTerminalLeave(c, h.localMachine(key[0]), key, asked, leave)
-			c.sendTerm(map[string]any{"type": "terminal", "machine_id": asked, "session_id": key[1], "error": "the browser is too slow"})
+			c.sendTerm(proto.TerminalErrorEvent{Type: proto.TerminalEventType, MachineID: wireids.MachineID(asked), SessionID: wireids.SessionID(key[1]), Message: "the browser is too slow"})
 		}
 	default:
 		return nil
@@ -158,10 +156,6 @@ func (h *Hub) finishTerminalYield(y terminalYield) {
 	}
 }
 
-func (r *termRelay) replay(epoch string, after int) []termFrame {
-	return extterminal.ReplayFrames(r.epoch, epoch, after, r.frames)
-}
-
 // terminalSubscribe adds an app to a session's terminal. ctl: the app wants to drive it at that grid (the phone's
 // size); takeover: even if another program holds the terminal's attach slot (after the app asked its user).
 func (h *Hub) terminalSubscribe(ctx context.Context, c *client, machineID, sessionID, epoch string, after int, ctl *termCtl, takeover bool) {
@@ -174,7 +168,7 @@ func (h *Hub) terminalSubscribe(ctx context.Context, c *client, machineID, sessi
 func (h *Hub) terminalSubscribeFit(ctx context.Context, c *client, machineID, sessionID, epoch string, after int, ctl *termCtl, takeover, fit bool, hint ...devicewire.TerminalPace) {
 	m := h.localMachine(machineID)
 	if m == nil {
-		c.sendJSON(map[string]any{"type": "terminal", "machine_id": machineID, "session_id": sessionID, "error": "unknown machine"})
+		c.sendJSON(proto.TerminalErrorEvent{Type: proto.TerminalEventType, MachineID: wireids.MachineID(machineID), SessionID: wireids.SessionID(sessionID), Message: "unknown machine"})
 		return
 	}
 	// Kept under the computer's own id, which is what its frames and ends carry (a page may have asked by an absorbed
@@ -241,6 +235,7 @@ func (h *Hub) terminalSubscribeFit(ctx context.Context, c *client, machineID, se
 	case r.controller == c && r.controllerID == asked: // it only watches now
 		r.controller, r.controllerID, r.takeover, r.fit, r.controlNotified, sync = nil, "", false, false, termControlTarget{}, true
 	}
+	sync = sync || (!r.fitted && r.staleReplay)
 	// Under the lock: the replay goes out before any frame that arrives meanwhile. A sync starts the stream over. A
 	// fitted terminal sends no frames: its driver hears it is fitted again, any other app that it is read by screen.
 	var yields []terminalYield
@@ -249,10 +244,10 @@ func (h *Hub) terminalSubscribeFit(ctx context.Context, c *client, machineID, se
 		case r.fitted && r.controller == c && r.controllerID == asked:
 			c.sendTerm(termControlMessage(asked, sessionID, "fitted", &r.fitSize, ""))
 		case r.fitted:
-			c.sendTerm(termPlainMessage(asked, sessionID))
+			c.sendTerm(extterminal.PlainMessage(asked, sessionID))
 		default:
-			for _, f := range r.replay(epoch, after) {
-				if y := h.sendTerminalLocked(c, key, asked, termMessage(asked, sessionID, r.epoch, f)); y != nil {
+			for _, f := range extterminal.ReplayFrames(r.epoch, epoch, after, r.frames) {
+				if y := h.sendTerminalLocked(c, key, asked, extterminal.FrameMessage(asked, sessionID, r.epoch, f)); y != nil {
 					yields = append(yields, y)
 					break
 				}
@@ -275,10 +270,6 @@ func termControlMessage(machineID, sessionID, state string, ctl *termCtl, why st
 		cols, rows = ctl.Cols, ctl.Rows
 	}
 	return extterminal.ControlMessage(machineID, sessionID, state, cols, rows, withSize, why)
-}
-
-func termPlainMessage(machineID, sessionID string) map[string]any {
-	return extterminal.PlainMessage(machineID, sessionID)
 }
 
 type termControlTarget struct {
@@ -310,8 +301,9 @@ func (h *Hub) terminalSyncOnce(ctx context.Context, m *Machine, key [2]string, r
 	target := termControlTarget{controller, controllerID}
 	pace := r.pace()
 	fittedFor := r.fitted && r.fitFor == controller && r.fitForID == controllerID
-	if controller == nil && r.observing ||
-		controller != nil && r.synced != nil && !takeover && (fittedFor && fit || !r.fitted && *r.synced == ctl) {
+	alreadyDesired := controller == nil && r.observing ||
+		controller != nil && r.synced != nil && !takeover && (fittedFor && fit || !r.fitted && *r.synced == ctl)
+	if alreadyDesired && !r.staleReplay {
 		// A device that took it over at the size the node drives it at drives it now. A terminal fitted to this device
 		// keeps the size it was fitted to (one fit per drive); another device that takes it is a drive of its own.
 		if notifyControl && controller != nil && r.controlNotified != target {
@@ -329,14 +321,21 @@ func (h *Hub) terminalSyncOnce(ctx context.Context, m *Machine, key [2]string, r
 		}
 		return false
 	}
-	r.stopTerminalOutputs()
+	// A refresh of the same watch must preserve active local output leases.
+	var output terminalOutputWatch
+	if alreadyDesired {
+		output = r.outputWatch
+	} else {
+		r.stopTerminalOutputs()
+	}
 	t.mu.Unlock()
 
 	params := map[string]any{"session_id": key[1]}
-	var output terminalOutputWatch
 	if terminalLocalOutputEnabled() {
 		if target := h.terminalOutputTarget(m); target.manager != nil {
-			output = terminalOutputWatch{devicewire.TerminalOutputWatchID(newTerminalOutputSecret()), target}
+			if output.id == "" || output.target != target {
+				output = terminalOutputWatch{devicewire.TerminalOutputWatchID(newTerminalOutputSecret()), target}
+			}
 			params["output_watch_id"] = output.id
 		}
 	}
@@ -389,7 +388,7 @@ func (h *Hub) terminalSyncOnce(ctx context.Context, m *Machine, key [2]string, r
 		// Fitted to the app's size: no frames come. The app reads the screen at its size; any other app that only
 		// watches reads it too (it is not at its own size any more).
 		r.synced, r.observing = &termCtl{ctl.Cols, ctl.Rows}, false
-		r.fitted, r.fitFor, r.fitForID = true, controller, controllerID
+		r.fitted, r.fitFor, r.fitForID, r.staleReplay = true, controller, controllerID, false
 		r.fitSize = termCtl{res.Cols, res.Rows}
 		if r.fitSize.Cols <= 0 || r.fitSize.Rows <= 0 {
 			r.fitSize = ctl
@@ -401,7 +400,7 @@ func (h *Hub) terminalSyncOnce(ctx context.Context, m *Machine, key [2]string, r
 			for c, ids := range r.subs {
 				for id := range ids {
 					if c != controller || id != controllerID {
-						c.sendTerm(termPlainMessage(id, key[1]))
+						c.sendTerm(extterminal.PlainMessage(id, key[1]))
 					}
 				}
 			}
@@ -648,6 +647,9 @@ func (h *Hub) leaveTerminalLocked(c *client, key [2]string, asked string) termLe
 	last := len(r.subs) == 0
 	if last {
 		delete(t.relays, key)
+		if r.end != nil {
+			r.end()
+		}
 	}
 	drove := r.controller == c && (r.controllerID == asked || r.subs[c] == nil)
 	if drove {
@@ -735,18 +737,15 @@ func (h *Hub) onTerminalFrame(machineID string, params json.RawMessage) {
 		}
 		r.epoch = p.Epoch
 	}
-	if p.Full {
-		r.frames = []termFrame{p.termFrame}
-	} else if len(r.frames) > 0 {
-		r.frames = append(r.frames, p.termFrame)
-	} else {
+	if !p.Full && len(r.frames) == 0 && !r.staleReplay {
 		return
 	}
 	// Encoded once for every watcher: a frame's data can be a large diff, and it arrives many times a second.
-	b, err := json.Marshal(termMessage(machineID, p.SessionID, r.epoch, p.termFrame))
+	b, err := json.Marshal(extterminal.FrameMessage(machineID, p.SessionID, r.epoch, p.termFrame))
 	if err != nil {
 		return
 	}
+	r.frames, r.frameBytes, r.staleReplay = extterminal.KeepFrame(r.frames, r.frameBytes, p.termFrame, b)
 	var aliased map[string][]byte // the frame under an absorbed id a page asked by, encoded once each
 	for c, ids := range r.subs {
 		for id := range ids {
@@ -759,7 +758,7 @@ func (h *Hub) onTerminalFrame(machineID string, params json.RawMessage) {
 			}
 			ab, ok := aliased[id]
 			if !ok {
-				if ab, err = json.Marshal(termMessage(id, p.SessionID, r.epoch, p.termFrame)); err != nil {
+				if ab, err = json.Marshal(extterminal.FrameMessage(id, p.SessionID, r.epoch, p.termFrame)); err != nil {
 					continue
 				}
 				if aliased == nil {
@@ -826,6 +825,9 @@ func (h *Hub) terminalEnded(machineID, sessionID, why string, only *termRelay) {
 	r.stopTerminalOutputs()
 	delete(t.relays, key)
 	t.mu.Unlock()
+	if r.end != nil {
+		r.end()
+	}
 	if m := h.localMachine(machineID); m != nil && r.synced != nil {
 		go h.terminalUnwatch(m, key) // the node may still drive it (a watch that timed out here but started there)
 	}
@@ -833,11 +835,11 @@ func (h *Hub) terminalEnded(machineID, sessionID, why string, only *termRelay) {
 	unsupported := strings.Contains(why, "unknown method") || strings.HasPrefix(why, "unsupported")
 	for c, ids := range r.subs {
 		for id := range ids {
-			message := map[string]any{"type": "terminal", "machine_id": id, "session_id": sessionID, "error": apierr.RPCText(c.lang(), why), "unsupported": unsupported}
-			if message["error"] != why {
-				message["detail"] = why
+			msg := proto.TerminalEndedEvent{Type: proto.TerminalEventType, MachineID: wireids.MachineID(id), SessionID: wireids.SessionID(sessionID), Message: apierr.RPCText(c.lang(), why), Unsupported: unsupported}
+			if msg.Message != why {
+				msg.Detail = why
 			}
-			c.sendTerm(message)
+			c.sendTerm(msg)
 		}
 	}
 }

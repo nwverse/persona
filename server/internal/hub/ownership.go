@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/assignment"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -64,38 +65,8 @@ func namedManager(r *http.Request) string {
 	return assistantwire.NamedManager(r)
 }
 
-// impliedManager is the manager r is for, "" for none: an extension's token acts as its manager (the one that knew
-// the token: authorizeExtension) and only as it, so naming another (header or query) is errOtherManager; any other
-// credential, the manager it names.
-func impliedManager(r *http.Request) (string, error) {
-	named := namedManager(r)
-	if p := principalOf(r.Context()); p.Role == roleExtension && p.Manager != "" {
-		if named != "" && named != p.Manager {
-			return "", errOtherManager
-		}
-		return p.Manager, nil
-	}
-	return named, nil
-}
-
-// requestManager is the manager a request that names no thing goes to: the one it is for (impliedManager: the one it
-// names, errUnknownManager when the roster has no such manager; an extension's, its own), else the default.
-func (h *Hub) requestManager(r *http.Request) (string, error) {
-	id, err := impliedManager(r)
-	if err != nil {
-		return "", err
-	}
-	return h.managerOrDefault(r.Context(), id)
-}
-
-func (h *Hub) managerOrDefault(ctx context.Context, id string) (string, error) {
-	if id == "" {
-		return h.defaultOwner(ctx), nil
-	}
-	if !h.knownManager(ctx, id) {
-		return "", fmt.Errorf("%w: %q", errUnknownManager, clip(id, 64))
-	}
-	return id, nil
+func (h *Hub) managerSelector() routeowner.Selector {
+	return routeowner.NewSelector(extensionManager, h.defaultOwner, h.knownManager, h.listReads.TodoOwner, errUnknownManager, errOtherManager)
 }
 
 // byAdminExtension keeps the normal header precedence and distinguishes a missing selector from an invalid one.
@@ -110,10 +81,10 @@ func (h *Hub) byAdminExtension(r *http.Request) (string, error) {
 	}
 	switch len(values) {
 	case 0:
-		return h.managerOrDefault(r.Context(), "")
+		return h.managerSelector().ManagerOrDefault(r.Context(), "")
 	case 1:
 		if id := strings.TrimSpace(values[0]); busManagerID.MatchString(id) {
-			return h.managerOrDefault(r.Context(), id)
+			return h.managerSelector().ManagerOrDefault(r.Context(), id)
 		}
 	}
 	return "", errInvalidManager
@@ -338,7 +309,7 @@ func (h *Hub) ownersChanged() {
 	c.idents, c.identsFrom = nil, nil
 	c.gen++
 	c.mu.Unlock()
-	h.inboxAnswers.changedAll()
+	h.listReads.RosterChanged()
 }
 
 // machineOwner is the manager machine mid belongs to, the only one that may act on it or its sessions.
@@ -384,16 +355,7 @@ func (h *Hub) entryOwnerKnown(mid string) (string, bool) {
 			break
 		}
 	}
-	if required && d.assignFailed {
-		return unknownMachineOwner, false
-	}
-	if o := d.assign[mid]; o != "" {
-		return o, true
-	}
-	if required {
-		return unknownMachineOwner, false
-	}
-	return h.devicesOwner(), true
+	return h.devices.owners.ForEntry(mid, h.devicesOwner(), required)
 }
 
 // sessionOwner is the manager session sid on machine mid belongs to: its machine's (a manager's own conversation runs
@@ -410,7 +372,7 @@ func (h *Hub) conversationOwner(sid string) string {
 
 // interactionOwner is the manager that reported pending interaction id; "" when it is not pending.
 func (h *Hub) interactionOwner(id string) string {
-	if ix, ok := h.pendingInteraction(id); ok {
+	if ix, ok := h.reported.cards.Find(id); ok {
 		return ix.Manager
 	}
 	return ""
@@ -446,7 +408,7 @@ func (h *Hub) reviewMachineScope(ctx context.Context, from string) (allowed, exc
 	for _, mc := range entries {
 		seen[mc.ID] = struct{}{}
 	}
-	for mid := range d.assign {
+	for _, mid := range h.devices.owners.MachineIDs() {
 		seen[mid] = struct{}{}
 	}
 	for mid := range d.kept {
@@ -472,7 +434,7 @@ func (h *Hub) reviewMachineScope(ctx context.Context, from string) (allowed, exc
 type ownerOf func(r *http.Request) (string, error)
 
 // byRequest: the manager the request names, else the default.
-func (h *Hub) byRequest(r *http.Request) (string, error) { return h.requestManager(r) }
+func (h *Hub) byRequest(r *http.Request) (string, error) { return h.managerSelector().Request(r) }
 
 // byMachine: the request's machine ({mid}) decides; a request that also names a manager still goes to the
 // machine's (the machine is the thing it is about). An extension's token goes only to its own manager's machine.
@@ -488,15 +450,15 @@ func (h *Hub) byMachine(r *http.Request) (string, error) {
 // (routeowner.ExecutionMachine), as byMachine goes by {mid} (#33685). A request that names a manager or carries an
 // extension's token, names no computer, or one the hub has no record of goes by the request.
 func (h *Hub) byExecutionMachine(r *http.Request) (string, error) {
-	if named, err := impliedManager(r); err != nil || named != "" {
-		return h.requestManager(r)
+	if named, err := h.managerSelector().Implied(r); err != nil || named != "" {
+		return h.managerSelector().Request(r)
 	}
 	if mid := routeowner.ExecutionMachine(r); mid != "" {
-		if owner, known := h.entryOwnerKnown(mid); known && owner != unknownMachineOwner {
+		if owner, known := h.entryOwnerKnown(mid); known && owner != assignment.Unavailable {
 			return owner, nil
 		}
 	}
-	return h.requestManager(r)
+	return h.managerSelector().Request(r)
 }
 
 // bySession: the request's session ({mid}/{sid}); an extension's token, only its own manager's.
@@ -510,7 +472,7 @@ func (h *Hub) byInteraction(r *http.Request) (string, error) {
 	if id := h.interactionOwner(r.PathValue("id")); id != "" {
 		return h.extensionsOwn(r, id)
 	}
-	return h.requestManager(r)
+	return h.managerSelector().Request(r)
 }
 
 // extensionsOwn is owner, the manager of the thing r is about; errOtherManager when r carries an extension's token
@@ -571,54 +533,14 @@ func (h *Hub) byConversation(r *http.Request) (string, error) {
 				return "", err
 			}
 		}
-		return h.requestManager(r)
+		return h.managerSelector().Request(r)
 	}
 	if named := namedManager(r); named == "" {
 		if id := h.conversationOwner(r.PathValue("id")); id != "" {
 			return id, nil
 		}
 	}
-	return h.requestManager(r)
-}
-
-func (h *Hub) todoOwner(id string) string {
-	if id == "" {
-		return ""
-	}
-	h.todoOwnersMu.RLock()
-	defer h.todoOwnersMu.RUnlock()
-	return h.todoOwners[id]
-}
-
-func (h *Hub) noteTodoOwner(id, manager string) {
-	if id == "" || manager == "" {
-		return
-	}
-	h.todoOwnersMu.Lock()
-	if h.todoOwners == nil {
-		h.todoOwners = make(map[string]string)
-	}
-	h.todoOwners[id] = manager
-	h.todoOwnersMu.Unlock()
-}
-
-// byTodo: the manager that owns todo {id}; when not known or not named, goes by the request.
-// An extension's token reaches only its own manager's todos.
-func (h *Hub) byTodo(r *http.Request) (string, error) {
-	if p := principalOf(r.Context()); p.Role == roleExtension && p.Manager != "" {
-		if id := h.todoOwner(r.PathValue("id")); id != "" {
-			if _, err := h.extensionsOwn(r, id); err != nil {
-				return "", err
-			}
-		}
-		return h.requestManager(r)
-	}
-	if named := namedManager(r); named == "" {
-		if id := h.todoOwner(r.PathValue("id")); id != "" {
-			return id, nil
-		}
-	}
-	return h.requestManager(r)
+	return h.managerSelector().Request(r)
 }
 
 // owner resolves r's manager with by and answers routing errors before forwarding.

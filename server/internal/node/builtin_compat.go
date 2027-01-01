@@ -7,11 +7,11 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/imessagewire"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Only hubs predating builtin_programs call these names. Keep their vocabulary
-// fixed so adding a program method never exposes another direct RPC.
+// legacyBuiltinMethod maps the old built-in RPC names to their program id and method.
 func legacyBuiltinMethod(name string) (id, method string) {
 	switch name {
 	case "computer.status", "computer.call", "computer.inspect", "computer.install", "computer.grant", "computer.cancel",
@@ -31,15 +31,13 @@ func (n *Node) legacyBuiltinCall(ctx context.Context, name string, params json.R
 	if id == "" {
 		return nil, fmt.Errorf("unknown method %s", name)
 	}
-	// A leased package takes precedence for old and current callers alike.
-	if builtinHandoffs[id] {
-		if ph := n.pluginHostIfAny(); ph != nil {
-			call := proto.PluginNodeCall{
-				ID:     proto.PluginNodeExtensionID(id),
-				Method: method,
-				Params: proto.PluginNodeCallParams(params),
-			}
-			if out, ok, err := ph.callHandoff(ctx, call); ok {
+	if out, ok, err := n.preview.RemoteCookiesForCall(ctx, id, method, params, n.logf); ok {
+		return out, err
+	}
+	if program.CanHandoff(id) {
+		if ph := program.Lookup(n.dir); ph != nil {
+			call := proto.PluginNodeCall{ID: proto.PluginNodeExtensionID(id), Method: method, Params: proto.PluginNodeCallParams(params)}
+			if out, ok, err := ph.CallHandoff(ctx, call); ok {
 				return out, err
 			}
 		}

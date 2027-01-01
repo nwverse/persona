@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -403,10 +405,7 @@ func TestReadonlyPlanExitDoesNotSuppressOtherApprovals(t *testing.T) {
 					t.Fatalf("approval was suppressed: %+v", r)
 				default:
 				}
-				s.fleet.mu.Lock()
-				_, pending := s.fleet.interactions[ix.ID]
-				s.fleet.mu.Unlock()
-				if !pending {
+				if !s.fleet.cards.Has(ix.ID) {
 					t.Fatal("ordinary approval card was not registered")
 				}
 				approve := true
@@ -515,9 +514,8 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 				oldPlan := readonlyFeedPlan(t, s, "reuse-chat")
 				waitFor(t, "readonly task dispatch", func() bool {
 					cur, _ := s.todoNow(todo.ID)
-					s.tasks.mu.Lock()
-					defer s.tasks.mu.Unlock()
-					return len(cur.Agents) == 1 && !s.tasks.reusing[todo.ID]
+					held, busy := s.tasks.starts.TakeoverStatus(todo.ID)
+					return len(cur.Agents) == 1 && !held && !busy
 				})
 				cur, _ := s.todoNow(todo.ID)
 				oldAgent := cur.Agents[0]
@@ -540,7 +538,7 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 				waitFor(t, "writable task dispatch", func() bool {
 					cur, _ := s.todoNow(todo.ID)
 					for _, a := range cur.Agents {
-						if a.active() && a.SessionID != oldAgent.SessionID {
+						if a.Active() && a.SessionID != oldAgent.SessionID {
 							agent = a
 							return true
 						}
@@ -580,9 +578,7 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 						t.Fatalf("writable reused session was auto-resolved: %+v", r)
 					default:
 					}
-					s.fleet.mu.Lock()
-					defer s.fleet.mu.Unlock()
-					return s.fleet.interactions[ix.ID] != nil
+					return s.fleet.cards.Has(ix.ID)
 				})
 				approve := true
 				resolution := proto.Resolution{Approve: &approve}
@@ -608,7 +604,7 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 				waitFor(t, "new readonly task dispatch", func() bool {
 					cur, _ := s.todoNow(todo.ID)
 					for _, a := range cur.Agents {
-						if a.active() && a.SessionID != writableSession {
+						if a.Active() && a.SessionID != writableSession {
 							agent = a
 							return true
 						}
@@ -837,7 +833,9 @@ func TestReadonlyAgyTaskStartsOnCompanion(t *testing.T) {
 				s, f := readonlyCompanionService(t)
 				f.launcherList = tc.launchers
 				if tc.prompt {
-					setSettings(t, s, func(v *Settings) { v.ReadonlyMode = readonlyPrompt })
+					setSettings(t, s, func(v *Settings) {
+						v.Permissions = savedtest.With(v.Permissions, "readonly_mode", permissions.ReadonlyPrompt)
+					})
 				}
 				if tc.away {
 					f.refuseHost = map[string]error{proto.HostAgy: companionAwayErr}
@@ -886,14 +884,14 @@ func TestReadonlyAgyKeepsCodexSandboxAndWritableRegression(t *testing.T) {
 			readonlyMode string
 			wantPerm     string
 		}{
-			{readonlySandbox, "plan"},
-			{readonlyPrompt, "default"},
+			{permissions.ReadonlySandbox, "plan"},
+			{permissions.ReadonlyPrompt, "default"},
 		} {
 			t.Run(tc.readonlyMode, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					s, f := readonlyCompanionService(t)
 					f.launcherList = append(companionLaunchers(), proto.Launcher{Name: "codex", Agent: "codex"})
-					setSettings(t, s, func(v *Settings) { v.ReadonlyMode = tc.readonlyMode })
+					setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "readonly_mode", tc.readonlyMode) })
 					task := readonlyTestTask("")
 					task.Launcher = "codex"
 					if _, err := s.toolTaskPlan(context.Background(), "readonly-chat", readonlyTaskArgs(t, task)); err != nil {
@@ -1031,4 +1029,54 @@ func TestReadonlyTaskPlanCursorByRuntimeWithDefaultClaudeChannel(t *testing.T) {
 			t.Fatalf("read-only cursor start = %v, want launcher=cursor permission_mode=plan", f.starts)
 		}
 	})
+}
+
+// Manual retry must not adopt a self-reported writable session of an enforced read-only start
+// (node observedFor modes): default is reclaimable, and prompt-only read-only tasks launch in the
+// launcher's usual mode, so their bypassPermissions session is adopted.
+func TestManualRetryReadOnlyAdoptionMode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mode    string
+		prompt  bool
+		refused bool
+	}{
+		{name: "enforced bypass refused", mode: proto.ModeBypass, refused: true},
+		{name: "enforced default adopted", mode: proto.ModeDefault},
+		{name: "prompt-only bypass adopted", mode: proto.ModeBypass, prompt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, _ := failedStartReviewService(t, false)
+			const id = "todo_ro_retry"
+			task := PlanTask{TodoID: id, Readonly: true, Permission: proto.ModePlan, Capability: "readonly"}
+			if tc.prompt {
+				setSettings(t, s, func(v *Settings) {
+					v.Permissions = savedtest.With(v.Permissions, "readonly_mode", permissions.ReadonlyPrompt)
+				})
+				task.Permission, task.Resolved = proto.ModeDefault, &assistantwire.ResolvedLaunchWire{
+					Runtime: "claude", Capability: "readonly", ReadonlyMode: permissions.ReadonlyPrompt}
+			}
+			putFailedStart(t, s, task)
+			now := time.Now().UTC()
+			sess := proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/shared-repo",
+				Status: proto.StatusWorking, State: proto.StateWorking, PermissionMode: tc.mode, UpdatedAt: now}
+			sess.SetCreationID(id)
+			f.setSessions("box", sess)
+
+			before := startCount(f)
+			_, err := s.retryTask(t.Context(), id)
+			cur, _ := s.todoNow(id)
+			if tc.refused {
+				var msg *i18n.Message
+				if !errors.As(err, &msg) || msg.Key != "assistant-tasks.start_outcome_unknown" ||
+					len(cur.Agents) != 0 || startCount(f)-before != 0 {
+					t.Fatalf("want start_outcome_unknown, no agent and no start: err=%v agents=%+v", err, cur.Agents)
+				}
+				return
+			}
+			if err != nil || len(cur.Agents) != 1 || cur.Agents[0].SessionID != "s1" || startCount(f)-before != 0 {
+				t.Fatalf("want s1 adopted with no start: err=%v agents=%+v", err, cur.Agents)
+			}
+		})
+	}
 }

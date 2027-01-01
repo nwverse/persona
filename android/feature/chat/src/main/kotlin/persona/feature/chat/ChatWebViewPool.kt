@@ -6,6 +6,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.view.ActionMode
 import android.view.Menu
@@ -51,8 +53,12 @@ internal class ChatWebViewPool(
     private var pending: ChatSelectionWebView? = null
     /** After [destroy] nothing is created or brought back: late calls from the host's own teardown do nothing. */
     private var closed = false
+    /** Between [pause] and [resume] nothing loads ahead: a wait begun before the host stopped may end only after it. */
+    private var stopped = false
     private val speculative = mutableSetOf<String>()
-    private val popups = mutableSetOf<WebView>()
+    /** Windows pages asked for (`target=_blank`) that have not named their address yet, each with the page that asked. */
+    private val popups = mutableMapOf<WebView, ChatSelectionWebView>()
+    private val main = Handler(Looper.getMainLooper())
     private val startupExecutor = Executors.newSingleThreadExecutor()
     private var started = false
     private val startup = CompletableDeferred<Unit>()
@@ -132,7 +138,7 @@ internal class ChatWebViewPool(
     @androidx.annotation.OptIn(markerClass = [Profile.ExperimentalUrlPrefetch::class])
     fun preload(url: String) {
         // Loopback addresses (the phone's own), direct media, and direct file downloads are never preloaded in a paused background WebView.
-        if (closed || classifyWebDownloadHost(url) != WebDownloadHostSafety.Allowed || isDirectMedia(url) || isDirectDownload(url) || pages.containsKey(url)) return
+        if (closed || stopped || classifyWebDownloadHost(url) != WebDownloadHostSafety.Allowed || isDirectMedia(url) || isDirectDownload(url) || pages.containsKey(url)) return
         val view = create()
         pages[url] = view
         view.needsMediaRecovery = true
@@ -204,6 +210,7 @@ internal class ChatWebViewPool(
     }
 
     private fun destroyView(view: ChatSelectionWebView) {
+        discardPopups(view)
         view.exitCustomView()
         view.onPick = null
         view.onDownload = null
@@ -211,6 +218,16 @@ internal class ChatWebViewPool(
         view.onWindowAttached = null
         (view.parent as? ViewGroup)?.removeView(view)
         view.destroy()
+    }
+
+    private fun discardPopups(page: ChatSelectionWebView) = popups.filterValues { it === page }.keys.forEach(::discardPopup)
+
+    /**
+     * [popup] has named its address or never will. It is destroyed outside its own callbacks, and not by `popup.post`: a view
+     * keeps what is posted to it until it is attached to a window, and this one never is.
+     */
+    private fun discardPopup(popup: WebView) {
+        if (popups.remove(popup) != null) main.post { popup.destroy() }
     }
 
     private fun pauseView(view: ChatSelectionWebView) {
@@ -320,20 +337,30 @@ internal class ChatWebViewPool(
             }
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
                 if (!isUserGesture) return false
+                // One at a time: a window may never name an address (a script's empty one, a form sent to it).
+                discardPopups(page)
                 // Route target=_blank back to this view without handing off to another app.
                 val popup = WebView(context)
-                popups.add(popup)
+                popups[popup] = page
                 popup.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                        if (popup !in popups) return true
                         // A page opens here; another app's link goes to that app under the same rule as above: a tap (or
                         // its redirect) on the page on screen, so a script steering the window later cannot start an app.
                         // handOff on this view loads a fallback here too.
                         if (this@apply.handOff(request, appsAllowed = this@apply.parent != null && active === page) == WebHandoff.Load) {
                             ChatLinks.webUrl(request.url.toString())?.let { this@apply.loadUrl(it) }
                         }
-                        popup.post { if (popups.remove(popup)) popup.destroy() }
+                        discardPopup(popup)
                         return true
                     }
+                    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                        discardPopup(popup)
+                        return true
+                    }
+                }
+                popup.webChromeClient = object : WebChromeClient() {
+                    override fun onCloseWindow(window: WebView) = discardPopup(popup)
                 }
                 (resultMsg.obj as WebView.WebViewTransport).webView = popup
                 resultMsg.sendToTarget()
@@ -378,6 +405,7 @@ internal class ChatWebViewPool(
     }
 
     fun pause() {
+        stopped = true
         pages.values.forEach { view ->
             if (!view.pageLoaded) view.needsMediaRecovery = true
             pauseView(view)
@@ -385,6 +413,7 @@ internal class ChatWebViewPool(
     }
 
     fun resume() {
+        stopped = false
         active?.let { view ->
             resumeView(view)
             maybeRecoverMedia(view)
@@ -396,7 +425,7 @@ internal class ChatWebViewPool(
         held.clear()
         pending = null
         startup.complete(Unit)
-        popups.forEach { it.destroy() }
+        popups.keys.forEach { it.destroy() }
         popups.clear()
         pages.values.forEach { destroyView(it) }
         pages.clear()

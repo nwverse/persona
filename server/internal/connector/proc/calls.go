@@ -192,6 +192,9 @@ func (c *Conn) DescribeWithApproval(ctx context.Context, name string, args json.
 	if err != nil {
 		return connector.Action{}, "", nil, err
 	}
+	if out.Action.Preview == nil {
+		out.Action.Preview = out.Preview
+	}
 	if approvalProtocol == "" {
 		return out.Action, out.Summary, nil, nil
 	}
@@ -272,8 +275,17 @@ func (s connItems) Items(ctx context.Context) ([]kbwire.Item, error) {
 
 // DocTitle is "" when the program cannot tell (or fails): a title is a nicety.
 func (s connItems) DocTitle(ctx context.Context, url string) string {
+	return s.docTitle(ctx, url, "")
+}
+
+// DocTitleForAccount sends the optional account binding in items.doc_title.
+func (s connItems) DocTitleForAccount(ctx context.Context, url, account string) string {
+	return s.docTitle(ctx, url, account)
+}
+
+func (s connItems) docTitle(ctx context.Context, url, account string) string {
 	var out serve.DocTitleResult
-	if s.c.call(ctx, serve.MDocTitle, serve.DocTitleParams{URL: url}, &out) != nil {
+	if s.c.call(ctx, serve.MDocTitle, serve.DocTitleParams{URL: url, Account: account}, &out) != nil {
 		return ""
 	}
 	return out.Title

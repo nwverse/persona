@@ -6,7 +6,34 @@ import "github.com/nwverse/persona/server/internal/proto"
 // plus the agent it starts, for hubs that read agent_type.
 type LauncherView struct {
 	proto.Launcher
-	AgentType string `json:"agent_type,omitempty"`
+	AgentType Family `json:"agent_type,omitempty"`
+}
+
+// LauncherListReply is the launchers.list wire response returned by a node.
+// Partial reports that login-shell discovery did not complete (for example
+// because the shell scan failed or a cache-only read ran before any shell scan
+// completed) and only independently usable overlays are included. Older nodes
+// omit partial, which decodes as false.
+type LauncherListReply struct {
+	Launchers   []LauncherView `json:"launchers"`
+	Shell       string         `json:"shell,omitempty"`
+	RCFile      string         `json:"rc_file,omitempty"`
+	Host        string         `json:"host,omitempty"`
+	HostRuntime bool           `json:"host_runtime,omitempty"`
+	Partial     bool           `json:"partial,omitempty"`
+}
+
+// ResolveLauncherListOutcome decides whether a launchers.list reply is partial
+// and whether independently usable overlays suppress a login-shell error.
+// Forced refresh reads retain shellErr so recovery callers never mistake an
+// overlay-only catalog for fresh evidence that a shell launcher disappeared.
+func ResolveLauncherListOutcome(shellErr error, shellListMissing, forced, hasOverlay bool) (partial bool, outErr error) {
+	partial = shellErr != nil || shellListMissing
+	outErr = shellErr
+	if !forced && hasOverlay {
+		outErr = nil
+	}
+	return partial, outErr
 }
 
 // TypedLaunchers dedupes launchers by name, fills the historical agent_type
@@ -32,7 +59,7 @@ func TypedLaunchers(list []proto.Launcher, registry *Registry) []LauncherView {
 			_, _, _, dynamic := LookupDynamicModelInvoker(registry, l.Source, agentType)
 			l.ModelRun = dynamic
 		}
-		out = append(out, LauncherView{Launcher: l, AgentType: agentType})
+		out = append(out, LauncherView{Launcher: l, AgentType: Family(agentType)})
 		seen[l.Name] = true
 	}
 	return out

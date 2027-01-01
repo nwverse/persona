@@ -17,6 +17,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,14 +29,14 @@ func claudeTakeoverFixture(t *testing.T) (*Node, *fakeHerdr, string, string, str
 	profile := mkdir(t, filepath.Join(home, "claude profile"))
 	t.Setenv("CLAUDE_CONFIG_DIR", profile)
 	cwd := mkdir(t, filepath.Join(home, "project"))
-	project := mkdir(t, filepath.Join(profile, "projects", claudeProjectName(cwd)))
+	project := mkdir(t, filepath.Join(profile, "projects", sessionassistant.ClaudeProjectName(cwd)))
 	path := filepath.Join(project, startID+".jsonl")
 	writeFile(t, path, strings.ReplaceAll(strings.Replace(forkLines, `"uuid":"u1"`, `"uuid":"u1","cwd":`+strconv.Quote(cwd), 1), `"S"`, strconv.Quote(startID)))
-	n.setPath(startID, path)
+	n.localTranscripts.Paths().SetNow(startID, path)
 	n.claudeV.set("2.1.320")
 	writeFile(t, filepath.Join(n.hooksPlugin("claude"), "hooks", "hooks.json"), `{"hooks":{}}`)
-	n.managed.byID = map[string]proto.ManagedLauncher{"work-claude": {Name: "work-claude"}}
-	n.state.put(startID, sessionState{Launcher: "work-claude", Model: "claude-sonnet-4-6", AppMode: "acceptEdits", Cwd: cwd})
+	setManagedEntries(n, map[string]proto.ManagedLauncher{"work-claude": {Name: "work-claude"}})
+	recordtest.Put(n.state, startID, recordtest.Row{Launcher: "work-claude", Model: "claude-sonnet-4-6", AppMode: "acceptEdits", Cwd: cwd})
 	f.reply("workspace.list", map[string]any{"workspaces": []any{}})
 	f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w7"},
 		"tab": map[string]any{"tab_id": "w7:t1"}, "root_pane": map[string]any{"pane_id": "w7:p1"}})
@@ -95,7 +98,7 @@ func TestClaudeTakeoverConfirmsAndKeepsLaunchSettings(t *testing.T) {
 					t.Errorf("managed command is missing %q: %s", want, launch)
 				}
 			}
-			if st, _ := n.state.get(startID); st.ConfigDir != profile || st.Launcher != "work-claude" || st.AppMode != "acceptEdits" || st.Cwd != cwd {
+			if st, _ := recordtest.Get(n.state, startID); st.ConfigDir != profile || st.Launcher != "work-claude" || st.AppMode != "acceptEdits" || st.Cwd != cwd {
 				t.Errorf("takeover record = %+v", st)
 			}
 			if after, _ := os.ReadFile(path); string(after) != string(before) {
@@ -164,7 +167,7 @@ func TestClaudeDesktopForkStartsInAManagedTerminal(t *testing.T) {
 	} else {
 		writeFile(t, path, strings.Replace(string(before), `"uuid":"u1"`, `"uuid":"u1","entrypoint":"claude-desktop"`, 1))
 	}
-	n.state.put(startID, sessionState{Launcher: claudeDesktopLauncher, Cwd: cwd})
+	recordtest.Put(n.state, startID, recordtest.Row{Launcher: claudeDesktopLauncher, Cwd: cwd})
 	newID, err := n.fork(context.Background(), startID, "")
 	if err != nil {
 		t.Fatal(err)
@@ -220,7 +223,7 @@ func TestClaudeTakeoverOffersForkForDesktopAndBackground(t *testing.T) {
 				t.Fatalf("prepare = %+v, %v", plan, err)
 			}
 			row := proto.Session{SessionID: startID, Agent: "claude", SourceKind: c.source}
-			if !n.forkable(row) {
+			if !n.forkableIn(row, nil) {
 				t.Fatal("external row omitted Fork despite its transcript")
 			}
 			// The original remains open. The incomplete third turn is excluded, including its tool call.
@@ -236,7 +239,7 @@ func TestClaudeTakeoverOffersForkForDesktopAndBackground(t *testing.T) {
 			if got := readUUIDs(t, filepath.Join(filepath.Dir(path), newID+".jsonl"), newID); !slices.Equal(got, want) {
 				t.Errorf("forked entries = %v, want %v", got, want)
 			}
-			if st, _ := n.state.get(newID); st.ConfigDir != profile || st.Cwd != cwd || st.AppMode != "acceptEdits" {
+			if st, _ := recordtest.Get(n.state, newID); st.ConfigDir != profile || st.Cwd != cwd || st.AppMode != "acceptEdits" {
 				t.Errorf("fork launch record = %+v", st)
 			}
 			if got, _ := os.ReadFile(path); string(got) != string(before)+tail || !sameProcess(w.Process.Pid, "") {
@@ -248,7 +251,7 @@ func TestClaudeTakeoverOffersForkForDesktopAndBackground(t *testing.T) {
 
 func startClaudeTakeoverWriter(t *testing.T, profile, id, cwd, entrypoint, kind, status string) (*exec.Cmd, <-chan error) {
 	t.Helper()
-	if !canStopClaudeWriter {
+	if !claude.TakeoverStopSupported {
 		t.Skip("test needs a POSIX Claude process")
 	}
 	exe, err := os.Executable()

@@ -26,6 +26,7 @@ package node
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +40,8 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,12 +65,10 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 	// What TestMain and herdrNode stub for the fakes, put back for the real terminal.
 	realPaneEnv := paneEnvOfPID
 	firstWait, firstRecover, firstPoll := firstPromptWait, firstPromptRecover, firstPromptPoll
-	oldPaste := codexWaitsForPaste
 	n, _, home := herdrNode(t)
 	paneEnvOfPID = realPaneEnv
 	firstPromptWait, firstPromptRecover, firstPromptPoll = firstWait, firstRecover, firstPoll
-	codexWaitsForPaste = keysPaste
-	t.Cleanup(func() { codexWaitsForPaste = oldPaste })
+	n.codexPaste = codexstart.DefaultPasteTiming()
 	home = longPath(home)
 	n.home, n.dir, n.bin = home, filepath.Join(home, ".persona"), bin
 	n.shellSettled = false // a real shell: wait for it as a start does (shellsettle.go)
@@ -80,16 +81,15 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 	// The real process scan (who holds which rollout), seeing only this test's Codex: the user's own Codex processes and
 	// homes stay out of it. A resident node runs the discovery that maps a pane to its thread in runCodex: a process
 	// scan every 30 seconds and the home's index every 5 (not its hooks or app-server attaches, which write to homes).
-	ours := func(found []codexProcess) []codexProcess {
-		return slices.DeleteFunc(found, func(p codexProcess) bool { return !sameDir(p.home, codexHome) })
+	ours := func(found []codexdiscovery.Process) []codexdiscovery.Process {
+		return slices.DeleteFunc(found, func(p codexdiscovery.Process) bool { return !sameDir(p.Home, codexHome) })
 	}
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return ours(scanCodexProcesses()) }
-	n.codices.checked = func() ([]codexProcess, bool) {
-		found, complete := scanCodexProcessesChecked()
+	resetCodexPool(n)
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) {
+		found, complete := codexdiscovery.Scan()
 		return ours(found), complete
-	}
-	n.configureCodex(proto.CodexConfig{})
+	})
+	n.codexPool.Configure(proto.CodexConfig{})
 	discovery, stopDiscovery := context.WithCancel(ctx)
 	discovered := make(chan struct{})
 	go func() {
@@ -97,10 +97,10 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 		var scanAt time.Time
 		for {
 			if time.Since(scanAt) >= 30*time.Second {
-				n.discoverCodex()
+				n.codexPool.Discover()
 				scanAt = time.Now()
 			}
-			n.indexCodexHome(codexHome, time.Now().Add(n.codexHomeListBudget()))
+			n.IndexCodexHome(codexHome, time.Now().Add(n.CodexHomeListBudget()))
 			if !sleepCtx(discovery, 5*time.Second) {
 				return
 			}
@@ -134,7 +134,7 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 		cctx, ccancel := context.WithTimeout(context.Background(), time.Minute)
 		defer ccancel()
 		for _, p := range ours(scanCodexProcesses()) { // also a pane a failed request did not name
-			if pane := (host.PaneRef{Kind: host.Orca, ID: p.orcaPane}).String(); p.orcaPane != "" && !slices.Contains(opened, pane) {
+			if pane := (host.PaneRef{Kind: host.Orca, ID: p.OrcaPane}).String(); p.OrcaPane != "" && !slices.Contains(opened, pane) {
 				opened = append(opened, pane)
 			}
 		}
@@ -143,8 +143,8 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 			closeLivePane(cctx, t, h, oc, pane)
 		}
 		for _, p := range scanCodexProcesses() {
-			if sameDir(p.home, codexHome) {
-				t.Errorf("a Codex of this test still runs: pid %d", p.pid)
+			if sameDir(p.Home, codexHome) {
+				t.Errorf("a Codex of this test still runs: pid %d", p.PID)
 			}
 		}
 	})
@@ -182,7 +182,7 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("thread %s still runs or is held: %v", id, err)
 	}
-	if !n.codexResumable(ctx, id) {
+	if !n.codexResumableIn(ctx, id, nil) {
 		t.Errorf("the exited thread is not offered Resume")
 	}
 	before, _ := os.Stat(path)
@@ -217,10 +217,10 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 	} else {
 		t.Logf("Orca says %q is in front in the new terminal", p.Foreground())
 	}
-	var proc codexProcess
+	var proc codexdiscovery.Process
 	if err := waitLive(ctx, 30*time.Second, func() bool {
 		for _, p := range scanCodexProcesses() {
-			if sameDir(p.home, codexHome) {
+			if sameDir(p.Home, codexHome) {
 				proc = p
 				return true
 			}
@@ -229,9 +229,9 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("no Codex of this test runs after the resume")
 	}
-	cmdline := processCommandLine(t, proc.pid)
-	t.Logf("codex.exe pid %d, pane %q, command line: %s", proc.pid, proc.orcaPane, cmdline)
-	chain := processChain(uint32(proc.pid))
+	cmdline := processCommandLine(t, proc.PID)
+	t.Logf("codex.exe pid %d, pane %q, command line: %s", proc.PID, proc.OrcaPane, cmdline)
+	chain := processChain(uint32(proc.PID))
 	t.Logf("its process chain: %s", strings.Join(chain, " <- "))
 	if len(chain) < 3 || chain[1] != "personad.exe" || chain[2] != "bash.exe" {
 		t.Errorf("the resumed Codex does not run under codex-start in the terminal's Git Bash")
@@ -239,8 +239,8 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 	if !strings.Contains(cmdline, "resume "+id) {
 		t.Errorf("the Codex in the new terminal does not run `resume %s`", id)
 	}
-	if proc.orcaPane != pane.ID {
-		t.Errorf("the Codex runs in pane %q, the resume answered %q", proc.orcaPane, pane.ID)
+	if proc.OrcaPane != pane.ID {
+		t.Errorf("the Codex runs in pane %q, the resume answered %q", proc.OrcaPane, pane.ID)
 	}
 	if got := n.codexPath(id); got != path {
 		t.Errorf("the thread's rollout moved: %s, was %s", got, path)
@@ -297,7 +297,7 @@ func quitLiveCodex(ctx context.Context, t *testing.T, n *Node, pane, codexHome s
 	ref := host.ParsePane(pane)
 	running := func() bool {
 		for _, p := range scanCodexProcesses() {
-			if sameDir(p.home, codexHome) && p.orcaPane == ref.ID {
+			if sameDir(p.Home, codexHome) && p.OrcaPane == ref.ID {
 				return true
 			}
 		}
@@ -371,7 +371,7 @@ func processChain(pid uint32) []string {
 
 // probeLiveResume logs, every 5 seconds while a resume waits, what the node can see of the resumed Codex: its process
 // and pane, the Orca host's agent there, the node's binding and its pane identity read.
-func probeLiveResume(ctx context.Context, t *testing.T, n *Node, h *orcaHost, id string, ours func([]codexProcess) []codexProcess) {
+func probeLiveResume(ctx context.Context, t *testing.T, n *Node, h *orcaHost, id string, ours func([]codexdiscovery.Process) []codexdiscovery.Process) {
 	for sleepCtx(ctx, 5*time.Second) {
 		procs := ours(scanCodexProcesses())
 		if len(procs) == 0 {
@@ -379,20 +379,18 @@ func probeLiveResume(ctx context.Context, t *testing.T, n *Node, h *orcaHost, id
 			continue
 		}
 		p := procs[0]
-		pane := host.PaneRef{Kind: host.Orca, ID: p.orcaPane}
+		pane := host.PaneRef{Kind: host.Orca, ID: p.OrcaPane}
 		a, err := h.Agent(ctx, pane)
 		if err != nil {
-			t.Logf("probe: pid %d pane %q: Orca host: %v", p.pid, p.orcaPane, err)
+			t.Logf("probe: pid %d pane %q: Orca host: %v", p.PID, p.OrcaPane, err)
 			continue
 		}
-		n.mu.Lock()
-		bound := n.panes[pane.String()]
-		n.mu.Unlock()
+		bound := boundTo(n, pane.String())
 		live, ok := n.agent(id)
 		look, lookOK := n.codexPaneIdentity(*a, bound, false, map[string]host.Agent{}, time.Now().Add(2*time.Second))
-		src, srcOK := n.codexSource(id)
+		src, srcOK := n.codexPool.Source(id)
 		t.Logf("probe: pid %d pane %q: host agent %q status %q reported %q; bound %q; node agent %v (%q); identity %+v ok %v; source %v home %q thread %q path %q",
-			p.pid, p.orcaPane, a.Agent, a.AgentStatus, a.SessionID(), bound, ok, live.PaneID, look, lookOK, srcOK, src.home, src.thread, src.path)
+			p.PID, p.OrcaPane, a.Agent, a.AgentStatus, a.SessionID(), bound, ok, live.PaneID, look, lookOK, srcOK, src.Home(), src.Thread(), src.Path())
 		scanned, scanErr := scanOrcaProcsOS()
 		var keys []string
 		for k := range scanned {
@@ -400,9 +398,9 @@ func probeLiveResume(ctx context.Context, t *testing.T, n *Node, h *orcaHost, id
 		}
 		raw, _, _ := listWinProcs(func(name string) bool { return name == "codex" }, orcaPaneEnv, orcaLegacyPaneEnv, herdrPaneEnv, herdrCorePaneEnv)
 		for _, w := range raw {
-			t.Logf("probe: codex.exe pid %d ppid %d argv0 %q agent %q env %v", w.pid, w.ppid, w.argv[0], agentOfCmd(w.argv), w.env)
+			t.Logf("probe: codex.exe pid %d ppid %d argv0 %q agent %q env %v", w.PID, w.ppid, w.argv[0], orca.AgentOf(w.argv, progName), w.env)
 		}
-		t.Logf("probe: Orca scan err %v; its panes %v; this pane %v", scanErr, keys, scanned[p.orcaPane])
+		t.Logf("probe: Orca scan err %v; its panes %v; this pane %v", scanErr, keys, scanned[p.OrcaPane])
 	}
 }
 
@@ -419,3 +417,5 @@ func rolloutHasUserText(path, text string) bool {
 	}
 	return false
 }
+
+func scanCodexProcesses() []codexdiscovery.Process { rows, _ := codexdiscovery.Scan(); return rows }

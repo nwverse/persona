@@ -7,6 +7,8 @@ import { setToken } from "../../lib/api";
 import { evidenceAuthorLabel } from "../../lib/evidence-author";
 import { CriterionLine } from "./CriterionLine";
 import { reset } from "../../lib/store";
+import { todoReadsChanged } from "../../lib/todo-read-changes";
+import { invalidateDomainDetailCache } from "../../lib/domain-detail-cache";
 import type { TaskGlance } from "../../lib/task-glance";
 import { taskStory, type TaskStory as TaskStoryData } from "../../lib/task-story";
 import type { TodoJourney } from "../../lib/task-story-journey";
@@ -15,6 +17,7 @@ import type { Todo } from "../../lib/todos";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { visibleTaskStoryPlacements } from "./task-story-placements.test-fixture";
 import {
+  hasTaskStoryLine,
   TaskStoryDiagramScene,
   TaskStoryJourney,
   TaskStoryJourneyProvider,
@@ -176,6 +179,79 @@ describe("Task Story evidence presentation", () => {
     expect(host.querySelector("[data-task-story-as-of-unknown]")?.textContent).toBe("As of unknown");
     expect(host.querySelector("[data-task-story-latest]")?.textContent).toContain("Latest verified change: unknown");
     expect(host.querySelector("[data-task-story-as-of]")).toBeNull();
+  });
+
+  it("keeps the worker count separate from an unknown latest change in a full summary", () => {
+    const row = todo({ agents: ["one", "two"].map((session_id) => ({ machine_id: "demo", session_id, linked_at: at(2) })) });
+    render(<TaskStorySummary todo={row} glance={glance} />);
+    expect(host.querySelector("[data-task-story-latest]")?.textContent).toContain("unknown 2 workers");
+  });
+
+  it("draws nothing in a compact line for a task without any change, while the full form names it unknown", () => {
+    const row = todo();
+    const story = taskStory({ todo: row, now: NOW });
+    expect(hasTaskStoryLine(story)).toBe(false);
+    render(<TaskStoryLatestChange story={story} todo={row} now={NOW} compact />);
+    expect(host.innerHTML).toBe("");
+    render(<TaskStoryLatestChange story={story} todo={row} now={NOW} compact={false} />);
+    expect(host.textContent).toBe("Latest verified change: unknown");
+  });
+
+  it("says only the report and the worker count in a compact line, and never words a report as verified", () => {
+    const row = todo({
+      agents: ["one", "two"].map((session_id) => ({ machine_id: "demo", session_id, linked_at: at(2) })),
+      supervision: { supervisor: "main", progress: { kind: "progress", text: "Checking the build", at: at(1) } },
+    });
+    const story = taskStory({ todo: row, now: NOW });
+    render(<TaskStoryLatestChange story={story} todo={row} now={NOW} compact />);
+    expect(host.textContent).not.toMatch(/verified|unknown/i);
+    expect(host.querySelector("[data-task-story-workers]")?.textContent).toBe("2 workers");
+    expect(host.querySelector<HTMLElement>("[data-task-story-reported]")?.dataset.storyConfidence).toBe("reported");
+    expect(host.querySelector("[data-story-confidence='verified'], [data-story-confidence='unknown']")).toBeNull();
+    render(<TaskStoryLatestChange story={story} todo={row} now={NOW} compact={false} />);
+    expect(host.textContent).toContain("Latest verified change: unknown");
+  });
+
+  const reworked = () => todo({ supervision: { supervisor: "main", reviews: [{ at: at(2), verdict: "rework", round: 1, note: "Fix" }] } });
+
+  it("words a rework in a compact line as recorded, not verified", () => {
+    const row = reworked();
+    render(<TaskStoryLatestChange story={taskStory({ todo: row, now: NOW, reviewSteps: true })} todo={row} now={NOW} compact />);
+    expect(host.textContent).toContain("Latest recorded change: Changes requested — Fix");
+    expect(host.textContent).not.toContain("Latest verified change");
+    expect(host.querySelector<HTMLElement>("[data-story-verification]")?.dataset).toMatchObject({ storyVerification: "recorded", storyConfidence: "unknown" });
+  });
+
+  it.each([
+    ["is loading", () => new Promise<TodoJourney>(() => {})],
+    ["failed to load", () => Promise.reject(new Error("offline"))],
+    ["comes from an older hub without a Story", () => Promise.resolve({ ...journey, events: [] })],
+  ])("keeps naming the verified change of a reworked task unknown in both full views while its Journey %s", async (_what, read) => {
+    vi.mocked(fetchTodoJourney).mockImplementation(read);
+    const row = reworked();
+    render(<TaskStorySummary todo={row} glance={glance} />);
+    expect(host.querySelector("[data-task-story-latest]")?.textContent).toBe("Latest verified change: unknown");
+    render(<TaskStoryScene todo={row} glance={glance} />);
+    await flush();
+    expect(host.querySelector("[data-task-story-latest]")?.textContent).toBe("Latest verified change: unknown");
+  });
+
+  it.each([true, false])("keeps a later report that reads the same as a recorded step (compact: %s)", (compact) => {
+    const row = todo({ supervision: { supervisor: "main", reviews: [{ at: at(180), verdict: "rework", note: "Fix" }],
+      progress: { kind: "progress", text: "Changes requested — Fix", at: at(120) } } });
+    render(<TaskStoryLatestChange story={taskStory({ todo: row, now: NOW, reviewSteps: true })} todo={row} now={NOW} compact={compact} />);
+    expect(host.querySelector("[data-story-verification='recorded']")?.textContent).toBe("Latest recorded change: Changes requested — Fix");
+    const reported = host.querySelector<HTMLElement>("[data-task-story-reported]");
+    expect(reported?.textContent).toContain("Reported Changes requested — Fix");
+    expect(reported?.querySelector("time")?.dateTime).toBe(at(120));
+  });
+
+  it("says one event once when it is both the shown change and the report", () => {
+    const claim = { id: "same", text: "Checked", confidence: "reported" as const, at: at(2) };
+    const row = todo();
+    render(<TaskStoryLatestChange story={{ ...taskStory({ todo: row, now: NOW }), latestRecorded: claim, latestReported: claim }} todo={row} now={NOW} compact />);
+    expect(host.querySelector("[data-task-story-reported]")).toBeNull();
+    expect(host.textContent?.split("Checked")).toHaveLength(2);
   });
 
   it("orders the scene, folds origin/prior decisions and keeps raw history out of material Journey", async () => {
@@ -384,6 +460,39 @@ describe("Task Story evidence presentation", () => {
     expect(host.textContent).toContain("PR after retry");
     expect(host.textContent).not.toContain("PR before error");
     expect(host.querySelector("[role=alert]")).toBeNull();
+  });
+
+  it("rereads only matching detail updates and discards late evidence from a superseded read", async () => {
+    const row = todo({ manager: "team", card_version: "one" });
+    const late = deferred<TodoJourney>();
+    const fresh = { ...journey, events: [{ ...journey.events[2], params: { pr_title: "PR #18" }, url: "https://example.com/pull/18" }] };
+    vi.mocked(fetchTodoJourney).mockResolvedValueOnce(journey).mockImplementationOnce(() => late.promise).mockResolvedValue(fresh);
+    render(journeyScene(row));
+    await flush();
+    act(() => {
+      todoReadsChanged({ id: row.id, manager: "other" });
+      todoReadsChanged({ id: "other", manager: row.manager });
+    });
+    expect(fetchTodoJourney).toHaveBeenCalledTimes(1);
+    act(() => todoReadsChanged({ id: row.id, manager: row.manager }));
+    expect(fetchTodoJourney).toHaveBeenCalledTimes(2);
+    render(journeyScene({ ...row, card_version: "two" }));
+    await flush();
+    expect(host.textContent).toContain("PR #18 merged");
+    late.resolve(journey);
+    await flush();
+    expect(host.textContent).not.toContain("PR #17");
+    act(() => todoReadsChanged("detail"));
+    await flush();
+    expect(fetchTodoJourney).toHaveBeenCalledTimes(4);
+    act(() => todoReadsChanged());
+    expect(fetchTodoJourney).toHaveBeenCalledTimes(4);
+    invalidateDomainDetailCache();
+    act(() => todoReadsChanged({ id: "other", manager: row.manager }));
+    expect(fetchTodoJourney).toHaveBeenCalledTimes(4);
+    act(() => todoReadsChanged());
+    await flush();
+    expect(fetchTodoJourney).toHaveBeenCalledTimes(5);
   });
 
   it("keeps served criterion evidence visible with default settings", async () => {

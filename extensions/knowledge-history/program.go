@@ -3,13 +3,13 @@ package main
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	_ "time/tzdata"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 )
@@ -25,20 +25,10 @@ var japanese []byte
 
 var Locales = map[string][]byte{"en": english, "zh-Hans": chinese, "ja": japanese}
 
-func Program() ext.Program {
+func program(ctx context.Context) ext.Program {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /prepare", func(out http.ResponseWriter, req *http.Request) {
-		var facts []sourceState
-		decoder := json.NewDecoder(http.MaxBytesReader(out, req.Body, 64<<10))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&facts) != nil || decoder.Decode(&struct{}{}) != io.EOF || facts == nil {
-			out.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		out.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(out).Encode(prepare(facts))
-	})
-	return ext.Program{ID: "knowledge-history", Version: "1.0.0", Manifest: manifest, HTTP: mux}
+	mux.HandleFunc("POST /step", (&rounds{root: ctx, run: runEngine}).serve)
+	return ext.Program{ID: "knowledge-history", Version: version, Manifest: manifest, HTTP: mux}
 }
 
 func Run(ctx context.Context, _ string) error {
@@ -46,9 +36,9 @@ func Run(ctx context.Context, _ string) error {
 		_, err := os.Stdout.Write(manifest)
 		return err
 	}
-	program := Program()
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	program := program(ctx)
 	serveHTTP, err := ext.BindHTTP(ctx, ext.Env().Socket, program.HTTP)
 	if err != nil {
 		return err

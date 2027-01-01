@@ -1,10 +1,13 @@
 import Foundation
+import PersonaWire
 import SwiftUI
 
 /// A message to land on once its chat is open (a hub link's `?at=`, #2696): taken by that chat's view.
 struct MessageJump: Equatable {
     var key: SessionKey
-    var item: String
+    /// A nil item requests the live end, overriding a saved reading position once.
+    var item: String?
+    static func latest(in key: SessionKey) -> Self { Self(key: key, item: nil) }
     var id = UUID() // the same message linked twice still moves there again
     /// A task's card in the assistant's pager whose View in Chat opened this chat (#12625): `item` is found from it once the
     /// chat's items are in (`CardSource.source`), the message that asked or, without a tool use id, the newest question.
@@ -148,17 +151,19 @@ enum HubLinkOpen: Equatable {
     case sheet(HubLinkSheet)
 }
 
-/// A page a link opens over the screen it was tapped on: a to-do, a knowledge entry, a computer.
+/// A page a link opens over the screen it was tapped on: a to-do, a knowledge entry, a computer, or a photo review.
 enum HubLinkSheet: Identifiable, Hashable {
     case todo(String)
     case knowledge(KBEntry)
     case machine(MachineRef)
+    case photoReview(String)
 
     var id: String {
         switch self {
         case .todo(let id): "todo/" + id
         case .knowledge(let e): "kb/" + e.kind + "/" + e.id
         case .machine(let ref): "machine/" + ref.path
+        case .photoReview(let id): "photo-review/" + id
         }
     }
 }
@@ -170,6 +175,16 @@ extension AppModel {
     func openOwnLink(_ url: URL, preferring group: String? = nil) -> HubLinkOpen? {
         guard let (g, page) = hubPage(url, preferring: group) else { return nil }
         return openHubPage(page, group: g)
+    }
+
+    /// Opens the page a push names (`PushLink`), for a push of the hub on screen: the module that claims it, else the
+    /// app's own page for the same path. False: neither has one, and the tap opens what it opened before.
+    func openPushLink(_ url: URL, modules: (URL) -> Bool) -> Bool {
+        if modules(url) { return true }
+        SDKOperations.switchInput("link") // a conversation it opens came from a link (#40918)
+        guard let page = URL(string: "persona://open" + url.path), let opened = openOwnLink(page) else { return false }
+        if case .sheet(let sheet) = opened { linkSheet = sheet }
+        return true
     }
 
     /// Goes to `page` of `group`. The hub-level pages (Persona, the Inbox, to-dos, knowledge, Settings) open only for the
@@ -199,6 +214,8 @@ extension AppModel {
             return .sheet(.machine(MachineRef(group: group, id: id)))
         case .extensionPage(let ext, let ui, let state):
             return openExtension(ExtensionSystemLink(owner: ext, ui: ui, group: group, state: state)) ? .opened : nil
+        case .photoReview(let id):
+            return .sheet(.photoReview(id))
         case .agents:
             selectedTab = .chats
         #if os(iOS)
@@ -264,8 +281,22 @@ extension AppModel {
             openSentRecords()
             return
         }
+        if tab == "integrations" {
+            #if os(iOS)
+            var pages: [SettingsPage] = [.integrations]
+            #else
+            var pages: [SettingsPage] = [.plugins] // visionOS has no Integrations page
+            #endif
+            if let market = item?.split(separator: "/"), market.count == 3 { // -market/<market>/<extension>
+                pages.append(.marketExtension(market: String(market[1]), id: String(market[2])))
+            }
+            settingsPath = NavigationPath(pages)
+            showSettings()
+            return
+        }
         let pages: [SettingsPage] = switch tab ?? "" {
         case "persona": [.assistant]
+        case "inbox-twin": [.inboxTwin(manager: item)]
         case "avatar": [.persona]
         case "models": [.models]
         case "agents": [.agents]

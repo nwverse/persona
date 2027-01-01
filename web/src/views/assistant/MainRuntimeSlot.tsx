@@ -5,55 +5,53 @@ import { activityOf } from "../../lib/format";
 import { stateName } from "../../lib/state-labels";
 import type { Session } from "../../lib/types";
 import { useStore } from "../../lib/store";
+import { OverlayBoundary } from "../LazyOverlay";
 
 // Keep the execution query and tooltip out of the shared startup bundle.
 const Badge = lazy(() => import("./MainRuntimeBadge").then((m) => ({ default: m.MainRuntimeBadge })));
 const StatusPill = lazy(() => import("./MainRuntimeBadge").then((m) => ({ default: m.RuntimeStatusPill })));
 const RotationNotice = lazy(() => import("./MainRotationNotice").then((m) => ({ default: m.MainRotationNotice })));
+const SectionNotice = lazy(() => import("./SectionNotice").then((m) => ({ default: m.SectionNotice })));
 
 export function MainRuntimeSlot({ portal, ...props }: { sid?: string; starting?: boolean; inline?: boolean; portal?: Element | null }) {
-  const content = <Suspense fallback={null}><Badge {...props} /></Suspense>;
+  const content = <OverlayBoundary open onClose={() => {}} ownNotice><Suspense fallback={null}><Badge {...props} /></Suspense></OverlayBoundary>;
   if (portal !== undefined) return portal ? createPortal(content, portal) : null;
   return content;
 }
 
-/** The main execution report never describes a direction. Use the direction's own live row. */
+/** Concise active status for non-main assistant conversations. Idle, offline, and unknown stay hidden. */
 export function directionRuntimeSummary(session: Session): string {
-  if (session.starting) return t("main-runtime.direction_starting");
+  if (session.starting) return t("main-runtime.active_starting");
   const state = activityOf(session);
-  if (state === "unknown") return "";
-  return t("main-runtime.direction_state", { state: state === "idle" ? t("main-runtime.ready") : stateName(state) });
+  if (state === "idle" || state === "offline" || state === "unknown") return "";
+  return stateName(state);
 }
 
-/** Only the main chat can rotate into a separate archive. A direction keeps its previous sections in this chat. */
-export function MainRotationSlot({ sid, manager, section }: { sid?: string; manager?: string; section?: number }) {
+/** Only the main chat can rotate into a separate archive. Other assistant chats keep their previous sections in place. */
+export function MainRotationSlot({ sid, manager }: { sid?: string; manager?: string }) {
   const rotated = useStore((s) => Boolean(s.assistant?.main_rotated_from && (s.assistant.main || undefined) === sid));
-  if (section) {
-    return <span>{t("assistant-assistantchat.fresh_section_notice", { number: section })}</span>;
-  }
   return rotated ? <Suspense fallback={null}><RotationNotice sid={sid} manager={manager} /></Suspense> : null;
 }
 
-/** Main execution has a dedicated report. Directions already receive live state on the conversation row. */
+/** Main execution has a dedicated report. Non-main assistant chats show their own live state while active. */
 export function PersistentAssistantStatus({ sid, manager, direction, section, showRuntime, runtimePortal }: {
   sid: string; manager?: string; direction?: Session; section?: number; showRuntime: boolean; runtimePortal?: Element | null;
 }) {
   if (!direction) return <MainRotationSlot sid={sid} manager={manager} />;
   if (direction.session_id !== sid) return null;
-  const runtime = showRuntime && directionRuntimeSummary(direction);
+  const runtime = showRuntime ? directionRuntimeSummary(direction) : "";
   if (!runtime && !section) return null;
   const inlineMode = runtimePortal !== undefined;
-  const inlineRuntime = inlineMode && runtime && runtimePortal
+  const inlineRuntime = inlineMode && runtimePortal && runtime
     ? createPortal(<Suspense fallback={null}><StatusPill summary={runtime} inline /></Suspense>, runtimePortal)
     : null;
+  const notice = section ? <Suspense fallback={null}><SectionNotice number={section} /></Suspense> : null;
   if (inlineMode && !section) return inlineRuntime;
   return (
     <>
       {inlineRuntime}
-      <div role="status" className="flex shrink-0 flex-wrap items-center justify-end gap-x-4 px-4 py-1 text-xs text-ink-2">
-        {section && <MainRotationSlot sid={sid} manager={manager} section={section} />}
-        {!inlineMode && runtime && <span data-main-runtime>{runtime}</span>}
-      </div>
+      {notice}
+      {!inlineMode && runtime && <span data-main-runtime className="text-label font-medium text-ink-2">{runtime}</span>}
     </>
   );
 }

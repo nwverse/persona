@@ -19,9 +19,11 @@ vi.hoisted(() => {
 import { t } from "../i18n";
 import { loadPages } from "../lib/lazy-page";
 import { canInterruptAgentRow, connect, refresh, reset } from "../lib/store";
+import type { AgentSession } from "../lib/agents";
+import { personalLines } from "../lib/bot-rows";
 import type { PanesResponse } from "../lib/terminals";
 import type { Session } from "../lib/types";
-import { Sidebar, SessionRow } from "./shell/navigation/Sidebar";
+import { AgentRow, Sidebar, SessionRow } from "./shell/navigation/Sidebar";
 import { checkedGrouping } from "./sidebar-grouping.testkit";
 import { AgentRowMenu } from "./AgentMenus";
 import type { RowMenuFn } from "./SidebarParts";
@@ -86,6 +88,7 @@ const openIdleSpaces = async () => {
 
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   localStorage.setItem("persona.agentGrouping", "machine");
   localStorage.setItem("sidebar.terminals", "1");
@@ -186,7 +189,7 @@ describe("a sidebar row's ⋯", () => {
 
     await press(more(link("Release notes"))!);
     await vi.waitFor(() => expect(menus()).toHaveLength(1));
-    expect(menus()[0].textContent).toContain(t("conversation-menu.end_leader"));
+    expect(menus()[0].textContent).toContain(t("conversation-menu.rename"));
 
     act(() => void document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 })));
     await flush();
@@ -296,4 +299,25 @@ describe("a paged Agents row's ⋯", () => {
     await press(more(link("Build docs"))!);
     await vi.waitFor(() => expect(menus()).toHaveLength(0));
   });
+});
+
+// A right click, or a long press where the browser sends the same event for one. The line's id, "<bot>?<question>", is
+// this page's own: a pin or a removal of it would be of nothing.
+it("opens a bot's row menu for the bot, and none for the questions under it (#50538)", async () => {
+  await loadPages(); // a bot's row is a chunk of its own
+  const bot: AgentSession = {
+    id: "bot_orca-1:endpoint", source: "bot_orca-1", sessionKey: "endpoint", provider: "bot", title: "Helper", canSend: true, unreadCount: 0, rankTimeMs: 1,
+    bot: { botId: "b", machineId: "mac", sessionId: "home", status: "needs_you", needsYou: 1, waiting: [{ id: "q1", sessionId: "side", chatTitle: "Login page", ask: "Roll back?" }] },
+  };
+  const onMenu = vi.fn();
+  act(() => root.render(<>{personalLines(bot).map((s) => <AgentRow key={s.id} s={s} reg={() => () => {}} hover={() => {}} active={false} go={() => () => {}} pinned={false} onMenu={onMenu} />)}</>));
+  const [own, question] = [...host.querySelectorAll("a")];
+  const rightClick = (el: Element) => { const e = new MouseEvent("contextmenu", { bubbles: true, cancelable: true }); act(() => void el.dispatchEvent(e)); return e.defaultPrevented; };
+  expect(question.getAttribute("href")).toContain("/s/mac/side");
+  expect(rightClick(question)).toBe(false); // the browser's own menu of a link
+  expect(more(question)).toBeNull();
+  expect(onMenu).not.toHaveBeenCalled();
+  expect(rightClick(own)).toBe(true);
+  expect(onMenu.mock.calls.map(([s]) => s)).toEqual([bot]);
+  expect(more(own)).not.toBeNull();
 });

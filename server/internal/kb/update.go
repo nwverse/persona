@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
@@ -22,11 +23,16 @@ import (
 // same ID never adds another line. Live replays can still supply missing document
 // links. Missing IDs retain legacy append behavior. Old Markdown has no recoverable
 // IDs, so only messages ingested with receipts are replay-safe.
+// A committed day replacement or source metadata update also records its
+// source revision through the ingest intent, for independent event consumers.
 //
 // With a selection (Engine.Selection), every message goes through it first (Selection.Evaluate): only what it
 // stores is written, with its rule's days, and the mine rule's context is kept per chat between batches
 // (select_context.go). A chat outside the selection (Selected false) is archived as before.
 func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []SourceMessage) (int, error) {
+	if err := memorypurge.CheckWork(ctx); err != nil {
+		return 0, err
+	}
 	if e.Store.ReadOnly() {
 		return 0, ErrReadOnly
 	}
@@ -356,6 +362,17 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 	if err := attributeChat(c, src); err != nil {
 		return 0, err
 	}
+	// A history page can commit while the live source downloads. Recheck
+	// the refreshed archive receipts before publishing any prepared line.
+	batchSeen = nil
+	n := 0
+	for i, m := range kept {
+		if _, seen := receiptLive(m.ID); !seen {
+			kept[n], lines[n] = m, lines[i]
+			n++
+		}
+	}
+	kept, lines = kept[:n], lines[:n]
 	entries := messageReceiptEntries{IDs: dups}
 	for i, m := range kept {
 		if m.ID != "" {
@@ -366,7 +383,11 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 				entries.Lines = map[string]messageReceiptLine{}
 			}
 			entries.IDs[m.ID] = m.At
-			entries.Lines[m.ID] = messageReceiptLine{Hash: receiptLineHash(lines[i].Line), Mine: m.Mine}
+			entries.Lines[m.ID] = messageReceiptLine{
+				Hash:       receiptLineHash(lines[i].Line),
+				Mine:       m.Mine,
+				AuthorType: sourceArchivedAuthorType(m.AuthorType),
+			}
 			if allowRefAdd {
 				if keys := ownerReactionKeys(m); len(keys) > 0 {
 					ref := reactionRefFromLine(m.ID, m.At, lines[i].Line.Sender, lines[i].Line.Text, keys)
@@ -396,7 +417,9 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		usual = sel.UsualRule(ret, facts)
 		c.Rule = usual
 	}
-	if err := e.Store.commitIngest(c, lines, archiveDelta[messageReceiptEntries]{Gen: rv.gen, Entries: entries}, selecting, usual); err != nil {
+	if err := memorypurge.CommitWork(ctx, func() error {
+		return e.Store.commitIngest(c, lines, archiveDelta[messageReceiptEntries]{Gen: rv.gen, Entries: entries}, selecting, usual)
+	}); err != nil {
 		return 0, err
 	}
 	committed = true
@@ -432,6 +455,9 @@ func mergeWindowReactionMessage(base, incoming SourceMessage) SourceMessage {
 	}
 	if incoming.SenderType != "" {
 		merged.SenderType = incoming.SenderType
+	}
+	if incoming.AuthorType != "" {
+		merged.AuthorType = incoming.AuthorType
 	}
 	if incoming.Type != "" {
 		merged.Type = incoming.Type
@@ -485,7 +511,16 @@ var ErrNotFound = kbwire.ErrNotFound
 
 // Get reads one entity. recentChars bounds a chat's latest messages in bytes, a recording's transcript in characters
 // (0: none).
-func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
+func (e *Engine) Get(kind, id string, recentChars int) (detail *Detail, err error) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			detail, err = nil, memorypurge.ErrRevoked
+		}
+	}()
+	if e.ArchiveHidden(kind, id) {
+		return nil, ErrNotFound
+	}
 	if kind == KindRecording {
 		id, _ = RecordingID(id) // the phone's UUID in any case
 	}
@@ -509,7 +544,6 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 	var hub HubTranscript
 	var speakerTurns *SpeakerTurnsFile
 	var raw []byte
-	var err error
 	var project *Project
 	if kind == KindRecording {
 		// Its files with its meeting.json, the hub's transcript and speaker turns, read together: detail.segments is
@@ -593,7 +627,7 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 			}
 			d.Recent = clip(string(raw), recentChars)
 		}
-		if e.recordings == nil { // without the recording module: what waits for it is said, never rewritten
+		if !e.recordingSupplied() { // without the recording module: what waits for it is said, never rewritten
 			if r, ok := e.Store.Recording(id); ok {
 				d.Paused = e.recordingPaused(r)
 			}
@@ -757,7 +791,9 @@ func (e *Engine) applyUserFields(kind, id string, uu UserUpdate) (string, error)
 	u.Profile = nil
 	var tree treeEdit
 	if kind == KindProject {
-		if !uu.replayPrimaryApplied {
+		if uu.createsEntity() {
+			u.Name = oneLine(uu.Name)
+		} else if !uu.replayPrimaryApplied {
 			if err := e.projectSourceUpdate(id, &uu); err != nil {
 				return "", err
 			}
@@ -798,9 +834,10 @@ func (e *Engine) applyUserFields(kind, id string, uu UserUpdate) (string, error)
 		err = e.writeTree(out, tree)
 	}
 	if err == nil && profile != nil && uu.OpID == "" {
-		_, err = e.putProfile(out, UserWriter, profile)
-	} else if err == nil && kind == KindPerson {
-		err = e.writePersonSummary(out)
+		_, err = e.Store.putProfile(out, UserWriter, profile, time.Now())
+	}
+	if err == nil && kind == KindPerson {
+		err = e.savePersonSummary(out, uu.retainSummary)
 	}
 	return out, err
 }
@@ -812,7 +849,7 @@ func (e *Engine) putProfile(pid, writer string, p *PersonProfile) (*PersonProfil
 	if err != nil {
 		return before, err
 	}
-	return before, e.writePersonSummary(pid)
+	return before, e.savePersonSummary(pid, false)
 }
 
 func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer string) (string, error) {
@@ -824,8 +861,47 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 	if keyed {
 		replay.ownedFields = UpdateFields(u)
 	}
+	// Replays use their recorded targets. Extension updates resolve slugs before checking exclusions.
+	linkSlugs := u.Projects
+	if !keyed && writer == UserWriter {
+		linkSlugs = e.liveProjectSlugs(linkSlugs)
+	}
 	switch kind {
 	case KindProject:
+		if uu.createsEntity() {
+			if uu.replayPrimaryApplied {
+				if p, ok := e.Store.Project(id); ok {
+					e.index(KindProject, p.Slug, p.Name, p.Tagging, p.OneLine, p.Updated)
+				}
+				return id, nil
+			}
+			p := &Project{Slug: id, Name: cmp.Or(u.Name, id), Kind: "short", Status: "active", Created: now, Updated: now}
+			if u.Kind == "short" || u.Kind == "long" {
+				p.Kind = u.Kind
+			}
+			if u.Status == "active" || u.Status == "paused" || u.Status == "done" || u.Status == "ignored" {
+				p.Status = u.Status
+			}
+			if u.Goal != "" {
+				p.Goal = oneLine(u.Goal)
+			}
+			if u.MyRole != "" {
+				p.MyRole = oneLine(u.MyRole)
+			}
+			if u.Note != "" {
+				p.Note = oneLine(u.Note)
+			}
+			tagUpdate(u, &p.Tagging)
+			applySensitiveCategories(uu.SensitiveCategories, &p.Tagging)
+			protectUpdate(u, &p.Tagging, le)
+			p.Aliases = addUnique(p.Aliases, u.Aliases...)
+			p.Dirs = addUnique(p.Dirs, u.Dirs...)
+			if _, err := e.Store.createProjectEntity(p, uu.OpID, uu.replayPayload); err != nil {
+				return "", err
+			}
+			e.index(KindProject, p.Slug, p.Name, p.Tagging, p.OneLine, p.Updated)
+			return p.Slug, nil
+		}
 		if u.MergeInto != "" {
 			from, into := e.Store.Project(id)
 			if !into {
@@ -847,10 +923,20 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		if err != nil {
 			return "", err
 		}
+		// A refresh must not turn a non-owner or partitioned edit into shared material.
+		if (uu.LocalOnly || uu.NotOwner) && (u.Log != "" || u.Summary != "") {
+			p.LocalOnly = true
+		}
 		if uu.ProjectMode != nil {
 			p.Mode = *uu.ProjectMode
 			if p.Mode == "full" {
 				p.Mode = ""
+			}
+		}
+		if uu.SummaryPolicy != nil {
+			p.SummaryPolicy = *uu.SummaryPolicy
+			if p.SummaryPolicy == "auto" {
+				p.SummaryPolicy = ""
 			}
 		}
 		if uu.SourceURLs != nil {
@@ -928,11 +1014,11 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			if err := e.Store.appendProjectLog(p.Slug, now, src, u.Log, uu.OpID); err != nil {
 				return "", err
 			}
-			if u.Summary == "" {
+			if u.Summary == "" && p.Live() {
 				p.markDirty()
 			}
 		}
-		if uu.Refresh {
+		if uu.Refresh && p.Live() {
 			// Asked for by the owner or the assistant: the next round rewrites the summary, past the cooldown (pacing.go).
 			p.askRewrite()
 		}
@@ -990,7 +1076,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 	case KindChat:
 		var linked []*Project
 		if !keyed {
-			for _, slug := range u.Projects {
+			for _, slug := range linkSlugs {
 				if pr, ok := e.Store.Project(slug); ok {
 					linked = append(linked, pr)
 				}
@@ -1006,7 +1092,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 				return e.Store.putEntity(KindProject, pr.Slug, pr, &pr.Tagging, true, linkReplay)
 			}
 			if keyed {
-				return e.Store.updateLinkedProjects(u.Projects, true, func(pr *Project) error {
+				return e.Store.updateLinkedProjects(linkSlugs, true, func(pr *Project) error {
 					if err := updateProject(pr); err != nil {
 						return err
 					}
@@ -1097,7 +1183,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 				return "", err
 			}
 			if u.Summary != "" {
-				if err := e.Store.putSummary(KindChat, c.ID, u.Summary, true); err != nil {
+				if err := e.Store.putSummary(KindChat, c.ID, u.Summary, true, writer); err != nil {
 					return "", err
 				}
 			}
@@ -1122,7 +1208,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			return "", ErrNotFound
 		}
 		var linked []string
-		if err := e.Store.updateLinkedProjects(u.Projects, keyed, func(pr *Project) error {
+		if err := e.Store.updateLinkedProjects(linkSlugs, keyed, func(pr *Project) error {
 			pr.People = addUnique(pr.People, p.ID)
 			if u.Lock == nil || *u.Lock {
 				pr.LockedFields = addUnique(pr.LockedFields, "people")
@@ -1231,7 +1317,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		if u.Note != "" {
 			it.Note = oneLine(u.Note)
 		}
-		if err := e.Store.updateLinkedProjects(u.Projects, keyed, func(pr *Project) error {
+		if err := e.Store.updateLinkedProjects(linkSlugs, keyed, func(pr *Project) error {
 			ref := kind + "/" + SafeID(it.ID)
 			pr.Items = addUnique(pr.Items, ref)
 			if u.Lock == nil || *u.Lock {
@@ -1322,7 +1408,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			if err != nil {
 				return "", err
 			}
-			if err := e.Store.writeTopicSummary(t, f.Points); err != nil {
+			if err := e.Store.saveTopicSummary(t, f.Points); err != nil {
 				return "", err
 			}
 		}
@@ -1343,7 +1429,7 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		tagUpdate(u, &r.Tagging)
 		applySensitiveCategories(uu.SensitiveCategories, &r.Tagging)
 		protectUpdate(u, &r.Tagging, le)
-		if err := e.Store.updateLinkedProjects(u.Projects, keyed, func(pr *Project) error {
+		if err := e.Store.updateLinkedProjects(linkSlugs, keyed, func(pr *Project) error {
 			ref := kind + "/" + string(r.ID)
 			pr.Items = addUnique(pr.Items, ref)
 			if u.Lock == nil || *u.Lock {
@@ -1392,6 +1478,17 @@ func (e *Engine) putUserItem(kind, id string, value any, tagging *Tagging, updat
 	return nil
 }
 
+// isExplicitMergedStatusRevive reports whether an update explicitly transitions a merged stub's own status back to a
+// live or ignored status without writing timeline logs, summaries or refresh marks.
+func isExplicitMergedStatusRevive(u UserUpdate) bool {
+	switch u.Status {
+	case "active", "paused", "done", "ignored":
+		return u.Log == "" && !u.Refresh && u.Summary == ""
+	default:
+		return false
+	}
+}
+
 func (e *Engine) projectForUpdate(id string, update UserUpdate, now time.Time) (*Project, error) {
 	name := cmp.Or(update.Name, id)
 	if target := update.projectTarget; target != nil {
@@ -1411,7 +1508,13 @@ func (e *Engine) projectForUpdate(id string, update UserUpdate, now time.Time) (
 		return &Project{Slug: target.Slug, Name: name, Kind: "short", Status: "active", Created: now}, nil
 	}
 	if project, ok := e.Store.Project(id); ok {
-		return project, nil
+		if project.Live() || isExplicitMergedStatusRevive(update) {
+			return project, nil
+		}
+		if live, ok := e.liveProject(id); ok {
+			return live, nil
+		}
+		return nil, fmt.Errorf("%s: %w", id, ErrNotFound)
 	}
 	if project := e.FindProject(id); project != nil {
 		return project, nil
@@ -1419,6 +1522,15 @@ func (e *Engine) projectForUpdate(id string, update UserUpdate, now time.Time) (
 	slug := Slug(name)
 	if slug == "" {
 		return nil, errors.New("a project needs a name")
+	}
+	if existing, ok := e.Store.Project(slug); ok {
+		if !existing.Live() {
+			if live, ok := e.liveProject(slug); ok {
+				return live, nil
+			}
+			return nil, fmt.Errorf("%s: %w", slug, ErrNotFound)
+		}
+		return existing, nil
 	}
 	return &Project{Slug: slug, Name: name, Kind: "short", Status: "active", Created: now}, nil
 }

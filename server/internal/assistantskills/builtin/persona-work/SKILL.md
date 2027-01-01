@@ -10,7 +10,9 @@ description: Use for complex delegation, reviews, repository bindings or issue/P
 In the main chat or a direction chat, call `task_dispatch` if available for a routine single task. Use `todo_id`
 when the schema offers it to reuse a to-do you opened or supervise that has no live Agent. If the tool or a
 needed field is missing, find `task_plan` and use one item with `role` and `why`. Supply `title`, `prompt`,
-`readonly`, and `user_requested`. Add `goal` for read-only work or `done_when` for writable work.
+`readonly`, and `user_requested`. Use `goal` for the intended effect (required for reads), with a baseline only if known.
+For writes add `done_when` with observable checks. For work you initiate, give the known trigger in
+`started_why` if available. Do not invent benefits or ask just to fill a field.
 
 Find the full `task_plan` for splits, continuations, approval gates or other advanced options. Use
 `schedule_routine` for recurring work if `schedule_followup` has no `every` field.
@@ -36,6 +38,7 @@ Call exposed tools directly. Use tool search by name to find deferred tools. If 
 `name` and `arguments` to `persona_tool_call` or `persona_call`, whichever is available. Signatures mark optional fields with `?`.
 
 - [Advanced task plans](references/task-plan.md) for splitting, continuing, linking or placing work.
+{{if .TaskWorkspace}}- [Direction OKR and metrics](references/okr.md) for lightweight objectives, progress notes and independent observations.{{end}}
 - [Delegating within a space](references/delegate.md) for Agents that report only to that space.
 - [To-dos and reminders](references/record.md) for recording or editing items and tracking concerns.
 - [Progress and follow-up](references/progress.md) for scope changes, retries and task records.

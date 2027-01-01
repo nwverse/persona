@@ -8,14 +8,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,7 +39,7 @@ func orDash(s string) string {
 // and fleet_events.go call it. The tools hold no state, so each call makes them on the Service, a Service a test builds
 // as a literal too.
 func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	return kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithCallerAuthority(kbToolsHost{s})).Tool(ctx, name, args)
+	return kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithSessionPlaces(s.memorySessionPlaces), kbtools.WithCallerAuthority(kbToolsHost{s}), kbtools.WithTodoStoreIf(s.memoryApplicabilityOn(ctx), s.store())).Tool(ctx, name, args)
 }
 
 // kbToolsHost is the kb tools' Host: the Service it forwards to, held in a field (platform_host.go says why). It
@@ -143,7 +145,7 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		if in, watch := parkWatchReviewInput(ix); watch {
 			return s.answerParkWatchCard(ctx, self, ix, in, a.Machine, a.SessionID, a.Allow, a.Reason)
 		}
-		todo, routed := s.routedTo(ix.ID, self, s.isMain(ctx, self))
+		todo, routed := s.fleet.cards.AnswersFrom(ix.ID, self, s.isMain(ctx, self))
 
 		// The durable route is the reviewer's authority. activeInternalCard is the routing-time classification and can
 		// be false at answer time for a scheduled routine's own Assistant conversation even though the route still
@@ -206,7 +208,7 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 			}
 			resolution := proto.Resolution{Answers: answers, AnsweredBy: proto.AnsweredByAssistant, Reason: a.Reason}
 			cardreceipt.StampAttribution(s.lang(ctx), cardreceipt.KindQuestion, actor, &resolution)
-			sent, err := s.resolveAttributed(ctx, ix, resolution, false, true)
+			sent, err := s.resolveAttributed(ctx, ix, resolution, false, true, s.handedTo(self))
 			if err != nil {
 				return "", err
 			}
@@ -256,7 +258,7 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 	if c.Assistant || c.SessionID == self {
 		// The card may already be gone because the user resolved it. Say so, with the result, instead of telling the
 		// reviewer that only the user can answer it.
-		if err := s.reviewerClosedCard(strings.TrimSpace(a.InteractionID)); err != nil {
+		if err := s.reviewerClosedCard(ctx, strings.TrimSpace(a.InteractionID)); err != nil {
 			return "", err
 		}
 		return "", errors.New("that interaction belongs to an assistant conversation; only the user answers it")
@@ -264,14 +266,13 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 	id := strings.TrimSpace(a.InteractionID)
 	var got struct {
 		Interaction proto.Interaction `json:"interaction"`
-		OK          bool              `json:"ok"`
-		Status      string            `json:"status"`
+		assistantwire.InteractionResolveReceipt
 	}
 	if err := s.appCall(ctx, AppInteractions, assistantwire.InteractionsGet, map[string]any{"interaction_id": id}, &got); err != nil {
 		return "", err
 	}
 	if !got.OK {
-		return "", interactionEnded(id, got.Status)
+		return "", interactionEnded(id, got.ToolStatus())
 	}
 	ix := got.Interaction
 	approval := ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan
@@ -314,7 +315,7 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		return "", err
 	}
 	// A card handed to this conversation before the user (ask_route.go): its answer is the task's decision.
-	todo, routed := s.routedTo(ix.ID, self, s.isMain(ctx, self))
+	todo, routed := s.fleet.cards.AnswersFrom(ix.ID, self, s.isMain(ctx, self))
 	var res struct {
 		OK              bool   `json:"ok"`
 		Status          string `json:"status"`
@@ -354,14 +355,15 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 // that it was handed to (or the main conversation) may allow or deny it. Denial executes nothing; only allowing one
 // that is the user's alone (userApproval) is refused for ask_escalate.
 func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.Interaction, allow *bool, reason string) (string, error) {
-	todo, routed := s.routedTo(ix.ID, self, s.isMain(ctx, self))
-	if routed && s.agentCardsToOwner(ctx) {
+	todo, routed := s.fleet.cards.AnswersFrom(ix.ID, self, s.isMain(ctx, self))
+	if routed && effectiveCardsToOwner(ctx, s) {
 		if dispatch := s.cardDispatch(ctx, ix); dispatch != "" && dispatch != ix.SessionID {
 			routed = false
 		}
 	}
-	if !routed && allow != nil && !*allow && s.chainDeclines(ctx, ix, self) {
-		routed = true // M1: any rung of its chain may deny the owner's own card; only the owner allows it
+	handed := s.handedTo(self)
+	if allow != nil && !*allow && s.chainDeclines(ctx, ix, self) {
+		routed, handed = true, cardbook.Handed{} // M1: any rung of its chain may deny the owner's own card, wherever it waits; only the owner allows it
 	}
 	if !routed {
 		return "", fmt.Errorf("interaction %s is a %s (approval) that was not handed to you as its task's supervisor: only the user can answer it in the app", ix.ID, ix.Kind)
@@ -389,9 +391,9 @@ func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.
 		}
 	}
 	reason = clip(oneLine(reason), 120)
-	attributionSent, err := s.answeredApproval(ctx, todo, self, ix, *allow, reason)
+	attributionSent, err := s.answeredApproval(ctx, todo, self, ix, *allow, handed, reason)
 	if err != nil {
-		if errors.Is(err, errNotPending) {
+		if errors.Is(err, cardanswer.ErrNotPending) {
 			return "", interactionEnded(ix.ID, s.endedStatus(ctx, ix.ID, err))
 		}
 		return "", err
@@ -401,14 +403,14 @@ func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.
 
 // answerScreenCard is interaction_answer on terminal dialog ix (a screen card): only the conversation supervising its
 // task that it was handed to (or the main conversation) may pick its option, as it allows a permission
-// (answerApprovalCard), and not one that is the user's (userScreen). The option is named as a question's is (answers:
+// (answerApprovalCard), and not one that is the user's (ownercard.Screen). The option is named as a question's is (answers:
 // the dialog's question → an option's label, or its number), or with allow for a yes/no dialog (its first option
 // starting "Yes", or "No").
 func (s *Service) answerScreenCard(ctx context.Context, self string, ix proto.Interaction, answers json.RawMessage, allow *bool, reason string) (string, error) {
 	if held, ok := s.pendingIx(ix.ID); ok && held.Dialog != nil {
 		ix.Dialog = held.Dialog // the dialog as the card read it, its revision the node checks before any key
 	}
-	todo, routed := s.routedTo(ix.ID, self, s.isMain(ctx, self))
+	todo, routed := s.fleet.cards.AnswersFrom(ix.ID, self, s.isMain(ctx, self))
 	if !routed || !supervisedScreen(ix) {
 		return "", fmt.Errorf("interaction %s is a screen (a terminal dialog) that was not handed to you as its task's supervisor: only the user can answer it in the app", ix.ID)
 	}
@@ -421,7 +423,7 @@ func (s *Service) answerScreenCard(ctx context.Context, self string, ix proto.In
 	}
 	reason = clip(oneLine(reason), 120)
 	if err := s.answeredScreen(ctx, todo, self, ix, picked, reason); err != nil {
-		if errors.Is(err, errNotPending) {
+		if errors.Is(err, cardanswer.ErrNotPending) {
 			return "", interactionEnded(ix.ID, s.endedStatus(ctx, ix.ID, err))
 		}
 		return "", err
@@ -433,7 +435,7 @@ func (s *Service) answerScreenCard(ctx context.Context, self string, ix proto.In
 // A user resolution names the user and the result. Any other recorded ending uses
 // interactionEnded. nil when the history has no ending, so a still-pending card keeps
 // the assistant-conversation refusal.
-func (s *Service) reviewerClosedCard(id string) error {
+func (s *Service) reviewerClosedCard(ctx context.Context, id string) error {
 	status, res, ended := s.outcome(id)
 	if !ended {
 		return nil
@@ -441,7 +443,7 @@ func (s *Service) reviewerClosedCard(id string) error {
 	if status == "resolved" && res.AnsweredBy == "" && !res.Dismiss && !res.Cancel {
 		return fmt.Errorf("interaction %s was already handled by the user: %s", id, cardpolicy.UserHandledResult(res))
 	}
-	return interactionEnded(id, status)
+	return interactionEnded(id, s.interactionOutcome(ctx, id))
 }
 
 var (
@@ -453,14 +455,6 @@ var (
 )
 
 // ---- inbox_draft (prompts/mcp/inbox) ----
-
-// placeholderRE: a blank a draft leaves for the user to fill in — text in full-width lenticular brackets, {{…}}.
-var placeholderRE = lazyre.New(`【[^】\n]*】|\{\{[^}\n]*\}\}`)
-
-// draftPlaceholder is the first blank in a draft left to fill in; empty when it has none.
-func draftPlaceholder(text string) string {
-	return placeholderRE.FindString(text)
-}
 
 // toolInboxDraft gives the inbox the draft of the AI twin working in conversation self (docs/assistant/inbox.md, inboxDraft):
 // it waits on the item for the user to send.
@@ -474,7 +468,7 @@ func (s *Service) toolInboxDraft(ctx context.Context, self string, args json.Raw
 		return "", errors.New("text is required")
 	}
 	// The user sends it with one tap: a blank left to fill in (a bracketed "by what time") would go out as it is.
-	if p := draftPlaceholder(a.Text); p != "" {
+	if p := outboundtext.DraftPlaceholder(a.Text); p != "" {
 		return "", fmt.Errorf("the draft leaves %s to fill in, and it goes out as it is: leave out what you could not find (say so in note) and submit again", p)
 	}
 	itemID, refused, err := s.inboxDraft(ctx, self, strings.TrimSpace(a.Text), clip(strings.TrimSpace(a.Note), 600), a.Changes, a.ProcessingTurn)

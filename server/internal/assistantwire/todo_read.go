@@ -16,7 +16,8 @@ type TodoLifecycle struct {
 	// their local rule when absent.
 	Freshness TodoFreshnessGroup `json:"freshness,omitempty"`
 	// FreshnessReason is the stable reason code behind Freshness.
-	FreshnessReason string `json:"freshness_reason,omitempty"`
+	FreshnessReason    string    `json:"freshness_reason,omitempty"`
+	FreshnessCheckedAt time.Time `json:"freshness_checked_at,omitzero"`
 }
 
 // SetLifecycleSignals applies the shared LifecycleRows projection; it satisfies overviewdigest.LifecycleSink.
@@ -49,4 +50,6 @@ type TodoDisplayState struct {
 	WaitSource     string
 	WaitReference  string
 	WakeAt         time.Time
+	// StateRevision carries the authoritative persisted todos.state_revision observed alongside the canonical axes.
+	StateRevision int64
 }

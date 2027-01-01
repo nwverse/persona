@@ -47,8 +47,8 @@ this README says so.
 
 ## Checks
 
-- Hub: `cd server/extensions/recording && go test ./minutesalgo/...`
-  (`server/extensions/recording/minutesalgo/minutes_b2c_test.go`; the rules in `server/extensions/recording/minutesalgo/overview.go`).
+- Hub: `cd extensions/recording && go test ./internal/recording/minutesalgo/...`
+  (`extensions/recording/internal/recording/minutesalgo/minutes_b2c_test.go`; the rules in `extensions/recording/internal/recording/minutesalgo/overview.go`).
   `TestMinutesOverviewFixture` cleans each overview as the clients do and compares the segments and the layout, and
   renders the Markdown of the cases that have one; `TestMinutesOverview` has a model's answer in the summary card's
   shape written as minutes and compares them with `rich`, overview, legacy lists and Markdown.

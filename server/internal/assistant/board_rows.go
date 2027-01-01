@@ -8,12 +8,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The rows of what waits for the owner and their wait wording, shared by the briefing, the acceptance asks and the standing board (moved out of feishu_board.go, #13404).
@@ -29,13 +35,16 @@ const (
 
 // boardRow is one thing waiting for the owner.
 type boardRow struct {
-	blocking bool // an Agent (or the main conversation) is held up by it; a to-do waiting to be verified is not
-	waited   time.Duration
-	id       string // breaks a tie
-	summary  string
-	from     string
-	link     string
-	nudged   bool // the bot nudged under its card in the chat (the lark module's nudge.go, #6084)
+	depth      string
+	urgent     bool
+	linkedTodo wireids.TodoID
+	blocking   bool // an Agent (or the main conversation) is held up by it; a to-do waiting to be verified is not
+	waited     time.Duration
+	id         string // breaks a tie
+	summary    string
+	from       string
+	link       string
+	nudged     bool // the bot nudged under its card in the chat (the lark module's nudge.go, #6084)
 	// machine and session are the chat a card or a question that can wait came from, empty when it came from none; the
 	// apps open it from the brief item (briefingadapt/feed.go).
 	machine, session string
@@ -50,14 +59,14 @@ type boardRow struct {
 func (s *Service) boardRows(ctx context.Context, l i18n.Lang, web string, now time.Time) []boardRow {
 	var rows []boardRow
 	for _, ix := range s.visiblePendingInteractions() {
-		if s.interactionEnded(ix.ID) { // over, though its entry is still being taken away
+		if s.channels().Over(ix.ID) { // over, though its entry is still being taken away
 			continue
 		}
 		link := web
 		if ix.SessionID != "" {
 			link = sessionLink(web, ix.MachineID, ix.SessionID, s.sessionAssistantLocal(ix.MachineID, ix.SessionID))
 		}
-		rows = append(rows, boardRow{blocking: true, waited: boardWaited(now, ix.CreatedAt), id: ix.ID,
+		rows = append(rows, boardRow{depth: askround.Depth(ix), urgent: cardPushLevel(ix) == assistantwire.LevelP0, linkedTodo: wireids.TodoID(ix.TodoID), blocking: true, waited: boardWaited(now, ix.CreatedAt), id: ix.ID,
 			summary: boardSummary(l, ix), from: s.boardFrom(l, ix.MachineID, ix.SessionID, ix.SessionTitle), link: link, nudged: s.larkModule().CardNudged(ix.ID),
 			machine: ix.MachineID, session: ix.SessionID})
 	}
@@ -68,7 +77,7 @@ func (s *Service) boardRows(ctx context.Context, l i18n.Lang, web string, now ti
 			summary = i18n.T(l, "assistant-feishu_cards.board_verdict", i18n.Args{"title": clip(oneLine(a.title), 40), "verdict": verdict})
 		}
 		detail, evidence := a.verificationDetails(web, verdict)
-		rows = append(rows, boardRow{detail: detail, evidenceLink: evidence, waited: boardWaited(now, a.since), id: a.todo, summary: summary,
+		rows = append(rows, boardRow{depth: a.ask.Depth, urgent: a.ask.IsDecision() && decisionPushLevel(a.ask.WhyOwner) == assistantwire.LevelP0, linkedTodo: wireids.TodoID(a.todo), detail: detail, evidenceLink: evidence, waited: boardWaited(now, a.since), id: a.todo, summary: summary,
 			from: s.boardFrom(l, a.machine, a.session, ""), link: todoLink(web, a.todo), asked: a.since})
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
@@ -127,9 +136,9 @@ func boardWait(l i18n.Lang, d time.Duration) string { return briefingadapt.WaitD
 type awaitingAccept struct {
 	todo, title, machine, session string
 	since                         time.Time
-	ask                           acceptAsk     // its verdict for a conclusion's row (conclusion.go)
-	review                        *TaskReview   // active accepted review for owner verification
-	delivery                      *TodoDelivery // effective delivery state (currentDelivery)
+	ask                           acceptance.Ask       // its verdict for a conclusion's row (conclusion.go)
+	review                        *TaskReview          // active accepted review for owner verification
+	delivery                      *stages.TodoDelivery // effective delivery state (currentDelivery)
 }
 
 // awaitingAcceptance are the to-dos whose "Please verify" ask is up (with a card or without, NoCard) and not passed: the ones that can still be passed
@@ -149,38 +158,21 @@ func (s *Service) acceptanceRounds(ctx context.Context, includeReturned bool) []
 // acceptanceRoundsOf: keepBlocked keeps a round whose recorded answer the Agent's computer refused open (answerBlocked,
 // #25490), for the owner's own lists only: no reminder, board, briefing or default takes it up again.
 func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, ids map[string]bool, keepBlocked bool) []awaitingAccept {
-	b := &s.accept
-	b.mu.Lock()
-	if !s.loadAcceptLocked(ctx) {
-		b.mu.Unlock()
+	asks, readable := s.accept.Waiting(ctx, ids, keepBlocked)
+	if !readable {
 		rejectTodoListCache(ctx)
 		return nil
 	}
-	asks := map[string]acceptAsk{}
-	add := func(id string, a *acceptAsk) {
-		if a != nil && !a.AskedAt.IsZero() && (a.AcceptedAt.IsZero() || keepBlocked && answerBlocked(a)) {
-			asks[id] = *a
-		}
-	}
-	if ids == nil {
-		for id, a := range b.asks {
-			add(id, a)
-		}
-	} else {
-		for id := range ids {
-			add(id, b.asks[id])
-		}
-	}
-	b.mu.Unlock()
-	policy := s.settings(ctx).OrchestrationPolicy
+	policy := s.settings(ctx).Permissions.SavedPolicy()
+	list := acceptance.CacheSessionAliases(func(m string) ([]proto.Session, bool) { return completeDecisionSessions(ctx, s, m) })
 	var out []awaitingAccept
 	for id, a := range asks {
 		t, ok := s.todoNow(id)
-		if !ok || !acceptRoundWaits(&a, t, includeReturned, policy) && !(answerBlocked(&a) && t.DoneAt == nil && !acceptAskStale(&a, t)) {
+		if !ok || !a.Waits(taskFacts(t), policy, includeReturned) && !a.BlockedWaits(acceptance.WithLiveAliases(taskFacts(t), &a, list)) {
 			continue
 		}
 		var review *TaskReview
-		if r := triageLatestReview(t.Supervision); t.Supervision.state(t) == reviewUserCheck && r != nil && r.Verdict == reviewAccepted {
+		if r := triageLatestReview(t.Supervision); t.Supervision.StateOf(t) == todobook.ReviewUserCheck && r != nil && r.Verdict == todobook.ReviewAccepted {
 			review = r
 		}
 		out = append(out, awaitingAccept{review: review, todo: id, title: t.Title, machine: a.MachineID, session: a.SessionID, since: a.AskedAt, ask: a, delivery: currentDelivery(t)})
@@ -192,12 +184,6 @@ func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, 
 		return strings.Compare(x.todo, y.todo)
 	})
 	return out
-}
-
-// acceptRoundWaits applies the same lifecycle rules to current lists and historical brief actions.
-func acceptRoundWaits(a *acceptAsk, t Todo, includeReturned bool, policy string) bool {
-	return !acceptAskEndedForPolicy(a, t, policy) && !acceptAskStale(a, t) &&
-		(includeReturned || a.RecheckAt.IsZero() && !ownerDecisionReturned(t.Supervision))
 }
 
 // boardRowMarkdown is one row: its number and what it is, then how long it has waited, whether it was nudged, who asked and a link.

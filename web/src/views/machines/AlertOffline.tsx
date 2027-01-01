@@ -7,7 +7,7 @@ import { lazy, Suspense, useState } from "react";
 import { t } from "../../i18n";
 import { machineErrorText } from "../../lib/add-computer";
 import type { OfflineReason } from "../../lib/machine-alerts";
-import { bindingOf, useCloudStore } from "../../lib/cloud-hosts";
+import { bindingOf, readBinding, useCloudStore } from "../../lib/cloud-hosts";
 import { machineDeployment } from "../../lib/machine-deploy";
 import { classifyConnection } from "../../lib/node-health";
 import { relativeTime } from "../../lib/relative-time";
@@ -32,7 +32,7 @@ export function OfflineSection({ machine, reason, onReconnect, onRedeploy, onHan
   const [details, setDetails] = useState(false);
   const [busy, setBusy] = useState(false);
   const failure = classifyConnection({ ...machine, online: false });
-  const title = machineErrorText(machine.error_code) || failure?.title || t("machines-alerts.offline_unknown");
+  const title = machineErrorText(machine.error_code, machine) || failure?.title || t("machines-alerts.offline_unknown");
   const seen = relativeTime(machine.last_seen);
   const deployment = machineDeployment(machine);
   const version = reason === "version" || reason === "node_outdated";
@@ -40,7 +40,8 @@ export function OfflineSection({ machine, reason, onReconnect, onRedeploy, onHan
   const reconnect = async () => {
     setBusy(true);
     try {
-      await onReconnect(machine.id);
+      // pressed before the bindings were read: a rented computer's cloud panel takes this button's place instead
+      if (!(await readBinding(machine.id))) await onReconnect(machine.id);
     } finally {
       setBusy(false);
     }

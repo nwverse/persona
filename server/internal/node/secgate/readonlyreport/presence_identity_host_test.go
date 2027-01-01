@@ -3,6 +3,7 @@ package readonlyreport
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -22,11 +23,11 @@ func TestDiscoveryDropsFoldingAndKeepsAllowlist(t *testing.T) {
 		},
 	}
 	h.presence = readyPresence(map[string]string{testPane: testSess1}, map[string]host.Agent{testSess1: codexAgent(testPane, testSess1)})
-	token, err := h.reg.Issue(peerBinary, h.presence)
+	token, err := h.reg.Issue(peerBinary)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.reg.Bind(token, testPane, testSess1, false)
+	h.reg.bind(token, testPane, testSess1, false, 0)
 	reply, ok := HandleRPC(context.Background(), NewRPCRequest("mcp.tools", "", token, nil, nil, false, ""), h).(assistantwire.MCPLocalToolsReply)
 	if !ok || reply.Folding || reply.SOTASurface || len(reply.Tools) != 2 || reply.Tools[0].DeferLoading || reply.Tools[1].DeferLoading {
 		t.Fatalf("discovery reply = %+v", reply)
@@ -45,12 +46,12 @@ func TestPresenceNormalizesIdentityAndWaitingRows(t *testing.T) {
 		}
 		return a.SessionID()
 	}
-	p := BuildPresence(panes, nil, map[string]host.Agent{public: agent}, nil, true).WithCodexIdentity(resolve)
+	p := resolvedBy(BuildPresence(panes, nil, map[string]host.Agent{public: agent}, nil, true), resolve)
 	if !SessionLive(public, pane, p) {
 		t.Fatal("normalized non-default Codex home identity was treated as another session")
 	}
 	other := codexAgent(pane, otherUUID)
-	if SessionLive(public, pane, BuildPresence(panes, nil, map[string]host.Agent{otherUUID: other}, nil, true).WithCodexIdentity(resolve)) {
+	if SessionLive(public, pane, resolvedBy(BuildPresence(panes, nil, map[string]host.Agent{otherUUID: other}, nil, true), resolve)) {
 		t.Fatal("true session switch kept the old grant live")
 	}
 	waiting := BuildPresence(map[string]string{pane: waitIDVal}, nil,
@@ -58,7 +59,7 @@ func TestPresenceNormalizesIdentityAndWaitingRows(t *testing.T) {
 	if SessionLive(waitIDVal, pane, waiting) {
 		t.Fatal("placeholder without waiting row kept liveness")
 	}
-	withWait := BuildPresenceWithWaiting(map[string]string{pane: waitIDVal}, map[string]host.Agent{waitIDVal: {Agent: "codex", PaneID: pane}}, nil, func(string) string { return waitIDVal }, true)
+	withWait := BuildPresenceWithWaiting(func(string) string { return waitIDVal }, map[string]host.Agent{waitIDVal: {Agent: "codex", PaneID: pane}}, nil, func(string) string { return waitIDVal }, true)
 	if !SessionLive(waitIDVal, pane, withWait) || SessionLive(testSess1, pane, withWait) {
 		t.Fatal("waiting placeholder liveness mismatch")
 	}
@@ -67,18 +68,16 @@ func TestPresenceNormalizesIdentityAndWaitingRows(t *testing.T) {
 func TestPerHostReadinessKeepsUnobservedHostGrant(t *testing.T) {
 	const herdrPane, orcaPane = "w1:p2", "orca:t1:l1"
 	reg := New()
-	all := BuildPresence(map[string]string{herdrPane: testSess1, orcaPane: testSess2},
-		nil, map[string]host.Agent{testSess1: codexAgent(herdrPane, testSess1), testSess2: codexAgent(orcaPane, testSess2)}, nil, true)
-	tokA, err := reg.Issue(peerBinary, all)
+	tokA, err := reg.Issue(peerBinary)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tokB, err := reg.Issue(peerBinary, all)
+	tokB, err := reg.Issue(peerBinary)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reg.Bind(tokA, herdrPane, testSess1, false)
-	reg.Bind(tokB, orcaPane, testSess2, false)
+	reg.bind(tokA, herdrPane, testSess1, false, 0)
+	reg.bind(tokB, orcaPane, testSess2, false, 0)
 	partial := BuildPresence(map[string]string{herdrPane: testSess1, orcaPane: testSess2},
 		nil, map[string]host.Agent{testSess1: codexAgent(herdrPane, testSess1)}, nil, true).
 		WithHostReadiness(func(pane string) bool { return host.ParsePane(pane).Kind == host.Herdr })
@@ -88,7 +87,7 @@ func TestPerHostReadinessKeepsUnobservedHostGrant(t *testing.T) {
 	if _, status := reg.Check(tokB, partial); status != StatusPending || !reg.Has(tokB) {
 		t.Fatalf("unobserved host grant status = %s has=%v", status, reg.Has(tokB))
 	}
-	reg.Prune(partial)
+	reg.Prune(partial, nil)
 	if !reg.Has(tokB) {
 		t.Fatal("Prune revoked a grant while its terminal host was unobserved")
 	}
@@ -145,22 +144,32 @@ func (h hostStub) Kind() string { return h.kind }
 
 func TestNodeReadinessPerHostPartialSnapshot(t *testing.T) {
 	const herdrPane, orcaPane = "w1:p2", "orca:t1:l1"
-	panes := map[string]string{herdrPane: testSess1, orcaPane: testSess2}
+	bound := func(pane string) string { return map[string]string{herdrPane: testSess1, orcaPane: testSess2}[pane] }
 	agents := map[string]host.Agent{testSess1: codexAgent(herdrPane, testSess1), testSess2: codexAgent(orcaPane, testSess2)}
 	registry := host.NewRegistry(hostStub{kind: host.Herdr}, hostStub{kind: host.Orca})
-	partial := BuildPresenceWithWaiting(panes, agents, nil, nil, false).
-		WithNodeReadiness(false, nil, 1, 0, 0, map[string][]host.Agent{host.Herdr: {}}, registry)
+	partial := BuildPresenceWithWaiting(bound, agents, nil, nil, false).
+		WithNodeReadiness(false, nil, 1, 0, 0, true, answeredBy(host.Herdr), registry)
 	if !partial.ReadyFor(herdrPane) || partial.ReadyFor(orcaPane) {
 		t.Fatalf("partial snapshot readiness herdr=%v orca=%v", partial.ReadyFor(herdrPane), partial.ReadyFor(orcaPane))
 	}
-	recovered := BuildPresenceWithWaiting(panes, agents, nil, nil, false).
-		WithNodeReadiness(false, nil, 1, 0, 0, map[string][]host.Agent{host.Herdr: {}, host.Orca: {}}, registry)
+	recovered := BuildPresenceWithWaiting(bound, agents, nil, nil, false).
+		WithNodeReadiness(false, nil, 1, 0, 0, true, answeredBy(host.Herdr, host.Orca), registry)
 	if !recovered.ReadyFor(orcaPane) {
 		t.Fatal("recovered host not ready")
 	}
-	removed := BuildPresenceWithWaiting(panes, agents, nil, nil, false).
-		WithNodeReadiness(false, nil, 1, 0, 0, map[string][]host.Agent{host.Herdr: {}}, host.NewRegistry(hostStub{kind: host.Herdr}))
+	removed := BuildPresenceWithWaiting(bound, agents, nil, nil, false).
+		WithNodeReadiness(false, nil, 1, 0, 0, true, answeredBy(host.Herdr), host.NewRegistry(hostStub{kind: host.Herdr}))
 	if !removed.ReadyFor(orcaPane) {
 		t.Fatal("removed host should be judged rather than left pending")
 	}
+}
+
+// resolvedBy is p with every Codex row resolved by resolve.
+func resolvedBy(p Presence, resolve func(id string, a host.Agent) string) Presence {
+	p.codexIdentity = func(id string, a host.Agent) (string, bool) { return resolve(id, a), true }
+	return p
+}
+
+func answeredBy(kinds ...string) func(kind string) bool {
+	return func(kind string) bool { return slices.Contains(kinds, kind) }
 }

@@ -108,8 +108,8 @@ func topicContextFixture(t *testing.T, locale string) (*Service, *fakeHub, *fake
 		Leaders:                       []string{"lead-chat"},
 		BackgroundSupervisor:          "bg-chat",
 		BackgroundSupervisorMachineID: "server",
-		ConversationTopicsContext:     new(true), // these tests cover the opt-in behaviour (#24589)
 	}
+	f.settings.Topics.Turn(topics.ContextKey, true) // these tests cover the opt-in behaviour (#24589)
 	f.setSessions("server",
 		proto.Session{MachineID: "server", SessionID: "main-chat", Assistant: true, Cwd: "/home/u/.persona/assistant"},
 		proto.Session{MachineID: "server", SessionID: "lead-chat", Assistant: true, Cwd: "/home/u/.persona/assistant"},
@@ -124,10 +124,7 @@ func topicContextFixture(t *testing.T, locale string) (*Service, *fakeHub, *fake
 		boards:   map[db.AssistantConversationTopicKey]*db.AssistantConversationTopicSnapshot{},
 	}
 	s := newServiceOn(t, f, st)
-	s.live.mu.Lock()
-	s.live.snap = &prompts.Snapshot{Now: time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC), Zone: "UTC"}
-	s.live.at = time.Now()
-	s.live.mu.Unlock()
+	s.live.cache.Publish(&prompts.Snapshot{Now: time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC), Zone: "UTC"}, nil, false, 0, time.Now())
 	return s, f, st
 }
 
@@ -156,11 +153,10 @@ func TestConversationTopicsContextEmptyAndDeletedZeroCost(t *testing.T) {
 
 	// 1. Store without conversationTopicContextStore emits nothing.
 	fPlain := newFakeHub().withMachine()
-	fPlain.settings = &Settings{MachineID: "server", Main: "main-chat", ConversationTopicsContext: new(true)}
+	fPlain.settings = &Settings{MachineID: "server", Main: "main-chat"}
+	fPlain.settings.Topics.Turn(topics.ContextKey, true)
 	sPlain := newServiceOn(t, fPlain, &memStore{})
-	sPlain.live.mu.Lock()
-	sPlain.live.snap, sPlain.live.at = &prompts.Snapshot{Now: time.Now(), Zone: "UTC"}, time.Now()
-	sPlain.live.mu.Unlock()
+	sPlain.live.cache.Publish(&prompts.Snapshot{Now: time.Now(), Zone: "UTC"}, nil, false, 0, time.Now())
 	if sec := sPlain.topics().Section(ctx, "server", "main-chat", ""); sec != "" {
 		t.Fatalf("incapable store must emit empty section, got %q", sec)
 	}
@@ -524,7 +520,12 @@ func TestConversationTopicsContextSettingGatesInjection(t *testing.T) {
 		value *bool
 	}{{"unset", nil}, {"false", new(false)}, {"true", new(true)}} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSettings(t, s, func(v *Settings) { v.ConversationTopicsContext = tc.value })
+			setSettings(t, s, func(v *Settings) {
+				v.Topics = topics.TopicSettings{}
+				if tc.value != nil {
+					v.Topics.Turn(topics.ContextKey, *tc.value)
+				}
+			})
 			want := tc.value != nil && *tc.value
 			p := ContextParams{MachineID: "server", SessionID: "main-chat"}
 			text := s.Context(ctx, p).Text

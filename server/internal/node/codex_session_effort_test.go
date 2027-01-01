@@ -26,11 +26,9 @@ func TestCodexSessionEffortDoesNotFollowComputerDefault(t *testing.T) {
 				`{"timestamp":"2026-11-13T12:00:00Z","type":"turn_context","payload":{"model":"gpt-test","effort":"high"}}`,
 				`{"timestamp":"2026-11-13T12:01:00Z","type":"turn_context","payload":{"model":"gpt-test","effort":"max"}}`)
 			rollout := filepath.Join(n.home, ".codex", "sessions", now.Format("2006/01/02"), "rollout-"+now.Format("2006-01-02T15-04-05")+"-"+id+".jsonl")
-			n.registerCodex(filepath.Join(n.home, ".codex"), id, rollout)
+			n.codexPool.Register(filepath.Join(n.home, ".codex"), id, rollout)
 			if terminal {
-				n.mu.Lock()
-				n.agents[id] = host.Agent{Agent: "codex", PaneID: "w1:p1", AgentStatus: proto.StatusIdle}
-				n.mu.Unlock()
+				seedLiveAgent(n, id, host.Agent{Agent: "codex", PaneID: "w1:p1", AgentStatus: proto.StatusIdle})
 			}
 			s := paneRow(t, n, id)
 			if s.Effort != "max" || len(s.Efforts) != 0 {
@@ -46,22 +44,6 @@ func TestCodexSessionEffortDoesNotFollowComputerDefault(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestCodexRecordedEffortPrecedesModelDefault(t *testing.T) {
-	n := remoteTestNode(t)
-	c := &codexRemote{models: map[string]codexModelEfforts{"gpt-test": {def: "low"}}}
-	thread := remoteThread{model: "gpt-test"}
-	if got := n.codexEffortNow("session", c, thread, "max"); got != "max" {
-		t.Fatalf("recorded session effort replaced by model default: %q", got)
-	}
-	if got := n.codexEffortNow("session", c, thread, ""); got != "low" {
-		t.Fatalf("a thread without recorded effort lost its known model default: %q", got)
-	}
-	thread.effort = "high"
-	if got := n.codexEffortNow("session", c, thread, "max"); got != "high" {
-		t.Fatalf("explicit live thread settings must still win: %q", got)
 	}
 }
 
@@ -83,7 +65,7 @@ func TestCodexSessionEffortBeyondQuickTail(t *testing.T) {
 	}
 	writeRollout(t, n.home, id, n.home, now, now, events...)
 	rollout := filepath.Join(n.home, ".codex", "sessions", now.Format("2006/01/02"), "rollout-"+now.Format("2006-01-02T15-04-05")+"-"+id+".jsonl")
-	n.registerCodex(filepath.Join(n.home, ".codex"), id, rollout)
+	n.codexPool.Register(filepath.Join(n.home, ".codex"), id, rollout)
 	waitFor(t, "latest recorded effort outside the quick tail", func() bool {
 		return n.metaOf(id).effort == "max"
 	})

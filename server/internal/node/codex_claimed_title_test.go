@@ -16,7 +16,8 @@ import (
 // on its stale reported thread: that would list two different conversations under the same current title.
 func TestCodexPaneTitleAlreadyClaimedDoesNotKeepStaleThread(t *testing.T) {
 	n, home := testNode(t)
-	n.metas, n.bgScans, n.panes, n.panePIDs = map[string]quickMeta{}, map[string]*bgScan{}, map[string]string{}, map[string]panePID{}
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.panePIDs = map[string]panePID{}
 	const (
 		reported = "0a000000-0000-4000-8000-000000000051"
 		claimed  = "0a000000-0000-4000-8000-000000000052"
@@ -34,10 +35,10 @@ func TestCodexPaneTitleAlreadyClaimedDoesNotKeepStaleThread(t *testing.T) {
 	resumedPane := host.Agent{Agent: "codex", PaneID: "w4:p2", TabID: "w4:t2", Cwd: cwd, ForegroundCwd: cwd,
 		Title: "Already open | repo", AgentStatus: proto.StatusIdle, AgentSession: &host.AgentSession{Kind: "id", Value: reported}}
 	n.setAgents([]host.Agent{openPane, resumedPane})
-	if a, ok := n.agents[reported]; ok {
-		t.Fatalf("pane whose title names another pane's thread stayed on reported thread %s: %+v; all agents: %+v", reported, a, n.agents)
+	if a, ok := n.panes.View().AgentOK(reported); ok {
+		t.Fatalf("pane whose title names another pane's thread stayed on reported thread %s: %+v; all agents: %+v", reported, a, n.panes.View().AgentsSnapshot())
 	}
-	if a, ok := n.agents[claimed]; !ok || a.PaneID != openPane.PaneID {
-		t.Fatalf("the titled thread lost its original pane: %+v", n.agents)
+	if a, ok := n.panes.View().AgentOK(claimed); !ok || a.PaneID != openPane.PaneID {
+		t.Fatalf("the titled thread lost its original pane: %+v", n.panes.View().AgentsSnapshot())
 	}
 }

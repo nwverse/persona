@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -116,7 +118,7 @@ func TestSwitchIdleWithoutAHerdrServer(t *testing.T) {
 			}
 			stopHerdr(t, n, others...)
 			if tc.last != "" {
-				n.hostAgents = map[string][]host.Agent{host.Herdr: {claudeIn("w1:p1", sidB, tc.last)}}
+				seedHostAnswer(n, host.Herdr, 1, []host.Agent{claudeIn("w1:p1", sidB, tc.last)}, nil)
 			}
 			if pid := os.Getpid(); tc.claude != "" {
 				writeTranscript(t, n.home, cwd, sidA, time.Now(), `{"type":"custom-title","customTitle":"x"}`)
@@ -132,19 +134,60 @@ func TestSwitchIdleWithoutAHerdrServer(t *testing.T) {
 	}
 }
 
+func idleRestartNode(t *testing.T) (*Node, *fakeHerdr, string) {
+	t.Helper()
+	n, f, home := restartedNode(t)
+	resetCodexPool(n)
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	fixtureCodexIndex(n)
+	n.codexPool.Configure(proto.CodexConfig{})
+	n.stateReady, n.runtimes = make(chan struct{}), newRuntimeRegistry()
+	close(n.stateReady)
+	n.eng.botmuxSaid.Store(true)
+	n.resetSignals()
+	return n, f, home
+}
+
 // The check only looks: a session the computer's restart cut off stays as it was listed, and holds nothing back.
 func TestSwitchIdleAfterARestartWithoutHerdr(t *testing.T) {
-	n, _, _ := restartedNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	fixtureCodexIndex(n.codices)
-	n.configureCodex(proto.CodexConfig{})
+	n, _, _ := idleRestartNode(t)
 	stopHerdr(t, n)
 	for range 2 {
 		if !n.verifySwitchIdle(t.Context()) {
 			t.Fatal("not idle")
 		}
 		notInterrupted(t, n, cachedSessions(n), "after the check")
+	}
+}
+
+// #47641: verifySwitchIdle passes when RestartGone is attested, fails closed on scan error, and strips runtime RestartGone.
+func TestVerifySwitchIdleRestartGone(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		asst, corrupt, ok bool
+	}{{"agent", false, false, true}, {"assistant", true, false, true}, {"corrupt fail-closed", false, true, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, f, home := idleRestartNode(t)
+			st := recordtest.Of(n.state, sidA)
+			st.RuntimeAssistant = tc.asst
+			recordtest.Set(n.state, sidA, st)
+			if tc.corrupt {
+				writeFile(t, filepath.Join(mkdir(t, filepath.Join(home, ".claude", "sessions")), "23456.json"), "{corrupt")
+			}
+			f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+			if r := restartRow(t, n, listSessions(t, n)); n.verifySwitchIdle(t.Context()) != tc.ok || r.Status != proto.StatusInterrupted || r.RestartGone() != tc.ok {
+				t.Fatalf("want idle/restart_gone=%t, got status=%q restart_gone=%v", tc.ok, r.Status, r.RestartGone())
+			}
+		})
+	}
+	n, _, _ := idleRestartNode(t)
+	h := n.runtimes.add(newPipeRuntimeConn(t, nil).peer)
+	h.ready = true
+	forged := proto.Session{SessionID: sidA, Status: proto.StatusInterrupted, SourceKind: proto.SourceRuntime}
+	forged.SetRestartGone(true)
+	n.runtimes.setSessions(h, []proto.Session{forged})
+	if got := n.runtimes.appendSessions(nil); len(got) != 1 || got[0].RestartGone() {
+		t.Fatalf("runtime kept RestartGone: %+v", got)
 	}
 }
 
@@ -156,10 +199,10 @@ func TestNoHerdrServerIsNoEvidenceForCleanUp(t *testing.T) {
 	if !n.verifySwitchIdle(t.Context()) {
 		t.Fatal("the idle check does not take it for no terminals")
 	}
-	if err := n.refreshHostInventory(t.Context(), true); err == nil || errors.Is(err, host.ErrNotRunning) {
+	if err := n.RefreshHostInventory(t.Context(), true); err == nil || errors.Is(err, host.ErrNotRunning) {
 		t.Fatalf("the strict inventory: %v, want it refused", err)
 	}
-	if n.workspaceLaunchStopped(t.Context(), cwd, sidA, true) || (localWorkspaceHost{n}).Refresh(t.Context()) == nil {
+	if n.workspaceLaunchStopped(t.Context(), cwd, sidA, true, false) || (localWorkspaceHost{n}).Refresh(t.Context()) == nil {
 		t.Fatal("a launch was called stopped, or a workspace removal went on")
 	}
 	if runtime.GOOS != "linux" {

@@ -184,24 +184,14 @@ func testSOTAThroughAntigravityProxy(t *testing.T, scene toolfold.Scene, lang st
 		names = append(names, tool.Name)
 	}
 	core := toolfold.SOTACoreForScene(scene)
-	// The fixed startup budget (MainSOTABudget, a pinned baseline) admits the core in admission
-	// order. The structured boundary_constraints field added to task_plan in #41147 consumed the
-	// remaining slack, so Main's last core entry stays fold-discoverable rather than advertised;
-	// the set is still byte-for-byte static for the whole session (#41245).
-	budgetFolded := map[toolfold.Scene]map[string]bool{
-		toolfold.SceneMain: {"list_followups": true},
-	}
-	wantCore := slices.DeleteFunc(slices.Clone(core), func(name string) bool {
-		return budgetFolded[scene][name]
-	})
-	slices.Sort(wantCore)
-	wantNames := append(slices.Clone(wantCore), "persona_tools_search", "persona_tool_call")
+	slices.Sort(core)
+	wantNames := append(slices.Clone(core), "persona_tools_search", "persona_tool_call")
 	if total > toolfold.MainSOTABudget || !list.Result.Meta["persona/toolBudgetApplied"] || slices.Contains(names, "task_plan") ||
 		!slices.Equal(names, wantNames) {
 		t.Fatalf("initial budget/list: %d B, got %v, want %v", total, names, wantNames)
 	}
 	for _, name := range core {
-		if !slices.Contains(names, name) && !budgetFolded[scene][name] {
+		if !slices.Contains(names, name) {
 			t.Fatalf("proxy lost core declaration %q", name)
 		}
 	}
@@ -210,8 +200,7 @@ func testSOTAThroughAntigravityProxy(t *testing.T, scene toolfold.Scene, lang st
 			t.Fatalf("default list eagerly loaded %q", name)
 		}
 	}
-	t.Logf("Antigravity startup %d weighted B, %d/%d core + 2 meta, %d budget-folded", total,
-		len(wantCore), len(core), len(core)-len(wantCore))
+	t.Logf("Antigravity startup %d weighted B, %d core + 2 meta", total, len(core))
 	if oversizedPin {
 		send(`{"jsonrpc":"2.0","method":"tools/call","id":9,"params":{"name":"persona_tools_search","arguments":{"names":["fixture_oversized_pin"],"compact":true}}}`)
 		result := read()
@@ -242,11 +231,11 @@ func testSOTAThroughAntigravityProxy(t *testing.T, scene toolfold.Scene, lang st
 	_ = json.Unmarshal(toolschema.Portable(prompts.RoleDispatchTool("task_plan", lang).InputSchema), &expected)
 	taskFields := typed["properties"].(map[string]any)["tasks"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
 	fields := len(taskFields) + len(typed["properties"].(map[string]any))
-	// Count both agent_notes in each task and preview_parents at the top level, plus role_pipeline, read_scopes
-	// and runtime (#35061) and boundary_constraints (#41147) in each task (the role-dispatch schema renders with
-	// collaboration roles on and execution pools off).
-	if !reflect.DeepEqual(typed, expected) || fields != 55 {
-		t.Fatalf("the proxy did not preserve the 55-field typed schema (got %d fields)", fields)
+	// Count both agent_notes in each task and preview_parents at the top level, plus role_pipeline, read_scopes and runtime (#35061),
+	// boundary_constraints (#41147) and scope_revision (task-plan continuation revision) in each task (the role-dispatch
+	// schema renders with collaboration roles on and execution pools off).
+	if !reflect.DeepEqual(typed, expected) || fields != 56 {
+		t.Fatalf("the proxy did not preserve the 56-field typed schema (got %d fields)", fields)
 	}
 	// No tools/list_changed follows the search: the next line is this call's reply (#36669).
 	send(`{"jsonrpc":"2.0","method":"tools/call","id":8,"params":{"name":"task_plan","arguments":{"wait_seconds":0}}}`)
@@ -363,6 +352,98 @@ func TestSOTACatalogChargesAndAdvertisesOneDefinitionPerName(t *testing.T) {
 	}
 	if total > toolfold.MainSOTABudget {
 		t.Fatalf("duplicate exceeded the declaration budget: %d", total)
+	}
+}
+
+// Exercise the lookup from the actual turn, not a separate example request.
+func reviewLookup(t *testing.T, mine bool) json.RawMessage {
+	t.Helper()
+	s := prompts.Snapshot{Asked: []prompts.SnapshotAsked{{TodoID: "todo_fixture", Mine: mine, NeedsRecheck: true}}}
+	var text string
+	if mine {
+		text = prompts.RenderSnapshot(s)
+	} else {
+		text = prompts.RenderSnapshotDirect(s, "English")
+	}
+	_, after, ok := strings.Cut(text, "persona_tools_search with ")
+	var query json.RawMessage
+	if !ok || !strings.Contains(after, "persona_tool_call") || json.NewDecoder(strings.NewReader(after)).Decode(&query) != nil {
+		t.Fatalf("missing question tool lookup in %q", text)
+	}
+	return query
+}
+
+func TestSOTAFoldedTodoReview(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "1")
+	for _, scene := range []toolfold.Scene{toolfold.SceneMain, toolfold.SceneLeader} {
+		for _, restricted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/restricted=%t", scene.Name(), restricted), func(t *testing.T) {
+				names := []string{"task_get", "task_update", "todo_list", "todo_create", "todo_update"}
+				var denied []string
+				if restricted {
+					denied = []string{"todo_update"} // todo_get is absent from the authorized catalog.
+				} else {
+					names = append(names, "todo_get")
+				}
+				tools := foldadapt.Surface(scene, prompts.WireTools(names, true), "en", denied...)
+				body, err := json.Marshal(map[string]any{"folding": true, "sota_surface": true, "sota_scene": scene.Name(), "tools": tools})
+				if err != nil {
+					t.Fatal(err)
+				}
+				node := installFoldRecorder(t, body, nil)
+				ctx := context.WithValue(t.Context(), sotaConnectionKey{}, &sotaConnection{})
+				snap, err := listToolsOnce(ctx, toolSnapshot{})
+				if err != nil || snap.SOTA == nil || snap.Fold == nil {
+					t.Fatalf("compact catalog: %v", err)
+				}
+				for _, name := range []string{"todo_get", "todo_update", "todo_list", "todo_create"} {
+					if hasAdvertisedTool(snap.Tools, name) {
+						t.Fatalf("startup advertised %s", name)
+					}
+				}
+				for _, query := range []json.RawMessage{
+					json.RawMessage(`{"names":["todo_get","todo_update","todo_list","todo_create"]}`),
+					reviewLookup(t, true), reviewLookup(t, false),
+				} {
+					search := foldSearchRoute(ctx, query, false)
+					text, failed := foldResultText(t, search.answer)
+					var result struct{ Tools []foldNodeTool }
+					if failed || json.Unmarshal([]byte(text), &result) != nil {
+						t.Fatalf("review discovery: %s", text)
+					}
+					if restricted {
+						if len(result.Tools) != 0 {
+							t.Fatalf("unexpected tools: %s", text)
+						}
+					} else if len(result.Tools) != 2 || result.Tools[0].Name != "todo_get" || result.Tools[1].Name != "todo_update" ||
+						!strings.Contains(text, `"ask_valid"`) || !strings.Contains(text, `"ask_unknown"`) || !strings.Contains(text, `"ask_superseded"`) {
+						t.Errorf("missing review tools or arguments: %s", text)
+					}
+				}
+				for _, name := range []string{"todo_get", "todo_update"} {
+					args := map[string]string{"id": "todo_fixture"}
+					if name == "todo_update" {
+						args["ask_valid"] = "verified"
+					}
+					res, rpcErr := handle(ctx, "test", foldCallRequest(t, foldCallTool, map[string]any{"name": name, "arguments": args}))
+					if rpcErr != nil {
+						t.Fatalf("%s: %+v", name, rpcErr)
+					}
+					if text, failed := foldResultText(t, res); failed != restricted {
+						t.Errorf("%s: %s", name, text)
+					}
+				}
+				calls := node.callRequests()
+				if restricted {
+					if len(calls) != 0 {
+						t.Fatal("forwarded a withheld or denied operation")
+					}
+				} else if len(calls) != 2 || calls[0]["name"] != "todo_get" || calls[1]["name"] != "todo_update" ||
+					!strings.Contains(string(calls[1]["args"].(json.RawMessage)), `"ask_valid":"verified"`) {
+					t.Fatalf("review calls: %v", calls)
+				}
+			})
+		}
 	}
 }
 

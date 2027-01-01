@@ -49,7 +49,6 @@ CROSS_CUTTING_TARGETS = (
             "./internal/lazyre",
             "./internal/tzguard",
             "./internal/hub/storeguard",
-            "./plugins",
             "./internal/prompts",
             "./internal/mcptoolgolden",
             "./internal/extension/conformance",
@@ -728,7 +727,8 @@ def over_limit(test, message):
         if match:
             rule, actual, unit, limit, base = match.groups()
             metric = rule, unit, base
-    elif test in ("TestRootPackageSizeOnlyShrinks/hub", "TestRootPackageSizeOnlyShrinks/node"):
+    elif test in ("TestRootPackageSizeOnlyShrinks/hub", "TestRootPackageSizeOnlyShrinks/node",
+                  "TestRootPackageSizeOnlyShrinks/extmgr"):
         pkg = test.split("/")[1]
         match = re.fullmatch(
             rf"Violated: RULE {pkg}-root internal/{pkg} ((?:src|test)_(?:files|lines)) "

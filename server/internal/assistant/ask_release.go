@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"time"
 
@@ -42,11 +43,11 @@ func (g guardedStore) MarkInteractionResumable(ctx context.Context, id string) (
 	return m.MarkInteractionResumable(ctx, id)
 }
 
-// releaseHeldAsks: a message waits for conversation session (queueRelay), or a question was just asked in it (ask).
+// ReleaseHeldAsks: a message waits for conversation session (queueRelay), or a question was just asked in it (ask).
 // Each ask_user it waits on that has waited askReleaseAfter lets go of the turn; a younger one is looked at again
 // once it is that old, if a message still waits then.
-func (s *Service) releaseHeldAsks(session string) {
-	if session == "" || s.queuedFor(session) == 0 {
+func (s *Service) ReleaseHeldAsks(session string) {
+	if session == "" || s.relays.QueueCount(session) == 0 {
 		return
 	}
 	now := time.Now()
@@ -58,7 +59,7 @@ func (s *Service) releaseHeldAsks(session string) {
 		}
 		if wait := q.ix.CreatedAt.Add(askReleaseAfter).Sub(now); wait > 0 {
 			if q.releaseCheck == nil {
-				q.releaseCheck = time.AfterFunc(wait, func() { s.releaseHeldAsks(session) })
+				q.releaseCheck = time.AfterFunc(wait, func() { s.ReleaseHeldAsks(session) })
 			}
 			continue
 		}
@@ -116,21 +117,10 @@ func (s *Service) releaseAsk(ctx context.Context, q *question) bool {
 			return false
 		}
 	}
-	s.fleet.mu.Lock()
-	var card *pending
-	if p := s.fleet.interactions[ix.ID]; p != nil {
-		if p.claimed { // being answered: the answer goes to the call, and whoever claimed the card reads it without the lock
-			s.fleet.mu.Unlock()
-			return false
-		}
-		p.ix.Resumable = true // its node going away no longer ends it (cancelMachineInteractions)
-		card = p
+	shown, pending, free := s.fleet.cards.Release(ix.ID)
+	if !free {
+		return false // being answered: the answer goes to the call
 	}
-	shown := ix
-	if card != nil {
-		shown = card.ix
-	}
-	s.fleet.mu.Unlock()
 	s.questions.mu.Lock()
 	// Answered or taken back while its record was written: the call has that, and the record goes (the defer).
 	if s.questions.m[ix.ID] != q || q.userSpoke || q.withdrawn || q.answered {
@@ -141,8 +131,8 @@ func (s *Service) releaseAsk(ctx context.Context, q *question) bool {
 	close(q.release)
 	kept = true
 	s.questions.mu.Unlock()
-	if card != nil {
-		s.show(shown) // the apps and the hub learn it is resumable now; no second push
+	if pending {
+		s.ShowCard(shown) // the apps and the hub learn it is resumable now; no second push
 	}
 	s.publish(context.WithoutCancel(ctx))
 	s.logf("ask_user %s: no longer holds the turn of %s; its answer comes as a message", ix.ID, short(ix.SessionID))
@@ -173,13 +163,16 @@ func (s *Service) keepAskLater(ctx context.Context, ix proto.Interaction) error 
 	b.Lock()
 	defer b.Unlock()
 	if !s.loadAskLaterLocked(ctx) {
-		return errors.New("the questions asked without waiting can't be read")
+		return errors.New("the question could not be kept, so it was not asked; ask again, or without wait false")
 	}
 	full, err := askround.Add(ctx, s, b, askround.AskLater{Interaction: ix})
 	if full {
-		return errors.New("too many questions are out without waiting")
+		return fmt.Errorf("not asked: %d questions asked with wait false still wait for the user (at most %d)", len(b.List()), askround.AskLaterMax)
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("the question could not be kept (%v), so it was not asked; ask again, or without wait false", err)
+	}
+	return nil
 }
 
 // forgetAskLater drops the record of question id, one that did not let go of its turn after all.

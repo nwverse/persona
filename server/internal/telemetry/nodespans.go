@@ -18,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -42,8 +43,8 @@ const (
 )
 
 var (
-	// pulledNames are the names a pulled span may have: the node's part of a send
-	pulledNames = []string{spanNode}
+	// pulledNames are the names a pulled span may have: the node's part of a send and read RPCs
+	pulledNames = []string{spanNode, SpanNodeSessionItems, SpanNodeSessionInfo, SpanNodeMachineHerdr}
 	// pulledKinds and pulledCodes are a pulled span's kind and status as OpenTelemetry has them
 	pulledKinds = map[proto.RelaySpanKind]trace.SpanKind{proto.RelaySpanInternal: trace.SpanKindInternal,
 		proto.RelaySpanServer: trace.SpanKindServer, proto.RelaySpanClient: trace.SpanKindClient,
@@ -171,7 +172,7 @@ func (n *nodeResources) of(own *resource.Resource, version string) *resource.Res
 		version = ""
 	}
 	attrs := []attribute.KeyValue{attribute.String(keyServiceName.name, nodeProgram)}
-	if NewEgress(baseNames()...).String(keyServiceVersion.name, version) {
+	if NewEgress(baseNames()...).String(keyServiceVersion.name, version) || errreport.BuiltVersion(version) {
 		attrs = append(attrs, attribute.String(keyServiceVersion.name, version))
 	}
 	if env, ok := own.Set().Value(attribute.Key(keyEnvironment.name)); ok {

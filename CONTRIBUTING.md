@@ -21,7 +21,9 @@ Before any design decision, ask who it serves. See [the architecture](docs/serve
   you work on:
   - the hub and nodes: [`docs/server/server.md`](docs/server/server.md)
   - the web app: [`docs/web/web.md`](docs/web/web.md) (needs Node.js and Go)
-  - iPhone, Watch and Vision Pro: [`docs/apple/ios.md`](docs/apple/ios.md) (Xcode 26.0 or later)
+  - iPhone, Watch and Vision Pro: [`docs/apple/ios.md`](docs/apple/ios.md) (Xcode 26.0 or later).
+    The default [Apple checks](scripts/ci/apple.sh) require macOS 26 or later and Xcode 26.0.x.
+    Set `DEVELOPER_DIR` if Xcode 26.0.x is installed outside the default path.
   - Android: [`docs/android/android.md`](docs/android/android.md)
   - HarmonyOS: [`harmony/README.md`](harmony/README.md)
   - desktop: [`docs/desktop/desktop.md`](docs/desktop/desktop.md)
@@ -75,7 +77,7 @@ smoke test and the packaging test scripts stay core. `python3 scripts/test/core_
 
 **What to do when your PR touches it:**
 
-1. Triage extension-first ([Extension admission](docs/extensions/extensions.md#extension-admission)): a new vertical feature defaults to a standalone extension under top-level `extensions/<id>/`; if a seam is missing, add only the thinnest generic or explicitly experimental Core seam and keep the business in the extension. Bundling `server/extensions/<id>` is an exception for a hard offline-first / startup-before-install / migration constraint with `builtin_standard` approval. State in the issue why none of those works.
+1. Triage extension-first ([Extension admission](docs/extensions/extensions.md#extension-admission)): a new vertical feature defaults to a standalone extension under top-level `extensions/<id>/`; if a seam is missing, add only the thinnest generic or explicitly experimental Core seam and keep the business in the extension. Bundling `server/extensions/<id>` is an exception for a hard offline-first / startup-before-install / migration constraint with `builtin_standard` approval. A built-in module must meet the three conditions in [How to add a module](docs/architecture/core-and-modules.md#how-to-add-a-module), and registering it is a Core change. State in the issue why none of those works.
 2. Add the label `core-change` to the PR.
 3. Fill in the section `## Why this must change the core` in the PR template with real answers (not "n/a") to the three falsifiable questions: why it cannot be an external extension; why it cannot be a thin Core seam plus extension business; and confirmation that no single channel, vendor or vertical workflow is hardcoded in Core.
 4. Expect the owners' review. `.github/CODEOWNERS` requests it for core paths; whether it is *required* before a merge is
@@ -92,29 +94,18 @@ Run any of them locally with `python3 scripts/test/<name>.py`.
 
 ## Verifying your change
 
-Run the checks for every area you touched ([build and verify](docs/operations/development-workflow.md#build-and-verify)). The portable
-CI scripts run the same locally and on hosted runners:
+Run the privacy scan for every change and the checks for each area you touched.
+[Build and verify](docs/operations/development-workflow.md#build-and-verify) lists the portable CI scripts and the full set of local docs checks.
 
-```sh
-scripts/ci/server.sh    # Go hub and node
-scripts/ci/web.sh       # web app
-scripts/ci/apple.sh     # iPhone, Watch, Vision Pro
-scripts/ci/android.sh   # Android
-scripts/ci/scripts.sh   # Python scripts, docs and repository guards
-```
+`git config core.hooksPath scripts/hooks` runs the privacy scan on every commit and push. List skipped checks in the PR.
 
-Every change also runs the privacy scan and, for docs, the doc checks:
-
-```sh
-python3 scripts/privacy_check.py
-python3 scripts/test/test_doc_paths.py && python3 scripts/test/test_doc_sections.py
-```
-
-`git config core.hooksPath scripts/hooks` runs the privacy scan on every commit and push. UI changes need screenshots in
-light and dark, which you actually looked at ([`docs/operations/testing.md`](docs/operations/testing.md)), shown in the PR and
-never committed ([`docs/operations/collaboration.md`](docs/operations/collaboration.md), "Screenshots in PRs"), plus the
-"UI change self-check" from [`docs/design/DESIGN_SYSTEM.md`](docs/design/DESIGN_SYSTEM.md). Say in the PR which checks you
-couldn't run (a missing toolchain, no device) rather than leaving them out.
+For UI changes, complete the [UI change self-check](docs/design/DESIGN_SYSTEM.md#ui-change-self-check) and
+[verify each affected client, OS and form factor](docs/review/ux-invariants.md#ui-acceptance-by-platform-p1).
+Headless Linux cannot replace [real OS or device checks](docs/operations/testing.md). Inspect and
+[attach scrubbed light and dark screenshots](docs/operations/collaboration.md#screenshots-in-prs) for each target
+in the PR body or comments, never in git. Include before and after for existing UI and both CJK and Latin for
+typography, spacing or copy changes. **Block merge (P1) if verification or screenshots are missing.** If you lack a
+device, ask a contributor or maintainer to verify that target and attach the missing screenshots on the PR.
 
 ## Rules that catch most first PRs
 

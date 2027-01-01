@@ -15,7 +15,7 @@ import "strings"
 // keys and the "card:" keys.
 const ConvInTurnKeyPrefix = "conv:"
 
-// ConvInTurnKey returns the in-turn book key for a relay's stable delivery identity (relayMsgID).
+// ConvInTurnKey returns the in-turn book key for a relay's stable delivery identity (relay.MessageID).
 func ConvInTurnKey(onceID string) string { return ConvInTurnKeyPrefix + onceID }
 
 // IsConvInTurnKey reports whether a book key is a conversation-relay entry.
@@ -46,20 +46,3 @@ type ConvInTurnReservation map[string]struct{}
 
 func (r ConvInTurnReservation) Includes(id string) bool { _, ok := r[id]; return ok }
 func (r ConvInTurnReservation) Add(id string)           { r[id] = struct{}{} }
-
-// SelectConvInTurn partitions rows under the relay lock. An in-turn batch cannot overtake a drain. An individual
-// removal only protects the owned head. Return a separate slice so reservation or a failed save leaves q intact.
-func SelectConvInTurn[T any](q []T, draining, batch bool, take func(T) bool) (taken, kept []T) {
-	if draining && batch {
-		return nil, q
-	}
-	kept = make([]T, 0, len(q))
-	for i, m := range q {
-		if i == 0 && draining || !take(m) {
-			kept = append(kept, m)
-		} else {
-			taken = append(taken, m)
-		}
-	}
-	return taken, kept
-}

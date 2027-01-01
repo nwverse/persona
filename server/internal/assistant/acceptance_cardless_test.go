@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -35,7 +37,7 @@ func cardlessService(t *testing.T, st FeishuStatus) (*Service, *fakeHub, func() 
 var botNotSetUp = FeishuStatus{}
 
 // deployedCardless runs the deploying turn and waits for the ask the hub keeps.
-func deployedCardless(t *testing.T, s *Service, f *fakeHub, id string) *acceptAsk {
+func deployedCardless(t *testing.T, s *Service, f *fakeHub, id string) *acceptance.Ask {
 	t.Helper()
 	turnWithRecordedDeployment(t, s, f)
 	waitFor(t, "the ask", func() bool { a := askOf(s, id); return a != nil && !a.AskedAt.IsZero() })
@@ -44,31 +46,39 @@ func deployedCardless(t *testing.T, s *Service, f *fakeHub, id string) *acceptAs
 
 // Bot not set up: a deployed to-do gets an ask with the three lines and no card; the board's rows and the snapshot list it.
 func TestAcceptanceIsKeptWithoutABot(t *testing.T) {
-	ctx := context.Background()
-	s, f, posts, id := cardlessService(t, botNotSetUp)
-	a := deployedCardless(t, s, f, id)
-	if a.MessageID != "" || len(a.Messages) != 0 || !a.NoCard {
-		t.Fatalf("a card-less ask has no card and says so: %+v", a)
-	}
-	if a.Changed != "飞书机器人多了任务进展开关" || a.Link != "https://hub.example.com/settings?tab=feishu" || a.MachineID != "box" || a.SessionID != "s1" {
-		t.Fatalf("lines: %+v", a)
-	}
-	if got := posts(); len(got) != 0 { // the ask is stored after the decision to post or not
-		t.Fatalf("posted with the bot not set up: %q", got)
-	}
-	if rows := s.awaitingAcceptance(ctx); len(rows) != 1 || rows[0].todo != id || !rows[0].since.Equal(a.AskedAt) {
-		t.Fatalf("awaiting: %+v", rows)
-	}
-	if got, total := s.snapshotUnaccepted(ctx, s.location(ctx)); total != 1 || len(got) != 1 || got[0].Changed != a.Changed {
-		t.Fatalf("snapshot: %+v total=%d", got, total)
-	}
-	// Another turn that says deployed does not ask twice.
-	agentTurn(s, f, proto.StatusWorking, "", 0)
-	turnWithRecordedDeployment(t, s, f)
-	time.Sleep(6 * testReportDelay)
-	if b := askOf(s, id); !b.AskedAt.Equal(a.AskedAt) {
-		t.Fatalf("asked again: %+v then %+v", a, b)
-	}
+	acceptBubble(t, func(t *testing.T, s *Service, f *fakeHub, posts func() []string) {
+		ctx := context.Background()
+		st := botNotSetUp
+		st.PublicURL = cardlessWeb
+		f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) { return st, nil })
+		todo := startedTask(t, s, f)
+		agentTurn(s, f, proto.StatusWorking, "", 0)
+		id := todo.ID
+		a := deployedCardless(t, s, f, id)
+		if a.MessageID != "" || len(a.Messages) != 0 || !a.NoCard {
+			t.Fatalf("a card-less ask has no card and says so: %+v", a)
+		}
+		if a.Changed != "飞书机器人多了任务进展开关" || a.Link != "https://hub.example.com/settings?tab=feishu" || a.MachineID != "box" || a.SessionID != "s1" {
+			t.Fatalf("lines: %+v", a)
+		}
+		if got := posts(); len(got) != 0 { // the ask is stored after the decision to post or not
+			t.Fatalf("posted with the bot not set up: %q", got)
+		}
+		if rows := s.awaitingAcceptance(ctx); len(rows) != 1 || rows[0].todo != id || !rows[0].since.Equal(a.AskedAt) {
+			t.Fatalf("awaiting: %+v", rows)
+		}
+		if got, total := s.snapshotUnaccepted(ctx, s.location(ctx)); total != 1 || len(got) != 1 || got[0].Changed != a.Changed {
+			t.Fatalf("snapshot: %+v total=%d", got, total)
+		}
+		// Another turn that says deployed does not ask twice.
+		elapse(time.Millisecond) // Give the next turn its own timestamp.
+		agentTurn(s, f, proto.StatusWorking, "", 0)
+		turnWithRecordedDeployment(t, s, f)
+		elapse(6 * testReportDelay)
+		if b := askOf(s, id); !b.AskedAt.Equal(a.AskedAt) {
+			t.Fatalf("asked again: %+v then %+v", a, b)
+		}
+	})
 }
 
 // The briefing's "To accept" section lists the card-less ask with the round the Accept button is made for.
@@ -191,9 +201,7 @@ func TestCardlessAskIsNotReminded(t *testing.T) {
 		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_me", PublicURL: cardlessWeb, Features: FeishuFeatures{Main: true, Cards: true, Reports: true}}, nil
 	})
 	s.larkModule().ForgetStatus()
-	s.accept.mu.Lock()
-	s.accept.asks[id].AskedAt = time.Now().Add(-30 * time.Hour)
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, id, func(a *acceptance.Ask) { a.AskedAt = time.Now().Add(-30 * time.Hour) })
 	loc := s.location(ctx)
 	now := time.Now().In(loc)
 	s.remindAcceptance(time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, loc))
@@ -265,10 +273,7 @@ func TestCardlessAcceptSaysSoInTheTopic(t *testing.T) {
 	ctx := context.Background()
 	e := newPostEnv(t)
 	id := e.bound("验收", testThread)
-	e.s.accept.mu.Lock()
-	e.s.loadAcceptLocked(ctx)
-	e.s.accept.asks[id] = &acceptAsk{AskedAt: time.Now(), NoCard: true}
-	e.s.accept.mu.Unlock()
+	acceptancetest.Put(e.s.accept, id, acceptance.Ask{AskedAt: time.Now(), NoCard: true})
 	if !e.s.accepted(ctx, id, "") {
 		t.Fatal("not accepted")
 	}
@@ -288,13 +293,7 @@ func TestCardlessAcceptPlansTheSourceReport(t *testing.T) {
 		if _, ok := e.s.applyTodoRow(ctx, id, db.TodoRow{ID: id, Title: "修登录崩溃", DoneAt: &done, UpdatedAt: done}, nil); !ok {
 			t.Fatal("not applied")
 		}
-		e.s.accept.mu.Lock()
-		e.s.loadAcceptLocked(ctx)
-		if e.s.accept.asks == nil {
-			e.s.accept.asks = map[string]*acceptAsk{}
-		}
-		e.s.accept.asks[id] = &acceptAsk{AskedAt: time.Now(), NoCard: true}
-		e.s.accept.mu.Unlock()
+		acceptancetest.Put(e.s.accept, id, acceptance.Ask{AskedAt: time.Now(), NoCard: true})
 		if !e.s.accepted(ctx, id, "") {
 			t.Fatal("not accepted")
 		}
@@ -309,10 +308,7 @@ func TestCardlessAcceptPlansTheSourceReport(t *testing.T) {
 func TestAcceptanceClaimInFlightIsNotAnAsk(t *testing.T) {
 	ctx := context.Background()
 	s, _, _, id := cardlessService(t, botNotSetUp)
-	s.accept.mu.Lock()
-	s.loadAcceptLocked(ctx)
-	s.accept.asks[id] = &acceptAsk{}
-	s.accept.mu.Unlock()
+	acceptancetest.Claim(s.accept, id)
 	if rows := s.awaitingAcceptance(ctx); len(rows) != 0 {
 		t.Fatalf("awaiting: %+v", rows)
 	}

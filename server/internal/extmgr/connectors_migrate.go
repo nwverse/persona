@@ -17,10 +17,13 @@ import (
 // registered the hub's own is out of the registry, and the hub's own loops for it stand down (h.migrated holds it);
 // when the plugin is switched off or removed, the hub's comes back.
 
-// yieldOwnConnector takes the hub's own connector id out of the registry for a plugin's (a migratable id only).
+// yieldOwnConnector takes the hub's own connector id out of the registry for a plugin's (a migratable id, or a
+// connector a verified successor declares while the saved owner is that extension).
 func (h *Manager) yieldOwnConnector(id string) {
 	if !slices.Contains(connector.MigratableConnectors, id) {
-		return
+		if !h.successorRule().Matches("connectors", id) {
+			return
+		}
 	}
 	own := h.connectors.Get(id)
 	if own == nil {
@@ -61,6 +64,13 @@ func (h *Manager) removeExtensionConnector(id string) {
 	ch := h.connectorChange(id)
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
+	if _, feeds := h.successorRule().Feeds(id); feeds {
+		h.feeds.Set(id, nil)
+		return
+	}
+	if h.successorRule().KeepHubConnector("connectors", id, h.connectors.Get(id)) {
+		return
+	}
 	if id == mailID {
 		h.connectors.RemoveAndWait(id)
 	} else if id == githubwire.ID {

@@ -104,11 +104,8 @@ func TestRuntimeSessionIsItsCodexThread(t *testing.T) {
 	}
 	// Then another program takes the thread up (a shared app-server has it loaded): its own row is listed, drivable
 	// there, and its subagents are under it again. The runtime's session stays, not running.
-	shared := &codexRemote{n: n, spec: proto.CodexServer{ID: "shared", Home: home}, ready: true,
-		threads: map[string]remoteThread{thread: {id: thread, status: proto.StatusIdle}}}
-	n.codices.mu.Lock()
-	n.codices.remotes["shared"] = shared
-	n.codices.mu.Unlock()
+	shared := fixtureOwner(t, n, home, "shared", thread, false)
+
 	waitFor(t, "the thread's own row, where it is open", func() bool { return threads()[thread].SourceKind == "codex_app_server" })
 	if got := threads(); got[sub].ParentSessionID != got[thread].SessionID || got[deep].RootSessionID != got[thread].SessionID {
 		t.Fatalf("its subagents: under %q and %q, want the thread's own row %q", got[sub].ParentSessionID, got[deep].RootSessionID, got[thread].SessionID)
@@ -120,9 +117,9 @@ func TestRuntimeSessionIsItsCodexThread(t *testing.T) {
 	status = "working"
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": rows(true)})
 	waitFor(t, "one row again", func() bool { _, twice := threads()[thread]; return !twice })
-	n.codices.mu.Lock()
-	delete(n.codices.remotes, "shared")
-	n.codices.mu.Unlock()
+
+	fixtureDisconnect(shared)
+	waitFor(t, "app-server removed", func() bool { return fixtureRemote(n, "shared") == nil })
 
 	// The runtime gone: its sessions are, and the thread is history again.
 	host.conn.Close()
@@ -170,7 +167,7 @@ func TestCodexThreadNamedTwice(t *testing.T) {
 			}
 		}
 	}
-	if (*runtimeRegistry)(nil).codexThreads() != nil || (*codexListPass)(nil).runtimeOf(thread) != (codexClaim{}) {
+	if (*runtimeRegistry)(nil).codexThreads() != nil || (*listRound)(nil).runtimeOf(thread) != (codexClaim{}) {
 		t.Fatal("no registry, no pass: nothing named")
 	}
 }

@@ -293,6 +293,65 @@ struct ProviderWizardTests {
         #expect(!m.outdated && m.error == "离线")
     }
 
+    @Test func aTransportFailureWhileReadingLaunchersShowsPlainLanguage() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/launchers/import") { _ in throw URLError(.badServerResponse) }
+        let m = LauncherImportModel(deps: .init(api: { hub.client }))
+        m.machine = "m"
+        await m.load()
+        #expect(m.phase == .machine && !m.outdated)
+        let text = try #require(m.error)
+        #expect(text == String(localized: "Can't reach the hub"))
+        #expect(!text.contains("NSURLErrorDomain") && !text.contains("error -"))
+    }
+
+    @Test func aTransportFailureWhileImportingShowsPlainLanguage() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/launchers/import", json: #"""
+        {"machine":"m","providers":[{"name":"cc_plain","has_key":false}]}
+        """#)
+        hub.on("POST", "/api/v1/launchers/import") { _ in throw URLError(.badServerResponse) }
+        let m = LauncherImportModel(deps: .init(api: { hub.client }))
+        m.machine = "m"
+        await m.load()
+        #expect(m.canImport)
+        await m.runImport()
+        #expect(m.phase == .preview)
+        let text = try #require(m.error)
+        #expect(text.contains(String(localized: "Can't reach the hub")))
+        #expect(!text.contains("NSURLErrorDomain") && !text.contains("error -"))
+    }
+
+    /// Leaving the screen cancels the request: the view model must not turn that into a red "can't reach the hub" line
+    /// (APIClient.settingsFailureText contract). Both the structured and the URL cancellation forms stay quiet.
+    @Test func aCancelledLoadStaysOnTheMachineStepWithoutAnError() async {
+        for cancellation in [CancellationError() as Error, URLError(.cancelled)] {
+            let hub = FakeHub()
+            hub.on("GET", "/api/v1/launchers/import") { _ in throw cancellation }
+            let m = LauncherImportModel(deps: .init(api: { hub.client }))
+            m.machine = "macbook"
+            await m.load()
+            #expect(m.phase == .machine, "\(cancellation)")
+            #expect(m.error == nil, "\(cancellation)")
+            #expect(!m.outdated, "\(cancellation)")
+        }
+    }
+
+    @Test func aCancelledImportStaysOnThePreviewWithoutAnError() async {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/launchers/import", json: #"""
+        {"machine":"m","providers":[{"name":"cc_plain","has_key":false}]}
+        """#)
+        hub.on("POST", "/api/v1/launchers/import") { _ in throw CancellationError() }
+        let m = LauncherImportModel(deps: .init(api: { hub.client }))
+        m.machine = "m"
+        await m.load()
+        #expect(m.canImport)
+        await m.runImport()
+        #expect(m.phase == .preview)
+        #expect(m.error == nil)
+    }
+
     // MARK: How It Runs
 
     private static let assistant = #"""

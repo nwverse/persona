@@ -80,10 +80,10 @@ func TestCausalWitnessCoverage(t *testing.T) {
 	}
 	witnessHits.bodyIgnored++
 
-	ctx := WithTurnAnchor(t.Context(), "turn-9", "a1")
-	explicit, ok := anchorFromContext(ctx)
-	if !ok || explicit.TurnID != "turn-9" || explicit.AfterItemID != "a1" {
-		t.Fatalf("context anchor = %+v, ok=%v", explicit, ok)
+	ctx := WithTurnAnchor(t.Context(), "c1", "turn-9", "a1")
+	explicit := anchorFromContext(ctx, "c1")
+	if explicit.TurnID != "turn-9" || explicit.AfterItemID != "a1" {
+		t.Fatalf("context anchor = %+v", explicit)
 	}
 	witnessHits.contextAnchor++
 	merged := explicit.Merge(anchor{TurnID: "ignored", AfterItemID: "ignored", CausalSeq: 10})
@@ -1048,5 +1048,56 @@ func TestClearFloorReturnsTimestampAndWireSequence(t *testing.T) {
 	}
 	if at, seq, err := ClearFloor(ctx, &clearStore{conv: &db.LogicalConversation{}}, "mac", "chat"); err != nil || at != nil || seq != nil {
 		t.Fatalf("no clear floor = %v %v %v; want nil nil nil", at, seq, err)
+	}
+}
+
+// WithoutTurnAnchor drops only what the context carries: the write names neither the turn nor a row of it, while a body
+// that names its owner item is still anchored after that item.
+func TestWithoutTurnAnchorDropsTheContextAnchorOnly(t *testing.T) {
+	anchored := WithTurnAnchor(t.Context(), "c1", "turn-1", "item-9")
+	resolve := func(ctx context.Context, body string) assistantwire.FeedItem {
+		t.Helper()
+		it := assistantwire.FeedItem{ID: "f1", Conversation: "c1", Kind: assistantwire.FeedNotice}
+		if body != "" {
+			it.Body = json.RawMessage(body)
+		}
+		got, err := ResolveWrite(ctx, assistantwire.FeedNotice, it, struct{}{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := resolve(anchored, ""); got.TurnID != "turn-1" || got.AfterItemID != "item-9" {
+		t.Fatalf("the anchored context wrote turn %q after %q", got.TurnID, got.AfterItemID)
+	}
+	if got := resolve(WithoutTurnAnchor(anchored), ""); got.TurnID != "" || got.AfterItemID != "" {
+		t.Fatalf("the cleared context still wrote turn %q after %q", got.TurnID, got.AfterItemID)
+	}
+	if got := resolve(WithoutTurnAnchor(anchored), `{"owner_item_id":"u1"}`); got.TurnID != "u1" || got.AfterItemID != "u1" {
+		t.Fatalf("the body's owner item wrote turn %q after %q, want u1", got.TurnID, got.AfterItemID)
+	}
+}
+
+// A turn's anchor names a row of one conversation, so a card the same turn writes elsewhere takes none.
+func TestTurnAnchorsStayInTheirConversation(t *testing.T) {
+	looked := 0
+	for name, ctx := range map[string]context.Context{
+		"known":  WithTurnAnchor(t.Context(), "c1", "turn-1", "item-9"),
+		"looked": WithTurnLookup(t.Context(), "c1", func(context.Context) (string, string) { looked++; return "turn-1", "item-9" }),
+	} {
+		for conversation, want := range map[string]string{"c2": "", "c1": "item-9"} {
+			got, err := ResolveWrite(ctx, "task",
+				assistantwire.FeedItem{ID: "f1", Conversation: conversation, Kind: "task"}, struct{}{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got.AfterItemID) != want || (got.TurnID != "") != (want != "") {
+				t.Errorf("%s: the card in %s names turn %q after %q, want after %q", name, conversation, got.TurnID, got.AfterItemID, want)
+			}
+		}
+		anchorFromContext(ctx, "c1")
+	}
+	if looked != 1 {
+		t.Errorf("the turn was looked up %d times, want once", looked)
 	}
 }

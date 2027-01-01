@@ -1,7 +1,8 @@
 // Messages that are not plain bubbles (iOS MergedUserBubble / PeerMessage / LoopTickRow): a finished exchange's several
 // messages in one bubble, a message another Claude session sent, and a /loop waking the agent again.
+import { lazy } from "../../LazyPart";
 import { openTask } from "../../../lib/handoff";
-import { lazy, Suspense, useState } from "react";
+import { Suspense, useState } from "react";
 import { clock } from "../../../lib/format";
 import { splitQuotes } from "../../../lib/drafts";
 import { isApprovalResult, parseInjected, taskOfInjected } from "../../../lib/injected";
@@ -12,14 +13,12 @@ import type { Injected, Item } from "../../../lib/types";
 import { parseUserText, type UserMessage } from "../../../lib/turns";
 import { cx } from "../../../ui/atoms";
 import { Icon, type IconName } from "../../../ui/icons";
-import { AttachedPhotos } from "../../chat/LazyPhotos";
-import { MessagePictures } from "../../chat/Steps";
+import { AttachedPhotos, MessagePictures } from "../../chat/LazyPhotos";
 import { LazyFileCards } from "../../chat/LazyFileCards";
 import { MessageActions } from "./MessageActions";
 import { QuoteStack } from "../../chat/Quote";
 import { MarkdownOnDemand } from "../../../ui/MarkdownOnDemand";
 import { PathTextOnDemand } from "../../../ui/PathTextOnDemand";
-import { FoldedReport, isHandbackText } from "../../chat/FoldedReport";
 import { useFullText } from "../../chat/FullText";
 import { t } from "../../../i18n";
 import { hasSystemEventSummary } from "../../chat/system-event-summary";
@@ -33,14 +32,18 @@ export function MergedBubble({ msg, mid, sid, lineId }: { msg: UserMessage; mid:
   const fallbackCut = canMapParts ? undefined : rawTexts.find((item) => item.full_size);
   const fallbackFull = useFullText(fallbackCut, mid, sid);
   const loadFull = rawTexts.some((item) => item.full_size) && mid && sid ? async () => (
-    await Promise.all(rawTexts.map(async (it) => parseUserText(it.full_size ? (await fullItem(mid, sid, it.id)).text ?? "" : it.text ?? "").text))
+    await Promise.all(rawTexts.map(async (it) => {
+      const block = it.full_size ? await fullItem(mid, sid, it.id) : it;
+      if (block.id !== it.id || it.input_generation && block.input_generation !== it.input_generation) throw new Error(t("chat-fulltext.failed"));
+      return parseUserText(block.text ?? "").text;
+    }))
   ).filter(Boolean).join("\n\n") : undefined;
   return (
-    <div className="flex flex-col items-end gap-1.5 pl-[12%]" data-items={msg.id} data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint}>
-      <MessagePictures items={msg.images} mid={mid} sid={sid} />
-      {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+    <div className="flex flex-col items-end gap-1.5 pl-[12%]" data-items={msg.id} data-input-generation={msg.rawInput?.[0]?.input_generation} data-input-time={msg.ts} data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint}>
+      <MessagePictures items={msg.images} raw={msg.rawInput} mid={mid} sid={sid} />
+      {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
       {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
-      <MessageActions text={parts.join("\n\n")} loadFull={loadFull} isUser ts={msg.ts} side starSource={{ mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput, merged: true }} pinSource={mid && sid && msg.id ? { mid, sid, id: msg.id, lineId, role: "user", ts: msg.ts } : undefined} className="max-w-full">
+      <MessageActions text={parts.join("\n\n")} loadFull={loadFull} isUser ts={msg.ts} side starSource={{ mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput, merged: true }} pinSource={mid && sid && msg.id ? { mid, sid, id: msg.id, lineId, role: "user", ts: msg.ts, generation: msg.rawInput?.[0]?.input_generation } : undefined} className="max-w-full">
         <div className="flex max-w-full flex-col gap-2 rounded-[14px] bg-user-bubble px-3.5 py-2 text-[length:var(--chat-secondary)] leading-[1.55] text-ink" title={clock(msg.ts)} aria-label={t("chat-messages.message_count", { count: parts.length })}>
           {parts.map((part, i) => (
             <div key={i} className="flex flex-col gap-2">
@@ -74,55 +77,9 @@ function MergedPart({ text, item, mid, sid, images }: { text: string; item?: Ite
   );
 }
 
-// Its words are Markdown like an answer: agents write Markdown, and the hub turns a teammate's JSON status notes into it.
-// A single line break stays one, as in the message it was (iOS: markdownSoftBreakMode(.lineBreak)).
-// A subagent's report that a node from before #6381 handed on as a peer's message (Claude Code's hand-back frame at its
-// start) starts folded like the other reports; another session's own message is shown as it was.
-export function PeerMessage({ msg, mid, sid }: { msg: UserMessage; mid?: string; sid?: string }) {
-  const full = useFullText(msg.rawInput?.find((item) => item.kind === "text" && item.full_size), mid, sid);
-  const shown = full.loaded && full.text ? parseUserText(full.text).text : full.more ? withoutCutMark(msg.text) : msg.text;
-  const words = hasSystemEventSummary(shown) ? (
-    <Suspense fallback={<div className="h-16" aria-hidden="true" />}>
-      <SystemEventSummaryText text={shown} mid={mid} />
-    </Suspense>
-  ) : (
-    <MarkdownOnDemand text={keepLineBreaks(shown)} small />
-  );
-  return (
-    <div className="flex min-w-0 flex-col gap-1.5 rounded-card bg-inset px-3.5 py-2.5 shadow-hairline sm:mr-[12%]" title={clock(msg.ts)}>
-      <span className="flex items-center gap-1.5 text-[12px] font-medium whitespace-nowrap text-ink-3">
-        <Icon name="loop" size={12} />
-        {t("chat-messages.from", { name: msg.from ?? "" })}
-      </span>
-      {isHandbackText(shown) ? (
-        <FoldedReport id={`peer:${msg.id}`} text={shown} className="text-[13px] leading-relaxed">
-          {words}
-        </FoldedReport>
-      ) : (
-        words
-      )}
-      {full.more}
-    </div>
-  );
-}
-
 // Markdown joins the lines of a paragraph; two spaces before the newline keep it a line break.
 export function keepLineBreaks(text: string): string {
   return text.replace(/([^\n])\n(?=[^\n])/g, "$1  \n");
-}
-
-export function LoopTick({ msg }: { msg: UserMessage }) {
-  const rest = msg.text.slice(5).trim();
-  return (
-    <div className="flex justify-end">
-      <span className="flex max-w-full min-w-0 items-center gap-1.5 rounded-full bg-inset px-3 py-1 text-[12px] text-ink-2 shadow-hairline">
-        <Icon name="loop" size={12} className="shrink-0" />
-        <span className="shrink-0 font-medium whitespace-nowrap">{t("chat-messages.loop_tick")}</span>
-        {msg.ts && <span className="shrink-0 tabular-nums">{clock(msg.ts)}</span>}
-        {rest && <span className="min-w-0 truncate text-ink-3">{rest}</span>}
-      </span>
-    </div>
-  );
 }
 
 function injectedIcon(n: Injected): { name: IconName; tone: string } {

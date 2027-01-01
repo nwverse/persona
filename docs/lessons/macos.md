@@ -393,6 +393,15 @@ the same cause. Recheck scrolling, folding and layout separately with synthetic 
   64 KB, typed text still came back later (p50 374 ms against 215 for stop-and-wait over a 25 ms, 30 Mbit/s link,
   slower in all 5 interleaved pairs, median +81 ms). The app asks for the next update once one is in (`RFBFrameTests.nextUpdateIsAskedOnceAnUpdateIsIn`).
 
+## Screen Sharing can greet on 127.0.0.1 and still drop the session (2026-12-31, #17923)
+
+- A Mac can have two loopback listeners on port 5900. Both send the RFB greeting, but only the IPv6 one may complete
+  the handshake, so a probe that reads the greeting on IPv4 reports the screen as available and the relayed session
+  then drops before authentication. A probe hardcoded to 127.0.0.1 also misses a Mac that listens only on IPv6.
+- The screen availability probe and the port relay take one candidate list, `localport.DialTargetsFor`. An unspecified
+  listener on 5900 on macOS is tried on `[::1]` first, with 127.0.0.1 as the fallback. Explicit bindings and every
+  other port keep their order. The first candidate that accepts decides, because it is the one the relay keeps.
+
 ## The Dock draws a badge only for an app that asked for notifications (2026-11-12, #5824)
 
 - `NSApp.dockTile.badgeLabel` was set ("6", read back with `lsappinfo info -only StatusLabel -app <bundle id>`), yet
@@ -486,3 +495,26 @@ the same cause. Recheck scrolling, folding and layout separately with synthetic 
 - **After `dispatchMain()`, `Thread.isMainThread` is false inside main-queue blocks**: the main thread is parked and worker threads drain the
   queue. An "if on the main thread run it, else `DispatchQueue.main.sync`" helper therefore syncs onto its own queue and libdispatch traps
   (SIGTRAP, "dispatch_sync called on queue already owned by current thread"). Recognize the queue with `DispatchQueue.getSpecific`.
+
+
+## Retained Electron Hub views (#42486)
+
+- A `BaseWindow` is absent from `BrowserWindow.getAllWindows()` and does not emit `browser-window-created`.
+  Observe `web-contents-created` for view responsiveness and test-only IPC instrumentation. Explicitly close
+  retained WebContents on host destruction; BaseWindow does not own their lifetime.
+- Detached HTML sandbox views are siblings of Hub views. Hide them when their Hub goes into the background,
+  while retaining the page-requested visibility independently so a round trip cannot reveal a hidden sandbox.
+
+## One Hub at several addresses (#47253)
+
+- Node's `http.request` ignores `createConnection` when `agent` is `false`: it makes a new agent that opens its own
+  connection, by default to port 80. To send a request over a TLS socket whose certificate was already checked, leave
+  `agent` out, and test that a server with another key receives nothing.
+- `session.fromPartition` storage is per address, so moving a window to another address of the same Hub loads a page
+  without a sign-in. Compare Hub identity and certificates in the main process before handing a token to that page.
+- A `hub_id`, a reported address and a reported fingerprint are all claims that any server can copy. Key saved sign-ins by
+  group, join groups only when both sides list each other, and test with a server that copies another Hub's ID.
+- Take a queued deep link out of its variable before handling it. The handler may queue the link again for Local Settings,
+  and clearing the variable afterwards loses it.
+- A window that stays open keeps its own copy of the saved route. When Local Settings changes the saved route, change that
+  copy too. Otherwise the window's next `hello` writes the old address list back.

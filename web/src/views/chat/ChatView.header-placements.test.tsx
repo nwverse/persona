@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveSidebarConversationMenuPlacements } from "../sidebar-conversation-menu-placements";
 import { groupAssistantMenu } from "../agent-menu-layout";
 import { ChatHeaderContribution } from "../shell/chat/ChatHeaderActions";
+import { setEscapeMode } from "../../lib/shortcuts-edit";
 import { openAgentMore } from "../../test/agent-menu";
 import { AGENT_ARCHIVES_FEATURE } from "../../lib/agent-archives";
 import { COMPACT_FEATURE, NEW_MAIN_FEATURE } from "../../lib/compaction";
@@ -333,6 +334,10 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     const uuid = "aaaaaaaa-0000-4000-8000-000000000001";
     const writeText = vi.fn();
     vi.stubGlobal("navigator", { clipboard: { writeText } });
+    // Copy session ID starts hidden on a wide window (#44011): this person turned it on.
+    managed.value = makeSnapshot([{
+      scope: uIPlacementScope("web:regular"), region_id: REGION, entries: [{ id: uIPlacementID(CONVERSATION_COPY_SESSION_ID), visibility: "more" }],
+    }]);
     const session = { ...agentSession, agent: "agy", session_id: "agy-w6g-p6", pane_id: "w6g:p6", aliases: [`agy-${uuid}`] };
     applyCompleteSessions([session], [], { features: [AGENT_ARCHIVES_FEATURE] });
     act(() => root.render(<ChatView mid="mac" sid={session.session_id} inPage />));
@@ -394,6 +399,7 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     const shareRow = menuRows().find((r) => r.textContent?.includes(t("chat-chatview.share")));
     expect(shareRow).toBeTruthy();
     act(() => shareRow!.click());
+    await act(() => vi.dynamicImportSettled());
     await vi.waitFor(() => {
       expect(fetched.some((u) => u.includes("/api/v1/agent-shares?machine=mac&session_id=s1"))).toBe(true);
     });
@@ -668,7 +674,16 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
 
     const stopRow = menuRows().find((r) => r.textContent?.includes(t("chat-chatview.interrupt")));
     expect(stopRow).toBeTruthy();
-    act(() => stopRow!.click());
+    expect(stopRow!.textContent).toContain("Esc");
+    try {
+      act(() => setEscapeMode("double"));
+      expect(stopRow!.textContent).toContain("Esc ×2");
+      act(() => setEscapeMode("off"));
+      expect(stopRow!.textContent).not.toContain("Esc");
+      act(() => stopRow!.click());
+    } finally {
+      act(() => setEscapeMode("single"));
+    }
     expect(onInterrupt).toHaveBeenCalledOnce();
   });
 
@@ -676,7 +691,7 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     // Omit AGENT_ARCHIVES_FEATURE so offerSessionDelete offers Delete chat alongside Review changes.
     applyCompleteSessions([agentSession], [], { features: [REVIEW_FEATURE] });
 
-    // 1. Pre-Phase-4 frozen baseline (only the original 12 entries adopted): all 10 new entries keep exact online defaults.
+    // 1. Pre-Phase-4 frozen baseline (only the original 12 entries adopted): all 10 new entries keep the released defaults.
     const phase3Baseline: UIPlacementBucket[] = [
       {
         scope: uIPlacementScope("global"),
@@ -693,7 +708,7 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
     await flush();
 
-    // Desktop toolbar does NOT promote any of the 10 More entries, and More menu keeps Pin, Mute, Review changes, Copy Session ID, Delete (and omits desktop Git).
+    // Desktop toolbar does NOT promote any of the 10 More entries, and More menu keeps Pin, Mute, Review changes and Delete (and omits desktop Git and Copy session ID).
     expect(toolbarButtonByLabel(t("chat-chatview.pin"))).toBeUndefined();
     expect(toolbarButtonByLabel(t("chat-chatview.mute"))).toBeUndefined();
     expect(toolbarButtonByLabel("Git")).toBeUndefined();
@@ -706,7 +721,7 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     expect(frozenLabels).toContain(t("chat-chatview.pin"));
     expect(frozenLabels).toContain(t("chat-chatview.mute"));
     expect(frozenLabels).toContain(t("chat-chatview.review_changes"));
-    expect(frozenLabels).toContain(t("chat-chatview.copy_session_id"));
+    expect(frozenLabels).not.toContain(t("chat-chatview.copy_session_id"));
     expect(frozenLabels).toContain(t("chat-chatview.delete_chat"));
     expect(frozenLabels).not.toContain("Git");
 
@@ -916,8 +931,10 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
 
   it("reserves compose for a standalone chat and distinguishes replacement from clearing", () => {
     const offered = ([CONVERSATION_NEW_CHAT, CONVERSATION_NEW_MAIN, CONVERSATION_CLEAR] as const).map((id) => ({ id, onSelect: vi.fn() }));
-    const { toolbar, overflow } = resolveConversationHeaderPlacements(900, offered);
-    expect(toolbar.find((item) => item.key === CONVERSATION_NEW_CHAT)?.icon).toBe("compose");
+    expect(resolveConversationHeaderPlacements(900, offered).hiddenIds).toContain(CONVERSATION_NEW_CHAT);
+    // A narrow window has New chat in More.
+    const { overflow } = resolveConversationHeaderPlacements(390, offered);
+    expect(overflow.find((item) => item.key === CONVERSATION_NEW_CHAT)?.icon).toBe("compose");
     expect(overflow.find((item) => item.key === CONVERSATION_NEW_MAIN)).toMatchObject({
       label: t("assistant-assistantchat.new_main_ellipsis"), icon: "repeat",
     });
@@ -983,10 +1000,46 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
 
     await openMoreMenu();
     const menuLabels = allMenuLabels();
-    expect(menuLabels).not.toContain(t("assistant-assistantchat.context_menu"));
-    expect(menuLabels).not.toContain(t("assistant-assistantchat.compact"));
-    expect(menuLabels).not.toContain(t("assistant-assistantchat.clear"));
-    expect(menuLabels).not.toContain(t("assistant-assistantchat.new_main_ellipsis"));
+    // Session details and copy actions remain accessible under Context even when compact/clear/new-main leave More (#51431).
+    expect(menuLabels).toContain(t("assistant-assistantchat.context_menu"));
+    act(() => menuRows().find((row) => row.textContent === t("assistant-assistantchat.context_menu"))!.click());
+    const contextLabels = allMenuLabels();
+    expect(contextLabels).toContain(t("chat-chatview.session_info"));
+    expect(contextLabels).not.toContain(t("assistant-assistantchat.compact"));
+    expect(contextLabels).not.toContain(t("assistant-assistantchat.clear"));
+    expect(contextLabels).not.toContain(t("assistant-assistantchat.new_main_ellipsis"));
+  });
+
+  it("lists an Assistant conversation's background tasks from the top bar only while it has some", async () => {
+    const button = () => toolbarButtonByLabel(t("sidepanel.background"));
+    applyCompleteSessions([assistantSession], []);
+    act(() => root.render(<ChatView mid="hub" sid="c2" assistant inPage />));
+    await flush();
+    expect(button()).toBeUndefined();
+
+    const background = ["Build", "Watch the deployment", "Integration suite"].map((description, i) => ({ id: `b${i}`, kind: "shell", description }));
+    act(() => upsertSession({ ...assistantSession, background }));
+    await flush();
+    expect(button()!.querySelector("[data-background-count]")?.textContent).toBe("3");
+    expect(button()!.getAttribute("aria-description")).toBe(t("chat-chatview.background_running", { count: 3 }));
+    act(() => button()!.click());
+    expect(getPanel()).toMatchObject({ kind: "background", mid: "hub", sid: "c2" });
+    expect(button()!.getAttribute("aria-pressed")).toBe("true");
+    act(() => button()!.click());
+    expect(getPanel()).toBeNull();
+  });
+
+  it("keeps a button that comes and goes outside the toolbar's limit", () => {
+    const [files, overview, newChat] = ["core/conversation.files", "core/conversation.session-overview", "core/conversation.new-chat"] as const;
+    const resolve = (limit: number, transient: boolean) => {
+      const bucket = { limit, entries: [files, overview, newChat].map((id) => ({ id, visibility: "pinned" as const })) };
+      const offered = [files, overview, newChat].map((id) => ({ id, transient: transient && id === overview, onSelect: () => {} }));
+      const { toolbar, overflow } = resolveConversationHeaderPlacements(900, offered, { compact: bucket, regular: bucket });
+      return [toolbar, overflow].map((list) => list.map((action) => action.key));
+    };
+    expect(resolve(2, false)).toEqual([[files, overview], [newChat]]);
+    expect(resolve(2, true)).toEqual([[files, overview, newChat], []]);
+    expect(resolve(0, true)).toEqual([[], [files, overview, newChat]]);
   });
 
   it("places move-direction and background-activity in More by default and supports promoting/hiding (#28869 Phase 8-2)", async () => {
@@ -1162,5 +1215,240 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     });
     await flush();
     expect(toolbarButtonByLabel(t("assistant-assistantchat.direction_handoff_ellipsis"))).toBeUndefined();
+  });
+
+  it("keeps desktop Compact-template hidden entries out of Agent More even when a side panel or split narrows the header below 640px (#45099)", async () => {
+    // Omit AGENT_ARCHIVES_FEATURE so offerSessionDelete offers Delete chat alongside Review changes.
+    applyCompleteSessions([agentSession], [], { features: [REVIEW_FEATURE] });
+    const regularResolved = [
+      { id: uIPlacementID(CONVERSATION_SESSION_OVERVIEW), visibility: "pinned" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_FILES), visibility: "pinned" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_TASKS), visibility: "pinned" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_LOCATE_IN_SIDEBAR), visibility: "more" as const, source: "override" as const },
+      { id: uIPlacementID(CONVERSATION_MUTE), visibility: "hidden" as const, source: "override" as const },
+      { id: uIPlacementID(CONVERSATION_GIT), visibility: "hidden" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_REVIEW_CHANGES), visibility: "hidden" as const, source: "override" as const },
+      { id: uIPlacementID(CONVERSATION_COPY_SESSION_ID), visibility: "hidden" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_DELETE), visibility: "hidden" as const, source: "override" as const },
+    ];
+    const compactResolved = [
+      { id: uIPlacementID(CONVERSATION_SESSION_OVERVIEW), visibility: "pinned" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_FILES), visibility: "more" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_TASKS), visibility: "more" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_LOCATE_IN_SIDEBAR), visibility: "more" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_MUTE), visibility: "more" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_GIT), visibility: "more" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_REVIEW_CHANGES), visibility: "more" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_COPY_SESSION_ID), visibility: "more" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_DELETE), visibility: "more" as const, source: "released" as const },
+    ];
+    managed.value = {
+      ...makeSnapshot(),
+      resolved: [
+        { scope: uIPlacementScope("web:regular"), region_id: REGION, count_rule: "overflow", limit: 4, entries: regularResolved },
+        { scope: uIPlacementScope("web:compact"), region_id: REGION, count_rule: "overflow", limit: 4, entries: compactResolved },
+      ],
+    };
+
+    // Desktop viewport (phone = false) with chat header narrowed to 550px by an open Git panel or split pane:
+    // desktop-hidden entries stay hidden, while desktop-pinned entries not pinned on compact fold into More.
+    media.phone = false;
+    media.headerWidth = 550;
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await flush();
+
+    expect(toolbarButtonByLabel(t("chat-chatview.files"))).toBeUndefined();
+    expect(toolbarButtonByLabel(t("sidepanel.conversation_tasks"))).toBeUndefined();
+
+    await openMoreMenu();
+    const desktopMore = allMenuLabels(true);
+    expect(desktopMore).toContain(t("chat-chatview.files"));
+    expect(desktopMore).toContain(t("sidepanel.conversation_tasks"));
+    expect(desktopMore).not.toContain("Git");
+    expect(desktopMore).not.toContain(t("chat-chatview.review_changes"));
+    expect(desktopMore).not.toContain(t("chat-chatview.mute"));
+    expect(desktopMore).not.toContain(t("chat-chatview.copy_session_id"));
+    expect(desktopMore).not.toContain(t("chat-chatview.delete_chat"));
+
+    // Phone viewport (phone = true) still uses web:compact, keeping those entries in More.
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      root.unmount();
+    });
+    root = createRoot(host);
+    media.phone = true;
+    media.headerWidth = 390;
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await flush();
+
+    await openMoreMenu();
+    const phoneMore = allMenuLabels(true);
+    expect(phoneMore).toContain("Git");
+    expect(phoneMore).toContain(t("chat-chatview.review_changes"));
+    expect(phoneMore).toContain(t("chat-chatview.mute"));
+    expect(phoneMore).toContain(t("chat-chatview.copy_session_id"));
+    expect(phoneMore).toContain(t("chat-chatview.delete_chat"));
+  });
+
+  it("folds desktop pinned entries into More at 639px and exposes them at 640px without reviving desktop-hidden entries (#45099)", async () => {
+    applyCompleteSessions([agentSession], [], { features: [REVIEW_FEATURE] });
+    const regularResolved = [
+      { id: uIPlacementID(CONVERSATION_SESSION_OVERVIEW), visibility: "pinned" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_FILES), visibility: "pinned" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_TASKS), visibility: "pinned" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_MUTE), visibility: "hidden" as const, source: "override" as const },
+      { id: uIPlacementID(CONVERSATION_GIT), visibility: "hidden" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_REVIEW_CHANGES), visibility: "hidden" as const, source: "override" as const },
+      { id: uIPlacementID(CONVERSATION_COPY_SESSION_ID), visibility: "hidden" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_DELETE), visibility: "hidden" as const, source: "override" as const },
+    ];
+    const compactResolved = [
+      { id: uIPlacementID(CONVERSATION_SESSION_OVERVIEW), visibility: "pinned" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_FILES), visibility: "more" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_TASKS), visibility: "more" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_MUTE), visibility: "more" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_GIT), visibility: "more" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_REVIEW_CHANGES), visibility: "more" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_COPY_SESSION_ID), visibility: "more" as const, source: "released" as const },
+      { id: uIPlacementID(CONVERSATION_DELETE), visibility: "more" as const, source: "released" as const },
+    ];
+    managed.value = {
+      ...makeSnapshot(),
+      resolved: [
+        { scope: uIPlacementScope("web:regular"), region_id: REGION, count_rule: "overflow", limit: 4, entries: regularResolved },
+        { scope: uIPlacementScope("web:compact"), region_id: REGION, count_rule: "overflow", limit: 4, entries: compactResolved },
+      ],
+    };
+
+    media.phone = false;
+    media.headerWidth = 639;
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await flush();
+    expect(toolbarButtonByLabel(t("chat-chatview.files"))).toBeUndefined();
+    expect(toolbarButtonByLabel(t("sidepanel.conversation_tasks"))).toBeUndefined();
+    await openMoreMenu();
+    const more639 = allMenuLabels(true);
+    expect(more639).toContain(t("chat-chatview.files"));
+    expect(more639).toContain(t("sidepanel.conversation_tasks"));
+    expect(more639).not.toContain("Git");
+    expect(more639).not.toContain(t("chat-chatview.review_changes"));
+    expect(more639).not.toContain(t("chat-chatview.mute"));
+    expect(more639).not.toContain(t("chat-chatview.copy_session_id"));
+    expect(more639).not.toContain(t("chat-chatview.delete_chat"));
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      root.unmount();
+    });
+    root = createRoot(host);
+    media.phone = false;
+    media.headerWidth = 640;
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await flush();
+    expect(toolbarButtonByLabel(t("chat-chatview.files"))).toBeTruthy();
+    expect(toolbarButtonByLabel(t("sidepanel.conversation_tasks"))).toBeTruthy();
+    await openMoreMenu();
+    const more640 = allMenuLabels(true);
+    expect(more640).not.toContain(t("chat-chatview.files"));
+    expect(more640).not.toContain(t("sidepanel.conversation_tasks"));
+    expect(more640).not.toContain("Git");
+    expect(more640).not.toContain(t("chat-chatview.review_changes"));
+    expect(more640).not.toContain(t("chat-chatview.mute"));
+    expect(more640).not.toContain(t("chat-chatview.copy_session_id"));
+    expect(more640).not.toContain(t("chat-chatview.delete_chat"));
+  });
+
+  it("offers Direction details in the header overflow menu for direction/leader chats and navigates to /todos?direction=...", async () => {
+    const directionSession: Session = {
+      ...assistantSession,
+      session_id: "dir-leader-1",
+      title: "Release Rollout",
+      manager: "assistant",
+    };
+    const ordinarySession: Session = {
+      ...assistantSession,
+      session_id: "ordinary-1",
+      title: "Ordinary Chat",
+    };
+    const mainSession: Session = {
+      ...assistantSession,
+      session_id: "main-1",
+      title: "Persona",
+    };
+    applyCompleteSessions([directionSession, ordinarySession, mainSession], [], {
+      assistant: {
+        machine_id: "hub",
+        main: "main-1",
+        leaders: ["dir-leader-1"],
+        conversations: [mainSession, directionSession, ordinarySession],
+      },
+    });
+    history.replaceState(null, "", "/persona/dir-leader-1");
+    managed.value = makeSnapshot();
+
+    // Direction conversation exposes "Direction details" inside the header overflow (···) menu by default.
+    act(() => {
+      root.render(
+        <Header
+          session={directionSession}
+          title="Release Rollout"
+          machineName="Hub"
+          siblings={[]}
+          assistant
+          direction
+          onInterrupt={() => {}}
+        />,
+      );
+    });
+    await flush();
+
+    expect(toolbarButtonByLabel(t("external-sources.direction_details"))).toBeUndefined();
+    await openMoreMenu();
+    expect(allMenuLabels(true)).toContain(t("external-sources.direction_details"));
+    const detailsItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find((el) => el.textContent?.trim() === t("external-sources.direction_details"));
+    expect(detailsItem).toBeDefined();
+    act(() => detailsItem!.click());
+    await flush();
+    expect(location.pathname + location.search).toBe("/todos?direction=dir-leader-1&manager=assistant");
+
+    // Ordinary non-direction assistant conversation does not expose "Direction details".
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      root.render(
+        <Header
+          session={ordinarySession}
+          title="Ordinary Chat"
+          machineName="Hub"
+          siblings={[]}
+          assistant
+          direction={false}
+          onInterrupt={() => {}}
+        />,
+      );
+    });
+    await flush();
+    await openMoreMenu();
+    expect(allMenuLabels(true)).not.toContain(t("external-sources.direction_details"));
+
+    // Main assistant conversation does not expose "Direction details".
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      root.render(
+        <Header
+          session={mainSession}
+          title="Persona"
+          machineName="Hub"
+          siblings={[]}
+          assistant
+          main
+          direction={false}
+          onInterrupt={() => {}}
+        />,
+      );
+    });
+    await flush();
+    await openMoreMenu();
+    expect(allMenuLabels(true)).not.toContain(t("external-sources.direction_details"));
   });
 });

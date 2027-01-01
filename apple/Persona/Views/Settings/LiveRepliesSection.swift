@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Settings › Claude Code › Live Replies (`LiveRepliesModel`): the switch for the computer picked at the top of the page,

@@ -11,24 +11,19 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
-
-// claudeTakeovers is the token -> plan handoff book; its mutex, expiry and
-// one-shot semantics live in node/agentexec/claude.TakeoverBook.
-type claudeTakeovers = claude.TakeoverBook[claudeTakeoverPlan]
 
 type claudeTakeoverSource struct {
 	path    string
 	file    os.FileInfo
 	desktop bool
 	resume  resumed
-}
-
-type claudeTakeoverPlan struct {
-	source claudeTakeoverSource
-	writer claudeTakeoverWriter
 }
 
 func claudeTakeoverRefusal(key string) error {
@@ -40,7 +35,7 @@ func (n *Node) claudeTakeoverRow(s *proto.Session) {
 	if !s.CanFork || s.Assistant || s.Agent != "claude" || n.freshFork(s.SessionID) {
 		return
 	}
-	state, ok := claude.TakeoverRowState(s.SourceKind, s.Status, canStopClaudeWriter)
+	state, ok := claude.TakeoverRowState(s.SourceKind, s.Status, claude.TakeoverStopSupported)
 	if !ok {
 		return
 	}
@@ -56,13 +51,6 @@ func (n *Node) claudeTakeoverRow(s *proto.Session) {
 	s.Capabilities = &caps
 }
 
-func claudeTranscriptProfile(path string) string { return claude.TranscriptProfile(path) }
-
-// Claude looks up --resume in the project directory of the original working directory. A later shell cd is not enough.
-func claudeTranscriptCwd(path string, dirs ...string) string {
-	return claude.TranscriptCwd(path, dirs, claudeProjectName)
-}
-
 func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
 	if !validID(id) || n.codexBlocked(id) || n.isAssistantSession(id) || n.freshFork(id) {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
@@ -73,19 +61,19 @@ func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
 	if _, _, runtime := n.runtimes.belongs(id); runtime || n.runtimes.unlistedTranscripts()[id] {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
-	st, _ := n.state.get(id)
+	st, _ := n.state.Get(id)
 	path := n.claudeTranscript(id, true)
-	if st.IsSubagent || path == "" || !n.forkable(proto.Session{SessionID: id, Agent: "claude"}) {
+	if st.IsSubagent() || path == "" || !n.forkableIn(proto.Session{SessionID: id, Agent: "claude"}, nil) {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
-	profile := claudeTranscriptProfile(path)
+	profile := claude.TranscriptProfile(path)
 	file, err := os.Lstat(path)
 	if err != nil || !file.Mode().IsRegular() || file.Size() == 0 || profile == "" {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
 	m := n.meta(path, file)
-	cwd := claudeTranscriptCwd(path, st.Cwd, m.start, m.cwd)
-	if cwd == "" || identity.IsAssistantDir(cwd) || !n.sessionScopeAllows(cwd) || n.listBlocked(id, cwd) {
+	cwd := claude.TranscriptCwd(path, []string{st.Cwd(), m.start, m.cwd}, sessionassistant.ClaudeProjectName)
+	if cwd == "" || identity.IsAssistantDir(cwd) || !n.sessionScopeAllows(cwd) || n.listBlockedIn(id, cwd, nil) {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
 	var indexed bool
@@ -94,17 +82,17 @@ func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
 	}
 	launcher, execution := n.resumeLauncher(st, id, sendOpts{})
 	execution.Model = firstNonEmpty(execution.Model, m.model)
-	execution.Source, execution.ConfigDir, execution.PlanThen, execution.EnforceReadonly = st.ModelSource, profile, st.PlanThen, st.DispatchReadonly
+	execution.Source, execution.ConfigDir, execution.PlanThen, execution.EnforceReadonly, execution.SkipLiveReplies = st.ModelSource(), profile, st.PlanThen(), st.DispatchReadonly(), st.SkipLiveReplies()
 	mode, effort := n.currentModes(id, m)
 	return claudeTakeoverSource{path: path, file: file, desktop: indexed || m.surface == transcript.SurfaceDesktop || isDesktopLauncher(launcher),
 		resume: resumed{cwd: cwd, launcher: launcher, mode: mode, effort: effort, tab: m.title, execution: execution}}, nil
 }
 
 func (n *Node) prepareClaudeTakeover(ctx context.Context, id string) (*proto.ClaudeTakeoverPlan, error) {
-	if err := n.state.loaded(ctx); err != nil {
+	if err := n.state.Loaded(ctx); err != nil {
 		return nil, err
 	}
-	if n.isVisitorSession(id) {
+	if n.sessionFlags().Visitor(id) {
 		return nil, claudeTakeoverRefusal("unsupported")
 	}
 	src, err := n.claudeTakeoverSource(id)
@@ -113,7 +101,7 @@ func (n *Node) prepareClaudeTakeover(ctx context.Context, id string) (*proto.Cla
 	}
 	writer, err := n.claudeTakeoverWriter(id, src.resume.execution.ConfigDir)
 	desktop := src.desktop || claude.IsDesktopEntrypoint(writer.Entrypoint())
-	canStop := canStopClaudeTakeoverWriter(writer)
+	canStop := writer.CanStop(claude.NewSystemWriterPort(processArgv))
 	hostAvailable := true
 	if !desktop && !(err != nil || writer.PID() != 0 && !canStop) {
 		if _, hostErr := n.takeoverHost(ctx); hostErr != nil {
@@ -127,7 +115,9 @@ func (n *Node) prepareClaudeTakeover(ctx context.Context, id string) (*proto.Cla
 	}
 	fillClaudeTakeoverResume(writer, &src.resume)
 	p.Token = newUUID()
-	n.claudeTakeovers.Put(p.Token, id, claudeTakeoverPlan{source: src, writer: writer}, time.Now(), takeoverPlanTTL)
+	plan := claude.NewTakeoverPlan(src.path, src.file, src.desktop, src.resume.cwd,
+		src.resume.launcher, src.resume.mode, src.resume.execution.Model, writer)
+	n.claudeTakeovers.Put(p.Token, id, plan, time.Now(), takeoverPlanTTL)
 	return p, nil
 }
 
@@ -147,15 +137,14 @@ func (n *Node) commitClaudeTakeover(ctx context.Context, id, token string, confi
 	if err != nil {
 		return nil, claudeTakeoverRefusal("changed")
 	}
-	if claude.CommitSourceChanged(src.desktop, src.path, os.SameFile(src.file, p.source.file),
-		src.resume.cwd, p.source.path, p.source.resume.cwd) {
+	if p.SourceChanged(src.path, src.resume.cwd, src.file, src.desktop) {
 		return nil, claudeTakeoverRefusal("changed")
 	}
 	// Keep the launcher's identity even if the original exited after preparation and its environment is gone.
+	storedLauncher, storedMode, storedModel := p.StoredResume()
 	r := src.resume
 	r.launcher, r.mode, r.execution.Model = claude.MergeTakeoverResume(
-		r.launcher, r.mode, r.execution.Model,
-		p.source.resume.launcher, p.source.resume.mode, p.source.resume.execution.Model)
+		r.launcher, r.mode, r.execution.Model, storedLauncher, storedMode, storedModel)
 	r.execution.RequireClaudeHooks = true
 	hostCtx, err := n.checkClaudeTakeoverStart(ctx, id, r)
 	if err != nil {
@@ -171,14 +160,16 @@ func (n *Node) commitClaudeTakeover(ctx context.Context, id, token string, confi
 		return nil, err
 	}
 	writer, err := n.claudeTakeoverWriter(id, r.execution.ConfigDir)
-	refusal, stop := claude.CommitWriterVerdict(writer.PID(), p.writer.PID(), err,
-		canStopClaudeTakeoverWriter(writer), goneClaudeTakeoverWriter(p.writer), writer == p.writer)
+	plannedWriter := p.Writer()
+	port := claude.NewSystemWriterPort(processArgv)
+	refusal, stop := claude.CommitWriterVerdict(writer.PID(), plannedWriter.PID(), err,
+		writer.CanStop(port), plannedWriter.Gone(port), writer == plannedWriter)
 	if refusal != "" {
 		return nil, claudeTakeoverRefusal(refusal)
 	}
 	if stop {
-		if err := stopClaudeTakeoverWriter(writer, ctx, id, r.execution.ConfigDir); err != nil {
-			return nil, err
+		if err := writer.Stop(ctx, id, r.execution.ConfigDir, claude.NewSystemWriterPort(processArgv), takeoverExitWait); err != nil {
+			return nil, mapClaudeStopErr(ctx, err)
 		}
 	}
 	if err := settledTakeoverTranscript(ctx, src.path, claudeTakeoverRefusal("fork_only")); err != nil {
@@ -199,7 +190,7 @@ func (n *Node) commitClaudeTakeover(ctx context.Context, id, token string, confi
 	return n.start(hostCtx, r.cwd, r.launcher, "", id, r.workspaceID, r.mode, r.effort, r.tab, "", "claude", r.execution)
 }
 
-func (n *Node) claudeTakeoverWriter(id, profile string) (claudeTakeoverWriter, error) {
+func (n *Node) claudeTakeoverWriter(id, profile string) (claude.TakeoverWriter, error) {
 	writer, err := claudeWriterIn(id, profile)
 	if err != nil {
 		return writer, err
@@ -223,13 +214,14 @@ func (n *Node) checkClaudeTakeoverStart(ctx context.Context, id string, r resume
 	if _, _, err := n.checkStart(r.cwd, r.launcher, id, r.mode, r.effort, "claude"); err != nil {
 		return ctx, claudeTakeoverRefusal("fork_only")
 	}
-	if _, err := n.readyManagedLauncher(ctx, r.launcher); err != nil {
+	if _, err := n.managed.Ready(ctx, r.launcher, n); err != nil {
 		return ctx, claudeTakeoverRefusal("fork_only")
 	}
-	if _, codex := n.codexLauncher(ctx, r.launcher); codex || !n.canLoadClaudeTakeoverHooks(ctx) {
+	ver, ok := n.canLoadClaudeTakeoverHooks(ctx)
+	if _, codex := n.codexLauncher(ctx, r.launcher); codex || !ok {
 		return ctx, claudeTakeoverRefusal("fork_only")
 	}
-	ctx = context.WithValue(ctx, claudePluginsChecked{}, true)
+	ctx = context.WithValue(ctx, claudePluginsChecked{}, ver)
 	if r.execution.Model != "" {
 		if agent, err := n.launcherModelCheck(ctx, r.launcher, r.execution.Model); err != nil || agent != "claude" {
 			return ctx, claudeTakeoverRefusal("fork_only")
@@ -242,27 +234,30 @@ func (n *Node) checkClaudeTakeoverStart(ctx context.Context, id string, r resume
 }
 
 // canLoadClaudeTakeoverHooks waits for a current version: the original Claude is stopped on its answer.
-func (n *Node) canLoadClaudeTakeoverHooks(ctx context.Context) bool {
-	_, err := os.Stat(filepath.Join(n.hooksPlugin("claude"), "hooks", "hooks.json"))
-	return err == nil && n.claudePluginsBy(ctx, (*claude.VersionCache).Fresh)
+func (n *Node) canLoadClaudeTakeoverHooks(ctx context.Context) (string, bool) {
+	if _, err := os.Stat(filepath.Join(n.hooksPlugin("claude"), "hooks", "hooks.json")); err != nil {
+		return "", false
+	}
+	v := n.claudeVersionForStart(ctx, (*claude.VersionCache).Fresh)
+	return v, versionAtLeast(v, pluginMinVersion)
 }
 
 // A wrapper that pins another profile would otherwise override the launch's environment assignment.
 func (n *Node) checkPinnedClaudeProfile(ctx context.Context, launcher, profile string) error {
-	if m, managed := n.managedLauncher(launcher); managed {
-		if d, set := providerEnv(m, "", "", false)["CLAUDE_CONFIG_DIR"]; set && !sameScopePath(proto.ExpandHome(d, n.home), profile) {
+	if m, managed := n.managed.Launcher(launcher); managed {
+		if d, set := modelswitch.ProviderEnv(m, "", "", false)["CLAUDE_CONFIG_DIR"]; set && !nodeassistant.SameScopePath(proto.ExpandHome(d, n.home), profile) {
 			return claudeTakeoverRefusal("fork_only")
 		}
 	} else if launcher != "claude" {
-		p, err := n.launcherProbe(ctx, launcher)
-		if err != nil && !errors.Is(err, errProbeUnseen) {
+		p, err := n.launcherConfig().Probe(ctx, launcher)
+		if err != nil && !errors.Is(err, usagequota.ErrProbeUnseen) {
 			return err
 		}
-		if d, set := p.Env["CLAUDE_CONFIG_DIR"]; set && !sameScopePath(proto.ExpandHome(d, n.home), profile) {
+		if d, set := p.Env["CLAUDE_CONFIG_DIR"]; set && !nodeassistant.SameScopePath(proto.ExpandHome(d, n.home), profile) {
 			return claudeTakeoverRefusal("fork_only")
 		}
 		for _, key := range p.Unset {
-			if key == "CLAUDE_CONFIG_DIR" && !sameScopePath(filepath.Join(n.home, ".claude"), profile) {
+			if key == "CLAUDE_CONFIG_DIR" && !nodeassistant.SameScopePath(filepath.Join(n.home, ".claude"), profile) {
 				return claudeTakeoverRefusal("fork_only")
 			}
 		}

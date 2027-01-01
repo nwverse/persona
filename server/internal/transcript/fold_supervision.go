@@ -349,6 +349,10 @@ func hasOwnerAlertAttemptInRange(items []proto.Item, start, end int, paired map[
 			if res != nil && !res.IsError && supervisionFinishVisibility(*res) == "user" {
 				return true
 			}
+		case "interaction_answer":
+			if res != nil && !res.IsError && supervisionFinishVisibility(*res) == "user" {
+				return true
+			}
 		case "task_review":
 			trimmed := bytes.TrimSpace(input)
 			if len(trimmed) == 0 || trimmed[0] != '{' || bytes.Contains(trimmed, []byte(`"zz_persona_clipped"`)) {
@@ -438,8 +442,8 @@ func silentSupervisionRoundHasToolError(items []proto.Item) bool {
 }
 
 // silentSupervisionRoundHasInvalidReceipt reports a noop/downgraded
-// supervision_finish receipt in the round. Such a receipt is not a clean silent
-// completion even if a later valid receipt is also present.
+// supervision_finish or atomic interaction_answer finish receipt in the round.
+// Such a receipt is not a clean silent completion even if a later valid receipt is also present.
 func silentSupervisionRoundHasInvalidReceipt(items []proto.Item, uses map[string]proto.Item) bool {
 	for _, it := range items {
 		if it.Kind != proto.KindToolResult || it.IsError || it.ToolUseID == "" {
@@ -450,7 +454,7 @@ func silentSupervisionRoundHasInvalidReceipt(items []proto.Item, uses map[string
 			continue
 		}
 		name, _ := supervisionToolCall(use)
-		if supervisionToolName(name) != "supervision_finish" {
+		if !isSupervisionFinishTool(supervisionToolName(name)) {
 			continue
 		}
 		_, noop, downgraded, ok := supervisionFinishReceipt(it)
@@ -537,7 +541,11 @@ func promotedSupervisionRound(items []proto.Item, uses map[string]proto.Item) bo
 	return false
 }
 
-var supervisionTools = []string{"notify_user", "ask_user", "urgent_call", "supervision_finish", "task_review", "ask_escalate", "message_react"}
+var supervisionTools = []string{"notify_user", "ask_user", "urgent_call", "supervision_finish", "interaction_answer", "task_review", "ask_escalate", "message_react"}
+
+func isSupervisionFinishTool(name string) bool {
+	return name == "supervision_finish" || name == "interaction_answer"
+}
 
 // ToolUseMayAffectSupervision reports whether a call can affect a supervision
 // round's visibility, including a dispatcher call with an incomplete stored item.
@@ -627,7 +635,7 @@ func supervisionFinishVisibility(result proto.Item) string {
 }
 
 func silentSupervisionFinish(toolName string, result proto.Item) bool {
-	if result.IsError || toolName != "supervision_finish" {
+	if result.IsError || !isSupervisionFinishTool(toolName) {
 		return false
 	}
 	visibility, noop, downgraded, ok := supervisionFinishReceipt(result)
@@ -706,6 +714,10 @@ func parseInternalAskEscalateJSON(body string) bool {
 // supervisionUserAction keeps successful explicit user actions visible even when
 // their tool calls and results are replaced by a server-side work fold.
 func supervisionUserAction(run []proto.Item, uses map[string]proto.Item) bool {
+	return hasSuccessfulUserAction(run, uses, visibleReview)
+}
+
+func hasSuccessfulUserAction(run []proto.Item, uses map[string]proto.Item, reviewAction func(reviewActionInput, proto.Item) bool) bool {
 	for _, result := range run {
 		if result.Kind != proto.KindToolResult || result.IsError {
 			continue
@@ -723,26 +735,28 @@ func supervisionUserAction(run []proto.Item, uses map[string]proto.Item) bool {
 			if !internalAskEscalateResult(result) {
 				return true
 			}
-		case "supervision_finish":
+		case "supervision_finish", "interaction_answer":
 			if supervisionFinishVisibility(result) == "user" {
 				return true
 			}
 		case "task_review":
-			var review struct {
-				Verdict   string `json:"verdict"`
-				UserCheck bool   `json:"user_check"`
-			}
-			if json.Unmarshal(input, &review) != nil {
-				continue
-			}
-			internalAccepted := false
-			if review.Verdict == "accepted" && !review.UserCheck {
-				internalAccepted = parseInternalReviewJSON(strings.TrimSpace(StripToolResultTimestampHeaders(result.Text)))
-			}
-			if (review.Verdict == "accepted" || review.Verdict == "needs_user") && !internalAccepted {
+			var review reviewActionInput
+			if json.Unmarshal(input, &review) == nil && reviewAction(review, result) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+type reviewActionInput struct {
+	Verdict   string `json:"verdict"`
+	UserCheck bool   `json:"user_check"`
+}
+
+func visibleReview(review reviewActionInput, result proto.Item) bool {
+	if review.Verdict == "accepted" && !review.UserCheck {
+		return !parseInternalReviewJSON(strings.TrimSpace(StripToolResultTimestampHeaders(result.Text)))
+	}
+	return review.Verdict == "accepted" || review.Verdict == "needs_user"
 }

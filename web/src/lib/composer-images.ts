@@ -1,3 +1,4 @@
+import { ephemeralChat, expiredChat, onEphemeralEnd } from "./ephemeral-chat";
 import { useEffect, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { credentialOwner, onCredentialChange, subscribeCredentialOwner } from "./api";
@@ -17,6 +18,8 @@ export interface Attachment extends DraftImage {
   edited?: EditedImage;
   /** A picked file can have a full-size original and a smaller send payload. */
   original?: Blob;
+  /** Full-resolution rendered markup blob when edited (uploaded as the preserved original). */
+  editedOriginal?: Blob;
   /** A long picture cut into slices (#35106): the pictures sent, in reading order (`data` is the first). */
   slices?: PictureSlice[];
   /** How many slices it was cut into; more than `slices` when only the first ones fit the message. */
@@ -155,7 +158,7 @@ export function useComposerPreparingImages(key: string | null): PreparingAttachm
 
 /** Synchronously register a preparing placeholder tile before async decode/scaling starts. */
 export function startPreparingComposerImage(key: string, file: File): PreparingAttachment | null {
-  if (conversationKeyDeleted(key)) return null;
+  if (expiredChat(key) || conversationKeyDeleted(key)) return null;
   const currentScope = scope();
   const existing = preparingDrafts.get(key);
   if (existing && existing.scope !== currentScope) clearPreparingKey(key);
@@ -165,8 +168,8 @@ export function startPreparingComposerImage(key: string, file: File): PreparingA
   const item: PreparingAttachment = { id: uuid(), name: file.name || "image.png", url: URL.createObjectURL(file) };
   tileOrder.set(item.id, ++tileSeq);
   preparingKeys.set(item.id, key);
-  const items = preparingDrafts.get(key)?.items ?? EMPTY_PREPARING;
-  preparingDrafts.set(key, { scope: currentScope, items: [...items, item] });
+  const attachments = [...(preparingDrafts.get(key)?.items ?? EMPTY_PREPARING), item];
+  preparingDrafts.set(key, { scope: currentScope, items: attachments });
   emit();
   return item;
 }
@@ -311,7 +314,7 @@ export function hydrateComposerImages(key: string) {
     pruneTileOrder(existing.images);
     drafts.delete(key);
   }
-  if (conversationKeyDeleted(key) || !hasImageDraft(key)) return;
+  if (ephemeralChat(key) || conversationKeyDeleted(key) || !hasImageDraft(key)) return;
   const draft = putDraft(key, EMPTY);
   const hydration = withDisk(key, draft, async (store, current) => {
     const images = await store.readImageDraft(key, current);
@@ -336,6 +339,12 @@ export function useComposerImages(key: string | null): Attachment[] {
 }
 
 function put(key: string, images: Attachment[]) {
+  if (ephemeralChat(key)) {
+    if (images.length) putDraft(key, images);
+    else drafts.delete(key);
+    emit();
+    return;
+  }
   if (!images.length && !drafts.has(key) && !hasImageDraft(key)) return;
   if (!images.length) forgetImageDraftMarker(key);
   const draft = putDraft(key, images);
@@ -349,16 +358,24 @@ function put(key: string, images: Attachment[]) {
 
 export function setComposerImages(key: string, images: Attachment[]) {
   const previous = drafts.get(key)?.images ?? EMPTY;
-  if (conversationKeyDeleted(key)) {
+  if (expiredChat(key) || conversationKeyDeleted(key)) {
     releaseAttachments(images.filter((image) => !previous.includes(image)));
     images = EMPTY;
   }
   if (preparingDrafts.has(key)) {
     for (const image of images) if (!tileOrder.has(image.id)) tileOrder.set(image.id, ++tileSeq);
   }
+  const keepIds = new Set(images.map((image) => image.id));
   releaseAttachments(previous, new Set(images.flatMap(({ url, edited }) => edited ? [url, edited.source] : [url])));
-  pruneTileOrder(previous, new Set(images.map((image) => image.id)));
+  pruneTileOrder(previous, keepIds);
+  for (const old of previous) if (!keepIds.has(old.id)) onImageRemoved?.(old.id);
   put(key, images);
+}
+
+let onImageRemoved: ((id: string) => void) | undefined;
+/** Registers a cleanup hook called when an attachment leaves a draft (used by lazy image-originals). */
+export function setComposerImageRemovedHook(fn: (id: string) => void) {
+  onImageRemoved = fn;
 }
 
 /** Ensure the current attachment snapshot is on its way to disk before a page-hide or deferred reload. */
@@ -435,8 +452,7 @@ export function takeComposerImages(key: string, sent: Attachment[]): (restore: b
   };
 }
 
-onConversationDeleted((mid, sid) => {
-  const key = `${mid}/${sid}`;
+function clearDraftKey(key: string) {
   const clearedPreparing = clearPreparingKey(key);
   setComposerImages(key, EMPTY);
   for (const send of sending) {
@@ -446,7 +462,9 @@ onConversationDeleted((mid, sid) => {
     pruneTileOrder(send.images);
   }
   if (clearedPreparing) emit();
-});
+}
+onConversationDeleted((mid, sid) => clearDraftKey(`${mid}/${sid}`));
+onEphemeralEnd(clearDraftKey);
 
 function clearOwner() {
   const changed = drafts.size > 0 || preparingDrafts.size > 0;

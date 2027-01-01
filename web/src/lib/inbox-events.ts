@@ -105,6 +105,8 @@ export interface InboxSuggestion extends InboxSuggestionOffers {
   handback?: boolean;
   /** The Hub has newer conversation content than this reply answers. */
   target_stale?: boolean;
+  /** Opaque token naming the item's current reply target while `target_stale` is true. */
+  target_token?: string;
   machine_id?: string;
   /** The existing conversation proposed by a handoff suggestion, or the linked Agent session an agent suggestion proposes continuing. */
   session_id?: string;
@@ -206,6 +208,12 @@ export function preparing(it: InboxItem): boolean {
 
 export function handlingFailed(it: InboxItem): boolean {
   return it.handling?.state === "failed";
+}
+
+export function canRetryHandling(item: InboxItem): boolean {
+  const state = item.agent?.state;
+  return !item.done_at && !item.suggestion && state !== "running" && state !== "queued" &&
+    (item.handling ? handlingFailed(item) : item.now === "failed" || state === "failed");
 }
 
 /** Whether an agent suggestion targets an existing linked Agent session instead of starting a new one. */

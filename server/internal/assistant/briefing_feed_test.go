@@ -12,6 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -58,10 +63,8 @@ func TestBriefItemIsWrittenWithoutLark(t *testing.T) {
 func TestBriefRowsNameTheChatTheyCameFrom(t *testing.T) {
 	e := newBriefRunEnvWith(t, true, func(e *briefRunEnv) {
 		e.later("1", "todo_a", "新接口用 snake_case 还是 camelCase？", time.Hour)
-		e.s.fleet.mu.Lock()
-		e.s.fleet.interactions["ix_bare"] = &pending{ix: proto.Interaction{ID: "ix_bare", Kind: proto.IxQuestion,
-			Questions: []proto.Question{{Question: "不在哪个会话里的问题"}}, CreatedAt: time.Now().Add(-time.Minute)}}
-		e.s.fleet.mu.Unlock()
+		pendCard(e.s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_bare", Kind: proto.IxQuestion,
+			Questions: []proto.Question{{Question: "不在哪个会话里的问题"}}, CreatedAt: time.Now().Add(-time.Minute)}})
 	})
 	items := e.briefItems()
 	var b briefBody
@@ -123,9 +126,7 @@ func TestBriefAcceptRoute(t *testing.T) {
 		t.Fatalf("an earlier round: %d", code)
 	}
 	// The task is asked again (another round, #4853): the item's button is an earlier round's now.
-	e.s.accept.mu.Lock()
-	e.s.accept.asks["todo_v1"].AskedAt = b.Accept[0].AskedAt.Add(time.Minute)
-	e.s.accept.mu.Unlock()
+	acceptancetest.Edit(e.s.accept, "todo_v1", func(a *acceptance.Ask) { a.AskedAt = b.Accept[0].AskedAt.Add(time.Minute) })
 	old, _ := json.Marshal(b.Accept[0].AskedAt)
 	if code := post(`{"asked_at":` + string(old) + `}`); code != http.StatusConflict || !askOf(e.s, "todo_v1").AcceptedAt.IsZero() {
 		t.Fatalf("the button of the round before: %d", code)
@@ -169,10 +170,10 @@ func TestBriefAcceptAfterARestart(t *testing.T) {
 	e := newBriefEnv(t)
 	asked := time.Now().Add(-30 * time.Hour).UTC()
 	e.s.todos.todos["todo_v1"] = &Todo{ID: "todo_v1", Title: "修登录崩溃", Origin: "conv1"}
-	if err := e.st.PutSetting(context.Background(), acceptanceKey, map[string]*acceptAsk{"todo_v1": {MessageID: "om_v1", Messages: []string{"om_v1"}, AskedAt: asked}}); err != nil {
+	if err := e.st.PutSetting(context.Background(), acceptancetest.Key, map[string]*acceptance.Ask{"todo_v1": {MessageID: "om_v1", Messages: []string{"om_v1"}, AskedAt: asked}}); err != nil {
 		t.Fatal(err)
 	}
-	e.s.accept.loaded, e.s.accept.asks = false, nil
+	rereadAsks(e.s)
 	if ok, _ := e.s.acceptReviewRound(context.Background(), "todo_v1", asked.Format(timeKeyLayout)); !ok.taken {
 		t.Fatal("the button of the round that waits was refused before the asks were read")
 	}
@@ -194,7 +195,7 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 		"reopened":  {ID: "reopened", ReopenedAt: &closed},
 		"accepted":  {ID: "accepted"},
 		"automatic": {ID: "automatic", DoneAt: &closed, DoneBy: db.DoneByAuto},
-		"retry":     {ID: "retry", Supervision: &Supervision{State: reviewUserCheck, Reviews: []TaskReview{{At: old, Verdict: reviewAccepted, UserCheck: true}}}},
+		"retry":     {ID: "retry", Supervision: &Supervision{State: todobook.ReviewUserCheck, Reviews: []TaskReview{{At: old, Verdict: todobook.ReviewAccepted, UserCheck: true}}}},
 	}
 	// An old closed task, including one that still has a verification ask, can fall
 	// outside the actual list the web reads when the page opens.
@@ -203,14 +204,11 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 		s.todos.todos[id] = &Todo{ID: id, CreatedAt: fresh, DoneAt: &fresh}
 	}
 	s.todos.mu.Unlock()
-	s.accept.mu.Lock()
-	s.accept.loaded = true
-	s.accept.asks = map[string]*acceptAsk{
+	acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{
 		"closed": {AskedAt: old}, "again": {AskedAt: fresh}, "reopened": {AskedAt: old},
 		"accepted": {AskedAt: old, AcceptedAt: closed}, "automatic": {AskedAt: old},
 		"retry": {AskedAt: old, AcceptedAt: closed},
-	}
-	s.accept.mu.Unlock()
+	})
 	page, _ := todoPageGet(t, s, "?closed_limit=50")
 	if len(page.Todos) < 50 {
 		t.Fatalf("bounded list has only %d rows", len(page.Todos))
@@ -228,10 +226,7 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 	rows := []round{{"closed", old, "kept"}, {"again", old, "kept"}, {"again", fresh, "kept"},
 		{"reopened", old, "kept"}, {"accepted", old, "kept"}, {"automatic", old, "kept"},
 		{"retry", old, "kept"}, {"deleted", old, "kept"}}
-	saved, err := s.appendFeedAt(ctx, "brief-chat", feedBrief, "routine", map[string]any{"accept": rows, "future": true}, closed)
-	if err != nil {
-		t.Fatal(err)
-	}
+	saved := keepFeed(t, s, "brief-chat", feedBrief, "routine", map[string]any{"accept": rows, "future": true}, closed)
 	for _, query := range []string{"", "?paginate=1"} {
 		code, response := inboxCall(t, s, "GET", "/api/v1/assistant/conversations/brief-chat/feed"+query, "")
 		items := pageItems(t, response)
@@ -266,7 +261,7 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 func TestBriefFeedUnreadableAcceptanceIsRetryable(t *testing.T) {
 	s, _, st := modelService(t)
 	st.failing(true)
-	item := FeedItem{Kind: feedBrief, Body: json.RawMessage(`{"accept":[{"id":"example","asked_at":"2026-01-01T08:00:00Z"}]}`)}
+	item := assistantwire.FeedItem{Kind: feedBrief, Body: json.RawMessage(`{"accept":[{"id":"example","asked_at":"2026-01-01T08:00:00Z"}]}`)}
 	if got := s.presentFeedItem(t.Context(), item, nil); string(got.Body) != string(item.Body) {
 		t.Fatalf("unreadable book settled a row: %s", got.Body)
 	}

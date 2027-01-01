@@ -1,5 +1,6 @@
 package persona.core.hub
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -14,10 +15,15 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import persona.core.contracts.JsonCodec
+import persona.core.contracts.generated.RolePipelineRecoveryKind
 
 /** "Retry" and "Remove" on a task (#1396): the hub's routes, the todo it answers, and its refusal kept for the user. */
 class HttpTasksApiTest {
-    private fun api(server: MockWebServer, lookup: Boolean = false): HttpTasksApi {
+    private fun api(server: MockWebServer, lookup: Boolean = false,
+        features: MutableStateFlow<Set<String>> = MutableStateFlow(if (lookup) setOf("sessions_lookup") else emptySet())): HttpTasksApi {
         val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
         // Use the 4-arg requestWithOptions constructor so the test double forwards
         // TasksRequestOptions.headers (e.g. X-Persona-Features from feed reads, #23057); the
@@ -27,7 +33,7 @@ class HttpTasksApiTest {
             val builder = Request.Builder().url(server.url(path)).method(method, rb)
             options.headers.forEach { (name, value) -> builder.header(name, value) }
             http.newCall(builder.build()).execute()
-        }, kotlinx.coroutines.flow.MutableStateFlow(if (lookup) setOf("sessions_lookup") else emptySet()))
+        }, features)
     }
 
     /** A successful read-only Core detail used to resolve an unknown id before its first write. */
@@ -47,11 +53,53 @@ class HttpTasksApiTest {
             assertEquals(true, api.lnMode().enabled)
             val rows = api.pushIntercepts().intercepts
             assertEquals(listOf("One", "Two"), rows.map { it.title ?: it.body })
-            assertEquals("/api/v1/push/ln-mode", server.takeRequest().path)
+            assertEquals("/api/v1/push/grading", server.takeRequest().path)
             assertEquals("/api/v1/push/intercepts", server.takeRequest().path)
             assertEquals("2026-11-14T01:00:00.123456789Z", rows.first().at)
         }
     }
+    @Test fun pipelineRecoveryHotSwapCancelAndResumePostCanonicalBodies() = runBlocking {
+        MockWebServer().use { server ->
+            repeat(4) { server.enqueue(MockResponse().setBody("{}")) }
+            val api = api(server)
+            api.recoverRolePipeline(
+                "t1", "work", RolePipelineRecoveryKind.SkipReview,
+                expectedRevision = 7, idempotencyKey = "key-1", note = "skip it",
+            )
+            api.hotSwapRolePipeline("t1", "work", "@reviewer", "switch", expectedRevision = 8, idempotencyKey = "key-2")
+            api.cancelRolePipeline("t1", "work", expectedRevision = 9, idempotencyKey = "key-3")
+            api.resumeRolePipeline("t1", "work")
+
+            val recover = server.takeRequest()
+            assertEquals("/api/v1/tasks/t1/pipeline/recover", recover.path)
+            assertEquals("POST", recover.method)
+            assertEquals("work", recover.getHeader("X-Persona-Manager"))
+            val recoverBody = JsonCodec.parseToJsonElement(recover.body.readUtf8()).jsonObject
+            assertEquals("skip_review", recoverBody["action"]?.jsonPrimitive?.content)
+            assertEquals("7", recoverBody["expected_revision"]?.jsonPrimitive?.content)
+            assertEquals("key-1", recoverBody["idempotency_key"]?.jsonPrimitive?.content)
+            assertEquals("skip it", recoverBody["note"]?.jsonPrimitive?.content)
+
+            val swap = server.takeRequest()
+            assertEquals("/api/v1/tasks/t1/pipeline/hot-swap", swap.path)
+            val swapBody = JsonCodec.parseToJsonElement(swap.body.readUtf8()).jsonObject
+            assertEquals("@reviewer", swapBody["role"]?.jsonPrimitive?.content)
+            assertEquals("switch", swapBody["reason"]?.jsonPrimitive?.content)
+            assertEquals("8", swapBody["expected_revision"]?.jsonPrimitive?.content)
+            assertEquals("key-2", swapBody["idempotency_key"]?.jsonPrimitive?.content)
+
+            val cancel = server.takeRequest()
+            assertEquals("/api/v1/tasks/t1/pipeline/cancel", cancel.path)
+            val cancelBody = JsonCodec.parseToJsonElement(cancel.body.readUtf8()).jsonObject
+            assertEquals("9", cancelBody["expected_revision"]?.jsonPrimitive?.content)
+            assertEquals("key-3", cancelBody["idempotency_key"]?.jsonPrimitive?.content)
+
+            val resume = server.takeRequest()
+            assertEquals("/api/v1/tasks/t1/pipeline/resume", resume.path)
+            assertEquals("POST", resume.method)
+        }
+    }
+
     @Test fun boundAgentLookupEscapesExactIdentityAndRejectsAnUnrelatedRow() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody("""{"sessions":[{"machine_id":"box","session_id":"original/1","state":"working"}]}"""))
@@ -64,6 +112,24 @@ class HttpTasksApiTest {
             assertEquals("0", request.requestUrl?.queryParameter("summary"))
             server.enqueue(MockResponse().setBody("""{"sessions":[{"machine_id":"box","session_id":"other"}]}"""))
             assertNull(api.taskAgent(key))
+        }
+    }
+
+    /** Put away is a row where the hub gives one; the visible agent's own read does not ask for it. */
+    @Test fun anArchivedAgentsRowIsAskedForWhereTheHubGivesIt() = runBlocking {
+        val key = persona.core.contracts.SessionKey("box", "a")
+        MockWebServer().use { server ->
+            val features = MutableStateFlow(setOf("sessions_lookup"))
+            val api = api(server, features = features)
+            for ((has, asked) in listOf(emptySet<String>() to null, setOf(persona.core.contracts.api.AgentArchives.FEATURE) to "1")) {
+                features.value = setOf("sessions_lookup") + has
+                server.enqueue(MockResponse().setBody("""{"sessions":[{"machine_id":"box","session_id":"a","archived":true,"hidden_by_directory":true}]}"""))
+                assertEquals(true, api.knownAgent(key)?.archived)
+                assertEquals(asked, server.takeRequest().requestUrl?.queryParameter("include_archived"))
+            }
+            server.enqueue(MockResponse().setBody("""{"sessions":[],"total":0,"has_more":false,"revision":"r","remove":[]}"""))
+            assertNull("an empty answer is no failure and no row", api.taskAgent(key))
+            assertNull(server.takeRequest().requestUrl?.queryParameter("include_archived"))
         }
     }
 
@@ -399,6 +465,105 @@ class HttpTasksApiTest {
         } finally { choice.reset(); choice.forgetItems() }
     }
 
+    @Test fun aTailReadBringsTheLatestCardsAndThenEachPendingPageFromOneOwner() = runBlocking {
+        val choice = persona.core.contracts.api.AssistantManagerChoice
+        try {
+            MockWebServer().use { server ->
+                choice.choose(null, "shown-assistant", "assistant")
+                val api = api(server)
+                api.noteFeedOwner(persona.core.contracts.FeedItem("live", "conversation/one"), "assistant-one")
+                choice.noteRoster(persona.core.contracts.api.ManagerRoster(
+                    listOf(persona.core.contracts.api.HubManager("assistant-one", online = true, feedTail = true)), "assistant"))
+                server.enqueue(MockResponse().setBody("""{"items":[{"id":"n1","conversation":"conversation/one","at":"2026-11-11T08:00:00Z","kind":"task"},
+                    {"id":"n2","conversation":"conversation/one","at":"2026-11-11T09:00:00Z","kind":"task"}],"older_cursor":"older",
+                    "watermark":"2026-11-11T10:00:00Z","pending_items":[{"id":"p1","conversation":"conversation/one","kind":"plan","ref":"one"}],
+                    "pending_cursor":"more /+?&=","plans":{"one":{"id":"one","state":"open"}},"task_cards":[{"id":"card-one"}]}"""))
+                server.enqueue(MockResponse().setBody("""{"items":[],"pending_items":[{"id":"p2","conversation":"conversation/one","kind":"plan","ref":"two"}],
+                    "pending_cursor":"","plans":{"two":{"id":"two","state":"open"}},"task_cards":[{"id":"card-two"}]}"""))
+                val reader = api.feedPages("conversation/one")
+                val tail = requireNotNull(reader.tail())
+                assertEquals("2026-11-11T08:00:00Z", tail.oldest)
+                assertEquals(listOf("n1", "n2"), tail.page.items.map { it.id })
+                assertEquals(listOf("p1"), tail.page.pendingItems.map { it.id })
+                assertEquals(setOf("one"), tail.page.plans.keys)
+                assertEquals(listOf("card-one"), tail.page.taskCards?.map { it.id })
+                assertEquals(1, server.requestCount) // the next page is asked for once this one was weighed
+                val more = requireNotNull(reader.tail(tail.page.pendingCursor))
+                assertEquals(listOf("p2"), more.page.pendingItems.map { it.id })
+                assertEquals(setOf("two"), more.page.plans.keys)
+                assertEquals("", more.page.pendingCursor)
+                assertNull(more.oldest)
+                val first = server.takeRequest()
+                // Neither `since` nor `paginate`, which the hub refuses beside a tail selector.
+                assertEquals(setOf("manager", "tail"), first.requestUrl?.queryParameterNames)
+                assertEquals("200", first.requestUrl?.queryParameter("tail"))
+                assertEquals("assistant-one", first.requestUrl?.queryParameter("manager"))
+                val next = server.takeRequest()
+                assertEquals(setOf("manager", "pending_cursor"), next.requestUrl?.queryParameterNames)
+                assertEquals("more /+?&=", next.requestUrl?.queryParameter("pending_cursor"))
+                assertEquals("assistant-one", next.requestUrl?.queryParameter("manager"))
+                // The cards of both lanes are answered by the manager they came from.
+                server.enqueue(MockResponse().setBody("""{"item":{"id":"p2"},"dismissal_id":"receipt"}"""))
+                api.dismissMessage("p2", "draft")
+                assertEquals("assistant-one", server.takeRequest().requestUrl?.queryParameter("manager"))
+                server.enqueue(MockResponse().setBody("""{"items":[{"id":"n1","at":"2026-11-11T08:00:00Z"}],"older_cursor":"","watermark":"2026-11-11T10:00:00Z"}"""))
+                assertNull(api.feedPages("conversation/one").tail()?.oldest) // the whole timeline
+            }
+        } finally { choice.reset(); choice.forgetItems() }
+    }
+
+    @Test fun onlyAManagerThatSaysSoIsAskedForItsLatestCards() = runBlocking {
+        val choice = persona.core.contracts.api.AssistantManagerChoice
+        try {
+            MockWebServer().use { server ->
+                choice.choose(null, "shown-assistant", "assistant")
+                val api = api(server)
+                api.noteFeedOwner(persona.core.contracts.FeedItem("live", "conversation"), "assistant-one")
+                val reader = api.feedPages("conversation")
+                assertEquals("assistant-one", reader.owner)
+                // Not known yet: the roster is asked, and when it does not come nothing else is.
+                server.enqueue(MockResponse().setResponseCode(503).setBody("{}"))
+                assertNull(reader.tail())
+                assertEquals("/api/v1/managers", server.takeRequest().path)
+                server.enqueue(MockResponse().setBody("""{"managers":[{"id":"assistant","feed_tail":true},{"id":"assistant-one"}],"default":"assistant"}"""))
+                assertNull(reader.tail())
+                assertEquals("/api/v1/managers", server.takeRequest().path)
+                assertNull(reader.tail())
+                assertEquals(2, server.requestCount)
+                // It says so.
+                choice.noteRoster(persona.core.contracts.api.ManagerRoster(
+                    listOf(persona.core.contracts.api.HubManager("assistant-one", online = true, feedTail = true)), "assistant"))
+                server.enqueue(MockResponse().setBody("""{"items":[],"older_cursor":"","watermark":"2026-11-11T10:00:00Z"}"""))
+                assertEquals(emptyList<String>(), reader.tail()?.page?.items?.map { it.id })
+                assertEquals("200", server.takeRequest().requestUrl?.queryParameter("tail"))
+                // Rolled back since: it ignores the parameter and answers with its ordinary window.
+                server.enqueue(MockResponse().setBody("""{"items":[{"id":"n1","at":"2026-11-11T08:00:00Z"}]}"""))
+                assertNull(reader.tail())
+            }
+        } finally { choice.reset(); choice.forgetItems() }
+    }
+
+    /** The hub sends null for the task cards of a page it could not work them out for, and names no open plans or says nothing of them. */
+    @Test fun aTailPageTellsNoneFromNotSaid() = runBlocking {
+        val choice = persona.core.contracts.api.AssistantManagerChoice
+        try {
+            MockWebServer().use { server ->
+                val api = api(server)
+                choice.noteRoster(persona.core.contracts.api.ManagerRoster(
+                    listOf(persona.core.contracts.api.HubManager("assistant", online = true, feedTail = true)), "assistant"))
+                val reader = api.feedPages("conversation")
+                server.enqueue(MockResponse().setBody("""{"items":[],"watermark":"2026-11-11T10:00:00Z","pending_cursor":"next","task_cards":null}"""))
+                val first = requireNotNull(reader.tail()).page
+                assertNull(first.taskCards)
+                assertNull(first.pendingPlanIds)
+                server.enqueue(MockResponse().setBody("""{"items":[],"pending_cursor":"","task_cards":[{"id":"p2"}],"pending_plan_ids":[]}"""))
+                val next = requireNotNull(reader.tail(first.pendingCursor)).page
+                assertEquals(listOf("p2"), next.taskCards?.map { it.id })
+                assertEquals(emptyList<String>(), next.pendingPlanIds)
+            }
+        } finally { choice.reset(); choice.forgetItems() }
+    }
+
     @Test fun olderFeedResponsesRetainMissingCursorAndInvalidContinuationKeepsItsError() = runBlocking {
         MockWebServer().use { server ->
             val reader = api(server).feedPages("conversation")
@@ -540,7 +705,7 @@ class HttpTasksApiTest {
             val tasksApi = api(server)
             server.enqueue(taskDetail("t1"))
             server.enqueue(MockResponse().setBody("""{"task":{"id":"t1","title":"Book the flight","due_at":"2026-11-19T10:00:00Z"}}"""))
-            val at = tasksApi.setTodoDue("t1", persona.core.contracts.TodoDue.At(java.time.Instant.parse("2026-11-19T10:00:00Z")))
+            val at = tasksApi.setTodoDue("t1", persona.core.contracts.TodoDue.At(java.time.Instant.parse("2026-11-19T10:00:00Z")), java.time.ZoneOffset.UTC)
             val resolve = server.takeRequest()
             assertEquals("GET", resolve.method)
             assertEquals("/api/v1/tasks/t1", resolve.path)
@@ -550,11 +715,15 @@ class HttpTasksApiTest {
             assertEquals("""{"due_at":"2026-11-19T10:00:00Z"}""", atReq.body.readUtf8())
             assertEquals("2026-11-19T10:00:00Z", at.dueAt)
             // The preceding write established the domain, so the second patch needs no detail probe.
-            server.enqueue(MockResponse().setBody("""{"task":{"id":"t1","title":"Book the flight","due_date":"2026-11-19"}}"""))
-            val day = tasksApi.setTodoDue("t1", persona.core.contracts.TodoDue.Day(java.time.LocalDate.parse("2026-11-19")))
-            assertEquals("""{"due_date":"2026-11-19"}""", server.takeRequest().body.readUtf8())
-            assertEquals("2026-11-19", day.dueDate)
-            assertNull(day.dueAt)
+            server.enqueue(MockResponse().setBody("""{"task":{"id":"t1","title":"Book the flight","due_at":"2026-11-19T23:59:59Z"}}"""))
+            val day = tasksApi.setTodoDue(
+                "t1",
+                persona.core.contracts.TodoDue.Day(java.time.LocalDate.parse("2026-11-19")),
+                java.time.ZoneOffset.UTC,
+            )
+            assertEquals("""{"due_at":"2026-11-19T23:59:59Z"}""", server.takeRequest().body.readUtf8())
+            assertEquals("2026-11-19T23:59:59Z", day.dueAt)
+            assertNull(day.dueDate)
             assertEquals(3, server.requestCount)
         }
     }

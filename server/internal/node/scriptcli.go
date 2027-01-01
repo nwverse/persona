@@ -41,9 +41,7 @@ const (
 // scriptSession is the session that runs in the caller's pane and its title; "" when no hook has told the node.
 func (n *Node) scriptSession(pane, cwd string) (id, title string) {
 	if pane != "" {
-		n.mu.Lock()
-		id = n.panes[pane]
-		n.mu.Unlock()
+		id = n.panes.View().Session(pane)
 	}
 	if id != "" {
 		if p := n.transcriptPath(id); p != "" {
@@ -83,7 +81,7 @@ func (n *Node) handleAsk(ctx context.Context, req sockRequest) nodeclient.AskRep
 		return nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: "this node is not connected to a hub"}
 	}
 	sid, title := n.scriptSession(req.Pane, a.Cwd)
-	if n.sessionBlocked(sid, a.Cwd) {
+	if n.Blocked(sid, a.Cwd) {
 		return nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: "this folder is blocked in Persona"}
 	}
 	now := time.Now()
@@ -154,7 +152,7 @@ func (n *Node) handleDecision(ctx context.Context, req sockRequest) assistantwir
 			return assistantwire.OutsideDecisionReply{Code: "invalid_decision", Error: "bad request"}
 		}
 		sid, title := n.scriptSession(req.Pane, in.Cwd)
-		if n.sessionBlocked(sid, in.Cwd) {
+		if n.Blocked(sid, in.Cwd) {
 			return assistantwire.OutsideDecisionReply{Code: "forbidden", Error: "this folder is blocked in Persona"}
 		}
 		reply, err = buswire.Call(ctx, n.peer, assistantwire.DecisionRaiseMethod, assistantwire.OutsideDecisionRaiseParams{
@@ -188,17 +186,19 @@ func cutRunes(s string, n int) string {
 }
 
 // handleNotify has the hub alert the user's devices (hub "notify" request, the path POST /api/v1/notify takes).
+// A resident node's outlives the command and the connection (hooks/notices.go).
 func (n *Node) handleNotify(ctx context.Context, req sockRequest) nodeclient.NotifyReply {
-	return n.sendNotify(ctx, req, "")
-}
-
-// sendNotify is handleNotify; spoolID marks one standby kept (spool.go), for the manager to drop a repeat.
-func (n *Node) sendNotify(ctx context.Context, req sockRequest, spoolID string) nodeclient.NotifyReply {
-	rep, _ := n.notifyCall(ctx, req, spoolID)
+	if n.spool != nil {
+		return n.hookOut.Notify(ctx, n.peer, n.spool, req, n.replay())
+	}
+	ctx, cancel := context.WithTimeout(ctx, notifyTimeout)
+	defer cancel()
+	rep, _ := n.notifyCall(ctx, req, "")
 	return rep
 }
 
-// notifyCall is sendNotify, with the error of the manager's call (nil when it answered, or when nothing was asked).
+// notifyCall sends one, with the error of the manager's call (nil when it answered, or when nothing was asked).
+// spoolID marks one a resident node may send again, for the manager to drop a repeat.
 func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) (nodeclient.NotifyReply, error) {
 	var nr nodeclient.NotifyRequest
 	if err := json.Unmarshal(req.Input, &nr); err != nil {
@@ -222,16 +222,14 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 		return nodeclient.NotifyReply{Error: err.Error()}, nil
 	}
 	if sid, _ := n.scriptSession(req.Pane, ""); sid != "" {
-		if n.sessionBlocked(sid, n.sessionCwd(sid)) {
+		if n.Blocked(sid, n.sessionCwd(sid)) {
 			return nodeclient.NotifyReply{Reason: "this folder is blocked in Persona"}, nil
 		}
 		params["session_id"] = sid // a tap opens that session; a muted session gets nothing
 	}
-	if spoolID != "" {
-		params["spool_id"] = spoolID
+	if id, live := n.hookOut.Try(ctx, spoolID); id != "" {
+		params["spool_id"], params["spool_live"] = id, live
 	}
-	ctx, cancel := context.WithTimeout(ctx, notifyTimeout)
-	defer cancel()
 	var wake struct {
 		Status string `json:"status"`
 	}

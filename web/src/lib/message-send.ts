@@ -23,7 +23,7 @@ export type SendFeedback = "sending" | "processing" | "unknown" | "";
 type Phase = "sending" | "processing" | "delivered" | "failed" | "unknown";
 interface Flight {
   mid: string; sid: string; id: string; scope: string; phase: Phase; feedback: SendFeedback;
-  at?: string; echoed?: boolean; queuedAccepted?: boolean; settled?: boolean; stopped?: boolean; handoff?: boolean; retry?: boolean; retired?: boolean; text?: string; hasImages?: boolean;
+  at?: string; echoed?: boolean; tied?: boolean; queuedAccepted?: boolean; settled?: boolean; stopped?: boolean; handoff?: boolean; retry?: boolean; retired?: boolean; text?: string; hasImages?: boolean;
   since?: string; state?: string; failure?: string; work?: string; baseSeq?: number; queued: string[]; timer?: ReturnType<typeof setTimeout>;
 }
 const observed = new Map<string, { scope: string; mid: string; sid: string; seq: number; done: boolean; wentIn?: boolean }>();
@@ -92,6 +92,10 @@ function create(mid: string, sid: string, id: string, old = flights.get(key(mid,
  *  message the hub holds for an Agent whose computer is away (lib/undelivered.ts). The hub holds one only for a page that
  *  declares it, and a page whose socket is down has no client_hello to go by. */
 const SEND_HEADERS = { "X-Persona-Features": "agent_message_hold" };
+const started = new Set<(mid: string, sid: string, id: string) => void>();
+/** `start` hears of every message this page sends, a retry included, before it goes out; `change` whenever what is known
+ *  of one changes. */
+export function onMessageSend(start: (mid: string, sid: string, id: string) => void, change: () => void) { started.add(start); listeners.add(change); }
 /** Capture the request owner before queuing, so quiet retries cannot move to another login or manager. */
 export function beginMessageSend(mid: string, sid: string, id: string, text?: string, opts?: { hasImages?: boolean }) {
   listenOwners();
@@ -102,6 +106,7 @@ export function beginMessageSend(mid: string, sid: string, id: string, text?: st
   e.text = text;
   e.hasImages = Boolean(opts?.hasImages);
   wait(e);
+  for (const f of started) f(mid, sid, id);
   publish(); // local Sending precedes network and outbox work
   reconcile(e, true); // the target must be subscribed before POST, including sends from another page
   const manager = managerHeaderFor(sessionPath(mid, sid));
@@ -110,6 +115,13 @@ export function beginMessageSend(mid: string, sid: string, id: string, text?: st
   return {
     current: isCurrent,
     echoed: () => Boolean(e.echoed),
+    /** The hub tied a line to it, or it is over (withdrawn, read): a late error changes nothing. Words alone in the chat
+     *  (`echoed`) are no answer (#41269). */
+    settled: () => Boolean(e.tied),
+    /** Another assistant or account was chosen while it was open: this page does not hear how it ends. Not one ended
+     *  here (taken out of the queue). */
+    unheard: () => pending && !e.retired && e.scope !== scope(),
+    queued: () => Boolean(e.queuedAccepted),
     accepted: () => Boolean(e.echoed || e.queuedAccepted),
     request: { token: getToken(), tokenOwner: credentialOwner(), isAuthContextCurrent: isCurrent, headers: manager ? { [MANAGER_HEADER]: manager, ...SEND_HEADERS } : SEND_HEADERS },
     finish(phase?: "delivered" | "queued" | "failed" | "unknown") {
@@ -195,10 +207,17 @@ export function resumeMessageHandoff(mid: string, sid: string, id: string, text?
   }
   return () => Boolean(e.echoed);
 }
-export function settleMessageEcho(mid: string, sid: string, id: string, queued = false) {
+/** This page still hears how the send ends: not once it has, nor after another assistant or account was chosen meanwhile. */
+export function messageOpen(mid: string, sid: string, id: string): boolean {
+  const e = requests.get(key(mid, sid, id));
+  return Boolean(e && owned(e));
+}
+/** `tied`: false when only its words were found, which moves the feedback on but settles no outcome. */
+export function settleMessageEcho(mid: string, sid: string, id: string, queued = false, tied = true) {
   const e = requests.get(key(mid, sid, id)) ?? flights.get(key(mid, sid, id));
   if (!e || !owned(e)) return;
   e.echoed = true;
+  if (tied) e.tied = true;
   e.handoff = false;
   if (!current(e)) return;
   if (queued) e.settled = true;
@@ -222,6 +241,7 @@ export function settleMessageWithdrawn(mid: string, sid: string, ids: readonly s
   let changed = false;
   const settle = (e: Flight) => {
     if (e.mid !== mid || e.sid !== sid || !owned(e) || !wanted.has(e.id.toLowerCase())) return;
+    e.tied = true;
     if (e.settled && e.stopped && !e.feedback && !e.handoff) return;
     e.echoed = true;
     e.handoff = false;
@@ -289,6 +309,8 @@ export function useMessageFeedbackDelivered(mid: string, sid: string, id?: strin
 const ATTACHED_IMAGE_RE = /<attached_images>[\s\S]*?<\/attached_images>|\[Image #\d+\]/;
 const itemClaimKey = (item: Item) => (item.id ? `id:${item.id}` : `seq:${item.seq}`);
 function matchesUntaggedInput(e: Flight, item: Item): boolean {
+  // An unanswered write can still fail. A same-text row in a recovery read is not its receipt.
+  if (e.feedback === "unknown" && requests.get(key(e.mid, e.sid, e.id)) === e) return false;
   if (e.baseSeq === undefined || item.seq <= e.baseSeq) return false;
   if (item.client_msg_id && item.client_msg_id !== e.id) return false;
   if (item.role !== "user" || item.queued || item.withdrawn || item.injected || item.source || item.from) return false;
@@ -387,7 +409,7 @@ function handoffAuthority() {
     const row = deps.getSession(e.mid, e.sid);
     if (!row) continue;
     if (row.withdrawn_queued_ids?.some((id) => id.trim().toLowerCase() === e.id.toLowerCase())) {
-      e.echoed = true;
+      e.echoed = e.tied = true;
       e.handoff = false;
       e.stopped = true;
       e.settled = true;

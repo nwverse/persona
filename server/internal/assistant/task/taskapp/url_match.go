@@ -49,7 +49,8 @@ func GitHubRef(repo string, n uint64) string {
 // number (they share one sequence), any other PR, MR or issue as its NormalizeTaskLinkURL root, lower case, so a
 // comment anchor, query, trailing slash, page below it or case changes nothing.
 func InboxLinkRef(raw string) (string, string) {
-	u, err := url.Parse(strings.TrimRight(raw, ".,;:!?)]}，。；：！）》」』")) // i18n-ignore: URL punctuation, not displayed text
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), ".,;:!?)]}>\"'，。；：！）》」』") // i18n-ignore: URL punctuation, not displayed text
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" || u.User != nil || u.Scheme != "http" && u.Scheme != "https" {
 		return "", ""
 	}
@@ -62,23 +63,33 @@ func InboxLinkRef(raw string) (string, string) {
 			}
 		}
 	}
-	if canonical, kind, ok := NormalizeTaskLinkURL(raw); ok {
+	if canonical, kind, ok := NormalizeTaskLinkURL(trimmed); ok {
 		return strings.ToLower(canonical), kind
 	}
 	return u.Scheme + "://" + strings.ToLower(u.Host) + "/" + path, ""
+}
+
+func mailMessageIDURL(mailMessageID string) string {
+	if m := githubMailMessageIDRe.FindStringSubmatch(mailMessageID); m != nil {
+		return fmt.Sprintf("https://github.com/%s/%s/%s", m[1], strings.ToLower(m[2]), m[3])
+	}
+	return ""
 }
 
 // ForwardSourceLinks is the ForwardLink of each object link an Inbox item carries, once each: its connector's links, and
 // the GitHub PR or issue its mail's Message-ID names.
 func ForwardSourceLinks(connectorLinks []string, mailMessageID string) []string {
 	var links []string
-	if m := githubMailMessageIDRe.FindStringSubmatch(mailMessageID); m != nil {
-		connectorLinks = append(connectorLinks, fmt.Sprintf("https://github.com/%s/%s/%s", m[1], strings.ToLower(m[2]), m[3]))
-	}
-	for _, raw := range connectorLinks {
+	add := func(raw string) {
 		if key := ForwardLink(raw); key != "" && !slices.Contains(links, key) {
 			links = append(links, key)
 		}
+	}
+	for _, raw := range connectorLinks {
+		add(raw)
+	}
+	if raw := mailMessageIDURL(mailMessageID); raw != "" {
+		add(raw)
 	}
 	return links
 }
@@ -89,6 +100,19 @@ func ForwardSourceLinks(connectorLinks []string, mailMessageID string) []string 
 func PRKey(raw string) string {
 	if canonical, kind, ok := NormalizeTaskLinkURL(raw); ok && kind == "pull_request" {
 		return strings.ToLower(canonical)
+	}
+	return ""
+}
+
+// SamePR reports whether two links name one pull or merge request, however each is spelled.
+func SamePR(a, b string) bool { return a == b || NormalizePRURL(a) == NormalizePRURL(b) }
+
+// PRAmong is the link in raws to the pull request of url, as raws spells it, "" without one.
+func PRAmong(raws []string, url string) string {
+	for _, raw := range raws {
+		if raw != "" && SamePR(raw, url) {
+			return raw
+		}
 	}
 	return ""
 }
@@ -110,14 +134,22 @@ func PRKeys(raws []string) []string {
 // issue its Message-ID names. Only an item about no such object counts the PRs and MRs its mail text links, all of
 // them; a link in the text never moves an item about one object.
 func InboxItemPRs(connectorLinks []string, mailMessageID string, mailTexts []string) (prs []string, own bool) {
-	if m := githubMailMessageIDRe.FindStringSubmatch(mailMessageID); m != nil {
-		connectorLinks = append(connectorLinks, fmt.Sprintf("https://github.com/%s/%s/%s", m[1], strings.ToLower(m[2]), m[3]))
+	check := func(raw string) ([]string, bool, bool) {
+		if canonical, kind, ok := NormalizeTaskLinkURL(raw); ok && kind == "pull_request" {
+			return []string{strings.ToLower(canonical)}, true, true
+		} else if ok {
+			return nil, false, true // an issue's thread is the issue's
+		}
+		return nil, false, false
 	}
 	for _, raw := range connectorLinks {
-		if canonical, kind, ok := NormalizeTaskLinkURL(raw); ok && kind == "pull_request" {
-			return []string{strings.ToLower(canonical)}, true
-		} else if ok {
-			return nil, false // an issue's thread is the issue's
+		if got, isPR, decided := check(raw); decided {
+			return got, isPR
+		}
+	}
+	if raw := mailMessageIDURL(mailMessageID); raw != "" {
+		if got, isPR, decided := check(raw); decided {
+			return got, isPR
 		}
 	}
 	for _, text := range mailTexts {
@@ -131,7 +163,7 @@ func InboxItemPRs(connectorLinks []string, mailMessageID string, mailTexts []str
 // conflict notice is never a wait's: it is the delivering task's alone.
 func WaitsOnPR(wait, kind string, prs []string, excluded map[string]bool) bool {
 	pr := PRKey(wait)
-	return kind != "review_conflict" && slices.Contains(prs, pr) && !WaitExcluded(wait, excluded)
+	return pr != "" && kind != "review_conflict" && slices.Contains(prs, pr) && !excluded[pr]
 }
 
 // WaitExcluded says wait names a PR its task made a reference or removed (excluded, by PRKey): nothing reaches the
@@ -155,6 +187,11 @@ func InboxRefs(text string, issuesOnly bool) []string {
 		}
 	}
 	return refs
+}
+
+// TaskURLsInText returns the raw task URLs one text names, in order, with query and fragment kept.
+func TaskURLsInText(text string) []string {
+	return inboxTaskURLRe.FindAllString(text, -1)
 }
 
 // InboxBareRefs extracts unique bare #N issue/PR numbers from text.

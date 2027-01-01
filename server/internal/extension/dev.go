@@ -44,7 +44,7 @@ func (r *Registry) AddDevContext(ctx context.Context, dir string, config json.Ra
 	if err != nil {
 		return nil, err
 	}
-	if err := r.checkTriageRules(m, Source{Kind: SourceDev}, false); err != nil {
+	if err := r.checkAdmission(m, Source{Kind: SourceDev}, false); err != nil {
 		return nil, err
 	}
 	schema, err := ParseSchema(m.Configuration)
@@ -75,7 +75,14 @@ func (r *Registry) AddDevContext(ctx context.Context, dir string, config json.Ra
 		r.mu.Unlock()
 		return nil, errOfKind(ErrIdentity, "已经有一个叫 %s 的扩展（%s）：开发时换一个 id，或先停用、卸载它", m.ID, cur.Record.Source)
 	}
-	if err := r.conflicts(m); err != nil {
+	err = r.conflicts(m)
+	if err == nil {
+		err = exclusiveConflict(r.extensions, m)
+	}
+	if err == nil {
+		err = checkRepositoryHostClash(m, config, repositoryHostsOf(r.extensions))
+	}
+	if err != nil {
 		r.mu.Unlock()
 		return nil, err
 	}
@@ -88,7 +95,10 @@ func (r *Registry) AddDevContext(ctx context.Context, dir string, config json.Ra
 	p := &Extension{Record: Record{ID: m.ID, Source: SourceDev, Origin: "dev:" + dir, Version: m.Version, Manifest: raw,
 		Granted: m.Permissions, GrantedDigest: Digest(m), Enabled: true, Config: config, InstalledAt: now, UpdatedAt: now,
 		WebBundleLineage: nextWebBundleLineage(cur, "", sealed)},
-		Manifest: m.Without(nil), Full: m, Schema: schema, Dir: dir, Warnings: m.Lint(), webBundles: sealed}
+		Manifest: m.Without(nil), Full: m, Schema: schema, Dir: dir, Warnings: m.Lint(), webBundles: sealed, DevelopedSince: now}
+	if cur != nil {
+		p.DevelopedSince = cur.DevelopedSince
+	}
 	p.L10n = translations
 	p.Warnings = append(p.Warnings, l10nWarnings...)
 	if r.devSecrets == nil {
@@ -160,6 +170,7 @@ func (r *Registry) RemoveDev(id string) error {
 	}
 	delete(r.extensions, id)
 	delete(r.devSecrets, id)
+	delete(r.refSchemes, id)
 	r.mu.Unlock()
 	unlock()
 	mutation.changed(Change{ID: id, Kind: "removed", Old: p})

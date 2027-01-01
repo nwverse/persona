@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
@@ -34,23 +35,23 @@ func TestHubUpgradeStatusInHTTPAndBroadcast(t *testing.T) {
 	h.upd = newUpdater(h)
 	h.build = update.Make("v1.0.0", update.Release, "202611260200", "https://github.com/nwverse/persona/releases/latest/download")
 	h.version = h.build.Version
-	h.upd.state = "available"
+	h.upd.State = "available"
 	app := wsApp(t, h)
 	before, _ := getUpdate(t, h.upd)
 	if before.Upgrade != nil || !before.CanUpdate {
 		t.Fatalf("ordinary update view: %+v", before)
 	}
-	h.upd.mu.Lock()
+	h.upd.Mu.Lock()
 	percent := 0
 	checks := wireFixtureChecks()
 	attempt := &proto.HubUpgradeAttempt{ID: fixtureAttempt, Phase: proto.HubUpgradePhaseBackingUp, Percent: &percent}
-	h.upd.setUpgradeStatusLocked(fixtureCandidate, checks, attempt)
-	h.upd.mu.Unlock()
+	h.upd.SetUpgradeStatusLocked(fixtureCandidate, checks, attempt)
+	h.upd.Mu.Unlock()
 	// Producers can reuse their inputs after a snapshot was admitted.
 	percent = 42
 	checks[0].Affected[0] = proto.HubUpgradeAffectedConfiguration
 	attempt.Phase = proto.HubUpgradePhaseSwitching
-	h.upd.broadcastStatus()
+	h.upd.BroadcastStatus()
 	live := testUpdateEvent(t, nextTyped(t, app, "hub_update"))
 	view, _ := getUpdate(t, h.upd)
 	if !view.CanUpdate || view.State != "downloading" || live.State != view.State || view.Upgrade == nil ||
@@ -149,8 +150,13 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 			t.Skip("PERSONA_TEST_DATABASE_URL not set")
 		}
 		now := time.Now()
-		old := newEventLog()
-		old.add([]byte(`{"type":"todos"}`), false, now)
+		// The old Hub's log keeps the original, unprojected frames; Append bypasses the live redaction path.
+		old := &socketflow.Replay{}
+		old.Rotate(socketflow.NewStream("old-stream"))
+		appendOld := func(kind string, raw []byte) {
+			old.Append(kind, raw, false, false, now, randomHex)
+		}
+		appendOld("todos", []byte(`{"type":"todos"}`))
 		withDevices, err := json.Marshal(newHubUpdateEvent(private))
 		if err != nil {
 			t.Fatal(err)
@@ -161,15 +167,14 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		old.add(raw, false, now)
-		old.add(withDevices, false, now)
+		appendOld("hub_update", raw)
+		appendOld("hub_update", withDevices)
 		docker, err := json.Marshal(newHubUpdateEvent(pinnedDockerUpdateFixture()))
 		if err != nil {
 			t.Fatal(err)
 		}
-		old.add(docker, false, now)
-		saved := savedEventLog{Stream: old.stream, Seq: old.seq, Events: old.events, SavedAt: now}
-		if err := h.store.PutSetting(t.Context(), eventLogKey, saved); err != nil {
+		appendOld("hub_update", docker)
+		if err := old.Handover(now).Save(t.Context(), h.store); err != nil {
 			t.Fatal(err)
 		}
 		next := newTestHub(t)
@@ -177,7 +182,7 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 		next.loadEventLog(t.Context())
 		c := &client{out: make(chan []byte, 8)}
 		next.mu.Lock()
-		next.helloLocked(c, wsHello{Type: "hello"}, old.stream, 1, true)
+		next.helloLocked(c, wsHello{Type: "hello"}, "old-stream", 1, true)
 		next.mu.Unlock()
 		if hello := nextTyped(t, c, "hello"); !bytes.Contains(hello, []byte(`"resumed":true`)) {
 			t.Fatalf("old stream was not resumed: %s", hello)
@@ -353,10 +358,10 @@ func TestHubUpdateHideNoticePersistsAndBroadcasts(t *testing.T) {
 
 	// A fresh updater loading from storage sees the persisted setting.
 	reloaded := newUpdater(h)
-	if err := reloaded.load(context.Background()); err != nil {
+	if err := reloaded.Load(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !reloaded.view().HideUpdateNotice {
+	if !reloaded.View().HideUpdateNotice {
 		t.Fatalf("reloaded updater lost hide_update_notice=true")
 	}
 
@@ -387,12 +392,12 @@ func TestHubUpdateHideNoticeAvailableAcrossChannels(t *testing.T) {
 			h.build = update.Make("v1.0.0", tc.channel, "202611260200", "https://example.com/dl")
 			h.version = h.build.Version
 			if tc.source != "" {
-				h.upd.settings.Source = tc.source
+				h.upd.Settings.Source = tc.source
 			}
-			h.upd.settings.HideUpdateNotice = true
-			h.upd.loaded = true
+			h.upd.Settings.HideUpdateNotice = true
+			h.upd.Loaded = true
 
-			v := h.upd.view()
+			v := h.upd.View()
 			if !v.HideUpdateNotice {
 				t.Fatalf("%s view dropped HideUpdateNotice", tc.name)
 			}
@@ -414,7 +419,7 @@ func TestHubUpdateHideNoticeFailedWriteRollsBack(t *testing.T) {
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("failed write: status = %d, body = %s", w.Code, w.Body.String())
 	}
-	if u.settings.HideUpdateNotice || u.view().HideUpdateNotice {
+	if u.Settings.HideUpdateNotice || u.View().HideUpdateNotice {
 		t.Fatalf("unsaved hide_update_notice leaked into memory/view")
 	}
 }

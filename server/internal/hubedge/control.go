@@ -51,6 +51,9 @@ var ErrUpdateCommitted = errors.New("the controlled update has committed")
 // ErrBusy reports that the active slot became busy before the edge released it for an update switch.
 var ErrBusy = errors.New("hubedge: the hub became busy before handover")
 
+// ErrNotReady is ErrBusy for a front process that waits because the installed program does not pass its upgrade check.
+var ErrNotReady = fmt.Errorf("%w: the installed program does not pass its upgrade check", ErrBusy)
+
 // JSON-lines messages on the control socket and private slot pipes.
 const (
 	// slot -> edge
@@ -60,7 +63,7 @@ const (
 	MsgReady       = "ready"     // listening on its sockets: the route may move to it
 	MsgFailed      = "failed"    // could not start (Reason); it exits
 	MsgSwitch      = "switch"    // the active slot asks to be replaced by Binary (Kind update or rollback)
-	MsgConfirmed   = "confirmed" // the update this slot is the result of is confirmed (selfupdate.go confirm)
+	MsgConfirmed   = "confirmed" // the update this slot is the result of is confirmed (updateprogram/coordinator.go Confirm)
 	MsgRefreshEdge = "refresh_edge"
 	MsgIdle        = "idle" // reply to ask_idle: Seq, OK (true when still idle, false when busy)
 

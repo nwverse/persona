@@ -117,20 +117,8 @@ func withHerdrAgent(agent, cmd string) string { return classic.WithHerdrAgent(ag
 
 func takesAssign(shells ...string) bool { return classic.TakesAssign(shells...) }
 
-func sessionLabel(session, label string) string { return classic.SessionLabel(session, label) }
-
-const sessionLabelSep = classic.SessionLabelSep
-
 func fromHerdrAgent(session string, a herdr.Agent) host.Agent {
 	return classic.FromHerdrAgent(session, a)
-}
-
-func fromHerdrAgents(session string, agents []herdr.Agent) []host.Agent {
-	return classic.FromHerdrAgents(session, agents)
-}
-
-func fromHerdrCreated(session string, c *herdr.Created) *host.Created {
-	return classic.FromHerdrCreated(session, c)
 }
 
 func herdrProcessName(p herdr.Process) string { return classic.HerdrProcessName(p) }
@@ -139,10 +127,6 @@ func herdrPaneError(err error) error { return classic.HerdrPaneError(err) }
 
 func layoutOf(ctx context.Context, c *herdr.Client, session string) (*host.Layout, error) {
 	return classic.LayoutOf(ctx, c, session)
-}
-
-func newHerdrSessions(own *herdr.Client, logf func(format string, args ...any)) *herdrSessions {
-	return classic.NewSessions(own, logf)
 }
 
 // ownPane is a pane a hook, a CLI or a runtime sent — written as the default

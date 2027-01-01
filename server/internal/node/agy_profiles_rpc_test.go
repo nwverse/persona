@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agytest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -58,12 +59,8 @@ func TestAgyProfileDeletionStopsOnlyItsWorkers(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture needs a Unix shell")
 	}
-	gate, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer gate.Close()
-	fixture := setupFakeAgyWarm(t, map[string]string{"FAKE_ACP_GATE_ADDR": gate.Addr().String()})
+	gate := agytest.NewFakeAgyGate(t)
+	fixture := setupFakeAgyWarm(t, gate.Env())
 	node := fixture.node
 	for _, id := range []string{"work", "other"} {
 		addAgyProfileFixture(t, fixture.home, id)
@@ -71,19 +68,13 @@ func TestAgyProfileDeletionStopsOnlyItsWorkers(t *testing.T) {
 		writeAgyProfileFixture(t, token, `{"refresh_token":"fixture"}`)
 		mustAgyWarmRun(t, node, proto.ModelRunParams{Launcher: "agy@" + id, Prompt: "hello"})
 	}
-	before := node.agyPool().workerPIDs()
+	before := profileWorkerDirs(readFakeTrace(t, fixture.tracePath))
 	finished := make(chan error, 1)
 	go func() {
 		_, err := runModelWithNode(t, node, proto.ModelRunParams{Launcher: "agy@work", Prompt: "BLOCK_GATE_1"})
 		finished <- err
 	}()
-	if err := gate.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	conn, err := gate.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := gate.Accept(t, agytest.FakeAgyGateTimeout)
 	defer conn.Close()
 	if err := node.changeAgyProfiles(assistantwire.AgyProfilesDeleteRPC, assistantwire.AgyProfileChange{ID: "work"}); err != nil {
 		t.Fatal(err)
@@ -91,9 +82,12 @@ func TestAgyProfileDeletionStopsOnlyItsWorkers(t *testing.T) {
 	if err := <-finished; err == nil {
 		t.Fatal("active request survived deletion")
 	}
-	after := node.agyPool().workerPIDs()
-	if after["agy-profile:work"] != 0 || after["agy-profile:other"] == 0 || after["agy-profile:other"] != before["agy-profile:other"] {
-		t.Fatalf("workers before %v, after %v", before, after)
+	after := profileWorkerDirs(readFakeTrace(t, fixture.tracePath))
+	if _, err := os.Stat(after["agy-profile:work"]); !os.IsNotExist(err) {
+		t.Fatalf("drained profile worker directory remains: %s (%v)", after["agy-profile:work"], err)
+	}
+	if _, err := os.Stat(after["agy-profile:other"]); err != nil || after["agy-profile:other"] != before["agy-profile:other"] {
+		t.Fatalf("other profile worker was disturbed: before %v, after %v, stat=%v", before, after, err)
 	}
 	if _, err := node.agyChannelFor(t.Context(), "agy@work"); err == nil {
 		t.Fatal("deleted profile still accepts requests")

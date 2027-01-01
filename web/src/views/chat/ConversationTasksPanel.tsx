@@ -1,5 +1,6 @@
+import { lazy } from "../LazyPart";
 import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
-import { lazy, Suspense, useMemo } from "react";
+import { Suspense, useMemo } from "react";
 import { t } from "../../i18n";
 import { assistantEntries } from "../../lib/assistant-entries";
 import { taskInConversation } from "../../lib/task-cards";
@@ -11,7 +12,7 @@ import { reportText } from "../../lib/supervision-more";
 import { mostUrgentAgent, type Todo } from "../../lib/todos";
 import { Button, Loading } from "../../ui/atoms";
 import { PanelHeader } from "../../ui/PanelHeader";
-import { Empty } from "../assistant/parts";
+import { Empty } from "../assistant/empty";
 import { progressOf, statusOf, TaskMark, useTaskLookup } from "../assistant/Tasks";
 import { NeedsYouBody, taskStateLook } from "../assistant/TaskRows";
 import { TaskRowFrame, TaskRowLine } from "../assistant/TaskRowFrame";

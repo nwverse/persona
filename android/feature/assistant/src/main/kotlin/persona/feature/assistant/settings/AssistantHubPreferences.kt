@@ -30,6 +30,7 @@ import persona.core.contracts.api.AssistantConfig
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AutoSupervisionMode
 import persona.core.contracts.api.OrchestrationPolicy
+import persona.core.contracts.api.PermissionTier
 import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.designsystem.GroupPosition
 import persona.core.designsystem.JButton
@@ -155,6 +156,37 @@ internal class OrchestrationNoticeSeen(context: Context) {
 
     private companion object {
         const val KEY_PREFIX = "orchestration_policy_notice."
+    }
+}
+
+/**
+ * Read-only summary card for task orchestration policy on managers that support the unified
+ * global `permission_tier` (#41305 / #41534), preserving orthogonal prompt slimming switches
+ * while guiding the user to Settings → Permissions for permission-tier edits.
+ */
+@Composable
+internal fun AssistantOrchestrationPolicyManagedCard(
+    unifiedTier: PermissionTier,
+    autonomous: Boolean,
+    enabled: Boolean,
+    onOpenPermissions: (() -> Unit)? = null,
+    slims: List<Pair<PromptSlimSwitch, Boolean>> = emptyList(),
+    onSlim: (PromptSlimSwitch, Boolean) -> Unit = { _, _ -> },
+) {
+    JCard(Modifier.testTag("assistant-orchestration-policy-managed")) {
+        JRow(
+            title = stringResource(R.string.assistant_settings_orchestration_policy),
+            value = assistantPermissionTierLabel(unifiedTier),
+            subtitle = stringResource(R.string.assistant_settings_permission_unified_managed_hint),
+            subtitleLines = 3,
+            titleLines = 2,
+            chevron = onOpenPermissions != null,
+            onClick = onOpenPermissions,
+        )
+        slims.forEach { (switch, value) ->
+            JDivider(Modifier.padding(vertical = Tokens.Space.s))
+            AssistantPromptSlimRow(switch, value, autonomous, enabled) { on -> onSlim(switch, on) }
+        }
     }
 }
 
@@ -295,15 +327,16 @@ internal enum class PromptSlimSwitch(val tag: String, val title: Int, val hint: 
 }
 
 /**
- * Whether a prompt slimming switch is read-only: under Autonomous, when the hub reports it on. A hub from #29028 on
- * reports all three on there (the tier turns them on without rewriting what is saved). A hub before it lets the saved
- * value win under Autonomous and may report one off: that switch stays editable, because there what is saved applies.
+ * Whether a switch under the orchestration card is read-only: prompt switches are independent of orchestration_policy
+ * and always stay editable; only schedule switches (`ConclusionRelay`, `LauncherFallback`) remain locked while on
+ * under Autonomous.
  */
-internal fun promptSlimLocked(autonomous: Boolean, value: Boolean): Boolean = autonomous && value
+internal fun promptSlimLocked(switch: PromptSlimSwitch, autonomous: Boolean, value: Boolean): Boolean =
+    autonomous && value && (switch == PromptSlimSwitch.ConclusionRelay || switch == PromptSlimSwitch.LauncherFallback)
 
 /**
- * One prompt slimming switch, a row inside the orchestration card. It shows the value the hub reports; when
- * [promptSlimLocked] it reads "On with Autonomous" and a tap writes nothing, otherwise a tap toggles it.
+ * One prompt or schedule switch, a row inside the orchestration card. It shows the value the hub reports; when
+ * [promptSlimLocked] it reads "On with Full autonomy" and a tap writes nothing, otherwise a tap toggles it.
  */
 @Composable
 internal fun AssistantPromptSlimRow(
@@ -313,7 +346,7 @@ internal fun AssistantPromptSlimRow(
     enabled: Boolean,
     onToggle: (Boolean) -> Unit,
 ) {
-    val locked = promptSlimLocked(autonomous, value)
+    val locked = promptSlimLocked(switch, autonomous, value)
     val active = enabled && !locked
     Row(
         Modifier.fillMaxWidth().testTag(switch.tag)

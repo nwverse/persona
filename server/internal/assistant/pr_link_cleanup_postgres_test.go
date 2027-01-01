@@ -8,6 +8,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -28,11 +30,9 @@ func TestPRLifecycleDemotionReopensSatisfiedDependentPostgres(t *testing.T) {
 	}
 	mergedAt := time.Now().UTC()
 	s.setTaskStage(ctx, pre.ID, "merge", delivery)
-	s.reports.mu.Lock()
-	stage := s.reports.stages[pre.ID]
-	stage.PRStatus = &TodoPRStatus{URL: delivery, State: "merged", CheckedAt: mergedAt}
-	s.reports.stages[pre.ID] = stage
-	s.reports.mu.Unlock()
+	stage := s.taskStage(t.Context(), pre.ID)
+	stage.PRStatus = &stages.TodoPRStatus{URL: delivery, State: "merged", CheckedAt: mergedAt}
+	setStage(s, pre.ID, stage)
 	s.todos.mu.Lock()
 	s.todos.todos[pre.ID].PRStatus = stage.PRStatus
 	s.todos.mu.Unlock()
@@ -40,7 +40,7 @@ func TestPRLifecycleDemotionReopensSatisfiedDependentPostgres(t *testing.T) {
 	if err != nil || len(summary.ResolvedIDs) != 1 {
 		t.Fatalf("delivery merge did not satisfy the dependent: %+v, %v", summary, err)
 	}
-	s.todoReadyTold(ctx, []superviseSignal{{Todo: dep.ID, Kind: sigTodoReady, Key: todoReadyKey(dep), To: "conv1"}})
+	s.todoReadyTold(ctx, []supervisequeue.Signal{{Todo: dep.ID, Kind: supervisequeue.SigTodoReady, Key: todoReadyKey(dep), To: "conv1"}})
 	rows, err := st.ListTodoBlockersByTodo(ctx, dep.ID)
 	if err != nil || len(rows) != 1 || rows[0].State != db.TodoBlockerStateSatisfied || rows[0].EdgeEpoch != 1 {
 		t.Fatalf("seed satisfied blocker = %+v, %v", rows, err)
@@ -55,7 +55,7 @@ func TestPRLifecycleDemotionReopensSatisfiedDependentPostgres(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].State != db.TodoBlockerStateActive || rows[0].EdgeEpoch != 2 || rows[0].ResolvedAt != nil || rows[0].ObservedAt != nil || rows[0].WakePending {
 		t.Fatalf("reopened blocker = %+v, %v; want active epoch 2", rows, err)
 	}
-	if recorded, err := s.todoReadyWakeRecorded(ctx, dep.ID, todoReadyKey(dep)); err != nil || recorded {
+	if recorded, err := s.todos.markers.ReadyRecorded(ctx, dep.ID, todoReadyKey(dep)); err != nil || recorded {
 		t.Fatalf("old wake marker survived SQL reopen: %v, %v", recorded, err)
 	}
 	if prereqs, ready, err := s.checkTodoAfterReady(ctx, dep); err != nil || ready {
@@ -64,8 +64,8 @@ func TestPRLifecycleDemotionReopensSatisfiedDependentPostgres(t *testing.T) {
 	if got := todoNow(s, pre.ID); got.DoneAt != nil || got.PRURL != "" || len(got.PRs) != 0 || got.PRStatus != nil || len(got.OtherPRs) != 0 {
 		t.Fatalf("demotion changed prerequisite lifecycle or left in-memory stage PRs: %+v", got)
 	}
-	var persisted map[string]todoStage
-	ok, err := st.Setting(ctx, reportStagesKey, &persisted)
+	var persisted map[string]stages.TodoStage
+	ok, err := st.Setting(ctx, stages.Key, &persisted)
 	if err != nil || !ok {
 		t.Fatalf("read persisted stage ledger: ok=%v, %v", ok, err)
 	}

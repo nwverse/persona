@@ -7,7 +7,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/freshness"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -39,19 +43,19 @@ func (s *Service) observeMachineFreshness(ctx context.Context, machineID string,
 	}
 }
 
-func wakeDeliveryKey(g superviseSignal) todoruntime.Key {
+func wakeDeliveryKey(g supervisequeue.Signal) todoruntime.Key {
 	switch g.Kind {
-	case sigBlockersUnblocked:
+	case supervisequeue.SigBlockersUnblocked:
 		return todoruntime.NewKey(g.Todo, g.Key, todoruntime.BlockerWake())
-	case sigTodoReady:
+	case supervisequeue.SigTodoReady:
 		return todoruntime.NewKey(g.Todo, g.Key, todoruntime.UpstreamWake())
-	case sigParentCloseout:
+	case supervisequeue.SigParentCloseout:
 		return todoruntime.NewKey(g.Todo, g.Key, todoruntime.ParentWake())
-	case sigPRMerged:
+	case supervisequeue.SigPRMerged:
 		return todoruntime.NewKey(g.Todo, g.Key, todoruntime.PRMergeWake())
-	case sigRecovered:
+	case supervisequeue.SigRecovered:
 		return todoruntime.NewKey(g.Todo, g.Key, todoruntime.RestartRecovery())
-	case sigInbox:
+	case supervisequeue.SigInbox:
 		return todoruntime.NewKey(g.Todo, g.Key, todoruntime.InboxForwardWake())
 	default:
 		return todoruntime.NewKey(g.Todo, g.Kind+"\n"+g.Key, todoruntime.PRStatusWake())
@@ -59,7 +63,7 @@ func wakeDeliveryKey(g superviseSignal) todoruntime.Key {
 }
 
 // enqueueTodoWake takes ownership from an already-committed, replayable source before scheduling a digest.
-func (s *Service) enqueueTodoWake(ctx context.Context, g superviseSignal, covers ...todoruntime.Key) error {
+func (s *Service) enqueueTodoWake(ctx context.Context, g supervisequeue.Signal, covers ...todoruntime.Key) error {
 	if !s.supervisionAllowed(ctx, g) {
 		return nil
 	}
@@ -80,30 +84,28 @@ func (s *Service) enqueueTodoWake(ctx context.Context, g superviseSignal, covers
 		g.At = time.Now().UTC()
 	}
 	for _, pr := range g.MergedPRs {
-		covers = append(covers, wakeDeliveryKey(superviseSignal{Todo: g.Todo, Kind: sigPRMerged, Key: prMergeSignalKeyFor(pr, g.GenerationKey)}))
+		covers = append(covers, wakeDeliveryKey(supervisequeue.Signal{Todo: g.Todo, Kind: supervisequeue.SigPRMerged, Key: prMergeSignalKeyFor(pr, g.GenerationKey)}))
 	}
 	if g.ClosedChildren != nil {
-		covers = append(covers, wakeDeliveryKey(superviseSignal{Todo: g.Todo, Kind: sigParentCloseout, Key: g.ClosedChildren.Key}))
+		covers = append(covers, wakeDeliveryKey(supervisequeue.Signal{Todo: g.Todo, Kind: supervisequeue.SigParentCloseout, Key: g.ClosedChildren.Key}))
 	}
 	if entry, inserted, err := box.Enqueue(ctx, key, g, covers...); err != nil {
 		return err
 	} else if inserted {
 		s.signal(g)
-	} else if g.Kind == sigTodoReady && entry.State() == todoruntime.Acked() {
+	} else if g.Kind == supervisequeue.SigTodoReady && entry.State() == todoruntime.Acked() {
 		// Repair a missed wait write on replay without repeating the notification.
 		return s.releaseAfterWait(ctx, g, entry.Predates)
 	}
 	return nil
 }
 
-func hasTodoDelivery(g superviseSignal) bool { return len(g.Deliveries) != 0 }
-
-func (s *Service) outboxOwnsReviewWake(ctx context.Context, g superviseSignal) (bool, error) {
-	if g.Kind != sigReview || g.Recipient != "" {
+func (s *Service) outboxOwnsReviewWake(ctx context.Context, g supervisequeue.Signal) (bool, error) {
+	if g.Kind != supervisequeue.SigReview || g.Recipient != "" {
 		return false, nil
 	}
 	t, ok := s.todoNow(g.Todo)
-	if !ok || t.Supervision == nil || len(t.Supervision.Reviews) == 0 || t.Supervision.Reviews[len(t.Supervision.Reviews)-1].Verdict != reviewParked {
+	if !ok || t.Supervision == nil || len(t.Supervision.Reviews) == 0 || t.Supervision.Reviews[len(t.Supervision.Reviews)-1].Verdict != todobook.ReviewParked {
 		return false, nil
 	}
 	box, ok := s.todoOutbox()
@@ -114,12 +116,12 @@ func (s *Service) outboxOwnsReviewWake(ctx context.Context, g superviseSignal) (
 	return owned, err
 }
 
-func legacyTodoSignals(list []superviseSignal) []superviseSignal {
-	return slices.DeleteFunc(slices.Clone(list), hasTodoDelivery)
+func legacyTodoSignals(list []supervisequeue.Signal) []supervisequeue.Signal {
+	return slices.DeleteFunc(slices.Clone(list), supervisequeue.Signal.HasTodoDelivery)
 }
 
-func (s *Service) todoSignalLive(ctx context.Context, g superviseSignal) (bool, error) {
-	if !hasTodoDelivery(g) {
+func (s *Service) todoSignalLive(ctx context.Context, g supervisequeue.Signal) (bool, error) {
+	if !g.HasTodoDelivery() {
 		return true, nil
 	}
 	box, ok := s.todoOutbox()
@@ -143,7 +145,7 @@ func (s *Service) todoSignalLive(ctx context.Context, g superviseSignal) (bool, 
 
 // noteTodoRelay records the durable queue's admission ID. The queue itself is the replayable claim if the
 // manager stops before recording it here. Moving or splitting an untried relay preserves that admission ID.
-func (s *Service) noteTodoRelay(ctx context.Context, msg relayMsg, ack bool) error {
+func (s *Service) noteTodoRelay(ctx context.Context, msg relay.Message, ack bool) error {
 	if msg.TodoDeliveryID == "" {
 		return nil
 	}
@@ -151,7 +153,7 @@ func (s *Service) noteTodoRelay(ctx context.Context, msg relayMsg, ack bool) err
 	if !ok {
 		return errors.New("to-do delivery store unavailable")
 	}
-	list, _ := decodeDigestSignals(msg.Signals)
+	list, _ := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
 	for _, g := range list {
 		for _, key := range g.Deliveries {
 			e, found, err := box.Lookup(ctx, key)
@@ -182,7 +184,7 @@ func todoRelayTransport(id string) todoruntime.Transport {
 	return todoruntime.NewTransport(todoruntime.Relay(), id, "", "")
 }
 
-func (s *Service) confirmTodoRelay(ctx context.Context, msg relayMsg) bool {
+func (s *Service) confirmTodoRelay(ctx context.Context, msg relay.Message) bool {
 	if msg.TodoDeliveryID == "" {
 		return true
 	}
@@ -196,32 +198,24 @@ func (s *Service) confirmTodoRelay(ctx context.Context, msg relayMsg) bool {
 }
 
 func (s *Service) activeTodoDeliveries(ctx context.Context) (map[todoruntime.Key]string, bool) {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(ctx) {
-		return nil, false
-	}
 	active := make(map[todoruntime.Key]string)
-	mark := func(g superviseSignal, relayID string) {
+	mark := func(g supervisequeue.Signal, relayID string) {
 		for _, key := range g.Deliveries {
 			active[key] = relayID
 		}
 	}
-	for _, g := range b.st.SupervisePending {
+	v, ok := s.relays.ReadSignals(ctx)
+	for _, g := range v.Pending {
 		mark(g, "")
 	}
-	for _, q := range b.st.Queue {
-		for _, msg := range q {
+	for msg, list := range v.Digests() {
+		for _, g := range list {
 			if msg.TodoDeliveryID != "" {
-				list, _ := decodeDigestSignals(msg.Signals)
-				for _, g := range list {
-					mark(g, msg.TodoDeliveryID)
-				}
+				mark(g, msg.TodoDeliveryID)
 			}
 		}
 	}
-	return active, true
+	return active, ok
 }
 
 func (s *Service) replayTodoOutbox(ctx context.Context) error {
@@ -249,7 +243,7 @@ func (s *Service) replayTodoOutbox(ctx context.Context) error {
 			}
 			continue
 		}
-		var g superviseSignal
+		var g supervisequeue.Signal
 		if e.Key().Purpose() == todoruntime.PREvent() {
 			if err := s.replayPREvent(ctx, box, e); err != nil {
 				failed = errors.Join(failed, err)
@@ -267,7 +261,7 @@ func (s *Service) replayTodoOutbox(ctx context.Context) error {
 	return failed
 }
 
-func (s *Service) replayTodoWake(ctx context.Context, box todoruntime.Outbox, e todoruntime.Envelope, g superviseSignal) error {
+func (s *Service) replayTodoWake(ctx context.Context, box todoruntime.Outbox, e todoruntime.Envelope, g supervisequeue.Signal) error {
 	if e.Transport().Kind() == todoruntime.Leader() {
 		landed, err := s.todoSessionReceipt(ctx, e.Transport())
 		if err != nil {
@@ -282,7 +276,7 @@ func (s *Service) replayTodoWake(ctx context.Context, box todoruntime.Outbox, e 
 		return nil
 	}
 	if !valid || !s.supervisionAllowed(ctx, g) {
-		return box.Discard(ctx, e)
+		return stages.DropDelivery(ctx, box, e, namedClientID)
 	}
 	if s.externalRunFollowUpPaused(ctx, g) {
 		return nil // the durable follow-up can resume once delivery is enabled again
@@ -298,8 +292,8 @@ func (s *Service) replayTodoWake(ctx context.Context, box todoruntime.Outbox, e 
 		return nil
 	}
 	b.mu.Lock()
-	if b.sent[g.id()] == g.Key {
-		delete(b.sent, g.id()) // this wake still belongs to the Outbox
+	if b.sent[g.ID()] == g.Key {
+		delete(b.sent, g.ID()) // this wake still belongs to the Outbox
 	}
 	b.mu.Unlock()
 	s.signal(g)
@@ -320,8 +314,8 @@ func (s *Service) todoSessionReceipt(ctx context.Context, to todoruntime.Transpo
 	}), nil
 }
 
-func (s *Service) beginTodoLeaderDelivery(ctx context.Context, lead TodoAgent, list []superviseSignal) (string, []todoruntime.Envelope, error) {
-	if !slices.ContainsFunc(list, hasTodoDelivery) {
+func (s *Service) beginTodoLeaderDelivery(ctx context.Context, lead TodoAgent, list []supervisequeue.Signal) (string, []todoruntime.Envelope, error) {
+	if !slices.ContainsFunc(list, supervisequeue.Signal.HasTodoDelivery) {
 		return "", nil, nil
 	}
 	box, ok := s.todoOutbox()
@@ -330,7 +324,7 @@ func (s *Service) beginTodoLeaderDelivery(ctx context.Context, lead TodoAgent, l
 	}
 	parts := []string{lead.MachineID, lead.SessionID}
 	for _, g := range list {
-		parts = append(parts, g.id()+"\n"+g.Key)
+		parts = append(parts, g.ID()+"\n"+g.Key)
 	}
 	slices.Sort(parts[2:])
 	id := namedClientID(strings.Join(parts, "\x00"))

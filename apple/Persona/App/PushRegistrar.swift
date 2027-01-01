@@ -1,4 +1,6 @@
 import Foundation
+import PersonaClientInfo
+import PersonaWire
 import UserNotifications
 import UIKit
 
@@ -44,6 +46,9 @@ final class PushRegistrar {
         var now: @MainActor () -> Date = { Date() }
         /// Waits before a retry that is due while the app stays open; false: cancelled.
         var sleep: @MainActor (Duration) async -> Bool = { d in (try? await Task.sleep(for: d)) != nil }
+        /// Notifies Live Activity reporting once device push registration succeeds for `groups`; `recovered` is true
+        /// when recovering from a prior failure, 409 retirement, or missing-route check.
+        var didRegisterGroups: @MainActor (_ groups: Set<String>, _ recovered: Bool) -> Void = { _, _ in }
     }
 
     /// What a registration that did not reach the hub was for: every group (no token reached the hubs, or the
@@ -89,7 +94,7 @@ final class PushRegistrar {
 
     /// The wait before trying again after `count` failures in a row: 30 s, doubling, at most an hour.
     nonisolated static func backoff(_ count: Int) -> TimeInterval {
-        min(30 * pow(2, Double(max(count, 1) - 1)), 3600)
+        ExponentialBackoff(base: 30, cap: 3600).delay(forAttempt: max(count, 1) - 1)
     }
 
     init(system: System = .live, health: PushHealthStore = .shared) {
@@ -270,6 +275,7 @@ final class PushRegistrar {
             failures[target] = nil // nothing paired there now
             return []
         }
+        let hadFailure = failures[target] != nil || hubs.contains { failures[.group($0.group)] != nil }
         let hex = token.map { String(format: "%02x", $0) }.joined()
         #if DEBUG
         let env = "sandbox"
@@ -319,6 +325,9 @@ final class PushRegistrar {
         // one hub it missed keeps it, and the whole registration goes out again after its backoff.
         if target == .all { for hub in hubs { failures[.group(hub.group)] = nil } }
         if done.count == hubs.count { failures[target] = nil } else { fail(target) }
+        if !done.isEmpty {
+            system.didRegisterGroups(done, hadFailure || target != .all)
+        }
         return done
     }
 
@@ -389,9 +398,9 @@ final class PushRegistrar {
 
     /// This device's id at the hub: its push token and its notification settings hang off it.
     static var deviceID: String {
-        if let id = UserDefaults.standard.string(forKey: "deviceID") { return id }
+        if let id = UserDefaults.standard.pref(.deviceID) { return id }
         let id = UUID().uuidString
-        UserDefaults.standard.set(id, forKey: "deviceID")
+        UserDefaults.standard.setPref(id, for: .deviceID)
         return id
     }
 }
@@ -442,6 +451,11 @@ extension PushRegistrar.System {
                 }
             }
             return g
+        },
+        didRegisterGroups: { groups, recovered in
+            #if os(iOS)
+            LiveActivityController.shared.pushRegistrationRecovered(groups: groups, force: recovered)
+            #endif
         })
 }
 

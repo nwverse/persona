@@ -1,6 +1,7 @@
 package knowledge
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -9,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,26 +26,10 @@ func TestAgentKnowledgePublicationSearch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return c.AgentKnowledgeCall(t.Context(), name, raw, typed, background)
+		return c.AgentKnowledgeCall(t.Context(), name, raw, typed, background, nil)
 	}
 	resultText := func(result proto.ToolResult) string { return result.Content[0].Text }
-	assertResult := func(t *testing.T, got proto.ToolResult, want string) {
-		t.Helper()
-		if got.IsError || resultText(got) != want {
-			t.Fatalf("got %v, want %q", got, want)
-		}
-	}
-	write := func(t *testing.T, path, contents string) string {
-		t.Helper()
-		path = filepath.Join(archive, filepath.FromSlash(path))
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
+	write := platformtest.ArchiveWriter(archive)
 
 	const query = "synthesis"
 	const project = "projects/other-project/agent-notes.md"
@@ -69,7 +56,7 @@ func TestAgentKnowledgePublicationSearch(t *testing.T) {
 				t.Errorf("read exposed %s", path)
 			}
 		}
-		assertResult(t, find(t, map[string]string{"query": query}), emptySearch)
+		platformtest.AssertToolText(t, find(t, map[string]string{"query": query}), emptySearch)
 		for _, scope := range []string{"chats", "mail", "recordings", "people", "docs", "other"} {
 			if !find(t, map[string]string{"query": query, "scope": scope}).IsError {
 				t.Errorf("search accepted disallowed scope %s", scope)
@@ -79,6 +66,8 @@ func TestAgentKnowledgePublicationSearch(t *testing.T) {
 
 	t.Run("background opt-in and archive boundary", func(t *testing.T) {
 		write(t, project, "# Synthetic synthesis")
+		write(t, "projects/other-project/meta.json", `{"slug":"other-project"}`)
+		write(t, "topics/release-practices/meta.json", `{"slug":"release-practices"}`)
 		for _, path := range []string{"chats", "people", "mail", "recordings"} {
 			write(t, path+"/fixture/summary.md", "synthesis private "+path)
 		}
@@ -89,9 +78,9 @@ func TestAgentKnowledgePublicationSearch(t *testing.T) {
 		defer os.Remove(filepath.Join(archive, project))
 		const legacy = `{"paths":["` + project + `"],"truncated":false}`
 		typed, background = false, false
-		assertResult(t, find(t, map[string]string{"query": query}), legacy)
+		platformtest.AssertToolText(t, find(t, map[string]string{"query": query}), legacy)
 		typed = true
-		assertResult(t, find(t, map[string]string{"query": query}), `{"paths":["`+project+`"],"truncated":false,"results":[{"path":"`+project+`","kind":"rule"}]}`)
+		platformtest.AssertToolText(t, find(t, map[string]string{"query": query}), `{"paths":["`+project+`"],"truncated":false,"results":[{"path":"`+project+`","kind":"rule"}]}`)
 		typed, background = true, true
 		out := find(t, map[string]string{"query": query})
 		var result struct {
@@ -117,7 +106,7 @@ func TestAgentKnowledgePublicationSearch(t *testing.T) {
 			t.Fatal("background setting opened a direct summary read")
 		}
 		typed, background = false, false
-		assertResult(t, find(t, map[string]string{"query": query}), legacy)
+		platformtest.AssertToolText(t, find(t, map[string]string{"query": query}), legacy)
 	})
 
 	t.Run("read paths and revocation", func(t *testing.T) {
@@ -138,7 +127,7 @@ func TestAgentKnowledgePublicationSearch(t *testing.T) {
 		if !read(t, project).IsError {
 			t.Error("removed note remained readable")
 		}
-		assertResult(t, find(t, map[string]string{"query": query, "scope": "projects"}), emptySearch)
+		platformtest.AssertToolText(t, find(t, map[string]string{"query": query, "scope": "projects"}), emptySearch)
 	})
 
 	t.Run("links do not publish source content", func(t *testing.T) {
@@ -172,7 +161,7 @@ func TestAgentKnowledgePublicationSearch(t *testing.T) {
 		} else if runtime.GOOS != "windows" {
 			t.Fatal(err)
 		}
-		assertResult(t, find(t, map[string]string{"query": query, "scope": "projects"}), emptySearch)
+		platformtest.AssertToolText(t, find(t, map[string]string{"query": query, "scope": "projects"}), emptySearch)
 	})
 
 	t.Run("note has a size bound", func(t *testing.T) {
@@ -180,7 +169,9 @@ func TestAgentKnowledgePublicationSearch(t *testing.T) {
 		if !read(t, project).IsError {
 			t.Error("oversized note was read")
 		}
-		assertResult(t, find(t, map[string]string{"query": query, "scope": "projects"}), emptySearch)
+		if !find(t, map[string]string{"query": query, "scope": "projects"}).IsError {
+			t.Fatal("oversized publication returned as a complete miss")
+		}
 	})
 }
 
@@ -205,5 +196,99 @@ func TestAppendAgentNotesCarriesTheTaskProjectNote(t *testing.T) {
 	}
 	if prompt := c.AppendAgentNotes(t.Context(), assistantwire.Device{ID: "box"}, "", "", nil, 8192, time.Second, "Check the build"); strings.Contains(prompt, "Run the ledger fixtures.") {
 		t.Fatalf("a task without a project carried the billing note:\n%s", prompt)
+	}
+}
+
+func TestAgentKnowledgeMemoryScopes(t *testing.T) {
+	c := newKBService(t, newFakeHub())
+	write := platformtest.ArchiveWriter(c.Dir())
+	write(t, "projects/demo/agent-notes.md", "Example rule")
+	write(t, "projects/demo/meta.json", `{"slug":"demo"}`)
+	write(t, "projects/demo/summary.md", "Example summary")
+	calls := 0
+	available := false
+	search := func(_ context.Context, q string) ([]assistantwire.KBAgentMatch, string, bool) {
+		calls++
+		if !available {
+			return nil, "unavailable", false
+		}
+		return []assistantwire.KBAgentMatch{{ID: "item", Kind: "memory", Text: "Example memory", Note: "Reference only"}}, "ok", false
+	}
+	call := func(scope string, m MemorySearch) string {
+		raw, _ := json.Marshal(map[string]string{"query": "Example", "scope": scope})
+		got := c.AgentKnowledgeCall(t.Context(), assistantwire.KBAgentSearch, raw, true, true, m)
+		if got.IsError {
+			t.Fatal(got)
+		}
+		return got.Content[0].Text
+	}
+	legacy := c.AgentKnowledgeCall(t.Context(), assistantwire.KBAgentSearch, json.RawMessage(`{"query":"Example"}`), false, false, search)
+	typed := c.AgentKnowledgeCall(t.Context(), assistantwire.KBAgentSearch, json.RawMessage(`{"query":"Example"}`), true, true, search)
+	for _, got := range []proto.ToolResult{legacy, typed} {
+		if !got.IsError || !strings.Contains(got.Content[0].Text, "retry") || strings.Contains(got.Content[0].Text, "demo") {
+			t.Fatalf("failed memory leaked results: %+v", got)
+		}
+	}
+	if !strings.Contains(call("", nil), "demo") {
+		t.Fatal("disabled memory prevented local search")
+	}
+	available = true
+	mixed := call("", search)
+	if !(strings.Index(mixed, `"kind":"rule"`) >= 0 && strings.Index(mixed, `"kind":"rule"`) < strings.Index(mixed, `"kind":"memory"`) && strings.Index(mixed, `"kind":"memory"`) < strings.Index(mixed, `"kind":"background"`)) {
+		t.Fatal(mixed)
+	}
+	if got := call("memory", search); !strings.Contains(got, `"memory_status":"ok"`) || strings.Contains(got, "projects/") {
+		t.Fatal(got)
+	}
+	for _, scope := range []string{"projects", "topics"} {
+		if strings.Contains(call(scope, search), "memory") {
+			t.Fatal(scope)
+		}
+	}
+	if got := c.AgentKnowledgeCall(t.Context(), assistantwire.KBAgentSearch, json.RawMessage(`{"scope":"memory","query":"Example"}`), true, true, nil); !got.IsError {
+		t.Fatal(got)
+	}
+	for _, key := range []string{"project", "space", "visibility", "includeAssistantOnly"} {
+		raw := json.RawMessage(`{"query":"example","` + key + `":"override"}`)
+		if !c.AgentKnowledgeCall(t.Context(), assistantwire.KBAgentSearch, raw, true, true, search).IsError {
+			t.Fatal(key)
+		}
+	}
+	if calls != 4 {
+		t.Fatalf("%d reads", calls)
+	}
+	raw, _ := json.Marshal(map[string]string{"query": strings.Repeat("Example ", 40), "scope": "memory"})
+	if got := c.AgentKnowledgeCall(t.Context(), assistantwire.KBAgentSearch, raw, true, true, search); got.IsError || !strings.Contains(got.Content[0].Text, "Example memory") {
+		t.Fatal("long memory query rejected")
+	}
+
+}
+
+func TestWorkerLookupPublishedNotesAndSearchModes(t *testing.T) {
+	c := newKBService(t, newFakeHub())
+	write := platformtest.ArchiveWriter(c.Dir())
+	const path = "projects/example/agent-notes.md"
+	write(t, path, "Published rules")
+	write(t, "projects/other/summary.md", "Private summary")
+	write(t, "projects/broken/agent-notes.md", "bad\x00file")
+	for _, project := range []string{"example", "other", "broken", ""} {
+		for _, memory := range []bool{false, true} {
+			for _, background := range []bool{false, true} {
+				lookup := c.WorkerLookup(project, memory, background)
+				for _, got := range []string{
+					prompts.RenderTodoDirection(prompts.DirectionNotes{Notes: "Original", Lookup: lookup}),
+					prompts.RenderTodoProject(prompts.TodoProject{OneLine: "Original", Lookup: lookup}),
+					prompts.RenderTodoProjectMemory(prompts.TodoProjectMemory{Summary: "Original", Lookup: lookup}),
+				} {
+					published := project == "example"
+					if strings.Contains(got, "kb_agent_read") != published || strings.Contains(got, "agent-notes.md") != published ||
+						published && !strings.Contains(got, `kb_agent_read {"path":"`+path+`"}`) ||
+						strings.Contains(got, "by meaning") != memory || strings.Contains(got, "summary excerpts") != background ||
+						!strings.Contains(got, "kb_agent_search") || strings.Contains(got, "Published rules") || strings.Contains(got, "Private summary") {
+						t.Fatalf("project=%q memory=%v background=%v: %s", project, memory, background, got)
+					}
+				}
+			}
+		}
 	}
 }

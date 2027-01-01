@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -440,7 +441,7 @@ func TestConversationSendToOneThatCannotStartIsQueued(t *testing.T) {
 	if err != nil {
 		t.Fatalf("conversation_send failed instead of queueing: %v", err)
 	}
-	if s.queuedFor("conv1") != 1 || !strings.Contains(out, "could not take the message now") {
+	if s.relays.QueueCount("conv1") != 1 || !strings.Contains(out, "could not take the message now") {
 		t.Fatalf("not queued as one that could not go in (%q)", out)
 	}
 }
@@ -476,7 +477,7 @@ func TestFleetUndeliveredBroadcast(t *testing.T) {
 // A refusal for good (the manager's own, or a node's with a code) is no passing failure: conversation_send fails and
 // nothing is queued.
 func TestConversationSendRefusedForGoodIsNotQueued(t *testing.T) {
-	for _, refusal := range []error{errors.New("the picked model is gone"), &rpc.Error{Code: "launcher_missing", Message: "no launcher"}} {
+	for _, refusal := range []error{errors.New("the picked model is gone"), &rpc.Error{Code: "conversation_deleted", Message: "deleted"}} {
 		s, f := newQuietService(t)
 		f.mu.Lock()
 		f.failAssistant = refusal
@@ -487,7 +488,7 @@ func TestConversationSendRefusedForGoodIsNotQueued(t *testing.T) {
 		if out, err := s.toolConversationSend(context.Background(), "conv2", []byte(`{"id":"conv1","text":"status?"}`)); err == nil {
 			t.Fatalf("%v: reported %q", refusal, out)
 		}
-		if s.queuedFor("conv1") != 0 {
+		if s.relays.QueueCount("conv1") != 0 {
 			t.Fatalf("%v: queued", refusal)
 		}
 	}
@@ -1102,7 +1103,7 @@ func TestUndeliveredPrioritizedOverRelaysAfterCompaction(t *testing.T) {
 	f.mu.Unlock()
 
 	mustKeep(t, s, "conv1", "msg-owner", "owner-first", assistantwire.CodeConversationCompacting)
-	s.queueRelay("conv1", relayMsg{From: "c2", FromTitle: "Worker", Tool: "conversation_send", Text: "relay-second", At: time.Now().UTC()})
+	s.queueRelay("conv1", relay.Message{From: "c2", FromTitle: "Worker", Tool: "conversation_send", Text: "relay-second", At: time.Now().UTC()})
 
 	// SessionsChanged calls drainRelays before undeliveredSeen: drainRelays must yield while undelivered is waiting.
 	s.SessionsChanged(context.Background(), DeviceSessions{MachineID: "server", Sessions: []proto.Session{idle}})
@@ -1116,7 +1117,7 @@ func TestUndeliveredPrioritizedOverRelaysAfterCompaction(t *testing.T) {
 		t.Fatalf("owner sends = %q, want owner message delivered first", got)
 	}
 	waitFor(t, "relay to drain after owner undelivered message", func() bool {
-		return f.sentTo("conv1") == 1 && s.queuedFor("conv1") == 0
+		return f.sentTo("conv1") == 1 && s.relays.QueueCount("conv1") == 0
 	})
 	f.mu.Lock()
 	relayText, _ := f.sends[0]["text"].(string)
@@ -1127,7 +1128,7 @@ func TestUndeliveredPrioritizedOverRelaysAfterCompaction(t *testing.T) {
 	if q := undeliveredOf(t, s, "conv1"); len(q) != 0 {
 		t.Fatalf("owner undelivered queue not empty: %+v", q)
 	}
-	if n := s.queuedFor("conv1"); n != 0 {
+	if n := s.relays.QueueCount("conv1"); n != 0 {
 		t.Fatalf("relay queue still has %d message(s)", n)
 	}
 }

@@ -4,6 +4,7 @@ package node
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
+
+// codexDesktopDeliveryUnknownKey is what the sender of a message that may have gone in is told.
+const codexDesktopDeliveryUnknownKey = "apierr-apierr.computer_delivery_unknown_here"
 
 // A Codex App chat's rollout, with lines appended as the App writes them.
 func appRollout(t *testing.T, lines ...string) (path string, write func(...string)) {
@@ -78,10 +82,11 @@ func TestSendCodexDesktopWhileWorkingDeliversOnceAfterTheTurn(t *testing.T) {
 	home, bus := startFakeCodexBus(t, "thread-busy")
 	path, write := appRollout(t, turnStarted)
 	n := &Node{dir: t.TempDir()}
-	src := codexSource{home: home, thread: "thread-busy", path: path}
+	resetCodexPool(n)
+	src := codexdaemon.NewSource(home, "thread-busy", path)
 	for range 2 {
 		ctx, queued := sessionexec.WithQueueReceipt(runtimeextras.WithOnceID(t.Context(), "relay-held"))
-		err := n.sendCodexDesktop(ctx, src, "finish the import", nil)
+		err := n.codexApp.Send(ctx, src.Desktop(), "finish the import", nil, false, n)
 		if got := n.assistantSendResult("", queued); err != nil || got["queued"] != true || got["queued_durable"] != nil {
 			t.Fatalf("legacy bus hold must be volatile: %v, %v", got, err)
 		}
@@ -107,7 +112,7 @@ func TestCodexDesktopWindowsRejectsUnmatchedProfile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, ".codex-global-state.json"), []byte(`{}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if newCodexListPass().desktopAvailable(home) || codexDesktopAvailable(home) {
+	if newListRound().codexFacts().desktopAvailable(home) || codexdesktop.CodexDesktopAvailable(home) {
 		t.Fatal("listing or sending advertised desktop delivery for an unmatched profile")
 	}
 }
@@ -118,10 +123,11 @@ func TestSendCodexDesktopWhileWorkingKeepsOrderInOneTurn(t *testing.T) {
 	home, bus := startFakeCodexBus(t, "thread-two")
 	path, write := appRollout(t, turnStarted)
 	n := &Node{dir: t.TempDir()}
-	src := codexSource{home: home, thread: "thread-two", path: path}
+	resetCodexPool(n)
+	src := codexdaemon.NewSource(home, "thread-two", path)
 	for _, text := range []string{"first", "second"} {
 		ctx, queued := withSendQueued(context.Background())
-		if err := n.sendCodexDesktop(ctx, src, text, nil); err != nil || !*queued {
+		if err := n.codexApp.Send(ctx, src.Desktop(), text, nil, false, n); err != nil || !*queued {
 			t.Fatalf("send %q: err %v, queued %v", text, err, *queued)
 		}
 	}
@@ -140,10 +146,11 @@ func TestSendCodexDesktopRightAfterAStartWaitsForThatTurn(t *testing.T) {
 	home, bus := startFakeCodexBus(t, "thread-idle")
 	path, write := appRollout(t, turnStarted, turnComplete)
 	n := &Node{dir: t.TempDir()}
-	src := codexSource{home: home, thread: "thread-idle", path: path}
+	resetCodexPool(n)
+	src := codexdaemon.NewSource(home, "thread-idle", path)
 
 	ctx, queued := withSendQueued(context.Background())
-	if err := n.sendCodexDesktop(ctx, src, "one", nil); err != nil || *queued {
+	if err := n.codexApp.Send(ctx, src.Desktop(), "one", nil, false, n); err != nil || *queued {
 		t.Fatalf("idle send: err %v, queued %v", err, *queued)
 	}
 	if got := oneTurn(t, bus); got != "one" {
@@ -151,7 +158,7 @@ func TestSendCodexDesktopRightAfterAStartWaitsForThatTurn(t *testing.T) {
 	}
 
 	ctx, queued = withSendQueued(context.Background())
-	if err := n.sendCodexDesktop(ctx, src, "two", nil); err != nil || !*queued {
+	if err := n.codexApp.Send(ctx, src.Desktop(), "two", nil, false, n); err != nil || !*queued {
 		t.Fatalf("second send: err %v, queued %v", err, *queued)
 	}
 	noTurn(t, bus, 200*time.Millisecond)
@@ -170,18 +177,19 @@ func TestSendCodexDesktopWhileWorkingReadsTheHistoryDatabase(t *testing.T) {
 	home, bus := startFakeCodexBus(t, "thread-db")
 	status := make(chan string, 1)
 	status <- "inProgress"
-	defer func(f func(context.Context, codexSource) (string, string, bool)) { codexHistoryLastTurn = f }(codexHistoryLastTurn)
+	defer func(f func(context.Context, codexdaemon.Source) (string, string, bool)) { codexHistoryLastTurn = f }(codexHistoryLastTurn)
 	current := "inProgress"
-	codexHistoryLastTurn = func(_ context.Context, src codexSource) (string, string, bool) {
+	codexHistoryLastTurn = func(_ context.Context, src codexdaemon.Source) (string, string, bool) {
 		select {
 		case current = <-status:
 		default:
 		}
-		return "turn-9", current, src.thread == "thread-db"
+		return "turn-9", current, src.Thread() == "thread-db"
 	}
 	n := &Node{dir: t.TempDir()}
+	resetCodexPool(n)
 	ctx, queued := withSendQueued(context.Background())
-	if err := n.sendCodexDesktop(ctx, codexSource{home: home, thread: "thread-db"}, "go on", nil); err != nil || !*queued {
+	if err := n.codexApp.Send(ctx, codexdaemon.NewSource(home, "thread-db", "").Desktop(), "go on", nil, false, n); err != nil || !*queued {
 		t.Fatalf("send: err %v, queued %v", err, *queued)
 	}
 	noTurn(t, bus, 200*time.Millisecond)
@@ -203,7 +211,7 @@ func TestSessionSendToAWorkingCodexAppChatAnswersQueuedAndDeliversOnce(t *testin
 	meta := `{"type":"session_meta","payload":{"id":"` + appChat + `","originator":"Codex Desktop","source":"vscode"}}`
 	path, write := appRollout(t, meta, turnStarted)
 	n := remoteTestNode(t)
-	id := n.registerCodex(home, appChat, path)
+	id := n.codexPool.Register(home, appChat, path)
 	res, err := n.handle(context.Background(), "session.send", mustJSON(map[string]any{"session_id": id, "text": "check the logs"}))
 	if err != nil {
 		t.Fatal(err)
@@ -223,11 +231,11 @@ func TestSteerCodexDesktopWaitsForTurnEnd(t *testing.T) {
 	home, bus := startFakeCodexBus(t, "thread-steer")
 	path, write := appRollout(t, turnStarted)
 	n := remoteTestNode(t)
-	src := codexSource{home: home, thread: "thread-steer", path: path}
+	src := codexdaemon.NewSource(home, "thread-steer", path)
 	ctx, queued := withSendQueued(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- n.sendCodexDesktopFollowup(ctx, "session-steer", src, "next", nil, true)
+		done <- n.codexApp.Send(ctx, src.Desktop(), "next", nil, !n.steerBlocked("session-steer"), n)
 	}()
 	select {
 	case <-bus.stops:

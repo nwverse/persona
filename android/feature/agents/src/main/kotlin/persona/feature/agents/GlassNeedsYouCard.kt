@@ -26,6 +26,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import persona.core.contracts.*
+import persona.core.contracts.isInOrcaOnly
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcon
@@ -35,6 +36,7 @@ import persona.core.domain.sort.displayTabName
 import persona.core.domain.sort.displayTitle
 import persona.feature.chat.AnswerDeliveryLine
 import persona.feature.chat.CardToReadNote
+import persona.feature.chat.OutboundPreviewBlock
 import persona.feature.chat.SupervisorHeldNote
 import java.time.Instant
 
@@ -97,7 +99,11 @@ internal fun glassRequestAskLine(request: Interaction, res: Resources, permissio
             if (tool == "Bash" && !command.isNullOrBlank()) {
                 "$tool: ${command.replace(GlassAskWhitespace, " ").trim()}"
             } else {
-                permissionText.replace(GlassAskWhitespace, " ").trim().takeIf { it.isNotBlank() }
+                val preview = request.outboundPreviewSummary()
+                val canonical = listOfNotNull(preview.targetText, preview.body?.lineSequence()?.firstOrNull()?.takeIf(String::isNotBlank))
+                    .joinToString(" \u00B7 ")
+                canonical.takeIf(String::isNotBlank)
+                    ?: permissionText.replace(GlassAskWhitespace, " ").trim().takeIf { it.isNotBlank() }
             }
         }
     }
@@ -105,7 +111,7 @@ internal fun glassRequestAskLine(request: Interaction, res: Resources, permissio
         ?: request.summary?.takeIf(String::isNotBlank)
         ?: request.screen.orEmpty())
         .replace(GlassAskWhitespace, " ").trim().takeIf(String::isNotEmpty)
-    "question" -> request.quickQuestion()?.question?.takeIf { it.isNotBlank() }
+    "question" -> request.quickQuestion()?.question?.let { if (request.format == "markdown") markdownPreview(it) else it }?.takeIf { it.isNotBlank() }
         ?: markdownPreview(request.cardSummary(res)).lineSequence().firstOrNull()
     else -> markdownPreview(request.cardSummary(res)).lineSequence().firstOrNull()
 }
@@ -114,7 +120,7 @@ internal fun glassPlaceLine(sessionTitle: String?, machine: String?): String =
     listOfNotNull(
         sessionTitle?.trim()?.takeIf { it.isNotEmpty() },
         machine?.trim()?.takeIf { it.isNotEmpty() },
-    ).joinToString(" · ")
+    ).joinToString(" \u00B7 ")
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -130,6 +136,8 @@ internal fun GlassNeedsYouCardRow(
     approvable: Boolean = true,
     readOnly: Boolean = false,
     onInterrupt: ((Interaction) -> Unit)? = null,
+    /** Where the answer goes when the chat that asked does not get it. */
+    answerNote: String? = null,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
@@ -140,8 +148,8 @@ internal fun GlassNeedsYouCardRow(
     val effectiveReadOnly = readOnly || supervisorHeld || terminalOnly
     val enabled = online && !effectiveReadOnly && approvable && !expired && !request.answerLocked && !RequestDeliveries.locks(delivery)
     val question = request.quickQuestion()
-    val place = if (showsPlace) glassPlaceLine(request.sessionTitle, machine) else ""
-    val permissionText = if (request.kind == "permission") request.permissionSummary().text.text() else ""
+    val place = if (showsPlace) glassPlaceLine(request.chatTitle(res), machine) else ""
+    val permissionText = if (request.kind == "permission" && !request.isInOrcaOnly) request.permissionSummary().text.text() else ""
     val askLine = glassRequestAskLine(request, res, permissionText)
     val answer: (AnswerAction) -> Unit = { onAnswer(request, it, AnswerDraft(), false) }
     val blockedNote = when {
@@ -211,9 +219,14 @@ internal fun GlassNeedsYouCardRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        if (request.kind == "permission" && request.messagePreview != null) {
+            OutboundPreviewBlock(request)
+        }
 
         blockedNote?.let {
             Text(it, style = type.caption, color = palette.cautionText)
+        } ?: answerNote?.takeUnless { effectiveReadOnly }?.let {
+            Text(it, style = type.caption, color = palette.ink2)
         }
         if (request.answerDeliveryState == null) delivery?.let { RequestDeliveryStatus(it) }
 

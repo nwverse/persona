@@ -61,7 +61,7 @@ func gatewayDiscoveryConnection(l StoredLauncher) [10]string {
 }
 
 func canSyncGatewayModels(l StoredLauncher) bool {
-	if l.derived() || proto.IsExternalLauncher(l.Name) || checkGateway(l.BaseURL) != nil || l.AgentType() == "agy" {
+	if l.ChannelAlias != "" || proto.IsExternalLauncher(l.Name) || checkGateway(l.BaseURL) != nil || l.AgentType() == "agy" {
 		return false
 	}
 	t := probeTarget{base: l.LaunchBaseURL(), Api: l.API}
@@ -149,7 +149,7 @@ func (c *Component) saveGatewayCatalog(ctx context.Context, fetched StoredLaunch
 	if err != nil {
 		return false
 	}
-	i := slices.IndexFunc(list, func(l StoredLauncher) bool { return l.Name == fetched.Name && !l.derived() })
+	i := slices.IndexFunc(list, func(l StoredLauncher) bool { return l.Name == fetched.Name && l.ChannelAlias == "" })
 	if i < 0 || !list[i].Created.Equal(fetched.Created) || !list[i].Updated.Equal(fetched.Updated) ||
 		gatewayDiscoveryConnection(list[i]) != gatewayDiscoveryConnection(fetched) {
 		return false
@@ -311,6 +311,7 @@ func reconcileGatewayCatalog(l StoredLauncher, bindings []string) ([]proto.Provi
 			}
 			m.Name = cmp.Or(previous.Name, m.Name)
 			m.ContextWindow = cmp.Or(previous.ContextWindow, m.ContextWindow)
+			m.ReportedModel = cmp.Or(previous.ReportedModel, m.ReportedModel)
 			if len(previous.Efforts) > 0 || previous.DefaultEffort != "" {
 				m.Efforts, m.DefaultEffort = previous.Efforts, previous.DefaultEffort
 			}

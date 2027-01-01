@@ -57,6 +57,18 @@ nonisolated enum Theme {
         /// How dark the system lays a page under the column over it (measured: the page at 0.8 of its light); the drag's
         /// page picture is taken without it and darkens as the column comes out.
         static let overDim: CGFloat = 0.2
+        /// Dark scrim laid over the sidebar while dragged below the collapse threshold (`SplitColumnControl`).
+        static let collapseScrim: CGFloat = 0.56
+        /// Centered `xmark` glyph size shown over the dimmed sidebar when release will collapse it.
+        static let collapseMarkSize: CGFloat = 26
+        /// Vertical drag handle pill drawn on the divider edge between sidebar and detail column.
+        static let handleWidth: CGFloat = 4
+        static let handleHeight: CGFloat = 36
+        static let handleHitWidth: CGFloat = 28
+        static let handleHitHeight: CGFloat = 64
+        static let handleCornerRadius: CGFloat = 2
+        static let phoneCollapseThreshold: CGFloat = 180
+        static let padCollapseThreshold: CGFloat = 210
     }
 
     /// By Repository's tree on iOS (#2531): a card per repository, its worktrees and their agents a level in each, every
@@ -476,6 +488,31 @@ nonisolated enum Theme {
 
         /// SF's own line height is about 1.19 × the size; line spacing adds the rest.
         var extraLeading: CGFloat { max(0, lineHeight - 1.19) * size }
+
+        /// Size-tuned letter spacing in `em` (Issue #41211, the same scale as Android and Harmony): display and title
+        /// tighten progressively, body prose stays nearly neutral, small captions and labels open slightly, and
+        /// monospaced code resets to zero so it never inherits prose tracking. `trackingPoints(textScale:)` turns the
+        /// ratio into points at the reader's Dynamic Type size.
+        ///
+        /// Kept after `extraLeading` so the token generator's line-height slice (`lineHeight` … `extraLeading`) never
+        /// reads these cases as line heights (Issue #43472 follow-up).
+        var tracking: CGFloat {
+            switch self {
+            case .display: -0.025
+            case .title: -0.02
+            case .heading: -0.015
+            case .body: -0.01
+            case .secondary: -0.005
+            case .caption: 0.01
+            case .label: 0.02
+            case .code: 0
+            }
+        }
+
+        /// Tracking in points for a text scale from `Theme.textScale(_:)` (1 at the default size). The ratio is
+        /// multiplied by the level's size and the scale, so the spacing keeps its proportions at every Dynamic Type
+        /// size, including the accessibility sizes.
+        func trackingPoints(textScale scale: CGFloat = 1) -> CGFloat { tracking * size * scale }
     }
 
     /// How faint something is drawn that can't be acted on for now: rows that can't be picked while selecting (the
@@ -605,9 +642,7 @@ nonisolated enum Theme {
         static let workflowShare: CGFloat = 0.38
         /// The smallest thing a finger should hit.
         static let tapTarget: CGFloat = 44
-        /// The widest a To-dos row's "OK: ‹option›" is drawn (#10465; DESIGN_SYSTEM 2.5): past it, at the text size in use,
-        /// it says "OK" alone, since line 2 already names the recommendation and a button's words are never cut. Not
-        /// scaled: the label's length and the text size decide (`TodoRowAnswers.okTitle`).
+        /// Maximum height for compact answer/draft preview containers (DESIGN_SYSTEM 2.5).
         static let todoAnswerMax: CGFloat = 260
         /// A search field's band under a navigation bar, as the system's drawer draws it (`AgentsHeader`).
         static let searchBand: CGFloat = 54
@@ -666,10 +701,10 @@ nonisolated enum Theme {
         static let headerTitle: CGFloat = 480
         /// The list column of a split on iPad: wide enough for the agents' cards and the inbox rows.
         static let sidebarMin: CGFloat = 340
-        /// The open iPhone Duo's list column, its one width (#4206), upright over the page and on its side beside it: as
-        /// wide as ChatGPT's sidebar on the open Duo (320 of its 669 pt upright, leaving the page most of its 951 pt on its
-        /// side). The system's own was about 199 pt upright and 239 on its side, too narrow for the sidebar's rows.
         static let sidebarPhone: CGFloat = 320
+        /// Minimum detail-pane width on unfolded iPhone Duo to keep side-by-side split (so 669 pt portrait stays in
+        /// overlay/collapsed-rail posture while 951 pt landscape stays side-by-side with the 264 pt sidebar).
+        static let splitPageMinPhone: CGFloat = 440
         /// The narrowest a split's page gets beside its list column (iOS, `SplitPageMin`), no narrower than a large phone's
         /// screen: where the column would leave the page less, it lies over the page instead (the open iPhone Duo and an
         /// iPad mini, upright). At 349 pt beside the Duo's 320 pt column the split could not settle whether the page fit,
@@ -1344,6 +1379,25 @@ nonisolated enum Theme {
         static let systemBarFootItemTop: CGFloat = 38
         /// The outer display is narrower than this (466 pt), the inner one wider (669 pt upright, 951 pt on its side).
         static let outerDisplayWidest: CGFloat = 600
+        /// Codex-style full-screen frosted overlay drawer on iPhone Duo's folded cover screen (`DuoFoldedCodexDrawer`).
+        /// Blur radius applied to the underlying page when the drawer is fully open.
+        static let codexDrawerBlur: CGFloat = 18
+        /// Subtle horizontal drift as the overlay drawer fades in over the page.
+        static let codexDrawerLead: CGFloat = 18
+        /// Share of the overlay width needed to drag the drawer from closed to open.
+        static let codexDrawerDragShare: CGFloat = 0.78
+        /// Soft bottom alpha fade height for the overlay drawer's scroll list.
+        static let codexDrawerBottomFade: CGFloat = 44
+        /// Subtle trailing alpha fade width on the rail edge of the overlay drawer's list.
+        static let codexDrawerRailFade: CGFloat = 20
+        #if !os(watchOS)
+        /// Adaptive frosted tint layered over the blurred page in light and dark modes.
+        static let codexDrawerTint = Color(uiColor: UIColor {
+            $0.userInterfaceStyle == .dark
+                ? UIColor.black.withAlphaComponent(0.58)
+                : UIColor.systemBackground.withAlphaComponent(0.52)
+        })
+        #endif
     }
 
     /// The page behind lists and chats.

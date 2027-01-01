@@ -1,10 +1,11 @@
 package assistant
 
 import (
-	"slices"
 	"strings"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -60,28 +61,17 @@ type todoListRequest struct {
 }
 
 type todoListSupervision struct {
-	Supervisor        string                   `json:"supervisor"` // task ownership and the supervising conversation link
-	State             string                   `json:"state"`      // row status and review affordances
-	Round             int                      `json:"round"`      // rework count
-	UpdatedAt         time.Time                `json:"updated_at"` // recent activity ordering
-	AutoReviewRunning bool                     `json:"auto_review_running,omitempty"`
-	AcceptanceRecheck *acceptanceRecheckStatus `json:"acceptance_recheck,omitempty"`
-	DoneWhen          []string                 `json:"done_when,omitempty"`
-	Criteria          []todoListCriterion      `json:"criteria,omitempty"`
-	Progress          *todoListProgress        `json:"progress,omitempty"`
-	Reviews           []todoListReview         `json:"reviews"`
-	Parked            *todoListParked          `json:"parked,omitempty"`
-}
-
-// Checklist text is a lookup key. Keep it whole so distinct criteria still match their own states (#22450).
-type todoListCriterion struct {
-	Criterion string             `json:"criterion"`
-	State     string             `json:"state"`
-	Artifacts []todoListArtifact `json:"artifacts,omitempty"`
-}
-
-type todoListArtifact struct {
-	Stale bool `json:"stale"`
+	Supervisor        string                            `json:"supervisor"` // task ownership and the supervising conversation link
+	State             string                            `json:"state"`      // row status and review affordances
+	Round             int                               `json:"round"`      // rework count
+	UpdatedAt         time.Time                         `json:"updated_at"` // recent activity ordering
+	AutoReviewRunning bool                              `json:"auto_review_running,omitempty"`
+	AcceptanceRecheck *acceptanceRecheckStatus          `json:"acceptance_recheck,omitempty"`
+	DoneWhen          []string                          `json:"done_when,omitempty"`
+	Criteria          []assistantwire.TodoListCriterion `json:"criteria,omitempty"`
+	Progress          *todoListProgress                 `json:"progress,omitempty"`
+	Reviews           []todoListReview                  `json:"reviews"`
+	Parked            *todoListParked                   `json:"parked,omitempty"`
 }
 
 // Keep the progress status, step counter, activity time and one display line. Text also serves consumers that
@@ -167,15 +157,9 @@ func listSupervision(v *Supervision) *todoListSupervision {
 		return nil
 	}
 	out := &todoListSupervision{Supervisor: v.Supervisor, State: v.State, Round: v.Round, UpdatedAt: v.UpdatedAt,
-		AutoReviewRunning: v.AutoReview != nil && v.AutoReview.State == autoRunning,
+		AutoReviewRunning: v.AutoReview != nil && v.AutoReview.State == todobook.AutoRunning,
 		AcceptanceRecheck: v.AcceptanceRecheck,
-		DoneWhen:          v.DoneWhen, Criteria: make([]todoListCriterion, len(v.Criteria))}
-	for i, c := range v.Criteria {
-		out.Criteria[i] = todoListCriterion{Criterion: c.Criterion, State: c.State}
-		if slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale }) {
-			out.Criteria[i].Artifacts = []todoListArtifact{{Stale: true}}
-		}
-	}
+		DoneWhen:          v.DoneWhen, Criteria: records.ListCriteria(v.Criteria)}
 	if p := v.Progress; p != nil {
 		out.Progress = &todoListProgress{Kind: p.Kind, Step: p.Step, Steps: p.Steps, At: p.At,
 			Text: textfmt.Cut(textfmt.FirstNonEmpty(p.Line, p.Text), todoListPreviewRunes)}
@@ -184,9 +168,9 @@ func listSupervision(v *Supervision) *todoListSupervision {
 	if last := len(v.Reviews) - 1; last >= 0 {
 		// Notifications look back for the latest owner decision. Keep the final review last, in ledger order.
 		ownerReview := -1
-		if v.Reviews[last].Verdict != reviewNeedsUser {
+		if v.Reviews[last].Verdict != todobook.ReviewNeedsUser {
 			for i := last - 1; i >= 0; i-- {
-				if v.Reviews[i].Verdict == reviewNeedsUser {
+				if v.Reviews[i].Verdict == todobook.ReviewNeedsUser {
 					ownerReview = i
 					out.Reviews = append(out.Reviews, listReview(&v.Reviews[i]))
 					break

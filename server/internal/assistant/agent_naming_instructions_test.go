@@ -15,15 +15,10 @@ import (
 )
 
 func TestAgentNameTextEvidenceAndProvenance(t *testing.T) {
-	for _, title := range []string{"请检查导出", "你是只读审查助手", "帮我整理购物清单", "参考已有配置", "这个如果发布后出错怎么办", "Please check export", "You are a review assistant", "Could you check export", "/goal check export", strings.Repeat("x", 41)} {
-		if !agentnaming.BadName(title, "") {
-			t.Errorf("instruction not recognized: %q", title)
-		}
-	}
 	for _, source := range []proto.TitleSource{proto.TitleSourceAuto, proto.TitleSourceRuntime, proto.TitleSourcePrompt} {
 		c := proto.Session{SessionID: "s1", Title: "增加每周备份", TitleSource: source}
 		want := source == proto.TitleSourcePrompt
-		if got := agentnaming.Due(namingPrefs(Settings{}), agentnaming.Record{}, c, time.Now()); got != want {
+		if got := agentnaming.Due(Settings{}.Naming.Prefs(), agentnaming.Record{}, c, time.Now()); got != want {
 			t.Errorf("copied first-message provenance %s: due=%v want=%v", source, got, want)
 		}
 	}

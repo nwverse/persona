@@ -7,7 +7,7 @@ scripts/hooks/merge-pr.sh runs this while holding persona-pr-merge.lock:
 
 It sweeps stale merge-verify-* worktrees whose owner PID is dead (skipping live owners and killing orphan child
 process groups recorded by dead owners), creates a detached temporary worktree at <base>, merges <head> into it
-(with commit signing and signature verification disabled), and verifies what the PR touches with credential
+(with git hooks, commit signing, and signature verification disabled), and verifies what the PR touches with credential
 environment variables stripped (reusing scripts/test/server_test_env.py's isolation rules, POSIX umask 0022,
 isolated HOME/TMPDIR under resolved /tmp or resolved PERSONA_MERGE_VERIFY_TMPDIR, GOWORK=off, GOTOOLCHAIN=local,
 and controlled GOFLAGS):
@@ -21,7 +21,8 @@ and controlled GOFLAGS):
      (`GOOS=windows GOARCH=amd64 go vet`) over changed package groups and direct importers (matching CI's `_vet_group`;
      importers come from both the host's and a `GOOS=windows` `go list`, so `_windows.go`-only importers count),
      and cross-GOOS `go vet` for changed platform-specific files (`_windows.go`/`_darwin.go`/`_linux.go` or
-     `//go:build` expressions such as `!linux` excluding the host OS). The base note on a vet failure requires base to
+     `//go:build` expressions excluding the host OS, preferring Darwin or Linux). Extensions declaring only Unix
+     targets skip broad Windows vet but retain explicit Windows checks. The base note on a vet failure requires base to
      report every merged diagnostic (file and message), not just a non-zero exit.
   2. Fail-closed `go list -test ./...` (resolving TestImports/XTestImports).
   3. Full-module test compilation (`go test -vet=off -run=^$ -exec=... ./...`), catching compile breaks in
@@ -70,7 +71,7 @@ import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import shlex
@@ -88,6 +89,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import go_failure_compare as gfc  # noqa: E402
 
 WINDOWS = os.name == "nt"
+# No git hook runs: a relative core.hooksPath (scripts/hooks) would run the hooks of the tree git works in, the merge's.
+NO_HOOKS = ("-c", "core.hooksPath=" + os.devnull)
 
 SKIP_ENV = "PERSONA_MERGE_SKIP_VERIFY"
 BUILD_TIMEOUT_ENV = "PERSONA_MERGE_VERIFY_BUILD_TIMEOUT"
@@ -172,6 +175,7 @@ TS_ERROR_FILE_RE = re.compile(r"^([^\s:(][^:(]*\.(?:[cm]?[jt]sx?|json))\(\d+,\d+
 REPLACE_BLOCK_OPEN_RE = re.compile(r"^replace\s*\($")
 REPLACE_LINE_RE = re.compile(r"^\s*(?:replace\s+)?(\S+)\s+(?:\S+\s+)?=>\s+(\S+)\s*$")
 GO_BUILD_CONSTRAINT_RE = re.compile(r"^//go:build\s+(.+)$")
+PLATFORM_RE = re.compile(r"^(linux|darwin|windows)-(?:amd64|arm64)$")
 # npm ci failures caused by the PR's package.json / package-lock.json content: always a code refusal.
 NPM_LOCK_ERROR_RE = re.compile(
     r"(?:EUSAGE|EINTEGRITY|"
@@ -530,9 +534,10 @@ def _git_subcommand(args):
 
 def git(cwd, *args, timeout=DEFAULT_GIT_TIMEOUT, check=True):
     subcmd = _git_subcommand(args)
+    cmd = ["git", *NO_HOOKS, "-C", str(cwd), *args]
     try:
         code, stdout, stderr = run_bounded(
-            ["git", "-C", str(cwd), *args],
+            cmd,
             cwd=cwd,
             timeout=timeout,
             label=f"git {subcmd}",
@@ -540,7 +545,7 @@ def git(cwd, *args, timeout=DEFAULT_GIT_TIMEOUT, check=True):
         )
     except TimeoutError:
         raise VerifyError(f"merge verify: git {subcmd} timed out after {timeout:.0f}s") from None
-    result = subprocess.CompletedProcess(["git", "-C", str(cwd), *args], code, stdout, stderr)
+    result = subprocess.CompletedProcess(cmd, code, stdout, stderr)
     if check and code != 0:
         detail = (stderr or stdout).strip()
         raise VerifyError(f"merge verify: git {subcmd} failed: {detail}")
@@ -1385,13 +1390,81 @@ def _eval_go_build_expr(expr, target_os):
     return result
 
 
+def extension_declared_goos(mod_dir, mod_root):
+    """Return the Go targets from scripts/extensions/package.sh declarations, or None to retain Windows vet."""
+    if not isinstance(mod_dir, str) or "\\" in mod_dir:
+        return None
+    parts = PurePosixPath(mod_dir).parts
+    if any(p in ("", ".", "..", "/") for p in parts):
+        return None
+    if not ((len(parts) == 2 and parts[0] == "extensions") or
+            (len(parts) == 3 and parts[0] == "sdk" and parts[1] in ("examples", "templates"))):
+        return None
+
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate manifest key")
+        return obj
+
+    def reject_constant(value):
+        raise ValueError(f"invalid JSON constant: {value}")
+
+    manifest_path = Path(mod_root) / "persona-extension.json"
+    try:
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return None
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=unique_object,
+                              parse_constant=reject_constant)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+
+    maps = []
+    for key in ("runtime", "node"):
+        section = manifest.get(key)
+        if section is None:
+            continue
+        if not isinstance(section, dict):
+            return None
+        if "command" in section:
+            maps.append(section["command"])
+
+    contributes = manifest.get("contributes")
+    if contributes is not None and not isinstance(contributes, dict):
+        return None
+    skills = (contributes or {}).get("skills")
+    if skills is not None and not isinstance(skills, list):
+        return None
+    for skill in skills or []:
+        if not isinstance(skill, dict):
+            return None
+        programs = skill.get("programs")
+        if programs is not None:
+            if not isinstance(programs, dict):
+                return None
+            maps.extend(programs.values())
+
+    targets = set()
+    for commands in maps:
+        if not isinstance(commands, dict) or not commands:
+            return None
+        for platform_name, cmd_path in commands.items():
+            match = PLATFORM_RE.fullmatch(platform_name)
+            if not match or not isinstance(cmd_path, str) or not cmd_path.strip():
+                return None
+            targets.add(match.group(1))
+    return frozenset(targets) if targets else None
+
+
 def detect_cross_goos_targets(tree, mod_dir, go_paths):
     """Return {target_goos: sorted_rel_pkgs} for changed `.go` files targeting a non-host GOOS."""
     host = _host_goos()
     mod_prefix = "" if mod_dir == "." else mod_dir + "/"
     targets = {}
-    # Prefer darwin before windows for generic `!linux` constraints (POSIX-friendly), while `windows`/`!unix` picks windows.
-    candidates = [c for c in ("darwin", "windows", "linux") if c != host]
+    # Prefer a POSIX target for !darwin and !linux. Windows and !unix still select Windows.
+    candidates = [c for c in ("darwin", "linux", "windows") if c != host]
     for rel_path in go_paths:
         if not rel_path.endswith(".go"):
             continue
@@ -1538,7 +1611,7 @@ def select_packages_to_test(
     return selected, heavy_direct, notes
 
 
-_VET_GROUP_TOP_DIRS = frozenset({"internal", "cmd", "plugins", "scripts"})
+_VET_GROUP_TOP_DIRS = frozenset({"internal", "cmd", "scripts"})
 
 
 def select_windows_vet_patterns(
@@ -1554,7 +1627,7 @@ def select_windows_vet_patterns(
 ):
     """Compute (whole_module, group_prefixes, exact_pkgs) for `GOOS=windows GOARCH=amd64 go vet` (P2-3 / V3).
 
-    Matches scripts/ci/check_fast_map.py `_vet_group` (<top>/<name> for `{internal,cmd,plugins,scripts}/<name>`,
+    Matches scripts/ci/check_fast_map.py `_vet_group` (<top>/<name> for `{internal,cmd,scripts}/<name>`,
     `.` whole-module for other paths in the module) and also includes direct importers of API-changed packages
     and any explicitly detected Windows-specific changed packages.
     """
@@ -2606,17 +2679,25 @@ def verify_go(
                 f"passed ({time.monotonic() - started:.1f}s)")
 
         if _host_goos() != "windows":
-            whole_mod, win_groups, win_exact = select_windows_vet_patterns(
-                mod_dir, go_paths, mod_direct, mod_api, cross_module_api_imports,
-                dir_to_import, import_to_rel, reverse_importers,
-                explicit_windows_pkgs=explicit_win_pkgs,
-            )
-            remaining = deadline - time.monotonic()
-            win_api_imports = {dir_to_import[p] for p in mod_api if p in dir_to_import} | cross_module_api_imports
-            win_targets, win_skip_note = _resolve_windows_vet_targets(
-                mod_dir, mod_root, vet_env, whole_mod, win_groups, win_exact,
-                timeout=min(build_timeout, remaining), api_imports=win_api_imports, api_rel_pkgs=mod_api,
-            )
+            declared_goos = extension_declared_goos(mod_dir, mod_root)
+            run_module_windows_vet = declared_goos is None or "windows" in declared_goos
+            win_skip_note = None
+            if run_module_windows_vet:
+                whole_mod, win_groups, win_exact = select_windows_vet_patterns(
+                    mod_dir, go_paths, mod_direct, mod_api, cross_module_api_imports,
+                    dir_to_import, import_to_rel, reverse_importers,
+                    explicit_windows_pkgs=explicit_win_pkgs,
+                )
+                remaining = deadline - time.monotonic()
+                win_api_imports = {dir_to_import[p] for p in mod_api if p in dir_to_import} | cross_module_api_imports
+                win_targets, win_skip_note = _resolve_windows_vet_targets(
+                    mod_dir, mod_root, vet_env, whole_mod, win_groups, win_exact,
+                    timeout=min(build_timeout, remaining), api_imports=win_api_imports, api_rel_pkgs=mod_api,
+                )
+            else:
+                out(f"merge verify: module-wide GOOS=windows go vet skipped in {mod_dir}: "
+                    f"persona-extension.json targets only {', '.join(sorted(declared_goos))}")
+                win_targets = list(explicit_win_pkgs)
             if win_skip_note:
                 out(f"merge verify: {win_skip_note}")
             elif win_targets:

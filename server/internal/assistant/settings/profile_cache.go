@@ -21,14 +21,30 @@ type ProfileCache[P any] struct {
 	pending      *int64 // revision before a write whose acknowledgement was lost
 	at, pairedAt time.Time
 	writeGen     uint64
-	loading      chan struct{}
-	loadMark     profileReadMark[P]
+	confirmed    uint64 // accepted reads and local writes (excludes Expire and Invalidate)
+	confirmedGen uint64 // generation of the last accepted read or local write
+	loading      map[profileLoadKey[P]]chan struct{}
 }
 
 type profileReadMark[P any] struct {
 	cached *P
 	gen    uint64 // saves and store changes
 	reads  uint64 // accepted reads and invalidations, including repeated expiry
+}
+
+// profileLoadKey coalesces only reads borrowing the same database pool bulkhead and
+// observing the same profile mark, so a background-pool read never makes a foreground
+// read wait behind it. PoolPrimary is the manager's primary pool, which serves requests.
+type profileLoadKey[P any] struct {
+	role db.PoolRole
+	mark profileReadMark[P]
+}
+
+func profileFlightRole(ctx context.Context) db.PoolRole {
+	if r := db.PoolRoleFromContext(ctx); r != db.PoolPrimary {
+		return r
+	}
+	return db.PoolForeground
 }
 
 const profileFresh = 5 * time.Second
@@ -53,6 +69,8 @@ func (b *ProfileCache[P]) Replace(p *P, at time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.gen++
+	b.confirmed++
+	b.confirmedGen = b.gen
 	b.cached, b.at, b.pending, b.writeGen = p, at, nil, b.gen
 	b.pairedAt = time.Time{}
 }
@@ -94,6 +112,8 @@ func (b *ProfileCache[P]) publishRead(mark profileReadMark[P], p *P, started tim
 	}
 	b.at, b.pending, b.writeGen = started, nil, 0
 	b.reads++
+	b.confirmed++
+	b.confirmedGen = b.gen
 	return b.cached, true
 }
 
@@ -122,6 +142,8 @@ func (b *ProfileCache[P]) InstallGroup(p *P, digest *int, err error, previous fu
 	}
 	*p = withDigest(*p, digest)
 	b.gen++
+	b.confirmed++
+	b.confirmedGen = b.gen
 	b.cached, b.at, b.pending, b.writeGen = p, at, nil, b.gen
 }
 
@@ -157,37 +179,98 @@ func (b *ProfileCache[P]) Load(ctx context.Context, store func() platform.Store,
 	return b.load(ctx, store, withDigest, logf, false)
 }
 
+// ProfileValue projects a cached record, leaving the settings at their zero value on a cold miss.
+func ProfileValue[T any](p *settingshape.Preserving[T]) (T, bool) {
+	if p == nil {
+		var zero T
+		return zero, false
+	}
+	return p.Value(), true
+}
+
+// ProfileSnapshotLoad pairs an immutable profile with its generation and confirmation counter.
+// A nil profile means the pre-lock read failed.
+type ProfileSnapshotLoad[P any] struct {
+	profile   *P
+	gen       uint64
+	confirmed uint64
+}
+
+// Preload does all profile I/O before the publisher takes its build lock.
+func (b *ProfileCache[P]) Preload(ctx context.Context, store func() platform.Store, withDigest func(P, *int) P, logf func(string, ...any)) ProfileSnapshotLoad[P] {
+	return b.loadWithGen(ctx, store, withDigest, logf, false)
+}
+
+// ResolveForSnapshot returns the saved profile and the last good copy for session placement.
+// Expiry alone never requires another read. Invalidation fences the old generation, even
+// without a pending write. Only a local write or an accepted read can confirm it again.
+// Within the same generation, b.cached only advances forward via accepted reads, so prefer it
+// both over an older preloaded pointer and after a failed preload when a newer concurrent read
+// has since been confirmed.
+func (b *ProfileCache[P]) ResolveForSnapshot(pre ProfileSnapshotLoad[P]) (saved *P, savedOK bool, lastGood *P, hasLastGood bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if pre.gen != b.gen {
+		if b.cached != nil && b.confirmed > 0 && b.confirmedGen == b.gen {
+			return b.cached, true, b.cached, true
+		}
+	} else if pre.profile != nil {
+		if b.cached != nil {
+			return b.cached, true, b.cached, true
+		}
+		return pre.profile, true, pre.profile, true
+	} else if b.cached != nil && b.confirmed > pre.confirmed {
+		return b.cached, true, b.cached, true
+	}
+	return nil, false, b.cached, b.cached != nil
+}
+
 func (b *ProfileCache[P]) load(ctx context.Context, store func() platform.Store, withDigest func(P, *int) P, logf func(string, ...any), retry bool) (*P, bool) {
-	var firstGen uint64
+	v := b.loadWithGen(ctx, store, withDigest, logf, retry)
+	return v.profile, v.profile != nil
+}
+
+func (b *ProfileCache[P]) loadWithGen(ctx context.Context, store func() platform.Store, withDigest func(P, *int) P, logf func(string, ...any), retry bool) ProfileSnapshotLoad[P] {
+	var firstGen, lastGen, genConfirmed uint64
 	var hasFirstGen bool
+	role := profileFlightRole(ctx)
 	for {
 		st := store()
 		b.mu.Lock()
 		if b.cached != nil && b.pending == nil && (st == nil || !retry && time.Since(b.at) < profileFresh) {
-			v := b.cached
+			v := ProfileSnapshotLoad[P]{b.cached, b.gen, b.confirmed}
 			b.mu.Unlock()
-			return v, true
+			return v
 		}
 		mark, pending := b.profileReadMark, b.pending
 		if !hasFirstGen {
 			firstGen, hasFirstGen = mark.gen, true
+			genConfirmed = b.confirmed
+		} else if mark.gen != lastGen {
+			genConfirmed = b.confirmed
 		}
-		if !retry && b.loading != nil && b.loadMark == mark {
-			wait := b.loading
-			b.mu.Unlock()
-			select {
-			case <-wait:
-				continue
-			case <-ctx.Done():
-				return nil, false
+		lastGen = mark.gen
+		key := profileLoadKey[P]{role: role, mark: mark}
+		if !retry {
+			if wait := b.loading[key]; wait != nil {
+				b.mu.Unlock()
+				select {
+				case <-wait:
+					continue
+				case <-ctx.Done():
+					return ProfileSnapshotLoad[P]{gen: mark.gen, confirmed: genConfirmed}
+				}
 			}
 		}
 		done := make(chan struct{})
-		b.loading, b.loadMark = done, mark
+		if b.loading == nil {
+			b.loading = make(map[profileLoadKey[P]]chan struct{})
+		}
+		b.loading[key] = done
 		b.mu.Unlock()
-		p, ok, repeat := b.loadOnce(ctx, st, mark, pending, firstGen, done, withDigest, logf)
+		p, repeat := b.loadOnce(ctx, st, mark, pending, firstGen, genConfirmed, key, done, withDigest, logf)
 		if !repeat {
-			return p, ok
+			return p
 		}
 		retry = true
 	}
@@ -199,14 +282,16 @@ func (b *ProfileCache[P]) loadOnce(
 	mark profileReadMark[P],
 	pending *int64,
 	firstGen uint64,
+	genConfirmed uint64,
+	key profileLoadKey[P],
 	done chan struct{},
 	withDigest func(P, *int) P,
 	logf func(string, ...any),
-) (*P, bool, bool) {
+) (ProfileSnapshotLoad[P], bool) {
 	defer func() {
 		b.mu.Lock()
-		if b.loading == done {
-			b.loading = nil
+		if b.loading[key] == done {
+			delete(b.loading, key)
 		}
 		b.mu.Unlock()
 		close(done)
@@ -214,7 +299,7 @@ func (b *ProfileCache[P]) loadOnce(
 	if pending != nil {
 		if err := WaitForWrite(ctx, st, ProfileKey, *pending); err != nil {
 			logf("assistant: wait for profile write: %v", err)
-			return nil, false, false
+			return ProfileSnapshotLoad[P]{gen: mark.gen, confirmed: genConfirmed}, false
 		}
 	}
 	var record P
@@ -226,22 +311,33 @@ func (b *ProfileCache[P]) loadOnce(
 		// this GET began, never to an expired observation or an unconfirmed edit.
 		b.mu.Lock()
 		if ctx.Err() == nil && b.writeGen != firstGen && b.writeGen == b.gen && b.cached != nil && b.pending == nil && time.Since(b.at) < profileFresh {
-			v := b.cached
+			v := ProfileSnapshotLoad[P]{b.cached, b.gen, b.confirmed}
 			b.mu.Unlock()
-			return v, true, false
+			return v, false
 		}
 		b.mu.Unlock()
 		logf("assistant: settings: %v", err)
-		return nil, false, false
+		return ProfileSnapshotLoad[P]{gen: mark.gen, confirmed: genConfirmed}, false
 	}
 	record = withDigest(record, digest)
 	if p, accepted := b.publishRead(mark, &record, started, false); accepted {
-		return p, true, false
+		// publishRead accepted only while the full mark, including gen, still matched.
+		return ProfileSnapshotLoad[P]{p, mark.gen, genConfirmed + 1}, false
 	}
 	if ctx.Err() != nil {
-		return nil, false, false
+		return ProfileSnapshotLoad[P]{gen: mark.gen, confirmed: genConfirmed}, false
 	}
-	return nil, false, true
+	// Another role published while this read ran. Its read began no earlier than this
+	// one, so it is at least as new as a reread would need to be; rereading could lose
+	// the same race again for as long as this pool is slow.
+	b.mu.Lock()
+	if b.gen == mark.gen && b.pending == nil && b.cached != nil && !b.at.Before(started) {
+		v := ProfileSnapshotLoad[P]{b.cached, b.gen, b.confirmed}
+		b.mu.Unlock()
+		return v, false
+	}
+	b.mu.Unlock()
+	return ProfileSnapshotLoad[P]{gen: mark.gen, confirmed: genConfirmed}, true
 }
 
 // Update requires the manager's profile change lock. No cache lock spans I/O or application callbacks.
@@ -307,6 +403,8 @@ func Update[T any](ctx context.Context, b *ProfileCache[settingshape.Preserving[
 		// the previous joint view is an authoritative result of this write.
 		b.expireLocked()
 	} else {
+		b.confirmed++
+		b.confirmedGen = b.gen
 		b.cached, b.at, b.pending, b.writeGen = &record, time.Now(), nil, b.gen
 		if sideOnly {
 			b.at = started

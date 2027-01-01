@@ -50,21 +50,16 @@ func (p *testTodoPort) WorkspaceHistory(_ context.Context, q modapi.WorkspaceHis
 
 type testHost struct {
 	modapi.Host
-	mux       *http.ServeMux
-	tasks     testTaskPort
-	todos     testTodoPort
-	words     modapi.OwnerUtterancePort
-	jobs      map[string]func(context.Context) error
-	settings  []modapi.Setting
-	tools     []modapi.MCPTool
-	routes    []string
-	records   modapi.RecordsPort
-	schedules modapi.SchedulePort
-	events    modapi.EventPort
+	mux      *http.ServeMux
+	tasks    testTaskPort
+	todos    testTodoPort
+	words    modapi.OwnerUtterancePort
+	jobs     map[string]func(context.Context) error
+	settings []modapi.Setting
+	tools    []modapi.MCPTool
+	routes   []string
+	records  modapi.RecordsPort
 }
-
-func (h *testHost) Schedules() modapi.SchedulePort { return h.schedules }
-func (h *testHost) Events() modapi.EventPort       { return h.events }
 
 func (h *testHost) AddSetting(s modapi.Setting) error {
 	h.settings = append(h.settings, s)
@@ -326,47 +321,63 @@ func TestTaskWorkspaceRunsTheOwnerWordsTriage(t *testing.T) {
 	}
 }
 
-func TestOKRManifestMatchesRegisteredCollectionsRoutesAndTools(t *testing.T) {
+func TestOKRManifestDeclaresNewStoreRoutesAndTools(t *testing.T) {
 	h := &testHost{mux: http.NewServeMux(), records: newMemoryRecords()}
 	if err := (Module{}).Register(h); err != nil {
 		t.Fatal(err)
 	}
 	info := (Module{}).Info()
-	wantCollections := []string{"okr_state", "okr_observations", "okr_evidence", "okr_rollups"}
+	wantCollections := []string{
+		"direction_okr", "direction_metrics",
+		"okr_state", "okr_observations", "okr_evidence", "okr_rollups",
+	}
 	if !slices.Equal(info.RecordCollections, wantCollections) {
 		t.Fatalf("record_collections = %v, want %v", info.RecordCollections, wantCollections)
 	}
-	wantRoutes := []string{
-		"GET " + modapi.TaskWorkspacePath + "/okr/directions/{id}",
-		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/cycles",
-		"PUT " + modapi.TaskWorkspacePath + "/okr/directions/{id}/controls",
-		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/observations",
-		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/artifacts",
-		"GET " + modapi.TaskWorkspacePath + "/okr/directions/{id}/history",
-		"GET " + modapi.TaskWorkspacePath + "/okr/directions/{id}/guidance",
-		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/proposals",
-		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/proposals/{proposal_id}/decide",
-		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/cycles/{cycle_id}/rollover",
-		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/guidance/unmute",
-		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/guidance",
+	if wantJobs := []string{"owner-words-triage", "owner-words-progress"}; !slices.Equal(info.BackgroundJobs, wantJobs) {
+		t.Fatalf("background_jobs = %v, want %v", info.BackgroundJobs, wantJobs)
 	}
-	for _, route := range wantRoutes {
+	if _, ok := h.jobs["okr-collection-reconcile"]; ok {
+		t.Fatal("the retired okr-collection-reconcile job was registered")
+	}
+
+	newRoute := "GET " + modapi.TaskWorkspacePath + "/directions/{id}/okr"
+	oldRoute := "GET " + modapi.TaskWorkspacePath + "/okr/directions/{id}"
+	for _, route := range []string{newRoute, oldRoute} {
 		if !slices.Contains(info.HubRoutes, route) || !slices.Contains(h.routes, route) {
-			t.Errorf("route %s declared=%v registered=%v", route, slices.Contains(info.HubRoutes, route), slices.Contains(h.routes, route))
+			t.Fatalf("route missing: %q declared=%v registered=%v", route,
+				slices.Contains(info.HubRoutes, route), slices.Contains(h.routes, route))
 		}
 	}
-	wantTools := []string{
-		"workspace_okr_get", "workspace_okr_cycle_save", "workspace_okr_observation_record", "workspace_okr_artifact_ingest", "workspace_okr_controls_set",
-		"workspace_okr_guidance_propose", "workspace_okr_proposal_decide", "workspace_okr_cycle_rollover",
-		"workspace_okr_presentation_capabilities", "workspace_okr_presentation_publish", "workspace_okr_presentation_update", "workspace_okr_presentation_clear",
+	var okrRoutes []string
+	for _, route := range h.routes {
+		if strings.Contains(route, "/okr") {
+			okrRoutes = append(okrRoutes, route)
+		}
 	}
-	registeredTools := make([]string, 0, len(h.tools))
+	if want := []string{newRoute, oldRoute}; !slices.Equal(okrRoutes, want) {
+		t.Fatalf("registered okr routes = %v, want %v", okrRoutes, want)
+	}
+
+	wantTools := []string{
+		"workspace_okr_get",
+		"workspace_okr_save",
+		"workspace_okr_note",
+		"workspace_metrics_save",
+		"workspace_metrics_record",
+	}
+	var okrTools []string
 	for _, tool := range h.tools {
-		registeredTools = append(registeredTools, tool.Name)
+		if strings.HasPrefix(tool.Name, "workspace_okr_") || strings.HasPrefix(tool.Name, "workspace_metrics_") {
+			okrTools = append(okrTools, tool.Name)
+		}
+	}
+	if !slices.Equal(okrTools, wantTools) {
+		t.Fatalf("registered okr/metrics tools = %v, want %v", okrTools, wantTools)
 	}
 	for _, name := range wantTools {
-		if !slices.Contains(info.MCPTools, name) || !slices.Contains(registeredTools, name) {
-			t.Errorf("tool %s declared=%v registered=%v", name, slices.Contains(info.MCPTools, name), slices.Contains(registeredTools, name))
+		if !slices.Contains(info.MCPTools, name) {
+			t.Errorf("tool %s missing from manifest: %v", name, info.MCPTools)
 		}
 	}
 }

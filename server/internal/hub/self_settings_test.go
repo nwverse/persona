@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -45,7 +46,6 @@ func TestSelfSettingsToolOnlyForAssistant(t *testing.T) {
 
 func TestSettingsV2HubCatalog(t *testing.T) {
 	h := newTestHub(t)
-	h.push.store = newGradingStore()
 	fakeExtOf(h).on(extwire.HubSettingsList, func(json.RawMessage) (any, error) {
 		return struct {
 			Settings []extwire.Setting `json:"settings"`
@@ -77,13 +77,13 @@ func TestSettingsV2HubCatalog(t *testing.T) {
 	// The filtered route is the hub's own settings as they are, whatever the filter: the manager matches and trims
 	// them (#23437), as the calls below show.
 	for _, filter := range []assistantwire.SettingsFilter{{}, {Category: " NOTIFICATIONS ", Query: "LOW_DISTRACTION"}, {Query: "no such setting"}} {
-		if own := list(assistantwire.SettingsListFiltered, filter); len(own.Settings) != 1 || own.Settings[0].Key != pushGradingSelfSettingKey {
+		if own := list(assistantwire.SettingsListFiltered, filter); len(own.Settings) != 1 || own.Settings[0].Key != httpauth.PushGradingKey {
 			t.Fatalf("filtered route with %+v: %+v", filter, own)
 		}
 	}
 	t.Log("legacy listed the hub and relayed extension; filtered route returned the hub's own settings only")
 	for _, tc := range []struct{ category, query, key string }{
-		{"notifications", "low_distraction", pushGradingSelfSettingKey},
+		{"notifications", "low_distraction", httpauth.PushGradingKey},
 		{"assistant", "assistant.notes", "assistant.notes"},
 	} {
 		args, err := json.Marshal(struct {
@@ -131,7 +131,7 @@ func TestPersonaSettingsOpGuardWaitsForThePhone(t *testing.T) {
 		return proto.Resolution{Allow: new(allow)}, nil
 	}
 	tool := func(args string) (string, error) {
-		return h.toolPersonaSettings(t.Context(), assistantwire.AssistantID, h.localMachine("computer"), "conv1", json.RawMessage(args), nil)
+		return h.selfSettings().Run(t.Context(), assistantwire.AssistantID, h.localMachine("computer").cfg.ID, "conv1", json.RawMessage(args), nil)
 	}
 	if out, err := tool(`{"action":"get","key":"agents.op_guard"}`); err != nil || !strings.Contains(out, "computer (Computer): on") {
 		t.Fatalf("get: %q %v", out, err)

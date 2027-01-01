@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -59,9 +60,9 @@ func TestNewMailIsTranslatedBeforeItIsOpened(t *testing.T) {
 		t.Fatalf("English translation %+v, Chinese translations %+v (%d asked)", tr, zh.Translations, translated())
 	}
 	// The list carries subject and preview, not the body.
-	h.Service.inbox.mu.Lock()
-	listed := en.listed()
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	listed := en.Listed()
+	h.Service.inbox.Release()
 	if l := listed.Translations["zh-Hans"]; l == nil || l.Subject == "" || l.Text != "" {
 		t.Fatalf("listed: %+v", l)
 	}
@@ -170,6 +171,24 @@ func TestTranslationPassOutlivesTheRefreshRequest(t *testing.T) {
 	}
 }
 
+// Switched off, translation has no background pass; switched off during one, the pass ends before the next mail.
+func TestTranslationPassStopsWhenSwitchedOff(t *testing.T) {
+	h, en, zh, translated := translateHub(t)
+	off := func(ids ...string) { mustDo(t, h.st.PutSetting(t.Context(), models.PurposeDisabledKey, ids)) }
+	off(models.PurposeTranslate)
+	h.translateNow(t.Context())
+	if translated() != 0 || len(h.in.mail.bodyAsks) != 0 || en.Translations != nil {
+		t.Fatalf("while off: %d model calls, %d mails read", translated(), len(h.in.mail.bodyAsks))
+	}
+	off()
+	zh.Title, zh.Preview = "Another question", "Could we move the talk to Tuesday?" // foreign too
+	h.Service.inbox.trHook = func() { off(models.PurposeTranslate) }
+	h.translateNow(t.Context())
+	if translated() != 1 || len(h.in.mail.bodyAsks) != 1 || (en.Translations == nil) == (zh.Translations == nil) {
+		t.Fatalf("switched off during a pass: %d model calls, %d mails read", translated(), len(h.in.mail.bodyAsks))
+	}
+}
+
 // pauseTranslationCommit holds the one finished model answer just before its visibility and commit rechecks.
 func pauseTranslationCommit(t *testing.T, h *inboxHub) (<-chan struct{}, func()) {
 	t.Helper()
@@ -181,15 +200,15 @@ func pauseTranslationCommit(t *testing.T, h *inboxHub) (<-chan struct{}, func())
 	return reached, unblock
 }
 
-func assertNoNewMailTranslation(t *testing.T, h *inboxHub, en *InboxItem) {
+func assertNoNewMailTranslation(t *testing.T, h *inboxHub, en *record.InboxItem) {
 	t.Helper()
 	b := &h.Service.inbox
-	b.mu.Lock()
+	b.Hold()
 	queued, current := en.Translations["zh-Hans"], (*InboxTranslation)(nil)
-	if cur := b.items[en.ID]; cur != nil {
+	if cur := b.look().Items()[en.ID]; cur != nil {
 		current = cur.Translations["zh-Hans"]
 	}
-	b.mu.Unlock()
+	b.Release()
 	h.st.imu.Lock()
 	raw := string(h.st.rows[en.ID])
 	h.st.imu.Unlock()
@@ -199,47 +218,61 @@ func assertNoNewMailTranslation(t *testing.T, h *inboxHub, en *InboxItem) {
 }
 
 func TestInboxTranslationRechecksVersionAndVisibility(t *testing.T) {
-	config := func(h *inboxHub, _ *InboxItem) {
+	config := func(h *inboxHub, _ *record.InboxItem) {
 		h.setConfig(func(c *assistantwire.InboxConfig) {
 			c.Visibility = &assistantwire.InboxVisibilityConfig{Sources: []string{"mail"}, Chats: []string{"private"}}
 		})
 	}
-	replace := func(h *inboxHub, en *InboxItem, edit func(*InboxItem)) {
+	replace := func(h *inboxHub, en *record.InboxItem, edit func(*record.InboxItem)) {
 		b := &h.Service.inbox
-		b.mu.Lock()
+		b.Hold()
 		cur, mail := *en, *en.Mail
 		cur.Mail = &mail
 		edit(&cur)
-		b.items[en.ID] = &cur
-		b.mu.Unlock()
+		b.look().Items()[en.ID] = &cur
+		b.Release()
 	}
-	exclude := func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.VisibilityExcluded = true }) }
-	forget := func(h *inboxHub, en *InboxItem, quarantined bool) {
-		h.Service.inbox.mu.Lock()
+	exclude := func(h *inboxHub, en *record.InboxItem) {
+		replace(h, en, func(it *record.InboxItem) { it.VisibilityExcluded = true })
+	}
+	forget := func(h *inboxHub, en *record.InboxItem, quarantined bool) {
+		h.Service.inbox.Hold()
 		en.VisibilityExcluded = quarantined
-		delete(h.Service.inbox.items, en.ID)
-		h.Service.inbox.mu.Unlock()
+		delete(h.Service.inbox.look().Items(), en.ID)
+		h.Service.inbox.Release()
 	}
 	tests := []struct {
 		name             string
 		before, writesOK bool
-		change           func(*inboxHub, *InboxItem)
+		change           func(*inboxHub, *record.InboxItem)
 	}{
-		{"uid replaced", false, false, func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.Mail.UIDs = []uint32{9} }) }}, {"account changed", false, false, func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.Mail.AccountID = "other" }) }},
-		{"mailbox changed", false, false, func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.Mail.Mailbox = "Archive" }) }}, {"generation changed", false, false, func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.Mail.Generation = 1 }) }},
-		{"source changed", false, false, func(h *inboxHub, en *InboxItem) {
-			replace(h, en, func(it *InboxItem) { it.Source = "connector:other" })
+		{"uid replaced", false, false, func(h *inboxHub, en *record.InboxItem) {
+			replace(h, en, func(it *record.InboxItem) { it.Mail.UIDs = []uint32{9} })
+		}}, {"account changed", false, false, func(h *inboxHub, en *record.InboxItem) {
+			replace(h, en, func(it *record.InboxItem) { it.Mail.AccountID = "other" })
 		}},
-		{"mail removed", false, false, func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.Mail = nil }) }},
-		{"content replaced", false, false, func(h *inboxHub, en *InboxItem) {
-			replace(h, en, func(it *InboxItem) { it.Preview, it.UpdatedAt = "different content", it.UpdatedAt.Add(time.Second) })
+		{"mailbox changed", false, false, func(h *inboxHub, en *record.InboxItem) {
+			replace(h, en, func(it *record.InboxItem) { it.Mail.Mailbox = "Archive" })
+		}}, {"generation changed", false, false, func(h *inboxHub, en *record.InboxItem) {
+			replace(h, en, func(it *record.InboxItem) { it.Mail.Generation = 1 })
 		}},
-		{"new mail advanced last", false, false, func(h *inboxHub, en *InboxItem) {
-			replace(h, en, func(it *InboxItem) { it.Last, it.BodyOf = "8", "8"; it.Mail.UIDs = []uint32{7, 8} })
+		{"source changed", false, false, func(h *inboxHub, en *record.InboxItem) {
+			replace(h, en, func(it *record.InboxItem) { it.Source = "connector:other" })
 		}},
-		{"closed", false, false, func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.DoneAt = new(time.Time) }) }}, {"deleted", false, false, func(h *inboxHub, en *InboxItem) { forget(h, en, false) }},
+		{"mail removed", false, false, func(h *inboxHub, en *record.InboxItem) { replace(h, en, func(it *record.InboxItem) { it.Mail = nil }) }},
+		{"content replaced", false, false, func(h *inboxHub, en *record.InboxItem) {
+			replace(h, en, func(it *record.InboxItem) {
+				it.Preview, it.UpdatedAt = "different content", it.UpdatedAt.Add(time.Second)
+			})
+		}},
+		{"new mail advanced last", false, false, func(h *inboxHub, en *record.InboxItem) {
+			replace(h, en, func(it *record.InboxItem) { it.Last, it.BodyOf = "8", "8"; it.Mail.UIDs = []uint32{7, 8} })
+		}},
+		{"closed", false, false, func(h *inboxHub, en *record.InboxItem) {
+			replace(h, en, func(it *record.InboxItem) { it.DoneAt = new(time.Time) })
+		}}, {"deleted", false, false, func(h *inboxHub, en *record.InboxItem) { forget(h, en, false) }},
 		{"exclude before model", true, false, exclude}, {"exclude before commit", false, false, exclude},
-		{"forgotten during visibility read", true, false, func(h *inboxHub, en *InboxItem) {
+		{"forgotten during visibility read", true, false, func(h *inboxHub, en *record.InboxItem) {
 			h.in.configHook = func() { forget(h, en, true) }
 		}}, {"configuration before model", true, true, config}, {"configuration before commit", false, true, config},
 	}
@@ -349,7 +382,14 @@ type unknownMailAccount string
 
 func (u unknownMailAccount) Error() string { return u.Text(i18n.En) }
 func (u unknownMailAccount) Text(l i18n.Lang) string {
-	return i18n.T(l, "mail-errors.account_unknown", i18n.Args{"account": string(u)})
+	switch l {
+	case i18n.Ja:
+		return "メールアカウント「" + string(u) + "」はこのアシスタントに接続されていません。"
+	case i18n.ZhHans:
+		return "邮箱账号“" + string(u) + "”已不在这个助手上了。" // i18n-ignore: fixture text matching extensions/mail catalog
+	default:
+		return `The mail account "` + string(u) + `" isn't connected to this assistant any more.`
+	}
 }
 func (unknownMailAccount) Code() string    { return "mail_account_unknown" }
 func (unknownMailAccount) HTTPStatus() int { return http.StatusNotFound }

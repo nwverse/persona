@@ -16,7 +16,7 @@ import type { NewAgentPreset } from "../../lib/new-agent";
 import { recentSetupsKey, type RecentSetup } from "../../lib/recent-setups";
 import { href, parse } from "../../lib/router";
 import { resetModelListsForTests } from "../../lib/session-models";
-import type { Machine } from "../../lib/types";
+import type { Machine, Session } from "../../lib/types";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import {
   uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope,
@@ -27,6 +27,8 @@ const state = vi.hoisted(() => ({
   loaded: true,
   features: [] as string[],
   machines: [] as Machine[],
+  sessions: {} as Record<string, Session[]>,
+  sessionSummaries: [] as Session[],
   placements: undefined as PublicPlacements | undefined,
   compact: false,
 }));
@@ -60,6 +62,7 @@ vi.mock("../../lib/new-agent", async (original) => ({
 }));
 
 import { StagedNewAgentPage } from "./StagedNewAgentPage";
+import { storeFirstMessageDraft } from "./useFirstMessageDraft";
 import {
   AGENTS_LAUNCH_BAR_REGION,
   AGENTS_LAUNCH_COMPARE_RUNS,
@@ -118,6 +121,8 @@ beforeEach(() => {
     { id: "mac", name: "MacBook", online: true, home: "/Users/me", engine_hosts: ["herdr", "orca"], engine_default: "herdr" },
     { id: "server", name: "Build Server", online: true, home: "/srv/home", engine_hosts: ["herdr", "paseo"], engine_default: "herdr" },
   ];
+  state.sessions = {};
+  state.sessionSummaries = [];
   state.placements = undefined;
   state.compact = false;
   launched.length = 0;
@@ -200,7 +205,7 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
   });
 
   it("puts the message before configuration and sends the draft once", async () => {
-    localStorage.setItem("draft:new-agent", "Review the latest changes");
+    storeFirstMessageDraft("Review the latest changes");
     act(() => root.render(<StagedNewAgentPage open />));
     await flush();
     const input = q<HTMLTextAreaElement>("textarea[data-composer-input]")!;
@@ -563,7 +568,7 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
       if (url.endsWith("/worktree/add")) return new Promise<Response>((r) => { added = r; });
       return reply(input, init);
     }));
-    localStorage.setItem("draft:new-agent", "Start here");
+    storeFirstMessageDraft("Start here");
     await act(async () => root.render(<StagedNewAgentPage open onClose={() => {}} />));
     await act(async () => { await new Promise((r) => setTimeout(r, 450)); }); // the folder's repository is looked up
     await flush();
@@ -585,7 +590,7 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     let answer!: (r: Response) => void;
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
       String(input).includes("/assistant/placement/recommend") ? new Promise<Response>((r) => { answer = r; }) : reply(input, init)));
-    localStorage.setItem("draft:new-agent", "Start here");
+    storeFirstMessageDraft("Start here");
     await act(async () => root.render(<StagedNewAgentPage open onClose={() => {}} />));
     await flush();
     act(() => q<HTMLButtonElement>('[data-testid="new-agent-host-pill"]')!.click());
@@ -699,5 +704,90 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     act(() => retryBtn.click());
     await flush();
     expect(q('[data-testid="new-agent-machine-recommendation"]')).toBeNull();
+  });
+
+  it("does not request the previous machine's saved folder on the newly selected machine", async () => {
+    const dirRequests: { machine: string; path: string }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (creates(url, init)) posts.push(url);
+      if (url.includes("/model-config/purposes/")) return json({ error: "not found" }, 404);
+      if (url.includes("/launchers/") && url.includes("/models")) return json({ agent: "claude", models: [] });
+      if (url.includes("/launchers")) return json({ launchers });
+      const match = /\/machines\/([^/]+)\/dirs\?/.exec(url);
+      if (match) {
+        const parsed = new URL(url, "http://hub.invalid");
+        const p = parsed.searchParams.get("path") ?? "";
+        dirRequests.push({ machine: match[1], path: p });
+        if (match[1] === "server" && p.startsWith("/Users/")) {
+          return json({ error: "open " + p + ": no such file or directory", code: "internal" }, 502);
+        }
+        return json({ path: p || (match[1] === "mac" ? "/Users/me" : "/srv/home"), parent: "/", entries: [] });
+      }
+      return json({});
+    }));
+
+    act(() => root.render(<StagedNewAgentPage open onClose={() => {}} />));
+    await flush();
+    expect(dirRequests.filter((r) => r.machine === "mac").map((r) => r.path)).toEqual(["/Users/me/code/remembered"]);
+
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!.click());
+    act(() => q<HTMLButtonElement>('[data-machine-chip="server"]')!.click());
+    await flush();
+
+    expect(dirRequests.filter((r) => r.machine === "server").map((r) => r.path)).toEqual([""]);
+  });
+});
+
+describe("a bot's own folder on the page (#50538)", () => {
+  // the first home is where the bots' app keeps them, the second is known only from the bot's own session
+  const bot = (cwd: string, home = true) => ({ machine_id: "mac", session_id: `bot-${cwd}`, title: "Helper", cwd, status: "idle", bot: { id: "b", name: "Helper", home } }) as Session;
+  const reason = () => q("#new-agent-start-reason");
+  const start = () => q<HTMLButtonElement>('[data-testid="new-agent-quick-start"], [data-testid="new-agent-start"]');
+  const folder = () => q('[data-testid="new-agent-folder-trigger"]')?.textContent ?? "";
+  const show = async (preset?: NewAgentPreset) => {
+    storeFirstMessageDraft("Look around");
+    act(() => root.render(<StagedNewAgentPage open preset={preset} />));
+    await flush();
+  };
+  const send = () => act(() => q<HTMLButtonElement>('[data-testid="new-agent-start"]')!.click());
+  const recent = (...paths: string[]) => {
+    const plain = fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => (String(input).includes("/dirs?")
+      ? json({ path: "/Users/me", parent: "/", entries: [], recent: paths.map((path) => ({ path, name: "" })) }) : plain(input, init))));
+  };
+  beforeEach(() => { state.sessions = { mac: [bot("/custom/bot"), bot("/work/app", false)] }; });
+
+  it.each(["/Users/me/.orca/bots/one", "/custom/bot", "/custom/bot/notes"])("starts nothing in %s and says why", async (cwd) => {
+    await show({ machineId: "mac", cwd });
+    expect(reason()?.dataset.blockerCode).toBe("bot_folder");
+    expect(reason()?.textContent).toContain(t("newagent.bot_folder"));
+    expect(start()?.disabled).toBe(true);
+    send();
+    expect(launched).toHaveLength(0);
+  });
+
+  it("reads the home from the sessions of a paged list too", async () => {
+    state.sessions = {};
+    state.sessionSummaries = [bot("/custom/bot")];
+    await show({ machineId: "mac", cwd: "/custom/bot" });
+    expect(reason()?.dataset.blockerCode).toBe("bot_folder");
+  });
+
+  it.each([["server", "/custom/bot"], ["mac", "/work/app"], ["mac", "/custom/bottle"]])("starts on %s in %s, which is no bot's home there", async (machineId, cwd) => {
+    await show({ machineId, cwd });
+    expect(reason()).toBeNull();
+    send();
+    expect(launched).toMatchObject([{ machineId, cwd }]);
+  });
+
+  it("does not come up with one by itself: not the last start's, a session's or the computer's newest", async () => {
+    localStorage.setItem("new.cwd.mac", "/custom/bot");
+    state.sessions.mac.push({ machine_id: "mac", session_id: "guest", title: "Notes", cwd: "/custom/bot", status: "idle", updated_at: "2026-12-02T12:00:00Z" } as Session);
+    recent("/custom/bot", "/Users/me/.orca/bots/two", "/work/app");
+    await show();
+    expect(folder()).toContain("app");
+    send();
+    expect(launched).toMatchObject([{ machineId: "mac", cwd: "/work/app" }]);
   });
 });

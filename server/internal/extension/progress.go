@@ -117,14 +117,15 @@ var StallAfter = 30 * time.Second
 // progressWriter counts what is written to w, reports it (at most every 200 ms) and cancels the download when
 // nothing comes for StallAfter.
 type progressWriter struct {
-	ctx    context.Context
-	w      io.Writer
-	total  int64
-	n      int64
-	last   time.Time
-	timer  *time.Timer
-	mu     sync.Mutex
-	stalls bool
+	ctx     context.Context
+	w       io.Writer
+	total   int64
+	n       int64
+	last    time.Time
+	timer   *time.Timer
+	mu      sync.Mutex
+	stalls  bool
+	stopped bool
 }
 
 // watchDownload is w counting into ctx's progress; ctx is cancelled when the download stalls. stop ends the watch and
@@ -134,27 +135,47 @@ func watchDownload(ctx context.Context, w io.Writer, total int64) (context.Conte
 	pw := &progressWriter{ctx: ctx, w: w, total: total}
 	pw.timer = time.AfterFunc(StallAfter, func() {
 		pw.mu.Lock()
+		if pw.stopped {
+			pw.mu.Unlock()
+			return
+		}
 		pw.stalls = true
 		pw.mu.Unlock()
 		cancel()
 	})
 	report(ctx, StepDownload, StepEvent{State: StepRunning, Total: total})
 	return ctx, pw, func() bool {
-		pw.timer.Stop()
-		cancel()
 		pw.mu.Lock()
-		defer pw.mu.Unlock()
-		return pw.stalls
+		pw.stopped = true
+		pw.timer.Stop()
+		stalled := pw.stalls
+		pw.mu.Unlock()
+		cancel()
+		return stalled
 	}
 }
 
 func (pw *progressWriter) Write(b []byte) (int, error) {
 	n, err := pw.w.Write(b)
-	pw.timer.Reset(StallAfter)
+	pw.mu.Lock()
+	if pw.stopped {
+		pw.mu.Unlock()
+		return n, err
+	}
+	if !pw.stalls && n > 0 {
+		pw.timer.Reset(StallAfter)
+	}
 	pw.n += int64(n)
+	var emit bool
+	var bytes int64
 	if now := time.Now(); now.Sub(pw.last) >= 200*time.Millisecond {
 		pw.last = now
-		report(pw.ctx, StepDownload, StepEvent{State: StepRunning, Bytes: pw.n, Total: pw.total})
+		emit = true
+		bytes = pw.n
+	}
+	pw.mu.Unlock()
+	if emit {
+		report(pw.ctx, StepDownload, StepEvent{State: StepRunning, Bytes: bytes, Total: pw.total})
 	}
 	return n, err
 }
@@ -168,13 +189,25 @@ func cached(dir, sum string) (file, name string) {
 	if dir == "" || sum == "" {
 		return "", ""
 	}
-	matches, _ := filepath.Glob(filepath.Join(dir, strings.ToLower(sum)+"-*"))
-	if len(matches) == 0 {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
 		return "", ""
 	}
-	now := time.Now()
-	_ = os.Chtimes(matches[0], now, now) // recently used
-	return matches[0], strings.TrimPrefix(filepath.Base(matches[0]), strings.ToLower(sum)+"-")
+	prefix := strings.ToLower(sum) + "-"
+	for _, e := range entries {
+		ename := e.Name()
+		if !strings.HasPrefix(ename, prefix) || strings.HasSuffix(ename, ".part") {
+			continue
+		}
+		if fi, err := e.Info(); err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		full := filepath.Join(dir, ename)
+		now := time.Now()
+		_ = os.Chtimes(full, now, now) // recently used
+		return full, strings.TrimPrefix(ename, prefix)
+	}
+	return "", ""
 }
 
 // keep puts a checked download into the cache (a link when it can, else a copy) and trims the cache.

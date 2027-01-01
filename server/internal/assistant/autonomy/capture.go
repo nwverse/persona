@@ -11,6 +11,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -89,19 +90,85 @@ func NewCaptureHooks(
 	}
 }
 
+// OutboundChannelTurnProber upgrades an external_origin_session denial for an owner-opened channel
+// conversation only when the card is an eligible outward user-send and the current turn is
+// server-verified as typed directly by the authenticated owner in the Persona web/app.
+type OutboundChannelTurnProber func(ctx context.Context, machine, session string) TrustDecision
+
+func canUpgradeOwnerChannelReason(reason string) bool {
+	return reason == "external_origin_session" || reason == "untrusted_caller_role"
+}
+
+// ResolveOutboundCaller upgrades an external_origin_session or untrusted_caller_role denial for an
+// owner-opened channel conversation only when eligible is true, no live unattended round is active
+// before or after reading the transcript, and the current turn is server-verified as typed directly by
+// the authenticated owner in the Persona web/app (via fetchTurn + TurnOriginPageHumanItems +
+// matchHumanSend + IsHumanTurn). Other denial reasons (policy_not_autonomous, guest_session,
+// external_watch_wake_turn, external_data_turn, trust_verification_unavailable, unauthenticated_caller,
+// web_bundle_review_session) and any active unattended round, RPC failure, partial/fallback/capped
+// transcript, wake/scheduled provenance item (regardless of Role), missing/void/replyOnly send, or
+// non-human item fail closed and return the original caller decision unchanged.
+func ResolveOutboundCaller(
+	ctx context.Context,
+	machine, session string,
+	eligible bool,
+	evalCaller func(ownerChannel bool) TrustDecision,
+	ownerChannelEligible func() bool,
+	unattended func(ctx context.Context) bool,
+	fetchTurn func(ctx context.Context) (proto.TurnOriginPage, error),
+	matchHumanSend func(id, words string, picture bool, line string) bool,
+) TrustDecision {
+	caller := evalCaller(false)
+	if !eligible || caller.Allowed() || !canUpgradeOwnerChannelReason(caller.Reason()) || machine == "" || session == "" {
+		return caller
+	}
+	if ownerChannelEligible == nil || !ownerChannelEligible() || unattended == nil || unattended(ctx) || fetchTurn == nil || matchHumanSend == nil {
+		return caller
+	}
+	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	page, err := fetchTurn(tctx)
+	if err != nil {
+		return caller
+	}
+	items, ok := TurnOriginPageHumanItems(page, sharedelegation.HandoffTurnMost)
+	if !ok || !sharedelegation.IsHumanTurn(items, matchHumanSend) {
+		return caller
+	}
+	if unattended(ctx) {
+		return caller
+	}
+	return evalCaller(true)
+}
+
+func upgradeOutboundCaller(ctx context.Context, caller TrustDecision, machine, session string, eligible bool, probe []OutboundChannelTurnProber) TrustDecision {
+	if !eligible || caller.Allowed() || !canUpgradeOwnerChannelReason(caller.Reason()) || len(probe) == 0 || probe[0] == nil {
+		return caller
+	}
+	return probe[0](ctx, machine, session)
+}
+
 // ExecuteHubCard evaluates and executes an askHub/AskSetting autonomous cardless permission,
 // recording a structured (redacted where required) audit entry when allowed. The card of an outward write among
-// extensions' offered tools (exttools.OwnerOnlyWrite; its prepared operation is approval.Operation.OwnerOnly) is the
-// owner's own to answer: it is never allowed here and leaves no audit entry, so it goes up to the owner.
-func ExecuteHubCard(ctx context.Context, engine *Engine, st SettingStore, caller TrustDecision, ix proto.Interaction, hasAuthLink bool, privacySpace func() bool, extensions any) (proto.Resolution, bool) {
+// extensions' offered tools (exttools.OwnerOnlyWrite; its prepared operation is approval.Operation.OwnerOnly) waits
+// for the owner by default, and may execute autonomously only when the owner explicitly turned off
+// settings.OutboundUserConfirmKey while assistant.approval_inline_preview is enabled and every hard boundary passes.
+func ExecuteHubCard(ctx context.Context, engine *Engine, st SettingStore, caller TrustDecision, ix proto.Interaction, hasAuthLink bool, privacySpace func() bool, extensions any, probe ...OutboundChannelTurnProber) (proto.Resolution, bool) {
 	if exttools.OwnerOnlyWrite(extensions, ix.ToolName) {
-		return proto.Resolution{}, false
+		if settings.OutboundUserConfirm(ctx, st) || !settings.ApprovalInlinePreviewEnabled(ctx, st) {
+			return proto.Resolution{}, false
+		}
+		caller = upgradeOutboundCaller(ctx, caller, ix.MachineID, ix.SessionID, ix.Kind == proto.IxPermission && ix.OutwardWrite, probe)
+		caller = caller.WithUserSends(true)
 	}
 	// LCU can control a device even when its localized tool name looks like
 	// an internal action. Never grant it the low-risk tainted-turn exception.
 	ix, lcu := lcuconfirm.ApprovalCard(ctx, ix)
 	if lcu && (!caller.Allowed() || !ix.ExpiresAt.IsZero() && !time.Now().Before(ix.ExpiresAt)) {
 		return proto.Resolution{}, false
+	}
+	if ix.IsOutwardCard() && ix.MessagePreview == nil {
+		return proto.Resolution{}, false // the asker's own check refuses an autonomous Allow without a preview, and the card is marked for review only later
 	}
 	gate := EvaluateHubCard(caller, ix, hasAuthLink, privacySpace)
 	if !gate.Allowed() {
@@ -118,9 +185,13 @@ func ExecuteHubCard(ctx context.Context, engine *Engine, st SettingStore, caller
 
 // ExecuteAgentCard evaluates and executes a nodeInteraction autonomous permission/plan card,
 // recording a structured (redacted where required) audit entry when allowed.
-func ExecuteAgentCard(ctx context.Context, engine *Engine, st SettingStore, caller TrustDecision, ix proto.Interaction, hasAuthLink bool, privacyConfirmOutbound func() bool) (proto.Resolution, bool) {
+func ExecuteAgentCard(ctx context.Context, engine *Engine, st SettingStore, caller TrustDecision, ix proto.Interaction, hasAuthLink bool, privacyConfirmOutbound func() bool, probe ...OutboundChannelTurnProber) (proto.Resolution, bool) {
 	if st != nil && isPreviewedUserMessageSend(ix) { // no other card depends on the setting
-		caller = caller.WithUserSends(!settings.OutboundUserConfirm(ctx, st))
+		userSends := !settings.OutboundUserConfirm(ctx, st)
+		if userSends {
+			caller = upgradeOutboundCaller(ctx, caller, ix.MachineID, ix.SessionID, ix.Kind == proto.IxPermission, probe)
+		}
+		caller = caller.WithUserSends(userSends)
 	}
 	gate := EvaluateAgentCard(caller, ix, hasAuthLink, privacyConfirmOutbound)
 	if !gate.Allowed() {
@@ -250,6 +321,42 @@ func ExecuteRoutineCheck(ctx context.Context, engine *Engine, st SettingStore, c
 	return AutonomousCardResolution(proto.IxPermission), true
 }
 
+// TryPreparedCard evaluates and, when allowed, executes a prepared confirmation card autonomously.
+// For message_send cards that are not OwnerOnly and for OutwardUserConfirmable extension outward writes,
+// it honors settings.OutboundUserConfirmKey (alongside assistant.approval_inline_preview for outward extension writes).
+func TryPreparedCard(
+	ctx context.Context,
+	engine *Engine,
+	st SettingStore,
+	caller TrustDecision,
+	ix *proto.Interaction,
+	op approvalops.Operation,
+	privacySpaceOutbound func() bool,
+	routineCommandRisk func(string) string,
+	hooks CaptureHooks,
+	probe ...OutboundChannelTurnProber,
+) (approvalops.Outcome, bool, error) {
+	confirm, preview := settings.OutboundUserConfirm(ctx, st), settings.ApprovalInlinePreviewEnabled(ctx, st)
+	if PreparedCardAllowsOwnerChannelAppTurn(*ix, op, confirm, preview) {
+		caller = upgradeOutboundCaller(ctx, caller, ix.MachineID, ix.SessionID, true, probe)
+	}
+	switch {
+	case strings.EqualFold(ix.ToolName, "message_send") && !op.OwnerOnly && !confirm:
+		caller = caller.WithUserSends(true)
+	case op.OutwardUserConfirmable && ix.OutwardWrite && !confirm && preview:
+		caller = caller.WithUserSends(true)
+	}
+	gate := EvaluatePreparedCard(caller, *ix, privacySpaceOutbound, routineCommandRisk, op)
+	if !gate.Allowed() {
+		if op.ExtensionConfig != nil && !caller.Trusted() {
+			MarkTaintedFallback(ix)
+		}
+		return approvalops.Outcome{}, false, nil
+	}
+	out, err := ExecutePreparedCard(ctx, engine, st, caller, gate, *ix, op, hooks)
+	return out, true, err
+}
+
 // ExecutePreparedCard runs an autonomous-admitted prepared approval operation without publishing
 // any owner card, captures exact before/after rollback metadata when supported, and records a
 // structured durable audit entry.
@@ -276,7 +383,7 @@ func ExecutePreparedCard(
 
 	switch gate.ActionKind() {
 	case assistantwire.AutonomousActionPersonaSettings, assistantwire.AutonomousActionPersonaSettingsBatch:
-		if (op.LayoutRestore == nil || gate.ActionKind() == assistantwire.AutonomousActionPersonaSettingsBatch) && hooks.snapshotSettings != nil {
+		if hooks.snapshotSettings != nil {
 			if raw, tr, err := hooks.snapshotSettings(ctx); err == nil {
 				beforeSettings, beforeTrust, haveSettings = raw, tr, true
 			}
@@ -352,11 +459,11 @@ func ExecutePreparedCard(
 		if op.LayoutRestore != nil {
 			// A one-item batch uses the single-setting card. Never offer partial
 			// undo when a mixed batch lacks a safe settings snapshot.
-			if gate.ActionKind() == assistantwire.AutonomousActionPersonaSettings {
-				spec = &RollbackSpec{payload: rollbackPayload{TargetKind: rollbackTargetLayout, BeforeRaw: op.LayoutRestore}}
-			} else if spec != nil {
+			if spec != nil {
 				spec.payload.TargetKind = rollbackTargetLayoutBatch
 				spec.payload.BeforeRaw = op.LayoutRestore
+			} else if gate.ActionKind() == assistantwire.AutonomousActionPersonaSettings {
+				spec = &RollbackSpec{payload: rollbackPayload{TargetKind: rollbackTargetLayout, BeforeRaw: op.LayoutRestore}}
 			}
 		}
 		if beforeSum == "" && afterSum == "" {
@@ -539,7 +646,30 @@ func (e *Engine) RecordPhone(ctx context.Context, st SettingStore, in *AuditInpu
 	}
 	_, _ = e.Record(ctx, st, audit)
 }
+
 func (e *Engine) RecordPlan(ctx context.Context, st SettingStore, caller TrustDecision, outbound bool, step string, eligible bool, id string, count int, requested bool) bool {
+	return e.recordPlan(ctx, st, caller, outbound, step, eligible, id, requested, fmt.Sprintf("Authorize %d tasks", count), "")
+}
+
+// CanAdmitReadonlyClosedPlan restricts independent work to clean autonomous supervisors.
+func (d TrustDecision) CanAdmitReadonlyClosedPlan() bool {
+	switch d.Role() {
+	case assistantwire.AutonomousCallerDirectionLeader, assistantwire.AutonomousCallerMain, assistantwire.AutonomousCallerBackgroundSupervisor:
+		return d.Allowed()
+	}
+	return false
+}
+
+// RecordReadonlyClosedPlan records one admission before the new plan is saved.
+func (e *Engine) RecordReadonlyClosedPlan(ctx context.Context, st SettingStore, caller TrustDecision, id string, count int, matches []string) bool {
+	if !caller.CanAdmitReadonlyClosedPlan() || len(matches) == 0 {
+		return false
+	}
+	summary := fmt.Sprintf("Authorize %d task(s) distinct from closed reviews %s", count, strings.Join(matches, ", "))
+	return e.recordPlan(ctx, st, caller, false, "", false, id, false, summary, "readonly_overlap_closed")
+}
+
+func (e *Engine) recordPlan(ctx context.Context, st SettingStore, caller TrustDecision, outbound bool, step string, eligible bool, id string, requested bool, summary, before string) bool {
 	if !eligible && !caller.Allowed() {
 		return false
 	}
@@ -547,6 +677,6 @@ func (e *Engine) RecordPlan(ctx context.Context, st SettingStore, caller TrustDe
 	if !gate.Allowed() {
 		return false
 	}
-	_, err := e.Record(ctx, st, NewAuditInput(caller, gate.ActionKind(), "task_plan", id, fmt.Sprintf("Authorize %d tasks", count)))
+	_, err := e.Record(ctx, st, NewAuditInput(caller, gate.ActionKind(), "task_plan", id, summary).WithBeforeAfter(before, ""))
 	return err == nil
 }

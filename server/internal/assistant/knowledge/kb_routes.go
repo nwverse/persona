@@ -1,16 +1,19 @@
 package knowledge
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -56,14 +59,15 @@ func (s *Component) routes() {
 		}
 		return hidden, false
 	}
-	s.host.RecordingRoutes(engine)
 	s.recordingResidentRoutes(engine)
 	s.kbSelectionRoutes()
 	s.kbOrganizingRoutes()
-	s.host.TaskLessonRoutes(engine)
+	s.taskLessonRoutes(engine)
+	s.kbMemoryRoutes(engine)
 	s.kbRecordingRoutes(engine)
 	s.kbRecordingMediaRoutes(engine)
 	s.kbStatsRoutes(engine)
+	s.kbRecentRoutes(engine, kinds, extHide)
 	s.kbTagsRoutes(engine, kinds, extHide)
 	s.route("GET /api/v1/kb/{kind}", func(w http.ResponseWriter, r *http.Request) {
 		s.kbPressure.noteInteraction(time.Now())
@@ -150,6 +154,11 @@ func (s *Component) routes() {
 		}
 		kb.FilterDetail(d, hidden)
 		var detailPayload any = d
+		if d.Kind == kb.KindProject && s.full(r) && r.Header.Get(assistantwire.ExtensionHeader) == "" {
+			if rows := projectContext(r.Context(), s.workspaces, d.ID); len(rows) > 0 {
+				detailPayload = kbwire.ProjectDetail{Detail: d, WorkspaceContext: rows}
+			}
+		}
 		if d.Kind == kb.KindRecording && s.full(r) {
 			explanations, privateAsks := e.Store.ReadPrivateLive(d.ID)
 			if len(explanations) > 0 || len(privateAsks) > 0 {
@@ -273,7 +282,7 @@ func (s *Component) routes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := kb.ValidateTimelineAckPayload(payload); err != nil {
+		if err := kb.ValidateUserUpdatePayload(payload); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -297,7 +306,7 @@ func (s *Component) routes() {
 			apierr.WriteJSON(w, map[string]any{"id": kb.AgentPlacementID(machine, session), "projects": slugs})
 			return
 		}
-		if (u.ProjectMode != nil || u.SourceURLs != nil) && !s.full(r) {
+		if (u.ProjectMode != nil || u.SummaryPolicy != nil || u.SourceURLs != nil) && !s.full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-kb_routes.source_settings_forbidden"))
 			return
 		}
@@ -307,15 +316,38 @@ func (s *Component) routes() {
 		}
 		// Anyone but the owner (an extension's token): a merge or unmerge it makes waits for the rewrite cooldown.
 		u.NotOwner = !s.full(r)
+		projectCreate := r.PathValue("kind") == kb.KindProject && u.Create != nil && *u.Create
 		ignored := kb.UserUnsupported(r.PathValue("kind"), u) // not applied: said, not dropped silently
 		var undo *kb.UserUpdate
-		if r.PathValue("kind") == kb.KindProject {
+		if r.PathValue("kind") == kb.KindProject && !projectCreate {
 			undo = e.TreeUndo(r.PathValue("id"), u)
 		}
 		id, err := e.ApplyUser(r.PathValue("kind"), r.PathValue("id"), u)
 		var treeErr *kb.TreeError
 		if errors.As(err, &treeErr) {
 			apierr.WriteCode(w, http.StatusBadRequest, treeErr.Code, i18n.Err("assistant-kb_routes."+treeErr.Code))
+			return
+		}
+		var existsErr *kb.ProjectExistsError
+		if errors.As(err, &existsErr) {
+			if e.ArchiveHidden(kb.KindProject, existsErr.Slug()) ||
+				((!s.full(r) || strings.TrimSpace(r.Header.Get(assistantwire.ExtensionHeader)) != "") &&
+					kbEntityHiddenForGrant(e, s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), kb.KindProject, existsErr.Slug())) {
+				apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
+				return
+			}
+			body := apierr.CodeBody(w, http.StatusConflict, "kb_project_exists", kb.ErrProjectExists)
+			body["existing"] = map[string]any{
+				"kind": kb.KindProject,
+				"id":   existsErr.Slug(),
+				"name": existsErr.Name(),
+				"href": deeplink.KnowledgeEntry(kb.KindProject, existsErr.Slug()),
+			}
+			apierr.WriteBody(w, http.StatusConflict, body)
+			return
+		}
+		if errors.Is(err, kb.ErrReplayPayloadConflict) {
+			apierr.WriteCode(w, http.StatusConflict, "kb_op_id_reused", err)
 			return
 		}
 		if errors.Is(err, kb.ErrNotFound) {
@@ -326,6 +358,13 @@ func (s *Component) routes() {
 			return
 		} else if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if projectCreate {
+			w.Header().Set("Location", "/api/v1/kb/projects/"+url.PathEscape(id))
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
 			return
 		}
 		out := map[string]any{"id": id}
@@ -515,11 +554,11 @@ func (s *Component) routes() {
 				return kbDocHiddenForGrant(searchGrant, sensitive, category)
 			})
 		}
+		messages := r.URL.Query().Get("messages") != "0"
 		if r.URL.Query().Get("results") == "1" {
 			type kbSearchResultsResponse struct {
 				Results          []kb.Result `json:"results"`
 				MeetingNoMatched bool        `json:"meeting_no_matched,omitempty"`
-				Partial          bool        `json:"partial,omitempty"`
 				StopReason       string      `json:"stop_reason"`
 				StopCause        string      `json:"stop_cause,omitempty"`
 			}
@@ -527,15 +566,14 @@ func (s *Component) routes() {
 				return filterKBMeetingNo(e, kind, r.URL.Query().Get("meeting_no"), res)
 			}
 			if r.URL.Query().Get("tiered") == "1" {
-				messages := r.URL.Query().Get("messages") != "0"
-				searchCtx, cancelSearch := s.searchContext(r.Context())
+				searchCtx := s.searchContext(r.Context())
 				res, stopReason, stopCause, searchErr := e.SearchTieredResultsContextOutcome(searchCtx, q, kind, messages, 80, skipPath)
 				stopReason = kbwire.NormalizeSearchStop(stopReason)
 				if stopCause != "" {
 					stopCause = kbwire.NormalizeSearchCause(stopCause)
 				}
-				cancelSearch()
-				if r.Context().Err() != nil {
+				if err := r.Context().Err(); err != nil {
+					writeKBSearchContextError(w, err)
 					return
 				}
 				if searchErr != nil {
@@ -545,7 +583,7 @@ func (s *Component) routes() {
 				res, matched := filterMeetingNo(res)
 				// Judge only displayable results: a partial search whose hits were all removed by the meeting-number
 				// filter is still an interrupted zero and must not become a confident empty/non-match response.
-				if kbSearchInterruptedZero(len(res), stopReason) {
+				if kbSearchFailed(len(res), stopReason) {
 					writeKBSearchIncomplete(w, stopReason, stopCause)
 					return
 				}
@@ -554,14 +592,13 @@ func (s *Component) routes() {
 				}
 				apierr.WriteJSON(w, kbSearchResultsResponse{
 					Results: res, MeetingNoMatched: matched,
-					Partial:    kbwire.SearchStopIsIncomplete(stopReason),
 					StopReason: stopReason, StopCause: stopCause,
 				})
 				return
 			}
 			var res []kb.Result
 			var stopReason, stopCause string
-			searchCtx, cancelSearch := s.searchContext(r.Context())
+			searchCtx := s.searchContext(r.Context())
 			if kind == "" && !isExt {
 				res, stopReason, stopCause = e.FindContextOutcome(searchCtx, q, 80)
 			} else { // ranked over every kind (Find's order does not depend on its limit), then filtered
@@ -580,12 +617,12 @@ func (s *Component) routes() {
 			if stopCause != "" {
 				stopCause = kbwire.NormalizeSearchCause(stopCause)
 			}
-			cancelSearch()
-			if r.Context().Err() != nil {
+			if err := r.Context().Err(); err != nil {
+				writeKBSearchContextError(w, err)
 				return
 			}
 			res, matched := filterMeetingNo(res)
-			if kbSearchInterruptedZero(len(res), stopReason) {
+			if kbSearchFailed(len(res), stopReason) {
 				writeKBSearchIncomplete(w, stopReason, stopCause)
 				return
 			}
@@ -594,16 +631,14 @@ func (s *Component) routes() {
 			}
 			apierr.WriteJSON(w, kbSearchResultsResponse{
 				Results: res, MeetingNoMatched: matched,
-				Partial:    kbwire.SearchStopIsIncomplete(stopReason),
 				StopReason: stopReason, StopCause: stopCause,
 			})
 			return
 		}
-		messages := r.URL.Query().Get("messages") != "0"
 		var hits []kb.Hit
 		var searchErr error
 		var stopReason, stopCause string
-		searchCtx, cancelSearch := s.searchContext(r.Context())
+		searchCtx := s.searchContext(r.Context())
 		if kind == "" {
 			hits, stopReason, stopCause, searchErr = e.SearchFilteredContextOutcome(searchCtx, q, messages, 60, skipPath)
 		} else {
@@ -613,11 +648,11 @@ func (s *Component) routes() {
 		if stopCause != "" {
 			stopCause = kbwire.NormalizeSearchCause(stopCause)
 		}
-		cancelSearch()
-		if r.Context().Err() != nil {
+		if err := r.Context().Err(); err != nil {
+			writeKBSearchContextError(w, err)
 			return
 		}
-		if searchErr != nil || kbSearchInterruptedZero(len(hits), stopReason) {
+		if searchErr != nil || kbSearchFailed(len(hits), stopReason) {
 			writeKBSearchIncomplete(w, stopReason, stopCause)
 			return
 		}
@@ -628,15 +663,10 @@ func (s *Component) routes() {
 		if stopCause != "" {
 			body["stop_cause"] = stopCause
 		}
-		if kbwire.SearchStopIsIncomplete(stopReason) {
-			body["partial"] = true
-		}
 		apierr.WriteJSON(w, body)
 	})
 }
 
-// kbSearchInterruptedZero reports whether an HTTP result list would otherwise look like a completed empty search.
-// Cancellation after the caller disconnected is handled before this; queue, scan and unknown stops are errors.
 // filterKBMeetingNo applies the optional recording meeting-number condition to already-ranked display results.
 // A conflicting linked recording is removed; when at least one matches, only matches are returned.
 func filterKBMeetingNo(e *kb.Engine, kind, rawWant string, res []kb.Result) ([]kb.Result, bool) {
@@ -663,12 +693,16 @@ func filterKBMeetingNo(e *kb.Engine, kind, rawWant string, res []kb.Result) ([]k
 	return unlinked, false
 }
 
-func kbSearchInterruptedZero(hits int, reason string) bool {
-	// Only a completed search may return a successful empty list. A partial outcome with no displayable result is
-	// still an interrupted zero, as is a result-limit anomaly or an empty/unknown reason. In particular, a meeting-
-	// number filter that removes every candidate after a capped search must become a retryable 503, not a confident
-	// "no match" response.
-	return hits == 0 && reason != kbwire.SearchStopComplete
+func kbSearchFailed(hits int, reason string) bool {
+	return kbwire.SearchStopIsIncomplete(reason) || hits == 0 && reason != kbwire.SearchStopComplete
+}
+
+func writeKBSearchContextError(w http.ResponseWriter, err error) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeKBSearchIncomplete(w, kbwire.SearchStopScanTruncated, kbwire.SearchCauseDeadline)
+		return
+	}
+	writeKBSearchIncomplete(w, kbwire.SearchStopCanceled, kbwire.SearchCauseCanceled)
 }
 
 // writeKBSearchIncomplete is a retryable read failure, not a successful empty array. The stop reason is a closed enum;
@@ -690,6 +724,8 @@ func writeKBSearchIncomplete(w http.ResponseWriter, reason, cause string) {
 	if reason == kbwire.SearchStopQueueTimeout {
 		message = i18n.Err("assistant-kb_tools.search_queue_timeout")
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Retry-After", "1")
 	body := apierr.CodeBody(w, http.StatusServiceUnavailable, "kb_search_incomplete", message)
 	body["retryable"] = true
 	body["stop_reason"] = reason

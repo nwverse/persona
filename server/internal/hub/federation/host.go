@@ -4,8 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"net"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -68,11 +68,15 @@ type Host interface {
 	PublicCertificate() *tls.Certificate
 
 	AllowPublicPlaintext() bool
-	PlainEndpoints() []string
-	PlainPeersOn() bool
-	PlainPeerRequest(r *http.Request) bool
-	PlainPeerDial(ctx context.Context, d *net.Dialer, network, addr string) (net.Conn, error)
-	PeerDialable(eps []string) []string
+	// PlaintextLinkConfig is the mesh.plaintext subset the federation link
+	// admission policy reads; the hub core owns the authoritative config.
+	PlaintextLinkConfig() PlaintextLinkConfig
+	// IsContainerGateway reports whether ip is a container gateway that must
+	// never be admitted for plaintext mesh links.
+	IsContainerGateway(ip netip.Addr) bool
+	// PeerRequestForwarded reports whether r arrived through the authenticated
+	// peer entry (a member's forwarded stream).
+	PeerRequestForwarded(r *http.Request) bool
 	EndpointList() []EndpointInfo
 	SourceIsPublic(r *http.Request) bool
 	WithPublicProxy(ctx context.Context) context.Context
@@ -87,23 +91,29 @@ type Host interface {
 	IsDeviceRevoked(id string) bool
 	ForgetToken(id string)
 	ForgetUnknownTokens(hashes []string)
-	RevokePeerAuth(list []db.ExportedToken)
 	Revoked(id string)
 
 	FleetRegroup()
-	GroupChanged(oldCenter, newCenter string)
-	DRSelfFenced() bool
-	DRInstance() string
-	DRCenterInstance() string
-	EnterDRSelfFence(ctx context.Context, localTerm, observedTerm int64, observedFrom, reason string)
-	RememberDRCenterInstance(hubID, instance string)
-	CheckDRPeerHello(peerHubID string, hello Hello) error
-	ApplyDRPeerHello(l *Link) error
+	// CenterChangedEffects runs the hub's app/device effects for a center switch.
+	CenterChangedEffects(oldCenter, newCenter string)
+	// SendLinkEndpoints refreshes the device link endpoint picture after a switch.
+	SendLinkEndpoints()
+	// AssistantUpdated notifies the assistant that the center role changed.
+	AssistantUpdated()
 
-	BuildRecord() *Record
+	// RawStore exposes the hub store for optional capability interfaces (DR
+	// persistence). It is the same untyped store the root already passes around.
+	RawStore() any
+	// OnSelfFenced runs the host-side effects after federation persisted and
+	// applied a STONITH self-fence (assistant, device config, app connections).
+	OnSelfFenced()
+
+	RecordFacts() RecordFacts
+	CenterRecordFacts(ctx context.Context) CenterRecordFacts
 	MeshRebuild()
 	BeginMeshPersist(onDefer func()) (end func(), ok bool)
-	MaybeSyncCenterRevocations(from *Link, rec *Record)
+	// SyncCenterRevocations applies a center record's machine revocations to this member.
+	SyncCenterRevocations(rec *Record)
 	View() *TopologyView
 	// IndexPeerMachines records this hub's current machines in the peer-count index for the admin peer list.
 	IndexPeerMachines(idx *peercount.Index)
@@ -113,18 +123,36 @@ type Host interface {
 	SecurityError(w http.ResponseWriter, r *http.Request, status int, code string, failures int)
 	EnterWS() bool
 	WSDone()
-	AcceptPeerStream(l *Link, id string) error
-	SetupPeerHTTP(l *Link)
+	// PeerProxyModifyResponse completes the 101 verdict on a proxied peer response.
+	PeerProxyModifyResponse(res *http.Response) error
+	// PeerProxyError writes the local route-specific error for a failed peer proxy.
+	PeerProxyError(w http.ResponseWriter, r *http.Request, err error)
 	NewPairCode(ctx context.Context, machine string) (any, error)
 	MachineRemove(ctx context.Context, from string, params json.RawMessage) (any, error)
 	MachineRevoke(ctx context.Context, from string, params json.RawMessage) (any, error)
 	MachineUnrevoke(ctx context.Context, from string, params json.RawMessage) (any, error)
 
-	MeshHandleArtifactsBus(ctx context.Context, from string, params json.RawMessage) (any, error)
-	MeshHandleArtifactsCardRaise(ctx context.Context, from string, params json.RawMessage) (any, error)
-	MeshHandleArtifactsCardResolve(ctx context.Context, from string, params json.RawMessage) (any, error)
-	MeshHandleArtifactsDraftSettled(ctx context.Context, from string, params json.RawMessage) (any, error)
-	MeshHandleArtifactsStateSettled(ctx context.Context, from string, params json.RawMessage) (any, error)
-
-	StopHandoverRetry()
+	// LookupCredential resolves a device token to the root principal (opaque
+	// handle) and the facts federation checks. local marks a credential issued
+	// by this hub.
+	LookupCredential(ctx context.Context, token string) (credential any, fact Principal, local bool)
+	// PeerCredential builds the opaque root principal for a verified peer identity.
+	PeerCredential(id PeerIdentity) any
+	// RequestAllowed reports the hub core's device permission rule for a fact.
+	RequestAllowed(fact Principal, method, path string) bool
+	// DeviceAccessDenied writes the read/answer-only refusal for a forbidden method/path.
+	DeviceAccessDenied(w http.ResponseWriter)
+	// AdmitClient runs the core client admission/quiesce/compatibility gates with the opaque credential.
+	AdmitClient(w http.ResponseWriter, r *http.Request, credential any) *http.Request
+	// RequestSigned reports whether the admitted request carries a signed principal.
+	RequestSigned(r *http.Request) bool
+	// ServeLocalRequest handles an already-admitted request on this hub's local API. It drops a manager
+	// this hub does not know unless the credential was signed; when local is true it runs through next,
+	// otherwise through the local authed API with request traffic observation.
+	ServeLocalRequest(w http.ResponseWriter, r *http.Request, next http.Handler, local, signed bool)
+	// ServeLocalAPI serves an internal, server-originated read against the local authed API without
+	// recording client request traffic. The fallback uses it to read the local extension list.
+	ServeLocalAPI(w http.ResponseWriter, r *http.Request)
+	// ManagerKnownForRequest reports whether r names no manager or one this hub knows locally.
+	ManagerKnownForRequest(r *http.Request) bool
 }

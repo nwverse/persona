@@ -416,7 +416,7 @@ describe("the offline sheet", () => {
   it("says why with a numbered checklist, keeps the raw error under Details, and reconnects", async () => {
     const reconnect = vi.fn();
     const nas: Machine = { id: "nas", name: "Garage NAS", online: false, kind: "ssh", error: "ssh: connect to host nas port 22: Operation timed out", last_seen: new Date(Date.now() - 3 * 3600_000).toISOString() };
-    render({ machine: nas, kind: "offline", alerts: [{ kind: "offline", severity: "critical", reason: "timeout" }], onReconnect: reconnect });
+    render({ machine: nas, kind: "timeout", alerts: [{ kind: "timeout", severity: "warning", reason: "timeout" }], onReconnect: reconnect });
     await flush();
     expect($("[data-reason]")?.getAttribute("data-reason")).toBe("timeout");
     expect($("[data-reason]")?.textContent).toBe("连接超时");
@@ -474,5 +474,45 @@ describe("the launcher sheet", () => {
     await click($("[data-launcher=team] [data-testid=test-again]"));
     expect(reloads).toBe(1);
     expect($("[data-launcher=team]")?.textContent).toContain("本次检查未返回结果");
+  });
+
+  it("shows AGY model quota separately from channel failures without historical failure counts", async () => {
+    const agy: LauncherHealthRecord = {
+      machine: "laptop", launcher: "agy", channel: "native:agy", channel_kind: "native", agent: "agy",
+      state: "failing", kind: "usage_limit", error: "Third-party quota reached. Please switch to Gemini models.",
+      checked_at: new Date().toISOString(), fails: 221,
+      limit_models: ["model:claude-opus-5-5-high"],
+      limit_resets: { "model:claude-opus-5-5-high": new Date(Date.now() + 3 * 86400_000).toISOString() },
+    };
+    routes["GET /api/v1/machines/laptop/launchers"] = () => json({ launchers: [{ name: "agy", agent: "agy" }, { name: "claude" }] });
+    routes["POST /api/v1/launchers/health/check"] = () => json({ records: [agy] });
+    render({ kind: "launcher", alerts: [], records: [agy] });
+    await flush();
+
+    expect($$("[data-testid=failing-launchers] [data-launcher]")).toHaveLength(0);
+    const row = $("[data-testid=model-limited-launchers] [data-launcher=agy]")!;
+    expect(row.getAttribute("data-model-limited")).toBe("true");
+    expect(row.textContent).toContain("部分模型受限");
+    expect(row.textContent).toContain("Third-party quota reached");
+    expect(row.textContent).not.toContain("连续失败");
+
+    await click(row.querySelector('[data-testid="test-again-model-limited"]'));
+    expect(posts("/launchers/health/check").map((c) => c.path)).toEqual(["/api/v1/launchers/health/check?machine=laptop&launcher=agy"]);
+    expect(row.querySelector('[role="status"]')?.textContent).toContain("受限模型仍不可用");
+  });
+
+  it("keeps AGY account-wide quota with no limit_models in the whole-channel failure list", async () => {
+    const agy: LauncherHealthRecord = {
+      machine: "laptop", launcher: "agy", channel: "native:agy", channel_kind: "native", agent: "agy",
+      state: "failing", kind: "usage_limit", error: "Third-party quota reached",
+      checked_at: new Date().toISOString(), fails: 2,
+    };
+    routes["GET /api/v1/machines/laptop/launchers"] = () => json({ launchers: [{ name: "agy", agent: "agy" }] });
+    render({ kind: "launcher", alerts: [], records: [agy] });
+    await flush();
+
+    expect($("[data-testid=failing-launchers] [data-launcher=agy]")).not.toBeNull();
+    expect($("[data-testid=model-limited-launchers]")).toBeNull();
+    expect($("[data-launcher=agy]")?.textContent).toContain("连续失败 2 次");
   });
 });

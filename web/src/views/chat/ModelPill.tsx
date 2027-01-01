@@ -19,6 +19,7 @@ import { safeguardsError } from "../../lib/api-errors";
 import { agentName } from "../../lib/agent-kind";
 import { onModelPicker, requestModelPicker, sessionLauncher, type ModelPickerIntent } from "../../lib/model-switch";
 import { effortVariantBase, withoutEffortQualifier } from "../../lib/launcher-model-reads";
+import { modelCompactDisplayName } from "../../lib/model-display";
 import { effortTitle } from "../../lib/session-actions";
 import { dropPick, launcherOffered, pickServiceTier, usePickedEffort, usePickedLauncher, usePickedModel, usePickedServiceTier, usePickedStartMachine } from "../../lib/assistant-chat";
 import { isBackgroundSupervisor } from "../../lib/background-supervisor";
@@ -31,7 +32,7 @@ import { whenFirstMessages } from "../../lib/first-screen-gate";
 import {
   agentCatalogScope, assistantCatalogScope, assistantLaunchers, machineLauncherList, modelList, pendingView, pillView, readAgentLauncherNames, readAssistantLaunchers, readForPanel, readModels, readMainDefault, mainDefault, readSuperviseDefault, sessionModelHost, useRevisionReread, sessionSwitches, superviseDefault, useModelLists, currentModelRow, type PillSetup,
 } from "../../lib/session-models";
-import { turnErrorFix, type TurnFix } from "../../lib/readiness";
+import { TURN_FIX_CODES, turnErrorFix, type TurnFix } from "../../lib/readiness";
 import { launchModelForSession } from "../../lib/new-agent-open";
 import { speedId, startSpeedTier } from "../../lib/session-speed";
 import { LazyComposerQuotaRing } from "./LazyComposerQuotaRing";
@@ -42,6 +43,7 @@ import { cx, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { ProviderMark } from "../../ui/model-panel/ProviderMark";
 import { SpeedMark } from "../../ui/model-panel/SpeedMark";
+import { turnErrorHelp } from "../after-paint";
 import { lazyOverlay } from "../LazyOverlay";
 import { UltraMark } from "./Ultracode";
 
@@ -87,6 +89,69 @@ export function pillModelOnlyName(name: string, engine: string): string {
   const short = pillShortName(name);
   if (engine === "claude") return short.replace(/^Claude\s+(?=(?:Opus|Sonnet|Haiku)\b)/i, "");
   return short;
+}
+
+/** Adaptive model label for the composer pill: measures whether the full (or narrow-qualified) name overflows its
+ *  container and switches to the shared compact display name (`modelCompactDisplayName`) only while it overflows.
+ *  Falls back to trailing ellipsis only if the compact name still overflows. Display only; `title` keeps the full name. */
+function PillModelLabel({ name, short, modelOnly, engine, className }: {
+  name: string;
+  short: string;
+  modelOnly: boolean;
+  engine: string;
+  className: string;
+}) {
+  const fullText = modelOnly ? pillModelOnlyName(name, engine) : name;
+  const compactText = modelCompactDisplayName(name);
+  const canCompact = Boolean(compactText) && compactText !== fullText && compactText !== short;
+  const containerRef = useRef<HTMLSpanElement>(null);
+  const fullMeasureRef = useRef<HTMLSpanElement>(null);
+  const [overflowing, setOverflowing] = useState(false);
+
+  useLayoutEffect(() => {
+    if (!canCompact) {
+      setOverflowing(false);
+      return;
+    }
+    const el = containerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const available = el.clientWidth;
+      if (available <= 0) return;
+      const probe = fullMeasureRef.current;
+      const needed = probe && probe.scrollWidth > 0 ? probe.scrollWidth : el.scrollWidth;
+      setOverflowing(needed > available + 0.5);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [canCompact, fullText, short, compactText]);
+
+  const showCompact = canCompact && overflowing;
+  return (
+    <span ref={containerRef} title={name} className={className} data-pill-model={showCompact ? "compact" : "full"}>
+      {canCompact && (
+        <span
+          ref={fullMeasureRef}
+          aria-hidden
+          data-pill-full-measure
+          className="pointer-events-none invisible fixed -left-[9999px] top-0 whitespace-nowrap"
+        >
+          {short}
+        </span>
+      )}
+      {showCompact ? (
+        <span data-pill-compact>{compactText}</span>
+      ) : modelOnly || short === name ? fullText : (
+        <>
+          <span className="@max-[600px]/composer:hidden">{name}</span>
+          <span data-pill-short className="hidden @max-[600px]/composer:inline">{short}</span>
+        </>
+      )}
+    </span>
+  );
 }
 
 export function ModelPill({
@@ -146,7 +211,6 @@ export function ModelPill({
     ? t(pending.queued ? "chat-modelpill.current_and_queued" : "chat-modelpill.current_and_next", { current: describe(current), next: describe(pending) })
     : [describe(current), failed && !unknown ? t("chat-modelpill.failed") : ""].filter(Boolean).join(" · ");
   const short = pillShortName(name);
-  const modelText = modelOnly ? pillModelOnlyName(name, shown.engine) : name;
   const effort = effortTitle(shown.effort);
   // An explicit Agent launcher matches the panel even across engines; other pills keep the existing pending label.
   const target = launcher || (pending && !pending.queued ? (pending.engine !== current.engine ? agentName(pending.engine, pending.engineLabel) : pending.provider) : "");
@@ -179,14 +243,15 @@ export function ModelPill({
       )}
       {/* the name gives way first (a far larger shrink than the effort's): narrow, the effort truncates only once the
           name has no room left */}
-      {!compact && <span title={name} className={cx("min-w-0 shrink-[1000] truncate text-ink @max-[600px]/composer:max-w-[108px]", ULTRA_HIDDEN)}>
-        {modelOnly || short === name ? modelText : (
-          <>
-            <span className="@max-[600px]/composer:hidden">{name}</span>
-            <span data-pill-short className="hidden @max-[600px]/composer:inline">{short}</span>
-          </>
-        )}
-      </span>}
+      {!compact && (
+        <PillModelLabel
+          name={name}
+          short={short}
+          modelOnly={modelOnly}
+          engine={shown.engine}
+          className={cx("min-w-0 shrink-[1000] truncate text-ink @max-[600px]/composer:max-w-[108px]", !modelOnly && ULTRA_HIDDEN)}
+        />
+      )}
       {direct && (
         <span data-effort-picker data-pill-effort title={effortControl?.error || t("ui-modelpanel.desc_effort", { level })}
           className={cx("flex h-full shrink-0 items-center gap-1 rounded-full px-1.5 whitespace-nowrap hover:bg-hover @max-md/composer:px-1", ULTRA_HIDDEN, effortControl?.error ? "text-red" : "text-ink")}>
@@ -211,7 +276,7 @@ export function ModelPill({
   );
   const shell = cx(
     // Cindy's bare toolbar pill: no frame at rest, the capsule shows on hover and while its panel is open
-    "flex h-[30px] max-w-[min(320px,100%)] shrink items-center rounded-full border border-transparent px-2 text-[13px] leading-normal whitespace-nowrap transition-colors duration-150",
+    "flex h-composer-tool max-w-[min(320px,100%)] shrink items-center rounded-full border border-transparent px-2 text-[13px] leading-normal whitespace-nowrap transition-colors duration-150",
     // narrow, it still takes the width its words need (a fixed width cut "Opus 5.5" to "Opus …" beside free room) and
     // shrinks, the name first, only when the row is short of room
     "@max-[520px]/composer:text-[12px] @max-[420px]/composer:px-1.5",
@@ -331,7 +396,7 @@ export const AgentModelPill = memo(function AgentModelPill({ session }: { sessio
   const workflow = ultracodeOn(session) ? {} : view.engine === "codex" && session.effort === CODEX_ULTRA ? { label: t("ultracode.codex_ultra_title"), title: t("ultracode.codex_ultra_title") } : undefined;
   return (
     <>
-      {opens && <LazyComposerQuotaRing machineId={mid} selection={pending ?? view} />}
+      {opens && <LazyComposerQuotaRing machineId={mid} selection={pending ?? view} session={session} />}
       <ModelPill
         current={current}
         pending={pending}
@@ -368,7 +433,9 @@ export function useAssistantTurnFix(session: Session | undefined, on: boolean): 
   const assistant = useStore((s) => s.assistant);
   const kept = useStore((s) => hubHas(s.features, ASSISTANT_MODEL_PICK_FEATURE));
   // the hub has no code for a safeguards refusal: its words say it (#38992), over a code read off the rest of them (a 429)
-  const fix = on && !session?.unlisted ? turnErrorFix(safeguardsError(session?.turn_error) ? "safeguards" : session?.turn_error_code, session?.launcher) : null;
+  const code = on && !session?.unlisted ? (safeguardsError(session?.turn_error) ? "safeguards" : session?.turn_error_code) : undefined;
+  const help = turnErrorHelp.useModule(TURN_FIX_CODES.has(code ?? ""));
+  const fix = turnErrorFix(code, session?.launcher, help);
   if (!fix || !session || fix.action !== "pick_model") return fix;
   const { machine_id: mid, session_id: sid } = session;
   fix.onPickModel = () => requestModelPicker(assistantPickerKey(mid, sid));
@@ -396,6 +463,8 @@ export function useAssistantTurnFix(session: Session | undefined, on: boolean): 
 export const AssistantModelPill = memo(function AssistantModelPill({
   session,
   mainStart = false,
+  setupBlocked = false,
+  onInstallClaude,
   machineId,
   defaultDispatch,
   fixedMachine = false,
@@ -404,6 +473,11 @@ export const AssistantModelPill = memo(function AssistantModelPill({
 }: {
   session?: Session;
   mainStart?: boolean;
+  /** The main conversation's cold-start setup gate is active: hide the pill and skip probing the uninstalled default
+   *  CLI when no usable launcher is available on the computer, while keeping switching available once one is. */
+  setupBlocked?: boolean;
+  /** Opens Claude Code installation guidance from the model panel's missing-CLI empty state. */
+  onInstallClaude?: () => void;
   /** Fixed machine for a new space conversation (e.g. Health on the default manager). */
   machineId?: string;
   /** Optional space-level default dispatch for a new conversation. */
@@ -500,9 +574,22 @@ export const AssistantModelPill = memo(function AssistantModelPill({
   useEffect(() => {
     if (request && request.source !== source) setRequest(undefined);
   }, [request, source]);
-  const catalogLauncher = findAssistantLauncher(info, setup.provider)?.name ?? canonicalLauncher(setup.provider);
+  const listedLauncher = findAssistantLauncher(info, setup.provider);
+  const catalogLauncher = listedLauncher?.name ?? canonicalLauncher(setup.provider);
   const realCatalogLauncher = Boolean(catalogLauncher) && !isExecutionProviderId(catalogLauncher);
   const modelHost = realCatalogLauncher ? assistantModelHost(session, catalogLauncher) : undefined;
+  const hasUsableLauncher = Boolean(info?.launchers.length);
+  // During cold-start setup blocking, do not probe an uninstalled/missing launcher or show a red failure pill next to
+  // the primary setup CTA when the computer has no usable launcher to switch to. On an unstarted main chat, also wait
+  // for the assistant launcher catalog before probing an unconfirmed launcher so a fresh setup page never fires a
+  // failing /launchers/claude/models request before readiness settles.
+  const hideForSetup = Boolean(setupBlocked && !session && !hasUsableLauncher);
+  const skipProbeForSetup = Boolean(
+    !session && (
+      (setupBlocked && (!listedLauncher || !hasUsableLauncher)) ||
+      (mainStart && !listedLauncher)
+    ),
+  );
   // A hub or native catalog that can't honor the speed disarms the draft even while the lazy panel is closed. A manager
   // change disarms it in the store, before this pill or its destination catalog answers.
   useEffect(() => {
@@ -517,11 +604,11 @@ export const AssistantModelPill = memo(function AssistantModelPill({
     if (!startSpeedTier(currentModelRow(list.models, setup.model), speedId(tier))) pickServiceTier(undefined);
   }, [key, mid, session, catalogLauncher, realCatalogLauncher, modelHost, setup.model, tier, startServiceTier, version, useDefaultManager]);
   useEffect(() => {
-    if (!mid || !scope || !realCatalogLauncher) return;
+    if (!mid || !scope || !realCatalogLauncher || skipProbeForSetup) return;
     return whenFirstMessages(() => {
       void readModels(mid, catalogLauncher, { purpose: "assistant", first: true, host: modelHost, ...(useDefaultManager ? { defaultManagerOnly: true } : {}) });
     });
-  }, [mid, scope, catalogLauncher, realCatalogLauncher, modelHost, useDefaultManager]);
+  }, [mid, scope, catalogLauncher, realCatalogLauncher, modelHost, useDefaultManager, skipProbeForSetup]);
   const { anchor, effortOnly, toggle, setAnchor } = usePillPanel();
   const [intent, setIntent] = useState<ModelPickerIntent>();
   const button = useRef<HTMLButtonElement>(null);
@@ -537,10 +624,10 @@ export const AssistantModelPill = memo(function AssistantModelPill({
   // every list again behind the one shown, once per opening
   useEffect(() => {
     if (!shown || !scope) return;
-    if (realCatalogLauncher) void readModels(mid, catalogLauncher, { purpose: "assistant", again: true, first: true, host: modelHost, ...(useDefaultManager ? { defaultManagerOnly: true } : {}) });
-    if (isMain) void readMainDefault(mid, { again: true });
-    if (supervisor) void readSuperviseDefault(mid, { again: true });
-    void readAssistantLaunchers(mid, useDefaultManager ? { again: true, defaultManagerOnly: true } : { again: true }).then(() => {
+    if (realCatalogLauncher && !skipProbeForSetup) void readModels(mid, catalogLauncher, { purpose: "assistant", again: true, first: true, host: modelHost, ...(useDefaultManager ? { defaultManagerOnly: true } : {}) });
+    if (isMain) void readMainDefault(mid, { again: true, priority: "high" });
+    if (supervisor) void readSuperviseDefault(mid, { again: true, priority: "high" });
+    void readAssistantLaunchers(mid, useDefaultManager ? { again: true, defaultManagerOnly: true, priority: "high" } : { again: true, priority: "high" }).then(() => {
       const currentScope = useDefaultManager ? assistantCatalogScope(true) : assistantCatalogScope();
       if (scope !== currentScope) return;
       for (const l of (useDefaultManager ? assistantLaunchers(mid, true) : assistantLaunchers(mid)).info?.launchers ?? []) {
@@ -551,20 +638,22 @@ export const AssistantModelPill = memo(function AssistantModelPill({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per opening
   }, [shown, mid, scope]);
   const preloadPanel = useCallback(() => {
-    void AssistantModelPanel.preload();
+    void AssistantModelPanel.preload().catch(() => {});
     if (mid) {
-      void import("../../lib/execution").then((m) => void m.readExecutionCatalog(mid, "assistant").catch(() => {}));
+      void import("../../lib/execution").then((m) => m.readExecutionCatalog(mid, "assistant")).catch(() => {});
     }
   }, [mid]);
   if (!mid) return null;
-  const view = assistantPillView(chat, setup, info, realCatalogLauncher ? (useDefaultManager ? modelList(mid, catalogLauncher, "assistant", modelHost, true) : modelList(mid, catalogLauncher, "assistant", modelHost)) : {});
+  if (hideForSetup) return null;
+  const list = realCatalogLauncher ? (useDefaultManager ? modelList(mid, catalogLauncher, "assistant", modelHost, true) : modelList(mid, catalogLauncher, "assistant", modelHost)) : {};
+  const view = assistantPillView(chat, setup, info, list);
   const split = session && ["claude", "codex"].includes(view.engine);
   const actual = split && session.model_pick && (session.requested_model || session.model) ? pillView(session, modelList(mid, sessionLauncher(session), "assistant", modelHost)) : undefined;
   const waiting = actual && (actual.model !== view.model || actual.effort !== view.effort || actual.engine !== view.engine) ? view : undefined;
   const workflow = view.engine === "codex" && view.effort === CODEX_ULTRA ? { label: t("ultracode.codex_ultra_title"), title: t("ultracode.codex_ultra_title") } : undefined;
   return (
     <>
-      <LazyComposerQuotaRing machineId={mid} selection={pendingSwitch ?? { ...view, provider: catalogLauncher }} />
+      <LazyComposerQuotaRing machineId={mid} selection={pendingSwitch ?? { ...view, provider: catalogLauncher }} assistant={{ info, models: list.list?.models, model: pendingSwitch ? undefined : setup.model }} />
       <ModelPill current={waiting && actual ? actual : view} pending={pendingSwitch ?? waiting} loading={view.loading} failed={view.failed}
         open={Boolean(anchor)} onOpen={toggle} onPreload={preloadPanel} workflow={workflow} buttonRef={button}
         effortControl={split ? {} : undefined} />
@@ -581,6 +670,7 @@ export const AssistantModelPill = memo(function AssistantModelPill({
           fixedMachine={fixedMachine}
           useDefaultManager={useDefaultManager}
           excludeExternal={excludeExternal}
+          onInstallClaude={onInstallClaude}
           anchor={anchor}
           onClose={close}
         />

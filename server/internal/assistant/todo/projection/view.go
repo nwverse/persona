@@ -474,8 +474,8 @@ func (r *reading) stoppedUnfinished() (placement, bool) {
 // runAsk is run rn's ask, at home in its session, its id following the moment the session came to wait: what its
 // pending card asks (cardKind), with the card's id to answer it by, safe to answer in place only when a notification
 // may answer it too (proto.Interaction.OneTapQuestion: one question with options, no fields, not a Just me turn's or a
-// health conversation's, and its asker did not say going ahead cannot be undone); a question, open, while the hub
-// holds no card for it (the session list says that it waits, not on what).
+// health conversation's, and its asker did not say going ahead cannot be undone). A run that
+// waits in its terminal (waitsInTerminal) says so: nothing here can answer it. Any other run with no card is a question.
 func runAsk(rn run) assistantwire.OwnerAsk {
 	text := rn.s.Asks
 	if text == "" {
@@ -488,6 +488,9 @@ func runAsk(rn run) assistantwire.OwnerAsk {
 	}
 	a.Run.Title = rn.title()
 	risk := assistantwire.OwnerAskRiskOpen
+	if rn.waitsInTerminal() {
+		a.Kind = assistantwire.OwnerAskKindTerminal
+	}
 	if c := rn.card; c != nil {
 		a.Kind, a.Interaction = cardKind(c), wireids.InteractionID(c.ID)
 		if _, ok := c.OneTapQuestion(); ok {
@@ -628,7 +631,7 @@ func validOwnerAskLinks(links []proto.TodoCardLink) []assistantwire.OwnerAskLink
 			continue
 		}
 		seen[u] = true
-		out = append(out, assistantwire.OwnerAskLink{Label: lk.Label, URL: u, Kind: string(lk.Kind)})
+		out = append(out, assistantwire.OwnerAskLink{Label: lk.Label, URL: u, Kind: assistantwire.OwnerAskLinkKind(lk.Kind)})
 	}
 	if len(out) == 0 {
 		return nil
@@ -706,8 +709,9 @@ func (r *reading) ownerDecides() (placement, bool) {
 
 // ---- row 4: it can wait ----
 
-// canWait keeps deferred owner decisions visible and counted, with their urgency marker intact.
-// A run awaiting a plain-text reply stays in the uncounted fold.
+// canWait keeps deferred owner decisions visible at the foot of Needs you, with their urgency marker intact,
+// while the count leaves them out until the briefing hold ends or its SLA elapses. A run awaiting a plain-text
+// reply stays in the uncounted fold.
 func (r *reading) canWait() (placement, bool) {
 	if r.liveWork() {
 		return placement{}, false
@@ -798,6 +802,11 @@ func (r *reading) working() (placement, bool) {
 			p.Line, p.Since = line(k.key, "run", rn.title()), utc(rn.since())
 			return p, true
 		}
+	}
+	if r.f.StartInFlight {
+		p := r.at(assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonStarting)
+		p.Line, p.Since = line(assistantwire.TodoLineKeyStarting), utc(cmp.Or(r.f.StartQueuedAt, r.f.UpdatedAt))
+		return p, true
 	}
 	if r.pendingReviewWaiting() {
 		p := r.at(assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking)

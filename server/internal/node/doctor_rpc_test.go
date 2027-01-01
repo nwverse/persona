@@ -5,16 +5,19 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 )
 
 // callDoctor runs node.doctor / node.doctor.fix through handle, as the hub's call would, and decodes the report.
-func callDoctor(t *testing.T, e *doctorEnv, method, params string) DoctorReport {
+func callDoctor(t *testing.T, e *doctorEnv, method, params string) doctor.Report {
 	t.Helper()
-	e.n.doctorAt = func() DoctorOptions { return e.opts }
+	e.n.doctorAt = func() doctor.Options { return e.opts }
 	out, err := e.n.handle(context.Background(), method, json.RawMessage(params))
 	if err != nil {
 		t.Fatal(err)
@@ -23,7 +26,7 @@ func callDoctor(t *testing.T, e *doctorEnv, method, params string) DoctorReport 
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rep DoctorReport
+	var rep doctor.Report
 	if err := json.Unmarshal(b, &rep); err != nil {
 		t.Fatal(err)
 	}
@@ -71,8 +74,8 @@ func TestDoctorRPCWritesNothingUnlessAskedTo(t *testing.T) {
 	}
 	for _, params := range []string{``, `{}`, `{"fix":false}`} {
 		rep := callDoctor(t, e, "node.doctor", params)
-		wantStatus(t, rep, "mcp.json", DoctorWarn, "stale")
-		wantStatus(t, rep, "claude-settings.json", DoctorFail, "missing")
+		wantStatus(t, rep, "mcp.json", doctor.DoctorWarn, "stale")
+		wantStatus(t, rep, "claude-settings.json", doctor.DoctorFail, "missing")
 		if len(rep.Fixed) != 0 {
 			t.Errorf("%q: fixed %v", params, rep.Fixed)
 		}
@@ -106,8 +109,8 @@ func TestDoctorRPCFixRewritesGeneratedFilesOnly(t *testing.T) {
 		if len(rep.Fixed) != 2 {
 			t.Errorf("%s: fixed = %v", tc.method, rep.Fixed)
 		}
-		wantStatus(t, rep, "claude-settings.json", DoctorOK, "current")
-		wantStatus(t, rep, "mcp.json", DoctorOK, "current")
+		wantStatus(t, rep, "claude-settings.json", doctor.DoctorOK, "current")
+		wantStatus(t, rep, "mcp.json", doctor.DoctorOK, "current")
 		if !rep.OK {
 			t.Errorf("%s: not ok after fix: %+v", tc.method, rep.Checks)
 		}
@@ -120,7 +123,7 @@ func TestDoctorRPCFixRewritesGeneratedFilesOnly(t *testing.T) {
 	}
 	// The user's own synchronous hook is reported, as information.
 	rep := callDoctor(t, e, "node.doctor", `{}`)
-	c := wantStatus(t, rep, "global-permission-hooks", DoctorWarn, "")
+	c := wantStatus(t, rep, "global-permission-hooks", doctor.DoctorWarn, "")
 	if len(c.Items) != 1 {
 		t.Errorf("items = %v", c.Items)
 	}
@@ -128,7 +131,7 @@ func TestDoctorRPCFixRewritesGeneratedFilesOnly(t *testing.T) {
 
 func TestDoctorRPCRejectsBadParams(t *testing.T) {
 	e := newDoctorEnv(t)
-	e.n.doctorAt = func() DoctorOptions { return e.opts }
+	e.n.doctorAt = func() doctor.Options { return e.opts }
 	if _, err := e.n.handle(context.Background(), "node.doctor", json.RawMessage(`{"fix":"yes"}`)); err == nil {
 		t.Error("a bad fix value was accepted")
 	}
@@ -149,11 +152,12 @@ func TestDoctorRPCCheckNamesAreWhatTheWebGroups(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("checks = %v\nwant     %v", got, want)
 	}
+	const launchdCheck = "launchd-process-type"
 	// On a Mac, and wherever the preflight runs, two more (#5944): the web shows them under "Other checks" when they
 	// are not fine, and offers no Fix for them (their state is "").
-	e.opts.LaunchAgent, e.opts.LaunchdTarget = filepath.Join(e.n.home, "none.plist"), "gui/501/"+NodeLaunchdLabel
-	e.opts.Preflight = func(context.Context, i18n.Lang) DoctorCheck {
-		return DoctorCheck{Name: pathAccessCheck, Status: DoctorWarn, Detail: "x"}
+	e.opts.LaunchAgent, e.opts.LaunchdTarget = filepath.Join(e.n.home, "none.plist"), "gui/501/"+doctor.NodeLaunchdLabel
+	e.opts.Preflight = func(context.Context, i18n.Lang) doctor.Check {
+		return doctor.Check{Name: pathAccessCheck, Status: doctor.DoctorWarn, Detail: "x"}
 	}
 	rep = callDoctor(t, e, "node.doctor", `{}`)
 	got = got[:0]
@@ -168,18 +172,43 @@ func TestDoctorRPCCheckNamesAreWhatTheWebGroups(t *testing.T) {
 	}
 }
 
+// The node's own options: the agent looked at on a Mac, never reloaded from inside.
+func TestNodeDoctorOptionsStayInsideTheNode(t *testing.T) {
+	e := newDoctorEnv(t)
+	opts := e.n.doctorOptions()
+	if !opts.InsideNode {
+		t.Error("node.doctor may reload the agent it runs under")
+	}
+	if (opts.LaunchAgent != "") != (runtime.GOOS == "darwin") {
+		t.Errorf("LaunchAgent %q on %s", opts.LaunchAgent, runtime.GOOS)
+	}
+	// No agent in this home: today's loose plist label or an active SMAppService node agent on this Mac.
+	if runtime.GOOS == "darwin" {
+		wantLoose := opts.LaunchAgent == doctor.NodeLaunchAgentPath(e.n.home, doctor.NodeLaunchdLabel) &&
+			strings.HasSuffix(opts.LaunchdTarget, "/"+doctor.NodeLaunchdLabel)
+		wantBundle := opts.LaunchAgent == doctor.SMAppServiceNodeLaunchdLabel &&
+			strings.HasSuffix(opts.LaunchdTarget, "/"+doctor.SMAppServiceNodeLaunchdLabel)
+		if !wantLoose && !wantBundle {
+			t.Errorf("LaunchAgent %q %q", opts.LaunchAgent, opts.LaunchdTarget)
+		}
+	}
+	if (opts.Preflight != nil) != (runtime.GOOS != "windows") {
+		t.Error("preflight")
+	}
+}
+
 // {"preflight": false} (the assistant's readiness, which only wants Claude Code's version) leaves the path-access
 // check out: nothing read, nothing waited for. Without it, or true, the check runs.
 func TestDoctorRPCWithoutThePreflight(t *testing.T) {
 	e := newDoctorEnv(t)
 	e.healthy(t)
 	runs := 0
-	e.opts.Preflight = func(context.Context, i18n.Lang) DoctorCheck {
+	e.opts.Preflight = func(context.Context, i18n.Lang) doctor.Check {
 		runs++
-		return DoctorCheck{Name: pathAccessCheck, Status: DoctorOK, Detail: "x"}
+		return doctor.Check{Name: pathAccessCheck, Status: doctor.DoctorOK, Detail: "x"}
 	}
-	has := func(rep DoctorReport) bool {
-		return slices.ContainsFunc(rep.Checks, func(c DoctorCheck) bool { return c.Name == pathAccessCheck })
+	has := func(rep doctor.Report) bool {
+		return slices.ContainsFunc(rep.Checks, func(c doctor.Check) bool { return c.Name == pathAccessCheck })
 	}
 	if rep := callDoctor(t, e, "node.doctor", `{"preflight":false}`); has(rep) || runs != 0 {
 		t.Errorf("runs %d checks %+v", runs, rep.Checks)
@@ -214,11 +243,14 @@ func TestDoctorRPCReportsAgyHooksReadOnly(t *testing.T) {
 	e.opts.InsideNode = true
 
 	rep := callDoctor(t, e, "node.doctor.fix", `{}`)
-	wantStatus(t, rep, agyHooksCheck, DoctorWarn, "")
+	wantStatus(t, rep, agyHooksCheck, doctor.DoctorWarn, "")
 	if slices.Contains(rep.Fixed, agyHooksCheck) {
 		t.Fatalf("node.doctor.fix modified agy-hooks: %v", rep.Fixed)
 	}
 	if _, err := os.Stat(agyPluginFile(opts.AgyHooksFile, "hooks.json")); !os.IsNotExist(err) {
 		t.Fatalf("node.doctor.fix wrote agy plugin hooks: %v", err)
+	}
+	if runtime.GOOS == "linux" && opts.MemoryProtection == nil {
+		t.Fatal("doctorOptions().MemoryProtection must be wired on Linux for Web doctor RPC")
 	}
 }

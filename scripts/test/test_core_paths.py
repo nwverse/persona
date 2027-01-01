@@ -20,6 +20,8 @@ SAMPLES = {
         "web/src/lib/hub-update.ts", "web/src/lib/session-review-agent.ts",
         "android/core/hub/src/main/kotlin/A.kt", "android/core/data/src/main/kotlin/A.kt",
         "android/core/moduleapi/src/main/kotlin/A.kt", "native/app-core/Cargo.toml",
+        "apple/Packages/PersonaAppCore/Sources/PersonaAppCore/HintWindow.swift",
+        "apple/Packages/PersonaChat/Sources/PersonaChat/ComposerBannerCoordinator.swift",
         "apple/Packages/PersonaWire/Sources/PersonaWire/Wire.swift", "apple/Packages/PersonaModuleAPI/Package.swift",
         "apple/Persona/App/Modules.swift", "apple/modules.yml", "schema/core-paths.txt", "schema/module-classification.txt",
         "scripts/hooks/merge-pr.sh", ".github/CODEOWNERS", "server/internal/proto/proto.go",
@@ -439,7 +441,7 @@ class CorePathsTests(unittest.TestCase):
         # #39657: a REVIEW.md next to the code it judges is documentation, not code: tier other, never core/panel/module.
         for p in ("REVIEW.md", "server/REVIEW.md", "native/app-core/REVIEW.md",
                   "server/internal/assistant/rolepipeline/REVIEW.md", "server/internal/assistant/navprefs/REVIEW.md",
-                  "web/REVIEW.md", "docs/REVIEW.md", "server/extensions/recording/REVIEW.md",
+                  "web/REVIEW.md", "docs/REVIEW.md", "server/extensions/lark/REVIEW.md",
                   "extensions/office/REVIEW.md"):
             self.assertEqual(cp.tier(p), "other", p)
             self.assertFalse(cp.is_core(p), p)
@@ -450,8 +452,8 @@ class CorePathsTests(unittest.TestCase):
         self.assertEqual(cp.tier(module_review), "other")
         self.assertFalse(cp.is_core(module_review))
         self.assertEqual(CORE.classification(module_review), "voice")
-        self.assertEqual(CORE.tier("server/extensions/recording/REVIEW.md"), "other")
-        self.assertEqual(CORE.classification("server/extensions/recording/REVIEW.md"), "recording")
+        self.assertEqual(CORE.tier("server/extensions/lark/REVIEW.md"), "other")
+        self.assertEqual(CORE.classification("server/extensions/lark/REVIEW.md"), "lark")
         # The exemption is the exact file name REVIEW.md only: other paths keep their location's tier.
         for p in ("server/REVIEW.md.bak", "server/myREVIEW.md", "server/REVIEW.md.go",
                   "server/REVIEW.md/foo.go", "server/main.go", "native/app-core/REVIEW.md.rs"):

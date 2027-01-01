@@ -449,26 +449,24 @@ func TestNativeFallbackCoordinatorRejectsStaleCLIGen(t *testing.T) {
 	preGen := coord.CLISuccessGen(root)
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var committed, notified bool
+	var committed bool
 	done := make(chan bool, 1)
 	go func() {
-		_, ok := coord.Fetch(t.Context(), "k1", root, preGen, func(context.Context) (proto.LauncherModels, error) {
+		_, changed, ok := coord.Fetch(t.Context(), root, preGen, func(context.Context) (proto.LauncherModels, error) {
 			close(entered)
 			<-release
 			return proto.LauncherModels{Agent: "agy", Models: []proto.AgentModel{{ID: "stale-fallback"}}}, nil
-		}, nil, nil, func(proto.LauncherModels) bool {
+		}, func() bool { return true }, func(proto.LauncherModels) bool {
 			committed = true
 			return true
-		}, func() {
-			notified = true
 		})
-		done <- ok
+		done <- ok || changed
 	}()
 	<-entered
 	coord.NoteCLISuccess(root, false, nil)
 	close(release)
-	if ok := <-done; ok || committed || notified {
-		t.Fatalf("stale fallback after newer CLI success must be rejected: ok=%v committed=%v notified=%v", ok, committed, notified)
+	if published := <-done; published || committed {
+		t.Fatalf("stale fallback after newer CLI success must be rejected: published=%v committed=%v", published, committed)
 	}
 	// Non-native CLI success (clearSignOut=false) advances generation without clearing latched native sign-out.
 	coord.MarkSignedOut(root, "account:aaa:111", true)
@@ -502,9 +500,10 @@ func TestDiscoverModelsRedactsAuthSummaryAndRejectsExitZeroTimeout(t *testing.T)
 		t.Fatalf("exit-0 signin_timeout got err=%v (signOut=%v noFallback=%v)", err, IsModelsSignOutError(err), IsModelsNoFallbackError(err))
 	}
 	// Genuine 401 printed before context deadline exceeded preserves sign-out classification.
+	// exec: a sleep of its own would outlive the killed sh and hold stderr open.
 	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 	defer cancel()
-	cmdHang := exec.CommandContext(ctx, "sh", "-c", "printf '401 UNAUTHENTICATED bearer=secret-token-xyz\\n' >&2; sleep 5")
+	cmdHang := exec.CommandContext(ctx, "sh", "-c", "printf '401 UNAUTHENTICATED bearer=secret-token-xyz\\n' >&2; exec sleep 5")
 	_, _, err = DiscoverModels(ctx, cmdHang, "agy", false, func(s string) string { return s }, redact, nil)
 	if err == nil || !IsModelsSignOutError(err) || strings.Contains(err.Error(), "secret-token-xyz") {
 		t.Fatalf("401-before-timeout got err=%v (signOut=%v)", err, IsModelsSignOutError(err))

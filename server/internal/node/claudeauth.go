@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -49,7 +50,7 @@ func (n *Node) claudeAuthStatusWith(ctx context.Context, name string, o claudeAu
 		name = "claude"
 	}
 	if !o.hasAssistantProfile() {
-		return n.claudeAuthStatusCommand(ctx, name, n.launcherCommand(name), false)
+		return n.claudeAuthStatusCommand(ctx, name, n.launcherConfig().LauncherCommand(name), false)
 	}
 	version, early, err := n.claudeAuthPreflight(ctx, name)
 	if err != nil {
@@ -58,16 +59,16 @@ func (n *Node) claudeAuthStatusWith(ctx context.Context, name string, o claudeAu
 	if early != nil {
 		return *early, nil
 	}
-	selected, itself, err := n.assistantAuthProfile(ctx, name, o.conversation, o.configDir)
+	selected, itself, err := n.authProfile(ctx, name, o.conversation, o.configDir)
 	if err != nil {
 		return proto.ClaudeAuthStatus{}, err
 	}
-	dir := n.assistantConfigDir(name, selected)
-	command := n.launcherCommandIn(name, dir, scriptPath)
+	dir := n.profiles().ConfigDir(name, selected)
+	command := n.profiles().LauncherCommand(name, dir, scriptPath)
 	if itself {
-		command = commandInProfile("command claude", dir, scriptPath)
+		command = nodeassistant.CommandInProfile("command claude", dir, scriptPath)
 	}
-	return n.claudeAuthStatusRun(ctx, name, command, version, true, n.assistantConfigPath(selected))
+	return n.claudeAuthStatusRun(ctx, name, command, version, true, n.profiles().ConfigPath(selected))
 }
 
 // claudeAuthStatusProfile checks the exact profile a new conversation selected, not the machine's default login.
@@ -75,7 +76,7 @@ func (n *Node) claudeAuthStatusProfile(ctx context.Context, name, selected strin
 	if name == "" {
 		name = "claude"
 	}
-	return n.claudeAuthStatusCommand(ctx, name, n.launcherCommandIn(name, n.assistantConfigDir(name, selected), scriptPath), true, n.assistantConfigPath(selected))
+	return n.claudeAuthStatusCommand(ctx, name, n.profiles().LauncherCommand(name, n.profiles().ConfigDir(name, selected), scriptPath), true, n.profiles().ConfigPath(selected))
 }
 
 func (n *Node) claudeAuthPreflight(ctx context.Context, name string) (string, *proto.ClaudeAuthStatus, error) {
@@ -85,7 +86,7 @@ func (n *Node) claudeAuthPreflight(ctx context.Context, name string) (string, *p
 	unknown := func(reason string) *proto.ClaudeAuthStatus {
 		return &proto.ClaudeAuthStatus{State: proto.ClaudeAuthUnknown, Reason: reason}
 	}
-	if m, managed := n.managedLauncher(name); managed {
+	if m, managed := n.managed.Launcher(name); managed {
 		if m.AgentType() != "claude" {
 			return "", unknown(proto.ClaudeAuthNotClaude), nil
 		}
@@ -93,7 +94,7 @@ func (n *Node) claudeAuthPreflight(ctx context.Context, name string) (string, *p
 		if n.runtimes.launcherRuntime(name) != nil {
 			return "", unknown(proto.ClaudeAuthNotClaude), nil
 		}
-		if d, _ := n.launcherProbeCached(ctx, name); d.Agent != "" && d.Agent != "claude" {
+		if d, _ := n.launcherConfig().ProbeCached(ctx, name, n.keptProbe); d.Agent != "" && d.Agent != "claude" {
 			return "", unknown(proto.ClaudeAuthNotClaude), nil // Codex, a compatible CLI: they have no `claude auth`
 		}
 	}
@@ -136,15 +137,14 @@ func (n *Node) claudeAuthStatusRun(ctx context.Context, name, command, version s
 	// and `claude auth status` itself takes no --settings.
 	cctx, cancel := context.WithTimeout(ctx, claudeAuthTimeout)
 	defer cancel()
-	line := claude.AuthStatusCommandLine(command, scriptSettingsFlag(n.claudeSettings(ctx, name, ours, dir, configPath...)), runtime.GOOS == "windows")
+	line := claude.AuthStatusCommandLine(command, scriptSettingsFlag(n.launcherConfig(ctx).ClaudeSettings(ctx, name, ours, dir, configPath...)), runtime.GOOS == "windows")
 	cmd := loginShell(cctx, localDirectoryCommand(dir, line))
 	if assistant {
 		// Match assistant starts and assistant-turn checks: `personad launch` preserves the resolved
 		// CLAUDE_CONFIG_DIR only when PERSONA_ASSISTANT=1 (launchEnvFor).
 		cmd.Env = identity.Environment(os.Environ(), "PERSONA_ASSISTANT=1")
 	}
-	killGroupOnCancel(cmd)
-	out, _ := cmd.CombinedOutput() // not signed in exits 1, with the same JSON
+	out, _ := oneShot(cmd).CombinedOutput() // not signed in exits 1, with the same JSON
 	if cctx.Err() != nil {
 		return claude.AuthTimeoutStatus(version), nil
 	}
@@ -163,22 +163,22 @@ func (n *Node) assistantNewProfileAuth(ctx context.Context, launcher, asked, sel
 	if asked != "" || n.sessionScope != nil {
 		return nil
 	}
-	if _, managed := n.managedLauncher(launcher); managed {
+	if _, managed := n.managed.Launcher(launcher); managed {
 		return nil
 	}
-	own, err := n.assistantLauncherProfile(ctx, launcher)
+	own, err := n.profiles().Launcher(ctx, launcher)
 	if err != nil {
 		return err
 	}
 	if own != "" ||
-		!sameAssistantProfile(selected, n.assistantConfigDir(launcher, "")) {
+		!nodeassistant.SameAssistantProfile(selected, n.profiles().ConfigDir(launcher, "")) {
 		return nil
 	}
 	st, err := n.claudeAuthStatusProfile(ctx, launcher, selected)
 	if err != nil || st.State != proto.ClaudeNotLoggedIn {
 		return nil
 	}
-	dir := n.assistantConfigDir(launcher, selected)
+	dir := n.profiles().ConfigDir(launcher, selected)
 	message := claude.ProfileNotSignedInMessage(shellQuote(dir), launcher)
 	data, _ := json.Marshal(map[string]any{"delivered": "none", "retryable": false, "launcher": launcher})
 	return &rpc.Error{Code: proto.TurnErrorNotLoggedIn, Message: message, Data: data}

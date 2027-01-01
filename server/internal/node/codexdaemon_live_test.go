@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"io"
 	"log"
 	"os"
@@ -42,7 +43,7 @@ func TestLiveCodexDaemon(t *testing.T) {
 	keepSynced(t, lc)
 	dc := &daemonCases{lc: lc, hub: hub, d: d, bin: bin}
 	if err := lc.until(30*time.Second, "the pane joined on the app-server", dc.joined); err != nil {
-		route, note := n.codexRoute(lc.id)
+		route, note := n.codexPool.Route(lc.id, n.state, n.codexArgv)
 		t.Fatalf("%v: route %s (%s)\n%s", err, route, note, lc.plain())
 	}
 	rounds, _ := strconv.Atoi(os.Getenv("PERSONA_CODEX_ROUNDS"))
@@ -267,20 +268,20 @@ func (h *liveHub) isWithdrawn(id string) bool {
 func daemonNode(t *testing.T, c *herdr.Client, d *liveDaemon) (*Node, *liveHub) {
 	n := liveCodexNode(c)
 	n.logger = log.New(os.Stderr, "node: ", log.Lmicroseconds)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	n.dir = t.TempDir()
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil } // never the processes (and daemons) in use
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil }) // never the processes (and daemons) in use
 	off := false
 	home := canonicalCodexHome(filepath.Join(n.home, ".codex"), n.home)
 	spec := proto.CodexServer{ID: "live-daemon", Home: home, Endpoint: "unix://" + d.sock}
-	n.configureCodex(proto.CodexConfig{Discovery: &off, Servers: []proto.CodexServer{spec}})
+	n.codexPool.Configure(proto.CodexConfig{Discovery: &off, Servers: []proto.CodexServer{spec}})
 	hub := newLiveHub(t, n)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() {
 		for {
-			n.ensureCodexRemote(ctx, spec)
+			n.codexPool.AttachServers(ctx, []proto.CodexServer{spec})
 			select {
 			case <-ctx.Done():
 				return
@@ -315,8 +316,8 @@ type daemonCases struct {
 }
 
 func (dc *daemonCases) joined() bool {
-	route, _ := dc.lc.n.codexRoute(dc.lc.id)
-	return route == codexRouteAppServer
+	route, _ := dc.lc.n.codexPool.Route(dc.lc.id, dc.lc.n.state, dc.lc.n.codexArgv)
+	return route == codexdaemon.RouteAppServer
 }
 
 // approval asks for a command approval and waits for its card.
@@ -675,7 +676,7 @@ func (dc *daemonCases) caseFallback(n int) error {
 	}
 	f := dc.fallback
 	f.sync()
-	if route, note := f.n.codexRoute(f.id); route != codexRouteTerminal || note == "" {
+	if route, note := f.n.codexPool.Route(f.id, f.n.state, f.n.codexArgv); route != codexdaemon.RouteTerminal || note == "" {
 		return fmt.Errorf("route %q %q", route, note)
 	}
 	off := f.size()

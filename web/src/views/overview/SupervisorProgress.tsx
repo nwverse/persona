@@ -1,17 +1,20 @@
 // Audience: people checking work across their directions and spaces in Overview.
 import { formatDate, t } from "../../i18n";
-import { directionStateName, directionTitle, leaderDirections, useDirectionTree, type Direction, type DirectionAgent, type DirectionCounts, type DirectionTree, type SpaceSupervisor } from "../../lib/direction-tree";
+import { directionExecuting, directionStateName, directionTitle, leaderDirections, useDirectionTree, type Direction, type DirectionAgent, type DirectionCounts, type DirectionTree, type SpaceSupervisor } from "../../lib/direction-tree";
 import { href, onLinkClick, type Route } from "../../lib/router";
-import { clickLink, linkHref } from "../../lib/link-more";
+import { activatePendingLink, auxClickLink, clickLink, prefetchLink } from "../../lib/link-more";
+import { useResolvedLink } from "../../lib/use-link";
 import { Rule } from "./MorningParts";
 import { stateName } from "../../lib/state-labels";
+import { normalizeSpaceSupervisors } from "../../lib/space-supervisors";
+import type { SupervisorProjectionProgress } from "../../lib/supervisor-projection-wire";
 
 export default function SupervisorProgress() {
   return <SupervisorProgressView tree={useDirectionTree()} />;
 }
 
 export function SupervisorProgressView({ tree }: { tree: DirectionTree | null | undefined }) {
-  const spaces = tree?.space_supervisors ?? [];
+  const spaces = normalizeSpaceSupervisors(tree?.space_supervisors);
   // Older hubs and people with no assigned space supervisors keep their existing overview.
   if (!spaces.length) return null;
   const directions = leaderDirections(tree);
@@ -30,17 +33,30 @@ function Counts({ counts }: { counts: DirectionCounts }) {
   })}</span>;
 }
 
+function normalizeSpaceProgress(raw: unknown): SupervisorProjectionProgress | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const progress = raw as Partial<Record<keyof SupervisorProjectionProgress, unknown>>;
+  if (typeof progress.at !== "string") return undefined;
+  return {
+    at: progress.at,
+    ...(typeof progress.reached === "string" ? { reached: progress.reached } : {}),
+    ...(typeof progress.doing === "string" ? { doing: progress.doing } : {}),
+    ...(typeof progress.needs_you === "string" ? { needs_you: progress.needs_you } : {}),
+    ...(Array.isArray(progress.links) ? { links: progress.links.filter((link): link is string => typeof link === "string") } : {}),
+  };
+}
+
 function ProgressRow({ row, space }: { row: Direction; space?: SpaceSupervisor }) {
   const privateSpace = space?.private === true;
   const title = privateSpace ? t("supervisor-progress.private_space") : directionTitle(row);
   const to: Route = space ? { name: "track", slug: space.space_slug, fresh: true } : row.external && row.machine_id && row.session_id ? { name: "session", mid: row.machine_id, sid: row.session_id } : { name: "persona", sid: row.id };
-  const progress = privateSpace ? undefined : space?.progress;
+  const progress = privateSpace ? undefined : normalizeSpaceProgress(space?.progress);
   return (
     <article className="border-b border-line py-3" data-space-progress={privateSpace ? undefined : space?.space_slug}>
       <div className="flex flex-wrap items-center gap-2">
         {privateSpace ? <span className="min-w-0 truncate text-meta font-medium text-ink">{title}</span> : <a href={href(to)} onClick={(e) => onLinkClick(e, to)} className="min-w-0 truncate text-meta font-medium text-ink hover:text-accent-ink">{title}</a>}
         {space && !privateSpace && <span className="text-submeta text-ink-3">{space.space_slug}</span>}
-        <span className="text-label text-ink-3">{row.running ? stateName("working") : t("supervisor-progress.idle")}</span>
+        <span className="text-label text-ink-3">{directionExecuting(row) ? stateName("working") : t("supervisor-progress.idle")}</span>
       </div>
       <Counts counts={row.counts} />
       {!privateSpace && (row.tasks ?? []).length > 0 && <ul className="mt-2 flex flex-col gap-2 border-l border-line pl-3">{row.tasks?.map((task) => {
@@ -53,9 +69,31 @@ function ProgressRow({ row, space }: { row: Direction; space?: SpaceSupervisor }
       })}</ul>}
       {progress && <dl className="mt-2 text-label text-ink-2">{(["reached", "doing", "needs_you"] as const).map((key) => progress[key] ? <div key={key}><dt className="inline font-medium">{key === "needs_you" ? stateName("needs_you") : t(`supervisor-progress.${key}`)}: </dt><dd className="inline whitespace-pre-wrap">{progress[key]}</dd></div> : null)}
         <div className="mt-1 text-submeta text-ink-3"><dt className="inline">{t("supervisor-progress.updated")}: </dt><dd className="inline"><time dateTime={progress.at}>{formatDate(progress.at, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</time></dd></div>
-        {progress.links?.map((url, index) => linkHref(url) ? <div key={url}><a className="text-accent-ink hover:underline" href={linkHref(url)} onClick={(e) => clickLink(e, url)}>{t("supervisor-progress.link", { count: index + 1 })}</a></div> : null)}
+        {progress.links?.map((url, index) => <ProgressLink key={url} url={url} index={index} />)}
       </dl>}
     </article>
+  );
+}
+
+function ProgressLink({ url, index }: { url: string; index: number }) {
+  const resolved = useResolvedLink(url);
+  if (!resolved) return null;
+  return (
+    <div>
+      <a
+        className="text-accent-ink hover:underline"
+        href={resolved.href}
+        role={resolved.pending ? "link" : undefined}
+        tabIndex={resolved.pending ? 0 : undefined}
+        onClick={(e) => clickLink(e, url)}
+        onAuxClick={resolved.pending ? (e) => auxClickLink(e, url) : undefined}
+        onKeyDown={resolved.pending ? (e) => activatePendingLink(e, url) : undefined}
+        onPointerEnter={resolved.pending ? () => prefetchLink(url) : undefined}
+        onFocus={resolved.pending ? () => prefetchLink(url) : undefined}
+      >
+        {t("supervisor-progress.link", { count: index + 1 })}
+      </a>
+    </div>
   );
 }
 

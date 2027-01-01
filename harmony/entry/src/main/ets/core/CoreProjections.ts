@@ -9,6 +9,15 @@
 export interface CoreProjectionHooks {
   coreProjectSort?: (input: string) => string;
   coreProjectAgentViews?: (input: string) => string;
+  coreProjectNeedsYou?: (input: string) => string;
+  /** Optional snapshot replay only. The manager's conversation tray remains authoritative. */
+  coreProjectEntries?: (input: string) => string;
+  /** Optional replay only. Never overrides the manager's To-do list or counts. */
+  coreProjectTriage?: (input: string) => string;
+  /** Optional replay only. Empty string means unavailable, while '[]' is a successful search. */
+  coreProjectSessionSearch?: (input: string) => string;
+  /** Replay only. An absent hook or empty string leaves the existing Inbox reader in control. */
+  coreProjectInbox?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -33,6 +42,11 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   const next: CoreProjectionHooks = {};
   if (source.coreProjectSort) next.coreProjectSort = source.coreProjectSort;
   if (source.coreProjectAgentViews) next.coreProjectAgentViews = source.coreProjectAgentViews;
+  if (source.coreProjectNeedsYou) next.coreProjectNeedsYou = source.coreProjectNeedsYou;
+  if (source.coreProjectEntries) next.coreProjectEntries = source.coreProjectEntries;
+  if (source.coreProjectTriage) next.coreProjectTriage = source.coreProjectTriage;
+  if (source.coreProjectSessionSearch) next.coreProjectSessionSearch = source.coreProjectSessionSearch;
+  if (source.coreProjectInbox) next.coreProjectInbox = source.coreProjectInbox;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -46,13 +60,19 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   return next;
 }
 
+// Keep the target attached after a failed bind. Other targets still receive the hooks and the next
+// registration or reset can retry the failed target.
+function notifyConsumer(consumer: CoreProjectionConsumer, snapshot: Readonly<CoreProjectionHooks>): void {
+  try {
+    consumer(snapshot);
+  } catch (_) {
+    return;
+  }
+}
+
 function notifyConsumers(): void {
   const snapshot = getCoreProjections();
-  consumers.forEach((consumer: CoreProjectionConsumer): void => {
-    try {
-      consumer(snapshot);
-    } catch (_) {}
-  });
+  consumers.forEach((consumer: CoreProjectionConsumer): void => notifyConsumer(consumer, snapshot));
 }
 
 /**
@@ -63,6 +83,11 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   const merged = cloneHooks(activeHooks);
   if (hooks.coreProjectSort) merged.coreProjectSort = hooks.coreProjectSort;
   if (hooks.coreProjectAgentViews) merged.coreProjectAgentViews = hooks.coreProjectAgentViews;
+  if (hooks.coreProjectNeedsYou) merged.coreProjectNeedsYou = hooks.coreProjectNeedsYou;
+  if (hooks.coreProjectEntries) merged.coreProjectEntries = hooks.coreProjectEntries;
+  if (hooks.coreProjectTriage) merged.coreProjectTriage = hooks.coreProjectTriage;
+  if (hooks.coreProjectSessionSearch) merged.coreProjectSessionSearch = hooks.coreProjectSessionSearch;
+  if (hooks.coreProjectInbox) merged.coreProjectInbox = hooks.coreProjectInbox;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -96,9 +121,7 @@ export function hasCoreProjection(name: CoreProjectionHookName): boolean {
 /** Subscribes a module binder to hook registration/reset changes; returns an unsubscribe callback. */
 export function attachCoreProjectionTarget(consumer: CoreProjectionConsumer): () => void {
   consumers.add(consumer);
-  try {
-    consumer(activeHooks);
-  } catch (_) {}
+  notifyConsumer(consumer, activeHooks);
   return (): void => {
     consumers.delete(consumer);
   };
@@ -117,7 +140,10 @@ export function clearCoreProjectionCaches(): void {
   cacheClearers.forEach((clearer: () => void): void => {
     try {
       clearer();
-    } catch (_) {}
+    } catch (_) {
+      // A failed cache flush must not prevent the remaining hooks from resetting.
+      return;
+    }
   });
 }
 

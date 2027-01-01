@@ -1,7 +1,7 @@
 {
   "a2a_send/en": {
     "Name": "a2a_send",
-    "Description": "Send a text request to another Persona session, start a new cross-machine or cross-harness subagent, or supply input on an existing A2A task. Use a new message_id for each message and reuse it on retries. Use machine_id and session_id only for the intended peer. Never pick an idle peer to bypass pending approval. Idle-released assistant chats wake after the user turn, subject to coalescing, rate and hop limits. Other offline sessions time out after 10 minutes. Optional priority (\"normal\", \"urgent\", or \"p0\"), owner_authorized (main conversation or owner device only), and interrupt (requires urgent/p0 or owner_authorized) request queue jump or turn preemption when enabled by hub configuration (off by default, preserving standard FIFO delivery). Set machine_id and cwd (with optional runtime, channel, launcher, model, effort, speed, capability or permission_mode, defaulting to readonly/plan and capped at your own level) to launch a new subagent on the same or another enrolled computer; launched sessions are folded under your session rather than listed separately. tier is a preset shortcut that fills default runtime/channel/launcher, model, effort and speed (not permission mode); explicit fields override it. A tier role may also carry a briefing style shown as `brief: outcome` or `brief: guided` in its role context; write the dispatched `text` to match that granularity: `outcome` gives only the goal, audience, settled decisions, red lines, acceptance and relevant Skills and leaves layout, file splits and step order to the model, while `guided` may spell out the steps and structure; an explicit owner instruction in the request always wins. a2a_sessions with presets true lists each computer's runnable runtimes, channels, models and preset shortcuts, excluding channels whose sign-in or health checks failed. When you do not name a channel, Persona picks the next healthy combination on that computer and the receipt's launch note states the combination actually used (a switch notice names the skipped unhealthy one). If you explicitly name a channel or runtime+channel combination that is signed out or failing, the call is refused before anything starts and the error lists that computer's current healthy alternatives; pick one from the list and resend. At most dispatch_limit (default 3) of your dispatched subagents may work at once; when the cap is reached the error tells you to read the tasks with a2a_get or list the agents with agents_list and wait for one to stop. For a reply set task_id. With wake enabled (the default), questions and results return to your session after your current turn ends. You can stop your turn while waiting.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "Description": "Send a text request to another Persona session, start a new cross-machine or cross-harness subagent, or supply input on an existing A2A task. Use a new message_id for each message and reuse it on retries. Use machine_id and session_id only for the intended peer. Never pick an idle peer to bypass pending approval. Idle-released assistant chats wake after the user turn, subject to coalescing, rate and hop limits. Other offline sessions time out after 10 minutes. Optional priority (\"normal\", \"urgent\", or \"p0\"), owner_authorized (main conversation or owner device only), and interrupt (requires urgent/p0 or owner_authorized) request queue jump or turn preemption when enabled by hub configuration (off by default, preserving standard FIFO delivery). Set machine_id and cwd (with optional runtime, channel, launcher, model, effort, speed, capability or permission_mode, defaulting to readonly/plan and capped at your own level) to launch a new subagent on the same or another enrolled computer; launched sessions are folded under your session rather than listed separately. tier is a preset shortcut that fills default runtime/channel/launcher, model, effort and speed (not permission mode); explicit fields override it. A tier role may also carry a briefing style shown as `brief: outcome` or `brief: guided` in its role context; write the dispatched `text` to match that granularity: `outcome` gives only the goal, audience, settled decisions, red lines, acceptance and relevant Skills and leaves layout, file splits and step order to the model, while `guided` may spell out the steps and structure; an explicit owner instruction in the request always wins. a2a_sessions with presets true lists each computer's runnable runtimes, channels, models and preset shortcuts, excluding channels whose sign-in or health checks failed. When you do not name a channel, Persona picks the next healthy combination on that computer and the receipt's launch note states the combination actually used (a switch notice names the skipped unhealthy one). If you explicitly name a channel or runtime+channel combination that is signed out or failing, the call is refused before anything starts and the error lists that computer's current healthy alternatives; pick one from the list and resend. At most dispatch_limit (default 3) of your dispatched subagents may work at once; when the cap is reached the error tells you to read the tasks with a2a_get or list the agents with agents_list and wait for one to stop. For a reply set task_id. With wake enabled (the default), questions and results return to your session after your current turn ends. You can stop your turn while waiting. read_scopes: new sessions only.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -11,7 +11,7 @@
       "properties": {
         "read_scopes": {
           "type": "object",
-          "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+          "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
           "properties": {
             "sources": {
               "type": "array",
@@ -107,7 +107,8 @@
             "plan",
             "workspace",
             "full"
-          ]
+          ],
+          "description": "subagent capability ceiling (capped at your own level); omitting both capability and permission_mode defaults to readonly/plan; for writable subagents, pass full under full access or workspace to narrow to acceptEdits"
         },
         "tier": {
           "type": "string"
@@ -120,7 +121,7 @@
   },
   "a2a_send/ja": {
     "Name": "a2a_send",
-    "Description": "Send a text request to another Persona session, start a new cross-machine or cross-harness subagent, or supply input on an existing A2A task. Use a new message_id for each message and reuse it on retries. Use machine_id and session_id only for the intended peer. Never pick an idle peer to bypass pending approval. Idle-released assistant chats wake after the user turn, subject to coalescing, rate and hop limits. Other offline sessions time out after 10 minutes. Optional priority (\"normal\", \"urgent\", or \"p0\"), owner_authorized (main conversation or owner device only), and interrupt (requires urgent/p0 or owner_authorized) request queue jump or turn preemption when enabled by hub configuration (off by default, preserving standard FIFO delivery). Set machine_id and cwd (with optional runtime, channel, launcher, model, effort, speed, capability or permission_mode, defaulting to readonly/plan and capped at your own level) to launch a new subagent on the same or another enrolled computer; launched sessions are folded under your session rather than listed separately. tier is a preset shortcut that fills default runtime/channel/launcher, model, effort and speed (not permission mode); explicit fields override it. A tier role may also carry a briefing style shown as `brief: outcome` or `brief: guided` in its role context; write the dispatched `text` to match that granularity: `outcome` gives only the goal, audience, settled decisions, red lines, acceptance and relevant Skills and leaves layout, file splits and step order to the model, while `guided` may spell out the steps and structure; an explicit owner instruction in the request always wins. a2a_sessions with presets true lists each computer's runnable runtimes, channels, models and preset shortcuts, excluding channels whose sign-in or health checks failed. When you do not name a channel, Persona picks the next healthy combination on that computer and the receipt's launch note states the combination actually used (a switch notice names the skipped unhealthy one). If you explicitly name a channel or runtime+channel combination that is signed out or failing, the call is refused before anything starts and the error lists that computer's current healthy alternatives; pick one from the list and resend. At most dispatch_limit (default 3) of your dispatched subagents may work at once; when the cap is reached the error tells you to read the tasks with a2a_get or list the agents with agents_list and wait for one to stop. For a reply set task_id. With wake enabled (the default), questions and results return to your session after your current turn ends. You can stop your turn while waiting.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "Send a text request to another Persona session, start a new cross-machine or cross-harness subagent, or supply input on an existing A2A task. Use a new message_id for each message and reuse it on retries. Use machine_id and session_id only for the intended peer. Never pick an idle peer to bypass pending approval. Idle-released assistant chats wake after the user turn, subject to coalescing, rate and hop limits. Other offline sessions time out after 10 minutes. Optional priority (\"normal\", \"urgent\", or \"p0\"), owner_authorized (main conversation or owner device only), and interrupt (requires urgent/p0 or owner_authorized) request queue jump or turn preemption when enabled by hub configuration (off by default, preserving standard FIFO delivery). Set machine_id and cwd (with optional runtime, channel, launcher, model, effort, speed, capability or permission_mode, defaulting to readonly/plan and capped at your own level) to launch a new subagent on the same or another enrolled computer; launched sessions are folded under your session rather than listed separately. tier is a preset shortcut that fills default runtime/channel/launcher, model, effort and speed (not permission mode); explicit fields override it. A tier role may also carry a briefing style shown as `brief: outcome` or `brief: guided` in its role context; write the dispatched `text` to match that granularity: `outcome` gives only the goal, audience, settled decisions, red lines, acceptance and relevant Skills and leaves layout, file splits and step order to the model, while `guided` may spell out the steps and structure; an explicit owner instruction in the request always wins. a2a_sessions with presets true lists each computer's runnable runtimes, channels, models and preset shortcuts, excluding channels whose sign-in or health checks failed. When you do not name a channel, Persona picks the next healthy combination on that computer and the receipt's launch note states the combination actually used (a switch notice names the skipped unhealthy one). If you explicitly name a channel or runtime+channel combination that is signed out or failing, the call is refused before anything starts and the error lists that computer's current healthy alternatives; pick one from the list and resend. At most dispatch_limit (default 3) of your dispatched subagents may work at once; when the cap is reached the error tells you to read the tasks with a2a_get or list the agents with agents_list and wait for one to stop. For a reply set task_id. With wake enabled (the default), questions and results return to your session after your current turn ends. You can stop your turn while waiting. read_scopes: new sessions only.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -130,7 +131,7 @@
       "properties": {
         "read_scopes": {
           "type": "object",
-          "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+          "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
           "properties": {
             "sources": {
               "type": "array",
@@ -226,7 +227,8 @@
             "plan",
             "workspace",
             "full"
-          ]
+          ],
+          "description": "subagent capability ceiling (capped at your own level); omitting both capability and permission_mode defaults to readonly/plan; for writable subagents, pass full under full access or workspace to narrow to acceptEdits"
         },
         "tier": {
           "type": "string"
@@ -239,7 +241,7 @@
   },
   "a2a_send/zh-Hans": {
     "Name": "a2a_send",
-    "Description": "Send a text request to another Persona session, start a new cross-machine or cross-harness subagent, or supply input on an existing A2A task. Use a new message_id for each message and reuse it on retries. Use machine_id and session_id only for the intended peer. Never pick an idle peer to bypass pending approval. Idle-released assistant chats wake after the user turn, subject to coalescing, rate and hop limits. Other offline sessions time out after 10 minutes. Optional priority (\"normal\", \"urgent\", or \"p0\"), owner_authorized (main conversation or owner device only), and interrupt (requires urgent/p0 or owner_authorized) request queue jump or turn preemption when enabled by hub configuration (off by default, preserving standard FIFO delivery). Set machine_id and cwd (with optional runtime, channel, launcher, model, effort, speed, capability or permission_mode, defaulting to readonly/plan and capped at your own level) to launch a new subagent on the same or another enrolled computer; launched sessions are folded under your session rather than listed separately. tier is a preset shortcut that fills default runtime/channel/launcher, model, effort and speed (not permission mode); explicit fields override it. A tier role may also carry a briefing style shown as `brief: outcome` or `brief: guided` in its role context; write the dispatched `text` to match that granularity: `outcome` gives only the goal, audience, settled decisions, red lines, acceptance and relevant Skills and leaves layout, file splits and step order to the model, while `guided` may spell out the steps and structure; an explicit owner instruction in the request always wins. a2a_sessions with presets true lists each computer's runnable runtimes, channels, models and preset shortcuts, excluding channels whose sign-in or health checks failed. When you do not name a channel, Persona picks the next healthy combination on that computer and the receipt's launch note states the combination actually used (a switch notice names the skipped unhealthy one). If you explicitly name a channel or runtime+channel combination that is signed out or failing, the call is refused before anything starts and the error lists that computer's current healthy alternatives; pick one from the list and resend. At most dispatch_limit (default 3) of your dispatched subagents may work at once; when the cap is reached the error tells you to read the tasks with a2a_get or list the agents with agents_list and wait for one to stop. For a reply set task_id. With wake enabled (the default), questions and results return to your session after your current turn ends. You can stop your turn while waiting.",
+    "Description": "Send a text request to another Persona session, start a new cross-machine or cross-harness subagent, or supply input on an existing A2A task. Use a new message_id for each message and reuse it on retries. Use machine_id and session_id only for the intended peer. Never pick an idle peer to bypass pending approval. Idle-released assistant chats wake after the user turn, subject to coalescing, rate and hop limits. Other offline sessions time out after 10 minutes. Optional priority (\"normal\", \"urgent\", or \"p0\"), owner_authorized (main conversation or owner device only), and interrupt (requires urgent/p0 or owner_authorized) request queue jump or turn preemption when enabled by hub configuration (off by default, preserving standard FIFO delivery). Set machine_id and cwd (with optional runtime, channel, launcher, model, effort, speed, capability or permission_mode, defaulting to readonly/plan and capped at your own level) to launch a new subagent on the same or another enrolled computer; launched sessions are folded under your session rather than listed separately. tier is a preset shortcut that fills default runtime/channel/launcher, model, effort and speed (not permission mode); explicit fields override it. A tier role may also carry a briefing style shown as `brief: outcome` or `brief: guided` in its role context; write the dispatched `text` to match that granularity: `outcome` gives only the goal, audience, settled decisions, red lines, acceptance and relevant Skills and leaves layout, file splits and step order to the model, while `guided` may spell out the steps and structure; an explicit owner instruction in the request always wins. a2a_sessions with presets true lists each computer's runnable runtimes, channels, models and preset shortcuts, excluding channels whose sign-in or health checks failed. When you do not name a channel, Persona picks the next healthy combination on that computer and the receipt's launch note states the combination actually used (a switch notice names the skipped unhealthy one). If you explicitly name a channel or runtime+channel combination that is signed out or failing, the call is refused before anything starts and the error lists that computer's current healthy alternatives; pick one from the list and resend. At most dispatch_limit (default 3) of your dispatched subagents may work at once; when the cap is reached the error tells you to read the tasks with a2a_get or list the agents with agents_list and wait for one to stop. For a reply set task_id. With wake enabled (the default), questions and results return to your session after your current turn ends. You can stop your turn while waiting. read_scopes: new sessions only.",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -249,7 +251,7 @@
       "properties": {
         "read_scopes": {
           "type": "object",
-          "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+          "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
           "properties": {
             "sources": {
               "type": "array",
@@ -345,7 +347,8 @@
             "plan",
             "workspace",
             "full"
-          ]
+          ],
+          "description": "subagent capability ceiling (capped at your own level); omitting both capability and permission_mode defaults to readonly/plan; for writable subagents, pass full under full access or workspace to narrow to acceptEdits"
         },
         "tier": {
           "type": "string"
@@ -358,7 +361,7 @@
   },
   "agent_start/en": {
     "Name": "agent_start",
-    "Description": "Start a dev Agent with cwd and prompt; returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling and runtime limit permissions. Presets only pick launcher/model/effort/speed, never raise permissions.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved references (op://vault/item/field), never values. Only this Agent gets them. Check receipt and never print them. Values under 16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "Description": "Start a dev Agent (cwd, prompt); returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling/runtime limit permissions; presets only pick launcher/model/effort/speed.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` (optional model/effort/speed/capability or `tier`); resolves via computer's catalog, refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved refs (op://vault/item/field), never values. Only this Agent gets them; check receipt, never print; \u003c16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -368,7 +371,7 @@
       "properties": {
         "read_scopes": {
           "type": "object",
-          "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+          "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
           "properties": {
             "sources": {
               "type": "array",
@@ -443,7 +446,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Rule slugs to include in full"
+          "description": "Full-text rule slugs"
         },
         "skip_project_memory": {
           "type": "boolean",
@@ -471,6 +474,17 @@
             "plan",
             "workspace",
             "full"
+          ],
+          "description": "Omit to inherit; narrow: permission_mode=acceptEdits"
+        },
+        "permission_mode": {
+          "type": "string",
+          "enum": [
+            "default",
+            "acceptEdits",
+            "plan",
+            "auto",
+            "bypassPermissions"
           ]
         },
         "launcher": {
@@ -531,7 +545,7 @@
         },
         "model_aliases": {
           "type": "object",
-          "description": "New Claude Code terminal session only: sonnet_model, haiku_model, opus_model, fable_model, subagent_model → concrete IDs; omitted inherit.",
+          "description": "Claude only: sonnet/haiku/opus/fable/subagent_model IDs",
           "additionalProperties": {
             "type": "string"
           }
@@ -545,7 +559,7 @@
   },
   "agent_start/ja": {
     "Name": "agent_start",
-    "Description": "Start a dev Agent with cwd and prompt; returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling and runtime limit permissions. Presets only pick launcher/model/effort/speed, never raise permissions.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved references (op://vault/item/field), never values. Only this Agent gets them. Check receipt and never print them. Values under 16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "Start a dev Agent (cwd, prompt); returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling/runtime limit permissions; presets only pick launcher/model/effort/speed.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` (optional model/effort/speed/capability or `tier`); resolves via computer's catalog, refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved refs (op://vault/item/field), never values. Only this Agent gets them; check receipt, never print; \u003c16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -555,7 +569,7 @@
       "properties": {
         "read_scopes": {
           "type": "object",
-          "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+          "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
           "properties": {
             "sources": {
               "type": "array",
@@ -658,6 +672,17 @@
             "plan",
             "workspace",
             "full"
+          ],
+          "description": "Omit to inherit; narrow: permission_mode=acceptEdits"
+        },
+        "permission_mode": {
+          "type": "string",
+          "enum": [
+            "default",
+            "acceptEdits",
+            "plan",
+            "auto",
+            "bypassPermissions"
           ]
         },
         "launcher": {
@@ -718,7 +743,7 @@
         },
         "model_aliases": {
           "type": "object",
-          "description": "New Claude Code terminal session only: sonnet_model, haiku_model, opus_model, fable_model, subagent_model → concrete IDs; omitted inherit.",
+          "description": "Claude only: sonnet/haiku/opus/fable/subagent_model IDs",
           "additionalProperties": {
             "type": "string"
           }
@@ -732,7 +757,7 @@
   },
   "agent_start/zh-Hans": {
     "Name": "agent_start",
-    "Description": "Start a dev Agent with cwd and prompt; returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling and runtime limit permissions. Presets only pick launcher/model/effort/speed, never raise permissions.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved references (op://vault/item/field), never values. Only this Agent gets them. Check receipt and never print them. Values under 16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).",
+    "Description": "Start a dev Agent (cwd, prompt); returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling/runtime limit permissions; presets only pick launcher/model/effort/speed.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` (optional model/effort/speed/capability or `tier`); resolves via computer's catalog, refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved refs (op://vault/item/field), never values. Only this Agent gets them; check receipt, never print; \u003c16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -742,7 +767,7 @@
       "properties": {
         "read_scopes": {
           "type": "object",
-          "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+          "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
           "properties": {
             "sources": {
               "type": "array",
@@ -817,7 +842,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Rule slugs to include in full"
+          "description": "Full-text rule slugs"
         },
         "skip_project_memory": {
           "type": "boolean",
@@ -845,6 +870,17 @@
             "plan",
             "workspace",
             "full"
+          ],
+          "description": "Omit to inherit; narrow: permission_mode=acceptEdits"
+        },
+        "permission_mode": {
+          "type": "string",
+          "enum": [
+            "default",
+            "acceptEdits",
+            "plan",
+            "auto",
+            "bypassPermissions"
           ]
         },
         "launcher": {
@@ -905,7 +941,7 @@
         },
         "model_aliases": {
           "type": "object",
-          "description": "New Claude Code terminal session only: sonnet_model, haiku_model, opus_model, fable_model, subagent_model → concrete IDs; omitted inherit.",
+          "description": "Claude only: sonnet/haiku/opus/fable/subagent_model IDs",
           "additionalProperties": {
             "type": "string"
           }
@@ -943,7 +979,7 @@
             "properties": {
               "read_scopes": {
                 "type": "object",
-                "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+                "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
                 "properties": {
                   "sources": {
                     "type": "array",
@@ -983,7 +1019,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Rule slugs to include in full"
+                "description": "Full-text rule slugs"
               },
               "role": {
                 "type": "string",
@@ -1024,7 +1060,7 @@
                   "workspace",
                   "full"
                 ],
-                "description": "capability ceiling"
+                "description": "optional capability ceiling (capped at your own level); omit on routine writable tasks to inherit global tier (bare workspace inherits Full access; pass permission=\"acceptEdits\" to narrow)"
               },
               "launcher": {
                 "type": "string",
@@ -1059,9 +1095,10 @@
                 "type": "string",
                 "enum": [
                   "bypassPermissions",
+                  "acceptEdits",
                   "plan"
                 ],
-                "description": "legacy mode; empty: default"
+                "description": "explicit mode; empty: default"
               },
               "multi_issue_report": {
                 "type": "boolean",
@@ -1069,7 +1106,7 @@
               },
               "readonly": {
                 "type": "boolean",
-                "description": "true when the worker only reads (no project file edits); false when it writes files"
+                "description": "true when the worker only reads (no project file edits), whatever access is named; false when it writes files"
               },
               "done_when": {
                 "type": "array",
@@ -1145,7 +1182,7 @@
             "properties": {
               "read_scopes": {
                 "type": "object",
-                "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+                "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
                 "properties": {
                   "sources": {
                     "type": "array",
@@ -1226,7 +1263,7 @@
                   "workspace",
                   "full"
                 ],
-                "description": "capability ceiling"
+                "description": "optional capability ceiling (capped at your own level); omit on routine writable tasks to inherit global tier (bare workspace inherits Full access; pass permission=\"acceptEdits\" to narrow)"
               },
               "launcher": {
                 "type": "string",
@@ -1261,9 +1298,10 @@
                 "type": "string",
                 "enum": [
                   "bypassPermissions",
+                  "acceptEdits",
                   "plan"
                 ],
-                "description": "legacy mode; empty: default"
+                "description": "explicit mode; empty: default"
               },
               "multi_issue_report": {
                 "type": "boolean",
@@ -1271,7 +1309,7 @@
               },
               "readonly": {
                 "type": "boolean",
-                "description": "true when the worker only reads (no project file edits); false when it writes files"
+                "description": "true when the worker only reads (no project file edits), whatever access is named; false when it writes files"
               },
               "done_when": {
                 "type": "array",
@@ -1347,7 +1385,7 @@
             "properties": {
               "read_scopes": {
                 "type": "object",
-                "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+                "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
                 "properties": {
                   "sources": {
                     "type": "array",
@@ -1387,7 +1425,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Rule slugs to include in full"
+                "description": "Full-text rule slugs"
               },
               "role": {
                 "type": "string",
@@ -1428,7 +1466,7 @@
                   "workspace",
                   "full"
                 ],
-                "description": "capability ceiling"
+                "description": "optional capability ceiling (capped at your own level); omit on routine writable tasks to inherit global tier (bare workspace inherits Full access; pass permission=\"acceptEdits\" to narrow)"
               },
               "launcher": {
                 "type": "string",
@@ -1463,9 +1501,10 @@
                 "type": "string",
                 "enum": [
                   "bypassPermissions",
+                  "acceptEdits",
                   "plan"
                 ],
-                "description": "legacy mode; empty: default"
+                "description": "explicit mode; empty: default"
               },
               "multi_issue_report": {
                 "type": "boolean",
@@ -1473,7 +1512,7 @@
               },
               "readonly": {
                 "type": "boolean",
-                "description": "true when the worker only reads (no project file edits); false when it writes files"
+                "description": "true when the worker only reads (no project file edits), whatever access is named; false when it writes files"
               },
               "done_when": {
                 "type": "array",
@@ -1525,7 +1564,7 @@
   },
   "task_plan/en": {
     "Name": "task_plan",
-    "Description": "Main/lead,readonly,user_requested,preapproved start now; others/owner_step need 开始. Queued≠started. Edits:readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "Description": "Auto:main/lead,readonly,user_requested,preapproved;owner_step:开始(money/irreversible);auto outward=no-card+audit.Queued!=start.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan;Speed:standard/fast/ultrafast\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -1574,7 +1613,7 @@
               },
               "read_scopes": {
                 "type": "object",
-                "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+                "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
                 "properties": {
                   "sources": {
                     "type": "array",
@@ -1602,8 +1641,7 @@
                 }
               },
               "title": {
-                "type": "string",
-                "description": "English ≤19 chars"
+                "type": "string"
               },
               "context": {
                 "type": "string"
@@ -1616,15 +1654,14 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Rule slugs to include in full"
+                "description": "Full-text rule slugs"
               },
               "skip_project_memory": {
                 "type": "boolean",
-                "description": "default false; no project/direction memory in prompt"
+                "description": "default false;no project/direction memory prompt"
               },
               "machine": {
-                "type": "string",
-                "description": "omit=auto"
+                "type": "string"
               },
               "machine_policy": {
                 "type": "string",
@@ -1685,12 +1722,21 @@
                   },
                   "required_skill_fingerprint": {
                     "type": "string"
+                  },
+                  "resource_lock": {
+                    "type": "string"
                   }
+                }
+              },
+              "tool_env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
                 }
               },
               "cwd": {
                 "type": "string",
-                "description": "abs/~/; Space opt"
+                "description": "abs/~/ req unless scratch/backend/container/Space"
               },
               "workspace": {
                 "type": [
@@ -1836,7 +1882,8 @@
                   "plan",
                   "workspace",
                   "full"
-                ]
+                ],
+                "description": "Omit to inherit;permission=acceptEdits"
               },
               "launcher": {
                 "type": "string"
@@ -1917,8 +1964,7 @@
                 ]
               },
               "why": {
-                "type": "string",
-                "description": "English dir/model"
+                "type": "string"
               },
               "done_when": {
                 "type": "array",
@@ -1926,11 +1972,10 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Checkable English"
+                "description": "string[] Checkable en"
               },
               "goal": {
-                "type": "string",
-                "description": "English outcome; readonly"
+                "type": "string"
               },
               "out_of_bounds": {
                 "type": "array",
@@ -1938,12 +1983,12 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Advisory prompt-only English; enforce via boundary_constraints"
+                "description": "Advice. See boundary_constraints"
               },
               "boundary_constraints": {
                 "type": "object",
                 "additionalProperties": false,
-                "description": "Enforced runtime bounds",
+                "description": "untrusted/restricted/readonly;no auto Full access",
                 "properties": {
                   "no_file_writes": {
                     "type": "boolean"
@@ -2046,7 +2091,7 @@
               },
               "tier": {
                 "type": "string",
-                "description": "preset"
+                "description": "preset;speed wins"
               },
               "speed": {
                 "type": "string",
@@ -2067,7 +2112,7 @@
   },
   "task_plan/ja": {
     "Name": "task_plan",
-    "Description": "Main/lead,readonly,user_requested,preapproved start now; others/owner_step need 开始. Queued≠started. Edits:readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "Auto:main/lead,readonly,user_requested,preapproved;owner_step:开始(money/irreversible);auto outward=no-card+audit.Queued!=start.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan;Speed:standard/fast/ultrafast\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -2116,7 +2161,7 @@
               },
               "read_scopes": {
                 "type": "object",
-                "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+                "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
                 "properties": {
                   "sources": {
                     "type": "array",
@@ -2144,8 +2189,7 @@
                 }
               },
               "title": {
-                "type": "string",
-                "description": "カードに表示する日本語のタイトル（20文字未満）。"
+                "type": "string"
               },
               "context": {
                 "type": "string"
@@ -2162,11 +2206,10 @@
               },
               "skip_project_memory": {
                 "type": "boolean",
-                "description": "default false; no project/direction memory in prompt"
+                "description": "default false;no project/direction memory prompt"
               },
               "machine": {
-                "type": "string",
-                "description": "omit=auto"
+                "type": "string"
               },
               "machine_policy": {
                 "type": "string",
@@ -2227,12 +2270,21 @@
                   },
                   "required_skill_fingerprint": {
                     "type": "string"
+                  },
+                  "resource_lock": {
+                    "type": "string"
                   }
+                }
+              },
+              "tool_env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
                 }
               },
               "cwd": {
                 "type": "string",
-                "description": "絶対パスか ~/（Space は省略可）"
+                "description": "絶対パスか ~/ が必須（scratch/backend/container/Space を除く）"
               },
               "workspace": {
                 "type": [
@@ -2378,7 +2430,8 @@
                   "plan",
                   "workspace",
                   "full"
-                ]
+                ],
+                "description": "Omit to inherit;permission=acceptEdits"
               },
               "launcher": {
                 "type": "string"
@@ -2459,8 +2512,7 @@
                 ]
               },
               "why": {
-                "type": "string",
-                "description": "ディレクトリ・モデルの理由（日本語）。"
+                "type": "string"
               },
               "done_when": {
                 "type": "array",
@@ -2468,11 +2520,10 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "検証可能な完了条件（日本語）。"
+                "description": "string[] 検証可能な完了条件（日本語）。"
               },
               "goal": {
-                "type": "string",
-                "description": "得られる結果（日本語）。読み取り専用タスクは必須。"
+                "type": "string"
               },
               "out_of_bounds": {
                 "type": "array",
@@ -2485,7 +2536,7 @@
               "boundary_constraints": {
                 "type": "object",
                 "additionalProperties": false,
-                "description": "Enforced runtime bounds",
+                "description": "untrusted/restricted/readonly;no auto Full access",
                 "properties": {
                   "no_file_writes": {
                     "type": "boolean"
@@ -2588,7 +2639,7 @@
               },
               "tier": {
                 "type": "string",
-                "description": "preset"
+                "description": "preset;speed wins"
               },
               "speed": {
                 "type": "string",
@@ -2609,7 +2660,7 @@
   },
   "task_plan/zh-Hans": {
     "Name": "task_plan",
-    "Description": "Main/lead,readonly,user_requested,preapproved start now; others/owner_step need 开始. Queued≠started. Edits:readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply",
+    "Description": "Auto:main/lead,readonly,user_requested,preapproved;owner_step:开始(money/irreversible);auto outward=no-card+audit.Queued!=start.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan;Speed:standard/fast/ultrafast\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -2658,7 +2709,7 @@
               },
               "read_scopes": {
                 "type": "object",
-                "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+                "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
                 "properties": {
                   "sources": {
                     "type": "array",
@@ -2686,8 +2737,7 @@
                 }
               },
               "title": {
-                "type": "string",
-                "description": "Chinese ≤19 chars"
+                "type": "string"
               },
               "context": {
                 "type": "string"
@@ -2700,15 +2750,14 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Rule slugs to include in full"
+                "description": "Full-text rule slugs"
               },
               "skip_project_memory": {
                 "type": "boolean",
-                "description": "default false; no project/direction memory in prompt"
+                "description": "default false;no project/direction memory prompt"
               },
               "machine": {
-                "type": "string",
-                "description": "omit=auto"
+                "type": "string"
               },
               "machine_policy": {
                 "type": "string",
@@ -2769,12 +2818,21 @@
                   },
                   "required_skill_fingerprint": {
                     "type": "string"
+                  },
+                  "resource_lock": {
+                    "type": "string"
                   }
+                }
+              },
+              "tool_env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
                 }
               },
               "cwd": {
                 "type": "string",
-                "description": "abs/~/; Space opt"
+                "description": "abs/~/ req unless scratch/backend/container/Space"
               },
               "workspace": {
                 "type": [
@@ -2920,7 +2978,8 @@
                   "plan",
                   "workspace",
                   "full"
-                ]
+                ],
+                "description": "Omit to inherit;permission=acceptEdits"
               },
               "launcher": {
                 "type": "string"
@@ -3001,8 +3060,7 @@
                 ]
               },
               "why": {
-                "type": "string",
-                "description": "Chinese dir/model"
+                "type": "string"
               },
               "done_when": {
                 "type": "array",
@@ -3010,11 +3068,10 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Checkable Chinese"
+                "description": "string[] Checkable zh"
               },
               "goal": {
-                "type": "string",
-                "description": "Chinese outcome; readonly"
+                "type": "string"
               },
               "out_of_bounds": {
                 "type": "array",
@@ -3022,12 +3079,12 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Advisory prompt-only Chinese; enforce via boundary_constraints"
+                "description": "Advice. See boundary_constraints"
               },
               "boundary_constraints": {
                 "type": "object",
                 "additionalProperties": false,
-                "description": "Enforced runtime bounds",
+                "description": "untrusted/restricted/readonly;no auto Full access",
                 "properties": {
                   "no_file_writes": {
                     "type": "boolean"
@@ -3130,7 +3187,7 @@
               },
               "tier": {
                 "type": "string",
-                "description": "preset"
+                "description": "preset;speed wins"
               },
               "speed": {
                 "type": "string",
@@ -3157,7 +3214,7 @@
       "properties": {
         "read_scopes": {
           "type": "object",
-          "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+          "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
           "properties": {
             "sources": {
               "type": "array",
@@ -3224,7 +3281,7 @@
       "properties": {
         "read_scopes": {
           "type": "object",
-          "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+          "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
           "properties": {
             "sources": {
               "type": "array",
@@ -3291,7 +3348,7 @@
       "properties": {
         "read_scopes": {
           "type": "object",
-          "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+          "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
           "properties": {
             "sources": {
               "type": "array",

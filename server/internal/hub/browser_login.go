@@ -94,7 +94,7 @@ func (h *Hub) ownerAutoEnrollStore() ownerAutoEnrollStore {
 }
 
 func (h *Hub) autoEnrollBrowserLogin(ctx context.Context, deviceID string, approver *db.DeviceToken) {
-	if h.isMember() || h.hubID() == "" || deviceID == "" || approver == nil || approver.ID == "" {
+	if h.peerComponent().IsMember() || h.hubID() == "" || deviceID == "" || approver == nil || approver.ID == "" {
 		return
 	}
 	store := h.ownerAutoEnrollStore()
@@ -175,12 +175,14 @@ func (h *Hub) browserDeps() httpauth.BrowserDeps {
 		},
 		Auth: h.auth,
 
-		AutoEnroll:    h.autoEnrollBrowserLogin,
-		ReplaceToken:  h.replaceDeviceToken,
+		AutoEnroll: h.autoEnrollBrowserLogin,
+		ReplaceToken: func(ctx context.Context, newID, kind, old string) string {
+			return h.devtok.devices.ReplaceDeviceToken(ctx, h.revocationDeps(), newID, kind, old)
+		},
 		NotifyPairing: h.notifyPairing,
 
 		IsWrite:       isWriteRequest,
-		DRQuarantined: h.drQuarantined,
+		DRQuarantined: h.admin.dr.Quarantined,
 		DRErrorCode:   func() string { return h.admin.dr.ErrorCode() },
 		QuiesceBegin:  func() bool { return h.quiesce.begin() },
 		QuiesceEnd:    func() { h.quiesce.end() },

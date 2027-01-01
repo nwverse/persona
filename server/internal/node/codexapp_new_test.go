@@ -3,67 +3,25 @@
 package node
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-type codexAppFixtureInfo fs.FileMode
-
-func (m codexAppFixtureInfo) Name() string       { return "" }
-func (m codexAppFixtureInfo) Size() int64        { return 0 }
-func (m codexAppFixtureInfo) Mode() fs.FileMode  { return fs.FileMode(m) }
-func (m codexAppFixtureInfo) ModTime() time.Time { return time.Time{} }
-func (m codexAppFixtureInfo) IsDir() bool        { return m.Mode().IsDir() }
-func (m codexAppFixtureInfo) Sys() any           { return nil }
-
-func TestCodexAppMacCLIPaths(t *testing.T) {
-	paths := []string{
-		"/Applications/Codex.app/Contents/Resources/codex",
-		"/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
-		"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
-		"/Applications/ChatGPT.app/Contents/Resources/codex",
-	}
-	executable := codexAppFixtureInfo(0o700)
-	directory := codexAppFixtureInfo(fs.ModeDir | 0o755)
-	for first := range paths {
-		stat := func(path string) (os.FileInfo, error) {
-			path = filepath.ToSlash(path)
-			if path == "/Applications/Codex.app" || path == "/Applications/ChatGPT.app" {
-				return directory, nil
-			}
-			for _, installed := range paths[first:] {
-				if path == installed {
-					return executable, nil
-				}
-			}
-			return nil, os.ErrNotExist
-		}
-		if got := codexMacCLIs(stat); len(got) == 0 || got[0] != filepath.FromSlash(paths[first]) {
-			t.Fatalf("first installed %s: got %v", paths[first], got)
-		}
-	}
-	if got := codexMacCLIs(func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }); len(got) != 0 {
-		t.Fatalf("absent bundles: %v", got)
-	}
-	if got := codexMacCLIs(func(string) (os.FileInfo, error) { return executable, nil }); len(got) != 0 {
-		t.Fatalf("a file was accepted as an app bundle: %v", got)
-	}
-}
 
 func TestCodexAppCLIPrefersBundleThenPATH(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -123,7 +81,7 @@ func TestNewAgentWithTheCodexAppLauncherStartsTheChatInTheApp(t *testing.T) {
 	if in := req["input"].([]any)[0].(map[string]any); req["threadId"] != thread || in["text"] != "Fix the CSV export\nand test it" {
 		t.Fatalf("turn %v", req)
 	}
-	if !codexDesktopChat(codexSource{home: n.codexHome(), thread: thread, path: rolloutPath(n.codexHome(), thread)}) {
+	if !(*codexRound)(nil).Chat(codexdaemon.NewSource(n.codexHome(), thread, rolloutPath(n.codexHome(), thread))) {
 		t.Fatal("not listed as one of the App's chats")
 	}
 }
@@ -142,24 +100,24 @@ func TestCodexAppSettingsChangeSupersedesPendingSetup(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, bus, _, _ := codexAppNode(t)
-			n.codices = newCodexRegistry()
-			n.configureCodex(proto.CodexConfig{LegacyHome: n.codexHome()})
-			withCodexAppModels(t, n.codexHome(), map[string]codexModelEfforts{
-				"gpt-x": {levels: []string{"low", "high"}}, "gpt-y": {levels: []string{"low", "high"}},
-				"gpt-low": {levels: []string{"low"}, def: "low"}, "gpt-plain": {},
+			resetCodexPool(n)
+			n.codexPool.Configure(proto.CodexConfig{LegacyHome: n.codexHome()})
+			withCodexAppModels(t, n, n.codexHome(), map[string]agentexec.CodexModelEfforts{
+				"gpt-x": {Levels: []string{"low", "high"}}, "gpt-y": {Levels: []string{"low", "high"}},
+				"gpt-low": {Levels: []string{"low"}, Def: "low"}, "gpt-plain": {},
 			})
 			thread := newUUID()
-			path := writeCodexAppRollout(t, n.codexHome(), thread, codexAppClient, t.TempDir())
+			path := writeCodexAppRollout(t, n.codexHome(), thread, codexdesktop.ClientName, t.TempDir())
 			bus.later = thread
-			id := n.codexPublicID(n.codexHome(), thread)
-			n.state.put(id, sessionState{Launcher: codexAppLauncher, Cwd: filepath.Dir(path),
+			id := n.codexPool.PublicID(n.codexHome(), thread)
+			recordtest.Put(n.state, id, recordtest.Row{Launcher: codexdesktop.Launcher, Cwd: filepath.Dir(path),
 				DesktopPendingModel: "gpt-x", DesktopPendingEffort: "high"})
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			err := n.codexDesktopModes(ctx, id, codexSource{home: n.codexHome(), thread: thread, path: path}, tc.model, "", tc.effort)
-			state, _ := n.state.get(id)
+			err := n.codexPool.DesktopModes(ctx, id, codexdaemon.NewSource(n.codexHome(), thread, path), tc.model, "", tc.effort)
+			state, _ := recordtest.Get(n.state, id)
 			if tc.refused {
-				if err == nil || state.DesktopPendingModel != "gpt-x" || state.DesktopPendingEffort != "high" || n.codexAppPickOf(id) != nil {
+				if err == nil || state.DesktopPendingModel != "gpt-x" || state.DesktopPendingEffort != "high" || n.settings.CodexLedger(&n.mu).Desktop(id) != (modelpool.DesktopPick{}) {
 					t.Fatalf("incompatible patch changed pending or confirmed settings: %+v, %v", state, err)
 				}
 				if len(bus.settings) != 0 {
@@ -186,7 +144,7 @@ func TestCodexAppSettingsChangeSupersedesPendingSetup(t *testing.T) {
 			if len(bus.settings) != 0 {
 				t.Fatal("first message replayed superseded settings")
 			}
-			if pick := n.codexAppPickOf(id); pick == nil || pick.model != tc.wantModel || pick.effort != tc.wantEffort {
+			if pick := n.settings.CodexLedger(&n.mu).Desktop(id); pick.Model() != tc.wantModel || pick.Effort() != tc.wantEffort {
 				t.Fatalf("first message changed the confirmed choice: %+v", pick)
 			}
 		})
@@ -195,26 +153,26 @@ func TestCodexAppSettingsChangeSupersedesPendingSetup(t *testing.T) {
 
 func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 	n, bus, seed, _ := codexAppNode(t)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{LegacyHome: n.codexHome()})
-	withCodexAppModels(t, n.codexHome(), map[string]codexModelEfforts{
-		"gpt-x": {levels: []string{"low", "high"}, def: "low"},
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: n.codexHome()})
+	withCodexAppModels(t, n, n.codexHome(), map[string]agentexec.CodexModelEfforts{
+		"gpt-x": {Levels: []string{"low", "high"}, Def: "low"},
 	})
 	var persisted []byte
-	n.state.persist = func(_ string, state sessionState) {
+	recordtest.OnSave(n.state, func(_ string, state recordtest.Row) {
 		var err error
 		persisted, err = json.Marshal(state)
 		if err != nil {
 			t.Fatal(err)
 		}
-	}
+	})
 	bus.mu.Lock()
 	bus.refuse = "thread-stream-owner-unavailable"
 	bus.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	s, err := n.newCodexAppChat(ctx, runtimeStartParams{
-		Cwd: t.TempDir(), Launcher: codexAppLauncher, Prompt: "hello", Model: "gpt-x", Effort: "high",
+		Cwd: t.TempDir(), Launcher: codexdesktop.Launcher, Prompt: "hello", Model: "gpt-x", Effort: "high",
 	}, "")
 	if s == nil {
 		t.Fatalf("settings failure lost the created session: %v", err)
@@ -224,20 +182,21 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 	if !errors.As(err, &re) || !strings.Contains(string(re.Data), `"first_message_delivered":"none"`) {
 		t.Fatalf("settings failure claimed a possible first message: %v", err)
 	}
-	if s.Model != "" || s.Effort != "" || n.codexAppPickOf(s.SessionID) != nil {
+	if s.Model != "" || s.Effort != "" || n.settings.CodexLedger(&n.mu).Desktop(s.SessionID) != (modelpool.DesktopPick{}) {
 		t.Fatalf("unconfirmed settings were reported as applied: %+v", s)
 	}
 	// The shared creation response and a node restart must keep setup intent on this native ID.
-	_, _ = n.creationResult(s, err, "", "creation", "incarnation")
-	var saved sessionState
+	_, _ = n.creationResultWithTodo(s, err, "", "creation", "incarnation", "")
+	var saved recordtest.Row
 	if err := json.Unmarshal(persisted, &saved); err != nil {
 		t.Fatal(err)
 	}
 	if saved.DesktopPendingModel != "gpt-x" || saved.DesktopPendingEffort != "high" {
 		t.Fatalf("initial setup was not persisted: %+v", saved)
 	}
-	n.state = newState()
-	n.state.merge(map[string]sessionState{s.SessionID: saved})
+	n.state = newRecords()
+	n.codexPool.Connect(n.peer, n.state, n.execution())
+	recordtest.Load(n.state, map[string]recordtest.Row{s.SessionID: saved})
 	if err := n.send(ctx, s.SessionID, "hello", nil, sendOpts{}); refusalCode(err) != "codex_refused" {
 		t.Fatalf("retry ignored the failed initial setup: %v", err)
 	}
@@ -246,7 +205,7 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 		t.Fatalf("message reached the desktop before settings were confirmed: %v", turn)
 	default:
 	}
-	if state, _ := n.state.get(s.SessionID); state.DesktopPendingModel != "gpt-x" || state.DesktopPendingEffort != "high" {
+	if state, _ := recordtest.Get(n.state, s.SessionID); state.DesktopPendingModel != "gpt-x" || state.DesktopPendingEffort != "high" {
 		t.Fatalf("failed retry erased setup intent: %+v", state)
 	}
 	bus.mu.Lock()
@@ -256,7 +215,7 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 		t.Fatalf("retry could not finish setup on the original native session: %v", err)
 	}
 	seeds := seed.seeded()
-	if len(seeds) != 1 || n.codexPublicID(n.codexHome(), seeds[0].thread) != s.SessionID {
+	if len(seeds) != 1 || n.codexPool.PublicID(n.codexHome(), seeds[0].thread) != s.SessionID {
 		t.Fatalf("retry duplicated the native session: %+v", seeds)
 	}
 	for range 3 {
@@ -278,11 +237,34 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("retry sent no first message")
 	}
-	if state, _ := n.state.get(s.SessionID); state.DesktopPendingModel != "" || state.DesktopPendingEffort != "" {
+	if state, _ := recordtest.Get(n.state, s.SessionID); state.DesktopPendingModel != "" || state.DesktopPendingEffort != "" {
 		t.Fatalf("confirmed setup was left pending: %+v", state)
 	}
-	if pick := n.codexAppPickOf(s.SessionID); pick == nil || pick.model != "gpt-x" || pick.effort != "high" {
+	if pick := n.settings.CodexLedger(&n.mu).Desktop(s.SessionID); pick.Model() != "gpt-x" || pick.Effort() != "high" {
 		t.Fatalf("confirmed settings were not exposed: %+v", pick)
+	}
+}
+
+// A confirmation for the pair read before a newer pending selection was recorded must not erase that selection. The
+// driver reads the pair first and applies settings outside the record lock, so a late answer can meet a newer row.
+func TestCodexAppConfirmationKeepsANewerPendingSelection(t *testing.T) {
+	n, _, _, _ := codexAppNode(t)
+	id := newUUID()
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: codexdesktop.Launcher, Cwd: t.TempDir(),
+		DesktopPendingModel: "gpt-y", DesktopPendingEffort: "low"})
+
+	// Late confirmation of the previous pair (gpt-x/high).
+	n.state.ConfirmDesktopPending(id, "gpt-x", "high")
+	got, _ := recordtest.Get(n.state, id)
+	if got.DesktopPendingModel != "gpt-y" || got.DesktopPendingEffort != "low" || got.DesktopSeedRetry != nil {
+		t.Fatalf("stale confirmation erased the newer selection: %+v", got)
+	}
+
+	// The confirmation matching the current pair clears it.
+	n.state.ConfirmDesktopPending(id, "gpt-y", "low")
+	got, _ = recordtest.Get(n.state, id)
+	if got.DesktopPendingModel != "" || got.DesktopPendingEffort != "" {
+		t.Fatalf("matching confirmation left the pending pair: %+v", got)
 	}
 }
 
@@ -319,7 +301,7 @@ func TestACodexAppStartRefusesWhatTheAppCannotRun(t *testing.T) {
 		{map[string]any{"cwd": dir, "launcher": "codex-app", "task_instructions": "Keep the task scope."}, "codex_needs_prompt", ""},
 		{map[string]any{"cwd": dir, "launcher": "codex-app", "prompt": "look", "permission_mode": "plan"}, "readonly_unsupported", ""},
 		{map[string]any{"cwd": filepath.Join(dir, "a", "b"), "launcher": "codex-app", "prompt": "hi"}, "", "does not exist"},
-		{map[string]any{"cwd": dir, "launcher": "codex-app", "prompt": "hi", "secret_ticket": strings.Repeat("a", 64)}, secretEnvAgentCode, ""},
+		{map[string]any{"cwd": dir, "launcher": "codex-app", "prompt": "hi", "secret_ticket": strings.Repeat("a", 64)}, "secret_env_agent", ""},
 	} {
 		_, err := startCodexApp(t, n, c.params)
 		var re *rpc.Error
@@ -342,7 +324,7 @@ func TestACodexAppStartRefusesWhatTheAppCannotRun(t *testing.T) {
 // its name runs instead. Its models are the App's; Settings › Models' Test has nothing to run; no terminal runs it.
 func TestTheCodexAppLauncherIsOfferedWhereTheAppRuns(t *testing.T) {
 	n, _, _, _ := codexAppNode(t)
-	list, added := n.withCodexAppLauncher([]proto.Launcher{{Name: "codex"}})
+	list, added := codexdesktop.OfferLauncher([]proto.Launcher{{Name: "codex"}}, n.sessionScope != nil, n.codexHome(), codexAppCLI)
 	if !added || list[1] != (proto.Launcher{Name: "codex-app", Source: "codex_app", Agent: "codex", DisplayName: "Codex App"}) {
 		t.Fatalf("list %+v", list)
 	}
@@ -366,7 +348,7 @@ func TestTheCodexAppLauncherIsOfferedWhereTheAppRuns(t *testing.T) {
 	if !n.knownLauncher(context.Background(), "codex-app") {
 		t.Fatal("not known")
 	}
-	if c := n.launcherCheck(context.Background(), "codex-app"); c.Error != codexAppCheckMsg {
+	if c := n.launcherCheckWith(context.Background(), "codex-app", launcherCheckOpts{}); c.Error != codexAppCheckMsg {
 		t.Fatalf("check %+v", c)
 	}
 	if _, err := n.runAgentInPane(context.Background(), "w1:p1", "codex-app"); !errors.Is(err, errCodexAppLauncherInTerminal) {
@@ -380,13 +362,13 @@ func TestTheCodexAppLauncherIsOfferedWhereTheAppRuns(t *testing.T) {
 	}
 	old := codexAppCLI
 	codexAppCLI = func() (string, error) { return "", errors.New("no codex") }
-	if _, added := n.withCodexAppLauncher(nil); added {
+	if _, added := codexdesktop.OfferLauncher(nil, n.sessionScope != nil, n.codexHome(), codexAppCLI); added {
 		t.Error("offered with no Codex CLI")
 	}
 	codexAppCLI = old
 	n.home = t.TempDir() // the original home still has the fake App listener
 	noFakeCodexBus(t)
-	if _, added := n.withCodexAppLauncher(nil); added {
+	if _, added := codexdesktop.OfferLauncher(nil, n.sessionScope != nil, n.codexHome(), codexAppCLI); added {
 		t.Error("offered with the App not running")
 	}
 	shellLaunchers(t, "codex-app")
@@ -399,149 +381,17 @@ func TestTheCodexAppLauncherIsOfferedWhereTheAppRuns(t *testing.T) {
 // are the App's subagents; Persona's other Codex threads (the assistant's, originator "persona") are not.
 func TestPersonasAppChatsAreTheAppsChats(t *testing.T) {
 	home, _ := startFakeCodexBus(t, "x")
-	chat := writeCodexAppRollout(t, home, "aaaaaaaa-0000-4000-8000-000000000001", codexAppClient, "/w")
+	chat := writeCodexAppRollout(t, home, "aaaaaaaa-0000-4000-8000-000000000001", codexdesktop.ClientName, "/w")
 	assistant := writeCodexAppRollout(t, home, "aaaaaaaa-0000-4000-8000-000000000002", "persona", "/w")
 	sub := filepath.Join(home, "sub.jsonl")
-	os.WriteFile(sub, []byte(`{"type":"session_meta","payload":{"originator":"`+codexAppClient+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"aaaaaaaa-0000-4000-8000-000000000001","depth":1}}}}}`+"\n"), 0o600)
-	if !codexDesktopChat(codexSource{home: home, thread: "aaaaaaaa-0000-4000-8000-000000000001", path: chat}) {
+	os.WriteFile(sub, []byte(`{"type":"session_meta","payload":{"originator":"`+codexdesktop.ClientName+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"aaaaaaaa-0000-4000-8000-000000000001","depth":1}}}}}`+"\n"), 0o600)
+	if !(*codexRound)(nil).Chat(codexdaemon.NewSource(home, "aaaaaaaa-0000-4000-8000-000000000001", chat)) {
 		t.Error("Persona's App chat is not the App's")
 	}
-	if codexDesktopChat(codexSource{home: home, thread: "aaaaaaaa-0000-4000-8000-000000000002", path: assistant}) {
+	if (*codexRound)(nil).Chat(codexdaemon.NewSource(home, "aaaaaaaa-0000-4000-8000-000000000002", assistant)) {
 		t.Error("the assistant's thread taken for the App's")
 	}
-	if o := readCodexOrigin(sub); !o.desktop || o.parent == "" || codexDesktopChat(codexSource{home: home, thread: "sub", path: sub}) {
+	if o := readCodexOriginIn(sub, nil); !o.Desktop() || o.Parent() == "" || (*codexRound)(nil).Chat(codexdaemon.NewSource(home, "sub", sub)) {
 		t.Errorf("subagent origin %+v", o)
-	}
-}
-
-// The App's codex starts the chat over stdio as Persona's App client, in its folder, and names it, which writes it; it
-// never starts a turn.
-func TestCodexAppChatStartsWithTheAppsCodexAndNoTurn(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the native Windows seed is covered by TestWindowsCodexMetadataSession")
-	}
-	bin, seen := t.TempDir(), filepath.Join(t.TempDir(), "seen")
-	cli := filepath.Join(bin, "codex")
-	// A fake app-server: answers metadata requests in order, writes what it got and where it ran.
-	script := `#!/bin/sh
-{ pwd; echo "args:$*"; echo "home:$CODEX_HOME"; } > ` + seen + `
-read l1; echo "$l1" >> ` + seen + `; printf '{"id":1,"result":{}}\n'
-read l2; echo "$l2" >> ` + seen + `
-read l3; echo "$l3" >> ` + seen + `; printf '{"id":2,"error":{"code":-32601,"message":"unknown method"}}\n'
-read l4; echo "$l4" >> ` + seen + `; printf '{"method":"thread/started","params":{}}\n{"id":3,"result":{"thread":{"id":"aaaaaaaa-0000-4000-8000-000000000111","path":"/x"}}}\n'
-read l5; echo "$l5" >> ` + seen + `; printf '{"id":4,"result":{}}\n'
-read l6
-`
-	if err := os.WriteFile(cli, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	dir, home := t.TempDir(), t.TempDir()
-	thread, err := startCodexAppChat(context.Background(), cli, home, dir, "修复导出")
-	if err != nil || thread != "aaaaaaaa-0000-4000-8000-000000000111" {
-		t.Fatalf("%q %v", thread, err)
-	}
-	b, _ := os.ReadFile(seen)
-	got := string(b)
-	real, _ := filepath.EvalSymlinks(dir)
-	if first := strings.SplitN(got, "\n", 2)[0]; first != dir && first != real {
-		t.Errorf("ran in %q", first)
-	}
-	for _, want := range []string{"args:app-server", "home:" + home, `"name":"persona_codex_app"`, `"method":"initialized"`,
-		`"method":"project/list"`, `"method":"thread/start","params":{"cwd":"` + dir + `"}`, `"method":"thread/name/set","params":{"name":"修复导出","threadId":"aaaaaaaa-0000-4000-8000-000000000111"}`} {
-		if !strings.Contains(got, want) {
-			t.Errorf("missing %s in:\n%s", want, got)
-		}
-	}
-	if strings.Contains(got, "turn/start") {
-		t.Error("a turn was started")
-	}
-}
-
-func TestCodexStdioCancellationStopsWrapperChild(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the wrapper fixture needs Unix shell and FIFO semantics")
-	}
-	home := t.TempDir()
-	cli := filepath.Join(home, "codex")
-	// The wrapper waits for a child with inherited stdout. Closing the wrapper alone cannot unblock initialize.
-	script := `#!/bin/sh
-mkfifo "$CODEX_HOME/block"
-cat "$CODEX_HOME/block" &
-printf '%s\n' "$!" > "$CODEX_HOME/child"
-wait
-`
-	if err := os.WriteFile(cli, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	finished := make(chan error, 1)
-	go func() {
-		server, err := startCodexStdio(ctx, cli, home, home)
-		if server != nil {
-			server.close()
-		}
-		finished <- err
-	}()
-	var child int
-	waitFor(t, "wrapper child to start", func() bool {
-		b, _ := os.ReadFile(filepath.Join(home, "child"))
-		child, _ = strconv.Atoi(strings.TrimSpace(string(b)))
-		return child > 0
-	})
-	t.Cleanup(func() { _ = osproc.Kill(child) })
-	cancel()
-	select {
-	case err := <-finished:
-		if err == nil {
-			t.Fatal("initialize succeeded after cancellation")
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("initialize stayed blocked on the wrapper child's stdout")
-	}
-	waitFor(t, "wrapper child to exit", func() bool { return !osproc.Alive(child) })
-}
-
-func TestCodexAppSlugIsTheTitlesASCIIWords(t *testing.T) {
-	for _, c := range []struct{ title, want string }{
-		{"Fix the CSV export!", "fix-the-csv-export"},
-		{"修复 CSV 导出的编码", "csv"},
-		{"整理周报", "chat"},
-		{strings.Repeat("abcdefghij ", 6), "abcdefghij-abcdefghij-abcdefghij"},
-	} {
-		if got := codexAppSlug(c.title); got != c.want {
-			t.Errorf("%q: %q, want %q", c.title, got, c.want)
-		}
-	}
-}
-
-type codexStdioTestInput struct{ bytes.Buffer }
-
-func (*codexStdioTestInput) Close() error { return nil }
-
-func TestCodexStdioSupportsModelListAndPreservesRPCErrors(t *testing.T) {
-	in := &codexStdioTestInput{}
-	s := &codexStdio{ctx: context.Background(), cancel: func() {}, in: in,
-		lines: bufio.NewScanner(strings.NewReader(`{"method":"thread/status","params":{}}
-{"id":99,"result":{}}
-{"id":1,"result":{"data":[{"model":"gpt-example"}],"nextCursor":null}}
-{"id":2,"error":{"code":-32601,"message":"unknown method"}}
-`))}
-	var models struct {
-		Data []struct {
-			Model string `json:"model"`
-		} `json:"data"`
-	}
-	if err := s.call(context.Background(), "model/list", map[string]any{"includeHidden": true}, &models); err != nil ||
-		len(models.Data) != 1 || models.Data[0].Model != "gpt-example" {
-		t.Fatalf("model/list = %+v, %v", models, err)
-	}
-	err := s.call(context.Background(), "project/list", map[string]any{}, nil)
-	var rpcErr *codexAppServerError
-	if !errors.As(err, &rpcErr) || rpcErr.Method != "project/list" || rpcErr.Code != -32601 {
-		t.Fatalf("lost native RPC error: %v", err)
-	}
-	if !strings.Contains(in.String(), `"method":"model/list","params":{"includeHidden":true}`) {
-		t.Fatalf("model request changed: %s", in.String())
 	}
 }

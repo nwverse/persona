@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -28,7 +31,7 @@ func parkEvidenceLedger(t *testing.T, s *Service, database *db.DB, id string) st
 	if err != nil {
 		t.Fatal(err)
 	}
-	var reviews []FeedItem
+	var reviews []assistantwire.FeedItem
 	for _, it := range feed {
 		if it.Kind == feedReview {
 			reviews = append(reviews, it)
@@ -244,7 +247,7 @@ func TestParkEvidenceReadsLegacyTypedWaitWithoutNextActor(t *testing.T) {
 func TestParkEvidenceMechanicalWaitDoesNotInventReceipt(t *testing.T) {
 	s, _, todo, c, now := mechanicalFixture(t)
 	handled, retry := s.mechanicalSignal(context.Background(),
-		superviseSignal{Todo: todo.ID, Kind: sigIdle, Machine: c.MachineID, Session: c.SessionID, Key: "turn-1"}, now)
+		supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Machine: c.MachineID, Session: c.SessionID, Key: "turn-1"}, now)
 	v := todoNow(s, todo.ID).Supervision
 	if handled || !retry.IsZero() || v.State != "" || len(v.Reviews) != 0 {
 		t.Fatalf("a PR alone silently parked the task without a contact receipt: handled=%v retry=%v ledger=%+v", handled, retry, v)
@@ -421,10 +424,10 @@ func TestAutomaticCloseoutRefusesOriginConversationEvidence(t *testing.T) {
 func TestParkEvidenceContractHint(t *testing.T) {
 	now := time.Now().UTC()
 	waitingOn := map[string]string{
-		"person_reply":   parkSomeoneElse,
-		"merge_review":   parkSomeoneElse,
-		"external_event": parkExternalEvent,
-		"watch":          parkExternalEvent,
+		"person_reply":   todobook.ParkSomeoneElse,
+		"merge_review":   todobook.ParkSomeoneElse,
+		"external_event": todobook.ParkExternalEvent,
+		"watch":          todobook.ParkExternalEvent,
 		"date":           parkDate,
 	}
 	for kind, wantWaitingOn := range waitingOn {
@@ -447,7 +450,7 @@ func TestParkEvidenceContractHint(t *testing.T) {
 		_, missing := readParkEvidence(&ParkEvidence{
 			Kind: "watch", NextActor: nextActorExternal, Target: "host", Wake: "exit",
 			URL: "https://example.org/object",
-		}, parkExternalEvent, "", now, parkDeploymentAdmission{})
+		}, todobook.ParkExternalEvent, "", now, parkDeploymentAdmission{})
 		joined := strings.Join(missing, "; ")
 		for _, want := range []string{
 			"watch must be the sole external binding",
@@ -474,7 +477,7 @@ func TestParkEvidenceContractHint(t *testing.T) {
 	})
 
 	t.Run("nil evidence lists valid kinds", func(t *testing.T) {
-		_, missing := readParkEvidence(nil, parkExternalEvent, "", now, parkDeploymentAdmission{})
+		_, missing := readParkEvidence(nil, todobook.ParkExternalEvent, "", now, parkDeploymentAdmission{})
 		joined := strings.Join(missing, "; ")
 		for _, kind := range []string{"person_reply", "merge_review", "external_event", "watch", "date"} {
 			if !strings.Contains(joined, kind) {
@@ -491,14 +494,14 @@ func TestParkEvidenceContractHint(t *testing.T) {
 				Request: "Please review", Status: "sent", SentAt: now.Add(-time.Hour),
 			},
 		}
-		_, missing := readParkEvidence(e, parkSomeoneElse, "", now, parkDeploymentAdmission{})
+		_, missing := readParkEvidence(e, todobook.ParkSomeoneElse, "", now, parkDeploymentAdmission{})
 		if len(missing) != 0 {
 			t.Fatalf("valid evidence reported missing fields: %v", missing)
 		}
 	})
 
 	t.Run("parked error keeps prefix and appends contract", func(t *testing.T) {
-		_, err := readParkInput("the task waits for a reply", "3d", parkSomeoneElse, nil, now, false, parkDeploymentAdmission{})
+		_, err := readParkInput("the task waits for a reply", "3d", todobook.ParkSomeoneElse, nil, now, false, parkDeploymentAdmission{})
 		if err == nil {
 			t.Fatal("nil evidence was accepted")
 		}

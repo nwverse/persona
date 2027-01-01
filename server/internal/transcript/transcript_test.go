@@ -229,24 +229,24 @@ func TestCompactCommandWithInstructionsIsANotice(t *testing.T) {
 		line string
 	}{
 		{
-			name: "zh-Hans managed instructions",
+			name: "zh-Hans custom instructions",
 			line: marshalLine(t, map[string]any{
 				"type": "user", "uuid": "u1", "timestamp": "2026-11-01T07:00:00Z",
-				"message": map[string]any{"role": "user", "content": command(prompts.RenderCompactInstructions("zh-Hans"))},
+				"message": map[string]any{"role": "user", "content": command("使用简体中文保留关键结论")},
 			}),
 		},
 		{
-			name: "en managed instructions",
+			name: "en custom instructions",
 			line: marshalLine(t, map[string]any{
 				"type": "user", "uuid": "u2", "timestamp": "2026-11-01T07:00:00Z",
-				"message": map[string]any{"role": "user", "content": command(prompts.RenderCompactInstructions("en"))},
+				"message": map[string]any{"role": "user", "content": command("Keep decisions and file paths")},
 			}),
 		},
 		{
-			name: "ja managed instructions",
+			name: "ja custom instructions",
 			line: marshalLine(t, map[string]any{
 				"type": "user", "uuid": "u3", "timestamp": "2026-11-01T07:00:00Z",
-				"message": map[string]any{"role": "user", "content": command(prompts.RenderCompactInstructions("ja"))},
+				"message": map[string]any{"role": "user", "content": command("重要な決定事項を日本語で残す")},
 			}),
 		},
 		{
@@ -257,7 +257,7 @@ func TestCompactCommandWithInstructionsIsANotice(t *testing.T) {
 					"role": "user",
 					"content": []map[string]any{
 						{"type": "text", "text": "<persona-context>\nsnapshot\n</persona-context>"},
-						{"type": "text", "text": command(prompts.RenderCompactInstructions("zh-Hans"))},
+						{"type": "text", "text": command("使用简体中文保留关键结论")},
 					},
 				},
 			}),
@@ -736,6 +736,22 @@ func TestQueueOperationPopOne(t *testing.T) {
 	ParseLine(7, []byte(`{"type":"queue-operation","operation":"popOne","content":"missing"}`), &m)
 	if len(m.Queue) != 0 {
 		t.Fatalf("queue after popOne on empty queue = %v", m.Queue)
+	}
+}
+
+func TestQueueOperationsHideStructuredSupervisionButKeepRealOrder(t *testing.T) {
+	var m Meta
+	supervision := prompts.RelayMessageText("supervision digest", &proto.MessageSource{Kind: proto.SourceSupervision}, "relay-q1")
+	for i, content := range []string{supervision, "user A", "user B"} {
+		line, _ := json.Marshal(map[string]any{"type": "queue-operation", "operation": "enqueue", "content": content})
+		ParseLine(i+1, line, &m)
+	}
+	if !slices.Equal(m.Queue, []string{"user A", "user B"}) || m.QueuedInternal() != 1 {
+		t.Fatalf("visible=%q internal=%d", m.Queue, m.QueuedInternal())
+	}
+	ParseLine(4, []byte(`{"type":"queue-operation","operation":"dequeue"}`), &m)
+	if !slices.Equal(m.Queue, []string{"user A", "user B"}) || m.QueuedInternal() != 0 || len(m.queued) != 2 {
+		t.Fatalf("after internal dequeue visible=%q internal=%d real=%d", m.Queue, m.QueuedInternal(), len(m.queued))
 	}
 }
 

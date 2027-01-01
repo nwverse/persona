@@ -8,14 +8,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // githubIssueItem is a Needs you comment on issue example/project#12, as the GitHub connector files it.
-func githubIssueItem(id string) *InboxItem {
-	return &InboxItem{ID: id, Source: "github", Kind: KindMention, Tier: TierAction, Title: "Panes stay idle through a running turn",
+func githubIssueItem(id string) *record.InboxItem {
+	return &record.InboxItem{ID: id, Source: "github", Kind: KindMention, Tier: record.TierAction, Title: "Panes stay idle through a running turn",
 		Sender: "reporter", Preview: "Still shows a grey dot while the agent works",
 		Context: "reporter: Still shows a grey dot while the agent works", Last: "12", TriagedAt: "12", UpdatedAt: time.Now(),
 		Connector: &InboxConnector{Thread: "example/project#12", URL: "https://github.com/example/project/issues/12",
@@ -55,17 +57,17 @@ func TestInboxJudgeGitHubItemNeedsItsRepository(t *testing.T) {
 			model, calls := captureModel(t, reply)
 			h.in.setModel(model)
 			it := githubIssueItem("github:issue12")
-			h.Service.inbox.mu.Lock()
-			h.Service.inbox.items[it.ID] = it
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Hold()
+			h.Service.inbox.look().Items()[it.ID] = it
+			h.Service.inbox.Release()
 			h.Service.handPass(ctx)
 			got := calls()
-			h.Service.inbox.mu.Lock()
+			h.Service.inbox.Hold()
 			linked := ""
 			if it.Agent != nil {
 				linked = it.Agent.TodoID
 			}
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Release()
 			if !named {
 				if len(got) != 0 || linked != "" {
 					t.Fatalf("judge calls=%d linked=%q: a task that never names the repository was offered", len(got), linked)
@@ -102,10 +104,10 @@ func TestInboxJudgeNeedsEvidence(t *testing.T) {
 			h := agentHub(t)
 			h.in.setModel(fakeModel(t, `{"task_id":"todo_1","evidence":"`+c.evidence+`"}`))
 			it := actionItem("lark:f1:12", time.Now())
-			it.Agent = &InboxAgent{State: AgentQueued}
-			h.Service.inbox.mu.Lock()
-			h.Service.inbox.items[it.ID] = it
-			h.Service.inbox.mu.Unlock()
+			it.Agent = &record.InboxAgent{State: record.AgentQueued}
+			h.Service.inbox.Hold()
+			h.Service.inbox.look().Items()[it.ID] = it
+			h.Service.inbox.Release()
 			if got := h.Service.linkTask(ctx, it, []prompts.InboxTask{task}); got != c.linked || it.Agent.TodoID != "" {
 				t.Fatalf("linked=%v (%q), want %v (TodoID empty)", got, it.Agent.TodoID, c.linked)
 			}
@@ -130,10 +132,10 @@ func TestInboxJudgeThreadNarrowsCandidates(t *testing.T) {
 			it := actionItem("larkcli:thread", time.Now())
 			it.Connector = &InboxConnector{Thread: "larkcli:chat:oc_chat456:thread:omt_thread123",
 				Tags: []connector.Tag{{Key: "chat", Value: "oc_chat456", Name: "Group"}}}
-			it.Agent = &InboxAgent{State: AgentQueued}
-			h.Service.inbox.mu.Lock()
-			h.Service.inbox.items[it.ID] = it
-			h.Service.inbox.mu.Unlock()
+			it.Agent = &record.InboxAgent{State: record.AgentQueued}
+			h.Service.inbox.Hold()
+			h.Service.inbox.look().Items()[it.ID] = it
+			h.Service.inbox.Release()
 			if !h.Service.linkTask(ctx, it, h.Service.activeTasks(ctx)) || it.Agent.TodoID != "" {
 				t.Fatalf("not suggested cleanly: %+v", it.Agent)
 			}
@@ -158,14 +160,14 @@ func TestInboxStaleGitHubLinkIsCleared(t *testing.T) {
 		t.Fatal(err)
 	}
 	stale, kept := githubIssueItem("github:stale"), githubIssueItem("github:kept")
-	stale.Agent, kept.Agent = &InboxAgent{State: AgentSkipped, TodoID: wrong.ID}, &InboxAgent{State: AgentSkipped, TodoID: right.ID}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[stale.ID], h.Service.inbox.items[kept.ID] = stale, kept
-	h.Service.inbox.mu.Unlock()
+	stale.Agent, kept.Agent = &record.InboxAgent{State: record.AgentSkipped, TodoID: wrong.ID}, &record.InboxAgent{State: record.AgentSkipped, TodoID: right.ID}
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[stale.ID], h.Service.inbox.look().Items()[kept.ID] = stale, kept
+	h.Service.inbox.Release()
 	h.Service.linkInboxTaskURLs(ctx)
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	staleID, keptID := stale.Agent.TodoID, kept.Agent.TodoID
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if staleID != "" || keptID != right.ID {
 		t.Fatalf("stale=%q kept=%q", staleID, keptID)
 	}
@@ -175,8 +177,9 @@ func TestInboxStaleGitHubLinkIsCleared(t *testing.T) {
 }
 
 func TestInboxScopeOf(t *testing.T) {
-	if sc := inboxScopeOf(&InboxItem{Source: "github", Connector: &InboxConnector{Tags: []connector.Tag{{Key: "repo", Value: "Example/Project"}}}}); sc.repo != "example/project" || len(sc.keys) != 0 || len(inboxScopeOf(&InboxItem{}).keys) != 0 {
-		t.Errorf("repo tag: %+v", sc) // the cases are with taskapp.ResolveInboxScope
+	repo, keys := inboxlink.Scope(&record.InboxItem{Source: "github", Connector: &InboxConnector{Tags: []connector.Tag{{Key: "repo", Value: "Example/Project"}}}})
+	if _, none := inboxlink.Scope(&record.InboxItem{}); repo != "example/project" || len(keys) != 0 || len(none) != 0 {
+		t.Errorf("repo tag: %s %v", repo, keys) // the cases are with taskapp.ResolveInboxScope
 	}
 	if !taskOfRepo(Todo{Agents: []TodoAgent{{Cwd: "/home/u/src/project-fix-12"}}}, "example/project") || taskOfRepo(Todo{Agents: []TodoAgent{{Cwd: "/home/u/src/other"}}}, "example/project") {
 		t.Error("taskOfRepo by working directory")

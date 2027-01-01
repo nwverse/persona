@@ -2,12 +2,15 @@ package assistant
 
 import (
 	"cmp"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -61,7 +64,7 @@ const (
 	triageShelveAfter = 48 * time.Hour
 	// triageJustDoneFor: a concern's fresh report is Just finished for this long unless seen; earlier, Done.
 	triageJustDoneFor = 24 * time.Hour
-	// triageLimitGrace: how long past its reset a usage-limit wait still counts (limitResumeGrace, the web's GRACE_MS).
+	// triageLimitGrace: how long past its reset a usage-limit wait still counts (limitwait.LimitResumeGrace, the web's GRACE_MS).
 	triageLimitGrace = 10 * time.Minute
 )
 
@@ -85,21 +88,6 @@ func triageAgents(t Todo) []TodoAgent {
 		}
 	}
 	return out
-}
-
-// triageStateOf is a session's state as the apps read it (the web's stateOf).
-func triageStateOf(s proto.Session) string {
-	switch {
-	case s.State != "":
-		return s.State
-	case s.Status == proto.StatusOffline:
-		return "offline"
-	case s.Status == proto.StatusWorking:
-		return proto.StateWorking
-	case s.Status == proto.StatusBlocked || s.PendingInteractions > 0:
-		return proto.StateNeedsYou
-	}
-	return proto.StateIdle
 }
 
 // triageStopped: stopped the way an interrupted turn is, unread or idle (the web's usage-limit.ts stopped).
@@ -131,20 +119,8 @@ func triageInterrupted(s proto.Session, now time.Time) bool {
 	if s.TurnError == "" || (s.Work != nil && s.Work.Deferred) || triageUsageLimit(s, now) {
 		return false
 	}
-	st := triageStateOf(s)
+	st := todoruntime.ShownState(s)
 	return st == proto.StateUnread || st == proto.StateIdle
-}
-
-// triageAgentWaits: its turn ended and something brings it back (the web's agentWaits, the hub's agentWaits with the
-// apps' reading of the state).
-func triageAgentWaits(s proto.Session) bool {
-	st := triageStateOf(s)
-	if st == proto.StateWorking {
-		return s.BackgroundWorking
-	}
-	w := s.Work
-	return st != proto.StateNeedsYou && st != proto.StateUnread && w != nil && w.Phase == proto.WorkBlocked &&
-		(w.On == proto.WaitAgent || w.On == proto.WaitExternal || w.On == proto.WaitTransient)
 }
 
 // triageStatus is the to-do's status as the apps work it out (the web's todoStatus): failed, done, needs_you,
@@ -180,12 +156,12 @@ func triageStatus(t Todo, look triageLookup, now time.Time) string {
 		}
 		st := "offline"
 		if found {
-			st = triageStateOf(s)
+			st = todoruntime.ShownState(s)
 		}
 		if st == proto.StateNeedsYou {
 			return "needs_you"
 		}
-		waits := found && triageAgentWaits(s) && !(s.Work != nil &&
+		waits := found && todoruntime.AgentWaits(s) && !(s.Work != nil &&
 			agentdelivery.IsZombieRuntimeExternalWait(*s.Work, t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil))
 		switch {
 		case found && triageUsageLimit(s, now):
@@ -232,7 +208,7 @@ func triageLatestReview(v *Supervision) *TaskReview {
 // acceptanceStands, the SOP's "Accepted tasks").
 func acceptanceStands(t Todo) bool {
 	r := triageLatestReview(t.Supervision)
-	return t.Supervision != nil && t.Supervision.State == reviewAccepted && r != nil && r.Verdict == reviewAccepted
+	return t.Supervision != nil && t.Supervision.State == todobook.ReviewAccepted && r != nil && r.Verdict == todobook.ReviewAccepted
 }
 
 // triageReviewState is the current review for the task list. A decision from before reopening stays in history;
@@ -245,15 +221,15 @@ func triageReviewState(t Todo) string {
 		return ""
 	}
 	st := t.Supervision.State
-	if st == reviewNeedsUser && t.ReopenedAt != nil {
+	if st == todobook.ReviewNeedsUser && t.ReopenedAt != nil {
 		if r := triageLatestReview(t.Supervision); r == nil || r.At.Before(*t.ReopenedAt) {
 			return "" // the previous round's decision stays in review history
 		}
 	}
-	if st == reviewUserCheck && t.DoneAt != nil {
-		return reviewAccepted
+	if st == todobook.ReviewUserCheck && t.DoneAt != nil {
+		return todobook.ReviewAccepted
 	}
-	if t.DoneAt == nil && (st == reviewAccepted && !acceptanceStands(t) || st == reviewCancelled) {
+	if t.DoneAt == nil && (st == todobook.ReviewAccepted && !acceptanceStands(t) || st == todobook.ReviewCancelled) {
 		return ""
 	}
 	return st
@@ -317,12 +293,12 @@ func triageNormalizePRURL(raw string) string { return taskapp.NormalizePRURL(raw
 
 // triageOpenPRs are t's PRs with a fresh observation saying open and non-draft: its current PR first, then its earlier
 // ones newest first (#7935). Stale, absent or mismatched facts count for nothing.
-func triageOpenPRs(t Todo, now time.Time) []TodoPRStatus {
-	fresh := func(f TodoPRStatus) bool {
+func triageOpenPRs(t Todo, now time.Time) []stages.TodoPRStatus {
+	fresh := func(f stages.TodoPRStatus) bool {
 		age := now.Sub(f.CheckedAt)
 		return f.State == "open" && !f.Draft && !f.CheckedAt.IsZero() && age >= 0 && age <= triagePRStatusFreshFor
 	}
-	var out []TodoPRStatus
+	var out []stages.TodoPRStatus
 	if f := t.PRStatus; f != nil && t.PRURL != "" && triageNormalizePRURL(t.PRURL) == triageNormalizePRURL(f.URL) && fresh(*f) {
 		out = append(out, *f)
 	}
@@ -336,7 +312,7 @@ func triageOpenPRs(t Todo, now time.Time) []TodoPRStatus {
 
 // openPRSnapshotState maps fresh open non-draft PR facts (or a non-draft target repo gate) to a snapshot status key.
 // Empty when no open non-draft PR applies.
-func openPRSnapshotState(prs []TodoPRStatus, gate *assistantwire.RepoGate) string {
+func openPRSnapshotState(prs []stages.TodoPRStatus, gate *assistantwire.RepoGate) string {
 	if len(prs) > 0 {
 		for _, p := range prs {
 			if p.Conflicts {
@@ -398,7 +374,7 @@ func triageWaitingForMerge(t listedTodo, status string, now time.Time) bool {
 	if status == "failed" || status == "needs_you" || status == "interrupted" || status == "working" || status == "waiting" {
 		return false
 	}
-	if !t.decisionHidden() && (triageReviewState(t.Todo) == reviewNeedsUser || triageReviewState(t.Todo) == reviewUserCheck || t.Ask != nil && (t.Ask.Outcome == outcomeDecide || t.Ask.Outcome == outcomeCannot)) {
+	if !t.decisionHidden() && (triageReviewState(t.Todo) == todobook.ReviewNeedsUser || triageReviewState(t.Todo) == todobook.ReviewUserCheck || t.Ask != nil && (t.Ask.Outcome == acceptance.OutcomeDecide || t.Ask.Outcome == acceptance.OutcomeCannot)) {
 		return false
 	}
 	return true
@@ -467,10 +443,10 @@ func triageTodo(t listedTodo, look triageLookup, now, restoredAt time.Time, loc 
 	// An open concern closes only with the secretary's report: nothing else files it with the finished ones.
 	concern := t.Kind == db.KindConcern && t.DoneAt == nil
 	// rule 8's signals: a turn nobody has seen, a review not done yet, an ask that says done / please verify
-	finished := status == "unread" || review == reviewPending || ask != nil && (ask.Outcome == "" || ask.Outcome == outcomeDone)
-	acceptanceRequired := review == reviewPending || t.Supervision != nil && t.Supervision.Supervisor != ""
+	finished := status == "unread" || review == todobook.ReviewPending || ask != nil && (ask.Outcome == "" || ask.Outcome == acceptance.OutcomeDone)
+	acceptanceRequired := review == todobook.ReviewPending || t.Supervision != nil && t.Supervision.Supervisor != ""
 	// accepted or delivered work keeps its finished semantics whatever its PR facts say (#7614, #5732)
-	settled := !concern && (acceptanceStands(t.Todo) || t.Delivery != nil && t.Delivery.State == deliveryLive)
+	settled := !concern && (acceptanceStands(t.Todo) || t.Delivery != nil && t.Delivery.State == stages.DeliveryLive)
 
 	switch {
 	case t.Cancelled():
@@ -488,16 +464,16 @@ func triageTodo(t listedTodo, look triageLookup, now, restoredAt time.Time, loc 
 		return at(triageDone, ruleFailedStart)
 	case status == "needs_you" || status == "interrupted":
 		return at(triageWaiting, ruleAgentAsks)
-	case t.DoneAt == nil && (t.Delivery.waitsForOwner() ||
-		!t.decisionHidden() && (review == reviewUserCheck || review == reviewNeedsUser || ask != nil && (ask.Outcome == outcomeDecide || ask.Outcome == outcomeCannot))):
+	case t.DoneAt == nil && (t.Delivery.WaitsForOwner() ||
+		!t.decisionHidden() && (review == todobook.ReviewUserCheck || review == todobook.ReviewNeedsUser || ask != nil && (ask.Outcome == acceptance.OutcomeDecide || ask.Outcome == acceptance.OutcomeCannot))):
 		return at(triageWaiting, ruleOwnerDecides)
-	case t.DoneAt == nil && review == reviewParked && triageExecuting(t.Todo, look):
+	case t.DoneAt == nil && review == todobook.ReviewParked && triageExecuting(t.Todo, look):
 		return at(triageWorking, ruleAgentRunning)
-	case !settled && !(finished && (!seen(last) || acceptanceRequired) && review != reviewParked) && triageWaitingForMerge(t, status, now):
+	case !settled && !(finished && (!seen(last) || acceptanceRequired) && review != todobook.ReviewParked) && triageWaitingForMerge(t, status, now):
 		// rule 9 after rule 8: a turn or review nobody has looked at stays Just finished even with its PR open. A parked
 		// hold is its supervisor's reading of the latest turn, so an agent session left unread does not hide its PR.
 		return at(triagePR, rulePROpen)
-	case t.DoneAt == nil && review == reviewParked:
+	case t.DoneAt == nil && review == todobook.ReviewParked:
 		// Generic external waiting is not execution and cannot hide an explicit supervisor hold.
 		return at(triagePR, ruleParked)
 	case status == "working" || status == "waiting":
@@ -507,7 +483,7 @@ func triageTodo(t listedTodo, look triageLookup, now, restoredAt time.Time, loc 
 		return at(cond(t.Kind == db.KindConcern && fresh(*t.DoneAt), triageJustDone, triageDone), ruleClosed)
 	case !concern && acceptanceStands(t.Todo):
 		return at(triageDone, ruleAccepted)
-	case !concern && t.Delivery != nil && t.Delivery.State == deliveryLive:
+	case !concern && t.Delivery != nil && t.Delivery.State == stages.DeliveryLive:
 		// Live is delivery, not acceptance. Until a review or the owner closes it, it stays open and awaiting review (#5732).
 		return at(triageJustDone, ruleFinishedUnseen)
 	case finished && (!seen(last) || acceptanceRequired):

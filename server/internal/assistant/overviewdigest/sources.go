@@ -2,6 +2,8 @@ package overviewdigest
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -67,6 +69,67 @@ func ApplyLifecycleRows(ctx context.Context, reader LifecycleReader, sinks map[s
 		if sink, ok := sinks[id]; ok {
 			sink.SetLifecycleSignals(signal.state, signal.reviewAt, signal.expiresAt, signal.lastReviewedAt)
 		}
+	}
+}
+
+// ApplySelectedLifecycleRows preserves decision freshness on partial reads
+// without loading every open task for a recount or a single task detail.
+func ApplySelectedLifecycleRows(ctx context.Context, reader LifecycleReader, sinks map[string]LifecycleSink, selected map[string]bool) {
+	scoped, ok := reader.(interface {
+		ListOpenTodoLifecycleByID(context.Context, []string) ([]db.TodoLifecycleColumns, error)
+	})
+	if !ok || selected == nil {
+		ApplyLifecycleRows(ctx, reader, sinks)
+		return
+	}
+	if len(sinks) == 0 {
+		return
+	}
+	rows, err := scoped.ListOpenTodoLifecycleByID(ctx, slices.Collect(maps.Keys(sinks)))
+	if err != nil {
+		return
+	}
+	for _, r := range rows {
+		if sink := sinks[r.ID]; sink != nil {
+			sink.SetLifecycleSignals(r.LifecycleState, r.ReviewAt, r.ExpiresAt, r.LastReviewedAt)
+		}
+	}
+}
+
+// HydrateDecisionFreshness loads persisted lifecycle signals when reader is non-nil and derives the
+// server-owned Freshness, FreshnessReason and FreshnessCheckedAt fields for each open row that waits
+// on an owner decision. Shared by to-do list reads and the direction tree so both apply one split.
+func HydrateDecisionFreshness(
+	ctx context.Context,
+	reader LifecycleReader,
+	selected map[string]bool,
+	now time.Time,
+	count int,
+	row func(i int) (id string, open bool, lifecycle *assistantwire.TodoLifecycle, check assistantwire.DecisionCheck, since time.Time, waiting bool),
+) {
+	if count == 0 {
+		return
+	}
+	if reader != nil {
+		sinks := make(map[string]LifecycleSink, count)
+		for i := range count {
+			id, open, lc, _, _, _ := row(i)
+			if open && lc != nil {
+				sinks[id] = lc
+			}
+		}
+		if len(sinks) > 0 {
+			ApplySelectedLifecycleRows(ctx, reader, sinks, selected)
+		}
+	}
+	nowUTC := now.UTC()
+	for i := range count {
+		_, open, lc, check, since, waiting := row(i)
+		if !open || lc == nil || !waiting {
+			continue
+		}
+		lc.Freshness, lc.FreshnessReason = check.DecisionFreshness(lc.LifecycleState, lc.ExpiresAt, since, true, nowUTC)
+		lc.FreshnessCheckedAt = check.CheckedAt(lc.FreshnessReason)
 	}
 }
 

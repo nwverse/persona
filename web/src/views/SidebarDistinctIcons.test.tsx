@@ -8,6 +8,7 @@
 // glyph an extension's page can name: an extension may name any icon of the vocabulary for its nav_page. Every
 // History row, the sidebar's (in either place) and the phone's Agents page's, draws HISTORY_ICON. The pages used now and
 // then (Scheduled tasks, Knowledge, Machines, Settings) are rows of the head's assistant menu, so their glyphs are read there.
+import { showFullSidebar } from "../test/placed-entries";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -38,6 +39,7 @@ import { connectModuleHub } from "../core/module-host";
 import { optInModuleFeatures } from "../test/opt-in-modules";
 import type { Session } from "../lib/types";
 import { Icon, type IconName } from "../ui/icons";
+import { resetLocalEnabledNavPages, restoreLocalEnabledNavPages } from "../lib/sidebar-display";
 import { navIcon } from "./extensions/ExtensionSlots";
 import { NEW_ICON_GLYPH } from "./extensions/icon-map";
 import { ROW_ICON } from "./extensions/ViewBody";
@@ -139,7 +141,10 @@ function clashes(entries: Record<string, string | undefined>) {
 }
 
 beforeEach(() => {
+  showFullSidebar();
   localStorage.clear();
+  resetLocalEnabledNavPages();
+  restoreLocalEnabledNavPages(["home", "inbox", "messages", "starred", "workspace-board", "todos", "review-center", "tasks", "routines", "kb", "machines", "published", "settings", ...MODULE_PAGES]);
   localStorage.setItem("messages.home", "1"); // Messages shows in the sidebar once this browser turned it on
   localStorage.setItem("fold:pages:more", "0"); // More open, so the pages waiting under it are drawn, in the list and on the rail
   reset();

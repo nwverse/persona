@@ -31,6 +31,31 @@ func BackgroundRunning(session proto.Session) bool {
 	return false
 }
 
+// LiveBackgroundWork reports whether session has active, non-stalled background work
+// (a running subagent or workflow, a non-shell blocking background task such as a monitor,
+// or a blocking shell without a stall onset).
+func LiveBackgroundWork(session proto.Session) bool {
+	for _, agent := range session.Subagents {
+		if agent.Running {
+			return true
+		}
+	}
+	for _, workflow := range session.Workflows {
+		if workflow.Running {
+			return true
+		}
+	}
+	for task := range session.BlockingBackground() {
+		if task.EndedAt != nil || task.Status != "" {
+			continue
+		}
+		if task.Kind != proto.BackgroundTaskKindShell || session.BackgroundStalledSince == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // SessionActive reports observed current work, never mere session existence or an unreleased to-do link.
 func SessionActive(session proto.Session) bool {
 	state := session.State
@@ -102,7 +127,7 @@ func CleanlyStopped(c proto.Session) bool {
 	return (c.State == proto.StateIdle || c.State == proto.StateUnread) &&
 		(c.Status == proto.StatusIdle || c.Status == proto.StatusDone) &&
 		!c.Starting && c.PendingInteractions == 0 && !c.AwaitsReply &&
-		len(c.Queued) == 0 && c.Loop == nil && !c.TurnErrorResumes &&
+		!proto.HasQueuedInput(c) && c.Loop == nil && !c.TurnErrorResumes &&
 		!c.BackgroundWorking && !c.BackgroundWaiting && !BackgroundRunning(c) &&
 		(w == nil || w.Phase != proto.WorkBlocked && w.InteractionID == "" && w.WakeAt.IsZero())
 }
@@ -146,8 +171,16 @@ func AgyTerminalSession(c proto.Session) bool {
 }
 
 // UnverifiedAgyTurn reports a terminal-hosted Antigravity session whose active turn is not yet natively verified.
+// Active, non-stalled background work is natively evidenced from the transcript or companion rather than an
+// unverified terminal status, so a session kept working by live background work is not masked as unknown.
 func UnverifiedAgyTurn(c proto.Session) bool {
-	return AgyTerminalSession(c) && !c.NativeTurnVerified && (c.State == proto.StateWorking || c.State == proto.StateUnread)
+	if !AgyTerminalSession(c) || c.NativeTurnVerified {
+		return false
+	}
+	if c.State == proto.StateWorking && (c.BackgroundWorking || LiveBackgroundWork(c)) {
+		return false
+	}
+	return c.State == proto.StateWorking || c.State == proto.StateUnread
 }
 
 // AgentsListState is c's state as agents_list filters and sorts it: a silentRow or upstreamRow is
@@ -196,4 +229,31 @@ func AgentsListCardLine(delegating bool, text string) string {
 		return "    由督办审核中（非等你）：" + text + "\n" // i18n-ignore: agents_list output for the model
 	}
 	return "    等你：" + text + "\n" // i18n-ignore: agents_list output for the model
+}
+
+// ShownState is a session's state as the apps read it (the web's stateOf).
+func ShownState(s proto.Session) string {
+	switch {
+	case s.State != "":
+		return s.State
+	case s.Status == proto.StatusOffline:
+		return "offline"
+	case s.Status == proto.StatusWorking:
+		return proto.StateWorking
+	case s.Status == proto.StatusBlocked || s.PendingInteractions > 0:
+		return proto.StateNeedsYou
+	}
+	return proto.StateIdle
+}
+
+// AgentWaits: its turn ended and something brings it back (the web's agentWaits, the hub's agentWaits with the
+// apps' reading of the state).
+func AgentWaits(s proto.Session) bool {
+	st := ShownState(s)
+	if st == proto.StateWorking {
+		return s.BackgroundWorking
+	}
+	w := s.Work
+	return st != proto.StateNeedsYou && st != proto.StateUnread && w != nil && w.Phase == proto.WorkBlocked &&
+		(w.On == proto.WaitAgent || w.On == proto.WaitExternal || w.On == proto.WaitTransient)
 }

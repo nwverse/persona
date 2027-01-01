@@ -14,7 +14,7 @@ import { describe, expect, it } from "vitest";
 import { standalonePages } from "../../startup-preload";
 
 /** The most names "later" may hold: lower it when the list shrinks, never raise it. */
-const LATER_MOST = 66;
+const LATER_MOST = 64;
 
 const SRC = fileURLToPath(new URL("../../", import.meta.url));
 const ROOTS = [
@@ -26,7 +26,7 @@ const ROOTS = [
 const NOT_DRAWN = [
   "ui/icon-library/", "ui/icons.tsx", "admin/icons.tsx",
   "views/extensions/icon-map.ts", "lib/extension-ui-slots.ts", "lib/extension-wire.ts", "lib/extension-ui.ts",
-  "lib/router.ts", "lib/shortcuts.ts", "lib/tracks.ts",
+  "lib/router.ts", "lib/persona-nav.ts", "lib/shortcuts.ts", "lib/tracks.ts",
 ];
 
 type Meta = { name: string; aliases: string[] };

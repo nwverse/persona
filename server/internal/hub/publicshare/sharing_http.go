@@ -164,7 +164,7 @@ func (h *Sharing) forwardShareManagement(w http.ResponseWriter, r *http.Request)
 			fence.CheckSoleOwner = true
 		}
 	}
-	c, release, status, code, retryAfter := h.host.AdmitShareManagement(ctx, r, fence)
+	c, release, status, code, retryAfter := h.admitShareManagement(ctx, r, fence)
 	if code != "" {
 		if retryAfter != "" {
 			w.Header().Set("Retry-After", retryAfter)
@@ -253,7 +253,7 @@ func (h *Sharing) forwardShareManagement(w http.ResponseWriter, r *http.Request)
 	}
 	var a *devicewire.ShareAuthority
 	if machine != "" {
-		_, authority, routeStatus, routeCode := h.host.ResolveMachineShareRoute(ctx, MachineRouteRequest{
+		_, authority, routeStatus, routeCode := h.resolveMachineShareRoute(ctx, MachineRouteRequest{
 			Machine:         machine,
 			Session:         r.PathValue("sid"),
 			ExpectedManager: id,
@@ -324,7 +324,7 @@ func (h *Sharing) shareRelay(w http.ResponseWriter, r *http.Request, id string, 
 			return
 		}
 		if res.ShareAuthority != nil {
-			if !h.host.VerifyShareResponseAuthority(r.Context(), id, a, *res.ShareAuthority) {
+			if !h.verifyShareResponseAuthority(r.Context(), id, a, *res.ShareAuthority) {
 				if public {
 					ShareNotFound(w)
 				} else {
@@ -364,7 +364,7 @@ func (h *Sharing) shareRelay(w http.ResponseWriter, r *http.Request, id string, 
 			Code string `json:"code"`
 		}
 		_ = json.Unmarshal(res.Body, &e)
-		allowed := map[string]bool{"share_changed": true, "revision_conflict": true, "creation_already_committed": true, "idempotency_conflict": true, "owner_enrollment_required": true, "ownership_unbound": true, "manager_owner_unbound": true, "empty_after_filter": true, "conversation_cleared": true, "conversation_archived": true, "snapshot_changed": true, "preview_required": true, "preview_changed": true, "public_origin_unavailable": true, "insecure_transport_ack_required": true, "invalid_request": true, "invalid_selection": true, "invalid_expiry": true, "source_limit": true, "source_incomplete": true, "source_unsupported": true, "source_changed": true, "member_hub": true, "share_limit": true, "not_found": true, "authority_unavailable": true, "inspection_changed": true, "ownership_conflict": true, proto.CodeNodeOutdated: true, devicewire.CodeMachineOffline: true, "mesh_machine_unsupported": true, "manager_unsupported": true}
+		allowed := map[string]bool{"share_changed": true, "revision_conflict": true, "creation_already_committed": true, "idempotency_conflict": true, "owner_enrollment_required": true, "ownership_unbound": true, "manager_owner_unbound": true, "empty_after_filter": true, "conversation_cleared": true, "conversation_archived": true, "snapshot_changed": true, "preview_required": true, "preview_changed": true, "public_origin_unavailable": true, "insecure_transport_ack_required": true, "invalid_request": true, "invalid_selection": true, "invalid_expiry": true, "source_limit": true, "source_incomplete": true, "source_unsupported": true, "source_changed": true, "member_hub": true, "share_limit": true, "not_found": true, "authority_unavailable": true, "inspection_changed": true, "ownership_conflict": true, proto.CodeNodeOutdated: true, devicewire.CodeMachineOffline: true, devicewire.CodeDeadline: true, devicewire.CodeNodeReconnecting: true, "mesh_machine_unsupported": true, "manager_unsupported": true}
 		if !allowed[e.Code] {
 			e.Code = "authority_unavailable"
 		}
@@ -405,7 +405,7 @@ func (h *Sharing) forwardSharePublic(w http.ResponseWriter, r *http.Request) {
 		hash := sha256.Sum256([]byte(token))
 		tokenKey = hex.EncodeToString(hash[:])
 	}
-	release, ok := h.host.AdmitPublicIngress(w, r, tokenKey, time.Now())
+	release, ok := h.admitPublicIngress(w, r, tokenKey, time.Now())
 	if !ok {
 		w.Header().Set("Retry-After", "15")
 		h.shareTransportError(w, r, 429, "rate_limited")
@@ -419,7 +419,7 @@ func (h *Sharing) forwardSharePublic(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	r = r.WithContext(ctx)
-	id, ok := h.host.ResolvePublicShareManager(ctx, raw[:16])
+	id, ok := h.resolvePublicShareManager(ctx, raw[:16])
 	if !ok {
 		ShareNotFound(w)
 		return
@@ -700,7 +700,7 @@ func (h *Sharing) AdminSessions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Resolve owner labels and device names in 1 Hub DB query each.
-	labelBySub, _ := h.host.OwnerSubjectLabels(ctx)
+	labelBySub, _ := h.ownerSubjectLabels(ctx)
 	if labelBySub == nil {
 		labelBySub = map[string]string{}
 	}
@@ -892,7 +892,7 @@ func (h *Sharing) AdminSessionOwner(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	r = r.WithContext(ctx)
 	machine := r.PathValue("mid")
-	id, authority, routeStatus, routeCode := h.host.ResolveMachineShareRoute(ctx, MachineRouteRequest{
+	id, authority, routeStatus, routeCode := h.resolveMachineShareRoute(ctx, MachineRouteRequest{
 		Machine:           machine,
 		CheckManagerFirst: true,
 	})
@@ -914,7 +914,7 @@ func (h *Sharing) AdminSessionOwner(w http.ResponseWriter, r *http.Request) {
 			h.shareTransportError(w, r, 400, "invalid_request")
 			return
 		}
-		labels, err := h.host.OwnerSubjectLabels(ctx)
+		labels, err := h.ownerSubjectLabels(ctx)
 		if errors.Is(err, ErrAuthorityUnavailable) {
 			h.shareTransportError(w, r, 503, "authority_unavailable")
 			return

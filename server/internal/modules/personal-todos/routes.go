@@ -3,15 +3,14 @@ package personaltodos
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -20,9 +19,21 @@ import (
 type service struct {
 	port   modapi.PersonalTodoPort
 	source personalTodoSource
+	rev    personalTodoListRevision
+	etags  *listETagState
 	logf   func(string, ...any)
 	// now is the clock the list's due buckets read; nil is the machine's.
 	now func() time.Time
+}
+
+func (s service) listRevision(ctx context.Context) (string, bool) {
+	if s.rev != nil {
+		return s.rev.ListRevision(ctx)
+	}
+	if rev, ok := s.port.(personalTodoListRevision); ok {
+		return rev.ListRevision(ctx)
+	}
+	return "", false
 }
 
 // personalTodoSource is the optional idempotent source command the same ledger implements. It stays a module-local
@@ -91,18 +102,57 @@ func (s service) writeRoute(next http.HandlerFunc) http.HandlerFunc {
 
 func (s service) list(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	scope := "full"
 	// Only a valid extension role (readRoute already scope-checked it) gets the HideFromExtensions scope.
 	if role, _, valid := assistantwire.SingleRoleHeader(r); valid && role == "extension" {
+		scope = "extension"
 		ctx = modapi.WithPersonalTodoExtensionScope(ctx)
 	}
+	now := s.clock()
+	loc := s.port.Location(r.Context())
+	dayBucket := listDayBucket(now, loc)
+
+	portRev, hasRev := s.listRevision(ctx)
+	writeRev := s.etags.WriteRev()
+	var baseKey string
+	if hasRev && portRev != "" {
+		baseKey = reqbody.ListETagBaseKey(scope, portRev, writeRev, dayBucket)
+		if tag, ok := s.etags.Match(scope, baseKey, now); ok &&
+			assistantwire.WeakETagMatches(r.Header.Values("If-None-Match"), tag) {
+			writeNotModified(w, tag)
+			return
+		}
+	}
+
 	result, err := s.listItems(ctx)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	due := modapi.PersonalTodoDueGroups(result.Items, s.clock(), s.port.Location(r.Context()))
+	due := modapi.PersonalTodoDueGroups(result.Items, now, loc)
 	result.Due = &due
-	writeJSON(w, http.StatusOK, result)
+
+	var tag string
+	if hasRev && portRev != "" {
+		if afterRev, afterOK := s.listRevision(ctx); afterOK && afterRev == portRev && s.etags.WriteRev() == writeRev {
+			tag = listRevisionETag(baseKey, due.NextBoundary)
+			s.etags.Store(scope, baseKey, due.NextBoundary, tag)
+			if assistantwire.WeakETagMatches(r.Header.Values("If-None-Match"), tag) {
+				writeNotModified(w, tag)
+				return
+			}
+		}
+	}
+
+	raw, err := reqbody.MarshalJSONLine(result)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if tag == "" {
+		tag = listBodyETag(scope, dayBucket, raw)
+	}
+	writeTaggedJSON(w, r, tag, raw)
 }
 
 func (s service) listItems(ctx context.Context) (listResponse, error) {
@@ -138,10 +188,15 @@ func (s service) create(w http.ResponseWriter, r *http.Request) {
 		ctx = modapi.WithPersonalTodoExtensionScope(ctx)
 	}
 	item, err := s.port.Create(ctx, in.Title, in.Notes, in.PersonalTodoPlan)
-	s.answerItem(w, http.StatusCreated, item, err)
+	s.answerMutation(w, http.StatusCreated, item, err)
 }
 
 func (s service) fromSource(w http.ResponseWriter, r *http.Request) {
+	scope, ok := sourceScope(r)
+	if !ok {
+		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+		return
+	}
 	if s.source == nil {
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
@@ -151,47 +206,34 @@ func (s service) fromSource(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err)
 		return
 	}
-	scope, ok := sourceScope(r)
-	if !ok {
-		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
-		return
-	}
 	reply, err := s.source.CreateFromSource(r.Context(), scope, in)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
+	s.etags.BumpWrite()
 	writeJSON(w, http.StatusOK, reply)
 }
 
-// sourceScope derives idempotency scope only from the authenticated role and extension identity.
-func sourceScope(r *http.Request) (string, bool) {
-	role, present, valid := assistantwire.SingleRoleHeader(r)
-	if !valid {
-		return "", false
-	}
-	if !present || role == "full" {
-		return "owner", true
-	}
-	extension := strings.TrimSpace(r.Header.Get(assistantwire.ExtensionHeader))
-	if role != "extension" || extension == "" {
-		return "", false
-	}
-	return "extension:" + extension, true
-}
+func sourceScope(r *http.Request) (string, bool) { return reqbody.SourceScope(r) }
 
 func (s service) edit(w http.ResponseWriter, r *http.Request) {
-	var in modapi.PersonalTodoEdit
-	if err := decodeBody(w, r, &in); err != nil {
+	var patch struct {
+		modapi.PersonalTodoEdit
+		Version reqbody.ExpectedVersion `json:"expected_version"`
+	}
+	if err := decodeBody(w, r, &patch); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
+	in := patch.PersonalTodoEdit
+	in.ExpectedVersion = patch.Version.Value()
 	ctx := r.Context()
 	if role, _, valid := assistantwire.SingleRoleHeader(r); valid && role == "extension" {
 		ctx = modapi.WithPersonalTodoExtensionScope(ctx)
 	}
 	item, err := s.port.Edit(ctx, itemID(r), in)
-	s.answerItem(w, http.StatusOK, item, err)
+	s.answerMutation(w, http.StatusOK, item, err)
 }
 
 func (s service) delegate(w http.ResponseWriter, r *http.Request) {
@@ -200,6 +242,7 @@ func (s service) delegate(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	s.etags.BumpWrite()
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -230,6 +273,7 @@ func (s service) handoff(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	s.etags.BumpWrite()
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -238,6 +282,7 @@ func (s service) delete(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	s.etags.BumpWrite()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -250,17 +295,17 @@ func (s service) someday(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	item, err := s.port.Someday(r.Context(), itemID(r), in.Until)
-	s.answerItem(w, http.StatusOK, item, err)
+	s.answerMutation(w, http.StatusOK, item, err)
 }
 
 func (s service) clearSomeday(w http.ResponseWriter, r *http.Request) {
 	item, err := s.port.ClearSomeday(r.Context(), itemID(r))
-	s.answerItem(w, http.StatusOK, item, err)
+	s.answerMutation(w, http.StatusOK, item, err)
 }
 
 func (s service) restore(w http.ResponseWriter, r *http.Request) {
 	item, err := s.port.Restore(r.Context(), itemID(r))
-	s.answerItem(w, http.StatusOK, item, err)
+	s.answerMutation(w, http.StatusOK, item, err)
 }
 
 func (s service) importReminders(w http.ResponseWriter, r *http.Request) {
@@ -276,7 +321,15 @@ func (s service) importReminders(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	s.etags.BumpWrite()
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s service) answerMutation(w http.ResponseWriter, status int, item modapi.PersonalTodo, err error) {
+	if err == nil {
+		s.etags.BumpWrite()
+	}
+	s.answerItem(w, status, item, err)
 }
 
 func (s service) answerItem(w http.ResponseWriter, status int, item modapi.PersonalTodo, err error) {
@@ -308,30 +361,9 @@ func (s service) fail(w http.ResponseWriter, err error) {
 }
 
 func decodeBody(w http.ResponseWriter, r *http.Request, out any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return err
-	}
-	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
-		if err != nil {
-			return err
-		}
-		return modapi.ErrPersonalTodoInvalid
-	}
-	return nil
+	return reqbody.DecodeStrict(w, r, out, 4<<20, modapi.ErrPersonalTodoInvalid)
 }
 
-func writeDecodeError(w http.ResponseWriter, err error) {
-	status := http.StatusBadRequest
-	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-		status = http.StatusRequestEntityTooLarge
-	}
-	http.Error(w, http.StatusText(status), status)
-}
+func writeDecodeError(w http.ResponseWriter, err error) { reqbody.WriteDecodeStatus(w, err) }
 
-func writeJSON(w http.ResponseWriter, status int, out any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(out)
-}
+func writeJSON(w http.ResponseWriter, status int, out any) { reqbody.WriteJSONStatus(w, status, out) }

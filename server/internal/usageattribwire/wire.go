@@ -13,15 +13,10 @@ import (
 )
 
 // Typed identifiers keep the contract's ID fields from being bare strings.
-// They are opaque and serialise as JSON strings. The shared ids alias the
-// generated wireids so the devices adapter assigns db/wire values directly;
-// RequestID has no generated id yet and stays this contract's own named type.
-type (
-	TodoID    = wireids.TodoID
-	MachineID = wireids.MachineID
-	SessionID = wireids.SessionID
-	RequestID string
-)
+// They are opaque and serialise as JSON strings. MachineID, SessionID and
+// TodoID are the generated wireids types used directly; RequestID has no
+// generated id yet and stays this contract's own named type.
+type RequestID string
 
 // Tokens are the five usage counts using the same JSON names as
 // proto.UsageBucket / devicewire.UsageTokens: In is non-cache input,
@@ -98,8 +93,8 @@ type Record struct {
 	Source    string
 	DedupKey  string // internal stable identity; never serialized to the API
 	MirrorOf  string // canonical DedupKey this record mirrors (Magpie)
-	MachineID MachineID
-	SessionID SessionID
+	MachineID wireids.MachineID
+	SessionID wireids.SessionID
 	RequestID RequestID
 
 	Model string
@@ -135,10 +130,10 @@ type Record struct {
 // Binding is one task↔session binding interval, half-open [Start, End); a zero
 // End means still open.
 type Binding struct {
-	TodoID         TodoID
+	TodoID         wireids.TodoID
 	AttemptOrdinal int
-	MachineID      MachineID
-	SessionID      SessionID
+	MachineID      wireids.MachineID
+	SessionID      wireids.SessionID
 	Start          time.Time
 	End            time.Time
 }
@@ -173,10 +168,10 @@ func (b Binding) CoversMinute(minute time.Time) bool {
 type Result struct {
 	Record     Record
 	Reason     Reason
-	TodoID     TodoID
+	TodoID     wireids.TodoID
 	Attempt    int
 	MatchLevel MatchLevel
-	Candidates []TodoID
+	Candidates []wireids.TodoID
 }
 
 // DedupStats reports cross-source deduplication.
@@ -186,9 +181,60 @@ type DedupStats struct {
 	RemovedBySource map[string]int
 }
 
+// TokenType names one reconciled token partition ("in", "cache_read", "cache_write", "out").
+// Unknown values keep their raw string on JSON round-trips and report Valid() == false.
+type TokenType string
+
+const (
+	TokenTypeIn         TokenType = "in"
+	TokenTypeCacheRead  TokenType = "cache_read"
+	TokenTypeCacheWrite TokenType = "cache_write"
+	TokenTypeOut        TokenType = "out"
+)
+
+// Valid reports whether t is one of the known token partition kinds.
+func (t TokenType) Valid() bool {
+	switch t {
+	case TokenTypeIn, TokenTypeCacheRead, TokenTypeCacheWrite, TokenTypeOut:
+		return true
+	default:
+		return false
+	}
+}
+
+// TaskType classifies a task in the usage outcomes projection ("unknown" until classified).
+// Unknown values keep their raw string on JSON round-trips and report Valid() == false.
+type TaskType string
+
+const (
+	TaskTypeUnknown TaskType = "unknown"
+)
+
+// Valid reports whether t is a known TaskType.
+func (t TaskType) Valid() bool {
+	return t == TaskTypeUnknown
+}
+
+// VerdictTriState distinguishes an absent verdict from an explicit false or true.
+type VerdictTriState uint8
+
+const (
+	VerdictUnset VerdictTriState = iota
+	VerdictFalse
+	VerdictTrue
+)
+
+// VerdictOf maps a boolean verdict into VerdictTriState.
+func VerdictOf(v bool) VerdictTriState {
+	if v {
+		return VerdictTrue
+	}
+	return VerdictFalse
+}
+
 // TypePartition is one token kind's source/attributed/unattributed split.
 type TypePartition struct {
-	TokenType    string
+	TokenType    TokenType
 	SourceTotal  int64
 	Attributed   int64
 	Unattributed int64
@@ -260,15 +306,15 @@ type MissingRate struct {
 
 // TaskFacts is the evidence an adapter assembled for one todo.
 type TaskFacts struct {
-	TodoID       TodoID
+	TodoID       wireids.TodoID
 	Title        string
 	ProjectKey   string
 	ProjectName  string
-	TaskType     string
+	TaskType     TaskType
 	Complexity   string
 	Nature       string
-	ParentTodoID TodoID
-	ChildIDs     []TodoID
+	ParentTodoID wireids.TodoID
+	ChildIDs     []wireids.TodoID
 
 	DispatchedAt     int64
 	FirstDeliveredAt int64
@@ -287,9 +333,9 @@ type TaskFacts struct {
 	// FirstAcceptanceExists reports whether a first acceptance/rework verdict
 	// exists in the durable ledger.
 	FirstAcceptanceExists bool
-	// FirstPassed is nil when no first verdict exists (missing evidence); a
-	// non-nil false is a real first rework conclusion.
-	FirstPassed *bool
+	// FirstPassed is VerdictUnset when no first verdict exists (missing evidence);
+	// VerdictFalse is a real first rework conclusion.
+	FirstPassed VerdictTriState
 	// AcceptanceCount/QualityReworks are nil when the supervision ledger row
 	// is absent (unknown); a present ledger yields a pointer, possibly to 0.
 	AcceptanceCount *int

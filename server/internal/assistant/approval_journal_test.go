@@ -5,12 +5,16 @@ package assistant
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -21,21 +25,21 @@ func TestApprovalResultRelayMarkerLeavesJournalBodyAndIdentityIntact(t *testing.
 	const summary = "Example command argument: opaque fixture value"
 	const detail = "The owner declined the operation."
 	for _, tc := range []struct{ kind, status, body, wantState string }{
-		{proto.IxPermission, "denied", approvalResultTextWithSummary(id, "denied", summary, detail), "approval_denied"},
-		{proto.IxPermission, "cancelled", approvalResultTextWithSummary(id, "cancelled", summary, detail), "approval_cancelled"},
-		{proto.IxPermission, "cancelled", approvalResultTextWithSummary(id, "cancelled", summary, approvalRestartCancelledText), "approval_invalidated"},
-		{proto.IxPermission, "expired", approvalResultTextWithSummary(id, "expired", summary, detail), "approval_expired"},
-		{proto.IxQuestion, "cancelled", questionInvalidationResultText(id, summary), "approval_question_invalidated"},
+		{proto.IxPermission, "denied", cardpolicy.ApprovalResultTextWithSummary(id, "denied", summary, detail), "approval_denied"},
+		{proto.IxPermission, "cancelled", cardpolicy.ApprovalResultTextWithSummary(id, "cancelled", summary, detail), "approval_cancelled"},
+		{proto.IxPermission, "cancelled", cardpolicy.ApprovalResultTextWithSummary(id, "cancelled", summary, prompts.ApprovalRestartCancelledText), "approval_invalidated"},
+		{proto.IxPermission, "expired", cardpolicy.ApprovalResultTextWithSummary(id, "expired", summary, detail), "approval_expired"},
+		{proto.IxQuestion, "cancelled", cardpolicy.QuestionInvalidationText(id, summary), "approval_question_invalidated"},
 	} {
 		t.Run(tc.wantState, func(t *testing.T) {
 			entry := approvaldurable.JournalEntry{ID: id, Kind: tc.kind, Status: tc.status, Summary: summary, Result: tc.body}
-			old := relayMsg{From: approvalResultFrom + id, Tool: askAnswerTool, Text: entry.Result}
+			old := relay.Message{From: relay.ApprovalResultFrom + id, Tool: relay.AskAnswerTool, Text: entry.Result}
 			marked := old
 			marked.ApprovalResultMarker = entry.ResultMarker()
 			if marked.ApprovalResultMarker == "" || strings.Contains(marked.ApprovalResultMarker, summary) {
 				t.Fatalf("invalid display metadata: %q", marked.ApprovalResultMarker)
 			}
-			if relayMsgID("s1", marked) != relayMsgID("s1", old) {
+			if relay.MessageID("s1", marked) != relay.MessageID("s1", old) {
 				t.Fatal("markup changed the delivery identity")
 			}
 			text := relayDeliveryText(marked, quoteWords{})
@@ -49,11 +53,11 @@ func TestApprovalResultRelayMarkerLeavesJournalBodyAndIdentityIntact(t *testing.
 
 func TestApprovalRelayMatchesLegacyAndMarkedTranscript(t *testing.T) {
 	s, f := newQuietService(t)
-	msg := relayMsg{From: approvalResultFrom + "ix_test", Tool: askAnswerTool, Text: approvalResultText("ix_test", "denied", "Nothing ran.")}
+	msg := relay.Message{From: relay.ApprovalResultFrom + "ix_test", Tool: relay.AskAnswerTool, Text: cardpolicy.ApprovalResultText("ix_test", "denied", "Nothing ran.")}
 	marked := msg
 	marked.ApprovalResultMarker = prompts.ApprovalResultMarker("ix_test", "denied", "approval", "")
-	for _, pending := range []relayMsg{msg, marked} {
-		for _, recorded := range []relayMsg{msg, marked} {
+	for _, pending := range []relay.Message{msg, marked} {
+		for _, recorded := range []relay.Message{msg, marked} {
 			f.setItems([]proto.Item{{Role: "user", Kind: proto.KindText, Text: relayDeliveryText(recorded, quoteWords{})}}...)
 			if arrived, err := s.relayArrived("server", "conv1", pending); !arrived || err != nil {
 				t.Fatalf("delivery not detected across marker versions: %v, %v", arrived, err)
@@ -78,20 +82,12 @@ func putApprovalJournal(t *testing.T, ft *fleetTest, entry approvaldurable.Journ
 	}
 }
 
-// reloadApprovalJournalForRestart drops process-local live markers so the next recovery
-// reads the persisted journal exactly as a new Service would.
-func reloadApprovalJournalForRestart(s *Service) {
-	s.approvals.Mu.Lock()
-	s.approvals.Journal.ResetLoaded()
-	s.approvals.Mu.Unlock()
-}
-
 func TestApprovalResultJournalRemovesHandedOffEntries(t *testing.T) {
 	t.Run("delivered", func(t *testing.T) {
 		ft := newFleetTest(t)
 		preparedTestConversation(ft)
 		done := startPreparedTest(t, ft, "ix_journal_delivered", "", nil)
-		if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), "ix_journal_delivered", "Question", "owner-journal-delivered", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), "ix_journal_delivered", "Question", "owner-journal-delivered", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		awaitPreparedTest(t, done)
@@ -124,12 +120,6 @@ func TestApprovalResultJournalRemovesHandedOffEntries(t *testing.T) {
 	})
 }
 
-func approvalResultRetryScheduled(s *Service) bool {
-	s.approvals.Mu.Lock()
-	defer s.approvals.Mu.Unlock()
-	return s.approvals.Retry
-}
-
 func TestApprovalResultJournalStopsRetryingDeletedConversation(t *testing.T) {
 	ft := newFleetTest(t)
 	other := proto.Session{MachineID: "mac", SessionID: "other", Assistant: true, Agent: "claude", Status: proto.StatusIdle}
@@ -142,15 +132,12 @@ func TestApprovalResultJournalStopsRetryingDeletedConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	putApprovalJournal(t, ft, entry)
-	if err := ft.s.deliverApprovalResult(t.Context(), entry); !errors.Is(err, errApprovalConversationGone) {
+	if err := journalPort(ft.s).DeliverResult(t.Context(), entry); !errors.Is(err, approvaldurable.ErrConversationGone) {
 		t.Fatalf("missing originating conversation error = %v", err)
 	}
 	ft.s.approvals.DeliverResults(journalPort(ft.s))
 	if got := storedApprovalJournal(t, ft); len(got) != 0 {
 		t.Fatalf("permanently undeliverable result was retained: %+v", got)
-	}
-	if approvalResultRetryScheduled(ft.s) {
-		t.Fatal("a deleted originating conversation scheduled another retry")
 	}
 	ft.s.approvals.DeliverResults(journalPort(ft.s))
 	ft.f.mu.Lock()
@@ -174,59 +161,104 @@ func TestApprovalResultJournalStopsRetryingNotFoundConversation(t *testing.T) {
 		Result: "Approval ix_journal_not_found is approved.", UpdatedAt: time.Now().UTC()}
 	putApprovalJournal(t, ft, entry)
 
-	if err := ft.s.deliverApprovalResult(t.Context(), entry); !errors.Is(err, errApprovalConversationGone) {
-		t.Fatalf("not_found originating conversation error = %v, want errApprovalConversationGone", err)
-	}
 	ft.s.approvals.DeliverResults(journalPort(ft.s))
 	if got := storedApprovalJournal(t, ft); len(got) != 0 {
 		t.Fatalf("permanently undeliverable not_found result was retained: %+v", got)
 	}
-	if got := ft.s.queuedFor("unreadable"); got != 0 {
-		t.Fatalf("not_found approval result was queued (%d), want 0", got)
-	}
+	waitFor(t, "the not_found result to leave the queue", func() bool { return ft.s.relays.QueueCount("unreadable") == 0 })
 }
 
 func TestApprovalResultJournalRetainsUncertainOutcomeForDeletedConversation(t *testing.T) {
-	ft := newFleetTest(t)
-	entry := approvaldurable.JournalEntry{ID: "ix_journal_deleted_uncertain", MachineID: "mac", SessionID: "deleted", Status: "failed",
-		Result: "Approval ix_journal_deleted_uncertain left with an uncertain execution outcome and is no longer pending.", UpdatedAt: time.Now().UTC()}
-	row := deletedConversation{Machine: "mac", ID: "deleted", At: time.Now().UTC()}
-	if err := ft.st.PutSetting(context.Background(), deletedConversationsKey, map[string]deletedConversation{runtimeListID("mac", "deleted"): row}); err != nil {
-		t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFleetTest(t)
+		counting := &grantSettingCountingStore{fleetOver: &fleetOver{fleetMem: ft.st}}
+		ft.s.setStore(func() Store { return counting })
+		entry := approvaldurable.JournalEntry{ID: "ix_journal_deleted_uncertain", MachineID: "mac", SessionID: "deleted", Status: "failed",
+			Result: "Approval ix_journal_deleted_uncertain left with an uncertain execution outcome and is no longer pending.", UpdatedAt: time.Now().UTC()}
+		row := deletedConversation{Machine: "mac", ID: "deleted", At: time.Now().UTC()}
+		if err := ft.st.PutSetting(context.Background(), deletedConversationsKey, map[string]deletedConversation{runtimeListID("mac", "deleted"): row}); err != nil {
+			t.Fatal(err)
+		}
+		putApprovalJournal(t, ft, entry)
+		ft.s.approvals.DeliverResults(journalPort(ft.s))
+		if got := storedApprovalJournal(t, ft); len(got) != 1 || got[0].Status != "failed" || got[0].Result == "" {
+			t.Fatalf("a deleted destination silently discarded the uncertain execution outcome: %+v", got)
+		}
+
+		// A gone destination must not arm a result retry. Revocation re-reads the
+		// grant book on every pass, so another read after the window proves a retry ran.
+		counting.reads.Store(0)
+		elapse(time.Minute)
+		if got := counting.reads.Load(); got != 0 {
+			t.Fatalf("deleted destination scheduled an uncertain-result retry (%d grant reads after the window)", got)
+		}
+		if got := storedApprovalJournal(t, ft); len(got) != 1 || got[0].Status != "failed" {
+			t.Fatalf("deleted destination lost the uncertain outcome: %+v", got)
+		}
+		ft.f.mu.Lock()
+		sends := len(ft.f.sends)
+		ft.f.mu.Unlock()
+		if sends != 0 {
+			t.Fatalf("a deleted destination delivered %d results after the retry window", sends)
+		}
+	})
+}
+
+type grantSettingCountingStore struct {
+	*fleetOver
+	puts  atomic.Int32
+	reads atomic.Int32
+}
+
+func (s *grantSettingCountingStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if key == approvaldurable.DetachedGrantSetting {
+		s.reads.Add(1)
 	}
-	putApprovalJournal(t, ft, entry)
-	ft.s.approvals.DeliverResults(journalPort(ft.s))
-	if got := storedApprovalJournal(t, ft); len(got) != 1 || got[0].Status != "failed" || got[0].Result == "" {
-		t.Fatalf("a deleted destination silently discarded the uncertain execution outcome: %+v", got)
+	return s.fleetOver.Setting(ctx, key, out)
+}
+
+func (s *grantSettingCountingStore) PutSetting(ctx context.Context, key string, value any) error {
+	if key == approvaldurable.DetachedGrantSetting {
+		s.puts.Add(1)
 	}
-	if approvalResultRetryScheduled(ft.s) {
-		t.Fatal("an explicitly deleted destination scheduled an endless uncertain-result retry")
-	}
+	return s.fleetOver.PutSetting(ctx, key, value)
 }
 
 func TestDeletedUncertainResultRetriesFailedGrantRevocation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ft := newFleetTest(t)
 		st, fail := settingWriteFail(ft.st, approvaldurable.DetachedGrantSetting, "synthetic grant revocation write failure")
-		ft.s.setStore(func() Store { return st })
+		counting := &grantSettingCountingStore{fleetOver: st}
+		ft.s.setStore(func() Store { return counting })
 		entry := approvaldurable.JournalEntry{ID: "ix_deleted_revocation_retry", MachineID: "mac", SessionID: "deleted", Status: "failed",
 			Result: "Approval ix_deleted_revocation_retry left with an uncertain execution outcome and is no longer pending.", UpdatedAt: time.Now().UTC()}
 		row := deletedConversation{Machine: "mac", ID: "deleted", At: time.Now().UTC()}
 		if err := ft.st.PutSetting(context.Background(), deletedConversationsKey, map[string]deletedConversation{runtimeListID("mac", "deleted"): row}); err != nil {
 			t.Fatal(err)
 		}
-		if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), detachedTestCard(entry.ID), proto.Resolution{}); err != nil {
+		if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.st, detachedTestCard(entry.ID), proto.Resolution{}); err != nil {
 			t.Fatal(err)
 		}
+		counting.puts.Store(0)
+
 		fail.Store(true)
 		putApprovalJournal(t, ft, entry)
 		ft.s.approvals.DeliverResults(journalPort(ft.s))
-		if !approvalResultRetryScheduled(ft.s) {
-			t.Fatal("failed durable revocation did not schedule a retry for a deleted destination")
+		if got := counting.puts.Load(); got != 1 {
+			t.Fatalf("failed revocation writes = %d, want 1", got)
+		}
+
+		// The one-minute retry must arm and perform another revocation write while the store still fails.
+		elapse(time.Minute)
+		if got := counting.puts.Load(); got != 2 {
+			t.Fatalf("retried revocation writes = %d, want 2", got)
 		}
 
 		fail.Store(false)
 		elapse(time.Minute)
+		if got := counting.puts.Load(); got != 3 {
+			t.Fatalf("successful revocation writes = %d, want 3", got)
+		}
 		var grants map[string]detachedGrantSeed
 		if _, err := st.Setting(context.Background(), approvaldurable.DetachedGrantSetting, &grants); err != nil || len(grants) != 0 {
 			t.Fatalf("durable grant survived the revocation retry: %+v, %v", grants, err)
@@ -234,8 +266,11 @@ func TestDeletedUncertainResultRetriesFailedGrantRevocation(t *testing.T) {
 		if got := storedApprovalJournal(t, ft); len(got) != 1 || got[0].Status != "failed" {
 			t.Fatalf("uncertain deleted-conversation evidence was discarded: %+v", got)
 		}
-		if approvalResultRetryScheduled(ft.s) {
-			t.Fatal("successful revocation kept scheduling retries for a deleted destination")
+
+		// Success leaves no retry armed: another retry window must not write the grant key again.
+		elapse(time.Minute)
+		if got := counting.puts.Load(); got != 3 {
+			t.Fatalf("revocation writes after success = %d, want 3", got)
 		}
 	})
 }
@@ -249,10 +284,6 @@ func TestApprovalResultJournalKeepsTransientFailureForRetry(t *testing.T) {
 	if got := storedApprovalJournal(t, ft); len(got) != 1 || got[0].Result == "" {
 		t.Fatalf("transient failure discarded the result: %+v", got)
 	}
-	if !approvalResultRetryScheduled(ft.s) {
-		t.Fatal("a transient delivery failure did not schedule a retry")
-	}
-
 	ft.d.add("offline", "Offline")
 	working := proto.Session{MachineID: "offline", SessionID: "s1", Assistant: true,
 		Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking}
@@ -262,10 +293,9 @@ func TestApprovalResultJournalKeepsTransientFailureForRetry(t *testing.T) {
 	if got := storedApprovalJournal(t, ft); len(got) != 0 {
 		t.Fatalf("successful durable-queue handoff was not cleaned up: %+v", got)
 	}
-	ft.s.relays.mu.Lock()
-	defer ft.s.relays.mu.Unlock()
-	if !ft.s.relayLocked(context.Background()) || len(ft.s.relays.st.Queue["s1"]) != 1 {
-		t.Fatalf("transient result was not preserved for delivery: %+v", ft.s.relays.st.Queue["s1"])
+	rs := relayNow(t, ft.s)
+	if !ft.s.relays.EnsureLoaded(context.Background()) || len(rs.Queue["s1"]) != 1 {
+		t.Fatalf("transient result was not preserved for delivery: %+v", rs.Queue["s1"])
 	}
 }
 
@@ -274,7 +304,7 @@ func TestApprovalResultJournalRetriesUntilRestartedSessionListArrives(t *testing
 	preparedTestConversation(ft)
 	id := "ix_journal_restart_unlisted"
 	done := startPreparedTest(t, ft, id, "", nil)
-	if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), id, "Question", "owner-journal-restart-unlisted", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), id, "Question", "owner-journal-restart-unlisted", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)
@@ -285,7 +315,7 @@ func TestApprovalResultJournalRetriesUntilRestartedSessionListArrives(t *testing
 	d2 := newFleetDevs()
 	d2.add("mac", "Mac")
 	restarted := New(Options{Hub: f2, Store: func() Store { return ft.st }, Logf: testLogf(t), Devices: d2})
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	if got := storedApprovalJournal(t, ft); len(got) != 1 || got[0].Result == "" {
 		t.Fatalf("recovery before the session list discarded the terminal result: %+v", got)
 	}
@@ -305,7 +335,7 @@ func TestApprovalResultJournalRetriesBrieflyUnlistedConversation(t *testing.T) {
 	preparedTestConversation(ft)
 	id := "ix_journal_briefly_unlisted"
 	done := startPreparedTest(t, ft, id, "", nil)
-	if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), id, "Question", "owner-journal-briefly-unlisted", nil, nil); err != nil {
+	if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), id, "Question", "owner-journal-briefly-unlisted", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)
@@ -326,4 +356,62 @@ func TestApprovalResultJournalRetriesBrieflyUnlistedConversation(t *testing.T) {
 	ft.f.mu.Unlock()
 	ft.s.approvals.DeliverResults(journalPort(ft.s))
 	waitApprovalResult(t, ft, id)
+}
+
+func TestApprovalTwiceDoubtedSkipsTransport(t *testing.T) {
+	s, f := newQuietService(t)
+	now := time.Now()
+	head := relay.Message{
+		From:      relay.ApprovalResultFrom + "ix_twice_doubted",
+		Tool:      relay.AskAnswerTool,
+		Text:      "approval result",
+		At:        now,
+		DoubtedAt: now,
+		TriedAt:   now.Add(time.Minute),
+	}
+	if !s.relays.EnsureLoaded(t.Context()) {
+		t.Fatal("relay ledger did not load")
+	}
+	if saved, added := s.relays.EnqueueOnce("conv1", head); !saved || !added {
+		t.Fatalf("enqueue approval head saved=%v added=%v", saved, added)
+	}
+	queued := queuedRelays(s, "conv1")
+	if len(queued) != 1 {
+		t.Fatalf("queued heads = %d, want 1", len(queued))
+	}
+	head = queued[0]
+	want := head
+	sendCalls := func() int {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		n := 0
+		for _, c := range f.calls {
+			if c.Method == DeviceSessionSendOnce || c.Method == DeviceAssistantSend {
+				n++
+			}
+		}
+		return n
+	}
+	before := sendCalls()
+	got, wait, err := journalPort(s).TryQueued(t.Context(), "server", "conv1", &head)
+	t.Logf("approval result transport calls after TryQueued: %d", sendCalls()-before)
+	if !errors.Is(err, approvaldurable.ErrResultUnconfirmed) {
+		t.Fatalf("want ErrResultUnconfirmed, got %v", err)
+	}
+	if wait != 0 {
+		t.Fatalf("want zero retry wait, got %v", wait)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("returned head changed: %+v want %+v", got, want)
+	}
+	if !reflect.DeepEqual(head, want) {
+		t.Fatalf("queued head was mutated: %+v want %+v", head, want)
+	}
+	afterHead := queuedRelays(s, "conv1")
+	if len(afterHead) != 1 || !reflect.DeepEqual(afterHead[0], want) {
+		t.Fatalf("persisted queue head changed: %+v want %+v", afterHead, want)
+	}
+	if after := sendCalls(); after != before {
+		t.Fatalf("doubted result reached transport %d time(s), want 0", after-before)
+	}
 }

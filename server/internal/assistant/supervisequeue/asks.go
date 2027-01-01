@@ -1,9 +1,13 @@
 package supervisequeue
 
 import (
-	"sort"
+	"cmp"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -39,7 +43,7 @@ type heldAsk struct {
 	reminded bool
 }
 
-// HeldAsks collects live cards under the fleet lock for rendering after unlock.
+// HeldAsks collects live cards under the cards' lock for rendering after unlock.
 type HeldAsks []heldAsk
 
 func (list *HeldAsks) Add(ix proto.Interaction, step int, reminded, pending bool, now time.Time) {
@@ -49,9 +53,21 @@ func (list *HeldAsks) Add(ix proto.Interaction, step int, reminded, pending bool
 }
 
 func (list HeldAsks) Render(machineName func(string) string, notice func(proto.Interaction) string) []prompts.SuperviseAsk {
-	sort.Slice(list, func(i, j int) bool { return list[i].ix.CreatedAt.Before(list[j].ix.CreatedAt) })
-	out := make([]prompts.SuperviseAsk, 0, len(list))
-	for _, h := range list {
+	ordered := slices.Clone(list)
+	slices.SortFunc(ordered, func(a, b heldAsk) int {
+		if c := a.ix.CreatedAt.Compare(b.ix.CreatedAt); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.ix.ID, b.ix.ID); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.ix.MachineID, b.ix.MachineID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ix.SessionID, b.ix.SessionID)
+	})
+	out := make([]prompts.SuperviseAsk, 0, len(ordered))
+	for _, h := range ordered {
 		machine, session := machineName(h.ix.MachineID), textfmt.Short(h.ix.SessionID)
 		if h.ix.Agent == "codex" { // Native UUIDs may share a short prefix with their parent.
 			machine, session = h.ix.MachineID, h.ix.SessionID
@@ -60,4 +76,22 @@ func (list HeldAsks) Render(machineName func(string) string, notice func(proto.I
 			Text: notice(h.ix), Raised: h.step > 0, Reminded: h.reminded})
 	}
 	return out
+}
+
+// WaitingCards renders one line per live card. Including its ID distinguishes repeated
+// questions with identical wording in the supervision delivery fingerprint.
+func WaitingCards(views []fleetstate.ActiveCardView, now time.Time, linked func(string, string) bool, notice func(proto.Interaction) string) string {
+	var lines []string
+	for _, v := range views {
+		if v.Claimed() || v.Expired() || v.GraceEnded() || v.PreparedTerminal() || !linked(v.MachineID(), v.SessionID()) {
+			continue
+		}
+		ix := v.Display()
+		if !ix.ExpiresAt.IsZero() && !now.Before(ix.ExpiresAt) {
+			continue
+		}
+		lines = append(lines, "interaction_id="+ix.ID+" "+textfmt.OneLine(notice(ix)+cardpolicy.AlertedNote(ix)))
+	}
+	slices.Sort(lines)
+	return strings.Join(lines, "\n")
 }

@@ -9,41 +9,149 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+WORKFLOW = re.compile(r"[A-Za-z0-9_.-]+\Z")
 WORKFLOW_FILE = "ci.yml"
 # Every job a release candidate's CI run must have passed, by its exact name (#28097). A run that lacks one is not green,
-# whatever else passed: the routine dispatch runs the server's compile checks only ("Server build (no tests)",
-# "Server core-other (no tests)") and none of these server test shards, so only a run dispatched with server_tests counts
-# (ci-server-tests.yml dispatches one a day). Keep this in step with the workflows: a job renamed there leaves no run
-# green until it is renamed here too, so the schedule then finds no commit rather than a wrong one. The iOS 18.6 and
-# Vision Pro lanes are not here: a full run skips them.
+# whatever else passed: the routine dispatch runs the server's compile checks only ("Server build-compile (no tests)",
+# "Server build-vet-1 (no tests)".."6", "Server build-windows (no tests)", "Server build-windows-vet-1 (no tests)".."6",
+# "Server build-tags (no tests)", "Server build-modules-1 (no tests)".."10", "Server build-modules-test-1 (no tests)".."10",
+# "Server build-archguard (no tests)", "Server build-smoke (no tests)", "Server build-core-sample (no tests)",
+# "Server build-schedule-sample (no tests)", "Server build-n1 (no tests)", "Server core-other (no tests)") and none of
+# the server test shards below, so only a run dispatched with server_tests counts (ci-server-tests.yml dispatches one a day).
+# Keep this in step with the workflows: a job renamed there leaves no run green until it is renamed here too, so the
+# schedule then finds no commit rather than a wrong one. The iOS 18.6 and Vision Pro lanes are not here: a full run skips them.
 REQUIRED_JOBS = (
     "Manual path selection",
     "Manual repository guards",
     "CI required",
     "server / Server node",
     "server / Server managers",
+    "server / Server managers-large",
     "server / Server other",
-    "server / Server build",
     "server / Server core-node",
     "server / Server core-managers",
+    "server / Server core-managers-large",
     "server / Server core-other",
-    "web / Web lint, tests and build (1/2)",
-    "web / Web lint, tests and build (2/2)",
-    "android / Android lint-build-test-0",
-    "android / Android test-1",
+    "server / Server build-compile (no tests)",
+    "server / Server build-vet-1 (no tests)",
+    "server / Server build-vet-2 (no tests)",
+    "server / Server build-vet-3 (no tests)",
+    "server / Server build-vet-4 (no tests)",
+    "server / Server build-vet-5 (no tests)",
+    "server / Server build-vet-6 (no tests)",
+    "server / Server build-windows (no tests)",
+    "server / Server build-windows-vet-1 (no tests)",
+    "server / Server build-windows-vet-2 (no tests)",
+    "server / Server build-windows-vet-3 (no tests)",
+    "server / Server build-windows-vet-4 (no tests)",
+    "server / Server build-windows-vet-5 (no tests)",
+    "server / Server build-windows-vet-6 (no tests)",
+    "server / Server build-tags (no tests)",
+    "server / Server build-modules-1 (no tests)",
+    "server / Server build-modules-2 (no tests)",
+    "server / Server build-modules-3 (no tests)",
+    "server / Server build-modules-4 (no tests)",
+    "server / Server build-modules-5 (no tests)",
+    "server / Server build-modules-6 (no tests)",
+    "server / Server build-modules-7 (no tests)",
+    "server / Server build-modules-8 (no tests)",
+    "server / Server build-modules-9 (no tests)",
+    "server / Server build-modules-10 (no tests)",
+    "server / Server build-modules-test-1 (no tests)",
+    "server / Server build-modules-test-2 (no tests)",
+    "server / Server build-modules-test-3 (no tests)",
+    "server / Server build-modules-test-4 (no tests)",
+    "server / Server build-modules-test-5 (no tests)",
+    "server / Server build-modules-test-6 (no tests)",
+    "server / Server build-modules-test-7 (no tests)",
+    "server / Server build-modules-test-8 (no tests)",
+    "server / Server build-modules-test-9 (no tests)",
+    "server / Server build-modules-test-10 (no tests)",
+    "server / Server build-archguard (no tests)",
+    "server / Server build-smoke (no tests)",
+    "server / Server build-core-sample (no tests)",
+    "server / Server build-schedule-sample (no tests)",
+    "server / Server build-n1 (no tests)",
+    "server / Server node (no tests)",
+    "server / Server managers (no tests)",
+    "server / Server other (no tests)",
+    "server / Server core-node (no tests)",
+    "server / Server core-other (no tests)",
+    "web / Web typecheck and build",
+    "web / Web lint, tests and build (1/20)",
+    "web / Web lint, tests and build (2/20)",
+    "web / Web lint, tests and build (3/20)",
+    "web / Web lint, tests and build (4/20)",
+    "web / Web lint, tests and build (5/20)",
+    "web / Web lint, tests and build (6/20)",
+    "web / Web lint, tests and build (7/20)",
+    "web / Web lint, tests and build (8/20)",
+    "web / Web lint, tests and build (9/20)",
+    "web / Web lint, tests and build (10/20)",
+    "web / Web lint, tests and build (11/20)",
+    "web / Web lint, tests and build (12/20)",
+    "web / Web lint, tests and build (13/20)",
+    "web / Web lint, tests and build (14/20)",
+    "web / Web lint, tests and build (15/20)",
+    "web / Web lint, tests and build (16/20)",
+    "web / Web lint, tests and build (17/20)",
+    "web / Web lint, tests and build (18/20)",
+    "web / Web lint, tests and build (19/20)",
+    "web / Web lint, tests and build (20/20)",
+    "android / Android lint-core-module",
+    "android / Android lint-feature-chat",
+    "android / Android lint-feature-settings",
+    "android / Android lint-feature-other",
+    "android / Android lint-app",
+    "android / Android lint-platform",
+    "android / Android lint-spacepro",
+    "android / Android build-apk",
+    "android / Android build-guards",
+    "android / Android test-feature-chat-shots",
+    "android / Android test-feature-chat-core",
+    "android / Android test-feature-settings-shots",
+    "android / Android test-feature-settings-core",
+    "android / Android test-feature-assistant-shots",
+    "android / Android test-feature-assistant-core",
+    "android / Android test-feature-agents",
+    "android / Android test-feature-other",
+    "android / Android test-core-hub",
+    "android / Android test-core-other",
+    "android / Android test-modules",
+    "android / Android test-app-debug-shots",
+    "android / Android test-app-debug-core",
+    "android / Android test-app-release",
+    "android / Android test-platform-spacepro",
+    "android / Android core-alone-test-shots",
+    "android / Android core-alone-test-core",
+    "android / Android core-alone-lint",
+    "android / Android hub-edition-core-only",
+    "android / Android hub-edition-full",
     "android / Android exact-source result",
     "iOS and Watch / iOS, Watch and HTML tests (Xcode 26.0)",
     "iOS and Watch / Unsigned iOS and Watch build (Xcode 26.0)",
     "iOS and Watch / Core-only iOS build (Xcode 26.0)",
-    "core / Shared Rust core",
-    "runtimes / Runtime integrations and TypeScript SDK",
+    "core / Shared Rust core (host)",
+    "core / Shared Rust core (harmony)",
+    "core / Shared Rust core (release)",
+    "runtimes / Runtime integrations and TypeScript SDK (antigravity-1)",
+    "runtimes / Runtime integrations and TypeScript SDK (antigravity-2)",
+    "runtimes / Runtime integrations and TypeScript SDK (antigravity-3)",
+    "runtimes / Runtime integrations and TypeScript SDK (antigravity-4)",
+    "runtimes / Runtime integrations and TypeScript SDK (antigravity-5)",
+    "runtimes / Runtime integrations and TypeScript SDK (antigravity-6)",
+    "runtimes / Runtime integrations and TypeScript SDK (opencode-1)",
+    "runtimes / Runtime integrations and TypeScript SDK (opencode-2)",
+    "runtimes / Runtime integrations and TypeScript SDK (sdk-and-integrations)",
     "desktop / Linux tests",
     "desktop / macOS universal package",
     "desktop / Windows package and smoke test",
@@ -52,6 +160,16 @@ REQUIRED_JOBS = (
     "desktop / Update from a local feed (Windows)",
     "scripts / Scripts and guards shard 0",
     "scripts / Scripts and guards shard 1",
+    "scripts / Scripts and guards shard 2",
+    "scripts / Scripts and guards shard 3",
+    "scripts / Scripts and guards shard 4",
+    "scripts / Scripts and guards shard 5",
+    "scripts / Scripts and guards shard 6",
+    "scripts / Scripts and guards shard 7",
+    "scripts / Scripts and guards shard 8",
+    "scripts / Scripts and guards shard 9",
+    "scripts / Scripts and guards shard 10",
+    "scripts / Scripts and guards shard 11",
 )
 ALLOWED_CONCLUSIONS = frozenset(("success", "skipped", "neutral"))
 
@@ -145,10 +263,58 @@ def is_full_green_run(run, jobs):
     return True
 
 
+def _positive_int(value, label):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise GreenCommitError(f"{label} must be a positive integer")
+    return value
+
+
+def _validate_workflow(workflow):
+    if not isinstance(workflow, str) or not WORKFLOW.fullmatch(workflow) or ".." in workflow:
+        raise GreenCommitError("workflow must be a simple workflow file name or ID")
+
+
+def _parse_json_object(raw, label):
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise GreenCommitError(f"{label} returned invalid JSON") from exc
+    if not isinstance(payload, dict):
+        raise GreenCommitError(f"{label} returned a non-object JSON payload")
+    return payload
+
+
+def _write_json_atomic(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(json.dumps(payload, indent=2) + "\n")
+            handle.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def fetch_successful_runs(repository, workflow=WORKFLOW_FILE, max_pages=3, runner=subprocess.check_output):
     """Fetch recent successful workflow runs on main for the given workflow file."""
     if not REPOSITORY.fullmatch(repository):
         raise GreenCommitError("repository must be owner/name")
+    _validate_workflow(workflow)
+    max_pages = _positive_int(max_pages, "max_pages")
     runs = []
     for page in range(1, max_pages + 1):
         endpoint = (
@@ -156,8 +322,12 @@ def fetch_successful_runs(repository, workflow=WORKFLOW_FILE, max_pages=3, runne
             f"?branch=main&status=success&per_page=100&page={page}"
         )
         raw = runner(["gh", "api", endpoint], text=True, timeout=120)
-        payload = json.loads(raw)
-        page_runs = payload.get("workflow_runs") or []
+        payload = _parse_json_object(raw, f"workflow {workflow} runs")
+        page_runs = payload.get("workflow_runs")
+        if page_runs is None:
+            page_runs = []
+        if not isinstance(page_runs, list):
+            raise GreenCommitError(f"workflow {workflow} runs payload must contain a list")
         runs.extend(page_runs)
         if len(page_runs) < 100:
             break
@@ -165,18 +335,36 @@ def fetch_successful_runs(repository, workflow=WORKFLOW_FILE, max_pages=3, runne
 
 
 def fetch_run_jobs(repository, run_id, max_pages=5, runner=subprocess.check_output):
-    """Fetch all jobs for a workflow run."""
+    """Fetch all jobs for a workflow run, failing closed if the job list is truncated."""
     if not REPOSITORY.fullmatch(repository):
         raise GreenCommitError("repository must be owner/name")
+    run_id = _positive_int(run_id, "run_id")
+    max_pages = _positive_int(max_pages, "max_pages")
     jobs = []
+    expected_total = None
+    last_page_full = False
     for page in range(1, max_pages + 1):
-        endpoint = f"repos/{repository}/actions/runs/{int(run_id)}/jobs?per_page=100&page={page}"
+        endpoint = f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100&page={page}"
         raw = runner(["gh", "api", endpoint], text=True, timeout=120)
-        payload = json.loads(raw)
-        page_jobs = payload.get("jobs") or []
+        payload = _parse_json_object(raw, f"workflow run {run_id} jobs")
+        page_jobs = payload.get("jobs")
+        if page_jobs is None:
+            page_jobs = []
+        if not isinstance(page_jobs, list):
+            raise GreenCommitError(f"workflow run {run_id} jobs payload must contain a list")
+        raw_total = payload.get("total_count")
+        if raw_total is not None:
+            if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total < 0:
+                raise GreenCommitError(f"workflow run {run_id} jobs total_count must be a non-negative integer")
+            expected_total = raw_total
         jobs.extend(page_jobs)
-        if len(page_jobs) < 100:
+        last_page_full = len(page_jobs) >= 100
+        if expected_total is not None and len(jobs) >= expected_total:
             break
+        if not last_page_full:
+            break
+    if (expected_total is not None and len(jobs) < expected_total) or (expected_total is None and last_page_full):
+        raise GreenCommitError(f"workflow run {run_id} job list was truncated after {max_pages} page(s)")
     return jobs
 
 
@@ -187,8 +375,12 @@ def select_green_commit(candidates, runs, jobs_for_run, workflow=WORKFLOW_FILE):
         if not isinstance(run, dict):
             continue
         sha = run.get("head_sha")
+        raw_id = run.get("id")
         if (
-            run.get("head_branch") == "main"
+            not isinstance(raw_id, bool)
+            and isinstance(raw_id, int)
+            and raw_id > 0
+            and run.get("head_branch") == "main"
             and run.get("status") == "completed"
             and run.get("conclusion") == "success"
             and isinstance(sha, str)
@@ -196,11 +388,11 @@ def select_green_commit(candidates, runs, jobs_for_run, workflow=WORKFLOW_FILE):
         ):
             runs_by_sha.setdefault(sha, []).append(run)
     for sha_runs in runs_by_sha.values():
-        sha_runs.sort(key=lambda item: int(item.get("id") or 0), reverse=True)
+        sha_runs.sort(key=lambda item: item["id"], reverse=True)
 
     for commit in candidates:
         for run in runs_by_sha.get(commit, ()):
-            run_id = int(run["id"])
+            run_id = run["id"]
             jobs = jobs_for_run(run_id)
             if is_full_green_run(run, jobs):
                 result = {
@@ -227,6 +419,8 @@ def main(argv=None):
 
     if not REPOSITORY.fullmatch(args.repository):
         raise GreenCommitError("repository must be owner/name")
+    _validate_workflow(args.workflow)
+    _positive_int(args.max_pages, "max_pages")
 
     candidates = candidate_commits(args.head, args.previous_commit, max_commits=args.max_commits)
     if not candidates:
@@ -252,8 +446,7 @@ def main(argv=None):
         return 0
 
     if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(selected, indent=2) + "\n")
+        _write_json_atomic(args.out, selected)
     print(selected["commit"])
     return 0
 

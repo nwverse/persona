@@ -1,7 +1,9 @@
 package cardanswer
 
 import (
+	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -26,5 +28,65 @@ func TestReadOnlySaysWhereToAnswer(t *testing.T) {
 	}
 	if IsReadOnly(errors.New("something else")) {
 		t.Error("any error reads as a card to read")
+	}
+}
+
+// What a client gets for an answer to a card to read. That of a blocked bot says, like every other call about it, that nothing
+// went and that asking again is of no use.
+func TestWriteReadOnly(t *testing.T) {
+	for _, tc := range []struct {
+		err       error
+		status    int
+		code      string
+		delivered string
+	}{
+		{ErrBotBlocked, 403, proto.CodeBotBlocked, "none"},
+		{ReadOnly(proto.Interaction{Kind: proto.IxPermission, TerminalOnly: true, AnswerIn: proto.AnswerAppOrca}), 409, "terminal_only", ""},
+	} {
+		if !IsReadOnly(tc.err) {
+			t.Errorf("%v is not a card to read", tc.err)
+		}
+		rec := httptest.NewRecorder()
+		WriteReadOnly(rec, tc.err)
+		var body struct {
+			Code      string `json:"code"`
+			Delivered string `json:"delivered"`
+			Retryable *bool  `json:"retryable"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != tc.status || body.Code != tc.code || body.Delivered != tc.delivered ||
+			tc.delivered != "" && (body.Retryable == nil || *body.Retryable) {
+			t.Errorf("%v: %d %s", tc.err, rec.Code, rec.Body)
+		}
+	}
+}
+
+// A terminal's card can be put away by whoever has it, and by nothing else: not with a choice, not by the assistant, and
+// not a card another app takes the answer to.
+func TestHandsBackOnlyPutsATerminalCardAway(t *testing.T) {
+	yes := true
+	terminal := proto.Interaction{Kind: proto.IxScreen, TerminalOnly: true}
+	for _, tc := range []struct {
+		name string
+		ix   proto.Interaction
+		r    proto.Resolution
+		want bool
+	}{
+		{"handed back", terminal, proto.Resolution{Dismiss: true}, true},
+		{"a choice", terminal, proto.Resolution{Option: "2"}, false},
+		{"keys", terminal, proto.Resolution{Keys: []string{"enter"}}, false},
+		{"allowed", terminal, proto.Resolution{Allow: &yes}, false},
+		{"handed back with an empty form", terminal, proto.Resolution{Dismiss: true, Answers: map[string]string{}}, true},
+		{"handed back, and why", terminal, proto.Resolution{Dismiss: true, Reason: proto.DismissedInChat}, true},
+		{"handed back with a choice", terminal, proto.Resolution{Dismiss: true, Option: "2"}, false},
+		{"handed back with words", terminal, proto.Resolution{Dismiss: true, Text: "yes"}, false},
+		{"handed back with keys", terminal, proto.Resolution{Dismiss: true, PreKeys: []string{"2"}}, false},
+		{"handed back and allowed", terminal, proto.Resolution{Dismiss: true, Allow: &yes}, false},
+		{"by the assistant", terminal, proto.Resolution{Dismiss: true, AnsweredBy: proto.AnsweredByAssistant}, false},
+		{"a question of the thread", proto.Interaction{Kind: proto.IxQuestion, TerminalOnly: true}, proto.Resolution{Dismiss: true}, false},
+		{"a card for Orca", proto.Interaction{Kind: proto.IxScreen, TerminalOnly: true, AnswerIn: proto.AnswerAppOrca}, proto.Resolution{Dismiss: true}, false},
+	} {
+		if got := HandsBack(tc.ix, tc.r); got != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
 	}
 }

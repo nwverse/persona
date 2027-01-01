@@ -2,9 +2,11 @@ package assistant
 
 import (
 	"context"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 )
 
 // A direction's lead that a hand-over of the owner's quoted words was sent into waits for the owner's Start before the
@@ -13,7 +15,7 @@ import (
 // marked user_requested, would start in the wrong repository before the owner sees it. So from the moment such a
 // hand-over is sent into the lead, task_plan there ignores user_requested, whatever opened the turn, until the owner's
 // next message to that conversation is submitted (userSpoke). The mark is saved with the relay state
-// (relayState.Handed) before the send leaves (holdForHandover), since a try that ends in doubt, or a manager restart
+// (relay.Ledger.ReserveHandover) before the send leaves (holdForHandover), since a try that ends in doubt, or a manager restart
 // during it, has opened the lead's turn before any answer or look says so; it is taken back only when the try was
 // definitely not taken and the lead had no mark before. It has no expiry and holds after the conversation stops being
 // a lead. Only task_plan reads it: agent_start, agent_send with resume and the lead's own tools are unchanged, and so is
@@ -38,15 +40,12 @@ import (
 //     a place new to the lead waits for the owner's Start, as before.
 
 // handoverFor starts a hand-over only for a quoted send with a direction's lead on either end.
-func (s *Service) handoverFor(ctx context.Context, from, to, toTitle string, quote *relayRequest) (string, func()) {
+func (s *Service) handoverFor(ctx context.Context, from, to, toTitle string, quote *quoteverify.Request) (string, func()) {
 	if quote == nil || !s.supervisionRoleOf(ctx, from).IsLeader() && !s.supervisionRoleOf(ctx, to).IsLeader() {
 		return "", func() {}
 	}
 	return s.handovers.For(from, to, toTitle, quote.Conversation, quote.MessageID)
 }
-
-// handoverBook is the root alias for the state machine in relayfold.
-type handoverBook = relayfold.HandoverBook
 
 // bindRelayBooks connects the settings-backed relay books lazily. currentStore reads the latest injected store,
 // so tests and manager store swaps do not need to rebind them.
@@ -63,85 +62,41 @@ func (s *Service) bindRelayBooks() {
 // holdForHandover: message msg is about to be sent into conversation to (deliverRelay). When it is a hand-over of the
 // owner's quoted words, still kept, and to is a direction's lead, the lead waits from now, saved before the send
 // leaves. done takes the try's outcome: a try definitely not taken (sendNotTaken) takes back a mark this try set.
-func (s *Service) holdForHandover(to string, msg relayMsg) (done func(err error)) {
+func (s *Service) holdForHandover(to string, msg relay.Message) (done func(err error)) {
 	if msg.Handover == "" || !s.supervisionRoleOf(context.Background(), to).IsLeader() || !s.handovers.Kept(msg.Handover) {
 		return func(error) {}
 	}
-	now := time.Now().UTC()
-	b := &s.relays
-	b.mu.Lock()
-	if !s.relayLocked(context.Background()) {
-		b.mu.Unlock()
-		return func(error) {}
-	}
-	_, had := b.st.Handed[to]
-	if b.st.Handed == nil {
-		b.st.Handed = map[string]time.Time{}
-	}
-	b.st.Handed[to] = now
-	s.saveRelayBestEffortLocked()
-	b.mu.Unlock()
-	if !had {
+	fresh, undo := s.relays.ReserveHandover(to)
+	if fresh {
 		s.logf("lead %s: a hand-over of the owner's words is sent; its writable plans wait for Start until the owner writes there", short(to))
 	}
 	return func(err error) {
-		if err == nil || had || !sendNotTaken(err) {
-			return
-		}
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if at, ok := b.st.Handed[to]; ok && at.Equal(now) { // not set again, nor ended by the owner, meanwhile
-			delete(b.st.Handed, to)
-			s.saveRelayBestEffortLocked()
+		if err != nil && sendNotTaken(err) && undo() {
 			s.logf("lead %s: the hand-over did not go in; its plans start as before", short(to))
 		}
 	}
 }
 
 // handoverWentInRoot projects the relay message onto the hand-over book.
-func (s *Service) handoverWentInRoot(to string, msg relayMsg) {
+func (s *Service) handoverWentInRoot(to string, msg relay.Message) {
 	s.handovers.WentIn(to, msg.From, msg.Handover, msg.Answers, msg.At)
 }
 
 // noteHandedOver: message msg went into conversation to (relayDelivered). A hand-over that went into a lead marks it,
 // also when its try was sent by a version that did not mark it before the send.
-func (s *Service) noteHandedOver(to string, msg relayMsg) {
+func (s *Service) noteHandedOver(to string, msg relay.Message) {
 	if msg.Handover == "" || !s.supervisionRoleOf(context.Background(), to).IsLeader() {
 		return
 	}
 	if e, ok := s.handovers.Entry(msg.Handover); !ok || e.To != to || e.State != relayfold.HandoverDelivered && e.State != relayfold.HandoverAnswered {
 		return
 	}
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return
-	}
-	if b.st.Handed == nil {
-		b.st.Handed = map[string]time.Time{}
-	}
-	if _, ok := b.st.Handed[to]; !ok {
-		b.st.Handed[to] = time.Now().UTC()
-		s.saveRelayBestEffortLocked()
-	}
-}
-
-// handedOver: a hand-over of the owner's quoted words was sent into conversation id since the owner last wrote there.
-func (s *Service) handedOver(id string) bool {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return false
-	}
-	_, ok := b.st.Handed[id]
-	return ok
+	s.relays.NoteHandover(to)
 }
 
 // handedWords: request r is the owner's message of a kept hand-over that was delivered into conversation lead (a quoted
 // part of a message names that message).
-func (s *Service) handedWords(lead string, r *BriefRequest) bool {
+func (s *Service) handedWords(lead string, r *briefs.BriefRequest) bool {
 	if r == nil || r.MessageID == "" {
 		return false
 	}

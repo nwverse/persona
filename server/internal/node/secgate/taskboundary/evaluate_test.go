@@ -359,3 +359,223 @@ func TestEvaluateSortAndUniqOutputOperands(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluatePascalCasePathsAndShellArgv(t *testing.T) {
+	home := t.TempDir()
+	repo := filepath.Join(home, "repo")
+	allowed := filepath.Join(repo, "allowed")
+	outside := filepath.Join(home, "outside")
+	for _, dir := range []string{allowed, outside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rootBC := &proto.BoundaryConstraints{WritableRoots: []string{allowed}}
+	for _, tc := range []struct {
+		name  string
+		tool  string
+		input map[string]any
+	}{
+		{"write_file Path inside", "write_file", map[string]any{"Path": filepath.Join(allowed, "a.go")}},
+		{"edit_file FilePath inside", "edit_file", map[string]any{"FilePath": filepath.Join(allowed, "b.go")}},
+		{"notebook_edit NotebookPath inside", "notebook_edit", map[string]any{"NotebookPath": filepath.Join(allowed, "c.ipynb")}},
+		{"run_command command_line readonly", "run_command", map[string]any{"command_line": "git status"}},
+		{"run_command commandLine readonly", "run_command", map[string]any{"commandLine": "git diff"}},
+		{"shell bash -lc argv readonly", "shell", map[string]any{"command": []string{"bash", "-lc", "git status"}}},
+		{"shell /bin/sh -c argv in-root write", "shell", map[string]any{"command": []string{"/bin/sh", "-c", "echo ok > " + filepath.Join(allowed, "out.txt")}}},
+	} {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			dec := taskboundary.Evaluate(rootBC, home, repo, repo, tc.tool, "", mustJSON(t, tc.input), nil, nil)
+			if dec.Denied() {
+				t.Fatalf("%s unexpectedly denied: %s", tc.name, dec.Reason())
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		tool  string
+		input map[string]any
+	}{
+		{"write_file Path outside", "write_file", map[string]any{"Path": filepath.Join(outside, "a.go")}},
+		{"edit_file FilePath outside", "edit_file", map[string]any{"FilePath": filepath.Join(outside, "b.go")}},
+		{"notebook_edit NotebookPath outside", "notebook_edit", map[string]any{"NotebookPath": filepath.Join(outside, "c.ipynb")}},
+		{"shell bash -lc argv outside write", "shell", map[string]any{"command": []string{"bash", "-lc", "echo pwn > " + filepath.Join(outside, "pwn.txt")}}},
+		{"shell non-shell argv fails closed", "shell", map[string]any{"command": []string{"python3", "-c", "print(1)"}}},
+	} {
+		t.Run("deny_"+tc.name, func(t *testing.T) {
+			dec := taskboundary.Evaluate(rootBC, home, repo, repo, tc.tool, "", mustJSON(t, tc.input), nil, nil)
+			if !dec.Denied() || dec.Code() != "writable_roots" {
+				t.Fatalf("%s: got denied=%v code=%q, want denied/writable_roots", tc.name, dec.Denied(), dec.Code())
+			}
+		})
+	}
+
+	noWriteBC := &proto.BoundaryConstraints{NoFileWrites: true}
+	if dec := taskboundary.Evaluate(noWriteBC, home, repo, repo, "shell", "", mustJSON(t, map[string]any{"command": []string{"bash", "-lc", "git status"}}), nil, nil); dec.Denied() {
+		t.Fatalf("readonly shell argv under no_file_writes unexpectedly denied: %s", dec.Reason())
+	}
+	if dec := taskboundary.Evaluate(noWriteBC, home, repo, repo, "shell", "", mustJSON(t, map[string]any{"command": []string{"bash", "-lc", "touch x"}}), nil, nil); !dec.Denied() || dec.Code() != "no_file_writes" {
+		t.Fatalf("writing shell argv under no_file_writes: got denied=%v code=%q, want denied/no_file_writes", dec.Denied(), dec.Code())
+	}
+}
+
+func TestEvaluateEquivalentWritableRoots(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink root equivalence test")
+	}
+	home := t.TempDir()
+	repo := filepath.Join(home, "repo")
+	allowed := filepath.Join(repo, "allowed")
+	outside := filepath.Join(home, "outside")
+	for _, dir := range []string{allowed, outside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkToAllowed := filepath.Join(home, "allowed-link")
+	if err := os.Symlink(allowed, linkToAllowed); err != nil {
+		t.Fatal(err)
+	}
+	linkToRepo := filepath.Join(home, "repo-link")
+	if err := os.Symlink(repo, linkToRepo); err != nil {
+		t.Fatal(err)
+	}
+	regularFile := filepath.Join(home, "not-a-dir.txt")
+	if err := os.WriteFile(regularFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loopA := filepath.Join(home, "loop-a")
+	loopB := filepath.Join(home, "loop-b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+
+	inTarget := filepath.Join(allowed, "out.txt")
+	outTarget := filepath.Join(outside, "escape.txt")
+
+	for _, tc := range []struct {
+		name       string
+		sessionCwd string
+		roots      []string
+	}{
+		{"symlink alias and real path", repo, []string{linkToAllowed, allowed}},
+		{"tilde path and expanded absolute path", repo, []string{"~/repo/allowed", allowed}},
+		{"relative dot via symlink cwd and real repo path", linkToRepo, []string{".", repo}},
+		{"relative path under home and tilde path", home, []string{"repo/allowed", "~/repo/allowed"}},
+	} {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			bc := &proto.BoundaryConstraints{WritableRoots: tc.roots}
+			if dec := taskboundary.Evaluate(bc, home, tc.sessionCwd, tc.sessionCwd, "Write", "", mustJSON(t, map[string]any{"file_path": inTarget}), nil, nil); dec.Denied() {
+				t.Fatalf("Evaluate(in-root) unexpectedly denied for roots %v: %s", tc.roots, dec.Reason())
+			}
+			if dec := taskboundary.CheckTransferPath(bc, home, tc.sessionCwd, inTarget); dec.Denied() {
+				t.Fatalf("CheckTransferPath(in-root) unexpectedly denied for roots %v: %s", tc.roots, dec.Reason())
+			}
+			if dec := taskboundary.Evaluate(bc, home, tc.sessionCwd, tc.sessionCwd, "Write", "", mustJSON(t, map[string]any{"file_path": outTarget}), nil, nil); !dec.Denied() || dec.Code() != "writable_roots" {
+				t.Fatalf("Evaluate(outside) got denied=%v code=%q, want denied/writable_roots", dec.Denied(), dec.Code())
+			}
+			if dec := taskboundary.CheckTransferPath(bc, home, tc.sessionCwd, outTarget); !dec.Denied() || dec.Code() != "writable_roots" {
+				t.Fatalf("CheckTransferPath(outside) got denied=%v code=%q, want denied/writable_roots", dec.Denied(), dec.Code())
+			}
+		})
+	}
+
+	// Any single unresolvable/non-directory root must still fail closed even when paired with a valid root.
+	for _, tc := range []struct {
+		name  string
+		roots []string
+	}{
+		{"valid root plus regular file", []string{allowed, regularFile}},
+		{"valid root plus symlink loop", []string{allowed, loopA}},
+	} {
+		t.Run("fail_closed_"+tc.name, func(t *testing.T) {
+			bc := &proto.BoundaryConstraints{WritableRoots: tc.roots}
+			if dec := taskboundary.Evaluate(bc, home, repo, repo, "Write", "", mustJSON(t, map[string]any{"file_path": inTarget}), nil, nil); !dec.Denied() || dec.Code() != "writable_roots" {
+				t.Fatalf("Evaluate(%s) got denied=%v code=%q, want denied/writable_roots", tc.name, dec.Denied(), dec.Code())
+			}
+			if dec := taskboundary.CheckTransferPath(bc, home, repo, inTarget); !dec.Denied() || dec.Code() != "writable_roots" {
+				t.Fatalf("CheckTransferPath(%s) got denied=%v code=%q, want denied/writable_roots", tc.name, dec.Denied(), dec.Code())
+			}
+		})
+	}
+}
+
+func TestEvaluateWritableRootsVerification(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX writable-root test")
+	}
+	home := t.TempDir()
+	root := filepath.Join(home, "work")
+	for _, dir := range []string{filepath.Join(root, "pkg"), filepath.Join(home, "outside")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("../outside", filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	bc := &proto.BoundaryConstraints{WritableRoots: []string{root}}
+	check := func(b *proto.BoundaryConstraints, tool, cmd, want string) {
+		t.Helper()
+		raw := mustJSON(t, map[string]string{"command": cmd})
+		got := taskboundary.Evaluate(b, home, root, root, tool, "", raw, nil, nil)
+		if got.Denied() != (want != "") || got.Code() != want {
+			t.Errorf("%s(%q) got %q (%s), want %q", tool, cmd, got.Code(), got.Reason(), want)
+		}
+	}
+
+	t.Run("inspection and scoped builds", func(t *testing.T) {
+		for _, cmd := range []string{
+			"env", "env | grep '^GO'", "go env -json GOCACHE GOTMPDIR",
+			"grep -rn needle . 2>/dev/null && gofmt -l .",
+			"rg -l needle . > matches", "find . -name '*.go' 2>/dev/null | head && go vet ./...",
+			"go vet ./pkg && ls *.go", "cd pkg && go build .",
+			"GOWORK=off go build ./...", "go build -mod=readonly -o bin ./pkg", "go build -o /dev/null ./pkg",
+			"env GOWORK=off go build -o=bin ./pkg",
+			"GOCACHE='" + root + "/cache' GOTMPDIR='" + root + "/tmp' go build -race ./pkg 2>&1 | head",
+		} {
+			check(bc, "Bash", cmd, "")
+		}
+	})
+
+	t.Run("test execution lacks confinement proof", func(t *testing.T) {
+		for _, cmd := range []string{
+			"go test", "go test -run=^$", "go test -run=^$ ./pkg", "go test -run TestOne ./pkg && ls *.go",
+			"cd pkg && go test -count=1 -run '^TestOne$' .", "env GOWORK=off go test ./pkg",
+			"GOCACHE='" + root + "/cache' GOTMPDIR='" + root + "/tmp' go test -race -run TestOne ./pkg 2>&1 | head",
+			"go test -c -o /dev/null ./pkg",
+		} {
+			check(bc, "Bash", cmd, "writable_roots")
+		}
+	})
+
+	t.Run("unproven or outside writes", func(t *testing.T) {
+		for _, cmd := range []string{
+			"go build -o=../outside/bin ./pkg", "go vet ./escape", "GOCACHE=/outside go build .",
+			"cd ../outside; go vet .", "go build && rm ../outside/file",
+			"go build -o /outside/bin .", "go test -o=../outside/test ./pkg",
+			"go build -o escape/bin .", "go build -o $OUT .", "go build -o {bin,../outside/bin} .",
+			"go test -coverprofile=../outside/cover", "go test -exec sh .", "go test -args -out ../outside/file",
+			"go vet -vettool=./tool ./pkg", "go -C ../outside build", "go test ./escape",
+			"cd ../outside && go build", "cd ../outside; go test -run TestOne",
+			"GOCACHE=/outside go test .", "env GOTMPDIR=/outside go vet .",
+			"GOFLAGS='-o=/outside/bin' go build", "GOFLAGS='-o=/outside/bin'; go build",
+			"printf -v GOFLAGS %s -o=/outside/bin && go build",
+			"go env -w GOWORK=off", "gofmt -w ../outside/x.go", "gofmt -cpuprofile /outside/cpu .",
+			"env sh -c 'touch ../outside/x'", "rg --pre ./tool needle .", "find . -delete",
+			"find . -fprint ../outside/list", "find . -exec touch ../outside/x ';'",
+			"env > ../outside/log", "go build >&../outside/log", "go vet ./pkg 2>escape/log",
+			"grep -rn needle . | head >> ../outside/log", "go test && rm ../outside/file",
+			"mv file ../outside/file", "cp file ../outside/file", "sed -i s/a/b/ ../outside/file",
+		} {
+			check(bc, "Bash", cmd, "writable_roots")
+		}
+		check(bc, "PowerShell", "go build", "writable_roots")
+		check(&proto.BoundaryConstraints{NoFileWrites: true}, "Bash", "go test -run TestOne .", "no_file_writes")
+	})
+}

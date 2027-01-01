@@ -21,6 +21,43 @@ nonisolated enum BackgroundFoldCategory: String, CaseIterable, Hashable, Sendabl
         self = BackgroundFoldCategory(rawValue: kind) ?? .notice
     }
 
+    /// Maps a client background-fold category onto its configurable timeline class, or nil when unknown/unmapped.
+    var timelineClass: TimelineEntryClass? {
+        switch self {
+        case .supervision: .supervision
+        case .conversation: .conversationRelay
+        case .patrol: .patrolFollowup
+        case .scheduledTask: .scheduledTask
+        case .internalReview: .settledDispatch
+        case .settledApproval: .settledApproval
+        case .extensionKind: .extensionInfo
+        case .notice: .taskDoneNotice
+        case .autoForward: .inboxAutoForward
+        case .autoRouted: .settledDispatch
+        case .autoSection: .autoRollover
+        }
+    }
+
+    init?(timelineClass: TimelineEntryClass) {
+        switch timelineClass {
+        case .supervision: self = .supervision
+        case .conversationRelay: self = .conversation
+        case .patrolFollowup: self = .patrol
+        case .scheduledTask: self = .scheduledTask
+        case .settledDispatch: self = .internalReview
+        case .settledApproval: self = .settledApproval
+        case .inboxAutoForward: self = .autoForward
+        case .extensionInfo: self = .extensionKind
+        case .taskDoneNotice: self = .notice
+        case .autoRollover: self = .autoSection
+        case .todayBriefing, .activeTaskCard, .answeredReceipt, .draftSuggestion, .dynamicViewReport,
+             .compactionRecap, .modeChange, .deviceHandoff:
+            self = .notice
+        case .protected, .unknownValue, .unknown:
+            return nil
+        }
+    }
+
     var title: String {
         switch self {
         case .supervision: String(localized: "Supervision [Background Fold]")
@@ -98,9 +135,14 @@ struct BackgroundFoldSummary: Equatable {
                     }
                 }
             case .feed(let item):
-                let category: BackgroundFoldCategory =
-                    item.inboxForwardStatus != nil || (item.text ?? "").hasPrefix("Inbox auto-forward (")
-                    ? .autoForward : .autoRouted
+                let category: BackgroundFoldCategory
+                if item.inboxForwardStatus != nil || (item.text ?? "").hasPrefix("Inbox auto-forward (") {
+                    category = .autoForward
+                } else if item.kind == .routed {
+                    category = .autoRouted
+                } else {
+                    category = .notice
+                }
                 counts[category, default: 0] += 1
                 total += 1
             }
@@ -157,9 +199,12 @@ nonisolated enum BackgroundFoldPolicy {
         if isTurnInterrupt(item) { return true }
         if item.role == "assistant", item.kind == .text, item.narration != true {
             if item.isError == true { return true }
-            if let text = item.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
-               !text.hasSuffix("（正在重试）"), APIErrorInfo.parse(text) != nil { // i18n-ignore: transcript marker
-                return true
+            // Only a text that can be an API error is trimmed: this asks of every reply in a quiet round.
+            if let raw = item.text, ChatLines.mayBeAPIError(raw) {
+                let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty, !text.hasSuffix("（正在重试）"), APIErrorInfo.parse(text) != nil { // i18n-ignore: transcript marker
+                    return true
+                }
             }
         }
         guard item.kind == .notice, item.task == nil, item.wake != true, let raw = item.text else { return false }
@@ -172,6 +217,16 @@ nonisolated enum BackgroundFoldPolicy {
 
     private static func jsonValue(_ result: Item?) -> JSONValue? {
         guard let result, let text = result.text else { return nil }
+        guard text.utf8.count <= jsonMemoBytes else { return decodeJSON(text) }
+        return jsonMemo(text, decodeJSON)
+    }
+
+    /// Each round's results are read again on every projection of the chat: decoded once per text, the large ones
+    /// each time rather than kept.
+    private static let jsonMemo = TextMemo<JSONValue?>(limit: 4096)
+    private static let jsonMemoBytes = 64 * 1024
+
+    private static func decodeJSON(_ text: String) -> JSONValue? {
         let raw = HubNaming.stripToolResultTimestampHeaders(text)
         if let value = try? JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8)) { return value }
         if let start = raw.firstIndex(of: "{"), let end = raw.lastIndex(of: "}"), start < end,

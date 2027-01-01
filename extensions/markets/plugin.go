@@ -152,10 +152,15 @@ func (p *plugin) configure(ip pluginkit.InitParams) error {
 	return nil
 }
 
-// readRefs reads stored or configured refs, dropping what no source takes and repeats.
+// readRefs reads stored or configured refs, dropping what no source takes,
+// repeats and anything past watchMost: a hand-edited or older watchlist must not
+// grow the page beyond the wire's item limit or fan out unbounded quote reads.
 func (p *plugin) readRefs(list []string) []Ref {
 	var out []Ref
 	for _, s := range list {
+		if len(out) >= watchMost {
+			break
+		}
 		if r, ok := p.srcs.parse(s); ok && !slices.Contains(out, r) {
 			out = append(out, r)
 		}
@@ -458,16 +463,23 @@ func (p *plugin) handlers() map[string]pluginkit.Handler {
 	return h
 }
 
+// writeAtomic persists state through the shared atomic writer. Before writing it
+// refuses an oversized payload and a data directory that is itself a symbolic
+// link (the shared writer replaces the final link safely, but must not be made
+// to create files inside a directory the hub did not hand over).
 func writeAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if len(data) > stateMaxBytes {
+		return fmt.Errorf("state too large: %d bytes", len(data))
+	}
+	dir := filepath.Dir(path)
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return errors.New("state directory must be a real directory")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return pluginkit.WriteFileAtomic(path, data, 0o600)
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }

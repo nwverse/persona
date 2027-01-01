@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
@@ -24,7 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,8 +37,11 @@ type Host interface {
 	platform.SessionLookup
 	platform.Request
 
-	// ActiveExternalWatchWake is the watch of Service.activeExternalWatchWake's mark (1 uses).
+	// ActiveExternalWatchWake is the watch of source.Desk's active wake mark (1 uses).
 	ActiveExternalWatchWake(machine string, session string, now time.Time) (assistantwire.ExternalWatchID, bool)
+	// ArchiveQuietScheduledConversation archives a verified fresh-run conversation.
+	// The root implementation owns all safety fences and the activity-aware commit.
+	ArchiveQuietScheduledConversation(ctx context.Context, machine, session string, expectedRev int64, expectedUpdatedAt time.Time) (bool, error)
 	// ArmFanoutWake is Service.armFanoutWake (1 uses).
 	ArmFanoutWake(w DelayedWait, persisted bool)
 	// ArmReceiptRecheck is Service.armReceiptRecheck (1 uses).
@@ -53,19 +56,12 @@ type Host interface {
 	CrossSpaceDenied(ctx context.Context, callerSpace string, targetSpace string) bool
 	// DefaultPermissionMode is Service.defaultPermissionMode (2 uses).
 	DefaultPermissionMode(ctx context.Context) string
-	// RunWaits reports whether a run waits outside conversation id: while its context is being cleared, or, asked last for
-	// a run that is due, while its latest turn is a safety refusal.
-	RunWaits(ctx context.Context, machine string, id string, due bool) bool
-	// DirectionTaskPrompt is Service.directionTaskPrompt (1 uses).
-	DirectionTaskPrompt(ctx context.Context, t Task, due time.Time, now time.Time, loc *time.Location, manual bool, kb bool) string
 	// EnsureFanoutLoaded is Service.ensureFanoutLoaded (1 uses).
 	EnsureFanoutLoaded(ctx context.Context)
 	// ExitRedact is Service.exitRedact (4 uses).
 	ExitRedact(ctx context.Context, text string, sid string, space string) bool
 	// FanoutSenderWindow is Service.fanoutSenderWindow (2 uses).
 	FanoutSenderWindow(sender string, now time.Time) map[string]time.Time
-	// GateRun is Service.gateRun (1 uses).
-	GateRun(ctx context.Context, t Task) error
 	// HandedOver is Service.handedOver (1 uses).
 	HandedOver(id string) bool
 	// HumanSentFirst is Service.humanSentFirst (1 uses).
@@ -92,10 +88,6 @@ type Host interface {
 	LastTurnItems(ctx context.Context, machine string, sid string) ([]proto.Item, bool)
 	// LoadWork is Service.loadWork (1 uses).
 	LoadWork(ctx context.Context) bool
-	// MachineFallbackScheduleMachine is Service.machineFallbackScheduleMachine (1 uses).
-	MachineFallbackScheduleMachine(ctx context.Context, defMachine string, now time.Time) string
-	// ManagerCardsOf is Service.managerCardsOf (1 uses).
-	ManagerCardsOf(machine string, id string) (int, bool)
 	// ManagerOriginDecision is Service.managerOriginDecision (1 uses).
 	ManagerOriginDecision(ctx context.Context, machine string, session string, startOrigin string, newConversation bool) (string, bool)
 	// MissingAssistantMachine is Service.missingAssistantMachine (1 uses).
@@ -112,14 +104,12 @@ type Host interface {
 	NodeCall(ctx context.Context, machine string, method string, params any, out any) error
 	// NodeLayer is Service.nodeLayer (1 uses).
 	NodeLayer() bool
-	// NoteAsked is Service.noteAsked (1 uses).
+	// NoteAsked records that the conversation pushed what matters itself (donealert.Book).
 	NoteAsked(session string)
-	// NoteReportTurn is Service.noteReportTurn (1 uses).
+	// NoteReportTurn marks the turn a scheduled run starts to be pushed whatever its length (donealert.Book).
 	NoteReportTurn(session string)
 	// ObserveStoreWriteErr is Service.observeStoreWriteErr (12 uses).
 	ObserveStoreWriteErr(err error)
-	// OwnQuestionOut is Service.ownQuestionOut (1 uses).
-	OwnQuestionOut(machine string, id string) bool
 	OwnerHold(now time.Time) func(Task, time.Time) time.Duration
 	// PrepareSpace is Service.prepareSpace (3 uses).
 	PrepareSpace(ctx context.Context, machine string, space string) (string, error)
@@ -128,12 +118,6 @@ type Host interface {
 	PrepareWorkoutRun(ctx context.Context, t Task) (Task, WorkoutRouting, error)
 	// PublishSessions is Service.publishSessions (1 uses).
 	PublishSessions(machine string)
-	// QuietRow is Service.quietRow (1 uses).
-	QuietRow(c proto.Session) func(proto.Session) bool
-	// QuietRowAt is Service.quietRowAt (1 uses).
-	QuietRowAt(rev int64, seen time.Time) func(proto.Session) bool
-	// RaiseScheduledTodo is Service.raiseScheduledTodo (1 uses).
-	RaiseScheduledTodo(ctx context.Context, task Task, run ScheduleRun, result ScheduleTodoAssessment) (ScheduleTodoProgress, bool)
 	// RedactedNotice is Service.redactedNotice (4 uses).
 	RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string)
 	// RetargetFormerMainTask is Service.retargetFormerMainTask (1 uses).
@@ -142,8 +126,6 @@ type Host interface {
 	RunRetry() time.Duration
 	// ScheduleFailureTarget is Service.scheduleFailureTarget (2 uses).
 	ScheduleFailureTarget(ctx context.Context, t Task) (string, bool)
-	// ScheduledTodoSnapshot is Service.scheduledTodoSnapshot (2 uses).
-	ScheduledTodoSnapshot(ctx context.Context, task Task, run ScheduleRun) (ScheduleTodoSnapshot, bool)
 	// ScheduledWake is Service.scheduledWake (2 uses).
 	ScheduledWake(id string, now time.Time)
 	// SelfSpace is Service.selfSpace (2 uses).
@@ -152,8 +134,6 @@ type Host interface {
 	SendModel(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error
 	// SettingsMachineID is Service.settingsMachineID (6 uses).
 	SettingsMachineID(ctx context.Context) string
-	// SignalScheduledTodoSaveFailed is Service.signalScheduledTodoSaveFailed (1 uses).
-	SignalScheduledTodoSaveFailed(task Task, run ScheduleRun, detail string)
 	// SkillCatalogFor is Service.skillCatalogFor (1 uses).
 	SkillCatalogFor(ctx context.Context, machine string, sid string, params map[string]any) (assistantskills.Catalog, error)
 	// SkillOwner is Service.skillOwner (1 uses).
@@ -177,12 +157,8 @@ type Host interface {
 	TransientTriageOn(ctx context.Context) bool
 	// UserOpened is Service.userOpened (1 uses).
 	UserOpened(ctx context.Context, id string) bool
-	// ValidateScheduleTodo is Service.validateScheduleTodo (2 uses).
-	ValidateScheduleTodo(ctx context.Context, self string, id *string) error
 	// ValidateTaskSelections is Service.validateTaskSelections (2 uses).
 	ValidateTaskSelections(ctx context.Context, machine string, sid string, params map[string]any, promptSelections bool) error
-	// WaitKey is Service.waitKey (1 uses).
-	WaitKey(machine string, session string, c proto.Session) string
 	// WorkEntry is Service.workEntry (2 uses).
 	WorkEntry(k [2]string) (db.SessionWork, bool)
 	// The root's rules and shared constants the schedule asks for (schedule.map's c.host ident lines).
@@ -204,8 +180,76 @@ type Host interface {
 	WithTaskViewMemo(ctx context.Context) context.Context
 	// SettingCardWait is how long a settings card waits for the owner (settings_tool.go).
 	SettingCardWait() time.Duration
-	// ErrNotReady is why a run whose inputs were not ready was skipped (schedule_ready.go).
-	ErrNotReady() error
+}
+
+// ConversationWaits are the facts and operations of the conversation/relay/dispatch owners that decide whether a
+// run waits or was refused for same-round overlap.
+type ConversationWaits interface {
+	// DirectionClearInProgress is the logical-switch owner's fact that the conversation's context is being cleared.
+	DirectionClearInProgress(ctx context.Context, machine, session string) bool
+	// RefusalStops is the relay owner's operation: the latest turn is a safety refusal; it also marks the refusal told.
+	RefusalStops(ctx context.Context, machine, session string) bool
+	// DispatchOverlapTodo classifies a task-plan refusal as a same-schedule round overlap, returning the covering todo.
+	DispatchOverlapTodo(err error) (todoID string, ok bool)
+}
+
+// DirectionSource is the direction owner's leadership fact and unassigned-todo list.
+type DirectionSource interface {
+	IsDirectionLeader(ctx context.Context, sessionID string) bool
+	UnassignedDirectionTodos(ctx context.Context, lead string) string
+}
+
+// MachineFallback is the machine owner's fallback policy and physical link state.
+type MachineFallback interface {
+	MachineFallbackConfig(ctx context.Context) (machines []string, threshold time.Duration)
+	MachinePhysicallyOffline(ctx context.Context, machine string) bool
+	MachinePhysicallyOnline(ctx context.Context, machine string) bool
+	MachineOfflineSince(machine string) (time.Time, bool)
+}
+
+// ReadyGate is the readiness owner's assessment and the schedule-run waiting mark, plus the main-conversation facts
+// the recovery notice needs. The readiness record and its stored JSON shape stay with readiness.
+type ReadyGate interface {
+	ReadinessAssess(ctx context.Context, probe bool, wait time.Duration) readiness.Readiness
+	// RoutinesWaiting sets (on) or clears (off) the scheduled-routines-waiting mark; changed is true when it changed.
+	RoutinesWaiting(ctx context.Context, on bool) (changed bool)
+	MainConversationID(ctx context.Context) string
+	SpaceRedacts(ctx context.Context, space string) bool
+	AppendFeedNotice(ctx context.Context, conversation, text string) error
+}
+
+// TodoBook is the to-do seam while the root still owns the row/ledger (task/book is not yet the book owner). The
+// schedule owns evidence, open-state, supervision-permission and escalation rules; these are the named operations over
+// the root book. They switch to book.Book when that owner lands.
+type TodoBook interface {
+	EnsureScheduledTodos(ctx context.Context) error
+	ScheduledTodo(id string) (ScheduledTodo, bool)
+	CanSuperviseScheduledTodo(ctx context.Context, machine, self, id string) bool
+	ScheduledTodoAgent(id string) (machine, session string)
+	SignalScheduledCheck(todoID, report, key, detail string, at time.Time, minutes int64, machine, session string)
+	BackfillScheduledReview(ctx context.Context, todoID string, at time.Time, note, verdict string) error
+	RaiseScheduledDecision(ctx context.Context, supervisor string, args json.RawMessage) error
+	SavedPermissionPolicy(ctx context.Context) string
+	ResolveScheduledTodoSupervisor(ctx context.Context, id string) string
+	TaskOrigins(ctx context.Context) (map[string]TaskOrigin, bool)
+	ScheduledAskAfterOverride() time.Duration
+}
+
+// CardWaits is what the owner of the cards and of the published session states tells of a wait, each answer from one
+// moment.
+type CardWaits interface {
+	// WaitFacts are the ids of the cards session waits on, in any order, and the state published for it on machine with
+	// when it was entered; published is false when none was.
+	WaitFacts(machine, session string) (cards []string, state string, at time.Time, published bool)
+	// ManagerCardsOf counts cards on that exact machine. Only manager notices
+	// and the manager's verified nonblocking asks can leave the turn free.
+	ManagerCardsOf(machine, session string) (n int, only bool)
+}
+
+// OwnQuestions is the owner of the questions conversations raise through the manager's own tools.
+type OwnQuestions interface {
+	// OwnQuestionOut reports an outstanding blocking question, including one not yet published.
+	OwnQuestionOut(machine, session string) bool
 }
 
 type PageRoutines interface {
@@ -222,10 +266,19 @@ type RoutinePush func(ctx context.Context, source string, notice assistantwire.N
 
 // Component is the assistant's scheduler, with the state that was the Service's.
 type Component struct {
-	host        Host
-	briefing    Briefing
-	pages       PageRoutines
-	pushRoutine RoutinePush
+	host              Host
+	conversationWaits ConversationWaits
+	direction         DirectionSource
+	machineFallback   MachineFallback
+	readyGate         ReadyGate
+	todoBook          TodoBook
+	briefing          Briefing
+	pages             PageRoutines
+	pushRoutine       RoutinePush
+	cards             CardWaits
+	questions         OwnQuestions
+	sourceChecks      questionChecks
+	fleetLocal        func() bool // this manager publishes the session states itself, so it can read one before that
 
 	sched                    Schedule   // schedule.go
 	delayedMu                sync.Mutex // delayed_waits.go: one local writer to the durable wait backlog
@@ -273,11 +326,6 @@ type Component struct {
 	scriptManagerID   string
 	scriptConsumersMu sync.RWMutex
 	scriptConsumers   map[string]func(ctx context.Context, owner, taskID, runID string, payload json.RawMessage) (string, error)
-
-	// ownedSlotResolver resolves the live module consumer for an owned task at
-	// dispatch. It is wired by the assistant composition root without widening Host.
-	ownedSlotsMu      sync.RWMutex
-	ownedSlotResolver func(Task) (modapi.ScheduleConsumer, error)
 }
 
 // SetScriptNodeCapable wires the fail-closed nodeproto.ScheduledScript capability check without widening Host.
@@ -305,7 +353,13 @@ func (c *Component) RegisterScriptConsumer(name string, fn func(ctx context.Cont
 }
 
 // New is the schedule component on h, its books empty as the Service's were.
-func New(h Host) *Component { return &Component{host: h} }
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h}
+	for _, o := range opts {
+		o(c)
+	}
+	return c
+}
 
 func NewWithFeatures(host Host, briefing Briefing, pages PageRoutines, push RoutinePush, opts ...Option) *Component {
 	c := &Component{host: host, briefing: briefing, pages: pages, pushRoutine: push}
@@ -318,10 +372,35 @@ func NewWithFeatures(host Host, briefing Briefing, pages PageRoutines, push Rout
 // Option configures a schedule component at construction.
 type Option func(*Component)
 
-// WithOwnedSlotResolver wires the live module consumer resolver for owned
-// tasks at construction, avoiding a second composition-root call.
-func WithOwnedSlotResolver(fn func(Task) (modapi.ScheduleConsumer, error)) Option {
-	return func(c *Component) { c.ownedSlotResolver = fn }
+// WithWaits wires the owners of the cards and of the conversations' own questions, and whether this manager runs the
+// fleet itself.
+func WithWaits(cards CardWaits, questions OwnQuestions, fleetLocal func() bool) Option {
+	return func(c *Component) { c.cards, c.questions, c.fleetLocal = cards, questions, fleetLocal }
+}
+
+// WithConversationWaits wires the conversation/relay/dispatch facts the wait and round-overlap rules use.
+func WithConversationWaits(p ConversationWaits) Option {
+	return func(c *Component) { c.conversationWaits = p }
+}
+
+// WithDirectionSource wires the direction owner's leader and unassigned-to-do facts.
+func WithDirectionSource(p DirectionSource) Option {
+	return func(c *Component) { c.direction = p }
+}
+
+// WithMachineFallback wires the machine owner's fallback policy and physical link state.
+func WithMachineFallback(p MachineFallback) Option {
+	return func(c *Component) { c.machineFallback = p }
+}
+
+// WithReadyGate wires the readiness owner's assessment and the schedule-run waiting mark.
+func WithReadyGate(p ReadyGate) Option {
+	return func(c *Component) { c.readyGate = p }
+}
+
+// WithTodoBook wires the to-do row/ledger seam until the book owner exposes named operations.
+func WithTodoBook(p TodoBook) Option {
+	return func(c *Component) { c.todoBook = p }
 }
 
 // logf, lang, location and store are the Host's base under the names they had as the Service's methods, which

@@ -106,8 +106,8 @@ describe("Persona sidebar context", () => {
       deps={{ canDelete: false, menuDeps: { compact }, renderView: (view) => { items = view.items; return null; } }} />));
     const keys = items.map((item) => item.key);
     expect(keys).toContain("conversation-project");
-    if (leader) expect(keys.slice(1, 3)).toEqual(["direction-detail", "conversation-project"]);
-    else expect(keys[1]).toBe("conversation-project");
+    expect(keys[1]).toBe("conversation-project");
+    expect(keys).not.toContain("direction-detail");
     expect(keys).not.toContain("newmain");
     expect(keys).not.toContain("clear");
     const actions = items.find((item) => item.key === "context")?.children;
@@ -129,7 +129,7 @@ describe("Persona sidebar context", () => {
     let items: ConversationRowMenuViewProps["items"] = [];
     const render = (builtIn = false) => act(() => root.render(
       <ConversationRowMenu s={s} main={false} builtIn={builtIn} anchor={anchor} onClose={vi.fn()}
-        deps={{ canDelete: false, canMoveToDirection: false, renderView: (view) => { items = view.items; return null; } }} />,
+        deps={{ canDelete: false, renderView: (view) => { items = view.items; return null; } }} />,
     ));
     getState().features = ["assistant_new_segment"];
     render();
@@ -139,6 +139,27 @@ describe("Persona sidebar context", () => {
     getState().features = [];
     render();
     expect(items.some((item) => item.key === "context")).toBe(false);
+  });
+
+  it("merges Copy session ID into Context without a Developer submenu when main_context_menu is enabled", () => {
+    const s = makeMainSession();
+    getState().features = [COMPACT_FEATURE, CLEAR_MAIN_FEATURE, NEW_MAIN_FEATURE];
+    getState().assistant = {
+      machine_id: "hub",
+      main: "main-1",
+      main_context_menu: true,
+      conversations: [s],
+    } as NonNullable<ReturnType<typeof getState>["assistant"]>;
+    let items: ConversationRowMenuViewProps["items"] = [];
+    act(() => root.render(
+      <ConversationRowMenu s={s} main anchor={anchor} onClose={vi.fn()}
+        deps={{ canDelete: false, renderView: (view) => { items = view.items; return null; } }} />,
+    ));
+    expect(items.map((item) => item.key)).toEqual(["open-tab", "context", "end"]);
+    const contextChildren = items.find((item) => item.key === "context")?.children;
+    if (!Array.isArray(contextChildren)) throw new Error("Missing Context submenu");
+    expect(contextChildren.map((item) => item.key)).toEqual(["compact", "clear", "newmain", "copy"]);
+    expect(contextChildren.filter((item) => item.divider).map((item) => item.key)).toEqual(["copy"]);
   });
 });
 

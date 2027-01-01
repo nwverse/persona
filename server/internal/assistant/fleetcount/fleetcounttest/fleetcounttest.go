@@ -43,6 +43,12 @@ func (r *Rows) VisitCardUnder(card slot.Slot) { r.add("under", place(card)) }
 
 func (r *Rows) VisitTotal(total fleetcount.RowCount) { r.add("total", strconv.Itoa(total.Wire())) }
 
+func (r *Rows) VisitBotHomes(botHomes fleetcount.RowCount) {
+	if n := botHomes.Wire(); n > 0 {
+		r.add("bot_homes", strconv.Itoa(n))
+	}
+}
+
 // String is the rows, one per line.
 func (r *Rows) String() string { return strings.Join(r.lines, "\n") }
 

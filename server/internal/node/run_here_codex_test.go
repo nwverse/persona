@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -57,6 +59,12 @@ func codexHereLayout(cwd string) map[string]any {
 		[]any{agent, codex},
 		[]any{agent, codex, shell("w1:p3", "w1:t3"), shell("w1:p4", "w1:t3")},
 	)
+}
+
+// rowsIn are the listed sessions of pane.
+func rowsIn(t *testing.T, n *Node, pane string) []proto.Session {
+	t.Helper()
+	return slices.DeleteFunc(listSessions(t, n), func(x proto.Session) bool { return x.PaneID != pane })
 }
 
 // startFileOf is the start file a typed codex-start line names, read before the start removes it.
@@ -118,12 +126,7 @@ func TestRunCodexInAShellPane(t *testing.T) {
 	}
 
 	// The pane lists as that waiting row, not as a thread its title names.
-	var rows []proto.Session
-	for _, x := range listSessions(t, n) {
-		if x.PaneID == "w1:p2" {
-			rows = append(rows, x)
-		}
-	}
+	rows := rowsIn(t, n, "w1:p2")
 	if len(rows) != 1 || rows[0].SessionID != id || !rows[0].AwaitingFirstMessage || rows[0].Agent != "codex" || rows[0].Cwd != cwd ||
 		rows[0].Capabilities == nil || !rows[0].Capabilities.Send {
 		t.Fatalf("rows for the pane %+v", rows)
@@ -137,7 +140,7 @@ func TestRunCodexInAShellPane(t *testing.T) {
 	if th := decodeSessions(t, []any{got["session"]})[0]; th.SessionID != startThread || th.PaneID != "w1:p2" {
 		t.Fatalf("the first message answered %+v", th)
 	}
-	if st, ok := n.state.get(startThread); !ok || st.Pane != "w1:p2" || st.Cwd != cwd {
+	if st, ok := recordtest.Get(n.state, startThread); !ok || st.Pane != "w1:p2" || st.Cwd != cwd {
 		t.Errorf("thread's record %+v", st)
 	}
 	if got := f.trace("pane.close", "tab.close"); len(got) != 0 {
@@ -188,8 +191,8 @@ func TestRunCodexInAShellPaneKeepsItWhenTheStartFails(t *testing.T) {
 
 // Codex launchers say the node starts them in a pane the user picked; Claude Code's need no word for it.
 func TestCodexLaunchersRunHere(t *testing.T) {
-	list, _, _, _ := mergeLaunchers(launcherBegin + "\x1d\x1d/usr/local/bin/codex\n" + launcherEnd) // plain codex on the PATH
-	aliases, _ := parseCodexAliases("cx\x1fcodex\x1f-m\x1fgpt-6\x1f")                               // a ~/.zshrc alias running codex
+	list, _, _, _ := localShell.Merge(launchers.ListBegin + "\x1d\x1d/usr/local/bin/codex\n" + launchers.ListEnd) // plain codex on the PATH
+	aliases, _ := launchers.ParseCodexAliases("cx\x1fcodex\x1f-m\x1fgpt-6\x1f")                                   // a ~/.zshrc alias running codex
 	list = append(list, aliases...)
 	var codex int
 	for _, l := range list {

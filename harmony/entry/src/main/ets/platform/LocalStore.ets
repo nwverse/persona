@@ -1,7 +1,8 @@
 import { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
-import { isLegacyShareDraft, legacyShareDestination, matchesHubScopeKey } from '../core/StorageOwnership';
+import { isLegacyShareDraft, legacyShareDestination, matchesHubScopeKey, CoreStorageDriver, storageDiagnostic } from '../core/StorageOwnership';
 import { feedMemoryCacheFor, purgeFeedMemoryCacheForHub } from '../core/FeedCacheSync';
+import type { StorageTail } from '../core/CoreStorageDriver';
 
 export interface UniqueLocalKey {
   prefix:string;
@@ -44,6 +45,28 @@ export class LocalStore {
   private static epochs: Map<string, Map<string, number>> = new Map();
   private static pendingPurges: Map<string, Set<string>> = new Map();
   private static openStores: Map<string, Set<LocalStore>> = new Map();
+  private static caches: Map<string, CoreStorageDriver> = new Map();
+
+  private cache(context: common.Context | undefined = this.context): CoreStorageDriver | undefined {
+    if (!this.persist || !context?.cacheDir) return undefined;
+    let driver = LocalStore.caches.get(this.name);
+    if (!driver) {
+      driver = new CoreStorageDriver(context.cacheDir + '/persona-core/' + this.name);
+      LocalStore.caches.set(this.name, driver);
+    }
+    return driver;
+  }
+
+  supportsCoreStorage(): boolean {
+    return this.persist && !!this.context?.cacheDir && !!this.store && this.cache()?.available === true;
+  }
+
+  async flushCoreStorage(): Promise<void> {
+    await this.pendingWrites();
+    await LocalStore.caches.get(this.name)?.flush();
+  }
+  private static profilesRevisions: Map<string, number> = new Map();
+  private static pendingProfilesWrites: Map<string, number> = new Map();
   private store: relationalStore.RdbStore | undefined;
   private context: common.Context | undefined;
   private readonly name: string;
@@ -53,9 +76,33 @@ export class LocalStore {
     if (!/^[a-zA-Z0-9_-]+\.db$/.test(name) || name.length > 96) throw new Error('invalid_store_name');
     this.name = name;
   }
+  // All handles on this database share the same in-memory epoch table.
+  storageOwner(): Object {
+    let epochs = LocalStore.epochs.get(this.name);
+    if (!epochs) { epochs = new Map<string, number>(); LocalStore.epochs.set(this.name, epochs); }
+    return epochs;
+  }
+  // Unlike the purge epochs, this identity expires when the last handle closes.
+  storageSession(requireOpenHandle: boolean = false): Object | undefined {
+    return requireOpenHandle && !this.store ? undefined : LocalStore.openStores.get(this.name);
+  }
+  // Return this handle while open, or another open handle sharing the same database session.
+  activeHandle(): LocalStore | undefined {
+    if (this.store) return this;
+    const open = LocalStore.openStores.get(this.name);
+    if (!open) return undefined;
+    for (const peer of open) if (peer.store) return peer;
+    return undefined;
+  }
   private pendingWrites(): Promise<void> { return LocalStore.writes.get(this.name) || Promise.resolve(); }
   private queue(action: () => Promise<void>): Promise<void> {
-    const write = this.pendingWrites().then(action); LocalStore.writes.set(this.name, write.catch(() => {})); return write;
+    const write = this.pendingWrites().then(action);
+    const idle = write.catch((): void => { /* The original promise reports the failure to its caller. */ });
+    LocalStore.writes.set(this.name, idle);
+    idle.then((): void => {
+      if (LocalStore.writes.get(this.name) === idle) LocalStore.writes.delete(this.name);
+    });
+    return write;
   }
   private retiredKey(key: string): boolean {
     // Re-pair may be admitted before asynchronous deletion completes (or after it failed).
@@ -73,6 +120,17 @@ export class LocalStore {
   }
   revision(key: string): number { return this.keyEpoch(key); }
   accepts(key: string, revision: number): boolean { return revision === this.keyEpoch(key) && !this.retiredKey(key); }
+  /** Monotonic process-local counter bumped on enqueue and commit whenever any writer mutates or deletes `profiles` on this database. */
+  profilesWriteRevision(): number { return LocalStore.profilesRevisions.get(this.name) || 0; }
+  hasPendingProfilesWrite(): boolean { return (LocalStore.pendingProfilesWrites.get(this.name) || 0) > 0; }
+  private bumpProfilesWriteRevision(): void {
+    LocalStore.profilesRevisions.set(this.name, (LocalStore.profilesRevisions.get(this.name) || 0) + 1);
+  }
+  private adjustPendingProfilesWrites(delta: number): void {
+    const next = Math.max(0, (LocalStore.pendingProfilesWrites.get(this.name) || 0) + delta);
+    if (next === 0) LocalStore.pendingProfilesWrites.delete(this.name);
+    else LocalStore.pendingProfilesWrites.set(this.name, next);
+  }
   private activeRdbStore(): relationalStore.RdbStore | undefined {
     if (this.store) return this.store;
     const open = LocalStore.openStores.get(this.name);
@@ -137,10 +195,12 @@ export class LocalStore {
           const batch = Array.from(pending);
           for (const hub of batch) {
             await this.cleanupRows(opened, hub);
+            await this.removeCoreHub(hub, context);
             pending.delete(hub);
           }
           if (pending.size === 0) LocalStore.pendingPurges.delete(this.name);
         }
+        if (!LocalStore.openStores.has(this.name)) await this.closeCoreCache();
         this.store = opened;
         let active = LocalStore.openStores.get(this.name);
         if (!active) { active = new Set(); LocalStore.openStores.set(this.name, active); }
@@ -152,6 +212,79 @@ export class LocalStore {
     if (!this.store || this.retiredKey(key)) return '';
     const epoch = this.keyEpoch(key), result = await this.store.querySql('SELECT value FROM client_state WHERE key = ?', [key]);
     try { return epoch === this.keyEpoch(key) && !this.retiredKey(key) && result.goToFirstRow() ? result.getString(0) : ''; } finally { result.close(); }
+  }
+  /** A throttled file can predate a deletion, a held receipt, a history reset or a wider TS window.
+   * Compare in SQLite so a hit need not return the same row across the RDB boundary a second time. */
+  async readCached(key: string, foldMode?: string): Promise<string> {
+    const store = this.store;
+    if (!store || this.retiredKey(key)) return '';
+    const epoch = this.revision(key);
+    const current = (): boolean => this.store === store && this.accepts(key, epoch);
+    try {
+      const candidate = await this.cache()?.restore(key, foldMode, current);
+      if (candidate && current()) {
+        const check = await store.querySql('SELECT 1 FROM client_state WHERE key = ? AND value = ?', [key, candidate]);
+        try {
+          if (current() && check.goToFirstRow()) return candidate;
+        } finally { check.close(); }
+        storageDiagnostic('stale or different window');
+      }
+    } catch (_) { storageDiagnostic('restore'); }
+    if (!current()) return '';
+    const value = await this.get(key);
+    return current() ? value : '';
+  }
+  /** Batched read preserving exact per-key epoch & retirement fencing of `get()`. */
+  async getMany(keys: ReadonlyArray<string>): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    const store = this.store;
+    if (!store || keys.length === 0) return out;
+    const eligible: string[] = [];
+    const epochs = new Map<string, number>();
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (!key || epochs.has(key) || this.retiredKey(key)) continue;
+      epochs.set(key, this.keyEpoch(key));
+      eligible.push(key);
+    }
+    if (eligible.length === 0) return out;
+    const chunkSize = 200;
+    for (let start = 0; start < eligible.length; start += chunkSize) {
+      if (this.store !== store) {
+        out.clear();
+        return out;
+      }
+      const chunk = eligible.slice(start, start + chunkSize);
+      const placeholders = chunk.map((): string => '?').join(', ');
+      const result = await store.querySql(
+        'SELECT key, value FROM client_state WHERE key IN (' + placeholders + ')',
+        chunk
+      );
+      try {
+        while (result.goToNextRow()) {
+          const key = result.getString(0);
+          const expectedEpoch = epochs.get(key);
+          if (expectedEpoch !== undefined && expectedEpoch === this.keyEpoch(key) && !this.retiredKey(key)) {
+            out.set(key, result.getString(1));
+          }
+        }
+      } finally {
+        result.close();
+      }
+    }
+    if (this.store !== store) {
+      out.clear();
+      return out;
+    }
+    // Revalidate all accumulated keys across chunks so a hub retirement or epoch advance
+    // during a later chunk can never leak stale keys read during an earlier chunk.
+    for (const key of Array.from(out.keys())) {
+      const expectedEpoch = epochs.get(key);
+      if (expectedEpoch === undefined || expectedEpoch !== this.keyEpoch(key) || this.retiredKey(key)) {
+        out.delete(key);
+      }
+    }
+    return out;
   }
   // Read both rows in one SQLite snapshot, including when the UI and extension use different processes.
   private readSelection(row: relationalStore.ResultSet): ProfileSelection {
@@ -169,22 +302,37 @@ export class LocalStore {
     if (!this.store) throw new Error('storage_unavailable');
     return this.readSelection(this.store.querySqlSync(SELECTION_SQL));
   }
-  async put(key: string, value: string, expectedEpoch: number = this.keyEpoch(key)): Promise<void> {
+  async put(key: string, value: string, expectedEpoch: number = this.keyEpoch(key),
+    tail?: StorageTail, committed?: number | null): Promise<void> {
     if (!this.store) throw new Error('storage_unavailable');
     if (key === 'profiles') {
       const values = new Map<string, string>(); values.set(key, value);
       return this.updateRecords(key, expectedEpoch, values, [], (): boolean => true);
     }
     const store = this.store, epoch = expectedEpoch;
+    let stored: Promise<string> | undefined;
     await this.queue(async () => {
-      if (epoch !== this.keyEpoch(key) || this.retiredKey(key)) throw new Error('scope_retired');
+      if (this.store !== store || epoch !== this.keyEpoch(key) || this.retiredKey(key)) throw new Error('scope_retired');
       await store.insert('client_state', { key: key, value: value }, relationalStore.ConflictResolution.ON_CONFLICT_REPLACE);
+      // Queue in commit order (including held receipts and roster pruning). Never hold the DB queue for native IO.
+      if ((tail || key.startsWith('snapshot:')) && this.accepts(key, epoch)) {
+        stored = this.cache()?.save(key, value, tail, committed);
+      }
     });
+    if (stored) await stored;
   }
   /** Commit related records together, optionally requiring the original values to remain unchanged. */
   async updateRecords(mainKey:string,epoch:number,values:Map<string,string>,deletions:string[],current:()=>boolean,
     expected?:Map<string,string>,unique?:UniqueLocalKey,selection?:ProfileSelectionGuard):Promise<void> {
     const store=this.store;if(!store)throw new Error('cache_unavailable');
+    const changesRegistry = values.has('profiles') || deletions.includes('profiles');
+    if (changesRegistry) {
+      // Bump synchronously on enqueue so any queued external `profiles` write immediately
+      // invalidates no-op write deduplication before the queue drains.
+      this.bumpProfilesWriteRevision();
+      this.adjustPendingProfilesWrites(1);
+    }
+    try {
     await this.queue(async():Promise<void>=>{
       const admitted = (): boolean => {
         if (!current() || !this.accepts(mainKey, epoch)) return false;
@@ -195,7 +343,6 @@ export class LocalStore {
       if (!admitted()) throw new Error('scope_retired');
       await store.beginTransaction();
       try {
-        const changesRegistry = values.has('profiles') || deletions.includes('profiles');
         if (selection || changesRegistry) {
           const prior = this.readSelection(await store.querySql(SELECTION_SQL));
           if (selection && selection.selectionEpoch !== prior.selectionEpoch) throw new Error('scope_retired');
@@ -225,14 +372,18 @@ export class LocalStore {
         for(const key of deletions) await store.executeSql('DELETE FROM client_state WHERE key = ?',[key]);
         const commit = async (): Promise<void> => {
           if (!admitted()) throw new Error('scope_retired');
+          if (changesRegistry) this.bumpProfilesWriteRevision();
           await store.commit();
         };
         if (selection) await selection.commitIfPaired(commit);
         else await commit();
       } catch(error) { await store.rollBack();throw error as Error; }
     });
+    } finally {
+      if (changesRegistry) this.adjustPendingProfilesWrites(-1);
+    }
   }
-  async remove(key: string, expectedEpoch: number = this.keyEpoch(key), expectedValue?: string): Promise<void> {
+  async remove(key: string, expectedEpoch: number = this.keyEpoch(key), expectedValue?: string, current?: () => boolean): Promise<void> {
     if (!this.store) {
       if (key.startsWith('transcript:') && expectedValue === undefined) {
         feedMemoryCacheFor(this as Object).delete(key.slice('transcript:'.length));
@@ -242,9 +393,10 @@ export class LocalStore {
     if (key === 'profiles') {
       const expected = new Map<string, string>();
       if (expectedValue !== undefined) expected.set(key, expectedValue);
-      return this.updateRecords(key, expectedEpoch, new Map<string, string>(), [key], (): boolean => true, expected);
+      return this.updateRecords(key, expectedEpoch, new Map<string, string>(), [key], current || ((): boolean => true), expected);
     }
     const store = this.store, epoch = expectedEpoch;
+    let invalidated: Promise<void> | undefined;
     await this.queue(async () => {
       if (epoch !== this.keyEpoch(key)) {
         if (key.startsWith('transcript:')) {
@@ -252,18 +404,23 @@ export class LocalStore {
         }
         return;
       }
+      if (current && !current()) return;
       if (expectedValue === undefined) {
         await store.executeSql('DELETE FROM client_state WHERE key = ?', [key]);
+        if (this.accepts(key, epoch) && (key.startsWith('transcript:') || key.startsWith('snapshot:'))) {
+          invalidated = this.cache()?.invalidate(key);
+        }
         if (key.startsWith('transcript:')) {
           feedMemoryCacheFor(this as Object).delete(key.slice('transcript:'.length));
         }
       } else if (!this.retiredKey(key)) {
         await store.executeSql('DELETE FROM client_state WHERE key = ? AND value = ?', [key, expectedValue]);
-        if (key.startsWith('transcript:')) {
+        if (key.startsWith('transcript:') || key.startsWith('snapshot:')) {
           const check = await store.querySql('SELECT value FROM client_state WHERE key = ?', [key]);
           try {
             if (!check.goToFirstRow()) {
-              feedMemoryCacheFor(this as Object).delete(key.slice('transcript:'.length));
+              if (key.startsWith('transcript:')) feedMemoryCacheFor(this as Object).delete(key.slice('transcript:'.length));
+              if (this.accepts(key, epoch)) invalidated = this.cache()?.invalidate(key);
             }
           } finally {
             check.close();
@@ -271,6 +428,7 @@ export class LocalStore {
         }
       }
     });
+    if (invalidated) await invalidated;
   }
   async keys(prefix?:string, valueContains:string = ''): Promise<string[]> {
     if (!this.store) return [];
@@ -286,6 +444,25 @@ export class LocalStore {
       }
     } finally { result.close(); }
     return keys;
+  }
+  private async removeCoreHub(hub: string, context?: common.Context): Promise<void> {
+    // An unopened handle can forget through an open peer's database. Its file owner must be the same one.
+    const cache = LocalStore.caches.get(this.name) ?? this.activeHandle()?.cache() ?? this.cache(context);
+    if (!cache) return;
+    try { await cache.removeHub(hub); } finally {
+      if (!LocalStore.openStores.has(this.name)) await this.closeCoreCache();
+    }
+  }
+  private async closeCoreCache(): Promise<void> {
+    const cache = LocalStore.caches.get(this.name);
+    if (!cache) return;
+    try {
+      await cache.close();
+      LocalStore.caches.delete(this.name);
+    } catch (_) {
+      // A rejected join keeps the owner and lease for the next close, open or purge. SQLite remains usable.
+      storageDiagnostic('join deferred');
+    }
   }
   async purgeHub(hub: string, context: common.Context | undefined = this.context): Promise<void> {
     if (!hub || !hub.trim()) return;
@@ -312,6 +489,7 @@ export class LocalStore {
         try { await this.cleanupRows(temporary, hub); }
         finally { await temporary.close(); }
       }
+      await this.removeCoreHub(hub, context);
       const pending = LocalStore.pendingPurges.get(this.name);
       if (pending) {
         pending.delete(hub);
@@ -320,22 +498,22 @@ export class LocalStore {
     });
   }
   async close(): Promise<void> {
-    await this.pendingWrites();
-    const store = this.store;
-    this.store = undefined;
-    feedMemoryCacheFor(this as Object).clear();
-    const active = LocalStore.openStores.get(this.name);
-    if (active) {
-      active.delete(this);
-      if (active.size === 0) LocalStore.openStores.delete(this.name);
-    }
-    if (!this.persist && !active?.size) {
-      LocalStore.writes.delete(this.name);
-      LocalStore.epochs.delete(this.name);
-      LocalStore.retired.delete(this.name);
-      LocalStore.pendingPurges.delete(this.name);
-    }
-    try { if (store) await store.close(); }
-    catch (error) { throw error as Error; }
+    // Queue the detach itself. A concurrent purge must see either the live driver or an already joined worker.
+    await this.queue(async (): Promise<void> => {
+      const store = this.store;
+      this.store = undefined;
+      feedMemoryCacheFor(this as Object).clear();
+      const active = LocalStore.openStores.get(this.name);
+      if (active?.delete(this) && active.size === 0) LocalStore.openStores.delete(this.name);
+      if (!LocalStore.openStores.has(this.name)) await this.closeCoreCache();
+      if (!this.persist && !active?.size) {
+        LocalStore.epochs.delete(this.name);
+        LocalStore.retired.delete(this.name);
+        LocalStore.pendingPurges.delete(this.name);
+        LocalStore.profilesRevisions.delete(this.name);
+        LocalStore.pendingProfilesWrites.delete(this.name);
+      }
+      if (store) await store.close();
+    });
   }
 }

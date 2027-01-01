@@ -61,12 +61,13 @@ export function createSecrets({ env = process.env, run = runCommand, platform = 
   const kept = new Map() // ref -> { value, at }
   const known = new Set() // every value resolved so far: what redact() takes out
   const warned = new Set()
+  let generation = 0
 
   async function read(r) {
     switch (r.scheme) {
       case 'env': {
-        const v = env[r.name]
-        if (!v) throw new SecretError(`the environment variable ${r.name} is not set`)
+        const v = env && Object.hasOwn(env, r.name) ? env[r.name] : undefined
+        if (typeof v !== 'string' || v === '') throw new SecretError(`the environment variable ${r.name} is not set`)
         return v
       }
       case 'file': {
@@ -120,17 +121,24 @@ export function createSecrets({ env = process.env, run = runCommand, platform = 
     async resolve(ref, what) {
       const r = parseRef(ref, what)
       const hit = kept.get(r.ref)
-      if (hit && now() - hit.at < KEEP_MS) return hit.value
+      if (hit) {
+        const age = now() - hit.at
+        if (age >= 0 && age < KEEP_MS) return hit.value
+        kept.delete(r.ref)
+      }
+      const startGeneration = generation
       const value = await read(r)
       if (!value) throw new SecretError(`${what ?? 'key'}: the reference resolved to nothing`)
       if (value.length > MAX_VALUE) throw new SecretError(`${what ?? 'key'}: the value is longer than 16 KB`)
       if (/[\r\n\0]/.test(value)) throw new SecretError(`${what ?? 'key'}: the value has a line break or NUL and cannot go in a header`)
-      kept.set(r.ref, { value, at: now() })
+      // Always track resolved values for redaction, but do not repopulate the cache if forget() invalidated this read.
       known.add(value)
+      if (generation === startGeneration) kept.set(r.ref, { value, at: now() })
       return value
     },
     /** Forget kept values (a request was refused as unauthorized: the key may have been rotated). */
     forget() {
+      generation++
       kept.clear()
     },
     /** Text with every resolved value and anything shaped like a bearer token replaced. */

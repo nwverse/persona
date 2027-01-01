@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +19,8 @@ import (
 	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -56,10 +61,10 @@ func TestFirstTurnMessageSendKeepsItsStartsCard(t *testing.T) {
 	h, st, _, _ := outboundTestHub(t)
 	styleFleet(h.Service, "server")
 	ctx, yes, tc := context.Background(), true, h.Service.tonecards()
-	if err := st.PutSetting(ctx, outboundIdentityKey, "user"); err != nil {
+	if err := st.PutSetting(ctx, standing.IdentityKey, "user"); err != nil {
 		t.Fatal(err)
 	}
-	for i, origin := range []string{OriginLarkAgent, OriginExtension, OriginUser} {
+	for i, origin := range []string{conversationhistory.OriginLarkAgent, conversationhistory.OriginExtension, conversationhistory.OriginUser} {
 		started, err := h.Service.Start(ctx, StartParams{Text: "Hello", Origin: origin})
 		if err != nil {
 			t.Fatal(err)
@@ -68,7 +73,7 @@ func TestFirstTurnMessageSendKeepsItsStartsCard(t *testing.T) {
 		if _, err := h.Service.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes})}); err != nil {
 			t.Fatal(err)
 		}
-		want := map[bool]proto.ToneCardID{true: "tc_00000000000000b1", false: "tc_00000000000000b2"}[origin == OriginUser]
+		want := map[bool]proto.ToneCardID{true: "tc_00000000000000b1", false: "tc_00000000000000b2"}[origin == conversationhistory.OriginUser]
 		if res := <-done; res.err != nil || len(st.audit) != i+1 || st.audit[i].ToneCard != want || st.audit[i].ToneCardVersion != 1 {
 			t.Fatalf("%s: %v %+v", origin, res.err, st.audit)
 		}
@@ -77,14 +82,14 @@ func TestFirstTurnMessageSendKeepsItsStartsCard(t *testing.T) {
 	h.f.mu.Lock()
 	h.f.onAssistantSend = func(_ *fakeHub, p map[string]any) { id, _ := p["new_session_id"].(string); early = tc.Spoken(id) }
 	h.f.mu.Unlock()
-	if _, err := h.Service.Start(ctx, StartParams{Text: "Hello", Origin: OriginExtension, NewSessionID: "s_chosen"}); err != nil ||
+	if _, err := h.Service.Start(ctx, StartParams{Text: "Hello", Origin: conversationhistory.OriginExtension, NewSessionID: "s_chosen"}); err != nil ||
 		early != (proto.ToneCardRef{ID: "tc_00000000000000b2", Version: 1}) || tc.Spoken("s_chosen") != early {
 		t.Fatalf("a chosen id's card before the start returned: %v %+v", err, early)
 	}
 	h.f.mu.Lock()
 	h.f.failAssistant = errors.New("the launcher is missing")
 	h.f.mu.Unlock()
-	if _, err := h.Service.Start(ctx, StartParams{Text: "Hello", Origin: OriginExtension, NewSessionID: "s_failed"}); err == nil ||
+	if _, err := h.Service.Start(ctx, StartParams{Text: "Hello", Origin: conversationhistory.OriginExtension, NewSessionID: "s_failed"}); err == nil ||
 		early != (proto.ToneCardRef{ID: "tc_00000000000000b2", Version: 1}) || tc.Spoken("s_failed") != (proto.ToneCardRef{}) {
 		t.Fatalf("a failed start kept its card: %v %+v", err, tc.Spoken("s_failed"))
 	}
@@ -100,7 +105,7 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 			t.Fatalf("unexpected card flags/text: %+v", card)
 		}
 		yes := true
-		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Owner-edited update."})}); err != nil {
+		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Owner-edited update.", ApprovedTextSHA256: proto.DraftSHA256("Owner-edited update.")})}); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -135,9 +140,10 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 		h, st, _, _ := outboundTestHub(t)
 		setSettings(t, h.Service, func(v *Settings) {
 			m := proto.OutboundVoiceGateModeStrict
-			v.Main, v.MainMachineID, v.MachineID, v.OutboundVoiceGate = "s_main", "server", "server", &m
+			v.Main, v.MainMachineID, v.MachineID = "s_main", "server", "server"
+			v.OutboundVoice.SetMode(m)
 		})
-		if err := st.PutSetting(context.Background(), outboundIdentityKey, "user"); err != nil {
+		if err := st.PutSetting(context.Background(), standing.IdentityKey, "user"); err != nil {
 			t.Fatal(err)
 		}
 		h.Service.tonecards().Spoke("s_main", proto.ToneCardRef{ID: "tc_00000000000000e1", Version: 2}) // the card its prompt carried (#28985)
@@ -149,7 +155,7 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 		}
 		yes := true
 		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID,
-			Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "收到，我看下", EditReason: proto.VoiceLintEditReasonOverstepped})}); err != nil { // i18n-ignore: test fixture
+			Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "\u6536\u5230\uff0c\u6211\u770b\u4e0b", ApprovedTextSHA256: proto.DraftSHA256("\u6536\u5230\uff0c\u6211\u770b\u4e0b"), EditReason: proto.VoiceLintEditReasonOverstepped})}); err != nil { // i18n-ignore: test fixture
 			t.Fatal(err)
 		}
 		if res := <-done; res.err != nil {
@@ -171,7 +177,7 @@ func TestMessageSendCardSetsEditableTextAndSendsEditedBodyWithAudit(t *testing.T
 		card, done := startMessageSendCard(t, h.Service, "server", "s1",
 			`{"channel":"larkcli","target":"oc_example_group","text":"Unchanged body.","idempotency_key":"edit-same"}`)
 		yes := true
-		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Unchanged body."})}); err != nil {
+		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Unchanged body.", ApprovedTextSHA256: proto.DraftSHA256("Unchanged body.")})}); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -199,21 +205,21 @@ func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing
 			`{"channel":"larkcli","target":"oc_example_group","text":"Draft.","idempotency_key":"invalid-edit"}`)
 		yes, no := true, false
 		rawOversize := strings.Repeat("界", 5334) // 16002 UTF-8 bytes > 16000
-		if editedAnswerAllowed(card, proto.Resolution{Allow: &yes, EditedText: "\xff\xfe"}) {
+		if cardanswer.EditedAnswerAllowed(card, proto.Resolution{Allow: &yes, EditedText: "\xff\xfe", ApprovedTextSHA256: proto.DraftSHA256("\xff\xfe")}, outboundtext.MaxMessageBytes) {
 			t.Fatal("invalid UTF-8 EditedText must be rejected before consuming card")
 		}
 		for _, bad := range []proto.Resolution{
-			{Allow: &yes, EditedText: "   \n\t"}, {Allow: &yes, Always: true, EditedText: "edited"},
-			{Allow: &yes, Message: "extra note", EditedText: "edited"}, {Allow: &no, EditedText: "edited"}, {Allow: &yes, EditedText: rawOversize},
+			{Allow: &yes, EditedText: "   \n\t", ApprovedTextSHA256: proto.DraftSHA256("   \n\t")}, {Allow: &yes, Always: true, EditedText: "edited", ApprovedTextSHA256: proto.DraftSHA256("edited")},
+			{Allow: &yes, Message: "extra note", EditedText: "edited", ApprovedTextSHA256: proto.DraftSHA256("edited")}, {Allow: &no, EditedText: "edited", ApprovedTextSHA256: proto.DraftSHA256("edited")}, {Allow: &yes, EditedText: rawOversize, ApprovedTextSHA256: proto.DraftSHA256(rawOversize)},
 		} {
-			if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, bad)}); !errors.Is(err, errInvalidEditedAnswer) {
-				t.Fatalf("Action(%+v) = %v, want errInvalidEditedAnswer", bad, err)
+			if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, bad)}); !errors.Is(err, cardanswer.ErrInvalidEditedAnswer) {
+				t.Fatalf("Action(%+v) = %v, want cardanswer.ErrInvalidEditedAnswer", bad, err)
 			}
 		}
 		if len(c.got) != 0 || len(st.audit) != 0 {
 			t.Fatalf("invalid edit sent or audited: sends=%+v audit=%+v", c.got, st.audit)
 		}
-		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Shortened draft."})}); err != nil {
+		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Shortened draft.", ApprovedTextSHA256: proto.DraftSHA256("Shortened draft.")})}); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -238,7 +244,7 @@ func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing
 		// but restoring <at user_id="ou_example_alice">Alice</at> exceeds 16000 bytes.
 		nearLimit := "@Alice " + strings.Repeat("a", outboundtext.MaxMessageBytes-10)
 		if _, err := h.Service.Action(context.Background(), Action{
-			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: nearLimit}),
+			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: nearLimit, ApprovedTextSHA256: proto.DraftSHA256(nearLimit)}),
 		}); !answerEnded(err, "approval_not_applied") { // nothing was sent: the owner's answer is 410 (#35410)
 			t.Fatalf("oversize edited answer = %v, want approval_not_applied", err)
 		}
@@ -290,8 +296,8 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 		if !strings.HasPrefix(cleaned, "Stop now ") || !strings.HasSuffix(cleaned, "…") {
 			t.Fatalf("sanitizeOwnerDenyNote unexpected shape: %q", cleaned[:min(len(cleaned), 40)])
 		}
-		if got := utf8.RuneCountInString(cleaned); got > clarifyQuestionRunes {
-			t.Fatalf("sanitizeOwnerDenyNote rune count = %d, want <= %d", got, clarifyQuestionRunes)
+		if got := utf8.RuneCountInString(cleaned); got > cardpolicy.ClarifyQuestionRunes {
+			t.Fatalf("sanitizeOwnerDenyNote rune count = %d, want <= %d", got, cardpolicy.ClarifyQuestionRunes)
 		}
 		if got := sanitizeOwnerDenyNote("\x1b[31m\u202e\x00 \r\n\t"); got != "" {
 			t.Fatalf("control-only note = %q, want empty", got)
@@ -398,7 +404,10 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 			},
 			{
 				name: "edited allow sends and audits edited_from",
-				res:  func() proto.Resolution { y := true; return proto.Resolution{Allow: &y, EditedText: "One-shot edited"} }(),
+				res: func() proto.Resolution {
+					y := true
+					return proto.Resolution{Allow: &y, EditedText: "One-shot edited", ApprovedTextSHA256: proto.DraftSHA256("One-shot edited")}
+				}(),
 				want: func(t *testing.T, out string, err error, c *outboundConnector, st *outboundMemoryStore) {
 					if err != nil || !strings.Contains(out, `"edited":true`) || len(c.got) != 1 || c.got[0].Text != "One-shot edited" ||
 						len(st.audit) != 1 || !strings.Contains(string(st.audit[0].LetThrough), `"edited_from":"One-shot draft"`) {
@@ -426,9 +435,9 @@ func TestMessageSendCardDenyForwardsOwnerNoteAndHandlesDismissAndPending(t *test
 				// Verify Action rejects malformed edited answer on one-shot card too.
 				yes := true
 				if _, err := h.Service.Action(context.Background(), Action{
-					Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, Always: true, EditedText: "bad"}),
-				}); !errors.Is(err, errInvalidEditedAnswer) {
-					t.Fatalf("one-shot invalid edit = %v, want errInvalidEditedAnswer", err)
+					Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, Always: true, EditedText: "bad", ApprovedTextSHA256: proto.DraftSHA256("bad")}),
+				}); !errors.Is(err, cardanswer.ErrInvalidEditedAnswer) {
+					t.Fatalf("one-shot invalid edit = %v, want cardanswer.ErrInvalidEditedAnswer", err)
 				}
 				if _, err := h.Service.Action(context.Background(), Action{
 					Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, tc.res),
@@ -640,7 +649,7 @@ func TestMessageSendMentionsDisplayAndProtectAtTags(t *testing.T) {
 		yes := true
 		edited := "请@Alice今天看一下 PR #42（抄送 @Dave）。"
 		if _, err := h.Service.Action(ctx, Action{
-			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited}),
+			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited, ApprovedTextSHA256: proto.DraftSHA256(edited)}),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -723,7 +732,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		}
 
 		// Owner clicks "Have a question".
-		if err := clarifyFlow.ClarifyAt(clarifyPortFor(h.Service), context.Background(), card.ID, "Did staging checks pass?", "owner-q-send-1", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Did staging checks pass?", "owner-q-send-1", nil, nil); err != nil {
 			t.Fatalf("clarify failed: %v", err)
 		}
 		select {
@@ -744,7 +753,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "@Alice Staging passed, ready to deploy."}),
+			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "@Alice Staging passed, ready to deploy.", ApprovedTextSHA256: proto.DraftSHA256("@Alice Staging passed, ready to deploy.")}),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -773,7 +782,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if !ok || !card.CanClarify {
 			t.Fatalf("missing clarifiable card: %+v", card)
 		}
-		if err := clarifyFlow.ClarifyAt(clarifyPortFor(h.Service), context.Background(), card.ID, "Wait, which release is this?", "owner-q-send-2", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Wait, which release is this?", "owner-q-send-2", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -815,7 +824,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if !ok || !card.CanClarify {
 			t.Fatalf("missing clarifiable card: %+v", card)
 		}
-		if err := clarifyFlow.ClarifyAt(clarifyPortFor(h.Service), context.Background(), card.ID, "Sending as bot?", "owner-q-send-3", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(h.Service), context.Background(), card.ID, "Sending as bot?", "owner-q-send-3", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -826,15 +835,15 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("tool did not release on clarify")
 		}
-		if err := st.PutSetting(context.Background(), outboundIdentityKey, "user"); err != nil {
+		if err := st.PutSetting(context.Background(), standing.IdentityKey, "user"); err != nil {
 			t.Fatal(err)
 		}
 		h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle})
 		yes := true
 		if res, err := h.Service.Action(context.Background(), Action{
 			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes}),
-		}); res.OK || !errors.Is(err, errNotPending) {
-			t.Fatalf("stale clarified answer = (%+v, %v), want OK=false and errNotPending", res, err)
+		}); res.OK || !errors.Is(err, cardanswer.ErrNotPending) {
+			t.Fatalf("stale clarified answer = (%+v, %v), want OK=false and cardanswer.ErrNotPending", res, err)
 		}
 		if len(c.got) != 0 || len(st.audit) != 0 {
 			t.Fatalf("stale clarified send escaped: %+v %+v", c.got, st.audit)
@@ -865,7 +874,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if !ok || !card.CanClarify {
 			t.Fatalf("missing clarifiable card: %+v", card)
 		}
-		// Let approvalInitialWait elapse so clarifyFlow.DetachPreparedGen releases the turn.
+		// Let approvalInitialWait elapse so (approvaldurable.ClarifyFlow{}).DetachPreparedGen releases the turn.
 		select {
 		case res := <-done:
 			if res.err != nil || !strings.HasPrefix(res.out, approvalops.WaitingText+" ") || !strings.Contains(res.out, card.ID) {
@@ -887,7 +896,7 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Detached edited send."}),
+			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "Detached edited send.", ApprovedTextSHA256: proto.DraftSHA256("Detached edited send.")}),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -928,7 +937,7 @@ func TestMessageSendEditedExecutionErrorPreservesEditedText(t *testing.T) {
 		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited}),
+			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited, ApprovedTextSHA256: proto.DraftSHA256(edited)}),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1023,7 +1032,7 @@ func TestMessageSendEditedExecutionErrorPreservesEditedText(t *testing.T) {
 		if _, err := h.Service.Action(context.Background(), Action{
 			Op:            "answer",
 			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited}),
+			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited, ApprovedTextSHA256: proto.DraftSHA256(edited)}),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1100,7 +1109,7 @@ func TestMessageSendStructuredBriefVoiceGate(t *testing.T) {
 		if out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send", json.RawMessage(raw)); err != nil || out != `{"sent":true}` || len(c.got) != 1 {
 			t.Fatalf("default off standing grant blocked: out=%q err=%v got=%+v", out, err, c.got)
 		}
-		_ = st.PutSetting(context.Background(), outboundIdentityKey, "user")
+		_ = st.PutSetting(context.Background(), standing.IdentityKey, "user")
 		cardOff, doneOff := startMessageSendCard(t, h.Service, "server", "s1", `{"channel":"larkcli","target":"oc_example_group","text":"要不我先帮你改一下文档。","idempotency_key":"brief-off-card"}`) // i18n-ignore: test fixture
 		if cardOff.LintReport != nil || cardOff.DraftSHA256 == "" || cardOff.EditableText != "要不我先帮你改一下文档。" {                                                                                // i18n-ignore: test fixture
 			t.Fatalf("default off card mutated or linted: %+v", cardOff)
@@ -1108,7 +1117,7 @@ func TestMessageSendStructuredBriefVoiceGate(t *testing.T) {
 		no, yes := false, true
 		_, _ = h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: cardOff.ID, Answer: standingJSON(t, proto.Resolution{Allow: &no})})
 		<-doneOff
-		setSettings(t, h.Service, func(v *Settings) { m := proto.OutboundVoiceGateModeAdvisory; v.OutboundVoiceGate = &m })
+		setSettings(t, h.Service, func(v *Settings) { v.OutboundVoice.SetMode(proto.OutboundVoiceGateModeAdvisory) })
 		cardAdv, doneAdv := startMessageSendCard(t, h.Service, "server", "s1", `{"channel":"larkcli","target":"oc_example_group","text":"要不我先帮你改一下文档。","idempotency_key":"brief-adv-card"}`) // i18n-ignore: test fixture
 		if cardAdv.LintReport == nil || len(cardAdv.LintReport.HardBlocks) != 0 || len(cardAdv.LintReport.SoftHints) == 0 {
 			t.Fatalf("advisory card must downgrade hard blocks to soft hints: %+v", cardAdv.LintReport)
@@ -1126,7 +1135,7 @@ func TestMessageSendStructuredBriefVoiceGate(t *testing.T) {
 
 	t.Run("source_facts polarity flip blocks standing grant and re-lints edits", func(t *testing.T) {
 		h, st, c, _ := outboundTestHub(t)
-		setSettings(t, h.Service, func(v *Settings) { m := proto.OutboundVoiceGateModeStrict; v.OutboundVoiceGate = &m })
+		setSettings(t, h.Service, func(v *Settings) { v.OutboundVoice.SetMode(proto.OutboundVoiceGateModeStrict) })
 		putMessageGrant(t, st, "assistant_message")
 		raw := `{"channel":"larkcli","target":"oc_example_group","text":"deviceModel 存的是设备型号和电话号码","idempotency_key":"brief-pol-1","msg_type":"reply","source_facts":["deviceModel 存的是设备型号，不是电话号码"]}` // i18n-ignore: test fixture
 		card, done := startMessageSendCard(t, h.Service, "server", "s1", raw)
@@ -1139,12 +1148,12 @@ func TestMessageSendStructuredBriefVoiceGate(t *testing.T) {
 		// Unfixed edit still fails with ErrAckRequired against persisted durable source_facts.
 		yes := true
 		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID,
-			Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "deviceModel 存的是设备型号以及电话号码"})}); !errors.Is(err, outboundvoice.ErrAckRequired) { // i18n-ignore: test fixture
+			Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "deviceModel \u5b58\u7684\u662f\u8bbe\u5907\u578b\u53f7\u4ee5\u53ca\u7535\u8bdd\u53f7\u7801", ApprovedTextSHA256: proto.DraftSHA256("deviceModel \u5b58\u7684\u662f\u8bbe\u5907\u578b\u53f7\u4ee5\u53ca\u7535\u8bdd\u53f7\u7801")})}); !errors.Is(err, outboundvoice.ErrAckRequired) { // i18n-ignore: test fixture
 			t.Fatalf("unfixed edit err = %v, want ErrAckRequired", err)
 		}
 		// Fixed edit clears the hard block without AckHardBlocks and sends cleanly.
 		if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID,
-			Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "deviceModel 存的是设备型号，不是电话号码"})}); err != nil { // i18n-ignore: test fixture
+			Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: "deviceModel \u5b58\u7684\u662f\u8bbe\u5907\u578b\u53f7\uff0c\u4e0d\u662f\u7535\u8bdd\u53f7\u7801", ApprovedTextSHA256: proto.DraftSHA256("deviceModel \u5b58\u7684\u662f\u8bbe\u5907\u578b\u53f7\uff0c\u4e0d\u662f\u7535\u8bdd\u53f7\u7801")})}); err != nil { // i18n-ignore: test fixture
 			t.Fatalf("fixed edit failed: %v", err)
 		}
 		if res := <-done; res.err != nil {
@@ -1154,8 +1163,8 @@ func TestMessageSendStructuredBriefVoiceGate(t *testing.T) {
 
 	t.Run("notify ask-tail and allow_long wired on user card", func(t *testing.T) {
 		h, st, _, _ := outboundTestHub(t)
-		setSettings(t, h.Service, func(v *Settings) { m := proto.OutboundVoiceGateModeStrict; v.OutboundVoiceGate = &m })
-		_ = st.PutSetting(context.Background(), outboundIdentityKey, "user")
+		setSettings(t, h.Service, func(v *Settings) { v.OutboundVoice.SetMode(proto.OutboundVoiceGateModeStrict) })
+		_ = st.PutSetting(context.Background(), standing.IdentityKey, "user")
 		card, done := startMessageSendCard(t, h.Service, "server", "s1",
 			`{"channel":"larkcli","target":"oc_example_group","text":"发布完成了，你看下行吗？","idempotency_key":"brief-notify","msg_type":"notify"}`) // i18n-ignore: test fixture
 		if card.LintReport == nil || len(card.LintReport.SoftHints) == 0 || card.LintReport.SoftHints[0].Code != proto.VoiceLintSoftHintCodeNOTIFYASKTAIL {

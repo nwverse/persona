@@ -176,7 +176,7 @@ type CoreTaskWorking struct {
 // CoreTaskNeedsKind: what a needs_you task asks of the owner (#38669), the kinds of the To-dos view's asks
 // (todo-view.schema.json OwnerAskKind). The task's own asks: decision, verify (check the result), retry (a start that
 // failed), signin, steps_proposed, duplicate. Its Agent's asks: question, plan (approve its plan), tool (approve a
-// tool), secret, form. A kind the manager does not know leaves needs out.
+// tool), secret, form, terminal (it waits in its terminal). A kind the manager does not know leaves needs out.
 // A value this side does not know keeps its raw string and is not Valid.
 type CoreTaskNeedsKind string
 
@@ -192,15 +192,16 @@ const (
 	CoreTaskNeedsKindTool          CoreTaskNeedsKind = "tool"
 	CoreTaskNeedsKindSecret        CoreTaskNeedsKind = "secret"
 	CoreTaskNeedsKindForm          CoreTaskNeedsKind = "form"
+	CoreTaskNeedsKindTerminal      CoreTaskNeedsKind = "terminal"
 )
 
 // CoreTaskNeedsKinds are the values of CoreTaskNeedsKind, in order.
-var CoreTaskNeedsKinds = []CoreTaskNeedsKind{CoreTaskNeedsKindDecision, CoreTaskNeedsKindVerify, CoreTaskNeedsKindRetry, CoreTaskNeedsKindSignin, CoreTaskNeedsKindStepsProposed, CoreTaskNeedsKindDuplicate, CoreTaskNeedsKindQuestion, CoreTaskNeedsKindPlan, CoreTaskNeedsKindTool, CoreTaskNeedsKindSecret, CoreTaskNeedsKindForm}
+var CoreTaskNeedsKinds = []CoreTaskNeedsKind{CoreTaskNeedsKindDecision, CoreTaskNeedsKindVerify, CoreTaskNeedsKindRetry, CoreTaskNeedsKindSignin, CoreTaskNeedsKindStepsProposed, CoreTaskNeedsKindDuplicate, CoreTaskNeedsKindQuestion, CoreTaskNeedsKindPlan, CoreTaskNeedsKindTool, CoreTaskNeedsKindSecret, CoreTaskNeedsKindForm, CoreTaskNeedsKindTerminal}
 
 // Valid reports whether v is one of CoreTaskNeedsKinds.
 func (v CoreTaskNeedsKind) Valid() bool {
 	switch v {
-	case CoreTaskNeedsKindDecision, CoreTaskNeedsKindVerify, CoreTaskNeedsKindRetry, CoreTaskNeedsKindSignin, CoreTaskNeedsKindStepsProposed, CoreTaskNeedsKindDuplicate, CoreTaskNeedsKindQuestion, CoreTaskNeedsKindPlan, CoreTaskNeedsKindTool, CoreTaskNeedsKindSecret, CoreTaskNeedsKindForm:
+	case CoreTaskNeedsKindDecision, CoreTaskNeedsKindVerify, CoreTaskNeedsKindRetry, CoreTaskNeedsKindSignin, CoreTaskNeedsKindStepsProposed, CoreTaskNeedsKindDuplicate, CoreTaskNeedsKindQuestion, CoreTaskNeedsKindPlan, CoreTaskNeedsKindTool, CoreTaskNeedsKindSecret, CoreTaskNeedsKindForm, CoreTaskNeedsKindTerminal:
 		return true
 	}
 	return false
@@ -265,6 +266,41 @@ func (v *CoreTaskPriority) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// CoreTaskKind: what a stored row is besides an ordinary task or personal item. The todos.kind column stores only the
+// empty string (an ordinary row, omitted on the wire) or concern (constraint todos_kind_check): the main
+// conversation's concern note, which is not a request to sync.
+// A value this side does not know keeps its raw string and is not Valid.
+type CoreTaskKind string
+
+const (
+	CoreTaskKindConcern CoreTaskKind = "concern"
+)
+
+// CoreTaskKinds are the values of CoreTaskKind, in order.
+var CoreTaskKinds = []CoreTaskKind{CoreTaskKindConcern}
+
+// Valid reports whether v is one of CoreTaskKinds.
+func (v CoreTaskKind) Valid() bool {
+	switch v {
+	case CoreTaskKindConcern:
+		return true
+	}
+	return false
+}
+
+// UnmarshalJSON keeps any string; one that is not Valid is reported to TaskCoreWireUnknownEnum.
+func (v *CoreTaskKind) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*v = CoreTaskKind(raw)
+	if !v.Valid() && TaskCoreWireUnknownEnum != nil {
+		TaskCoreWireUnknownEnum("CoreTaskKind", raw)
+	}
+	return nil
+}
+
 // FailedStartSuperseded: whether a failed start was superseded by a related task. Absent when start_error is absent
 // or from an older manager, never a forged false.
 // It has three values: FailedStartSupersededDefault (absent from the JSON), FailedStartSupersededTrue and
@@ -325,6 +361,110 @@ func (v *FailedStartSuperseded) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// TaskProgressVerification: whether an independent check supports this criterion or it was only reported met.
+// A value this side does not know keeps its raw string and is not Valid.
+type TaskProgressVerification string
+
+const (
+	TaskProgressVerificationVerified TaskProgressVerification = "verified"
+	TaskProgressVerificationReported TaskProgressVerification = "reported"
+)
+
+// TaskProgressVerifications are the values of TaskProgressVerification, in order.
+var TaskProgressVerifications = []TaskProgressVerification{TaskProgressVerificationVerified, TaskProgressVerificationReported}
+
+// Valid reports whether v is one of TaskProgressVerifications.
+func (v TaskProgressVerification) Valid() bool {
+	switch v {
+	case TaskProgressVerificationVerified, TaskProgressVerificationReported:
+		return true
+	}
+	return false
+}
+
+// UnmarshalJSON keeps any string; one that is not Valid is reported to TaskCoreWireUnknownEnum.
+func (v *TaskProgressVerification) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*v = TaskProgressVerification(raw)
+	if !v.Valid() && TaskCoreWireUnknownEnum != nil {
+		TaskCoreWireUnknownEnum("TaskProgressVerification", raw)
+	}
+	return nil
+}
+
+// TaskStoryProgress: the latest dated, in-scope criterion met in this round. No raw evidence or author identity is
+// included.
+type TaskStoryProgress struct {
+	At           time.Time                `json:"at"`
+	Criterion    string                   `json:"criterion"`
+	Verification TaskProgressVerification `json:"verification"`
+}
+
+// TaskStartError: the recorded reason a task or session could not start.
+// It is free text, not a closed set of values.
+type TaskStartError string
+
+// TaskStageKind: the stored stage vocabulary, such as code or general.
+// It is free text, not a closed set of values.
+type TaskStageKind string
+
+// TaskChatID: the chat within the task's bound channel.
+type TaskChatID string
+
+// String returns the ID as it is on the wire.
+func (v TaskChatID) String() string { return string(v) }
+
+// TaskPrerequisiteID: the blocking task ID, or an empty string when the reader cannot see it.
+type TaskPrerequisiteID string
+
+// String returns the ID as it is on the wire.
+func (v TaskPrerequisiteID) String() string { return string(v) }
+
+type TaskPlanningAgent struct {
+	MachineID   wireids.MachineID `json:"machine_id"`
+	SessionID   wireids.SessionID `json:"session_id"`
+	Title       string            `json:"title"`
+	Cwd         string            `json:"cwd"`
+	LinkedAt    time.Time         `json:"linked_at"`
+	ReleasedAt  time.Time         `json:"released_at,omitzero"`
+	DismissedAt time.Time         `json:"dismissed_at,omitzero"`
+	StartError  TaskStartError    `json:"start_error,omitempty"`
+}
+
+type TaskPlanningThread struct {
+	Channel string     `json:"channel"`
+	ChatID  TaskChatID `json:"chat_id"`
+}
+
+type TaskPlanningLink struct {
+	TodoID       TaskID `json:"todo_id"`
+	Continues    TaskID `json:"continues,omitempty"`
+	SupersededBy TaskID `json:"superseded_by,omitempty"`
+}
+
+type TaskPlanning struct {
+	Notes  string              `json:"notes"`
+	After  []TaskID            `json:"after"`
+	Agents []TaskPlanningAgent `json:"agents"`
+	// A hidden blocker keeps its position as an empty string.
+	PrerequisiteBlockers []TaskPrerequisiteID `json:"prerequisite_blockers"`
+	RequireAcceptedAfter bool                 `json:"require_accepted_after"`
+	// False when the reader cannot see all dependencies. Do not start dependent work or replace the dependency list in
+	// that case.
+	DependenciesComplete bool           `json:"dependencies_complete"`
+	StartError           TaskStartError `json:"start_error,omitempty"`
+	Stage                string         `json:"stage,omitempty"`
+	StageKind            TaskStageKind  `json:"stage_kind,omitempty"`
+	PrURL                string         `json:"pr_url,omitempty"`
+	// A previously stored date without a time.
+	DueDate string              `json:"due_date,omitempty"`
+	Thread  *TaskPlanningThread `json:"thread,omitempty"`
+	Lineage []TaskPlanningLink  `json:"lineage,omitempty"`
+}
+
 type TaskSummary struct {
 	ID        TaskID        `json:"id"`
 	Manager   TaskManagerID `json:"manager"`
@@ -343,15 +483,23 @@ type TaskSummary struct {
 	// managers: a client then shows the phase alone.
 	Needs *CoreTaskNeeds `json:"needs,omitempty"`
 	// Server-owned decision freshness group for an open owner decision: current or recheck
-	// (assistantwire.DecisionFreshness). Absent on closed or non-decision rows and from older managers; clients fall
-	// back to their local rule.
+	// (assistantwire.DecisionCheck.DecisionFreshness). Absent on closed or non-decision rows and from older managers;
+	// clients fall back to their local rule.
 	Freshness string `json:"freshness,omitempty"`
-	// Stable reason code behind freshness (needs_recheck_age, source_expired, lifecycle_state, aged).
+	// Stable freshness reason, including source_valid, source_unknown and source_check_due.
 	FreshnessReason string `json:"freshness_reason,omitempty"`
+	// When the asking conversation checked the source. Never the sweep or the decision identity.
+	FreshnessCheckedAt time.Time `json:"freshness_checked_at,omitzero"`
+	// Owner-only progress for an open task, omitted when there is no dated claim or the manager predates Story progress.
+	StoryProgress *TaskStoryProgress `json:"story_progress,omitempty"`
 	// The collaboration-role pipeline projection while that Labs switch is on; absent while it is off.
 	RolePipeline *RolePipelineSummary `json:"role_pipeline,omitempty"`
 	// When the task was created. Absent when the stored row does not carry a creation time.
-	CreatedAt time.Time `json:"created_at,omitzero"`
+	CreatedAt       time.Time `json:"created_at,omitzero"`
+	DoneBy          string    `json:"done_by,omitempty"`
+	DoneReason      string    `json:"done_reason,omitempty"`
+	CancelledReason string    `json:"cancelled_reason,omitempty"`
+	ReopenedAt      time.Time `json:"reopened_at,omitzero"`
 	// When the task was completed; absent while it is open or its completion time is not stored.
 	DoneAt time.Time `json:"done_at,omitzero"`
 	// When the task was cancelled; absent unless it was cancelled.
@@ -367,10 +515,33 @@ type TaskSummary struct {
 	// The slug of the project the task belongs to; absent when it belongs to no project.
 	Project string `json:"project,omitempty"`
 	// The effective direction id after the same explicit, supervisor, origin and parent-chain resolution as the To-dos
-	// board; absent when the task resolves to no direction.
+	// board; absent when the task resolves to no direction. Withheld from extension tokens, matching the legacy /todos
+	// list.
 	EffectiveDirectionID wireids.ConversationID `json:"effective_direction_id,omitempty"`
-	// The label of effective_direction_id from the owner's direction settings; absent when no label is known.
+	// The label of effective_direction_id from the owner's direction settings; absent when no label is known. Withheld
+	// from extension tokens.
 	EffectiveDirectionName string `json:"effective_direction_name,omitempty"`
+	// The task's explicit direction membership (the stored direction_id), independent of the
+	// supervisor/origin/parent-chain resolution behind effective_direction_id. Present for extension tokens as on the
+	// legacy /todos route; an id of a direction the token cannot see is not named by the direction list.
+	DirectionID wireids.ConversationID `json:"direction_id,omitempty"`
+	// Monotonic server-owned state revision advanced on every committed edit or lifecycle transition (#39867). Omitted
+	// when zero or from older managers; pass it as expected_version on PATCH for optimistic concurrency control.
+	StateRevision int64 `json:"state_revision,omitempty"`
+	// The hub verified the owner asked for this task in an app or a message of theirs. Set by the hub alone; extensions
+	// cannot set it. Absent when false or from older managers.
+	OwnerRequested bool `json:"owner_requested,omitempty"`
+	// Set to concern on the main conversation's concern note; absent for ordinary tasks and personal items.
+	Kind CoreTaskKind `json:"kind,omitempty"`
+	// The Inbox row the task was made from; absent when it did not originate from the Inbox. The value is an Inbox id,
+	// not a task id.
+	InboxItem wireids.InboxItemID `json:"inbox_item,omitempty"`
+	// The source task this one was split from; absent when none. Withheld from an extension token when that source task
+	// is not shown to it, matching the legacy /todos route.
+	SplitFrom TaskID `json:"split_from,omitempty"`
+	// The task this one was merged into; absent when not merged. Withheld from an extension token when that target task
+	// is not shown to it, matching the legacy /todos route.
+	MergedInto TaskID `json:"merged_into,omitempty"`
 	// The conversation that started the task, when it has one. Absent for a task started outside a conversation and from
 	// an older manager.
 	Origin wireids.ConversationID `json:"origin,omitempty"`
@@ -390,6 +561,8 @@ type TaskSummary struct {
 	FailedStartSuperseded FailedStartSuperseded `json:"failed_start_superseded,omitzero"`
 	// Server close blocker; absent when completion is allowed or the task is closed.
 	CloseGuard *TodoCloseGuard `json:"close_guard,omitempty"`
+	// Present on every row only when the list request includes planning.
+	Planning *TaskPlanning `json:"planning,omitempty"`
 }
 
 // TaskListCounts: server-computed counts over the matching, visible tasks before pagination. Needs you is part of
@@ -416,6 +589,14 @@ type TaskRuntimeName string
 // It is free text, not a closed set of values.
 type TaskModelName string
 
+// TaskPresetName: A preset or collaboration role handle by its id (dev, fast, review, ...), as the launch names it.
+// It is free text, not a closed set of values.
+type TaskPresetName string
+
+// TaskEffortName: A reasoning effort level (low, medium, high, ...), as the launch names it.
+// It is free text, not a closed set of values.
+type TaskEffortName string
+
 // TaskPlannedRun: who the plan names for a task no Agent has worked on: `planned_run` of the task on GET
 // /api/v1/tasks/{id}. The launch the manager worked out when it made the plan; placement may still move it. Absent
 // once an Agent works on the task, on a closed task, without a plan, for an extension's token and from older
@@ -426,6 +607,11 @@ type TaskPlannedRun struct {
 	Runtime   TaskRuntimeName   `json:"runtime"`
 	// Absent when the launch names none.
 	Model TaskModelName `json:"model,omitempty"`
+	// The preset or collaboration role handle resolved for the launch; absent when none is resolved.
+	Preset TaskPresetName `json:"preset,omitempty"`
+	// The reasoning effort level chosen or configured for the launch; absent when the launch uses its own default or
+	// names none.
+	Effort TaskEffortName `json:"effort,omitempty"`
 }
 
 // TaskWritten: the committed scalar row returned by a Core Task write (POST/PATCH/seen/Inbox commit/external-run),
@@ -786,12 +972,133 @@ func (v *RolePipelineHandlerKind) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// RolePipelineVisibleInDock: whether the task dock should show this pipeline. Archived and settled pipelines are
+// hidden.
+// It has three values: RolePipelineVisibleInDockDefault (absent from the JSON), RolePipelineVisibleInDockTrue and
+// RolePipelineVisibleInDockFalse.
+type RolePipelineVisibleInDock uint8
+
+const (
+	// RolePipelineVisibleInDockDefault: absent.
+	RolePipelineVisibleInDockDefault RolePipelineVisibleInDock = iota
+	// RolePipelineVisibleInDockTrue: true.
+	RolePipelineVisibleInDockTrue
+	// RolePipelineVisibleInDockFalse: false.
+	RolePipelineVisibleInDockFalse
+)
+
+// IsZero reports RolePipelineVisibleInDockDefault, which omitzero leaves out of the JSON.
+func (v RolePipelineVisibleInDock) IsZero() bool { return v == RolePipelineVisibleInDockDefault }
+
+// Or is the boolean v says, or absent when v is the default.
+func (v RolePipelineVisibleInDock) Or(absent bool) bool {
+	switch v {
+	case RolePipelineVisibleInDockTrue:
+		return true
+	case RolePipelineVisibleInDockFalse:
+		return false
+	}
+	return absent
+}
+
+// MarshalJSON writes true or false; RolePipelineVisibleInDockDefault is null (a field tagged omitzero leaves it out
+// instead).
+func (v RolePipelineVisibleInDock) MarshalJSON() ([]byte, error) {
+	switch v {
+	case RolePipelineVisibleInDockDefault:
+		return []byte("null"), nil
+	case RolePipelineVisibleInDockTrue:
+		return []byte("true"), nil
+	case RolePipelineVisibleInDockFalse:
+		return []byte("false"), nil
+	}
+	return nil, errors.New("RolePipelineVisibleInDock: not one of its three values")
+}
+
+// UnmarshalJSON reads true or false, and null as absent; anything else fails.
+func (v *RolePipelineVisibleInDock) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*v = RolePipelineVisibleInDockDefault
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
+	}
+	*v = RolePipelineVisibleInDockFalse
+	if b {
+		*v = RolePipelineVisibleInDockTrue
+	}
+	return nil
+}
+
+// RolePipelineOwnerActionRequired: true when the owner must act (attention_state is owner_action_required).
+// It has three values: RolePipelineOwnerActionRequiredDefault (absent from the JSON),
+// RolePipelineOwnerActionRequiredTrue and RolePipelineOwnerActionRequiredFalse.
+type RolePipelineOwnerActionRequired uint8
+
+const (
+	// RolePipelineOwnerActionRequiredDefault: absent.
+	RolePipelineOwnerActionRequiredDefault RolePipelineOwnerActionRequired = iota
+	// RolePipelineOwnerActionRequiredTrue: true.
+	RolePipelineOwnerActionRequiredTrue
+	// RolePipelineOwnerActionRequiredFalse: false.
+	RolePipelineOwnerActionRequiredFalse
+)
+
+// IsZero reports RolePipelineOwnerActionRequiredDefault, which omitzero leaves out of the JSON.
+func (v RolePipelineOwnerActionRequired) IsZero() bool {
+	return v == RolePipelineOwnerActionRequiredDefault
+}
+
+// Or is the boolean v says, or absent when v is the default.
+func (v RolePipelineOwnerActionRequired) Or(absent bool) bool {
+	switch v {
+	case RolePipelineOwnerActionRequiredTrue:
+		return true
+	case RolePipelineOwnerActionRequiredFalse:
+		return false
+	}
+	return absent
+}
+
+// MarshalJSON writes true or false; RolePipelineOwnerActionRequiredDefault is null (a field tagged omitzero leaves it
+// out instead).
+func (v RolePipelineOwnerActionRequired) MarshalJSON() ([]byte, error) {
+	switch v {
+	case RolePipelineOwnerActionRequiredDefault:
+		return []byte("null"), nil
+	case RolePipelineOwnerActionRequiredTrue:
+		return []byte("true"), nil
+	case RolePipelineOwnerActionRequiredFalse:
+		return []byte("false"), nil
+	}
+	return nil, errors.New("RolePipelineOwnerActionRequired: not one of its three values")
+}
+
+// UnmarshalJSON reads true or false, and null as absent; anything else fails.
+func (v *RolePipelineOwnerActionRequired) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*v = RolePipelineOwnerActionRequiredDefault
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
+	}
+	*v = RolePipelineOwnerActionRequiredFalse
+	if b {
+		*v = RolePipelineOwnerActionRequiredTrue
+	}
+	return nil
+}
+
 // RolePipelineHandler: the current handler of an automatically processed pipeline and its retry progress.
 type RolePipelineHandler struct {
 	Kind          RolePipelineHandlerKind `json:"kind"`
 	Role          CollaborationRoleSlug   `json:"role,omitempty"`
-	MachineID     string                  `json:"machine_id,omitempty"`
-	SessionID     string                  `json:"session_id,omitempty"`
+	MachineID     wireids.MachineID       `json:"machine_id,omitempty"`
+	SessionID     wireids.SessionID       `json:"session_id,omitempty"`
 	RetryCount    int                     `json:"retry_count,omitempty"`
 	MaxRetries    int                     `json:"max_retries,omitempty"`
 	NextAttemptAt time.Time               `json:"next_attempt_at,omitzero"`
@@ -815,11 +1122,11 @@ type RolePipelineSummary struct {
 	LastSwap        *RolePipelineSummarySwap   `json:"last_swap,omitempty"`
 	UpdatedAt       time.Time                  `json:"updated_at"`
 	// Whether the task dock should show this pipeline. Archived and settled pipelines are hidden.
-	VisibleInDock *bool `json:"visible_in_dock,omitempty"`
+	VisibleInDock RolePipelineVisibleInDock `json:"visible_in_dock,omitzero"`
 	// The authoritative attention category; older managers omit it and clients derive it from effective_state.
 	AttentionState RolePipelineAttentionState `json:"attention_state,omitempty"`
 	// True when the owner must act (attention_state is owner_action_required).
-	OwnerActionRequired *bool `json:"owner_action_required,omitempty"`
+	OwnerActionRequired RolePipelineOwnerActionRequired `json:"owner_action_required,omitzero"`
 	// Who is handling the pipeline now, including automatic retry progress.
 	Handler *RolePipelineHandler `json:"handler,omitempty"`
 	// Plain-language explanation of the pipeline's current state, without raw paths or commands.
@@ -835,6 +1142,11 @@ var taskCoreDefs = map[string]func() any{
 	"CoreTaskIdle":             func() any { return new(CoreTaskIdle) },
 	"CoreTaskWorking":          func() any { return new(CoreTaskWorking) },
 	"CoreTaskNeeds":            func() any { return new(CoreTaskNeeds) },
+	"TaskStoryProgress":        func() any { return new(TaskStoryProgress) },
+	"TaskPlanningAgent":        func() any { return new(TaskPlanningAgent) },
+	"TaskPlanningThread":       func() any { return new(TaskPlanningThread) },
+	"TaskPlanningLink":         func() any { return new(TaskPlanningLink) },
+	"TaskPlanning":             func() any { return new(TaskPlanning) },
 	"TaskSummary":              func() any { return new(TaskSummary) },
 	"TaskListCounts":           func() any { return new(TaskListCounts) },
 	"TaskList":                 func() any { return new(TaskList) },

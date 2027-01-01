@@ -99,10 +99,7 @@ test('SidebarNavigation: overview and resources canonical keys, aliases, validat
   assert.equal(sidebarNav.DEFAULT_HARMONY_SIDEBAR_KEYS.includes('token_usage'), false);
   assert.equal(sidebarNav.DEFAULT_HARMONY_SIDEBAR_KEYS.includes('notifications'), false);
 
-  assert.equal(sidebarNav.TOP_SIDEBAR_KEYS.has('home'), true);
-  assert.equal(sidebarNav.TOP_SIDEBAR_KEYS.has('overview'), true);
-  assert.equal(sidebarNav.TOP_SIDEBAR_KEYS.has('inbox'), true);
-  assert.equal(sidebarNav.TOP_SIDEBAR_KEYS.has('todos'), true);
+  assert.equal(sidebarNav.TOP_SIDEBAR_KEYS.size, 0);
 
   // Server navigation.go pattern parity: every default Harmony sidebar key must be wire-valid
   for (const k of sidebarNav.DEFAULT_HARMONY_SIDEBAR_KEYS) {
@@ -145,19 +142,24 @@ test('SidebarNavigation: overview and resources canonical keys, aliases, validat
 
   // Hub order/hidden using Web/iOS `'home'` & `'machines'` aligns cleanly with Harmony `'overview'` & `'resources'`
   // without duplicates and inserts unmentioned defaults (`todos`) immediately before `'machines'`.
+  const allEnabled = ['home', 'inbox', 'todos', 'machines', 'settings'];
   const arranged = sidebarNav.arrangeHarmonyNavigationPages(
     ['overview', 'inbox', 'todo', 'resources', 'settings'],
     { order: ['machines', 'home', 'inbox'], shown: [], hidden: ['machines', 'settings'] },
-    new Set()
+    new Set(),
+    [],
+    allEnabled
   );
-  assert.deepEqual(arranged.shownSpaces, ['todo', 'overview', 'inbox', 'settings']);
-  assert.deepEqual(arranged.hiddenSpaces, ['resources']);
+  assert.deepEqual(arranged.shownSpaces, ['todo', 'overview', 'inbox']);
+  assert.deepEqual(arranged.hiddenSpaces, ['resources', 'settings']);
 
   // Hiding Web `'home'` (Overview) hides `'overview'` on Harmony without touching Main Chat `'persona'`
   const hiddenOverview = sidebarNav.arrangeHarmonyNavigationPages(
     ['overview', 'inbox', 'settings'],
     { order: ['home', 'inbox'], shown: [], hidden: ['home'] },
-    new Set()
+    new Set(),
+    [],
+    allEnabled
   );
   assert.deepEqual(hiddenOverview.shownSpaces, ['inbox', 'settings']);
   assert.deepEqual(hiddenOverview.hiddenSpaces, ['overview']);
@@ -166,7 +168,9 @@ test('SidebarNavigation: overview and resources canonical keys, aliases, validat
   const deduped = sidebarNav.arrangeHarmonyNavigationPages(
     ['overview', 'resources', 'devices', 'settings'],
     { order: ['machines', 'devices', 'overview'], shown: [], hidden: [] },
-    new Set(['devices'])
+    new Set(['devices']),
+    [],
+    allEnabled
   );
   assert.deepEqual(deduped.shownSpaces, ['overview', 'settings']);
   assert.deepEqual(deduped.hiddenSpaces, ['resources']);
@@ -549,6 +553,11 @@ test('ResourcesCore & TokenUsage: tightest quota calculation and By model parsin
   });
   assert.equal(tokenUsage.hasUsageModels(modernProjects), true);
   assert.equal(tokenUsage.formatModelDisplayName('anthropic/claude-sonnet-4-6-20260101'), 'claude-sonnet-4-6');
+  assert.equal(tokenUsage.formatModelDisplayName('vendor/gemini-4-neon-261118'), 'gemini-4-neon');
+  assert.equal(tokenUsage.formatModelDisplayName('vendor/seed-lite-261124-1'), 'seed-lite');
+  assert.equal(tokenUsage.formatModelDisplayName('model-999999'), 'model-999999');
+  assert.equal(tokenUsage.formatModelDisplayName('model-261301'), 'model-261301');
+  assert.equal(tokenUsage.formatModelDisplayName('-261118'), '-261118');
   assert.equal(tokenUsage.formatModelDisplayName(''), '');
   assert.equal(tokenUsage.formatModelDisplayName('', '未知模型'), '未知模型');
 

@@ -1,4 +1,5 @@
 import PersonaWire
+import PersonaExtensionWire
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -12,7 +13,12 @@ struct CardToReadForm: View {
     var interaction: Interaction
     @Binding var showFullPlan: Bool
 
+    /// Nothing for a blocked bot's: the card's title and the line under it say it all (#50237).
     var body: some View {
+        if !interaction.isWithheld { content }
+    }
+
+    @ViewBuilder private var content: some View {
         switch interaction.kind {
         case .plan:
             CardToReadScroll {
@@ -345,6 +351,9 @@ private struct CardToReadScreenBody: View {
                     if let detail = d.detail {
                         CardCode(text: detail, title: d.question.isEmpty ? interaction.title : d.question,
                                  box: .well, secondary: true, id: "screen-detail")
+                    }
+                    if let notice = d.notice {
+                        ScreenNoticeBody(notice: notice)
                     }
                     let plainOptions = d.options.filter { $0.kind == .plain }.enumerated().map { i, opt in
                         ReadQuestions.Choice(id: i, label: opt.label, description: opt.detail)

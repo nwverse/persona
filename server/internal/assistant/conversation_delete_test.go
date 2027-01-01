@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -72,7 +73,7 @@ func TestDeletePersonaFormerMainAndStoredReferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.superviseTodo(ctx, todo.ID, id, []string{"Synthetic completion"}, 30)
-	if old, err := s.clearMain(ctx, id); err != nil || old != id {
+	if old, err := s.mainConversation().Clear(ctx, id); err != nil || old != id {
 		t.Fatalf("clear: %s %v", old, err)
 	}
 	before := todoNow(s, todo.ID)
@@ -298,7 +299,7 @@ func TestDeletePersonaWaitingAndAuthorization(t *testing.T) {
 func TestDeletePersonaRefusesInternalRelay(t *testing.T) {
 	f := healthHub()
 	s := newTestService(t, f)
-	if _, ok := s.keepRelayLater("work-0000-0000", relayMsg{FromTitle: "Card ledger", Text: "internal", Internal: true, At: time.Now()}); !ok {
+	if _, ok := s.keepRelayLater("work-0000-0000", relay.Message{FromTitle: "Card ledger", Text: "internal", Internal: true, At: time.Now()}); !ok {
 		t.Fatal("could not keep the internal relay")
 	}
 	if err := s.deleteConversation(context.Background(), "server", "work-0000-0000"); convCode(err) != "conversation_busy" {
@@ -331,14 +332,17 @@ func TestDeletePersonaDoesNotReplayPendingMainHandoff(t *testing.T) {
 	s := newTestService(t, f)
 	ctx := context.Background()
 	h := mainHandoff{MachineID: "server", From: "work-0000-0000", Summary: "synthetic saved context"}
-	if err := s.saveHandoff(ctx, h); err != nil {
+	if err := leaveMainHandoff(ctx, s, h); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.deleteConversation(ctx, "server", h.From); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.loadHandoff(ctx); got.From != "" || got.Summary != "" || len(got.Recent) > 0 {
-		t.Fatalf("deleted history still queued: %+v", got)
+	if _, err := s.mainConversation().Start(ctx, StartParams{Text: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := f.lastSend(t)["text"].(string); got != "hello" {
+		t.Fatalf("deleted history was replayed: %q", got)
 	}
 }
 

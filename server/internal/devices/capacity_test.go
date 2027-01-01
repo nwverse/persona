@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -125,6 +126,57 @@ func TestRegisteredFileUsageIsVisibleWithoutInfluencingScheduler(t *testing.T) {
 	}
 }
 
+// The panel and the assistant's live snapshot show an Antigravity allowance read on a computer and by an external source
+// as one row (DisplayUsageAccounts); scheduling keeps reading both rows, and the shared cache keeps both (#44062).
+func TestDisplayUsageAccountsLeavesSchedulingUnfolded(t *testing.T) {
+	d := newTestDevices(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	build := func() []proto.UsageAccount {
+		window := func(model string, used float64) []proto.UsageWindow {
+			w := uw("7d", 10080, used, now.Add(100*time.Hour))
+			w.Model = model
+			return []proto.UsageWindow{w}
+		}
+		return []proto.UsageAccount{
+			{ID: "native", Provider: "antigravity", Name: "Antigravity", Local: true, Machines: []string{"devbox"},
+				SampledAt: now, Windows: window("Gemini Models", 40)},
+			{ID: "external", Provider: "antigravity", Name: "Antigravity · Gemini", Pass: true, Sources: []string{"External"},
+				SampledAt: now.Add(-time.Minute), Windows: window("", 30)},
+		}
+	}
+	d.usageWin.mu.Lock()
+	d.usageWin.merged, d.usageWin.at = build(), now
+	d.usageWin.mu.Unlock()
+	capacity := d.CapacitySnapshot(t.Context()).Providers
+
+	recorder := httptest.NewRecorder()
+	d.Handler(http.NotFoundHandler()).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/usage/windows", nil))
+	var panel struct{ Accounts []proto.UsageAccount }
+	if err := json.Unmarshal(recorder.Body.Bytes(), &panel); err != nil {
+		t.Fatal(err)
+	}
+	for name, shown := range map[string][]proto.UsageAccount{
+		"panel": panel.Accounts, "snapshot": DisplayUsageAccounts(d.UsageAccounts(t.Context()), now),
+	} {
+		if len(shown) != 1 || shown[0].ID != "external" || !slices.Equal(shown[0].Machines, []string{"devbox"}) ||
+			len(shown[0].Windows) != 1 || shown[0].Windows[0].UsedPercent != 40 {
+			t.Errorf("%s: want one folded row with the newer reading: %+v", name, shown)
+		}
+	}
+
+	if got := d.UsageAccounts(t.Context()); !reflect.DeepEqual(got, build()) {
+		t.Errorf("scheduling should still read both rows as they were: %+v", got)
+	}
+	if got := d.CapacitySnapshot(t.Context()).Providers; !reflect.DeepEqual(got, capacity) {
+		t.Errorf("capacity changed after the rows were shown: %+v, want %+v", got, capacity)
+	}
+	d.usageWin.mu.Lock()
+	defer d.usageWin.mu.Unlock()
+	if !reflect.DeepEqual(d.usageWin.merged, build()) {
+		t.Errorf("the shared cache was changed: %+v", d.usageWin.merged)
+	}
+}
+
 // The builder counts gateway accounts from the inventory with their schedulable/cooldown/disabled state, takes the
 // cooldown end as the recovery time, and leaves a healthy account out of the recovery.
 func TestBuildCapacityFromGatewayInventory(t *testing.T) {
@@ -174,8 +226,42 @@ func TestBuildCapacitySaturationAndStaleness(t *testing.T) {
 		inv.Accounts[i].Stale = true
 	}
 	stale := buildCapacitySnapshot(inv, nil, now)
-	if stale.Providers[0].Saturated() {
+	if !stale.Providers[0].Stale || stale.Providers[0].Saturated() {
 		t.Fatalf("stale data must not saturate: %+v", stale.Providers[0])
+	}
+}
+
+func TestBuildCapacityRecoveryUsesOnlyFreshAccounts(t *testing.T) {
+	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	soon, later := now.Add(5*time.Minute), now.Add(time.Hour)
+	inv := proto.GatewayAccounts{Accounts: []proto.GatewayAccount{
+		gwAccount("codex", "cooldown", true, tp(soon), true),
+		gwAccount("codex", "exhausted", false, nil, false, gwWindow("five_hour", fp(1), later)),
+		gwAccount("claude", "exhausted", false, nil, false),
+	}}
+	usage := []proto.UsageAccount{{
+		Provider: "claude", Local: true, Stale: true, SampledAt: now.Add(-time.Hour),
+		Windows: []proto.UsageWindow{uw("5h", 300, 100, soon)},
+	}}
+	snap := buildCapacitySnapshot(inv, usage, now)
+	codex, _ := snap.Provider("codex")
+	claude, _ := snap.Provider("claude")
+	for _, p := range []proto.ProviderCapacity{codex, claude} {
+		if p.Accounts != 2 || p.Available != 0 || p.Stale || !p.Saturated() {
+			t.Fatalf("want two unavailable accounts with fresh evidence, got %+v", p)
+		}
+	}
+	if codex.EarliestRecovery == nil || !codex.EarliestRecovery.Equal(later) {
+		t.Errorf("recovery = %v, want fresh reset %s", codex.EarliestRecovery, later)
+	}
+	if claude.EarliestRecovery != nil {
+		t.Errorf("recovery = %v, want nil without a fresh reset", claude.EarliestRecovery)
+	}
+
+	inv.Accounts = append(inv.Accounts, gwAccount("codex", "active", true, nil, true))
+	withRoom, _ := buildCapacitySnapshot(inv, usage, now).Provider("codex")
+	if withRoom.Accounts != 3 || withRoom.Available != 1 || withRoom.Stale || withRoom.Saturated() {
+		t.Errorf("a stale schedulable account should still count toward availability: %+v", withRoom)
 	}
 }
 

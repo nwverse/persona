@@ -9,6 +9,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/supervision"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/db"
@@ -37,24 +38,22 @@ type supervisionDecisionStore interface {
 	SupervisionBriefed(context.Context, []string, time.Time) error
 }
 
-// Eligibility is an allowlist. Owner decisions, return-of-control stops and active PR conflicts take the direct path.
-func supervisionTriageEligible(g superviseSignal) bool {
+// Unjudged stops bypass this allowlist even when the judge failed: it shares the sorting model.
+func supervisionTriageEligible(g supervisequeue.Signal) bool {
 	switch g.Kind {
-	case sigIdle:
-		return !g.Handoff && !g.supervisorFollowUp()
-	case sigUnjudged:
-		return g.JudgeDown
-	case sigStalled, sigNoProgress, sigEstimateDue, sigOverdue, sigOrphaned, sigDraftPR, sigStaleTodo:
+	case supervisequeue.SigIdle:
+		return !g.Handoff && !g.SupervisorFollowUp()
+	case supervisequeue.SigStalled, supervisequeue.SigNoProgress, supervisequeue.SigEstimateDue, supervisequeue.SigOverdue, supervisequeue.SigOrphaned, supervisequeue.SigDraftPR, supervisequeue.SigStaleTodo:
 		return true
-	case sigPREvent:
+	case supervisequeue.SigPREvent:
 		return g.Report != prEventKindConflict
 	default:
 		return false
 	}
 }
 
-func supervisionTriageID(g superviseSignal) string {
-	raw, _ := json.Marshal([2]string{g.id(), g.Key})
+func supervisionTriageID(g supervisequeue.Signal) string {
+	raw, _ := json.Marshal([2]string{g.ID(), g.Key})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
@@ -62,7 +61,7 @@ func supervisionTriageID(g superviseSignal) string {
 // screenModelSupervision keeps the two delivery slices aligned. Eligible signals
 // whose verdict cannot be saved stay in the outbox. A deferred verdict takes the
 // place of a wake only after the briefing can read it.
-func (s *Service) screenModelSupervision(ctx context.Context, recipient string, entries []prompts.SuperviseEntry, signals []superviseSignal, now, prev time.Time) ([]prompts.SuperviseEntry, []superviseSignal) {
+func (s *Service) screenModelSupervision(ctx context.Context, recipient string, entries []prompts.SuperviseEntry, signals []supervisequeue.Signal, now, prev time.Time) ([]prompts.SuperviseEntry, []supervisequeue.Signal) {
 	if !s.supervisionTriageOn(ctx) {
 		return entries, signals
 	}
@@ -87,11 +86,11 @@ func (s *Service) screenModelSupervision(ctx context.Context, recipient string, 
 		s.logf("supervise: triage verdicts unavailable in storage: %v", err)
 	}
 	var wakeEntries []prompts.SuperviseEntry
-	var wake, deferred, obsolete, retry []superviseSignal
+	var wake, deferred, obsolete, retry []supervisequeue.Signal
 	for i, g := range signals {
 		id, eligible := index[i]
 		// A new next step may have arrived during the sorting request.
-		if eligible && g.Kind == sigStaleTodo && verdicts[id] == supervisionWake {
+		if eligible && g.Kind == supervisequeue.SigStaleTodo && verdicts[id] == supervisionWake {
 			current, err := s.staleTodoSignalCurrent(ctx, g, time.Now())
 			if err != nil {
 				retry = append(retry, g)
@@ -114,10 +113,9 @@ func (s *Service) screenModelSupervision(ctx context.Context, recipient string, 
 		}
 	}
 	s.estimateDueTold(ctx, deferred)
-	settled := append(deferred, obsolete...)
-	if len(settled) > 0 {
-		s.turnsTold(ctx, settled)
-		s.ackSupervisePending(settled)
+	if len(deferred) > 0 || len(obsolete) > 0 {
+		s.tasks.turns.SettleReceipts(ctx, turnReceipts(deferred), turnReceipts(obsolete))
+		s.ackSupervisePending(append(deferred, obsolete...))
 	}
 	if len(retry) > 0 {
 		if len(wake) > 0 {
@@ -135,7 +133,7 @@ func (s *Service) screenModelSupervision(ctx context.Context, recipient string, 
 	return wakeEntries, wake
 }
 
-func (s *Service) supervisionVerdicts(ctx context.Context, recipient string, entries []prompts.SuperviseEntry, signals []superviseSignal, ids []string, index map[int]string) (map[string]string, error) {
+func (s *Service) supervisionVerdicts(ctx context.Context, recipient string, entries []prompts.SuperviseEntry, signals []supervisequeue.Signal, ids []string, index map[int]string) (map[string]string, error) {
 	st, ok := s.store().(supervisionDecisionStore)
 	if !ok {
 		return nil, errors.New("supervision verdict store unavailable")
@@ -153,7 +151,7 @@ func (s *Service) supervisionVerdicts(ctx context.Context, recipient string, ent
 		}
 		g := signals[i]
 		kind := g.Kind
-		if g.Kind == sigPREvent {
+		if g.Kind == supervisequeue.SigPREvent {
 			kind = g.Report
 		}
 		title, detail := clip(oneLine(e.Title), 120), clip(oneLine(e.Detail), 240)

@@ -152,6 +152,10 @@ data class ItemsResponse(
     val fallback: Boolean = false,
     /** Stable persisted watermark when a live synthetic projection inflated [toSeq] past durable history. */
     @SerialName("committed_to_seq") val committedToSeq: Int? = null,
+    /** Source-authoritative timeline display metadata returned on negotiated `timeline_meta=1` reads (#37328). */
+    @SerialName("timeline_entries") val timelineEntries: List<persona.core.contracts.generated.TimelineEntryMeta> = emptyList(),
+    /** Exclusive transcript lower bound after a direction clear; null when no clear floor is active. */
+    @SerialName("clear_floor_seq") val clearFloorSeq: Int? = null,
 )
 
 /** Response of `GET /api/v1/inbox/{id}/senders` and `GET /api/v1/messaging/{source}/conversations/{id}/senders`. */

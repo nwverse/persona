@@ -21,6 +21,7 @@ import (
 const Key = "navigation"
 
 const sidebarOmittedKey = "navigation.sidebar_omitted"
+const sidebarEnabledKey = "navigation.sidebar_enabled"
 
 type Store interface {
 	Setting(context.Context, string, any) (bool, error)
@@ -35,7 +36,7 @@ type sidebarStore interface {
 
 func WithSidebarVisibility(caps []string, store Store) []string {
 	if _, ok := store.(sidebarStore); ok {
-		return append(caps, assistantwire.CapabilityNavigationSidebarVisibilityV1)
+		return append(caps, assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityNavigationSidebarVisibilityV2)
 	}
 	return caps
 }
@@ -44,11 +45,12 @@ type handler struct {
 	store   func() Store
 	mu      *sync.Mutex
 	publish func(context.Context, navprefs.Record)
+	split   func(context.Context) bool
 }
 
 // Routes binds the original navigation contract. The mutex also covers the assistant's sidebar updates.
-func Routes(bind func(string, http.HandlerFunc), store func() Store, mu *sync.Mutex, publish func(context.Context, navprefs.Record)) {
-	h := handler{store: store, mu: mu, publish: publish}
+func Routes(bind func(string, http.HandlerFunc), store func() Store, mu *sync.Mutex, publish func(context.Context, navprefs.Record), split func(context.Context) bool) {
+	h := handler{store: store, mu: mu, publish: publish, split: split}
 	bind("GET /api/v1/navigation", h.get)
 	bind("PUT /api/v1/navigation", h.write)
 	bind("PATCH /api/v1/navigation", h.write)
@@ -61,6 +63,9 @@ func (h handler) get(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
+	}
+	if h.split(r.Context()) {
+		n = n.SplitView()
 	}
 	apierr.WriteJSON(w, n)
 }
@@ -78,22 +83,37 @@ func load(ctx context.Context, store Store) (navprefs.Record, error) {
 		return navprefs.Record{}, err
 	}
 	record.SidebarOmitted = navprefs.ProjectSidebarOmitted(omitted)
+	var enabled []string
+	if _, err := store.Setting(ctx, sidebarEnabledKey, &enabled); err != nil {
+		return navprefs.Record{}, err
+	}
+	record.SidebarEnabled = navprefs.ProjectSidebarEnabled(enabled)
 	return record, nil
 }
 
 func save(ctx context.Context, store Store, record, changed navprefs.Record) error {
 	record.SidebarOmitted = nil
-	if changed.SidebarOmitted == nil {
-		return store.PutSetting(ctx, Key, record)
+	record.SidebarEnabled = nil
+	writes := make(map[string]any, 3)
+	if changed.HasLegacyFields() {
+		writes[Key] = record
 	}
-	if !changed.HasLegacyFields() {
-		return store.PutSetting(ctx, sidebarOmittedKey, changed.SidebarOmitted)
+	if changed.SidebarOmitted != nil {
+		writes[sidebarOmittedKey] = changed.SidebarOmitted
+	}
+	if changed.SidebarEnabled != nil {
+		writes[sidebarEnabledKey] = changed.SidebarEnabled
+	}
+	if len(writes) == 1 {
+		for k, v := range writes {
+			return store.PutSetting(ctx, k, v)
+		}
 	}
 	batch, ok := store.(sidebarStore)
 	if !ok {
 		return errors.New("navigation requires atomic settings writes")
 	}
-	return batch.PutSettings(ctx, map[string]any{Key: record, sidebarOmittedKey: changed.SidebarOmitted})
+	return batch.PutSettings(ctx, writes)
 }
 
 func (h handler) write(w http.ResponseWriter, r *http.Request) {
@@ -126,6 +146,14 @@ func (h handler) write(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
 	}
+	split := h.split(r.Context())
+	if split {
+		body = body.SplitSidebar(n.SplitView().Pages)
+		if err := body.Check(); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+	}
 	changed := n.Apply(body)
 	if changed.Pages != body.Pages {
 		if err := changed.Pages.Check(); err != nil {
@@ -136,6 +164,12 @@ func (h handler) write(w http.ResponseWriter, r *http.Request) {
 	if err := save(r.Context(), st, n, changed); err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
+	}
+	if split {
+		n = n.SplitView()
+		if changed.Pages != nil {
+			changed.Pages = n.Pages
+		}
 	}
 	h.publish(r.Context(), changed)
 	apierr.WriteJSON(w, n)
@@ -159,18 +193,40 @@ func (h handler) patch(w http.ResponseWriter, r *http.Request) {
 	defer h.mu.Unlock()
 	var changed navprefs.Record
 	var invalid error
-	_, err := store.UpdateSetting(r.Context(), sidebarOmittedKey, func(raw json.RawMessage) (json.RawMessage, error) {
+	var settingKey string
+	switch edit.Op {
+	case "omit_page", "restore_page":
+		settingKey = sidebarOmittedKey
+	case "enable_page", "disable_page":
+		settingKey = sidebarEnabledKey
+	default:
+		apierr.Write(w, http.StatusBadRequest, errors.New("unknown sidebar operation"))
+		return
+	}
+	split := h.split(r.Context())
+	_, err := store.UpdateSetting(r.Context(), settingKey, func(raw json.RawMessage) (json.RawMessage, error) {
 		var keys []string
 		if len(raw) != 0 {
 			if err := json.Unmarshal(raw, &keys); err != nil {
 				return nil, err
 			}
 		}
-		changed.SidebarOmitted, invalid = navprefs.EditSidebarOmitted(keys, edit.Op, edit.Page)
+		change := navprefs.EditSidebarOmitted
+		if split {
+			change = navprefs.EditSplitSidebar
+		} else if settingKey == sidebarEnabledKey {
+			change = navprefs.EditSidebarEnabled
+		}
+		keys, invalid = change(keys, edit.Op, edit.Page)
 		if invalid != nil {
 			return nil, invalid
 		}
-		return json.Marshal(changed.SidebarOmitted)
+		if settingKey == sidebarEnabledKey {
+			changed.SidebarEnabled = keys
+		} else {
+			changed.SidebarOmitted = keys
+		}
+		return json.Marshal(keys)
 	})
 	if invalid != nil {
 		apierr.Write(w, http.StatusBadRequest, invalid)
@@ -179,6 +235,9 @@ func (h handler) patch(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
+	}
+	if split {
+		changed = changed.SplitView()
 	}
 	h.publish(r.Context(), changed)
 	apierr.WriteJSON(w, changed)

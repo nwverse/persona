@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -376,7 +377,7 @@ func TestLinkSwitchSucceeded(t *testing.T) {
 	for range 2 {
 		requireNoError(t, busEnd(h, nil, end))
 	}
-	if _, ok := h.authenticate(ctx, out["token"].(string)); !ok || diskKind(t, h, "lsw-bare") != "link" {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, out["token"].(string), h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-bare") != "link" {
 		t.Fatal("a switch that succeeded lost its credential or its kind")
 	}
 	requireThat(t, !h.linkSwitch.live("lsw-bare", time.Now()), "still switching")
@@ -470,7 +471,7 @@ func TestLinkSwitchRollbackOnlyUndoesABegunSwitch(t *testing.T) {
 	// A link computer that never switched.
 	linkTok, _ := linkToken(t, h, "lsw-link")
 	requireNoError(t, rollBack("lsw-link", newSwitchOp(), ""))
-	if _, ok := h.authenticate(ctx, linkTok); !ok || diskKind(t, h, "lsw-link") != "link" {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, linkTok, h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-link") != "link" {
 		t.Fatal("a rollback on a computer that never switched revoked its credential or changed its kind")
 	}
 
@@ -482,7 +483,7 @@ func TestLinkSwitchRollbackOnlyUndoesABegunSwitch(t *testing.T) {
 	requireThat(t, code == 200, "redeem %d", code)
 	cred := out["token"].(string)
 	requireNoError(t, rollBack("lsw-bare", newSwitchOp(), ""))
-	if _, ok := h.authenticate(ctx, cred); !ok || diskKind(t, h, "lsw-bare") != "link" {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, cred, h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-bare") != "link" {
 		t.Fatal("a rollback of another operation undid this switch")
 	}
 	// This hub restarted: its memory of the switch is gone, the audit says it began.
@@ -516,9 +517,7 @@ func TestLinkSwitchRollbackAfterTheComputerMoved(t *testing.T) {
 		t.Fatalf("redeem the other code %d", code)
 	}
 	other := out["token"].(string)
-	h.devices.mu.Lock()
-	h.devices.assign = map[string]string{"lsw-box": "m-0e0e0e"}
-	h.devices.mu.Unlock()
+	_ = h.devices.owners.Transfer(context.Background(), nil, "lsw-box", "m-0e0e0e", "")
 	refusedWith(t, "without a hash", busEnd(h, nil, devicewire.LinkSwitchEnd{MachineID: "lsw-box", Operation: switchOp,
 		Outcome: devicewire.LinkSwitchRolledBack}), devicewire.LinkSwitchCodeNoMachine)
 	requireThat(t, switchCredentialWorks(h, ctx, cred), "a rollback without a hash revoked another manager's computer's credential")
@@ -555,7 +554,7 @@ func TestLinkSwitchRollbackAfterSuccessIsRefused(t *testing.T) {
 			refusedWith(t, c.name, busEnd(h, c.conn, devicewire.LinkSwitchEnd{MachineID: "lsw-bare", Operation: op, PairHash: c.hash,
 				Outcome: devicewire.LinkSwitchRolledBack}), c.code)
 		}
-		if _, ok := h.authenticate(ctx, cred); !ok || diskKind(t, h, "lsw-bare") != "link" || h.cfgEntry("lsw-bare").Kind != kindLink {
+		if _, ok := h.devtok.devices.Authenticate[principal](ctx, cred, h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-bare") != "link" || h.cfgEntry("lsw-bare").Kind != kindLink {
 			t.Fatal("a succeeded switch was undone")
 		}
 	}
@@ -603,8 +602,8 @@ func TestLinkSwitchHoldsItsManager(t *testing.T) {
 	busToken(t, h, "m-0c0c0c", "other")
 	h.devices.mu.Lock()
 	h.devices.entries, h.devices.started = []MachineConfig{{ID: "lsw-desk", Kind: kindLink}}, true
-	h.devices.assign = map[string]string{"lsw-desk": "m-0c0c0c"}
 	h.devices.mu.Unlock()
+	_ = h.devices.owners.Transfer(context.Background(), nil, "lsw-desk", "m-0c0c0c", "")
 	op := newSwitchOp()
 	requireNoError(t, h.linkSwitch.claim("lsw-desk", &linkSwitchRun{operation: op, by: "device", until: time.Now().Add(time.Minute)}, time.Now()))
 	var out map[string]any
@@ -638,7 +637,7 @@ func TestAdminLinkSwitchWaitsForTheManager(t *testing.T) {
 		t.Run(owner, func(t *testing.T) {
 			h := newTestHub(t)
 			h.cfg.Machines = []MachineConfig{{ID: "lsw-box", Kind: "ssh"}}
-			h.devices.assign = map[string]string{"lsw-box": owner}
+			_ = h.devices.owners.Transfer(context.Background(), nil, "lsw-box", owner, "")
 			h.devices.mu.Lock()
 			// Creation of the up channel proves the handler reached waitDevicesFor.
 			h.devices.up, h.devices.warmUntil = nil, time.Now().Add(5*time.Second)
@@ -721,7 +720,7 @@ func TestLinkSwitchRollbackClosesItsLink(t *testing.T) {
 	code, out := redeem(t, h, pairTokenOf(t, got.Link), `{}`)
 	requireThat(t, code == 200, "redeem %d %v", code, out)
 	cred, credID := out["token"].(string), out["id"].(string)
-	if p, ok := h.authenticate(ctx, cred); !ok || p.ID != credID { // its lookup is cached now
+	if p, ok := h.devtok.devices.Authenticate[principal](ctx, cred, h.credentialLookupDeps()); !ok || p.ID != credID { // its lookup is cached now
 		t.Fatal("its credential does not work")
 	}
 	// Another credential for it, made as any pairing would while it is kind link: not this switch's.
@@ -743,7 +742,7 @@ func TestLinkSwitchRollbackClosesItsLink(t *testing.T) {
 	})
 	requireThat(t, !switchCredentialWorks(h, ctx, cred), "its credential still works (a cached lookup)")
 	for name, tok := range map[string]string{"the other credential for it": other, "another computer's": deskTok} {
-		if _, ok := h.authenticate(ctx, tok); !ok {
+		if _, ok := h.devtok.devices.Authenticate[principal](ctx, tok, h.credentialLookupDeps()); !ok {
 			t.Fatalf("%s was revoked", name)
 		}
 	}
@@ -799,9 +798,7 @@ func TestAdminLinkSwitchRoute(t *testing.T) {
 		t.Fatalf("reached the manager as %+v", req)
 	}
 	// Carried by another manager (away): answered for it, the default one asked nothing.
-	h.devices.mu.Lock()
-	h.devices.assign = map[string]string{"lsw-box": "m-0e0e0e"}
-	h.devices.mu.Unlock()
+	_ = h.devices.owners.Transfer(context.Background(), nil, "lsw-box", "m-0e0e0e", "")
 	if status, out, _ := admin.do("POST", "/api/v1/admin/machines/lsw-box/link-switch", `{}`); status != 503 || out["code"] != "assistant_offline" {
 		t.Fatalf("its manager away: %d %v", status, out)
 	}
@@ -847,7 +844,7 @@ func checkAdminSwitchWait(t *testing.T, owner, reporting string, grace time.Dura
 	h := newTestHub(t)
 	const mid = "lsw-box"
 	h.cfg.Machines = []MachineConfig{{ID: mid, Kind: "ssh"}}
-	h.devices.assign = map[string]string{mid: owner}
+	_ = h.devices.owners.Transfer(context.Background(), nil, mid, owner, "")
 	h.devices.warmUntil = time.Now().Add(grace)
 	h.applyDeviceStatesFrom(reporting, devicewire.States{})
 	mux := http.NewServeMux()
@@ -880,6 +877,6 @@ func beginFixtureSwitch(h *Hub, mid, op string) (devicewire.LinkSwitchBegun, err
 }
 
 func switchCredentialWorks(h *Hub, ctx context.Context, credential string) bool {
-	_, ok := h.authenticate(ctx, credential)
+	_, ok := h.devtok.devices.Authenticate[principal](ctx, credential, h.credentialLookupDeps())
 	return ok
 }

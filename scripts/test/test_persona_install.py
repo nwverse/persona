@@ -80,7 +80,8 @@ class PersonaInstallTests(unittest.TestCase):
     def run_install(self, home, initial='fresh', extra=None, corrupt=False, link=None,
                     node=False, answers=None, legacy_artifacts=False, script=INSTALL, system=None, programs=(), release='1', args=(),
                     github_latest=False, no_python=False, release_tag=None):
-        target = {'Darwin': 'darwin', 'Linux': 'linux'}[system or platform.system()] + '-' + {'arm64': 'arm64', 'aarch64': 'arm64', 'x86_64': 'amd64'}[platform.machine()]
+        machine = 'aarch64' if system == 'HarmonyOS' else platform.machine()
+        target = {'Darwin': 'darwin', 'Linux': 'linux', 'HarmonyOS': 'linux'}[system or platform.system()] + '-' + {'arm64': 'arm64', 'aarch64': 'arm64', 'x86_64': 'amd64'}[machine]
         name = (FORMER_NAME + 'd-' if legacy_artifacts else 'personad-') + target
         with tempfile.TemporaryDirectory() as directory:
             downloads = Path(directory)
@@ -127,7 +128,7 @@ class PersonaInstallTests(unittest.TestCase):
                 if system:  # install.sh takes this system's branch, whichever machine runs the tests
                     uname = downloads / 'commands' / 'uname'
                     uname.parent.mkdir()
-                    uname.write_text(f'#!/bin/sh\ncase "$1" in -s) echo {system} ;; -m) echo {platform.machine()} ;; esac\n')
+                    uname.write_text(f'#!/bin/sh\ncase "$1" in -s) echo {system} ;; -m) echo {machine} ;; esac\n')
                     uname.chmod(0o755)
                     env['PATH'] = f'{uname.parent}:{env["PATH"]}'
                 if github_latest:
@@ -169,6 +170,153 @@ exec /usr/bin/curl -fsSL "http://127.0.0.1:{server.server_port}/$path" -o "$4"
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+    def test_harmony_uses_brew_for_missing_herdr(self):
+        if any(os.access(path, os.X_OK) for path in ('/opt/homebrew/bin/herdr', '/usr/local/bin/herdr', '/usr/bin/herdr', '/bin/herdr')):
+            self.skipTest('herdr already installed in a system directory')
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            tools = home / '.harmonybrew/bin'
+            tools.mkdir(parents=True)
+            (tools / 'selfsign').write_text('#!/bin/sh\nexit 0\n')
+            (tools / 'brew').write_text('#!/bin/sh\n[ "$*" = "install herdr" ] || exit 1\n'
+                                        'cp "$HOME/.harmonybrew/bin/selfsign" "$HOME/.harmonybrew/bin/herdr"\n')
+            for command in ('brew', 'selfsign'):
+                (tools / command).chmod(0o755)
+            result = self.run_install(home, system='HarmonyOS', link=LINK_FIXTURE, node=True, no_python=True,
+                                      extra={'PERSONA_ROLE': 'node', 'PERSONA_PAIR': 'fixture', 'PERSONA_SKIP_HERDR': '0'})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(os.access(tools / 'herdr', os.X_OK))
+            self.assertIn('herdr: installed', result.stdout + result.stderr)
+
+    def test_claude_cli_auto_install_and_graceful_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            # Local stub installer for Claude Code that puts a fake claude binary in ~/.local/bin.
+            claude_installer = home / 'fake-claude-install.sh'
+            claude_installer.write_text(
+                '#!/bin/sh\nmkdir -p "$HOME/.local/bin"\n'
+                'printf "#!/bin/sh\\necho 2.1.500\\n" > "$HOME/.local/bin/claude"\n'
+                'chmod 755 "$HOME/.local/bin/claude"\n'
+            )
+            # Serve the fake installer via file URL by intercepting curl in PATH, or override via local HTTP server.
+            class ClaudeHandler(SimpleHTTPRequestHandler):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, directory=str(home), **kwargs)
+                def log_message(self, *args):
+                    pass
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), ClaudeHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                # 1. Installs claude into ~/.local/bin when enabled.
+                result = self.run_install(home, extra={
+                    'PERSONA_INSTALL_CLAUDE': '1',
+                    'PERSONA_CLAUDE_INSTALL': f'http://127.0.0.1:{srv.server_port}/fake-claude-install.sh',
+                })
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(os.access(home / '.local/bin/claude', os.X_OK))
+                self.assertIn('claude: installed', result.stdout + result.stderr)
+
+                # 2. Failed claude install only warns and never fails install.sh.
+                home_fail = home / 'fail-home'
+                home_fail.mkdir()
+                res_fail = self.run_install(home_fail, extra={
+                    'PERSONA_INSTALL_CLAUDE': '1',
+                    'PERSONA_CLAUDE_INSTALL': f'http://127.0.0.1:{srv.server_port}/missing.sh',
+                })
+                self.assertEqual(res_fail.returncode, 0, res_fail.stderr)
+                self.assertIn('could not install Claude Code', res_fail.stderr)
+
+                # 3. Hub-only container (PERSONA_LOCAL_NODE=0) skips agent CLI installation cleanly.
+                home_hub_only = home / 'hub-only-home'
+                home_hub_only.mkdir()
+                res_hub = self.run_install(home_hub_only, extra={
+                    'PERSONA_LOCAL_NODE': '0',
+                    'PERSONA_INSTALL_CLAUDE': '1',
+                    'PERSONA_CLAUDE_INSTALL': f'http://127.0.0.1:{srv.server_port}/missing.sh',
+                })
+                self.assertEqual(res_hub.returncode, 0, res_hub.stderr)
+                self.assertNotIn('could not install Claude Code', res_hub.stderr)
+
+                # 4. Optional Codex install skips gracefully when npm is absent (use a clean PATH dir without npm).
+                home_codex = home / 'codex-no-npm'
+                home_codex.mkdir()
+                clean_bin = home / 'clean-bin-no-npm'
+                clean_bin.mkdir()
+                for tool in ('sh', 'uname', 'gzip', 'curl', 'sha256sum', 'shasum', 'awk', 'sed', 'cut', 'mkdir', 'cp', 'mv', 'chmod', 'rm', 'cat', 'mktemp', 'dirname', 'ln', 'python3', 'grep'):
+                    src = Path('/usr/bin') / tool
+                    if not src.exists():
+                        src = Path('/bin') / tool
+                    if src.exists():
+                        (clean_bin / tool).symlink_to(src)
+                res_codex = self.run_install(home_codex, extra={
+                    'PATH': str(clean_bin),
+                    'PERSONA_SKIP_CLAUDE': '1',
+                    'PERSONA_INSTALL_CODEX': '1',
+                })
+                self.assertEqual(res_codex.returncode, 0, res_codex.stderr)
+                self.assertIn('codex: skipped (npm not found', res_codex.stdout + res_codex.stderr)
+
+                # 5. Optional Codex install invokes npm with --prefix "$HOME/.local" when npm is available.
+                home_codex_ok = home / 'codex-with-npm'
+                home_codex_ok.mkdir()
+                fake_npm_bin = home / 'fake-npm-bin'
+                fake_npm_bin.mkdir()
+                fake_npm = fake_npm_bin / 'npm'
+                fake_npm.write_text(
+                    '#!/bin/sh\n'
+                    'echo "$*" >> "$HOME/npm-calls"\n'
+                    'mkdir -p "$HOME/.local/bin"\n'
+                    'printf "#!/bin/sh\\necho 0.120.0\\n" > "$HOME/.local/bin/codex"\n'
+                    'chmod 755 "$HOME/.local/bin/codex"\n'
+                )
+                fake_npm.chmod(0o755)
+                res_codex_ok = self.run_install(home_codex_ok, extra={
+                    'PATH': f'{fake_npm_bin}:{clean_bin}',
+                    'PERSONA_SKIP_CLAUDE': '1',
+                    'PERSONA_INSTALL_CODEX': '1',
+                })
+                self.assertEqual(res_codex_ok.returncode, 0, res_codex_ok.stderr)
+                self.assertTrue(os.access(home_codex_ok / '.local/bin/codex', os.X_OK))
+                self.assertIn('--prefix', (home_codex_ok / 'npm-calls').read_text())
+                self.assertIn('@openai/codex', (home_codex_ok / 'npm-calls').read_text())
+                self.assertIn('codex: installed', res_codex_ok.stdout + res_codex_ok.stderr)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
+
+    def test_harmony_installer_signs_verified_downloads_before_publishing(self):
+        for signer in ('selfsign', 'binary-sign-tool', 'missing', 'failed'):
+            with self.subTest(signer=signer), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                tools = home / '.harmonybrew/bin'
+                tools.mkdir(parents=True)
+                tool = tools / ('selfsign' if signer == 'failed' else signer)
+                tool.write_text('#!/bin/sh\necho "$*" >> "$HOME/signed"\n' +
+                                ('exit 1\n' if signer == 'failed' else 'exit 0\n'))
+                tool.chmod(0o755)
+                dest = home / '.persona/bin'
+                dest.mkdir(parents=True)
+                (dest / 'personad').write_text('previous')
+                result = self.run_install(home, system='HarmonyOS', link=LINK_FIXTURE, node=True, no_python=True,
+                                          extra={'PERSONA_ROLE': 'node', 'PERSONA_PAIR': 'fixture'})
+                if signer in ('missing', 'failed'):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('brew install ohos-selfsign', result.stderr)
+                    self.assertFalse((dest / 'persona-node').exists())
+                    self.assertEqual((dest / 'personad').read_text(), 'previous')
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = (home / 'signed').read_text().splitlines()
+                self.assertEqual(len(calls), 3)
+                for call, program in zip(calls, ('persona-node', 'personad', 'persona-link')):
+                    self.assertTrue(call.endswith('/' + program + '-linux-arm64'), call)
+                    if signer == 'binary-sign-tool':
+                        self.assertEqual(call.split(), ['sign', '-selfSign', '1', '-inFile', call.split()[-1],
+                                                        '-outFile', call.split()[-1]])
+                self.assertEqual((home / 'link-calls').read_text().strip(), 'install --pair fixture')
 
     def test_new_install_and_repeated_upgrade_create_only_canonical_commands(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -362,6 +510,17 @@ printf 'catalog placeholders preserved in all languages\n'
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn(expected, result.stderr)
                 self.assertFalse((home / '.persona').exists())
+
+    def test_value_taking_options_without_values_exit_cleanly_before_installing(self):
+        for option in ('--admin-access', '--admin-cidrs', '--pair', '--machine', '--addr'):
+            for args in ((option,), (option, ''), (option + '=',)):
+                with self.subTest(args=args), tempfile.TemporaryDirectory() as directory:
+                    home = Path(directory)
+                    result = self.run_install(home, args=args)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn(option, result.stderr)
+                    self.assertNotIn('shift', result.stderr.lower())
+                    self.assertFalse((home / '.persona').exists())
 
     def test_node_connection_help_keeps_its_line_breaks(self):
         # node_connect_help is a format string with \n in it: printed through install_format, not straight from the

@@ -8,15 +8,16 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -29,7 +30,6 @@ type runtimeEndpoint interface {
 	runtimePeer() *rpc.Peer
 	runtimePaths() (home, bin, dir string)
 	gateReleaser() func([]string)
-	keptSessionList() []string
 	engineHostOff(string) bool
 	pushLive(string, *proto.SessionLive)
 	notifySessions()
@@ -44,12 +44,12 @@ type runtimeEndpoint interface {
 	attestSessionOrigin(*runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	attestSessionGuest(*runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	allowRuntimeToken(*runtimeConn, string) error
-	visitorRun(context.Context, json.RawMessage) (any, error)
+	visitorCommandSource(context.Context) (string, func(string) bool, error)
 	recordsLoaded() bool
 	runtimeWorkerBoundToSession(*runtimeConn, string) bool
 	foundTranscripts(map[string]string) map[string]string
 	normalizeRuntimeSessionsWithForkDenied(*runtimeConn, []proto.Session, map[string]bool) []proto.Session
-	publishRuntimeList(*runtimeConn, json.RawMessage, []proto.Session, []string, map[string]runtimeWatchAttempt, []string)
+	publishRuntimeList(*runtimeConn, json.RawMessage, []proto.Session, []string, map[string]runtimereg.Attempt, []string)
 	runtimeEvent(*runtimeConn, string, json.RawMessage)
 }
 
@@ -64,8 +64,8 @@ func (n *Node) useRuntimeHost(rh *RuntimeHost) {
 func (n *Node) runtimePeer() *rpc.Peer                 { return n.peer }
 func (n *Node) runtimePaths() (string, string, string) { return n.home, n.bin, n.dir }
 func (n *Node) gateReleaser() func([]string) {
-	if gp := n.existingGates(); gp != nil {
-		return gp.releaseSessions
+	if gp := n.gateOwner().Existing(); gp != nil {
+		return gp.ReleaseSessions
 	}
 	return nil
 }
@@ -94,16 +94,16 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeRegistry, h *runtim
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return map[string]any{"tools": []proto.Tool{}}, nil
 		}
-		isGuest, _, guestKind, guestTools, _ = n.guestSessionInfo(p.SessionID, "")
+		isGuest, _, guestKind, guestTools, _ = n.guests(nil).Resolve(p.SessionID, "")
 	}
-	if isGuest && (!runtimeSessionID(p.SessionID) || !n.runtimeSupportsGuest(h) || checkGuestToolsForKind(guestKind, guestTools) != nil) {
+	if isGuest && (!runtimeSessionID(p.SessionID) || !n.runtimeSupportsGuest(h) || sessionassistant.CheckGuestToolsForKind(guestKind, guestTools) != nil) {
 		return map[string]any{"tools": []proto.Tool{}}, nil
 	}
 	mcpSID := p.SessionID
 	if isGuest {
-		mcpSID = n.guestMCPSessionID(p.SessionID)
+		mcpSID = n.guests(nil).MCPSessionID(p.SessionID)
 	}
-	isVisitor := !isGuest && p.SessionID != "" && n.isVisitorSession(p.SessionID)
+	isVisitor := !isGuest && p.SessionID != "" && n.sessionFlags().Visitor(p.SessionID)
 	if isVisitor {
 		assistant = assistant && n.isAssistantSession(p.SessionID)
 	}
@@ -200,11 +200,11 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return toolVisibilityDenied(), nil
 		}
-		isGuest, _, guestKind, guestTools, _ = n.guestSessionInfo(p.SessionID, "")
+		isGuest, _, guestKind, guestTools, _ = n.guests(nil).Resolve(p.SessionID, "")
 	}
 	assistant := p.Assistant && h.assistant() && owned && n.isAssistantSession(p.SessionID)
-	if isGuest && (!runtimeSessionID(p.SessionID) || !owned || !n.runtimeSupportsGuest(h) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, p.Name)) ||
-		!isGuest && !owned && p.SessionID != "" && (n.isRouterSession(p.SessionID) || h.agent() == piAgent && n.isVisitorSession(p.SessionID)) {
+	if isGuest && (!runtimeSessionID(p.SessionID) || !owned || !n.runtimeSupportsGuest(h) || !assistantguest.ToolAllowed(guestKind, guestTools, p.Name)) ||
+		!isGuest && !owned && p.SessionID != "" && (n.sessionFlags().Router(p.SessionID) || h.agent() == piAgent && n.sessionFlags().Visitor(p.SessionID)) {
 		return toolVisibilityDenied(), nil
 	}
 	if !assistant && slices.Contains(callerTools, p.Name) && !owned {
@@ -220,7 +220,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 		}
 		return n.saveMailAttachment(ctx, p.Args, saveSID, assistant, isGuest), nil
 	}
-	isVisitor := !isGuest && p.SessionID != "" && n.isVisitorSession(p.SessionID)
+	isVisitor := !isGuest && p.SessionID != "" && n.sessionFlags().Visitor(p.SessionID)
 	if g := n.gateTool(p.Name); assistant && g != nil {
 		if isGuest || isVisitor {
 			return toolVisibilityDenied(), nil
@@ -230,7 +230,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 		}
 		if h.remoteAgent() {
 			reg.markRemote(p.SessionID)
-			n.gates().markRemote(p.SessionID)
+			n.gates().MarkRemote(p.SessionID)
 		}
 		return n.assistantGateTool(ctx, g, p.SessionID, p.Args), nil
 	}
@@ -248,7 +248,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 	if owned {
 		mcpSID = p.SessionID
 		if isGuest {
-			mcpSID = n.guestMCPSessionID(p.SessionID)
+			mcpSID = n.guests(nil).MCPSessionID(p.SessionID)
 		}
 	}
 	params := map[string]any{"name": p.Name, "args": p.Args, "session_id": mcpSID, "assistant": assistant, "guest": isGuest,
@@ -267,7 +267,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 			params["origin"] = origin
 		}
 	}
-	n.routerMCPAttestation(p.SessionID).ApplyCallParams(params, owned && !isGuest)
+	n.sessionFlags().RouterMCPAttestation(p.SessionID).ApplyCallParams(params, owned && !isGuest)
 	err := n.resident.HandoverHold().CallAfterConnHold(ctx, &n.mgrEpoch, func() error { return n.peer.Call(ctx, "mcp.call", params, &res) })
 	if err == nil {
 		tvKey, serial, gen := "", 0, uint64(0)
@@ -279,7 +279,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 	return res, err
 }
 
-func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list []proto.Session, moved []string, rewatch map[string]runtimeWatchAttempt, live []string) {
+func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list []proto.Session, moved []string, rewatch map[string]runtimereg.Attempt, live []string) {
 	if n.peer != nil {
 		observedModes := runtimeextras.ObservedModes(params)
 		for _, s := range list {
@@ -311,19 +311,16 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 			}
 		}
 	}
-	n.noteVisitorProcesses()
+	n.state.NoteVisitorProcesses(n.runtimes.RunsIn)
 	n.observeAgySessions(h, list)
-	n.agyResumeObserve(h, list)
-	n.noteAgyProfileTurns(h, list)
+	h.runs().listed(n, h, list)
+	n.quotaWindows().NoteProfileTurns(h, list)
 	for _, id := range moved {
-		n.transcriptMoved(h, id)
+		n.transcriptMoved(h, id, rewatch[id])
+		delete(rewatch, id)
 	}
 	for id, attempt := range rewatch {
-		go func() {
-			if err := n.runtimeWatch(h, id, attempt.since); err != nil {
-				n.runtimes.watchFailed(h, id, attempt.token)
-			}
-		}()
+		go n.runtimeWatch(h, id, attempt)
 	}
 	n.publishSessionsSoon()
 }
@@ -385,19 +382,19 @@ func (n *Node) attestSessionOrigin(reg *runtimeRegistry, h *runtimeConn, params 
 	}
 	requireFresh := rec.ExpectedSession() == ""
 	if n.state != nil {
-		if _, revoked := n.state.revokedGuestKind(p.SessionID); revoked {
+		if _, revoked := n.state.RevokedGuestKind(p.SessionID); revoked {
 			if requireFresh {
 				return nil, &rpc.Error{Code: "session_conflict", Message: "session_id was revoked"}
 			}
 			return nil, &rpc.Error{Code: "invalid_origin_token", Message: "guest session was revoked"}
 		}
 		if requireFresh {
-			if _, exists := n.state.get(p.SessionID); exists {
+			if _, exists := n.state.Get(p.SessionID); exists {
 				return nil, &rpc.Error{Code: "session_conflict", Message: "session_id already exists in session state"}
 			}
 		}
 	}
-	if isGuest, _, _, _, _ := n.guestSessionInfo(p.SessionID, rec.Cwd()); isGuest {
+	if isGuest, _, _, _, _ := n.guests(nil).Resolve(p.SessionID, rec.Cwd()); isGuest {
 		return nil, &rpc.Error{Code: "invalid_origin_token", Message: "guest session cannot attest inbox origin"}
 	}
 	if !requireFresh && !rec.AllowTransition() && n.assistantOrigin(p.SessionID) != originInbox {
@@ -413,92 +410,33 @@ func (n *Node) attestSessionOrigin(reg *runtimeRegistry, h *runtimeConn, params 
 		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: err.Error()}
 	}
 	if n.state != nil {
+		launcher, cwd := rec.Launcher(), rec.Cwd()
+		room := func(kind, cwd string) bool { return n.guestPaths(nil).RoomFor(kind, cwd) }
 		if !requireFresh && !rec.AllowTransition() {
-			stateValid := false
-			found := n.state.update(p.SessionID, func(st *sessionState) bool {
-				if st.Origin != originInbox || st.Guest != nil || strings.TrimSpace(st.GuestKind) != "" || n.roomState(*st) || n.guestExtensionCwd(st.Cwd) {
-					return false
-				}
-				stateValid = true
-				changed := false
-				if st.Launcher == "" && rec.Launcher() != "" {
-					st.Launcher = rec.Launcher()
-					changed = true
-				}
-				if st.Cwd == "" && rec.Cwd() != "" {
-					st.Cwd = rec.Cwd()
-					changed = true
-				}
-				if st.StartedAt.IsZero() {
-					st.StartedAt = time.Now().UTC()
-					changed = true
-				}
-				if !st.RuntimeAssistant {
-					st.RuntimeAssistant = true
-					changed = true
-				}
-				if !st.OriginKnown {
-					st.OriginKnown = true
-					changed = true
-				}
-				return changed
-			})
-			if !found || !stateValid || !reg.originEpochMatches(p.SessionID, rec.Epoch()) {
+			found, valid := n.state.AttestInbox(p.SessionID, launcher, cwd, false, room, n.guestPaths(nil).Extension)
+			if !found || !valid || !reg.originEpochMatches(p.SessionID, rec.Epoch()) {
 				reg.clearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
 				return nil, &rpc.Error{Code: "invalid_origin_token", Message: "session is no longer origin inbox"}
 			}
 		} else if !requireFresh && rec.AllowTransition() {
-			guestBlocked := false
-			found := n.state.update(p.SessionID, func(st *sessionState) bool {
-				if st.Guest != nil || strings.TrimSpace(st.GuestKind) != "" || n.roomState(*st) || n.guestExtensionCwd(st.Cwd) {
-					guestBlocked = true
-					return false
-				}
-				if st.Launcher == "" {
-					st.Launcher = rec.Launcher()
-				}
-				if st.Cwd == "" {
-					st.Cwd = rec.Cwd()
-				}
-				if st.StartedAt.IsZero() {
-					st.StartedAt = time.Now().UTC()
-				}
-				st.RuntimeAssistant = true
-				st.Origin = originInbox
-				st.OriginKnown = true
-				return true
-			})
-			if guestBlocked || !reg.originEpochMatches(p.SessionID, rec.Epoch()) {
+			found, valid := n.state.AttestInbox(p.SessionID, launcher, cwd, true, room, n.guestPaths(nil).Extension)
+			if (found && !valid) || !reg.originEpochMatches(p.SessionID, rec.Epoch()) {
 				reg.clearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
 				return nil, &rpc.Error{Code: "invalid_origin_token", Message: "session cannot attest inbox origin"}
 			}
 			if !found {
-				n.state.put(p.SessionID, sessionState{
-					Launcher:         rec.Launcher(),
-					Cwd:              rec.Cwd(),
-					StartedAt:        time.Now().UTC(),
-					RuntimeAssistant: true,
-					Origin:           originInbox,
-					OriginKnown:      true,
-				})
-				_, revoked := n.state.revokedGuestKind(p.SessionID)
-				_, stored := n.state.get(p.SessionID)
+				n.state.StartInbox(p.SessionID, launcher, cwd)
+				_, revoked := n.state.RevokedGuestKind(p.SessionID)
+				_, stored := n.state.Get(p.SessionID)
 				if revoked || !stored || !reg.originEpochMatches(p.SessionID, rec.Epoch()) {
 					reg.clearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
 					return nil, &rpc.Error{Code: "invalid_origin_token", Message: "session cannot attest inbox origin"}
 				}
 			}
 		} else {
-			n.state.put(p.SessionID, sessionState{
-				Launcher:         rec.Launcher(),
-				Cwd:              rec.Cwd(),
-				StartedAt:        time.Now().UTC(),
-				RuntimeAssistant: true,
-				Origin:           originInbox,
-				OriginKnown:      true,
-			})
-			_, revoked := n.state.revokedGuestKind(p.SessionID)
-			_, stored := n.state.get(p.SessionID)
+			n.state.StartInbox(p.SessionID, launcher, cwd)
+			_, revoked := n.state.RevokedGuestKind(p.SessionID)
+			_, stored := n.state.Get(p.SessionID)
 			if revoked || !stored || !reg.originEpochMatches(p.SessionID, rec.Epoch()) {
 				reg.clearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
 				return nil, &rpc.Error{Code: "invalid_origin_token", Message: "origin attestation token was revoked"}
@@ -543,14 +481,14 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 	}
 	requireFresh := rec.ExpectedSession() == ""
 	if n.state != nil {
-		if _, revoked := n.state.revokedGuestKind(sid); revoked {
+		if _, revoked := n.state.RevokedGuestKind(sid); revoked {
 			if requireFresh {
 				return nil, &rpc.Error{Code: "session_conflict", Message: "session_id was revoked"}
 			}
 			return nil, &rpc.Error{Code: "invalid_guest_token", Message: "guest session was revoked"}
 		}
 		if requireFresh {
-			if _, exists := n.state.get(sid); exists {
+			if _, exists := n.state.Get(sid); exists {
 				return nil, &rpc.Error{Code: "session_conflict", Message: "session_id already exists in session state"}
 			}
 			if rec.KnownBefore(sid) {
@@ -574,82 +512,43 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 		return nil, err
 	}
 	if n.state != nil {
+		launcher, cwd := rec.Launcher(), rec.Cwd()
+		proofKind, proofRoom, proofTools := rec.Kind(), rec.RoomSession(), rec.Tools()
+		room := func(kind, cwd string) bool { return n.guestPaths(nil).RoomFor(kind, cwd) }
 		if !requireFresh {
-			stateValid := false
-			found := n.state.update(sid, func(st *sessionState) bool {
-				isVisitor := rec.Kind() == guestVisitor
-				if isVisitor {
-					if !st.Visitor {
-						return false
-					}
-				} else if (st.Guest == nil && strings.TrimSpace(st.GuestKind) == "" && !n.roomState(*st)) || (st.Guest != nil && len(st.Guest) == 0) {
-					return false
-				}
-				stateValid = true
-				changed := false
-				if st.Launcher == "" && rec.Launcher() != "" {
-					st.Launcher, changed = rec.Launcher(), true
-				}
-				if st.Cwd == "" && rec.Cwd() != "" {
-					st.Cwd, changed = rec.Cwd(), true
-				}
-				if st.StartedAt.IsZero() {
-					st.StartedAt, changed = time.Now().UTC(), true
-				}
-				if (!isVisitor || rec.RoomSession() != guestVisitorAgentRoom) && !st.RuntimeAssistant {
-					st.RuntimeAssistant, changed = true, true
-				}
-				if !isVisitor {
-					if !slices.Equal(st.Guest, rec.Tools()) {
-						st.Guest, changed = slices.Clone(rec.Tools()), true
-					}
-					if st.GuestKind != rec.Kind() {
-						st.GuestKind, changed = rec.Kind(), true
-					}
-				}
-				return changed
-			})
-			if !found || !stateValid || !reg.originEpochMatches(sid, rec.Epoch()) {
+			var found, valid bool
+			if proofKind == sessionassistant.GuestVisitor {
+				found, valid = n.state.RenewVisitor(sid, launcher, cwd, proofRoom != assistantguest.VisitorAgentRoom)
+			} else {
+				found, valid = n.state.RenewGuest(sid, launcher, cwd, proofKind, proofTools, room)
+			}
+			if !found || !valid || !reg.originEpochMatches(sid, rec.Epoch()) {
 				reg.clearAttestedWorkerPID(h, sid, workerPID)
 				return nil, &rpc.Error{Code: "invalid_guest_token", Message: "guest session was revoked or removed"}
 			}
 		} else {
-			if rec.Kind() == guestVisitor {
-				conflict := false
-				n.state.updateOrCreate(sid, sessionState{
-					Launcher: rec.Launcher(), Cwd: rec.Cwd(), StartedAt: time.Now().UTC(),
-					RuntimeAssistant: rec.RoomSession() != guestVisitorAgentRoom, Visitor: true,
-				}, func(st *sessionState) bool {
-					if !st.Visitor {
-						conflict = true
-						return false
-					}
-					return true
-				})
-				if conflict {
+			if proofKind == sessionassistant.GuestVisitor {
+				if n.state.AttestVisitor(sid, launcher, cwd, proofRoom != assistantguest.VisitorAgentRoom) {
 					reg.clearAttestedWorkerPID(h, sid, workerPID)
 					return nil, nodekit.ErrVisitorMismatch
 				}
 			} else {
-				n.state.put(sid, sessionState{
-					Launcher: rec.Launcher(), Cwd: rec.Cwd(), StartedAt: time.Now().UTC(),
-					RuntimeAssistant: true, Guest: slices.Clone(rec.Tools()), GuestKind: rec.Kind(),
-				})
-				if rec.RoomSession() != "" {
-					// Keep the deterministic room mapping provisional in memory until assistantSendRuntime verifies
+				n.state.StartGuest(sid, launcher, cwd, proofKind, proofTools)
+				if proofRoom != "" {
+					// Keep the deterministic room mapping provisional in memory until sendRuntimeInput verifies
 					// session.start succeeded, so an aborted start never leaves a resurrectable guest_room_id in Postgres
 					// and any abort/revoke path below preserves the room tombstone.
-					n.state.setProvisionalGuestRoom(sid, rec.RoomSession())
+					n.state.ReserveGuestRoom(sid, proofRoom)
 				}
 			}
-			_, revoked := n.state.revokedGuestKind(sid)
-			_, stored := n.state.get(sid)
+			_, revoked := n.state.RevokedGuestKind(sid)
+			_, stored := n.state.Get(sid)
 			if revoked || !stored || !reg.originEpochMatches(sid, rec.Epoch()) {
-				if stored && !revoked && rec.Kind() != guestVisitor {
-					n.state.revokeGuest(sid, rec.Kind())
+				if stored && !revoked && proofKind != sessionassistant.GuestVisitor {
+					n.state.RevokeGuest(sid, proofKind, "")
 				}
-				if rec.Kind() != guestVisitor {
-					n.state.setProvisionalGuestRoom(sid, "")
+				if proofKind != sessionassistant.GuestVisitor {
+					n.state.DiscardGuestRoom(sid)
 				}
 				reg.clearAttestedWorkerPID(h, sid, workerPID)
 				return nil, &rpc.Error{Code: "invalid_guest_token", Message: "guest session was revoked"}
@@ -657,25 +556,11 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 		}
 	}
 	if !reg.recordGuestAttested(rec, sid) {
-		if requireFresh && n.state != nil && rec.Kind() != guestVisitor {
-			n.state.revokeGuest(sid, rec.Kind())
+		if requireFresh && n.state != nil && rec.Kind() != sessionassistant.GuestVisitor {
+			n.state.RevokeGuest(sid, rec.Kind(), "")
 		}
 		reg.clearAttestedWorkerPID(h, sid, workerPID)
 		return nil, &rpc.Error{Code: "invalid_guest_token", Message: "guest attestation token was aborted"}
 	}
 	return map[string]any{"ok": true}, nil
-}
-
-// pkgHash is the start of a package hash for the log; "none" for a runtime that has no package hash.
-
-func (n *Node) agyResumeObserve(h *runtimeConn, l []proto.Session) {
-	if h.agent() != agyAgent || h.isDaemon() {
-		return
-	}
-	owned := slices.DeleteFunc(slices.Clone(l), func(s proto.Session) bool { return n.runtimes.ownerOf(s.SessionID) != h })
-	n.agyResume.Observe(h.serial, owned, n.stopCause, func(id string) error {
-		p, _ := json.Marshal(map[string]any{"session_id": id})
-		_, e, _ := n.runtimeHandle(context.Background(), h, "session.queue.send_now", p)
-		return e
-	})
 }

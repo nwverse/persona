@@ -16,7 +16,7 @@ import (
 
 // Live non-terminal external runtime sessions (for example opencode-* or hermes-*) answer no_terminal to
 // session.stop; continues must fall back to session.close (matching supervise_leader.go) while staying fail-closed
-// on any close or non-no_terminal refusal and never relaxing #16119's stopErrSaysSessionGone guards.
+// on any close or non-no_terminal refusal and never relaxing #16119's taskapp.StopErrSaysSessionGone guards.
 func TestStopContinuedTaskAgentsNoTerminalCloseFallback(t *testing.T) {
 	newFixture := func(t *testing.T, sid, agent string, listed []proto.Session, nodeFn func(method string, params json.RawMessage) (any, error)) (*threadEnv, Todo) {
 		t.Helper()
@@ -29,17 +29,10 @@ func TestStopContinuedTaskAgentsNoTerminalCloseFallback(t *testing.T) {
 		e.sessions("node-a", listed...)
 		e.sessions("node-b")
 		todo, err := e.s.createTaskTodo(ctx, "Continue task", "Fix bug.", "m1", "", "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := e.s.linkTodoAgent(ctx, todo.ID, "node-a", sid, todo.Title, "/code/app", agent); err != nil {
-			t.Fatal(err)
-		}
-		if nodeFn != nil {
-			e.f.nodes = map[string]nodeAnswer{
-				deviceSessionStop: func(_ string, p json.RawMessage) (any, error) { return nodeFn(deviceSessionStop, p) },
-				"session.close":   func(_ string, p json.RawMessage) (any, error) { return nodeFn("session.close", p) },
-			}
+		mustDo(t, err)
+		mustDo(t, e.s.linkTodoAgent(ctx, todo.ID, "node-a", sid, todo.Title, "/code/app", agent))
+		for _, method := range []string{deviceSessionStop, "session.close"} {
+			e.f.answerNode(method, func(_ string, p json.RawMessage) (any, error) { return nodeFn(method, p) })
 		}
 		return e, todoNow(e.s, todo.ID)
 	}
@@ -103,7 +96,7 @@ func TestStopContinuedTaskAgentsNoTerminalCloseFallback(t *testing.T) {
 			{"codex_read_only", &rpc.Error{Code: "codex_read_only", Message: "read-only session"}},
 			{"agent_busy", &rpc.Error{Code: "agent_busy", Message: "agent is busy"}},
 			{"plain_non_rpc_error", errors.New("close failed")},
-			{"not_found_while_listed_live", &rpc.Error{Code: codeSessionNotFound, Message: "session not found"}},
+			{"not_found_while_listed_live", &rpc.Error{Code: codeSessionNotFound, Message: "session not found"}}, {"close_without_receipt", nil}, // #12475
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

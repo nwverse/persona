@@ -355,7 +355,10 @@ func (d *Driver) startTurnWithApp(ctx context.Context, app *apprun.Server, gen u
 	d.turns.registerGen(gen, turnID)
 	d.mu.Lock()
 	if st := d.resolveStateLocked(sid); st != nil {
-		st.turnID = turnID
+		// turn/completed can arrive before the turn/start response.
+		if !d.turns.finished(turnID) {
+			st.turnID = turnID
+		}
 		if opts.Model != "" {
 			st.Model = opts.Model
 		}
@@ -377,8 +380,13 @@ func (d *Driver) handleInterrupt(ctx context.Context, _ string, raw json.RawMess
 	}
 	st := d.resolveState(p.SessionID)
 	if st == nil {
-		// No tracked turn: nothing running, settled immediately.
-		return map[string]any{"ok": true, "settled": true}, nil
+		// Untracked here, but another terminal may be running it: claim nothing about the turn.
+		return map[string]any{"ok": true}, nil
+	}
+	// First, because replacing an exited app-server forgets the turns it was running.
+	app, err := d.ensureApp(ctx)
+	if err != nil {
+		return nil, err
 	}
 	d.mu.Lock()
 	threadID, turnID := st.AppThread, st.turnID
@@ -386,13 +394,12 @@ func (d *Driver) handleInterrupt(ctx context.Context, _ string, raw json.RawMess
 	if threadID == "" {
 		threadID = d.identity.ResolveThread(p.SessionID)
 	}
-
-	app, err := d.ensureApp(ctx)
-	if err != nil {
-		return nil, err
-	}
 	if err := app.Client().InterruptTurn(ctx, threadID, turnID); err != nil {
 		return nil, runtimesdk.NewRPCError(runtimesdk.ErrCodeInternal, err.Error(), nil)
+	}
+	if turnID == "" {
+		// Without a turn id there is no turn/completed to wait for: asked to stop, not confirmed.
+		return map[string]any{"ok": true}, nil
 	}
 
 	// Do not claim settled until the corresponding turn/completed arrives.
@@ -608,19 +615,33 @@ type watchItemsEvent struct {
 // generations (including same-length rewrites) replace stale rows cleanly; an
 // unchanged idle watch sends no empty batch.
 func (d *Driver) backfillWatch(ctx context.Context, sid string, since int64, knownHistory string) {
+	d.backfillPages(ctx, sid, since, knownHistory, d.readSessionPage)
+}
+
+func (d *Driver) backfillPages(ctx context.Context, sid string, since int64, knownHistory string,
+	read func(string, traexstore.PageParams) (traexstore.Page, string, *int64, error),
+) {
+	// Keep catch-up bounded even if the rollout changes on every page.
+	const maxRestarts = 2
+	restarts := 0
 	after := since
 	for i := 0; i < 8; i++ {
 		if ctx.Err() != nil {
 			return
 		}
-		page, history, committedToSeq, err := d.readSessionPage(sid, traexstore.PageParams{AfterSeq: &after, Limit: traexstore.MaxForwardLimit})
+		page, history, committedToSeq, err := read(sid, traexstore.PageParams{AfterSeq: &after, Limit: traexstore.MaxForwardLimit})
 		if err != nil {
 			return
 		}
 		historyChanged := history != "" && knownHistory != "" && history != knownHistory
-		if i == 0 && historyChanged && after > 0 {
+		if historyChanged && after > 0 {
+			// Never publish the new generation at the old generation's cursor.
+			if ctx.Err() != nil {
+				return
+			}
+			restarts++
 			after = 0
-			page, history, committedToSeq, err = d.readSessionPage(sid, traexstore.PageParams{AfterSeq: &after, Limit: traexstore.MaxForwardLimit})
+			page, history, committedToSeq, err = read(sid, traexstore.PageParams{AfterSeq: &after, Limit: traexstore.MaxForwardLimit})
 			if err != nil {
 				return
 			}
@@ -638,6 +659,9 @@ func (d *Driver) backfillWatch(ctx context.Context, sid string, since int64, kno
 		if items == nil {
 			items = []runtimesdk.SessionItem{}
 		}
+		// End on a page with a valid cursor. Waiting for another rewrite
+		// before stopping would leave the last batch_more without more_after.
+		lastPage := i == 7 || restarts == maxRestarts
 		if len(items) > 0 || page.ToSeq != after || historyChanged || after == 0 {
 			from := int(after)
 			ev := watchItemsEvent{
@@ -648,11 +672,11 @@ func (d *Driver) backfillWatch(ctx context.Context, sid string, since int64, kno
 				ToSeq:          page.ToSeq,
 				CommittedToSeq: committedToSeq,
 				BatchMore:      page.MoreAfter,
-				MoreAfter:      i == 7 && page.MoreAfter,
+				MoreAfter:      lastPage && page.MoreAfter,
 			}
 			_ = d.rt.Notify(runtimesdk.EventSessionItems, ev)
 		}
-		if !page.MoreAfter {
+		if lastPage || !page.MoreAfter {
 			return
 		}
 		after = page.ToSeq

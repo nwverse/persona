@@ -63,6 +63,9 @@ const (
 	// a check passing says nothing of it, and no repair the manager has reaches it. Blocked at once; a start with it
 	// that works clears it (or it goes stale).
 	ErrKindNotInTerminal = string(assistantwire.LauncherErrorNotInTerminal)
+	// ErrKindTerminalReview: Codex needs a person to review changed hooks in its own terminal. No automatic repair or
+	// model probe can make that decision; a real start after the person finishes clears the record.
+	ErrKindTerminalReview = string(assistantwire.LauncherErrorTerminalReview)
 )
 
 var (
@@ -181,6 +184,13 @@ type LauncherHealth struct {
 	// "Not logged in", an older node's check), which hides nothing until a sign-in check confirms it. Kept with the
 	// records (HealthStore.SignedOut), never on the wire: the pickers and dispatch read it through SignedOut.
 	SignedOutAt time.Time `json:"-"`
+	// TerminalReviewNotifiedAt and TerminalReviewNoticeActive durably deduplicate the owner reminder. The timestamp survives
+	// recovery for the cooldown; Active stays true until a successful result or a different failure ends this occurrence.
+	TerminalReviewNotifiedAt   time.Time `json:"terminal_review_notified_at,omitzero"`
+	TerminalReviewNoticeActive bool      `json:"terminal_review_notice_active,omitempty"`
+	terminalReviewNotify       bool
+	terminalReviewReplies      map[string]terminalReviewReply
+	endpointSources            map[proto.WireProtocol]string
 }
 
 // SignedOut reports whether an explicit sign-in check found this native channel signed out within
@@ -222,6 +232,10 @@ type HealthStore struct {
 	// Counted are the app's failed starts already counted (launcher_health_starts.go), kept across a restart while the
 	// node may still list them.
 	Counted []countedStart `json:"counted_starts,omitempty"`
+	// TerminalReviewReplies is keyed by health record key, then session ID. It keeps digests only.
+	TerminalReviewReplies map[string]map[string]terminalReviewReply `json:"terminal_review_replies,omitempty"`
+	// Older hosts drop these on save. A channel's latest source cannot identify which endpoint it came from.
+	EndpointSources map[string]map[proto.WireProtocol]string `json:"endpoint_sources,omitempty"`
 }
 
 type healthBook struct {
@@ -445,6 +459,7 @@ func projectEndpointHealth(r LauncherHealth, target healthTarget) (LauncherHealt
 
 func (r LauncherHealth) withEndpoint(ep assistantwire.EndpointHealth, fallbackLauncher string) LauncherHealth {
 	r.Launcher = cmp.Or(ep.Launcher, fallbackLauncher, r.Launcher)
+	r.Source = r.endpointSources[ep.Protocol]
 	if ep.Runtime != "" {
 		r.Agent = ep.Runtime
 	}
@@ -572,7 +587,16 @@ func sanitizeLauncherHealth(r LauncherHealth) (LauncherHealth, bool) {
 			epClean.Kind = assistantwire.LauncherErrorKind(stripNUL(string(ep.Kind)))
 			epClean.Error = assistantwire.LauncherErrorText(stripNUL(string(ep.Error)))
 			epClean.Model = stripNUL(ep.Model)
-			if epClean != ep {
+			if len(epClean.LimitModels) > 0 {
+				cleanedModels := make([]string, len(epClean.LimitModels))
+				for j, model := range epClean.LimitModels {
+					cleanedModels[j] = stripNUL(model)
+				}
+				epClean.LimitModels = cleanedModels
+			}
+			if !slices.Equal(epClean.LimitModels, ep.LimitModels) ||
+				epClean.Protocol != ep.Protocol || epClean.Runtime != ep.Runtime || epClean.Launcher != ep.Launcher ||
+				epClean.State != ep.State || epClean.Kind != ep.Kind || epClean.Error != ep.Error || epClean.Model != ep.Model {
 				if eps == nil {
 					eps = slices.Clone(r.Endpoints)
 				}
@@ -745,6 +769,12 @@ func (s *Component) HealthLoadLocked(ctx context.Context) {
 		}
 		channel := cmp.Or(r.Channel, r.Launcher)
 		key := ChannelHealthKey(r.Machine, channel)
+		r.endpointSources = stored.EndpointSources[key]
+		if replies, ok := stored.TerminalReviewReplies[key]; ok {
+			cleaned, changed := sanitizeTerminalReviewReplies(replies)
+			r.terminalReviewReplies = cleaned
+			migrated = migrated || changed
+		}
 		legacyKey := legacyChannelHealthKey(rawMachine, rawChannel)
 		if misses, ok := stored.TransientMisses[key]; ok {
 			if cleaned, changed := sanitizeTransientMisses(misses); changed {
@@ -862,6 +892,19 @@ func (c *Component) healthSaveLocked(ctx context.Context) {
 		rec, _ := sanitizeLauncherHealth(*r)
 		out.Records = append(out.Records, rec)
 		key := ChannelHealthKey(rec.Machine, cmp.Or(rec.Channel, rec.Launcher))
+		if len(r.endpointSources) > 0 {
+			if out.EndpointSources == nil {
+				out.EndpointSources = make(map[string]map[proto.WireProtocol]string)
+			}
+			out.EndpointSources[key] = r.endpointSources
+		}
+		if len(r.terminalReviewReplies) > 0 {
+			replies, _ := sanitizeTerminalReviewReplies(r.terminalReviewReplies)
+			if out.TerminalReviewReplies == nil {
+				out.TerminalReviewReplies = make(map[string]map[string]terminalReviewReply)
+			}
+			out.TerminalReviewReplies[key] = replies
+		}
 		if len(r.TransientMisses) > 0 {
 			if out.TransientMisses == nil {
 				out.TransientMisses = make(map[string]map[string]transientHealthMiss)
@@ -1063,7 +1106,7 @@ func nativeChannelUnexposedOnOnlineMachine(rec LauncherHealth, dev assistantwire
 	if rec.ChannelKind != proto.ChannelNative || (!dev.Online && !dev.Reachable) {
 		return false
 	}
-	if !hasZ || (len(z.Launchers) == 0 && z.Sync.SyncedAt == nil) {
+	if !hasZ || z.Partial || (len(z.Launchers) == 0 && z.Sync.SyncedAt == nil) {
 		return false
 	}
 	rt, ok := proto.NativeChannelRuntime(rec.Channel)
@@ -1460,7 +1503,7 @@ func (r LauncherHealth) RepairNow() bool {
 		return false
 	}
 	switch r.Kind {
-	case ErrKindUsageLimit, ErrKindOnboarding, ErrKindUpstream, ErrKindNotLoggedIn:
+	case ErrKindUsageLimit, ErrKindOnboarding, ErrKindUpstream, ErrKindNotLoggedIn, ErrKindTerminalReview:
 		return false
 	case ErrKindModelRoute, ErrKindAuth, ErrKindCLIOutdated:
 		return true
@@ -1594,6 +1637,7 @@ func (c *Component) LauncherHealthRoutes() {
 }
 
 func (c *Component) HealthyLauncherAlternatives(ctx context.Context, machine, exclude string) []string {
+	hidden := c.HiddenLaunchers(ctx)
 	b := &c.health
 	b.Mu.Lock()
 	c.HealthLoadLocked(ctx)
@@ -1603,7 +1647,7 @@ func (c *Component) HealthyLauncherAlternatives(ctx context.Context, machine, ex
 		if r == nil || r.Machine != machine || r.Launcher == "" || seen[r.Launcher] {
 			continue
 		}
-		if r.State == HealthOK && !r.Unusable() {
+		if r.State == HealthOK && !r.Unusable() && !slices.Contains(hidden, r.Launcher) {
 			seen[r.Launcher] = true
 			names = append(names, r.Launcher)
 		}

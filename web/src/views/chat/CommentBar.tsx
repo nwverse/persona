@@ -86,7 +86,7 @@ export interface CommentBarProps {
   /** Accessible label for the input field. */
   ariaLabel?: string;
   /** Elements matching this predicate do not trigger outside-click dismissal (e.g. code line gutters for shift-click range extension). */
-  ignoreOutside?: (target: Element) => boolean;
+  ignoreOutside?: (target: Element, event?: PointerEvent) => boolean;
   /** Intercept window-level Escape even if focus is outside the bar (true for explicit modals like pin edit / line box; false for unfocused text selection). */
   captureEscape?: boolean;
   /** Optional single-key shortcut badge (e.g. "C") shown while the bar is dormant/unfocused so users know how to focus it. */
@@ -542,7 +542,7 @@ export function CommentBar({
       if (!(e.target instanceof Node)) return;
       if (menuOpenRef.current || e.button === 2 || (e.button === 0 && e.ctrlKey && navigator.platform.includes("Mac"))) return;
       if (barRef.current?.contains(e.target)) return;
-      if (e.target instanceof Element && ignoreOutside?.(e.target)) return;
+      if (e.target instanceof Element && ignoreOutside?.(e.target, e)) return;
       if (bodyRef.current !== initialRef.current || preparing > 0) return;
       (onDismissRef.current ?? onCancelRef.current)();
     };
@@ -659,7 +659,6 @@ export function CommentBar({
             {cleanContext}
           </span>
           {onJumpToSource && (
-            // returns from a comment to its source
             <button
               type="button"
               data-comment-jump
@@ -675,7 +674,6 @@ export function CommentBar({
             </button>
           )}
           {docked && (
-            // cancels the docked comment editor
             <button
               type="button"
               aria-label={t("chat-comments.cancel")}
@@ -846,7 +844,6 @@ export function CommentBar({
           }} />
         )}
         {onDelete && (
-          // deletes the comment being edited
           <button
             type="button"
             data-comment-delete
@@ -863,7 +860,6 @@ export function CommentBar({
             <Icon name="trash" size={13} />
           </button>
         )}
-        {/* submits the comment editor */}
         <button
           type="button"
           data-comment-save
@@ -886,10 +882,8 @@ export function CommentBar({
             <span className="text-submeta font-semibold text-ink-2">{t("chat-comments.translation")}</span>
             <div className="flex items-center gap-1" onPointerDown={keepSelection} onMouseDown={keepSelection}>
               {preview.kind === "ready" && (
-                // copies the currently open translation
                 <IconButton icon="copy" label={t("chat-comments.copy_translation")} className={selectionButtonClass} onClick={() => void copyText(preview.text)} />
               )}
-              {/* closes the translation preview */}
               <IconButton icon="x" label={t("common.close")} className={selectionButtonClass} onClick={(event) => {
                 if (event.detail === 0) translateButton.current?.focus({ preventScroll: true });
                 closeTranslation();
@@ -902,7 +896,6 @@ export function CommentBar({
             {preview.kind === "failed" && (
               <div className="flex flex-wrap items-center justify-between gap-1" onPointerDown={keepSelection} onMouseDown={keepSelection}>
                 <p role="alert" className="text-red">{t("chat-messageactions.translation_failed")}</p>
-                {/* retries the failed translation */}
                 <Button tone="quiet" size="sm" onClick={() => { void startTranslation(); }}>{t("chat-chatview.retry")}</Button>
               </div>
             )}

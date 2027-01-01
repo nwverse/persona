@@ -13,6 +13,7 @@ import persona.core.contracts.api.*
 import persona.core.data.ChatDataRepositories
 import persona.core.data.ScopedHubData
 import persona.core.data.PersistentChatRecoveryService
+import persona.core.data.askerCache
 import persona.core.data.todoCache
 import persona.core.hub.*
 import persona.feature.chat.ChatAppBindings
@@ -142,9 +143,12 @@ internal suspend fun createChatWiring(
             quickResults = quickResults,
             answerDeliveryTracker = repositories.todoSendReceipts.tracker,
             externalTodoSendSettlements = repositories.todoSendReceipts.settlements,
+            sessions = repositories.sessions.sessions,
+            askerCache = repositories.snapshots.askerCache(),
         ),
         execution = persona.core.hub.HttpExecutionConfig(connection),
         review = persona.core.hub.HttpReviewApi(connection, ::current),
+        dictation = persona.core.hub.HttpHubDictation(connection, data.coroutineScope),
         uiPlacements = persona.core.hub.UIPlacementsReader(data.coroutineScope, connection),
         reactions = persona.feature.chat.ReactionService(connection, data.scope.hubId,
             { key, manager -> persona.core.hub.HttpMessageReactions(connection, key, manager) }, data.items::reactions),
@@ -166,7 +170,13 @@ internal suspend fun createChatWiring(
                     persona.core.domain.artifacts.ArtifactOriginSecurity.normalizeOrigin(address)?.let(::add)
                 }
             }
-        })
+        },
+        peopleLookup = persona.core.data.PeopleLookupRepository(
+            scopeKey = data.scope.path,
+            api = HttpPeopleLookupApi(connection, ::current),
+            connection = group,
+            scope = data.coroutineScope,
+        ))
 }
 
 /** Resolve each operation against the current route and reject late replies from a previous route. */
@@ -179,12 +189,22 @@ private class RoutedAssistantManagement(
     override fun forManager(manager: String?): AssistantManagement =
         RoutedAssistantManagement(data, connection, isCurrent, manager.orEmpty())
 
-    private fun api(): AssistantManagement {
+    private fun api(): HttpAssistantManagement {
         if (!isCurrent()) throw CancellationException("Pairing changed")
         val route = connection.route.value ?: throw HubFailure(HubError.NoNetwork)
         return HttpAssistantManagement(route.endpoint.url, connection.token, connection.http.client) {
             isCurrent() && connection.route.value === route
         }.let { api -> if (pinnedManager == null) api else api.forManager(pinnedManager) }
+    }
+    override suspend fun agentHighlights() = api().agentHighlights()
+    override suspend fun knowledgeOverview() = api().knowledgeOverview()
+    override val usageHistory = object : UsageHistoryApi {
+        override suspend fun usageDays(days: Int) = api().usageDays(days)
+        override suspend fun usageHours(days: Int) = api().usageHours(days)
+        override suspend fun usageProjects() = api().usageProjects()
+        override suspend fun usageProjectDetail(key: String) = api().usageProjectDetail(key)
+        override suspend fun usageAnnualReview(year: Int?) = api().usageAnnualReview(year)
+        override suspend fun markAnnualReviewSeen(year: Int) = api().markAnnualReviewSeen(year)
     }
     override suspend fun warm() = api().warm()
     override suspend fun readiness(probe: Boolean) = api().readiness(probe)
@@ -210,6 +230,8 @@ private class RoutedAssistantManagement(
     override suspend fun conversationSwitchState(session: SessionKey) = api().conversationSwitchState(session)
     override suspend fun submitConversationSwitch(session: SessionKey, request: ConversationSwitchRequest) =
         api().submitConversationSwitch(session, request)
+    override suspend fun clearDirection(session: SessionKey, request: DirectionClearRequest) =
+        api().clearDirection(session, request)
     override suspend fun endConversation(session: SessionKey) = api().endConversation(session)
     override suspend fun compactConversation(session: SessionKey) = api().compactConversation(session)
     override suspend fun deliverQuietRelays(session: SessionKey) = api().deliverQuietRelays(session)

@@ -1,5 +1,10 @@
 package codexdaemon
 
+import (
+	"context"
+	"sync"
+)
+
 // JoinQueue is the bounded background-join dispatcher book for one app-server
 // instance (#13578). It owns the queued/joined id sets and the active-worker
 // count; the node supplies the goroutines, the join RPC and the context.
@@ -35,7 +40,7 @@ func (q *JoinQueue) Enqueue(ids []string) (start int) {
 		q.queued[id] = true
 		q.queue = append(q.queue, id)
 	}
-	for q.active < q.limit && len(q.queue) > 0 {
+	for q.active < q.limit && start < len(q.queue) {
 		q.active++
 		start++
 	}
@@ -49,7 +54,11 @@ func (q *JoinQueue) Pop() (id string, ok bool) {
 		return "", false
 	}
 	id = q.queue[0]
+	q.queue[0] = ""
 	q.queue = q.queue[1:]
+	if len(q.queue) == 0 {
+		q.queue = nil
+	}
 	delete(q.queued, id)
 	return id, true
 }
@@ -66,3 +75,44 @@ func (q *JoinQueue) Active() int { return q.active }
 
 // Pending reports how many ids are waiting in the queue.
 func (q *JoinQueue) Pending() int { return len(q.queue) }
+
+// WorkerPool runs deduplicated per-ID work with bounded concurrency on top of
+// JoinQueue. Zero value is ready to use with max(JoinConcurrency, 1) workers.
+type WorkerPool struct {
+	mu   sync.Mutex
+	book *JoinQueue
+}
+
+// Enqueue adds ids to the pool and spawns up to the concurrency cap of workers
+// to run fn(id) while ctx remains live.
+func (p *WorkerPool) Enqueue(ctx context.Context, ids []string, fn func(id string)) {
+	if p == nil || len(ids) == 0 || ctx.Err() != nil {
+		return
+	}
+	p.mu.Lock()
+	if p.book == nil {
+		p.book = NewJoinQueue(max(JoinConcurrency, 1))
+	}
+	start := p.book.Enqueue(ids)
+	p.mu.Unlock()
+	for range start {
+		go func() {
+			for {
+				p.mu.Lock()
+				if ctx.Err() != nil {
+					p.book.Finish()
+					p.mu.Unlock()
+					return
+				}
+				id, ok := p.book.Pop()
+				if !ok {
+					p.book.Finish()
+					p.mu.Unlock()
+					return
+				}
+				p.mu.Unlock()
+				fn(id)
+			}
+		}()
+	}
+}

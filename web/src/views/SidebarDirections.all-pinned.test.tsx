@@ -111,8 +111,11 @@ describe("Sidebar pinned directions completeness (>= 9 unarchived directions)", 
     root = createRoot(host);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     act(() => root.unmount());
+    // Settle any dynamic imports triggered by WebSocket hello (e.g. ./read-setting) before unstubbing fetch so
+    // they cannot fire late /api/v1/read-settings calls into a subsequent controlled-mode test's fetch spy.
+    await act(async () => { await vi.dynamicImportSettled(); });
     host.remove();
     reset();
     resetDirectionNames();
@@ -316,13 +319,13 @@ describe("Controlled SidebarDirectionsSection and pure sidebar direction helpers
     expect(renderedIds).toEqual(DIR_IDS);
     expect(fetcher).not.toHaveBeenCalled();
 
-    // Expanding a direction reveals its controlled task and agent without calling global stores or fetch.
+    // Expanding a direction reveals its controlled sub-Agent directly without calling global stores or fetch.
     const toggle = host.querySelector<HTMLButtonElement>('[data-direction="dir-1"] button[aria-expanded]')!;
     await act(async () => { toggle.click(); });
     await act(async () => { await vi.dynamicImportSettled(); });
-    const todoLink = host.querySelector<HTMLAnchorElement>('a[href^="/todos?id=todo-1"]');
-    expect(todoLink?.getAttribute("href")).toBe("/todos?id=todo-1&standalone=1");
-    expect(todoLink?.textContent).toContain("Synthetic task");
+    const agentLink = host.querySelector<HTMLAnchorElement>('[data-direction="dir-1"] [data-conversation-agent][href="/s/mac/agent-1"]');
+    expect(agentLink).not.toBeNull();
+    expect(host.querySelector('[data-direction="dir-1"] a[href^="/todos?id="]')).toBeNull();
     expect(fetcher).not.toHaveBeenCalled();
   });
 });

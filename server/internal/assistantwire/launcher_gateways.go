@@ -2,8 +2,8 @@ package assistantwire
 
 import "time"
 
-// A gateway several harnesses run on, as the launcher pickers and Settings read it (docs/integrations/launchers.md
-// "Several harnesses on one gateway"). A client that does not know it goes on listing each launcher.
+// A gateway and the harnesses that can run on it, as the launcher pickers read it (docs/integrations/launchers.md "The
+// matrix"). A client that does not know it goes on listing each launcher.
 
 // HarnessState is whether a harness can be used on a gateway.
 type HarnessState string
@@ -11,8 +11,6 @@ type HarnessState string
 const (
 	// HarnessReady runs.
 	HarnessReady HarnessState = "ready"
-	// HarnessOff could run, but the owner has not turned it on for this gateway.
-	HarnessOff HarnessState = "off"
 	// HarnessUnavailable can't run; Reason says why.
 	HarnessUnavailable HarnessState = "unavailable"
 	// HarnessUnknown: the hub can't tell now; Reason says why. Never offered as ready.
@@ -29,20 +27,17 @@ type GatewayHarness struct {
 	State    HarnessState `json:"state"`
 	// Reason is, unless ready, why it can't be picked, in the request's language.
 	Reason string `json:"reason,omitempty"`
-	// Model is its default model, and Models the ids it can use (Settings only).
-	Model  string   `json:"model,omitempty"`
-	Models []string `json:"models,omitempty"`
 	// Cells are, by GatewayModel.ID, whether it runs each model; absent when the whole row can't run.
 	Cells map[GatewayModelID]HarnessCell `json:"cells,omitempty"`
 }
 
-// LauncherGatewayID names a gateway: the launcher or channel its harnesses share.
+// LauncherGatewayID names a gateway: a managed channel, or a provider saved for one harness.
 type LauncherGatewayID string
 
 // GatewayModelID names a column of the matrix: a model id without its date, window marker or level.
 type GatewayModelID string
 
-// LauncherGateway is one gateway that several harnesses run on, so a picker shows it once with its harnesses. It only
+// LauncherGateway is one gateway, so a picker can show it once with its harnesses. It only
 // groups launchers the same answer lists; a client that does not know it goes on listing each launcher.
 type LauncherGateway struct {
 	ID        LauncherGatewayID `json:"id"`

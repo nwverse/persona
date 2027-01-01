@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/setupservice"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -80,11 +80,12 @@ func (e *setupEnv) config() (*setupConfig, error) {
 	}
 	_, hasToken := raw.Get("token")
 	fresh := !hasToken
-	e.restartHub, e.restartWhy, e.hubRestart, e.switched, e.prevMode = false, nil, nil, false, ""
+	e.restartHub, e.restartWhy, e.hubRestart = false, nil, nil
+	e.manager = nil
 	var notes []string
-	services := e.canManagerService(context.Background())
+	services := e.setupManager().CanManagerService(context.Background())
 	if e.o.managerService && !services {
-		return nil, e.fail("config", i18n.T(e.l, "hub-setup.manager_service_unavailable", i18n.Args{"why": e.noManagerServiceWhy(context.Background())}),
+		return nil, e.fail("config", i18n.T(e.l, "hub-setup.manager_service_unavailable", i18n.Args{"why": e.setupManager().NoManagerServiceWhy(context.Background())}),
 			i18n.T(e.l, "hub-setup.manager_service_unavailable_next"))
 	}
 	if fresh {
@@ -98,16 +99,16 @@ func (e *setupEnv) config() (*setupConfig, error) {
 			return nil, err
 		}
 		if err := editHubJSON(e.root, func(o *jsonObject) error {
-			if err := fillMissing(o, genObj); err != nil {
+			if err := setupservice.FillMissing(o, genObj); err != nil {
 				return err
 			}
-			return freshManagerMode(o, services, e.o.managerService)
+			return setupservice.SetFreshManagerMode(o, services, e.o.managerService)
 		}); err != nil {
 			return nil, e.fail("config", e.writeFailed(e.hubJSON(), err), i18n.T(e.l, "hub-setup.check_permissions"))
 		}
 	} else {
 		if e.o.managerService {
-			changed, err := e.toManagerService(context.Background())
+			changed, err := e.setupManager().ToManagerService(context.Background())
 			if err != nil {
 				return nil, err
 			}
@@ -322,53 +323,12 @@ func (e *setupEnv) isInsideContainer() bool {
 }
 
 func (e *setupEnv) hasAgents() bool {
-	if e.getenv("PERSONA_LOCAL_NODE") == "0" || e.isInsideContainer() {
-		return false
-	}
-	return e.hasProgram("herdr") || e.hasProgram("claude")
+	return setupservice.HasAgents(e.getenv, e.lookPath, e.home, nil)
 }
 
 // hasProgram: on PATH, or where the node looks besides (install.sh's has_herdr).
 func (e *setupEnv) hasProgram(name string) bool {
-	if _, err := e.lookPath(name); err == nil {
-		return true
-	}
-	for _, d := range []string{filepath.Join(e.home, ".local", "bin"), filepath.Join(e.home, "bin"), "/opt/homebrew/bin", "/usr/local/bin"} {
-		if fi, err := os.Stat(filepath.Join(d, name)); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// fillMissing adds what src has and dst does not, into nested objects too; nothing dst has is changed.
-func fillMissing(dst, src *jsonObject) error {
-	for _, k := range src.Keys() {
-		want, _ := src.Get(k)
-		have, ok := dst.Get(k)
-		if !ok {
-			dst.SetRaw(k, want)
-			continue
-		}
-		if !isJSONObject(want) || !isJSONObject(have) {
-			continue
-		}
-		srcNested, srcErr := parseJSONObject(want)
-		dstNested, dstErr := parseJSONObject(have)
-		if srcErr != nil || dstErr != nil {
-			continue
-		}
-		if err := fillMissing(dstNested, srcNested); err != nil {
-			return err
-		}
-		dst.SetRaw(k, dstNested.Marshal())
-	}
-	return nil
-}
-
-func isJSONObject(raw json.RawMessage) bool {
-	t := bytes.TrimSpace(raw)
-	return len(t) > 0 && t[0] == '{'
+	return setupservice.HasProgram(name, e.lookPath, e.home, nil)
 }
 
 // outsideTLS is --outside on an existing hub.json: TLS on every address (a LAN-only "<address>:18662" becomes

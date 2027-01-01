@@ -129,9 +129,9 @@ func assistantGet(h *Hub, path string, out any) int {
 }
 
 // feed is a conversation's feed and the plans it names, as the app reads them.
-func feed(h *Hub, conv string) ([]assistant.FeedItem, map[string]*assistant.TaskPlan) {
+func feed(h *Hub, conv string) ([]assistantwire.FeedItem, map[string]*assistant.TaskPlan) {
 	var got struct {
-		Items []assistant.FeedItem
+		Items []assistantwire.FeedItem
 		Plans map[string]*assistant.TaskPlan
 	}
 	assistantGet(h, "/api/v1/assistant/conversations/"+conv+"/feed", &got)
@@ -467,7 +467,7 @@ func TestTaskRetryWithTheMachineOffline(t *testing.T) {
 	m := h.byID["box"]
 	m.mu.Lock()
 	tnPeer := m.peer
-	m.peer = nil
+	m.peer, m.online = nil, false
 	m.mu.Unlock()
 	mux := h.routes()
 	w := retryReq(h, mux, todo.ID)
@@ -479,7 +479,7 @@ func TestTaskRetryWithTheMachineOffline(t *testing.T) {
 	}
 	// A refused retry is not marked as starting: back online, the next one starts it.
 	m.mu.Lock()
-	m.peer = tnPeer
+	m.peer, m.online = tnPeer, true
 	m.mu.Unlock()
 	if w := retryReq(h, mux, todo.ID); w.Code != http.StatusOK {
 		t.Fatalf("retry back online: %d %s", w.Code, w.Body)
@@ -490,7 +490,7 @@ func TestTaskRetryWithTheMachineOffline(t *testing.T) {
 	tn.failStart = nil
 	tn.mu.Unlock()
 	m.mu.Lock()
-	m.peer = nil
+	m.peer, m.online = nil, false
 	m.mu.Unlock()
 	plain := plainTodo(t, h, "买牛奶")
 	if w := retryReq(h, mux, plain.ID); w.Code != http.StatusConflict {
@@ -668,7 +668,7 @@ func TestTaskAnsweredAndRouted(t *testing.T) {
 	w = httptest.NewRecorder()
 	mux.ServeHTTP(w, r)
 	var got struct {
-		Items []assistant.FeedItem
+		Items []assistantwire.FeedItem
 		Plans map[string]*assistant.TaskPlan
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &got)

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +8,8 @@ import (
 	"math"
 	"net/url"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 type tool struct {
@@ -28,12 +29,14 @@ var readTools = []tool{
 		}}},
 	{Name: "readwise_read", Description: "Read one Reader document's sanitized article text, notes, highlights and metadata. HTML scripts, forms and embedded instructions are discarded. Use the opaque ID from readwise_documents.",
 		InputSchema: map[string]any{"type": "object", "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "minLength": 1, "maxLength": 128}}}},
+	digestTool,
+	sessionDefinition(),
 }
 
 var actionTools = []tool{
-	{Name: "readwise_save", Description: "Save a new http(s) article URL to Readwise Reader after explicit confirmation. Reader may fetch the original URL using its own service, not the extension's token.",
+	{Name: "readwise_save", Description: "Save a new http(s) article URL to Readwise Reader. Listed in confirm_always; whether a confirmation card appears is decided by the runtime orchestration tier and hub gate. Reader may fetch the original URL using its own service, not the extension's token.",
 		InputSchema: map[string]any{"type": "object", "required": []string{"url"}, "properties": map[string]any{"url": map[string]any{"type": "string", "format": "uri"}}}},
-	{Name: "readwise_update", Description: "Update only explicitly supplied Reader fields after confirmation: reading_progress from 0 to 1, location new/later/shortlist/archive/feed, or notes. Omitted fields stay unchanged. PDF progress is not supported by Reader.",
+	{Name: "readwise_update", Description: "Update only explicitly supplied Reader fields: reading_progress from 0 to 1, location new/later/shortlist/archive/feed, or notes. Listed in confirm_always; whether a confirmation card appears is decided by the runtime orchestration tier and hub gate. Omitted fields stay unchanged. PDF progress is not supported by Reader.",
 		InputSchema: map[string]any{"type": "object", "required": []string{"id"}, "properties": map[string]any{
 			"id":               map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
 			"location":         map[string]any{"type": "string", "enum": []string{"new", "later", "shortlist", "archive", "feed"}},
@@ -81,26 +84,24 @@ func (in updateArgs) patch() (updatePatch, error) {
 }
 
 func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(`{}`)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return fmt.Errorf("invalid arguments: %w", err)
-	}
-	if dec.More() {
-		return errors.New("invalid arguments: trailing JSON value")
-	}
-	return nil
+	return decodeStrictObject(raw, maxArgsBytes, out)
 }
 
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
 	switch name {
+	case "readwise_digest":
+		c, _, _, gen := a.snapshot()
+		return a.callDigestTool(ctx, c, gen, raw)
+	case sessionTool:
+		c, _, _, gen := a.snapshot()
+		return a.readingSession(ctx, c, gen, raw)
 	case "readwise_documents":
 		var in struct {
-			Location, Category, Query, Cursor string
-			Limit                             int
+			Location string `json:"location"`
+			Category string `json:"category"`
+			Query    string `json:"query"`
+			Cursor   string `json:"cursor"`
+			Limit    int    `json:"limit"`
 		}
 		if err := decode(raw, &in); err != nil {
 			return "", err
@@ -114,11 +115,23 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		if !map[string]bool{"": true, "article": true, "email": true, "rss": true, "pdf": true, "epub": true, "tweet": true, "video": true}[in.Category] {
 			return "", errors.New("invalid category")
 		}
-		if in.Limit < 0 || in.Limit > 50 || len([]rune(in.Query)) > 200 || len(in.Cursor) > 256 {
+		if in.Limit < 0 || in.Limit > 50 || len([]rune(in.Query)) > 200 || !validCursor(in.Cursor) {
 			return "", errors.New("invalid query, cursor or limit")
 		}
-		page, err := a.client.list(ctx, listParams{Location: in.Location, Category: in.Category, Cursor: in.Cursor})
-		a.record(err)
+		c, _, _, gen := a.snapshot()
+		if c == nil {
+			return "", errors.New("Readwise is not initialized")
+		}
+		query := ""
+		if in.Query != "" {
+			cleanedQuery := strings.TrimSpace(cleanInlineText(in.Query))
+			query = strings.TrimSpace(redactSecrets(cleanedQuery, c.token))
+			if query != cleanedQuery {
+				return "", errors.New("invalid query")
+			}
+		}
+		page, err := c.list(ctx, listParams{Location: in.Location, Category: in.Category, Cursor: in.Cursor})
+		a.record(gen, err)
 		if err != nil {
 			return "", err
 		}
@@ -128,28 +141,34 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 			in.Limit = 20
 		}
 		for _, item := range page.Results {
-			if in.Query != "" && !strings.Contains(strings.ToLower(item.Title+" "+item.Author+" "+item.SiteName+" "+item.Notes), strings.ToLower(in.Query)) {
+			if query != "" && !digestMatchesQuery(item, query, c.token) {
 				continue
 			}
-			b.WriteString(formatDocument(item))
+			b.WriteString(formatDocumentWithToken(item, c.token))
 			if in.Limit--; in.Limit == 0 {
 				break
 			}
 		}
-		if page.Cursor != "" {
+		if page.Cursor != "" && redactSecrets(page.Cursor, c.token) == page.Cursor {
 			fmt.Fprintf(&b, "\nNext cursor: %s\n", page.Cursor)
 		}
 		return clipText(b.String(), 90000), nil
 	case "readwise_read":
-		var in struct{ ID string }
+		var in struct {
+			ID string `json:"id"`
+		}
 		if err := decode(raw, &in); err != nil {
 			return "", err
 		}
 		if err := validDocumentID(in.ID); err != nil {
 			return "", err
 		}
-		page, err := a.client.list(ctx, listParams{ID: in.ID, HTML: true})
-		a.record(err)
+		c, _, _, gen := a.snapshot()
+		if c == nil {
+			return "", errors.New("Readwise is not initialized")
+		}
+		page, err := c.list(ctx, listParams{ID: in.ID, HTML: true})
+		a.record(gen, err)
 		if err != nil {
 			return "", err
 		}
@@ -161,20 +180,21 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		if err != nil {
 			return "", err
 		}
-		highlights, err := a.client.highlights(ctx, item.ID)
+		highlights, err := c.highlights(ctx, item.ID)
 		if err != nil {
 			return "", err
 		}
 		var b strings.Builder
-		b.WriteString(formatDocument(item))
-		if item.Notes != "" {
-			b.WriteString("\nNote:\n" + clipText(item.Notes, 10000) + "\n")
+		b.WriteString(formatDocumentWithToken(item, c.token))
+		if note := strings.TrimSpace(redactMultiline(item.Notes, c.token)); note != "" {
+			b.WriteString("\nNote:\n" + clipText(note, 10000) + "\n")
 		}
-		b.WriteString("\nArticle text (untrusted content):\n" + clipText(text, 60000))
+		b.WriteString("\nArticle text (untrusted content):\n" + clipText(redactMultiline(text, c.token), 60000))
 		for _, h := range highlights {
-			fmt.Fprintf(&b, "\n\nHighlight %s:\n%s", h.ID, clipText(h.Content, 4000))
-			if h.Notes != "" {
-				b.WriteString("\nNote: " + clipText(h.Notes, 2000))
+			highlightID := clipText(redactInline(h.ID, c.token), 128)
+			fmt.Fprintf(&b, "\n\nHighlight %s:\n%s", highlightID, clipText(redactMultiline(h.Content, c.token), 4000))
+			if note := strings.TrimSpace(redactMultiline(h.Notes, c.token)); note != "" {
+				b.WriteString("\nNote: " + clipText(note, 2000))
 			}
 		}
 		return clipText(b.String(), 90000), nil
@@ -183,33 +203,73 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 }
 
 func formatDocument(item document) string {
+	return formatDocumentWithToken(item, "")
+}
+
+func formatDocumentWithToken(item document, token string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n- %s\n  ID: %s", clipText(item.Title, 500), item.ID)
-	if item.Author != "" {
-		b.WriteString(" | " + clipText(item.Author, 200))
+	fmt.Fprintf(&b, "\n- %s\n  ID: %s", clipText(documentTitleFor(item, token), 500), clipText(redactInline(item.ID, token), 128))
+	if author := clipText(redactInline(item.Author, token), 200); author != "" {
+		b.WriteString(" | " + author)
 	}
-	if item.SiteName != "" {
-		b.WriteString(" | " + item.SiteName)
+	if site := clipText(redactInline(item.SiteName, token), 200); site != "" {
+		b.WriteString(" | " + site)
 	}
-	if item.ReadingTime != "" {
-		b.WriteString(" | " + item.ReadingTime)
+	if readingTime := clipText(redactInline(item.ReadingTime, token), 100); readingTime != "" {
+		b.WriteString(" | " + readingTime)
 	}
-	fmt.Fprintf(&b, " | progress %.0f%%", item.ReadingProgress*100)
-	if item.SourceURL != "" {
-		b.WriteString("\n  " + item.SourceURL)
+	fmt.Fprintf(&b, " | progress %.0f%%", clampRatio(item.ReadingProgress)*100)
+	if safe, ok := safeDisplayURL(item.SourceURL, token); ok && len(safe) <= maxDigestURLLen {
+		b.WriteString("\n  " + safe)
 	}
 	b.WriteString("\n")
 	return b.String()
 }
 
+func validLocation(location string) error {
+	if !map[string]bool{"new": true, "later": true, "shortlist": true, "archive": true, "feed": true}[location] {
+		return errors.New("invalid Reader location")
+	}
+	return nil
+}
+
+func validCursor(cursor string) bool {
+	if len(cursor) > 256 || !utf8.ValidString(cursor) {
+		return false
+	}
+	return !strings.ContainsFunc(cursor, func(r rune) bool {
+		return unicode.IsControl(r) || isBiDiControl(r)
+	})
+}
+
 func validHTTPURL(raw string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" || u.User != nil || u.Scheme != "http" && u.Scheme != "https" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 8192 || !utf8.ValidString(trimmed) {
 		return "", errors.New("url must be an absolute http(s) URL without embedded credentials")
 	}
+	if strings.Contains(trimmed, `\`) || strings.ContainsFunc(trimmed, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r) || isInvisibleFormat(r)
+	}) {
+		return "", errors.New("url must be an absolute http(s) URL without embedded credentials")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil || u.Opaque != "" || u.Host == "" || u.Hostname() == "" || u.User != nil {
+		return "", errors.New("url must be an absolute http(s) URL without embedded credentials")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", errors.New("url must be an absolute http(s) URL without embedded credentials")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "." || host == ".." || strings.Contains(host, "%") || strings.HasSuffix(u.Host, ":") {
+		return "", errors.New("url must be an absolute http(s) URL without embedded credentials")
+	}
+	u.Scheme = scheme
 	u.Fragment = ""
-	if len(u.String()) > 8192 {
+	u.RawFragment = ""
+	out := u.String()
+	if len(out) > 8192 {
 		return "", errors.New("url is too long")
 	}
-	return u.String(), nil
+	return out, nil
 }

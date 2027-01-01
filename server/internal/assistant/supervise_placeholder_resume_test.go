@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -80,14 +83,14 @@ func placeholderRound(t *testing.T, s *Service, f *fakeHub, todo string, rev int
 	nodeListed(s, f, turnRow(proto.StatusDone, rev+1, reply))
 }
 
-func turnStateOf(s *Service, todo string) taskTurn {
-	e, _ := s.turnOf(context.Background(), todo)
+func turnStateOf(s *Service, todo string) turns.TaskTurn {
+	e, _, _ := s.tasks.turns.Lookup(context.Background(), todo)
 	return e
 }
 
 // A supervised agent that ends consecutive turns with only runtime placeholders while the task is open
 // is resumed at most placeholderResumeMost times, never judged for them, and then its supervisor is
-// woken once with sigInterrupted. A substantive answer afterwards is judged normally and resets the streak (#18675).
+// woken once with supervisequeue.SigInterrupted. A substantive answer afterwards is judged normally and resets the streak (#18675).
 func TestPlaceholderTurnsResumeThenWakeSupervisor(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	sends := &placeholderSends{}
@@ -101,29 +104,25 @@ func TestPlaceholderTurnsResumeThenWakeSupervisor(t *testing.T) {
 		waitFor(t, "the resume", func() bool { return sends.count() == i })
 		stillTurns(t, "a resumed placeholder turn", turnCounts{}, s, todo.ID, f)
 		e := turnStateOf(s, todo.ID)
-		if e.State != turnPlaceholder || e.Placeholder == nil || e.Placeholder.Count != i || e.Placeholder.Resumes != i || e.Placeholder.Exhausted {
+		if e.State != turns.Placeholder || e.Placeholder == nil || e.Placeholder.Count != i || e.Placeholder.Resumes != i || e.Placeholder.Exhausted {
 			t.Fatalf("round %d: ledger = %+v %+v", i, e, e.Placeholder)
 		}
 	}
 	_, texts, ids := sends.snapshot()
-	if ids[0] == ids[1] {
-		t.Fatalf("two turns shared one send id: %v", ids)
-	}
+	failSupervisionIf(t, ids[0] == ids[1], "two turns shared one send id: %v", ids)
 	attempt := func(text string, n int) bool {
 		return strings.Contains(text, fmt.Sprintf("%d/2", n)) || strings.Contains(text, fmt.Sprintf("%d of 2", n))
 	}
-	if !attempt(texts[0], 1) || !attempt(texts[1], 2) {
-		t.Fatalf("resume does not state its attempt: %q", texts)
-	}
+	failSupervisionIf(t, !attempt(texts[0], 1) || !attempt(texts[1], 2), "resume does not state its attempt: %q", texts)
 
-	// Budget is spent: no third resume, and the supervisor is woken once with sigInterrupted.
+	// Budget is spent: no third resume, and the supervisor is woken once with supervisequeue.SigInterrupted.
 	placeholderRound(t, s, f, todo.ID, 40, "ph-3", "No response requested.")
 	wantTurns(t, "the supervisor woken", turnCounts{messages: 1}, s, todo.ID, f)
 	if n := sends.count(); n != placeholderResumeMost {
 		t.Fatalf("%d resumes, want %d", n, placeholderResumeMost)
 	}
 	if e := turnStateOf(s, todo.ID); e.Placeholder == nil || e.Placeholder.Count != 3 || e.Placeholder.Resumes != 2 || !e.Placeholder.Exhausted ||
-		e.Signal == nil || e.Signal.Kind != sigInterrupted {
+		e.Signal == nil || e.Signal.Kind != supervisequeue.SigInterrupted {
 		t.Fatalf("exhausted streak not kept: %+v %+v %+v", e, e.Placeholder, e.Signal)
 	}
 	// Replaying the same turn end neither resumes nor wakes the supervisor again.
@@ -134,12 +133,10 @@ func TestPlaceholderTurnsResumeThenWakeSupervisor(t *testing.T) {
 	// A substantive answer is judged as usual and resets the streak.
 	placeholderRound(t, s, f, todo.ID, 50, "real-1", "Fixed the bug; PR https://github.com/example/repo/pull/901 merged.")
 	wantTurns(t, "the real answer", turnCounts{receipts: 1, judgments: 1, messages: 2}, s, todo.ID, f)
-	if e := turnStateOf(s, todo.ID); e.State != turnDone || e.Placeholder != nil {
+	if e := turnStateOf(s, todo.ID); e.State != turns.Done || e.Placeholder != nil {
 		t.Fatalf("streak survived a real answer: %+v", e)
 	}
-	if n := sends.count(); n != placeholderResumeMost {
-		t.Fatalf("%d resumes after a real answer", n)
-	}
+	requireSupervisionEqual(t, sends.count(), placeholderResumeMost, "%d resumes after a real answer")
 }
 
 // A transient send failure does not swallow the resume budget: when the node recovers, the full 2-resume budget
@@ -159,7 +156,7 @@ func TestPlaceholderTransientFailureDoesNotSwallowBudgetThenRecovers(t *testing.
 	if got := s.settleTurn(ctx, "box", "s1", ""); got != settleLater {
 		t.Fatalf("first transient failure = %v, want settleLater", got)
 	}
-	if e := turnStateOf(s, todo.ID); e.State == turnPlaceholder || e.Placeholder != nil {
+	if e := turnStateOf(s, todo.ID); e.State == turns.Placeholder || e.Placeholder != nil {
 		t.Fatalf("transient failure wrongly recorded placeholder turn: %+v", e)
 	}
 	if sends.count() != 0 {
@@ -168,13 +165,11 @@ func TestPlaceholderTransientFailureDoesNotSwallowBudgetThenRecovers(t *testing.
 
 	// Node recovers: retry on the same turn succeeds as attempt 1/2.
 	sends.setFail(false)
-	if got := s.settleTurn(ctx, "box", "s1", ""); got != settleTaken {
-		t.Fatalf("recovered retry = %v, want settleTaken", got)
-	}
+	requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleTaken, "recovered retry = %v, want settleTaken")
 	if sends.count() != 1 {
 		t.Fatalf("sends after recovery = %d, want 1", sends.count())
 	}
-	if e := turnStateOf(s, todo.ID); e.State != turnPlaceholder || e.Placeholder == nil || e.Placeholder.Resumes != 1 || e.Placeholder.Exhausted {
+	if e := turnStateOf(s, todo.ID); e.State != turns.Placeholder || e.Placeholder == nil || e.Placeholder.Resumes != 1 || e.Placeholder.Exhausted {
 		t.Fatalf("after recovery: ledger = %+v %+v", e, e.Placeholder)
 	}
 
@@ -186,9 +181,7 @@ func TestPlaceholderTransientFailureDoesNotSwallowBudgetThenRecovers(t *testing.
 	f.setItems(items2...)
 	row2 := turnRow(proto.StatusDone, 20, "[no content]")
 	f.setSessions("box", row2)
-	if got := s.settleTurn(ctx, "box", "s1", ""); got != settleTaken {
-		t.Fatalf("second placeholder turn = %v, want settleTaken", got)
-	}
+	requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleTaken, "second placeholder turn = %v, want settleTaken")
 	if sends.count() != 2 {
 		t.Fatalf("sends after second turn = %d, want 2", sends.count())
 	}
@@ -215,13 +208,18 @@ func TestPlaceholderPersistentSendFailureWakesSupervisor(t *testing.T) {
 			t.Fatalf("attempt %d = %v, want settleLater", i, got)
 		}
 	}
-	if got := s.settleTurn(ctx, "box", "s1", ""); got != settleTaken {
-		t.Fatalf("final failure attempt = %v, want settleTaken", got)
-	}
+	requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleTaken, "final failure attempt = %v, want settleTaken")
 	wantTurns(t, "the supervisor woken", turnCounts{messages: 1}, s, todo.ID, f)
 	if e := turnStateOf(s, todo.ID); e.Placeholder == nil || !e.Placeholder.Exhausted || !e.Placeholder.Unresumable ||
-		e.Placeholder.Resumes != 0 || e.Signal == nil || e.Signal.Kind != sigInterrupted {
+		e.Placeholder.Resumes != 0 || e.Signal == nil || e.Signal.Kind != supervisequeue.SigInterrupted {
 		t.Fatalf("failed resume not handed to supervisor: %+v %+v %+v", e, e.Placeholder, e.Signal)
+	}
+	done := true // closing the task takes the placeholder's turn off the ledger
+	if _, err := s.editTodo(ctx, todo.ID, db.TodoEdit{Done: &done}); err != nil {
+		t.Fatal(err)
+	}
+	if e, ok, _ := s.tasks.turns.Lookup(ctx, todo.ID); ok {
+		t.Fatalf("closing todo left placeholder entry on ledger: %+v", e)
 	}
 }
 
@@ -230,9 +228,7 @@ func TestPlaceholderPersistentSendFailureWakesSupervisor(t *testing.T) {
 func TestPlaceholderMultiAgentSiblingAndBusyTargetChecks(t *testing.T) {
 	ctx := context.Background()
 	s, f, todo := newSupervisedService(t)
-	if err := s.linkTodoAgent(ctx, todo.ID, "box", "s2", "sibling", "/code/app", "codex"); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, s.linkTodoAgent(ctx, todo.ID, "box", "s2", "sibling", "/code/app", "codex"))
 	sends := &placeholderSends{}
 	f.answerNode(DeviceSessionSendOnce, sends.answer)
 
@@ -246,9 +242,7 @@ func TestPlaceholderMultiAgentSiblingAndBusyTargetChecks(t *testing.T) {
 	s2Working := proto.Session{SessionID: "s2", MachineID: "box", Cwd: "/code/app", Agent: "codex",
 		Status: proto.StatusWorking, State: proto.StateWorking, Rev: 5, UpdatedAt: now.Add(-time.Second)}
 	f.setSessions("box", s1Done, s2Working)
-	if got := s.settleTurn(ctx, "box", "s1", ""); got != settleLater {
-		t.Fatalf("sibling working: settleTurn = %v, want settleLater", got)
-	}
+	requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleLater, "sibling working: settleTurn = %v, want settleLater")
 	if sends.count() != 0 || turnStateOf(s, todo.ID).Placeholder != nil {
 		t.Fatalf("sibling working consumed send or streak: sends=%d turn=%+v", sends.count(), turnStateOf(s, todo.ID))
 	}
@@ -259,9 +253,7 @@ func TestPlaceholderMultiAgentSiblingAndBusyTargetChecks(t *testing.T) {
 	s2Needs.State = proto.StateNeedsYou
 	s2Needs.PendingInteractions = 1
 	f.setSessions("box", s1Done, s2Needs)
-	if got := s.settleTurn(ctx, "box", "s1", ""); got != settleLater {
-		t.Fatalf("sibling needs_you: settleTurn = %v, want settleLater", got)
-	}
+	requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleLater, "sibling needs_you: settleTurn = %v, want settleLater")
 	if sends.count() != 0 || turnStateOf(s, todo.ID).Placeholder != nil {
 		t.Fatalf("sibling needs_you consumed send or streak: sends=%d turn=%+v", sends.count(), turnStateOf(s, todo.ID))
 	}
@@ -279,27 +271,21 @@ func TestPlaceholderMultiAgentSiblingAndBusyTargetChecks(t *testing.T) {
 	if since.IsZero() {
 		since = todo.CreatedAt
 	}
-	if got := s.placeholderTurnEnded(ctx, todoNow(s, todo.ID), s1Done, items, end, since); got != placeholderDefer {
-		t.Fatalf("target needs_you: placeholderTurnEnded = %v, want placeholderDefer", got)
-	}
+	requireSupervisionEqual(t, s.placeholderTurnEnded(ctx, todoNow(s, todo.ID), s1Done, items, end, since), placeholderDefer, "target needs_you: placeholderTurnEnded = %v, want placeholderDefer")
 	if sends.count() != 0 || turnStateOf(s, todo.ID).Placeholder != nil {
 		t.Fatalf("target needs_you consumed send or streak: sends=%d turn=%+v", sends.count(), turnStateOf(s, todo.ID))
 	}
 
 	// 4. Both s1 and sibling s2 are settled -> resumes s1 only.
 	f.setSessions("box", s1Done, s2Idle)
-	if got := s.settleTurn(ctx, "box", "s1", ""); got != settleTaken {
-		t.Fatalf("all settled: settleTurn = %v, want settleTaken", got)
-	}
+	requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleTaken, "all settled: settleTurn = %v, want settleTaken")
 	sessions, _, _ := sends.snapshot()
-	if len(sessions) != 1 || sessions[0] != "s1" {
-		t.Fatalf("resumed sessions = %v, want [s1]", sessions)
-	}
+	failSupervisionIf(t, len(sessions) != 1 || sessions[0] != "s1", "resumed sessions = %v, want [s1]", sessions)
 }
 
 // A stopped placeholder target goes through the guarded resumeAllowed + resumeAndSend path (never raw send_once);
 // when resume is refused (e.g. user stop or supervision timeout), the count advances and converges immediately
-// to exhausted sigInterrupted escalation without getting stuck (#18675).
+// to exhausted supervisequeue.SigInterrupted escalation without getting stuck (#18675).
 func TestPlaceholderStoppedTargetGuardedResumeAndRefusalConvergence(t *testing.T) {
 	t.Run("resumable stopped target uses guarded resume", func(t *testing.T) {
 		ctx := context.Background()
@@ -318,22 +304,18 @@ func TestPlaceholderStoppedTargetGuardedResumeAndRefusalConvergence(t *testing.T
 		stopped := turnRow(proto.StatusDone, 10, "No response requested.")
 		stopped.SourceKind = "codex_history"
 		stopped.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, Send: false, StopCause: proto.StopRestart}
-		if !stoppedAgent(stopped) {
-			t.Fatal("expected test session to satisfy stoppedAgent")
-		}
+		failSupervisionIf(t, !stoppedAgent(stopped), "expected test session to satisfy stoppedAgent")
 		f.setItems(turnPage("ph-stop-ok", "No response requested.", true)...)
 		f.setSessions("box", stopped)
 
-		if got := s.settleTurn(ctx, "box", "s1", ""); got != settleTaken {
-			t.Fatalf("settleTurn = %v, want settleTaken", got)
-		}
+		requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleTaken, "settleTurn = %v, want settleTaken")
 		if sends.count() != 0 {
 			t.Fatalf("raw send_once called %d times on stopped target, want 0", sends.count())
 		}
 		if len(resumed) != 1 || resumed[0]["resume_session_id"] != "s1" || resumed[0]["resume_automatic"] != true {
 			t.Fatalf("guarded resume params = %+v", resumed)
 		}
-		if e := turnStateOf(s, todo.ID); e.State != turnPlaceholder || e.Placeholder == nil ||
+		if e := turnStateOf(s, todo.ID); e.State != turns.Placeholder || e.Placeholder == nil ||
 			e.Placeholder.Count != 1 || e.Placeholder.Resumes != 1 || e.Placeholder.Exhausted {
 			t.Fatalf("ledger after guarded resume = %+v %+v", e, e.Placeholder)
 		}
@@ -363,16 +345,14 @@ func TestPlaceholderStoppedTargetGuardedResumeAndRefusalConvergence(t *testing.T
 			f.setItems(turnPage("ph-stop-refused", "No response requested.", true)...)
 			f.setSessions("box", stopped)
 
-			if got := s.settleTurn(ctx, "box", "s1", ""); got != settleTaken {
-				t.Fatalf("settleTurn = %v, want settleTaken", got)
-			}
+			requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleTaken, "settleTurn = %v, want settleTaken")
 			if sends.count() != 0 || starts != 0 {
 				t.Fatalf("refused stopped target triggered send=%d start=%d, want 0/0", sends.count(), starts)
 			}
 			wantTurns(t, "supervisor woken on refused resume", turnCounts{messages: 1}, s, todo.ID, f)
 			e := turnStateOf(s, todo.ID)
-			if e.State != turnPlaceholder || e.Placeholder == nil || e.Placeholder.Count != 1 || e.Placeholder.Resumes != 1 ||
-				!e.Placeholder.Exhausted || !e.Placeholder.Unresumable || e.Signal == nil || e.Signal.Kind != sigInterrupted {
+			if e.State != turns.Placeholder || e.Placeholder == nil || e.Placeholder.Count != 1 || e.Placeholder.Resumes != 1 ||
+				!e.Placeholder.Exhausted || !e.Placeholder.Unresumable || e.Signal == nil || e.Signal.Kind != supervisequeue.SigInterrupted {
 				t.Fatalf("refused resume did not advance count and converge to sigInterrupted: %+v %+v %+v", e, e.Placeholder, e.Signal)
 			}
 		})
@@ -402,8 +382,10 @@ func TestPlaceholderTurnRecognition(t *testing.T) {
 		{"open task", open(nil), baseRow, placeholder, "No response requested.", true},
 		{"bracket placeholder", open(nil), baseRow, turnPage("p", "[no content]", true), "[no content]", true},
 		{"paren placeholder", open(nil), baseRow, turnPage("p", "(no content)", true), "(no content)", true},
-		{"in rework", open(func(td *Todo) { td.Supervision.State = reviewRework }), baseRow, placeholder, "No response requested.", true},
-		{"agent progress", open(func(td *Todo) { td.Supervision.Progress = &TaskProgress{Kind: upReportProgress, At: now} }), baseRow, placeholder, "No response requested.", true},
+		{"in rework", open(func(td *Todo) { td.Supervision.State = todobook.ReviewRework }), baseRow, placeholder, "No response requested.", true},
+		{"agent progress", open(func(td *Todo) {
+			td.Supervision.Progress = &TaskProgress{Kind: supervisequeue.UpReportProgress, At: now}
+		}), baseRow, placeholder, "No response requested.", true},
 		{"real answer", open(nil), baseRow, turnPage("p", "Tests pass now.", true), "Tests pass now.", false},
 		{"prose mentioning placeholder", open(nil), baseRow, turnPage("p", "Fixed the bug; earlier the runtime emitted No response requested.", true), "Fixed the bug; earlier the runtime emitted No response requested.", false},
 		{"clipped long reply", open(nil), baseRow, func() []proto.Item {
@@ -421,17 +403,19 @@ func TestPlaceholderTurnRecognition(t *testing.T) {
 		{"unsupervised", open(func(td *Todo) { td.Supervision = nil }), baseRow, placeholder, "No response requested.", false},
 		{"closed", open(func(td *Todo) { td.DoneAt = &now }), baseRow, placeholder, "No response requested.", false},
 		{"cancelled", open(func(td *Todo) { td.DoneAt = &now; td.DoneBy = db.DoneByCancelled }), baseRow, placeholder, "No response requested.", false},
-		{"waits for review", open(func(td *Todo) { td.Supervision.State = reviewPending }), baseRow, placeholder, "No response requested.", false},
-		{"waits for owner", open(func(td *Todo) { td.Supervision.State = reviewNeedsUser }), baseRow, placeholder, "No response requested.", false},
-		{"user check", open(func(td *Todo) { td.Supervision.State = reviewUserCheck }), baseRow, placeholder, "No response requested.", false},
+		{"waits for review", open(func(td *Todo) { td.Supervision.State = todobook.ReviewPending }), baseRow, placeholder, "No response requested.", false},
+		{"waits for owner", open(func(td *Todo) { td.Supervision.State = todobook.ReviewNeedsUser }), baseRow, placeholder, "No response requested.", false},
+		{"user check", open(func(td *Todo) { td.Supervision.State = todobook.ReviewUserCheck }), baseRow, placeholder, "No response requested.", false},
 		{"parked", open(func(td *Todo) {
-			td.Supervision.State = reviewParked
-			td.Supervision.Reviews = []TaskReview{{At: now, Until: now.Add(time.Hour), Verdict: reviewParked}}
+			td.Supervision.State = todobook.ReviewParked
+			td.Supervision.Reviews = []TaskReview{{At: now, Until: now.Add(time.Hour), Verdict: todobook.ReviewParked}}
 		}), baseRow, placeholder, "No response requested.", false},
 		{"phase waiting", open(func(td *Todo) { td.Phase = assistantwire.TaskPhaseWaiting }), baseRow, placeholder, "No response requested.", false},
-		{"agent reported done", open(func(td *Todo) { td.Supervision.Progress = &TaskProgress{Kind: upReportDone, At: now} }), baseRow, placeholder, "No response requested.", false},
-		{"agent is blocked", open(func(td *Todo) { td.Supervision.Progress = &TaskProgress{Kind: upReportBlocked, At: now} }), baseRow, placeholder, "No response requested.", false},
-		{"agent asked question", open(func(td *Todo) { td.Supervision.Progress = &TaskProgress{Kind: upReportQuestion, At: now} }), baseRow, placeholder, "No response requested.", false},
+		{"agent reported done", open(func(td *Todo) { td.Supervision.Progress = &TaskProgress{Kind: supervisequeue.UpReportDone, At: now} }), baseRow, placeholder, "No response requested.", false},
+		{"agent is blocked", open(func(td *Todo) { td.Supervision.Progress = &TaskProgress{Kind: supervisequeue.UpReportBlocked, At: now} }), baseRow, placeholder, "No response requested.", false},
+		{"agent asked question", open(func(td *Todo) {
+			td.Supervision.Progress = &TaskProgress{Kind: supervisequeue.UpReportQuestion, At: now}
+		}), baseRow, placeholder, "No response requested.", false},
 		{"every criterion met", open(func(td *Todo) { td.Supervision.Criteria[0].State = "met" }), baseRow, placeholder, "No response requested.", false},
 		{"side conversation", open(nil), baseRow, func() []proto.Item {
 			items := turnPage("p", "No response requested.", true)
@@ -446,90 +430,13 @@ func TestPlaceholderTurnRecognition(t *testing.T) {
 	}
 }
 
-func TestPlaceholderStreakLifecycleCleanupAndConcurrency(t *testing.T) {
-	at := time.Now().UTC()
-	row := proto.Session{MachineID: "box", SessionID: "s1"}
-	todo := Todo{ID: "t1"}
-	first := nextPlaceholderStreak(todo, taskTurn{}, row, at)
-	if first.Count != 1 || first.Resumes != 0 || !first.Since.Equal(at) {
-		t.Fatalf("first = %+v", first)
-	}
-	first.Resumes = 1
-	prev := taskTurn{Machine: "box", Session: "s1", State: turnPlaceholder, Placeholder: first}
-	if next := nextPlaceholderStreak(todo, prev, row, at.Add(time.Minute)); next.Count != 2 || next.Resumes != 1 || !next.Since.Equal(at) {
-		t.Fatalf("consecutive = %+v", next)
-	}
-	done := prev
-	done.State = turnDone
-	if next := nextPlaceholderStreak(todo, done, row, at.Add(time.Minute)); next.Count != 1 || next.Resumes != 0 {
-		t.Fatalf("a real turn in between kept the streak: %+v", next)
-	}
-	other := prev
-	other.Session = "s2"
-	if next := nextPlaceholderStreak(todo, other, row, at.Add(time.Minute)); next.Count != 1 || next.Resumes != 0 {
-		t.Fatalf("another session's streak counted: %+v", next)
-	}
-	reopened := at.Add(30 * time.Second)
-	todo.ReopenedAt = &reopened
-	if next := nextPlaceholderStreak(todo, prev, row, at.Add(time.Minute)); next.Count != 1 || next.Resumes != 0 {
-		t.Fatalf("a reopened task kept the old streak: %+v", next)
-	}
-
-	// Verify close, reopen and pruneTurns clear persisted placeholder state and failure counters safely under concurrency.
-	ctx := context.Background()
-	s, f, liveTodo := newSupervisedService(t)
-	sends := &placeholderSends{}
-	f.answerNode(DeviceSessionSendOnce, sends.answer)
-	items := turnPage("ph-life-1", "No response requested.", true)
-	f.setItems(items...)
-	f.setSessions("box", turnRow(proto.StatusDone, 10, "No response requested."))
-	if got := s.settleTurn(ctx, "box", "s1", ""); got != settleTaken {
-		t.Fatalf("settleTurn = %v, want settleTaken", got)
-	}
-	if e := turnStateOf(s, liveTodo.ID); e.State != turnPlaceholder || e.Placeholder == nil {
-		t.Fatalf("expected placeholder entry on ledger: %+v", e)
-	}
-
-	// Reopen invalidates streak without leaving stale placeholder state.
-	s.clearPlaceholderState(ctx, liveTodo.ID, false)
-	if e := turnStateOf(s, liveTodo.ID); e.State != turnBefore || e.Placeholder != nil {
-		t.Fatalf("reopen clear left placeholder state: %+v", e)
-	}
-
-	// Close removes the placeholder ledger entry completely (and pruneTurns removes closed tasks too).
-	s.commitPlaceholderTurn(ctx, liveTodo, row, items, turnClose{Key: "ph-life-2", At: at}, at, &placeholderStreak{Since: at, Count: 1, Resumes: 1})
-	doneTrue := true
-	if _, err := s.editTodo(ctx, liveTodo.ID, db.TodoEdit{Done: &doneTrue}); err != nil {
-		t.Fatal(err)
-	}
-	if e, ok := s.turnOf(ctx, liveTodo.ID); ok {
-		t.Fatalf("closing todo left placeholder entry on ledger: %+v", e)
-	}
-
-	// Concurrent state updates and cleanup must remain race-free.
-	var wg sync.WaitGroup
-	for i := range 8 {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
-			id := fmt.Sprintf("todo-race-%d", n%3)
-			s.commitPlaceholderTurn(ctx, Todo{ID: id}, row, items, turnClose{Key: fmt.Sprintf("k-%d", n), At: at}, at, &placeholderStreak{Since: at, Count: 1, Resumes: 1})
-			s.clearPlaceholderState(ctx, id, n%2 == 0)
-			s.pruneTurns(ctx)
-		}(i)
-	}
-	wg.Wait()
-}
-
 func TestGoldenPlaceholderReplyResumeLanguage(t *testing.T) {
 	if got, want := prompts.RenderPlaceholderReplyResume("", 1, 2), prompts.RenderPlaceholderReplyResume(answerLanguage("zh-Hans"), 1, 2); got != want {
 		t.Fatalf("empty language diverged from zh-Hans:\ngot:  %q\nwant: %q", got, want)
 	}
 	for locale, language := range map[string]string{"zh-Hans": answerLanguage("zh-Hans"), "en": answerLanguage("en"), "ja": answerLanguage("ja")} {
 		text := prompts.RenderPlaceholderReplyResume(language, 1, 2)
-		if !strings.Contains(text, "1/2") && !strings.Contains(text, "1 of 2") {
-			t.Fatalf("%s: attempt missing: %q", locale, text)
-		}
+		failSupervisionIf(t, !strings.Contains(text, "1/2") && !strings.Contains(text, "1 of 2"), "%s: attempt missing: %q", locale, text)
 		golden(t, "placeholder_reply_resume."+locale, text)
 	}
 }

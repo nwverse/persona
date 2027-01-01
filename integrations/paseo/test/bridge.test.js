@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
 import { basename, dirname, join, sep } from 'node:path'
@@ -28,7 +28,7 @@ const ENTRIES = [
 // macOS keeps /tmp behind a link to /private/tmp; the bridge creates an Agent in the resolved folder.
 const TMP = realpathSync(os.tmpdir())
 const linkDir = (target, link) => symlinkSync(target, link, process.platform === 'win32' ? 'junction' : undefined)
-const unlinkDirLink = (link) => (process.platform === 'win32' ? rmdirSync(link) : rmSync(link))
+const unlinkDirLink = (link) => (process.platform === 'win32' ? rmdirSync(link) : unlinkSync(link))
 const PROJECT = { projectKey: 'prj_1', projectName: 'proj', workspaceName: '主线', checkout: { cwd: TMP, isGit: false } }
 
 function agents() {
@@ -3999,4 +3999,88 @@ test('a stale aborted withPlan does not cancel a re-asked live plan card sharing
   await until('post-stale-reply update observed', () =>
     node.last('runtime.sessions')?.sessions.some((s) => s.title === 'After stale withPlan reply'))
   assert.deepEqual(node.all('interaction.cancel'), [], 'stale aborted withPlan must not cancel the live card')
+})
+
+test('backend_workspace_root start archives and removes a cwd-mismatched agent instead of leaking it live', async (t) => {
+  const f = projectFixture(t)
+  const { fake, node, bridge, rows } = await setup(t)
+  fake.handlers['project.list.request'] = () => ({ payload: { projects: [f.project('prj_original', f.alias)] } })
+  const made = workspaceDescriptor({ workspaceDirectory: f.repo, projectId: 'prj_original', workspaceKind: 'directory' })
+  fake.handlers['workspace.create.request'] = () => ({ payload: { workspace: made } })
+  let rogueId = ''
+  fake.handlers['agent.create.request'] = (msg) => {
+    rogueId = msg.agentId
+    // Paseo returns an agent whose cwd drifted outside the prepared task directory f.repo.
+    const rogue = agentSnapshot({
+      id: msg.agentId,
+      provider: msg.config.provider,
+      cwd: f.dir,
+      status: 'idle',
+      labels: msg.labels,
+      workspaceId: msg.workspaceId,
+    })
+    return { payload: { agent: rogue } }
+  }
+
+  await assert.rejects(
+    call(node, 'session.start', { cwd: f.repo, launcher: 'my-codex', prompt: 'Do not run outside cwd', backend_workspace_root: true }),
+    (err) => err.code === 'backend_workspace_cwd_mismatch',
+  )
+  assert.ok(rogueId, 'expected agent.create.request to have been sent')
+  assert.equal(
+    fake.requestsOf('archive_agent_request').some((r) => r.agentId === rogueId),
+    true,
+    'cwd-mismatched agent must be archived on Paseo',
+  )
+  assert.equal(bridge.state.agents.has(rogueId), false, 'cwd-mismatched agent must not remain live in bridge state')
+  assert.equal(rows().some((r) => r.session_id === `paseo-${rogueId}`), false, 'cwd-mismatched agent must not be listed')
+  assert.equal(fake.requestsOf('send_agent_message_request').length, 0, 'prompt must never be sent to cwd-mismatched agent')
+})
+
+test('backend_workspace_root with permission_mode plan enforces deliverReadonlyPrompt verification before sending prompt', async (t) => {
+  const f = projectFixture(t)
+  const { fake, node, bridge } = await setup(t)
+  fake.handlers['project.list.request'] = () => ({ payload: { projects: [f.project('prj_original', f.alias)] } })
+  const made = workspaceDescriptor({ workspaceDirectory: f.repo, projectId: 'prj_original', workspaceKind: 'directory' })
+  fake.handlers['workspace.create.request'] = () => ({ payload: { workspace: made } })
+  let createdId = ''
+  fake.handlers['agent.create.request'] = (msg) => {
+    createdId = msg.agentId
+    const planAgent = agentSnapshot({
+      id: msg.agentId,
+      provider: msg.config.provider,
+      cwd: f.repo,
+      status: 'idle',
+      currentModeId: 'plan',
+      availableModes: [{ id: 'default' }, { id: 'plan' }],
+      labels: msg.labels,
+      workspaceId: msg.workspaceId,
+      updatedAt: '2026-11-16T10:00:00.000Z',
+    })
+    // Simulate a newer live mode snapshot already in bridge (mode drifted off plan before prompt dispatch).
+    bridge.state.agents.set(msg.agentId, {
+      agent: { ...planAgent, currentModeId: 'default', updatedAt: '2026-11-16T10:00:05.000Z' },
+    })
+    const sid = Object.values(msg.labels)[0]
+    bridge.state.bySession.set(sid, msg.agentId)
+    return { payload: { agent: planAgent } }
+  }
+
+  await assert.rejects(
+    call(node, 'session.start', {
+      cwd: f.repo,
+      launcher: 'claude',
+      permission_mode: 'plan',
+      prompt: 'Read only inspection',
+      backend_workspace_root: true,
+    }),
+    (err) => err.code === 'readonly_unsupported',
+  )
+  assert.ok(createdId)
+  assert.equal(fake.requestsOf('send_agent_message_request').length, 0, 'readonly backend_workspace_root start must never send prompt when live mode drifted off plan')
+  assert.equal(
+    fake.requestsOf('archive_agent_request').some((r) => r.agentId === createdId),
+    true,
+    'drifted readonly backend_workspace_root agent must be archived',
+  )
 })

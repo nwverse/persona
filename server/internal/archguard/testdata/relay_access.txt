@@ -1,0 +1,3 @@
+# The functions of the assistant root package that touch the relay's saved state or its lock (TestRelayStateAccess): none.
+# assistant/conversation/relay.Ledger has both (#43445), and Service only calls it. A new use of the state is an operation
+# there and no line here: the list only gets shorter, and it is empty.

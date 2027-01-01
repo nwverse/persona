@@ -19,6 +19,8 @@ type fakeCI struct {
 	mu            sync.Mutex
 	notifications []map[string]any
 	runs          map[string]string // branch -> workflow_runs JSON
+	checkSuites   map[int64]string  // suite id -> check_runs JSON ("ERROR" returns 500)
+	annotations   map[int64]string  // check_run id -> annotations JSON
 	branches      map[string]bool
 	prMerged      bool
 	changes       int // notifications added: their Last-Modified; If-Modified-Since with it answers 304
@@ -81,6 +83,32 @@ func (f *fakeCI) server(t *testing.T) *Connector {
 				runs = "[]"
 			}
 			w.Write([]byte(`{"workflow_runs":` + runs + `}`))
+		case strings.HasPrefix(p, "/repos/example-org/example-repo/check-suites/") && strings.HasSuffix(p, "/check-runs"):
+			mid := strings.TrimSuffix(strings.TrimPrefix(p, "/repos/example-org/example-repo/check-suites/"), "/check-runs")
+			if f.checkSuites != nil {
+				for id, body := range f.checkSuites {
+					if mid == ciJSONInt64(id) {
+						if body == "ERROR" {
+							w.WriteHeader(http.StatusInternalServerError)
+							return
+						}
+						w.Write([]byte(`{"check_runs":` + body + `}`))
+						return
+					}
+				}
+			}
+			w.Write([]byte(`{"check_runs":[]}`))
+		case strings.HasPrefix(p, "/repos/example-org/example-repo/check-runs/") && strings.HasSuffix(p, "/annotations"):
+			mid := strings.TrimSuffix(strings.TrimPrefix(p, "/repos/example-org/example-repo/check-runs/"), "/annotations")
+			if f.annotations != nil {
+				for id, body := range f.annotations {
+					if mid == ciJSONInt64(id) {
+						w.Write([]byte(body))
+						return
+					}
+				}
+			}
+			w.Write([]byte(`[]`))
 		case strings.HasPrefix(p, "/repos/example-org/example-repo/branches/"):
 			if f.branches[strings.TrimPrefix(p, "/repos/example-org/example-repo/branches/")] {
 				w.Write([]byte(`{}`))
@@ -405,4 +433,173 @@ func keys(m map[string]connector.InboxThing) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// An explicit empty ignore_branches list disables the built-in train/* default
+// (the hub replays an owner's cleared list as []); a nil list keeps defaults.
+func TestInboxOptionsEmptyIgnoreBranchesDisablesDefault(t *testing.T) {
+	c := New(Config{Auth: AuthConfig{FromMachine: "mac"}}, "Mac", nil)
+	if err := c.SetOptions(json.RawMessage(`{"ignore_branches":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if c.options().ignoredBranch("train/foo") {
+		t.Fatal("an explicit empty list must disable the default branch filter")
+	}
+}
+
+func ciJSONInt64(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// Account payment/billing failures fold across branches into one ci-billing:<owner> item with 24h cooldown,
+// settle legacy per-branch items on follow-up/settle, and close once Actions runs normally again.
+func TestCIBillingFailuresCoalesceAndCooldown(t *testing.T) {
+	oldRecheck := ciRecheck
+	ciRecheck = 0
+	t.Cleanup(func() { ciRecheck = oldRecheck })
+
+	f := &fakeCI{
+		branches: map[string]bool{"main": true, "feat/x": true, "feat/y": true},
+		runs: map[string]string{
+			"main":   `[{"name":"CI","event":"push","status":"completed","conclusion":"failure","check_suite_id":901,"updated_at":"2026-12-31T07:50:49Z"}]`,
+			"feat/x": `[{"name":"CI","event":"pull_request","status":"completed","conclusion":"failure","check_suite_id":902,"updated_at":"2026-12-31T07:38:29Z"}]`,
+		},
+		checkSuites: map[int64]string{
+			901: `[{"id":8001,"name":"verify","status":"completed","conclusion":"failure","output":{"annotations_count":1}}]`,
+			902: `[{"id":8002,"name":"verify","status":"completed","conclusion":"failure","output":{"annotations_count":1}}]`,
+		},
+		annotations: map[int64]string{
+			8001: `[{"annotation_level":"failure","message":"The job was not started because recent account payments have failed or your spending limit needs to be increased."}]`,
+			8002: `[{"annotation_level":"failure","message":"The job was not started because recent account payments have failed or your spending limit needs to be increased."}]`,
+		},
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	f.noteAt("101", "CI workflow run failed for feat/x branch", "example-org/example-repo", now)
+	f.noteAt("100", "CI workflow run failed for main branch", "example-org/example-repo", now.Add(-2*time.Minute))
+
+	c := f.server(t)
+	if _, _, err := c.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := things(t, c)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 coalesced billing thing, got %d: %v", len(got), keys(got))
+	}
+	th, ok := got["ci-billing:example-org"]
+	if !ok {
+		t.Fatalf("missing ci-billing:example-org, got %v", keys(got))
+	}
+	if th.Label != "Actions 受限" || th.Title != "example-org · GitHub Actions 账单/额度受限" || th.URL != "https://github.com/settings/billing" {
+		t.Fatalf("unexpected billing thing: %+v", th)
+	}
+
+	// Settle closes stale per-branch CI items that were just folded into ci-billing:example-org.
+	over := c.Settle(context.Background(), []string{"ci:example-org/example-repo@feat/x", "ci:example-org/example-repo@main"})
+	if over["ci:example-org/example-repo@feat/x"] != "GitHub：已合并至账户 Actions 账单受限提醒" || over["ci:example-org/example-repo@main"] != "GitHub：已合并至账户 Actions 账单受限提醒" {
+		t.Fatalf("unexpected settle output: %+v", over)
+	}
+
+	// Another push while billing cooldown is active must not bump or update ci-billing:example-org.
+	f.mu.Lock()
+	f.runs["feat/y"] = `[{"name":"CI","event":"pull_request","status":"completed","conclusion":"failure","check_suite_id":902,"updated_at":"2026-12-31T08:00:00Z"}]`
+	f.mu.Unlock()
+	f.noteAt("102", "CI workflow run failed for feat/y branch", "example-org/example-repo", now.Add(5*time.Minute))
+	c.inbox.mu.Lock()
+	c.inbox.fullAt = time.Time{}
+	c.inbox.mu.Unlock()
+	if _, _, err := c.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if after := things(t, c)["ci-billing:example-org"]; !after.At.Equal(th.At) {
+		t.Fatalf("billing notice was bumped during 24h cooldown: before=%v after=%v", th.At, after.At)
+	}
+
+	// Transient check-suite API errors must NOT falsely close ci-billing:example-org.
+	f.mu.Lock()
+	f.checkSuites[902] = "ERROR"
+	f.mu.Unlock()
+	if c.followUpCI(context.Background()) {
+		t.Fatal("transient check-suite failure must not settle billing notice")
+	}
+	if still := things(t, c)["ci-billing:example-org"]; still.Done != "" {
+		t.Fatalf("billing notice closed on transient error: %+v", still)
+	}
+
+	// Once Actions recovers, followUpCI settles ci-billing:example-org.
+	f.mu.Lock()
+	f.runs["feat/x"] = `[{"name":"CI","event":"pull_request","status":"completed","conclusion":"success","updated_at":"2026-12-31T08:10:00Z"}]`
+	f.mu.Unlock()
+	if !c.followUpCI(context.Background()) {
+		t.Fatal("expected followUpCI to settle billing notice after success")
+	}
+	if done := things(t, c)["ci-billing:example-org"]; done.Done != connector.DoneRead || done.Why != "GitHub：Actions 已恢复运行" {
+		t.Fatalf("unexpected settled billing item: %+v", done)
+	}
+}
+
+// When an already-open ci:<repo>@<branch> item hits billing on followUpCI and no ci-billing:<owner>
+// exists yet, followUpCI creates ci-billing:<owner> before closing the branch item.
+func TestCIFollowUpCreatesBillingReminderWhenFoldingBranchItem(t *testing.T) {
+	oldRecheck := ciRecheck
+	ciRecheck = 0
+	t.Cleanup(func() { ciRecheck = oldRecheck })
+
+	f := &fakeCI{
+		branches: map[string]bool{"main": true},
+		runs: map[string]string{
+			"main": `[{"name":"CI","event":"push","status":"completed","conclusion":"failure","check_suite_id":0,"updated_at":"2026-12-31T07:50:49Z"}]`,
+		},
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	f.noteAt("301", "CI workflow run failed for main branch", "example-org/example-repo", now.Add(-10*time.Minute))
+	c := f.server(t)
+	if _, _, err := c.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := things(t, c); got["ci:example-org/example-repo@main"].Done != "" {
+		t.Fatalf("expected open branch CI item initially: %+v", got)
+	}
+
+	// Subsequent follow-up sees billing suite annotation on the branch's failed run.
+	f.mu.Lock()
+	f.runs["main"] = `[{"name":"CI","event":"push","status":"completed","conclusion":"failure","check_suite_id":910,"updated_at":"2026-12-31T07:55:00Z"}]`
+	f.checkSuites = map[int64]string{
+		910: `[{"id":8100,"name":"verify","status":"completed","conclusion":"failure","output":{"annotations_count":1}}]`,
+	}
+	f.annotations = map[int64]string{
+		8100: `[{"annotation_level":"failure","message":"The job was not started because recent account payments have failed or your spending limit needs to be increased."}]`,
+	}
+	f.mu.Unlock()
+	if !c.followUpCI(context.Background()) {
+		t.Fatal("expected followUpCI to fold branch item into billing notice")
+	}
+	got := things(t, c)
+	branchItem := got["ci:example-org/example-repo@main"]
+	billingItem, ok := got["ci-billing:example-org"]
+	if branchItem.Done != connector.DoneRead || branchItem.Why != "GitHub：已合并至账户 Actions 账单受限提醒" {
+		t.Fatalf("unexpected folded branch item: %+v", branchItem)
+	}
+	if !ok || billingItem.Done != "" || billingItem.Label != "Actions 受限" {
+		t.Fatalf("expected created open ci-billing:example-org reminder, got %+v (present=%v)", billingItem, ok)
+	}
+}
+
+// Scheduled workflow failures on default branches (e.g. cron sync) enter as FYI instead of Needs you.
+func TestCIScheduledWorkflowOnDefaultBranchIsFYI(t *testing.T) {
+	f := &fakeCI{
+		branches: map[string]bool{"main": true},
+		runs: map[string]string{
+			"main": `[{"name":"Sync Upstream","event":"schedule","status":"completed","conclusion":"failure","check_suite_id":0,"updated_at":"2026-12-31T04:40:38Z"}]`,
+		},
+	}
+	f.note("201", "Sync Upstream workflow run failed for main branch", "example-org/example-repo")
+	c := f.server(t)
+	if _, _, err := c.poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	th := things(t, c)["ci:example-org/example-repo@main"]
+	if th.Tier != connector.TierFYI || th.Why != "规则：定时工作流 CI 失败" {
+		t.Fatalf("expected scheduled main failure to be fyi, got tier=%q why=%q", th.Tier, th.Why)
+	}
 }

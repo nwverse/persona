@@ -429,7 +429,7 @@ func (c *keyedCoalescer[E]) retryUnposted(key string, windowOpened time.Time, ge
 	}
 }
 
-// armFlush schedules a debounced trailing summary for messageID. Host.PostLater has no cancel handle,
+// armFlush schedules a debounced trailing summary for messageID. Start.PostLater has no cancel handle,
 // so each arm increments flushGen and superseded callbacks exit as no-ops. Caller must hold w.postMu.
 func (c *keyedCoalescer[E]) armFlush(w *digestWindowState[E], windowOpened time.Time, messageID string) {
 	if messageID == "" {
@@ -578,7 +578,7 @@ func (d taskDigestDriver) digestLog(format string, args ...any) {
 func (d taskDigestDriver) renderFirst(ctx context.Context, _ string, e taskDigestEntry) (*botcard.Card, string) {
 	s := d.core()
 	lang := s.botLang(ctx)
-	cards := answerCards(ctx, lang, s.linkNamer(ctx), e.text, false, nil, "", nil, nil)
+	cards := answerCardsWithImages(ctx, lang, s.linkNamer(ctx), e.text, false, nil, "", nil, nil, s.answerImageResolver(e.to.MachineID, false))
 	if len(cards) != 1 {
 		return taskDigestCard(lang, s, ctx, []taskDigestEntry{e}, 1)
 	}

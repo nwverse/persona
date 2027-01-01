@@ -6,13 +6,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 // Resuming a conversation where its launcher is signed in (#11694).
 //
-// A conversation resumes where its newest transcript copy is (assistantProfileSelection). Switching from another
+// A conversation resumes where its newest transcript copy is (Profiles.Select). Switching from another
 // non-managed shell launcher's private profile (<data dir>/profiles/<other>) or external CLAUDE_CONFIG_DIR (such as
 // ~/.claude-gpt) to plain claude copies the transcript and its directory to the first signed-in candidate (Persona's
 // own profile, then legacyAssistantProfile) and resumes there, keeping the original. Scoped nodes, user-owned
@@ -36,22 +39,22 @@ type resumeSignInAnswer struct {
 }
 
 // signedInResume is the profile conversation id resumes in on launcher (one that sets no profile of its own), given
-// selected, the profile assistantProfileSelection resolved (normalized).
+// selected, the profile Profiles.Select resolved (normalized).
 func (n *Node) signedInResume(ctx context.Context, id, launcher, selected string) string {
 	if n.sessionScope != nil || selected == "default" {
 		return selected
 	}
-	if n.gatewayManaged(launcher) {
+	if n.launcherConfig().GatewayManaged(launcher) {
 		return selected
 	}
-	profile := n.assistantConfigPath(selected)
+	profile := n.profiles().ConfigPath(selected)
 	newest := n.transcriptPath(id)
 	if newest == "" || filepath.Base(newest) != id+".jsonl" {
 		return selected
 	}
 	project := filepath.Base(filepath.Dir(newest))
 	src := filepath.Join(profile, "projects", project, id+".jsonl")
-	if !holdsNewestCopy(src, newest) {
+	if !nodeassistant.HoldsNewestCopy(src, newest) {
 		return selected
 	}
 	signedOut := func() bool {
@@ -64,15 +67,15 @@ func (n *Node) signedInResume(ctx context.Context, id, launcher, selected string
 		if n.profileSignIn(ctx, launcher, to) != proto.ClaudeLoggedIn {
 			continue
 		}
-		dst := filepath.Join(n.assistantConfigPath(to), "projects", project)
+		dst := filepath.Join(n.profiles().ConfigPath(to), "projects", project)
 		if err := nodekit.CopyClaudeConversation(filepath.Dir(src), dst, id); err != nil {
 			n.logf("assistant %s: %s is signed out of %s and signed in to %s, but the transcript could not be copied there: %v",
-				short(id), launcher, profile, n.assistantConfigPath(to), err)
+				short(id), launcher, profile, n.profiles().ConfigPath(to), err)
 			return selected
 		}
-		n.setPath(id, filepath.Join(dst, id+".jsonl"))
+		n.localTranscripts.Paths().SetNow(id, filepath.Join(dst, id+".jsonl"))
 		n.logf("assistant %s: %s is signed out of %s: resumes in %s, where it is signed in (transcript copied)",
-			short(id), launcher, profile, n.assistantConfigPath(to))
+			short(id), launcher, profile, n.profiles().ConfigPath(to))
 		return to
 	}
 	return selected
@@ -82,58 +85,51 @@ func (n *Node) isManagedCustomProfile(profile string) bool {
 	if profile == "" {
 		return false
 	}
-	n.managed.mu.Lock()
-	entries := make([]proto.ManagedLauncher, 0, len(n.managed.byID))
-	for name, l := range n.managed.byID {
+	entries := make([]proto.ManagedLauncher, 0)
+	for _, l := range n.managed.Entries() {
 		if l.Local {
 			continue // its directory is a sign-in of the computer's, as a shell launcher's is
 		}
-		if l.Withheld {
-			if f, pulled := n.managed.full[name]; pulled && f.Rev == l.Rev {
-				l = f
-			}
-		}
 		entries = append(entries, l)
 	}
-	n.managed.mu.Unlock()
 	return nodekit.IsManagedCustomClaudeProfile(profile, entries, func(l proto.ManagedLauncher) string {
-		return literalConfigDir(providerEnv(l, "", "", false)["CLAUDE_CONFIG_DIR"], n.home)
-	}, sameScopePath)
+		return shellcmd.LiteralPath(modelswitch.ProviderEnv(l, "", "", false)["CLAUDE_CONFIG_DIR"], n.home)
+	}, nodeassistant.SameScopePath)
 }
 
 func (n *Node) isOtherShellLauncherProfile(ctx context.Context, id, launcher, selected string, probeFunctions func() bool) bool {
-	profile := n.assistantConfigPath(selected)
+	profile := n.profiles().ConfigPath(selected)
 	recordedLauncher := ""
 	if n.state != nil && id != "" {
-		if st, ok := n.state.get(id); ok {
-			recordedLauncher = st.Launcher
+		if st, ok := n.state.Get(id); ok {
+			recordedLauncher = st.Launcher()
 		}
 	}
 	return nodekit.IsOtherShellLauncherProfile(
-		n.home, n.assistantProfilesRoot(), launcher, selected, profile, n.privateProfile(profile),
-		n.defaultClaudeDir(), n.userClaudeDir(), recordedLauncher,
-		func() (string, error) { return n.legacyAssistantProfile(ctx, launcher) },
-		sameScopePath, sessionScopeWithin, sameAssistantProfile, n.assistantConfigPath,
-		func(name string) bool { l, ok := n.managedCatalog(name); return ok && !l.Local },
+		n.home, n.profiles().Root(), launcher, selected, profile, n.profiles().Private(profile),
+		n.claudeDirsOwner().DefaultDir(), n.profiles().UserDir(), recordedLauncher,
+		func() (string, error) { return n.profiles().Legacy(ctx, launcher) },
+		nodeassistant.SameScopePath, sessionScopeWithin, nodeassistant.SameAssistantProfile, n.profiles().ConfigPath,
+		func(name string) bool { l, ok := n.managed.Catalog(name); return ok && !l.Local },
 		isDesktopLauncher, n.isManagedCustomProfile,
-		func(name string) (string, error) { return n.assistantLauncherProfile(ctx, name) },
-		func() ([]proto.Launcher, error) { return n.shellLaunchers(ctx) },
+		func(name string) (string, error) { return n.profiles().Launcher(ctx, name) },
+		func() ([]proto.Launcher, error) { return localShell.List(ctx) },
 		probeFunctions,
 	)
 }
 
 func (n *Node) signInCandidates(ctx context.Context, launcher, selected string) []string {
-	legacy, err := n.legacyAssistantProfile(ctx, launcher)
+	legacy, err := n.profiles().Legacy(ctx, launcher)
 	if err != nil {
 		legacy = ""
 	}
-	return nodekit.SignInCandidates(n.home, n.assistantProfilesRoot(), launcher, selected, legacy, sameAssistantProfile, dirExists)
+	return nodekit.SignInCandidates(n.home, n.profiles().Root(), launcher, selected, legacy, nodeassistant.SameAssistantProfile, dirExists)
 }
 
 // profileSignIn is Claude Code's sign-in state for launcher in profile selected (proto.ClaudeLoggedIn,
 // ClaudeNotLoggedIn or ClaudeAuthUnknown), kept for a while (resumeSignedInKeep, resumeOtherKeep).
 func (n *Node) profileSignIn(ctx context.Context, launcher, selected string) string {
-	key := [2]string{launcher, n.assistantConfigPath(selected)}
+	key := [2]string{launcher, n.profiles().ConfigPath(selected)}
 	c := &n.assistantState.resumeSignIn
 	c.mu.Lock()
 	if a, ok := c.seen[key]; ok {

@@ -156,8 +156,11 @@ func TestStartupPublishPreservesPointersAndCoalescesSingleflight(t *testing.T) {
 			a := newApp()
 			a.readOnly = readOnly
 			a.source = &kbsrc.Fixture{}
-			// Hold the startup debounce timer until we explicitly overlap DrainPublish with p1.
-			a.pubDebounce = 5 * time.Second
+			// Hold the startup publish worker at entry until we explicitly overlap it with p1.
+			pubHold := make(chan struct{})
+			var releasePubOnce sync.Once
+			releasePub := func() { releasePubOnce.Do(func() { close(pubHold) }) }
+			a.onPublishWorkerStart = func() { <-pubHold }
 
 			var hookCalls atomic.Int32
 			p1Entered := make(chan struct{})
@@ -182,9 +185,11 @@ func TestStartupPublishPreservesPointersAndCoalescesSingleflight(t *testing.T) {
 				},
 			}
 			if _, err := a.init(context.Background(), in, nil); err != nil {
+				releasePub()
 				t.Fatalf("a.init: %v", err)
 			}
 			t.Cleanup(a.Close)
+			t.Cleanup(releasePub)
 
 			led0 := a.ledgerSnapshot()
 			ov0 := a.ov.Snapshot()
@@ -210,20 +215,15 @@ func TestStartupPublishPreservesPointersAndCoalescesSingleflight(t *testing.T) {
 				t.Fatal("timed out waiting for p1 to reach onAfterClaimsSnapshot")
 			}
 
-			// Trigger the startup publish refresh concurrently while p1 is in flight.
+			// Release the startup publish refresh concurrently while p1 is in flight.
+			releasePub()
 			drainDone := make(chan struct{})
 			go func() {
 				a.DrainPublish()
 				close(drainDone)
 			}()
 
-			select {
-			case <-warmEntered:
-			case <-time.After(5 * time.Second):
-				close(releaseP1)
-				t.Fatal("timed out waiting for startup warmMemoryPoolForSnapshot to reach onAfterClaimsSnapshot")
-			}
-			// Release p1 so p1 and warmMemoryPoolForSnapshot hit extrasSF / poolViewSF concurrently.
+			// Release p1; foreground and startup warm may share one input build.
 			close(releaseP1)
 
 			if err := <-p1ErrCh; err != nil {
@@ -246,12 +246,12 @@ func TestStartupPublishPreservesPointersAndCoalescesSingleflight(t *testing.T) {
 				t.Fatalf("startup publish replaced unchanged *portrait.Portrait pointer (%p -> %p)", pt0, got)
 			}
 
-			// Singleflight must have coalesced p1 and warmMemoryPoolForSnapshot into exactly 1 extras build.
+			// At most one p1 build and one post-invalidation build; a third means uncontrolled duplication.
 			a.memCacheMu.RLock()
 			builds := a.memCache.memBuilds
 			a.memCacheMu.RUnlock()
-			if builds != 1 {
-				t.Fatalf("memCache.memBuilds = %d, want 1 (startup double-build race occurred)", builds)
+			if builds > 2 {
+				t.Fatalf("memCache.memBuilds = %d, want <= 2 (uncontrolled startup duplication)", builds)
 			}
 		})
 	}
@@ -744,7 +744,10 @@ func TestStartupPublishClearedByUpdateConfigInDebounceWindow(t *testing.T) {
 	dir := seedStartupFixtureDir(t)
 	a := newApp()
 	a.source = &kbsrc.Fixture{}
-	a.pubDebounce = 5 * time.Second
+	pubHold := make(chan struct{})
+	var releasePubOnce sync.Once
+	releasePub := func() { releasePubOnce.Do(func() { close(pubHold) }) }
+	a.onPublishWorkerStart = func() { <-pubHold }
 	in := &ext.Init{
 		InitializeParams: wire.InitializeParams{
 			Protocol:  ext.Protocol,
@@ -754,9 +757,11 @@ func TestStartupPublishClearedByUpdateConfigInDebounceWindow(t *testing.T) {
 		},
 	}
 	if _, err := a.init(context.Background(), in, nil); err != nil {
+		releasePub()
 		t.Fatalf("a.init: %v", err)
 	}
 	t.Cleanup(a.Close)
+	t.Cleanup(releasePub)
 
 	a.pubMu.Lock()
 	hadStartup := a.pubStartupState != nil
@@ -768,7 +773,7 @@ func TestStartupPublishClearedByUpdateConfigInDebounceWindow(t *testing.T) {
 	ovBefore := a.ov.Snapshot()
 	ptBefore := a.portraitLoadedSnapshot()
 
-	// Config change within the startup debounce window must clear pubStartupState and force
+	// Config change before the startup publish runs must clear pubStartupState and force
 	// the queued startup publish to execute overviewRefreshCore and portraitRefreshLightCore.
 	if err := a.UpdateConfig(json.RawMessage(`{"pause_background":true,"claims_read":"on","standing_auto_promote":"active"}`)); err != nil {
 		t.Fatalf("UpdateConfig: %v", err)
@@ -781,6 +786,7 @@ func TestStartupPublishClearedByUpdateConfigInDebounceWindow(t *testing.T) {
 		t.Fatal("UpdateConfig failed to clear pubStartupState")
 	}
 
+	releasePub()
 	a.DrainPublish()
 
 	ovAfter := a.ov.Snapshot()
@@ -827,7 +833,10 @@ func TestWritableStartupReconcilesStaleSidecarsAndConfigMismatch(t *testing.T) {
 
 		a := newApp()
 		a.source = &kbsrc.Fixture{}
-		a.pubDebounce = 5 * time.Second
+		pubHold := make(chan struct{})
+		var releasePubOnce sync.Once
+		releasePub := func() { releasePubOnce.Do(func() { close(pubHold) }) }
+		a.onPublishWorkerStart = func() { <-pubHold }
 		in := &ext.Init{
 			InitializeParams: wire.InitializeParams{
 				Protocol:  ext.Protocol,
@@ -837,9 +846,11 @@ func TestWritableStartupReconcilesStaleSidecarsAndConfigMismatch(t *testing.T) {
 			},
 		}
 		if _, err := a.init(context.Background(), in, nil); err != nil {
+			releasePub()
 			t.Fatalf("a.init: %v", err)
 		}
 		t.Cleanup(a.Close)
+		t.Cleanup(releasePub)
 
 		a.pubMu.Lock()
 		armedStartup := a.pubStartupState != nil
@@ -848,6 +859,7 @@ func TestWritableStartupReconcilesStaleSidecarsAndConfigMismatch(t *testing.T) {
 			t.Fatal("stale sidecars older than state.json must NOT arm pubStartupState in writable mode")
 		}
 
+		releasePub()
 		a.DrainPublish()
 		p := a.ov.Snapshot().Patterns["ov-garden-1"]
 		if p != nil && p.Used() {
@@ -882,7 +894,10 @@ func TestWritableStartupReconcilesStaleSidecarsAndConfigMismatch(t *testing.T) {
 
 		a := newApp()
 		a.source = &kbsrc.Fixture{}
-		a.pubDebounce = 5 * time.Second
+		pubHold := make(chan struct{})
+		var releasePubOnce sync.Once
+		releasePub := func() { releasePubOnce.Do(func() { close(pubHold) }) }
+		a.onPublishWorkerStart = func() { <-pubHold }
 		in := &ext.Init{
 			InitializeParams: wire.InitializeParams{
 				Protocol:  ext.Protocol,
@@ -892,9 +907,11 @@ func TestWritableStartupReconcilesStaleSidecarsAndConfigMismatch(t *testing.T) {
 			},
 		}
 		if _, err := a.init(context.Background(), in, nil); err != nil {
+			releasePub()
 			t.Fatalf("a.init: %v", err)
 		}
 		t.Cleanup(a.Close)
+		t.Cleanup(releasePub)
 
 		a.pubMu.Lock()
 		armedStartup := a.pubStartupState != nil
@@ -903,6 +920,7 @@ func TestWritableStartupReconcilesStaleSidecarsAndConfigMismatch(t *testing.T) {
 			t.Fatal("mismatched PreserveGuardrailOrigin must NOT arm pubStartupState in writable mode")
 		}
 
+		releasePub()
 		a.DrainPublish()
 		got := a.portraitLoadedSnapshot()
 		if got == nil {

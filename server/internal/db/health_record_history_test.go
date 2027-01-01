@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extension"
 )
 
 func insertHealthHistorySpace(t *testing.T, d *DB, extensionKey string) string {
@@ -88,9 +89,9 @@ func TestHealthRecordHistoryAuthorityRoutingAndFailClosed(t *testing.T) {
 	d, ctx := open(t), t.Context()
 	resetHealthAuthorityFixture(t, d)
 	at := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
-	if _, _, err := d.HealthIntakeAdd(ctx, assistantwire.HealthIntakeRow{
-		ID: healthHistoryOldEntry, Kind: "water", Amount: 250, At: at,
-	}); err != nil {
+	// Seed the legacy row directly in the shape an old manager binary wrote; the retired Go writer no longer exists.
+	if _, err := d.pool.Exec(ctx, `INSERT INTO health_intake(id,kind,amount,at) VALUES ($1,'water',250,$2)`,
+		healthHistoryOldEntry, at); err != nil {
 		t.Fatal(err)
 	}
 	spaceID := insertHealthHistorySpace(t, d, "health")
@@ -335,7 +336,7 @@ func TestHealthRecordHistorySnapshotIsFixedForOneSource(t *testing.T) {
 	}
 }
 
-func TestHealthRecordHistoryRetainedRestoreAndExplicitPurge(t *testing.T) {
+func TestHealthRecordHistoryRetainedSpaceRejectsUnverifiedRestoreAndPurge(t *testing.T) {
 	d, ctx := open(t), t.Context()
 	resetHealthAuthorityFixture(t, d)
 	fixture := newRecordFixtureSpace(t, d, "health")
@@ -373,15 +374,13 @@ func TestHealthRecordHistoryRetainedRestoreAndExplicitPurge(t *testing.T) {
 	owner := reinstalled.scope
 	owner.Owner = true
 	if err := d.RestoreExtensionStorage(ctx, owner, fixture.spaceID, "restore-request", "restore-fingerprint",
-		fixtureInitial(), fixtureStorageUpdate("read")); err != nil {
-		t.Fatalf("explicit restore: %v", err)
+		fixtureInitial(), fixtureStorageUpdate("read")); !errors.Is(err, extension.ErrClaimedStorage) {
+		t.Fatalf("unverified restore: %v", err)
 	}
-	assertReadable("explicit restore")
+	assertReadable("refused restore")
 
-	if err := d.DeleteExtensionRecordRetainingData(ctx, reinstalled.row, false); err != nil {
-		t.Fatalf("explicit permanent purge: %v", err)
+	if err := d.DeleteExtensionRecordRetainingData(ctx, reinstalled.row, false); !errors.Is(err, extension.ErrClaimedStorage) {
+		t.Fatalf("permanent purge of a claimed space: %v", err)
 	}
-	if _, err := d.OpenHealthRecordHistory(ctx); !errors.Is(err, ErrHealthAuthorityUnavailable) {
-		t.Fatalf("purged target error = %v, want unavailable without legacy fallback", err)
-	}
+	assertReadable("refused purge")
 }

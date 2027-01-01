@@ -49,6 +49,16 @@ func writeErrorBody(w http.ResponseWriter, status int, body map[string]any) {
 	apierr.WriteBody(w, status, body)
 }
 
+// writeWireError writes a generated wire error type with the same status, content type and request-log note as
+// writeErrorBody. The log note carries only error and code, never optional payload fields: an authorize_url holds a
+// one-time OAuth state and must not reach the request log.
+func writeWireError(w http.ResponseWriter, status int, code, message string, body any) {
+	apierr.NoteError(w, status, map[string]any{"error": message, "code": code})
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
 func writeCode(w http.ResponseWriter, status int, code, msg string, extra map[string]any) {
 	body := map[string]any{"error": msg, "code": code}
 	for k, v := range extra {
@@ -96,44 +106,6 @@ func hashToken(tok string) string {
 func mcpTool(name string) proto.Tool {
 	t := prompts.Tool(name)
 	return proto.Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema}
-}
-
-// compactJSON drops media / avatar noise and cuts long answers so they fit in the model's context.
-func compactJSON(raw json.RawMessage, max int) string {
-	var v any
-	if json.Unmarshal(raw, &v) != nil {
-		return clip(string(raw), max)
-	}
-	v = prune(v)
-	b, _ := json.Marshal(v)
-	if len(b) > max {
-		return cutUTF8(string(b), max) + "…(cut; narrow the query or page)"
-	}
-	return string(b)
-}
-
-// prune drops what a tool result does not need: avatars, thumbnails, highlights, emoji keys and empty values.
-func prune(v any) any {
-	switch t := v.(type) {
-	case map[string]any:
-		for k, val := range t {
-			lk := strings.ToLower(k)
-			if strings.Contains(lk, "avatar") || strings.HasSuffix(lk, "thumbnail") || lk == "highlights" || lk == "emojikey" {
-				delete(t, k)
-				continue
-			}
-			if val == nil || val == "" || val == false {
-				delete(t, k)
-				continue
-			}
-			t[k] = prune(val)
-		}
-	case []any:
-		for i := range t {
-			t[i] = prune(t[i])
-		}
-	}
-	return v
 }
 
 func qrRows(text string) ([]string, int, error) {

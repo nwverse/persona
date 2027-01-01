@@ -74,7 +74,7 @@ import {
 } from "../../../lib/terminal-details";
 import { FIND_LIMIT, findIndex, findInLines, marksFor, stepFind, type FindMarks, type FindPos, type RowMatch } from "../../../lib/terminal-search";
 import { subscribeAppearance } from "../../../lib/terminal-appearance";
-import { subscribeTerminalLocalOutput, terminalLocalOutputEnabled } from "../../../lib/labs";
+import { subscribeTerminalLocalOutput, terminalLocalOutputEnabled } from "../../../lib/terminal-output-preference";
 import { toast } from "../../../ui/atoms";
 import { copyNotice, copyWith, osc52Text, transferFiles } from "../../../lib/terminal-clipboard";
 import { cjkFontStack, terminalFontReady } from "./cjk";
@@ -1310,7 +1310,12 @@ export class TerminalFeed {
     const url = webLink(uri);
     if (!url) return;
     this.linkHit = true;
-    openLink(url, undefined, getSession(this.mid, this.sid)?.manager);
+    openLink(url, undefined, getSession(this.mid, this.sid)?.manager, {
+      sourceMachineId: this.mid,
+      sessionId: this.sid,
+      surface: "terminal",
+      gesture: "left",
+    });
   }
 
   /** Driving, a plain click is a click in the terminal at that cell (`terminal_click`); a drag selects instead. */

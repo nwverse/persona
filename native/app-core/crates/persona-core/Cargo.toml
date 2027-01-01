@@ -8,7 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+default = ["session-search"]
+session-search = ["dep:comrak"]
 markdown = ["dep:comrak"]
+
+[[test]]
+name = "session_search_projection"
+required-features = ["session-search"]
 
 [dependencies]
 comrak = { workspace = true, optional = true }

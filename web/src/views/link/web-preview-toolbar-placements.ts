@@ -2,7 +2,12 @@
 // Reconciles the two Core link-preview toolbar actions (`copy-link`, `open-tab`) against
 // `usePublicUIPlacements` under Option A per-client scopes (`web:regular` / `web:compact`) with zero-surprise fallback.
 import type { PublicPlacements } from "../../lib/ui-placements-client";
-import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import {
+  releasedSpecFromDefaults,
+  resolveRegionPlacements,
+  type ReleasedRegionSpec,
+} from "../../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -13,12 +18,21 @@ export const WEB_PREVIEW_COPY_LINK =
   "core/web-and-document-preview.copy-link" satisfies WebUIPlacementEntryID;
 export const WEB_PREVIEW_OPEN_TAB =
   "core/web-and-document-preview.open-tab" satisfies WebUIPlacementEntryID;
+export const WEB_PREVIEW_RELOAD =
+  "core/web-and-document-preview.reload" satisfies WebUIPlacementEntryID;
+export const WEB_PREVIEW_OUTLINE =
+  "core/web-and-document-preview.outline" satisfies WebUIPlacementEntryID;
+export const WEB_PREVIEW_COMMENTS =
+  "core/web-and-document-preview.comments" satisfies WebUIPlacementEntryID;
 
 export const webPreviewToolbarPlacementBinding = {
   region: WEB_PREVIEW_TOOLBAR_REGION,
   entries: {
     [WEB_PREVIEW_COPY_LINK]: { defaultVisibility: "more" as UIPlacementVisibility },
     [WEB_PREVIEW_OPEN_TAB]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [WEB_PREVIEW_RELOAD]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    [WEB_PREVIEW_OUTLINE]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    [WEB_PREVIEW_COMMENTS]: { defaultVisibility: "hidden" as UIPlacementVisibility },
   },
 } as const;
 
@@ -29,11 +43,16 @@ const ALL_ENTRIES = Object.keys(
 ) as WebPreviewToolbarEntryID[];
 const KNOWN_ENTRIES = new Set<string>(ALL_ENTRIES);
 
-const BUNDLED_PINNED: readonly WebPreviewToolbarEntryID[] = [WEB_PREVIEW_OPEN_TAB];
-const BUNDLED_MORE: readonly WebPreviewToolbarEntryID[] = [WEB_PREVIEW_COPY_LINK];
+const BUNDLED_PINNED: readonly WebPreviewToolbarEntryID[] = [
+  WEB_PREVIEW_OPEN_TAB, WEB_PREVIEW_OUTLINE, WEB_PREVIEW_COMMENTS,
+];
+const BUNDLED_MORE: readonly WebPreviewToolbarEntryID[] = [WEB_PREVIEW_COPY_LINK, WEB_PREVIEW_RELOAD];
 const BUNDLED_VISIBILITY: Readonly<Record<WebPreviewToolbarEntryID, UIPlacementVisibility>> = {
   [WEB_PREVIEW_COPY_LINK]: "more",
   [WEB_PREVIEW_OPEN_TAB]: "pinned",
+  [WEB_PREVIEW_RELOAD]: "more",
+  [WEB_PREVIEW_OUTLINE]: "pinned",
+  [WEB_PREVIEW_COMMENTS]: "pinned",
 };
 const EMPTY_HIDDEN: ReadonlySet<WebPreviewToolbarEntryID> = new Set<WebPreviewToolbarEntryID>();
 
@@ -52,28 +71,33 @@ const BUNDLED_RESULT: ProjectedWebPreviewToolbar = {
   visibility: BUNDLED_VISIBILITY,
 };
 
+export function releasedWebPreviewToolbarSpec(): ReleasedRegionSpec<WebPreviewToolbarEntryID> {
+  return releasedSpecFromDefaults(
+    WEB_PREVIEW_TOOLBAR_REGION,
+    "overflow",
+    ALL_ENTRIES,
+    BUNDLED_VISIBILITY,
+  );
+}
+
 export function projectWebPreviewToolbar(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedWebPreviewToolbar {
   if (!placements) return BUNDLED_RESULT;
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    webUIPlacementScope(formFactor),
-  ).find((item) => item.region_id === WEB_PREVIEW_TOOLBAR_REGION);
-  if (!bucket) return BUNDLED_RESULT;
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedWebPreviewToolbarSpec());
+  if (!resolved.fromServerResolved && !resolved.hasBucket) return BUNDLED_RESULT;
 
   const rawPinned: WebPreviewToolbarEntryID[] = [];
   const rawMore: WebPreviewToolbarEntryID[] = [];
-  for (const entry of bucket.entries ?? []) {
-    if (!entry.binding?.hosts.includes("web") || !KNOWN_ENTRIES.has(entry.id)) continue;
+  for (const entry of resolved.entries) {
+    if (!KNOWN_ENTRIES.has(entry.id)) continue;
     const id = entry.id as WebPreviewToolbarEntryID;
     if (entry.visibility === "pinned") rawPinned.push(id);
     else if (entry.visibility === "more") rawMore.push(id);
   }
 
-  const cap = bucket.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
+  const cap = resolved.limit !== undefined && resolved.limit >= 0 ? resolved.limit : undefined;
   const pinned = cap !== undefined ? rawPinned.slice(0, cap) : rawPinned;
   const spilled = cap !== undefined ? rawPinned.slice(cap) : [];
   const more = [...spilled, ...rawMore];
@@ -93,5 +117,5 @@ export function projectWebPreviewToolbar(
     hidden.delete(id);
   }
 
-  return { pinned, more, hidden, visibility, limit: bucket.limit };
+  return { pinned, more, hidden, visibility, limit: resolved.limit };
 }

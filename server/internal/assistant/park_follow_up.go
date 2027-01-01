@@ -7,22 +7,25 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 const (
-	sigParkContactDue  = "park_contact_due"
-	sigParkPRReviewDue = "park_pr_review_due"
-	parkPRReviewAfter  = 72 * time.Hour
+	parkPRReviewAfter = 72 * time.Hour
 )
 
-func parkFollowUpSignals(t Todo, now time.Time) []superviseSignal {
-	p := todoParking(t)
+func parkFollowUpSignals(t Todo, now time.Time) []supervisequeue.Signal {
+	p := todobook.TodoParking(t)
+	if p != nil && p.AgentWait != nil && p.AgentWait.RefusalPending {
+		return []supervisequeue.Signal{{Todo: t.ID, Kind: supervisequeue.SigParkedDue, Key: parkKey(p) + supervisequeue.WakeRefusalSuffix}}
+	}
 	if p == nil || p.Handoff != nil || p.Evidence == nil || p.AgentWait != nil {
 		// An Agent-owned wait owns its wake until the condition or timeout. Only parked_due may return it to its
 		// supervisor early; ordinary contact and review nagging would recreate the polling pressure this avoids.
 		return nil
 	}
-	var signals []superviseSignal
+	var signals []supervisequeue.Signal
 	e := p.Evidence
 	if c := e.Contact; c != nil && c.Status == "sent" && !c.SentAt.IsZero() && c.Request != "" && parkwatch.SourceURL(c.URL) {
 		var after time.Duration
@@ -33,16 +36,16 @@ func parkFollowUpSignals(t Todo, now time.Time) []superviseSignal {
 			after = 72 * time.Hour
 		}
 		if after > 0 && !now.Before(c.SentAt.Add(after)) {
-			signals = append(signals, superviseSignal{Todo: t.ID, Kind: sigParkContactDue, Key: parkKey(p),
+			signals = append(signals, supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigParkContactDue, Key: parkKey(p),
 				Detail: "The recorded request is due for follow-up. Check its receipt and reassess the wait: " + c.URL})
 		}
 	}
 	o := p.ExternalPR
-	if o != nil && o.Delivers && o.URL == externalParkPRURL(p) && o.State == "open" && o.HeadOID != "" && // its own PR
+	if o != nil && o.Delivers && o.URL == todobook.ExternalParkPRURL(p) && o.State == "open" && o.HeadOID != "" && // its own PR
 		o.CurrentHeadReviewed != nil && !*o.CurrentHeadReviewed && !o.ReadySince.IsZero() &&
 		o.CheckedAt.Sub(o.ReadySince) >= parkPRReviewAfter && !now.Before(o.CheckedAt) &&
 		now.Sub(o.CheckedAt) <= deployRecheck+time.Minute {
-		signals = append(signals, superviseSignal{Todo: t.ID, Kind: sigParkPRReviewDue, Key: parkKey(p) + "@" + o.HeadOID,
+		signals = append(signals, supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigParkPRReviewDue, Key: parkKey(p) + "@" + o.HeadOID,
 			Detail: fmt.Sprintf("The bound PR is ready and head %s still has no submitted review: %s. Ready on this head since at least %s; checked %s. Reassess the wait.",
 				o.HeadOID, o.URL, o.ReadySince.Format(time.RFC3339), o.CheckedAt.Format(time.RFC3339))})
 	}
@@ -55,18 +58,24 @@ func parkDueExhausted(p *TaskReview, now time.Time) bool {
 }
 
 // The queue receipt drives retries. This separate timestamp means an input actually reached the supervisor.
-func (s *Service) parkedDueDelivered(ctx context.Context, list []superviseSignal) {
+func (s *Service) parkedDueDelivered(ctx context.Context, list []supervisequeue.Signal) {
 	for _, g := range list {
-		if g.Kind != sigParkedDue {
+		if g.Kind != supervisequeue.SigParkedDue {
 			continue
 		}
 		_, _, err := s.updateSupervision(ctx, g.Todo, func(v *Supervision) bool {
-			p := v.parking()
-			if p == nil || !p.DueDeliveredAt.IsZero() || g.Key != parkKey(p) && !strings.HasPrefix(g.Key, parkKey(p)+"#resend=") {
+			p := v.Parking()
+			if p != nil && p.AgentWait != nil && p.AgentWait.RefusalPending && g.Key == parkKey(p)+supervisequeue.WakeRefusalSuffix {
+				p.AgentWait.RefusalPending = false
+				return true
+			}
+			if p == nil || g.Key != parkKey(p) && !strings.HasPrefix(g.Key, parkKey(p)+"#resend=") {
 				return false
 			}
-			p.DueDeliveredAt = time.Now().UTC()
-			return true
+			if w := p.AgentWait; w != nil && w.Fallback && w.Outcome == agentWaitOutcomeTimeout && w.LastError != "" {
+				return parkwatch.ConfirmReminder(&p.DueDeliveredAt, time.Now().UTC(), &w.RefusalPending, g.RenderedDetail, agentWaitFallbackPrefix+w.LastError)
+			}
+			return parkwatch.ConfirmReminder(&p.DueDeliveredAt, time.Now().UTC(), nil, nil, "")
 		})
 		if err != nil {
 			s.logf("task %s: confirm parked reminder delivery: %v", g.Todo, err)

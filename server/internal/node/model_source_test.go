@@ -12,6 +12,9 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -30,7 +33,7 @@ func TestClaudeModelSourceMergesLauncherHeaders(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		settings, err := readLauncherSettings(path, cwd, n.home)
+		settings, err := launchers.ReadSettings(path, cwd, n.home)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -86,11 +89,11 @@ func TestClaudePluginWorktreeSettingsSurviveLaunchWrappers(t *testing.T) {
 	fakeClaudeManagedSettings(t)
 	n := codexTestNode(t)
 	n.dir = t.TempDir()
-	cwd := mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+	cwd := mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 	ctx := context.Background()
 	launcher := proto.ManagedLauncher{Name: "gateway", BaseURL: "https://gw.example.com", Model: "provider/default"}
 	n.setManaged([]proto.ManagedLauncher{launcher})
-	path := n.claudeSettings(ctx, launcher.Name, "", cwd)
+	path := n.launcherConfig(ctx).ClaudeSettings(ctx, launcher.Name, "", cwd)
 	want := excludesOf(readSettings(t, path))
 	sourced, err := n.sourceClaudeSettings(ctx, launcher.Name, cwd, path, "", modelhttp.Source{Role: "task_agent"})
 	if err != nil {
@@ -120,14 +123,14 @@ func TestClaudePluginWorktreeSettingsSurviveLaunchWrappers(t *testing.T) {
 		}
 	}
 
-	env := managedEnv(launcher)
+	env := launchers.ManagedEnv(launcher)
 	const model = "provider/selected"
-	args, _, err := managedClaudeLaunchOverride([]string{"--settings", path, "--model", model}, env,
-		launcher.Model, managedClaudeModelDefaults(launcher, env), n.dir)
+	args, _, err := launchers.ManagedClaudeLaunchOverride([]string{"--settings", path, "--model", model}, env,
+		launcher.Model, launchers.ManagedClaudeModelDefaults(launcher, env), n.dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	overridden := settingsArg(args)
+	overridden := launchers.SettingsArg(args)
 	settings := readSettings(t, overridden)
 	if vars, _ := settings["env"].(map[string]any); vars["ANTHROPIC_MODEL"] != model {
 		t.Errorf("managed model override = %v, want %q", vars["ANTHROPIC_MODEL"], model)
@@ -135,8 +138,8 @@ func TestClaudePluginWorktreeSettingsSurviveLaunchWrappers(t *testing.T) {
 	if got := excludesOf(settings); !slices.Equal(got, want) {
 		t.Errorf("excludes after model override = %v, want %v", got, want)
 	}
-	config := managedClaudeFingerprint(launcher)
-	if got := managedLaunchStamp(launcher.Name, config, overridden, n.dir); got != launcher.Name+":"+config+":"+config {
+	config := launchers.ManagedClaudeFingerprint(launcher)
+	if got := launchers.ManagedLaunchStamp(launcher.Name, config, overridden, n.dir); got != launcher.Name+":"+config+":"+config {
 		t.Errorf("managed launch stamp lost the settings fingerprint: %q", got)
 	}
 }
@@ -150,8 +153,8 @@ func TestClaudeAssistantStartCarriesKnownSessionSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.n.stopAssistant(p.id)
-	settings, err := readLauncherSettings(settingsArg(p.cmd.Args), p.cwd, f.n.home)
+	defer f.n.stopAssistant(p.ID())
+	settings, err := launchers.ReadSettings(launchers.SettingsArg(nowOf(p).Cmd.Args), p.StartedWith().Cwd, f.n.home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +180,7 @@ func TestModelSourceChangesProcessFingerprintAndSurvivesResume(t *testing.T) {
 	if second == n.executionFingerprint("claude", e) {
 		t.Fatal("allowlist change reuses process")
 	}
-	n.state.put(testThread, sessionState{Launcher: "claude", Cwd: t.TempDir(), ModelSource: e.Source})
+	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "claude", Cwd: t.TempDir(), ModelSource: e.Source})
 	resumed := n.resumeWith(testThread, sendOpts{})
 	if resumed.execution.Source != e.Source {
 		t.Fatalf("resume source=%+v", resumed.execution.Source)

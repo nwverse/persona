@@ -173,7 +173,7 @@ class PathTests(unittest.TestCase):
         self.assertTrue(all(paths.select_lanes([], all_platforms=True).values()))
 
     def test_unrelated_client_screens_do_not_start_server(self):
-        for filename in ("android/feature/settings/Screen.kt", "android/app/build.gradle.kts", "apple/Mac/Screen.swift"):
+        for filename in ("android/feature/settings/Screen.kt", "android/app/build.gradle.kts", "apple/Vision/Screen.swift"):
             self.assertFalse(paths.select([filename])["server"], filename)
         for filename in ("android/core/contracts/Message.kt", "apple/Shared/Models.swift", "apple/Persona/Views/Interactions/InteractionViews.swift"):
             self.assertTrue(paths.select([filename])["server"], filename)
@@ -325,7 +325,8 @@ class PullRequestBaseTests(unittest.TestCase):
                     self.assertIn(path, result.stdout)
                 else:
                     self.assertIn("::notice::core-change-check: this PR changes Persona Core", result.stdout)
-                    self.assertIn("does not need a label to merge", result.stdout)
+                    self.assertIn("Managed review requires the `core-change` label", result.stdout)
+                    self.assertNotIn("does not need a label to merge", result.stdout)
                     self.assertIn(path, result.stdout)
 
         # Single source of truth (#33297): if the base core-change-check.py evaluate() returns ok=False,
@@ -407,7 +408,42 @@ class PullRequestBaseTests(unittest.TestCase):
         self.assertEqual(paths.resolve_base(event={"pull_request": {"base": {"sha": self.opened}}}, parents=parents), self.opened)
         self.assertEqual(paths.resolve_base("override", self.event, parents), "override")
         self.assertEqual(paths.resolve_base(event={"merge_group": {"base_sha": "queue-base"}}, parents=parents), "queue-base")
+        self.assertEqual(paths.resolve_base(event={"before": self.opened, "commits": [{"id": self.tip}]}), self.opened)
+        self.assertEqual(paths.resolve_base(event={"before": "0" * 40, "commits": []}), "HEAD~1")
+        self.assertEqual(paths.resolve_base(event={"before": "", "commits": []}), "HEAD~1")
         self.assertEqual(paths.resolve_base(parents=parents), "origin/main")
+
+    def test_push_event_resolves_before_sha_and_falls_back_to_head_parent(self):
+        self.git("checkout", "-q", "main")
+        # Push to main with a real before SHA diffs only the pushed commit (web/src/App.tsx), not empty origin/main..HEAD.
+        push_event = {"before": self.opened, "commits": [{"id": self.tip}]}
+        printed, output = self.run_paths("--print-base", event=push_event)
+        self.assertEqual(printed, self.opened)
+        self.assertEqual(output, f"base={self.opened}\n")
+        selected_raw, _ = self.run_paths("--lanes", "auto", "--base", printed, "--exclude", "apple", event=push_event)
+        selected = json.loads(selected_raw)
+        self.assertTrue(selected["web"])
+        self.assertTrue(selected["desktop"])
+        self.assertFalse(selected["apple"])
+        self.assertFalse(selected["server"])
+        # All-zero before SHA (initial push / new branch) falls back to HEAD~1.
+        zero_push = {"before": "0" * 40, "commits": [{"id": self.tip}]}
+        self.assertEqual(self.run_paths("--print-base", event=zero_push)[0], self.opened)
+        # Explicit --base overrides the push event payload.
+        self.assertEqual(self.run_paths("--print-base", "--base", self.tip, event=push_event)[0], self.tip)
+
+    def test_exclude_flag_forces_lane_false_and_rejects_unknown_lanes(self):
+        selected_raw, output = self.run_paths("--lanes", "all", "--exclude", "apple")
+        selected = json.loads(selected_raw)
+        self.assertFalse(selected["apple"])
+        self.assertTrue(selected["server"])
+        self.assertTrue(selected["desktop"])
+        self.assertIn("apple=false\n", output)
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("GITHUB_")}
+        bad = subprocess.run([sys.executable, str(Path(__file__).with_name("paths.py")), "--lanes", "all", "--exclude", "bogus"],
+                             cwd=self.repo, env=environment, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("Unknown excluded lanes", bad.stderr)
 
     def test_head_checkout_and_newer_push_fall_back_to_the_event_base(self):
         # The event's head is not HEAD's second parent (the checkout is of another push): keep the event's base.
@@ -418,6 +454,261 @@ class PullRequestBaseTests(unittest.TestCase):
         self.assertEqual(self.run_paths("--print-base")[0], self.opened)
         # An explicit base wins over both.
         self.assertEqual(self.run_paths("--print-base", "--base", self.tip)[0], self.tip)
+
+    def test_fetch_base_handles_shallow_pr_push_and_dispatch_checkouts(self):
+        # Build a bare origin with a multi-commit PR merged onto main, a multi-commit push, and a feature branch.
+        with tempfile.TemporaryDirectory(prefix="ci-fetch-base-") as tmp:
+            base_dir = Path(tmp)
+            origin = base_dir / "origin.git"
+            seed = base_dir / "seed"
+            # Clear any runner-level GIT_TEMPLATE_DIR (which seeds `.git/objects/info/alternates` pointing
+            # at the real Persona bare mirror) when initializing synthetic local fixture repos so subtests
+            # 1-3 exercise clean non-alternate clones while subtests 4-6 explicitly configure their own mirror.
+            empty_template = base_dir / "empty-template"
+            empty_template.mkdir()
+            clean_git_env = {k: v for k, v in os.environ.items() if k != "GIT_TEMPLATE_DIR"}
+            clean_git_env["GIT_TEMPLATE_DIR"] = str(empty_template)
+
+            def git_init(*args):
+                subprocess.run(["git", "init", *args], env=clean_git_env, check=True)
+
+            git_init("--bare", "-q", str(origin))
+            subprocess.run(["git", "-C", str(origin), "config", "uploadpack.allowFilter", "true"], check=True)
+            subprocess.run(["git", "-C", str(origin), "config", "uploadpack.allowAnySHA1InWant", "true"], check=True)
+            git_init("-q", "-b", "main", str(seed))
+            subprocess.run(["git", "-C", str(seed), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(seed), "config", "user.name", "t"], check=True)
+
+            def commit_in(repo, rel, text, msg):
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text)
+                subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", msg], check=True)
+                return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            m0 = commit_in(seed, "README.md", "0\n", "m0")
+            m1 = commit_in(seed, "docs/a.md", "1\n", "m1")
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "-b", "feat", m0], check=True)
+            f0 = commit_in(seed, "docs/f0.md", "f0\n", "f0")
+            f1 = commit_in(seed, "docs/f1.md", "f1\n", "f1")
+            f2 = commit_in(seed, "docs/f2.md", "f2\n", "f2")
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "--detach", m1], check=True)
+            subprocess.run(["git", "-C", str(seed), "merge", "-q", "--no-ff", "-m", "merge feat", f2], check=True)
+            merge_sha = subprocess.check_output(["git", "-C", str(seed), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(seed), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "main", "feat",
+                            f"{merge_sha}:refs/pull/1/merge"], check=True)
+
+            # 1) Shallow depth=2 PR merge checkout + --fetch-base --fetch-full-range brings in all 3 PR commits + origin/main.
+            pr_clone = base_dir / "pr_clone"
+            git_init("-q", str(pr_clone))
+            subprocess.run(["git", "-C", str(pr_clone), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(pr_clone), "fetch", "-q", "--no-tags", "--depth=2",
+                            "origin", f"+{merge_sha}:refs/remotes/pull/1/merge"], check=True)
+            subprocess.run(["git", "-C", str(pr_clone), "checkout", "-q", "refs/remotes/pull/1/merge"], check=True)
+            pr_event = base_dir / "pr_event.json"
+            pr_event.write_text(json.dumps({"pull_request": {"base": {"sha": m0}, "head": {"sha": f2}}}))
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+            env.update(GITHUB_EVENT_PATH=str(pr_event), PERSONA_GIT_MIRROR=str(base_dir / "no-mirror"))
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("paths.py")),
+                 "--print-base", "--fetch-base", "--fetch-full-range"],
+                cwd=pr_clone, env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), m1)
+            commits = subprocess.check_output(["git", "-C", str(pr_clone), "rev-list", f"{m1}..HEAD"], text=True).split()
+            self.assertEqual(set(commits), {merge_sha, f2, f1, f0})
+            self.assertEqual(
+                subprocess.check_output(["git", "-C", str(pr_clone), "rev-parse", "origin/main"], text=True).strip(),
+                m1,
+            )
+
+            # 2) Shallow depth=2 workflow_dispatch on feature branch fetches origin/main and computes exact merge-base.
+            wd_clone = base_dir / "wd_clone"
+            git_init("-q", str(wd_clone))
+            subprocess.run(["git", "-C", str(wd_clone), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(wd_clone), "fetch", "-q", "--no-tags", "--filter=blob:none", "--depth=2",
+                            "origin", "+refs/heads/feat:refs/remotes/origin/feat"], check=True)
+            subprocess.run(["git", "-C", str(wd_clone), "checkout", "-q", "origin/feat"], check=True)
+            wd_env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+            wd_env["PERSONA_GIT_MIRROR"] = str(base_dir / "no-mirror")
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("paths.py")), "--print-base", "--fetch-base", "--base", "origin/main"],
+                cwd=wd_clone, env=wd_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), m1)
+            self.assertEqual(
+                subprocess.check_output(["git", "-C", str(wd_clone), "merge-base", "HEAD", "origin/main"], text=True).strip(),
+                m0,
+            )
+            diff = subprocess.check_output(
+                ["git", "-C", str(wd_clone), "diff", "--name-only", f"{m1}...HEAD"], text=True
+            ).splitlines()
+            self.assertEqual(diff, ["docs/f0.md", "docs/f1.md", "docs/f2.md"])
+
+            # 3) Depth=20 PR merge where origin/main == merge's first parent: fetching origin/main must not graft
+            # base_oid into .git/shallow or trigger extra deepen fetches.
+            extra_commits = [m0, m1]
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "main"], check=True)
+            for idx in range(22):
+                extra_commits.append(commit_in(seed, f"docs/m{idx}.md", f"{idx}\n", f"main-{idx}"))
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "-b", "recent", extra_commits[-3]], check=True)
+            r0 = commit_in(seed, "docs/r0.md", "r0\n", "r0")
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "--detach", extra_commits[-1]], check=True)
+            subprocess.run(["git", "-C", str(seed), "merge", "-q", "--no-ff", "-m", "merge recent", r0], check=True)
+            recent_merge = subprocess.check_output(["git", "-C", str(seed), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "main",
+                            f"{recent_merge}:refs/pull/2/merge"], check=True)
+            d20_clone = base_dir / "d20_clone"
+            git_init("-q", str(d20_clone))
+            subprocess.run(["git", "-C", str(d20_clone), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(d20_clone), "fetch", "-q", "--no-tags", "--depth=20",
+                            "origin", f"+{recent_merge}:refs/remotes/pull/2/merge"], check=True)
+            subprocess.run(["git", "-C", str(d20_clone), "checkout", "-q", "refs/remotes/pull/2/merge"], check=True)
+            d20_event = base_dir / "d20_event.json"
+            d20_event.write_text(json.dumps({"pull_request": {"base": {"sha": extra_commits[-3]}, "head": {"sha": r0}}}))
+            d20_env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+            d20_env.update(GITHUB_EVENT_PATH=str(d20_event), PERSONA_GIT_MIRROR=str(base_dir / "no-mirror"))
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("paths.py")),
+                 "--print-base", "--fetch-base", "--fetch-full-range", "--base", extra_commits[-1]],
+                cwd=d20_clone, env=d20_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), extra_commits[-1])
+            # origin/main equals extra_commits[-1] which is already local via depth=20, so ls-remote +
+            # update-ref pins refs/remotes/origin/main with zero git fetch round trips!
+            self.assertEqual(res.stderr.count("From "), 0, res.stderr)
+            self.assertEqual(
+                subprocess.check_output(["git", "-C", str(d20_clone), "rev-parse", "origin/main"], text=True).strip(),
+                extra_commits[-1],
+            )
+            self.assertEqual(
+                set(subprocess.check_output(
+                    ["git", "-C", str(d20_clone), "rev-list", f"{extra_commits[-1]}..HEAD"], text=True
+                ).split()),
+                {recent_merge, r0},
+            )
+
+            # 4) Non-promisor repo with alternates avoids --filter=tree:0 on secondary fetches (preventing
+            # index-pack --promisor repack_local_links overhead / SIGABRT on shared-cache runners).
+            mirror = base_dir / "mirror.git"
+            subprocess.run(["git", "clone", "--bare", "-q", origin.as_uri(), str(mirror)], env=clean_git_env, check=True)
+            alt_clone = base_dir / "alt_clone"
+            git_init("-q", str(alt_clone))
+            (alt_clone / ".git/objects/info/alternates").write_text(str(mirror / "objects") + "\n")
+            subprocess.run(["git", "-C", str(alt_clone), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(alt_clone), "fetch", "-q", "--no-tags", "--depth=20",
+                            "origin", f"+{recent_merge}:refs/remotes/pull/2/merge"], check=True)
+            subprocess.run(["git", "-C", str(alt_clone), "checkout", "-q", "refs/remotes/pull/2/merge"], check=True)
+            # Advance origin/main by one commit so a real fetch runs instead of the ls-remote fast path.
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "main"], check=True)
+            m_newer = commit_in(seed, "docs/m_newer.md", "newer\n", "main-newer")
+            subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "main"], check=True)
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("paths.py")),
+                 "--print-base", "--fetch-base", "--base", "origin/main"],
+                cwd=alt_clone, env=d20_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), m_newer)
+            promisor = subprocess.run(
+                ["git", "-C", str(alt_clone), "config", "--bool", "--get", "remote.origin.promisor"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(promisor.stdout.strip(), "true")
+
+            # 5) Stale PR branched >30 main commits back (non-root ancestor) on a runner with a local bare mirror
+            # in alternates: pruning shallow boundaries whose parents exist in the alternate mirror resolves the
+            # complete `<base>..HEAD` range locally with zero remote `--deepen` or `--unshallow` fetches!
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "main"], check=True)
+            stale_branch_base = extra_commits[2]
+            for idx in range(32):
+                extra_commits.append(commit_in(seed, f"docs/old_{idx}.md", f"{idx}\n", f"main-old-{idx}"))
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "-b", "very-old-pr", stale_branch_base], check=True)
+            vp0 = commit_in(seed, "docs/vp0.md", "vp0\n", "vp0")
+            vp1 = commit_in(seed, "docs/vp1.md", "vp1\n", "vp1")
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "--detach", extra_commits[-1]], check=True)
+            subprocess.run(["git", "-C", str(seed), "merge", "-q", "--no-ff", "-m", "merge very old pr", vp1], check=True)
+            old_merge = subprocess.check_output(["git", "-C", str(seed), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "main",
+                            f"{old_merge}:refs/pull/3/merge"], check=True)
+            # Refresh local bare mirror (simulating the runner's periodic mirror sync).
+            subprocess.run(["git", "-C", str(mirror), "fetch", "-q", origin.as_uri(), "+refs/heads/main:refs/heads/main"], check=True)
+
+            mirror_alt_clone = base_dir / "mirror_alt_clone"
+            git_init("-q", str(mirror_alt_clone))
+            (mirror_alt_clone / ".git/objects/info/alternates").write_text(str(mirror / "objects") + "\n")
+            subprocess.run(["git", "-C", str(mirror_alt_clone), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(mirror_alt_clone), "fetch", "-q", "--no-tags", "--depth=5",
+                            "origin", f"+{old_merge}:refs/remotes/pull/3/merge"], check=True)
+            subprocess.run(["git", "-C", str(mirror_alt_clone), "checkout", "-q", "refs/remotes/pull/3/merge"], check=True)
+            # Verify the depth=5 clone actually starts shallow and hits a shallow boundary in base..HEAD
+            # before paths.py heals it locally via the alternate mirror with zero remote fetches.
+            self.assertTrue((mirror_alt_clone / ".git/shallow").is_file())
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("paths.py")),
+                 "--print-base", "--fetch-base", "--fetch-full-range", "--base", extra_commits[-1]],
+                cwd=mirror_alt_clone, env=d20_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), extra_commits[-1])
+            self.assertEqual(res.stderr.count("From "), 0, res.stderr)
+            self.assertIn("paths: pruned ", res.stderr)
+            self.assertFalse((mirror_alt_clone / ".git/shallow").exists())
+            self.assertEqual(
+                set(subprocess.check_output(
+                    ["git", "-C", str(mirror_alt_clone), "rev-list", f"{extra_commits[-1]}..HEAD"], text=True
+                ).split()),
+                {old_merge, vp1, vp0},
+            )
+
+            # 6) Non-alternate local mirror fallback (via PERSONA_GIT_MIRROR env var) fetches main/base locally
+            # without touching origin for unshallow.
+            fallback_clone = base_dir / "fallback_clone"
+            git_init("-q", str(fallback_clone))
+            subprocess.run(["git", "-C", str(fallback_clone), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(fallback_clone), "fetch", "-q", "--no-tags", "--depth=5",
+                            "origin", f"+{old_merge}:refs/remotes/pull/3/merge"], check=True)
+            subprocess.run(["git", "-C", str(fallback_clone), "checkout", "-q", "refs/remotes/pull/3/merge"], check=True)
+            fb_env = dict(d20_env, PERSONA_GIT_MIRROR=str(mirror))
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("paths.py")),
+                 "--print-base", "--fetch-base", "--fetch-full-range", "--base", extra_commits[-1]],
+                cwd=fallback_clone, env=fb_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), extra_commits[-1])
+            self.assertEqual(res.stderr.count("From "), 0, res.stderr)
+            self.assertIn("paths: fetched ", res.stderr)
+            self.assertEqual(
+                set(subprocess.check_output(
+                    ["git", "-C", str(fallback_clone), "rev-list", f"{extra_commits[-1]}..HEAD"], text=True
+                ).split()),
+                {old_merge, vp1, vp0},
+            )
+
+    def test_local_mirror_git_helpers_pass_safe_directory_for_cross_uid_runner_mirrors(self):
+        mirror = Path("/var/cache/persona-git/persona.git")
+        cmd = paths._mirror_git_cmd(mirror, "cat-file", "-e", "abc^{commit}")
+        self.assertEqual(cmd[0], "git")
+        self.assertIn(f"safe.directory={mirror}", cmd)
+        self.assertEqual(cmd[-5:], ["-C", str(mirror), "cat-file", "-e", "abc^{commit}"])
+
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "foo", "GIT_CONFIG_VALUE_0": "bar"}, clear=False):
+            env = paths._env_with_safe_directory(mirror)
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "foo")
+        self.assertEqual(env["GIT_CONFIG_VALUE_0"], "bar")
+        self.assertEqual(env["GIT_CONFIG_KEY_1"], "safe.directory")
+        self.assertEqual(env["GIT_CONFIG_VALUE_1"], str(mirror))
+        self.assertGreaterEqual(int(env["GIT_CONFIG_COUNT"]), 2)
+
+        # Fail closed when probing a mirror fails (e.g. permission or git error).
+        with mock.patch.object(paths.subprocess, "run", return_value=subprocess.CompletedProcess([], 128, "", "dubious")):
+            self.assertTrue(paths._is_shallow_repo(mirror))
 
 
 class ManualWorkflowTests(unittest.TestCase):
@@ -446,6 +737,7 @@ class ManualWorkflowTests(unittest.TestCase):
                 'server/internal/upgrade/**',
                 'server/internal/update/**',
                 'server/internal/hub/selfupdate*.go',
+                'server/internal/hub/updateprogram/**',
                 'server/internal/hubcli/**',
                 'server/internal/managerupdate/**',
                 'server/go.mod',
@@ -463,6 +755,20 @@ class ManualWorkflowTests(unittest.TestCase):
                 'sdk/go/**',
                 'sdk/ts/**',
                 '.github/workflows/extensions-ci.yml',
+                '.github/workflows/extensions-publish.yml',
+            ]}},
+            # #50653: automatic self-hosted Linux CI runs on PRs and main pushes (excluding apple and desktop non-Linux).
+            'ci.yml': {
+                'pull_request': {'types': ['opened', 'synchronize', 'reopened', 'ready_for_review']},
+                'push': {'branches': ['main']},
+            },
+            # #40557: extensions are published from this repository when their sources change on main.
+            'extensions-publish.yml': {'push': {'branches': ['main'], 'paths': [
+                'extensions/**',
+                'pluginkit/**',
+                'catalog/l10n.json',
+                'scripts/extensions/**',
+                '.github/workflows/extensions-publish.yml',
             ]}},
         }
         for workflow in workflows:
@@ -495,23 +801,28 @@ class ManualWorkflowTests(unittest.TestCase):
                                  if event not in ('workflow_dispatch', 'workflow_call')}
                     self.assertEqual(automatic, release_triggers.get(workflow.name, {}))
         ci = (root / '.github/workflows/ci.yml').read_text()
-        self.assertNotIn('pull_request:', ci)
         full = ci.split('      full:\n', 1)[1].split('      lanes:\n', 1)[0]
         self.assertIn('type: boolean', full)
         self.assertIn('default: true', full)
         selection = ci.split('      - id: paths\n', 1)[1].split('\n  guards:\n', 1)[0]
+        self.assertIn('CI_EVENT_NAME: ${{ github.event_name }}', selection)
         self.assertIn('CI_FULL: ${{ inputs.full }}', selection)
-        self.assertIn('if [ "$CI_FULL" = true ]; then', selection)
+        self.assertIn('if [ "$CI_EVENT_NAME" != "workflow_dispatch" ]; then', selection)
+        self.assertIn('python3 scripts/ci/paths.py --lanes auto --base "$CI_BASE_SHA" --exclude apple', selection)
+        self.assertIn('elif [ "$CI_FULL" = true ]; then', selection)
         self.assertIn('python3 scripts/ci/paths.py --all', selection)
         for name in ('server', 'web', 'android', 'apple', 'core', 'runtimes', 'desktop', 'scripts'):
             block = re.split(r'\n  [a-z_]+:\n', ci.split('\n  ' + name + ':\n', 1)[1], maxsplit=1)[0]
             self.assertIn('needs: changes', block)
             self.assertIn('needs.changes.outputs.', block)
+        desktop_block = ci.split('\n  desktop:\n', 1)[1].split('\n  scripts:\n', 1)[0]
+        self.assertIn("linux_only: ${{ github.event_name != 'workflow_dispatch' }}", desktop_block)
+        server_block = ci.split('\n  server:\n', 1)[1].split('\n  web:\n', 1)[0]
+        self.assertIn("tests: ${{ github.event_name == 'workflow_dispatch' && inputs.server_tests || false }}", server_block)
         gate = ci.split('\n  required:\n', 1)[1]
         self.assertIn('if: always()', gate)
         self.assertIn('run: python3 scripts/ci/required.py', gate)
         self.assertNotIn('continue-on-error:', ci)
-        self.assertNotIn('pull_request', ci)
 
     def test_a_guard_failure_never_skips_a_platform_lane(self):
         root = Path(__file__).resolve().parents[2]
@@ -544,25 +855,79 @@ class ManualWorkflowTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         required_job = yaml.load((root / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)['jobs']['required']
         checkout = next(step for step in required_job['steps'] if step.get('uses') == 'actions/checkout@v4')
-        self.assertEqual(checkout['with'], {'persist-credentials': 'false'},
-                         'the default depth fetches one commit instead of every branch')
+        self.assertEqual(checkout['with']['fetch-depth'], '1')
+        self.assertEqual(checkout['with']['filter'], 'tree:0')
+        self.assertEqual(checkout['with']['sparse-checkout-cone-mode'], 'false')
+        self.assertEqual(checkout['with']['persist-credentials'], 'false')
+        self.assertEqual(
+            checkout['with']['sparse-checkout'].splitlines(),
+            ['/scripts/ci/required.py'],
+        )
         tree = ast.parse((root / 'scripts/ci/required.py').read_text())
         imported = {alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
                     for alias in node.names}
-        self.assertEqual(imported, {'json', 'os', 'sys'}, 'a shallow checkout has no history for git or subprocesses')
+        self.assertEqual(imported, {'json', 'os', 'sys'}, 'a shallow sparse checkout has no history or sibling files')
 
     def test_history_checkouts_fetch_file_contents_only_at_the_tip(self):
-        # Path selection, the guards (commit privacy range, migration freeze, ratchets) and the scripts shards read
-        # history and the base, but only a few files at the base: a blobless clone of every branch and tag, with each
-        # blob a check reads at the base fetched on demand, skips the screenshot branches' contents (#12753).
+        # Path selection uses a shallow depth-2 treeless sparse checkout + targeted base fetch;
+        # guards uses a shallow depth-20 checkout + targeted base/range fetch;
+        # scripts shards use a shallow depth-20 blobless checkout + targeted origin/main merge-base fetch
+        # (never pulling all remote branches or tags).
         root = Path(__file__).resolve().parents[2]
         ci = yaml.load((root / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
         scripts = yaml.load((root / '.github/workflows/scripts-tests.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
-        for name, job in (('changes', ci['changes']), ('guards', ci['guards']), ('scripts', scripts['scripts'])):
-            with self.subTest(job=name):
-                checkout = next(step for step in job['steps'] if step.get('uses') == 'actions/checkout@v4')
-                self.assertEqual(checkout['with'],
-                                 {'fetch-depth': '0', 'filter': 'blob:none', 'persist-credentials': 'false'})
+
+        changes_checkout = next(step for step in ci['changes']['steps'] if step.get('uses') == 'actions/checkout@v4')
+        self.assertEqual(changes_checkout['with']['fetch-depth'], '2')
+        self.assertEqual(changes_checkout['with']['filter'], 'tree:0')
+        self.assertEqual(changes_checkout['with']['sparse-checkout-cone-mode'], 'false')
+        self.assertEqual(changes_checkout['with']['persist-credentials'], 'false')
+        self.assertEqual(
+            changes_checkout['with']['sparse-checkout'].splitlines(),
+            ['/scripts/ci/', '/scripts/mock/mock_domains.py'],
+        )
+        base_step = next(step for step in ci['changes']['steps'] if step.get('id') == 'base')
+        self.assertIn('--fetch-base', base_step['run'])
+
+        guards_checkout = next(step for step in ci['guards']['steps'] if step.get('uses') == 'actions/checkout@v4')
+        self.assertEqual(guards_checkout['with'], {'fetch-depth': '20', 'persist-credentials': 'false'})
+        fetch_step = next(step for step in ci['guards']['steps'] if step.get('name') == 'Fetch comparison base history')
+        self.assertEqual(fetch_step['env'], {'CI_BASE_SHA': '${{ needs.changes.outputs.base }}'})
+        self.assertIn('--fetch-base --fetch-full-range', fetch_step['run'])
+
+        scripts_checkout = next(step for step in scripts['scripts']['steps'] if step.get('uses') == 'actions/checkout@v4')
+        self.assertEqual(scripts_checkout['with'],
+                         {'fetch-depth': '20', 'persist-credentials': 'false'})
+        scripts_fetch_step = next(
+            step for step in scripts['scripts']['steps'] if step.get('name') == 'Fetch origin/main merge-base'
+        )
+        self.assertIn('scripts/ci/paths.py --print-base --fetch-base --base origin/main', scripts_fetch_step['run'])
+
+    def test_non_cone_checkout_can_append_patterns_without_system_git_templates(self):
+        # checkout@v4 appends to info/sparse-checkout directly. Running git sparse-checkout
+        # set here would create the missing directory itself and mask the runner failure.
+        workflows = Path(__file__).resolve().parents[2] / '.github/workflows'
+        for name, job in [('pr-fast-guards', 'static'), ('ui-governance', 'governance'),
+                          ('android-release-compile', 'changes')]:
+            with self.subTest(workflow=name), tempfile.TemporaryDirectory() as tmp:
+                workflow = yaml.load((workflows / (name + '.yml')).read_text(), Loader=yaml.BaseLoader)
+                steps = workflow['jobs'][job]['steps']
+                checkout = next(step for step in steps if step.get('uses', '').startswith('actions/checkout@'))
+                self.assertEqual(checkout['with']['sparse-checkout-cone-mode'], 'false')
+                runner = Path(tmp) / 'runner temp'
+                runner.mkdir()
+                empty = Path(tmp) / 'empty'
+                empty.mkdir()
+                env = dict(os.environ, RUNNER_TEMP=runner.as_posix())
+                if steps[0] is not checkout:
+                    setup = steps[0]
+                    self.assertEqual(setup.get('if'), checkout.get('if'))
+                    subprocess.run([host_bash.bash(), '-ec', setup['run']], cwd=tmp, env=env, check=True)
+                template = checkout.get('env', {}).get('GIT_TEMPLATE_DIR', str(empty))
+                env['GIT_TEMPLATE_DIR'] = template.replace('${{ runner.temp }}', runner.as_posix())
+                subprocess.run(['git', 'init', '-q', 'repo'], cwd=tmp, env=env, check=True)
+                with (Path(tmp) / 'repo/.git/info/sparse-checkout').open('a', encoding='utf-8') as patterns:
+                    patterns.write(checkout['with']['sparse-checkout'])
 
     def test_ui_governance_always_checks_the_merge_with_read_only_access(self):
         path = Path(__file__).resolve().parents[2] / '.github/workflows/ui-governance.yml'
@@ -573,7 +938,7 @@ class ManualWorkflowTests(unittest.TestCase):
         job = workflow['jobs']['governance']
         self.assertEqual(job['name'], 'Core UI Governance')
         self.assertNotIn('if', job)
-        checkout, check = job['steps']
+        _, checkout, check = job['steps']
         self.assertIn("github.event_name == 'pull_request' && github.sha", checkout['with']['ref'])
         self.assertEqual(checkout['with']['fetch-depth'], '2')
         self.assertEqual(checkout['with']['filter'], 'blob:none')
@@ -606,7 +971,7 @@ class ManualWorkflowTests(unittest.TestCase):
         changes, compile_job = jobs['changes'], jobs['compile']
         self.assertNotIn('if', changes)
         self.assertEqual(changes['outputs'], {'android': '${{ steps.paths.outputs.android }}'})
-        checkout = changes['steps'][0]['with']
+        checkout = changes['steps'][1]['with']
         self.assertEqual((checkout['ref'], checkout['fetch-depth'], checkout['filter'], checkout['persist-credentials']),
                          ('${{ github.sha }}', '2', 'blob:none', 'false'))
         # The required check: a stable name, skipped (which GitHub counts as passed) only on an explicit "false".
@@ -648,11 +1013,39 @@ class ManualWorkflowTests(unittest.TestCase):
         go_setup = next(step for step in jobs['static']['steps'] if step.get('uses') == 'actions/setup-go@v5')
         self.assertEqual(go_setup['with'], {'go-version-file': 'server/go.mod'})
         self.assertEqual(jobs['archguard-checks']['needs'], 'static')
+        # TestStandardExtensionsArePortable runs the recording extension's tests, one of which skips without this fixture.
+        checkout = jobs['archguard-checks']['steps'][0]['with']
+        self.assertIn('spec/fixtures/meeting-echo', checkout['sparse-checkout'].splitlines())
         self.assertIn("needs.static.outputs.archguard == 'true'", jobs['archguard-checks']['if'])
         self.assertIn(
             'AGY turnfsm JSONL trace cross-check',
             [step.get('name', '') for step in jobs['archguard-checks']['steps']],
         )
+        # The three checker-bootstrap steps must always run the BASE copy: no HEAD/worktree fallback that a
+        # PR could use to weaken its own gate, and a read failure must fail the step (round-3 review).
+        workflow_text = path.read_text()
+        ext_step = next(
+            step for step in jobs['archguard-checks']['steps']
+            if step.get('name') == 'Extension name references only fall'
+        )
+        self.assertIn('show "$BASE:scripts/ci/extension_name_ratchet.py"', ext_step['run'])
+        self.assertIn('show "$BASE:scripts/ci/ratchet_base.py"', ext_step['run'])
+        self.assertNotIn('source=HEAD', ext_step['run'])
+        self.assertNotIn('cp scripts/ci/ratchet_base.py', ext_step['run'])
+        isolation_step = next(
+            step for step in jobs['static']['steps']
+            if step.get('name') == 'Check extension import isolation'
+        )
+        self.assertIn('show "$BASE:$helper"', isolation_step['run'])
+        self.assertIn('helper=scripts/extensions/check-isolation.py', isolation_step['run'])
+        self.assertNotIn('source=HEAD', isolation_step['run'])
+        cross_step = next(
+            step for step in jobs['cross-cutting-guards']['steps']
+            if step.get('name') == 'Compare failing cross-cutting guards with the first parent'
+        )
+        self.assertIn('helper=scripts/ci/archguard_delta.py', cross_step['run'])
+        self.assertIn('show "$BASE:$helper"', cross_step['run'])
+        self.assertNotIn('source=HEAD', cross_step['run'])
         self.assertEqual(jobs['cross-cutting-guards']['needs'], 'static')
         self.assertIn("needs.static.outputs.cross_cutting == 'true'", jobs['cross-cutting-guards']['if'])
         cross_checkout = next(
@@ -776,10 +1169,17 @@ class ManualWorkflowTests(unittest.TestCase):
     def test_standalone_scripts_checkout_can_merge_base_origin_main(self):
         root = Path(__file__).resolve().parents[2]
         workflow = yaml.load((root / '.github/workflows/scripts-tests.yml').read_text(), Loader=yaml.BaseLoader)
-        checkout = next(step for step in workflow['jobs']['scripts']['steps']
-                        if step.get('uses') == 'actions/checkout@v4')
-        self.assertEqual(checkout.get('with', {}).get('fetch-depth'), '0',
-                         'standalone non-main dispatches need origin/main and shared history for git merge-base')
+        steps = workflow['jobs']['scripts']['steps']
+        checkout = next(step for step in steps if step.get('uses') == 'actions/checkout@v4')
+        self.assertEqual(checkout.get('with', {}),
+                         {'fetch-depth': '20', 'persist-credentials': 'false'},
+                         'scripts shards use bounded shallow checkout instead of fetching every branch/tag')
+        fetch_step = next((step for step in steps if step.get('name') == 'Fetch origin/main merge-base'), None)
+        self.assertIsNotNone(fetch_step, 'standalone non-main dispatches must fetch origin/main and shared merge-base')
+        self.assertIn('scripts/ci/paths.py --print-base --fetch-base --base origin/main', fetch_step['run'])
+        self.assertLess(steps.index(checkout), steps.index(fetch_step))
+        check_step = next(step for step in steps if step.get('name') == 'Scripts and docs checks')
+        self.assertLess(steps.index(fetch_step), steps.index(check_step))
 
     def test_version_tag_publishes_a_release_after_the_image(self):
         root = Path(__file__).resolve().parents[2]
@@ -788,6 +1188,8 @@ class ManualWorkflowTests(unittest.TestCase):
         self.assertEqual(release['name'], 'release')
         self.assertEqual(set(release['on']), {'push', 'workflow_dispatch'})
         self.assertEqual(release['permissions'], {'contents': 'read'})
+        self.assertEqual(release['jobs']['smoke']['runs-on'], 'ubuntu-latest')
+        self.assertEqual(release['jobs']['publish']['runs-on'], 'ubuntu-latest')
         self.assertNotIn('permissions', release['jobs']['smoke'])
         self.assertEqual(release['jobs']['publish']['needs'], ['authorize', 'smoke'])
         self.assertEqual(release['jobs']['publish']['permissions'], {'contents': 'write', 'packages': 'write'})
@@ -986,8 +1388,14 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertIn('needs: [changes, guards, server, web, android, apple, core, runtimes, desktop, scripts]', ci)
         workflow = yaml.load((root / '.github/workflows/desktop-test.yml').read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(set(workflow['jobs']), {'linux', 'macos', 'windows', 'update'})
-        self.assertEqual(workflow['on']['workflow_call'], '')
-        self.assertEqual(workflow['on']['workflow_dispatch'], '')
+        for trigger in ('workflow_call', 'workflow_dispatch'):
+            linux_only = workflow['on'][trigger]['inputs']['linux_only']
+            self.assertEqual(linux_only['type'], 'boolean')
+            self.assertEqual(linux_only['default'], 'false')
+        self.assertNotIn('if', workflow['jobs']['linux'])
+        self.assertIn('!inputs.linux_only', workflow['jobs']['macos']['if'])
+        self.assertIn('!inputs.linux_only', workflow['jobs']['windows']['if'])
+        self.assertIn('!inputs.linux_only', workflow['jobs']['update']['if'])
         text = (root / '.github/workflows/desktop-test.yml').read_text()
         self.assertNotIn('inputs.signed', text)
         self.assertNotIn('CSC_LINK', text)
@@ -1104,9 +1512,9 @@ if [ "$1" = run ]; then exit "$FIXTURE_RUN_STATUS"; fi
 
 class ServerShardBudgetTests(unittest.TestCase):
     def test_isolated_lanes_initialize_ordinary_and_core_budgets(self):
-        cases = [(lane, lane.removeprefix("core-"), "3300" if "managers" in lane else "600", lane.startswith("core-"))
-                 for lane in ("node", "managers", "other", "core-node", "core-managers", "core-other")]
-        for lane, shard, seconds, core in cases:
+        cases = [(core + shard, shard, bool(core)) for core in ("", "core-")
+                 for shard in ("node", "managers", "managers-large", "other")]
+        for lane, shard, core in cases:
             with self.subTest(lane=lane), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 fixtures = root / "fixtures"
@@ -1130,7 +1538,7 @@ class ServerShardBudgetTests(unittest.TestCase):
                 label = f"Server {shard} tests with Postgres" + (", core only" if core else "")
                 steps = [line.split("|", 2) for line in log.read_text().splitlines()]
                 flags = "-mod=readonly -trimpath " + DWARF_OFF + (" -tags=persona_core_only" if core else "")
-                self.assertEqual([step for step in steps if step[0] == label], [[label, seconds, flags]])
+                self.assertEqual([step for step in steps if step[0] == label], [[label, "3300", flags]])
 
 
 def copy_go_trimpath(root):
@@ -1173,7 +1581,8 @@ class ServerTestGoFlagsTests(unittest.TestCase):
     TAG_STEPS = {"Core-only and module-less builds", "Builds without the recording module",
                  "Builds without the speech modules", "Builds without the Lark module",
                  "Builds without the connector modules"}
-    SHARD_STEPS = {f"Server {shard} tests with Postgres" for shard in ("node", "managers", "other")}
+    SHARDS = ("node", "managers", "managers-large", "other")
+    SHARD_STEPS = {f"Server {shard} tests with Postgres" for shard in SHARDS}
     CORE_SHARD_STEPS = {label + ", core only" for label in SHARD_STEPS}
     # The patterns that reach the assistant root package: ./internal/assistant, ./internal/assistant/ and
     # ./internal/assistant/... (it includes the root; only ./internal/assistant/<sub>/... leaves it out), the import
@@ -1205,10 +1614,12 @@ class ServerTestGoFlagsTests(unittest.TestCase):
         fixtures = self.root / "fixtures"
         fixtures.mkdir()
         # The module and standard-extension directories the optional steps look for.
-        for module in ("recording", "voice", "lark"):
+        for module in ("voice", "lark"):
             (self.root / "server/internal/modules" / module).mkdir(parents=True)
         for extension in ("github", "imessage"):
             (self.root / "server/extensions" / extension).mkdir(parents=True)
+        (self.root / "server/internal/modules/all").mkdir(parents=True, exist_ok=True)
+        (self.root / "server/internal/modules/all/recording.go").write_text("package all\n")
         self.environment = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
                                 TMPDIR=str(fixtures), FIXTURE_STEPS=str(self.steps), GOFLAGS="-mod=readonly")
         self.environment.pop("PERSONA_GO_TEST_DWARF", None)
@@ -1236,7 +1647,7 @@ class ServerTestGoFlagsTests(unittest.TestCase):
             if label in self.SHARD_STEPS:
                 self.assertEqual(command.split()[-1], "--vetted")
                 self.assertNotIn("-tags", goflags)
-        for lane in ("node", "managers", "other", "core-node", "core-managers", "core-other", "build"):
+        for lane in (*self.SHARDS, *("core-" + shard for shard in self.SHARDS), "build"):
             with self.subTest(lane=lane):
                 self.assertFalse([label for label, _, command in self.trace(lane) if "--vetted" in command])
                 # scripts/ci/full.sh sets PERSONA_CI_SERVER_VETTED=0 when its server-build lane is not in the run, and
@@ -1246,7 +1657,7 @@ class ServerTestGoFlagsTests(unittest.TestCase):
                                       if "--vetted" in command], value)
                 vetted = [label for label, _, command in self.trace(lane, PERSONA_CI_SERVER_VETTED="1")
                           if "--vetted" in command.split()]
-                self.assertEqual(vetted, [f"Server {lane} tests with Postgres"] if lane in ("node", "managers", "other")
+                self.assertEqual(vetted, [f"Server {lane} tests with Postgres"] if lane in self.SHARDS
                                  else [])
 
     def test_only_the_test_binary_steps_leave_dwarf_out(self):
@@ -1307,8 +1718,8 @@ ci_run_step() {
         result, rows = self.trace("compile")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([row[0] for row in rows],
-                         ["Go formatting", "Server vet", "Server build", "Windows node build and vet"])
-        self.assertEqual([row[1] for row in rows], ["120", "600", "600", "600"])
+                         ["Server vet", "Server build", "Windows node build and vet", "Go formatting"])
+        self.assertEqual([row[1] for row in rows], ["600", "600", "600", "120"])
         self.assertFalse(any("Postgres" in row[0] or "tests with Postgres" in row[0] for row in rows))
 
     def test_build_uses_the_same_four_commands_and_keeps_every_later_step(self):
@@ -1332,6 +1743,74 @@ ci_run_step() {
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("Usage: scripts/ci/server.sh [all|compile|build|", result.stderr)
                 self.assertIn("core-other]", result.stderr)
+
+
+class HubImageFixtureRootTests(unittest.TestCase):
+    """hub-image.sh keeps its bind-mounted Compose fixture on RUNNER_TEMP when set (#50646)."""
+
+    def run_smoke(self, *, runner_temp=None, tmpdir=None):
+        with tempfile.TemporaryDirectory(prefix="hub-image-fixture-") as directory:
+            root = Path(directory)
+            ci_dir = root / "scripts/ci"
+            docker_dir = root / "deploy/docker"
+            ci_dir.mkdir(parents=True)
+            docker_dir.mkdir(parents=True)
+            shutil.copyfile(Path(__file__).with_name("hub-image.sh"), ci_dir / "hub-image.sh")
+            (ci_dir / "common.sh").write_text(
+                'CI_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"\n'
+                'cd "$CI_ROOT"\n'
+                'ci_run() {\n'
+                '  local label="$1"\n'
+                '  if [ "$label" = "Compose hub smoke" ]; then\n'
+                '    printf "%s\\n" "$CI_IMAGE_FIXTURE" > "$FIXTURE_CAPTURE"\n'
+                '    test -f "$CI_IMAGE_FIXTURE/.env"\n'
+                '  fi\n'
+                '}\n'
+            )
+            for name in ("compose.yaml", "extension-seccomp.json", "switch.sh"):
+                (docker_dir / name).write_text("# fixture\n")
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_exe.write(fake_bin / "docker", fake_exe.PYTHON + "raise SystemExit(0)\n")
+            capture = root / "captured-fixture"
+            env = {k: v for k, v in os.environ.items() if k not in ("RUNNER_TEMP", "TMPDIR")}
+            env.update(
+                CI_IMAGE_PREBUILT="1",
+                FIXTURE_CAPTURE=str(capture),
+                PATH=f"{fake_bin}{os.pathsep}{env.get('PATH', '')}",
+            )
+            if runner_temp is not None:
+                env["RUNNER_TEMP"] = str(runner_temp)
+            if tmpdir is not None:
+                env["TMPDIR"] = str(tmpdir)
+            result = subprocess.run(
+                [host_bash.bash(), str(ci_dir / "hub-image.sh"), "smoke"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            fixture = Path(capture.read_text().strip())
+            return fixture, fixture.exists()
+
+    def test_prefers_runner_temp_over_tmpdir_and_cleans_up(self):
+        with tempfile.TemporaryDirectory(prefix="hub-image-runner-") as runner_dir, \
+                tempfile.TemporaryDirectory(prefix="hub-image-tmp-") as tmp_dir:
+            fixture, still_exists = self.run_smoke(runner_temp=runner_dir + "/", tmpdir=tmp_dir)
+            self.assertEqual(fixture.parent.resolve(), Path(runner_dir).resolve())
+            self.assertRegex(fixture.name, r"^persona-ci-image\.")
+            self.assertFalse(still_exists)
+
+    def test_falls_back_to_tmpdir_when_runner_temp_is_unset_or_empty(self):
+        with tempfile.TemporaryDirectory(prefix="hub-image-tmp-") as tmp_dir:
+            for runner_temp in (None, ""):
+                with self.subTest(runner_temp=runner_temp):
+                    fixture, still_exists = self.run_smoke(runner_temp=runner_temp, tmpdir=tmp_dir)
+                    self.assertEqual(fixture.parent.resolve(), Path(tmp_dir).resolve())
+                    self.assertRegex(fixture.name, r"^persona-ci-image\.")
+                    self.assertFalse(still_exists)
 
 
 class RunnerTests(unittest.TestCase):

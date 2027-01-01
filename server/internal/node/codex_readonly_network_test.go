@@ -13,9 +13,16 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -54,7 +61,7 @@ func TestCodexCapabilityMappingCoversUnifiedAndLegacyModes(t *testing.T) {
 			if got := codexModeIsReadOnly(tc.mode); got != tc.readOnly {
 				t.Fatalf("codexModeIsReadOnly(%q) = %v, want %v", tc.mode, got, tc.readOnly)
 			}
-			approval, sandbox := codexPolicy(tc.mode)
+			approval, sandbox := codex.ThreadPolicy(tc.mode)
 			if approval != tc.approval || sandbox != tc.threadSandbox {
 				t.Fatalf("codexPolicy(%q) = (%q, %q), want (%q, %q)", tc.mode, approval, sandbox, tc.approval, tc.threadSandbox)
 			}
@@ -113,7 +120,7 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 		if err := json.Unmarshal(f.sent("turn/start")[0].Params, &turn); err != nil {
 			t.Fatal(err)
 		}
-		approval, _ := codexPolicy(mode)
+		approval, _ := codex.ThreadPolicy(mode)
 		got, _ := json.Marshal(turn["sandboxPolicy"])
 		want, _ := json.Marshal(codexSandboxPolicy(mode, memDir))
 		if turn["approvalPolicy"] != approval || string(got) != string(want) {
@@ -128,13 +135,14 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 				fh := withFakeHub(t, n)
 				cwd := t.TempDir()
 				n.noteModes(testThread, tc.mode, "")
-				p, c, f := newFakeCodex(t, n, cwd)
-				p.id = testThread
-				p.model.Strict, p.model.Source.Role, p.model.Source.Routine = true, "routine", "job"
-				p.codexRoutine = p.model.codexRoutineScope(tc.mode)
-				c.memDir = filepath.Join(cwd, "memory")
+				var job modelExecution
+				job.Strict, job.Source.Role, job.Source.Routine = true, "routine", "job"
+				p, c, f := newFakeCodexOn(t, n, cwd, agentexec.CodexLink{MemDir: filepath.Join(cwd, "memory")}, func(s *procNow) { s.ID = testThread }, func(v *procNow) {
+					v.CodexRoutine = nodeassistant.CodexRoutineScope(job.Execution, tc.mode)
+					v.Model = job
+				})
 				f.results[method] = map[string]any{"thread": map[string]any{"id": testThread}}
-				if err := c.start(context.Background(), testThread, cwd, resume); err != nil {
+				if err := n.openAssistantCodex(context.Background(), c, testThread, cwd, resume); err != nil {
 					t.Fatal(err)
 				}
 				var start struct {
@@ -150,11 +158,11 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 				if start.ApprovalPolicy != tc.approval || start.Sandbox != tc.threadSandbox {
 					t.Fatalf("%s: got %+v, want approval=%q sandbox=%q", method, start, tc.approval, tc.threadSandbox)
 				}
-				if err := c.deliver(context.Background(), "", "research the topic", nil); err != nil {
+				if err := askCodex(context.Background(), n, c, "", "research the topic", nil); err != nil {
 					t.Fatal(err)
 				}
-				checkTurn(t, f, tc.mode, c.memDir)
-				if p.needsRestartFor("workspace") != tc.readOnly || p.needsRestartFor("readonly") == tc.readOnly {
+				checkTurn(t, f, tc.mode, c.StartedWith().MemDir)
+				if p.NeedsRestartFor("workspace") != tc.readOnly || p.NeedsRestartFor("readonly") == tc.readOnly {
 					t.Fatal("incorrect restart decision at routine boundary")
 				}
 				if tc.readOnly && !resume {
@@ -179,7 +187,7 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 					fh.mu.Lock()
 					fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &deny} }
 					fh.mu.Unlock()
-					memFile := filepath.Join(c.memDir, "MEMORY.md")
+					memFile := filepath.Join(c.StartedWith().MemDir, "MEMORY.md")
 					f.push(map[string]any{
 						"method": "item/started",
 						"params": map[string]any{
@@ -192,9 +200,7 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 						},
 					})
 					waitFor(t, "read-only fileChange recorded", func() bool {
-						c.mu.Lock()
-						defer c.mu.Unlock()
-						return len(c.files["fc-ro"]) == 1
+						return len(c.ChangedFiles("fc-ro")) == 1
 					})
 					fcRes := f.request(2, "item/fileChange/requestApproval", map[string]any{
 						"threadId": testThread,
@@ -210,7 +216,7 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 					next = "workspace"
 				}
 				n.noteModes(testThread, next, "")
-				if err := c.deliver(t.Context(), "", "next", nil); err != errAssistantOriginBusy || len(f.sent("turn/start")) != 1 || len(f.sent("turn/steer")) != 0 {
+				if err := askCodex(t.Context(), n, c, "", "next", nil); err != nodeassistant.ErrOriginBusy || len(f.sent("turn/start")) != 1 || len(f.sent("turn/steer")) != 0 {
 					t.Fatalf("stale routine server received a message: %v", err)
 				}
 			}
@@ -223,27 +229,26 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 				n := codexTestNode(t)
 				withFakeHub(t, n)
 				cwd := t.TempDir()
-				p, c, f := newFakeCodex(t, n, cwd)
-				p.origin = originAside
-				n.state.put(p.id, sessionState{Origin: originAside, OriginKnown: true, AppMode: mode, AppModeExplicit: true})
+				p, c, f := newFakeCodex(t, n, cwd, func(v *procNow) { v.Origin = originAside })
+				recordtest.Put(n.state, p.ID(), recordtest.Row{Origin: originAside, OriginKnown: true, AppMode: mode, AppModeExplicit: true})
 				f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread}}
-				if err := c.start(context.Background(), p.id, cwd, false); err != nil {
+				if err := n.openAssistantCodex(context.Background(), c, p.ID(), cwd, false); err != nil {
 					t.Fatal(err)
 				}
 				var start struct{ ApprovalPolicy, Sandbox string }
 				if err := json.Unmarshal(f.sent("thread/start")[0].Params, &start); err != nil {
 					t.Fatal(err)
 				}
-				approval, sandbox := codexPolicy(mode)
+				approval, sandbox := codex.ThreadPolicy(mode)
 				if start.ApprovalPolicy != approval || start.Sandbox != sandbox {
 					t.Fatalf("thread start %+v want %s/%s", start, approval, sandbox)
 				}
 				// The normal startup path persists these settings under the new thread id before its first turn.
-				n.state.put(c.p.id, sessionState{Origin: originAside, OriginKnown: true, AppMode: mode, AppModeExplicit: true})
-				if err := c.deliver(context.Background(), "", "side question", nil); err != nil {
+				recordtest.Put(n.state, p.ID(), recordtest.Row{Origin: originAside, OriginKnown: true, AppMode: mode, AppModeExplicit: true})
+				if err := askCodex(context.Background(), n, c, "", "side question", nil); err != nil {
 					t.Fatal(err)
 				}
-				checkTurn(t, f, mode, c.memDir)
+				checkTurn(t, f, mode, c.StartedWith().MemDir)
 			})
 		}
 	})
@@ -253,11 +258,11 @@ func TestCodexRemoteReadOnlyTurnAppliesNetworkedReadOnlySandbox(t *testing.T) {
 	for _, mode := range []string{proto.ModePlan, "readonly", "read-only"} {
 		t.Run(mode, func(t *testing.T) {
 			n, _, f, _, id := codexRemoteAskFixture(t)
-			n.state.put(id, sessionState{AppMode: mode})
-			if err := n.sendCodex(t.Context(), id, "inspect the docs", nil); err != nil {
+			recordtest.Put(n.state, id, recordtest.Row{AppMode: mode})
+			if err := n.codexPool.Send(t.Context(), id, "inspect the docs", nil); err != nil {
 				t.Fatal(err)
 			}
-			turns := f.sent("turn/start")
+			turns := f.Sent("turn/start")
 			if len(turns) != 1 {
 				t.Fatalf("turn/start count = %d, want 1", len(turns))
 			}
@@ -273,11 +278,11 @@ func TestCodexRemoteReadOnlyTurnAppliesNetworkedReadOnlySandbox(t *testing.T) {
 
 	t.Run("non-readonly remote session keeps default turn parameters", func(t *testing.T) {
 		n, _, f, _, id := codexRemoteAskFixture(t)
-		n.state.put(id, sessionState{AppMode: proto.ModeDefault})
-		if err := n.sendCodex(t.Context(), id, "regular turn", nil); err != nil {
+		recordtest.Put(n.state, id, recordtest.Row{AppMode: proto.ModeDefault})
+		if err := n.codexPool.Send(t.Context(), id, "regular turn", nil); err != nil {
 			t.Fatal(err)
 		}
-		turns := f.sent("turn/start")
+		turns := f.Sent("turn/start")
 		if len(turns) != 1 {
 			t.Fatalf("turn/start count = %d, want 1", len(turns))
 		}
@@ -291,29 +296,27 @@ func TestCodexRemoteReadOnlyTurnAppliesNetworkedReadOnlySandbox(t *testing.T) {
 
 	t.Run("plan revision keeps networked readonly sandbox", func(t *testing.T) {
 		n, hub, f, c, id := codexRemoteAskFixture(t)
-		n.state.put(id, sessionState{AppMode: proto.ModePlan, PlanThen: proto.ModeDefault})
+		recordtest.Put(n.state, id, recordtest.Row{AppMode: proto.ModePlan, PlanThen: proto.ModeDefault})
 		no := false
 		answers := make(chan proto.Resolution, 1)
 		t.Cleanup(func() { close(answers) })
 		hub.mu.Lock()
 		hub.answer = func(proto.Interaction) proto.Resolution { return <-answers }
 		hub.mu.Unlock()
-		f.mu.Lock()
-		f.response = func(method string, p map[string]any) (any, bool) {
+		f.Mu.Lock()
+		f.Response = func(method string, p map[string]any) (any, bool) {
 			if method == "thread/read" && p["includeTurns"] == true {
 				return codexRemotePlanRead("idle", "planning"), true
 			}
 			return nil, false
 		}
-		f.mu.Unlock()
+		f.Mu.Unlock()
 		codexRemotePendingPlan(t, c, hub)
 		answers <- proto.Resolution{Approve: &no, Feedback: "Dig deeper before proposing edits."}
 		waitFor(t, "plan revision turn", func() bool {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			return f.count("turn/start") == 1 && !c.threads[remoteRaw].startingPersonaTurn
+			return f.Count("turn/start") == 1 && c.LoadedThreads()[remoteRaw].Turn() != ""
 		})
-		turn := f.sent("turn/start")[0]
+		turn := f.Sent("turn/start")[0]
 		sb, ok := turn["sandboxPolicy"].(map[string]any)
 		if turn["approvalPolicy"] != "never" || !ok || sb["type"] != "readOnly" || sb["networkAccess"] != true {
 			t.Fatalf("plan revision turn lost networked readonly sandbox: %v", turn)
@@ -355,20 +358,23 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 			t.Skip("Windows read-only tools require a standalone Codex process")
 		}
 		n, _, cwd, rf, endpoint := codexStartSettingsFixture(t)
-		rf.mu.Lock()
-		rf.response = func(method string, p map[string]any) (any, bool) {
+		rf.Mu.Lock()
+		rf.Response = func(method string, p map[string]any) (any, bool) {
 			if method == "mcpServerStatus/list" {
 				return map[string]any{"data": []any{map[string]any{"name": "persona_reports", "runtimeStatus": "connected", "tools": map[string]any{"report_to_supervisor": map[string]any{}, "todo_decisions": map[string]any{}, "todo_repositories_get": map[string]any{}}}}}, true
 			}
 			if method != "thread/start" {
 				return nil, false
 			}
-			if !codexStartHasReadOnlyNetworkConfig(p) {
+			cfg, _ := p["config"].(map[string]any)
+			mode, _ := cfg["sandbox_mode"].(string)
+			profile, _ := cfg["default_permissions"].(string)
+			if !codex.StartHasReadOnlyNetworkConfig(mode, profile) {
 				return map[string]any{"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low", "sandbox": map[string]any{"type": "workspaceWrite"}, "approvalPolicy": "never"}, true
 			}
 			return map[string]any{"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low", "sandbox": map[string]any{"type": "readOnly", "networkAccess": true}, "approvalPolicy": "never"}, true
 		}
-		rf.mu.Unlock()
+		rf.Mu.Unlock()
 
 		argv, err := n.codexReadonlyArgs("codex", []string{"codex"}, proto.ModePlan)
 		if err != nil {
@@ -379,10 +385,10 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s.SessionID != remoteRaw || s.CodexRoute != codexRouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
+		if s.SessionID != remoteRaw || s.CodexRoute != codexdaemon.RouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
 			t.Fatalf("prepared readonly start fell back or misrouted: session=%+v argv=%q", s, ran)
 		}
-		starts := rf.sent("thread/start")
+		starts := rf.Sent("thread/start")
 		if len(starts) != 1 {
 			t.Fatalf("thread/start count = %d, want 1", len(starts))
 		}
@@ -391,14 +397,14 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 		}
 		cfg, _ := starts[0]["config"].(map[string]any)
 		perms, _ := cfg["permissions"].(map[string]any)
-		prof, _ := perms[codexReadOnlyNetworkProfile].(map[string]any)
+		prof, _ := perms[codex.ReadOnlyNetworkProfile].(map[string]any)
 		netCfg, _ := prof["network"].(map[string]any)
 		if cfg["model_reasoning_effort"] != "low" || cfg["sandbox_mode"] != "read-only" ||
-			cfg["default_permissions"] != codexReadOnlyNetworkProfile ||
+			cfg["default_permissions"] != codex.ReadOnlyNetworkProfile ||
 			prof["extends"] != ":read-only" || netCfg["enabled"] != true {
 			t.Fatalf("thread/start config lost effort or readonly network profile: %v", cfg)
 		}
-		turns := rf.sent("turn/start")
+		turns := rf.Sent("turn/start")
 		if len(turns) != 1 {
 			t.Fatalf("turn 1 turn/start count = %d, want 1", len(turns))
 		}
@@ -409,7 +415,7 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 		if _, hasRoots := sb["writableRoots"]; hasRoots {
 			t.Fatalf("turn 1 leaked writableRoots: %v", sb)
 		}
-		if st, _ := n.state.get(s.SessionID); st.AppMode != proto.ModePlan {
+		if st, _ := recordtest.Get(n.state, s.SessionID); st.AppMode != proto.ModePlan {
 			t.Fatalf("persisted AppMode = %q, want %q", st.AppMode, proto.ModePlan)
 		}
 		env, _ := cfg["mcp_servers.persona_reports.env"].(map[string]any)
@@ -422,58 +428,27 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 				t.Fatalf("prepared reporting approval_mode for %s: %v", name, cfg)
 			}
 		}
-		if g, ok := n.readonlyRegistry().Grant(tok); !ok || g.Session() != s.SessionID || g.Pane() != "w1:p2" {
+		if g, ok := n.readonlyReports.Make().Grant(tok); !ok || g.Session() != s.SessionID || g.Pane() != "w1:p2" {
 			t.Fatalf("prepared thread grant = %+v ok=%v", g, ok)
 		}
 	})
 	t.Run("prepared reporting rejection revokes", func(t *testing.T) {
 		n, _, cwd, rf, endpoint := codexStartSettingsFixture(t)
-		if _, err := n.prepareCodexEffort(t.Context(), n.defaultHost().(host.Launcher), []string{"codex", "--remote", endpoint}, cwd, modelExecution{Model: "example"}, "synthetic-token"); err == nil || err.Error() != "Codex read-only reporting channel cannot be attached to an explicit --remote app-server" {
+		if _, err := n.codexPool.PrepareEffort(t.Context(), n.defaultHost().(host.Launcher), []string{"codex", "--remote", endpoint}, cwd, modelswitch.Execution{Model: "example"}, readonlyreport.NewChannel("synthetic-token"), n, codexPaneEnv(n.defaultHost().(host.Launcher))); err == nil || err.Error() != "Codex read-only reporting channel cannot be attached to an explicit --remote app-server" {
 			t.Fatalf("remote reporting guard = %v", err)
 		}
-		rf.mu.Lock()
-		rf.reject, rf.rejectCode = "thread/start", -32602
-		rf.mu.Unlock()
+		rf.Mu.Lock()
+		rf.Reject, rf.RejectCode = "thread/start", -32602
+		rf.Mu.Unlock()
 		argv, err := n.codexReadonlyArgs("codex", []string{"codex"}, proto.ModePlan)
 		mustNoErr(t, err)
 		_, err = n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", argv, modelExecution{Model: "example"}, "", "w1", "", proto.ModePlan)
 		var coded *rpc.Error
-		if !errors.As(err, &coded) || coded.Code != codeReadonlyReportChannel {
+		if !errors.As(err, &coded) || coded.Code != readonlyreport.ChannelCode {
 			t.Fatalf("thread/start rejection = %v", err)
 		}
-		if n.readonlyRegistry().Len() != 0 {
-			t.Fatalf("rejected start kept %d grants", n.readonlyRegistry().Len())
-		}
-	})
-
-	t.Run("codexStartParams and codexStartPreservesWriteAccess stay fail-closed", func(t *testing.T) {
-		roArgv := append([]string{"codex"}, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...)
-		params, _ := codexStartParams(roArgv, "/workspace", modelExecution{})
-		if params == nil || !codexStartHasReadOnlyNetworkConfig(params) || params["sandbox"] != nil || params["approvalPolicy"] != "never" {
-			t.Fatalf("codexStartParams(roArgv) = %v", params)
-		}
-		if !shouldPrepareCodexThread(roArgv, "/workspace", modelExecution{}, false) {
-			t.Fatal("shouldPrepareCodexThread returned false for readonly network args")
-		}
-		if !codexStartPreservesWriteAccess(params, json.RawMessage(`{"type":"readOnly","networkAccess":true}`)) {
-			t.Fatal("readOnly+networkAccess=true was rejected")
-		}
-		if !codexStartPreservesWriteAccess(params, json.RawMessage(`{"type":"readOnly","networkAccess":false}`)) {
-			t.Fatal("older app-server readOnly reply was rejected (turn/start still enforces networkAccess=true)")
-		}
-		for _, bad := range []string{`{"type":"workspaceWrite"}`, `{"type":"dangerFullAccess"}`} {
-			if codexStartPreservesWriteAccess(params, json.RawMessage(bad)) {
-				t.Fatalf("writable reply %s passed readonly verification", bad)
-			}
-		}
-		for _, badArgv := range [][]string{
-			{"codex", "-c", codex.ReadOnlySandboxConfig},
-			{"codex", "-c", `sandbox_mode="danger-full-access"`},
-			append(slices.Clone(roArgv), "--sandbox", "read-only"),
-		} {
-			if got, _ := codexStartParams(badArgv, "/workspace", modelExecution{}); got != nil {
-				t.Fatalf("codexStartParams unexpectedly accepted %q: %v", badArgv, got)
-			}
+		if n.readonlyReports.Make().Len() != 0 {
+			t.Fatalf("rejected start kept %d grants", n.readonlyReports.Make().Len())
 		}
 	})
 

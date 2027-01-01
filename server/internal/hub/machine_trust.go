@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
 	"github.com/nwverse/persona/server/internal/hub/machineremove"
@@ -214,7 +215,7 @@ func (h *Hub) notifyManagersRevoke(ctx context.Context, id wireids.MachineID, ui
 	h.pushDevicesConfigForce()
 }
 
-func (h *Hub) syncCenterMachineRevocations(rec *hubRecord) {
+func (h *Hub) syncCenterMachineRevocations(rec *federation.Record) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	machineremove.SyncFromCenter(ctx, revokePort{h}, rec.Epoch, rec.Rev, rec.RevokedEntries, rec.RevokedMachines, rec.RevokedNodeUIDs)
@@ -472,7 +473,7 @@ func (h *Hub) expirePending(ctx context.Context, now time.Time) {
 	for _, id := range due {
 		// Rejecting a computer writes the trust rows; its audit, and hub.json's machine entry: left
 		// for a later sweep while a snapshot pauses writes or the hub is in DR quarantine (admin.go).
-		if h.drQuarantined() || !h.quiesce.begin() {
+		if h.admin.dr.Quarantined() || !h.quiesce.begin() {
 			return
 		}
 		err := h.rejectMachine(ctx, id, "hub", "expire")

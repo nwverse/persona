@@ -192,7 +192,7 @@ func TestAgentSessionArchiveValidation(t *testing.T) {
 	if w := archiveRequest(ft.s, "unknown", "codex-session", roleFull, true); w.Code != 404 {
 		t.Fatalf("unknown machine: %d", w.Code)
 	}
-	machine, ok := ft.s.fleetMachine("mac")
+	machine, ok := ft.s.fleetMachineByID("mac", false)
 	if !ok {
 		t.Fatal("missing fixture machine")
 	}
@@ -216,7 +216,7 @@ func TestAgentSessionArchiveValidation(t *testing.T) {
 		row  proto.Session
 		want int
 	}{
-		{proto.Session{SessionID: "assistant", Agent: "claude", Cwd: machine.assistantCwd()}, 400},
+		{proto.Session{SessionID: "assistant", Agent: "claude", Cwd: machine.AssistantCwd()}, 400},
 		// every runtime archives the same way (a manager-owned record): pi, opencode, DSH, a Codex App thread…
 		{proto.Session{SessionID: "pi", Agent: "pi", SourceKind: "runtime", Status: proto.StatusIdle}, 200},
 		{proto.Session{SessionID: "opencode", Agent: "opencode", Status: proto.StatusDone}, 200},
@@ -408,7 +408,7 @@ func TestArchivedSessionIsAtLeastRead(t *testing.T) {
 	if seenAt := seen[[2]string{"mac", "codex-unread"}]; seenAt.Before(turnAt) {
 		t.Fatalf("seen_at = %v, want >= %v", seenAt, turnAt)
 	}
-	if eng := ft.s.engagementSnapshot(context.Background())[[2]string{"mac", "codex-unread"}]; eng.OpenEMA != 0 || !eng.LastOpenedAt.IsZero() {
+	if eng := ft.s.fleet.list.HighlightActivity(context.Background(), activityHost{ft.s})[[2]string{"mac", "codex-unread"}]; eng.OpenEMA != 0 || !eng.LastOpenedAt.IsZero() {
 		t.Fatalf("archiving fabricated engagement: %+v", eng)
 	}
 	// Unarchiving without new activity stays read across restart; a newer turn becomes unread again.
@@ -417,7 +417,7 @@ func TestArchivedSessionIsAtLeastRead(t *testing.T) {
 	}
 	restarted := newFleetTest(t)
 	restarted.s.setStore(func() Store { return ft.st })
-	restarted.s.loadSeen(context.Background())
+	restarted.s.fleet.list.LoadSeen(context.Background(), activityHost{restarted.s})
 	restarted.d.setSessions("mac", []proto.Session{row})
 	if got := restarted.s.decorated("mac"); len(got) != 1 || got[0].State != proto.StateIdle {
 		t.Fatalf("unarchived session reverted to unread: %+v", got)
@@ -428,9 +428,9 @@ func TestArchivedSessionIsAtLeastRead(t *testing.T) {
 		t.Fatalf("newer turn did not become unread: %+v", got)
 	}
 	// Archiving an assistant conversation also records durable seen_at.
-	ft.s.afterConversationArchived(context.Background(), "mac", "conv-1")
+	ft.s.archive().Archived(context.Background(), "mac", "conv-1")
 	if st, _ := ft.st.SeenTimes(context.Background()); st[[2]string{"mac", "conv-1"}].IsZero() {
-		t.Fatal("afterConversationArchived did not record seen_at")
+		t.Fatal("Archived did not record seen_at")
 	}
 	// A downstream-archived node row (Archived=true, no Persona archive record) never keeps AwaitsReply or UnseenResult.
 	ft2 := newFleetTest(t)

@@ -50,6 +50,7 @@ final class DemoHub {
     /// When the demo started: the metrics' made-up events (a build, a machine away) sit relative to it.
     private var start = Date.now
     private var loaded = false
+    private var annualReviewSeenYear = 0
     private var sockets: [WeakSocket] = []
     private var made = 0
 
@@ -73,6 +74,7 @@ final class DemoHub {
     /// Back to the data as shipped (entering Demo Mode again starts over).
     func reset() {
         loaded = false
+        annualReviewSeenYear = 0
         modelBindings = [:]
         providers.reset()
         sockets = []
@@ -393,6 +395,7 @@ final class DemoHub {
         case ["usage", "hours"]: return usageHours(min(max(Int(q["days"] ?? "") ?? 7, 1), 7))
         case ["usage", "projects"]: return ["usage": .object(Self.usageProjects())]
         case ["usage", "projects", "detail"]: return usageProjectDetail(q["key"] ?? "")
+        case ["usage", "annual-review"]: return usageAnnualReview(yearParam: q["year"])
         case ["interactions"]: return ["interactions": .array(interactions)]
         case ["interactions", "history"]: return ["interactions": .array([])]
         case ["auth", "tokens"]: return ["tokens": .array(tokens), "current": "dev_phone"]
@@ -456,6 +459,9 @@ final class DemoHub {
                 return data["dirs"] ?? .object([:])
             case "claude-settings", "codex-settings", "agy-settings": return ["settings": .array([])]
             case "claude-dirs": return claudeDirsState(id)
+            case "live-replies":
+                return ["on": .bool(liveReplies[id] ?? true),
+                        "engines": .object(["claude": .bool(liveReplies[id] ?? true), "agy": .bool(liveReplies[id] ?? true)])]
             case "claude-live-replies": return ["on": .bool(liveReplies[id] ?? true)]
             default: throw notFound()
             }
@@ -590,12 +596,37 @@ final class DemoHub {
             modelBindings[id] = ["override": .object(binding), "revision": .number(Double((purpose["revision"]?.int ?? 0) + 1))]
             return try get(p, [:])
         }
-        if p == ["assistant"], method == "PUT", body.object?.count == 1,
-           let mode = body["default_permission_mode"]?.string {
-            var assistant = data["assistant"]?.object ?? [:]
-            assistant["default_permission_mode"] = .string(mode)
-            data["assistant"] = .object(assistant)
-            return try get(p, [:])
+        if p == ["assistant"], method == "PUT", let obj = body.object {
+            if obj.count == 1, let mode = obj["default_permission_mode"]?.string {
+                var assistant = data["assistant"]?.object ?? [:]
+                assistant["default_permission_mode"] = .string(mode)
+                data["assistant"] = .object(assistant)
+                return try get(p, [:])
+            }
+            if let rawTier = obj["permission_tier"]?.string,
+               obj.keys.allSatisfy({ $0 == "permission_tier" || $0 == "confirm_autonomous" }) {
+                let tier = UnifiedPermissionTier.normalize(rawTier)
+                if tier.requiresOwnerConfirmation && obj["confirm_autonomous"]?.bool != true {
+                    throw APIError(status: 400, message: String(localized: "Enabling Full access requires explicit confirmation. [Agent Permissions]"),
+                                   fields: ["code": "full_access_confirmation_required"])
+                }
+                var assistant = data["assistant"]?.object ?? [:]
+                assistant["permission_tier"] = .string(tier.rawValue)
+                assistant["permission_tier_explicit"] = .bool(true)
+                assistant["permission_tiers"] = .array(UnifiedPermissionTier.canonicalOrder.map { .string($0.rawValue) })
+                assistant["default_permission_mode"] = .string(tier.rawValue)
+                assistant["orchestration_policy"] = .string(tier == .bypassPermissions ? "autonomous" : "guided")
+                assistant["auto_approve_reversible_settings"] = .bool(tier == .auto || tier == .bypassPermissions)
+                assistant["park_watch_auto_approve"] = .bool(tier == .bypassPermissions)
+                data["assistant"] = .object(assistant)
+                return try get(p, [:])
+            }
+            if obj.count == 1, let explain = obj["approval_plain_explain"]?.bool {
+                var assistant = data["assistant"]?.object ?? [:]
+                assistant["approval_plain_explain"] = .bool(explain)
+                data["assistant"] = .object(assistant)
+                return try get(p, [:])
+            }
         }
         if let answer = try providers.change(method, p, body) { return answer }
         switch p {
@@ -633,6 +664,10 @@ final class DemoHub {
         case ["pins"]:
             pins = body
             return pins
+        case ["usage", "annual-review", "seen"] where method == "PUT":
+            let requested = body["year"]?.int ?? AnnualReviewWindow.candidateYear(date: .now)
+            annualReviewSeenYear = max(annualReviewSeenYear, requested)
+            return ["seen_year": .number(Double(annualReviewSeenYear))]
         case ["mutes"]:
             mutes = body
             return mutes
@@ -714,6 +749,28 @@ final class DemoHub {
             return ["ok": true]
         case ("assistant", 4) where p[1] == "tasks": throw refuse() // Run Now
         case ("assistant", 4) where p[1] == "conversations" && p[3] == "pin" && (method == "POST" || method == "DELETE"):
+            #if DEBUG
+            if UserDefaults.standard.bool(forKey: "showSampleOrthogonalPins"),
+               case .object(var assistant) = data["assistant"] {
+                let id = p[2]
+                let machineID = assistant["machine_id"]?.string ?? "server"
+                var pins = assistant["pinned_conversations"]?.array ?? []
+                let wasPinned = pins.contains { $0["conversation_id"]?.string == id }
+                if method == "POST" {
+                    if !wasPinned {
+                        pins.insert(.object(["conversation_id": .string(id), "machine_id": .string(machineID)]), at: 0)
+                    }
+                    assistant["pinned_conversations"] = .array(pins)
+                    data["assistant"] = .object(assistant)
+                    return ["conversation_id": .string(id), "pinned": .bool(true), "changed": .bool(!wasPinned)]
+                } else {
+                    pins.removeAll { $0["conversation_id"]?.string == id }
+                    assistant["pinned_conversations"] = .array(pins)
+                    data["assistant"] = .object(assistant)
+                    return ["conversation_id": .string(id), "pinned": .bool(false), "changed": .bool(wasPinned)]
+                }
+            }
+            #endif
             throw refuse()
         case ("assistant", 4) where p[1] == "directions" && p[3] == "end-and-pin" && method == "POST":
             throw refuse()
@@ -774,6 +831,11 @@ final class DemoHub {
                 return .object(o)
             }
             return ["ok": true]
+        case ("machines", 3) where p[2] == "live-replies" && method == "PUT":
+            guard let on = body["on"]?.bool else { throw refuse() }
+            liveReplies[p[1]] = on
+            return ["on": .bool(on),
+                    "engines": .object(["claude": .bool(on), "agy": .bool(on)])]
         case ("machines", 3) where p[2] == "claude-live-replies" && method == "PUT":
             guard let on = body["on"]?.bool else { throw refuse() }
             liveReplies[p[1]] = on
@@ -1307,6 +1369,129 @@ final class DemoHub {
             return .object(o)
         }
         return ["usage": ["zone": .string(TimeZone.current.identifier), "days": .array(days), "stored": true]]
+    }
+
+    /// GET /api/v1/usage/annual-review: realistic year-in-review sample matching the server wire contract (#50668).
+    /// Always reports an active review window in Demo Mode so previews and DemoHub tests stay deterministic year-round.
+    private func usageAnnualReview(yearParam: String?) -> JSONValue {
+        let now = Date.now
+        let cal = Calendar.current
+        let candidateYear = AnnualReviewWindow.candidateYear(date: now, calendar: cal)
+        let year = yearParam.flatMap(Int.init) ?? candidateYear
+        let inWindow = true
+        let windowYear = candidateYear
+        let windowStart = String(format: "%04d-12-20", candidateYear)
+        let windowEnd = String(format: "%04d-01-10", candidateYear + 1)
+        let seen = annualReviewSeenYear >= year
+        let shouldAutoShow = inWindow && year == windowYear && !seen
+
+        func reviewTokens(total: Int64) -> [String: JSONValue] {
+            let input = Int64((Double(total) * 0.11).rounded())
+            let output = Int64((Double(total) * 0.08).rounded())
+            let cacheWrite = Int64((Double(total) * 0.06).rounded())
+            let cacheRead = max(total - input - output - cacheWrite, 0)
+            return [
+                "total_tokens": .number(Double(total)),
+                "input": .number(Double(input)),
+                "output": .number(Double(output)),
+                "cache_read": .number(Double(cacheRead)),
+                "cache_write": .number(Double(cacheWrite)),
+            ]
+        }
+
+        let monthTotals: [Int64] = [
+            14_200_000, 16_800_000, 22_400_000, 25_100_000,
+            29_600_000, 27_900_000, 34_800_000, 38_200_000,
+            41_500_000, 56_400_000, 48_900_000, 44_200_000,
+        ]
+        let totalSum = monthTotals.reduce(0, +)
+        let totalInput = Int64((Double(totalSum) * 0.11).rounded())
+        let totalOutput = Int64((Double(totalSum) * 0.08).rounded())
+        let totalCacheWrite = Int64((Double(totalSum) * 0.06).rounded())
+        let totalCacheRead = max(totalSum - totalInput - totalOutput - totalCacheWrite, 0)
+
+        let months: [JSONValue] = monthTotals.enumerated().map { idx, count in
+            var obj = reviewTokens(total: count)
+            obj["month"] = .number(Double(idx + 1))
+            return .object(obj)
+        }
+        var peakObj = reviewTokens(total: 8_420_000)
+        peakObj["date"] = .string(String(format: "%04d-10-14", year))
+
+        let agentMix: [(String, Double)] = [("claude", 0.62), ("codex", 0.27), ("pi", 0.11)]
+        let agents: [JSONValue] = agentMix.map { name, share in
+            var obj = reviewTokens(total: Int64((Double(totalSum) * share).rounded()))
+            obj["agent"] = .string(name)
+            return .object(obj)
+        }
+
+        let machineEntries: [(String, String, Double)] = [
+            ("studio", "Mac Studio", 0.54),
+            ("macbook", "MacBook Pro", 0.31),
+            ("server", "Home Server", 0.15),
+        ]
+        let demoMachines: [JSONValue] = machineEntries.map { id, fallbackName, share in
+            let resolved = machines.first(where: { $0["id"]?.string == id })?["name"]?.string ?? fallbackName
+            var obj = reviewTokens(total: Int64((Double(totalSum) * share).rounded()))
+            obj["id"] = .string(id)
+            obj["name"] = .string(resolved)
+            return .object(obj)
+        }
+
+        let modelMix: [(String, Double)] = [
+            ("claude-opus-4-6", 0.44),
+            ("claude-sonnet-4-6", 0.24),
+            ("gpt-5.4", 0.21),
+            ("gemini-3.0-pro", 0.11),
+        ]
+        let models: [JSONValue] = modelMix.map { name, share in
+            var obj = reviewTokens(total: Int64((Double(totalSum) * share).rounded()))
+            obj["model"] = .string(name)
+            return .object(obj)
+        }
+
+        let projectMix: [(String, String, String, Double)] = [
+            ("repo:example/persona", "repo", "example/persona", 0.39),
+            ("repo:example/handbook", "repo", "example/handbook", 0.24),
+            ("assistant", "assistant", "", 0.19),
+            ("folder:notes", "folder", "notes", 0.18),
+        ]
+        let projects: [JSONValue] = projectMix.map { key, kind, name, share in
+            var obj = reviewTokens(total: Int64((Double(totalSum) * share).rounded()))
+            obj["key"] = .string(key)
+            obj["kind"] = .string(kind)
+            obj["name"] = .string(name)
+            return .object(obj)
+        }
+
+        return [
+            "year": .number(Double(year)),
+            "zone": .string(TimeZone.current.identifier),
+            "stored": true,
+            "in_window": .bool(inWindow),
+            "window_year": .number(Double(windowYear)),
+            "window_start": .string(windowStart),
+            "window_end": .string(windowEnd),
+            "seen": .bool(seen),
+            "seen_year": .number(Double(annualReviewSeenYear)),
+            "should_auto_show": .bool(shouldAutoShow),
+            "total": [
+                "in": .number(Double(totalInput)),
+                "out": .number(Double(totalOutput)),
+                "cache_read": .number(Double(totalCacheRead)),
+                "cache_write": .number(Double(totalCacheWrite)),
+                "req": .number(4820),
+            ],
+            "total_tokens": .number(Double(totalSum)),
+            "active_days": .number(246),
+            "longest_streak_days": .number(34),
+            "peak_day": .object(peakObj),
+            "months": .array(months),
+            "agents": .array(agents),
+            "machines": .array(demoMachines),
+            "models": .array(models),
+            "projects": .array(projects),
+        ]
     }
 
     /// GET /api/v1/usage/hours: the last n days by the hour (busy afternoons and evenings), each computer's share.

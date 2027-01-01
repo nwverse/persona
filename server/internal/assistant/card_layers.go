@@ -5,6 +5,7 @@ import (
 	"context"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy/cardledger"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -28,16 +29,16 @@ const (
 	cardCatCount        = 8
 )
 
-// The sources: one constant per code point that pushes to the owner. Each has its kind in cardCategories, and the
 const (
 	cardSecretForm         = "secret_form"        // the manager's own secret or form card (secret_run, secret_store, secret_handoff)
 	cardAgentSecretForm    = "agent_secret_form"  // an Agent's card asking for a password, fields or an MCP form (elicitation)
-	cardConfirmOutbound    = "confirm_outbound"   // health.go confirmOutbound: a conversation hands sensitive words to another Agent
+	cardConfirmOutbound    = "confirm_outbound"   // outboundonce.Gate: a conversation hands sensitive words to another Agent
 	cardOutboundWrite      = "outbound_write"     // a connector's write the gate left to the owner (mail_send, a chat message, a comment)
 	cardLeaderNeedsUser    = "leader_needs_user"  // a task waited on the owner (needs_user); before decision rights it was pushed straight to them, kept for the history it counts
 	cardDecision           = "decision"           // todo_ask.go pushDecision: legacy/fallback decision source kept for historical rows
 	cardTodoRemind         = "todo_remind"        // todo_plan.go: a reminder the owner set
 	cardHealthWater        = "health_water"       // health_water.go: the water reminders the owner switched on
+	cardHealthClaim        = "health_claim"       // service_run.go, healthtell.TellToClaim: Health needs its extension after an upgrade
 	cardPageAlert          = "page_alert"         // views/pages_alert.go: a watch page's alert rule newly tripped
 	cardExternalWatch      = "external_watch"     // inbox_external_watch.go: a deterministic external watch rule matched
 	cardMinutesReady       = "minutes_ready"      // kb_minutes.go: a recording's minutes
@@ -86,6 +87,7 @@ const (
 	cardKBOutage           = "kb_outage"                         // knowledge_wire.go: a prolonged knowledge base outage
 	cardSpendingCap        = platform.CardSourceSpendingCap      // models/spending_cap.go: global spending-cap threshold crossed (#32095)
 	cardTerminalCooldown   = platform.CardSourceTerminalCooldown // models/terminal_cooldown_notify.go: opt-in terminal model cooldown alert (#32524)
+	cardTerminalReview     = platform.CardSourceTerminalReview   // models/launcher_terminal_review_notice.go: Codex hooks need the owner's review
 	cardExternalReceipt    = "external_receipt"                  // push_delivery_followup.go: deterministic receipt for an owner-resolved outward-write approval
 	cardLarkUndelivered    = "lark_undelivered"                  // lark_chat.go: an inbound Lark message could not be delivered
 	cardUntagged           = "untagged"                          // a push no source was named for
@@ -99,23 +101,22 @@ const (
 	cardAskEscalatedOutward      = "ask_escalated_outward"      // ask_route.go: ask_escalate with why_owner visible_to_others
 	cardAskEscalatedIrreversible = "ask_escalated_irreversible" // ask_route.go: ask_escalate with why_owner irreversible
 	// Producer-stamped decision-class sources (untagged legacy sources above stay category 0).
-	cardHealthTellFailed     = platform.CardSourceHealthTellFailed // health.go: isolated Health track unconfirmed failure; owner must inspect in person
-	cardSettingsDirection    = "settings_direction"                // persona_settings: goals, direction, delivery bar or autonomy rules
-	cardSettingsOwnerKnows   = "settings_owner_knows"              // persona_settings: personal facts, triage rules, notification or privacy preferences
-	cardSettingsOutward      = "settings_outward"                  // persona_settings: outward identity or reply-relay settings
-	cardSettingsMoney        = "settings_money"                    // persona_settings: launcher, model or subscription tier selection
-	cardSettingsIrreversible = "settings_irreversible"             // persona_settings: data retention, module disable or mail account removal
-	cardSettingsInPerson     = "settings_in_person"                // persona_settings: password or secret form typed by the owner on the phone
-	cardOwnerDirection       = "owner_direction"                   // trusted server-produced owner decision card: goals and direction
-	cardOwnerKnows           = "owner_knows"                       // trusted server-produced owner decision card: only the owner knows
-	cardOwnerMoney           = "owner_money"                       // trusted server-produced owner decision card: money
-	cardOwnerIrreversible    = "owner_irreversible"                // trusted server-produced owner decision card: irreversible, never said
-	cardOwnerInPerson        = "owner_in_person"                   // trusted server-produced owner decision card: only the owner in person
-	cardOwnerTurnQuestion    = "owner_turn_question"               // an Agent's question in a turn the owner started, with no task supervising the session
-	cardAgentCardsToOwner    = "agent_cards_to_owner"              // ask_owner.go: owner switched on "Agents' cards come straight to me" (#20354)
+	cardSettingsDirection    = "settings_direction"    // persona_settings: goals, direction, delivery bar or autonomy rules
+	cardSettingsOwnerKnows   = "settings_owner_knows"  // persona_settings: personal facts, triage rules, notification or privacy preferences
+	cardSettingsOutward      = "settings_outward"      // persona_settings: outward identity or reply-relay settings
+	cardSettingsMoney        = "settings_money"        // persona_settings: launcher, model or subscription tier selection
+	cardSettingsIrreversible = "settings_irreversible" // persona_settings: data retention, module disable or mail account removal
+	cardSettingsInPerson     = "settings_in_person"    // persona_settings: password or secret form typed by the owner on the phone
+	cardOwnerDirection       = "owner_direction"       // trusted server-produced owner decision card: goals and direction
+	cardOwnerKnows           = "owner_knows"           // trusted server-produced owner decision card: only the owner knows
+	cardOwnerMoney           = "owner_money"           // trusted server-produced owner decision card: money
+	cardOwnerIrreversible    = "owner_irreversible"    // trusted server-produced owner decision card: irreversible, never said
+	cardOwnerInPerson        = "owner_in_person"       // trusted server-produced owner decision card: only the owner in person
+	cardOwnerTurnQuestion    = "owner_turn_question"   // an Agent's question in a turn the owner started, with no task supervising the session
+	cardAgentCardsToOwner    = "agent_cards_to_owner"  // ask_owner.go: owner switched on "Agents' cards come straight to me" (#20354)
 )
 
-// cardCategories is the pure source-to-bucket table in cardpolicy (kinds 1-6 owner decisions, 7 alerts/reminders, 0 none);
+// Every push source is a constant above. cardCategories is its pure source-to-bucket table (kinds 1-6 decisions, 7 alerts/reminders, 0 none);
 var cardCategories = cardpolicy.CategoryTable
 
 // cardCategoryOf is source's kind, 0 for none of the six or a source the table does not know.
@@ -322,14 +323,14 @@ func (s *Service) reportCardLedger(ctx context.Context, now time.Time) {
 	if u := unattendedReport(s.unattendedBySupervisor(ctx, s.unattendedHandedOut())); u != "" {
 		text = strings.TrimSpace(text + "\n\n" + u)
 	}
-	if sc := s.selfCheckReportText(ctx, now); sc != "" {
+	if sc := s.selfCheck().ReportText(ctx, now); sc != "" {
 		text = strings.TrimSpace(text + "\n\n" + sc)
 	}
 	if text != "" {
 		if main == "" {
 			return // nobody to tell yet: tried again on the next tick
 		}
-		if _, ok := s.keepRelayLater(main, relayMsg{From: cardLedgerFrom, FromTitle: cardLedgerTitle, Tool: cardLedgerFrom, Text: text, At: now.UTC(), Internal: true}); !ok {
+		if _, ok := s.keepRelayLater(main, relay.Message{From: cardLedgerFrom, FromTitle: cardLedgerTitle, Tool: cardLedgerFrom, Text: text, At: now.UTC(), Internal: true}); !ok {
 			return // the relay state could not be saved: tried again on the next tick
 		}
 		s.publish(ctx) // shown waiting above the main conversation's composer

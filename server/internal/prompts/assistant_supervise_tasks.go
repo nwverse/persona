@@ -9,9 +9,9 @@ import (
 // The supervision digest (RenderSupervise) groups a task's signals and shares their context; its types stay in
 // assistant.go.
 
-// superviseTasks keeps the first occurrence's position in the priority-sorted digest.
+// SuperviseTasks keeps the first occurrence's position in the priority-sorted digest.
 // A signal without a to-do ID always gets its own entry.
-func superviseTasks(entries []SuperviseEntry, dedup bool) [][]SuperviseEntry {
+func SuperviseTasks(entries []SuperviseEntry, dedup bool) [][]SuperviseEntry {
 	tasks := make([][]SuperviseEntry, 0, len(entries))
 	byID := make(map[string]int)
 	for i, e := range entries {
@@ -30,6 +30,25 @@ func superviseTasks(entries []SuperviseEntry, dedup bool) [][]SuperviseEntry {
 		}
 	}
 	return tasks
+}
+
+// superviseMultiAgent reports whether a task's grouped entries name more than one distinct Agent.
+// Multi-agent groups print each attributed entry's machine and session so a later entry never looks
+// like it belongs to a preceding entry's Agent.
+func superviseMultiAgent(entries []SuperviseEntry) bool {
+	var first [2]string
+	for _, e := range entries {
+		if e.Machine == "" && e.Session == "" {
+			continue
+		}
+		cur := [2]string{e.Machine, e.Session}
+		if first == ([2]string{}) {
+			first = cur
+		} else if cur != first {
+			return true
+		}
+	}
+	return false
 }
 
 // shareSuperviseContext puts the task brief on the first signal and keeps the latest Agent output

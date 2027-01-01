@@ -3,7 +3,7 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
-	"io"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
 // fakeNoLock and fakeCursor are what each fake Mac (computerMac) was told by computer.nolock and computer.cursor, by
@@ -53,15 +54,12 @@ type computerCallSeen struct {
 func computerMac(t *testing.T, h *Manager, id string) (*Machine, func() (statuses int, calls []computerCallSeen)) {
 	t.Helper()
 	builtin := fakeNodesBuiltin
-	ctx, cancel := context.WithCancel(context.Background())
-	h2nR, h2nW := io.Pipe()
-	n2hR, n2hW := io.Pipe()
-	hubSide, nodeSide := rpc.New("h", h2nW), rpc.New("n", n2hW)
 	var mu sync.Mutex
 	statuses, calls := 0, []computerCallSeen{}
 	var job *proto.ComputerJob // the node's install or grant, as computer.status says it
 	board := ""                // its clipboard
-	nodeSide.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+	info := proto.NodeInfo{Protocol: nodeproto.Version, Capabilities: []string{nodeproto.MCPWait}, OS: "darwin", BuiltinPrograms: fakeBuiltinPrograms(builtin)}
+	m := attachFakeNode(t, h, id, info, func(_ context.Context, method string, params json.RawMessage) (any, error) {
 		method, params = fakeBuiltinRoute(t, builtin, method, params) // either way the hub asks, the same answers (#1830 step 5)
 		mu.Lock()
 		defer mu.Unlock()
@@ -193,15 +191,7 @@ func computerMac(t *testing.T, h *Manager, id string) (*Machine, func() (statuse
 			return proto.ComputerResult{Output: json.RawMessage(`{"ok": true, "executed": 1}`)}, nil
 		}
 		return nil, &rpc.Error{Message: "unknown method " + method}
-	}
-	go func() { _ = hubSide.Serve(ctx, n2hR) }()
-	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
-	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
-	m := newMachine(h, MachineConfig{ID: id, Name: id})
-	m.peer, m.online, m.info = hubSide, true, proto.NodeInfo{Protocol: nodeproto.Version, Capabilities: []string{nodeproto.MCPWait}, OS: "darwin", BuiltinPrograms: fakeBuiltinPrograms(builtin)}
-	h.fleetMu.Lock()
-	h.machines, h.byID[id] = append(h.machines, m), m
-	h.fleetMu.Unlock()
+	})
 	return m, func() (int, []computerCallSeen) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -588,5 +578,36 @@ func TestMachineExtensionToggledWhileRead(t *testing.T) {
 	}
 	if !h.cua().On {
 		t.Fatal("cua on after the toggles")
+	}
+}
+
+func TestKeepComputerHumanPreemptedWithViewerDoesNotDeadlock(t *testing.T) {
+	h := newTestManager(t)
+	h.opts.Devices = &mirrorDevices{ids: []string{"mac-id"}, names: map[string]string{"mac-id": "MacBook"}}
+	ms, svc := h.machinesNow(), h.skydive()
+	if _, err := svc.SetMode("MacBook", skydivecore.ModeAutopilot, 7, 2, ""); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		done <- h.keepComputer(ms[0], proto.Computer{Checked: time.Now(), PersonaControl: &proto.PersonaControlStatus{HumanEpoch: 9}}, time.Now())
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlocked observing human preemption")
+	}
+	st, _, err := svc.State("MacBook")
+	if err != nil || st.Mode != skydivecore.ModeCopilot || st.Phase != skydivecore.PhasePaused || !st.HumanPreempted || st.HumanEpoch != 9 {
+		t.Fatalf("state=%+v err=%v", st, err)
+	}
+}
+
+func TestSkydiveHostBatchUnknownMachineReturnsTypedError(t *testing.T) {
+	h := newTestManager(t)
+	_, err := (skydiveManagerHost{h}).Batch(context.Background(), "missing-machine", "s", "c", "", proto.ControlBatch{})
+	var se *skydivecore.Error
+	if !errors.As(err, &se) || se.Code != skydivecore.CodeMachineNotFound {
+		t.Fatalf("Batch unknown machine error = %v, want machine_not_found", err)
 	}
 }

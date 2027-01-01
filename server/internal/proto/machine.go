@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -16,6 +17,14 @@ const CodeNodeUpdating = "node_updating"
 
 // MethodPreviewOpen opens a dev-server preview stream in the computer's headless browser.
 const MethodPreviewOpen = "preview.open"
+
+// MachineStatusTimedOut recognizes the connection errors retained by older managers.
+// A successful live connection takes precedence over any previous error.
+func MachineStatusTimedOut(detail string) bool {
+	text := strings.ToLower(detail)
+	return strings.Contains(text, "timed out") || strings.Contains(text, "timeout") ||
+		strings.Contains(text, "deadline exceeded") || strings.Contains(text, "no pong")
+}
 
 type Machine struct {
 	ID string `json:"id"`
@@ -38,7 +47,7 @@ type Machine struct {
 	Home          string    `json:"home,omitempty"`
 	HerdrVersion  string    `json:"herdr_version,omitempty"`
 	ClaudeVersion string    `json:"claude_version,omitempty"`
-	LastSeen      time.Time `json:"last_seen,omitempty"`
+	LastSeen      time.Time `json:"last_seen,omitzero"`
 	// NodeVersion is the machine's personad build. NodeMismatch: the hub offers to redeploy the node, because it runs
 	// another build than the hub's (deploy.sh missed it, or it was installed on its own) or because its manager cannot
 	// drive it (NodeIncompatible). Another build alone is an upgrade offer, not a fault: whether the node can be used
@@ -56,6 +65,9 @@ type Machine struct {
 	NodeIncompatible string `json:"node_incompatible,omitempty"`
 	// SessionImagePreview is available through this hub on nodes that announced it.
 	SessionImagePreview bool `json:"session_image_preview,omitempty"`
+	// PreviewURL is the node's in-app remote URL browser (preview_url_v1): preview.open accepts url and
+	// allow_private_network (docs/web/preview.md "Remote URL browser"). Older nodes omit it.
+	PreviewURL bool `json:"preview_url,omitempty"`
 	// SessionClear reports whether the connected node can clear a terminal session. Older peers omit it.
 	SessionClear SessionClearSupport `json:"session_clear,omitempty"`
 	// Deploying: the hub is installing its own node build there (POST …/deploy); DeployError: why the last one failed.

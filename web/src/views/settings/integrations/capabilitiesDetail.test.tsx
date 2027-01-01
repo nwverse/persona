@@ -782,6 +782,273 @@ describe("Unified capability detail lifecycle, migrated configs, contributions &
     expect(arrangePages(available, getSidebarPrefs()).more.map(({ k }) => k)).toContain("health");
   });
 
+  it.each([
+    { id: "health", loaded: true, compiled: true, hotReload: true },
+    { id: "recording", loaded: false, compiled: false, hotReload: false },
+  ])("keeps an enabled but uninstalled split provider ($id) on the built-in detail without extension GETs", async ({ id, loaded, compiled, hotReload }) => {
+    const roster = makeRoster([
+      { id: "assistant", name: "Home", online: true, capabilities_catalog_v1: true },
+    ]);
+    installRoster(roster);
+    const requestedPaths: string[] = [];
+    const onOpen = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input, "http://hub.example.com");
+      requestedPaths.push(url.pathname);
+      if (url.pathname === "/api/v1/managers") return Response.json(roster);
+      if (url.pathname === `/api/v1/assistant/capabilities/extension/${id}`) {
+        return Response.json({
+          item: {
+            ref: { manager: "assistant", kind: "extension", id },
+            name: id,
+            origin: "builtin_extension",
+            categories: ["apps"],
+            tier: "featured",
+            availability: { state: "unavailable", reason: "runtime_error" },
+            module_lifecycle: {
+              module_id: id, enabled: true, loaded, compiled, restart_required: false, hot_reload: hotReload,
+            },
+            effective: { usable: false, state: "unavailable", reason_code: "missing_dependency", reason: "Provider extension is not installed.", next_action: "install", provider_missing: true },
+            contributions: [],
+          },
+          sections: [],
+        });
+      }
+      if (url.pathname.startsWith(`/api/v1/extensions/${id}`)) {
+        return Response.json({ error: "没有这个扩展" }, { status: 404 });
+      }
+      return Response.json({});
+    }));
+
+    await act(async () => root.render(
+      <Integrations
+        route={{ scope: { kind: "current" }, view: { kind: "extension", id }, filter: "all" }}
+        onOpen={onOpen}
+        onBack={() => {}}
+      />,
+    ));
+    await settle();
+
+    expect(host.querySelector("[data-module-provider-missing]")).not.toBeNull();
+    expect(host.querySelector("[data-module-provider-missing]")?.textContent).toContain("Provider extension is not installed.");
+    const heroSwitch = host.querySelector<HTMLButtonElement>('[data-integration-hero-control] [role="switch"]');
+    if (compiled) expect(heroSwitch?.getAttribute("aria-checked")).toBe("true");
+    else expect(heroSwitch).toBeNull();
+    expect(host.querySelector("[data-module-restart-banner]")).toBeNull();
+    expect(host.textContent).not.toContain("HTTP 404");
+    expect(requestedPaths.some((path) => path.startsWith(`/api/v1/extensions/${id}`))).toBe(false);
+
+    const market = [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.includes(t("settings-integrations.browse_market_action")));
+    expect(market).not.toBeUndefined();
+    await act(async () => market!.click());
+    expect(onOpen.mock.calls[0]?.[0].view).toMatchObject({ kind: "catalog" });
+  });
+
+  it("preserves the off-state built-in notice for a missing split provider", async () => {
+    const roster = makeRoster([{ id: "assistant", name: "Home", online: true, capabilities_catalog_v1: true }]);
+    installRoster(roster);
+    const requestedPaths: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input, "http://hub.example.com");
+      requestedPaths.push(url.pathname);
+      if (url.pathname === "/api/v1/managers") return Response.json(roster);
+      if (url.pathname === "/api/v1/assistant/capabilities/extension/recording") {
+        return Response.json({
+          item: {
+            ref: { manager: "assistant", kind: "extension", id: "recording" },
+            name: "Recording", origin: "builtin_extension", categories: ["apps"], tier: "featured",
+            availability: { state: "module_off" },
+            module_lifecycle: { module_id: "recording", enabled: false, loaded: false, compiled: true, restart_required: false, hot_reload: false },
+          },
+          sections: [],
+        });
+      }
+      if (url.pathname.startsWith("/api/v1/extensions/recording")) {
+        return Response.json({ error: "missing" }, { status: 404 });
+      }
+      return Response.json({});
+    }));
+
+    await act(async () => root.render(
+      <Integrations
+        route={{ scope: { kind: "current" }, view: { kind: "extension", id: "recording" }, filter: "all" }}
+        onOpen={() => {}} onBack={() => {}}
+      />,
+    ));
+    await settle();
+
+    expect(host.querySelector("[data-module-off-notice]")?.textContent).toContain(t("settings-integrations.module_off_cold_notice"));
+    expect(host.querySelector("[data-module-provider-missing]")).toBeNull();
+    expect(host.querySelector('[data-integration-hero-control] [role="switch"]')?.getAttribute("aria-checked")).toBe("false");
+    expect(requestedPaths.some((path) => path.startsWith("/api/v1/extensions/recording"))).toBe(false);
+  });
+
+  it("keeps an installed but failed extension on ExtensionCapabilityDetail for diagnostics", async () => {
+    const roster = makeRoster([{ id: "assistant", name: "Home", online: true, capabilities_catalog_v1: true }]);
+    installRoster(roster);
+    const extensionReads: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input, "http://hub.example.com");
+      if (url.pathname === "/api/v1/managers") return Response.json(roster);
+      if (url.pathname === "/api/v1/assistant/capabilities/extension/recording") {
+        const ref = { manager: "assistant", kind: "extension", id: "recording" };
+        return Response.json({
+          item: {
+            ref, name: "Recording", origin: "installed_extension", categories: ["apps"], tier: "featured",
+            availability: { state: "unavailable", reason: "runtime_error" },
+            module_lifecycle: { module_id: "recording", enabled: true, loaded: false, compiled: false, restart_required: false, hot_reload: false },
+            effective: { usable: false, state: "unavailable", reason_code: "runtime_error", next_action: "inspect_error" },
+          },
+          // Deliberately empty: an installed extension without configuration groups must not be confused with
+          // the missing-provider placeholder merely because both have no capability sections.
+          sections: [],
+        });
+      }
+      if (url.pathname.startsWith("/api/v1/extensions/recording")) {
+        extensionReads.push(url.pathname);
+        return Response.json({ id: "recording", name: "Recording", source: "installed", kind: "process", status: "error", enabled: true });
+      }
+      return Response.json({});
+    }));
+
+    await act(async () => root.render(
+      <Integrations
+        route={{ scope: { kind: "current" }, view: { kind: "extension", id: "recording" }, filter: "all" }}
+        onOpen={() => {}} onBack={() => {}}
+      />,
+    ));
+    await settle();
+
+    expect(extensionReads.length).toBeGreaterThan(0);
+    expect(host.querySelector("[data-module-provider-missing]")).toBeNull();
+    expect(host.querySelector('[data-integration-slot="module_lifecycle"] [data-module-lifecycle-row="recording"]')).not.toBeNull();
+  });
+
+  it("keeps an installed extension with a missing child dependency on ExtensionCapabilityDetail", async () => {
+    const roster = makeRoster([{ id: "assistant", name: "Home", online: true, capabilities_catalog_v1: true }]);
+    installRoster(roster);
+    const extensionReads: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input, "http://hub.example.com");
+      if (url.pathname === "/api/v1/managers") return Response.json(roster);
+      if (url.pathname === "/api/v1/assistant/capabilities/extension/recording") {
+        const ref = { manager: "assistant", kind: "extension", id: "recording" };
+        return Response.json({
+          item: {
+            ref, name: "Recording", origin: "builtin_extension", categories: ["apps"], tier: "featured",
+            availability: { state: "unavailable", reason: "runtime_error" },
+            module_lifecycle: { module_id: "recording", enabled: true, loaded: true, compiled: true, restart_required: false, hot_reload: true },
+            effective: {
+              usable: false, state: "unavailable", reason_code: "missing_dependency",
+              reason: "A required program is not installed.", next_action: "install", provider_missing: false,
+            },
+          },
+          sections: [],
+        });
+      }
+      if (url.pathname.startsWith("/api/v1/extensions/recording")) {
+        extensionReads.push(url.pathname);
+        return Response.json({ id: "recording", name: "Recording", source: "builtin", kind: "process", status: "error", enabled: true });
+      }
+      return Response.json({});
+    }));
+
+    await act(async () => root.render(
+      <Integrations
+        route={{ scope: { kind: "current" }, view: { kind: "extension", id: "recording" }, filter: "all" }}
+        onOpen={() => {}} onBack={() => {}}
+      />,
+    ));
+    await settle();
+
+    expect(extensionReads.length).toBeGreaterThan(0);
+    expect(host.querySelector("[data-module-provider-missing]")).toBeNull();
+    expect(host.querySelector('[data-integration-slot="module_lifecycle"] [data-module-lifecycle-row="recording"]')).not.toBeNull();
+  });
+
+  it.each([
+    { enabled: false, loaded: false, moduleOff: false, restart: true, providerMissing: true },
+    { enabled: false, loaded: true, moduleOff: false, restart: true, providerMissing: true },
+    { enabled: true, loaded: false, moduleOff: true, restart: true, providerMissing: true },
+    { enabled: true, loaded: true, moduleOff: false, restart: true, providerMissing: true },
+  ])("keeps an uninstalled split provider on the built-in detail without extension GETs ($enabled/$loaded)", async ({
+    enabled, loaded, moduleOff, restart, providerMissing,
+  }) => {
+    const roster = makeRoster([{ id: "assistant", name: "Home", online: true, capabilities_catalog_v1: true }]);
+    installRoster(roster);
+    const requestedPaths: string[] = [];
+    let capabilityItem: {
+      effective?: { next_action?: string; provider_missing?: boolean };
+    } | null = null;
+    const setCapabilityItem = (item: { effective?: { next_action?: string; provider_missing?: boolean } }) => {
+      capabilityItem = item;
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input, "http://hub.example.com");
+      requestedPaths.push(url.pathname);
+      if (url.pathname === "/api/v1/managers") return Response.json(roster);
+      if (url.pathname === "/api/v1/assistant/capabilities/extension/health") {
+        const payload = {
+          item: {
+            ref: { manager: "assistant", kind: "extension", id: "health" },
+            name: "Health", origin: "builtin_extension", categories: ["apps"], tier: "featured",
+            availability: moduleOff
+              ? { state: "module_off" }
+              : { state: "unavailable", reason: "runtime_error" },
+            module_lifecycle: {
+              module_id: "health", enabled, loaded, compiled: true, restart_required: true, hot_reload: false,
+            },
+            effective: {
+              usable: false,
+              state: enabled && !loaded ? "restart_required" : "unavailable",
+              reason_code: enabled && !loaded ? "restart_required" : "missing_dependency",
+              reason: enabled && !loaded ? "Restart" : "Provider extension is not installed.",
+              next_action: enabled && !loaded ? "restart" : "install",
+              provider_missing: providerMissing,
+            },
+          },
+          sections: [],
+        };
+        setCapabilityItem(payload.item);
+        return Response.json(payload);
+      }
+      if (url.pathname.startsWith("/api/v1/extensions/health")) {
+        return Response.json({ error: "missing" }, { status: 404 });
+      }
+      return Response.json({});
+    }));
+
+    await act(async () => root.render(
+      <Integrations
+        route={{ scope: { kind: "current" }, view: { kind: "extension", id: "health" }, filter: "all" }}
+        onOpen={() => {}} onBack={() => {}}
+      />,
+    ));
+    await settle();
+
+    const seen = capabilityItem as { effective?: { next_action?: string; provider_missing?: boolean } } | null;
+    if (enabled && !loaded) {
+      expect(seen?.effective?.next_action).toBe("restart");
+      expect(seen?.effective?.provider_missing).toBe(true);
+      expect(host.querySelector('[data-testid="detail-module-restart-button"]')).not.toBeNull();
+    }
+
+    if (providerMissing) {
+      expect(host.querySelector("[data-module-provider-missing]")).not.toBeNull();
+      if (!(enabled && !loaded)) {
+        expect(host.querySelector("[data-module-provider-missing]")?.textContent).toContain("Provider extension is not installed.");
+        expect(host.textContent?.split("Provider extension is not installed.")).toHaveLength(2);
+      }
+    } else {
+      expect(host.querySelector("[data-module-provider-missing]")).toBeNull();
+    }
+    expect(host.querySelector("[data-module-restart-banner]")?.getAttribute("data-restart-required")).toBe("true");
+    expect(host.querySelector("[data-module-restart-banner]")?.getAttribute("data-restart-required")).toBe(String(restart));
+    expect(host.querySelector('[data-integration-hero-control] [role="switch"]')?.getAttribute("aria-checked")).toBe(String(enabled));
+    expect(requestedPaths.some((path) => path.startsWith("/api/v1/extensions/health"))).toBe(false);
+  });
+
   it("handles dual-manager interleaving, credential switching, older manager fallback, and 403/404/503/foreign-manager detail errors without cross-manager fallback", async () => {
     const roster = makeRoster([
       { id: "assistant", name: "Home", online: true, capabilities_catalog_v1: true, integrations_projection_v1: true },

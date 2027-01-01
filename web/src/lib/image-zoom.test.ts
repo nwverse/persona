@@ -80,6 +80,15 @@ describe("wheelFactor", () => {
     expect(pinch).toBeGreaterThan(1.05);
     expect(pinch).toBeLessThan(1.2);
   });
+  it("follows a scroll with ⌘ held more slowly, since that covers more pixels", () => {
+    const scroll = wheelFactor({ deltaY: -10, deltaMode: 0, ctrlKey: false });
+    expect(scroll).toBeGreaterThan(1.01);
+    expect(scroll).toBeLessThan(1.05);
+  });
+  it("zooms by a step for a mouse's notch, however big", () => {
+    for (const deltaY of [-100, -1000]) expect(wheelFactor({ deltaY, deltaMode: 0, ctrlKey: true })).toBeCloseTo(1.284);
+    expect(wheelFactor({ deltaY: 1000, deltaMode: 0, ctrlKey: true })).toBeCloseTo(1 / 1.284);
+  });
   it("counts lines as pixels", () => {
     expect(wheelFactor({ deltaY: -3, deltaMode: 1, ctrlKey: false })).toBeCloseTo(wheelFactor({ deltaY: -48, deltaMode: 0, ctrlKey: false }));
   });

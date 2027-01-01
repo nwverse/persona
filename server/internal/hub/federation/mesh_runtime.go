@@ -2,6 +2,7 @@ package federation
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"maps"
@@ -14,7 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-const meshPublishDelay = 150 * time.Millisecond // records changing together go out as one
+const (
+	meshPublishDelay = 150 * time.Millisecond // records changing together go out as one
+	maxMeshRecords   = 512                    // hard bound on retained remote topology records
+)
 
 // StartState initializes the live federation runtime state before background
 // topology workers begin.
@@ -60,13 +64,41 @@ func (h *peer) Bootstrap(ctx context.Context) {
 			h.logf("mesh: load records: %v", err)
 		}
 		h.mu.Lock()
+		now := time.Now()
+		type loadedRecord struct {
+			id   string
+			rec  *Record
+			seen time.Time
+		}
+		valid := make([]loadedRecord, 0, len(kept))
 		for id, k := range kept {
-			if k.Record != nil && k.Record.HubID == id && time.Since(k.Seen) < meshRecordKeep {
-				meshPut(&h.records, id, k.Record)
-				meshPut(&h.seenAt, id, k.Seen)
+			if k.Record != nil && k.Record.HubID == id && !k.Seen.IsZero() && now.Sub(k.Seen) < meshRecordKeep {
+				seen := k.Seen
+				if seen.After(now) {
+					seen = now
+					h.dirty = true
+				}
+				valid = append(valid, loadedRecord{id: id, rec: k.Record, seen: seen})
 			} else {
 				h.dirty = true
 			}
+		}
+		if len(valid) > maxMeshRecords {
+			slices.SortFunc(valid, func(a, b loadedRecord) int {
+				if !a.seen.Equal(b.seen) {
+					if a.seen.After(b.seen) {
+						return -1
+					}
+					return 1
+				}
+				return cmp.Compare(a.id, b.id)
+			})
+			valid = valid[:maxMeshRecords]
+			h.dirty = true
+		}
+		for _, item := range valid {
+			meshPut(&h.records, item.id, item.rec)
+			meshPut(&h.seenAt, item.id, item.seen)
 		}
 		h.mu.Unlock()
 	}
@@ -203,7 +235,7 @@ func (h *peer) meshTouch() {
 func (h *peer) MeshPublish(force bool) { h.meshPublish(force) }
 
 func (h *peer) meshPublish(force bool) {
-	h.meshPublishRecord(force, h.Host.BuildRecord)
+	h.meshPublishRecord(force, h.BuildRecord)
 }
 
 // MeshPublishRecord builds a record via build, CAS-assigns a monotonic revision under mu,
@@ -213,7 +245,7 @@ func (h *peer) MeshPublishRecord(force bool, build func() *Record) {
 }
 
 func (h *peer) meshPublishRecord(force bool, build func() *Record) {
-	if h.Host.DRSelfFenced() {
+	if h.drSelfFenced() {
 		return
 	}
 	h.mu.Lock()
@@ -222,6 +254,7 @@ func (h *peer) meshPublishRecord(force bool, build func() *Record) {
 		h.mu.Unlock()
 
 		rec := build()
+		rec.CenterInstance = h.centerInstance(meshGroup{Center: rec.Center, Term: rec.Term}, rec.CenterInstance)
 		body, _ := json.Marshal(rec)
 
 		h.mu.Lock()
@@ -260,12 +293,15 @@ func (h *peer) meshRecord(from *peerLink, rec *Record) {
 	if rec == nil || rec.HubID == "" {
 		return
 	}
+	if from != nil && !h.activePeer(from) {
+		return
+	}
 	peerID := rec.HubID
 	if from != nil && from.HubID != "" {
 		peerID = from.HubID
 	}
-	if fence := EvaluateDRRecordFence(h.hubID(), h.Host.DRInstance(), h.groupState(), h.Host.DRSelfFenced(), peerID, rec); fence.Action() == DRFenceSelfFence {
-		h.Host.EnterDRSelfFence(context.Background(), fence.LocalTerm(), fence.ObservedTerm(), fence.ObservedFrom(), fence.Reason())
+	if fence := EvaluateDRRecordFence(h.hubID(), h.drInstance(), h.groupState(), h.drSelfFenced(), peerID, rec); fence.Action() == DRFenceSelfFence {
+		h.enterDRSelfFence(context.Background(), fence.LocalTerm(), fence.ObservedTerm(), fence.ObservedFrom(), fence.Reason())
 		if from != nil {
 			from.close(websocket.StatusPolicyViolation, "dr self-fenced")
 		}
@@ -274,8 +310,6 @@ func (h *peer) meshRecord(from *peerLink, rec *Record) {
 	if rec.HubID == h.hubID() {
 		return
 	}
-	h.Host.RememberDRCenterInstance(rec.HubID, rec.Instance)
-	h.Host.RememberDRCenterInstance(rec.Center, rec.CenterInstance)
 	h.mu.Lock()
 	if from != nil && !h.activePeerLocked(from) {
 		h.mu.Unlock()
@@ -290,15 +324,20 @@ func (h *peer) meshRecord(from *peerLink, rec *Record) {
 		pinChanged := h.applyDirectDuplicatePeerPinsLocked(fromID, cur, rec)
 		h.mu.Unlock()
 		if cur != nil && rec.Epoch == cur.Epoch && rec.Rev == cur.Rev {
-			h.Host.MaybeSyncCenterRevocations(from, rec)
+			h.maybeSyncCenterRevocations(from, rec)
 		}
 		if pinChanged {
 			h.meshRebuild()
 		}
 		return
 	}
+	now := time.Now()
+	if cur == nil && !h.admitRecordSlotLocked(rec.HubID, now) {
+		h.mu.Unlock()
+		return
+	}
 	meshPut(&h.records, rec.HubID, rec)
-	meshPut(&h.seenAt, rec.HubID, time.Now())
+	meshPut(&h.seenAt, rec.HubID, now)
 	h.dirty = true
 	var others []*peerLink
 	for _, l := range h.links {
@@ -308,6 +347,8 @@ func (h *peer) meshRecord(from *peerLink, rec *Record) {
 	}
 	h.applyPeerRecordUpdateLocked(fromID, cur, rec)
 	h.mu.Unlock()
+	h.rememberDRCenterInstance(rec.HubID, rec.Instance)
+	h.rememberDRCenterInstance(rec.Center, rec.CenterInstance)
 	for _, l := range others {
 		l.sendRecord(rec)
 	}
@@ -316,8 +357,54 @@ func (h *peer) meshRecord(from *peerLink, rec *Record) {
 		propInst = rec.Instance
 	}
 	h.adoptPeerGroupInstance(from, meshGroup{Center: rec.Center, Term: rec.Term}, propInst, "the record of "+shortID(rec.HubID))
-	h.Host.MaybeSyncCenterRevocations(from, rec)
+	h.maybeSyncCenterRevocations(from, rec)
 	h.meshRebuild()
+}
+
+// admitRecordSlotLocked enforces maxMeshRecords on new remote topology records.
+// Expired non-paired records are pruned first; directly paired peers and the
+// current center evict the oldest unpaired record if needed. Caller holds h.mu.
+func (h *peer) admitRecordSlotLocked(hubID string, now time.Time) bool {
+	if len(h.records) < maxMeshRecords {
+		return true
+	}
+	self := h.hubID()
+	for id := range h.records {
+		if id == self || id == h.group.Center {
+			continue
+		}
+		if _, paired := h.peers[id]; paired {
+			continue
+		}
+		if seen := h.seenAt[id]; seen.IsZero() || now.Sub(seen) >= meshRecordKeep {
+			h.forgetRecordLocked(id)
+		}
+	}
+	if len(h.records) < maxMeshRecords {
+		return true
+	}
+	_, paired := h.peers[hubID]
+	if !paired && hubID != h.group.Center && hubID != self {
+		return false
+	}
+	victim := ""
+	var oldest time.Time
+	for id := range h.records {
+		if id == self || id == h.group.Center {
+			continue
+		}
+		if _, isPaired := h.peers[id]; isPaired {
+			continue
+		}
+		seen := h.seenAt[id]
+		if victim == "" || seen.Before(oldest) || (seen.Equal(oldest) && id < victim) {
+			victim, oldest = id, seen
+		}
+	}
+	if victim != "" {
+		h.forgetRecordLocked(victim)
+	}
+	return true
 }
 
 // RebuildTopology runs one atomic view-rebuild critical section under mu: expires stale records,
@@ -535,7 +622,7 @@ func (h *peer) MemberRecords() []*Record {
 	}
 	var out []*Record
 	for id, r := range h.records {
-		if id == self || r.Center != self || time.Since(h.seenAt[id]) > meshRecordKeep {
+		if id == self || r == nil || r.Center != self || time.Since(h.seenAt[id]) > meshRecordKeep {
 			continue
 		}
 		if _, paired := h.peers[id]; !paired && (v == nil || !v.Reachable(id)) {
@@ -558,6 +645,7 @@ func (h *peer) RecordsForCenter(center string) []*Record {
 		}
 		out = append(out, rec)
 	}
+	slices.SortFunc(out, func(a, b *Record) int { return cmp.Compare(a.HubID, b.HubID) })
 	return out
 }
 
@@ -583,6 +671,7 @@ func (h *peer) MemberAndPeerHubIDs(self string) []string {
 	for hid := range seen {
 		out = append(out, hid)
 	}
+	slices.Sort(out)
 	return out
 }
 
@@ -833,4 +922,16 @@ func (h *peer) ResetFixture(running bool, g Group, peers map[string]db.Peer, rec
 		h.changed = make(chan struct{})
 	}
 	h.mu.Unlock()
+}
+
+// maybeSyncCenterRevocations judges whether a record relayed directly from the
+// center carries revocations this member must apply.
+func (h *peer) maybeSyncCenterRevocations(from *Link, rec *Record) {
+	if from == nil || rec == nil || from.HubID != rec.HubID {
+		return
+	}
+	if h.IsCenter() || rec.HubID != h.CenterID() || !rec.RevokedSync {
+		return
+	}
+	h.Host.SyncCenterRevocations(rec)
 }

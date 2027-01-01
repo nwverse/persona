@@ -11,6 +11,7 @@ package channel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -86,10 +87,12 @@ const (
 type Capabilities struct {
 	ImagesIn bool `json:"images_in,omitempty"`
 	// ImagesOut: it can send pictures; an answer's pictures go in SendParams.Images (at most ImagesMost of ImageMost).
-	ImagesOut bool   `json:"images_out,omitempty"`
-	FilesIn   bool   `json:"files_in,omitempty"`
-	VoiceIn   bool   `json:"voice_in,omitempty"`
-	Format    Format `json:"format,omitempty"`
+	ImagesOut bool `json:"images_out,omitempty"`
+	FilesIn   bool `json:"files_in,omitempty"`
+	// FilesOut: it can send files; an answer's local files go in SendParams.Files (at most FilesOutMost of FileOutMost).
+	FilesOut bool   `json:"files_out,omitempty"`
+	VoiceIn  bool   `json:"voice_in,omitempty"`
+	Format   Format `json:"format,omitempty"`
 	// MaxText is how many characters one message holds (0: no limit): the hub splits an answer to fit.
 	MaxText int  `json:"max_text,omitempty"`
 	Asks    Asks `json:"asks,omitempty"`
@@ -271,9 +274,16 @@ type View struct {
 	Target          *Target      `json:"target,omitempty"` // saved default destination, with the channel default when unset
 	ThreadMode      ThreadMode   `json:"thread_mode,omitempty"`
 	ThreadIdleHours int          `json:"thread_idle_hours,omitempty"`
-	Features        []Feature    `json:"features,omitempty"`
-	Revision        string       `json:"revision,omitempty"` // opaque version of the committed channel settings
-	Bind            Bind         `json:"bind"`
+	// PrivatePolicy and GroupPolicy are the orthogonal routing choices added alongside ThreadMode. Empty means the
+	// legacy thread_mode drives routing; older hubs ignore these unknown fields. channelroute.DisplayPolicy fills
+	// them for routing-capable channels so clients can tell a new hub from an older one; the stored prefs stay empty
+	// until an explicit policy write, keeping the legacy revision stable.
+	PrivatePolicy  PrivatePolicy   `json:"private_policy,omitzero"`
+	GroupPolicy    GroupPolicy     `json:"group_policy,omitzero"`
+	GroupOverrides []GroupOverride `json:"group_overrides,omitempty"`
+	Features       []Feature       `json:"features,omitempty"`
+	Revision       string          `json:"revision,omitempty"` // opaque version of the committed channel settings
+	Bind           Bind            `json:"bind"`
 	// Surfaces are the app channel's ends (iOS, Mac, …), for people.
 	Surfaces    []string  `json:"surfaces,omitempty"`
 	LastEventAt time.Time `json:"last_event_at,omitzero"`
@@ -340,7 +350,8 @@ var uuidHead = lazyre.New(`^[0-9a-f]{8}$`)
 // eight hex digits, which is how the apps' own client_msg_ids (UUIDs) begin.
 func ValidID(id string) bool { return idPattern.MatchString(id) && !uuidHead.MatchString(id) }
 
-// Reserved are the built-in channels' ids: no plugin takes them.
+// Reserved are the built-in channels' ids: no plugin takes them. Only Feishu can have a declared successor, so whether a
+// package may take that one depends on where it came from, which the extension registry knows and Validate does not.
 var Reserved = []string{App, Feishu, LarkAgent, "voice", "siri", "watch", "web"}
 
 // ClientMsgID is the client_msg_id a channel's message goes into a conversation with: the source mark the apps read
@@ -397,12 +408,12 @@ func (v View) IsOwnerReply() bool {
 	return v.OwnerReply || v.ID == "larkx"
 }
 
-// Validate checks a contribution on its own (the ids other plugins use are the registry's).
+// Validate checks a contribution on its own (the ids other plugins use, and Feishu, are the registry's).
 func (it Item) Validate() error {
 	switch {
 	case !ValidID(it.ID):
 		return fmt.Errorf("channel id %q: a-z0-9_, a letter first, at most 32, not 8 hex digits", it.ID)
-	case slices.Contains(Reserved, it.ID):
+	case it.ID != Feishu && slices.Contains(Reserved, it.ID):
 		return fmt.Errorf("channel id %q is the hub's own", it.ID)
 	case strings.TrimSpace(it.Name) == "" || utf8.RuneCountInString(it.Name) > 40:
 		return fmt.Errorf("channel %s: name, 1 to 40 characters", it.ID)
@@ -471,6 +482,7 @@ const Namespace = "channel"
 // Methods the program calls on the hub, and the hub on the program.
 const (
 	MReceive = "receive" // program → hub: ReceiveParams
+	MPress   = "press"   // program → hub: wire.ChannelPressParams → wire.ChannelPressResult
 	MStatus  = "status"  // program → hub: StatusParams (a channel without a connector)
 	MSend    = "send"    // hub → program: SendParams → SendResult
 	MTyping  = "typing"  // hub → program: TypingParams
@@ -479,6 +491,9 @@ const (
 
 // CodeCannotSend: there is nowhere to send to yet (WeChat before the owner's first message).
 const CodeCannotSend = "cannot_send"
+
+// CodeNoButtons: the chat app took no buttons and nothing was sent: the question goes in text (ErrNoButtons here).
+const CodeNoButtons = wire.ChannelErrorCodeNoButtons
 
 // NormalizedModelOverride is a trimmed copy of o, or nil when o names nothing.
 func NormalizedModelOverride(o *wire.ChannelModelOverride) *wire.ChannelModelOverride {
@@ -497,6 +512,9 @@ func NormalizedModelOverride(o *wire.ChannelModelOverride) *wire.ChannelModelOve
 	}
 	return &n
 }
+
+// VerifiedOwner requires an explicit attestation, even for legacy IM messages.
+func (m Message) VerifiedOwner() bool { return m.Guest == nil && m.Owner != nil && *m.Owner }
 
 // Message is the owner's message, as a channel hands it to the hub.
 type Message struct {
@@ -542,11 +560,13 @@ type Blob struct {
 	Data []byte `json:"data"`
 }
 
-// Limits on what a message brings (docs/extensions/channels.md "Protocol").
+// Limits on what a message brings or sends (docs/extensions/channels.md "Protocol").
 const (
-	ImagesMost = 4
-	ImageMost  = 3 << 20
-	FileMost   = 50 << 20
+	ImagesMost   = 4
+	ImageMost    = 3 << 20
+	FileMost     = 50 << 20
+	FilesOutMost = 4
+	FileOutMost  = 16 << 20
 )
 
 // Empty says whether m has nothing to send on.
@@ -581,22 +601,51 @@ type (
 		Text    string `json:"text"`
 		Kind    string `json:"kind"`
 		ReplyTo string `json:"reply_to,omitempty"`
+		// WorkPending is experimental. The answer is progress, even though this turn has ended.
+		WorkPending bool `json:"work_pending,omitempty"`
 		// Images are sent after Text, only to a channel with ImagesOut.
 		Images []Blob `json:"images,omitempty"`
+		// Files are sent after Text and Images, only to a channel with FilesOut.
+		Files []Blob `json:"files,omitempty"`
+		// Ask is a question's buttons, only to a channel with asks: buttons.
+		Ask *wire.ChannelAsk `json:"ask,omitempty"`
 	}
 	SendResult struct {
-		MessageID string `json:"message_id,omitempty"`
+		// WorkReceipt opts into a later status-only callback. Only the issuing channel can interpret it.
+		WorkReceipt string `json:"work_receipt,omitempty"`
+		MessageID   string `json:"message_id,omitempty"`
 	}
 	TypingParams struct {
 		Contribution string `json:"contribution,omitempty"`
 		On           bool   `json:"on"`
 	}
 	EditParams struct {
+		WorkReceipt  string `json:"work_receipt,omitempty"`
 		Contribution string `json:"contribution,omitempty"`
 		MessageID    string `json:"message_id"`
 		Text         string `json:"text"`
 	}
 )
+
+// ParseEdit keeps a receipt separate from an ordinary message edit. Check field
+// presence before decoding: even empty or null text must not accompany a receipt.
+func ParseEdit(raw json.RawMessage, target string) (EditParams, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return EditParams{}, err
+	}
+	var edit EditParams
+	if err := json.Unmarshal(raw, &edit); err != nil {
+		return EditParams{}, err
+	}
+	if _, present := fields["work_receipt"]; present || edit.WorkReceipt != "" {
+		delete(fields, target)
+		if len(fields) != 1 || !present || edit.WorkReceipt == "" {
+			return EditParams{}, errors.New("expected a receipt-only channel edit")
+		}
+	}
+	return edit, nil
+}
 
 // InPlugin is a method's name under the plugin protocol.
 func InPlugin(method string) string { return Namespace + "." + method }
@@ -605,6 +654,9 @@ func InPlugin(method string) string { return Namespace + "." + method }
 
 // ErrCannotSend is what a program's Send says when there is nowhere to send to yet: the hub hears cannot_send.
 var ErrCannotSend = errors.New("nowhere to send to yet")
+
+// ErrNoButtons is what a send of a question with buttons says when nothing was sent since the chat app takes none.
+var ErrNoButtons = errors.New("the chat app takes no buttons")
 
 // Transport is a channel program's connector, as the hub calls it: Send, and Typing / Edit when it can.
 type Transport interface {

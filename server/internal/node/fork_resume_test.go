@@ -1,15 +1,18 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"context"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,20 +26,18 @@ func handTypedSession(t *testing.T, name string, screen string) (n *Node, f *fak
 	profile = mkdir(t, filepath.Join(home, "claude profile"))
 	t.Setenv("CLAUDE_CONFIG_DIR", profile)
 	cwd = mkdir(t, filepath.Join(home, "project"))
-	project := mkdir(t, filepath.Join(profile, "projects", claudeProjectName(cwd)))
+	project := mkdir(t, filepath.Join(profile, "projects", sessionassistant.ClaudeProjectName(cwd)))
 	path := filepath.Join(project, startID+".jsonl")
 	writeFile(t, path, strings.ReplaceAll(strings.Replace(forkLines, `"uuid":"u1"`, `"uuid":"u1","cwd":`+strconv.Quote(cwd), 1), `"S"`, strconv.Quote(startID)))
-	n.setPath(startID, path)
+	n.localTranscripts.Paths().SetNow(startID, path)
 	n.claudeV.set("2.1.320")
 	writeFile(t, filepath.Join(n.hooksPlugin("claude"), "hooks", "hooks.json"), `{"hooks":{}}`)
-	n.mu.Lock()
-	n.agents[startID] = host.Agent{Agent: "claude", AgentStatus: proto.StatusDone, PaneID: "w1:p1", Cwd: cwd}
-	n.mu.Unlock()
+	seedLiveAgent(n, startID, host.Agent{Agent: "claude", AgentStatus: proto.StatusDone, PaneID: "w1:p1", Cwd: cwd})
 	const url = "https://own.example.com"
 	shellLaunchersOf(t, proto.Launcher{Name: name, BaseURL: url})
 	knownProbes(t, name)
-	n.cdirs = &claudeDirs{byPID: map[int]string{}, bySession: map[string]procEnv{startID: {BaseURL: url, ConfigDir: profile}},
-		scanned: time.Now(), scan: func() map[int]procEnv { return nil }}
+	testSeedBySession(n, map[string]claude.ProcEnv{startID: {BaseURL: url, ConfigDir: profile}})
+	testConfigDirs(n, nil)
 	f.reply("workspace.list", map[string]any{"workspaces": []any{}})
 	f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w7"},
 		"tab": map[string]any{"tab_id": "w7:t1"}, "root_pane": map[string]any{"pane_id": "w7:p1"}})
@@ -60,7 +61,7 @@ func TestBranchOfAnOutsideSessionResumesOnItsLauncher(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, _ := n.state.get(newID)
+	st, _ := recordtest.Get(n.state, newID)
 	if st.Launcher != "own" || st.ConfigDir != profile || st.Cwd != cwd {
 		t.Fatalf("the branch keeps launcher %q, profile %q, directory %q; want own, %s, %s", st.Launcher, st.ConfigDir, st.Cwd, profile, cwd)
 	}
@@ -106,7 +107,7 @@ func TestBranchThatCannotResumeSaysWhy(t *testing.T) {
 	screen := "➜  project . /home/me/.persona/agent-start-1.sh && true " + branch[:24] + "\n" + branch[24:] + "\n" +
 		"No conversation found with session ID: " + branch + "\n➜  project "
 	n, f, _, cwd := handTypedSession(t, "own", screen)
-	n.state.put(branch, sessionState{Launcher: "own", Cwd: cwd})
+	recordtest.Put(n.state, branch, recordtest.Row{Launcher: "own", Cwd: cwd})
 	n.freshForks = map[string]bool{branch: true}
 	_, err := request(t, n, "session.send", map[string]any{"session_id": branch, "text": "go on"})
 	code, data := refusalOf(t, err)

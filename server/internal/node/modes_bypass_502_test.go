@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -54,7 +56,7 @@ func TestBypassDiscoversLiveProcessViaPaneProcessesAndSwitchesDirectly(t *testin
 	}
 	f.setScreen("w1:p1", screens["default"])
 	f.after(func(c herdrCall) {
-		if isKeys("shift+tab")(c) && str(c.Params["pane_id"]) == "w1:p1" {
+		if c.String() == shiftTab("w1:p1") {
 			f.setScreen("w1:p1", screens[proto.ModeBypass])
 		}
 	})
@@ -69,7 +71,7 @@ func TestBypassDiscoversLiveProcessViaPaneProcessesAndSwitchesDirectly(t *testin
 	if restartTyped(f) != "" {
 		t.Errorf("unexpected restart when process already had bypass flag")
 	}
-	if !strings.Contains(strings.Join(f.trace("pane.send_keys"), "\n"), "shift+tab") {
+	if !strings.Contains(strings.Join(f.trace(), "\n"), shiftTab("w1:p1")) {
 		t.Errorf("expected shift+tab to switch directly")
 	}
 }
@@ -113,8 +115,8 @@ func TestBypassDiscoversLiveProcessViaPaneProcessesAndQueuesRestart(t *testing.T
 	if str(ans["applied"]) != "restart" {
 		t.Errorf("applied = %q, want restart", str(ans["applied"]))
 	}
-	waitFor(t, "restart via discovered pane pid", func() bool { return restartTyped(f) != "" && n.switches().restartMode(sidA) == "" })
-	waitFor(t, "restart settled", func() bool { return !n.switches().inFlight(sidA) })
+	waitFor(t, "restart via discovered pane pid", func() bool { return restartTyped(f) != "" && n.books().Switches().Restarts().Ticket(sidA).Mode() == "" })
+	waitFor(t, "restart settled", func() bool { return !n.books().Switches().InFlight(sidA) })
 }
 
 // If Persona still cannot identify the Claude Code PID, session.modes returns a coded modes_process_unknown refusal
@@ -148,12 +150,52 @@ func TestBypassNonRestartableKnownProcessReturnsCoded409WithoutShiftTab(t *testi
 	if status != http.StatusConflict || code != proto.CodeModesBypassUnavailable {
 		t.Fatalf("status=%d code=%q err=%v, want 409 %s", status, code, err, proto.CodeModesBypassUnavailable)
 	}
-	if got := f.trace("pane.send_keys"); len(got) != 0 {
+	if got := f.trace("pane.send_keys", "pane.send_text"); len(got) != 0 {
 		t.Errorf("pressed keys unnecessarily: %q", got)
 	}
 }
 
-// Pane-gone during a herdr pane.read returns coded modes_not_running (HTTP 409) via modesPaneDriver.PaneGone.
+// A pick on a Cursor in a pane presses and types nothing there: shift+tab and /effort are Claude Code's.
+func TestCursorPaneGetsNoModeKeys(t *testing.T) {
+	n, f, _ := herdrNode(t)
+	seedAgents(t, n, f, agentOf(cursorAgent, "", proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/m", ""))
+	id := otherSession(host.Agent{Agent: cursorAgent, PaneID: "w1:p1"})
+	if a, live := n.agent(id); !live || a.Agent != cursorAgent {
+		t.Fatalf("no Cursor runs in the pane: %+v", a)
+	}
+	f.setScreen("w1:p1", "  Cursor Agent\n\n ┌──────────────┐\n │ → Add a follow-up │\n └──────────────┘\n  Auto · 12%\n")
+	f.reset()
+	for _, picked := range []struct{ mode, effort string }{{mode: "acceptEdits"}, {mode: proto.ModeBypass}, {effort: "high"}, {mode: "plan", effort: "high"}} {
+		err := setModes(t, n, id, picked.mode, picked.effort)
+		if got := drove(f); rpcCode(err) != proto.CodeModesUnsupported || len(got) != 0 {
+			t.Fatalf("%+v: %v, want %s with nothing driven: %q", picked, err, proto.CodeModesUnsupported, got)
+		}
+	}
+}
+
+// One listing without the agent's row is not an exit: the pane counts as stopped only once its shell is back in front.
+func TestOneMissingRowIsNotAnExit(t *testing.T) {
+	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
+	n.hooks = newHookTurns()
+	front := func(name string) {
+		f.reply("pane.process_info", map[string]any{"process_info": map[string]any{"foreground_processes": []any{map[string]any{"pid": 999999, "name": name}}}})
+	}
+	front("node")
+	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, sidA)}))
+	listSessions(t, n)
+	if _, live := n.agent(sidA); live {
+		t.Fatal("the row is still there")
+	}
+	if n.paneProcessStopped(t.Context(), sidA, "w1:p1") {
+		t.Error("a program is still in front of the pane, and the session counts as stopped")
+	}
+	front("zsh")
+	if !n.paneProcessStopped(t.Context(), sidA, "w1:p1") {
+		t.Error("the shell is back in front, and the session does not count as stopped")
+	}
+}
+
+// Pane-gone during a herdr pane.read returns coded modes_not_running (HTTP 409) from the terminal's own keys.
 func TestTUISetModePaneGoneRefusalIsCodedNot502(t *testing.T) {
 	n, f, _ := herdrNode(t)
 	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/m", ""))
@@ -175,7 +217,7 @@ func TestStoppedClaudeModeSavedForNextResumeAndSurvivesRestart(t *testing.T) {
 	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
 		`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
 
-	n.state.put(sidA, sessionState{
+	recordtest.Put(n.state, sidA, recordtest.Row{
 		Launcher:        "claude",
 		Cwd:             cwd,
 		Pane:            "w1:p1",
@@ -192,14 +234,14 @@ func TestStoppedClaudeModeSavedForNextResumeAndSurvivesRestart(t *testing.T) {
 		t.Fatalf("answer = %+v, want ok=true applied=resume changed=true", ans)
 	}
 
-	st, ok := n.state.get(sidA)
+	st, ok := recordtest.Get(n.state, sidA)
 	if !ok || st.AppMode != proto.ModeBypass || !st.AppModeExplicit || st.AppModeAt == 0 {
 		t.Fatalf("persisted state = %+v, want bypassPermissions explicit with AppModeAt", st)
 	}
 
 	// Simulate a node restart clearing in-memory n.modes while persisted state remains.
 	n.mu.Lock()
-	n.modes = map[string]sessionModes{}
+	resetSettingsBook(n)
 	n.mu.Unlock()
 
 	if mode, _ := n.modesOf(sidA); mode != proto.ModeBypass {

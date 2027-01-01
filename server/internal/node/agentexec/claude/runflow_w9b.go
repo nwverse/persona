@@ -173,9 +173,9 @@ func containsString(xs []string, want string) bool {
 	return false
 }
 
-// ClassifyOneShotProgram is the pure classification core of the node's oneShotIsProgram: the session kind/flags, the
-// unlisted/forked row maps and the Persona project prefixes. The node adds its live state-loading/state-table gate on
-// top, because that reads the Node's mutable session book. A line a one-shot run wrote is a program's prompt unless one
+// ClassifyOneShotProgram is the pure classification core of ownerlines.OneShots: the session kind/flags, the
+// unlisted/forked row maps and the Persona project prefixes. OneShots adds the live state-loading/state-table gate on
+// top, because that reads the node's mutable session book. A line a one-shot run wrote is a program's prompt unless one
 // of these exceptions holds.
 func ClassifyOneShotProgram(s *proto.Session, p string, unlisted, forked map[string]bool, personaPrefixes []string) bool {
 	id := s.SessionID
@@ -343,6 +343,16 @@ func (s SettingSpec) Options() []string { return s.options }
 // Default is the default value (nil when the account/plan decides).
 func (s SettingSpec) Default() any { return s.def }
 
+// SettingsEffortLevels are the values the setting catalog offers for effortLevel ("max" is not one of them).
+func SettingsEffortLevels() []string {
+	for _, spec := range SettingsCatalog() {
+		if spec.Key() == "effortLevel" {
+			return spec.Options()
+		}
+	}
+	return nil
+}
+
 // SettingsCatalog is the verbatim Claude setting catalog and default values. The Chinese title/detail strings are
 // product copy that must remain byte-identical to the node catalog.
 func SettingsCatalog() []SettingSpec {
@@ -420,11 +430,12 @@ func ResolveSettingsFile(dir string) string {
 // permissions.allow). A non-object parent where an object is expected is an error naming path and the object key,
 // matching the node's prior generic-map merge exactly (including a JSON null parent, which is replaced).
 func EditSettingJSON(path string, b []byte, key string, value any) ([]byte, error) {
-	raw := map[string]json.RawMessage{}
-	if len(b) > 0 {
-		if err := json.Unmarshal(b, &raw); err != nil {
-			return nil, fmt.Errorf("%s is not valid JSON: %w", path, err)
-		}
+	raw, err := decodeSettingsRaw(b)
+	if err != nil {
+		return nil, fmt.Errorf("%s is not valid JSON: %w", path, err)
+	}
+	if raw == nil {
+		raw = map[string]json.RawMessage{}
 	}
 	if obj, leaf, nested := strings.Cut(key, "."); nested {
 		m, err := nestedObject(raw, obj, path)

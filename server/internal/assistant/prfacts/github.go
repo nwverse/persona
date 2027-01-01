@@ -119,6 +119,7 @@ type GitHubPRStatus struct {
 	mergedAt            *time.Time
 	checks              string
 	conflicts           bool
+	mergeable           bool
 	terminalAt          time.Time
 	currentHeadReviewed *bool
 	submittedReview     SubmittedReview
@@ -137,6 +138,7 @@ func (s GitHubPRStatus) Review() string                        { return s.review
 func (s GitHubPRStatus) ChangesRequestedAt() *time.Time        { return s.changesRequestedAt }
 func (s GitHubPRStatus) MergedAt() *time.Time                  { return s.mergedAt }
 func (s GitHubPRStatus) Checks() string                        { return s.checks }
+func (s GitHubPRStatus) Mergeable() bool                       { return s.mergeable && !s.conflicts }
 func (s GitHubPRStatus) Conflicts() bool                       { return s.conflicts }
 func (s GitHubPRStatus) TerminalAt() time.Time                 { return s.terminalAt }
 func (s GitHubPRStatus) CurrentHeadReviewed() *bool            { return s.currentHeadReviewed }
@@ -224,6 +226,7 @@ func ReadGitHubPRStatus(ctx context.Context, get Getter, repo string, number int
 		draft:     pr.Draft,
 		review:    "pending",
 		checks:    "none",
+		mergeable: pr.Mergeable != nil && *pr.Mergeable,
 		conflicts: pr.MergeableState == "dirty" || pr.Mergeable != nil && !*pr.Mergeable,
 	}
 	if pr.Merged {
@@ -266,15 +269,17 @@ func ReadGitHubPRStatus(ctx context.Context, get Getter, repo string, number int
 	}
 	currentHeadReviewed := false
 	out.currentHeadReviewed = &currentHeadReviewed
+	prAuthor := strings.TrimSpace(pr.User.Login)
 	latest := map[string]githubReviewRow{}
 	for _, r := range reviews {
+		reviewer := strings.TrimSpace(r.User.Login)
 		switch r.State {
 		case "APPROVED", "CHANGES_REQUESTED", "COMMENTED":
-			if r.ID > 0 && r.User.Login != "" && !strings.EqualFold(r.User.Login, pr.User.Login) &&
-				r.User.Type != "Bot" && r.CommitID == pr.Head.SHA && !r.SubmittedAt.IsZero() {
+			if r.ID > 0 && reviewer != "" && !strings.EqualFold(reviewer, prAuthor) &&
+				!BotReviewAuthor(reviewer, r.User.Type) && r.CommitID == pr.Head.SHA && !r.SubmittedAt.IsZero() {
 				currentHeadReviewed = true
 			}
-			if r.ID > 0 && r.User.Login != "" && r.CommitID == pr.Head.SHA && !r.SubmittedAt.IsZero() &&
+			if r.ID > 0 && reviewer != "" && r.CommitID == pr.Head.SHA && !r.SubmittedAt.IsZero() &&
 				(r.SubmittedAt.After(out.submittedReview.submittedAt) ||
 					r.SubmittedAt.Equal(out.submittedReview.submittedAt) && r.ID > out.submittedReview.id) {
 				out.submittedReview = SubmittedReview{id: r.ID, state: r.State, submittedAt: r.SubmittedAt.UTC()}
@@ -282,7 +287,10 @@ func ReadGitHubPRStatus(ctx context.Context, get Getter, repo string, number int
 		}
 		switch r.State {
 		case "APPROVED", "CHANGES_REQUESTED", "DISMISSED":
-			latest[r.User.Login] = r
+			key := reviewActorKey(reviewer, r.ID)
+			if prev, exists := latest[key]; !exists || reviewSupersedes(r, prev) {
+				latest[key] = r
+			}
 		}
 	}
 	for _, r := range latest {
@@ -293,14 +301,16 @@ func ReadGitHubPRStatus(ctx context.Context, get Getter, repo string, number int
 	for _, r := range latest {
 		if r.State == "CHANGES_REQUESTED" {
 			out.review = "changes_requested"
-			if strings.TrimSpace(r.User.Login) != "" && r.CommitID == pr.Head.SHA && !r.SubmittedAt.IsZero() &&
+			reviewer := strings.TrimSpace(r.User.Login)
+			if reviewer != "" && r.CommitID == pr.Head.SHA && !r.SubmittedAt.IsZero() &&
 				(out.changesRequestedAt == nil || r.SubmittedAt.After(*out.changesRequestedAt) ||
-					r.SubmittedAt.Equal(*out.changesRequestedAt) && r.ID > out.actionableReview.id) {
+					r.SubmittedAt.Equal(*out.changesRequestedAt) && (r.ID > out.actionableReview.id ||
+						(r.ID == out.actionableReview.id && reviewer < out.actionableReview.author))) {
 				at := r.SubmittedAt.UTC()
 				out.changesRequestedAt = &at
 				out.actionableReview = ActionableReview{
 					id:          r.ID,
-					author:      strings.TrimSpace(r.User.Login),
+					author:      reviewer,
 					state:       r.State,
 					body:        strings.TrimSpace(r.Body),
 					url:         strings.TrimSpace(r.HTMLURL),
@@ -361,29 +371,98 @@ type githubCheckRun struct {
 	} `json:"output"`
 }
 
+func reviewActorKey(reviewer string, id int64) string {
+	if reviewer != "" {
+		return "login:" + strings.ToLower(reviewer)
+	}
+	if id > 0 {
+		return "anon:" + strconv.FormatInt(id, 10)
+	}
+	return "anon:"
+}
+
+func reviewSupersedes(next, prev githubReviewRow) bool {
+	if !next.SubmittedAt.IsZero() && !prev.SubmittedAt.IsZero() {
+		if !next.SubmittedAt.Equal(prev.SubmittedAt) {
+			return next.SubmittedAt.After(prev.SubmittedAt)
+		}
+		if next.ID > 0 && prev.ID > 0 && next.ID != prev.ID {
+			return next.ID > prev.ID
+		}
+		return true
+	}
+	if next.ID > 0 && prev.ID > 0 && next.ID != prev.ID {
+		return next.ID > prev.ID
+	}
+	return true
+}
+
 func isGitHubActionsCheckRun(r githubCheckRun) bool {
 	return strings.EqualFold(strings.TrimSpace(r.App.Slug), "github-actions")
 }
 
 func checkRunWorkflowRunID(r githubCheckRun) int64 {
 	for _, raw := range []string{r.DetailsURL, r.HTMLURL} {
-		_, after, ok := strings.Cut(raw, "/actions/runs/")
-		if !ok {
-			continue
+		if id := parseWorkflowRunIDFromURL(raw); id > 0 {
+			return id
 		}
-		if idStr, _, _ := strings.Cut(after, "/"); idStr != "" {
+	}
+	return 0
+}
+
+func parseWorkflowRunIDFromURL(raw string) int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	path := raw
+	if u, err := url.Parse(raw); err == nil {
+		path = u.Path
+	} else if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	const marker = "/actions/runs/"
+	for len(path) > 0 {
+		idx := strings.LastIndex(path, marker)
+		if idx < 0 {
+			return 0
+		}
+		after := path[idx+len(marker):]
+		idStr, _, _ := strings.Cut(after, "/")
+		if isPositiveDecimal(idStr) {
 			if id, err := strconv.ParseInt(idStr, 10, 64); err == nil && id > 0 {
 				return id
 			}
 		}
+		path = path[:idx]
 	}
 	return 0
+}
+
+func isPositiveDecimal(s string) bool {
+	if s == "" || s[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+type githubWorkflowRun struct {
+	ID           int64  `json:"id"`
+	WorkflowID   int64  `json:"workflow_id"`
+	CheckSuiteID int64  `json:"check_suite_id"`
+	Status       string `json:"status"`
 }
 
 type githubWorkflowIdentities struct {
 	workflowBySuite map[int64]int64
 	workflowByRun   map[int64]int64
 	suiteByRun      map[int64]int64
+	runs            []githubWorkflowRun
 }
 
 func (w githubWorkflowIdentities) workflowID(r githubCheckRun) int64 {
@@ -408,6 +487,45 @@ func (w githubWorkflowIdentities) checkSuiteID(r githubCheckRun) int64 {
 		return w.suiteByRun[runID]
 	}
 	return 0
+}
+
+// hasActiveNewerWorkflowRun reports whether the same workflow on this head has a newer run that GitHub has not
+// completed. A replacement run can be active for a while before a gated job creates its check run, and an older
+// job can have executed for minutes before concurrency cancellation, so neither check-name absence nor run age
+// proves that the cancelled run was the final result.
+func (w githubWorkflowIdentities) hasActiveNewerWorkflowRun(cancelled githubCheckRun) bool {
+	workflowID := w.workflowID(cancelled)
+	if workflowID <= 0 {
+		return false
+	}
+	oldSuiteID := w.checkSuiteID(cancelled)
+	oldRunID := checkRunWorkflowRunID(cancelled)
+	if oldRunID == 0 && oldSuiteID > 0 {
+		for _, run := range w.runs {
+			if run.WorkflowID == workflowID && run.CheckSuiteID == oldSuiteID {
+				oldRunID = run.ID
+				break
+			}
+		}
+	}
+	if oldRunID == 0 {
+		// Without the old run's ID, run ordering cannot be established conservatively.
+		return false
+	}
+	for _, run := range w.runs {
+		if run.WorkflowID != workflowID || run.ID <= 0 || run.ID <= oldRunID {
+			continue
+		}
+		if oldSuiteID > 0 && run.CheckSuiteID > 0 && run.CheckSuiteID == oldSuiteID {
+			continue
+		}
+		status := strings.ToLower(strings.TrimSpace(run.Status))
+		if status == "" || status == "completed" {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func sameCheckSuite(a, b githubCheckRun, workflows githubWorkflowIdentities) bool {
@@ -482,23 +600,26 @@ func checkRunExecuted(r githubCheckRun) bool {
 }
 
 // hasSupersededCancelledCandidate reports whether runs contains a completed GitHub Actions
-// "cancelled" check run with a newer GitHub Actions run of the same normalized name in a
-// different check suite that can supersede it. Used to avoid extra /actions/runs API calls when
-// no cancellation can possibly be superseded.
+// "cancelled" check run with either a newer same-name run in another suite or any newer executed
+// check in another suite. The latter makes /actions/runs resolve the workflow: the replacement
+// workflow can already be running while a gated job's check run has not been created yet. Used to
+// avoid extra /actions/runs API calls when no cancellation can possibly be superseded.
 func hasSupersededCancelledCandidate(runs []githubCheckRun) bool {
 	byName := make(map[string][]githubCheckRun)
 	var cancelled []githubCheckRun
+	var newerExecuted []githubCheckRun
 	for _, run := range runs {
 		if !isGitHubActionsCheckRun(run) {
 			continue
 		}
 		name := NormalizedFailingCheckIdentity(run.Name, 0)
-		if name == "" {
-			continue
+		if name != "" {
+			byName[name] = append(byName[name], run)
 		}
-		byName[name] = append(byName[name], run)
-		if run.Status == "completed" && strings.EqualFold(run.Conclusion, "cancelled") {
+		if run.Status == "completed" && strings.EqualFold(strings.TrimSpace(run.Conclusion), "cancelled") {
 			cancelled = append(cancelled, run)
+		} else if checkRunExecuted(run) {
+			newerExecuted = append(newerExecuted, run)
 		}
 	}
 	for _, run := range cancelled {
@@ -507,6 +628,13 @@ func hasSupersededCancelledCandidate(runs []githubCheckRun) bool {
 			if !sameCheckSuite(other, run, githubWorkflowIdentities{}) &&
 				checkRunSupersedes(other, run) &&
 				compareCheckRunOrder(other, run) > 0 {
+				return true
+			}
+		}
+		// A replacement workflow can already have other jobs while a gated job's check run is still absent. Resolve
+		// workflow identity from /actions/runs only when there is a newer cross-suite executed check to investigate.
+		for _, other := range newerExecuted {
+			if !sameCheckSuite(other, run, githubWorkflowIdentities{}) && compareCheckRunOrder(other, run) > 0 {
 				return true
 			}
 		}
@@ -537,8 +665,10 @@ func checkRunWorkflowGroupKey(r githubCheckRun, workflows githubWorkflowIdentiti
 // Trade-offs:
 //   - Workflow identity: GitHub Actions runs are grouped by (github-actions, workflow_id, name)
 //     resolved from /actions/runs?head_sha=... so a passing job in a different workflow never hides
-//     a cancelled or timed-out job of the same name. Non-Actions apps and any run whose workflow
-//     identity cannot be resolved (including lookup failures) are never dropped.
+//     a cancelled or timed-out job of the same name. While a newer run of that workflow is unfinished,
+//     every older cancelled run on the same head is reported as pending, regardless of whether the old
+//     job ran before cancellation. Non-Actions apps and any run whose workflow identity cannot be
+//     resolved (including lookup failures) are never dropped.
 //   - Same check suite: never folded here; GitHub's filter=latest already keeps the latest attempt
 //     within one check suite, so same-suite duplicates (such as matrix siblings) remain independent.
 //   - Same-workflow timeout rerun and multi-event triggers: GitHub Actions reports job-level
@@ -563,8 +693,16 @@ func filterSupersededCancelledCheckRuns(runs []githubCheckRun, workflows githubW
 		}
 	}
 	kept := make([]githubCheckRun, 0, len(runs))
+	activeReplacementByWorkflow := map[int64]bool{}
 	for _, run := range runs {
-		if run.Status == "completed" && strings.EqualFold(run.Conclusion, "cancelled") {
+		if run.Status == "completed" && strings.EqualFold(strings.TrimSpace(run.Conclusion), "cancelled") {
+			if wfID := workflows.workflowID(run); wfID > 0 && workflows.hasActiveNewerWorkflowRun(run) {
+				activeReplacementByWorkflow[wfID] = true
+			}
+		}
+	}
+	for _, run := range runs {
+		if run.Status == "completed" && strings.EqualFold(strings.TrimSpace(run.Conclusion), "cancelled") {
 			if key := checkRunWorkflowGroupKey(run, workflows); key != "" {
 				superseded := false
 				for _, other := range byGroup[key] {
@@ -574,6 +712,13 @@ func filterSupersededCancelledCheckRuns(runs []githubCheckRun, workflows githubW
 					}
 				}
 				if superseded {
+					continue
+				}
+				if activeReplacementByWorkflow[workflows.workflowID(run)] {
+					// The replacement workflow is still active, but this job's check run may not have been created yet.
+					// Report waiting rather than failure; if the replacement completes without the job, the next poll
+					// fails closed and keeps the cancelled run.
+					kept = append(kept, githubCheckRun{Name: run.Name, Status: "queued"})
 					continue
 				}
 			}
@@ -597,9 +742,10 @@ func logWorkflowLookupFailure(ctx context.Context, repo, headSHA string, err err
 
 func readGitHubWorkflowIDs(ctx context.Context, get Getter, repo, headSHA string) (githubWorkflowIdentities, error) {
 	type workflowRun struct {
-		ID           int64 `json:"id"`
-		WorkflowID   int64 `json:"workflow_id"`
-		CheckSuiteID int64 `json:"check_suite_id"`
+		ID           int64  `json:"id"`
+		WorkflowID   int64  `json:"workflow_id"`
+		CheckSuiteID int64  `json:"check_suite_id"`
+		Status       string `json:"status"`
 	}
 	type workflowRunsPage struct {
 		Total int           `json:"total_count"`
@@ -615,6 +761,7 @@ func readGitHubWorkflowIDs(ctx context.Context, get Getter, repo, headSHA string
 		workflowBySuite: make(map[int64]int64, len(first.Runs)),
 		workflowByRun:   make(map[int64]int64, len(first.Runs)),
 		suiteByRun:      make(map[int64]int64, len(first.Runs)),
+		runs:            make([]githubWorkflowRun, 0, len(first.Runs)),
 	}
 	seenRuns := 0
 	seenRunID := make(map[int64]bool, len(first.Runs))
@@ -639,6 +786,9 @@ func readGitHubWorkflowIDs(ctx context.Context, get Getter, repo, headSHA string
 			if r.ID > 0 && r.CheckSuiteID > 0 {
 				out.suiteByRun[r.ID] = r.CheckSuiteID
 			}
+			out.runs = append(out.runs, githubWorkflowRun{
+				ID: r.ID, WorkflowID: r.WorkflowID, CheckSuiteID: r.CheckSuiteID, Status: r.Status,
+			})
 		}
 		seenRuns += added
 		return added
@@ -800,8 +950,9 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 			}
 			baseKey := NormalizedFailingCheckIdentity(item.name, item.id)
 			key := baseKey
-			if item.conclusion == "cancelled" && key != "" {
-				// Cancellation is not a real failed re-run: suffix its identity so a later genuine
+			stopped := item.conclusion == "cancelled" || item.conclusion == "timed_out"
+			if stopped && key != "" {
+				// A cancelled or timed out run is not a real failed one: suffix its identity so a later genuine
 				// failure observed without the intervening pending snapshot announces as a new episode.
 				key += ":cancelled"
 			}
@@ -809,7 +960,7 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 				digestSeen[key] = true
 				digest = append(digest, key)
 			}
-			if item.conclusion != "cancelled" {
+			if !stopped {
 				allCancelled = false
 			}
 			if item.fromStatus {

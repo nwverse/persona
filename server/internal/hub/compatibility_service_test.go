@@ -98,7 +98,7 @@ func TestCompatibleHubBinaryRejectsIndependentFiles(t *testing.T) {
 	}
 }
 
-func TestCompatibleHubUnitsKeepLegacyEnvironmentAndSocket(t *testing.T) {
+func TestCompatibleHubUnitsMigrateLegacyEnvironmentDropinsAndSocket(t *testing.T) {
 	cmds := &fakeCommands{}
 	e, _ := testSetupEnv(t, setupTestHome(t), setupOptions{}, cmds, "systemctl")
 	// Absence, rather than an explicit empty value, preserves socket mode.
@@ -107,33 +107,31 @@ func TestCompatibleHubUnitsKeepLegacyEnvironmentAndSocket(t *testing.T) {
 	t.Setenv(oldSocketEnv, "")
 	os.Unsetenv(oldSocketEnv)
 	os.MkdirAll(e.unitDir(), 0o755)
-	service := "[Service]\nExecStart=" + filepath.Join(e.root, "bin", compat.DaemonBinary) + " hub\nEnvironmentFile=%h/.config/private/hub.env\n"
-	socket := "[Socket]\nListenStream=18662\nService=" + compat.HubService + ".service\n"
-	svcPath := filepath.Join(e.unitDir(), compat.HubService+".service")
-	sockPath := filepath.Join(e.unitDir(), compat.HubSocket)
+	service, socket := "[Unit]\nAfter="+compat.HubSocket+"\n[Service]\nExecStart="+filepath.Join(e.root, "bin", compat.DaemonBinary)+" hub\nEnvironmentFile=%h/.config/private/hub.env\n", "[Socket]\nListenStream=18662\nService="+compat.HubService+".service\n"
+	svcPath, sockPath := filepath.Join(e.unitDir(), compat.HubService+".service"), filepath.Join(e.unitDir(), compat.HubSocket)
 	os.WriteFile(svcPath, []byte(service), 0o644)
 	os.WriteFile(sockPath, []byte(socket), 0o644)
 	bin, err := e.hubBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
-	sum, _ := binaryChanged(bin)
-	noteBinary(bin, sum)
 	if err := e.systemdService(context.Background(), &Config{Listen: ":18662"}, bin); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := os.ReadFile(svcPath); string(b) != service {
-		t.Fatal("private environment file was lost")
+	newSvcPath, newSockPath := filepath.Join(e.unitDir(), "personad.service"), filepath.Join(e.unitDir(), "personad.socket")
+	if b, err := os.ReadFile(newSvcPath); err != nil || !strings.Contains(string(b), "EnvironmentFile=%h/.config/private/hub.env") || !strings.Contains(string(b), "After=personad.socket") {
+		t.Fatalf("migrated service unexpected: %v\n%s", err, string(b))
 	}
-	if b, _ := os.ReadFile(sockPath); string(b) != socket {
-		t.Fatal("unchanged socket was rewritten")
+	if b, err := os.ReadFile(newSockPath); err != nil || !strings.Contains(string(b), "Service=personad.service") {
+		t.Fatalf("canonical socket unexpected: %v\n%s", err, string(b))
 	}
-	for _, call := range cmds.calls {
-		if strings.Contains(call, "personad") || strings.Contains(call, "restart") || strings.Contains(call, "stop ") {
-			t.Fatalf("unneeded identity switch or restart: %s", call)
-		}
+	if units, err := e.compatibleHubUnits(); err != nil || units.Legacy() {
+		t.Fatalf("post-migration state still legacy: %+v %v", units, err)
 	}
-	os.WriteFile(filepath.Join(e.unitDir(), "personad.service"), []byte("independent"), 0o644)
+	if _, err := os.Lstat(svcPath); !os.IsNotExist(err) {
+		t.Fatalf("legacy unit path %s still exists after migration: %v", svcPath, err)
+	}
+	os.WriteFile(svcPath, []byte("independent"), 0o644)
 	if _, err := e.compatibleHubUnits(); err == nil {
 		t.Fatal("independent service families were accepted")
 	}

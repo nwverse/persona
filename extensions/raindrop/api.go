@@ -13,9 +13,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const defaultAPIBase = "https://api.raindrop.io"
+
+const maxTokenBytes = 1024
 
 var (
 	errMissingToken = errors.New("Raindrop access token is not configured")
@@ -23,7 +26,23 @@ var (
 	errRateLimited  = errors.New("Raindrop rate limit reached; try again shortly")
 	errUnreachable  = errors.New("Raindrop could not be reached; try again later")
 	errNotFound     = errors.New("bookmark not found")
+	errInvalidToken = errors.New("Raindrop access token contains unsupported whitespace or control characters")
 )
+
+// validateToken rejects values that could inject headers or otherwise be
+// malformed; an empty token simply means "not configured".
+func validateToken(token string) error {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil
+	}
+	if len(token) > maxTokenBytes || strings.ContainsFunc(token, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) {
+		return errInvalidToken
+	}
+	return nil
+}
 
 type apiClient struct {
 	base  string
@@ -32,10 +51,21 @@ type apiClient struct {
 }
 
 func newAPIClient(base, token string) *apiClient {
-	return &apiClient{base: strings.TrimRight(base, "/"), token: token,
+	return &apiClient{base: strings.TrimRight(base, "/"), token: strings.TrimSpace(token),
 		http: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}}}
+}
+
+// close releases idle connections when the client is replaced, such as after
+// credentials are removed or rotated. It deliberately does not mutate the
+// client's token: a request still in flight holds the same pointer and reads it,
+// and the old client becomes unreachable once those calls finish.
+func (c *apiClient) close() {
+	if c == nil || c.http == nil {
+		return
+	}
+	c.http.CloseIdleConnections()
 }
 
 func (c *apiClient) call(ctx context.Context, method, path string, query url.Values, body io.Reader, out any) error {
@@ -58,16 +88,22 @@ func (c *apiClient) call(ctx context.Context, method, path string, query url.Val
 	// No permanent-copy redirect: credentials stay on the configured public API origin.
 	res, err := c.http.Do(req)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return context.Canceled
+		}
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {
 			return fmt.Errorf("%w: timeout", errUnreachable)
 		}
-		return fmt.Errorf("%w: %v", errUnreachable, err)
+		return fmt.Errorf("%w: %s", errUnreachable, redactSecrets(cleanInlineText(err.Error()), c.token))
 	}
 	defer res.Body.Close()
 	const limit = 4 << 20
 	data, readErr := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if readErr != nil {
+		if errors.Is(readErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return context.Canceled
+		}
 		return errUnreachable
 	}
 	if int64(len(data)) > limit {
@@ -157,7 +193,7 @@ func (c *apiClient) search(ctx context.Context, collectionID int64, query, sort 
 			return page{}, err
 		}
 		combined.Items = append(combined.Items, result.Items...)
-		combined.Count, combined.Page = result.Count, result.Page
+		combined.Count, combined.Page = result.Count, pageNumber+n
 		if len(result.Items) < 50 {
 			break
 		}

@@ -15,6 +15,11 @@
               "updated_at": "2026-01-12T08:00:00Z",
               "origin": "conv-main",
               "supervisor": "dir-growth",
+              "story_progress": {
+                "at": "2026-01-12T07:50:00Z",
+                "criterion": "Draft prepared",
+                "verification": "reported"
+              },
               "wait": {
                 "kind": "dependency",
                 "reason": "Waiting for the draft"
@@ -71,6 +76,66 @@
             "needs_you": 2
           },
           "next_cursor": "page-2"
+        }
+      }
+    },
+    {
+      "name": "planning page with an anonymous blocker and a visible continuation",
+      "schema": "task-core",
+      "expected": {
+        "definition": "TaskList",
+        "value": {
+          "tasks": [
+            {
+              "id": "task-1",
+              "manager": "assistant",
+              "title": "Review the draft",
+              "phase": "waiting",
+              "updated_at": "2026-01-12T08:00:00Z",
+              "state_revision": 7,
+              "part_of": "task-root",
+              "planning": {
+                "notes": "",
+                "after": [],
+                "agents": [],
+                "prerequisite_blockers": [""],
+                "require_accepted_after": false,
+                "dependencies_complete": false
+              }
+            },
+            {
+              "id": "task-2",
+              "manager": "assistant",
+              "title": "Publish the draft",
+              "phase": "waiting",
+              "updated_at": "2026-01-12T07:00:00Z",
+              "planning": {
+                "notes": "Check the review first.",
+                "after": ["task-1"],
+                "agents": [
+                  {
+                    "machine_id": "computer",
+                    "session_id": "session",
+                    "title": "Draft",
+                    "cwd": "work",
+                    "linked_at": "2026-01-12T06:00:00Z",
+                    "start_error": "Session unavailable"
+                  }
+                ],
+                "prerequisite_blockers": ["task-1"],
+                "require_accepted_after": true,
+                "dependencies_complete": true,
+                "stage": "review",
+                "stage_kind": "code",
+                "thread": {"channel": "chat", "chat_id": "room"},
+                "lineage": [
+                  {"todo_id": "task-1", "superseded_by": "task-2"},
+                  {"todo_id": "task-2", "continues": "task-1"}
+                ]
+              }
+            }
+          ],
+          "counts": {"open": 2, "closed": 0, "needs_you": 0}
         }
       }
     },
@@ -273,6 +338,16 @@
       }
     },
     {
+      "name": "an outstanding outside decision blocks completion",
+      "schema": "todo-view",
+      "expected": {
+        "definition": "TodoCloseGuard",
+        "value": {
+          "code": "outside_decision_pending"
+        }
+      }
+    },
+    {
       "name": "every kind the Agent still runs, in order, with its scheduled wake (#25811)",
       "schema": "todo-view",
       "expected": {
@@ -283,6 +358,39 @@
           "agent": "Fix the export button",
           "kinds": ["loop", "background", "monitor", "wake"],
           "wake_at": "2026-01-12T09:30:00Z"
+        }
+      }
+    },
+    {
+      "name": "provenance and revision fields, and a concern note (#34278)",
+      "schema": "task-core",
+      "expected": {
+        "definition": "TaskList",
+        "value": {
+          "tasks": [
+            {
+              "manager": "assistant",
+              "id": "task-provenance",
+              "title": "Draft the release notes",
+              "phase": "idle",
+              "updated_at": "2026-01-12T10:00:00Z",
+              "direction_id": "conversation-1",
+              "state_revision": 7,
+              "owner_requested": true,
+              "inbox_item": "inbox-1",
+              "split_from": "task-source",
+              "merged_into": "task-target"
+            },
+            {
+              "manager": "assistant",
+              "id": "task-concern",
+              "title": "Keep an eye on the release",
+              "phase": "idle",
+              "updated_at": "2026-01-12T09:00:00Z",
+              "kind": "concern"
+            }
+          ],
+          "counts": {"open": 2, "closed": 0, "needs_you": 0}
         }
       }
     },
@@ -343,6 +451,20 @@
           "machine_id": "example-computer",
           "runtime": "claude",
           "model": "example-model"
+        }
+      }
+    },
+    {
+      "name": "a planned run carrying resolved preset and effort",
+      "schema": "task-core",
+      "expected": {
+        "definition": "TaskPlannedRun",
+        "value": {
+          "machine_id": "example-computer",
+          "runtime": "codex",
+          "model": "example-model",
+          "preset": "dev",
+          "effort": "medium"
         }
       }
     },

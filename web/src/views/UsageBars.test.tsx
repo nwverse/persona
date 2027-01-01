@@ -12,8 +12,8 @@ import { onDraftEvent, type DraftEvent } from "../lib/drafts";
 import { openFirstScreenGateForRoute } from "../lib/first-screen-gate";
 import { closePanel } from "../lib/panel";
 import { remainingText, timelinePosition } from "../lib/usage-popover";
-import { createUsageAliasStore, resetUsageTimelineOpen, resetUsageViewMode, USAGE_TIMELINE_OPEN_KEY, USAGE_VIEW_MODE_KEY } from "../lib/usage-popover-model";
-import { displayUsageAccounts, PINNED_USAGE_ACCOUNTS_KEY, remainingTone, resetPinnedUsageAccounts, resetUsagePercentScale, setUsagePercentScale, USAGE_PERCENT_SCALE_KEY, usageWindowPinId, type UsageAccount, type UnconnectedProvider } from "../lib/usage-windows";
+import { createUsageAliasStore, resetUsageTimelineOpen, resetUsageViewMode, USAGE_TIMELINE_OPEN_KEY, USAGE_UNCONNECTED_OPEN_KEY, USAGE_VIEW_MODE_KEY } from "../lib/usage-popover-model";
+import { displayUsageAccounts, PINNED_USAGE_ACCOUNTS_KEY, remainingTone, resetPinnedUsageAccounts, resetUsagePercentScale, setPinnedUsageAccounts, setUsagePercentScale, USAGE_PERCENT_SCALE_KEY, usageWindowPinId, type UsageAccount, type UnconnectedProvider } from "../lib/usage-windows";
 import { SidePanel } from "./shell/overlays/SidePanel";
 import { UsageBars } from "./UsageBars";
 import { compactResetText, computeUsagePopoverLayout, packedColumnHeight, POPOVER_HYSTERESIS_PX, providerHue, UsagePanel, UsagePopover, visibleTimelineTickHours } from "./UsagePopover";
@@ -62,6 +62,8 @@ const account = (id: string, used5: number, used7: number, o: Partial<UsageAccou
   ],
   ...o,
 });
+
+beforeEach(() => localStorage.removeItem(USAGE_UNCONNECTED_OPEN_KEY));
 
 describe("the sidebar's usage strip", () => {
   it("is not drawn without data", () => {
@@ -642,8 +644,12 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       expect(document.querySelectorAll("[data-usage-pin]")).toHaveLength(4);
       const unconnectedToggle = document.querySelector<HTMLButtonElement>("[data-usage-unconnected-toggle]")!;
       expect(unconnectedToggle).not.toBeNull();
+      expect(unconnectedToggle.getAttribute("aria-expanded")).toBe("true");
+      expect(document.querySelectorAll("[data-usage-connect]")).toHaveLength(1);
+      await act(async () => unconnectedToggle.click());
       expect(unconnectedToggle.getAttribute("aria-expanded")).toBe("false");
       await act(async () => unconnectedToggle.click());
+      expect(unconnectedToggle.getAttribute("aria-expanded")).toBe("true");
       expect(document.querySelectorAll("[data-usage-connect]")).toHaveLength(1);
 
       // Also pin Codex Pro and DeepSeek balance
@@ -1837,7 +1843,7 @@ describe("grouped windows, extension metadata, compact views, and collapsible ti
       // Collapse again
       await act(async () => toggle.click());
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
-      expect(localStorage.getItem(USAGE_TIMELINE_OPEN_KEY)).toBeNull();
+      expect(localStorage.getItem(USAGE_TIMELINE_OPEN_KEY)).toBe("0");
     } finally {
       await act(async () => root.unmount());
       host.remove();
@@ -2182,6 +2188,23 @@ describe("Codex historical rollout readings", () => {
       const host = panel([old], mode);
       expect(host.querySelector("[data-usage-historical-reading]")?.textContent).toContain("Machine B");
       expect(host.querySelector("[data-timeline-row], [data-usage-table-row]")).toBeNull();
+    }
+  });
+
+  it.each(["summary", "compact", "icon"] as const)("does not use the historical fallback for healthy current accounts in the %s attention-only strip", (variant) => {
+    const unconnected: UnconnectedProvider[] = [{ id: "claude", title: "Claude Code", agent: "claude" }];
+    try {
+      for (const pinned of [[], ["removed-pin"]]) {
+        setPinnedUsageAccounts(pinned);
+        const html = renderToStaticMarkup(<UsageBars accounts={[live, old]} unconnected={unconnected} attentionOnly variant={variant} now={NOW} />);
+        expect(html).toBe("");
+      }
+      setPinnedUsageAccounts([live.id]);
+      const pinnedHtml = renderToStaticMarkup(<UsageBars accounts={[live, old]} attentionOnly variant={variant} now={NOW} />);
+      expect(pinnedHtml).toContain('role="progressbar"');
+      expect(pinnedHtml).not.toContain(t("usage.codex_local_reading"));
+    } finally {
+      resetPinnedUsageAccounts();
     }
   });
 
@@ -3302,14 +3325,32 @@ describe("Antigravity account freshness", () => {
     expect(markup).not.toContain('role="progressbar"');
   });
 
-  it("gives the stale notice its own row next to a fresh account", () => {
+  it("gives the stale notice its own row next to a fresh account of another provider", () => {
     const host = document.createElement("div");
-    host.innerHTML = renderToStaticMarkup(<UsageBars accounts={[pro, old]} now={NOW} />);
+    host.innerHTML = renderToStaticMarkup(<UsageBars accounts={[{ ...pro, provider: "codex" }, old]} now={NOW} />);
     const notice = host.querySelector('[data-usage-notice-strip="Ultra"]')!;
     expect(notice.parentElement?.classList.contains("flex-wrap")).toBe(true);
     expect(notice.classList.contains("basis-full")).toBe(true);
     expect(notice.lastElementChild?.classList.contains("truncate")).toBe(false);
     expect(host.textContent).toContain("73%");
+  });
+
+  it("keeps the stale Antigravity notice in attention-only mode beside a healthy account of another provider", () => {
+    const html = renderToStaticMarkup(<UsageBars accounts={[{ ...pro, provider: "codex" }, old]} attentionOnly now={NOW} />);
+    expect(html).toContain('data-usage-notice-strip="Ultra"');
+    expect(html).toContain(t("usage.stale_quota"));
+    expect(html).not.toContain("73%");
+  });
+
+  it.each(["summary", "compact", "icon"] as const)("folds the stale notice into the popover beside a fresh reading of the provider in the %s strip (#50088)", (variant) => {
+    expect(renderToStaticMarkup(<UsageBars accounts={[pro, old]} attentionOnly variant={variant} now={NOW} />)).toBe("");
+    const always = renderToStaticMarkup(<UsageBars accounts={[pro, old]} variant={variant} now={NOW} />);
+    expect(always).toContain("73%");
+    expect(always).not.toContain("Ultra");
+    expect(always).not.toContain(t("usage.stale_quota"));
+    const popover = renderToStaticMarkup(<UsagePopover accounts={[pro, old]} now={NOW} />);
+    expect(popover).toContain("Ultra");
+    expect(popover).toContain(t("usage.stale_quota"));
   });
 
   it("checks the deadline at completion when a reading expires during refresh", async () => {
@@ -3434,5 +3475,174 @@ describe("Antigravity account freshness", () => {
       await act(async () => root.unmount());
       fetcher.mockRestore();
     }
+  });
+});
+
+describe("a gateway's account pool in the strip (#50088)", () => {
+  const VARIANTS = ["summary", "compact", "icon"] as const;
+  const seat = (id: string, left: number, o: Partial<UsageAccount> = {}): UsageAccount => ({
+    ...account(id, 0, 100 - left), provider: "claude", name: `Seat ${id}`, sources: ["Relay"], seats: [{ source: "src-1", state: "available" }], ...o,
+  });
+  const resting = seat("pro", 0);
+  const healthy = [seat("max-1", 60), seat("max-2", 70), seat("max-3", 80)];
+  const draw = (accounts: UsageAccount[], o: Partial<Parameters<typeof UsageBars>[0]> = {}) => {
+    const host = document.createElement("div");
+    host.innerHTML = renderToStaticMarkup(<UsageBars accounts={accounts} now={NOW} {...o} />);
+    return { host, button: host.querySelector("button"), pools: [...host.querySelectorAll<HTMLElement>('[data-usage-item="pool"]')] };
+  };
+  afterEach(() => { resetPinnedUsageAccounts(); resetUsagePercentScale(); });
+
+  it.each(VARIANTS)("stays away in attention mode while one seat rests among healthy ones, in the %s strip", (variant) => {
+    expect(draw([resting, ...healthy], { attentionOnly: true, variant }).button).toBeNull();
+    const mine = draw([resting, ...healthy, account("mine", 90, 20)], { attentionOnly: true, variant }).host;
+    expect(mine.innerHTML).toContain("账号 mine");
+    expect(mine.innerHTML).not.toContain("Seat pro");
+  });
+
+  it("is one row with the available seats and their average, its words in full in the label and tooltip", async () => {
+    for (const [language, name, words] of [
+      ["en", "Claude pool", "Seats available: 3/4 · average schedulable 70%"],
+      ["ja", "Claude プール", "利用可能なシート 3/4 · 平均割り当て可能 70%"],
+      ["zh-Hans", "Claude 账号池", "可用席位 3/4 · 平均可调度 70%"],
+    ] as const) {
+      await initI18n(language);
+      const { host, pools: [pool] } = draw([resting, ...healthy, account("mine", 10, 20)]);
+      expect(pool.lastElementChild!.textContent).toBe("3/4 · 70%");
+      expect(pool.textContent).toContain(name);
+      expect(pool.title).toBe(`${name} · ${words} · ${t("usage.sources_title", { sources: "Relay" })}`);
+      const ring = pool.querySelector('[role="progressbar"]')!;
+      expect([ring.getAttribute("aria-label"), ring.getAttribute("aria-valuenow"), ring.getAttribute("aria-valuetext"), ring.getAttribute("data-tone")]).toEqual([`${name} · ${words}`, "70", null, "green"]);
+      expect(host.querySelectorAll("[data-usage-item]")).toHaveLength(2);
+      expect(host.textContent).not.toContain("Seat ");
+      for (const variant of ["compact", "icon"] as const) {
+        const { button, pools } = draw([resting, ...healthy], { variant });
+        expect(button!.getAttribute("aria-label")).toBe(`${t("usage.title")} · ${name} · ${words}`);
+        expect(button!.querySelector('[role="progressbar"]')!.getAttribute("aria-valuenow")).toBe("70");
+        expect(button!.querySelector("[data-usage-alert]")).toBeNull();
+        if (variant === "compact") expect(pools[0].textContent).toBe("3/4 · 70%");
+      }
+    }
+  });
+
+  it("counts the seats without a reading", () => {
+    const unread = [{ source: "src-1", provider: "claude", state: "available" }, { source: "src-1", provider: "claude", state: "cooling" }];
+    expect(draw([healthy[0]], { unread }).pools[0].lastElementChild!.textContent).toBe("2/3 · 60%");
+    expect(draw([healthy[0]]).pools).toHaveLength(0);
+  });
+
+  it.each(["remaining", "used"] as const)("says that no seat is available by the count alone on the %s scale, in every variant", (scale) => {
+    setUsagePercentScale(scale);
+    for (const attentionOnly of [true, false]) {
+      for (const variant of VARIANTS) {
+        const { button } = draw([resting, seat("b", 0), seat("c", 90, { seats: [{ source: "src-1", state: "cooling" }] })], { attentionOnly, variant });
+        expect(button!.outerHTML).toContain("可用席位 0/3");
+        expect(button!.outerHTML.replace(/style="[^"]*"/g, "")).not.toContain("100%");
+        if (variant !== "icon") expect(button!.textContent).toContain("0/3");
+        if (variant !== "summary") expect(button!.querySelector('[data-usage-alert="red"]')).not.toBeNull();
+        const ring = button!.querySelector('[role="progressbar"]')!;
+        // The count, never "0% used" (or left), is what a screen reader says of it.
+        expect([ring.getAttribute("aria-valuenow"), ring.getAttribute("aria-valuetext"), ring.getAttribute("data-tone")]).toEqual(["0", "可用席位 0/3", "red"]);
+      }
+    }
+  });
+
+  it("draws the one seat in use next to a disabled one as the account it is", () => {
+    const off = seat("off", 0, { seats: [{ source: "src-1", state: "disabled" }] });
+    const { host, pools } = draw([healthy[0], off]);
+    expect(pools).toHaveLength(0);
+    expect(host.textContent).toBe("Seat max-160%");
+    expect(draw([healthy[0], off], { attentionOnly: true }).button).toBeNull();
+  });
+
+  it("says that the quota is running out, not what can be scheduled, while the gateway's list says nothing", () => {
+    const unknown = { seats: [{ source: "src-1", state: "unknown" }] };
+    const { pools: [pool] } = draw([seat("a", 5, unknown), seat("b", 11, unknown)], { attentionOnly: true });
+    expect(pool.lastElementChild!.textContent).toBe("2/2 · 8%");
+    expect(pool.title).toContain("有剩余额度的席位 2/2 · 剩 8%");
+    expect(pool.querySelector('[data-tone="orange"]')).not.toBeNull();
+  });
+
+  it.each([[5, "orange"], [0, "red"]] as const)("does not count a seat without a reading as one with quota left, nor lets it hide a reading of %d%%", (left, tone) => {
+    const accounts = [seat("a", left, { seats: [{ source: "src-1", state: "unknown" }] })];
+    const o = { unread: [{ source: "src-1", provider: "claude", state: "available" }], attentionOnly: true };
+    const words = `Claude 账号池 · 可用席位 1/2 · 现有读数：剩 ${left}%`;
+    const { host, pools: [pool] } = draw(accounts, o);
+    expect(pool.lastElementChild!.textContent).toBe(`1/2 · ${left}%`);
+    expect(pool.title).toContain(words);
+    const ring = pool.querySelector('[role="progressbar"]')!;
+    expect([ring.getAttribute("aria-label"), ring.getAttribute("aria-valuenow"), ring.getAttribute("data-tone")]).toEqual([words, String(left), tone]);
+    expect(host.innerHTML).not.toContain("有剩余额度的席位");
+    for (const variant of ["compact", "icon"] as const) {
+      const { button } = draw(accounts, { ...o, variant });
+      expect(button!.getAttribute("aria-label")).toContain(words);
+      expect(button!.querySelector("[data-usage-alert]")).not.toBeNull();
+    }
+    setUsagePercentScale("used");
+    expect(draw(accounts, o).pools[0].title).toContain(`可用席位 1/2 · 现有读数：已用 ${100 - left}%`);
+  });
+
+  it("asks for attention by the models that the seats list, not by another model's window", () => {
+    const lists = { seats: [{ source: "src-1", state: "available", models: [{ names: ["claude-sonnet-5-6"], state: "available" }] }] };
+    const only = (id: string, model: string, left: number) => {
+      const a = seat(id, left, lists);
+      return { ...a, windows: [{ ...a.windows[1], model }] };
+    };
+    const { pools: [pool] } = draw([only("a", "Opus", 80), only("b", "Sonnet", 10)], { attentionOnly: true });
+    expect(pool.lastElementChild!.textContent).toBe("2/2 · 10%");
+    expect(pool.title).toContain("可用席位 2/2 · 平均可调度 10%");
+    expect(pool.querySelector('[data-tone="orange"]')).not.toBeNull();
+  });
+
+  it("follows the Used scale with what the available seats have used, and the tone with what is left above the reserve", () => {
+    const protectedSeat = seat("a", 30);
+    protectedSeat.windows[1].protect_percent = 85;
+    setUsagePercentScale("used");
+    const { pools: [pool] } = draw([resting, protectedSeat], { attentionOnly: true });
+    expect(pool.lastElementChild!.textContent).toBe("1/2 · 70%");
+    expect(pool.title).toContain("可用席位 1/2 · 已用 70%");
+    expect(pool.lastElementChild!.classList.contains("text-orange")).toBe(true);
+    setUsagePercentScale("remaining");
+    expect(draw([resting, protectedSeat], { attentionOnly: true }).pools[0].lastElementChild!.textContent).toBe("1/2 · 15%");
+  });
+
+  it("shows no number while nothing says how much is left, or only old readings do", () => {
+    const bare = seat("a", 0, { windows: [], notice: "No reading" });
+    const { pools: [quiet], host } = draw([bare], { unread: [{ source: "src-1", provider: "claude", state: "available" }] });
+    expect(quiet.lastElementChild!.textContent).toBe("2/2");
+    expect(host.querySelector('[role="progressbar"]')).toBeNull();
+    expect(quiet.querySelector('[role="img"]')!.getAttribute("aria-label")).toBe("Claude 账号池 · 可用席位 2/2");
+    const old = { stale: true, seats: [{ source: "src-1", state: "unknown" }] };
+    for (const variant of VARIANTS) {
+      const { button } = draw([seat("a", 0, old), seat("b", 60, old)], { variant });
+      expect(button!.outerHTML).toContain(`Claude 账号池 · ${t("usage.stale_title")}`);
+      expect(button!.outerHTML).not.toMatch(/\d%<|0\/2|data-usage-alert/);
+    }
+    expect(draw([seat("a", 0, old), seat("b", 60, old)], { attentionOnly: true }).button).toBeNull();
+  });
+
+  it("names each gateway once two pool the same provider, and tags them when the row is dense", () => {
+    const second = (id: string, left: number) => seat(id, left, { sources: ["Backup"], seats: [{ source: "src-2", state: "available" }] });
+    const accounts = [seat("a", 60), seat("b", 60), second("c", 40), second("d", 40)];
+    expect(draw(accounts).pools.map((p) => p.children[1].textContent)).toEqual(["Backup", "Relay"]);
+    const { pools } = draw([...accounts, balanceAccount("ds", "12.34")]);
+    expect(pools.map((p) => p.querySelector("[data-usage-subtag]")?.textContent)).toEqual(["Back", "Rela"]);
+    expect(pools.every((p) => p.classList.contains("shrink-0") && p.parentElement!.classList.contains("flex-wrap"))).toBe(true);
+  });
+
+  it.each(VARIANTS)("lets a pinned seat or window of the pool win in the %s strip, resting or not", (variant) => {
+    for (const pin of ["pro", usageWindowPinId("pro", resting.windows[1])]) {
+      setPinnedUsageAccounts([pin]);
+      for (const attentionOnly of [true, false]) {
+        const { button, pools } = draw([resting, ...healthy], { attentionOnly, variant });
+        expect(pools).toHaveLength(0);
+        expect(button!.outerHTML).toContain("Seat pro");
+        expect(button!.querySelector('[role="progressbar"]')!.getAttribute("aria-valuenow")).toBe("0");
+      }
+    }
+  });
+
+  it("still lists every seat in the popover", () => {
+    const html = renderToStaticMarkup(<UsagePopover accounts={displayUsageAccounts([resting, ...healthy], NOW)} now={NOW} />);
+    for (const { name } of [resting, ...healthy]) expect(html).toContain(name);
   });
 });

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,10 +20,7 @@ import (
 
 func seedIntegrationsV2Preference(t *testing.T, s *Service, on bool) {
 	t.Helper()
-	setSettings(t, s, func(v *Settings) {
-		b := on
-		v.IntegrationsV2 = &b
-	})
+	setSettings(t, s, func(v *Settings) { v.Retired = savedtest.Retired("integrations_v2", on) })
 }
 
 func TestChannelRoutingModes(t *testing.T) {
@@ -244,7 +242,7 @@ func TestChannelThreadIdleHoursRotationAndPruning(t *testing.T) {
 	if f.sent() != 2 || lastSendOnceSession(f) != s2 {
 		t.Fatalf("m5 at +10d with idle=0: starts=%d session=%q want %q", f.sent(), lastSendOnceSession(f), s2)
 	}
-	clock.advance(channelThreadsKeepFor + time.Minute)
+	clock.advance(channelroute.ThreadsKeepFor + time.Minute)
 	if err := s.channelForward(ctx, "examplechat", groupMsg("m6")); err != nil {
 		t.Fatal(err)
 	}

@@ -120,13 +120,61 @@ public nonisolated enum ShareRedact {
 
     public enum SenderRole: Sendable { case user, assistant }
 
-    public enum ScanError: Error { case deadlineExceeded }
+    public enum ScanError: Error, Equatable, Sendable, LocalizedError {
+        case deadlineExceeded
+
+        public var errorDescription: String? {
+            switch self {
+            case .deadlineExceeded:
+                String(localized: "Scanning for private details timed out before it could finish.")
+            }
+        }
+    }
+
+    internal struct URLHit: Equatable, Sendable {
+        let range: NSRange
+        let schemeLength: Int
+    }
+
+    internal struct URLScanResult: Equatable, Sendable {
+        let hits: [URLHit]
+        let steps: Int
+    }
+
+    private enum DeadlineCheck {
+        case none
+        case instant(ContinuousClock.Instant)
+        case custom(() -> Bool)
+
+        func expired() -> Bool {
+            switch self {
+            case .none: false
+            case .instant(let deadline): ContinuousClock.now >= deadline
+            case .custom(let predicate): predicate()
+            }
+        }
+    }
 
     /// Detects sensitive spans and counts for the selected mode. An incomplete scan throws.
+    /// Pass `until: nil` when a caller (such as a deterministic test) does not want a wall-clock cutoff.
     public static func analyze(
-        _ text: String, options: Options = Options(), until deadline: ContinuousClock.Instant = BoundedRegex.deadline()
+        _ text: String, options: Options = Options(), until deadline: ContinuousClock.Instant? = BoundedRegex.deadline()
     ) throws -> Analysis {
-        let candidates = try detect(in: text, customTerms: options.customTerms, until: deadline)
+        try analyze(text, options: options, check: deadline.map(DeadlineCheck.instant) ?? .none)
+    }
+
+    internal static func analyze(
+        _ text: String, options: Options = Options(), isExpired: () -> Bool
+    ) throws -> Analysis {
+        try withoutActuallyEscaping(isExpired) { escaped in
+            try analyze(text, options: options, check: .custom(escaped))
+        }
+    }
+
+    private static func analyze(
+        _ text: String, options: Options, check: DeadlineCheck
+    ) throws -> Analysis {
+        let candidates = try detect(in: text, customTerms: options.customTerms, check: check)
             .sorted { $0.range.location < $1.range.location }
         let active = options.mode == .off ? [] : candidates.filter {
             options.enabledCategories.contains($0.placeholder.category)
@@ -136,9 +184,11 @@ public nonisolated enum ShareRedact {
     }
 
     /// Uses semantic replacements in each active mode so plain-text exports can use the same options as image exports.
-    public static func redactPlainText(_ text: String, options: Options = Options()) throws -> String {
+    public static func redactPlainText(
+        _ text: String, options: Options = Options(), until deadline: ContinuousClock.Instant? = BoundedRegex.deadline()
+    ) throws -> String {
         guard options.mode != .off, !options.enabledCategories.isEmpty else { return text }
-        return try analyze(text, options: options).slices(in: text).map { slice in
+        return try analyze(text, options: options, until: deadline).slices(in: text).map { slice in
             switch slice {
             case .text(let visible): visible
             case .redacted(let match): match.replacement
@@ -224,18 +274,77 @@ public nonisolated enum ShareRedact {
         return ShareRedactSummary(totalByCategory: totals, activeByCategory: active)
     }
 
+    private struct TextProfile {
+        var hasColon = false
+        var hasEquals = false
+        var hasAt = false
+        var hasDot = false
+        var hasDigit = false
+        var hasPlus = false
+        var hasHyphen = false
+        var hasUnderscore = false
+        var hasUpperA = false
+        var hasSlash = false
+        var hasBackslash = false
+        var hasSpaceOrTab = false
+
+        init(_ units: [UInt16]) {
+            for u in units {
+                if u >= 0x30 && u <= 0x39 {
+                    hasDigit = true
+                } else {
+                    switch u {
+                    case 0x3A: hasColon = true
+                    case 0x3D: hasEquals = true
+                    case 0x40: hasAt = true
+                    case 0x2E: hasDot = true
+                    case 0x2B: hasPlus = true
+                    case 0x2D: hasHyphen = true
+                    case 0x5F: hasUnderscore = true
+                    case 0x41: hasUpperA = true
+                    case 0x2F: hasSlash = true
+                    case 0x5C: hasBackslash = true
+                    case 0x20, 0x09: hasSpaceOrTab = true
+                    default: break
+                    }
+                }
+            }
+        }
+    }
+
     private static func detect(
-        in text: String, customTerms: [String], until deadline: ContinuousClock.Instant
+        in text: String, customTerms: [String], check: DeadlineCheck
     ) throws -> [Candidate] {
         guard !text.isEmpty else { return [] }
+        guard !check.expired() else { throw ScanError.deadlineExceeded }
         let source = text as NSString
         let extent = NSRange(location: 0, length: source.length)
+        let units = Array(text.utf16)
+        let profile = TextProfile(units)
         var candidates: [Candidate] = []
 
         func matches(_ pattern: NSRegularExpression) throws -> [NSTextCheckingResult] {
-            let result = BoundedRegex.matches(pattern, in: text, range: extent, until: deadline)
-            guard result.finished else { throw ScanError.deadlineExceeded }
-            return result.matches
+            switch check {
+            case .none:
+                return pattern.matches(in: text, range: extent)
+            case .instant(let deadline):
+                let result = BoundedRegex.matches(pattern, in: text, range: extent, until: deadline)
+                guard result.finished else { throw ScanError.deadlineExceeded }
+                return result.matches
+            case .custom(let predicate):
+                guard !predicate() else { throw ScanError.deadlineExceeded }
+                var found: [NSTextCheckingResult] = []
+                var finished = true
+                pattern.enumerateMatches(in: text, options: .reportProgress, range: extent) { match, _, stop in
+                    if let match { found.append(match) }
+                    if predicate() {
+                        finished = false
+                        stop.pointee = true
+                    }
+                }
+                guard finished else { throw ScanError.deadlineExceeded }
+                return found
+            }
         }
 
         func add(_ range: NSRange, as placeholder: Placeholder) {
@@ -253,89 +362,299 @@ public nonisolated enum ShareRedact {
             }
         }
 
-        try scan(Pattern.cookie, as: .secretValue, group: 1)
-        for hit in try matches(Pattern.secretPair) {
-            let values = ["double", "single", "bare"].map { hit.range(withName: $0) }
-            guard let value = values.first(where: { $0.location != NSNotFound }) else { continue }
-            let key = source.substring(with: hit.range(withName: "key"))
-            var range = value
-            if key.lowercased() == "authorization" {
-                let credential = source.substring(with: value)
-                if let space = credential.firstIndex(where: { $0 == " " || $0 == "\t" }),
-                   ["bearer", "basic", "token"].contains(credential[..<space].lowercased()) {
-                    let payload = credential[space...].drop(while: { $0 == " " || $0 == "\t" })
-                    if !payload.isEmpty {
-                        let length = payload.utf16.count
-                        range = NSRange(location: NSMaxRange(value) - length, length: length)
+        if profile.hasColon && profile.hasEquals {
+            try scan(Pattern.cookie, as: .secretValue, group: 1)
+        }
+        if profile.hasColon || profile.hasEquals {
+            for hit in try matches(Pattern.secretPair) {
+                let values = ["double", "single", "bare"].map { hit.range(withName: $0) }
+                guard let value = values.first(where: { $0.location != NSNotFound }) else { continue }
+                let key = source.substring(with: hit.range(withName: "key"))
+                var range = value
+                if key.lowercased() == "authorization" {
+                    let credential = source.substring(with: value)
+                    if let space = credential.firstIndex(where: { $0 == " " || $0 == "\t" }),
+                       ["bearer", "basic", "token"].contains(credential[..<space].lowercased()) {
+                        let payload = credential[space...].drop(while: { $0 == " " || $0 == "\t" })
+                        if !payload.isEmpty {
+                            let length = payload.utf16.count
+                            range = NSRange(location: NSMaxRange(value) - length, length: length)
+                        }
                     }
                 }
+                add(range, as: .secretValue)
             }
-            add(range, as: .secretValue)
         }
-        try scan(Pattern.bearer, as: .secretValue, group: 1) { value in
-            value.contains { "0123456789_.~+/=-".contains($0) }
-                || zip(value, value.dropFirst()).contains { $0.isLowercase && $1.isUppercase }
+        if profile.hasSpaceOrTab {
+            try scan(Pattern.bearer, as: .secretValue, group: 1) { value in
+                value.contains { "0123456789_.~+/=-".contains($0) }
+                    || zip(value, value.dropFirst()).contains { $0.isLowercase && $1.isUppercase }
+            }
         }
-        for hit in try matches(Pattern.apiKey) {
-            add(hit.range, as: hit.range(at: 1).location == NSNotFound ? .token : .openAIKey)
+        if profile.hasHyphen || profile.hasUnderscore || profile.hasUpperA {
+            for hit in try matches(Pattern.apiKey) {
+                add(hit.range, as: hit.range(at: 1).location == NSNotFound ? .token : .openAIKey)
+            }
         }
-        try scan(Pattern.jwt, as: .secretValue)
-        try scan(Pattern.privateKey, as: .secretValue)
+        if profile.hasDot && source.range(of: "eyJ", options: .literal).location != NSNotFound {
+            try scan(Pattern.jwt, as: .secretValue)
+        }
+        if profile.hasHyphen
+            && source.range(of: "-----BEGIN ", options: .literal).location != NSNotFound
+            && source.range(of: "-----END ", options: .literal).location != NSNotFound {
+            let begins = try matches(Pattern.privateKeyBegin)
+            let ends = try matches(Pattern.privateKeyEnd)
+            var endsByLabel: [String: [NSRange]] = [:]
+            for end in ends {
+                let label = source.substring(with: end.range(at: 1))
+                endsByLabel[label, default: []].append(end.range)
+            }
+            var endCursorByLabel: [String: Int] = [:]
+            var lastBlockEnd = 0
+            for begin in begins {
+                guard begin.range.location >= lastBlockEnd else { continue }
+                let label = source.substring(with: begin.range(at: 1))
+                guard let labelEnds = endsByLabel[label] else { continue }
+                var cursor = endCursorByLabel[label, default: 0]
+                let beginEnd = NSMaxRange(begin.range)
+                while cursor < labelEnds.count && labelEnds[cursor].location < beginEnd {
+                    cursor += 1
+                }
+                endCursorByLabel[label] = cursor
+                if cursor < labelEnds.count {
+                    let blockEnd = NSMaxRange(labelEnds[cursor])
+                    add(NSRange(location: begin.range.location, length: blockEnd - begin.range.location), as: .secretValue)
+                    lastBlockEnd = blockEnd
+                }
+            }
+        }
 
-        let urls = try matches(Pattern.url)
+        let urls = try scanURLs(units: units, isExpired: check.expired).hits
         var userInfoEnds: Set<Int> = []
         for hit in urls {
             let url = source.substring(with: hit.range)
-            let credentials = urlCredentials(in: url, schemeLength: hit.range(at: 1).length)
+            let credentials = urlCredentials(in: url, schemeLength: hit.schemeLength)
             if let end = credentials.userInfoEnd { userInfoEnds.insert(hit.range.location + end) }
             for value in credentials.values {
                 add(NSRange(location: hit.range.location + value.location, length: value.length), as: .secretValue)
             }
         }
-        var urlIndex = 0
-        for hit in try matches(Pattern.opaqueToken) {
-            while urlIndex < urls.count && NSMaxRange(urls[urlIndex].range) <= hit.range.location {
-                urlIndex += 1
+        if profile.hasDigit {
+            var urlIndex = 0
+            for hit in try matches(Pattern.opaqueToken) {
+                while urlIndex < urls.count && NSMaxRange(urls[urlIndex].range) <= hit.range.location {
+                    urlIndex += 1
+                }
+                if urlIndex < urls.count && urls[urlIndex].range.location < NSMaxRange(hit.range) { continue }
+                if isOpaqueToken(source.substring(with: hit.range)) { add(hit.range, as: .token) }
             }
-            if urlIndex < urls.count && urls[urlIndex].range.location < NSMaxRange(hit.range) { continue }
-            if isOpaqueToken(source.substring(with: hit.range)) { add(hit.range, as: .token) }
         }
 
         // The @ between a URL's user info and host is an authority delimiter.
-        for hit in try matches(Pattern.email) where !userInfoEnds.contains(NSMaxRange(hit.range(at: 1))) {
-            add(hit.range, as: .email)
+        if profile.hasAt && profile.hasDot {
+            for hit in try matches(Pattern.email) where !userInfoEnds.contains(NSMaxRange(hit.range(at: 1))) {
+                add(hit.range, as: .email)
+            }
         }
-        try scan(Pattern.chinesePhone, as: .phone)
-        try scan(Pattern.internationalPhone, as: .phone) { (8...15).contains($0.filter(\.isNumber).count) }
-        try scan(Pattern.northAmericanPhone, as: .phone)
-        try scan(Pattern.card, as: .card, accepting: isCardNumber)
-        try scan(Pattern.chineseID, as: .id)
-        try scan(Pattern.usSocialSecurityNumber, as: .id)
+        if profile.hasDigit {
+            try scan(Pattern.chinesePhone, as: .phone)
+            if profile.hasPlus {
+                try scan(Pattern.internationalPhone, as: .phone) { (8...15).contains($0.filter(\.isNumber).count) }
+            }
+            try scan(Pattern.northAmericanPhone, as: .phone)
+            try scan(Pattern.card, as: .card, accepting: isCardNumber)
+            try scan(Pattern.chineseID, as: .id)
+            if profile.hasHyphen {
+                try scan(Pattern.usSocialSecurityNumber, as: .id)
+            }
+            if profile.hasDot {
+                try scan(Pattern.ipv4, as: .ip) { isIPv4Address($0[...]) }
+            }
+        }
+        if profile.hasColon {
+            for hit in try matches(Pattern.ipv6) {
+                let start = hit.range.location
+                let end = NSMaxRange(hit.range)
+                let bracketed = start > 0 && end < source.length
+                    && source.character(at: start - 1) == 0x5B && source.character(at: end) == 0x5D
+                let address = source.substring(with: hit.range).prefix(while: { $0 != "%" })
+                guard bracketed || address != "::", isIPv6Address(address) else { continue }
+                add(bracketed ? NSRange(location: start - 1, length: hit.range.length + 2) : hit.range, as: .ip)
+            }
+        }
+        if profile.hasSlash || profile.hasBackslash {
+            for hit in try matches(Pattern.home) {
+                let last = source.character(at: NSMaxRange(hit.range) - 1)
+                add(hit.range, as: last == 0x2F || last == 0x5C ? .homeDirectory : .home)
+            }
+        }
 
-        try scan(Pattern.ipv4, as: .ip) { isIPv4Address($0[...]) }
-        for hit in try matches(Pattern.ipv6) {
-            let start = hit.range.location
-            let end = NSMaxRange(hit.range)
-            let bracketed = start > 0 && end < source.length
-                && source.character(at: start - 1) == 0x5B && source.character(at: end) == 0x5D
-            let address = source.substring(with: hit.range).prefix(while: { $0 != "%" })
-            guard bracketed || address != "::", isIPv6Address(address) else { continue }
-            add(bracketed ? NSRange(location: start - 1, length: hit.range.length + 2) : hit.range, as: .ip)
-        }
-        for hit in try matches(Pattern.home) {
-            let last = source.character(at: NSMaxRange(hit.range) - 1)
-            add(hit.range, as: last == 0x2F || last == 0x5C ? .homeDirectory : .home)
-        }
-
+        var seenTerms: Set<String> = []
         for input in customTerms {
             let term = input.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !term.isEmpty else { continue }
-            let literal = NSRegularExpression.escapedPattern(for: term)
-            // A zero-width lookahead also sees overlapping occurrences of the same literal.
-            let pattern = try NSRegularExpression(pattern: "(?=(\(literal)))", options: .caseInsensitive)
-            try scan(pattern, as: .custom, group: 1)
+            guard !term.isEmpty, seenTerms.insert(term).inserted else { continue }
+            guard !check.expired() else { throw ScanError.deadlineExceeded }
+            var position = 0
+            var hitsForTerm = 0
+            while position < extent.length {
+                let range = source.range(
+                    of: term,
+                    options: [.caseInsensitive, .literal],
+                    range: NSRange(location: position, length: extent.length - position)
+                )
+                if range.location == NSNotFound { break }
+                add(range, as: .custom)
+                // Advance by one UTF-16 code unit so overlapping occurrences of the same literal are also found.
+                position = range.location + 1
+                hitsForTerm += 1
+                if hitsForTerm & 63 == 0 && check.expired() {
+                    throw ScanError.deadlineExceeded
+                }
+            }
         }
         return candidates
+    }
+
+    internal static func scanURLs(
+        in text: String, isExpired: () -> Bool = { false }
+    ) throws -> URLScanResult {
+        try scanURLs(units: Array(text.utf16), isExpired: isExpired)
+    }
+
+    /// Linear-time scanner matching the exact same absolute (`scheme://…`, `www.…`) and relative (`/path?query…`) URLs
+    /// as the original URL regex, without quadratic backtracking on long slash-heavy text with no spaces.
+    private static func scanURLs(
+        units: [UInt16], isExpired: () -> Bool
+    ) throws -> URLScanResult {
+        guard !isExpired() else { throw ScanError.deadlineExceeded }
+        let count = units.count
+        var hits: [URLHit] = []
+        var steps = 0
+        var pos = 0
+
+        @inline(__always) func tick() throws {
+            steps += 1
+            if steps & 4095 == 0 && isExpired() {
+                throw ScanError.deadlineExceeded
+            }
+        }
+
+        while pos < count {
+            while pos < count && isURLDelimiter(units[pos]) {
+                pos += 1
+                try tick()
+            }
+            let runStart = pos
+            while pos < count && !isURLDelimiter(units[pos]) {
+                pos += 1
+                try tick()
+            }
+            let runEnd = pos
+            guard runStart < runEnd else { continue }
+
+            var i = runStart
+            var relativeStop = runStart
+            var relativeHasQuery = false
+
+            while i < runEnd {
+                let u = units[i]
+                try tick()
+
+                if isASCIIAlpha(u) {
+                    if i == runStart || !isSchemeLookbehind(units[i - 1]) {
+                        var k = i + 1
+                        while k < runEnd && isSchemeChar(units[k]) {
+                            k += 1
+                            try tick()
+                        }
+                        if k + 3 < runEnd && units[k] == 0x3A && units[k + 1] == 0x2F && units[k + 2] == 0x2F {
+                            hits.append(URLHit(range: NSRange(location: i, length: runEnd - i), schemeLength: (k + 3) - i))
+                            break
+                        }
+                        if i + 4 < runEnd
+                            && (u == 0x77 || u == 0x57)
+                            && (units[i + 1] == 0x77 || units[i + 1] == 0x57)
+                            && (units[i + 2] == 0x77 || units[i + 2] == 0x57)
+                            && units[i + 3] == 0x2E {
+                            hits.append(URLHit(range: NSRange(location: i, length: runEnd - i), schemeLength: 0))
+                            break
+                        }
+                        i = k
+                        continue
+                    }
+                } else if u == 0x2F {
+                    if i + 2 < runEnd
+                        && (i == runStart || !isRelativeLookbehind(units[i - 1]))
+                        && isRelativeFirstChar(units[i + 1]) {
+                        if i >= relativeStop {
+                            var j = i + 1
+                            while j < runEnd && units[j] != 0x3F && units[j] != 0x23 {
+                                j += 1
+                                try tick()
+                            }
+                            if j < runEnd && units[j] == 0x3F && j + 1 < runEnd {
+                                relativeHasQuery = true
+                                relativeStop = j + 1
+                            } else {
+                                relativeHasQuery = false
+                                relativeStop = min(j + 1, runEnd)
+                            }
+                        }
+                        if relativeHasQuery {
+                            hits.append(URLHit(range: NSRange(location: i, length: runEnd - i), schemeLength: 0))
+                            break
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+        return URLScanResult(hits: hits, steps: steps)
+    }
+
+    /// Matches ICU `\s` plus `<>"'` and parentheses, which terminate URL spans.
+    @inline(__always) private static func isURLDelimiter(_ u: UInt16) -> Bool {
+        if u <= 0x20 {
+            return u == 0x20 || (u >= 0x09 && u <= 0x0D)
+        }
+        if u < 0x80 {
+            switch u {
+            case 0x22, 0x27, 0x28, 0x29, 0x3C, 0x3E, 0x60:
+                return true
+            default:
+                return false
+            }
+        }
+        switch u {
+        case 0x0085, 0x00A0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000:
+            return true
+        default:
+            return false
+        }
+    }
+
+    @inline(__always) private static func isASCIIAlpha(_ u: UInt16) -> Bool {
+        (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A)
+    }
+
+    @inline(__always) private static func isASCIIDigit(_ u: UInt16) -> Bool {
+        u >= 0x30 && u <= 0x39
+    }
+
+    @inline(__always) private static func isSchemeChar(_ u: UInt16) -> Bool {
+        isASCIIAlpha(u) || isASCIIDigit(u) || u == 0x2B || u == 0x2E || u == 0x2D
+    }
+
+    @inline(__always) private static func isSchemeLookbehind(_ u: UInt16) -> Bool {
+        isSchemeChar(u) || u == 0x5F
+    }
+
+    @inline(__always) private static func isRelativeLookbehind(_ u: UInt16) -> Bool {
+        isASCIIAlpha(u) || isASCIIDigit(u) || u == 0x5F || u == 0x2F
+    }
+
+    @inline(__always) private static func isRelativeFirstChar(_ u: UInt16) -> Bool {
+        isASCIIAlpha(u) || isASCIIDigit(u) || u == 0x5F || u == 0x2E || u == 0x7E || u == 0x25 || u == 0x2D
     }
 
     private static func urlCredentials(in url: String, schemeLength: Int) -> (values: [NSRange], userInfoEnd: Int?) {
@@ -443,12 +762,9 @@ public nonisolated enum ShareRedact {
             + #"|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{35})(?![A-Za-z0-9_-])"#
         )
         static let jwt = regex(#"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])"#)
-        static let privateKey = regex(#"-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----[\s\S]*?-----END \1-----"#)
-        static let url = regex(
-            #"(?:(?<![a-z0-9_+.-])(?:([a-z][a-z0-9+.-]*+://)|www\.)|(?<![a-z0-9_/])/[a-z0-9_.~%-][^\s<>"'\x60()?#]*\?)"#
-            + #"[^\s<>"'\x60()]+"#, options: .caseInsensitive
-        )
-        static let opaqueToken = regex(#"(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+-]{28,}={0,2}(?![A-Za-z0-9_+/=-])"#)
+        static let privateKeyBegin = regex(#"-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----"#)
+        static let privateKeyEnd = regex(#"-----END ((?:[A-Z0-9]+ )*PRIVATE KEY)-----"#)
+        static let opaqueToken = regex(#"(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+-]{28,}+={0,2}(?![A-Za-z0-9_+/=-])"#)
         static let email = regex(
             #"(?<![a-z0-9_.+%-])([a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*)@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,63}(?![a-z0-9_-])"#,
             options: .caseInsensitive

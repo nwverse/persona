@@ -6,9 +6,8 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/hub/todoids"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,24 +23,25 @@ import (
 func (h *Hub) inboxRoutesRelayed(api *http.ServeMux) {
 	// An item is its manager's: the request names it (the manager its list stamped on it), else the default.
 	relay := func(w http.ResponseWriter, r *http.Request) { h.forwardOwned(w, r, h.byRequest) }
+	reader := h.lists()
 	for _, pattern := range assistantwire.InboxRoutes {
-		// The lists are localized item by item as they are merged (forwardInboxList).
+		// The lists are localized item by item as they are merged (ForwardInbox).
 		if key, ok := mergedLists[pattern]; ok { // the list: every manager's items
 			if pattern == "GET /api/v1/inbox" { // fetched again by every app at each push: reused (inbox_answers.go)
-				api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.mergedInbox(w, r, key, h.forwardInboxList) })
+				api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { reader.Inbox(w, r, key, reader.ForwardInbox) })
 				continue
 			}
-			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.mergeList(w, r, key, h.forwardInboxList) })
+			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { reader.Merge(w, r, key, reader.ForwardInbox) })
 			continue
 		}
 		if key, ok := pagedLists[pattern]; ok { // the done items' history: one manager's page, its items stamped
-			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.pagedList(w, r, key, h.forwardInboxList) })
+			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { reader.Page(w, r, key, reader.ForwardInbox) })
 			continue
 		}
 		if pattern == "GET /api/v1/inbox/{id}/senders" {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 				if !userDeviceWrite(principalOf(r.Context())) {
-					writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)
+					writeErrCode(w, http.StatusForbidden, httpauth.CodeMessagingWriteNeedsDevice, httpauth.ErrMessagingWriteNeedsDevice)
 					return
 				}
 				relay(w, r)
@@ -189,7 +189,7 @@ func nonDeviceMayUseSelectedSender(w http.ResponseWriter, r *http.Request) bool 
 		if answerOnly(r) {
 			writeErr(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
 		} else {
-			writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)
+			writeErrCode(w, http.StatusForbidden, httpauth.CodeMessagingWriteNeedsDevice, httpauth.ErrMessagingWriteNeedsDevice)
 		}
 		return false
 	}
@@ -197,16 +197,5 @@ func nonDeviceMayUseSelectedSender(w http.ResponseWriter, r *http.Request) bool 
 }
 
 func (h *Hub) handoffImagesAllowed(w http.ResponseWriter, r *http.Request, id string) bool {
-	if h.busConnOf(id) == nil || h.managerCan(id, assistantwire.CapabilityHandoffImages) {
-		return true
-	}
-	withImages, ok := todoids.CheckCreate(w, r, proto.MessageBodyLimit)
-	if !ok {
-		return false
-	}
-	if withImages {
-		apierr.WriteCode(w, http.StatusNotImplemented, "inbox_handoff_images_unsupported", i18n.Err("inbox-errors.handoff_images_unsupported"))
-		return false
-	}
-	return true
+	return httpauth.GuardHandoffImages(w, r, h.busConnOf(id) == nil || h.managerCan(id, assistantwire.CapabilityHandoffImages))
 }

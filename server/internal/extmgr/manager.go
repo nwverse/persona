@@ -25,23 +25,30 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/cliport"
-	"github.com/nwverse/persona/server/internal/collabwire"
-
 	"github.com/coder/websocket"
-
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
-	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/cliport"
+	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/botlink"
+	"github.com/nwverse/persona/server/internal/extmgr/cookiesync"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
+	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
+	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
+	"github.com/nwverse/persona/server/internal/extmgr/owneraction"
+	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
+	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
+	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
+	"github.com/nwverse/persona/server/internal/extmgr/xcall"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lcuconfirm"
@@ -51,7 +58,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/remoteimage"
 	"github.com/nwverse/persona/server/internal/secretkey"
-	"github.com/nwverse/persona/server/internal/subscriptions"
+	"github.com/nwverse/persona/server/internal/skydive/controlplane"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -72,6 +79,8 @@ type Options struct {
 	BuiltinBootstraps    map[string]extension.BuiltinBootstrap
 	BuiltinModuleAliases []string
 	ModuleAliasesChanged func()
+	// EnableModule turns the owner's switch of one module on. A claim calls it for the module it claimed.
+	EnableModule func(ctx context.Context, id string) error
 	// Modules seeds this manager's effective module choices before the first live update. The zero value has every
 	// module on.
 	Modules moduleswitch.Set
@@ -106,6 +115,11 @@ type Options struct {
 	Build      update.Build
 	Hub        Host
 	Devices    Devices
+	// KeepsChatTitle is the title policy for the Orca bots' chats (agents.HeldBots); nil keeps every title back.
+	KeepsChatTitle agents.KeepsChatTitle
+	// BlocksAgentSession is the block of a computer's Agent folder rules, for its Orca bots; nil blocks nothing (tests).
+	BlocksAgentSession agents.BlocksSession
+	BlocksAgentFolder  agents.BlocksFolder // the same of a folder alone: a bot that lives there is refused
 	// ManagerID is the manager's id ("" is the built-in one's, the assistant).
 	ManagerID string
 	// HubURL and HubClient are how the manager reaches the hub (its manager.json's hub, and the client that pins the
@@ -128,8 +142,7 @@ type Options struct {
 	// AssistantEvent tells the assistant an event the hub used to send it (feishu.owner).
 	AssistantEvent func(event string, params json.RawMessage)
 	WorkspaceTurns func() WorkspaceTurns
-	// GuestDM is the neutral one-to-one visitor-DM service. The composition root
-	// injects the concrete extmgr/larkxdm service; nil uses a fail-closed nop.
+	// GuestDM is the host-assembled visitor policy registry.
 	GuestDM      guestdm.Service
 	ScopedReview scopedReviewer
 	// AssistantSocket serves the assistant's WebSocket routes (assistantwire.SocketRoutes: a meeting's audio socket),
@@ -138,29 +151,24 @@ type Options struct {
 	// AudioStreamAdmission applies the Manager writer-lease gate before a migratable audio WebSocket is proxied to a
 	// candidate extension. The legacy Assistant socket applies the same gate itself. nil (tests) admits directly.
 	AudioStreamAdmission func() (release func(), ok bool)
+	// Runtime is the module-owned private runtime (local bridges and run
+	// credentials). The composition root supplies one; nil disables its seams.
+	Runtime RuntimeSeams
+	// PackageContracts are what the packages that take a module's slot must declare. Such a package is installed only
+	// from the official market and only when it fulfills its contract.
+	PackageContracts []moduleslot.Contract
 	// RecordingCapture returns the assistant's server-internal meeting capture port (a recordingwire.Capture);
 	// nil when recording is absent or switched off (tests).
 	RecordingCapture func() any
 	// RecordingBridge returns the independent host-Ports provider for the recording UDS seams. It does not depend on
 	// a live legacy Capture; nil falls back to type-asserting RecordingCapture for older embedders.
 	RecordingBridge func() any
-	// RecordingRuntime is the same Manager-scoped selector used by the Assistant. It decides both candidate seals,
-	// route fail-closed behavior and readiness; nil in older embedders preserves the default legacy seal.
-	RecordingRuntime *meetingbook.RecordingRuntime
-	// RestartManager performs the supervised full Manager restart after a trial selection is committed. Nil refuses
-	// the trial before freezing the current writer; an in-process writer swap is never substituted.
-	RestartManager func()
 	// BuiltinExecutable overrides the binary used for compiled standard extensions. Production leaves it empty and
 	// runs the current personad executable; an integration harness can point it at a separately built personad.
 	BuiltinExecutable string
-	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change.
-	// It must not block or call back into the registry; nil means no observer.
+	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change, and when the
+	// recording extension starts or stops. It must not block or call back into the registry; nil means no observer.
 	TranscriptionChanged func()
-	// TranscriptionBridgeTarget resolves the owner's chosen transcription contribution ref and the installation
-	// identity that choice is pinned to, for the runtime-instance-scoped transcription stream seam (Wave C2c,
-	// Tracking #36339). The bridge verifies the pin against TranscriptionInstall before dialing. Nil makes the seam
-	// fail closed; the composition root wires this to the assistant's current choice.
-	TranscriptionBridgeTarget func(ctx context.Context) (ref, pinnedInstall string, err error)
 	// TracksChanged invalidates the headless track registry after extension contributions change.
 	TracksChanged func()
 	// MCPToolsChanged tells the assistant its extensions' tools may have changed, so running personad mcp processes
@@ -188,6 +196,8 @@ type Options struct {
 	AssistantMachine func() string
 	// AssistantTools are the assistant's tools now (a connector's tool may not shadow one).
 	AssistantTools func() []proto.Tool
+	// AnswerableCalls supplies live call context for the app's voice handshake.
+	AnswerableCalls func(ctx context.Context, extensionID string, hasHubCredential bool) string
 	// LauncherReferences are the model providers' keys that hold references, for their providers' details (nil: none).
 	LauncherReferences func(ctx context.Context) []LauncherReference
 	// Lang and Timezone are the user's language and zone ("" when not known).
@@ -216,11 +226,15 @@ type Manager struct {
 	meetingsL meetingsLayer
 	// handoffRulesMu: one change of the hand-off rules at a time (secret_handoff_rules.go).
 	handoffRulesMu sync.Mutex
+	// secretUnlockWaits deduplicates and bounds locked-provider unlock waits for browser_run (browser_secrets_wait.go).
+	secretUnlockWaits       browserSecretUnlockWaits
+	secretUnlockWaitTimeout time.Duration
+	secretUnlockNow         func() time.Time
 	// ownerUITokens are the one-use owner tokens ui.action hands extensions granted assistant.entries.write
-	// (rulebook_tokens.go).
-	ownerUITokens ownerUITokens
-	// inboxReads are each source's latest read by the Inbox, for the Inbox Sources pages (inbox_sources.go).
-	inboxReads sourceReads
+	// (owneraction/ui_tokens.go).
+	ownerUITokens owneraction.UITokens
+	// inboxReads are each source's latest read by the Inbox, for the Inbox Sources pages (sourcesubs/builtin.go).
+	inboxReads sourcesubs.Reads
 	// errReports: the error reports' pipeline (error_reports.go).
 	errReports errorReports
 	// webSpans: each device's web spans this minute (web_telemetry.go).
@@ -230,7 +244,7 @@ type Manager struct {
 	// browserBackends: pluggable BrowserBackend registry for extension browser.machines / browser.run (#12866).
 	browserBackends browserRegistry
 	// cookieSync: ephemeral in-memory AES-256-GCM relay for cross-machine browser cookie sync (browser_cookies_sync.go).
-	cookieSync cookieSyncVault
+	cookieSync cookiesync.Vault
 	// iphoneTurns: one iphone_do at a time per iPhone, across conversations (iphone.go, iphoneTurn).
 	iphoneTurns sync.Map
 	// iphoneFollowup: bounded follow-up status refreshes while a paired iPhone is "connecting" (iphone.go).
@@ -265,6 +279,7 @@ type Manager struct {
 	logger        *log.Logger
 	store         Store
 	kbHealth      kbHealthCache
+	voiceModels   xcall.PluginModelCache
 	sourceSyncNow func() time.Time // test clock for source observations
 	secret        *secretkey.Box
 
@@ -280,7 +295,8 @@ type Manager struct {
 	connectorSettingsPending atomic.Bool
 	larkCLIRefreshMu         sync.Mutex
 	larkCLIRecovery          larkCLIRecovery
-	larkDocs                 larkDocsProbe // whether lark-cli runs here, for the document reader (lark_docs.go)
+	feeds                    syncsucc.Feeds // the extension connectors that only feed one of the hub's
+	larkDocs                 larkDocsProbe  // whether lark-cli runs here, for the document reader (lark_docs.go)
 	// imessageSettingsMu serializes the Messages settings/delete transitions with applyIMessage. The documented
 	// lock order for the Messages switch machinery is:
 	//
@@ -317,9 +333,9 @@ type Manager struct {
 	// counts restarts through it because a held (effective-off) connector's replacement process does not initialize
 	// until the hold releases.
 	imessageRestartTrace func(id string)
-	subs                 *subscriptions.Service // source subscriptions (subscriptions.go); nil until Run
-	// subsLive is subs once it runs, for the connectors' events, which start before it (connectorChanged).
-	subsLive      atomic.Pointer[subscriptions.Service]
+	// subs are the source subscriptions (subscriptions.go); not running until Run. The connectors' events start before
+	// them (connectorChanged).
+	subs          sourcesubs.Entry
 	connectorsOff sync.Map // connector ID -> true for connectors that default to off
 	migrated      sync.Map
 	githubExt     githubExtREST
@@ -331,19 +347,10 @@ type Manager struct {
 	extensions    *extensions
 	moduleUpdates sync.Mutex // orders module reconciliation with extension startup
 	moduleSwitch  atomic.Pointer[moduleswitch.Set]
-	hostCLIMu     sync.Mutex
-	hostCLIState  *hostCLIState
 	extTokens     extTokens
-	// transcriptionBridge is the controlled per-run-instance transcription stream seam (Wave C2c); nil until
-	// StartTranscriptionBridge. It grants the recording extension run a bearer token over a local Unix socket.
-	transcriptionBridge *transcriptionBridge
-	// audioBridge is the Wave C2b in-place PCM range stream seam; nil until StartAudioBridge. Same per-run grant
-	// pattern, backed by the Core kb audio-range primitives.
-	audioBridge *audioBridge
-	// sessionBridge is the Wave C4a-1 meeting-session command/query seam; nil
-	// until StartSessionBridge. It binds the extension to the one resident
-	// meetingsessionapp.Service through its PortAdapter.
-	sessionBridge    *sessionBridge
+	// Private per-module sockets and run credentials live in the module-owned
+	// Runtime supplied through Options; the manager reaches them only through
+	// that generic interface.
 	legacyCalls      legacyCalls
 	lastLeaseRenewAt atomic.Int64 // unix nanos of last extensionLeaseLoop round (#18578)
 	uiPages          pageSessions
@@ -360,14 +367,13 @@ type Manager struct {
 	collabLark collabLark
 	channels   channelsHub
 	chans      struct{ in inbound }
-	// guestDM is the domain-neutral visitor-DM port. The composition root
-	// injects the concrete extmgr/larkxdm service; the fail-closed nop keeps
-	// managers assembled without that component (tests, relayed managers) safe.
+	// guestDM is the host-assembled visitor policy registry.
 	guestDM guestdm.Service
 	// clarificationProofs are one-time owner-question attestations issued after
 	// a fresh channel action, never reusable approval capabilities.
 	clarificationProofs clarificationProofBook
 	inbox               inboxSources
+	peopleLookup        *peoplelookup.Service
 	larkDefault         larkDefault
 	admin               struct {
 		extensions extensionGate
@@ -376,8 +382,9 @@ type Manager struct {
 	// The lease round's clock (nil: time.Now; tests move it).
 	extensionLeaseNow func() time.Time
 
-	// memorySourcesChangedCb notifies downstream memory caches of live memory.changed events (memory_sources.go).
-	memorySourcesChangedCb atomic.Pointer[func(context.Context)]
+	purgeMu   sync.Mutex
+	purgeOnce sync.Once
+	purgeWake chan struct{}
 
 	// kbPostsMu drains admitted connector posts before disabling ingestion and deleting saved content.
 	kbPostsMu sync.RWMutex
@@ -398,6 +405,10 @@ type Manager struct {
 	// cuaSessions is what is known of the Cua Driver session labels the computer tools call under (computer_session.go).
 	cuaSessions cuaSessionBook
 
+	// skydive is the Skydive control plane (skydive/controlplane).
+	skydiveOnce sync.Once
+	skydiveSvc  *controlplane.Service
+
 	starting atomic.Bool
 	started  chan struct{} // closed once Run started everything
 	stopped  chan struct{}
@@ -412,6 +423,7 @@ type Manager struct {
 	reportMu            sync.Mutex
 	reportSent          []byte
 	reportBotIdentities []extwire.BotIdentity
+	lookRefs            extension.LookRefCache
 	// reservedLogged are the "<extension> <feature>" pairs whose reserved module feature was dropped and logged once
 	// (extension_api.go).
 	reservedLogged sync.Map
@@ -458,10 +470,11 @@ func New(opts Options) *Manager {
 	opts.Modules = moduleswitch.Set{}
 	guestDM := opts.GuestDM
 	if guestDM == nil {
-		guestDM = guestdm.NopService{}
+		guestDM = guestdm.NewRegistry(nil)
 	}
 	h := &Manager{opts: opts, cfg: cfg, version: opts.Build.Version, build: opts.Build, store: opts.Store,
 		logger: log.New(logWriter(opts.Logf), "", 0), guestDM: guestDM}
+	h.bots.link = botlink.New(opts.Logf, botlink.DefaultExitTimeout, func(api botport.Client) botlink.Conn { return botport.NewConn(api, h.botEventHandler(api), h.logf) })
 	if prepare := usageProvider.Load(); prepare != nil {
 		h.localUsage.prepare = *prepare
 	}
@@ -541,7 +554,11 @@ func (h *Manager) ownerName() string {
 
 // isMember: this hub is a member of a mesh group (its center runs what runs once),
 // or DR quarantine safe mode is active (suppressing autonomous loops/bots until unquarantined).
-func (h *Manager) isMember() bool { return h.isMemberNow.Load() || h.drQuarantined() }
+// It stays one until followRole has applied the change, whichever flag turned first.
+func (h *Manager) isMember() bool { return h.roleMemberApplied.Load() || h.memberNow() }
+
+// memberNow is what the hub and the quarantine say, before the manager follows it.
+func (h *Manager) memberNow() bool { return h.isMemberNow.Load() || h.drQuarantined() }
 
 type drQuarantineReader interface {
 	GetManagerDRQuarantine(ctx context.Context) (db.DRQuarantine, error)
@@ -746,20 +763,24 @@ func (h *Manager) waitPrepared(ctx context.Context, ix proto.Interaction, op app
 	// behavior. The production assistant supplies AskPrepared for clarification.
 	r, err := h.opts.Ask(ctx, ix)
 	if err != nil {
-		// The legacy wait never entered Apply. Keep the original error while making
-		// that definite outcome distinguishable from an uncertain Apply failure.
-		return approval.Outcome{}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
+		// The legacy wait never entered Apply, and the embedder does not report whether a card was shown.
+		return approval.Outcome{CardRegistrationUnknown: true}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return approval.Outcome{}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
+		return approval.Outcome{CardRegistered: true}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
 	}
 	if (!ix.ExpiresAt.IsZero() && !time.Now().Before(ix.ExpiresAt)) || r.Late || r.Cancel || r.Dismiss || (ix.Private && r.Remembered) {
 		return approval.Outcome{Text: op.Unanswered}, nil
 	}
+	ownerOnly := op.OwnerOnly && !(op.OutwardUserConfirmable && ix.OutwardWrite && outwardwrite.CanAutoApprove(ctx, h.store))
+	autoIx := ix
+	if !ownerOnly && op.OutwardUserConfirmable {
+		autoIx = outwardwrite.AutonomousCard(ix)
+	}
 	switch {
-	case r.UserAllowed() || !op.OwnerOnly && proto.AutonomousAllowed(ix, r, time.Now()): // an OwnerOnly write takes the owner's own answer
+	case r.UserAllowed() || !ownerOnly && proto.AutonomousAllowed(autoIx, r, time.Now()): // an OwnerOnly write takes the owner's own answer
 		text, err := op.Apply(ctx, r)
-		return approval.Outcome{Text: text}, err
+		return approval.Outcome{Text: text, CardRegistered: true}, err
 	case r.UserDenied():
 		text := op.Denied
 		if text == "" {
@@ -874,5 +895,6 @@ func (h *Manager) SyncModules(modules moduleswitch.Set) {
 		if (h.syncGitHubConnector() || mailChanged) && h.opts.MCPToolsChanged != nil {
 			h.opts.MCPToolsChanged()
 		}
+		h.notifyAssistantToolsNow() // the claimed module's tools come and go with its switch
 	}
 }

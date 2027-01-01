@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/northstarweekly"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/managerconf"
@@ -45,7 +46,7 @@ func NorthStarWeeklyAt(ctx context.Context, manager, hub *db.DB, date, tz string
 	if _, err := manager.Setting(ctx, settingsKey, &stored); err != nil {
 		return northstarweekly.Report{}, err
 	}
-	loc := zoneOf(stored.Timezone)
+	loc := timezone.Location(stored.Timezone)
 	if tz != "" {
 		l, err := time.LoadLocation(tz)
 		if err != nil {
@@ -92,8 +93,8 @@ func NorthStarWeeklyAt(ctx context.Context, manager, hub *db.DB, date, tz string
 	if err != nil {
 		return northstarweekly.Report{}, err
 	}
-	var dispatched []dispatchTask
-	if _, err := manager.Setting(ctx, dispatchSettingKey, &dispatched); err != nil {
+	dispatched, err := storedDispatched(ctx, manager)
+	if err != nil {
 		return northstarweekly.Report{}, err
 	}
 	continuations, continuationsReady, err := manager.NorthStarWeeklyContinuations(ctx)
@@ -218,12 +219,6 @@ func (s *Service) northStar() *northstar.Component {
 // NorthStar is the readout (northstar.Readout): the workspace pure-core test and the hub's notify-delivery test decode
 // one.
 type NorthStar = northstar.Readout
-
-// northStarStore is what the readout reads (northstar.ReadoutStore): self_check.go and self_check_throughput.go.
-type northStarStore = northstar.ReadoutStore
-
-// percent is northstar.Percent: self_check.go.
-func percent(r float64) string { return northstar.Percent(r) }
 
 // probeDir is northstar.ProbeDir: self_check.go and self_check_throughput.go.
 func probeDir(cwd string) bool { return northstar.ProbeDir(cwd) }

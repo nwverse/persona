@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -36,7 +37,7 @@ var ErrConversationGone = errors.New("the originating conversation no longer exi
 var journalUnavailable = errors.New("the clarification journal is unavailable")
 
 // resultRetryDelay is how long a transient delivery failure waits before the next
-// pass (JournalFlow.RetryDelay shortens it for one manager in tests).
+// pass (JournalFlow.retryDelay shortens it for one manager in tests).
 const resultRetryDelay = time.Minute
 
 // JournalPort is what the journal flow takes from the rest of the assistant: the
@@ -58,14 +59,10 @@ type JournalPort interface {
 	FinishRecovered(entry JournalEntry) error
 	// RevokeDetachedGrant persists revocation of a one-time continuation grant.
 	RevokeDetachedGrant(ctx context.Context, entry JournalEntry) error
-	// RetainDetachedWaiting says whether a detached candidate still has a waiting card/row.
-	RetainDetachedWaiting(ctx context.Context, entry JournalEntry) (bool, error)
 	// RetainDurableWaiting says whether a durable prepared candidate is still waiting.
 	RetainDurableWaiting(ctx context.Context, entry JournalEntry) (bool, error)
-	// OwnsDetachedWaiting reports a live detached card the fleet holds.
-	OwnsDetachedWaiting(entry JournalEntry) bool
-	// OwnsDurableWaiting reports a live durable prepared card the fleet holds.
-	OwnsDurableWaiting(entry JournalEntry) bool
+	// Cards is the fleet's single card book.
+	Cards() *cardbook.Book
 	// RestoreInteractions rehydrates waiting cards after terminal siblings are durable.
 	RestoreInteractions(ctx context.Context)
 	// ReconcileInterrupted fail-closes a prepared execution interrupted by a restart.
@@ -74,24 +71,35 @@ type JournalPort interface {
 	HistoryTimeout() time.Duration
 }
 
-// journalFlow is the serialized journal state and its delivery/recovery flags.
-// Fields are exported so the root's detached adapter and white-box tests can
-// observe the same lock/flags as before; JournalFlow is the exported alias.
-type journalFlow struct {
-	Detached DetachedGrantBook // the continuation grant book
-	Journal  JournalBook       // the journal entry list and rules
-	Mu       sync.Mutex        // serializes the journal with the flags below
-	Sends    sendGroup         // the delivery passes started in the background; a stopping manager stops and waits for them
+// JournalSteps is the journal state transitions the clarification flow drives.
+// JournalFlow implements it.
+type JournalSteps interface {
+	Start(p JournalPort, ctx context.Context, ix proto.Interaction, waitingUntil time.Time) error
+	Started(p JournalPort, ctx context.Context, ix proto.Interaction) error
+	Aborted(p JournalPort, ctx context.Context, ix proto.Interaction)
+	Applying(p JournalPort, ctx context.Context, ix proto.Interaction) error
+	Finished(p JournalPort, ctx context.Context, ix proto.Interaction, status, text string, finalized bool) JournalEntry
+	Record(p platform.Base, ctx context.Context, ix proto.Interaction) (JournalEntry, bool, error)
+}
 
-	Delivering bool
-	Again      bool
-	Retry      bool
-	RetryDelay time.Duration // 0: resultRetryDelay; tests shorten it
+// JournalFlow is the serialized journal state and its delivery/recovery flags.
+// Its fields are private: the root reaches it only through the behavior the
+// approvaldurable package exposes.
+type JournalFlow struct {
+	detached DetachedGrantBook // the continuation grant book
+	journal  JournalBook       // the journal entry list and rules
+	mu       sync.Mutex        // serializes the journal with the flags below
+	sends    sendGroup         // the delivery passes started in the background; a stopping manager stops and waits for them
 
-	Recovering    bool
-	RecoveryDone  bool
-	RecoveryRetry bool
-	RecoverySeq   uint64
+	delivering bool
+	again      bool
+	retry      bool
+	retryDelay time.Duration // 0: resultRetryDelay; tests shorten it
+
+	recovering    bool
+	recoveryDone  bool
+	recoveryRetry bool
+	recoverySeq   uint64
 }
 
 // sendGroup counts the delivery passes started in the background. Unlike a sync.WaitGroup, it may be waited for while
@@ -150,46 +158,42 @@ func (g *sendGroup) Stop() {
 	g.Wait()
 }
 
-// JournalFlow is the root package's name for the journal flow state. It is an
-// alias rather than a second exported struct so no new exported-field record is born.
-type JournalFlow = journalFlow
-
-// LoadLocked reads the durable journal into the shared book. The book owns
+// loadLocked reads the durable journal into the shared book. The book owns
 // persistence and entry rules; this keeps the scheduler gate that a waiting entry
-// makes startup recovery active. The caller holds f.Mu.
-func (f *JournalFlow) LoadLocked(p platform.Base, ctx context.Context) bool {
-	if f.Journal.Loaded() {
+// makes startup recovery active. The caller holds f.mu.
+func (f *JournalFlow) loadLocked(p platform.Base, ctx context.Context) bool {
+	if f.journal.Loaded() {
 		return true
 	}
-	if err := f.Journal.Load(ctx, p.Store()); err != nil {
+	if err := f.journal.Load(ctx, p.Store()); err != nil {
 		p.Logf("load approval clarification journal: %v", err)
 		return false
 	}
 	// Reconnect may load the journal before the scheduler. Gate result delivery
 	// before an owner can claim a restored command or durable prepared card from this batch.
-	f.Recovering = f.Recovering || slices.ContainsFunc(f.Journal.List(), JournalEntry.UnansweredWaiting)
+	f.recovering = f.recovering || slices.ContainsFunc(f.journal.List(), JournalEntry.UnansweredWaiting)
 	return true
 }
 
-// SaveLocked persists the journal. The caller holds f.Mu.
-func (f *JournalFlow) SaveLocked(p platform.Base, ctx context.Context) error {
-	return f.Journal.Save(ctx, p.Store())
+// saveLocked persists the journal. The caller holds f.mu.
+func (f *JournalFlow) saveLocked(p platform.Base, ctx context.Context) error {
+	return f.journal.Save(ctx, p.Store())
 }
 
 // Find returns the first entry matching matches, loading the journal first.
-func (f *JournalFlow) Find(p platform.Base, ctx context.Context, matches func(JournalEntry) bool) (JournalEntry, bool, error) {
-	f.Mu.Lock()
-	defer f.Mu.Unlock()
-	if !f.LoadLocked(p, ctx) {
+func (f *JournalFlow) find(p platform.Base, ctx context.Context, matches func(JournalEntry) bool) (JournalEntry, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.loadLocked(p, ctx) {
 		return JournalEntry{}, false, journalUnavailable
 	}
-	entry, found := f.Journal.Find(matches)
+	entry, found := f.journal.Find(matches)
 	return entry, found, nil
 }
 
 // Record returns ix's own journal occurrence.
 func (f *JournalFlow) Record(p platform.Base, ctx context.Context, ix proto.Interaction) (JournalEntry, bool, error) {
-	return f.Find(p, ctx, func(a JournalEntry) bool { return a.Matches(ix) })
+	return f.find(p, ctx, func(a JournalEntry) bool { return a.Matches(ix) })
 }
 
 // Started records a card that has no explicit waiting-until deadline.
@@ -198,13 +202,13 @@ func (f *JournalFlow) Started(p JournalPort, ctx context.Context, ix proto.Inter
 }
 
 // GrantRecord finds the record for a continuation grant occurrence.
-func (f *JournalFlow) GrantRecord(p JournalPort, ctx context.Context, id, fingerprint string, createdAt time.Time) (JournalEntry, bool, error) {
-	f.Mu.Lock()
-	defer f.Mu.Unlock()
-	if !f.LoadLocked(p, ctx) {
+func (f *JournalFlow) grantRecord(p JournalPort, ctx context.Context, id, fingerprint string, createdAt time.Time) (JournalEntry, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.loadLocked(p, ctx) {
 		return JournalEntry{}, false, journalUnavailable
 	}
-	entry, found := f.Journal.GrantRecord(id, fingerprint, createdAt)
+	entry, found := f.journal.GrantRecord(id, fingerprint, createdAt)
 	return entry, found, nil
 }
 
@@ -214,12 +218,12 @@ func (f *JournalFlow) Start(p JournalPort, ctx context.Context, ix proto.Interac
 	if err != nil {
 		return err
 	}
-	f.Mu.Lock()
-	defer f.Mu.Unlock()
-	if !f.LoadLocked(p, ctx) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.loadLocked(p, ctx) {
 		return journalUnavailable
 	}
-	return f.Journal.Start(ctx, p.Store(), ix, createdAt, fingerprint, waitingUntil)
+	return f.journal.Start(ctx, p.Store(), ix, createdAt, fingerprint, waitingUntil)
 }
 
 // Applying records the immediately-pre-execution state.
@@ -228,22 +232,22 @@ func (f *JournalFlow) Applying(p JournalPort, ctx context.Context, ix proto.Inte
 	if err != nil {
 		return err
 	}
-	f.Mu.Lock()
-	defer f.Mu.Unlock()
-	if !f.LoadLocked(p, ctx) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.loadLocked(p, ctx) {
 		return journalUnavailable
 	}
-	return f.Journal.Applying(ctx, p.Store(), ix, createdAt, fingerprint)
+	return f.journal.Applying(ctx, p.Store(), ix, createdAt, fingerprint)
 }
 
 // Aborted records that the attempt did not start.
 func (f *JournalFlow) Aborted(p JournalPort, ctx context.Context, ix proto.Interaction) {
-	f.Mu.Lock()
-	defer f.Mu.Unlock()
-	if !f.LoadLocked(p, ctx) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.loadLocked(p, ctx) {
 		return
 	}
-	if err := f.Journal.Aborted(ctx, p.Store(), ix); err != nil {
+	if err := f.journal.Aborted(ctx, p.Store(), ix); err != nil {
 		p.Logf("abort approval clarification journal: %v", err)
 	}
 }
@@ -259,61 +263,61 @@ func (f *JournalFlow) Finished(p JournalPort, ctx context.Context, ix proto.Inte
 		finalized = false
 		p.Logf("record approval occurrence %s: %v", ix.ID, err)
 	}
-	f.Mu.Lock()
-	if !f.LoadLocked(p, ctx) {
-		f.Mu.Unlock()
+	f.mu.Lock()
+	if !f.loadLocked(p, ctx) {
+		f.mu.Unlock()
 		return JournalEntry{}
 	}
-	entry, saveErr := f.Journal.Finished(ctx, p.Store(), ix, createdAt, fingerprint, status, text, finalized)
+	entry, saveErr := f.journal.Finished(ctx, p.Store(), ix, createdAt, fingerprint, status, text, finalized)
 	if saveErr != nil {
 		p.Logf("save approval result %s: %v", ix.ID, saveErr)
 	}
-	deliver := !f.Recovering && !errors.Is(saveErr, db.ErrWriterLeaseLost)
-	f.Mu.Unlock()
+	deliver := !f.recovering && !errors.Is(saveErr, db.ErrWriterLeaseLost)
+	f.mu.Unlock()
 	if deliver {
-		f.Sends.Go(func() { f.DeliverResults(p) })
+		f.sends.Go(func() { f.DeliverResults(p) })
 	}
 	return entry
 }
 
 // RetireResult removes a handed-off result from the durable journal.
-func (f *JournalFlow) RetireResult(p JournalPort, ctx context.Context, a JournalEntry) {
-	f.Mu.Lock()
-	defer f.Mu.Unlock()
-	if _, err := f.Journal.RetireResult(ctx, p.Store(), a); err != nil {
+func (f *JournalFlow) retireResult(p JournalPort, ctx context.Context, a JournalEntry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, err := f.journal.RetireResult(ctx, p.Store(), a); err != nil {
 		p.Logf("retire approval result %s: %v", a.ID, err)
 	}
 }
 
 // Current reloads entry's current durable form.
 func (f *JournalFlow) Current(p platform.Base, ctx context.Context, entry JournalEntry) (JournalEntry, bool, error) {
-	f.Mu.Lock()
-	defer f.Mu.Unlock()
-	if !f.LoadLocked(p, ctx) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.loadLocked(p, ctx) {
 		return JournalEntry{}, false, journalUnavailable
 	}
-	entry, found := f.Journal.Current(entry)
+	entry, found := f.journal.Current(entry)
 	return entry, found, nil
 }
 
 // Finalized marks an occurrence durably terminal.
 func (f *JournalFlow) Finalized(p platform.Base, ctx context.Context, entry JournalEntry) error {
-	f.Mu.Lock()
-	defer f.Mu.Unlock()
-	if !f.LoadLocked(p, ctx) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.loadLocked(p, ctx) {
 		return journalUnavailable
 	}
-	return f.Journal.Finalized(ctx, p.Store(), entry)
+	return f.journal.Finalized(ctx, p.Store(), entry)
 }
 
 // AdoptRecoveredTerminal reconciles a stale delivery entry with a terminal sibling.
 func (f *JournalFlow) AdoptRecoveredTerminal(p platform.Base, ctx context.Context, entry JournalEntry, ix proto.Interaction, status string, resolution *proto.Resolution) (JournalEntry, error) {
-	f.Mu.Lock()
-	defer f.Mu.Unlock()
-	if !f.LoadLocked(p, ctx) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.loadLocked(p, ctx) {
 		return JournalEntry{}, journalUnavailable
 	}
-	return f.Journal.AdoptRecoveredTerminal(ctx, p.Store(), entry, ix, status, resolution)
+	return f.journal.AdoptRecoveredTerminal(ctx, p.Store(), entry, ix, status, resolution)
 }
 
 // DeliverResults hands each result to the exact conversation or its durable
@@ -325,26 +329,26 @@ func (f *JournalFlow) AdoptRecoveredTerminal(p platform.Base, ctx context.Contex
 // is no destination or the conversation has been deleted. Each send first
 // checks the writer lease fence (LeaseContext) and runs within it.
 func (f *JournalFlow) DeliverResults(p JournalPort) {
-	f.Mu.Lock()
-	if !f.LoadLocked(p, context.Background()) {
-		f.Mu.Unlock()
+	f.mu.Lock()
+	if !f.loadLocked(p, context.Background()) {
+		f.mu.Unlock()
 		return
 	}
-	if f.Recovering {
-		f.Again = true
-		f.Mu.Unlock()
+	if f.recovering {
+		f.again = true
+		f.mu.Unlock()
 		return
 	}
-	if f.Delivering {
-		f.Again = true
-		f.Mu.Unlock()
+	if f.delivering {
+		f.again = true
+		f.mu.Unlock()
 		return
 	}
-	f.Delivering = true
+	f.delivering = true
 	for {
-		f.Again = false
+		f.again = false
 		var due []JournalEntry
-		list := f.Journal.List()
+		list := f.journal.List()
 		kept := list[:0]
 		cleaned := false
 		for _, a := range list {
@@ -358,13 +362,13 @@ func (f *JournalFlow) DeliverResults(p JournalPort) {
 				due = append(due, a)
 			}
 		}
-		f.Journal.SetList(kept)
+		f.journal.SetList(kept)
 		if cleaned {
-			if err := f.SaveLocked(p, context.Background()); err != nil {
+			if err := f.saveLocked(p, context.Background()); err != nil {
 				p.Logf("clean handed-off approval results: %v", err)
 			}
 		}
-		f.Mu.Unlock()
+		f.mu.Unlock()
 		failed := false
 		for _, a := range due {
 			lease := p.LeaseContext()
@@ -422,15 +426,15 @@ func (f *JournalFlow) DeliverResults(p JournalPort) {
 				p.Logf("retain uncertain approval result %s for recovery: no destination", a.ID)
 				continue
 			}
-			f.RetireResult(p, context.Background(), a)
+			f.retireResult(p, context.Background(), a)
 		}
-		f.Mu.Lock()
+		f.mu.Lock()
 		if failed {
 			f.scheduleResultRetryLocked(p)
 		}
-		if !f.Again {
-			f.Delivering = false
-			f.Mu.Unlock()
+		if !f.again {
+			f.delivering = false
+			f.mu.Unlock()
 			return
 		}
 	}
@@ -439,23 +443,23 @@ func (f *JournalFlow) DeliverResults(p JournalPort) {
 // scheduleResultRetryLocked arms one retry pass. It belongs to the run that armed
 // it: once that run has ended the pass does nothing and arms no other; the next
 // manager's Run delivers what is left from the durable journal (recoverApprovalJournals,
-// #16045). Before Run, with no run context, it always retries. The caller holds f.Mu.
+// #16045). Before Run, with no run context, it always retries. The caller holds f.mu.
 func (f *JournalFlow) scheduleResultRetryLocked(p JournalPort) {
-	if f.Retry {
+	if f.retry {
 		return
 	}
-	f.Retry = true
+	f.retry = true
 	run := p.RunCtx()
-	delay := cmp.Or(f.RetryDelay, resultRetryDelay)
+	delay := cmp.Or(f.retryDelay, resultRetryDelay)
 	time.AfterFunc(delay, func() {
-		f.Mu.Lock()
-		f.Retry = false
-		f.Mu.Unlock()
+		f.mu.Lock()
+		f.retry = false
+		f.mu.Unlock()
 		if run.Err() != nil {
 			p.Logf("approval results: retry skipped, the manager's run ended; the next run delivers them from the journal")
 			return
 		}
-		f.Sends.Go(func() { f.DeliverResults(p) })
+		f.sends.Go(func() { f.DeliverResults(p) })
 	})
 }
 
@@ -491,27 +495,27 @@ func (f *JournalFlow) RecordRestartInvalidation(p JournalPort, ctx context.Conte
 		return
 	}
 	summary := cardpolicy.SafeInteractionSummary(ix)
-	f.Mu.Lock()
-	if !f.LoadLocked(p, ctx) {
-		f.Mu.Unlock()
+	f.mu.Lock()
+	if !f.loadLocked(p, ctx) {
+		f.mu.Unlock()
 		return
 	}
-	if f.Journal.Handled(ix.ID) {
-		f.Mu.Unlock()
+	if f.journal.Handled(ix.ID) {
+		f.mu.Unlock()
 		return
 	}
-	list := f.Journal.List()
+	list := f.journal.List()
 	if i := slices.IndexFunc(list, func(a JournalEntry) bool { return a.ID == ix.ID }); i >= 0 {
 		// Already tracked in the approval journal (e.g. clarifying or applying):
 		// backfill a missing summary for older pre-upgrade entries, and let
 		// Recover decide the exact terminal state.
 		if list[i].Summary == "" && summary != "" {
 			list[i].Summary = summary
-			if err := f.SaveLocked(p, ctx); err != nil {
+			if err := f.saveLocked(p, ctx); err != nil {
 				p.Logf("save recovered approval summary %s: %v", ix.ID, err)
 			}
 		}
-		f.Mu.Unlock()
+		f.mu.Unlock()
 		return
 	}
 	var result string
@@ -531,60 +535,67 @@ func (f *JournalFlow) RecordRestartInvalidation(p JournalPort, ctx context.Conte
 		Private:   ix.Private,
 		UpdatedAt: time.Now().UTC(),
 	})
-	f.Journal.SetList(list)
-	f.Journal.MarkHandled(ix.ID)
-	if err := f.SaveLocked(p, ctx); err != nil {
+	f.journal.SetList(list)
+	f.journal.MarkHandled(ix.ID)
+	if err := f.saveLocked(p, ctx); err != nil {
 		p.Logf("save restart invalidation %s: %v", ix.ID, err)
 	}
-	f.Mu.Unlock()
-	f.Sends.Go(func() { f.DeliverResults(p) })
+	f.mu.Unlock()
+	f.sends.Go(func() { f.DeliverResults(p) })
 }
 
-// RetryRecoveryLocked re-arms recovery after a failed read/finalize. The caller holds f.Mu.
-func (f *JournalFlow) RetryRecoveryLocked(p JournalPort) {
-	f.Recovering = !f.RecoveryDone
+// RecoverManager runs one startup recovery pass under the manager deadline.
+func (f *JournalFlow) RecoverManager(p JournalPort, limit time.Duration) {
+	ctx, cancel := context.WithTimeout(p.RunCtx(), limit)
+	defer cancel()
+	f.recover(p, ctx)
+}
+
+// retryRecoveryLocked re-arms recovery after a failed read/finalize. The caller holds f.mu.
+func (f *JournalFlow) retryRecoveryLocked(p JournalPort) {
+	f.recovering = !f.recoveryDone
 	f.scheduleRecoveryLocked(p)
 }
 
-// scheduleRecoveryLocked arms one delayed recovery pass. The caller holds f.Mu.
+// scheduleRecoveryLocked arms one delayed recovery pass. The caller holds f.mu.
 func (f *JournalFlow) scheduleRecoveryLocked(p JournalPort) {
-	if !f.RecoveryRetry {
-		f.RecoveryRetry = true
+	if !f.recoveryRetry {
+		f.recoveryRetry = true
 		ctx := p.RunCtx()
 		time.AfterFunc(time.Minute, func() {
-			f.Mu.Lock()
-			f.RecoveryRetry = false
-			f.Mu.Unlock()
+			f.mu.Lock()
+			f.recoveryRetry = false
+			f.mu.Unlock()
 			if ctx.Err() == nil {
-				f.Recover(p, ctx)
+				f.recover(p, ctx)
 			}
 		})
 	}
 }
 
-// Recover leaves complete unanswered detachable and durable prepared cards for
+// recover leaves complete unanswered detachable and durable prepared cards for
 // interaction restore. An interrupted apply remains uncertain.
-func (f *JournalFlow) Recover(p JournalPort, ctx context.Context) {
+func (f *JournalFlow) recover(p JournalPort, ctx context.Context) {
 	p.ReconcileInterrupted(ctx)
-	f.Mu.Lock()
-	if f.RecoverySeq != 0 && ctx.Err() != nil {
-		f.Mu.Unlock()
+	f.mu.Lock()
+	if f.recoverySeq != 0 && ctx.Err() != nil {
+		f.mu.Unlock()
 		return
 	}
-	if !f.LoadLocked(p, ctx) {
-		f.RetryRecoveryLocked(p)
-		f.Mu.Unlock()
+	if !f.loadLocked(p, ctx) {
+		f.retryRecoveryLocked(p)
+		f.mu.Unlock()
 		return
 	}
-	f.RecoverySeq++
-	seq := f.RecoverySeq
-	f.Recovering = !f.RecoveryDone
+	f.recoverySeq++
+	seq := f.recoverySeq
+	f.recovering = !f.recoveryDone
 	var recovered []JournalEntry
 	changed := false
 	var needSummary []string
 	var detachedCandidates []JournalEntry
 	var durableCandidates []JournalEntry
-	list := f.Journal.List()
+	list := f.journal.List()
 	for i := range list {
 		a := list[i]
 		if !a.Live {
@@ -598,7 +609,7 @@ func (f *JournalFlow) Recover(p JournalPort, ctx context.Context) {
 			needSummary = append(needSummary, list[i].ID)
 		}
 	}
-	f.Mu.Unlock()
+	f.mu.Unlock()
 
 	backfilled := map[string]string{}
 	for _, id := range needSummary {
@@ -607,62 +618,69 @@ func (f *JournalFlow) Recover(p JournalPort, ctx context.Context) {
 		}
 	}
 
-	waiting := make(map[JournalEntry]bool, len(detachedCandidates)+len(durableCandidates))
+	var retained []JournalEntry
 	for _, a := range detachedCandidates {
-		keep, err := p.RetainDetachedWaiting(ctx, a)
+		keep, err := retainDetachedWaiting(p, ctx, a)
 		if err != nil {
 			p.Logf("read waiting detached approval %s: %v", a.ID, err)
-			f.Mu.Lock()
-			if f.RecoverySeq == seq {
-				f.RetryRecoveryLocked(p)
+			f.mu.Lock()
+			if f.recoverySeq == seq {
+				f.retryRecoveryLocked(p)
 			}
-			f.Mu.Unlock()
+			f.mu.Unlock()
 			return
 		}
-		waiting[a] = keep
+		if keep {
+			retained = append(retained, a)
+		}
 	}
 	for _, a := range durableCandidates {
 		keep, err := p.RetainDurableWaiting(ctx, a)
 		if err != nil {
 			p.Logf("read waiting durable approval %s: %v", a.ID, err)
-			f.Mu.Lock()
-			if f.RecoverySeq == seq {
-				f.RetryRecoveryLocked(p)
+			f.mu.Lock()
+			if f.recoverySeq == seq {
+				f.retryRecoveryLocked(p)
 			}
-			f.Mu.Unlock()
+			f.mu.Unlock()
 			return
 		}
-		waiting[a] = keep
+		if keep {
+			retained = append(retained, a)
+		}
 	}
 
-	f.Mu.Lock()
-	if f.RecoverySeq != seq {
-		f.Mu.Unlock()
+	f.mu.Lock()
+	if f.recoverySeq != seq {
+		f.mu.Unlock()
 		return
 	}
-	list = f.Journal.List()
+	list = f.journal.List()
 	for i := range list {
-		if waiting[list[i]] || (list[i].Result == "" && list[i].Live) {
+		keepWaiting := slices.ContainsFunc(retained, func(w JournalEntry) bool {
+			return list[i].SameOccurrence(w)
+		})
+		if keepWaiting || (list[i].Result == "" && list[i].Live) {
 			// Restored continuations and approvals created during a startup
 			// retry still belong to an active owner decision.
 			continue
 		}
-		f.Journal.MarkHandled(list[i].ID)
+		f.journal.MarkHandled(list[i].ID)
 		if list[i].Result == "" && list[i].RestartTerminalize(backfilled[list[i].ID]) {
 			changed = true
 		}
 		// Startup must finalize the whole batch before delivery. Once delivery
 		// is open, its single worker owns terminal writes, including retries.
-		if !f.RecoveryDone {
+		if !f.recoveryDone {
 			recovered = append(recovered, list[i])
 		}
 	}
 	if changed {
-		if err := f.SaveLocked(p, ctx); err != nil {
+		if err := f.saveLocked(p, ctx); err != nil {
 			p.Logf("save restarted approval outcomes: %v", err)
 		}
 	}
-	f.Mu.Unlock()
+	f.mu.Unlock()
 	f.FinalizeRecovered(p, ctx, seq, recovered)
 }
 
@@ -672,12 +690,12 @@ func (f *JournalFlow) Recover(p JournalPort, ctx context.Context) {
 // interaction is still pending. The sequence prevents an older retry from
 // completing over a newer recovery pass.
 func (f *JournalFlow) FinalizeRecovered(p JournalPort, ctx context.Context, seq uint64, recovered []JournalEntry) {
-	f.Mu.Lock()
-	if f.RecoverySeq != seq {
-		f.Mu.Unlock()
+	f.mu.Lock()
+	if f.recoverySeq != seq {
+		f.mu.Unlock()
 		return
 	}
-	f.Mu.Unlock()
+	f.mu.Unlock()
 	failed := false
 	for _, a := range recovered {
 		if err := p.FinishRecovered(a); err != nil {
@@ -701,37 +719,37 @@ func (f *JournalFlow) FinalizeRecovered(p JournalPort, ctx context.Context, seq 
 			}
 		}
 	}
-	f.Mu.Lock()
-	if f.RecoverySeq != seq {
-		f.Mu.Unlock()
+	f.mu.Lock()
+	if f.recoverySeq != seq {
+		f.mu.Unlock()
 		return
 	}
 	if failed {
 		// Re-read the current batch when the timer fires. Another replay may
 		// already have superseded this sequence while the write was failing.
-		f.RetryRecoveryLocked(p)
-		f.Mu.Unlock()
+		f.retryRecoveryLocked(p)
+		f.mu.Unlock()
 		return
 	}
-	f.Recovering, f.RecoveryDone = false, true
+	f.recovering, f.recoveryDone = false, true
 	var waiting []JournalEntry
-	for _, a := range f.Journal.List() {
+	for _, a := range f.journal.List() {
 		if !a.Live && a.UnansweredWaiting() {
 			waiting = append(waiting, a)
 		}
 	}
-	f.Mu.Unlock()
+	f.mu.Unlock()
 	if len(waiting) != 0 {
 		// The terminal siblings are durable. The fleet can now run its normal
 		// startup sweep and install the waiting cards before accepting answers.
 		p.RestoreInteractions(ctx)
 		for _, a := range waiting {
-			if !p.OwnsDetachedWaiting(a) && !p.OwnsDurableWaiting(a) {
+			if !ownsDetachedWaiting(p, a) && !ownsDurableWaiting(p, a) {
 				// Expiry or a transient restore failure may have left the journal
 				// without a live timer. Reconcile it, keeping delivery available.
-				f.Mu.Lock()
+				f.mu.Lock()
 				f.scheduleRecoveryLocked(p)
-				f.Mu.Unlock()
+				f.mu.Unlock()
 				break
 			}
 		}
@@ -743,4 +761,10 @@ func (f *JournalFlow) FinalizeRecovered(p JournalPort, ctx context.Context, seq 
 // root defines the same interface for its broader store assertions.
 type interactionRecorder interface {
 	InteractionRecord(ctx context.Context, id string) (*db.InteractionRecord, error)
+}
+
+// Stop waits for delivery passes started before stopping; once Stop began it
+// starts no new pass. What remains durable is recovered by the next manager.
+func (f *JournalFlow) Stop() {
+	f.sends.Stop()
 }

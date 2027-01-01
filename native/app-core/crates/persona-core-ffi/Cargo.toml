@@ -12,8 +12,12 @@ name = "persona_core"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
+default = ["session-search"]
+session-search = ["persona-core-domain/session-search"]
 test-support = ["persona-core-runtime/test-support"]
-# The app excludes sort and answer shadow-only JNI entry points from its Release native libraries.
+# Device counters for Debug and the opt-in optimized instrumentation APK, without host test hooks.
+android-attribution = ["persona-core-runtime/android-attribution"]
+# Android Release excludes debug/test JNI projections and the entries, triage, session search, Inbox and sync replay exports.
 release-android = []
 
 [dependencies]

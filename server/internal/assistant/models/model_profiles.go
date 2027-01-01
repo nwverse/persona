@@ -93,7 +93,7 @@ func profileLauncherSnapshot(stored []StoredLauncher, fields map[string]Launcher
 	}
 	next := slices.Clone(stored)
 	for i, l := range stored {
-		if models, ok := fields[l.Name]; ok && !l.derived() {
+		if models, ok := fields[l.Name]; ok && l.ChannelAlias == "" {
 			next[i] = launcherWithModels(l, models)
 		}
 	}

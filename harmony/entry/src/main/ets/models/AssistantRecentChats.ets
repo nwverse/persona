@@ -4,6 +4,13 @@ import { phoneWhenText } from '../core/PhoneDate';
 import { sortByConversationOrder } from '../core/ConversationOrder';
 import { effectiveConversationPins } from '../core/ConversationPins';
 import type { ConversationPin } from '../core/ConversationPins';
+import {
+  classifyDirectionBranchRunKind,
+  classifySidebarChatStatus,
+  resolveAssistantBaseState,
+  sidebarChatStatusLabelKey
+} from '../core/SidebarChatStatus';
+import type { DirectionBranchRunKind, SidebarChatMarkState } from '../core/SidebarChatStatus';
 
 export interface CoreRecentSetupRecord {
   machine: string;
@@ -314,7 +321,11 @@ const sourceKeys: Record<string,string> = {
   'extension': 'phone_sidebar_source_extension', 'lark_agent': 'phone_sidebar_source_lark'
 };
 const stateKeys: Record<string,string> = {
-  'needs_you': 'phone_todo_section_needs', 'working': 'phone_todo_section_working', 'unread': 'phone_sidebar_unread'
+  'needs_you': 'phone_todo_section_needs',
+  'working': 'phone_todo_section_working',
+  'background_working': 'voice_run_held',
+  'background_waiting': 'agent_group_background',
+  'unread': 'phone_sidebar_unread'
 };
 
 const allChatSources: string[] = ['inbox', 'task', 'lark_agent', 'spawned', 'extension', 'other'];
@@ -331,12 +342,22 @@ export function assistantChatSourceKey(source: string, spoken: boolean = false):
 }
 
 export function assistantChatState(row: ResourceRow): string {
-  const state = Wire.text(row.readData(), 'state');
-  return state || (row.state === 'blocked' ? 'needs_you' : row.state === 'done' ? 'unread' : row.state);
+  const data = row.readData();
+  const mark: SidebarChatMarkState = classifySidebarChatStatus(data, row.state, false);
+  if (mark) return mark;
+  return resolveAssistantBaseState(data, row.state);
+}
+
+export function assistantChatSidebarState(row: ResourceRow, nodeRunning: boolean = false): SidebarChatMarkState {
+  return classifySidebarChatStatus(row.readData(), row.state, nodeRunning);
+}
+
+export function assistantChatBranchRunKind(row: ResourceRow | undefined, nodeRunning: boolean = false): DirectionBranchRunKind {
+  return classifyDirectionBranchRunKind(row ? row.readData() : undefined, row ? row.state : '', nodeRunning);
 }
 
 function chatActivity(row: ResourceRow, locale: string, now: number, translate: (key: string) => string): string {
-  const key = Wire.text(stateKeys, assistantChatState(row));
+  const key = sidebarChatStatusLabelKey(assistantChatState(row)) || Wire.text(stateKeys, assistantChatState(row));
   return key ? translate(key) : phoneWhenText(Wire.text(row.readData(), 'updated_at'), now, locale);
 }
 
@@ -428,9 +449,29 @@ export function sidebarConversationLabel(row: ResourceRow, history: ScheduledCha
   return words.join(translate('phone_sidebar_label_separator'));
 }
 
+/** Apply the content budget only to Recent. The complete reorder roster and
+ * pinned section are independent. Zero means all chats for this region. */
+export function visibleSidebarRecents(ordered: ResourceRow[], runningIds?: ReadonlySet<string>,
+  limit?: number): ResourceRow[] {
+  const managed = limit !== undefined && Number.isInteger(limit) && limit >= 0;
+  const count = managed ? limit : 5;
+  if (count === 0 || ordered.length <= count) return ordered;
+  if (!runningIds) return ordered.slice(0, count);
+  let ordinary = 0;
+  return ordered.filter((row: ResourceRow, index: number): boolean => {
+    if (runningIds.has(row.session || row.id)) return true;
+    const state = assistantChatState(row);
+    if (state === 'working' || state === 'running' || state === 'background_working' || state === 'background_waiting') return true;
+    // A negotiated budget counts ordinary conversations. Preserve the original
+    // top-five window plus active homes when the Hub supplies no limit.
+    ordinary++;
+    return managed ? ordinary <= count : index < count;
+  });
+}
+
 export function assistantSidebarChats(conversations: ResourceRow[], main: string, mainMachine: string,
   options: Record<string,Object>, history: ScheduledChatOrigins, group: string, manager: string,
-  order: readonly string[] = [], runningIds?: ReadonlySet<string>): SidebarChats {
+  order: readonly string[] = [], runningIds?: ReadonlySet<string>, limit?: number): SidebarChats {
   const result = new SidebarChats();
   const leaders = Wire.strings(options,'leaders'), background = Wire.text(options,'background_supervisor');
   const pinEntries = effectiveConversationPins(options);
@@ -469,10 +510,7 @@ export function assistantSidebarChats(conversations: ResourceRow[], main: string
     if (row) { result.pinned.push(row); pinnedRows.delete(pin.conversation_id); }
   }
   const ordered = sortByConversationOrder(newestChats(result.recent), order, (row: ResourceRow): string => row.session || row.id);
-  result.recent = runningIds ? ordered.filter((row: ResourceRow, index: number) => {
-    const state = assistantChatState(row);
-    return index < 5 || runningIds.has(row.session || row.id) || state === 'working' || state === 'running';
-  }) : ordered.slice(0, 5);
+  result.recent = visibleSidebarRecents(ordered, runningIds, limit);
   return result;
 }
 

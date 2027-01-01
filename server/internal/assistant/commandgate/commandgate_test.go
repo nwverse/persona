@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 // readTestPolicy reads assistant.command_gate from a manager.json the way the assistant's ReadPolicy does for these
@@ -234,6 +235,90 @@ func (h *fakeGateHost) InvalidateLark(ctx context.Context) error {
 }
 func (h *fakeGateHost) Logf(format string, args ...any) { h.logs = append(h.logs, format) }
 
+func TestRejectedPolicyNotice(t *testing.T) {
+	host := &fakeGateHost{file: filepath.Join(t.TempDir(), "manager.json")}
+	write := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(host.file+".new", []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(host.file+".new", host.file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"assistant":{"command_gate":{"rules":[{"action":"deny","executable":"demo"}]}}}`)
+	c := New(host)
+	want := c.Policy()
+	var ids []string
+	c.WithRejectionNotice(func(ctx context.Context, id string) bool {
+		if !c.syncMu.TryLock() {
+			t.Fatal("notice under sync lock")
+		}
+		c.syncMu.Unlock()
+		if !c.cache.mu.TryLock() {
+			t.Fatal("notice under policy lock")
+		}
+		c.cache.mu.Unlock()
+		if id == "" || !c.Policy().Equal(want) {
+			t.Fatal("missing notice ID or changed policy")
+		}
+		ids = append(ids, id)
+		return true
+	})
+	const invalid = `{"assistant":{"command_gate":{"rules":[{"action":"confirm","regex":"["}]}}}`
+	for i, raw := range []string{invalid, `{"assistant":`, `{"assistant":`} {
+		write(raw)
+		if i == 0 {
+			c.Policy() // A node can see the edit before the poll.
+		}
+		for _, force := range []bool{false, false, true, true} {
+			if c.Sync(t.Context(), force) || host.invalidated != 0 || !c.Policy().Equal(want) {
+				t.Fatal("a rejected version changed enforcement")
+			}
+		}
+		if len(ids) != i+1 || i > 0 && ids[i] == ids[i-1] {
+			t.Fatalf("after edit %d, want one new notice, got %v", i, ids)
+		}
+	}
+	write(`{}`)
+	if !c.Sync(t.Context(), false) || host.invalidated != 1 || len(ids) != 3 {
+		t.Fatal("valid edit did not recover normally")
+	}
+	want = proto.CommandGatePolicy{}
+	write(invalid)
+	if c.Sync(t.Context(), true) || len(ids) != 4 || host.invalidated != 1 {
+		t.Fatal("a new rejection after recovery should notify again")
+	}
+}
+
+func TestRejectedPolicyNoticeRetry(t *testing.T) {
+	host := &fakeGateHost{file: filepath.Join(t.TempDir(), "manager.json")}
+	c := New(host)
+	var attempts []string
+	c.WithRejectionNotice(func(ctx context.Context, id string) bool {
+		attempts = append(attempts, id)
+		if len(attempts) == 1 {
+			c.Sync(ctx, true) // A reentrant refresh must not duplicate the write.
+		}
+		return false
+	})
+	if err := os.WriteFile(host.file, []byte(`{"assistant":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.Sync(t.Context(), false)
+	c.Sync(t.Context(), true)
+	if len(attempts) != 2 || attempts[0] != attempts[1] {
+		t.Fatalf("expected one retry with the original ID, got %v", attempts)
+	}
+	if err := os.WriteFile(host.file, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.Sync(t.Context(), false)
+	if len(attempts) != 2 {
+		t.Fatal("retried a stale notice after recovery")
+	}
+}
+
 func TestComponentSyncCustomRulesAndExecutablesFailClosed(t *testing.T) {
 	dir := t.TempDir()
 	cfgFile := filepath.Join(dir, "manager.json")
@@ -282,6 +367,34 @@ func TestComponentSyncCustomRulesAndExecutablesFailClosed(t *testing.T) {
 	got = comp.Policy()
 	if !got.RelaxNonGatedBypassScripts || len(got.Rules) != 2 || len(got.Rules[0].Executables) != 3 || got.Rules[1].Name != "confirm-kube" {
 		t.Fatalf("after valid update: got=%+v", got)
+	}
+}
+
+func TestComponentSyncReadOnlyCLIPrefixes(t *testing.T) {
+	host := &fakeGateHost{file: filepath.Join(t.TempDir(), "manager.json")}
+	write := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(host.file, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"assistant":{"command_gate":{"readonly_cli_prefixes":[["demo-cli","list"]]}}}`)
+	component := New(host)
+	for _, tc := range []struct {
+		raw         string
+		want        [][]string
+		sync        bool
+		invalidated int
+	}{
+		{`{"assistant":{"command_gate":{"readonly_cli_prefixes":[["opsctl","show"],["env"]]}}}`, [][]string{{"demo-cli", "list"}}, false, 0},
+		{`{"assistant":{"command_gate":{"readonly_cli_prefixes":[["demo-cli","show"]]}}}`, [][]string{{"demo-cli", "show"}}, true, 1},
+		{`{"assistant":{"command_gate":{"readonly_cli_prefixes":[]}}}`, nil, true, 2},
+	} {
+		write(tc.raw)
+		ok := component.Sync(t.Context(), true)
+		if ok != tc.sync || host.invalidated != tc.invalidated || !component.Policy().Equal(proto.CommandGatePolicy{ReadOnlyCLIPrefixes: tc.want}) {
+			t.Fatalf("syncing %s: synced=%v invalidations=%d policy=%+v", tc.raw, ok, host.invalidated, component.Policy())
+		}
 	}
 }
 
@@ -479,6 +592,27 @@ func TestComponentSyncRetriesInvalidateLarkAfterTransientFailure(t *testing.T) {
 		}
 		if comp.Sync(ctx, false) || host.invalidated != 2 {
 			t.Fatalf("settled Sync after v2: invalidated=%d, want 2", host.invalidated)
+		}
+	})
+}
+
+func TestRapidReadOnlySelectorReload(t *testing.T) {
+	host := &fakeGateHost{file: filepath.Join(t.TempDir(), "manager.json")}
+	component := New(host)
+	rapid.Check(t, func(t *rapid.T) {
+		name := "DEPLOY_" + rapid.StringMatching(`[A-Z]{3,10}`).Draw(t, "name") + "_ENV"
+		rule := proto.ReadOnlyCLIRule{Prefix: []string{"deployctl", "status"}, AllowedEnv: []string{name}}
+		want := proto.CommandGatePolicy{ReadOnlyCLIRules: []proto.ReadOnlyCLIRule{rule}}
+		changed := !component.Policy().Equal(want)
+		for _, key := range []string{name, "LD_" + name} {
+			raw := `{"assistant":{"command_gate":{"readonly_cli_rules":[{"prefix":["deployctl","status"],"allowed_env":["` + key + `"]}]}}}`
+			if err := os.WriteFile(host.file, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			synced := component.Sync(context.Background(), true)
+			if synced != (key == name && changed) || !component.Policy().Equal(want) {
+				t.Fatalf("selector %q synced=%v policy=%+v", key, synced, component.Policy())
+			}
 		}
 	})
 }

@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionlist"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
@@ -30,6 +31,32 @@ type RecentStarts struct {
 	mu  sync.Mutex
 	by  map[Key]recentStartEntry
 	ttl time.Duration
+	// withheld are the sessions of each machine that nobody is given a row of (Withhold).
+	withheld map[string]map[string]bool
+}
+
+// Withhold has ids be all of mid's sessions that nobody is given a row of: what is kept of one goes, and nothing more is kept. It returns
+// those that were not among them before.
+func (r *RecentStarts) Withhold(mid string, ids []wireids.SessionID) (news []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	was := r.withheld[mid]
+	delete(r.withheld, mid)
+	if len(ids) == 0 {
+		return nil
+	}
+	if r.withheld == nil {
+		r.withheld = map[string]map[string]bool{}
+	}
+	r.withheld[mid] = make(map[string]bool, len(ids))
+	for _, id := range ids {
+		r.withheld[mid][id.String()] = true
+		delete(r.by, NewKey(mid, id.String()))
+		if !was[id.String()] {
+			news = append(news, id.String())
+		}
+	}
+	return news
 }
 
 // Record stores a newly started session for exact-lookup fallback until ttl elapses
@@ -41,6 +68,9 @@ func (r *RecentStarts) Record(mid string, row proto.Session, now time.Time) {
 	row.MachineID = mid
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.withheld[mid][row.SessionID] {
+		return
+	}
 	ttl := r.ttl
 	if ttl <= 0 {
 		ttl = RecentStartTTL
@@ -114,7 +144,7 @@ func (r *RecentStarts) evictOldestLocked() {
 	var oldest time.Time
 	first := true
 	for k, e := range r.by {
-		if first || e.expiresAt.Before(oldest) {
+		if first || e.expiresAt.Before(oldest) || (e.expiresAt.Equal(oldest) && keyLess(k, oldestKey)) {
 			oldestKey, oldest, first = k, e.expiresAt, false
 		}
 	}
@@ -201,12 +231,5 @@ func (r *RecentStarts) ResolveExact(
 	if filterRow != nil {
 		row = filterRow(row)
 	}
-	item, ok := ExactListItem(mid, owner, row)
-	if !ok || !opts.MatchesExact(item, owner) {
-		return nil, false
-	}
-	if opts.Summary {
-		return item.Summary, true
-	}
-	return item.Full, true
+	return resolveExactRow(opts, mid, owner, row, false)
 }

@@ -310,8 +310,10 @@ func (m *Machine) startDeployOf(auto, resend bool) (*deployRun, error) {
 		if pkg.Fallback || pkg.Version != cfg.HubVersion {
 			return nil, errFallbackOnRedeploy
 		}
-		if _, blocked := m.autoUpdateBlockedBySizeCliff(m.d.deployContext(), info, fileSize(pkg.path)); blocked {
-			return nil, errAutoDeployBootstrapSizeCliff
+		if pkgSize := packageKnownSize(pkg); pkgSize > 0 {
+			if _, blocked := m.autoUpdateBlockedBySizeCliff(m.d.deployContext(), info, pkgSize); blocked {
+				return nil, errAutoDeployBootstrapSizeCliff
+			}
 		}
 	}
 	if fallbackWouldDowngrade(m.d.hubVersion(), info, pkg) {
@@ -323,7 +325,7 @@ func (m *Machine) startDeployOf(auto, resend bool) (*deployRun, error) {
 		return nil, i18n.Err("hub-machine.deploy_local")
 	}
 	if linked {
-		return m.startRPCDeploymentRunOf(pkg, nil, auto, resend)
+		return m.startRPCDeploymentRunWithBaseline(pkg, nil, auto, resend, info)
 	}
 	m.mu.Lock()
 	if m.deploying {
@@ -574,7 +576,7 @@ func resolveDeployTarget(bin string) string {
 // Must remain a single line because deployScript wraps it with anyShellQuote
 // and csh/tcsh reject newlines inside quotes.
 const reloadLegacyResident = `if [ -d /proc ] && command -v systemctl >/dev/null; then ` +
-	`for unit in personad-node.service persona-node.service ` + compat.HubService + `-node.service; do ` +
+	`for unit in persona-node.service personad-node.service ` + compat.HubService + `-node.service; do ` +
 	`pid=$(systemctl --user show --property=MainPID --value "$unit" 2>/dev/null) || continue; ` +
 	`case "$pid" in ''|*[!0-9]*) continue;; esac; ` +
 	`[ "$pid" -gt 1 ] || continue; ` +
@@ -896,12 +898,14 @@ func (m *Machine) updateAfterHub(ctx context.Context, start bool) bool {
 	if temporary || isMacBundleManaged(info) {
 		return false
 	}
-	if limit, blocked := m.autoUpdateBlockedBySizeCliff(ctx, info, m.d.knownLocalPackageSize(info)); blocked {
-		if start {
-			m.d.logf("update: [%s] skipping automatic update: node %s stays blocked by the %s MiB RPC bootstrap size cliff",
-				m.cfg.ID, info.Version, formatLimitMiB(limit))
+	if pkgSize := m.d.knownLocalPackageSize(info); pkgSize > 0 {
+		if limit, blocked := m.autoUpdateBlockedBySizeCliff(ctx, info, pkgSize); blocked {
+			if start {
+				m.d.logf("update: [%s] skipping automatic update: node %s stays blocked by the %s MiB RPC bootstrap size cliff",
+					m.cfg.ID, info.Version, formatLimitMiB(limit))
+			}
+			return false
 		}
-		return false
 	}
 	if offlineLinked {
 		if err := m.queueOfflineNodeUpdate(ctx); err != nil {
@@ -923,7 +927,7 @@ func (m *Machine) updateAfterHub(ctx context.Context, start bool) bool {
 }
 
 // updateOnConnect gives a machine that comes back on another node build the hub's own (conn.go serve has just
-// connected it). Only a hub that updates itself asks the manager to redeploy (selfupdate.go confirm ->
+// connected it). Only a hub that updates itself asks the manager to redeploy (updateprogram/coordinator.go Confirm ->
 // devices.update_nodes); scripts/deploy/deploy.sh writes the hub's binaries where Redeploy takes them and restarts
 // the hub, which is a plain start, so a machine that was asleep then, or that it could not reach, kept the old
 // node: serve only logged the mismatch and the machine showed the version mismatch until someone pressed Redeploy.
@@ -978,12 +982,15 @@ func (m *Machine) offerHubBuild(ctx context.Context, send bool) bool {
 		m.d.logf("[%s] node %s is not build %s, a fallback (not the hub's version): sent only on Redeploy", m.cfg.ID, info.Version, version)
 		return false
 	}
-	if limit, blocked := m.autoUpdateBlockedBySizeCliff(ctx, info, fileSize(pkg.path)); blocked {
-		if send {
-			m.d.logf("[%s] node %s stays blocked by the %s MiB RPC bootstrap size cliff; skipping automatic update to %s",
-				m.cfg.ID, info.Version, formatLimitMiB(limit), version)
+	pkgSize := packageKnownSize(pkg)
+	if pkgSize > 0 {
+		if limit, blocked := m.autoUpdateBlockedBySizeCliff(ctx, info, pkgSize); blocked {
+			if send {
+				m.d.logf("[%s] node %s stays blocked by the %s MiB RPC bootstrap size cliff; skipping automatic update to %s",
+					m.cfg.ID, info.Version, formatLimitMiB(limit), version)
+			}
+			return false
 		}
-		return false
 	}
 	resend := false
 	if m.d.opts.Store != nil {
@@ -995,7 +1002,7 @@ func (m *Machine) offerHubBuild(ctx context.Context, send bool) bool {
 			return false
 		case found && record.Target == version && record.State == "succeeded" && !record.Resent:
 			resend = true
-		case found && record.Target == version && record.State == "failed" && record.BootstrapSizeCliff && !isBlockedByBootstrapSizeCliff(info, record, fileSize(pkg.path)):
+		case found && record.Target == version && record.State == "failed" && record.BootstrapSizeCliff && !isBlockedByBootstrapSizeCliff(info, record, pkgSize):
 			// The node moved off the pre-#35419 build (or the package shrank within its cap):
 			// allow a fresh automatic RPC upgrade to this build.
 		case found && record.Target == version:

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -55,7 +56,7 @@ func (a tokenAnswer) failed(status int) bool {
 // Exchange trades the code the authorization page redirected with for a token, then reads whose it is. The code works
 // once; a failure is not retried here.
 func (u *Client) Exchange(ctx context.Context, code, redirectURI, verifier string) (Token, error) {
-	return u.requestToken(ctx, "exchange", Grant{
+	return u.requestToken(ctx, Grant{
 		GrantType: wire.GrantAuthorizationCode, Code: code, RedirectURI: redirectURI, CodeVerifier: verifier,
 	})
 }
@@ -65,11 +66,28 @@ func (u *Client) Exchange(ctx context.Context, code, redirectURI, verifier strin
 // refresh token keeps the old one. Who the token belongs to is read again when the platform answers; a failed
 // read never fails the refresh (the new pair must not be lost over it).
 func (u *Client) Refresh(ctx context.Context, refreshToken string) (Token, error) {
-	return u.requestToken(ctx, "refresh", Grant{GrantType: wire.GrantRefreshToken, RefreshToken: refreshToken})
+	return u.requestToken(ctx, Grant{GrantType: wire.GrantRefreshToken, RefreshToken: refreshToken})
 }
 
-// Both issuers use the same expiry and identity rules. A provider failure is final.
-func (u *Client) requestToken(ctx context.Context, op string, grant Grant) (Token, error) {
+// Issue trades grant and answers what the platform did, without reading whose token it is: a caller that hands the
+// pair on must not lose it to a later request. The code or refresh token works once, so a failure is not retried.
+func (u *Client) Issue(ctx context.Context, grant Grant) (Credentials, error) {
+	ans, err := u.issue(ctx, grant)
+	return ans.Credentials, err
+}
+
+// Identify reads whose accessToken is.
+func (u *Client) Identify(ctx context.Context, accessToken string) (Token, error) {
+	tok := Token{AccessToken: accessToken}
+	err := u.identify(ctx, &tok)
+	return tok, err
+}
+
+func (u *Client) issue(ctx context.Context, grant Grant) (tokenAnswer, error) {
+	op := "exchange"
+	if grant.GrantType == wire.GrantRefreshToken {
+		op = "refresh"
+	}
 	var ans tokenAnswer
 	var h http.Header
 	var err error
@@ -94,10 +112,19 @@ func (u *Client) requestToken(ctx context.Context, op string, grant Grant) (Toke
 		ans, status, h, err = u.postToken(ctx, body)
 	}
 	if err != nil {
-		return Token{}, err
+		return tokenAnswer{}, err
 	}
 	if ans.failed(status) {
-		return Token{}, u.tokenError(op, status, h, ans)
+		return tokenAnswer{}, u.tokenError(op, status, h, ans)
+	}
+	return ans, nil
+}
+
+// Both issuers use the same expiry and identity rules. A provider failure is final.
+func (u *Client) requestToken(ctx context.Context, grant Grant) (Token, error) {
+	ans, err := u.issue(ctx, grant)
+	if err != nil {
+		return Token{}, err
 	}
 	tok := u.tokenFrom(ans, grant.RefreshToken)
 	// A new binding needs an owner. A rotated pair has to survive a failed identity read.
@@ -201,6 +228,8 @@ func (u *Client) statusError(op string, status int, h http.Header, code int) *Er
 	return e
 }
 
+const maxDurationSeconds = math.MaxInt64 / int64(time.Second)
+
 // retryAfter is the wait a throttled answer asks for: the gateway's x-ogw-ratelimit-reset (seconds until its window
 // resets) or a standard Retry-After (seconds or HTTP-date), whichever is longer; 0 when neither says.
 func retryAfter(h http.Header, now time.Time) time.Duration {
@@ -210,8 +239,8 @@ func retryAfter(h http.Header, now time.Time) time.Duration {
 		if v == "" {
 			continue
 		}
-		if secs, err := strconv.Atoi(v); err == nil && secs > 0 {
-			after = max(after, time.Duration(secs)*time.Second)
+		if d, ok := parseDeltaSeconds(v); ok {
+			after = max(after, d)
 			continue
 		}
 		if k == "Retry-After" {
@@ -221,6 +250,27 @@ func retryAfter(h http.Header, now time.Time) time.Duration {
 		}
 	}
 	return after
+}
+
+func parseDeltaSeconds(v string) (time.Duration, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, false
+	}
+	secs, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(v, "-") {
+			return time.Duration(math.MaxInt64), true
+		}
+		return 0, false
+	}
+	if secs <= 0 {
+		return 0, true
+	}
+	if secs >= maxDurationSeconds {
+		return time.Duration(math.MaxInt64), true
+	}
+	return time.Duration(secs) * time.Second, true
 }
 
 // identify reads whose token tok is (user_info) into it. A transient failure or a rate limit is tried again after a

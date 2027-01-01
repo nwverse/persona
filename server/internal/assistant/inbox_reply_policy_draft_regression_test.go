@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -82,23 +83,23 @@ func TestInboxReplyPolicyDraftPolicyExitAfterDeviceChangeIsStaleLegacySchema(t *
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 			it.Context = "Synthetic coordination request before the policy becomes inapplicable"
 			it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
-			it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
+			it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 			calls := replyPolicyDraftSequenceModel(t, h, func(call int) {
 				if call != 0 {
 					return
 				}
 				h.setConfig(func(c *assistantwire.InboxConfig) { tc.change(c.ReplyPolicy) })
-				h.Service.inbox.mu.Lock()
+				h.Service.inbox.Hold()
 				it.Title = "Synthetic newer state from another device"
-				h.Service.inbox.mu.Unlock()
+				h.Service.inbox.Release()
 			}, "Synthetic draft that must not become a stale transient result")
 
 			code, out := inboxCall(t, h.routes(), "POST", "/api/v1/inbox/"+it.ID+"/draft", `{}`)
 			if got := len(calls()); got != 1 {
 				t.Errorf("policy-exit draft made %d model calls, want one generation", got)
 			}
-			if code != http.StatusConflict || out["error"] != errSuggestionStale.Error() {
-				t.Errorf("policy-exit draft response = %d %+v, want HTTP 409 for errSuggestionStale", code, out)
+			if code != http.StatusConflict || out["error"] != record.ErrSuggestionStale.Error() {
+				t.Errorf("policy-exit draft response = %d %+v, want HTTP 409 for record.ErrSuggestionStale", code, out)
 			}
 			if text, _ := out["text"].(string); text != "" {
 				t.Errorf("policy-exit draft returned stale text %q after another device changed the item", text)
@@ -121,26 +122,26 @@ func replyPolicyDraftAfterWrite(st *inboxMemStore, after func()) *inboxOver {
 func TestInboxReplyPolicyDraftRejectsStateChangeAfterPersistenceLegacySchema(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		mutate func(*InboxItem)
+		mutate func(*record.InboxItem)
 	}{
-		{name: "content", mutate: func(it *InboxItem) { it.Context += "\nSynthetic content arrived after publication" }},
-		{name: "reply target", mutate: func(it *InboxItem) { it.Lark.ReplyTo = "synthetic-recipient-after-publication" }},
+		{name: "content", mutate: func(it *record.InboxItem) { it.Context += "\nSynthetic content arrived after publication" }},
+		{name: "reply target", mutate: func(it *record.InboxItem) { it.Lark.ReplyTo = "synthetic-recipient-after-publication" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _, it := handledHub(t)
 			h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = legacyReplyPolicyTestConfig() })
 			it.Context = "Synthetic coordination request before post-save mutation"
 			it.ReplyCategory, it.ReplyMode = "ordinary_coordination", "owner_draft"
-			it.ReplyClassifiedOf, it.ReplyPolicyRev = replyPolicyContentVersion(it), "test-v1"
+			it.ReplyClassifiedOf, it.ReplyPolicyRev = record.ReplyPolicyContentVersion(it), "test-v1"
 			h.in.model = fakeModel(t, "Synthetic draft whose state changes after its successful write")
 			afterCalls := 0
 			st := replyPolicyDraftAfterWrite(h.st, func() {
 				afterCalls++
-				h.Service.inbox.mu.Lock()
-				defer h.Service.inbox.mu.Unlock()
-				mirror := mirroredLegacyReply(it)
+				h.Service.inbox.Hold()
+				defer h.Service.inbox.Release()
+				mirror := record.MirroredLegacyReply(it)
 				tc.mutate(it)
-				if mirror == nil || mirroredLegacyReply(it) != mirror {
+				if mirror == nil || record.MirroredLegacyReply(it) != mirror {
 					t.Errorf("%s mutation did not preserve the original mirror pointer", tc.name)
 				}
 			})
@@ -149,8 +150,8 @@ func TestInboxReplyPolicyDraftRejectsStateChangeAfterPersistenceLegacySchema(t *
 			if afterCalls != 1 {
 				t.Errorf("successful publication write hook ran %d times, want once", afterCalls)
 			}
-			if !errors.Is(err, errSuggestionStale) {
-				t.Errorf("%s post-save mutation error = %v, want errSuggestionStale", tc.name, err)
+			if !errors.Is(err, record.ErrSuggestionStale) {
+				t.Errorf("%s post-save mutation error = %v, want record.ErrSuggestionStale", tc.name, err)
 			}
 			if text != "" {
 				t.Errorf("%s post-save mutation returned stale draft text %q", tc.name, text)
@@ -163,14 +164,14 @@ func TestInboxReplyPolicyOnDemandDraftClassifiesReplyableFYILegacySchema(t *test
 	h, _, it := handledHub(t)
 	cfg := legacyReplyPolicyTestConfig()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
-	h.Service.inbox.mu.Lock()
-	it.Tier = TierFYI
+	h.Service.inbox.Hold()
+	it.Tier = record.TierFYI
 	it.Agent = nil
 	it.Handling = nil
 	it.Context = "Synthetic replyable FYI request: arrange the Thursday project sync"
 	it.ReplyCategory, it.ReplyMode, it.ReplyClassifiedOf, it.ReplyPolicyRev = "", "", "", ""
 	it.ReplyReviewed = false
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	const wantDraft = "Synthetic on-demand reply for an FYI item"
 	calls := replyPolicyDraftSequenceModel(t, h, nil, `{"category":"ordinary_coordination"}`, wantDraft)
 
@@ -193,15 +194,15 @@ func TestInboxReplyPolicyOnDemandDraftClassifiesReplyableFYILegacySchema(t *test
 		}
 	}
 	if it.ReplyCategory != "ordinary_coordination" || it.ReplyMode != "owner_draft" ||
-		it.ReplyClassifiedOf != replyPolicyContentVersion(it) || it.ReplyPolicyRev != "test-v1" {
+		it.ReplyClassifiedOf != record.ReplyPolicyContentVersion(it) || it.ReplyPolicyRev != "test-v1" {
 		t.Errorf("FYI on-demand classification was not published as current: %+v", it)
 	}
-	if !replyPolicySnapshotCurrent(it, cfg) {
+	if !record.ReplyPolicySnapshotCurrent(it, cfg) {
 		t.Error("FYI on-demand draft has no current reply-policy snapshot")
 	}
-	mirror := mirroredLegacyReply(it)
-	if mirror == nil || mirror.Text != wantDraft || currentSuggestion(it) != mirror {
-		t.Errorf("FYI on-demand draft did not publish its current mirror: agent=%+v suggestion=%+v", it.Agent, currentSuggestion(it))
+	mirror := record.MirroredLegacyReply(it)
+	if mirror == nil || mirror.Text != wantDraft || record.CurrentSuggestion(it) != mirror {
+		t.Errorf("FYI on-demand draft did not publish its current mirror: agent=%+v suggestion=%+v", it.Agent, record.CurrentSuggestion(it))
 	}
 }
 
@@ -223,17 +224,17 @@ func TestInboxReplyPolicyDraftPolicyExitAfterDeviceChangeIsStale(t *testing.T) {
 					return
 				}
 				h.setConfig(func(c *assistantwire.InboxConfig) { tc.change(c.ReplyPolicy) })
-				h.Service.inbox.mu.Lock()
+				h.Service.inbox.Hold()
 				it.Title = "Synthetic newer state from another device"
-				h.Service.inbox.mu.Unlock()
+				h.Service.inbox.Release()
 			}, `{"category":"ordinary_coordination"}`, "Synthetic draft that must not become a stale transient result")
 
 			code, out := inboxCall(t, h.routes(), "POST", "/api/v1/inbox/"+it.ID+"/draft", `{}`)
 			if got := len(calls()); got != 2 {
 				t.Errorf("policy-exit draft made %d model calls, want initial classification and one generation", got)
 			}
-			if code != http.StatusConflict || out["error"] != errSuggestionStale.Error() {
-				t.Errorf("policy-exit draft response = %d %+v, want HTTP 409 for errSuggestionStale", code, out)
+			if code != http.StatusConflict || out["error"] != record.ErrSuggestionStale.Error() {
+				t.Errorf("policy-exit draft response = %d %+v, want HTTP 409 for record.ErrSuggestionStale", code, out)
 			}
 			if text, _ := out["text"].(string); text != "" {
 				t.Errorf("policy-exit draft returned stale text %q after another device changed the item", text)
@@ -245,10 +246,10 @@ func TestInboxReplyPolicyDraftPolicyExitAfterDeviceChangeIsStale(t *testing.T) {
 func TestInboxReplyPolicyDraftRejectsStateChangeAfterPersistence(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		mutate func(*InboxItem)
+		mutate func(*record.InboxItem)
 	}{
-		{name: "content", mutate: func(it *InboxItem) { it.Context += "\nSynthetic content arrived after publication" }},
-		{name: "reply target", mutate: func(it *InboxItem) { it.Lark.ReplyTo = "synthetic-recipient-after-publication" }},
+		{name: "content", mutate: func(it *record.InboxItem) { it.Context += "\nSynthetic content arrived after publication" }},
+		{name: "reply target", mutate: func(it *record.InboxItem) { it.Lark.ReplyTo = "synthetic-recipient-after-publication" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _, it := handledHub(t)
@@ -259,11 +260,11 @@ func TestInboxReplyPolicyDraftRejectsStateChangeAfterPersistence(t *testing.T) {
 			afterCalls := 0
 			st := replyPolicyDraftAfterWrite(h.st, func() {
 				afterCalls++
-				h.Service.inbox.mu.Lock()
-				defer h.Service.inbox.mu.Unlock()
-				mirror := mirroredLegacyReply(it)
+				h.Service.inbox.Hold()
+				defer h.Service.inbox.Release()
+				mirror := record.MirroredLegacyReply(it)
 				tc.mutate(it)
-				if mirror == nil || mirroredLegacyReply(it) != mirror {
+				if mirror == nil || record.MirroredLegacyReply(it) != mirror {
 					t.Errorf("%s mutation did not preserve the original mirror pointer", tc.name)
 				}
 			})
@@ -272,8 +273,8 @@ func TestInboxReplyPolicyDraftRejectsStateChangeAfterPersistence(t *testing.T) {
 			if afterCalls != 1 {
 				t.Errorf("successful publication write hook ran %d times, want once", afterCalls)
 			}
-			if !errors.Is(err, errSuggestionStale) {
-				t.Errorf("%s post-save mutation error = %v, want errSuggestionStale", tc.name, err)
+			if !errors.Is(err, record.ErrSuggestionStale) {
+				t.Errorf("%s post-save mutation error = %v, want record.ErrSuggestionStale", tc.name, err)
 			}
 			if text != "" {
 				t.Errorf("%s post-save mutation returned stale draft text %q", tc.name, text)
@@ -286,8 +287,8 @@ func TestInboxReplyPolicyOnDemandDraftClassifiesReplyableFYI(t *testing.T) {
 	h, _, it := handledHub(t)
 	cfg := replyPolicyTestConfig()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
-	h.Service.inbox.mu.Lock()
-	it.Tier = TierFYI
+	h.Service.inbox.Hold()
+	it.Tier = record.TierFYI
 	it.Agent = nil
 	it.Handling = nil
 	it.Context = "Synthetic replyable FYI request: arrange the Thursday project sync"
@@ -300,7 +301,7 @@ func TestInboxReplyPolicyOnDemandDraftClassifiesReplyableFYI(t *testing.T) {
 	{
 		replyPolicyTestSetReviewed(it, false)
 	}
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	const wantDraft = "Synthetic on-demand reply for an FYI item"
 	calls := replyPolicyDraftSequenceModel(t, h, nil, `{"category":"ordinary_coordination"}`, wantDraft, `{"category":"ordinary_coordination"}`)
 
@@ -326,14 +327,14 @@ func TestInboxReplyPolicyOnDemandDraftClassifiesReplyableFYI(t *testing.T) {
 			t.Errorf("third call did not classify the generated FYI draft: %+v", got[2])
 		}
 	}
-	if replyPolicyTestCategory(it) != "ordinary_coordination" || replyPolicyTestRoute(it) != "owner_draft" || replyPolicyTestContentVersion(it) != replyPolicyContentVersion(it) || replyPolicyTestPolicyRevision(it) != "test-v1" {
+	if replyPolicyTestCategory(it) != "ordinary_coordination" || replyPolicyTestRoute(it) != "owner_draft" || replyPolicyTestContentVersion(it) != record.ReplyPolicyContentVersion(it) || replyPolicyTestPolicyRevision(it) != "test-v1" {
 		t.Errorf("FYI on-demand classification was not published as current: %+v", it)
 	}
-	if compileReplyPolicy(cfg).allowsOwnerDraft(it.ReplyPolicy, replyPolicyContentVersion(it)) != nil {
+	if record.CompileReplyPolicy(cfg).AllowsOwnerDraft(it.ReplyPolicy, record.ReplyPolicyContentVersion(it)) != nil {
 		t.Error("FYI on-demand draft has no current reply-policy snapshot")
 	}
-	mirror := mirroredLegacyReply(it)
-	if mirror == nil || mirror.Text != wantDraft || currentSuggestion(it) != mirror {
-		t.Errorf("FYI on-demand draft did not publish its current mirror: agent=%+v suggestion=%+v", it.Agent, currentSuggestion(it))
+	mirror := record.MirroredLegacyReply(it)
+	if mirror == nil || mirror.Text != wantDraft || record.CurrentSuggestion(it) != mirror {
+		t.Errorf("FYI on-demand draft did not publish its current mirror: agent=%+v suggestion=%+v", it.Agent, record.CurrentSuggestion(it))
 	}
 }

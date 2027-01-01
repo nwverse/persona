@@ -89,6 +89,12 @@ def migrations(records, paths):
 RETIREMENT_FIELDS = {"path", "slots", "reason", "issue"}
 RETIREMENT_KEY_FIELDS = ("client", "surface", "adapter", "role", "symbol")
 _ISSUE_REF = re.compile(r"(?:#\d+|/issues/\d+)")
+# The Web conversation-header graph stores caller/child path lists as 7-tuples
+# (client, surface, adapter, role, field, "[]", path) rather than (client, surface, adapter, path, role, symbol).
+WEB_HEADER_PATH_LIST_KEYS = {
+    ("web", "conversation-header", "react", "builders", "callers"),
+    ("web", "conversation-header", "react", "bindings", "children"),
+}
 
 
 def retirement_records(records):
@@ -130,7 +136,10 @@ def retirement_records(records):
             if values[3] not in ROLES:
                 raise ValueError(f"{PATH}: retirement {old} uses unknown role {values[3]!r}")
             client, surface, adapter, role, symbol = values
-            keys.append((client, surface, adapter, old, role, symbol))
+            if values in WEB_HEADER_PATH_LIST_KEYS:
+                keys.append((client, surface, adapter, role, symbol, "[]", old))
+            else:
+                keys.append((client, surface, adapter, old, role, symbol))
         if len(set(keys)) != len(keys):
             raise ValueError(f"{PATH}: duplicate slot key in retirement {old}")
         if old in ledger:
@@ -207,6 +216,9 @@ class Catalog:
             raise ValueError(f"{PATH}: ambiguous placement binding")
         self.migrations = migrations(data.get("migrations", []), self.source_paths)
         self.retirements = retirement_records(data.get("retirements"))
+        self._builders = {path: frozenset().union(*roles.values()) for path, roles in self.roles.items()
+                          if native_source(path)}
+        self._native_paths = frozenset(self._builders) | frozenset(self.placements.values())
 
     def location(self, path, symbol):
         """Distinguish two suppliers with the same name in different declared roles."""
@@ -220,12 +232,11 @@ class Catalog:
     @property
     def builders(self):
         """Symbols used for lexical lookup only. Coverage keeps all three roles."""
-        return {path: set().union(*roles.values()) for path, roles in self.roles.items()
-                if native_source(path) or discovery.loom_screen(path)}
+        return self._builders
 
     @property
     def native_paths(self):
-        return self.builders.keys() | set(self.placements.values())
+        return self._native_paths
 
     @property
     def source_paths(self):

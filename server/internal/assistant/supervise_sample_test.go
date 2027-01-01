@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -40,7 +43,7 @@ func TestJudgeCheckDeliversWithoutClosing(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	sampleAt(t, s, 0)
 	finishTurn(t, s, f, judgeWithChecks("live", true, true))
-	waitFor(t, "delivered for review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "delivered for review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	cur := todoNow(s, todo.ID)
 	if cur.DoneAt != nil || cur.Check == nil || cur.Check.Verdict != verdictDone {
 		t.Fatalf("delivered task %+v", cur)
@@ -59,7 +62,7 @@ func TestSampledTaskStillWaitsForReview(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	sampleAt(t, s, 20)
 	finishTurn(t, s, f, judgeWithChecks("live", true, true))
-	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	if todoNow(s, todo.ID).DoneAt != nil {
 		t.Fatal("a sampled task was closed")
 	}
@@ -83,7 +86,7 @@ func TestFailedCheckWaitsForReview(t *testing.T) {
 			s, f, todo := newSupervisedService(t)
 			sampleAt(t, s, 0)
 			finishTurn(t, s, f, tc.judge)
-			waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+			waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 			if todoNow(s, todo.ID).DoneAt != nil {
 				t.Fatal("closed though the check failed")
 			}
@@ -101,7 +104,7 @@ func TestDefaultReviewsEveryTask(t *testing.T) {
 		t.Fatalf("default share %d", got)
 	}
 	finishTurn(t, s, f, judgeWithChecks("live", true, true))
-	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	if cur := todoNow(s, todo.ID); cur.DoneAt != nil || len(cur.Supervision.Reviews) != 0 {
 		t.Fatalf("closed or reviewed at the default: %+v", cur)
 	}
@@ -131,8 +134,8 @@ func TestJudgeAsksForChecksOnlyWhenSampling(t *testing.T) {
 		t.Fatal("the judge was not asked for the checks")
 	}
 	ac := c.AutoCheck
-	if ac == nil || ac.Delivery != deliveryLive || len(ac.Checks) != 2 || ac.Checks[0].Criterion != "PR merged" || ac.Checks[0].Met ||
-		ac.Checks[1].Met || ac.passed() { // one check for two criteria: none counts
+	if ac == nil || ac.Delivery != stages.DeliveryLive || len(ac.Checks) != 2 || ac.Checks[0].Criterion != "PR merged" || ac.Checks[0].Met ||
+		ac.Checks[1].Met || ac.Passed() { // one check for two criteria: none counts
 		t.Fatalf("auto check %+v", ac)
 	}
 	if c.Delivery != nil || c.Verdict != verdictDone {
@@ -167,10 +170,10 @@ func TestJudgeLeavesAReworkRoundToTheSupervisor(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	sampleAt(t, s, 0)
 	finishTurn(t, s, f, judgeWithChecks("live", true, false))
-	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "note": "截图没贴，另外把按钮文案改短"})
 	finishTurn(t, s, f, judgeWithChecks("live", true, true))
-	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	if todoNow(s, todo.ID).DoneAt != nil {
 		t.Fatal("the judge closed a rework round")
 	}
@@ -181,7 +184,7 @@ func TestJudgeLeavesAReopenedTaskToTheSupervisor(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	sampleAt(t, s, 0)
 	finishTurn(t, s, f, judgeWithChecks("live", true, true))
-	waitFor(t, "the first review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the first review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "note": "验收通过",
 		"checks": completeReviewChecks(todoNow(s, todo.ID))})
 	if todoNow(s, todo.ID).DoneAt == nil {
@@ -191,7 +194,7 @@ func TestJudgeLeavesAReopenedTaskToTheSupervisor(t *testing.T) {
 		t.Fatal(err)
 	}
 	finishTurn(t, s, f, judgeWithChecks("live", true, true))
-	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	if todoNow(s, todo.ID).DoneAt != nil {
 		t.Fatal("the judge closed a reopened task again")
 	}
@@ -200,20 +203,20 @@ func TestJudgeLeavesAReopenedTaskToTheSupervisor(t *testing.T) {
 // Checks that are not one per criterion, each copied in its place, count as not met.
 func TestMisalignedChecksDoNotPass(t *testing.T) {
 	criteria := []string{"PR merged", "deployed"}
-	ok := func(c string) autoCheckItem {
-		return autoCheckItem{ReviewCheck: ReviewCheck{Criterion: c, Met: true, Evidence: "e"}, Checkable: true}
+	ok := func(c string) turns.AutoCheckItem {
+		return turns.AutoCheckItem{ReviewCheck: ReviewCheck{Criterion: c, Met: true, Evidence: "e"}, Checkable: true}
 	}
-	for name, got := range map[string][]autoCheckItem{
+	for name, got := range map[string][]turns.AutoCheckItem{
 		"one more":  {ok("something else"), ok("PR merged"), ok("deployed")},
 		"one less":  {ok("PR merged")},
 		"swapped":   {ok("deployed"), ok("PR merged")},
 		"rephrased": {ok("the PR is merged"), ok("deployed")},
 	} {
-		if autoCheckOf(criteria, got, deliveryLive).passed() {
+		if autoCheckOf(criteria, got, stages.DeliveryLive).Passed() {
 			t.Errorf("%s: passed", name)
 		}
 	}
-	if !autoCheckOf(criteria, []autoCheckItem{ok(" PR  merged"), ok("deployed")}, deliveryLive).passed() {
+	if !autoCheckOf(criteria, []turns.AutoCheckItem{ok(" PR  merged"), ok("deployed")}, stages.DeliveryLive).Passed() {
 		t.Error("the same criteria, spacing aside, do not pass")
 	}
 }
@@ -227,7 +230,7 @@ func TestAutoCheckLiveIsTheJudgesOwn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.AutoCheck.passed() {
+	if c.AutoCheck.Passed() {
 		t.Fatalf("passed on the agent's line alone: %+v", c.AutoCheck)
 	}
 }

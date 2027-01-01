@@ -11,11 +11,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -43,9 +45,56 @@ const (
 
 // Turn is one message of a conversation.
 type Turn struct {
-	At   time.Time
-	User bool // the user's; otherwise the assistant's
-	Text string
+	At         time.Time
+	User       bool // the user's; otherwise the assistant's
+	Text       string
+	Origin     string // optional platform message origin (human_direct | channel_human | alert | cron ...)
+	SenderKind string // optional platform sender kind (human | bot | agent | system)
+}
+
+type turnAttribution int
+
+const (
+	turnNotOwner turnAttribution = iota
+	turnOwner
+	turnUnverified
+)
+
+// classifyTurn separates verified owner turns from definite non-owners and from human-role
+// turns whose sender is still unresolved. A channel human may be the owner speaking from a
+// channel, so it must not be persisted as another person or as automated dispatch. With no
+// per-message fields, conversation origin can establish a non-owner but never ownership.
+func (s *Source) classifyTurn(chat string, t Turn) turnAttribution {
+	o, sk := strings.ToLower(strings.TrimSpace(t.Origin)), strings.ToLower(strings.TrimSpace(t.SenderKind))
+	if o != "" || sk != "" {
+		if o == "human_direct" && (sk == "" || sk == "human") {
+			return turnOwner
+		}
+		if sk == "bot" || sk == "agent" || sk == "system" {
+			return turnNotOwner
+		}
+		switch o {
+		case "", "channel_human", "conversation", "unknown":
+			if sk == "" || sk == "human" {
+				return turnUnverified
+			}
+		}
+		return turnNotOwner
+	}
+	s.mu.Lock()
+	c, ok := s.known[chat]
+	s.mu.Unlock()
+	if !ok || strings.TrimSpace(c.Origin) == "" {
+		return turnUnverified
+	}
+	if UserOrigin(c.Origin) {
+		return turnUnverified
+	}
+	return turnNotOwner
+}
+
+func (s *Source) isDirectOwnerTurn(chat string, t Turn) bool {
+	return s.classifyTurn(chat, t) == turnOwner
 }
 
 // Session is one conversation.
@@ -89,7 +138,11 @@ func (s *Source) logf(format string, args ...any) {
 }
 
 func (s *Source) entry(c Conversation) wire.KBEntry {
-	return wire.KBEntry{Kind: "chats", ID: Prefix + c.ID, Name: s.name(c), Updated: c.Updated, Source: "persona", Extra: "assistant"}
+	extra := "assistant"
+	if c.unverified {
+		extra = "assistant:unverified"
+	}
+	return wire.KBEntry{Kind: "chats", ID: Prefix + c.ID, Name: s.name(c), Updated: c.Updated, Source: "persona", Extra: extra}
 }
 
 func (s *Source) name(c Conversation) string {
@@ -110,22 +163,126 @@ func (s *Source) Get(ctx context.Context, kind, id string) (wire.KBDetail, error
 	if !ok {
 		c = Conversation{ID: strings.TrimPrefix(id, Prefix)}
 	}
-	meta, _ := json.Marshal(map[string]any{"id": id, "source": "persona", "kind": "assistant", "name": s.name(c), "mine": true})
+	m := map[string]any{"id": id, "source": "persona", "kind": "assistant", "name": s.name(c), "mine": true}
+	if ok {
+		if orig := strings.ToLower(strings.TrimSpace(c.Origin)); orig != "" {
+			m["tags"] = []string{"hub_origin:" + orig}
+		}
+	}
+	meta, _ := json.Marshal(m)
 	return wire.KBDetail{Kind: kind, ID: id, Meta: meta}, nil
+}
+
+// ConversationSnapshot captures the per-conversation metadata populated by Recent so a
+// targeted Day/Get retry after a process restart preserves unverified gating, origin
+// attribution, space, and title without re-running Recent.
+type ConversationSnapshot struct {
+	ID         string    `json:"id"`
+	Title      string    `json:"title,omitempty"`
+	Updated    time.Time `json:"updated,omitempty"`
+	Origin     string    `json:"origin,omitempty"`
+	Space      string    `json:"space,omitempty"`
+	Unverified bool      `json:"unverified,omitempty"`
+}
+
+// ExportConversationMeta returns the cached metadata for chatID (either already prefixed
+// with Prefix as in wire.KBEntry.ID, or a raw conversation ID even if it begins with Prefix).
+func (s *Source) ExportConversationMeta(chatID string) (ConversationSnapshot, bool) {
+	if s == nil {
+		return ConversationSnapshot{}, false
+	}
+	s.mu.Lock()
+	c, ok := s.known[chatID]
+	if !ok {
+		c, ok = s.known[Prefix+chatID]
+	}
+	s.mu.Unlock()
+	if !ok {
+		return ConversationSnapshot{}, false
+	}
+	return ConversationSnapshot{
+		ID:         c.ID,
+		Title:      c.Title,
+		Updated:    c.Updated,
+		Origin:     c.Origin,
+		Space:      c.Space,
+		Unverified: c.unverified,
+	}, true
+}
+
+// SeedConversationMeta restores previously exported conversation metadata into the in-memory
+// lookup map using each snapshot's raw Conversation.ID (never stripping Prefix a second time)
+// without overwriting any freshly probed turns already cached for the same id.
+func (s *Source) SeedConversationMeta(snaps []ConversationSnapshot) {
+	if s == nil || len(snaps) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.known == nil {
+		s.known = map[string]Conversation{}
+	}
+	for _, snap := range snaps {
+		id := strings.TrimSpace(snap.ID)
+		if id == "" {
+			continue
+		}
+		key := Prefix + id
+		cur, exists := s.known[key]
+		cur.ID = id
+		if snap.Title != "" || !exists {
+			cur.Title = snap.Title
+		}
+		if !snap.Updated.IsZero() || !exists {
+			cur.Updated = snap.Updated
+		}
+		if snap.Origin != "" || !exists {
+			cur.Origin = snap.Origin
+		}
+		if snap.Space != "" || !exists {
+			cur.Space = snap.Space
+		}
+		if snap.Unverified || !exists {
+			cur.unverified = snap.Unverified
+		}
+		s.known[key] = cur
+	}
+}
+
+// ClearProbeCache releases in-memory conversation turns cached during Stage-1 probing.
+func (s *Source) ClearProbeCache() {
+	s.mu.Lock()
+	for id, c := range s.known {
+		c.probed = nil
+		s.known[id] = c
+	}
+	s.mu.Unlock()
 }
 
 // Day reads one conversation's turns in the local day.
 func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {
 	if !strings.HasPrefix(chat, Prefix) {
-		return s.Source.Day(ctx, chat, day)
+		return kbsrc.DayCall(ctx, s.Source, chat, day)
 	}
 	start, err := time.ParseInLocation("2006-01-02", day, s.Loc)
 	if err != nil {
 		return wire.KBDayResult{}, err
 	}
-	ts, err := s.R.Messages(ctx, strings.TrimPrefix(chat, Prefix), start, start.AddDate(0, 0, 1))
-	if err != nil {
-		return wire.KBDayResult{}, err
+	end := start.AddDate(0, 0, 1)
+	s.mu.Lock()
+	c, ok := s.known[chat]
+	s.mu.Unlock()
+	var ts []Turn
+	if ok && c.probed != nil && start.Equal(c.probedStart) && end.Equal(c.probedEnd) {
+		ts = c.probed
+	} else {
+		ts, err = s.R.Messages(ctx, strings.TrimPrefix(chat, Prefix), start, end)
+		if err != nil {
+			return wire.KBDayResult{}, err
+		}
+		if ok && c.unverified && !hasRealUserTurn(ts) {
+			return wire.KBDayResult{}, kbsrc.ErrNotFound
+		}
 	}
 	if len(ts) == 0 {
 		return wire.KBDayResult{}, kbsrc.ErrNotFound
@@ -135,11 +292,28 @@ func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, e
 		who := "我"
 		if !t.User {
 			who = voice.AI
+		} else {
+			switch s.classifyTurn(chat, t) {
+			case turnOwner:
+			case turnUnverified:
+				who = voice.UnverifiedSpeaker
+			default:
+				who = "其他会话"
+			}
 		}
 		r.Messages = append(r.Messages, wire.KBDayMessage{N: len(r.Messages) + 1, Text: t.At.In(s.Loc).Format("15:04") + " " + who + ": " + t.Text})
 	}
 	return r, nil
 }
+
+// PerRPCBoundedRecent marks Source as bounding each RPC individually via kbsrc.ReadHooks.
+func (*Source) PerRPCBoundedRecent() {}
+
+// PerPageBoundedList marks Source as forwarding per-page bounded List calls.
+func (*Source) PerPageBoundedList() {}
+
+// PerPageBoundedDay marks Source as bounding each Day page individually via ReadHooks.
+func (*Source) PerPageBoundedDay() {}
 
 // Recent adds the conversations active in [since, until). A reader that cannot be read now is reported and left
 // out: the other sources still go through.
@@ -150,48 +324,32 @@ func (s *Source) Recent(ctx context.Context, since, until time.Time) ([]wire.KBE
 // RecentForKinds is Recent restricted to the requested kinds (nil or empty behaves identically to Recent).
 // Assistant conversations are only queried when "chats" is requested (or kinds is empty).
 func (s *Source) RecentForKinds(ctx context.Context, since, until time.Time, kinds []string) ([]wire.KBEntry, error) {
-	var (
-		out []wire.KBEntry
-		err error
-	)
-	if len(kinds) == 0 {
-		out, err = s.Source.Recent(ctx, since, until)
-	} else {
-		if kr, ok := s.Source.(interface {
-			RecentForKinds(context.Context, time.Time, time.Time, []string) ([]wire.KBEntry, error)
-		}); ok {
-			out, err = kr.RecentForKinds(ctx, since, until, kinds)
-		} else {
-			raw, rerr := s.Source.Recent(ctx, since, until)
-			err = rerr
-			if err == nil {
-				want := make(map[string]bool, len(kinds))
-				for _, k := range kinds {
-					want[k] = true
-				}
-				for _, e := range raw {
-					if want[e.Kind] {
-						out = append(out, e)
-					}
-				}
-			}
-		}
-	}
+	out, err := kbsrc.RecentForKinds(ctx, s.Source, since, until, kinds)
 	if err != nil {
 		return out, err
 	}
-	wantChats := len(kinds) == 0
-	for _, k := range kinds {
-		if k == "chats" {
-			wantChats = true
-			break
-		}
-	}
+	wantChats := len(kinds) == 0 || slices.Contains(kinds, "chats")
 	if wantChats {
-		cs, cerr := s.R.Conversations(ctx, since, until)
+		if err := kbsrc.CheckYield(ctx); err != nil {
+			return out, err
+		}
+		t0 := time.Now()
+		cs, pages, cerr := kbsrc.RunSource(ctx, "assistant.conversations", false, func(c context.Context) ([]Conversation, error) {
+			return s.R.Conversations(c, since, until)
+		})
+		if errors.Is(cerr, errListIncomplete) {
+			kbsrc.Logf(ctx, "source=assistant.conversations count=%d pages=%d elapsed=%.2fs incomplete=true", len(cs), pages, time.Since(t0).Seconds())
+		} else {
+			kbsrc.Logf(ctx, "source=assistant.conversations count=%d pages=%d elapsed=%.2fs", len(cs), pages, time.Since(t0).Seconds())
+		}
 		if cerr != nil {
+			if errors.Is(cerr, ErrAway) || kbsrc.IsYieldError(cerr) {
+				return out, cerr
+			}
+			if yErr := kbsrc.CheckYield(ctx); yErr != nil {
+				return out, yErr
+			}
 			s.logf("Persona conversations not read: %v", cerr)
-			return out, nil
 		}
 		s.mu.Lock()
 		for _, c := range cs {

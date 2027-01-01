@@ -6,10 +6,15 @@
 package codexqueue
 
 import (
+	"context"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
 
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -66,6 +71,9 @@ type Withdrawals struct {
 	pending   map[withdrawKey]uint64
 	withdrawn map[string]map[string]time.Time
 	consumed  map[withdrawKey]time.Time
+	// delivered are the queue entries that went into a turn and may still be listed, by session and submission id, with
+	// the seq each was noted at. No time ends one.
+	delivered map[string]map[string]uint64
 	seq       uint64
 }
 
@@ -75,6 +83,7 @@ func (w *Withdrawals) init() {
 		w.pending = map[withdrawKey]uint64{}
 		w.withdrawn = map[string]map[string]time.Time{}
 		w.consumed = map[withdrawKey]time.Time{}
+		w.delivered = map[string]map[string]uint64{}
 	})
 }
 
@@ -131,12 +140,67 @@ func (w *Withdrawals) MarkConsumed(sessionID, clientID string, now time.Time) {
 			delete(w.tracked, sessionID)
 		}
 	}
-	w.consumed[key] = now
-	for k, at := range w.consumed {
-		if now.Sub(at) > consumedKeep {
-			delete(w.consumed, k)
+	if bySession := w.withdrawn[sessionID]; bySession != nil {
+		delete(bySession, clientID)
+		if len(bySession) == 0 {
+			delete(w.withdrawn, sessionID)
 		}
 	}
+	if w.consumed[key].Before(now) {
+		w.consumed[key] = now
+	}
+	w.forgetConsumedLocked(now)
+}
+
+// NoteDelivered records that entry of sessionID's queue went into a turn. Until a list of the queue no longer has it,
+// another Send now only takes it off (#21867).
+func (w *Withdrawals) NoteDelivered(sessionID string, entry Entry) {
+	w.init()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.delivered[sessionID] == nil {
+		w.delivered[sessionID] = map[string]uint64{}
+	}
+	w.seq++
+	w.delivered[sessionID][entry.ID()] = w.seq
+}
+
+// Delivered reports whether entry of sessionID's queue went into a turn and is not known to have left the queue.
+func (w *Withdrawals) Delivered(sessionID string, entry Entry) bool {
+	w.init()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, ok := w.delivered[sessionID][entry.ID()]
+	return ok
+}
+
+// Snapshot is t's queue as Thread.Snapshot reads it, for the session it belongs to. The delivered entries it no longer
+// has are forgotten, but not one delivered while it was read: the list may be older.
+func (w *Withdrawals) Snapshot(ctx context.Context, sessionID string, t Thread) (texts, clientIDs []string, revision string, internal int, err error) {
+	w.init()
+	w.mu.Lock()
+	before := w.seq
+	w.mu.Unlock()
+	entries, err := t.read(ctx)
+	if err != nil {
+		return nil, nil, "", 0, err
+	}
+	w.mu.Lock()
+	maps.DeleteFunc(w.delivered[sessionID], func(id string, at uint64) bool {
+		return at <= before && !slices.ContainsFunc(entries, func(e Entry) bool { return e.ID() == id })
+	})
+	if len(w.delivered[sessionID]) == 0 {
+		delete(w.delivered, sessionID)
+	}
+	w.mu.Unlock()
+	texts, clientIDs, internal = ProjectSnapshot(entries)
+	return texts, clientIDs, Revision(t.id, entries), internal, nil
+}
+
+// forgetConsumedLocked ends the marks older than consumedKeep. A mark newer than now stays: now is a caller's, and
+// another may have marked since.
+func (w *Withdrawals) forgetConsumedLocked(now time.Time) {
+	maps.DeleteFunc(w.consumed, func(_ withdrawKey, at time.Time) bool { return now.Sub(at) > consumedKeep })
 }
 
 // MarkWithdrawn records a confirmed removal of an unmatched queued message and reports whether
@@ -155,6 +219,10 @@ func (w *Withdrawals) MarkWithdrawn(sessionID, clientID string, now time.Time) b
 		if len(bySession) == 0 {
 			delete(w.tracked, sessionID)
 		}
+	}
+	w.forgetConsumedLocked(now)
+	if _, consumed := w.consumed[key]; consumed {
+		return false
 	}
 	bySession := w.withdrawn[sessionID]
 	if bySession == nil {
@@ -241,11 +309,7 @@ func (w *Withdrawals) ObserveSnapshot(
 	w.init()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for k, at := range w.consumed {
-		if now.Sub(at) > consumedKeep {
-			delete(w.consumed, k)
-		}
-	}
+	w.forgetConsumedLocked(now)
 	bySession := w.tracked[sessionID]
 	for cid := range present {
 		// Track items we already noted via Persona send or that Persona still expects via echoes
@@ -288,7 +352,7 @@ func (w *Withdrawals) ObserveSnapshot(
 				continue
 			}
 			key := withdrawKey{sessionID: sessionID, clientMsgID: cid}
-			if _, consumed := w.consumed[key]; consumed || (maxTrackAge > 0 && now.Sub(item.seenAt) > maxTrackAge) {
+			if _, consumed := w.consumed[key]; consumed || (maxTrackAge > 0 && !codexcache.WithinWindow(item.seenAt, now, maxTrackAge)) {
 				delete(bySession, cid)
 				delete(w.pending, key)
 				continue
@@ -329,6 +393,11 @@ func (w *Withdrawals) ObserveSnapshot(
 			delete(w.tracked, sessionID)
 		}
 	}
+	if len(verify) > 1 {
+		sort.Slice(verify, func(i, j int) bool {
+			return verify[i].clientMsgID < verify[j].clientMsgID
+		})
+	}
 	return verify
 }
 
@@ -346,15 +415,61 @@ func (w *Withdrawals) clearPending(key withdrawKey, token uint64) {
 	}
 }
 
+func (w *Withdrawals) commitPendingWithdrawal(key withdrawKey, token uint64, now time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pending[key] != token {
+		return false
+	}
+	delete(w.pending, key)
+	if bySession := w.tracked[key.sessionID]; bySession != nil {
+		delete(bySession, key.clientMsgID)
+		if len(bySession) == 0 {
+			delete(w.tracked, key.sessionID)
+		}
+	}
+	w.forgetConsumedLocked(now)
+	if _, consumed := w.consumed[key]; consumed {
+		return false
+	}
+	bySession := w.withdrawn[key.sessionID]
+	if bySession == nil {
+		bySession = map[string]time.Time{}
+		w.withdrawn[key.sessionID] = bySession
+	}
+	_, existed := bySession[key.clientMsgID]
+	if !existed {
+		bySession[key.clientMsgID] = now
+	}
+	pruneWithdrawnMap(bySession, now)
+	return !existed
+}
+
+func (w *Withdrawals) dropTrackingIfPending(key withdrawKey, token uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pending[key] != token {
+		return
+	}
+	delete(w.pending, key)
+	if bySession := w.tracked[key.sessionID]; bySession != nil {
+		delete(bySession, key.clientMsgID)
+		if len(bySession) == 0 {
+			delete(w.tracked, key.sessionID)
+		}
+	}
+}
+
 // VerifyDeparture waits across looks, refreshes the rollout transcript, and confirms the
-// candidate is absent from both transcript and queue before calling onWithdraw.
+// candidate is absent from both transcript and queue before calling onWithdraw. The pending
+// token stays fenced until onWithdraw invokes commit (or VerifyDeparture returns).
 func (w *Withdrawals) VerifyDeparture(
 	cand Candidate,
 	looks []time.Duration,
 	checkTranscript func(sessionID, clientID string) (inTranscript, alreadyWithdrawn, readable bool),
 	checkQueue func(cand Candidate) (inQueue, readable bool),
 	hasMatchedLine func(sessionID, clientID string) bool,
-	onWithdraw func(sessionID, clientID string),
+	onWithdraw func(sessionID, clientID string, commit func(time.Time) bool),
 ) {
 	w.init()
 	key := withdrawKey{sessionID: cand.sessionID, clientMsgID: cand.clientMsgID}
@@ -373,7 +488,7 @@ func (w *Withdrawals) VerifyDeparture(
 		}
 		inTranscript, alreadyWithdrawn, transcriptReadable := checkTranscript(cand.sessionID, cand.clientMsgID)
 		if inTranscript || alreadyWithdrawn {
-			w.DropTracking(cand.sessionID, cand.clientMsgID)
+			w.dropTrackingIfPending(key, cand.token)
 			return
 		}
 		if i < len(looks)-1 {
@@ -390,10 +505,15 @@ func (w *Withdrawals) VerifyDeparture(
 			return
 		}
 		if hasMatchedLine != nil && hasMatchedLine(cand.sessionID, cand.clientMsgID) {
-			w.DropTracking(cand.sessionID, cand.clientMsgID)
+			w.dropTrackingIfPending(key, cand.token)
 			return
 		}
-		onWithdraw(cand.sessionID, cand.clientMsgID)
+		if !w.isPending(key, cand.token) {
+			return
+		}
+		onWithdraw(cand.sessionID, cand.clientMsgID, func(now time.Time) bool {
+			return w.commitPendingWithdrawal(key, cand.token, now)
+		})
 	}
 }
 
@@ -411,7 +531,7 @@ func (w *Withdrawals) MergeWithdrawn(
 	}
 	merged := make(map[string]time.Time, len(echoWithdrawn))
 	for cid, at := range echoWithdrawn {
-		if now.Sub(at) > WithdrawnKeep {
+		if !codexcache.WithinWindow(at, now, WithdrawnKeep) {
 			continue
 		}
 		if hasMatchedLine != nil && hasMatchedLine(sessionID, cid) {
@@ -421,9 +541,19 @@ func (w *Withdrawals) MergeWithdrawn(
 	}
 	w.init()
 	w.mu.Lock()
+	w.forgetConsumedLocked(now)
+	for cid := range merged {
+		if _, consumed := w.consumed[withdrawKey{sessionID: sessionID, clientMsgID: cid}]; consumed {
+			delete(merged, cid)
+		}
+	}
 	if bySession := w.withdrawn[sessionID]; len(bySession) > 0 {
 		pruneWithdrawnMap(bySession, now)
 		for cid, at := range bySession {
+			if _, consumed := w.consumed[withdrawKey{sessionID: sessionID, clientMsgID: cid}]; consumed {
+				delete(bySession, cid)
+				continue
+			}
 			if hasMatchedLine != nil && hasMatchedLine(sessionID, cid) {
 				delete(bySession, cid)
 				continue
@@ -467,7 +597,7 @@ func (w *Withdrawals) MergeWithdrawn(
 
 func pruneWithdrawnMap(m map[string]time.Time, now time.Time) {
 	for cid, at := range m {
-		if now.Sub(at) > WithdrawnKeep {
+		if !codexcache.WithinWindow(at, now, WithdrawnKeep) {
 			delete(m, cid)
 		}
 	}

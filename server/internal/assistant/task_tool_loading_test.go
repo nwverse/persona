@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
@@ -20,8 +21,8 @@ func TestCoreTaskToolLoading(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.Main = "main0001"
 		v.Leaders = []string{"lead0001"}
-		v.ToolFolding = ptr(false) // exercise DeferLoading marks
-		v.TasksKernel.state = labsOff
+		v.Tools.Fold(false) // exercise DeferLoading marks
+		v.Retired = savedtest.Retired("tasks_kernel", false)
 		v.TodosV2 = new(false)
 	})
 	discover := func(ctx context.Context, session string) []proto.Tool {
@@ -86,7 +87,7 @@ func TestCoreTaskToolLoading(t *testing.T) {
 			t.Errorf("non-deferred catalog entry %d: %s (deferred=%v)", i, tool.Name, tool.DeferLoading)
 		}
 	}
-	setSettings(t, s, func(v *Settings) { v.LoadAllTools = ptr(true) })
+	setSettings(t, s, func(v *Settings) { v.Tools.LoadAll(true) })
 	full := discover(ctx, "main0001")
 	for _, tool := range full {
 		if tool.DeferLoading {

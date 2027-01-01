@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/availability"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/deeplink"
@@ -72,7 +74,7 @@ var setupOrder = []string{setupDelegate, setupStanding, setupTrust, setupDecide,
 var setupSettings = map[string]string{
 	setupLeaders: "assistant.leaders", setupDelegate: ruleDelegateSetting,
 	setupDecide: triageSettingKey + ".decide", setupAutoContinue: triageSettingKey + ".auto_continue", setupWake: triageSettingKey + ".wake",
-	setupStanding: standingAuthorizationsKey, setupTrust: trustSetting,
+	setupStanding: standing.Key, setupTrust: trustSetting,
 	setupSample: "assistant.review_sample_percent", setupReview: "agents.review.launcher",
 	setupSupervisorTier: models.PurposeSupervise,
 }
@@ -147,7 +149,7 @@ type setupEvidence struct {
 	// What is already granted: a kind tasks.trust holds or a scope a standing authorization covers is not counted.
 	trusted map[string]bool
 	homes   map[string]trustHome // the machines' homes, for a kind a remembered directory holds (trustCovers)
-	grants  StandingAuthorizations
+	grants  standing.StandingAuthorizations
 }
 
 // setupCount counts, per mechanism, what it would have removed in [since, now). Each definition takes only what the
@@ -220,12 +222,12 @@ func setupCount(ctx context.Context, ev setupEvidence, since, now time.Time) map
 		}
 	}
 	for card, rows := range answers {
-		if len(rows) == 1 && in(rows[0].CreatedAt) && ruleSameAnswer(rows[0].Choice, passed[card].recommend) {
+		if len(rows) == 1 && in(rows[0].CreatedAt) && cardpolicy.RuleSameAnswer(rows[0].Choice, passed[card].recommend) {
 			add(setupDelegate, 0)
 		}
 	}
 	for _, g := range scopes {
-		if g.refused || ruleCovered(ev.grants, g.machineID, g.directory, g.action) {
+		if g.refused || standing.Covers(ev.grants, g.machineID, g.directory, g.action) {
 			continue
 		}
 		for i, at := range g.at {
@@ -369,11 +371,11 @@ func (s *Service) setupRead(ctx context.Context, now time.Time) (setupEvidence, 
 		return ev, err
 	}
 	ev.todos = s.todosOf(ctx, "*")
-	if ev.trusted, err = s.trustedKindsErr(ctx); err != nil {
+	if ev.trusted, err = s.tasks.trust.Read(ctx); err != nil {
 		return ev, err
 	}
 	ev.homes = s.trustHomes(ctx)
-	if ev.grants, err = s.standingAuthorizations(ctx); err != nil {
+	if ev.grants, err = standing.Read(ctx, s); err != nil {
 		return ev, err
 	}
 	seen := map[string]*TaskPlan{}
@@ -384,7 +386,7 @@ func (s *Service) setupRead(ctx context.Context, now time.Time) (setupEvidence, 
 		}
 		return s.ruleTodoScope(ctx, t, seen)
 	}
-	ev.health = availability.MemoizeConversationFlag(func(conversation string) bool { return s.selfPolicy(ctx, conversation).ConfirmOutbound })
+	ev.health = availability.MemoizeConversationFlag(func(conversation string) bool { return s.selfPolicy(ctx, conversation).ConfirmsOutbound() })
 	return ev, nil
 }
 

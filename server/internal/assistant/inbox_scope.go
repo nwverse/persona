@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
@@ -124,10 +127,10 @@ func (s *Service) inboxScopeOf(ctx context.Context, id modapi.InboxScopeID) (inb
 // inboxScopedResponse is GET /api/v1/inbox?scope's answer: the list's, with the scope it was narrowed to.
 type inboxScopedResponse struct {
 	AsOf          time.Time                         `json:"as_of"`
-	Items         []InboxItem                       `json:"items"`
+	Items         []record.InboxItem                `json:"items"`
 	Scope         inboxScopeAnswer                  `json:"scope"`
 	StoredSources *assistantwire.InboxStoredSources `json:"stored_sources,omitempty"`
-	Triage        InboxTriage                       `json:"triage"`
+	Triage        assist.TriageStatus               `json:"triage"`
 	AIVisible     bool                              `json:"ai_visible,omitempty"`
 }
 
@@ -147,16 +150,14 @@ func (s *Service) writeInboxScoped(w http.ResponseWriter, r *http.Request, all b
 	presence := s.inboxPresence(r)
 	r, collected := inboxview.StartList(r)
 	matchScope := inboxread.NewScopeMatcher(scope.Channels)
-	items, asOf := s.inboxListWhere(all, func(it *InboxItem) bool {
-		channelID := ""
-		if it.Connector != nil && it.Connector.Channel != nil {
-			channelID = string(it.Connector.Channel.ID)
-		}
-		if !matchScope.Matches(it.Source, channelID) || !filter.Matches(it.Source, it.SourceLabel) {
-			return false
-		}
-		return !aiVisible || inboxVisibilityAllowedLocked(&s.inbox, it, visCfg, providerAllowed)
-	})
+	q := ledger.NewListQuery(all).
+		WithSourceFilter(filter.Source, filter.SourceLabel).
+		WithScope(matchScope)
+	if aiVisible {
+		q = q.WithVisibility(visCfg, providerAllowed)
+	}
+	res := s.inbox.List(q)
+	items, asOf := res.Items(), res.AsOf()
 	collected(len(items))
 	if s.projectInboxItems(w, r, items) {
 		apierr.WriteJSON(w, inboxScopedResponse{

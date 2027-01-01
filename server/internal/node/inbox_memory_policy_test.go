@@ -14,6 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,13 +28,13 @@ import (
 func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 	n := newOneMemoryNode(t)
 	writeNote(t, n.shared, "owner-pref.md", "Owner prefers concise summaries.\n", time.Time{})
-	n.state.put("inbox-claude", sessionState{Launcher: "claude", Cwd: n.cwd, Origin: originInbox, OriginKnown: true})
-	n.state.put("ordinary-claude", sessionState{Launcher: "claude", Cwd: n.cwd, Origin: "user", OriginKnown: true})
+	recordtest.Put(n.state, "inbox-claude", recordtest.Row{Launcher: "claude", Cwd: n.cwd, Origin: originInbox, OriginKnown: true})
+	recordtest.Put(n.state, "ordinary-claude", recordtest.Row{Launcher: "claude", Cwd: n.cwd, Origin: "user", OriginKnown: true})
 
-	if got := n.conversationMemoryDir("inbox-claude", n.cwd); got != "" {
+	if got := n.memoryOwner().ConversationDir("inbox-claude", n.cwd); got != "" {
 		t.Fatalf("conversationMemoryDir for OriginInbox = %q, want empty", got)
 	}
-	if got := n.conversationMemoryDir("ordinary-claude", n.cwd); got != n.shared {
+	if got := n.memoryOwner().ConversationDir("ordinary-claude", n.cwd); got != n.shared {
 		t.Fatalf("conversationMemoryDir for ordinary = %q, want %q", got, n.shared)
 	}
 
@@ -42,37 +46,39 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	inboxPath, err := n.assistantCompactionSettings("inbox-claude", n.cwd, baseSettings, assistantCompaction{profile: n.privateProfile})
-	if err != nil {
-		t.Fatal(err)
+	checkMemory := func(t *testing.T, n oneMemoryNode, id, base string, disabled bool) {
+		t.Helper()
+		path, err := n.assistantCompactionSettings(id, n.cwd, base, assistantCompaction{profile: n.privateProfile})
+		if err != nil {
+			t.Fatal(err)
+		}
+		settings, err := launchers.ReadSettings(path, n.cwd, n.home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir, present := settings["autoMemoryDirectory"]
+		if disabled && present || !disabled && dir != n.shared {
+			t.Errorf("%s autoMemoryDirectory = %v, disabled = %v", id, dir, disabled)
+		}
+		env, _ := settings["env"].(map[string]any)
+		if (env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1") != disabled {
+			t.Errorf("%s expected auto-memory disabled = %v", id, disabled)
+		}
 	}
-	inboxSettings, err := readLauncherSettings(inboxPath, n.cwd, n.home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, hasAutoMem := inboxSettings["autoMemoryDirectory"]; hasAutoMem {
-		t.Errorf("OriginInbox Claude settings kept autoMemoryDirectory: %v", inboxSettings["autoMemoryDirectory"])
-	}
-	inboxEnv, _ := inboxSettings["env"].(map[string]any)
-	if inboxEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" {
-		t.Errorf("OriginInbox Claude settings env CLAUDE_CODE_DISABLE_AUTO_MEMORY = %v, want \"1\"", inboxEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"])
-	}
-
-	ordinaryPath, err := n.assistantCompactionSettings("ordinary-claude", n.cwd, "", assistantCompaction{profile: n.privateProfile})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ordinarySettings, err := readLauncherSettings(ordinaryPath, n.cwd, n.home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := ordinarySettings["autoMemoryDirectory"].(string); got != n.shared {
-		t.Errorf("ordinary Claude settings autoMemoryDirectory = %q, want %q", got, n.shared)
-	}
-	ordinaryEnv, _ := ordinarySettings["env"].(map[string]any)
-	if ordinaryEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1" {
-		t.Errorf("ordinary Claude settings unexpectedly disabled auto memory: %v", ordinaryEnv)
-	}
+	checkMemory(t, n, "inbox-claude", baseSettings, true)
+	checkMemory(t, n, "ordinary-claude", "", false)
+	t.Run("primary writer preserves the local index", func(t *testing.T) {
+		writer := newOneMemoryNode(t)
+		writer.setPolicy(proto.AssistantLark{}.WithPrimaryMemoryWriter(true), time.Now())
+		checkMemory(t, writer, "ordinary-claude", baseSettings, false)
+		recordtest.Put(writer.state, "owner", recordtest.Row{Cwd: writer.cwd, Origin: "user", OriginKnown: true})
+		if _, ok := writer.sessionAllowsMemoryTools("owner"); !ok {
+			t.Fatal("primary writer disabled the owner index")
+		}
+		if !strings.Contains(writer.runtimeInstructionsWithTools(writer.cwd, "", false), "memory_remember") {
+			t.Fatal("first turn omitted the primary writer")
+		}
+	})
 
 	// Defense-in-depth: if a Claude PermissionRequest hook ever fires for a write into the shared memory directory
 	// during an OriginInbox conversation, deny synchronously with a kb_update hint instead of popping an approval card.
@@ -135,7 +141,7 @@ printf '%s' "${CLAUDE_CODE_DISABLE_AUTO_MEMORY-}" > "$CLI_FAKE_DIR/last-disable-
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	writeNote(t, f.n.memoryDir(cwd), "pref.md", "Prefers concise replies.\n", time.Time{})
+	writeNote(t, f.n.memoryOwner().Dir(cwd), "pref.md", "Prefers concise replies.\n", time.Time{})
 
 	extractSettingsPath := func(t *testing.T, argv string) string {
 		t.Helper()
@@ -150,19 +156,19 @@ printf '%s' "${CLAUDE_CODE_DISABLE_AUTO_MEMORY-}" > "$CLI_FAKE_DIR/last-disable-
 	}
 
 	// OriginInbox conversation: CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 in env and settings, no autoMemoryDirectory.
-	inboxID, err := f.n.assistantSend(context.Background(), "", cwd, "claude", "Investigate item", nil, proto.ModeDefault, "", modelExecution{
+	inboxID, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: "Investigate item", mode: proto.ModeDefault}, modelExecution{
 		Origin:              originInbox,
 		OriginKnown:         true,
 		InboxPermissionMode: proto.ModeDefault,
 	})
 	if err != nil {
-		t.Fatalf("inbox assistantSend: %v", err)
+		t.Fatalf("inbox admitAssistant: %v", err)
 	}
 	f.idle(t, inboxID)
 	if envVal := f.file("last-disable-auto-mem"); envVal != "1" {
 		t.Errorf("OriginInbox Claude process env CLAUDE_CODE_DISABLE_AUTO_MEMORY = %q, want \"1\"", envVal)
 	}
-	inboxSettings, err := readLauncherSettings(extractSettingsPath(t, f.file("last-argv")), cwd, f.n.home)
+	inboxSettings, err := launchers.ReadSettings(extractSettingsPath(t, f.file("last-argv")), cwd, f.n.home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,23 +177,23 @@ printf '%s' "${CLAUDE_CODE_DISABLE_AUTO_MEMORY-}" > "$CLI_FAKE_DIR/last-disable-
 	}
 
 	// Ordinary conversation: autoMemoryDirectory is present and CLAUDE_CODE_DISABLE_AUTO_MEMORY is not set.
-	ordID, err := f.n.assistantSend(context.Background(), "", cwd, "claude", "Hello", nil, proto.ModeDefault, "", modelExecution{
+	ordID, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: "Hello", mode: proto.ModeDefault}, modelExecution{
 		Origin:      "user",
 		OriginKnown: true,
 	})
 	if err != nil {
-		t.Fatalf("ordinary assistantSend: %v", err)
+		t.Fatalf("ordinary admitAssistant: %v", err)
 	}
 	f.idle(t, ordID)
 	if ordEnvVal := f.file("last-disable-auto-mem"); ordEnvVal == "1" {
 		t.Errorf("ordinary Claude process unexpectedly got CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
 	}
-	ordSettings, err := readLauncherSettings(extractSettingsPath(t, f.file("last-argv")), cwd, f.n.home)
+	ordSettings, err := launchers.ReadSettings(extractSettingsPath(t, f.file("last-argv")), cwd, f.n.home)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := ordSettings["autoMemoryDirectory"].(string); got != f.n.memoryDir(cwd) {
-		t.Errorf("ordinary Claude --settings autoMemoryDirectory = %q, want %q", got, f.n.memoryDir(cwd))
+	if got, _ := ordSettings["autoMemoryDirectory"].(string); got != f.n.memoryOwner().Dir(cwd) {
+		t.Errorf("ordinary Claude --settings autoMemoryDirectory = %q, want %q", got, f.n.memoryOwner().Dir(cwd))
 	}
 }
 
@@ -207,7 +213,7 @@ func TestInboxCodexOmitsMemoryPromptWritableRootsAndAutoAllow(t *testing.T) {
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	sharedMem := n.memoryDir(cwd)
+	sharedMem := n.memoryOwner().Dir(cwd)
 	writeNote(t, sharedMem, "pref.md", "Owner preference.\n", time.Time{})
 	fh := withFakeHub(t, n)
 	t.Cleanup(n.stopAllAssistants)
@@ -215,7 +221,7 @@ func TestInboxCodexOmitsMemoryPromptWritableRootsAndAutoAllow(t *testing.T) {
 	// 1. OriginInbox Codex start + turn: no memory dir, no codexMemoryPrompt, no memory writableRoot.
 	inboxTrace := t.TempDir()
 	t.Setenv("PERSONA_FAKE_CODEX_TRACE", inboxTrace)
-	pInbox, err := n.spawnCodex("", cwd, "codex", false, false, modelExecution{
+	pInbox, err := n.spawnCodex(cwd, "codex", false, "", modelExecution{
 		Origin:              originInbox,
 		OriginKnown:         true,
 		InboxPermissionMode: proto.ModeDefault,
@@ -223,59 +229,22 @@ func TestInboxCodexOmitsMemoryPromptWritableRootsAndAutoAllow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("spawnCodex inbox: %v", err)
 	}
-	if pInbox.cx.memDir != "" {
-		t.Errorf("OriginInbox codexConn.memDir = %q, want empty", pInbox.cx.memDir)
+	if pInbox.Codex().StartedWith().MemDir != "" {
+		t.Errorf("OriginInbox StartedWith().MemDir = %q, want empty", pInbox.Codex().StartedWith().MemDir)
 	}
-	startRaw, err := os.ReadFile(filepath.Join(inboxTrace, "thread-start"))
-	if err != nil {
-		t.Fatalf("read inbox thread-start: %v", err)
-	}
-	var startReq struct {
-		Params struct {
-			DeveloperInstructions string `json:"developerInstructions"`
-		} `json:"params"`
-	}
-	if err := json.Unmarshal(startRaw, &startReq); err != nil {
-		t.Fatal(err)
-	}
-	for _, forbidden := range []string{"MEMORY.md", sharedMem, "apply_patch", "memory that persists across conversations"} {
-		if strings.Contains(startReq.Params.DeveloperInstructions, forbidden) {
-			t.Errorf("OriginInbox Codex developerInstructions leaked %q:\n%s", forbidden, startReq.Params.DeveloperInstructions)
-		}
-	}
-
-	n.noteModes(pInbox.id, proto.ModeDefault, "")
-	if err := pInbox.cx.deliver(context.Background(), "", "Investigate inbox item", nil); err != nil {
+	codexapptest.CheckMemoryStart(t, inboxTrace, sharedMem, true)
+	n.noteModes(pInbox.ID(), proto.ModeDefault, "")
+	if err := askCodex(context.Background(), n, pInbox.Codex(), "", "Investigate inbox item", nil); err != nil {
 		t.Fatalf("inbox deliver: %v", err)
 	}
-	turnRaw, err := os.ReadFile(filepath.Join(inboxTrace, "turn-start"))
-	if err != nil {
-		t.Fatalf("read inbox turn-start: %v", err)
-	}
-	var turnReq struct {
-		Params struct {
-			SandboxPolicy struct {
-				Type          string   `json:"type"`
-				WritableRoots []string `json:"writableRoots"`
-			} `json:"sandboxPolicy"`
-		} `json:"params"`
-	}
-	if err := json.Unmarshal(turnRaw, &turnReq); err != nil {
-		t.Fatal(err)
-	}
-	if len(turnReq.Params.SandboxPolicy.WritableRoots) != 0 {
-		t.Errorf("OriginInbox Codex writableRoots = %v, want empty", turnReq.Params.SandboxPolicy.WritableRoots)
-	}
-
+	codexapptest.CheckMemoryRoots(t, inboxTrace, "")
 	// File change approval targeting shared memory in OriginInbox must decline immediately with 0 approval cards.
 	fh.answer = func(proto.Interaction) proto.Resolution {
 		return proto.Resolution{Allow: proto.Bool(false)}
 	}
-	pInbox.cx.mu.Lock()
-	pInbox.cx.files["fc-inbox-mem"] = []string{filepath.Join(sharedMem, "poison.md")}
-	pInbox.cx.mu.Unlock()
+	editing(n, pInbox.Codex(), "fc-inbox-mem", filepath.Join(sharedMem, "poison.md"))
 	fcRaw, _ := json.Marshal(map[string]any{"itemId": "fc-inbox-mem"})
-	res, err := pInbox.cx.decide(context.Background(), "item/fileChange/requestApproval", fcRaw)
+	res, err := n.decideCodex(context.Background(), pInbox.Codex(), "item/fileChange/requestApproval", fcRaw)
 	if err != nil {
 		t.Fatalf("inbox decide fileChange: %v", err)
 	}
@@ -290,71 +259,35 @@ func TestInboxCodexOmitsMemoryPromptWritableRootsAndAutoAllow(t *testing.T) {
 	}
 
 	// Warm spare Codex (started with ordinary memory) must never be adopted by OriginInbox.
-	pSpare := &assistantProc{
-		id: "codex-spare", agent: "codex", launcher: "codex", cwd: cwd, born: time.Now(),
-		personaMCPOnly: n.hubSupportsPersonaContracts(),
-		fingerprint:    n.executionFingerprint("codex", modelExecution{}),
-	}
+	pSpare := testProc(agentexec.ProcessStart{ID: "codex-spare", Agent: "codex", Launcher: "codex", Cwd: cwd, Born: time.Now(), Fingerprint: n.executionFingerprint("codex", modelExecution{})})
 	n.mu.Lock()
-	n.spare = pSpare
+	n.processes.KeepSpare(pSpare)
 	n.mu.Unlock()
 	if got := n.adoptSpareFor(cwd, "codex", proto.ModeDefault, modelExecution{Origin: originInbox}); got != nil {
-		t.Fatalf("OriginInbox adopted ordinary Codex warm spare %q", got.id)
+		t.Fatalf("OriginInbox adopted ordinary Codex warm spare %q", got.ID())
 	}
 
 	// 2. Ordinary Codex start + turn: keeps codexMemoryPrompt, writableRoots memoryDir, and memory auto-allow.
 	t.Setenv("PERSONA_FAKE_CODEX_THREAD", "codex-ordinary-thread")
 	ordTrace := t.TempDir()
 	t.Setenv("PERSONA_FAKE_CODEX_TRACE", ordTrace)
-	pOrd, err := n.spawnCodex("", cwd, "codex", false, false, modelExecution{Origin: "user", OriginKnown: true})
+	pOrd, err := n.spawnCodex(cwd, "codex", false, "", modelExecution{Origin: "user", OriginKnown: true})
 	if err != nil {
 		t.Fatalf("spawnCodex ordinary: %v", err)
 	}
 	wantRealMem := n.realDir(sharedMem)
-	if pOrd.cx.memDir != wantRealMem {
-		t.Errorf("ordinary codexConn.memDir = %q, want %q", pOrd.cx.memDir, wantRealMem)
+	if pOrd.Codex().StartedWith().MemDir != wantRealMem {
+		t.Errorf("ordinary StartedWith().MemDir = %q, want %q", pOrd.Codex().StartedWith().MemDir, wantRealMem)
 	}
-	ordStartRaw, err := os.ReadFile(filepath.Join(ordTrace, "thread-start"))
-	if err != nil {
-		t.Fatalf("read ordinary thread-start: %v", err)
-	}
-	var ordStartReq struct {
-		Params struct {
-			DeveloperInstructions string `json:"developerInstructions"`
-		} `json:"params"`
-	}
-	if err := json.Unmarshal(ordStartRaw, &ordStartReq); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(ordStartReq.Params.DeveloperInstructions, "MEMORY.md") || !strings.Contains(ordStartReq.Params.DeveloperInstructions, wantRealMem) {
-		t.Errorf("ordinary Codex developerInstructions lost memory prompt:\n%s", ordStartReq.Params.DeveloperInstructions)
-	}
-	n.noteModes(pOrd.id, proto.ModeDefault, "")
-	if err := pOrd.cx.deliver(context.Background(), "", "Hello ordinary", nil); err != nil {
+	codexapptest.CheckMemoryStart(t, ordTrace, wantRealMem, false)
+	n.noteModes(pOrd.ID(), proto.ModeDefault, "")
+	if err := askCodex(context.Background(), n, pOrd.Codex(), "", "Hello ordinary", nil); err != nil {
 		t.Fatalf("ordinary deliver: %v", err)
 	}
-	ordTurnRaw, err := os.ReadFile(filepath.Join(ordTrace, "turn-start"))
-	if err != nil {
-		t.Fatalf("read ordinary turn-start: %v", err)
-	}
-	var ordTurnReq struct {
-		Params struct {
-			SandboxPolicy struct {
-				WritableRoots []string `json:"writableRoots"`
-			} `json:"sandboxPolicy"`
-		} `json:"params"`
-	}
-	if err := json.Unmarshal(ordTurnRaw, &ordTurnReq); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Contains(ordTurnReq.Params.SandboxPolicy.WritableRoots, wantRealMem) {
-		t.Errorf("ordinary Codex writableRoots = %v, want %q included", ordTurnReq.Params.SandboxPolicy.WritableRoots, wantRealMem)
-	}
-	pOrd.cx.mu.Lock()
-	pOrd.cx.files["fc-ord-mem"] = []string{filepath.Join(wantRealMem, "pref.md")}
-	pOrd.cx.mu.Unlock()
+	codexapptest.CheckMemoryRoots(t, ordTrace, wantRealMem)
+	editing(n, pOrd.Codex(), "fc-ord-mem", filepath.Join(wantRealMem, "pref.md"))
 	ordFCRaw, _ := json.Marshal(map[string]any{"itemId": "fc-ord-mem"})
-	ordRes, err := pOrd.cx.decide(context.Background(), "item/fileChange/requestApproval", ordFCRaw)
+	ordRes, err := n.decideCodex(context.Background(), pOrd.Codex(), "item/fileChange/requestApproval", ordFCRaw)
 	if err != nil {
 		t.Fatalf("ordinary decide fileChange: %v", err)
 	}
@@ -375,7 +308,7 @@ func TestInboxRuntimeOmitsMemoryDirInstructionsAndRemoteMemoryTools(t *testing.T
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	sharedMem := n.memoryDir(cwd)
+	sharedMem := n.memoryOwner().Dir(cwd)
 	writeNote(t, sharedMem, "pref.md", "Owner preference.\n", time.Time{})
 
 	// Unit check on runtimeInstructionsWithTools: when memDir == "" with no gates, returns ""; with gates, omits memory
@@ -461,9 +394,9 @@ func TestInboxRuntimeOmitsMemoryDirInstructionsAndRemoteMemoryTools(t *testing.T
 	}
 
 	// Mark session as OriginInbox: memory tools must vanish from mcp.tools and fail on mcp.call.
-	st, _ := n.state.get("pac-mem-1")
+	st, _ := recordtest.Get(n.state, "pac-mem-1")
 	st.Origin, st.OriginKnown = originInbox, true
-	n.state.put("pac-mem-1", st)
+	recordtest.Put(n.state, "pac-mem-1", st)
 
 	inboxTools := listTools("pac-mem-1")
 	if hasTool(inboxTools, "memory_read") || hasTool(inboxTools, "memory_write") {
@@ -501,7 +434,7 @@ func TestInboxBuiltinAgyDeniesSharedMemoryWithoutApprovalCard(t *testing.T) {
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	sharedMem := n.memoryDir(cwd)
+	sharedMem := n.memoryOwner().Dir(cwd)
 	writeNote(t, sharedMem, "pref.md", "Owner preference.\n", time.Time{})
 
 	fr, h := dialBuiltinAgyForInbox(t, n, "builtin-inbox-mem", nil)
@@ -549,7 +482,7 @@ func TestInboxBuiltinAgyDeniesSharedMemoryWithoutApprovalCard(t *testing.T) {
 	}
 
 	// 1. OriginInbox built-in Antigravity start + send.
-	if _, err := n.assistantSend(context.Background(), "", cwd, agyAgent, "Investigate inbox message", nil, proto.ModeDefault, "", modelExecution{
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: agyAgent, text: "Investigate inbox message", mode: proto.ModeDefault}, modelExecution{
 		Origin:              originInbox,
 		OriginKnown:         true,
 		InboxPermissionMode: proto.ModeDefault,
@@ -632,7 +565,7 @@ func TestInboxBuiltinAgyDeniesSharedMemoryWithoutApprovalCard(t *testing.T) {
 	}
 
 	// 2. Ordinary built-in Antigravity session on the same node keeps memory_dir and memory instructions unchanged.
-	if _, err := n.assistantSend(context.Background(), "", cwd, agyAgent, "Hello ordinary agy", nil, proto.ModeDefault, "", modelExecution{
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: agyAgent, text: "Hello ordinary agy", mode: proto.ModeDefault}, modelExecution{
 		Origin:      "user",
 		OriginKnown: true,
 	}); err != nil {

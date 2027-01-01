@@ -3,6 +3,7 @@ package modelswitch
 import (
 	"cmp"
 	"maps"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -19,6 +20,7 @@ const openCodeSessionEnv = "PERSONA_OPENCODE_SESSION"
 const artifactsOff = "CLAUDE_CODE_DISABLE_ARTIFACT=1"
 const toolSearchEnv = "ENABLE_TOOL_SEARCH"
 const refusalFallbackEnv = "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"
+const refusalRetryEnv = "CLAUDE_CODE_DISABLE_REFUSAL_RETRY"
 
 func mergeNoProxyLocal(a, b string) string {
 	var out []string
@@ -37,8 +39,12 @@ func mergeNoProxyLocal(a, b string) string {
 
 var tierAliasesLocal = []string{"opus", "sonnet", "haiku", "fable", "best", "opusplan", "default", "inherit"}
 
+func hasOneMillionSuffix(s string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(s)), oneMillionSuffix)
+}
+
 func isTierAliasLocal(m string) bool {
-	return slices.Contains(tierAliasesLocal, strings.ToLower(strings.TrimSuffix(m, "[1m]")))
+	return slices.Contains(tierAliasesLocal, strings.ToLower(proto.TrimModelWindow(m)))
 }
 
 func declaredModelIDLocal(id string) string {
@@ -52,10 +58,14 @@ func declaredModelIDLocal(id string) string {
 func providerCapacityLocal(l proto.ManagedLauncher) int {
 	pm, _ := providerModel(l, l.Model)
 	capacity := compaction.SmallerCapacity(pm.ContextWindow, l.MaxContext)
+	lastCtx, hasLastCtx := "", false
 	for _, kv := range launcherEnvVars(l.Env) {
 		if kv[0] == "CLAUDE_CODE_MAX_CONTEXT_TOKENS" {
-			capacity = compaction.SmallerCapacity(capacity, compaction.ContextLimit(kv[1]))
+			lastCtx, hasLastCtx = kv[1], true
 		}
+	}
+	if hasLastCtx {
+		capacity = compaction.SmallerCapacity(capacity, compaction.ContextLimit(lastCtx))
 	}
 	return compaction.SmallerCapacity(capacity, compaction.CodexCapacity(l.Args))
 }
@@ -153,7 +163,10 @@ func mergesNoProxy(l proto.ManagedLauncher) bool {
 // (addNoProxy), for a launcher that mergesNoProxy: the provider's hosts go direct, and the inherited ones keep going
 // direct for the commands Claude runs (#6238).
 func withInheritedNoProxy(env []string, lookup func(string) string) []string {
-	upper, lower := addNoProxy(envValue(env, "NO_PROXY"), lookup)
+	if lookup == nil {
+		return slices.Clone(env)
+	}
+	upper, lower := addNoProxy(cmp.Or(envValue(env, "NO_PROXY"), envValue(env, "no_proxy")), lookup)
 	out := slices.Clone(env)
 	for i, kv := range out {
 		switch k, _, _ := strings.Cut(kv, "="); k {
@@ -170,6 +183,10 @@ func withInheritedNoProxy(env []string, lookup func(string) string) []string {
 // spelling's, so a tool that reads one spelling first keeps the hosts it had (Go NO_PROXY, curl and the runtime under
 // Claude Code no_proxy): NO_PROXY's, then no_proxy's.
 func addNoProxy(ours string, lookup func(string) string) (upper, lower string) {
+	if lookup == nil {
+		merged := mergeNoProxy(ours, "")
+		return merged, merged
+	}
 	u, l := lookup("NO_PROXY"), lookup("no_proxy")
 	return mergeNoProxy(ours, cmp.Or(u, l)), mergeNoProxy(ours, cmp.Or(l, u))
 }
@@ -335,7 +352,7 @@ func resolveTier(m string, get func(string) string) string {
 }
 
 func resolveTierFor(m string, get func(string) string, disableSuffix bool) string {
-	if k, ok := tierAliasVars[strings.ToLower(strings.TrimSuffix(m, oneMillionSuffix))]; ok {
+	if k, ok := tierAliasVars[strings.ToLower(proto.TrimModelWindow(planTier(m)))]; ok {
 		if v := get(k); v != "" && !isTierAlias(v) {
 			return withMarkerFor(m, v, disableSuffix)
 		}
@@ -352,34 +369,91 @@ func withMarker(alias, model string) string {
 }
 
 func withMarkerFor(alias, model string, disableSuffix bool) string {
-	if !disableSuffix && strings.HasSuffix(alias, oneMillionSuffix) && model != "" && !strings.HasSuffix(model, oneMillionSuffix) {
+	if !disableSuffix && hasOneMillionSuffix(alias) && model != "" && !hasOneMillionSuffix(model) {
 		return model + oneMillionSuffix
 	}
 	return model
 }
 
 // managedBaseURL is the Base URL claude runs provider l against: the one its own environment sets, else the stored one
-// (LaunchBaseURL); "" is Anthropic's own API.
+// (LaunchBaseURL); "" is Anthropic's own API. A managed channel alias's generated URL is authoritative when its env has
+// a blank gateway override: an empty ANTHROPIC_BASE_URL must not silently send the runtime to Anthropic's own API.
 func managedBaseURL(l proto.ManagedLauncher) string {
-	base := l.LaunchBaseURL()
-	for _, kv := range launcherEnvVars(l.Env) {
-		if kv[0] == "ANTHROPIC_BASE_URL" {
-			base = kv[1]
+	return effectiveAnthropicBaseURL(l, l.LaunchBaseURL())
+}
+
+// effectiveAnthropicBaseURL applies the launcher environment's gateway override. An explicit non-empty value still
+// wins, including for a channel alias. A blank value is an explicit return to the official API only for a standalone
+// launcher; channel aliases already carry the channel's generated gateway address and must not erase it.
+func effectiveAnthropicBaseURL(l proto.ManagedLauncher, base string) string {
+	value, found := lastLauncherEnvValue(l.Env, "ANTHROPIC_BASE_URL")
+	if !found {
+		return base
+	}
+	if l.Channel != "" && strings.TrimSpace(value) == "" && strings.TrimSpace(base) != "" {
+		return base
+	}
+	return value
+}
+
+var channelGatewayEnvKeys = []string{
+	"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "GOOGLE_GEMINI_BASE_URL",
+}
+
+// LauncherEnvWithOverrides applies proxy settings and the launcher's own environment. A managed channel alias owns
+// its generated gateway address: when the last assignment to a gateway variable is blank, that blank clears an
+// earlier custom assignment and restores the generated URL. Standalone launchers keep an explicit blank value.
+func LauncherEnvWithOverrides(env []string, l proto.ManagedLauncher) []string {
+	for _, kv := range launcherProxyVars(l) {
+		env = append(env, kv[0]+"="+kv[1])
+	}
+	for _, kv := range launcherEnvOverrides(l.Env) {
+		env = slices.DeleteFunc(env, func(e string) bool { return strings.HasPrefix(e, kv[0]+"=") })
+		env = append(env, kv[0]+"="+kv[1])
+	}
+	if l.Channel == "" {
+		return env
+	}
+	base := strings.TrimSpace(l.LaunchBaseURL())
+	if base == "" {
+		return env
+	}
+	for _, key := range channelGatewayEnvKeys {
+		value, found := lastLauncherEnvValue(l.Env, key)
+		if !found || strings.TrimSpace(value) != "" {
+			continue
+		}
+		env = slices.DeleteFunc(env, func(e string) bool { return strings.HasPrefix(e, key+"=") })
+		env = append(env, key+"="+base)
+	}
+	return env
+}
+
+func lastLauncherEnvValue(raw, name string) (string, bool) {
+	value, found := "", false
+	for _, kv := range launcherEnvVars(raw) {
+		if kv[0] == name {
+			value, found = kv[1], true
 		}
 	}
-	return base
+	return value, found
 }
 
 // anthropicEndpoint: base, an ANTHROPIC_BASE_URL ("" none), is Anthropic's own API, as Claude Code tells it (the host
 // api.anthropic.com, proto.AnthropicAPI). Anything else is a gateway, a relay or another vendor.
 func anthropicEndpoint(base string) bool {
-	return strings.TrimSpace(base) == "" || proto.AnthropicAPI(base)
+	trimmed := strings.TrimSpace(base)
+	if trimmed == "" || proto.AnthropicAPI(trimmed) {
+		return true
+	}
+	u, err := url.Parse(trimmed)
+	return err == nil && strings.EqualFold(strings.TrimSuffix(u.Hostname(), "."), proto.AnthropicAPIHost)
 }
 
 // tierAliasFields are the provider's own field for each tier alias (#10365): opus, best and opusplan run the Opus
 // tier, haiku the Haiku one (else the small model, as providerEnv's Haiku tier), default and inherit none.
 func tierAliasFields(l proto.ManagedLauncher, alias string) []string {
-	return claudeRouteFields(l, tierAliasVars[strings.ToLower(strings.TrimSuffix(planTier(alias), oneMillionSuffix))])
+	return claudeRouteFields(l, tierAliasVars[strings.ToLower(proto.TrimModelWindow(planTier(alias)))])
 }
 
 func claudeRouteFields(l proto.ManagedLauncher, key string) []string {
@@ -436,6 +510,22 @@ var tierModelVars = []string{"ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_
 // Claude Code 2.1.291 sends a tier variable's value as the model's name (ANTHROPIC_DEFAULT_OPUS_MODEL=opus asks the
 // gateway for "opus", which answers 404).
 func withoutTierAliases(env, ours map[string]string, disableSuffix bool) {
+	for range len(tierModelVars) {
+		changed := false
+		for _, k := range tierModelVars {
+			v, ok := env[k]
+			if !ok || !isTierAlias(v) {
+				continue
+			}
+			if r := resolveTierFor(v, func(t string) string { return env[t] }, disableSuffix); !isTierAlias(r) {
+				env[k] = r
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
 	for _, k := range tierModelVars {
 		v, ok := env[k]
 		if !ok || !isTierAlias(v) {
@@ -470,7 +560,7 @@ func providerModelArg(l proto.ManagedLauncher, model string) string {
 // planTier is m with opusplan (Opus in plan mode, Sonnet otherwise) read as the Opus tier, [1m] kept: a gateway
 // provider's process runs one model for it (providerAliasModel).
 func planTier(m string) string {
-	if strings.EqualFold(strings.TrimSuffix(m, oneMillionSuffix), "opusplan") {
+	if strings.EqualFold(proto.TrimModelWindow(m), "opusplan") {
 		return withMarker(m, "opus")
 	}
 	return m
@@ -597,6 +687,9 @@ func withOutputClear(clear []string, set bool) []string {
 // a reply limit (#8816): when env sets none, the inherited value goes if it is still the one Persona marked, and the
 // mark goes either way; a value the user set (no mark, or another value) stays.
 func inheritedOutputClear(clear, env []string, lookup func(string) string) []string {
+	if lookup == nil {
+		return clear
+	}
 	mark := lookup(outputMarkEnv)
 	if mark == "" {
 		return clear
@@ -653,7 +746,7 @@ func sessionOutput(env, clear []string, limits map[string]int, session string) (
 	if session != "" {
 		m["ANTHROPIC_MODEL"] = session
 	}
-	n := outputTokens(func(x string) int { return cmp.Or(limits[x], limits[strings.TrimSuffix(x, oneMillionSuffix)]) }, m)
+	n := outputTokens(func(x string) int { return cmp.Or(limits[x], limits[proto.TrimModelWindow(x)]) }, m)
 	env = withoutEnv(env, []string{maxOutputEnv, outputMarkEnv})
 	if n > 0 {
 		v := strconv.Itoa(n)
@@ -664,10 +757,19 @@ func sessionOutput(env, clear []string, limits map[string]int, session string) (
 
 // providerModel is what l knows of model m ("<id>" or "<id>[1m]").
 func providerModel(l proto.ManagedLauncher, m string) (proto.ProviderModel, bool) {
-	id := strings.TrimSuffix(m, oneMillionSuffix)
+	if m == "" {
+		return proto.ProviderModel{}, false
+	}
 	for _, pm := range l.Models {
-		if pm.ID == m || pm.ID == id {
+		if pm.ID == m {
 			return pm, true
+		}
+	}
+	if id := proto.TrimModelWindow(m); id != "" && id != m {
+		for _, pm := range l.Models {
+			if pm.ID == id {
+				return pm, true
+			}
 		}
 	}
 	return proto.ProviderModel{}, false
@@ -677,7 +779,7 @@ func providerModel(l proto.ManagedLauncher, m string) (proto.ProviderModel, bool
 // launcher's gateway does not use the name marker (DisableOneMillionSuffix): the stored id is then passed through and
 // the window is carried by the numeric context environment instead.
 func sdkModel(l proto.ManagedLauncher, m string, pm proto.ProviderModel) string {
-	if !l.DisableOneMillionSuffix && pm.ContextWindow > standardWindow && !strings.HasSuffix(m, oneMillionSuffix) {
+	if !l.DisableOneMillionSuffix && pm.ContextWindow > standardWindow && !hasOneMillionSuffix(m) {
 		return m + oneMillionSuffix
 	}
 	return m
@@ -762,7 +864,11 @@ func providerEnv(l proto.ManagedLauncher, model, effort string, mainConversation
 	env := map[string]string{"ANTHROPIC_BASE_URL": l.LaunchBaseURL()}
 	if l.BaseURL != "" && providerShaped(l) {
 		env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-		env["API_TIMEOUT_MS"] = strconv.Itoa(cmp.Or(l.TimeoutMS, gatewayTimeoutMS))
+		timeout := gatewayTimeoutMS
+		if l.TimeoutMS > 0 {
+			timeout = l.TimeoutMS
+		}
+		env["API_TIMEOUT_MS"] = strconv.Itoa(timeout)
 	} else if l.TimeoutMS > 0 {
 		env["API_TIMEOUT_MS"] = strconv.Itoa(l.TimeoutMS)
 	}
@@ -810,18 +916,17 @@ func providerEnv(l proto.ManagedLauncher, model, effort string, mainConversation
 	// compacts by the model it knows. The same for an assistant conversation as for an agent (#3066); an assistant start
 	// writes its own, which holds the main conversation and the leader conversations to assistant.main_compact_window
 	// (#7314, #15318, perStartEnv).
-	if c := cmp.Or(l.CompactWindow, w); c > 0 {
-		env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = strconv.Itoa(c)
+	compact := w
+	if l.CompactWindow > 0 {
+		compact = l.CompactWindow
+	}
+	if compact > 0 {
+		env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = strconv.Itoa(compact)
 	}
 	// Claude Code puts CLAUDE_CODE_EFFORT_LEVEL above --effort and /effort, which would override the caller's
 	// choice and lock the session's effort control (#2307). A default effort goes to the command line (--effort)
 	// instead, and the environment variable is set only when the provider's own env sets it explicitly.
-	baseURL := l.LaunchBaseURL()
-	for _, kv := range launcherEnvVars(l.Env) {
-		if kv[0] == "ANTHROPIC_BASE_URL" {
-			baseURL = kv[1]
-		}
-	}
+	baseURL := effectiveAnthropicBaseURL(l, l.LaunchBaseURL())
 	headers := l.Headers
 	if modelhttp.OpenCodeGo(baseURL) && !modelhttp.HasOpenCodeSessionHeader(headers) {
 		line := modelhttp.OpenCodeSessionHeader + ": " + modelhttp.OpenCodeSessionID("launcher:"+cmp.Or(l.Name, baseURL))
@@ -848,11 +953,13 @@ func providerEnv(l proto.ManagedLauncher, model, effort string, mainConversation
 	// up front; the provider's own environment, applied below, opts in with ENABLE_TOOL_SEARCH=true.
 	var ours map[string]string // what Persona worked out, for a tier alias in the launcher's own environment
 	if gateway {
-		// Disable Claude Code's built-in automatic refusal fallback behind any custom base URL or managed gateway:
-		// a refused turn must stop immediately instead of silently replaying the refused prompt against another model,
-		// even when the launcher's model list includes Claude Code's fallback IDs or declares no list at all.
-		// The launcher's own environment, applied below, still wins if it explicitly overrides the variable.
+		// Disable Claude Code's built-in automatic refusal fallback and its same-model retry behind any custom base
+		// URL or managed gateway: a refused turn must stop immediately instead of silently replaying the refused
+		// prompt against another model or retrying it on the same model, even when the launcher's model list includes
+		// Claude Code's fallback IDs or declares no list at all. The launcher's own environment, applied below, still
+		// wins if it explicitly overrides either variable (#51986).
 		env[refusalFallbackEnv] = "1"
+		env[refusalRetryEnv] = "1"
 		env[toolSearchEnv] = "false"
 		ours = maps.Clone(env)
 	}
@@ -862,6 +969,9 @@ func providerEnv(l proto.ManagedLauncher, model, effort string, mainConversation
 			continue
 		}
 		env[kv[0]] = kv[1]
+	}
+	if l.Channel != "" && strings.TrimSpace(env["ANTHROPIC_BASE_URL"]) == "" && strings.TrimSpace(l.LaunchBaseURL()) != "" {
+		env["ANTHROPIC_BASE_URL"] = l.LaunchBaseURL()
 	}
 	if gateway {
 		withoutTierAliases(env, ours, l.DisableOneMillionSuffix)
@@ -966,6 +1076,37 @@ func launcherDefaultEffort(l proto.ManagedLauncher) string {
 	return cmp.Or(l.Effort, pm.DefaultEffort)
 }
 
+// ModelEffortDefaults maps a declared model ID to its gateway-reported DefaultEffort. It is a named type in the
+// modelswitch package so node root DTOs name it through a selector rather than growing a root state field.
+type ModelEffortDefaults map[string]string
+
+// modelEffortDefaultsFor maps each declared model ID to its gateway-reported DefaultEffort, for the launch to choose
+// the level of the model the session actually runs (launchEffort).
+func modelEffortDefaultsFor(l proto.ManagedLauncher) ModelEffortDefaults {
+	var out ModelEffortDefaults
+	for _, pm := range l.Models {
+		if pm.DefaultEffort != "" {
+			if out == nil {
+				out = ModelEffortDefaults{}
+			}
+			out[pm.ID] = pm.DefaultEffort
+		}
+	}
+	return out
+}
+
+// sessionDefaultEffort is the DefaultEffort of the model session names, matching a trailing "[1m]" marker as
+// providerModel does.
+func sessionDefaultEffort(defaults map[string]string, session string) string {
+	if effort := defaults[session]; effort != "" {
+		return effort
+	}
+	if id := proto.TrimModelWindow(session); id != session {
+		return defaults[id]
+	}
+	return ""
+}
+
 // noEffortModels are the IDs of l's models its gateway says take no thinking level (ProviderModel.NoEffort), for
 // `personad launch` to leave out the default level for one (launcher.env's no_effort, launchEffort).
 func noEffortModels(l proto.ManagedLauncher) []string {
@@ -979,15 +1120,21 @@ func noEffortModels(l proto.ManagedLauncher) []string {
 }
 
 // launchEffort is the default level `personad launch` passes as --effort (launcher.env's effort), "" when the
-// session's model (sessionModel) is one of noEffort ("<id>" or "<id>[1m]", #8798): the provider's level is not asked
-// of a model the gateway says has none. Leaving the flag out does not make Claude Code send no level: to a model it
-// does not know it still sends its own default (high, 2.1.325). The start decides it once; a /model switch later in
-// the session keeps the level it has.
-func launchEffort(effort string, noEffort []string, session string) string {
+// launcher names no level and the session's model (session) has no DefaultEffort, or when that model is one of
+// noEffort ("<id>" or "<id>[1m]", #8798): the provider's level is not asked of a model the gateway says has none.
+// The launcher's own effort (launcherEffort, its configured Effort) wins over the session model's default; an empty
+// one follows the model the start actually runs. Leaving the flag out does not make Claude Code send no level: to a
+// model it does not know it still sends its own default (high, 2.1.325). The start decides it once; a /model switch
+// later in the session keeps the level it has.
+func launchEffort(launcherEffort string, modelDefaults ModelEffortDefaults, noEffort []string, session string) string {
+	effort := launcherEffort
+	if effort == "" {
+		effort = sessionDefaultEffort(modelDefaults, session)
+	}
 	if effort == "" || session == "" {
 		return effort
 	}
-	if slices.Contains(noEffort, session) || slices.Contains(noEffort, strings.TrimSuffix(session, oneMillionSuffix)) {
+	if slices.Contains(noEffort, session) || slices.Contains(noEffort, proto.TrimModelWindow(session)) {
 		return ""
 	}
 	return effort
@@ -1000,11 +1147,13 @@ func modelArg(args []string) string {
 		switch a := args[i]; {
 		case a == "--":
 			return m
-		case (a == "--model" || a == "-m") && i+1 < len(args):
+		case (a == "--model" || a == "-m") && i+1 < len(args) && args[i+1] != "--":
 			i++
 			m = args[i]
 		case strings.HasPrefix(a, "--model="):
 			m = strings.TrimPrefix(a, "--model=")
+		case strings.HasPrefix(a, "-m="):
+			m = strings.TrimPrefix(a, "-m=")
 		}
 	}
 	return m

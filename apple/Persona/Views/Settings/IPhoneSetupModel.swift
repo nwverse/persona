@@ -55,8 +55,8 @@ import UIKit
                 config["confirm"] = .bool(on)
                 _ = try await api.setExtension("iphone", config: config)
             }, model: consent.model, ios: consent.ios, picked: consent.picked, pick: consent.pick,
-            chosen: { UserDefaults.standard.string(forKey: chosenKey) },
-            choose: { id in UserDefaults.standard.set(id, forKey: chosenKey) })
+            chosen: { UserDefaults.standard.pref(.iphoneSetupComputer) },
+            choose: { id in UserDefaults.standard.setPref(id, for: .iphoneSetupComputer) })
         }
 
         private static func api() throws -> APIClient {
@@ -138,9 +138,12 @@ import UIKit
             picked = picked ?? deps.picked()
         }
         do {
-            list = try await deps.list()
+            let listed = try await deps.list()
+            guard !Task.isCancelled else { return }
+            list = listed
         } catch {
-            self.error = error.localizedDescription
+            guard !error.isCancellation, !Task.isCancelled else { return }
+            self.error = error.settingsFailureText
         }
         if ask, list?.on == true {
             let targets = chosen.map { [$0] } ?? self.computers.filter { $0.unusable == nil }.map(\.id)
@@ -290,7 +293,7 @@ import UIKit
             try await body()
             error = nil
         } catch {
-            self.error = error.localizedDescription
+            if !error.isCancellation, !Task.isCancelled { self.error = error.settingsFailureText }
         }
     }
 }

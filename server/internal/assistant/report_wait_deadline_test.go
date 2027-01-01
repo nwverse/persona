@@ -4,10 +4,14 @@ package assistant
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -65,14 +69,14 @@ func TestReportedTimedSupervisorActionParksAndWakes(t *testing.T) {
 			c.State, c.Status, c.UpdatedAt = proto.StateIdle, proto.StatusDone, now.Add(time.Minute)
 			f.setSessions(c.MachineID, c)
 			got, _ = s.backfillCloseout(t.Context(), todoNow(s, task.ID), machineSessions{c.MachineID: {list: []proto.Session{c}}}, now.Add(2*time.Minute))
-			if p := got.Supervision.parking(); p == nil || p.Reason != reason || !p.Until.Equal(deadline) {
+			if p := got.Supervision.Parking(); p == nil || p.Reason != reason || !p.Until.Equal(deadline) {
 				t.Fatalf("not automatically parked: %+v", p)
 			}
 			if early := watchSignals(got, nil, deadline.Add(-time.Nanosecond)); len(early) != 0 {
 				t.Fatalf("early wake: %+v", early)
 			}
 			due := watchSignals(got, nil, deadline)
-			if len(due) != 1 || due[0].Kind != sigParkedDue {
+			if len(due) != 1 || due[0].Kind != supervisequeue.SigParkedDue {
 				t.Fatalf("missing due wake: %+v", due)
 			}
 			if to := s.routeTo(t.Context(), s.settings(t.Context()), due[0], func(string) bool { return true }); to != task.Supervision.Supervisor {
@@ -81,9 +85,9 @@ func TestReportedTimedSupervisorActionParksAndWakes(t *testing.T) {
 			// Exercise the normal Agent-start event, not a direct rewrite of the parking ledger.
 			c.State, c.Status, c.UpdatedAt = proto.StateWorking, proto.StatusWorking, time.Now().UTC()
 			f.setSessions(c.MachineID, c)
-			s.taskWorking(t.Context(), c.MachineID, c.SessionID, startRow{})
+			s.taskWorking(t.Context(), c.MachineID, c.SessionID, turns.StartRow{})
 			resumed := todoNow(s, task.ID)
-			if resumed.Supervision.parking() != nil || resumed.WaitState != nil || resumed.Phase != assistantwire.TaskPhaseWorking {
+			if resumed.Supervision.Parking() != nil || resumed.WaitState != nil || resumed.Phase != assistantwire.TaskPhaseWorking {
 				t.Fatalf("new Agent turn retained the old wait: phase=%s wait=%+v supervision=%+v", resumed.Phase, resumed.WaitState, resumed.Supervision)
 			}
 			if _, ok := parkedDueSignal(resumed, deadline); ok {
@@ -120,13 +124,13 @@ func TestAmbiguousReportedWaitRequestsScheduling(t *testing.T) {
 			}
 			c.UpdatedAt = now
 			f.setSessions(c.MachineID, c)
-			if s.parkCloseout(t.Context(), current, c, now) || todoNow(s, task.ID).Supervision.parking() != nil {
+			if s.parkCloseout(t.Context(), current, c, now) || todoNow(s, task.ID).Supervision.Parking() != nil {
 				t.Fatal("unparseable wait was automatically parked")
 			}
 			s.supervise.mu.Lock()
 			defer s.supervise.mu.Unlock()
 			for _, g := range s.supervise.pending {
-				if g.Kind == sigReport && strings.Contains(g.Detail, "task_review parked") {
+				if g.Kind == supervisequeue.SigReport && strings.Contains(g.Detail, "task_review parked") {
 					return
 				}
 			}
@@ -158,14 +162,9 @@ func TestReportedMergeWaitUsesExistingEventBinding(t *testing.T) {
 	s.todos.mu.Lock()
 	row := s.todos.todos[task.ID]
 	row.PRURL = url
-	row.PRStatus = &TodoPRStatus{URL: url, State: "open", HeadOID: "head-1", CheckedAt: now}
+	row.PRStatus = &stages.TodoPRStatus{URL: url, State: "open", HeadOID: "head-1", CheckedAt: now}
 	s.todos.mu.Unlock()
-	if _, err := s.updateTaskRuntime(t.Context(), task.ID, func(_ Todo, st *todoStage) (bool, error) {
-		st.bindPR(url)
-		return true, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	changeStage(t, s, task.ID, func(st *stages.TodoStage) { st.PR, st.Kind = url, "code" })
 	raw, _ := json.Marshal(map[string]any{"kind": "blocked", "text": "Wait for upstream merge of " + url})
 	if _, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, raw, now); err != nil {
 		t.Fatal(err)
@@ -174,7 +173,7 @@ func TestReportedMergeWaitUsesExistingEventBinding(t *testing.T) {
 	if got.WaitState == nil || got.WaitState.Target.Ref != url {
 		t.Fatalf("missing event wait: %+v", got.WaitState)
 	}
-	if err := s.applyPRStatus(t.Context(), got, TodoPRStatus{URL: url, State: "open", HeadOID: "head-1", CheckedAt: now}); err != nil {
+	if err := s.applyPRStatus(t.Context(), got, stages.TodoPRStatus{URL: url, State: "open", HeadOID: "head-1", CheckedAt: now}); err != nil {
 		t.Fatal(err)
 	}
 	got = todoNow(s, task.ID)
@@ -184,7 +183,7 @@ func TestReportedMergeWaitUsesExistingEventBinding(t *testing.T) {
 		t.Fatal("reported merge wait was not parked")
 	}
 	got = todoNow(s, task.ID)
-	if p := got.Supervision.parking(); p == nil || p.Evidence.PREvent != prEventMerged || externalParkPRURL(p) != url {
+	if p := got.Supervision.Parking(); p == nil || p.Evidence.PREvent != prEventMerged || todobook.ExternalParkPRURL(p) != url {
 		t.Fatalf("lost exact merge subscription: %+v", p)
 	}
 }
@@ -218,7 +217,7 @@ func TestReportedDateWaitLateBackfillKeepsDeadline(t *testing.T) {
 			c.Status, c.State, c.UpdatedAt = proto.StatusDone, proto.StateIdle, now.Add(time.Second)
 			f.setSessions(c.MachineID, c)
 			recovered, _ := s.backfillCloseout(t.Context(), todoNow(s, task.ID), machineSessions{c.MachineID: {list: []proto.Session{c}}}, now.Add(delay))
-			p := recovered.Supervision.parking()
+			p := recovered.Supervision.Parking()
 			if p == nil || !p.Until.Equal(deadline) {
 				t.Fatalf("accepted deadline lost on late recovery: %+v", p)
 			}
@@ -226,7 +225,7 @@ func TestReportedDateWaitLateBackfillKeepsDeadline(t *testing.T) {
 			if dueAt.Before(deadline) {
 				dueAt = deadline
 			}
-			if g, ok := parkedDueSignal(recovered, dueAt); !ok || g.Kind != sigParkedDue {
+			if g, ok := parkedDueSignal(recovered, dueAt); !ok || g.Kind != supervisequeue.SigParkedDue {
 				t.Fatalf("overdue wait not handed back: %+v %v", g, ok)
 			}
 		})

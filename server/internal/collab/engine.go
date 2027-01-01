@@ -290,12 +290,11 @@ func (e *Engine) CreateGroupWithMembers(ctx context.Context, req collabwire.Crea
 			return collabwire.Group{}, nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
 	}
-	events, messaging := len(e.pendingEvents), len(e.pendingMessaging)
 	var (
 		g   collabwire.Group
 		out []collabwire.GroupMember
 	)
-	err := e.atomically(func() error {
+	err := e.commitTurnChange(func() error {
 		var err error
 		if g, err = e.createGroupLocked(ctx, req); err != nil {
 			return err
@@ -310,7 +309,6 @@ func (e *Engine) CreateGroupWithMembers(ctx context.Context, req collabwire.Crea
 		return nil
 	})
 	if err != nil {
-		e.pendingEvents, e.pendingMessaging = e.pendingEvents[:events], e.pendingMessaging[:messaging]
 		return collabwire.Group{}, nil, err
 	}
 	return g, out, nil
@@ -582,11 +580,19 @@ func (e *Engine) commitPostLocked(ctx context.Context, req collabwire.PostMessag
 // Publish no claim, delivery or follow-up event until the matching snapshot is durable.
 func (e *Engine) commitTurnChange(change func() error) error {
 	events, messaging := len(e.pendingEvents), len(e.pendingMessaging)
+	committed := false
+	defer func() {
+		if !committed {
+			clear(e.pendingEvents[events:])
+			clear(e.pendingMessaging[messaging:])
+			e.pendingEvents = e.pendingEvents[:events]
+			e.pendingMessaging = e.pendingMessaging[:messaging]
+		}
+	}()
 	if err := e.atomically(change); err != nil {
-		e.pendingEvents = e.pendingEvents[:events]
-		e.pendingMessaging = e.pendingMessaging[:messaging]
 		return err
 	}
+	committed = true
 	return nil
 }
 
@@ -1662,6 +1668,36 @@ func (e *Engine) chairEvaluateLocked(ctx context.Context, req collabwire.ChairDe
 		chairMsgID = storedChairMsg.ID
 	}
 
+	saveDecision := func() error {
+		run.UpdatedAt = now
+		if err := e.store.PutRun(ctx, run); err != nil {
+			return err
+		}
+		g.UpdatedAt = now
+		if err := e.store.PutGroup(ctx, g); err != nil {
+			return err
+		}
+		e.emit(collabwire.CollabEvent{
+			Kind:    collabwire.CollabEventKindPhaseChanged,
+			GroupID: g.ID,
+			RunID:   run.ID,
+			Epoch:   run.Epoch,
+			Detail:  string(collabwire.RoundtablePhaseChairEval),
+			At:      now,
+		})
+		if chairMsgID != "" {
+			e.emit(collabwire.CollabEvent{
+				Kind:      collabwire.CollabEventKindMessageAppended,
+				GroupID:   g.ID,
+				RunID:     run.ID,
+				MessageID: chairMsgID,
+				Epoch:     run.Epoch,
+				At:        now,
+			})
+		}
+		return nil
+	}
+
 	if req.Converged || shouldForceStop {
 		summaryText := strings.TrimSpace(req.Summary)
 		if summaryText == "" {
@@ -1695,31 +1731,8 @@ func (e *Engine) chairEvaluateLocked(ctx context.Context, req collabwire.ChairDe
 			run.StopReason = forcedReason
 			g.ActiveRunID = ""
 		}
-		run.UpdatedAt = now
-		if err := e.store.PutRun(ctx, run); err != nil {
+		if err := saveDecision(); err != nil {
 			return collabwire.GroupRun{}, err
-		}
-		g.UpdatedAt = now
-		if err := e.store.PutGroup(ctx, g); err != nil {
-			return collabwire.GroupRun{}, err
-		}
-		e.emit(collabwire.CollabEvent{
-			Kind:    collabwire.CollabEventKindPhaseChanged,
-			GroupID: g.ID,
-			RunID:   run.ID,
-			Epoch:   run.Epoch,
-			Detail:  string(collabwire.RoundtablePhaseChairEval),
-			At:      now,
-		})
-		if chairMsgID != "" {
-			e.emit(collabwire.CollabEvent{
-				Kind:      collabwire.CollabEventKindMessageAppended,
-				GroupID:   g.ID,
-				RunID:     run.ID,
-				MessageID: chairMsgID,
-				Epoch:     run.Epoch,
-				At:        now,
-			})
 		}
 		e.emit(collabwire.CollabEvent{
 			Kind:    collabwire.CollabEventKindPhaseChanged,
@@ -1747,31 +1760,8 @@ func (e *Engine) chairEvaluateLocked(ctx context.Context, req collabwire.ChairDe
 	run.PendingQueue = slices.Clone(nextOrder[1:])
 	permit := e.issuePermitLocked(g.ID, run.ID, run.Epoch, first, run.CurrentRound, now, run.DeadlineAt)
 	run.ActiveTurn = &permit
-	run.UpdatedAt = now
-	if err := e.store.PutRun(ctx, run); err != nil {
+	if err := saveDecision(); err != nil {
 		return collabwire.GroupRun{}, err
-	}
-	g.UpdatedAt = now
-	if err := e.store.PutGroup(ctx, g); err != nil {
-		return collabwire.GroupRun{}, err
-	}
-	e.emit(collabwire.CollabEvent{
-		Kind:    collabwire.CollabEventKindPhaseChanged,
-		GroupID: g.ID,
-		RunID:   run.ID,
-		Epoch:   run.Epoch,
-		Detail:  string(collabwire.RoundtablePhaseChairEval),
-		At:      now,
-	})
-	if chairMsgID != "" {
-		e.emit(collabwire.CollabEvent{
-			Kind:      collabwire.CollabEventKindMessageAppended,
-			GroupID:   g.ID,
-			RunID:     run.ID,
-			MessageID: chairMsgID,
-			Epoch:     run.Epoch,
-			At:        now,
-		})
 	}
 	e.emit(collabwire.CollabEvent{
 		Kind:    collabwire.CollabEventKindPhaseChanged,
@@ -2390,26 +2380,58 @@ func resolveMentions(text string, explicit []collabwire.ParticipantID, members [
 			out = append(out, id)
 		}
 	}
-	for _, tok := range strings.Fields(text) {
-		if !strings.HasPrefix(tok, "@") || len(tok) <= 1 {
-			continue
+	// add takes in whom tok mentions, and reports whether it mentions anyone.
+	add := func(tok string) bool {
+		raw, ok := strings.CutPrefix(tok, "@")
+		if !ok || raw == "" {
+			return false
 		}
-		raw := strings.TrimRight(tok[1:], ",.:;!?)]}")
-		if raw == "" {
-			continue
+		id := collabwire.ParticipantID(raw)
+		if byID[id] && !slices.Contains(out, id) {
+			out = append(out, id)
+			return true
 		}
-		candidate := collabwire.ParticipantID(raw)
-		if byID[candidate] && !slices.Contains(out, candidate) {
-			out = append(out, candidate)
-			continue
-		}
+		found := byID[id]
 		for _, m := range members {
-			if strings.EqualFold(m.DisplayName, raw) && !slices.Contains(out, m.ParticipantID) {
-				out = append(out, m.ParticipantID)
+			if strings.EqualFold(m.DisplayName, raw) {
+				found = true
+				if !slices.Contains(out, m.ParticipantID) {
+					out = append(out, m.ParticipantID)
+				}
 			}
+		}
+		return found
+	}
+	for _, tok := range strings.Fields(text) {
+		if add(strings.TrimRight(tok, asciiMentionEnd)) {
+			continue
+		}
+		// Chinese and Japanese put no space around their punctuation, and an answer may emphasize the mention.
+		for _, part := range strings.FieldsFunc(tok, isFullWidthStop) {
+			part = strings.TrimRight(strings.TrimLeft(part, "*"), asciiMentionEnd+"*")
+			if i := strings.IndexAny(part, fullWidthMentionEnd); i > 0 && !add(part) {
+				part = strings.TrimRight(part[:i], asciiMentionEnd+"*")
+			}
+			add(part)
 		}
 	}
 	return out
+}
+
+// What may stand right after a mention, besides the full-width stops. A mention right after an opening bracket or quote,
+// or right before a closing quote, names nobody in either width.
+const (
+	asciiMentionEnd     = ",.:;!?)]}"
+	fullWidthMentionEnd = "\uff08\uff09\u3010\u3011\u300c\u300e\u300a" // brackets, and quotes that open
+)
+
+// isFullWidthStop reports whether r is the punctuation that ends a clause in Chinese or Japanese text.
+func isFullWidthStop(r rune) bool {
+	switch r {
+	case '\uff0c', '\u3002', '\uff1a', '\uff1b', '\uff01', '\uff1f', '\u3001':
+		return true
+	}
+	return false
 }
 
 func countRoundEvidence(runMsgs []collabwire.GroupMessage, round int) int {

@@ -36,7 +36,7 @@ func TestSideSessionsNameTheSessionThatStartedThem(t *testing.T) {
 		ofDetach = "eeeeeeee-0000-4000-8000-00000000000f" // a side chat of detached: under detached, which is a top row now
 	)
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(home, ".claude", "projects", "-src-app")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -121,7 +121,7 @@ func TestDesktopForksNestUnderTheSessionTheyCameFrom(t *testing.T) {
 		odd      = "f0f0f0f0-0000-4000-8000-00000000000c" // forkedFromSessionId of another shape: the entry is still read
 	)
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(home, ".claude", "projects", "-src-app")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -187,7 +187,7 @@ func TestScheduledTaskRunsFoldUnderTheNewest(t *testing.T) {
 		spawned = "abababab-0000-4000-8000-000000000007" // a run of daily that starter started: under starter
 	)
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(home, ".claude", "projects", "-src-app")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -226,31 +226,6 @@ func TestScheduledTaskRunsFoldUnderTheNewest(t *testing.T) {
 	}
 }
 
-// The link goes on the wire as the row's own key, and a change of it changes the list's key (a new list is sent).
-func TestParentAgentIDOnTheWireAndInTheListKey(t *testing.T) {
-	s := proto.Session{MachineID: "m", SessionID: "side", Title: "btw: why"}
-	before := listKey([]proto.Session{s})
-	s.SetParentAgentID("main")
-	b, err := s.MarshalJSON()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var back proto.Session
-	if err := back.UnmarshalJSON(b); err != nil {
-		t.Fatal(err)
-	}
-	if back.ParentAgentID() != "main" {
-		t.Fatalf("parent_agent_id after a round trip = %q in %s", back.ParentAgentID(), b)
-	}
-	if listKey([]proto.Session{s}) == before {
-		t.Fatal("the list key did not change with parent_agent_id")
-	}
-	s.SetParentAgentID("")
-	if s.Hierarchy != nil {
-		t.Fatal("a hierarchy with nothing in it is kept")
-	}
-}
-
 // A session can have several entries in the index: one under each account's directory, and older ones left behind
 // that still name the transcript it ran before it went on in another. The most recently active entry describes the
 // session, whichever file is read last (#15262): a side session is drawn under its parent's current transcript, and the
@@ -272,7 +247,7 @@ func TestSideSessionsFollowTheNewestEntryOfTheirParent(t *testing.T) {
 		tieS    = "abababab-0000-4000-8000-00000000000d"
 	)
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(home, ".claude", "projects", "-src-app")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)

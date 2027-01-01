@@ -14,8 +14,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agygeminidir"
-	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // An agy the node starts from the login session stays on the token file other agy sessions use: saving a token to
@@ -60,73 +58,6 @@ func agyTokenIso(t *testing.T, token, byFlag bool) agygeminidir.Isolation {
 	return iso
 }
 
-func TestAgyWarmProcessEnvKeepsFileSignIn(t *testing.T) {
-	withToken, without := agyTokenIso(t, true, true), agyTokenIso(t, false, false)
-	base := []string{"PATH=/usr/bin", "HOME=/real-home"}
-	if got := fileSignInValues(agyWarmProcessEnv(base, withToken)); !slices.Equal(got, []string{"1"}) {
-		t.Errorf("isolated home with a token file: %v, want [1]", got)
-	}
-	if got := fileSignInValues(agyWarmProcessEnv(base, without)); len(got) != 0 {
-		t.Errorf("isolated home without a token file: %v, want none", got)
-	}
-	explicit := append(slices.Clone(base), agy.FileSignInEnv+"=0")
-	if got := fileSignInValues(agyWarmProcessEnv(explicit, withToken)); !slices.Equal(got, []string{"0"}) {
-		t.Errorf("explicit value: %v, want [0]", got)
-	}
-	if !slices.Contains(agyWarmProcessEnv(base, withToken), "HOME=/real-home") || !slices.Contains(agyWarmProcessEnv(base, without), "HOME="+without.Home()) {
-		t.Error("HOME is replaced only for an agy without the folder flag")
-	}
-}
-
-func TestAgyWarmShellLauncherKeepsFileSignIn(t *testing.T) {
-	t.Setenv(agy.FileSignInEnv, "")
-	os.Unsetenv(agy.FileSignInEnv)
-	for _, token := range []bool{true, false} {
-		cmd, err := (&Node{}).buildAgyWarmCmd(proto.ModelRunParams{Launcher: "agy"}, false, modelpool.Launch{}, t.TempDir(), agyTokenIso(t, token, token))
-		if err != nil {
-			t.Fatal(err)
-		}
-		script := strings.Join(cmd.Args, " ")
-		if got := strings.Contains(script, agy.FileSignInEnv+`="${`); got != token {
-			t.Errorf("token file %v: script sets %s: %v\n%s", token, agy.FileSignInEnv, got, script)
-		}
-	}
-}
-
-func TestAgyUsageCommandKeepsFileSignIn(t *testing.T) {
-	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
-	os.Unsetenv("ANTIGRAVITY_CLI_CONFIG_DIR")
-	t.Setenv(agy.FileSignInEnv, "")
-	os.Unsetenv(agy.FileSignInEnv)
-	launcher := agyUsageLauncher{name: "agy", path: "/bin/true"}
-	dir := t.TempDir()
-
-	home, _ := agyTokenHome(t, true)
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	withToken := agyUsageCommand(context.Background(), launcher, "log", dir)
-	if got := fileSignInValues(withToken.Env); !slices.Equal(got, []string{"1"}) {
-		t.Errorf("default data directory with a token file: %v, want [1]", got)
-	}
-	if runtime.GOOS != "windows" && !slices.Contains(withToken.Env, "PWD="+dir) {
-		t.Errorf("an environment set for the variable must still carry PWD=%s", dir)
-	}
-
-	home, _ = agyTokenHome(t, false)
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	cmd := agyUsageCommand(context.Background(), launcher, "log", dir)
-	if cmd.Env != nil {
-		t.Errorf("without a token file the command must inherit the environment, got Env %v", fileSignInValues(cmd.Env))
-	}
-
-	_, configured := agyTokenHome(t, true)
-	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", configured)
-	if got := fileSignInValues(agyUsageCommand(context.Background(), launcher, "log", dir).Environ()); !slices.Equal(got, []string{"1"}) {
-		t.Errorf("configured data directory with a token file: %v, want [1]", got)
-	}
-}
-
 func TestAgyFileSignInAssignmentLetsAnExplicitValueWin(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX sh")
@@ -156,7 +87,7 @@ func TestAgyLauncherModelsKeepsFileSignIn(t *testing.T) {
 	os.Unsetenv("ANTIGRAVITY_CLI_CONFIG_DIR")
 	for _, token := range []bool{true, false} {
 		home, _ := agyTokenHome(t, token)
-		cmd, err := (&Node{home: home}).agentModelsCommand(context.Background(), "agy", agyAgent, t.TempDir())
+		cmd, err := modelsCommand(context.Background(), &Node{home: home}, "agy", agyAgent, t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}

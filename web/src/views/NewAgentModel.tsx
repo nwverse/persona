@@ -69,7 +69,7 @@ export interface NewAgentModelProps {
   tiers: PickerTier[];
   /** Persona-managed providers left out on this computer, with why (#8109): listed off in the panel. */
   unavailable?: UnavailableLauncher[];
-  /** The computer's gateways that several engines run on (the hub's `gateways`). */
+  /** The computer's gateways with the engines each runs (the hub's `gateways`). */
   gateways?: LauncherGateway[];
   /** The "Follow Model settings" row; absent without model settings to follow (an older hub). */
   follow?: { active: boolean; detail?: string; warning?: string; label: string };
@@ -89,12 +89,14 @@ export interface NewAgentModelProps {
   onHelp: (launcher: string) => void;
   /** "Configure models": the dialog closes, Settings › Model providers opens. */
   onConfigure: () => void;
+  /** The form says why the start is blocked: the pill doesn't warn of the list that can't be read for the same reason. */
+  quiet?: boolean;
   /** Called when the anchored ModelPanel opens or closes so the host modal can avoid mid-interaction layout shifts. */
   onOpenChange?: (open: boolean) => void;
 }
 
 export function NewAgentModel(props: NewAgentModelProps) {
-  const { mid, host, startHost, launchers, ready, onRetry, choice, runs, expected, configured, fallback, ultracodeOn, onOpenChange } = props;
+  const { mid, host, startHost, launchers, ready, onRetry, choice, runs, expected, configured, fallback, ultracodeOn, quiet, onOpenChange } = props;
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const button = useRef<HTMLButtonElement>(null);
   const close = useCallback(() => setAnchor(null), []);
@@ -122,9 +124,9 @@ export function NewAgentModel(props: NewAgentModelProps) {
     <>
       <ModelPill
         buttonRef={button}
-        current={onRetry ? { ...pill, model: undefined } : pill}
+        current={onRetry ? { ...pill, model: undefined } : { ...pill, speed: props.speed?.value }}
         loading={!onRetry && (pill.loading || !ready)}
-        failed={Boolean(onRetry) || pill.failed}
+        failed={Boolean(onRetry) || pill.failed && !quiet}
         open={Boolean(anchor)}
         disabled={!ready && !onRetry}
         onOpen={onRetry ? () => onRetry() : (el) => setAnchor((a) => (a ? null : el))}

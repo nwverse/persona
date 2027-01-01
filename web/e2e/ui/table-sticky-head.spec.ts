@@ -95,7 +95,8 @@ async function rowsAbove(page: Page) {
   const box = await page.evaluate((selector) => {
     const area = document.querySelector("[data-chat-scroll]")!.getBoundingClientRect();
     const table = document.querySelector(selector)!.getBoundingClientRect();
-    return { x: Math.ceil(table.left) + 3, y: area.top, width: Math.floor(table.width) - 6, height: 4 };
+    // short of the right edge, where a wide table fades out (src/ui/table-tools.css)
+    return { x: Math.ceil(table.left) + 3, y: area.top, width: Math.floor(table.width) - 6 - 64, height: 4 };
   }, TABLE);
   const picture = (await page.screenshot({ clip: box })).toString("base64");
   return page.evaluate(async (data) => {
@@ -282,3 +283,131 @@ test("a comment on the header's words is marked where the header is at rest, not
   await at(page, 1300);
   expect(Math.abs(await place())).toBeLessThan(40);
 });
+
+const CAP = "[data-chat-scroll] .md-table > [data-table-copy]";
+
+/** How the buttons stand: how solid, whether they take a click, and how far they are below the header row's top. */
+const buttons = (page: Page) => page.evaluate(([cap, table]) => {
+  const span = document.querySelector<HTMLElement>(cap!)!, copy = span.querySelector<HTMLElement>("button:last-child")!;
+  const box = copy.getBoundingClientRect(), head = document.querySelector<HTMLTableElement>(table!)!.tHead!.getBoundingClientRect();
+  return {
+    solid: Number(getComputedStyle(span).opacity),
+    clickable: document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.closest("button") === copy,
+    below: box.top - head.top, inRow: box.top >= head.top - 1 && box.bottom <= head.bottom + 1,
+  };
+}, [CAP, TABLE]);
+
+test("the buttons show while the mouse is on the header row, also where it stays at the top, and not over the rows", async ({ openApp }) => {
+  const page = await openApp({ path: `/persona/${MAIN_ID}`, viewport: { width: 1280, height: 800 }, apiOverride: chat(`${filler(6)}\n\n${table(40)}\n\n${filler(6)}`) });
+  await page.locator(TABLE).waitFor();
+  for (const past of [-80, 600]) {
+    await settled(page, past, (r) => r.marked);
+    const point = (part: "head" | "row") => page.evaluate(([selector, part]) => {
+      const table = document.querySelector<HTMLTableElement>(selector!)!, box = table.getBoundingClientRect(), head = table.tHead!.getBoundingClientRect();
+      return { x: box.left + box.width / 2, y: part === "head" ? head.top + head.height / 2 : head.bottom + 120 };
+    }, [TABLE, part]);
+    const row = await point("row"), head = await point("head");
+    await page.mouse.move(row.x, row.y);
+    await expect.poll(async () => (await buttons(page)).solid, `${past}: over a row`).toBe(0);
+    expect((await buttons(page)).clickable).toBe(false);
+    await page.mouse.move(head.x, head.y);
+    await expect.poll(async () => (await buttons(page)).solid, `${past}: over the header row`).toBe(1);
+    expect(await buttons(page)).toMatchObject({ clickable: true, inRow: true });
+    const copy = (await page.locator(`${CAP} > button:last-child`).boundingBox())!;
+    await page.mouse.move(copy.x + 12, copy.y + 12, { steps: 12 }); // on the way there they don't go
+    expect(await buttons(page)).toMatchObject({ solid: 1, clickable: true });
+  }
+  // the keyboard shows them too, from a link in a row
+  await page.mouse.move(5, 5);
+  await expect.poll(async () => (await buttons(page)).solid).toBe(0);
+  await page.locator(`${TABLE} td a`).nth(12).focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect.poll(async () => (await buttons(page)).solid, "a link in a row has the focus").toBe(1);
+});
+
+test.describe("on a touch screen", () => {
+  test.use({ hasTouch: true, isMobile: true });
+  test("the buttons are always there, at the table's top, and don't go down with the header", async ({ openApp }) => {
+    const page = await openApp({ path: `/persona/${MAIN_ID}`, viewport: { width: 390, height: 844 }, apiOverride: chat(`${filler(4)}\n\n${table(30)}\n\n${filler(4)}`) });
+    await page.locator(TABLE).waitFor();
+    await settled(page, -80, (r) => r.marked);
+    expect(await buttons(page)).toMatchObject({ solid: 1, inRow: true });
+    const read = await settled(page, 700, (r) => Math.abs(r.headTop) < 3);
+    expect((await buttons(page)).below).toBeLessThan(-600);
+    expect(read.headTop).toBeLessThan(3);
+  });
+});
+
+test("a table wider than the chat fades at its right edge until it is scrolled to its end", async ({ openApp }) => {
+  const page = await openApp({ path: `/persona/${MAIN_ID}`, viewport: { width: 1280, height: 800 }, apiOverride: chat(`${table(6)}\n\n| A | B |\n| --- | --- |\n| 1 | 2 |`) });
+  await page.locator(TABLE).first().waitFor();
+  const edge = (i: number, left: number) => page.evaluate(async ([selector, i, left]) => {
+    const table = document.querySelectorAll<HTMLTableElement>(selector as string)[i as number]!;
+    table.scrollLeft = left as number;
+    await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+    const style = getComputedStyle(table);
+    return { mask: style.maskImage !== "none", edge: parseFloat(style.getPropertyValue("--md-table-edge")), more: table.scrollWidth - table.clientWidth - table.scrollLeft };
+  }, [TABLE, i, left] as const);
+  expect(await edge(0, 0)).toMatchObject({ mask: true, edge: 64 });
+  const end = await edge(0, 99_999);
+  expect(end.more).toBeLessThan(1);
+  expect(end.edge).toBeLessThan(1);
+  expect((await edge(1, 0)).mask, "a table that fits").toBe(false);
+});
+
+/** Which sides of the first table have their line, beside its header and beside a row in view: whether the pixel on the
+ *  edge differs from the one 4px inside, above or below the words, where both have only their padding. */
+async function lines(page: Page) {
+  const picture = (await page.screenshot()).toString("base64");
+  return page.evaluate(async ([data, selector]) => {
+    const image = new Image();
+    image.src = `data:image/png;base64,${data}`;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const draw = canvas.getContext("2d")!, scale = image.width / innerWidth;
+    draw.drawImage(image, 0, 0);
+    const at = (x: number, y: number) => draw.getImageData(Math.floor(x * scale), Math.floor(y * scale), 1, 1).data;
+    const differ = (a: [number, number], b: [number, number]) => {
+      const [p, q] = [at(...a), at(...b)];
+      return [0, 1, 2].some((c) => Math.abs(p[c]! - q[c]!) > 5);
+    };
+    const table = document.querySelector<HTMLTableElement>(selector!)!, box = table.getBoundingClientRect(), head = table.tHead!.getBoundingClientRect();
+    const area = table.closest("[data-chat-scroll]")!.getBoundingClientRect();
+    const row = [...table.tBodies[0]!.rows].map((r) => r.getBoundingClientRect()).find((r) => r.top > head.bottom + 4 && r.bottom < area.bottom)!;
+    const sides = (y: number) => ({ left: differ([box.left + 0.5, y], [box.left + 4, y]), right: differ([box.right - 0.5, y], [box.right - 4, y]) });
+    return {
+      ...(box.top > area.top && { top: differ([box.left + box.width / 2, box.top + 0.5], [box.left + box.width / 2, box.top + 4]) }),
+      head: sides(head.top + 3),
+      row: sides(row.bottom - 3),
+    };
+  }, [picture, TABLE]);
+}
+
+for (const theme of ["light", "dark"] as const) {
+  test(`a wide table keeps its outline beside the fade, its header too: ${theme}`, async ({ openApp }) => {
+    const page = await openApp({ theme, path: `/persona/${MAIN_ID}`, viewport: { width: 1280, height: 800 }, apiOverride: chat(table(60)) });
+    const first = page.locator(TABLE).first();
+    await first.waitFor();
+    const place = (past: number, left: number) => first.evaluate(async (el, [past, left]) => {
+      const chat = el.closest("[data-chat-scroll]")!, frame = () => new Promise(requestAnimationFrame);
+      for (let i = 0; i < 4; i++) {
+        chat.scrollTop += el.getBoundingClientRect().top - chat.getBoundingClientRect().top + past!;
+        await frame();
+      }
+      el.scrollLeft = left!;
+      await frame();
+      await frame();
+    }, [past, left]);
+    const both = { left: true, right: true }, open = { left: true, right: false };
+    await place(-60, 0);
+    expect(await lines(page), "at rest, more to the right").toEqual({ top: true, head: open, row: open });
+    await place(-60, 99_999);
+    expect(await lines(page), "at rest, at its end").toEqual({ top: true, head: both, row: both });
+    await place(400, 0);
+    expect(await lines(page), "its header down the table, more to the right").toEqual({ head: open, row: open });
+    await place(400, 99_999);
+    expect(await lines(page), "its header down the table, at its end").toEqual({ head: both, row: both });
+  });
+}

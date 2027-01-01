@@ -6,10 +6,8 @@
 package nodecmd
 
 import (
-	_ "github.com/nwverse/persona/server/internal/modules/all/node" // the modules that run on the node (Provider seams)
 	// A command started in a folder that does not answer: `tool` goes on from "/", the rest goes back to the folder
 	// (internal/startdir moves it before Go's os package would wait for the folder; settle decides once os has started).
-	_ "github.com/nwverse/persona/server/internal/startdir/settle"
 
 	"context"
 	"encoding/json"
@@ -21,13 +19,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/errreport/nodeerrors"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/mcpserver"
+	_ "github.com/nwverse/persona/server/internal/modules/all/node" // the modules that run on the node (Provider seams)
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/assistant/tui"
 	"github.com/nwverse/persona/server/internal/node/machineops"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/commandport"
@@ -38,17 +39,11 @@ import (
 	"github.com/nwverse/persona/server/internal/procs"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 	"github.com/nwverse/persona/server/internal/scriptcli"
+	_ "github.com/nwverse/persona/server/internal/startdir/settle"
 	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/toolcli"
 	"github.com/nwverse/persona/server/internal/writeboundary/ossandbox"
 )
-
-func init() {
-	assistantskills.BindBuiltinCommands(func(name string) bool {
-		_, ok := commandport.LookupCommand(name)
-		return ok
-	})
-}
 
 // Build is what the program was built as (its -X flags).
 type Build struct {
@@ -130,17 +125,17 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		return true, runAgy(stop, rest)
 	case nodeclient.CodexBoundaryCommand:
 		nodeclient.RunCodexBoundary(ctx, rest, os.Stdin, os.Stdout)
-	case node.CodexHookCommand:
+	case codexhooks.Command:
 		node.RunCodexHook(ctx, rest, os.Stdin, os.Getenv)
 	case "launch": // a launcher kept in Settings › Models: its settings from the local node, then claude (docs/integrations/launchers.md)
-		ticket, rest, err := launchTicket(rest) // --ticket: a hand-off's values too (node/secretenv.go)
+		ticket, rest, err := launchTicket(rest) // --ticket: a hand-off's values too (node/secgate/secrets)
 		if err != nil || len(rest) < 1 {
 			return true, UsageError("usage: " + CommandName() + " launch [--ticket <ticket>] <launcher> [claude args…]\n       " +
 				CommandName() + " launch --ticket <ticket> -- claude [claude args…]")
 		}
 		return true, runLaunch(stop, ticket, rest[0], rest[1:]) // launch.go: bounded wait for the node, Ctrl-C ends it
-	case "assistant-tui": // an assistant conversation's interactive Claude Code, as claude -p to the node (node/assistant_tui.go)
-		os.Exit(node.AssistantTUI(rest, os.Stdin, os.Stdout, os.Stderr))
+	case "assistant-tui": // an assistant conversation's interactive Claude Code, as claude -p to the node (node/assistant/tui)
+		os.Exit(tui.AssistantTUI(node.MatchClaudeStartDialog, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "model-source": // final Codex provider attribution, after launcher expansion
 		return true, node.ModelSourceLaunch(rest)
 	case "codex-start": // a Codex launcher with the phone's first message, read from a file (node/codex_start.go)
@@ -228,15 +223,19 @@ func runNode(ctx context.Context, args []string, b Build) error {
 		case "tailcat":
 			return runNodeTailcat(ctx, args[1:])
 		case "doctor":
-			failed, err := node.DoctorCommand(ctx, args[1:], os.Stdout)
+			failed, err := doctor.RunCommand(ctx, args[1:], os.Stdout, node.DefaultDoctorOptions, node.PreflightChild)
 			if err == nil && failed {
 				os.Exit(1)
 			}
 			return err
+		case "protect":
+			return runNodeProtect(ctx, args[1:])
 		case "agy-hooks": // Persona's entries in the Antigravity CLI's hooks file (node/agyhooks.go)
 			return node.AgyHooksCommand(args[1:], os.Stdout)
 		case "jpeg-digest":
 			return jpegDigest(args[1:], os.Stdin, os.Stdout)
+		case "agy-processes": // for Antigravity's companion, when a conversation may have died at work
+			return agyProcesses(args[1:], os.Stdout)
 		case "agy-profile":
 			return runAgyProfile(ctx, args[1:], os.Stdin, os.Stdout)
 		case "agy-desktop-mcp": // Persona's scoped MCP entry in Antigravity's mcp_config.json (node/agy_desktop_mcp.go)
@@ -273,6 +272,7 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	stopSIGPIPE := handleStdioSIGPIPE()
 	defer stopSIGPIPE()
 	nodeerrors.Report(b.Version) // its error lines become error reports for the manager (internal/errreport/nodeerrors)
+	initLinuxMemoryProtection(ctx, "node", log.Printf)
 	n, err := node.New(b.Version, node.WithCodexUsageCLI(node.SystemCodexUsageCLI), bindMachineProbes, bindTelemetryRelay, bindStopLoss)
 	if err != nil {
 		return err

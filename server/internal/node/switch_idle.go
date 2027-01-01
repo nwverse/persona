@@ -6,13 +6,14 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func (n *Node) switchSourcesQuiet() bool {
-	if n.codices == nil || n.runtimes == nil || n.state == nil || n.state.isLoading() || n.sessionScope != nil ||
-		n.listIncomplete.Load() || !n.canPublishSessionList() || AssistantsBusy() {
+	if n.codexPool == nil || n.runtimes == nil || n.state == nil || n.state.IsLoading() || n.sessionScope != nil ||
+		n.inventory.Incomplete() || !n.canPublishSessionList() || AssistantsBusy() {
 		return false
 	}
 	select {
@@ -28,10 +29,8 @@ func (n *Node) switchSourcesQuiet() bool {
 		}
 	}
 	n.starts.mu.Unlock()
-	n.mu.Lock()
-	quiet := len(n.codexStarting) == 0
-	n.mu.Unlock()
-	return quiet && n.runtimes.switchPeers() != nil
+	_, starting := n.panes.View().Counts()
+	return starting == 0 && n.runtimes.switchPeers() != nil
 }
 
 // switchPeers captures the exact runtime authorities. Nil means uncertain.
@@ -49,7 +48,7 @@ func (b *runtimeRegistry) switchPeers() map[*runtimeConn]*rpc.Peer {
 		c.mu.Lock()
 		p := c.peer
 		packageOnly := c.updateOnly && !c.ready && len(c.sessions) == 0
-		ready := !c.updateOnly && c.ready && c.sessionsListed && c.hello.Caps.CheckIdle && !slices.ContainsFunc(c.sessions, proto.BlocksPlannedSwitch)
+		ready := !c.updateOnly && c.ready && c.sessionsListed && c.hello.Caps.CheckIdle && !slices.ContainsFunc(c.sessions, proto.BlocksHubSwitch)
 		c.mu.Unlock()
 		if c.superseded || (!packageOnly && !ready) || p == nil || c.quarantined() || !p.Quiescent() {
 			return nil
@@ -72,26 +71,23 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 	if err := n.refreshHostInventoryWithFailures(ctx, true, nil, &hostsCurrent); err != nil && !errors.Is(err, errNoHost) {
 		return false
 	}
-	pass := newCodexListPass()
+	pass := newListRound()
 	rows := n.sessionListIn(ctx, false, pass)
-	if ctx.Err() != nil || !hostsCurrent() || n.sessionListIncomplete(pass, false) || len(pass.refreshingHomes) > 0 || len(pass.unavailable)+len(pass.unavailableHomes) > 0 ||
-		slices.ContainsFunc(rows, proto.BlocksPlannedSwitch) {
+	if ctx.Err() != nil || !hostsCurrent() || n.sessionListIncomplete(pass, false) || pass.codex.unsettled() ||
+		slices.ContainsFunc(rows, proto.BlocksHubSwitch) {
 		return false
 	}
-	r := n.codices
-	r.mu.Lock()
-	servers := maps.Clone(r.remotes)
-	cfg := cloneCodexConfig(r.config)
-	r.mu.Unlock()
+	r := n.codexPool
+	servers, cfg := r.Connections()
 	if len(servers) != len(cfg.Servers) {
 		return false
 	}
 	for _, spec := range cfg.Servers {
 		c := servers[spec.ID]
-		if c == nil || c.spec != spec || ctx.Err() != nil {
+		if c == nil || c.Spec() != spec || ctx.Err() != nil {
 			return false
 		}
-		facts, err := c.observeUpdateThreads(ctx)
+		facts, err := (codexUpdateReader{c}).ObserveUpdateThreads(ctx)
 		if err != nil {
 			return false
 		}
@@ -105,7 +101,7 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 		if ctx.Err() != nil || n.codexHomeStalled(home) {
 			return false
 		}
-		if !n.codexHomeKnownAbsent(home) && n.codexHomeHasActiveTurn(home) {
+		if !n.codexHomeKnownAbsent(home) && n.codexPool.HomeHasActiveTurn(home) {
 			return false
 		}
 	}
@@ -115,17 +111,13 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 		return false
 	}
 	for _, peer := range peers {
-		var reply struct {
-			Idle bool `json:"idle"`
-		}
-		if ctx.Err() != nil || peer.Call(ctx, "runtime.check_idle", struct{}{}, &reply) != nil || !reply.Idle {
+		if !runtimeextras.ProbeIdle(ctx, peer) {
 			return false
 		}
 	}
 	current := b.switchPeers()
 	same := current != nil && maps.Equal(peers, current)
-	r.mu.Lock()
-	same = same && maps.Equal(servers, r.remotes) && slices.Equal(cfg.Homes, r.config.Homes) && slices.Equal(cfg.Servers, r.config.Servers)
-	r.mu.Unlock()
+	connections, now := r.Connections()
+	same = same && maps.Equal(servers, connections) && slices.Equal(cfg.Homes, now.Homes) && slices.Equal(cfg.Servers, now.Servers)
 	return same && ctx.Err() == nil && n.outsideListGen.Load() == gen && !n.sessionListIncomplete(pass, false) && n.switchSourcesQuiet() && hostsCurrent()
 }

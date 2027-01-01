@@ -5,6 +5,8 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -30,7 +33,7 @@ func newFastSettleFixture(t *testing.T, delay time.Duration) *fastSettleFixture 
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	f.ownModels = true
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.judge = `{"verdict":"done","reason":"verified"}`
 	f.mu.Lock()
 	f.hello.DoneDelayMS = delay.Milliseconds()
@@ -49,19 +52,8 @@ func newFastSettleFixture(t *testing.T, delay time.Duration) *fastSettleFixture 
 		}
 		s.supervise.mu.Unlock()
 		s.supervise.lines.Wait()
-		s.fleet.mu.Lock()
-		s.fleet.completionStopped = true
-		for tm := range s.fleet.completionTimers {
-			if tm.Stop() {
-				delete(s.fleet.completionTimers, tm)
-				s.fleet.completionRuns.Done()
-			}
-		}
-		s.fleet.mu.Unlock()
-		s.fleet.completionRuns.Wait()
-		if q := s.fleet.q.ch; q != nil {
-			close(q)
-		}
+		s.fleet.delayer.stopForTest()
+		s.fleet.delayer.runs.Wait()
 	})
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	superviseTimed(t, s, superviseTimings{gather: 50 * time.Millisecond, every: time.Hour, urgent: 50 * time.Millisecond})
@@ -97,7 +89,7 @@ func (fx *fastSettleFixture) startWorking(t *testing.T, rev int64) {
 		Status: proto.StatusWorking, State: proto.StateWorking, Rev: rev, UpdatedAt: time.Now(),
 	}
 	fx.f.setSessions("box", working)
-	fx.s.taskWorking(ctx, "box", fx.sid, startRow{Rev: rev, At: working.UpdatedAt})
+	fx.s.taskWorking(ctx, "box", fx.sid, turns.StartRow{Rev: rev, At: working.UpdatedAt})
 	synctest.Wait()
 }
 
@@ -138,7 +130,7 @@ func TestFastDoneReportSettlesBeforeDoneDelay(t *testing.T) {
 				Status: proto.StatusWorking, State: proto.StateWorking, Rev: 1, UpdatedAt: time.Now(),
 			}
 			fx.f.setSessions("box", working)
-			fx.s.setSessions("box", []proto.Session{working})
+			listRows(fx.s, "box", []proto.Session{working})
 			synctest.Wait()
 
 			// Exceed LongTurnMS so notifyFinished will emit a user push once DoneDelayMS elapses.
@@ -153,7 +145,7 @@ func TestFastDoneReportSettlesBeforeDoneDelay(t *testing.T) {
 
 			doneRow := fx.finishRow(2, "Fixed and PR merged")
 			fx.f.setSessions("box", doneRow)
-			fx.s.setSessions("box", []proto.Session{doneRow})
+			listRows(fx.s, "box", []proto.Session{doneRow})
 			synctest.Wait()
 
 			elapse(fastDoneSettleDelay - time.Millisecond)
@@ -198,9 +190,6 @@ func TestFastDoneReportSettlesBeforeDoneDelay(t *testing.T) {
 				}
 				ft.s.supervise.mu.Unlock()
 				ft.s.supervise.lines.Wait()
-				if q := ft.s.fleet.q.ch; q != nil {
-					close(q)
-				}
 			})
 			ft.f.mu.Lock()
 			ft.f.hello.DoneDelayMS = delay.Milliseconds()
@@ -248,9 +237,7 @@ func TestFastDoneReportSettlesBeforeDoneDelay(t *testing.T) {
 				return n
 			}
 			pendingCompletionTimers := func() int {
-				ft.s.fleet.mu.Lock()
-				defer ft.s.fleet.mu.Unlock()
-				return len(ft.s.fleet.completionTimers)
+				return ft.s.fleet.delayer.pendingForTest()
 			}
 
 			armedCompletionTimers := pendingCompletionTimers()
@@ -670,7 +657,7 @@ func TestFastDoneReportRejectsStaleClearedAndSpawnedSubagentReports(t *testing.T
 
 			// Simulate a late-arriving progress write carrying an older timestamp than the current stretch.
 			fx.s.noteProgress(ctx, fx.todo.ID, TaskProgress{
-				Kind: upReportDone, Text: "old turn done", At: reportAt, machine: "box", session: fx.sid,
+				Kind: supervisequeue.UpReportDone, Text: "old turn done", At: reportAt, Machine: "box", Session: fx.sid,
 			})
 			doneRow := fx.finishRow(2, "New stretch finished")
 			fx.f.setSessions("box", doneRow)
@@ -776,9 +763,9 @@ func TestFastDoneReportRejectsStaleClearedAndSpawnedSubagentReports(t *testing.T
 				t.Fatalf("spawned subagent report fast-settled parent task: %d receipts", n)
 			}
 
-			// Defense in depth: even if Progress carried upReportDone from sub-1, canFastSettleDoneReport fails closed.
+			// Defense in depth: even if Progress carried supervisequeue.UpReportDone from sub-1, canFastSettleDoneReport fails closed.
 			fx.s.noteProgress(ctx, fx.todo.ID, TaskProgress{
-				Kind: upReportDone, Text: "forced subagent done", At: time.Now().UTC(), machine: "box", session: "sub-1",
+				Kind: supervisequeue.UpReportDone, Text: "forced subagent done", At: time.Now().UTC(), Machine: "box", Session: "sub-1",
 			})
 			if fx.s.canFastSettleDoneReport(ctx, "box", "sub-1", time.Now()) {
 				t.Fatal("canFastSettleDoneReport returned true for spawned subagent with active primary")
@@ -847,7 +834,7 @@ func TestStopTaskSettleTimersCancelsBlockedCallback(t *testing.T) {
 		f := newFakeHub()
 		f.sessions["box"] = nil
 		f.ownModels = true
-		f.settings = &Settings{Timezone: "Asia/Shanghai"}
+		f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 		f.mu.Lock()
 		f.hello.DoneDelayMS = 0
 		f.mu.Unlock()
@@ -858,11 +845,6 @@ func TestStopTaskSettleTimersCancelsBlockedCallback(t *testing.T) {
 			ctxErr:  make(chan error, 1),
 		}
 		s := newServiceOnOpts(t, f, nil, Options{Hub: &hubOver{Hub: f, deviceCall: bh.deviceCall}})
-		t.Cleanup(func() {
-			if q := s.fleet.q.ch; q != nil {
-				close(q)
-			}
-		})
 		ctx := context.Background()
 		todo, err := s.newTodo(ctx, "Blocked settle", "test cancel", "conv1", "", false)
 		if err != nil {

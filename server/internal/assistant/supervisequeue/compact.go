@@ -5,6 +5,7 @@
 package supervisequeue
 
 import (
+	"cmp"
 	"slices"
 	"time"
 )
@@ -125,20 +126,9 @@ func IsSupersededTransient(kind, report string, handoff bool) bool {
 }
 
 type supersedingPoint struct {
-	seq int
-	at  time.Time
-}
-
-func newerSuperseding(cur, cand supersedingPoint) bool {
-	if !cur.at.IsZero() && !cand.at.IsZero() {
-		if cand.at.After(cur.at) {
-			return true
-		}
-		if cand.at.Before(cur.at) {
-			return false
-		}
-	}
-	return cand.seq > cur.seq
+	maxAt            time.Time
+	maxSeq           int
+	maxUntimestamped int
 }
 
 // CompactSignals deduplicates signals in chronological order by their canonical (todo, signal) key,
@@ -200,34 +190,78 @@ func CompactSignals[S any](
 		outSeq = append(outSeq, seq)
 	}
 
-	latestSup := make(map[string]supersedingPoint)
+	latestTaskSup := make(map[string]supersedingPoint)
+	latestAgentSup := make(map[[2]string]supersedingPoint)
+	recordSup := func(dst map[string]supersedingPoint, k string, seq int, at time.Time) {
+		sup, ok := dst[k]
+		if !ok {
+			sup = supersedingPoint{maxSeq: seq, maxUntimestamped: -1}
+		}
+		if seq > sup.maxSeq {
+			sup.maxSeq = seq
+		}
+		if at.IsZero() {
+			if seq > sup.maxUntimestamped {
+				sup.maxUntimestamped = seq
+			}
+		} else if sup.maxAt.IsZero() || at.After(sup.maxAt) {
+			sup.maxAt = at
+		}
+		dst[k] = sup
+	}
 	for i, m := range outMeta {
 		if m.todo == "" || !IsSuperseding(m.kind, m.report) {
 			continue
 		}
-		cand := supersedingPoint{seq: outSeq[i], at: m.at}
-		if cur, ok := latestSup[m.todo]; !ok || newerSuperseding(cur, cand) {
-			latestSup[m.todo] = cand
+		seq := outSeq[i]
+		if scope := AgentSlotScope(m.key); scope != "" {
+			key := [2]string{m.todo, scope}
+			sup, ok := latestAgentSup[key]
+			if !ok {
+				sup = supersedingPoint{maxSeq: seq, maxUntimestamped: -1}
+			}
+			if seq > sup.maxSeq {
+				sup.maxSeq = seq
+			}
+			if m.at.IsZero() {
+				if seq > sup.maxUntimestamped {
+					sup.maxUntimestamped = seq
+				}
+			} else if sup.maxAt.IsZero() || m.at.After(sup.maxAt) {
+				sup.maxAt = m.at
+			}
+			latestAgentSup[key] = sup
+			continue
 		}
+		recordSup(latestTaskSup, m.todo, seq, m.at)
 	}
-	if len(latestSup) == 0 {
+	if len(latestTaskSup) == 0 && len(latestAgentSup) == 0 {
 		return out, stats
 	}
 
+	coveredBy := func(sup supersedingPoint, m SignalMeta, seq int) bool {
+		if !m.at.IsZero() {
+			return (!sup.maxAt.IsZero() && !sup.maxAt.Before(m.at)) || sup.maxUntimestamped >= seq
+		}
+		return sup.maxSeq >= seq
+	}
 	pruned := make([]S, 0, len(out))
 	for i, m := range outMeta {
 		if m.todo != "" && IsSupersededTransient(m.kind, m.report, m.handoff) {
-			if sup, ok := latestSup[m.todo]; ok {
-				superseded := false
-				if !sup.at.IsZero() && !m.at.IsZero() {
-					superseded = !sup.at.Before(m.at)
-				} else {
-					superseded = sup.seq >= outSeq[i]
+			superseded := false
+			if sup, ok := latestTaskSup[m.todo]; ok && coveredBy(sup, m, outSeq[i]) {
+				superseded = true
+			}
+			if !superseded {
+				if scope := AgentSlotScope(m.key); scope != "" {
+					if sup, ok := latestAgentSup[[2]string{m.todo, scope}]; ok && coveredBy(sup, m, outSeq[i]) {
+						superseded = true
+					}
 				}
-				if superseded {
-					stats.prunedSuperseded++
-					continue
-				}
+			}
+			if superseded {
+				stats.prunedSuperseded++
+				continue
 			}
 		}
 		pruned = append(pruned, out[i])
@@ -250,29 +284,17 @@ func effectiveOrderTime(m QueueItemMeta) time.Time {
 }
 
 func compareBacklogItems[M any, S any](a, b indexedBacklogItem[M, S]) int {
-	ta, tb := effectiveOrderTime(a.meta), effectiveOrderTime(b.meta)
-	if !ta.IsZero() && !tb.IsZero() {
-		if c := ta.Compare(tb); c != 0 {
-			return c
-		}
+	if c := effectiveOrderTime(a.meta).Compare(effectiveOrderTime(b.meta)); c != 0 {
+		return c
 	}
-	if !a.meta.at.IsZero() && !b.meta.at.IsZero() {
-		if c := a.meta.at.Compare(b.meta.at); c != 0 {
-			return c
-		}
+	if c := a.meta.at.Compare(b.meta.at); c != 0 {
+		return c
 	}
-	switch {
-	case a.origIndex < b.origIndex:
-		return -1
-	case a.origIndex > b.origIndex:
-		return 1
-	default:
-		return 0
-	}
+	return cmp.Compare(a.origIndex, b.origIndex)
 }
 
 // CollectBacklog gathers queue[0] together with all eligible untried supervision siblings in
-// queue[1:], sorts them chronologically so frontLocked priority promotion cannot let an older
+// queue[1:], sorts them chronologically so relay.Begin's priority promotion cannot let an older
 // snapshot overwrite a newer one, compacts their signals with CompactSignals, and returns:
 //   - the compacted signal list,
 //   - snapshots of the absorbed sibling messages from queue[1:] in queue order,

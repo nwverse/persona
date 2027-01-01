@@ -91,7 +91,7 @@ export function HarnessMatrix({ gateway, current, frozen, busy, reveal, blocked,
         <p role="status" className="px-3 py-5 text-center text-meta text-ink-3">{t("ui-modelpanel.no_match")}</p>
       ) : (
         <div data-matrix-scroll className="overflow-x-auto overscroll-x-contain rounded-control border border-line [scroll-padding-left:132px] max-sm:[scroll-padding-left:104px]">
-          <table ref={grid} role="grid" aria-label={t("ui-modelpanel.matrix_label", { gateway: gateway.name })} aria-describedby={`${id}-scope`} onKeyDown={move} className="border-separate border-spacing-0 text-label">
+          <table ref={grid} role="grid" aria-label={t("ui-modelpanel.matrix_label", { gateway: gateway.name })} aria-describedby={`${id}-scope`} onKeyDown={move} className="border-separate [border-spacing:0] text-label">
             <thead>
               <tr>
                 <th scope="col" className="sticky left-0 z-[2] w-[128px] min-w-[128px] border-r border-b border-line bg-surface px-2 py-1.5 text-left align-bottom text-submeta font-normal text-ink-3 max-sm:w-[100px] max-sm:min-w-[100px]">
@@ -181,7 +181,7 @@ export function HarnessMatrix({ gateway, current, frozen, busy, reveal, blocked,
 }
 
 /** Told apart by shape, not by colour alone. */
-function Mark({ state, small }: { state: HarnessCell["state"] | "current" | "off"; small?: boolean }) {
+function Mark({ state, small }: { state: HarnessCell["state"] | "current"; small?: boolean }) {
   if (state === "current") return <Icon name="check" size={small ? 11 : 16} stroke={2.6} />;
   if (state === "ready") return <span className={cx("rounded-full border-2 border-accent", small ? "size-2.5" : "size-3.5")} />;
   if (state === "unknown") return <span className="font-medium">?</span>;

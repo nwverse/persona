@@ -56,6 +56,12 @@ func newMoreYouTrack(t *testing.T, full bool) *moreYouTrack {
 	return f
 }
 
+func (f *moreYouTrack) recordedPaths() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return strings.Join(f.paths, "\n")
+}
+
 func (f *moreYouTrack) app() *app {
 	return &app{client: newClient(f.srv.URL, testToken), receipts: newWriteStore("")}
 }
@@ -82,7 +88,7 @@ func TestLoadMoreRetainsEarlierIssues(t *testing.T) {
 	if err := wire.CheckView(result.View); err != nil {
 		t.Fatal(err)
 	}
-	if paths := strings.Join(f.paths, "\n"); !strings.Contains(paths, "%24skip=0") || !strings.Contains(paths, "%24skip=50") {
+	if paths := f.recordedPaths(); !strings.Contains(paths, "%24skip=0") || !strings.Contains(paths, "%24skip=50") {
 		t.Fatalf("skip requests: %s", paths)
 	}
 }
@@ -99,7 +105,24 @@ func TestLoadMoreStopsAtViewLimit(t *testing.T) {
 	if err := wire.CheckView(v); err != nil {
 		t.Fatal(err)
 	}
-	if paths := strings.Join(f.paths, "\n"); strings.Contains(paths, "%24skip=250") {
-		t.Fatalf("loaded past the cap: %s", paths)
+	paths := f.recordedPaths()
+	// One bounded probe at skip=250 distinguishes a real extra page from an
+	// exact 250-item result; pagination must never continue past that probe.
+	if strings.Contains(paths, "%24skip=300") {
+		t.Fatalf("loaded past the cap probe: %s", paths)
+	}
+	if n := strings.Count(paths, "%24skip=250"); n != 1 {
+		t.Fatalf("expected exactly one cap probe at skip=250, got %d: %s", n, paths)
+	}
+	disclosed := false
+	for _, sec := range v.Sections[1:] {
+		for _, item := range sec.Items {
+			if item.Type == wire.ComponentEmpty && strings.Contains(item.Title, "250") {
+				disclosed = true
+			}
+		}
+	}
+	if !disclosed {
+		t.Fatalf("expected truncation disclosure with shown count 250: %+v", v.Sections)
 	}
 }

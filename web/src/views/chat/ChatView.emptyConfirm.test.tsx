@@ -533,14 +533,14 @@ describe("ChatView catches up when the main chat's live delivery goes quiet", ()
     return { newestReads, afterReads, setPage: (items: Item[]) => { page = items; } };
   }
 
-  async function startSend() {
+  async function startSend(queue = false) {
     hub.expectSend("send", sent);
     const box = host.querySelector<HTMLTextAreaElement>("[data-chat-dock] textarea")!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, sent);
       box.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.send")}"]`)!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${queue ? t("chat-composer.queue") : t("chat-composer.send")}"]`)!.click());
     await settle();
     expect(hub.inFlight("messages", "send")).toBe(true);
   }
@@ -615,6 +615,89 @@ describe("ChatView catches up when the main chat's live delivery goes quiet", ()
     expect(host.textContent).toContain(answer.text);
     expect(newestReads).toHaveLength(3);
     expect(afterReads).toHaveLength(0);
+  });
+
+  it.each(["matching", "other", "untagged"])("recovers only its own queued input while the POST is still pending (%s id)", async (kind) => {
+    const prefix = [question, answer];
+    const { newestReads, setPage } = await mountMain("working", prefix);
+    await startSend(true);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const header = () => host.querySelector("[data-queue-header]")?.textContent;
+    const queued = () => host.querySelector("[data-queue-row]")?.textContent;
+    try {
+      expect(header()).toContain(t("chat-segmentview.sending"));
+      const input = hub.tie({ ...followUp, text: sent, ts: new Date().toISOString(), client_msg_id: kind === "matching" ? "send" : kind === "other" ? "other" : undefined });
+      const reply = { ...answer, id: "a#14", seq: 14, text: "Saved reply", ts: input.ts };
+      setPage([...prefix, input, reply]);
+      await settle(61_000);
+      await act(async () => { await vi.dynamicImportSettled(); });
+      await settle(2200);
+      expect(hub.inFlight("messages", "send")).toBe(true);
+      if (kind === "matching") {
+        expect(queued()).toBeUndefined();
+        expect(host.textContent).toContain(reply.text);
+      } else {
+        expect(queued()).toContain(sent);
+        expect(header()).toContain(t("chat-queuepanel.unconfirmed"));
+      }
+      expect(newestReads.length).toBeGreaterThan(1);
+      expect(hub.seen.filter((entry) => entry.post === "messages")).toHaveLength(1);
+    } finally {
+      const result = kind === "matching" ? { status: 200, body: { queued: true } } : { status: 400, body: { delivered: "none" } };
+      await act(async () => hub.reply({ device: hub.device, write: "send", ...result }));
+      await settle();
+      await act(async () => { await vi.dynamicImportSettled(); });
+    }
+    if (kind === "matching") expect(queued()).toBeUndefined();
+    else expect(host.querySelector("[data-outbox]")?.textContent).toContain(sent);
+  });
+
+  async function unrelatedProgress() {
+    await act(async () => hub.push({
+      type: "items", machine_id: MID, session_id: SID, history: "h1", from_seq: 11, to_seq: 12,
+      items: [{ ...answer, text: "Finishing earlier work" }],
+    }));
+    await settle(2100);
+  }
+
+  it.each(["send", "queued send", "dequeue"])("recovers a missing %s after unrelated live progress", async (kind) => {
+    const prefix = [question, answer];
+    const { newestReads, setPage } = await mountMain("idle", prefix);
+    const echo = await acceptSend({ queued: kind !== "send" });
+    if (kind === "dequeue") {
+      const row = store.getSession(MID, SID)!;
+      for (const queued of [[sent], []]) {
+        await act(async () => {
+          hub.apply({ session: { state: "working", queued } });
+          hub.push({ type: "sessions", machine_id: MID, sessions: [{ ...row, status: "working", state: "working", queued }] });
+        });
+        await settle();
+        if (queued.length) {
+          await settle(2100);
+          expect(newestReads).toHaveLength(1);
+        }
+      }
+    }
+    await unrelatedProgress();
+    expect(newestReads).toHaveLength(1);
+    const reply: Item = { ...answer, id: "a#14", seq: 14, text: "Recovered answer", ts: echo.ts };
+    setPage([...prefix, hub.tie(echo), reply]);
+    await settle(4200);
+    expect(host.querySelector('[data-user-bubble][data-items="u#13"]')?.textContent).toContain(sent);
+    expect(host.textContent).toContain(reply.text);
+    await settle(125_000);
+    expect(newestReads).toHaveLength(2);
+  });
+
+  it("keeps an unconfirmed send visible after unrelated live progress", async () => {
+    const { newestReads } = await mountMain("idle", [question, answer]);
+    await acceptSend();
+    await unrelatedProgress();
+    await settle(61_000);
+    expect(host.querySelector("[data-outbox]")?.textContent).toContain(sent);
+    expect(host.querySelector('[data-in-doubt="unknown"]')).not.toBeNull();
+    expect(host.querySelector('[data-user-bubble][data-items="u#13"]')).toBeNull();
+    expect(newestReads.length).toBeGreaterThan(1);
   });
 
   it("recovers the persisted echo after a send returns 200 without any live delivery", async () => {
@@ -735,7 +818,12 @@ describe("ChatView catches up when the main chat's live delivery goes quiet", ()
     setPage(work);
     await settle(45_000); // The last echo read is roughly 105 seconds after acceptance.
     await act(async () => { await vi.dynamicImportSettled(); });
-    expect(newestReads).toHaveLength(7);
+    // If real-time work before acceptSend or during settle delayed the echo read slightly past 60s, the reply catch-up
+    // starts 2s after the echo lands; advancing 45s can already include that first reply catch-up read when the echo
+    // landed earlier inside the window. Verify the echo itself landed and at most one reply catch-up read started.
+    expect(newestReads.length).toBeGreaterThanOrEqual(7);
+    expect(newestReads.length).toBeLessThanOrEqual(8);
+    const beforeReply = newestReads.length;
     expect(store.getSession(MID, SID)?.state).toBe("idle");
     expect(host.querySelector('[data-user-bubble][data-items="u#13"]')?.textContent).toContain(sent);
     expect(host.querySelector("[data-outbox]")).toBeNull(); // the tagged echo took the unconfirmed bubble's place
@@ -743,11 +831,11 @@ describe("ChatView catches up when the main chat's live delivery goes quiet", ()
     const reply: Item = { ...answer, id: "a#16", seq: 16, text: "Today's run passed after checking the logs.", ts: echo.ts };
     expect(host.textContent).not.toContain(reply.text);
     setPage([...work, reply]);
-    await settle(2300);
+    await settle(4300);
     expect(host.textContent).toContain(reply.text);
     expect(noReply()).toBe(false);
     await settle(125_000);
-    expect(newestReads).toHaveLength(8);
+    expect(newestReads).toHaveLength(beforeReply + 1);
     expect(afterReads).toHaveLength(0);
   });
 

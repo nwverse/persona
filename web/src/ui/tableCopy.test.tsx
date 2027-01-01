@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { createElement } from "react";
+import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Markdown } from "./Markdown";
@@ -92,14 +93,19 @@ describe("Markdown table copy button", () => {
     const doc = new DOMParser().parseFromString(html, "text/html");
     const button = doc.querySelector("button");
     expect(button?.getAttribute("aria-label")).toBe("复制表格");
-    // it shows with the cap it sits on (audit item 77): on hover, and while the button has the keyboard's focus, not
-    // after a click (a clicked button keeps the focus, and the cap would stay over the header taking no clicks)
+    // it shows with the cap it sits on (audit item 77), by the rules in table-tools.css: while the mouse is on the header
+    // row or on it, and while anything in the table has the keyboard's focus, not after a click (a clicked button keeps
+    // the focus, and the cap would stay over the header taking no clicks)
     const cap = button?.closest("[data-table-copy]");
     expect(cap?.className).toContain("opacity-0");
-    expect(cap?.className).toContain("group-hover/table:opacity-100");
-    expect(cap?.className).toContain("has-[:focus-visible]:opacity-100");
-    expect(cap?.className).not.toContain("focus-within");
-    expect(button?.className).toContain("focus-visible:pointer-events-auto");
+    expect(cap?.className).not.toContain("hover/table");
+    expect(cap?.className).not.toContain("focus");
+    const css = readFileSync("src/ui/table-tools.css", "utf8");
+    for (const when of [":has(> table > thead:hover)", ":has(:focus-visible)"]) {
+      expect(css).toContain(`.md-table${when} > [data-table-copy]`);
+      expect(css).toContain(`.md-table${when} > [data-table-copy] > button`);
+    }
+    expect(css).not.toContain("focus-within");
     expect(doc.querySelector("table button")).toBeNull();
   });
 

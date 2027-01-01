@@ -223,8 +223,13 @@ describe("sidebar conversation subtask status indicators", () => {
     expect(badge).not.toBeNull();
     expect(badge!.getAttribute("data-subtask-badge")).toBe("starting");
     expect(badge!.textContent).toBe("1");
-    expect(badge!.className).toContain("bg-orange-tint");
-    expect(badge!.className).toContain("text-orange");
+    expect(badge!.className).toContain("bg-field");
+    expect(badge!.className).toContain("text-ink-2");
+    expect(badge!.getAttribute("role")).toBe("group");
+    expect(badge!.getAttribute("aria-label")).toBe(t("sidebar.subtask_starting_count", { count: 1 }));
+    expect(badge!.getAttribute("title")).toBeNull();
+    expect(badge!.className).not.toContain("bg-orange-tint");
+    expect(badge!.className).not.toContain("text-orange");
 
     // Idle sibling stays a quiet gray dot with no badge.
     expect(statusMark("idle-dir").getAttribute("data-state")).toBe("idle");
@@ -264,9 +269,11 @@ describe("sidebar conversation subtask status indicators", () => {
 
     await renderSidebar("ux-dir");
 
-    // 2 running + 1 starting => spinning orange arc + count 3.
-    expect(statusMark("ux-dir").getAttribute("data-shape")).toBe("arc");
-    expect(statusMark("ux-dir").getAttribute("data-state")).toBe("working");
+    // 2 running + 1 starting => neutral breathing activity pulse (subtaskRunning) + count 3.
+    expect(statusMark("ux-dir").getAttribute("data-shape")).toBe("bg");
+    expect(statusMark("ux-dir").getAttribute("data-state")).toBe("bg_working");
+    expect(statusMark("ux-dir").getAttribute("style")).toContain("var(--ink-2)");
+    expect(statusMark("ux-dir").getAttribute("aria-label")).toBe(t("lib-state-labels.background"));
     expect(subtaskBadge("ux-dir")?.getAttribute("data-subtask-badge")).toBe("running");
     expect(subtaskBadge("ux-dir")?.textContent).toBe("3");
 
@@ -420,6 +427,89 @@ describe("sidebar conversation subtask status indicators", () => {
     expect(hoverCard()).toBeNull();
   });
 
+  it("shows a structured tooltip for running and deferred badges on hover/focus and opens the list on click", async () => {
+    todos = [
+      { id: "t-1", title: "任务一", origin: "ux-dir", plan_id: "p1", created_at: AT, updated_at: AT, view: { phase: "working", section: "working", reason: "starting", rank: 0 } },
+      { id: "t-2", title: "任务二", origin: "ux-dir", plan_id: "p1", created_at: AT, updated_at: AT, agents: [{ machine_id: "mac", session_id: "s-2", linked_at: AT }] },
+      { id: "t-3", title: "任务三", origin: "ux-dir", plan_id: "p1", created_at: AT, updated_at: AT, agents: [{ machine_id: "mac", session_id: "s-3", linked_at: AT }] },
+      { id: "t-wait", title: "周报摘要整理", origin: "ux-dir", created_at: AT, updated_at: AT, ask: { outcome: "decide", verdict: "Pick later", asked_at: AT, for_briefing: true } as Todo["ask"], view: { phase: "needs_you", section: "needs_you", reason: "can_wait", can_wait: true, rank: 0 } },
+    ];
+    agentSessions = [
+      { machine_id: "mac", session_id: "s-2", title: "Worker 2", cwd: "/work", status: "working", state: "working" },
+      { machine_id: "mac", session_id: "s-3", title: "Worker 3", cwd: "/work", status: "working", state: "working" },
+    ];
+    tree.directions[1] = {
+      id: "ux-dir",
+      name: "Persona 体验优化方向",
+      counts: { working: 3, needs_you: 0, stuck: 0, review: 0, can_wait: 1 },
+      running: true,
+      tasks: [
+        { id: "t-1", title: "任务一", state: "working", agents: [] },
+        { id: "t-2", title: "任务二", state: "working", agents: [{ machine_id: "mac", session_id: "s-2", title: "Worker 2", state: "working" }] },
+        { id: "t-3", title: "任务三", state: "working", agents: [{ machine_id: "mac", session_id: "s-3", title: "Worker 3", state: "working" }] },
+      ],
+      deferred_tasks: [{ id: "t-wait", title: "周报摘要整理" }],
+    };
+    const { takeRunningTrayRequest } = await import("../lib/direct-waiting");
+    await renderSidebar("ux-dir");
+    const running = rowLink("ux-dir").querySelector<HTMLElement>('[data-subtask-badge="running"]')!;
+    const deferred = rowLink("ux-dir").querySelector<HTMLElement>('[data-subtask-badge="deferred"]')!;
+    expect(running).not.toBeNull();
+    expect(deferred).not.toBeNull();
+    expect(running.getAttribute("role")).toBe("group");
+    expect(deferred.getAttribute("role")).toBe("group");
+    expect(deferred.getAttribute("aria-label")).toBe(`${t("assistant-tasks.tray_can_wait")} 1`);
+    expect(deferred.getAttribute("title")).toBeNull();
+    expect(deferred.textContent).toBe("1");
+
+    // Hover waits 250 ms before showing the structured running list.
+    act(() => running.dispatchEvent(new PointerEvent("pointerover", { pointerType: "mouse", bubbles: true, relatedTarget: document.body })));
+    expect(document.querySelector("[data-subtask-tooltip]")).toBeNull();
+    await act(async () => { vi.advanceTimersByTime(250); });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const tip = document.querySelector<HTMLElement>('[data-subtask-tooltip="running"]')!;
+    expect(tip).not.toBeNull();
+    expect(tip.getAttribute("role")).toBe("tooltip");
+    expect(running.getAttribute("aria-describedby")).toBe(tip.id);
+    expect(tip.textContent).toContain(t("sidebar.subtask_tip_running_title"));
+    expect(tip.querySelectorAll("[data-tooltip-row]")).toHaveLength(3);
+    expect([...tip.querySelectorAll("[data-tooltip-row]")].every((row) => !row.hasAttribute("tabindex"))).toBe(true);
+    expect(tip.querySelector("[data-tooltip-action]")?.getAttribute("tabindex")).toBe("0");
+    expect(tip.textContent).toContain("任务一");
+    expect(tip.textContent).toContain(t("sidebar.subtask_starting"));
+    expect(tip.textContent).toContain(t("sidebar.subtask_tip_running"));
+    expect(tip.querySelector('[data-shape="ring"][data-state="starting"]')).not.toBeNull();
+    expect(document.querySelector("[data-sidebar-row-hover-card]")).toBeNull();
+
+    // Leaving the badge closes after the grace delay; keyboard focus opens at once.
+    act(() => running.dispatchEvent(new PointerEvent("pointerout", { pointerType: "mouse", bubbles: true, relatedTarget: document.body })));
+    await act(async () => { vi.advanceTimersByTime(150); });
+    expect(document.querySelector("[data-subtask-tooltip]")).toBeNull();
+    act(() => running.focus());
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(document.querySelector('[data-subtask-tooltip="running"]')).not.toBeNull();
+    // Escape closes and keeps focus on the badge.
+    act(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    expect(document.querySelector("[data-subtask-tooltip]")).toBeNull();
+    expect(document.activeElement).toBe(running);
+
+    // The deferred badge reuses the same tooltip with its briefing note and rows.
+    act(() => deferred.focus());
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const deferredTip = document.querySelector<HTMLElement>('[data-subtask-tooltip="deferred"]')!;
+    expect(deferredTip).not.toBeNull();
+    expect(deferredTip.textContent).toContain(t("sidebar.subtask_tip_deferred_title"));
+    expect(deferredTip.textContent).toContain(t("sidebar.subtask_tip_deferred_note"));
+    expect(deferredTip.textContent).toContain("周报摘要整理");
+    act(() => deferred.click());
+    expect(takeRunningTrayRequest("ux-dir")).toBe(false);
+
+    // Clicking the running badge navigates to its conversation and opens its progress panel.
+    vi.mocked(fetch).mockClear();
+    act(() => running.click());
+    expect(takeRunningTrayRequest("ux-dir")).toBe(true);
+  });
+
   it("keeps counts isolated per conversation when switching routes and formats badges across locales", async () => {
     todos = [
       {
@@ -479,5 +569,103 @@ describe("sidebar conversation subtask status indicators", () => {
     ));
     await flush();
     expect(subtaskBadge("iter-dir")?.textContent).toBe("対応待ち 1");
+  });
+
+  it("renders idle dot instead of working spinner for partial-load idle/not_started and background_waiting directions (#50532)", async () => {
+    todos = [
+      {
+        id: "t-idle-sched",
+        title: "Follow up tomorrow",
+        origin: "idle-dir",
+        direction_id: "idle-dir",
+        phase: "idle",
+        idle: { reason: "not_started" },
+        created_at: AT,
+        updated_at: AT,
+      },
+      {
+        id: "t-bg-wait",
+        title: "Waiting on background command",
+        origin: "iter-dir",
+        direction_id: "iter-dir",
+        view: { phase: "working", section: "working", reason: "background", rank: 0 },
+        agents: [{ machine_id: "mac", session_id: "s-bg-wait", linked_at: AT }],
+        created_at: AT,
+        updated_at: AT,
+      },
+    ];
+    agentSessions = [
+      {
+        machine_id: "mac",
+        session_id: "s-bg-wait",
+        title: "Background waiter",
+        cwd: "/work",
+        status: "working",
+        state: "working",
+        background_working: true,
+        background_waiting: true,
+      },
+    ];
+    tree.directions[2] = {
+      id: "iter-dir",
+      name: "Persona 迭代",
+      counts: { working: 1, needs_you: 0, stuck: 0, review: 0 },
+      running: true,
+      tasks: [{
+        id: "t-bg-wait",
+        title: "Waiting on background command",
+        state: "working",
+        agents: [{ machine_id: "mac", session_id: "s-bg-wait", title: "Background waiter", state: "working" }],
+      }],
+    };
+    tree.directions[3] = {
+      id: "idle-dir",
+      name: "支持 mrap 下载",
+      counts: { working: 1, needs_you: 0, stuck: 0, review: 1, user_check: 1 },
+      running: true,
+      tasks: [
+        { id: "t-idle-sched", title: "Follow up tomorrow", state: "working", agents: [] },
+        { id: "t-review-unloaded", title: "Old review task", state: "review", agents: [] },
+      ],
+    };
+
+    await renderSidebar("idle-dir");
+
+    expect(statusMark("idle-dir").getAttribute("data-shape")).toBe("dot");
+    expect(statusMark("idle-dir").getAttribute("data-state")).toBe("idle");
+    expect(subtaskBadge("idle-dir")?.getAttribute("data-subtask-badge")).toBe("user_check");
+
+    expect(statusMark("iter-dir").getAttribute("data-shape")).toBe("dot");
+    expect(statusMark("iter-dir").getAttribute("data-state")).toBe("idle");
+    expect(subtaskBadge("iter-dir")).toBeNull();
+  });
+
+  it("clears classic tree standalone pure-waiting session spinner when node.running is false (#50532)", async () => {
+    agentSessions = [
+      {
+        machine_id: "mac",
+        session_id: "s-standalone-wait",
+        title: "Standalone waiter",
+        cwd: "/work",
+        status: "working",
+        state: "working",
+        background_working: true,
+        background_waiting: true,
+      },
+    ];
+    tree.directions[3] = {
+      id: "idle-dir",
+      name: "支持 mrap 下载",
+      counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
+      running: false,
+      tasks: [],
+      sessions: [{ machine_id: "mac", session_id: "s-standalone-wait", title: "Standalone waiter", source: "owner", state: "working" }],
+    };
+
+    await renderSidebar("idle-dir");
+
+    expect(statusMark("idle-dir").getAttribute("data-shape")).toBe("dot");
+    expect(statusMark("idle-dir").getAttribute("data-state")).toBe("idle");
+    expect(subtaskBadge("idle-dir")).toBeNull();
   });
 });

@@ -9,14 +9,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import persona.core.contracts.SessionKey
 import persona.core.domain.sort.canSend
+import persona.core.hub.HubDictationConfig
 import persona.spacepro.photo.PhotoMessage
 import persona.spacepro.photo.SendGate
 import persona.spacepro.platform.LaunchActivity
 import persona.spacepro.ui.SpatialDictationHold
-import persona.spacepro.voice.HubDictationConfig
+import persona.spacepro.voice.BargeInController
+import persona.spacepro.voice.MicSituation
 import persona.spacepro.voice.ImeVoiceTriggerOutcome
 import persona.spacepro.voice.PicoImeVoiceBridge
 import persona.spacepro.voice.SpaceProVoiceEngine
+import persona.spacepro.voice.defaultMicSituation
 
 internal sealed interface CockpitDictationShortcutAction {
     data class Start(val sessionKey: SessionKey) : CockpitDictationShortcutAction
@@ -88,6 +91,10 @@ internal class SpatialDictationCoordinator(
     private val onInterruptSession: (SessionKey) -> Unit,
     private val onDictationReleasedLocked: (SessionKey) -> Unit = {},
     private val onComposerDraftMutatedLocked: (SessionKey, String) -> Unit = { _, _ -> },
+    /** Something the user said, as opposed to a prompt button: it may answer a card or be a local command first. */
+    private val onVoiceUtterance: (String, Long?) -> Boolean = onDispatchVoicePrompt,
+    private val micSituationProvider: (Context) -> MicSituation = ::defaultMicSituation,
+    private val bargeIn: BargeInController? = null,
 ) {
     private val _voiceMeter = MutableStateFlow(VoiceMeterFrame.Silent)
     val voiceMeter: StateFlow<VoiceMeterFrame> = _voiceMeter.asStateFlow()
@@ -137,9 +144,11 @@ internal class SpatialDictationCoordinator(
                     }
                 }
                 if (sendGen != null) {
-                    val _ = onDispatchVoicePrompt(transcript, sendGen)
+                    val _ = onVoiceUtterance(transcript, sendGen)
                 }
             },
+            micSituationProvider = micSituationProvider,
+            bargeIn = bargeIn,
         )
     }
 
@@ -174,7 +183,11 @@ internal class SpatialDictationCoordinator(
                     if (nextVoice.stateSeq > lastAppliedVoiceStateSeq) {
                         lastAppliedVoiceStateSeq = nextVoice.stateSeq
                     }
-                    state.update { current -> current.withVoiceCapture(nextVoice) }
+                    state.update { current ->
+                        val recipient = current.voiceState.takeIf { it.captureToken == incomingToken }?.orbRecipient
+                            ?: current.activeAssistantSession?.key
+                        current.withVoiceCapture(nextVoice.copy(orbRecipient = recipient))
+                    }
                 }
             }
             return
@@ -499,6 +512,17 @@ internal class SpatialDictationCoordinator(
         }
     }
 
+    /** A completed orb recording can outlive its window. A new mic start must not erase it. */
+    private fun preserveOrbReviewLocked(): Boolean {
+        if (activeCaptureIsInline || activeDictationToken == 0L) return false
+        val voice = state.value.voiceState
+        if (voice.captureToken != activeDictationToken || voice.isListening ||
+            (voice.status != VoiceCaptureStatus.Processing && voice.activeTranscript.isBlank())
+        ) return false
+        state.update { it.copy(bannerNotice = ORB_REVIEW_PENDING_NOTICE) }
+        return true
+    }
+
     fun startInlineDictation(
         context: Context,
         sessionKey: SessionKey,
@@ -523,6 +547,7 @@ internal class SpatialDictationCoordinator(
                 ) {
                     return@synchronized
                 }
+                if (preserveOrbReviewLocked()) return@synchronized
                 val existingDraft = state.value.drafts[sessionKey].orEmpty()
                 priorCutoff = nextDictationToken
                 clearLockStateLocked()
@@ -789,6 +814,15 @@ internal class SpatialDictationCoordinator(
     }
 
     fun startVoiceListening(context: Context, canStartLocked: (() -> Boolean)? = null) {
+        val _ = tryStartVoiceListening(context, canStartLocked = canStartLocked)
+    }
+
+    /** Whether this call now owns the microphone session; false when inline dictation or a newer start holds it. */
+    fun tryStartVoiceListening(
+        context: Context,
+        handsFreeAutoStop: Boolean = false,
+        canStartLocked: (() -> Boolean)? = null,
+    ): Boolean {
         val hubGen = currentHubGen()
         var priorCutoff = 0L
         var mintedToken = 0L
@@ -805,6 +839,7 @@ internal class SpatialDictationCoordinator(
                 ) {
                     return@synchronized
                 }
+                if (preserveOrbReviewLocked()) return@synchronized
                 priorCutoff = nextDictationToken
                 clearLockStateLocked()
                 nextDictationToken += 1L
@@ -820,14 +855,16 @@ internal class SpatialDictationCoordinator(
                 mintedToken = nextTok
                 mintedPermissionRequestId = nextReqId
                 state.update { current ->
-                    current.withVoiceCapture(VoiceOrbState()).copy(
+                    current.withVoiceCapture(
+                        VoiceOrbState(captureToken = nextTok, orbRecipient = current.activeAssistantSession?.key),
+                    ).copy(
                         activeDictationSessionKey = null,
                         activeDictationOwner = null,
                     )
                 }
             }
         }
-        if (!staged || mintedToken == 0L) return
+        if (!staged || mintedToken == 0L) return false
         val app = context.applicationContext
         setAppContext(app)
         if (priorCutoff > 0L) {
@@ -841,20 +878,23 @@ internal class SpatialDictationCoordinator(
                     activeDictationToken == token && !activeCaptureIsInline
                 }
         }
-        if (!tokenStillValid()) return
+        if (!tokenStillValid()) return false
         voiceEngine.start(
             context = app,
             languageTag = state.value.selectedLanguageTag,
             captureToken = token,
             permissionRequestId = permReqId,
             isStillValid = tokenStillValid,
+            handsFreeAutoStop = handsFreeAutoStop,
         )
         if (!tokenStillValid()) {
             voiceEngine.cancelIfToken(token, clearFinalTranscript = true)
+            return false
         }
+        return true
     }
 
-    fun stopVoiceListening(autoSend: Boolean = false) {
+    fun stopVoiceListening(autoSend: Boolean = false, expectedOrbToken: Long? = null) {
         val orbToken: Long
         val cancelUnstarted: Boolean
         synchronized(dictationLock) {
@@ -865,8 +905,10 @@ internal class SpatialDictationCoordinator(
                 return
             }
             orbToken = activeDictationToken.takeIf { it > 0L } ?: return
+            if (expectedOrbToken != null && (orbToken != expectedOrbToken || !state.value.voiceState.isListening)) return
             val established = state.value.voiceState.isListening ||
                 state.value.voiceState.status == VoiceCaptureStatus.Processing
+            if (!established && state.value.voiceState.activeTranscript.isNotBlank()) return
             cancelUnstarted = !established
             if (cancelUnstarted) {
                 activeDictationToken = 0L
@@ -901,6 +943,7 @@ internal class SpatialDictationCoordinator(
             toggleVoiceListening(ctx)
         } else {
             synchronized(dictationLock) {
+                if (activeCaptureIsInline || preserveOrbReviewLocked()) return
                 state.update { current ->
                     current.withVoiceCapture(
                         current.voiceState.copy(
@@ -1202,6 +1245,13 @@ internal class SpatialDictationCoordinator(
         }
     }
 
+    /** Caller holds the hub lock, so the target cannot change or start another capture before submission. */
+    fun ownsOrbReviewLocked(review: SpatialOrbPanel): Boolean = synchronized(dictationLock) {
+        review.canSend && !activeCaptureIsInline && activeDictationSessionKeyLocked == null &&
+            activeDictationToken == review.voice.captureToken && activeDictationHubGen == review.hubGeneration &&
+            state.value.toSpatialOrbPanel() == review
+    }
+
     fun sendVoiceTranscript() {
         val liveGen = currentHubGen()
         val (transcript, sendGen, capturedToken, staleHub) = synchronized(dictationLock) {
@@ -1228,7 +1278,7 @@ internal class SpatialDictationCoordinator(
         }
         voiceEngine.cancelIfToken(capturedToken, clearFinalTranscript = true)
         if (staleHub || transcript.isEmpty()) return
-        val _ = onDispatchVoicePrompt(transcript, sendGen)
+        val _ = onVoiceUtterance(transcript, sendGen)
     }
 
     fun interruptVoiceOrAssistant() {
@@ -1237,9 +1287,12 @@ internal class SpatialDictationCoordinator(
         onInterruptSession(assistantKey)
     }
 
-    private fun cancelOrbVoiceListeningOnly() {
+    /** Ends an Orb or push-to-talk capture; inline dictation in a conversation is never touched. */
+    fun cancelOrbVoiceListeningOnly(expectedToken: Long? = null) {
         val capturedToken = synchronized(dictationLock) {
-            if (activeCaptureIsInline || activeDictationToken == 0L) return
+            if (activeCaptureIsInline || activeDictationToken == 0L ||
+                (expectedToken != null && activeDictationToken != expectedToken)
+            ) return
             val tok = activeDictationToken
             clearLockStateLocked()
             state.update { it.withVoiceCapture(VoiceOrbState()) }
@@ -1250,6 +1303,9 @@ internal class SpatialDictationCoordinator(
 
     fun dispatchQuickVoicePrompt(prompt: String) {
         val liveGen = currentHubGen()
+        synchronized(dictationLock) {
+            if (preserveOrbReviewLocked()) return
+        }
         cancelOrbVoiceListeningOnly()
         val _ = onDispatchVoicePrompt(prompt, liveGen)
     }

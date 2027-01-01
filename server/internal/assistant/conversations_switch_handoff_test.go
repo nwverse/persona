@@ -5,14 +5,15 @@ package assistant
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
-	"testing"
-
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
 )
 
 // Idle acceptance preserves the handoff for exactly one subsequent message (#14488).
@@ -65,7 +66,7 @@ func checkNextHandoff(t *testing.T, r *conversationSwitchTestRig) {
 			t.Fatal(err)
 		}
 		waitFor(t, "message on the target", func() bool {
-			r.s.logicalSweep(ctx)
+			r.s.logicalHistory().LogicalSweep(ctx)
 			return len(to("prepared-chat-1")) == i+1
 		})
 		sent := to("prepared-chat-1")[i]
@@ -83,8 +84,10 @@ func TestConversationSwitchFeishuHandoff(t *testing.T) {
 	needsLarkLayer(t)
 	r, ctx := newConversationSwitchTestRig(t), t.Context()
 	s, f := r.s, r.f
+	var ahead atomic.Int64 // how far the channels' clock is past the real one
+	s.setChannelTestClock(func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) })
 	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gateway", Agent: "codex", BaseURL: "https://gateway.example/v1", Model: "gpt"}})
-	h := larkHost{s: s}
+	h := larkHost{channelData: channelData{s: s}}
 	target := botTarget{Kind: targetPersona, MachineID: "server", SessionID: "fresh-chat"}
 	q := assistantwire.ChatModelSwitchReq{Target: target, MessageID: "change", Patch: assistantwire.ChatModelPatch{Runtime: "codex", Channel: "gateway", Model: "gpt"}}
 	busy := q
@@ -124,6 +127,7 @@ func TestConversationSwitchFeishuHandoff(t *testing.T) {
 	history := historyRuntime{history: "new", items: []proto.Item{{ID: "u", Seq: 1, Role: "user", Kind: proto.KindText, ClientMsgID: msg, Text: "question text"}, {ID: "a", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "answer text"}}}
 	f.answerNode(DeviceSessionItems, history.page)
 	f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) { return map[string]string{"message_id": "posted"}, nil })
+	ahead.Store(int64(channel.QuietGrace)) // a turn never seen working is read only after it
 	waitFor(t, "Feishu answer", func() bool {
 		s.checkChannelRun("fb_question")
 		for _, post := range f.appParams(AppFeishu, FeishuPost) {

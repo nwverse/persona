@@ -41,6 +41,7 @@ type launcherMeta struct {
 	Shell    string    `json:"shell,omitempty"`
 	RCFile   string    `json:"rc_file,omitempty"`
 	SyncedAt time.Time `json:"synced_at"`
+	Partial  bool      `json:"partial,omitempty"`
 }
 
 // LauncherSync is how one machine's launchers came in this time, for Settings › Model providers (docs/integrations/launchers.md, “Sync state”):
@@ -85,11 +86,6 @@ type StoredLauncher struct {
 	// ChannelAlias is the channel the launcher is an alias of (execution_channels.go): made on every read, never
 	// stored.
 	ChannelAlias string `json:"-"`
-	// Harnesses are the other harnesses turned on for this launcher's gateway (launcher_harnesses.go); an older hub
-	// ignores them and runs the launcher as before.
-	Harnesses []launcherHarness `json:"harnesses,omitempty"`
-	// HarnessOf is the launcher this one is a harness of: made on every read, never stored.
-	HarnessOf string `json:"-"`
 }
 
 // LauncherView is one launcher for the app: where it comes from, which machines have it; never the key.
@@ -140,10 +136,13 @@ type LauncherView struct {
 	HeaderNames   []string `json:"header_names,omitempty"`
 	HasEnv        bool     `json:"has_env,omitempty"` // never the environment itself
 	Proxy         string   `json:"proxy,omitempty"`
+	ProxyMasked   bool     `json:"proxy_masked,omitempty"`
 	NoProxy       string   `json:"no_proxy,omitempty"`
 	TimeoutMS     int      `json:"timeout_ms,omitempty"`
 	CompactWindow int      `json:"compact_window,omitempty"`
 	MaxContext    int      `json:"max_context,omitempty"`
+
+	CodexProvider proto.CodexProviderOptions `json:"codex_provider,omitzero"`
 	// DisableOneMillionSuffix is the provider's capability choice: its gateway catalog names bare model IDs and does
 	// not route the "[1m]" name marker, so the node must not append it (the window still goes as numeric env).
 	DisableOneMillionSuffix bool   `json:"disable_one_million_suffix,omitempty"`
@@ -154,8 +153,6 @@ type LauncherView struct {
 	// "Launchers are aliases"): clients show it read-only and edit it through the channel, as the launcher routes
 	// refuse to change it on its own (err_alias_read_only). Empty for a launcher of its own.
 	Channel string `json:"channel,omitempty"`
-	// HarnessOf (managed, read-only) is the launcher whose gateway this one runs another harness on.
-	HarnessOf string `json:"harness_of,omitempty"`
 	// Local and Program (managed): the computer's own CLI and the program it runs (proto.ManagedLauncher).
 	Local   bool   `json:"local,omitempty"`
 	Program string `json:"program,omitempty"`
@@ -206,11 +203,12 @@ func PickerSlack() time.Duration { return max(LauncherSyncTimeout/10, pickerSlac
 func launcherView(l StoredLauncher) LauncherView {
 	v := LauncherView{Kind: l.Kind, Agent: l.Agent, API: l.API, Name: l.Name, Fallbacks: l.Fallbacks, DisplayName: l.DisplayName, Source: "persona", BaseURL: l.BaseURL, Model: l.Model, SmallModel: l.SmallModel,
 		SubagentModel: l.SubagentModel, CustomModel: l.CustomModel, CustomModelName: l.CustomModelName,
-		CustomModelDescription: l.CustomModelDescription, Args: l.Args, HasKey: l.KeySealed != "", Auth: l.Auth,
+		CustomModelDescription: l.CustomModelDescription, Args: l.Args, CodexProvider: l.CodexProvider, HasKey: l.KeySealed != "", Auth: l.Auth,
 		Models: l.Models, OpusModel: l.OpusModel, SonnetModel: l.SonnetModel, HaikuModel: l.HaikuModel, FableModel: l.FableModel,
-		SubagentForce: l.SubagentForce, HasHeaders: l.HeadersSealed != "", HasEnv: l.EnvSealed != "", Proxy: l.Proxy, NoProxy: l.NoProxy, TimeoutMS: l.TimeoutMS,
+		SubagentForce: l.SubagentForce, HasHeaders: l.HeadersSealed != "", HasEnv: l.EnvSealed != "", Proxy: safeProxyForView(l.Proxy),
+		ProxyMasked: l.Proxy != safeProxyForView(l.Proxy), NoProxy: l.NoProxy, TimeoutMS: l.TimeoutMS,
 		CompactWindow: l.CompactWindow, MaxContext: l.MaxContext, DisableOneMillionSuffix: l.DisableOneMillionSuffix, Effort: l.Effort, Origin: l.Source,
-		Channel: l.ChannelAlias, Local: l.Local, Program: l.Program, HarnessOf: l.HarnessOf,
+		Channel: l.ChannelAlias, Local: l.Local, Program: l.Program,
 		Share: l.share(), ScopeMachines: l.ScopeMachines, RemoteBaseURL: l.RemoteBaseURL, MachineBaseURLs: l.MachineBaseURLs, Delivery: l.delivery(), OwnService: l.ownService(), LegacyScope: l.Share == "",
 		Pi: l.PiAPI() != "" && l.share() != ShareNone, ViaMachine: l.ViaMachine, keySealed: l.KeySealed}
 	if l.Kind == proto.KindFallback {
@@ -342,6 +340,9 @@ var errManagedLaunchersRead = errors.New("managed provider configuration unavail
 // errChannelsRead: the managed channels, whose aliases are managed launchers too, could not be read.
 var errChannelsRead = errors.New("managed channels unavailable")
 
+// errRuntimeCapsRead: assistant.execution's custom runtimes, which make some channel aliases, could not be read.
+var errRuntimeCapsRead = errors.New("runtime capabilities unavailable")
+
 // ReadStoredLaunchers preserves every raw sealed record for mutation decisions. A missing setting is empty;
 // storage and JSON failures abort the operation. Decryption belongs to consumers that need credentials,
 // so an explicitly replaced or removed corrupt credential remains repairable.
@@ -362,7 +363,11 @@ func (c *Component) ReadStoredLaunchers(ctx context.Context) (list []StoredLaunc
 	if !ok {
 		return nil, errChannelsRead
 	}
-	return WithChannelAliases(list, catalog, c.RuntimeCaps(ctx)), nil
+	caps, ok := c.runtimeCapsKnown(ctx)
+	if !ok {
+		return nil, errRuntimeCapsRead
+	}
+	return WithChannelAliases(list, catalog, caps), nil
 }
 
 // readHiddenLaunchers reads launchers.hidden from the store itself (never a request's memo) for a change to it, made

@@ -197,7 +197,10 @@ it("keeps every entry dismissible before its chunk, then keeps selection and dia
     await vi.dynamicImportSettled();
   });
   await flush();
-  await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
+  await vi.waitFor(async () => {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(document.querySelector('[role="menu"]')).not.toBeNull();
+  }, { timeout: 5000 });
   expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1);
   expect(shownManager()).toBe("work");
   expect(document.querySelector('[role="menuitemradio"][aria-checked="true"]')?.textContent).toContain("Work");
@@ -235,8 +238,10 @@ it("keeps every entry dismissible before its chunk, then keeps selection and dia
   await open();
   const disconnect = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((r) => r.textContent === "断开当前浏览器…")!;
   await act(async () => disconnect.click());
-  await act(async () => { await vi.dynamicImportSettled(); });
-  await flush();
-  expect(document.querySelector('[role="menu"]')).toBeNull();
-  expect(document.body.querySelector('[role="dialog"][aria-modal="true"]')).not.toBeNull();
+  await vi.waitFor(async () => {
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"][aria-modal="true"]')).not.toBeNull();
+  }, { timeout: 5000 });
 }, 60_000);

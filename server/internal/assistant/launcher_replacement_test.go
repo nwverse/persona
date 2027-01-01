@@ -5,12 +5,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestRetryLaunchersPriorityAndTaskTypeGuard(t *testing.T) {
@@ -26,7 +26,7 @@ func TestRetryLaunchersPriorityAndTaskTypeGuard(t *testing.T) {
 			{Name: "cx", Agent: "codex", Source: "zshrc"},
 			{Name: "work", Agent: "claude", Source: "zshrc"},
 			{Name: "work2", Agent: "claude", Source: "zshrc"},
-			{Name: "agy", Agent: "agy", Source: proto.HostAgy},
+			{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
 		}
 		f.hello.Agents.LauncherHealth.Enabled = new(true)
 		// What agy runs when a start names no model, as a retry's alternative does: its quota failures name it (#19402).
@@ -126,7 +126,7 @@ func TestTierPickAutoSwitchAndMetadataAlignment(t *testing.T) {
 		f.launcherList = []proto.Launcher{
 			{Name: "codex", Agent: "codex", Source: "zshrc"},
 			{Name: "claude", Agent: "claude", Source: "zshrc"},
-			{Name: "agy", Agent: "agy", Source: proto.HostAgy},
+			{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
 		}
 		s := newTestService(t, f)
 		d := newFleetDevs()
@@ -180,7 +180,7 @@ func TestTierPickAutoSwitchAndMetadataAlignment(t *testing.T) {
 		}
 
 		// Metadata views (start-defaults candidateSource and New Agent pickerTiers) agree on agy.
-		cands, err := s.candidateSource().candidates(ctx, "server", []string{"dev"})
+		cands, err := s.candidateSource().StartCandidates(ctx, "server", []string{"dev"})
 		if err != nil || !cands["dev"].Available || cands["dev"].Launcher != "agy" {
 			t.Fatalf("candidateSource = %+v (%v), want agy", cands, err)
 		}
@@ -217,7 +217,7 @@ func TestTierPickAutoSwitchAndMetadataAlignment(t *testing.T) {
 
 		// Health failure on agy also aligns pickTierCandidate and metadata to claude.
 		s.models().RecordHealth(ctx, "server", "agy", models.HealthResult{Agent: "agy", Model: "agy-default", Err: "API Error: Individual quota reached. Resets in 24h.", Source: models.HealthSourceCheck})
-		cands, err := s.candidateSource().candidates(ctx, "server", []string{"dev"})
+		cands, err := s.candidateSource().StartCandidates(ctx, "server", []string{"dev"})
 		if err != nil || !cands["dev"].Available || cands["dev"].Launcher != "claude" {
 			t.Fatalf("candidateSource with agy down = %+v (%v), want claude", cands, err)
 		}
@@ -317,7 +317,7 @@ func TestExplicitUserConfigurationsPreserved(t *testing.T) {
 	f.launcherList = []proto.Launcher{
 		{Name: "codex", Agent: "codex", Source: "zshrc"},
 		{Name: "claude", Agent: "claude", Source: "zshrc"},
-		{Name: "agy", Agent: "agy", Source: proto.HostAgy},
+		{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
 	}
 	s := newTestService(t, f)
 	ctx := context.Background()
@@ -365,7 +365,7 @@ func TestExplicitUserConfigurationsPreserved(t *testing.T) {
 	if err != nil || pick.Candidate != 0 || pick.Tier.Launcher != "codex" || pick.Policy != models.CandidatePolicyOrdered {
 		t.Fatalf("ordered tier pick = %+v (%v), want codex at 0", pick, err)
 	}
-	cands, err := s.candidateSource().candidates(ctx, "server", []string{"strict-ordered"})
+	cands, err := s.candidateSource().StartCandidates(ctx, "server", []string{"strict-ordered"})
 	if err != nil || !cands["strict-ordered"].Available || cands["strict-ordered"].Launcher != "codex" {
 		t.Fatalf("ordered candidateSource = %+v (%v), want codex", cands, err)
 	}
@@ -398,36 +398,36 @@ func TestMachineFallbackLauncherOrder(t *testing.T) {
 		{Name: "claude", Agent: "claude", Source: "zshrc", SupervisionPolicy: true},
 		{Name: "agy", Agent: "agy", Source: proto.HostAgy, SupervisionPolicy: true},
 	}
+	f.agentModels = map[string][]proto.AgentModel{"agy": {{ID: "agy-default", Default: true}, {ID: "agy-pro"}}}
 	f.answerNode("assistant.segment.check", func(_ string, raw json.RawMessage) (any, error) {
 		var p map[string]any
 		_ = json.Unmarshal(raw, &p)
 		name, _ := p["launcher"].(string)
 		if name == "primary" {
-			return segmentTarget{Registered: false}, nil
+			return devicewire.SegmentTarget{Registered: false}, nil
 		}
-		return segmentTarget{Registered: true, Engine: models.ReplacementAgentKind(name, ""), SupervisionPolicy: true, Prepare: true}, nil
+		return devicewire.SegmentTarget{Registered: true, Engine: models.ReplacementAgentKind(name, ""), SupervisionPolicy: true, Prepare: true}, nil
 	})
-	s := newTestService(t, f)
-	ctx := context.Background()
-
-	// When the primary launcher is unavailable on backup, auto-discovered candidates pick agy first.
-	got, _ := s.machineFallbackLauncher(ctx, "backup", "primary", Settings{}, nil)
-	if got != "agy" {
-		t.Fatalf("auto-discovered machineFallbackLauncher = %q, want agy", got)
+	s, ctx := newTestService(t, f), context.Background()
+	check := func(label, want string, cfg Settings) {
+		t.Helper()
+		if got, _ := s.machineFallbackLauncher(ctx, "backup", "primary", cfg, nil); got != want {
+			t.Fatalf("%s machineFallbackLauncher = %q, want %s", label, got, want)
+		}
 	}
-
-	// With agy unhealthy, falls back to claude (not codex even though codex is listed first).
+	// Auto-discovered candidates pick agy when healthy, fall back to claude on model-less AGY quota, and recover.
+	check("auto-discovered", "agy", Settings{})
 	s.models().RecordHealth(ctx, "backup", "agy", models.HealthResult{Err: "API Error: Individual quota reached. Resets in 12h.", Source: models.HealthSourceCheck})
-	got, _ = s.machineFallbackLauncher(ctx, "backup", "primary", Settings{}, nil)
-	if got != "claude" {
-		t.Fatalf("agy-unhealthy machineFallbackLauncher = %q, want claude", got)
-	}
-
+	check("agy-unhealthy", "claude", Settings{})
+	s.models().RecordHealth(ctx, "backup", "agy", models.HealthResult{Ok: true, Agent: "agy", Source: models.HealthSourceCheck})
+	check("agy-recovered", "agy", Settings{})
+	// Non-default AGY model quota keeps agy; default AGY model quota falls back to claude (not codex).
+	s.models().RecordHealth(ctx, "backup", "agy", models.HealthResult{Agent: "agy", Model: "agy-pro", Err: "API Error: Individual quota reached. Resets in 12h.", Source: models.HealthSourceCheck})
+	check("agy-non-default-quota", "agy", Settings{})
+	s.models().RecordHealth(ctx, "backup", "agy", models.HealthResult{Agent: "agy", Model: "agy-default", Err: "API Error: Individual quota reached. Resets in 12h.", Source: models.HealthSourceCheck})
+	check("agy-default-quota", "claude", Settings{})
 	// Explicit user limit_fallbacks remain respected ahead of auto-discovered launchers.
-	got, _ = s.machineFallbackLauncher(ctx, "backup", "primary", Settings{LimitFallbacks: []string{"codex"}}, nil)
-	if got != "codex" {
-		t.Fatalf("explicit limit_fallbacks machineFallbackLauncher = %q, want codex", got)
-	}
+	check("explicit limit_fallbacks", "codex", fallbackTo("codex"))
 }
 
 func TestReadonlyLaunchersOnIncludesAgyCompanionAndOrdersPriority(t *testing.T) {
@@ -442,12 +442,17 @@ func TestReadonlyLaunchersOnIncludesAgyCompanionAndOrdersPriority(t *testing.T) 
 		{Name: "pi", Agent: "pi", Source: "zshrc"},
 		{Name: "agy-term", Agent: "agy", Source: "zshrc"},
 		{Name: "work", Agent: "claude", Source: "zshrc"},
-		{Name: "agy", Agent: "agy", Source: proto.HostAgy},
+		{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
 	}
 	s := newStorelessService(t, f)
-	got := s.readonlyLaunchersOn(context.Background(), f.devices[1])
+	got := s.models().ReadonlyLaunchersOn(context.Background(), f.devices[1].ID, f.devices[1].ClaudeVersion)
 	want := []string{"agy", "work", "claude", "codex"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("readonlyLaunchersOn = %v, want %v", got, want)
 	}
+}
+
+func fallbackTo(launchers ...string) (v Settings) {
+	v.Fallbacks.SetLaunchers(launchers)
+	return v
 }

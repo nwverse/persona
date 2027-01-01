@@ -3,285 +3,163 @@ package node
 import (
 	"context"
 	"errors"
-	"fmt"
-	"sort"
 	"strconv"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/osproc"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
+	"github.com/nwverse/persona/server/internal/host"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/nodeclient"
-	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func processExecPath(pid int) (string, error) { return doctor.ProcessExecPath(pid) }
+func processExecPath(pid int) (string, error) { return osproc.ProcessExecPath(pid) }
 
-func (n *Node) updateInventory(ctx context.Context, target nodeclient.UpdateInventoryTarget) (nodeclient.UpdateInventory, error) {
-	return n.collectUpdateInventory(ctx, target, func(ctx context.Context) ([]doctor.UpdateProcess, error) {
-		return doctor.UpdateProcessCensus(ctx, updateProcessArgv)
-	})
+func updateProcessArgv(pid int) ([]string, error) { return doctor.ProcessArgv(pid) }
+
+// inventoryOwners answers machineops/doctor's complete update read from this node's owners.
+type inventoryOwners struct{ n *Node }
+
+func (o inventoryOwners) Identity() (machine, machineUID, version string, epoch uint64) {
+	o.n.mu.Lock()
+	defer o.n.mu.Unlock()
+	return o.n.machineID, o.n.uid, o.n.Version, o.n.panes.View().Epoch()
 }
 
-func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.UpdateInventoryTarget, census func(context.Context) ([]doctor.UpdateProcess, error)) (nodeclient.UpdateInventory, error) {
-	out := nodeclient.UpdateInventory{Schema: 1, Capability: nodeproto.ManagerUpdateInventory, Target: target,
-		Instance: doctor.UpdateInventoryInstance(), Version: n.Version, Sources: map[string]string{}, Rows: []nodeclient.UpdateActivity{}}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	n.mu.Lock()
-	machine, epoch := n.machineID, n.engEpoch
-	n.mu.Unlock()
-	if target.Manager == "" || target.Manager == "assistant" || !validID(target.Main) ||
-		target.Machine == "" || machine != target.Machine || n.uid == "" || target.MachineUID != n.uid || !doctor.ValidUpdateRevision(target.AuthorityRevision) {
-		return out, errors.New("explicit update inventory identity conflicts or is unavailable")
-	}
-	if n.sessionScope != nil || n.state == nil || n.stateReady == nil || n.state.isLoading() {
-		return out, errors.New("complete node scope/state authority unavailable")
+func (o inventoryOwners) State() (records doctor.RetainedRecords, complete, loaded bool) {
+	n := o.n
+	if n.sessionScope != nil || n.state == nil || n.stateReady == nil || n.state.IsLoading() {
+		return nil, false, false
 	}
 	select {
 	case <-n.stateReady:
+		loaded = true
 	default:
-		return out, errors.New("node state has not finished loading")
 	}
-	before, err := census(ctx)
-	if err != nil {
-		return out, err
-	}
-	retained, err := n.observeUpdateRetained(ctx, target)
-	if err != nil {
-		return out, err
-	}
-	out.Sources["retained-state"] = retained
-	processes, structure := n.updateAssistantSet()
-	if err := n.updateSourceCoverage(ctx, processes); err != nil {
-		return out, err
-	}
-	for _, p := range processes {
-		rows, revision, err := n.observeUpdateAssistant(ctx, p)
-		if err != nil {
-			return out, err
-		}
-		out.Rows = append(out.Rows, rows...)
-		out.Sources["assistant:"+strconv.Itoa(p.cmd.Process.Pid)] = revision
-	}
-	r := n.codices
-	if r == nil {
-		return out, errors.New("Codex source registry unavailable")
-	}
-	r.mu.Lock()
-	config := cloneCodexConfig(r.config)
-	remotes := map[string]*codexRemote{}
-	for id, c := range r.remotes {
-		remotes[id] = c
-	}
-	r.mu.Unlock()
-	coveredEndpoints := map[string]bool{}
-	authorities := map[string]doctor.UpdateTerminalSource{}
-	for _, spec := range config.Servers {
-		c := remotes[spec.ID]
-		if c == nil || c.spec != spec {
-			return out, errors.New("configured app-server inventory is unavailable")
-		}
-		observation, err := c.observeUpdateThreads(ctx)
-		if err != nil {
-			return out, err
-		}
-		if _, duplicate := authorities[spec.Endpoint]; duplicate {
-			return out, errors.New("app-server endpoint has conflicting source identities")
-		}
-		authorities[spec.Endpoint] = doctor.UpdateTerminalSource{Endpoint: spec.Endpoint, Activity: observation}
-		out.Sources["app-server:"+spec.ID] = observation.Revision
-		for _, row := range observation.Threads {
-			row.ID = codexSourceID(spec.Home, row.ID, config.LegacyHome)
-			out.Rows = append(out.Rows, doctor.UpdateCodexActivity("app-server:"+spec.ID, row, observation.Revision))
-		}
-		coveredEndpoints[spec.Endpoint] = true
-	}
-	if len(remotes) != len(config.Servers) {
-		return out, errors.New("app-server source set changed or is incomplete")
-	}
-	hostSources := map[string]string{}
-	terminalPIDs, err := doctor.ObserveUpdateHosts(ctx, n.hosts.All(), before, authorities, hostSources)
-	if err != nil {
-		return out, err
-	}
-	for key, revision := range hostSources {
-		out.Sources[key] = revision
-	}
-	owned := map[int]bool{}
-	for _, p := range processes {
-		owned[p.cmd.Process.Pid] = true
-	}
-	if err := doctor.CheckUnobservedAgentProcesses(before, owned, terminalPIDs, coveredEndpoints); err != nil {
-		return out, err
-	}
-	finalRetained, err := n.observeUpdateRetained(ctx, target)
-	if err != nil {
-		return out, err
-	}
-	if finalRetained != retained {
-		return out, errors.New("retained session authority changed during read")
-	}
-	finalSources := map[string]string{}
-	if err := n.updateSourceCoverage(ctx, processes); err != nil {
-		return out, err
-	}
-	for _, spec := range config.Servers {
-		observation, err := remotes[spec.ID].observeUpdateThreads(ctx)
-		if err != nil {
-			return out, err
-		}
-		if observation.Revision != authorities[spec.Endpoint].Activity.Revision {
-			return out, errors.New("app-server activity changed during complete read")
-		}
-	}
-	if _, err := doctor.ObserveUpdateHosts(ctx, n.hosts.All(), before, authorities, finalSources); err != nil {
-		return out, err
-	}
-	if len(finalSources) != len(hostSources) {
-		return out, errors.New("host source membership is incomplete")
-	}
-	for key, revision := range finalSources {
-		if out.Sources[key] != revision {
-			return out, errors.New("host coverage changed during read")
-		}
-	}
-	for key, revision := range out.Sources {
-		if revision == "" {
-			return out, errors.New("source revision unavailable: " + key)
-		}
-	}
-	after, err := census(ctx)
-	if err != nil {
-		return out, err
-	}
-	_, finalStructure := n.updateAssistantSet()
-	n.mu.Lock()
-	unchanged := n.machineID == machine && n.engEpoch == epoch
-	n.mu.Unlock()
-	r.mu.Lock()
-	finalConfig := cloneCodexConfig(r.config)
-	sameRemotes := len(remotes) == len(r.remotes)
-	for id, c := range remotes {
-		sameRemotes = sameRemotes && r.remotes[id] == c
-	}
-	r.mu.Unlock()
-	if !unchanged || structure != finalStructure || doctor.UpdateDigest(before) != doctor.UpdateDigest(after) ||
-		doctor.UpdateDigest(config) != doctor.UpdateDigest(finalConfig) || !sameRemotes {
-		return out, errors.New("node identity or source ownership changed during complete read")
-	}
-	if err := ctx.Err(); err != nil {
-		return out, err
-	}
-	if err := doctor.FinalizeUpdateInventory(&out, target.Main, structure, doctor.UpdateDigest(after), doctor.UpdateDigest(config)); err != nil {
-		return out, err
-	}
-	return out, nil
+	return n.state, true, loaded
 }
 
-// Include processes not yet entered in procs, and residents kept across a Hub
-// reconnect. A detached/foreign owner is a coverage conflict, never omitted.
-func (n *Node) updateAssistantSet() ([]*assistantProc, string) {
-	set := map[*assistantProc]bool{}
-	n.mu.Lock()
-	for _, p := range n.processes.Active() {
-		set[p] = true
+func (o inventoryOwners) SubagentDir(id, launcher string) (dir string, byCodex bool) {
+	if _, codex := o.n.codexPool.Source(id); codex || launcherAgentType(launcher) == "codex" {
+		return "", true
 	}
-	for _, p := range n.processes.Keys() {
-		set[p] = true
-	}
-	if n.spare != nil {
-		set[n.spare] = true
-	}
-	n.mu.Unlock()
-	liveAssistants.Range(func(k, _ any) bool { set[k.(*assistantProc)] = true; return true })
-	out := []*assistantProc{}
-	keys := []string{}
-	for p := range set {
-		if p == nil {
-			continue
-		}
-		out = append(out, p)
-		pid := 0
-		if p.cmd != nil && p.cmd.Process != nil {
-			pid = p.cmd.Process.Pid
-		}
-		keys = append(keys, fmt.Sprintf("%p:%d:%t:%p", p, pid, p.alive(), p.owner.Load()))
-	}
-	sort.Strings(keys)
-	sort.Slice(out, func(i, j int) bool { return fmt.Sprintf("%p", out[i]) < fmt.Sprintf("%p", out[j]) })
-	return out, doctor.UpdateDigest(keys)
+	return subagentlife.Directory(o.n.transcriptPath(id)), false
 }
 
-// Check the source owners before and after collecting their activity. Fresh
-// host snapshots are read separately, after their runtime authorities answer.
-func (n *Node) updateSourceCoverage(ctx context.Context, processes []*assistantProc) error {
-	for _, p := range processes {
-		if p.cmd == nil || p.cmd.Process == nil || !p.alive() {
-			return errors.New("assistant process identity is incomplete")
-		}
-		if owner := p.owner.Load(); owner != nil && owner != n {
-			return errors.New("resident assistant owner is changing")
-		}
+func (o inventoryOwners) Assistants() ([]doctor.InventoryAssistant, string) {
+	refs, structure := o.n.Assistants().UpdateSet()
+	out := make([]doctor.InventoryAssistant, len(refs))
+	for i, ref := range refs {
+		out[i] = inventoryAssistant{o.n, ref}
 	}
-	n.starts.mu.Lock()
+	return out, structure
+}
+
+func (o inventoryOwners) Starting() bool {
+	o.n.starts.mu.Lock()
 	starting := false
-	for _, rec := range n.starts.m {
+	for _, rec := range o.n.starts.m {
 		starting = starting || rec.ended.IsZero()
 	}
-	n.starts.mu.Unlock()
-	n.mu.Lock()
-	codexStarting := len(n.codexStarting) > 0
-	n.mu.Unlock()
-	if starting || codexStarting {
-		return errors.New("session launch is pending or unresolved")
-	}
+	o.n.starts.mu.Unlock()
+	_, codexStarting := o.n.panes.View().Counts()
+	return starting || codexStarting > 0
+}
+
+// The built-in Orca bridge's sessions are Orca's chats: Orca's own update read covers them (it refuses any,
+// hostorca_launch.go), so neither its connection nor the chats it once listed is a runtime of its own.
+func (o inventoryOwners) Runtimes(add func(ready, updateOnly, hostRead bool)) (daemons int, ok bool) {
+	n := o.n
 	if n.runtimes == nil {
-		return errors.New("runtime registry unavailable")
+		return 0, false
 	}
-	// The built-in Orca bridge's sessions are Orca's chats: Orca's own update read covers them (it refuses any,
-	// hostorca_update.go), so neither its connection nor the chats it once listed is a runtime of its own here.
-	// Update-only external agy connections never register, own no sessions, and can only call runtime.package.
 	orcaBridge, orcaRead := n.runtimeHost.orcaBridgeInstance(), n.orcaUpdateRead()
 	n.runtimes.mu.Lock()
-	runtimes := 0
 	for _, c := range n.runtimes.conns {
 		c.mu.Lock()
-		bridge := orcaRead && orcaBridge != "" && c.ready && c.hello.Runtime == orcaRuntimeID && c.hello.Instance == orcaBridge
-		updateOnly := !c.ready && c.updateOnly
+		add(c.ready, c.updateOnly, orcaRead && orcaBridge != "" && c.hello.Runtime == orcaRuntimeID && c.hello.Instance == orcaBridge)
 		c.mu.Unlock()
-		if !bridge && !updateOnly {
-			runtimes++
-		}
 	}
 	for _, k := range n.runtimes.known {
-		if !orcaRead || k.runtime != orcaRuntimeID {
-			runtimes++
-		}
+		add(true, false, orcaRead && k.runtime == orcaRuntimeID)
 	}
 	n.runtimes.mu.Unlock()
-	if runtimes > 0 {
-		return errors.New("connected runtime lacks authoritative update inventory")
-	}
 	if n.runtimeHost != nil {
 		n.runtimeHost.dmu.Lock()
-		daemons := len(n.runtimeHost.daemons)
+		daemons = len(n.runtimeHost.daemons)
 		n.runtimeHost.dmu.Unlock()
-		if daemons > 0 {
-			return errors.New("configured runtime daemon lacks authoritative update inventory")
+	}
+	return daemons, true
+}
+
+func (o inventoryOwners) CodexServers() (proto.CodexConfig, map[string]doctor.InventoryCodexServer, bool) {
+	r := o.n.codexPool
+	if r == nil {
+		return proto.CodexConfig{}, nil, false
+	}
+	remotes, config := r.Connections()
+	servers := map[string]doctor.InventoryCodexServer{}
+	for id, c := range remotes {
+		servers[id] = codexUpdateReader{c}
+	}
+	return config, servers, true
+}
+
+func (o inventoryOwners) Hosts() (hosts []host.Host, settled, configured bool) {
+	n := o.n
+	n.eng.mu.Lock()
+	ready, chosen := n.eng.ready, n.eng.botmux != nil
+	n.eng.mu.Unlock()
+	if ready != nil && chosen {
+		select {
+		case <-ready:
+			settled = true
+		default:
 		}
 	}
-	n.eng.mu.Lock()
-	ready, configured := n.eng.ready, n.eng.botmux != nil
-	n.eng.mu.Unlock()
-	if ready == nil || !configured {
-		return errors.New("host configuration has not settled")
-	}
-	select {
-	case <-ready:
-	default:
-		return errors.New("host configuration has not settled")
-	}
 	if n.hosts == nil {
-		return errors.New("host configuration unavailable")
+		return nil, settled, false
 	}
-	return nil
+	return n.hosts.All(), settled, true
+}
+
+// inventoryAssistant is one assistant process as the update read asks about it.
+type inventoryAssistant struct {
+	n   *Node
+	ref nodeassistant.Ref
+}
+
+func (a inventoryAssistant) Identity() (pid int, alive, ok bool) {
+	idn, ok := a.n.Assistants().Read(a.ref)
+	return idn.PID, idn.Alive, ok
+}
+
+func (a inventoryAssistant) Owned() bool { return ownerOf(a.ref.Process(), a.n) == a.n }
+
+func (a inventoryAssistant) Observe(ctx context.Context) ([]nodeclient.UpdateActivity, string, error) {
+	return a.n.ObserveUpdate(ctx, a.ref)
+}
+
+func (n *Node) observeUpdateAssistant(ctx context.Context, p *nodeassistant.Process) ([]nodeclient.UpdateActivity, string, error) {
+	c := p.Codex()
+	if c == nil {
+		return nil, "", errors.New("live assistant lacks synchronous background inventory authority")
+	}
+	key := "owned:" + strconv.Itoa(p.PID())
+	reader := codexdaemon.AssistantObserver(key, doctor.UpdateDigest([]any{p.PID(), p.StartedWith().Born}), c)
+	return doctor.ObserveAssistantInventory(ctx, key, c,
+		func() (bool, bool) {
+			busy, compacting, _, _ := p.Activity()
+			return busy, compacting
+		}, p.Alive, codexUpdateReader{reader})
+}
+
+type codexUpdateReader struct{ *codexdaemon.Remote }
+
+func (r codexUpdateReader) ObserveUpdateThreads(ctx context.Context) (doctor.UpdateCodexObservation, error) {
+	return doctor.ObserveCodexThreads(ctx, r.Spec().ID, r.Generation(), r.Call, r.PendingUpdate)
 }

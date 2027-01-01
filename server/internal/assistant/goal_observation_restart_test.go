@@ -4,6 +4,9 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -17,7 +20,7 @@ func TestZeroCriteriaGoalProductObservationsSurviveRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			goal := "Review the research result"
-			_, err = s.putTaskBrief(t.Context(), briefRecord{taskContract: taskContract{WorkMode: assistantwire.WorkModeResearch}, StartedBy: briefByOwner, Goal: goal, DoneWhen: []string{}}, task.ID)
+			_, err = s.tbriefs.Create(t.Context(), s, briefs.BriefRecord{TaskContract: briefs.TaskContract{WorkMode: assistantwire.WorkModeResearch}, StartedBy: briefs.ByOwner, Goal: goal, DoneWhen: []string{}}, task.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -27,16 +30,16 @@ func TestZeroCriteriaGoalProductObservationsSurviveRestart(t *testing.T) {
 			}
 			_, _, err = s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
 				v.Supervisor = "conv1"
-				v.State = reviewUserCheck
+				v.State = todobook.ReviewUserCheck
 				v.DoneWhen = []string{}
-				v.Reviews = []TaskReview{{At: time.Now().UTC().Add(-time.Minute), Verdict: reviewAccepted, Checks: []ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{artifact}}}}}
+				v.Reviews = []TaskReview{{At: time.Now().UTC().Add(-time.Minute), Verdict: todobook.ReviewAccepted, Checks: []ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{artifact}}}}}
 				return true
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if kind == "pr" {
-				s.observeCriterionPR(t.Context(), task.ID, TodoPRStatus{URL: artifact.URL, State: "merged", HeadOID: "current", CheckedAt: time.Now().UTC()})
+				s.observeCriterionPR(t.Context(), task.ID, stages.TodoPRStatus{URL: artifact.URL, State: "merged", HeadOID: "current", CheckedAt: time.Now().UTC()})
 			} else {
 				s.observeCriterionBuild(t.Context(), "build-2", time.Now().UTC())
 			}

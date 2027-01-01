@@ -82,7 +82,7 @@ object AnswerBuilder {
 /** The unmodified production behavior behind [AnswerAdapter]. */
 internal object KotlinAnswerBuilder {
     fun display(label: String): OptionDisplay {
-        val suffix = listOf("(Recommended)", "（推荐）", "(推荐)").firstOrNull(label::endsWith) // i18n-ignore: marks the agent writes on its options
+        val suffix = listOf("(Recommended)", "\uFF08\u63A8\u8350\uFF09", "(\u63A8\u8350)").firstOrNull(label::endsWith) // i18n-ignore: marks the agent writes on its options
         return if (suffix == null) OptionDisplay(label, false)
         // QuestionOption.display uses CoreFoundation .whitespaces, including U+200B but not newlines.
         else OptionDisplay(label.dropLast(suffix.length).trim {
@@ -101,6 +101,10 @@ internal object KotlinAnswerBuilder {
         fun blocked() = AnswerResult(false, draft = draft)
         fun resolved(resolution: Resolution) = AnswerResult(true, resolution, draft)
         if (context.state != "pending" || context.sending) return blocked()
+        // Outward cards (U1-V1/V2): no approval-equivalent action may resolve Allow, Always or an owner approval
+        // reply without a canonical body (`message_preview` or non-blank `editable_text`); missing bodies fail closed.
+        if (interaction.isOutboundCard && !interaction.hasCanonicalOutboundBody &&
+            action in listOf(AnswerAction.Allow, AnswerAction.Always, AnswerAction.OwnerReply)) return blocked()
         if (interaction.isSecretHandoff) {
             when (action) {
                 AnswerAction.Allow, AnswerAction.Always -> {
@@ -196,6 +200,17 @@ internal object KotlinAnswerBuilder {
                 (interaction.isSecretRun && draft.password.isEmpty()) ||
                 (interaction.isCommandInput && (action == AnswerAction.Always || draft.values["input"].isNullOrEmpty())) ||
                 (interaction.hasFieldsForm && (action == AnswerAction.Always || !fieldsFilled(interaction, draft))))) return blocked()
+        // A manager card marked requires_review (an ix_tone_proposal_ tone proposal, #28614) commits Allow only from
+        // the full conversation card. Notification, lock-screen, watch and Siri entries must open the card instead; Deny
+        // keeps its existing behavior, as does the full card itself.
+        if (interaction.requiresReview &&
+            action in listOf(AnswerAction.Allow, AnswerAction.Always) &&
+            context.entry != AnswerEntry.Conversation) return blocked()
+        // Outward cards (U1-V1/V2): no quick entry may accept Allow or Always without a full body review, and an
+        // outward card without any canonical body (`message_preview` or non-blank `editable_text`) fails closed.
+        if (interaction.requiresFullPreviewReview &&
+            action in listOf(AnswerAction.Allow, AnswerAction.Always) &&
+            context.entry != AnswerEntry.Conversation) return blocked()
         // Cards with sender_options or voice-lint hard_blocks never allow blind quick-allow outside the conversation,
         // never allow Always, and enforce strict Non-Auto-Promotion and explicit acknowledgement / edit rules.
         val textEdited = interaction.hasEditableText && OutboundDraftHash.isTextChanged(interaction.editableText, draft.editedText)
@@ -247,10 +262,17 @@ internal object KotlinAnswerBuilder {
         } else null
         val resolvedAckHardBlocks: Boolean? =
             if (action == AnswerAction.Allow && interaction.hasVoiceLintHardBlocks && draft.ackHardBlocks) true else null
-        val resolvedApprovedTextSha256: String? = if (action == AnswerAction.Allow && interaction.hasVoiceGateMetadata) {
+        // Voice-gate cards bind the approved digest, and any edited outward card binds it too even without
+        // draft_sha256/lint_report metadata (server outboundvoice.ValidateVoiceGateResolution rejects an edited
+        // outward preview card with 409 when approved_text_sha256 is missing). The digest always normalizes CRLF/CR
+        // to LF through OutboundDraftHash, and a blank edited body is refused above before reaching here.
+        val resolvedApprovedTextSha256: String? = if (action == AnswerAction.Allow &&
+            (interaction.hasVoiceGateMetadata || (resolvedEditedText != null && interaction.isOutboundCard))) {
             val fallbackSha = interaction.draftSha256?.trim()?.takeIf { it.isNotEmpty() }
-            val effectiveText = resolvedEditedText ?: interaction.editableText.orEmpty()
-            if (effectiveText.isNotEmpty()) OutboundDraftHash.sha256Hex(effectiveText) else fallbackSha
+            val effectiveText = resolvedEditedText
+                ?: interaction.editableText?.takeIf(String::isNotBlank)
+                ?: interaction.messagePreview?.body?.takeIf(String::isNotBlank)
+            if (!effectiveText.isNullOrEmpty()) OutboundDraftHash.sha256Hex(effectiveText) else fallbackSha
         } else null
         if (action == AnswerAction.Deny && draft.message.length > 4000) return blocked()
         if (context.entry == AnswerEntry.Notification && policyId == ApprovalAction.ChooseOption) {

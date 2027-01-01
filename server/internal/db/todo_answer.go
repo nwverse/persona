@@ -42,7 +42,7 @@ func (d *DB) CommitTodoAnswer(ctx context.Context, id string, decisions []TodoDe
 			return err
 		}
 		var cur TodoRow
-		err := tx.QueryRow(ctx, `SELECT `+todoColumns+` FROM todos WHERE id = $1 FOR UPDATE`, id).Scan(todoDest(&cur)...)
+		err := tx.QueryRow(ctx, `SELECT `+todoColumns+` FROM `+todosTable+` WHERE id = $1 FOR UPDATE`, id).Scan(todoDest(&cur)...)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
@@ -64,6 +64,11 @@ func (d *DB) CommitTodoAnswer(ctx context.Context, id string, decisions []TodoDe
 			TodoEdit{Done: &done}.Apply(&cur, at)
 			if err := writeTodoDoneEdit(ctx, tx, &cur, true, false, d.todoState, nil); err != nil {
 				return err
+			}
+			if imgAskKey, replyImgs, ok := decisionReplyImagesCommit(ctx); ok {
+				if err := replaceDecisionImagesTx(ctx, tx, id, imgAskKey, replyImgs); err != nil {
+					return err
+				}
 			}
 			row = &cur
 		}

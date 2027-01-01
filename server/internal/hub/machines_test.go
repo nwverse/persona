@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 // registerMachine adds m to the machines the apps see, under h.fleet.mu: a connected assistant reads them from its
@@ -24,16 +25,13 @@ func TestMachineDiagnosticRoutesRequireFullCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	concrete := strings.NewReplacer("{mid}", "m1", "{pid}", "4321")
+	concrete := strings.NewReplacer("{mid}", "m1", "{pid}", "4321", "{cli}", "claude")
 	for _, route := range []string{
-		"GET /api/v1/machines/{mid}/network",
-		"GET /api/v1/machines/{mid}/ports",
-		"GET /api/v1/machines/{mid}/processes",
-		"GET /api/v1/machines/{mid}/services",
-		"GET /api/v1/machines/{mid}/services/logs",
-		"GET /api/v1/machines/{mid}/storage",
-		"GET /api/v1/machines/{mid}/storage/hotspots",
-		"GET /api/v1/machines/{mid}/toolchain",
+		"GET /api/v1/machines/{mid}/agent-clis/install", "GET /api/v1/machines/{mid}/network",
+		"GET /api/v1/machines/{mid}/ports", "GET /api/v1/machines/{mid}/processes",
+		"GET /api/v1/machines/{mid}/services", "GET /api/v1/machines/{mid}/services/logs",
+		"GET /api/v1/machines/{mid}/storage", "GET /api/v1/machines/{mid}/storage/hotspots",
+		"GET /api/v1/machines/{mid}/toolchain", "POST /api/v1/machines/{mid}/agent-clis/{cli}/install",
 		"POST /api/v1/machines/{mid}/processes/{pid}/kill",
 		"POST /api/v1/machines/{mid}/services/action",
 		"POST /api/v1/machines/{mid}/storage/cleanup",
@@ -43,7 +41,7 @@ func TestMachineDiagnosticRoutesRequireFullCredentials(t *testing.T) {
 		}
 		method, path, _ := strings.Cut(route, " ")
 		for _, p := range []principal{{ID: "dev_watch", Role: roleAnswer}, {ID: "dev_link", Role: roleLink}} {
-			if allowed(p, method, concrete.Replace(path)) {
+			if httpauth.Allowed(p.Role, method, concrete.Replace(path)) {
 				t.Errorf("%s may access %s", p.Role, route)
 			}
 		}

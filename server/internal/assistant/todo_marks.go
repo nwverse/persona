@@ -57,17 +57,37 @@ func (s *Service) markTodo(ctx context.Context, id string, write func(todoStore)
 
 // restoreTodo records that the owner brought todo id back from Inactive now.
 func (s *Service) restoreTodo(ctx context.Context, id string) (Todo, error) {
+	return s.restoreTodoIn(ctx, nil, id)
+}
+
+// restoreTodoIn is restoreTodo written through personal when the caller knows the to-do is one; nil otherwise.
+func (s *Service) restoreTodoIn(ctx context.Context, personal db.PersonalTodoStore, id string) (Todo, error) {
 	now := time.Now().UTC()
 	return s.markTodo(ctx, id,
-		func(st todoStore) (*db.TodoRow, error) { return st.RestoreTodo(ctx, id, now) },
-		func(r *db.TodoRow) error { r.RestoredAt = &now; return nil })
+		func(st todoStore) (*db.TodoRow, error) {
+			if personal != nil {
+				return personal.RestorePersonalTodo(ctx, id, now)
+			}
+			return st.RestoreTodo(ctx, id, now)
+		},
+		func(r *db.TodoRow) error { r.RestoredAt = &now; r.StateRevision++; return nil })
 }
 
 // setTodoSomeday puts todo id off to Someday until until, or with nil takes it out; db.ErrTodoCompleted when until is
 // not nil and the to-do is closed. A failed start counts as open here: it waits on the owner to retry or close it.
 func (s *Service) setTodoSomeday(ctx context.Context, id string, until *time.Time) (Todo, error) {
+	return s.setTodoSomedayIn(ctx, nil, id, until)
+}
+
+// setTodoSomedayIn is setTodoSomeday written through personal when the caller knows the to-do is one; nil otherwise.
+func (s *Service) setTodoSomedayIn(ctx context.Context, personal db.PersonalTodoStore, id string, until *time.Time) (Todo, error) {
 	return s.markTodo(ctx, id,
-		func(st todoStore) (*db.TodoRow, error) { return s.todos.marks.Note(st.SetTodoSomeday(ctx, id, until)) },
+		func(st todoStore) (*db.TodoRow, error) {
+			if personal != nil {
+				return s.todos.marks.Note(personal.SetPersonalTodoSomeday(ctx, id, until))
+			}
+			return s.todos.marks.Note(st.SetTodoSomeday(ctx, id, until))
+		},
 		func(r *db.TodoRow) error {
 			if until != nil && r.DoneAt != nil && r.StartError == "" {
 				return db.ErrTodoCompleted
@@ -85,7 +105,7 @@ func (s *Service) takeUpResumed(ctx context.Context, on resumeTodoUndo, unchange
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
 	still := func() bool { // asked under todoBook.writing, as every mark is written under it
-		t, ok := s.openTodoOfAgent(on.machineID, on.sessionID)
+		t, ok := s.todos.activeTodo([2]string{on.machineID, on.sessionID})
 		return ok && t.ID == on.todoID && t.SomedayUntil != nil && unchanged()
 	}
 	if _, err := s.markTodo(ctx, on.todoID, func(st todoStore) (*db.TodoRow, error) {
@@ -107,10 +127,28 @@ func (s *Service) markAllowed(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (s *Service) todoMarkRoutes() {
-	s.handleTask(assistantwire.RouteTaskRestored, s.restoreTask)
-	s.handle("PUT /api/v1/todos/{id}/restored", lifecycleapi.ServeMarkRestored(s.markAllowed, func(ctx context.Context, id string) (any, error) { return s.restoreTodo(ctx, id) }))
+	taskMark := func(mutate func(context.Context, string) (Todo, error)) http.HandlerFunc {
+		return lifecycleapi.ServeTaskMark(s.markAllowed,
+			func(id string) bool {
+				current, ok := s.todoNow(id)
+				return ok && taskapp.ClassifyTodo(todoRowOf(current), false, workspaceHasTaskWork(current, false)).HasTask()
+			},
+			func(ctx context.Context, id string) (assistantwire.TaskWritten, error) {
+				t, err := mutate(ctx, id)
+				if err != nil {
+					return assistantwire.TaskWritten{}, err
+				}
+				return s.taskWritten(t), nil
+			})
+	}
+	s.handleTask(assistantwire.RouteTaskRestored, taskMark(s.restoreTodo))
+	s.handleTask(assistantwire.RouteTaskClearSomeday, taskMark(func(ctx context.Context, id string) (Todo, error) {
+		return s.setTodoSomeday(ctx, id, nil)
+	}))
+	told := func(t Todo, err error) (any, error) { return t.Told(s.runCtx(), s.taskRunLinks), err }
+	s.handle("PUT /api/v1/todos/{id}/restored", lifecycleapi.ServeMarkRestored(s.markAllowed, func(ctx context.Context, id string) (any, error) { return told(s.restoreTodo(ctx, id)) }))
 	set := func(ctx context.Context, id string, until *time.Time) (any, error) {
-		return s.setTodoSomeday(ctx, id, until)
+		return told(s.setTodoSomeday(ctx, id, until))
 	}
 	s.handle("PUT /api/v1/todos/{id}/someday", lifecycleapi.ServeMarkSomeday(s.markAllowed, false, set))
 	s.handle("DELETE /api/v1/todos/{id}/someday", lifecycleapi.ServeMarkSomeday(s.markAllowed, true, set))

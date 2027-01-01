@@ -21,23 +21,23 @@ var paneClosers = map[string]string{
 	"close":                   "n.close itself",
 	"closeWithCause":          "n.close with the stop cause it records: the user's, or close-on-end's automatic one (#10355)",
 	"closeWithCauseChecked":   "the same Close with the automatic caller's activity check before interrupting or closing",
-	"closeExited":             "session.retire with after_exit: the owner's close-on-end setting, once the Agent quit (#10355)",
+	"CloseExited":             "session.retire with after_exit: the owner's close-on-end setting, once the Agent quit (#10355)",
 	"closeIdleTerminal":       "the owner's close-on-end setting after a guarded task stop, with a final activity check (#6819, #10355)",
-	"closeExitedChecked":      "an already exited Agent's marked shell, with the automatic caller's final activity check",
-	"closeAfterExit":          "session.close after its Agent exits: the user's Close of its marked shell (#9648)",
+	"AfterExit":               "session.close after its Agent exits: the user's Close of its marked shell (#9648)",
 	"closeStoppedOrca":        "close of the original idle Orca shell after verification (#17041)",
 	"closeOrcaTaskTerminal":   "the owner's opted-in Orca task terminal after durable acceptance (#17041)",
 	"CloseVerified":           "the Orca host's verified close primitive in termhost/orcahost, called only by the documented Orca closers after the same checks (#17041)",
-	"closeTaskTerminal":       "session.close_task_terminal: the owner's opted-in task tab after durable acceptance (#10201)",
+	"CloseTaskTerminal":       "session.close_task_terminal: the owner's opted-in task tab after durable acceptance (#10201)",
 	"CloseStart":              "a Codex start abandoned before Codex ran (codexstart; node's closeCodexStart until #35871)",
 	"closeNewTab":             "a start whose command never ran",
 	"closeRejectedBackendTab": "a newly created backend terminal that failed directory verification before the first message",
-	"closeFinished":           "panes.close_finished: the user's Close finished terminals (stopped.go)",
+	"CloseFinished":           "panes.close_finished: the user's Close finished terminals (stopped.go)",
 	"closeFinishedPane":       "a finished Agent's terminal after its grace period, rechecked under its recovery lock (finished_close.go, #10111)",
 	"closeStalledTab":         "the user's retry of a stalled Orca start: its kept tab, with no agent in it, whose one launch is used (#9534)",
-	"closeWorktreeShells":     "the empty first shell of an Agent's worktree, no Agent in it, once that Agent's own tab is open there (personatab.go)",
+	"PaneDriver.Close":        "the pane driver's own close; whoever builds one with NewPaneCloseDriver counts as a closer here",
+	"CloseWorktreeShells":     "the empty first shell of an Agent's worktree, no Agent in it, once that Agent's own tab is open there (reclaim/book.go)",
 }
-var nCloseMethods = []string{"close", "closeAfterExit", "closeWithCause", "closeWithCauseChecked", "closeExited", "closeIdleTerminal", "closeExitedChecked"}
+var nCloseMethods = []string{"close", "closeWithCause", "closeWithCauseChecked", "closeIdleTerminal"}
 
 func TestOnlyUserActionsClosePanes(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join("..", "..", "*.go"))
@@ -66,10 +66,14 @@ func TestOnlyUserActionsClosePanes(t *testing.T) {
 				continue
 			}
 			nodeMethod, keptClaimMethod := false, false
+			name := fn.Name.Name
 			if fn.Recv != nil {
 				if ptr, ok := fn.Recv.List[0].Type.(*ast.StarExpr); ok {
 					typ, _ := ptr.X.(*ast.Ident)
 					nodeMethod, keptClaimMethod = typ != nil && typ.Name == "Node", typ != nil && typ.Name == "keptClaim"
+					if typ != nil && typ.Name == "PaneDriver" {
+						name = "PaneDriver." + name
+					}
 				}
 			}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -79,14 +83,20 @@ func TestOnlyUserActionsClosePanes(t *testing.T) {
 				}
 				sel, ok := c.Fun.(*ast.SelectorExpr)
 				if !ok {
+					// A plain call: the driver's constructor from inside its own package.
+					if id, _ := c.Fun.(*ast.Ident); id != nil && id.Name == "NewPaneCloseDriver" && !slices.Contains(found, name) {
+						found = append(found, name)
+					}
 					return true
 				}
 				recv, _ := sel.X.(*ast.Ident)
-				closes := recv != nil && recv.Name == "n" && slices.Contains(nCloseMethods, sel.Sel.Name) ||
-					(sel.Sel.Name == "PaneClose" || sel.Sel.Name == "PaneCloseIf") && nodeMethod || sel.Sel.Name == "CloseVerified" ||
+				closes := sel.Sel.Name == "CloseExited" || sel.Sel.Name == "AfterExit" ||
+					recv != nil && recv.Name == "n" && slices.Contains(nCloseMethods, sel.Sel.Name) ||
+					(sel.Sel.Name == "PaneClose" || sel.Sel.Name == "PaneCloseIf") && (nodeMethod || f.Name.Name == "reclaim") || sel.Sel.Name == "CloseVerified" ||
+					sel.Sel.Name == "NewPaneCloseDriver" ||
 					sel.Sel.Name == "guardedClose" && (nodeMethod || keptClaimMethod) || sel.Sel.Name == "Close" && len(c.Args) == 4 // host.Organizer.Close(ctx, pane, workspace, tab)
-				if closes && !slices.Contains(found, fn.Name.Name) {
-					found = append(found, fn.Name.Name)
+				if closes && !slices.Contains(found, name) {
+					found = append(found, name)
 				}
 				return true
 			})

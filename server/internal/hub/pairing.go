@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -114,7 +115,7 @@ func (h *Hub) pairCodeDeps() httpauth.PairCodeDeps {
 			}
 			h.serveComputerCode(w, r, who, fromDevice, machine, rootAdd)
 		},
-		IsMember:     h.isMember,
+		IsMember:     h.peerComponent().IsMember,
 		MeshPairCode: h.meshPairCode,
 		NewAppPairCode: func(ctx context.Context, primary string) (*httpauth.PairCode, error) {
 			p, err := h.newPairCodeAt(ctx, "", primary)
@@ -132,7 +133,7 @@ func (h *Hub) pairCodeDeps() httpauth.PairCodeDeps {
 // meshPairCode asks the center for the app pairing code on a member hub.
 func (h *Hub) meshPairCode(ctx context.Context) (*httpauth.PairCode, error) {
 	p := &pairCode{}
-	if err := h.peerComponent().MeshCall(ctx, h.centerID(), "pair.code", map[string]any{}, p); err != nil {
+	if err := h.peerComponent().MeshCall(ctx, h.peerComponent().CenterID(), "pair.code", map[string]any{}, p); err != nil {
 		return nil, err
 	}
 	return pairCodeToHTTP(p), nil
@@ -227,7 +228,7 @@ func (h *Hub) newPairCodeAt(ctx context.Context, machine, primary string) (*pair
 		p.Alt = append(p.Alt, h.pairCandidates()...)
 	}
 	if machine != "" && p.FP != "" && h.peerComponent().HasMeshMembers() {
-		if tunnelURL := h.linkTunnelURL(); tunnelURL != "" {
+		if tunnelURL := h.peerComponent().LinkTunnelURL(); tunnelURL != "" {
 			if tunnelURL != p.URL && !slices.Contains(p.Alt, tunnelURL) {
 				p.Alt = append(p.Alt, tunnelURL)
 			}
@@ -265,7 +266,7 @@ func (h *Hub) appPairCandidates(primary string) []string {
 }
 
 func appPairAlternateKey(raw string) string {
-	endpoint, ok := configuredEndpoint(raw, "", 0, time.Time{})
+	endpoint, ok := httpauth.ParseEndpoint(raw, "", 0, time.Time{})
 	if !ok {
 		return ""
 	}
@@ -300,14 +301,14 @@ func (h *Hub) appPairLANCandidate(seen map[string]bool) string {
 
 // macOS publishes LocalHostName over Bonjour. A bare OS hostname does not imply an mDNS record.
 func localPairMDNSHost(ctx context.Context) string {
-	return httpauth.LocalPairMDNSHost(ctx, isValidDNSLabel)
+	return httpauth.LocalPairMDNSHost(ctx, previeworigin.ValidDNSLabel)
 }
 
 // pairViaCandidates collects public HTTPS endpoints and aligned per-member SPKI pins from online mesh members
 // that recognize this hub as center.
 func (h *Hub) pairViaCandidates() ([]string, []string, []string) {
 	v := h.topologyView()
-	if v == nil || !h.isCenter() {
+	if v == nil || !h.peerComponent().IsCenter() {
 		return nil, nil, nil
 	}
 	self := h.hubID()
@@ -320,7 +321,7 @@ func (h *Hub) pairViaCandidates() ([]string, []string, []string) {
 		if vh == nil || !vh.Reachable || vh.Rec == nil || vh.Rec.Center != self {
 			continue
 		}
-		p, paired := h.pairedWith(id)
+		p, paired := h.peerComponent().PairedWith(id)
 		fp, fpNext := federation.ResolvedMemberPins(p, paired, vh.Rec.FP, vh.Rec.FPNext)
 		members = append(members, httpauth.NewPairViaMember(vh.Rec.Endpoints, vh.Rec.TLSPort, fp).WithFPNext(fpNext))
 	}
@@ -376,11 +377,11 @@ func (h *Hub) pairContext(parent context.Context, p principal) (context.Context,
 
 // notifyPairing tells the devices a new credential was made; credential is its id (what "Revoke" revokes).
 func (h *Hub) notifyPairing(name, credential string) {
-	if !h.push.ready() {
+	if !h.push.Ready() {
 		h.logf("new device paired: %q (push unavailable)", name)
 		return
 	}
-	h.push.sendLocalized(func(l i18n.Lang) map[string]any {
+	h.push.SendLocalized(func(l i18n.Lang) map[string]any {
 		return pushburst.DevicePairedPayload(l, name, credential)
 	}, "", nil)
 }
@@ -397,7 +398,7 @@ func (h *Hub) serveComputerCode(w http.ResponseWriter, r *http.Request, who prin
 			return
 		}
 	}
-	if fromDevice && h.isMember() {
+	if fromDevice && h.peerComponent().IsMember() {
 		// The center's devices and computers: what a member does with a computer a device adds is not settled.
 		writeErrCode(w, http.StatusConflict, "mesh_member", i18n.Err("hub-pairing.mesh_member"))
 		return

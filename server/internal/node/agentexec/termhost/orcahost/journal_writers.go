@@ -1,6 +1,8 @@
 package orcahost
 
 import (
+	"net/url"
+	"path/filepath"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/orcart"
@@ -45,16 +47,182 @@ func rowInput(body orcart.JournalBody, text string) proto.Item {
 	return in
 }
 
-// fromOwner: a user row is a message the owner wrote, a picture without words included. One that held only Orca's
-// context is nobody's.
-func fromOwner(body orcart.JournalBody) bool {
+// userImage writes one user image-ref block as a lazy KindImage item under the row's provenance. A path already listed
+// in an <attached_images> block on the same row is skipped so the picture does not show twice.
+func (w *itemWriter) userImage(body orcart.JournalBody, block orcart.JournalBlock) {
+	if c := body.Command; c != nil && (c.Idle || c.Name == "compact") {
+		return
+	}
+	if attached := userAttachedPhotos(body); len(attached) > 0 {
+		if p := blockLocalPath(block); p != "" && attached[p] {
+			return
+		}
+		if p := strings.TrimSpace(block.Path); p != "" && attached[p] {
+			return
+		}
+	}
+	from, source := rowProvenance(body)
+	w.add(proto.Item{
+		Role:   "user",
+		Kind:   proto.KindImage,
+		Image:  &proto.Image{Mime: imageBlockMime(block), Lazy: true},
+		From:   from,
+		Source: source,
+	})
+	if w.images != nil && !w.muted && len(w.items) > 0 {
+		w.images[w.items[len(w.items)-1].ID] = block
+	}
+}
+
+// rowProvenance combines the row's metadata marks (rowWriter) with any Orca envelope in its text blocks so a picture
+// sent alongside an envelope (including one with an empty body) carries the same non-owner writer.
+func rowProvenance(body orcart.JournalBody) (from string, source *proto.MessageSource) {
+	from, source = rowWriter(body)
+	if from != "" && from != transcript.FromSession || source != nil && source.Kind == proto.SourceScheduledTask {
+		return from, source
+	}
+	var textFrom string
+	var textSource *proto.MessageSource
+	hasOwnerText := false
 	for _, b := range body.Blocks {
 		if b.Type != journalwire.BlockText || strings.TrimSpace(b.Text) == "" {
 			continue
 		}
-		if in := rowInput(body, b.Text); in.Text == "" || in.From != "" || in.Source != nil {
-			return false
+		in := rowInput(body, b.Text)
+		if in.From == "" && in.Source == nil {
+			if in.Text != "" {
+				hasOwnerText = true
+			}
+			continue
 		}
+		if textSource == nil && in.Source != nil {
+			textSource = in.Source
+		}
+		if textFrom == "" && in.From != "" {
+			textFrom = in.From
+		}
+	}
+	if !hasOwnerText {
+		if textSource != nil && (source == nil || textSource.Kind == proto.SourceScheduledTask) {
+			return "", textSource
+		}
+		if textFrom != "" && (from == "" || from == transcript.FromSession || source != nil && source.Kind != proto.SourceScheduledTask) {
+			return textFrom, nil
+		}
+	}
+	return from, source
+}
+
+// userAttachedPhotos returns the local image paths already referenced inside <attached_images> blocks on body.
+func userAttachedPhotos(body orcart.JournalBody) map[string]bool {
+	var paths map[string]bool
+	for _, b := range body.Blocks {
+		if b.Type != journalwire.BlockText || !strings.Contains(b.Text, "<attached_images>") {
+			continue
+		}
+		rest := b.Text
+		for {
+			_, after, ok := strings.Cut(rest, "<attached_images>")
+			if !ok {
+				break
+			}
+			inner, next, closed := strings.Cut(after, "</attached_images>")
+			if !closed {
+				break
+			}
+			for line := range strings.SplitSeq(inner, "\n") {
+				p := strings.TrimSpace(line)
+				if after, ok := strings.CutPrefix(p, "path:"); ok {
+					p = strings.TrimSpace(after)
+				}
+				if p != "" {
+					if paths == nil {
+						paths = map[string]bool{}
+					}
+					paths[p] = true
+				}
+			}
+			rest = next
+		}
+	}
+	return paths
+}
+
+// blockLocalPath returns the local filesystem path referenced by an image-ref block's path or file:// URL.
+func blockLocalPath(block orcart.JournalBlock) string {
+	if p := strings.TrimSpace(block.Path); p != "" {
+		return p
+	}
+	raw := strings.TrimSpace(block.URL)
+	if !strings.HasPrefix(strings.ToLower(raw), "file://") {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "file" || u.Path == "" {
+		return ""
+	}
+	return u.Path
+}
+
+// imageBlockMime guesses a picture's MIME type from a data: URL or file extension for lazy KindImage placeholders.
+func imageBlockMime(block orcart.JournalBlock) string {
+	raw := strings.TrimSpace(block.URL)
+	if strings.HasPrefix(strings.ToLower(raw), "data:") {
+		if header, _, ok := strings.Cut(raw[len("data:"):], ","); ok {
+			mime, _, _ := strings.Cut(header, ";")
+			mime = strings.ToLower(strings.TrimSpace(mime))
+			if strings.HasPrefix(mime, "image/") {
+				return mime
+			}
+		}
+	}
+	ref := firstOf(block.Path, raw)
+	if u, err := url.Parse(ref); err == nil && u.Path != "" {
+		ref = u.Path
+	}
+	switch strings.ToLower(filepath.Ext(ref)) {
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".heic":
+		return "image/heic"
+	case ".avif":
+		return "image/avif"
+	case ".bmp":
+		return "image/bmp"
+	case ".svg":
+		return "image/svg+xml"
+	default:
+		return "image/png"
+	}
+}
+
+// fromOwner: a user row is a message the owner wrote, a picture without words included. One that held only Orca's
+// context is nobody's.
+func fromOwner(body orcart.JournalBody) bool {
+	hasContent := false
+	for _, b := range body.Blocks {
+		switch b.Type {
+		case journalwire.BlockImage:
+			hasContent = true
+		case journalwire.BlockText:
+			if strings.TrimSpace(b.Text) == "" {
+				continue
+			}
+			in := rowInput(body, b.Text)
+			if in.From != "" || in.Source != nil {
+				return false
+			}
+			if in.Text != "" {
+				hasContent = true
+			}
+		}
+	}
+	if !hasContent {
+		return false
 	}
 	from, source := rowWriter(body)
 	return from == "" && source == nil

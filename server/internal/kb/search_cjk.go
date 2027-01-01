@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // CJK-aware query tokenization and paragraph/nearby-line proximity matching for kb_search (#26414).
@@ -76,6 +78,118 @@ func scriptTokens(query string) []string {
 	return out
 }
 
+func isCodeIdentifierSep(r rune) bool {
+	if isCJKQuerySeparator(r) {
+		return true
+	}
+	switch r {
+	case '_', '/', '.', '-', ':', '@':
+		return true
+	}
+	return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+}
+
+func isCamelSplit(run []rune, i, curRunStart int) bool {
+	prev, curr := run[i-1], run[i]
+	var next rune
+	if i+1 < len(run) {
+		next = run[i+1]
+	}
+	if unicode.IsUpper(curr) {
+		if unicode.IsDigit(prev) {
+			return true
+		}
+		if unicode.IsLower(prev) && (i-curRunStart >= 2 || (next != 0 && unicode.IsLower(next))) {
+			return true
+		}
+		if unicode.IsUpper(prev) && next != 0 && unicode.IsLower(next) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCamelCase(raw string) bool {
+	nfkc := norm.NFKC.String(raw)
+	var run []rune
+	check := func() bool {
+		if len(run) < 2 {
+			run = run[:0]
+			return false
+		}
+		for i := 1; i < len(run); i++ {
+			if isCamelSplit(run, i, 0) {
+				return true
+			}
+		}
+		run = run[:0]
+		return false
+	}
+	for _, r := range nfkc {
+		if isCodeIdentifierSep(r) || isCJKRune(r) {
+			if check() {
+				return true
+			}
+			continue
+		}
+		run = append(run, r)
+	}
+	return check()
+}
+
+// codeIdentifierTokens decomposes CamelCase symbols and separator-joined identifiers/paths
+// (_, /, ., -, :) into deduplicated lowercase tokens, filtering out 1-char tokens (len(tok) < 2)
+// so .search/ wordClause range pruning is never defeated.
+func codeIdentifierTokens(raw string) []string {
+	nfkc := norm.NFKC.String(raw)
+	var out []string
+	add := func(tok string) {
+		tok = fold(tok)
+		if len(tok) < 2 || slices.Contains(out, tok) {
+			return
+		}
+		out = append(out, tok)
+	}
+
+	var run []rune
+	cjk := false
+	flush := func() {
+		if len(run) == 0 {
+			return
+		}
+		if cjk {
+			add(string(run))
+			run = run[:0]
+			cjk = false
+			return
+		}
+		start := 0
+		for i := 1; i < len(run); i++ {
+			if isCamelSplit(run, i, start) {
+				add(string(run[start:i]))
+				start = i
+			}
+		}
+		add(string(run[start:]))
+		run = run[:0]
+	}
+
+	for _, r := range nfkc {
+		if isCodeIdentifierSep(r) {
+			flush()
+			continue
+		}
+		rCJK := isCJKRune(r)
+		if len(run) > 0 && rCJK != cjk {
+			flush()
+		}
+		cjk = rCJK
+		run = append(run, r)
+	}
+	flush()
+	return out
+}
+
 func isAllCJK(s string) bool {
 	hasAny := false
 	for _, r := range s {
@@ -132,6 +246,7 @@ func cjkAnchorTerms(tokens []string) []string {
 }
 
 type scannedLine struct {
+	number  int
 	trimmed string
 	folded  string
 }
@@ -140,7 +255,7 @@ type scannedLine struct {
 func nonEmptyLines(t *findText, skips []func(line string) bool) []scannedLine {
 	rawLines := strings.Split(t.raw, "\n")
 	lines := make([]scannedLine, 0, len(rawLines))
-	for _, l := range rawLines {
+	for i, l := range rawLines {
 		tr := strings.TrimSpace(l)
 		if tr == "" || lineSkipped(l, skips) {
 			continue
@@ -149,19 +264,23 @@ func nonEmptyLines(t *findText, skips []func(line string) bool) []scannedLine {
 		if !t.same {
 			fl = fold(tr)
 		}
-		lines = append(lines, scannedLine{trimmed: tr, folded: fl})
+		lines = append(lines, scannedLine{number: i + 1, trimmed: tr, folded: fl})
 	}
 	return lines
+}
+
+type proximitySnippet struct {
+	start, end int
+	text       string
 }
 
 // proximitySnippets finds minimal windows of at most proximityWindow consecutive non-empty lines that
 // together contain every term in terms. Each matching window yields one compact snippet combining the
 // contributing lines (" | "), clipped to 300 runes.
-func proximitySnippets(t *findText, terms []string, skips []func(line string) bool, maxHits int) []string {
+func proximitySnippets(lines []scannedLine, terms []string, maxHits int) []proximitySnippet {
 	if len(terms) < 2 || maxHits <= 0 {
 		return nil
 	}
-	lines := nonEmptyLines(t, skips)
 	if len(lines) < 2 {
 		return nil
 	}
@@ -174,7 +293,7 @@ func proximitySnippets(t *findText, terms []string, skips []func(line string) bo
 		}
 	}
 
-	var out []string
+	var out []proximitySnippet
 	counts := make([]int, len(terms))
 	covered := 0
 	start := 0
@@ -228,7 +347,7 @@ func proximitySnippets(t *findText, terms []string, skips []func(line string) bo
 			}
 		}
 		if len(parts) > 0 {
-			out = append(out, clip(strings.Join(parts, " | "), 300))
+			out = append(out, proximitySnippet{lines[start].number, lines[end].number, clip(strings.Join(parts, " | "), 300)})
 			if len(out) >= maxHits {
 				return out
 			}

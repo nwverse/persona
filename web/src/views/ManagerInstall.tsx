@@ -1,7 +1,7 @@
 // Making an assistant and installing it (docs/assistant/managers.md "Install codes"): the dialog that asks for its name, and the
 // one-time install code with its countdown (and the install commands when the hub gives them). Settings › Assistants
 // and the sidebar's switcher both open them, so they live outside the settings chunk.
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { t } from "../i18n";
 import { clock, secondsLeft } from "../lib/connect-device";
 import type { InstallCode, Manager } from "../lib/managers";
@@ -22,35 +22,71 @@ export function NewManager({ open, onClose, onMade }: { open: boolean; onClose: 
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => {
-    if (!open) return;
-    setName("");
-    setError("");
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  const scopeEpochRef = useRef(0);
+  const busyRef = useRef(false);
+  const onMadeRef = useRef(onMade);
+
+  useLayoutEffect(() => {
+    openRef.current = open;
+    onMadeRef.current = onMade;
+  });
+
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      scopeEpochRef.current += 1;
+      busyRef.current = false;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    scopeEpochRef.current += 1;
+    busyRef.current = false;
+    setBusy(false);
+    if (open) {
+      setName("");
+      setError("");
+    }
+    return () => {
+      scopeEpochRef.current += 1;
+      busyRef.current = false;
+    };
   }, [open]);
+
+  const isCurrent = (epoch: number) => mountedRef.current && openRef.current && scopeEpochRef.current === epoch;
   const ok = validName(name);
   const make = async () => {
-    if (!ok || busy) return;
+    if (!ok || busyRef.current || !openRef.current) return;
+    const epoch = scopeEpochRef.current;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
       const r = await createManager(name.trim());
-      onMade(r.manager, r);
+      if (!isCurrent(epoch)) return;
+      onMadeRef.current(r.manager, r);
     } catch (e) {
-      setError(managerError(e));
+      if (isCurrent(epoch)) setError(managerError(e));
     } finally {
-      setBusy(false);
+      if (scopeEpochRef.current === epoch) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+      }
     }
   };
   return (
     <Dialog
       open={open}
-      onClose={onClose}
+      onClose={() => { if (!busyRef.current && !busy) onClose(); }}
       width={400}
       title={t("settings-managers.new")}
       footer={
         <>
           <Button tone="quiet" disabled={busy} onClick={onClose}>{t("common.cancel")}</Button>
-          <Button tone="primary" busy={busy} disabled={!ok} onClick={() => void make()}>{t("settings-managers.create")}</Button>
+          <Button tone="primary" busy={busy} disabled={!ok || busy} onClick={() => void make()}>{t("settings-managers.create")}</Button>
         </>
       }
     >
@@ -63,6 +99,7 @@ export function NewManager({ open, onClose, onMade }: { open: boolean; onClose: 
         <input
           autoFocus
           value={name}
+          disabled={busy}
           maxLength={NAME_MAX * 2}
           onChange={(e) => setName(e.target.value)}
           placeholder={t("settings-managers.name_placeholder")}
@@ -81,48 +118,115 @@ export function CodeDialog({ shown, onClose, onCode }: { shown: ShownCode | null
   const now = useNow(1000);
   const [busy, setBusy] = useState(false);
   const [last, setLast] = useState<ShownCode | null>(null);
+  const mountedRef = useRef(true);
+  const shownRef = useRef(shown);
+  const scopeEpochRef = useRef(0);
+  const busyRef = useRef(false);
+  const onCodeRef = useRef(onCode);
+
+  useLayoutEffect(() => {
+    shownRef.current = shown;
+    onCodeRef.current = onCode;
+  });
+
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      scopeEpochRef.current += 1;
+      busyRef.current = false;
+    };
+  }, []);
+
+  const scopeKey = shown ? JSON.stringify([shown.id, shown.name, shown.code.code, shown.code.expires_at, Boolean(shown.fresh)]) : "";
+  useLayoutEffect(() => {
+    scopeEpochRef.current += 1;
+    busyRef.current = false;
+    setBusy(false);
+    return () => {
+      scopeEpochRef.current += 1;
+      busyRef.current = false;
+    };
+  }, [scopeKey]);
+
   useEffect(() => void (shown && setLast(shown)), [shown]);
   const s = shown ?? last;
   if (!s) return null;
   const left = secondsLeft(s.code.expires_at, now);
+  const isCurrent = (epoch: number) => mountedRef.current && shownRef.current !== null && scopeEpochRef.current === epoch;
   const again = async () => {
+    const active = shownRef.current;
+    if (!active || busyRef.current) return;
+    const epoch = scopeEpochRef.current;
+    busyRef.current = true;
     setBusy(true);
     try {
-      const r = await renewCode(s.id, s.name, !!s.fresh);
-      onCode(r.code, r.id);
+      const r = await renewCode(active.id, active.name, !!active.fresh);
+      if (!isCurrent(epoch)) return;
+      onCodeRef.current(r.code, r.id);
     } catch (e) {
-      toast(managerError(e), "error");
+      if (isCurrent(epoch)) toast(managerError(e), "error");
     } finally {
-      setBusy(false);
+      if (scopeEpochRef.current === epoch) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+      }
     }
   };
-  const commands = [
-    { label: t("settings-managers.install_service"), text: s.code.commands?.service },
-    { label: t("settings-managers.install_docker"), text: s.code.commands?.docker },
-  ].filter((c): c is { label: string; text: string } => !!c.text);
+  const rawCommands = [
+    { kind: "service" as const, text: s.code.commands?.service },
+    { kind: "docker" as const, text: s.code.commands?.docker },
+  ].filter((c): c is { kind: "service" | "docker"; text: string } => !!c.text);
+  const commands = rawCommands.map((c) => ({
+    kind: c.kind,
+    label:
+      c.kind === "service"
+        ? t(rawCommands.length === 1 ? "settings-managers.install_command" : "settings-managers.install_service")
+        : t("settings-managers.install_docker"),
+    text: c.text,
+  }));
+  const noteKey =
+    commands.length > 1
+      ? "settings-managers.commands_note"
+      : commands.length === 1
+        ? "settings-managers.command_note"
+        : "settings-managers.code_note";
+  const countdown = <span className="tabular-nums">{t("settings-managers.expires_in", { time: clock(left) })}</span>;
+  const codeBlock = (showCountdown: boolean) => (
+    <div>
+      <div className={cx("mb-1 text-[12px] text-ink-3", showCountdown && "flex items-center gap-2")}>
+        <span className={showCountdown ? "flex-1" : undefined}>{t("settings-managers.code_title")}</span>
+        {showCountdown && countdown}
+      </div>
+      <CopyLine text={s.code.code} big={commands.length === 0} />
+    </div>
+  );
   return (
     <Dialog open={!!shown} onClose={onClose} width={480} title={t("settings-managers.code_for", { name: s.name })} footer={<Button tone="primary" onClick={onClose}>{t("settings-managers.done")}</Button>}>
       {left === 0 ? (
         <div className="flex flex-col items-center gap-3 py-6 text-center">
           <p className="text-[13px] text-ink-2">{t("settings-managers.expired")}</p>
-          <Button tone="primary" busy={busy} onClick={() => void again()}>{t("settings-managers.new_code")}</Button>
+          <Button tone="primary" busy={busy} disabled={busy} onClick={() => void again()}>{t("settings-managers.new_code")}</Button>
         </div>
       ) : (
         <div className="flex flex-col gap-3">
-          <div>
-            <div className="mb-1 flex items-center gap-2 text-[12px] text-ink-3">
-              <span className="flex-1">{t("settings-managers.code_title")}</span>
-              <span className="tabular-nums">{t("settings-managers.expires_in", { time: clock(left) })}</span>
-            </div>
-            <CopyLine text={s.code.code} big />
-          </div>
-          {commands.map((c) => (
-            <div key={c.label}>
-              <div className="mb-1 text-[12px] text-ink-3">{c.label}</div>
-              <CopyLine text={c.text} />
-            </div>
-          ))}
-          <p className="text-[12px] leading-relaxed text-ink-3">{t(commands.length ? "settings-managers.commands_note" : "settings-managers.code_note")}</p>
+          {commands.length > 0 ? (
+            <>
+              {commands.map((c, idx) => (
+                <div key={c.kind}>
+                  <div className={cx("mb-1 text-[12px] text-ink-3", idx === 0 && "flex items-center gap-2")}>
+                    <span className={idx === 0 ? "flex-1" : undefined}>{c.label}</span>
+                    {idx === 0 && countdown}
+                  </div>
+                  <CopyLine text={c.text} />
+                </div>
+              ))}
+              {codeBlock(false)}
+            </>
+          ) : (
+            codeBlock(true)
+          )}
+          <p className="text-[12px] leading-relaxed text-ink-3">{t(noteKey)}</p>
         </div>
       )}
     </Dialog>

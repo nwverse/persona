@@ -297,7 +297,7 @@ internal fun MessageMenuSheet(
             (at.text.isNotBlank() || at.cut != null)
         val translationState = if (canTranslateReply) translationHost?.stateOf(at.id) else null
         val translateChoice = layout.choice(MessageFooterAction.Translate)
-        val showTranslateInMenu = canTranslateReply && when (translateChoice) {
+        val showTranslateInMenu = canTranslateReply && translationHost?.offered(at.id) == true && when (translateChoice) {
             UIPlacementVisibility.More -> true
             UIPlacementVisibility.Pinned -> translationHost?.offersInlineButton(starItem) != true
             else -> false
@@ -429,7 +429,7 @@ internal enum class MessageAction(@StringRes val label: Int, val placement: Plac
     SelectMessages(R.string.chat_export_select_messages, SecondaryAction.SelectMessages),
 }
 
-private fun ChatActionPlacement.separatesCodeRewind(): Boolean =
+internal fun ChatActionPlacement.separatesCodeRewind(): Boolean =
     choice(MessageFooterAction.RewindCode) == UIPlacementVisibility.Pinned ||
         choice(MessageFooterAction.RewindConversation) == UIPlacementVisibility.Hidden || orders(MessageFooterAction.RewindCode.id)
 

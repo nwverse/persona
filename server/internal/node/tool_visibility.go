@@ -64,7 +64,7 @@ func (n *Node) normalizeMCPQuery(params assistantwire.MCPToolsQuery) assistantwi
 	if routine, known := n.assistantRoutineAttestation(params.SessionID.String()); known {
 		params.ModelSourceKnown, params.ModelSourceRoutine = true, routine
 	}
-	n.routerMCPAttestation(params.SessionID.String()).ApplyQuery(&params)
+	n.sessionFlags().RouterMCPAttestation(params.SessionID.String()).ApplyQuery(&params)
 	return params
 }
 
@@ -75,31 +75,16 @@ func (n *Node) assistantRoutineAttestation(id string) (string, bool) {
 		return "", false
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && st.ModelSource.Role == "routine" && st.ModelSource.Routine != "" {
-			return st.ModelSource.Routine, true
+		if st, ok := n.state.Get(id); ok && st.ModelSource().Role == "routine" && st.ModelSource().Routine != "" {
+			return st.ModelSource().Routine, true
 		}
 	}
-	read := func(p *assistantProc) (string, bool) {
-		if p == nil {
-			return "", false
-		}
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		if p.model.Source.Role == "routine" && p.model.Source.Routine != "" {
-			return p.model.Source.Routine, true
-		}
+	idn, ok := n.Assistants().Local(id)
+	if !ok {
 		return "", false
 	}
-	if p := n.processes.Session(id); p != nil {
-		return read(p)
-	}
-	if p := n.processes.Provisional(id); p != nil {
-		return read(p)
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if p := n.spare; p != nil && p.id == id {
-		return read(p)
+	if idn.ModelRoutine != "" {
+		return idn.ModelRoutine, true
 	}
 	return "", false
 }
@@ -158,7 +143,7 @@ func (n *Node) prewarmMCPDiscovery(session string, assistant bool, override ...a
 	if assistant {
 		session = n.canonicalAssistantSession(session)
 	}
-	if isGuest, _, _, _, _ := n.guestSessionInfoFast(session, ""); session == "" || isGuest {
+	if isGuest, _, _, _, _ := n.guests(nil).Lookup(session, "", false); session == "" || isGuest {
 		return
 	}
 	params := n.normalizeMCPQuery(localext.PrewarmQuery(session, assistant, override...))

@@ -53,10 +53,16 @@ func RoleWorker() Role { return Role{role: 1} }
 // RoleAssistant is one of the assistant's own conversations, the Persona tab's.
 func RoleAssistant() Role { return Role{role: 2} }
 
+// RoleBotHome is a bot's open Home Chat: an Agents list worker that also stands in the Bots section (#42034).
+func RoleBotHome() Role { return Role{role: 3} }
+
+func (r Role) isWorker() bool { return r == RoleWorker() || r == RoleBotHome() }
+
 // RoleVisitor is told which role it is.
 type RoleVisitor interface {
 	VisitWorker()
 	VisitAssistant()
+	VisitBotHome()
 }
 
 // Accept tells v which role it is; the zero Role is a defect.
@@ -66,6 +72,8 @@ func (r Role) Accept(v RoleVisitor) {
 		v.VisitWorker()
 	case RoleAssistant():
 		v.VisitAssistant()
+	case RoleBotHome():
+		v.VisitBotHome()
 	default:
 		defect.Raise("fleetcount.Role.Accept", "the zero Role")
 	}

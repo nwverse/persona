@@ -13,12 +13,17 @@ plugins {
 android {
     namespace = "persona.core.data"
     defaultConfig { testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    buildFeatures { buildConfig = true }
+    buildTypes.named("debug") {
+        buildConfigField("boolean", "COMPARE_STORAGE", (providers.gradleProperty("persona.storage").orNull == "shadow").toString())
+    }
 }
 
 dependencies {
     implementation(project(":core:contracts"))
     implementation(project(":core:domain"))
     implementation(project(":core:rustcore"))
+    debugImplementation(project(":core:hub"))
     api(project(":core:inbox"))
     implementation(libs.androidx.core)
     implementation(libs.room.runtime)
@@ -70,5 +75,9 @@ tasks.withType<Test>().configureEach {
     systemProperty("persona.continuity", continuity.get())
     systemProperty("persona.continuity.frameScheduler", "persona.core.data.FlushContinuityFrameScheduler")
     systemProperty("persona.sort", sortShadow.get())
-    if (name == "testDebugUnitTest") forkEvery = 1
+    if (name == "testDebugUnitTest") {
+        // Keep per-class JVM isolation so static shadow diagnostics and loaded JNI/Robolectric state never leak across
+        // classes; separate worker JVMs are safe to run in parallel when CI sets -Ppersona.testMaxParallelForks.
+        forkEvery = 1
+    }
 }

@@ -1,9 +1,11 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -14,7 +16,7 @@ import (
 //
 // The node makes the side's starting point; the manager starts and names it:
 //   - a Claude Code conversation is copied as a Branch is (fork.go), up to its last finished turn when one is running,
-//     under the id the manager chose and noted first, with the side's origin and its link (sessionState.SideOf);
+//     under the id the manager chose and noted first, with the side's origin and its link (record.View.SideOf);
 //   - any other (Codex, and an Antigravity runtime with caps.assistant) gets a read-only record of the conversation,
 //     which the manager puts in the first message of a new conversation of the same launcher, then links
 //     (assistant.aside_link). Other runtime engines still use their existing unsupported response.
@@ -64,67 +66,44 @@ func (n *Node) assistantAsideRPC(ctx context.Context, p assistantAsideParams) (a
 	if reason != "" {
 		return assistantAsideResult{}, refusal("aside_unsupported", reason, nil)
 	}
-	if agent == "claude" {
-		id, midTurn, err := n.forkWith(ctx, parent.SessionID, "", forkOptions{newID: p.NewSessionID, title: strings.TrimSpace(p.Title), asideOf: parent.SessionID})
-		if err == nil {
-			n.notifySessions()
-			return assistantAsideResult{SessionID: id, MidTurn: midTurn, Agent: agent, Parent: parent.SessionID}, nil
-		}
-		if code := rpcCode(err); code != "fork_unsupported" && code != "fork_turn_running" {
+	side := n.cli(agent).(sideSource) // asideRefusal let it through
+	if copied, err := side.copySide(ctx, parent, p); copied != nil || err != nil {
+		if err != nil {
 			return assistantAsideResult{}, err
 		}
-		// Its only turn still running, or a transcript the copy cannot read: a record instead, below.
+		n.notifySessions()
+		copied.Agent, copied.Parent = agent, parent.SessionID
+		return *copied, nil
 	}
-	var st sessionState
-	if n.state != nil {
-		st, _ = n.state.get(parent.SessionID)
-	}
+	st, _ := n.state.Get(parent.SessionID)
+	_, owned := n.state.PersonaStart(parent.SessionID)
 	n.mu.Lock()
-	m := n.modes[parent.SessionID]
+	m, _ := n.settings.View(parent.SessionID)
 	n.mu.Unlock()
-	mode := firstValidMode(agent, n.assistantModeOf(parent.SessionID), parent.PermissionMode)
-	if agent == "codex" {
-		mode = firstValidMode(agent, n.codexPermissionMode(parent.SessionID), parent.PermissionMode)
-	}
-	launcher := firstNonEmpty(parent.Launcher, st.Launcher)
-	model := firstNonEmpty(st.Model, parent.Model)
-	if agent == agyAgent {
-		model = firstNonEmpty(parent.Model, st.Model)
-	}
-	cwd := firstNonEmpty(parent.Cwd, st.Cwd)
-	notedEffort := ""
-	if m.Effort != "" && (m.agyEffortModel == "" || model == "" || agySameModel(model, m.agyEffortModel)) {
-		notedEffort = m.Effort
-	}
-	modelEffort := st.ModelEffort
-	if model != "" && st.Model != "" && !agySameModel(model, st.Model) {
-		modelEffort = ""
-	}
+	mode := firstValidMode(agent, side.sideMode(parent.SessionID), parent.PermissionMode)
+	launcher, cwd := firstNonEmpty(parent.Launcher, st.Launcher()), firstNonEmpty(parent.Cwd, st.Cwd())
+	launcher = firstNonEmpty(launcher, side.sideLauncher(parent))
+	model := modelswitch.InheritedModelForAgent(agent, parent.SourceKind, parent.RequestedModel, firstNonEmpty(n.pickedModel(parent.SessionID), st.Model()), parent.Model, owned)
+	notedEffort := m.EffortFor(model)
+	modelEffort := modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agySameModel)
 	effort := ""
 	if !proto.IsOrchestratorModelID(model) {
-		effort = firstValidEffort(agent, parent.Effort, notedEffort, st.AppEffort, modelEffort)
-	}
-	if agent == agyAgent {
-		// A runtime's listed row may name neither its launcher nor its directory; the manager needs both to start the
-		// side on the same engine, so take them from the runtime and the node's own record.
-		if h := n.agyAsideRuntime(parent); h != nil {
-			launcher = firstNonEmpty(launcher, h.helloLauncher(), agyAgent)
-		}
+		effort = firstValidEffort(agent, parent.Effort, notedEffort, st.AppEffort(), modelEffort)
 	}
 	return assistantAsideResult{Record: n.sideRecord(ctx, parent), Agent: agent, Launcher: launcher, Model: model,
-		Parent: parent.SessionID, Cwd: cwd, PermissionMode: mode, Effort: effort, ConfigDir: st.ConfigDir}, nil
+		Parent: parent.SessionID, Cwd: cwd, PermissionMode: mode, Effort: effort, ConfigDir: st.ConfigDir()}, nil
 }
 
 // asideRefusal is the agent of assistant conversation s, or why it cannot have a side chat.
 func (n *Node) asideRefusal(s proto.Session) (agent, reason string) {
 	id := s.SessionID
-	isGuest, _, _, _, _ := n.guestSessionInfo(id, s.Cwd)
+	isGuest, _, _, _, _ := n.guests(nil).Resolve(id, s.Cwd)
 	switch {
 	case !s.Assistant && !n.isAssistantSession(id):
 		return "", "Side chats of this kind are for assistant conversations"
 	case isGuest:
 		return "", "A guest conversation cannot have a side chat"
-	case n.isVisitorSession(id):
+	case n.sessionFlags().Visitor(id):
 		return "", "A visitor session cannot have a side chat"
 	case s.Archived:
 		return "", "This conversation is archived"
@@ -137,28 +116,60 @@ func (n *Node) asideRefusal(s proto.Session) (agent, reason string) {
 	case originAside:
 		return "", "A side chat cannot have a side chat of its own"
 	}
+	agent = cmp.Or(s.Agent, "claude")
 	if s.SourceKind == proto.SourceRuntime || n.runtimeAssistant(id) {
-		if n.agyAsideRuntime(s) == nil {
-			return "", "Side chats are not available yet for conversations on this engine"
-		}
-		return agyAgent, ""
+		agent = agyAgent // the one runtime that runs assistant conversations with side chats
 	}
-	agent = s.Agent
-	if agent == "" {
-		agent = "claude"
-	}
-	if agent == agyAgent {
-		// An Antigravity conversation the node reaches through its runtime: only an assistant-capable one can start
-		// the side's new conversation on the same engine.
-		if n.agyAsideRuntime(s) == nil {
-			return "", "Side chats are not available yet for conversations on this engine"
-		}
-		return agyAgent, ""
-	}
-	if agent != "claude" && agent != "codex" {
+	if side, ok := n.cli(agent).(sideSource); !ok || !side.hasSides(s) {
 		return "", "Side chats are not available yet for conversations on this engine"
 	}
 	return agent, ""
+}
+
+// sideSource is a CLI whose assistant conversations can have a side chat.
+type sideSource interface {
+	hasSides(s proto.Session) bool
+	// copySide makes parent's side a copy of it. nil: it cannot be copied, and the side starts from a record.
+	copySide(ctx context.Context, parent proto.Session, p assistantAsideParams) (*assistantAsideResult, error)
+	// sideMode is the permission mode conversation id has now, and sideLauncher what runs one whose row names none.
+	sideMode(id string) string
+	sideLauncher(parent proto.Session) string
+}
+
+func (claudeCLI) hasSides(proto.Session) bool { return true }
+func (c claudeCLI) copySide(ctx context.Context, parent proto.Session, p assistantAsideParams) (*assistantAsideResult, error) {
+	id, midTurn, err := c.n.forkWith(ctx, parent.SessionID, "", forkOptions{newID: p.NewSessionID, title: strings.TrimSpace(p.Title), asideOf: parent.SessionID})
+	if err == nil {
+		return &assistantAsideResult{SessionID: id, MidTurn: midTurn}, nil
+	}
+	if code := rpcCode(err); code == "fork_unsupported" || code == "fork_turn_running" {
+		return nil, nil // its only turn still running, or a transcript the copy cannot read
+	}
+	return nil, err
+}
+func (c claudeCLI) sideMode(id string) string       { return c.n.assistantModeOf(id) }
+func (claudeCLI) sideLauncher(proto.Session) string { return "" }
+
+func (codexCLI) hasSides(proto.Session) bool { return true }
+func (codexCLI) copySide(context.Context, proto.Session, assistantAsideParams) (*assistantAsideResult, error) {
+	return nil, nil
+}
+func (c codexCLI) sideMode(id string) string       { return c.n.codexPermissionMode(id) }
+func (codexCLI) sideLauncher(proto.Session) string { return "" }
+
+// Only an assistant-capable runtime can start the side's new conversation on the same engine.
+func (c agyCLI) hasSides(s proto.Session) bool { return c.n.agyAsideRuntime(s) != nil }
+func (agyCLI) copySide(context.Context, proto.Session, assistantAsideParams) (*assistantAsideResult, error) {
+	return nil, nil
+}
+func (c agyCLI) sideMode(id string) string { return c.n.assistantModeOf(id) }
+
+// A runtime's listed row may not name its launcher; the manager needs it to start the side on the same engine.
+func (c agyCLI) sideLauncher(s proto.Session) string {
+	if h := c.n.agyAsideRuntime(s); h != nil {
+		return firstNonEmpty(h.helloLauncher(), agyAgent)
+	}
+	return ""
 }
 
 // agyAsideRuntime is the assistant-capable Antigravity runtime behind conversation s, when it can run a side chat's

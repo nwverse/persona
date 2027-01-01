@@ -56,6 +56,18 @@ def stage_apple(destination, source=ROOT / 'apple', limit=STAGING_LIMIT):
     shutil.copytree(source, destination, ignore=STAGING_IGNORE)
 
 
+def project_objects(project):
+    data = subprocess.check_output(['plutil', '-convert', 'json', '-o', '-', str(project / 'project.pbxproj')],
+                                   text=True, timeout=30)
+    return json.loads(data)['objects']
+
+
+def compiled_sources(objects, target):
+    native = next(obj for obj in objects.values() if obj['isa'] == 'PBXNativeTarget' and obj['name'] == target)
+    phase = next(objects[ref] for ref in native['buildPhases'] if objects[ref]['isa'] == 'PBXSourcesBuildPhase')
+    return [objects[objects[ref]['fileRef']]['path'] for ref in phase['files']]
+
+
 class AppleOfflineProjectTests(unittest.TestCase):
     def setUp(self):
         self.base = yaml.safe_load((ROOT / 'apple/project.yml').read_text())
@@ -69,8 +81,7 @@ class AppleOfflineProjectTests(unittest.TestCase):
         self.project['targets']['Persona']['settings']['base']['SWIFT_ACTIVE_COMPILATION_CONDITIONS'] = \
             modules['settings']['base']['SWIFT_ACTIVE_COMPILATION_CONDITIONS']
         self.project['schemes'] = {name: self.base['schemes'][name] for name in (
-            'Persona', 'PersonaOfflineUnitTests', 'AboutVersionVisualTests',
-            'AboutVersionAccessibilityHost', 'PersonaWatch', 'PersonaVision')}
+            'Persona', 'PersonaOfflineUnitTests', 'PersonaWatch', 'PersonaVision')}
         self.project['targets']['Persona']['dependencies'] = [
             {'target': 'PersonaWatch'}, {'target': 'PersonaShare'},
             *self.project['targets']['Persona']['dependencies'],
@@ -90,6 +101,8 @@ class AppleOfflineProjectTests(unittest.TestCase):
         self.assertIn({'target': 'PersonaWidgets'}, dependencies)
         self.assertIn({'target': 'PersonaNotify'}, dependencies)
         self.assertIn({'package': 'PersonaTerminalVT'}, dependencies)
+        for target in ('Persona', 'PersonaTests', 'PersonaWidgets'):
+            self.assertIn({'package': 'PersonaClientInfo'}, self.result['targets'][target]['dependencies'])
         self.assertEqual(set(self.result['targets']), {
             'Persona', 'PersonaTests', 'PersonaWidgets', 'PersonaNotify',
         })
@@ -99,6 +112,53 @@ class AppleOfflineProjectTests(unittest.TestCase):
         for name in ('PersonaWatch', 'PersonaWatchWidgets', 'PersonaShare', 'PersonaUITests'):
             self.assertNotIn(name, self.result['targets'])
             self.assertNotIn(name, dependencies)
+
+    def test_wire_identity_and_extension_products_are_distinct_direct_dependencies(self):
+        for project in (self.base, self.result):
+            self.assertEqual(project['packages']['PersonaWire'], {'path': 'Packages/PersonaWire'})
+            for name in self.result['targets']:
+                deps = project['targets'][name]['dependencies']
+                self.assertEqual(deps.count({'package': 'PersonaWire'}), 1, name)
+                self.assertEqual(deps.count({'package': 'PersonaWire', 'product': 'PersonaExtensionWire'}), 1, name)
+        # The extension product's transitive dependency cannot replace an explicit import in either target.
+        for name in ('Persona', 'PersonaTests'):
+            changed = deepcopy(self.project)
+            changed['targets'][name]['dependencies'].remove({'package': 'PersonaWire'})
+            with self.assertRaisesRegex(ValueError, f'canonical {name} dependencies'):
+                apple_offline_project.filtered(changed)
+
+    def test_app_core_is_linked_only_by_the_hosts_and_hosted_tests(self):
+        for project, expected in ((self.base, {'Persona', 'PersonaVision', 'PersonaTests'}),
+                                  (self.result, {'Persona', 'PersonaTests'})):
+            self.assertEqual(project['packages']['PersonaAppCore'], {'path': 'Packages/PersonaAppCore'})
+            linked = {name for name, target in project['targets'].items()
+                      if any(d.get('package') == 'PersonaAppCore' for d in target.get('dependencies', []))}
+            self.assertEqual(linked, expected)
+
+    def test_only_hosts_rendering_fields_and_charts_link_settings(self):
+        for project, hosts in ((self.base, {'Persona', 'PersonaVision'}), (self.result, {'Persona'})):
+            self.assertEqual(project['packages']['PersonaSettings'], {'path': 'Packages/PersonaSettings'})
+            linked = {name for name, target in project['targets'].items()
+                      if any(d.get('package') == 'PersonaSettings' for d in target.get('dependencies', []))}
+            self.assertEqual(linked, hosts)
+            for host in hosts:
+                self.assertIn({'package': 'PersonaWire', 'product': 'PersonaExtensionWire'},
+                              project['targets'][host]['dependencies'], host)
+
+    def test_only_composer_hosts_link_persona_chat(self):
+        for project, expected in ((self.base, {'Persona', 'PersonaVision'}), (self.result, {'Persona'})):
+            self.assertEqual(project['packages']['PersonaChat'], {'path': 'Packages/PersonaChat'})
+            consumers = {name for name, target in project['targets'].items()
+                         if any(d.get('package') == 'PersonaChat' for d in target.get('dependencies', []))}
+            self.assertEqual(consumers, expected)
+
+    def test_assistant_logic_is_linked_only_by_its_hosts_and_tests(self):
+        for project, expected in ((self.base, {'Persona', 'PersonaVision', 'PersonaTests'}),
+                                  (self.result, {'Persona', 'PersonaTests'})):
+            self.assertEqual(project['packages']['PersonaAssistant'], {'path': 'Packages/PersonaAssistant'})
+            linked = {name for name, target in project['targets'].items()
+                      if any(dep.get('package') == 'PersonaAssistant' for dep in target.get('dependencies', []))}
+            self.assertEqual(linked, expected)
 
     def test_test_host_and_loader_are_canonical(self):
         tests = self.result['targets']['PersonaTests']
@@ -137,9 +197,13 @@ class AppleOfflineProjectTests(unittest.TestCase):
             'test source path': lambda project: project['targets']['PersonaTests']['sources'][0].__setitem__(
                 'path', 'PersonaTests/TypeScaleTests.swift'),
             'test source excludes': lambda project: project['targets']['PersonaTests']['sources'][0]['excludes'].append(
-                'AboutVersion*'),
+                'TypeScale*'),
+            'chat host dependency': lambda project: project['targets']['Persona']['dependencies'].remove(
+                {'package': 'PersonaChat'}),
             'host package dependency': lambda project: project['targets']['Persona']['dependencies'].remove(
                 {'package': 'PersonaCore'}),
+            'settings package dependency': lambda project: project['targets']['Persona']['dependencies'].remove(
+                {'package': 'PersonaSettings'}),
             'test package dependency': lambda project: project['targets']['PersonaTests']['dependencies'].remove(
                 {'package': 'PersonaCore', 'product': 'PersonaCoreTestSupport'}),
             'package declaration': lambda project: project['packages']['MarkdownUI'].__setitem__('from', '1.0.0'),
@@ -179,13 +243,13 @@ class AppleOfflineProjectTests(unittest.TestCase):
     def test_focused_profile_retains_every_executed_suite_and_shared_helper(self):
         focused = apple_offline_project.filtered(self.project, profile='focused')
         sources = focused['targets']['PersonaTests']['sources']
-        self.assertEqual(sources[1], self.base['targets']['PersonaTests']['sources'][1])
+        self.assertEqual(len(sources), 1)
         self.assertEqual(sources[0], {
             'path': 'PersonaTests',
             'includes': list(apple_offline_project.FOCUSED_FILES),
         })
         self.assertEqual(set(sources[0]['includes']), {
-            'AboutVersionRefractSupport.swift', 'AboutVersionRefractTests.swift', 'FakeHub.swift',
+            'FakeHub.swift',
             'LauncherModelChoiceTests.swift', 'OmpNewAgentTests.swift', 'PageSearchableTests.swift',
             'PaseoPermissionModesTests.swift', 'PaseoProvidersTests.swift', 'StarredMessagesTests.swift',
             'TypeScaleTests.swift',
@@ -295,9 +359,6 @@ class AppleOfflineProjectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             stage_apple(root / 'source/apple')
-            about = ROOT / 'android/refract/about/AboutVersionRow.swift'
-            (root / 'source/android/refract/about').mkdir(parents=True)
-            shutil.copy2(about, root / 'source/android/refract/about/AboutVersionRow.swift')
             (root / 'source/apple/Config.xcconfig').write_text('')
             # Exercise the XcodeGen header preparation without staging binaries or running a native build.
             framework = root / 'source/apple/Packages/PersonaTerminalVT/build/PersonaTerminalVTC.xcframework'
@@ -319,7 +380,6 @@ class AppleOfflineProjectTests(unittest.TestCase):
             self.assertGreaterEqual(set(original['targets']), {
                 'Persona', 'PersonaTests', 'PersonaWidgets', 'PersonaNotify', 'PersonaWatch',
                 'PersonaWatchWidgets', 'PersonaShare', 'PersonaVision', 'PersonaUITests',
-                'AboutVersionAccessibilityHost', 'AboutVersionAccessibilityUITests',
             })
             self.assertEqual(original['targets']['Persona']['dependencies'][:2], [
                 {'target': 'PersonaWatch'}, {'target': 'PersonaShare'},
@@ -341,8 +401,10 @@ class AppleOfflineProjectTests(unittest.TestCase):
             pbx = (project / 'project.pbxproj').read_text()
             native = pbx.split('/* Begin PBXNativeTarget section */', 1)[1].split(
                 '/* End PBXNativeTarget section */', 1)[0]
-            targets = re.findall(r'/\* (Persona\w*|AboutVersion\w*) \*/ = \{\n\s*isa = PBXNativeTarget;', native)
+            targets = re.findall(r'/\* (Persona\w*) \*/ = \{\n\s*isa = PBXNativeTarget;', native)
             self.assertEqual(sorted(targets), ['Persona', 'PersonaNotify', 'PersonaTests', 'PersonaWidgets'])
+            self.assertNotIn('ComposerBannerCoordinator.swift', pbx)
+            self.assertNotIn('ComposerBannerCoordinatorTests.swift', pbx)
             copy = pbx.split('/* Begin PBXCopyFilesBuildPhase section */', 1)[1].split(
                 '/* End PBXCopyFilesBuildPhase section */', 1)[0]
             for required in ('PersonaWidgets', 'PersonaNotify'):
@@ -351,6 +413,14 @@ class AppleOfflineProjectTests(unittest.TestCase):
                 self.assertNotIn(excluded, copy)
             self.assertIn('TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Persona.app/Persona";', pbx)
             self.assertIn('BUNDLE_LOADER = "$(TEST_HOST)";', pbx)
+            objects = project_objects(project)
+            host = {Path(source).name for source in compiled_sources(objects, 'Persona')}
+            for name in ('ExtensionChartV17', 'ExtensionComponents', 'DataChart'):
+                self.assertIn(f'{name}.swift', host)
+            self.assertNotIn('ExtensionChartGeometry.swift', host)
+            tests = {Path(source).name for source in compiled_sources(objects, 'PersonaTests')}
+            self.assertIn('DataChartSelectionTests.swift', tests)
+            self.assertNotIn('ExtensionChartGeometryTests.swift', tests)
             scheme = (project / 'xcshareddata/xcschemes/PersonaOfflineUnitTests.xcscheme').read_text()
             self.assertIn('BuildableName = "Persona.app"', scheme)
             self.assertIn('BuildableName = "PersonaTests.xctest"', scheme)
@@ -362,15 +432,12 @@ class AppleOfflineProjectTests(unittest.TestCase):
             generated_terminal = subprocess.run(generate_offline, env=environment, capture_output=True,
                                                 text=True, timeout=60)
             self.assertEqual(generated_terminal.returncode, 0, generated_terminal.stdout + generated_terminal.stderr)
-            project_json = subprocess.check_output(['plutil', '-convert', 'json', '-o', '-',
-                                                    str(project / 'project.pbxproj')], text=True, timeout=30)
-            objects = json.loads(project_json)['objects']
-            test_target = next(obj for obj in objects.values() if obj['isa'] == 'PBXNativeTarget'
-                               and obj['name'] == 'PersonaTests')
-            source_phase = next(objects[ref] for ref in test_target['buildPhases']
-                                if objects[ref]['isa'] == 'PBXSourcesBuildPhase')
-            compiled = [objects[objects[ref]['fileRef']]['path'] for ref in source_phase['files']]
-            self.assertEqual(compiled, ['TerminalGridTests.swift'])
+            objects = project_objects(project)
+            self.assertEqual(compiled_sources(objects, 'PersonaTests'), ['TerminalGridTests.swift'])
+            chat_hosts = sorted(obj['name'] for obj in objects.values() if obj['isa'] == 'PBXNativeTarget'
+                                for ref in obj.get('packageProductDependencies', [])
+                                if objects[ref].get('productName') == 'PersonaChat')
+            self.assertEqual(chat_hosts, ['Persona'])
             whole_project = root / 'source/apple/Persona.xcodeproj'
             generated_whole = subprocess.run(['xcodegen', 'generate', '--spec',
                                               str(root / 'source/apple/project.yml'), '--project-root',
@@ -380,12 +447,11 @@ class AppleOfflineProjectTests(unittest.TestCase):
             whole_pbx = (whole_project / 'project.pbxproj').read_text()
             whole_native = whole_pbx.split('/* Begin PBXNativeTarget section */', 1)[1].split(
                 '/* End PBXNativeTarget section */', 1)[0]
-            whole_targets = re.findall(r'/\* (Persona\w*|AboutVersion\w*) \*/ = \{\n\s*isa = PBXNativeTarget;',
+            whole_targets = re.findall(r'/\* (Persona\w*) \*/ = \{\n\s*isa = PBXNativeTarget;',
                                        whole_native)
             self.assertGreaterEqual(set(whole_targets), {
                 'Persona', 'PersonaTests', 'PersonaWidgets', 'PersonaNotify', 'PersonaWatch',
                 'PersonaWatchWidgets', 'PersonaShare', 'PersonaVision', 'PersonaUITests',
-                'AboutVersionAccessibilityHost', 'AboutVersionAccessibilityUITests',
             })
             whole_copy = whole_pbx.split('/* Begin PBXCopyFilesBuildPhase section */', 1)[1].split(
                 '/* End PBXCopyFilesBuildPhase section */', 1)[0]

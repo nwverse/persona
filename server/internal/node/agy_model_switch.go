@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -13,6 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -35,19 +41,6 @@ var agyModelCatalogCache = struct {
 
 func agyCatalogEntryFrom(e agy.SwitchOrchEntry) agyCatalogEntry {
 	return agyCatalogEntry{efforts: slices.Clone(e.Efforts), defaultEffort: e.DefaultEffort}
-}
-
-func switchOrchModeOf(m sessionModes) agy.SwitchOrchMode {
-	om := agy.SwitchOrchMode{
-		Mode:        m.Mode,
-		Effort:      m.Effort,
-		EffortAt:    m.EffortAt,
-		EffortModel: m.agyEffortModel,
-	}
-	if m.Model != nil {
-		om.Model = &agy.SwitchOrchPendingModel{Model: m.Model.Model, From: m.Model.From, At: m.Model.At}
-	}
-	return om
 }
 
 // agyModelCatalogCacheDeps binds only the global catalog cache; recordAgyModelCatalog has no Node.
@@ -83,11 +76,9 @@ func (n *Node) switchOrchDeps() agy.SwitchOrchDeps {
 	d.Home = n.home
 	d.HasRuntimes = n.runtimes != nil
 
-	d.Fingerprint = n.catalogFingerprint
+	d.Fingerprint = n.launcherConfig().CatalogFingerprint
 	d.CachedModels = func(key string) ([]proto.AgentModel, bool) {
-		launcherModelsCache.Lock()
-		cached, ok := launcherModelsCache.got[key]
-		launcherModelsCache.Unlock()
+		cached, _, ok := launchers.CachedModels(key)
 		return cached.Models, ok
 	}
 	d.RuntimeCatalog = func(name, model string) (agy.SwitchOrchEntry, bool) {
@@ -98,31 +89,30 @@ func (n *Node) switchOrchDeps() agy.SwitchOrchDeps {
 	d.ShownModel = n.shownModel
 	d.StateLauncherModel = func(id string) (string, string) {
 		if n.state != nil {
-			if st, ok := n.state.get(id); ok {
-				return st.Launcher, st.Model
+			if st, ok := n.state.Get(id); ok {
+				return st.Launcher(), st.Model()
 			}
 		}
 		return "", ""
 	}
 	d.StateAppMode = func(id string) string {
 		if n.state != nil {
-			if st, ok := n.state.get(id); ok {
-				return st.AppMode
+			if st, ok := n.state.Get(id); ok {
+				return st.AppMode()
 			}
 		}
 		return ""
 	}
 	d.Mode = func(id string) (agy.SwitchOrchMode, bool) {
 		n.mu.Lock()
-		m, has := n.modes[id]
+		v, has := n.settings.View(id)
 		n.mu.Unlock()
-		return switchOrchModeOf(m), has
+		return v.Agy(), has
 	}
 	d.Agents = func() []host.Agent {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		out := make([]host.Agent, 0, len(n.agents))
-		for _, a := range n.agents {
+		v := n.panes.View()
+		out := make([]host.Agent, 0, v.AgentCount())
+		for _, a := range v.Agents() {
 			out = append(out, a)
 		}
 		return out
@@ -140,11 +130,13 @@ func (n *Node) switchOrchDeps() agy.SwitchOrchDeps {
 		return ""
 	}
 
-	d.SwitchingRefusal = n.switchingRefusal
+	d.SwitchingRefusal = n.switching().Refusal
 	d.TakeWrites = func(id string) func() { return n.execution().Writes().Take(id) }
 	d.Agent = n.agent
 	d.WorkSentRecent = func(pane string, at time.Time) bool { return n.workSent.recent(pane, at) }
-	d.CheckPane = n.checkPane
+	d.CheckPane = func(ctx context.Context, pane, kind, clearDraft string) error {
+		return n.checkPaneFor(ctx, pane, kind, sendOpts{ClearDraft: clearDraft})
+	}
 	d.StartNotice = panebind.StartNotice
 	d.BusyRefusal = func() error {
 		return refusal(notDelivered, "Agent is busy; wait for the current turn to finish before switching model or effort", nil)
@@ -173,7 +165,7 @@ func (n *Node) switchOrchDeps() agy.SwitchOrchDeps {
 	d.PrevEffort = func(id string) string {
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		return n.modes[id].Effort
+		return n.settings.Effort(id)
 	}
 	return d
 }
@@ -215,10 +207,8 @@ func (n *Node) agyCatalogModels(launcher string) []proto.AgentModel {
 		return nil
 	}
 	name := cmp.Or(strings.TrimSpace(launcher), agyAgent)
-	key := n.home + "\x00" + name + "\x00" + agyAgent + "\x00" + n.catalogFingerprint(name)
-	launcherModelsCache.Lock()
-	cached, ok := launcherModelsCache.got[key]
-	launcherModelsCache.Unlock()
+	key := n.home + "\x00" + name + "\x00" + agyAgent + "\x00" + n.launcherConfig().CatalogFingerprint(name)
+	cached, _, ok := launchers.CachedModels(key)
 	if ok && len(cached.Models) > 0 {
 		return cached.Models
 	}
@@ -254,10 +244,6 @@ func (n *Node) agyRuntimeModelEffort(launcher, model, effort string) (string, st
 }
 
 func agySameModel(a, b string) bool { return agy.SameModel(a, b) }
-
-func agyShownEffort(m sessionModes, activeModel, fromTranscript string) string {
-	return agy.SwitchOrchShownEffort(switchOrchModeOf(m), activeModel, fromTranscript, pendingModelTTL)
-}
 
 // agyPaneControls populates live model, effort and permission controls on a terminal agy row.
 func (n *Node) agyPaneControls(s *proto.Session, id string) {
@@ -300,25 +286,9 @@ func (n *Node) agyTranscriptModel(id, pane string) string {
 }
 
 func (n *Node) noteAgySwitch(id, model, from, effortModel, effort string, setEffort bool) {
-	now := time.Now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.modes == nil {
-		n.modes = map[string]sessionModes{}
-	}
-	m := n.modes[id]
-	om := switchOrchModeOf(m)
-	agy.SwitchOrchNoteSwitch(&om, model, from, effortModel, effort, setEffort, now, pendingModelTTL)
-	if om.ClearAwaited {
-		m.Awaited = nil
-	}
-	if om.Model != nil {
-		m.Model = &pendingModel{Model: om.Model.Model, From: om.Model.From, At: om.Model.At}
-	} else {
-		m.Model = nil
-	}
-	m.Effort, m.EffortAt, m.agyEffortModel = om.Effort, om.EffortAt, om.EffortModel
-	n.modes[id] = m
+	n.settings.NoteAgy(id, model, from, effortModel, effort, setEffort, time.Now())
 }
 
 func (n *Node) runAgySwitchCommand(ctx context.Context, pane, cmd, before string, check func(delta string) error) (string, error) {
@@ -366,4 +336,134 @@ func (n *Node) setAgyPermissionMode(ctx context.Context, pane, want string) erro
 // selects its own tier; an unsuffixed model keeps the previous effort only if supported.
 func (n *Node) reconcileAgyEffort(id, launcher, model string) string {
 	return agy.SwitchOrchReconcileEffort(n.switchOrchDeps(), id, launcher, model)
+}
+
+// Antigravity's own part of a switch to or from another CLI (sessionexec/switchflow).
+
+func (agyCLI) rowsNamedByPane() {}
+
+func (c agyCLI) Own(id string) (string, bool) { return c.recorded(id, agyAgent) }
+
+func (c agyCLI) Folder(id string, a host.Agent) string {
+	st, _ := c.n.state.Get(id)
+	return firstNonEmpty(st.Cwd(), a.Cwd)
+}
+
+func (c agyCLI) runsInTerminal(ctx context.Context, launcher string) bool {
+	return agy.TerminalLauncher(c.n.launcherConfig().AgentKind(launcher, ""), launcher, func() ([]proto.Launcher, error) { return c.n.launchers(ctx) })
+}
+
+func (c agyCLI) VerifyOwn(ctx context.Context, own string) error {
+	if !c.runsInTerminal(ctx, own) {
+		return fmt.Errorf("its launcher %s no longer runs Antigravity in a terminal, so it could not be brought back on it", own)
+	}
+	return nil
+}
+
+func (c agyCLI) Busy(ctx context.Context, id string) string {
+	a, live, starting := c.n.terminalNow(ctx, id)
+	if !live {
+		return ""
+	}
+	return modelswitch.AgyBusy(a.AgentStatus, c.n.workSent.recent(a.PaneID, time.Now()), starting)
+}
+
+func (c agyCLI) StillOpen(id string) error {
+	if conv := c.n.agyHandoffConversation(id); conv != "" && agyPresenceHeld(c.n.agyRootFor(conv), conv) {
+		return errors.New("an Antigravity process still has the conversation open")
+	}
+	return nil
+}
+
+// Departure names the durable agy-<uuid> transcript of the pane's conversation, which ComeBack can resume.
+func (c agyCLI) Departure(id, pane string) (leg, native string) {
+	if native = c.n.agyConversation(id, pane); native == "" {
+		return id, ""
+	}
+	return agyAgent + "-" + native, native
+}
+
+func (c agyCLI) ComeBack(ctx context.Context, m *switchflow.Move) error {
+	launch, err := c.n.launcherFor(c.n.startKind(ctx))
+	if err != nil {
+		return err
+	}
+	prev := m.Before()
+	_, err = c.n.startWorkAgentWithResume(ctx, launch, m.Folder(), m.Own(), agyAgent, prev.Model(), prev.ModelEffort(), prev.AppMode(), "", m.Site().Agent().WorkspaceID, "", m.Native())
+	m.RestoreRecord(c.n.state)
+	return err
+}
+
+func (c agyCLI) Left(m *switchflow.Move) {
+	legID := agyAgent + "-" + m.Native()
+	if _, exists := c.n.state.Get(legID); m.Native() != "" && !exists {
+		prev := m.Before()
+		c.n.state.RememberAgySwitchLeg(legID, recordwire.SwitchLeg{Launcher: m.Own(), Cwd: m.Folder(), Model: prev.Model(), Effort: prev.ModelEffort(), Mode: prev.AppMode(),
+			Readonly: prev.DispatchReadonly(), Boundary: prev.BoundaryConstraints(), StartedAt: prev.StartedAt()})
+	}
+}
+
+func (agyCLI) CheckEffort(effort string) error {
+	return modelswitch.ValidEngineEffort(agyAgent, effort)
+}
+
+func (c agyCLI) CheckLauncher(ctx context.Context, launcher, _ string) error {
+	if err := c.n.launcherRuns(ctx, launcher, agyAgent); err != nil {
+		return err
+	}
+	if isDesktopLauncher(launcher) {
+		return refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s does not run Antigravity in a terminal", launcher), nil)
+	}
+	return nil // fresh checks the model
+}
+
+func (c agyCLI) Fresh(ctx context.Context, ps proto.PendingSwitch) (model, effort string, err error) {
+	effort = modelswitch.PickedEffort(ps.Effort)
+	if model, err = c.n.agyPaneStartModel(ctx, ps.Launcher, ps.Model, effort); err != nil {
+		return "", "", refusal(proto.CodeSwitchModelLocked, fmt.Sprintf("launcher %s would not run model %s: %v", ps.Launcher, ps.Model, err), nil)
+	}
+	return model, effort, nil
+}
+
+// Parked: an Antigravity conversation (agy-<uuid>) needs its files, and no process or other pane having it open.
+func (c agyCLI) Parked(_ context.Context, p *switchflow.Plan, id string) (cwd, model, why string) {
+	conv, ok := modelswitch.AgySessionConversation(id)
+	if c.n.launcherConfig().LauncherRemoteAgent(p.Launcher()) {
+		return "", p.Model(), "the launcher runs Antigravity on remote agents"
+	} else if !ok {
+		return "", p.Model(), "not an Antigravity conversation"
+	}
+	dir := c.n.agyRootFor(conv)
+	root, err := agyBrain(dir, conv)
+	if err != nil {
+		return "", p.Model(), "its Antigravity conversation is gone"
+	}
+	root.Close()
+	if c.n.panes.View().AgyClaimedElsewhere("", conv) || agyPresenceHeld(dir, conv) {
+		return "", p.Model(), "an Antigravity process has it open"
+	}
+	st, _ := c.n.state.Get(id)
+	cwd, why = modelswitch.ParkedFolder(st.Cwd(), p.Folder())
+	return cwd, p.Model(), why
+}
+
+func (c agyCLI) StartLeg(ctx context.Context, m *switchflow.Move, h *recordwire.Handoff, cwd, prompt string) (string, error) {
+	launch, err := c.n.launcherFor(c.n.startKind(ctx))
+	if err != nil {
+		return "", err
+	}
+	conv, model := "", m.FreshModel()
+	if h.Resumed {
+		conv, model = modelswitch.AgyResumeConversation(m.Parked()), m.ResumeModel()
+	}
+	s, err := c.n.startWorkAgentWithResume(ctx, launch, cwd, m.Pick().Launcher, agyAgent, model, m.Effort(), m.Mode(), prompt, m.Site().Agent().WorkspaceID, "", conv)
+	if s == nil {
+		return "", err
+	}
+	return s.SessionID, err
+}
+
+// RecordIn: a pane's agent is recorded by its pane, whichever conversation it runs.
+func (agyCLI) RecordIn(pane, _ string) string {
+	return otherSession(host.Agent{Agent: agyAgent, PaneID: pane})
 }

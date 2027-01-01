@@ -191,17 +191,194 @@ struct ComposerModesMenuTests {
         #expect(opus != ComposerModesMenu(title: .init(model: "Opus 5.5", effort: "Max"), disclosure: false, items: items))
         #expect(opus != ComposerModesMenu(title: .init(model: "Opus 5.5", effort: "High"), disclosure: true, items: items))
     }
+
+    // Dark/light appearance must propagate into the child UIHostingController and its trait collection immediately
+    // (including before window attachment) WITHOUT locking `MenuIslandController`'s own `overrideUserInterfaceStyle`
+    // (which would block live window Dark→Light transitions and leave light-mode model names washed out in white).
+    @Test func menuIslandSyncsDarkAndLightInterfaceStyle() async {
+        let preWindowHost = UIHostingController(rootView: AnyView(Color.clear))
+        let preWindowIsland = MenuIslandController(host: preWindowHost, interfaceStyle: .dark)
+        preWindowIsland.loadViewIfNeeded()
+        #expect(preWindowIsland.overrideUserInterfaceStyle == .unspecified)
+        #expect(preWindowIsland.view.overrideUserInterfaceStyle == .unspecified)
+        #expect(preWindowHost.overrideUserInterfaceStyle == .dark)
+        #expect(preWindowHost.view.overrideUserInterfaceStyle == .dark)
+        #expect(preWindowHost.traitCollection.userInterfaceStyle == .dark)
+        preWindowIsland.syncInterfaceStyle(.light)
+        #expect(preWindowIsland.overrideUserInterfaceStyle == .unspecified)
+        #expect(preWindowIsland.view.overrideUserInterfaceStyle == .unspecified)
+        #expect(preWindowHost.overrideUserInterfaceStyle == .light)
+        #expect(preWindowHost.view.overrideUserInterfaceStyle == .light)
+        #expect(preWindowHost.traitCollection.userInterfaceStyle == .light)
+
+        let page = IslandPage()
+        page.enabled = true
+        let seen = SeenEnvironment()
+        let host = UIHostingController(rootView: PageAroundIsland(page: page, seen: seen))
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map(UIWindow.init(windowScene:)) ?? UIWindow()
+        defer { window.isHidden = true }
+        window.overrideUserInterfaceStyle = .dark
+        window.frame = CGRect(x: 0, y: 0, width: 200, height: 120)
+        window.rootViewController = host
+        window.isHidden = false
+        await settle(host)
+        #expect(seen.colorScheme == .dark)
+
+        // Live Dark -> Light window transition without any SwiftUI `.environment(\.colorScheme, ...)` mutation.
+        window.overrideUserInterfaceStyle = .light
+        await settle(host)
+        #expect(seen.colorScheme == .light)
+
+        // Stale dark page environment (e.g. background app-switcher snapshot / LookBlink, #4496) must not override a light window.
+        page.scheme = .dark
+        await settle(host)
+        #expect(seen.colorScheme == .light)
+
+        // LookBlink round-trip: light -> dark snapshot -> light without SwiftUI page changes returns to light.
+        window.overrideUserInterfaceStyle = .dark
+        window.layoutIfNeeded()
+        await settle(host)
+        #expect(seen.colorScheme == .dark)
+        window.overrideUserInterfaceStyle = .light
+        window.layoutIfNeeded()
+        await settle(host)
+        #expect(seen.colorScheme == .light)
+
+        // Back to dark follows cleanly.
+        window.overrideUserInterfaceStyle = .dark
+        await settle(host)
+        #expect(seen.colorScheme == .dark)
+    }
+
+    // LayoutIsland must also follow live window Dark↔Light transitions without stalling in dark mode on a light window.
+    @Test func layoutIslandFollowsLiveWindowDarkAndLightTransitions() async {
+        let seen = SeenEnvironment()
+        let host = UIHostingController(rootView: LayoutIsland(content: SeeIslandEnvironment(seen: seen)))
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map(UIWindow.init(windowScene:)) ?? UIWindow()
+        defer { window.isHidden = true }
+        window.overrideUserInterfaceStyle = .dark
+        window.frame = CGRect(x: 0, y: 0, width: 200, height: 120)
+        window.rootViewController = host
+        window.isHidden = false
+        await settle(host)
+        #expect(seen.colorScheme == .dark)
+
+        window.overrideUserInterfaceStyle = .light
+        await settle(host)
+        #expect(seen.colorScheme == .light)
+
+        window.overrideUserInterfaceStyle = .dark
+        await settle(host)
+        #expect(seen.colorScheme == .dark)
+    }
+
+    // End-to-end rendered test of `MenuIsland` + `ComposerModesMenu` + `ComposerModelLabel`:
+    // verifies that actual rendered pixels inside SwiftUI's UIKit-backed `Menu` button switch from bright dark-mode
+    // ink to dark light-mode ink after a live Dark -> Light window transition (not just environment values).
+    @Test func composerModesMenuInsideMenuIslandUpdatesRenderedLabelInkAcrossDarkToLight() async throws {
+        struct StaticMenuItems: View, Equatable {
+            var body: some View { Button("Gemini 4 Neon") {} }
+        }
+        let menu = ComposerModesMenu(
+            title: .init(model: "Gemini 4 Neon", effort: "Medium"),
+            disclosure: true,
+            items: StaticMenuItems()
+        )
+        let host = UIHostingController(rootView: MenuIsland(content: menu).padding(8))
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        window.frame = CGRect(x: 0, y: 0, width: 260, height: 80)
+        window.overrideUserInterfaceStyle = .dark
+        window.backgroundColor = .black
+        window.rootViewController = host
+        window.isHidden = false
+        await settle(host)
+
+        func snapshotDarkestAndBrightestLuminance(bgColor: UIColor) -> (darkest: CGFloat, brightest: CGFloat) {
+            window.backgroundColor = bgColor
+            window.layoutIfNeeded()
+            let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
+            let image = renderer.image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            guard let cg = image.cgImage else { return (1, 0) }
+            let w = cg.width, h = cg.height
+            var bytes = [UInt8](repeating: 0, count: w * h * 4)
+            let ctx = CGContext(
+                data: &bytes, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+            ctx?.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            var minLum: CGFloat = 1, maxLum: CGFloat = 0
+            for i in stride(from: 0, to: bytes.count, by: 4) {
+                let lum = (0.2126 * CGFloat(bytes[i]) + 0.7152 * CGFloat(bytes[i + 1]) + 0.0722 * CGFloat(bytes[i + 2])) / 255
+                if lum < minLum { minLum = lum }
+                if lum > maxLum { maxLum = lum }
+            }
+            return (minLum, maxLum)
+        }
+
+        // In Dark Mode on black background, bright ink (> 0.75 luminance) must be drawn.
+        let darkSnap = snapshotDarkestAndBrightestLuminance(bgColor: .black)
+        #expect(darkSnap.brightest > 0.75, "Dark mode model label must render bright ink, got \(darkSnap.brightest)")
+
+        // Live Dark -> Light transition: on white background, crisp dark ink (< 0.25 luminance) must be drawn (NOT stuck at #F2F2F7!).
+        window.overrideUserInterfaceStyle = .light
+        await settle(host)
+        let lightSnap = snapshotDarkestAndBrightestLuminance(bgColor: .white)
+        #expect(lightSnap.darkest < 0.25, "Light mode model label after Dark->Light must render dark ink, got \(lightSnap.darkest)")
+
+        // Live Light -> Dark transition: back to bright ink (> 0.75 luminance).
+        window.overrideUserInterfaceStyle = .dark
+        await settle(host)
+        let darkAgain = snapshotDarkestAndBrightestLuminance(bgColor: .black)
+        #expect(darkAgain.brightest > 0.75, "Dark mode model label after Light->Dark must render bright ink, got \(darkAgain.brightest)")
+    }
+
+    // ComposerModelLabel resolves concrete non-dynamic RGBA colors from its SwiftUI ColorScheme so even if iOS 27
+    // Liquid Glass or a UIButton inside MenuIsland evaluates with a light UITraitCollection in dark mode, the model
+    // name and effort remain bright, high-contrast, and immune to reverting to black.
+    @Test func composerModelLabelResolvesConcreteHighContrastInkInDarkAndLight() {
+        func brightness(_ color: Color, under traits: UITraitCollection) -> CGFloat {
+            let ui = UIColor(color).resolvedColor(with: traits)
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            ui.getRed(&r, green: &g, blue: &b, alpha: &a)
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        let lightTraits = UITraitCollection(userInterfaceStyle: .light)
+        let darkTraits = UITraitCollection(userInterfaceStyle: .dark)
+
+        let darkPrimary = ComposerModelLabel.resolvedPrimaryInk(for: .dark, usesBeautifulUI: false)
+        let darkSecondary = ComposerModelLabel.resolvedSecondaryInk(for: .dark, usesBeautifulUI: false)
+        // Must stay bright even when queried against a mismatched `.light` UITraitCollection!
+        #expect(brightness(darkPrimary, under: darkTraits) > 0.85)
+        #expect(brightness(darkPrimary, under: lightTraits) > 0.85)
+        #expect(brightness(darkSecondary, under: darkTraits) > 0.60)
+        #expect(brightness(darkSecondary, under: lightTraits) > 0.60)
+
+        let lightPrimary = ComposerModelLabel.resolvedPrimaryInk(for: .light, usesBeautifulUI: false)
+        let lightSecondary = ComposerModelLabel.resolvedSecondaryInk(for: .light, usesBeautifulUI: false)
+        #expect(brightness(lightPrimary, under: lightTraits) < 0.20)
+        #expect(brightness(lightPrimary, under: darkTraits) < 0.20)
+        #expect(brightness(lightSecondary, under: lightTraits) < 0.48)
+    }
 }
 
 /// What a view in an island's root sees of the environment (`theIslandCarriesWhatThePageSetsAroundIt`).
 private final class SeenEnvironment {
     var isEnabled: Bool?
     var legibilityWeight: LegibilityWeight?
+    var colorScheme: ColorScheme?
 }
 
 /// A page with a menu island in it, disabled while `enabled` is false (`anIslandThatAppearedDisabledIsEnabledWithThePage`).
 @Observable private final class IslandPage {
     var enabled = false
+    var scheme: ColorScheme? = nil
 }
 
 private struct PageAroundIsland: View {
@@ -209,7 +386,12 @@ private struct PageAroundIsland: View {
     let seen: SeenEnvironment
 
     var body: some View {
-        MenuIsland(content: SeeIslandEnvironment(seen: seen)).disabled(!page.enabled)
+        let base = MenuIsland(content: SeeIslandEnvironment(seen: seen)).disabled(!page.enabled)
+        if let scheme = page.scheme {
+            base.environment(\.colorScheme, scheme)
+        } else {
+            base
+        }
     }
 }
 
@@ -217,11 +399,15 @@ private struct PageAroundIsland: View {
 private struct SeeIslandEnvironment: View, Equatable {
     let seen: SeenEnvironment
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
 
     nonisolated static func == (_: Self, _: Self) -> Bool { true }
 
     var body: some View {
-        let _ = { seen.isEnabled = isEnabled }()
+        let _ = {
+            seen.isEnabled = isEnabled
+            seen.colorScheme = colorScheme
+        }()
         Color.clear.frame(width: 40, height: 20)
     }
 }

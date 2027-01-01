@@ -1,64 +1,73 @@
 package node
 
-import "github.com/nwverse/persona/server/internal/node/agentexec/agy"
+import (
+	"time"
 
-// agyCompactionCursor aliases the pure checkpoint-matching cursor owned by node/agentexec/agy.
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+)
+
 type agyCompactionCursor = agy.CompactionCursor
 
 func localAgyCompactionRuntime(h *runtimeConn) bool {
-	return h != nil && h.agent() == agyAgent && !h.isDaemon() && !h.remoteAgent()
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return agy.IsLocalCompactionRuntime(h.hello.Agent, h.hello.Runtime, h.daemon, h.hello.Caps.RemoteAgent)
 }
 
-func (n *Node) refreshAgyCompactions(id string, assistant bool, pass *codexListPass) {
+func (n *Node) refreshAgyCompactions(id string, assistant bool, pass *agyRound) {
 	if n.state == nil {
 		return
 	}
-	st, ok := n.state.get(id)
-	if !ok || !agy.CompactionSessionEligible(st.RemoteAgent, assistant, st.RuntimeAssistant, st.TaskExecution, st.IsMain) {
+	st, ok := n.state.Get(id)
+	h := n.runtimes.ownerOf(id)
+	if !ok || !agy.CompactionSessionEligible(st.RemoteAgent(), assistant, st.RuntimeAssistant(), st.TaskExecution(), st.IsMain()) || !localAgyCompactionRuntime(h) {
 		return
 	}
-	if !localAgyCompactionRuntime(n.runtimes.ownerOf(id)) {
-		return
+	// Never hold Writes() across transcript disk I/O; acquire only if no write ran in between.
+	if seq, busy := n.execution().Writes().Snapshot(id); !busy {
+		n.observeAgyCompactions(h, id, false, pass, &seq)
 	}
-	// A list can be built while session.send is still acknowledging an input or /compact.
-	// The send checks again under this lock, so a late list cannot undo its context bookkeeping.
-	unlock, ok := n.execution().Writes().TryTake(id)
-	if !ok {
-		return
-	}
-	defer unlock()
-	n.observeAgyCompactionsLockedIn(id, false, pass)
 }
 
-// observeAgyCompactionsLocked runs with the session's typing lock. The first readable transcript is a
-// baseline after restart. A conversation just created by this node can start with an empty baseline.
-func (n *Node) observeAgyCompactionsLocked(id string, startedNew bool) *agyCompactionCursor {
-	return n.observeAgyCompactionsLockedIn(id, startedNew, nil)
+func (n *Node) observeAgyCompactionsLocked(h *runtimeConn, id string, startedNew bool) *agyCompactionCursor {
+	return n.observeAgyCompactions(h, id, startedNew, nil, nil)
 }
 
-func (n *Node) observeAgyCompactionsLockedIn(id string, startedNew bool, pass *codexListPass) *agyCompactionCursor {
-	conversation, ok := agy.CompactionConversationID(id, validID)
+func (n *Node) observeAgyCompactionsLockedIn(id string, startedNew bool, pass *agyRound) *agyCompactionCursor {
+	return n.observeAgyCompactions(nil, id, startedNew, pass, nil)
+}
+
+func (n *Node) observeAgyCompactions(h *runtimeConn, id string, startedNew bool, pass *agyRound, snapshotSeq *uint64) *agyCompactionCursor {
+	if h == nil {
+		h = n.runtimes.ownerOf(id)
+	}
+	var conversation, dir string
+	var ok bool
+	if localAgyCompactionRuntime(h) {
+		dir = h.agyDataDir()
+		n.rememberAgyRoot(dir)
+		conversation, _, ok = n.agyRuntimeConversation(h, id)
+	} else {
+		conversation, ok = agy.CompactionConversationID(id, validID)
+	}
 	if !ok {
 		return nil
 	}
-	u, readable := n.agyTranscriptMeta(conversation)
-	// Compaction bookkeeping needs an observation made under the typing lock. Later list readers can share it.
+	dir = agy.ResolveCompactionRoot(dir, conversation, n.agyRootKnownFor)
+	u, readable := n.agyTranscriptMetaIn(dir, conversation, time.Now().UTC(), agyTranscriptPath)
 	pass.rememberAgyMeta(conversation, u, readable)
-	n.mu.Lock()
-	cursor := n.agyCompactions[id]
-	known := cursor != nil
-	if !known && (readable || startedNew) {
-		cursor = agy.NewCompactionCursor(len(u.Checkpoints()))
-		if n.agyCompactions == nil {
-			n.agyCompactions = make(map[string]*agyCompactionCursor)
+	if snapshotSeq != nil {
+		unlock, ok := n.execution().Writes().TryTakeIfUnchanged(id, *snapshotSeq)
+		if !ok {
+			return nil
 		}
-		n.agyCompactions[id] = cursor
+		defer unlock()
 	}
-	n.mu.Unlock()
-	if !readable {
-		return cursor
-	}
-	if cursor.Observe(u.Checkpoints(), u.LastInput(), known) {
+	cursor, compacted := agy.ObserveCompaction(&n.mu, &n.agyCompactions, id, startedNew, readable, u.Checkpoints(), u.LastInput())
+	if compacted {
 		n.contextCompacted(id)
 	}
 	return cursor

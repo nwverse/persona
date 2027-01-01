@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/testkit"
 	"os"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,22 +42,17 @@ func orcaCodexNode(t *testing.T, launcher string) (*Node, *orcarttest.Fake, *fak
 	if err := os.WriteFile(filepath.Join(dir, "rollout-2026-11-02T10-00-00-"+startThread+".jsonl"), append(meta, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	fixtureCodexIndex(n.codices)
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	fixtureCodexIndex(n)
+	n.codexPool.Configure(proto.CodexConfig{})
 	o.SetWorktrees(orcarttest.Worktree("wt-proj", cwd, "refs/heads/main"))
 	// The terminal the stopped Codex ran in, its shell in front again. It does not stop a resume, as it stops a message
 	// (notRunningRefusal); the node has no record of opening it, so the resume opens a new terminal (keptPane).
 	o.SetTerminals(orcarttest.Terminal("term_old", "tabOld", "leafOld", "wt-proj", cwd, "refs/heads/main", "zsh", ""))
-	n.state.put(startThread, sessionState{Launcher: launcher, Cwd: cwd, Pane: "orca:tabOld:leafOld", StartedAt: time.Now().Add(-time.Hour)})
-	n.mu.Lock()
-	if n.lastPanes == nil {
-		n.lastPanes = map[string]string{}
-	}
-	n.lastPanes[startThread] = "orca:tabOld:leafOld"
-	n.mu.Unlock()
+	recordtest.Put(n.state, startThread, recordtest.Row{Launcher: launcher, Cwd: cwd, Pane: "orca:tabOld:leafOld", StartedAt: time.Now().Add(-time.Hour)})
+	seedLastPanes(n, map[string]string{startThread: "orca:tabOld:leafOld"})
 	return n, o, procs, cwd
 }
 
@@ -89,7 +87,7 @@ func orcaStartFiles(t *testing.T, o *orcarttest.Fake, procs *fakeProcs) func() [
 		files = append(files, f)
 		mu.Unlock()
 		if pane := orcaFakePane(handle); pane != "" {
-			procs.set(pane, orcaProc{pid: 4747, agent: "codex", start: time.Now()})
+			procs.set(pane, orca.NewProc(4747, "codex", "", time.Now(), ""))
 		}
 		return reply
 	})
@@ -140,7 +138,7 @@ func TestOrcaResumesAStoppedCodex(t *testing.T) {
 		!got[0].IsolateHooks || got[0].Dir != cwd {
 		t.Fatalf("codex-start files %+v", got)
 	}
-	if st, _ := n.state.get(startThread); st.Pane != "orca:tab_2:leaf_2" || st.Launcher != "cx" || st.Cwd != cwd {
+	if st, _ := recordtest.Get(n.state, startThread); st.Pane != "orca:tab_2:leaf_2" || st.Launcher != "cx" || st.Cwd != cwd {
 		t.Errorf("state = %+v", st)
 	}
 	for _, w := range o.Writes() {
@@ -167,7 +165,7 @@ func TestOrcaResumesAStoppedCodexInItsKeptShell(t *testing.T) {
 				t.Fatal(err)
 			}
 			h := n.hosts.Get(host.Orca).(*orcaHost)
-			n.agentTerminalOpened(h, host.PaneRef{Kind: host.Orca, ID: "tabOld:leafOld"}, startThread)
+			n.reclaimer().Opened(h, host.PaneRef{Kind: host.Orca, ID: "tabOld:leafOld"}, startThread)
 			if busy {
 				o.SetProcess("term_old", orcarttest.Running("npm", orcaShellPID))
 			} else {
@@ -247,11 +245,11 @@ func TestOrcaCodexResumeRefusesWhileAWriterHoldsIt(t *testing.T) {
 	n, o, procs, _ := orcaCodexNode(t, "cx")
 	listSessions(t, n)
 	path := n.codexPath(startThread)
-	n.codices.mu.Lock()
-	n.codices.checked = func() ([]codexProcess, bool) {
-		return []codexProcess{{pid: os.Getpid(), orcaPane: "tabOld:leafOld"}}, true
-	}
-	n.codices.mu.Unlock()
+
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) {
+		return []codexdiscovery.Process{{PID: os.Getpid(), OrcaPane: "tabOld:leafOld"}}, true
+	})
+
 	// This test process holds the rollout open: "a Codex" suspended in the terminal the agent ran in.
 	h, err := os.Open(path)
 	if err != nil {
@@ -274,10 +272,10 @@ func TestOrcaCodexResumeRefusesWhileAWriterHoldsIt(t *testing.T) {
 func TestOrcaSupervisorResumesAStoppedCodex(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": {"codex"}})
 	n, o, procs, cwd := orcaCodexNode(t, "cx")
-	if err := n.saveStopCause(t.Context(), startThread, proto.StopTaskCompleted); err != nil {
+	if err := n.SaveStopCause(t.Context(), startThread, proto.StopTaskCompleted); err != nil {
 		t.Fatal(err)
 	}
-	n.state.stopped(startThread, proto.StopTaskCompleted)
+	n.state.Stopped(startThread, proto.StopTaskCompleted)
 	files := orcaStartFiles(t, o, procs)
 	if _, err := request(t, n, "session.start", map[string]any{
 		"resume_session_id": startThread, "resume_automatic": true, "prompt": "Fix what the review found",
@@ -293,10 +291,10 @@ func TestOrcaSupervisorResumesAStoppedCodex(t *testing.T) {
 func TestKeyedResumeRPCReplaysAfterNodeRestart(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": {"codex"}})
 	n, host, procs, cwd := orcaCodexNode(t, "cx")
-	if err := n.saveStopCause(t.Context(), startThread, proto.StopTaskCompleted); err != nil {
+	if err := n.SaveStopCause(t.Context(), startThread, proto.StopTaskCompleted); err != nil {
 		t.Fatal(err)
 	}
-	n.state.stopped(startThread, proto.StopTaskCompleted)
+	n.state.Stopped(startThread, proto.StopTaskCompleted)
 	launches := orcaStartFiles(t, host, procs)
 	creates := func() int { return host.Count("terminal.create") }
 	key := proto.NewStartIdempotencyKey(time.Now())
@@ -356,7 +354,7 @@ func TestOrcaRefusesToResumeRetiredTraex(t *testing.T) {
 	o.SetWorktrees(orcarttest.Worktree("wt-proj", cwd, "refs/heads/main"))
 	const id = "01a00000-0000-7000-8000-0000000000e1"
 	writeMetaRollout(t, n.traexHome(), id, `{"id":"`+id+`","cwd":"`+cwd+`"}`, time.Now().Add(-time.Hour))
-	n.state.put(id, sessionState{Launcher: traexAgent, Cwd: cwd, Pane: "orca:tabOld:leafOld", StartedAt: time.Now().Add(-time.Hour)})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: traexAgent, Cwd: cwd, Pane: "orca:tabOld:leafOld", StartedAt: time.Now().Add(-time.Hour)})
 	var typed []string
 	o.Handle("terminal.send", func(p map[string]any) any {
 		text, _ := p["text"].(string)
@@ -446,7 +444,7 @@ func TestOrcaRefusesWhatItDoesNotResume(t *testing.T) {
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	o.SetWorktrees(orcarttest.Worktree("wt-proj", cwd, "refs/heads/main"))
 	const id = "0e000000-0000-4000-8000-0000000000e2"
-	n.state.put(id, sessionState{Launcher: ompAgent, Cwd: cwd})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: ompAgent, Cwd: cwd})
 	_, err := request(t, n, "session.start", map[string]any{"resume_session_id": id, "launcher": ompAgent, "cwd": cwd})
 	if !isRefusal(err, "orca_resume") || !strings.Contains(err.Error(), i18n.T(i18n.Default, "rpc-errors.orca_resume")) {
 		t.Errorf("omp resume on Orca: %v", err)

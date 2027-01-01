@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -26,27 +27,22 @@ func approvedIMessageProvider(rec extension.Record, specOf func(string) (string,
 	return rec.ID == imessagewire.ID && officialPackage(rec, specOf)
 }
 
-// imessageReaderRunsLocally excludes two ways a program with otherwise valid provenance could read Messages
-// without being the local Mac reader: an attached or remote process reached through Record.Remote, and a node
-// program granted agent_runtimes. The Messages package has no use for either capability; retaining its package
-// signature does not broaden this data path.
-func imessageReaderRunsLocally(rec extension.Record, m *extension.Manifest) bool {
-	if rec.Remote != nil {
-		return false
-	}
-	return m == nil || m.Node == nil || !m.Node.Permissions.AgentRuntimes
+// imessageReaderRunsLocally excludes an attached or remote process reached through Record.Remote: the Messages
+// package must be the local Mac reader.
+func imessageReaderRunsLocally(rec extension.Record) bool {
+	return rec.Remote == nil
 }
 
 // The same source and read-only contract govern registration, the Mac
 // program, host RPCs, and direct Inbox admission, including on trimmed builds.
 func (h *Manager) approvedIMessageReader(rec extension.Record, m *extension.Manifest) bool {
-	return imessageReaderRunsLocally(rec, m) && m != nil && approvedIMessageProvider(rec, h.marketSpec) && builtinHandoffShape(imessagewire.ID, m)
+	return imessageReaderRunsLocally(rec) && m != nil && approvedIMessageProvider(rec, h.marketSpec) && builtinHandoffShape(imessagewire.ID, m)
 }
 
 // Only the compiled registration or a verified market successor owns this slot. Provenance alone is not enough:
-// the row must also be a local program without the agent-runtime grant.
+// the row must also be a local program.
 func (h *Manager) trustedIMessageReader(row *extension.Extension) bool {
-	return row != nil && row.Record.ID == imessagewire.ID && imessageReaderRunsLocally(row.Record, row.Manifest) &&
+	return row != nil && row.Record.ID == imessagewire.ID && imessageReaderRunsLocally(row.Record) &&
 		(row.Record.Source == extension.SourceBuiltin && len(row.Manifest.Connectors()) != 0 ||
 			h.approvedIMessageReader(row.Record, row.Manifest))
 }
@@ -68,6 +64,15 @@ func (h *Manager) configureIMessageReader(reader *providerReader) {
 // Visibility can suspend sharing without changing the saved choice.
 // Deletion requires the owner to have switched sharing off explicitly.
 func (h *Manager) imessageAI(ctx context.Context) (bool, error) {
+	if st := memorypurge.StoreOf(h.store); st != nil {
+		l, err := memorypurge.Load(ctx, st)
+		if err != nil {
+			return false, err
+		}
+		if memorypurge.SourceBlocked(l, imessagewire.ID, false) || memorypurge.SourceBlocked(l, imessagewire.ID, true) {
+			return false, nil
+		}
+	}
 	if h.inboxVisibilityBlocksSource(imessagewire.ID) {
 		return false, nil
 	}
@@ -117,6 +122,15 @@ func (h *Manager) imessageStatusReader(ctx context.Context) *providerReader {
 // close sharing before draining it. Clear a pending retry only on success.
 func (h *Manager) applySavedIMessageAI(ctx context.Context, reader *providerReader, on bool) error {
 	if on {
+		if st := memorypurge.StoreOf(h.store); st != nil {
+			l, err := memorypurge.Load(ctx, st)
+			if err != nil {
+				return err
+			}
+			if memorypurge.SourceBlocked(l, imessagewire.ID, false) || memorypurge.SourceBlocked(l, imessagewire.ID, true) {
+				return memorypurge.ErrRevoked
+			}
+		}
 		if err := h.imessageArchive.enable(ctx); err != nil {
 			return err
 		}
@@ -257,6 +271,26 @@ func (h *Manager) imessageSurface() *providerReader {
 func (h *Manager) imessageSurfaceLocked() *providerReader {
 	_, reader := h.imessageRegimeOf(h.connectorByID(imessagewire.ID))
 	return reader
+}
+
+// startIMessagePurgeRetry stops sharing before resuming an unfinished or
+// restored deletion. The caller holds the returned reservation through cleanup.
+func (h *Manager) startIMessagePurgeRetry(ctx context.Context) (func(), error) {
+	if err := h.imessageSettingsMu.lock(ctx); err != nil {
+		return nil, err
+	}
+	finish := h.imessageSettingsMu.unlock
+	if err := h.store.PutSetting(ctx, imessageAIKey, false); err != nil {
+		finish()
+		return nil, err
+	}
+	if reader := h.imessageSurfaceLocked(); reader != nil {
+		if err := h.applySavedIMessageAI(ctx, reader, false); err != nil {
+			finish()
+			return nil, err
+		}
+	}
+	return finish, nil
 }
 
 func (h *Manager) imessageSharingAllowed(c connector.Connector) bool {

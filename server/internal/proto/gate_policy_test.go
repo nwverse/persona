@@ -2,15 +2,16 @@ package proto
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
 
 func TestCommandGatePolicyWireOmitZeroAndRoundTrip(t *testing.T) {
-	// Zero value and empty Rules slice must both marshal AssistantLark identically to "{}".
+	// Absent and empty lists must both marshal AssistantLark identically to "{}".
 	for _, p := range []CommandGatePolicy{
 		{},
-		{Rules: []CommandGateRule{}},
+		{Rules: []CommandGateRule{}, ReadOnlyCLIPrefixes: [][]string{}},
 	} {
 		if !p.IsZero() {
 			t.Fatalf("expected IsZero() == true for %+v", p)
@@ -26,7 +27,7 @@ func TestCommandGatePolicyWireOmitZeroAndRoundTrip(t *testing.T) {
 
 	// Legacy flags alone marshal without a "rules" field.
 	legacyOnly := AssistantLark{
-		Policy: CommandGatePolicy{RelaxNonGatedBypassScripts: true},
+		Policy: CommandGatePolicy{RelaxNonGatedBypassScripts: true, ReadOnlyCLIPrefixes: [][]string{}},
 	}
 	raw, err := json.Marshal(legacyOnly)
 	if err != nil {
@@ -72,6 +73,69 @@ func TestCommandGatePolicyWireOmitZeroAndRoundTrip(t *testing.T) {
 	}
 	if !decoded.Policy.Equal(withRules.Policy) {
 		t.Fatalf("round-trip mismatch:\n got: %+v\nwant: %+v", decoded.Policy, withRules.Policy)
+	}
+}
+
+func TestCommandGateReadOnlyCLIPrefixWireAndValue(t *testing.T) {
+	policy := CommandGatePolicy{ReadOnlyCLIPrefixes: [][]string{{"demo-cli", "list"}, {"opsctl", "catalog", "show"}}}
+	raw, err := json.Marshal(AssistantLark{Policy: policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"policy":{"readonly_cli_prefixes":[["demo-cli","list"],["opsctl","catalog","show"]]}}`
+	if policy.IsZero() || string(raw) != want {
+		t.Fatalf("prefix-only policy marshaled as %s, want %s", raw, want)
+	}
+	var decoded AssistantLark
+	if err := json.Unmarshal(raw, &decoded); err != nil || !decoded.Policy.Equal(policy) {
+		t.Fatalf("round trip: %+v, %v", decoded.Policy, err)
+	}
+	cloned := policy.Clone()
+	if !cloned.Equal(policy) {
+		t.Fatal("clone differs from source")
+	}
+	cloned.ReadOnlyCLIPrefixes[0][1] = "describe"
+	cloned.ReadOnlyCLIPrefixes[1] = []string{"demo-cli"}
+	if cloned.Equal(policy) || policy.ReadOnlyCLIPrefixes[0][1] != "list" || policy.ReadOnlyCLIPrefixes[1][0] != "opsctl" {
+		t.Fatal("prefix clone shares backing arrays or equality ignored differences")
+	}
+	if !(CommandGatePolicy{}).Equal(CommandGatePolicy{ReadOnlyCLIPrefixes: [][]string{}}) {
+		t.Fatal("nil and empty prefixes should compare equal")
+	}
+}
+
+func TestCommandGateReadOnlyCLIPrefixValidation(t *testing.T) {
+	longest := []string{"demo-cli", "catalog", "list", "region", "public", "group", "all", "--format=json"}
+	for _, prefixes := range [][][]string{
+		{{"demo-cli"}},
+		{{"opsctl", "show", "path/to/item"}},
+		slices.Repeat([][]string{longest}, MaxCommandGateReadOnlyCLIPrefixes),
+	} {
+		if err := (CommandGatePolicy{ReadOnlyCLIPrefixes: prefixes}).Validate(); err != nil {
+			t.Fatalf("valid prefixes rejected: %v", err)
+		}
+	}
+	for _, prefix := range [][]string{
+		nil, {}, {""}, {"./demo-cli"}, {"dir/demo-cli"}, {"demo cli"}, {"-demo"}, {"demo*"},
+		{"demo-cli", ""}, {"demo-cli", "two words"}, {"demo-cli", "two\u00a0words"}, {"demo-cli", "arg\x00"},
+		{"demo-cli", "$(value)"}, {"demo-cli", "a*"}, {"demo-cli", "a|b"}, {"demo-cli", "a;b"}, {"demo-cli", "a\\b"},
+		append(slices.Clone(longest), "extra"),
+	} {
+		if err := (CommandGatePolicy{ReadOnlyCLIPrefixes: [][]string{prefix}}).Validate(); err == nil {
+			t.Errorf("accepted invalid prefix %q", prefix)
+		}
+	}
+	for _, cmd := range []string{
+		"lark-cli", "sh", "Bash", "zsh", "env", "sudo", "xargs", "python", "python3", "python3.12",
+		"node", "perl", "ruby", "curl", "wget", "rm", "mv", "cp", "git", "gh", "sendmail", "cmd.exe", "trap", "rbash",
+	} {
+		if err := (CommandGatePolicy{ReadOnlyCLIPrefixes: [][]string{{cmd}}}).Validate(); err == nil {
+			t.Errorf("accepted prohibited executable %q", cmd)
+		}
+	}
+	extra := slices.Repeat([][]string{{"demo-cli", "list"}}, MaxCommandGateReadOnlyCLIPrefixes+1)
+	if err := (CommandGatePolicy{ReadOnlyCLIPrefixes: extra}).Validate(); err == nil {
+		t.Fatal("accepted more than the maximum number of prefixes")
 	}
 }
 
@@ -640,4 +704,84 @@ func TestInboxReadOnlyPolicyWireOmitZero(t *testing.T) {
 	if !decoded.Policy.AllowInboxLocalReadOnlyBash || decoded.Policy.AllowLocalDownloadPaths || decoded.Policy.RelaxNonGatedBypassScripts {
 		t.Fatalf("unexpected decoded policy: %+v", decoded.Policy)
 	}
+}
+
+func TestPrimaryWriterPreservesLocalMemoryPolicy(t *testing.T) {
+	if (AssistantLark{}).WithPrimaryMemoryWriter(true).AutoMemoryOff || !(AssistantLark{AutoMemoryOff: true}).WithPrimaryMemoryWriter(true).AutoMemoryOff {
+		t.Fatal("local memory policy lost")
+	}
+}
+
+func TestReadOnlyCLINameValidation(t *testing.T) {
+	const bare = "first word must be a bare command name"
+	for _, tc := range []struct{ name, want string }{
+		{"a", ""},
+		{"9A.b_+-", ""},
+		{strings.Repeat("x", 64), ""},
+		{strings.Repeat("x", 65), bare},
+		{"", bare},
+		{".tool", bare},
+		{"tool/sub", bare},
+		{"tool\n", bare},
+		{"python3.12", "first word must name a supported read-only CLI"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateReadOnlyCLIPrefix([]string{tc.name})
+			if err == nil && tc.want != "" || err != nil && err.Error() != tc.want {
+				t.Fatalf("validate %q: got %v, want %q", tc.name, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestReadOnlyCLISelectors(t *testing.T) {
+	rule := ReadOnlyCLIRule{
+		Prefix:                   []string{"opsctl", "config", "get"},
+		AllowedLeadingFlags:      []string{"--json", "-q"},
+		AllowedLeadingValueFlags: []string{"--site"},
+		AllowedEnv:               []string{"DEPLOY_ENV", "_REGION2"},
+	}
+	policy := CommandGatePolicy{ReadOnlyCLIRules: []ReadOnlyCLIRule{rule}}
+	if err := policy.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(rule)
+	if err != nil || string(wire) != `{"prefix":["opsctl","config","get"],"allowed_leading_flags":["--json","-q"],"allowed_leading_value_flags":["--site"],"allowed_env":["DEPLOY_ENV","_REGION2"]}` {
+		t.Fatalf("wire = %s, err = %v", wire, err)
+	}
+	var decoded ReadOnlyCLIRule
+	if err := json.Unmarshal(wire, &decoded); err != nil || !decoded.Equal(rule) {
+		t.Fatalf("round trip = %+v, err = %v", decoded, err)
+	}
+	for _, edit := range []func(ReadOnlyCLIRule){
+		func(r ReadOnlyCLIRule) { r.AllowedLeadingFlags[0] = "--yaml" },
+		func(r ReadOnlyCLIRule) { r.AllowedLeadingValueFlags[0] = "--context" },
+		func(r ReadOnlyCLIRule) { r.AllowedEnv[0] = "REGION" },
+	} {
+		clone := policy.Clone()
+		edit(clone.ReadOnlyCLIRules[0])
+		if clone.Equal(policy) || !decoded.Equal(rule) {
+			t.Fatal("selector change lost or aliased")
+		}
+	}
+}
+
+func TestReadOnlyCLIRejectsUnsafeSelectors(t *testing.T) {
+	check := func(r ReadOnlyCLIRule) {
+		t.Helper()
+		r.Prefix = []string{"opsctl", "show"}
+		p := CommandGatePolicy{ReadOnlyCLIRules: []ReadOnlyCLIRule{r}}
+		if p.Validate() == nil {
+			t.Errorf("accepted %+v", r)
+		}
+	}
+	for _, name := range strings.Fields("lower Bad 1VAR A=B A-B A* PATH LD_PRELOAD DYLD_INSERT_LIBRARIES PYTHONPATH NODE_OPTIONS RUBYOPT PERL5OPT JAVA_TOOL_OPTIONS GOFLAGS BASH_ENV ENV HOME SHELL IFS CDPATH GIT_CONFIG_COUNT NODE_PATH TOOL_BIN") {
+		check(ReadOnlyCLIRule{AllowedEnv: []string{name}})
+	}
+	for _, flag := range []string{"", "-", "--", "---site", "site", "-qv", "--json=1", "--site name", "--a*", "--a\n", "--write", "--wr", "--output", "--out-file", "--report-out", "--in-place", "-i", "-o", "-O", "--save-as", "--exec"} {
+		check(ReadOnlyCLIRule{AllowedLeadingFlags: []string{flag}})
+		check(ReadOnlyCLIRule{AllowedLeadingValueFlags: []string{flag}})
+	}
+	check(ReadOnlyCLIRule{AllowedLeadingFlags: []string{"--site"}, AllowedLeadingValueFlags: []string{"--site"}})
 }

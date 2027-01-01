@@ -12,6 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
@@ -84,7 +86,7 @@ func TestAcceptedReadsOtherCodeHosts(t *testing.T) {
 			}
 			if tc.unchecked {
 				r := triageLatestReview(got.Supervision)
-				if r == nil || r.Verdict != reviewAccepted || r.DeliveryVerification == nil ||
+				if r == nil || r.Verdict != todobook.ReviewAccepted || r.DeliveryVerification == nil ||
 					!slices.ContainsFunc(r.DeliveryVerification.Checks, func(c assistantwire.DeliveryCheck) bool {
 						return c.Kind == assistantwire.DeliveryCheckPR && c.URL == tc.pr &&
 							c.Status == assistantwire.DeliveryUnverified && c.Reason == repository.PRFollowupReasonHostNotConnected
@@ -92,7 +94,7 @@ func TestAcceptedReadsOtherCodeHosts(t *testing.T) {
 					t.Fatalf("acceptance did not record the unchecked MR: %+v", r)
 				}
 				const notice = "未核验，以主管提供的证据为准"
-				card := s.conclusionCard(t.Context(), got, acceptAsk{Conclusion: true}).JSON()
+				card := s.conclusionCard(t.Context(), got, acceptance.Ask{Conclusion: true}).JSON()
 				if !strings.Contains(res, notice) || !strings.Contains(card, notice) || !strings.Contains(html.UnescapeString(card), tc.pr) {
 					t.Fatalf("unchecked MR missing from the reply or card: %s; %s", res, card)
 				}

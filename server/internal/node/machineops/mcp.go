@@ -37,14 +37,14 @@ type mcpRPCError struct {
 	Message string `json:"message"`
 }
 
-// ServeMCP serves the on-demand read-only machine diagnostics MCP protocol over
+// serveMCP serves the on-demand read-only machine diagnostics MCP protocol over
 // newline-delimited JSON-RPC stdio until stdin closes or ctx is cancelled.
-func ServeMCP(ctx context.Context, version string, provider Provider, in io.Reader, out io.Writer) error {
+func serveMCP(ctx context.Context, version string, p provider, in io.Reader, out io.Writer) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if provider == nil {
-		provider = NewLocalProvider()
+	if p == nil {
+		p = newLocalProvider()
 	}
 	if strings.TrimSpace(version) == "" {
 		version = "dev"
@@ -113,7 +113,7 @@ func ServeMCP(ctx context.Context, version string, provider Provider, in io.Read
 		wg.Add(1)
 		go func(req mcpRequest, key string, rctx context.Context, call *inflightCall) {
 			defer wg.Done()
-			res, rerr := handleMCP(rctx, version, provider, req)
+			res, rerr := handleMCP(rctx, version, p, req)
 			mu.Lock()
 			defer mu.Unlock()
 			cancelled := rctx.Err() != nil
@@ -152,7 +152,7 @@ func ServeMCP(ctx context.Context, version string, provider Provider, in io.Read
 	return sc.Err()
 }
 
-func handleMCP(ctx context.Context, version string, provider Provider, req mcpRequest) (any, *mcpRPCError) {
+func handleMCP(ctx context.Context, version string, p provider, req mcpRequest) (any, *mcpRPCError) {
 	switch req.Method {
 	case "initialize":
 		var p struct {
@@ -173,17 +173,17 @@ func handleMCP(ctx context.Context, version string, provider Provider, req mcpRe
 	case "tools/list":
 		return map[string]any{"tools": mcpToolDefinitions()}, nil
 	case "tools/call":
-		var p struct {
+		var callParams struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
 		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
+		if err := json.Unmarshal(req.Params, &callParams); err != nil {
 			return nil, &mcpRPCError{Code: -32602, Message: err.Error()}
 		}
-		if rerr := normalizeCallParams(&p.Name, &p.Arguments); rerr != nil {
+		if rerr := normalizeCallParams(&callParams.Name, &callParams.Arguments); rerr != nil {
 			return nil, rerr
 		}
-		return callMCPTool(ctx, provider, p.Name, p.Arguments), nil
+		return callMCPTool(ctx, p, callParams.Name, callParams.Arguments), nil
 	default:
 		return nil, &mcpRPCError{Code: -32601, Message: "method not found: " + req.Method}
 	}
@@ -217,52 +217,52 @@ func decodeStrictJSON(raw json.RawMessage, dst any) error {
 	return nil
 }
 
-func callMCPTool(ctx context.Context, provider Provider, name string, args json.RawMessage) map[string]any {
+func callMCPTool(ctx context.Context, p provider, name string, args json.RawMessage) map[string]any {
 	var (
 		out any
 		err error
 	)
 	switch name {
-	case ToolStorage:
+	case toolStorage:
 		var empty struct{}
 		if err = decodeStrictJSON(args, &empty); err == nil {
 			tctx, cancel := context.WithTimeout(ctx, storageTimeout)
 			defer cancel()
-			out, err = provider.Storage(tctx)
+			out, err = p.Storage(tctx)
 		}
-	case ToolStorageHotspots:
+	case toolStorageHotspots:
 		var params proto.StorageHotspotsParams
 		if err = decodeStrictJSON(args, &params); err == nil {
 			if err = validateHotspotsParams(params); err == nil {
 				tctx, cancel := context.WithTimeout(ctx, storageHotspotsTimeout)
 				defer cancel()
-				out, err = provider.StorageHotspots(tctx, params)
+				out, err = p.StorageHotspots(tctx, params)
 			}
 		}
-	case ToolToolchain:
+	case toolToolchain:
 		var params proto.MachineToolchainParams
 		if err = decodeStrictJSON(args, &params); err == nil {
 			tctx, cancel := context.WithTimeout(ctx, toolchainTimeout)
 			defer cancel()
-			out, err = provider.Toolchain(tctx, params)
+			out, err = p.Toolchain(tctx, params)
 		}
-	case ToolNetwork:
+	case toolNetwork:
 		var empty struct{}
 		if err = decodeStrictJSON(args, &empty); err == nil {
 			tctx, cancel := context.WithTimeout(ctx, networkTimeout)
 			defer cancel()
-			out, err = provider.Network(tctx)
+			out, err = p.Network(tctx)
 		}
-	case ToolPorts:
+	case toolPorts:
 		var params proto.MachinePortsParams
 		if err = decodeStrictJSON(args, &params); err == nil {
 			if params, err = validatePortsParams(params); err == nil {
 				tctx, cancel := context.WithTimeout(ctx, portsTimeout)
 				defer cancel()
-				out, err = provider.Ports(tctx, params)
+				out, err = p.Ports(tctx, params)
 			}
 		}
-	case ToolProcesses:
+	case toolProcesses:
 		var raw struct {
 			Sort       string `json:"sort,omitempty"`
 			Query      string `json:"query,omitempty"`
@@ -286,18 +286,18 @@ func callMCPTool(ctx context.Context, provider Provider, name string, args json.
 				if params, err = validateProcessesParams(params); err == nil {
 					tctx, cancel := context.WithTimeout(ctx, processesTimeout)
 					defer cancel()
-					out, err = provider.Processes(tctx, params)
+					out, err = p.Processes(tctx, params)
 				}
 			}
 		}
-	case ToolServices:
+	case toolServices:
 		var empty struct{}
 		if err = decodeStrictJSON(args, &empty); err == nil {
 			tctx, cancel := context.WithTimeout(ctx, servicesTimeout)
 			defer cancel()
-			out, err = provider.Services(tctx)
+			out, err = p.Services(tctx)
 		}
-	case ToolServiceLogs:
+	case toolServiceLogs:
 		var raw struct {
 			Kind  proto.ServiceKind `json:"kind"`
 			ID    proto.ServiceID   `json:"id"`
@@ -319,7 +319,7 @@ func callMCPTool(ctx context.Context, provider Provider, name string, args json.
 				if params, err = validateServiceLogsParams(params); err == nil {
 					tctx, cancel := context.WithTimeout(ctx, serviceLogsTimeout)
 					defer cancel()
-					out, err = provider.ServiceLogs(tctx, params)
+					out, err = p.ServiceLogs(tctx, params)
 				}
 			}
 		}
@@ -355,7 +355,7 @@ func mcpReadOnlyAnnotations(openWorld bool) map[string]any {
 func mcpToolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
-			"name":        ToolStorage,
+			"name":        toolStorage,
 			"description": "Read-only per-mount disk and inode utilization on this machine (statfs only, no directory walk).",
 			"inputSchema": map[string]any{
 				"type":                 "object",
@@ -365,7 +365,7 @@ func mcpToolDefinitions() []map[string]any {
 			"annotations": mcpReadOnlyAnnotations(false),
 		},
 		{
-			"name":        ToolStorageHotspots,
+			"name":        toolStorageHotspots,
 			"description": "On-demand read-only bounded storage hotspot analysis across fixed allowlisted categories (git worktrees, Docker, caches, Persona logs and backups).",
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -386,7 +386,7 @@ func mcpToolDefinitions() []map[string]any {
 			"annotations": mcpReadOnlyAnnotations(false),
 		},
 		{
-			"name":        ToolToolchain,
+			"name":        toolToolchain,
 			"description": "On-demand read-only development toolchain, agent CLI, Docker daemon, GitHub CLI auth status, optional GPU/power hardware, and non-secret environment profile.",
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -401,7 +401,7 @@ func mcpToolDefinitions() []map[string]any {
 			"annotations": mcpReadOnlyAnnotations(false),
 		},
 		{
-			"name":        ToolNetwork,
+			"name":        toolNetwork,
 			"description": "On-demand read-only network diagnostics: non-loopback interfaces, credential-redacted proxy config, and fixed allowlisted developer endpoint reachability probes.",
 			"inputSchema": map[string]any{
 				"type":                 "object",
@@ -411,7 +411,7 @@ func mcpToolDefinitions() []map[string]any {
 			"annotations": mcpReadOnlyAnnotations(true),
 		},
 		{
-			"name":        ToolPorts,
+			"name":        toolPorts,
 			"description": "Read-only list of active listening TCP/UDP sockets on this machine with bind scopes and redacted command lines.",
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -427,7 +427,7 @@ func mcpToolDefinitions() []map[string]any {
 			"annotations": mcpReadOnlyAnnotations(false),
 		},
 		{
-			"name":        ToolProcesses,
+			"name":        toolProcesses,
 			"description": "Read-only process list with redacted command lines, Persona protection annotations, and stale/orphan test process heuristics.",
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -457,7 +457,7 @@ func mcpToolDefinitions() []map[string]any {
 			"annotations": mcpReadOnlyAnnotations(false),
 		},
 		{
-			"name":        ToolServices,
+			"name":        toolServices,
 			"description": "Read-only inspection of user systemd/launchd services, Docker containers, and service manager availability on this machine.",
 			"inputSchema": map[string]any{
 				"type":                 "object",
@@ -467,7 +467,7 @@ func mcpToolDefinitions() []map[string]any {
 			"annotations": mcpReadOnlyAnnotations(false),
 		},
 		{
-			"name":        ToolServiceLogs,
+			"name":        toolServiceLogs,
 			"description": "Read-only bounded tail logs for a validated user systemd unit, launchd label, or Docker container (clamped to 1-500 lines and 64 KiB).",
 			"inputSchema": map[string]any{
 				"type": "object",

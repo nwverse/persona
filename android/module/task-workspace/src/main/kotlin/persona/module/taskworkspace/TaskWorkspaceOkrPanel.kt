@@ -229,7 +229,7 @@ private fun OkrBoardHeader(
             }
             val freshness = series?.freshnessState
                 ?.takeIf { it != OkrFreshnessState.Unknown }
-                ?: if (series?.measurementTrust == OkrMeasurementTrust.Missing) {
+                ?: if (series != null && !TaskWorkspaceOkrProjection.hasCurrentMeasurement(series)) {
                     OkrFreshnessState.Missing
                 } else {
                     board.presentation?.freshnessState?.takeIf { it != OkrFreshnessState.Unknown }
@@ -320,6 +320,13 @@ private fun OkrScalarMetricSummary(
                 JTag(
                     text = stringResource(targetStatusLabelRes(series.targetStatus)),
                     tone = targetStatusTone(series.targetStatus),
+                    modifier = Modifier.testTag("task-workspace-okr-target-status"),
+                )
+            } else if (series != null && series.measurementTrust == OkrMeasurementTrust.DefinitionChanged) {
+                JTag(
+                    text = stringResource(R.string.task_workspace_okr_target_incomparable),
+                    tone = Tone.Caution,
+                    modifier = Modifier.testTag("task-workspace-okr-target-status"),
                 )
             }
         }

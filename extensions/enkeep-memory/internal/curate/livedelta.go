@@ -36,6 +36,7 @@ func (c *Curator) appendTombstoneLiveDelta(kind store.LiveDeltaKind, ids []strin
 		evIDs     []string
 		ledgerRef string
 		textFP    string
+		nearScope string
 	)
 	addTarget := func(raw string) {
 		id := stripLiveDeltaPrefix(raw)
@@ -62,6 +63,7 @@ func (c *Curator) appendTombstoneLiveDelta(kind store.LiveDeltaKind, ids []strin
 		}
 		if textFP == "" && ts.TextFingerprint != "" {
 			textFP = ts.TextFingerprint
+			nearScope = ts.NearScope
 		}
 	}
 	// Enrich lineage lock-free from the latest published snapshot (plus any un-drained LiveDelta) when available.
@@ -79,6 +81,9 @@ func (c *Curator) appendTombstoneLiveDelta(kind store.LiveDeltaKind, ids []strin
 					}
 					if textFP == "" && strings.TrimSpace(e.Text) != "" {
 						textFP = e.Text
+					}
+					if nearScope == "" && norm.Q(textFP) == norm.Q(e.Text) {
+						nearScope = store.EntryObjectScope(e)
 					}
 				}
 			}
@@ -99,6 +104,7 @@ func (c *Curator) appendTombstoneLiveDelta(kind store.LiveDeltaKind, ids []strin
 		LedgerRef:       ledgerRef,
 		EvidenceIDs:     entry.NormalizeLineageIDs(evIDs),
 		TextFingerprint: strings.TrimSpace(textFP),
+		NearScope:       nearScope,
 		MarkedBy:        by,
 		Reason:          strings.TrimSpace(reason),
 	}
@@ -121,17 +127,18 @@ func (c *Curator) EffectiveState(base *store.State) (*store.State, []entry.Linea
 	return c.St.LiveDelta().OverlayState(base)
 }
 
-// isTombstonedByLiveDelta performs an O(1) lock-free check against un-drained LiveDelta tombstones
-// so concurrent Daily/Weekly writes (c.Observe) never resurrect or count an entry marked wrong while running.
-func (c *Curator) isTombstonedByLiveDelta(e *entry.Entry, id string) bool {
-	if c == nil || c.St == nil {
-		return false
+// wrongLineageBlocks checks persisted corrections and, for ordinary writes,
+// corrections that arrived while the primary store was busy.
+func (c *Curator) wrongLineageBlocks(e *entry.Entry, id string, includePending bool) bool {
+	if store.IsEntrySuppressedByTombstones(e, id, c.St.S.WrongLineages) {
+		return true
 	}
-	snap := c.St.LiveDelta().Snapshot()
-	if snap == nil || len(snap.ActiveTombstones) == 0 {
-		return false
+	if includePending {
+		if snap := c.St.LiveDelta().Snapshot(); snap != nil {
+			return store.IsEntrySuppressedByTombstones(e, id, snap.ActiveTombstones)
+		}
 	}
-	return store.IsEntrySuppressedByTombstones(e, id, snap.ActiveTombstones)
+	return false
 }
 
 func (c *Curator) nextEpochLocked(stateEpoch uint64) uint64 {
@@ -309,17 +316,16 @@ func (c *Curator) effectiveAuthoritativeReadEpochsLocked() map[string]uint64 {
 //     loaded, or Phase 2 save error), all four epoch maps remain intact on disk
 //     and in memory for a later commit without failing Phase 1.
 func (c *Curator) commitTwoPhaseLocked(stage1 func() error, drainSeq uint64) (committed bool, err error) {
-	return c.commitTwoPhaseLockedWithHook(stage1, drainSeq, nil)
+	return c.commitTwoPhaseLockedWithHook(stage1, drainSeq, nil, false)
 }
 
 // commitTwoPhaseLockedWithHook runs beforePublish after Phase 1 Save succeeds
-// and before the inline Publish. The daily pass uses it to release its ledger
-// leases under the store lock so the published projection is slim; other
-// callers pass nil and keep the historical ordering.
+// and before the inline Publish. background is an explicit curation-only marker.
 func (c *Curator) commitTwoPhaseLockedWithHook(
 	stage1 func() error,
 	drainSeq uint64,
 	beforePublish func(),
+	background bool,
 ) (committed bool, err error) {
 	if c.St.TxnActive() {
 		// A daily pass's transaction (or the poisoned store it left) keeps the state off the disk: nothing commits,
@@ -333,7 +339,7 @@ func (c *Curator) commitTwoPhaseLockedWithHook(
 		if beforePublish != nil {
 			beforePublish()
 		}
-		c.Publish()
+		c.publish(background)
 		if c.CommitPhaseObserver != nil {
 			c.CommitPhaseObserver("published", "")
 		}
@@ -347,7 +353,7 @@ func (c *Curator) commitTwoPhaseLockedWithHook(
 	if c.BetweenCommitPhasesHook != nil {
 		c.BetweenCommitPhasesHook()
 	}
-	if c.clearEpochsPhase2Locked(drainSeq) {
+	if c.clearEpochsPhase2Locked(drainSeq, background) {
 		committed = true
 	}
 	return committed, nil
@@ -361,7 +367,7 @@ func (c *Curator) commitTwoPhaseLockedWithHook(
 // SaveHotStateOnly(), which never re-tiers and refuses when cold is loaded),
 // and publishes before releasing fastMu. Returns true iff persisted tables were
 // cleared and saved to disk.
-func (c *Curator) clearEpochsPhase2Locked(drainedMaxSeq uint64) bool {
+func (c *Curator) clearEpochsPhase2Locked(drainedMaxSeq uint64, background ...bool) bool {
 	if c == nil || c.St == nil || c.St.S == nil {
 		return false
 	}
@@ -439,7 +445,7 @@ func (c *Curator) clearEpochsPhase2Locked(drainedMaxSeq uint64) bool {
 		c.fastMu.Unlock()
 		return false
 	}
-	c.Publish()
+	c.publish(len(background) > 0 && background[0])
 	c.fastMu.Unlock()
 	return true
 }
@@ -608,18 +614,16 @@ func (c *Curator) drainLiveDeltaWithOptionsLocked(allowClearEpochs bool) (drainS
 			if !ts.Empty() {
 				activeTS = append(activeTS, ts)
 			}
-			c.applyLiveDeltaMarkWrongLocked(ev)
+			if err := c.applyLiveDeltaMarkWrongLocked(ev); err != nil {
+				return 0, applied, err
+			}
 			applied++
 
 		case store.LiveDeltaRestore:
-			ts := ev.LineageTombstone()
-			if !ts.Empty() {
-				activeTS = slices.DeleteFunc(activeTS, func(existing entry.LineageTombstone) bool {
-					return existing.MatchesLineage(ts.LedgerRef, ts.EvidenceIDs) ||
-						(ts.TextFingerprint != "" && existing.TextFingerprint != "" && norm.Q(existing.TextFingerprint) == norm.Q(ts.TextFingerprint))
-				})
+			activeTS = store.MergeLineageTombstones(activeTS, nil, c.St.S.EventWrongLineages(ev))
+			if err := c.applyLiveDeltaRestoreLocked(ev); err != nil {
+				return 0, applied, err
 			}
-			c.applyLiveDeltaRestoreLocked(ev)
 			applied++
 
 		case store.LiveDeltaFastObserve:
@@ -637,13 +641,20 @@ func (c *Curator) drainLiveDeltaWithOptionsLocked(allowClearEpochs bool) (drainS
 				}
 				if ev.Day != "" {
 					for k := range c.St.S.FastSeen {
-						if !strings.HasSuffix(k, "@"+ev.Day) && strings.Contains(k, "@") {
+						if !store.FastSeenKeyRetained(k, ev.Day) && strings.Contains(k, "@") {
 							delete(c.St.S.FastSeen, k)
 						}
 					}
 				}
+				var resetSet map[string]bool
+				if len(ev.FastSeenReset) > 0 {
+					resetSet = make(map[string]bool, len(ev.FastSeenReset))
+					for _, k := range ev.FastSeenReset {
+						resetSet[k] = true
+					}
+				}
 				for k, v := range ev.FastSeen {
-					if v > c.St.S.FastSeen[k] {
+					if v > c.St.S.FastSeen[k] || resetSet[k] {
 						c.St.S.FastSeen[k] = v
 					}
 				}
@@ -719,34 +730,17 @@ func (c *Curator) liveDeltaColdLocked(events []store.LiveDeltaEvent) error {
 	return err
 }
 
-func (c *Curator) applyLiveDeltaMarkWrongLocked(ev store.LiveDeltaEvent) {
+func (c *Curator) applyLiveDeltaMarkWrongLocked(ev store.LiveDeltaEvent) error {
 	by := strings.TrimSpace(ev.MarkedBy)
 	if by == "" {
 		by = "assistant"
 	}
-	seenIDs := map[string]bool{}
-	markEntry := func(id string) {
-		id = stripLiveDeltaPrefix(id)
-		if id == "" || seenIDs[id] {
-			return
-		}
-		seenIDs[id] = true
-		if c.St.S.Entries[id] != nil {
-			_, _ = c.MarkWrongBy(id, by, ev.Reason)
-		}
+	at := ev.At
+	if at == "" {
+		at = c.stamp()
 	}
-	for _, rawID := range ev.TargetIDs {
-		markEntry(rawID)
-	}
-	for _, rawID := range ev.EvidenceIDs {
-		markEntry(rawID)
-	}
-	if ref := strings.TrimSpace(ev.LedgerRef); ref != "" {
-		for id, e := range c.St.S.Entries {
-			if e != nil && strings.TrimSpace(e.LedgerRef) == ref {
-				markEntry(id)
-			}
-		}
+	if err := c.retireWrongLineages(c.St.S.EventWrongLineages(ev), entry.Verdict{Mark: ActWrong, At: at, By: by, Note: ev.Reason}); err != nil {
+		return err
 	}
 	if fn := c.liveDeltaTombstoneHook(); fn != nil {
 		fn(ev)
@@ -763,9 +757,10 @@ func (c *Curator) applyLiveDeltaMarkWrongLocked(ev store.LiveDeltaEvent) {
 			c.saveLedger(ls, false)
 		}
 	}
+	return nil
 }
 
-func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) {
+func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) error {
 	by := strings.TrimSpace(ev.MarkedBy)
 	if by == "" {
 		by = "user"
@@ -773,6 +768,10 @@ func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) {
 	now := ev.At
 	if now == "" {
 		now = c.stamp()
+	}
+	verdict := entry.Verdict{Mark: ActRight, At: now, By: by, Note: ev.Reason}
+	if err := c.restoreWrongLineages(c.St.S.EventWrongLineages(ev), verdict); err != nil {
+		return err
 	}
 	seenIDs := map[string]bool{}
 	restoreEntry := func(id string) {
@@ -795,10 +794,9 @@ func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) {
 			})
 			changed = true
 		}
-		if n := len(e.Verdicts); n > 0 && e.Verdicts[n-1].Mark == ActWrong {
+		if markedWrong(e) && !c.wrongLineageBlocks(e, id, false) {
 			e = c.mutateEntry(id)
-			e.Verdicts = append(e.Verdicts, entry.Verdict{Mark: ActRight, At: now, By: by, Note: ev.Reason})
-			changed = true
+			changed = e.RestoreWrong(verdict) || changed
 		}
 		if changed {
 			e.Updated = now
@@ -829,6 +827,10 @@ func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) {
 			}
 		}
 	}
+	if by == "user" {
+		c.supersedeEnvironmentSlots(c.now().In(c.loc()).Format(time.DateOnly), "")
+	}
+	return nil
 }
 
 func (c *Curator) applyLiveDeltaFastObserveLocked(ev store.LiveDeltaEvent, activeTS []entry.LineageTombstone) bool {
@@ -888,18 +890,20 @@ func (c *Curator) applyLiveDeltaFastObserveLocked(ev store.LiveDeltaEvent, activ
 	if merged == nil || merged.Deleted || !merged.Live() {
 		return false
 	}
-	// Propagate durable flag and Band 0 fast_hot marker (strictly re-checking Band 0 secondary gate).
+	// Propagate durable flag and the pending-disposition marker. ev.FastHot is set
+	// only after the fast path verifies owner evidence and a model-extracted rule.
+	// Band 0 hot-slot admission is evaluated separately at read time.
 	needMut := false
 	if entry.IsDurableEntry(cand) && !entry.IsDurableEntry(merged) {
 		needMut = true
 	}
-	wantHot := ev.FastHot && ev.Day != "" && entry.KindOf(merged) == entry.KindRules
+	wantHot := ev.FastHot && ev.Day != ""
 	if needMut || wantHot {
 		merged = c.mutateEntry(obsID)
 		if entry.IsDurableEntry(cand) && !entry.IsDurableEntry(merged) {
 			merged.Flags = append(merged.Flags, flagDurable)
 		}
-		if wantHot && c.St.S.EntryPassesBand0SecondaryGate(merged) {
+		if wantHot {
 			entry.SetFastHot(merged, ev.Day)
 		}
 	}

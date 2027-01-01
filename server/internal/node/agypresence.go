@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -171,7 +173,7 @@ func agyPresenceHostSupported(kind string) bool {
 // herdr's antigravity_cli integration nor Persona's own agy hook has reported a conversation for the pane (e.g.
 // integration missing, agent_session replaced by custom:persona, hooks opted out, or after a node restart). Without
 // it an Orca pane's conversation stayed unknown, so a message to it met the lock with no pane and was refused (#16531).
-// Returns the pre-enrichment host-reported conversation per pane so n.agyCleared eviction still observes stale host
+// Returns the pre-enrichment host-reported conversation per pane so the scan that ends a cleared conversation still observes stale host
 // reports after AgentSession is replaced with the fresh presence lock.
 func (n *Node) enrichAgyPresence(ctx context.Context, h host.Host, agents []host.Agent) map[string]string {
 	if h == nil || !agyPresenceHostSupported(h.Kind()) || !agyPresenceScanSupported() {
@@ -183,22 +185,18 @@ func (n *Node) enrichAgyPresence(ctx context.Context, h host.Host, agents []host
 		if a.Agent != agyAgent || a.PaneID == "" {
 			continue
 		}
-		if raw := reportedAgyConversation(a); raw != "" {
+		if raw := panebind.ReportedConversation(a); raw != "" {
 			if rawByPane == nil {
 				rawByPane = map[string]string{}
 			}
 			rawByPane[a.PaneID] = raw
 		}
-		n.mu.Lock()
-		hasReport := n.agyHerdrReportedLocked(a) != "" || n.agyHookReportedLocked(a.PaneID) != ""
-		n.mu.Unlock()
+		hasReport := n.panes.View().AgyReported(panebind.PaneRow(a)) != (panes.AgyPair{})
 		if hasReport {
 			continue
 		}
 		if sess := agyPresenceForPane(ctx, h, a.PaneID); sess != nil {
-			n.mu.Lock()
-			cleared := n.agyIsClearedLocked(a.PaneID, sess.Value)
-			n.mu.Unlock()
+			cleared := n.panes.View().AgyCleared(a.PaneID, sess.Value)
 			if !cleared {
 				agents[i].AgentSession = sess
 			}
@@ -382,11 +380,11 @@ func (n *Node) agyOpenCall(method, id string) (pane string, a host.Agent, held b
 // a token the node can read (agyoutside.go); nothing else may drive it from the companion, so the rest is refused.
 func (n *Node) agyHeldCall(ctx context.Context, method, id, pane string, a host.Agent, params json.RawMessage, msg paneMessage) (any, error) {
 	if method == "session.send" {
-		if isGuest, isRoom, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+		if isGuest, isRoom, _, _, _ := n.guests(nil).Resolve(id, ""); isGuest {
 			if isRoom {
-				return nil, errRoomRecord
+				return nil, assistantguest.ErrRoomRecord
 			}
-			return nil, errGuestAgent
+			return nil, assistantguest.ErrAgent
 		}
 	}
 	if pane != "" && (method == "session.send" || method == "session.interrupt") {
@@ -412,13 +410,11 @@ type agyLivePane struct {
 // agyLivePanes are the live panes running agy, by the conversation each has open.
 func (n *Node) agyLivePanes() map[string]agyLivePane {
 	live := map[string]host.Agent{}
-	n.mu.Lock()
-	for candidate, ag := range n.agents {
+	for candidate, ag := range n.panes.View().Agents() {
 		if ag.Agent == agyAgent && ag.AgentStatus != proto.StatusOffline && ag.AgentStatus != proto.StatusInterrupted {
 			live[candidate] = ag
 		}
 	}
-	n.mu.Unlock()
 	out := map[string]agyLivePane{}
 	for candidate, ag := range live { // agyConversation takes n.mu itself and may read the transcript
 		if conversation := n.agyConversation(candidate, ag.PaneID); conversation != "" {

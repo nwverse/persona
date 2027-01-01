@@ -18,7 +18,7 @@ var (
 	runtimepkgDistDir    = []byte("dist")
 	runtimepkgReadmeName = []byte("README.md")
 	runtimepkgIndexName  = []byte("index.json")
-	runtimepkgPartSuffix = []byte(".tar.gz") // the name only: the content is zstd (runtimepkg.partSuffix)
+	runtimepkgPartSuffix = []byte(".tar.gz") // the name only: the content is zstd (runtimepkg.archiveSuffix)
 )
 
 // CheckRuntimePackages refuses a personad or persona-node Go executable whose embedded internal/runtimepkg/dist

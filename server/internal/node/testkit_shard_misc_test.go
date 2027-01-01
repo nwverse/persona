@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistantskills"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,7 +58,7 @@ func personaDir(home string) string { return filepath.Join(home, ".persona") }
 // waitReports waits until the resume report for pane has completed its per-pane turn. It follows the actual
 // asynchronous work rather than sleeping for a guessed amount of time before asserting that nothing was sent.
 func waitReports(n *Node, pane string) {
-	unlock := n.resumes.Lock(pane)
+	unlock := n.launches.Turn(pane)
 	unlock()
 }
 
@@ -79,10 +78,6 @@ func sendKeys(pane string, keys ...string) string {
 	return call("pane.send_keys", map[string]any{"pane_id": pane, "keys": keys})
 }
 
-func paneGet(pane string) string { return call("pane.get", map[string]any{"pane_id": pane}) }
-
-func agentGet(pane string) string { return call("agent.get", map[string]any{"target": pane}) }
-
 func readANSI(pane string) string {
 	return call("pane.read", map[string]any{"pane_id": pane, "source": "visible", "lines": 60, "format": "ansi", "strip_ansi": false})
 }
@@ -92,7 +87,7 @@ func readVisible(pane string) string {
 }
 
 func pluginToolsRule(dir string) string {
-	return ownToolsRule + ",Bash(sh " + filepath.Join(assistantskills.PluginPath(filepath.Join(dir, "agent-plugin")), "skills", "persona-office", "scripts", "office.sh") + " *)"
+	return ownToolsRule
 }
 
 const startID = "0e000000-0000-4000-8000-0000000000aa"
@@ -180,7 +175,7 @@ type lockedLog struct {
 	b  bytes.Buffer
 }
 
-// fakeModelRunCLIHome creates a temporary HOME with a fake executable named bin (and registers it in launcherCache with agent)
+// fakeModelRunCLIHome creates a temporary HOME with a fake executable named bin (and registers it in the discovery cache with agent)
 // so model.run executes the script through the real login shell without touching host CLIs or user config.
 
 // freshOffline drops the cached scan of offline transcripts (20 s), so the next list sees the ones a test just wrote.
@@ -276,8 +271,8 @@ func appendLines(t *testing.T, path string, lines ...string) {
 	}
 }
 
-// fixedBins are the bin directories launcherScript looks for codex, traex and omp in besides the PATH and
-// ~/.local/bin. They are this machine's, not the test's: asNode leaves them out (#5547).
+// fixedBins are launcherScript's machine-wide search directories. asNode strips
+// these but keeps directories under the test's own HOME (#5547).
 const fixedBins = ":/opt/homebrew/bin:/usr/local/bin"
 
 type manualDeadlineContext struct {

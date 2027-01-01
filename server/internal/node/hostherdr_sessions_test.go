@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"io"
 	"log"
 	"os"
@@ -21,7 +21,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
-	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc/osproctest"
@@ -231,10 +232,10 @@ func TestHerdrHostRoutesEachCallToItsSession(t *testing.T) {
 			t.Errorf("new tab in %s: %+v %v", q("w4"), created, err)
 		}
 		must("rename tab", h.RenameSlot(ctx, q("w4:t1"), "tab"))
-		must("rename space", h.RenameSpace(ctx, q("w4"), sessionLabel(session, "renamed")))
+		must("rename space", h.RenameSpace(ctx, q("w4"), classic.SessionLabel(session, "renamed")))
 		must("close", h.Close(ctx, pane, q("w4"), q("w4:t1")))
 		must("close tab", h.CloseSlot(ctx, q("w4:t1")))
-		must("resume", h.PaneReportResume(ctx, pane, resumeSource, "claude", sidA, []string{"claude", "--resume", sidA}))
+		must("resume", h.PaneReportResume(ctx, pane, termherdr.ResumeSource, "claude", sidA, []string{"claude", "--resume", sidA}))
 		must("focus", h.FocusPane(ctx, pane))
 		must("metadata", h.ReportMetadata(ctx, pane, "persona", map[string]*string{}))
 		_, err = h.PaneForeground(ctx, pane)
@@ -695,38 +696,17 @@ func TestPaneOfPIDTellsSessionsApart(t *testing.T) {
 
 // A Codex process's pane carries its herdr session too, for the registry to write it as the host does.
 func TestCodexProcessKnowsItsHerdrSession(t *testing.T) {
-	p, ok := codexProcessArgs(1, []string{"codex"}, "HERDR_PANE_ID=w4:p1\x00HERDR_SESSION=build\x00CODEX_HOME=/c\x00")
-	if !ok || p.pane != "w4:p1" || p.herdrSession != "build" {
+	p, ok := codexdiscovery.ParseArgs(1, []string{"codex"}, "HERDR_PANE_ID=w4:p1\x00HERDR_SESSION=build\x00CODEX_HOME=/c\x00")
+	if !ok || p.Pane != "w4:p1" || p.HerdrSession != "build" {
 		t.Errorf("process %+v", p)
 	}
-	p, ok = codexProcessArgs(1, []string{"codex"}, "codex HERDR_PANE_ID=w4:p1 HERDR_SOCKET_PATH=/h/.config/herdr/sessions/review/herdr.sock")
-	if !ok || p.pane != "w4:p1" || p.herdrSession != "review" {
+	p, ok = codexdiscovery.ParseArgs(1, []string{"codex"}, "codex HERDR_PANE_ID=w4:p1 HERDR_SOCKET_PATH=/h/.config/herdr/sessions/review/herdr.sock")
+	if !ok || p.Pane != "w4:p1" || p.HerdrSession != "review" {
 		t.Errorf("ps process %+v", p)
 	}
-	p, ok = codexProcessArgs(1, []string{"codex"}, "HERDR_PANE_ID=w4:p1\x00HERDR_SOCKET_PATH=/h/.config/herdr/herdr.sock\x00")
-	if !ok || p.pane != "w4:p1" || p.herdrSession != "" {
+	p, ok = codexdiscovery.ParseArgs(1, []string{"codex"}, "HERDR_PANE_ID=w4:p1\x00HERDR_SOCKET_PATH=/h/.config/herdr/herdr.sock\x00")
+	if !ok || p.Pane != "w4:p1" || p.HerdrSession != "" {
 		t.Errorf("default server's process %+v", p)
-	}
-}
-
-// The named sessions are asked about only from the default server at its usual socket.
-func TestNamedSessionsOnlyBesideTheDefaultServer(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("no named sessions on Windows")
-	}
-	cfg := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", cfg)
-	def := filepath.Join(cfg, "herdr", "herdr.sock")
-	if newHerdrSessions(&herdr.Client{Bin: "herdr", Socket: def}, nil) == nil {
-		t.Error("the default server drives the named sessions")
-	}
-	for _, c := range []*herdr.Client{
-		{Bin: "herdr", Socket: filepath.Join(cfg, "herdr", "sessions", "persona-1a2b3c4d", "herdr.sock"), Session: "persona-1a2b3c4d"},
-		{Bin: "herdr", Socket: "/tmp/elsewhere.sock"},
-	} {
-		if newHerdrSessions(c, nil) != nil {
-			t.Errorf("%+v drives named sessions", c)
-		}
 	}
 }
 
@@ -846,16 +826,6 @@ func TestWatchFollowsASessionTheListMissed(t *testing.T) {
 // A runtime in a named session's pane (pi's extension) names it qualified; its row joins the herdr pane's, and a
 // pane in the node's own session is taken without the session.
 func TestRuntimePanesOfNamedSessions(t *testing.T) {
-	for _, p := range []string{"w4:p1", "@build:w4:p1"} {
-		if !light.ValidPane(p) {
-			t.Errorf("%q should be a valid pane", p)
-		}
-	}
-	for _, p := range []string{"@build", "@a b:w4:p1", "@build:-x", "@:w4:p1"} {
-		if light.ValidPane(p) {
-			t.Errorf("%q should not be a valid pane", p)
-		}
-	}
 	reg := &runtimeRegistry{conns: map[int]*runtimeConn{1: {
 		sessions: []proto.Session{{SessionID: "s1", Status: proto.StatusIdle}, {SessionID: "s2", Status: proto.StatusIdle}},
 		panes:    map[string]string{"s1": "@build:w4:p1", "s2": "@work:w4:p1"},
@@ -948,7 +918,7 @@ func TestReplayedNotifyNamesTheSessionOfAnOwnSessionPane(t *testing.T) {
 	n, _ := testNode(t)
 	n.logger = log.New(io.Discard, "", 0)
 	n.hosts = herdrHosts(&herdr.Client{Socket: "/tmp/x/h.sock", Session: "work"})
-	n.panes = map[string]string{"w1:p1": sidA}
+	n.panes = boundPanes(map[string]string{"w1:p1": sidA})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	n2hR, n2hW := io.Pipe()
@@ -997,47 +967,4 @@ func TestWatchEndsWithTheOwnStreamWhileTheListIsSlow(t *testing.T) {
 	if took := time.Since(start); took > time.Second {
 		t.Errorf("Watch ended %s after the own stream: the list held it up", took)
 	}
-}
-
-// A full herdr view shows one herdr server: asked to show a pane of another session it ends (opening it again
-// attaches to that session) instead of moving a focus it does not show.
-func TestFullViewEndsForAPaneOfAnotherSession(t *testing.T) {
-	n, f, _ := herdrNode(t)
-	h, fs := namedHerdr(t, f)
-	n.hosts = host.NewRegistry(h)
-	f.reply("session.snapshot", sessionSnapshot(sidA))
-	fs.build.reply("session.snapshot", sessionSnapshot(sidB))
-	fs.review.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-	listSessions(t, n)
-	open := func(id, session string) *fullClient {
-		ctx, cancel := context.WithCancel(context.Background())
-		fc := &fullClient{n: n, id: id, ctx: ctx, end: cancel, gone: make(chan struct{}), session: session}
-		n.mu.Lock()
-		if n.fulls == nil {
-			n.fulls = map[string]*fullClient{}
-		}
-		n.fulls[id] = fc
-		n.mu.Unlock()
-		return fc
-	}
-	own, named := open("own-view", ""), open("build-view", "build")
-	n.focusSession("own-view", sidB) // build's agent in a view of the own server
-	select {
-	case <-own.gone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the own server's view was not ended for a pane of build")
-	}
-	if tr := fs.build.trace("pane.focus"); len(tr) != 0 {
-		t.Errorf("focus moved in build for a view that does not show it: %v", tr)
-	}
-	n.focusSession("build-view", sidB) // the view of build shows it
-	if tr := fs.build.trace("pane.focus"); len(tr) != 1 {
-		t.Errorf("build focus %v", tr)
-	}
-	select {
-	case <-named.gone:
-		t.Error("the view of build ended for one of its own panes")
-	default:
-	}
-	named.stop("", false)
 }

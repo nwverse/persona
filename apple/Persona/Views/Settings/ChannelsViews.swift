@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 // Settings › Channels (docs/extensions/channels.md「UI」): the list and one channel's page; the Channels row on Settings; the line on a
@@ -13,7 +14,7 @@ struct ChannelMark: View {
         if let brand = ChannelText.brand(channel.id) {
             BrandMark(brand, side: side)
         } else {
-            Image(systemName: ChannelText.symbol(channel)).resizable().scaledToFit().foregroundStyle(Theme.accent)
+            ThemedIcon(ChannelText.symbol(channel), fitted: true).foregroundStyle(Theme.accent)
                 .scaledFrame(width: side, height: side)
                 .accessibilityHidden(true)
         }
@@ -26,46 +27,6 @@ private struct ChannelStateDot: View {
 
     var body: some View {
         Circle().fill(ChannelText.tone(channel)).scaledFrame(width: Theme.Size.dotS, height: Theme.Size.dotS)
-    }
-}
-
-/// Settings' row before Connectors: Channels, how many are connected (red when one went wrong). Only with a hub that has channels.
-struct ChannelsEntryRow: View {
-    @Environment(AppModel.self) private var model
-    @State private var loaded: [HubChannel]?
-
-    var body: some View {
-        if model.hubFeatures.contains("channels") {
-            // Counted without the Lark bot's channel while the hub's Lark module is off (#15995); offered, the very list.
-            let channels = loaded.map(LarkModule.botEntry.listing)
-            Section {
-                Group {
-                    NavigationLink(value: SettingsPage.channels) {
-                        if AppStyle.current.usesBeautifulUI {
-                            SettingsRow(title: String(localized: "Channels"), symbol: Theme.Icon.channels, tint: Theme.accent, value: ChannelText.summary(channels), look: .oneLine)
-                        } else {
-                            LabeledContent {
-                                Text(ChannelText.summary(channels)).lineLimit(1)
-                                    .foregroundStyle(ChannelText.hasProblem(channels) ? Theme.danger : Color.secondary)
-                            } label: {
-                                Label { Text("Channels").lineLimit(1) } icon: { ThemedIcon(Theme.Icon.channels) }
-                            }
-                        }
-                    }
-                    .settingsListRow(SettingsPage.channels)
-                    .accessibilityIdentifier("settings-channels")
-                }
-                .bareListRow()
-            } footer: {
-                Text("Where you can talk to Persona: its own apps, WeChat, the Lark bot…")
-            }
-            .task(id: "\(model.assistantManagerID ?? "")|\(model.settingsPath.count)|\(model.config?.url.absoluteString ?? "")") {
-                loaded = nil
-                guard let api = model.api?.currentAssistantSettings(), let l = try? await api.channels(),
-                      !Task.isCancelled, api.sameSettingsScope(as: model.api) else { return }
-                loaded = l
-            }
-        }
     }
 }
 
@@ -112,8 +73,10 @@ struct ChannelsView: View {
     /// A market's opens its page in the plugin market; the rest their own.
     static func destination(_ c: HubChannel, manager: String? = nil) -> SettingsPage {
         if c.isMarket {
-            if let market = c.market, let plugin = c.plugin { return .marketExtension(market: market, id: plugin) }
-            return .pluginMarket
+            let trimmed = manager?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let owner = trimmed?.isEmpty == false ? trimmed : nil
+            if let market = c.market, let plugin = c.plugin { return .marketExtension(market: market, id: plugin, manager: owner) }
+            return owner.map { .pluginMarketFor(manager: $0) } ?? .pluginMarket
         }
         return .channel(c.id, manager: manager)
     }
@@ -125,7 +88,7 @@ private struct ChannelRowLabel: View {
 
     var body: some View {
         let subtitle = ChannelText.subtitle(channel)
-        if AppStyle.current.usesBeautifulUI {
+        StyleAdaptiveView {
             BUIListRow(channel.name, detail: subtitle.isEmpty ? nil : subtitle, value: ChannelText.state(channel), detailLines: 1) {
                 if let brand = ChannelText.brand(channel.id) {
                     SettingsBrandMark(asset: brand)
@@ -135,7 +98,7 @@ private struct ChannelRowLabel: View {
             } trailing: {
                 ChannelStateDot(channel: channel)
             }
-        } else {
+        } plain: {
             HStack(spacing: Theme.Space.m) {
                 ChannelMark(channel: channel, side: Theme.Size.icon)
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
@@ -210,7 +173,7 @@ struct ChannelDetailView: View {
                 if let c = page.channel {
                     ChannelMark(channel: c, side: Theme.Size.wellM)
                 } else {
-                    Image(systemName: Theme.Icon.channels).resizable().scaledToFit().foregroundStyle(Theme.accent)
+                    ThemedIcon(Theme.Icon.channels, fitted: true).foregroundStyle(Theme.accent)
                         .scaledFrame(width: Theme.Size.wellM, height: Theme.Size.wellM)
                 }
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {

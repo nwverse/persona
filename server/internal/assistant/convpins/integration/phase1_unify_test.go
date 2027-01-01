@@ -72,8 +72,8 @@ func TestPhase1ConversationDirectionNotesPolicyAndProgress(t *testing.T) {
 	if policyRec.Code != http.StatusOK {
 		t.Fatalf("ordinary conversation auto-review-policy PUT = %d: %s", policyRec.Code, policyRec.Body)
 	}
-	if saved := g.Read[assistant.Settings](t, st, settings.ProfileKey); len(saved.PinnedConversations) != 0 {
-		t.Fatalf("notes/policy write unexpectedly pinned conversation: %+v", saved.PinnedConversations)
+	if saved := g.Read[assistant.Settings](t, st, settings.ProfileKey); len(saved.Lists.Pins()) != 0 {
+		t.Fatalf("notes/policy write unexpectedly pinned conversation: %+v", saved.Lists.Pins())
 	}
 
 	// 2. Saved notes are injected into the ordinary conversation's own role policy via SendParams when idle.
@@ -211,7 +211,8 @@ func TestPhase1TransferAndPinnedConversationProtection(t *testing.T) {
 		t.Fatalf("TodoHandoff did not inject ordinary conversation notes: err=%v text=%q", err, handoff.Text)
 	}
 
-	// 6. Pinning grants delete protection (en/zh-Hans/ja), long compaction profile, and node keep retention.
+	// 6. Pinning grants delete protection (en/zh-Hans/ja) and node keep retention; eligible ordinary owner conversations
+	// also receive the delivery compaction profile without requiring a pin.
 	pinStore := new(g.Store)
 	seed(t, pinStore, assistant.Settings{})
 	pinSvc, pinHost := manager(pinStore)
@@ -219,8 +220,8 @@ func TestPhase1TransferAndPinnedConversationProtection(t *testing.T) {
 	if got := pinSvc.Context(ctx, assistant.ContextParams{MachineID: "mac", SessionID: g.Other}).CompactProfile; got != compaction.Delivery() {
 		t.Fatalf("pinned conversation compaction profile = %q, want %q", got, compaction.Delivery())
 	}
-	if got := pinSvc.Context(ctx, assistant.ContextParams{MachineID: "mac", SessionID: second}).CompactProfile; got != compaction.Discussion() {
-		t.Fatalf("unpinned ordinary conversation compaction profile = %q, want %q", got, compaction.Discussion())
+	if got := pinSvc.Context(ctx, assistant.ContextParams{MachineID: "mac", SessionID: second}).CompactProfile; got != compaction.Delivery() {
+		t.Fatalf("eligible unpinned ordinary conversation compaction profile = %q, want %q", got, compaction.Delivery())
 	}
 	pinHost.mu.Lock()
 	var kept []string
@@ -256,7 +257,7 @@ func TestPhase1TransferAndPinnedConversationProtection(t *testing.T) {
 	}
 
 	// Unpinning allows deleting the conversation normally.
-	edit(t, pinSvc, "DELETE", pin, true)
+	editWithEnded(t, pinSvc, "DELETE", pin, true, true)
 	new(g.Trace).Do(t, pinSvc, "DELETE", chat, `{"machine_id":"mac"}`, 200)
 }
 

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -51,67 +52,20 @@ func isBoardOpenSection(section assistantwire.TodoBoardSectionKey) bool {
 // classifyBoardSection maps a listedTodo to a board section and a deterministic
 // sub-section priority, respecting the server-computed todo_view when present.
 func classifyBoardSection(t listedTodo) (section assistantwire.TodoBoardSectionKey, subOrder int) {
-	if t.stateSection != "" {
-		if t.stateSection == "can_wait" && t.View != nil && t.View.Section == assistantwire.TodoListSectionNeedsYou && t.View.CanWait {
-			return boardSectionNeedsYou, 0
-		}
-		if t.stateSection == string(assistantwire.TodoListSectionWorking) {
-			return boardSectionInProgress, 0
-		}
-		return assistantwire.TodoBoardSectionKey(t.stateSection), 0
+	reviewPending := t.Supervision != nil && t.Supervision.State == todobook.ReviewPending
+	if sec, sub, ok := workspace.ClassifyViewSection(t.stateSection, t.View, t.Cancelled(), reviewPending); ok {
+		return sec, sub
 	}
-	if v := t.View; v != nil {
-		switch {
-		case v.Reason == assistantwire.TodoReasonCanceled || projectionViewIsClosed(*v) && t.Cancelled():
-			return boardSectionCancelled, 0
-		case v.Section == assistantwire.TodoListSectionCanWait:
-			return boardSectionCanWait, 0
-		case v.Section == assistantwire.TodoListSectionNeedsYou || v.Phase == assistantwire.TodoPhaseNeedsYou:
-			return boardSectionNeedsYou, 0
-		case projectionViewIsClosed(*v):
-			if v.Section == assistantwire.TodoListSectionJustFinished {
-				return boardSectionDone, 0
-			}
-			return boardSectionDone, 1
-		case v.Section == assistantwire.TodoListSectionSomeday || v.Phase == assistantwire.TodoPhaseSomeday:
-			return boardSectionSomeday, 0
-		case t.Supervision != nil && t.Supervision.State == reviewPending:
-			return boardSectionPendingReview, 0
-		case v.Section == assistantwire.TodoListSectionJustFinished:
-			return boardSectionPendingReview, 1
-		case v.Section == assistantwire.TodoListSectionWorking || v.Phase == assistantwire.TodoPhaseWorking:
-			return boardSectionInProgress, 0
-		case v.Section == assistantwire.TodoListSectionWaiting || v.Phase == assistantwire.TodoPhaseWaiting:
-			return boardSectionWaiting, 0
-		default:
-			return boardSectionTodo, 0
+	activeAgent := false
+	for _, a := range t.Agents {
+		if a.ReleasedAt == nil && a.DismissedAt == nil {
+			activeAgent = true
+			break
 		}
 	}
-
-	// Fallback for direct unit-test inputs without precomputed View.
-	switch {
-	case t.Cancelled():
-		return boardSectionCancelled, 0
-	case t.closedForGood():
-		return boardSectionDone, 1
-	case t.SomedayUntil != nil:
-		return boardSectionSomeday, 0
-	case t.StartError != "" || t.Ask != nil || (t.Supervision != nil && t.Supervision.State == reviewNeedsUser):
-		return boardSectionNeedsYou, 0
-	case t.Supervision != nil && t.Supervision.State == reviewPending:
-		return boardSectionPendingReview, 0
-	case t.Supervision != nil && t.Supervision.State == reviewParked,
-		t.Wait != nil,
-		repoGateOpenNonDraftPR(t.RepoGate):
-		return boardSectionWaiting, 0
-	default:
-		for _, a := range t.Agents {
-			if a.ReleasedAt == nil && a.DismissedAt == nil {
-				return boardSectionInProgress, 0
-			}
-		}
-		return boardSectionTodo, 0
-	}
+	needsUser := t.StartError != "" || t.Ask != nil || (t.Supervision != nil && t.Supervision.State == todobook.ReviewNeedsUser)
+	waiting := (t.Supervision != nil && t.Supervision.State == todobook.ReviewParked) || t.Wait != nil || repoGateOpenNonDraftPR(t.RepoGate)
+	return workspace.ClassifyFallbackSection(t.Cancelled(), t.ClosedForGood(), t.SomedayUntil != nil, needsUser, reviewPending, waiting, activeAgent)
 }
 
 // populateTodoEffectiveDirections attaches read-only effective_direction_id and
@@ -121,7 +75,7 @@ func (s *Service) populateTodoEffectiveDirections(items []listedTodo, directions
 	if len(items) == 0 {
 		return
 	}
-	resolved := s.directionOwners(items).resolveEffectiveDirections(items, directions)
+	resolved := s.directionOwners(items, true).resolveEffectiveDirections(items, directions)
 	for i := range items {
 		dirID := resolved[items[i].ID]
 		items[i].EffectiveDirectionID = dirID
@@ -161,7 +115,7 @@ func (r listedBoardRow) ItemType() string {
 	if itemType := strings.TrimSpace(r.t.ItemType); itemType != "" {
 		return itemType
 	}
-	return effectiveTodoItemType(r.t.Todo, false)
+	return todobook.EffectiveItemType(r.t.Todo, false)
 }
 func (r listedBoardRow) Direction() string                             { return r.t.EffectiveDirectionID }
 func (r listedBoardRow) DirectionName() string                         { return r.t.EffectiveDirectionName }
@@ -169,7 +123,9 @@ func (r listedBoardRow) Project() string                               { return 
 func (r listedBoardRow) ChildSummary() *assistantwire.TodoChildSummary { return r.t.ChildSummary }
 func (r listedBoardRow) ParentTitle() string                           { return r.t.ParentTitle }
 func (r listedBoardRow) CreatedAt() time.Time                          { return r.t.CreatedAt }
-func (r listedBoardRow) Carriable() bool                               { return todoCarriedByParent(r.t.Todo, true) }
+func (r listedBoardRow) Carriable() bool {
+	return workspace.ViewCarriedByParent(r.t.PartOf, r.t.ID, true, false, false, isOutsideDecisionTodo(r.t.ID))
+}
 
 // listedDirectionRow is a listed to-do as its effective direction is resolved (workspace.DirectionRow), its owner as tb
 // reads it.
@@ -181,6 +137,6 @@ type listedDirectionRow struct {
 func (r listedDirectionRow) ID() string            { return r.t.ID }
 func (r listedDirectionRow) PartOf() string        { return r.t.PartOf }
 func (r listedDirectionRow) OwnDirection() string  { return r.t.DirectionID }
-func (r listedDirectionRow) DirectionStored() bool { return r.t.directionStored }
+func (r listedDirectionRow) DirectionStored() bool { return r.t.DirectionStored }
 func (r listedDirectionRow) Owner() string         { return r.tb.taskOwner(r.t.Todo) }
 func (r listedDirectionRow) Origin() string        { return r.t.Origin }

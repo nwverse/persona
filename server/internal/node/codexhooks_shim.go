@@ -10,44 +10,26 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The hook event names, command line, handler recognition, hooks.json install
-// and ordered-JSON core live in agentexec/codex/codexhooks (node-free). This
-// file keeps the Node/watch orchestration, live hook state and the historical
-// node identifiers as thin aliases/wrappers (#33387, Wave 4).
+// Hook installation orchestration, live hook state and session status for
+// Codex homes. The event names, command line, handler recognition, hooks.json
+// install and ordered-JSON core are owned by agentexec/codex/codexhooks.
 
-const (
-	codexHookStart         = codexhooks.EventStart
-	codexHookPrompt        = codexhooks.EventPrompt
-	codexHookStop          = codexhooks.EventStop
-	codexHookInterrupt     = codexhooks.EventInterrupt
-	codexHookSubagentStart = codexhooks.EventSubagentStart
-	codexHookSubagentStop  = codexhooks.EventSubagentStop
-	codexHookPreTool       = codexhooks.EventPreTool
-	codexHookPostTool      = codexhooks.EventPostTool
-	codexHookQuestion      = codexhooks.EventQuestion
-)
+var codexHookHomes = codexhome.NewHomeIndex(0, 0, 0)
 
-var codexHookEvents = codexhooks.Events
-var codexHookHomes codexHomeIndex
-
-func codexHookBinary(path string) bool { return codexhooks.Binary(path) }
-
-func codexHookCommandLine(home, dir, bin string) (string, error) {
-	return codexhooks.StableCommand(home, dir, bin)
-}
-
-func (n *Node) ensureCodexHooks(homes []string) {
+func (n *Node) EnsureCodexHooks(homes []string) {
 	if n.sessionScope != nil || n.dir == "" || n.bin == "" {
 		return
 	}
-	if !codexHookBinary(n.bin) {
+	if !codexhooks.Binary(n.bin) {
 		return
 	}
-	command, err := codexHookCommandLine(n.home, n.dir, n.bin)
+	command, err := codexhooks.StableCommand(n.home, n.dir, n.bin)
 	if err != nil {
 		n.logf("codex hook launcher: %v", err)
 		return
@@ -62,7 +44,7 @@ func (n *Node) ensureCodexHooks(homes []string) {
 		}
 		err := os.MkdirAll(filepath.Dir(path), 0o700)
 		if err == nil {
-			_, err = installCodexHooks(path, command)
+			_, err = codexhooks.InstallHooks(path, command)
 		}
 		if err != nil {
 			n.logf("codex hooks (%s): %v", path, err)
@@ -70,33 +52,27 @@ func (n *Node) ensureCodexHooks(homes []string) {
 		return nil
 	}
 	for _, home := range homes {
-		if n.codexDirBlocked(home) || n.codexTemporaryHome(home) {
+		if n.codexPool.DirBlocked(home, nil) || n.codexPool.TemporaryHome(home) {
 			continue
 		}
-		codexHookHomes.probe(home, time.Now().Add(codexHomeScanWait), func() []string { return install(home) })
+		codexHookHomes.Probe(home, time.Now().Add(codexhome.DefaultScanWait), func() []string { return install(home) })
 	}
 }
 
-func personaCodexHook(raw json.RawMessage) bool { return codexhooks.IsPersonaHook(raw) }
-
-func installCodexHooks(path, command string) (bool, error) {
-	return codexhooks.InstallHooks(path, command)
-}
-
 type codexHookState struct {
-	codexHookReport
+	codexhooks.Report
 	pane, status string
 	subagent     bool
 }
 
 func (n *Node) handleCodexHook(req sockRequest) bool {
-	var report codexHookReport
-	if n.codices == nil || len(req.Input) > 16<<10 || json.Unmarshal(req.Input, &report) != nil || n.paneHerdrSessionBlocked(req.Pane) {
+	var report codexhooks.Report
+	if n.codexPool == nil || len(req.Input) > 16<<10 || json.Unmarshal(req.Input, &report) != nil || n.paneHerdrSessionBlocked(req.Pane) {
 		return false
 	}
 	event := report.Event
-	if !slices.Contains(codexHookEvents[:], event) || !rolloutUUID(report.SessionID) ||
-		(event == codexHookPreTool || event == codexHookPostTool) && report.Tool != codexHookQuestion {
+	if !slices.Contains(codexhooks.Events[:], event) || !rolloutUUID(report.SessionID) ||
+		(event == codexhooks.EventPreTool || event == codexhooks.EventPostTool) && report.Tool != codexhooks.EventQuestion {
 		return false
 	}
 	now := time.Now()
@@ -111,7 +87,7 @@ func (n *Node) handleCodexHook(req sockRequest) bool {
 	report.Cwd = stripWinExtendedPath(report.Cwd)
 	home := canonicalCodexHome(firstNonEmpty(report.Home, codexHomeOf(path), n.codexHome()), n.home)
 	if home == "" || !filepath.IsAbs(path) || !strings.HasPrefix(filepath.Base(path), "rollout-") || !strings.EqualFold(rolloutID(path), thread) ||
-		!pathWithin(realPath(path), filepath.Join(home, "sessions")) {
+		!codexdesktop.PathWithin(realPath(path), filepath.Join(home, "sessions")) {
 		path = ""
 	} else if st, err := os.Stat(path); err == nil && !st.Mode().IsRegular() {
 		path = ""
@@ -122,12 +98,12 @@ func (n *Node) handleCodexHook(req sockRequest) bool {
 	if identity.IsAssistantDir(report.Cwd) || !n.sessionScopeAllows(report.Cwd) {
 		return false
 	}
-	origin := readCodexOrigin(path)
-	if origin.guardian || origin.exec {
+	origin := readCodexOriginIn(path, nil)
+	if origin.Guardian() || origin.Exec() {
 		return false
 	}
-	subagent := report.AgentID != "" || event == codexHookSubagentStart || event == codexHookSubagentStop || origin.sub
-	id := n.registerCanonicalCodex(home, thread, path)
+	subagent := report.AgentID != "" || event == codexhooks.EventSubagentStart || event == codexhooks.EventSubagentStop || origin.Sub()
+	id := n.codexPool.RegisterCanonical(home, thread, path)
 	if id == "" {
 		return false
 	}
@@ -139,33 +115,33 @@ func (n *Node) handleCodexHook(req sockRequest) bool {
 	prior := n.codexHooks[id]
 	subagent = subagent || prior.subagent
 	report.TranscriptPath = path
-	if subagent && (thread != report.SessionID || origin.sub || prior.subagent) && !report.At.Before(prior.At) {
+	if subagent && (thread != report.SessionID || origin.Sub() || prior.subagent) && !report.At.Before(prior.At) {
 		// Codex can put the parent in session_id and the child in agent_id. Record the child without a pane.
-		n.codexHooks[id] = codexHookState{codexHookReport: report, subagent: true}
+		n.codexHooks[id] = codexHookState{Report: report, subagent: true}
 	} else if !subagent && !report.At.Before(prior.At) {
-		next := codexHookState{codexHookReport: report, pane: req.Pane, status: prior.status}
+		next := codexHookState{Report: report, pane: req.Pane, status: prior.status}
 		if next.Cwd == "" {
 			next.Cwd = prior.Cwd
 		}
 		switch event {
-		case codexHookStart:
+		case codexhooks.EventStart:
 			if next.status == "" {
 				next.status = proto.StatusIdle
 			}
-		case codexHookStop:
+		case codexhooks.EventStop:
 			// A user Stop hook can continue the turn.
-		case codexHookInterrupt:
+		case codexhooks.EventInterrupt:
 			next.status = proto.StatusDone
-		case codexHookPrompt, codexHookPostTool:
+		case codexhooks.EventPrompt, codexhooks.EventPostTool:
 			next.status = proto.StatusWorking
-		case codexHookPreTool:
+		case codexhooks.EventPreTool:
 			next.status = proto.StatusBlocked
 		}
 		sameTurn := report.TurnID != "" && prior.TurnID == report.TurnID
-		lateTool := sameTurn && event == codexHookPreTool && report.ToolUseID != "" &&
-			prior.Event == codexHookPostTool && prior.ToolUseID == report.ToolUseID
-		latePrompt := sameTurn && event == codexHookPrompt &&
-			(prior.Event == codexHookPreTool || prior.Event == codexHookPostTool)
+		lateTool := sameTurn && event == codexhooks.EventPreTool && report.ToolUseID != "" &&
+			prior.Event == codexhooks.EventPostTool && prior.ToolUseID == report.ToolUseID
+		latePrompt := sameTurn && event == codexhooks.EventPrompt &&
+			(prior.Event == codexhooks.EventPreTool || prior.Event == codexhooks.EventPostTool)
 		if !lateTool && !latePrompt && !(sameTurn && prior.status == proto.StatusDone && next.status != proto.StatusDone) {
 			n.codexHooks[id] = next
 			if pane := req.Pane; pane != "" && !report.At.Before(n.codexHooks[n.codexHookPanes[pane]].At) {
@@ -179,7 +155,7 @@ func (n *Node) handleCodexHook(req sockRequest) bool {
 			sig.Poke(false)
 		}
 	}
-	n.notifyCodex()
+	n.codexPool.Notify()
 	return true
 }
 
@@ -189,7 +165,7 @@ func (n *Node) codexHook(id string) codexHookState {
 	return n.codexHooks[id]
 }
 
-func (n *Node) pruneCodexHooks(now time.Time) {
+func (n *Node) PruneCodexHooks(now time.Time) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for id, o := range n.codexHooks {

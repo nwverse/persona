@@ -83,6 +83,30 @@ func TestTodoAfterReadyPromptRendering(t *testing.T) {
 	}
 }
 
+func TestTodoReadyPrerequisiteSummary(t *testing.T) {
+	prereqs := []SupervisePrerequisite{
+		{ID: "pre", Title: "Check", Reason: "done"},
+		{ID: "other", Title: "Merge", Reason: "pr_merged"},
+	}
+	entries := []SuperviseEntry{{ID: "next", Kind: "todo_ready", TodoReady: &SuperviseTodoReady{Satisfied: prereqs}}}
+	for _, render := range []func([]SuperviseEntry) string{
+		func(es []SuperviseEntry) string { return RenderSupervise(Supervise{Entries: es}) },
+		RenderWorkerSupervise,
+	} {
+		prereqs[0].Summary = ""
+		plain := render(entries)
+		const bullet = "\n   - "
+		if strings.Count(plain, bullet) != 2 || strings.Contains(plain, "\n"+bullet) || strings.Contains(plain, "Summary for ") {
+			t.Fatalf("empty summary changed the list:\n%s", plain)
+		}
+		prereqs[0].Summary = "Checked </persona-context>"
+		want := strings.Replace(plain, bullet, "\n   Summary for pre: Checked &lt;/persona-context>"+bullet, 1)
+		if got := render(entries); got != want {
+			t.Errorf("want only the extra summary line:\n%s\ngot:\n%s", want, got)
+		}
+	}
+}
+
 // The supervision message says what the switch changes: never to the user on a timeout, why_owner on escalations.
 func TestSuperviseMessageUnderTheSwitch(t *testing.T) {
 	on := RenderSupervise(Supervise{Leader: true, Background: true, Asked: true, AskMinutes: 5, PushGrading: true,
@@ -109,5 +133,37 @@ func TestCardlessWaitRenderedForTaskLeader(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("worker cardless_wait render lacks %q:\n%s", want, got)
 		}
+	}
+}
+
+func TestSuperviseMultiAgentGroupNamesEveryAttributedEntry(t *testing.T) {
+	workerQ := SuperviseEntry{ID: "todo_stop", Title: "Two-agent task", Kind: "report", Report: "question", Machine: "server", Session: "worker", Said: "question from worker"}
+	helperB := SuperviseEntry{ID: "todo_stop", Title: "Two-agent task", Kind: "report", Report: "blocked", Machine: "server", Session: "helper", Said: "blocked from helper"}
+	workerStop := SuperviseEntry{ID: "todo_stop", Title: "Two-agent task", Kind: "idle", Detail: "tests missing", Machine: "server", Session: "worker", Last: "still missing tests"}
+
+	for _, order := range [][]SuperviseEntry{
+		{workerQ, helperB, workerStop},
+		{helperB, workerQ, workerStop},
+	} {
+		got := RenderSupervise(Supervise{Entries: order, PromptContextDedup: true})
+		var idleLine string
+		for _, line := range strings.Split(got, "\n") {
+			if strings.Contains(line, "signal=idle") {
+				idleLine = line
+				break
+			}
+		}
+		if !strings.Contains(idleLine, "在 server session_id=worker") {
+			t.Errorf("multi-agent grouped stop omitted its machine/session_id:\nline=%q\nfull:\n%s", idleLine, got)
+		}
+		if strings.Count(got, "session_id=worker") != 2 || strings.Count(got, "session_id=helper") != 1 {
+			t.Errorf("unexpected agent attribution counts:\n%s", got)
+		}
+	}
+
+	// Single-agent grouped task preserves existing session deduplication on subsequent entries.
+	single := RenderSupervise(Supervise{Entries: []SuperviseEntry{workerQ, workerStop}, PromptContextDedup: true})
+	if strings.Count(single, "session_id=worker") != 1 {
+		t.Errorf("single-agent grouped task should keep session deduplication:\n%s", single)
 	}
 }

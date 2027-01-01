@@ -658,8 +658,74 @@ extension APIClient {
     func inboxListing(connectors: Bool, etag: String?) async throws -> (listing: InboxListing?, etag: String?) {
         let answer = try await conditionalGet("/api/v1/inbox", query: connectors ? ["sources": "all"] : [:],
                                               etag: etag ?? Self.noInboxTag)
-        guard let data = answer.data else { return (nil, etag) }
+        guard let data = answer.data else { return (nil, answer.etag ?? etag) }
         return (try await Self.decodeInbox(data), answer.etag)
+    }
+
+    /// Bounded in-memory ETag + decoded listing cache for lightweight `/api/v1/inbox` readers (watchOS periodic polls,
+    /// context pickers) that do not own the full delta-syncing `InboxStore`. A `304 Not Modified` reuses the cached
+    /// listing without downloading or decoding JSON.
+    actor InboxConditionalCache {
+        struct Key: Hashable, Sendable {
+            var hubURL: URL
+            var connectors: Bool
+            var managerID: String?
+            var larkAccount: Int?
+        }
+
+        struct Entry: Sendable {
+            var etag: String
+            var listing: InboxListing
+        }
+
+        static let shared = InboxConditionalCache()
+        private static let maxEntries = 8
+
+        private var entries: [Key: Entry] = [:]
+        private var order: [Key] = []
+
+        func load(using api: APIClient, connectors: Bool = true) async throws -> (listing: InboxListing, notModified: Bool) {
+            let key = Key(hubURL: api.config.url, connectors: connectors, managerID: api.managerID, larkAccount: api.larkAccount)
+            let held = entries[key]
+            let answer = try await api.inboxListing(connectors: connectors, etag: held?.etag)
+            if let listing = answer.listing {
+                if let etag = answer.etag, !etag.isEmpty {
+                    store(Entry(etag: etag, listing: listing), for: key)
+                } else {
+                    remove(key)
+                }
+                return (listing, false)
+            }
+            if let held {
+                if let refreshedTag = answer.etag, !refreshedTag.isEmpty, refreshedTag != held.etag {
+                    store(Entry(etag: refreshedTag, listing: held.listing), for: key)
+                }
+                return (held.listing, true)
+            }
+            // Defensive fallback: a 304 without a local entry should not happen; fall back to an unconditional fetch.
+            let fresh = try await api.inboxListing(connectors: connectors)
+            return (fresh, false)
+        }
+
+        func clear() {
+            entries.removeAll()
+            order.removeAll()
+        }
+
+        private func store(_ entry: Entry, for key: Key) {
+            entries[key] = entry
+            order.removeAll { $0 == key }
+            order.append(key)
+            while order.count > Self.maxEntries {
+                let evicted = order.removeFirst()
+                entries.removeValue(forKey: evicted)
+            }
+        }
+
+        private func remove(_ key: Key) {
+            entries.removeValue(forKey: key)
+            order.removeAll { $0 == key }
+        }
     }
 
     /// The list asked with `since` (docs/protocol/protocol.md "Inbox delta", #4740): a cursor of a list this app holds, or
@@ -777,6 +843,12 @@ extension APIClient {
         try await post("/api/v1/inbox/bulk", body: undo, as: InboxBulkReply.self)
     }
 
+    func retryFailedInbox(_ items: [InboxItem]) async throws -> InboxBulkReply {
+        let body = InboxRetryBody(ids: items.map(\.id))
+        let data = try await request("POST", "/api/v1/inbox/bulk", body: body)
+        return try await Task.detached { try JSON.decoder.decode(InboxBulkReply.self, from: data) }.value
+    }
+
     private nonisolated struct InboxMutes: Decodable, Sendable { var mutes: [InboxMute] }
     private nonisolated struct MuteBody: Encodable, Sendable { var itemID: String; var tag: String
         enum CodingKeys: String, CodingKey { case tag, itemID = "item_id" }
@@ -886,7 +958,7 @@ extension APIClient {
     func inboxSenders(_ id: String, version: Int? = nil) async throws -> OutboundSendersResponse {
         var query: [String: String] = [:]
         if let version { query["version"] = String(version) }
-        let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])) ?? id
+        let encodedID = HubPath.segment(id)
         let data = try await request("GET", "/api/v1/inbox/" + encodedID + "/senders", query: query)
         return try JSON.decoder.decode(OutboundSendersResponse.self, from: data)
     }
@@ -908,7 +980,7 @@ extension APIClient {
     /// Older hubs and managers answer 404 / 405.
     func inboxHandoff(_ id: String, text: String, clientID: UUID) async throws -> InboxHandoffAnswer {
         let data = try await request("POST", "/api/v1/inbox/" + id + "/handoff",
-                                     body: InboxHandoffBody(text: HubNaming.outbound(text, canonical: personaNaming), clientID: clientID.uuidString.lowercased()),
+                                     body: InboxHandoffBody(text: text, clientID: clientID.uuidString.lowercased()),
                                      timeout: 120)
         // The receipt is keyed on client_id, not the operation header: a repeat the hub can't answer yet comes back as
         // the bare receipt, which no answer looks like.
@@ -995,6 +1067,52 @@ extension APIClient {
             throw APIError(status: 400, message: String(localized: "This task link action is not valid [Inbox Task Links]"))
         }
         try await perform(TaskInboxRoutes.rebind(taskID: taskID, inboxID: inboxID, toTaskID: toTaskID), manager: manager)
+    }
+
+    /// Links one or more Inbox items directly to an existing Core Task (`POST /api/v1/tasks/{id}/inbox-items`, matching Web).
+    func linkInboxItemsToTask(taskID: String, inboxIDs: [String], markDone: Bool = false, manager: String? = nil) async throws {
+        guard TaskInboxRoutes.isValidSegment(taskID), !inboxIDs.isEmpty else {
+            throw APIError(status: 400, message: String(localized: "This task link action is not valid [Inbox Task Links]"))
+        }
+        struct Selection: Encodable { let id: String }
+        struct Body: Encodable {
+            let items: [Selection]
+            let markDone: Bool
+            enum CodingKeys: String, CodingKey {
+                case items
+                case markDone = "mark_done"
+            }
+        }
+        let trimmed = manager?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scoped = self.manager(trimmed?.isEmpty == false ? trimmed : nil)
+        let encodedTask = Self.kbID(taskID.trimmingCharacters(in: .whitespacesAndNewlines))
+        _ = try await scoped.request("POST", "/api/v1/tasks/\(encodedTask)/inbox-items",
+                                     body: Body(items: inboxIDs.map(Selection.init(id:)), markDone: markDone))
+    }
+
+    /// Creates a new Core Task linked to one or more Inbox items (`POST /api/v1/tasks/from-inbox`, matching Web).
+    func createTaskFromInbox(inboxIDs: [String], title: String, notes: String?, markDone: Bool = false, manager: String? = nil) async throws {
+        guard !inboxIDs.isEmpty else {
+            throw APIError(status: 400, message: String(localized: "This task link action is not valid [Inbox Task Links]"))
+        }
+        struct Selection: Encodable { let id: String }
+        struct Body: Encodable {
+            let items: [Selection]
+            let title: String
+            let notes: String?
+            let markDone: Bool
+            enum CodingKeys: String, CodingKey {
+                case items, title, notes
+                case markDone = "mark_done"
+            }
+        }
+        let trimmed = manager?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scoped = self.manager(trimmed?.isEmpty == false ? trimmed : nil)
+        _ = try await scoped.request("POST", "/api/v1/tasks/from-inbox",
+                                     body: Body(items: inboxIDs.map(Selection.init(id:)),
+                                                title: title,
+                                                notes: notes?.isEmpty == false ? notes : nil,
+                                                markDone: markDone))
     }
 
     /// Deletes a live external source binding (`DELETE /api/v1/assistant/external-source-bindings/{id}`).
@@ -1175,6 +1293,11 @@ nonisolated struct InboxBulkBody: Encodable, Sendable {
     var items: [Target]
 }
 
+private nonisolated struct InboxRetryBody: Encodable, Sendable {
+    let action = "retry"
+    let ids: [String]
+}
+
 private nonisolated struct InboxBulkActionBody: Encodable, Sendable {
     var action: String
     var items: [InboxBulkBody.Target]
@@ -1192,6 +1315,7 @@ nonisolated struct InboxBulkReply: Decodable, Sendable, Equatable {
     var ids: [String]
     var unchanged: [String]
     var skipped: [InboxBulkResult.Skip]
+    var failed: [String] = []
     var undo: Undo?
 
     init(action: String? = nil, changed: [InboxItem] = [], ids: [String]? = nil, unchanged: [String] = [],
@@ -1207,10 +1331,11 @@ nonisolated struct InboxBulkReply: Decodable, Sendable, Equatable {
         ids = try c.decodeIfPresent([String].self, forKey: .ids) ?? changed.map(\.id)
         unchanged = try c.decodeIfPresent([String].self, forKey: .unchanged) ?? []
         skipped = try c.decodeIfPresent([InboxBulkResult.Skip].self, forKey: .skipped) ?? []
+        failed = try c.decodeIfPresent([String].self, forKey: .failed) ?? []
         undo = try c.decodeIfPresent(Undo.self, forKey: .undo)
     }
 
-    private enum CodingKeys: String, CodingKey { case action, changed, ids, unchanged, skipped, undo }
+    private enum CodingKeys: String, CodingKey { case action, changed, ids, unchanged, skipped, failed, undo }
 }
 
 /// What a bulk Done / Undo did: the items it moved (as the hub has them now), the ones already so, and the ones it

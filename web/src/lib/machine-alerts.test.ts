@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { initI18n } from "../i18n";
 import {
   LAUNCHER_HEALTH_STALE_MS, alertLabel, alertTitle, buildGap, buildTime, concernOf, gapText,
-  launcherFailing, launcherHealthStale, loadDefinition, machineAlerts, offlineReason, orderMachines,
+  launcherFailing, launcherHealthStale, launcherModelLimited, loadDefinition, machineAlerts, offlineReason, orderMachines,
   perCoreLabel, perCoreText, readings, worst, type LauncherHealthRecord, type MachineAlert,
 } from "./machine-alerts";
 import type { Machine, MachineMetrics } from "./types";
@@ -52,10 +52,23 @@ describe("machineAlerts", () => {
     expect(worst(a)).toBe("critical");
   });
 
+  it("uses timeout wording even with a legacy link code", () => {
+    const disconnected = alertLabel({ kind: "offline", severity: "critical" });
+    for (const error_code of ["timeout", "link_offline"]) {
+      const m = machine({ online: false, error_code, error: "context deadline exceeded" });
+      expect(offlineReason(m)).toBe("timeout");
+      const alert = machineAlerts({ machine: m })[0];
+      expect(alert).toMatchObject({ kind: "timeout", severity: "warning" });
+      expect(concernOf(m, [alert], 0)).toBe("warning");
+      expect(alertLabel(alert)).not.toBe(disconnected);
+      expect(alertLabel(alert, true)).toBe(alertTitle(alert));
+    }
+  });
+
   it("gives an offline computer its reason and no metric alerts", () => {
     const m = machine({ online: false, error: "ssh: connect to host nas port 22: Operation timed out" });
     const a = machineAlerts({ machine: m, metrics: metrics({ t: 1, cpu: 99 }, { online: false }) });
-    expect(a).toEqual([{ kind: "offline", severity: "critical", reason: "timeout" }]);
+    expect(a).toEqual([{ kind: "timeout", severity: "warning", reason: "timeout" }]);
     expect(offlineReason(machine({ online: false, error_code: "node_service_down", error: "timed out" }))).toBe("node_service_down");
     expect(offlineReason(machine({ online: false, error: "something else" }))).toBe("unknown");
   });
@@ -137,7 +150,7 @@ describe("the cards' order", () => {
     machine({ id: "needs" }),
     machine({ id: "warn" }),
     machine({ id: "crit" }),
-    machine({ id: "off", online: false, error: "timed out" }),
+    machine({ id: "off", online: false, error: "connection refused" }),
     machine({ id: "pending", trust: "pending" }),
     machine({ id: "ok2" }),
   ];
@@ -281,10 +294,58 @@ describe("launcherHealthStale and launcherFailing", () => {
     expect(launcherHealthStale(expiredLimit, now)).toBe(true);
     expect(launcherFailing(expiredLimit)).toBe(false);
 
-    // AGY quota limits stay active past 6h (estimated reset never proves recovery).
-    const agyQuota = base({ launcher: "agy", agent: "agy", state: "failing", kind: "usage_limit", checked_at: stale, resets_at: pastReset });
+    // AGY quota evidence stays visible past 6h (estimated reset never proves recovery), but is model-scoped,
+    // not a whole-channel failure or a machine launcher alert.
+    const agyQuota = base({ launcher: "agy", agent: "agy", state: "failing", kind: "usage_limit", checked_at: stale, resets_at: pastReset, limit_models: ["model:gemini-4-carbon"] });
     expect(launcherHealthStale(agyQuota, now)).toBe(false);
-    expect(launcherFailing(agyQuota)).toBe(true);
+    expect(launcherFailing(agyQuota)).toBe(false);
+
+    const agyProfileQuota = base({ launcher: "agy@work", channel: "native:agy@work", state: "failing", kind: "usage_limit", limit_models: ["model:claude-opus-5-5-high"], limit_resets: { "model:claude-opus-5-5-high": futureReset } });
+    expect(launcherFailing(agyProfileQuota)).toBe(false);
+    expect(launcherFailing({ ...agyQuota, kind: "auth", checked_at: fresh, resets_at: undefined })).toBe(true);
+    expect(launcherFailing({ ...agyQuota, launcher: "claude", agent: "claude", checked_at: fresh, resets_at: futureReset })).toBe(true);
+
+    for (const limitModels of [undefined, [], ["", "   "], ["model:", " model:   "]]) {
+      const accountWide = base({ launcher: "agy", agent: "agy", state: "failing", kind: "usage_limit", checked_at: stale, limit_models: limitModels });
+      expect(launcherHealthStale(accountWide, now)).toBe(false);
+      expect(launcherModelLimited(accountWide)).toBe(false);
+      expect(launcherFailing(accountWide)).toBe(true);
+    }
+
+    const multiProtocol = base({
+      launcher: "agy",
+      agent: "agy",
+      state: "failing",
+      kind: "usage_limit",
+      checked_at: fresh,
+      limit_models: ["model:gemini-4-carbon"],
+      endpoints: [
+        { protocol: "anthropic_messages", state: "failing", kind: "usage_limit", checked_at: fresh, limit_models: ["model:gemini-4-carbon"] },
+        { protocol: "openai_responses", state: "failing", kind: "auth", checked_at: fresh },
+      ],
+    });
+    expect(launcherModelLimited(multiProtocol)).toBe(false);
+    expect(launcherFailing(multiProtocol)).toBe(true);
+
+    const allEndpointsModelScoped = {
+      ...multiProtocol,
+      endpoints: [
+        { protocol: "anthropic_messages", state: "failing", kind: "usage_limit", checked_at: fresh, limit_models: ["model:gemini-4-carbon"] },
+        { protocol: "openai_responses", state: "failing", kind: "usage_limit", checked_at: fresh, limit_models: ["model:gemini-4-neon-high"] },
+      ],
+    };
+    expect(launcherModelLimited(allEndpointsModelScoped)).toBe(true);
+    expect(launcherFailing(allEndpointsModelScoped)).toBe(false);
+
+    const blankEndpointModel = {
+      ...allEndpointsModelScoped,
+      endpoints: [
+        { protocol: "anthropic_messages", state: "failing", kind: "usage_limit", checked_at: fresh, limit_models: ["model:"] },
+        { protocol: "openai_responses", state: "failing", kind: "usage_limit", checked_at: fresh, limit_models: ["model:gemini-4-neon-high"] },
+      ],
+    };
+    expect(launcherModelLimited(blankEndpointModel)).toBe(false);
+    expect(launcherFailing(blankEndpointModel)).toBe(true);
 
     // Records without checked_at stay compatible with older hubs and minimal fixtures.
     expect(launcherHealthStale({ state: "failing" }, now)).toBe(false);

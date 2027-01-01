@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -44,7 +45,6 @@ func TestStandbyHoldDoesNotRenewOnFlaps(t *testing.T) {
 // A notification the manager could not take stays (with what follows), and is dropped after hooks.SpoolTriesMost tries.
 func TestReplayKeepsWhatCouldNotBeHandedOver(t *testing.T) {
 	n, _ := testNode(t)
-	n.panes = map[string]string{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	n2hR, n2hW := io.Pipe()
@@ -123,12 +123,10 @@ func TestReplayKeepsWhatCouldNotBeHandedOver(t *testing.T) {
 
 // Replay waits for the session state (takesReport needs it), and only a resident node's connection replays at all.
 func TestReplayWaitsForTheSessionState(t *testing.T) {
-	n, _ := testNode(t)
-	rec := newReplayHub(t, n)
-	sp := hooks.OpenSpool(filepath.Join(t.TempDir(), hooks.SpoolFile))
+	n, rec, sp := newReplayNode(t)
 	_, _ = sp.Add(hooks.NewEntry("h1", time.Now(), "hook", hookReq("Stop", "", func(r *sockRequest) { r.ReportOnly = true })))
 	n.replayed, n.stateReady = make(chan struct{}), make(chan struct{})
-	n.state.Sessions[reportSession] = sessionState{} // Persona's own session: its report-only events are not taken
+	recordtest.Set(n.state, reportSession, recordtest.Row{}) // Persona's own session: its report-only events are not taken
 	go n.replaySpool(context.Background(), sp)
 	time.Sleep(100 * time.Millisecond) // nothing but the state (or the connection ending) lets it go on
 	select {
@@ -155,10 +153,7 @@ func TestReplayWaitsForTheSessionState(t *testing.T) {
 // untried, and the replay runs when a later try brings the state. Then it drops the kept events of a session that had a
 // new hook meanwhile, and binds no pane a new hook bound back to an older session.
 func TestReplayHoldsUntilTheStateComes(t *testing.T) {
-	n, _ := testNode(t)
-	n.panes = map[string]string{}
-	rec := newReplayHub(t, n)
-	sp := hooks.OpenSpool(filepath.Join(t.TempDir(), hooks.SpoolFile))
+	n, rec, sp := newReplayNode(t)
 	const moved, quiet, fresh = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002", "aaaaaaaa-0000-4000-8000-000000000003"
 	kept := func(id, session, event, pane string) {
 		b, _ := json.Marshal(hookInput{HookEventName: event, SessionID: wireids.SessionID(session), Cwd: "/work/project"})
@@ -187,7 +182,7 @@ func TestReplayHoldsUntilTheStateComes(t *testing.T) {
 	}
 	n.ahead.Note(live(moved, "w1:p1"))
 	n.ahead.Note(live(fresh, "w1:p2"))
-	n.bindPane("w1:p2", fresh)
+	n.bindPaneSeen("w1:p2", fresh, time.Now)
 	reportOnly := live(fresh, "w1:p9")
 	reportOnly.ReportOnly = true
 	if n.ahead.Note(reportOnly); n.ahead.PaneTaken("w1:p9") {
@@ -204,10 +199,7 @@ func TestReplayHoldsUntilTheStateComes(t *testing.T) {
 	if got != "event:Stop notify:t" {
 		t.Fatalf("replayed %q, want the quiet session's Stop and the notification (not the Stop of the session that moved on)", got)
 	}
-	n.mu.Lock()
-	pane := n.panes["w1:p2"]
-	n.mu.Unlock()
-	if pane != fresh {
+	if pane := boundTo(n, "w1:p2"); pane != fresh {
 		t.Fatalf("pane w1:p2 is %s, want it left to the session a new hook bound", pane)
 	}
 	if left := sp.Load(); len(left) != 0 {
@@ -240,13 +232,11 @@ func TestReplayHoldsUntilTheStateComes(t *testing.T) {
 //     standby told it to retry) is handed over, since a resumed hook reports nothing itself;
 //   - a notification the manager refuses once arrives on a retry on the same connection.
 func TestStateRetriedOnTheConnectionReleasesTheReplay(t *testing.T) {
-	defer func(d []time.Duration) { hooks.ReplayRetryAfter = d }(hooks.ReplayRetryAfter)
-	hooks.ReplayRetryAfter = []time.Duration{10 * time.Millisecond}
+	defer hooks.OverrideReplayRetryAfterForTest(10 * time.Millisecond)()
 	shortHome(t)
 	n, home := testNode(t)
 	n.dir = home
 	n.logger = log.New(io.Discard, "", 0)
-	n.panes = map[string]string{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	n2hR, n2hW := io.Pipe()
@@ -374,10 +364,8 @@ func TestStateRetriedOnTheConnectionReleasesTheReplay(t *testing.T) {
 // next reconnect), after the gate for new hooks opened, until it is taken; one refused every time is dropped after
 // hooks.SpoolTriesMost tries.
 func TestReplayRetriesNotificationsOnTheSameConnection(t *testing.T) {
-	defer func(d []time.Duration) { hooks.ReplayRetryAfter = d }(hooks.ReplayRetryAfter)
-	hooks.ReplayRetryAfter = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+	defer hooks.OverrideReplayRetryAfterForTest(20*time.Millisecond, 40*time.Millisecond)()
 	n, _ := testNode(t)
-	n.panes = map[string]string{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	n2hR, n2hW := io.Pipe()
@@ -552,7 +540,6 @@ func TestReplayTimeoutsAndDrops(t *testing.T) {
 	defer func(d time.Duration) { hooks.ReplayNotifyTimeout = d }(hooks.ReplayNotifyTimeout)
 	hooks.ReplayNotifyTimeout = 50 * time.Millisecond
 	n, _ := testNode(t)
-	n.panes = map[string]string{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	n2hR, n2hW := io.Pipe()
@@ -603,7 +590,7 @@ func TestReplayTimeoutsAndDrops(t *testing.T) {
 
 // The retries end with the connection, in a wait or in a call the manager does not answer, and count no try.
 func TestRetryNotificationsEndsWithTheConnection(t *testing.T) {
-	defer func(d []time.Duration, to time.Duration) { hooks.ReplayRetryAfter, hooks.ReplayNotifyTimeout = d, to }(hooks.ReplayRetryAfter, hooks.ReplayNotifyTimeout)
+	defer func(to time.Duration) { hooks.ReplayNotifyTimeout = to }(hooks.ReplayNotifyTimeout)
 	n, _ := testNode(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -628,7 +615,7 @@ func TestRetryNotificationsEndsWithTheConnection(t *testing.T) {
 		return done
 	}
 
-	hooks.ReplayRetryAfter = []time.Duration{time.Hour} // ends in the wait
+	defer hooks.OverrideReplayRetryAfterForTest(time.Hour)() // ends in the wait
 	wctx, wcancel := context.WithCancel(ctx)
 	done := run(wctx)
 	wcancel()
@@ -638,7 +625,8 @@ func TestRetryNotificationsEndsWithTheConnection(t *testing.T) {
 		t.Fatal("the retries outlived their connection (in the wait)")
 	}
 
-	hooks.ReplayRetryAfter, hooks.ReplayNotifyTimeout = []time.Duration{time.Millisecond}, time.Hour // ends in the call
+	defer hooks.OverrideReplayRetryAfterForTest(time.Millisecond)() // ends in the call
+	hooks.ReplayNotifyTimeout = time.Hour
 	cctx, ccancel := context.WithCancel(ctx)
 	done = run(cctx)
 	<-asked

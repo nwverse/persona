@@ -30,7 +30,8 @@ import {
 import type { AssistantLeaderInfo } from '../core/MultiComputerLaunch';
 import { indexLeaderMachines } from '../core/MultiComputerLaunch';
 import { effectiveConversationPins, matchesConversationPin } from '../core/ConversationPins';
-import { assistantChatState } from '../models/AssistantRecentChats';
+import type { DirectionBranchRunKind } from '../core/SidebarChatStatus';
+import { assistantChatBranchRunKind, assistantChatState } from '../models/AssistantRecentChats';
 import { ClientModel } from '../models/ClientModel';
 import { DirectionTreeModel } from '../models/DirectionTreeModel';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
@@ -76,6 +77,18 @@ export struct DirectionsSheet {
   private initialOpened: boolean = false;
   private leadersRevision: number = 0;
   private detailRevision: number = 0;
+  private pullRefreshRevision: number = 0;
+
+  private clearDetailState(): void {
+    this.detailRevision++;
+    this.detail = undefined;
+    this.detailLoading = false;
+    this.detailError = '';
+    this.detailGone = false;
+    this.showsAllFiled = false;
+    this.foldedFiled = false;
+    this.openTasks = [];
+  }
 
   aboutToAppear(): void {
     this.mounted = true;
@@ -92,13 +105,19 @@ export struct DirectionsSheet {
 
   @Monitor('backRevision')
   onBackRequested(): void {
-    if (this.selectedId) this.selectedId = '';
+    if (this.selectedId) {
+      this.selectedId = '';
+      this.clearDetailState();
+    }
   }
 
   aboutToDisappear(): void {
     this.mounted = false;
     this.leadersRevision++;
     this.detailRevision++;
+    this.pullRefreshRevision++;
+    this.detailLoading = false;
+    this.pullRefreshing = false;
   }
 
   @Monitor('model', 'model.connected', 'model.profile')
@@ -107,6 +126,14 @@ export struct DirectionsSheet {
     this.syncTreeRows();
     void this.loadLeaders();
     void this.treeModel.refreshDirectionTree();
+    if (this.mounted && this.selectedId) {
+      if (this.model.connected || this.model.demo) {
+        void this.loadDirectionDetail(this.selectedId);
+      } else {
+        this.detailRevision++;
+        this.detailLoading = false;
+      }
+    }
   }
 
   @Computed get showsConversationHomes(): boolean {
@@ -140,7 +167,9 @@ export struct DirectionsSheet {
       this.openedHomes = [];
       this.initialOpened = false;
       this.leaderMachines = {};
-      this.detailRevision++;
+      this.pullRefreshRevision++;
+      this.pullRefreshing = false;
+      this.clearDetailState();
     }
     const tree = this.treeModel.directionTree;
     const rows = this.showsConversationHomes ? tree.directions.concat(tree.conversations) : tree.directions;
@@ -150,8 +179,8 @@ export struct DirectionsSheet {
     this.treeScope = scope;
     if (!this.showsConversationHomes) this.openedHomes = [];
     if (this.showsConversationHomes && this.activeDirection?.secretary) {
-      this.detailRevision++;
       this.selectedId = '';
+      this.clearDetailState();
     }
     if (this.mounted && this.initialDirectionId && !this.initialOpened &&
         rows.some((d: DirectionNode) => d.id === this.initialDirectionId)) {
@@ -183,10 +212,12 @@ export struct DirectionsSheet {
     return dir.secretary ? this.model.mainActivityRow() : this.chatsById.get(dir.id);
   }
 
+  private homeRunKind(dir: DirectionNode): DirectionBranchRunKind {
+    return assistantChatBranchRunKind(this.homeChat(dir), dir.running);
+  }
+
   private homeRunning(dir: DirectionNode): boolean {
-    const chat = this.homeChat(dir);
-    const state = chat ? assistantChatState(chat) : '';
-    return state === 'working' || state === 'running';
+    return this.homeRunKind(dir) === 'foreground';
   }
 
   private homeAttention(dir: DirectionNode): number {
@@ -219,15 +250,26 @@ export struct DirectionsSheet {
   private async loadDirectionDetail(id: string): Promise<void> {
     const owner = this.model;
     const rev = ++this.detailRevision;
-    const generation = owner.connectionGeneration();
-    const scope = owner.scope();
-    const current = (): boolean => this.mounted && rev === this.detailRevision && owner === this.model && owner.owns(generation, scope);
     this.detail = undefined;
     this.detailError = '';
     this.detailGone = false;
+    if (!owner.connected && !owner.demo) {
+      this.detailLoading = false;
+      this.detailError = tr('offline');
+      return;
+    }
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const current = (): boolean =>
+      this.mounted &&
+      rev === this.detailRevision &&
+      this.selectedId === id &&
+      owner === this.model &&
+      owner.owns(generation, scope) &&
+      (owner.connected || owner.demo);
     this.detailLoading = true;
     try {
-      const res = await owner.repo().call(directionDetailPath(id));
+      const res = await owner.repo().call(directionDetailPath(id), 'GET', {}, '', current);
       if (!current()) return;
       this.detail = parseDirectionDetailResponse(res);
     } catch (err) {
@@ -244,7 +286,7 @@ export struct DirectionsSheet {
       }
       this.detailError = trError((err as Error).message || 'failed');
     } finally {
-      if (current()) this.detailLoading = false;
+      if (rev === this.detailRevision) this.detailLoading = false;
     }
   }
 
@@ -438,6 +480,7 @@ export struct DirectionsSheet {
             DirectionBranchStatus({
               node: binding.value,
               running: this.homeRunning(binding.value),
+              runKind: this.homeRunKind(binding.value),
               attentionCount: this.homeAttention(binding.value)
             })
             if (directionHasChildren(binding.value)) {
@@ -540,8 +583,11 @@ export struct DirectionsSheet {
       .layoutWeight(1)
       .width('100%')
       .onRefreshing(() => {
+        const rev = ++this.pullRefreshRevision;
         this.pullRefreshing = true;
-        this.treeModel.refreshDirectionTree().finally(() => { this.pullRefreshing = false; });
+        this.treeModel.refreshDirectionTree().finally(() => {
+          if (rev === this.pullRefreshRevision) this.pullRefreshing = false;
+        });
       })
     }
   }
@@ -940,6 +986,7 @@ export struct DirectionsSheet {
         onClose: () => {
           if (this.selectedId) {
             this.selectedId = '';
+            this.clearDetailState();
           } else {
             this.onClose();
           }

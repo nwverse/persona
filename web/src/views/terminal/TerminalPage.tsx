@@ -7,7 +7,8 @@ import { href, navigate, onLinkClick, type Route } from "../../lib/router";
 import { openPanel } from "../../lib/panel";
 import { getSession, useStore } from "../../lib/store";
 import { usePanes } from "../../lib/terminal-panes";
-import { buildTerminalTree, paneCwd, paneHeaderInfo, sameTerminal, type OpenTerminal, type TermSpace } from "../../lib/terminals";
+import { buildTerminalTree, paneCwd, type OpenTerminal, type TermSpace } from "../../lib/terminals";
+import { paneHeaderInfo, sameTerminal } from "../../lib/open-terminals";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { NARROW, useMedia } from "../../lib/viewport";
 import { cx, IconButton } from "../../ui/atoms";
@@ -142,7 +143,7 @@ export function TerminalPage({ route, onToggleSidebar, onNewAgent, detail, onWor
   return (
     <div className="flex h-full min-w-0 flex-col">
       <header className={cx("flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4", hasDetail && "max-lg:hidden")}>
-        <h1 className="hidden min-w-0 flex-1 truncate text-[14px] font-semibold text-ink lg:block">{t("work-entry.title")}</h1>
+        <h1 className="hidden min-w-0 flex-1 truncate text-card-title font-semibold text-ink lg:block">{t("work-entry.title")}</h1>
         <ShellHeaderSlots page="agents" onToggleSidebar={onToggleSidebar} endWide end={
           // host-owned new-agent launcher in history page header
           <IconButton icon="plus" label={t("agentspage.new_agent")} onClick={onNewAgent} />

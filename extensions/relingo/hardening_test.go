@@ -126,3 +126,19 @@ func TestConcurrentInitAndReadsNoRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPreviewServerTimeoutsConfigured(t *testing.T) {
+	srv := newPreviewServer("127.0.0.1:0", http.NewServeMux())
+	if srv.ReadHeaderTimeout <= 0 {
+		t.Fatalf("ReadHeaderTimeout = %v, want > 0", srv.ReadHeaderTimeout)
+	}
+	if srv.ReadTimeout <= 0 {
+		t.Fatalf("ReadTimeout = %v, want > 0", srv.ReadTimeout)
+	}
+	if srv.WriteTimeout <= 0 {
+		t.Fatalf("WriteTimeout = %v, want > 0", srv.WriteTimeout)
+	}
+	if srv.IdleTimeout <= 0 {
+		t.Fatalf("IdleTimeout = %v, want > 0", srv.IdleTimeout)
+	}
+}

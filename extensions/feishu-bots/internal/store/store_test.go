@@ -5,7 +5,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"testing"
+	"time"
 )
 
 func TestMeetingConfigValidationAndDefaults(t *testing.T) {
@@ -77,6 +79,10 @@ func TestMeetingConfigValidationAndDefaults(t *testing.T) {
 		{"model with whitespace", MeetingConfig{Model: "bad model"}},
 		{"space with control char", MeetingConfig{Space: "bad\nspace"}},
 		{"launcher with control char", MeetingConfig{Launcher: "bad\tlauncher"}},
+		{"summary_chat_id wrong prefix", MeetingConfig{SummaryChatID: "ou_12345"}},
+		{"summary_chat_id empty suffix", MeetingConfig{SummaryChatID: "oc_"}},
+		{"summary_chat_id whitespace", MeetingConfig{SummaryChatID: "oc_abc def"}},
+		{"summary_chat_id too long", MeetingConfig{SummaryChatID: "oc_" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -84,6 +90,83 @@ func TestMeetingConfigValidationAndDefaults(t *testing.T) {
 				t.Fatalf("expected validation error for %s", tc.name)
 			}
 		})
+	}
+
+	// Valid SummaryChatID trims surrounding whitespace and persists across reopen.
+	savedWithChat, err := st.UpsertBot(BotConfig{
+		ID:   "group-sum-bot",
+		Name: "Group Summary Bot",
+		Meeting: MeetingConfig{
+			SummaryChatID: "  oc_default_summary_chat_01  ",
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertBot with valid SummaryChatID failed: %v", err)
+	}
+	if savedWithChat.Meeting.SummaryChatID != "oc_default_summary_chat_01" {
+		t.Fatalf("SummaryChatID = %q, want oc_default_summary_chat_01", savedWithChat.Meeting.SummaryChatID)
+	}
+}
+
+func TestMeetingRecordSummaryChatIDPersistenceAndBackwardCompat(t *testing.T) {
+	dir := t.TempDir()
+	// Legacy state.json with a MeetingRecord missing summary_chat_id must load cleanly.
+	legacy := `{
+		"bots": {},
+		"sessions": {},
+		"meetings": [
+			{
+				"id": "mt_legacy_1",
+				"bot_id": "bot1",
+				"meeting_id": "vc_legacy_1",
+				"meeting_no": "123456789",
+				"topic": "Legacy Meeting",
+				"status": "ended"
+			}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open legacy meeting record failed: %v", err)
+	}
+	leg, ok := st.FindMeeting("bot1", "mt_legacy_1")
+	if !ok || leg.SummaryChatID != "" {
+		t.Fatalf("unexpected legacy meeting record: ok=%v rec=%+v", ok, leg)
+	}
+
+	// Save a record with SummaryChatID and EndReason and verify persistence + Public() exposure.
+	rec := MeetingRecord{
+		ID:            "mt_group_1",
+		BotID:         "bot1",
+		MeetingID:     "vc_group_1",
+		MeetingNo:     "987654321",
+		Topic:         "Group Summary Meeting",
+		Status:        "ended",
+		EndReason:     "poll:api_error:131006",
+		PollPageToken: "secret_cursor_tok",
+		SummaryChatID: "oc_origin_group_01",
+	}
+	if err := st.SaveMeeting(rec); err != nil {
+		t.Fatalf("SaveMeeting failed: %v", err)
+	}
+
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store failed: %v", err)
+	}
+	got, ok := st2.FindMeeting("bot1", "mt_group_1")
+	if !ok {
+		t.Fatal("expected mt_group_1 after reopen")
+	}
+	if got.SummaryChatID != "oc_origin_group_01" || got.EndReason != "poll:api_error:131006" {
+		t.Fatalf("reloaded fields mismatch: SummaryChatID=%q EndReason=%q", got.SummaryChatID, got.EndReason)
+	}
+	pub := got.Public()
+	if pub.SummaryChatID != "oc_origin_group_01" || pub.EndReason != "poll:api_error:131006" || pub.PollPageToken != "" {
+		t.Fatalf("Public() unexpected: %+v", pub)
 	}
 }
 
@@ -215,5 +298,65 @@ func TestPluginSettingsPersistenceValidationAndNewBotInheritance(t *testing.T) {
 	}
 	if after := st2.GetSettings(); !reflect.DeepEqual(after, want) {
 		t.Fatalf("failed SaveSettings mutated stored settings: got %+v, want %+v", after, want)
+	}
+}
+
+func TestAutoJoinRecordFailedWriteRollsBackInMemory(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := AutoJoinRecord{Key: "a|ev|e1|100", BotID: "a", EventID: "e1", Attempts: 1}
+	if err := st.UpsertAutoJoinRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	// Make the atomic rename fail for the next write.
+	statePath := filepath.Join(dir, "state.json")
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(statePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	next := rec
+	next.Attempts = 2
+	if err := st.UpsertAutoJoinRecord(next); err == nil {
+		t.Fatal("expected persistence failure")
+	}
+	got, ok := st.GetAutoJoinRecord(rec.Key)
+	if !ok {
+		t.Fatal("previous record must remain after failed write")
+	}
+	if got.Attempts != 1 {
+		t.Fatalf("in-memory record rolled back to %d attempts, want 1", got.Attempts)
+	}
+}
+
+func TestAutoJoinRecordRetentionAndCap(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	old := AutoJoinRecord{Key: "old", BotID: "a", UpdatedAt: base.Add(-AutoJoinRecordRetention - time.Hour)}
+	if err := st.UpsertAutoJoinRecord(old); err != nil {
+		t.Fatal(err)
+	}
+	fresh := AutoJoinRecord{Key: "fresh", BotID: "a", UpdatedAt: base}
+	if err := st.UpsertAutoJoinRecord(fresh); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.GetAutoJoinRecord("old"); ok {
+		t.Fatal("expired record must be pruned")
+	}
+	for i := 0; i < AutoJoinRecordMaxEntries+5; i++ {
+		r := AutoJoinRecord{Key: "k" + strconv.Itoa(i), BotID: "a", UpdatedAt: base.Add(time.Duration(i) * time.Second)}
+		if err := st.UpsertAutoJoinRecord(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(st.ListAutoJoinRecords()) > AutoJoinRecordMaxEntries {
+		t.Fatalf("ledger cap exceeded: %d", len(st.ListAutoJoinRecords()))
 	}
 }

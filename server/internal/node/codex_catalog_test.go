@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -57,7 +59,7 @@ func forgetCodexCatalogs(t *testing.T) {
 		// The version SWR and missing-codex backoff state machines moved to
 		// codexdiscovery; reset the node-bound probe's shared caches.
 		codexProbe.Reset()
-		agentExecutables.Forget("codex")
+		agentPrograms = launchers.NewPrograms(agentSystemDirs, distroNodeDir)
 	}
 	reset()
 	t.Cleanup(reset)
@@ -213,9 +215,8 @@ func TestCodexCatalogFoundByShape(t *testing.T) {
 	}
 	t.Run("no answer in time", func(t *testing.T) {
 		fakeCodex(t, "0.167.0")
-		old := codexCatalogTimeout
-		codexCatalogTimeout = 200 * time.Millisecond
-		t.Cleanup(func() { codexCatalogTimeout = old })
+		n := quietNode()
+		n.catalogProbeTimeout = 200 * time.Millisecond
 		release := make(chan struct{})
 		g := newCatalogGateway(t, func(w http.ResponseWriter, r *http.Request) {
 			select {
@@ -225,7 +226,7 @@ func TestCodexCatalogFoundByShape(t *testing.T) {
 		})
 		defer close(release)
 		start := time.Now()
-		if got := catalogOf(quietNode(), codexProvider(g.URL+"/v1")); got != "" {
+		if got := catalogOf(n, codexProvider(g.URL+"/v1")); got != "" {
 			t.Fatalf("got %q", got)
 		}
 		if took := time.Since(start); took > 3*time.Second {
@@ -364,7 +365,7 @@ func TestLauncherEnvCodexCatalog(t *testing.T) {
 	a, b := codexProvider(with.URL+"/v1"), codexProvider(without.URL+"/v1")
 	a.Name, b.Name = "with", "without"
 	n.setManaged([]proto.ManagedLauncher{a, b})
-	exe, _ := agentExecutable("codex")
+	exe, _ := agentPrograms.Lookup("codex", localShell, bundledCodexCLI)
 	if env := n.launcherEnv("with"); env["codex_catalog_url"] != with.URL+"/v1/models" || env["codex_catalog_codex"] != exe {
 		t.Fatalf("with a catalog: %v, checked codex %v", env["codex_catalog_url"], env["codex_catalog_codex"])
 	}
@@ -387,14 +388,11 @@ func cutOff(part string) func(w http.ResponseWriter, r *http.Request) {
 
 // A catalog is one Codex can read: every entry with every field Codex requires, of its kind, nested ones too. One that
 // lacks any (Codex then fails the whole list, lists nothing and runs models on fallback metadata) is none.
-// launcher.env waits for the lookup at most codexCatalogWait (nodecmd's TestLaunchWaitsLongerThanTheCatalogLookup
+// launcher.env waits for the lookup at most the default codexCatalogWait (nodecmd's TestLaunchWaitsLongerThanTheCatalogLookup
 // keeps it well under what personad launch waits for the node): a gateway or a codex --version that does not answer
 // starts the provider's codex without a catalog and never fails the start, and the lookup goes on, so a later start
 // has the catalog.
 func TestLauncherEnvWaitsBrieflyForTheCatalog(t *testing.T) {
-	old := codexCatalogWait
-	codexCatalogWait = 100 * time.Millisecond
-	t.Cleanup(func() { codexCatalogWait = old })
 	for _, slow := range []string{"gateway", "codex --version"} {
 		t.Run(slow, func(t *testing.T) {
 			fakeCodex(t, "0.167.0")
@@ -402,7 +400,7 @@ func TestLauncherEnvWaitsBrieflyForTheCatalog(t *testing.T) {
 			released := sync.OnceFunc(func() { close(release) })
 			t.Cleanup(released)
 			if slow == "codex --version" {
-				exe, _ := agentExecutable("codex")
+				exe, _ := agentPrograms.Lookup("codex", localShell, bundledCodexCLI)
 				gate := filepath.Join(t.TempDir(), "gate")
 				writeFile(t, exe, "#!/bin/sh\nwhile [ ! -e '"+gate+"' ]; do /bin/sleep 0.05; done\necho 'codex-cli 0.167.0'\n")
 				go func() { <-release; os.WriteFile(gate, nil, 0o600) }()
@@ -420,6 +418,7 @@ func TestLauncherEnvWaitsBrieflyForTheCatalog(t *testing.T) {
 				}
 			})
 			n := quietNode()
+			n.catalogLookupWait = 100 * time.Millisecond
 			n.setManaged([]proto.ManagedLauncher{codexProvider(g.URL + "/v1")})
 			start := time.Now()
 			if env := n.launcherEnv("gw"); env["codex_catalog_url"] != nil {
@@ -462,7 +461,7 @@ func TestCodexCatalogKeptThroughACutOffAnswer(t *testing.T) {
 	mu.Lock()
 	cut = true
 	mu.Unlock()
-	if found, sure := probeCodexCatalog(context.Background(), g.URL+"/v1", "k", "0.167.0", nil); found != "" || sure {
+	if found, sure := codexmodel.ProbeGatewayCatalog(context.Background(), (&Node{}).codexCatalogProbe(), g.URL+"/v1", "k", "0.167.0", nil); found != "" || sure {
 		t.Fatalf("a cut-off answer: found %q, sure %v", found, sure)
 	}
 	asked := len(g.requests())

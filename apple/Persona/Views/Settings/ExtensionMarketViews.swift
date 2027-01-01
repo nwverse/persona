@@ -1,15 +1,28 @@
 import SwiftUI
 import PersonaWire
+import PersonaExtensionWire
 
 /// Settings › Extensions › Extension Market (docs/extensions/extensions.md「Extension marketplace」): the plugins of every market the hub has, searched and filtered by
 /// market; a row each with its name, version, what it does, its tags and how it stands on this hub. The markets
 /// themselves are one tap away (Markets).
 struct ExtensionMarketView: View {
-    @State private var page = ExtensionMarketModel()
+    @State private var page: ExtensionMarketModel
     @State private var tokenFor: ExtensionMarket?
+    private let notice: String?
+
+    init(manager: String? = nil, notice: String? = nil) {
+        _page = State(initialValue: ExtensionMarketModel(manager: manager))
+        self.notice = notice
+    }
 
     var body: some View {
         SettingsForm {
+            if let notice, !notice.isEmpty {
+                Section {
+                    Text(notice).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("module-off-line")
+                }
+            }
             // Laid out as Knowledge's kind chips under its search field: a compact section whose row has no inset of its own,
             // so the chips sit right under the search field and line up with the cards below.
             if page.markets.count > 1 {
@@ -57,8 +70,8 @@ struct ExtensionMarketView: View {
                 } else {
                     Section {
                         ForEach(items) { p in
-                            NavigationLink(value: SettingsPage.marketExtension(market: p.market, id: p.pluginID)) {
-                                MarketExtensionRow(item: p, showsMarket: page.market == nil && page.markets.count > 1)
+                            NavigationLink(value: SettingsPage.marketExtension(market: p.market, id: p.pluginID, manager: page.explicitManager)) {
+                                MarketExtensionRow(item: p, showsMarket: page.market == nil && page.markets.count > 1, manager: page.manager)
                             }
                             .accessibilityIdentifier("market-plugin-\(p.pluginID)")
                         }
@@ -101,9 +114,9 @@ struct ExtensionMarketView: View {
         .refreshable { await page.load(refresh: true) }
         .sheet(item: $tokenFor) { m in
             MarketTokenSheet(title: String(localized: "Token for “\(m.title)”"), asksSpec: false, hasToken: m.hasToken, marketSpec: m.spec) { _, token in
-                if let why = await page.setToken(m.id, token: token) { return why }
-                await page.load()
-                return nil
+                let outcome = await page.setToken(m.id, token: token)
+                if outcome == .saved { await page.load() }
+                return outcome
             }
         }
     }
@@ -133,6 +146,7 @@ struct ExtensionMarketView: View {
 private struct MarketExtensionRow: View {
     var item: ExtensionCatalogItem
     var showsMarket: Bool
+    var manager: String? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: Theme.Space.m) {
@@ -148,7 +162,7 @@ private struct MarketExtensionRow: View {
                 Text(item.name).font(Theme.Font.bodyStrong).lineLimit(1)
                 Text(item.version).font(Theme.Font.label.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: Theme.Space.s)
-                MarketStateChip(item: item)
+                MarketStateChip(item: item, manager: manager)
             }
             if let d = item.description, !d.isEmpty {
                 Text(d).font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(2)
@@ -183,9 +197,15 @@ private struct MarketExtensionRow: View {
 private struct MarketStateChip: View {
     @Environment(AppModel.self) private var app
     var item: ExtensionCatalogItem
+    var manager: String? = nil
 
     var body: some View {
-        if let op = ExtensionOperations.shared.operation(for: item.pluginID, market: item.market, manager: app.assistantManagerID), let text = ExtensionOperationText.chip(op) {
+        if let op = ExtensionMarketText.operation(
+            for: item,
+            manager: manager,
+            currentManager: app.assistantManagerID,
+            in: .shared
+        ), let text = ExtensionOperationText.chip(op) {
             Chip(text: text, look: .tint(op.state == .failed ? Theme.danger : Theme.accent))
         } else {
             stateChip
@@ -211,11 +231,21 @@ struct MarketExtensionDetailView: View {
     @State private var confirmPurgeRetained = false
     /// The install ended waiting for a sign-in: the extension's page opens over this one.
     @State private var openSignIn = false
+    private let notice: String?
 
-    init(market: String, id: String) { _page = State(initialValue: MarketExtensionModel(market: market, id: id)) }
+    init(market: String, id: String, manager: String? = nil, notice: String? = nil) {
+        _page = State(initialValue: MarketExtensionModel(market: market, id: id, manager: manager))
+        self.notice = notice
+    }
 
     var body: some View {
         SettingsForm {
+            if let notice, !notice.isEmpty {
+                Section {
+                    Text(notice).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("module-off-line")
+                }
+            }
             if let p = page.item {
                 header(p)
                 if let op = page.operation {
@@ -279,7 +309,8 @@ struct MarketExtensionDetailView: View {
                     isPack: page.isPack,
                     memberNames: page.namedMembers,
                     confirmID: "market-uninstall-confirm",
-                    membersConfirmID: "market-uninstall-members"
+                    membersConfirmID: "market-uninstall-members",
+                    keepDataReason: page.keepDataReason
                 ) { keepData, members in
                     Task { if await page.uninstall(keepData: keepData, members: members) { done(.uninstall) } }
                 }
@@ -358,7 +389,7 @@ struct MarketExtensionDetailView: View {
                     }
                 }
                 Spacer(minLength: Theme.Space.s)
-                MarketStateChip(item: p)
+                MarketStateChip(item: p, manager: page.manager)
             }
             .padding(.vertical, Theme.Space.xs)
             if let d = p.description, !d.isEmpty { Text(d).font(Theme.Font.secondary).foregroundStyle(.secondary) }
@@ -798,9 +829,20 @@ struct ExtensionUninstallSheet: View {
     var memberNames: [String]
     var confirmID: String
     var membersConfirmID: String = "market-uninstall-members"
+    /// Server-localized reason data must be kept (a claimed Health module): when present the delete choice is hidden
+    /// and retention is forced (#50017), matching the web admin console.
+    var keepDataReason: String? = nil
     var onConfirm: (_ keepData: Bool, _ members: Bool) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var keepData = true
+
+    /// The server forces retention for claimed records; the owner cannot choose to delete them here.
+    private var forcedKeep: Bool {
+        !(keepDataReason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// The choice the sheet actually applies: retention is forced when the server asks for it.
+    private var effectiveKeep: Bool { forcedKeep || keepData }
 
     var body: some View {
         NavigationStack {
@@ -821,31 +863,38 @@ struct ExtensionUninstallSheet: View {
                     }
                 }
                 Section {
-                    dataChoiceRow(
-                        selected: keepData,
-                        destructive: false,
-                        title: String(localized: "Keep Data"),
-                        subtitle: String(localized: "Keep your work and safe preferences for a compatible reinstall."),
-                        id: "uninstall-keep-data"
-                    ) { keepData = true }
-                    dataChoiceRow(
-                        selected: !keepData,
-                        destructive: true,
-                        title: String(localized: "Delete Data & Backups"),
-                        subtitle: String(localized: "Permanently delete all extension data and backups. This cannot be undone."),
-                        id: "uninstall-delete-data"
-                    ) { keepData = false }
+                    if forcedKeep {
+                        NoticeBanner(text: keepDataReason ?? "")
+                            .listRowInsets(EdgeInsets(top: 0, leading: Theme.Space.page, bottom: 0, trailing: Theme.Space.page))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                    } else {
+                        dataChoiceRow(
+                            selected: keepData,
+                            destructive: false,
+                            title: String(localized: "Keep Data"),
+                            subtitle: String(localized: "A compatible reinstall can reuse files and non-sensitive preferences. Saved records and their managed unlock keys are kept separately; the owner chooses whether to reconnect them in the web admin console (/admin)."),
+                            id: "uninstall-keep-data"
+                        ) { keepData = true }
+                        dataChoiceRow(
+                            selected: !keepData,
+                            destructive: true,
+                            title: String(localized: "Delete Data & Backups"),
+                            subtitle: String(localized: "Permanently delete all extension data, saved records, managed unlock keys and backups. This cannot be undone."),
+                            id: "uninstall-delete-data"
+                        ) { keepData = false }
+                    }
                 } header: {
                     SettingsHeading(String(localized: "Extension Data"))
                 } footer: {
-                    Text(ExtensionUninstallText.dataOutcome(keepData: keepData))
-                        .foregroundStyle(keepData ? Color.secondary : Theme.danger)
+                    Text(ExtensionUninstallText.dataOutcome(keepData: effectiveKeep))
+                        .foregroundStyle(effectiveKeep ? Color.secondary : Theme.danger)
                 }
                 Section {
                     if isPack {
                         Button(role: .destructive) {
                             dismiss()
-                            onConfirm(keepData, false)
+                            onConfirm(effectiveKeep, false)
                         } label: {
                             Label {
                                 Text("Pack Only").lineLimit(1).minimumScaleFactor(0.8)
@@ -858,7 +907,7 @@ struct ExtensionUninstallSheet: View {
 
                         Button(role: .destructive) {
                             dismiss()
-                            onConfirm(keepData, true)
+                            onConfirm(effectiveKeep, true)
                         } label: {
                             Label {
                                 Text("Everything [Extension Market Views 8fc6ce]").lineLimit(1).minimumScaleFactor(0.8)
@@ -871,10 +920,10 @@ struct ExtensionUninstallSheet: View {
                     } else {
                         Button(role: .destructive) {
                             dismiss()
-                            onConfirm(keepData, false)
+                            onConfirm(effectiveKeep, false)
                         } label: {
                             Label {
-                                Text(keepData ? String(localized: "Uninstall") : String(localized: "Delete Data & Uninstall"))
+                                Text(effectiveKeep ? String(localized: "Uninstall") : String(localized: "Delete Data & Uninstall"))
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.8)
                             } icon: {
@@ -886,7 +935,7 @@ struct ExtensionUninstallSheet: View {
                     }
                 } footer: {
                     if isPack {
-                        Text(ExtensionUninstallText.confirmationMessage(isPack: true, memberNames: memberNames, keepData: keepData))
+                        Text(ExtensionUninstallText.confirmationMessage(isPack: true, memberNames: memberNames, keepData: effectiveKeep))
                     }
                 }
             }
@@ -1052,8 +1101,8 @@ private struct MarketTokenSheet: View {
     var hasToken: Bool
     /// The market's address when it has one (a new token): a GitHub market's sheet says how to get a token.
     var marketSpec = ""
-    /// nil: done; otherwise why not.
-    var save: (_ spec: String, _ token: String) async -> String?
+    /// Saved, cancelled or why not.
+    var save: (_ spec: String, _ token: String) async -> ExtensionMarketSaveResult
     @Environment(\.dismiss) private var dismiss
     @State private var spec = ""
     @State private var token = ""
@@ -1126,9 +1175,13 @@ private struct MarketTokenSheet: View {
     private func submit(clearing: Bool) {
         Task {
             busy = true
-            problem = await save(spec, clearing ? "" : token)
+            let outcome = await save(spec, clearing ? "" : token)
             busy = false
-            if problem == nil { dismiss() }
+            switch outcome {
+            case .saved: dismiss()
+            case .cancelled: break
+            case .failed(let why): problem = why
+            }
         }
     }
 }

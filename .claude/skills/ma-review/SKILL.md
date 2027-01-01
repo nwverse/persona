@@ -30,8 +30,8 @@ Read `docs/SUPER_RULES.md`, `CLAUDE.md`, `CONTRIBUTING.md`, and the root `REVIEW
 checkout. `REVIEW.md` is the shared open-source PR review standard. Review standards are colocated: apply
 the root guide plus every `REVIEW.md` in the changed path's ancestor chain (root → shallow → deep), and
 apply **every** guide whose scope matches. Current anchors are `native/app-core/REVIEW.md` for
-`native/app-core/**`, `server/REVIEW.md` for `server/**` (plus package-local guides), and the single
-cross-client UX source `docs/review/ux-invariants.md` (U1–U6, R4–R5, boundaries). Its controlled block
+`native/app-core/**`, `server/REVIEW.md` for `server/**` (plus package-local guides), and
+`docs/review/ux-invariants.md` for all shared UX invariants, R4–R5 and review boundaries. Its controlled block
 is synced into `web/REVIEW.md`, `apple/REVIEW.md`, `android/REVIEW.md`, `harmony/REVIEW.md`,
 `desktop/REVIEW.md`, `browser-extension/REVIEW.md`, `site/REVIEW.md` and the server UI-projection guides
 `server/internal/linktray/REVIEW.md`, `server/internal/assistant/uiplacements/REVIEW.md` and
@@ -98,8 +98,9 @@ belongs in a standalone extension under top-level `extensions/<id>/`. Apply this
 If a PR adds a vertical feature to Core that an existing or new standalone extension can deliver—whether as a
 new vertical package under `server/internal/` or by smuggling vertical/single-channel/vendor logic, routes,
 tools, or feature toggles into existing Core packages or files—report P1 and explicitly recommend either
-extending the matching `extensions/<id>/` or creating a new `extensions/<id>/`. Bundling is not a shortcut
-around this first choice.
+extending the matching `extensions/<id>/` or creating a new `extensions/<id>/`. Neither bundling nor a built-in
+module is a shortcut around this first choice; a new package under `server/internal/modules/` is judged by
+"Built-in module" below.
 
 ### Rung 2: the thinnest domain-neutral Core seam plus standalone extension
 
@@ -127,6 +128,14 @@ production nor test code may import `server/internal`. Check the approved regist
 `docs/architecture/core-and-modules.md`. Never add a temporary Core implementation: `internal_temp` can only
 shrink. Missing hard evidence/approval/registration, internal imports, or inventory growth is P1.
 
+### Built-in module: after rung 3, before rung 4 (three conditions)
+
+Allow a new `server/internal/modules/<id>` only when all three conditions in
+`docs/architecture/core-and-modules.md`, "How to add a module", hold. They are the same for a new feature and for
+one moved out of Core. Check each against the code, not only the PR text. A condition that does not hold, or a PR
+that does not name its condition 1 reason, is P1. Registering a module changes tier-core paths, so rung 4's
+`core-change` label, Core owners' review and Q1–Q3 answers still apply to that PR.
+
 ### Rung 4: Persona Core change (last resort)
 
 Classify changed and renamed paths using the trusted `schema/core-paths.txt`, tier `core`; do not apply the
@@ -150,13 +159,18 @@ A label or persuasive prose cannot make a misplaced vertical implementation admi
 
 ## Prevent feature sprawl and Core bypasses
 
+- **UI evidence [P1].** Derive every affected client, OS and form factor from the diff, including consumers
+  of server projections and pages exempt from control audits. Match each to a real OS/device result and
+  scrubbed light/dark screenshots in the supplied PR body or comments. Check before/after for existing UI
+  and CJK and Latin for typography, spacing or copy changes. Headless Linux cannot replace real rendering.
+  Request changes and block merge for any missing verification or screenshot. Cite the changed UI line
+  and name the missing target and evidence. If review inputs are incomplete, fail closed.
 - Review new and modified UI entries through `docs/architecture/core-ui-governance.md`,
   `spec/ui-governance/slots.json`, and `spec/ui-governance/page-exemptions.json`. Verify unified placements,
   **default-hidden optional entries**, preserved reachability, and actual targets in both base and head.
   Report **P1** if a routine feature PR introduces an unrequested visible-by-default optional UI entry,
-  silently promotes an existing `hidden` entry or alters default primary layouts as an unrequested side effect,
-  or omits required light/dark before-and-after screenshots on visible UI changes (explicitly scoped default-visibility
-  or layout adjustment issues/PRs with clear rationale and screenshots are permitted). Respect audited `page_roots`,
+  silently promotes an existing `hidden` entry or alters default primary layouts as an unrequested side effect.
+  Deliberate changes require explicit issue and PR scope, rationale and screenshots. Respect audited `page_roots`,
   their excludes, and exact standalone-page exemptions; launchers, shared shells, and conversation surfaces
   remain governed. Modules/Settings/Labs have no blanket exemption. Renamed atomic callbacks, lazy wrappers, or
   unregistered controls used to bypass governance are P1, not harmless renames.
@@ -168,7 +182,7 @@ A label or persuasive prose cannot make a misplaced vertical implementation admi
   manufactured allowance or exemption rows, and raised baselines. Use
   `server/internal/archguard/assistant_root_test.go`, `server/internal/archguard/root_size_test.go` and
   `scripts/ci/merge_assistant_root.py`; prefer a component package for admissible domain-neutral work, never
-  a new internal vertical package.
+  a new internal vertical package other than an admitted built-in module.
 - Reject Core/Panel references to modules outside declared composition/registration boundaries; use
   `schema/module-classification.txt` and `scripts/test/test_core_references_no_module.py`.
 - Reject parallel configuration or switches that conflict with existing ownership, defaults, or behavior.
@@ -212,6 +226,7 @@ routes, tools, toggles, or workflows), begin `overall_explanation` with an expli
 verdict before other commentary:
 
 - `Extension-First: Core primitive — <short reason why no existing or new extensions/<id>/ fits>.`
+- `Extension-First: Built-in module — <condition 1 reason, and the evidence for conditions 2 and 3>.`
 - `Extension-First: Extend existing extensions/<id>/ (P1) — <target extension and why it belongs there>.`
 - `Extension-First: Create new extensions/<id>/ (P1) — <why it belongs in a new standalone extension or thin seam + new extension>.`
 

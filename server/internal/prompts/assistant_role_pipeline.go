@@ -8,6 +8,7 @@ type RoleStagePrompt struct {
 	Role, Kind                              string
 	Turn, Title, Notes, Previous, Reference string
 	ReadOnly                                bool
+	NewSession                              bool
 	Prompt                                  string
 	Rework                                  bool
 	Round                                   int
@@ -63,6 +64,13 @@ type RoleSupervisorHandoffPrompt struct {
 	Language, TaskID, Title string
 	Index, Number, Total    int
 	StageID, Role, Note     string
+	// Round and what the stage's contract asks for, with the commit a review has to name (task_review's stage).
+	Round                     int
+	Verdict, Commit, Artifact bool
+	Head                      string
+	// NotStarted: no Agent could be started on the stage, and the manager hands it over by itself. Why: what was refused.
+	NotStarted bool
+	Why        string
 }
 
 func RenderRoleSupervisorHandoff(p RoleSupervisorHandoffPrompt) string {

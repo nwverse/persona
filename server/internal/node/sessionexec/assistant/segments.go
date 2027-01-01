@@ -9,14 +9,16 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/keyqueue"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 )
 
 type Sessions struct {
 	edits     sync.Map // session id -> modeEdit; mutations under Execution().Writes()
 	execution *sessionexec.Directory
 	execOnce  sync.Once
-	life      sessionexec.Queue
+	life      keyqueue.Queue
 	segments  Segments
 }
 
@@ -29,8 +31,8 @@ func NewSessions(execution *sessionexec.Directory) Sessions {
 	return Sessions{execution: execution}
 }
 
-// Execution is the shared directory. A zero-value Sessions (a switchShare
-// literal that never went through NewSessions) builds a standalone one once.
+// Execution is the shared directory. A zero-value Sessions, one that never
+// went through NewSessions, builds a standalone one once.
 func (s *Sessions) Execution() *sessionexec.Directory {
 	s.execOnce.Do(func() {
 		if s.execution == nil {
@@ -39,8 +41,8 @@ func (s *Sessions) Execution() *sessionexec.Directory {
 	})
 	return s.execution
 }
-func (s *Sessions) Life() *sessionexec.Queue { return &s.life }
-func (s *Sessions) Segments() *Segments      { return &s.segments }
+func (s *Sessions) Life() *keyqueue.Queue { return &s.life }
+func (s *Sessions) Segments() *Segments   { return &s.segments }
 
 // Segments serializes changes to a segment's authority. Restores of an
 // active segment can overlap. A retirement excludes them until committed.
@@ -70,7 +72,7 @@ func (s *Segments) Record(id, client string) {
 	if s.receipts == nil {
 		s.receipts = map[string][]string{}
 	}
-	s.receipts[id], _ = Append(s.receipts[id], client)
+	s.receipts[id], _ = record.AppendSegmentInput(s.receipts[id], client)
 }
 
 func (s *Segments) Accepted(id, client string) bool {
@@ -99,43 +101,16 @@ func (s *Segments) reserve(id string, delta int) (func(), bool) {
 		s.active = map[string]int{}
 	}
 	s.active[id] += delta
+	released := false
 	return func() {
 		s.mu.Lock()
-		s.active[id] -= delta
-		if s.active[id] == 0 {
-			delete(s.active, id)
+		if !released {
+			released = true
+			s.active[id] -= delta
+			if s.active[id] == 0 {
+				delete(s.active, id)
+			}
 		}
 		s.mu.Unlock()
 	}, true
-}
-
-func Stale(epoch, minEpoch, retiredAt int64, restore bool) bool {
-	return epoch > 0 && (epoch < minEpoch || restore && epoch < retiredAt)
-}
-
-const ReceiptCap = 64
-
-func Append(list []string, client string) ([]string, bool) {
-	if client == "" || slices.Contains(list, client) {
-		return list, false
-	}
-	next := make([]string, 0, min(len(list)+1, ReceiptCap))
-	if len(list) >= ReceiptCap {
-		next = append(next, list[len(list)-(ReceiptCap-1):]...)
-	} else {
-		next = append(next, list...)
-	}
-	next = append(next, client)
-	return next, true
-}
-
-func Merge(older, newer []string) []string {
-	var out []string
-	for _, id := range older {
-		out, _ = Append(out, id)
-	}
-	for _, id := range newer {
-		out, _ = Append(out, id)
-	}
-	return out
 }

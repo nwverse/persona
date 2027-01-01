@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/breakerreg"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -124,9 +125,10 @@ func (v Verdict) DenialMessage() string {
 
 // FailClosedResolution returns a strict fail-closed denial resolution when the breaker is open for an
 // interaction kind that supports deterministic refusal (permissions and plans). It never returns an
-// Allow=true or Approve=true resolution.
+// Allow=true or Approve=true resolution. A shared Codex's card stays for its owner, without another alert: its node passes on
+// nobody else's answer, and that Codex waits with its next request until this one is answered.
 func (v Verdict) FailClosedResolution(ix proto.Interaction) (proto.Resolution, bool) {
-	if !v.tripped {
+	if !v.tripped || cardpolicy.CodexObserverCard(ix) {
 		return proto.Resolution{}, false
 	}
 	switch ix.Kind {
@@ -273,6 +275,9 @@ func (t *Tracker) Observe(scope string, ix proto.Interaction) Verdict {
 		b.totalInCycle = 0
 		b.suppressed = 0
 	}
+	if !b.openUntil.IsZero() && b.openUntil.Sub(now) > t.cooldown {
+		b.openUntil = now.Add(t.cooldown)
+	}
 
 	// Breaker is already open: fail-closed immediately without extending cooldown indefinitely. A card only the owner
 	// may decide is never refused on their behalf: it is counted below and stays coalesced.
@@ -296,11 +301,11 @@ func (t *Tracker) Observe(scope string, ix proto.Interaction) Verdict {
 		return v
 	}
 
-	// Prune hits outside the sliding window.
+	// Prune hits outside the sliding window (including future-dated hits after a backward clock step).
 	cutoff := now.Add(-t.window)
 	keep := b.hits[:0]
 	for _, ts := range b.hits {
-		if !ts.Before(cutoff) {
+		if !ts.Before(cutoff) && !ts.After(now) {
 			keep = append(keep, ts)
 		}
 	}
@@ -364,6 +369,20 @@ func (t *Tracker) ShouldSuppressNotification(ixID string) (Verdict, bool) {
 		return Verdict{}, false
 	}
 	return rec.verdict, true
+}
+
+// ShouldSuppressNonOwnerRelay reports whether a non-owner internal reviewer relay should be
+// suppressed for ixID. A tripped circuit breaker always suppresses duplicate wakes. A coalesced
+// verdict suppresses wakes only when the internal route can still fall back before expiry; routes
+// held through expiry (such as unattended Inbox or scheduled permissions with standaloneUntil ==
+// ExpiresAt) have no owner-fallback release path, so skipping their reviewer relay would deadlock
+// the caller until expiry or timeout.
+func (t *Tracker) ShouldSuppressNonOwnerRelay(ixID string, heldThroughExpiry bool) (Verdict, bool) {
+	v, suppressed := t.ShouldSuppressNotification(ixID)
+	if !suppressed || (heldThroughExpiry && !v.Tripped()) {
+		return Verdict{}, false
+	}
+	return v, true
 }
 
 // OnResolved updates burst state when ix resolves with resolution r and status.
@@ -502,7 +521,16 @@ func (t *Tracker) pruneExpiredLocked(now time.Time) {
 	cutoff := now.Add(-t.window)
 	for k, b := range t.buckets {
 		if !b.openUntil.IsZero() && now.Before(b.openUntil) {
+			if b.openUntil.Sub(now) > t.cooldown {
+				b.openUntil = now.Add(t.cooldown)
+			}
+			if b.lastSeen.After(now) {
+				b.lastSeen = now
+			}
 			continue
+		}
+		if b.lastSeen.After(now) {
+			b.lastSeen = now
 		}
 		if b.lastSeen.Before(cutoff) {
 			delete(t.buckets, k)
@@ -511,6 +539,10 @@ func (t *Tracker) pruneExpiredLocked(now time.Time) {
 	}
 	idCutoff := now.Add(-max(t.window, t.cooldown))
 	for id, rec := range t.byID {
+		if rec.seenAt.After(now) {
+			rec.seenAt = now
+			t.byID[id] = rec
+		}
 		if rec.seenAt.Before(idCutoff) {
 			delete(t.byID, id)
 		}
@@ -567,7 +599,11 @@ func (t *Tracker) BreakerSnapshots(now time.Time) []breakerreg.Snapshot {
 		if !b.openUntil.IsZero() && now.Before(b.openUntil) {
 			var since time.Time
 			if t.cooldown > 0 {
-				since = b.openUntil.Add(-t.cooldown)
+				openUntil := b.openUntil
+				if openUntil.Sub(now) > t.cooldown {
+					openUntil = now.Add(t.cooldown)
+				}
+				since = openUntil.Add(-t.cooldown)
 			}
 			// Never emit b.label (may contain raw command/question/plan text); derive safe enum from fingerprint kind.
 			kind, _, _ := strings.Cut(k.fingerprint, ":")

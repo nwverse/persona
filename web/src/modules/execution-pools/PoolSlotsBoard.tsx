@@ -1,8 +1,9 @@
 // Collapsible "Where pools are used" board for the execution-pools module: renders every registered binding slot and
 // lazy component panel as settings-style cards grouped by `PoolSlotGroup`, persisting folding state per browser.
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
-import { moduleOn, useModuleStates } from "../../core/module-host";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
+import { moduleOnRuntimeId, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
+import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import {
@@ -29,7 +30,7 @@ function readFolding(): Folding {
   try {
     const raw = localStorage.getItem(POOL_SLOTS_FOLD_KEY);
     const parsed: unknown = raw ? JSON.parse(raw) : {};
-    return parsed && typeof parsed === "object" ? (parsed as Folding) : {};
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Folding) : {};
   } catch {
     return {};
   }
@@ -43,11 +44,13 @@ function writeFolding(f: Folding) {
   }
 }
 
-const present = (owner?: string) => !owner || moduleOn(owner);
+const present = (owner?: string) => !owner || moduleOnRuntimeId(owner);
+const EMPTY_PANEL_REFS: Record<string, readonly PoolSlotReference[] | undefined> = {};
 
 /** Registered slots and panels whose owner module is on, their ordered groups, and pool reference index. */
 export function usePoolSlots(ctx: PoolBindingContext) {
   const version = useSyncExternalStore(subscribePoolSlots, poolSlotsVersion, poolSlotsVersion);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   useEffect(() => {
     void loadPoolSlotSources();
   }, []);
@@ -67,13 +70,34 @@ export function usePoolSlots(ctx: PoolBindingContext) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [version, bindings, panels],
   );
-  const [panelRefs, setPanelRefs] = useState<Record<string, readonly PoolSlotReference[] | undefined>>({});
+  const [panelRefsState, setPanelRefsState] = useState<{ owner: string; refs: Record<string, readonly PoolSlotReference[] | undefined> }>(() => ({
+    owner,
+    refs: EMPTY_PANEL_REFS,
+  }));
+  const panelRefs = panelRefsState.owner === owner ? panelRefsState.refs : EMPTY_PANEL_REFS;
+  const reloadSeq = useRef(0);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      reloadSeq.current += 1;
+    };
+  }, []);
+  useEffect(() => {
+    reloadSeq.current += 1;
+    setPanelRefsState((cur) => (cur.owner === owner ? cur : { owner, refs: EMPTY_PANEL_REFS }));
+  }, [owner]);
   const reloadRefs = useCallback(async () => {
+    const requestOwner = credentialOwner();
+    if (requestOwner !== owner) return;
+    const seq = ++reloadSeq.current;
     const pairs = await Promise.all(
       panels.map(async (p) => [p.id, p.references ? await p.references().catch(() => undefined) : undefined] as const),
     );
-    setPanelRefs(Object.fromEntries(pairs));
-  }, [panels]);
+    if (!mounted.current || seq !== reloadSeq.current || credentialOwner() !== requestOwner) return;
+    setPanelRefsState({ owner: requestOwner, refs: Object.fromEntries(pairs) });
+  }, [panels, owner]);
   useEffect(() => {
     void reloadRefs();
   }, [reloadRefs]);
@@ -227,15 +251,19 @@ function PanelRow({
   pools: readonly PoolPanelPool[];
   onChanged: () => void;
 }) {
-  const [Panel, setPanel] = useState<ComponentType<PoolPanelProps> | null>(null);
-  const [failed, setFailed] = useState(false);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const [loaded, setLoaded] = useState<{ panel: PoolComponentPanel; Component: ComponentType<PoolPanelProps> } | null>(null);
+  const [failedPanel, setFailedPanel] = useState<PoolComponentPanel | null>(null);
+  const Panel = loaded?.panel === panel ? loaded.Component : null;
+  const failed = !Panel && failedPanel === panel;
   useEffect(() => {
     if (!open || Panel) return;
     let live = true;
-    panel
-      .load()
-      .then((c) => live && setPanel(() => c))
-      .catch(() => live && setFailed(true));
+    setFailedPanel(null);
+    Promise.resolve()
+      .then(() => panel.load())
+      .then((Component) => live && setLoaded({ panel, Component }))
+      .catch(() => live && setFailedPanel(panel));
     return () => {
       live = false;
     };
@@ -270,7 +298,7 @@ function PanelRow({
       {open && (
         <div className="border-t border-line bg-inset/40">
           {Panel ? (
-            <Panel pools={pools} onChanged={onChanged} />
+            <Panel key={owner} pools={pools} onChanged={onChanged} />
           ) : failed ? (
             <p className="px-4 py-3 text-submeta text-red">{t("execution-pools.pool_panel_failed")}</p>
           ) : (

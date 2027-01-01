@@ -2,7 +2,7 @@
 // draws it, beside the chat. Pick a server (the project's .claude/launch.json, the ports the session's agents serve,
 // another port), use the page (pointer, wheel, keys, the address bar, back / forward / reload, desktop or phone size),
 // take a screenshot into the message box, or pick an element and comment on it for the agent. Logic in lib/preview.ts.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { api, ApiError, enc, errorText, isAbort } from "../../lib/api";
 import { signSocketURL } from "../../lib/url-sign";
 import { readElementBounds, sameBounds, type PaneBounds } from "../../lib/comment-marks";
@@ -10,11 +10,13 @@ import { addCodeComment, commentKey } from "../../lib/comment-target";
 import { sendDraft } from "../../lib/drafts";
 import {
   addressOf, buttonName, canvasFit, commandLine, DIRECT_IFRAME_SANDBOX, DIRECT_LOAD_TIMEOUT_MS, directOriginURL, editCommand,
-  elementQuote, frameImageMime, initialPreviewMode, keyMessage, LAUNCH_EXAMPLE, modsOf, normalizeSelectOpen, parseBinary,
-  parseDirectNav, parsePreviewGrant, parseUnreachableMessage, PHONE_SIZE, PREVIEW_ORIGIN_FEATURE, previewOptions, previewPortKey,
-  previewProblems, previewSocketURL, safeExternal, toPage, type PickedElement, type PreviewGrant, type PreviewMessage,
-  type PreviewMode, type PreviewOption, type PreviewSelectState, type PreviewServers,
+  elementQuote, frameImageMime, frameLogicalSize, initialPreviewMode, keyMessage, LAUNCH_EXAMPLE, modsOf, normalizeSelectOpen,
+  parseBinary, parseDirectNav, parsePreviewGrant, parseUnreachableMessage, PHONE_SIZE, PREVIEW_ORIGIN_FEATURE,
+  PREVIEW_RESIZE_DEBOUNCE_MS, previewOptions, previewPortKey, previewProblems, previewSocketURL, previewURLOrigin,
+  previewViewportSize, remotePreviewSocketURL, safeExternal, samePreviewSize, toPage, type PickedElement, type PreviewGrant,
+  type PreviewMessage, type PreviewMode, type PreviewOption, type PreviewSelectState, type PreviewServers, type PreviewSize,
 } from "../../lib/preview";
+import { classifyLinkURL } from "../../lib/link-routing-engine";
 import { sessionCan } from "../../lib/format";
 import { hasFinePointer, NARROW, useMedia } from "../../lib/viewport";
 import { keepPreview, keptPreview } from "../../lib/panel-memory";
@@ -30,8 +32,9 @@ import { PanelHeader } from "../../ui/PanelHeader";
 import { FILE_PREVIEW_PORT, projectFilePreviewToolbar } from "./files/file-preview-toolbar-placements";
 import { Empty } from "./files/parts";
 import { LineBox } from "./files/LineComment";
+import { RemotePrivateConfirm } from "./RemotePrivateConfirm";
+import { initialPreviewRemotePrivateState, reducePreviewRemotePrivateState, type RemotePrivateNeed } from "../../lib/preview-remote-state";
 
-const MAX_DPR = 2;
 const RECOVERY_PROBE_MS = 4000;
 
 /** The server last shown for a session, so the panel opens on it again (lib/panel-memory.ts, kept in this browser). */
@@ -51,7 +54,42 @@ type Phase =
   | { kind: "starting"; option: PreviewOption; terminal?: string; since: number }
   | { kind: "live"; port: number; path: string; name: string };
 
-export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: string; sid: string; cwd: string; port?: number; path?: string; onClose: () => void }) {
+export interface PreviewPanelProps {
+  mid: string;
+  sid: string;
+  cwd: string;
+  port?: number;
+  path?: string;
+  /** Remote URL browser mode (docs/web/preview.md "Remote URL browser"); mutually exclusive with port/path. */
+  url?: string;
+  allowPrivateNetwork?: boolean;
+  /** For a remote browser opened from another machine, the machine/session whose chat takes element comments. */
+  sourceMid?: string;
+  sourceSid?: string;
+  onClose: () => void;
+}
+
+export function PreviewPanel({ mid, sid, cwd, port, path, url, allowPrivateNetwork, sourceMid, sourceSid, onClose }: PreviewPanelProps) {
+  const remoteMode = Boolean(url);
+  const remoteURL = url ?? "";
+  const remoteClassification = remoteMode ? classifyLinkURL(remoteURL) : null;
+  const remoteOrigin = remoteMode ? previewURLOrigin(remoteURL) : null;
+  const remoteBlocked = remoteMode && (remoteClassification === "metadata" || remoteClassification === "invalid");
+  // One private-network confirmation flow for the whole remote URL preview: the initial literal gate, a private
+  // navigation the node blocked, and a private policy error on the live stream all become one request rendered by
+  // the single confirmation bar below. The pure reducer keeps stale confirm callbacks and pending navigation sound.
+  const [remoteState, dispatchRemoteState] = useReducer(
+    reducePreviewRemotePrivateState,
+    { remoteMode, classification: remoteClassification, allowPrivateNetwork },
+    initialPreviewRemotePrivateState,
+  );
+  const remotePrivateAllowed = remoteState.allowed;
+  const remoteConfirm = remoteState.confirm;
+  const remotePendingNav = remoteState.pendingNav;
+  const remoteNeedConfirm = remoteMode && remoteClassification === "private" && !remotePrivateAllowed;
+  const remoteReady = remoteMode && !remoteBlocked && !remoteNeedConfirm;
+  const remoteTitle = remoteOrigin ? remoteOrigin.replace(/^https?:\/\//, "") : t("preview.remote_title");
+  const remoteBlockedText = remoteClassification === "metadata" ? t("preview.blocked_metadata") : t("preview.blocked_invalid");
   const session = useStore((s) => (s.sessions[mid] ?? []).find((x) => x.session_id === sid));
   const machine = useStore((s) => s.machines.find((m) => m.id === mid));
   const hasPreviewOrigin = useStore((s) => hubHas(s.features, PREVIEW_ORIGIN_FEATURE));
@@ -61,7 +99,13 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
   // A server runs in a new tab of the session's terminal workspace; a runtime engine's session (Paseo's) names a workspace with none.
   const startable = Boolean(session?.workspace_id) && sessionCan(session, "terminal");
   const [servers, setServers] = useState<PreviewServers | null>(null);
-  const [phase, setPhase] = useState<Phase>({ kind: "loading" });
+  const [phase, setPhase] = useState<Phase>(() =>
+    remoteReady
+      ? { kind: "live", port: 0, path: "/", name: remoteTitle }
+      : remoteMode
+        ? { kind: "failed", error: remoteBlocked ? remoteBlockedText : t("preview.private_confirm_title") }
+        : { kind: "loading" },
+  );
   const [confirm, setConfirm] = useState<PreviewOption | null>(null);
   const [starting, setStarting] = useState(false);
   const [other, setOther] = useState(false);
@@ -110,6 +154,7 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
 
   // first: the servers, then the one asked for (a link), the one shown last time, or the first running one
   useEffect(() => {
+    if (remoteMode) return;
     let gone = false;
     setServers(null);
     setPhase({ kind: "loading" });
@@ -137,7 +182,7 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
       loadAbort.current = null;
     };
     // the session's ports change as it runs: only the first look picks
-  }, [load, mid, sid, port, path, show]);
+  }, [load, mid, sid, port, path, show, remoteMode]);
 
   // If session.ports already reports the started server's port, open it immediately instead of waiting for the next poll.
   useEffect(() => {
@@ -246,8 +291,21 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
     }
     setManualModes((prev) => (prev[portKey] === nextMode ? prev : { ...prev, [portKey]: nextMode }));
   }, []);
-  const title = live ? live.name : t("preview.title");
-  const subtitle = live ? `${machineName} · localhost:${live.port}` : machineName;
+  const requestRemotePrivate = useCallback((request: RemotePrivateNeed) => {
+    dispatchRemoteState({ type: "request", request });
+  }, []);
+  const clearRemotePendingNav = useCallback(() => dispatchRemoteState({ type: "deliverPendingNav" }), []);
+  const dismissRemotePrivate = () => dispatchRemoteState({ type: "dismiss" });
+  const confirmRemotePrivate = () => {
+    const request = remoteConfirm;
+    if (!request) return;
+    if (request.kind === "initial") {
+      setPhase({ kind: "live", port: 0, path: "/", name: remoteTitle });
+    }
+    dispatchRemoteState({ type: "confirm" });
+  };
+  const title = live ? (remoteMode ? remoteTitle : live.name) : t("preview.title");
+  const subtitle = live ? (remoteMode ? `${machineName} · ${remoteOrigin ?? remoteURL}` : `${machineName} · localhost:${live.port}`) : machineName;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-preview-panel>
@@ -261,7 +319,7 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
             previewPortVis === "more" ? (
               <span data-ui-placement={FILE_PREVIEW_PORT} className="inline-flex shrink-0 items-center">
                 {/* projected core/files.preview-port overflow trigger */}
-                <IconButton icon="more" label={t("preview.servers")} onClick={menu.open} active={Boolean(menu.anchor)} />
+                <IconButton icon="more" label={t("preview.servers")} onClick={menu.open} active={Boolean(menu.anchor)} disabled={remoteMode} />
               </span>
             ) : (
               // projected core/files.preview-port switcher
@@ -269,6 +327,7 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
                 type="button"
                 data-ui-placement={FILE_PREVIEW_PORT}
                 onClick={menu.open}
+                disabled={remoteMode}
                 aria-haspopup="menu"
                 className="flex h-7 shrink-0 items-center gap-1 rounded-[8px] px-2 text-label font-medium whitespace-nowrap text-ink-2 transition-colors hover:bg-hover hover:text-ink"
               >
@@ -283,9 +342,25 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
         // port selection dropdown menu for core/files.preview-port
         <Menu items={items} anchor={menu.anchor} onClose={menu.close} align="right" width={260} header={t("preview.servers_header")} />
       )}
+      {remoteConfirm && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-line bg-surface px-3 py-2 text-tree-row text-ink-2" data-preview-remote-confirm={remoteConfirm.kind}>
+          <Icon name="warning" size={13} className="shrink-0 text-orange" />
+          <span className="line-clamp-2 min-w-0 flex-1 [overflow-wrap:anywhere]">
+            {remoteConfirm.kind === "initial"
+              ? t("preview.private_confirm_detail", { host: remoteOrigin ?? remoteURL, machine: machineName })
+              : t("preview.blocked_private")}
+          </span>
+          {/* the one explicit one-shot private-network confirmation for the remote URL preview */}
+          <RemotePrivateConfirm
+            secondary={remoteConfirm.kind !== "initial"}
+            onConfirm={confirmRemotePrivate}
+            onDismiss={remoteConfirm.kind !== "initial" ? dismissRemotePrivate : undefined}
+          />
+        </div>
+      )}
       {live ? (
         <PreviewView
-          key={`${mid}:${sid}:${live.port}`}
+          key={`${mid}:${sid}:${live.port}:${remoteMode ? remoteURL : ""}`}
           mid={mid}
           sid={sid}
           cwd={cwd}
@@ -293,9 +368,16 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
           path={live.path}
           machineName={machineName}
           hostnames={hostnames}
-          canDirect={hasPreviewOrigin}
+          canDirect={hasPreviewOrigin && !remoteMode}
           mode={liveMode}
           initialNotice={liveMode === "stream" && fallbackPorts[livePortKey] ? "direct_fallback" : null}
+          remoteURL={remoteMode ? remoteURL : undefined}
+          allowPrivate={remotePrivateAllowed}
+          remotePendingNav={remotePendingNav}
+          sourceMid={sourceMid}
+          sourceSid={sourceSid}
+          onRemotePrivateRequired={requestRemotePrivate}
+          onRemotePendingNavSent={clearRemotePendingNav}
           onPath={(p) => remember(mid, sid, live.port, p)}
           onNavigatePort={(nextPort, nextPath) => {
             const pick = options.find((o) => o.port === nextPort);
@@ -318,20 +400,28 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
       ) : phase.kind === "failed" ? (
         <Empty
           icon="info"
-          title={t("preview.load_failed")}
-          detail={phase.error}
+          title={remoteMode ? (remoteBlocked ? remoteBlockedText : t("preview.private_confirm_title")) : t("preview.load_failed")}
+          detail={
+            remoteMode
+              ? remoteBlocked
+                ? remoteOrigin ? t("preview.remote_blocked_detail", { origin: remoteOrigin }) : t("preview.blocked_invalid")
+                : undefined
+              : phase.error
+          }
           action={
-            // retries loading preview server list
-            <Button
-              icon="retry"
-              onClick={() => {
-                const gen = scopeGen.current;
-                setPhase({ kind: "loading" });
-                void load(() => scopeGen.current === gen).then((r) => r && scopeGen.current === gen && setPhase({ kind: "choose" }));
-              }}
-            >
-              {t("preview.retry")}
-            </Button>
+            remoteMode ? undefined : (
+              // retries loading preview server list
+              <Button
+                icon="retry"
+                onClick={() => {
+                  const gen = scopeGen.current;
+                  setPhase({ kind: "loading" });
+                  void load(() => scopeGen.current === gen).then((r) => r && scopeGen.current === gen && setPhase({ kind: "choose" }));
+                }}
+              >
+                {t("preview.retry")}
+              </Button>
+            )
           }
         />
       ) : phase.kind === "starting" ? (
@@ -343,7 +433,6 @@ export function PreviewPanel({ mid, sid, cwd, port, path, onClose }: { mid: stri
             <div className="flex items-center gap-2">
               <Spinner />
               {phase.terminal && (
-                // opens terminal showing starting dev server
                 <Button tone="quiet" icon="terminal" onClick={() => navigate({ name: "terminal", mid, id: phase.terminal })}>
                   {t("preview.show_terminal")}
                 </Button>
@@ -452,10 +541,9 @@ function Choose({ servers, options, canStart, onShow, onStart, onOther }: {
               </div>
             </div>
             {o.listening ? (
-              // opens running dev server row
               <Button onClick={() => onShow(o)}>{t("preview.open")}</Button>
             ) : o.command && canStart ? (
-              // starts stopped dev server row
+              // The parent asks for confirmation before starting the server.
               <Button icon="play" onClick={() => onStart(o)}>
                 {t("preview.start_short")}
               </Button>
@@ -539,6 +627,7 @@ type ModeNoticeCode = "direct_fallback" | "switched_for_pick" | "switched_for_sh
 type PendingAction = { kind: "pick" } | { kind: "shot"; full: boolean };
 
 type Bar =
+  | { kind: "blocked"; code: string; error: string; url?: string; host?: string }
   | { kind: "external"; url: string }
   | { kind: "failed"; url: string; error: string }
   | { kind: "crashed" }
@@ -549,7 +638,7 @@ type Bar =
 type Conn = { kind: "connecting" } | { kind: "open" } | { kind: "lost"; tries: number } | { kind: "error"; code: string; error: string } | { kind: "closed" };
 
 /** One server shown: isolated-origin direct iframe (when available) or headless-browser stream, with toolbar and fallback. */
-function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDirect, mode, initialNotice, onPath, onNavigatePort, onFallback, onSelectMode, onGone }: {
+function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDirect, mode, initialNotice, onPath, onNavigatePort, onFallback, onSelectMode, onGone, remoteURL, allowPrivate, remotePendingNav, sourceMid, sourceSid, onRemotePrivateRequired, onRemotePendingNavSent }: {
   mid: string;
   sid: string;
   cwd: string;
@@ -565,9 +654,20 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   onFallback: () => void;
   onSelectMode: (mode: PreviewMode) => void;
   onGone: () => void;
+  remoteURL?: string;
+  allowPrivate: boolean;
+  remotePendingNav: string | null;
+  sourceMid?: string;
+  sourceSid?: string;
+  onRemotePrivateRequired: (request: RemotePrivateNeed) => void;
+  onRemotePendingNavSent: () => void;
 }) {
+  const remote = remoteURL !== undefined;
+  const pendingNavRef = useRef<string | null>(null);
+  const pendingRemoteNavRef = useRef<string | null>(remotePendingNav);
+  pendingRemoteNavRef.current = remotePendingNav;
   const [temporaryAction, setTemporaryAction] = useState<PendingAction["kind"] | null>(null);
-  const direct = mode === "direct" && temporaryAction === null;
+  const direct = !remote && mode === "direct" && temporaryAction === null;
   const box = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
@@ -576,7 +676,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const sock = useRef<WebSocket | null>(null);
   const [conn, setConn] = useState<Conn>({ kind: "connecting" });
   const [page, setPage] = useState({ url: "", title: "", loading: true, back: false, forward: false });
-  const [address, setAddress] = useState(path);
+  const [address, setAddress] = useState(remote ? remoteURL! : path);
   const [editing, setEditing] = useState(false);
   const [phone, setPhone] = useState(() => keptPreview(mid, sid)?.phone === true);
   const [picking, setPicking] = useState(false);
@@ -584,7 +684,6 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const [bar, setBar] = useState<Bar | null>(() => (initialNotice ? { kind: "mode_notice", code: initialNotice } : null));
   const [area, setArea] = useState<{ w: number; h: number } | null>(null);
   const [drawn, setDrawn] = useState(false);
-  const [frameMetrics, setFrameMetrics] = useState<{ page: { w: number; h: number }; backing: { w: number; h: number } } | null>(null);
   const [selectOpen, setSelectOpen] = useState<PreviewSelectState | null>(null);
   const selectOpenRef = useRef<PreviewSelectState | null>(null);
   const selectPopupRef = useRef<HTMLDivElement>(null);
@@ -592,7 +691,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const swallowKeyUp = useRef(new Set<string>());
   const lastDrawnSeq = useRef(0);
   const pageSize = useRef({ w: 1, h: 1 });
-  const at = useRef(path);
+  const at = useRef(remote ? remoteURL! : path);
   const shots = useRef(new Set<number>());
   const shotSeq = useRef(0);
   const [reconnect, setReconnect] = useState(0);
@@ -604,7 +703,9 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const [loadGen, setLoadGen] = useState(0);
   const authRetriesRef = useRef(0);
   const pendingActionRef = useRef<PendingAction | null>(null);
-  const key = commentKey(mid, sid);
+  const commentOwnerMid = sourceMid ?? mid;
+  const commentOwnerSid = sourceSid ?? sid;
+  const key = commentKey(commentOwnerMid, commentOwnerSid);
   const [previewBounds, setPreviewBounds] = useState<PaneBounds | null>(null);
 
   useEffect(() => {
@@ -675,14 +776,17 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     focusKeys();
   }, [send, focusKeys]);
 
-  // the page's size: the panel's (desktop) or a phone's, in CSS pixels
-  const size = useMemo(() => {
-    if (!area) return null;
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
-    return phone ? { ...PHONE_SIZE, dpr, mobile: true } : { w: Math.max(200, Math.floor(area.w)), h: Math.max(200, Math.floor(area.h)), dpr, mobile: false };
-  }, [area, phone]);
+  // the page's size: the panel's (desktop) or a phone's, in CSS pixels; this logical viewport is the single source
+  // of truth for canvas layout, resize messages and stale-frame rejection
+  const size = useMemo(() => previewViewportSize(area, phone, window.devicePixelRatio || 1), [area, phone]);
   const sizeNow = useRef(size);
   sizeNow.current = size;
+  const requestedSize = useRef<PreviewSize | null>(null);
+  const viewportGen = useRef(0);
+  const viewportKey = size ? `${size.w}x${size.h}:${size.dpr}:${size.mobile ? 1 : 0}` : "";
+  useLayoutEffect(() => {
+    viewportGen.current++;
+  }, [viewportKey]);
 
   useLayoutEffect(() => {
     const el = box.current;
@@ -794,24 +898,31 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     setPicking(false);
     setPicked(null);
     const open = async () => {
-      // the hub lets a port be shown once the user opened it (an agent's always): this is that open
-      try {
-        await api(`/machines/${enc(mid)}/ports/${port}/open`, { method: "POST" });
-      } catch (e) {
-        if (gone) return;
-        if (e instanceof ApiError && e.status === 404) {
-          setConn({ kind: "error", code: "port_gone", error: errorText(e) });
-          return;
-        }
-        if (e instanceof ApiError && e.status === 503) {
-          setConn({ kind: "error", code: "offline", error: errorText(e) });
-          return;
+      if (!remote) {
+        // the hub lets a port be shown once the user opened it (an agent's always): this is that open
+        try {
+          await api(`/machines/${enc(mid)}/ports/${port}/open`, { method: "POST" });
+        } catch (e) {
+          if (gone) return;
+          if (e instanceof ApiError && e.status === 404) {
+            setConn({ kind: "error", code: "port_gone", error: errorText(e) });
+            return;
+          }
+          if (e instanceof ApiError && e.status === 503) {
+            setConn({ kind: "error", code: "offline", error: errorText(e) });
+            return;
+          }
         }
       }
       if (gone) return;
       let wsURL = "";
+      const connectSize = sizeNow.current!;
       try {
-        wsURL = await signSocketURL(previewSocketURL(location, mid, port, at.current, sizeNow.current!));
+        wsURL = await signSocketURL(
+          remote
+            ? remotePreviewSocketURL(location, mid, at.current || remoteURL!, allowPrivate, connectSize)
+            : previewSocketURL(location, mid, port, at.current, connectSize),
+        );
       } catch (e) {
         if (gone) return;
         setConn({ kind: "error", code: "unreachable", error: errorText(e) });
@@ -821,12 +932,15 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         if (!gone) setConn({ kind: "error", code: "unreachable", error: t("preview.open_failed") });
         return;
       }
+      requestedSize.current = connectSize;
       const s = new WebSocket(wsURL);
       s.binaryType = "arraybuffer";
       sock.current = s;
       lastDrawnSeq.current = 0;
       let refused = false;
+      let opened = false;
       s.onopen = () => {
+        opened = true;
         if (!gone && sock.current === s) setConn((c) => (c.kind === "error" ? c : { kind: "open" }));
       };
       s.onmessage = (ev) => {
@@ -860,6 +974,14 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
               s.send(JSON.stringify({ t: "pick", on: true }));
               if (hasFinePointer()) focusKeys();
             }
+            const fromParent = pendingRemoteNavRef.current;
+            const nav = fromParent ?? pendingNavRef.current;
+            if (nav) {
+              pendingNavRef.current = null;
+              pendingRemoteNavRef.current = null;
+              s.send(JSON.stringify({ t: "nav", url: nav }));
+              if (fromParent !== null) onRemotePendingNavSent();
+            }
           }
         }
         if (m.t === "error") refused = true;
@@ -871,6 +993,11 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         sock.current = null;
         dismissSelect(false, false);
         if (refused) return;
+        if (remote && !opened) {
+          // The hub refused the URL preview before the upgrade (policy or auth); retrying silently would loop.
+          setConn({ kind: "error", code: "connect_failed", error: t("preview.open_failed") });
+          return;
+        }
         tries++;
         setConn({ kind: "lost", tries });
         timer = setTimeout(open, Math.min(15_000, 1000 * 2 ** Math.min(tries - 1, 4)));
@@ -891,7 +1018,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       sock.current = null;
     };
     // a new socket for another server, mode switch, or after "Try again"; a new size goes as a message
-  }, [direct, ready, mid, port, reconnect, dismissSelect, focusKeys]);
+  }, [direct, ready, mid, port, reconnect, dismissSelect, focusKeys, remote, remoteURL, allowPrivate, onRemotePendingNavSent, onRemotePrivateRequired]);
 
   // Dismiss an open <select> popup when the panel itself resizes or switches Desktop <-> Phone.
   const prevArea = useRef<{ w: number; h: number } | null>(null);
@@ -901,18 +1028,28 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     if (prev && area && (prev.w !== area.w || prev.h !== area.h)) dismissSelect(true, true);
   }, [area, dismissSelect]);
 
-  // a new size (the panel resized, Desktop ⇄ Phone) goes to the page, settled first
+  // A new size (the panel resized, Desktop ⇄ Phone) goes to the page after a debounce; the initial size was
+  // already sent in the socket URL, so it is not echoed as a size message.
   useEffect(() => {
-    if (direct || !size) return;
-    const id = setTimeout(() => send({ t: "size", ...size }), 150);
+    if (direct || !size || conn.kind !== "open") return;
+    const prev = requestedSize.current;
+    if (prev && samePreviewSize(prev, size)) return;
+    const id = setTimeout(() => {
+      requestedSize.current = size;
+      send({ t: "size", ...size });
+    }, PREVIEW_RESIZE_DEBOUNCE_MS);
     return () => clearTimeout(id);
-  }, [direct, size, send]);
+  }, [direct, size, send, conn.kind]);
 
   const draw = async (seq: number, data: Uint8Array, w: number, h: number) => {
     const c = canvas.current;
     if (!c) return;
     const mime = frameImageMime(data);
     if (!mime) return;
+    const gen = viewportGen.current;
+    const expected = sizeNow.current;
+    const logical = frameLogicalSize({ w, h }, expected);
+    if (!logical) return;
     let bmp: ImageBitmap;
     try {
       bmp = await createImageBitmap(new Blob([data as BlobPart], { type: mime }));
@@ -921,18 +1058,15 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     }
     try {
       if (canvas.current !== c || seq < lastDrawnSeq.current) return;
+      const current = frameLogicalSize({ w, h }, sizeNow.current);
+      if (gen !== viewportGen.current || !current) return;
       lastDrawnSeq.current = seq;
       if (c.width !== bmp.width || c.height !== bmp.height) {
         c.width = bmp.width;
         c.height = bmp.height;
       }
       c.getContext("2d")?.drawImage(bmp, 0, 0);
-      pageSize.current = { w, h };
-      setFrameMetrics((prev) =>
-        prev && prev.page.w === w && prev.page.h === h && prev.backing.w === bmp.width && prev.backing.h === bmp.height
-          ? prev
-          : { page: { w, h }, backing: { w: bmp.width, h: bmp.height } },
-      );
+      pageSize.current = current;
       setDrawn(true);
       if (pendingActionRef.current?.kind === "shot") {
         const { full } = pendingActionRef.current;
@@ -966,12 +1100,17 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       case "page":
         setPage(m);
         if (m.url) {
-          const a = addressOf(m.url, port);
-          at.current = a.startsWith("/") ? a : at.current;
-          if (!editingNow.current) setAddress(a);
-          if (a.startsWith("/")) onPath(a);
+          if (remote) {
+            at.current = m.url;
+            if (!editingNow.current) setAddress(m.url);
+          } else {
+            const a = addressOf(m.url, port);
+            at.current = a.startsWith("/") ? a : at.current;
+            if (!editingNow.current) setAddress(a);
+            if (a.startsWith("/")) onPath(a);
+          }
         }
-        setBar((b) => (b?.kind === "failed" || b?.kind === "crashed" ? null : b));
+        setBar((b) => (b?.kind === "failed" || b?.kind === "crashed" || b?.kind === "blocked" ? null : b));
         if (!m.loading && pendingActionRef.current?.kind === "shot") {
           const { full } = pendingActionRef.current;
           pendingActionRef.current = null;
@@ -980,6 +1119,16 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         break;
       case "external":
         setBar({ kind: "external", url: m.url });
+        break;
+      case "blocked":
+        if (remote && m.code === "link_private_network_blocked" && m.url) {
+          // The panel owns the one explicit private-network confirmation; the blocked bar is for other codes.
+          setBar(null);
+          setPicking(false);
+          onRemotePrivateRequired({ kind: "navigate", url: m.url });
+        } else {
+          setBar({ kind: "blocked", code: m.code, error: m.error, url: m.url, host: m.host });
+        }
         break;
       case "failed":
         setBar({ kind: "failed", url: m.url, error: m.error });
@@ -1283,12 +1432,21 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
 
   const lost = !direct && conn.kind === "lost";
   const stopped = !direct && (conn.kind === "error" || conn.kind === "closed");
-  // the picture, letterboxed into the panel at the page's proportions (a phone's is narrower than the panel)
+  // A remote private address that was refused (a private DNS answer) or whose page is still a private URL before
+  // the owner's one-shot confirmation asks the panel for its single confirmation bar, even when the optional picker
+  // placement is hidden.
+  const needPrivateReconnect = remote && !allowPrivate && conn.kind === "error" &&
+    (conn.code === "link_private_network_blocked" || classifyLinkURL(page.url || remoteURL!) === "private");
+  useEffect(() => {
+    if (needPrivateReconnect) onRemotePrivateRequired({ kind: "reconnect" });
+  }, [needPrivateReconnect, onRemotePrivateRequired]);
+  // the picture, letterboxed into the panel at the requested viewport's proportions (a phone's is narrower than
+  // the panel). The CSS box depends only on the requested logical viewport and the panel area, never on a
+  // transient frame or backing size, so a late/mismatched frame cannot shrink or bounce the canvas.
   const fit = useMemo(() => {
     if (!area || !size) return null;
-    const css = frameMetrics?.page ?? size;
-    return canvasFit(area, css, { mobile: phone, dpr: window.devicePixelRatio || 1, backing: frameMetrics?.backing });
-  }, [area, size, frameMetrics, phone]);
+    return canvasFit(area, size, { mobile: phone, dpr: window.devicePixelRatio || 1 });
+  }, [area, size, phone]);
   const directPhoneFit = useMemo(() => {
     if (!area) return { w: PHONE_SIZE.w, h: PHONE_SIZE.h, scale: 1 };
     return canvasFit(area, PHONE_SIZE, { mobile: true, dpr: window.devicePixelRatio || 1 });
@@ -1335,7 +1493,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
             }}
             onBlur={() => {
               setEditing(false);
-              setAddress(direct ? at.current : addressOf(page.url, port) || at.current);
+              setAddress(direct ? at.current : remote ? page.url || remoteURL! : addressOf(page.url, port) || at.current);
             }}
             onChange={(e) => setAddress(e.target.value)}
             onKeyDown={(e) => {
@@ -1355,8 +1513,9 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         {/* switches desktop vs phone viewport simulation */}
         <IconButton icon={phone ? "phone" : "monitor"} label={phone ? t("preview.size_phone") : t("preview.size_desktop")} active={phone} onClick={() => { dismissSelect(true, false); setPhone(!phone); keepPreview(mid, sid, { port, phone: !phone }); }} />
         {/* toggles element picker for preview comments */}
-        <IconButton icon="target" label={t("preview.pick")} active={!direct && picking} onClick={() => togglePick(!picking)} disabled={!direct && (conn.kind !== "open" || (temporaryAction !== null && !picking))} />
-        {/* opens preview screenshot capture menu */}
+        {!remote && (
+          <IconButton icon="target" label={t("preview.pick")} active={!direct && picking} onClick={() => togglePick(!picking)} disabled={!direct && (conn.kind !== "open" || (temporaryAction !== null && !picking))} />
+        )}
         <IconButton icon="image" label={t("preview.screenshot")} onClick={shotMenu.open} disabled={temporaryAction !== null || (!direct && conn.kind !== "open")} />
         {shotMenu.anchor && (
           // screenshot capture menu
@@ -1483,7 +1642,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
             <canvas
               ref={canvas}
               tabIndex={-1}
-              aria-label={t("preview.page_label", { title: page.title || `localhost:${port}` })}
+              aria-label={t("preview.page_label", { title: page.title || (remote ? previewURLOrigin(remoteURL!) ?? remoteURL! : `localhost:${port}`) })}
               onPointerDown={onPointerDown}
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}
@@ -1505,7 +1664,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
             {selectOpen && (
               <SelectListbox
                 select={selectOpen}
-                pageSize={frameMetrics?.page ?? pageSize.current}
+                pageSize={size ?? pageSize.current}
                 fit={fit}
                 area={area}
                 boxRef={box}
@@ -1584,7 +1743,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
           bounds={previewBounds}
           onCancel={closeComment}
           onAdd={(body) => {
-            addCodeComment(key, elementQuote(picked, { mid, sid, cwd, port }), body);
+            addCodeComment(key, elementQuote(picked, { mid: commentOwnerMid, sid: commentOwnerSid, cwd, port }), body);
             closeComment();
           }}
         />
@@ -1650,6 +1809,20 @@ function Stopped({ conn, port, machineName, onRetry, onGone }: { conn: Conn; por
 function PreviewBar({ bar, onClose, send }: { bar: Bar; onClose: () => void; send: (m: Record<string, unknown>) => void }) {
   const [answer, setAnswer] = useState(bar.kind === "dialog" ? (bar.dialog.default ?? "") : "");
   const row = "flex shrink-0 items-center gap-2 border-b border-line bg-surface px-3 py-2 text-tree-row text-ink-2";
+  if (bar.kind === "blocked") {
+    const text = bar.code === "link_metadata_blocked"
+      ? t("preview.blocked_metadata")
+      : bar.code === "link_private_network_blocked"
+        ? t("preview.blocked_private")
+        : t("preview.blocked_invalid");
+    return (
+      <div className={row} data-preview-bar="blocked" data-preview-blocked-code={bar.code}>
+        <Icon name="warning" size={13} className="shrink-0 text-orange" />
+        <span className="line-clamp-2 min-w-0 flex-1 [overflow-wrap:anywhere]" title={bar.host || text}>{text}</span>
+        <IconButton icon="x" label={t("preview.dismiss")} size={24} iconSize={13} onClick={onClose} />
+      </div>
+    );
+  }
   if (bar.kind === "external") {
     const url = safeExternal(bar.url);
     return (
@@ -1663,7 +1836,6 @@ function PreviewBar({ bar, onClose, send }: { bar: Bar; onClose: () => void; sen
             {t("preview.open_tab")}
           </a>
         )}
-        {/* dismisses external link notice bar */}
         <IconButton icon="x" label={t("preview.dismiss")} size={24} iconSize={13} onClick={onClose} />
       </div>
     );
@@ -1740,7 +1912,6 @@ function PreviewBar({ bar, onClose, send }: { bar: Bar; onClose: () => void; sen
           {t("preview.reload")}
         </button>
       )}
-      {/* dismisses preview error banner */}
       <IconButton icon="x" label={t("preview.dismiss")} size={24} iconSize={13} onClick={onClose} />
     </div>
   );

@@ -60,7 +60,7 @@ func (a *resumeApp) take(t *testing.T, h *Hub, b []byte) {
 		a.seq = e.EventSeq
 		a.rereads++
 		a.cards = map[string]bool{}
-		for _, ix := range h.pendingInteractions() {
+		for _, ix := range pendingCardsOf(h) {
 			a.cards[ix.ID] = true
 		}
 		return
@@ -104,7 +104,7 @@ func resumeRun(t *testing.T, seed int64) {
 	}
 	check := func(when string) {
 		var want []string
-		for _, ix := range h.pendingInteractions() {
+		for _, ix := range pendingCardsOf(h) {
 			want = append(want, ix.ID)
 		}
 		var got []string
@@ -122,7 +122,7 @@ func resumeRun(t *testing.T, seed int64) {
 	check("first connection")
 	next := 0
 	for step := 0; step < 400; step++ {
-		pending := h.pendingInteractions()
+		pending := pendingCardsOf(h)
 		switch r := rng.Intn(100); {
 		case r < 30:
 			next++
@@ -157,86 +157,6 @@ func resumeRun(t *testing.T, seed int64) {
 	check("the end")
 	if app.resumes == 0 && app.rereads < 2 {
 		t.Logf("seed %d: no reconnect happened", seed)
-	}
-}
-
-// The session list as a delta app follows it (#1073): the machine's sessions change at random (added, changed,
-// ended, Codex history sessions coming and going) and the app applies the connection snapshot and then every delta
-// the hub makes for it. After each one the app's list is the hub's record of it (have), and, Codex history aside, the
-// machine's list itself: snapshot + deltas equals the full list.
-func TestSessionDeltasConvergeToTheList(t *testing.T) {
-	for seed := int64(1); seed <= 60; seed++ {
-		rng := rand.New(rand.NewSource(seed))
-		var list []proto.Session
-		next := 0
-		mutate := func() {
-			switch r := rng.Intn(100); {
-			case r < 30 || len(list) == 0:
-				next++
-				s := proto.Session{MachineID: "m1", SessionID: fmt.Sprintf("s%d", next), Title: fmt.Sprintf("Task %d", next), Status: "working"}
-				if rng.Intn(4) == 0 {
-					s.SourceKind = "codex_history"
-				}
-				list = append(list, s)
-			case r < 70:
-				i := rng.Intn(len(list))
-				list[i].Status = []string{"working", "blocked", "done", "idle"}[rng.Intn(4)]
-				list[i].Rev = int64(rng.Intn(1000))
-			case r < 85:
-				i := rng.Intn(len(list))
-				list = append(list[:i:i], list[i+1:]...)
-			default: // a live session ends and is known from its rollout only
-				i := rng.Intn(len(list))
-				list[i].SourceKind = "codex_history"
-			}
-		}
-		for range rng.Intn(5) {
-			mutate()
-		}
-		// the snapshot on connecting (snapshotSessions)
-		shown := forDelta(encodeSessions(list), nil)
-		have := map[string][]byte{}
-		app := map[string]string{}
-		for _, s := range shown {
-			have[s.ID] = s.Raw
-			app[s.ID] = string(s.Raw)
-		}
-		for step := range 200 {
-			mutate()
-			var b []byte
-			b, have = sessionsDelta("m1", encodeSessions(list), have)
-			if b != nil {
-				var d struct {
-					Type   string            `json:"type"`
-					Upsert []json.RawMessage `json:"upsert"`
-					Remove []string          `json:"remove"`
-				}
-				if err := json.Unmarshal(b, &d); err != nil || d.Type != "sessions_delta" {
-					t.Fatalf("seed %d step %d: %s %v", seed, step, b, err)
-				}
-				for _, raw := range d.Upsert {
-					var s proto.Session
-					_ = json.Unmarshal(raw, &s)
-					app[s.SessionID] = string(raw)
-				}
-				for _, id := range d.Remove {
-					delete(app, id)
-				}
-			}
-			if len(app) != len(have) {
-				t.Fatalf("seed %d step %d: the app has %d sessions, the hub's record of it %d", seed, step, len(app), len(have))
-			}
-			for id, raw := range have {
-				if app[id] != string(raw) {
-					t.Fatalf("seed %d step %d: session %s differs from the hub's record", seed, step, id)
-				}
-			}
-			for _, s := range encodeSessions(list) {
-				if got, ok := app[s.ID]; (ok || !s.History) && got != string(s.Raw) {
-					t.Fatalf("seed %d step %d: session %s is %q on the app, %q on the machine", seed, step, s.ID, got, s.Raw)
-				}
-			}
-		}
 	}
 }
 

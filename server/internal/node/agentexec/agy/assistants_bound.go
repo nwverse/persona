@@ -9,12 +9,15 @@ import (
 
 // QuietAssistantRow reports whether nothing on s is under way or waiting for the owner.
 func QuietAssistantRow(s *proto.Session) bool {
+	if s == nil {
+		return false
+	}
 	switch s.Status {
 	case proto.StatusWorking, proto.StatusBlocked:
 		return false
 	}
 	return !s.Starting && !s.UnseenResult && s.PendingInteractions == 0 && len(s.Background) == 0 &&
-		len(s.Queued) == 0 && (s.Undelivered == nil || len(*s.Undelivered) == 0)
+		!proto.HasQueuedInput(s) && (s.Undelivered == nil || len(*s.Undelivered) == 0)
 }
 
 // BoundQuietAssistants drops from rows the Antigravity assistant conversations that are quiet, eligible for bounding,
@@ -29,6 +32,9 @@ func BoundQuietAssistants(
 	isEligible func(s *proto.Session) bool,
 	swarmWorks func(id string) bool,
 ) []proto.Session {
+	if isEligible == nil {
+		return rows
+	}
 	var quiet []int
 	for i := range rows {
 		s := &rows[i]

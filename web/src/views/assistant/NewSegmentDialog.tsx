@@ -2,7 +2,8 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { api, errorText } from "../../lib/api";
 import { conversationAPIPath, conversationSwitchState, waitForConversationSwitch } from "../../lib/conversation-switch";
-import { FRESH_SESSION_EVENT, type FreshSessionChange } from "../../lib/compaction";
+import type { FreshSessionChange } from "../../lib/compaction";
+import { FRESH_SESSION_EVENT } from "../../lib/compaction-outcome";
 import { uuid } from "../../lib/format";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { useStore } from "../../lib/store";
@@ -143,7 +144,7 @@ export function NewSegmentDialog({ open, session, blocked, onClose }: {
           );
         })}
       </div>
-      {(error || (blocked && !busy)) && <p role="alert" className="mt-3 text-sm text-danger">{error || t("assistant-assistantchat.segment_busy")}</p>}
+      {(error || (blocked && !busy)) && <p role="alert" className="mt-3 text-sm text-red">{error || t("assistant-assistantchat.segment_busy")}</p>}
     </Dialog>
   );
 }

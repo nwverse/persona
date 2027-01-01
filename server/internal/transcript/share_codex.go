@@ -195,6 +195,10 @@ func projectCodexShare(ctx context.Context, data []byte, source, incarnation str
 				continue
 			}
 			if item.Type == "UserMessage" || item.Type == "user_message" {
+				if _, ok := item.saidByPersona(false); ok {
+					omit("card_or_approval")
+					continue
+				}
 				var texts []string
 				for _, part := range item.Content {
 					if strings.EqualFold(part.Type, "text") || strings.EqualFold(part.Type, "input_text") {
@@ -229,6 +233,7 @@ func projectCodexShare(ctx context.Context, data []byte, source, incarnation str
 						Identity:  identity,
 						FirstSeen: first,
 						Timestamp: l.Timestamp,
+						InputTag:  res.inputTag,
 						Message: devicewire.PublicShareMessage{
 							Role: devicewire.PublicShareRoleUser,
 							Text: res.text,
@@ -252,7 +257,7 @@ func projectCodexShare(ctx context.Context, data []byte, source, incarnation str
 						texts = append(texts, part.Text)
 					}
 				}
-				joined := strings.Join(texts, "\n")
+				joined := stripCodexCitations(joinCodexShareParts(texts), false)
 				if strings.TrimSpace(joined) != "" {
 					current.texts = append(current.texts, joined)
 					if !l.Timestamp.IsZero() {
@@ -372,6 +377,31 @@ func projectCodexShare(ctx context.Context, data []byte, source, incarnation str
 	out.Complete = true
 	out.Frontier = f
 	return out, nil
+}
+
+// Shares put newlines between content parts. Avoid inserting one inside a
+// citation, where it would turn a single marker into two literal fragments.
+func joinCodexShareParts(parts []string) string {
+	if len(parts) < 2 {
+		return strings.Join(parts, "")
+	}
+	citations := codexCitationRanges(strings.Join(parts, ""), false)
+	if len(citations) == 0 {
+		return strings.Join(parts, "\n")
+	}
+	var joined strings.Builder
+	offset := 0
+	for i, part := range parts {
+		for len(citations) > 0 && citations[0][1] <= offset {
+			citations = citations[1:]
+		}
+		if i > 0 && (len(citations) == 0 || offset <= citations[0][0]) {
+			joined.WriteByte('\n')
+		}
+		joined.WriteString(part)
+		offset += len(part)
+	}
+	return joined.String()
 }
 
 // codexMcpCallEnded reports whether an MCP tool-call record reached a terminal

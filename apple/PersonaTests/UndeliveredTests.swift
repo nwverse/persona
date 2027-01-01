@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaClientInfo
 import PersonaWire
 
 /// The owner's messages the assistant keeps after they could not go in (#10194): the row carries them, a kept send
@@ -39,6 +40,15 @@ struct UndeliveredTests {
         #expect(again.deleteOnly == true && again.attempts == 3)
         let retryable = try JSON.decoder.decode(UndeliveredMessage.self, from: Data(#"{"id":"k4","text":"t","at":"2026-11-17T10:00:00Z","state":"failed"}"#.utf8))
         #expect(retryable.deleteOnly == nil && retryable.nextAt == nil && retryable.canRetry)
+    }
+
+    @Test func missingMalformedOrZeroTimestampDecodesSafelyAndStaysUnmeaningful() throws {
+        let missingAt = try JSON.decoder.decode(UndeliveredMessage.self, from: Data(#"{"id":"k_miss","text":"t","state":"failed"}"#.utf8))
+        let badAt = try JSON.decoder.decode(UndeliveredMessage.self, from: Data(#"{"id":"k_bad","text":"t","at":"not-a-time","state":"failed"}"#.utf8))
+        let zeroAt = try JSON.decoder.decode(UndeliveredMessage.self, from: Data(#"{"id":"k_zero","text":"t","at":"0001-01-01T00:00:00Z","state":"failed"}"#.utf8))
+        #expect(!missingAt.at.isMeaningful)
+        #expect(!badAt.at.isMeaningful)
+        #expect(!zeroAt.at.isMeaningful)
     }
 
     @Test func aKeptSendLeavesTheOutboxForTheRow() async throws {

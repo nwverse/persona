@@ -1,14 +1,15 @@
 // @vitest-environment jsdom
 import { pinDraftPreview } from "../../test/composer-placements";
-import { act, StrictMode, useRef, type ComponentProps } from "react";
+import { act, StrictMode, useCallback, useRef, useState, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { currentLanguage, t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { anchorOf, jumpToComment } from "../../lib/comment-marks";
-import { textQuote } from "../../lib/comments";
-import { addQuote, getQuotes, removeQuote, setNote, setQuotes, storedQuotes } from "../../lib/drafts";
-import { SELECTION_AUTOFOCUS_KEY } from "../../lib/labs";
+import { textQuote } from "../../lib/comments-code";
+import { addQuote, getQuotes, removeQuote, setQuotes, storedQuotes } from "../../lib/drafts";
+import { setNote } from "../../lib/comment-draft-edits";
+import { SELECTION_AUTOFOCUS_KEY } from "../../lib/selection-autofocus";
 import * as viewport from "../../lib/viewport";
 import { LinkManager } from "../../lib/manager-choice";
 import { revealMarkdownRange } from "../session/files/markdown-anchor";
@@ -16,6 +17,7 @@ import { ChatActionsContext, type ChatActions } from "./chat-actions";
 import * as overlay from "./CommentBarOverlay";
 import { CommentMarks } from "./CommentMarks";
 import { landCommentPassage } from "./land-message";
+import { useTranslationOff } from "../../lib/translation-switch";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -410,6 +412,82 @@ describe("selected transcript text actions", () => {
     expect(highlightTexts("persona-comment-flash")).toEqual(["this exact"]);
   });
 
+  it("opens, positions, and anchors the comment bar when triple-clicking the last line spills outside scroller or into ReplyBar at offset 0", async () => {
+    function LastLinePane() {
+      const scroller = useRef<HTMLDivElement | null>(null);
+      return (
+        <ChatActionsContext.Provider value={makeActions(draftKey)}>
+          <div ref={scroller} data-test-scroller style={{ position: "relative" }}>
+            <div>
+              <div data-items="reply#0" data-answer="true">
+                <p>First line.</p>
+                <p>Last line.</p>
+              </div>
+              <div data-reply-bar className="select-none">
+                <button type="button" data-test-reply-btn>Copy</button>
+              </div>
+            </div>
+            <CommentMarks scroller={scroller} />
+          </div>
+          <div data-test-outside>Outside composer</div>
+        </ChatActionsContext.Provider>
+      );
+    }
+
+    const { host } = mountPane(<LastLinePane />);
+    const scroller = host.querySelector<HTMLElement>("[data-test-scroller]")!;
+    scroller.getBoundingClientRect = () => new DOMRect(0, 0, 600, 500);
+    const lastText = scroller.querySelectorAll("p")[1].firstChild as Text;
+    const replyBtn = scroller.querySelector<HTMLElement>("[data-test-reply-btn]")!;
+    const outside = host.querySelector<HTMLElement>("[data-test-outside]")!;
+
+    const lastLineRect = { left: 24, top: 120, right: 124, bottom: 136, width: 100, height: 16, x: 24, y: 120, toJSON: () => ({}) } as DOMRect;
+    const spilledRect = { left: 24, top: 340, right: 124, bottom: 364, width: 100, height: 24, x: 24, y: 340, toJSON: () => ({}) } as DOMRect;
+    Range.prototype.getClientRects = function fakeScopedRects() {
+      const rects = this.endContainer === lastText ? [lastLineRect] : [lastLineRect, spilledRect];
+      return rects as unknown as DOMRectList;
+    };
+
+    const pick = async (endContainer: Node, endOffset: number) => {
+      const range = document.createRange();
+      range.setStart(lastText, 0);
+      range.setEnd(endContainer, endOffset);
+      await act(async () => {
+        const selection = document.getSelection()!;
+        selection.removeAllRanges();
+        selection.addRange(range);
+        document.dispatchEvent(new Event("selectionchange"));
+        await new Promise(requestAnimationFrame);
+      });
+    };
+
+    // Case 1: triple-click endContainer spills outside scroller at offset 0.
+    await pick(outside, 0);
+    let bar = document.querySelector<HTMLElement>("[data-comment-bar]");
+    expect(bar).not.toBeNull();
+    expect(parseFloat(bar!.style.top)).toBeLessThan(200);
+    await act(async () => button(t("chat-comments.save"))!.click());
+    expect(getQuotes(draftKey).list[0]).toMatchObject({
+      comment: { anchor: { item: "reply#0", exact: "Last line." } },
+    });
+    setQuotes(draftKey, []);
+
+    // Case 2: triple-click endContainer spills into ReplyBar button at offset 0.
+    await pick(replyBtn, 0);
+    bar = document.querySelector<HTMLElement>("[data-comment-bar]");
+    expect(bar).not.toBeNull();
+    expect(parseFloat(bar!.style.top)).toBeLessThan(200);
+    await act(async () => button(t("chat-comments.save"))!.click());
+    expect(getQuotes(draftKey).list[0]).toMatchObject({
+      comment: { anchor: { item: "reply#0", exact: "Last line." } },
+    });
+    setQuotes(draftKey, []);
+
+    // Case 3: selection genuinely includes text outside scroller -> must not open comment bar.
+    await pick(outside.firstChild!, 7);
+    expect(document.querySelector("[data-comment-bar]")).toBeNull();
+  });
+
   it("clears a selection lying on the words a jump flashes and keeps one elsewhere", async () => {
     const host = await select("Read this exact passage.", 5, 15);
     await act(async () => button(t("chat-comments.save"))!.click());
@@ -522,9 +600,25 @@ describe("selected transcript text actions", () => {
     const fetcher = vi.fn(async () => new Response(JSON.stringify({ purpose: { effective: {} } })));
     vi.stubGlobal("fetch", fetcher);
     await select("Can still copy the selected words.");
-    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledTimes(2); // the chat's read of the translation switch, then the selection's
     expect(button(t("chat-comments.copy_selection"))).not.toBeNull();
     expect(translateButton()).toBeNull();
+  });
+
+  it("reads the translation switch for the chat and offers no translation while it is off", async () => {
+    const fetcher = vi.fn(async (_path: string) => new Response(JSON.stringify({ purpose: { effective: { provider: "sample" }, can_disable: true, disabled: true } })));
+    vi.stubGlobal("fetch", fetcher);
+    const seen: boolean[] = [];
+    function ReplyButton() { seen.push(useTranslationOff("review-manager")); return null; }
+    const extra = document.createElement("div");
+    const root = createRoot(extra);
+    await act(async () => root.render(<ReplyButton />));
+    await select("Nothing here can be translated.");
+    await vi.waitFor(() => expect(seen.at(-1)).toBe(true));
+    expect(button(t("chat-comments.copy_selection"))).not.toBeNull();
+    expect(translateButton()).toBeNull();
+    expect(fetcher.mock.calls.every(([path]) => path.endsWith("/purposes/translate"))).toBe(true);
+    await act(async () => root.unmount());
   });
 
   it("captures a normalized SelectionSnapshot and invokes chat.shareSelection from the floating selection bar (#26108)", async () => {
@@ -559,7 +653,7 @@ describe("selected transcript text actions", () => {
     if (allowed) await vi.waitFor(() => expect(translateButton()).not.toBeNull());
     else {
       expect(translateButton()).toBeNull();
-      expect(fetcher).not.toHaveBeenCalled();
+      expect(fetcher).toHaveBeenCalledTimes(1); // the chat's read of the translation switch; none for the selection
     }
   });
 });
@@ -1043,5 +1137,258 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
       entry.host.querySelector<HTMLButtonElement>('[data-comment-pin="1"]')!.click();
     });
     expect(document.querySelector("[data-comment-bar]")).toBeNull();
+  });
+
+  it("keeps unfocused selection bar open on scrollbar drag, moves on content resize, docks when virtualized, and jumps via visitMessage", async () => {
+    await overlay.preloadCommentBar();
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(any-pointer: fine)",
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    const resizeCallbacks: ResizeObserverCallback[] = [];
+    Object.defineProperty(globalThis, "ResizeObserver", {
+      configurable: true,
+      writable: true,
+      value: class CapturingResizeObserver {
+        cb: ResizeObserverCallback;
+        constructor(cb: ResizeObserverCallback) {
+          this.cb = cb;
+          resizeCallbacks.push(cb);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    });
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    };
+    let rect = new DOMRect(320, 140, 90, 18);
+    let includeEmptyTrail = true;
+    Range.prototype.getClientRects = function fakeScrollRects() {
+      const zero = new DOMRect(0, 0, 0, 0);
+      return (includeEmptyTrail ? [rect, zero] : [rect]) as unknown as DOMRectList;
+    };
+    const visit = vi.fn();
+    try {
+      const key = "test-unfocused-scroll-dock-and-scrollbar";
+      const entry = mountPane(<ChatPane draftKey={key} itemId="m1" text="Selected passage in a long streaming chat." visitMessage={visit} />);
+      const scroller = entry.host.firstElementChild as HTMLDivElement;
+      scroller.getBoundingClientRect = () => new DOMRect(260, 48, 1020, 612);
+      Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 2400 });
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 612 });
+      Object.defineProperty(scroller, "offsetWidth", { configurable: true, value: 1020 });
+      Object.defineProperty(scroller, "clientWidth", { configurable: true, value: 1006 });
+
+      const textNode = scroller.querySelector("p")!.firstChild as Text;
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, 16);
+      const sel = document.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      act(() => document.dispatchEvent(new Event("selectionchange")));
+
+      const bar = () => document.querySelector<HTMLElement>("[data-comment-bar]");
+      expect(bar()).not.toBeNull();
+      expect(bar()!.dataset.docked).toBeUndefined();
+      const startTop = parseInt(bar()!.style.top, 10);
+
+      // Dragging the scrollbar gutter must not dismiss the floating bar
+      act(() => {
+        scroller.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse", clientX: 1274, clientY: 200 }));
+      });
+      expect(bar()).not.toBeNull();
+
+      // Content height shift without a scroll event still repositions the floating bar
+      includeEmptyTrail = false;
+      act(() => {
+        rect = new DOMRect(320, 260, 90, 18);
+        for (const cb of resizeCallbacks) cb([], {} as ResizeObserver);
+      });
+      expect(bar()!.dataset.docked).toBeUndefined();
+      expect(parseInt(bar()!.style.top, 10)).toBeGreaterThan(startTop);
+
+      // Virtualization detaching the message collapses selection -> bar stays pane-docked and Back to quote calls visitMessage
+      act(() => {
+        scroller.querySelector("[data-items]")!.remove();
+        sel.removeAllRanges();
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      expect(bar()).not.toBeNull();
+      expect(bar()!.dataset.docked).toBe("true");
+      expect(bar()!.dataset.dockMode).toBe("pane");
+      act(() => bar()!.querySelector<HTMLButtonElement>("[data-comment-jump]")!.click());
+      expect(visit).toHaveBeenCalledTimes(1);
+
+      // Back to quote active predicate stays true even when draft focus/state updates mid-flight
+      const activeFn = visit.mock.calls[0][2] as () => boolean;
+      expect(activeFn()).toBe(true);
+      const textarea = bar()!.querySelector("textarea")!;
+      act(() => textarea.focus());
+      expect(activeFn()).toBe(true);
+      act(() => textarea.blur());
+      expect(activeFn()).toBe(true);
+
+      // Touch tap near the right edge is not a mouse scrollbar drag and dismisses the docked bar
+      act(() => {
+        scroller.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "touch", clientX: 1274, clientY: 200 }));
+        scroller.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "touch", clientX: 1274, clientY: 200 }));
+      });
+      expect(bar()).toBeNull();
+      act(() => scroller.dispatchEvent(new Event("scroll")));
+      expect(bar()).toBeNull();
+    } finally {
+      window.requestAnimationFrame = origRaf;
+    }
+  });
+
+  it("does not resurrect a dismissed off-screen docked bar when clicking a non-selectable transcript button", async () => {
+    await overlay.preloadCommentBar();
+    localStorage.setItem(SELECTION_AUTOFOCUS_KEY, "1");
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(any-pointer: fine)",
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    };
+    let rect = new DOMRect(320, 140, 90, 18);
+    Range.prototype.getClientRects = function fakeButtonRects() {
+      return [rect] as unknown as DOMRectList;
+    };
+    try {
+      const key = "test-no-resurrect-offscreen-button";
+      const entry = mountPane(<ChatPane draftKey={key} itemId="m1" text="Offscreen selected passage." />);
+      const scroller = entry.host.firstElementChild as HTMLDivElement;
+      scroller.getBoundingClientRect = () => new DOMRect(260, 48, 1020, 612);
+      scroller.style.overflowX = "hidden";
+      Object.defineProperty(scroller, "scrollWidth", { configurable: true, value: 1400 });
+      Object.defineProperty(scroller, "clientWidth", { configurable: true, value: 1020 });
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "Copy";
+      scroller.firstElementChild!.appendChild(btn);
+
+      const textNode = scroller.querySelector("p")!.firstChild as Text;
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, 18);
+      const sel = document.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      act(() => document.dispatchEvent(new Event("selectionchange")));
+      expect(document.querySelector("[data-comment-bar]")).not.toBeNull();
+
+      // Scroll off-screen -> bar pane-docks while browser selection stays non-collapsed
+      act(() => {
+        rect = new DOMRect(320, -60, 90, 18);
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      expect(document.querySelector<HTMLElement>("[data-comment-bar]")!.dataset.dockMode).toBe("pane");
+
+      // Click a transcript button (even near the bottom where overflow-x is hidden): selection stays non-collapsed,
+      // but pointerdown + pointerup must dismiss and NOT resurrect the off-screen bar or steal focus.
+      act(() => {
+        btn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 1, pointerType: "mouse", clientX: 500, clientY: 656 }));
+        btn.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerId: 1, pointerType: "mouse", clientX: 500, clientY: 656 }));
+      });
+      expect(document.querySelector("[data-comment-bar]")).toBeNull();
+
+      // Clicking the button again later while off-screen selection still exists must not resurrect it either
+      act(() => {
+        btn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 2, pointerType: "mouse", clientX: 500, clientY: 300 }));
+        btn.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerId: 2, pointerType: "mouse", clientX: 500, clientY: 300 }));
+      });
+      expect(document.querySelector("[data-comment-bar]")).toBeNull();
+    } finally {
+      localStorage.removeItem(SELECTION_AUTOFOCUS_KEY);
+      window.requestAnimationFrame = origRaf;
+    }
+  });
+
+  it("rebinds scroll tracking without remounting when scrollEl swaps to a new container", async () => {
+    await overlay.preloadCommentBar();
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(any-pointer: fine)",
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    };
+    let rect = new DOMRect(320, 140, 90, 18);
+    Range.prototype.getClientRects = function fakeSwapRects() {
+      return [rect] as unknown as DOMRectList;
+    };
+    try {
+      const key = "test-scroll-el-swap";
+      function SwapPane({ version }: { version: number }) {
+        const scroller = useRef<HTMLDivElement | null>(null);
+        const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
+        const bind = useCallback((el: HTMLDivElement | null) => {
+          scroller.current = el;
+          setScrollEl(el);
+        }, []);
+        return (
+          <ChatActionsContext.Provider value={makeActions(key)}>
+            <div key={version} ref={bind} data-chat-scroll style={{ position: "relative" }}>
+              <div>
+                <div data-items="m1"><p>Swapped scroller words.</p></div>
+              </div>
+            </div>
+            <CommentMarks scroller={scroller} scrollEl={scrollEl} />
+          </ChatActionsContext.Provider>
+        );
+      }
+
+      const entry = mountPane(<SwapPane version={1} />);
+      act(() => entry.root.render(<SwapPane version={2} />));
+      const scroller = entry.host.querySelector<HTMLDivElement>("[data-chat-scroll]")!;
+      scroller.getBoundingClientRect = () => new DOMRect(260, 48, 1020, 612);
+      const textNode = scroller.querySelector("p")!.firstChild as Text;
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, 7);
+      const sel = document.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      act(() => document.dispatchEvent(new Event("selectionchange")));
+      expect(document.querySelector<HTMLElement>("[data-comment-bar]")!.dataset.docked).toBeUndefined();
+
+      act(() => {
+        rect = new DOMRect(320, -40, 90, 18);
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      expect(document.querySelector<HTMLElement>("[data-comment-bar]")!.dataset.docked).toBe("true");
+    } finally {
+      window.requestAnimationFrame = origRaf;
+    }
   });
 });

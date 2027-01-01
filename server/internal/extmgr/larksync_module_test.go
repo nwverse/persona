@@ -4,6 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
+	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -11,12 +17,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/larksyncwire"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
 // larkSyncMemStore is botStore with the sync's Postgres tables in memory for extmgr integration tests.
@@ -43,6 +43,10 @@ func newLarkSyncMemStore(now func() time.Time) *larkSyncMemStore {
 
 var _ larksyncwire.Store = (*larkSyncMemStore)(nil)
 
+func (s *larkSyncMemStore) LarkSyncTenure(context.Context) (capabilitywire.Tenure, error) {
+	return capabilitywire.FirstTenure(), nil
+}
+
 func (s *larkSyncMemStore) LarkSyncCursors(_ context.Context, binding string) (map[string]string, error) {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
@@ -53,7 +57,7 @@ func (s *larkSyncMemStore) LarkSyncCursors(_ context.Context, binding string) (m
 	return out, nil
 }
 
-func (s *larkSyncMemStore) DeleteLarkSyncCursors(_ context.Context, binding string) error {
+func (s *larkSyncMemStore) DeleteLarkSyncCursors(_ context.Context, _ capabilitywire.Tenure, binding string) error {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
 	delete(s.cursors, binding)
@@ -72,7 +76,7 @@ func (s *larkSyncMemStore) LarkSyncIndex(_ context.Context, keys []string) (map[
 	return out, nil
 }
 
-func (s *larkSyncMemStore) CommitLarkSyncRun(_ context.Context, binding string, cursors map[string]string, recs []larksyncwire.IndexRecord, outbox []db.LarkSyncOutbox) error {
+func (s *larkSyncMemStore) CommitLarkSyncRun(_ context.Context, _ capabilitywire.Tenure, binding string, cursors map[string]string, recs []larksyncwire.IndexRecord, outbox []db.LarkSyncOutbox) error {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
 	if s.commitErr != nil {
@@ -131,7 +135,7 @@ func (s *larkSyncMemStore) LarkSyncDocsSince(_ context.Context, since time.Time)
 	return out, nil
 }
 
-func (s *larkSyncMemStore) PruneLarkSyncOutbox(_ context.Context, before time.Time) (int64, error) {
+func (s *larkSyncMemStore) PruneLarkSyncOutbox(_ context.Context, _ capabilitywire.Tenure, before time.Time) (int64, error) {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
 	n := len(s.outbox)
@@ -257,7 +261,7 @@ func TestLarkSyncLegacySavedBotKeepsWorking(t *testing.T) {
 	mux2 := http.NewServeMux()
 	h.botRoutes(mux2)
 	h.bots.mu.Lock()
-	started := h.bots.api != nil
+	started := h.bots.link.Client() != nil
 	h.bots.mu.Unlock()
 	if !started {
 		t.Fatal("the saved bot did not start")

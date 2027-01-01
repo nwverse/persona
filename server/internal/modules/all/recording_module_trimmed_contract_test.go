@@ -5,16 +5,14 @@ package all
 // Wave C1a compile-time contract for the trimmed builds. The recording module's composition-root registration
 // (recording.go) is excluded by either tag, so the recordinghost port has no provider and Builtin() omits the module.
 // These assertions run ONLY under -tags persona_without_recording or -tags persona_core_only; the matching full-build
-// behavior is locked by the untagged and !persona_* suites. They pin the "built out == switched off" seam that Wave C
-// relies on while moving the runtime into the standard extension.
+// behavior is locked by the untagged and !persona_* suites. They pin that a build without the program has
+// recording only from the official package.
 
 import (
-	"context"
 	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
 // The recording module id must not be in the linked built-in list in either trimmed build.
@@ -28,29 +26,30 @@ func TestWaveC1aRecordingAbsentFromBuiltinUnderTrimTags(t *testing.T) {
 	}
 }
 
+// Left out of the build, recording is there only while the module is on and the official package is installed: a build
+// without the program no longer means recording is off.
 func TestRecordingC5dTrimmed(t *testing.T) {
-	store := &trimmedSelectionStore{}
-	runtime, err := meetingbook.NewConfiguredRecordingRuntime(context.Background(), false, store, nil)
-	if err != nil {
-		t.Fatal(err)
+	off := meetingbook.NewRecordingRuntime(false, meetingbook.RecordingCompiled(), nil)
+	off.SetPackaged(true)
+	if off.Enabled() || off.Ready() {
+		t.Fatalf("the module is off: enabled=%v ready=%v", off.Enabled(), off.Ready())
 	}
-	if runtime.Enabled() || runtime.Ready() || store.calls != 0 {
-		t.Fatalf("trimmed build enabled recording: enabled=%v ready=%v reads=%d", runtime.Enabled(), runtime.Ready(), store.calls)
+	on := meetingbook.NewRecordingRuntime(true, meetingbook.RecordingCompiled(), nil)
+	if on.Enabled() || on.Capture() != nil {
+		t.Fatalf("no package: enabled=%v capture=%v", on.Enabled(), on.Capture())
+	}
+	on.SetPackaged(true)
+	if !on.Enabled() || on.Ready() {
+		t.Fatalf("the package is installed: enabled=%v ready=%v", on.Enabled(), on.Ready())
+	}
+	on.SetPackaged(false)
+	if on.Enabled() {
+		t.Fatal("recording outlived its package")
 	}
 }
 
-type trimmedSelectionStore struct{ calls int }
-
-func (s *trimmedSelectionStore) Setting(_ context.Context, _ string, out any) (bool, error) {
-	s.calls++
-	*(out.(*meetingbook.WriterSetting)) = meetingbook.WriterSetting{Mode: meetingbook.WriterCandidate}
-	return true, nil
-}
-
-// The recording extension check reports not in this build under trim tags.
 func TestWaveC1aRecordingHostSeamAbsentUnderTrimTags(t *testing.T) {
-	set := moduleswitch.Set{}
-	if meetingbook.RecordingInBuild(set) {
-		t.Fatal("meetingbook.RecordingInBuild is true in a trimmed build")
+	if meetingbook.RecordingCompiled() {
+		t.Fatal("meetingbook.RecordingCompiled is true in a trimmed build")
 	}
 }

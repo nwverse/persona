@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -16,17 +18,17 @@ import (
 func TestA2AQueuedRequestDeliversOnNextIdleAfterRestart(t *testing.T) {
 	s, h, st, cfg, parent, child := a2aFixture(t)
 	setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusWorking)
-	task, err := s.a2aStart(t.Context(), st, cfg, parent, child, "busy-request", "", "Queued work.", false, nil)
+	task, err := s.a2aHop.A2AStart(t.Context(), st, cfg, parent, child, "busy-request", "", "Queued work.", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	task = a2aProcessOne(t, s, st, cfg, task.ID)
-	if len(h.sentCalls()) != 0 || task.State != a2aSubmitted || task.Events[0].Delivery != a2aQueued || task.Events[0].WaitingSince.IsZero() {
+	if len(h.sentCalls()) != 0 || task.State != "submitted" || task.Events[0].Delivery != relaypriority.A2AQueued || task.Events[0].WaitingSince.IsZero() {
 		t.Fatalf("busy recipient did not retain queued input: %+v", task)
 	}
 	// Even an old request gets its next idle opportunity before timing out.
-	task.Events[0].WaitingSince = time.Now().Add(-a2aConfirmFor - time.Minute)
-	if err := s.a2aSave(t.Context(), st, task); err != nil {
+	task.Events[0].WaitingSince = time.Now().Add(-10*time.Minute - time.Minute)
+	if err := s.a2aHop.A2ASave(t.Context(), st, task); err != nil {
 		t.Fatal(err)
 	}
 	restarted := New(Options{Hub: h, Store: func() Store { return st }})
@@ -34,24 +36,24 @@ func TestA2AQueuedRequestDeliversOnNextIdleAfterRestart(t *testing.T) {
 	task = a2aProcessOne(t, restarted, st, cfg, task.ID)
 	a2aProcessOne(t, restarted, st, cfg, task.ID)
 	calls := h.sentCalls()
-	if len(calls) != 1 || task.State != a2aWorking || task.Events[0].Delivery != a2aDelivered ||
-		!strings.Contains(string(calls[0].Params), a2aDeliveryID(task.ID, 1)) {
+	if len(calls) != 1 || task.State != a2ahop.Working || task.Events[0].Delivery != relaypriority.A2ADelivered ||
+		!strings.Contains(string(calls[0].Params), a2ahop.DeliveryID(task.ID, 1)) {
 		t.Fatalf("queued request did not deliver exactly once on idle: %+v, %+v", task, calls)
 	}
 }
 
 func TestA2ARecipientClearsUndeliveredRequests(t *testing.T) {
-	for _, state := range []string{a2aFailed, a2aComplete} {
+	for _, state := range []string{"failed", a2ahop.Complete} {
 		for _, queued := range []bool{false, true} {
 			t.Run(state+"/queued="+map[bool]string{false: "false", true: "true"}[queued], func(t *testing.T) {
 				s, h, st, cfg, parent, child := a2aFixture(t)
 				ctx := t.Context()
-				first, err := s.a2aStart(ctx, st, cfg, parent, child, "first", "", "First work.", true, nil)
+				first, err := s.a2aHop.A2AStart(ctx, st, cfg, parent, child, "first", "", "First work.", true, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-				second, err := s.a2aStart(ctx, st, cfg, a2aCaller{Owner: "device:second-sender"}, child, "second", "", "Second work.", false, nil)
-				if err != nil || second.State != a2aQueued {
+				second, err := s.a2aHop.A2AStart(ctx, st, cfg, a2ahop.Caller{Owner: "device:second-sender"}, child, "second", "", "Second work.", false, nil)
+				if err != nil || second.State != relaypriority.A2AQueued {
 					t.Fatalf("another sender was refused: %+v %v", second, err)
 				}
 				target := first
@@ -71,17 +73,17 @@ func TestA2ARecipientClearsUndeliveredRequests(t *testing.T) {
 					}
 				}
 				got := a2aProcessOne(t, s, st, cfg, target.ID)
-				if got.State != state || got.Events[0].Delivery != a2aDiscarded || len(h.sentCalls()) != 0 {
+				if got.State != state || got.Events[0].Delivery != "discarded" || len(h.sentCalls()) != 0 {
 					t.Fatalf("cleared request was delivered or falsely receipted: %+v", got)
 				}
 				if queued {
-					first, err = decodeA2A(st.A2AGet(ctx, first.ID))
-					if err != nil || first.State != a2aSubmitted {
+					first, err = a2ahop.DecodeA2A(st.A2AGet(ctx, first.ID))
+					if err != nil || first.State != "submitted" {
 						t.Fatalf("clearing FIFO tail disturbed the head: %+v %v", first, err)
 					}
 				} else {
 					second = a2aProcessOne(t, s, st, cfg, second.ID)
-					if second.State != a2aWorking || len(h.sentCalls()) != 1 {
+					if second.State != a2ahop.Working || len(h.sentCalls()) != 1 {
 						t.Fatalf("recipient cleanup did not drain another sender: %+v", second)
 					}
 				}
@@ -93,13 +95,13 @@ func TestA2ARecipientClearsUndeliveredRequests(t *testing.T) {
 func TestA2ARepeatedBusyRequeuesFailAndReleaseNextSender(t *testing.T) {
 	s, h, st, cfg, parent, child := a2aFixture(t)
 	ctx := t.Context()
-	first, err := s.a2aStart(ctx, st, cfg, parent, child, "stuck", "", "Stuck work.", true, nil)
+	first, err := s.a2aHop.A2AStart(ctx, st, cfg, parent, child, "stuck", "", "Stuck work.", true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.sendErr = &rpc.Error{Code: "a2a_session_busy", Message: "private node output must not be persisted"}
 	first = a2aProcessOne(t, s, st, cfg, first.ID)
-	if first.Events[0].Delivery != a2aQueued || first.Events[0].DeliveryReason == "" {
+	if first.Events[0].Delivery != relaypriority.A2AQueued || first.Events[0].DeliveryReason == "" {
 		t.Fatalf("definite refusal lost its reason: %+v", first)
 	}
 	since := first.Events[0].WaitingSince
@@ -107,9 +109,9 @@ func TestA2ARepeatedBusyRequeuesFailAndReleaseNextSender(t *testing.T) {
 	if !first.Events[0].WaitingSince.Equal(since) {
 		t.Fatal("busy retry reset the delivery deadline")
 	}
-	first.Events[0].WaitingSince = time.Now().Add(-a2aConfirmFor - time.Minute)
+	first.Events[0].WaitingSince = time.Now().Add(-10*time.Minute - time.Minute)
 	first.Events[0].At = first.Events[0].WaitingSince
-	if err := s.a2aSave(ctx, st, first); err != nil {
+	if err := s.a2aHop.A2ASave(ctx, st, first); err != nil {
 		t.Fatal(err)
 	}
 	view := first.View()
@@ -117,25 +119,25 @@ func TestA2ARepeatedBusyRequeuesFailAndReleaseNextSender(t *testing.T) {
 	if view.WaitingSeconds < 600 || view.WaitingReason == "" || (meta["personaWaitingSeconds"].(int64) < view.WaitingSeconds || meta["personaWaitingSeconds"].(int64) > view.WaitingSeconds+1) || meta["personaWaitingReason"] != view.WaitingReason {
 		t.Fatalf("sender lacks waiting age/reason: %+v, %+v", view, meta)
 	}
-	second, err := s.a2aStart(ctx, st, cfg, a2aCaller{Owner: "device:another-sender"}, child, "next", "", "Next work.", false, nil)
-	if err != nil || second.State != a2aQueued {
+	second, err := s.a2aHop.A2AStart(ctx, st, cfg, a2ahop.Caller{Owner: "device:another-sender"}, child, "next", "", "Next work.", false, nil)
+	if err != nil || second.State != relaypriority.A2AQueued {
 		t.Fatalf("another sender was refused by the stuck task: %+v %v", second, err)
 	}
 	restarted := New(Options{Hub: h, Store: func() Store { return st }})
 	first = a2aProcessOne(t, restarted, st, cfg, first.ID)
 	last := first.Events[len(first.Events)-1]
-	if first.State != a2aFailed || first.Events[0].Delivery != a2aDiscarded || last.Delivery != a2aQueued ||
+	if first.State != "failed" || first.Events[0].Delivery != "discarded" || last.Delivery != relaypriority.A2AQueued ||
 		!strings.Contains(last.Text, "ten minutes") || !strings.Contains(last.Text, "node could not accept") || strings.Contains(last.Text, "private") {
 		t.Fatalf("busy requeue did not fail with a safe, durable reason: %+v", first)
 	}
 	h.sendErr = nil
 	second = a2aProcessOne(t, restarted, st, cfg, second.ID)
-	if second.State != a2aWorking || second.Events[0].Delivery != a2aDelivered {
+	if second.State != a2ahop.Working || second.Events[0].Delivery != relaypriority.A2ADelivered {
 		t.Fatalf("failed head did not release next sender: %+v", second)
 	}
 	setStatus(h.fakeHub, parent.Ref.Machine, parent.Ref.Session, proto.StatusDone)
 	first = a2aProcessOne(t, restarted, st, cfg, first.ID)
-	if first.Events[len(first.Events)-1].Delivery != a2aDelivered {
+	if first.Events[len(first.Events)-1].Delivery != relaypriority.A2ADelivered {
 		t.Fatal("failure reason did not reach the sending session")
 	}
 }
@@ -143,17 +145,17 @@ func TestA2ARepeatedBusyRequeuesFailAndReleaseNextSender(t *testing.T) {
 func TestA2AQueuedDeliveryTimesOutWhileRecipientRemainsBusy(t *testing.T) {
 	s, h, st, cfg, parent, child := a2aFixture(t)
 	setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusWorking)
-	task, err := s.a2aStart(t.Context(), st, cfg, parent, child, "busy", "", "Work.", false, nil)
+	task, err := s.a2aHop.A2AStart(t.Context(), st, cfg, parent, child, "busy", "", "Work.", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	task = a2aProcessOne(t, s, st, cfg, task.ID)
-	task.Events[0].WaitingSince = time.Now().Add(-a2aConfirmFor - time.Minute)
-	if err := s.a2aSave(t.Context(), st, task); err != nil {
+	task.Events[0].WaitingSince = time.Now().Add(-10*time.Minute - time.Minute)
+	if err := s.a2aHop.A2ASave(t.Context(), st, task); err != nil {
 		t.Fatal(err)
 	}
 	task = a2aProcessOne(t, s, st, cfg, task.ID)
-	if task.State != a2aFailed || len(h.sentCalls()) != 0 || !strings.Contains(task.Events[len(task.Events)-1].Text, "live and idle") {
+	if task.State != "failed" || len(h.sentCalls()) != 0 || !strings.Contains(task.Events[len(task.Events)-1].Text, "live and idle") {
 		t.Fatalf("busy recipient left a queued task stuck forever: %+v", task)
 	}
 }
@@ -166,13 +168,13 @@ func TestA2AQueuedResultSenderPresence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, h, st, cfg, parent, child := a2aFixture(t)
 			ctx := t.Context()
-			task, err := s.a2aStart(ctx, st, cfg, parent, child, "request", "", "Work.", true, nil)
+			task, err := s.a2aHop.A2AStart(ctx, st, cfg, parent, child, "request", "", "Work.", true, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			task = a2aProcessOne(t, s, st, cfg, task.ID)
-			task, err = s.a2aMutate(ctx, st, cfg, a2aSessionCaller(child), task.ID, func(task *a2aTask) (bool, error) {
-				return a2aReport(task, child, "done", a2aComplete, "Result must survive sender absence.")
+			task, err = s.a2aHop.A2AMutate(ctx, st, cfg, a2aSessionCaller(child), task.ID, func(task *a2ahop.Task) (bool, error) {
+				return a2ahop.Report(task, child, "done", a2ahop.Complete, "Result must survive sender absence.")
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -180,9 +182,9 @@ func TestA2AQueuedResultSenderPresence(t *testing.T) {
 			i := len(task.Events) - 1
 			task.Events[i].At = time.Now().Add(-time.Hour)
 			if tc.aged {
-				task.Events[i].WaitingSince = time.Now().Add(-a2aConfirmFor - time.Minute)
+				task.Events[i].WaitingSince = time.Now().Add(-10*time.Minute - time.Minute)
 			}
-			if err := s.a2aSave(ctx, st, task); err != nil {
+			if err := s.a2aHop.A2ASave(ctx, st, task); err != nil {
 				t.Fatal(err)
 			}
 			var parentRow proto.Session
@@ -204,9 +206,9 @@ func TestA2AQueuedResultSenderPresence(t *testing.T) {
 				setStatus(h.fakeHub, parent.Ref.Machine, parent.Ref.Session, proto.StatusOffline)
 			}
 			task = a2aProcessOne(t, s, st, cfg, task.ID)
-			want := a2aQueued
+			want := relaypriority.A2AQueued
 			if tc.aged {
-				want = a2aExpired
+				want = "unconfirmed"
 			}
 			if task.Events[i].Delivery != want {
 				t.Fatalf("delivery=%q want %q: %+v", task.Events[i].Delivery, want, task)
@@ -229,7 +231,7 @@ func TestA2AQueuedResultSenderPresence(t *testing.T) {
 			if tc.unlisted {
 				task = a2aProcessOne(t, s, st, cfg, task.ID)
 			} // first pass clears the saved clock, next delivers
-			if task.Events[i].Delivery != a2aDelivered || !task.Events[i].WaitingSince.IsZero() {
+			if task.Events[i].Delivery != relaypriority.A2ADelivered || !task.Events[i].WaitingSince.IsZero() {
 				t.Fatalf("recovered sender did not receive result with clear clock: %+v", task.Events[i])
 			}
 		})
@@ -239,7 +241,7 @@ func TestA2AQueuedResultSenderPresence(t *testing.T) {
 func TestA2AIdleNotificationBypassesBusyPollLease(t *testing.T) {
 	s, h, st, cfg, parent, child := a2aFixture(t)
 	setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusWorking)
-	task, err := s.a2aStart(t.Context(), st, cfg, parent, child, "leased", "", "Deliver on idle.", false, nil)
+	task, err := s.a2aHop.A2AStart(t.Context(), st, cfg, parent, child, "leased", "", "Deliver on idle.", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +256,7 @@ func TestA2AIdleNotificationBypassesBusyPollLease(t *testing.T) {
 	}
 	loopCtx, stop := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); s.a2aLoop(loopCtx) }()
+	go func() { defer close(done); s.a2aHop.A2ALoop(loopCtx) }()
 	t.Cleanup(func() {
 		stop()
 		select {
@@ -264,13 +266,13 @@ func TestA2AIdleNotificationBypassesBusyPollLease(t *testing.T) {
 		}
 	})
 	setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusDone)
-	s.a2aRecipientIdle(t.Context(), child)
+	s.a2aHop.A2ARecipientIdle(t.Context(), child)
 	waitFor(t, "idle notification to bypass the eight-second lease", func() bool {
-		current, err := decodeA2A(st.A2AGet(t.Context(), task.ID))
+		current, err := a2ahop.DecodeA2A(st.A2AGet(t.Context(), task.ID))
 		if err != nil {
 			t.Fatal(err)
 		}
-		return current.State == a2aWorking
+		return current.State == a2ahop.Working
 	})
 	if len(h.sentCalls()) != 1 {
 		t.Fatalf("idle request was not delivered exactly once: %+v", h.sentCalls())

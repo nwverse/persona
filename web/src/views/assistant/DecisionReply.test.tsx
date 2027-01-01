@@ -619,4 +619,71 @@ describe("DecisionReply keyboard, IME safety, and error handling", () => {
     expect(heightWrites).toContain("0px");
     expect(textarea.style.height).toBe("42px");
   });
+
+  it("keeps reply draft and focus state when ask.asked_at re-renders with an equivalent RFC3339 timezone", () => {
+    const baseAsk = { ...ASK, asked_at: "2026-12-30T10:00:00Z" };
+    act(() => root.render(
+      <DecisionReply
+        id="reply-tz"
+        todo={makeTodo()}
+        ask={baseAsk}
+        target={{ conversation: "conv-main" }}
+        disabled={false}
+      />,
+    ));
+    const textarea = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    act(() => { textarea.dispatchEvent(new FocusEvent("focus", { bubbles: true })); });
+    setTextarea(textarea, "Preserved across offset format");
+
+    // Re-render same instant with +08:00 offset: roundKey must stay canonical so draft and UI state do not reset.
+    act(() => root.render(
+      <DecisionReply
+        id="reply-tz"
+        todo={makeTodo()}
+        ask={{ ...baseAsk, asked_at: "2026-12-30T18:00:00.000+08:00" }}
+        target={{ conversation: "conv-main" }}
+        disabled={false}
+      />,
+    ));
+    expect(host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")?.value).toBe("Preserved across offset format");
+  });
+
+  it("notes that custom replies on finding-drop cards go to the supervisor without dropping findings and hides image attach", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ item: {}, delivered: "none" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    getState().features = ["decision_reply_images"];
+    const dropAsk: TodoAsk = {
+      ...ASK,
+      options: [
+        { label: "Keep investigating", leads_to: "continue" },
+        { label: "Drop findings", leads_to: "close", drops_findings: ["finding_1"] },
+      ],
+    };
+
+    act(() => root.render(
+      <DecisionReply
+        id="reply-finding-drop"
+        todo={makeTodo()}
+        ask={dropAsk}
+        target={{ conversation: "conv-main" }}
+        disabled={false}
+      />,
+    ));
+
+    expect(host.querySelector("[data-finding-drop-reply-note]")?.textContent).toBe(t("assistant-decisionrow.finding_drop_reply_note"));
+    expect(host.querySelector("[data-decision-reply-attach]")).toBeNull();
+
+    const textarea = host.querySelector<HTMLTextAreaElement>("[data-decision-reply] textarea")!;
+    setTextarea(textarea, "Only update section 1 for now");
+    act(() => { host.querySelector<HTMLFormElement>("[data-decision-reply]")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    await flush();
+
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/assistant/conversations/conv-main/route"))).toBe(true);
+    expect(host.querySelector("[data-decision-done]")?.textContent).toBe(t("assistant-brief.recorded_not_delivered"));
+  });
 });

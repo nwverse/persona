@@ -120,7 +120,7 @@ func TestPersonalTodosSharePostgresWithLegacyClients(t *testing.T) {
 	off := personalTodoEnv(t, st)
 	legacy := off.create("A legacy note")
 	first := `{"items":[{"external_id":"milk","title":"Buy milk","notes":"Two bottles","due_date":"2026-12-01"}]}`
-	if got := importBatch(t, off, first); got != (ImportResult{Created: 1}) {
+	if got := importBatch(t, off, first); got != (modapi.ReminderImportResult{Created: 1}) {
 		t.Fatalf("legacy import while off = %+v", got)
 	}
 	milk := todoTitled(off, "Buy milk")
@@ -169,7 +169,7 @@ func TestPersonalTodosSharePostgresWithLegacyClients(t *testing.T) {
 	if got := on.get(milk.ID); got.Title != "Buy oat milk" || got.Notes != "Local note" || got.DueDate != "2026-12-03" {
 		t.Fatalf("module import overwrote fields that did not change at the source: %+v", got)
 	}
-	if got := importBatch(t, on, second); got != (ImportResult{Unchanged: 1}) {
+	if got := importBatch(t, on, second); got != (modapi.ReminderImportResult{Unchanged: 1}) {
 		t.Fatalf("legacy API did not see the module's fingerprint: %+v", got)
 	}
 	third := `{"items":[{"external_id":"flowers","title":"Order flowers"}]}`
@@ -187,7 +187,7 @@ func TestPersonalTodosSharePostgresWithLegacyClients(t *testing.T) {
 	personalRequest[struct{}](t, on, "DELETE", milkURL, "", 204)
 	setPersonalModule(t, st, true, ModuleSwitch{})
 	restarted := personalTodoEnv(t, st)
-	if got := importBatch(t, restarted, second); got != (ImportResult{Skipped: 1}) {
+	if got := importBatch(t, restarted, second); got != (modapi.ReminderImportResult{Skipped: 1}) {
 		t.Fatalf("legacy import after disabling did not honor the module deletion: %+v", got)
 	}
 	if w := restarted.do("GET", "/api/v1/todos/"+milk.ID, ""); w.Code != http.StatusNotFound {
@@ -206,7 +206,7 @@ func TestPersonalTodoDetailsOnLegacyAndNewItems(t *testing.T) {
 	old := e.create("An existing note")
 	oldURL := personalItems + "/" + old.ID
 	details := `"section":"  Errands  ","checklist":[{"id":"pickup","title":"Pick up parcel","done":true}]`
-	want := `"section":"Errands","checklist":[{"id":"pickup","title":"Pick up parcel","done":true}]`
+	want := `"checklist":[{"id":"pickup","title":"Pick up parcel","done":true}]`
 	for _, req := range []struct {
 		method, path, body string
 		status             int
@@ -217,11 +217,11 @@ func TestPersonalTodoDetailsOnLegacyAndNewItems(t *testing.T) {
 		{"GET", oldURL, "", 200},
 	} {
 		w := e.do(req.method, req.path, req.body)
-		if w.Code != req.status || !strings.Contains(w.Body.String(), want) {
+		if w.Code != req.status || !strings.Contains(w.Body.String(), `"section":"Errands"`) || !strings.Contains(w.Body.String(), want) {
 			t.Fatalf("%s %s: %d %s, want %d with %s", req.method, req.path, w.Code, w.Body, req.status, want)
 		}
 	}
-	if w := e.do("GET", personalItems, ""); w.Code != 200 || strings.Count(w.Body.String(), want) != 2 {
+	if w := e.do("GET", personalItems, ""); w.Code != 200 || strings.Count(w.Body.String(), want) != 2 || strings.Count(w.Body.String(), `"section":"Errands"`) != 2 {
 		t.Fatalf("list did not read both sets of details: %d %s", w.Code, w.Body)
 	}
 	if w := e.do("PATCH", oldURL, `{"title":"Must not be saved","checklist":[{"id":"x","title":"  "}]}`); w.Code != 400 {
@@ -299,11 +299,15 @@ func TestPersonalTodosBatchLinkedTaskSummaries(t *testing.T) {
 // personalTodoScopeLinks adds the link read to memStore without hiding its conversation-feed reader.
 type personalTodoScopeLinks struct {
 	*memStore
+	db.PersonalTodoStore
 	links map[string][]string
 }
 
 func (s *personalTodoScopeLinks) PersonalTodoTaskIDs(context.Context, []string) (map[string][]string, error) {
 	return s.links, nil
+}
+func (*personalTodoScopeLinks) PersonalTodoDetails(context.Context, []string) (map[string]db.PersonalTodoFields, error) {
+	return nil, nil
 }
 
 func TestPersonalTodoExtensionEditFiltersHiddenLinkedTasks(t *testing.T) {
@@ -316,20 +320,16 @@ func TestPersonalTodoExtensionEditFiltersHiddenLinkedTasks(t *testing.T) {
 	if err := e.s.linkTodoAgent(t.Context(), hidden.ID, "mac", "hidden-run", "Hidden run", "/srv/.persona/tracks/private-space", "claude"); err != nil {
 		t.Fatal(err)
 	}
-	e.s.setStore(func() Store {
-		return &personalTodoScopeLinks{memStore: base, links: map[string][]string{parent.ID: {hidden.ID}}}
-	})
+	links := map[string][]string{parent.ID: {hidden.ID}}
+	e.s.setStore(func() Store { return &personalTodoScopeLinks{memStore: base, links: links} })
 	owner := personalRequest[personalItemResponse](t, e, "GET", personalItems+"/"+parent.ID, "", http.StatusOK).Item
 	if len(owner.LinkedTasks) != 1 || string(owner.LinkedTasks[0].ID) != hidden.ID {
 		t.Fatalf("owner detail linked tasks = %+v, want %s", owner.LinkedTasks, hidden.ID)
 	}
 	w := e.doAs(roleExtension, "PATCH", personalItems+"/"+parent.ID, `{"title":"Updated by extension"}`)
 	var updated personalItemResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil || w.Code != http.StatusOK {
-		t.Fatalf("extension PATCH: %d %s (%v)", w.Code, w.Body, err)
-	}
-	if updated.Item.Title != "Updated by extension" || len(updated.Item.LinkedTasks) != 0 {
-		t.Fatalf("extension PATCH leaked linked tasks: %+v", updated.Item)
+	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil || w.Code != http.StatusOK || updated.Item.Title != "Updated by extension" || len(updated.Item.LinkedTasks) != 0 {
+		t.Fatalf("extension PATCH failed or leaked linked tasks: %d %s (%v)", w.Code, w.Body, err)
 	}
 }
 func TestPersonalTodosKeepMixedHistoryOnTheSameID(t *testing.T) {

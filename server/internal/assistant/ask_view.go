@@ -29,24 +29,17 @@ func (s *Service) ixView(ctx context.Context, ix proto.Interaction) assistantwir
 // ixRoute is where ix's card goes (assistantwire.AskRoute).
 func (s *Service) ixRoute(ctx context.Context, ix proto.Interaction) assistantwire.AskRoute {
 	isMain := ix.SessionID != "" && s.isMainOn(ctx, ix.MachineID, ix.SessionID)
-	return channelpace.BuildAskRoute(s.channelRuns(channel.Feishu), ix, targetAgent, isMain, s.runExt, s.runExts)
+	return channelpace.BuildAskRoute(s.channels().Runs(channel.Feishu), ix, targetAgent, isMain, larkHost{s: s}.RunExt, s.channels().Exts)
 }
 
 // ixSensitive protects automatic broadcasts when a card is sensitive or its supporting content cannot be tagged in full.
 func (s *Service) ixSensitive(ctx context.Context, ix proto.Interaction) bool {
 	text := interactionText(ix)
-	return ((len(ix.ContextView) > 0 || ix.HasQuestionBody()) && infoTagClip(text) != text) || s.exitPolicy(ctx, text, ix.SessionID, s.ixSpace(ctx, ix)).Redact
-}
-
-// ixState is the core's live record of interaction id: ended (interaction.ended came, maybe while its card was
-// being sent) and pending (it is up now).
-func (s *Service) ixState(id string) (ended, pending bool) {
-	_, pending = s.pendingIx(id)
-	return s.interactionEnded(id), pending
+	return ((len(ix.ContextView) > 0 || ix.HasQuestionBody()) && infoTagClip(text) != text) || s.exitPolicy(ctx, text, ix.SessionID, s.ixSpace(ctx, ix)).Redacts()
 }
 
 func (s *Service) interactionRuns(ix proto.Interaction) (private, topic *channel.Run) {
-	return channelpace.InteractionRuns(s.channelRuns(channel.Feishu), ix, s.runExt, s.runExts)
+	return channelpace.InteractionRuns(s.channels().Runs(channel.Feishu), ix, larkHost{s: s}.RunExt, s.channels().Exts)
 }
 
 // ixTask is the task ix's agent works on as the cards name it: its direction and title; "" when it works on none. same:

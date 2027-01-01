@@ -7,6 +7,7 @@
 package ownercard
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/shellread"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // OutboundVerbs are the write verbs (connector.WriteVerb) of a connector's tool that put words out under the owner's
@@ -282,69 +284,31 @@ func stripLocalTerminalInputToolInput(raw json.RawMessage) string {
 	return string(normalized)
 }
 
-// stripShellComments removes unquoted shell comments (# ...) from each line of a Bash command
-// while preserving quoted strings and inline tokens like https://example.com/#frag.
+// stripShellComments removes unquoted shell comments (# ...) from a Bash command using
+// mvdan.cc/sh/v3/syntax while preserving quoted strings (including multiline quotes, ANSI-C
+// $'...' escapes, and line continuations) and inline tokens like https://example.com/#frag.
+// Oversized, NUL-containing, or unparseable commands fail closed by returning cmd intact.
 func stripShellComments(cmd string) string {
-	var out strings.Builder
+	if strings.TrimSpace(cmd) == "" || len(cmd) > maxBashASTBytes || strings.ContainsRune(cmd, 0) {
+		return cmd
+	}
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(cmd), "")
+	if err != nil {
+		return cmd
+	}
+	var out bytes.Buffer
 	out.Grow(len(cmd))
-	inSingle, inDouble, escaped := false, false, false
-	atWordStart := true
-	for i := 0; i < len(cmd); i++ {
-		c := cmd[i]
-		if c == '\n' {
-			inSingle, inDouble, escaped = false, false, false
-			atWordStart = true
-			out.WriteByte(c)
-			continue
-		}
-		if escaped {
-			escaped = false
-			atWordStart = false
-			out.WriteByte(c)
-			continue
-		}
-		if !inSingle && c == '\\' {
-			escaped = true
-			atWordStart = false
-			out.WriteByte(c)
-			continue
-		}
-		if !inDouble && c == '\'' {
-			inSingle = !inSingle
-			atWordStart = false
-			out.WriteByte(c)
-			continue
-		}
-		if !inSingle && c == '"' {
-			inDouble = !inDouble
-			atWordStart = false
-			out.WriteByte(c)
-			continue
-		}
-		if !inSingle && !inDouble && c == '#' && atWordStart {
-			for i+1 < len(cmd) && cmd[i+1] != '\n' {
-				i++
-			}
-			continue
-		}
-		atWordStart = !inSingle && !inDouble && (c == ' ' || c == '\t' || c == ';' || c == '&' || c == '|' || c == '(')
-		out.WriteByte(c)
+	if err := syntax.NewPrinter().Print(&out, file); err != nil {
+		return cmd
 	}
 	return out.String()
 }
 
 // bashCommandFromInput extracts the executable command from a structured Bash ToolInput JSON object,
-// excluding metadata prose fields such as "description" and stripping unquoted shell comments.
-// Returns the raw command (with comments intact for AST parsing) alongside the comment-stripped fallback.
+// excluding metadata prose fields such as "description". Objects with duplicate command keys, cmd
+// aliases, case variants, or env/shell overrides fail closed so full ToolInput scanning runs instead.
 func bashCommandFromInput(raw json.RawMessage) (string, bool) {
-	if len(raw) == 0 {
-		return "", false
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return "", false
-	}
-	rawCmd, ok := fields["command"]
+	rawCmd, ok := shellread.InputCommand(raw, false)
 	if !ok {
 		return "", false
 	}
@@ -353,6 +317,35 @@ func bashCommandFromInput(raw json.RawMessage) (string, bool) {
 		return "", false
 	}
 	return cmd, true
+}
+
+// bashCommandValues decodes every top-level command or cmd string so rejected ambiguous payloads
+// cannot hide risk words inside JSON escapes when the original raw input is scanned.
+func bashCommandValues(raw json.RawMessage) []string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return nil
+	}
+	var commands []string
+	for dec.More() {
+		token, err := dec.Token()
+		name, ok := token.(string)
+		if err != nil || !ok {
+			return commands
+		}
+		var value json.RawMessage
+		if dec.Decode(&value) != nil {
+			return commands
+		}
+		switch strings.ToLower(name) {
+		case "command", "cmd":
+			var command string
+			if json.Unmarshal(value, &command) == nil {
+				commands = append(commands, command)
+			}
+		}
+	}
+	return commands
 }
 
 // bashRiskTextOrFallback parses cmd with mvdan.cc/sh/v3/syntax to avoid scanning natural-language
@@ -395,13 +388,16 @@ func structuredNonShellTool(toolName string) bool {
 // than fed into English inflected-word matching, keeping plural read-only tools such as list_comments and
 // get_comments with the supervisor while preserving non-ASCII tool-name matching.
 func permissionRiskTextContext(ix proto.Interaction) (text string, allowSourceFilename bool) {
+	var fallbackCommands []string
 	if ix.ToolName == "Bash" {
 		if cmd, ok := bashCommandFromInput(ix.ToolInput); ok {
 			return bashRiskTextOrFallback(cmd), false
 		}
+		fallbackCommands = bashCommandValues(ix.ToolInput)
 	}
 	parts := []string{stripLocalTerminalInputPrompt(ix.ToolTitle), stripLocalTerminalInputPrompt(ix.Summary),
 		stripLocalTerminalInputPrompt(ix.Reason), ix.Plan, ix.EditableText, stripLocalTerminalInputToolInput(ix.ToolInput)}
+	parts = append(parts, fallbackCommands...)
 	if nonASCII := nonASCIIOnly(ix.ToolName); nonASCII != "" {
 		parts = append([]string{nonASCII}, parts...)
 	}
@@ -665,6 +661,9 @@ func Approval(ix proto.Interaction) string {
 		if reason, _ := WatchRunIfOwnerOnly(ix); reason != "" {
 			return reason
 		}
+		if reason, _ := WatchTargetSessionOwnerOnly(ix); reason != "" {
+			return reason
+		}
 	}
 	if ix.Kind == proto.IxPermission && (ix.ToolName == "Skill" || localFileEditPermission(ix) || readOnlyShellPermission(ix)) {
 		// Skill only loads instructions and read-only shell inspections cannot write, spend, delete or act outward.
@@ -750,6 +749,42 @@ func WatchRunIfOwnerOnly(ix proto.Interaction) (string, bool) {
 		return unreadable, true
 	}
 	return "sets up a local shell command that runs whenever the watch matches", false
+}
+
+// WatchTargetSessionOwnerOnly reports whether a watch_source confirmation card routes matches to an explicit
+// target session (or carries an unparseable/smuggled payload) that must stay with the owner rather than a
+// supervisor or autonomous mode.
+func WatchTargetSessionOwnerOnly(ix proto.Interaction) (string, bool) {
+	raw := strings.TrimSpace(string(ix.ToolInput))
+	if raw == "" {
+		return "", false
+	}
+	const unreadable = "has watch rule details the server cannot read"
+	var card struct {
+		Watch           json.RawMessage `json:"watch"`
+		TargetMachineID json.RawMessage `json:"target_machine_id"`
+		TargetSessionID json.RawMessage `json:"target_session_id"`
+	}
+	if raw[0] != '{' || connector.HasRepeatedField(json.RawMessage(raw)) || json.Unmarshal([]byte(raw), &card) != nil {
+		return unreadable, true
+	}
+	for _, smuggled := range []json.RawMessage{card.TargetMachineID, card.TargetSessionID} {
+		if s := strings.TrimSpace(string(smuggled)); s != "" && s != "null" {
+			return unreadable, true
+		}
+	}
+	watch := strings.TrimSpace(string(card.Watch))
+	var fields struct {
+		TargetMachineID string `json:"target_machine_id"`
+		TargetSessionID string `json:"target_session_id"`
+	}
+	if watch == "" || watch[0] != '{' || connector.HasRepeatedField(json.RawMessage(watch)) || json.Unmarshal([]byte(watch), &fields) != nil {
+		return unreadable, true
+	}
+	if strings.TrimSpace(fields.TargetSessionID) != "" || strings.TrimSpace(fields.TargetMachineID) != "" {
+		return "routes matched external events to an explicit target session", false
+	}
+	return "", false
 }
 
 // PermissionClass classifies a node- or Codex-originated permission card that Approval

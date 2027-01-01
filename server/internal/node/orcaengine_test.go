@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -124,9 +125,8 @@ func TestOrcaEngineChangeIsToldToTheHub(t *testing.T) {
 		t.Errorf("told again with nothing changed: %d", len(got))
 	}
 
-	old := orcaEngineEvery
-	orcaEngineEvery = 20 * time.Millisecond
-	t.Cleanup(func() { orcaEngineEvery = old })
+	n.engRep.SetPollInterval(20 * time.Millisecond)
+	t.Cleanup(func() { n.engRep.SetPollInterval(0) })
 	wctx, stop := context.WithCancel(ctx)
 	watchDone := make(chan struct{})
 	go func() {
@@ -163,9 +163,9 @@ func TestOrcaStartRefusalNamesOrca(t *testing.T) {
 		status    map[string]any
 		reason    string
 	}{
-		{"not running", true, true, nil, engineNotRunning},
-		{"not installed", false, true, nil, engineNotInstalled},
-		{"incompatible", true, false, map[string]any{"runtimeProtocolVersion": 2}, engineIncompatible},
+		{"not running", true, true, nil, orca.EngineNotRunning},
+		{"not installed", false, true, nil, orca.EngineNotInstalled},
+		{"incompatible", true, false, map[string]any{"runtimeProtocolVersion": 2}, orca.EngineIncompatible},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, _, o, _, home := orcaNode(t)
@@ -206,30 +206,10 @@ func TestOrcaStartRefusalNamesOrca(t *testing.T) {
 	}
 }
 
-// node doctor's orca line: running (ok, with its version), installed and stopped or incompatible (warnings that say
-// what to do), and no line at all on a machine without Orca.
-func TestDoctorOrcaLine(t *testing.T) {
-	for _, tc := range []struct {
-		e      proto.Engine
-		status string
-		key    string
-	}{
-		{proto.Engine{ID: "orca", Available: true, Version: "1.4.277", State: proto.EngineRunning}, DoctorOK, "node-doctor.orca_ok"},
-		{proto.Engine{ID: "orca", State: proto.EngineStopped}, DoctorWarn, "node-doctor.orca_stopped"},
-		{proto.Engine{ID: "orca", Version: "1.4.100", State: proto.EngineIncompatible}, DoctorWarn, "node-doctor.orca_incompatible"},
-		{proto.Engine{ID: "orca", State: proto.EngineMissing}, "", ""},
-		{proto.Engine{ID: "orca"}, "", ""}, // a state this build does not know
-	} {
-		c, ok := checkOrcaIn(context.Background(), func(context.Context) proto.Engine { return tc.e }, i18n.En)
-		if tc.key == "" {
-			if ok {
-				t.Errorf("%+v: a line %+v for a machine without Orca", tc.e, c)
-			}
-			continue
-		}
-		want := i18n.T(i18n.En, tc.key, i18n.Args{"version": tc.e.Version})
-		if !ok || c.Name != "orca" || c.Status != tc.status || c.Detail != want || tc.status == DoctorWarn && c.Hint == "" {
-			t.Errorf("%+v: %+v, want %s %q", tc.e, c, tc.status, want)
-		}
-	}
+// withOrcaInstalled makes Orca installed (found, at version, "" for none) for one test, or not (TestMain's default).
+func withOrcaInstalled(t *testing.T, found bool, version string) {
+	t.Helper()
+	old := orcaInstalled
+	orcaInstalled = func() (bool, string) { return found, version }
+	t.Cleanup(func() { orcaInstalled = old })
 }

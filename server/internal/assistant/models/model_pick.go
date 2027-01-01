@@ -15,12 +15,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/keyqueue"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -70,7 +71,7 @@ func (p ModelPick) ProtoPick() *proto.ModelPick {
 // snapshot, every message) never wait on.
 type ModelPickBook struct {
 	// Serialize edits including discovery per conversation, not across the whole book.
-	edits  sessionexec.Queue
+	edits  keyqueue.Queue
 	mu     sync.Mutex
 	Write  sync.Mutex `json:"-"`
 	loaded bool
@@ -305,8 +306,17 @@ func (c *Component) CommitOriginalModelPick(ctx context.Context, sid string, cha
 	b.mu.Unlock()
 	old, had := cur[sid]
 	machine := PickMachine(ctx)
-	if had && machine != "" && !c.sameMachine(sid, machine, old.MachineID) {
+	if had && !c.pickMachineMatches(ctx, sid, machine, old.MachineID) {
+		if UnscopedReset(ctx) {
+			b.Write.Unlock()
+			return db.ErrConversationEpoch
+		}
 		old, had = ModelPick{}, false
+	}
+	// Carry the reset target through to the version write and pin cleanup,
+	// even when the pick predates machine IDs or only a pin remains.
+	if _, reset := ctx.Value(resetMachineKey{}).(string); reset && machine != "" {
+		old.MachineID = machine
 	}
 	p, changed := change(old, had)
 	if !changed {
@@ -514,7 +524,10 @@ func (s *Component) applyRelayDefault(ctx context.Context, machine, sid string, 
 	target, ok := strings.CutPrefix(b.Provider, "launcher.")
 	compatible := ok && target != "" && !proto.IsExternalLauncher(target) && !proto.IsExternalLauncher(c.Launcher)
 	if c.SourceKind == proto.SourceRuntime {
-		compatible = compatible && c.Launcher == target && (b.Model != "" || b.Effort != "")
+		if !dedicated && b.Model == "" && b.Effort == "" {
+			return nil // Ordinary relays have no runtime override to apply.
+		}
+		compatible = compatible && c.Launcher == target
 	} else if compatible {
 		err = s.OtherKindPick(ctx, machine, sid, target)
 		compatible = err == nil && !s.defaultLeaves(ctx, machine, c.Launcher, target)
@@ -763,7 +776,7 @@ func (c *Component) ApplyLogicalSegmentDefault(
 				machine: machine, sid: sid, exec: execMachine, purpose: purpose, engine: curEngine, checkEngine: checkEngine,
 				cur:     ModelPick{Launcher: curLauncher, Runtime: curRuntime, Channel: curChannel},
 				message: p, askedModel: askedModel, model: curModel, effort: curEffort, mode: curPermMode,
-				follows: follows && curModel == "",
+				byDefault: follows, follows: follows && curModel == "",
 			})
 			if err != nil {
 				return curLauncher, true, err
@@ -787,12 +800,16 @@ func (c *Component) ApplyLogicalSegmentDefault(
 	if mode, _ := p["permission_mode"].(string); mode == "" && curPermMode != "" {
 		p["permission_mode"] = curPermMode
 	}
+	keepEffort, _ := p["effort"].(string)
 	delete(p, "model")
 	if err := PreservePermissionMode(p, func() error { return c.ApplyModel(ctx, purpose, p) }); err != nil {
 		return launcher, true, err
 	}
 	if askedLauncher != "" {
-		c.KeepSendPick(ctx, machine, sid, askedLauncher, true, false, p)
+		c.KeepSendPick(ctx, machine, sid, askedLauncher, true, false, map[string]any{
+			"launcher": p["launcher"],
+			"effort":   keepEffort,
+		})
 	}
 	return launcher, true, nil
 }
@@ -811,21 +828,13 @@ func (c *Component) ResetLogicalPick(ctx context.Context, purpose string, follow
 	if _, known := c.StoredLaunchersKnown(ctx); !known {
 		return fallback // no telling which launcher is gone, nor which private profile the conversation is in
 	}
-	t := segmentTurn{machine: machine, exec: execMachine, purpose: purpose, engine: curEngine, cur: fallback, checkEngine: checkEngine}
+	t := segmentTurn{machine: machine, exec: execMachine, purpose: purpose, engine: curEngine, cur: fallback, checkEngine: checkEngine, byDefault: followsDefault}
 	removed := RemovedLauncherPrune(ctx)
 	if !followsDefault && !c.segmentLauncherRemoved(ctx, t) {
 		return fallback
 	}
-	name, err := c.settingDefault(ctx, purpose, execMachine)
-	switch {
-	case err == nil && name == curLauncher && name != "" && !removed && !proto.IsExternalLauncher(name):
-	case err == nil && c.resetTakes(ctx, t, name, followsDefault):
-	case removed && followsDefault:
-		b, err := c.DefaultOf(purpose).resolve(WithPoolMachine(ctx, execMachine))
-		if name, _ = strings.CutPrefix(b.Provider, "launcher."); err != nil || !c.resetTakes(ctx, t, name, followsDefault) {
-			return fallback
-		}
-	default:
+	name, _ := c.defaultFor(ctx, t, removed)
+	if name == "" {
 		return fallback
 	}
 	out := ModelPick{MachineID: machine, Launcher: name}
@@ -903,7 +912,8 @@ func (c *Component) ModelPickRefusal(ctx context.Context, machine, name string, 
 			return c.ownServiceErr(ctx, lang, l, machine)
 		}
 	}
-	d, hasDev := c.host.Device(ctx, machine)
+	liveCtx, _ := devicelist.LiveContext(ctx)
+	d, hasDev := c.host.Device(liveCtx, machine)
 	if hasDev && !d.Online {
 		return ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), apierr.ErrReconnecting)
 	}
@@ -952,7 +962,7 @@ func (c *Component) explicitLauncherRefusal(ctx context.Context, machine, name s
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	picker, known, err := c.PickerLaunchersKnown(cctx, machine, "")
+	picker, known, err := c.PickerLaunchersKnown(WithUnhidden(cctx, name), machine, "")
 	if err != nil || !known {
 		return nil
 	}
@@ -965,7 +975,8 @@ func (c *Component) explicitLauncherRefusal(ctx context.Context, machine, name s
 	if _, storedKnown := c.StoredLaunchersKnown(ctx); !storedKnown {
 		return nil
 	}
-	d, hasDev := c.host.Device(ctx, machine)
+	liveCtx, _ := devicelist.LiveContext(ctx)
+	d, hasDev := c.host.Device(liveCtx, machine)
 	if hasDev && !d.Online {
 		return nil // never claim launcher_missing while the node is offline or reconnecting
 	}
@@ -1577,7 +1588,9 @@ func (c *Component) FinishAndCheckSendModel(ctx context.Context, machine, sid, p
 // missing explicit launchers to structured model_not_offered / launcher_missing rpc.Errors.
 func (c *Component) ResolveAgentLaunch(ctx context.Context, req LaunchResolveReq, own StartPick) (assistantwire.ResolvedLaunchWire, error) {
 	if own.Launcher != "" && req.Draft.Channel == "" && req.Draft.Runtime == "" {
-		req.DeferUnhealthyKinds = []string{ErrKindNotInTerminal, ErrKindOther}
+		req.DeferUnhealthyKinds = []string{ErrKindNotInTerminal, ErrKindTerminalReview, ErrKindOther}
+	} else if req.explicitReviewTarget() {
+		req.DeferUnhealthyKinds = []string{ErrKindTerminalReview}
 	}
 	resolved, _, err := c.ResolveLaunch(WithPersonStart(ctx), req)
 	if err != nil {
@@ -1779,8 +1792,35 @@ func (c *Component) DropConversationPin(ctx context.Context, id string, dropped 
 	c.pickDroppedUnpin(ctx, id, dropped, had)
 }
 
+// Keep the original request separate from the machine resolved by routing.
+type resetMachineKey struct{}
+
+// A reset can also clear a legacy entry or one saved before a machine
+// merge. Without a logical root, sameMachine only compares the raw IDs.
+func (c *Component) pickMachineMatches(ctx context.Context, sid, machine, stored string) bool {
+	if machine == "" || c.sameMachine(sid, machine, stored) {
+		return true
+	}
+	if _, reset := ctx.Value(resetMachineKey{}).(string); !reset {
+		return false
+	}
+	if stored == "" {
+		return true
+	}
+	id := c.host.Canonical(machine)
+	return id != "" && id == c.host.Canonical(stored)
+}
+
+// UnscopedReset distinguishes a reset that relied on routing from edits that
+// explicitly name a machine, including automatic switches and follow-defaults.
+func UnscopedReset(ctx context.Context) bool {
+	machine, reset := ctx.Value(resetMachineKey{}).(string)
+	return reset && machine == ""
+}
+
 // ResetConversationPick uses logicalUpdatePick for active segments and releases any pin on the old pick.
 func (c *Component) ResetConversationPick(ctx context.Context, id string) error {
+	ctx = context.WithValue(ctx, resetMachineKey{}, PickMachine(ctx))
 	var dropped ModelPick
 	var had bool
 	if err := c.UpdateModelPick(ctx, id, func(p ModelPick, has bool) (*ModelPick, bool) {

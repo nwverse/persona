@@ -99,7 +99,7 @@ type Options struct {
 	isGuest func(ctx context.Context, machine, sessionID string) bool
 	// hidden reports a conversation the reading extension may not see (Service.extensionHidesConversation).
 	hidden func(ctx context.Context, c proto.Session) bool
-	// isArchived reports the manager's archive ledger (Service.isArchived), which can mark a conversation the
+	// isArchived reports the manager's archive ledger (conversation/archive), which can mark a conversation the
 	// node row does not carry as archived.
 	isArchived func(sessionID string) bool
 	// isDeleted reports the manager's logical-deletion ledger (Service.deletedConversation).
@@ -113,6 +113,10 @@ type Options struct {
 	// key for each direction leader; its value is the bound project slug, which
 	// may be empty.
 	placeFacts func(ctx context.Context, ids []string) (spaces, leaders map[string]string)
+	// spaceDomain resolves a non-main space slug to its configured memory domain
+	// (e.g. "work", "life", "health", "general", or "" when unset); ResolvedSpaceDomain
+	// turns unset named spaces into "work" and built-in health into "health". Nil omits space_domain.
+	spaceDomain func(ctx context.Context, space string) string
 	// logical resolves physical segments to their logical conversation; sameMachine recognizes an alias of
 	// the logical root's machine. A nil lookup means logical conversations are not configured.
 	logical     LogicalLookup
@@ -164,29 +168,97 @@ func (o Options) Places(facts func(ctx context.Context, ids []string) (spaces, l
 	return o
 }
 
+// ResolvedSpaceDomain returns the Hub-resolved wire space_domain for a non-main
+// space: "health" for the built-in health space, the explicitly configured
+// memory domain when set, and "work" for unset named spaces. Main ("") and
+// unrecognized non-empty domains return "" so space_domain is omitted.
+func ResolvedSpaceDomain(space, configured string) string {
+	sp := strings.ToLower(strings.TrimSpace(space))
+	if sp == "" {
+		return ""
+	}
+	if sp == "health" {
+		return "health"
+	}
+	dom := strings.ToLower(strings.TrimSpace(configured))
+	switch dom {
+	case "":
+		return "work"
+	case "work", "life", "health", "general":
+		return dom
+	default:
+		return ""
+	}
+}
+
+// ExplicitSpaceDomain returns the explicitly configured wire space_domain for a
+// non-main space (or "health" for built-in health), returning "" for unset
+// non-health spaces.
+func ExplicitSpaceDomain(space, configured string) string {
+	sp := strings.ToLower(strings.TrimSpace(space))
+	if sp == "" {
+		return ""
+	}
+	if sp == "health" {
+		return "health"
+	}
+	dom := strings.ToLower(strings.TrimSpace(configured))
+	switch dom {
+	case "work", "life", "health", "general":
+		return dom
+	default:
+		return ""
+	}
+}
+
+// SpaceDomain is o with the manager's space-domain resolver for non-main spaces.
+func (o Options) SpaceDomain(fn func(ctx context.Context, space string) string) Options {
+	o.spaceDomain = fn
+	return o
+}
+
 // applyPlaces asks once for the final page's ids, never for rows filtered out
 // by since/until or cut by offset/limit and never once per row.
 func (o *Options) applyPlaces(ctx context.Context, items []assistantwire.AssistantConversation) {
-	if o.placeFacts == nil || len(items) == 0 {
+	if len(items) == 0 {
 		return
 	}
-	ids := make([]string, len(items))
-	for i := range items {
-		ids[i] = items[i].ID
+	if o.placeFacts != nil {
+		ids := make([]string, len(items))
+		for i := range items {
+			ids[i] = items[i].ID
+		}
+		spaces, leaders := o.placeFacts(ctx, ids)
+		for i := range items {
+			e := &items[i]
+			if e.Main {
+				e.Space, e.SpaceDomain, e.Project = "", "", ""
+				continue
+			}
+			if space, ok := spaces[e.ID]; ok {
+				e.Space = space
+			}
+			if project, ok := leaders[e.ID]; ok {
+				e.Space, e.SpaceDomain, e.Project = "", "", project
+			}
+		}
 	}
-	spaces, leaders := o.placeFacts(ctx, ids)
+	if o.spaceDomain == nil {
+		return
+	}
+	domains := map[string]string{}
 	for i := range items {
 		e := &items[i]
-		if e.Main {
-			e.Space, e.Project = "", ""
+		if e.Main || e.Space == "" {
+			e.SpaceDomain = ""
 			continue
 		}
-		if space, ok := spaces[e.ID]; ok {
-			e.Space = space
+		dom, ok := domains[e.Space]
+		if !ok {
+			dom = ResolvedSpaceDomain(e.Space, o.spaceDomain(ctx, e.Space))
+			domains[e.Space] = dom
 		}
-		if project, ok := leaders[e.ID]; ok {
-			e.Space, e.Project = "", project
-		}
+		e.SpaceDomain = dom
 	}
 }
 
@@ -288,6 +360,7 @@ func (o Options) SessionPlaces(ctx context.Context, ids []wireids.SessionID) (as
 	if o.placeFacts != nil && len(roots) > 0 {
 		spaces, leaders = o.placeFacts(ctx, roots)
 	}
+	domains := map[string]string{}
 	for i := range out.Items {
 		if !usable[i] {
 			continue
@@ -344,11 +417,19 @@ func (o Options) SessionPlaces(ctx context.Context, ids []wireids.SessionID) (as
 		e.Found = true
 		switch {
 		case isMain:
-			e.Main, e.Space, e.Project = true, "", ""
+			e.Main, e.Space, e.SpaceDomain, e.Project = true, "", "", ""
 		case isLeader:
-			e.Space, e.Project = "", project
+			e.Space, e.SpaceDomain, e.Project = "", "", project
 		case spaceKnown:
 			e.Space = space
+			if space != "" && o.spaceDomain != nil {
+				dom, ok := domains[space]
+				if !ok {
+					dom = ResolvedSpaceDomain(space, o.spaceDomain(ctx, space))
+					domains[space] = dom
+				}
+				e.SpaceDomain = dom
+			}
 		}
 	}
 	return out, nil

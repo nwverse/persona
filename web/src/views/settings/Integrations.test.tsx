@@ -209,14 +209,14 @@ vi.mock("./ModelConfiguration", () => ({ ModelConfiguration: () => <div data-pag
 vi.mock("./KnowledgeSelection", () => ({ KnowledgeSelection: () => <div data-page="knowledge-selection" /> }));
 vi.mock("./TranslationSettings", () => ({ TranslationSettings: () => <div data-page="translation" /> }));
 vi.mock("./AssistantSettings", () => ({ AssistantSettings: () => <div data-page="persona" /> }));
-vi.mock("./SidebarPages", () => ({ SidebarPagesGroup: () => <div data-page="sidebar-pages" /> }));
+vi.mock("../settings-v2/AppearancePagesCard", () => ({ SidebarPagesGroup: () => <div data-page="sidebar-pages" /> }));
 vi.mock("./StartPage", () => ({ StartPageGroup: () => <div data-page="start-page" /> }));
 vi.mock("./AgentSettings", () => ({ AgentSettings: () => <div data-page="agent" /> }));
 vi.mock("./HubSettings", () => ({ HubSettings: () => <div data-page="hub" /> }));
-vi.mock("./AgentGroup", () => ({ AgentGroup: () => <div data-page="agent-group" /> }));
 vi.mock("../../lib/pwa", async (original) => ({ ...(await original<typeof import("../../lib/pwa")>()), useInstall: () => "installed" }));
 
 import { initI18n, t } from "../../i18n";
+import { IntegrationsPage } from "../settings-v2/category-pages";
 import type { Channel } from "../../lib/channels";
 import type { HubConnector } from "../../lib/connectors";
 import type { HubExtension } from "../../lib/extensions";
@@ -354,9 +354,16 @@ const json = (body: unknown, status = 200) =>
 let host: HTMLDivElement;
 let root: Root;
 
+// Preload the lazy Settings › Integrations page shell and its lazy child views outside the 5s per-test timeout
+// so cold parallel CI workers never time out mid-test and leave stale renders affecting subsequent tests.
 beforeAll(async () => {
   await initI18n("zh-Hans");
-});
+  await Promise.all([
+    IntegrationsPage.preload(),
+    import("./integrations/IntegrationsFlow"),
+    import("../subscriptions/SourcesUI"),
+  ]);
+}, 60_000);
 
 beforeEach(() => {
   state.phone = false;
@@ -1275,7 +1282,7 @@ describe("Integrations unified list view", () => {
       expect(host.textContent).toContain(t("settings-integrations.filter_channels"));
       expect(host.textContent).toContain(t("settings-integrations.filter_data"));
       expect(host.textContent).toContain(t("settings-integrations.filter_tools"));
-      expect(host.textContent).toContain(t("settings-integrations.hide_unconfigured"));
+      expect(host.textContent).toContain(t("settings-integrations.status_filter_all"));
       expect(host.textContent).toContain(t("settings-integrations.layout_flat"));
       expect(host.textContent).toContain(t("settings-integrations.layout_grouped"));
       const desktopMarket = host.querySelector<HTMLButtonElement>('[data-testid="integrations-market-entry"]')!;
@@ -2101,7 +2108,7 @@ describe("assistant isolation across integration routes", () => {
     const fetcher = vi.mocked(fetch);
     await act(async () => root.render(show(null)));
     await flush();
-    expect(headersFor("/plugins", "GET")).toEqual(["work"]);
+    expect(headersFor("/extensions", "GET")).toEqual(["work"]);
     expect(headersFor("/channels", "GET")).toEqual(["work"]);
     expect(headersFor("/connectors", "GET")).toEqual(["work"]);
     expect(headersFor("/subscriptions", "GET")).toEqual(["work"]);
@@ -2110,7 +2117,7 @@ describe("assistant isolation across integration routes", () => {
     fetcher.mockClear();
     await act(async () => root.render(show("ext:larkx@assistant")));
     await flush();
-    expect(headersFor("/plugins", "GET")).toEqual(["assistant"]);
+    expect(headersFor("/extensions", "GET")).toEqual(["assistant"]);
     expect(headersFor("/channels", "GET")).toEqual(["assistant"]);
     expect(headersFor("/connectors", "GET")).toEqual(["assistant"]);
   });
@@ -2461,17 +2468,26 @@ describe("Track 1 PR 1 homepage redesign & navigation closure (#18332)", () => {
     expect(setupRow).not.toBeNull();
     expect(setupRow.dataset.integrationGroupKey).toBe("off_and_builtin");
 
-    // Default Hide unconfigured = false (shows all 5: active-chat, apps, mail, github, setup-tool).
-    const hideToggle = () => host.querySelector<HTMLButtonElement>("[data-integrations-hide-unconfigured]")!;
-    expect(hideToggle().getAttribute("aria-checked")).toBe("false");
+    const statusSelect = () => host.querySelector<HTMLButtonElement>("[data-integrations-status-select]")!;
+    const pickStatus = async (label: string) => {
+      await act(async () => statusSelect().click());
+      const option = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((b) =>
+        b.textContent?.includes(label),
+      )!;
+      expect(option, `status option ${label}`).toBeDefined();
+      await act(async () => option.click());
+    };
+
+    // Default status filter = "all" (shows all 5: active-chat, apps, mail, github, setup-tool).
+    expect(statusSelect().dataset.value).toBe("all");
     expect(host.querySelector('[data-integration-filter="all"]')?.textContent).toContain("5");
     expect(host.querySelector('[data-integration-filter="channels"]')?.textContent).toContain("2");
     expect(host.querySelector('[data-integration-filter="data"]')?.textContent).toContain("2");
     expect(host.querySelector('[data-integration-filter="tools"]')?.textContent).toContain("1");
 
-    // Turn ON Hide unconfigured: hides mail, github, setup-tool; keeps active-chat + system Persona Apps; updates counts in real time.
-    await act(async () => hideToggle().click());
-    expect(hideToggle().getAttribute("aria-checked")).toBe("true");
+    // Switch status dropdown to Configured: hides mail, github, setup-tool; keeps active-chat + system Persona Apps; updates counts in real time.
+    await pickStatus(t("settings-integrations.status_filter_configured"));
+    expect(statusSelect().dataset.value).toBe("configured");
     expect(localStorage.getItem("persona.integrations.hideUnconfigured")).toBe("1");
     expect([...host.querySelectorAll<HTMLButtonElement>("[data-integration-row]")].map((r) => r.dataset.integrationId)).toEqual(["active-chat", "apps"]);
     expect(host.querySelector('[data-integration-filter="all"]')?.textContent).toContain("2");
@@ -2479,25 +2495,40 @@ describe("Track 1 PR 1 homepage redesign & navigation closure (#18332)", () => {
     expect(host.querySelector('[data-integration-filter="data"]')?.textContent).toContain("0");
     expect(host.querySelector('[data-integration-filter="tools"]')?.textContent).toContain("0");
 
-    // Clicking "Tools & appearance" (0 configured, 1 unconfigured hidden) shows dedicated hidden empty state with one-click recovery CTA.
+    // Clicking "Tools & appearance" (0 configured, 1 unconfigured hidden) shows dedicated empty state with one-click recovery CTA back to All statuses.
     await act(async () => host.querySelector<HTMLButtonElement>('[data-integration-filter="tools"]')!.click());
     const empty = host.querySelector<HTMLElement>("[data-integrations-empty]")!;
     expect(empty).not.toBeNull();
     expect(empty.textContent).toContain(t("settings-integrations.empty_hidden_title"));
     const restoreBtn = [...empty.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes(t("settings-integrations.show_unconfigured")),
+      b.textContent?.includes(t("settings-integrations.show_all_statuses")),
     )!;
     expect(restoreBtn).not.toBeNull();
     await act(async () => restoreBtn.click());
-    expect(hideToggle().getAttribute("aria-checked")).toBe("false");
+    expect(statusSelect().dataset.value).toBe("all");
     expect(localStorage.getItem("persona.integrations.hideUnconfigured")).toBeNull();
     expect([...host.querySelectorAll<HTMLButtonElement>("[data-integration-row]")].map((r) => r.dataset.integrationId)).toEqual(["setup-tool"]);
 
-    // Persisted Hide unconfigured survives unmount/remount.
-    await act(async () => hideToggle().click());
+    // Switch to Not set up ("unconfigured"): shows only unconfigured items; on "channels" (all configured) shows dedicated unconfigured empty state.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-integration-filter="all"]')!.click());
+    await pickStatus(t("settings-integrations.status_filter_unconfigured"));
+    expect(statusSelect().dataset.value).toBe("unconfigured");
+    expect(localStorage.getItem("persona.integrations.hideUnconfigured")).toBeNull();
+    expect([...host.querySelectorAll<HTMLButtonElement>("[data-integration-row]")].map((r) => r.dataset.integrationId)).toEqual(["mail", "github", "setup-tool"]);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-integration-filter="channels"]')!.click());
+    const emptyUnconfigured = host.querySelector<HTMLElement>("[data-integrations-empty]")!;
+    expect(emptyUnconfigured.textContent).toContain(t("settings-integrations.empty_unconfigured_title"));
+    const restoreFromUnconfigured = [...emptyUnconfigured.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes(t("settings-integrations.show_all_statuses")),
+    )!;
+    await act(async () => restoreFromUnconfigured.click());
+    expect(statusSelect().dataset.value).toBe("all");
+
+    // Persisted Configured preference survives unmount/remount via persona.integrations.hideUnconfigured=1.
+    await pickStatus(t("settings-integrations.status_filter_configured"));
     await act(async () => root.render(null));
     await render(parseRoute(null));
-    expect(hideToggle().getAttribute("aria-checked")).toBe("true");
+    expect(statusSelect().dataset.value).toBe("configured");
     expect([...host.querySelectorAll<HTMLButtonElement>("[data-integration-row]")].map((r) => r.dataset.integrationId)).toEqual(["active-chat", "apps"]);
   });
 
@@ -2605,9 +2636,13 @@ describe("Track 1 PR 1 homepage redesign & navigation closure (#18332)", () => {
     expect(host.querySelector("[data-integrations-split]")).not.toBeNull();
     expect(host.querySelector('[data-mock-integration-detail][data-id="setup-tool"]')).not.toBeNull();
 
-    // Anti-jump-close: enabling Hide unconfigured removes setup-tool from the left list,
+    // Anti-jump-close: filtering to Configured removes setup-tool from the left list,
     // but the open detail pane on the right stays mounted!
-    await act(async () => host.querySelector<HTMLButtonElement>("[data-integrations-hide-unconfigured]")!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-integrations-status-select]")!.click());
+    const configuredOpt = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((b) =>
+      b.textContent?.includes(t("settings-integrations.status_filter_configured")),
+    )!;
+    await act(async () => configuredOpt.click());
     expect(host.querySelector('[data-integrations-list] [data-integration-id="setup-tool"]')).toBeNull();
     expect(host.querySelector('[data-mock-integration-detail][data-id="setup-tool"]')).not.toBeNull();
 
@@ -2645,7 +2680,7 @@ describe("Track 1 PR 1 homepage redesign & navigation closure (#18332)", () => {
     expect(host.querySelector("[data-mock-integration-detail]")).toBeNull();
     expect(currentRoute.view).toEqual({ kind: "list" });
     expect(currentRoute.filter).toBe("channels");
-    expect(host.querySelector<HTMLButtonElement>("[data-integrations-hide-unconfigured]")?.getAttribute("aria-checked")).toBe("true");
+    expect(host.querySelector<HTMLButtonElement>("[data-integrations-status-select]")?.dataset.value).toBe("configured");
 
     // Re-open a visible row and close via the explicit Close button (onClose).
     await act(async () => host.querySelector<HTMLButtonElement>('[data-integration-id="larkx"]')!.click());
@@ -3072,5 +3107,197 @@ describe("Integrations starter pack lazy discovery", () => {
     await flush();
     expect(host.querySelector('[data-testid="starter-pack-card"]')).toBeNull();
     expect(host.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("renders StarterPackCard on a fresh capabilities_catalog_v1 hub with zero installed extensions", async () => {
+    setPairedToken("tok-fresh-cap");
+    state.features = ["extensions", "extension_manager", "extension_market_spec", "modules"];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL) => {
+      const path = new URL(String(input), location.origin).pathname;
+      if (path === "/api/v1/managers") {
+        return new Response(JSON.stringify({
+          default: "assistant",
+          managers: [{ id: "assistant", name: "助手", online: true, builtin: true, capabilities_catalog_v1: true }],
+        }));
+      }
+      if (path === "/api/v1/assistant/capabilities") {
+        return new Response(JSON.stringify({ items: [], categories: [], total: 0 }));
+      }
+      if (path === "/api/v1/extensions/-/markets" || path === "/api/v1/plugins/-/markets") {
+        return new Response(JSON.stringify({ markets: fullCatalogBody.markets }));
+      }
+      if (path === "/api/v1/extensions/-/catalog" || path === "/api/v1/plugins/-/catalog") {
+        return new Response(JSON.stringify(fullCatalogBody));
+      }
+      return new Response(JSON.stringify({}));
+    }));
+    const onOpen = vi.fn();
+    await act(async () => root.render(show(null, { onOpen })));
+    await flush();
+
+    expect(host.querySelector('[data-testid="starter-pack-card"]')).not.toBeNull();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="starter-pack-preview"]')!.click());
+    expect(onOpen).toHaveBeenCalledWith(
+      expect.objectContaining({ view: { kind: "item", market: "official", id: "essentials-pack" } }),
+      undefined,
+    );
+  });
+
+  it("redirects a missing capability detail (404) to its official marketplace install page", async () => {
+    setPairedToken("tok-missing-cap");
+    state.features = ["extensions", "extension_manager", "extension_market_spec", "modules"];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL) => {
+      const path = new URL(String(input), location.origin).pathname;
+      if (path === "/api/v1/managers") {
+        return new Response(JSON.stringify({
+          default: "assistant",
+          managers: [{ id: "assistant", name: "助手", online: true, builtin: true, capabilities_catalog_v1: true }],
+        }));
+      }
+      if (path === "/api/v1/assistant/capabilities") {
+        return new Response(JSON.stringify({ items: [], categories: [], total: 0 }));
+      }
+      if (path === "/api/v1/assistant/capabilities/connector/github") {
+        return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+      }
+      if (path === "/api/v1/extensions/-/markets" || path === "/api/v1/plugins/-/markets") {
+        return new Response(JSON.stringify({ markets: fullCatalogBody.markets }));
+      }
+      if (path === "/api/v1/extensions/-/catalog" || path === "/api/v1/plugins/-/catalog") {
+        return new Response(JSON.stringify({
+          ...fullCatalogBody,
+          extensions: [
+            { market: "official", market_name: "Official extensions", id: "github", name: "GitHub", version: "0.8.0" },
+          ],
+        }));
+      }
+      return new Response(JSON.stringify({}));
+    }));
+    const onOpen = vi.fn();
+    await act(async () => root.render(show("builtin:github", { onOpen })));
+    await flush();
+
+    expect(onOpen).toHaveBeenCalledWith(
+      expect.objectContaining({ view: { kind: "item", market: "official", id: "github" } }),
+      "replace",
+    );
+  });
+
+  it("redirects a missing extension in legacy catalog mode to its official marketplace install page", async () => {
+    setPairedToken("tok-legacy-missing");
+    state.features = ["extensions", "extension_manager", "extension_market_spec", "connectors"];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL) => {
+      const path = new URL(String(input), location.origin).pathname;
+      if (path === "/api/v1/managers") {
+        return new Response(JSON.stringify({
+          default: "assistant",
+          managers: [{ id: "assistant", name: "助手", online: true, builtin: true }],
+        }));
+      }
+      if (path === "/api/v1/extensions" || path === "/api/v1/plugins") {
+        return new Response(JSON.stringify({ extensions: [], markets: true }));
+      }
+      if (path === "/api/v1/connectors") {
+        return new Response(JSON.stringify({ connectors: [] }));
+      }
+      if (path === "/api/v1/auth/tokens") {
+        return new Response(JSON.stringify({ current: "", tokens: [] }));
+      }
+      if (path === "/api/v1/extensions/-/catalog" || path === "/api/v1/plugins/-/catalog") {
+        return new Response(JSON.stringify({
+          ...fullCatalogBody,
+          extensions: [
+            { market: "official", market_name: "Official extensions", id: "knowledge-history", name: "Chat history import", version: "1.0.0" },
+          ],
+        }));
+      }
+      return new Response(JSON.stringify({}));
+    }));
+
+    const onOpen = vi.fn();
+    await act(async () => root.render(show("knowledge-history", { onOpen })));
+    await flush();
+
+    expect(onOpen).toHaveBeenCalledWith(
+      expect.objectContaining({ view: { kind: "item", market: "official", id: "knowledge-history" } }),
+      "replace",
+    );
+  });
+
+  it("does not misclassify a failed legacy catalog read as missing", async () => {
+    setPairedToken("tok-legacy-err");
+    state.features = ["extensions", "extension_manager", "extension_market_spec", "connectors"];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL) => {
+      const path = new URL(String(input), location.origin).pathname;
+      if (path === "/api/v1/managers") {
+        return new Response(JSON.stringify({
+          default: "assistant",
+          managers: [{ id: "assistant", name: "助手", online: true, builtin: true }],
+        }));
+      }
+      if (path === "/api/v1/extensions" || path === "/api/v1/plugins") {
+        return new Response(JSON.stringify({ error: "boom" }), { status: 500 });
+      }
+      if (path === "/api/v1/connectors") {
+        return new Response(JSON.stringify({ connectors: [] }));
+      }
+      if (path === "/api/v1/auth/tokens") {
+        return new Response(JSON.stringify({ current: "", tokens: [] }));
+      }
+      return new Response(JSON.stringify({}));
+    }));
+
+    const onOpen = vi.fn();
+    await act(async () => root.render(show("knowledge-history", { onOpen })));
+    await flush();
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it("preserves the target assistant manager when redirecting a cross-assistant missing connector", async () => {
+    setPairedToken("tok-cross-missing");
+    state.features = ["extensions", "extension_manager", "extension_market_spec", "modules"];
+    const catalogManagers: Array<string | null> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input), location.origin);
+      const path = url.pathname;
+      const mgr = new Headers(init?.headers).get("X-Persona-Manager");
+      if (path === "/api/v1/managers") {
+        return new Response(JSON.stringify({
+          default: "assistant",
+          managers: [
+            { id: "assistant", name: "助手", online: true, builtin: true, capabilities_catalog_v1: true },
+            { id: "work", name: "工作", online: true, builtin: false, capabilities_catalog_v1: true },
+          ],
+        }));
+      }
+      if (path === "/api/v1/assistant/capabilities") {
+        return new Response(JSON.stringify({ items: [], categories: [], total: 0 }));
+      }
+      if (path === "/api/v1/assistant/capabilities/connector/github") {
+        return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+      }
+      if (path === "/api/v1/extensions/-/catalog" || path === "/api/v1/plugins/-/catalog") {
+        catalogManagers.push(mgr);
+        return new Response(JSON.stringify({
+          ...fullCatalogBody,
+          extensions: [
+            { market: "official", market_name: "Official extensions", id: "github", name: "GitHub", version: "0.8.0" },
+          ],
+        }));
+      }
+      return new Response(JSON.stringify({}));
+    }));
+    const onOpen = vi.fn();
+    await act(async () => root.render(show("connector:github@work", { onOpen })));
+    await flush();
+
+    expect(catalogManagers).toEqual(["work"]);
+    expect(onOpen).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: { kind: "owned", manager: "work" },
+        view: { kind: "item", market: "official", id: "github" },
+      }),
+      "replace",
+    );
   });
 });

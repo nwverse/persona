@@ -6,11 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	record0 "github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -18,18 +25,18 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func externalReviewItem() assistant.InboxItem {
+func externalReviewItem() record.InboxItem {
 	now := time.Now().UTC()
-	return assistant.InboxItem{
+	return record.InboxItem{
 		ID: "request", Source: "push", Kind: assistant.KindDM, Last: "one", UpdatedAt: now, StartedAt: now,
-		Tier: assistant.TierFYI, TriagedAt: "one", ExternalRouteOf: "one", ExternalAsked: "event", ExternalReviewGen: 7,
-		Handling: &assistant.InboxHandling{Owner: assistant.HandlingOwner, State: assistant.HandlingLooking, Since: &now},
+		Tier: record.TierFYI, TriagedAt: "one", ExternalRouteOf: "one", ExternalAsked: "event", ExternalReviewGen: 7,
+		Handling: &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, Since: &now},
 		ExternalReview: &w.InboxExternalReview{SessionRef: w.SessionRef{SessionID: "work", MachineID: "server"},
 			SourceCursor: "one", EventKey: "event", Generation: 7, DeadlineAt: now.Add(time.Minute)},
 	}
 }
 
-func reviewService(t *testing.T, it assistant.InboxItem) (*assistant.Service, *failingReconcileStore) {
+func reviewService(t *testing.T, it record.InboxItem) (*assistant.Service, *failingReconcileStore) {
 	t.Helper()
 	raw, err := json.Marshal(it)
 	if err != nil {
@@ -64,17 +71,17 @@ func TestExternalSupervisorDecisions(t *testing.T) {
 				t.Fatalf("server review leaked or item missing: %s", raw)
 			}
 			args := map[string]any{"item": it.ID, "processing_turn": inboxreconcile.ReviewTurn(it.ExternalReview), "summary": "The requested change shipped."}
-			wantTier := assistant.TierAction
+			wantTier := record.TierAction
 			switch action {
 			case "done", "fyi", "handback", "failed save":
 				args["kind"], args["outcome"], args["text"] = "conclusion", "done", "Resolved"
-				wantTier = assistant.TierFYI
+				wantTier = record.TierFYI
 				if action == "fyi" {
 					args["outcome"] = "fyi"
 				}
 				if action == "handback" {
 					args["handback"] = true
-					wantTier = assistant.TierAction
+					wantTier = record.TierAction
 				}
 			case "reply", "todo":
 				args["kind"], args["text"] = action, "Check the release"
@@ -99,7 +106,7 @@ func TestExternalSupervisorDecisions(t *testing.T) {
 				t.Fatalf("closed=%t tier=%q gen=%d review=%+v recap=%q reason=%q", got.DoneAt != nil, got.Tier, got.ExternalReviewGen, got.ExternalReview, got.Recap, got.Reason)
 			}
 			if action == "follow" {
-				if got.Handling == nil || got.Handling.State != assistant.HandlingWaiting {
+				if got.Handling == nil || got.Handling.State != record.HandlingWaiting {
 					t.Fatalf("lost follow: %+v", got.Handling)
 				}
 			} else if got.Handling != nil {
@@ -254,7 +261,7 @@ func TestExternalReviewDoesNotFileOnSourceRead(t *testing.T) {
 			if got.DoneAt != nil || (got.ExternalReview == nil) != (mode == "next") || (mode == "next" && got.ExternalReviewGen != it.ExternalReviewGen+1) {
 				t.Fatalf("unexpected read or cursor transition: closed=%v review=%+v gen=%d", got.DoneAt, got.ExternalReview, got.ExternalReviewGen)
 			}
-			if mode == "OK" && (got.OwnerResponse == nil || got.Reason == "" || got.Tier != assistant.TierAction) {
+			if mode == "OK" && (got.OwnerResponse == nil || got.Reason == "" || got.Tier != record.TierAction) {
 				t.Fatalf("owner reaction lost: %+v tier=%q reason=%q", got.OwnerResponse, got.Tier, got.Reason)
 			}
 		})
@@ -265,7 +272,7 @@ func TestExternalHandoffCannotConcludeProtectedReviewAfterTimeout(t *testing.T) 
 	for _, urgent := range []bool{false, true} {
 		it := externalReviewItem()
 		it.ExternalReview, it.Handling = nil, nil
-		it.Tier, it.Urgent = assistant.TierAction, urgent
+		it.Tier, it.Urgent = record.TierAction, urgent
 		if !urgent {
 			it.OwnerResponse = &connectorwire.OwnerResponse{Kind: connectorwire.OwnerResponseReaction, Reaction: "OK", Position: "ack"}
 		}
@@ -285,7 +292,7 @@ func TestExternalReviewRejectsHistoricalHandoff(t *testing.T) {
 				it := externalReviewItem()
 				it.Handoffs = []assistant.InboxHandoff{{SessionID: "work", MachineID: "server"}}
 				if end == "timeout" {
-					it.ExternalReview, it.Handling, it.Tier = nil, nil, assistant.TierAction
+					it.ExternalReview, it.Handling, it.Tier = nil, nil, record.TierAction
 					it.ExternalReviewGen++
 				}
 				s, st := reviewService(t, it)
@@ -300,7 +307,7 @@ func TestExternalReviewRejectsHistoricalHandoff(t *testing.T) {
 					t.Fatal("a historical handoff bypassed the review")
 				}
 				got := readStoredInboxItem(t, st, it.ID)
-				if got.DoneAt != nil || got.Tier != assistant.TierAction || got.Summary == args["summary"] {
+				if got.DoneAt != nil || got.Tier != record.TierAction || got.Summary == args["summary"] {
 					t.Fatalf("stale decision changed the item: %+v", got)
 				}
 			})
@@ -321,7 +328,7 @@ func TestExternalReviewOwnerTakesOver(t *testing.T) {
 			s, st := reviewService(t, it)
 			raw, _ := json.Marshal(other)
 			st.items[other.ID] = raw
-			items := []assistant.InboxItem{it, other}
+			items := []record.InboxItem{it, other}
 			switch action {
 			case "merge":
 				slotRequest(t, s, "merge", `{"items":[{"id":"request"},{"id":"other"}]}`)
@@ -355,7 +362,7 @@ func TestExternalReviewFollowReclaimedAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := readStoredInboxItem(t, st, it.ID)
-		if got.Agent != nil || got.Follow == nil || got.Follow.CheckAt == nil || got.Handling.State != assistant.HandlingWaiting || got.Urgent != urgent {
+		if got.Agent != nil || got.Follow == nil || got.Follow.CheckAt == nil || got.Handling.State != record.HandlingWaiting || got.Urgent != urgent {
 			t.Fatalf("unexpected waiting item: %+v", got)
 		}
 		due := time.Now().Add(-time.Second)
@@ -371,7 +378,7 @@ func TestExternalReviewFollowReclaimedAfterRestart(t *testing.T) {
 		waitUntil(t, 4*time.Second, "owner follow-up due", func() bool {
 			row := readStoredInboxItem(t, st, it.ID)
 			return row.Follow != nil && row.Follow.CheckAt == nil && row.Follow.Due && row.Handling != nil &&
-				row.Handling.State == assistant.HandlingDone && row.Tier == assistant.TierAction && row.DoneAt == nil
+				row.Handling.State == record.HandlingDone && row.Tier == record.TierAction && row.DoneAt == nil
 		})
 	}
 }
@@ -397,7 +404,7 @@ func TestExternalReviewNewHandoffAfterScreening(t *testing.T) {
 			it := externalReviewItem()
 			it.Handoffs = []assistant.InboxHandoff{{MachineID: "server", SessionID: "work", Op: oldOp, At: it.StartedAt.Add(-time.Minute)}}
 			if event != "handback" {
-				it.ExternalReview, it.Handling, it.Tier = nil, nil, assistant.TierAction
+				it.ExternalReview, it.Handling, it.Tier = nil, nil, record0.TierAction
 				it.ExternalReviewGen++
 			}
 			switch event {
@@ -443,7 +450,7 @@ func TestExternalReviewNewHandoffAfterScreening(t *testing.T) {
 				if err := submitReview(t, s, "work", map[string]any{"item": it.ID, "kind": "reply", "text": "Checking now"}); err != nil {
 					t.Fatalf("fresh handoff could not suggest a reply: %v", err)
 				}
-				if g := readStoredInboxItem(t, st, it.ID).Suggestion; g == nil || g.Kind != assistant.SuggestReply || g.Conversation == nil || g.Conversation.SessionID != "work" {
+				if g := readStoredInboxItem(t, st, it.ID).Suggestion; g == nil || g.Kind != record0.SuggestReply || g.Conversation == nil || g.Conversation.SessionID != "work" {
 					t.Fatalf("missing reply owner: %+v", g)
 				}
 				slotRequest(t, s, it.ID+"/suggestion", `{"action":"instruct","version":1,"text":"Ask for a time"}`)
@@ -485,7 +492,7 @@ func TestExternalReviewHandoffReuseAndHistory(t *testing.T) {
 func TestExternalReviewQueuedHandoffRetryKeepsGeneration(t *testing.T) {
 	it := externalReviewItem()
 	it.ExternalReview, it.Handling = nil, nil
-	it.Tier = assistant.TierAction
+	it.Tier = record.TierAction
 	raw, err := json.Marshal(it)
 	if err != nil {
 		t.Fatal(err)
@@ -595,10 +602,10 @@ func TestExternalReviewLegacyQueuedHandoffFailsClosed(t *testing.T) {
 
 func TestExternalReviewSuggestHandoffConfirmationAllowsWriteBack(t *testing.T) {
 	it := externalReviewItem()
-	it.ExternalReview, it.Handling = nil, &assistant.InboxHandling{Owner: assistant.HandlingOwner, State: assistant.HandlingLooking}
+	it.ExternalReview, it.Handling = nil, &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking}
 	it.ExternalReviewGen = 7
 	it.Handoffs = []assistant.InboxHandoff{{MachineID: "server", SessionID: "work", At: time.Now().Add(-time.Minute), ReviewGeneration: 6}}
-	it.Agent = &assistant.InboxAgent{State: assistant.AgentRunning, MachineID: "server", SessionID: "processing", ProcessingTurn: "turn"}
+	it.Agent = &record.InboxAgent{State: record.AgentRunning, MachineID: "server", SessionID: "processing", ProcessingTurn: "turn"}
 	raw, err := json.Marshal(it)
 	if err != nil {
 		t.Fatal(err)
@@ -623,4 +630,341 @@ func TestExternalReviewSuggestHandoffConfirmationAllowsWriteBack(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("new confirmed handoff could not write back: %+v", res)
 	}
+}
+
+type classifyReviewStore struct {
+	*failingReconcileStore
+	extMu  sync.Mutex
+	ref    w.ExternalRef
+	work   []w.ExternalInboxWork
+	done   map[string]bool
+	config w.ExternalRoutingConfiguration
+	feed   map[string]db.FeedRow
+}
+
+func newClassifyReviewStore(st *failingReconcileStore, ref w.ExternalRef, targetID w.ExternalTargetID, policy w.ExternalPolicy) *classifyReviewStore {
+	return &classifyReviewStore{
+		failingReconcileStore: st,
+		ref:                   ref,
+		done:                  map[string]bool{},
+		feed:                  map[string]db.FeedRow{},
+		config: w.ExternalRoutingConfiguration{
+			Lookup: w.ExternalBindingLookup{
+				Path: []w.ExternalRef{ref},
+				Matches: []w.ExternalBindingMatch{{
+					ExternalRef: ref,
+					TargetKind:  w.ExternalTargetDirection,
+					TargetID:    targetID,
+					Source:      "explicit",
+					BindingID:   "bind-1",
+				}},
+			},
+			Bindings: []w.ExternalBinding{{
+				ID:          "bind-1",
+				ExternalRef: ref,
+				TargetKind:  w.ExternalTargetDirection,
+				TargetID:    targetID,
+				Policy:      policy,
+			}},
+		},
+	}
+}
+
+func (s *classifyReviewStore) ConfiguredExternalRefs(_ context.Context, refs []w.ExternalRef) ([]w.ExternalRef, error) {
+	return refs, nil
+}
+func (s *classifyReviewStore) ExternalInboxCaptureRefs(_ context.Context, refs []w.ExternalRef) ([]w.ExternalRef, []w.ExternalRef, error) {
+	return refs, nil, nil
+}
+func (s *classifyReviewStore) ExternalRoutingConfiguration(_ context.Context, _ []w.ExternalRef) (w.ExternalRoutingConfiguration, error) {
+	return s.config, nil
+}
+func (s *classifyReviewStore) HasExternalWatchHit(context.Context, w.ExternalWatchID, string) (bool, error) {
+	return false, nil
+}
+func (s *classifyReviewStore) ClaimExternalWatchHit(context.Context, w.ExternalWatchID, string, time.Time) (w.ExternalWatch, bool, error) {
+	return w.ExternalWatch{}, false, nil
+}
+func (s *classifyReviewStore) ReleaseExternalWatchHit(context.Context, w.ExternalWatchID, string, time.Time) error {
+	return nil
+}
+func (s *classifyReviewStore) SaveExternalInboxItems(_ context.Context, rows []db.InboxRow, events []w.ExternalInboxEvent, now time.Time) error {
+	for _, r := range rows {
+		if err := s.PutInboxItem(context.Background(), r.ID, r.Data, r.UpdatedAt, r.DoneAt); err != nil {
+			return err
+		}
+	}
+	s.extMu.Lock()
+	for _, ev := range events {
+		s.work = append(s.work, w.ExternalInboxWork{ExternalInboxEvent: ev, ReceivedAt: now})
+	}
+	s.extMu.Unlock()
+	return nil
+}
+func (s *classifyReviewStore) ClaimLegacyExternalInbox(context.Context, []w.ExternalInboxEvent, string, time.Time) (bool, error) {
+	return false, nil
+}
+func (s *classifyReviewStore) LoadExternalInboxItem(_ context.Context, id w.ExternalInboxItemID) (json.RawMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.items[string(id)], nil
+}
+func (s *classifyReviewStore) ReadyExternalInboxEvents(_ context.Context, _ time.Time, limit int) ([]w.ExternalInboxWork, error) {
+	s.extMu.Lock()
+	defer s.extMu.Unlock()
+	var out []w.ExternalInboxWork
+	for _, wk := range s.work {
+		if s.done[wk.Key] {
+			continue
+		}
+		out = append(out, wk)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+func (s *classifyReviewStore) AcquireExternalInboxSweepLease(_ context.Context, _ string, _ time.Duration) (*db.ManagerBackgroundLease, error) {
+	return &db.ManagerBackgroundLease{}, nil
+}
+func (s *classifyReviewStore) RenewExternalInboxSweepLease(context.Context, *db.ManagerBackgroundLease, time.Duration) error {
+	return nil
+}
+func (s *classifyReviewStore) ReleaseExternalInboxSweepLease(context.Context, *db.ManagerBackgroundLease) error {
+	return nil
+}
+func (s *classifyReviewStore) SaveExternalInboxProgress(_ context.Context, key string, _ time.Time, plan *w.ExternalInboxPlan, done bool) error {
+	s.extMu.Lock()
+	defer s.extMu.Unlock()
+	if done {
+		s.done[key] = true
+	}
+	for i := range s.work {
+		if s.work[i].Key == key && plan != nil {
+			cp := *plan
+			s.work[i].Plan = &cp
+		}
+	}
+	return nil
+}
+func (s *classifyReviewStore) RecentExternalInboxOwners(context.Context, w.ExternalRef, string) ([]w.ExternalInboxDelivery, error) {
+	return nil, nil
+}
+func (s *classifyReviewStore) AppendFeed(_ context.Context, row db.FeedRow) error {
+	s.extMu.Lock()
+	defer s.extMu.Unlock()
+	s.feed[row.ID] = row
+	return nil
+}
+func (s *classifyReviewStore) FeedItem(_ context.Context, id string) (*db.FeedRow, error) {
+	s.extMu.Lock()
+	defer s.extMu.Unlock()
+	if row, ok := s.feed[id]; ok {
+		cp := row
+		return &cp, nil
+	}
+	return nil, nil
+}
+
+func newIgnoreTriageModels(t *testing.T) w.HubModels {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		payload, _ := json.Marshal(map[string]any{
+			"content": []map[string]any{{"type": "text", "text": `{"results":[{"disposition":"ignore"}]}`}},
+		})
+		rw.Header().Set("Content-Type", "application/json")
+		_, _ = rw.Write(payload)
+	}))
+	t.Cleanup(srv.Close)
+	keyFile := filepath.Join(t.TempDir(), "triage.key")
+	if err := os.WriteFile(keyFile, []byte("synthetic-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return w.HubModels{
+		AI: aiwire.Config{BaseURL: srv.URL, APIKeyFile: keyFile, Model: "synthetic-model"},
+	}
+}
+
+func TestExternalReviewPreReviewHandoffStaysBlockedAfterClassify(t *testing.T) {
+	const (
+		oldOp = "10000000-0000-4000-8000-000000000051"
+		newOp = "10000000-0000-4000-8000-000000000052"
+	)
+	ref := w.ExternalRef{Provider: "push", Container: w.ExternalRefNode{Kind: "source", ID: "push"}}
+	policy := w.ExternalPolicy{
+		Mode:          new(w.ExternalForwardMode("realtime")),
+		ActionRole:    new(w.ExternalActionRole("owner")),
+		DeliveryRoute: new(w.ExternalDeliverySupervisorFirst),
+	}
+
+	for _, tc := range []struct {
+		name       string
+		endReview  string // "timeout" | "handback"
+		settleMode string // "ignore" | "no_supervisor"
+		wantTier   string
+	}{
+		{name: "timeout_then_ignore", endReview: "timeout", settleMode: "ignore", wantTier: assistant.TierNoise},
+		{name: "timeout_then_no_supervisor", endReview: "timeout", settleMode: "no_supervisor", wantTier: record.TierAction},
+		{name: "handback_then_ignore", endReview: "handback", settleMode: "ignore", wantTier: assistant.TierNoise},
+		{name: "handback_then_no_supervisor", endReview: "handback", settleMode: "no_supervisor", wantTier: record.TierAction},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC().Add(-2 * time.Minute)
+			it := externalReviewItem()
+			it.ExternalPath = []w.ExternalRef{ref}
+			it.Handoffs = []assistant.InboxHandoff{{MachineID: "server", SessionID: "prior", Op: oldOp, At: now.Add(-time.Minute)}}
+			if tc.endReview == "timeout" {
+				it.ExternalReview, it.Handling, it.Tier = nil, nil, record.TierAction
+				it.ExternalReviewGen++
+			}
+			raw, err := json.Marshal(it)
+			if err != nil {
+				t.Fatal(err)
+			}
+			baseStore := &failingReconcileStore{items: map[string][]byte{it.ID: raw}}
+			targetID := w.ExternalTargetID("dir-missing")
+			if tc.settleMode == "ignore" {
+				targetID = "dir-scope"
+				if err := baseStore.PutSetting(t.Context(), "assistant.directions", map[string]any{
+					"dir-scope": map[string]any{"title": "Scoped direction"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st := newClassifyReviewStore(baseStore, ref, targetID, policy)
+			h := slotHub(1)
+			if tc.settleMode == "ignore" {
+				h.helloModels = newIgnoreTriageModels(t)
+			}
+			s := slotService(t, h, st)
+
+			if tc.endReview == "handback" {
+				if err := submitReview(t, s, "work", map[string]any{
+					"item":            it.ID,
+					"processing_turn": inboxreconcile.ReviewTurn(it.ExternalReview),
+					"summary":         "Needs owner confirmation",
+					"recap":           "Handing back to owner",
+				}); err != nil {
+					t.Fatalf("supervisor handback: %v", err)
+				}
+			}
+
+			// Pre-review handoff must be refused immediately after the review ends.
+			if err := submitReview(t, s, "prior", map[string]any{"item": it.ID, "kind": "reply", "text": "Blocked reply"}); err == nil {
+				t.Fatal("pre-review handoff accepted right after review ended")
+			}
+
+			// A later message arrives with a pending supervisor-first reservation (SessionID == "") and
+			// is settled without a supervisor via externalInboxLoop -> Classify.
+			later := now.Add(time.Minute)
+			nextItem := readStoredInboxItem(t, baseStore, it.ID)
+			nextItem.Last = "two"
+			nextItem.ExternalRouteOf = "two"
+			nextItem.ExternalAsked = "event-2"
+			nextItem.ExternalReviewGen++
+			nextItem.Tier = record.TierFYI
+			nextItem.TriagedAt = "two"
+			nextItem.TriageRev = 0
+			nextItem.Handling = &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, Since: &later}
+			nextItem.ExternalReview = &w.InboxExternalReview{
+				EventKey:     "event-2",
+				SourceCursor: "two",
+				Generation:   nextItem.ExternalReviewGen,
+				DeadlineAt:   later.Add(5 * time.Minute),
+			}
+			raw, err = json.Marshal(nextItem)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := baseStore.PutInboxItem(t.Context(), it.ID, raw, later, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			work := w.ExternalInboxWork{
+				ExternalInboxEvent: w.ExternalInboxEvent{
+					Key:     "event-2",
+					Ref:     ref,
+					Path:    []w.ExternalRef{ref},
+					InboxID: w.ExternalInboxItemID(it.ID),
+					Cursor:  "two",
+					Title:   "Follow-up message",
+					Summary: "Minor follow-up",
+				},
+				ReceivedAt: later,
+			}
+			if tc.settleMode == "no_supervisor" {
+				// Admitted owner plan with no live supervisor forces SendOwner feed fallback -> Classify(TierAction).
+				target := w.ExternalInboxTarget{Kind: w.ExternalTargetDirection, ID: "dir-missing"}
+				work.Plan = &w.ExternalInboxPlan{
+					Admitted: true,
+					Owner:    &w.ExternalInboxDelivery{Scope: target, Target: target},
+				}
+			}
+			st.extMu.Lock()
+			st.work = []w.ExternalInboxWork{work}
+			st.extMu.Unlock()
+
+			// Run the real external inbox worker loop until Classify persists the settled item.
+			s = slotService(t, h, st)
+			runCtx, cancel := context.WithCancel(t.Context())
+			runDone := make(chan struct{})
+			go func() { s.Run(runCtx); close(runDone) }()
+			waitUntil(t, 5*time.Second, "external Classify settlement", func() bool {
+				got := readStoredInboxItem(t, baseStore, it.ID)
+				return got.ExternalReview == nil && got.ExternalAsked == "" && got.Tier == tc.wantTier
+			})
+			cancel()
+			<-runDone
+
+			checkOldBlocked := func(svc *assistant.Service, phase string) {
+				t.Helper()
+				if err := submitReview(t, svc, "prior", map[string]any{"item": it.ID, "kind": "reply", "text": "Stale reply"}); err == nil {
+					t.Fatalf("%s: pre-review handoff regained reply authority after Classify", phase)
+				}
+				if err := submitReview(t, svc, "prior", map[string]any{"item": it.ID, "kind": "conclusion", "outcome": "done", "text": "Stale close"}); err == nil {
+					t.Fatalf("%s: pre-review handoff regained conclusion authority after Classify", phase)
+				}
+				if got := readStoredInboxItem(t, baseStore, it.ID); got.DoneAt != nil {
+					t.Fatalf("%s: stale handoff closed the item", phase)
+				}
+			}
+			checkOldBlocked(s, "before restart")
+
+			restarted := slotService(t, h, st)
+			checkOldBlocked(restarted, "after restart")
+
+			// A fresh handoff made after Classify must be able to submit replies and conclusions (including after restart).
+			const freshRecord = `{"session":{"machine_id":"server","session_id":"post-settle"},"kind":"conversation","client_id":"` + newOp + `"}`
+			slotRequest(t, restarted, it.ID+"/handoff", freshRecord)
+			if err := submitReview(t, restarted, "post-settle", map[string]any{"item": it.ID, "kind": "reply", "text": "Fresh reply"}); err != nil {
+				t.Fatalf("fresh post-settle handoff reply rejected: %v", err)
+			}
+			restartedAgain := slotService(t, h, st)
+			if err := submitReview(t, restartedAgain, "post-settle", map[string]any{"item": it.ID, "kind": "conclusion", "outcome": "done", "text": "Fresh conclusion"}); err != nil {
+				t.Fatalf("fresh post-settle handoff conclusion rejected after restart: %v", err)
+			}
+		})
+	}
+
+	t.Run("never_reviewed_offer_and_reopen_keeps_handoff", func(t *testing.T) {
+		now := time.Now().UTC()
+		it := record.InboxItem{
+			ID: "offer-item", Source: "push", Kind: assistant.KindDM, Last: "one",
+			Title: "Track task", Preview: "Track this", Tier: record.TierAction,
+			ExternalRouteOf: "one", ExternalAsked: "offer-event", ExternalReviewGen: 0,
+			UpdatedAt: now, StartedAt: now,
+			Handoffs: []assistant.InboxHandoff{{MachineID: "server", SessionID: "work", Op: oldOp, At: now.Add(-time.Minute)}},
+		}
+		s, st := reviewService(t, it)
+		slotRequest(t, s, it.ID+"/done", `{"done":true}`)
+		slotRequest(t, s, it.ID+"/done", `{"done":false}`)
+		restarted := slotService(t, slotHub(1), st)
+		got := readStoredInboxItem(t, st, it.ID)
+		if got.ExternalReviewGen != 0 {
+			t.Fatalf("never-reviewed item acquired ExternalReviewGen=%d after close/reopen", got.ExternalReviewGen)
+		}
+		if err := submitReview(t, restarted, "work", map[string]any{"item": it.ID, "kind": "reply", "text": "Still authorized"}); err != nil {
+			t.Fatalf("never-reviewed handoff rejected after close/reopen: %v", err)
+		}
+	})
 }

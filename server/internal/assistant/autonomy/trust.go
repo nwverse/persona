@@ -3,8 +3,13 @@ package autonomy
 import (
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // CallerContext carries server-attested identity and provenance signals for a calling session.
@@ -113,8 +118,8 @@ type TrustDecision struct {
 }
 
 // WithUserSends notes that the owner turned off the card of their own for each message sent as them
-// (settings.OutboundUserConfirmKey). It widens nothing by itself: EvaluateAgentCard still asks Allowed, and every
-// check before the sender guard, first.
+// (settings.OutboundUserConfirmKey). It widens nothing by itself: EvaluateAgentCard and EvaluatePreparedCard
+// still check Allowed and every boundary before the sender guard first.
 func (d TrustDecision) WithUserSends(v bool) TrustDecision {
 	d.userSends = v
 	return d
@@ -122,7 +127,7 @@ func (d TrustDecision) WithUserSends(v bool) TrustDecision {
 
 // Allowed reports whether the caller belongs to a clean trusted internal session chain under autonomous mode.
 func (d TrustDecision) Allowed() bool {
-	return d.allowed && settings.IsAutonomousOrchestration(d.policy)
+	return d.allowed && permissions.IsAutonomousOrchestration(d.policy)
 }
 
 // OriginTaint returns the taint origin when a verified trusted role is operating under external-data taint.
@@ -133,7 +138,7 @@ func (d TrustDecision) OriginTaint() string { return d.originTaint }
 // High-risk actions (outward sends, money, irreversible deletes, credentials, orchestration escalation,
 // privacy-space writes) remain denied when Allowed() is false.
 func (d TrustDecision) AllowedForInternalLowRisk() bool {
-	return settings.IsAutonomousOrchestration(d.policy) && (d.allowed || (d.originTaint != "" && d.role != ""))
+	return permissions.IsAutonomousOrchestration(d.policy) && (d.allowed || (d.originTaint != "" && d.role != ""))
 }
 
 // Role returns the verified internal caller role when Allowed is true.
@@ -148,6 +153,137 @@ func (d TrustDecision) MachineID() string { return d.machineID }
 // SessionID returns the normalized caller session ID.
 func (d TrustDecision) SessionID() string { return d.sessionID }
 
+// OwnerChannelTaskPlanEligible reports whether an origin record noted at start represents an owner-opened
+// Lark /agent or personal channel conversation (never a backfill, visitor, or privacy-space conversation).
+// It is used on the task_plan autonomous path and, only when paired with a server-verified owner app turn
+// and an outward user-send card predicate, on owner outward user-send cards; outwardReader and other tools
+// stay unchanged.
+func OwnerChannelTaskPlanEligible(originBy, origin string, visitor bool, dm, visitorTree string, sameMachine, spaceBlocked bool) bool {
+	if originBy != "start" || visitor || dm != "" || visitorTree != "" || !sameMachine || spaceBlocked {
+		return false
+	}
+	return origin == "lark_agent" || origin == "channel"
+}
+
+// PreparedCardAllowsOwnerChannelAppTurn reports whether a prepared card is strictly an owner outward
+// user-send operation governed by assistant.outbound_user_confirm=false (and assistant.approval_inline_preview=true
+// for human_external extension outward writes). Non-outbound tools (persona_settings, repository_add,
+// schedule_followup, watch_source, etc.) always return false.
+func PreparedCardAllowsOwnerChannelAppTurn(ix proto.Interaction, op approvalops.Operation, outboundUserConfirm, approvalInlinePreview bool) bool {
+	if outboundUserConfirm || ix.Kind != proto.IxPermission {
+		return false
+	}
+	if op.OutwardUserConfirmable && ix.OutwardWrite {
+		return approvalInlinePreview
+	}
+	return strings.EqualFold(ix.ToolName, "message_send") && !op.OwnerOnly && approvalInlinePreview
+}
+
+// HubCardAllowsOwnerChannelAppTurn reports whether a legacy hub card is strictly an offered outward
+// extension write (audience: human_external) governed by assistant.outbound_user_confirm=false and
+// assistant.approval_inline_preview=true.
+func HubCardAllowsOwnerChannelAppTurn(ix proto.Interaction, ownerOnlyExtWrite, outboundUserConfirm, approvalInlinePreview bool) bool {
+	return ownerOnlyExtWrite && ix.Kind == proto.IxPermission && ix.OutwardWrite && !outboundUserConfirm && approvalInlinePreview
+}
+
+// AgentCardAllowsOwnerChannelAppTurn reports whether an Agent card is strictly a previewed gated-command
+// user message send governed by assistant.outbound_user_confirm=false.
+func AgentCardAllowsOwnerChannelAppTurn(ix proto.Interaction, outboundUserConfirm bool) bool {
+	return !outboundUserConfirm && ix.Kind == proto.IxPermission && isPreviewedUserMessageSend(ix)
+}
+
+func itemHasNonOwnerProvenance(it proto.Item) bool {
+	if it.Wake || it.Source != nil || it.Injected != nil || it.From != "" {
+		return true
+	}
+	if it.Task != nil {
+		// Only verified synchronous foreground subagent tool_results (Task.SyncResult == true, set solely by
+		// transcript.Meta.agentResult for non-async completions) are allowed. Async launch receipts, queued
+		// background-agent peer/notification deliveries (agentPeer/agentNotification), non-tool-result task
+		// notices, and older-node items without SyncResult all fail closed.
+		if !(it.Role == "user" && it.Kind == proto.KindToolResult && it.ToolUseID != "" && it.Task.SyncResult) {
+			return true
+		}
+	}
+	if prompts.ItemSource(it) != nil {
+		return true
+	}
+	if it.Role == "user" && it.Kind != proto.KindToolResult && it.ToolUseID == "" {
+		if cardpolicy.IsHubDispatchedClientMsgID(it.ClientMsgID) || strings.HasPrefix(it.ClientMsgID, "ci-") {
+			return true
+		}
+		if it.Kind == proto.KindText && it.Text != "" {
+			if prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: it.Text}) != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// TurnOriginPageHumanItems selects the authoritative latest-turn items to pass to sharedelegation.IsHumanTurn
+// from a latest turns=1 session.items response. It fails closed (returns nil, false) on partial/fallback
+// pages, incomplete or inconsistent TurnOrigin summaries, empty item lists, capped pages without a complete
+// TurnOrigin carrying AllRoleProvenance, non-interactive openings, or any item in the turn (regardless of Role)
+// carrying Wake, Source, Injected, From, prompts.ItemSource, hub-dispatched ClientMsgID, or Task provenance
+// other than a verified synchronous foreground subagent tool_result (Role=="user", Kind==KindToolResult,
+// ToolUseID!="", Task.SyncResult==true, Wake==false, no Source/Injected/From).
+func TurnOriginPageHumanItems(page proto.TurnOriginPage, maxItems int) ([]proto.Item, bool) {
+	if page.Partial || page.Fallback || len(page.Items) == 0 {
+		return nil, false
+	}
+	capped := maxItems > 0 && len(page.Items) >= maxItems
+	_, pageTurn := turnread.SplitLastTurn(page.Items)
+	var turn []proto.Item
+	if page.TurnOrigin != nil {
+		if !page.TurnOrigin.Complete || page.TurnOrigin.Opening == nil || len(page.TurnOrigin.UserItems) == 0 {
+			return nil, false
+		}
+		// Older nodes emit TurnOrigin without AllRoleProvenance and omit non-user Task/Source/Injected/From
+		// notices from UserItems; when the page is also capped, earlier notices in the turn could be hidden
+		// before page.Items, so fail closed on rolling upgrades.
+		if capped && !page.TurnOrigin.AllRoleProvenance {
+			return nil, false
+		}
+		opening, first := page.TurnOrigin.Opening, page.TurnOrigin.UserItems[0]
+		if opening.ID != first.ID || opening.ClientMsgID != first.ClientMsgID ||
+			opening.Kind != first.Kind || opening.Text != first.Text ||
+			opening.Role != first.Role || opening.Wake != first.Wake || opening.Queued != first.Queued {
+			return nil, false
+		}
+		if itemHasNonOwnerProvenance(*opening) {
+			return nil, false
+		}
+		for _, it := range pageTurn {
+			if itemHasNonOwnerProvenance(it) {
+				return nil, false
+			}
+		}
+		turn = page.TurnOrigin.UserItems
+	} else {
+		if capped {
+			return nil, false
+		}
+		turn = pageTurn
+	}
+	if len(turn) == 0 {
+		return nil, false
+	}
+	first := turn[0]
+	if first.Role != "user" || first.Queued || (first.Kind != proto.KindText && first.Kind != proto.KindImage) {
+		return nil, false
+	}
+	if first.Kind == proto.KindText && strings.TrimSpace(first.Text) == "" {
+		return nil, false
+	}
+	for _, it := range turn {
+		if itemHasNonOwnerProvenance(it) {
+			return nil, false
+		}
+	}
+	return turn, true
+}
+
 // EvaluateCaller decides whether a caller belongs to a trusted internal session chain while
 // assistant.orchestration_policy == "autonomous".
 //
@@ -161,7 +297,7 @@ func (d TrustDecision) SessionID() string { return d.sessionID }
 //     conversation, and an ordinary owner-opened app conversation. Every taint check above runs first, so a
 //     trusted role never outweighs one.
 func EvaluateCaller(c CallerContext) TrustDecision {
-	if !settings.IsAutonomousOrchestration(c.policy) {
+	if !permissions.IsAutonomousOrchestration(c.policy) {
 		return TrustDecision{policy: c.policy, reason: "policy_not_autonomous", machineID: c.machineID, sessionID: c.sessionID}
 	}
 	return EvaluateCallerTrust(c)

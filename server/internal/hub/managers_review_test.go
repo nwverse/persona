@@ -22,8 +22,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -32,8 +34,8 @@ import (
 func TestManagersOnlyTheLatestCodeInstalls(t *testing.T) {
 	h, srv, _ := managersHub(t)
 	var made struct {
-		Manager managerInfo `json:"manager"`
-		Code    string      `json:"code"`
+		Manager federation.ManagerInfo `json:"manager"`
+		Code    string                 `json:"code"`
 	}
 	managersDo(t, h, srv, "POST", "/api/v1/managers", map[string]any{"name": "工作"}, &made)
 	id := made.Manager.ID
@@ -74,8 +76,8 @@ func TestManagerJoinRefusesPublicPlaintext(t *testing.T) {
 	newCode := func(path string) string {
 		t.Helper()
 		var made struct {
-			Manager managerInfo `json:"manager"`
-			Code    string      `json:"code"`
+			Manager federation.ManagerInfo `json:"manager"`
+			Code    string                 `json:"code"`
 		}
 		w := securityRequest(mux, "POST", path, h.cfg.Token, `{"name":"工作"}`, "127.0.0.1:1", false)
 		if w.Code != 201 && w.Code != 200 {
@@ -86,7 +88,7 @@ func TestManagerJoinRefusesPublicPlaintext(t *testing.T) {
 	}
 	installing := func(id string) *time.Time {
 		t.Helper()
-		var list struct{ Managers []managerInfo }
+		var list struct{ Managers []federation.ManagerInfo }
 		_ = json.Unmarshal(securityRequest(mux, "GET", "/api/v1/managers", h.cfg.Token, "", "127.0.0.1:1", false).Body.Bytes(), &list)
 		for _, m := range list.Managers {
 			if m.ID == id {
@@ -303,12 +305,12 @@ func TestManagerAddressWithTheDefaultPublicURL(t *testing.T) {
 func TestManagersCallOffWinsOverAJoin(t *testing.T) {
 	h, srv, _ := managersHub(t)
 	var made struct {
-		Manager managerInfo `json:"manager"`
-		Code    string      `json:"code"`
+		Manager federation.ManagerInfo `json:"manager"`
+		Code    string                 `json:"code"`
 	}
 	managersDo(t, h, srv, "POST", "/api/v1/managers", map[string]any{"name": "临时"}, &made)
 	// The join lands between DELETE's look at the roster (installing) and its delete.
-	id, _, tok, err := h.redeemInstallCode(context.Background(), made.Code)
+	id, _, tok, err := h.installCodeService().Redeem(context.Background(), made.Code)
 	if err != nil || id != made.Manager.ID {
 		t.Fatal(err)
 	}
@@ -463,7 +465,7 @@ func TestRosterKeptAMoment(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer resp.Body.Close()
-		var out struct{ Managers []managerInfo }
+		var out struct{ Managers []federation.ManagerInfo }
 		_ = json.NewDecoder(resp.Body).Decode(&out)
 		var ids []string
 		for _, m := range out.Managers {
@@ -476,7 +478,7 @@ func TestRosterKeptAMoment(t *testing.T) {
 		if code, ids := managers(); code != 200 || !slices.Contains(ids, "m-0b0b0b") {
 			t.Fatalf("%d %v", code, ids)
 		}
-		if ids, err := h.retainedListManagers(t.Context()); err != nil || !slices.Contains(ids, "m-0b0b0b") {
+		if ids, err := h.lists().RetainedManagers(t.Context()); err != nil || !slices.Contains(ids, "m-0b0b0b") {
 			t.Fatalf("%v %v", ids, err)
 		}
 	}
@@ -494,7 +496,7 @@ func TestRosterKeptAMoment(t *testing.T) {
 	if _, ids := managers(); slices.Contains(ids, "m-0b0b0b") {
 		t.Fatalf("a revoked token: %v", ids)
 	}
-	if ids, _ := h.retainedListManagers(t.Context()); slices.Contains(ids, "m-0b0b0b") {
+	if ids, _ := h.lists().RetainedManagers(t.Context()); slices.Contains(ids, "m-0b0b0b") {
 		t.Fatalf("a revoked token in the kept lists: %v", ids)
 	}
 
@@ -503,7 +505,7 @@ func TestRosterKeptAMoment(t *testing.T) {
 	if code, _ := managers(); code != http.StatusServiceUnavailable {
 		t.Fatalf("the roster unreadable: %d", code)
 	}
-	if _, err := h.retainedListManagers(t.Context()); err == nil {
+	if _, err := h.lists().RetainedManagers(t.Context()); err == nil {
 		t.Fatal("the roster unreadable, yet the kept lists' managers")
 	}
 	reads.away.Store(false)
@@ -520,18 +522,18 @@ func TestManagerInstallScriptCarriesChecksums(t *testing.T) {
 		h.upd = newUpdater(h)
 	}
 	sum := strings.Repeat("ab", 32)
-	h.upd.mu.Lock()
-	h.upd.release = &update.Published{Manifest: &update.Manifest{Version: "1.2.3", Files: map[string]update.File{
+	h.upd.Mu.Lock()
+	h.upd.Release = &update.Published{Manifest: &update.Manifest{Version: "1.2.3", Files: map[string]update.File{
 		"linux-amd64": {Name: "personad-linux-amd64.gz", SHA256: sum}, "bad": {Name: "x';rm -rf /;'", SHA256: sum}}}}
-	h.upd.mu.Unlock()
+	h.upd.Mu.Unlock()
 	version, sums := h.releaseSums()
-	script := managerInstallScript(managerScript{ID: "m-0a1b2c", Name: "工作", Hub: "https://[fd00::20]:18662", Code: "mi_x",
+	script := managerInstallScript(federation.ManagerScript{ID: "m-0a1b2c", Name: "工作", Hub: "https://[fd00::20]:18662", Code: "mi_x",
 		DL: "https://dl.example/dl", Version: version, Sums: sums, HubVersion: "1.2.2"})
 	if !strings.Contains(script, "SUMS='"+sum+"  personad-linux-amd64.gz\n'") || strings.Contains(script, "x';") ||
 		!strings.Contains(script, "installing the published 1.2.3") {
 		t.Fatalf("script:\n%s", script)
 	}
-	plain := managerInstallScript(managerScript{ID: "m-0a1b2c", Hub: "http://[fd00::20]:18660", Code: "mi_x", DL: "https://dl.example/dl"})
+	plain := managerInstallScript(federation.ManagerScript{ID: "m-0a1b2c", Hub: "http://[fd00::20]:18660", Code: "mi_x", DL: "https://dl.example/dl"})
 	if !strings.Contains(plain, "SUMS=''") || !strings.Contains(plain, `fetch "$DL/SHA256SUMS"`) {
 		t.Fatalf("without checksums:\n%s", plain)
 	}
@@ -652,16 +654,16 @@ func revokeDuringJoin(t *testing.T, h *Hub, store *db.DB, id, code string) {
 func TestManagerRevokeWaitsForAJoinInFlight(t *testing.T) {
 	h, srv, store := managersHub(t)
 	var made struct {
-		Manager managerInfo `json:"manager"`
-		Code    string      `json:"code"`
+		Manager federation.ManagerInfo `json:"manager"`
+		Code    string                 `json:"code"`
 	}
 	managersDo(t, h, srv, "POST", "/api/v1/managers", map[string]any{"name": "工作"}, &made)
 	revokeDuringJoin(t, h, store, made.Manager.ID, made.Code)
 
 	// Installed, then a code to move it: the move's join is in flight when it is revoked.
 	var other struct {
-		Manager managerInfo `json:"manager"`
-		Code    string      `json:"code"`
+		Manager federation.ManagerInfo `json:"manager"`
+		Code    string                 `json:"code"`
 	}
 	managersDo(t, h, srv, "POST", "/api/v1/managers", map[string]any{"name": "家"}, &other)
 	var joined struct{ ID, Token string }
@@ -688,7 +690,7 @@ func TestManagerInstallScriptReadsTheReleaseAgain(t *testing.T) {
 		}
 	}
 	h.build = update.Make("v1.2.3-202611021500", update.Release, "202611021500", p.srv.URL+"/dl")
-	h.upd.client = p.srv.Client()
+	h.upd.Client = p.srv.Client()
 	platform := runtime.GOOS + "-" + runtime.GOARCH
 	name := "personad-" + platform + ".gz"
 	servedName := update.ThisEdition.Served(name)
@@ -698,13 +700,13 @@ func TestManagerInstallScriptReadsTheReleaseAgain(t *testing.T) {
 		file.Served = servedName
 	}
 	setRelease := func(read time.Time) {
-		h.upd.mu.Lock()
-		h.upd.release = &update.Published{Manifest: &update.Manifest{
+		h.upd.Mu.Lock()
+		h.upd.Release = &update.Published{Manifest: &update.Manifest{
 			Version: "v1.2.3", Build: 202611021500, Edition: update.ThisEdition.Marker(),
 			Files: map[string]update.File{platform: file},
 		}}
-		h.upd.lastCheck, h.upd.releaseRead, h.upd.refreshTried = read, read, time.Time{}
-		h.upd.mu.Unlock()
+		h.upd.LastCheck, h.upd.ReleaseRead, h.upd.RefreshTried = read, read, time.Time{}
+		h.upd.Mu.Unlock()
 	}
 	script := func() string {
 		t.Helper()
@@ -781,9 +783,9 @@ func TestManagerInstallScriptReadsTheReleaseAgain(t *testing.T) {
 	}
 	// A minute after that try, with the site back: read again.
 	p.srv.Config.Handler = served200
-	h.upd.mu.Lock()
-	h.upd.refreshTried = time.Now().Add(-releaseRefreshEvery - time.Second)
-	h.upd.mu.Unlock()
+	h.upd.Mu.Lock()
+	h.upd.RefreshTried = time.Now().Add(-releaseRefreshEvery - time.Second)
+	h.upd.Mu.Unlock()
 	fresh("a minute after a failed read")
 
 	// The periodic check failing just now does not make the release from hours ago fresh.
@@ -791,7 +793,7 @@ func TestManagerInstallScriptReadsTheReleaseAgain(t *testing.T) {
 	p.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "down", http.StatusBadGateway)
 	})
-	if _, err := h.upd.check(context.Background()); err == nil {
+	if _, err := h.upd.Check(context.Background()); err == nil {
 		t.Fatal("the check worked against a site that is down")
 	}
 	p.srv.Config.Handler = served200

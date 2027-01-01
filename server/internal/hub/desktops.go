@@ -304,6 +304,7 @@ func (h *Hub) registerDesktop(c *client, name, pushDevice string) {
 	h.mu.Lock()
 	c.desktop, c.name, c.since, c.pushDevice = true, name, time.Now(), pushDevice
 	h.announceDesktopsLocked(false)
+	h.syncDeviceRelayPresence(c)
 	h.mu.Unlock()
 	go h.fleetClientsChanged() // Phone Muted holds back a phone's MCP form pushes now (fleet_link.go)
 	h.logf("desktop %q connected (device %s)", name, c.device)
@@ -322,6 +323,7 @@ func (h *Hub) unregisterDesktop(c *client) {
 	}
 	name := c.name
 	c.desktop, c.pushDevice = false, ""
+	h.syncDeviceRelayPresence(c)
 	h.announceDesktopsLocked(false)
 	h.mu.Unlock()
 	go h.fleetClientsChanged()
@@ -332,6 +334,11 @@ func (h *Hub) unregisterDesktop(c *client) {
 // announced.
 func (h *Hub) dropClient(c *client) {
 	h.mu.Lock()
+	h.ext.phoneReady.Drop(c, c.device, time.Now())
+	// Withdraw relay state before the communication map so a concurrent call selection that
+	// already holds registry.mu either reserves before this detach and is failed here, or sees
+	// the connection gone. Lock order remains h.mu -> registry.mu.
+	h.detachDeviceRelay(c)
 	delete(h.clients, c)
 	h.forgetAudienceLocked(c)
 	delete(h.wsConnections, c)
@@ -339,16 +346,18 @@ func (h *Hub) dropClient(c *client) {
 	if desktop {
 		h.announceDesktopsLocked(false)
 	}
-	c.relayChannels = nil
-	h.failClientDeviceRelayCallsLocked(c, "", "device_disconnected", "target device disconnected mid-call")
 	phone, device := c.phone, c.pushDevice
 	h.mu.Unlock()
-	h.fsWatchRelease(c) // the folders its panels had open are no longer watched (fswatch.go)
+	h.reported.headsets.Gone(c) // the cards leased to a headset ring elsewhere (hub/push/headsetalert)
+	h.fsWatchRelease(c)         // the folders its panels had open are no longer watched (fswatch.go)
 	if c.role != roleReadOnly {
 		go h.fleetClientsChanged()
 	}
 	if desktop {
 		h.logf("desktop %q disconnected (device %s)", c.name, c.device)
+	}
+	if phone {
+		h.devicesChanged()
 	}
 	if phone && !h.phoneOpen(device) {
 		h.live.phoneLeft(device, c.clean)
@@ -370,15 +379,4 @@ func (h *Hub) phoneOpen(device string) bool {
 		}
 	}
 	return false
-}
-
-// alertWanted is which devices an alert push goes to: what their settings pick (wants; nil: every device, for what
-// was asked for explicitly), less those muted while a desktop is online.
-func alertWanted(wants func(NotifyPrefs) bool, desktopOnline bool) func(NotifyPrefs) bool {
-	return func(p NotifyPrefs) bool {
-		if wants == nil {
-			return true
-		}
-		return wants(p) && !(desktopOnline && p.MuteWhileDesktop)
-	}
 }

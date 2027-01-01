@@ -14,14 +14,15 @@ import (
 	"github.com/nwverse/persona/server/internal/entityref"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Sectioned and compact rendering for kb_get (#26414).
 //
-// Leaving section empty (or "all") keeps the historical full rendering byte-for-byte so existing callers and
-// tests are unaffected. Callers that want smaller inline payloads without spilling to disk can pass
+// The full and compact views prepend shared project context when present. Without it the historical output is unchanged.
+// Callers that want smaller inline payloads without spilling to disk can pass
 // section="compact" (essentials of meta + summary + latest log tail), or read individual sections ("meta",
 // "summary", "log", "messages") with optional recent_chars, limit and offset parameters.
 
@@ -31,12 +32,15 @@ const (
 	kbGetCompactPeopleCap   = 8
 	kbGetCompactListCap     = 10
 	kbGetCompactSummaryCap  = 4000
-	kbGetCompactLogLines    = 8
-	kbGetDefaultLogLimit    = 30
-	kbGetMaxLogLimit        = 200
-	kbGetMemoryDefaultLimit = 30
-	kbGetMemoryMaxLimit     = 100
-	kbGetMemoryTextRunes    = 240
+	// kbGetCompactSummaryMaxBytes bounds compact markdown by UTF-8 bytes as well as runes: 4000 CJK runes can be
+	// 12 KB, which alone exceeds the 9 KB kb_get budget (#49946).
+	kbGetCompactSummaryMaxBytes = 3200
+	kbGetCompactLogLines        = 8
+	kbGetDefaultLogLimit        = 30
+	kbGetMaxLogLimit            = 200
+	kbGetMemoryDefaultLimit     = 30
+	kbGetMemoryMaxLimit         = 100
+	kbGetMemoryTextRunes        = 240
 )
 
 // KBGetRecentChars validates section and computes the recentChars budget passed to kb.Engine.Get.
@@ -74,7 +78,7 @@ func RenderKBGet(
 	recapActions func(id string, rc *kb.DayRecap) string,
 	recordingsAt func(kind, id string) string,
 ) string {
-	return renderSection(e, kind, d, section, limit, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, false, nil)
+	return renderSection(e, kind, d, section, limit, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, false, nil, nil, false)
 }
 
 func renderSection(
@@ -91,6 +95,8 @@ func renderSection(
 	recordingsAt func(kind, id string) string,
 	restricted bool,
 	scopeHidden func(kind, id string) bool,
+	chatDay *chatDayView,
+	workspaceContextActive bool,
 	priority ...[]string,
 ) string {
 	prefix := ""
@@ -110,11 +116,11 @@ func renderSection(
 	case "memory":
 		return FitKBGet(renderKBGetMemory(e, kind, d, limit, offset, loc), d.Path)
 	case "messages":
-		return FitKBGet(prefix+renderKBGetMessages(kind, d, limit, offset, loc), d.Path)
+		return FitKBGet(prefix+renderKBGetMessages(kind, d, limit, offset, loc, chatDay), d.Path)
 	case "compact":
-		return FitKBGet(prefix+renderKBGetCompact(e, kind, d, limit, loc, reviewText, minutesActions, recapActions, restricted, scopeHidden, priority...), d.Path)
+		return FitKBGet(prefix+renderKBGetCompact(e, kind, d, limit, loc, reviewText, minutesActions, recapActions, restricted, scopeHidden, workspaceContextActive, priority...), d.Path)
 	default:
-		return FitKBGet(renderKBGetFullRaw(e, kind, d, limit, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, restricted, scopeHidden, priority...), d.Path)
+		return FitKBGet(renderKBGetFullRaw(e, kind, d, limit, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, restricted, scopeHidden, chatDay, priority...), d.Path)
 	}
 }
 
@@ -209,7 +215,7 @@ func RenderKBGetOutward(
 	if kind == kb.KindRecording {
 		d = restrictedRecording(d)
 	}
-	return renderKBGetBoundedWithPath(e, kind, d, section, limit, maxBytes, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, true, nil)
+	return renderKBGetBoundedWithPath(e, kind, d, section, limit, maxBytes, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, true, nil, nil, false)
 }
 
 // RenderKBGetBounded combines sectioned/compact rendering (#26414) with bounded head+tail output
@@ -231,7 +237,7 @@ func RenderKBGetBounded(
 	recapActions func(id string, rc *kb.DayRecap) string,
 	recordingsAt func(kind, id string) string,
 ) string {
-	return renderKBGetBoundedWithPath(e, kind, d, section, limit, maxBytes, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, false, nil)
+	return renderKBGetBoundedWithPath(e, kind, d, section, limit, maxBytes, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, false, nil, nil, false)
 }
 
 func renderKBGetBoundedWithPath(
@@ -248,6 +254,8 @@ func renderKBGetBoundedWithPath(
 	recordingsAt func(kind, id string) string,
 	hideLocalPath bool,
 	scopeHidden func(kind, id string) bool,
+	chatDay *chatDayView,
+	workspaceContextActive bool,
 	priority ...[]string,
 ) string {
 	displayPath := d.Path
@@ -255,13 +263,13 @@ func renderKBGetBoundedWithPath(
 		displayPath = ""
 	}
 	if (section == "" || section == "all") && limit == 0 {
-		raw := renderKBGetFullRaw(e, kind, d, 0, 0, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, hideLocalPath, scopeHidden, priority...)
+		raw := renderKBGetFullRaw(e, kind, d, 0, 0, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, hideLocalPath, scopeHidden, chatDay, priority...)
 		if hideLocalPath {
 			raw = stripKBGetPathHeader(raw, d.Path)
 		}
 		return FitKBGetBounded(raw, displayPath, maxBytes, offset)
 	}
-	out := renderSection(e, kind, d, section, limit, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, hideLocalPath, scopeHidden, priority...)
+	out := renderSection(e, kind, d, section, limit, offset, loc, lang, reviewText, minutesActions, recapActions, recordingsAt, hideLocalPath, scopeHidden, chatDay, workspaceContextActive, priority...)
 	if hideLocalPath {
 		out = stripKBGetPathHeader(out, d.Path)
 	}
@@ -269,6 +277,59 @@ func renderKBGetBoundedWithPath(
 		return FitKBGetBounded(out, displayPath, maxBytes, 0)
 	}
 	return out
+}
+
+// projectWithContext fits the owner-only prefix separately so the body keeps
+// its metadata and latest log even when a publication is large.
+func (r kbGetRender) projectWithContext(rows []kbwire.WorkspaceContext, maxBytes int) string {
+	budget := effectiveKBGetMaxBytes(maxBytes)
+	if r.section == "compact" {
+		prefix := renderWorkspaceContext(rows, min(budget/4, 2048))
+		r.workspaceContextActive = true
+		body, _ := r.run(0)
+		return fitProjectHistory(prefix, body, r.detail.Path, budget)
+	}
+	prefix := renderWorkspaceContext(rows, budget/2)
+	history := renderKBGetFullRaw(r.e, r.kind, r.detail, r.limit, r.offset, r.loc, r.lang, r.review,
+		r.minutesActions, r.recapActions, r.recordingsAt, false, nil, nil, r.priority...)
+	if r.limit > 0 && maxBytes <= 0 {
+		return FitKBGet(prefix+history, r.detail.Path)
+	}
+	return fitProjectHistory(prefix, history, r.detail.Path, budget)
+}
+
+// renderWorkspaceContext divides the reserved space among directions. A long
+// brief leaves room for decisions, which in turn leave room for artifacts.
+func renderWorkspaceContext(rows []kbwire.WorkspaceContext, budget int) string {
+	if len(rows) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("workspace_context:\n")
+	for i, row := range rows {
+		left := budget - b.Len()
+		if left < 128 {
+			break
+		}
+		end := b.Len() + min(left, max(128, left/(len(rows)-i)))
+		fmt.Fprintf(&b, "[%s] ", textfmt.ClipBytes(row.WorkspaceID.String(), (end-b.Len())/4))
+		write := func(text string, more bool) {
+			n := end - b.Len() - 1
+			if more {
+				n /= 2
+			}
+			b.WriteString(textfmt.ClipBytes(text, n))
+			b.WriteByte('\n')
+		}
+		write(row.Brief, len(row.Decisions)+len(row.Artifacts) > 0)
+		if len(row.Decisions) > 0 {
+			write("Confirmed: "+strings.Join(row.Decisions, "\nConfirmed: "), len(row.Artifacts) > 0)
+		}
+		if len(row.Artifacts) > 0 {
+			write("Artifact: "+strings.Join(row.Artifacts, "\nArtifact: "), false)
+		}
+	}
+	return b.String()
 }
 
 func stripKBGetPathHeader(out, localPath string) string {
@@ -295,6 +356,7 @@ func renderKBGetFullRaw(
 	recordingsAt func(kind, id string) string,
 	restricted bool,
 	scopeHidden func(kind, id string) bool,
+	chatDay *chatDayView,
 	priority ...[]string,
 ) string {
 	meta, folded := formatMetaJSON(kind, d, restricted, true, priority...)
@@ -308,7 +370,11 @@ func renderKBGetFullRaw(
 		b.WriteString("\n\n")
 		review = ""
 	}
-	fmt.Fprintf(&b, "Path: %s\n\nmeta.json:\n%s%s\n", d.Path, meta, folded)
+	fmt.Fprintf(&b, "Path: %s\n", d.Path)
+	if chatDay != nil {
+		fmt.Fprintf(&b, "Day: %s%s\n", chatDay.day, formatChatDayNav(chatDay))
+	}
+	fmt.Fprintf(&b, "\nmeta.json:\n%s%s\n", meta, folded)
 	b.WriteString(projectTreeTextFor(e, kind, d.ID, restricted, scopeHidden))
 	if d.Summary != "" {
 		fmt.Fprintf(&b, "\nsummary.md:\n%s\n", d.Summary)
@@ -358,11 +424,26 @@ func renderKBGetFullRaw(
 	}
 	writeTrimmedRecordingNote(&b, kind, d, loc)
 	writeChatReactionRefs(&b, kind, d.Meta, restricted, loc, 0)
-	recent := d.Recent
+	recent, recentNote := d.Recent, ""
 	if recent != "" && (limit > 0 || offset > 0) {
-		recent, _ = paginateTextLines(recent, limit, offset)
+		recent, recentNote = paginateTextLines(recent, limit, offset)
 	}
 	switch {
+	case chatDay != nil:
+		fmt.Fprintf(&b, "\n%s\n", formatChatDayHeader(chatDay))
+		switch {
+		case chatDay.empty:
+			fmt.Fprintf(&b, "(no messages on %s)\n", chatDay.day)
+		case recent != "":
+			fmt.Fprintf(&b, "%s\n", recent)
+			if recentNote != "" {
+				b.WriteString(recentNote + "\n")
+			}
+		case recentNote != "":
+			b.WriteString(recentNote + "\n")
+		default:
+			b.WriteString("(messages omitted by recent_chars=0)\n")
+		}
 	case recent != "" && kind == kb.KindRecording:
 		fmt.Fprintf(&b, "\ntranscript.md:\n%s\n", recent)
 	case recent != "":
@@ -547,7 +628,7 @@ func renderKBGetMemory(e *kb.Engine, kind string, d *kb.Detail, limit, offset in
 		fmt.Fprintf(&b, "[more memory records; pass section=\"memory\", offset=%d, limit=%d]\n", offset+len(page), limit)
 	}
 	b.WriteString("Use kb_update with retire_memory=[{\"id\": \"<id>\", \"reason\": \"...\"}] to retire a stale record; ")
-	b.WriteString("retired records no longer reach snapshots or dispatches.\n")
+	b.WriteString("retirement affects the local ledger only. The memory provider may still return its copy.\n")
 	return b.String()
 }
 
@@ -576,10 +657,46 @@ func clipMemoryEntryText(text string) string {
 	return string(runes[:kbGetMemoryTextRunes]) + "…"
 }
 
-func renderKBGetMessages(kind string, d *kb.Detail, limit, offset int, loc *time.Location) string {
+func formatChatDayNav(v *chatDayView) string {
+	switch {
+	case v.prev != "" && v.next != "":
+		return fmt.Sprintf(" (prev: %s, next: %s)", v.prev, v.next)
+	case v.prev != "":
+		return fmt.Sprintf(" (prev: %s)", v.prev)
+	case v.next != "":
+		return fmt.Sprintf(" (next: %s)", v.next)
+	default:
+		return ""
+	}
+}
+
+func formatChatDayHeader(v *chatDayView) string {
+	return fmt.Sprintf("Messages on %s%s:", v.day, formatChatDayNav(v))
+}
+
+func renderKBGetMessages(kind string, d *kb.Detail, limit, offset int, loc *time.Location, chatDay *chatDayView) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Path: %s\n", d.Path)
 	writeTrimmedRecordingNote(&b, kind, d, loc)
+	if chatDay != nil {
+		fmt.Fprintf(&b, "\n%s\n", formatChatDayHeader(chatDay))
+		if chatDay.empty {
+			fmt.Fprintf(&b, "(no messages on %s)\n", chatDay.day)
+			return b.String()
+		}
+		if d.Recent == "" {
+			b.WriteString("(messages omitted by recent_chars=0)\n")
+			return b.String()
+		}
+		body, note := paginateTextLines(d.Recent, limit, offset)
+		if body != "" {
+			fmt.Fprintf(&b, "%s\n", body)
+		}
+		if note != "" {
+			b.WriteString(note + "\n")
+		}
+		return b.String()
+	}
 	if d.Recent == "" {
 		if kind == kb.KindRecording {
 			b.WriteString("\n(no transcript available)\n")
@@ -652,9 +769,11 @@ func renderKBGetCompact(
 	recapActions func(id string, rc *kb.DayRecap) string,
 	restricted bool,
 	scopeHidden func(kind, id string) bool,
+	workspaceContextActive bool,
 	priority ...[]string,
 ) string {
 	meta, foldNotes := compactMetaJSON(kb.PromptMeta(kind, d.Meta), kind, restricted, d.Links, priority...)
+	reviewText, reviewFoldNote := foldCompactReview(reviewText)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Path: %s\n\nmeta.json (compact):\n%s", d.Path, meta)
 	if foldNotes != "" {
@@ -664,23 +783,33 @@ func renderKBGetCompact(
 	b.WriteString(projectTreeTextFor(e, kind, d.ID, restricted, scopeHidden))
 	if reviewText != "" {
 		fmt.Fprintf(&b, "\n%s\n", reviewText)
+		if reviewFoldNote != "" {
+			b.WriteString(reviewFoldNote + "\n")
+		}
 	}
+	// With an active live workspace_context prefix and summary_policy=off, the archived summary repeats
+	// state the prefix already carries; keep a pointer instead of blowing the compact byte budget (#49946).
+	omitArchivedSummary := kind == kb.KindProject && workspaceContextActive && summaryPolicyOff(d.Meta)
 	if d.Summary != "" {
-		clipped := textfmt.Clip(d.Summary, kbGetCompactSummaryCap)
-		fmt.Fprintf(&b, "\nsummary.md:\n%s\n", clipped)
-		if clipped != d.Summary {
-			b.WriteString("[summary truncated in compact view; pass section=\"summary\" for full text]\n")
+		if omitArchivedSummary {
+			b.WriteString("\nsummary.md: [omitted in compact view: summary_policy=off with active workspace_context; pass section=\"summary\" for archived summary]\n")
+		} else {
+			clipped, changed := clipCompactMarkdown(d.Summary)
+			fmt.Fprintf(&b, "\nsummary.md:\n%s\n", clipped)
+			if changed {
+				b.WriteString("[summary truncated in compact view; pass section=\"summary\" for full text]\n")
+			}
 		}
 	}
 	if len(d.Minutes) > 0 {
 		var m kb.Minutes
 		if json.Unmarshal(d.Minutes, &m) == nil && m.Markdown != "" {
-			clipped := textfmt.Clip(m.Markdown, kbGetCompactSummaryCap)
+			clipped, changed := clipCompactMarkdown(m.Markdown)
 			fmt.Fprintf(&b, "\nminutes.md:\n%s\n", clipped)
 			if minutesActions != nil {
 				b.WriteString(minutesActions(d.ID, &m))
 			}
-			if clipped != m.Markdown {
+			if changed {
 				b.WriteString("[minutes truncated in compact view; pass section=\"summary\" for full text]\n")
 			}
 		}
@@ -688,12 +817,12 @@ func renderKBGetCompact(
 	if len(d.Recap) > 0 {
 		var rc kb.DayRecap
 		if json.Unmarshal(d.Recap, &rc) == nil && rc.Markdown != "" {
-			clipped := textfmt.Clip(rc.Markdown, kbGetCompactSummaryCap)
+			clipped, changed := clipCompactMarkdown(rc.Markdown)
 			fmt.Fprintf(&b, "\nrecap.md:\n%s\n", clipped)
 			if recapActions != nil {
 				b.WriteString(recapActions(d.ID, &rc))
 			}
-			if clipped != rc.Markdown {
+			if changed {
 				b.WriteString("[recap truncated in compact view; pass section=\"summary\" for full text]\n")
 			}
 		}
@@ -813,6 +942,7 @@ func compactMetaJSON(raw []byte, kind string, restricted bool, links []kb.Entry,
 	foldList("items", kbGetCompactListCap, "")
 	foldList("projects", kbGetCompactListCap, kb.KindProject)
 	foldList("keywords", kbGetCompactListCap, "")
+	foldList("aliases", kbGetCompactListCap, "")
 
 	var indented bytes.Buffer
 	if json.Indent(&indented, bytes.TrimSpace(out), "", "  ") == nil {
@@ -823,6 +953,111 @@ func compactMetaJSON(raw []byte, kind string, restricted bool, links []kb.Entry,
 		noteText = strings.Join(notes, "\n") + "\n"
 	}
 	return out, noteText
+}
+
+// foldTopLevelRawList replaces a top-level JSON array of objects (or any raw values) with its first capN entries and
+// returns the standard fold note. It is the object-array counterpart of foldList in compactMetaJSON; meta.json keeps
+// its own arrays, while the project review block carries "sources" as []kbwire.ProjectSource.
+func foldTopLevelRawList(raw []byte, key string, capN int) ([]byte, string, bool) {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return raw, "", false
+	}
+	val, ok := obj[key]
+	if !ok {
+		return raw, "", false
+	}
+	var list []json.RawMessage
+	if json.Unmarshal(val, &list) != nil || len(list) <= capN {
+		return raw, "", false
+	}
+	shown := list[:capN]
+	short, err := json.Marshal(shown)
+	if err != nil {
+		return raw, "", false
+	}
+	replaced, ok := replaceTopKey(raw, key, short)
+	if !ok {
+		return raw, "", false
+	}
+	note := fmt.Sprintf("[%s folded: %d of %d shown; pass section=\"meta\" for full metadata]", key, len(shown), len(list))
+	return replaced, note, true
+}
+
+// splitReviewBlock separates an optional non-JSON banner prefix that WriteProjectReview writes when
+// needs_review is true (the localized review hint, possibly followed by a newline) from the top-level
+// review JSON object. It returns ok=false when no top-level JSON object can be parsed.
+func splitReviewBlock(reviewText string) (banner, jsonText string, ok bool) {
+	start := strings.IndexByte(reviewText, '{')
+	if start < 0 {
+		return "", "", false
+	}
+	jsonText = strings.TrimSpace(reviewText[start:])
+	var obj map[string]json.RawMessage
+	if json.Unmarshal([]byte(jsonText), &obj) != nil {
+		return "", "", false
+	}
+	return reviewText[:start], jsonText, true
+}
+
+// compactReviewHead reads only the fields foldCompactReview needs to decide whether the review is actionable.
+type compactReviewHead struct {
+	Freshness *struct {
+		NeedsReview bool `json:"needs_review"`
+	} `json:"freshness"`
+	Sources []json.RawMessage `json:"sources"`
+}
+
+// foldCompactReview folds the provenance "sources" array written by WriteProjectReview in the compact view only.
+// section="meta" passes the review block through unchanged so callers keep the full source list.
+//
+// When the review is not actionable (no needs_review banner and freshness.needs_review != true), the whole machine
+// JSON block is replaced by a one-line pointer: full provenance belongs in section="meta". Banner-prefixed blocks
+// are parsed by splitting the leading hint first so folding works even when the banner sits on the same line.
+func foldCompactReview(reviewText string) (string, string) {
+	if reviewText == "" {
+		return reviewText, ""
+	}
+	banner, jsonText, ok := splitReviewBlock(reviewText)
+	if !ok {
+		return reviewText, ""
+	}
+	var head compactReviewHead
+	if json.Unmarshal([]byte(jsonText), &head) != nil {
+		return reviewText, ""
+	}
+	hasBanner := strings.TrimSpace(banner) != ""
+	needsReview := head.Freshness != nil && head.Freshness.NeedsReview
+	if !hasBanner && !needsReview {
+		if n := len(head.Sources); n > 0 {
+			return fmt.Sprintf("[provenance omitted in compact view: %d sources, review not needed; pass section=\"meta\" for full provenance]", n), ""
+		}
+		return "[provenance omitted in compact view: review not needed; pass section=\"meta\" for full provenance]", ""
+	}
+	folded, note, changed := foldTopLevelRawList([]byte(jsonText), "sources", kbGetCompactListCap)
+	if !changed {
+		return banner + jsonText, ""
+	}
+	return banner + string(folded), note
+}
+
+// clipCompactMarkdown bounds compact markdown sections by runes first and UTF-8 bytes second, so CJK text cannot
+// overflow the 9 KB kb_get budget (4000 CJK runes can be 12 KB). changed reports whether the text was cut.
+func clipCompactMarkdown(text string) (clipped string, changed bool) {
+	runeClipped := textfmt.Clip(text, kbGetCompactSummaryCap)
+	byteClipped := textfmt.ClipBytes(runeClipped, kbGetCompactSummaryMaxBytes)
+	return byteClipped, byteClipped != text
+}
+
+// summaryPolicyOff reports whether the project meta.json opts out of automatic summaries.
+func summaryPolicyOff(meta []byte) bool {
+	var policy struct {
+		SummaryPolicy string `json:"summary_policy"`
+	}
+	if json.Unmarshal(meta, &policy) != nil {
+		return false
+	}
+	return policy.SummaryPolicy == "off"
 }
 
 func writeTrimmedRecordingNote(b *strings.Builder, kind string, d *kb.Detail, loc *time.Location) {

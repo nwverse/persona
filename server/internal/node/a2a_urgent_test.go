@@ -1,14 +1,15 @@
 package node
 
 import (
-	"context"
 	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -18,44 +19,40 @@ func TestNodeAssistantWriteUrgentInputJumpsQueueWithoutLoss(t *testing.T) {
 	f.queueAtOnce = true
 	f.mu.Unlock()
 
-	urgentContent := func(txt string) assistantInput {
-		return assistantInput{
-			text:    txt,
-			content: []map[string]any{{"type": "text", "text": txt}},
+	urgentContent := func(txt string) agentexec.ProcessInput {
+		return agentexec.ProcessInput{
+			Text:    txt,
+			Content: agentexec.MessageContent(contentOf([]map[string]any{{"type": "text", "text": txt}})),
 		}
 	}
 
-	if err := n.writeUrgentInput(context.Background(), p, urgentContent("urgent-1")); err != nil {
-		t.Fatalf("writeUrgentInput(urgent-1): %v", err)
+	if err := tellClaude(p, urgentContent("urgent-1"), true); err != nil {
+		t.Fatalf("writeUrgent(urgent-1): %v", err)
 	}
-	p.mu.Lock()
-	got := nodeassistant.W122QueueTexts(p.queuedLocked())
-	p.mu.Unlock()
+	got := nodeassistant.AllQueueTexts(p.Queued())
 	if !slices.Equal(got, []string{"urgent-1", "normal-1", "normal-2"}) {
 		t.Fatalf("queue after urgent-1 = %v, want [urgent-1 normal-1 normal-2]", got)
 	}
 
 	// Second urgent input stays FIFO behind urgent-1 and jumps ahead of both normal inputs.
-	if err := n.writeUrgentInput(context.Background(), p, urgentContent("urgent-2")); err != nil {
-		t.Fatalf("writeUrgentInput(urgent-2): %v", err)
+	if err := tellClaude(p, urgentContent("urgent-2"), true); err != nil {
+		t.Fatalf("writeUrgent(urgent-2): %v", err)
 	}
-	p.mu.Lock()
-	got = nodeassistant.W122QueueTexts(p.queuedLocked())
-	p.mu.Unlock()
+	got = nodeassistant.QueueTexts(p.Queued())
 	if !slices.Equal(got, []string{"urgent-1", "urgent-2", "normal-1", "normal-2"}) {
 		t.Fatalf("queue after urgent-2 = %v, want [urgent-1 urgent-2 normal-1 normal-2]", got)
 	}
 
-	// When Claude refuses cancel_async_message, writeUrgentInput returns error without dropping anything.
+	// When Claude refuses cancel_async_message, the send fails without dropping anything, and leaves the process to its work.
 	f.mu.Lock()
 	f.refuse = "unsupported"
 	f.mu.Unlock()
-	if err := n.writeUrgentInput(context.Background(), p, urgentContent("urgent-fail")); err == nil {
-		t.Fatal("expected error when cancel_async_message is refused")
+	recordtest.Put(n.state, queueTestID, recordtest.Row{Launcher: "claude", Cwd: t.TempDir(), OriginKnown: true})
+	ctx := withA2APriority(t.Context(), a2aPriorityOpts{Priority: "urgent"})
+	if _, err := n.admitAssistant(ctx, assistantMessage{id: queueTestID, text: "urgent-fail"}); err == nil || !strings.Contains(err.Error(), "unsupported") || p.Stopped() || !n.processes.Has(queueTestID) {
+		t.Fatalf("cancel_async_message is refused: %v, stopped %v", err, p.Stopped())
 	}
-	p.mu.Lock()
-	got = nodeassistant.W122QueueTexts(p.queuedLocked())
-	p.mu.Unlock()
+	got = nodeassistant.QueueTexts(p.Queued())
 	if !slices.Equal(got, []string{"urgent-1", "urgent-2", "normal-1", "normal-2"}) {
 		t.Fatalf("queue mutated on cancel failure = %v", got)
 	}
@@ -67,7 +64,7 @@ func TestNodeA2AUrgentInterruptReusesNativeAgyInterject(t *testing.T) {
 	host, conn := dialBuiltinAgyForInbox(t, n, "agy-a2a-urgent", map[string]any{"guest_isolation": true})
 	const sid = "agy-a2a-urgent-1"
 	cwd := identity.AssistantDir(n.home)
-	n.state.put(sid, sessionState{Cwd: cwd, Launcher: agyAgent, RuntimeAssistant: true, OriginKnown: true, AppMode: proto.ModeDefault})
+	recordtest.Put(n.state, sid, recordtest.Row{Cwd: cwd, Launcher: agyAgent, RuntimeAssistant: true, OriginKnown: true, AppMode: proto.ModeDefault})
 	n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusWorking}})
 	host.mu.Lock()
 	host.answer = func(method string, _ json.RawMessage) (any, error) {

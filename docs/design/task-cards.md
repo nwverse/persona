@@ -5,7 +5,7 @@ Status: P1–P7 are decided (2026-11-12, all as recommended; see §5) and implem
 **Historical record:** §0–§7 preserve the #5569 comparison, decisions and implementation status; a few paragraphs are later updates marked by a newer issue or date. They are not maintained as a current description of the clients: older statements about UI copy, i18n keys, action placement, persistence and token values describe the state at #5569. Check current code and `docs/design/DECISIONS.md` for current behavior and later decisions; the P1–P7 entries remain the record of what was decided then.
 
 **P3 replaced on 2026-11-15** (#8237): a task has one card in the chat, its hand-off card from when it was handed out; how it ended (done, stopped, failed, interrupted) is no longer a card but its row in In Progress, Needs You or, once finished, Finished (#10922; In Progress's Just Finished group until then). See `docs/design/DESIGN_SYSTEM.md` 4.8.0 and `docs/design/DECISIONS.md`. §3.3's conclusion cards and P3 below are kept as history.
-Comparison baseline: `origin/main` @ `d6b446fcea` (2026-11-12). Screenshots live in [`task-cards/`](task-cards/); the data comes from `scripts/mock/mock_hub.py`
+Comparison baseline: `origin/main` @ `d6b446fcea` (2026-11-12). Historical review screenshots were later removed from the repository under the screenshots-in-PR rule (#44845); the data comes from `scripts/mock/mock_hub.py`
 (`MOCK_TASKS=1 MOCK_TASKS_CUT=1 MOCK_USAGE_LIMIT=1 MOCK_TODO_ASKS=1 MOCK_TASK_DECISION=1`); iOS is the iPhone 17 Pro simulator (iOS 26.0, English),
 Web is a local vite page at a 430 px viewport width (phone width, comparable with the iPhone), one screenshot each in light and dark.
 
@@ -121,6 +121,8 @@ The unified specification for the four conclusion states is in §3.3.
   and `decision-undo-dismiss`), while **Later** only defers within this App session, scoped per decision round; iOS should add both, and the reply draft's "Do not handle" should become "Don't handle".
 - Reason: when a decision item is not something the user wants to deal with right now, answering cannot be the only way, otherwise it keeps occupying the Needs you count forever (see #3804). An undoable "Don't handle" is lighter than a confirmation dialog.
 
+**Can wait (briefing-held) decisions (#21149, U8 listed-not-counted).** A decision held for the briefing stays visible without opening but is not counted in Needs you; the hub reports it separately in `counts.can_wait` and `deferred_tasks` (older hubs omit both). The sidebar row shows a quiet clock badge and the conversation tray a low-emphasis Can wait capsule, both only when the count is above zero; zero-count Needs you and In progress capsules are not drawn. Background-running badges use a neutral arc/ring mark and To verify uses green rather than warm orange. Hovering or focusing a running or deferred badge opens a structured tooltip (`role="tooltip"`, `aria-describedby`, 250 ms hover delay, Escape closes, focus stays on the badge) listing up to six running/starting or deferred tasks; activating the badge opens the In progress panel or the to-dos list.
+
 ### D10 Color: the failure and interruption background fill
 
 - iOS: the failure / interruption card background = `danger` at 12% opacity; in both light and dark mode it is a red fill.
@@ -217,20 +219,26 @@ For the same role, each end uses its own platform's values; the purpose of the t
 
 ### 4.1 Font sizes
 
-| Role | iOS `Theme.Font` | iOS default pt | Web today | Suggested Web class |
+| Role | iOS `Theme.Font` | iOS default pt | Web class (`@theme`, `web/src/styles.css`) | Web px / line height |
 | --- | --- | --- | --- | --- |
-| Card title | `bodyStrong` (body semibold) | 17 | `text-[14.5px] font-semibold` | `text-card-title` (14.5) |
-| Body / summary | `body` / `secondary` | 17 / 15 | `--chat-body` 15 / `--chat-secondary` 14 | Keep as-is |
-| Row title | `secondaryMedium` | 15 medium | `text-[14.5px] font-semibold` | `text-row-title` |
-| Meta (time, location) | `caption` | 13 | `text-[12px]` / `[12.5px]` / `[13px]` mixed | `text-meta` (13); merge 12 / 12.5 into it |
-| chip / label / count | `label` | 12 | `text-[12px]` | `text-label` (12) |
-| Secondary meta (the Inbox event page's state lines, times and section labels) | `label` / `caption` | 12 / 13 | `text-[11.5px]` | `text-submeta` (11.5; font size only, no line height) |
-| Emphasized small text (button-style links) | `captionStrong` | 13 semibold | `font-semibold text-[12.5px]` | `text-meta font-semibold` |
-| Code / path | `code` | 13 | `font-mono` | Keep as-is |
+| Card title, top-bar page title | `bodyStrong` (body semibold) | 17 | `text-card-title font-semibold` | 15 / 22 |
+| Body / summary | `body` / `secondary` | 17 / 15 | `text-body` (interface copy); `--chat-body` 15 / `--chat-secondary` 14 in the transcript | 14 / 20 |
+| Row title, button, menu and palette row | `secondaryMedium` | 15 medium | `text-meta` (`font-medium` for a row title) | 13 / 20 |
+| Tree row (sidebar, file trees) | `secondary` | 15 | `text-tree-row` | 13 / 18 |
+| Meta (time, location), chip, label, secondary line | `caption` / `label` | 13 / 12 | `text-label` | 12 / 16 |
+| Count, key cap, uppercase section heading (the floor) | `label` | 12 | `text-submeta` | 11 / 16 |
+| Emphasized small text (button-style links) | `captionStrong` | 13 semibold | `text-meta font-semibold` | 13 / 20 |
+| Code / path | `code` | 13 | `font-mono` at the surrounding size | inherits |
 
-Hard-coded px font sizes (`text-[13px]` and the like, about 3400 occurrences) are not changed right away, but their number may only fall, never rise: `scripts/ci/web_font_ratchet.py` (its baseline is
-`scripts/ci/web_font_baseline.json`; it runs from `scripts/ci/guards.sh`, and `docs/operations/testing.md` explains it). The aliases such as `text-card-title` in the table above
-have not yet been added to `styles.css`; only this check has landed so far. Adding the aliases and replacing the sizes step by step is later work.
+Every step is an integer on the 11 / 12 / 13 / 14 / 15 px ladder, with unitless line heights so the text size setting
+(`--text-scale`) scales leading too; nothing is under 11 px (`docs/design/DESIGN_SYSTEM.md` 2.2). `text-sm` (14 px) and
+`text-xs` (12 px) remain Tailwind's own sizes for older code; new code names the role.
+
+Hard-coded font sizes may only fall, never rise: `scripts/ci/web_font_ratchet.py` counts arbitrary px sizes per file
+(`scripts/ci/web_font_baseline.json`, 1,286 after #51485, down from 1,881), and, in
+`scripts/ci/web_font_strict_baseline.json`, the sizes under 11 px and the `rem` font sizes; it refuses any `text-*`
+class nothing defines. It runs from `scripts/ci/guards.sh`; `docs/operations/testing.md` explains it. Each failure
+lists the `@theme` sizes above.
 
 ### 4.2 Spacing
 
@@ -248,7 +256,7 @@ have not yet been added to `styles.css`; only this check has landed so far. Addi
 | --- | --- | --- |
 | badge / chip (capsule) | `badge` 6 / capsule | `rounded-full` |
 | Controls, small inline blocks | `control` 10 | `--radius-control` 8 |
-| Card | `card` 14 | `--radius-card` 10 |
+| Card | `card` 14 | `--radius-card` 14 (`rounded-card`) |
 | Bubble | `bubble` 20 | `rounded-[12px]` (user bubbles), `[18px]` (Web's routing bubbles) |
 
 ### 4.4 Role colors (light / dark)
@@ -315,22 +323,22 @@ On 2026-11-12 the owner decided: P1–P7 all follow the recommendations below. E
 
 - The iOS screenshots of the hand-off card and the four conclusion cards in chat were captured on the mock hub after answering the pending approval / option questions one by one and scrolling the chat stream. done / stopped come from the same receipt: the corresponding todo was marked complete on the mock hub (`PATCH /api/v1/todos/{id}` with `{"done":true}`) before capturing; interrupted / failed use the `MOCK_TASKS_CUT=1` data.
 - The iOS "Dispatched" rows all show tasks from the existing mock data; no hand-off rows were created separately for the Working / Needs You states; progress for those two states appears in the tray screenshots.
-- Before #5569, production did not draw Web's conclusion card (`OutcomeReceipt`), so the comparison screenshots do not include it; the §3.3 appearance is a design synthesized from the source and iOS's actual appearance.
-  Post-implementation screenshots are in `task-cards/web-after-*` and `task-cards/impl/web-*-after-*` (see §7 and the screenshot index).
+- Before #5569, production did not draw Web's conclusion card (`OutcomeReceipt`), so the comparison screenshots did not include it; the §3.3 appearance is a design synthesized from the source and iOS's actual appearance.
+  Post-implementation captures were reviewed during #5569 (see §7 and the screenshot index).
 - Only English was reviewed; the lengths of the Chinese and Japanese copy were not compared.
 - D10's suggested colors were initially estimated; during implementation they were computed against WCAG (see the numbers in D10), and `theme-contrast.test.ts` pins the contrast of `--danger-wash`.
 
 ## Screenshot index
 
-Under `task-cards/`, each item has one light and one dark shot (`-light` / `-dark`):
+The historical light and dark review PNGs captured for #5569 were removed from the repository under the screenshots-in-PR rule (#44845). The reviewed capture set covered:
 
-- `ios-plan-open-*`, `web-plan-open-*`: plan card (waiting to start)
-- `ios-tray-progress-*`, `web-tray-progress-*`: In progress tray (working / starting / usage limit / unread)
-- `ios-tray-needs-top-*`, `web-tray-needs-*`: Needs you tray
-- `web-handoff-working-*`, `web-handoff-failed-*`: Web hand-off cards in chat (working / didn't start)
-- `ios-handoff-receipt-{done,stopped,failed,interrupted}-*`: the iOS "Dispatched" row in chat and the four conclusion-card states
-- `web-brief-to-verify-*`: the decision row in the morning briefing (shows D8's narrow-screen squeeze)
-- `task-cards/impl/web-<state>-<before|after>-<light|dark>.png`: before/after comparisons for the Web side of #5569 (430 px, against the mock hub): `tray-needs`, `decision-row` (expanded decision row), `failed-row`, `handoff-failed` (hand-off card "Didn't start"), `expanded-ask`, `expanded-plan`, `tray-running`, `receipt-interrupted`
+- Plan card (waiting to start) on iOS and Web
+- In progress tray (working / starting / usage limit / unread) on iOS and Web
+- Needs you tray on iOS and Web
+- Web hand-off cards in chat (working / didn't start)
+- iOS "Dispatched" row in chat and the four conclusion-card states (done, stopped, failed, interrupted)
+- Decision row in the morning briefing on Web (narrow-screen squeeze for D8)
+- Before/after comparisons for the Web side of #5569 (430 px, against the mock hub): Needs you tray, expanded decision row, failed row, hand-off card ("Didn't start"), expanded ask, expanded plan, In progress tray, and interrupted receipt
 
 ## 7. Implementation status (#5569)
 

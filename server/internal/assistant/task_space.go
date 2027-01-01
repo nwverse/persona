@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -240,32 +242,17 @@ func taskSpaceRootFromContext(ctx context.Context) (string, bool) {
 
 // sessionTaskSpaceRoot finds the leader task whose agent this is. Done tasks remain eligible so an explicit resume
 // reopens their recorded workspace; released or dismissed links no longer confer placement.
-func (s *Service) sessionTaskSpaceRoot(ctx context.Context, machine, session string) string {
-	if session == "" || !s.todosLoaded() {
-		return ""
+func (s *Service) sessionTaskSpaceRoot(machine, only string) *fleetinventory.TaskSpaceRoots {
+	if !s.todosLoaded() {
+		return fleetinventory.NewTaskSpaceRoots(s.canonical(machine), only)
 	}
-	machine = s.canonical(machine)
-	root := ""
-	s.todos.mu.RLock()
-	for _, todo := range s.todos.todos {
-		for _, agent := range todo.Agents {
-			if agent.MachineID != machine || agent.SessionID != session || agent.ReleasedAt != nil || agent.DismissedAt != nil {
-				continue
-			}
-			candidate := ""
-			switch agent.Source {
-			case sourceLeader:
-				candidate = todo.ID
-			case sourceWorker:
-				candidate = agent.Via
-			}
-			if candidate != "" && (root == "" || todo.DoneAt == nil) {
-				root = candidate
-			}
-		}
-	}
-	s.todos.mu.RUnlock()
-	return root
+	return s.todos.spaceRoots(s.canonical(machine), only)
+}
+
+func (b *todoBook) spaceRoots(machine, only string) *fleetinventory.TaskSpaceRoots {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.SpaceRoots(b.todos, machine, only)
 }
 
 // attachTaskSpaceResume carries the recorded placement through the shared call path used by rework and explicit
@@ -275,7 +262,10 @@ func (s *Service) attachTaskSpaceResume(ctx context.Context, machine, method str
 	if method == deviceTaskStart {
 		session, _ = params["resume_session_id"].(string)
 	}
-	root := s.sessionTaskSpaceRoot(ctx, machine, session)
+	if session == "" {
+		return ""
+	}
+	root := s.sessionTaskSpaceRoot(machine, session).Root(session)
 	space, ok := s.taskSpaceOf(ctx, root)
 	if !ok || s.canonical(space.Machine) != s.canonical(machine) {
 		return ""
@@ -346,11 +336,15 @@ func (s *Service) noteTaskSpaceResult(ctx context.Context, root, machine string,
 // taskSpacesSessionsChanged reconciles asynchronous starts and answers lost after a tab was created. A stopped row
 // may fill an empty placeholder, but cannot overwrite a newer ID, so it cannot move placement back to an old workspace.
 func (s *Service) taskSpacesSessionsChanged(ctx context.Context, d DeviceSessions) {
+	var roots *fleetinventory.TaskSpaceRoots
 	for _, session := range d.Sessions {
 		if session.WorkspaceID == "" {
 			continue
 		}
-		root := s.sessionTaskSpaceRoot(ctx, d.MachineID, session.SessionID)
+		if roots == nil {
+			roots = s.sessionTaskSpaceRoot(d.MachineID, "")
+		}
+		root := roots.Root(session.SessionID)
 		space, ok := s.taskSpaceOf(ctx, root)
 		if !ok || space.ID == session.WorkspaceID {
 			continue
@@ -377,66 +371,29 @@ func (s *Service) taskSpaceTried(root string) time.Time {
 // taskSpaceMachines are all computers with an Agent under root, including workers on other machines.
 func (s *Service) taskSpaceMachines(root string) map[string]bool {
 	out := map[string]bool{}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, todo := range s.todos.todos {
-		for _, agent := range todo.Agents {
-			belongs := agent.Source == sourceLeader && todo.ID == root || agent.Source == sourceWorker && agent.Via == root
-			if belongs && agent.ReleasedAt == nil && agent.DismissedAt == nil {
-				out[s.canonical(agent.MachineID)] = true
-			}
-		}
+	for _, agent := range s.todos.spaceAgents(root) {
+		out[s.canonical(agent[0])] = true
 	}
 	return out
+}
+
+func (b *todoBook) spaceAgents(root string) [][2]string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.SpaceAgents(b.todos, root)
 }
 
 // taskSpaceBusy requires every Agent under the top-level task, and anything else live in that workspace, to be gone
 // or confirmed stopped. Every agent's own machine must have answered a session list; a missing machine is never
 // proof of retirement. lastStop distinguishes a stale idle row from a genuinely resumed Agent with newer activity.
 func (s *Service) taskSpaceBusy(root, workspace string, lists map[string][]proto.Session, seen doneSeen) bool {
-	rows := map[[2]string]proto.Session{}
-	for machine, sessions := range lists {
-		for _, row := range sessions {
-			rows[[2]string{machine, row.SessionID}] = row
+	stoppedAt := make(map[[2]string]time.Time, len(seen))
+	for key, agent := range seen {
+		if agent.stopped {
+			stoppedAt[key] = agent.lastStop
 		}
 	}
-	retired := map[[2]string]bool{}
-	busy := false
-	s.todos.mu.RLock()
-	for _, todo := range s.todos.todos {
-		for _, agent := range todo.Agents {
-			belongs := agent.Source == sourceLeader && todo.ID == root || agent.Source == sourceWorker && agent.Via == root
-			if !belongs || agent.ReleasedAt != nil || agent.DismissedAt != nil {
-				continue
-			}
-			key := [2]string{s.canonical(agent.MachineID), agent.SessionID}
-			if _, listed := lists[key[0]]; !listed {
-				busy = true
-				continue
-			}
-			row, ok := rows[key]
-			if !ok || row.PaneID == "" || row.Status == proto.StatusOffline {
-				retired[key] = true
-				continue
-			}
-			watched := seen[key]
-			if watched.stopped && !watched.lastStop.IsZero() && !row.UpdatedAt.After(watched.lastStop) {
-				retired[key] = true
-				continue
-			}
-			busy = true
-		}
-	}
-	s.todos.mu.RUnlock()
-	if busy {
-		return true
-	}
-	for key, row := range rows {
-		if workspace != "" && row.WorkspaceID == workspace && row.PaneID != "" && row.Status != proto.StatusOffline && !retired[key] {
-			return true
-		}
-	}
-	return false
+	return todobook.SpaceBusy(s.todos.spaceAgents(root), workspace, lists, stoppedAt, s.canonical)
 }
 
 // closeDoneTaskSpaces runs in the same pass that retires done tasks' Agents, so accepted and cancelled tasks share

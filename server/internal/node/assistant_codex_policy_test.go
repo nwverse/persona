@@ -15,7 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,15 +41,12 @@ func TestCodexPermissionModesReachThreadAndTurn(t *testing.T) {
 				withFakeHub(t, n)
 				cwd := t.TempDir()
 				n.noteModes(testThread, tc.mode, "")
-				p, c, f := newFakeCodex(t, n, cwd)
-				p.model.IsMain = true
+				self := &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}
+				p, c, f := newFakeCodexOn(t, n, cwd, agentexec.CodexLink{MemDir: filepath.Join(cwd, "memory")}, func(v *procNow) { v.Cmd, v.PIDStart = self, assistantPIDStart(self); v.Model.IsMain = true })
 				f.results["config/read"] = map[string]any{"config": map[string]any{}}
-				c.memDir = filepath.Join(cwd, "memory")
 				f.results[method] = map[string]any{"thread": map[string]any{"id": testThread}, "approvalPolicy": tc.approval, "sandbox": map[string]any{"type": tc.turnSandbox}}
 				f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "active", "status": "inProgress"}}
-				p.cmd = &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}
-				p.pidStart = assistantPIDStart(p.cmd)
-				if err := c.start(context.Background(), testThread, cwd, method == "thread/resume"); err != nil {
+				if err := n.openAssistantCodex(context.Background(), c, testThread, cwd, method == "thread/resume"); err != nil {
 					t.Fatal(err)
 				}
 				var start struct {
@@ -57,38 +59,63 @@ func TestCodexPermissionModesReachThreadAndTurn(t *testing.T) {
 				if start.Config["tool_output_token_limit"] != float64(4096) || start.ApprovalPolicy != tc.approval || start.Sandbox != tc.sandbox || (method == "thread/resume" && start.ThreadID != testThread) {
 					t.Fatalf("%s: %+v", method, start)
 				}
-				if err := c.deliver(context.Background(), "", "policy check", nil); err != nil {
+				if err := askCodex(context.Background(), n, c, "", "policy check", nil); err != nil {
 					t.Fatal(err)
 				}
-				if p.pidStart != "" {
+				if p.StartedWith().PIDStart != "" {
 					n.mu.Lock()
-					n.processes.Register(p.id, "", p)
+					n.processes.Register(p.ID(), "", p)
 					n.mu.Unlock()
 					read := func() proto.SourcePermission {
-						return n.sourcePermissionIn([]int{os.Getpid()}, p.id, "task_spawn", json.RawMessage(`{}`))
+						return n.sourcePermissionIn([]int{os.Getpid()}, p.ID(), "task_spawn", json.RawMessage(`{}`))
 					}
 					proof := read()
 					if proof.Class != permissionClass(tc.mode) {
 						t.Fatalf("thread and turn proof: %+v", proof)
 					}
-					n.noteModes(p.id, proto.ModePlan, "")
+					asked := nodekit.Owners{} // before another process takes the conversation, under the same id
+					asked.Bind(os.Getpid(), n.processAttestor(os.Getpid(), p.ID()))
+					proves := func() bool {
+						return asked.Proof([]int{os.Getpid()}, p.ID(), "task_spawn", json.RawMessage(`{}`)).Valid()
+					}
+					if proves() != proof.Valid() {
+						t.Fatal("the process proves something else than the call did")
+					}
+					n.processes.Register(p.ID(), "", testProc(agentexec.ProcessStart{ID: agentexec.SessionID(p.ID()), Agent: "codex"}))
+					if proves() {
+						t.Fatal("a replaced process still proved the conversation's permission")
+					}
+					n.processes.Register(p.ID(), "", p)
+					n.noteModes(p.ID(), proto.ModePlan, "")
 					if read().Valid() {
 						t.Fatal("stale turn proof survived a mode change")
 					}
-					n.noteModes(p.id, tc.mode, "")
-					c.mu.Lock()
-					confirmed := c.policy
-					c.mu.Unlock()
+					n.noteModes(p.ID(), tc.mode, "")
+					confirmAgain := func(t *testing.T, turn string) { // in a thread and turn of its own
+						f.mu.Lock()
+						f.results["thread/resume"] = f.results[method]
+						f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": turn, "status": "inProgress"}}
+						f.mu.Unlock()
+						codexEvent(t, c, "turn/completed", map[string]any{"threadId": testThread, "turn": map[string]string{"id": c.Turn(), "status": "completed"}})
+						waitFor(t, "the task read that turn's end asked for", func() bool { return taskReader(p) == nil })
+						if err := n.openAssistantCodex(t.Context(), c, testThread, cwd, true); err != nil {
+							t.Fatal(err)
+						}
+						if err := askCodex(t.Context(), n, c, "", "policy check", nil); err != nil {
+							t.Fatal(err)
+						}
+						if got := read(); got.Class != permissionClass(tc.mode) {
+							t.Fatalf("the new turn's proof: %+v", got)
+						}
+					}
 					for name, settings := range map[string]string{
 						"approval":        `{"approvalPolicy":"unknown"}`,
 						"sandboxAlias":    `{"sandbox":{"type":"readOnly"}}`,
 						"sandboxConflict": `{"sandboxPolicy":{"type":"dangerFullAccess"},"sandbox":{"type":"readOnly"}}`,
 					} {
 						t.Run(name, func(t *testing.T) {
-							c.mu.Lock()
-							c.policy = confirmed
-							c.mu.Unlock()
-							c.notification("thread/settings/updated", json.RawMessage(`{"threadId":"`+testThread+`","threadSettings":`+settings+`}`))
+							confirmAgain(t, "turn-"+name)
+							n.codexNotified(c, "thread/settings/updated", json.RawMessage(`{"threadId":"`+testThread+`","threadSettings":`+settings+`}`))
 							if read().Valid() {
 								t.Fatalf("policy change was attested: %s", settings)
 							}
@@ -109,7 +136,7 @@ func TestCodexPermissionModesReachThreadAndTurn(t *testing.T) {
 				if turn.ApprovalPolicy != tc.approval || turn.SandboxPolicy.Type != tc.turnSandbox || turn.SandboxPolicy.NetworkAccess != tc.network {
 					t.Fatalf("turn/start: %+v", turn)
 				}
-				if tc.turnSandbox == "workspaceWrite" && !reflect.DeepEqual(turn.SandboxPolicy.WritableRoots, []string{c.memDir}) {
+				if tc.turnSandbox == "workspaceWrite" && !reflect.DeepEqual(turn.SandboxPolicy.WritableRoots, []string{c.StartedWith().MemDir}) {
 					t.Fatalf("memory root lost: %+v", turn.SandboxPolicy)
 				}
 			}
@@ -124,7 +151,7 @@ func TestCodexUnsetPermissionsDeferToLauncher(t *testing.T) {
 		cwd := t.TempDir()
 		p, c, f := newFakeCodex(t, n, cwd)
 		f.results[method] = map[string]any{"thread": map[string]any{"id": testThread}}
-		if err := c.start(context.Background(), testThread, cwd, method == "thread/resume"); err != nil {
+		if err := n.openAssistantCodex(context.Background(), c, testThread, cwd, method == "thread/resume"); err != nil {
 			t.Fatal(err)
 		}
 		if len(f.sent("config/read")) != 0 {
@@ -153,14 +180,14 @@ func TestCodexUnsetPermissionsDeferToLauncher(t *testing.T) {
 		if err := os.WriteFile(rollout, history, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		n.paths[testThread] = rollout
-		n.state.put(testThread, sessionState{Launcher: "cx_test", Cwd: cwd})
+		n.localTranscripts.Paths().SetNow(testThread, rollout)
+		recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "cx_test", Cwd: cwd})
 		n.processes.Register(testThread, "", p)
 		if mode, _ := n.modesOf(testThread); mode != "auto" {
 			t.Fatalf("effective configured policy was not read: %q", mode)
 		}
 		for range 2 {
-			if err := c.deliver(context.Background(), "", "next turn", nil); err != nil {
+			if err := askCodex(context.Background(), n, c, "", "next turn", nil); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -168,7 +195,7 @@ func TestCodexUnsetPermissionsDeferToLauncher(t *testing.T) {
 		if len(f.sent("turn/start")) != 2 {
 			t.Fatal("later turns did not start")
 		}
-		if st, _ := n.state.get(testThread); st.AppMode != "" {
+		if st, _ := recordtest.Get(n.state, testThread); st.AppMode != "" {
 			t.Fatalf("effective policy became an explicit mode: %q", st.AppMode)
 		}
 		if got, err := os.ReadFile(rollout); err != nil || string(got) != string(history) {
@@ -186,24 +213,22 @@ func TestCodexPersistedModeSurvivesRestartAndAppliesNextTurn(t *testing.T) {
 	if err := os.WriteFile(rollout, history, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.paths[testThread] = rollout
+	n.localTranscripts.Paths().SetNow(testThread, rollout)
 	const other = "11111111-2222-3333-4444-555555555555"
-	initial := sessionState{Launcher: "cx_test", Cwd: cwd, AppMode: "default", IsMain: true, StartedAt: time.Now().UTC()}
-	n.state.put(testThread, initial)
-	n.state.put(other, sessionState{Launcher: "cx_test", Cwd: cwd, AppMode: "plan"})
-	untouched, _ := n.state.get(other)
+	initial := recordtest.Row{Launcher: "cx_test", Cwd: cwd, AppMode: "default", IsMain: true, StartedAt: time.Now().UTC()}
+	recordtest.Put(n.state, testThread, initial)
+	recordtest.Put(n.state, other, recordtest.Row{Launcher: "cx_test", Cwd: cwd, AppMode: "plan"})
+	untouched, _ := recordtest.Get(n.state, other)
 	p, c, f := newFakeCodex(t, n, cwd)
 	assistantPermissionUpdates(t, f)
 	f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread}, "approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandbox": codexSandboxPolicy(proto.ModeDefault, "")}
-	if err := c.start(t.Context(), "", cwd, false); err != nil {
+	if err := n.openAssistantCodex(t.Context(), c, "", cwd, false); err != nil {
 		t.Fatal(err)
 	}
-	c.mu.Lock()
-	c.turnID = "active-turn"
-	c.mu.Unlock()
+	codexEvent(t, c, "turn/started", map[string]any{"threadId": testThread, "turn": map[string]string{"id": "active-turn"}})
 	n.processes.Register(testThread, "", p)
 	var saved []byte
-	n.state.persist = func(id string, st sessionState) {
+	recordtest.OnSave(n.state, func(id string, st recordtest.Row) {
 		if id != testThread {
 			t.Errorf("persisted another session: %s", id)
 		}
@@ -212,17 +237,17 @@ func TestCodexPersistedModeSurvivesRestartAndAppliesNextTurn(t *testing.T) {
 		if err != nil {
 			t.Error(err)
 		}
-	}
+	})
 	if err := n.setModes(context.Background(), testThread, proto.ModeBypass, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.deliver(context.Background(), "", "while active", nil); err != nil {
+	if err := askCodex(context.Background(), n, c, "", "while active", nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.sent("turn/start")) != 0 || len(f.sent("turn/steer")) != 1 {
 		t.Fatal("changing a mode restarted an active turn")
 	}
-	var restored sessionState
+	var restored recordtest.Row
 	if err := json.Unmarshal(saved, &restored); err != nil {
 		t.Fatal(err)
 	}
@@ -232,19 +257,17 @@ func TestCodexPersistedModeSurvivesRestartAndAppliesNextTurn(t *testing.T) {
 	if !reflect.DeepEqual(restored, want) {
 		t.Fatalf("session identity changed: %+v", restored)
 	}
-	n.state = newState()
-	n.state.merge(map[string]sessionState{testThread: restored, other: untouched})
-	n.modes = map[string]sessionModes{}
+	n.state = newRecords()
+	recordtest.Load(n.state, map[string]recordtest.Row{testThread: restored, other: untouched})
+	resetSettingsBook(n)
 	if mode, _ := n.currentModes(testThread, quickMeta{mode: "untrusted", sandbox: "workspace-write", modeAt: time.Now().Add(time.Hour)}); mode != proto.ModeBypass {
 		t.Fatalf("old rollout overrode persisted mode: %s", mode)
 	}
-	c.mu.Lock()
-	c.turnID = ""
-	c.mu.Unlock()
+	codexEvent(t, c, "turn/completed", map[string]any{"threadId": testThread, "turn": map[string]string{"id": "active-turn", "status": "completed"}})
 	f.mu.Lock()
 	f.results["thread/resume"] = map[string]any{"thread": map[string]any{"id": testThread, "path": rollout}, "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": codexSandboxPolicy(proto.ModeBypass, "")}
 	f.mu.Unlock()
-	if err := c.start(context.Background(), testThread, cwd, true); err != nil {
+	if err := n.openAssistantCodex(context.Background(), c, testThread, cwd, true); err != nil {
 		t.Fatal(err)
 	}
 	var resumed struct{ ApprovalPolicy, ThreadID string }
@@ -258,7 +281,7 @@ func TestCodexPersistedModeSurvivesRestartAndAppliesNextTurn(t *testing.T) {
 		if err := n.setModes(context.Background(), testThread, mode, ""); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.deliver(context.Background(), "", "next turn", nil); err != nil {
+		if err := askCodex(context.Background(), n, c, "", "next turn", nil); err != nil {
 			t.Fatal(err)
 		}
 		sent := f.sent("turn/start")
@@ -266,7 +289,7 @@ func TestCodexPersistedModeSurvivesRestartAndAppliesNextTurn(t *testing.T) {
 		if err := json.Unmarshal(sent[len(sent)-1].Params, &turn); err != nil {
 			t.Fatal(err)
 		}
-		approval, _ := codexPolicy(mode)
+		approval, _ := codex.ThreadPolicy(mode)
 		if mode == proto.ModeDefault {
 			approval = "on-request"
 		} // Resume in full access has no workspace snapshot.
@@ -274,7 +297,7 @@ func TestCodexPersistedModeSurvivesRestartAndAppliesNextTurn(t *testing.T) {
 			t.Fatalf("%s next turn used %s", mode, turn.ApprovalPolicy)
 		}
 	}
-	if got, _ := n.state.get(other); !reflect.DeepEqual(got, untouched) {
+	if got, _ := recordtest.Get(n.state, other); !reflect.DeepEqual(got, untouched) {
 		t.Fatalf("other session changed: %+v", got)
 	}
 	if got, err := os.ReadFile(rollout); err != nil || string(got) != string(history) {
@@ -286,17 +309,16 @@ func TestCodexInheritedPolicyRefusalHasNoFallback(t *testing.T) {
 	for _, method := range []string{"thread/start", "thread/resume", "turn/start"} {
 		n := codexTestNode(t)
 		withFakeHub(t, n)
-		_, c, f := newFakeCodex(t, n, t.TempDir())
-		c.p.id, c.threadID = testThread, testThread
+		p, c, f := newFakeCodexOn(t, n, t.TempDir(), agentexec.CodexLink{Thread: testThread}, func(s *procNow) { s.ID = testThread })
 		const refusal = "configured permissions are not allowed by managed requirements"
 		f.mu.Lock()
 		f.errors = map[string]string{method: refusal}
 		f.mu.Unlock()
 		var err error
 		if method == "turn/start" {
-			err = c.deliver(context.Background(), "", "policy check", nil)
+			err = askCodex(context.Background(), n, c, "", "policy check", nil)
 		} else {
-			err = c.start(context.Background(), testThread, c.p.cwd, method == "thread/resume")
+			err = n.openAssistantCodex(context.Background(), c, testThread, p.StartedWith().Cwd, method == "thread/resume")
 		}
 		if err == nil || !strings.Contains(err.Error(), refusal) || len(f.sent(method)) != 1 {
 			t.Fatalf("%s did not propagate the inherited-policy refusal: %v", method, err)
@@ -307,14 +329,14 @@ func TestCodexInheritedPolicyRefusalHasNoFallback(t *testing.T) {
 func TestCodexFullAccessKeepsConnectorProxyRules(t *testing.T) {
 	api := newFakeAPI(t)
 	n, _ := gateNode(t, api.URL, proto.LarkRule{Method: "DELETE", Path: "/messages/*", Action: "deny"})
-	n.modes = map[string]sessionModes{}
+	resetSettingsBook(n)
 	n.noteModes(testThread, proto.ModeBypass, "")
-	base, release, err := n.gates().open("ex", testThread)
+	base, release, err := openGate(n, "ex", testThread)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release()
-	if approval, _ := codexPolicy(proto.ModeBypass); approval != "never" {
+	if approval, _ := codex.ThreadPolicy(proto.ModeBypass); approval != "never" {
 		t.Fatal("full access is not native never")
 	}
 	// These requests go directly to the proxy, without a command approval callback.
@@ -338,8 +360,7 @@ func TestCodexFullAccessManagedRefusalIsReturned(t *testing.T) {
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	n.noteModes(testThread, proto.ModeBypass, "")
-	_, c, f := newFakeCodex(t, n, t.TempDir())
-	c.p.id, c.threadID = testThread, testThread
+	p, c, f := newFakeCodexOn(t, n, t.TempDir(), agentexec.CodexLink{Thread: testThread}, func(s *procNow) { s.ID = testThread })
 	const refusal = "approval policy never is not allowed by managed requirements"
 	f.errors = map[string]string{}
 	for _, method := range []string{"thread/start", "thread/resume", "turn/start"} {
@@ -348,9 +369,9 @@ func TestCodexFullAccessManagedRefusalIsReturned(t *testing.T) {
 		f.mu.Unlock()
 		var err error
 		if method == "turn/start" {
-			err = c.deliver(context.Background(), "", "policy check", nil)
+			err = askCodex(context.Background(), n, c, "", "policy check", nil)
 		} else {
-			err = c.start(context.Background(), testThread, filepath.Clean(c.p.cwd), method == "thread/resume")
+			err = n.openAssistantCodex(context.Background(), c, testThread, filepath.Clean(p.StartedWith().Cwd), method == "thread/resume")
 		}
 		if err == nil || !strings.Contains(err.Error(), refusal) {
 			t.Fatalf("%s did not return managed refusal: %v", method, err)
@@ -364,7 +385,7 @@ func TestCodexFullAccessManagedRefusalIsReturned(t *testing.T) {
 func assistantPermissionUpdates(t *testing.T, f *fakeAppServer, kept ...map[string]any) {
 	t.Helper()
 	f.results["configRequirements/read"] = map[string]any{"requirements": nil}
-	f.onCall = func(method string, raw json.RawMessage) (any, *codexError, bool) {
+	f.onCall = func(method string, raw json.RawMessage) (any, *nodekit.CodexError, bool) {
 		if method != "thread/settings/update" {
 			return nil, nil, false
 		}
@@ -394,60 +415,57 @@ func assistantSettings(t *testing.T) codexapptest.AssistantSettings {
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	p, c, f := newFakeCodex(t, n, t.TempDir())
+	var answer func()
 	return codexapptest.AssistantSettings{
 		ThreadID: testThread,
 		Sandbox:  codexSandboxPolicy,
 		Results:  f.results,
 		Reject:   func(method, message string) { f.errors = map[string]string{method: message} },
 		Updates:  func() { assistantPermissionUpdates(t, f) },
-		Start:    func() error { return c.start(t.Context(), "", p.cwd, false) },
+		Start:    func() error { return n.openAssistantCodex(t.Context(), c, "", p.StartedWith().Cwd, false) },
 		Register: func(mode string) {
-			n.state.put(testThread, sessionState{Launcher: "codex", Cwd: p.cwd, OriginKnown: true, AppMode: mode})
+			recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: p.StartedWith().Cwd, OriginKnown: true, AppMode: mode})
 			n.processes.Register(testThread, "", p)
 		},
 		SelectModel: func(model, effort, prior string, levels map[string][]string) {
-			p.id, c.threadID = testThread, testThread
-			p.model = modelExecution{Model: model, UseEffort: true, Effort: effort}
-			c.speedModel = prior
-			c.models = map[string]codexModelEfforts{}
-			for name, choices := range levels {
-				c.models[name] = codexModelEfforts{levels: choices}
-			}
+			p, c, f = newFakeCodexOn(t, n, t.TempDir(), agentexec.CodexLink{Thread: testThread, SpeedModel: prior}, func(v *procNow) {
+				v.ID, v.Model = testThread, modelExecution{Model: model, UseEffort: true, Effort: effort}
+			})
+			listModels(t, n, c, f, levels)
 		},
 		SwitchModel: func(model string) {
-			p.mu.Lock()
-			p.model.Model = model
-			p.mu.Unlock()
+			execution := p.Runs()
+			execution.Model = model
+			p.SwitchedTo(execution)
 		},
 		Readonly: func() {
-			n.state.update(testThread, func(st *sessionState) bool {
+			recordtest.Edit(n.state, testThread, func(st *recordtest.Row) bool {
 				st.DispatchReadonly = true
 				return true
 			})
 		},
 		AwaitApproval: func() {
-			c.mu.Lock()
-			c.turnID = "existing"
-			c.asks["waiting"] = func() {}
-			c.mu.Unlock()
+			codexEvent(t, c, "turn/started", map[string]any{"turn": map[string]string{"id": "existing"}})
+			answer = pendingAsk(c, "waiting")
 		},
 		EndApproval: func() (string, int, string) {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			turn, asks, mode := c.turnID, len(c.asks), c.permissions.Mode()
-			delete(c.asks, "waiting")
-			c.turnID = ""
+			waiting := func() int { _, _, asks, _ := c.Inventory(); return asks }
+			_, turn, _, permissions := c.Standing()
+			asks, mode := waiting(), permissions.Mode()
+			answer()
+			waitFor(t, "the approval to be answered", func() bool { return waiting() == 0 })
+			codexEvent(t, c, "turn/completed", map[string]any{"turn": map[string]string{"id": "existing", "status": "completed"}})
 			return turn, asks, mode
 		},
 		SetModes: n.setModes,
 		Mode:     n.codexPermissionMode,
 		Code:     refusalCode,
-		Rows:     n.assistantSessions,
-		Deliver:  func(text string) error { return c.deliver(t.Context(), "", text, nil) },
+		Rows:     func() []proto.Session { return n.assistantSessionsIn(nil) },
+		Deliver:  func(text string) error { return askCodex(t.Context(), n, c, "", text, nil) },
 		Sent: func(method string) []json.RawMessage {
 			var out []json.RawMessage
 			for _, call := range f.sent(method) {
-				out = append(out, call.Params)
+				out = append(out, json.RawMessage(call.Params))
 			}
 			return out
 		},
@@ -464,4 +482,14 @@ func TestCodexAssistantPermissionWhileAwaitingApproval(t *testing.T) {
 
 func TestCodexAssistantPermissionUnproven(t *testing.T) {
 	codexapptest.CheckAssistantPermissionUnproven(t, assistantSettings)
+}
+
+func codexEvent(t *testing.T, c *nodeassistant.CodexConn, method string, params map[string]any) {
+	t.Helper()
+	b, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var owner *Node // the connection's own
+	owner.codexNotified(c, method, b)
 }

@@ -5,14 +5,18 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"reflect"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 )
 
 // Use the wire contract rather than the new Go field so removing production changes still compiles.
-func reviewWakeStatus(t *testing.T, source string, submitted, checked time.Time) TodoPRStatus {
+func reviewWakeStatus(t *testing.T, source string, submitted, checked time.Time) stages.TodoPRStatus {
 	t.Helper()
 	fields := map[string]any{
 		"url": source, "state": "open", "head_oid": "head-current", "review": "changes_requested",
@@ -22,13 +26,9 @@ func reviewWakeStatus(t *testing.T, source string, submitted, checked time.Time)
 		fields["changes_requested_at"] = submitted
 	}
 	raw, err := json.Marshal(fields)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var status TodoPRStatus
-	if err := json.Unmarshal(raw, &status); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
+	var status stages.TodoPRStatus
+	mustDo(t, json.Unmarshal(raw, &status))
 	return status
 }
 
@@ -51,14 +51,14 @@ func TestPRReviewWakeBoundWait(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := todoNow(s, task.ID)
-			at := before.Supervision.parking().At
+			at := before.Supervision.Parking().At
 			sends := len(sentToAgent(f))
 			s.deploy.forge = &statusForge{status: reviewWakeStatus(t, source, at.Add(time.Second), at.Add(2*time.Second))}
 			s.sweepPRStatuses(ctx, at.Add(2*time.Second))
 			wokeBy := wakeBound(at.Add(2 * time.Second))
 			cur := todoNow(s, task.ID)
-			if cur.DoneAt != nil || cur.Supervision.State != reviewPending || cur.Supervision.Parked != nil ||
-				!slices.Equal(pendingKinds(s, task.ID), []string{sigReview}) {
+			if cur.DoneAt != nil || cur.Supervision.State != todobook.ReviewPending || cur.Supervision.Parked != nil ||
+				!slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigReview}) {
 				t.Fatalf("the bound change request did not return to review: %+v; signals %v", cur, pendingKinds(s, task.ID))
 			}
 			reviews := requireParkEnded(t, before.Supervision, cur.Supervision.Reviews, wokeBy)
@@ -70,7 +70,7 @@ func TestPRReviewWakeBoundWait(t *testing.T) {
 				t.Fatal("a change request waited for or replaced the other open PR")
 			}
 			s.sweepPRStatuses(ctx, at.Add(2*deployRecheck))
-			if !slices.Equal(pendingKinds(s, task.ID), []string{sigReview}) {
+			if !slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigReview}) {
 				t.Fatalf("the same review created another logical wake: %v", pendingKinds(s, task.ID))
 			}
 		})
@@ -97,14 +97,14 @@ func TestPRReviewWakeRejectsUnboundAndOldEvidence(t *testing.T) {
 				park = waitingPark()
 				park["reason"] = "Waiting for a person to answer on " + source
 			case "external event":
-				park["waiting_on"] = parkExternalEvent
+				park["waiting_on"] = todobook.ParkExternalEvent
 				park["evidence"] = testParkEvidence("external_event", "An external result", source, "The external result arrives")
 			case "date":
 				park["waiting_on"], park["until"] = parkDate, time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339)
 				park["evidence"] = testParkEvidence("date", "The scheduled date", source, "The scheduled date arrives")
 			}
 			if name == "legacy prose" {
-				seedLegacyPark(t, s, task.ID, "Wait for PR #12: "+source, parkSomeoneElse, "3d")
+				seedLegacyPark(t, s, task.ID, "Wait for PR #12: "+source, todobook.ParkSomeoneElse, "3d")
 			} else if _, err := reviewErr(s, task.ID, park); err != nil {
 				t.Fatal(err)
 			}
@@ -117,7 +117,7 @@ func TestPRReviewWakeRejectsUnboundAndOldEvidence(t *testing.T) {
 				}
 			}
 			before := todoNow(s, task.ID)
-			at := before.Supervision.parking().At
+			at := before.Supervision.Parking().At
 			if at.IsZero() {
 				at = time.Now().UTC()
 			}
@@ -150,11 +150,9 @@ func TestPRReviewWakeRejectsUnboundAndOldEvidence(t *testing.T) {
 			case "review pending":
 				status.Review = "pending"
 			}
-			if err := s.applyPRStatus(ctx, before, status); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.applyPRStatus(ctx, before, status))
 			cur := todoNow(s, task.ID)
-			if cur.Supervision.State != reviewParked || pendingReviewSignal(s, task.ID) ||
+			if cur.Supervision.State != todobook.ReviewParked || pendingReviewSignal(s, task.ID) ||
 				!reflect.DeepEqual(cur.Supervision.Reviews, before.Supervision.Reviews) {
 				t.Fatalf("%s woke or rewrote an unrelated/current wait: %+v", name, cur.Supervision)
 			}
@@ -164,11 +162,11 @@ func TestPRReviewWakeRejectsUnboundAndOldEvidence(t *testing.T) {
 
 type reviewWakeResponseForge struct {
 	fakeForge
-	status         TodoPRStatus
+	status         stages.TodoPRStatus
 	beforeResponse func()
 }
 
-func (f *reviewWakeResponseForge) PRStatus(context.Context, string, int) (TodoPRStatus, error) {
+func (f *reviewWakeResponseForge) PRStatus(context.Context, string, int) (stages.TodoPRStatus, error) {
 	if before := f.beforeResponse; before != nil {
 		f.beforeResponse = nil // once: the park it runs reads the PR status too (#30017's admission check)
 		before()
@@ -199,13 +197,13 @@ func TestPRReviewWakeRejectsReplacedWait(t *testing.T) {
 			}
 			s.sweepPRStatuses(ctx, now)
 			before := todoNow(s, task.ID)
-			if before.Supervision.State != reviewParked || pendingReviewSignal(s, task.ID) {
+			if before.Supervision.State != todobook.ReviewParked || pendingReviewSignal(s, task.ID) {
 				t.Fatal("a request captured before this park resolved it")
 			}
 			s.sweepPRStatuses(ctx, now.Add(deployRecheck))
 			wokeBy := wakeBound(now.Add(deployRecheck))
 			cur := todoNow(s, task.ID)
-			if cur.Supervision.State != reviewPending || !pendingReviewSignal(s, task.ID) {
+			if cur.Supervision.State != todobook.ReviewPending || !pendingReviewSignal(s, task.ID) {
 				t.Fatal("a fresh observation failed to resolve the same recorded wait")
 			}
 			if !reflect.DeepEqual(requireParkEnded(t, before.Supervision, cur.Supervision.Reviews, wokeBy), before.Supervision.Reviews) {
@@ -224,19 +222,15 @@ func TestPRReviewWakeRejectsOlderFacts(t *testing.T) {
 	if _, err := reviewErr(s, task.ID, mergePark(source)); err != nil {
 		t.Fatal(err)
 	}
-	at := todoNow(s, task.ID).Supervision.parking().At
+	at := todoNow(s, task.ID).Supervision.Parking().At
 	newer := reviewWakeStatus(t, source, time.Time{}, at.Add(3*time.Second))
 	newer.Review, newer.HeadOID = "approved", "newer-head"
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), newer); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), newer))
 	stale := reviewWakeStatus(t, source, at.Add(time.Second), at.Add(2*time.Second))
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), stale); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), stale))
 	cur := todoNow(s, task.ID)
 	if cur.PRStatus.Review != "approved" || cur.PRStatus.HeadOID != "newer-head" ||
-		cur.Supervision.State != reviewParked || pendingReviewSignal(s, task.ID) {
+		cur.Supervision.State != todobook.ReviewParked || pendingReviewSignal(s, task.ID) {
 		t.Fatalf("an old change request replaced newer head/review facts or woke the wait: %+v", cur)
 	}
 }
@@ -252,7 +246,7 @@ func TestPRReviewWakePersistsAndRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := todoNow(s, task.ID)
-	at := before.Supervision.parking().At
+	at := before.Supervision.Parking().At
 	status := reviewWakeStatus(t, source, at.Add(time.Second), at.Add(2*time.Second))
 	sends := len(sentToAgent(f))
 	database.down.Store(true)
@@ -260,7 +254,7 @@ func TestPRReviewWakePersistsAndRecovers(t *testing.T) {
 		t.Fatal("expected the supervision write to fail")
 	}
 	if cur := todoNow(s, task.ID); cur.PRStatus.Review != "changes_requested" ||
-		cur.Supervision.State != reviewParked || pendingReviewSignal(s, task.ID) || len(sentToAgent(f)) != sends {
+		cur.Supervision.State != todobook.ReviewParked || pendingReviewSignal(s, task.ID) || len(sentToAgent(f)) != sends {
 		t.Fatal("failed ledger write lost the saved observation or published a wake")
 	}
 	database.down.Store(false)
@@ -269,14 +263,10 @@ func TestPRReviewWakePersistsAndRecovers(t *testing.T) {
 	// this test reads; an hour's gather keeps it pending for the whole test.
 	again, _ := restartedOnTimed(t, overrideDB(database.DB, database), heldSuperviseTimings())
 	holdDigest(again)
-	if err := again.ensureTodosLoaded(ctx); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, again.ensureTodosLoaded(ctx))
 	stored := todoNow(again, task.ID)
 	raw, err := json.Marshal(stored.PRStatus)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	var fields map[string]any
 	if err := json.Unmarshal(raw, &fields); err != nil || fields["changes_requested_at"] != at.Add(time.Second).Format(time.RFC3339Nano) {
 		t.Fatalf("provider time did not survive a database reload: %s, %v", raw, err)
@@ -286,16 +276,12 @@ func TestPRReviewWakePersistsAndRecovers(t *testing.T) {
 	wokeBy := wakeBound(at.Add(2 * deployRecheck))
 	cur := todoNow(again, task.ID)
 	beforeHistory, err := json.Marshal(before.Supervision.Reviews)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	afterHistory, err := json.Marshal(cur.Supervision.Reviews)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cur.DoneAt != nil || cur.Supervision.State != reviewPending ||
+	mustDo(t, err)
+	if cur.DoneAt != nil || cur.Supervision.State != todobook.ReviewPending ||
 		cur.Supervision.Supervisor != before.Supervision.Supervisor ||
-		!slices.Equal(pendingKinds(again, task.ID), []string{sigReview}) {
+		!slices.Equal(pendingKinds(again, task.ID), []string{supervisequeue.SigReview}) {
 		t.Fatalf("the saved review did not recover through the same wait: state=%s closed=%v supervisor=%q/%q signals=%v; history=%s/%s",
 			cur.Supervision.State, cur.DoneAt != nil, cur.Supervision.Supervisor, before.Supervision.Supervisor,
 			pendingKinds(again, task.ID), afterHistory, beforeHistory)
@@ -307,11 +293,11 @@ func TestPRReviewWakePersistsAndRecovers(t *testing.T) {
 		t.Fatalf("the recovered wake rewrote the saved review's history: %s/%s", afterHistory, beforeHistory)
 	}
 	again.sweepPRStatuses(ctx, at.Add(3*deployRecheck))
-	if kinds := pendingKinds(again, task.ID); !slices.Equal(kinds, []string{sigReview}) {
+	if kinds := pendingKinds(again, task.ID); !slices.Equal(kinds, []string{supervisequeue.SigReview}) {
 		t.Fatalf("the same recorded review queued another logical wake: signals=%v", kinds)
 	}
 	rows, err := database.DB.ListTodoSupervision(ctx)
-	if err != nil || len(rows) != 1 || rows[0].State != reviewPending {
+	if err != nil || len(rows) != 1 || rows[0].State != todobook.ReviewPending {
 		t.Fatalf("recovered state was not persisted: %+v, %v", rows, err)
 	}
 	decisions, err := database.DB.ListTodoDecisions(ctx, task.ID, false)

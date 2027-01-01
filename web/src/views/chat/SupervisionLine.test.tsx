@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { currentLanguage, initI18n, t } from "../../i18n";
 import { applyLeadersEvent, resetDirectionNames } from "../../lib/direction-names";
 import { applyCompleteSessions, reset } from "../../lib/store";
@@ -11,6 +11,7 @@ import type { Item, Machine } from "../../lib/types";
 import { ChatContext } from "./chat-context";
 import { ChatLineView } from "./Lines";
 import SupervisionInput from "./SupervisionInput";
+import { preloadWorkDetails } from "./WorkGroup";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -64,6 +65,8 @@ let root: Root;
 let scope: string;
 let n = 0;
 
+// an opened summary's rows load on demand (#43969)
+beforeAll(() => preloadWorkDetails());
 beforeEach(async () => {
   await initI18n("zh-Hans");
   host = document.createElement("div");
@@ -123,13 +126,60 @@ describe("quiet supervision rendering", () => {
     expect(toggle().querySelector('[data-state="done"]')).not.toBeNull();
     expect(toggle().querySelector("span:last-child svg path")).not.toBeNull();
     expect(toggle().querySelector("[data-role-activity-binding]")?.textContent).toBe("@Project guide · Agy");
-    expect(toggle().textContent).toContain(t("chat-supervision.activity_title"));
     expect(toggle().textContent).toContain("Fictional result");
+    expect(toggle().textContent).not.toContain(t("chat-supervision.activity_title"));
     expect(toggle().textContent).toContain(t("chat-supervision.activity_done"));
     expect(toggle().getAttribute("aria-expanded")).toBe("false");
     await openTrace();
     expect(toggle().getAttribute("aria-expanded")).toBe("true");
     expect(host.querySelector("[data-answer]")?.textContent).toBe(answer.text);
+  });
+
+  it("promotes the prompt task title when summary is empty and falls back to the generic label only when genuinely empty", async () => {
+    const withTaskLines = chatLines([{ ...u, text: structured }], { live: true });
+    await act(async () => root.render(<ChatContext.Provider value={{ tasks: emptyTaskIndex(), subagents: [], scope, collaborationRoles: true }}>
+      <ChatLineView line={withTaskLines[0]} mid="fictional-machine" sid="fictional-chat" launcher="agy" assistant expandFold={async () => {}} />
+    </ChatContext.Provider>));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(toggle().textContent).toContain("Release notes");
+    expect(toggle().textContent).not.toContain(t("chat-supervision.activity_title"));
+
+    const emptyRound: ChatLine = { kind: "supervision", id: "empty-round", live: false, lines: [], source: { kind: "supervision" } };
+    await act(async () => root.render(<ChatContext.Provider value={{ tasks: emptyTaskIndex(), subagents: [], scope, collaborationRoles: true }}>
+      <ChatLineView line={emptyRound} mid="fictional-machine" sid="fictional-chat" launcher="agy" assistant expandFold={async () => {}} />
+    </ChatContext.Provider>));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(toggle().textContent).toContain(t("chat-supervision.activity_title"));
+  });
+
+  it("promotes substantive fallback text in SourceMessage supervision activity cards and falls back only when empty", async () => {
+    const [segWithBody] = segments([{ ...u, text: input, source: { kind: "supervision" } }, answer]);
+    const lineWithBody: ChatLine = { kind: "segment", id: segWithBody.id, seg: segWithBody, live: false };
+    await act(async () => {
+      root.render(<ChatContext.Provider value={{ tasks: emptyTaskIndex(), subagents: [], scope, collaborationRoles: true }}>
+        <ChatLineView line={lineWithBody} mid="fictional-machine" sid="fictional-chat" launcher="agy" assistant expandFold={async () => {}} />
+      </ChatContext.Provider>);
+    });
+    for (let i = 0; i < 2; i++) await act(async () => { await vi.dynamicImportSettled(); });
+    const btn = host.querySelector<HTMLButtonElement>("[data-role-activity-card] button[aria-expanded]")!;
+    expect(btn.textContent).toContain("Original fictional input");
+    expect(btn.textContent).not.toContain(t("chat-supervision.activity_title"));
+
+    const [segEmpty] = segments([{
+      id: "empty-sup#0", seq: 1, role: "user", kind: "text",
+      // i18n-ignore: synthetic supervision envelope without body text
+      text: '📋 督办：你派出去的任务有 1 个要你处理\n<persona-supervision level="triage" />\n这是 Persona 的督办消息',
+      source: { kind: "supervision" },
+    }, answer]);
+    const lineEmpty: ChatLine = { kind: "segment", id: segEmpty.id, seg: segEmpty, live: false };
+    await act(async () => {
+      root.render(<ChatContext.Provider value={{ tasks: emptyTaskIndex(), subagents: [], scope, collaborationRoles: true }}>
+        <ChatLineView line={lineEmpty} mid="fictional-machine" sid="fictional-chat" launcher="agy" assistant expandFold={async () => {}} />
+      </ChatContext.Provider>);
+    });
+    for (let i = 0; i < 2; i++) await act(async () => { await vi.dynamicImportSettled(); });
+    const emptyBtn = host.querySelector<HTMLButtonElement>("[data-role-activity-card] button[aria-expanded]")!;
+    expect(emptyBtn.textContent).toContain(t("chat-supervision.activity_title"));
   });
 
   it.each([[true, false, "working"], [false, true, "error"], [false, false, "done"]] as const)(
@@ -415,5 +465,17 @@ describe("quiet supervision rendering", () => {
     expect([...host.querySelectorAll("[data-supervision-task] header")].map((h) => h.textContent)).toEqual(
       reasons.map(([, reason], i) => "Task " + (i + 1) + "·" + reason),
     );
+  });
+
+  it("applies explicit semantic heading sizes to TaskSummary in embedded and standalone modes", async () => {
+    await act(async () => {
+      root.render(<SupervisionInput items={[{ ...u, text: structured }]} mid="fictional-machine" sid="fictional-chat" embedded />);
+    });
+    expect(host.querySelector("[data-supervision-task] h3")?.classList.contains("text-meta")).toBe(true);
+
+    await act(async () => {
+      root.render(<SupervisionInput items={[{ ...u, text: structured }]} mid="fictional-machine" sid="fictional-chat" />);
+    });
+    expect(host.querySelector("[data-supervision-task] h3")?.classList.contains("text-card-title")).toBe(true);
   });
 });

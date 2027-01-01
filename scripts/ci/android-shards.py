@@ -1,18 +1,73 @@
 #!/usr/bin/env python3
-"""Map literal Gradle project includes to two balanced CI lanes with disjoint, exhaustive unit tests."""
+"""Map literal Gradle project includes to twenty-nine balanced CI lanes with disjoint, exhaustive lint and unit tests."""
 import argparse
 from pathlib import Path
 import re
 import sys
 
 # Each lane is one Gradle invocation, so the upstream tasks its parts share run once per lane. The parts are
-# balanced by measured task time: lint-build with feature tests shard 0 and the modules (:module:*, #13433), and core,
-# feature shard 1 and platform/app.
+# balanced by measured task time across twenty-nine lanes to keep the critical path <=3m30s even on
+# partial/cold PR cache misses: seven disjoint Android lint lanes (splitting heavy `:feature:chat`, `:feature:settings`,
+# `:app`, and `:spacepro` into dedicated pods while `:platform:*` and fallback modules run in `lint-platform`), split
+# APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), fifteen disjoint unit-test lanes
+# splitting `:feature:chat`, `:feature:settings`, `:feature:assistant`, and `:app` debug into complementary Shots/Core
+# shards (`testDebugUnitTestShots` / `testDebugUnitTestCore`), isolating `:feature:agents`, `:core:hub`, the remaining
+# `:core:*` modules, `:module:*`, and `:app` Release unit tests, split empty-module-list test (Shots/Core) and lint
+# lanes, and two parallel disposable real-hub client lanes (core-only and full).
 PARTS = {
-    "lint-build-test-0": ("lint-build", "feature-0", "module"),
-    "test-1": ("core", "feature-1", "platform-app"),
+    "lint-core-module": ("lint-core", "lint-module"),
+    "lint-feature-chat": ("lint-feature-chat",),
+    "lint-feature-settings": ("lint-feature-settings",),
+    "lint-feature-other": ("lint-feature-other",),
+    "lint-app": ("lint-app",),
+    "lint-platform": ("lint-platform",),
+    "lint-spacepro": ("lint-spacepro",),
+    "build-apk": ("build",),
+    "build-guards": (),
+    "test-feature-chat-shots": ("feature-chat-shots",),
+    "test-feature-chat-core": ("feature-chat-core",),
+    "test-feature-settings-shots": ("feature-settings-shots",),
+    "test-feature-settings-core": ("feature-settings-core",),
+    "test-feature-assistant-shots": ("feature-assistant-shots",),
+    "test-feature-assistant-core": ("feature-assistant-core",),
+    "test-feature-agents": ("feature-agents",),
+    "test-feature-other": ("feature-other",),
+    "test-core-hub": ("core-hub",),
+    "test-core-other": ("core-other",),
+    "test-modules": ("module",),
+    "test-app-debug-shots": ("app-debug-shots",),
+    "test-app-debug-core": ("app-debug-core",),
+    "test-app-release": ("app-release",),
+    "test-platform-spacepro": ("platform-other",),
+    "core-alone-test-shots": (),
+    "core-alone-test-core": (),
+    "core-alone-lint": (),
+    "hub-edition-core-only": (),
+    "hub-edition-full": (),
 }
 LANES = ("full", *PARTS)
+DEDICATED_LINT_FEATURES = {
+    "lint-feature-chat": (":feature:chat",),
+    "lint-feature-settings": (":feature:settings",),
+}
+SHARDED_TEST_FEATURES = {
+    "feature-chat-shots": (":feature:chat", ":feature:chat:testDebugUnitTestShots"),
+    "feature-chat-core": (":feature:chat", ":feature:chat:testDebugUnitTestCore"),
+    "feature-settings-shots": (":feature:settings", ":feature:settings:testDebugUnitTestShots"),
+    "feature-settings-core": (":feature:settings", ":feature:settings:testDebugUnitTestCore"),
+    "feature-assistant-shots": (":feature:assistant", ":feature:assistant:testDebugUnitTestShots"),
+    "feature-assistant-core": (":feature:assistant", ":feature:assistant:testDebugUnitTestCore"),
+}
+DEDICATED_TEST_FEATURES = {
+    "feature-agents": (":feature:agents",),
+}
+DEDICATED_TEST_CORES = {
+    "core-hub": (":core:hub",),
+}
+ANDROID_LINT_PLUGIN = re.compile(
+    r'id\(\s*"(?:persona\.android\.(?:application|library)|com\.android\.(?:application|library|lint))"\s*\)'
+)
+JVM_ONLY_PLUGIN = re.compile(r'id\(\s*"persona\.jvm\.library"\s*\)')
 TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z_0-9]*|\S')
 GUARD = ":app:moduleGuard"
 PROJECT = re.compile(r":[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*\Z")
@@ -91,6 +146,26 @@ def modules(source):
     return sorted(set(projects))
 
 
+def lintable_modules(projects, android_root=None):
+    """Return every included project that defines an Android lint task; fail closed on unknown build scripts."""
+    if android_root is None:
+        return list(projects)
+    android_root = Path(android_root)
+    result = []
+    for project in projects:
+        build_file = android_root.joinpath(*project.lstrip(":").split(":")) / "build.gradle.kts"
+        if not build_file.is_file():
+            raise ValueError(f"Missing build.gradle.kts for included project {project}")
+        text = build_file.read_text()
+        if ANDROID_LINT_PLUGIN.search(text):
+            result.append(project)
+        elif JVM_ONLY_PLUGIN.search(text):
+            continue
+        else:
+            raise ValueError(f"Cannot determine whether {project} defines an Android lint task")
+    return result
+
+
 def test_part(project):
     if project.startswith(":core:"):
         return "core"
@@ -102,27 +177,90 @@ def test_part(project):
     return "platform-app"
 
 
-def part_tasks(projects, part):
-    if part == "lint-build":
-        # Unqualified lint covers every module; the debug APK proves the app still assembles; the module guard keeps
-        # core projects off :module:* (docs/android/android.md "Modules").
-        return ["lint", ":app:assembleDebug", GUARD]
-    if part.startswith("feature-"):
-        # Split the complete sorted feature set, including future modules, once.
-        features = [project for project in projects if test_part(project) == "feature"]
-        return [project + ":test" for project in features[int(part[-1])::2]]
+def part_tasks(projects, part, *, lint_projects=None):
+    if part.startswith("lint-"):
+        targets = projects if lint_projects is None else lint_projects
+        if part in DEDICATED_LINT_FEATURES:
+            wanted = set(DEDICATED_LINT_FEATURES[part])
+            return [project + ":lint" for project in targets if project in wanted]
+        if part == "lint-feature-other":
+            dedicated = {project for group in DEDICATED_LINT_FEATURES.values() for project in group}
+            return [
+                project + ":lint"
+                for project in targets
+                if test_part(project) == "feature" and project not in dedicated
+            ]
+        if part == "lint-app":
+            return [":app:lint"] if ":app" in targets else []
+        if part == "lint-spacepro":
+            return [":spacepro:lint"] if ":spacepro" in targets else []
+        if part == "lint-platform":
+            return [
+                project + ":lint"
+                for project in targets
+                if test_part(project) == "platform-app" and project not in {":app", ":spacepro"}
+            ]
+        bucket = part[len("lint-"):]
+        return [project + ":lint" for project in targets if test_part(project) == bucket]
+    if part == "build":
+        # The debug APK proves the app still assembles; the module guard keeps core projects off :module:*
+        # (docs/android/android.md "Modules").
+        return [":app:assembleDebug", GUARD]
+    if part in SHARDED_TEST_FEATURES:
+        project, task = SHARDED_TEST_FEATURES[part]
+        return [task] if project in projects else []
+    if part in DEDICATED_TEST_FEATURES:
+        wanted = set(DEDICATED_TEST_FEATURES[part])
+        return [project + ":test" for project in projects if project in wanted]
+    if part == "feature-other":
+        dedicated = {project for group in DEDICATED_TEST_FEATURES.values() for project in group} | {
+            project for project, _ in SHARDED_TEST_FEATURES.values()
+        }
+        return [
+            project + ":test"
+            for project in projects
+            if test_part(project) == "feature" and project not in dedicated
+        ]
+    if part in DEDICATED_TEST_CORES:
+        wanted = set(DEDICATED_TEST_CORES[part])
+        return [project + ":test" for project in projects if project in wanted]
+    if part == "core-other":
+        dedicated = {project for group in DEDICATED_TEST_CORES.values() for project in group}
+        return [
+            project + ":test"
+            for project in projects
+            if test_part(project) == "core" and project not in dedicated
+        ]
+    if part == "app-debug-shots":
+        return [":app:testDebugUnitTestShots"] if ":app" in projects else []
+    if part == "app-debug-core":
+        return [":app:testDebugUnitTestCore"] if ":app" in projects else []
+    if part == "app-release":
+        return [":app:testReleaseUnitTest"] if ":app" in projects else []
+    if part == "platform-other":
+        return [
+            project + ":test"
+            for project in projects
+            if test_part(project) == "platform-app" and project != ":app"
+        ]
     # The per-project test lifecycle task includes all variants (not only Debug),
     # and works for JVM modules too. No test filters or exclusions are introduced.
     return [project + ":test" for project in projects if test_part(project) == part]
 
 
-def tasks(source, lane):
+def tasks(source, lane, android_root=None):
     if lane not in LANES:
         raise ValueError("Unknown Android CI lane: " + lane)
     projects = modules(source)
     if lane == "full":
         return ["lint", "test", ":app:assembleDebug", GUARD]
-    return [task for part in PARTS[lane] for task in part_tasks(projects, part)]
+    needs_lint = any(part.startswith("lint-") for part in PARTS[lane])
+    lint_projects = lintable_modules(projects, android_root) if needs_lint else None
+    return [
+        task
+        for part in PARTS[lane]
+        for task in part_tasks(projects, part, lint_projects=lint_projects)
+    ]
 
 
 def main():
@@ -131,7 +269,7 @@ def main():
     parser.add_argument("--lane", choices=LANES, required=True)
     args = parser.parse_args()
     try:
-        selected = tasks(args.settings.read_text(), args.lane)
+        selected = tasks(args.settings.read_text(), args.lane, android_root=args.settings.parent)
     except (OSError, ValueError) as error:
         parser.exit(1, "Android CI shards: FAILED (" + str(error) + ")\n")
     for task in selected:

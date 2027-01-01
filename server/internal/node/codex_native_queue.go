@@ -1,68 +1,151 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// The native SQLite queue read layer stays node-owned: it reads the machine's
-// queue_*.sqlite through the node query seam and cache. The withdrawal
-// orchestration over those reads lives in codexdesktop.Driver; the Node methods
-// below are thin delegations so every white-box caller keeps its surface.
+// The queue the Codex App keeps in queue_*.sqlite, and the messages of ours that left a Codex queue without running.
 
-var codexNativeQueueCache codexqueue.NativeCache
+var codexNativeQueueCache codexcache.NativeCache
 
-// codexNativeQueueQuery is indirected so tests can verify cache hits without spawning sqlite3.
-var codexNativeQueueQuery = querySQLite
-
-// codexNativeQueue reads per-thread queued display texts from queue_*.sqlite, cached by DB+WAL stamp.
-func codexNativeQueue(home string) (map[string][]string, error) {
-	return codexNativeQueueIn(home, nil)
-}
-
-func codexNativeQueueIn(home string, pass *codexListPass) (map[string][]string, error) {
-	texts, _, _, err := codexNativeQueueItemsIn(home, pass)
-	return texts, err
-}
-
-func codexNativeQueueItems(home string) (texts map[string][]string, clientIDs map[string][]string, hasDB bool, err error) {
-	return codexNativeQueueItemsIn(home, nil)
-}
-
-func codexNativeQueueItemsIn(home string, pass *codexListPass) (texts map[string][]string, clientIDs map[string][]string, hasDB bool, err error) {
+// codexNativeQueueItemsIn is what waits in the queue of home for each thread, its texts and our message ids, cached by the
+// DB and WAL stamps.
+func codexNativeQueueItemsIn(home string, pass *listFS) (texts map[string][]string, clientIDs map[string][]string, internal map[string]int, hasDB bool, err error) {
 	var db string
 	if pass != nil {
 		if names, err := pass.dirNames(home); err == nil {
-			db = codexqueue.PickLatestCodexQueueDB(home, names)
+			db = codexcache.PickLatestCodexQueueDB(home, names)
 		}
 	} else {
-		db = codexqueue.LatestDB(home)
+		db = codexcache.LatestDB(home)
 	}
-	return codexNativeQueueCache.ReadDB(home, db, codexAppDBRefresh, func(db string) string {
-		return db + ";" + fileStamp(db) + fileStamp(db+"-wal") + codexSQLiteStamp()
-	}, codexNativeQueueQuery)
-}
-
-func (n *Node) codexSessionIDFor(home, threadID string) string {
-	return n.cdxDriver().CodexSessionIDFor(home, threadID)
+	return codexNativeQueueCache.ReadDB(home, db, appdb.Refresh, func(db string) string {
+		return db + ";" + fileStamp(db) + fileStamp(db+"-wal") + codexhistory.SQLiteStamp()
+	}, querySQLite)
 }
 
 func (n *Node) noteCodexQueued(sessionID, home, threadID, clientID string, source int) {
-	n.cdxDriver().NoteCodexQueued(sessionID, home, threadID, clientID, source)
+	n.codexWithdrawals.NoteQueued(sessionID, home, threadID, clientID, source, time.Now())
 }
 
+// markCodexQueuedConsumed notes that Send now put a queued message into the running turn. The echo record keeps it, so a
+// restarted node does not take the message for a withdrawn one.
 func (n *Node) markCodexQueuedConsumed(sessionID, clientID string) {
-	n.cdxDriver().MarkCodexQueuedConsumed(sessionID, clientID)
+	if sessionID == "" || clientID == "" {
+		return
+	}
+	now := time.Now()
+	n.codexWithdrawals.MarkConsumed(sessionID, clientID, now)
+	if rec, changed, matchedLine := n.echoes.MarkQueuedStatus(sessionID, clientID, true, now); changed && !matchedLine {
+		n.notifyEcho(rec)
+		n.notifySessionsSoon()
+	}
 }
 
-func (n *Node) markCodexQueuedWithdrawn(sessionID, clientID string) bool {
-	return n.cdxDriver().MarkCodexQueuedWithdrawn(sessionID, clientID)
+// markCodexQueuedWithdrawn notes that a queued message left the queue without running, unless the transcript has it. A
+// late departure check passes commit, which claims its own token: a claim that fails marks nothing and tells nobody.
+// The user's own edit passes nil.
+func (n *Node) markCodexQueuedWithdrawn(sessionID, clientID string, commit func(time.Time) bool) bool {
+	if sessionID == "" || clientID == "" {
+		return false
+	}
+	now := time.Now()
+	if commit != nil {
+		if n.echoes.MatchedLine(sessionID, clientID) {
+			n.codexWithdrawals.DropTracking(sessionID, clientID)
+			return false
+		}
+		if !commit(now) {
+			return false
+		}
+	}
+	rec, marked, matchedLine := n.echoes.MarkQueuedStatus(sessionID, clientID, false, now)
+	if matchedLine {
+		n.codexWithdrawals.DropTracking(sessionID, clientID)
+		return false
+	}
+	if marked {
+		n.notifyEcho(rec)
+	}
+	changed := commit != nil || n.codexWithdrawals.MarkWithdrawn(sessionID, clientID, now) || marked
+	if changed {
+		n.notifySessionsSoon()
+	}
+	return changed
 }
 
-func (n *Node) observeCodexQueueSnapshot(sessionID, home, threadID string, clientIDs []string, source int, authoritative bool) {
-	n.cdxDriver().ObserveCodexQueueSnapshot(sessionID, home, threadID, clientIDs, source, authoritative)
+// codexWithdrawLooks is when the transcript is looked at again after a queued message left the queue, before it counts
+// as withdrawn (#32509).
+var codexWithdrawLooks = []time.Duration{400 * time.Millisecond, 1200 * time.Millisecond}
+
+func (n *Node) Observe(sessionID, home, threadID string, clientIDs []string, source int, authoritative bool) {
+	if sessionID == "" {
+		return
+	}
+	for _, gone := range n.codexWithdrawals.ObserveSnapshot(sessionID, home, threadID, clientIDs, source, authoritative, time.Now(), transcriptindex.EchoWithin, n.echoes.HasExpected) {
+		go n.codexWithdrawals.VerifyDeparture(gone, codexWithdrawLooks, n.codexQueuedInTranscript, n.codexStillQueued, n.echoes.MatchedLine,
+			func(sessionID, clientID string, commit func(time.Time) bool) {
+				n.markCodexQueuedWithdrawn(sessionID, clientID, commit)
+			})
+	}
+}
+
+func (n *Node) codexQueuedInTranscript(sessionID, clientID string) (inTranscript, alreadyWithdrawn, readable bool) {
+	noted := func() (seen, withdrawn bool) {
+		rec, ok := n.echoes.Record(sessionID, clientID)
+		seen = ok && (rec.Line != "" || !rec.Consumed.IsZero())
+		return seen, ok && !seen && !rec.Withdrawn.IsZero()
+	}
+	if seen, withdrawn := noted(); seen || withdrawn {
+		return seen, withdrawn, true
+	}
+	f, err := n.file(sessionID)
+	if err != nil || n.refresh(sessionID, f) != nil {
+		return false, false, false
+	}
+	n.echoed(sessionID, f, nil)
+	if seen, withdrawn := noted(); seen || withdrawn {
+		return seen, withdrawn, true
+	}
+	items, _ := f.LoadedItems()
+	return slices.ContainsFunc(items, func(it proto.Item) bool {
+		return it.ClientMsgID != "" && strings.EqualFold(it.ClientMsgID, clientID)
+	}), false, true
+}
+
+func (n *Node) codexStillQueued(gone codexqueue.Candidate) (inQueue, readable bool) {
+	if gone.Source() == codexqueue.SourceWire {
+		if c, t, err := n.codexPool.Owner(gone.SessionID()); err == nil && c.Connected() && t.ID() != "" {
+			_, clientIDs, _, err := c.QueueSnapshot(t.ID())
+			return err == nil && codexqueue.ContainsClientID(clientIDs, gone.ClientMsgID()), err == nil
+		}
+	}
+	if gone.Home() == "" || gone.ThreadID() == "" {
+		return false, false
+	}
+	_, clientIDs, _, hasDB, err := codexNativeQueueItemsIn(gone.Home(), nil)
+	if err != nil || !hasDB {
+		return false, false
+	}
+	return codexqueue.ContainsClientID(clientIDs[gone.ThreadID()], gone.ClientMsgID()), true
 }
 
 func (n *Node) withdrawnQueuedIDs(sessionID string) []wireids.ClientMsgID {
-	return n.cdxDriver().WithdrawnQueuedIDs(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	const keep = 20 * time.Minute
+	now := time.Now()
+	return n.codexWithdrawals.MergeWithdrawn(sessionID, n.echoes.WithdrawnQueuedMap(sessionID, now, keep), n.echoes.MatchedLine, now)
 }

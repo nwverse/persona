@@ -30,11 +30,15 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extension/uistream"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
+	"github.com/nwverse/persona/server/internal/extmgr/invokehttp"
+	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
+	"github.com/nwverse/persona/server/internal/extmgr/spacetools"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/skydive/controlplane"
 	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
@@ -72,7 +76,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.starting.Store(true)
 	defer h.starting.Store(false)
 	h.refreshLocalDRQuarantine(ctx)
-	h.roleMemberApplied.Store(h.isMember())
+	h.roleMemberApplied.Store(h.memberNow())
 	h.startMail()
 	h.initAgents()
 	h.startConnectorGate(ctx) // the connectors' registry, with the gate's rules: connector_gate and the user's own
@@ -88,7 +92,11 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.extensions.stats.redact = h.redactOwnSecrets
 	h.startTokenRecord(ctx) // before any extension starts with a token (extension_scopes.go)
 	h.startConnectors(ctx)  // the extensions' connectors join here (attachExtensions)
-	h.startRecordingBridges()
+	if h.opts.Runtime != nil {
+		if admission := h.opts.Runtime.Start(); admission != nil {
+			h.opts.AudioStreamAdmission = admission
+		}
+	}
 	h.startExtensions(ctx)
 	h.startSpacesMigration(ctx) // existing users only; an installed/disabled choice wins
 	h.startSubscriptions(ctx)   // after the connectors it pulls from
@@ -118,6 +126,7 @@ func (h *Manager) Run(ctx context.Context) error {
 		h.waitForAlias(ctx, id)
 	}
 	h.publishReady()
+	go h.runLoop(ctx, h.memoryPurgeLoop)
 	if h.opts.ModuleAliasesChanged != nil {
 		h.opts.ModuleAliasesChanged()
 	}
@@ -160,11 +169,8 @@ func (h *Manager) shutdown() {
 		h.DrainExtensions(context.Background(), ExtensionDrainRequest{Reason: "manager_shutdown", TimeoutMS: int(shutdownDrainGrace.Milliseconds())})
 	}
 	h.stopExtensions()
-	h.closeSessionBridge()
-	h.closeAudioBridge()
-	h.closeTranscriptionBridge()
-	if h.opts.RecordingRuntime != nil {
-		h.opts.RecordingRuntime.CloseCandidateCapture()
+	if h.opts.Runtime != nil {
+		h.opts.Runtime.Close()
 	}
 	h.stopCollab() // the group turns in flight (collab_host.go)
 	if h.schedules != nil {
@@ -258,6 +264,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.notificationCategoryRoutes(api)
 	h.speechSetupRoutes(api)
 	h.textLookupRoutes(api)
+	h.peopleLookupRoutes(api)
 	h.messagingRoutes(api)
 	h.adminExtensionRoutes(api) // with the old /api/v1/admin/plugins paths
 	h.subscriptionRoutes(api)
@@ -267,6 +274,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.mapTileRoutes(api)
 	h.larkDocsRoutes(api)        // a Feishu document for the native reader, through lark-cli (lark_docs.go)
 	h.aggregateCursorRoutes(api) // read-only, off unless assistant.aggregate_cursor is on
+	controlplane.RegisterRoutes(api, h.skydive())
 	api.HandleFunc("POST /api/v1/error-reports", h.postErrorReports)
 	api.HandleFunc("POST /api/v1/telemetry/web", h.postWebTelemetry) // the web app's own timings (web_telemetry.go)
 	// the apps' Sentry SDK envelopes, forwarded to the operator's backend (sdk_envelope.go)
@@ -323,7 +331,7 @@ func (h *Manager) SocketRelay(options Options) *Manager {
 	}
 	stopped := make(chan struct{})
 	close(stopped)
-	return &Manager{opts: options, stopped: stopped, cfg: &Config{}, guestDM: guestdm.NopService{}}
+	return &Manager{opts: options, stopped: stopped, cfg: &Config{}, guestDM: guestdm.NewRegistry(nil)}
 }
 
 // assistantSocket hands one of assistantwire.SocketRoutes to the assistant in this process (Options.AssistantSocket).
@@ -525,10 +533,18 @@ func (h *Manager) Hello(res json.RawMessage) {
 		return
 	}
 	var before []string
+	var beforeLookBundles bool
 	if old := h.hello.Load(); old != nil {
 		before = old.Assistant.Machines
+		beforeLookBundles = old.LookBundles
 	}
 	h.hello.Store(&hl)
+	if beforeLookBundles != hl.LookBundles && h.startedNow() && h.extensions != nil {
+		go func() {
+			defer h.containPanic()
+			h.sendReport()
+		}()
+	}
 	if !slices.Equal(before, hl.Assistant.Machines) && h.startedNow() && h.extensions != nil {
 		// A computer just confirmed gets the skills for its Agents (agent_skills.go); the others' sets did not change.
 		go h.runLoop(h.extensions.runtimeContext(nil), h.syncAgentSkillsEverywhere)
@@ -538,12 +554,16 @@ func (h *Manager) Hello(res json.RawMessage) {
 	if !hl.Assistant.DRQuarantine && (wasDR || h.drLocalQuarantined.Load()) {
 		h.refreshLocalDRQuarantine(context.Background())
 	}
-	nowMember := h.isMember()
-	if h.roleMemberApplied.Swap(nowMember) != nowMember && h.startedNow() && h.extensions != nil {
-		go h.runLoop(h.extensions.runtimeContext(nil), h.extensions.roleChanged) // a member's center runs what runs once (mesh_group.go)
+	if member := h.memberNow(); h.followRole(member) {
+		if h.startedNow() && h.extensions != nil {
+			go h.runLoop(h.extensions.runtimeContext(nil), h.extensions.roleChanged) // a member's center runs what runs once (mesh_group.go)
+		}
 		go func() {
 			defer h.containPanic()
-			h.restartBot() // the center's Feishu bot answers for the group
+			if member || h.store == nil { // the center's Feishu bot answers for the group; a new host connects with what it reads
+				h.restartBot()
+			}
+			_ = h.loadBotSettings(context.Background())
 			h.sendReport()
 		}()
 	}
@@ -738,6 +758,12 @@ func (h *Manager) authorize(a extwire.Authorize) extwire.Authorized {
 	}
 	p := e.principal()
 	out := extwire.Authorized{Extension: p.Extension, Name: p.Name, Scopes: p.Scopes}
+	if h.extensions != nil {
+		if ok, handled, scope := invokehttp.Authorize(h.extensions.reg, e.extension, a.Method, a.Path); handled {
+			out.OK, out.Scope = ok, scope
+			return out
+		}
+	}
 	if dotSegment(a.Path) {
 		// A "." or ".." segment, escaped or not, is no route's: a decoded path (an older hub) would be cleaned onto
 		// another route than the one the escaped path is served on (#5182).
@@ -789,6 +815,7 @@ func (h *Manager) hubCall(ctx context.Context, method string, params json.RawMes
 		Proof     string          `json:"proof"`
 		Extension string          `json:"extension"`
 		ID        string          `json:"id"`
+		Digest    string          `json:"digest"`
 	}
 	if len(params) > 0 {
 		if err := json.Unmarshal(params, &a); err != nil {
@@ -837,6 +864,12 @@ func (h *Manager) hubCall(ctx context.Context, method string, params json.RawMes
 		bundle, ok := h.extensionWebShellBundle(a.Extension, a.ID)
 		if !ok {
 			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: "extensions: web shell not found"}
+		}
+		return bundle, nil
+	case extwire.HubLookBundle:
+		bundle, ok := h.extensionLookBundle(a.Extension, a.ID)
+		if !ok {
+			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: "extensions: look not found"}
 		}
 		return bundle, nil
 	}
@@ -915,11 +948,15 @@ func (h *Manager) sendReport() {
 // report is what the hub shows of the extensions now.
 func (h *Manager) report() extwire.Report {
 	r := extwire.Report{Features: h.features(), Machines: map[string]extwire.MachineExtras{}, BotIdentities: h.botIdentities(),
-		EventsDeclared: true, InboxAgentPrefixesDeclared: true}
+		EventsDeclared: true, InboxAgentPrefixesDeclared: true, PhoneToolsReady: true}
 	r.InboxAgentPrefixes, r.InboxAgentPrefixesUnreadable = h.inboxAgentPrefixes()
 	if h.extensions != nil {
 		r.ScreenKeepAwake = h.cua().awake()
-		r.Looks = h.extensionLooks()
+		if h.hubSupportsLookBundles() {
+			r.LookRefs = h.extensionLookRefs()
+		} else {
+			r.Looks = h.extensionLooks()
+		}
 		r.WebShells = h.extensionWebShells()
 	}
 	if ps := h.extensions; ps != nil {
@@ -929,7 +966,7 @@ func (h *Manager) report() extwire.Report {
 		// answers the same rows localized for the caller (#13402).
 		r.NotifyCategoriesDeclared = true
 		r.NotifyCategories = h.alertCategories(context.Background(), i18n.Default)
-		for _, p := range ps.reg.List() {
+		for _, p := range ps.reg.Snapshots() {
 			if !p.Record.Enabled || p.Problem != "" {
 				continue
 			}
@@ -937,7 +974,7 @@ func (h *Manager) report() extwire.Report {
 				r.PushGradingExtensions = append(r.PushGradingExtensions, p.Record.ID)
 			}
 			hp := ps.get(p.Record.ID)
-			if hp != nil && hp.kind == "voice" {
+			if hp != nil && len(p.Manifest.Items("voice")) != 0 {
 				r.VoiceExtensions = append(r.VoiceExtensions, p.Record.ID)
 			}
 			if hp == nil || hp.proc == nil || hp.proxy == nil {
@@ -948,7 +985,6 @@ func (h *Manager) report() extwire.Report {
 			}
 		}
 		slices.Sort(r.PushGradingExtensions)
-		slices.Sort(r.VoiceExtensions)
 		r.Modules = h.reportModules() // the modules approved installed extensions supply (module_providers.go)
 	}
 	for _, m := range h.machinesNow() {
@@ -1036,6 +1072,12 @@ func (h *Manager) AgentTools(ctx context.Context, assistant bool) (agents, assis
 			// The assistant owns this tool's prompt definition; the offer only routes execution and approval.
 			continue
 		}
+		if gate := h.toolGate(); gate.Protected(t.ext, string(t.item.ID)) {
+			scope := spacetools.FromContext(ctx, assistant)
+			if _, ok := gate.Dispatch(ctx, scope, t.ext, string(t.item.ID), assistant, scope.Session()); !ok {
+				continue
+			}
+		}
 		def := h.toolDef(ctx, t)
 		if t.agents {
 			extAgentTools = append(extAgentTools, def)
@@ -1116,7 +1158,8 @@ func (h *Manager) CallTool(ctx context.Context, machine, session, name string, a
 	// contribution flipping unoffered→offered after the assistant's discovery check cannot execute an extension tool
 	// from a health/domain space or a guest (the authorization is part of this atomic dispatch decision).
 	if t, ok := h.offered(ctx, name, assistant); ok {
-		if !h.mcpToolCallAllowed(ctx, assistant, t) {
+		t.run, ok = h.toolGate().Dispatch(ctx, spacetools.FromContext(ctx, assistant), t.ext, name, assistant, session)
+		if !ok {
 			return proto.TextResult(name+" is not offered in this conversation", true), true
 		}
 		by := asker{machine, session}
@@ -1138,7 +1181,7 @@ func (h *Manager) CallTool(ctx context.Context, machine, session, name string, a
 		return h.callCloudTool(ctx, session, name, args), true
 	case assistant && isIPhoneTool(name):
 		return h.callIPhoneToolFrom(ctx, machine, session, name, args), true
-	case assistant && isSubscriptionTool(name):
+	case assistant && sourcesubs.IsTool(name):
 		return h.callSubscriptionTool(ctx, asker{machine, session}, name, args), true
 	case assistant && isOrcaBotTool(name):
 		return h.callOrcaBotTool(ctx, name, args), true
@@ -1196,7 +1239,7 @@ func (h *Manager) ToolAccessIn(offers func() exttools.Offers, name string) (know
 		return true, false
 	case isCloudTool(name): // the hosts are read; an action is a write even when it only reads
 		return true, name == toolCloudHosts
-	case isSubscriptionTool(name):
+	case sourcesubs.IsTool(name):
 		return true, name == "subscription_list" || name == "subscription_get" ||
 			name == "subscription_sources" || name == "subscription_dry_run"
 	case isOrcaBotTool(name):
@@ -1224,91 +1267,40 @@ func (h *Manager) AssistantLark(ctx context.Context) (proto.AssistantLark, error
 	return h.assistantLark(ctx)
 }
 
-// extensionLooks are the looks of the extensions that are on, with their files (SVGs cleaned), for the hub.
-func (h *Manager) extensionLooks() []extwire.LookPackage {
-	var out []extwire.LookPackage
-	h.extensions.declared(func(p *extension.Extension) {
-		if p.Dir == "" {
-			return
-		}
-		for _, l := range p.Manifest.Looks() {
-			files := map[string][]byte{}
-			ok := true
-			for _, f := range l.Files() {
-				b, err := extension.ReadLookFile(p.Dir, f)
-				if err == nil && strings.HasSuffix(f, ".svg") {
-					b, err = extension.CleanSVG(b)
-				}
-				if err != nil {
-					h.logf("look %s of %s left out: %s: %v", l.ID, p.Record.ID, f, err)
-					ok = false
-					break
-				}
-				files[f] = b
-			}
-			if !ok {
-				continue
-			}
-			item, _ := json.Marshal(l)
-			out = append(out, extwire.LookPackage{Extension: p.Record.ID, ExtensionName: p.Full.Name, Version: p.Record.Version,
-				Item: item, Files: files})
-		}
-	})
+// hubSupportsLookBundles reports whether the connected hub negotiated on-demand look bundle pulling.
+func (h *Manager) hubSupportsLookBundles() bool {
+	hl := h.hello.Load()
+	return hl != nil && hl.LookBundles
+}
+
+func (h *Manager) extensionLooks() (out []extwire.LookPackage) {
+	h.extensions.declared(func(p *extension.Extension) { out = append(out, extension.BuildLookPackages(p, h.logf)...) })
 	return out
 }
 
-// extensionWebShells are lightweight validated Web/Desktop shell descriptors of enabled extensions, for the hub.
-func (h *Manager) extensionWebShells() []extwire.WebShellRef {
-	var out []extwire.WebShellRef
-	h.extensions.declared(func(p *extension.Extension) {
-		if p.Dir == "" {
-			return
-		}
-		for _, ws := range p.Manifest.WebShells() {
-			files, err := extension.ReadWebShellFiles(ws, p.Dir)
-			if err != nil {
-				h.logf("web_shell %s of %s left out: %v", ws.ID, p.Record.ID, err)
-				continue
-			}
-			out = append(out, extwire.WebShellRef{
-				Extension:     p.Record.ID,
-				ExtensionName: p.Full.Name,
-				Version:       p.Record.Version,
-				Item:          ws,
-				Digest:        extension.WebShellDigest(files),
-			})
-		}
-	})
+func (h *Manager) extensionLookRefs() (out []extwire.LookRef) {
+	h.extensions.declared(func(p *extension.Extension) { out = append(out, h.lookRefs.BuildLookRefs(p, h.logf)...) })
 	return out
 }
 
-// extensionWebShellBundle reads one enabled extension's validated static Web Shell bundle on demand for the hub.
-func (h *Manager) extensionWebShellBundle(extID, shellID string) (extwire.WebShellBundle, bool) {
-	var found extwire.WebShellBundle
-	var ok bool
+func (h *Manager) extensionLookBundle(extID, lookID string) (found extwire.LookBundle, ok bool) {
 	h.extensions.declared(func(p *extension.Extension) {
-		if ok || p.Dir == "" || p.Record.ID != extID {
-			return
+		if !ok && p.Record.ID == extID {
+			found, ok = extension.ReadLookBundle(p, lookID, h.logf)
 		}
-		for _, ws := range p.Manifest.WebShells() {
-			if string(ws.ID) != shellID {
-				continue
-			}
-			files, err := extension.ReadWebShellFiles(ws, p.Dir)
-			if err != nil {
-				h.logf("web_shell %s of %s left out: %v", ws.ID, p.Record.ID, err)
-				return
-			}
-			found = extwire.WebShellBundle{
-				Extension:     p.Record.ID,
-				ExtensionName: p.Full.Name,
-				Version:       p.Record.Version,
-				Item:          ws,
-				Digest:        extension.WebShellDigest(files),
-				Files:         files,
-			}
-			ok = true
-			return
+	})
+	return found, ok
+}
+
+func (h *Manager) extensionWebShells() (out []extwire.WebShellRef) {
+	h.extensions.declared(func(p *extension.Extension) { out = append(out, extension.BuildWebShellRefs(p, h.logf)...) })
+	return out
+}
+
+func (h *Manager) extensionWebShellBundle(extID, shellID string) (found extwire.WebShellBundle, ok bool) {
+	h.extensions.declared(func(p *extension.Extension) {
+		if !ok && p.Record.ID == extID {
+			found, ok = extension.ReadWebShellBundle(p, shellID, h.logf)
 		}
 	})
 	return found, ok

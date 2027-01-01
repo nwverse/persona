@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -74,7 +75,7 @@ func (n *Node) outsideAskCard(c claudeProc) (proto.Interaction, bool) {
 			metaTitle, metaCwd = m.title, m.cwd
 		}
 	}
-	cardID := outsideAskPrefix + shortHash(id+"\x00"+call.ToolUseID)
+	cardID := outsideAskPrefix + codexask.ShortHash(id+"\x00"+call.ToolUseID)
 	return claude.BuildOutsideAskCard(ix, call, cardID, id, c.Cwd, c.Name, c.NameSource, metaTitle, metaCwd, time.Now()), true
 }
 
@@ -94,11 +95,3 @@ func (n *Node) outsideAnswer(ctx context.Context, session, id string, r proto.Re
 
 // outsideAskGone refuses an answer to a question the session no longer waits on.
 const outsideAskGone = "Claude 已经不在等这个回答了（可能在电脑上答过了，或者这一轮被中断了），这次什么都没发。"
-
-func outsideAnswerText(ix proto.Interaction, r proto.Resolution) string {
-	return claude.OutsideAnswerText(ix, r)
-}
-
-func outsideAnswerTextIn(ix proto.Interaction, r proto.Resolution, language string) string {
-	return claude.OutsideAnswerTextIn(ix, r, language)
-}

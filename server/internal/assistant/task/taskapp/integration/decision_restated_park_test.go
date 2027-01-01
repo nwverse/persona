@@ -26,8 +26,8 @@ func TestARestatedOwnerPriorityParkIsAnsweredFromItsCard(t *testing.T) {
 }
 
 // The owner closes the to-do while its question's card is on the way. The question is kept with that card: a question of a
-// closed to-do is over for whoever reads it. Dropped at that moment, it would leave its claim in the book, and that holds
-// back later "Please verify" cards.
+// closed to-do is over for whoever reads it, and is not pushed. Its claim left in the book instead would hold back later
+// "Please verify" cards.
 func TestAQuestionWhoseToDoClosesWhileItsCardGoesOutIsKept(t *testing.T) {
 	closed := 0
 	e, cardID, _ := newLarkGrantEnv(t, decisionSeed{posting: func(svc http.Handler, todoID string) {
@@ -41,5 +41,8 @@ func TestAQuestionWhoseToDoClosesWhileItsCardGoesOutIsKept(t *testing.T) {
 	}
 	if ok, err := e.store.Setting(t.Context(), "assistant.acceptance", &asks); err != nil || !ok || asks[e.todoID].MessageID != cardID {
 		t.Fatalf("the question has card %q, want %q (kept=%v err=%v)", asks[e.todoID].MessageID, cardID, ok, err)
+	}
+	if e.hub.pushes != 0 {
+		t.Fatalf("%d pushes went out about a to-do the owner just closed", e.hub.pushes)
 	}
 }

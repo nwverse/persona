@@ -43,6 +43,14 @@ data class BackgroundFolding(
     val active: ActivePendingSignals? = null,
     /** Leader (direction) focused view: untitled follow-ups stay visible there, matching the web classifier. */
     val leaderFocused: Boolean = false,
+    /**
+     * Adopted read-only timeline policy (#37328). Non-null only when `ui_placements_timeline_v2`,
+     * `layout.timeline.adopted`, and the conversation's history `fold_classes` capability all hold; null keeps the
+     * existing legacy folding rules unchanged.
+     */
+    val timelinePolicy: TimelineReadPolicy? = null,
+    /** Source-authoritative timeline metadata returned by negotiated `timeline_meta=1` reads. */
+    val timelineEntries: List<persona.core.contracts.generated.TimelineEntryMeta> = emptyList(),
 ) {
     companion object {
         /** The source a folded supervision round stands under: drawn "Handled in the background" (iOS `SupervisionRecordLine`). */

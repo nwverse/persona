@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_connector import ME, Backend, Hub, NormalizeTest, message  # noqa: E402
 
 from larkx_persona import main  # noqa: E402
-from larkx_persona.command_routes import normalize_command_threads  # noqa: E402
+from larkx_persona.command_routes import CommandRoute, normalize_command_threads  # noqa: E402
 from larkx_persona.connector import (  # noqa: E402
     AGENT_EMPTY, AGENT_PREFIX, AGENT_PREFIX_LEAST, AGENT_PREFIX_MOST, AGENT_SUFFIX, AGENT_SUFFIX_LEAST, AGENT_SUFFIX_MOST,
     CHANNEL_IMAGE_MOST, MEMBERS_CACHE_SECONDS, Connector, agent_request, normalize_agent_prefix,
@@ -233,6 +233,18 @@ class CommandThreadTest(unittest.TestCase):
             received = self.receive(message(msg_id, "direct", index, sender=ME, text=text))
             self.assertEqual(received["text"], body)
             self.assert_route(received, "direct", f"cmd:projects:direct:{origin}")
+
+    def test_direct_reset_flag_is_case_insensitive_and_kept_as_command_token(self):
+        route = CommandRoute(
+            "/work", "per_chat_ttl", "projects", reset_flag="--Direct",
+        )
+        for text, body, reset in (
+            ("--direct plan", "plan", True),
+            ("--DIRECT plan", "plan", True),
+            ("--directly plan", "--directly plan", False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(route.request(text), (body, reset))
 
     def test_ack_targets_the_request_inside_a_topic_and_is_sent_once(self):
         self.initialize({"agent_command_threads": ['{"command":"/work","ack_text":"收到"}']})
@@ -620,6 +632,59 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(self.backend.sent, [("c1", "这是总结\n\n" + AGENT_SUFFIX, "m1")])
         self.assertEqual(self.c.channel_send({"ref": "r1", "text": "这是总结", "kind": "answer", "reply_to": "m1"}),
                          {"message_id": "m_new"})
+        self.assertEqual(len(self.backend.sent), 1)
+
+    def test_delegated_progress_waits_for_settlement(self):
+        self.c._on_live(message("m1", "c1", 1, sender=ME, text="/agent Check the report"))
+        self.handed()
+        params = {"ref": "r1", "text": "Work started", "kind": "answer", "reply_to": "m1", "work_pending": True}
+        out = self.c.channel_send(params)
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
+        self.assertEqual(self.c.channel_reply(params), out)
+        self.assertEqual(len(self.backend.sent), 1)
+        edit = self.c.channel_methods["edit"]
+        for invalid in ({"work_receipt": None}, {"work_receipt": ""}, {"work_receipt": 12},
+                        {"message_id": "m1", "text": "no edit"}):
+            with self.assertRaises(RpcError):
+                edit(invalid)
+        for extra in ({"text": ""}, {"message_id": None}, {"reply_to": "other"},
+                      {"message_id": "m1", "text": "no edit"}):
+            with self.assertRaises(RpcError):
+                edit(dict(extra, work_receipt=out["work_receipt"]))
+        edit({"work_receipt": "unknown"})
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
+        for _ in range(2):
+            self.c.channel_methods["edit"]({"work_receipt": out["work_receipt"]})
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt"), ("+", "m1", "DONE")])
+        self.assertEqual(len(self.backend.sent), 1)
+
+    def test_pending_reaction_is_account_scoped_and_a_final_reply_consumes_it(self):
+        self.c._on_live(message("m1", "c1", 1, sender=ME, text="/agent Check the report"))
+        self.handed()
+        reply = {"ref": "p", "text": "In progress", "kind": "answer", "reply_to": "m1"}
+        receipt = self.c.channel_reply(dict(reply, work_pending=True))["work_receipt"]
+        with mock.patch.object(self.c, "_account_id", "other"), self.assertRaises(RpcError):
+            self.c.channel_methods["edit"]({"work_receipt": receipt})
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
+        self.c.channel_reply(dict(reply, ref="final", text="Report ready"))
+        self.assertIsNone(self.c.store.pending_reaction(ME, receipt))
+        self.c.channel_methods["edit"]({"work_receipt": receipt})
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt"), ("+", "m1", "DONE")])
+
+    def test_settlement_retries_when_the_issuing_account_returns(self):
+        self.c._on_live(message("m1", "c1", 1, sender=ME, text="/agent Check the report"))
+        self.handed()
+        out = self.c.channel_send({"ref": "r", "text": "Started", "kind": "answer",
+                                   "reply_to": "m1", "work_pending": True})
+        params = {"work_receipt": out["work_receipt"]}
+        with mock.patch.object(self.c, "_account_id", "other"):
+            with self.assertRaises(RpcError):
+                self.c.channel_methods["edit"](params)
+            self.assertEqual(self.c.channel_methods["edit"]({"work_receipt": "unknown"}), {})
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt")])
+        self.assertEqual(self.c.channel_methods["edit"](params), {})
+        self.assertEqual(self.c.channel_methods["edit"](params), {})
+        self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt"), ("+", "m1", "DONE")])
         self.assertEqual(len(self.backend.sent), 1)
 
     def test_a_request_gets_on_it_then_done(self):
@@ -1117,11 +1182,14 @@ class AgentTopicTest(unittest.TestCase):
                 "auto_react_enabled",
                 "auto_react_emoji",
                 "agent_reply_suffix",
+                "bot_mention_wake",
                 "agent_mention",
                 "agent_trusted_rules",
+                "reaction_triggers",
                 "guest_dm_enabled",
                 "guest_dm_allowed_senders",
                 "guest_dm_allowed_chats",
+                "guest_dm_progress",
                 "guest_dm_plain",
                 "guest_group_scope",
                 "guest_groups",
@@ -1151,20 +1219,31 @@ class AgentTopicTest(unittest.TestCase):
                 "guest_dm_question_max_chars",
                 "guest_dm_max_answer_chars",
                 "guest_dm_conversation_idle_hours",
+                "guest_reply_delay_seconds",
+                "guest_owner_takeover_cooldown_seconds",
+                "guest_followup_debounce_seconds",
                 "agent_group_topics",
                 "agent_reply_in_thread",
                 "agent_quoted_reply_target",
                 "command_hooks",
                 "command_hook_url",
                 "command_hook_targets",
+                "mention_hook_targets",
                 "command_hook_context",
                 "command_hook_quote",
                 "message_retention_days",
+                "keep_recalled_messages",
+                "perspective_enabled",
+                "perspective_mode",
+                "perspective_profile_file",
+                "perspective_inline_notes",
+                "perspective_use_memory_hints",
             ],
         )
         self.assertEqual(props["message_retention_days"]["default"], 30)
         self.assertEqual(props["region"]["default"], "feishu")
         self.assertEqual(props["triage_rules"]["default"], "")
+        self.assertIs(props["guest_dm_progress"]["default"], False)
         self.assertEqual(props["agent_prefix"]["default"], AGENT_PREFIX)
         command_threads = props["agent_command_threads"]
         self.assertEqual(command_threads["type"], "array")
@@ -1197,6 +1276,9 @@ class AgentTopicTest(unittest.TestCase):
                 got["connector"] = self
 
             def start(self):
+                pass
+
+            def set_outbound_contributions(self, contributions):
                 pass
 
         real = main.Connector
@@ -1456,16 +1538,19 @@ class AgentPushTest(unittest.TestCase):
     def test_only_a_one_person_direct_chat_counts_as_my_own(self):
         # Fails closed (review of #843): only a direct chat with memberCount 1 owned by the user counts. The user's
         # chat with themself on a real account reports type 1, memberCount 1 and ownerId the user, and no userCount.
-        self.assertTrue(own_chat_ok({"type": 1, "memberCount": 1, "ownerId": ME}, ME))
-        self.assertTrue(own_chat_ok({"type": "P2P", "memberCount": "1", "ownerId": ME, "userCount": 1}, ME))
-        for info in (None, {}, {"type": "P2P"}, {"type": 1, "ownerId": ME}, {"type": 1, "memberCount": 1},
-                     {"type": 1, "memberCount": 1, "ownerId": "u_other"}, {"type": 1, "memberCount": 2, "ownerId": ME},
-                     {"type": 1, "memberCount": 0, "ownerId": ME}, {"type": 1, "memberCount": True, "ownerId": ME},
-                     {"type": 1, "memberCount": "x", "ownerId": ME}, {"type": 1, "memberCount": 1, "ownerId": ME, "userCount": 2},
-                     {"type": 1, "memberCount": 1, "ownerId": ME, "userCount": None},
-                     {"type": 2, "memberCount": 1, "ownerId": ME}, {"type": "GROUP", "memberCount": 1, "ownerId": ME}):
-            self.assertFalse(own_chat_ok(info, ME), info)
-        self.assertFalse(own_chat_ok({"type": 1, "memberCount": 1, "ownerId": ""}, ""))
+        good = {"id": "7001", "type": 1, "memberCount": 1, "ownerId": ME}
+        self.assertTrue(own_chat_ok(good, ME, "7001"))
+        self.assertTrue(own_chat_ok(dict(good, type="P2P", memberCount="1", userCount=1), ME, "7001"))
+        lacking = [{k: v for k, v in good.items() if k != name} for name in good]
+        for info in (None, {}, *lacking, dict(good, ownerId="u_other"), dict(good, memberCount=2),
+                     dict(good, memberCount=0), dict(good, memberCount=True), dict(good, memberCount="x"),
+                     dict(good, userCount=2), dict(good, userCount=None), dict(good, type=2), dict(good, type="GROUP"),
+                     # Proof about another chat, or about none, says nothing of this one.
+                     dict(good, id="7002"), dict(good, id=""), dict(good, id=None), dict(good, id=7001)):
+            self.assertFalse(own_chat_ok(info, ME, "7001"), info)
+        self.assertFalse(own_chat_ok(dict(good, ownerId=""), "", "7001"))
+        for chat in ("", "0", None, 7001):
+            self.assertFalse(own_chat_ok(dict(good, id=chat), ME, chat), chat)
 
     def test_the_manifest_declares_push(self):
         with open(os.path.join(main.ROOT, "persona-extension.json"), encoding="utf-8") as f:
@@ -2075,6 +2160,9 @@ class AgentReplyInThreadTest(unittest.TestCase):
                 got["connector"] = self
 
             def start(self):
+                pass
+
+            def set_outbound_contributions(self, contributions):
                 pass
 
         real = main.Connector

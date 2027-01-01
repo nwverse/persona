@@ -15,6 +15,20 @@ import (
 
 const pageSetLimit = 50
 
+// truncationNote returns a caption only when a list holds more rows than the
+// display limit. A list of exactly pageSetLimit rows is a normal last page and
+// must not claim truncation.
+func truncationNote(lang string, total int) *wire.Component {
+	if total <= pageSetLimit {
+		return nil
+	}
+	return &wire.Component{
+		Type:  "text",
+		Style: "caption",
+		Text:  tr(lang, "list.truncated", "count", strconv.Itoa(pageSetLimit)),
+	}
+}
+
 // Render draws one strength page. Every return path passes wire.CheckView and
 // read-only renders have all write controls removed a second time as a final
 // fail-closed pass.
@@ -71,11 +85,11 @@ func (s *Strength) buildSections(ctx context.Context, state *pageState, lang str
 	case "strength.exercise":
 		return s.exerciseSections(ctx, *state, lang, canWrite)
 	case "strength.workouts":
-		return s.workoutsSections(ctx, lang)
+		return s.workoutsSections(ctx, *state, lang)
 	case "strength.workout":
 		return s.workoutSections(ctx, *state, lang)
 	case "strength.plans":
-		return s.plansSections(ctx, lang)
+		return s.plansSections(ctx, lang, canWrite)
 	case "strength.report":
 		return s.reportSections(ctx, *state, lang)
 	case "strength.draft":
@@ -88,7 +102,7 @@ func (s *Strength) buildSections(ctx context.Context, state *pageState, lang str
 
 func (s *Strength) overviewSections(ctx context.Context, state pageState, lang string, canWrite bool) (string, []wire.Section, error) {
 	now := s.clock.Now()
-	summary, err := s.store.Summary(ctx, now.AddDate(0, 0, -7))
+	summary, err := s.weeklySummary(ctx, now)
 	if err != nil {
 		return "", nil, err
 	}
@@ -97,8 +111,10 @@ func (s *Strength) overviewSections(ctx context.Context, state pageState, lang s
 		return "", nil, err
 	}
 	summaryItems := []wire.Component{
-		{Type: "row", Key: "overview-sets", Title: tr(lang, "overview.sets"), Value: strconv.Itoa(summary.Sets)},
+		{Type: "row", Key: "overview-sets", Title: tr(lang, "report.sets"), Value: strconv.Itoa(summary.Sets)},
 		{Type: "row", Key: "overview-workouts", Title: tr(lang, "overview.workouts"), Value: strconv.Itoa(summary.Workouts)},
+		countRow("overview-warmups", tr(lang, "summary.warmups"), summary.Warmups),
+		countRow("overview-standalone", tr(lang, "summary.standalone"), summary.Standalone),
 	}
 	sections := []wire.Section{{Key: "overview", Title: tr(lang, "overview.week"), Items: summaryItems}}
 
@@ -120,6 +136,9 @@ func (s *Strength) overviewSections(ctx context.Context, state pageState, lang s
 			Action:   openAction("draft.open", "id", string(draft.ID)),
 		})
 	}
+	if note := truncationNote(lang, len(drafts)); note != nil {
+		draftItems = append(draftItems, *note)
+	}
 	sections = append(sections, wire.Section{Key: "drafts", Title: tr(lang, "overview.drafts"), Items: draftItems})
 
 	navigation := []wire.Component{
@@ -138,19 +157,53 @@ func (s *Strength) overviewSections(ctx context.Context, state pageState, lang s
 	return tr(lang, "area.title"), sections, nil
 }
 
+func archiveAction(exercise Exercise, lang string) wire.RowAction {
+	action := openAction("exercise.archive", "id", string(exercise.ID))
+	if exercise.ArchivedAt != nil {
+		action.ID = "exercise.restore"
+		return wire.RowAction{Title: tr(lang, "action.restore"), Action: *action}
+	}
+	action.Confirm = tr(lang, "confirm.archive_exercise", "name", exercise.Name)
+	return wire.RowAction{Title: tr(lang, "action.archive"), Action: *action}
+}
+
 func (s *Strength) exercisesSections(ctx context.Context, state pageState, lang string, canWrite bool) (string, []wire.Section, error) {
-	exercises, err := s.store.ListExercises(ctx, false)
+	all, err := s.store.ListExercises(ctx, true)
 	if err != nil {
 		return "", nil, err
 	}
+	exercises := make([]Exercise, 0, len(all))
+	hasArchived := false
+	for _, exercise := range all {
+		if exercise.DeletedAt != nil {
+			continue
+		}
+		archived := exercise.ArchivedAt != nil
+		hasArchived = hasArchived || archived
+		if archived == state.Archived {
+			exercises = append(exercises, exercise)
+		}
+	}
+	title := tr(lang, "exercises.title")
+	if state.Archived {
+		title = tr(lang, "exercises.archived")
+	}
 	items := make([]wire.Component, 0, min(len(exercises), pageSetLimit)+2)
 	if len(exercises) == 0 {
-		items = append(items, wire.Component{Type: "text", Text: tr(lang, "exercises.empty"), Style: "secondary"})
-	}
-	for _, exercise := range exercises {
-		if len(items) >= pageSetLimit {
-			break
+		empty := tr(lang, "exercises.empty")
+		if state.Archived {
+			empty = tr(lang, "exercises.none_archived")
+		} else if hasArchived {
+			empty = tr(lang, "exercises.none_active")
 		}
+		items = append(items, wire.Component{Type: "text", Text: empty, Style: "secondary"})
+	}
+	offset := state.ExercisesOffset
+	if offset < 0 || offset >= len(exercises) {
+		offset = 0
+	}
+	end := min(offset+pageSetLimit, len(exercises))
+	for _, exercise := range exercises[offset:end] {
 		row := wire.Component{
 			Type: "row", Key: "exercise-" + string(exercise.ID), Title: exercise.Name,
 			Subtitle: exerciseSubtitle(exercise, lang),
@@ -161,25 +214,34 @@ func (s *Strength) exercisesSections(ctx context.Context, state pageState, lang 
 			row.Value = tr(lang, "exercise.linked")
 		}
 		if canWrite {
-			row.Actions = []wire.RowAction{{
-				Title: tr(lang, "action.delete"), Role: wire.ButtonRoleDestructive,
-				Action: wire.Action{
-					ID: "exercise.delete", Confirm: tr(lang, "confirm.delete_exercise", "name", exercise.Name),
-					Values: map[string]string{"id": string(exercise.ID)},
-				},
-			}}
+			row.Actions = []wire.RowAction{archiveAction(exercise, lang)}
 		}
 		items = append(items, row)
 	}
-	sections := []wire.Section{{Key: "exercises", Title: tr(lang, "exercises.title"), Items: items}}
-	if canWrite {
+	if offset == 0 {
+		if note := truncationNote(lang, len(exercises)); note != nil {
+			items = append(items, *note)
+		}
+	} else {
+		items = append(items, navButton(tr(lang, "exercises.first"), "exercises.page"))
+	}
+	if end < len(exercises) {
+		items = append(items, navButtonWithValues(tr(lang, "exercises.more"), "exercises.page", map[string]string{"offset": strconv.Itoa(end)}))
+	}
+	if state.Archived {
+		items = append(items, navButton(tr(lang, "exercises.title"), "exercises"))
+	} else if hasArchived {
+		items = append(items, navButton(tr(lang, "exercises.archived"), "exercises.archived"))
+	}
+	sections := []wire.Section{{Key: "exercises", Title: title, Items: items}}
+	if canWrite && !state.Archived {
 		sections = append(sections, wire.Section{Key: "new-exercise", Title: tr(lang, "exercises.create"), Items: []wire.Component{
 			{Type: "field", Name: "new_exercise", Label: tr(lang, "field.exercise_name"), Kind: "text", Placeholder: tr(lang, "field.exercise_placeholder")},
 			{Type: "button", Title: tr(lang, "action.create"), Action: &wire.Action{ID: "exercise.create", Submit: true}},
 		}})
 	}
 	sections = append(sections, backSection(lang))
-	return tr(lang, "exercises.title"), sections, nil
+	return title, sections, nil
 }
 
 func (s *Strength) exerciseSections(ctx context.Context, state pageState, lang string, canWrite bool) (string, []wire.Section, error) {
@@ -195,6 +257,10 @@ func (s *Strength) exerciseSections(ctx context.Context, state pageState, lang s
 	}
 	if equipment := equipmentName(lang, exercise.Equipment); equipment != "" {
 		details = append(details, wire.Component{Type: "row", Key: "exercise-equipment", Title: tr(lang, "exercise.equipment"), Value: equipment})
+	}
+	if canWrite {
+		action := archiveAction(*exercise, lang)
+		details = append(details, wire.Component{Type: "button", Title: action.Title, Action: &action.Action})
 	}
 	sections := []wire.Section{{Key: "exercise", Title: tr(lang, "exercise.details"), Items: details}}
 
@@ -257,28 +323,14 @@ func (s *Strength) exerciseSections(ctx context.Context, state pageState, lang s
 		}
 	}
 
-	recent, err := s.store.ListSets(ctx, SetFilter{ExerciseID: exercise.ID, ActiveOnly: true, Limit: 10})
+	history, err := s.store.ExerciseHistory(ctx, historyQuery{id: exercise.ID, location: s.location, offset: state.HistoryOffset})
 	if err != nil {
 		return "", nil, err
 	}
-	if len(recent) > 0 {
-		items := make([]wire.Component, 0, len(recent))
-		for i, set := range recent {
-			if set.DeletedAt != nil {
-				continue
-			}
-			value := formatSet(set)
-			if set.Warmup {
-				value += " · " + tr(lang, "set.warmup")
-			}
-			items = append(items, wire.Component{
-				Type: "row", Key: "exercise-set-" + strconv.Itoa(i),
-				Title: formatTime(set.At, s.location), Value: value,
-			})
-		}
-		if len(items) > 0 {
-			sections = append(sections, wire.Section{Key: "recent", Title: tr(lang, "exercise.recent"), Items: items})
-		}
+	activeCount := history.total
+	sections = append(sections, performanceSection(lang, exercise.Name, history))
+	if activeCount > 0 || state.HistoryOffset > 0 {
+		sections = append(sections, s.historySection(lang, history, state.HistoryOffset))
 	}
 
 	if canWrite {
@@ -320,7 +372,7 @@ func (s *Strength) exerciseSections(ctx context.Context, state pageState, lang s
 		sections = append(sections, wire.Section{Key: "danger", Items: []wire.Component{{
 			Type: "button", Title: tr(lang, "action.delete"), Role: wire.ButtonRoleDestructive,
 			Action: &wire.Action{
-				ID: "exercise.delete", Confirm: tr(lang, "confirm.delete_exercise", "name", exercise.Name),
+				ID: "exercise.delete", Confirm: tr(lang, "confirm.delete_exercise", "count", activeCount, "name", exercise.Name),
 				Values: map[string]string{"id": string(exercise.ID)},
 			},
 		}}})
@@ -329,11 +381,15 @@ func (s *Strength) exerciseSections(ctx context.Context, state pageState, lang s
 	return exercise.Name, sections, nil
 }
 
-func (s *Strength) workoutsSections(ctx context.Context, lang string) (string, []wire.Section, error) {
+func (s *Strength) workoutsSections(ctx context.Context, state pageState, lang string) (string, []wire.Section, error) {
 	now := s.clock.Now()
-	workouts, err := s.store.WorkoutsBetween(ctx, now.AddDate(0, 0, -90), now.Add(24*time.Hour), pageSetLimit)
+	workouts, err := s.store.WorkoutPage(ctx, now.Add(time.Nanosecond), state.WorkoutsOffset, pageSetLimit+1)
 	if err != nil {
 		return "", nil, err
+	}
+	truncated := len(workouts) > pageSetLimit
+	if truncated {
+		workouts = workouts[:pageSetLimit]
 	}
 	items := make([]wire.Component, 0, len(workouts)+1)
 	if len(workouts) == 0 {
@@ -347,6 +403,7 @@ func (s *Strength) workoutsSections(ctx context.Context, lang string) (string, [
 			Action: openAction("workout.open", "id", string(workout.ID)),
 		})
 	}
+	items = append(items, pageButtons(lang, state.WorkoutsOffset, pageSetLimit, truncated)...)
 	return tr(lang, "workouts.title"), []wire.Section{
 		{Key: "workouts", Title: tr(lang, "workouts.title"), Items: items},
 		backSection(lang),
@@ -365,15 +422,18 @@ func (s *Strength) workoutSections(ctx context.Context, state pageState, lang st
 	if err != nil {
 		return "", nil, err
 	}
+	sets = activeSets(sets)
+	ids := make([]ExerciseID, 0, len(sets))
+	repeatable := len(sets) > 0 && len(sets) <= maxDraftSets
 	items := make([]wire.Component, 0, len(sets)+1)
 	if len(sets) == 0 {
 		items = append(items, wire.Component{Type: "text", Text: tr(lang, "workout.empty"), Style: "secondary"})
 	}
 	for i, set := range sets {
-		if set.DeletedAt != nil {
-			continue
-		}
-		name := exercises[set.ExerciseID].Name
+		ids = append(ids, set.ExerciseID)
+		exercise, exists := exercises[set.ExerciseID]
+		repeatable = repeatable && exists && exercise.selectable()
+		name := exercise.Name
 		if name == "" {
 			name = tr(lang, "report.unknown_exercise")
 		}
@@ -383,20 +443,30 @@ func (s *Strength) workoutSections(ctx context.Context, state pageState, lang st
 		}
 		items = append(items, wire.Component{
 			Type: "row", Key: "workout-set-" + strconv.Itoa(i), Title: name,
-			Subtitle: formatTime(set.At, s.location), Value: value,
+			Subtitle: formatTime(set.At, s.location), Value: value, Action: openAction("history.compare", "id", string(set.ExerciseID)),
 		})
+	}
+	counts := summarizeSets(sets, 1)
+	actions := []wire.Component{navButtonWithValues(tr(lang, "action.report_workout"), "report.workout", map[string]string{"id": string(workout.ID)})}
+	if repeatable {
+		actions = append(actions, navButton(tr(lang, "action.repeat"), "draft.repeat"))
 	}
 	sections := []wire.Section{
 		{Key: "workout", Title: formatTime(workout.Start, s.location), Items: items},
-		{Key: "workout-actions", Items: []wire.Component{
-			navButtonWithValues(tr(lang, "action.report_workout"), "report.workout", map[string]string{"id": string(workout.ID)}),
+		{Key: "workout-summary", Items: []wire.Component{
+			countRow("workout-working", tr(lang, "report.sets"), counts.Sets),
+			countRow("workout-warmups", tr(lang, "summary.warmups"), counts.Warmups),
 		}},
-		backSection(lang),
+		{Key: "workout-actions", Items: actions},
 	}
+	if len(ids) > 0 {
+		sections = append(sections, s.comparison(ctx, lang, state, ids, exercises, workout))
+	}
+	sections = append(sections, backSection(lang))
 	return tr(lang, "workout.title"), sections, nil
 }
 
-func (s *Strength) plansSections(ctx context.Context, lang string) (string, []wire.Section, error) {
+func (s *Strength) plansSections(ctx context.Context, lang string, canWrite bool) (string, []wire.Section, error) {
 	plans, err := s.Plans(ctx)
 	if err != nil {
 		return "", nil, err
@@ -418,7 +488,11 @@ func (s *Strength) plansSections(ctx context.Context, lang string) (string, []wi
 			Type: "row", Key: "plan-" + string(plan.ID), Title: day.In(s.location).Format("2006-01-02"),
 			Value: countText(lang, "plan.entry_one", "plan.entry_many", len(plan.Entries)),
 		})
+		size := 0
+		repeatable := canWrite && len(plan.Entries) > 0
 		for i, entry := range plan.Entries {
+			repeatable = repeatable && validatePlanEntry(entry, exercises) == nil
+			size += entry.Sets
 			name := exercises[entry.ExerciseID].Name
 			if name == "" {
 				name = tr(lang, "report.unknown_exercise")
@@ -427,6 +501,10 @@ func (s *Strength) plansSections(ctx context.Context, lang string) (string, []wi
 				Type: "row", Key: "plan-" + string(plan.ID) + "-entry-" + strconv.Itoa(i),
 				Title: name, Value: tr(lang, "plan.entry_value", "sets", entry.Sets, "reps", entry.Reps),
 			})
+		}
+		if repeatable && size <= maxDraftSets {
+			items = append(items, wire.Component{Type: "text", Style: "caption", Text: tr(lang, "plan.weights")})
+			items = append(items, navButtonWithValues(tr(lang, "action.follow"), "draft.repeat", map[string]string{"id": string(plan.ID)}))
 		}
 	}
 	return tr(lang, "plans.title"), []wire.Section{
@@ -447,6 +525,8 @@ func (s *Strength) reportSections(ctx context.Context, state pageState, lang str
 	items := []wire.Component{
 		{Type: "row", Key: "report-workouts", Title: tr(lang, "report.workouts"), Value: strconv.Itoa(report.Workouts)},
 		{Type: "row", Key: "report-sets", Title: tr(lang, "report.sets"), Value: strconv.Itoa(report.Sets)},
+		countRow("report-warmups", tr(lang, "summary.warmups"), report.Warmups),
+		countRow("report-standalone", tr(lang, "summary.standalone"), report.Standalone),
 		{Type: "row", Key: "report-reps", Title: tr(lang, "report.reps"), Value: strconv.Itoa(report.Reps)},
 		{Type: "row", Key: "report-volume", Title: tr(lang, "report.volume"), Value: formatKg(report.VolumeKg)},
 	}
@@ -463,8 +543,8 @@ func (s *Strength) reportSections(ctx context.Context, state pageState, lang str
 		}
 		exerciseItems = append(exerciseItems, wire.Component{
 			Type: "row", Key: "report-exercise-" + string(exercise.ExerciseID), Title: name,
-			Value:  tr(lang, "report.exercise_value", "sets", exercise.Sets, "reps", exercise.Reps, "volume", formatKg(exercise.VolumeKg)),
-			Detail: tr(lang, "report.exercise_detail", "weight", formatKg(exercise.BestWeightKg), "e1rm", formatKg(exercise.EstimatedOneRMKg)),
+			Subtitle: tr(lang, "report.exercise_value", "sets", exercise.Sets, "reps", exercise.Reps, "volume", formatKg(exercise.VolumeKg)) + " · " +
+				tr(lang, "report.exercise_detail", "weight", formatKg(exercise.BestWeightKg), "e1rm", formatKg(exercise.EstimatedOneRMKg)),
 		})
 	}
 	sections = append(sections, wire.Section{Key: "report-exercises", Title: tr(lang, "report.exercises"), Items: exerciseItems})
@@ -480,6 +560,29 @@ func (s *Strength) reportSections(ctx context.Context, state pageState, lang str
 	}
 	sections = append(sections, backSection(lang))
 	return tr(lang, "report.title"), sections, nil
+}
+
+func selectableChoices(exercises map[ExerciseID]Exercise, limit int) []wire.Choice {
+	active := make([]Exercise, 0, len(exercises))
+	for _, exercise := range exercises {
+		if exercise.selectable() {
+			active = append(active, exercise)
+		}
+	}
+	sort.Slice(active, func(i, j int) bool {
+		if active[i].Name != active[j].Name {
+			return active[i].Name < active[j].Name
+		}
+		return active[i].ID < active[j].ID
+	})
+	if limit > 0 && len(active) > limit {
+		active = active[:limit]
+	}
+	choices := make([]wire.Choice, 0, len(active))
+	for _, exercise := range active {
+		choices = append(choices, wire.Choice{Value: string(exercise.ID), Title: exercise.Name})
+	}
+	return choices
 }
 
 func (s *Strength) draftSections(ctx context.Context, state *pageState, lang string, canWrite bool) (string, []wire.Section, error) {
@@ -513,18 +616,20 @@ func (s *Strength) draftSections(ctx context.Context, state *pageState, lang str
 		{Type: "row", Key: "draft-status-row", Title: status, Value: formatTime(draft.UpdatedAt, s.location)},
 	}}}
 
+	ids := make([]ExerciseID, 0, len(draft.Body.Sets))
 	workoutItems := make([]wire.Component, 0, len(draft.Body.Sets)+1)
 	if draft.Kind == DraftWorkout && len(draft.Body.Sets) == 0 {
 		workoutItems = append(workoutItems, wire.Component{Type: "text", Text: tr(lang, "draft.empty"), Style: "secondary"})
 	}
 	for i, set := range draft.Body.Sets {
+		ids = append(ids, set.ExerciseID)
 		name := exercises[set.ExerciseID].Name
 		if name == "" {
 			name = tr(lang, "report.unknown_exercise")
 		}
 		row := wire.Component{
 			Type: "row", Key: "draft-set-" + strconv.Itoa(i), Title: name,
-			Value: formatDraftSet(set),
+			Value: formatDraftSet(set), Action: openAction("history.compare", "id", string(set.ExerciseID)),
 		}
 		if set.Warmup {
 			row.Subtitle = tr(lang, "set.warmup")
@@ -542,6 +647,9 @@ func (s *Strength) draftSections(ctx context.Context, state *pageState, lang str
 	}
 	if draft.Kind == DraftWorkout {
 		sections = append(sections, wire.Section{Key: "draft-sets", Title: tr(lang, "draft.sets"), Items: workoutItems})
+		if len(ids) > 0 && draft.Status == DraftOpen {
+			sections = append(sections, s.comparison(ctx, lang, *state, ids, exercises, nil))
+		}
 	}
 
 	if draft.Kind == DraftPlan {
@@ -564,26 +672,7 @@ func (s *Strength) draftSections(ctx context.Context, state *pageState, lang str
 
 	if canWrite && draft.Status == DraftOpen {
 		if draft.Kind == DraftWorkout {
-			active := make([]Exercise, 0, len(exercises))
-			for _, exercise := range exercises {
-				if exercise.DeletedAt == nil {
-					active = append(active, exercise)
-				}
-			}
-			sort.Slice(active, func(i, j int) bool {
-				if active[i].Name != active[j].Name {
-					return active[i].Name < active[j].Name
-				}
-				return active[i].ID < active[j].ID
-			})
-			if len(active) > 0 {
-				choices := make([]wire.Choice, 0, min(len(active), pageSetLimit))
-				for _, exercise := range active {
-					if len(choices) >= pageSetLimit {
-						break
-					}
-					choices = append(choices, wire.Choice{Value: string(exercise.ID), Title: exercise.Name})
-				}
+			if choices := selectableChoices(exercises, pageSetLimit); len(choices) > 0 {
 				form := []wire.Component{
 					{Type: "field", Name: "exercise", Label: tr(lang, "field.exercise"), Kind: "choice", Choices: choices},
 					{Type: "field", Name: "weight", Label: tr(lang, "field.weight"), Kind: "number", Placeholder: "20"},

@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,11 +51,9 @@ func TestRetiredAgentRowUsesSessionHost(t *testing.T) {
 				writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
 					`{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`,
 					`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"`+strings.Repeat("done ", 600)+`"}]},"uuid":"a1","parentUuid":"u1"}`)
-				n.agents[sidA] = host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1", AgentStatus: proto.StatusDone}
+				seedLiveAgent(n, sidA, host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1", AgentStatus: proto.StatusDone})
 				if remembered == "state" {
-					n.state.put(sidA, sessionState{Pane: "w1:p1", Launcher: "cc", Cwd: cwd})
-				} else {
-					n.lastPanes = map[string]string{sidA: "w1:p1"}
+					recordtest.Put(n.state, sidA, recordtest.Row{Pane: "w1:p1", Launcher: "cc", Cwd: cwd})
 				}
 				quitsOn(f, "w1:p1", sidA, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidA))
 				res, err := request(t, n, "session.retire", map[string]any{"session_id": sidA})
@@ -84,7 +83,7 @@ func TestStoppedRuntimeRowIsUnchanged(t *testing.T) {
 					`{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`,
 					`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"`+strings.Repeat("done ", 600)+`"}]},"uuid":"a1","parentUuid":"u1"}`)
 				// A runtime takeover can leave the old terminal in the node's state.
-				n.state.put(sidA, sessionState{Pane: "w1:p1", Launcher: "cc", Cwd: cwd})
+				recordtest.Put(n.state, sidA, recordtest.Row{Pane: "w1:p1", Launcher: "cc", Cwd: cwd})
 				n.runtimes = newRuntimeRegistry()
 				if ownership == "known" {
 					n.runtimes.known[sidA] = knownSession{runtime: proto.EnginePaseo, label: "Paseo", at: time.Now()}
@@ -107,7 +106,7 @@ func keptAgent(t *testing.T) (*Node, *fakeHerdr, string) {
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
 		`{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`)
-	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd})
 	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, sidA)}))
 	f.reply("pane.process_info", map[string]any{"process_info": map[string]any{"foreground_processes": []any{
 		map[string]any{"pid": 1, "name": "zsh", "argv0": "-zsh"}}}})
@@ -156,44 +155,6 @@ func TestResumeRunsInTheKeptShell(t *testing.T) {
 	listSessions(t, n2)
 	if ctx := n2.inKeptTerminal(t.Context(), sidA, cwd); adoptedPane(ctx) != nil {
 		t.Error("resumed in a shell that left the session's directory")
-	}
-}
-
-// panes.list labels the terminal a stopped agent left with its session; "Close finished terminals"
-// (panes.close_finished) lists those as they are now (preview: nothing closed), closes only the ones the user
-// confirmed when it names them, and never a plain shell the user opened.
-func TestCloseFinishedTerminals(t *testing.T) {
-	n, f, cwd := keptAgent(t)
-	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{
-		shellPane("w1:p1", "w1:t1", "w1", cwd, sidA), shellPane("w1:p2", "w1:t2", "w1", cwd, "")}))
-	listSessions(t, n)
-	res, err := request(t, n, "panes.list", map[string]any{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := json.Marshal(res)
-	if s := string(b); !strings.Contains(s, `"pane":"w1:p1"`) || !strings.Contains(s, `"agent_session":"`+sidA+`"`) ||
-		strings.Count(s, `"agent_session"`) != 1 {
-		t.Fatalf("panes.list = %s", s)
-	}
-	f.reset()
-
-	res, err = request(t, n, "panes.close_finished", map[string]any{"preview": true})
-	if b, _ := json.Marshal(res["closed"]); err != nil || !strings.Contains(string(b), `"pane":"w1:p1"`) || strings.Contains(string(b), "w1:p2") {
-		t.Fatalf("preview = %v, %v", res, err)
-	}
-	res, err = request(t, n, "panes.close_finished", map[string]any{"panes": "w1:p9"})
-	if b, _ := json.Marshal(res["closed"]); err != nil || string(b) != "[]" {
-		t.Fatalf("not confirmed = %v, %v", res, err)
-	}
-	closesNothing(t, f)
-
-	res, err = request(t, n, "panes.close_finished", map[string]any{"panes": "w1:p1"})
-	if b, _ := json.Marshal(res["closed"]); err != nil || !strings.Contains(string(b), `"pane":"w1:p1"`) {
-		t.Fatalf("close = %v, %v", res, err)
-	}
-	if got := f.trace("tab.close", "pane.close"); len(got) != 1 || !strings.Contains(got[0], "w1:t1") {
-		t.Errorf("closed %q", got)
 	}
 }
 

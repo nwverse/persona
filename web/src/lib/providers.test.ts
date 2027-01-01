@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "./api";
 import {
+  applyTestedReportedModel,
   asksAuth,
   autoCheckable,
   fallbackTitle,
@@ -110,14 +111,15 @@ describe("formProblems", () => {
     // Codex runs without an address or key, so nothing keeps it from being tested
     expect(formProblems(ready({ agent: "codex", base_url: "", api_key: "" }), true).reach).toBe("");
   });
-  it("keeps supported chat headers while ignoring other unsupported draft values", () => {
+  it("keeps supported chat headers and proxy while ignoring other unsupported draft values", () => {
     const draft = ready({ kind: "api", api: "chat", headers: "invalid", headers_touched: true, proxy: "invalid", no_proxy: "example.com", env: "invalid", env_touched: true, timeout_ms: "bad", compact_window: "bad", max_context: "bad", effort: "high", opus_model: "tier-a", sonnet_model: "tier-b", haiku_model: "tier-c", fable_model: "tier-d", subagent_force: true });
-    expect(formProblems(draft, true).advanced).toBe("");
+    expect(formProblems(draft, true).advanced).toMatch(/代理/);
     expect(formProblems({ ...draft, api: "responses" }, true).advanced).not.toBe("");
     for (const body of [providerBody(draft, null), providerBody(draft, { name: "gw", kind: "api", api: "chat", model: "m1" }), probeBody(draft, null)]) {
       expect(body).toHaveProperty("headers", "invalid");
-      expect(body).not.toHaveProperty("proxy");
-      for (const key of ["no_proxy", "env", "timeout_ms", "compact_window", "max_context", "opus_model", "sonnet_model", "haiku_model", "fable_model", "subagent_force"]) expect(body).not.toHaveProperty(key);
+      expect(body).toHaveProperty("proxy", "invalid");
+      expect(body).toHaveProperty("no_proxy", "example.com");
+      for (const key of ["env", "timeout_ms", "compact_window", "max_context", "opus_model", "sonnet_model", "haiku_model", "fable_model", "subagent_force"]) expect(body).not.toHaveProperty(key);
     }
     expect(providerBody(draft, null)).toHaveProperty("effort", "high");
     expect(probeBody(draft, null, "m1")).toHaveProperty("effort", "high");
@@ -175,7 +177,9 @@ describe("providerBody", () => {
   });
   it("leaves purpose and default alias migration to the hub when legacy Chat tier settings are cleared", () => {
     const old: ProviderView = { name: "chat", kind: "api", api: "chat", model: "Sonnet[1m]", sonnet_model: "gw/sonnet", small_model: "gw/fast", proxy: "http://proxy.example.com" };
-    expect(providerBody(formFromView(old), old, true)).toMatchObject({ model: "Sonnet[1m]", small_model: "", sonnet_model: "", proxy: "" });
+    expect(providerBody(formFromView(old), old, true)).toMatchObject({ model: "Sonnet[1m]", small_model: "", sonnet_model: "" });
+    expect(providerBody(formFromView(old), old, true)).not.toHaveProperty("proxy");
+    expect(legacyChatClears(old)).not.toHaveProperty("proxy");
   });
   it("a new provider sends what is set, not the empty ones", () => {
     const b = providerBody(ready({ timeout_ms: "30000", subagent_force: true }), null);
@@ -221,6 +225,11 @@ describe("providerBody", () => {
     expect(b).toMatchObject({ proxy: "", timeout_ms: 900000, headers: "", env: " HTTPS_PROXY=" });
     expect(b).not.toHaveProperty("models");
     expect(b).not.toHaveProperty("effort");
+  });
+  it("sends proxy_changed when proxy was edited even if the final value equals the masked view", () => {
+    const old: ProviderView = { ...stored, proxy: "http://proxy.example.com:8080" };
+    const f = { ...formFromView(old), proxy: "http://proxy.example.com:8080", proxy_touched: true };
+    expect(providerBody(f, old)).toMatchObject({ proxy: "http://proxy.example.com:8080", proxy_changed: true });
   });
   it("unchecking a model sends the new list", () => {
     const f = formFromView(stored);
@@ -644,3 +653,52 @@ describe("providerBody engine-launcher protocol", () => {
     expect(providerBody(ready({ kind: "launcher", agent: "claude", api: "messages" }), null)).toMatchObject({ api: "messages" });
   });
 });
+
+describe("ProviderModel.reported_model (#43195)", () => {
+  it("auto-populates reported_model when a passing test echoes a different model ID without overwriting manual edits", () => {
+    const base = [formModel({ id: "gateway/team-model-alpha-cc" }), formModel({ id: "gateway/team-model-beta-cc" })];
+    const filled = applyTestedReportedModel(base, "gateway/team-model-alpha-cc", "model-alpha-20261118");
+    expect(filled[0].reported_model).toBe("model-alpha-20261118");
+    expect(filled[1].reported_model).toBe("");
+
+    // Window-suffixed tested ID also matches the bare configured row ID.
+    const withWindow = applyTestedReportedModel(base, "gateway/team-model-alpha-cc[1m]", "model-alpha-20261118");
+    expect(withWindow[0].reported_model).toBe("model-alpha-20261118");
+
+    // No-op when sameModelId already treats the echoed ID as the same model.
+    expect(applyTestedReportedModel(base, "gateway/team-model-alpha-cc", "team-model-alpha-cc-20261118")).toBe(base);
+
+    // Never clobbers an already saved/populated value or a user-cleared row.
+    expect(applyTestedReportedModel(filled, "gateway/team-model-alpha-cc", "model-other-20261118")).toBe(filled);
+    const manuallyCleared = [{ ...base[0], reported_model: "", reported_model_manual: true }];
+    expect(applyTestedReportedModel(manuallyCleared, "gateway/team-model-alpha-cc", "model-alpha-20261118")).toBe(manuallyCleared);
+  });
+
+  it("preserves reported_model across discovery, formFromView, save and explicit clear", () => {
+    const view: ProviderView = {
+      ...stored,
+      model: "gateway/team-model-alpha-cc",
+      models: [{ id: "gateway/team-model-alpha-cc", reported_model: "model-alpha-20261118" }],
+      catalog_models: [{ id: "gateway/team-model-alpha-cc", name: "Team Alpha" }, { id: "gateway/team-model-beta-cc" }],
+    };
+    const opened = formFromView(view);
+    expect(opened.models[0].reported_model).toBe("model-alpha-20261118");
+    expect(providerBody(opened, view)).not.toHaveProperty("models");
+
+    // Re-discovery from a gateway omitting reported_model keeps the configured value.
+    const rediscovered = mergeDiscovered(opened.models, [{ id: "gateway/team-model-alpha-cc", max_output_tokens: 8192 }]);
+    expect(rediscovered[0].reported_model).toBe("model-alpha-20261118");
+
+    // Explicit clear sends reported_model: "" so the hub clears the stored value.
+    const cleared = { ...opened, models: opened.models.map((m, i) => (i === 0 ? { ...m, reported_model: "", reported_model_manual: true } : m)) };
+    expect(providerBody(cleared, view).models).toEqual([{ id: "gateway/team-model-alpha-cc", name: "Team Alpha", reported_model: "", no_effort: false }]);
+  });
+
+  it("rejects control characters or overly long reported_model values", () => {
+    const badCtrl = ready({ models: [{ ...formModel({ id: "m1" }), reported_model: "model\nalpha" }] });
+    expect(formProblems(badCtrl, true).models).toMatch(/256/);
+    const badLen = ready({ models: [{ ...formModel({ id: "m1" }), reported_model: "a".repeat(257) }] });
+    expect(formProblems(badLen, true).models).toMatch(/256/);
+  });
+});
+

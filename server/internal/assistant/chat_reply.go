@@ -9,6 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -27,14 +30,11 @@ import (
 // waits. The Inbox's own handling of the batch is unchanged.
 
 const (
-	// chatReplyTool is the relay kind of a chat's new messages told to a conversation that wrote there as the user.
-	chatReplyTool = "chat_reply"
+
 	// chatReplyWindow: a send older than this opens nothing, and what was told is forgotten after it.
 	chatReplyWindow = 24 * time.Hour
 	// chatReplyGap: one conversation hears of one chat at most this often.
 	chatReplyGap = 10 * time.Minute
-	// chatReplyContextMax is how many characters of the messages' text one message carries: the newest.
-	chatReplyContextMax = 3000
 	// chatReplyMutedChatsKey is the persona_settings key listing Lark chats muted from chat_reply relays.
 	chatReplyMutedChatsKey = "assistant.chat_reply_relay_muted_chats"
 	chatReplyMutedChatsMax = 200
@@ -48,20 +48,6 @@ const (
 	chatReplyClockSkew = 2 * time.Minute
 )
 
-// chatReply is what a chat_reply message tells, kept with it in the queue (relayMsg.Chat) so that a later batch of the
-// same chat merges into it, after a restart too.
-type chatReply struct {
-	Thread string    `json:"thread"`
-	Title  string    `json:"title,omitempty"`
-	Group  bool      `json:"group,omitempty"`  // a group chat; else a direct one
-	Sender string    `json:"sender,omitempty"` // who wrote the newest message
-	Sent   time.Time `json:"sent"`             // the conversation's latest send there
-	IDs    []string  `json:"ids"`              // the messages it tells, by the connector's ids
-	// Earlier: Context also has messages a chat_reply that went in before told.
-	Earlier bool   `json:"earlier,omitempty"`
-	Context string `json:"context"`
-}
-
 type chatReplyMeta struct {
 	title string
 	group bool
@@ -74,7 +60,7 @@ type chatReplyBook struct {
 	running sync.Mutex // one round's batches at a time
 	mu      sync.Mutex
 	told    map[string]*chatTold // by chatReplyKey
-	// refused: by conversation, when the owner was pushed that it refused a chat_reply for good (chatReplyRefused); one
+	// refused: by conversation, when the owner was pushed that it refused a chat_reply for good (chatReplyRefusalDue); one
 	// push until a chat_reply goes into it again or chatReplyWindow is over. In memory: a restart may push once more.
 	refused        map[string]time.Time
 	meta           map[string]chatReplyMeta // by feed ID
@@ -146,55 +132,15 @@ type chatSentStore interface {
 // dropQueuedChatReplies removes matching chat_reply messages still waiting in relay queues: every one for an empty
 // feed, else only that chat's (with before, only those tied to sends at or before it). One draining at a queue's head is dropped by the drain via chatReplyStale.
 func (s *Service) dropQueuedChatReplies(ctx context.Context, feed string, before time.Time) {
-	b := &s.relays
-	b.mu.Lock()
-	if !s.relayLocked(ctx) {
-		b.mu.Unlock()
-		return
-	}
-	changed := false
-	for to, q := range b.st.Queue {
-		kept := q[:0:0]
-		for i, m := range q {
-			if m.Tool == chatReplyTool && !(i == 0 && b.draining[to]) && chatReplyMatchesDrop(m, feed, before) {
-				changed = true
-				continue
-			}
-			kept = append(kept, m)
-		}
-		if len(kept) == 0 {
-			delete(b.st.Queue, to)
-		} else {
-			b.st.Queue[to] = kept
-		}
-	}
-	if changed {
-		s.saveRelayBestEffortLocked()
-	}
-	b.mu.Unlock()
-	if changed {
+	if s.relays.DropChatBefore(ctx, feed, before) {
 		s.publish(ctx)
 	}
 }
 
-func chatReplyMatchesDrop(m relayMsg, feed string, before time.Time) bool {
-	if feed == "" {
-		return true
-	}
-	if m.Chat == nil {
-		return false
-	}
-	f, ok := larkChatFeed(m.Chat.Thread)
-	if !ok || f != feed {
-		return false
-	}
-	return before.IsZero() || !m.Chat.Sent.After(before)
-}
-
 // chatReplyStale reports whether a queued chat_reply about to drain should be discarded because the global switch is
 // off, the chat is muted, or the owner personally spoke in that chat after the assistant's send.
-func (s *Service) chatReplyStale(ctx context.Context, msg relayMsg) bool {
-	if msg.Tool != chatReplyTool {
+func (s *Service) chatReplyStale(ctx context.Context, msg relay.Message) bool {
+	if msg.Tool != relay.ChatReplyTool {
 		return false
 	}
 	cfg := s.settings(ctx)
@@ -204,7 +150,7 @@ func (s *Service) chatReplyStale(ctx context.Context, msg relayMsg) bool {
 	if msg.Chat == nil {
 		return false
 	}
-	feed, ok := larkChatFeed(msg.Chat.Thread)
+	feed, ok := outboundvoice.LarkChatFeed(msg.Chat.Thread)
 	if !ok {
 		return false
 	}
@@ -349,7 +295,7 @@ func (s *Service) tellChatWriters(ctx context.Context, src assistantwire.InboxSo
 		if g := t.Group; g == nil || g.Batch == "" || len(g.New) == 0 || t.Done != "" || t.Kind == KindBot {
 			continue
 		}
-		if _, ok := larkChatFeed(t.Thread); ok {
+		if _, ok := outboundvoice.LarkChatFeed(t.Thread); ok {
 			batches = append(batches, t)
 		}
 	}
@@ -370,7 +316,7 @@ func (s *Service) tellChatTakeover(ctx context.Context, to string, t connector.I
 	text := prompts.RenderChatTakeover(prompts.ChatTakeover{Title: clip(oneLine(t.Title), 60), Group: t.Kind != KindDM,
 		At: at.In(s.location(ctx)).Format("01-02 15:04")})
 	s.logf("chat replies: the owner took over %s; %s is told", short(t.Thread), short(to))
-	s.relayOrQueue(ctx, to, relayMsg{From: t.Thread, FromTitle: "Persona", Tool: taskEndTool, Text: text, At: time.Now().UTC()}) // i18n-ignore: the queue's label
+	s.relayOrQueue(ctx, to, relay.Message{From: t.Thread, FromTitle: "Persona", Tool: relay.TaskEndTool, Text: text, At: time.Now().UTC()}) // i18n-ignore: the queue's label
 }
 
 // tellChatBatches tells each conversation that wrote into a batch's chat as the user (in the last chatReplyWindow and
@@ -392,7 +338,7 @@ func (s *Service) tellChatBatches(ctx context.Context, batches []connector.Inbox
 	var list []proto.Session
 	listed := false
 	for _, t := range batches {
-		feed, _ := larkChatFeed(t.Thread)
+		feed, _ := outboundvoice.LarkChatFeed(t.Thread)
 		s.noteChatMeta(feed, clip(oneLine(t.Title), 60), t.Kind != KindDM, now)
 		cfg := s.settings(ctx)
 		if chatReplyChatMuted(cfg, feed) {
@@ -482,7 +428,7 @@ func (s *Service) hintChatReply(ctx context.Context, to string, t connector.Inbo
 	lang := answerLanguage(s.hello(ctx).Locale)
 	text := prompts.RenderChatReplyHint(prompts.ChatReplyHint{Language: lang, Title: clip(oneLine(t.Title), 60), Group: t.Kind != KindDM})
 	s.logf("chat replies: the setting is off; the one-time hint goes to %s", short(to))
-	s.relayOrQueue(ctx, to, relayMsg{From: t.Thread, FromTitle: "Persona", Tool: taskEndTool, Text: text, At: time.Now().UTC()}) // i18n-ignore: the queue's label
+	s.relayOrQueue(ctx, to, relay.Message{From: t.Thread, FromTitle: "Persona", Tool: relay.TaskEndTool, Text: text, At: time.Now().UTC()}) // i18n-ignore: the queue's label
 }
 
 // chatWriter is a conversation that wrote into a chat as the user, and when it last did.
@@ -652,7 +598,7 @@ func ownerSpokeAfterSend(msgs []settleMsg, feed string, rows []db.SentAsUser, w 
 			continue
 		}
 		for mi, m := range msgs {
-			if claimedMsg[mi] || !m.Mine || m.Text == recalledText || m.ID != r.MessageRef {
+			if claimedMsg[mi] || !m.Mine || m.Text == inboxcontext.RecalledMessageText || m.ID != r.MessageRef {
 				continue
 			}
 			claimedRow[ri] = true
@@ -737,13 +683,13 @@ func ownerSpokeAfterSend(msgs []settleMsg, feed string, rows []db.SentAsUser, w 
 
 	var latest time.Time
 	for mi, m := range msgs {
-		if claimedMsg[mi] || !m.Mine || m.Text == recalledText {
+		if claimedMsg[mi] || !m.Mine || m.Text == inboxcontext.RecalledMessageText {
 			continue
 		}
 		var cand time.Time
 		switch {
 		case wPos != "" && m.Pos != "":
-			if !positionAfter(m.Pos, wPos) {
+			if !inboxcontext.PositionAfter(m.Pos, wPos) {
 				continue
 			}
 			cand = w.at
@@ -776,7 +722,7 @@ func matchUnreferencedRow(r db.SentAsUser, msgs []settleMsg, msgAt []time.Time, 
 	best, bestDelta := -1, time.Duration(0)
 	timedCount, untimedCount, untimedIdx := 0, 0, -1
 	for mi, m := range msgs {
-		if claimedMsg[mi] || !m.Mine || m.Text == recalledText || !match(mi, m) {
+		if claimedMsg[mi] || !m.Mine || m.Text == inboxcontext.RecalledMessageText || !match(mi, m) {
 			continue
 		}
 		if !msgHasAt[mi] {
@@ -819,7 +765,7 @@ func (s *Service) chatWriterOpen(ctx context.Context, machine, id string, list [
 		return false
 	}
 	c := &list[i]
-	return c.Assistant && !c.Archived && !c.IsDeleted() && !s.isArchived(id) && !s.isInboxModelCall(ctx, machine, id, "") &&
+	return c.Assistant && !c.Archived && !c.IsDeleted() && !s.archive().Has(id) && !s.isInboxModelCall(ctx, machine, id, "") &&
 		!s.isBackground(ctx, id)
 }
 
@@ -842,80 +788,27 @@ func (s *Service) tellChatBatch(ctx context.Context, to string, sent time.Time, 
 	if len(fresh) == 0 {
 		return // told already, or waiting to be
 	}
-	c := &chatReply{Thread: t.Thread, Title: clip(oneLine(t.Title), 60), Group: t.Kind != KindDM, Sender: clip(oneLine(t.Sender), 40),
-		Sent: sent.UTC(), IDs: fresh, Earlier: len(fresh) < len(t.Group.New), Context: lastRunes(strings.TrimSpace(t.Context), chatReplyContextMax)}
+	c := &relay.ChatReply{Thread: t.Thread, Title: clip(oneLine(t.Title), 60), Group: t.Kind != KindDM, Sender: clip(oneLine(t.Sender), 40),
+		Sent: sent.UTC(), IDs: fresh, Earlier: len(fresh) < len(t.Group.New), Context: lastRunes(strings.TrimSpace(t.Context), relay.ChatContextMax)}
 	loc, lang := s.location(ctx), answerLanguage(s.hello(ctx).Locale)
-	if s.mergeChatReply(to, c, t.Group.New, loc, lang, now) {
+	if s.relays.MergeChat(to, c, t.Group.New, loc, lang, now) {
 		s.logf("chat replies: %d new message(s) merged into the one waiting for %s", len(fresh), short(to))
 		s.publish(ctx)
 		return
 	}
-	msg := chatReplyMsg(c, loc, lang, now)
+	msg := relay.NewChatReply(c, loc, lang, now)
 	if due := went.Add(chatReplyGap); !went.IsZero() && due.After(now) {
 		msg.Due = due.UTC()
-	} else if s.chatReplyGoing(to, t.Thread) {
+	} else if s.relays.ChatInFlight(to, t.Thread) {
 		msg.Due = now.Add(chatReplyGap).UTC()
 	}
 	s.logf("chat replies: %d new message(s) for %s", len(fresh), short(to))
 	s.relayOrQueue(ctx, to, msg)
 }
 
-// mergeChatReply puts c into the chat_reply about that chat still queued for conversation to and says whether there was
-// one. batch is every message of c's batch: when it has all of the queued one's, its text replaces theirs, else they are joined.
-func (s *Service) mergeChatReply(to string, c *chatReply, batch []string, loc *time.Location, lang string, now time.Time) bool {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return false
-	}
-	q := b.st.Queue[to]
-	for i := range q {
-		old := q[i].Chat
-		if q[i].Tool != chatReplyTool || old == nil || old.Thread != c.Thread || i == 0 && b.draining[to] {
-			continue
-		}
-		m := *c
-		m.IDs = slices.Clone(old.IDs)
-		for _, id := range c.IDs {
-			if !slices.Contains(m.IDs, id) {
-				m.IDs = append(m.IDs, id)
-			}
-		}
-		if len(m.IDs) == len(old.IDs) {
-			return true // all of them wait in it already (queued before a restart)
-		}
-		if old.Sent.After(m.Sent) {
-			m.Sent = old.Sent
-		}
-		earlier := slices.ContainsFunc(batch, func(id string) bool { return !slices.Contains(m.IDs, id) })
-		if slices.ContainsFunc(old.IDs, func(id string) bool { return !slices.Contains(batch, id) }) {
-			m.Context = lastRunes(old.Context+"\n"+c.Context, chatReplyContextMax)
-			earlier = earlier || old.Earlier
-		}
-		m.Earlier = earlier
-		msg := chatReplyMsg(&m, loc, lang, now)
-		msg.Due = q[i].Due // the gap it waits for stays
-		q[i] = msg.replacing(q[i], now)
-		s.saveRelayBestEffortLocked()
-		return true
-	}
-	return false
-}
-
-// chatReplyGoing: the chat_reply about thread is going into conversation to right now (the head of its draining
-// queue); one that comes meanwhile waits its gap from now.
-func (s *Service) chatReplyGoing(to, thread string) bool {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	q := b.st.Queue[to]
-	return len(q) > 0 && b.draining[to] && q[0].Tool == chatReplyTool && q[0].Chat != nil && q[0].Chat.Thread == thread
-}
-
 // chatReplyDelivered: a chat_reply went into conversation to; the next one about that chat waits chatReplyGap. Its
 // messages count as told, also when it was queued before a restart. A refusal of to's is over: the next one is pushed.
-func (s *Service) chatReplyDelivered(to string, msg relayMsg) {
+func (s *Service) chatReplyDelivered(to string, msg relay.Message) {
 	b := &s.chatReplies
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -925,14 +818,21 @@ func (s *Service) chatReplyDelivered(to string, msg relayMsg) {
 
 // chatReplyRefused: conversation to refused chat_reply msg for good (relayRefused). It counts as gone for the gap, so
 // the chat's next batch waits chatReplyGap and what comes meanwhile merges into that one, not a try and a refusal per
-// batch; its messages count as told. True when the owner is to be pushed: the first such refusal by to since a
-// chat_reply last went into it, within chatReplyWindow.
-func (s *Service) chatReplyRefused(to string, msg relayMsg) bool {
+// batch; its messages count as told.
+func (s *Service) chatReplyRefused(to string, msg relay.Message) {
+	b := &s.chatReplies
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.wentLocked(to, msg, time.Now())
+}
+
+// chatReplyRefusalDue reports whether the owner is to be pushed now that to refused a chat_reply, and notes it: the first
+// such push since a chat_reply last went into to, within chatReplyWindow.
+func (s *Service) chatReplyRefusalDue(to string) bool {
 	b := &s.chatReplies
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
-	b.wentLocked(to, msg, now)
 	if at, pushed := b.refused[to]; pushed && now.Sub(at) <= chatReplyWindow {
 		return false
 	}
@@ -945,7 +845,7 @@ func (s *Service) chatReplyRefused(to string, msg relayMsg) bool {
 
 // wentLocked notes chat_reply msg as gone into conversation to at now: the gap starts, its messages are told. b.mu is
 // held.
-func (b *chatReplyBook) wentLocked(to string, msg relayMsg, now time.Time) {
+func (b *chatReplyBook) wentLocked(to string, msg relay.Message, now time.Time) {
 	if msg.Chat == nil {
 		return
 	}
@@ -956,19 +856,6 @@ func (b *chatReplyBook) wentLocked(to string, msg relayMsg, now time.Time) {
 			told.ids[id] = now
 		}
 	}
-}
-
-// chatReplyMsg is the relay message that tells c, in the owner's language (lang, answerLanguage) with the time of the
-// send in their zone.
-func chatReplyMsg(c *chatReply, loc *time.Location, lang string, now time.Time) relayMsg {
-	// i18n-ignore: the queue's label, as the task notices'
-	label := "群「" + c.Title + "」"
-	if !c.Group {
-		label = "私聊（" + c.Title + "）" // i18n-ignore: the queue's label, as the task notices'
-	}
-	text := prompts.RenderChatReply(prompts.ChatReply{Language: lang, Title: c.Title, Group: c.Group, Sender: c.Sender,
-		Sent: c.Sent.In(loc).Format("01-02 15:04"), Count: len(c.IDs), Earlier: c.Earlier, Context: c.Context})
-	return relayMsg{From: c.Thread, FromTitle: label, Tool: chatReplyTool, Text: text, At: now.UTC(), Chat: c}
 }
 
 // lastRunes is the end of s, at most n characters, starting with … where it was cut.

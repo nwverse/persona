@@ -1,15 +1,13 @@
 package extmgr
 
 import (
-	"bytes"
-	"encoding/json"
-	"io"
 	"reflect"
 	"slices"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
 )
 
 // githubHandoffID is the reserved GitHub installation and connector id. The
@@ -79,8 +77,26 @@ func githubTodayCard() extension.UIItem {
 	return extension.UIItem{ID: "github-today", Title: "GitHub", Placement: wire.PlacementOverviewCard, Opens: githubHandoffID}
 }
 
+// githubRepositoryProvider is the one repository_providers declaration the A2
+// package may add. The registry separately holds its hosts to the officially
+// signed package.
+func githubRepositoryProvider() extension.RepositoryProviderItem {
+	return extension.RepositoryProviderItem{
+		ID:           githubHandoffID,
+		Name:         "GitHub",
+		Hosts:        []string{"github.com", "www.github.com", "api.github.com", "ssh.github.com"},
+		Capabilities: []string{wire.RepositoryCapabilityPrStatus},
+	}
+}
+
+// githubPeopleLookup is the one people_lookup declaration the A2 package may add.
+func githubPeopleLookup() extension.PeopleLookupItem {
+	return extension.PeopleLookupItem{ID: githubHandoffID, Name: "GitHub", Prefixes: []string{githubHandoffID, "gh"}}
+}
+
 // githubHandoff admits a complete approved manifest: the legacy built-in /
-// compatible package, or the A2 top-level package with its two UI contributions.
+// compatible package, or the A2 top-level package with its two UI contributions
+// and, optionally, its repository provider and people lookup.
 func githubHandoff(m *extension.Manifest) bool {
 	return githubHandoffManifest(m, true)
 }
@@ -94,7 +110,7 @@ func githubHandoffActive(m *extension.Manifest) bool {
 
 func githubHandoffManifest(m *extension.Manifest, complete bool) bool {
 	if m == nil || m.ID != githubHandoffID || m.Runtime == nil || !m.Runtime.SpeaksRPC() || m.Runtime.HTTP ||
-		m.Runtime.IsDeno() || m.Node != nil || len(m.Secrets) != 0 || len(m.HostIntegrations) != 0 ||
+		m.Runtime.IsDeno() || m.Node != nil || len(m.Secrets) != 0 ||
 		len(m.Tools) != 0 || m.Auth != nil {
 		return false
 	}
@@ -103,7 +119,7 @@ func githubHandoffManifest(m *extension.Manifest, complete bool) bool {
 		return false
 	}
 	var connectors []extension.ConnectorItem
-	if err := decodeGitHubContribution(rawConnectors, &connectors); err != nil || len(connectors) != 1 {
+	if err := moduleslot.DecodeStrict(rawConnectors, &connectors); err != nil || len(connectors) != 1 {
 		return false
 	}
 	a2, ok := githubConnectorShape(connectors[0])
@@ -114,18 +130,6 @@ func githubHandoffManifest(m *extension.Manifest, complete bool) bool {
 		return false
 	}
 	return true
-}
-
-func decodeGitHubContribution(raw json.RawMessage, out any) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return err
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return io.ErrUnexpectedEOF
-	}
-	return nil
 }
 
 // githubConnectorShape compares the whole connector, not only its capability
@@ -165,20 +169,28 @@ func githubContributionPoints(m *extension.Manifest, a2, complete bool) bool {
 			if !a2 {
 				return false
 			}
+		case "repository_providers":
+			if !a2 || !moduleslot.OnlyItem(m.Contributes[point], githubRepositoryProvider()) {
+				return false
+			}
+		case "people_lookup":
+			if !a2 || !moduleslot.OnlyItem(m.Contributes[point], githubPeopleLookup()) {
+				return false
+			}
 		default:
 			return false
 		}
 	}
-	rawUI, hasUI := m.Contributes["ui"]
 	if !a2 {
-		return !hasUI && (!complete || len(m.Contributes) == 1)
+		return true // the connector alone: the loop refused every other point
 	}
-	if complete && (!hasUI || len(m.Contributes) != 2) {
+	rawUI, hasUI := m.Contributes["ui"]
+	if complete && !hasUI {
 		return false
 	}
 	var items []extension.UIItem
 	if hasUI {
-		if err := decodeGitHubContribution(rawUI, &items); err != nil {
+		if err := moduleslot.DecodeStrict(rawUI, &items); err != nil {
 			return false
 		}
 	}

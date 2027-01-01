@@ -1,22 +1,129 @@
+import { posix } from "node:path";
+
 export interface HubAddress {
   readonly url: URL;
   /** Path prefix, including a trailing slash; empty at the root. */
   readonly prefix: string;
 }
 
+function authorityOf(raw: string): string {
+  const match = /^[a-z][a-z\d+.-]*:[/\\]+/i.exec(raw);
+  if (!match) return "";
+  const rest = raw.slice(match[0].length);
+  const end = rest.search(/[/?#\\]/);
+  return end === -1 ? rest : rest.slice(0, end);
+}
+
+function rawPathOf(raw: string): string {
+  const match = /^[a-z][a-z\d+.-]*:[/\\]+/i.exec(raw);
+  if (!match) return "";
+  const rest = raw.slice(match[0].length);
+  const pathStart = rest.search(/[/?#]/);
+  if (pathStart === -1 || rest[pathStart] !== "/") return "";
+  const pathAndTail = rest.slice(pathStart);
+  const tail = pathAndTail.search(/[?#]/);
+  return tail === -1 ? pathAndTail : pathAndTail.slice(0, tail);
+}
+
 /** The hub address a person entered. Never accepts a credential, fragment, non-network scheme or opaque URL. */
 export function parseHubAddress(input: string): HubAddress {
   const trimmed = input.trim();
-  if (!trimmed || trimmed.length > 2048 || /[\u0000- \u007f]/.test(trimmed)) throw new Error("Enter the hub's web address.");
+  if (!trimmed || trimmed.length > 2048 || /[\u0000- \u007f\\]/.test(trimmed)) throw new Error("Enter the hub's web address.");
+  if (trimmed.includes("#")) throw new Error("The hub address cannot contain credentials or a fragment.");
   const hasScheme = /^[a-z][a-z\d+.-]*:\/\//i.test(trimmed)
     || (/^[a-z][a-z\d+.-]*:/i.test(trimmed) && !/^[a-z][a-z\d.-]*:\d{1,5}(?:[/?#]|$)/i.test(trimmed));
   const withScheme = hasScheme ? trimmed : `https://${trimmed}`;
+  if (authorityOf(withScheme).includes("@")) throw new Error("The hub address cannot contain credentials or a fragment.");
+  const rawPath = rawPathOf(withScheme);
+  if (rawPath && !hasSafeHubPrefix(rawPath)) throw new Error("Enter the hub's web address.");
   const url = new URL(withScheme);
   if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("The hub address must use HTTP or HTTPS.");
   if (!url.hostname || url.username || url.password || url.hash) throw new Error("The hub address cannot contain credentials or a fragment.");
+  if (url.port === "0") throw new Error("Enter the hub's web address.");
   url.pathname = `${url.pathname.replace(/\/+$/, "")}/`;
   url.search = "";
-  return { url, prefix: url.pathname === "/" ? "" : url.pathname };
+  const hub: HubAddress = { url, prefix: url.pathname === "/" ? "" : url.pathname };
+  if (!hasSafeHubPrefix(hub.prefix) || !inHub(hub, hub.url)) throw new Error("Enter the hub's web address.");
+  return hub;
+}
+
+const MAX_PATH_DECODE_PASSES = 8;
+const PERCENT_ESCAPE_RUN = /(?:%[0-9a-fA-F]{2})+/g;
+const ROUTE_CONFINEMENT_PREFIX = "/_persona_route/";
+
+function hasSafeHubPrefix(prefix: string): boolean {
+  if (prefix === "") return true;
+  let current = prefix;
+  if (current.includes("\0") || current.includes("\\")) return false;
+  for (let pass = 0; pass < MAX_PATH_DECODE_PASSES; pass++) {
+    if (current.split("/").some(seg => seg === "." || seg === "..")) return false;
+    const next = decodePathStep(current, pass === 0);
+    if (next === undefined || next.includes("\0") || next.includes("\\")) return false;
+    if (next === current) return true;
+    current = next;
+  }
+  return decodePathStep(current, false) === current
+    && !current.split("/").some(seg => seg === "." || seg === "..");
+}
+
+function pathStaysWithinPrefix(candidatePath: string, prefix: string): boolean {
+  let current = candidatePath;
+  let curPrefix = prefix;
+  if (current.includes("\0") || curPrefix.includes("\0")) return false;
+  if (!matchesHubPrefix(current, curPrefix)) return false;
+
+  const rawPrefix = normalizeHubPrefix(curPrefix);
+  if (!rawPrefix || !matchesHubPrefix(normalizeHubPath(current), rawPrefix)) return false;
+
+  let stabilized = false;
+  for (let pass = 0; pass < MAX_PATH_DECODE_PASSES; pass++) {
+    const strict = pass === 0;
+    const next = decodePathStep(current, strict);
+    const nextPrefix = decodePathStep(curPrefix, strict);
+    if (next === undefined || nextPrefix === undefined || next.includes("\0") || nextPrefix.includes("\0")) {
+      return false;
+    }
+    if (next === current && nextPrefix === curPrefix) {
+      stabilized = true;
+      break;
+    }
+    current = next;
+    curPrefix = nextPrefix;
+    const normalizedPrefix = normalizeHubPrefix(curPrefix);
+    if (!normalizedPrefix || !matchesHubPrefix(normalizeHubPath(current), normalizedPrefix)) {
+      return false;
+    }
+  }
+  return stabilized || (decodePathStep(current, false) === current && decodePathStep(curPrefix, false) === curPrefix);
+}
+
+function normalizeHubPath(pathname: string): string {
+  const slashed = pathname.replace(/\\/g, "/");
+  const normalized = posix.normalize(slashed.startsWith("/") ? slashed : `/${slashed}`);
+  return normalized.startsWith("/") ? normalized : `/${normalized}`;
+}
+
+function normalizeHubPrefix(prefix: string): string | undefined {
+  const normalized = normalizeHubPath(prefix);
+  const withTrailingSlash = normalized.endsWith("/") ? normalized : `${normalized}/`;
+  return withTrailingSlash === "/" ? undefined : withTrailingSlash;
+}
+
+function matchesHubPrefix(pathname: string, prefix: string): boolean {
+  if (!prefix.endsWith("/") || prefix === "/") return false;
+  return pathname.startsWith(prefix) || pathname === prefix.slice(0, -1);
+}
+
+function decodePathStep(value: string, strict: boolean): string | undefined {
+  if (!value.includes("%")) return value;
+  if (strict) {
+    try { return decodeURIComponent(value); } catch { return undefined; }
+  }
+  try {
+    return value.replace(PERCENT_ESCAPE_RUN, match => decodeURIComponent(match));
+  } catch {
+    return undefined;
+  }
 }
 
 /** A page of the configured hub, including when a reverse proxy mounts it below the origin root. */
@@ -24,8 +131,8 @@ export function inHub(hub: HubAddress, candidate: string | URL): boolean {
   let url: URL;
   try { url = typeof candidate === "string" ? new URL(candidate) : candidate; } catch { return false; }
   if (url.username || url.password || url.origin !== hub.url.origin) return false;
-  return url.pathname.startsWith(hub.url.pathname)
-    || (hub.prefix !== "" && url.pathname === hub.prefix.slice(0, -1));
+  if (hub.prefix === "") return url.pathname.startsWith(hub.url.pathname);
+  return pathStaysWithinPrefix(url.pathname, hub.prefix);
 }
 
 // display-capture: the page's screen share (display-capture.ts, #21411), the hub's top document only
@@ -47,8 +154,12 @@ export function allowHubPermission(
 /** An external link is opened only by the system browser, never given a new Electron window. */
 export function externalBrowserURL(candidate: string): string | undefined {
   try {
-    const url = new URL(candidate);
-    return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password ? url.href : undefined;
+    const trimmed = candidate.trim();
+    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+    if (/^[a-z][a-z\d+.-]*:[/\\]*\\/i.test(trimmed)) return undefined;
+    if (authorityOf(trimmed).includes("@")) return undefined;
+    const url = new URL(trimmed);
+    return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password && url.port !== "0" ? url.href : undefined;
   } catch { return undefined; }
 }
 
@@ -66,7 +177,10 @@ const ROUTE_KEYS = new Set(["at", "view", "work", "machine", "manager", "id", "m
 function safeRoute(route: string): boolean {
   if (!route.startsWith("/") || route.startsWith("//") || route.includes("\\") || /[\u0000-\u001f\u007f]/.test(route)) return false;
   try {
-    return new URL(route, "https://desktop.invalid/").origin === "https://desktop.invalid";
+    if (new URL(route, "https://desktop.invalid/").origin !== "https://desktop.invalid") return false;
+    const pathEnd = route.search(/[?#]/);
+    const rawPath = pathEnd === -1 ? route : route.slice(0, pathEnd);
+    return pathStaysWithinPrefix(`/_persona_route${rawPath}`, ROUTE_CONFINEMENT_PREFIX);
   } catch { return false; }
 }
 
@@ -81,7 +195,19 @@ export const LINK_TEXT_CARRY_MAX = 8192;
 export const TEMPLATE_CARRY_MAX = 32768;
 
 function linkText(path: string, value: string): boolean {
-  return PREFILL_PAGE.test(path) && value.length <= LINK_TEXT_CARRY_MAX;
+  if (value.length > LINK_TEXT_CARRY_MAX || !PREFILL_PAGE.test(path)) return false;
+  const slash = path.indexOf("/", 1);
+  if (slash === -1) return true;
+  const rawSegment = path.slice(slash + 1);
+  if (!validSegment(rawSegment)) return false;
+  let current = rawSegment;
+  for (let pass = 0; pass < MAX_PATH_DECODE_PASSES; pass++) {
+    const next = decodePathStep(current, pass === 0);
+    if (next === undefined || !validSegment(next)) return false;
+    if (next === current) return true;
+    current = next;
+  }
+  return decodePathStep(current, false) === current && validSegment(current);
 }
 
 function linkTemplate(path: string, value: string): boolean {
@@ -111,21 +237,26 @@ function validSegment(value: string | null): value is string {
  *  persona://open<path> (the route table's app link: the hub's web path after persona://open) or the first form,
  *  persona://open?route=<path>; the web app in the window opens the path (and refuses what is no page of it). */
 export function parseDeepLink(raw: string): DesktopDeepLink | undefined {
-  if (!raw || /[\u0000-\u001f\u007f\s]/.test(raw)) return undefined;
+  if (!raw || /[\u0000-\u001f\u007f\s#]/.test(raw)) return undefined;
+  const authority = authorityOf(raw);
+  if (authority.includes("@") || authority.includes(":")) return undefined;
   let url: URL;
   try { url = new URL(raw); } catch { return undefined; }
   if (url.protocol !== "persona:" && url.protocol !== "jarvis:") return undefined;
   if (url.username || url.password || url.port || url.hash) return undefined;
-  if (url.host === "link") return (!url.pathname || url.pathname === "/") && url.search ? { kind: "pair-link", url: raw } : undefined;
-  if (url.host === "pair") return (!url.pathname || url.pathname === "/") && url.search ? { kind: "pair-app", url: raw } : undefined;
-  if (url.host === "template") {
+  const host = url.host.toLowerCase();
+  if (host === "link") return (!url.pathname || url.pathname === "/") && url.search ? { kind: "pair-link", url: raw } : undefined;
+  if (host === "pair") return (!url.pathname || url.pathname === "/") && url.search ? { kind: "pair-app", url: raw } : undefined;
+  if (host === "template") {
     if (url.pathname && url.pathname !== "/") return undefined;
     const tpl = url.searchParams.get("template");
     if (!tpl || tpl.length > TEMPLATE_CARRY_MAX) return undefined;
     const route = pageRoute("/settings", new URLSearchParams({ tab: "general", template: tpl }));
     return route ? { kind: "open", url: raw, route } : undefined;
   }
-  if (url.host !== "open") return undefined;
+  if (host !== "open") return undefined;
+  const rawPath = rawPathOf(raw);
+  if (rawPath && !safeRoute(rawPath)) return undefined;
   if (url.pathname && url.pathname !== "/") {
     const route = pageRoute(url.pathname, url.searchParams);
     return route ? { kind: "open", url: raw, route } : undefined;
@@ -165,5 +296,6 @@ export function hubRoute(hub: HubAddress, route: string): string {
   target.pathname = `${target.pathname}${inner.pathname.replace(/^\/+/, "")}`;
   target.search = inner.search;
   target.hash = inner.hash;
+  if (!inHub(hub, target)) throw new Error("Unsafe hub route.");
   return target.href;
 }

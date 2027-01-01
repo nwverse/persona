@@ -190,44 +190,42 @@ func (s *Service) extensionSessionPlaces(ctx context.Context, p assistantwire.As
 	return s.conversationHistoryOptions(ctx, false).SessionPlaces(ctx, p.IDs)
 }
 
-// conversationHistoryOptions wires the Service's live state into the history package without an import cycle.
+func (s *Service) memorySessionPlaces(ctx context.Context, ext string, p assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
+	return s.extensionSessionPlaces(s.withExtensionReader(ctx, ext), p)
+}
+
 func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchived bool) conversationhistory.Options {
 	here := s.settings(ctx)
 	machines := s.assistantMachines(ctx, here)
-	origins, _ := s.conversationOrigins()
+	opened, _ := s.origins().All(context.Background())
 	_, logicalIndex, logicalErr := s.logicalHistory().ReadLogicalIndex(false)
 	logical := func(machine, id string) (*db.LogicalConversation, error) {
 		if logicalErr != nil {
 			return nil, logicalErr
 		}
-		return s.physicalLogicalIndex(logicalIndex, machine, id)
+		return s.logicalHistory().PhysicalLogicalIndex(logicalIndex, machine, id)
 	}
-	return conversationhistory.NewOptions(includeArchived, machines, s.canonical, s.call, time.Now).Ledgers(
-		func(ctx context.Context, machine, id string) bool { return s.isGuest(ctx, machine, id) },
-		func(ctx context.Context, c proto.Session) bool { return s.extensionHidesConversation(ctx, c) },
-		s.isArchived,
-		func(ctx context.Context, machine, id string) bool {
-			_, ok, err := s.deletedConversation(ctx, machine, id)
-			return err == nil && ok
-		},
-	).Logical(logical, s.physicalSameMachine).Kept(s.durableHistory()).Book(
-		func(id string) (string, bool) { o, ok := origins[id]; return o.origin, ok },
-		func(id string) (time.Time, bool) { _, t := s.titleOf(id); return t, !t.IsZero() },
+	return conversationhistory.NewOptions(includeArchived, machines, s.canonical, s.call, time.Now).Ledgers(s.isGuest, s.extensionHidesConversation, s.archive().Has, func(ctx context.Context, machine, id string) bool {
+		_, ok, err := s.deletedConversation(ctx, machine, id)
+		return err == nil && ok
+	}).Logical(logical, s.physicalSameMachine).Kept(s.durableHistory()).Book(
+		func(id string) (string, bool) { o, ok := opened[id]; return o.Kind(), ok },
+		func(id string) (time.Time, bool) { _, t := s.titles.Of(id); return t, !t.IsZero() },
 	).Places(func(ctx context.Context, ids []string) (map[string]string, map[string]string) {
 		told := s.conversationSpaces(ctx, ids)
-		spaces := make(map[string]string, len(told))
-		for id, t := range told {
-			if t.known {
+		spaces, leaders := map[string]string{}, map[string]string{}
+		for _, id := range ids {
+			if t := told[id]; t.known {
 				spaces[id] = t.space
 			}
-		}
-		leaders := map[string]string{}
-		for _, id := range ids {
 			if s.supervisionRoleOf(ctx, id).IsLeader() {
 				leaders[id], _ = s.leaderBoundProject(ctx, id)
 			}
 		}
 		return spaces, leaders
+	}).SpaceDomain(func(ctx context.Context, sp string) string {
+		e, _ := s.trackEntryOf(ctx, sp)
+		return conversationhistory.ResolvedSpaceDomain(sp, e.Config.Domain)
 	}).Read(time.Time{}, time.Time{}, 0, 0, here.Main)
 }
 
@@ -263,7 +261,8 @@ func (s *Service) extensionMessages(ctx context.Context, p assistantwire.Assista
 		return out, err
 	}
 	// Find covers live and history rows, old and archived conversations included, and the durable copy (#28304).
-	c, err := conversationhistory.Find(ctx, s.conversationHistoryOptions(ctx, true), list, p.ID)
+	opts := s.conversationHistoryOptions(ctx, true)
+	c, err := conversationhistory.Find(ctx, opts, list, p.ID)
 	if err != nil {
 		return out, &rpc.Error{Code: assistantwire.CodeConversationNotFound, Message: m + ": no conversation " + p.ID + " in the assistant's own space"}
 	}
@@ -271,44 +270,9 @@ func (s *Service) extensionMessages(ctx context.Context, p assistantwire.Assista
 	if p.AfterSeq != nil {
 		after = *p.AfterSeq
 	}
-	for range messagesScanPages {
-		var page struct {
-			Items     []proto.Item `json:"items"`
-			MoreAfter bool         `json:"more_after"`
-		}
-		if err := s.call(ctx, c.MachineID, DeviceSessionItems, map[string]any{"session_id": c.SessionID, "after_seq": after, "lazy_images": true}, &page); err != nil {
-			return out, conversationsCallError(err)
-		}
-		more := page.MoreAfter
-		for _, it := range page.Items {
-			if it.Seq <= after { // a node that does not page by after_seq answers everything
-				continue
-			}
-			after = it.Seq
-			if !until.IsZero() && !it.TS.IsZero() && !it.TS.Before(until) {
-				return out, nil // in time order: nothing more in range
-			}
-			if !since.IsZero() && it.TS.Before(since) {
-				continue
-			}
-			msg, ok := extensionMessage(it)
-			if !ok {
-				continue
-			}
-			out.Messages = append(out.Messages, msg)
-			if len(out.Messages) == p.Limit {
-				next := after
-				out.NextSeq = &next
-				return out, nil
-			}
-		}
-		if !more || len(page.Items) == 0 {
-			return out, nil
-		}
+	out, err = opts.ReadMessages(ctx, s.store(), *c, after, since, until, p.Limit, messagesScanPages)
+	if err != nil {
+		return out, conversationsCallError(err)
 	}
-	next := after // scanned as far as one call goes: more on the next
-	out.NextSeq = &next
 	return out, nil
 }
-
-var extensionMessage = conversationhistory.Message // what assistant.messages gives of an item

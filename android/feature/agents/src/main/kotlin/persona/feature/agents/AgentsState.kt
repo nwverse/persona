@@ -93,6 +93,14 @@ class AgentsPreferences @Inject constructor(
         }
         return AgentRowStyle.fromPreference(p[rowStyleKey])
     }
+    // Highlights has no display-settings wire value. Preserve the shared grouping underneath it.
+    internal fun highlightsSelected(scope: String): Flow<Boolean> =
+        store.data.map { it[booleanPreferencesKey("agents-highlights:$scope")] == true }.distinctUntilChanged()
+
+    internal suspend fun selectHighlights(scope: String, selected: Boolean) {
+        store.edit { it[booleanPreferencesKey("agents-highlights:$scope")] = selected }
+    }
+
     val snapshots: Flow<AgentsPreferencesSnapshot> get() = snapshots("")
     fun snapshots(scope: String): Flow<AgentsPreferencesSnapshot> = combine(store.data, hub.preferences, displayHubs.paired()) { p, remote, hubs ->
         val selectedScope = selectedHub(hubs)?.scope
@@ -595,17 +603,14 @@ data class AgentRowMetadata(
     val hasDraft: Boolean get() = draft.isNotBlank() || hasAttachments
 }
 
-internal val Session.readVersion: String get() = "${updatedAt.orEmpty()}|${rev ?: ""}"
+internal val Session.readVersion: String get() = agentReadVersion
 
 /**
  * The session as the list shows it: one seen on this phone and not yet recorded by the hub is seen at once, no longer
  * Unread nor Just finished (#9786, the web's `seenCopy`).
  */
 fun Session.listSession(preferences: AgentsPreferencesSnapshot): AgentSession {
-    val unseen = agentState == AgentState.Unread || work?.justFinished == true
-    val visible = if (unseen && preferences.seen[key.path] == readVersion)
-        copy(state = if (agentState == AgentState.Unread) "idle" else state, work = work?.copy(justFinished = false))
-    else this
+    val visible = withLocalAgentRead(preferences.seen)
     return AgentSession(visible, stateSince, (runningSubagents ?: subagents.orEmpty().count { it.running == true }) > 0)
 }
 

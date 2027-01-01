@@ -194,10 +194,13 @@ class LooksPackageTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         m = json.loads((tmp / 'extensions' / 'custom-looks' / manifest.NEW).read_text())
         wanted = {p for _, p, _ in manifest.referenced(m)}
-        self.assertEqual(len(wanted - {m.get('icon')}), 54)  # six looks, four avatar sizes and five dot states each
+        self.assertEqual(len(wanted - {m.get('icon')}), 62)  # six 4-size looks (54) + nwverse 3-size default tier (8)
         with tarfile.open(tmp / 'dist' / ('custom-looks-%s.tar.gz' % m['version']), 'r:gz') as t:
             files = {n.name.split('/', 1)[1] for n in t.getmembers() if n.isfile()}
         self.assertLessEqual(wanted, files)
+        self.assertIn('looks/nwverse/persona.json', files)
+        self.assertIn('looks/nwverse/tiers/cosmic/persona.json', files)
+        self.assertIn('looks/nwverse/pet/pet.json', files)
         self.assertFalse([f for f in files if not f.startswith(('looks/', 'assets/')) and f not in (manifest.NEW, manifest.OLD)])
 
 
@@ -687,6 +690,53 @@ class PlatformClosurePackageTests(GoPackageFixture):
         for path in set(source['runtime']['command'].values()) | set(source['node']['command'].values()):
             self.assert_program(files, path)
 
+    def test_a_server_only_extension_also_gets_one_package_per_platform(self):
+        source = self.real_manifest('briefing')
+        self.write_extension('briefing', source)
+        dist = self.tmp / 'briefing-dist'
+        archive, _ = self.package('briefing', source, dist)
+        whole = self.archive_files(archive)
+        self.assert_closure(archive, whole)
+        self.assertEqual(len(self.go_builds()), 4)
+
+        command = source['runtime']['command']
+        for platform, own in command.items():
+            with self.subTest(platform=platform):
+                split = dist / f"briefing-{source['version']}__{platform}.tar.gz"
+                data = split.read_bytes()
+                files = self.archive_files(split)
+                others = set(command.values()) - {own}
+                # Everything but the other platforms' programs, the manifest included, is the same.
+                self.assertEqual({name: body for name, (_, body) in files.items()},
+                                 {name: body for name, (_, body) in whole.items() if name not in others})
+                self.assert_program(files, own)
+                self.assertEqual(publish_oci.check_archive(data, self.packaged_manifest(files), strict=True,
+                                                           platform=platform), [])
+                self.assertEqual(split.with_name(split.name + '.sha256').read_text(encoding='ascii'),
+                                 f'{hashlib.sha256(data).hexdigest()}  {split.name}\n')
+
+    def test_a_symlink_at_a_platform_package_path_is_rejected(self):
+        source = self.real_manifest('briefing')
+        self.write_extension('briefing', source)
+        dist = self.tmp / 'briefing-dist'
+        dist.mkdir()
+        outside = self.tmp / 'outside'
+        outside.write_text('keep')
+        (dist / f"briefing-{source['version']}__linux-amd64.tar.gz.tmp").symlink_to(outside)
+        _, result = self.package('briefing', source, dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(outside.read_text(), 'keep')
+        self.assertEqual(self.go_builds(), [])
+
+    def test_node_client_and_page_programs_keep_one_package(self):
+        for extension_id in ('imessage', 'office'):
+            source = self.real_manifest(extension_id)
+            self.write_extension(extension_id, source, copy_skills=extension_id == 'office')
+            dist = self.tmp / f'{extension_id}-one-dist'
+            self.package(extension_id, source, dist)
+            self.assertEqual([path.name for path in dist.glob('*.tar.gz')],
+                             [f"{extension_id}-{source['version']}.tar.gz"])
+
     def test_office_six_platform_skill_programs_form_a_complete_archive(self):
         source = self.real_manifest('office')
         self.write_extension('office', source, copy_skills=True)
@@ -1036,6 +1086,111 @@ class WebBundlePackageTests(unittest.TestCase):
         with tarfile.open(tmp / 'dist' / f'{self.EXT_ID}-1.0.0.tar.gz', 'r:gz') as t:
             names = [n.name for n in t.getmembers()]
         self.assertFalse([n for n in names if '/web/' in n or n.endswith('/web')])
+
+
+class PackageSupplyChainHardeningTests(GoPackageFixture):
+    def setUp(self):
+        super().setUp()
+        self.source = {'id': 'reader', 'version': '1.0.0'}
+        self.src = self.write_extension('reader', self.source)
+        self.dist = self.tmp / 'output' / 'dist'
+        self.dist.mkdir(parents=True)
+
+    def test_rejects_symlinks_in_extra_directories_and_python_extensions(self):
+        outside = self.tmp / 'outside'
+        outside.mkdir()
+        (outside / 'secret.txt').write_text('secret')
+
+        # Top-level extra directory as symlink.
+        (self.src / 'assets').symlink_to(outside, target_is_directory=True)
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('symlink', result.stderr + result.stdout)
+        (self.src / 'assets').unlink()
+
+        # Nested file symlink inside l10n/.
+        (self.src / 'l10n').mkdir()
+        (self.src / 'l10n' / 'en.json').symlink_to(outside / 'secret.txt')
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('symlink', result.stderr + result.stdout)
+        shutil.rmtree(self.src / 'l10n')
+
+        # Python extension with symlinked requirements.txt or src entry.
+        (self.src / 'requirements.txt').symlink_to(outside / 'secret.txt')
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('symlink', result.stderr + result.stdout)
+        (self.src / 'requirements.txt').unlink()
+
+        (self.src / 'requirements.txt').write_text('')
+        (self.src / 'bin').mkdir()
+        (self.src / 'src').mkdir()
+        (self.src / 'src' / 'leak.py').symlink_to(outside / 'secret.txt')
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('symlink', result.stderr + result.stdout)
+
+    def test_rejects_command_and_skill_program_path_traversal_and_unsafe_names(self):
+        bad_manifests = (
+            ('runtime traversal', dict(self.source, runtime={'command': {'linux-amd64': '../../pwned'}})),
+            ('runtime absolute', dict(self.source, runtime={'command': {'linux-amd64': '/tmp/pwned'}})),
+            ('runtime manifest clobber', dict(self.source, runtime={'command': {'linux-amd64': 'persona-extension.json'}})),
+            ('runtime bad platform', dict(self.source, runtime={'command': {'linux-amd64 extra': 'bin/a'}})),
+            ('node traversal', dict(self.source, node={'command': {'linux-amd64': '../escape'}})),
+            ('skill program traversal name', dict(self.source, contributes={'skills': [{
+                'id': 's', 'dir': 'skills/s', 'programs': {'../escape': {'linux-amd64': 'bin/tool'}},
+            }]})),
+            ('skill program traversal output', dict(self.source, contributes={'skills': [{
+                'id': 's', 'dir': 'skills/s', 'programs': {'tool': {'linux-amd64': '../../escape'}},
+            }]})),
+        )
+        for label, bad_manifest in bad_manifests:
+            with self.subTest(label=label):
+                (self.src / manifest.NEW).write_text(json.dumps(bad_manifest))
+                _, result = self.package('reader', self.source, self.dist, check=False)
+                self.assertNotEqual(result.returncode, 0, f'{label} unexpectedly succeeded')
+                self.assertFalse((self.tmp / 'output' / 'pwned').exists())
+                self.assertEqual(self.go_builds(), [])
+
+    def test_rejects_deno_source_build_output_symlink(self):
+        outside = self.tmp / 'outside.mjs'
+        outside.write_text('export const leaked = true;\n')
+        sha = hashlib.sha256(outside.read_bytes()).hexdigest()
+        source = {'entry': 'src/index.ts', 'bundle': 'build/reader.mjs', 'sha256': sha}
+        (self.src / manifest.NEW).write_text(json.dumps(dict(self.source, runtime={'mode': 'deno', 'source': source})))
+        fake_exe.write(self.tmp / 'fake-bin' / 'npm', fake_exe.PYTHON + f"""
+import pathlib, sys
+if 'build:source' in sys.argv:
+    root = pathlib.Path(sys.argv[2])
+    bundle = root / 'build' / 'reader.mjs'
+    bundle.parent.mkdir(parents=True, exist_ok=True)
+    bundle.symlink_to({str(outside)!r})
+""")
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('symlink', result.stderr + result.stdout)
+
+    def test_sha256_sidecar_written_atomically_without_tmp_leftover(self):
+        archive, result = self.package('reader', self.source, self.dist)
+        self.assertEqual(result.returncode, 0)
+        sha_file = archive.with_name(archive.name + '.sha256')
+        self.assertTrue(sha_file.is_file())
+        self.assertFalse(archive.with_name(archive.name + '.sha256.tmp').exists())
+        expected = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertEqual(sha_file.read_text(encoding='ascii'), f'{expected}  {archive.name}\n')
+
+    def test_package_platforms_rejects_unsafe_platform_keys_and_package_sh_does_not_glob(self):
+        bad_manifest = dict(self.source, runtime={'command': {'*': 'bin/a', 'linux-amd64': 'bin/b'}})
+        with self.assertRaisesRegex(ValueError, 'platform'):
+            catalog.package_platforms(bad_manifest)
+        (self.src / manifest.NEW).write_text(json.dumps(bad_manifest))
+        # Plant a symlink matching an unrelated root filename; if package.sh glob-expands *, it would touch it.
+        (self.dist / f'reader-1.0.0__extensions.tar.gz').symlink_to(self.tmp / 'nonexistent')
+        _, result = self.package('reader', self.source, self.dist, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('refusing a symlink as package output: reader-1.0.0__extensions.tar.gz',
+                         result.stderr + result.stdout)
 
 
 if __name__ == '__main__':

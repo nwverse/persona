@@ -339,6 +339,25 @@ func TestFoldGroupVocabularyAlignedWithPrompt(t *testing.T) {
 	if foldGroup("browser_run") != "browser" || foldGroup("browser_look") != "browser" {
 		t.Fatal("browser tools must group under browser")
 	}
+	for _, tc := range []struct {
+		tool, want string
+	}{
+		{"repositories_list", "repositories"},
+		{"repository_get", "repositories"},
+		{"repository_add", "repositories"},
+		{"todo_repositories_get", "repositories"},
+		{"todo_repositories_set", "repositories"},
+		{"todo_repository_links_add", "repositories"},
+		{"todo_repository_links_set", "repositories"},
+		{"delete_routine", "schedule"},
+		{"voice_schedule_list", "voice"},
+		{"voice_todo_list", "voice"},
+		{"voice_get_status", "voice"},
+	} {
+		if got := foldGroup(tc.tool); got != tc.want {
+			t.Errorf("foldGroup(%q) = %q, want %q", tc.tool, got, tc.want)
+		}
+	}
 }
 
 func TestAssistantFoldedGroupHintForBrowser(t *testing.T) {
@@ -2058,4 +2077,33 @@ func TestFoldSearchFindsHeldCoreTools(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestFoldKeepsAuthorizedVisitorReplyDirect(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "1")
+	for _, mode := range []string{"folded", "compact", "absent"} {
+		t.Run(mode, func(t *testing.T) {
+			tools := []foldNodeTool{{Name: "other_deferred", DeferLoading: true}}
+			if mode != "absent" {
+				tools = append(tools, foldNodeTool{Name: "larkx_guest_reply", DeferLoading: true})
+			}
+			body, err := json.Marshal(map[string]any{"revision": "r1", "folding": true, "sota_surface": mode == "compact", "tools": tools})
+			if err != nil {
+				t.Fatal(err)
+			}
+			installFoldRecorder(t, body, nil)
+			ctx := context.WithValue(t.Context(), sotaConnectionKey{}, &sotaConnection{})
+			snap, err := listToolsOnce(ctx, toolSnapshot{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for _, tool := range snap.Tools {
+				names = append(names, tool["name"].(string))
+			}
+			if slices.Contains(names, "larkx_guest_reply") != (mode != "absent") || slices.Contains(names, "other_deferred") {
+				t.Fatalf("direct tools: %v", names)
+			}
+		})
+	}
 }

@@ -5,6 +5,7 @@ import { t } from "../../i18n";
 import { tRich } from "../../i18n/rich";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { extensionSignatureLabel } from "../../lib/extension-market";
+import { useStorageChoices, ReconnectExisting } from "./ExtensionReconnect";
 import { previewBlocked } from "../../lib/extension-model";
 import { bytes, safeWebURL } from "../../lib/format";
 import { Button, Collapse, cx, Dialog, toast, useNow } from "../../ui/atoms";
@@ -125,10 +126,12 @@ function ExtensionList({
   // How each runs, over the last day (docs/extensions/extensions.md "Runtime status"); a hub from before #1857 has none (null).
   const [running, setRunning] = useState<Record<string, ExtensionOverview> | null>(null);
   const live = useRef(true);
+  const runningSeq = useRef(0);
   const loadRunning = useCallback(() => {
+    const seq = ++runningSeq.current;
     void getMetricsOverview("24h", assistantId).then(
-      (o) => live.current && setRunning(Object.fromEntries(o.extensions.map((x) => [x.id, x]))),
-      () => live.current && setRunning(null),
+      (o) => live.current && seq === runningSeq.current && setRunning(Object.fromEntries(o.extensions.map((x) => [x.id, x]))),
+      () => live.current && seq === runningSeq.current && setRunning(null),
     );
   }, [assistantId]);
   useEffect(() => {
@@ -136,6 +139,7 @@ function ExtensionList({
     loadRunning();
     return () => {
       live.current = false;
+      runningSeq.current++;
     };
   }, [loadRunning]);
   useVisiblePoll(loadRunning, 60_000, Boolean(data));
@@ -228,16 +232,30 @@ function ExtensionRow({
   const linked = linkedExtension() === p.id;
   const [open, setOpen] = useState(() => linked || (devDialog() === "details" && canRollBack(p)));
   const [busy, setBusy] = useState(false);
+  const mounted = useRef(true);
+  const busyRef = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      busyRef.current = false;
+    };
+  }, []);
   const st = extensionStatus(p);
   const toggle = async (on: boolean) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
-      onChanged(await setExtensionEnabled(p.id, on, assistantId));
+      const updated = await setExtensionEnabled(p.id, on, assistantId);
+      if (!mounted.current) return;
+      onChanged(updated);
       toast(on ? t("admin-pages-extensions.enabled", { name: p.name }) : t("admin-pages-extensions.disabled", { name: p.name }), "ok");
     } catch (e) {
-      toast(errorText(e), "error");
+      if (mounted.current) toast(errorText(e), "error");
     } finally {
-      setBusy(false);
+      busyRef.current = false;
+      if (mounted.current) setBusy(false);
     }
   };
   const contributes = Object.entries(p.contributes ?? {});
@@ -318,6 +336,7 @@ function ExtensionRow({
       )}
       <Collapse open={open} lazy>
         <div className="mt-3 ml-12 grid min-w-0 gap-3 pr-px pb-px">
+          {p.reconnect && <ReconnectExisting extension={p} offer={p.reconnect} onChanged={onChanged} />}
           {p.permissions.length > 0 && <Permissions lines={p.permissions} title={t("admin-pages-extensions.can")} />}
           <NetworkBlock p={p} onChanged={onChanged} linked={linked} />
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-label">
@@ -399,50 +418,85 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
   const [value, setValue] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<ExtensionPreview | null>(null);
+  const storage = useStorageChoices(preview);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const input = useRef<HTMLInputElement>(null);
+  const epoch = useRef(0);
+  const busyRef = useRef(false);
   const assistantId = useAdminExtensionAssistant();
+  const upgradeId = upgrade?.id;
 
   useEffect(() => {
-    if (!open) return;
-    setWay(devDialog() === "upload" ? "upload" : "path");
-    setValue("");
-    setFile(null);
-    setPreview(null);
-    setError("");
-    // Dev only (screenshots): ?dialog=preview shows a preview straight away.
-    if (devDialog() === "preview" || devDialog() === "upgrade") void previewExtension("dir:/opt/persona-extensions/example-notes", upgrade?.id, assistantId).then(setPreview, () => {});
-  }, [assistantId, open, upgrade?.id]);
+    const gen = ++epoch.current;
+    busyRef.current = false;
+    setBusy(false);
+    if (open) {
+      setWay(devDialog() === "upload" ? "upload" : "path");
+      setValue("");
+      setFile(null);
+      setPreview(null);
+      setError("");
+      // Dev only (screenshots): ?dialog=preview shows a preview straight away.
+      if (devDialog() === "preview" || devDialog() === "upgrade") {
+        void previewExtension("dir:/opt/persona-extensions/example-notes", upgradeId, assistantId).then(
+          (pv) => {
+            if (gen === epoch.current) setPreview(pv);
+          },
+          () => {},
+        );
+      }
+    }
+    return () => {
+      epoch.current++;
+      busyRef.current = false;
+    };
+  }, [assistantId, open, upgradeId]);
 
   const typed = way === "upload" ? "" : sourceProblem(sourceOf(way, value));
   const fileProblem = way === "upload" && file ? uploadProblem(file, uploadMost) : "";
   const ready = way === "upload" ? Boolean(file) && !fileProblem : Boolean(value.trim()) && !typed;
 
   const look = async () => {
+    if (busyRef.current) return;
+    const gen = ++epoch.current;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
-      setPreview(way === "upload" && file ? await uploadExtension(file, upgrade?.id, assistantId) : await previewExtension(sourceOf(way, value), upgrade?.id, assistantId));
+      const next = way === "upload" && file
+        ? await uploadExtension(file, upgradeId, assistantId)
+        : await previewExtension(sourceOf(way, value), upgradeId, assistantId);
+      if (gen !== epoch.current) return;
+      setPreview(next);
     } catch (e) {
-      setError(errorText(e));
+      if (gen === epoch.current) setError(errorText(e));
     } finally {
-      setBusy(false);
+      if (gen === epoch.current) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
   const agree = async () => {
-    if (!preview) return;
+    if (!preview || busyRef.current) return;
+    const gen = ++epoch.current;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
-      const p = upgrade ? await upgradeExtension(upgrade.id, preview, assistantId) : await installExtension(preview, assistantId);
+      const p = upgrade ? await upgradeExtension(upgrade.id, preview, assistantId, storage.choices) : await installExtension(preview, assistantId, storage.choices);
+      if (gen !== epoch.current) return;
       toast(upgrade ? t("admin-pages-extensionmarket.upgraded", { name: p.name, version: p.version ?? "" }) : t("admin-pages-extensionmarket.installed", { name: p.name }), "ok");
       onDone();
       onClose();
     } catch (e) {
-      setError(errorText(e));
+      if (gen === epoch.current) setError(errorText(e));
     } finally {
-      setBusy(false);
+      if (gen === epoch.current) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
 
@@ -457,10 +511,14 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
       footer={
         preview ? (
           <>
-            <Button tone="quiet" onClick={() => (setPreview(null), setError(""))}>
-              {t("admin-pages-extensions.another")}
-            </Button>
-            <Button tone="primary" busy={busy} disabled={previewBlocked(preview, now)} onClick={() => void agree()}>
+            {storage.required ? (
+              <Button tone="quiet" disabled={busy} onClick={onClose}>{t("admin-parts.cancel")}</Button>
+            ) : (
+              <Button tone="quiet" onClick={() => { epoch.current++; busyRef.current = false; setBusy(false); setPreview(null); setError(""); }}>
+                {t("admin-pages-extensions.another")}
+              </Button>
+            )}
+            <Button tone="primary" busy={busy} disabled={storage.missing || previewBlocked(preview, now)} onClick={() => void agree()}>
               {upgrade ? (preview.more_permissions ? t("admin-pages-extensionmarket.agree_upgrade") : t("admin-pages-extensionmarket.upgrade")) : t("admin-pages-extensionmarket.agree_install")}
             </Button>
           </>
@@ -477,7 +535,7 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
       }
     >
       {preview ? (
-        <PreviewBody pv={preview} />
+        <PreviewBody pv={preview} storage={storage} />
       ) : (
         <div className="grid gap-3">
           {upgrade && (
@@ -485,7 +543,7 @@ function InstallDialog({ open, upgrade, uploadMost, onClose, onDone }: { open: b
               {tRich("admin-pages-extensions.upgrade_intro", { version: <span className="font-mono text-ink">{upgrade.version}</span> })}
             </p>
           )}
-          <Segmented value={way} options={WAYS} onChange={(w) => (setWay(w), setError(""))} label={t("admin-pages-extensions.where_from")} />
+          <Segmented value={way} options={WAYS} onChange={(w) => { epoch.current++; busyRef.current = false; setBusy(false); setWay(w); setError(""); }} label={t("admin-pages-extensions.where_from")} />
           {way === "upload" ? (
             <div>
               <span className="mb-1 block text-label font-medium text-ink-2">{t("admin-pages-extensions.package")}</span>
@@ -516,21 +574,40 @@ function RollBackDialog({ extension, onClose, onDone }: { extension: AdminExtens
   const assistantId = useAdminExtensionAssistant();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => setError(""), [extension]);
+  const epoch = useRef(0);
+  const busyRef = useRef(false);
+  const extId = extension?.id;
+  useEffect(() => {
+    epoch.current++;
+    busyRef.current = false;
+    setBusy(false);
+    setError("");
+    return () => {
+      epoch.current++;
+      busyRef.current = false;
+    };
+  }, [extId, assistantId]);
   // The destination comes from the server affordance (the previous package version or the yielded
   // built-in), with the previous_version proxy for older hubs (#21926).
   const target = extension ? rollbackTargetVersion(extension) : "";
   const go = async () => {
-    if (!extension) return;
+    if (!extension || busyRef.current) return;
+    const gen = epoch.current;
+    busyRef.current = true;
     setBusy(true);
+    setError("");
     try {
       const p = await rollbackExtension(extension.id, assistantId);
+      if (gen !== epoch.current) return;
       toast(t("admin-pages-extensions.rolled_back", { name: p.name, version: p.version ?? "" }), "ok");
       onDone(p);
     } catch (e) {
-      setError(errorText(e));
+      if (gen === epoch.current) setError(errorText(e));
     } finally {
-      setBusy(false);
+      if (gen === epoch.current) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
   return (
@@ -563,21 +640,42 @@ function UninstallDialog({ extension, onClose, onDone }: { extension: AdminExten
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [warnings, setWarnings] = useState<string[] | null>(null);
-  useEffect(() => (setKeep(true), setError(""), setWarnings(null)), [extension]);
+  const epoch = useRef(0);
+  const busyRef = useRef(false);
+  const extId = extension?.id;
+  useEffect(() => {
+    epoch.current++;
+    busyRef.current = false;
+    setBusy(false);
+    setKeep(true);
+    setError("");
+    setWarnings(null);
+    return () => {
+      epoch.current++;
+      busyRef.current = false;
+    };
+  }, [extId, assistantId]);
   const go = async () => {
-    if (!extension || busy || warnings) return;
+    if (!extension || busy || busyRef.current || warnings) return;
+    const gen = epoch.current;
+    busyRef.current = true;
     setBusy(true);
+    setError("");
     try {
       const result = await uninstallExtension(extension.id, keep, assistantId);
+      if (gen !== epoch.current) return;
       if (result.warnings?.length) setWarnings(result.warnings);
       else {
         toast(t("admin-pages-extensions.uninstalled", { name: extension.name }), "ok");
         onDone();
       }
     } catch (e) {
-      setError(errorText(e));
+      if (gen === epoch.current) setError(errorText(e));
     } finally {
-      setBusy(false);
+      if (gen === epoch.current) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
   return (
@@ -603,17 +701,18 @@ function UninstallDialog({ extension, onClose, onDone }: { extension: AdminExten
         </ul>
       </div> : <>
       <p className="text-tree-row leading-relaxed text-ink-2">
-        {t("admin-pages-extensions.uninstall_detail")}
+        {t("settings-extensionmarket.uninstall_body")}
       </p>
+      {extension?.keep_data_reason ? <p className="mt-3 rounded-control bg-orange-tint px-3 py-2 text-label leading-relaxed text-orange">{extension.keep_data_reason}</p> :
       <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-control bg-inset px-3 py-2.5 shadow-hairline">
         <input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} className="mt-0.5 size-3.5 shrink-0 accent-[var(--accent)]" />
         <span className="min-w-0">
-          <span className="block text-tree-row font-medium text-ink">{t("admin-pages-extensions.keep_data")}</span>
+          <span className="block text-tree-row font-medium text-ink">{t("settings-extensionmarket.keep_data")}</span>
           <span className="mt-0.5 block text-submeta leading-relaxed text-ink-3">
-            {tRich("admin-pages-extensions.keep_data_detail", { path: <span className="font-mono break-all">~/.persona/extensions/data/{extension?.id}/</span> })}
+            {t("settings-extensionmarket.keep_data_hint")}
           </span>
         </span>
-      </label>
+      </label>}
       {error && <p className="mt-2 text-tree-row text-red">{error}</p>}
       </>}
     </Dialog>

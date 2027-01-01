@@ -44,17 +44,16 @@ func TestAssistantResumeModel(t *testing.T) {
 			managed, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
 			claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
 			t.Cleanup(func() { claudeManagedSettings, claudeManagedSettingsDirs = managed, managedDirs })
-			if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), ".zshrc"), []byte(tt.rc+"\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), tt.rc+"\n")
+			settleFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"))
 			n := codexTestNode(t)
 			n.home = os.Getenv("HOME")
 			n.dir = t.TempDir()
 			withFakeHub(t, n)
 			cwd := t.TempDir()
-			profile := n.assistantConfigDir(tt.launcher, "")
+			profile := n.profiles().ConfigDir(tt.launcher, "")
 			if tt.resume {
-				profile = n.defaultClaudeDir()
+				profile = n.claudeDirsOwner().DefaultDir()
 			}
 			for dir, s := range map[string]string{profile: tt.user, filepath.Join(cwd, ".claude"): tt.project} {
 				if s == "" {
@@ -71,13 +70,13 @@ func TestAssistantResumeModel(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer n.stopAssistant(p.id)
+			defer n.stopAssistant(p.ID())
 			got := ""
-			if i := indexOf(p.cmd.Args, "--model"); i >= 0 && i+1 < len(p.cmd.Args) {
-				got = p.cmd.Args[i+1]
+			if i := indexOf(nowOf(p).Cmd.Args, "--model"); i >= 0 && i+1 < len(nowOf(p).Cmd.Args) {
+				got = nowOf(p).Cmd.Args[i+1]
 			}
 			if got != tt.want {
-				t.Fatalf("--model %q, want %q: %q", got, tt.want, p.cmd.Args)
+				t.Fatalf("--model %q, want %q: %q", got, tt.want, nowOf(p).Cmd.Args)
 			}
 		})
 	}
@@ -93,14 +92,13 @@ func TestResumeModelOfPrecedenceAndUnset(t *testing.T) {
 		managed, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
 		claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
 		t.Cleanup(func() { claudeManagedSettings, claudeManagedSettingsDirs = managed, managedDirs })
-		if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), ".zshrc"), []byte(rc+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), rc+"\n")
+		settleFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"))
 		n := codexTestNode(t)
 		n.home = os.Getenv("HOME")
 		n.dir = t.TempDir()
 		cwd := t.TempDir()
-		profile := n.defaultClaudeDir()
+		profile := n.claudeDirsOwner().DefaultDir()
 		return n, cwd, profile
 	}
 	writeJSON := func(t *testing.T, path, body string) {

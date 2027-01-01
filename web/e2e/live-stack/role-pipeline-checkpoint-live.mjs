@@ -111,7 +111,7 @@ async function startPipeline(id) {
   return await api('POST', `/api/v1/todos/${encodeURIComponent(id)}/pipeline`, { max_rework_rounds: 2, stages });
 }
 async function receipt(id, r) {
-  return await api('POST', `/api/v1/todos/${encodeURIComponent(id)}/pipeline/receipt`, { receipt: r });
+  return await api('POST', `/api/v1/tasks/${encodeURIComponent(id)}/pipeline/receipt`, { receipt: r });
 }
 
 async function waitFor(page, fn, arg, timeout = 20000) {
@@ -221,7 +221,8 @@ try {
     await dirty();
     const rewind = page.waitForResponse((r) => r.url().includes('/sessions/demo/demo-session/rewind') && r.request().method() === 'POST');
     await page.getByRole('menuitem', { name: /Code and conversation \(checkpoint\)/ }).click();
-    await page.getByRole('menuitem', { name: /Rewind the conversation and restore the files/ }).click();
+    await page.locator('[data-checkpoint-rewind-dialog]').waitFor({ state: 'visible' });
+    await page.getByTestId('checkpoint-rewind-confirm').click();
     const rewindBody = await (await rewind).json();
     evidence.rewinds.push({ mode: v.mode, response: rewindBody });
     assert.equal(rewindBody.conversation_rewound, true);

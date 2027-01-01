@@ -30,21 +30,26 @@ import (
 const testGiB = int64(1) << 30
 
 type intTestHub struct {
-	mu           sync.Mutex
-	devices      []assistant.Device
-	sessions     map[string][]proto.Session
-	launchers    map[string][]proto.Launcher
-	starts       chan string
-	lastStart    json.RawMessage
-	statHook     func(context.Context, json.RawMessage) (json.RawMessage, error)
-	statCalls    int
-	statDuration time.Duration
-	repoOrigin   string
-	dispatchOn   bool
+	mu             sync.Mutex
+	devices        []assistant.Device
+	sessions       map[string][]proto.Session
+	launchers      map[string][]proto.Launcher
+	starts         chan string
+	lastStart      json.RawMessage
+	startCalls     []json.RawMessage
+	sessionStarts  []json.RawMessage
+	sessionStartCh chan struct{}
+	methods        []string
+	statHook       func(context.Context, json.RawMessage) (json.RawMessage, error)
+	statCalls      int
+	statDuration   time.Duration
+	repoOrigin     string
+	dispatchOn     bool
 }
 
 func newIntTestHub() *intTestHub {
 	return &intTestHub{
+		sessionStartCh: make(chan struct{}, 16),
 		devices: []assistant.Device{
 			{ID: "hub-box", Name: "Hub", Kind: "local", Home: "/home/dev", Online: true, Reachable: true, ClaudeVersion: "2.1.0"},
 			{ID: "low-disk", Name: "Low Disk", Kind: "remote", Home: "/home/dev", Online: true, Reachable: true, ClaudeVersion: "2.1.0"},
@@ -105,10 +110,21 @@ func (h *intTestHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) 
 		}
 		_ = json.Unmarshal(call.Params, &req)
 		return json.Marshal(proto.RepositoryIdentity{Version: 1, IsRepo: true, Cwd: req.Cwd, Origin: h.repoOrigin})
-	case "session.create", "session.start":
+	case "session.create":
 		h.lastStart = call.Params
+		h.startCalls = append(h.startCalls, call.Params)
 		h.starts <- call.Device
-		return json.RawMessage(`{"session_id":"worker-1","ok":true}`), nil
+		return json.RawMessage(`{"session_id":"worker-1","session":{"session_id":"worker-1"},"ok":true}`), nil
+	case "session.start":
+		h.lastStart = call.Params
+		h.startCalls = append(h.startCalls, call.Params)
+		h.sessionStarts = append(h.sessionStarts, call.Params)
+		if h.sessionStartCh == nil {
+			h.sessionStartCh = make(chan struct{}, 16)
+		}
+		h.sessionStartCh <- struct{}{}
+		h.starts <- call.Device
+		return json.RawMessage(`{"session_id":"worker-1","session":{"session_id":"worker-1"},"ok":true}`), nil
 	case "fs.stat":
 		h.statCalls++
 		if h.statHook != nil {
@@ -130,6 +146,12 @@ func (h *intTestHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) 
 			stats = append(stats, stat{Path: p, Kind: "dir"})
 		}
 		return json.Marshal(map[string]any{"stats": stats})
+	case "workspace.resolve":
+		var req struct {
+			Path string `json:"path"`
+		}
+		_ = json.Unmarshal(call.Params, &req)
+		return json.RawMessage(fmt.Sprintf(`{"available":true,"cwd":%q}`, req.Path)), nil
 	default:
 		return json.RawMessage(`{}`), nil
 	}
@@ -155,6 +177,7 @@ type intTestDevices struct {
 	machines  map[string]*proto.Machine
 	samples   map[string]*proto.MetricSample
 	manifests map[string]*proto.MachineCapabilityManifest
+	extraIDs  []string
 }
 
 var _ assistant.Devices = (*intTestDevices)(nil)
@@ -199,8 +222,9 @@ func (d *intTestDevices) Has(id string) bool {
 	return ok
 }
 func (*intTestDevices) Canonical(id string) string { return id }
-func (*intTestDevices) ConnectedNodeIDs() []string {
-	return []string{"hub-box", "low-disk", "healthy-disk"}
+func (d *intTestDevices) ConnectedNodeIDs() []string {
+	ids := []string{"hub-box", "low-disk", "healthy-disk"}
+	return append(ids, d.extraIDs...)
 }
 func (*intTestDevices) ConnectedAt(string) time.Time      { return time.Time{} }
 func (*intTestDevices) Watched(string, string) bool       { return false }
@@ -287,6 +311,20 @@ func (d *intTestDevices) List() []devices.Summary {
 			out = append(out, devices.Summary{ID: m.ID, Name: m.Name, Home: "/home/dev", Online: m.Online, Reachable: m.Online})
 		}
 	}
+	for _, id := range d.extraIDs {
+		m := d.machines[id]
+		if m == nil {
+			continue
+		}
+		home := "/home/dev"
+		for _, dev := range d.hub.devices {
+			if dev.ID == id && dev.Home != "" {
+				home = dev.Home
+				break
+			}
+		}
+		out = append(out, devices.Summary{ID: m.ID, Name: m.Name, Home: home, Online: m.Online, Reachable: m.Online})
+	}
 	return out
 }
 func (d *intTestDevices) Summary(id string) (devices.Summary, bool) {
@@ -349,6 +387,12 @@ type intMemStore struct {
 	placements     []db.PlacementRow
 	planUpdated    chan db.TaskPlanRow
 	placementAdded chan struct{}
+}
+
+// This fixture stores no feed history. An unavailable feed would hide even a
+// public task from the scheduler and race its lease with immediate fallback.
+func (*intMemStore) FeedConversations(context.Context, []string, []string) (map[string][]string, error) {
+	return map[string][]string{}, nil
 }
 
 func (st *intMemStore) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) error {
@@ -442,6 +486,11 @@ func (st *intMemStore) PutPlacement(_ context.Context, row db.PlacementRow) erro
 
 func newIntegrationService(t *testing.T, adm map[string]any, health ...models.LauncherHealth) (*assistant.Service, *intTestHub, *intTestDevices, *intMemStore) {
 	t.Helper()
+	return newIntegrationServiceSeeded(t, adm, nil, health...)
+}
+
+func newIntegrationServiceSeeded(t *testing.T, adm map[string]any, seed func(*intMemStore), health ...models.LauncherHealth) (*assistant.Service, *intTestHub, *intTestDevices, *intMemStore) {
+	t.Helper()
 	ctx := context.Background()
 	st := &intMemStore{
 		MemStore:       &platformtest.MemStore{},
@@ -466,6 +515,9 @@ func newIntegrationService(t *testing.T, adm map[string]any, health ...models.La
 		if err := st.PutSetting(ctx, "assistant.admission", adm); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if seed != nil {
+		seed(st)
 	}
 	hub := newIntTestHub()
 	devs := newIntTestDevices(hub)

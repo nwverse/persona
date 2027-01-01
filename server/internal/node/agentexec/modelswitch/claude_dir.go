@@ -35,6 +35,19 @@ type claudeDirInput struct {
 // ClaudeDirInput is the exported alias of claudeDirInput.
 type ClaudeDirInput = claudeDirInput
 
+// probeView is the launcher argument/environment probe the config-dir
+// decision reads.
+type probeView struct {
+	Agent string
+	Args  []string
+	Env   map[string]string
+	Shell map[string]string
+	Unset []string
+}
+
+// ProbeView is the exported alias of probeView.
+type ProbeView = probeView
+
 // ResolveClaudeConfigDir is the pure decision for the config directory a
 // terminal launcher's Claude runs with. It preserves the node precedence:
 // session scope, managed env, login shell, plain-claude start dir, probe env,
@@ -43,6 +56,12 @@ type ClaudeDirInput = claudeDirInput
 func ResolveClaudeConfigDir(in ClaudeDirInput) (string, bool) {
 	if in.SessionScopeOK {
 		return in.SessionScopeDir, true
+	}
+	defaultDir := func() (string, bool) {
+		if strings.TrimSpace(in.Home) == "" {
+			return "", false
+		}
+		return AbsConfigDir(filepath.Join(in.Home, ".claude"), in.Home)
 	}
 	shell := func() (string, bool) {
 		if in.LoginShell == nil {
@@ -56,7 +75,7 @@ func ResolveClaudeConfigDir(in ClaudeDirInput) (string, bool) {
 		if d != "" {
 			return AbsConfigDir(d, in.Home)
 		}
-		return filepath.Join(in.Home, ".claude"), true
+		return defaultDir()
 	}
 	if in.Managed {
 		if in.ManagedConfigSet {
@@ -85,13 +104,13 @@ func ResolveClaudeConfigDir(in ClaudeDirInput) (string, bool) {
 	}
 	for _, k := range p.Unset {
 		if k == "CLAUDE_CONFIG_DIR" {
-			return filepath.Join(in.Home, ".claude"), true
+			return defaultDir()
 		}
 	}
 	if d := p.Shell["CLAUDE_CONFIG_DIR"]; d != "" {
 		return AbsConfigDir(d, in.Home)
 	}
-	return filepath.Join(in.Home, ".claude"), true
+	return defaultDir()
 }
 
 // LocalNamesModel: l is a local launcher whose registration names the model it runs, in the record or its arguments,

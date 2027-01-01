@@ -42,9 +42,12 @@ test("closing setup when no main window exists quits cleanly without respawning 
   const main = await source("main.ts");
   const closed = main.slice(main.indexOf('setup.once("closed"'), main.indexOf("const removeIPC = installSetupIPC"));
   assert.ok(closed.includes("if (quitting) return;"), "setup's closed handler must stop once the app is quitting");
-  assert.ok(!closed.includes("showMain("), "closing setup must never respawn main/setup in a loop");
+  assert.ok(!closed.includes("showMain("), "closing setup must never call raw showMain in a loop");
   assert.ok(!closed.includes("showSetup("), "closing setup must never reopen setup");
   assert.ok(closed.includes("app.quit()"), "closing onboarding or recovery with no main window must exit Persona");
+  assert.match(closed, /canRestorePreviousHub\(attempt\.previousHub, attempt\.previousConnectionFailed\)/, "only a healthy previousHub may be restored when closing setup during a pending switch");
+  assert.match(closed, /restorePreviousHub\(attempt\.previousHub, restoreGeneration\)/, "pending-switch rollback must delegate restoration through the guarded restore helper");
+  assert.match(closed, /restoringHubGeneration === hubWindow\.generation/, "closing setup while a previous-hub restore is already in flight must not abort that restore");
   // Every quit (menu, Dock, signal, tray) passes before-quit, which runs before windows close. One kept on while a call
   // or a recording is live (the prepended listener, #21379) changes nothing.
   assert.match(main, /app\.on\("before-quit", event => \{\s+if \(event\.defaultPrevented\) return;[^\n]*\s+quitting = true;/);
@@ -57,10 +60,33 @@ test("closing setup when no main window exists quits cleanly without respawning 
   assert.match(main, /prepareQuit: \(\) => \{ quitting = true; \},\s+mayQuit,/);
 });
 
-test("returning to Setup clears the app badge and opening local settings beside a live hub keeps it", async () => {
+test("failed or cancelled settings hub switch restores a healthy previousHub without duplicate windows or headless idle", async () => {
   const main = await source("main.ts");
-  assert.match(main, /installHubBadgeReset\(current, \(\) => mainWindow, setBadge\);/);
-  assert.match(main, /const isSettings = Boolean\(mainWindow && !mainWindow\.isDestroyed\(\)\);\s+if \(!isSettings\) setBadge\(undefined, 0\);\s+if \(setupWindow/);
+  const replaceFn = main.slice(main.indexOf("async function replaceMainWindow"), main.indexOf("async function showMain"));
+  assert.match(replaceFn, /if \(mainWindow === previous\) mainWindow = undefined;/, "replaceMainWindow must not clobber a newer restored mainWindow");
+
+  const restoreHelper = main.slice(main.indexOf("function canRestorePreviousHub"), main.indexOf("async function prewarmRecentHubs"));
+  assert.match(restoreHelper, /!previousConnectionFailed/, "must not restore an already-unhealthy previousHub");
+  assert.match(restoreHelper, /!quitting/, "must not restore while quitting");
+  assert.match(restoreHelper, /!switchingHub/, "must not race with multi-hub switcher");
+  assert.match(restoreHelper, /!mainWindow \|\| mainWindow\.isDestroyed\(\)/, "must not open a duplicate mainWindow");
+  assert.match(restoreHelper, /showMain\(\)/, "restoration must reuse showMain()");
+  assert.match(restoreHelper, /app\.quit\(\)/, "failed restoration with no open setup window must quit instead of idling headless");
+
+  const connect = main.slice(main.indexOf("connect: async"), main.indexOf("await setup.loadURL(SETUP_URL)"));
+  const persistCatch = connect.slice(connect.indexOf("attempt.persisting = true;"), connect.indexOf("Could not save the hub connection."));
+  const loadCatch = connect.slice(connect.lastIndexOf("} catch (error)"));
+  for (const [label, block] of [["persistence catch", persistCatch], ["load catch", loadCatch]] as const) {
+    assert.match(block, /canRestorePreviousHub\(previousHub, attempt\.previousConnectionFailed\)/, `${label} must check whether previousHub is healthy and restorable`);
+    assert.match(block, /restorePreviousHub\(previousHub, restoreGeneration\)/, `${label} must restore previousHub using the rollback generation`);
+  }
+});
+
+test("returning to Setup reconciles all retained badges and local settings keeps the aggregate", async () => {
+  const main = await source("main.ts");
+  assert.match(main, /installHubBadgeReset\(current,[\s\S]*?multiHub\.resetBadge\(kept\.key\);\s+syncBadge\(\);/);
+  assert.match(main, /setBadge\(mainWindow, multiHub\.totalBadge\(\)\);/);
+  assert.match(main, /const isSettings = Boolean\(mainWindow && !mainWindow\.isDestroyed\(\)\);\s+if \(!isSettings\) syncBadge\(\);\s+if \(setupWindow/);
 });
 
 test("after Persona Link pairing succeeds, clicking sign-in connects to the Hub directly without bouncing back", async () => {
@@ -86,7 +112,7 @@ test("pinned TLS sessions enforce exact-origin requests and refresh when mainWin
   assert.notEqual(refreshAt, -1, "reused mainWindow must refresh session pin");
   assert.notEqual(loadAt, -1, "reused mainWindow must load initial pairing URL when queued");
   assert.ok(refreshAt < loadAt, "reused mainWindow must refresh pin and clear connections before loadURL(initial)");
-  assert.ok(reused.includes("initial || windowPins.get(mainWindow) !== sessionPinKey(activePinFor(owner))"),
+  assert.ok(reused.includes("initial || windowPins.get(mainWindow) !== sessionPinKey(activePinFor(owner, hubRoute))"),
     "reused mainWindow must refresh on initial URL or active pin changes");
 
   const freshLoad = showMain.slice(showMain.indexOf("if (owner) {"), showMain.indexOf("await current.loadURL(targetURL)"));

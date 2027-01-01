@@ -396,6 +396,9 @@ func (a *app) entityPage(ctx context.Context, r *ext.UIRequest, hm *home, reg *R
 	}
 
 	if cam, ok := cameraSection(r, s, time.Now()); ok {
+		if target := a.streamLink(s.EntityID); target != "" {
+			cam.Items = append(cam.Items, wire.Component{Type: wire.ComponentLink, Title: streamLinkTitle(r.Locale), URL: target})
+		}
 		v.Sections = append(v.Sections, cam)
 	}
 	if ctl := a.controlSection(r, s, t); len(ctl.Items) > 0 {
@@ -416,7 +419,7 @@ func (a *app) entityPage(ctx context.Context, r *ext.UIRequest, hm *home, reg *R
 
 	var keys []string
 	for k := range s.Attributes {
-		if !slices.Contains(noisyAttrs, k) {
+		if !slices.Contains(noisyAttrs, k) && !isSensitiveAttr(k) {
 			keys = append(keys, k)
 		}
 	}
@@ -436,7 +439,7 @@ func (a *app) entityPage(ctx context.Context, r *ext.UIRequest, hm *home, reg *R
 			if len(tbl.Rows) == 100 {
 				break
 			}
-			tbl.Rows = append(tbl.Rows, []string{k, clip(attrText(s.Attributes[k]), 300)})
+			tbl.Rows = append(tbl.Rows, []string{clip(k, 200), clip(attrText(s.Attributes[k]), 300)})
 		}
 		attrs.Items = append(attrs.Items, tbl)
 	} else {

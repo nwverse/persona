@@ -9,18 +9,19 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func shortFanoutWindow(t *testing.T, d time.Duration) {
 	t.Helper()
-	oldWin, oldDelay := keptwatch.Window, fanoutInFlightDelay
-	keptwatch.Window, fanoutInFlightDelay = d, 25*time.Millisecond
-	t.Cleanup(func() {
-		keptwatch.Window, fanoutInFlightDelay = oldWin, oldDelay
-	})
+	old := keptwatch.Window
+	keptwatch.Window = d
+	t.Cleanup(func() { keptwatch.Window = old })
 }
 
 // fanoutBubble runs fn in a synctest bubble with a fanout window of window, a durable store st and a hub f: the windows
@@ -38,7 +39,7 @@ func newFanoutTestService(t *testing.T, st Store, f *fakeHub, ids ...string) (*S
 		f = newFakeHub().withMachine()
 	}
 	q := newFakeHub() // newQuietServiceOn's hub, with no model server: its accept loop would hold a bubble's clock
-	q.sessions["box"], q.settings, q.ownModels = nil, &Settings{Timezone: "Asia/Shanghai"}, true
+	q.sessions["box"], q.settings, q.ownModels = nil, &Settings{Zone: timezone.Named("Asia/Shanghai")}, true
 	s := newQuietServiceOnHub(t, q, st, shortSuperviseTimings, Options{})
 	s.hub = f
 	ctx, cancel := context.WithCancel(context.Background())
@@ -143,7 +144,7 @@ func TestConversationSendDeferredWakeFiresOnceAndCountsAgainstCap(t *testing.T) 
 		if waits := fanoutWaitsOf(t, s); len(waits) != 3 {
 			t.Fatalf("persisted deferred wakes = %d, want 3", len(waits))
 		}
-		if labels, ok := s.queuedRelays(); !ok || len(labels["lead3"]) != 1 || !strings.Contains(labels["lead3"][0], "deferred lead3 task") {
+		if labels, ok := s.relays.WaitingSenders(context.Background()); !ok || len(labels["lead3"]) != 1 || !strings.Contains(labels["lead3"][0], "deferred lead3 task") {
 			t.Fatalf("queuedRelays for lead3 = %v, %v", labels["lead3"], ok)
 		}
 
@@ -284,7 +285,7 @@ func TestConversationSendDeferredWakeDroppedWhenReceiverWakesEarlier(t *testing.
 			if text, _ := params["text"].(string); !strings.Contains(text, "kept for owner read lead3") {
 				t.Fatalf("owner send did not carry kept message: %q", text)
 			}
-			s.relayLaterOwnerOutcome(ctx, "lead3", "owner-msg-1", true)
+			s.relays.OwnerOutcome(ctx, "lead3", "owner-msg-1", true)
 
 			waitFor(t, "deferred wake dropped after owner send", func() bool { return len(fanoutWaitsOf(t, s)) == 0 })
 			if left := laterFor(s, "lead3"); len(left) != 0 {
@@ -465,7 +466,7 @@ func TestConversationSendDeferredWakeCrashWhileClaimedRecovery(t *testing.T) {
 		st := withDelayedWaitCAS(&memStore{})
 		f := newFakeHub().withMachine()
 		first, ctx1, cancel1 := newFanoutTestService(t, st, f, "lead3")
-		if _, ok := first.keepRelayLater("lead3", relayMsg{
+		if _, ok := first.keepRelayLater("lead3", relay.Message{
 			From: "main", FromTitle: "主对话", Tool: "conversation_send",
 			Text: "claimed before crash", At: time.Now().UTC(), DeferredWake: true,
 		}); !ok {
@@ -598,7 +599,7 @@ func TestConversationSendDeferredWakeWaitsForInFlightOwnerSend(t *testing.T) {
 		}
 
 		// Confirm the owner send; the deferred wake must now drop without waking lead3 again.
-		s.relayLaterOwnerOutcome(ctx, "lead3", "owner-inflight-1", true)
+		s.relays.OwnerOutcome(ctx, "lead3", "owner-inflight-1", true)
 		waitFor(t, "deferred wake dropped after in-flight owner send settles", func() bool {
 			return len(fanoutWaitsOf(t, s)) == 0
 		})
@@ -650,12 +651,12 @@ func TestConversationSendDeferredWakeStoreless(t *testing.T) {
 func TestRefusedDeferredWakeIsToldToItsSender(t *testing.T) {
 	f, now := newFakeHub().withMachine(), time.Now()
 	s, ctx, _ := newFanoutTestService(t, nil, f, "worker", "lead3")
-	s.keepRelayLater("lead3", relayMsg{From: "worker", Tool: "conversation_send", Text: "Please rebase.", At: now.UTC(), DeferredWake: true})
-	s.relays.mu.Lock()
-	s.relays.st.Hops = map[string]relayHop{"worker": {Hop: relayMaxHops, At: now}}
-	s.relays.mu.Unlock()
-	if promoted, retry, _, transient, rearm := s.promoteFanoutWake(ctx, "worker", "lead3", now); promoted || transient || !retry.IsZero() || !rearm.IsZero() {
-		t.Fatalf("promote = %v, %v, transient %v, rearm %v; want a permanent refusal", promoted, retry, transient, rearm)
+	editRelay(t, s, func(rs *savedRelay) {
+		rs.Hops = map[string]savedHop{"worker": {Hop: autonomy.DefaultRelayMaxHops, At: now}}
+	})
+	s.keepRelayLater("lead3", relay.Message{From: "worker", Tool: "conversation_send", Text: "Please rebase.", At: now.UTC(), DeferredWake: true})
+	if woken := s.promoteFanoutWake(ctx, "worker", "lead3", now); woken.Refused() == nil {
+		t.Fatalf("wake = %+v; want a permanent refusal", woken)
 	}
 	if kept := keptFor(s, "lead3"); len(kept) != 1 || kept[0].DeferredWake || kept[0].LookBy.IsZero() {
 		t.Fatalf("the refused message is not kept with a look-by: %+v", kept)

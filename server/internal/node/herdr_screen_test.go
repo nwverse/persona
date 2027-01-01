@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -30,8 +33,8 @@ func TestHerdrTUISetModePressesShiftTabUntilTheFooterShowsIt(t *testing.T) {
 	}
 	assertTrace(t, f.trace(), []string{
 		readVisible("w1:p1"), // check for an approval before entering the mode cycle
-		readVisible("w1:p1"), sendKeys("w1:p1", "shift+tab"),
-		readVisible("w1:p1"), sendKeys("w1:p1", "shift+tab"),
+		readVisible("w1:p1"), shiftTab("w1:p1"),
+		readVisible("w1:p1"), shiftTab("w1:p1"),
 		readVisible("w1:p1"),
 	})
 
@@ -63,8 +66,9 @@ func TestHerdrTUISetModeGivesUpOnBypass(t *testing.T) {
 	}
 	want := []string{readVisible("w1:p1")}
 	for range 6 { // a full TUI mode cycle plus one extra shift+tab
-		want = append(want, readVisible("w1:p1"), sendKeys("w1:p1", "shift+tab"))
+		want = append(want, readVisible("w1:p1"), shiftTab("w1:p1"))
 	}
+	want = append(want, readVisible("w1:p1")) // what the last key did: the list shows the mode the terminal is left in
 	assertTrace(t, f.trace(), want)
 }
 
@@ -244,7 +248,7 @@ func TestHerdrModesRefusals(t *testing.T) {
 		claudeAgent(sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", "/tmp/e", ""),
 		claudeAgent(sidB, proto.StatusBlocked, "w1:p2", "w1:t2", "w1", "/tmp/e", ""))
 	for _, id := range []string{sidA, sidB} {
-		if err := setModes(t, n, id, "", "low"); err != nil || n.switches().EffortChange(id).Target() != "low" {
+		if err := setModes(t, n, id, "", "low"); err != nil || n.books().Picks().EffortChange(id).Target() != "low" {
 			t.Fatalf("standalone effort did not queue: %v", err)
 		}
 		reply, err := request(t, n, "session.modes", map[string]any{"session_id": id, "effort": "high", "queue_effort": true})
@@ -262,7 +266,7 @@ func TestHerdrModesRefusals(t *testing.T) {
 		t.Fatalf("touched terminal: %v", got)
 	}
 	for _, id := range []string{sidA, sidB} {
-		if got := n.switches().EffortChange(id).Target(); got != "high" {
+		if got := n.books().Picks().EffortChange(id).Target(); got != "high" {
 			t.Errorf("%s: pending effort %q", id, got)
 		}
 	}
@@ -471,18 +475,18 @@ func TestTerminalEffortRejectsSilentClamp(t *testing.T) {
 func TestTerminalEffortRechecksCLICatalogBeforeTyping(t *testing.T) {
 	n, f, _ := modelQueueFixture(t, proto.StatusWorking, true)
 	queueTestModel(t, n, "sonnet", "xhigh")
-	key := n.home + "\x00claude\x00claude\x00" + n.catalogFingerprint("claude")
-	_, err := readLauncherModelsCache(key, true, nil, func() (proto.LauncherModels, error) {
+	key := n.home + "\x00claude\x00claude\x00" + n.launcherConfig().CatalogFingerprint("claude")
+	_, err := launchers.ReadModels(key, true, nil, func() (proto.LauncherModels, error) {
 		return proto.LauncherModels{Models: []proto.AgentModel{{ID: "sonnet", Resolved: "claude-sonnet-4-6", Efforts: []string{"low", "medium", "high", "max"}}}}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.setStatus(proto.StatusIdle)
-	if err := n.applyQueuedModelLocked(t.Context(), sidA); rpcCode(err) != "bad_request" || len(f.typed()) != 0 {
+	if err := n.terminalEdits().ApplyQueuedModelLocked(t.Context(), sidA); rpcCode(err) != "bad_request" || len(f.typed()) != 0 {
 		t.Fatalf("unexpected application: %v, typed=%v", err, f.typed())
 	}
-	if q := n.queuedModelOf(sidA); q == nil || q.Error == "" {
+	if q := n.switching().QueuedModel(sidA); q == nil || q.Error == "" {
 		t.Fatal("missing failed model pick")
 	}
 }
@@ -492,7 +496,7 @@ func TestTerminalPermissionWaitsForHookThenApplies(t *testing.T) {
 	knownProcess(t, n, 4101)
 	events := modeRestartEvents(t, n)
 	n.noteModes(sidA, proto.ModeBypass, "")
-	leave := n.enterActiveAsk(context.Background(), proto.Interaction{SessionID: sidA})
+	leave := n.Enter(context.Background(), proto.Interaction{SessionID: sidA})
 	cycleModes(t, f, "w1:p1", "acceptEdits")
 	if err := setModes(t, n, sidA, proto.ModeDefault, ""); err != nil {
 		t.Fatal(err)
@@ -528,8 +532,8 @@ func TestTerminalPermissionReplacesOrCancelsBypass(t *testing.T) {
 			t.Fatalf("pick %q left pending=%q bypass=%v", mode, pending, row.BypassPending)
 		}
 	}
-	n.tryModeRestart(sidA)
-	if len(drove(f)) > 0 || n.switches().restartMode(sidA) != "" {
+	n.switching().TryRestart(sidA)
+	if len(drove(f)) > 0 || n.books().Switches().Restarts().Ticket(sidA).Mode() != "" {
 		t.Fatal("a cancelled grant ran")
 	}
 }
@@ -572,6 +576,17 @@ func TestTerminalPermissionFailureIsNotAGrant(t *testing.T) {
 	}
 }
 
+func TestTerminalModeSwitchWaitsOutAHistoryRead(t *testing.T) {
+	testkit.CheckTerminalModeSwitchWaitsOutAHistoryRead(t, claudeQueue)
+}
+
+func TestTerminalModeSwitchUnseenIsUnknown(t *testing.T) {
+	old := paneDialogEvery
+	paneDialogEvery = 0
+	t.Cleanup(func() { paneDialogEvery = old })
+	testkit.CheckTerminalModeSwitchUnseenIsUnknown(t, claudeQueue)
+}
+
 func TestTerminalPermissionFailureReadsBackIntermediateMode(t *testing.T) {
 	testkit.CheckTerminalPermissionFailureReadsBackIntermediateMode(t, claudeQueue)
 }
@@ -591,10 +606,10 @@ func TestTerminalRestartNeverQuitsOverDraftOrApproval(t *testing.T) {
 			knownProcess(t, n, 4101)
 			plain := screenFixture(t, fixture+".txt")
 			f.setScreens("w1:p1", plain, plain)
-			n.switches().setRestart(sidA, proto.ModeBypass, time.Now(), 4101, "linux:4101")
-			n.tryModeRestart(sidA)
-			if n.switches().restartMode(sidA) != proto.ModeBypass || len(drove(f)) != 0 {
-				t.Fatalf("did not wait: pending=%q keys=%v", n.switches().restartMode(sidA), drove(f))
+			n.books().Switches().Restarts().Set(sidA, proto.ModeBypass, time.Now(), switchflow.NewProcess(4101, "linux:4101", "", 0))
+			n.switching().TryRestart(sidA)
+			if n.books().Switches().Restarts().Ticket(sidA).Mode() != proto.ModeBypass || len(drove(f)) != 0 {
+				t.Fatalf("did not wait: pending=%q keys=%v", n.books().Switches().Restarts().Ticket(sidA).Mode(), drove(f))
 			}
 		})
 	}
@@ -639,15 +654,11 @@ func TestTerminalRestartResumesWithMergedPicks(t *testing.T) {
 	})
 	comesUpWhen(f, "w1:p1", func(string) bool { return true })
 	f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, "")}, nil))
-	sh := n.switches()
+	sh := n.books().Switches().Restarts()
 	waitFor(t, "restart with merged picks", func() bool {
-		sh.mu.Lock()
-		if r := sh.restarts[sidA]; r != nil {
-			r.retryAt = time.Time{}
-		}
-		sh.mu.Unlock()
-		n.tryModeRestart(sidA)
-		return sh.restartMode(sidA) == ""
+		repick(sh, sidA, time.Now())
+		n.switching().TryRestart(sidA)
+		return sh.Ticket(sidA).Mode() == ""
 	})
 	typed := restartTyped(f)
 	for _, want := range []string{"--resume " + sidA, "--model opus", "--effort high", "--permission-mode " + proto.ModeBypass} {
@@ -655,7 +666,7 @@ func TestTerminalRestartResumesWithMergedPicks(t *testing.T) {
 			t.Fatalf("missing %q in %q, events=%+v trace=%v", want, typed, events(), drove(f))
 		}
 	}
-	st, _ := n.state.get(sidA)
+	st, _ := recordtest.Get(n.state, sidA)
 	if st.PendingModel != nil || st.Model != "opus" || st.ModelEffort != "high" {
 		t.Fatalf("resume state = %q %q pending=%+v", st.Model, st.ModelEffort, st.PendingModel)
 	}
@@ -669,7 +680,7 @@ func TestTerminalEffortEnvironmentWins(t *testing.T) {
 func TestTerminalEffortValidatesThePendingModel(t *testing.T) {
 	n, _, _ := modelQueueFixture(t, proto.StatusWorking, true)
 	n.setManaged([]proto.ManagedLauncher{{Name: "work", Model: "small", Models: []proto.ProviderModel{{ID: "small", NoEffort: true}, {ID: "large", Efforts: []string{"low", "high"}}}}})
-	n.state.update(sidA, func(s *sessionState) bool { s.Launcher = "work"; s.Model = "small"; return true })
+	recordtest.Edit(n.state, sidA, func(s *recordtest.Row) bool { s.Launcher = "work"; s.Model = "small"; return true })
 	queueTestModel(t, n, "large", "high")
 	if err := setModes(t, n, sidA, "", "xhigh"); err == nil {
 		t.Fatal("accepted a missing level")

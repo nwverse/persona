@@ -25,3 +25,25 @@ func agyProfileBinding(identity string, signedIn bool) string {
 func LoginAgyProfile(ctx context.Context, home, id string, noBrowser bool, in io.Reader, out io.Writer) error {
 	return profile.LoginWith(ctx, home, id, noBrowser, in, out, findAgyExecutable)
 }
+
+// Profile home/data layout and environment construction. The pure path,
+// symlink and environment rules live in node/agentexec/agy/profile; the node root
+// keeps the isolation-mode variant that depends on the node's agygeminidir.
+
+func agyProfileHome(home, id string) string { return profile.HomeDir(home, id) }
+
+func agyProfileData(home string) string { return profile.DataDir(home) }
+
+func enabledAgyProfileEnv(home, id string) (map[string]string, error) {
+	return profile.EnabledEnv(home, id)
+}
+
+func agyProfileEnv(home, id string) map[string]string { return profile.Env(home, id) }
+
+func agyProfileProcessEnv(base []string, env map[string]string) []string {
+	return profile.ProcessEnv(base, env)
+}
+
+func agyProfileRunEnv(base []string, home, id string) []string {
+	return profile.RunEnv(base, home, id)
+}

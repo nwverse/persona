@@ -130,6 +130,7 @@ import {
   mapUiResponse,
 } from '../lib/rpc/index.js'
 import { createSessionStore, SESSION_FIELDS, readFirstNonEmptyLineBounded } from '../lib/rpc/store.js'
+import { createBridgeIpcServer } from '../lib/rpc/ipc-server.js'
 import { isCleanSwitchRejection } from '../lib/rpc/driver.js'
 import { readSessionView, clearViewCache } from '../lib/rpc/projection.js'
 import {
@@ -146,6 +147,7 @@ const MODELS = [
 ]
 
 const EXACT_CAPS = {
+  check: true,
   check_idle: true,
   start: true,
   send: true,
@@ -367,10 +369,10 @@ async function harness(t, opts = {}) {
       clients.push(client)
       return client
     },
-    createBridgeIpcServer: ({ handlers }) => {
+    createBridgeIpcServer: opts.createBridgeIpcServer || (({ handlers }) => {
       Object.assign(bridgeHandlers, handlers)
       return bridge
-    },
+    }),
     ...(opts.createWorkerPool ? { createWorkerPool: opts.createWorkerPool } : {}),
     ...(opts.createLlmProxy ? { createLlmProxy: opts.createLlmProxy } : {}),
     ...(opts.fetchTools === false
@@ -575,6 +577,58 @@ test('hello: exact runtime identity, exact caps, single launcher', async (t) => 
   assert.deepEqual(Object.keys(hello).sort(), [
     'agent', 'caps', 'data_dir', 'instance', 'launcher', 'launchers', 'name', 'runtime', 'version',
   ])
+})
+
+test('launcher checks require a completed answer from the requested model and revoke each probe key', async (t) => {
+  const keys = new Map()
+  const h = await harness(t, {
+    config: { launcher: 'pi-review' },
+    createLlmProxy: () => ({
+      async start() {}, async close() {},
+      issueKey(id, { epoch }) { keys.set(id, epoch); return 'probe-key' },
+      revokeKey(id, { epoch }) { if (keys.get(id) === epoch) keys.delete(id) },
+    }),
+  })
+  const answer = { role: 'assistant', provider: 'acme', model: 'beta', stopReason: 'stop', content: [{ type: 'text', text: 'Ready' }] }
+  let message
+  const started = Promise.withResolvers()
+  let stops = 0
+  h.deps.createPiRpcClient = ({ onEvent }) => ({
+    async start() { fs.unlinkSync(h.spawnInputs.at(-1).bridgeTokenFile) },
+    async prompt() { if (message) onEvent('message_end', { message }) },
+    async waitSettled() {
+      if (message === null) {
+        started.resolve()
+        await new Promise(() => {})
+      }
+    },
+    async stop() { stops++ },
+  })
+  const params = { launcher: 'pi-review', cwd: h.dir, model: 'acme/beta', prompt: 'Check' }
+  const probe = (extra) => h.n.peer.call('launchers.check', { ...params, ...extra })
+  await assert.rejects(probe({ launcher: 'unknown' }), { code: 'bad_request' })
+  assert.equal((await probe({ model: 'unknown/model' })).ok, false)
+  assert.equal(h.spawnInputs.length, 0)
+  for (message of [undefined, { ...answer, model: 'alpha' }, { ...answer, content: [] }, { ...answer, stopReason: 'error' }]) {
+    assert.equal((await probe()).ok, false)
+  }
+  message = answer
+  assert.deepEqual(await probe(), { ok: true, model: 'acme/beta', answer: 'Ready' })
+  assert.equal(keys.size, 0)
+  message = null
+  const pending = h.companion.driver.check(params)
+  await started.promise
+  await h.companion.stop()
+  assert.equal((await pending).ok, false)
+  assert.equal(keys.size, 0)
+  assert.equal(stops, 6)
+  for (const input of h.spawnInputs) {
+    assert.equal(input.bridgeToken, '')
+    assert.equal(input.bridgeSocketPath, '')
+    assert.equal(input.modelId, 'beta')
+    assert.equal(existsSync(input.cwd), false)
+  }
+  assert.deepEqual(h.companion.store.list(), [])
 })
 
 // ---------------------------------------------------------------------------
@@ -3563,6 +3617,7 @@ test('readonly + explicit writable mode is unsupported with zero spawns', async 
   const cases = [
     { session_id: 'readonly-writable-conflict-a', readonly: true, permission_mode: 'default' },
     { session_id: 'readonly-writable-conflict-b', enforce_readonly: true, permission_mode: 'bypassPermissions' },
+    { session_id: 'readonly-writable-conflict-c', enforce_readonly: true, permission_mode: 'default' },
   ]
   for (const params of cases) {
     const h = await harness(t)
@@ -3575,6 +3630,72 @@ test('readonly + explicit writable mode is unsupported with zero spawns', async 
     assert.equal(h.companion.getLive(params.session_id), null)
     assert.equal(h.companion.store.has(params.session_id), false)
   }
+})
+
+test('enforced plan start and resume use one session and never permit a writable override', async (t) => {
+  const h = await harness(t)
+  const id = 'enforced-plan'
+  const start = { cwd: h.dir, permission_mode: 'plan', enforce_readonly: true }
+  const call = (params) => h.n.peer.call('session.start', { ...start, ...params })
+  const first = await call({ session_id: id })
+  assert.equal(first.session.permission_mode, 'plan')
+  assert.equal(first.session.enforce_readonly, true)
+  const resumed = await call({ resume: id })
+  assert.equal(resumed.session.session_id, id)
+  assert.equal(resumed.session.permission_mode, 'plan')
+  assert.equal(resumed.session.enforce_readonly, true)
+  for (const permission_mode of ['default', 'bypassPermissions', 'unknown']) {
+    await assert.rejects(call({ resume: id, permission_mode }), { code: 'unsupported' })
+  }
+  await assert.rejects(call({ resume: 'missing' }), { code: 'not_found' })
+  await assert.rejects(call({ resume: id, session_id: 'other' }), { code: 'bad_request' })
+  assert.equal(h.clients.length, 1)
+  assert.equal(h.companion.store.get(id).permissionMode, 'plan')
+})
+
+for (const cold of [false, true]) {
+  test(`bare ${cold ? 'cold' : 'warm'} resume preserves model, effort, directory and enforced plan`, async (t) => {
+    const h = await harness(t)
+    const id = 'custom-plan'
+    await startSession(h, {
+      session_id: id, model: 'acme/beta', effort: 'low', permission_mode: 'plan', enforce_readonly: true,
+    })
+    const first = clientFor(h, id)
+    if (cold) {
+      first.exit({ code: 1, crashed: true })
+      await until('worker removed', () => h.companion.getLive(id) === null)
+    }
+    const { session } = await h.n.peer.call('session.start', { resume: id })
+    assert.equal(session.model, 'acme/beta')
+    assert.equal(session.effort, 'low')
+    assert.equal(session.cwd, h.dir)
+    assert.equal(session.enforce_readonly, true)
+    assert.equal(session.permission_mode, 'plan')
+    assert.equal(h.clients.length, cold ? 2 : 1)
+    assert.equal(h.spawnInputs.at(-1).modelId, 'beta')
+    assert.equal(h.spawnInputs.at(-1).thinking, 'low')
+    assert.equal(h.spawnInputs.at(-1).enforceReadonly, true)
+    assert.deepEqual(clientFor(h, id).calls.setModel, [])
+    assert.deepEqual(clientFor(h, id).calls.setThinkingLevel, [])
+  })
+}
+
+test('resume honors explicit settings, validates effort and supplies defaults for older rows', async (t) => {
+  const h = await harness(t)
+  const id = 'legacy-model'
+  h.companion.store.create({ id, cwd: h.dir })
+  const resume = async (params = {}) => (await h.n.peer.call('session.start', { resume: id, ...params })).session
+  const legacy = await resume()
+  assert.equal(legacy.model, 'acme/alpha')
+  assert.equal(legacy.effort, 'medium')
+  assert.equal((await resume({ effort: 'high' })).effort, 'high')
+  const changed = await resume({ model: 'acme/beta', effort: 'low' })
+  assert.equal(changed.model, 'acme/beta')
+  assert.equal(changed.effort, 'low')
+  await assert.rejects(resume({ effort: 'high' }), { code: 'bad_request' })
+  assert.equal((await resume({ model: 'acme/alpha' })).effort, 'low')
+  await resume({ effort: 'high' })
+  assert.equal((await resume({ model: 'acme/beta' })).effort, undefined)
 })
 
 test('readonly start is forced to plan and a mode-less restart keeps plan', async (t) => {
@@ -6794,4 +6915,249 @@ test('llm-proxy: sends exact Content-Length without chunked encoding, streams SS
   const fallbackText = await fallbackRes.text()
   assert.equal(fallbackRes.status, 200, fallbackText)
   assert.equal(upstreamCalls.length, callsBeforeEmpty + 1)
+})
+
+test('llm-proxy preserves upstream baseUrl query params, rejects bad provider encoding with 400, and strips hop-by-hop response headers', async (t) => {
+  const seen = []
+  const upstream = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      seen.push({ url: req.url, body: Buffer.concat(chunks).toString('utf8') })
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'x-request-id': 'req-42',
+        connection: 'keep-alive, x-hop-custom',
+        'keep-alive': 'timeout=99, max=100',
+        'proxy-connection': 'keep-alive',
+        te: 'trailers',
+        trailer: 'x-checksum',
+        'x-hop-custom': 'drop-me',
+      })
+      res.end(JSON.stringify({ ok: true }))
+    })
+  })
+  const upstreamPort = await listenOnce(upstream)
+  t.after(() => new Promise((resolve) => upstream.close(resolve)))
+
+  const upstreams = {
+    azure: {
+      baseUrl: `http://127.0.0.1:${upstreamPort}/openai/v1?api-version=2025-04-01-preview`,
+      apiKey: 'sk-azure',
+    },
+    azureSlashFrag: {
+      baseUrl: `http://127.0.0.1:${upstreamPort}/openai/v1/?api-version=2025-04-01-preview#frag`,
+      apiKey: 'sk-azure',
+    },
+    azureExact: {
+      baseUrl: `http://127.0.0.1:${upstreamPort}/openai/v1/responses?api-version=2025-04-01-preview`,
+      apiKey: 'sk-azure',
+    },
+    badScheme: {
+      baseUrl: 'file:///etc/passwd',
+      apiKey: 'sk-bad',
+    },
+    malformedUrl: {
+      baseUrl: 'not a valid url',
+      apiKey: 'sk-bad',
+    },
+  }
+
+  const proxy = createLlmProxy({ resolveUpstream: async (pid) => upstreams[pid] ?? null })
+  await proxy.start()
+  t.after(() => proxy.close())
+  const key = proxy.issueKey('proxy-url-tests', { epoch: 1 })
+  const post = (path) => fetch(`http://127.0.0.1:${proxy.port}${path}`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ input: 'hi' }),
+  })
+
+  // 1) Query params on baseUrl survive and /responses goes on the pathname.
+  const r1 = await post('/p/azure/v1/responses')
+  assert.equal(r1.status, 200)
+  assert.equal(seen.at(-1).url, '/openai/v1/responses?api-version=2025-04-01-preview')
+
+  // 2) Trailing slash + fragment on baseUrl + inbound query string merge cleanly.
+  const r2 = await post('/p/azureSlashFrag/v1/responses?stream=1&extra=2')
+  assert.equal(r2.status, 200)
+  assert.equal(seen.at(-1).url, '/openai/v1/responses?api-version=2025-04-01-preview&stream=1&extra=2')
+
+  // 3) baseUrl already ending with /responses plus query does not double /responses.
+  const r3 = await post('/p/azureExact/v1/responses')
+  assert.equal(r3.status, 200)
+  assert.equal(seen.at(-1).url, '/openai/v1/responses?api-version=2025-04-01-preview')
+
+  // 4) Non-HTTP(S) and malformed upstream baseUrl fail cleanly with 502.
+  assert.equal((await post('/p/badScheme/v1/responses')).status, 502)
+  assert.equal((await post('/p/malformedUrl/v1/responses')).status, 502)
+
+  // 5) Malformed percent-encoding in provider path segment returns 400, not 500.
+  const badEnc = await post('/p/%ZZ/v1/responses')
+  assert.equal(badEnc.status, 400)
+
+  // 6) Hop-by-hop response headers (and Connection-nominated headers) are stripped; normal headers remain.
+  assert.equal(r1.headers.get('x-request-id'), 'req-42')
+  assert.notEqual(r1.headers.get('keep-alive'), 'timeout=99, max=100')
+  assert.equal(r1.headers.get('proxy-connection'), null)
+  assert.equal(r1.headers.get('te'), null)
+  assert.equal(r1.headers.get('trailer'), null)
+  assert.equal(r1.headers.get('x-hop-custom'), null)
+})
+
+test('concurrent session starts wait for LLM proxy and bridge IPC startup and recover from transient failures', async (t) => {
+  const providerConfig = {
+    $schema: 'models',
+    providers: {
+      acme: {
+        baseUrl: 'http://127.0.0.1:18080/v1',
+        apiKey: '$ACME_API_KEY',
+        models: [{ id: 'alpha' }],
+      },
+    },
+  }
+
+  // Case 1: Two concurrent session.start calls race initial proxy + bridge startup.
+  {
+    const proxyGate = deferredGate()
+    const bridgeGate = deferredGate()
+    let proxyStartCalls = 0
+    let bridgeStartCalls = 0
+    let bridgeReady = false
+    const seenBridgeReadyAtSpawn = []
+
+    const h = await harness(t, {
+      config: { providerConfig },
+      createLlmProxy: (opts) => {
+        const inner = createLlmProxy(opts)
+        return {
+          ...inner,
+          get port() { return inner.port },
+          baseUrlFor: (pid) => inner.baseUrlFor(pid),
+          issueKey: (...args) => inner.issueKey(...args),
+          revokeKey: (...args) => inner.revokeKey(...args),
+          close: () => inner.close(),
+          async start() {
+            proxyStartCalls += 1
+            await proxyGate.promise
+            return inner.start()
+          },
+        }
+      },
+      createBridgeIpcServer: ({ socketDir }) => ({
+        socketPath: join(socketDir, 'bridge.sock'),
+        async start() {
+          bridgeStartCalls += 1
+          await bridgeGate.promise
+          bridgeReady = true
+          return this.socketPath
+        },
+        async close() {},
+        issueToken(sid) {
+          seenBridgeReadyAtSpawn.push(bridgeReady)
+          return `tok-${sid}`
+        },
+        revokeToken() {},
+      }),
+    })
+
+    const p1 = startSession(h, { session_id: 'conc-1' })
+    const p2 = startSession(h, { session_id: 'conc-2' })
+    await new Promise((r) => setTimeout(r, 20))
+    bridgeGate.resolve()
+    proxyGate.resolve()
+    const [s1, s2] = await Promise.all([p1, p2])
+    assert.equal(s1.session_id, 'conc-1')
+    assert.equal(s2.session_id, 'conc-2')
+    assert.equal(proxyStartCalls, 1)
+    assert.equal(bridgeStartCalls, 1)
+    assert.deepEqual(seenBridgeReadyAtSpawn, [true, true], 'bridge must be started before issuing tokens to either caller')
+  }
+
+  // Case 2: Transient llmProxy.start() failure does not wedge subsequent session.start calls.
+  {
+    let proxyAttempts = 0
+    let closedFailed = 0
+    const h = await harness(t, {
+      config: { providerConfig },
+      createLlmProxy: (opts) => {
+        proxyAttempts += 1
+        const attempt = proxyAttempts
+        const inner = createLlmProxy(opts)
+        return {
+          ...inner,
+          get port() { return inner.port },
+          baseUrlFor: (pid) => inner.baseUrlFor(pid),
+          issueKey: (...args) => inner.issueKey(...args),
+          revokeKey: (...args) => inner.revokeKey(...args),
+          async start() {
+            if (attempt === 1) throw new Error('transient bind failure')
+            return inner.start()
+          },
+          async close() {
+            if (attempt === 1) closedFailed += 1
+            return inner.close()
+          },
+        }
+      },
+    })
+
+    await assert.rejects(startSession(h, { session_id: 'proxy-retry-1' }), /transient bind failure/)
+    assert.equal(closedFailed, 1)
+    const recovered = await startSession(h, { session_id: 'proxy-retry-2' })
+    assert.equal(recovered.session_id, 'proxy-retry-2')
+    assert.equal(proxyAttempts, 2)
+  }
+
+  // Case 3: Transient bridgeServer.start() failure does not wedge subsequent session.start calls.
+  {
+    let bridgeAttempts = 0
+    let closedFailed = 0
+    const h = await harness(t, {
+      config: { providerConfig },
+      createBridgeIpcServer: ({ socketDir }) => {
+        bridgeAttempts += 1
+        const attempt = bridgeAttempts
+        return {
+          socketPath: join(socketDir, 'bridge.sock'),
+          async start() {
+            if (attempt === 1) throw new Error('transient ipc failure')
+            return this.socketPath
+          },
+          async close() {
+            if (attempt === 1) closedFailed += 1
+          },
+          issueToken(sid) { return `tok-${sid}` },
+          revokeToken() {},
+        }
+      },
+    })
+
+    await assert.rejects(startSession(h, { session_id: 'bridge-retry-1' }), /transient ipc failure/)
+    assert.equal(closedFailed, 1)
+    const recovered = await startSession(h, { session_id: 'bridge-retry-2' })
+    assert.equal(recovered.session_id, 'bridge-retry-2')
+    assert.equal(bridgeAttempts, 2)
+  }
+})
+
+test('concurrent createLlmProxy.start() and createBridgeIpcServer.start() wait until bound and secured', async (t) => {
+  const proxy = createLlmProxy({ resolveUpstream: async () => null })
+  t.after(() => proxy.close())
+  const [a, b] = await Promise.all([proxy.start(), proxy.start()])
+  assert.ok(a.port > 0, 'first start must return bound port')
+  assert.equal(b.port, a.port, 'concurrent start must not resolve with port 0')
+  assert.equal(b.address, a.address)
+
+  const dir = freshDir(t, 'ipc-conc-')
+  const ipc = createBridgeIpcServer({ socketDir: dir, handlers: {} })
+  t.after(() => ipc.close())
+  const [p1, p2] = await Promise.all([
+    ipc.start().then((sock) => ({ sock, exists: existsSync(sock), mode: statSync(sock).mode & 0o777 })),
+    ipc.start().then((sock) => ({ sock, exists: existsSync(sock), mode: statSync(sock).mode & 0o777 })),
+  ])
+  assert.equal(p1.exists, true)
+  assert.equal(p2.exists, true)
+  assert.equal(p1.mode, 0o600)
+  assert.equal(p2.mode, 0o600)
 })

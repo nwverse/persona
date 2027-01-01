@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -146,7 +147,7 @@ func TestPaneRoutesAreNotForAnswerOnlyDevices(t *testing.T) {
 		{http.MethodGet, "/api/v1/machines/m1/panes"}, {http.MethodPost, "/api/v1/machines/m1/panes"},
 		{http.MethodGet, "/api/v1/sessions/m1/pane:w1:p2/screen"}, {http.MethodPost, "/api/v1/sessions/m1/pane:w1:p2/screen/before"},
 	} {
-		if allowed(principal{ID: "dev_watch", Role: roleAnswer}, tc[0], tc[1]) {
+		if httpauth.Allowed(principal{ID: "dev_watch", Role: roleAnswer}.Role, tc[0], tc[1]) {
 			t.Errorf("an answer-only device may %s %s", tc[0], tc[1])
 		}
 	}
@@ -155,21 +156,22 @@ func TestPaneRoutesAreNotForAnswerOnlyDevices(t *testing.T) {
 // ── the menu actions (close / split / rename / run an agent / git) ──────────────────────────────────────────────
 
 var actionBodies = map[string]string{
-	"panes/close":      `{"pane":"w1:p2"}`,
-	"panes/split":      `{"pane":"w1:p2","direction":"right"}`,
-	"panes/agent":      `{"pane":"w1:p2","launcher":"claude"}`,
-	"panes/git":        `{"pane":"w1:p2","op":"fetch"}`,
-	"tabs/close":       `{"tab_id":"w1:t2"}`,
-	"tabs/rename":      `{"tab_id":"w1:t2","label":"build"}`,
-	"worktree/prepare": `{"workspace_id":"w1"}`,
-	"worktree/source":  `{"workspace_id":"w1","kind":"orca"}`,
-	"worktree/preset":  `{"workspace_id":"w1","kind":"orca","name":"UI","directories":"src"}`,
-	"worktree/delete":  `{"workspace_id":"w1","kind":"orca","preview":true}`,
-	"worktree/rename":  `{"workspace_id":"w1","kind":"orca","name":"Renamed tree"}`,
-	"worktree/create":  `{"workspace_id":"w1","branch":"feat/x","path":"/tmp/wt/feat-x"}`,
-	"worktree/add":     `{"cwd":"/tmp/proj","name_hint":"fix the crash"}`,
-	"worktree/status":  `{"cwd":"/tmp/wt/persona-fix-the-crash"}`,
-	"worktree/remove":  `{"path":"/tmp/wt/persona-fix-the-crash","delete_branch":true}`,
+	"panes/close":             `{"pane":"w1:p2"}`,
+	"panes/split":             `{"pane":"w1:p2","direction":"right"}`,
+	"panes/agent":             `{"pane":"w1:p2","launcher":"claude"}`,
+	"panes/git":               `{"pane":"w1:p2","op":"fetch"}`,
+	"tabs/close":              `{"tab_id":"w1:t2"}`,
+	"tabs/rename":             `{"tab_id":"w1:t2","label":"build"}`,
+	"worktree/prepare":        `{"workspace_id":"w1"}`,
+	"worktree/source":         `{"workspace_id":"w1","kind":"orca"}`,
+	"worktree/preset":         `{"workspace_id":"w1","kind":"orca","name":"UI","directories":"src"}`,
+	"worktree/delete":         `{"workspace_id":"w1","kind":"orca","preview":true}`,
+	"worktree/rename":         `{"workspace_id":"w1","kind":"orca","name":"Renamed tree"}`,
+	"worktree/create":         `{"workspace_id":"w1","branch":"feat/x","path":"/tmp/wt/feat-x"}`,
+	"worktree/add":            `{"cwd":"/tmp/proj","name_hint":"fix the crash"}`,
+	"worktree/status":         `{"cwd":"/tmp/wt/persona-fix-the-crash"}`,
+	"worktree/remove":         `{"path":"/tmp/wt/persona-fix-the-crash","delete_branch":true}`,
+	"worktree/project-groups": `{"kind":"orca","workspace_id":"w1","op":"list"}`,
 	// #4754 Close finished terminals: the panes the user confirmed
 	"panes/close_finished": `{"panes":"w1:p4,w2:p1"}`,
 }
@@ -178,26 +180,21 @@ func postAction(h *Hub, role, path, body string) int {
 	return postActionAs(h, principal{Role: role, ID: "dev"}, path, body)
 }
 func postActionAs(h *Hub, actor principal, path, body string) int {
+	mux := http.NewServeMux()
+	h.paneRoutes(mux)
 	r := httptest.NewRequest("POST", "/api/v1/machines/m1/"+path, strings.NewReader(body))
-	r.SetPathValue("mid", "m1")
 	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, actor))
 	w := httptest.NewRecorder()
-	h.nodeAction(nodeActions[path])(w, r)
+	mux.ServeHTTP(w, r)
 	return w.Code
 }
 
 func TestNodeActionsAreMountedOnTheHTTPRouter(t *testing.T) {
 	tn := newTermNode(t)
 	poolTestManager(t, tn.hub, "assistant", nil) // a manager from before agents.forks: not asked of an Agent run in a pane
-	mux := http.NewServeMux()
-	tn.hub.paneRoutes(mux)
 	for path, body := range actionBodies {
-		r := httptest.NewRequest("POST", "/api/v1/machines/m1/"+path, strings.NewReader(body))
-		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{Role: roleFull, ID: "dev"}))
-		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, r)
-		if w.Code != http.StatusOK {
-			t.Errorf("mounted route %s: HTTP %d", path, w.Code)
+		if code := postAction(tn.hub, roleFull, path, body); code != http.StatusOK {
+			t.Errorf("mounted route %s: HTTP %d", path, code)
 		}
 	}
 }
@@ -244,7 +241,8 @@ func TestNodeActionsNeedAFullDevice(t *testing.T) {
 		}
 	}
 	want := map[string]bool{"panes.close": true, "panes.split": true, "panes.agent": true, "panes.git": true, "tabs.close": true, "tabs.rename": true,
-		"worktree.source": true, "worktree.preset": true, "worktree.delete": true, "worktree.rename": true, "worktree.prepare": true, "worktree.create": true, "worktree.add": true, "worktree.status": true, "worktree.remove": true}
+		"worktree.project_groups": true,
+		"worktree.source":         true, "worktree.preset": true, "worktree.delete": true, "worktree.rename": true, "worktree.prepare": true, "worktree.create": true, "worktree.add": true, "worktree.status": true, "worktree.remove": true}
 	for _, m := range tn.await(t, len(want)) {
 		delete(want, m)
 	}
@@ -283,8 +281,10 @@ func TestNodeActionsPassOnlyTheirFields(t *testing.T) {
 		"panes/close": `{}`, "panes/split": `{"pane":"w1:p2"}`, "panes/agent": `{"pane":"w1:p2"}`, "panes/git": `{"pane":"w1:p2"}`,
 		"tabs/close": `{"tab_id":7}`, "tabs/rename": `{"tab_id":"w1:t2"}`, "panes/close ": `not json`,
 		"worktree/prepare": `{}`, "worktree/create": `{"workspace_id":"w1","branch":"feat/x"}`,
-		"worktree/rename": `{"workspace_id":"w1"}`,
-		"worktree/add":    `{"branch":"x"}`, "worktree/status": `{}`, "worktree/remove": `{"force":true}`,
+		"worktree/rename":          `{"workspace_id":"w1"}`,
+		"worktree/project-groups":  `{"kind":"orca","workspace_id":"w1","op":"delete","confirm":"true"}`,
+		"worktree/project-groups ": `{"kind":"orca","workspace_id":"w1","op":"create","parent_id":3}`,
+		"worktree/add":             `{"branch":"x"}`, "worktree/status": `{}`, "worktree/remove": `{"force":true}`,
 	} {
 		path = strings.TrimSpace(path)
 		if code := postAction(h, roleFull, path, body); code != http.StatusBadRequest {
@@ -315,7 +315,7 @@ func TestHerdrCleanupPreviewUsesTheAuthenticatedDevice(t *testing.T) {
 	if err := store.CreatePairToken(t.Context(), hashToken("jp_synthetic"), time.Now().Add(time.Hour), ""); err != nil {
 		t.Fatal(err)
 	}
-	phone, ok := tn.hub.authenticate(t.Context(), "synthetic-enrolled-phone")
+	phone, ok := tn.hub.devtok.devices.Authenticate[principal](t.Context(), "synthetic-enrolled-phone", tn.hub.credentialLookupDeps())
 	if !ok || !phone.registeredDevice {
 		t.Fatal("missing authenticated device")
 	}
@@ -351,7 +351,7 @@ func TestHerdrCleanupPreviewUsesTheAuthenticatedDevice(t *testing.T) {
 	}
 	preview := `{"kind":"herdr","workspace_id":"w","locale":"en","preview":true,"preview_device":"dev"}`
 	for i, token := range []string{"synthetic-master", "jp_synthetic"} {
-		actor, ok := tn.hub.authenticate(t.Context(), token)
+		actor, ok := tn.hub.devtok.devices.Authenticate[principal](t.Context(), token, tn.hub.credentialLookupDeps())
 		if !ok || actor.registeredDevice || actor.Role != roleFull {
 			t.Fatalf("unexpected principal for legacy full credential: %+v", actor)
 		}
@@ -382,10 +382,10 @@ func TestNodeActionRoutesAreFullCredentialsOnly(t *testing.T) {
 	}
 	for path := range nodeActions {
 		url := "/api/v1/machines/m1/" + path
-		if allowed(principal{ID: "dev_watch", Role: roleAnswer}, http.MethodPost, url) {
+		if httpauth.Allowed(principal{ID: "dev_watch", Role: roleAnswer}.Role, http.MethodPost, url) {
 			t.Errorf("an answer-only device may POST %s", url)
 		}
-		if allowed(principal{ID: "dev_link", Role: roleLink}, http.MethodPost, url) {
+		if httpauth.Allowed(principal{ID: "dev_link", Role: roleLink}.Role, http.MethodPost, url) {
 			t.Errorf("a link may POST %s", url)
 		}
 		line := "-                    POST /api/v1/machines/{mid}/" + path + "\n"

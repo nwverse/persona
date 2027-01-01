@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -46,7 +49,7 @@ func TestDispatchReuseStopsPlanAndDirectStart(t *testing.T) {
 func TestDispatchReuseRechecksSavedPlanAtStart(t *testing.T) {
 	s, f, _ := briefService(t, "")
 	todo := mustCreateTodo(t, t.Context(), s, "Existing investigation", "")
-	orig := BriefRequest{Text: "Continue related work", Conversation: "conv1", MessageID: "owner-turn"}
+	orig := briefs.BriefRequest{Text: "Continue related work", Conversation: "conv1", MessageID: "owner-turn"}
 	f.setItems(proto.Item{ID: orig.MessageID, Role: "user", Kind: proto.KindText, Text: orig.Text})
 	got, refused := tool(t, s, "task_plan", briefTask(map[string]any{"owner_step": "outward"}))
 	if refused {
@@ -57,7 +60,7 @@ func TestDispatchReuseRechecksSavedPlanAtStart(t *testing.T) {
 		t.Fatalf("no waiting plan: %s", got)
 	}
 	id := fields[1]
-	s.briefFor(t.Context(), briefRecord{Request: &orig, StartedBy: briefByOwner}, todo, nil, 0)
+	s.briefFor(t.Context(), briefs.BriefRecord{Request: &orig, StartedBy: briefs.ByOwner}, todo, nil, 0)
 	if _, err := s.startPlan(t.Context(), id, nil, false); err == nil || !strings.Contains(err.Error(), todo.ID) {
 		t.Fatalf("Start accepted a new binding: %v", err)
 	}
@@ -76,13 +79,13 @@ func TestDispatchReuseAllowsSeparateWorkAndKeepsReason(t *testing.T) {
 	f.setItems(proto.Item{ID: "separate", TS: time.Now(), Role: "user", Kind: proto.KindText, Text: "Independently verify " + todo.ID})
 	reason := "Independent validation in a separate checkout"
 	got, refused := tool(t, s, "agent_start", map[string]any{"machine": "box", "cwd": "/code/app", "prompt": "Verify the integration",
-		"distinct_from": []TaskDistinctFrom{{TodoID: todo.ID, Reason: reason}}})
+		"distinct_from": []briefs.TaskDistinctFrom{{TodoID: todo.ID, Reason: reason}}})
 	if refused {
 		t.Fatalf("separate work was refused: %s", got)
 	}
 	for _, candidate := range s.todos.todos {
 		if candidate.ID != todo.ID {
-			b, _ := s.briefOfTodo(candidate.ID)
+			b, _ := s.tbriefs.OfTodo(s, candidate.ID)
 			if len(b.DistinctFrom) == 1 && b.DistinctFrom[0].Reason == reason {
 				return
 			}
@@ -96,17 +99,14 @@ func TestDispatchReuseAllowsSeparateWorkAndKeepsReason(t *testing.T) {
 func TestDispatchReuseDistinctFromDoesNotBypassReadonlyGate(t *testing.T) {
 	s, _, _ := briefService(t, "")
 	old := mustCreateTodo(t, t.Context(), s, "Read-only investigation", "")
-	s.reports.mu.Lock()
-	s.reports.loaded = true
-	s.reports.stages = map[string]todoStage{old.ID: {Readonly: true}}
-	s.reports.mu.Unlock()
+	setStage(s, old.ID, stages.TodoStage{Readonly: true})
 
 	cur, ok := s.todoNow(old.ID)
 	if !ok {
 		t.Fatal("todo missing")
 	}
 	task := PlanTask{Title: "Implement the fix", Readonly: false,
-		DistinctFrom: []TaskDistinctFrom{{TodoID: old.ID, Reason: "read-only vs code changes"}}}
+		DistinctFrom: []briefs.TaskDistinctFrom{{TodoID: old.ID, Reason: "read-only vs code changes"}}}
 
 	// Planning keeps the #18725 contract: a distinct declaration may draw the writable follow-up plan.
 	if err := s.checkMatchedDispatchReuseAt(t.Context(), "conv1", 0, task, cur, false, "", false, false, true); err != nil {
@@ -122,7 +122,7 @@ func TestDispatchReuseDistinctFromDoesNotBypassReadonlyGate(t *testing.T) {
 
 	// A parked historical investigation may be separated with a normal reason even though it remains open.
 	s.todos.mu.Lock()
-	s.todos.todos[old.ID].Supervision = &Supervision{State: reviewParked, Reviews: []TaskReview{{Verdict: reviewParked}}}
+	s.todos.todos[old.ID].Supervision = &Supervision{State: todobook.ReviewParked, Reviews: []TaskReview{{Verdict: todobook.ReviewParked}}}
 	s.todos.mu.Unlock()
 	parked, ok := s.todoNow(old.ID)
 	if !ok {

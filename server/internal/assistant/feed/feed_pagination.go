@@ -20,7 +20,7 @@ func inFeedWindow(it assistantwire.FeedItem, c feedwindow.Cursor, planAt *time.T
 	within := func(at *time.Time) bool { return at != nil && at.After(c.Since()) && !at.After(c.Until()) }
 	return !it.At.After(c.Until()) && (it.At.After(c.Since()) ||
 		it.Kind == feedPlan && within(planAt) || it.Kind == feedMessage &&
-		(within(cardSentAt(it)) || within(cardChangedAt(it))))
+		(within(CardSentAt(it)) || within(CardChangedAt(it))))
 }
 
 // Page is a page of the conversation's feed in the window now and the clear floor (clearAt, beforeClear)
@@ -51,13 +51,33 @@ func (s *Component) Page(ctx context.Context, conversation string, since time.Ti
 			items = append(items, feedwindow.FeedItemOfRow(row))
 		}
 	} else {
-		items = s.host.KeptFeed(conversation, func(it assistantwire.FeedItem, planAt *time.Time, _ bool) bool {
-			return c.Follows(it.At, it.ID) && inFeedWindow(it, c, planAt)
-		})
+		items, _ = s.host.KeptFeed(conversation, Window{cursor: &c})
 		feedwindow.SortItems(items)
 	}
 	items, next := c.Page(items, feedPage)
-	return s.host.Shown(ctx, conversation, items), next, nil
+	return s.shown(ctx, conversation, items), next, nil
+}
+
+// shown presents a page of a paged or open-feed read. Those reads cover a clipped window or a clear floor, so the
+// Inbox's send and filing facts are projected onto the response only: a read of old, cleared data must not repair
+// stored rows. Full and raw reads keep their separate durable reconciliation in the root.
+func (s *Component) shown(ctx context.Context, conversation string, items []assistantwire.FeedItem) []assistantwire.FeedItem {
+	items = PresentItems(ctx, items, s.host.PresentItem)
+	items = PresentMessageCards(ctx, items, s.host.CardDoneAt)
+	return s.host.ArchivedFeed(ctx, conversation, items)
+}
+
+// PresentItems is items presented through present, without the Codex terminal notices earlier hubs stored as rows
+// of their own. Paged reads pass the Host's per-item projection; a full read passes the same root projection before
+// its durable card reconciliation.
+func PresentItems(ctx context.Context, items []assistantwire.FeedItem, present func(context.Context, assistantwire.FeedItem) assistantwire.FeedItem) []assistantwire.FeedItem {
+	out := make([]assistantwire.FeedItem, 0, len(items))
+	for _, item := range items {
+		if !feedwindow.IsCodexRouteFeed(item.ID, item.Kind, item.Ref, item.Body) {
+			out = append(out, present(ctx, item))
+		}
+	}
+	return out
 }
 
 // OpenFeed is page with what a bounded feed read adds from before its window: the cards in (floor, before] that
@@ -82,14 +102,8 @@ func (s *Component) OpenFeed(ctx context.Context, conversation string, before ti
 			items = append(items, feedwindow.FeedItemOfRow(row))
 		}
 	} else {
-		openPlans := map[string]bool{}
-		items = s.host.KeptFeed(conversation, func(it assistantwire.FeedItem, _ *time.Time, open bool) bool {
-			if it.At.After(after) && !it.At.After(before) {
-				openPlans[it.Ref] = open
-				return true
-			}
-			return false
-		})
+		var openPlans map[string]bool
+		items, openPlans = s.host.KeptFeed(conversation, Window{after: after, before: before})
 		items = slices.DeleteFunc(items, func(it assistantwire.FeedItem) bool {
 			_, todoOpen := s.host.Todo(it.Ref)
 			return !feedwindow.Open(it.Kind, openPlans[it.Ref], todoOpen, it.Body)
@@ -97,5 +111,5 @@ func (s *Component) OpenFeed(ctx context.Context, conversation string, before ti
 		feedwindow.SortItems(items)
 		items = items[max(0, len(items)-feedPage):]
 	}
-	return feedwindow.MergeOpen(s.host.Shown(ctx, conversation, items), page), nil
+	return feedwindow.MergeOpen(s.shown(ctx, conversation, items), page), nil
 }

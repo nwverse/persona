@@ -64,7 +64,7 @@ func TestGeneratedConfigNamesTheNodesDirectory(t *testing.T) {
 	}
 	bin := filepath.Join(home, "bin dir", "personad") // quoted in the hook commands
 	fakeProgram(t, bin, `printf '%s' "${PERSONA_HOME-unset}"`)
-	if err := writeGeneratedConfig(dir, bin, true); err != nil {
+	if err := (&Node{dir: dir, bin: bin}).writeClaudeConfig(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -79,24 +79,23 @@ func TestGeneratedConfigNamesTheNodesDirectory(t *testing.T) {
 	if err != nil || json.Unmarshal(b, &mcp) != nil {
 		t.Fatalf("mcp.json: %v %s", err, b)
 	}
-	for _, name := range []string{"persona", compat.MCPServer} {
-		if s := mcp.MCPServers[name]; s.Command != bin || s.Env["PERSONA_HOME"] != dir {
-			t.Fatalf("mcp.json %s: %+v", name, s)
-		}
+	if s := mcp.MCPServers["persona"]; len(mcp.MCPServers) != 1 || s.Command != bin || s.Env["PERSONA_HOME"] != dir {
+		t.Fatal(mcp.MCPServers)
 	}
 	t.Setenv("PERSONA_HOME", mcp.MCPServers["persona"].Env["PERSONA_HOME"])
 	if got := nodeclient.SocketPath(); got != filepath.Join(dir, "node.sock") {
 		t.Fatalf("the MCP server dials %s", got)
 	}
 
-	// The hooks, in the settings files and the plugins, the agents' and the assistant's: each command, run by a shell
-	// that has only HOME and PATH, hands its program this directory.
+	// Settings hooks run via shell with PERSONA_HOME; plugin hooks use direct command+args with --persona-home.
 	for _, rel := range []string{"claude-settings.json", "assistant-settings.json",
-		filepath.Join("claude-hooks", "hooks", "hooks.json"), filepath.Join("assistant-hooks", "hooks", "hooks.json")} {
+		filepath.Join("claude-hooks", "hooks", "hooks.json"), filepath.Join("assistant-hooks", "hooks", "hooks.json"),
+		filepath.Join(liveRepliesDir, "hooks", "hooks.json")} {
 		var f struct {
 			Hooks map[string][]struct {
 				Hooks []struct {
-					Command string `json:"command"`
+					Command string   `json:"command"`
+					Args    []string `json:"args"`
 				} `json:"hooks"`
 			} `json:"hooks"`
 		}
@@ -104,44 +103,37 @@ func TestGeneratedConfigNamesTheNodesDirectory(t *testing.T) {
 		if err != nil || json.Unmarshal(b, &f) != nil || len(f.Hooks) == 0 {
 			t.Fatalf("%s: %v %s", rel, err, b)
 		}
+		isPlugin := strings.HasSuffix(rel, "hooks.json")
 		for event, matchers := range f.Hooks {
+			wantArgs := []string{"hook", nodeclient.HomeFlag, dir}
+			if event == "PermissionRequest" {
+				wantArgs = append(wantArgs, nodeclient.ResultContextFlag)
+			}
 			for _, m := range matchers {
 				for _, h := range m.Hooks {
+					if isPlugin {
+						if h.Command != bin || !slices.Equal(h.Args, wantArgs) {
+							t.Fatalf("%s %s: %+v, want %q %v", rel, event, h, bin, wantArgs)
+						}
+						continue
+					}
 					cmd := exec.Command("/bin/sh", "-c", h.Command)
 					cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
-					if out, err := cmd.Output(); err != nil || string(out) != dir {
-						t.Fatalf("%s %s: %q gave %q (%v)", rel, event, h.Command, out, err)
+					if out, err := cmd.Output(); err != nil || len(h.Args) != 0 || string(out) != dir {
+						t.Fatalf("%s %s: %q args=%v gave %q (%v)", rel, event, h.Command, h.Args, out, err)
 					}
 				}
 			}
 		}
 	}
 
-	// The live replies hook is in exec form, with no shell to set PERSONA_HOME: it is told the directory as an argument.
-	var live struct {
-		Hooks map[string][]struct {
-			Hooks []struct {
-				Command string   `json:"command"`
-				Args    []string `json:"args"`
-			} `json:"hooks"`
-		} `json:"hooks"`
-	}
-	b, err = os.ReadFile(filepath.Join(dir, liveRepliesDir, "hooks", "hooks.json"))
-	if err != nil || json.Unmarshal(b, &live) != nil || len(live.Hooks["MessageDisplay"]) != 1 {
-		t.Fatalf("live replies plugin: %v %s", err, b)
-	}
-	if h := live.Hooks["MessageDisplay"][0].Hooks; len(h) != 1 || h[0].Command != bin ||
-		!slices.Equal(h[0].Args, []string{"hook", nodeclient.HomeFlag, dir}) {
-		t.Fatalf("live replies hook: %+v", h)
-	}
-
 	// The doctor takes them for current, and finds the program they run.
-	for _, c := range checkGenerated(DoctorOptions{Dir: dir, Bin: bin}) {
+	for _, c := range checkGeneratedTest(doctor.Options{Dir: dir, Bin: bin}) {
 		if c.State != "current" {
 			t.Errorf("doctor: %s is %s: %v", c.Name, c.State, c.Items)
 		}
 	}
-	if c := doctor.CheckCommandPathsIn(dir, i18n.Default); c.Status != DoctorOK {
+	if c := doctor.CheckCommandPathsIn(dir, i18n.Default); c.Status != doctor.DoctorOK {
 		t.Errorf("doctor: command paths %s: %s %v", c.Status, c.Detail, c.Items)
 	}
 }
@@ -307,4 +299,18 @@ func TestAgentStartInRealShellsHasTheNodesDirectoryOnly(t *testing.T) {
 			}
 		})
 	}
+}
+
+func fakeClaudeManagedSettings(t *testing.T) (file, dir string) {
+	t.Helper()
+	mac, macDirs, linux, linuxDirs := claudeManagedSettings, claudeManagedSettingsDirs, claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs
+	t.Cleanup(func() {
+		claudeManagedSettings, claudeManagedSettingsDirs, claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs = mac, macDirs, linux, linuxDirs
+	})
+	root := t.TempDir()
+	file, dir = filepath.Join(root, "managed-settings.json"), filepath.Join(root, "managed-settings.d")
+	claudeManagedSettings, claudeManagedSettingsDirs = []string{file}, []string{dir}
+	claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs = nil, nil
+	t.Setenv("ProgramFiles", "")
+	return file, dir
 }

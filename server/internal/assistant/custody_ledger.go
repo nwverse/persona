@@ -8,10 +8,13 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -92,6 +95,13 @@ func todoCustodyParent(ref string) (string, string, string) {
 	return db.CustodyParentConversation, "", ref
 }
 
+// sessionWork is the to-do an agent session works for, whom it reports to and whether it is bound to one.
+func (b *todoBook) sessionWork(machine, session string) (todoID, parent string, bound bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.SessionWork(b.todos, b.activeBySession, machine, session)
+}
+
 // custodyParentKind tells whether the party machine/session that started an agent is an assistant conversation or an
 // agent, from what the manager holds in memory: it runs on launch paths, so it never calls a computer. Main and the
 // leaders are conversations; a session the node lists says what it is; a session a launch or an open to-do names is an
@@ -106,12 +116,8 @@ func (s *Service) custodyParentKind(ctx context.Context, machine, session string
 		return db.CustodyParentAgent
 	}
 	key := [2]string{machine, session}
-	s.fleet.subagentsMu.RLock()
-	_, launched := s.fleet.subagents[key]
-	s.fleet.subagentsMu.RUnlock()
-	s.todos.mu.RLock()
-	_, working := s.todos.activeBySession[key]
-	s.todos.mu.RUnlock()
+	launched := s.fleet.subagents.Has(key[0], key[1])
+	_, _, working := s.todos.sessionWork(machine, session)
 	if launched || working {
 		return db.CustodyParentAgent
 	}
@@ -168,14 +174,7 @@ func (s *Service) custodyOfTodo(ctx context.Context, machine, session string, st
 		s.custodyParentKind(ctx, link.ParentMachine, link.ParentSession) == db.CustodyParentAgent {
 		return db.CustodyRow{}, false
 	}
-	s.todos.mu.RLock()
-	id := s.todos.activeBySession[[2]string{machine, session}]
-	t := s.todos.todos[id]
-	var parent string
-	if t != nil {
-		parent = cmp.Or(supervisorOf(*t), t.Origin)
-	}
-	s.todos.mu.RUnlock()
+	id, parent, _ := s.todos.sessionWork(machine, session)
 	if id == "" || parent == "" {
 		return db.CustodyRow{}, false
 	}
@@ -246,13 +245,13 @@ func (s *Service) custodyPlaces(ctx context.Context, conversations map[string]bo
 
 func (s *Service) supervisors(ctx context.Context) supervisionstore.Directory {
 	cfg := s.settings(ctx)
-	return supervisionstore.Open(s.store(), cfg.Main, cfg.BackgroundSupervisor, func(ctx context.Context, id string) bool {
+	return s.directions().ShareSeats(supervisionstore.Open(s.store(), cfg.Main, cfg.BackgroundSupervisor, func(ctx context.Context, id string) bool {
 		origin, guest := s.conversationAgyRestriction(ctx, id)
 		_, _, external, err := s.externalAgentOriginOf(ctx, "", id)
-		source, _, _, _, _, sourceErr := s.conversationOriginOf(ctx, "", id)
-		return guest || origin == OriginInbox || external || err != nil || sourceErr != nil ||
-			supervisionstore.RestrictedOrigin(source) || s.activeTodoOf(cfg.MachineID, id) != "" || isRouterSessionRestricted(ctx, s, id)
-	}).Shared(&s.directions.seats, cfg.Leaders, func(ctx context.Context, add func(string, string, string)) {
+		source, sourceErr := s.origins().On(ctx, "", id)
+		return guest || origin == conversationhistory.OriginInbox || external || err != nil || sourceErr != nil ||
+			supervisionstore.RestrictedOrigin(source.Kind()) || s.ActiveTodoOf(cfg.MachineID, id) != "" || isRouterSessionRestricted(ctx, s, id)
+	}), cfg.Leaders, func(ctx context.Context, add func(string, string, string)) {
 		for _, e := range s.tracks(ctx) {
 			if !e.Archived {
 				add(e.Slug, e.Supervisor, e.Title)
@@ -265,7 +264,7 @@ func (s *Service) supervisors(ctx context.Context) supervisionstore.Directory {
 			s.handOverEndedSeat(ctx, id)
 		}
 		// Space-only conversations keep their fingerprint in the role supplement.
-		spaceOnly := func(id string) bool { return s.directionOf(id) == nil }
+		spaceOnly := func(id string) bool { return s.directions().Of(id) == nil }
 		s.directionRolesChanged(ctx, slices.DeleteFunc(before, spaceOnly), slices.DeleteFunc(after, spaceOnly))
 		s.mcpChanges.Notify()
 	})
@@ -275,7 +274,7 @@ func (s *Service) migrateSupervisors(ctx context.Context) {
 	s.supervisors(ctx).Migrate(ctx, func(slug string, err error) {
 		s.logf("space supervisor migration %q: %v", slug, err)
 		if main := s.settings(ctx).Main; main != "" && errors.Is(err, supervisionstore.ErrAssignment) {
-			s.relayOrQueue(ctx, main, relayMsg{From: "supervisors", FromTitle: "Persona", Tool: taskEndTool, WakeReason: "supervisor_migration:" + slug, Text: i18n.T(s.lang(ctx), "assistant-supervisors.warning", i18n.Args{"space": slug}), At: time.Now().UTC()})
+			s.relayOrQueue(ctx, main, relay.Message{From: "supervisors", FromTitle: "Persona", Tool: relay.TaskEndTool, WakeReason: "supervisor_migration:" + slug, Text: i18n.T(s.lang(ctx), "assistant-supervisors.warning", i18n.Args{"space": slug}), At: time.Now().UTC()})
 		}
 	})
 	s.tracksChanged()

@@ -3,7 +3,9 @@ package sessioncache
 import (
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionlist"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // indexState is the paginated runtime list's opt-in book: the transport index plus which machines have an indexed
@@ -24,7 +26,12 @@ type indexState struct {
 	unaligned    map[string]bool
 	crossFold    CrossFoldBook
 	recentStarts RecentStarts
+	legacy       LegacyListCache
 }
+
+// Legacy returns the bounded versioned-ETag and pre-compressed gzip cache for unpaged GET /api/v1/sessions.
+// It has its own lock and may be used concurrently with or without sessionsMu.
+func (s *IndexState) Legacy() *LegacyListCache { return &s.legacy }
 
 // RecentStarts returns the short-lived exact-lookup fallback book for newly started sessions.
 // It has its own lock and may be accessed concurrently with or without sessionsMu.
@@ -86,7 +93,31 @@ func (s *IndexState) NoteAlignment(mid string, aligned bool) {
 
 // MarkIndexed records that mid has a current indexed pass. It runs after the index replacement. Caller holds
 // sessionsMu.
-func (s *IndexState) MarkIndexed(mid string) { s.machines[mid] = true }
+func (s *IndexState) MarkIndexed(mid string) {
+	if s.machines == nil {
+		s.machines = map[string]bool{}
+	}
+	s.machines[mid] = true
+}
+
+// ArchivedTold takes what came with mid's archived rows: rows, those that are new or changed, and withheld, the sessions the manager gives
+// nobody a row of, nil for those told before. What is kept here of one apart from the machine's lists goes: a start's answer, and the
+// pages still to come of a list or a search that has it. news are those that were not withheld before: what is kept of the chat itself is
+// the caller's to drop. It may be called without sessionsMu.
+func (s *IndexState) ArchivedTold(mid string, rows []proto.Session, withheld *[]wireids.SessionID) (news []string) {
+	s.recentStarts.ReconcileListed(mid, rows)
+	if withheld == nil {
+		return nil
+	}
+	news = s.recentStarts.Withhold(mid, *withheld)
+	ids := make([]string, len(*withheld))
+	for i, id := range *withheld {
+		ids[i] = sessionlist.ListID(mid, id.String())
+	}
+	s.index.Withhold(mid, ids)
+	s.told.Withhold(mid, ids)
+	return news
+}
 
 // Indexed reports whether mid has an indexed pass. Caller holds sessionsMu.
 func (s *IndexState) Indexed(mid string) bool { return s.machines[mid] }
@@ -106,8 +137,12 @@ func (s *IndexState) MachineIDs() []string {
 func (s *IndexState) DropMachine(mid string) {
 	s.index.RemoveSource(mid)
 	s.told.RemoveSource(mid)
+	s.legacy.InvalidateMachine(mid)
 	delete(s.machines, mid)
 	delete(s.unaligned, mid)
+	s.index.Withhold(mid, nil)
+	s.told.Withhold(mid, nil)
+	s.recentStarts.Withhold(mid, nil)
 }
 
 // UpdateCrossFold reconciles childMid's parent references after one indexed pass. Caller holds sessionsMu.

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,10 +37,10 @@ func TestLarkFPFixesPermissionModes(t *testing.T) {
 			cwd := t.TempDir()
 			n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 			n.editPolicy(func(c *proto.AssistantLark) { c.Gates = []proto.CommandGate{exampleGate("")} })
-			n.processes.Register(testThread, "", &assistantProc{id: testThread, agent: "claude", origin: tc.origin, cwd: cwd, exited: make(chan struct{})})
-			n.persistModes(testThread, tc.mode, "")
+			n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Origin: tc.origin, Cwd: cwd}))
+			n.writeModes(testThread, "", tc.mode, "", false, false)
 			if tc.health {
-				n.gates().markSpace(testThread)
+				n.gates().MarkSpace(testThread)
 			}
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 			decision, reason, err := n.larkCheck(context.Background(), testThread, cwd, tc.command,

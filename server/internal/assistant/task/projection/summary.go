@@ -35,10 +35,18 @@ func summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view as
 		ID: assistantwire.TaskID(facts.ID), Manager: manager, Title: assistantwire.TaskTitle(facts.Title),
 		UpdatedAt: facts.UpdatedAt.UTC(), Phase: phase,
 		CreatedAt: utcTime(facts.CreatedAt), DoneAt: utcPtr(doneAtOf(facts, phase)), CancelledAt: utcPtr(cancelledAtOf(facts, phase)),
+		DoneBy: facts.DoneBy, CancelledReason: facts.CancelledReason, ReopenedAt: utcPtr(facts.ReopenedAt),
 		DueAt: utcPtr(facts.DueAt), Project: facts.Project,
 		SeenAt: utcPtr(facts.SeenAt), PartOf: assistantwire.TaskID(facts.PartOf),
 		EffectiveDirectionID:   wireids.ConversationID(facts.EffectiveDirectionID),
 		EffectiveDirectionName: facts.EffectiveDirectionName,
+		DirectionID:            wireids.ConversationID(facts.DirectionID),
+		StateRevision:          facts.StateRevision,
+		OwnerRequested:         facts.OwnerRequested,
+		Kind:                   assistantwire.CoreTaskKind(facts.Kind),
+		InboxItem:              wireids.InboxItemID(facts.InboxItem),
+		SplitFrom:              assistantwire.TaskID(facts.SplitFrom),
+		MergedInto:             assistantwire.TaskID(facts.MergedInto),
 		Origin:                 wireids.ConversationID(facts.Origin),
 		Supervisor:             supervisorOf(facts),
 		AskPending:             facts.Ask != nil,
@@ -46,7 +54,8 @@ func summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view as
 		Priority:               priorityOf(facts.Priority),
 		CloseGuard:             view.CloseGuard,
 	}
-	if startFailed(facts) {
+	if startFailed(facts) && phase != assistantwire.CoreTaskPhaseCancelled &&
+		(phase != assistantwire.CoreTaskPhaseDone || facts.Superseded) {
 		task.FailedStartSuperseded = assistantwire.FailedStartSupersededFalse
 		if facts.Superseded {
 			task.FailedStartSuperseded = assistantwire.FailedStartSupersededTrue
@@ -65,6 +74,7 @@ func summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view as
 	if !now.IsZero() {
 		if group, reason, ok := todoview.DecisionFreshnessAt(facts, now); ok {
 			task.Freshness, task.FreshnessReason = string(group), reason
+			task.FreshnessCheckedAt = facts.SourceCheck().CheckedAt(reason)
 		}
 	}
 	return task
@@ -100,6 +110,10 @@ func ShownTo[R any](extension bool, rows []R, idOf func(R) string) func(assistan
 		shown[assistantwire.TaskID(idOf(row))] = true
 	}
 	return func(summary assistantwire.TaskSummary) assistantwire.TaskSummary {
+		summary.StoryProgress = nil
+		if summary.Planning != nil {
+			summary.Planning = visiblePlanning(summary.Planning, shown)
+		}
 		if !shown[summary.PartOf] {
 			summary.PartOf = ""
 		}
@@ -360,7 +374,7 @@ func ExternalRun(run *assistantwire.TodoExternalRun) *assistantwire.TaskExternal
 // ApplyPipelineAttention folds an owner-action-required collaboration pipeline into the task's unified "needs you"
 // phase, so a blocked, escalated or failed pipeline surfaces where every client already looks for the owner's action.
 func ApplyPipelineAttention(task *assistantwire.TaskSummary, rp *assistantwire.RolePipelineSummary) {
-	if task == nil || rp == nil || rp.OwnerActionRequired == nil || !*rp.OwnerActionRequired {
+	if task == nil || rp == nil || rp.OwnerActionRequired != assistantwire.RolePipelineOwnerActionRequiredTrue {
 		return
 	}
 	if task.Phase == assistantwire.CoreTaskPhaseDone || task.Phase == assistantwire.CoreTaskPhaseCancelled {

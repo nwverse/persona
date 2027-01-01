@@ -7,18 +7,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func firstPlanTask(t *testing.T, s *Service) PlanTask {
 	t.Helper()
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
-	if len(s.tasks.plans) != 1 {
-		t.Fatalf("plans = %d, want 1", len(s.tasks.plans))
+	plans := s.queueCandidatePlans(t.Context())
+	if len(plans) != 1 {
+		t.Fatalf("plans = %d, want 1", len(plans))
 	}
-	for _, p := range s.tasks.plans {
+	for _, p := range plans {
 		if len(p.Tasks) != 1 {
 			t.Fatalf("plan tasks = %d, want 1", len(p.Tasks))
 		}
@@ -27,8 +30,8 @@ func firstPlanTask(t *testing.T, s *Service) PlanTask {
 	return PlanTask{}
 }
 
-func briefEventsOf(b TaskBrief, kind string) []BriefEvent {
-	var out []BriefEvent
+func briefEventsOf(b briefs.TaskBrief, kind string) []briefs.BriefEvent {
+	var out []briefs.BriefEvent
 	for _, e := range b.Log {
 		if e.Kind == kind {
 			out = append(out, e)
@@ -44,11 +47,11 @@ func TestTaskPlanAutomaticEstimateSource(t *testing.T) {
 		want       int
 		wantSource string
 	}{
-		{name: "omitted uses documented default", over: map[string]any{"expect_minutes": nil}, want: defaultTaskEstimateMinutes, wantSource: briefEstimateSystemDefault},
-		{name: "zero uses documented default", over: map[string]any{"expect_minutes": 0}, want: defaultTaskEstimateMinutes, wantSource: briefEstimateSystemDefault},
-		{name: "same number supplied explicitly is an override", over: map[string]any{"expect_minutes": defaultTaskEstimateMinutes}, want: defaultTaskEstimateMinutes, wantSource: briefEstimateOverride},
-		{name: "positive value is an override", over: map[string]any{"expect_minutes": 45}, want: 45, wantSource: briefEstimateOverride},
-		{name: "overrides cap at one day", over: map[string]any{"expect_minutes": 24*60 + 1}, want: 24 * 60, wantSource: briefEstimateOverride},
+		{name: "omitted uses documented default", over: map[string]any{"expect_minutes": nil}, want: briefs.DefaultEstimateMinutes, wantSource: briefs.EstimateSystemDefault},
+		{name: "zero uses documented default", over: map[string]any{"expect_minutes": 0}, want: briefs.DefaultEstimateMinutes, wantSource: briefs.EstimateSystemDefault},
+		{name: "same number supplied explicitly is an override", over: map[string]any{"expect_minutes": briefs.DefaultEstimateMinutes}, want: briefs.DefaultEstimateMinutes, wantSource: briefs.EstimateOverride},
+		{name: "positive value is an override", over: map[string]any{"expect_minutes": 45}, want: 45, wantSource: briefs.EstimateOverride},
+		{name: "overrides cap at one day", over: map[string]any{"expect_minutes": 24*60 + 1}, want: 24 * 60, wantSource: briefs.EstimateOverride},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,32 +74,10 @@ func TestTaskPlanAutomaticEstimateSource(t *testing.T) {
 			!strings.Contains(got, "expect_minutes") {
 			t.Fatalf("negative estimate: %s, error=%v", got, isErr)
 		}
-		if len(s.tasks.plans) != 0 {
-			t.Fatalf("a plan was created for an invalid estimate: %d", len(s.tasks.plans))
+		if plans := s.queueCandidatePlans(t.Context()); len(plans) != 0 {
+			t.Fatalf("a plan was created for an invalid estimate: %d", len(plans))
 		}
 	})
-}
-
-func TestAutomaticEstimateTracksPlanEdits(t *testing.T) {
-	cases := []struct {
-		name        string
-		minutes     int
-		source      string
-		wantMinutes int
-		wantSource  string
-	}{
-		{name: "default changed becomes override", minutes: 90, source: briefEstimateSystemDefault, wantMinutes: 90, wantSource: briefEstimateOverride},
-		{name: "cleared override returns to default", minutes: 0, source: briefEstimateOverride, wantMinutes: defaultTaskEstimateMinutes, wantSource: briefEstimateSystemDefault},
-		{name: "explicitly choosing default stays override", minutes: defaultTaskEstimateMinutes, source: briefEstimateOverride, wantMinutes: defaultTaskEstimateMinutes, wantSource: briefEstimateOverride},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			minutes, source := automaticEstimate(tc.minutes, tc.source)
-			if minutes != tc.wantMinutes || source != tc.wantSource {
-				t.Fatalf("automaticEstimate = %d/%q, want %d/%q", minutes, source, tc.wantMinutes, tc.wantSource)
-			}
-		})
-	}
 }
 
 func TestManualAndLegacyTasksStayOutsideAutomaticEstimate(t *testing.T) {
@@ -109,14 +90,14 @@ func TestManualAndLegacyTasksStayOutsideAutomaticEstimate(t *testing.T) {
 		t.Fatal(err)
 	}
 	manual := onlyTodo(s)
-	brief, ok := s.briefOfTodo(manual.ID)
+	brief, ok := s.tbriefs.OfTodo(s, manual.ID)
 	if !ok || brief.EstimateSourceNow != "" || !brief.EstimateClockAt.IsZero() || !brief.EstimateDueAt.IsZero() {
 		t.Fatalf("manual brief was admitted to automatic estimates: %+v", brief)
 	}
-	if _, err := s.reportNow(ctx, manual, "box", "s1abcdef", upReportDone, "finished manually", nil, 0, 0, time.Now(), false); err != nil {
+	if _, err := s.reportNow(ctx, manual, "box", "s1abcdef", supervisequeue.UpReportDone, "finished manually", nil, 0, 0, time.Now(), false); err != nil {
 		t.Fatal(err)
 	}
-	if got := briefEventsOf(s.mustBrief(t, manual.ID), briefEventCompletion); len(got) != 0 {
+	if got := briefEventsOf(s.mustBrief(t, manual.ID), briefs.EventCompletion); len(got) != 0 {
 		t.Fatalf("manual work produced calibration history: %+v", got)
 	}
 	if got, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{"machine": "box", "session_id": "s1abcdef",
@@ -133,13 +114,13 @@ func TestManualAndLegacyTasksStayOutsideAutomaticEstimate(t *testing.T) {
 		t.Fatal(err)
 	}
 	pt := &tasks[0]
-	if pt.ExpectMinutes != defaultTaskEstimateMinutes || pt.EstimateSource != briefEstimateSystemDefault {
+	if pt.ExpectMinutes != briefs.DefaultEstimateMinutes || pt.EstimateSource != briefs.EstimateSystemDefault {
 		t.Fatalf("continuation estimate = %d/%q", pt.ExpectMinutes, pt.EstimateSource)
 	}
 	s.briefStarted(ctx, &TaskPlan{ID: "plan_continuation", Conversation: "conv1"}, pt, manual)
 	brief = s.mustBrief(t, manual.ID)
-	if brief.EstimateSourceNow != briefEstimateSystemDefault || brief.ExpectNow != defaultTaskEstimateMinutes ||
-		len(briefEventsOf(brief, briefEventDispatch)) != 1 || brief.EstimateDueAt != brief.EstimateClockAt.Add(defaultTaskEstimateMinutes*time.Minute) {
+	if brief.EstimateSourceNow != briefs.EstimateSystemDefault || brief.ExpectNow != briefs.DefaultEstimateMinutes ||
+		len(briefEventsOf(brief, briefs.EventDispatch)) != 1 || brief.EstimateDueAt != brief.EstimateClockAt.Add(briefs.DefaultEstimateMinutes*time.Minute) {
 		t.Fatalf("task_plan continuation did not arm the automatic clock: %+v", brief)
 	}
 }
@@ -148,10 +129,10 @@ func TestEstimateDueComesOnceRearmsOnlyForEstimateChange(t *testing.T) {
 	s, _, todo, initial := startEstimateTask(t, nil, map[string]any{"expect_minutes": 30})
 	ctx := t.Context()
 	dueAt := initial.EstimateDueAt
-	pending := func() (superviseSignal, bool) {
+	pending := func() (supervisequeue.Signal, bool) {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
-		g, ok := s.supervise.pending[todo.ID+"|"+sigEstimateDue]
+		g, ok := s.supervise.pending[todo.ID+"|"+supervisequeue.SigEstimateDue]
 		return g, ok
 	}
 	s.briefClock(ctx, todo, dueAt.Add(-time.Nanosecond))
@@ -160,10 +141,10 @@ func TestEstimateDueComesOnceRearmsOnlyForEstimateChange(t *testing.T) {
 	}
 	s.briefClock(ctx, todo, dueAt)
 	g, ok := pending()
-	if !ok || !g.immediate() || g.Key != estimateDueKey(initial) {
+	if !ok || !relay.SignalClass(g).AtOnce() || g.Key != estimateDueKey(initial) {
 		t.Fatalf("estimate_due signal = %+v, %v", g, ok)
 	}
-	if e, ok := s.digestEntry(ctx, g, ""); !ok || e.Kind != sigEstimateDue {
+	if e, ok := s.digestEntry(ctx, g, ""); !ok || e.Kind != supervisequeue.SigEstimateDue {
 		t.Fatalf("digest entry = %+v, %v", e, ok)
 	}
 
@@ -174,7 +155,7 @@ func TestEstimateDueComesOnceRearmsOnlyForEstimateChange(t *testing.T) {
 	if !ok || g.Key != estimateDueKey(initial) {
 		t.Fatalf("an untold estimate cue did not survive restart: %+v %v", g, ok)
 	}
-	s.estimateDueTold(ctx, []superviseSignal{g})
+	s.estimateDueTold(ctx, []supervisequeue.Signal{g})
 	brief := s.mustBrief(t, todo.ID)
 	if brief.EstimateDueToldAt == nil {
 		t.Fatal("accepted delivery did not persist the told marker")
@@ -204,7 +185,7 @@ func TestEstimateDueComesOnceRearmsOnlyForEstimateChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	brief = s.mustBrief(t, todo.ID)
-	if brief.ExpectNow != 45 || brief.EstimateSourceNow != briefEstimateOverride || brief.EstimateDueToldAt != nil ||
+	if brief.ExpectNow != 45 || brief.EstimateSourceNow != briefs.EstimateOverride || brief.EstimateDueToldAt != nil ||
 		brief.EstimateDueAt != brief.EstimateClockAt.Add(45*time.Minute) {
 		t.Fatalf("estimate revision did not rearm the clock: %+v", brief)
 	}
@@ -223,36 +204,36 @@ func TestDoneReportSuppressesQueuedEstimateDueAndRecordsActualTime(t *testing.T)
 	s, _, todo, brief := startEstimateTask(t, nil, map[string]any{"expect_minutes": 30})
 	ctx := t.Context()
 	reportedAt := brief.EstimateClockAt.Add(29 * time.Minute)
-	if _, err := s.reportNow(ctx, todo, todo.Agents[0].MachineID, todo.Agents[0].SessionID, upReportDone, "finished", nil, 0, 0, reportedAt, false); err != nil {
+	if _, err := s.reportNow(ctx, todo, todo.Agents[0].MachineID, todo.Agents[0].SessionID, supervisequeue.UpReportDone, "finished", nil, 0, 0, reportedAt, false); err != nil {
 		t.Fatal(err)
 	}
 	brief = s.mustBrief(t, todo.ID)
 	if brief.CompletionReported == nil || brief.ActualMinutes != 29 {
 		t.Fatalf("completion = %+v actual=%d", brief.CompletionReported, brief.ActualMinutes)
 	}
-	if got := briefEventsOf(brief, briefEventCompletion); len(got) != 1 || got[0].Source != briefCompletionReport {
+	if got := briefEventsOf(brief, briefs.EventCompletion); len(got) != 1 || got[0].Source != briefCompletionReport {
 		t.Fatalf("completion events = %+v", got)
 	}
 	s.briefClock(ctx, todo, brief.EstimateDueAt)
-	if g, ok := func() (superviseSignal, bool) {
+	if g, ok := func() (supervisequeue.Signal, bool) {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
-		g, ok := s.supervise.pending[todo.ID+"|"+sigEstimateDue]
+		g, ok := s.supervise.pending[todo.ID+"|"+supervisequeue.SigEstimateDue]
 		return g, ok
 	}(); ok {
 		t.Fatalf("the deadline still queued after a done report: %+v", g)
 	}
-	g := superviseSignal{Todo: todo.ID, Kind: sigEstimateDue, Key: estimateDueKey(brief), At: brief.EstimateDueAt}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigEstimateDue, Key: estimateDueKey(brief), At: brief.EstimateDueAt}
 	if _, ok := s.digestEntry(ctx, g, ""); ok {
 		t.Fatal("a queued estimate_due was not revalidated against the completion event")
 	}
 
 	// The judge can run later; the earlier active report remains the single duration sample.
-	if r := s.recordBriefResult(ctx, todo, nil, nil, "", reviewAccepted); r == nil {
+	if r := s.recordBriefResult(ctx, todo, nil, nil, "", todobook.ReviewAccepted); r == nil {
 		t.Fatal("the supervisor review did not record a brief result")
 	}
 	brief = s.mustBrief(t, todo.ID)
-	if got := briefEventsOf(brief, briefEventCompletion); len(got) != 1 || got[0].Source != briefCompletionReport {
+	if got := briefEventsOf(brief, briefs.EventCompletion); len(got) != 1 || got[0].Source != briefCompletionReport {
 		t.Fatalf("a later review duplicated completion: %+v", got)
 	}
 }
@@ -262,16 +243,16 @@ func TestCompletionRoundsAndReviewFallback(t *testing.T) {
 		s, _, todo, brief := startEstimateTask(t, nil, map[string]any{"expect_minutes": 30})
 		ctx := t.Context()
 		first := brief.EstimateClockAt.Add(61 * time.Second)
-		if _, err := s.reportNow(ctx, todo, todo.Agents[0].MachineID, todo.Agents[0].SessionID, upReportDone, "finished", nil, 0, 0, first, false); err != nil {
+		if _, err := s.reportNow(ctx, todo, todo.Agents[0].MachineID, todo.Agents[0].SessionID, supervisequeue.UpReportDone, "finished", nil, 0, 0, first, false); err != nil {
 			t.Fatal(err)
 		}
 		if got := s.mustBrief(t, todo.ID).ActualMinutes; got != 2 {
 			t.Fatalf("actual minutes = %d, want 2", got)
 		}
-		if _, err := s.reportNow(ctx, todo, todo.Agents[0].MachineID, todo.Agents[0].SessionID, upReportDone, "again", nil, 0, 0, first.Add(5*time.Minute), false); err != nil {
+		if _, err := s.reportNow(ctx, todo, todo.Agents[0].MachineID, todo.Agents[0].SessionID, supervisequeue.UpReportDone, "again", nil, 0, 0, first.Add(5*time.Minute), false); err != nil {
 			t.Fatal(err)
 		}
-		if got := briefEventsOf(s.mustBrief(t, todo.ID), briefEventCompletion); len(got) != 1 {
+		if got := briefEventsOf(s.mustBrief(t, todo.ID), briefs.EventCompletion); len(got) != 1 {
 			t.Fatalf("duplicate completion events = %+v", got)
 		}
 	})
@@ -283,11 +264,11 @@ func TestCompletionRoundsAndReviewFallback(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				s, _, todo, _ := startEstimateTask(t, nil, nil)
 				ctx := t.Context()
-				r := s.recordBriefResult(ctx, todo, nil, nil, tc.by, reviewAccepted)
+				r := s.recordBriefResult(ctx, todo, nil, nil, tc.by, todobook.ReviewAccepted)
 				if r == nil {
 					t.Fatal("recordBriefResult returned nil")
 				}
-				events := briefEventsOf(s.mustBrief(t, todo.ID), briefEventCompletion)
+				events := briefEventsOf(s.mustBrief(t, todo.ID), briefs.EventCompletion)
 				if len(events) != 1 || events[0].ActualMinutes < 1 {
 					t.Fatalf("fallback completion = %+v", events)
 				}
@@ -299,7 +280,7 @@ func TestCompletionRoundsAndReviewFallback(t *testing.T) {
 					t.Fatalf("source = %q, want %q", events[0].Source, wantSource)
 				}
 				s.recordBriefCompletion(ctx, todo, briefCompletionReview, time.Now())
-				if got := briefEventsOf(s.mustBrief(t, todo.ID), briefEventCompletion); len(got) != 1 {
+				if got := briefEventsOf(s.mustBrief(t, todo.ID), briefs.EventCompletion); len(got) != 1 {
 					t.Fatalf("the fallback was overwritten: %+v", got)
 				}
 			})
@@ -313,7 +294,7 @@ func TestCompletionRoundsAndReviewFallback(t *testing.T) {
 		reopened := firstEnd.Add(time.Hour)
 		todo.ReopenedAt = &reopened
 		s.recordBriefCompletion(ctx, todo, briefCompletionReview, reopened.Add(10*time.Minute))
-		events := briefEventsOf(s.mustBrief(t, todo.ID), briefEventCompletion)
+		events := briefEventsOf(s.mustBrief(t, todo.ID), briefs.EventCompletion)
 		if len(events) != 2 || events[0].ActualMinutes != 15 || events[1].ActualMinutes != 10 {
 			t.Fatalf("reopen duration events = %+v", events)
 		}
@@ -323,7 +304,7 @@ func TestCompletionRoundsAndReviewFallback(t *testing.T) {
 func TestEstimateDuePromptLanguages(t *testing.T) {
 	s, f, todo, brief := startEstimateTask(t, nil, map[string]any{"expect_minutes": 30})
 	ctx := t.Context()
-	g := superviseSignal{Todo: todo.ID, Kind: sigEstimateDue, Key: estimateDueKey(brief), At: brief.EstimateDueAt, Minutes: 30}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigEstimateDue, Key: estimateDueKey(brief), At: brief.EstimateDueAt, Minutes: 30}
 	for _, tc := range []struct{ locale, want string }{
 		{locale: "en", want: "automatic estimate reached"},
 		{locale: "zh-Hans", want: "到了系统预估"},
@@ -351,12 +332,12 @@ func TestBriefEstimateHistorySurvivesPostgresReload(t *testing.T) {
 	database := managerDB(t)
 	s, _, todo, brief := startEstimateTask(t, database, map[string]any{"expect_minutes": 30})
 	ctx := t.Context()
-	g := superviseSignal{Todo: todo.ID, Kind: sigEstimateDue, Key: estimateDueKey(brief), At: brief.EstimateDueAt, Minutes: 30}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigEstimateDue, Key: estimateDueKey(brief), At: brief.EstimateDueAt, Minutes: 30}
 	s.briefClock(ctx, todo, brief.EstimateDueAt)
-	if _, ok := s.supervise.pending[todo.ID+"|"+sigEstimateDue]; !ok {
+	if _, ok := s.supervise.pending[todo.ID+"|"+supervisequeue.SigEstimateDue]; !ok {
 		t.Fatal("the estimate cue did not enter pending")
 	}
-	s.estimateDueTold(ctx, []superviseSignal{g})
+	s.estimateDueTold(ctx, []supervisequeue.Signal{g})
 	s.recordBriefCompletion(ctx, todo, briefCompletionReport, brief.EstimateClockAt.Add(15*time.Minute))
 
 	rows, links, err := database.ListTaskBriefs(ctx)
@@ -364,35 +345,32 @@ func TestBriefEstimateHistorySurvivesPostgresReload(t *testing.T) {
 		t.Fatalf("stored briefs = %d links=%d err=%v", len(rows), len(links), err)
 	}
 	raw := string(rows[0].State)
-	for _, want := range []string{briefEventDispatch, briefEventEstimateDue, briefEventCompletion, `"actual_minutes": 15`} {
+	for _, want := range []string{briefs.EventDispatch, briefs.EventEstimateDue, briefs.EventCompletion, `"actual_minutes": 15`} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("brief state %q lacks %q", raw, want)
 		}
 	}
 
-	s.tbriefs.mu.Lock()
-	s.tbriefs.briefs, s.tbriefs.links = nil, nil
-	s.tbriefs.mu.Unlock()
-	if err := s.loadTaskBriefs(ctx); err != nil {
+	if err := s.tbriefs.Load(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	reloaded, ok := s.briefOfTodo(todo.ID)
-	if !ok || reloaded.EstimateSourceNow != briefEstimateOverride || reloaded.EstimateDueToldAt == nil || reloaded.ActualMinutes != 15 {
+	reloaded, ok := s.tbriefs.OfTodo(s, todo.ID)
+	if !ok || reloaded.EstimateSourceNow != briefs.EstimateOverride || reloaded.EstimateDueToldAt == nil || reloaded.ActualMinutes != 15 {
 		t.Fatalf("reloaded brief = %+v ok=%v", reloaded, ok)
 	}
-	if got := briefEventsOf(reloaded, briefEventDispatch); len(got) != 1 {
+	if got := briefEventsOf(reloaded, briefs.EventDispatch); len(got) != 1 {
 		t.Fatalf("reloaded dispatch events = %+v", got)
 	}
 	s.clearEstimateDue(todo.ID)
 	s.briefClock(ctx, todo, reloaded.EstimateDueAt.Add(time.Minute))
-	if _, ok := s.supervise.pending[todo.ID+"|"+sigEstimateDue]; ok {
+	if _, ok := s.supervise.pending[todo.ID+"|"+supervisequeue.SigEstimateDue]; ok {
 		t.Fatal("the persisted marker did not stop a duplicate after reload")
 	}
 }
 
-func (s *Service) mustBrief(t *testing.T, todoID string) TaskBrief {
+func (s *Service) mustBrief(t *testing.T, todoID string) briefs.TaskBrief {
 	t.Helper()
-	b, ok := s.briefOfTodo(todoID)
+	b, ok := s.tbriefs.OfTodo(s, todoID)
 	if !ok {
 		t.Fatalf("no brief for %s", todoID)
 	}

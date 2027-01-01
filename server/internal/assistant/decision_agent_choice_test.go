@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -25,7 +28,7 @@ func TestAgentDecisionExactChoiceSettlesWithoutSupervisor(t *testing.T) {
 			agentChoiceMessage(t, s, ref, letter)
 			got := askOf(s, todo.ID)
 			if got.AgentReply == nil || got.DueAt.IsZero() || got.AcceptedAt.IsZero() || got.ByDefault ||
-				!got.AgentReply.ToldAt.IsZero() || todoNow(s, todo.ID).Supervision.State == reviewNeedsUser {
+				!got.AgentReply.ToldAt.IsZero() || todoNow(s, todo.ID).Supervision.State == todobook.ReviewNeedsUser {
 				t.Fatalf("the exact choice still needs a supervisor: %+v", got)
 			}
 			index := int(letter[0] - 'A')
@@ -44,8 +47,8 @@ func TestAgentDecisionExactChoiceSettlesWithoutSupervisor(t *testing.T) {
 			if err != nil || len(rows) != 1 || len(sentToAgent(f)) != sent {
 				t.Fatalf("the answer was recorded or sent again: rows %+v, err %v, sends %q", rows, err, sentToAgent(f)[sent:])
 			}
-			var stored map[string]*acceptAsk
-			if _, err := database.Setting(context.Background(), acceptanceKey, &stored); err != nil {
+			var stored map[string]*acceptance.Ask
+			if _, err := database.Setting(context.Background(), acceptancetest.Key, &stored); err != nil {
 				t.Fatal(err)
 			}
 			persisted := stored[todo.ID]
@@ -57,7 +60,7 @@ func TestAgentDecisionExactChoiceSettlesWithoutSupervisor(t *testing.T) {
 				t.Fatal(err)
 			}
 			reloaded.sweepDecisionDeadlines(time.Now().Add(48 * time.Hour))
-			again, ok := reloaded.askCopy(todo.ID)
+			again, ok := reloaded.accept.Ask(todo.ID)
 			if !ok || again.AcceptedAt.IsZero() || again.ByDefault || len(sentToAgent(nextHub)) != 0 {
 				t.Fatalf("the settled choice defaulted after reload: %+v", again)
 			}
@@ -80,7 +83,7 @@ func TestAgentDecisionExactLabelSettlesAfterEarlierUnclearReply(t *testing.T) {
 			if got := askOf(s, todo.ID); got.AcceptedAt.IsZero() || got.Chosen != label || got.ByDefault {
 				t.Fatalf("a later exact label did not settle the decision: %+v", got)
 			}
-			if todoNow(s, todo.ID).Supervision.State == reviewNeedsUser {
+			if todoNow(s, todo.ID).Supervision.State == todobook.ReviewNeedsUser {
 				t.Fatal("the later exact label still waits for a supervisor")
 			}
 		})
@@ -94,7 +97,7 @@ func TestAgentDecisionUnclearTextDoesNotChoose(t *testing.T) {
 			a := askOf(s, todo.ID)
 			agentChoiceMessage(t, s, SessionRef{MachineID: a.MachineID, SessionID: a.SessionID}, text)
 			if got := askOf(s, todo.ID); got.AgentReply == nil || got.DueAt.IsZero() || !got.AcceptedAt.IsZero() ||
-				got.Chosen != "" || got.ByDefault || todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+				got.Chosen != "" || got.ByDefault || todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
 				t.Fatalf("unclear text was guessed or left the default enabled: %+v", got)
 			}
 		})
@@ -115,7 +118,7 @@ func TestAgentDecisionWriteFailureKeepsTheAskPaused(t *testing.T) {
 	a := askOf(s, todo.ID)
 	agentChoiceMessage(t, s, SessionRef{MachineID: a.MachineID, SessionID: a.SessionID}, "B")
 	if got := askOf(s, todo.ID); got.AgentReply == nil || got.DueAt.IsZero() || !got.AcceptedAt.IsZero() || got.ByDefault ||
-		todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+		todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatalf("a failed decision write ended the ask: %+v", got)
 	}
 	if rows, err := database.ListTodoDecisions(context.Background(), todo.ID, true); err != nil || len(rows) != 0 {

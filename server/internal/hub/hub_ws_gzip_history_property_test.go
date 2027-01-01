@@ -23,6 +23,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/proxyproto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -147,7 +150,7 @@ func TestHubWSHistoryHeartbeat(t *testing.T) {
 			c.helloAck(heartbeatConfig{Interval: 30, PongTimeout: 3})
 			synctest.Wait()
 			synctest.Sleep(2 * time.Second)
-			if err := <-done; !errors.Is(err, errDeviceSessionPongTimeout) {
+			if err := <-done; !errors.Is(err, httpauth.ErrDeviceSessionPongTimeout) {
 				t.Fatal(err)
 			}
 			cancel()
@@ -526,18 +529,20 @@ func TestHubWSHistoryProxyPorts(t *testing.T) {
 // complete replay and a large pending snapshot before orderly shutdown joins it.
 func TestHubWSHistoryResumeBurstAndShutdown(t *testing.T) {
 	h, srv := bodyHub(t)
-	h.reported.interactions = map[string]proto.Interaction{}
+	seedCards := make([]proto.Interaction, 0, 570)
 	for i := range 570 {
-		id := strconv.Itoa(i)
-		h.reported.interactions[id] = proto.Interaction{ID: id}
+		seedCards = append(seedCards, proto.Interaction{ID: strconv.Itoa(i)})
 	}
-	h.events = newEventLog()
+	replacePending(h, "", seedCards)
+	h.mu.Lock()
+	h.replay.Rotate(socketflow.NewStream("test"))
 	for range 300 {
-		h.events.add([]byte(`{"type":"notice"}`), false, time.Now())
+		h.replay.Append("notice", []byte(`{"type":"notice"}`), false, false, time.Now(), randomHex)
 	}
+	h.mu.Unlock()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token="+h.cfg.Token+"&event_stream="+h.events.stream+"&event_seq=0", &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token="+h.cfg.Token+"&event_stream=test&event_seq=0", &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

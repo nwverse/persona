@@ -159,6 +159,7 @@ extension SlotRow {
 
     @MainActor private func placeLineItems(states: Bool, model: Bool, todoChip: Bool, cut: Bool) -> some View {
         HStack(spacing: Theme.Space.xs) {
+            if session.isBot { SessionBotMark() }
             sourceLabel
             if highlightPinned {
                 ThemedIcon(Theme.Icon.pinned)
@@ -232,7 +233,7 @@ extension SlotRow {
                 } time: {
                     timeText
                 }
-                if sideUnread?.replacesPreview != true || needsYouPill || stateWords != nil || highlightReason != nil || highlightPinned || muted || rowSource != nil {
+                if sideUnread?.replacesPreview != true || needsYouPill || stateWords != nil || highlightReason != nil || highlightPinned || muted || rowSource != nil || session.isBot {
                     HStack(spacing: Theme.Space.xs) {
                         if needsYouPill { needsYouChip }
                         if highlightPinned {
@@ -258,6 +259,7 @@ extension SlotRow {
                         if muted {
                             ThemedIcon(Theme.Icon.muted).font(Theme.Font.label).foregroundStyle(.secondary).accessibilityLabel("Notifications muted")
                         }
+                        if session.isBot { SessionBotMark() }
                         sourceLabel
                     }
                 }

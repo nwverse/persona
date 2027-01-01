@@ -1,5 +1,5 @@
 import { Suspense, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { api, credentialOwner, enc, errorText, subscribeCredentialOwner } from "../lib/api";
+import { api, ApiError, credentialOwner, enc, errorText, subscribeCredentialOwner } from "../lib/api";
 import { sessionTitle, stateOf } from "../lib/format";
 import { stateName } from "../lib/state-labels";
 import { openNewAgent } from "../lib/new-agent";
@@ -25,7 +25,7 @@ const ActivityDialog = lazyOverlay(() => import("./workspace-board/Activity").th
 const CardActivity = lazyPage(() => import("./workspace-board/Activity").then((module) => module.CardActivity));
 import { navigate } from "../lib/router";
 import { openAgent } from "../lib/handoff";
-import { useWorkspaceBoardSetting } from "../lib/workspace-board-setting";
+import { getWorkspaceBoardSetting, useWorkspaceBoardSetting } from "../lib/workspace-board-setting";
 import { CATALOG_POLL_MS } from "../lib/workspace-catalog";
 import { refreshWorkspaceCatalog } from "../lib/workspace-catalog-more";
 import { isResumed } from "../lib/reconnect";
@@ -76,7 +76,7 @@ function BoardPage({ onToggleSidebar, children }: { onToggleSidebar?: () => void
         /* host-protected sidebar toggle */
         <IconButton icon="sidebar" label={t("workspace-board.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
       )}
-      <h1 className="min-w-0 flex-1 truncate text-base font-semibold text-ink">{t("workspace-board.title")}</h1>
+      <h1 className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink">{t("workspace-board.title")}</h1>
     </header>
     {children}
   </div>;
@@ -92,7 +92,14 @@ function BoardNotice({ title, body, action, alert }: { title: string; body: stri
   </div>;
 }
 
-const openHubSettings = () => navigate("/settings?tab=hub");
+// The board's own switch lives once on Capabilities › Agents (#44167). A hub older than the board
+// storage (404) still needs its server updated, which stays in Persona Server settings, so the one
+// existing settings entry keeps its name and chooses the destination from the switch read.
+const openHubSettings = () => {
+  const { error } = getWorkspaceBoardSetting();
+  if (error instanceof ApiError && error.status === 404) navigate("/settings?tab=hub");
+  else navigate("/settings?tab=agents#workflow-board");
+};
 
 /** What /workspace-board says while the board is off: where to turn it on. */
 export function WorkspaceBoardOff() {
@@ -276,7 +283,7 @@ function Board({ onToggleSidebar }: { onToggleSidebar?: () => void }) {
           /* host-protected sidebar toggle */
           <IconButton icon="sidebar" label={t("agents-agentsview.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         )}
-        <div className="min-w-0 flex-1"><h1 className="truncate text-base font-semibold text-ink">{t("workspaceboard.title")}</h1><p className="truncate text-xs text-ink-3">{t("workspaceboard.subtitle")}</p></div>
+        <div className="min-w-0 flex-1"><h1 className="truncate text-card-title font-semibold text-ink">{t("workspaceboard.title")}</h1><p className="truncate text-xs text-ink-3">{t("workspaceboard.subtitle")}</p></div>
       </div>
       <div className="flex shrink-0 items-center gap-2">
         <div className="flex shrink-0 items-center gap-1 rounded-[12px] bg-field p-1" role="group" aria-label={t("workspaceboard.view_label")}>

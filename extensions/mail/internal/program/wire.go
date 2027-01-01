@@ -26,6 +26,7 @@ type (
 	MailMessage       = portable.MailMessage
 	ListOptions       = portable.ListOptions
 	ListResult        = portable.ListResult
+	FlagChange        = portable.FlagChange
 	SetFlagsRequest   = portable.SetFlagsRequest
 	MoveRequest       = portable.MoveRequest
 	MoveResult        = portable.MoveResult
@@ -58,6 +59,7 @@ const (
 	RoleJunk    = portable.RoleJunk
 
 	ToolAccounts       = mailwire.ToolAccounts
+	ToolMailboxes      = "mail_mailboxes"
 	ToolSearch         = mailwire.ToolSearch
 	ToolRead           = mailwire.ToolRead
 	ToolSend           = mailwire.ToolSend
@@ -73,6 +75,10 @@ const (
 	BatchMovePartial = portable.BatchMovePartial
 	BatchMoveUnknown = portable.BatchMoveUnknown
 	BatchMoveSkipped = portable.BatchMoveSkipped
+
+	FlagUnchanged = portable.FlagUnchanged
+	FlagSet       = portable.FlagSet
+	FlagClear     = portable.FlagClear
 )
 
 var (

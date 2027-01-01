@@ -25,7 +25,7 @@
             "properties": {
               "read_scopes": {
                 "type": "object",
-                "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+                "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
                 "properties": {
                   "sources": {
                     "type": "array",
@@ -106,7 +106,7 @@
                   "workspace",
                   "full"
                 ],
-                "description": "capability ceiling"
+                "description": "optional capability ceiling (capped at your own level); omit on routine writable tasks to inherit global tier (bare workspace inherits Full access; pass permission=\"acceptEdits\" to narrow)"
               },
               "launcher": {
                 "type": "string",
@@ -141,9 +141,10 @@
                 "type": "string",
                 "enum": [
                   "bypassPermissions",
+                  "acceptEdits",
                   "plan"
                 ],
-                "description": "legacy mode; empty: default"
+                "description": "explicit mode; empty: default"
               },
               "multi_issue_report": {
                 "type": "boolean",
@@ -151,7 +152,7 @@
               },
               "readonly": {
                 "type": "boolean",
-                "description": "true when the worker only reads (no project file edits); false when it writes files"
+                "description": "true when the worker only reads (no project file edits), whatever access is named; false when it writes files"
               },
               "done_when": {
                 "type": "array",
@@ -250,7 +251,8 @@
             "rework",
             "needs_user",
             "cancelled",
-            "findings"
+            "findings",
+            "stage"
           ]
         },
         "findings_review": {
@@ -307,6 +309,9 @@
             }
           }
         },
+        "stage": {
+          "type": "object"
+        },
         "rework_kind": {
           "type": "string",
           "enum": [
@@ -334,7 +339,7 @@
           "properties": {
             "reason": {
               "type": "string",
-              "description": "accepted: explicit rationale overriding a current blocking/failed independent auto-review"
+              "description": "accepted: why override a blocking/failed auto-review"
             }
           }
         },

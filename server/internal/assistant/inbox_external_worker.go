@@ -2,16 +2,15 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"slices"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 type externalTarget = w.ExternalInboxTarget
@@ -24,7 +23,6 @@ type externalVerdict = w.ExternalVerdict
 type externalInboxTriager func(context.Context, externalTriageInput) ([]externalVerdict, error)
 
 func (s *Service) externalInboxLoop(ctx context.Context) {
-	s.inbox.init()
 	taskapp.RunExternalInbox(ctx, s.inbox.externalWake, s.sweepExternalInbox, s.pruneSystemEventPayloads, s.logf)
 }
 
@@ -76,135 +74,47 @@ func (h externalDispatch) Select(ctx context.Context, work w.ExternalInboxWork) 
 }
 
 func (s *Service) externalTargetBriefs(ctx context.Context, config w.ExternalRoutingConfiguration) (map[externalTarget]externalCandidateBrief, error) {
-	out := map[externalTarget]externalCandidateBrief{}
-	needDirections := slices.ContainsFunc(config.Lookup.Matches, func(m w.ExternalBindingMatch) bool {
+	var records map[string]directionowner.Direction
+	loaded := true
+	if slices.ContainsFunc(config.Lookup.Matches, func(m w.ExternalBindingMatch) bool {
 		return m.TargetKind == w.ExternalTargetDirection
-	})
-	for _, m := range config.Lookup.Matches {
-		if m.TargetKind != w.ExternalTargetTodo {
-			continue
-		}
-		key := externalTarget{ID: m.TargetID, Kind: m.TargetKind}
-		if t, ok := s.todoNow(string(m.TargetID)); ok && taskOpen(t) && !isAskTodo(t.ID) {
-			out[key] = externalCandidateBrief{ExternalInboxTarget: key, Title: cleanExternalText(t.Title, 120),
-				Scope: cleanExternalText(t.Notes, 180), Status: w.ExternalCandidateOpen}
-		}
+	}) {
+		records, loaded = s.directions().All(ctx)
 	}
-	if !needDirections {
-		return out, nil
-	}
-	b := &s.directions
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.directionsLocked(ctx) {
-		return nil, errors.New("could not read external routing directions")
-	}
-	for _, m := range config.Lookup.Matches {
-		if m.TargetKind != w.ExternalTargetDirection {
-			continue
-		}
-		key := externalTarget{ID: m.TargetID, Kind: m.TargetKind}
-		if d := b.m[string(m.TargetID)]; d != nil && d.EndedAt == nil {
-			title := directionName(d, "", d.Project)
-			if title == "" && d.Told != nil {
-				title = d.Told.Title
-			}
-			out[key] = externalCandidateBrief{ExternalInboxTarget: key, Title: cleanExternalText(title, 120),
-				Scope: cleanExternalText(d.Notes, 180), Status: w.ExternalCandidateActive}
-		}
-	}
-	return out, nil
+	return source.ExternalTargetBriefs(config, s.todoNow, records, loaded)
 }
 
 func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cfg *w.InboxVisibilityConfig) (string, error) {
-	s, store := h.Service, h.store
-	b := &s.inbox
-	id := string(work.InboxID)
-	syncExtRuleVis(inboxcontext.WithBulkVisibility(ctx, cfg, s.inboxVisibilityProviders(cfg)), s) // cfg is fresh: no second read
-	b.mu.Lock()
-	it := b.items[id]
-	if it == nil {
-		b.mu.Unlock()
-		raw, err := store.LoadExternalInboxItem(ctx, work.InboxID)
+	s := h.Service
+	s.inbox.SyncRuleVisibility(inboxcontext.WithBulkVisibility(ctx, cfg, s.inboxVisibilityProviders(cfg))) // cfg is fresh: no second read
+	readable := func(source string) bool { return s.inboxVisibilityProviderAllowed(cfg, source) }
+	tier, current, there := s.inbox.sources.Gate(work, cfg, readable)
+	if !there {
+		raw, err := h.store.LoadExternalInboxItem(ctx, work.InboxID)
 		if err != nil || len(raw) == 0 {
 			return TierNoise, err
 		}
-		var row InboxItem
-		if err := json.Unmarshal(raw, &row); err != nil {
+		if err := s.inbox.sources.RestoreExternalItem(raw); err != nil {
 			return TierNoise, err
 		}
-		b.mu.Lock()
-		it = b.items[id]
-		if it == nil {
-			b.stored(&row)
-			b.publishItem(id, &row)
-			it = &row
+		if tier, current, there = s.inbox.sources.Gate(work, cfg, readable); !there {
+			return TierNoise, nil
 		}
 	}
-	defer b.mu.Unlock()
-	if it.VisibilityExcluded ||
-		!s.inboxVisibilityProviderAllowed(cfg, it.Source) || inboxVisibilityWithMembersExcludedLocked(b, it, cfg) {
-		return TierNoise, nil
+	if current != nil && s.stalePRWake(ctx, current) {
+		return TierNoise, s.inbox.RememberSuppression(ctx, work, current)
 	}
-	if work.ManualTask != "" { // The owner explicitly asked to forward the selected snapshot.
-		return TierAction, nil
-	}
-	if !slices.Equal(it.ExternalPath, work.Path) || b.mutedBy(it) != nil {
-		return TierNoise, nil
-	}
-	if !it.open() {
-		if work.EntityState.IsTerminal() {
-			return taskapp.TerminalWatchOnly, nil
-		}
-		return TierNoise, nil
-	}
-	if work.Key != "" && it.ExternalAsked == work.Key && it.ExternalReview == nil && !work.WatchOnly && !taskapp.ResumeExternalPlan(work.Plan) {
-		return TierNoise, nil
-	}
-	if work.WatchOnly { // Standalone watches apply the owner's own filter, with no task follow-up.
-		return "", nil
-	}
-	if it.Last == work.Cursor && it.Urgent {
-		return taskapp.ImmediateAction, nil
-	}
-	if it.Last == work.Cursor && it.ownerOK() {
-		return TierAction, nil
-	}
-	// A configured noise/FYI policy holds even before the worker's model pass.
-	if p := b.policyOf(it); p != nil && (p.Tier == TierNoise || p.Tier == TierFYI) {
-		if p.Tier == TierNoise && work.EntityState.IsTerminal() {
-			return taskapp.TerminalWatchOnly, nil
-		}
-		return p.Tier, nil
-	}
-	if it.Last == work.Cursor && it.TriagedAt == work.Cursor && it.Tier == TierNoise {
-		if work.EntityState.IsTerminal() {
-			return taskapp.TerminalWatchOnly, nil
-		}
-		return TierNoise, nil
-	}
-	// The legacy reservation stamped the cursor with no triage revision. Grouping fallbacks
-	// also stamp it, but their structural tier does not authorize a human update.
-	if it.Last == work.Cursor && it.TriagedAt == work.Cursor && it.TriageRev > 0 && (it.Group == nil || it.TriagedBy == "model") {
-		if it.Tier == TierFYI && it.ExternalReview == nil || it.Tier == TierAction && !taskapp.HumanConversationRef(work.Ref, it.Kind) {
-			return it.Tier, nil
-		}
-	}
-	if work.Signal == w.ExternalInboxSignalAction {
-		return TierAction, nil
-	}
-	return "", nil
+	return tier, nil
 }
 
 func (s *Service) askExternalInboxTriage(ctx context.Context, input externalTriageInput) ([]externalVerdict, error) {
-	raw, err := json.Marshal(input)
+	system, raw, maxTokens, err := source.ExternalTriageRequest(answerLanguage(s.hello(ctx).Locale), input)
 	if err != nil {
 		return nil, err
 	}
 	var answer struct {
 		Results []externalVerdict `json:"results"`
 	}
-	system := prompts.RenderExternalInboxTriage(answerLanguage(s.hello(ctx).Locale))
-	err = s.inboxModelJSON(ctx, w.PurposeInboxTriageRoute, system, string(raw), 400+len(input.Summaries)*250, &answer)
+	err = s.inboxModelJSON(ctx, w.PurposeInboxTriageRoute, system, raw, maxTokens, &answer)
 	return answer.Results, err
 }

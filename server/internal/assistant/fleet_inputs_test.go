@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -104,8 +105,8 @@ func TestLiveRoundsOverKeptListsAreFreshRounds(t *testing.T) {
 
 	card := proto.Interaction{ID: "ix-1", MachineID: "mac", SessionID: "mac-s2", Kind: proto.IxPermission, ToolName: "Bash",
 		Summary: "npm test", CreatedAt: time.Now()}
-	putPending(s, &pending{ix: card})
-	s.markTold(card)
+	pendCard(s, cardbooktest.Card{Ix: card})
+	s.fleet.cards.NoteTold(card)
 	round("a card")
 	if rounds[1].state.NeedsYou != 1 || rounds[1].rows[2].PendingInteractions != 1 || rounds[1].attention.NeedsYou != 1 {
 		t.Fatalf("with a card: %+v, %+v", rounds[1].state, rounds[1].attention)
@@ -114,9 +115,7 @@ func TestLiveRoundsOverKeptListsAreFreshRounds(t *testing.T) {
 		t.Fatal("a round whose lists fit took new arrays")
 	}
 
-	s.fleet.mu.Lock()
-	delete(s.fleet.interactions, card.ID)
-	s.fleet.mu.Unlock()
+	s.fleet.cards.TakeID(card.ID)
 	ended := liveRows("mac", 4, proto.StatusDone)
 	ended[1].LastText, ended[3].Status = "The retry waits for the write now.", proto.StatusWorking
 	d.setSessions("mac", ended)
@@ -208,7 +207,7 @@ func liveRoundOnce(s *Service, kept map[string][]proto.Session, r *fleetlive.Fle
 	var quiet []fleetlive.Input
 	agents, ixs, told := s.fleetLive().FleetInputsForRound(kept, &quiet)
 	st := r.BuildRound("en", agents, ixs)
-	attention, _ := r.LinkAndCounts("en", agents, ixs, told, quiet, s.fleet.live.counts.todos.kept())
+	attention, _ := r.LinkAndCounts("en", agents, ixs, told, quiet, s.fleet.live.counts.todos.tracker.Kept())
 	return st, attention
 }
 
@@ -248,14 +247,9 @@ func TestLiveRoundsOverKeptListsFoldChildren(t *testing.T) {
 	s := New(Options{Hub: newFakeHub(), Logf: func(string, ...any) {}, Devices: d})
 	kept := map[string][]proto.Session{}
 	for i := range 2 { // the second round decorates into the array the first one kept
-		s.fleet.foldMu.Lock()
-		s.fleet.folds = nil
-		s.fleet.foldMu.Unlock()
 		agents, ixs, told := s.fleetLive().FleetInputsInto(kept)
 		got := roundOf(t, agents, ixs, told)
-		s.fleet.foldMu.Lock()
-		keptFold := s.fleet.folds["mac"]
-		s.fleet.foldMu.Unlock()
+		keptFold := s.fleet.foldBook.FoldFor("mac")
 		fresh, fixs, ftold := s.fleetLive().FleetInputs()
 		want := roundOf(t, fresh, fixs, ftold)
 		if !reflect.DeepEqual(got, want) {
@@ -264,9 +258,7 @@ func TestLiveRoundsOverKeptListsFoldChildren(t *testing.T) {
 		if kept["mac"][2].FoldedUnder() != rows[0].SessionID || kept["mac"][0].Children().Total != 2 {
 			t.Fatalf("round %d: the kept list is not folded: %+v", i, kept["mac"])
 		}
-		s.fleet.foldMu.Lock()
-		freshFold := s.fleet.folds["mac"]
-		s.fleet.foldMu.Unlock()
+		freshFold := s.fleet.foldBook.FoldFor("mac")
 		if !reflect.DeepEqual(keptFold, freshFold) {
 			t.Fatalf("round %d: the fold kept for the machine\n%+v\nwant\n%+v", i, keptFold, freshFold)
 		}

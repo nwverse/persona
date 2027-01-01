@@ -15,7 +15,9 @@ shared product truth and must keep every client deriving the same answer.
 
 - **permconfirm** (`server/internal/assistant/task/permconfirm`): the permission preview revision must equal
   the revision actually applied. Stale, missing, unknown or expired outcomes and ceiling checks fail closed;
-  a single decision is recorded once and never silently approved or replayed.
+  a single decision is recorded once and never silently approved or replayed. A read-only collaboration role's
+  execution offer pre-resolves a writable role and isolated workspace before the owner card; the continuation
+  starts only on that approved target and never narrows full access or widens an unapproved scope.
 - **rolepipeline** (`server/internal/assistant/rolepipeline`): handoffs and succession carry explicitly
   confirmed capability and mode; stage transitions persist typed outcomes before delivery, concurrent
   review and redelivery stay idempotent, failed stages return to a blocked or recoverable state, and
@@ -53,9 +55,10 @@ constraint and `builtin_standard` registration. Do not duplicate the ladder in t
   that moves at least as many root files and `Service` fields out into the component keeps the net counts
   flat and is allowed without an allowance row, as are the pre-reserved `issue-22393` rows for the
   ownerwords wiring file and `Service` field
-  (`server/internal/archguard/testdata/assistant_root_pending.txt`); other new code belongs in a subpackage
-  such as `server/internal/node/nodekit` or an assistant component package (`docs/server/architecture.md`,
-  "Where new code goes"). Equal-count wiring passes; the same addition without the equal moves is
+  (`server/internal/archguard/testdata/assistant_root_pending.txt`); other new code belongs in the domain
+  package that owns it: under `server/internal/node`, never the catch-all `nodekit` or `runtimeextras`
+  (`docs/server/architecture.md`, "The node root package"), or an assistant component package (the same
+  document, "Where new code goes"). Equal-count wiring passes; the same addition without the equal moves is
   unauthorized net growth and P1, and a newly manufactured allowance or exemption row or a raised baseline is
   P1 even when the counts would pass.
 - Core never references a module; modules reach Core only through `modapi` and declared contract packages.

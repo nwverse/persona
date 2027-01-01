@@ -11,22 +11,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func TestSessionEnvFromSessionsFile(t *testing.T) {
 	n, profile := claudeHome(t)
 	id := "cccccccc-0000-0000-0000-000000000003"
 	_ = os.WriteFile(filepath.Join(profile, "sessions", "4242.json"), []byte(`{"pid":4242,"sessionId":"`+id+`"}`), 0o600)
-	n.cdirs.scan = func() map[int]procEnv {
-		return map[int]procEnv{4242: {ConfigDir: profile, BaseURL: "https://gw.example.com", Model: "model-a"}}
-	}
-	e, ok := n.sessionEnv(id)
+	testSetScan(n, func() map[int]claude.ProcEnv {
+		return map[int]claude.ProcEnv{4242: {ConfigDir: profile, BaseURL: "https://gw.example.com", Model: "model-a"}}
+	})
+	e, ok := n.claudeDirsOwner().SessionEnv(id)
 	if !ok || e.BaseURL != "https://gw.example.com" || e.Model != "model-a" {
 		t.Fatalf("session env %+v %v", e, ok)
 	}
-	if _, ok := n.sessionEnv("dddddddd-0000-0000-0000-000000000004"); ok {
+	if _, ok := n.claudeDirsOwner().SessionEnv("dddddddd-0000-0000-0000-000000000004"); ok {
 		t.Fatal("a session no live claude runs has no environment")
 	}
 }
@@ -53,11 +54,11 @@ func TestMatchLauncher(t *testing.T) {
 		{"unknown endpoint", "https://none.example.com", "model-a", ""},
 		{"default endpoint", "", "model-a", ""},
 	} {
-		if got := matchLauncher(list, c.url, c.model); got != c.want {
+		if got := launchers.MatchLauncher(list, c.url, c.model); got != c.want {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
 		}
 	}
-	if got := matchLauncher(nil, "https://gw.example.com", "model-a"); got != "" {
+	if got := launchers.MatchLauncher(nil, "https://gw.example.com", "model-a"); got != "" {
 		t.Errorf("no launcher list yet: got %q", got)
 	}
 }
@@ -77,7 +78,7 @@ func TestInferLauncherByConfigDir(t *testing.T) {
 			body := "#!/bin/sh\nexport CLAUDE_CONFIG_DIR=" + wrapper.setting + "\nexec claude \"$@\"\n"
 			writeScript(t, filepath.Join(bin, wrapper.name), body, 0o755)
 		}
-		list, _, _ := scanPath(bin, nil).result(nil)
+		list, _, _ := launchers.ScanPath(bin, nil)
 		dirs := make(map[string]string, len(list))
 		for _, l := range list {
 			dirs[l.Name] = l.ConfigDir
@@ -87,7 +88,7 @@ func TestInferLauncherByConfigDir(t *testing.T) {
 				t.Errorf("%s: config dir = %q (found %t), want %q", wrapper.name, got, ok, wrapper.want)
 			}
 		}
-		alias, _, ok := aliasLauncher([]string{"CLAUDE_CONFIG_DIR=$HOME/.claude-alias", "claude"})
+		alias, _, ok := claude.ParseAlias([]string{"CLAUDE_CONFIG_DIR=$HOME/.claude-alias", "claude"}, home)
 		if want := filepath.Join(home, ".claude-alias"); !ok || alias.ConfigDir != want {
 			t.Errorf("alias: config dir = %q (found %t), want %q", alias.ConfigDir, ok, want)
 		}
@@ -114,7 +115,7 @@ func TestInferLauncherByConfigDir(t *testing.T) {
 			{"no dir", "", "", list},
 			{"shared dir", work, "", twins},
 		} {
-			if got := matchLauncher(tc.list, "", "", tc.dir); got != tc.want {
+			if got := launchers.MatchLauncher(tc.list, "", "", tc.dir); got != tc.want {
 				t.Errorf("%s: launcher = %q, want %q", tc.name, got, tc.want)
 			}
 		}
@@ -137,7 +138,7 @@ func TestInferLauncherByConfigDir(t *testing.T) {
 			{"unique dir with unknown model", "", dirC, "gw-c"},
 			{"model tie with no dir", "model-a", "", ""},
 		} {
-			if got := matchLauncher(list, gateway, tc.model, tc.dir); got != tc.want {
+			if got := launchers.MatchLauncher(list, gateway, tc.model, tc.dir); got != tc.want {
 				t.Errorf("%s: launcher = %q, want %q", tc.name, got, tc.want)
 			}
 		}
@@ -155,7 +156,7 @@ func TestInferLauncherByConfigDir(t *testing.T) {
 			proto.Launcher{Name: "claude-profile", ConfigDir: profile},
 			proto.Launcher{Name: "claude-other", ConfigDir: filepath.Join(n.home, "other")},
 		)
-		if env, ok := n.sessionEnv(id); !ok || env != (procEnv{ConfigDir: profile}) {
+		if env, ok := n.claudeDirsOwner().SessionEnv(id); !ok || env != (claude.ProcEnv{ConfigDir: profile}) {
 			t.Fatalf("sessionEnv = %+v (found %t), want only the profile directory", env, ok)
 		}
 		if got := n.inferLauncher(id); got != "claude-profile" {
@@ -171,13 +172,13 @@ func TestInferLauncherPrefersManagedMatchOverCachedConfigDir(t *testing.T) {
 		model   = "managed-model"
 	)
 	profile := t.TempDir()
-	n := &Node{cdirs: &claudeDirs{
-		bySession: map[string]procEnv{id: {BaseURL: gateway, Model: model, ConfigDir: profile}},
-		scanned:   time.Now(),
-	}}
-	n.managed.byID = map[string]proto.ManagedLauncher{
+	n := &Node{}
+
+	testSeedBySession(n, map[string]claude.ProcEnv{id: {BaseURL: gateway, Model: model, ConfigDir: profile}})
+
+	setManagedEntries(n, map[string]proto.ManagedLauncher{
 		"managed": {Name: "managed", BaseURL: gateway, Model: model},
-	}
+	})
 
 	shellLaunchersOf(t,
 		proto.Launcher{Name: "shell-profile", BaseURL: gateway, Model: "shell-model", ConfigDir: profile},
@@ -192,7 +193,7 @@ func TestInferLauncherPrefersManagedMatchOverCachedConfigDir(t *testing.T) {
 func TestTranscriptsInProfileDirs(t *testing.T) {
 	n, profile := claudeHome(t)
 	var reported []string
-	n.cdirs.report = func(d []string) { reported = d }
+	testReport(n, func(d []string) { reported = d })
 	if p := n.transcriptPath("bbbbbbbb-0000-0000-0000-000000000002"); p != filepath.Join(profile, "projects", "-src-app", "bbbbbbbb-0000-0000-0000-000000000002.jsonl") {
 		t.Fatalf("profile transcript at %q", p)
 	}
@@ -206,19 +207,19 @@ func TestTranscriptsInProfileDirs(t *testing.T) {
 		t.Fatalf("reported to the hub: %v", reported)
 	}
 	// The pid's own directory decides where its sessions file is.
-	if f := n.claudeSessionFile(4242); f != filepath.Join(profile, "sessions", "4242.json") {
+	if f := n.claudeDirsOwner().SessionFile(4242); f != filepath.Join(profile, "sessions", "4242.json") {
 		t.Fatalf("sessions file %q", f)
 	}
 }
 
 func TestKnownDirsWithoutRunningClaude(t *testing.T) {
 	n, profile := claudeHome(t)
-	n.cdirs.scan = func() map[int]procEnv { return nil }
+	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 	if n.transcriptPath("bbbbbbbb-0000-0000-0000-000000000002") != "" {
 		t.Fatal("an unknown profile cannot be found")
 	}
-	n.paths = map[string]string{}
-	n.setKnownClaudeDirs([]string{"~/" + mustRel(t, n.home, profile)})
+	n.localTranscripts.Paths().Replace(map[string]string{}, nil)
+	testSetKnown(n, []string{"~/" + mustRel(t, n.home, profile)})
 	if n.transcriptPath("bbbbbbbb-0000-0000-0000-000000000002") == "" {
 		t.Fatal("a directory from the hub (config or remembered) is searched")
 	}
@@ -255,7 +256,7 @@ func TestSettingsWrittenToEveryDir(t *testing.T) {
 		}
 	}
 	// The page shows the directory the running claudes use.
-	if p := n.claudeSettingsPath(); p != filepath.Join(profile, "settings.json") {
+	if p := claude.ResolveSettingsFile(n.claudeDirsOwner().PrimaryDir()); p != filepath.Join(profile, "settings.json") {
 		real, _ := filepath.EvalSymlinks(filepath.Join(profile, "settings.json"))
 		if p != real {
 			t.Fatalf("settings shown from %q", p)
@@ -268,7 +269,7 @@ func TestSettingsWrittenToEveryDir(t *testing.T) {
 // "updated" time from before the move (2026-10-31, 45 sessions on one machine) — and listed an offline one twice.
 func TestTheNewestCopyOfATranscriptWins(t *testing.T) {
 	n, profile := claudeHome(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	const id = "cccccccc-0000-0000-0000-000000000003"
 	line := func(text string) string {
 		return `{"type":"user","uuid":"u1","timestamp":"2026-10-30T10:00:00Z","cwd":"/src/app","message":{"role":"user","content":"` + text + `"}}` + "\n" +
@@ -297,7 +298,7 @@ func TestTheNewestCopyOfATranscriptWins(t *testing.T) {
 	// The profile's copy goes quiet and the other is written again: looked for again, it is found.
 	_ = os.Chtimes(cur, time.Now().Add(-time.Hour), time.Now().Add(-time.Hour))
 	_ = os.Chtimes(old, time.Now(), time.Now())
-	n.pathsAt[id] = time.Now().Add(-time.Minute)
+	n.localTranscripts.Paths().SetTimestamp(id, time.Now().Add(-time.Minute))
 	if p := n.transcriptPath(id); p != old {
 		t.Fatalf("after the move back: %s", p)
 	}
@@ -313,13 +314,15 @@ func TestBlockedDirsAreLeftOut(t *testing.T) {
 	p := filepath.Join(bot, "projects", "-src-bot")
 	_ = os.MkdirAll(p, 0o700)
 	_ = os.WriteFile(filepath.Join(p, botID+".jsonl"), []byte("{}\n"), 0o600)
-	n.cdirs.scan = func() map[int]procEnv { return map[int]procEnv{4242: {ConfigDir: profile}, 4343: {ConfigDir: bot}} }
+	testSetScan(n, func() map[int]claude.ProcEnv {
+		return map[int]claude.ProcEnv{4242: {ConfigDir: profile}, 4343: {ConfigDir: bot}}
+	})
 	var reports [][]string
-	n.cdirs.report = func(d []string) { reports = append(reports, d) }
-	n.setBlockedClaudeDirs([]string{"~/.automation/*"})
-	n.setKnownClaudeDirs([]string{bot}) // remembered by an older hub: blocked all the same
+	testReport(n, func(d []string) { reports = append(reports, d) })
+	testSetBlocked(n, []string{"~/.automation/*"})
+	testSetKnown(n, []string{bot}) // remembered by an older hub: blocked all the same
 
-	dirs := n.claudeConfigDirs()
+	dirs := n.claudeDirsOwner().ConfigDirs()
 	if slices.Contains(dirs, bot) || !slices.Contains(dirs, profile) {
 		t.Fatalf("config dirs %v", dirs)
 	}
@@ -330,14 +333,14 @@ func TestBlockedDirsAreLeftOut(t *testing.T) {
 		t.Fatalf("reported %v", reports)
 	}
 	// Another scan, the same claudes: nothing new to report.
-	n.cdirs.scanned = time.Time{}
-	n.claudeConfigDirs()
+
+	n.claudeDirsOwner().ConfigDirs()
 	if len(reports) != 1 {
 		t.Fatalf("reported again: %v", reports)
 	}
 
-	n.setBlockedClaudeDirs(nil)
-	if !slices.Contains(n.claudeConfigDirs(), bot) || n.transcriptPath(botID) == "" {
+	testSetBlocked(n, nil)
+	if !slices.Contains(n.claudeDirsOwner().ConfigDirs(), bot) || n.transcriptPath(botID) == "" {
 		t.Fatal("unblocked, the directory is searched again")
 	}
 	if len(reports) != 2 || !slices.Contains(reports[1], bot) {
@@ -347,8 +350,8 @@ func TestBlockedDirsAreLeftOut(t *testing.T) {
 
 func TestDefaultDirIsNeverBlocked(t *testing.T) {
 	n, _ := claudeHome(t)
-	n.setBlockedClaudeDirs([]string{"~/.claude", "~/.config/cc/*"})
-	if dirs := n.claudeConfigDirs(); len(dirs) != 1 || dirs[0] != filepath.Join(n.home, ".claude") {
+	testSetBlocked(n, []string{"~/.claude", "~/.config/cc/*"})
+	if dirs := n.claudeDirsOwner().ConfigDirs(); len(dirs) != 1 || dirs[0] != filepath.Join(n.home, ".claude") {
 		t.Fatalf("dirs %v", dirs)
 	}
 }
@@ -356,11 +359,11 @@ func TestDefaultDirIsNeverBlocked(t *testing.T) {
 // claude.dirs.list shows every directory, the blocked ones marked, with their sessions and running claudes.
 func TestListClaudeDirs(t *testing.T) {
 	n, profile := claudeHome(t)
-	n.setBlockedClaudeDirs([]string{"~/.config/cc/*"})
-	if slices.Contains(n.claudeConfigDirs(), profile) {
+	testSetBlocked(n, []string{"~/.config/cc/*"})
+	if slices.Contains(n.claudeDirsOwner().ConfigDirs(), profile) {
 		t.Fatal("blocked directory still searched")
 	}
-	dirs := n.listClaudeDirs()
+	dirs := n.claudeDirsOwner().ListDirs()
 	if len(dirs) != 2 || !dirs[0].Default || dirs[0].Blocked || dirs[1].Path != profile || !dirs[1].Blocked || dirs[1].Running != 1 || dirs[1].Sessions != 1 {
 		t.Fatalf("dirs %+v", dirs)
 	}
@@ -368,14 +371,14 @@ func TestListClaudeDirs(t *testing.T) {
 
 func TestCwdBlocked(t *testing.T) {
 	n, _ := claudeHome(t)
-	n.setBlockedClaudeDirs([]string{"*has_workspaces*", "/opt/ignored"})
-	if !n.cwdBlocked("/data00/home/user/has_workspaces/session-1/workdir") {
+	testSetBlocked(n, []string{"*has_workspaces*", "/opt/ignored"})
+	if !n.claudeDirsOwner().CwdBlocked("/data00/home/user/has_workspaces/session-1/workdir") {
 		t.Fatal("has_workspaces cwd should be blocked")
 	}
-	if !n.cwdBlocked("/opt/ignored/sub") {
+	if !n.claudeDirsOwner().CwdBlocked("/opt/ignored/sub") {
 		t.Fatal("/opt/ignored/sub should be blocked")
 	}
-	if n.cwdBlocked("/data00/home/user/projects/my-repo") {
+	if n.claudeDirsOwner().CwdBlocked("/data00/home/user/projects/my-repo") {
 		t.Fatal("normal repo should not be blocked")
 	}
 }
@@ -384,7 +387,8 @@ func TestCwdBlocked(t *testing.T) {
 // open, so the session page and agent_read kept showing the old conversation while Claude wrote the new one.
 func TestAResumedCopyInAnotherProjectIsFollowed(t *testing.T) {
 	n, _ := claudeHome(t)
-	n.files, n.pathsAt = map[string]*transcript.File{}, map[string]time.Time{}
+	n.localTranscripts.Files().Clear()
+	n.localTranscripts.Paths().Clear()
 	const id = "eeeeeeee-0000-0000-0000-000000000005"
 	lines := func(uuid, text string) string {
 		return `{"type":"user","uuid":"` + uuid + `u","timestamp":"2026-10-30T10:00:00Z","cwd":"/src/app","message":{"role":"user","content":"` + text + `"}}` + "\n" +
@@ -407,7 +411,7 @@ func TestAResumedCopyInAnotherProjectIsFollowed(t *testing.T) {
 	// Copied to the other project, resumed there and answered; the old copy stays on disk, untouched.
 	_ = os.WriteFile(cur, []byte(lines("1", "before")+lines("2", "after")), 0o600)
 	_ = os.Chtimes(old, time.Now().Add(-time.Hour), time.Now().Add(-time.Hour))
-	n.pathsAt[id] = time.Now().Add(-time.Minute)
+	n.localTranscripts.Paths().SetTimestamp(id, time.Now().Add(-time.Minute))
 
 	g, err := n.file(id)
 	if err != nil {

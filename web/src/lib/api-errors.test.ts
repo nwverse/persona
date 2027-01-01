@@ -6,9 +6,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  ACCOUNT_RESTRICTED_CODE,
   CONTEXT_TOO_LONG_CODE,
   MEDIA_BUDGET_CODE,
   RUNTIME_STEP_DESYNC_CODE,
+  accountRestrictedError,
   compactResendKind,
   contextTooLongError,
   inlineMediaBudgetError,
@@ -250,6 +252,35 @@ describe("model error request IDs", () => {
   });
 });
 
+describe("response identifiers in model errors (#51909)", () => {
+  it.each([
+    ['503 {"error":{"message":"unavailable"},"trace":{"request_id":"req_TRACE000","session_id":"trace-only"}}', undefined, undefined],
+    ['503 {"request":{"request_id":"req_ECHO0000"},"request_id":"req_CURRENT1"}', "req_CURRENT1", undefined],
+    ['503 {"request_id":"req_FIRST000","error":{"request_id":"req_OTHER000"}}', undefined, undefined],
+    ['503 {"request_id":"req_CUT00000","trace":', undefined, undefined],
+    ['{"status":503,"requestId":"req_CURRENT1","session_id":"current"}', "req_CURRENT1", "current"],
+    ['503 {"request_id":"req_FIRST000","requestId":"req_OTHER000","session_id":"current"}', undefined, "current"],
+    ['503 {"error":{"message":"Req req_ECHO0000 Session echoed","request_id":"req_CURRENT1","session_id":"current"}}', "req_CURRENT1", "current"],
+    ['503 {"request_id":"req_CURRENT1","session_id":"first-session","error":{"request_id":"req_CURRENT1","session_id":"other-session"}}', "req_CURRENT1", undefined],
+    ['503 [{"request_id":"req_TRACE000"}]', undefined, undefined],
+    ['503 {"request_id":"req_CURRENT1 extra","session_id":["trace-only"]}', undefined, undefined],
+    ["503 upstream error: Req 202610302115A1B2C3D4E5F6 Session sample:123", "202610302115A1B2C3D4E5F6", "sample:123"],
+  ] as const)("keeps the original details and attributes only unambiguous IDs for %s", (body, requestId, session) => {
+    const answer = `API Error: ${body}`;
+    const expected = { status: 503, transient: true, requestId, session };
+    expect.soft(parseAPIError(answer)).toMatchObject({ ...expected, raw: answer });
+    expect.soft(parseRetryAPIError(body)).toMatchObject({ ...expected, raw: body });
+  });
+
+  it("keeps interrupted streams distinct from final answers even with a trace ID", () => {
+    const body = '{"error":{"message":"unexpected EOF","trace":{"request_id":"req_TRACE000"}}}';
+    expect(parseAPIError(`API Error: ${body}`)).toMatchObject({ requestId: undefined, reason: t("lib-api-errors.failed") });
+    expect(parseRetryAPIError(body)).toMatchObject({
+      requestId: undefined, reason: t("lib-api-errors.connection_dropped"), transient: true, raw: body,
+    });
+  });
+});
+
 describe("compactResendKind", () => {
   it("names context_too_long from either the line code or the session code", () => {
     expect(compactResendKind(CONTEXT_TOO_LONG_CODE, undefined)).toBe(CONTEXT_TOO_LONG_CODE);
@@ -459,5 +490,214 @@ describe("a safeguards refusal", () => {
     const { refusals, others } = JSON.parse(readFileSync(at, "utf8")) as { refusals: string[]; others: string[] };
     expect(refusals.filter((s) => !safeguardsError(s))).toEqual([]);
     expect(others.filter((s) => safeguardsError(s))).toEqual([]);
+  });
+
+  it("classifies Gemini prohibited content guidelines 400 as safeguards rather than a generic bad request", () => {
+    const raw = "API Error: 400 Request blocked due to prohibited content guidelines. Please modify your input and retry.";
+    for (const info of [parseAPIError(raw), parseRetryAPIError(raw.slice("API Error: ".length))]) {
+      expect(info).not.toBeNull();
+      expect(info!.status).toBe(400);
+      expect(info!.code).toBe("safeguards");
+      expect(info!.transient).toBe(false);
+      expect(retryable(info!)).toBe(false);
+      expect(info!.reason).toBe(t("lib-api-errors.safeguards"));
+      expect(info!.requestId).toBeUndefined();
+    }
+
+    const generic400 = parseAPIError("API Error: 400 Invalid parameter: temperature")!;
+    expect(generic400.status).toBe(400);
+    expect(generic400.code).toBeUndefined();
+    expect(generic400.reason).toBe(t("lib-api-errors.bad_request"));
+  });
+});
+
+describe("embedded HTTP status extraction and provider error classification (#50766)", () => {
+  it("parses the real Volcengine Ark RPM rate-limit error with embedded (429), request ID, and folds with leading-429 retries", () => {
+    const ark =
+      "API Error: Request rejected (429) · The Requests Per Minute (RPM) limit of the associated endpoint for your account has been exceeded. Request id: 021798657328029b538a17431386f9d946dfdd644798a02e63b33";
+    const info = parseAPIError(ark)!;
+    expect(info).not.toBeNull();
+    expect(info.status).toBe(429);
+    expect(info.reason).toBe(t("lib-api-errors.rate_limited"));
+    expect(info.transient).toBe(true);
+    expect(retryable(info)).toBe(true);
+    expect(info.requestId).toBe("021798657328029b538a17431386f9d946dfdd644798a02e63b33");
+    // Same status + reason as a leading-429 retry error so adjacent retries fold cleanly.
+    const prior = parseAPIError('API Error: 429 {"error":{"code":"RateLimitExceeded"}}')!;
+    expect(info.status).toBe(prior.status);
+    expect(info.reason).toBe(prior.reason);
+  });
+
+  it.each([
+    ["API Error: Request rejected (429) · slow down", 429, "lib-api-errors.rate_limited", true],
+    ["API Error: RESOURCE_EXHAUSTED (code 429): Quota exceeded", 429, "lib-api-errors.rate_limited", true],
+    ["API Error: transport error (InvalidArgument, HTTP 400): Request contains an invalid argument.", 400, "lib-api-errors.bad_request", false],
+    ["API Error: upstream returned HTTP 502 Bad Gateway", 502, "lib-api-errors.unavailable", true],
+    ["API Error: HTTP/1.1 502 Bad Gateway", 502, "lib-api-errors.unavailable", true],
+    ["API Error: Request failed with status code 503", 503, "lib-api-errors.unavailable", true],
+    ["API Error: upstream (code: 429, retryable)", 429, "lib-api-errors.rate_limited", true],
+    ["API Error: upstream status: 503 Service Unavailable", 503, "lib-api-errors.unavailable", true],
+    ["API Error: gateway status=429 retry later", 429, "lib-api-errors.rate_limited", true],
+    ["API Error: error 500 internal failure", 500, "lib-api-errors.unavailable", true],
+    ['API Error: {"code":429,"message":"TooManyRequests"}', 429, "lib-api-errors.rate_limited", true],
+    ['API Error: {"status":"503","message":"temporarily unavailable"}', 503, "lib-api-errors.unavailable", true],
+    ["API Error: upstream failed with (529)", 529, "lib-api-errors.overloaded", true],
+    ["API Error: HTTP 408 Request Timeout", 408, "lib-api-errors.timeout", true],
+    ["API Error: HTTP 504 Gateway Timeout", 504, "lib-api-errors.timeout", true],
+    ["API Error: stream_id=403; HTTP 429 Too Many Requests", 429, "lib-api-errors.rate_limited", true],
+  ] as const)("extracts embedded status and classifies %j", (raw, expectedStatus, key, expectedTransient) => {
+    const info = parseAPIError(raw)!;
+    expect(info).not.toBeNull();
+    expect(info.status).toBe(expectedStatus);
+    expect(info.reason).toBe(t(key));
+    expect(info.transient).toBe(expectedTransient);
+  });
+
+  it.each([
+    "API Error: dial tcp 127.0.0.1:429 failed",
+    "API Error: runner.go:503 panicked",
+    "API Error: failed at 12:04:05.529 in /tmp/job-429/log",
+    "API Error: stream_id=403 reset by peer",
+    "API Error: stream ID 429; INTERNAL_ERROR",
+    'API Error: {"stream_id":403,"message":"cancelled"}',
+    "API Error: image exceeds (400 pixels) or 2000 pixels",
+    "API Error: payload 500 bytes exceeded",
+    "API Error: processed 500 tokens before stop",
+    "API Error: Request id: 429001234567890",
+    "API Error: limit 1000000 reached (500 ms)",
+  ])("does not fabricate a status code from ports, timestamps, paths, stream IDs, counts, or request IDs: %j", (raw) => {
+    const info = parseAPIError(raw)!;
+    expect(info).not.toBeNull();
+    expect(info.status).toBeUndefined();
+  });
+
+  it.each([
+    ["API Error: The Requests Per Minute (RPM) limit has been exceeded", "lib-api-errors.rate_limited", true],
+    ["API Error: The Tokens Per Minute (TPM) limit for your account has been exceeded", "lib-api-errors.rate_limited", true],
+    ["API Error: TooManyRequests from upstream", "lib-api-errors.rate_limited", true],
+    ["API Error: Too many requests, please slow down", "lib-api-errors.rate_limited", true],
+    ["API Error: RateLimitExceeded for endpoint", "lib-api-errors.rate_limited", true],
+    ["API Error: QPS limit reached for model", "lib-api-errors.rate_limited", true],
+    ["API Error: Request throttled by gateway", "lib-api-errors.rate_limited", true],
+    ["API Error: insufficient_quota on upstream account", "lib-api-errors.rate_limited", true],
+    ["API Error: quota_exhausted for this key", "lib-api-errors.rate_limited", true],
+    ["API Error: service is currently at capacity", "lib-api-errors.overloaded", true],
+    ["API Error: No capacity available for model", "lib-api-errors.overloaded", true],
+    ["API Error: capacity is temporarily unavailable", "lib-api-errors.overloaded", true],
+    ["API Error: context deadline exceeded", "lib-api-errors.timeout", true],
+    ["API Error: fetch failed (ECONNREFUSED)", "lib-api-errors.no_connection", true],
+    ["API Error: socket hang up", "lib-api-errors.no_connection", true],
+    ["API Error: read ECONNRESET", "lib-api-errors.no_connection", true],
+    ["API Error: Bad Gateway from edge proxy", "lib-api-errors.unavailable", true],
+    ["API Error: Service Unavailable right now", "lib-api-errors.unavailable", true],
+    ["API Error: Unauthorized access to endpoint", "lib-api-errors.login_expired", false],
+    ["API Error: API key expired, please rotate", "lib-api-errors.bad_key", false],
+    ["API Error: model_not_found: unknown deployment", "lib-api-errors.bad_model", false],
+    ["API Error: The requested model does not exist", "lib-api-errors.bad_model", false],
+  ] as const)("classifies provider error wording without requiring a numeric status: %j", (raw, key, expectedTransient) => {
+    const info = parseAPIError(raw)!;
+    expect(info).not.toBeNull();
+    expect(info.reason).toBe(t(key));
+    expect(info.transient).toBe(expectedTransient);
+  });
+
+  it("keeps Antigravity quota priority over generic 429 rate-limit wording", () => {
+    const raw = "API Error: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 30m.";
+    const info = parseAPIError(raw)!;
+    expect(info.status).toBe(429);
+    expect(info.reason).toBe(t("lib-usage-limit.short"));
+    expect(info.transient).toBe(false);
+  });
+});
+
+describe("explicit account restrictions wrapped in 429 or 503 (#51866)", () => {
+  it.each([
+    ['API Error: 429 {"error":{"type":"account_suspended"}}', 429],
+    ['API Error: 503 {"error":{"code":"account_disabled"}}', 503],
+    ['API Error: 429 {"type":"error","error":{"type":"account_suspended","message":"Suspended"}}', 429],
+    ['API Error: 503 {"error":{"code":503,"status":"UNAVAILABLE","details":[{"reason":"CONSUMER_SUSPENDED"}]}}', 503],
+    ['API Error: 429 {"error":{"code":"ACCOUNT-DISABLED"}} · Request id: req_12345678', 429],
+    ['API Error: ⚠ RESOURCE_EXHAUSTED (code 429): {"error":{"type":"account_suspended"}}', 429],
+    ['API Error: ⚠ UNAVAILABLE (code 503): {"error":{"code":"account_disabled"}}', 503],
+    ['⚠ RESOURCE_EXHAUSTED (code 429): {"error":{"type":"account_suspended"}}', 429],
+    ['⚠ UNAVAILABLE (code 503): {"error":{"code":"account_disabled"}}', 503],
+    ['RESOURCE_EXHAUSTED (code 429): {"error":{"type":"account_suspended"}}', 429],
+    ['UNAVAILABLE (code 503): {"error":{"code":"account_disabled"}}', 503],
+  ] as const)("marks %s as non-transient account_restricted", (raw, expectedStatus) => {
+    const retryInput = raw.startsWith("API Error: ") ? raw.slice("API Error: ".length) : raw;
+    for (const info of [parseAPIError(raw), parseRetryAPIError(retryInput)]) {
+      expect(info).not.toBeNull();
+      expect(info!.status).toBe(expectedStatus);
+      expect(info!.code).toBe(ACCOUNT_RESTRICTED_CODE);
+      expect(info!.transient).toBe(false);
+      expect(retryable(info!)).toBe(false);
+      expect(info!.reason).toBe(t("lib-api-errors.account_restricted"));
+    }
+  });
+
+  it("localizes account_restricted distinctly from auth expiry and rate limits", async () => {
+    for (const [locale, expected] of [
+      ["en", "This account is suspended or disabled"],
+      ["zh-Hans", "该账号已被停用或受限"],
+      ["ja", "このアカウントは停止または無効化されています"],
+    ] as const) {
+      await initI18n(locale);
+      const info = parseAPIError('API Error: 429 {"error":{"type":"account_suspended"}}')!;
+      expect(info.reason).toBe(expected);
+      expect(info.reason).not.toBe(t("lib-api-errors.bad_key"));
+      expect(info.reason).not.toBe(t("lib-api-errors.login_expired"));
+      expect(info.reason).not.toBe(t("lib-api-errors.rate_limited"));
+      expect(info.reason).not.toBe(t("lib-api-errors.safeguards"));
+    }
+    await initI18n("zh-Hans");
+  });
+
+  it("preserves ordinary 429/503 recovery, auth expiry, refusal, and never matches prose or tool output", () => {
+    const rateLimit = parseAPIError("API Error: 429 Too Many Requests")!;
+    expect(rateLimit.transient).toBe(true);
+    expect(retryable(rateLimit)).toBe(true);
+    expect(rateLimit.code).toBeUndefined();
+
+    const rateLimitWithProse = parseAPIError('API Error: 429 {"error":{"type":"rate_limit_error","message":"see docs about account_suspended"}}')!;
+    expect(rateLimitWithProse.transient).toBe(true);
+    expect(rateLimitWithProse.code).toBeUndefined();
+
+    const temp503 = parseAPIError("API Error: 503 temporarily unavailable")!;
+    expect(temp503.transient).toBe(true);
+    expect(retryable(temp503)).toBe(true);
+    expect(temp503.code).toBeUndefined();
+
+    const cliTemp503 = parseAPIError("API Error: ⚠ UNAVAILABLE (code 503): temporarily unavailable")!;
+    expect(cliTemp503.status).toBe(503);
+    expect(cliTemp503.transient).toBe(true);
+    expect(retryable(cliTemp503)).toBe(true);
+    expect(cliTemp503.code).toBeUndefined();
+
+    const authExpired = parseAPIError("API Error: 401 OAuth token has expired")!;
+    expect(authExpired.code).toBe("auth_failed");
+    expect(authExpired.transient).toBe(false);
+
+    const refusal = parseAPIError("API Error: 400 Request blocked due to prohibited content guidelines.")!;
+    expect(refusal.code).toBe("safeguards");
+    expect(refusal.transient).toBe(false);
+
+    for (const nonEnvelope of [
+      "The fixture checked account_suspended and account_disabled.",
+      'I read API Error: 429 {"error":{"type":"account_suspended"}} from the test log.',
+      'grep: test.json:1: {"error":{"code":"account_disabled"}}',
+      'Status report: {"status":"ok","code":"account_disabled"}',
+      'Error handling: {"code":"account_disabled"}',
+      'Error: I ran grep {"error":{"code":"account_disabled"}}',
+      'INFO: {"status":"ok","code":"account_disabled"}',
+      '⚠ Careful: {"error":{"code":"account_disabled"}}',
+      '{"status":"ok","code":"account_disabled"}',
+      '{"note":"account_suspended"}',
+    ]) {
+      expect(accountRestrictedError(nonEnvelope)).toBe(false);
+      expect(parseAPIError(nonEnvelope)).toBeNull();
+      const viaRetry = parseRetryAPIError(nonEnvelope);
+      expect(viaRetry?.code).not.toBe(ACCOUNT_RESTRICTED_CODE);
+      expect(viaRetry?.transient).not.toBe(false);
+    }
   });
 });

@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -341,7 +342,7 @@ func TestComposingAntiResurrectionClaimWithdrawnAndReconcile(t *testing.T) {
 		IdempotencyToken: "outbound:orphan:" + orphanIx.ID,
 	}
 	var aborted []string
-	c.ReconcileInterruptedWithAbort(ctx, func(_ context.Context, ix proto.Interaction) {
+	c.reconcileInterruptedWithAbort(ctx, func(_ context.Context, ix proto.Interaction) {
 		aborted = append(aborted, ix.ID)
 	})
 	if st.rows[liveIx.ID].State != db.PreparedApprovalComposing {
@@ -570,11 +571,13 @@ func TestWithdrawMessageSendSettledTimeoutAndDBErrorPropagation(t *testing.T) {
 		MachineID: "m1", SessionID: "s1", LogicalMachine: "m1", LogicalSession: "s1",
 		State: db.PreparedApprovalExecuting,
 	}
-	// P1-8: Slow blocking Allow (unclosed wait channel) returns execution_in_progress promptly!
-	neverClosed := make(chan struct{})
-	out, err := c.WithdrawMessageSend(ctx, ix.ID, "m1", "s1", "obsolete", nil, &ix, nil, func() (string, proto.Interaction, bool, <-chan struct{}, func(), func()) {
-		return "settled", ix, true, neverClosed, nil, nil
-	}, nil, nil)
+	// P1-8: an Allow that is still being carried out returns execution_in_progress promptly.
+	p := &flowPort{Base: h, durable: c}
+	card := p.register(ix, cardbook.NewPrepared(ctx, approvalops.Operation{}, false))
+	if res := p.cards.Decide(ctx, card, allow(), cardbook.NewAnswerer("", anyCard), nil); res.Deciding() != cardbook.DecideWon {
+		t.Fatal("the approval was not claimed")
+	}
+	out, err := c.WithdrawMessageSend(ctx, ix.ID, "m1", "s1", "obsolete", nil, &ix, nil, p, nil)
 	if err != nil {
 		t.Fatalf("WithdrawMessageSend(settled timeout): %v", err)
 	}
@@ -585,15 +588,9 @@ func TestWithdrawMessageSendSettledTimeoutAndDBErrorPropagation(t *testing.T) {
 	}
 
 	// P1-8: GetLifecycle DB error during settled classification is propagated (never downgraded to cancelled).
-	closedWait := make(chan struct{})
-	close(closedWait)
+	p.cards.Deliver(card, proto.Resolution{})
 	dbBoom := errors.New("postgres read timeout")
-	callCount := 0
-	outErr, err := c.WithdrawMessageSend(ctx, ix.ID, "m1", "s1", "obsolete", nil, &ix, nil, func() (string, proto.Interaction, bool, <-chan struct{}, func(), func()) {
-		callCount++
-		st.getLCErr = dbBoom
-		return "settled", ix, true, closedWait, nil, nil
-	}, nil, nil)
+	outErr, err := c.WithdrawMessageSend(ctx, ix.ID, "m1", "s1", "obsolete", nil, &ix, nil, cardsReadPort{p, func() { st.getLCErr = dbBoom }}, nil)
 	if !errors.Is(err, dbBoom) {
 		t.Fatalf("WithdrawMessageSend(DB error) = (out=%q, err=%v), want %v", outErr, err, dbBoom)
 	}
@@ -605,6 +602,14 @@ func TestWithdrawMessageSendSettledTimeoutAndDBErrorPropagation(t *testing.T) {
 		t.Fatalf("ClassifyEndedMessageSend(InteractionRecord error) = %v, want %v", err, dbBoom)
 	}
 }
+
+// cardsReadPort runs read as the flow turns to the cards.
+type cardsReadPort struct {
+	*flowPort
+	read func()
+}
+
+func (p cardsReadPort) Cards() *cardbook.Book { p.read(); return p.flowPort.Cards() }
 
 type checkedReserveStubStore struct {
 	*lifecycleMemStore
@@ -845,7 +850,7 @@ func TestFinalizeUnrestoredAndRetainWaitingAbortWithdrawnJournal(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 
 	// (a) Crash right after WithdrawPreparedApproval CAS before approvalJournalAborted:
-	// FinalizeUnrestored (and FinalizeUnrestoredWithAbort) must finalize the interaction with
+	// FinalizeUnrestored (and finalizeUnrestoredWithAbort) must finalize the interaction with
 	// EndedByWithdrawn, finish route, TellResolved, and abort the surviving journal entry cleanly
 	// WITHOUT calling FinishJournal with generic restart-cancellation text.
 	h := newFakeHost(t)
@@ -897,7 +902,7 @@ func TestFinalizeUnrestoredAndRetainWaitingAbortWithdrawnJournal(t *testing.T) {
 	}
 
 	// (b) Restart order where recoverApprovalJournals runs BEFORE restoreInteractions:
-	// RetainWaitingWithAbort must abort the surviving journal entry and finalize the withdrawn card
+	// retainWaitingWithAbort must abort the surviving journal entry and finalize the withdrawn card
 	// so RestartTerminalize cannot emit generic restart-cancellation text.
 	h2 := newFakeHost(t)
 	st2 := newLifecycleMemStore()
@@ -918,22 +923,22 @@ func TestFinalizeUnrestoredAndRetainWaitingAbortWithdrawnJournal(t *testing.T) {
 	}
 	entry := jb2.List()[0]
 	abortedID := ""
-	keep2, err := c2.RetainWaitingWithAbort(ctx, entry, func() bool { return false }, func(actx context.Context, aix proto.Interaction) {
+	keep2, err := c2.retainWaitingWithAbort(ctx, entry, func() bool { return false }, func(actx context.Context, aix proto.Interaction) {
 		abortedID = aix.ID
 		_ = jb2.Aborted(actx, st2, aix)
 	})
 	if err != nil || keep2 {
-		t.Fatalf("RetainWaitingWithAbort = (keep=%v, err=%v), want (false, nil)", keep2, err)
+		t.Fatalf("retainWaitingWithAbort = (keep=%v, err=%v), want (false, nil)", keep2, err)
 	}
 	if abortedID != ix2.ID || len(jb2.List()) != 0 {
-		t.Fatalf("RetainWaitingWithAbort did not abort journal: abortedID=%q list=%+v", abortedID, jb2.List())
+		t.Fatalf("retainWaitingWithAbort did not abort journal: abortedID=%q list=%+v", abortedID, jb2.List())
 	}
 	wantAsked2 := []string{"end ix_crash_withdrawn_2 cancelled by withdrawn", "resolved ix_crash_withdrawn_2"}
 	if !slices.Equal(h2.asked, wantAsked2) {
-		t.Fatalf("RetainWaitingWithAbort asked = %q, want %q", h2.asked, wantAsked2)
+		t.Fatalf("retainWaitingWithAbort asked = %q, want %q", h2.asked, wantAsked2)
 	}
 	if !slices.Equal(st2.finishedRoutes, []string{ix2.ID}) {
-		t.Fatalf("RetainWaitingWithAbort finishedRoutes = %q, want [%s]", st2.finishedRoutes, ix2.ID)
+		t.Fatalf("retainWaitingWithAbort finishedRoutes = %q, want [%s]", st2.finishedRoutes, ix2.ID)
 	}
 }
 
@@ -973,7 +978,7 @@ func TestWithdrawnRecoveryTransientWriteFailureKeepsJournalRetryable(t *testing.
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	dbDown := errors.New("transient pg write failure")
 
-	// (a) RetainWaitingWithAbort: transient FinishInteractionOccurrence failure keeps the
+	// (a) retainWaitingWithAbort: transient FinishInteractionOccurrence failure keeps the
 	// journal entry intact (NOT aborted), leaves route/TellResolved/cardNotice untouched,
 	// and returns an error so recoverApprovalJournals retries cleanly; retry after recovery succeeds.
 	h := newFakeHost(t)
@@ -1001,12 +1006,12 @@ func TestWithdrawnRecoveryTransientWriteFailureKeepsJournalRetryable(t *testing.
 	entry := jb.List()[0]
 
 	aborted := 0
-	keep, err := c.RetainWaitingWithAbort(ctx, entry, func() bool { return false }, func(actx context.Context, aix proto.Interaction) {
+	keep, err := c.retainWaitingWithAbort(ctx, entry, func() bool { return false }, func(actx context.Context, aix proto.Interaction) {
 		aborted++
 		_ = jb.Aborted(actx, st, aix)
 	})
 	if !errors.Is(err, dbDown) || keep {
-		t.Fatalf("RetainWaitingWithAbort(transient err) = (keep=%v, err=%v), want (false, dbDown)", keep, err)
+		t.Fatalf("retainWaitingWithAbort(transient err) = (keep=%v, err=%v), want (false, dbDown)", keep, err)
 	}
 	if aborted != 0 || len(jb.List()) != 1 {
 		t.Fatalf("journal was aborted on transient write error: aborted=%d list=%+v", aborted, jb.List())
@@ -1023,21 +1028,21 @@ func TestWithdrawnRecoveryTransientWriteFailureKeepsJournalRetryable(t *testing.
 
 	// Transient InteractionRecord read failure also returns err without aborting journal.
 	st.getRecErr = dbDown
-	if keep, err := c.RetainWaitingWithAbort(ctx, entry, func() bool { return false }, func(context.Context, proto.Interaction) {
+	if keep, err := c.retainWaitingWithAbort(ctx, entry, func() bool { return false }, func(context.Context, proto.Interaction) {
 		aborted++
 	}); !errors.Is(err, dbDown) || keep || aborted != 0 {
-		t.Fatalf("RetainWaitingWithAbort(read err) = (keep=%v, err=%v, aborted=%d), want (false, dbDown, 0)", keep, err, aborted)
+		t.Fatalf("retainWaitingWithAbort(read err) = (keep=%v, err=%v, aborted=%d), want (false, dbDown, 0)", keep, err, aborted)
 	}
 	st.getRecErr = nil
 
-	// Once DB recovers, retrying RetainWaitingWithAbort finalizes, aborts journal, closes route, and notifies.
+	// Once DB recovers, retrying retainWaitingWithAbort finalizes, aborts journal, closes route, and notifies.
 	st.finishErr = nil
-	keep, err = c.RetainWaitingWithAbort(ctx, entry, func() bool { return false }, func(actx context.Context, aix proto.Interaction) {
+	keep, err = c.retainWaitingWithAbort(ctx, entry, func() bool { return false }, func(actx context.Context, aix proto.Interaction) {
 		aborted++
 		_ = jb.Aborted(actx, st, aix)
 	})
 	if err != nil || keep {
-		t.Fatalf("RetainWaitingWithAbort(retry) = (keep=%v, err=%v), want (false, nil)", keep, err)
+		t.Fatalf("retainWaitingWithAbort(retry) = (keep=%v, err=%v), want (false, nil)", keep, err)
 	}
 	if aborted != 1 || len(jb.List()) != 0 {
 		t.Fatalf("retry did not abort journal: aborted=%d list=%+v", aborted, jb.List())
@@ -1049,7 +1054,7 @@ func TestWithdrawnRecoveryTransientWriteFailureKeepsJournalRetryable(t *testing.
 		t.Fatalf("card notice not cleared after retry: %q", got)
 	}
 
-	// (b) FinalizeUnrestoredWithAbort: transient error (both occurrence store & RecordEndBy fallback)
+	// (b) finalizeUnrestoredWithAbort: transient error (both occurrence store & RecordEndBy fallback)
 	// keeps journal intact and returns err so restoreInteractionSnapshots retries.
 	h2 := newFakeHost(t)
 	h2.recordEndErr = dbDown
@@ -1074,24 +1079,24 @@ func TestWithdrawnRecoveryTransientWriteFailureKeepsJournalRetryable(t *testing.
 		t.Fatal(err)
 	}
 	aborted2 := 0
-	if err := c2.FinalizeUnrestoredWithAbort(ctx, ix2, snap2, db.PreparedApprovalWithdrawn, func(actx context.Context, aix proto.Interaction) {
+	if err := c2.finalizeUnrestoredWithAbort(ctx, ix2, snap2, db.PreparedApprovalWithdrawn, func(actx context.Context, aix proto.Interaction) {
 		aborted2++
 		_ = jb2.Aborted(actx, st2, aix)
 	}); !errors.Is(err, dbDown) {
-		t.Fatalf("FinalizeUnrestoredWithAbort(transient err) = %v, want dbDown", err)
+		t.Fatalf("finalizeUnrestoredWithAbort(transient err) = %v, want dbDown", err)
 	}
 	if aborted2 != 0 || len(jb2.List()) != 1 || len(st2.finishedRoutes) != 0 {
-		t.Fatalf("FinalizeUnrestoredWithAbort mutated state on error: aborted=%d jb=%+v routes=%q", aborted2, jb2.List(), st2.finishedRoutes)
+		t.Fatalf("finalizeUnrestoredWithAbort mutated state on error: aborted=%d jb=%+v routes=%q", aborted2, jb2.List(), st2.finishedRoutes)
 	}
 	h2.recordEndErr = nil
-	if err := c2.FinalizeUnrestoredWithAbort(ctx, ix2, snap2, db.PreparedApprovalWithdrawn, func(actx context.Context, aix proto.Interaction) {
+	if err := c2.finalizeUnrestoredWithAbort(ctx, ix2, snap2, db.PreparedApprovalWithdrawn, func(actx context.Context, aix proto.Interaction) {
 		aborted2++
 		_ = jb2.Aborted(actx, st2, aix)
 	}); err != nil {
-		t.Fatalf("FinalizeUnrestoredWithAbort(retry) = %v, want nil", err)
+		t.Fatalf("finalizeUnrestoredWithAbort(retry) = %v, want nil", err)
 	}
 	if aborted2 != 1 || len(jb2.List()) != 0 || !slices.Equal(st2.finishedRoutes, []string{ix2.ID}) {
-		t.Fatalf("FinalizeUnrestoredWithAbort retry post-state: aborted=%d jb=%+v routes=%q", aborted2, jb2.List(), st2.finishedRoutes)
+		t.Fatalf("finalizeUnrestoredWithAbort retry post-state: aborted=%d jb=%+v routes=%q", aborted2, jb2.List(), st2.finishedRoutes)
 	}
 
 	// (c) WithdrawNonLiveMessageSend: CAS commits 'withdrawn', transient FinishInteractionOccurrence
@@ -1185,30 +1190,30 @@ func TestWithdrawnRecoveryAndNonLivePreserveReplacedOccurrence(t *testing.T) {
 		}
 	}
 
-	// (a) RetainWaitingWithAbort
+	// (a) retainWaitingWithAbort
 	h1, st1, c1, _, _, jb1 := setupReplaced(t, "ix_rep_retain", db.PreparedApprovalWithdrawn)
 	oldEntry := jb1.List()[0]
-	keep, err := c1.RetainWaitingWithAbort(ctx, oldEntry, func() bool { return false }, func(actx context.Context, aix proto.Interaction) {
+	keep, err := c1.retainWaitingWithAbort(ctx, oldEntry, func() bool { return false }, func(actx context.Context, aix proto.Interaction) {
 		_ = jb1.Aborted(actx, st1, aix)
 	})
 	if err != nil || keep {
-		t.Fatalf("RetainWaitingWithAbort(replaced) = (keep=%v, err=%v), want (false, nil)", keep, err)
+		t.Fatalf("retainWaitingWithAbort(replaced) = (keep=%v, err=%v), want (false, nil)", keep, err)
 	}
-	verifyPreserved(t, "RetainWaitingWithAbort", h1, st1, c1, "ix_rep_retain", jb1)
+	verifyPreserved(t, "retainWaitingWithAbort", h1, st1, c1, "ix_rep_retain", jb1)
 
-	// (b) FinalizeUnrestoredWithAbort
+	// (b) finalizeUnrestoredWithAbort
 	h2, st2, c2, oldIx2, _, jb2 := setupReplaced(t, "ix_rep_unrestored", db.PreparedApprovalWithdrawn)
 	h2.journal = true
 	snap2, err := c2.ReadForRestore(ctx, st2, oldIx2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c2.FinalizeUnrestoredWithAbort(ctx, oldIx2, snap2, db.PreparedApprovalWithdrawn, func(actx context.Context, aix proto.Interaction) {
+	if err := c2.finalizeUnrestoredWithAbort(ctx, oldIx2, snap2, db.PreparedApprovalWithdrawn, func(actx context.Context, aix proto.Interaction) {
 		_ = jb2.Aborted(actx, st2, aix)
 	}); err != nil {
-		t.Fatalf("FinalizeUnrestoredWithAbort(replaced) = %v, want nil", err)
+		t.Fatalf("finalizeUnrestoredWithAbort(replaced) = %v, want nil", err)
 	}
-	verifyPreserved(t, "FinalizeUnrestoredWithAbort", h2, st2, c2, "ix_rep_unrestored", jb2)
+	verifyPreserved(t, "finalizeUnrestoredWithAbort", h2, st2, c2, "ix_rep_unrestored", jb2)
 
 	// (c) WithdrawNonLiveMessageSend
 	h3, st3, c3, _, _, jb3 := setupReplaced(t, "ix_rep_nonlive", db.PreparedApprovalPending)

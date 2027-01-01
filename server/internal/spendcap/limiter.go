@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,6 +81,7 @@ type windowState struct {
 	cacheWriteTokens int64
 	totalTokens      int64
 	estimatedCostUSD float64
+	costComp         float64
 	breached         bool
 	breachMetric     string
 	breachedAt       time.Time
@@ -114,7 +116,11 @@ type Limiter struct {
 	lastPersistAt      time.Time
 	persistTimer       *time.Timer
 	persistTimerGen    uint64
+	timerInterval      time.Duration
 	persistClosed      bool
+	leaseLost          error
+	leaseRetry         windowRetry
+	stopLeaseWait      chan struct{}
 	usageObserver      UsageObserver
 	safetyMode         assistantwire.BudgetMode
 	safetyDailyUSD     float64
@@ -201,6 +207,9 @@ func (l *Limiter) SetPolicy(p assistantwire.SpendingCapPolicy) error {
 	}
 	l.updatedAt = now
 	l.publishBreakerLocked()
+	if !dailyChanged && !monthlyChanged {
+		l.scheduleTrailingPersistLocked(now, false)
+	}
 	l.mu.Unlock()
 	if dailyChanged || monthlyChanged {
 		l.maybePersist(context.Background(), true)
@@ -460,7 +469,7 @@ func (l *Limiter) RecordAgentUsage(ctx context.Context, machine, model, agent st
 		w.cacheReadTokens += crTok
 		w.cacheWriteTokens += cwTok
 		w.totalTokens += total
-		w.estimatedCostUSD += cost
+		w.addCost(cost)
 		w.dirtyGen++
 	}
 	addTokens(&l.daily)
@@ -500,7 +509,7 @@ func (l *Limiter) recordModelLocked(now time.Time, model, source string, usage a
 		w.cacheReadTokens += crTok
 		w.cacheWriteTokens += cwTok
 		w.totalTokens += total
-		w.estimatedCostUSD += cost
+		w.addCost(cost)
 		w.dirtyGen++
 	}
 	add(&l.daily)
@@ -604,8 +613,29 @@ func (l *Limiter) refreshBreachStateLocked() {
 	refresh(&l.monthly, l.policy.Monthly)
 }
 
+func (w *windowState) addCost(delta float64) {
+	if delta <= 0 || math.IsNaN(delta) || math.IsInf(delta, 0) {
+		return
+	}
+	t := w.estimatedCostUSD + delta
+	if math.Abs(w.estimatedCostUSD) >= math.Abs(delta) {
+		w.costComp += (w.estimatedCostUSD - t) + delta
+	} else {
+		w.costComp += (delta - t) + w.estimatedCostUSD
+	}
+	w.estimatedCostUSD = t
+}
+
+func (w windowState) costUSD() float64 {
+	return w.estimatedCostUSD + w.costComp
+}
+
+func costLimitReached(used, limit float64) bool {
+	return used > 0 && limit > 0 && used >= limit*(1-1e-15)
+}
+
 func checkWindowExceeded(w *windowState, cfg assistantwire.SpendingCapWindowConfig, includeInflight bool) (string, bool) {
-	if cfg.MaxCostUSD != nil && *cfg.MaxCostUSD > 0 && w.estimatedCostUSD >= *cfg.MaxCostUSD {
+	if cfg.MaxCostUSD != nil && *cfg.MaxCostUSD > 0 && costLimitReached(w.costUSD(), *cfg.MaxCostUSD) {
 		return assistantwire.SpendingCapMetricCostUSD, true
 	}
 	if cfg.MaxTokens != nil && *cfg.MaxTokens > 0 && w.totalTokens >= *cfg.MaxTokens {
@@ -638,7 +668,7 @@ func buildExceededError(w *windowState, cfg assistantwire.SpendingCapWindowConfi
 		metric:      metric,
 		action:      cmp.Or(action, assistantwire.SpendingCapActionStop),
 		resetsAt:    w.resetsAt,
-		usedCostUSD: w.estimatedCostUSD,
+		usedCostUSD: w.costUSD(),
 		usedTokens:  w.totalTokens,
 		usedCalls:   w.calls,
 		source:      source,
@@ -662,7 +692,7 @@ func buildNotice(w *windowState, cfg assistantwire.SpendingCapWindowConfig, metr
 		ResetsAt:    w.resetsAt,
 		Metric:      metric,
 		Action:      cmp.Or(action, assistantwire.SpendingCapActionStop),
-		UsedCostUSD: w.estimatedCostUSD,
+		UsedCostUSD: w.costUSD(),
 		UsedTokens:  w.totalTokens,
 		UsedCalls:   w.calls,
 		Source:      source,
@@ -736,16 +766,57 @@ func (l *Limiter) resetWindowLocked(w *windowState, start, end time.Time) {
 	}
 }
 
+// localDateStart returns the earliest valid instant on or after the local calendar
+// date (year, month, day) in loc. When midnight falls inside a spring-forward DST
+// gap (or on a skipped date-line calendar day), Go's time.Date resolves to an instant
+// on the prior local day; advancing to ZoneBounds()'s transition end lands on the
+// exact first instant of the day (for example 01:00 on a midnight spring-forward).
+// When midnight repeats on a fall-back transition on the same calendar date
+// (for example East-of-UTC 01:00 -> 00:00), time.Date resolves to the later pass;
+// ZoneBounds() lets us step back to the first midnight pass on that date.
+func localDateStart(year int, month time.Month, day int, loc *time.Location) time.Time {
+	y, m, d := time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Date()
+	t := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	ty, tm, td := t.Date()
+	if ty != y || tm != m || td != d {
+		target := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+		got := time.Date(ty, tm, td, 0, 0, 0, 0, time.UTC)
+		start, end := t.ZoneBounds()
+		if got.Before(target) && !end.IsZero() {
+			return end.In(loc)
+		}
+		if got.After(target) && !start.IsZero() {
+			sy, sm, sd := start.In(loc).Date()
+			if !time.Date(sy, sm, sd, 0, 0, 0, 0, time.UTC).Before(target) {
+				return start.In(loc)
+			}
+		}
+		return t
+	}
+	if start, _ := t.ZoneBounds(); !start.IsZero() {
+		sy, sm, sd := start.In(loc).Date()
+		if sy == y && sm == m && sd == d {
+			prev := start.Add(-time.Nanosecond).In(loc)
+			if py, pm, pd := prev.Date(); py == y && pm == m && pd == d {
+				_, prevOff := prev.Zone()
+				_, curOff := t.Zone()
+				if earlier := t.Add(time.Duration(curOff-prevOff) * time.Second); earlier.Year() == y && earlier.Month() == m && earlier.Day() == d {
+					return earlier
+				}
+			}
+		}
+	}
+	return t
+}
+
 func dailyBounds(now time.Time, loc *time.Location) (time.Time, time.Time) {
-	t := now.In(loc)
-	start := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
-	return start, start.AddDate(0, 0, 1)
+	y, m, d := now.In(loc).Date()
+	return localDateStart(y, m, d, loc), localDateStart(y, m, d+1, loc)
 }
 
 func monthlyBounds(now time.Time, loc *time.Location) (time.Time, time.Time) {
-	t := now.In(loc)
-	start := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, loc)
-	return start, start.AddDate(0, 1, 0)
+	y, m, _ := now.In(loc).Date()
+	return localDateStart(y, m, 1, loc), localDateStart(y, m+1, 1, loc)
 }
 
 func (w windowState) snapshot() assistantwire.SpendingCapWindowUsage {
@@ -761,14 +832,13 @@ func (w windowState) snapshot() assistantwire.SpendingCapWindowUsage {
 		CacheReadTokens:  w.cacheReadTokens,
 		CacheWriteTokens: w.cacheWriteTokens,
 		TotalTokens:      w.totalTokens,
-		EstimatedCostUSD: w.estimatedCostUSD,
+		EstimatedCostUSD: w.costUSD(),
 		Breached:         w.breached,
 		BreachMetric:     w.breachMetric,
 		OwnerNotified:    w.ownerNotified,
 	}
 	if w.ownerNotifiedAt != nil {
-		ts := *w.ownerNotifiedAt
-		out.OwnerNotifiedAt = &ts
+		out.OwnerNotifiedAt = assistantwire.OptionalTimeOf(*w.ownerNotifiedAt)
 	}
 	return out
 }

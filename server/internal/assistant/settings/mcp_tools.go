@@ -4,7 +4,6 @@ import (
 	"maps"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
 // MCPToolSettings holds the effective saved preferences that affect MCP discovery.
@@ -14,18 +13,13 @@ type MCPToolSettings struct {
 	codeModeLevel                                             assistantwire.CodeModeLevel
 	machine, main, mainMachine, background, backgroundMachine string
 	leaders                                                   map[string]struct{}
-	toolStartup, toolDiscovery, skillSummary, skillItem       int
+	budgets                                                   assistantwire.ToolBudgetsView
 }
 
 // WithBudgets records the effective tool and pinned skill budget values, so a change rotates the discovery cursor.
-func (s MCPToolSettings) WithBudgets(toolStartup, toolDiscovery, skillSummary, skillItem int) MCPToolSettings {
-	s.toolStartup, s.toolDiscovery, s.skillSummary, s.skillItem = toolStartup, toolDiscovery, skillSummary, skillItem
+func (s MCPToolSettings) WithBudgets(b assistantwire.ToolBudgetsView) MCPToolSettings {
+	s.budgets = b
 	return s
-}
-
-// WithCodeMode records the assistant.code_mode projection, so toggling the switch rotates the discovery cursor.
-func (s MCPToolSettings) WithCodeMode(on bool) MCPToolSettings {
-	return s.WithCodeModeLevel(assistantwire.ResolveCodeMode("", &on))
 }
 
 // WithCodeModeLevel rotates the cursor even between two enabled levels.
@@ -35,7 +29,8 @@ func (s MCPToolSettings) WithCodeModeLevel(level assistantwire.CodeModeLevel) MC
 }
 
 // NewMCPToolSettings applies the catalog defaults and captures the roles that can affect discovery.
-func NewMCPToolSettings(toolFolding, loadAllTools, workGuide, dashboards, ownerReplyApproval *bool,
+// toolFolding and loadAllTools are already resolved by the owning tool setting segment.
+func NewMCPToolSettings(toolFolding, loadAllTools, workGuide, dashboards bool, ownerReplyApproval *bool,
 	waitUntil, externalDeploy bool, machine, main, mainMachine, background, backgroundMachine string, leaders []string) MCPToolSettings {
 	if main == "" {
 		mainMachine = ""
@@ -51,9 +46,9 @@ func NewMCPToolSettings(toolFolding, loadAllTools, workGuide, dashboards, ownerR
 	}
 	return MCPToolSettings{
 		// MCP tool folding (#23568) defaults tool_folding on for an unset switch; the change projection must use the same
-		// resolution as Service.ToolFoldingOn so the default-on -> explicit-false rollback rotates the discovery cursor.
-		toolFolding: toolfold.ToolFoldingEnabled(toolFolding), loadAllTools: BoolOn(loadAllTools), workGuide: workGuide == nil || *workGuide,
-		dashboards: BoolOn(dashboards), ownerReplyApproval: BoolOn(ownerReplyApproval),
+		// resolution as the tool segment so the default-on -> explicit-false rollback rotates the discovery cursor.
+		toolFolding: toolFolding, loadAllTools: loadAllTools, workGuide: workGuide,
+		dashboards: dashboards, ownerReplyApproval: BoolOn(ownerReplyApproval),
 		waitUntil: waitUntil, externalDeploymentWaits: waitUntil && externalDeploy,
 		codeModeLevel: assistantwire.CodeModeLevelOff,
 		machine:       machine, main: main, mainMachine: mainMachine,
@@ -67,7 +62,5 @@ func (s MCPToolSettings) Changed(next MCPToolSettings) bool {
 		s.dashboards != next.dashboards || s.ownerReplyApproval != next.ownerReplyApproval ||
 		s.waitUntil != next.waitUntil || s.externalDeploymentWaits != next.externalDeploymentWaits || s.codeModeLevel != next.codeModeLevel || s.machine != next.machine ||
 		s.main != next.main || s.mainMachine != next.mainMachine || s.background != next.background ||
-		s.backgroundMachine != next.backgroundMachine || !maps.Equal(s.leaders, next.leaders) ||
-		s.toolStartup != next.toolStartup || s.toolDiscovery != next.toolDiscovery ||
-		s.skillSummary != next.skillSummary || s.skillItem != next.skillItem
+		s.backgroundMachine != next.backgroundMachine || !maps.Equal(s.leaders, next.leaders) || s.budgets != next.budgets
 }

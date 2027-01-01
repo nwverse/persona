@@ -1,6 +1,5 @@
-// One gateway, several engines (docs/integrations/launchers.md "Several harnesses on one gateway"): the hub's launcher
-// lists say which of their launchers are one gateway's (`gateways`), so the model panel shows the gateway once, with
-// its engines × models. The hub decides what can be picked and why not; nothing here picks another engine instead.
+// A gateway and its engines (docs/integrations/launchers.md "The matrix"): the hub's launcher lists say which of their
+// launchers are one gateway's (`gateways`), so the model panel can show the gateway once, with its engines × models. The hub decides what can be picked and why not; nothing here picks another engine instead.
 import { isExecutionProviderId, parseExecutionProviderId } from "./execution-id";
 import type { PanelProvider } from "./model-panel";
 
@@ -9,12 +8,9 @@ export interface GatewayHarness {
   name: string;
   /** The launcher that runs it on this gateway; absent when none does. */
   launcher?: string;
-  state: "ready" | "off" | "unavailable" | "unknown";
+  state: "ready" | "unavailable" | "unknown";
   /** Unless ready, why it can't be picked, in the request's language. */
   reason?: string;
-  /** Settings only: its default model and the ids it can use. */
-  model?: string;
-  models?: string[];
   /** By GatewayModel.id: whether it runs each model; absent when the whole engine can't run here. */
   cells?: Record<string, HarnessCell>;
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -20,6 +21,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/node/engineport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -101,8 +104,8 @@ func TestRenameSpaceInTheHostListingIt(t *testing.T) {
 // A node driving Tern lists the claude in block 11 as its session (by the pid's sessions file), in Tern's session and
 // tab, and sends to it through the host's Prompt after reading its screen.
 func TestTernSessionListedAndSent(t *testing.T) {
-	withSubmitGrace(t, 50*time.Millisecond)
 	n, _, home := herdrNode(t)
+	n.claudeTiming.Grace = 50 * time.Millisecond
 	th := newStubTernHost(screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 	n.hosts = host.NewRegistry(th)
 	n.eng.name = proto.EngineTern
@@ -187,7 +190,7 @@ func TestClaudeInATernBlockIsTerns(t *testing.T) {
 		t.Fatalf("pane refs %v", got)
 	}
 	n.mu.Lock()
-	n.hostAgents = map[string][]host.Agent{host.Tern: {{Agent: "claude", PaneID: "tern:42"}}}
+	seedHostAnswer(n, host.Tern, 1, []host.Agent{{Agent: "claude", PaneID: "tern:42"}}, nil)
 	n.mu.Unlock()
 	if !n.claudeInPane(claudeProc{pid: 7, Entrypoint: "cli"}) {
 		t.Error("a claude in a block Tern lists is not Tern's")
@@ -270,19 +273,19 @@ func TestEnginesExtraRuntimeSwitch(t *testing.T) {
 	core, tern, rex := newWatchHost(host.HerdrCore), newWatchHost(host.Tern), newWatchHost(host.Rex)
 	n.hosts.Set(herdr, core, orca, tern, rex)
 	n.eng.set.Hosts = append(n.eng.set.Hosts, host.Tern, host.Rex)
-	n.layouts = map[string]layout{host.HerdrCore: {}, host.Tern: {}, host.Rex: {}}
+	n.panes.AcceptLayout(n.panes.View().Epoch(), host.HerdrCore, 0, panes.NewLayout(nil, nil, nil, nil, time.Time{}))
 	termContexts := make(map[string]context.Context)
 	corePanes := map[string]string{"herdr": herdrPane, "orca": orcaPane, "core": "herdr-core:1"}
 	for id, pane := range corePanes {
-		n.agents[id] = claudeIn(pane, id, proto.StatusWorking)
+		seedLiveAgent(n, id, claudeIn(pane, id, proto.StatusWorking))
 	}
-	n.agents["tern"] = claudeIn("tern:11", "tern", proto.StatusWorking)
-	n.agents["rex"] = claudeIn("rex:block:old", "rex", proto.StatusWorking)
+	seedLiveAgent(n, "tern", claudeIn("tern:11", "tern", proto.StatusWorking))
+	seedLiveAgent(n, "rex", claudeIn("rex:block:old", "rex", proto.StatusWorking))
 	for _, id := range []string{"herdr", "orca", "core", "tern", panePrefix + "rex:block:old"} {
 		ctx, cancel := context.WithCancel(t.Context())
 		t.Cleanup(cancel)
 		termContexts[id] = ctx
-		n.setTermStream(id, newTestStream(cancel, nil))
+		n.terms.Set(id, newTestStream(cancel, nil))
 	}
 	n.eng.mu.Lock()
 	n.resetSignals()
@@ -304,16 +307,16 @@ func TestEnginesExtraRuntimeSwitch(t *testing.T) {
 	}
 	n.mu.Lock()
 	for id, pane := range corePanes {
-		if n.agents[id].PaneID != pane || n.terms[id] == nil || termContexts[id].Err() != nil {
+		if n.panes.View().Agent(id).PaneID != pane || n.terms.Of(id) == nil || termContexts[id].Err() != nil {
 			t.Errorf("off: lost %s session or stream", id)
 		}
 	}
-	if _, ok := n.layouts[host.HerdrCore]; !ok || len(n.layouts) != 1 || len(n.agents) != len(corePanes) {
-		t.Errorf("off: agents %v, layouts %v", n.agents, n.layouts)
+	if _, ok := n.panes.View().LayoutOf(host.HerdrCore); !ok || len(maps.Collect(n.panes.View().Layouts())) != 1 || n.panes.View().AgentCount() != len(corePanes) {
+		t.Errorf("off: agents %v, layouts=%d", n.panes.View().AgentsSnapshot(), len(maps.Collect(n.panes.View().Layouts())))
 	}
 	n.mu.Unlock()
 	for _, id := range []string{"tern", panePrefix + "rex:block:old"} {
-		if n.termStreamOf(id) != nil || termContexts[id].Err() != context.Canceled {
+		if n.terms.Of(id) != nil || termContexts[id].Err() != context.Canceled {
 			t.Errorf("off: %s terminal stream survived", id)
 		}
 	}
@@ -329,7 +332,7 @@ func TestEnginesExtraRuntimeSwitch(t *testing.T) {
 	if n.hosts.Get(host.HerdrCore) != core || core.starts.Load() != 1 || core.open.Load() != 1 {
 		t.Error("core host or its watcher changed")
 	}
-	if n.termStreamOf("core") == nil || termContexts["core"].Err() != nil {
+	if n.terms.Of("core") == nil || termContexts["core"].Err() != nil {
 		t.Error("the core terminal stream was stopped")
 	}
 }
@@ -379,7 +382,7 @@ func TestEnginesExtraStaleHostRefreshDropped(t *testing.T) {
 	n.hosts.Set(core)
 	n.detachHostViews([]string{host.Tern})
 	close(old.release)
-	if err := <-errCh; err != nil && !errors.Is(err, errEngineChanged) {
+	if err := <-errCh; err != nil && !errors.Is(err, panes.ErrEngineChanged) {
 		t.Fatalf("refresh of the removed host = %v", err)
 	}
 	// A refresh started after the removal, with the old host still in hand, sees the same epoch: only the registry
@@ -390,11 +393,9 @@ func TestEnginesExtraStaleHostRefreshDropped(t *testing.T) {
 	if err := n.refreshHostForPaneStrict(ctx, old, "tern:11"); !errors.Is(err, errHostGone) {
 		t.Fatalf("strict refresh of the removed host = %v, want errHostGone", err)
 	}
-	n.mu.Lock()
-	_, agents := n.hostAgents[host.Tern]
-	_, layout := n.layouts[host.Tern]
-	listed := len(n.agents) // the core host has no agents
-	n.mu.Unlock()
+	agents := n.panes.View().HostAnswered(host.Tern)
+	_, layout := n.panes.View().LayoutOf(host.Tern)
+	listed := n.panes.View().AgentCount() // the core host has no agents
 	if agents || layout || listed != 0 {
 		t.Fatalf("removed tern host written back: hostAgents=%v layout=%v agents=%d", agents, layout, listed)
 	}
@@ -406,18 +407,14 @@ func TestEnginesExtraStaleHostRefreshDropped(t *testing.T) {
 	if err := n.refreshHosts(ctx, old); err != nil {
 		t.Fatalf("refresh of the replaced host = %v", err)
 	}
-	n.mu.Lock()
-	_, agents = n.hostAgents[host.Tern]
-	n.mu.Unlock()
+	agents = n.panes.View().HostAnswered(host.Tern)
 	if agents {
 		t.Fatal("replaced tern host's answer written back")
 	}
 	if err := n.refreshHosts(ctx, fresh); err != nil {
 		t.Fatalf("refresh of the fresh host = %v", err)
 	}
-	n.mu.Lock()
-	got := len(n.hostAgents[host.Tern])
-	n.mu.Unlock()
+	got := len(slices.Collect(n.panes.View().HostAgentsOf(host.Tern)))
 	if got != 1 {
 		t.Fatalf("fresh tern host agents = %d, want 1", got)
 	}
@@ -451,7 +448,7 @@ func TestEnginesExtraSavedChoiceSurvivesReconnect(t *testing.T) {
 	cwd := t.TempDir()
 	sessions := []struct{ id, kind, pane string }{{sidA, host.Tern, "tern:11"}, {sidB, host.Rex, "rex:block:old"}}
 	for _, s := range sessions {
-		n.state.put(s.id, sessionState{Pane: s.pane, Cwd: cwd, Launcher: "claude"})
+		recordtest.Put(n.state, s.id, recordtest.Row{Pane: s.pane, Cwd: cwd, Launcher: "claude"})
 		// Even before the saved engine choice arrives, its missing driver must not redirect a resume.
 		_, err := request(t, n, "session.start", map[string]any{"resume_session_id": s.id})
 		code, data := refusalOf(t, err)
@@ -490,7 +487,7 @@ func TestEnginesExtraSavedChoiceSurvivesReconnect(t *testing.T) {
 				t.Fatalf("%v on %s: %v, %v", args, s.kind, err, data)
 			}
 		}
-		if got, _ := n.state.get(s.id); !reflect.DeepEqual(got, sessionState{Pane: s.pane, Cwd: cwd, Launcher: "claude"}) {
+		if got, _ := recordtest.Get(n.state, s.id); !reflect.DeepEqual(got, recordtest.Row{Pane: s.pane, Cwd: cwd, Launcher: "claude"}) {
 			t.Fatalf("resume changed the saved %s session: %+v", s.kind, got)
 		}
 	}
@@ -544,7 +541,10 @@ func TestEnginesExtraTerminalEndReleasesEngineLocks(t *testing.T) {
 	n.sessionListingPending.Store(true)
 	n.eng.name = proto.EngineTern
 	n.hosts = host.NewRegistry(&bareHost{kind: host.Tern})
-	n.setTermStream(panePrefix+"tern:11", newTestStream(func() {}, nil))
+	n.terms.Set(panePrefix+"tern:11", newTestStream(func() {}, nil))
+	seedHostAnswer(n, host.Herdr, 1, nil, nil)
+	seedHostAnswer(n, host.Tern, 1, nil, nil)
+	token := bindReadonlyReport(t, n, "tern:11", sidA)
 
 	reader, writer := io.Pipe()
 	n.peer = rpc.New("n", writer)
@@ -576,8 +576,11 @@ func TestEnginesExtraTerminalEndReleasesEngineLocks(t *testing.T) {
 			return false
 		}
 		defer n.mu.Unlock()
-		return n.terms[panePrefix+"tern:11"] == nil
+		return n.terms.Of(panePrefix+"tern:11") == nil
 	})
+	if n.readonlyReports.Get().Has(token) {
+		t.Fatal("the removed host's pane kept its grant")
+	}
 	if err := reader.Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,7 +20,10 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/federation/voice/voicetest"
 	"github.com/nwverse/persona/server/internal/hubedge"
 )
 
@@ -38,6 +42,8 @@ func startConfigurableVoiceSocket(t *testing.T, sockPath, origin string) *config
 	fb := &configurableVoiceBackend{origin: origin}
 	mux := http.NewServeMux()
 	handle := func(w http.ResponseWriter, r *http.Request, okFn func()) {
+		// The voice extension publicly caches its responses; the hub must force authenticated no-store.
+		w.Header().Set("Cache-Control", "public, max-age=600")
 		fb.mu.Lock()
 		fb.paths = append(fb.paths, r.Method+" "+r.URL.Path)
 		mode := fb.mode
@@ -233,85 +239,11 @@ func (fb *configurableVoiceBackend) nonHealthPaths() []string {
 	return out
 }
 
-func hasRunningVoiceExtension(body []byte, key string) bool {
-	var top map[string]json.RawMessage
-	if json.Unmarshal(body, &top) != nil {
-		return false
-	}
-	var items []struct {
-		ID     string `json:"id"`
-		Kind   string `json:"kind"`
-		Status string `json:"status"`
-	}
-	if json.Unmarshal(top[key], &items) != nil {
-		return false
-	}
-	for _, item := range items {
-		if item.ID == "voice" && item.Kind == "voice" && item.Status == "running" {
-			return true
-		}
-	}
-	return false
-}
-
-func TestHasRunningVoiceExtension(t *testing.T) {
-	tests := []struct {
-		name string
-		key  string
-		body string
-		want bool
-	}{
-		{
-			name: "other_extension_running_while_voice_starting",
-			key:  "extensions",
-			body: `{"extensions":[{"id":"cache-monitor","kind":"ui","status":"running"},{"id":"voice","kind":"voice","status":"starting"}]}`,
-			want: false,
-		},
-		{
-			name: "voice_running_in_extensions",
-			key:  "extensions",
-			body: `{"extensions":[{"id":"cache-monitor","kind":"ui","status":"running"},{"id":"voice","kind":"voice","status":"running"}]}`,
-			want: true,
-		},
-		{
-			name: "wrong_kind",
-			key:  "extensions",
-			body: `{"extensions":[{"id":"voice","kind":"other","status":"running"}]}`,
-			want: false,
-		},
-		{
-			name: "legacy_plugins_key",
-			key:  "plugins",
-			body: `{"plugins":[{"id":"voice","kind":"voice","status":"running"}]}`,
-			want: true,
-		},
-		{
-			name: "mismatched_key",
-			key:  "extensions",
-			body: `{"plugins":[{"id":"voice","kind":"voice","status":"running"}]}`,
-			want: false,
-		},
-		{
-			name: "invalid_json",
-			key:  "extensions",
-			body: `{not-json`,
-			want: false,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := hasRunningVoiceExtension([]byte(tc.body), tc.key); got != tc.want {
-				t.Fatalf("hasRunningVoiceExtension(%s, %q) = %v, want %v", tc.body, tc.key, got, tc.want)
-			}
-		})
-	}
-}
-
 func waitLocalVoiceReady(t *testing.T, hub *voiceMeshHub, token string) {
 	t.Helper()
 	eventually(t, 15*time.Second, hub.h.hubName()+" local voice extension running", func() bool {
 		st, b := hub.do(t, http.MethodGet, "/api/v1/extensions", token, "")
-		return st == http.StatusOK && hasRunningVoiceExtension(b, "extensions")
+		return st == http.StatusOK && voicetest.HasRunningExtension(b, "extensions", "voice", "voice")
 	})
 }
 
@@ -525,7 +457,7 @@ func TestMemberVoiceFallbackWhenCenterUnreachable(t *testing.T) {
 	eventually(t, 15*time.Second, "member sees center unreachable", func() bool {
 		return !member.h.centerReachable()
 	})
-	if !member.h.isMember() {
+	if !member.h.peerComponent().IsMember() {
 		t.Fatal("member unexpectedly promoted itself to center")
 	}
 	memberVoice.reset()
@@ -550,7 +482,7 @@ func TestMemberVoiceFallbackWhenCenterUnreachable(t *testing.T) {
 		}
 		b := readVoiceTestBody(t, resp)
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || !hasRunningVoiceExtension(b, tc.key) {
+		if resp.StatusCode != http.StatusOK || !voicetest.HasRunningExtension(b, tc.key, "voice", "voice") {
 			t.Errorf("GET %s during outage = %d %s, want 200 with running voice", tc.path, resp.StatusCode, b)
 		}
 	}
@@ -653,7 +585,7 @@ func TestMemberVoiceFallbackWhenCenterVoiceUnavailable(t *testing.T) {
 		}
 		b := readVoiceTestBody(t, resp)
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || !hasRunningVoiceExtension(b, "extensions") {
+		if resp.StatusCode != http.StatusOK || !voicetest.HasRunningExtension(b, "extensions", "voice", "voice") {
 			t.Errorf("GET /api/v1/extensions = %d %s, want running local voice supplemented", resp.StatusCode, b)
 		}
 
@@ -679,6 +611,45 @@ func TestMemberVoiceFallbackWhenCenterVoiceUnavailable(t *testing.T) {
 
 		// Cached center-only manager selector falls back cleanly to member's local default voice.
 		assertVoiceEndpointsOrigin(t, memberPub.URL, memberTok, "member", h2, h1, map[string]string{ManagerHeader: "center-only-mgr"}, "?manager=center-only-mgr")
+
+		// The voice extension publicly caches /info; authenticated fallback responses must be no-store.
+		getInfo := func(tok string) (int, string) {
+			req, _ := http.NewRequest(http.MethodGet, memberPub.URL+"/api/v1/extensions/voice/info", nil)
+			req.Header = http.Header{"Authorization": {"Bearer " + tok}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
+			resp, err := h2.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			return resp.StatusCode, resp.Header.Get("Cache-Control")
+		}
+		for name, tok := range map[string]string{"local device": memberTok, "center device": centerTok} {
+			st, cc := getInfo(tok)
+			if st != http.StatusOK || !strings.Contains(strings.ToLower(cc), "no-store") || strings.Contains(strings.ToLower(cc), "public") {
+				t.Fatalf("%s fallback cache-control = %q status=%d, want no-store (extension sends public)", name, cc, st)
+			}
+		}
+
+		// One fallback must record exactly one observed client request; the internal list read is not traffic.
+		trafficFor := func(id string) int64 {
+			member.h.traffic.mu.Lock()
+			defer member.h.traffic.mu.Unlock()
+			var n int64
+			for k, v := range member.h.traffic.rows {
+				if k.identity == trafficIdentity(id) {
+					n += v.count
+				}
+			}
+			return n
+		}
+		before := trafficFor(centerID)
+		if st, _ := getInfo(centerTok); st != http.StatusOK {
+			t.Fatalf("center-token fallback status = %d, want 200", st)
+		}
+		if delta := trafficFor(centerID) - before; delta != 2 {
+			t.Fatalf("one fallback recorded %d traffic count (started+completed), want 2; the internal list read must not count", delta)
+		}
 
 		// Auth failures on center must never fall back.
 		for _, tc := range []struct {
@@ -791,15 +762,13 @@ func TestMemberVoiceFallbackWhenCenterVoiceUnavailable(t *testing.T) {
 		})
 
 		// Shorten timeouts for the test so hung center headers trigger local fallback quickly.
-		oldDial, oldHdr, oldSpeak := voiceForwardDialTimeout, voiceForwardHeaderTimeout, voiceSpeakHeaderTimeout
-		voiceForwardDialTimeout = 300 * time.Millisecond
-		voiceForwardHeaderTimeout = 300 * time.Millisecond
-		voiceSpeakHeaderTimeout = 300 * time.Millisecond
-		t.Cleanup(func() {
-			voiceForwardDialTimeout, voiceForwardHeaderTimeout, voiceSpeakHeaderTimeout = oldDial, oldHdr, oldSpeak
-		})
+		for _, timeout := range []*time.Duration{&federation.PrimaryDialTimeout, &federation.PrimaryHeaderTimeout, &federation.SpeakHeaderTimeout} {
+			old := *timeout
+			*timeout = 300 * time.Millisecond
+			t.Cleanup(func() { *timeout = old })
+		}
 
-		// First verify an established WS to center stays alive well past voiceForwardHeaderTimeout.
+		// First verify an established WS to center stays alive well past the header timeout.
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		wsURL := "wss" + strings.TrimPrefix(memberPub.URL, "https") + "/api/v1/extensions/voice/ws"
 		conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
@@ -864,6 +833,24 @@ func TestMemberVoiceFallbackWhenCenterVoiceUnavailable(t *testing.T) {
 			return st == http.StatusOK
 		})
 
+		// Real manager state for a member with voice absent/off: the extmgr report lists no voice
+		// extension and the live extension list has no running voice, so RunningItems is empty.
+		eventually(t, 15*time.Second, "member report has no voice extensions", func() bool {
+			r := member.h.extReportOf(assistantwire.AssistantID)
+			return r != nil && !slices.Contains(r.VoiceExtensions, "voice")
+		})
+		listReq, _ := http.NewRequest(http.MethodGet, memberPub.URL+"/api/v1/extensions", nil)
+		listReq.Header = http.Header{"Authorization": {"Bearer " + memberTok}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
+		listResp, err := h2.Do(listReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listBody := readVoiceTestBody(t, listResp)
+		listResp.Body.Close()
+		if voicetest.HasRunningExtension(listBody, "extensions", "voice", "voice") {
+			t.Fatalf("real extension list reports running voice although the manager has none: %s", listBody)
+		}
+
 		// Center 404 preserved when member has no local voice.
 		req, _ := http.NewRequest(http.MethodGet, memberPub.URL+"/api/v1/extensions/voice/info", nil)
 		req.Header = http.Header{"Authorization": {"Bearer " + memberTok}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
@@ -924,11 +911,11 @@ func TestMemberVoiceFallbackWhenCenterVoiceUnavailable(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("centerTok /info = %d, want 200", resp.StatusCode)
+		if _, known := member.h.peerComponent().KnownIdentity(centerTok); resp.StatusCode != http.StatusOK || !known {
+			t.Fatalf("centerTok /info = %d, remembered %v; want 200 and true", resp.StatusCode, known)
 		}
-		if got := resp.Header.Get(hdrPeerAuth); got != "" {
-			t.Fatalf("internal header %s leaked to client: %q", hdrPeerAuth, got)
+		if got := resp.Header.Get(federation.PeerAuthHeader); got != "" {
+			t.Fatalf("internal header %s leaked to client: %q", federation.PeerAuthHeader, got)
 		}
 
 		// Revoke centerTok on center and wait for revocation to propagate to member.
@@ -936,7 +923,8 @@ func TestMemberVoiceFallbackWhenCenterVoiceUnavailable(t *testing.T) {
 			t.Fatalf("revoke centerTok: %d %s", st, b)
 		}
 		eventually(t, 15*time.Second, "member records centerTok revocation", func() bool {
-			return member.h.isPeerAuthRevoked(centerDevID)
+			_, known := member.h.peerComponent().KnownIdentity(centerTok)
+			return !known
 		})
 
 		// Stop center: revoked centerTok must NOT be accepted by local fallback.
@@ -1060,7 +1048,7 @@ func TestMemberAvatarVideoFollowsTheCallsVoice(t *testing.T) {
 		st, b := member.do(t, http.MethodGet, "/api/v1/extensions/voice/info", memberTok, "")
 		return st == http.StatusOK && strings.Contains(string(b), `"origin":"center"`)
 	})
-	if !member.h.isMember() {
+	if !member.h.peerComponent().IsMember() {
 		t.Fatal("member is not a standby member")
 	}
 
@@ -1101,7 +1089,7 @@ func TestMemberAvatarVideoFollowsTheCallsVoice(t *testing.T) {
 	eventually(t, 15*time.Second, "member sees center unreachable", func() bool {
 		return !member.h.centerReachable()
 	})
-	if !member.h.isMember() {
+	if !member.h.peerComponent().IsMember() {
 		t.Fatal("member unexpectedly promoted itself to center")
 	}
 	memberVoice.reset()
@@ -1138,15 +1126,15 @@ func TestPeerLocalHeaderMustMatchAuthenticatedPeer(t *testing.T) {
 
 	centerTok, _ := center.deviceToken(t, roleFull)
 	eventually(t, 15*time.Second, "box online and both members registered under center", func() bool {
-		recA := center.h.recordOf(hubA)
-		recB := center.h.recordOf(hubB)
+		recA := center.h.peerComponent().RecordOf(hubA)
+		recB := center.h.peerComponent().RecordOf(hubB)
 		return recA != nil && recA.Center == hubC &&
 			recB != nil && recB.Center == hubC &&
-			memberA.h.peerLinkTo(hubC) != nil &&
+			memberA.h.peerComponent().PeerLinkTo(hubC) != nil &&
 			center.machines(t, centerTok)["box"].Online
 	})
 
-	linkA := memberA.h.peerLinkTo(hubC)
+	linkA := memberA.h.peerComponent().PeerLinkTo(hubC)
 	if linkA == nil || linkA.Transport == nil {
 		t.Fatal("memberA has no peer transport to center")
 	}
@@ -1155,7 +1143,7 @@ func TestPeerLocalHeaderMustMatchAuthenticatedPeer(t *testing.T) {
 	// Spoofed identity: memberA's authenticated peer link claims X-Persona-Peer-Local=hubB with no Authorization.
 	// Center must reject this as unauthenticated (401), never granting roleFull.
 	spoofReq, _ := http.NewRequest(http.MethodGet, "http://peer/api/v1/machines", nil)
-	spoofReq.Header.Set(hdrPeerTTL, itoa(meshTTL))
+	spoofReq.Header.Set(hdrPeerTTL, strconv.Itoa(federation.MeshTTL))
 	spoofReq.Header.Set(hdrPeerSource, "lan 127.0.0.1 plain")
 	spoofReq.Header.Set(hdrPeerLocal, hubB)
 	spoofResp, err := peerClient.Do(spoofReq)
@@ -1170,7 +1158,7 @@ func TestPeerLocalHeaderMustMatchAuthenticatedPeer(t *testing.T) {
 
 	// Matching identity over LAN source: memberA claiming its own hub ID continues to work.
 	selfReq, _ := http.NewRequest(http.MethodGet, "http://peer/api/v1/machines", nil)
-	selfReq.Header.Set(hdrPeerTTL, itoa(meshTTL))
+	selfReq.Header.Set(hdrPeerTTL, strconv.Itoa(federation.MeshTTL))
 	selfReq.Header.Set(hdrPeerSource, "lan 127.0.0.1 plain")
 	selfReq.Header.Set(hdrPeerLocal, hubA)
 	selfReq.Header.Set("X-Persona-Client-Protocol", "2")
@@ -1187,7 +1175,7 @@ func TestPeerLocalHeaderMustMatchAuthenticatedPeer(t *testing.T) {
 
 	// Public source must still be rejected even with matching hub ID.
 	pubReq, _ := http.NewRequest(http.MethodGet, "http://peer/api/v1/machines", nil)
-	pubReq.Header.Set(hdrPeerTTL, itoa(meshTTL))
+	pubReq.Header.Set(hdrPeerTTL, strconv.Itoa(federation.MeshTTL))
 	pubReq.Header.Set(hdrPeerSource, "public 203.0.113.10 tls")
 	pubReq.Header.Set(hdrPeerLocal, hubA)
 	pubResp, err := peerClient.Do(pubReq)
@@ -1214,16 +1202,16 @@ func TestPeerLocalHeaderMustMatchAuthenticatedPeer(t *testing.T) {
 		transitB.waitCenter(t, hubC)
 
 		eventually(t, 15*time.Second, "transitB linked to transitA and both know center", func() bool {
-			return transitB.h.peerLinkTo(hubA) != nil && transitA.h.peerLinkTo(hubC) != nil
+			return transitB.h.peerComponent().PeerLinkTo(hubA) != nil && transitA.h.peerComponent().PeerLinkTo(hubC) != nil
 		})
 
-		linkBA := transitB.h.peerLinkTo(hubA)
+		linkBA := transitB.h.peerComponent().PeerLinkTo(hubA)
 		if linkBA == nil || linkBA.Transport == nil {
 			t.Fatal("transitB has no peer transport to transitA")
 		}
 		transitClient := &http.Client{Transport: linkBA.Transport}
 		req, _ := http.NewRequest(http.MethodGet, "http://peer/api/v1/machines", nil)
-		req.Header.Set(hdrPeerTTL, itoa(meshTTL))
+		req.Header.Set(hdrPeerTTL, strconv.Itoa(federation.MeshTTL))
 		req.Header.Set(hdrPeerSource, "lan 127.0.0.1 plain")
 		req.Header.Set(hdrPeerLocal, hubA)
 		resp, err := transitClient.Do(req)

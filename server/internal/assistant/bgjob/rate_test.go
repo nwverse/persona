@@ -249,7 +249,7 @@ func TestRateNonRunningTransitionAndResume(t *testing.T) {
 					f.snapshots = nil
 					f.j.ConsecutiveProbeErr = 2
 				}
-				if err := m.poll(t.Context(), f, f.j, f.snapshots, now, false, nil); err != nil {
+				if err := m.poll(t.Context(), f, f.j, f, f.snapshots, now, false, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -267,7 +267,7 @@ func TestRateNonRunningTransitionAndResume(t *testing.T) {
 			stop := w.JobSnapshot{State: state, Expected: state == w.StatePaused}
 			if state == w.StateResting {
 				resume := now.Add(2 * time.Minute)
-				stop.ResumeAt = &resume
+				stop.ResumeAt = resume
 			}
 			poll(stop)
 			line := m.rates.lines[f.j.ID]

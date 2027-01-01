@@ -2,19 +2,23 @@ package machineops
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sysmon"
 )
 
-// HealthEvery is how long a sample may reuse the last machine health read.
-const HealthEvery = 30 * time.Second
+// healthEvery is how long a sample may reuse the last machine health read.
+const healthEvery = 30 * time.Second
 
 // healthWorkspaces is how many directories of the latest starts the disks are checked for.
 const healthWorkspaces = 8
@@ -67,10 +71,10 @@ func (h *HealthMonitor) Paths(home, data string) []sysmon.HealthPath {
 	return netdiag.HealthPaths(home, data, workspaces)
 }
 
-// Problems returns the health for the sample taken at now: read again when older than HealthEvery.
+// Problems returns the health for the sample taken at now: read again when older than healthEvery.
 func (h *HealthMonitor) Problems(now time.Time, home, data string, logf func(string, ...any)) []proto.MachineProblem {
 	h.mu.Lock()
-	if !h.at.IsZero() && now.Sub(h.at) < HealthEvery {
+	if !h.at.IsZero() && now.Sub(h.at) < healthEvery {
 		p := h.problems
 		h.mu.Unlock()
 		return p
@@ -120,14 +124,6 @@ func (h *HealthMonitor) WorkspaceDirs() []string {
 	return slices.Clone(h.workspaces)
 }
 
-// HealthChanges reports the health-log lines for problems that appeared, changed or went away.
-func HealthChanges(before, after []proto.MachineProblem) []string {
-	return netdiag.HealthChanges(before, after)
-}
-
-// HealthLine renders one health problem for the log.
-func HealthLine(p proto.MachineProblem) string { return netdiag.HealthLine(p) }
-
 // StartBlocking reports the critical problem that would break an Agent start in
 // cwd, if any: a critical problem from the latest read, or a critical full disk
 // under cwd itself. A relative cwd is ignored.
@@ -150,4 +146,19 @@ func (h *HealthMonitor) StartBlocking(ctx context.Context, cwd string, now time.
 		}
 	}
 	return nil
+}
+
+// StartRefusal returns the coded RPC refusal for a blocking health problem.
+func StartRefusal(ctx context.Context, problem *proto.MachineProblem) error {
+	if problem == nil {
+		return nil
+	}
+	data := apierr.MachineProblemData(*problem)
+	data["delivered"] = "none"
+	b, _ := json.Marshal(data)
+	return &rpc.Error{
+		Code:    proto.MachineUnhealthy,
+		Message: apierr.MachineProblemText(i18n.From(ctx), *problem),
+		Data:    b,
+	}
 }

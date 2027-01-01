@@ -4,7 +4,7 @@
 // is the record in the chat, without Retry. Retry puts the banner away at once; the same error again is a new banner.
 import { act, useEffect, useReducer } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { LEGACY_SCHEME } from "../../lib/compatibility";
 import type { Item, Session } from "../../lib/types";
 
@@ -28,7 +28,7 @@ const captured = vi.hoisted(() => ({
 
 vi.mock("../shell/chat/Composer", async (importOriginal) => ({
   ...await importOriginal<typeof import("../shell/chat/Composer")>(),
-  Composer: () => <textarea aria-label="composer" data-composer-input />,
+  Composer: ({ top }: { top?: React.ReactNode }) => <>{top}<textarea aria-label="composer" data-composer-input /></>,
 }));
 // one transcript for every render; a test swaps its items and draws again
 const transcript = vi.hoisted(() => ({ items: [] as unknown[], loading: false, firstRead: true, error: "", hasMore: false, streaming: "" }));
@@ -86,6 +86,9 @@ vi.mock("../../ui/atoms", async (importOriginal) => ({
 }));
 
 const { ChatView } = await import("../shell/chat/ChatView");
+const { turnErrorHelp } = await import("../after-paint");
+// what a page asks for right after its first render
+beforeAll(async () => { await turnErrorHelp.load(); });
 const { toast } = await import("../../ui/atoms");
 const { onModelPicker } = await import("../../lib/model-switch");
 const { onPermissionPicker } = await import("../../lib/permissions-command");
@@ -103,6 +106,7 @@ let bodies: { client_msg_id: string; text: string; images?: { mime: string; data
 let compactCalls: string[];
 let clearCalls: string[];
 let switchCalls: { url: string; body: Record<string, unknown> }[];
+let relayDeliverCalls: string[];
 let reply: () => Response;
 let host: HTMLDivElement;
 let root: Root;
@@ -143,8 +147,13 @@ beforeEach(() => {
   compactCalls = [];
   clearCalls = [];
   switchCalls = [];
+  relayDeliverCalls = [];
   vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (url.endsWith("/relays/deliver") && init?.method === "POST") {
+      relayDeliverCalls.push(url);
+      return Promise.resolve(json({ queued_count: 0 }));
+    }
     if (url.endsWith("/compact") && init?.method === "POST") {
       compactCalls.push(url);
       return Promise.resolve(json({ ok: true }));
@@ -209,6 +218,42 @@ describe("the error an Agent's chat stopped on", () => {
     expect(banner()).toBeNull();
     expect(inChat()).not.toBeNull();
     expect(button(inChat(), "重试")).toBeUndefined();
+  });
+
+  it("hides only the current failure while this session reports a live retry", async () => {
+    const { receiveLive, resetLive } = await import("../../lib/live");
+    const retry = { retry_error: "stream reading error: unexpected EOF", retry_attempt: 2 };
+    const push = (session_id: string, live: typeof retry | null) =>
+      act(() => receiveLive({ machine_id: "hub", session_id, live }));
+    const failure = msg("e1", 2, "assistant", `API Error: ${retry.retry_error}`);
+    transcript.items = [failedTurn[0], failure];
+    captured.session = { ...IDLE, state: "working", status: "working" };
+    try {
+      await draw();
+      await waitFor(() => expect(inChat()).not.toBeNull());
+      push("other", retry);
+      expect(inChat()).not.toBeNull();
+      push("c1", { ...retry, retry_attempt: 0 });
+      expect(inChat()).not.toBeNull();
+      push("c1", retry);
+      expect(banner()).toBeNull();
+      expect(inChat()).toBeNull();
+      push("c1", null);
+      expect(inChat()).not.toBeNull();
+      push("c1", retry);
+      transcript.items = [...transcript.items, msg("u2", 3, "user", "Another question")];
+      await draw();
+      expect(inChat()).not.toBeNull();
+      transcript.items = [failedTurn[0], msg("auth", 4, "assistant", "API Error: 401 authentication_error")];
+      await draw();
+      expect(inChat()).not.toBeNull();
+      transcript.items = [failedTurn[0], failure];
+      captured.session = IDLE;
+      await draw();
+      expect(banner()).not.toBeNull();
+    } finally {
+      act(() => resetLive());
+    }
   });
 
   it("is not a banner while the Agent works", async () => {
@@ -924,6 +969,7 @@ describe("a turn the safeguards refused in a Persona chat", () => {
   it.each([
     ["a 429's code", "API Error: 429 Sample's safeguards flagged this session.", { turn_error_code: "rate_limited" }],
     ["another service", "API Error: This request has been flagged for possible cybersecurity risk.", {}],
+    ["Gemini prohibited content guidelines", "API Error: 400 Request blocked due to prohibited content guidelines. Please modify your input and retry.", {}],
     ["no error on the session yet", REFUSED, { turn_error: undefined }],
   ])("sends the message, never \"continue\": %s", async (_, text, over) => {
     refused({ turn_error: text, ...over });
@@ -955,5 +1001,217 @@ describe("a turn the safeguards refused in a Persona chat", () => {
     await waitFor(() => expect(banner()).not.toBeNull());
     expect(button(banner(), "换个模型")).toBeUndefined();
     expect(button(banner(), "重新发送")).toBeUndefined();
+  });
+
+  it("keeps the composer stopped-turn banner and both refusal notices without duplicating the timeline error (#51638)", async () => {
+    const ts = "2024-04-15T09:03:00Z";
+    refused({ turn_error_kind: "user", state_since: ts, updated_at: ts });
+    transcript.items = [
+      { ...msg("demo-1#0", 1, "user", "Adjust a button"), ts, turn_id: "same" },
+      { ...msg("demo-2#0", 2, "assistant", REFUSED), is_error: true, ts, turn_id: "same" },
+      { id: "demo-3#0", seq: 3, role: "system", kind: "notice", model_refusal: { subtype: "model_refusal_no_fallback" }, ts: "2024-04-15T09:03:01Z", turn_id: "same" },
+      { id: "demo-4#0", seq: 4, role: "system", kind: "notice", model_refusal: { subtype: "model_refusal_no_fallback" }, ts: "2024-04-15T09:03:02Z", turn_id: "same" },
+    ];
+    await draw(true);
+    await waitFor(() => {
+      expect(banner()).not.toBeNull();
+      expect(host.querySelectorAll('[data-testid="refusal-notice"]')).toHaveLength(2);
+    });
+    expect(inChat()).toBeNull();
+    expect(bodies).toHaveLength(0);
+
+    act(() => banner()!.querySelector<HTMLButtonElement>('[aria-label="关闭错误提示"]')!.click());
+    await waitFor(() => expect(banner()).toBeNull());
+    expect(host.querySelectorAll("[data-chat-content] [data-error-notice]")).toHaveLength(1);
+    expect(host.querySelectorAll('[data-testid="refusal-notice"]')).toHaveLength(2);
+    expect(bodies).toHaveLength(0);
+  });
+});
+
+it("reads the assistant catalog for an embedded assistant chat's reply aliases", async () => {
+  const { readModels, resetModelListsForTests } = await import("../../lib/session-models");
+  const asked = "example-2-blue-route";
+  const answer = "example-2";
+  const launcher = "example-launcher";
+  captured.session = { ...IDLE, assistant: true, requested_model: asked, model: answer, launcher };
+  transcript.items = [msg("u1", 1, "user", "Question"), msg("a1", 2, "assistant", "Answer", { model: answer })];
+  const off = () => host.querySelector('[data-reply-model="off"]');
+  try {
+    await draw();
+    await waitFor(() => expect(off()).not.toBeNull());
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => String(input).includes("/models")
+      ? json({ agent: "claude", models: [{ id: answer, name: "Example", aliases: [asked] }] }) : json({})));
+    await act(async () => { await readModels("hub", launcher, { again: true }); });
+    expect(off()).not.toBeNull();
+    await act(async () => { await readModels("hub", launcher, { purpose: "assistant", again: true }); });
+    expect(off()).toBeNull();
+  } finally {
+    act(() => resetModelListsForTests());
+  }
+});
+
+it("reconciles the reply warning when the current launcher's aliases arrive", async () => {
+  const { readModels, resetModelListsForTests } = await import("../../lib/session-models");
+  const asked = "example-2-blue-route";
+  const answer = "example-2";
+  const launcher = "example-launcher";
+  captured.session = { ...IDLE, requested_model: asked, model: answer, launcher };
+  transcript.items = [msg("u1", 1, "user", "Question"), msg("a1", 2, "assistant", "Answer", { model: answer })];
+  const off = () => host.querySelector('[data-reply-model="off"]');
+  try {
+    await draw();
+    await waitFor(() => expect(off()).not.toBeNull());
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => String(input).includes("/models")
+      ? json({ agent: "claude", models: [{ id: answer, name: "Example", aliases: [asked] }] }) : json({})));
+    await act(async () => { await readModels("hub", "other", { again: true }); });
+    expect(off()).not.toBeNull();
+    await act(async () => { await readModels("hub", launcher, { again: true }); });
+    expect(off()).toBeNull();
+  } finally {
+    act(() => resetModelListsForTests());
+  }
+});
+
+describe("explicit account restrictions in ChatView (#51866)", () => {
+  it.each([
+    'API Error: 429 {"error":{"type":"account_suspended"}}',
+    'API Error: 503 {"error":{"code":"account_disabled"}}',
+  ])("hides Retry while preserving an existing draft, selected model, and pending receipts across error arrival for %s", async (raw) => {
+    // 1. Mount while working with selected model and pending receipt, then enter a draft BEFORE the error arrives.
+    const baseSession: Session = {
+      ...IDLE,
+      assistant: true,
+      status: "working",
+      state: "working",
+      launcher: "example-launcher",
+      model: "example-model",
+      model_pick: { launcher: "example-launcher", model: "example-model" },
+      undelivered: [{ id: "undeliv-1", text: "Queued follow-up", state: "waiting", at: "2026-12-31T16:00:00Z" }],
+    };
+    captured.session = baseSession;
+    transcript.items = [msg("u1", 1, "user", "Check account")];
+    await draw(true);
+
+    const textarea = host.querySelector("textarea")!;
+    expect(textarea).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    act(() => {
+      setter.call(textarea, "Keep my unsent draft");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(textarea.value).toBe("Keep my unsent draft");
+
+    // 2. Inject the account-restricted failure (even with a stale transient kind) and re-render the mounted chat.
+    captured.session = {
+      ...baseSession,
+      status: "idle",
+      state: "idle",
+      turn_error: raw,
+      turn_error_kind: "transient",
+      turn_error_code: "account_restricted",
+    };
+    transcript.items = [msg("u1", 1, "user", "Check account"), msg("e1", 2, "assistant", raw)];
+    await draw(true);
+    await waitFor(() => expect(banner()).not.toBeNull());
+    expect(banner()!.textContent).toContain("该账号已被停用或受限");
+    expect(button(banner(), "重试")).toBeUndefined();
+    expect(button(banner(), "修复")).toBeUndefined();
+    expect(button(banner(), "重新发送")).toBeUndefined();
+
+    // 3. Existing draft, selected model, and pending receipt survive the error arrival intact.
+    expect(host.querySelector("textarea")?.value).toBe("Keep my unsent draft");
+    expect(captured.session.model_pick).toEqual({ launcher: "example-launcher", model: "example-model" });
+    expect(host.textContent).toContain("Queued follow-up");
+    expect(bodies).toHaveLength(0);
+  });
+
+  it("leaves no Deliver now or Resume updates action active in ChatView under account restriction (#52050)", async () => {
+    const raw = 'API Error: 429 {"error":{"type":"account_suspended"}}';
+    captured.session = {
+      ...IDLE,
+      assistant: true,
+      status: "idle",
+      state: "idle",
+      turn_error: raw,
+      turn_error_code: "account_restricted",
+      updates_paused: true,
+      updates_paused_count: 1,
+      queued: ["来自「日报」（不唤醒）：备忘"],
+      queued_relayed: 1,
+    };
+    transcript.items = [msg("u1", 1, "user", "Check account"), msg("e1", 2, "assistant", raw)];
+    await draw(true);
+
+    await waitFor(() => {
+      expect(banner()).not.toBeNull();
+      expect(host.querySelector('[data-testid="refusal-updates-paused"]')).not.toBeNull();
+      expect(host.querySelector("[data-queue-relayed-summary]")).not.toBeNull();
+    });
+    expect(host.querySelector("[data-queue-deliver-now]")).toBeNull();
+    expect(host.querySelector('[data-testid="resume-updates"]')).toBeNull();
+
+    // Expanding the relayed group keeps queued messages readable without posting.
+    act(() => host.querySelector<HTMLElement>("[data-queue-relayed-summary]")!.click());
+    expect(host.textContent).toContain("备忘");
+    expect(relayDeliverCalls).toEqual([]);
+    expect(bodies).toHaveLength(0);
+  });
+
+  it("hides QueuePanel Deliver now when account restriction appears only on the trailing transcript message (#52050)", async () => {
+    const raw = 'API Error: 429 {"error":{"type":"account_suspended"}}';
+    captured.session = {
+      ...IDLE,
+      assistant: true,
+      status: "idle",
+      state: "idle",
+      queued: ["来自「日报」（不唤醒）：备忘"],
+      queued_relayed: 1,
+    };
+    transcript.items = [msg("u1", 1, "user", "Check account"), msg("e1", 2, "assistant", raw)];
+    await draw(true);
+
+    await waitFor(() => {
+      expect(banner()).not.toBeNull();
+      expect(host.querySelector("[data-queue-relayed-summary]")).not.toBeNull();
+    });
+    expect(host.querySelector("[data-queue-deliver-now]")).toBeNull();
+
+    act(() => host.querySelector<HTMLElement>("[data-queue-relayed-summary]")!.click());
+    expect(host.textContent).toContain("备忘");
+    expect(relayDeliverCalls).toEqual([]);
+  });
+
+  it("keeps standalone RefusalUpdatesPausedLine and QueuePanel delivery actions suppressed after dismissing a transcript-only account restriction banner (#52050)", async () => {
+    const raw = 'API Error: 429 {"error":{"type":"account_suspended"}}';
+    captured.session = {
+      ...IDLE,
+      assistant: true,
+      status: "idle",
+      state: "idle",
+      updates_paused: true,
+      updates_paused_count: 1,
+      queued: ["来自「日报」（不唤醒）：备忘"],
+      queued_relayed: 1,
+    };
+    transcript.items = [msg("u1", 1, "user", "Check account"), msg("e1", 2, "assistant", raw)];
+    await draw(true);
+
+    await waitFor(() => {
+      expect(banner()).not.toBeNull();
+      expect(host.querySelector('[data-testid="refusal-updates-paused"]')).not.toBeNull();
+      expect(host.querySelector("[data-queue-relayed-summary]")).not.toBeNull();
+    });
+    expect(host.querySelector("[data-queue-deliver-now]")).toBeNull();
+    expect(host.querySelector('[data-testid="resume-updates"]')).toBeNull();
+
+    // Dismiss the error banner so ChatView renders the standalone RefusalUpdatesPausedLine branch.
+    act(() => banner()!.querySelector<HTMLButtonElement>('[aria-label="关闭错误提示"]')!.click());
+    await waitFor(() => {
+      expect(banner()).toBeNull();
+      expect(host.querySelector('[data-testid="refusal-updates-paused"]')).not.toBeNull();
+    });
+    expect(host.querySelector('[data-testid="resume-updates"]')).toBeNull();
+    expect(host.querySelector("[data-queue-deliver-now]")).toBeNull();
+    expect(relayDeliverCalls).toEqual([]);
   });
 });

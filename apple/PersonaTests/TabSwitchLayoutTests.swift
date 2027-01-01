@@ -192,4 +192,23 @@ struct TabSwitchLayoutTests {
         #expect(!source.contains("PhoneTabBarHidden"))
         #expect(!source.contains("toolbarVisibility(.hidden, for: .tabBar)"))
     }
+
+    /// Outer folded / compact display stays 100% on `origin/main` default (Tab Bar unless picked); unfolded regular
+    /// display resolves to Merged (`.sidebar`) without the collapsed 56 pt `DuoLeadingIconRail` strip, placing the
+    /// standalone circular Show Sidebar button inline in `ConversationTopBarRow`.
+    @Test func duoExpandedLeadingRailAndOuterDefaults() throws {
+        #expect(NavigationLayout.effective(picked: "", regular: false) == .tabs)
+        #expect(NavigationLayout.effective(picked: NavigationLayout.separate.rawValue, regular: false) == .separate)
+        #expect(NavigationLayout.effective(picked: "", regular: true) == .sidebar)
+        #expect(NavigationLayout.effective(picked: NavigationLayout.tabs.rawValue, regular: true) == .sidebar)
+        #expect(NavigationLayout.effective(picked: NavigationLayout.separate.rawValue, regular: true) == .separate)
+
+        let railSource = try String(contentsOf: Self.apple.appending(path: "Persona/Views/Shell/SidebarRail.swift"), encoding: .utf8)
+        #expect(!railSource.contains("struct DuoLeadingIconRail"), "collapsed 56 pt leading rail must not exist")
+        let splitSource = try String(contentsOf: Self.apple.appending(path: "Persona/Views/SplitNavigation.swift"), encoding: .utf8)
+        #expect(!splitSource.contains("DuoLeadingIconRail("), "SplitNavigation must not render collapsed 56 pt rail")
+        let topBarSource = try String(contentsOf: Self.apple.appending(path: "Persona/Views/Chat/ConversationCapsuleTopBar.swift"), encoding: .utf8)
+        #expect(topBarSource.contains("outsideLeading"))
+        #expect(topBarSource.contains("circleStyle: ChromeCircleStyle"))
+    }
 }

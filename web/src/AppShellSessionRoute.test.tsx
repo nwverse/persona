@@ -42,7 +42,6 @@ vi.mock("./views/shell/overlays/ShortcutHelp", () => ({ ShortcutHelp: () => null
 vi.mock("./lib/store", async (load) => ({ ...(await load<typeof import("./lib/store")>()), connect: () => {}, disconnect: () => {} }));
 vi.mock("./lib/first-screen-gate", { spy: true });
 import { getState, refresh, refreshAssistant, reset, upsertSession } from "./lib/store";
-import { optInModuleFeatures } from "./test/opt-in-modules";
 import { openFirstScreenGate, openFirstScreenGateForRoute } from "./lib/first-screen-gate";
 import { navigate } from "./lib/router";
 import { doneSubagentPanelAsk, useSubagentPanelAsk, type SubagentPanelAsk } from "./lib/subagent-link";
@@ -50,7 +49,6 @@ import { doneTeamAsk, useTeamAsk } from "./lib/team";
 import { doneSideAsk, useSideAsk } from "./lib/side-panel";
 import { setSideFold } from "./lib/side-fold";
 import { setToken } from "./lib/api";
-import { setModuleSwitchedOff } from "./core/module-switch";
 import { inboxReturnTo } from "./lib/inbox-nav";
 import { clearSidebarLocate, getPendingSidebarLocate } from "./lib/sidebar-api";
 import { currentPlatform, runShortcut } from "./lib/shortcuts";
@@ -58,9 +56,6 @@ import type { DesktopBridge } from "./lib/desktop-types";
 import type { Machine, Session } from "./lib/types";
 import { App } from "./App";
 import { t } from "./i18n";
-import { MODULES } from "./modules";
-// the core-only lane (#13932) has no Health descriptor at all: there the module can only be off
-const HEALTH = MODULES.some((m) => m.id === "health");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -140,10 +135,16 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   reset();
-  setModuleSwitchedOff("health", false);
   clearSidebarLocate();
   vi.unstubAllGlobals();
 });
+
+// Health on/off is the hub's module.health flag; no browser switch is read for the retired web module.
+const setHealthFlag = (on: boolean) =>
+  Object.assign(getState(), {
+    conn: "online",
+    features: on ? ["modules", "module.health"] : ["modules"],
+  });
 
 describe("locating the active conversation from the shell", () => {
   const olderBridge: DesktopBridge = {
@@ -250,7 +251,7 @@ describe("first-screen gate route effects", () => {
 
 describe("a Health conversation opened at a message with the module off", () => {
   it("moves /s/… to the read-only archive, keeping ?at= and never drawing the writer chat", async () => {
-    setModuleSwitchedOff("health", true);
+    setHealthFlag(false);
     await open("/s/mac/health-c1?at=item-1");
     await flush();
     expect(location.pathname).toBe("/tracks/health/health-c1");
@@ -261,7 +262,7 @@ describe("a Health conversation opened at a message with the module off", () => 
   });
 
   it("moves a cold /persona/… deep link to the same archive", async () => {
-    setModuleSwitchedOff("health", true);
+    setHealthFlag(false);
     await open("/persona/health-c1?at=item-1");
     await flush();
     expect(location.pathname).toBe("/tracks/health/health-c1");
@@ -270,23 +271,12 @@ describe("a Health conversation opened at a message with the module off", () => 
     expect(drawn.spaceAt).toBe("item-1");
     expect(drawn.chat).toBe(0);
   });
-
-  it.skipIf(!HEALTH)("leaves the same /s/… address on the ordinary chat while Health is on", async () => {
-    Object.assign(getState(), { conn: "online", loaded: true, features: optInModuleFeatures("health") });
-    await open("/s/mac/health-c1?at=item-1");
-    await flush();
-    expect(location.pathname).toBe("/s/mac/health-c1");
-    expect(drawn.chatSid).toBe("health-c1");
-    expect(drawn.at).toBe("item-1");
-    expect(drawn.space).toBe(0);
-  });
 });
 
-describe("a cold-start Health deep link with the module off", () => {
+describe("a cold-start Health deep link under permanent Core read-only archive", () => {
   const COLD_UUID = "11111111-1111-4111-8111-111111111111";
 
-  it.skipIf(!HEALTH)("holds a full-UUID /s link on a loading page until the first list proves it a Health conversation", async () => {
-    setModuleSwitchedOff("health", true);
+  it("holds a full-UUID /s link on a loading page until the first list proves it a Health conversation", async () => {
     await openCold(`/s/mac/${COLD_UUID}?at=item-1`);
     expect(getState().loaded).toBe(false);
     // no writer chat while the rows that prove the space have not arrived
@@ -302,8 +292,19 @@ describe("a cold-start Health deep link with the module off", () => {
     expect(drawn.chat).toBe(0);
   });
 
-  it.skipIf(!HEALTH)("holds an <parent>@<agent> message link cold, then opens the Health parent's read-only archive", async () => {
-    setModuleSwitchedOff("health", true);
+  it("unblocks an ordinary full-UUID /s link once the initial session list arrives", async () => {
+    await openCold(`/s/mac/${COLD_UUID}`);
+    expect(getState().loaded).toBe(false);
+    expect(drawn.chat).toBe(0);
+    act(() => upsertSession(row(COLD_UUID)));
+    act(() => Object.assign(getState(), { loaded: true }));
+    await flush();
+    expect(location.pathname).toBe(`/s/mac/${COLD_UUID}`);
+    expect(drawn.chatSid).toBe(COLD_UUID);
+    expect(drawn.space).toBe(0);
+  });
+
+  it("holds an <parent>@<agent> message link cold, then opens the Health parent's read-only archive", async () => {
     await openCold("/s/mac/health-c1@agent42?at=u1%230");
     expect(drawn.chat).toBe(0);
     act(() => upsertSession(row("health-c1", { assistant: true, space: "health" })));
@@ -315,8 +316,7 @@ describe("a cold-start Health deep link with the module off", () => {
     expect(drawn.chat).toBe(0);
   });
 
-  it.skipIf(!HEALTH)("holds a folded child's message link cold, then opens the Health parent's archive at the message", async () => {
-    setModuleSwitchedOff("health", true);
+  it("holds a folded child's message link cold, then opens the Health parent's archive at the message", async () => {
     await openCold("/s/box/health-kid?at=u1%230");
     expect(drawn.chat).toBe(0);
     act(() => upsertSession(row("health-c1", { assistant: true, space: "health" })));
@@ -334,7 +334,7 @@ describe("a cold-start Health deep link with the module off", () => {
   });
 
   it("a paged hub's summary-only Health row still moves a /s link to the archive after the first list", async () => {
-    setModuleSwitchedOff("health", true);
+    setHealthFlag(false);
     act(() => Object.assign(getState(), {
       loaded: true,
       sessionSummaries: [row("health-c1", { assistant: true, space: "health" })],
@@ -479,6 +479,19 @@ describe("the shell's session links", () => {
     act(() => doneSubagentPanelAsk("mac", "s2"));
   });
 
+  it.each(["chat", "term"] as const)("keeps an explicit %s view when a child opens its parent", async (view) => {
+    await open(`/s/mac/kid1?view=${view}`);
+    expect(location.pathname + location.search).toBe(`/s/mac/s1?view=${view}`);
+    expect(drawn.chatSid).toBe("s1");
+  });
+
+  it.each(["chat", "term"] as const)("keeps an explicit %s view when a worker opens its lead's tab", async (view) => {
+    await open(`/s/mac/mate?view=${view}`);
+    expect(location.pathname + location.search).toBe(`/t/mac/ts/tt/lead?view=${view}`);
+    expect(drawn.chatSid).toBe("lead");
+    act(() => doneTeamAsk("mac", "lead"));
+  });
+
   it("opens a worker's /s and /t links as its lead's page, which is asked to show the worker in its Team panel", async () => {
     let asked: ReturnType<typeof useTeamAsk>;
     function Probe() {
@@ -540,8 +553,8 @@ describe("the shell's session links", () => {
   });
 
   it("opens an earlier engine's session of a conversation as the conversation's chat", async () => {
-    await open("/s/mac/conv-claude");
-    expect(location.pathname).toBe("/s/mac/conv");
+    await open("/s/mac/conv-claude?view=chat");
+    expect(location.pathname + location.search).toBe("/s/mac/conv?view=chat");
     expect(drawn.chatSid).toBe("conv");
   });
 
@@ -581,8 +594,12 @@ describe("the browser tab's title on an Agent's page (web usability audit item 3
 describe("an address that is no page (web usability audit item 42)", () => {
   it("says the page isn't there, with the way to Overview, and keeps the address", async () => {
     await open("/foo-bar-unknown");
-    for (let i = 0; i < 20 && !host.textContent?.includes(t("not-found.page_title")); i++) await act(() => new Promise((r) => setTimeout(r, 10)));
-    expect(host.textContent).toContain(t("not-found.page_title"));
+    await act(async () => {
+      await import("./views/NotFound");
+    });
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain(t("not-found.page_title"));
+    }, { timeout: 5000 });
     expect(location.pathname).toBe("/foo-bar-unknown");
     expect(document.title).toMatch(new RegExp(`^(\\(\\d+\\) )?${t("app.title_not_found")} · Persona$`));
     const back = [...host.querySelectorAll("button")].find((b) => b.textContent === t("not-found.page_back"));

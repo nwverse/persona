@@ -54,6 +54,20 @@ func TestTerminalEntryTextOnlyForTheTerminal(t *testing.T) {
 	if !(TaskHandoff{Executable: `"/x"`}).Terminal() {
 		t.Error("a verified executable without the MCP is not the terminal entry")
 	}
+	for _, tc := range []struct {
+		h    TaskHandoff
+		want bool
+	}{
+		{TaskHandoff{}, false},
+		{TaskHandoff{Language: "English", Readonly: true}, false},
+		{TaskHandoff{MCP: true}, true},
+		{TaskHandoff{Executable: `"/opt/tools/persona-node"`}, true},
+		{TaskHandoff{MCP: true, Executable: `"/opt/tools/persona-node"`}, true},
+	} {
+		if got := tc.h.VerifiedEntry(); got != tc.want {
+			t.Errorf("%+v.VerifiedEntry() = %v, want %v", tc.h, got, tc.want)
+		}
+	}
 	if got := RenderTaskLeader(TaskLeader{}); strings.Contains(got, "`tool task_plan`") || strings.Contains(got, "from this terminal") {
 		t.Errorf("an MCP leader was pointed at the terminal: %s", got)
 	}
@@ -69,6 +83,17 @@ func TestReadonlyMCPTaskHandoffKeepsScopedReporting(t *testing.T) {
 	for _, writable := range []string{"delivery_pr", "merge of a Ready PR", "todo_repository_links_add"} {
 		if strings.Contains(got, writable) {
 			t.Errorf("read-only handoff contains %q", writable)
+		}
+	}
+}
+
+func TestToolPermissionScope(t *testing.T) {
+	for _, lang := range []string{"", "English", "日本語"} {
+		h := TaskHandoff{Language: lang}
+		for _, text := range []string{RenderTaskHandoff(h), RenderSlimTaskHandoff(SlimTaskHandoff{TaskHandoff: h})} {
+			if !strings.Contains(text, "Supervisor approval ≠ user consent") {
+				t.Errorf("missing tool permission scope for %q", lang)
+			}
 		}
 	}
 }

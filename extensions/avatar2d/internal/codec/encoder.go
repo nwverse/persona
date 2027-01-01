@@ -58,26 +58,13 @@ type info struct {
 // The C interface in codec_api.h represents ISVCEncoder as a vtable.
 type instance struct{ V *[9]uintptr }
 type Library struct {
+	handle  uintptr
 	create  func(**instance) int32
 	destroy func(*instance)
 }
 
-func open(path string) (*Library, error) {
-	h, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_LOCAL)
-	if err != nil {
-		return nil, fmt.Errorf("cannot load OpenH264 (check the system C++ runtime): %w", err)
-	}
-	l := new(Library)
-	for name, dst := range map[string]any{"WelsCreateSVCEncoder": &l.create, "WelsDestroySVCEncoder": &l.destroy} {
-		addr, err := purego.Dlsym(h, name)
-		if err != nil {
-			purego.Dlclose(h)
-			return nil, err
-		}
-		purego.RegisterFunc(dst, addr)
-	}
-	return l, nil
-}
+// open and Library.Close are platform specific: dl_unix.go loads the shared
+// library through purego, dl_other.go fails closed on platforms without it.
 
 // Encoder is owned by a single session's media loop.
 type Encoder struct {

@@ -17,7 +17,6 @@ import (
 
 	proto "github.com/nwverse/persona-extensions/extensions/voice/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/voice/internal/i18n"
-	"github.com/nwverse/persona-extensions/extensions/voice/internal/prompts"
 	"github.com/nwverse/persona/sdk/go/ext"
 )
 
@@ -44,7 +43,14 @@ func sendTimeout(s *proto.Session) time.Duration {
 }
 
 func newHubClient(base, token string) *hubClient {
-	return &hubClient{url: strings.TrimRight(base, "/"), token: token, http: &http.Client{}}
+	// No Client.Timeout: calls are bounded by per-request context deadlines (callTimeout by default,
+	// up to sendTimeout for resuming conversations). Refuses redirects so the hub Bearer token is
+	// never forwarded across hosts; nil Transport uses http.DefaultTransport (proxy, dial/TLS/idle timeouts).
+	return &hubClient{
+		url:   strings.TrimRight(base, "/"),
+		token: token,
+		http:  &http.Client{CheckRedirect: ext.NoRedirectCheck},
+	}
 }
 
 // hubError is a call the hub refused: its status, and what its body says (apierr's error, code, delivered, and a
@@ -345,14 +351,6 @@ func (h *hubClient) session(ctx context.Context, machine, id string) (*proto.Ses
 	return nil, nil
 }
 
-// meetingArtifacts would read recording id's shared materials (GET /api/v1/recordings/{id}/artifacts), which no
-// extension scope opens (#17851): the package reads none and asks for none. A meeting call's shared materials come
-// only from the meeting bot's meeting_context frames on the call (meeting.go), where the built-in also loads them from
-// the hub when the call starts and again for each new upstream session.
-func (h *hubClient) meetingArtifacts(context.Context, string) ([]prompts.VoiceMeetingArtifact, error) {
-	return nil, nil
-}
-
 // machineOnline: the hub has machine id connected (false when it does not know it).
 func (h *hubClient) machineOnline(ctx context.Context, id string) (bool, error) {
 	m, err := h.machine(ctx, id)
@@ -391,7 +389,7 @@ func (h *hubClient) resolve(ctx context.Context, id string, r proto.Resolution) 
 
 // triageSwitches are the hub's session triage switches (GET /api/v1/agents/triage, docs/assistant/agent-work.md "Switches"): whether
 // it triages an agent's stopped turn at all, and whether it goes on ("Continue") after a transient model error
-// (transient_retry, unset: on, also with the triage off) or once a usage limit resets (auto_continue).
+// (transient_retry, unset: off, also with the triage off) or once a usage limit resets (auto_continue).
 type triageSwitches struct {
 	Enabled        bool  `json:"enabled"`
 	AutoContinue   bool  `json:"auto_continue"`
@@ -405,10 +403,14 @@ func triageOff() triageSwitches {
 }
 
 // transientOn: the hub continues a transient model error by itself.
-func (sw triageSwitches) transientOn() bool { return sw.TransientRetry == nil || *sw.TransientRetry }
+func (sw triageSwitches) transientOn() bool { return sw.TransientRetry != nil && *sw.TransientRetry }
 
 func (h *hubClient) triage(ctx context.Context) (triageSwitches, error) {
-	return read[triageSwitches](ctx, h, "/api/v1/agents/triage")
+	sw, err := read[triageSwitches](ctx, h, "/api/v1/agents/triage")
+	if err == nil && sw.TransientRetry == nil {
+		sw.TransientRetry = new(true) // Only older managers omit the field, meaning on.
+	}
+	return sw, err
 }
 
 // interrupt stops the conversation's turn (the app's "Stop" button).

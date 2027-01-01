@@ -70,6 +70,7 @@ func TestHistoryBackwardIgnoresBotMentionsButKeepsHumanAndMineContext(t *testing
 // nor written. The human search hit at 300 (sender_type=user) keeps its ±8 window [292,308], the
 // owner anchor at 600 keeps its ±50 mine window [550,650], and the bot message at 610 inside it stays.
 func TestHistoryPositionalBotSearchAnchorRejudgedFromAroundPage(t *testing.T) {
+	t.Parallel()
 	const n = 700
 	step := 10 * time.Minute
 	start := recentStart(n, step)
@@ -206,11 +207,11 @@ func TestHistoryPositionalDroppedBotAnchorDoesNotCoverOverlappingHumanGap(t *tes
 	// (the full ht.run() flow creates it via ht.plan); approve the same selection the steps use.
 	ht.plan(true, nil)
 	sel := ht.e.Selection()
-	chat := planChat{ID: "g", Name: "Group g", Kind: "group", FiledAs: testSource}
+	chat := history.HistoryChat{ID: "g", Name: "Group g", Kind: "group", Source: testSource}
 	w := historyWork{
 		chat: chat,
 		id:   archiveID(testSource, "g"),
-		need: Need(sel, testSource, chat),
+		need: sel.Need(testSource, chat),
 	}
 	ht.d.source = testSource
 	ht.d.info = src.info
@@ -228,7 +229,7 @@ func TestHistoryPositionalDroppedBotAnchorDoesNotCoverOverlappingHumanGap(t *tes
 
 	// Step 1: the bot anchor's gap [50,150] is read around 100; the page carries the full bot
 	// message, so the anchor is dropped and its gap must not be marked covered.
-	if _, err := ht.d.stepPositional(ctx, ht.e, w, st); err != nil {
+	if _, err := ht.d.stepPositionalMode(ctx, ht.e, w, st, false); err != nil {
 		t.Fatalf("bot anchor step: %v", err)
 	}
 	if len(st.Positions.Anchors) != 0 {
@@ -241,7 +242,7 @@ func TestHistoryPositionalDroppedBotAnchorDoesNotCoverOverlappingHumanGap(t *tes
 	// The overlapping human anchor (pos 160, ±50 -> [110,210]) is processed next.
 	st.Positions.Anchors = append(st.Positions.Anchors, history.PositionAnchor{Pos: 160, At: msgs[160].At})
 	for i := 0; i < 200 && !st.Positions.WindowsDone; i++ {
-		if _, err := ht.d.stepPositional(ctx, ht.e, w, st); err != nil {
+		if _, err := ht.d.stepPositionalMode(ctx, ht.e, w, st, false); err != nil {
 			t.Fatalf("human window step %d: %v", i, err)
 		}
 	}
@@ -313,11 +314,11 @@ func TestHistoryPositionalCoexistingBotAndHumanAnchorsNarrowBotPage(t *testing.T
 	// (the full ht.run() flow creates it via ht.plan); approve the same selection the steps use.
 	ht.plan(true, nil)
 	sel := ht.e.Selection()
-	chat := planChat{ID: "g", Name: "Group g", Kind: "group", FiledAs: testSource}
+	chat := history.HistoryChat{ID: "g", Name: "Group g", Kind: "group", Source: testSource}
 	w := historyWork{
 		chat: chat,
 		id:   archiveID(testSource, "g"),
-		need: Need(sel, testSource, chat),
+		need: sel.Need(testSource, chat),
 	}
 	ht.d.source = testSource
 	ht.d.info = src.info
@@ -338,7 +339,7 @@ func TestHistoryPositionalCoexistingBotAndHumanAnchorsNarrowBotPage(t *testing.T
 		},
 	}
 
-	if _, err := ht.d.stepPositional(ctx, ht.e, w, st); err != nil {
+	if _, err := ht.d.stepPositionalMode(ctx, ht.e, w, st, false); err != nil {
 		t.Fatalf("narrow bot step: %v", err)
 	}
 	if len(st.Positions.Anchors) != 1 || st.Positions.Anchors[0].Pos != 160 {
@@ -349,7 +350,7 @@ func TestHistoryPositionalCoexistingBotAndHumanAnchorsNarrowBotPage(t *testing.T
 	}
 
 	for i := 0; i < 200 && !st.Positions.WindowsDone; i++ {
-		if _, err := ht.d.stepPositional(ctx, ht.e, w, st); err != nil {
+		if _, err := ht.d.stepPositionalMode(ctx, ht.e, w, st, false); err != nil {
 			t.Fatalf("human window step %d: %v", i, err)
 		}
 	}
@@ -373,6 +374,7 @@ func TestHistoryPositionalCoexistingBotAndHumanAnchorsNarrowBotPage(t *testing.T
 // and zero mention context spans. Direct named mentions (including messages carrying both Mentioned
 // and MentionedAll), pages that omit mention flags (fail open), and owner Mine anchors stay intact.
 func TestHistoryPositionalIncludeAllFalseDropsAtAllSearchAnchor(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		mentionCtx int
@@ -462,11 +464,11 @@ func TestHistoryPositionalDroppedAtAllAnchorPreservesOverlappingNamedMention(t *
 	})
 	ht.plan(true, nil)
 	sel := ht.e.Selection()
-	chat := planChat{ID: "g", Name: "Group g", Kind: "group", FiledAs: testSource}
+	chat := history.HistoryChat{ID: "g", Name: "Group g", Kind: "group", Source: testSource}
 	w := historyWork{
 		chat: chat,
 		id:   archiveID(testSource, "g"),
-		need: Need(sel, testSource, chat),
+		need: sel.Need(testSource, chat),
 	}
 	ht.d.source = testSource
 	ht.d.info = src.info
@@ -485,7 +487,7 @@ func TestHistoryPositionalDroppedAtAllAnchorPreservesOverlappingNamedMention(t *
 		},
 	}
 
-	if _, err := ht.d.stepPositional(ctx, ht.e, w, st); err != nil {
+	if _, err := ht.d.stepPositionalMode(ctx, ht.e, w, st, false); err != nil {
 		t.Fatalf("narrow @all step: %v", err)
 	}
 	if len(st.Positions.Anchors) != 1 || st.Positions.Anchors[0].Pos != 160 {
@@ -496,7 +498,7 @@ func TestHistoryPositionalDroppedAtAllAnchorPreservesOverlappingNamedMention(t *
 	}
 
 	for i := 0; i < 200 && !st.Positions.WindowsDone; i++ {
-		if _, err := ht.d.stepPositional(ctx, ht.e, w, st); err != nil {
+		if _, err := ht.d.stepPositionalMode(ctx, ht.e, w, st, false); err != nil {
 			t.Fatalf("named-mention window step %d: %v", i, err)
 		}
 	}
@@ -506,4 +508,77 @@ func TestHistoryPositionalDroppedAtAllAnchorPreservesOverlappingNamedMention(t *
 	if got := ht.kept("g"); !slices.Equal(got, span(110, 210)) {
 		t.Fatalf("archived positions %v, want %v", got, span(110, 210))
 	}
+}
+
+// Regression: when IgnoreBotSenders is enabled on a bot chat (HistoryChat.Bot=true) whose messages
+// omit SenderType, both backward reads (stepBackwards) and uncovered-year fallback reads
+// (stepFallback) must suppress mention anchors and NearMention context windows just as positional
+// reads do, while preserving owner Mine windows and owner-reacted messages.
+func TestHistoryBackwardAndFallbackIgnoreBotChatMentionsWithoutSenderType(t *testing.T) {
+	setup := func(t *testing.T, searchable bool) (*historyTest, []history.SourceMessage) {
+		t.Helper()
+		const n = 70
+		msgs := historyConv("b", n, recentStart(n, time.Hour), time.Hour, 20)
+		msgs[40].Mentioned = true // bot chat mention omitting SenderType
+		msgs[55].Reactions = []history.SourceReaction{{Key: "thumbsup", Mine: true}}
+		src := &fakeHistory{
+			info:  history.ArchiveSource{ID: testSource, History: true, HistoryAnchors: searchable},
+			chats: []history.HistoryChat{{ID: "b", Name: "Bot Chat", Kind: "group", Bot: true}},
+			convs: map[string][]history.SourceMessage{"b": msgs},
+		}
+		ht := newHistoryTest(t, src)
+		ht.selection(func(s *testSelection) {
+			mr := historyMessages(t, intPtr(2), intPtr(4), false)
+			r := mr.Rules["mentions"]
+			r.IgnoreBotSenders = boolPtr(true)
+			mr.Rules["mentions"] = r
+			s.History[testSource] = testHistorySelection{Messages: mr}
+		})
+		ht.plan(true, nil)
+		return ht, msgs
+	}
+
+	t.Run("backward", func(t *testing.T) {
+		ht, _ := setup(t, false)
+		ht.run()
+		want := append(span(18, 22), 55)
+		if got := ht.kept("b"); !slices.Equal(got, want) {
+			t.Fatalf("backward bot chat kept %v, want %v", got, want)
+		}
+		if rules := windowRules(t, ht, "b"); rules["mentions"] {
+			t.Fatalf("bot chat mentions leaked into NearMention: %v", rules)
+		}
+	})
+
+	t.Run("fallback", func(t *testing.T) {
+		ht, msgs := setup(t, true)
+		sel := ht.e.Selection()
+		chat := history.HistoryChat{ID: "b", Name: "Bot Chat", Kind: "group", Bot: true, Source: testSource}
+		w := historyWork{chat: chat, id: archiveID(testSource, "b"), need: sel.Need(testSource, chat)}
+		ht.d.source, ht.d.info = testSource, ht.src.info
+		ht.d.remotePacer = newHistoryPacer(PaceFor(ht.cfg.Sources[0]), ht.d.rng, time.UTC, ht.clock.Now(), time.Time{})
+		st := &history.HistoryState{
+			Source: testSource,
+			Mode:   history.HistoryAnchorMode,
+			State:  history.HistoryRunning,
+			Plan:   &w.need,
+			Positions: &history.PositionState{
+				WindowsDone: true,
+				Probed:      true,
+				Fallback:    []int{msgs[len(msgs)-1].At.Year()},
+			},
+		}
+		for i := 0; i < 20 && st.State != history.HistoryDone; i++ {
+			if _, err := ht.d.stepFallback(context.Background(), ht.e, w, st); err != nil {
+				t.Fatalf("stepFallback %d: %v", i, err)
+			}
+		}
+		want := append(span(18, 22), 55)
+		if got := ht.kept("b"); !slices.Equal(got, want) {
+			t.Fatalf("fallback bot chat kept %v, want %v", got, want)
+		}
+		if rules := windowRules(t, ht, "b"); rules["mentions"] {
+			t.Fatalf("fallback bot chat mentions leaked into NearMention: %v", rules)
+		}
+	})
 }

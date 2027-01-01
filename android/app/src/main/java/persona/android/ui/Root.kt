@@ -227,6 +227,17 @@ private fun PersonaRootContent(
                         val displayedAssistant by displayed.assistant.assistant.collectAsStateWithLifecycle()
                         CompositionLocalProvider(
                             LocalConnectionDetails provides connectionDetails,
+                            persona.feature.agents.LocalAgentHighlights provides remember(
+                                displayed, displayedAssistant.managerId, displayedAssistant.agentsHighlightsEnabled,
+                            ) {
+                                displayed.assistantManagement?.takeIf { displayedAssistant.agentsHighlightsEnabled }?.let { api ->
+                                    val manager = displayedAssistant.managerId
+                                    val scoped = api.forManager(manager)
+                                    persona.feature.agents.AgentHighlightsSource(
+                                        "${displayed.identity}:$manager", manager, scoped::agentHighlights,
+                                    )
+                                }
+                            },
                             persona.core.designsystem.LocalPersonaDesign provides if (demo) persona.core.designsystem.PersonaDesign.Default else persona.core.designsystem.LocalPersonaDesign.current,
                             persona.core.designsystem.LocalPersonaPack provides if (demo) null else persona.core.designsystem.LocalPersonaPack.current,
                             persona.core.designsystem.LocalPersonaName provides if (demo) "Persona" else persona.core.designsystem.LocalPersonaName.current,
@@ -295,7 +306,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val appearance = LocalAppStyleStore.current
     val consoleShell = rememberAgentConsoleShellState()
     val agentConsole = consoleShell.enabled
-    val merged = !agentConsole && SidebarLayout.effective(appearance?.sidebarChoice?.collectAsState()?.value, regular) == SidebarLayout.Merged
+    val phoneShell = rememberPhoneChatsShellRuntime(regular, agentConsole)
+    val phoneChats = phoneShell.enabled
+    val merged = !agentConsole && !phoneChats && SidebarLayout.effective(appearance?.sidebarChoice?.collectAsState()?.value, regular) == SidebarLayout.Merged
     val currentMerged = rememberUpdatedState(merged)
     val agentsListOwner = key(session.identity) { rememberViewModelStoreOwner() }
     // Automated captures start from each tab's root instead of whatever the previous capture left open;
@@ -323,7 +336,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             route.hubGroupId == null || route.hubGroupId == session.groups.groups.value.firstOrNull { it.selected }?.id
         }
     }
-    var selected by rememberSaveable { mutableStateOf(initialRoute?.tab ?: if (session.demo != null) AppTab.Persona else saved.tab) }
+    var selected by rememberSaveable { mutableStateOf(initialRoute?.tab ?: if (session.demo != null || phoneChats) AppTab.Persona else saved.tab) }
     var machine by rememberSaveable { mutableStateOf(saved.machine) }
     // Restorable: a saved route whose class this build lacks (a module left out) is dropped, not a crash (#13433).
     val assistantStack = rememberRestorableNavBackStack(AssistantRoute,
@@ -420,7 +433,8 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         showHost = ::showHost,
         allowCompactRoot = true,
     )
-    val sessions by session.sessions.sessions.collectAsStateWithLifecycle()
+    val sessionRows = session.sessions.sessions.collectAsStateWithLifecycle()
+    val sessions by sessionRows
     val assistant by session.assistant.assistant.collectAsStateWithLifecycle()
     val pending by session.interactions.pending.collectAsStateWithLifecycle()
     // A request that just arrived is felt while the app is in front, as on iOS (DESIGN_SYSTEM.md 4.3).
@@ -444,7 +458,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val homeTerminalEnabled by homeTerminalAvailable.collectAsStateWithLifecycle(false)
     // With several hub groups paired the Persona menu's heading ends with the selected group's name, as on iOS.
     val hubGroups by session.groups.groups.collectAsStateWithLifecycle()
-    val preferences by session.preferences.snapshots.collectAsStateWithLifecycle(AgentsPreferencesSnapshot())
+    val agentPreferences = remember(session.preferences) { session.preferences.snapshots }
+    val agentSettings = agentPreferences.collectAsStateWithLifecycle(AgentsPreferencesSnapshot())
+    val preferences by agentSettings
     LaunchedEffect(session.preferences) {
         session.preferences.watchDisplaySettings(kotlinx.coroutines.flow.flowOf(0))
     }
@@ -487,7 +503,6 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     val visibleAgentChat = remember { kotlinx.coroutines.flow.MutableStateFlow<SessionKey?>(null) }
     val heldAgentChat = remember { kotlinx.coroutines.flow.MutableStateFlow<SessionKey?>(null) }
     val finishedAgentChat = remember { kotlinx.coroutines.flow.MutableStateFlow<SessionKey?>(null) }
-    val agentPreferences = remember(session) { session.preferences.snapshots }
     val navigator = remember { AppNavigator(stacks, { selected }, { selected = it }, chatTab = { route ->
         currentKind(SessionKey(route.machineId, route.sessionId))?.let { if (it == ConversationKind.Assistant) AppTab.Persona else AppTab.Agents }
     }, openAssistant = { chat, select -> openAssistant(chat, select) }, inboxReturns = saved.inboxReturns,
@@ -602,6 +617,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         if (hubSelectionFrom != null && hubSelectionFrom == session.identity) return@LaunchedEffect
         settingsOpened = false
         consoleSettingsTab = false
+        phoneShell.moreShown.value = false
         sidebar.opened.value = false
         selected = openResolved(route)
         route.pairingLink?.let { link -> MainActivity.pendingPairLink.value = link }
@@ -610,7 +626,8 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
     }
     LaunchedEffect(store) {
         snapshotFlow {
-            ShellPosition(
+            if (phoneShell.suppressesShellPositionWrites) null
+            else ShellPosition(
                 selected,
                 machine,
                 stacks.mapNotNull { (tab, stack) ->
@@ -621,7 +638,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                 columnMemory.sidebarShown,
                 columnMemory.agentsShown,
             )
-        }.distinctUntilChanged().collect { position -> withContext(Dispatchers.IO) { store.save(position) } }
+        }.distinctUntilChanged().collect { position ->
+            if (position != null) withContext(Dispatchers.IO) { store.save(position) }
+        }
     }
     val visible = (if (selected == AppTab.Persona) hosts.current else stacks.getValue(selected)).lastOrNull()
     val visibleChat = when (visible) { is ChatRoute -> visible; is InteractionRoute -> visible.chat; else -> null }
@@ -633,7 +652,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         val unread = row?.agentState == AgentState.Unread
         val finished = row?.agentState == AgentState.Idle && row.work?.justFinished == true
         val unseen = row != null && (unread || finished) &&
-            agentPreferences.first().seen[row.key.path] != "${row.updatedAt.orEmpty()}|${row.rev ?: ""}"
+            agentPreferences.first().seen[row.key.path] != row.agentReadVersion
         heldAgentChat.value = agent?.takeIf { unseen && unread }
         finishedAgentChat.value = agent?.takeIf { unseen && finished }
         visibleAgentChat.value = agent
@@ -986,6 +1005,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                         hubConnected = connection == ConnectionState.Online,
                         onOpen = { key ->
                             dismissSidebar()
+                            phoneShell.moreShown.value = false
                             val route = ChatRoute(key.machineId, key.sessionId, ConversationKind.Assistant)
                             if (!embeddedAssistant) {
                                 selected = openResolved(ResolvedRoute(AppTab.Persona, route))
@@ -1010,6 +1030,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                         },
                         onAction = { action ->
                             dismissSidebar()
+                            phoneShell.moreShown.value = false
                             val wasOnPersona = selected == AppTab.Persona
                             if (window.regular || merged) {
                                 if (action == persona.feature.assistant.AssistantSidebarAction.MainConversation) {
@@ -1095,7 +1116,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                         merged = mergedContent,
                         onSchedule = if (merged) ({ sidebarDestination(SidebarScheduleRoute) }) else null,
                         sidebarNavigation = session.sidebarNavigation,
-                        management = sidebarManagement)
+                        management = sidebarManagement,
+                        phoneChatsHistory = phoneShell.active.value,
+                        onCloseHistory = { sidebar.opened.value = false })
                 }
                 if (merged) AssistantAppHost(navigator, sidebarContent) else sidebarContent()
             }
@@ -1132,11 +1155,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             )
             when (leadingAction) {
                 HomeLeadingAction.HiddenSpacer -> JPersonaButtonRoom()
-                HomeLeadingAction.OpenDrawer,
-                HomeLeadingAction.ToggleOverlay,
-                HomeLeadingAction.ShowColumn -> Box {
-                    // The dot is spoken too: that something waits at another assistant.
-                    val sidebarLabel = stringResource(R.string.app_sidebar).let { label ->
+                HomeLeadingAction.OpenDrawer, HomeLeadingAction.ToggleOverlay, HomeLeadingAction.ShowColumn -> Box {
+                    val phoneLeading = phoneShell.active.value && leadingAction == HomeLeadingAction.OpenDrawer
+                    val sidebarLabel = stringResource(if (phoneLeading) R.string.app_phone_chats_history_button else R.string.app_sidebar).let { label ->
                         if (!currentOthersWaiting.value) label
                         else stringResource(persona.core.designsystem.R.string.designsystem_manager_spoken, label,
                             stringResource(persona.core.designsystem.R.string.designsystem_manager_others_waiting))
@@ -1148,15 +1169,9 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                             HomeLeadingAction.ShowColumn -> setSidebarColumnBeside(true)
                             HomeLeadingAction.HiddenSpacer -> Unit
                         }
-                    })
-                    // Something waits at another assistant: the switcher's badges say where, as iOS's AssistantWaitingDot.
-                    if (currentMerged.value && currentAgentNeeds.value > 0) {
-                        JBadge(currentAgentNeeds.value, Modifier.align(Alignment.TopEnd))
-                    }
-                    if (currentOthersWaiting.value) {
-                        JStatusDot(Status.NeedsYou, Modifier.align(if (currentMerged.value) Alignment.TopStart else Alignment.TopEnd)
-                            .padding(Tokens.Space.xs), breathes = false)
-                    }
+                    }, history = phoneLeading)
+                    if (currentMerged.value && currentAgentNeeds.value > 0) { JBadge(currentAgentNeeds.value, Modifier.align(Alignment.TopEnd)) }
+                    if (currentOthersWaiting.value) { JStatusDot(Status.NeedsYou, Modifier.align(if (currentMerged.value) Alignment.TopStart else Alignment.TopEnd).padding(Tokens.Space.xs), breathes = false) }
                 }
             }
         }
@@ -1189,7 +1204,8 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                 val tabSplit = LocalAgentsTabSplit.current
                 val entrySplit = rememberEntrySplitDetail(tabSplit, entry.contentKey)
                 val consoleActive = consoleShell.active.value
-                val homeChromeValue = resolveShellHomeChrome(primary, consoleActive, items, badges, selected, mergedHere, barHeight,
+                val phoneChatsHere = phoneShell.active.value
+                val homeChromeValue = resolveShellHomeChrome(primary, consoleActive, items, badges, selected, mergedHere || phoneChatsHere, barHeight,
                     { currentLeading.value(assistantRoot) }, { consoleSettingsTab = false; navigator.selectTab(it) }) {
                     dismissSidebar(); if (settingsSheetStack.isEmpty()) settingsSheetStack.add(SettingsRoute); consoleSettingsTab = true
                 }
@@ -1261,7 +1277,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             agentsEntries(navigator, agents, machine, { machine = it },
                 terminalPanes = terminalsAvailable, homeTerminal = homeTerminalAvailable, listNavigator = agentsListNavigator, listOwner = agentsListOwner,
                 listReplacement = if (merged) ({ AgentsEmptyPage(null) }) else null)
-            shellOverviewAndScheduleEntries(navigator, session, services, currentAssistant, sessions, todos, pending, shellNeedsYou, preferences.mutes, extensionSlots, ::showAssistantHome, ::sidebarDestination) { openWithCard(it, fromPage = true) }
+            shellOverviewAndScheduleEntries(navigator, session, services, currentAssistant, sessionRows, todos, pending, shellNeedsYou, agentSettings, extensionSlots, ::showAssistantHome, ::sidebarDestination) { openWithCard(it, fromPage = true) }
             shellWorkspaceBoardEntry(navigator, session, currentAssistant, sessions, todos, pending, preferences.mutes) { dismissSidebar(); settingsSheetStack.clear(); settingsSheetStack.add(SettingsRoute); settingsOpened = true }
             shellPublishedPagesEntry(navigator, session)
             spaceEntries(navigator, agents)
@@ -1354,15 +1370,14 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             },
             LocalSidebarUsage provides sidebarUsage.takeIf { merged && session.machines != null }) {
           AssistantStackNavigationProbe(stackEvidence.route, stackEvidence.selectedKey)
-          // Only roots own the drawer's opening gesture. A pushed page keeps the edge for system Back.
-          JShellDrawer(
-              sidebar.opened.value && (!merged || !regular),
-              onDismiss = { sidebar.opened.value = false },
-              dragEnabled = !regular && (if (merged) visible == visibleRoot else selected == AppTab.Persona && assistantStack.size <= 1),
-              onOpen = { sidebar.opened.value = true },
-              drawer = { if (!merged || !regular) sharedSidebar(if (merged) mergedSidebarKey else "shared-sidebar", null) },
-          ) {
-          Box(Modifier.fillMaxSize().background(PersonaTheme.palette.background)) {
+          PhoneChatsShellHost(phoneShell, session, currentAssistant, hubFeatures, modulePlaces, healthModuleOn,
+              homeTerminalEnabled, publishedPagesEnabled, showLarkMessages, todosSupported, badges, agentNeeds,
+              inboxUnread, uncompletedTodosCount, othersWaiting, topPages, selected, visible, visibleRoot,
+              personaStack.size, agentsStack.size, assistantStack.size, regular, merged, settingsOpened, shell.automation,
+              { RegularShellNavigationSnapshot(selected, personaRoot, personaStack.toList(), assistantStack.toList(), agentsStack.toList(), regularAssistantSnapshotTarget(sidebar.active, sidebar.starterInFront)) },
+              { snap -> restoreRegularNavigationState(snap, store.load(), embeddedAssistant, currentKind, hosts, pageRoots, assistantStack, agentsStack, stacks, ::showHost, { selected = it }) { applyRegularAssistantRestore(it, sidebar) { key -> assistantPending = key } } },
+              { selected = it }, sidebar, ::dismissSidebar, ::showAssistantHome, { navigator.selectTab(AppTab.Agents) }, ::sidebarDestination,
+              { dismissSidebar(); settingsSheetStack.clear(); settingsSheetStack.add(SettingsRoute); settingsOpened = true }, sharedSidebar, mergedSidebarKey) {
             // One background for the window. Pages paint the same light at the same place (PageBackdrop), so in wide
             // windows the rail, the panes and the room between them read as one surface; cards are what separate them.
             // The strips beside a cutout or a side navigation bar show it too.
@@ -1571,8 +1586,6 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                 }
               }
             }
-
-          }
           }
           BackHandler(merged && columnsOver && sidebarOverlayShown.value) { sidebarOverlayShown.value = false }
           BackHandler(sidebar.opened.value) { sidebar.opened.value = false }

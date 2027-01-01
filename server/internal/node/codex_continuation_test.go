@@ -4,6 +4,8 @@ package node
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
 func TestCodexContinuationHasOneIdentityAndCurrentTranscript(t *testing.T) {
@@ -29,13 +32,13 @@ func TestCodexContinuationHasOneIdentityAndCurrentTranscript(t *testing.T) {
 	if got := rollouts(home); len(got) != 1 || got[0].id != remoteRaw || got[0].path != path {
 		t.Fatalf("continuation inventory: %+v", got)
 	}
-	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
 	rows := n.codexSessions(map[string]bool{})
 	if len(rows) != 1 || rows[0].SessionID != remoteRaw {
 		t.Fatalf("duplicate sessions: %+v", rows)
 	}
 	// A process holding the original must not move reads back to the old segment.
-	n.registerCodex(home, remoteRaw, original)
+	n.codexPool.Register(home, remoteRaw, original)
 	if got := n.transcriptPath(remoteRaw); got != path {
 		t.Fatalf("current transcript = %q, want %q", got, path)
 	}
@@ -44,7 +47,7 @@ func TestCodexContinuationHasOneIdentityAndCurrentTranscript(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	n.registerCodex(home, remoteRaw, original)
+	n.codexPool.Register(home, remoteRaw, original)
 	if got := n.transcriptPath(remoteRaw); got != path {
 		t.Fatal("equal filesystem timestamps changed the selected continuation")
 	}
@@ -73,12 +76,12 @@ func TestCodexDefaultHomeMadeLaterBehindALink(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.home = link
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.configureCodex(proto.CodexConfig{}) // at start: no ~/.codex yet
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	n.codexPool.Configure(proto.CodexConfig{}) // at start: no ~/.codex yet
 	now := time.Now()
 	writeRollout(t, link, remoteRaw, "/project", now, now)
-	n.configureCodex(proto.CodexConfig{})
+	n.codexPool.Configure(proto.CodexConfig{})
 	rows := n.codexSessions(map[string]bool{})
 	var ids []string
 	for _, r := range rows {
@@ -126,7 +129,7 @@ func TestOldCodexContinuationLookup(t *testing.T) {
 	for _, archived := range []bool{false, true} {
 		n := remoteTestNode(t)
 		base := t.TempDir()
-		old := time.Now().Add(-2 * codexWindow)
+		old := time.Now().Add(-2 * usagemeterlocal.CodexWindow)
 		writeRollout(t, base, remoteRaw, "/project", old, old)
 		home := canonicalCodexHome(filepath.Join(base, ".codex"), n.home) // as the node spells it
 		original := rolloutPath(home, remoteRaw)
@@ -146,9 +149,9 @@ func TestOldCodexContinuationLookup(t *testing.T) {
 			continuationFixture(t, active, remoteOther, remoteRaw)
 		}
 		expireRollouts(home, true)
-		n.configureCodex(proto.CodexConfig{Homes: []string{home}})
-		id := codexSourceID(home, remoteRaw, n.codexInventory().LegacyHome)
-		if got := n.oldCodexTranscript(id); got != path {
+		n.codexPool.Configure(proto.CodexConfig{Homes: []string{home}})
+		id := codexhome.SourceID(home, remoteRaw, n.codexPool.Inventory().LegacyHome)
+		if got := n.oldCodexTranscriptIn(id, nil); got != path {
 			t.Fatalf("old continuation lookup: %q, want %q", got, path)
 		}
 		if got := rolloutPath(home, remoteRaw); got != path {

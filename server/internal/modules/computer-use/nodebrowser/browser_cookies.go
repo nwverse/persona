@@ -15,20 +15,19 @@ import (
 	"fmt"
 	"log"
 	"os/exec"
-	"sort"
 	"strings"
 	"time"
 
-	"golang.org/x/net/publicsuffix"
-
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/browsercookies"
+	"github.com/nwverse/persona/server/internal/browsercookieswire"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const (
 	cookieSpace = "persona cookies" // the task space; closed again at the end of each call
 	// maxImport bounds one import: a browser's whole jar is a few thousand.
-	maxImport = 20000
+	maxImport = browsercookies.MaxImport
 )
 
 // cookieMark starts the line the script prints its result on.
@@ -40,97 +39,23 @@ const cookiesUnreadable = "读不到这台 Mac 上 ego 的登录，点「再试�
 // cookieLog is where a failed script's error goes (the node's log; tests replace it).
 var cookieLog = log.Printf
 
-// cdpCookie is a cookie as CDP's Network.setCookies takes it.
-type cdpCookie struct {
-	Name     string  `json:"name"`
-	Value    string  `json:"value"`
-	Domain   string  `json:"domain"`
-	Path     string  `json:"path"`
-	Expires  float64 `json:"expires,omitempty"`
-	Secure   bool    `json:"secure"`
-	HTTPOnly bool    `json:"httpOnly"`
-	SameSite string  `json:"sameSite,omitempty"`
-}
+// The pure cookie and site rules live in internal/browsercookies; these aliases and delegating helpers keep the node
+// browser's internal names and JSON shapes unchanged.
+type (
+	cdpCookie = browsercookieswire.CDPCookie
+	rawCookie = browsercookieswire.RawCookie
+)
 
-// toCDP turns the cookies into CDP's form, skipping what is expired or malformed. A host-only cookie's domain has no
-// leading dot (CDP then keeps it to that host); a domain cookie's has one.
+// toCDP delegates to internal/browsercookies.
 func toCDP(in []proto.BrowserCookie, now time.Time) (out []cdpCookie, skipped int) {
-	for _, c := range in {
-		d := strings.ToLower(strings.TrimSpace(c.Domain))
-		host := strings.TrimPrefix(d, ".")
-		if c.Name == "" || host == "" || strings.ContainsAny(host, "/ :") || len(c.Value) > 8192 || (c.Expires > 0 && c.Expires < float64(now.Unix())) {
-			skipped++
-			continue
-		}
-		if c.HostOnly {
-			d = host
-		} else {
-			d = "." + host
-		}
-		path := c.Path
-		if path == "" || !strings.HasPrefix(path, "/") {
-			path = "/"
-		}
-		same := ""
-		switch strings.ToLower(c.SameSite) {
-		case "strict":
-			same = "Strict"
-		case "lax":
-			same = "Lax"
-		case "none", "no_restriction":
-			same = "None"
-		}
-		secure := c.Secure || same == "None" // Chromium refuses SameSite=None without Secure
-		out = append(out, cdpCookie{Name: c.Name, Value: c.Value, Domain: d, Path: path, Expires: c.Expires, Secure: secure, HTTPOnly: c.HTTPOnly, SameSite: same})
-	}
-	return out, skipped
+	return browsercookies.ToCDP(in, now)
 }
 
-// siteOf is the site a cookie domain belongs to, as the user knows it: example.com for .www.example.com.
-func siteOf(domain string) string {
-	host := strings.TrimPrefix(strings.ToLower(domain), ".")
-	if s, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil {
-		return s
-	}
-	return host
-}
+// siteOf delegates to internal/browsercookies.
+func siteOf(domain string) string { return browsercookies.SiteOfDomain(domain) }
 
-// rawCookie is what CDP's getAllCookies gives, only the fields the summary and the clear need.
-type rawCookie struct {
-	Name    string  `json:"name"`
-	Domain  string  `json:"domain"`
-	Path    string  `json:"path"`
-	Expires float64 `json:"expires"`
-	Session bool    `json:"session"`
-}
-
-// sitesOf sums cookies up by site, the sites by name.
-func sitesOf(cs []rawCookie) []proto.BrowserCookieSite {
-	by := map[string]*proto.BrowserCookieSite{}
-	for _, c := range cs {
-		s := siteOf(c.Domain)
-		if s == "" {
-			continue
-		}
-		e := by[s]
-		if e == nil {
-			e = &proto.BrowserCookieSite{Domain: s}
-			by[s] = e
-		}
-		e.Count++
-		if !c.Session && c.Expires > 0 {
-			if t := time.Unix(int64(c.Expires), 0).UTC(); t.After(e.Expires) {
-				e.Expires = t
-			}
-		}
-	}
-	out := make([]proto.BrowserCookieSite, 0, len(by))
-	for _, e := range by {
-		out = append(out, *e)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Domain < out[j].Domain })
-	return out
-}
+// sitesOf delegates to internal/browsercookies.
+func sitesOf(cs []rawCookie) []proto.BrowserCookieSite { return browsercookies.SitesOf(cs) }
 
 // cookieScript is the script for one call: optionally set cookies, optionally delete the cookies of some sites (or
 // all), then list what is there, and close the task space. Only names, domains, paths and times come back. Nothing it
@@ -213,11 +138,9 @@ func cookiesCall(ctx context.Context, set []proto.BrowserCookie, clear []string,
 	if len(set) > 0 && len(cdp) == 0 {
 		return nil, errors.New("没有能导入的 cookie：都已过期或格式不对")
 	}
-	sites := make([]string, 0, len(clear))
-	for _, s := range clear {
-		if s = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), "."); s != "" && !strings.ContainsAny(s, "/ :") {
-			sites = append(sites, s)
-		}
+	sites := browsercookies.NormalizeClearSites(clear)
+	if !clearAll && len(clear) > 0 && len(sites) == 0 {
+		return nil, errors.New("specify valid sites to clear or set all=true")
 	}
 	r, err := runEgo(ctx, cookieScript(cdp, sites, clearAll), cookieMark)
 	if err != nil {
@@ -232,7 +155,7 @@ func cookiesCall(ctx context.Context, set []proto.BrowserCookie, clear []string,
 		}
 		// What failed in the script is ours to look at, not the user's: a JavaScript error said nothing they could act
 		// on (#1926). The log has it; no cookie's name or value is in such a message.
-		cookieLog("browser cookies: ego script failed: %s", nodekit.OneLine(msg, 2))
+		cookieLog("browser cookies: ego script failed: %s", osproc.OutputLine(msg, 2))
 		return nil, errors.New(cookiesUnreadable)
 	}
 	var cs []rawCookie
@@ -317,12 +240,12 @@ func egoBrowserCookiesExport(ctx context.Context, sites []string) (*proto.Browse
 		if code == "EGO_TASK_SPACE_USER_IN_CONTROL" || strings.Contains(msg, "USER_IN_CONTROL") {
 			return nil, errors.New("你正在 ego 里接管 Persona 的任务空间：先交还，再同步")
 		}
-		cookieLog("browser cookies export: ego script failed: %s", nodekit.OneLine(msg, 2))
+		cookieLog("browser cookies export: ego script failed: %s", osproc.OutputLine(msg, 2))
 		return nil, errors.New(cookiesUnreadable)
 	}
 	var all []cdpFullCookie
 	_ = json.Unmarshal(r["cookies"], &all)
 	return &proto.BrowserCookieExport{
-		Cookies: filterExportCookies(all, sites, time.Now()),
+		Cookies: browsercookies.FilterExportCookies(all, sites, time.Now()),
 	}, nil
 }

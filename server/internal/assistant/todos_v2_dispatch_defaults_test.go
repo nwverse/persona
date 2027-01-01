@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -148,11 +149,11 @@ func TestTodosV2DispatchDefaultsAutoSeenEndToEnd(t *testing.T) {
 	beforeAccept, _ := s.todoNow(td.ID)
 	reportCleanFindings(t, s, beforeAccept)
 	origAgents := append([]TodoAgent(nil), beforeAccept.Agents...)
-	reviewPayload, _ := json.Marshal(map[string]any{"todo_id": td.ID, "verdict": reviewAccepted, "note": "Verified", "checks": []map[string]any{{"criterion": "tests pass", "met": true, "evidence": "ok"}}})
+	reviewPayload, _ := json.Marshal(map[string]any{"todo_id": td.ID, "verdict": todobook.ReviewAccepted, "note": "Verified", "checks": []map[string]any{{"criterion": "tests pass", "met": true, "evidence": "ok"}}})
 	if out, err := s.toolTaskReview(ctx, "lead0001", reviewPayload); err != nil {
 		t.Fatalf("toolTaskReview: err=%v out=%s", err, out)
 	}
-	if afterAccept, _ := s.todoNow(td.ID); afterAccept.DoneAt == nil || afterAccept.SeenAt == nil || afterAccept.AutoSeenUndone || s.seenAt("box", "auto_e2e_w1").IsZero() {
+	if afterAccept, _ := s.todoNow(td.ID); afterAccept.DoneAt == nil || afterAccept.SeenAt == nil || afterAccept.AutoSeenUndone || s.fleet.list.SeenAt("box", "auto_e2e_w1").IsZero() {
 		t.Fatalf("expected auto-seen after leader review accept: %+v", afterAccept)
 	}
 	if wUndo := doTodoHTTP(s, http.MethodDelete, "/api/v1/todos/"+td.ID+"/seen", ""); wUndo.Code != http.StatusOK {

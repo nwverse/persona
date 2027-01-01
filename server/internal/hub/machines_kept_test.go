@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -233,7 +234,7 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 	if ids := ownListIDs(t, file); len(ids) != 1 || h.keptBy("lap") != "" || h.machineByID("lap") != nil {
 		t.Fatalf("after the removal: own list %v", ids)
 	}
-	if _, ok := h.authenticate(ctx, lapToken); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, lapToken, h.credentialLookupDeps()); ok {
 		t.Fatal("its Persona Link credential still works after the removal")
 	}
 
@@ -443,9 +444,7 @@ func TestSettleOwnListAsTheKeeperHasIt(t *testing.T) {
 	a.mu.Unlock()
 	requireNoError(t, os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(`{"machines":[`+desk+`]}`), 0o600))
 	h.addMachineLive(MachineConfig{ID: "desk", Name: "Desk", Kind: "ssh", SSHHost: "desk.example"})
-	h.devices.moving.Lock()
-	h.devices.assign["desk"] = a.id
-	h.devices.moving.Unlock()
+	_ = h.devices.owners.Transfer(ctx, nil, "desk", a.id, "")
 	h.settleOwnList(a.id)
 	if !strings.Contains(string(a.has("desk")), "desk.example") || len(hubJSONMachines(t, h.cfg.dir)) != 1 {
 		t.Fatalf("the edited entry: a has %s, hub.json %v", a.has("desk"), hubJSONMachines(t, h.cfg.dir))
@@ -457,9 +456,7 @@ func TestSettleOwnListAsTheKeeperHasIt(t *testing.T) {
 
 	// One that left hub.json (removed in the admin page, gone at the restart) is not put back.
 	h.addMachineLive(MachineConfig{ID: "left", Name: "Left", Kind: "ssh", SSHHost: "left.example"})
-	h.devices.moving.Lock()
-	h.devices.assign["left"] = a.id
-	h.devices.moving.Unlock()
+	_ = h.devices.owners.Transfer(ctx, nil, "left", a.id, "")
 	h.settleOwnList(a.id)
 	if a.has("left") != nil || h.keptBy("left") != "" {
 		t.Fatal("a machine removed from hub.json was put to its manager")
@@ -572,9 +569,7 @@ func TestADedicatedKeptMachineNeverGoesToTheCarrier(t *testing.T) {
 	if _, err := h.moveMachine(ctx, "ded", c.id); err != nil {
 		t.Fatal(err)
 	}
-	h.devices.mu.Lock()
-	reserved := h.devices.assign["ded"]
-	h.devices.mu.Unlock()
+	reserved := h.devices.owners.Reservation("ded")
 	if c.has("ded") == nil || b.has("ded") != nil || reserved != c.id {
 		t.Fatalf("after the move to c: reservation %q", reserved)
 	}

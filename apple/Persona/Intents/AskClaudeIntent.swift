@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import PersonaWire
 
 /// "Ask an Agent": sends a message to the newest live session on a machine, or starts a new one.
 struct AskClaudeIntent: AppIntent {

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -55,7 +56,7 @@ func (c *Config) host() string {
 var (
 	ErrNoMachine   = errors.New("the machine is not one of the hub's")
 	ErrOffline     = errors.New("the machine is offline")
-	ErrNodeTooOld  = errors.New("the machine's jarvisd is too old")
+	ErrNodeTooOld  = errors.New("the machine's personad is too old")
 	ErrNoGh        = errors.New("gh is not installed")
 	ErrNotSignedIn = errors.New("gh is not signed in")
 	// ErrHubTooOld: the hub cannot hand an extension a computer's gh login (no connector.credentials.gh_token).
@@ -99,6 +100,10 @@ type Connector struct {
 	status    connector.Status
 	accountID int64
 	poke      chan struct{}
+	watchPoke chan struct{}
+	// scopeChanged, when set by the serve layer, tells the hub to refresh actions
+	// after the OAuth scopes (and thus write capability) changed.
+	scopeChanged func()
 	// authGen increments when the sign-in changes so in-flight polls/fetches from a previous account
 	// cannot resurrect tokens or repopulate caches.
 	authGen uint64
@@ -137,10 +142,29 @@ type Connector struct {
 
 	lists listCache // pagedata.go: the page's lists
 
+	people peopleCache // people_lookup.go: cached /users/{login} profiles
+
 	// Running as an extension (extension.go): the user's triage rules, and how a computer's gh login is asked for.
 	rules    string
 	filter   InboxFilter // filter.go: the repositories and kinds the inbox takes
 	hubFetch func(ctx context.Context, machine, host string) (string, error)
+
+	// gate admits background work (Watch polls, Run's sign-in check and cursor migration); nil admits all.
+	gate connector.WorkGate
+}
+
+// WithWorkGate shares the program's package-replacement drain gate with the connector's background loops. It must
+// be called before Run and Watch start.
+func (c *Connector) WithWorkGate(g connector.WorkGate) {
+	c.gate = g
+}
+
+// beginWork admits one background unit; a nil gate always admits.
+func (c *Connector) beginWork() (func(), bool) {
+	if c.gate == nil {
+		return func() {}, true
+	}
+	return c.gate.Begin()
 }
 
 // noteRate records how many requests GitHub still allows this hour, keeping the core and search quotas apart.
@@ -208,8 +232,8 @@ func (c *Connector) notePauseFor(gen uint64, h http.Header, err error) {
 	}
 	now := time.Now()
 	var until time.Time
-	if seconds, parseErr := strconv.Atoi(h.Get("Retry-After")); parseErr == nil && seconds > 0 {
-		until = now.Add(time.Duration(seconds) * time.Second)
+	if delay, ok := parseRetryAfterSeconds(h.Get("Retry-After")); ok {
+		until = now.Add(delay)
 	} else if date, parseErr := http.ParseTime(h.Get("Retry-After")); parseErr == nil && date.After(now) {
 		until = date
 	} else if epoch, parseErr := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64); parseErr == nil && usedUp && time.Unix(epoch, 0).After(now) {
@@ -235,19 +259,66 @@ func (c *Connector) notePauseFor(gen uint64, h http.Header, err error) {
 	}
 }
 
+const maxRetryAfterSeconds = math.MaxInt64 / int64(time.Second)
+
+func parseRetryAfterSeconds(raw string) (time.Duration, bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0, false
+	}
+	secs, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(v, "-") {
+			return time.Duration(math.MaxInt64), true
+		}
+		return 0, false
+	}
+	if secs <= 0 {
+		return 0, false
+	}
+	if secs > maxRetryAfterSeconds {
+		return time.Duration(math.MaxInt64), true
+	}
+	return time.Duration(secs) * time.Second, true
+}
+
+// rateLimitLocked is the single judgement of an active GitHub rate limit, shared by Status and the snapshot
+// tool's retry hint: until is when all request windows end (the later of the core quota reset and the explicit
+// pause), message is the Status sentence for the window that currently holds the connector. Callers hold c.mu.
+func (c *Connector) rateLimitLocked(now time.Time) (until time.Time, message string) {
+	paused := now.Before(c.pausedUntil)
+	low := c.rateLow && now.Before(c.rateReset)
+	if low {
+		until = c.rateReset
+	}
+	if paused && c.pausedUntil.After(until) {
+		until = c.pausedUntil
+	}
+	switch {
+	case paused:
+		message = fmt.Sprintf("GitHub 请求暂时受限，约 %d 分钟后自动重试", int(time.Until(c.pausedUntil).Minutes())+1)
+	case low:
+		// minutes, not a clock time: the hub's clock is not in the user's time zone
+		message = fmt.Sprintf("这个小时的 GitHub 请求额度快用完了，约 %d 分钟内只看通知", int(time.Until(c.rateReset).Minutes())+1)
+	}
+	return until, message
+}
+
 // limitedUntil is when the core quota's low state or the connector-wide pause stops holding requests back, zero
 // when neither is active.
 func (c *Connector) limitedUntil(now time.Time) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var until time.Time
-	if c.rateLow && now.Before(c.rateReset) {
-		until = c.rateReset
-	}
-	if c.pausedUntil.After(now) && c.pausedUntil.After(until) {
-		until = c.pausedUntil
-	}
+	until, _ := c.rateLimitLocked(now)
 	return until
+}
+
+// RateLimit reports the active limit's end and the human sentence Status shows for it; the zero time means no
+// limit is active. tools.call uses it to answer retry_after without keeping a second rate-limit state.
+func (c *Connector) RateLimit() (time.Time, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rateLimitLocked(time.Now())
 }
 
 // pauseLeft is how long the explicit GitHub-requested pause still holds, independent of the core quota's low state.
@@ -275,8 +346,9 @@ func New(cfg Config, machine string, fetch TokenSource) *Connector {
 		waiting, source = notSignedIn, SourceDevice
 	}
 	return &Connector{cfg: cfg, machine: machine, machineID: cfg.Auth.FromMachine, fetch: fetch, source: source, api: api,
-		authGen: 1, web: "https://" + cfg.host(), client: httpClient(cfg), opts: cfg.Inbox, now: time.Now,
-		status: connector.Status{State: connector.StateNotSignedIn, Error: waiting}, poke: make(chan struct{}, 1)}
+		authGen: 1, etags: etagCache{gen: 1}, lists: listCache{gen: 1},
+		web: "https://" + cfg.host(), client: httpClient(cfg), opts: cfg.Inbox, now: time.Now,
+		status: connector.Status{State: connector.StateNotSignedIn, Error: waiting}, poke: make(chan struct{}, 1), watchPoke: make(chan struct{}, 1)}
 }
 
 func (c *Connector) ID() string   { return "github" }
@@ -310,13 +382,11 @@ func (c *Connector) Status(context.Context) connector.Status {
 	case c.source == SourceMachine && c.fetch != nil:
 		st.Via = "来自 " + c.machine + " 的 gh 登录"
 	}
-	if st.State == connector.StateOK && c.pausedUntil.After(time.Now()) {
-		st.State = connector.StateRateLimited
-		st.Error = fmt.Sprintf("GitHub 请求暂时受限，约 %d 分钟后自动重试", int(time.Until(c.pausedUntil).Minutes())+1)
-	} else if st.State == connector.StateOK && c.rateLow && time.Now().Before(c.rateReset) {
-		st.State = connector.StateRateLimited
-		// minutes, not a clock time: the hub's clock is not in the user's time zone
-		st.Error = fmt.Sprintf("这个小时的 GitHub 请求额度快用完了，约 %d 分钟内只看通知", int(time.Until(c.rateReset).Minutes())+1)
+	if st.State == connector.StateOK {
+		if until, message := c.rateLimitLocked(time.Now()); !until.IsZero() {
+			st.State = connector.StateRateLimited
+			st.Error = message
+		}
 	}
 	return st
 }
@@ -362,9 +432,14 @@ func (c *Connector) AuthEpoch() uint64 { return c.authGeneration() }
 
 type authEpochContextKey struct{}
 
-// WithAuthEpoch binds one external write to the generation its preview was made under.
+// WithAuthEpoch binds a request to the generation that supplied its inputs.
 func WithAuthEpoch(ctx context.Context, epoch uint64) context.Context {
 	return context.WithValue(ctx, authEpochContextKey{}, epoch)
+}
+
+func authEpochMismatch(ctx context.Context, gen uint64) bool {
+	expected, ok := ctx.Value(authEpochContextKey{}).(uint64)
+	return ok && expected != gen
 }
 
 func (c *Connector) authGeneration() uint64 {
@@ -389,20 +464,48 @@ func (c *Connector) invalidateAccountLocked() {
 	c.accountID = 0
 }
 
+// syncListsGenLocked discards cached lists and in-flight readers from any older auth generation.
+// Must be called with c.lists.mu held.
+func (c *Connector) syncListsGenLocked() uint64 {
+	cur := c.authGeneration()
+	if c.lists.gen != cur {
+		c.lists.tabs = nil
+		c.lists.reading = nil
+		c.lists.gen = cur
+	}
+	return cur
+}
+
+// syncETagsGenLocked discards cached responses, job logs, readers, and avatars from any older auth generation.
+// Must be called with c.etags.mu held.
+func (c *Connector) syncETagsGenLocked() uint64 {
+	cur := c.authGeneration()
+	if c.etags.gen != cur {
+		c.etags.m = nil
+		c.etags.logs = nil
+		c.etags.reading = nil
+		c.etags.avatars = nil
+		c.etags.gen = cur
+	}
+	return cur
+}
+
 func (c *Connector) clearAccountCaches() {
 	c.etags.mu.Lock()
-	c.etags.m = nil
-	c.etags.logs = nil
-	c.etags.avatars = nil
+	c.syncETagsGenLocked()
 	c.etags.mu.Unlock()
 
 	c.lists.mu.Lock()
-	c.lists.tabs = nil
+	c.syncListsGenLocked()
 	c.lists.mu.Unlock()
 
 	c.inbox.mu.Lock()
 	c.inbox.clear()
 	c.inbox.mu.Unlock()
+
+	c.people.mu.Lock()
+	c.syncPeopleCacheGenLocked()
+	c.people.mu.Unlock()
 }
 
 // Run checks the sign-in now and then until ctx ends: again soon while it fails, and when the machine connects.
@@ -432,8 +535,18 @@ func (c *Connector) check(ctx context.Context) {
 		Login string `json:"login"`
 		ID    int64  `json:"id"`
 	}
-	h, err := c.Get(ctx, "/user", &user)
+	_, h, reqGen, err := c.requestWithGen(ctx, http.MethodGet, "/user", nil, nil, &user, nil)
+	if err == nil && reqGen != 0 {
+		gen = reqGen
+	}
 	if err == nil && c.dataDir != "" {
+		// The migration rewrites the data directory (legacy device secrets and message cursors), so it is the one
+		// unit of this loop the drain gate counts; the /user read above stays free.
+		finish, ok := c.beginWork()
+		if !ok {
+			return
+		}
+		defer finish()
 		c.saving.Lock()
 		defer c.saving.Unlock()
 		c.migrateMessageCursors(ctx, user.Login, user.ID, gen)
@@ -445,18 +558,29 @@ func (c *Connector) check(ctx context.Context) {
 	}
 	accountChanged := false
 	if err == nil {
-		if c.dataDir != "" && c.status.Account != "" &&
+		if c.status.Account != "" &&
 			(!strings.EqualFold(c.status.Account, user.Login) ||
 				c.accountScope(c.status.Account, c.accountID) != c.accountScope(user.Login, user.ID)) {
 			c.authGen++
+			c.clearRateStateLocked()
 			accountChanged = true
 		}
+		wasSignedIn := c.status.State == connector.StateOK
+		wasWrite := CanWrite(c.scopes, c.scopesKnown)
 		c.scopes, c.scopesKnown = scopesOf(h)
+		writeChanged := wasWrite != CanWrite(c.scopes, c.scopesKnown)
+		hook := c.scopeChanged
 		c.status = connector.Status{State: connector.StateOK, Account: user.Login, LastSync: time.Now().UTC(), LastEvent: c.status.LastEvent}
 		c.accountID = user.ID
 		c.mu.Unlock()
 		if accountChanged {
 			c.clearAccountCaches()
+		}
+		if !wasSignedIn || accountChanged {
+			c.kickWatch()
+		}
+		if writeChanged && hook != nil {
+			hook()
 		}
 		return
 	}
@@ -509,49 +633,61 @@ var errWritePermission = errors.New("the GitHub token's known scopes do not allo
 // currentToken is the token in memory, fetching one only when there is none or (refresh) GitHub refused it: a machine
 // that went offline leaves the one in memory in use.
 func (c *Connector) currentToken(ctx context.Context, refresh bool) (string, error) {
+	tok, _, err := c.currentTokenWithGen(ctx, refresh)
+	return tok, err
+}
+
+// currentTokenWithGen returns the active token together with the auth generation it belongs to, atomically under c.mu.
+func (c *Connector) currentTokenWithGen(ctx context.Context, refresh bool) (string, uint64, error) {
 	c.mu.Lock()
-	tok := c.token
-	c.mu.Unlock()
+	tok, gen := c.token, c.authGen
 	if tok != "" && !refresh {
-		return tok, nil
+		c.mu.Unlock()
+		return tok, gen, nil
 	}
-	c.mu.Lock()
-	source, fetch, gen := c.source, c.fetch, c.authGen
+	source, fetch := c.source, c.fetch
 	c.mu.Unlock()
 	if source == SourceDevice {
 		d := c.deviceState(ctx)
-		if d.Token == "" {
-			return "", errNoDeviceLogin
-		}
 		c.mu.Lock()
+		if c.authGen != gen || c.source != SourceDevice {
+			c.mu.Unlock()
+			return "", 0, ErrAccountChanged
+		}
+		if d.Token == "" {
+			c.mu.Unlock()
+			return "", 0, errNoDeviceLogin
+		}
 		c.token = d.Token
 		c.mu.Unlock()
-		return d.Token, nil
+		return d.Token, gen, nil
 	}
 	if fetch == nil {
-		return "", ErrNoMachine
+		return "", 0, ErrNoMachine
 	}
 	fresh, err := fetch(ctx, c.cfg.host())
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	c.mu.Lock()
-	if c.authGen != gen {
+	if c.authGen != gen || c.source != SourceMachine {
 		c.mu.Unlock()
-		return "", ErrNotSignedIn
+		return "", 0, ErrAccountChanged
 	}
-	changed := refresh && c.token != fresh && c.status.Account != ""
+	changed := refresh && c.token != fresh && (c.token != "" || c.status.Account != "")
 	c.token = fresh
 	if changed {
+		c.scopes, c.scopesKnown = nil, false
 		c.invalidateAccountLocked()
 		c.status = statusWaiting("Rechecking GitHub sign-in.")
 	}
+	newGen := c.authGen
 	c.mu.Unlock()
 	if changed {
 		c.clearAccountCaches()
 		c.kickCheck()
 	}
-	return fresh, nil
+	return fresh, newGen, nil
 }
 
 // Get reads path of the REST API into out (JSON; a *[]byte takes the body as it is; nil drops it), refetching the
@@ -571,46 +707,67 @@ func (c *Connector) raw(ctx context.Context, path string) (string, error) {
 // request sends one API request with the extra headers hdr and body (JSON), decoding the answer into out (as Get);
 // it returns the status (304 is not an error: out is left as it is).
 func (c *Connector) request(ctx context.Context, method, path string, hdr http.Header, body []byte, out any) (int, http.Header, error) {
-	tok, err := c.currentToken(ctx, false)
+	return c.requestInSession(ctx, method, path, hdr, body, out, nil)
+}
+
+// A sequence of dependent reads can pin its credential at send time. A
+// normal standalone read still refreshes on a 401. During a comparison the
+// refresh can update sign-in for the next call, but cannot replay a request
+// under another credential.
+type readSession struct{ token string }
+
+func (c *Connector) requestInSession(ctx context.Context, method, path string, hdr http.Header, body []byte, out any, session *readSession) (int, http.Header, error) {
+	code, h, _, err := c.requestWithGen(ctx, method, path, hdr, body, out, session)
+	return code, h, err
+}
+
+func (c *Connector) requestWithGen(ctx context.Context, method, path string, hdr http.Header, body []byte, out any, session *readSession) (int, http.Header, uint64, error) {
+	tok, gen, err := c.currentTokenWithGen(ctx, false)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, 0, err
 	}
-	gen := c.authGeneration()
 	read := method == http.MethodGet || method == http.MethodHead ||
 		(method == http.MethodPost && path == "/graphql" && readOnlyGraphQL(body))
-	if expected, ok := ctx.Value(authEpochContextKey{}).(uint64); ok && expected != gen {
-		return 0, nil, ErrAccountChanged
-	}
 	for attempt := 0; ; attempt++ {
+		if expected, ok := ctx.Value(authEpochContextKey{}).(uint64); ok && expected != gen {
+			return 0, nil, gen, ErrAccountChanged
+		}
+		if session != nil {
+			if session.token == "" {
+				session.token = tok
+			}
+			if !read || tok == "" || tok != session.token {
+				return 0, nil, gen, ErrAccountChanged
+			}
+		}
 		if !read {
 			c.mu.Lock()
 			allowed := CanWrite(c.scopes, c.scopesKnown)
 			c.mu.Unlock()
 			if !allowed {
-				return 0, nil, errWritePermission
+				return 0, nil, gen, errWritePermission
 			}
 		}
 		resp, err := c.send(ctx, method, path, hdr, body, tok)
 		if err != nil && c.authGeneration() != gen {
-			return 0, nil, ErrAccountChanged
+			return 0, nil, gen, ErrAccountChanged
 		}
 		if errors.Is(err, errBadProxy) {
-			return 0, nil, err // names the setting, not the token: nothing to scrub, and explain must see it
+			return 0, nil, gen, err // names the setting, not the token: nothing to scrub, and explain must see it
 		}
 		if err != nil {
-			return 0, nil, errors.New(Scrub(err.Error()))
+			return 0, nil, gen, errors.New(Scrub(err.Error()))
 		}
 		if c.authGeneration() != gen {
 			resp.Body.Close()
-			return resp.StatusCode, resp.Header, ErrAccountChanged
+			return resp.StatusCode, resp.Header, gen, ErrAccountChanged
 		}
 		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 && read {
 			resp.Body.Close()
 			// The machine may have signed in again since: ask it once more.
-			if tok, err = c.currentToken(ctx, true); err != nil {
-				return 0, nil, err
+			if tok, gen, err = c.currentTokenWithGen(ctx, true); err != nil {
+				return 0, nil, 0, err
 			}
-			gen = c.authGeneration()
 			continue
 		}
 		defer resp.Body.Close()
@@ -621,14 +778,14 @@ func (c *Connector) request(ctx context.Context, method, path string, hdr http.H
 		}
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 		if err != nil {
-			return 0, resp.Header, errors.New(Scrub(err.Error()))
+			return 0, resp.Header, gen, errors.New(Scrub(err.Error()))
 		}
 		code := resp.StatusCode
 		switch {
 		case code == http.StatusUnauthorized:
-			return code, resp.Header, errUnauthorized
+			return code, resp.Header, gen, errUnauthorized
 		case code == http.StatusNotModified:
-			return code, resp.Header, nil
+			return code, resp.Header, gen, nil
 		case code >= 300:
 			var e struct {
 				Message string `json:"message"`
@@ -638,16 +795,16 @@ func (c *Connector) request(ctx context.Context, method, path string, hdr http.H
 			if code == http.StatusTooManyRequests || code == http.StatusForbidden {
 				c.notePauseFor(gen, resp.Header, reqErr)
 			}
-			return code, resp.Header, reqErr
+			return code, resp.Header, gen, reqErr
 		}
 		if text, ok := out.(*[]byte); ok {
 			*text = raw
 		} else if out != nil {
 			if err := json.Unmarshal(raw, out); err != nil {
-				return code, resp.Header, fmt.Errorf("GitHub %s %s: %v", method, path, err)
+				return code, resp.Header, gen, fmt.Errorf("GitHub %s %s: %v", method, path, err)
 			}
 		}
-		return code, resp.Header, nil
+		return code, resp.Header, gen, nil
 	}
 }
 

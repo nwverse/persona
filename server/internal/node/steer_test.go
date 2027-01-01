@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,46 +28,50 @@ func TestSteerCodexTurn(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := remoteTestNode(t)
+			if tc.approval {
+				hub := withFakeHub(t, n)
+				release := make(chan struct{})
+				t.Cleanup(func() { close(release) })
+				hub.answers(func(proto.Interaction) proto.Resolution { <-release; return proto.Resolution{Cancel: true} })
+			}
 			home := t.TempDir()
 			f, c := connectRemoteFixture(t, n, home, "one", remoteRaw)
-			id := n.registerCodex(home, remoteRaw, "")
+			id := n.codexPool.Register(home, remoteRaw, "")
 			if err := n.send(t.Context(), id, "first", nil, sendOpts{}); err != nil {
 				t.Fatal(err)
 			}
-			c.mu.Lock()
-			thread := c.threads[remoteRaw]
+			thread := c.LoadedThreads()[remoteRaw]
 			if tc.ended {
-				thread.status, thread.ended, thread.turn = proto.StatusIdle, thread.turn, ""
-				c.threads[remoteRaw] = thread
+				fixtureEvent(c, remoteRaw, "turn/completed", map[string]any{"turn": map[string]any{"id": c.LoadedThreads()[remoteRaw].Turn()}})
 			}
 			if tc.approval {
-				c.asks["approval"] = &remoteAsk{thread: remoteRaw, cancel: func() {}}
+				fixtureNotice(c, codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "itemId": "command", "command": "pwd"}))
+				waitFor(t, "pending approval", func() bool { return c.HasThreadAsk(remoteRaw) })
 			}
-			c.mu.Unlock()
 			if tc.pending {
 				n.setPendingInteractionSessions([]string{id})
 			}
-			f.mu.Lock()
+			f.Mu.Lock()
 			if tc.rejection != "" {
-				f.reject, f.rejectMessage = "turn/steer", tc.rejection
+				f.Reject, f.RejectMessage = "turn/steer", tc.rejection
 			}
-			f.response = func(method string, _ map[string]any) (any, bool) {
+			f.Response = func(method string, _ map[string]any) (any, bool) {
 				return map[string]any{"queuedSubmission": map[string]string{"id": "held"}}, method == "thread/queue/add"
 			}
-			f.mu.Unlock()
+			f.Mu.Unlock()
 			ctx, queued := withSendQueued(t.Context())
 			err := n.send(ctx, id, "next", nil, sendOpts{Steer: true})
-			if (err != nil) != tc.wantErr || f.count("turn/start") != 1+tc.start || f.count("turn/steer") != tc.steer || f.count("thread/queue/add") != tc.queue || *queued != (tc.queue == 1) || f.count("turn/interrupt") != 0 {
-				t.Fatalf("err %v, starts %v, steers %v, queued %v", err, f.sent("turn/start"), f.sent("turn/steer"), *queued)
+			if (err != nil) != tc.wantErr || f.Count("turn/start") != 1+tc.start || f.Count("turn/steer") != tc.steer || f.Count("thread/queue/add") != tc.queue || *queued != (tc.queue == 1) || f.Count("turn/interrupt") != 0 {
+				t.Fatalf("err %v, starts %v, steers %v, queued %v", err, f.Sent("turn/start"), f.Sent("turn/steer"), *queued)
 			}
 			if tc.steer == 1 {
-				p := f.sent("turn/steer")[0]
-				if p["expectedTurnId"] != thread.turn || inputText(p) != "next" {
+				p := f.Sent("turn/steer")[0]
+				if p["expectedTurnId"] != thread.Turn() || inputText(p) != "next" {
 					t.Fatalf("steer = %v", p)
 				}
 			}
 			if tc.start == 1 {
-				p := f.sent("turn/start")[1]
+				p := f.Sent("turn/start")[1]
 				if p["expectedTurnId"] != nil || inputText(p) != "next" {
 					t.Fatalf("start = %v", p)
 				}
@@ -148,7 +154,7 @@ func TestSteerRuntime(t *testing.T) {
 				if json.Unmarshal(calls[0], &sent) != nil || (sent["steer"] == true) != tc.wantNative || sent["context"] != nil || sent["text"] != "next" {
 					t.Fatalf("runtime input = %s", calls[0])
 				}
-				if !tc.wantNative && !tc.wantInterrupt && !runtimeAnswerFlag(out, "queued") {
+				if !tc.wantNative && !tc.wantInterrupt && string(out) != `{"ok":true,"queued":true}` {
 					t.Fatalf("queue receipt = %s", out)
 				}
 			}
@@ -217,7 +223,6 @@ func (h *steerHost) Prompt(_ context.Context, _ host.PaneRef, text string) error
 }
 
 func TestSteerClaudeAgent(t *testing.T) {
-	withSubmitGrace(t, 0)
 	const empty = "────────────\n❯ \n────────────\n  ? for shortcuts"
 	const thinking = `{"type":"assistant","uuid":"k","parentUuid":"u","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"}]}}`
 	reply := assistantLine("a", time.Now(), "working")
@@ -239,8 +244,9 @@ func TestSteerClaudeAgent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &steerHost{t: t, screenHost: screenHost{bareHost: bareHost{kind: host.Herdr}, screen: empty}}
 			n := remoteTestNode(t)
+			n.claudeTiming.Grace = 0
 			n.hosts = host.NewRegistry(h)
-			n.agents = map[string]host.Agent{"s1": {Agent: "claude", AgentStatus: proto.StatusWorking, PaneID: "w1:p1"}}
+			seedLiveAgents(n, map[string]host.Agent{"s1": {Agent: "claude", AgentStatus: proto.StatusWorking, PaneID: "w1:p1"}})
 			if tc.name != "unknown" {
 				h.path = writeRefusalTranscript(t, n, "s1", userLine("u", time.Now(), "start"), tc.output)
 			}
@@ -259,7 +265,7 @@ func TestSteerClaudeAgent(t *testing.T) {
 	}
 	t.Run("outside", func(t *testing.T) {
 		env := newOwnerTmuxTestNode(t, "busy", empty, empty, false, false)
-		if !env.n.canSteerClaude(sidA) {
+		if !canSteerClaude(env.n, sidA) {
 			t.Fatal("expected an open turn with a reply before the screen check")
 		}
 		env.pane.unconfirmed = "new unanswered prompt" // arrives while checking the screen
@@ -290,10 +296,9 @@ func TestSteerAssistantCodex(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := codexTestNode(t)
-			p, c, f := newFakeCodex(t, n, t.TempDir())
-			p.id, c.threadID, c.turnID = testThread, testThread, "active"
+			_, c, f := newFakeCodexOn(t, n, t.TempDir(), agentexec.CodexLink{Thread: testThread, Turn: "active"}, func(s *procNow) { s.ID = testThread })
 			if tc.approval {
-				c.asks["approval"] = func() {}
+				pendingAsk(c, "approval")
 			}
 			f.mu.Lock()
 			f.results["thread/queue/add"] = map[string]any{"queuedSubmission": map[string]string{"id": "held"}}
@@ -303,9 +308,9 @@ func TestSteerAssistantCodex(t *testing.T) {
 			f.mu.Unlock()
 			ctx, queued := withSendQueued(t.Context())
 			if choice, ok := tc.choice.(bool); ok {
-				ctx = withRuntimeInterject(ctx, choice)
+				ctx = sessionassistant.WithInterject(ctx, choice)
 			}
-			err := c.deliver(ctx, "", "next", nil)
+			err := askCodex(ctx, n, c, "", "next", nil)
 			if (err != nil) != tc.rejected || (tc.rejected && !maybeDelivered(err)) {
 				t.Fatalf("delivery error = %v", err)
 			}

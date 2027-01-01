@@ -16,6 +16,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
@@ -58,6 +63,9 @@ var (
 func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, string, *[]string) {
 	t.Helper()
 	ensureTestShellLaunchers(t)
+	poll, pause := codexStartPoll, codexDialogPause
+	codexStartPoll, codexDialogPause = 20*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() { codexStartPoll, codexDialogPause = poll, pause }) // before herdrNode's: its starts end first
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
@@ -107,19 +115,17 @@ func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, stri
 
 func withCodexLaunchers(t *testing.T, launchers map[string][]string) {
 	t.Helper()
-	launcherCache.Lock()
-	old, oldAt, oldRC, oldList, oldAliases, oldScripts, oldBin, oldScript, oldShellPath := launcherCache.codex, launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.codexAliases, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath
+	saveAndRestoreNodeLauncherState(t)
 	aliases := make(map[string]bool, len(launchers))
 	for name := range launchers {
 		aliases[name] = true
 	}
-	launcherCache.codex, launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.codexAliases, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = launchers, time.Now(), "", nil, aliases, nil, "", "", ""
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.codex, launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.codexAliases, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = old, oldAt, oldRC, oldList, oldAliases, oldScripts, oldBin, oldScript, oldShellPath
-		launcherCache.Unlock()
-	})
+	tkSetDiscoveryLoaded(true)
+	tkSetDiscoveryCodex(launchers)
+	tkSetDiscoveryList(nil)
+	tkSetDiscoveryCodexAliases(aliases)
+	tkSetDiscoveryScripts(nil)
+	tkSetDiscoveryCodexPaths("", "", "")
 }
 
 func TestCodexStartAnswersWithTheThread(t *testing.T) {
@@ -157,19 +163,9 @@ func TestCodexStartAnswersWithTheThread(t *testing.T) {
 	}
 	// One session for the pane, the thread's, and it says why it is on the terminal route.
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
-	list := listSessions(t, n)
-	live := 0
-	for _, x := range list {
-		if x.PaneID == "w1:p2" {
-			live++
-			if x.SessionID != startThread || x.CodexRoute != codexRouteTerminal || !strings.Contains(x.CodexRouteNote, "「cx」") ||
-				!strings.Contains(x.CodexRouteNote, "-c") {
-				t.Errorf("listed %+v", x)
-			}
-		}
-	}
-	if live != 1 {
-		t.Errorf("%d sessions for the pane: %+v", live, list)
+	if rows := rowsIn(t, n, "w1:p2"); len(rows) != 1 || rows[0].SessionID != startThread || rows[0].CodexRoute != codexdaemon.RouteTerminal ||
+		!strings.Contains(rows[0].CodexRouteNote, "「cx」") || !strings.Contains(rows[0].CodexRouteNote, "-c") {
+		t.Errorf("sessions for the pane: %+v", rows)
 	}
 }
 
@@ -181,9 +177,10 @@ func TestCodexStartInAReusedPaneIsNoOlderSession(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
 	n, f, cwd, _ := codexStartHerdr(t, time.Second)
 	const older = "5b0e9a52-6f3c-4d21-9a7e-2c8b1d4f6e30" // ran in a tab w1:p2 before herdr's restart
-	n.state.put(older, sessionState{Launcher: "claude", Cwd: mkdir(t, filepath.Join(n.home, "elsewhere")), Pane: "w1:p2"})
+	recordtest.Put(n.state, older, recordtest.Row{Launcher: "claude", Cwd: mkdir(t, filepath.Join(n.home, "elsewhere")), Pane: "w1:p2"})
 	n.mu.Lock()
-	n.panes["w1:p2"] = older // as the hub's stored bindings come back (fetchState)
+	seedManualWait(n, "w1:p2")                   // a Codex waited there too
+	n.panes.Bind(n.paneGrants(), "w1:p2", older) // as the hub's stored bindings come back (fetchState)
 	n.mu.Unlock()
 	typed := make(chan struct{}, 1)
 	f.after(func(c herdrCall) {
@@ -213,16 +210,14 @@ func TestCodexStartInAReusedPaneIsNoOlderSession(t *testing.T) {
 			t.Errorf("while the start waits for its thread, the older session is listed as the new tab's: %+v", s)
 		}
 	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, <-done)
 	for _, s := range listSessions(t, n) {
 		if s.SessionID == older && (s.Agent == "codex" || s.PaneID != "" || s.Cwd == cwd) {
 			t.Errorf("after the start, the older session is listed as the new tab's: %+v", s)
 		}
 	}
-	if st, _ := n.state.get(older); st.Pane != "" {
-		t.Errorf("the older session's record still names the pane: %+v", st)
+	if st, _ := recordtest.Get(n.state, older); st.Pane != "" || n.codexWaitOf("w1:p2") != nil {
+		t.Errorf("the older session's record %+v still names the pane, or the row that waited there stays: %v", st, n.codexWaitOf("w1:p2"))
 	}
 }
 
@@ -230,9 +225,7 @@ func TestCodexStartUsesThePurposeModel(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": {"codex", "--model=old", "-c", "model_reasoning_effort=low"}})
 	n, _, _, _ := codexStartHerdr(t, 0)
 	_, err := request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "cx", "prompt": "hello", "model": "purpose-model"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	want := []string{"codex", "-c", "model_reasoning_effort=low", "--model", "purpose-model"}
 	if strings.Join(ran, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("runs %q, want %q", ran, want)
@@ -258,9 +251,7 @@ func TestCodexStartKeepsPinWhenLauncherDefaultChanges(t *testing.T) {
 					_, err := request(t, n, "session.start", map[string]any{
 						"cwd": "~/proj", "launcher": "cx", "prompt": "hello", "model": tc.model,
 					})
-					if err != nil {
-						t.Fatal(err)
-					}
+					mustNoErr(t, err)
 					if !slices.Equal(ran, tc.want) {
 						t.Fatalf("runs %q, want %q", ran, tc.want)
 					}
@@ -279,14 +270,17 @@ func TestCodexExecutionArgsBeforePromptSeparator(t *testing.T) {
 }
 
 func TestCodexStartPreservesLauncherConfig(t *testing.T) {
+	if params, _ := codexdaemon.StartParams([]string{"codex", "--model", "default"}, "/workspace", modelswitch.Execution{Model: "default"}); params == nil || params["model"] != nil {
+		t.Fatalf("the placeholder of a legacy hub went to the shared daemon: %v", params) // its forms: codexstart, TestPlanArgsDefaultPlaceholder
+	}
 	for _, argv := range [][]string{
 		{"codex", "-c", `model="custom"`, "-c", "model_provider=local"},
 		{"codex", "--config=model=custom", "--config", "model_provider=local"},
 	} {
-		if !codexArgvHasModelOrProfile(argv) || codexOwnProcess(argv) == "" {
+		if !codexstart.HasModelOrProfile(argv, codexstart.ValueFlags) || codexstart.OwnProcess(argv) == "" {
 			t.Fatalf("launcher configuration not detected: %q", argv)
 		}
-		if params, _ := codexStartParams(argv, "/workspace", modelExecution{}); params != nil {
+		if params, _ := codexdaemon.StartParams(argv, "/workspace", modelswitch.Execution{}); params != nil {
 			t.Fatalf("provider override must stay with the launcher: %v", params)
 		}
 		if got := codexExecutionArgs(argv, modelExecution{}); !slices.Equal(got, argv) {
@@ -303,9 +297,7 @@ func TestCodexPromptOnlyTaskKeepsLauncherPermissions(t *testing.T) {
 		"cwd": "~/proj", "launcher": "task-codex", "permission_mode": "default",
 		"prompt": "Inspect the project. Do not edit files, commit, or make external changes.",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	if !slices.Equal(ran, args) {
 		t.Fatalf("prompt-only launch changed runtime permissions: %q, want %q", ran, args)
 	}
@@ -346,9 +338,7 @@ func TestCodexStartPermissionModes(t *testing.T) {
 			_, err := request(t, n, "session.start", map[string]any{
 				"cwd": "~/proj", "launcher": launcher, "permission_mode": tc.mode, "prompt": "Inspect the project",
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustNoErr(t, err)
 			want := append(base, tc.want...)
 			if tc.mode == "plan" {
 				want = wantReadonlyReports(want, n.bin)
@@ -378,8 +368,8 @@ func TestCodexBypassArgsShapes(t *testing.T) {
 		{[]string{"codex", "--model", "--yolo"}, []string{"codex", "--model", "--yolo", bypass}},
 	} {
 		args := slices.Clone(c.args)
-		if got := codexBypassArgs(args); !slices.Equal(got, c.want) || !slices.Equal(args, c.args) {
-			t.Errorf("codexBypassArgs(%q) = %q (argv now %q), want %q", c.args, got, args, c.want)
+		if got := codexstart.BypassArgs(args, codexstart.ValueFlags); !slices.Equal(got, c.want) || !slices.Equal(args, c.args) {
+			t.Errorf("codexstart.BypassArgs(%q, codexstart.ValueFlags) = %q (argv now %q), want %q", c.args, got, args, c.want)
 		}
 	}
 }
@@ -426,19 +416,13 @@ func TestCodexStartBypassLauncherArguments(t *testing.T) {
 			// Native starts read shell rc files; keep the fake launcher away from the user's rc.
 			t.Setenv("ZDOTDIR", dir)
 			self, err := os.Executable()
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustNoErr(t, err)
 			n.bin = filepath.Join(dir, "personad")
 			writeFile(t, n.bin, "#!/bin/sh\nNODE_TEST_LAUNCH=1 exec "+shellQuote(self)+" \"$@\"\n")
-			if err := os.Chmod(n.bin, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			mustNoErr(t, os.Chmod(n.bin, 0o755))
 			program := filepath.Join(dir, "codex")
 			writeFile(t, program, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$OUT\"\nprintf '%s' \"${PERSONA_CODEX_BYPASS_PERMISSIONS-unset}\" > \"$OUT_ENV\"\n")
-			if err := os.Chmod(program, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			mustNoErr(t, os.Chmod(program, 0o755))
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("OUT", filepath.Join(dir, "args"))
 			t.Setenv("OUT_ENV", filepath.Join(dir, "env"))
@@ -450,16 +434,12 @@ func TestCodexStartBypassLauncherArguments(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			ln, err := n.listenOnce(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustNoErr(t, err)
 			defer ln.Close()
 			_, err = request(t, n, "session.start", map[string]any{
 				"cwd": "~/proj", "launcher": launcher, "permission_mode": tc.mode, "prompt": "Inspect the project",
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustNoErr(t, err)
 			file := filepath.Join(dir, "start.json")
 			b, _ := json.Marshal(codexStartFile{Argv: ran, Prompt: "Inspect the project"})
 			writeFile(t, file, string(b))
@@ -470,10 +450,11 @@ func TestCodexStartBypassLauncherArguments(t *testing.T) {
 				t.Fatalf("codex-start: %v: %s", err, out)
 			}
 			got, err := os.ReadFile(os.Getenv("OUT"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustNoErr(t, err)
 			want := append(slices.Clone(tc.want), "--", "Inspect the project")
+			if !tc.alias && slices.Contains(tc.managed, "--") {
+				want = append(slices.Clone(tc.want), "Inspect the project")
+			}
 			if string(got) != strings.Join(want, "\n")+"\n" {
 				t.Errorf("executed args %q, want %q", strings.Split(strings.TrimSuffix(string(got), "\n"), "\n"), want)
 			}
@@ -511,9 +492,9 @@ func TestCodexStartWaitFromEnv(t *testing.T) {
 		{"0s", 180 * time.Second},
 		{"-1s", 180 * time.Second},
 	} {
-		t.Setenv(codexStartWaitEnv, tc.value)
-		if got := codexStartWaitFromEnv(); got != tc.want {
-			t.Errorf("%s=%q: got %s, want %s", codexStartWaitEnv, tc.value, got, tc.want)
+		t.Setenv(codexstart.StartWaitEnv, tc.value)
+		if got := codexstart.WaitFromEnv(logf); got != tc.want {
+			t.Errorf("%s=%q: got %s, want %s", codexstart.StartWaitEnv, tc.value, got, tc.want)
 		}
 	}
 }
@@ -530,8 +511,8 @@ func TestCodexStartFailures(t *testing.T) {
 		t.Errorf("err %v after %s", err, time.Since(start))
 	}
 	old := codexStartWait
-	t.Setenv(codexStartWaitEnv, "1500ms")
-	codexStartWait = codexStartWaitFromEnv()
+	t.Setenv(codexstart.StartWaitEnv, "1500ms")
+	codexStartWait = codexstart.WaitFromEnv(logf)
 	t.Cleanup(func() { codexStartWait = old })
 	f.setScreen("w1:p2", "› Ask Codex to do anything\n")
 	_, err = request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "nocodex", "prompt": "hi"})
@@ -544,10 +525,8 @@ func TestCodexStartFailures(t *testing.T) {
 // off a new tab (Codex 0.167.0 in a fresh git repository, 2026-11-09), 0.163's, and 0.153's as the earlier match knew it.
 func codexTrustDialogs(t *testing.T) map[string]string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("testdata", "codexstart", "trust-0.167.txt"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	b, err := os.ReadFile(filepath.Join("agentexec", "codex", "codexstart", "testdata", "trust-0.167.txt"))
+	mustNoErr(t, err)
 	return map[string]string{
 		"0.167": string(b),
 		"0.163": "  Trust this folder? Codex can read, edit, and run files here.\n\n› 1. Trust and continue\n  2. Quit\n\n  enter continue · esc quit\n",
@@ -591,9 +570,7 @@ func TestCodexStartTrustsTheFolder(t *testing.T) {
 			// The rollout only comes 2 s after the command: the start waits on, and the dialog stays until it is answered.
 			f.screenSteps("w1:p2", isKeys("enter"), dialog, "› Ask Codex to do anything\n")
 			res, err := request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "hello"})
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustNoErr(t, err)
 			if s := decodeSessions(t, []any{res["session"]})[0]; s.SessionID != startThread {
 				t.Errorf("answered %+v", s)
 			}
@@ -627,33 +604,6 @@ func TestCodexStartFailureShowsATopDialog(t *testing.T) {
 	}
 }
 
-// codexTrustKeys walks the cursor to the option that trusts the folder, and answers no other dialog.
-func TestCodexTrustKeys(t *testing.T) {
-	dialogs := codexTrustDialogs(t)
-	onSecond := strings.Replace(strings.Replace(dialogs["0.167"], "› 1. Trust", "  1. Trust", 1), "  2. Back", "› 2. Back", 1)
-	trustSecond := "  Trust this folder?\n\n› 1. Back to Agent Command Center\n  2. Trust and continue\n\n  enter continue · esc back\n"
-	for name, tc := range map[string]struct {
-		screen string
-		want   []string
-	}{
-		"0.167":                      {dialogs["0.167"], []string{"enter"}},
-		"0.163":                      {dialogs["0.163"], []string{"enter"}},
-		"0.153":                      {dialogs["0.153"], []string{"enter"}},
-		"cursor on the other option": {onSecond, []string{"up", "enter"}},
-		"trust listed second":        {trustSecond, []string{"down", "enter"}},
-		"no cursor drawn yet":        {strings.Replace(dialogs["0.167"], "› 1.", "  1.", 1), nil},
-		"no trust option":            {"  Trust this folder?\n\n› 1. Back to Agent Command Center\n  2. Quit\n", nil},
-		"update prompt":              {"  ✨ Update available! 0.166.0 -> 0.167.0\n\n› 1. Update now\n  2. Skip\n  3. Skip until next version\n\n  Press enter to continue\n", nil},
-		"approval of a command naming trust": {"  Would you like to run the following command?\n\n  $ cat trust.txt\n\n› 1. Yes, proceed (y)\n" +
-			"  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n", nil},
-		"composer": {"› Ask Codex to do anything\n\n  gpt-6 default · ~/proj\n", nil},
-	} {
-		if got := codexTrustKeys(tc.screen); !slices.Equal(got, tc.want) {
-			t.Errorf("%s: keys %q, want %q", name, got, tc.want)
-		}
-	}
-}
-
 // A directory picked through a symlink: Codex's rollout has where it really is, and that is still this start's.
 func TestCodexStartThroughASymlink(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
@@ -662,9 +612,7 @@ func TestCodexStartThroughASymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := request(t, n, "session.start", map[string]any{"cwd": "~/link", "launcher": "codex", "prompt": "hello", "workspace_id": "w1"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	if s := decodeSessions(t, []any{res["session"]})[0]; s.SessionID != startThread {
 		t.Errorf("answered %+v", s)
 	}
@@ -704,9 +652,7 @@ func TestCodexStartHelper(t *testing.T) {
 		t.Fatalf("%v: %s", err, b)
 	}
 	got, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	if string(got) != "--|"+specialPrompt {
 		t.Errorf("passed %q", got)
 	}
@@ -1091,7 +1037,7 @@ alias codex='codex --alias-already-expanded'
 			cmd := exec.Command(os.Args[0], "-test.run=^TestCodexStartHelper$")
 			env := os.Environ()
 			if tc.noPWD {
-				env = withoutEnv(env, []string{"PWD"})
+				env = modelswitch.WithoutEnv(env, []string{"PWD"})
 			}
 			cmd.Env = append(env, "HOME="+home, "ZDOTDIR="+home, "SHELL="+shell,
 				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "OUT="+out,
@@ -1128,7 +1074,7 @@ func TestCodexStartExecKeepsExplicitAssignmentsOutOfArgv(t *testing.T) {
 	t.Setenv("PERSONA_AGENT_SANDBOX", "off")
 	secretValue := "private value with spaces"
 	secretAssignment := "CODEX_HOME=" + secretValue
-	_, argv, env, _ := codexStartExec("/opt/bin/codex", []string{"codex", "--flag"}, nil, []string{secretAssignment})
+	_, argv, env, _ := codexstart.Exec("/opt/bin/codex", []string{"codex", "--flag"}, nil, []string{secretAssignment}, codexLoginShell(), codexBoundary{})
 	joinedArgv := strings.Join(argv, "\x00")
 	if strings.Contains(joinedArgv, secretAssignment) || strings.Contains(joinedArgv, secretValue) {
 		t.Fatalf("explicit launcher secret appeared in helper argv: %q", argv)
@@ -1200,8 +1146,8 @@ alias cxr="CODEX_HOME=/tmp/codex-two codex --remote unix:///tmp/s.sock"
 alias cxe='export OPENAI_BASE_URL=http://127.0.0.1:9; codex -c model="gpt-6-mini"'
 alias cdcx='cd /tmp && codex'
 alias dmcc='ANTHROPIC_BASE_URL=http://127.0.0.1:8 claude'
-`, launcherScript)
-	list, codex, _, _ := mergeLaunchers(out)
+`, launchers.ListScript)
+	list, codex, _, _ := localShell.Merge(out)
 	got := map[string]proto.Launcher{}
 	for _, l := range list {
 		got[l.Name] = l
@@ -1222,11 +1168,11 @@ alias dmcc='ANTHROPIC_BASE_URL=http://127.0.0.1:8 claude'
 			t.Errorf("%s runs as %q, want %q", name, codex[name], w)
 		}
 	}
-	if codexOwnProcess(codex["cx"]) != "-c" || codexOwnProcess(codex["cxr"]) != "" || codexOwnProcess([]string{"codex", "-c", "a=1", "--remote", "unix:///s"}) != "" {
-		t.Errorf("own process: %q %q", codexOwnProcess(codex["cx"]), codexOwnProcess(codex["cxr"]))
+	if codexstart.OwnProcess(codex["cx"]) != "-c" || codexstart.OwnProcess(codex["cxr"]) != "" || codexstart.OwnProcess([]string{"codex", "-c", "a=1", "--remote", "unix:///s"}) != "" {
+		t.Errorf("own process: %q %q", codexstart.OwnProcess(codex["cx"]), codexstart.OwnProcess(codex["cxr"]))
 	}
 	// Plain codex on the PATH is a launcher of its own.
-	list, codex, _, _ = mergeLaunchers(launcherBegin + "\x1d\x1d/usr/local/bin/codex\n" + launcherEnd)
+	list, codex, _, _ = localShell.Merge(launchers.ListBegin + "\x1d\x1d/usr/local/bin/codex\n" + launchers.ListEnd)
 	if len(list) != 1 || list[0].Name != "codex" || list[0].Agent != "codex" || len(codex["codex"]) != 1 {
 		t.Errorf("plain codex: %+v %v", list, codex)
 	}
@@ -1319,7 +1265,7 @@ for arg do printf 'arg=%s\n' "$arg"; done
 				args, _ := json.Marshal([]string{startFile})
 				cmd := exec.Command(os.Args[0], "-test.run=^TestCodexStartHelper$")
 				cmd.Dir = root
-				env := withoutEnv(os.Environ(), []string{"HOME", "ZDOTDIR", "SHELL", "PATH", "PWD", "OUT", "CODEX_HOME", "HERDR_AGENT", "PERSONA_TEST_LITERAL", "PERSONA_TEST_FUNCTION", "PERSONA_HOME", "PERSONA_AGENT_SANDBOX", "PERSONA_CODEX_START_HELPER", "PERSONA_CODEX_START_ARGS"})
+				env := modelswitch.WithoutEnv(os.Environ(), []string{"HOME", "ZDOTDIR", "SHELL", "PATH", "PWD", "OUT", "CODEX_HOME", "HERDR_AGENT", "PERSONA_TEST_LITERAL", "PERSONA_TEST_FUNCTION", "PERSONA_HOME", "PERSONA_AGENT_SANDBOX", "PERSONA_CODEX_START_HELPER", "PERSONA_CODEX_START_ARGS"})
 				cmd.Env = append(env, "HOME="+home, "ZDOTDIR="+home, "SHELL="+filepath.Join(traps, userShell), "PATH="+bin, "PWD="+root,
 					"OUT="+out, "CODEX_HOME=outer", "HERDR_AGENT=inherited", "PERSONA_TEST_LITERAL=outer", "PERSONA_HOME="+filepath.Join(root, "persona-home"),
 					"PERSONA_AGENT_SANDBOX=off", "PERSONA_CODEX_START_HELPER=1", "PERSONA_CODEX_START_ARGS="+string(args))
@@ -1410,7 +1356,7 @@ func TestVisitorCodexAgentBindsBeforeFirstInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := decodeSessions(t, []any{res["session"]})[0]
-	if s.SessionID != startThread || !n.isVisitorSession(startThread) {
+	if s.SessionID != startThread || !n.sessionFlags().Visitor(startThread) {
 		t.Fatalf("unmarked thread: %q", s.SessionID)
 	}
 	args := strings.Join(ran, " ")

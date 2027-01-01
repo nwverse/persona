@@ -347,6 +347,27 @@ describe("scope-diff pure cross-scope planner (#28869 Phase 12-5)", () => {
     expect(plan.exceedsBatchLimit).toBe(false);
   });
 
+  it("copies the order of task detail's controls without giving the Steps section a position (#49376)", () => {
+    const region_id = uIPlacementRegionID("core/tasks.detail-toolbar");
+    const [steps, refresh, quiet] = ["agent-steps", "refresh", "quiet"].map((name) => uIPlacementID(`core/tasks.${name}`)) as [ReturnType<typeof uIPlacementID>, ReturnType<typeof uIPlacementID>, ReturnType<typeof uIPlacementID>];
+    const bucket = (scope: typeof WEB_REGULAR, ids: (typeof steps)[]): UIPlacementBucket => ({
+      region_id, scope, entries: ids.map((id) => ({ id, visibility: "pinned", binding: { hosts: ["web"] } })),
+    });
+    const plan = (source: (typeof steps)[], target: (typeof steps)[]) => {
+      const snap = makeStudioSnapshot();
+      const buckets = [bucket(WEB_REGULAR, source), bucket(WEB_COMPACT, target)];
+      snap.layout.baseline.push(...buckets);
+      snap.recommendation.baseline.push(...buckets);
+      snap.effective?.push(...buckets);
+      const { operations } = planCopyScopeDiff(snap, createWorkbenchProjection(snap)(WEB_REGULAR, "regular"), WEB_REGULAR, WEB_COMPACT);
+      return operations.filter((op) => "target" in op && op.target?.region_id === region_id);
+    };
+    expect(plan([steps, refresh, quiet], [refresh, quiet, steps])).toEqual([]);
+    expect(plan([steps, quiet, refresh], [refresh, quiet, steps])).toEqual([
+      { op: "move_before", target: { region_id, id: quiet }, before_id: refresh },
+    ]);
+  });
+
   it("returns an empty plan when source and target scopes are identical", () => {
     const snap = makeStudioSnapshot();
     const resolved = createWorkbenchProjection(snap)(WEB_REGULAR, "regular");
@@ -386,6 +407,7 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
     host.remove();
     resetSidebarPrefs();
     resetHiddenNavPages();
+    localStorage.removeItem("persona.ui-layout.advanced-options");
     resetSidebarRowDisplay();
     layoutHistoryStore.clearScope(WEB_REGULAR);
     layoutHistoryStore.clearScope(WEB_COMPACT);
@@ -473,6 +495,7 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
 
   it("keeps the direction badge preview and search in sync with local toggle only while read-only", async () => {
     const id = "core/navigation.conversation-row-direction-badge";
+    localStorage.setItem("persona.ui-layout.advanced-options", "1");
     vi.mocked(client.usePublicUIPlacements).mockReturnValue(undefined);
     vi.mocked(client.usePublicUIPlacementsReadOnly).mockReturnValue("unsupported");
     await act(async () => root.render(<InterfaceLayoutPage />));
@@ -486,22 +509,44 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
     await flush();
     const preview = () => host.querySelector<HTMLElement>(`[data-ui-placement="${id}"]`);
     const status = () => host.querySelector<HTMLElement>(`[data-search-result="${id}"]`)?.dataset.searchStatus;
+    expect(status()).toBe("hidden");
+    expect(preview()).toBeNull();
+    act(() => setSidebarRowDisplayOption("directionBadge", true));
     expect(status()).toBe("visible");
     expect(preview()).not.toBeNull();
     expect(preview()?.dataset.uiGhost).toBeUndefined();
-    act(() => setSidebarRowDisplayOption("directionBadge", false));
-    expect(status()).toBe("hidden");
-    expect(preview()).toBeNull();
 
     vi.mocked(client.usePublicUIPlacements).mockReturnValue(makeStudioSnapshot());
     vi.mocked(client.usePublicUIPlacementsReadOnly).mockReturnValue(undefined);
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush();
-    expect(status()).toBe("visible");
-    expect(preview()).not.toBeNull();
+    // The hub decides again, and it has the badge hidden.
+    expect(status()).toBe("hidden");
+    expect(preview()).toBeNull();
+  });
+
+  it("shows a row detail the hub has on, whatever this browser's own setting was", async () => {
+    const id = uIPlacementID("core/navigation.conversation-row-origin");
+    const snapshot = makeStudioSnapshot();
+    const bucket: UIPlacementBucket = {
+      region_id: uIPlacementRegionID("core/navigation.sidebar-conversations"), scope: WEB_REGULAR,
+      entries: [{ id, visibility: "pinned", binding: { hosts: ["web"] } }],
+    };
+    snapshot.layout.baseline.push(bucket);
+    snapshot.effective!.push(bucket);
+    localStorage.setItem("persona.ui-layout.advanced-options", "1");
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(snapshot);
+    vi.mocked(client.usePublicUIPlacementsReadOnly).mockReturnValue(undefined);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+    const mark = host.querySelector<HTMLElement>(`[data-ui-placement="${id}"]`);
+    expect(mark).not.toBeNull();
+    expect(mark!.dataset.localMasked).toBeUndefined();
+    expect(host.querySelector('[data-testid="uil-preview-local-row-mask"]')).toBeNull();
   });
 
   it("searches by trilingual aliases, dynamic extension pages, and hidden items, locating without changing editingScope (12.1)", async () => {
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["inbox"]));
     setNavPageHidden("inbox", true);
 
     await act(async () => root.render(<InterfaceLayoutPage />));

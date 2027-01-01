@@ -6,9 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/herdr"
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-	"github.com/nwverse/persona/server/internal/proto"
 	"io"
 	"os"
 	"os/exec"
@@ -18,6 +15,16 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
+
+	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Unit fakes must never reload the user's running Herdr service.
@@ -156,7 +163,7 @@ func TestWindowsHerdrRestorePowerShellUsesNativeScript(t *testing.T) {
 	command := powerShell7HelperCommand(t)
 	dir := t.TempDir()
 	want := []string{"restore ' 中文 $[]", ""}
-	argv, ok := powerShellResumeArgvIn(dir, command+localShellArgs(want))
+	argv, ok := termherdr.PowerShellResumeArgvIn(dir, command+localShellArgs(want))
 	if !ok || !herdrTakes(argv) || len(argv) != 2 || !strings.HasSuffix(argv[1], ".ps1") {
 		t.Fatal(argv)
 	}
@@ -189,7 +196,8 @@ func TestPowerShell7ModelRunClaudePreservesPromptAndIsolation(t *testing.T) {
 	n, _ := testNode(t)
 	n.dir = t.TempDir()
 	dir := t.TempDir()
-	answer, err := n.RunClaudeModel(t.Context(), proto.ModelRunParams{Launcher: "claude", Prompt: "exact\r\n中文 ' $[]", System: "system 中文", Model: "model ' $[]"}, dir, context.DeadlineExceeded)
+	t.Setenv("TMP", dir) // where the run makes its own directory
+	answer, err := invokeModel(t.Context(), n, "claude", proto.ModelRunParams{Launcher: "claude", Prompt: "exact\r\n中文 ' $[]", System: "system 中文", Model: "model ' $[]"})
 	if err != nil || answer.Text != "ok" {
 		t.Fatalf("%+v %v", answer, err)
 	}
@@ -204,7 +212,7 @@ func TestPowerShell7ModelRunClaudePreservesPromptAndIsolation(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Cwd != dir || got.Stdin != "exact\r\n中文 ' $[]" {
+	if filepath.Dir(got.Cwd) != dir || got.Stdin != "exact\r\n中文 ' $[]" {
 		t.Fatalf("%s", data)
 	}
 	for _, flag := range []string{"--strict-mcp-config", "--no-session-persistence", "--system-prompt-file", "--settings"} {
@@ -218,7 +226,7 @@ func TestPowerShell7ModelRunClaudePreservesPromptAndIsolation(t *testing.T) {
 	if i := slices.Index(got.Args, "--model"); i < 0 || got.Args[i+1] != "model ' $[]" {
 		t.Fatalf("model argument changed: %v", got.Args)
 	}
-	settings := readSettings(t, settingsArg(got.Args))
+	settings := readSettings(t, launchers.SettingsArg(got.Args))
 	if settings["disableAllHooks"] != true || settings["env"].(map[string]any)[claude.PowerShellToolEnv] != "1" {
 		t.Fatal("the actual child argv did not receive the model-run and PowerShell policies together")
 	}
@@ -255,7 +263,7 @@ func TestPowerShell7NativeArgumentsCwdAndStdin(t *testing.T) {
 	cmd := shellCLICommand(t.Context(), ps, command, want)
 	cmd.Dir, cmd.Stdin = dir, strings.NewReader("exact\r\n中文\n")
 	// No Bash or other CLI on PATH participates in this native round trip.
-	cmd.Env = append(withoutEnv(os.Environ(), []string{"PATH"}), "PATH=")
+	cmd.Env = append(modelswitch.WithoutEnv(os.Environ(), []string{"PATH"}), "PATH=")
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("%v: %s", err, out)
@@ -461,7 +469,7 @@ func TestPowerShell7PinnedProfileAndPrivateEnvironment(t *testing.T) {
 	n := &Node{}
 	n.claudeStartDir.Store(&global)
 	for _, pinned := range []string{`C:\pinned ' 中文`, ""} {
-		command := "function claude { " + helper + " @args }; " + n.launcherCommandIn("claude", pinned, powerShellQuote) + " '--flag' 'value'"
+		command := "function claude { " + helper + " @args }; " + n.profiles().LauncherCommand("claude", pinned, powerShellQuote) + " '--flag' 'value'"
 		cmd := shellCLICommand(t.Context(), ps, command, nil)
 		cmd.Env = append(cmd.Environ(), powerShellManagedEnvironment([]string{"PERSONA_TEST_PROVIDER_KEY=private-test-value"}))
 		if strings.Contains(strings.Join(cmd.Args, " "), "private-test-value") {
@@ -511,7 +519,7 @@ func TestPowerShell7BuiltinAgyModelRunUsesAbsoluteExecutable(t *testing.T) {
 	n.runtimeHost = &RuntimeHost{}
 	n.runtimeHost.agy().bin = program
 	params := proto.ModelRunParams{Launcher: "builtin-agy-test", Model: "model ' $[]", Effort: "high", Prompt: "exact 中文\r\n' $[]", System: "isolated system"}
-	answer, err := n.modelRunAgyCold(t.Context(), params, true, context.DeadlineExceeded)
+	answer, err := n.adapters.agy.Invoke(t.Context(), agentexec.ModelInvokeRequest{Params: params, VerifiedRuntime: true, Timeout: context.DeadlineExceeded})
 	if err != nil || answer.Text != "agy-ok" {
 		t.Fatalf("%+v %v", answer, err)
 	}
@@ -526,7 +534,7 @@ func TestPowerShell7BuiltinAgyModelRunUsesAbsoluteExecutable(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatal(err)
 	}
-	for flag, value := range map[string]string{"--model": params.Model, "--effort": params.Effort, "--input-format": "stream-json", "--output-format": "stream-json", "--agent": agyModelRunAgentName} {
+	for flag, value := range map[string]string{"--model": params.Model, "--effort": params.Effort, "--input-format": "stream-json", "--output-format": "stream-json", "--agent": modelpool.AgyModelRunAgentName} {
 		i := slices.Index(got.Args, flag)
 		if i < 0 || i+1 >= len(got.Args) || got.Args[i+1] != value {
 			t.Errorf("%s=%q: %v", flag, value, got.Args)
@@ -540,7 +548,35 @@ func TestPowerShell7BuiltinAgyModelRunUsesAbsoluteExecutable(t *testing.T) {
 		t.Fatalf("isolation: %+v", got)
 	}
 	t.Setenv("PERSONA_PWSH_TEST_MODE", "agy-exit")
-	if _, err := n.modelRunAgyCold(t.Context(), params, true, context.DeadlineExceeded); err == nil || !strings.Contains(err.Error(), "controlled builtin failure") {
+	if _, err := n.adapters.agy.Invoke(t.Context(), agentexec.ModelInvokeRequest{Params: params, VerifiedRuntime: true, Timeout: context.DeadlineExceeded}); err == nil || !strings.Contains(err.Error(), "controlled builtin failure") {
 		t.Fatalf("nonzero native exit: %v", err)
 	}
+}
+
+func herdrTypes(argv []string) string {
+	words := make([]string, len(argv))
+	for i, a := range argv {
+		if a != "" && strings.IndexFunc(a, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_-./:@%+=", r))
+		}) < 0 {
+			words[i] = a
+		} else {
+			words[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+func herdrTakes(argv []string) bool {
+	size := 0
+	for _, a := range argv {
+		if strings.Contains(a, "'") || strings.IndexFunc(a, unicode.IsControl) >= 0 {
+			return false
+		}
+		size += len(a)
+	}
+	return len(argv) > 0 && len(argv) <= 64 && size <= termherdr.MaxResumeArgv && argv[0] != "" && argv[0][0] != '-' &&
+		strings.IndexFunc(argv[0], func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.')
+		}) < 0
 }

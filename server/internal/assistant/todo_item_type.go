@@ -2,9 +2,8 @@ package assistant
 
 import (
 	"context"
-	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -12,46 +11,16 @@ import (
 
 func todoItemType(raw string) (string, error) { return tododir.ItemType(raw) }
 
-// effectiveTodoItemType returns the explicit 2-type classification ("personal" or "task") of t (#15758).
-// When t.ItemType is explicitly set to "personal" or "task", that value wins.
-// Otherwise, it infers "task" when t carries task signals (bound agents, a plan, done_when criteria, a part_of parent,
-// prerequisites or a waiting_kind, which the personal checklist cannot show (#26743), a task origin conversation, bound
-// repositories, task kind, or a supervisor), and "personal" otherwise (leaving internal Kind values such as "concern").
-func effectiveTodoItemType(t Todo, hasRepoLinks bool) string {
-	switch strings.TrimSpace(t.ItemType) {
-	case db.ItemTypePersonal:
-		return db.ItemTypePersonal
-	case db.ItemTypeTask:
-		return db.ItemTypeTask
-	}
-	if todoHasTaskWork(t, hasRepoLinks) {
-		return db.ItemTypeTask
-	}
-	return db.ItemTypePersonal
-}
-
-func todoHasTaskWork(t Todo, hasRepoLinks bool) bool {
-	return len(t.Agents) > 0 ||
-		t.PlanID != "" ||
-		t.PartOf != "" || len(t.After) > 0 || t.WaitingKind != "" ||
-		t.Origin != "" ||
-		hasRepoLinks ||
-		t.Kind == db.ItemTypeTask ||
-		(t.Supervision != nil && (len(t.Supervision.DoneWhen) > 0 || t.Supervision.hasDoneWhen || strings.TrimSpace(t.Supervision.Supervisor) != "")) ||
-		(t.Brief != nil && len(t.Brief.DoneWhen) > 0)
-}
-
 // workspaceHasTaskWork also recognizes execution on rows marked personal by an older client.
-func workspaceHasTaskWork(t Todo, hasRepoLinks bool) bool {
-	return t.ItemType == db.ItemTypeTask || t.ExternalRun != nil || todoHasTaskWork(t, hasRepoLinks)
+func workspaceHasTaskWork(t Todo, linkedWork bool) bool {
+	return t.ItemType == db.ItemTypeTask || t.ExternalRun != nil || todobook.HasTaskWork(t, linkedWork)
 }
 
-// populateTodoItemTypes fills listedTodo.ItemType for every row in list using the preloaded repository map.
+// Classify the row once with both repository links and brief criteria, even on a header-only read.
 // Callers must invoke this only when todos_v2 is enabled so todos_v2=false omits item_type on the wire.
-func populateTodoItemTypes(list []listedTodo, reposByTodo map[string][]repository.TaskRepository) {
-	for i := range list {
-		list[i].ItemType = effectiveTodoItemType(list[i].Todo, len(reposByTodo[list[i].ID]) > 0)
-	}
+func (row *listedTodo) classifyTask(linkedWork bool) bool {
+	row.ItemType = todobook.EffectiveItemType(row.Todo, linkedWork)
+	return workspaceHasTaskWork(row.Todo, linkedWork)
 }
 
 // todoSessionActive reports whether session c is currently running/live (not offline, interrupted, or stopped).

@@ -31,8 +31,7 @@ type scriptHub struct {
 	created        []proto.Interaction
 	notified       []map[string]any
 	cancelled      []string
-	codexLists     [][]proto.Interaction
-	codexSkipLists [][]proto.CodexQuestionID
+	codexLists     []proto.CodexInteractions
 	decisions      []map[string]any
 	decisionNames  []string
 	decisionAnswer assistantwire.OutsideDecisionReply
@@ -130,8 +129,7 @@ func newScriptHub(t *testing.T, create func(ctx context.Context, ix proto.Intera
 			var p proto.CodexInteractions
 			_ = json.Unmarshal(params, &p)
 			h.mu.Lock()
-			h.codexLists = append(h.codexLists, p.Interactions)
-			h.codexSkipLists = append(h.codexSkipLists, p.SkippableQuestions)
+			h.codexLists = append(h.codexLists, p)
 			h.mu.Unlock()
 		}
 		var p struct {
@@ -210,7 +208,7 @@ func TestDecisionScriptSocketGetAndWithdraw(t *testing.T) {
 
 func TestDecisionScriptRejectsBeforeForwarding(t *testing.T) {
 	h := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
-	h.n.setBlockedAgentDirs([]string{"/work/blocked"})
+	testSetBlockedAgent(h.n, []string{"/work/blocked"})
 	for _, tc := range []struct {
 		name, method, input, code, message string
 	}{
@@ -306,7 +304,7 @@ func scriptInteractionFormat(t *testing.T, ix proto.Interaction) string {
 // caller's pane; the option chosen comes back.
 func TestScriptAskOptionsIsAQuestionCard(t *testing.T) {
 	h := newScriptHub(t, answerWith(proto.Resolution{Answers: map[string]string{"Deploy where?": "staging"}}), notifyOK)
-	h.n.panes = map[string]string{"w1:p1": "sess-1"}
+	h.n.panes = boundPanes(map[string]string{"w1:p1": "sess-1"})
 	rep, err := nodeclient.AskNode(context.Background(), h.dial, nodeclient.AskRequest{Question: "Deploy where?", Options: []string{"staging", " prod ", "staging", ""}, Cwd: "/work/app"}, "w1:p1")
 	if err != nil || rep.Status != nodeclient.AskAnswered || rep.Answer != "staging" {
 		t.Fatalf("reply %+v, %v", rep, err)
@@ -601,7 +599,7 @@ func isNoNode(err error) bool { return err != nil && errors.Is(err, nodeclient.E
 // level and the sound as asked, long texts cut to the hub's limits.
 func TestScriptNotify(t *testing.T) {
 	h := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
-	h.n.panes = map[string]string{"w1:p1": "sess-1"}
+	h.n.panes = boundPanes(map[string]string{"w1:p1": "sess-1"})
 	rep, err := nodeclient.NotifyNode(context.Background(), h.dial, nodeclient.NotifyRequest{Title: "Build done", Body: "all green", Silent: true}, "w1:p1")
 	if err != nil || !rep.Sent || rep.Error != "" {
 		t.Fatalf("reply %+v, %v", rep, err)

@@ -1,6 +1,7 @@
 package models
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/netproxy"
 	"github.com/nwverse/persona/server/internal/proto"
 	"golang.org/x/net/http/httpguts"
 )
@@ -70,10 +72,13 @@ type LauncherInput struct {
 	Headers       *string                `json:"headers"`
 	Env           *string                `json:"env"` // one NAME=value a line (#5953); "" clears it; sealed like Headers
 	Proxy         *string                `json:"proxy"`
+	ProxyChanged  bool                   `json:"proxy_changed,omitempty"`
 	NoProxy       *string                `json:"no_proxy"`
 	TimeoutMS     *int                   `json:"timeout_ms"`
 	CompactWindow *int                   `json:"compact_window"`
 	MaxContext    *int                   `json:"max_context"`
+
+	CodexProvider *proto.CodexProviderOptions `json:"codex_provider,omitempty"`
 	// DisableOneMillionSuffix opts out of the node's automatic "[1m]" marker for a relay whose catalog uses bare IDs.
 	DisableOneMillionSuffix *bool   `json:"disable_one_million_suffix"`
 	Effort                  *string `json:"effort"`
@@ -89,9 +94,13 @@ type LauncherInput struct {
 	// modelsNamed: for each of Models, whether the body named any of reportedKeys for it (false or null too), as the
 	// web does and older apps never do (keepReported).
 	modelsNamed []bool
+	// modelsReportedModelNamed: for each of Models, whether the body explicitly named "reported_model" (including ""
+	// to clear it), so older clients that omit the key keep the stored value while newer clients can clear or edit it.
+	modelsReportedModelNamed []bool
 }
 
-// UnmarshalJSON decodes the body as usual and notes which models name a field of a gateway's report (modelsNamed).
+// UnmarshalJSON decodes the body as usual and notes which models name a field of a gateway's report (modelsNamed)
+// or explicitly name "reported_model" (modelsReportedModelNamed).
 func (in *LauncherInput) UnmarshalJSON(b []byte) error {
 	type plain LauncherInput
 	if err := json.Unmarshal(b, (*plain)(in)); err != nil {
@@ -101,13 +110,17 @@ func (in *LauncherInput) UnmarshalJSON(b []byte) error {
 		Models []map[string]json.RawMessage `json:"models"`
 	}
 	in.modelsNamed = nil
+	in.modelsReportedModelNamed = nil
 	if json.Unmarshal(b, &raw) == nil {
 		for _, m := range raw.Models {
 			named := false // the keys as encoding/json matches them, in any case
+			reportedNamed := false
 			for k := range m {
 				named = named || slices.ContainsFunc(reportedKeys, func(r string) bool { return strings.EqualFold(k, r) })
+				reportedNamed = reportedNamed || strings.EqualFold(k, "reported_model")
 			}
 			in.modelsNamed = append(in.modelsNamed, named)
+			in.modelsReportedModelNamed = append(in.modelsReportedModelNamed, reportedNamed)
 		}
 	}
 	return nil
@@ -120,6 +133,7 @@ func (in LauncherInput) hasManagedPayload() bool {
 	in.Name = ""
 	in.DefaultPermissionMode = nil
 	in.modelsNamed = nil
+	in.modelsReportedModelNamed = nil
 	return !reflect.ValueOf(in).IsZero()
 }
 
@@ -174,13 +188,17 @@ func checkHeaders(raw string) error {
 // envLimit is how many NAME=value lines a provider's env takes (checkEnv).
 const envLimit = 50
 
+func trimEnvLine(line string) string {
+	return strings.TrimFunc(line, func(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' })
+}
+
 // CheckEnv: one NAME=value a line ("export " before it is fine), NAME a shell variable's name; a line starting with #
 // is a comment. The rules of the node's envLine (node/launcherenv.go) and the web's envProblem. The error never quotes
 // a line: a value may be a secret.
 func CheckEnv(raw string) error {
 	lines := 0
 	for i, line := range strings.Split(raw, "\n") {
-		line = strings.TrimFunc(line, func(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' })
+		line = trimEnvLine(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -245,6 +263,9 @@ func (in LauncherInput) CheckProvider() error {
 			if m.DefaultEffort != "" && len(m.Efforts) > 0 && !slices.Contains(m.Efforts, m.DefaultEffort) {
 				return i18n.Err("assistant-models_launchers.err_model_default_effort_unlisted", i18n.Args{"model": id})
 			}
+			if err := checkReportedModel(id, m.ReportedModel); err != nil {
+				return err
+			}
 		}
 	}
 	if in.Effort != nil {
@@ -260,16 +281,6 @@ func (in LauncherInput) CheckProvider() error {
 			return i18n.Err("assistant-models_launchers." + v.key)
 		}
 	}
-	if in.Proxy != nil && strings.TrimSpace(*in.Proxy) != "" {
-		u, err := url.Parse(strings.TrimSpace(*in.Proxy))
-		if err != nil || u.Host == "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme) {
-			return i18n.Err("assistant-models_launchers.err_proxy")
-		}
-		// The proxy is stored and shown as is (not sealed): a password in it would go back to every client.
-		if u.User != nil {
-			return i18n.Err("assistant-models_launchers.err_proxy_credentials")
-		}
-	}
 	if in.Headers != nil {
 		if err := checkHeaders(*in.Headers); err != nil {
 			return err
@@ -283,6 +294,11 @@ func (in LauncherInput) CheckProvider() error {
 	for _, v := range []*string{in.OpusModel, in.SonnetModel, in.HaikuModel, in.FableModel} {
 		if v != nil && len(strings.TrimSpace(*v)) > 200 {
 			return i18n.Err("assistant-models_launchers.err_tier_model_long")
+		}
+	}
+	if in.Proxy != nil {
+		if err := checkProxyURL(*in.Proxy); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -305,6 +321,11 @@ func (in LauncherInput) applyProvider(s *StoredLauncher) {
 		saved := savedProviderModels(*s)
 		for i, m := range *in.Models {
 			m.ID, m.Name = strings.TrimSpace(m.ID), strings.TrimSpace(m.Name)
+			m.ReportedModel = strings.TrimSpace(m.ReportedModel)
+			reportedNamed := i < len(in.modelsReportedModelNamed) && in.modelsReportedModelNamed[i]
+			if m.ReportedModel == "" && !reportedNamed {
+				m.ReportedModel = saved[m.ID].ReportedModel
+			}
 			m.Manual = m.Manual || saved[m.ID].Manual
 			models = append(models, keepReported(m, s.Models, i < len(in.modelsNamed) && in.modelsNamed[i]))
 		}
@@ -355,9 +376,21 @@ func onlyHost(list, host string) bool {
 	return host != "" && len(hosts) == 1 && hosts[0] == host
 }
 
+// followGatewayHostChange keeps a bypass list that named only the old gateway's host attached to the new address.
+// An explicit empty or broader list is left alone. The same calculation is used by SaveLauncher and draft probes.
+func followGatewayHostChange(noProxy, nextBase, previousBase string, changed bool) string {
+	if changed && nextBase != previousBase && onlyHost(noProxy, gatewayHost(previousBase)) {
+		return gatewayHost(nextBase)
+	}
+	return noProxy
+}
+
 func (in LauncherInput) Check() error {
 	if proto.IsExternalLauncher(in.Name) {
 		return i18n.Err("external-adapter.purpose_unsupported")
+	}
+	if in.CodexProvider != nil && (in.Agent != "codex" || in.Kind == "api" || in.local() || !in.CodexProvider.RemoteCompaction.Valid()) {
+		return i18n.Err("assistant-models_launchers.err_codex_provider")
 	}
 	if in.local() && in.Kind != proto.KindFallback {
 		if in.Fallbacks != nil && len(*in.Fallbacks) > 0 {
@@ -449,24 +482,104 @@ func (in LauncherInput) Check() error {
 
 var (
 	errChatProtocolChange = i18n.Err("assistant-models_launchers.err_chat_protocol_change")
-	ErrAPITransport       = i18n.Err("assistant-models_launchers.err_api_transport")
-	ErrChatTransport      = i18n.Err("assistant-models_launchers.err_chat_transport")
+	ErrProxy              = i18n.Err("assistant-models_launchers.err_proxy")
+	ErrProxyCredentials   = i18n.Err("assistant-models_launchers.err_proxy_credentials")
+	ErrViaProxy           = i18n.Err("assistant-models_launchers.err_via_proxy")
 	errChatLaunchSettings = i18n.Err("assistant-models_launchers.err_chat_launch_settings")
 	errRuntimeHeaders     = i18n.Err("assistant-models_launchers.err_runtime_headers")
 	errLocalChange        = i18n.Err("assistant-models_launchers.err_local_change")
 )
 
-// checkAPITransport rejects proxy settings the manager's direct calls cannot honor. Custom headers are carried by the
-// same direct client on test, discovery and inference. Launcher transport settings remain available to the node.
-func checkAPITransport(kind, api, proxy, noProxy string, _ bool) error {
-	if strings.TrimSpace(proxy) == "" && strings.TrimSpace(noProxy) == "" {
+// checkProxyURL applies the saved proxy rules without echoing any part of the URL. Proxy values are returned by the
+// provider API and therefore cannot carry user information; credentials use the provider's sealed secret storage.
+func checkProxyURL(raw string) error {
+	u, err := parseRuntimeProxyURL(raw)
+	if err != nil {
+		return ErrProxy
+	}
+	if u == nil {
 		return nil
 	}
-	if api == "chat" {
-		return ErrChatTransport
+	if u.User != nil {
+		return ErrProxyCredentials
 	}
-	if kind == "api" {
-		return ErrAPITransport
+	return nil
+}
+
+// parseRuntimeProxyURL validates the proxy authority and port without imposing the persisted-provider credential
+// rule. It accepts userinfo only for legacy in-memory/runtime configuration; callers that save or project provider
+// settings use checkProxyURL and never return it to a client.
+func parseRuntimeProxyURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme) {
+		return nil, ErrProxy
+	}
+	if _, err := netproxy.DialAddress(u); err != nil {
+		return nil, ErrProxy
+	}
+	return u, nil
+}
+
+// safeProxyForView hides legacy userinfo while preserving the rest of a historical value. Save routes recognize an
+// unchanged echo or an explicit preservation marker; explicit replacements validate the effective record and an
+// empty value clears the credentials.
+func safeProxyForView(raw string) string {
+	return stripProxyUserinfo(raw)
+}
+
+// stripProxyUserinfo removes everything before the final '@' in the authority. It also handles historical values
+// without a URL scheme, for which net/url does not populate Userinfo.
+func stripProxyUserinfo(raw string) string {
+	raw = strings.TrimSpace(raw)
+	start := 0
+	if scheme := proxySchemeStart(raw); scheme >= 0 {
+		start = scheme
+	}
+	for start < len(raw) && raw[start] == '/' {
+		start++
+	}
+	end := len(raw)
+	if i := strings.IndexAny(raw[start:], "/?#"); i >= 0 {
+		end = start + i
+	}
+	authority := raw[start:end]
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		return raw[:start] + authority[at+1:] + raw[end:]
+	}
+	return raw
+}
+
+// proxySchemeStart recognizes a leading scheme-like prefix, including a malformed one whose userinfo still needs
+// redaction. A :// later in a path or query must not move the authority start and hide its userinfo.
+func proxySchemeStart(raw string) int {
+	if i := strings.Index(raw, "://"); i >= 0 && !strings.ContainsAny(raw[:i], "/?#") {
+		// Treat both valid and malformed leading schemes (1http, http_bad, or an empty scheme) as the start of the
+		// authority. A :// later in a path or query must not hide userinfo in the actual leading authority.
+		return i + 3
+	}
+	return 0
+}
+
+// checkAPITransport validates routing settings for the manager's direct HTTP calls. Custom headers are carried by the
+// same client on test, discovery and inference; launcher transport settings remain available to the node.
+func checkAPITransport(_, _, proxy, noProxy string, _ bool) error {
+	if strings.TrimSpace(proxy) != "" || strings.TrimSpace(noProxy) != "" {
+		if _, err := launcherProxyTransport(proxy, noProxy); err != nil {
+			return ErrProxy
+		}
+	}
+	return nil
+}
+
+// checkViaProxy refuses routing options that the node's model.http transport cannot apply on the manager's behalf.
+// The node still follows its own process environment; these fields must not be silently dropped at this boundary.
+func checkViaProxy(via, proxy, noProxy string) error {
+	if strings.TrimSpace(via) != "" && (strings.TrimSpace(proxy) != "" || strings.TrimSpace(noProxy) != "") {
+		return ErrViaProxy
 	}
 	return nil
 }
@@ -520,8 +633,8 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 			return StoredLauncher{}, i18n.Err("assistant-models_launchers.err_not_managed")
 		}
 		old = &list[i]
-		if old.derived() {
-			return StoredLauncher{}, errDerived(*old)
+		if old.ChannelAlias != "" {
+			return StoredLauncher{}, errChannelAlias(*old)
 		}
 		if old.API == "chat" && in.API != "chat" {
 			return StoredLauncher{}, errChatProtocolChange
@@ -542,7 +655,16 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 		if old != nil {
 			proxy, noProxy, hasHeaders = old.Proxy, old.NoProxy, old.HeadersSealed != ""
 		}
-		if in.Proxy != nil {
+		proxyProvided := in.Proxy != nil
+		proxyEchoedMask := old != nil && old.Proxy != "" && proxyProvided &&
+			*in.Proxy == safeProxyForView(old.Proxy)
+		proxyPreserved := old != nil && old.Proxy != "" && (!proxyProvided || proxyEchoedMask && !in.ProxyChanged)
+		if proxyPreserved {
+			proxy = old.Proxy
+			// applyProvider must not write the echoed mask over the retained historical value, including for direct
+			// SaveLauncher callers that did not pass through the HTTP route's normalization.
+			in.Proxy = nil
+		} else if proxyProvided {
 			proxy = *in.Proxy
 		}
 		if in.NoProxy != nil {
@@ -551,15 +673,28 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 		if in.Headers != nil {
 			hasHeaders = strings.TrimSpace(*in.Headers) != ""
 		}
-		if err := checkAPITransport(in.Kind, in.API, proxy, noProxy, hasHeaders); err != nil {
+		if proxyProvided && (in.ProxyChanged || !proxyEchoedMask) {
+			if err := checkProxyURL(proxy); err != nil {
+				return StoredLauncher{}, err
+			}
+		}
+		transportProxy := proxy
+		if proxyPreserved {
+			// A preserved legacy proxy is not a newly supplied transport value. Still validate other newly supplied
+			// routing fields such as no_proxy without requiring the historical proxy to match today's URL spelling.
+			transportProxy = ""
+		}
+		if err := checkAPITransport(in.Kind, in.API, transportProxy, noProxy, hasHeaders); err != nil {
 			return StoredLauncher{}, err
 		}
 	}
 	now := time.Now().UTC()
 	l := StoredLauncher{Created: now, Updated: now}
+	var prevReported map[string]string
 	if old != nil {
 		l = *old
 		l.Updated = now
+		prevReported = launcherReportedModels(*old)
 	}
 	l.Name, l.BaseURL, l.Model, l.SmallModel = in.Name, strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"),
 		strings.TrimSpace(in.Model), strings.TrimSpace(in.SmallModel)
@@ -575,6 +710,11 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 	// Stored as the agent reaches it (the address Test connection called): a pasted ".../v1" would run as /v1/v1/messages.
 	l.BaseURL = l.LaunchBaseURL()
 	l.Args = in.Args
+	if l.AgentType() != "codex" {
+		l.CodexProvider = proto.CodexProviderOptions{}
+	} else if in.CodexProvider != nil {
+		l.CodexProvider = *in.CodexProvider
+	}
 	if in.Local != nil {
 		l.Local = *in.Local
 	}
@@ -615,10 +755,20 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 	if l.Kind != "api" {
 		l.ViaMachine = "" // only a direct API connection's requests are the manager's to send
 	}
+	if err := checkViaProxy(l.ViaMachine, l.Proxy, l.NoProxy); err != nil {
+		return StoredLauncher{}, err
+	}
 	// A bypass list that is the gateway's host alone (iOS's Proxy › No Proxy) follows the gateway to a new address: the
 	// web form and an import send it back as it was, and the old host would leave the new gateway on the proxy (#6238).
-	if old != nil && l.BaseURL != old.BaseURL && onlyHost(l.NoProxy, gatewayHost(old.BaseURL)) {
-		l.NoProxy = gatewayHost(l.BaseURL)
+	if old != nil {
+		l.NoProxy = followGatewayHostChange(l.NoProxy, l.BaseURL, old.BaseURL, true)
+	}
+	// An omitted or echoed-mask proxy keeps the stored record, including legacy userinfo. Explicit replacements
+	// were validated in CheckProvider and applyProvider; direct SaveLauncher callers still get the final gate.
+	if in.Proxy != nil {
+		if err := checkProxyURL(l.Proxy); err != nil {
+			return StoredLauncher{}, err
+		}
 	}
 	if in.Headers != nil { // left out keeps them, "" clears them
 		l.HeadersSealed = ""
@@ -658,6 +808,31 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 	if err != nil {
 		return StoredLauncher{}, err
 	}
+	if l.Kind == "api" && l.KeySealed == "" {
+		// ViaMachine routes the manager's calls only. A shared default can also reach future computers.
+		if l.Share == ShareSelected {
+			for _, machine := range l.ScopeMachines {
+				d := c.deliveredBaseFor(l, machine)
+				if d.Loopback == "" && checkGatewayKey(cmp.Or(d.URL, l.BaseURL), c.keySealedFor(l, newKeys, machine)) != nil {
+					return StoredLauncher{}, errGatewayKeyRequired
+				}
+			}
+		} else if checkGatewayKey(l.BaseURL, "") != nil || l.RemoteBaseURL != "" && checkGatewayKey(l.RemoteBaseURL, "") != nil {
+			return StoredLauncher{}, errGatewayKeyRequired
+		}
+		// An empty route uses the global key even when the hub's node has its own.
+		if l.ViaMachine == "" {
+			base, err := c.directBase(ctx, l, "")
+			if err != nil || checkGatewayKey(base, "") != nil {
+				return StoredLauncher{}, errGatewayKeyRequired
+			}
+		}
+		for machine, base := range l.MachineBaseURLs {
+			if err := checkGatewayKey(base, c.keySealedFor(l, newKeys, machine)); err != nil {
+				return StoredLauncher{}, err
+			}
+		}
+	}
 	if old != nil && (in.Models != nil && !reflect.DeepEqual(old.Models, l.Models) ||
 		savedSlotChangedUnlisted(*old, l) ||
 		gatewayDiscoveryConnection(*old) != gatewayDiscoveryConnection(l) || !slices.Equal(keys, newKeys)) {
@@ -689,14 +864,20 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 	if err := c.storeManagedWithKeys(ctx, list, keys, newKeys, migrated.settings); err != nil {
 		return l, err
 	}
+	reportedChanged := !maps.Equal(prevReported, launcherReportedModels(l))
 	if canSyncGatewayModels(l) || old != nil && canSyncGatewayModels(*old) {
 		c.invalidateGatewayModelRows(l.Name)
 	}
-	if migrated.profileChanged {
+	if migrated.profileChanged || reportedChanged {
 		c.models.Mu.Unlock()
 		locked = false
+	}
+	if migrated.profileChanged {
 		c.host.ProfileChanged(ctx)
 		c.ProfileEvent(ctx, migrated.active)
+	}
+	if reportedChanged {
+		c.notifyReportedModelsChanged(ctx, l.Name)
 	}
 	return l, nil
 }
@@ -742,7 +923,6 @@ var errNoSettingsBatch = errors.New("the store cannot write several settings in 
 // storeManagedAnd is storeManagedLaunchers that also writes more (other settings) in the same transaction: all of it
 // or nothing. A store that cannot is errNoSettingsBatch, nothing written.
 func (c *Component) storeManagedAnd(ctx context.Context, list []StoredLauncher, more map[string]any) error {
-	list = withLauncherHarnesses(list)
 	keys, err := c.ReadMachineKeys(ctx)
 	if err != nil {
 		return err
@@ -756,7 +936,6 @@ func (c *Component) storeManagedAnd(ctx context.Context, list []StoredLauncher, 
 
 // storeManagedWithKeys is storeManagedAnd with the computers' keys as they are to be (old: as read).
 func (c *Component) storeManagedWithKeys(ctx context.Context, list []StoredLauncher, old, keys []MachineKey, more map[string]any) error {
-	list = withLauncherHarnesses(list) // as the launchers are now, not as they were read
 	_, publicationErr := c.NodeLaunchers(list)
 	if publicationErr == nil {
 		for _, k := range keys {
@@ -816,7 +995,7 @@ func (in LauncherInput) hasNonFallbackFields() bool {
 		in.OpusModel != nil || in.SonnetModel != nil || in.HaikuModel != nil || in.FableModel != nil ||
 		in.SubagentForce != nil || in.Headers != nil || in.Env != nil || in.Proxy != nil || in.NoProxy != nil ||
 		in.TimeoutMS != nil || in.CompactWindow != nil || in.MaxContext != nil ||
-		in.DisableOneMillionSuffix != nil || in.Effort != nil ||
+		in.CodexProvider != nil || in.DisableOneMillionSuffix != nil || in.Effort != nil ||
 		(in.ViaMachine != nil && strings.TrimSpace(*in.ViaMachine) != "") || in.Share != nil ||
 		in.ScopeMachines != nil || in.Delivery != nil || in.OwnService != nil ||
 		len(in.MachineKeys) > 0 || len(in.MachineKeyReferences) > 0 || in.Local != nil || in.Program != nil

@@ -8,13 +8,22 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	"github.com/nwverse/persona/server/internal/assistant/channelroute"
+	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/meetingbook/meetingbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/reports"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -31,11 +40,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 type fakeHub struct {
+	prepareOutbound    outboundPreparation
 	mu                 sync.Mutex
 	revokedDevices     map[string]bool
 	credentialCheckErr error
@@ -54,8 +65,7 @@ type fakeHub struct {
 	beforeAssistantSend func()
 	// beforeSessionGet runs once before checking an answer's destination, with no fake lock held.
 	beforeSessionGet func()
-	// beforeSessionGetCall, when set, runs before every session.get with the requested machine and session_id,
-	// with no fake lock held.
+	// beforeSessionGetCall runs before every session.get for the requested machine/session, without the fake lock.
 	beforeSessionGetCall func(machine, sessionID string)
 	beforeNodeCalls      map[string]func(context.Context, DeviceCall) error
 	afterList            map[string]func()
@@ -117,12 +127,13 @@ type fakeHub struct {
 	noModel              bool
 	asked                []modelCall
 	pushes               []Notification
-	failNotify           int              // notify.request fails this many more times as when the hub is away and nothing was kept
-	refuseNotify         error            // notify.request is the hub's refusal (answered) while set
-	notifyResult         NotifyResult     // the held/reason answer notify.request returns once it succeeds
-	events               []string         // the type of each event the apps were sent
-	onBroadcast          func()           // runs once an event is recorded, while Broadcast has not returned yet
-	liveEvents           []map[string]any // the meeting_live events as sent
+	failNotify           int               // notify.request fails this many more times as when the hub is away and nothing was kept
+	refuseNotify         error             // notify.request is the hub's refusal (answered) while set
+	notifyResult         NotifyResult      // the held/reason answer notify.request returns once it succeeds
+	events               []string          // the type of each event the apps were sent
+	eventMessages        []json.RawMessage // raw payload of each event the apps were sent
+	onBroadcast          func()            // runs once an event is recorded, while Broadcast has not returned yet
+	liveEvents           []map[string]any  // the meeting_live events as sent
 	snaps                []Snapshot
 	sessionsContextCheck bool // sessions.list rejects an expired caller context, as a real RPC does
 	// Agents a task starts (session.start a1, a2…) and what was sent to them; a machine offline, a node refusing.
@@ -169,12 +180,12 @@ type fakeHub struct {
 	infoTag                   string
 	infoTagFails              bool
 	infoTagModelDelay         time.Duration
-	outboundPrivacyModelDelay time.Duration
+	OutboundPrivacyModelDelay time.Duration
 	infoTagAsked              []modelCall
 	// captureSort answers sorting a quick capture (captures/capture_sort.go): it fails when empty.
 	captureSort      string
 	captureSortAsked []modelCall
-	// The Progress row's paraphrase of a report (report_line.go): its answer (none: an error), and what was asked.
+	// The Progress row's paraphrase of a report (reports.go): its answer (none: an error), and what was asked.
 	reportLine      string
 	reportLineAsked []modelCall
 	// The delegate's model (delegate.go): its answer ("": it fails), and what it was asked.
@@ -226,7 +237,6 @@ type fakeHub struct {
 	onSendOnce  func(f *fakeHub, p map[string]any) // runs under the fake's lock when a once-only send is accepted
 	onStart     func(f *fakeHub, p map[string]any) // runs (under the fake's lock) when session.start arrives, before slowStart blocks
 	down        map[string]bool                    // machines listed as not connected (devices.list) while f.devices is nil
-	downLists   map[string]int                     // and for how many more devices.list answers a machine is listed so
 	onList      func(f *fakeHub, machine string)   // runs (under the fake's lock) before a sessions.list is answered, which then sends the list as it left it
 	// onAssistantSend runs (under the fake's lock) when assistant.send arrives, before it is answered
 	onAssistantSend func(f *fakeHub, p map[string]any)
@@ -247,11 +257,36 @@ type fakeHub struct {
 
 type modelCall struct{ System, User string }
 
+// todoTokenTestHub routes a device call through the in-memory bus when it is local to the test fleet. It is
+// shared by shard-tagged token reconnect tests and untagged drain tests, so it lives in the untagged fixture file.
+type todoTokenTestHub struct {
+	Hub Hub
+	bus BusHub
+}
+
+func (h *todoTokenTestHub) deviceCall(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+	if out, local, err := h.bus.localDeviceCall(ctx, call); local {
+		return out, err
+	}
+	return h.Hub.DeviceCall(ctx, call)
+}
+
 func newFakeHub() *fakeHub {
 	// "Notify tasks from the main chat only in the main chat" is on by default (tasks from the main conversation are quiet, #1731).
-	return &fakeHub{sessions: map[string][]proto.Session{}, sessionsFail: map[string]int{}, known: map[string]bool{},
+	f := &fakeHub{sessions: map[string][]proto.Session{}, sessionsFail: map[string]int{}, known: map[string]bool{},
 		offline: map[string]bool{}, hello: Hello{UnverifiedP0Held: true, IncompleteSessions: true},
 		tokens: map[string][]map[string]map[string]string{}, managed: map[string][]proto.ManagedLauncher{}}
+	// Some fixtures install or replace their inbox after constructing the service.
+	f.prepareOutbound = func(ctx context.Context, p assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+		f.mu.Lock()
+		in := f.inbox
+		f.mu.Unlock()
+		if in == nil {
+			return assistantwire.InboxOutboundPrepareResult{}, errors.New("no test inbox")
+		}
+		return in.prepareOutbound(ctx, p)
+	}
+	return f
 }
 
 // withMachine adds the assistant's machine "server" (no sessions yet).
@@ -260,6 +295,18 @@ func (f *fakeHub) withMachine() *fakeHub {
 	f.hello.Assistant.MachineID = "server"
 	return f
 }
+
+// setMachineDown changes reachability and emits the production devices_changed event.
+func (f *fakeHub) setMachineDown(s *Service, machine string, down bool) {
+	f.mu.Lock()
+	if f.down == nil {
+		f.down = map[string]bool{}
+	}
+	f.down[machine] = down
+	f.mu.Unlock()
+	s.FleetEvent(context.Background(), assistantwire.EventDevicesChanged, nil)
+}
+
 func (f *fakeHub) Hello(context.Context) (Hello, error) {
 	f.mu.Lock()
 	h, in := f.hello, f.inbox
@@ -486,10 +533,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		if devices == nil {
 			devices = []Device{}
 			for _, id := range slices.Sorted(maps.Keys(f.sessions)) {
-				up := !f.down[id] && f.downLists[id] == 0
-				if f.downLists[id] > 0 {
-					f.downLists[id]--
-				}
+				up := !f.down[id]
 				devices = append(devices, Device{ID: id, Name: id, Online: up, Reachable: up})
 			}
 		}
@@ -791,7 +835,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			instead = f.startReply(a, &sess)
 		}
 		return json.Marshal(map[string]any{"session": sess, "instead": instead})
-	case "session.interrupt": // a node whose agent's turn ended (settled); tests answer otherwise through f.nodes
+	case "session.interrupt", "session.close": // a node whose agent's turn ended (settled) or closed (ok); tests answer otherwise through f.nodes
 		return json.RawMessage(`{"ok":true,"settled":true}`), nil
 	case DeviceSessionSend, proto.MethodSessionSendUnseen:
 		if f.failSend != nil {
@@ -944,6 +988,10 @@ func (f *fakeHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, erro
 	}
 	defer f.mu.Unlock()
 	switch p.AppID + " " + p.Method {
+	case AppChannels + " " + ChannelsList:
+		if f.apps[p.AppID+" "+p.Method] == nil && f.apps[AppFeishu+" "+FeishuStatusGet] != nil {
+			return json.Marshal(channelTransportList{Channels: []channel.View{{ID: channel.Feishu, Kind: channel.KindIM, Source: channel.SourceBuiltin, Installed: true}}})
+		}
 	case AppConnectors + " " + ConnectorsSignedIn:
 		return json.Marshal(map[string]any{"connectors": []string{}, "clis": map[string]string{}, "lark_cli": f.larkCLI})
 	case AppPlugins + " " + PluginsAssistant:
@@ -997,12 +1045,13 @@ func (f *fakeHub) NotifyRequest(_ context.Context, p NotifyRequest) (NotifyResul
 }
 func (f *fakeHub) Broadcast(_ context.Context, b Broadcast) {
 	var ev struct {
-		Type string   `json:"type"`
-		Item FeedItem `json:"item"`
+		Type string                 `json:"type"`
+		Item assistantwire.FeedItem `json:"item"`
 	}
 	_ = json.Unmarshal(b.Message, &ev)
 	f.mu.Lock()
 	f.events = append(f.events, ev.Type)
+	f.eventMessages = append(f.eventMessages, slices.Clone(b.Message))
 	if ev.Type == "meeting_live" {
 		var live map[string]any
 		_ = json.Unmarshal(b.Message, &live)
@@ -1116,6 +1165,7 @@ func (f *fakeHub) listSession(machine string, ids ...string) {
 
 func init() { hookPromptSyncWait = 2 * time.Second } // a hook whose prompt never reaches a fake transcript waits this long
 
+func (f *fakeHub) setKnown(id string) { f.mu.Lock(); defer f.mu.Unlock(); f.known[id] = true }
 func (f *fakeHub) setItems(items ...proto.Item) {
 	f.mu.Lock()
 	f.items = items
@@ -1217,7 +1267,7 @@ var overrideDB, overrideRepos = platformtest.OverrideDB, platformtest.OverrideRe
 
 // memStore adds the root package's outside directions to the shared in-memory settings and channel admissions.
 type memStore struct {
-	meetingbooktest.ChannelStore
+	platformtest.ChannelStore
 	noPlanHistory
 	mu      sync.Mutex
 	outside map[string]db.OutsideDirection
@@ -1421,7 +1471,7 @@ func newKBServiceOnWithLog(t *testing.T, f *fakeHub, st Store, logf func(string,
 		f.hello.KB = &KBSettings{}
 	}
 	f.mu.Unlock()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: logf, KB: &knowledge.Options{Dir: t.TempDir()}}))
+	s := withSettings(t, f, installTokenSyncWaiter(t, New(Options{Hub: f, Store: func() Store { return st }, Logf: logf, KB: &knowledge.Options{Dir: t.TempDir()}})))
 	t.Cleanup(s.knowledge.End)
 	return s
 }
@@ -1445,7 +1495,7 @@ func newStorelessService(t *testing.T, f *fakeHub) *Service {
 // storelessService is newStorelessService for a benchmark too.
 func storelessService(t testing.TB, f *fakeHub) *Service {
 	t.Helper()
-	return withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t)}))
+	return withSettings(t, f, installTokenSyncWaiter(t, New(Options{Hub: f, Logf: testLogf(t)})))
 }
 
 // newServiceOn is an assistant on f with st as its database.
@@ -1462,21 +1512,29 @@ func newServiceOnOpts(t testing.TB, f *fakeHub, st Store, opts Options) *Service
 		st = repositorystore.New(database)
 	}
 	opts.Hub = cmp.Or(opts.Hub, Hub(f))
+	if opts.PrepareOutbound == nil {
+		opts.PrepareOutbound = f.prepareOutbound
+	}
 	if opts.Store == nil && st != nil {
 		opts.Store = func() Store { return st }
 	}
 	if opts.Logf == nil {
 		opts.Logf = testLogf(t)
 	}
-	return withSettings(t, f, New(opts))
+	return withSettings(t, f, installTokenSyncWaiter(t, New(opts)))
 }
 
 // withSettings saves f.settings as s's own (none: s keeps what it has), and gives the hub's hello the fake model.
 func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	t.Helper()
-	bindRelayTimings(t, &s.relays)
-	t.Cleanup(func() { stopRelayCallbacks(&s.relays) })
+	limits := new(atomic.Pointer[relay.Timing])
+	bindRelayTimings(t, limits)
+	relayLimits.Store(s, limits)
+	t.Cleanup(func() { relayLimits.Delete(s) })
+	s.relays = testRelayLedger(s, relayHosts(s))
+	t.Cleanup(func() { stopRelayCallbacks(s) })
 	t.Cleanup(func() { s.stopReceiptRechecks(); s.waitInboxTaskTerminal(); todosFlush.Delete(s) })
+	t.Cleanup(func() { endLoops(s) })
 	last := new(sync.Map)                                         // under 0, the push still settling: todosPushSoon arms one at a time
 	if s.tpush.SetAfterIfNil(func(d time.Duration, send func()) { // a cleanup's todosTold sends it sooner
 		run := sync.OnceFunc(send) // once: at d, or from todosTold if sooner
@@ -1497,12 +1555,12 @@ func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	// And they start the main conversation's plans from their cards: that a supervisor's plan starts at once is
 	// plan_owner_step_test.go's, which turns this off.
 	s.mainPlansWait = true
-	// And about one start attempt (with its one quick retry after a dropped link): the hub's own automatic retries of a
-	// passing failure are stuck_watch_test.go's, which turns them on.
+	// One start attempt with a quick retry after a dropped link; stuck_watch_test.go enables the hub's own retries.
 	s.startAutoRetry = []time.Duration{}
-	// And about what a supervisor does with its tasks, told to the main conversation: the background supervisor that
-	// takes them by default is supervise_background_test.go's, which turns this off.
+	// The background supervisor that takes tasks by default is off here (supervise_background_test.go enables it).
 	s.noBackground = true
+	s.devicesList.SetEventDriven(f.hello.CacheInvalidationEvents)
+	s.phoneKept.SetEventDriven(f.hello.CacheInvalidationEvents)
 	// And with each report told at once, not held for its Agent's stop (reportStopHold): supervise_slim_test.go's.
 	s.noReportHold = true
 	// Legacy tests pre-populate synthetic shell/runtime launchers on fake hubs without opting each in;
@@ -1514,6 +1572,27 @@ func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 		setSettings(t, s, func(v *Settings) { *v = *f.settings })
 	}
 	return s
+}
+
+// endLoops ends what a manager keeps until it exits, once s's test is over: far-off timers and watchers that each hold all
+// of s, so that the thousands of services the package's tests make stayed in memory with them. The run context ends, so
+// no timer is armed again; a channel run's watcher ends at its next tick, as for any run that was dropped.
+func endLoops(s *Service) {
+	ctx, cancel := context.WithCancel(s.runCtx())
+	cancel()
+	s.running.Store(&ctx)
+	if b := s.channelBook.Load(); b != nil {
+		for _, r := range b.Runs("") {
+			_ = b.StopRuns(channelpace.NewBinding(r.Channel, "", 0, 0, 0), r.SessionID)
+		}
+	}
+	s.dtree.mu.Lock()
+	if s.dtree.wakeTimer != nil {
+		s.dtree.wakeTimer.Stop()
+	}
+	s.dtree.mu.Unlock()
+	s.fleet.cards.StopReminders()
+	s.agentNaming().StopPassTimer()
 }
 
 // setSettings changes s's own settings, and the hub is told (the snapshot's profile).
@@ -1528,7 +1607,7 @@ func setSettings(t testing.TB, s *Service, fn func(*Settings)) {
 
 func setCollaborationRoles(t testing.TB, s *Service, on bool) {
 	t.Helper()
-	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.CollaborationRoles = &on; return nil }); err != nil {
+	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.Features.Try("collaboration_roles", &on); return nil }); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1787,7 +1866,7 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 			reply, fail = cmp.Or(f.infoTag, `{"categories":[]}`), f.infoTagFails
 			delay = f.infoTagModelDelay
 			if strings.Contains(in.System, "proposed for delivery outside Persona") {
-				delay = f.outboundPrivacyModelDelay
+				delay = f.OutboundPrivacyModelDelay
 			}
 		case strings.HasPrefix(in.System, "You sort a note the owner jotted down"): // quick capture (captures/capture_sort.go)
 			f.captureSortAsked = append(f.captureSortAsked, modelCall{in.System, user})
@@ -1798,7 +1877,7 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.Contains(in.System, "盯着用户电脑上的编程 Agent") || strings.HasPrefix(in.System, "You watch coding Agents") || strings.HasPrefix(in.System, "ユーザー（呼び方："): // the Agents triage (agents_triage.go)
 			f.triageAsked = append(f.triageAsked, modelCall{strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(in.System), jsonOnly)), user})
 			reply, fail = f.triage, f.triage == ""
-		case strings.Contains(in.System, "向 Persona 的一次汇报转述成一句话") || strings.HasPrefix(in.System, "Paraphrase one report") || strings.HasPrefix(in.System, "開発AgentからPersonaへの一回の報告"): // the Progress row's line (report_line.go)
+		case strings.Contains(in.System, "向 Persona 的一次汇报转述成一句话") || strings.HasPrefix(in.System, "Paraphrase one report") || strings.HasPrefix(in.System, "開発AgentからPersonaへの一回の報告"): // the Progress row's line (reports.go)
 			f.reportLineAsked = append(f.reportLineAsked, modelCall{in.System, user})
 			reply, fail = f.reportLine, f.reportLine == ""
 		case strings.Contains(in.System, "先替用户判断 Agent 的提问") || strings.HasPrefix(in.System, "You first assess questions") || strings.HasPrefix(in.System, "ユーザーのAgentからの質問を、まず"): // the delegate (delegate.go)
@@ -1812,7 +1891,7 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 			reply, fail = f.lessons, f.lessons == ""
 		case strings.HasPrefix(in.System, dispatchReuse):
 			reply = cmp.Or(f.dispatchMatch, `{"candidate":0}`)
-		case strings.HasSuffix(strings.TrimSpace(in.System), jsonOnly):
+		case strings.HasSuffix(strings.TrimSpace(in.System), jsonOnly) && !strings.HasPrefix(in.System, "Write the What's New highlights"):
 			f.judged++
 			f.judgeAsked = append(f.judgeAsked, user)
 			reply, fail, delay, judgeBy = f.judge, f.judge == "", f.judgeDelay, f.judgeBy
@@ -1944,4 +2023,314 @@ func todosTold(t testing.TB, s *Service) {
 			t.Fatal("a todos event still waits after 5 s")
 		}
 	}
+}
+
+// directionsOn has s's directions run on a test's clock and timers. What they held in memory only is gone.
+func directionsOn(s *Service, now func() time.Time, after func(time.Duration, func()) *time.Timer) {
+	s.directions().Stop()
+	s.directionsOwner.Store(directionowner.New(s, now, after))
+}
+
+// editDirections has s hold its direction records as edit leaves them; setDirections, records and no other.
+func editDirections(t testing.TB, s *Service, edit func(map[string]*directionowner.Direction)) {
+	t.Helper()
+	at := s.storeAccessor()
+	defer s.setStore(at)
+	directiontest.Edit(t, s.directions(), s.store(), func(st Store) { s.setStore(func() Store { return st }) }, edit)
+}
+
+func setDirections(t testing.TB, s *Service, records map[string]*directionowner.Direction) {
+	t.Helper()
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		clear(m)
+		maps.Copy(m, records)
+	})
+}
+
+// tellStuck has the leaders' reports hold tasks as told to be stuck at at.
+func tellStuck(t testing.TB, s *Service, at time.Time, tasks ...string) {
+	t.Helper()
+	for _, id := range tasks {
+		if told, err := s.directions().TellReports(t.Context(), at, []directionowner.LeaderReport{directionowner.StuckReport(id)}); err != nil || len(told) != 1 {
+			t.Fatalf("tell %s stuck: %v %v", id, told, err)
+		}
+	}
+}
+
+func loadedQueue(t *testing.T, s *Service, id string) *TaskQueue {
+	t.Helper()
+	loaded, err := s.loadPlan(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loaded.Tasks[0].Queue
+}
+
+func busyStale(d *resourceDevs) {
+	busyOverloaded(d)
+	d.samples["busy"].T = time.Now().Add(-admissionSampleFresh - time.Minute).Unix()
+}
+
+func visibilityTestConfig() *assistantwire.InboxVisibilityConfig {
+	return &assistantwire.InboxVisibilityConfig{Sources: []string{"lark"}, Chats: []string{"synthetic-private"}}
+}
+
+// drivenChannels hosts channels whose runs the test follows itself: a run is live as soon as it waits, and nothing
+// watches it, so what the run does is only what the test calls.
+type drivenChannels struct{ channelHost }
+
+func (drivenChannels) Watch(*channelbook.Turn)                            {}
+func (drivenChannels) Follow(t *channelbook.Turn, _ []channelbook.Folded) { t.Watch() }
+
+// driveChannels has s's channels driven by the test on clock now, over what s's store keeps of them.
+func driveChannels(s *Service, now func() time.Time) *channelbook.Book {
+	b := channelbook.New(drivenChannels{channelHost{s}}, now)
+	s.channelBook.Store(b)
+	return b
+}
+
+// keepRuns has s's channels wait for runs alone, as a manager that takes them over from the store finds them: live,
+// with nothing seen of their turns yet.
+func keepRuns(s *Service, now func() time.Time, runs ...*channel.Run) *channelbook.Book {
+	st := map[string]any{}
+	_, _ = s.store().Setting(context.Background(), channelbook.StateKey, &st)
+	st["runs"] = runs
+	if err := s.store().PutSetting(context.Background(), channelbook.StateKey, st); err != nil {
+		panic(err)
+	}
+	b := driveChannels(s, now)
+	for _, t := range b.Lost() {
+		t.Watch()
+	}
+	return b
+}
+
+// storedChannels is what the store keeps of the channels' state, storedChannelPrefs of each one's settings.
+type (
+	storedChannels struct {
+		Runs          []*channel.Run       `json:"runs"`
+		Seen          map[string][]string  `json:"seen"`
+		ChannelAnchor channelroute.Anchors `json:"channel_anchor"`
+	}
+	storedChannelPrefs struct {
+		Target       *channel.Target              `json:"target"`
+		ThreadTopics *assistantwire.ChannelTopics `json:"thread_topics"`
+	}
+)
+
+// keepAsks has s's channels wait for asks alone, as its store keeps them.
+func keepAsks(t testing.TB, s *Service, asks ...*channel.Ask) {
+	t.Helper()
+	if err := s.store().PutSetting(t.Context(), channelbook.StateKey, map[string]any{"asks": asks}); err != nil {
+		t.Fatal(err)
+	}
+	s.channelBook.Store(nil) // read from the store on first use
+}
+
+// liveTurn is run r as it is followed now.
+func liveTurn(s *Service, r *channel.Run) *channelbook.Turn {
+	t, ok := s.channels().Turn(r.ID)
+	if !ok {
+		panic("run " + r.ID + " is not followed")
+	}
+	return t
+}
+
+// finishRun ends r's turn with res as its watcher does; r is then the run as that left it.
+func finishRun(s *Service, r *channel.Run, res *channel.Result) (unrelated bool) {
+	t := liveTurn(s, r)
+	unrelated = s.finishChannelRun(t, res)
+	*r = t.Run()
+	return unrelated
+}
+
+// asked reports whether the conversation was asked again for run r's answer; r is then the run as it is now.
+func asked(s *Service, r *channel.Run) bool {
+	*r = liveTurn(s, r).Run()
+	return r.Asked()
+}
+
+// runWaits reports whether the channels still wait for run id.
+func runWaits(s *Service, id string) bool {
+	_, waits := s.channels().Run(id)
+	return waits
+}
+
+// setStage has st in memory as task id's stage, unsaved.
+func setStage(s *Service, id string, st stages.TodoStage) {
+	s.stages().All(context.Background())
+	for !s.stages().Return(map[string]stages.TodoStage{id: st}, func() bool { return true }) {
+		runtime.Gosched()
+	}
+}
+
+// changeStage makes change to open task id's stage, saves it, and shows it on the to-do and to its Agents.
+func changeStage(t testing.TB, s *Service, id string, change func(*stages.TodoStage)) {
+	t.Helper()
+	st := s.taskStage(t.Context(), id)
+	change(&st)
+	setStage(s, id, st)
+	if _, err := s.changeTaskRuntime(t.Context(), id, func(_ *Todo, f stages.Follower) (bool, error) {
+		return s.stages().StartSent(t.Context(), id, st.CreationRun, f) // saves and shows the stage as it is
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// originsIdle reports whether no origins backfill of s runs in the background.
+func originsIdle(s *Service) bool {
+	const loop = "origins.(*Book).backfillLoop("
+	return !slices.ContainsFunc(goroutineStacks(), func(stack string) bool {
+		return strings.Contains(stack, "origins.(*Book).Changed") &&
+			(!strings.Contains(stack, loop) || strings.Contains(stack, fmt.Sprintf("%s%p", loop, s.origins())))
+	})
+}
+
+// storeOrigin stores conversation id's origin with fields as given, which no start would note, and has s read it.
+func storeOrigin(t testing.TB, s *Service, id string, fields map[string]any) {
+	t.Helper()
+	waitFor(t, "the conversation origins backfill", func() bool { return originsIdle(s) })
+	kept := map[string]any{}
+	if _, err := s.store().Setting(t.Context(), origins.Key, &kept); err != nil {
+		t.Fatal(err)
+	}
+	kept[id] = fields
+	if err := s.store().PutSetting(t.Context(), origins.Key, kept); err != nil {
+		t.Fatal(err)
+	}
+	s.originsBook.Store(nil)
+	s.origins().Of(t.Context(), id)
+}
+
+// backfillOrigin has s's backfill find conversation id, titled title, on machine.
+func backfillOrigin(t testing.TB, s *Service, machine, id, title string) {
+	t.Helper()
+	if _, _, err := s.origins().Backfill(t.Context(), machine, []proto.Session{{SessionID: id, Assistant: true, Title: title}}, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// reportTap stands between a Service's report queue and what sends its reports, and notes each batch: the queue tells
+// nobody what waits in it. A probe is a report of no task that finds out; it goes no further than the tap.
+type reportTap struct {
+	reports.Sender
+	hold   bool // nothing is sent: every report goes on waiting
+	mu     sync.Mutex
+	probes int
+	seen   map[string][]reports.Report // by probe: the batch it was in
+	left   int                         // how many reports the last send gave back
+}
+
+const reportProbe = "report-probe-"
+
+var reportTaps sync.Map // *Service -> *reportTap
+
+// tapReports gives s a new report queue with these delays (0: the product's), before anything waits in it.
+func tapReports(t testing.TB, s *Service, delay, retry time.Duration, hold bool) {
+	p := &reportTap{Sender: taskHost{s}, hold: hold, seen: map[string][]reports.Report{}}
+	if old := s.tasks.reportQueue.Swap(reports.NewQueue(p, delay, retry)); old != nil {
+		old.Stop()
+	}
+	reportTaps.Store(s, p)
+	t.Cleanup(func() { reportTaps.Delete(s) })
+}
+
+func (p *reportTap) SendReports(batch []reports.Report) (left []reports.Report, tried bool) {
+	var probes []string
+	batch = slices.DeleteFunc(batch, func(r reports.Report) bool {
+		probe := strings.HasPrefix(r.Todo(), reportProbe)
+		if probe {
+			probes = append(probes, r.Todo())
+		}
+		return probe
+	})
+	switch {
+	case p.hold:
+		left = batch
+	case len(batch) > 0:
+		left, tried = p.Sender.SendReports(slices.Clone(batch))
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.left = len(left)
+	for _, id := range probes {
+		p.seen[id] = batch
+	}
+	return left, tried
+}
+
+// nextReports waits until the reports of s waiting now were sent (held: put back), and returns them.
+func nextReports(t testing.TB, s *Service) (batch []reports.Report) {
+	t.Helper()
+	v, ok := reportTaps.Load(s)
+	if !ok {
+		t.Fatal("no tapReports for this Service")
+	}
+	p := v.(*reportTap)
+	p.mu.Lock()
+	p.probes++
+	id := fmt.Sprint(reportProbe, p.probes)
+	p.mu.Unlock()
+	s.reports().Add(reports.New(id, reports.Done, "", nil))
+	waitFor(t, "the report queue", func() (sent bool) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		batch, sent = p.seen[id]
+		return sent
+	})
+	return batch
+}
+
+// waitingReport is the report of task id waiting now.
+func waitingReport(t testing.TB, s *Service, id string) (r reports.Report, waits bool) {
+	t.Helper()
+	batch := nextReports(t, s)
+	if i := slices.IndexFunc(batch, func(r reports.Report) bool { return r.Todo() == id }); i >= 0 {
+		return batch[i], true
+	}
+	return r, false
+}
+
+// waitReportQueue waits until no report of s waits or is being sent, including batches that produce no card.
+func waitReportQueue(t testing.TB, s *Service) {
+	t.Helper()
+	for len(nextReports(t, s)) > 0 {
+	}
+}
+
+// reportsLeft is how many reports the last send of s gave back to the queue.
+func reportsLeft(s *Service) int {
+	v, _ := reportTaps.Load(s)
+	p := v.(*reportTap)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.left
+}
+
+// announcedSince reports whether the channels were told of card ix as raised at its time or later: only then do they
+// refuse an earlier raising of it. Asking changes nothing for ix itself.
+func announcedSince(s *Service, ix proto.Interaction) bool {
+	ix.CreatedAt = ix.CreatedAt.Add(-time.Millisecond)
+	return !s.channels().Announced(ix)
+}
+
+// setChannelTestClock has s's channels, as the store keeps them, go by now.
+func (s *Service) setChannelTestClock(now func() time.Time) {
+	s.channelBook.Store(channelbook.New(channelHost{s}, now))
+}
+
+// restartedOnTimed is restartedOn with times as the supervision timings, set before main is listed: a restored
+// digest can go out from there on.
+func restartedOnTimed(t *testing.T, st Store, times superviseTimings) (*Service, *fakeHub) {
+	t.Helper()
+	s, f := newTaskServiceOn(t, st)
+	superviseTimed(t, s, times)
+	f.mu.Lock()
+	f.hello.Assistant.MachineID = "server"
+	f.known["conv1"] = true
+	f.mu.Unlock()
+	// Settings changes can deliver a restored digest at once, so list main before they can look it up (#13418).
+	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
+	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+	return s, f
 }

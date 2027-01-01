@@ -1,4 +1,5 @@
 {
+  "command_gate_rejected": "助手未能加载更新后的设置，之前的命令规则仍然生效。请在重启助手前检查设置并重新保存。",
   "bad_labs_seen_id": "实验 ID 须为 1–64 个小写字母、数字、连字符或下划线，并以字母或数字开头。",
   "too_many_labs_seen": "已读列表最多保存 64 项实验。",
   "tasks_kernel_graduated": "任务已成为标准功能，始终开启。",
@@ -34,7 +35,6 @@
   "bad_orchestration_policy": "任务编排方式必须是 guided 或 autonomous。",
   "bad_permission_tier": "权限等级必须是 default、acceptEdits、auto 或 bypassPermissions。",
   "full_access_confirmation_required": "开启完全访问（bypassPermissions）必须携带本人的显式确认（confirm_autonomous: true）。",
-  "model_led_bundle_retired": "均衡档（model_led）已停用，它的推荐配套也随之停用。相关能力已并入全托管；如需要，可通过设置确认卡片经本人确认开启，或在 App / 网页设置中开启全托管。",
   "autonomous_confirmation_required": "开启全托管模式必须携带本人的显式二次确认（confirm_autonomous: true）。",
   "bad_max_rework_rounds": "max_rework_rounds 必须为 1 至 {max} 的整数。",
   "bad_autopull_idle_directions": "autopull_idle_directions 必须为 true 或 false。",
@@ -47,5 +47,6 @@
   "feature_removed": "{id} 已不再是单独的功能，不能再开关。",
   "feature_not_per_manager": "{id} 不能按整个助手选择：它在各台设备上或助手的配置里选择。",
   "feature_set_through_ui_labs": "请用 {id} 自己的实验室设置来更改。",
-  "feature_set_twice": "请求里 {id} 设置了两次，请只发一次。"
+  "feature_set_twice": "请求里 {id} 设置了两次，请只发一次。",
+  "permission_tier_migration_hint": "你保存的权限设置来自旧版本，需要确认一次。请检查当前权限等级并保存，以完成更新。"
 }

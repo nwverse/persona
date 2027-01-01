@@ -6,7 +6,8 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as api from "../../lib/api";
 import type { UserMessage } from "../../lib/turns";
 import { loadMarkdown } from "../../ui/MarkdownOnDemand";
-import { MergedBubble, PeerMessage, keepLineBreaks } from "../shell/chat/Messages";
+import { MergedBubble, keepLineBreaks } from "../shell/chat/Messages";
+import { PeerMessage } from "./PeerMessages";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

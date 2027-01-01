@@ -3,7 +3,9 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -13,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/github/internal/archive"
 	"github.com/nwverse/persona-extensions/extensions/github/internal/connector"
 )
 
@@ -21,23 +24,28 @@ import (
 // per PR / issue. Polled (the hub has no public address for webhooks) at the pace GitHub asks for.
 
 type inboxState struct {
-	mu           sync.Mutex
-	things       map[string]*connector.InboxThing // by thread
-	seen         map[string]string                // notification id -> the updated_at already read
-	lastModified string                           // of the last notifications answer, for If-Modified-Since
-	lastPoll     time.Time                        // start of the last successful notification scan
-	fullAt       time.Time                        // start of the last full scan
-	ci           map[string]*ciMeta               // CI items, by thread (rules.go)
-	repos        map[string]repoMeta              // repositories' default branches (rules.go)
-	messages     map[string]inboxMessageRecord
-	optionsGen   uint64
-	loadedFor    string
-	loadedScope  string
-	restored     bool
-	dirty        bool
+	mu             sync.Mutex
+	things         map[string]*connector.InboxThing // by thread
+	seen           map[string]string                // notification id -> the updated_at already read
+	lastModified   string                           // of the last notifications answer, for If-Modified-Since
+	lastPoll       time.Time                        // start of the last successful notification scan
+	fullAt         time.Time                        // start of the last full scan
+	ci             map[string]*ciMeta               // CI items, by thread (rules.go)
+	repos          map[string]repoMeta              // repositories' default branches (rules.go)
+	billingAt      map[string]time.Time             // owner -> last emitted ci-billing notification time
+	billingThreads map[string]bool                  // original ci:repo@branch threads folded into ci-billing
+	messages       map[string]inboxMessageRecord
+	optionsGen     uint64
+	loadedFor      string
+	loadedScope    string
+	restored       bool
+	dirty          bool
 }
 
-const pollOverlap = 5 * time.Second
+const (
+	pollOverlap     = 5 * time.Second
+	billingCooldown = 24 * time.Hour // coalesce repeat account-billing notices per owner
+)
 
 var (
 	pollDefault       = 60 * time.Second   // when GitHub does not say (X-Poll-Interval)
@@ -69,21 +77,37 @@ type notification struct {
 func (c *Connector) Watch(ctx context.Context, changed func(connector.Scope)) error {
 	for {
 		wait := pollDefault
-		if c.signedIn() {
-			w, moved, err := c.poll(ctx)
-			if err != nil {
-				return err
+		if finish, ok := c.beginWork(); ok {
+			var pollErr error
+			func() {
+				defer finish()
+				if c.signedIn() {
+					w, moved, err := c.poll(ctx)
+					if err != nil {
+						pollErr = err
+						return
+					}
+					if moved {
+						changed(connector.ScopeInbox)
+					}
+					wait = max(w, pollDefault)
+				}
+			}()
+			if pollErr != nil {
+				return pollErr
 			}
-			if moved {
-				changed(connector.ScopeInbox)
-			}
-			wait = max(w, pollDefault)
+		} else {
+			// Draining for package replacement: skip this poll (including its cursor save), keep watching, and
+			// retry at the default interval after resume. The timer below is deliberately outside the gate.
+			wait = pollDefault
 		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return nil
+		case <-c.watchPoke:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}
@@ -140,10 +164,7 @@ func (c *Connector) poll(ctx context.Context) (time.Duration, bool, error) {
 		}
 		ns = append(ns, batch...)
 	}
-	wait := pollDefault
-	if s, parseErr := strconv.Atoi(h.Get("X-Poll-Interval")); parseErr == nil && s > 0 {
-		wait = time.Duration(s) * time.Second
-	}
+	wait := parsePollInterval(h.Get("X-Poll-Interval"))
 	if c.authGeneration() != gen {
 		return wait, false, nil
 	}
@@ -166,7 +187,7 @@ func (c *Connector) poll(ctx context.Context) (time.Duration, bool, error) {
 	switch {
 	case code == http.StatusNotModified:
 		st.lastPoll = started
-	case (complete && !moreDetails) || (full && err == nil):
+	case !moreDetails && (complete || (full && err == nil)):
 		st.lastPoll, st.lastModified = started, h.Get("Last-Modified")
 		if full {
 			st.fullAt = started
@@ -194,6 +215,53 @@ func (c *Connector) poll(ctx context.Context) (time.Duration, bool, error) {
 	return wait, moved, nil
 }
 
+func parsePollInterval(raw string) time.Duration {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return pollDefault
+	}
+	secs, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(v, "-") {
+			return time.Duration(math.MaxInt64)
+		}
+		return pollDefault
+	}
+	if secs <= 0 {
+		return pollDefault
+	}
+	if secs > math.MaxInt64/int64(time.Second) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// acceptBillingNotification folds a billing-blocked branch thread into the owner's single
+// ci-billing:<owner> thread and enforces the 24h billing cooldown.
+func (c *Connector) acceptBillingNotification(gen, optionsGen uint64, owner string, at, now time.Time, pending map[string]*connector.InboxThing, billingPending map[string]time.Time, billingThreads, unread map[string]bool, sourceThread string) (string, bool) {
+	billingThreads[sourceThread] = true
+	thread := billingThread(owner)
+	unread[thread] = true
+	st := &c.inbox
+	st.mu.Lock()
+	if c.authGeneration() != gen || st.optionsGen != optionsGen {
+		st.mu.Unlock()
+		return thread, true
+	}
+	lastBilling, ok := st.billingAt[owner]
+	_, alreadyPending := billingPending[owner]
+	olderBilling := pending[thread] != nil && at.Before(pending[thread].At)
+	if st.things[thread] != nil && at.Before(st.things[thread].At) {
+		olderBilling = true
+	}
+	st.mu.Unlock()
+	if (ok && now.Sub(lastBilling) < billingCooldown) || alreadyPending || olderBilling {
+		return thread, true
+	}
+	billingPending[owner] = now
+	return thread, false
+}
+
 // applyNotifications reads the threads that moved (at most maxDetails, none while requests run low) and, when ns
 // is every unread notification (whole), marks those no longer unread as read elsewhere. A cursor store failure
 // leaves the round unpublished and asks poll to fetch the notifications again.
@@ -205,6 +273,8 @@ func (c *Connector) applyNotifications(ctx context.Context, ns []notification, w
 	seen := map[string]string{}
 	pending := map[string]*connector.InboxThing{}
 	pendingCI := map[string]*ciMeta{}
+	billingPending := map[string]time.Time{}
+	billingThreads := map[string]bool{}
 	o, f := c.options(), c.inboxFilter()
 	for _, n := range ns {
 		if o.muted(n.Repository.FullName) {
@@ -274,6 +344,14 @@ func (c *Connector) applyNotifications(ctx context.Context, ns []notification, w
 					seen[n.ID] = stamp
 					continue
 				}
+				if meta.billingOwner != "" {
+					var skip bool
+					thread, skip = c.acceptBillingNotification(gen, optionsGen, meta.billingOwner, n.UpdatedAt, now, pending, billingPending, billingThreads, unread, thread)
+					if skip {
+						seen[n.ID] = stamp
+						continue
+					}
+				}
 				pendingCI[thread] = meta
 			}
 		default:
@@ -284,9 +362,19 @@ func (c *Connector) applyNotifications(ctx context.Context, ns []notification, w
 			thing, err = c.describe(ctx, n, me, last)
 		}
 		if err != nil {
-			continue // read again next time
+			if c.ratesLow() || !isPermanentDetailError(err) {
+				moreDetails = true
+			} else {
+				// Skip unchanged notifications on permanent detail refusals so they
+				// cannot keep consuming the detail budget; a newer updated_at retries.
+				seen[n.ID] = stamp
+			}
+			continue
 		}
-		thing.Thread, thing.Kind, thing.Label = thread, kind, label
+		if thing.Label == "" {
+			thing.Label = label
+		}
+		thing.Thread, thing.Kind = thread, kind
 		if thing.Last == "" { // describe's newest comment or review names a PR's or issue's move; else the notification
 			thing.Last = stamp
 		}
@@ -334,6 +422,18 @@ func (c *Connector) applyNotifications(ctx context.Context, ns []notification, w
 			known.checked = time.Time{}
 		}
 	}
+	if len(billingPending) > 0 && st.billingAt == nil {
+		st.billingAt = make(map[string]time.Time, len(billingPending))
+	}
+	for owner, at := range billingPending {
+		st.billingAt[owner] = at
+	}
+	if len(billingThreads) > 0 && st.billingThreads == nil {
+		st.billingThreads = make(map[string]bool, len(billingThreads))
+	}
+	for th := range billingThreads {
+		st.billingThreads[th] = true
+	}
 	moved = len(pending) != 0
 	st.dirty = st.dirty || moved
 	if whole {
@@ -377,6 +477,33 @@ func (st *inboxState) pruneInboxThings(now time.Time, unread map[string]bool, wh
 		}
 	}
 	return moved
+}
+
+// isPermanentDetailError reports whether a thread-detail read failed with a non-retryable 4xx refusal
+// (such as a deleted PR or permanently inaccessible repo), so transient 5xx/rate-limit/network failures
+// keep the poll watermark for immediate retry while permanent 4xx errors do not stall the inbox.
+func isPermanentDetailError(err error) bool {
+	if err == nil || archive.RateLimited(nil, err) {
+		return false
+	}
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "GitHub ") {
+		return false
+	}
+	_, rest, ok := strings.Cut(msg, ": ")
+	if !ok {
+		return false
+	}
+	codeStr, _, _ := strings.Cut(rest, " ")
+	code, parseErr := strconv.Atoi(codeStr)
+	if parseErr != nil {
+		return false
+	}
+	return code >= 400 && code < 500 &&
+		code != http.StatusUnauthorized &&
+		code != http.StatusProxyAuthRequired &&
+		code != http.StatusRequestTimeout &&
+		code != http.StatusTooManyRequests
 }
 
 var linkNext = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
@@ -485,14 +612,18 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 	}
 	repo, number := m[1], m[2]
 	var it struct {
-		Title     string `json:"title"`
-		State     string `json:"state"`
-		User      user   `json:"user"`
-		Body      string `json:"body"`
-		HTMLURL   string `json:"html_url"`
-		Comments  int    `json:"comments"`
-		Merged    bool   `json:"merged"`
-		Locked    bool   `json:"locked"`
+		Title          string `json:"title"`
+		State          string `json:"state"`
+		User           user   `json:"user"`
+		Body           string `json:"body"`
+		HTMLURL        string `json:"html_url"`
+		Comments       int    `json:"comments"`
+		ReviewComments int    `json:"review_comments"`
+		Merged         bool   `json:"merged"`
+		Locked         bool   `json:"locked"`
+		Head           struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
 		Reviewers []user `json:"requested_reviewers"`
 		Teams     []struct {
 			Slug string `json:"slug"`
@@ -515,7 +646,8 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 		}
 		it.Comments = iss.Comments
 	}
-	var moves, messages []move
+	var moves, messages, legacyMessages []move
+	var latestInlineAt time.Time
 	var cs []comment
 	page := max(1, (it.Comments+99)/100)
 	if _, err := c.getWithETag(ctx, fmt.Sprintf("/repos/%s/issues/%s/comments?per_page=100&page=%d", repo, number, page), &cs, 0); err != nil {
@@ -547,13 +679,31 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 			}
 			message := move{id: fmt.Sprintf("review:%d", r.ID), who: who(r.User), verb: verb, text: strings.TrimSpace(r.Body), at: r.SubmittedAt, bot: isBot(r.User), state: r.State, by: r.User}
 			messages = append(messages, message)
-			if r.State == "COMMENTED" && strings.TrimSpace(r.Body) == "" {
-				continue
-			}
 			if strings.EqualFold(r.User.Login, me) {
 				reviewed = true
 			}
+			if r.State == "COMMENTED" && strings.TrimSpace(r.Body) == "" {
+				continue
+			}
 			moves = append(moves, message)
+		}
+		// A review can consist entirely of comments on lines. They live on the pull request's comments endpoint.
+		if it.ReviewComments > 0 {
+			legacyMessages = messages
+			var lines []comment
+			linesPath := fmt.Sprintf("/repos/%s/pulls/%s/comments?sort=created&direction=desc&per_page=100", repo, number)
+			if _, err := c.getWithETag(ctx, linesPath, &lines, 0); err != nil {
+				return t, err
+			}
+			for _, cm := range lines {
+				if text := strings.TrimSpace(cm.Body); text != "" && !cm.CreatedAt.IsZero() {
+					if cm.CreatedAt.After(latestInlineAt) {
+						latestInlineAt = cm.CreatedAt
+					}
+					message := move{id: fmt.Sprintf("review-comment:%d", cm.ID), who: who(cm.User), text: text, at: cm.CreatedAt, bot: isBot(cm.User), by: cm.User}
+					moves, messages = append(moves, message), append(messages, message)
+				}
+			}
 		}
 	}
 	sort.SliceStable(moves, func(i, j int) bool { return moves[i].at.Before(moves[j].at) })
@@ -565,6 +715,9 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 	}
 	ref := repo + "#" + number
 	t.Title, t.URL = it.Title, it.HTMLURL
+	if pr {
+		t.HeadOID = it.Head.SHA
+	}
 	t.ReplyTo, t.CanReply = "评论到 "+ref+"（仓库可见的人都能看到）", !it.Locked
 	t.Sender, t.Preview = it.User.String(), firstLine(it.Body)
 	if !strings.HasPrefix(previousLast, messageLastPrefix) {
@@ -572,6 +725,13 @@ func (c *Connector) describe(ctx context.Context, n notification, me, previousLa
 	}
 	lastStamp, newestID := newestMessageLast(messages, previousLast)
 	t.Last = lastStamp
+	// 0.5.7 had no inline comments in its cursor. An inline reply newer than the notification
+	// can be real activity that arrived during this read.
+	if !latestInlineAt.IsZero() && !latestInlineAt.After(n.UpdatedAt) {
+		if legacy, _ := newestMessageLast(legacyMessages, previousLast); legacy != lastStamp && !strings.Contains(legacy, `"review-comment:`) {
+			t.LegacyLast = legacy
+		}
+	}
 	var last move
 	if len(moves) > 0 {
 		last = moves[len(moves)-1]
@@ -659,7 +819,14 @@ func (c *Connector) Collect(context.Context) ([]connector.InboxThing, error) {
 	for _, t := range st.things {
 		out = append(out, c.stamped(*t))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
+	// Equal timestamps need a fixed order: the things live in a map, so without
+	// a tie-break Collect could hand the same inbox rows in different orders.
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].At.Equal(out[j].At) {
+			return out[i].At.Before(out[j].At)
+		}
+		return out[i].Thread < out[j].Thread
+	})
 	return out, nil
 }
 

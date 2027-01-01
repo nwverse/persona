@@ -3,11 +3,14 @@ package assistant
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/testhome"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -25,7 +28,8 @@ import (
 // Waits that give a real agent, node or transcript time to show something are shorter here too: a screen card's head
 // start for the card its agent asks for itself, a missing launcher's rediscovery (its budget and polls), and the
 // re-reads of a supervision message's transcript (all three, a microsecond apart). A fake shows at once what it will
-// ever show, so the forty tests that only pass through one of these waited out about seventy seconds for nothing. A
+// ever show, so the forty tests that only pass through one of these waited out about seventy seconds for nothing. The
+// model usage a turn leaves is written after a millisecond, not a second, as many tests wait for their last write. A
 // test about one of them gives itself the product's value (productionWait) or sets its own.
 func TestMain(m *testing.M) {
 	integration.RunChild()
@@ -34,6 +38,7 @@ func TestMain(m *testing.M) {
 	taskDoneRetryAfter, phoneToolRetry = time.Millisecond, time.Millisecond
 	screenCardCodexWait, screenCardHookWait = 100*time.Millisecond, 100*time.Millisecond
 	*launcherRecoverySecond, *launcherRecoveryPoll = 250*time.Millisecond, 250*time.Millisecond
+	db.ModelUsageBatchWindow = time.Millisecond
 	supervisionConfirmDelays = []time.Duration{time.Microsecond, time.Microsecond, time.Microsecond}
 	os.Exit(testhome.Main(func() int { return staleListedCheck(dbtest.Main(m)) }))
 }
@@ -84,6 +89,31 @@ func staleListedCheck(code int) int {
 		return 1
 	}
 	return code
+}
+
+// A service goes once its test is over: kept, the package's thousands took the run to 30 GB (#44525). The newest may stay
+// in a process-wide cache.
+func TestServicesGoWithTheirTests(t *testing.T) {
+	var made []weak.Pointer[Service]
+	for range 8 {
+		t.Run("one", func(t *testing.T) {
+			s := newTestService(t, newFakeHub().withMachine())
+			s.dtree.mu.Lock()
+			s.directionTreeAtLocked(time.Now().Add(time.Hour))
+			s.dtree.mu.Unlock()
+			made = append(made, weak.Make(s))
+		})
+	}
+	waitFor(t, "the ended tests' services to be collected", func() bool {
+		runtime.GC()
+		kept := 0
+		for _, p := range made {
+			if p.Value() != nil {
+				kept++
+			}
+		}
+		return kept <= 2
+	})
 }
 
 // The package's tests never see the developer's HOME or PERSONA_HOME (testhome); this keeps TestMain wired in CI.

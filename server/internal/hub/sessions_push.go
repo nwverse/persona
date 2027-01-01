@@ -66,7 +66,7 @@ func (m *Machine) encodeKept(list []proto.Session, owner string, raws map[string
 // apps got last. The immutable kept list is its own version (keptListOf).
 func (h *Hub) broadcastSessions(m *Machine, list []proto.Session) {
 	owner := h.machineOwner(m.cfg.ID)
-	shown := h.shown(m.cfg.ID, list)
+	shown := h.deletions().Shown(m.cfg.ID, list)
 	enc := m.kept.Encode(shown, owner, m.rawsFor(list))
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
@@ -74,6 +74,7 @@ func (h *Hub) broadcastSessions(m *Machine, list []proto.Session) {
 	if keptListOf(list) != keptListOf(m.keptSessions()) {
 		return
 	}
+	h.listCache.Legacy().InvalidateMachine(m.cfg.ID)
 	before := h.listCache.TransportIndex().Revision()
 	if h.listCache.Enabled() { // a paginated reader: its index reads the sessions themselves
 		h.indexSessionsLocked(m.cfg.ID, stamped(shown, owner), enc)
@@ -194,7 +195,9 @@ func (h *Hub) broadcastSessions(m *Machine, list []proto.Session) {
 				if working[s.ID] && (s.Status == "done" || s.Status == "idle") {
 					delete(working, s.ID)
 					// The node may have lost its watch: clear the retained preview and its subscribers after the row.
-					delete(h.deltas, [2]string{m.cfg.ID, s.ID})
+					key := [2]string{m.cfg.ID, s.ID}
+					delete(h.deltas, key)
+					delete(h.deltaItems, key)
 					h.toSubscribersLocked(m.cfg.ID, s.ID, "", deltaPush{Type: "delta", MachineID: m.cfg.ID, SessionID: s.ID, Text: ""})
 				}
 			}
@@ -207,7 +210,7 @@ func (h *Hub) snapshotSessions(c *client, m *Machine) {
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
 	kept := m.keptSessions()
-	visible := h.shown(m.cfg.ID, kept)
+	visible := h.deletions().Shown(m.cfg.ID, kept)
 	rows := m.kept.Encode(visible, h.machineOwner(m.cfg.ID), m.rawsFor(kept))
 	var localized sessioncache.AttentionFrames
 	if !c.delta {

@@ -124,7 +124,13 @@ data class AssistantConversation(
                             absorbedRound = item.id
                             if (ownerInputIds.isNotEmpty()) absorbedOwnerIdsByRound[item.id] = ownerInputIds.toSet()
                         }
-                        val quietCandidate = !ownerVisible && !inline && (isSupervision || (supervisingConversation && isScheduledOrFollowup))
+                        val quietCandidate = !ownerVisible && !inline && folding?.timelinePolicy == null &&
+                            (isSupervision || (supervisingConversation && isScheduledOrFollowup))
+                        val timelineScheduledOrNotice = folding?.timelinePolicy != null && supervisingConversation && (
+                            isScheduledOrFollowup ||
+                                source?.kind in setOf("scheduled_task", "routine", "schedule", "notice", "extension") ||
+                                injected?.kind in setOf("task_notice", "extension_event")
+                            )
                         // A round lasts until the next genuine input, a queued one included; a folded one is drawn, not moved.
                         // A routed internal card review (web #22683) folds whatever the background rounds switch says.
                         round = folding?.takeUnless { ownerVisible && !roleActivity }?.let { f ->
@@ -133,6 +139,7 @@ data class AssistantConversation(
                                 ?: source?.takeIf { roleActivity && it.kind == BackgroundFolding.supervision.kind }
                                 ?: BackgroundFolding.supervision.takeIf { (inline || !supervisingConversation) && isSupervision }
                                 ?: BackgroundFolding.sourceOf(item)?.takeIf { f.rounds }
+                                ?: (source ?: injected?.kind?.let(::MessageSource)).takeIf { timelineScheduledOrNotice && f.rounds }
                         }?.let { folded ->
                             rounds[item.id] = folded to mutableListOf()
                             item.id
@@ -347,6 +354,28 @@ data class AssistantConversation(
                 }
             }
 
+            val timelineById: Map<String, IndexedValue<persona.core.contracts.generated.TimelineEntryMeta>>
+            val timelineBySeq: Map<Long, IndexedValue<persona.core.contracts.generated.TimelineEntryMeta>>
+            if (folding.timelinePolicy != null && folding.timelineEntries.isNotEmpty()) {
+                val byIdMap = HashMap<String, IndexedValue<persona.core.contracts.generated.TimelineEntryMeta>>(folding.timelineEntries.size)
+                val bySeqMap = HashMap<Long, IndexedValue<persona.core.contracts.generated.TimelineEntryMeta>>(folding.timelineEntries.size)
+                folding.timelineEntries.forEachIndexed { idx, meta ->
+                    val indexed = IndexedValue(idx, meta)
+                    byIdMap.putIfAbsent(meta.id.raw, indexed)
+                    val seq = meta.anchor.seq
+                    if (meta.anchor.sourceKind == persona.core.contracts.generated.TimelineSourceKind.Transcript &&
+                        seq != null && seq > 0L
+                    ) {
+                        bySeqMap.putIfAbsent(seq, indexed)
+                    }
+                }
+                timelineById = byIdMap
+                timelineBySeq = bySeqMap
+            } else {
+                timelineById = emptyMap()
+                timelineBySeq = emptyMap()
+            }
+
             var i = 0
             while (i < lines.size) {
                 val id = owners[i]
@@ -368,11 +397,40 @@ data class AssistantConversation(
                 val (source, ordered) = rounds.getValue(id)
                 val isReview = source.kind == InternalCardReview.KIND
                 // Card reviews always fold. Owner-visible replies and requests keep their regular chat rows.
+                val timelinePolicy = folding.timelinePolicy
                 val legacyPromoted = !isReview && supervisionVisible(ordered, results, live)
-                val category = if (folding.unified) {
+                val category = if (folding.unified || timelinePolicy != null) {
                     unifiedRoundCategory(ordered, results, source, folding.active, folding.leaderFocused)
                 } else null
-                val promoted = if (source.kind == "reaction") {
+                val promoted = if (timelinePolicy != null) {
+                    val first = ordered.firstOrNull()
+                    val matchedMeta = first?.let { opening ->
+                        var best = timelineById["transcript:round:${opening.id}"]
+                        if (opening.seq > 0) {
+                            timelineById["transcript:round:seq:${opening.seq}"]?.let {
+                                if (best == null || it.index < best.index) best = it
+                            }
+                            timelineBySeq[opening.seq.toLong()]?.let {
+                                if (best == null || it.index < best.index) best = it
+                            }
+                        }
+                        best?.value
+                    }
+                    // Fail-visible invariants under timeline mode (#37328): unfinished (live), failed, pending/awaiting
+                    // confirmation, owner-answered, locked_outside metadata, unknown classes, or missing round metadata
+                    // (e.g. truncated final round, live increment, or cache restore) always stay outside.
+                    val unsafeClientState = live ||
+                        id in answeredAbsorbedRounds ||
+                        members.any { it is ChatLine.ApiError } ||
+                        ordered.any(::isTurnInterrupt) ||
+                        ordered.any(::isTerminalBlockingError) ||
+                        roundSignal(ordered, results, folding.active) == "owner"
+                    when {
+                        unsafeClientState -> true
+                        matchedMeta != null -> assessTimelineEntry(matchedMeta, timelinePolicy).disposition != TimelineDisposition.Inside
+                        else -> true
+                    }
+                } else if (source.kind == "reaction") {
                     id in absorbedRounds || id in answeredAbsorbedRounds || live ||
                         members.any { it is ChatLine.ApiError } || !silentReaction(ordered, results, ambiguous, folding.active)
                 } else !isReview && (id in answeredAbsorbedRounds ||

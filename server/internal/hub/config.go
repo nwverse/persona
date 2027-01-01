@@ -20,6 +20,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
+	"github.com/nwverse/persona/server/internal/hub/setupservice"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/managerconf"
@@ -176,12 +178,12 @@ type Config struct {
 	// language the hub does not know, is zh-Hans as before.
 	InitialLocale i18n.Lang `json:"initial_locale,omitempty"`
 	// ShutdownTimeoutSeconds bounds the entire shutdown, including pool closure (default 8; policy, not a latency measurement).
-	ShutdownTimeoutSeconds int              `json:"shutdown_timeout_seconds,omitempty"`
-	Listen                 string           `json:"listen"`
-	Token                  string           `json:"token"`
-	PublicURL              string           `json:"public_url"`
-	Sharing                *SharingConfig   `json:"sharing,omitempty"`
-	Artifacts              *ArtifactsConfig `json:"artifacts,omitempty"`
+	ShutdownTimeoutSeconds int                            `json:"shutdown_timeout_seconds,omitempty"`
+	Listen                 string                         `json:"listen"`
+	Token                  string                         `json:"token"`
+	PublicURL              string                         `json:"public_url"`
+	Sharing                *SharingConfig                 `json:"sharing,omitempty"`
+	Artifacts              *artifactowner.ArtifactsConfig `json:"artifacts,omitempty"`
 	// DatabaseURL points at the Postgres container (scripts/deploy/deploy.sh creates it and fills this in).
 	DatabaseURL string `json:"database_url"`
 	// The manager's own sections (managerconf.Moved: the connectors, extensions, bots, mail sign-ins, Lark, usage
@@ -297,8 +299,8 @@ func LoadConfig() (*Config, error) {
 		return nil, err
 	}
 	cfg, err := readConfigFile(dir)
-	if errors.Is(err, errNoHubJSON) || errors.Is(err, errNoHubToken) {
-		if err := initConfigFile(dir); err != nil {
+	if errors.Is(err, setupservice.ErrNoHubJSON) || errors.Is(err, setupservice.ErrNoHubToken) {
+		if err := setupservice.InitConfigFile(dir, defaultConfig()); err != nil {
 			return nil, err
 		}
 		return readConfigFile(dir)
@@ -310,50 +312,21 @@ func LoadConfig() (*Config, error) {
 // manager-code, assistant-token). It never writes, not even the state directory: a hub.json one of them made would make
 // a later `persona-hub setup` take this machine for a hub that has already run (setup_config.go, config).
 func runningHubConfig() (*Config, error) {
-	home, err := os.UserHomeDir()
+	dir, err := setupservice.RunningConfigDir()
 	if err != nil {
 		return nil, err
 	}
-	return readConfigFile(identity.DataDir(home))
+	return readConfigFile(dir)
 }
 
-var (
-	errNoHubJSON  = errors.New("set this machine up as the hub first: persona-hub setup (or personad hub setup)")
-	errNoHubToken = errors.New("the hub has not started with this hub.json yet: start it, or set this machine up as " +
-		"the hub with persona-hub setup (or personad hub setup)")
-)
-
-// readConfigFile is <dir>/hub.json over the defaults, with the environment's overrides. It never writes content: a
-// missing file is errNoHubJSON, one without a token errNoHubToken (LoadConfig fills both in). A file copied in by
-// hand keeps cp's 0644, so on every read it is made the owner's only the way tunnel.readJSON does: the file holds the
-// master token and the database password, and every load path (the hub's start and the commands that only talk to a
-// running hub) goes through here. On Windows POSIX permission bits do not apply, so the mode checks in the callers'
-// tests are gated on GOOS.
+// readConfigFile is the root's Config adaptation of the single hub.json reader: defaults, the retired machine trust
+// field, environment overrides and the directory later database targets use. The file rules and error identities
+// live in setupservice.
 func readConfigFile(dir string) (*Config, error) {
-	path := filepath.Join(dir, "hub.json")
-	b, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return nil, fmt.Errorf("no %s: %w", path, errNoHubJSON)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 != 0 {
-		if err := os.Chmod(path, 0o600); err != nil {
-			return nil, fmt.Errorf("%s is readable by others and cannot be made private: %w", path, err)
-		}
-	}
 	cfg := defaultConfig()
 	cfg.Token = "" // the file's, never one made up here
-	if err := json.Unmarshal(b, cfg); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
-	}
-	raw, err := parseJSONObject(b)
-	if err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
-	}
-	if _, ok := raw.Get("token"); !ok {
-		return nil, fmt.Errorf("%s has no token: %w", path, errNoHubToken)
+	if err := setupservice.ReadConfigFile(dir, cfg); err != nil {
+		return nil, err
 	}
 	for i := range cfg.Machines {
 		// Legacy machines[].trust entries ("work", "personal") load cleanly and are treated as personal computers.
@@ -361,44 +334,10 @@ func readConfigFile(dir string) (*Config, error) {
 	}
 	cfg.applyEnv()
 	if cfg.Token == "" {
-		return nil, fmt.Errorf("%s: token is empty", path)
+		return nil, fmt.Errorf("%s: token is empty", filepath.Join(dir, "hub.json"))
 	}
 	cfg.dir = dir
 	return cfg, nil
-}
-
-// errHubJSONKept ends an edit of hub.json with nothing to change: editHubJSON then writes nothing.
-var errHubJSONKept = errors.New("hub.json kept as it is")
-
-// initConfigFile gives <dir>/hub.json what the hub's first run needs, as every other edit of it is made (editHubJSON:
-// under the directory's lock, a temporary file renamed over the old one, mode 0600): none yet gets defaultConfig, one
-// without a token (db.sh's, the only copy of the database password) gets a token and keeps everything else, so a key it
-// leaves out (machines: the hub's default computer at every start) stays out. A token another process wrote in the
-// meantime is kept.
-func initConfigFile(dir string) error {
-	err := editHubJSON(dir, func(o *jsonObject) error {
-		if _, ok := o.Get("token"); ok {
-			return errHubJSONKept
-		}
-		if _, err := os.Stat(filepath.Join(dir, "hub.json")); err == nil {
-			return o.Set("token", randomHex(24)) // as defaultConfig makes it
-		} else if !os.IsNotExist(err) {
-			return err
-		}
-		out, err := marshalNoEscape(defaultConfig())
-		if err != nil {
-			return err
-		}
-		defaults, err := parseJSONObject(out)
-		if err != nil {
-			return err
-		}
-		return fillMissing(o, defaults)
-	})
-	if errors.Is(err, errHubJSONKept) {
-		return nil
-	}
-	return err
 }
 
 func randomHex(n int) string {

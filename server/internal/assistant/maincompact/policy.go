@@ -167,8 +167,8 @@ func ValidTokens(n int) bool {
 	return n == 0 || (n >= MinTokens && n <= MaxTokens)
 }
 
-// TokensOf returns the configured override token threshold, or 0 when unset or out of range.
-func TokensOf(n *int) int {
+// tokensOf returns the configured override token threshold, or 0 when unset or out of range.
+func tokensOf(n *int) int {
 	if n != nil && *n >= MinTokens && *n <= MaxTokens {
 		return *n
 	}
@@ -228,7 +228,7 @@ func SessionRowIdle(sess proto.Session, backgroundRunning bool) bool {
 		sess.BackgroundWorking || sess.BackgroundWaiting || backgroundRunning {
 		return false
 	}
-	if len(sess.Queued) > 0 || logicalrow.HasPendingInput(&sess) {
+	if proto.HasQueuedInput(sess) || logicalrow.HasPendingInput(&sess) {
 		return false
 	}
 	if sess.Compaction != nil && sess.Compaction.State == proto.CompactionRunning {

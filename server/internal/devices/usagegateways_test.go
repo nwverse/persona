@@ -499,6 +499,59 @@ func TestExtensionSourceRowsAreNotMerged(t *testing.T) {
 	}
 }
 
+func TestExtensionSourceKeepsSampleTimesUntilRecovery(t *testing.T) {
+	now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
+	answer := func(at time.Time, first, second int) json.RawMessage {
+		// The first seat reports its own sample time. The second uses the poll time.
+		return json.RawMessage(fmt.Sprintf(`{"accounts":[
+			{"provider":"claude","name":"First","sampled_at":%q,"windows":[
+				{"label":"5h","group":"seat","used_percent":%d},
+				{"label":"7d","group":"seat","used_percent":15}]},
+			{"provider":"claude","name":"Second","windows":[
+				{"label":"5h","group":"pool","used_percent":%d}]}]}`,
+			at.Add(-time.Minute).Format(time.RFC3339), first, second))
+	}
+	var g usageGateways
+	raw := answer(now, 20, 40)
+	g.fetchExtension = func(context.Context, string, string) (json.RawMessage, error) {
+		return raw, nil
+	}
+	g.init(UsageConfig{Sources: []UsageSourceConfig{{ID: "s1", Name: "Pool", Type: "extension", Extension: "example-usage", Launcher: "pool"}}}, func() {}, func(string, ...any) {})
+	check := func(at, lastGood time.Time, first, second float64, problem string) {
+		t.Helper()
+		g.pollDue(context.Background(), at)
+		rows := mergeUsageAccounts(g.accounts(at), at)
+		if len(rows) != 2 || rows[0].Name != "First" || rows[1].Name != "Second" {
+			t.Fatalf("seats at %v: %+v", at, rows)
+		}
+		a, b := rows[0].Windows, rows[1].Windows
+		if len(a) != 2 || a[0].Group != "seat" || a[0].UsedPercent != first || a[1].Group != "seat" || a[1].UsedPercent != 15 ||
+			len(b) != 1 || b[0].Group != "pool" || b[0].UsedPercent != second {
+			t.Fatalf("grouped windows at %v: %+v, %+v", at, a, b)
+		}
+		for i, sampled := range []time.Time{lastGood.Add(-time.Minute), lastGood} {
+			row := rows[i]
+			if row.Stale != (problem != "") || row.Problem != problem {
+				t.Fatalf("%s at %v: stale=%v problem=%q, want problem %q", row.Name, at, row.Stale, row.Problem, problem)
+			}
+			expiry := sampled.Add(usageGatewayStaleAfter)
+			if !row.SampledAt.Equal(sampled) || row.StaleAt == nil || !row.StaleAt.Equal(expiry) {
+				t.Fatalf("%s at %v: sampled_at=%v stale_at=%v, want %v and %v", row.Name, at, row.SampledAt, row.StaleAt, sampled, expiry)
+			}
+		}
+	}
+
+	check(now, now, 20, 40, "")
+	raw = json.RawMessage(`{"accounts":"invalid"}`)
+	check(now.Add(6*time.Minute), now, 20, 40, "failed")
+	if st := g.status("s1"); st.Error != usagesource.CodeBadResponse {
+		t.Fatalf("malformed response: %+v", st)
+	}
+	recovered := now.Add(12 * time.Minute)
+	raw = answer(recovered, 30, 50)
+	check(recovered, recovered, 30, 50, "")
+}
+
 func TestExtensionSourceAccountIDsSurviveReordering(t *testing.T) {
 	now := time.Now()
 	var g usageGateways
@@ -630,6 +683,40 @@ func TestDirectUsageDiscoveryNeedsNoSavedSource(t *testing.T) {
 	g.pollDue(context.Background(), now.Add(2*time.Second))
 	if len(g.accounts(now.Add(2*time.Second))) != 0 || calls != 2 {
 		t.Fatal("removed contribution retained usage or was polled")
+	}
+}
+
+// A direct source has no account list, so the bounded relay wait never applies to it. A reading too old to be listed is
+// still known to be missing, for its own provider only, until a newer answer replaces it.
+func TestDirectUsageSourceForQuotaPool(t *testing.T) {
+	now := time.Now()
+	const id = "extension:example-usage/pool"
+	sampled := now.Add(-usageHubMaxAge - time.Minute)
+	source := NewDirectUsageSource("example-usage", "pool", "Direct pool", now)
+	d := New(Options{
+		DirectUsageSources: func() []DirectUsageSource { return []DirectUsageSource{source} },
+		DirectUsageQuery: func(context.Context, DirectUsageSource) (json.RawMessage, error) {
+			at := now.Add(time.Hour)
+			window := []usagesource.ExtensionWindow{{Label: "5h", UsedPercent: f64(100), ResetsAt: &at}}
+			return json.Marshal(usagesource.ExtensionAnswer{Accounts: []usagesource.ExtensionAccount{
+				{ID: "a", Provider: "claude", Windows: window}, {ID: "b", Provider: "claude", SampledAt: &sampled, Windows: window},
+			}})
+		},
+	})
+	d.usageGW.pollDue(t.Context(), now)
+	if at := d.GatewayRetryAt(id, "claude", now); !at.IsZero() {
+		t.Fatalf("relay wait until %v for an extension source", at)
+	}
+	if rows := d.usageGW.accounts(now); len(rows) != 1 || !d.UsageAccountsAgedOut(id, "claude", now) {
+		t.Fatalf("rows=%+v, want the old account left out and reported", rows)
+	}
+	if d.UsageAccountsAgedOut(id, "codex", now) || d.UsageAccountsAgedOut("extension:example-usage/other", "claude", now) {
+		t.Fatal("an old account was reported for another provider or source")
+	}
+	sampled = now
+	d.usageGW.pollDue(t.Context(), now.Add(time.Hour))
+	if d.UsageAccountsAgedOut(id, "claude", now.Add(time.Hour)) {
+		t.Fatal("a fresh answer still reports an old account")
 	}
 }
 

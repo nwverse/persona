@@ -64,6 +64,7 @@ function sameCommittedItem(a: Item, b: Item): boolean {
     a.kind === b.kind &&
     (a.text ?? "") === (b.text ?? "") &&
     (a.tool_use_id ?? "") === (b.tool_use_id ?? "") &&
+    a.input_generation === b.input_generation &&
     (a.source_fingerprint ?? "") === (b.source_fingerprint ?? "") &&
     Boolean(a.before_compact) === Boolean(b.before_compact) &&
     Boolean(a.retired_segment) === Boolean(b.retired_segment) &&
@@ -321,3 +322,5 @@ function compareTail(input: ReconcileTailInput, exact = false): Compared {
 
 // Re-exported so the chat view's existing lazy reconcile chunk also carries the IndexedDB feed cache orchestration.
 export { runFeedCacheSync } from "./feed-cache-sync";
+// A followed chat is cut only once it is long: the rule comes with this chunk, which every chat with a history loads.
+export { followingWindowStart } from "./following-window";

@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -24,6 +23,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 )
 
 // Universal claude helpers for every node compile shard. Mechanically split from the former
@@ -224,8 +225,9 @@ func claudeHome(t *testing.T) (*Node, string) {
 		_ = os.WriteFile(filepath.Join(p, id+".jsonl"), []byte("{}\n"), 0o600)
 		_ = os.MkdirAll(filepath.Join(dir, "sessions"), 0o700)
 	}
-	n := &Node{home: home, paths: map[string]string{}, cdirs: newClaudeDirs()}
-	n.cdirs.scan = func() map[int]procEnv { return map[int]procEnv{4242: {ConfigDir: profile}} }
+	n := &Node{home: home}
+
+	testConfigDirs(n, map[int]string{4242: profile})
 	return n, profile
 }
 
@@ -336,7 +338,7 @@ func startFakePluginAs(t *testing.T, c *http.Client, session, transcript, mode, 
 // fakeClaudeIn is a headless claude's stdin: it keeps the user messages written to it and answers the queue's
 // control requests as Claude Code 2.1.322 does (assistant_queue.go).
 type fakeClaudeIn struct {
-	p *assistantProc
+	p *nodeassistant.Process
 
 	mu       sync.Mutex
 	users    []fakeUserLine
@@ -369,7 +371,7 @@ func (f *fakeClaudeIn) Write(b []byte) (int, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return 0, err
 	}
-	var answer *assistantControlResponse
+	var answer *agentexec.ControlResponse
 	f.mu.Lock()
 	switch m.Type {
 	case "user":
@@ -380,14 +382,14 @@ func (f *fakeClaudeIn) Write(b []byte) (int, error) {
 		text, _ := m.Message.Content[len(m.Message.Content)-1]["text"].(string)
 		f.users = append(f.users, fakeUserLine{id: m.UUID, text: text})
 		if f.queueAtOnce {
-			defer f.p.commandLifecycle(m.UUID, "queued")
+			defer f.p.CommandLifecycle(m.UUID, "queued")
 		}
 	case "control_request":
 		f.controls = append(f.controls, m.Request)
-		a := assistantControlResponse{RequestID: m.RequestID, Subtype: "success"}
+		a := agentexec.ControlResponse{RequestID: agentexec.ControlRequestID(m.RequestID), Subtype: "success"}
 		switch {
 		case f.refuse != "":
-			a.Subtype, a.Error = "error", f.refuse
+			a.Subtype, a.Error = "error", agentexec.ControlError(f.refuse)
 		case m.Request["subtype"] == "cancel_async_message":
 			id, _ := m.Request["message_uuid"].(string)
 			a.Response, _ = json.Marshal(map[string]bool{"cancelled": !f.taken[id]})
@@ -402,7 +404,7 @@ func (f *fakeClaudeIn) Write(b []byte) (int, error) {
 		if onControl != nil {
 			onControl(m.Request)
 		}
-		f.p.controlResponse(*answer)
+		f.p.ControlResponse(*answer)
 	}
 	return len(b), nil
 }
@@ -463,6 +465,13 @@ func fakeClaudeHomeBash(t *testing.T, script string) {
 	settleFile(t, bashrc)
 }
 
+// replaceFakeClaude makes script the fake home's claude (claude.exe on Windows, #32726), dated back as one nobody is
+// installing: a kept launcher probe is reused only then, and each check starts a login shell otherwise (#42516).
+func replaceFakeClaude(t *testing.T, script string) {
+	t.Helper()
+	settleFile(t, fakeexe.WriteMode(t, filepath.Join(os.Getenv("HOME"), "bin", "claude"), "#!/bin/sh\n"+fakeexe.ClaudeToolsReady(script), 0o700))
+}
+
 func fakeClaudeHomeFiles(t *testing.T, script string) {
 	t.Helper()
 	// Short: tests put the node's data directory at $HOME/.persona, and the runner's socket mirror lives under
@@ -472,29 +481,24 @@ func fakeClaudeHomeFiles(t *testing.T, script string) {
 	if err := os.MkdirAll(bin, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	fakeexe.WriteMode(t, filepath.Join(bin, "claude"), "#!/bin/sh\n"+script, 0o700) // claude.exe on Windows (#32726)
-	_ = os.WriteFile(filepath.Join(home, ".zshrc"), nil, 0o600)
+	t.Setenv("HOME", home)
+	replaceFakeClaude(t, script)
 	// The launcher's zsh is a login shell on macOS (shellFlagFor), and /etc/zprofile's path_helper puts /etc/paths and
 	// /etc/paths.d ahead of the PATH below: Homebrew's /opt/homebrew/bin among them, so a claude installed there would
 	// answer instead of the fake. The shell keeps the PATH it started with, as on Linux, where it is no login shell:
-	// ~/.zshenv, read before /etc/zprofile, keeps it, and ~/.zprofile, read after, puts it back. Both are dated back
+	// ~/.zshenv, read before /etc/zprofile, keeps it, and ~/.zprofile, read after, puts it back. All are dated back
 	// (settleFile), as a profile nobody is editing.
 	for name, text := range map[string]string{
+		".zshrc":    "",
 		".zshenv":   "persona_test_path=$PATH\n",
 		".zprofile": "[[ -n $persona_test_path ]] && PATH=$persona_test_path\n",
 	} {
-		path := filepath.Join(home, name)
-		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		settleFile(t, path)
+		writeFile(t, filepath.Join(home, name), text)
+		settleFile(t, filepath.Join(home, name))
 	}
 	// The fake claude is meant to work, so mark its first-run setup finished: the launcher check's onboarding gate
-	// (claudeonboarding.go) otherwise stops before it ever runs.
-	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(`{"hasCompletedOnboarding":true}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("HOME", home)
+	// (claude_start_signin.go) otherwise stops before it ever runs.
+	writeFile(t, filepath.Join(home, ".claude.json"), `{"hasCompletedOnboarding":true}`)
 	t.Setenv("ZDOTDIR", home)
 	path := bin + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin"
 	if runtime.GOOS == "windows" {
@@ -507,143 +511,12 @@ func fakeClaudeHomeFiles(t *testing.T, script string) {
 		os.Unsetenv(k)
 	}
 	// Nor the machine's managed Claude Code policy (claudeEndpoint and resumeModelOf read it first).
-	managed := claudeManagedSettingsFiles
-	managedPaths, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
+	managed, managedPaths, managedDirs := claudeManagedSettingsFiles, claudeManagedSettings, claudeManagedSettingsDirs
 	claudeManagedSettingsFiles = func() []string { return nil }
 	claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
 	t.Cleanup(func() {
-		claudeManagedSettingsFiles = managed
-		claudeManagedSettings, claudeManagedSettingsDirs = managedPaths, managedDirs
+		claudeManagedSettingsFiles, claudeManagedSettings, claudeManagedSettingsDirs = managed, managedPaths, managedDirs
 	})
-}
-
-// runFakeClaudeUsageCLI implements both Claude Code's stream-json control protocol and `-p /usage` for tests.
-// Invoked from TestMain before the test harness unsets CLAUDE_CONFIG_DIR.
-func runFakeClaudeUsageCLI() {
-	if os.Getenv("PERSONA_TEST_REQUIRE_WRAPPER") == "1" && os.Getenv("PERSONA_TEST_CLAUDE_WRAPPER") != "1" {
-		exitNodeTest(1)
-	}
-	cfgEnv, set := os.LookupEnv("CLAUDE_CONFIG_DIR")
-	dir := cfgEnv
-	if !set {
-		home, _ := os.UserHomeDir()
-		dir = filepath.Join(home, ".claude")
-	}
-	if _, err := os.Stat(filepath.Join(dir, "fixture-control")); err != nil {
-		if h := os.Getenv("PERSONA_TEST_CLAUDE_DEFAULT_DIR"); h != "" {
-			dir = h
-		}
-	}
-	val := "<unset>"
-	if set {
-		val = cfgEnv
-	}
-	_ = os.WriteFile(filepath.Join(dir, "fixture-config-dir-env"), []byte(val), 0o600)
-	f, err := os.OpenFile(filepath.Join(dir, "fixture-count"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err == nil {
-		_, _ = f.WriteString("1\n")
-		_ = f.Close()
-	}
-
-	args := os.Args
-	// The --settings this invocation got, so a test can read what a directory's claude is started with. The file itself
-	// lives in the probe's own temporary directory and is gone by the time the test looks.
-	if i := slices.Index(args, "--settings"); i >= 0 && i+1 < len(args) {
-		rec := map[string]any{"path": args[i+1]}
-		if st, err := os.Stat(args[i+1]); err == nil {
-			rec["mode"] = st.Mode().Perm().String()
-		}
-		if b, err := os.ReadFile(args[i+1]); err == nil {
-			var s map[string]any
-			if json.Unmarshal(b, &s) == nil {
-				rec["settings"] = s
-			}
-		}
-		if b, err := json.Marshal(rec); err == nil {
-			if f, err := os.OpenFile(filepath.Join(dir, "fixture-settings"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
-				_, _ = f.Write(append(b, '\n'))
-				_ = f.Close()
-			}
-		}
-	}
-	if slices.Contains(args, "/usage") {
-		body, _ := os.ReadFile(filepath.Join(dir, "fixture-print"))
-		_, _ = os.Stdout.Write(body)
-		return
-	}
-
-	// As Claude Code does: sessions/<pid>.json while it runs, removed when it ends on its own (end of input), left
-	// behind when it is killed.
-	register := os.Getenv("PERSONA_TEST_CLAUDE_USAGE_REGISTER") == "1"
-	if register {
-		reg := filepath.Join(dir, "sessions", strconv.Itoa(os.Getpid())+".json")
-		_ = os.MkdirAll(filepath.Dir(reg), 0o700)
-		_ = os.WriteFile(reg, []byte(`{"pid":`+strconv.Itoa(os.Getpid())+`}`), 0o600)
-		defer os.Remove(reg)
-	}
-
-	scanner := bufio.NewScanner(os.Stdin)
-	out := json.NewEncoder(os.Stdout)
-	for scanner.Scan() {
-		var msg struct {
-			Type      string `json:"type"`
-			RequestID string `json:"request_id"`
-			Request   struct {
-				Subtype string `json:"subtype"`
-			} `json:"request"`
-		}
-		if json.Unmarshal(scanner.Bytes(), &msg) != nil || msg.Type != "control_request" {
-			continue
-		}
-		switch msg.Request.Subtype {
-		case "initialize":
-			body, _ := os.ReadFile(filepath.Join(dir, "fixture-control"))
-			if strings.TrimSpace(string(body)) == "init-crash" {
-				exitNodeTest(1)
-			}
-			_ = out.Encode(map[string]any{
-				"type": "control_response",
-				"response": map[string]any{
-					"subtype":    "success",
-					"request_id": msg.RequestID,
-					"response":   map[string]any{"account": map[string]any{"subscriptionType": "Claude Pro"}},
-				},
-			})
-		case "get_usage":
-			body, err := os.ReadFile(filepath.Join(dir, "fixture-control"))
-			if err != nil {
-				exitNodeTest(1)
-			}
-			switch strings.TrimSpace(string(body)) {
-			case "block":
-				_ = os.WriteFile(filepath.Join(dir, "fixture-started"), nil, 0o600)
-				continue // stay blocked in scanner.Scan() until killed by cancel
-			case "unsupported":
-				_ = out.Encode(map[string]any{
-					"type": "control_response",
-					"response": map[string]any{
-						"subtype":    "error",
-						"request_id": msg.RequestID,
-						"error":      "Unsupported control request subtype: get_usage",
-					},
-				})
-				return
-			default:
-				_ = out.Encode(map[string]any{
-					"type": "control_response",
-					"response": map[string]any{
-						"subtype":    "success",
-						"request_id": msg.RequestID,
-						"response":   json.RawMessage(body),
-					},
-				})
-				if register {
-					continue // wait for more input, as Claude Code does
-				}
-				return
-			}
-		}
-	}
 }
 
 func hookCommands(t *testing.T, s map[string]any, event string) []string {

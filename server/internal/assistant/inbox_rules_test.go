@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -35,11 +36,11 @@ func TestInboxTriageRulesPerSource(t *testing.T) {
 	plain.Thread, plain.Tier, plain.Context = "example-org/example-repo#2", "", "示例：乙来源的一件"
 	things := []connector.InboxThing{own, plain}
 	vetThings(things)
-	h.Service.inbox.mu.Lock()
-	items := h.Service.inbox.applyConnector("example", "Example", things, now)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	items := h.Service.inbox.bare().ApplyConnector("example", "Example", things, now, false)
+	h.Service.inbox.Release()
 	for _, it := range items {
-		if !h.Service.triageOne(ctx, it) || it.Tier != TierFYI {
+		if !h.Service.triageOne(ctx, it) || it.Tier != record.TierFYI {
 			t.Fatalf("triage: %+v", it)
 		}
 	}
@@ -65,7 +66,7 @@ func TestInboxTriageRulesPerSource(t *testing.T) {
 		if it.Connector.Thread == own.Thread && it.Rules != "示例来源的规则：机器人发的都算噪音" {
 			t.Fatalf("rules kept: %q", it.Rules)
 		}
-		raw, _ := json.Marshal(it.listed())
+		raw, _ := json.Marshal(it.Listed())
 		if strings.Contains(string(raw), `"rules"`) {
 			t.Fatalf("rules listed: %s", raw)
 		}
@@ -76,10 +77,10 @@ func TestInboxTriageRulesPerSource(t *testing.T) {
 			Lark: rawJSON(InboxLark{AccountID: 1, FeedID: "10"})}}
 	migrated := []connector.InboxThing{dm}
 	vetThings(migrated)
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.applyMigrated("lark", migrated, now)
-	item := h.Service.inbox.items["lark:10:5"]
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.bare().ApplyMigrated("lark", migrated, now)
+	item := h.Service.inbox.look().Items()["lark:10:5"]
+	h.Service.inbox.Release()
 	if item == nil || item.Rules != "示例：私聊都需要我\n示例：机器人都算噪音" || !h.Service.triageOne(ctx, item) {
 		t.Fatalf("migrated item: %+v", item)
 	}
@@ -92,18 +93,16 @@ func TestInboxTriageRulesPerSource(t *testing.T) {
 // A plugin connector's kinds reach the models in its own words (the round says them: InboxSource.Kinds).
 func TestExtensionKindDescriptions(t *testing.T) {
 	h := newInboxHub(t)
-	h.Service.inbox.srcMu.Lock()
-	h.Service.inbox.kinds["examplenotes/shared"] = "Example Notes 里有人共享了一篇笔记给用户"
-	h.Service.inbox.srcMu.Unlock()
-	it := &InboxItem{Source: "examplenotes", Kind: "shared", Context: "（正文）", Connector: &InboxConnector{}}
-	if got := prompts.RenderInboxItem(h.Service.inbox.triagePromptItem(it, "")); !strings.HasPrefix(got, "类型：Example Notes 里有人共享了一篇笔记给用户\n") {
+	h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Sources: []assistantwire.InboxSource{{ID: "examplenotes", Extension: true, Kinds: map[string]string{"shared": "Example Notes 里有人共享了一篇笔记给用户"}}}})
+	it := &record.InboxItem{Source: "examplenotes", Kind: "shared", Context: "（正文）", Connector: &InboxConnector{}}
+	if got := prompts.RenderInboxItem(h.Service.inbox.sorter.TriagePromptItem(it, "")); !strings.HasPrefix(got, "类型：Example Notes 里有人共享了一篇笔记给用户\n") {
 		t.Fatalf("%q", got)
 	}
 	// From a round: the source's kinds are kept for its items.
 	h.in.kinds["example/review_requested"] = "示例：有人请用户 review"
 	h.addConnector(&inboxConnector{}, false)
 	h.collectInbox(context.Background(), roundPoll)
-	if got := h.Service.inbox.kindWords("example", "review_requested"); got != "示例：有人请用户 review" {
+	if got := h.Service.inbox.sources.KindWords("example", "review_requested"); got != "示例：有人请用户 review" {
 		t.Fatalf("from a round: %q", got)
 	}
 }

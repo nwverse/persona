@@ -3,11 +3,9 @@ package node
 import (
 	"io"
 	"os"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 // Managed Antigravity profile registry constants and the thin node-side adapter.
@@ -35,13 +33,6 @@ func init() {
 func validAgyProfileID(id string) bool { return profile.ValidID(id) }
 
 func validAgyProfileName(name string) bool { return profile.ValidName(name) }
-
-func validNodeLauncherName(name string) bool {
-	id, isProfile := strings.CutPrefix(name, agyProfilePrefix)
-	return (isProfile && validAgyProfileID(id)) || (!isProfile && shellcmd.NameRe.MatchString(name))
-}
-
-func agyProfileScope(id string) string { return profile.Scope(id) }
 
 func openAgyProfileRegistry(home string, create bool) (*os.Root, error) {
 	return profile.OpenRegistry(home, create)
@@ -89,5 +80,6 @@ func WriteAgyProfileStatus(home, id string, asJSON bool, out io.Writer) error {
 // withAgyProfileLaunchers replaces any native agy@ launchers with enabled
 // managed profiles, sorted by priority then id.
 func (n *Node) withAgyProfileLaunchers(list []proto.Launcher) []proto.Launcher {
-	return profile.WithLaunchers(n.home, list, n.runtimes != nil && n.runtimes.supportsEnforcedReadonly(agyAgent))
+	inbox := n.runtimeSupportsInbox(n.runtimes.discoveredAgyAssistant())
+	return profile.WithLaunchers(n.home, list, n.runtimes.supportsEnforcedReadonly(agyAgent), inbox)
 }

@@ -3,29 +3,22 @@ package extmgr
 import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 )
 
-// A message belongs to the bot and owner that received it, in one chat.
-// The same id in another chat or after replacing the bot cannot recall it.
-type botMessageRef struct {
-	bot, domain     string
-	owner, chat, id string
-}
+type botMessageRef = botguard.MessageRef
 
 // The client pointer identifies the active connection generation. Header AppID
 // is optional in older events, but when supplied must agree with that source.
 // Message references themselves remain stable across same-app refreshes.
 func (b *botHub) acceptBotEventLocked(api botport.Client, appID string) bool {
-	return api != nil && b.set.Enabled && b.api == api && (appID == "" || appID == api.AppID())
+	return api != nil && b.set.Enabled && b.link.Client() == api && (appID == "" || appID == api.AppID())
 }
 
 // Credentials may be refreshed without changing the bot. Keep the identity
 // stable across those reconnects, while separating apps and API domains.
 func botMessageReference(api botport.Client, owner, chat, id string) botMessageRef {
-	if api == nil {
-		return botMessageRef{}
-	}
-	return botMessageRef{bot: api.AppID(), domain: api.Domain(), owner: owner, chat: chat, id: id}
+	return botguard.NewMessageRef(api, owner, chat, id)
 }
 
 type botQueuedMessage struct {
@@ -38,17 +31,7 @@ type botQueuedMessage struct {
 // but a known message from another context must not use that fallback: the
 // assistant's recall payload carries only the message id.
 func (b *botHub) messageInOtherContextLocked(ref botMessageRef) bool {
-	for known := range b.queuedMessages {
-		if known.id == ref.id && known != ref {
-			return true
-		}
-	}
-	for known := range b.recentMessages {
-		if known.id == ref.id && known != ref {
-			return true
-		}
-	}
-	return false
+	return botguard.MessageInOtherContext(b.queuedMessages, ref) || botguard.MessageInOtherContext(b.recentMessages, ref)
 }
 
 // queueMessageLocked records ownership before the goroutine waits in line.
@@ -56,18 +39,28 @@ func (b *botHub) messageInOtherContextLocked(ref botMessageRef) bool {
 // policy after the wait, including topic commands and required mentions.
 func (b *botHub) queueMessageLocked(ev botcard.MessageEvent) *botQueuedMessage {
 	msg := ev.Message
-	if b.api == nil || b.set.Owner == nil || ev.Sender.SenderType != "user" ||
-		ev.Sender.SenderID.OpenID != b.set.Owner.OpenID ||
-		!botChatAllowed(b.set, msg.ChatID) || msg.ChatType != "p2p" && msg.ThreadID == "" && !mentionsBot(msg.Mentions, b.info.OpenID) {
+	if b.link.Client() == nil || b.set.Owner == nil || ev.Sender.SenderID.OpenID != b.set.Owner.OpenID ||
+		!botguard.ShouldQueueOwnerMessage(ev, b.link.Info().OpenID, botChatAllowed(b.set, msg.ChatID), msg.ChatType != "p2p" && b.set.groupChatBlocked(msg.ChatID)) {
 		return nil
 	}
-	ref := botMessageReference(b.api, b.set.Owner.OpenID, msg.ChatID, msg.MessageID)
+	ref := botMessageReference(b.link.Client(), b.set.Owner.OpenID, msg.ChatID, msg.MessageID)
 	queued := &botQueuedMessage{ref: ref}
 	if b.queuedMessages == nil {
 		b.queuedMessages = make(map[botMessageRef]*botQueuedMessage)
 	}
 	b.queuedMessages[ref] = queued
 	return queued
+}
+
+func (b *botHub) allowPostAwaitLocked(queued *botQueuedMessage, orig botport.Client, chatID, messageID string) bool {
+	ownerID := ""
+	if b.set.Owner != nil {
+		ownerID = b.set.Owner.OpenID
+	}
+	if queued == nil {
+		return botguard.PostAwaitAllowed(false, false, false, botMessageRef{}, b.link.Client(), orig, ownerID, chatID, messageID)
+	}
+	return botguard.PostAwaitAllowed(true, queued.recalled, b.recentMessages[queued.ref] == botMessageCanceled, queued.ref, b.link.Client(), orig, ownerID, chatID, messageID)
 }
 
 // beginBotHandoff and botRecalled share the lock: a recall either cancels a
@@ -77,7 +70,7 @@ func (h *Manager) beginBotHandoff(api botport.Client, ev botcard.MessageEvent, i
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	ref := botMessageReference(api, ev.Sender.SenderID.OpenID, ev.Message.ChatID, ev.Message.MessageID)
-	if b.api == nil || b.set.Owner == nil || ref != botMessageReference(b.api, b.set.Owner.OpenID, ev.Message.ChatID, ev.Message.MessageID) || b.recentMessages[ref] == botMessageCanceled {
+	if b.link.Client() == nil || b.set.Owner == nil || ref != botMessageReference(h.bots.link.Client(), b.set.Owner.OpenID, ev.Message.ChatID, ev.Message.MessageID) || b.recentMessages[ref] == botMessageCanceled {
 		return false
 	}
 	if queued := b.queuedMessages[ref]; queued != nil {

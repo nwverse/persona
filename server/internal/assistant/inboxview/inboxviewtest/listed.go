@@ -2,9 +2,9 @@ package inboxviewtest
 
 // ListedDrops are what listed() leaves out of an item with every exported field set (TestListedKeys), as JSON key
 // paths ("agent.pending", "chain[].turn_at"; a map's one key is "x"), each with why; a path covers paths under it.
-// Together with TestWireSamples this locks the listed() shape (docs/plans/plan-inbox-vertical-slice.md, section 3.2).
+// Together with TestWireSamples this locks the Listed shape (docs/plans/plan-inbox-vertical-slice.md, section 3.2).
 var ListedDrops = map[string]string{
-	// The item's bookkeeping, persisted, not listed (inbox.go: InboxItem).
+	// The item's bookkeeping, persisted, not listed (inbox/record/item.go: InboxItem).
 	"context":                 "the conversation as text, for triage and Hand to AI; GET /api/v1/inbox/{id} returns it",
 	"last":                    "bookkeeping: the newest message position or mail uid",
 	"last_alias":              "bookkeeping: the connector's renamed cursor for the same move",
@@ -35,6 +35,7 @@ var ListedDrops = map[string]string{
 	"reply_content_sources":   "#11901: internal member-text provenance for reply-policy scope after merge and Undo",
 	"reply_context_truncated": "#11901: internal incomplete-classification-input marker, not client content",
 	"mail_body_truncated":     "#11901: persisted mail-body clipping state, not client content",
+	"source_trusted":          "internal host-derived source trust marker; never reaches clients or extension slots",
 	"reply_instruction":       "#11901: durable owner rewrite provenance, not another client-visible chain entry",
 	"rejected_reply_draft":    "#11901: rejected on-demand exact-text provenance, not a client draft",
 	"rejected_reply_drafts":   "#11901: every rejected on-demand exact text, not client drafts",
@@ -59,6 +60,8 @@ var ListedDrops = map[string]string{
 	"suggestion.tone_card":                 "#28985: the tone card the reply was written with, for the sent-as-user ledger",
 	"suggestion.draft_seq":                 "send-fact watermark sequence when the reply draft was created",
 	"suggestion.draft_seq_known":           "distinguishes captured watermark (including zero on empty DB) from legacy unknown draft",
+	"suggestion.on_demand_extension":       "calling extension id for an on-demand /draft mirror; projected onto published_by_extension in Listed()",
+	"suggestion.on_demand_extension_name":  "calling extension display name for an on-demand /draft mirror; projected onto published_by_extension_name in Listed()",
 	// A send attempt's identity and frozen payload (inbox_suggestion_attempt.go: listedSuggestionAttempts).
 	"suggestion_attempts[].client_id":       "the attempt's send identity",
 	"suggestion_attempts[].target":          "the attempt's frozen target",

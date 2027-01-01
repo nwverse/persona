@@ -9,6 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -33,11 +37,11 @@ func TestSupervisorConversationExactChoiceSettles(t *testing.T) {
 	if delivered := sentToAgent(f)[sent:]; len(delivered) != 1 || !strings.Contains(delivered[0], want) {
 		t.Fatalf("the exact supervisor choice was not relayed to the worker: %q", delivered)
 	}
-	if todoNow(s, todo.ID).Supervision.State == reviewNeedsUser {
+	if todoNow(s, todo.ID).Supervision.State == todobook.ReviewNeedsUser {
 		t.Fatal("the decision stayed in needs_user")
 	}
-	if strings.Contains(strings.Join(pendingKinds(s, todo.ID), ","), sigDecisionReply) ||
-		signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
+	if strings.Contains(strings.Join(pendingKinds(s, todo.ID), ","), supervisequeue.SigDecisionReply) ||
+		signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") {
 		t.Fatal("an exact supervisor choice must not emit a hand-back signal")
 	}
 }
@@ -53,11 +57,11 @@ func TestSupervisorConversationLoneLetterDoesNotSettle(t *testing.T) {
 	if got.AgentReply == nil || got.DueAt.IsZero() {
 		t.Fatalf("a lone letter was ignored instead of handed back: %+v", got)
 	}
-	if todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+	if todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatal("the decision left needs_user on a lone letter")
 	}
 	waitFor(t, "the lone-letter hand-off", func() bool {
-		return signalled(s, f, todo.ID, sigDecisionReply, "task_decided")
+		return signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided")
 	})
 	// The full label still settles afterwards.
 	deliveredSupervisorChoice(t, s, supervisorRef(), askOf(s, todo.ID).Options[1].Label, "choice-2")
@@ -74,11 +78,11 @@ func TestSupervisorConversationFreeTextHandsBack(t *testing.T) {
 	if got == nil || got.AgentReply == nil || got.DueAt.IsZero() || got.Chosen != "" || !got.AcceptedAt.IsZero() {
 		t.Fatalf("free text was guessed or settled: %+v", got)
 	}
-	if todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+	if todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatal("free text must keep the decision in needs_user")
 	}
 	waitFor(t, "the supervisor hand-off", func() bool {
-		return signalled(s, f, todo.ID, sigDecisionReply, "task_decided")
+		return signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided")
 	})
 }
 
@@ -96,7 +100,7 @@ func TestSupervisorConversationProvenanceIgnored(t *testing.T) {
 	}
 	got := askOf(s, todo.ID)
 	if got == nil || got.AgentReply != nil || !got.DueAt.Equal(before.DueAt) || got.Chosen != "" ||
-		signalled(s, f, todo.ID, sigDecisionReply, "task_decided") || todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+		signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") || todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatalf("provenance/unrelated message mutated waiting decision: %+v", got)
 	}
 	// A genuine owner message right after still settles the card.
@@ -117,7 +121,7 @@ func TestSupervisorConversationEmptyTextIgnored(t *testing.T) {
 	}
 	// The hand-back pauses synchronously, before the spoke returns (handBackOneSupervisorReply), so the checks
 	// above see it; no wait is needed (fixed sleeps are a guard failure, docs/lessons/testing.md).
-	if signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
+	if signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") {
 		t.Fatal("an empty spoke emitted a decision_reply signal")
 	}
 }
@@ -128,23 +132,21 @@ func addSecondSupervisedTodo(t *testing.T, s *Service) Todo {
 	now := time.Now().UTC()
 	second := Todo{
 		ID: "todo_supervisor_second", Title: "Choose the rollback plan", Origin: "conv1",
-		Supervision: &Supervision{Supervisor: "conv1", State: reviewNeedsUser, Round: 1},
+		Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Round: 1},
 		Agents:      []TodoAgent{},
 	}
 	putTodo(s, second)
-	s.accept.mu.Lock()
-	defer s.accept.mu.Unlock()
-	if !s.accept.loaded {
+	if !s.accept.Loaded() {
 		t.Fatal("accept book not loaded")
 	}
-	s.accept.asks[second.ID] = &acceptAsk{
-		Conclusion: true, Outcome: outcomeDecide, Reason: "rollback strategy",
+	acceptancetest.Put(s.accept, second.ID, acceptance.Ask{
+		Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "rollback strategy",
 		Recommend: "snapshot", AskedAt: now, DueAt: now.Add(time.Hour),
 		Options: []DecisionOption{
 			{Label: "snapshot", LeadsTo: "restore a snapshot"},
 			{Label: "redeploy", LeadsTo: "ship the previous build"},
 		},
-	}
+	})
 	return second
 }
 
@@ -155,13 +157,13 @@ func TestSupervisorConversationMultipleCardsNotSilentlySettled(t *testing.T) {
 	first, secondBefore := askOf(s, todo.ID), askOf(s, second.ID)
 	s.userSpokeText(context.Background(), supervisorRef(), first.Options[1].Label)
 	gotFirst := askOf(s, todo.ID)
-	if gotFirst == nil || gotFirst.AgentReply == nil || !gotFirst.AcceptedAt.IsZero() || gotFirst.Chosen != "" || todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+	if gotFirst == nil || gotFirst.AgentReply == nil || !gotFirst.AcceptedAt.IsZero() || gotFirst.Chosen != "" || todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatalf("matched card %s was silently settled instead of handed back: %+v", todo.ID, gotFirst)
 	}
-	waitFor(t, "matched card hand-off", func() bool { return signalled(s, f, todo.ID, sigDecisionReply, "task_decided") })
+	waitFor(t, "matched card hand-off", func() bool { return signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") })
 	gotSecond := askOf(s, second.ID)
 	if gotSecond == nil || gotSecond.AgentReply != nil || !gotSecond.AcceptedAt.IsZero() || gotSecond.Chosen != "" ||
-		!gotSecond.DueAt.Equal(secondBefore.DueAt) || todoNow(s, second.ID).Supervision.State != reviewNeedsUser || signalled(s, f, second.ID, sigDecisionReply, "task_decided") {
+		!gotSecond.DueAt.Equal(secondBefore.DueAt) || todoNow(s, second.ID).Supervision.State != todobook.ReviewNeedsUser || signalled(s, f, second.ID, supervisequeue.SigDecisionReply, "task_decided") {
 		t.Fatalf("unrelated card %s was modified by card 1's option label: %+v", second.ID, gotSecond)
 	}
 }
@@ -177,23 +179,21 @@ func putLeaderDecisionTodo(t *testing.T, s *Service) Todo {
 	now := time.Now().UTC()
 	leader := Todo{
 		ID: "todo_leader_direction", Title: "Choose the rollback plan", Origin: "lead1",
-		Supervision: &Supervision{Supervisor: "lead1", State: reviewNeedsUser, Round: 1},
+		Supervision: &Supervision{Supervisor: "lead1", State: todobook.ReviewNeedsUser, Round: 1},
 		Agents:      []TodoAgent{},
 	}
 	putTodo(s, leader)
-	s.accept.mu.Lock()
-	defer s.accept.mu.Unlock()
-	if !s.accept.loaded {
+	if !s.accept.Loaded() {
 		t.Fatal("accept book not loaded")
 	}
-	s.accept.asks[leader.ID] = &acceptAsk{
-		Conclusion: true, Outcome: outcomeDecide, Reason: "rollback strategy",
+	acceptancetest.Put(s.accept, leader.ID, acceptance.Ask{
+		Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "rollback strategy",
 		Recommend: "snapshot", AskedAt: now, DueAt: now.Add(time.Hour),
 		Options: []DecisionOption{
 			{Label: "snapshot", LeadsTo: "restore a snapshot"},
 			{Label: "redeploy", LeadsTo: "ship the previous build"},
 		},
-	}
+	})
 	return leader
 }
 
@@ -202,7 +202,7 @@ func decisionReplyTarget(t *testing.T, s *Service, id string) (to, routed string
 	t.Helper()
 	b := &s.supervise
 	b.mu.Lock()
-	g, ok := b.pending[id+"|"+sigDecisionReply]
+	g, ok := b.pending[id+"|"+supervisequeue.SigDecisionReply]
 	b.mu.Unlock()
 	if !ok {
 		t.Fatalf("no pending decision_reply for %s", id)
@@ -217,7 +217,7 @@ func TestLeaderDirectionFreeTextHandsBackToLeader(t *testing.T) {
 	leader := putLeaderDecisionTodo(t, s)
 	s.userSpokeText(context.Background(), leaderDirectionRef(), "let me think about the rollback risk first")
 	waitFor(t, "the leader hand-off", func() bool {
-		return signalled(s, f, leader.ID, sigDecisionReply, "task_decided")
+		return signalled(s, f, leader.ID, supervisequeue.SigDecisionReply, "task_decided")
 	})
 	to, routed := decisionReplyTarget(t, s, leader.ID)
 	if to != "lead1" || routed != "lead1" {
@@ -226,7 +226,7 @@ func TestLeaderDirectionFreeTextHandsBackToLeader(t *testing.T) {
 	if got := askOf(s, leader.ID); got == nil || got.AgentReply == nil || got.Chosen != "" || !got.AcceptedAt.IsZero() {
 		t.Fatalf("free text was guessed or settled: %+v", got)
 	}
-	if todoNow(s, leader.ID).Supervision.State != reviewNeedsUser {
+	if todoNow(s, leader.ID).Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatal("free text must keep the decision in needs_user")
 	}
 }
@@ -238,7 +238,7 @@ func TestLeaderDirectionLoneLetterHandsBackToLeader(t *testing.T) {
 	leader := putLeaderDecisionTodo(t, s)
 	s.userSpokeText(context.Background(), leaderDirectionRef(), "B")
 	waitFor(t, "the lone-letter leader hand-off", func() bool {
-		return signalled(s, f, leader.ID, sigDecisionReply, "task_decided")
+		return signalled(s, f, leader.ID, supervisequeue.SigDecisionReply, "task_decided")
 	})
 	to, routed := decisionReplyTarget(t, s, leader.ID)
 	if to != "lead1" || routed != "lead1" {
@@ -254,7 +254,7 @@ func TestMainConversationDecisionReplyKeepsLegacyRouting(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t) // settings.Main = conv1, the fixture's supervisor
 	s.userSpokeText(context.Background(), supervisorRef(), "let me think it over")
 	waitFor(t, "the main-conversation hand-off", func() bool {
-		return signalled(s, f, todo.ID, sigDecisionReply, "task_decided")
+		return signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided")
 	})
 	to, _ := decisionReplyTarget(t, s, todo.ID)
 	if to != "" {
@@ -278,10 +278,10 @@ func TestLeaderDirectionExactChoiceDeliversToWorker(t *testing.T) {
 	if got := askOf(s, todo.ID); got == nil || got.AcceptedAt.IsZero() || got.Chosen != want {
 		t.Fatalf("the leader exact choice did not settle: %+v", got)
 	}
-	if todoNow(s, todo.ID).Supervision.State == reviewNeedsUser {
+	if todoNow(s, todo.ID).Supervision.State == todobook.ReviewNeedsUser {
 		t.Fatal("the leader decision stayed in needs_user")
 	}
-	if signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
+	if signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") {
 		t.Fatal("an exact leader choice emitted a hand-back signal")
 	}
 }
@@ -297,11 +297,11 @@ func TestAgentChatReplyOnLeaderTaskKeepsLegacyRouting(t *testing.T) {
 	s.userSpokeText(context.Background(), SessionRef{MachineID: a.MachineID, SessionID: a.SessionID},
 		"let me think about the rollout risk first")
 	waitFor(t, "the Agent-chat hand-off", func() bool {
-		return signalled(s, f, todo.ID, sigDecisionReply, "task_decided")
+		return signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided")
 	})
 	b := &s.supervise
 	b.mu.Lock()
-	g, ok := b.pending[todo.ID+"|"+sigDecisionReply]
+	g, ok := b.pending[todo.ID+"|"+supervisequeue.SigDecisionReply]
 	b.mu.Unlock()
 	if !ok {
 		t.Fatal("no pending decision_reply for the Agent-chat reply")
@@ -316,16 +316,13 @@ func TestSupervisorHandBackRoutingSurvivesRestart(t *testing.T) {
 	st := &memStore{}
 	first, f := newQuietServiceTimed(t, st, heldSuperviseTimings())
 	setSettings(t, first, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	first.accept.mu.Lock()
-	if !first.loadAcceptLocked(context.Background()) {
-		first.accept.mu.Unlock()
+	if !first.accept.Ready(context.Background()) {
 		t.Fatal("the accept book could not be loaded")
 	}
-	first.accept.mu.Unlock()
 	leader := putLeaderDecisionTodo(t, first)
 	first.userSpokeText(context.Background(), leaderDirectionRef(), "let me think about the rollout risk first")
 	waitFor(t, "the leader hand-off", func() bool {
-		return signalled(first, f, leader.ID, sigDecisionReply, "task_decided")
+		return signalled(first, f, leader.ID, supervisequeue.SigDecisionReply, "task_decided")
 	})
 	if got := askOf(first, leader.ID); got == nil || got.AgentReply == nil || !got.AgentReply.FromSupervisor {
 		t.Fatalf("the supervisor origin was not recorded on the persisted reply: %+v", got)
@@ -334,7 +331,7 @@ func TestSupervisorHandBackRoutingSurvivesRestart(t *testing.T) {
 	reloaded, _ := newQuietServiceTimed(t, st, heldSuperviseTimings())
 	setSettings(t, reloaded, func(v *Settings) { v.Leaders = []string{"lead1"} })
 	putTodo(reloaded, Todo{ID: leader.ID, Title: leader.Title, Origin: "lead1",
-		Supervision: &Supervision{Supervisor: "lead1", State: reviewNeedsUser, Round: 1}})
+		Supervision: &Supervision{Supervisor: "lead1", State: todobook.ReviewNeedsUser, Round: 1}})
 	if err := reloaded.ensureTodosLoaded(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +346,7 @@ func TestSupervisorHandBackRoutingSurvivesRestart(t *testing.T) {
 func TestBriefingHoldChangesReachCountedWork(t *testing.T) {
 	for _, change := range []func(*Service, Todo){
 		func(s *Service, todo Todo) {
-			mustDo(t, s.answeredInWordsErr(context.Background(), todo.ID, askOf(s, todo.ID).AskedAt))
+			mustDo(t, s.answeredInWords(context.Background(), todo.ID, askOf(s, todo.ID).AskedAt))
 		},
 		func(s *Service, _ Todo) {
 			setSettings(t, s, func(v *Settings) { v.TodosV2CanWaitSLAHours = intPtr(24) })
@@ -357,12 +354,11 @@ func TestBriefingHoldChangesReachCountedWork(t *testing.T) {
 	} {
 		s, _, todo := decisionAgentReplyService(t)
 		work := func() string {
-			return fmt.Sprint(s.todos.workCache.TodoWorkCached(time.Now(), s.todos.gen.Load(), s.withTodoWorkSource))
+			return fmt.Sprint(s.todos.originWork(time.Now(), s.briefingHolds, s.tasks.starts.InFlight))
 		}
-		s.accept.mu.Lock()
-		a := s.accept.asks[todo.ID]
-		a.ForBriefing, a.NoCard, a.AskedAt = true, true, time.Now().Add(-30*time.Hour) // held under the 48-hour default
-		s.accept.mu.Unlock()
+		acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) {
+			a.ForBriefing, a.NoCard, a.AskedAt = true, true, time.Now().Add(-30*time.Hour) // held under the 48-hour default
+		})
 		s.todos.workCache.Invalidate()
 		held := work()
 		change(s, todo)
@@ -377,14 +373,7 @@ func TestBriefingHoldChangesReachCountedWork(t *testing.T) {
 // A can_wait decision held for a briefing has no card and the owner has never seen this round. Any message in its supervisor conversation must leave the hold, the card and the ask untouched: neither release it for hand-back nor settle an option label.
 func TestHeldForBriefingDecisionIgnoresSupervisorConversation(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
-	s.accept.mu.Lock()
-	a := s.accept.asks[todo.ID]
-	if a == nil {
-		s.accept.mu.Unlock()
-		t.Fatal("no decide ask to hold for a briefing")
-	}
-	a.ForBriefing, a.NoCard = true, true
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.ForBriefing, a.NoCard = true, true })
 	if heldNow, _ := s.briefingHolds()(todo.ID); !heldNow {
 		t.Fatal("the fixture ask is not held for a briefing")
 	}
@@ -398,17 +387,17 @@ func TestHeldForBriefingDecisionIgnoresSupervisorConversation(t *testing.T) {
 	if s.supervisorSettlePending(todo.ID, time.Now()) {
 		t.Fatal("a briefing-held decision registered a pending supervisor settlement")
 	}
-	if signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
+	if signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") {
 		t.Fatal("a briefing-held decision emitted a hand-back signal")
 	}
-	if todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+	if todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatal("the held decision left needs_user")
 	}
 }
 
 // An active "Don't handle" dismissal hides the round from the supervisor reverse-lookup: neither an exact option label nor free text may reopen, hand back or settle it. Undoing the dismissal restores normal answering.
 func TestDismissedDecisionIgnoresSupervisorConversation(t *testing.T) {
-	// A real store is required: with no store, chooseOption fails on errAcceptStore before it can
+	// A real store is required: with no store, chooseOption fails on acceptance.ErrStore before it can
 	// deliver or record, which would mask whether the dismissal gate actually blocks settlement.
 	// The fixture is built by hand because memStore has no task_plans table for the plan flow.
 	st := &memStore{}
@@ -416,37 +405,29 @@ func TestDismissedDecisionIgnoresSupervisorConversation(t *testing.T) {
 	now := time.Now().UTC()
 	todo := Todo{
 		ID: "todo_supervisor_dismissed", Title: "Choose the rollback plan", Origin: "conv1",
-		Supervision: &Supervision{Supervisor: "conv1", State: reviewNeedsUser, Round: 1,
-			Reviews: []TaskReview{{At: now, Verdict: reviewNeedsUser, Note: "needs an owner choice"}}},
+		Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Round: 1,
+			Reviews: []TaskReview{{At: now, Verdict: todobook.ReviewNeedsUser, Note: "needs an owner choice"}}},
 	}
 	putTodo(s, todo)
-	s.accept.mu.Lock()
-	if !s.loadAcceptLocked(context.Background()) {
-		s.accept.mu.Unlock()
+	if !s.accept.Ready(context.Background()) {
 		t.Fatal("the accept book could not be loaded")
 	}
-	s.accept.asks[todo.ID] = &acceptAsk{
-		Conclusion: true, Outcome: outcomeDecide, Reason: "rollback strategy",
+	acceptancetest.Put(s.accept, todo.ID, acceptance.Ask{
+		Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "rollback strategy",
 		Recommend: "snapshot", AskedAt: now, DueAt: now.Add(time.Hour),
 		Options: []DecisionOption{
 			{Label: "snapshot", LeadsTo: "restore a snapshot"},
 			{Label: "redeploy", LeadsTo: "ship the previous build"},
 		},
-	}
-	s.accept.mu.Unlock()
+	})
 	review := triageLatestReview(todoNow(s, todo.ID).Supervision)
 	if review == nil {
 		t.Fatal("the fixture has no needs_user review")
 	}
-	dismiss := func(undone bool) {
-		s.reviewDismissals.mu.Lock()
-		s.reviewDismissals.loaded = true
-		s.reviewDismissals.byTodo = map[string]taskReviewDismissal{
-			todo.ID: {decisionReview: decisionReview{ReviewAt: review.At, DismissalID: "dismiss-1"}, Undone: undone},
-		}
-		s.reviewDismissals.mu.Unlock()
+	hidden, err := s.changeDecisionDismissal(context.Background(), todo.ID, review.At, "", false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	dismiss(false)
 	want := "redeploy" // the non-recommended option, so chooseOption takes its full delivery path
 	deliveredSupervisorChoice(t, s, supervisorRef(), want, "dismissed-choice-1")
 	if got := askOf(s, todo.ID); got == nil || got.Chosen != "" || !got.AcceptedAt.IsZero() || got.AgentReply != nil {
@@ -459,14 +440,16 @@ func TestDismissedDecisionIgnoresSupervisorConversation(t *testing.T) {
 	if got := askOf(s, todo.ID); got == nil || got.AgentReply != nil || got.Chosen != "" {
 		t.Fatalf("free text handed back a dismissed decision: %+v", got)
 	}
-	if signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
+	if signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") {
 		t.Fatal("a dismissed decision emitted a hand-back signal")
 	}
-	if todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+	if todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatal("the dismissed decision left needs_user")
 	}
 	// Undo restores the ordinary path: the same exact label now settles the round once delivered.
-	dismiss(true)
+	if _, err := s.changeDecisionDismissal(context.Background(), todo.ID, review.At, hidden.DismissalID, true); err != nil {
+		t.Fatal(err)
+	}
 	deliveredSupervisorChoice(t, s, supervisorRef(), want, "dismissed-choice-2")
 	if got := askOf(s, todo.ID); got == nil || got.AcceptedAt.IsZero() || got.Chosen != want {
 		t.Fatalf("the decision did not answer after Undo: %+v", got)

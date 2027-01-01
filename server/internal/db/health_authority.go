@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extension"
 )
 
 // Health authority states are the only persisted ownership states. Migration progress and verification details
@@ -199,6 +200,17 @@ func (d *DB) HealthAuthorityState(ctx context.Context) (string, int64, error) {
 	return state, epoch, err
 }
 
+// HasLegacyHealthRecords reports whether any table of the retired built-in Health module has a row.
+func (d *DB) HasLegacyHealthRecords(ctx context.Context) (bool, error) {
+	parts := make([]string, len(healthLegacyTables))
+	for i, table := range healthLegacyTables {
+		parts[i] = "EXISTS(SELECT FROM " + pgx.Identifier{table}.Sanitize() + ")"
+	}
+	var has bool
+	err := d.pool.QueryRow(ctx, "SELECT "+strings.Join(parts, " OR ")).Scan(&has)
+	return has, err
+}
+
 // InstallHealthAuthorityGuards idempotently installs the conditional triggers without changing lease enforcement.
 // It is safe during hot-handover probation: LEGACY remains transparent and FROZEN/CLAIMED remain SQL-enforced.
 func (d *DB) InstallHealthAuthorityGuards(ctx context.Context) error {
@@ -260,6 +272,16 @@ func (d *DB) InstallHealthAuthorityGuards(ctx context.Context) error {
 	}
 	if _, err := tx.Exec(ctx, `CREATE TRIGGER health_authority_no_truncate BEFORE TRUNCATE ON health_authority
 		FOR EACH STATEMENT EXECUTE FUNCTION health_authority_no_truncate()`); err != nil {
+		return err
+	}
+	// PostgreSQL runs BEFORE triggers in name order. The original row guard
+	// first rejects any direct target edit, including a generation change. Only
+	// the owner restore transaction asks the database to derive the generation
+	// from the same locked space. Older managers never set this local value.
+	if _, err := tx.Exec(ctx, `CREATE OR REPLACE TRIGGER health_reconnect_installation
+		BEFORE UPDATE OF claim_evidence ON health_authority
+		FOR EACH ROW WHEN (OLD.state='CLAIMED' AND OLD.target_space_id=current_setting('persona.reconnect_space', true))
+		EXECUTE FUNCTION health_reconnect_installation()`); err != nil {
 		return err
 	}
 	var count int
@@ -704,54 +726,92 @@ func (d *DB) RefreshHealthAuthorityPackageEvidence(ctx context.Context, epoch in
 		if err := d.checkHealthLeaseTx(ctx, tx); err != nil {
 			return err
 		}
-		var evidence []byte
-		err := tx.QueryRow(ctx, `SELECT claim_evidence FROM health_authority
-			WHERE singleton = 1 AND state = $1 AND epoch = $2
-				AND target_extension = $3 AND target_storage_key = $4
-				AND target_space_id = $5 AND installation_generation = $6
-			FOR UPDATE`, HealthAuthorityClaimed, epoch, target.Extension, target.StorageKey,
-			target.SpaceID, target.InstallationGeneration).Scan(&evidence)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrHealthAuthorityConflict
-		}
-		if err != nil {
-			return err
-		}
-		var current HealthAuthorityEvidence
-		if err := json.Unmarshal(evidence, &current); err != nil {
-			return fmt.Errorf("%w: claim evidence: %v", ErrHealthAuthorityUnavailable, err)
-		}
-		next, err := json.Marshal(HealthAuthorityEvidence{
-			Source:              current.Source,
-			PackageVersion:      packageVersion,
-			PackageDigest:       packageDigest,
-			AuthorizationDigest: current.AuthorizationDigest,
-		})
-		if err != nil {
-			return err
-		}
-		tag, err := tx.Exec(ctx, `UPDATE health_authority SET claim_evidence = $1 WHERE singleton = 1`, next)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return ErrHealthAuthorityConflict
-		}
-		detail, err := json.Marshal(map[string]any{
-			"from_version": current.PackageVersion,
-			"to_version":   packageVersion,
-			"from_digest":  current.PackageDigest,
-			"to_digest":    packageDigest,
-		})
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO plugin_audit (plugin, action, actor, detail)
-			VALUES ($1, 'claim_evidence_refreshed', $2, $3)`, target.Extension, actor, detail); err != nil {
-			return err
-		}
-		return nil
+		return refreshClaimEvidenceTx(ctx, tx, epoch, target, nil,
+			HealthAuthorityEvidence{PackageVersion: packageVersion, PackageDigest: packageDigest}, actor)
 	})
+}
+
+// reconnectStorageClaim runs after restore has locked the installation and attached the exact
+// space. Check the registry's verified package against that locked row before taking authority last.
+func (d *DB) reconnectStorageClaim(ctx context.Context, tx pgx.Tx, scope extension.StorageScope, source string) error {
+	claim := scope.RestoreClaim
+	p := claim.Package
+	var matches bool
+	if err := tx.QueryRow(ctx, `SELECT source=$2 AND remote IS NULL AND origin=$3 AND market_key=$4
+		AND version=$5 AND package_digest=$6 AND granted_digest=$7 FROM plugins WHERE id=$1`,
+		scope.Plugin, extension.SourceInstalled, p.Origin, p.MarketKey, p.Version, p.PackageDigest, p.GrantedDigest).Scan(&matches); err != nil {
+		return err
+	}
+	if !matches {
+		return ErrHealthAuthorityConflict
+	}
+	if err := d.requireAuthorityLease(ctx, tx); err != nil {
+		return err
+	}
+	target := HealthAuthorityTarget{Extension: scope.PublicID, StorageKey: scope.Plugin, SpaceID: source,
+		InstallationGeneration: claim.PreviousGeneration}
+	return refreshClaimEvidenceTx(ctx, tx, claim.Epoch, target, &scope.InstalledAt,
+		HealthAuthorityEvidence{PackageVersion: p.Version, PackageDigest: p.PackageDigest}, claim.Actor)
+}
+
+// Upgrades and restores both retain the owner's original authorization evidence.
+// Only an explicit restore can change the installation generation.
+func refreshClaimEvidenceTx(ctx context.Context, tx pgx.Tx, epoch int64, target HealthAuthorityTarget,
+	reinstalledAt *time.Time, next HealthAuthorityEvidence, actor string) error {
+	var raw []byte
+	err := tx.QueryRow(ctx, `SELECT claim_evidence FROM health_authority
+		WHERE singleton = 1 AND state = $1 AND epoch = $2
+			AND target_extension = $3 AND target_storage_key = $4
+			AND target_space_id = $5 AND installation_generation = $6
+		FOR UPDATE`, HealthAuthorityClaimed, epoch, target.Extension, target.StorageKey,
+		target.SpaceID, target.InstallationGeneration).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrHealthAuthorityConflict
+	}
+	if err != nil {
+		return err
+	}
+	var current HealthAuthorityEvidence
+	if err := json.Unmarshal(raw, &current); err != nil {
+		return fmt.Errorf("%w: claim evidence: %v", ErrHealthAuthorityUnavailable, err)
+	}
+	action := "claim_evidence_refreshed"
+	detail := map[string]any{
+		"from_version": current.PackageVersion, "to_version": next.PackageVersion,
+		"from_digest": current.PackageDigest, "to_digest": next.PackageDigest,
+	}
+	generation := target.InstallationGeneration
+	if reinstalledAt != nil {
+		generation = reinstalledAt.UnixMicro()
+		if generation == target.InstallationGeneration {
+			if next.PackageVersion != current.PackageVersion || next.PackageDigest != current.PackageDigest {
+				return ErrHealthAuthorityConflict
+			}
+			return nil // A committed restore whose reply was lost.
+		}
+		if _, err := tx.Exec(ctx, `SELECT set_config('persona.reconnect_space', $1, true)`, target.SpaceID); err != nil {
+			return err
+		}
+		action = "claim_reconnected"
+		detail["from_generation"], detail["to_generation"] = target.InstallationGeneration, generation
+		detail["space_id"] = target.SpaceID
+	}
+	next.Source, next.AuthorizationDigest = current.Source, current.AuthorizationDigest
+	// A missing trigger or a different attachment must roll the entire restore back.
+	var installed int64
+	// Set only claim_evidence. PostgreSQL runs BEFORE UPDATE triggers in alphabetical order,
+	// so health_authority_row_guard sees the unchanged installation_generation before
+	// health_reconnect_installation derives it from the locked space on reconnect.
+	if err := tx.QueryRow(ctx, `UPDATE health_authority SET claim_evidence=$1 WHERE singleton=1
+		RETURNING installation_generation`, next).Scan(&installed); err != nil {
+		return err
+	}
+	if installed != generation {
+		return ErrHealthAuthorityConflict
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO plugin_audit (plugin, action, actor, detail)
+		VALUES ($1, $2, $3, $4)`, target.Extension, action, actor, detail)
+	return err
 }
 
 // HealthAuthorityDataGeneration is the Manager data generation established by an explicit Health CLAIMED transition.
@@ -764,16 +824,19 @@ const HealthAuthorityRollbackReceipt = "health-authority-claimed"
 
 const healthAuthorityReceiptName = upgradePrefix + HealthAuthorityRollbackReceipt
 
-// healthAuthorityClaimed permits the exact Health generation-3 receipt, optionally after the independent
-// Manager-database cutover's generation-2 receipt. Unknown receipts still keep the ordinary compatibility window.
+// healthAuthorityClaimed permits the exact Health generation-3 receipt, optionally beside the independent
+// Manager-database cutover's generation-2 receipt and the to-do split's generation-4 receipt. The split can commit
+// before or after the claim and leaves the same receipts. Unknown receipts still keep the ordinary compatibility window.
 func healthAuthorityClaimed(ledger MigrationLedger) bool {
 	found := false
 	for _, receipt := range ledger.Receipts(ManagerMigrationTrack()) {
 		switch {
 		case receipt.UnitID == HealthAuthorityRollbackReceipt && receipt.Generation == HealthAuthorityDataGeneration:
 			found = true
-		case receipt.UnitID == "manager-cutover" && receipt.Generation == 2:
+		case receipt.UnitID == managerCutoverReceipt && receipt.Generation == 2:
 			// A permitted predecessor; it does not by itself enable generation 3.
+		case receipt == todosSplit():
+			// Says nothing about the claim. The layout verdict checks it against the tables.
 		default:
 			return false
 		}
@@ -781,18 +844,19 @@ func healthAuthorityClaimed(ledger MigrationLedger) bool {
 	return found
 }
 
-// HealthAuthorityClaimedReceipts reports whether an upgrade snapshot contains the exact Health receipt and only the
-// known Manager-cutover predecessor. It lets preflight treat this owner-confirmed data state as terminal rather than
-// an unregistered installer step.
+// HealthAuthorityClaimedReceipts reports whether an upgrade snapshot contains the exact Health receipt and only
+// receipts known to stand beside it. It lets preflight treat this owner-confirmed data state as history rather than an
+// unregistered installer step.
 func HealthAuthorityClaimedReceipts(receipts []MigrationReceipt) bool {
 	ledger := MigrationLedger{receipts: map[MigrationTrack][]MigrationReceipt{ManagerMigrationTrack(): receipts}}
 	return healthAuthorityClaimed(ledger)
 }
 
-// HealthAuthorityCompatibility widens only the exact Health-claimed state's write window.
+// HealthAuthorityCompatibility widens only the exact Health-claimed state's window, up to the claim's generation. A build
+// that already supports later generations keeps its own limit, and a minimum never moves.
 func HealthAuthorityCompatibility(policy CompatibilityPolicy) CompatibilityPolicy {
-	policy.Read.Max = HealthAuthorityDataGeneration
-	policy.Write.Max = HealthAuthorityDataGeneration
+	policy.Read.Max = max(policy.Read.Max, HealthAuthorityDataGeneration)
+	policy.Write.Max = max(policy.Write.Max, HealthAuthorityDataGeneration)
 	return policy
 }
 

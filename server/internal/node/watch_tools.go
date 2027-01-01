@@ -8,7 +8,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexlivetools"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,7 +20,7 @@ import (
 // by the single in-flight poll. Nothing is written into paged conversation history.
 type toolWatch struct {
 	reading atomic.Bool
-	reader  codexLiveToolReader
+	reader  codexlivetools.Reader
 	dbKey   string
 	dbState storedToolState
 	retry   codexdaemon.RetryReader
@@ -42,22 +46,22 @@ func (n *Node) pumpTools(w *watch) {
 		if !rollout && n.sessionScope == nil {
 			// History may come from the database while the active segment is still
 			// writing live call/output records. Prefer that segment when it exists.
-			if src, ok := n.codexSource(w.id); ok && src.path != "" && fileExists(src.path) && !n.codexBlocked(w.id) && !n.ownedAssistantSource(w.id) {
-				path, rollout = src.path, true
+			if src, ok := n.codexPool.Source(w.id); ok && src.Path() != "" && fileExists(src.Path()) && !n.codexBlocked(w.id) && !n.ownedAssistantSource(w.id) {
+				path, rollout = src.Path(), true
 			}
 		}
 		if rollout && n.scopedTranscriptAllows(path) {
 			w.tools.dbKey = ""
 			state, err = w.tools.reader.Read(path)
 			if n.sessionScope == nil {
-				if src, ok := n.codexSource(w.id); ok {
-					home = src.home
-					position = codexdaemon.ActivityPosition{Thread: src.thread, Turn: w.tools.reader.Turn(), After: w.tools.reader.LastModelActivity()}
+				if src, ok := n.codexPool.Source(w.id); ok {
+					home = src.Home()
+					position = codexdaemon.ActivityPosition{Thread: src.Thread(), Turn: w.tools.reader.Turn(), After: w.tools.reader.LastModelActivity()}
 				}
 			}
 		} else if n.sessionScope == nil {
 			if src, t, ok := n.codexAppHistoryChat(w.id); ok {
-				db := codexHistoryDBPath(src.home)
+				db := codexhistory.HistoryDBPath(src.Home(), codexNumberedDBGlob)
 				if db != "" {
 					key := db + "|" + t.ID + "|" + t.RolloutPath + "|" + fileStamp(db) + fileStamp(db+"-wal")
 					if key != w.tools.dbKey {
@@ -68,7 +72,7 @@ func (n *Node) pumpTools(w *watch) {
 					}
 					state = w.tools.dbState.LiveToolState
 					position = w.tools.dbState.position
-					home = src.home
+					home = src.Home()
 				}
 			}
 		}
@@ -76,17 +80,19 @@ func (n *Node) pumpTools(w *watch) {
 			return
 		}
 		w.tools.retry.Apply(w.ctx, codexdaemon.RetryPorts{
-			NumberedDB: codexNumberedDB,
-			FileStamp:  fileStamp,
-			Query:      querySQLite,
-			ValidID:    validID,
+			NumberedDB: func(home, prefix string) string {
+				return codexhistory.NumberedDB(home, prefix, codexNumberedDBGlob)
+			},
+			FileStamp: fileStamp,
+			Query:     querySQLite,
+			ValidID:   validID,
 		}, home, position, time.Now(), &state)
 		// An old read must not clear a replacement watch's snapshot.
 		mu := n.pushLock(w.id)
 		mu.Lock()
 		defer mu.Unlock()
 		n.mu.Lock()
-		active := n.watches[w.id] == w || (n.watches[w.id] == nil && n.waiting[w.id] == w)
+		active := n.watchBook.ActiveMatchesOrWaiting(w.id, w)
 		n.mu.Unlock()
 		if !active || w.ctx.Err() != nil || (w.tools.sent && (w.tools.last.Compacting == state.Compacting && w.tools.last.Active == state.Active && w.tools.last.Thinking == state.Thinking && w.tools.last.Summary == state.Summary && w.tools.last.RetryAttempt == state.RetryAttempt && w.tools.last.RetryMax == state.RetryMax && slices.Equal(w.tools.last.Tools, state.Tools))) {
 			return
@@ -116,12 +122,14 @@ type storedToolState struct {
 	position codexdaemon.ActivityPosition
 }
 
-func storedLiveTools(ctx context.Context, db string, thread codexAppThread) (storedToolState, error) {
+func storedLiveTools(ctx context.Context, db string, thread appdb.Thread) (storedToolState, error) {
 	var state storedToolState
 	if !validID(thread.ID) {
 		return state, nil
 	}
-	cte, err := codexHistoryTurnsSQL(filepath.Dir(db), thread)
+	cte, err := codexhistory.TurnsSQL(filepath.Dir(db), codexhistory.Thread{
+		ID: thread.ID, Paginated: thread.Paginated, RolloutPath: thread.RolloutPath,
+	}, codexRolloutReader)
 	if err != nil {
 		return state, err
 	}

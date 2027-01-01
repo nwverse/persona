@@ -11,6 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -22,7 +26,7 @@ func TestUserCheckKeepsTaskAndAgentOpenUntilPass(t *testing.T) {
 	if todo.DoneAt != nil || todo.DoneBy != "" {
 		t.Fatalf("personal verification already closed the task: done_at=%v done_by=%q", todo.DoneAt, todo.DoneBy)
 	}
-	if got := todo.Supervision.state(todo); got != "user_check" {
+	if got := todo.Supervision.StateOf(todo); got != "user_check" {
 		t.Fatalf("personal verification state = %q, want user_check", got)
 	}
 	if len(s.doneTaskAgents()) != 0 {
@@ -53,7 +57,7 @@ func TestUserCheckKeepsTaskAndAgentOpenUntilPass(t *testing.T) {
 		t.Fatalf("owner Pass: %+v, %v", result, err)
 	}
 	done := todoNow(s, todo.ID)
-	if done.DoneAt == nil || done.DoneBy != db.DoneByReview || done.Stage != "verify" || done.Supervision.state(done) != reviewAccepted {
+	if done.DoneAt == nil || done.DoneBy != db.DoneByReview || done.Stage != "verify" || done.Supervision.StateOf(done) != todobook.ReviewAccepted {
 		t.Fatalf("Pass did not finish and verify the task: %+v", done)
 	}
 	if waitingForOwner(s) != 0 {
@@ -82,8 +86,8 @@ func TestUserCheckOwnerPassWhileViewing(t *testing.T) {
 		"verdict": "accepted", "user_check": true, "checks": completeReviewChecks(todoNow(s, todo.ID)),
 	})
 	a := askOf(s, todo.ID)
-	if got := todoNow(s, todo.ID); got.DoneAt != nil || got.Supervision.state(got) != reviewUserCheck || a == nil {
-		t.Fatalf("personal verification did not keep the task open: state=%s, done=%v, ask=%+v", got.Supervision.state(got), got.DoneAt, a)
+	if got := todoNow(s, todo.ID); got.DoneAt != nil || got.Supervision.StateOf(got) != todobook.ReviewUserCheck || a == nil {
+		t.Fatalf("personal verification did not keep the task open: state=%s, done=%v, ask=%+v", got.Supervision.StateOf(got), got.DoneAt, a)
 	}
 	if result, err := s.acceptTry(ctx, todo.ID, a.MessageID); err != nil || !result.taken {
 		t.Fatalf("owner Pass while viewing: %+v, %v", result, err)
@@ -104,9 +108,9 @@ func TestUserCheckCancellationClosesTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := todoNow(restarted, todo.ID)
-	if got.DoneAt == nil || got.DoneBy != db.DoneByCancelled || got.Supervision.state(got) != reviewCancelled || len(hub.retires()) != 0 {
+	if got.DoneAt == nil || got.DoneBy != db.DoneByCancelled || got.Supervision.StateOf(got) != todobook.ReviewCancelled || len(hub.retires()) != 0 {
 		t.Fatalf("cancellation did not close the task while keeping its Agent: done=%v, by=%s, state=%s, retires=%v",
-			got.DoneAt, got.DoneBy, got.Supervision.state(got), hub.retires())
+			got.DoneAt, got.DoneBy, got.Supervision.StateOf(got), hub.retires())
 	}
 	if result, err := restarted.acceptTry(ctx, todo.ID, a.MessageID); err != nil || result.taken {
 		t.Fatalf("old Pass was still usable after cancellation: %+v, %v", result, err)
@@ -122,7 +126,7 @@ func TestUserCheckFeedbackReturnsToTheSameAgent(t *testing.T) {
 		t.Fatal("feedback was not recognized")
 	}
 	got := todoNow(s, todo.ID)
-	if got.DoneAt != nil || got.Supervision.state(got) == "user_check" || got.ReopenedAt == nil {
+	if got.DoneAt != nil || got.Supervision.StateOf(got) == "user_check" || got.ReopenedAt == nil {
 		t.Fatalf("feedback did not return the open task to ongoing work: %+v", got)
 	}
 	if askOf(s, todo.ID) != nil {
@@ -152,7 +156,7 @@ func TestUserCheckChatFeedbackInvalidatesPass(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := todoNow(s, todo.ID)
-			if got.DoneAt != nil || got.Supervision.state(got) == reviewUserCheck || got.ReopenedAt == nil {
+			if got.DoneAt != nil || got.Supervision.StateOf(got) == todobook.ReviewUserCheck || got.ReopenedAt == nil {
 				t.Fatalf("chat feedback did not resume ongoing work: %+v", got)
 			}
 			if !direct {
@@ -174,7 +178,7 @@ func TestUserCheckOldUserPromptDoesNotInvalidatePass(t *testing.T) {
 	s, _, todo := acceptedForUserCheck(t)
 	a := askOf(s, todo.ID)
 	s.agentDecisionSpoke(context.Background(), SessionRef{MachineID: "box", SessionID: "s1"}, a.AskedAt.Add(-time.Second), "")
-	if got := todoNow(s, todo.ID); got.Supervision.state(got) != reviewUserCheck {
+	if got := todoNow(s, todo.ID); got.Supervision.StateOf(got) != todobook.ReviewUserCheck {
 		t.Fatalf("an old replayed user prompt cancelled personal verification: %+v", got)
 	}
 }
@@ -218,7 +222,7 @@ func TestUserCheckPersistsAcrossRestart(t *testing.T) {
 	if err := restarted.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := todoNow(restarted, todo.ID); got.Supervision.state(got) != "user_check" {
+	if got := todoNow(restarted, todo.ID); got.Supervision.StateOf(got) != "user_check" {
 		t.Fatalf("restart lost pending personal verification: %+v", got)
 	}
 	if result, err := restarted.acceptTry(ctx, todo.ID, ""); err != nil || !result.taken {
@@ -234,19 +238,13 @@ func TestUserCheckRecoversAStoredPassBeforeCompletion(t *testing.T) {
 	database := todoTestDB(t)
 	s, f, todo := acceptedForUserCheckOn(t, database)
 	// The process ended after persisting Pass but before completing the task.
-	s.accept.mu.Lock()
-	s.accept.asks[todo.ID].AcceptedAt = time.Now().UTC()
-	err := s.saveAcceptErrLocked(ctx)
-	s.accept.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.AcceptedAt = time.Now().UTC() })
 	restarted := newServiceOn(t, f, database)
 	restarted.verifySupervisedAsks(ctx)
 	if row, err := database.GetTodo(ctx, todo.ID); err != nil || row.DoneAt == nil || row.DoneBy != db.DoneByReview {
 		t.Fatalf("restart left a recorded owner Pass incomplete: %+v, %v", row, err)
 	}
-	if got := todoNow(restarted, todo.ID); got.Stage != "verify" || got.Supervision.state(got) != reviewAccepted {
+	if got := todoNow(restarted, todo.ID); got.Stage != "verify" || got.Supervision.StateOf(got) != todobook.ReviewAccepted {
 		t.Fatalf("recovered Pass was not verified: %+v", got)
 	}
 }
@@ -255,19 +253,13 @@ func TestUserCheckRecoversPassAfterCompletionBeforeVerification(t *testing.T) {
 	ctx := context.Background()
 	database := todoTestDB(t)
 	s, f, todo := acceptedForUserCheckOn(t, database)
-	s.accept.mu.Lock()
-	s.accept.asks[todo.ID].AcceptedAt = time.Now().UTC()
-	err := s.saveAcceptErrLocked(ctx)
-	s.accept.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.AcceptedAt = time.Now().UTC() })
 	if _, err := s.reviewDoneTodo(ctx, todo.ID, "Owner passed", true); err != nil {
 		t.Fatal(err)
 	}
 	restarted := newServiceOn(t, f, database)
 	restarted.verifySupervisedAsks(ctx)
-	if got := todoNow(restarted, todo.ID); got.DoneAt == nil || got.Stage != "verify" || got.Supervision.State != reviewAccepted {
+	if got := todoNow(restarted, todo.ID); got.DoneAt == nil || got.Stage != "verify" || got.Supervision.State != todobook.ReviewAccepted {
 		t.Fatalf("restart did not finish the verified stage: %+v", got)
 	}
 }
@@ -289,10 +281,10 @@ func TestUserCheckFailedCompletionLeavesPassRetryable(t *testing.T) {
 	store := &userCheckCloseFailure{DB: todoTestDB(t)}
 	s, _, todo := acceptedForUserCheckOn(t, overrideDB(store.DB, store))
 	store.fail = true
-	if result, err := s.acceptTry(ctx, todo.ID, ""); result.taken || !errors.Is(err, errAcceptStore) {
+	if result, err := s.acceptTry(ctx, todo.ID, ""); result.taken || !errors.Is(err, acceptance.ErrStore) {
 		t.Fatalf("failed completion was reported accepted: %+v, %v", result, err)
 	}
-	if got := todoNow(s, todo.ID); got.DoneAt != nil || got.Supervision.state(got) != "user_check" {
+	if got := todoNow(s, todo.ID); got.DoneAt != nil || got.Supervision.StateOf(got) != "user_check" {
 		t.Fatalf("failed Pass changed the task: %+v", got)
 	}
 	if a := askOf(s, todo.ID); a == nil || !a.AcceptedAt.IsZero() {
@@ -307,9 +299,9 @@ func TestUserCheckFailedCompletionLeavesPassRetryable(t *testing.T) {
 func TestUserCheckIsNotOverwrittenByAnotherJudgment(t *testing.T) {
 	ctx := context.Background()
 	s, _, todo := acceptedForUserCheck(t)
-	s.superviseJudged(ctx, todo, time.Now().Add(time.Hour), taskDoneCheck{Verdict: verdictDone}, nil)
-	s.superviseJudged(ctx, todo, time.Now().Add(time.Hour), taskDoneCheck{Verdict: verdictNotDone}, nil)
-	if got := todoNow(s, todo.ID); got.DoneAt != nil || got.Supervision.state(got) != "user_check" {
+	s.superviseJudged(ctx, todo, time.Now().Add(time.Hour), turns.TaskDoneCheck{Verdict: verdictDone}, nil)
+	s.superviseJudged(ctx, todo, time.Now().Add(time.Hour), turns.TaskDoneCheck{Verdict: verdictNotDone}, nil)
+	if got := todoNow(s, todo.ID); got.DoneAt != nil || got.Supervision.StateOf(got) != "user_check" {
 		t.Fatalf("a later automatic judgment settled personal verification: %+v", got)
 	}
 }
@@ -319,7 +311,7 @@ func TestUserCheckReworkInvalidatesTheOldPass(t *testing.T) {
 	a := askOf(s, todo.ID)
 	reviewTask(t, s, todo.ID, map[string]any{"verdict": "rework", "note": "Fix the spacing before another personal check."})
 	got := todoNow(s, todo.ID)
-	if got.DoneAt != nil || got.Supervision.state(got) != reviewRework {
+	if got.DoneAt != nil || got.Supervision.StateOf(got) != todobook.ReviewRework {
 		t.Fatalf("supervisor rework did not resume the task: %+v", got)
 	}
 	if result, err := s.acceptTry(context.Background(), todo.ID, a.MessageID); err != nil || result.taken {
@@ -338,7 +330,7 @@ func TestUserCheckReplacesAnEarlierDecision(t *testing.T) {
 	reviewTask(t, s, todo.ID, map[string]any{
 		"verdict": "accepted", "user_check": true, "checks": completeReviewChecks(todoNow(s, todo.ID)),
 	})
-	if a := askOf(s, todo.ID); a == nil || decideAsk(a) || a.Conclusion || !a.AcceptedAt.IsZero() {
+	if a := askOf(s, todo.ID); a == nil || a.IsDecision() || a.Conclusion || !a.AcceptedAt.IsZero() {
 		t.Fatalf("the earlier decision displaced personal verification: %+v", a)
 	}
 	if result, err := s.acceptTry(context.Background(), todo.ID, ""); err != nil || !result.taken || todoNow(s, todo.ID).DoneAt == nil {
@@ -377,7 +369,7 @@ func TestUserCheckFeedbackRoundPersistsAcrossRestart(t *testing.T) {
 			if result, err := restarted.acceptTry(ctx, todo.ID, a.MessageID); err != nil || result.taken {
 				t.Fatalf("old Pass still accepts rework after a restart: %+v, %v", result, err)
 			}
-			if got := todoNow(restarted, todo.ID); got.DoneAt != nil || got.Stage == "verify" || got.Supervision.state(got) == reviewUserCheck {
+			if got := todoNow(restarted, todo.ID); got.DoneAt != nil || got.Stage == "verify" || got.Supervision.StateOf(got) == todobook.ReviewUserCheck {
 				t.Fatalf("restarted feedback did not remain ongoing: %+v", got)
 			}
 		})

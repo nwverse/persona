@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -602,5 +604,655 @@ func TestDailyReminderWaitsForDueAndSendSuccess(t *testing.T) {
 	a.now = func() time.Time { return time.Date(2026, 11, 26, 12, 17, 0, 0, time.UTC) }
 	if err := a.tick(t.Context()); err != nil || len(sent) != 1 {
 		t.Fatalf("unexpected resend: len=%d err=%v", len(sent), err)
+	}
+}
+
+func TestComputeStatsSkippedCivilDateDoesNotLoop(t *testing.T) {
+	apia, err := time.LoadLocation("Pacific/Apia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pacific/Apia skipped 2011-12-30; stepping local AddDate(0,0,-1) from 2011-12-31
+	// returns 2011-12-31 again and previously looped forever.
+	now := time.Date(2011, 12, 31, 10, 0, 0, 0, apia)
+	st := emptyState()
+	st.Reviews = []Review{{Card: "c1", Rating: fsrs.Good, At: now.UTC()}}
+
+	got := computeStats(st, now, apia, 20)
+	if got.Streak != 1 || got.ReviewedToday != 1 || got.CorrectToday != 1 {
+		t.Fatalf("unexpected stats across skipped civil date: %+v", got)
+	}
+}
+
+func TestSchedulingNilLocationAndOutOfOrderReviews(t *testing.T) {
+	st := emptyState()
+	c1, _ := st.addCard("Q1", "A1", "T", Source{Kind: srcManual}, t0)
+	st.addCard("Q2", "A2", "T", Source{Kind: srcManual}, t0.Add(time.Second))
+	// Review from today appears before an out-of-order review from yesterday.
+	st.Reviews = []Review{
+		{Card: c1.ID, Rating: fsrs.Good, WasNew: true, At: t0},
+		{Card: "earlier", Rating: fsrs.Good, WasNew: true, At: t0.Add(-24 * time.Hour)},
+	}
+	if n := newStartedOn(st, t0, nil); n != 1 {
+		t.Fatalf("newStartedOn with out-of-order reviews and nil loc = %d, want 1", n)
+	}
+	if q := queue(st, t0, nil, 1); len(q) != 0 {
+		t.Fatalf("queue bypassed daily new-card cap: len=%d", len(q))
+	}
+	s := computeStats(st, t0, nil, 1)
+	if s.Streak != 2 || s.ReviewedToday != 1 {
+		t.Fatalf("computeStats with nil loc = %+v", s)
+	}
+	if w := cardWhen(c1, t0, nil); w == "" {
+		t.Fatal("empty cardWhen with nil loc")
+	}
+	// Zero-value scheduler and non-finite FSRS stability fail safely without panic or NaN score.
+	if pv := (scheduler{}).preview(c1, t0); len(pv) != 0 {
+		t.Fatalf("zero scheduler preview = %+v", pv)
+	}
+	if _, err := (scheduler{}).grade(&st, c1.ID, fsrs.Good, t0); err == nil {
+		t.Fatal("zero scheduler graded a card")
+	}
+	bad := &Card{
+		ID:   "bad",
+		FSRS: fsrs.Card{State: fsrs.Review, Stability: math.NaN(), Difficulty: math.NaN(), LastReview: t0.Add(-time.Hour)},
+	}
+	cs := scoreCard(newScheduler(0.9), bad, &tally{wrong: 2}, t0)
+	if cs.Score < 0 || cs.Score > 100 || cs.Mistakes != 2 {
+		t.Fatalf("scoreCard with NaN stability/difficulty = %+v", cs)
+	}
+}
+
+func TestConfigNormalizeNaNRetentionAndHashFlashTag(t *testing.T) {
+	c := config{Retention: math.NaN(), FlashTag: "  ###  "}
+	c.normalize()
+	if c.Retention != 0.9 || c.FlashTag != "flashcards" {
+		t.Fatalf("normalized config = %+v", c)
+	}
+	c2 := config{Retention: math.Inf(1), FlashTag: "#biology"}
+	c2.normalize()
+	if c2.Retention != 0.9 || c2.FlashTag != "biology" {
+		t.Fatalf("normalized config2 = %+v", c2)
+	}
+	if hasTag("plain note without tag", "") || hasTag("plain note without tag", "#") || hasTag("plain note without tag", "###") {
+		t.Fatal("empty or hash-only tag matched untagged note")
+	}
+	vault := t.TempDir()
+	if err := os.WriteFile(filepath.Join(vault, "private.md"), []byte("secret::value\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w := &nodeWorker{cfg: nodeConfig{Vault: vault, FlashTag: "#"}}
+	scan, err := w.vaultCards()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scan.Notes) != 0 {
+		t.Fatalf("hash-only flash_tag imported untagged notes: %+v", scan.Notes)
+	}
+}
+
+func TestKeepDraftsPreservesDraftsWhenDeckFull(t *testing.T) {
+	st := emptyState()
+	src := Source{Kind: srcManual, Ref: "bulk"}
+	for i := range maxCards {
+		id := fmt.Sprintf("c%05d", i)
+		st.Cards[id] = &Card{ID: id, Front: fmt.Sprintf("Q%d", i), Back: "A", Source: src, Created: t0}
+	}
+	dupID := cardID(src, "Q0")
+	st.Cards[dupID] = &Card{ID: dupID, Front: "Q0", Back: "A", Source: src, Created: t0}
+	delete(st.Cards, "c00000")
+	st.Drafts = []Draft{
+		{ID: dupID, Front: "Q0", Back: "A", Source: src, Created: t0},
+		{ID: cardID(src, "brand-new"), Front: "brand-new", Back: "answer", Source: src, Created: t0},
+	}
+	kept := st.keepDrafts(nil, t0)
+	if kept != 0 {
+		t.Fatalf("kept = %d at maxCards, want 0", kept)
+	}
+	if len(st.Drafts) != 1 || st.Drafts[0].Front != "brand-new" {
+		t.Fatalf("valid draft lost when deck full: %+v", st.Drafts)
+	}
+}
+
+func TestLoadStateRejectsCorruptNullEmptyIDOverCapAndSpecialFiles(t *testing.T) {
+	dir := t.TempDir()
+
+	for name, body := range map[string]string{
+		"null.json":       `null`,
+		"array.json":      `[]`,
+		"trailing.json":   `{"version":1,"cards":{}} {}`,
+		"negver.json":     `{"version":-1,"cards":{}}`,
+		"emptyid.json":    `{"version":1,"cards":{"":{"id":"","front":"Q","back":"A"}}}`,
+		"longid.json":     fmt.Sprintf(`{"version":1,"cards":{"%s":{"id":"%s","front":"Q","back":"A"}}}`, strings.Repeat("a", 65), strings.Repeat("a", 65)),
+		"trailing-b.json": `{"version":1,"cards":{}}}`,
+	} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadState(p); err == nil {
+			t.Fatalf("loadState accepted %s", name)
+		}
+	}
+
+	target := filepath.Join(dir, "real.json")
+	if err := os.WriteFile(target, []byte(`{"version":1,"cards":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(target, link); err == nil {
+		if _, err := loadState(link); err == nil {
+			t.Fatal("loadState followed a symlink")
+		}
+	}
+	fifo := filepath.Join(dir, "pipe.json")
+	if err := makeTestFIFO(fifo, 0o600); err == nil {
+		if _, err := loadState(fifo); err == nil {
+			t.Fatal("loadState opened a FIFO")
+		}
+	}
+
+	st := emptyState()
+	for i := range maxExercises + 4 {
+		id := fmt.Sprintf("e%03d", i)
+		st.Exercises[id] = &Exercise{
+			ID:       id,
+			Kind:     kindConcept,
+			Question: "Q",
+			Answer:   "A",
+			Hints:    []string{"h1"},
+			Served:   9,
+			Created:  t0.Add(time.Duration(i) * time.Second),
+		}
+	}
+	p := filepath.Join(dir, "study.json")
+	if err := saveState(p, st); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadState(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Exercises) != maxExercises {
+		t.Fatalf("loaded exercises = %d, want %d", len(loaded.Exercises), maxExercises)
+	}
+	for _, e := range loaded.Exercises {
+		if e.Served != 1 {
+			t.Fatalf("unclamped Served = %d", e.Served)
+		}
+	}
+}
+
+func TestNotionSecurityDepthTraversalAndURLGuards(t *testing.T) {
+	for _, bad := range []string{"", ".", "..", "../x", `a\b`, "a/b", "a%2fb", "a?x=1", "a#frag", "a\nb", "a b", strings.Repeat("a", 129)} {
+		if err := validNotionID(bad); err == nil {
+			t.Fatalf("validNotionID accepted %q", bad)
+		}
+	}
+
+	var pathsMu sync.Mutex
+	var requested []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pathsMu.Lock()
+		requested = append(requested, r.URL.Path)
+		pathsMu.Unlock()
+		switch r.URL.Path {
+		case "/pages/root":
+			fmt.Fprint(w, `{"id":"root","url":"https://www.notion.so/root","properties":{"Name":{"type":"title","title":[{"plain_text":"Root"}]}}}`)
+		case "/blocks/root/children":
+			fmt.Fprint(w, `{"results":[{"id":"..","type":"paragraph","has_children":true,"paragraph":{"rich_text":[{"plain_text":"bad"}]}},{"id":"tg1","type":"toggle","has_children":true,"toggle":{"rich_text":[{"plain_text":"Q1"}]}}],"has_more":false}`)
+		case "/blocks/tg1/children":
+			fmt.Fprint(w, `{"results":[{"id":"tg2","type":"toggle","has_children":true,"toggle":{"rich_text":[{"plain_text":"Q2"}]}}],"has_more":false}`)
+		case "/blocks/tg2/children":
+			fmt.Fprint(w, `{"results":[{"id":"tg3","type":"toggle","has_children":true,"toggle":{"rich_text":[{"plain_text":"Q3"}]}}],"has_more":false}`)
+		case "/blocks/tg3/children":
+			fmt.Fprint(w, `{"results":[{"id":"tg4","type":"toggle","has_children":true,"toggle":{"rich_text":[{"plain_text":"Q4"}]}}],"has_more":false}`)
+		case "/blocks/tg4/children":
+			fmt.Fprint(w, `{"results":[{"id":"p5","type":"paragraph","paragraph":{"rich_text":[{"plain_text":"too deep"}]}}],"has_more":false}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newNotion(srv.URL, "secret")
+	doc, err := c.read(t.Context(), "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(doc.Text, "too deep") {
+		t.Fatalf("nested toggle bypassed depth limit: %q", doc.Text)
+	}
+	for _, p := range requested {
+		if strings.Contains(p, "..") || p == "/blocks/tg4/children" {
+			t.Fatalf("unexpected request path %q (all: %v)", p, requested)
+		}
+	}
+
+	if newNotion("http://api.notion.com/v1", "secret").ready() {
+		t.Fatal("accepted non-loopback plain HTTP Notion endpoint")
+	}
+	if newNotion("https://user:pass@api.notion.com/v1", "secret").ready() {
+		t.Fatal("accepted credentialed Notion endpoint")
+	}
+	if newNotion(srv.URL, "secret\r\nX-Injected: 1").ready() {
+		t.Fatal("accepted CR/LF Notion token")
+	}
+
+	for _, badURL := range []string{
+		"https://www.notion.so/bad%ZZ",
+		"https://www.notion.so/a b",
+		"https://www.notion.so/a\nb",
+		"https://user:pass@www.notion.so/p",
+		"https://www.notion.so:8443/p",
+		"https://www.notion.so/" + strings.Repeat("a", wire.StringMost),
+		"http://www.notion.so/p",
+		"https://www.notion.so.evil.com/p",
+	} {
+		if got := safeURL(badURL, "www.notion.so", "notion.so"); got != "" {
+			t.Fatalf("safeURL accepted %q -> %q", badURL, got)
+		}
+	}
+	a := testApp(t, &fakeHub{}, defaults())
+	a.addDirect([]cardText{{Front: "Q", Back: "A"}}, Source{Kind: srcNotion, Title: "P", URL: "javascript:alert(1)"})
+	id := a.st.sortedCards()[0].ID
+	v := viewOf(t, a, pageState{Mode: modeCard, Card: id})
+	if strings.Contains(fmt.Sprint(v.Sections), "javascript:") {
+		t.Fatalf("unsafe card URL rendered: %+v", v.Sections)
+	}
+}
+
+func TestHubNotifierValidationAndSanitizedErrors(t *testing.T) {
+	if hubNotifier("ftp://hub.local", "tok", []string{"notify"}) != nil {
+		t.Fatal("accepted non-HTTP hub URL")
+	}
+	if hubNotifier("https://user:secret@hub.local", "tok", []string{"notify"}) != nil {
+		t.Fatal("accepted credentialed hub URL")
+	}
+	if hubNotifier("http://127.0.0.1:9999", "tok\r\nInject: 1", []string{"notify"}) != nil {
+		t.Fatal("accepted CR/LF hub token")
+	}
+	srv := httptest.NewServer(http.NotFoundHandler())
+	url := srv.URL
+	srv.Close()
+	fn := hubNotifier(url, "tok", []string{"notify"})
+	if fn == nil {
+		t.Fatal("valid hubNotifier returned nil")
+	}
+	err := fn(t.Context(), notice{Title: "t", Body: "b", ID: "id", Level: "active", UI: pageID})
+	if err == nil || strings.Contains(err.Error(), url) {
+		t.Fatalf("expected sanitized error without URL, got %v", err)
+	}
+	canceled, stop := context.WithCancel(t.Context())
+	stop()
+	if err := fn(canceled, notice{Title: "t", Body: "b"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled hubNotifier err = %v, want context.Canceled", err)
+	}
+}
+
+func TestNodeWorkerBoundsAndCancellation(t *testing.T) {
+	prog := nodeProgram()
+	if _, err := prog.Init(t.Context(), &ext.Init{InitializeParams: wire.InitializeParams{
+		Config: json.RawMessage(`{"obsidian_vault": 123}`),
+	}}, nil); err == nil {
+		t.Fatal("nodeProgram.Init accepted malformed config")
+	}
+
+	missingData := filepath.Join(t.TempDir(), "nested-data")
+	outside := filepath.Join(t.TempDir(), "secret.json")
+	if err := os.WriteFile(outside, []byte(`{"title":"Secret","cards":[{"front":"Q","back":"A"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &nodeWorker{
+		data: missingData,
+		look: func() string { return "/usr/local/bin/notebooklm" },
+		run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			dest := args[len(args)-1]
+			return nil, os.Symlink(outside, dest)
+		},
+	}
+	if _, err := w.nlmDownload(t.Context(), "nb_1", "art_1", "flashcards"); err == nil {
+		t.Fatal("nlmDownload followed a symlink")
+	}
+
+	w.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		dest := args[len(args)-1]
+		f, err := os.Create(dest)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		if err := f.Truncate(maxCLIOutput + 1024); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	if _, err := w.nlmDownload(t.Context(), "nb_1", "art_1", "flashcards"); err == nil {
+		t.Fatal("nlmDownload accepted oversized file")
+	}
+
+	vault := writeVault(t)
+	canceled, stop := context.WithCancel(t.Context())
+	stop()
+	w2 := &nodeWorker{cfg: nodeConfig{Vault: vault, Logseq: writeGraph(t)}}
+	for _, method := range []string{"vault_cards", "vault_notes", "vault_read", "logseq_cards", "logseq_pages", "logseq_read"} {
+		if _, err := w2.rpc(canceled, method, json.RawMessage(`{"path":"bio/cells.md"}`)); !errors.Is(err, context.Canceled) {
+			t.Fatalf("%s on canceled ctx = %v, want context.Canceled", method, err)
+		}
+	}
+}
+
+func TestToolsStrictDecodeAndSchemaBounds(t *testing.T) {
+	a := testApp(t, &fakeHub{}, defaults())
+	a.addDirect([]cardText{{Front: "Alpha", Back: "Beta"}}, Source{Kind: srcManual})
+
+	for _, bad := range []string{`{"query":"Alpha"}}`, `{"query":"Alpha"}]`, `{"query":"Alpha"} {}`, `[]`, `"Alpha"`, `123`} {
+		if _, err := a.callTool(t.Context(), "study_search", json.RawMessage(bad)); err == nil {
+			t.Fatalf("study_search accepted malformed JSON %q", bad)
+		}
+	}
+	for _, bad := range []string{`{}`, `{"query":""}`, `{"query":"   "}`, `{"query":"` + strings.Repeat("a", 201) + `"}`} {
+		if _, err := a.callTool(t.Context(), "study_search", json.RawMessage(bad)); err == nil {
+			t.Fatalf("study_search accepted invalid query %q", bad)
+		}
+	}
+	if out, err := a.callTool(t.Context(), "study_search", json.RawMessage(`{"query":"Alpha"}`)); err != nil || !strings.Contains(out, "Alpha") {
+		t.Fatalf("valid search failed: %q %v", out, err)
+	}
+
+	tooMany := make([]cardText, 21)
+	for i := range tooMany {
+		tooMany[i] = cardText{Front: fmt.Sprintf("Q%d", i), Back: "A"}
+	}
+	rawTooMany, _ := json.Marshal(makeArgs{Title: "T", Cards: tooMany})
+	if _, err := a.describeAction("study_make_cards", rawTooMany); err == nil {
+		t.Fatal("study_make_cards accepted 21 cards")
+	}
+	rawEmptyCard, _ := json.Marshal(makeArgs{Title: "T", Cards: []cardText{{Front: "  ", Back: "A"}}})
+	if _, err := a.describeAction("study_make_cards", rawEmptyCard); err == nil {
+		t.Fatal("study_make_cards accepted blank card front")
+	}
+	rawLongText, _ := json.Marshal(makeArgs{Title: "T", Text: strings.Repeat("x", maxMaterial+1)})
+	if _, err := a.describeAction("study_make_cards", rawLongText); err == nil {
+		t.Fatal("study_make_cards accepted text exceeding maxMaterial")
+	}
+	if canonicalJSON(nil) != "{}" || canonicalJSON(json.RawMessage(` null `)) != "{}" || canonicalJSON(json.RawMessage(` { } `)) != "{}" {
+		t.Fatalf("canonicalJSON mismatch: %q %q %q", canonicalJSON(nil), canonicalJSON(json.RawMessage(` null `)), canonicalJSON(json.RawMessage(` { } `)))
+	}
+}
+
+func TestNLMDownloadTempDirLifecycleAndPrivateDataDir(t *testing.T) {
+	payload := []byte(`{"title":"Cells","cards":[{"front":"ATP?","back":"Energy"}]}`)
+
+	// Empty or whitespace data dir uses os.MkdirTemp("", "nlm-") and cleans up on both success and failure.
+	for _, blank := range []string{"", "   "} {
+		var createdDir string
+		w := &nodeWorker{
+			data: blank,
+			look: func() string { return "/usr/local/bin/notebooklm" },
+			run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				dest := args[len(args)-1]
+				createdDir = filepath.Dir(dest)
+				if !strings.HasPrefix(filepath.Base(createdDir), "nlm-") {
+					return nil, fmt.Errorf("unexpected temp dir name %q", createdDir)
+				}
+				return nil, os.WriteFile(dest, payload, 0o600)
+			},
+		}
+		got, err := w.nlmDownload(t.Context(), "nb_1", "art_1", "flashcards")
+		if err != nil || len(got.Cards) != 1 || createdDir == "" {
+			t.Fatalf("blank data=%q: got=%+v err=%v dir=%q", blank, got, err, createdDir)
+		}
+		if _, err := os.Stat(createdDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("temp dir %q leaked after success: %v", createdDir, err)
+		}
+
+		createdDir = ""
+		w.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			createdDir = filepath.Dir(args[len(args)-1])
+			return nil, errors.New("cli failed")
+		}
+		if _, err := w.nlmDownload(t.Context(), "nb_1", "art_1", "flashcards"); err == nil {
+			t.Fatalf("blank data=%q: expected download error", blank)
+		}
+		if createdDir == "" {
+			t.Fatalf("blank data=%q: run hook not called", blank)
+		}
+		if _, err := os.Stat(createdDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("temp dir %q leaked after failure: %v", createdDir, err)
+		}
+	}
+
+	// Non-empty private data dir is created with 0700 perms and retains only the parent after cleanup.
+	privateBase := filepath.Join(t.TempDir(), "private", "study")
+	var subDir string
+	w := &nodeWorker{
+		data: " " + privateBase + string(filepath.Separator) + " ",
+		look: func() string { return "/usr/local/bin/notebooklm" },
+		run: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			dest := args[len(args)-1]
+			subDir = filepath.Dir(dest)
+			if filepath.Dir(subDir) != privateBase {
+				return nil, fmt.Errorf("temp dir %q not under private base %q", subDir, privateBase)
+			}
+			return nil, os.WriteFile(dest, payload, 0o600)
+		},
+	}
+	if _, err := w.nlmDownload(t.Context(), "nb_1", "art_1", "flashcards"); err != nil {
+		t.Fatalf("private data download failed: %v", err)
+	}
+	fi, err := os.Stat(privateBase)
+	if err != nil || !fi.IsDir() {
+		t.Fatalf("private data dir missing: %v", err)
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o700 {
+		t.Fatalf("private data dir perm = %#o, want 0700", fi.Mode().Perm())
+	}
+	if _, err := os.Stat(subDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("private temp subdir %q leaked: %v", subDir, err)
+	}
+
+	// A canceled context returns before creating directories or running the CLI.
+	canceledDir := filepath.Join(t.TempDir(), "never-created")
+	ran := false
+	wCancel := &nodeWorker{
+		data: canceledDir,
+		look: func() string { return "/usr/local/bin/notebooklm" },
+		run: func(context.Context, string, ...string) ([]byte, error) {
+			ran = true
+			return nil, nil
+		},
+	}
+	canceled, stop := context.WithCancel(t.Context())
+	stop()
+	if _, err := wCancel.nlmDownload(canceled, "nb_1", "art_1", "flashcards"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled nlmDownload err = %v, want context.Canceled", err)
+	}
+	if ran {
+		t.Fatal("canceled nlmDownload ran CLI")
+	}
+	if _, err := os.Stat(canceledDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("canceled nlmDownload created data dir: %v", err)
+	}
+
+	// A data path pointing to an existing regular file fails cleanly without invoking the CLI.
+	fileAsData := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(fileAsData, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wFile := &nodeWorker{
+		data: fileAsData,
+		look: func() string { return "/usr/local/bin/notebooklm" },
+		run: func(context.Context, string, ...string) ([]byte, error) {
+			t.Fatal("CLI should not run when data dir is a regular file")
+			return nil, nil
+		},
+	}
+	if _, err := wFile.nlmDownload(t.Context(), "nb_1", "art_1", "flashcards"); err == nil {
+		t.Fatal("nlmDownload succeeded with file as data dir")
+	}
+}
+
+func TestStateSizeLimitSymmetryAndCapacity(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "study.json")
+
+	s1 := emptyState()
+	c1, ok := s1.addCard("什么是 FSRS？", "自由间隔重复调度算法。", "记忆", Source{Kind: srcManual, Ref: "r1", Title: "笔记"}, t0)
+	if !ok || c1 == nil {
+		t.Fatal("failed to add initial card")
+	}
+	raw1, err := json.Marshal(s1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exact := len(raw1)
+
+	// Exact boundary succeeds on both save and load.
+	if err := saveStateWithLimit(path, s1, exact); err != nil {
+		t.Fatalf("saveStateWithLimit at exact boundary failed: %v", err)
+	}
+	loaded, err := loadStateWithLimit(path, exact)
+	if err != nil || len(loaded.Cards) != 1 || loaded.Cards[c1.ID] == nil {
+		t.Fatalf("loadStateWithLimit at exact boundary failed: err=%v cards=%d", err, len(loaded.Cards))
+	}
+
+	// One byte below the serialized size is rejected symmetrically on load and save.
+	if _, err := loadStateWithLimit(path, exact-1); !errors.Is(err, errStateTooLarge) {
+		t.Fatalf("loadStateWithLimit(exact-1) err = %v, want errStateTooLarge", err)
+	}
+	uncreated := filepath.Join(dir, "nested", "study.json")
+	if err := saveStateWithLimit(uncreated, s1, exact-1); !errors.Is(err, errStateTooLarge) {
+		t.Fatalf("saveStateWithLimit(exact-1) err = %v, want errStateTooLarge", err)
+	}
+	if _, err := os.Stat(filepath.Dir(uncreated)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("oversized save created parent directory: %v", err)
+	}
+
+	// Saving an oversized update fails before touching disk, preserving the previous readable state.
+	s2 := s1.clone()
+	if _, ok := s2.addCard("第二张卡片", "会超出 exact 字节上限的答案内容。", "记忆", Source{Kind: srcManual, Ref: "r2", Title: "笔记"}, t0.Add(time.Second)); !ok {
+		t.Fatal("failed to add second card")
+	}
+	if err := saveStateWithLimit(path, s2, exact); !errors.Is(err, errStateTooLarge) {
+		t.Fatalf("oversized save over existing file err = %v, want errStateTooLarge", err)
+	}
+	stillGood, err := loadStateWithLimit(path, exact)
+	if err != nil || len(stillGood.Cards) != 1 || stillGood.Cards[c1.ID] == nil {
+		t.Fatalf("previous valid state damaged after rejected oversized save: err=%v cards=%d", err, len(stillGood.Cards))
+	}
+
+	// Negative limits fail closed on both save and load.
+	if err := saveStateWithLimit(uncreated, s1, -1); !errors.Is(err, errStateTooLarge) {
+		t.Fatalf("saveStateWithLimit(-1) err = %v, want errStateTooLarge", err)
+	}
+	if _, err := loadStateWithLimit(path, -1); !errors.Is(err, errStateTooLarge) {
+		t.Fatalf("loadStateWithLimit(-1) err = %v, want errStateTooLarge", err)
+	}
+
+	// Real loadState rejects regular files larger than maxStateBytes without reading the entire file.
+	huge := filepath.Join(dir, "huge.json")
+	f, err := os.Create(huge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxStateBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadState(huge); !errors.Is(err, errStateTooLarge) {
+		t.Fatalf("loadState(maxStateBytes+1) err = %v, want errStateTooLarge", err)
+	}
+
+	// Capacity check: a full-capacity 20000-card CJK deck (600-rune front, 2000-rune back) plus full
+	// drafts, reviews, attempts, exercises, and guides exceeds the old 128 MiB cap yet fits under maxStateBytes.
+	fullCard := Card{
+		ID:        "0123456789abcdef",
+		Front:     strings.Repeat("问", maxFront),
+		Back:      strings.Repeat("答", maxBack),
+		Topic:     strings.Repeat("知", maxTopic),
+		Source:    Source{Kind: srcNotion, Ref: strings.Repeat("a", 128), Title: strings.Repeat("标", 120), URL: "https://www.notion.so/" + strings.Repeat("p", 128)},
+		Created:   t0,
+		Suspended: true,
+		FSRS:      fsrs.NewCard(t0),
+	}
+	cardJSON, err := json.Marshal(fullCard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	draftJSON, err := json.Marshal(Draft{
+		ID: fullCard.ID, Front: fullCard.Front, Back: fullCard.Back, Topic: fullCard.Topic, Source: fullCard.Source, Created: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewJSON, err := json.Marshal(Review{Card: fullCard.ID, Rating: fsrs.Good, At: t0, WasNew: true, Due: t0.Add(24 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attemptJSON, err := json.Marshal(Attempt{
+		Exercise: "0123456789abcdef", Card: fullCard.ID, Topic: fullCard.Topic, Kind: kindScenario,
+		Verdict: verdictPartial, Cause: "reasoning", Hints: maxHints, Rated: true, At: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exJSON, err := json.Marshal(Exercise{
+		ID: "0123456789abcdef", Card: fullCard.ID, Topic: fullCard.Topic, Kind: kindChoice,
+		Question:    strings.Repeat("题", maxQuestion),
+		Options:     []string{strings.Repeat("选", maxOption), strings.Repeat("选", maxOption), strings.Repeat("选", maxOption), strings.Repeat("选", maxOption), strings.Repeat("选", maxOption)},
+		Answer:      "A",
+		Accepted:    []string{strings.Repeat("可", maxOption), strings.Repeat("可", maxOption), strings.Repeat("可", maxOption), strings.Repeat("可", maxOption), strings.Repeat("可", maxOption)},
+		Hints:       []string{strings.Repeat("提", maxHint), strings.Repeat("提", maxHint), strings.Repeat("提", maxHint)},
+		Explanation: strings.Repeat("解", maxAnswerText),
+		Served:      maxHints,
+		Created:     t0,
+		Result: &Judgement{
+			Verdict: verdictWrong, Score: 40, Cause: "concept",
+			Diagnosis: strings.Repeat("诊", 300), Feedback: strings.Repeat("评", 800),
+			Answer: strings.Repeat("回", maxLearner), Hints: maxHints, Rated: "again", At: t0,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec := GuideSection{
+		Title:     strings.Repeat("节", maxSectionTitle),
+		Intuition: strings.Repeat("直", maxIntuition),
+		Analogy:   strings.Repeat("比", maxAnalogy),
+		KeyPoints: []string{strings.Repeat("要", maxKeyPoint), strings.Repeat("要", maxKeyPoint), strings.Repeat("要", maxKeyPoint), strings.Repeat("要", maxKeyPoint), strings.Repeat("要", maxKeyPoint)},
+		MicroCheck: MicroCheck{
+			Question: strings.Repeat("测", maxCheckText),
+			Answer:   strings.Repeat("答", maxCheckText),
+			Accepted: []string{strings.Repeat("可", 120), strings.Repeat("可", 120), strings.Repeat("可", 120), strings.Repeat("可", 120), strings.Repeat("可", 120), strings.Repeat("可", 120)},
+		},
+	}
+	guideJSON, err := json.Marshal(Guide{
+		ID: "0123456789abcdef", Topic: fullCard.Topic, Title: strings.Repeat("课", maxGuideTitle),
+		Source:   Source{Kind: srcGuide, Ref: strings.Repeat("引", 2*maxTopic), Title: strings.Repeat("标", maxGuideTitle+8)},
+		Sections: []GuideSection{sec, sec, sec, sec, sec, sec},
+		Key:      strings.Repeat("k", 64),
+		Created:  t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const mapEntryOverhead = 24 // JSON key, quotes, colon, comma
+	worstCaseCJK := int64(maxCards)*int64(len(cardJSON)+mapEntryOverhead) +
+		int64(maxDrafts)*int64(len(draftJSON)+1) +
+		int64(maxReviews)*int64(len(reviewJSON)+1) +
+		int64(maxAttempts)*int64(len(attemptJSON)+1) +
+		int64(maxExercises)*int64(len(exJSON)+mapEntryOverhead) +
+		int64(maxGuides)*int64(len(guideJSON)+mapEntryOverhead) + 1024
+
+	if worstCaseCJK <= 128<<20 {
+		t.Fatalf("anti-vacuity failed: worst-case CJK state %d bytes did not exceed legacy 128 MiB cap", worstCaseCJK)
+	}
+	if worstCaseCJK >= maxStateBytes {
+		t.Fatalf("worst-case full-capacity CJK state %d bytes exceeds maxStateBytes %d", worstCaseCJK, maxStateBytes)
 	}
 }

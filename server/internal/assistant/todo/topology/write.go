@@ -22,8 +22,15 @@ type Store interface {
 
 // Write keeps all mutations of one topology command in the same transaction.
 type Write struct {
-	tx pgx.Tx
-	at time.Time
+	tx       pgx.Tx
+	at       time.Time
+	personal db.PersonalTodoStore
+}
+
+// Personal makes Edit write through store, for a caller that knows the to-do it edits is personal. Nil changes nothing.
+func (w Write) Personal(store db.PersonalTodoStore) Write {
+	w.personal = store
+	return w
 }
 
 func Transact(ctx context.Context, store Store, at time.Time, apply func(Write) error) error {
@@ -112,6 +119,9 @@ func (w Write) Create(ctx context.Context, row db.TodoRow, repositories *reposit
 }
 
 func (w Write) Edit(ctx context.Context, id string, edit db.TodoEdit) (*db.TodoRow, error) {
+	if w.personal != nil {
+		return w.personal.EditPersonalTodoTx(ctx, w.tx, id, edit, w.at)
+	}
 	return db.EditTodoTx(ctx, w.tx, id, edit, w.at, statestore.Machine{})
 }
 
@@ -123,8 +133,8 @@ func (w Write) CloseMerged(ctx context.Context, source, target string) (*db.Todo
 	return db.CloseMergedTodoTx(ctx, w.tx, source, target, w.at, statestore.Machine{})
 }
 
-func (w Write) Transfer(ctx context.Context, prior db.TodoSupervisionRow, lead string) error {
-	changed, err := db.TransferTodoSupervisionTx(ctx, w.tx, prior, lead, w.at)
+func (w Write) Transfer(ctx context.Context, prior db.TodoSupervisionRow, lead, intent string) error {
+	changed, err := db.TransferTodoSupervisionTx(ctx, w.tx, prior, lead, w.at, intent)
 	if err == nil && !changed {
 		err = ErrChanged
 	}
@@ -168,6 +178,9 @@ func (w Write) TodoDetailsByID(ctx context.Context, ids []string) ([]db.TodoDeta
 
 // Require matching bindings before treating a title match as a retry.
 func CheckCreateRetry(ctx context.Context, list func(context.Context, string) ([]db.TodoBlockerRow, error), t, requested db.TodoRow, bindings *repository.CreateBindings, blockers []string) error {
+	if requested.Depth != "" && requested.Depth != t.Depth {
+		return fmt.Errorf("to-do %s already exists with a different depth; use todo_update", t.ID)
+	}
 	if requested.PartOf != "" && requested.PartOf != t.PartOf {
 		return fmt.Errorf("to-do %s already exists with a different part_of", t.ID)
 	}

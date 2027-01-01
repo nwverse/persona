@@ -3,6 +3,7 @@ package memrecall_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -79,7 +80,8 @@ func TestIsOwnerPrivateSpaceStrictDefaults(t *testing.T) {
 		{name: "owner explicit life space", in: memrecall.NewSpaceOwnership("life", "life").WithOwnerPersonal(true).WithSpaceKnown(true), want: true},
 		{name: "owner life space supervisor", in: memrecall.NewSpaceOwnership("life", "life").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"), want: true},
 		{name: "unclassified non-main space defaults false", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
-		{name: "direction leader outside life is false", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"), want: false},
+		{name: "owner leader outside work space is true", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"), want: true},
+		{name: "leader in named work space is false", in: memrecall.NewSpaceOwnership("team-alpha", "work").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"), want: false},
 		{name: "task worker is false", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("worker"), want: false},
 		{name: "work-scoped main session is false", in: ownerPrivate.WithWorkScope(true), want: false},
 		{name: "named work space is false", in: memrecall.NewSpaceOwnership("team-alpha", "work").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
@@ -96,7 +98,7 @@ func TestIsOwnerPrivateSpaceStrictDefaults(t *testing.T) {
 		{name: "outward session is false", in: ownerPrivate.WithOutward(true), want: false},
 		{name: "cross space is false", in: ownerPrivate.WithCrossSpace(true), want: false},
 		{name: "non-owner device is false", in: memrecall.NewSpaceOwnership("", "general").WithOwnerPersonal(false).WithSpaceKnown(true).WithRole("main"), want: false},
-		{name: "health space is false", in: memrecall.NewSpaceOwnership("health", "health").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
+		{name: "verified owner health space is true", in: memrecall.NewSpaceOwnership("health", "health").WithOwnerPersonal(true).WithSpaceKnown(true), want: true},
 		{name: "health space tagged life is false", in: memrecall.NewSpaceOwnership("health", "life").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
 		{name: "life space tagged health is false", in: memrecall.NewSpaceOwnership("life", "health").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
 		{name: "work domain on empty space is false", in: memrecall.NewSpaceOwnership("", "work").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main"), want: false},
@@ -141,15 +143,22 @@ func TestUnifiedRecallExplicitWorkDomainAndUnknownSpaceGuard(t *testing.T) {
 			wantPrivate: false,
 		},
 		{
-			name:        "project direction leader without space passes explicit work",
+			name:        "owner direction leader without space passes general and private true",
 			own:         memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"),
 			projects:    []string{"platform-core"},
-			wantDomain:  wire.MemoryBriefDomainWork,
-			wantPrivate: false,
+			wantDomain:  wire.MemoryBriefDomainGeneral,
+			wantPrivate: true,
 		},
 		{
-			name:        "project direction leader without bound project passes explicit work",
+			name:        "owner direction leader without bound project passes general and private true",
 			own:         memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"),
+			wantDomain:  wire.MemoryBriefDomainGeneral,
+			wantPrivate: true,
+		},
+		{
+			name:        "leader inside named work space passes explicit work and private false",
+			own:         memrecall.NewSpaceOwnership("workspace-alpha", "work").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"),
+			projects:    []string{"platform-core"},
 			wantDomain:  wire.MemoryBriefDomainWork,
 			wantPrivate: false,
 		},
@@ -206,11 +215,17 @@ func TestUnifiedRecallExplicitWorkDomainAndUnknownSpaceGuard(t *testing.T) {
 			wantPrivate: true,
 		},
 		{
-			name:        "verified owner life slug empty domain with projects stays life and private true",
+			name:        "unset exact life slug with projects defaults to work and private false",
 			own:         memrecall.NewSpaceOwnership("life", "").WithOwnerPersonal(true).WithSpaceKnown(true),
 			projects:    []string{"reading-list"},
-			wantDomain:  wire.MemoryBriefDomainLife,
-			wantPrivate: true,
+			wantDomain:  wire.MemoryBriefDomainWork,
+			wantPrivate: false,
+		},
+		{
+			name:        "unset life-space slug defaults to work and private false",
+			own:         memrecall.NewSpaceOwnership("life-space", "").WithOwnerPersonal(true).WithSpaceKnown(true),
+			wantDomain:  wire.MemoryBriefDomainWork,
+			wantPrivate: false,
 		},
 		{
 			name:        "verified owner personal domain with projects stays life and private true",
@@ -781,12 +796,40 @@ func TestUnifiedRecallSuppressLegacyMatrix(t *testing.T) {
 	})
 
 	t.Run("skipped non-recallable turns do not suppress legacy", func(t *testing.T) {
-		healthOwn := memrecall.NewSpaceOwnership("health", "health").WithOwnerPersonal(true).WithSpaceKnown(true)
+		mismatchOwn := memrecall.NewSpaceOwnership("health", "life").WithOwnerPersonal(true).WithSpaceKnown(true)
 		caller := &fakeRecallCaller{}
 		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(),
-			memrecall.NewUnifiedRecallInput(true, "sess-health", "Check clinic schedule", healthOwn), nil, nil)
+			memrecall.NewUnifiedRecallInput(true, "sess-mismatch", "Check clinic schedule", mismatchOwn), nil, nil)
 		if out.Called() || out.SuppressLegacy() || len(caller.snapshot()) != 0 {
-			t.Fatalf("health skip outcome = %+v, want called=false suppress=false calls=0", out)
+			t.Fatalf("mismatch skip outcome = %+v, want called=false suppress=false calls=0", out)
 		}
 	})
+}
+
+func TestUnsetLifeSlugWorkSpaceSameSpaceRecallNoSelfFiltering(t *testing.T) {
+	for _, slug := range []string{"life", "life-space"} {
+		t.Run("slug="+slug, func(t *testing.T) {
+			caller := &fakeRecallCaller{
+				handle: func(_ context.Context, _ string, p wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+					if p.Space != slug || p.Domain != wire.MemoryBriefDomainWork || p.CallerScene != wire.MemoryCallerSceneWorkSpace || p.IsOwnerPrivateSpace {
+						t.Fatalf("unexpected recall params: %+v", p)
+					}
+					return wire.MemoryRecallResult{
+						Items: []wire.MemoryRecallItem{
+							{ID: "own-work", Text: "Project checklist for this space.", Domain: wire.MemoryBriefDomainWork, OriginSpace: slug, Status: wire.MemoryRecallItemStatusActive, Kind: wire.MemoryRecallKindEntityFact},
+							{ID: "own-life", Text: "Personal life note.", Domain: wire.MemoryBriefDomainLife, OriginSpace: slug, Status: wire.MemoryRecallItemStatusActive, Kind: wire.MemoryRecallKindEntityFact},
+							{ID: "other-space", Text: "Other space personal note.", Domain: wire.MemoryBriefDomainWork, OriginSpace: "family-hub", Status: wire.MemoryRecallItemStatusActive, Kind: wire.MemoryRecallKindEntityFact},
+							{ID: "own-health", Text: "Clinic checkup note.", Domain: wire.MemoryBriefDomainHealth, OriginSpace: slug, Status: wire.MemoryRecallItemStatusActive, Kind: wire.MemoryRecallKindEntityFact},
+						},
+					}, nil
+				},
+			}
+			own := memrecall.NewSpaceOwnership(slug, "").WithOwnerPersonal(true).WithSpaceKnown(true)
+			out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(),
+				memrecall.NewUnifiedRecallInput(true, wire.MemoryBriefSessionID("sess-"+slug), "Review project checklist", own), nil, nil)
+			if !slices.Equal(out.ItemIDs(), []wire.MemoryRecallItemID{"own-work"}) {
+				t.Fatalf("ItemIDs = %v, want [own-work]", out.ItemIDs())
+			}
+		})
+	}
 }

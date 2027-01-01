@@ -570,7 +570,9 @@ enum HomeAgents {
         var rows: [HomeSnapshot.AgentRow] = []
         for r in needsYou where AgentsNeedsYou.counts(r, session: session, place: place) {
             let s = session(r.key)
-            rows.append(.init(id: r.key.machineID + "/" + r.key.sessionID, title: s?.displayTitle ?? r.cards.first?.title ?? "",
+            // A bot's card is not called by its session's title, which the server may keep from it (`BotChatName.asking`).
+            let title = r.cards.first?.botChatName(s) ?? s?.displayTitle ?? r.cards.first?.title ?? ""
+            rows.append(.init(id: r.key.machineID + "/" + r.key.sessionID, title: title,
                               state: .needsYou, kind: isTask(r.key) ? .assistant : .coding, machine: r.key.machineID,
                               place: machineName(r.key.machineID), since: r.since?.timeIntervalSince1970,
                               ask: r.cards.first?.title ?? InteractionKind.screen.title))
@@ -637,4 +639,3 @@ enum HomeInbox {
     }
 }
 #endif
-import PersonaWire

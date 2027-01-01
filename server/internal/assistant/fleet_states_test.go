@@ -3,16 +3,24 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,9 +31,7 @@ import (
 // The question and the turn have independent lifetimes. Exercise the inventory used by
 // both the assistant conversation snapshot and the published Agent lists.
 func TestPendingCardUnseenResult(t *testing.T) {
-	ft := newFleetTestNoStore(t)
 	at := time.Now().UTC()
-	ft.hold(proto.Interaction{ID: "question", MachineID: "m1", SessionID: "chat", Kind: proto.IxQuestion})
 	for _, tc := range []struct {
 		name, status, reply, failure string
 		archived                     bool
@@ -43,9 +49,12 @@ func TestPendingCardUnseenResult(t *testing.T) {
 		{"no reply", proto.StatusDone, "", "", false, time.Time{}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ft.s.fleet.mu.Lock()
-			ft.s.fleet.seen = map[[2]string]time.Time{{"m1", "chat"}: tc.seen}
-			ft.s.fleet.mu.Unlock()
+			ft := newFleetTest(t)
+			ft.hold(proto.Interaction{ID: "question", MachineID: "m1", SessionID: "chat", Kind: proto.IxQuestion})
+			if !tc.seen.IsZero() {
+				ft.st.seen[[2]string{"m1", "chat"}] = tc.seen
+			}
+			ft.s.fleet.list.LoadSeen(context.Background(), activityHost{ft.s})
 			raw := proto.Session{SessionID: "chat", Status: tc.status, Archived: tc.archived, UpdatedAt: at, LastText: tc.reply, TurnError: tc.failure}
 			row := ft.s.decorateInventory("m1", []proto.Session{raw}, false)[0]
 			data, err := json.Marshal(row)
@@ -115,18 +124,18 @@ func TestPublishedStateMarksIgnoreReads(t *testing.T) {
 			ft.d.setSessions(machine, stable)
 			s.publishListAtArchiveMark(machine)
 			first := ft.lastList(machine)
-			if marks := s.fleet.stateMarks.Len(); len(first) != len(stable) || marks != len(stable) {
-				t.Fatalf("first publish told %d rows and kept %d marks, want %d of each", len(first), marks, len(stable))
+			if len(first) != len(stable) {
+				t.Fatalf("first publish told %d rows, want %d", len(first), len(stable))
 			}
 			marks := make(map[string]fleetstate.Mark, len(stable))
 			for _, row := range stable {
-				mark, ok := s.fleet.stateMarks.Get(machine, row.SessionID)
+				mark, ok := s.fleet.list.Published(machine, row.SessionID)
 				if !ok {
 					t.Fatalf("first publish did not mark %s", row.SessionID)
 				}
 				marks[row.SessionID] = mark
 			}
-			s.fleet.hooked = map[[2]string]bool{{machine, "absent"}: true}
+			s.fleet.list.NoteHook(machine, "absent")
 			ft.d.setSessions(machine, []proto.Session{{SessionID: "changed", Status: proto.StatusWorking}, {SessionID: "new", Status: proto.StatusIdle}})
 			before := time.Now()
 			rows, err := tc.read(t, s)
@@ -146,12 +155,12 @@ func TestPublishedStateMarksIgnoreReads(t *testing.T) {
 				}
 			}
 			for id, want := range marks {
-				if got, ok := s.fleet.stateMarks.Get(machine, id); !ok || got != want {
+				if got, ok := s.fleet.list.Published(machine, id); !ok || got != want {
 					t.Errorf("read changed the published mark for %s: %+v, want %+v", id, got, want)
 				}
 			}
-			if s.fleet.stateMarks.Len() != len(marks) || !s.hasHooks(machine, stable[1]) {
-				t.Error("read changed the number of marks or lost a hook flag")
+			if !s.fleet.list.HasHooks(machine, stable[1]) {
+				t.Error("read lost a hook flag")
 			}
 			ft.d.setSessions(machine, stable)
 			again, known := s.publishListAtArchiveMark(machine)
@@ -179,8 +188,8 @@ func TestPublishedStateMarksTrackPublish(t *testing.T) {
 				t.Fatalf("first publish: %+v", first)
 			}
 			gone := [2]string{"mac", "gone"}
-			ft.s.fleet.hooked = map[[2]string]bool{gone: true}
-			if _, ok := ft.s.fleet.stateMarks.Get(gone[0], gone[1]); !ok {
+			ft.s.fleet.list.NoteHook(gone[0], gone[1])
+			if _, ok := ft.s.fleet.list.Published(gone[0], gone[1]); !ok {
 				t.Fatal("first publish did not mark gone")
 			}
 			ft.d.setSessions("mac", []proto.Session{{SessionID: "changed", Status: proto.StatusWorking}})
@@ -189,7 +198,7 @@ func TestPublishedStateMarksTrackPublish(t *testing.T) {
 			if len(latest) != 1 || latest[0].State != proto.StateWorking || !latest[0].StateSince.After(first[0].StateSince) {
 				t.Fatalf("state change after %v: %+v", first[0].StateSince, latest)
 			}
-			if _, ok := ft.s.fleet.stateMarks.Get(gone[0], gone[1]); ok || ft.s.hasHooks("mac", first[1]) {
+			if _, ok := ft.s.fleet.list.Published(gone[0], gone[1]); ok || ft.s.fleet.list.HasHooks("mac", first[1]) {
 				t.Fatal("publish kept a removed session's mark or hook flag")
 			}
 		})
@@ -213,26 +222,26 @@ func TestPublishedStateMarksKeepUnlistedOnIncompleteList(t *testing.T) {
 			ft := newFleetTestNoStore(t)
 			ft.d.setSessions("mac", full)
 			ft.s.publishListAtArchiveMark("mac")
-			ft.s.fleet.hooked = map[[2]string]bool{{"mac", "missing"}: true}
-			wantMissing, ok := ft.s.fleet.stateMarks.Get("mac", "missing")
+			ft.s.fleet.list.NoteHook("mac", "missing")
+			wantMissing, ok := ft.s.fleet.list.Published("mac", "missing")
 			mutate(ft.d, tc.apply)
 			ft.d.setSessions("mac", partial)
 			ft.s.publishListAtArchiveMark("mac")
-			if got, gok := ft.s.fleet.stateMarks.Get("mac", "changed"); !ok || !gok || got.State() != proto.StateWorking {
+			if got, gok := ft.s.fleet.list.Published("mac", "changed"); !ok || !gok || got.State() != proto.StateWorking {
 				t.Fatalf("listed session mark not updated during %s: %+v ok=%v", tc.name, got, gok)
 			}
-			if got, ok := ft.s.fleet.stateMarks.Get("mac", "missing"); !ok || got != wantMissing || !ft.s.hasHooks("mac", proto.Session{SessionID: "missing"}) {
+			if got, ok := ft.s.fleet.list.Published("mac", "missing"); !ok || got != wantMissing || !ft.s.fleet.list.HasHooks("mac", proto.Session{SessionID: "missing"}) {
 				t.Fatalf("incomplete publish during %s pruned unlisted session: mark=%+v ok=%v want=%+v", tc.name, got, ok, wantMissing)
 			}
 			mutate(ft.d, tc.clear)
 			ft.d.setSessions("mac", full)
 			ft.s.publishListAtArchiveMark("mac")
-			if got, ok := ft.s.fleet.stateMarks.Get("mac", "missing"); !ok || got != wantMissing {
+			if got, ok := ft.s.fleet.list.Published("mac", "missing"); !ok || got != wantMissing {
 				t.Fatalf("recovery reset unlisted session mark: got=%+v ok=%v want=%+v", got, ok, wantMissing)
 			}
 			ft.d.setSessions("mac", full[:1])
 			ft.s.publishListAtArchiveMark("mac")
-			if _, ok := ft.s.fleet.stateMarks.Get("mac", "missing"); ok || ft.s.hasHooks("mac", proto.Session{SessionID: "missing"}) {
+			if _, ok := ft.s.fleet.list.Published("mac", "missing"); ok || ft.s.fleet.list.HasHooks("mac", proto.Session{SessionID: "missing"}) {
 				t.Fatal("complete publish after recovery did not prune removed session")
 			}
 		})
@@ -241,23 +250,23 @@ func TestPublishedStateMarksKeepUnlistedOnIncompleteList(t *testing.T) {
 		ft := newFleetTestNoStore(t)
 		ft.d.setSessions("mac", full)
 		ft.s.publishListAtArchiveMark("mac")
-		want, ok := ft.s.fleet.stateMarks.Get("mac", "missing")
+		want, ok := ft.s.fleet.list.Published("mac", "missing")
 		mutate(ft.d, func(n *fleetNode) { n.incomplete = true })
 		ft.d.setSessions("mac", partial)
 		ft.s.devs = &toctouHeldDevs{ft.d, func() { mutate(ft.d, func(n *fleetNode) { n.incomplete, n.sessions = false, full }) }}
 		ft.s.publishListAtArchiveMark("mac")
-		if got, still := ft.s.fleet.stateMarks.Get("mac", "missing"); !ok || !still || got != want {
+		if got, still := ft.s.fleet.list.Published("mac", "missing"); !ok || !still || got != want {
 			t.Fatalf("stale incomplete snapshot pruned mark: got=%+v ok=%v want=%+v", got, still, want)
 		}
 	})
 	t.Run("logical_index_node_incomplete", func(t *testing.T) {
 		ft, _ := newLogicalIndexFleet(t, false)
 		ft.s.publishListAtArchiveMark("mac")
-		want, ok := ft.s.fleet.stateMarks.Get("mac", "offline")
+		want, ok := ft.s.fleet.list.Published("mac", "offline")
 		mutate(ft.d, func(n *fleetNode) { n.incomplete = true })
 		ft.d.setSessions("mac", partial)
 		ft.s.publishListAtArchiveMark("mac")
-		if got, still := ft.s.fleet.stateMarks.Get("mac", "offline"); !ok || !still || got != want {
+		if got, still := ft.s.fleet.list.Published("mac", "offline"); !ok || !still || got != want {
 			t.Fatalf("logical index incomplete publish pruned mark: got=%+v ok=%v want=%+v", got, still, want)
 		}
 	})
@@ -280,27 +289,75 @@ func TestWaitKeyUsesPublishedStateMarks(t *testing.T) {
 	s := newFleetTestNoStore(t).s
 	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	row := proto.Session{MachineID: "mac", SessionID: "run", State: proto.StateNeedsYou, StateSince: at.Add(time.Second)}
-	if got := s.waitKey("mac", "run", row); got != "" {
+	if got := schedule.WaitKey(cardWaits{s}, s.fleetOn(), "mac", "run", row); got != "" {
 		t.Fatalf("unpublished wait got key %q", got)
 	}
-	s.fleet.interactions = map[string]*pending{"card": {ix: proto.Interaction{MachineID: "mac", SessionID: "run"}}}
-	if got := s.waitKey("mac", "run", row); got != "run|card" {
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "card", MachineID: "mac", SessionID: "run"}})
+	if got := schedule.WaitKey(cardWaits{s}, s.fleetOn(), "mac", "run", row); got != "run|card" {
 		t.Fatalf("wait on an unpublished card got key %q, want run|card", got)
 	}
-	delete(s.fleet.interactions, "card")
-	s.fillStateMarks("mac", []proto.Session{{SessionID: "run", State: proto.StateWorking}}, at, fleetstate.FillPublishComplete())
-	if got := s.waitKey("mac", "run", row); got != "" {
+	s.fleet.cards.TakeID("card")
+	s.fleet.list.FillStateMarks("mac", []proto.Session{{SessionID: "run", State: proto.StateWorking}}, at, fleetstate.FillPublishComplete(), s.logf)
+	if got := schedule.WaitKey(cardWaits{s}, s.fleetOn(), "mac", "run", row); got != "" {
 		t.Fatalf("wait read ahead of the published state got key %q", got)
 	}
-	s.fillStateMarks("mac", []proto.Session{row}, at.Add(time.Minute), fleetstate.FillPublishComplete())
+	s.fleet.list.FillStateMarks("mac", []proto.Session{row}, at.Add(time.Minute), fleetstate.FillPublishComplete(), s.logf)
 	want := "run|" + row.State + "@" + at.Add(time.Minute).Format(time.RFC3339Nano)
-	if got := s.waitKey("old-mac", "run", row); got != want {
+	if got := schedule.WaitKey(cardWaits{s}, s.fleetOn(), "old-mac", "run", row); got != want {
 		t.Fatalf("published wait got key %q, want %q", got, want)
 	}
 	legacy := &Service{}
 	want = "run|" + row.State + "@" + row.StateSince.Format(time.RFC3339Nano)
-	if got := legacy.waitKey("mac", "run", row); got != want {
+	if got := schedule.WaitKey(cardWaits{legacy}, legacy.fleetOn(), "mac", "run", row); got != want {
 		t.Fatalf("hub wait got key %q, want %q", got, want)
+	}
+}
+
+// One card as the readers outside the card files see it, asked for by the machine's former name.
+func TestCardReadersOutsideTheCardFiles(t *testing.T) {
+	ft := newFleetTestNoStore(t)
+	s := ft.s
+	s.devs = &logicalAbsorbedDevices{&aliasDevs{fleetDevs: ft.d, alias: map[string]string{"old-mac": "mac"}}}
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		p    cardbooktest.Card
+		node bool   // a Codex terminal's, which its node lists
+		want string // held for the review, open at the close, shown, among the questions, with no route, the manager's own
+	}{
+		"open":              {cardbooktest.Card{}, false, "true true 1 0 true 0 false"},
+		"claimed":           {cardbooktest.Card{Claimed: true}, false, "false true 0 0 false 0 false"},
+		"prepared, waiting": {cardbooktest.Card{Prepared: cardbook.NewRetained(t.Context(), approvalops.Operation{}, nil, at)}, false, "true true 1 1 true 0 false"},
+		"native question":   {cardbooktest.Card{Ix: proto.Interaction{Kind: proto.IxQuestion, ToolName: "request_user_input"}}, true, "true true 1 0 true 0 false"},
+		"with a supervisor": {cardbooktest.Card{Route: cardbooktest.HeldBy("t1", "", nil, nil, time.Now())}, false, "true true 0 0 false 0 false"},
+		"the manager's":     {cardbooktest.Card{Ix: proto.Interaction{Kind: proto.IxQuestion, ToolName: "persona_triage"}}, false, "true true 1 0 true 1 true"},
+	} {
+		ix := &tc.p.Ix
+		ix.ID, ix.MachineID, ix.SessionID, ix.CreatedAt, ix.Kind = "ix", "mac", "run", at, cmp.Or(ix.Kind, proto.IxPermission)
+		s.fleet.cards.TakeID("ix")
+		var p *cardbook.Card
+		if tc.node {
+			p = cardbooktest.PendNode(&s.fleet.cards, *ix, s.answerNodeCard)
+		} else {
+			p = pendCard(s, tc.p)
+		}
+		_, unrouted := s.pendingUnroutedIx("ix")
+		n, only := cardWaits{s}.ManagerCardsOf("mac", "run")
+		if got := fmt.Sprint(s.hasPendingSessionInteraction("old-mac", "run"), s.taskCloseInteractionPending("old-mac", "run"), len(s.pendingInteractionsForSession("mac", "run")), len(s.pendingQuestions()), unrouted, n, only); got != tc.want {
+			t.Errorf("%s: %s, want %s", name, got, tc.want)
+		}
+		before, _ := s.fleet.cards.View("ix")
+		var wg sync.WaitGroup
+		wg.Go(func() { pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix", CreatedAt: at.Add(1)}}) })
+		wg.Go(func() { _, _ = s.fleet.cards.ViewsOf("run"), s.hasPendingCardOn(map[string]bool{"mac": true}) })
+		wg.Wait()
+		if again, _ := s.fleet.cards.View("ix"); s.fleet.cards.IsCurrent(p) || before.Ix().CreatedAt.Equal(again.Ix().CreatedAt) || again.Claimed() || again.HasPrepared() || again.Routed() {
+			t.Errorf("%s: the card raised again under its id reads as the one before", name)
+		}
+	}
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix", MachineID: "mac", SessionID: "run", Kind: proto.IxQuestion, ToolName: "persona_triage"}})
+	s.questions.m = map[string]*question{"q": {ix: proto.Interaction{SessionID: "run"}}, "other": {ix: proto.Interaction{SessionID: "far", MachineID: "pc"}}}
+	if n, only := (cardWaits{s}).ManagerCardsOf("old-mac", "run"); n != 0 || !only || !s.questions.OwnQuestionOut("mac", "run") || s.questions.OwnQuestionOut("mac", "far") {
+		t.Error("the fleet's cards name their machine exactly; a question of the conversation's own may name none")
 	}
 }
 
@@ -347,7 +404,7 @@ func TestSnapshotPartsTheFleetReads(t *testing.T) {
 
 func TestFleetKeepSnapshotPartialDoesNotSkipSeed(t *testing.T) {
 	ctx, ft := t.Context(), newFleetTest(t)
-	if err := ft.st.PutSetting(ctx, originsKey, map[string]*convOrigin{"conv-1": {MachineID: "mac", Origin: OriginUser}}); err != nil {
+	if err := ft.st.PutSetting(ctx, origins.Key, map[string]any{"conv-1": map[string]any{"machine_id": "mac", "origin": conversationhistory.OriginUser}}); err != nil {
 		t.Fatal(err)
 	}
 	s := ft.s
@@ -356,7 +413,7 @@ func TestFleetKeepSnapshotPartialDoesNotSkipSeed(t *testing.T) {
 		t.Fatal("the initial partial snapshot did not stay provisional")
 	}
 	s.viewConversations(withRequestDevices(ctx, Device{ID: "mac"}), Settings{MachineID: "mac"}, false, "")
-	if got := s.fleet.rep.sessions["conv-1"]; got.Origin != OriginUser || !s.fleet.rep.seedComplete || s.fleet.rep.sessions["provisional"].SessionID == "" {
+	if got := s.fleet.rep.sessions["conv-1"]; got.Origin != conversationhistory.OriginUser || !s.fleet.rep.seedComplete || s.fleet.rep.sessions["provisional"].SessionID == "" {
 		t.Fatalf("seed after partial snapshot kept no provisional view or missed the book: complete=%t view=%+v", s.fleet.rep.seedComplete, got)
 	}
 }
@@ -379,9 +436,7 @@ func TestDecorateInventoryPreservesNodeBlockedStatus(t *testing.T) {
 	}
 
 	// Simulate the session already being in StateNeedsYou for 20s while ActivityAt advances.
-	s.fleet.mu.Lock()
-	s.fleet.stateMarks.Set("m1", "s1", proto.StateNeedsYou, time.Now().Add(-20*time.Second))
-	s.fleet.mu.Unlock()
+	s.fleet.list.FillStateMarks("m1", []proto.Session{{SessionID: "s1", State: proto.StateNeedsYou}}, time.Now().Add(-20*time.Second), fleetstate.FillPublish(), nil)
 
 	for pass := 1; pass <= 2; pass++ {
 		out := s.decorateInventory("m1", []proto.Session{makeRaw(proto.StatusBlocked, time.Now().Add(-time.Second))}, true)

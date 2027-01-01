@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -88,17 +87,23 @@ func TestInterruptWithOnlyBackgroundWorkSaysSo(t *testing.T) {
 	}
 }
 
-// The words exist in every language, and are not another language's (a missing key falls back).
-func TestTurnOverBackgroundWords(t *testing.T) {
-	seen := map[string]i18n.Lang{}
-	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		got := i18n.T(l, "rpc-errors."+proto.CodeTurnOverBackground)
-		if got == "" || strings.Contains(got, "rpc-errors.") {
-			t.Errorf("%s: no words: %q", l, got)
+func backgroundTaskIDs(tasks []proto.BackgroundTask) []proto.BackgroundTaskID {
+	var out []proto.BackgroundTaskID
+	for _, t := range tasks {
+		out = append(out, t.ID)
+	}
+	return out
+}
+
+func wantIDs(t *testing.T, what string, tasks []proto.BackgroundTask, want ...proto.BackgroundTaskID) {
+	t.Helper()
+	got := backgroundTaskIDs(tasks)
+	if len(got) != len(want) {
+		t.Fatalf("%s: %v, want %v", what, got, want)
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Fatalf("%s: %v, want %v", what, got, want)
 		}
-		if other, dup := seen[got]; dup {
-			t.Errorf("%s says the same as %s: a missing translation", l, other)
-		}
-		seen[got] = l
 	}
 }

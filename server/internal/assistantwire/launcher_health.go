@@ -60,6 +60,8 @@ const (
 	LauncherErrorUpstream LauncherErrorKind = "upstream"
 	// LauncherErrorNotInTerminal: a start's new terminal tab could not run the launcher.
 	LauncherErrorNotInTerminal LauncherErrorKind = "not_in_terminal"
+	// LauncherErrorTerminalReview: a launcher needs a person to review or confirm something in its own terminal.
+	LauncherErrorTerminalReview LauncherErrorKind = "terminal_review"
 )
 
 // Valid reports whether k is empty or one of the error classes.
@@ -67,7 +69,7 @@ func (k LauncherErrorKind) Valid() bool {
 	switch k {
 	case "", LauncherErrorOnboarding, LauncherErrorModelRoute, LauncherErrorAuth, LauncherErrorNotLoggedIn,
 		LauncherErrorCLIOutdated, LauncherErrorTimeout, LauncherErrorOther, LauncherErrorUsageLimit, LauncherErrorUpstream,
-		LauncherErrorNotInTerminal:
+		LauncherErrorNotInTerminal, LauncherErrorTerminalReview:
 		return true
 	}
 	return false
@@ -79,15 +81,18 @@ type LauncherErrorText string
 // EndpointHealth is one protocol endpoint's latest health on a computer, for a channel that serves several protocols:
 // an entry of a launcher health record's endpoints.
 type EndpointHealth struct {
-	Protocol  proto.WireProtocol  `json:"protocol"`
-	Runtime   string              `json:"runtime,omitempty"`
-	Launcher  string              `json:"launcher,omitempty"`
-	State     LauncherHealthState `json:"state"`
-	Kind      LauncherErrorKind   `json:"kind,omitempty"`
-	Error     LauncherErrorText   `json:"error,omitempty"`
-	Model     string              `json:"model,omitempty"`
-	Millis    int                 `json:"millis,omitempty"`
-	CheckedAt time.Time           `json:"checked_at"`
+	Protocol proto.WireProtocol  `json:"protocol"`
+	Runtime  string              `json:"runtime,omitempty"`
+	Launcher string              `json:"launcher,omitempty"`
+	State    LauncherHealthState `json:"state"`
+	Kind     LauncherErrorKind   `json:"kind,omitempty"`
+	Error    LauncherErrorText   `json:"error,omitempty"`
+	Model    string              `json:"model,omitempty"`
+	// LimitModels are the concrete Antigravity model keys (model:<id>) for this endpoint's usage-limit failure.
+	// A missing/empty list means the endpoint's quota evidence is account-wide or unattributed.
+	LimitModels []string  `json:"limit_models,omitempty"`
+	Millis      int       `json:"millis,omitempty"`
+	CheckedAt   time.Time `json:"checked_at"`
 }
 
 // ModelCapacityCooldown is one active short-lived per-model capacity or transient

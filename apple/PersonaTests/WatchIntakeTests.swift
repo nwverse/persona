@@ -1,9 +1,11 @@
 import Foundation
+import os
 import SwiftUI
 import Testing
 import WidgetKit
 import UIKit
 import PersonaWire
+import PersonaExtensionWire
 @testable import Persona
 
 @MainActor struct WatchIntakeTests {
@@ -182,6 +184,87 @@ import PersonaWire
         #expect(WatchIntakeReading.Portion(today: 0, goal: 0).fraction == 0)
     }
 
+    @Test(arguments: ["enabled", "disabled", "expired", "otherDay", "otherZone", "pastMidnight", "wrongUnit", "badScale",
+                      "negative", "negativeGoal", "missingGoal", "malformed", "unavailable", "denied", "legacy", "absent"])
+    func proteinUsesOnlyAnAlignedSnapshotOrAnExplicitLegacyFallback(_ scenario: String) async throws {
+        let (root, surfaces, cache) = try stores()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var auth = credential
+        auth.capabilities = ["modules", "module.health", "quick_actions"] + (scenario == "absent" ? [] : ["health_intake"])
+        try surfaces.replaceCredentials(["": auth])
+        let water = ExtensionShortcutPlace(extension: "health", id: "water_today", title: "Water",
+                                           quick: .init(inputKind: .none, audience: .answer, sources: ["watch"]))
+        let protein = ExtensionShortcutPlace(extension: "health", id: "protein_today", title: "Protein",
+                                             quick: .init(inputKind: .none, audience: .answer,
+                                                          sources: scenario == "denied" ? ["shortcut"] : ["watch"]))
+        let catalog = ["absent", "legacy"].contains(scenario) ? [water] : [water, protein]
+        let paths = OSAllocatedUnfairLock(initialState: [String]())
+        let dayEnd = now.addingTimeInterval(12 * 3600)
+        let entry = await WatchIntakeTimeline.load(group: nil, surfaces: surfaces, cache: cache, transport: { request in
+            let url = try #require(request.url)
+            paths.withLock { $0.append(url.lastPathComponent) }
+            let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch url.lastPathComponent {
+            case "shortcuts":
+                return (try JSONEncoder().encode(ExtensionShortcutPlaces(shortcuts: catalog)), http)
+            case "intake":
+                return await response(request, water: 999)
+            default:
+                break
+            }
+            let requestBody = try JSONDecoder().decode(ExtensionShortcutRequest.self, from: #require(request.httpBody))
+            #expect(requestBody.quick?.mode == ExtensionQuickMode.snapshot)
+            let isProtein = url.lastPathComponent == "protein_today"
+            if isProtein && scenario == "unavailable" {
+                return (Data(), HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!)
+            }
+            let metric = ExtensionQuickMetric(id: .init("protein_today"), value: scenario == "negative" ? -1 : 4275,
+                                              scale: scenario == "badScale" ? 9 : 2,
+                                              goal: scenario == "missingGoal" ? nil : (scenario == "negativeGoal" ? -1 : 6500),
+                                              unit: scenario == "wrongUnit" ? "ml" : "g")
+            let waterMetric = ExtensionQuickMetric(id: .init("water_today"), value: 7500, scale: 1, goal: 20000, unit: "ml")
+            let lifetime: TimeInterval = switch scenario {
+            case "expired": 0
+            case "pastMidnight": 86400
+            default: 60
+            }
+            let expiry = now.addingTimeInterval(isProtein ? lifetime : 300)
+            let boundary = isProtein && scenario == "otherDay" ? dayEnd.addingTimeInterval(86400) : dayEnd
+            let formatter = ISO8601DateFormatter()
+            let snapshot = ExtensionQuickSnapshot(
+                observedAt: formatter.string(from: now), validUntil: formatter.string(from: expiry),
+                dayEnd: formatter.string(from: boundary), timezone: isProtein && scenario == "otherZone" ? "Asia/Tokyo" : "UTC",
+                metrics: isProtein ? (scenario == "disabled" ? [] : [metric]) : [waterMetric])
+            let encoded = try JSONEncoder().encode(ExtensionShortcutResult(quick: .init(snapshot: snapshot)))
+            if isProtein && scenario == "malformed" {
+                let invalid = String(decoding: encoded, as: UTF8.self).replacingOccurrences(of: "4275", with: "null")
+                return (Data(invalid.utf8), http)
+            }
+            return (encoded, http)
+        }, now: now)
+        let reading = try #require(entry.reading)
+        #expect(reading.water == .init(today: 750, goal: 2000))
+        #expect(reading.validUntil == now.addingTimeInterval(300))
+        let calls = paths.withLock { $0 }
+        #expect(calls.filter { $0 == "intake" }.count == (scenario == "legacy" ? 1 : 0))
+        #expect(calls.contains("protein_today") == !["legacy", "absent", "denied"].contains(scenario))
+        switch scenario {
+        case "enabled":
+            #expect(reading.protein == .init(today: 42.75, goal: 65))
+            let expired = WatchIntakeTimeline.timeline(entry).entries[1]
+            #expect(expired.date == now.addingTimeInterval(60))
+            #expect(expired.reading?.portion(.protein, at: expired.date) == nil)
+            #expect(expired.reading?.portion(.water, at: expired.date)?.today == 750)
+        case "legacy":
+            #expect(reading.protein == .init(today: 32.5, goal: 60))
+        default:
+            #expect(reading.protein == nil)
+            #expect(reading.contains(.protein) == (scenario != "disabled"))
+        }
+        let cached = await WatchIntakeTimeline.cached(group: nil, surfaces: surfaces, cache: cache, now: now)
+        #expect(cached.reading == reading)
+    }
+
     @Test func quickSnapshotIsScopedAndExpiresWithoutFabricatingANewZeroDay() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -191,7 +274,7 @@ import PersonaWire
         quickCredential.capabilities = ["modules", "module.health", "quick_actions"]
         try surfaces.replaceCredentials(["": quickCredential])
         let place = ExtensionShortcutPlace(extension: "health", id: "water_today", title: "Today",
-                                           quick: .init(inputKind: "none", audience: "answer", sources: ["watch", "shortcut"]))
+                                           quick: .init(inputKind: .none, audience: .answer, sources: ["watch", "shortcut"]))
         let validUntil = now.addingTimeInterval(300)
         let dayEnd = now.addingTimeInterval(3600)
         let transport: ExtensionSurfaceClient.Transport = { request in
@@ -208,7 +291,7 @@ import PersonaWire
                 observedAt: ISO8601DateFormatter().string(from: now),
                 validUntil: ISO8601DateFormatter().string(from: validUntil),
                 dayEnd: ISO8601DateFormatter().string(from: dayEnd), timezone: "UTC",
-                metrics: [.init(id: "water_today", value: 7500, scale: 1, goal: 20000, unit: "ml")],
+                metrics: [.init(id: .init("water_today"), value: 7500, scale: 1, goal: 20000, unit: "ml")],
                 options: [])
             return (try JSONEncoder().encode(ExtensionShortcutResult(quick: .init(snapshot: snapshot))), response)
         }
@@ -243,7 +326,7 @@ import PersonaWire
         quickCredential.capabilities = ["modules", "module.health", "quick_actions"]
         try surfaces.replaceCredentials(["": quickCredential])
         let place = ExtensionShortcutPlace(extension: "health", id: "water_today", title: "Today",
-                                           quick: .init(inputKind: "none", audience: "answer", sources: ["watch"]))
+                                           quick: .init(inputKind: .none, audience: .answer, sources: ["watch"]))
         let success: ExtensionSurfaceClient.Transport = { request in
             let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             if request.url?.path.hasSuffix("/shortcuts") == true {
@@ -253,7 +336,7 @@ import PersonaWire
                 observedAt: ISO8601DateFormatter().string(from: now),
                 validUntil: ISO8601DateFormatter().string(from: now.addingTimeInterval(300)),
                 dayEnd: ISO8601DateFormatter().string(from: now.addingTimeInterval(3600)), timezone: "UTC",
-                metrics: [.init(id: "water_today", value: 7500, scale: 1, goal: 20000, unit: "ml")], options: [])
+                metrics: [.init(id: .init("water_today"), value: 7500, scale: 1, goal: 20000, unit: "ml")], options: [])
             return (try JSONEncoder().encode(ExtensionShortcutResult(quick: .init(snapshot: snapshot))), response)
         }
         let original = await WatchIntakeTimeline.load(group: nil, surfaces: surfaces, cache: cache,

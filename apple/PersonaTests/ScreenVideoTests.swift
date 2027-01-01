@@ -4,6 +4,7 @@ import Foundation
 import PersonaScreenKit
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The live screen's video channel on the phone (#3954): the caps it asks for, how long it waits to try again, the words
 /// it falls back with, decoding the mock's fixture (scripts/mock/screen_video/fixture.bin, make_fixture.sh), the stream
@@ -414,14 +415,39 @@ struct ScreenVideoTests {
         link.want(nil)
     }
 
-    /// ⋯ › Quality needs this app's side of the tiers too (#6396): a release can pair a helper with tiers and an app
-    /// without them, and then nothing is offered. This app has them.
-    @Test func qualityAlsoWaitsForThisAppsTiers() {
-        #expect(ScreenTiers.appSupported, "the iPhone's tier policy is in (#6396)")
+    /// ⋯ › Quality is offered whenever the Mac's helper advertises `tiers` (#6396); this app's tier policy is always on.
+    @Test func qualityDependsOnHelperTiersSupport() {
         #expect(ScreenTiers.offered(helperHasTiers: true))
-        #expect(!ScreenTiers.offered(helperHasTiers: true, appSupported: false))
-        #expect(ScreenTiers.offered(helperHasTiers: true, appSupported: true))
-        #expect(!ScreenTiers.offered(helperHasTiers: false, appSupported: true))
+        #expect(!ScreenTiers.offered(helperHasTiers: false))
+    }
+
+    /// Direct screen routes and UDP video are shipped unconditionally and follow the Settings automatic-route switch
+    /// (`ScreenRoutePrefs.automatic`, default on).
+    @Test func screenRoutesAndUDPFollowAutomaticPreference() {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: ScreenRoutePrefs.automaticKey)
+        defer {
+            if let previous {
+                defaults.set(previous, forKey: ScreenRoutePrefs.automaticKey)
+            } else {
+                defaults.removeObject(forKey: ScreenRoutePrefs.automaticKey)
+            }
+        }
+
+        defaults.removeObject(forKey: ScreenRoutePrefs.automaticKey)
+        #expect(ScreenRoutePrefs.automatic)
+        #expect(ScreenRoutes.enabled)
+        #expect(ScreenRoutes.udpEnabled)
+
+        defaults.set(false, forKey: ScreenRoutePrefs.automaticKey)
+        #expect(!ScreenRoutePrefs.automatic)
+        #expect(!ScreenRoutes.enabled)
+        #expect(!ScreenRoutes.udpEnabled)
+
+        defaults.set(true, forKey: ScreenRoutePrefs.automaticKey)
+        #expect(ScreenRoutePrefs.automatic)
+        #expect(ScreenRoutes.enabled)
+        #expect(ScreenRoutes.udpEnabled)
     }
 
     /// A helper with tiers (#6396): its hello starts the policy, whose first tier goes to the helper as an update

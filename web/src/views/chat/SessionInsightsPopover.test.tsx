@@ -12,6 +12,7 @@ import type { Item, Session } from "../../lib/types";
 import enLocale from "../../i18n/locales/en/chat-sessioninsights.json";
 import jaLocale from "../../i18n/locales/ja/chat-sessioninsights.json";
 import zhHansLocale from "../../i18n/locales/zh-Hans/chat-sessioninsights.json";
+import { INSPECTOR_COLORS } from "./ContextInspector";
 import { ContextMeter } from "./ContextMeter";
 import { SessionInsightsPopover } from "./SessionInsightsPopover";
 
@@ -756,6 +757,7 @@ describe("progressive context inspector", () => {
     await act(async () => host.querySelector<HTMLButtonElement>("button")!.click());
     await waitForPopover();
     await click('[data-breakdown-segment="turns_and_outputs"]');
+    await click('[data-inspector-top] > button');
     await click('[data-inspector-top] [data-inspector-segment="tool"]');
     const payload = document.querySelector<HTMLElement>("[data-inspector-payload]")!;
     expect(payload.querySelector("pre")!.textContent!.length).toBeLessThanOrEqual(6000);
@@ -777,6 +779,7 @@ describe("progressive context inspector", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     await mount(<SessionInsightsPopover anchor={{ current: host }} session={baseSession} items={visible} onClose={onClose} />);
     await click('[data-inspector-group="turns_and_outputs"] > button');
+    await click('[data-inspector-top] > button');
     await click('[data-inspector-top] [data-inspector-segment="tool"]');
     expect(document.querySelector("[data-inspector-payload] button")).toBeNull();
   });
@@ -873,19 +876,24 @@ describe("context inspector review regressions", () => {
     expect(tree.textContent).not.toContain("Prior channel prompt");
     expect(tree.textContent).not.toContain("old_tool");
 
-    // Duplicate AGENTS.md rows show distinct inline scope tags.
-    const ruleTags = [...inspector.querySelectorAll('[data-inspector-group="system_and_rules"] [data-inspector-row-tag]')].map(el => el.textContent);
-    expect(ruleTags).toContain(t("chat-sessioninsights.inspector_scope_global"));
-    expect(ruleTags).toContain(t("chat-sessioninsights.inspector_scope_assistant"));
+    // Distinct single-line names replace repeated scope headings and tags.
+    const ruleGroup = inspector.querySelector('[data-inspector-group="system_and_rules"]')!;
+    const rules = [...ruleGroup.querySelectorAll('[data-inspector-segment="system"]')].map(el => el.textContent);
+    expect(rules).toHaveLength(2);
+    expect(rules[0]).toContain(t("chat-sessioninsights.inspector_rules_global"));
+    expect(rules[1]).toContain(t("chat-sessioninsights.inspector_rules_assistant"));
+    expect(ruleGroup.textContent).not.toContain("AGENTS.md");
+    expect(ruleGroup.querySelector("[data-inspector-row-tag]")).toBeNull();
 
     // Rules render inside the Markdown container instead of a plain raw <pre>.
     const reader = inspector.querySelector("[data-inspector-payload]")!;
     expect(reader.querySelector("[data-inspector-markdown]")).not.toBeNull();
     expect(reader.textContent).toContain("Global Guidance");
+    expect(reader.textContent).toContain("AGENTS.md");
 
     // Runtime handoff + live snapshot show distinct semantic titles and clean chips without raw XML clutter.
     const injGroup = inspector.querySelector('[data-inspector-group="injections"]')!;
-    expect(injGroup.textContent).toContain("Conversation continuity");
+    expect(injGroup.textContent).toContain(t("chat-sessioninsights.inspector_inj_handoff"));
     expect(injGroup.textContent).toContain(t("chat-sessioninsights.inspector_inj_snapshot"));
     const snapshotBtn = [...injGroup.querySelectorAll<HTMLButtonElement>('[data-inspector-segment]')].find(btn => btn.textContent?.includes(t("chat-sessioninsights.inspector_inj_snapshot")))!;
     await act(async () => snapshotBtn.click());
@@ -895,6 +903,10 @@ describe("context inspector review regressions", () => {
 
     // Tool call pretty-prints JSON cleanly.
     await act(async () => inspector.querySelector<HTMLButtonElement>('[data-inspector-group="turns_and_outputs"] > button')!.click());
+    const replies = inspector.querySelector<HTMLButtonElement>("[data-inspector-turn] button[aria-expanded]")!;
+    expect(replies.getAttribute("aria-expanded")).toBe("false");
+    expect(inspector.querySelector('[data-inspector-turn] [data-inspector-segment="tool"]')).toBeNull();
+    await act(async () => replies.click());
     const toolBtn = inspector.querySelector<HTMLButtonElement>('[data-inspector-group="turns_and_outputs"] [data-inspector-segment="tool"]')!;
     await act(async () => toolBtn.click());
     const jsonPre = inspector.querySelector<HTMLPreElement>('[data-inspector-payload] pre[data-inspector-json="true"]');
@@ -913,7 +925,7 @@ describe("context inspector review regressions", () => {
     const orderTexts = [...orderList.querySelectorAll<HTMLButtonElement>("[data-inspector-segment]")].map(b => b.textContent ?? "");
     const ruleIdx = orderTexts.findIndex(text => text.includes("AGENTS.md"));
     const mcpIdx = orderTexts.findIndex(text => text.includes("persona"));
-    const handoffIdx = orderTexts.findIndex(text => text.includes("Conversation continuity"));
+    const handoffIdx = orderTexts.findIndex(text => text.includes(t("chat-sessioninsights.inspector_inj_handoff")));
     const questionIdx = orderTexts.findIndex(text => text.includes("Active Codex question"));
     expect(ruleIdx).toBeGreaterThanOrEqual(0);
     expect(ruleIdx).toBeLessThan(mcpIdx);
@@ -1298,5 +1310,79 @@ describe("Issue #37790 context clarity, unattributed gray segment, hints, and i1
     } finally {
       await initI18n(prev);
     }
+  });
+
+  it("shows the unattributed legend row before Send order, applies warning color at high usage, and gives every split bucket a distinct semantic token", async () => {
+    const splitKeys = ["system_and_rules", "skills", "tools_and_mcp", "injections", "conversation", "tool_outputs"] as const;
+    const colors = splitKeys.map((k) => INSPECTOR_COLORS[k]);
+    expect(new Set(colors).size).toBe(splitKeys.length);
+    expect(INSPECTOR_COLORS.system_and_rules).not.toBe(INSPECTOR_COLORS.conversation);
+    for (const color of colors) {
+      expect(color).not.toMatch(/#[0-9a-f]{3,8}/i);
+    }
+
+    const anchor = { current: host };
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          agent: "agy",
+          context_tokens: 489_000,
+          context_window: 500_000,
+          context_breakdown: {
+            source: "estimated",
+            system_and_rules: 40_000,
+            tools_and_mcp: 30_000,
+            conversation: 120_000,
+            tool_outputs: 200_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-insights-expand]")!.click());
+    const inspector = document.querySelector("[data-context-inspector]")!;
+    const usage = inspector.querySelector<HTMLElement>("[data-inspector-usage]")!;
+    expect(usage.textContent).toContain("489K / 500K (98%)");
+    expect(usage.className).toContain("text-orange");
+
+    const unattributedRow = inspector.querySelector<HTMLElement>("[data-inspector-unattributed-row]")!;
+    const orderGroup = inspector.querySelector<HTMLElement>("[data-inspector-order-group]")!;
+    expect(unattributedRow).not.toBeNull();
+    expect(unattributedRow.tagName).toBe("DIV");
+    expect(unattributedRow.querySelector("button")).toBeNull();
+    expect(unattributedRow.querySelector(".bg-ink-3")).not.toBeNull();
+    expect(unattributedRow.getAttribute("title")).toBe(t("chat-sessioninsights.breakdown_unattributed_hint"));
+    expect(unattributedRow.textContent).toContain(t("chat-sessioninsights.breakdown_unattributed"));
+    expect(unattributedRow.textContent).toContain("99K");
+    expect(unattributedRow.compareDocumentPosition(orderGroup) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // When all tokens are attributed and usage is in the ok tier, omit the unattributed row and keep text-ink.
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={{
+          ...baseSession,
+          context_tokens: 100_000,
+          context_window: 500_000,
+          context_breakdown: {
+            source: "exact",
+            system_and_rules: 20_000,
+            tools_and_mcp: 10_000,
+            conversation: 30_000,
+            tool_outputs: 40_000,
+          },
+        }}
+        items={sampleItems}
+        onClose={() => {}}
+      />,
+    );
+    const okInspector = document.querySelector("[data-context-inspector]")!;
+    const okUsage = okInspector.querySelector<HTMLElement>("[data-inspector-usage]")!;
+    expect(okUsage.className).toContain("text-ink");
+    expect(okUsage.className).not.toContain("text-orange");
+    expect(okInspector.querySelector("[data-inspector-unattributed-row]")).toBeNull();
   });
 });

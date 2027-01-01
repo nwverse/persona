@@ -3,8 +3,14 @@ package persona.core.contracts.api
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.generated.MemoryDreamStatus
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -15,6 +21,11 @@ import kotlinx.serialization.json.put
 interface AssistantManagement {
     /** Actions bound to one assistant, even if the page's selection changes; null names the default assistant. */
     fun forManager(manager: String?): AssistantManagement = this
+
+    /** Preserve history reads when a manager is resolved through a routed or grouped client. */
+    val usageHistory: UsageHistoryApi? get() = this as? UsageHistoryApi
+    suspend fun agentHighlights(): List<HighlightSection> = throw UnsupportedOperationException()
+    suspend fun knowledgeOverview(): KnowledgeOverview = throw UnsupportedOperationException()
 
     suspend fun warm()
     /**
@@ -88,6 +99,13 @@ interface AssistantManagement {
      */
     suspend fun submitConversationSwitch(session: SessionKey, request: ConversationSwitchRequest): Unit =
         throw UnsupportedOperationException("Conversation switch unavailable")
+    /**
+     * Clears a direction conversation's context in place (`POST /api/v1/assistant/conversations/{id}/clear`,
+     * hub feature `assistant_direction_clear`). Returns [DirectionClearAnswer.Receipt] on 200/202 and
+     * [DirectionClearAnswer.Refused] on 409 refusals (including two-step `segment_confirmation_required`).
+     */
+    suspend fun clearDirection(session: SessionKey, request: DirectionClearRequest): DirectionClearAnswer =
+        throw UnsupportedOperationException("Direction clear unavailable")
     suspend fun endConversation(session: SessionKey)
     /**
      * Compacts an assistant conversation's context now (POST /api/v1/assistant/conversations/{id}/compact, hub feature
@@ -268,6 +286,20 @@ interface AssistantManagement {
     /** The owner's memory organization history. Older hubs and restricted pairings return null. */
     suspend fun memoryDreams(): MemoryDreamStatus? = null
     suspend fun undoMemoryDream(id: String): MemoryDreamStatus = throw UnsupportedOperationException("Memory organization history unavailable")
+    /**
+     * Pending memory organization suggestions (`GET /api/v1/assistant/memory/dreams/proposals`). Null when the hub or
+     * pairing does not offer suggestions (404, 403, 405 or an older transport): the settings page hides the section.
+     */
+    suspend fun memoryDreamProposals(): MemoryDreamProposalsResponse? = null
+    /**
+     * Approves one pending suggestion (`POST /api/v1/assistant/memory/dreams/proposals/{id}/approve`). Null when the
+     * route is unavailable (404 or 405). Throws [MemoryDreamProposalConflictException] on 409 so the caller rereads
+     * the authoritative list without replaying the decision, [MemoryDreamProposalDeniedException] on 422, and
+     * [MemoryDreamProposalForbiddenException] on 403.
+     */
+    suspend fun approveMemoryDreamProposal(id: String): MemoryDreamProposalDecisionResponse? = null
+    /** Rejects one pending suggestion (`POST /api/v1/assistant/memory/dreams/proposals/{id}/reject`). */
+    suspend fun rejectMemoryDreamProposal(id: String): MemoryDreamProposalDecisionResponse? = null
     suspend fun editMemory(name: String, edit: MemoryEdit): MemoryFile = throw UnsupportedOperationException("Memory editing unavailable")
     suspend fun deleteMemory(name: String)
     /**
@@ -708,6 +740,8 @@ data class ScheduledTask(
     @SerialName("last_phase") val lastPhase: String? = null,
     /** Read-only timestamp of [lastPhase] during an unresolved run; preferred over [lastRun] when present. */
     @SerialName("last_phase_at") val lastPhaseAt: String? = null,
+    /** Read-only upcoming instants from the scheduler. A single nextRun is used on older peers. */
+    @SerialName("next_runs") val nextRuns: List<String> = emptyList(),
 ) {
     val pushesOnlyAsked: Boolean get() = push == PUSH_ASKED
 
@@ -966,7 +1000,256 @@ data class ConversationSwitchState(
     val enabled: Boolean = false,
     val epoch: Long = 0,
     @SerialName("supervision_required") val supervisionRequired: Boolean = false,
+    @SerialName("direction_clear") val directionClear: Boolean = false,
 )
+
+/**
+ * Turn-scoped direction clear request (`POST /api/v1/assistant/conversations/{id}/clear`,
+ * hub feature `assistant_direction_clear`). Preserved across retries after an uncertain transport failure so the
+ * hub handles replays idempotently.
+ */
+@Serializable
+data class DirectionClearRequest(
+    @SerialName("machine_id") val machineId: String,
+    @SerialName("operation_id") val operationId: String,
+    @SerialName("expected_epoch") val expectedEpoch: Long,
+    @SerialName("confirmation_token") val confirmationToken: String? = null,
+)
+
+/** Durable switch lifecycle phase reported by a direction clear receipt (`assistantwire.DirectionClearPhase`). */
+@Serializable(with = DirectionClearPhaseSerializer::class)
+sealed interface DirectionClearPhase {
+    val raw: String
+
+    data object Preparing : DirectionClearPhase { override val raw: String = "preparing" }
+    data object Prepared : DirectionClearPhase { override val raw: String = "prepared" }
+    data object Active : DirectionClearPhase { override val raw: String = "active" }
+    data object Accepted : DirectionClearPhase { override val raw: String = "accepted" }
+    data object Rejected : DirectionClearPhase { override val raw: String = "rejected" }
+    data object InDoubt : DirectionClearPhase { override val raw: String = "in_doubt" }
+
+    /** A phase value this client does not know, preserved with its exact wire string. */
+    data class Unknown(override val raw: String) : DirectionClearPhase
+
+    companion object {
+        val ALL: List<DirectionClearPhase> = listOf(Preparing, Prepared, Active, Accepted, Rejected, InDoubt)
+
+        fun of(raw: String): DirectionClearPhase = when (raw) {
+            "preparing" -> Preparing
+            "prepared" -> Prepared
+            "active" -> Active
+            "accepted" -> Accepted
+            "rejected" -> Rejected
+            "in_doubt" -> InDoubt
+            else -> Unknown(raw)
+        }
+    }
+}
+
+object DirectionClearPhaseSerializer : KSerializer<DirectionClearPhase> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("persona.core.contracts.api.DirectionClearPhase", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): DirectionClearPhase = DirectionClearPhase.of(decoder.decodeString())
+
+    override fun serialize(encoder: Encoder, value: DirectionClearPhase) = encoder.encodeString(value.raw)
+}
+
+/** Observed physical session status reported by the node in a direction clear refusal (`assistantwire.DirectionClearTurnStatus`). */
+@Serializable(with = DirectionClearTurnStatusSerializer::class)
+sealed interface DirectionClearTurnStatus {
+    val raw: String
+
+    data object Idle : DirectionClearTurnStatus { override val raw: String = "idle" }
+    data object Working : DirectionClearTurnStatus { override val raw: String = "working" }
+    data object Blocked : DirectionClearTurnStatus { override val raw: String = "blocked" }
+    data object Done : DirectionClearTurnStatus { override val raw: String = "done" }
+    data object Interrupted : DirectionClearTurnStatus { override val raw: String = "interrupted" }
+    data object Offline : DirectionClearTurnStatus { override val raw: String = "offline" }
+
+    /** A status value this client does not know, preserved with its exact wire string. */
+    data class Unknown(override val raw: String) : DirectionClearTurnStatus
+
+    companion object {
+        val ALL: List<DirectionClearTurnStatus> = listOf(Idle, Working, Blocked, Done, Interrupted, Offline)
+
+        fun of(raw: String): DirectionClearTurnStatus = when (raw) {
+            "idle" -> Idle
+            "working" -> Working
+            "blocked" -> Blocked
+            "done" -> Done
+            "interrupted" -> Interrupted
+            "offline" -> Offline
+            else -> Unknown(raw)
+        }
+    }
+}
+
+object DirectionClearTurnStatusSerializer : KSerializer<DirectionClearTurnStatus> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("persona.core.contracts.api.DirectionClearTurnStatus", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): DirectionClearTurnStatus = DirectionClearTurnStatus.of(decoder.decodeString())
+
+    override fun serialize(encoder: Encoder, value: DirectionClearTurnStatus) = encoder.encodeString(value.raw)
+}
+
+/** Structured turn-level refusal reason reported inside [DirectionClearTurn] (`assistantwire.SegmentTurnRefusal`). */
+@Serializable(with = DirectionClearTurnReasonSerializer::class)
+sealed interface DirectionClearTurnReason {
+    val raw: String
+
+    data object TurnChanged : DirectionClearTurnReason { override val raw: String = "segment_turn_changed" }
+    data object TurnUnverified : DirectionClearTurnReason { override val raw: String = "segment_turn_unverified" }
+    data object ConfirmationExpired : DirectionClearTurnReason { override val raw: String = "segment_confirmation_expired" }
+    data object InteractionPending : DirectionClearTurnReason { override val raw: String = "segment_interaction_pending" }
+    data object BackgroundWork : DirectionClearTurnReason { override val raw: String = "segment_background_work" }
+    data object Busy : DirectionClearTurnReason { override val raw: String = "busy" }
+    data object InterruptUnconfirmed : DirectionClearTurnReason { override val raw: String = "segment_interrupt_unconfirmed" }
+
+    /** A reason value this client does not know, preserved with its exact wire string. */
+    data class Unknown(override val raw: String) : DirectionClearTurnReason
+
+    companion object {
+        val ALL: List<DirectionClearTurnReason> = listOf(
+            TurnChanged,
+            TurnUnverified,
+            ConfirmationExpired,
+            InteractionPending,
+            BackgroundWork,
+            Busy,
+            InterruptUnconfirmed,
+        )
+
+        fun of(raw: String): DirectionClearTurnReason = when (raw) {
+            "segment_turn_changed" -> TurnChanged
+            "segment_turn_unverified" -> TurnUnverified
+            "segment_confirmation_expired" -> ConfirmationExpired
+            "segment_interaction_pending" -> InteractionPending
+            "segment_background_work" -> BackgroundWork
+            "busy" -> Busy
+            "segment_interrupt_unconfirmed" -> InterruptUnconfirmed
+            else -> Unknown(raw)
+        }
+    }
+}
+
+object DirectionClearTurnReasonSerializer : KSerializer<DirectionClearTurnReason> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("persona.core.contracts.api.DirectionClearTurnReason", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): DirectionClearTurnReason = DirectionClearTurnReason.of(decoder.decodeString())
+
+    override fun serialize(encoder: Encoder, value: DirectionClearTurnReason) = encoder.encodeString(value.raw)
+}
+
+/** Closed set of HTTP 409 refusal codes returned by `POST /api/v1/assistant/conversations/{id}/clear`. */
+@Serializable(with = DirectionClearRefusalCodeSerializer::class)
+sealed interface DirectionClearRefusalCode {
+    val raw: String
+
+    data object ConfirmationRequired : DirectionClearRefusalCode { override val raw: String = "segment_confirmation_required" }
+    data object ConfirmationExpired : DirectionClearRefusalCode { override val raw: String = "segment_confirmation_expired" }
+    data object TurnChanged : DirectionClearRefusalCode { override val raw: String = "segment_turn_changed" }
+    data object TurnUnverified : DirectionClearRefusalCode { override val raw: String = "segment_turn_unverified" }
+    data object InteractionPending : DirectionClearRefusalCode { override val raw: String = "segment_interaction_pending" }
+    data object BackgroundWork : DirectionClearRefusalCode { override val raw: String = "segment_background_work" }
+    data object Busy : DirectionClearRefusalCode { override val raw: String = "busy" }
+    data object InterruptUnconfirmed : DirectionClearRefusalCode { override val raw: String = "segment_interrupt_unconfirmed" }
+    data object EpochChanged : DirectionClearRefusalCode { override val raw: String = "segment_clear_epoch_changed" }
+    data object Unsupported : DirectionClearRefusalCode { override val raw: String = "segment_clear_unsupported" }
+    data object Ineligible : DirectionClearRefusalCode { override val raw: String = "segment_clear_ineligible" }
+    data object Unavailable : DirectionClearRefusalCode { override val raw: String = "segment_clear_unavailable" }
+    data object NotLoggedIn : DirectionClearRefusalCode { override val raw: String = "segment_clear_not_logged_in" }
+
+    /** A refusal code from a newer hub this client does not know, preserved with its exact wire string. */
+    data class Unknown(override val raw: String) : DirectionClearRefusalCode
+
+    companion object {
+        val ALL: List<DirectionClearRefusalCode> = listOf(
+            ConfirmationRequired,
+            ConfirmationExpired,
+            TurnChanged,
+            TurnUnverified,
+            InteractionPending,
+            BackgroundWork,
+            Busy,
+            InterruptUnconfirmed,
+            EpochChanged,
+            Unsupported,
+            Ineligible,
+            Unavailable,
+            NotLoggedIn,
+        )
+
+        fun of(raw: String): DirectionClearRefusalCode = when (raw) {
+            "segment_confirmation_required" -> ConfirmationRequired
+            "segment_confirmation_expired" -> ConfirmationExpired
+            "segment_turn_changed" -> TurnChanged
+            "segment_turn_unverified" -> TurnUnverified
+            "segment_interaction_pending" -> InteractionPending
+            "segment_background_work" -> BackgroundWork
+            "busy" -> Busy
+            "segment_interrupt_unconfirmed" -> InterruptUnconfirmed
+            "segment_clear_epoch_changed" -> EpochChanged
+            "segment_clear_unsupported" -> Unsupported
+            "segment_clear_ineligible" -> Ineligible
+            "segment_clear_unavailable" -> Unavailable
+            "segment_clear_not_logged_in" -> NotLoggedIn
+            else -> Unknown(raw)
+        }
+    }
+}
+
+object DirectionClearRefusalCodeSerializer : KSerializer<DirectionClearRefusalCode> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("persona.core.contracts.api.DirectionClearRefusalCode", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): DirectionClearRefusalCode = DirectionClearRefusalCode.of(decoder.decodeString())
+
+    override fun serialize(encoder: Encoder, value: DirectionClearRefusalCode) = encoder.encodeString(value.raw)
+}
+
+/** Current physical turn state reported by the node in a direction clear refusal. */
+@Serializable
+data class DirectionClearTurn(
+    val status: DirectionClearTurnStatus = DirectionClearTurnStatus.Unknown(""),
+    @SerialName("turn_id") val turnId: String = "",
+    @SerialName("expires_at") val expiresAt: String = "",
+    val reason: DirectionClearTurnReason? = null,
+)
+
+/** Receipt from `POST /api/v1/assistant/conversations/{id}/clear` (HTTP 200 accepted or HTTP 202 in progress). */
+@Serializable
+data class DirectionClearReceipt(
+    @SerialName("operation_id") val operationId: String = "",
+    val epoch: Long = 0,
+    val phase: DirectionClearPhase = DirectionClearPhase.Unknown(""),
+    val history: String = "",
+    @SerialName("clear_floor_at") val clearFloorAt: String = "",
+    @SerialName("clear_floor_seq") val clearFloorSeq: Int? = null,
+)
+
+/** Refusal payload from `POST /api/v1/assistant/conversations/{id}/clear` (HTTP 409). */
+@Serializable
+data class DirectionClearRefusal(
+    @SerialName("operation_id") val operationId: String = "",
+    val epoch: Long = 0,
+    val code: DirectionClearRefusalCode = DirectionClearRefusalCode.Unknown(""),
+    val message: String = "",
+    val error: String = "",
+    val state: DirectionClearTurn? = null,
+    @SerialName("confirmation_token") val confirmationToken: String = "",
+) {
+    /** Hub-authored message text, preferring `message` over fallback `error`. */
+    val displayMessage: String get() = message.trim().ifEmpty { error.trim() }
+}
+
+/** Structured outcome of `POST /api/v1/assistant/conversations/{id}/clear`. */
+sealed interface DirectionClearAnswer {
+    data class Receipt(val status: Int, val receipt: DirectionClearReceipt) : DirectionClearAnswer
+    data class Refused(val refusal: DirectionClearRefusal) : DirectionClearAnswer
+}
 
 /**
  * Explicit logical-conversation switch request (`POST /api/v1/assistant/conversations/{id}/switch`,

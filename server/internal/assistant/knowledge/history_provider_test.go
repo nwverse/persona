@@ -6,35 +6,89 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/extensions/knowledge-history"
+	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
-	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost/historyadapt"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// Link only the importer. The knowledge tests provide their own connector ports.
+// Register an in-test stub matching the retired built-in's manifest and 426 step
+// contract so TestHistoryWakeWithoutMarketPostgres verifies the upgrade-required
+// host boundary without linking a bundled server/extensions/knowledge-history copy.
 func init() {
 	const id = knowledgeuihost.ModuleID
+	manifest, err := os.ReadFile("../../modules/all/retired_manifests/knowledge-history.json")
+	if err != nil {
+		panic(err)
+	}
+	locales := map[string][]byte{}
+	for _, lang := range []string{"en", "zh-Hans", "ja"} {
+		raw, err := os.ReadFile(filepath.Join("../../../../extensions/knowledge-history/l10n", lang+".json"))
+		if err != nil {
+			panic(err)
+		}
+		locales[lang] = raw
+	}
+	runStub := func(ctx context.Context, _ string) error {
+		if len(os.Args) > 1 && os.Args[1] == "manifest" {
+			_, err := os.Stdout.Write(manifest)
+			return err
+		}
+		ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /step", func(out http.ResponseWriter, _ *http.Request) {
+			out.WriteHeader(http.StatusUpgradeRequired)
+		})
+		prog := ext.Program{ID: id, Version: "1.0.0", Manifest: manifest, HTTP: mux}
+		serveHTTP, err := ext.BindHTTP(ctx, ext.Env().Socket, prog.HTTP)
+		if err != nil {
+			return err
+		}
+		httpDone := make(chan error, 1)
+		go func() {
+			httpDone <- serveHTTP()
+			stop()
+		}()
+		rpcDone := make(chan error, 1)
+		go func() { rpcDone <- ext.Serve(ctx, os.Stdin, os.Stdout, prog) }()
+		select {
+		case <-ctx.Done():
+		case err = <-rpcDone:
+			if errors.Is(err, io.EOF) {
+				err = nil
+			}
+		}
+		stop()
+		return errors.Join(err, <-httpDone)
+	}
 	builtinext.RegisterStandard(builtinext.StandardExtension{
-		Module: id, Subcommand: id, Manifest: kbhistory.Manifest, Locales: kbhistory.Locales,
-		Run: kbhistory.Run, EnabledByDefault: true,
+		Module: id, Subcommand: id, Manifest: manifest, Locales: locales,
+		Run: runStub, EnabledByDefault: true,
 	})
 }
 
-// Disable the real program while the connector holds a page. The stale
-// answer cannot commit, even if the same program is enabled again.
-func TestHistoryDisableDuringImportPostgres(t *testing.T) {
+// With no matching market package a wake must leave the plan untouched.
+func TestHistoryWakeWithoutMarketPostgres(t *testing.T) {
 	const id = knowledgeuihost.ModuleID
 	check := func(err error) {
 		t.Helper()
@@ -68,8 +122,8 @@ func TestHistoryDisableDuringImportPostgres(t *testing.T) {
 		t.Fatal("extension manager did not start")
 	}
 	h := newKBCheckpointHarness(t)
-	h.s.ui = historyadapt.New(knowledgeUIHost{h.s})
-	h.s.BindHistory(manager)
+	h.s.controls, h.s.dispatch = historyadapt.New(knowledgeUIHost{h.s})
+	h.s.BindExtensions(manager)
 	h.f.logf = t.Logf
 	index := false
 	h.f.hello.KB.History.Sources[0].NeedsSearchIndex = &index
@@ -85,28 +139,73 @@ func TestHistoryDisableDuringImportPostgres(t *testing.T) {
 		}
 	}
 	calls := 0
-	h.f.answerApp(assistantwire.AppConnectors, assistantwire.ConnectorsHistory, func(json.RawMessage) (any, error) {
-		calls++
-		if calls == 1 {
-			change("disabled")
-			change("enabled")
-		}
-		return connectorwire.HistoryPage{Messages: []kbwire.SourceMessage{{ID: "one", At: time.Now().Add(-time.Minute), Text: "permitted", Type: "TEXT"}}}, nil
-	})
+	h.f.answerApp(assistantwire.AppConnectors, assistantwire.ConnectorsHistory, func(json.RawMessage) (any, error) { calls++; return connectorwire.HistoryPage{}, nil })
 	change("enabled")
-	h.s.kbHistoryRound(ctx)
-	if _, ok := h.e.Store.Chat("example-thread"); ok || calls != 1 {
-		t.Fatalf("stale page committed or never requested: calls=%d", calls)
-	}
-	h.s.kbHistoryRound(ctx)
-	change("disabled")
-	h.s.kbHistoryRound(ctx)
-	st, ok, err := h.e.Store.HistoryState("example-thread")
+	status, err := h.s.HistoryTool(ctx, "kb_history_status", nil)
 	check(err)
-	if !ok || st.Written != 1 || calls != 2 {
-		t.Fatalf("checkpoint %+v after %d calls", st, calls)
+	if !strings.Contains(status, i18n.T(h.f.Lang(ctx), "assistant-kb_history.step_update")) || !strings.Contains(status, "example") {
+		t.Fatal("missing update or progress", status)
 	}
-	if _, err := h.s.HistoryTool(ctx, "kb_history_status", nil); err == nil {
-		t.Fatal("disabled importer exposed a tool")
+	h.s.kbHistoryRound(ctx)
+	h.s.kbHistoryRound(ctx)
+	if notices := h.f.Pushes(); len(notices) != 1 || notices[0].Body != i18n.T(h.f.Lang(ctx), "assistant-kb_history.step_update") {
+		t.Fatalf("update notice: %+v", notices)
+	}
+	change("disabled")
+	h.s.HistoryWake()
+	h.s.kbHistoryRound(ctx)
+	h.s.controls, h.s.dispatch = historyadapt.New(knowledgeUIHost{h.s})
+	h.s.kbHistoryRound(ctx)
+	if _, ok := h.e.Store.Chat("example-thread"); ok || calls != 0 || len(h.f.Pushes()) != 1 {
+		t.Fatalf("unexpected history calls %d", calls)
+	}
+	if status, err := h.s.HistoryTool(ctx, "kb_history_status", nil); err != nil || !strings.Contains(status, "example") {
+		t.Fatal(status, err)
+	}
+	if _, err := h.s.HistoryTool(ctx, "kb_history_stop", nil); err != nil {
+		t.Fatal(err)
+	}
+	assets, err := (knowledgeUIHost{h.s}).HistoryAssets(ctx)
+	check(err)
+	if _, ok := assets.ReadStop(); !ok {
+		t.Fatal("disabled importer prevented stop")
+	}
+}
+
+func TestHistoryWakeStartupFailures(t *testing.T) {
+	h := newKBCheckpointHarness(t)
+	ctx := t.Context()
+	h.s.controls, h.s.dispatch = historyadapt.New(knowledgeUIHost{h.s})
+	h.writeApprovedPlan([]connectorwire.HistoryChat{{ID: "thread", Kind: "dm", Name: "Example"}}, time.Now().UTC())
+	var failure error
+	h.s.BindHistory(func(context.Context) (context.Context, context.CancelFunc, knowledgeuihost.Installation, error) {
+		return nil, nil, nil, failure
+	})
+	for _, err := range []error{extmgr.ErrNoProvider, context.DeadlineExceeded, i18n.Err("hub-extension_sandbox.start_retrying", i18n.Args{"why": "probe"})} {
+		failure = err
+		h.s.kbHistoryRound(ctx)
+	}
+	if got := h.f.Pushes(); len(got) != 0 {
+		t.Fatal("temporary startup notice", got)
+	}
+	for i, tc := range []struct{ reason, notice string }{
+		{"extension-status.sandbox_required", "extension-status.sandbox_required"},
+		{"hub-extension_sandbox.start_blocked", "assistant-kb_history.step_sandbox"},
+	} {
+		failure = i18n.Err(tc.reason, i18n.Args{"why": "probe"})
+		h.s.kbHistoryRound(ctx)
+		h.s.kbHistoryRound(ctx)
+		if got := h.f.Pushes(); len(got) != i+1 || got[i].Body != i18n.T(h.f.Lang(ctx), tc.notice) || h.s.HistoryAvailable(ctx) {
+			t.Fatal("sandbox refusal", got)
+		}
+		if status, err := h.s.HistoryTool(ctx, "kb_history_status", nil); err != nil || !strings.Contains(status, "example") {
+			t.Fatal("sandbox hid progress", status, err)
+		}
+	}
+	if _, err := h.s.HistoryTool(ctx, "kb_history_stop", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := kb.ReadHistoryStop(h.e.Store.Dir); !ok {
+		t.Fatal("sandbox blocked owner stop")
 	}
 }

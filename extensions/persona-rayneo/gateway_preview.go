@@ -239,8 +239,8 @@ func previewDisplayID(id string) string {
 
 func previewDayBounds(now time.Time, z *time.Location) (int64, int64) {
 	local := now.In(z)
-	start := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, z)
-	return start.UnixMilli(), start.AddDate(0, 0, 1).UnixMilli()
+	start, end := localDayBounds(local.Year(), local.Month(), local.Day(), z)
+	return start.UnixMilli(), end.UnixMilli()
 }
 
 func (s *importer) previewNowTime() time.Time {
@@ -333,7 +333,7 @@ func (s *importer) previewToday(ctx context.Context, r *ext.UIRequest, now time.
 	var clips []previewClip
 	if hi > lo {
 		for _, c := range all {
-			if c.Start >= lo && c.End <= hi {
+			if c.Start >= lo && c.Start < dayEnd && c.End <= hi {
 				clips = append(clips, c)
 			}
 		}

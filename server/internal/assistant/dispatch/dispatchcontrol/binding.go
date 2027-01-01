@@ -7,12 +7,16 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/dispatchcatalog"
 	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 func StartSnapshot(ctx context.Context, store any, c Config, todo, plan, kind string, locked bool, expected *db.TodoRun, read func(context.Context, string) (*db.TodoRun, error), profile func(context.Context) (*assistantwire.ModelProfile, error)) (Snapshot, error) {
+	if read == nil || profile == nil {
+		return Snapshot{}, ErrRejected
+	}
 	material, err := visual.ReadDecisionSnapshot(ctx, store, todo)
 	if err != nil || material.Todo() == nil || material.Todo().DoneAt != nil || material.Revision() == "" || len(c.Projects) > 0 && !slices.Contains(c.Projects, material.Todo().Project) {
 		return Snapshot{}, ErrRejected
@@ -23,7 +27,7 @@ func StartSnapshot(ctx context.Context, store any, c Config, todo, plan, kind st
 	}
 	attempt := runID(*run)
 	p, err := profile(ctx)
-	return Initial(Snapshot{Todo: todo, Revision: Digest(plan, attempt, material.Revision(), kind), Requirements: material.Revision(), Attempt: attempt, Policy: "v1", Phase: "initial", Kind: kind, Signal: "none", Locked: locked || kind == "unknown" || kind == "research"}, c, p, err), nil
+	return Initial(Snapshot{Todo: todo, Revision: Digest(plan, attempt, material.Revision(), kind), Requirements: material.Revision(), Attempt: attempt, Policy: "v1", Phase: "initial", Kind: assistantwire.DispatchTaskKind(kind), Signal: "none", Locked: locked || kind == "unknown" || kind == "research"}, c, p, err), nil
 }
 
 func runID(run db.TodoRun) string { return fmt.Sprintf("%d.%d", run.ReopenEpoch, run.RunEpoch) }
@@ -36,10 +40,8 @@ func RequestTarget(ctx context.Context, store any, params map[string]any) *Recei
 	}
 	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	var cfg struct {
-		Enabled bool `json:"usage_task_outcomes"`
-	}
-	if found, err := st.Setting(ctx, settings.ProfileKey, &cfg); err != nil || !found || !cfg.Enabled || ctx.Err() != nil {
+	var cfg dispatchcatalog.Settings
+	if found, err := st.Setting(ctx, settings.ProfileKey, &cfg); err != nil || !found || !cfg.On() || ctx.Err() != nil {
 		return nil
 	}
 	model, _ := params["model"].(string)

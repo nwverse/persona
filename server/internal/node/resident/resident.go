@@ -14,10 +14,10 @@
 // Lock-order contract (every compound section must still take locks in this
 // order):
 //
-//	Node.mu -> assistantKeeper.mu -> assistantrecovery.Registry.mu
+//	Node.mu -> assistant.Resident.mu -> assistant.Recoveries.mu
 //	Output.Order.mu -> Node.mu
 //	Node.mu -> state.mu
-//	titleMu -> switchShare.mu
+//	the lock of one book (Books) is a leaf: none is held while another lock is taken
 //
 // The kernel never calls back into the node root package while holding a lock,
 // so it introduces no new edge in the order above.
@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
@@ -41,6 +42,9 @@ type Resident struct {
 	// generation (sessionexec.Directory).
 	directory *sessionexec.Directory
 
+	// books are what sessions wait with across Node generations.
+	books *Books
+
 	// approvals is the process-long Claude plugin permission ledger: pending
 	// requests and completion receipts survive every Connection reconnect in
 	// the same process (#33387 W6-3b).
@@ -51,6 +55,10 @@ type Resident struct {
 	// observe the same pending questions. Its zero value is ready; New builds
 	// one explicitly for the shared kernel.
 	activeAsks hooks.ActiveAsks
+
+	// keptAnswers has the approvals of owners that Codex has not confirmed yet, across Node generations.
+	keptAnswers  codexask.KeptAnswers
+	archiveWatch codexask.ArchiveWatch
 
 	// metricsEpoch issues a process-monotonic connection epoch for node metrics samples.
 	metricsEpoch atomic.Uint64
@@ -75,8 +83,10 @@ func New(permOccurrencesPath string) *Resident {
 	if permOccurrencesPath != "" {
 		managerEpochsPath = filepath.Join(filepath.Dir(permOccurrencesPath), "manager-epochs.json")
 	}
+	directory := sessionexec.NewDirectory()
 	return &Resident{
-		directory:     sessionexec.NewDirectory(),
+		directory:     directory,
+		books:         newBooks(directory),
 		approvals:     NewPermLedgerWithOccurrences(permOccurrencesPath),
 		stateDirty:    NewStateDirty(),
 		managerEpochs: NewManagerEpochFence(managerEpochsPath),
@@ -91,6 +101,9 @@ func (r *Resident) Directory() *sessionexec.Directory {
 	}
 	return r.directory
 }
+
+// Books returns what sessions wait with across Node generations.
+func (r *Resident) Books() *Books { return r.books }
 
 // Approvals returns the process-long Claude plugin permission ledger. A nil
 // kernel or a zero-value kernel yields a fresh usable private ledger (the
@@ -110,6 +123,19 @@ func (r *Resident) ActiveAsks() *hooks.ActiveAsks {
 		return &hooks.ActiveAsks{}
 	}
 	return &r.activeAsks
+}
+
+// KeptAnswers returns the process-long answers that Codex has not confirmed yet; an empty table for a nil kernel.
+func (r *Resident) KeptAnswers() *codexask.KeptAnswers {
+	if r == nil {
+		return &codexask.KeptAnswers{}
+	}
+	return &r.keptAnswers
+}
+
+// QuestionArchives keeps the published question deadlines when the resident reconnects.
+func (r *Resident) QuestionArchives() *codexask.ArchiveWatch {
+	return &r.archiveWatch
 }
 
 // NextMetricsEpoch advances and returns the process-monotonic connection epoch for metrics samples.

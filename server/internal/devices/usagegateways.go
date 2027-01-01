@@ -399,12 +399,18 @@ func (g *usageGateways) accounts(now time.Time) []proto.UsageAccount {
 				extensionIDs[[2]string{canonicalUsageProvider(a.Provider), a.Ref}]++
 			}
 		}
+		seats := st.seats(s.ID, now)
 		for n, a := range st.samples {
 			if now.Sub(a.SampledAt) > usageHubMaxAge {
 				continue
 			}
 			a.Windows = slices.Clone(a.Windows)
 			a.Sources = []string{s.Name}
+			seat, listed := seats[a.Ref]
+			if !listed || a.Ref == "" {
+				seat = proto.UsageSeat{Source: proto.PublicUsageSource(s.ID)}
+			}
+			a.Seats = []proto.UsageSeat{seat}
 			if a.Pass {
 				// Extension rows never merge. Prefer their own account ID so a reorder does not retarget a pin.
 				a.Origin = s.ID + "#" + strconv.Itoa(n)
@@ -428,6 +434,22 @@ func (g *usageGateways) accounts(now time.Time) []proto.UsageAccount {
 		}
 	}
 	return out
+}
+
+// agedOut reports whether an extension source lists an account of provider that accounts leaves out for its age.
+func (g *usageGateways) agedOut(source, provider string, now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.state[source]
+	return st != nil && slices.ContainsFunc(st.samples, func(a proto.UsageAccount) bool {
+		return a.Pass && canonicalUsageProvider(a.Provider) == canonicalUsageProvider(provider) && now.Sub(a.SampledAt) > usageHubMaxAge
+	})
+}
+
+// UsageAccountsAgedOut reports whether UsageAccounts lacks an account of provider that the extension source listed,
+// because its sample is too old. The accounts left cannot then prove that the whole pool is used up.
+func (d *Devices) UsageAccountsAgedOut(source, provider string, now time.Time) bool {
+	return d.usageGW.agedOut(source, provider, now)
 }
 
 // usageReadProblem is what the usage bars say about a source whose last read failed, from its error code (#1902): the

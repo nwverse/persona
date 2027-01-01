@@ -14,6 +14,7 @@ import {
   type TimelineProjectionInput,
 } from "../../../lib/timeline-projection";
 import type { PublicPlacements } from "../../../lib/ui-placements-client";
+import type { UIPlacementEdit } from "../../../lib/ui-placements-edits";
 import { scopeLayers } from "../../../lib/ui-placements-projection";
 import {
   uIPlacementScope,
@@ -49,8 +50,9 @@ export interface TimelineClassMeta {
   titleKey: string;
   descKey: string;
   icon: IconName;
-  sampleTitleKey: string;
-  sampleMetaKey: string;
+  // Preview sample copy is optional: classes without a representative preview entry stay out of the preview.
+  sampleTitleKey?: string;
+  sampleMetaKey?: string;
 }
 
 export interface ResolvedTimelineClass {
@@ -139,6 +141,9 @@ export const TIMELINE_SEMANTIC_GROUPS: readonly {
   },
 ];
 
+// Every wire class keeps its name/description/icon here even when the server catalog no longer offers it for new
+// settings (mode_change/compaction_recap): saved overrides and the recommendation plan/takeover dialogs still address
+// them. The list of rows itself is catalog-driven, and preview samples are optional per class.
 export const TIMELINE_CLASS_META: Readonly<Record<UIPlacementTimelineClassID, TimelineClassMeta>> = {
   supervision: {
     group: "background_runs",
@@ -265,16 +270,12 @@ export const TIMELINE_CLASS_META: Readonly<Record<UIPlacementTimelineClassID, Ti
     titleKey: "settings-ui-layout.tl_class_compaction_recap",
     descKey: "settings-ui-layout.tl_class_compaction_recap_desc",
     icon: "layers",
-    sampleTitleKey: "settings-ui-layout.tl_sample_compaction_recap_title",
-    sampleMetaKey: "settings-ui-layout.tl_sample_compaction_recap_meta",
   },
   mode_change: {
     group: "session_markers",
     titleKey: "settings-ui-layout.tl_class_mode_change",
     descKey: "settings-ui-layout.tl_class_mode_change_desc",
     icon: "flag",
-    sampleTitleKey: "settings-ui-layout.tl_sample_mode_change_title",
-    sampleMetaKey: "settings-ui-layout.tl_sample_mode_change_meta",
   },
   device_handoff: {
     group: "session_markers",
@@ -544,7 +545,7 @@ export function resolveTimelineWorkbenchState(
 
 function makeMovableMeta(classId: UIPlacementTimelineClassID, seq: number): TimelineEntryMeta {
   const sourceKind =
-    classId === "mode_change" || classId === "device_handoff"
+    classId === "device_handoff"
       ? "mode_change"
       : classId === "today_briefing" ||
           classId === "active_task_card" ||
@@ -613,6 +614,9 @@ export function buildTimelinePreviewProjection(
   ) => {
     if (!catalogSet.has(classId)) return;
     const info = TIMELINE_CLASS_META[classId];
+    const titleKey = overrideTitleKey ?? info?.sampleTitleKey;
+    // Classes without representative sample copy do not get a preview row.
+    if (!info || !titleKey || !info.sampleMetaKey) return;
     const meta = makeMovableMeta(classId, seq++);
     inputs.push({
       key,
@@ -622,7 +626,7 @@ export function buildTimelinePreviewProjection(
         id: key,
         kind: "movable",
         classId,
-        titleKey: overrideTitleKey ?? info.sampleTitleKey,
+        titleKey,
         subtitleKey: info.sampleMetaKey,
         time,
         icon: info.icon,
@@ -663,7 +667,6 @@ export function buildTimelinePreviewProjection(
   pushMovable("mv-task-card-1", "active_task_card", "09:46");
   pushMovable("mv-task-done-1", "task_done_notice", "09:48");
   pushMovable("mv-receipt-1", "answered_receipt", "09:50");
-  pushMovable("mv-compaction-1", "compaction_recap", "09:52");
   pushMovable("mv-handoff-1", "device_handoff", "09:54");
 
   // 5. Failure/alert notice stays locked outside regardless of layout settings.
@@ -677,4 +680,84 @@ export function buildTimelinePreviewProjection(
   );
 
   return projectTimeline(inputs, state.effectiveBucket);
+}
+
+/**
+ * Simulate the timeline state that will take effect after `take_over_timeline` with the selected
+ * `keepInactiveChoices` option plus any pending initial timeline edits.
+ */
+export function buildTakeoverPreviewState(
+  snapshot: PublicPlacements | undefined,
+  scope: UIPlacementScope,
+  keepInactiveChoices: boolean,
+  pendingOps: readonly UIPlacementEdit[],
+): ResolvedTimelineWorkbenchState {
+  const rec = snapshot?.recommendation.timeline;
+  if (!snapshot || !rec) {
+    return resolveTimelineWorkbenchState(snapshot, scope);
+  }
+  const overrides: UIPlacementTimelineBucket[] = keepInactiveChoices
+    ? (snapshot.layout.timeline?.overrides ?? []).map((bucket) => ({
+        ...bucket,
+        ...(bucket.entries ? { entries: bucket.entries.map((entry) => ({ ...entry })) } : {}),
+      }))
+    : [];
+
+  const ensureBucket = (targetScope: UIPlacementScope): UIPlacementTimelineBucket => {
+    let bucket = overrides.find((item) => item.scope === targetScope);
+    if (!bucket) {
+      bucket = { scope: targetScope };
+      overrides.push(bucket);
+    }
+    return bucket;
+  };
+
+  for (const op of pendingOps) {
+    if (op.op === "set_timeline_position") {
+      const targetScope = op.scope ?? scope;
+      const bucket = ensureBucket(targetScope);
+      bucket.entries ??= [];
+      const existing = bucket.entries.find((entry) => entry.class_id === op.class_id);
+      if (existing) existing.position = op.position;
+      else bucket.entries.push({ class_id: op.class_id, position: op.position });
+    } else if (op.op === "set_timeline_scene") {
+      const targetScope = op.scope ?? scope;
+      const bucket = ensureBucket(targetScope);
+      if (op.initial_disclosure !== undefined) bucket.initial_disclosure = op.initial_disclosure;
+      if (op.grouping !== undefined) bucket.grouping = op.grouping;
+      if (op.style !== undefined) bucket.style = op.style;
+    } else if (op.op === "clear_timeline_override") {
+      const targetScope = op.scope ?? scope;
+      const bucket = overrides.find((item) => item.scope === targetScope);
+      if (bucket) {
+        if (op.leaf === "position" && op.class_id && bucket.entries) {
+          bucket.entries = bucket.entries.filter((entry) => entry.class_id !== op.class_id);
+        } else if (op.leaf === "initial_disclosure") {
+          delete bucket.initial_disclosure;
+        } else if (op.leaf === "grouping") {
+          delete bucket.grouping;
+        } else if (op.leaf === "style") {
+          delete bucket.style;
+        }
+      }
+    }
+  }
+
+  const simulated: PublicPlacements = {
+    ...snapshot,
+    layout: {
+      ...snapshot.layout,
+      timeline: {
+        adopted: true,
+        baseline: rec.baseline.map((bucket) => ({
+          ...bucket,
+          ...(bucket.entries ? { entries: bucket.entries.map((entry) => ({ ...entry })) } : {}),
+        })),
+        overrides,
+      },
+    },
+    // Omit stale server effective_timeline so resolveTimelineWorkbenchState computes fresh effective values from simulated layers.
+    effective_timeline: undefined,
+  };
+  return resolveTimelineWorkbenchState(simulated, scope);
 }

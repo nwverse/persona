@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
@@ -116,7 +117,8 @@ func TestAutomaticClaudeSendNowOwnsOneMessageAndRequiresAbsorptionReceipt(t *tes
 					appendLine(t, path, `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"another message"}`)
 				}
 			}
-			n := &Node{hosts: host.NewRegistry(h), agents: map[string]host.Agent{"s1": {Agent: "claude", PaneID: "orca:t1:l1"}}, paths: map[string]string{"s1": path}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
+			n := &Node{hosts: host.NewRegistry(h), panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": {Agent: "claude", PaneID: "orca:t1:l1"}}, nil)}
+			n.localTranscripts.Paths().Replace(map[string]string{"s1": path}, nil)
 			err := n.sendQueuedNowAt(t.Context(), "s1", "follow-up")
 			switch outcome {
 			case "confirmed":
@@ -146,7 +148,7 @@ func TestSendQueuedNow(t *testing.T) {
 	defer func(d time.Duration) { sendNowWait = d }(sendNowWait)
 	sendNowWait = 600 * time.Millisecond
 	node := func(h *queueHost, agent string) *Node {
-		return &Node{hosts: host.NewRegistry(h), agents: map[string]host.Agent{"s1": {Agent: agent, PaneID: "orca:t1:l1"}}, paths: map[string]string{}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
+		return &Node{hosts: host.NewRegistry(h), panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": {Agent: agent, PaneID: "orca:t1:l1"}}, nil)}
 	}
 
 	for screen, want := range map[string]string{
@@ -204,7 +206,7 @@ func TestSendQueuedNow(t *testing.T) {
 // transcript has with no hint on the screen is refused the same way.
 func TestSendQueuedNowUnrecognized(t *testing.T) {
 	node := func(h *queueHost) *Node {
-		return &Node{hosts: host.NewRegistry(h), agents: map[string]host.Agent{"s1": {Agent: "claude", PaneID: "orca:t1:l1"}}, paths: map[string]string{}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
+		return &Node{hosts: host.NewRegistry(h), panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": {Agent: "claude", PaneID: "orca:t1:l1"}}, nil)}
 	}
 
 	h := &queueHost{bareHost: bareHost{kind: host.Orca}, first: testkit.ClaudeQueuedScreenOtherKeys}
@@ -230,7 +232,7 @@ func TestSendQueuedNowUnrecognized(t *testing.T) {
 	n := node(h)
 	p := filepath.Join(t.TempDir(), "s1.jsonl")
 	writeLines(t, p, []string{`{"type":"queue-operation","operation":"enqueue","content":"Also run the linter at the end."}`})
-	n.paths["s1"] = p
+	n.localTranscripts.Paths().SetNow("s1", p)
 	err = n.sendQueuedNow(context.Background(), "s1")
 	if !errors.As(err, &re) || re.Code != "send_now_unrecognized" || len(h.keys) != 0 || strings.Contains(re.Message, "update") {
 		t.Fatalf("no hint, queued in the transcript: %v, keys %q", err, h.keys)
@@ -240,7 +242,7 @@ func TestSendQueuedNowUnrecognized(t *testing.T) {
 	writeLines(t, p, []string{`{"type":"queue-operation","operation":"enqueue","content":"x"}`, `{"type":"queue-operation","operation":"remove","content":"x"}`})
 	h = &queueHost{bareHost: bareHost{kind: host.Orca}, first: testkit.ClaudeQueuedScreenNoHint}
 	n = node(h)
-	n.paths["s1"] = p
+	n.localTranscripts.Paths().SetNow("s1", p)
 	if err := n.sendQueuedNow(context.Background(), "s1"); refusalCode(err) != "nothing_queued" || len(h.keys) != 0 {
 		t.Fatalf("no hint, nothing in the transcript: %v, keys %q", err, h.keys)
 	}
@@ -253,7 +255,7 @@ func TestSendQueuedNowScrolledUp(t *testing.T) {
 	defer func(d, s time.Duration) { sendNowWait, sendNowScrollWait = d, s }(sendNowWait, sendNowScrollWait)
 	sendNowWait, sendNowScrollWait = 600*time.Millisecond, 300*time.Millisecond
 	node := func(h *queueHost) *Node {
-		return &Node{hosts: host.NewRegistry(h), agents: map[string]host.Agent{"s1": {Agent: "claude", PaneID: "orca:t1:l1"}}, paths: map[string]string{}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
+		return &Node{hosts: host.NewRegistry(h), panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": {Agent: "claude", PaneID: "orca:t1:l1"}}, nil)}
 	}
 	scrolled := claudeScreen(t, "2.1.321-send-now-scrolled")
 	if hint, _ := nodekit.SendNowOffer(scrolled); hint != "" {
@@ -290,7 +292,7 @@ func TestSendQueuedNowScrolledUp(t *testing.T) {
 	n := node(h)
 	p := filepath.Join(t.TempDir(), "s1.jsonl")
 	writeLines(t, p, []string{`{"type":"queue-operation","operation":"enqueue","content":"third queued probe: reply THIRD-OK"}`})
-	n.paths["s1"] = p
+	n.localTranscripts.Paths().SetNow("s1", p)
 	if err := n.sendQueuedNow(context.Background(), "s1"); refusalCode(err) != "send_now_unrecognized" || strings.Join(h.keys, " ") != "ctrl+end" {
 		t.Fatalf("no hint at the end: %v, keys %q", err, h.keys)
 	}

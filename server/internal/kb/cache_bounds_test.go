@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -14,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
-func TestFindCacheTextScanResistantBoundAndConcurrency(t *testing.T) {
+func TestFindCacheTextLRUBoundAndConcurrency(t *testing.T) {
 	st, err := NewStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -52,9 +54,18 @@ func TestFindCacheTextScanResistantBoundAndConcurrency(t *testing.T) {
 	if _, _, ok := e.find.text(paths[1], 1); !ok {
 		t.Fatal("failed to read file 1")
 	}
-	// Scanning file 2 and file 3 must not evict already-cached files 0 and 1 (scan-resistant admit-until-full).
+	// Promote file 0. Each subsequent first touch must evict the cold tail.
+	if _, _, ok := e.find.text(paths[0], 2); !ok {
+		t.Fatal("failed to promote file 0")
+	}
 	if _, _, ok := e.find.text(paths[2], 2); !ok {
 		t.Fatal("failed to read file 2")
+	}
+	e.find.mu.Lock()
+	replacedLRU := e.find.texts[paths[0]] != nil && e.find.texts[paths[1]] == nil && e.find.texts[paths[2]] != nil
+	e.find.mu.Unlock()
+	if !replacedLRU {
+		t.Fatal("admission did not replace the least recently used file")
 	}
 	if _, _, ok := e.find.text(paths[3], 2); !ok {
 		t.Fatal("failed to read file 3")
@@ -63,22 +74,23 @@ func TestFindCacheTextScanResistantBoundAndConcurrency(t *testing.T) {
 	_, has0 := e.find.texts[paths[0]]
 	_, has1 := e.find.texts[paths[1]]
 	_, has2 := e.find.texts[paths[2]]
+	_, has3 := e.find.texts[paths[3]]
 	curBytes := int64(e.find.bytes)
 	e.find.mu.Unlock()
-	if !has0 || !has1 || has2 {
-		t.Fatalf("expected scan-resistant retention of [0,1] without admitting 2: has0=%v has1=%v has2=%v", has0, has1, has2)
+	if has0 || has1 || !has2 || !has3 {
+		t.Fatalf("expected the most recent files [2,3]: has0=%v has1=%v has2=%v has3=%v", has0, has1, has2, has3)
 	}
 	if curBytes > limit {
 		t.Fatalf("text cache bytes %d exceeded cap %d", curBytes, limit)
 	}
 
-	// Re-reading file 0 hits cache without disk read.
+	// Re-reading file 2 hits cache without disk read.
 	readsBefore := e.find.reads.Load()
-	if _, _, ok := e.find.text(paths[0], 3); !ok {
-		t.Fatal("failed to re-read file 0")
+	if _, _, ok := e.find.text(paths[2], 3); !ok {
+		t.Fatal("failed to re-read file 2")
 	}
 	if e.find.reads.Load() != readsBefore {
-		t.Fatal("expected cache hit on file 0")
+		t.Fatal("expected cache hit on file 2")
 	}
 
 	// Lowering the cap trims cached bytes immediately.
@@ -177,6 +189,90 @@ func TestFindCacheDirsNoThrashingAndKnownSafetyCap(t *testing.T) {
 	}
 	if e.find.knownOverBudget.Load() == 0 {
 		t.Fatal("expected knownOverBudget counter to increment when known map exceeded cap")
+	}
+}
+
+// While no directory changes a search reuses the order itself, also with Find in between, and reads no directory.
+func TestRankedOrderIsReusedWhileNothingChanges(t *testing.T) {
+	e, tree := newOrderTree(t, 3, 4)
+	tree.must(os.RemoveAll(tree.path("docs/sub"))) // only Find visits it, so the two walks would drop each other's
+	tree.settle()
+	first := e.rankedFiles("", true)
+	e.files()
+	reads := e.find.dirReads.Load()
+	same := func() bool {
+		o := e.rankedFiles("", true)
+		return &o.files[0] == &first.files[0] && &o.days[0] == &first.days[0]
+	}
+	for range 3 {
+		if !same() {
+			t.Fatal("the order was made again")
+		}
+		if w := e.files(); w != e.files() || !e.find.walked {
+			t.Fatal("a search made Find walk again")
+		}
+	}
+	if got := e.find.dirReads.Load(); got != reads {
+		t.Fatalf("%d directories read again", got-reads)
+	}
+	tree.write("chats/c001/messages/2026-05-01.md")
+	tree.settle()
+	if same() {
+		t.Fatal("the order outlived a change")
+	}
+	if got := e.find.dirReads.Load(); got != reads+1 {
+		t.Fatalf("%d directories read after a change of one", got-reads)
+	}
+}
+
+// A search that reuses the order leaves the cache as the walk it saves would: the same listings, those visited marked,
+// Find's walk as valid. So neither Find nor a later eviction can tell, and listings nothing visits do not pile up.
+func TestReusedOrderLeavesTheCacheAsAWalkDoes(t *testing.T) {
+	state := func(c *findCache) []string {
+		var out []string
+		for dir, l := range c.dirs {
+			out = append(out, fmt.Sprintf("%s visited %v, %d bytes", dir, l.gen == c.walkGen, l.bytes))
+		}
+		slices.Sort(out)
+		return append(out, fmt.Sprintf("%d bytes, walked %v, incomplete %v", c.dirBytes, c.walked, c.incomplete))
+	}
+	for seed := range uint64(4) {
+		r := rand.New(rand.NewPCG(seed, 3))
+		e, tree := newOrderTree(t, 3, 4)
+		walks := &Engine{Store: e.Store} // never reuses an order
+		reused := 0
+		for i := range 120 {
+			step := ""
+			switch n := r.IntN(8); {
+			case n == 0:
+				step = tree.change(r)
+				tree.settle()
+				continue
+			case n == 1:
+				step = "Find"
+				e.files()
+				walks.files()
+			default:
+				a := orderArgSets[0]
+				if n == 2 {
+					a = orderArgSets[r.IntN(len(orderArgSets))]
+				}
+				step = fmt.Sprint("search ", a)
+				before := e.find.ranked
+				e.rankedFiles(a.kind, a.messages)
+				if before != nil && before == e.find.ranked {
+					reused++
+				}
+				walks.find.dropRankedLocked()
+				walks.rankedFiles(a.kind, a.messages)
+			}
+			if got, want := state(&e.find), state(&walks.find); !slices.Equal(got, want) {
+				t.Fatalf("seed %d step %d, %s:\n got %v\nwant %v", seed, i, step, got, want)
+			}
+		}
+		if reused < 20 {
+			t.Fatalf("seed %d: only %d orders reused", seed, reused)
+		}
 	}
 }
 

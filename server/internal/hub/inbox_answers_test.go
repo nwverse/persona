@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/inboxdelta/deltatest"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -77,7 +78,7 @@ func (c *countingInbox) set(f func(c *countingInbox)) {
 func newCountingInbox(t *testing.T, h *Hub, n int) *countingInbox {
 	t.Helper()
 	m, _ := connectInboxManager(t, h)
-	c := &countingInbox{body: inboxBody(t, n), asked: make(chan struct{}, 64)}
+	c := &countingInbox{body: deltatest.InboxBody(t, "../../..", n), asked: make(chan struct{}, 64)}
 	m.mu.Lock()
 	m.http = c.serve
 	m.mu.Unlock()
@@ -99,24 +100,14 @@ func getInbox(ctx context.Context, h *Hub, routes http.Handler, path string, lan
 	return rec
 }
 
-// waiting is how many requests wait for a merged inbox being fetched.
-func (c *inboxAnswers) waiting() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	n := 0
-	for _, call := range c.calls {
-		n += call.waiters
-	}
-	return n
-}
+func waitingOnInbox(h *Hub) int { _, waiters := h.listReads.InboxActivity(); return waiters }
 
-// expire ages the answers kept past inboxAnswerTTL.
-func (c *inboxAnswers) expire() {
-	c.mu.Lock()
-	for _, a := range c.kept {
-		a.at = a.at.Add(-inboxAnswerTTL)
-	}
-	c.mu.Unlock()
+// Force the normal non-cacheable branch for the same route and headers.
+func uncachedInbox(routes http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ContentLength = -1
+		routes.ServeHTTP(w, r)
+	})
 }
 
 // k apps asking for the merged inbox at once (after a push) make one list of the manager, and all get its bytes.
@@ -134,7 +125,7 @@ func TestMergedInboxOneFetchForConcurrentRequests(t *testing.T) {
 				wg.Go(func() { recs[i] = getInbox(t.Context(), h, routes, "/api/v1/inbox?sources=all", i18n.En, i%2 == 0) })
 			}
 			eventually(t, 5*time.Second, "the others wait for the first", func() bool {
-				return m.listed.Load() == 1 && h.inboxAnswers.waiting() == k-1
+				return m.listed.Load() == 1 && waitingOnInbox(h) == k-1
 			})
 			close(gate)
 			wg.Wait()
@@ -193,9 +184,9 @@ func TestMergedInboxFetchedAgain(t *testing.T) {
 	get()
 	listed(3, "after an item was marked done")
 
-	h.inboxAnswers.expire()
+	h.listReads.InboxChanged(busAssistant) // Exact TTL boundaries are covered by TestInboxAnswerExpiresAtTTL.
 	get()
-	listed(4, "after the moment")
+	listed(4, "after an explicit invalidation")
 
 	h.ownersChanged()
 	get()
@@ -311,7 +302,7 @@ func TestMergedInboxFailuresNotShared(t *testing.T) {
 	for i := range 4 {
 		wg.Go(func() { codes[i] = getInbox(t.Context(), h, routes, "/api/v1/inbox?sources=all", i18n.En, false).Code })
 	}
-	eventually(t, 5*time.Second, "the others wait for the first", func() bool { return h.inboxAnswers.waiting() == 3 })
+	eventually(t, 5*time.Second, "the others wait for the first", func() bool { return waitingOnInbox(h) == 3 })
 	m.set(func(c *countingInbox) { c.gate = nil })
 	close(gate)
 	wg.Wait()
@@ -350,9 +341,9 @@ func TestMergedInboxLeaderPanics(t *testing.T) {
 			<-gate
 			panic("the list broke")
 		}
-		h.forwardInboxList(w, r, id)
+		h.lists().ForwardInbox(w, r, id)
 	}
-	srv := recoverPanics(h, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { h.mergedInbox(w, r, "items", ask) }))
+	srv := recoverPanics(h, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { h.lists().Inbox(w, r, "items", ask) }))
 	get := func(ctx context.Context, code chan<- int) {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, localRequest("GET", "/api/v1/inbox?sources=all").WithContext(ctx))
@@ -364,7 +355,7 @@ func TestMergedInboxLeaderPanics(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second) // waiting it out would end in a 502
 	defer cancel()
 	go get(ctx, second)
-	eventually(t, 5*time.Second, "the second waits for the first", func() bool { return h.inboxAnswers.waiting() == 1 })
+	eventually(t, 5*time.Second, "the second waits for the first", func() bool { return waitingOnInbox(h) == 1 })
 	close(gate)
 	if code := <-first; code != http.StatusInternalServerError {
 		t.Fatalf("the request that panicked: %d", code)
@@ -372,9 +363,7 @@ func TestMergedInboxLeaderPanics(t *testing.T) {
 	if code := <-second; code != http.StatusOK {
 		t.Fatalf("the request waiting for it: %d", code)
 	}
-	h.inboxAnswers.mu.Lock()
-	under := len(h.inboxAnswers.calls)
-	h.inboxAnswers.mu.Unlock()
+	under, _ := h.listReads.InboxActivity()
 	if under != 0 {
 		t.Fatalf("%d fetches still under way", under)
 	}
@@ -393,7 +382,7 @@ func TestMergedInboxOtherManagerFailing(t *testing.T) {
 			_ = c.ws.CloseNow()
 		}
 	})
-	def := &countingInbox{body: inboxBody(t, 4), asked: make(chan struct{}, 64)}
+	def := &countingInbox{body: deltatest.InboxBody(t, "../../..", 4), asked: make(chan struct{}, 64)}
 	other := &countingInbox{status: 500, body: json.RawMessage(`{"error":"down"}`), asked: make(chan struct{}, 64)}
 	for id, c := range map[string]*countingInbox{busAssistant: def, "m-other": other} {
 		fake := &inboxFakeManager{items: map[string]json.RawMessage{}, repos: map[string][]string{}, http: c.serve}
@@ -402,7 +391,7 @@ func TestMergedInboxOtherManagerFailing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	eventually(t, 5*time.Second, "both connected", func() bool { return len(h.listManagers(t.Context())) == 2 })
+	eventually(t, 5*time.Second, "both connected", func() bool { return len(h.lists().Managers(t.Context())) == 2 })
 	routes := h.routes()
 	for range 3 {
 		if rec := getInbox(t.Context(), h, routes, "/api/v1/inbox?sources=all", i18n.En, false); rec.Code != 200 {
@@ -412,7 +401,7 @@ func TestMergedInboxOtherManagerFailing(t *testing.T) {
 	if d, o := def.listed.Load(), other.listed.Load(); d != 3 || o != 3 {
 		t.Fatalf("listed %d and %d times, want 3 each", d, o)
 	}
-	other.set(func(c *countingInbox) { c.status, c.body = 0, inboxBody(t, 2) })
+	other.set(func(c *countingInbox) { c.status, c.body = 0, deltatest.InboxBody(t, "../../..", 2) })
 	for range 3 {
 		getInbox(t.Context(), h, routes, "/api/v1/inbox?sources=all", i18n.En, false)
 	}
@@ -442,9 +431,9 @@ func TestMergedInboxSameAnswer(t *testing.T) {
 	}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		for _, gz := range []bool{false, true} {
-			h.inboxAnswers.off = true
-			want := getInbox(t.Context(), h, routes, "/api/v1/inbox?sources=all", lang, gz)
-			h.inboxAnswers.off = false
+
+			want := getInbox(t.Context(), h, uncachedInbox(routes), "/api/v1/inbox?sources=all", lang, gz)
+
 			h.ownersChanged()  // none kept from before
 			for i := range 3 { // fetched, then kept
 				got := getInbox(t.Context(), h, routes, "/api/v1/inbox?sources=all", lang, gz)
@@ -485,39 +474,6 @@ func decodedBody(t *testing.T, rec *httptest.ResponseRecorder) []byte {
 	return b
 }
 
-// The bounds: at most inboxAnswersMax answers, the oldest going first; a body over inboxAnswerMaxBody is not kept.
-func TestInboxAnswersBounds(t *testing.T) {
-	var c inboxAnswers
-	keyN := func(i int) inboxAnswerKey { return inboxAnswerKey{path: "/api/v1/inbox", query: fmt.Sprint(i)} }
-	for i := range inboxAnswersMax + 3 {
-		k := keyN(i)
-		_, call, leader := c.join(k, nil, time.Now().Add(time.Duration(i)*time.Millisecond))
-		if !leader {
-			t.Fatal("no fetch under way, yet not the one to fetch")
-		}
-		c.finish(k, nil, call, &inboxAnswer{status: 200, body: []byte("{}"), shared: true})
-	}
-	if len(c.kept) != inboxAnswersMax || c.kept[keyN(0)] != nil || c.kept[keyN(inboxAnswersMax+2)] == nil {
-		t.Fatalf("%d kept", len(c.kept))
-	}
-	big := keyN(100)
-	_, call, _ := c.join(big, nil, time.Now())
-	c.finish(big, nil, call, &inboxAnswer{status: 200, body: make([]byte, inboxAnswerMaxBody+1), shared: true})
-	if c.kept[big] != nil || c.size != inboxAnswersMax*2 {
-		t.Fatalf("the big one kept: %d bytes counted", c.size)
-	}
-	// The gzipped copy is made once, counts while its answer is kept, and goes with it.
-	last := keyN(inboxAnswersMax + 2)
-	gz := c.gzipped(c.kept[last])
-	if len(gz) == 0 || c.size != inboxAnswersMax*2+len(gz) || &c.gzipped(c.kept[last])[0] != &gz[0] {
-		t.Fatalf("%d bytes counted with a gzipped copy of %d", c.size, len(gz))
-	}
-	c.drop(last)
-	if c.size != (inboxAnswersMax-1)*2 {
-		t.Fatalf("%d bytes counted after dropping it", c.size)
-	}
-}
-
 // The validator: a request with If-None-Match gets the tag, and a 304 while the list it names is still the one; the
 // moment of the listing (as_of) alone is no change. Without one, no tag (TestMergedInboxSameAnswer: the same bytes).
 func TestMergedInboxValidator(t *testing.T) {
@@ -551,11 +507,11 @@ func TestMergedInboxValidator(t *testing.T) {
 		}},
 		{name: "another tag", inm: `W/"i1-0123"`, full: true},
 		{name: "another language", inm: tag, lang: i18n.ZhHans, full: true, newTag: true},
-		{name: "an item more", inm: tag, full: true, newTag: true, change: func() { m.set(func(c *countingInbox) { c.body = inboxBody(t, 31) }) }},
+		{name: "an item more", inm: tag, full: true, newTag: true, change: func() { m.set(func(c *countingInbox) { c.body = deltatest.InboxBody(t, "../../..", 31) }) }},
 	} {
 		if tc.change != nil {
 			tc.change()
-			h.inboxAnswers.changedAll()
+			h.listReads.RosterChanged()
 		}
 		for _, gz := range []bool{false, true} {
 			rec := get(cmp.Or(tc.lang, i18n.En), gz, tc.inm)
@@ -575,14 +531,14 @@ func TestMergedInboxValidator(t *testing.T) {
 	m.set(func(c *countingInbox) {
 		c.status, c.body = 503, json.RawMessage(`{"error":"inbox not ready","code":"inbox_unavailable"}`)
 	})
-	h.inboxAnswers.changedAll()
+	h.listReads.RosterChanged()
 	if rec := get(i18n.En, false, "*"); rec.Code != 503 || rec.Header().Get("ETag") != "" {
 		t.Fatalf("%d, ETag %q", rec.Code, rec.Header().Get("ETag"))
 	}
 
 	// A 2xx that is no object goes on as it is (writeDecoded), with a tag of its bytes, as it goes without one.
 	m.set(func(c *countingInbox) { c.status, c.body = 0, json.RawMessage(`{"as_of" }`) })
-	h.inboxAnswers.changedAll()
+	h.listReads.RosterChanged()
 	plain := getInbox(t.Context(), h, routes, "/api/v1/inbox?sources=all", i18n.En, false)
 	if rec := get(i18n.En, false, `W/"i1-"`); rec.Code != 200 || rec.Header().Get("ETag") == "" || !bytes.Equal(rec.Body.Bytes(), plain.Body.Bytes()) {
 		t.Fatalf("%d, ETag %q, %q; without If-None-Match %d %q", rec.Code, rec.Header().Get("ETag"), rec.Body, plain.Code, plain.Body)
@@ -591,45 +547,5 @@ func TestMergedInboxValidator(t *testing.T) {
 	// The validator is the hub's: the managers never see If-None-Match.
 	if n := m.validators.Load(); n != 0 {
 		t.Fatalf("the manager was asked with If-None-Match %d times", n)
-	}
-}
-
-// The tag leaves out the top-level as_of's value, wherever it is; If-None-Match compares weakly, in lists.
-func TestInboxAnswerTag(t *testing.T) {
-	tagOf := func(body string) string { return (&inboxAnswer{body: []byte(body)}).etag() }
-	for _, tc := range []struct {
-		a, b string
-		same bool
-	}{
-		{`{"as_of":"1","items":[1]}`, `{"as_of":"2","items":[1]}`, true},
-		{`{"items":[{"as_of":"1"}], "as_of" : "1"}`, `{"items":[{"as_of":"1"}], "as_of" : "2"}`, true},
-		{`{"items":[{"as_of":"1"}],"as_of":"1"}`, `{"items":[{"as_of":"2"}],"as_of":"1"}`, false},
-		{`{"as_of":"1","items":[1]}`, `{"as_of":"1","items":[2]}`, false},
-		{`[1]`, `[2]`, false},
-	} {
-		if (tagOf(tc.a) == tagOf(tc.b)) != tc.same {
-			t.Errorf("%s and %s: tags %s and %s", tc.a, tc.b, tagOf(tc.a), tagOf(tc.b))
-		}
-	}
-	// A body cut short (the default's answer passed on as it is) has no as_of to leave out: it is hashed whole.
-	for _, body := range []string{`{"`, `{"as_of`, `{"as_of"`, `{"as_of" }`, `{"as_of":`, `{"as_of":"1`, `{"a":1,"`, `{"items":`, `{"a"`, `{"\`} {
-		if from, to, ok := topLevelValue([]byte(body), "as_of"); ok {
-			t.Errorf("%s: as_of at %d:%d", body, from, to)
-		}
-	}
-	for _, tc := range []struct {
-		inm  []string
-		want bool
-	}{
-		{[]string{`W/"i1-ab"`}, true},
-		{[]string{`"i1-ab"`}, true},
-		{[]string{`"x"`, ` W/"y" , W/"i1-ab"`}, true},
-		{[]string{`*`}, true},
-		{[]string{`W/"i1-"`}, false},
-		{[]string{`W/"i1-abc"`, `i1-ab`}, false},
-	} {
-		if got := tagMatches(tc.inm, `W/"i1-ab"`); got != tc.want {
-			t.Errorf("%q: %v", tc.inm, got)
-		}
 	}
 }

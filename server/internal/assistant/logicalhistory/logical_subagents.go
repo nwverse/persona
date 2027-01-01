@@ -1,20 +1,20 @@
 package logicalhistory
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
-	"maps"
-	"slices"
-	"strings"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"maps"
+	"slices"
+	"strings"
+	"time"
 )
 
 // A node names a subagent "<session>@<agent>" (proto.Subagent.SessionID). In a logical conversation the session is a
@@ -84,7 +84,7 @@ func (d *logicalDevices) projectSubagents(c *db.LogicalConversation, active []pr
 				}
 				return 1
 			}
-			return cmp.Compare(b.StartedAt.UnixNano(), a.StartedAt.UnixNano())
+			return b.StartedAt.Compare(a.StartedAt)
 		})
 	}
 	return out
@@ -117,7 +117,7 @@ func (s *Component) subagentPhysical(ctx context.Context, b subagentBinding, met
 		p = map[string]any{}
 	}
 	p["session_id"] = b.session + subagentSep + agent
-	return s.w.PhysicalCall(ctx, PhysicalReadOnly, 0, nil, b.machine, method, p)
+	return s.devices.PhysicalCall(ctx, PhysicalReadOnly, 0, nil, b.machine, method, p)
 }
 
 // bindSubagent records b for key and returns the binding it superseded, which the caller releases on its node.
@@ -171,7 +171,7 @@ func (s *Component) logicalCall(ctx context.Context, machine, method string, raw
 			}
 		}
 	}
-	return s.w.LogicalCall(ctx, machine, method, raw)
+	return s.devices.LogicalCall(ctx, machine, method, raw)
 }
 
 // SubagentCall answers a node call that names a logical conversation's subagent from the segment that has it; false
@@ -212,7 +212,7 @@ func (s *Component) SubagentCall(ctx context.Context, st LogicalConversationStor
 	}
 	var first error
 	for _, seg := range segs {
-		b := subagentBinding{machine: seg.MachineID, session: seg.SessionID, params: raw}
+		b := subagentBinding{machine: seg.MachineID, session: seg.SessionID, params: bytes.Clone(raw)}
 		out, err := s.subagentPhysical(ctx, b, method, agent, p)
 		if err == nil {
 			if method == "session.watch" {
@@ -292,9 +292,9 @@ func (s *Component) subagentEvent(st LogicalConversationStore, machine, event st
 		return false
 	}
 	if c == nil {
-		return s.w.NodeEvent(machine, event, raw)
+		return s.devices.NodeEvent(machine, event, raw)
 	}
-	from := func(m, session string) bool { return session == parent && s.w.PhysicalSameMachine(m, machine) }
+	from := func(m, session string) bool { return session == parent && s.devices.PhysicalSameMachine(m, machine) }
 	segs := HistorySegments(c, false)
 	at := slices.IndexFunc(segs, func(seg logwire.Segment) bool { return from(seg.MachineID, seg.SessionID) })
 	if c.Deleted || at < 0 {
@@ -318,7 +318,7 @@ func (s *Component) subagentEvent(st LogicalConversationStore, machine, event st
 	if err != nil {
 		return false
 	}
-	if s.w.NodeEvent(c.MachineID, event, projected) {
+	if s.devices.NodeEvent(c.MachineID, event, projected) {
 		s.host.Hub().Tell(devicewire.EventNode, devicewire.NodeEvent{MachineID: c.MachineID, Event: event, Params: projected})
 	}
 	return false
@@ -343,13 +343,19 @@ func (s *Component) rebindSubagents(ctx context.Context, c *db.LogicalConversati
 			to := next
 			to.params = old.params
 			err := call(to, agent, true)
+			releaseNew := false
 			s.logical.mu.Lock()
 			if cur, ok := (*m)[key]; ok && cur.same(old) { // else the client watched it again meanwhile
 				if (*m)[key] = to; err != nil {
 					delete(*m, key)
 				}
+			} else if err == nil && (!ok || !cur.same(to)) {
+				releaseNew = true
 			}
 			s.logical.mu.Unlock()
+			if releaseNew {
+				_ = call(to, agent, false)
+			}
 		}
 	}
 	move(&s.logical.subagentWatches, func(b subagentBinding, agent string, on bool) error {

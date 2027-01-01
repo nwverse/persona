@@ -12,6 +12,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -23,7 +26,7 @@ import (
 func ownerWaitHeldBySupervisor(t *testing.T, s *Service, f *fakeHub, todoID string) {
 	t.Helper()
 	cur := todoNow(s, todoID)
-	if cur.DoneAt != nil || cur.Supervision.Waits == nil || cur.Supervision.State == reviewNeedsUser {
+	if cur.DoneAt != nil || cur.Supervision.Waits == nil || cur.Supervision.State == todobook.ReviewNeedsUser {
 		t.Fatalf("owner wait = done %v %+v, want a wait the supervisor holds", cur.DoneAt, cur.Supervision)
 	}
 	if w := cur.Supervision.Waits; w.PushPending || w.NotifiedAt != nil {
@@ -41,14 +44,10 @@ func TestNeedsUserJudgmentGoesToTheSupervisorNotTheUser(t *testing.T) {
 	s, f := newQuietService(t)
 	withWebBot(f, testWeb)
 	f.known["side1"] = true
-	if _, err := s.toolTaskPlan(context.Background(), "side1", planArgs(true)); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(s.toolTaskPlan(context.Background(), "side1", planArgs(true))))
 	waitFor(t, "the side task's agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
-	if todo.Quiet || todo.Supervision == nil || todo.Supervision.Supervisor != "conv1" {
-		t.Fatalf("side task = %+v", todo)
-	}
+	failSupervisionIf(t, todo.Quiet || todo.Supervision == nil || todo.Supervision.Supervisor != "conv1", "side task = %+v", todo)
 	f.judge = `{"verdict":"needs_user","reason":"需要你本人操作"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "Spec 已完成，下一步由你发起实现。", 0)
@@ -68,7 +67,7 @@ func TestNeedsUserJudgmentGoesToTheSupervisorNotTheUser(t *testing.T) {
 
 // Reopened accepted or cancelled work: a later owner wait is the supervisor's again, not a push (#5732).
 func TestReopenedTerminalNeedsUserGoesToTheSupervisor(t *testing.T) {
-	for _, terminal := range []string{reviewAccepted, reviewCancelled} {
+	for _, terminal := range []string{todobook.ReviewAccepted, todobook.ReviewCancelled} {
 		t.Run(terminal, func(t *testing.T) {
 			s, f, todo := newSupervisedService(t)
 			withWebBot(f, testWeb)
@@ -78,7 +77,7 @@ func TestReopenedTerminalNeedsUserGoesToTheSupervisor(t *testing.T) {
 			reopened.Supervision = &sup
 			putTodo(s, reopened)
 			work := time.Now().UTC()
-			s.superviseJudged(context.Background(), reopened, work, taskDoneCheck{Verdict: verdictNeedsUser, Reason: "需要你本人操作"}, nil)
+			s.superviseJudged(context.Background(), reopened, work, turns.TaskDoneCheck{Verdict: turns.VerdictNeedsUser, Reason: "需要你本人操作"}, nil)
 			ownerWaitHeldBySupervisor(t, s, f, todo.ID)
 			if st := todoNow(s, todo.ID).Supervision.State; st == terminal {
 				t.Fatalf("reopened %s work kept its terminal state %q", terminal, st)
@@ -93,7 +92,7 @@ func TestLegacyPendingOwnerPushIsNeverSent(t *testing.T) {
 	s, f := newQuietService(t)
 	work := time.Now().UTC()
 	putTodo(s, Todo{ID: "legacy-pending", Title: "旧版待推送", Origin: "box/s1",
-		Supervision: &Supervision{Supervisor: "box/s1", State: reviewNeedsUser, Waits: &OwnerWait{Work: work, At: work, Reason: "需要用户本人处理", PushPending: true}}})
+		Supervision: &Supervision{Supervisor: "box/s1", State: todobook.ReviewNeedsUser, Waits: &OwnerWait{Work: work, At: work, Reason: "需要用户本人处理", PushPending: true}}})
 	setSettings(t, s, func(v *Settings) { v.Main = "" })
 	s.settingsChanged(context.Background())
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
@@ -146,9 +145,7 @@ func TestOwnerWaitWriteFailureLeavesTurnRecoverable(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the owner-wait write was not attempted")
 	}
-	s.tasks.turns.mu.Lock()
-	turn := s.tasks.turns.doc.Turns[todo.ID]
-	s.tasks.turns.mu.Unlock()
+	turn, _, _ := s.tasks.turns.Lookup(context.Background(), todo.ID)
 	if turn.Judged != nil {
 		t.Error("a failed owner-wait write left the turn finally judged, so recovery would skip it")
 	}
@@ -162,14 +159,10 @@ func TestOwnerWaitWriteFailureLeavesTurnRecoverable(t *testing.T) {
 func TestMainQuietNeedsUserJudgmentGoesToMain(t *testing.T) {
 	s, f := newQuietService(t)
 	withWebBot(f, testWeb)
-	if _, err := s.toolTaskPlan(context.Background(), "conv1", planArgs(true)); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(s.toolTaskPlan(context.Background(), "conv1", planArgs(true))))
 	waitFor(t, "the main task's agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
-	if !todo.Quiet || todo.Supervision == nil || todo.Supervision.Supervisor != "conv1" {
-		t.Fatalf("main quiet task = %+v", todo)
-	}
+	failSupervisionIf(t, !todo.Quiet || todo.Supervision == nil || todo.Supervision.Supervisor != "conv1", "main quiet task = %+v", todo)
 	f.judge = `{"verdict":"needs_user","reason":"需要你本人操作"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "Spec 已完成，下一步由你发起实现。", 0)
@@ -181,14 +174,12 @@ func TestMainQuietNeedsUserJudgmentGoesToMain(t *testing.T) {
 func TestOwnerWaitSurvivesJudgeFailure(t *testing.T) {
 	s, f := newQuietService(t)
 	f.known["side1"] = true
-	if _, err := s.toolTaskPlan(context.Background(), "side1", planArgs(true)); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(s.toolTaskPlan(context.Background(), "side1", planArgs(true))))
 	waitFor(t, "the side task's agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
 	work := time.Now().UTC()
 	s.applyTaskDone(context.Background(), todo, work, true,
-		taskDoneCheck{Verdict: verdictNeedsUser, Reason: "Should I proceed with the implementation?"}, errors.New("model unavailable"))
+		turns.TaskDoneCheck{Verdict: turns.VerdictNeedsUser, Reason: "Should I proceed with the implementation?"}, errors.New("model unavailable"))
 	waitFor(t, "the wait despite the judge failure", func() bool { return todoNow(s, todo.ID).Supervision.Waits != nil })
 	ownerWaitHeldBySupervisor(t, s, f, todo.ID)
 }
@@ -201,15 +192,13 @@ func TestOwnerWaitSurvivesAnUnconfiguredJudge(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, "Prepare the release", "", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	s.superviseTodo(ctx, todo.ID, "conv1", nil, 0)
 	todo = todoNow(s, todo.ID)
 	check, judgeErr := judgeTaskDoneWith(ctx, s.models().PurposeModel("inbox.judge"), taskDoneInput{
 		Replies: []taskDoneReply{{TaskDoneReply: prompts.TaskDoneReply{Text: "Spec 已完成，下一步由你发起实现。"}}},
 	})
-	if !ai.IsNotConfigured(judgeErr) || check.Verdict != verdictNeedsUser {
+	if !ai.IsNotConfigured(judgeErr) || check.Verdict != turns.VerdictNeedsUser {
 		t.Fatalf("the deterministic owner action was not kept before apply: %+v, %v", check, judgeErr)
 	}
 	work := time.Now().UTC()
@@ -224,9 +213,7 @@ func TestAcceptedIsRefusedWhileTheWorkWaitsOnTheOwner(t *testing.T) {
 	ctx := context.Background()
 	stopOnOwner(t, s, f, todo.ID)
 	w := todoNow(s, todo.ID).Supervision.Waits
-	if w.Reason != "两版草稿等用户挑一版再发" || w.At.IsZero() || w.Work.IsZero() {
-		t.Fatalf("waits = %+v", w)
-	}
+	failSupervisionIf(t, w.Reason != "两版草稿等用户挑一版再发" || w.At.IsZero() || w.Work.IsZero(), "waits = %+v", w)
 	if health, _ := taskHealth(todoNow(s, todo.ID), nil, time.Now()); !strings.Contains(health, "先判断是不是用户的事") {
 		t.Fatalf("snapshot health = %q", health)
 	}
@@ -244,13 +231,13 @@ func TestAcceptedIsRefusedWhileTheWorkWaitsOnTheOwner(t *testing.T) {
 	_, err = s.runTool(ctx, "server", "conv1", "task_review", ownerDecision(todo.ID))
 	requireSupervisionOK(t, err)
 	v := todoNow(s, todo.ID).Supervision
-	failSupervisionIf(t, v.State != reviewNeedsUser || v.Waits != nil, "after the decision went to the owner: %+v", v)
+	failSupervisionIf(t, v.State != todobook.ReviewNeedsUser || v.Waits != nil, "after the decision went to the owner: %+v", v)
 }
 
 // A review writes its terminal ledger before it closes the todo. A late needs_user judgment from the reviewed work
 // must not reopen that ledger in the gap, emit another signal, or leave a closed task waiting on the owner (#5732).
 func TestLateOwnerWaitDoesNotOverwriteTerminalReview(t *testing.T) {
-	for _, verdict := range []string{reviewAccepted, reviewCancelled} {
+	for _, verdict := range []string{todobook.ReviewAccepted, todobook.ReviewCancelled} {
 		t.Run(verdict, func(t *testing.T) {
 			s, _, todo := newSupervisedService(t)
 			s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
@@ -271,15 +258,13 @@ func TestLateOwnerWaitDoesNotOverwriteTerminalReview(t *testing.T) {
 				t.Errorf("the late judgment replaced the terminal ledger: %+v", current.Supervision)
 			}
 			s.supervise.mu.Lock()
-			_, signalled := s.supervise.pending[todo.ID+"|"+sigIdle]
+			_, signalled := s.supervise.pending[todo.ID+"|"+supervisequeue.SigIdle]
 			s.supervise.mu.Unlock()
 			if signalled {
 				t.Error("the rejected owner wait emitted an idle signal")
 			}
-			closed, err := s.reviewDoneTodo(context.Background(), todo.ID, "review finished", verdict == reviewAccepted)
-			if err != nil || !closed {
-				t.Fatalf("reviewDoneTodo: closed=%t err=%v", closed, err)
-			}
+			closed, err := s.reviewDoneTodo(context.Background(), todo.ID, "review finished", verdict == todobook.ReviewAccepted)
+			failSupervisionIf(t, err != nil || !closed, "reviewDoneTodo: closed=%t err=%v", closed, err)
 			current = todoNow(s, todo.ID)
 			if current.DoneAt == nil || current.Supervision.State != verdict || current.Supervision.Waits != nil {
 				t.Errorf("the review close left a late owner wait behind: %+v %+v", current, current.Supervision)
@@ -295,16 +280,14 @@ func TestOwnerWaitAfterReopenedWorkIsNotSuppressedByAnOlderReview(t *testing.T) 
 	s, _, todo := newSupervisedService(t)
 	work := time.Now().UTC()
 	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
-		v.State = reviewAccepted
-		v.Reviews = append(v.Reviews, TaskReview{At: work.Add(-time.Hour), Verdict: reviewAccepted})
+		v.State = todobook.ReviewAccepted
+		v.Reviews = append(v.Reviews, TaskReview{At: work.Add(-time.Hour), Verdict: todobook.ReviewAccepted})
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if !s.noteOwnerWait(context.Background(), todoNow(s, todo.ID), work, "new work needs the owner") {
-		t.Fatal("an older review suppressed a new work stretch's owner wait")
-	}
-	if got := todoNow(s, todo.ID).Supervision; got.State == reviewNeedsUser || got.State == reviewAccepted || got.Waits == nil {
+	failSupervisionIf(t, !s.noteOwnerWait(context.Background(), todoNow(s, todo.ID), work, "new work needs the owner"), "an older review suppressed a new work stretch's owner wait")
+	if got := todoNow(s, todo.ID).Supervision; got.State == todobook.ReviewNeedsUser || got.State == todobook.ReviewAccepted || got.Waits == nil {
 		t.Fatalf("the new work stretch's wait is not the supervisor's: %+v", got)
 	}
 }
@@ -319,7 +302,7 @@ func TestOwnerWaitEndsWhenTheAgentGoesOn(t *testing.T) {
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	waitFor(t, "the visible owner wait cleared by work", func() bool {
 		v := todoNow(s, todo.ID).Supervision
-		return v.Waits == nil && v.State != reviewNeedsUser
+		return v.Waits == nil && v.State != todobook.ReviewNeedsUser
 	})
 	f.judge = `{"verdict":"not_done","reason":"还没发"}`
 	agentTurn(s, f, proto.StatusDone, "我按选定的 A 版改了，但还没发", 0)
@@ -335,7 +318,7 @@ func TestOwnerWaitEndsWhenTheAgentGoesOn(t *testing.T) {
 	f.judge = `{"verdict":"done","reason":"按用户选的 A 版发了"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "按你选的 A 版发出去了，PR https://github.com/o/r/pull/7 已合并", 0)
-	waitFor(t, "waits for review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "waits for review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "A 版已发", "checks": completeReviewChecks(todoNow(s, todo.ID))})
 	if res, err := s.runTool(ctx, "server", "conv1", "task_review", raw); err != nil || !strings.Contains(res, "accepted and closed") {
@@ -356,36 +339,10 @@ func TestCancelledWhileTheWorkWaitsOnTheOwner(t *testing.T) {
 	}
 }
 
-// The wait is kept in the database with the ledger, so a manager restart does not let the task be accepted.
-func TestOwnerWaitSurvivesTheLedgerRow(t *testing.T) {
-	at := time.Date(2026, 11, 11, 9, 0, 0, 0, time.UTC)
-	notified := at.Add(time.Minute)
-	v := &Supervision{Supervisor: "conv1", DoneWhen: []string{}, Waits: &OwnerWait{Work: at.Add(-time.Hour), At: at, Reason: "等用户挑一版", NotifiedAt: &notified}}
-	back := supervisionFromRow(v.row("todo_x"))
-	if back.Waits == nil || !back.Waits.At.Equal(at) || !back.Waits.Work.Equal(at.Add(-time.Hour)) || back.Waits.Reason != "等用户挑一版" ||
-		back.Waits.NotifiedAt == nil || !back.Waits.NotifiedAt.Equal(notified) {
-		t.Fatalf("waits back from its row = %+v", back.Waits)
-	}
-	pending := supervisionFromRow((&Supervision{Waits: &OwnerWait{PushPending: true}}).row("todo_pending"))
-	if pending.Waits == nil || !pending.Waits.PushPending {
-		t.Fatalf("pending delivery did not round-trip: %+v", pending.Waits)
-	}
-	c := v.clone()
-	c.Waits.Reason = "changed"
-	if v.Waits.Reason != "等用户挑一版" {
-		t.Fatal("clone shares the wait")
-	}
-	if none := (&Supervision{}).row("todo_y"); none.Waits != nil {
-		t.Fatalf("no wait is written as %s", none.Waits)
-	}
-}
-
 func TestAskUserRejectsUnknownExplicitTodoID(t *testing.T) {
 	s, _ := newQuietService(t)
 	_, err := s.toolAskUser(t.Context(), "box", "w1", json.RawMessage(`{"todo_id":"nope","decision_scope":"owner","why_owner":"priority","prior_decision":"n","new_context":"p","wait":false,"questions":[{"question":"Q","recommend":"A","options":[{"label":"A"},{"label":"B"}]}]}`))
-	if err == nil || !strings.Contains(err.Error(), "does not name an open task") {
-		t.Fatalf("unknown todo_id must be rejected before the card is sent: %v", err)
-	}
+	failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "does not name an open task"), "unknown todo_id must be rejected before the card is sent: %v", err)
 }
 
 func TestReportedUserWaitFollowUp(t *testing.T) {
@@ -410,7 +367,7 @@ func TestReportedUserWaitFollowUp(t *testing.T) {
 				f.setSessions("box", proto.Session{SessionID: "s1abcdef", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone, State: proto.StateUnread, LastText: text, UpdatedAt: time.Now()})
 				s.taskTurnEnded(ctx, "box", "s1abcdef")
 			}
-			s.taskWorking(ctx, "box", "s1abcdef", startRow{})
+			s.taskWorking(ctx, "box", "s1abcdef", turns.StartRow{})
 			reportAs(t, s, `{"kind":"blocked","phase":"waiting","text":"Choose a version","wait_state":{"waiting_on":"user","wait_target":{"ref":"version"},"reason":"Choose a version"}}`)
 			endTurn("Choose a version")
 			waitFor(t, "initial owner wait", func() bool { return todoNow(s, todo.ID).Supervision.Waits != nil })
@@ -418,7 +375,7 @@ func TestReportedUserWaitFollowUp(t *testing.T) {
 			requireSupervisionOK(t, err)
 			failSupervisionIf(t, todoNow(s, todo.ID).Supervision.Waits == nil, "send alone cleared the wait")
 			// A goal continuation retains the wait at start until the agent reports what changed.
-			s.taskWorking(ctx, "box", "s1abcdef", startRow{GoalTurn: tc.report != ""})
+			s.taskWorking(ctx, "box", "s1abcdef", turns.StartRow{GoalTurn: tc.report != ""})
 			question := tc.name == "pending owner question"
 			if question {
 				_, err = s.toolAskUser(ctx, "server", "conv1", json.RawMessage(`{"todo_id":"`+todo.ID+`","decision_scope":"owner",`+askLaterArgs[1:]))
@@ -431,18 +388,18 @@ func TestReportedUserWaitFollowUp(t *testing.T) {
 			wantWait := question || tc.report != "" && tc.want != assistantwire.TaskPhaseDone
 			failSupervisionIf(t, (cur.Supervision.Waits != nil) != wantWait, "wait before judgment: %+v, want wait=%t", cur.Supervision.Waits, wantWait)
 			failSupervisionIf(t, cur.Phase != tc.want || (cur.WaitState != nil) != (tc.want == assistantwire.TaskPhaseWaiting) ||
-				tc.want != assistantwire.TaskPhaseWaiting && cur.runtimeBlock != nil, "phase=%s wait=%+v block=%+v", cur.Phase, cur.WaitState, cur.runtimeBlock)
+				tc.want != assistantwire.TaskPhaseWaiting && cur.RuntimeBlock != nil, "phase=%s wait=%+v block=%+v", cur.Phase, cur.WaitState, cur.RuntimeBlock)
 			if question {
-				s.superviseJudged(ctx, cur, taskWorkingSince(s, todo.ID), taskDoneCheck{Verdict: verdictDone}, nil)
+				s.superviseJudged(ctx, cur, taskWorkingSince(s, todo.ID), turns.TaskDoneCheck{Verdict: verdictDone}, nil)
 			} else if tc.name != "done before judgment" {
 				endTurn("Version A shipped and verified")
 				if tc.want == assistantwire.TaskPhaseWaiting {
 					waitFor(t, "current owner wait", func() bool {
 						w := todoNow(s, todo.ID).Supervision.Waits
-						return w != nil && w.Reason == cur.WaitState.Reason && w.At.After(cur.runtimeAt)
+						return w != nil && w.Reason == cur.WaitState.Reason && w.At.After(cur.RuntimeAt)
 					})
 				} else {
-					waitFor(t, "pending review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+					waitFor(t, "pending review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 				}
 			}
 			_, err = runJSON(t, s, "conv1", "task_review", map[string]any{

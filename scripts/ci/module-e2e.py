@@ -36,7 +36,7 @@ and the Agents page render, and the browser logs no page or console error. Print
 check, writes the evidence (JSON) and the light and dark screenshots to local paths (never commit them), and ends with
 one verdict line: PASS, FAIL or TIMEOUT; exits non-zero on anything but PASS.
 
-    python3 scripts/ci/module-e2e.py --modules voice,health,recording [--checkout <dir>] [--shots <dir>]
+    python3 scripts/ci/module-e2e.py --modules voice,recording [--checkout <dir>] [--shots <dir>]
         [--evidence <file>] [--no-build-web] [--no-mock] [--keep] [--timeout <seconds>]
 
 Needs Go, Node with web/node_modules (npm ci), Chrome for playwright-core (the ms-playwright cache), Docker (DOCKER
@@ -81,14 +81,10 @@ Failed, TimedOut, http, run = smoke.Failed, smoke.TimedOut, smoke.http, smoke.ru
 RECORDING_ID = "6f1c2a3b-0000-4000-8000-00000000e2e1"
 SERVER = {
     "voice": {"extensions": ["voice"], "routes": ["/api/v1/extensions/voice/-/assistant-data"]},
-    "volc": {"extensions": ["volc"], "routes": ["/api/v1/extensions/volc/-/assistant-data"]},
-    "health": {
-        "features": ["health_intake"],
-        # The POSTs change nothing: the page's first draw, and a reminder action the manager refuses (400).
-        "routes": ["/api/v1/assistant/health/intake", "/api/v1/assistant/health/intake/changes",
-                   ["POST", "/api/v1/assistant/health/intake/ui", {}],
-                   ["POST", "/api/v1/assistant/health/water/reminder", {}]],
-    },
+    "volc": {},
+    # Legacy built-in server/internal/modules/health was retired (#42426); live Health runs through the
+    # claimed standalone extensions/health package while Core keeps permanent read-only history routes.
+    "health": {},
     "glasses": {},
     # The knowledge pages Android gates: client-only since #16266 (a full build announces it, Persona Core alone does not,
     # modapi.FullEditionClientModules). Switching it off switches the history import off too (modapi.ImpliedOff), so
@@ -98,26 +94,23 @@ SERVER = {
     # tools reach the MCP through a node, and the selection page's chat list answers 404 for a source without history
     # either way. Its absence is TestKnowledgeUIFollowsItsModule's; here, its flag and the manager's line.
     "knowledge-history": {"hot_alias": True},
-    "recording": {
-        "features": ["meeting_speakers"],
-        "routes": ["/api/v1/recordings",
-                   ["POST", f"/api/v1/recordings/{smoke.KEPT_SPEAKERS}/speakers", {"rev": 999, "ops": []}]],
-        "kept": "recordings",
-        # started an hour ago: an upload older than recording_days (14) is refused as expired
-        "seed": [["PUT", f"/api/v1/recordings/{RECORDING_ID}", {
-            "revision": 1, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600)), "duration": 60, "language": "en", "device": "phone",
-            "title": "Module gate sample recording", "complete": True, "kind": "note",
-            "segments": [{"start": 0, "end": 5, "text": "A made-up sample line for the module gate."}]}]],
-    },
-    "github": {"connectors": ["github"], "routes": ["/api/v1/connectors/github/auth"]},
-    "imessage": {"extensions": ["imessage"]},
+    # Bundled server/extensions/recording was retired (#51770); live recording runs through the standalone official
+    # extensions/recording package while recordingMetadata preserves the module.recording feature flag and Core keeps
+    # stored recordings readable while off.
+    "recording": {"kept": "recordings"},
+    # Bundled server/extensions/github was retired (#51770); live GitHub runs through standalone extensions/github.
+    "github": {},
+    # Bundled server/extensions/imessage was retired (#51770); live Messages runs through standalone extensions/imessage.
+    "imessage": {},
     # Lark: its parts are the bot's client (internal/botport), the lark-cli adapter (internal/cliport) and the assistant's
     # Feishu layer (internal/larkhost), none with a route or list entry of its own. The bot's settings
     # (/api/v1/bots/feishu) are the extension host's and answer in every build (binding and starting are what is refused
     # without the module), and the lark-cli connector exists only where lark.cli is configured, which the test hub is not.
     # So what the gate sees of it is its hello flag and the manager's module list. The web app gates nothing on it.
     "lark": {},
-    "mail": {"connectors": ["mail"], "extensions": ["mail"], "routes": ["/api/v1/mail/accounts"]},
+    # Bundled server/extensions/mail was retired (#51770); live Mail runs through the standalone official
+    # extensions/mail package while mailMetadata preserves the module.mail feature flag and Settings target.
+    "mail": {},
     # its sessions run on the computers (internal/modules/all/node): nothing on the manager but its flag
     "screen-share": {},
     # The ego browser program moved into computer-use (W8-2a): the manager contributes only its manifest and hello
@@ -163,23 +156,6 @@ WEB = {
         ],
         "chunks": [r"/assets/(slots|VoiceCall|VoiceBar|VoiceParts)-[\w-]+\.js", r"/src/modules/voice/"],
         "chunk_when_on": ["mock"],  # its composer slot mounts in a conversation, which only the mock hub has
-    },
-    "health": {
-        "entries": [
-            # Off, /health is not a removed page: #15704 (2026-11-26) makes it the default panel's read-only Health
-            # archive (#13430), so existing conversations, reports and memory stay readable and none of the module's
-            # write entries is on it. The same page a core-only build shows.
-            # The sidebar folds Health under More (SidebarPageList.tsx, collapsed by default), so the gate opens it.
-            {"name": "sidebar entry", "hubs": ["test", "mock"], "page": "/", "ready": {"selector": "a[href='/inbox']"},
-             "selector": "a[href='/health']", "sidebar": True, "fold": "more", "opens": {"url": r"/health"},
-             "off_stays": {"path": "/health",
-                           "shows": [{"name": "the read-only line", "selector": "[data-testid='health-readonly-note']"},
-                                     {"name": "reports", "selector": "[data-testid='health-readonly-reports']"},
-                                     {"name": "memory", "selector": "[data-testid='health-readonly-memory']"}],
-                           "hides": [{"name": "a composer", "selector": "textarea"}]}},
-        ],
-        "chunks": [r"/assets/(Health|HealthReports|HealthIntakePage)-[\w-]+\.js", r"/src/modules/health/"],
-        "chunk_when_on": ["test", "mock"],
     },
     "github": {
         "entries": [
@@ -282,8 +258,9 @@ WEB = {
         "chunks": [r"/assets/RecordingDetail-[\w-]+\.js", r"/src/modules/recording/"],
         "chunk_when_on": ["test"],
     },
-    # briefing, phone-extra, engines-extra, volc, knowledge-ui and knowledge-history have no WEB row on purpose: the web app
-    # gates nothing on their flags.
+    # briefing, health, phone-extra, engines-extra, volc, knowledge-ui and knowledge-history have no WEB row on purpose:
+    # legacy web/src/modules/health was retired (#42341; /health is permanently Core read-only history and live Health
+    # uses generic ExtensionNavPage), and the remaining ids gate no web module entry on their flags.
     # execution-pools has none either: the web app shows pools on the execution_pools capability the manager announces
     # only while the module is loaded, not on its module flag.
     # briefing and knowledge-history change what the hub returns (a scheduled job, the knowledge history import); phone-extra
@@ -615,7 +592,7 @@ def switch_alias(hub, module, enabled):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--modules", help="comma-separated module ids, e.g. voice,health,recording (not needed with --core-only)")
+    ap.add_argument("--modules", help="comma-separated module ids, e.g. voice,recording (not needed with --core-only)")
     ap.add_argument("--checkout", type=Path, default=ROOT, help="the checkout to build (default: this one)")
     ap.add_argument("--shots", type=Path, default=Path.home() / "persona-pr-shots/module-e2e", help="screenshots go here")
     ap.add_argument("--evidence", type=Path, help="the JSON evidence file (default: <shots>/evidence.json)")

@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -27,13 +29,13 @@ func TestWorkerReportQueueReplaysThroughScopedNode(t *testing.T) {
 	}
 	n, _ := testNode(t)
 	n.logger = log.New(io.Discard, "", 0)
-	n.panes = map[string]string{"worker-pane": "worker-session"}
+	n.panes = boundPanes(map[string]string{"worker-pane": "worker-session"})
 	// The test worker and the node share one test process. Model the
 	// worker as the foreground owner, separate from the node's own tree.
 	prev := nodeLineage
 	nodeLineage = func() []int { return nil }
 	t.Cleanup(func() { nodeLineage = prev })
-	n.agents["worker-session"] = host.Agent{PaneID: "worker-pane", ForegroundPID: os.Getpid()}
+	seedLiveAgent(n, "worker-session", host.Agent{PaneID: "worker-pane", ForegroundPID: os.Getpid()})
 	n.stateReady = make(chan struct{})
 	close(n.stateReady)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -86,8 +88,8 @@ func TestQueuedReportCannotBorrowWorkerBindingFromAssistant(t *testing.T) {
 		t.Fatal(err)
 	}
 	n, _ := testNode(t)
-	n.panes = map[string]string{"worker-pane": "real-worker"}
-	n.processes.Register("assistant", "", &assistantProc{id: "assistant", cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}, pidStart: procStartMark(os.Getpid())})
+	n.panes = boundPanes(map[string]string{"worker-pane": "real-worker"})
+	n.processes.Register("assistant", "", testProc(agentexec.ProcessStart{ID: "assistant", Cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}, PIDStart: procStartMark(os.Getpid())}))
 	if n.cliAgentCaller(queued) != "real-worker" {
 		t.Fatal("fixture did not resolve forged binding")
 	}
@@ -108,14 +110,9 @@ func TestBoundWorkerReportSurvivesReconnect(t *testing.T) {
 	}
 	n, hub := runtimeNode(t)
 	const session = "50000000-0000-4000-8000-000000000001"
-	n.panes = map[string]string{"w1:p1": session}
-	n.agents = map[string]host.Agent{session: {Agent: "codex", PaneID: "w1:p1"}}
-	n.state.Sessions[session] = sessionState{TodoCreationID: "todo_example"}
-	token, err := n.issueReadonlyReports()
-	if err != nil {
-		t.Fatal(err)
-	}
-	n.bindReadonlyReports(token, "w1:p1", session)
+	seedLiveAgents(n, map[string]host.Agent{session: {Agent: "codex", PaneID: "w1:p1"}})
+	recordtest.Set(n.state, session, recordtest.Row{TodoCreationID: "todo_example"})
+	token := bindReadonlyReport(t, n, "w1:p1", session)
 	calls := make(chan json.RawMessage, 3)
 	bind := func(h *runtimeHub, offline bool) {
 		h.mu.Lock()
@@ -150,7 +147,7 @@ func TestBoundWorkerReportSurvivesReconnect(t *testing.T) {
 		t.Fatal("invalid transport record")
 	}
 	next, h := runtimeNode(t)
-	next.state.Sessions[session] = sessionState{TodoCreationID: "todo_example"}
+	recordtest.Set(next.state, session, recordtest.Row{TodoCreationID: "todo_example"})
 	bind(h, false)
 	for range 2 {
 		if err := nodeclient.ReplayReports(t.Context(), next.replayWorkerReport); err != nil {
@@ -175,7 +172,7 @@ func TestBoundReportStorageFailureIsNotDelivery(t *testing.T) {
 	}
 	n, hub := runtimeNode(t)
 	const session = "50000000-0000-4000-8000-000000000001"
-	n.panes = map[string]string{"w1:p1": session}
+	n.panes = boundPanes(map[string]string{"w1:p1": session})
 	var calls atomic.Int32
 	hub.mu.Lock()
 	hub.answer = func(method string, args json.RawMessage) (any, error, bool) {
@@ -196,7 +193,7 @@ func TestBoundWorkerReportRejectsChangedScope(t *testing.T) {
 	}
 	n, h := runtimeNode(t)
 	const first = "50000000-0000-4000-8000-000000000001"
-	n.panes = map[string]string{"w1:p1": first}
+	n.panes = boundPanes(map[string]string{"w1:p1": first})
 	var calls atomic.Int32
 	h.mu.Lock()
 	h.answer = func(method string, params json.RawMessage) (any, error, bool) { calls.Add(1); return nil, io.EOF, true }
@@ -206,7 +203,7 @@ func TestBoundWorkerReportRejectsChangedScope(t *testing.T) {
 		t.Fatal("initial report was not accepted")
 	}
 	n.mu.Lock()
-	n.panes["w1:p1"] = "50000000-0000-4000-8000-000000000002"
+	n.panes.Bind(n.paneGrants(), "w1:p1", "50000000-0000-4000-8000-000000000002")
 	n.mu.Unlock()
 	if err := nodeclient.ReplayReports(t.Context(), n.replayWorkerReport); err != nil {
 		t.Fatal(err)

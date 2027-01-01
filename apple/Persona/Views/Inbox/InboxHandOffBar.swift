@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// What Hand to AI can be asked in one tap: the chip's short title and the ask it sends after the item.
@@ -137,7 +138,7 @@ struct InboxHandOffBar: View {
             if was, !now, handOff.sent == nil, let typed, text.isEmpty { text = typed }
             #endif
             guard was, !now, let sent = handOff.sent else { return }
-            Haptics.success()
+            if handOff.goesLater { Haptics.tap() } else { Haptics.success() }
             justSent = true
             #if os(iOS)
             handOff.route?.rememberSource(sent.target)
@@ -365,9 +366,8 @@ struct InboxHandOffBar: View {
             })
         }
         if justSent, let sent = handOff.sent {
-            let to = name(sent.target)
-            let words = handOff.markDone ? String(localized: "Handed to \(to) · marked done") : String(localized: "Handed to \(to)")
-            return Toast(words, style: .success,
+            let notice = handOff.sentNotice(to: name(sent.target))
+            return Toast(notice.words, style: notice.style,
                          action: Toast.Action(title: String(localized: "View [Inbox Hand-Off]")) { openSent() })
         }
         return nil

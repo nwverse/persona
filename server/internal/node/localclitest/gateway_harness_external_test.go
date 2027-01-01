@@ -11,30 +11,46 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakegateway"
 )
 
-// One gateway's address and key start both harnesses' real programs, each on its own protocol (docs/integrations/
-// launchers.md "Several harnesses on one gateway"). Run by hand, with the programs to use:
-// PERSONA_TEST_CLAUDE=… PERSONA_TEST_CODEX=… go test ./internal/node/localclitest -run TestHarnessProgramsOnOneGateway -v
+// A managed channel starts both harnesses' real programs on one address and key, each on its own protocol, and a
+// provider saved for Claude Code alone still starts as it did (docs/integrations/launchers.md "The matrix"). Run by hand,
+// with the programs to use:
+// PERSONA_TEST_CLAUDE=… PERSONA_TEST_CODEX=… go test ./internal/node/localclitest -run TestHarnessProgramsOnAChannel -v
 // The gateway is a local fake; the programs get a new home and a proxy that answers nothing.
-func TestHarnessProgramsOnOneGateway(t *testing.T) {
+func TestHarnessProgramsOnAChannel(t *testing.T) {
 	const key = "fake-gateway-key"
 	gw := fakegateway.New(t, key)
+	channel := models.StoredChannel{Name: "team", DisplayName: "Team Gateway", BaseURL: gw.URL, Auth: "bearer", Share: models.ShareAll,
+		Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}, {Protocol: proto.ProtocolOpenAIResponses}},
+		Models:    []proto.ChannelModel{{Canonical: "claude-opus-5-5"}, {Canonical: "gpt-6.1-sol"}}}
+	// alias is the launcher the channel makes for runtime, as a computer gets it once model is picked.
+	alias := func(runtime, model string) proto.ManagedLauncher {
+		for _, r := range channel.Runs(models.BuiltinRuntimeCaps()) {
+			if r.Runtime == runtime && r.API == "" {
+				l := channel.Alias(r).ManagedLauncher
+				l.APIKey, l.Model = key, model
+				return l
+			}
+		}
+		t.Fatalf("the channel runs no %s", runtime)
+		return proto.ManagedLauncher{}
+	}
 	for _, tc := range []struct {
-		program, path, answer string
-		launcher              proto.ManagedLauncher
-		args                  []string
+		name, program, path, answer string
+		launcher                    proto.ManagedLauncher
+		args                        []string
 	}{
-		{"PERSONA_TEST_CLAUDE", "POST /v1/messages", fakegateway.MessagesAnswer,
-			proto.ManagedLauncher{Name: "team", BaseURL: gw.URL, APIKey: key, Model: "claude-opus-5-5"}, []string{"-p", "ping"}},
-		{"PERSONA_TEST_CODEX", "POST /v1/responses", fakegateway.ResponsesAnswer,
-			proto.ManagedLauncher{Name: "team-codex", Agent: "codex", BaseURL: gw.URL + "/v1", APIKey: key, Model: "gpt-6.1-sol"},
-			[]string{"exec", "--skip-git-repo-check", "ping"}},
+		{"claude on the channel", "PERSONA_TEST_CLAUDE", "POST /v1/messages", fakegateway.MessagesAnswer, alias("claude", "claude-opus-5-5"), []string{"-p", "ping"}},
+		{"codex on the channel", "PERSONA_TEST_CODEX", "POST /v1/responses", fakegateway.ResponsesAnswer, alias("codex", "gpt-6.1-sol"), []string{"exec", "--skip-git-repo-check", "ping"}},
+		{"a provider for claude alone", "PERSONA_TEST_CLAUDE", "POST /v1/messages", fakegateway.MessagesAnswer,
+			proto.ManagedLauncher{Name: "solo", BaseURL: gw.URL, APIKey: key, Model: "claude-opus-5-5"}, []string{"-p", "ping"}},
 	} {
 		agent := tc.launcher.AgentType()
-		t.Run(agent, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			program := os.Getenv(tc.program)
 			if program == "" {
 				t.Skip("set " + tc.program + " to run the real program")
@@ -46,6 +62,9 @@ func TestHarnessProgramsOnOneGateway(t *testing.T) {
 			write(t, filepath.Join(h.home, "real", agent), "#!/bin/sh\nprintf '%s\\n' \"$@\" >> "+argsFile+
 				"\nexport HTTPS_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nexec \"$REAL_PROGRAM\" \"$@\"\n", 0o700)
 			if err := os.Rename(filepath.Join(h.home, "real", agent), filepath.Join(h.home, "bin", agent)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(os.Getenv("CODEX_HOME"), 0o700); err != nil { // Codex refuses one that is not there
 				t.Fatal(err)
 			}
 			exe, err := os.Executable()

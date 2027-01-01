@@ -15,7 +15,9 @@ import (
 	"path/filepath"
 	"time"
 
+	claudeowner "github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/resident"
@@ -85,12 +87,12 @@ func (n *Node) ccPluginPermission(ctx context.Context, pid int, claude claudePro
 	if !n.ccPluginServesPermissions(claude) || n.peer == nil || n.ccPlugins.ClassicPassedOver(sid, pid, time.Now()) {
 		return http.StatusOK, map[string]any{"action": "passthrough"}
 	}
-	if sess := n.claudeProcHerdrSession(claude); n.herdrSessionBlocked(sess) && !n.isAssistantSession(sid) && !n.keptSessions()[sid] {
+	if sess := n.claudeProcHerdrSession(claude); n.herdrSessionBlocked(sess) && !n.isAssistantSession(sid) && !n.listPolicy.KeepHas(sid) {
 		n.noteHerdrSessionID(sid, sess)
 		return http.StatusOK, map[string]any{"action": "passthrough"}
 	}
 	cwd := cmp.Or(req.Cwd, claude.Cwd)
-	if n.sessionBlocked(sid, cwd) {
+	if n.Blocked(sid, cwd) {
 		return http.StatusOK, map[string]any{"action": "passthrough"}
 	}
 	wait := peer.ClampPollWait(req.WaitMS)
@@ -145,7 +147,7 @@ func (n *Node) runCCPluginPermission(entry *resident.Perm, claude claudeProc, in
 	defer n.hookFlights.enter(sid)()
 
 	permTTL := nodeclient.HookTimeout
-	baseCtx := context.WithValue(context.Background(), terminalDecidedKey{}, entry.Decided())
+	baseCtx := context.WithValue(context.Background(), hooks.TerminalKey{}, entry.Decided())
 	askCtx, cancel := context.WithTimeout(baseCtx, permTTL)
 	defer cancel()
 	if !entry.AttachCancel(cancel) {
@@ -172,7 +174,7 @@ func (n *Node) runCCPluginPermission(entry *resident.Perm, claude claudeProc, in
 		AgentType:       string(in.AgentType),
 		MCPServerName:   in.MCPServerName,
 		MCPConfigSource: in.MCPConfigSource,
-		ContextText:     approvalContextText(in.LastAssistantMessage),
+		ContextText:     hooks.ApprovalContextText(in.LastAssistantMessage),
 	}
 	if in.MCPServer != nil {
 		ix.MCPServerName, ix.MCPConfigSource = in.MCPServer.Name, in.MCPServer.Source
@@ -239,7 +241,7 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 		if !*res.Approve {
 			return map[string]any{"behavior": "deny", "message": secgate.PlanDenyMessage(res)}, false
 		}
-		mode := n.resolvePlanApproval(sid, in.PermissionMode, ix, res, desktopEntrypoint(claude.Entrypoint))
+		mode := n.resolvePlanApproval(sid, in.PermissionMode, ix, res, claudeowner.IsDesktopEntrypoint(claude.Entrypoint))
 		return secgate.PlanAllowDecision(in.ToolInput, mode), false
 
 	case askTool:
@@ -312,12 +314,10 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 			}
 			return map[string]any{"behavior": "deny", "message": msg}, false
 		}
-		var input map[string]any
-		_ = json.Unmarshal(in.ToolInput, &input)
-		if input == nil {
-			input = map[string]any{}
-		}
-		d := map[string]any{"behavior": "allow", "updatedInput": input}
+		// Omit updatedInput for unmodified ordinary tool allows: echoing tool_input back
+		// causes Claude Code 2.1.353+ to re-run safetyCheck/dangerousRemoval and reject
+		// the approved call (#43204).
+		d := map[string]any{"behavior": "allow"}
 		if res.Always {
 			d["updatedPermissions"] = []any{map[string]any{
 				"type":        "addRules",
@@ -359,7 +359,7 @@ func (n *Node) outsideAskIDFor(sessionID, toolUseID string) string {
 	if toolUseID == "" {
 		return ""
 	}
-	return outsideAskPrefix + shortHash(sessionID+"\x00"+toolUseID)
+	return outsideAskPrefix + codexask.ShortHash(sessionID+"\x00"+toolUseID)
 }
 
 func (n *Node) dismissOutsideAskFor(sessionID, toolUseID string) {

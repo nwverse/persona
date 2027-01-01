@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"slices"
 	"testing"
@@ -54,7 +55,7 @@ func TestALeadAHandoverWentIntoStartsItsPlans(t *testing.T) {
 			d.s.drainRelays("server", []proto.Session{d.idle(d.leaderID)})
 			d.send(t, d.mainID, d.leaderID, `"text":"how far is it?"`)
 			sent := d.f.sentTo(d.leaderID)
-			d.s.relayOrQueue(context.Background(), d.leaderID, relayMsg{From: "todo_audit", FromTitle: "Task", Tool: noticeTool,
+			d.s.relayOrQueue(context.Background(), d.leaderID, relay.Message{From: "todo_audit", FromTitle: "Task", Tool: relay.NoticeTool,
 				State: "done", Text: "🔔 task done: the export audit", At: time.Now().UTC()})
 			waitFor(t, "the task's report to go in", func() bool { return d.f.sentTo(d.leaderID) == sent+1 })
 			d.f.setItems(taskReport())
@@ -159,7 +160,7 @@ func TestAHandoverInDoubtHoldsTheTurnItOpened(t *testing.T) {
 	d.f.setItems(proto.Item{ID: "r1", Seq: 2, Role: "user", Kind: proto.KindText, Text: sent,
 		Source: &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: d.mainID}})
 	refuseSendsTo(d.f, d.leaderID, nil)
-	if !d.s.handedOver(d.leaderID) {
+	if !d.s.relays.HandedOver(d.leaderID) {
 		t.Fatal("a hand-over in doubt left no mark on the lead")
 	}
 	if !d.planIn(t, d.leaderID, nil) {
@@ -183,11 +184,11 @@ func TestARefusedHandoverLeavesNoMark(t *testing.T) {
 			}
 			refuseSendsTo(d.f, d.leaderID, &rpc.Error{Code: proto.CodeNodeOutdated, Message: "update Persona on this computer"})
 			d.f.setItems(ownerItem("m-owner-2", "and the import as well"))
-			if res := d.tool(t, d.mainID, "conversation_send", `{"id":"`+d.leaderID+`","text":"and the import","quote":"latest"}`); !res.IsError {
-				t.Fatalf("the refused send went: %s", res.Content[0].Text)
+			if res := d.tool(t, d.mainID, "conversation_send", `{"id":"`+d.leaderID+`","text":"and the import","quote":"latest"}`); res.IsError || d.s.relays.QueueCount(d.leaderID) != 1 {
+				t.Fatalf("the refused send: %s", res.Content[0].Text)
 			}
 			refuseSendsTo(d.f, d.leaderID, nil)
-			if got := d.s.handedOver(d.leaderID); got != before {
+			if got := d.s.relays.HandedOver(d.leaderID); got != before {
 				t.Fatalf("marked %v after a refused try (%s)", got, name)
 			}
 		})
@@ -219,7 +220,7 @@ func TestTheLeadsMarkSurvivesARestartDuringTheSend(t *testing.T) {
 	}
 	restarted := newStartRuleHarness(t, planUpdateStore{&planMemStore{memStore: memStoreOf(during), plans: map[string]db.TaskPlanRow{}}})
 	stopHolds(t, restarted.s)
-	if !restarted.s.handedOver(restarted.leaderID) {
+	if !restarted.s.relays.HandedOver(restarted.leaderID) {
 		t.Fatal("after a restart during the send the lead's mark was gone")
 	}
 }
@@ -232,7 +233,7 @@ func TestALeadsMarkAfterAHandoverSurvivesARestart(t *testing.T) {
 	d.handOver(t)
 	restarted := newStartRuleHarness(t, st)
 	stopHolds(t, restarted.s)
-	if !restarted.s.handedOver(restarted.leaderID) {
+	if !restarted.s.relays.HandedOver(restarted.leaderID) {
 		t.Fatal("after a restart the lead's mark was gone")
 	}
 }
@@ -276,7 +277,7 @@ func TestAContinuationStartsTheCurrentRelayedWordsAtOnce(t *testing.T) {
 		t.Fatal("the original plan on the owner's direct words waits for Start")
 	}
 	todo := onlyTodo(d.s)
-	before, ok := d.s.briefOfTodo(todo.ID)
+	before, ok := d.s.tbriefs.OfTodo(d.s, todo.ID)
 	if !ok || before.Request == nil || before.Request.MessageID != "m-earlier" {
 		t.Fatalf("original brief = %+v", before)
 	}
@@ -300,7 +301,7 @@ func TestAContinuationStartsTheCurrentRelayedWordsAtOnce(t *testing.T) {
 	if continued == nil || !continued.Tasks[0].UserRequested {
 		t.Fatalf("continuation = %+v", continued)
 	}
-	after, ok := d.s.briefOfTodo(todo.ID)
+	after, ok := d.s.tbriefs.OfTodo(d.s, todo.ID)
 	if !ok || after.ID != before.ID || after.Request == nil || after.Request.MessageID != before.Request.MessageID {
 		t.Fatalf("continuation replaced the original brief: before %+v, after %+v", before, after)
 	}
@@ -313,7 +314,7 @@ func TestAMarkedLeadsOwnWritablePlanStartsWithoutAPush(t *testing.T) {
 	stopHolds(t, d.s)
 	d.handOver(t)
 	d.f.setItems(taskReport())
-	if !d.s.handedOver(d.leaderID) {
+	if !d.s.relays.HandedOver(d.leaderID) {
 		t.Fatal("the hand-over left no mark on the lead")
 	}
 	pushed := len(d.f.pushed())
@@ -357,7 +358,7 @@ func TestLegacyWriterRefusalReleasesOnlyNewHandover(t *testing.T) {
 		refuseSendsTo(d.f, d.leaderID, &rpc.Error{Code: "-32600", Message: "codex: thread example already has an active writer"})
 		d.f.setItems(ownerItem("m-owner-2", "and the import as well"))
 		d.send(t, d.mainID, d.leaderID, `"text":"and the import","quote":"latest"`)
-		if d.s.handedOver(d.leaderID) != before || d.s.queuedFor(d.leaderID) != 1 {
+		if d.s.relays.HandedOver(d.leaderID) != before || d.s.relays.QueueCount(d.leaderID) != 1 {
 			t.Fatalf("writer refusal changed prior hold=%v or lost queued handover", before)
 		}
 	}

@@ -3,32 +3,30 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"os"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// errCodexMultipleOwners is returned by codexOwner when more than one ready app-server of the same Codex home
-// has a thread loaded and the caller did not specify a manager-leased route (#12604).
-var errCodexMultipleOwners = errors.New("仅查看：多个 app-server 声称运行这个会话，不能确定发送目标") // i18n-ignore
 
 // codeRouteUnavailable is returned when a manager-leased route is no longer live/loaded on this node (#12604).
 const codeRouteUnavailable = "route_unavailable"
 
-type sessionRouteKey struct{}
-
 func withSessionRoute(ctx context.Context, route proto.SessionRouteRef) context.Context {
-	return context.WithValue(ctx, sessionRouteKey{}, route)
+	return context.WithValue(ctx, sessionexec.RouteKey{}, route)
 }
 
 func sessionRouteFrom(ctx context.Context) (proto.SessionRouteRef, bool) {
-	route, ok := ctx.Value(sessionRouteKey{}).(proto.SessionRouteRef)
+	route, ok := ctx.Value(sessionexec.RouteKey{}).(proto.SessionRouteRef)
 	return route, ok && route.Valid()
 }
 
@@ -63,88 +61,12 @@ func admissionFrom(ctx context.Context) sessionexec.Admission {
 	return a
 }
 
-func codexOwnerRefusal(err error, fallback string) error {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re
-	}
-	return refusal("codex_read_only", firstNonEmpty(err.Error(), fallback), nil)
-}
-
-// parseRouteParam extracts an optional manager-supplied `route` from RPC params.
-func parseRouteParam(params json.RawMessage) (proto.SessionRouteRef, bool) {
-	r, present, valid := runtimeextras.ParseRouteParamStrict(params)
-	return r, present && valid
-}
-
 func parseRouteParamStrict(params json.RawMessage) (proto.SessionRouteRef, bool, bool) {
 	return runtimeextras.ParseRouteParamStrict(params)
 }
 
-func remoteRouteID(c *codexRemote) proto.SessionRouteID {
-	if c == nil {
-		return ""
-	}
-	if c.spec.ID != "" {
-		return proto.SessionRouteID(c.spec.ID)
-	}
-	return proto.SessionRouteID(c.spec.Endpoint)
-}
-
-// codexOwnerCtx returns the app-server owning session id, honoring a manager-leased app_server route in ctx (#12604).
-// Without an explicit app_server route in ctx, it keeps codexOwner's existing local rules unchanged.
-func (n *Node) codexOwnerCtx(ctx context.Context, id string) (*codexRemote, remoteThread, error) {
-	route, ok := sessionRouteFrom(ctx)
-	if !ok || route.Kind != proto.SessionRouteAppServer {
-		return n.codexOwner(id)
-	}
-	return n.codexOwnerByRoute(id, route)
-}
-
-func (n *Node) codexOwnerByRoute(id string, route proto.SessionRouteRef) (*codexRemote, remoteThread, error) {
-	if n.codexBlocked(id) {
-		return nil, remoteThread{}, errors.New("会话 ID 与另一来源重复，不能判断操作目标")
-	}
-	if n.codices == nil {
-		return nil, remoteThread{}, routeUnavailable(route)
-	}
-	src, known := n.codexSource(id)
-	threadID := src.thread
-	home := src.home
-	if !known {
-		threadID = n.runtimeCodexThreadOf(id)
-		if threadID == "" {
-			return nil, remoteThread{}, routeUnavailable(route)
-		}
-	}
-
-	n.codices.mu.Lock()
-	var remotes []*codexRemote
-	for _, c := range n.codices.remotes {
-		remotes = append(remotes, c)
-	}
-	n.codices.mu.Unlock()
-
-	for _, c := range remotes {
-		if remoteRouteID(c) != route.ID {
-			continue
-		}
-		if home != "" && c.spec.Home != home {
-			continue
-		}
-		c.mu.Lock()
-		t, has := c.threads[threadID]
-		ready := c.ready
-		c.mu.Unlock()
-		if ready && has && !t.provisional {
-			return c, t, nil
-		}
-	}
-	return nil, remoteThread{}, routeUnavailable(route)
-}
-
-// runtimeCodexThreadOf returns the Codex thread UUID named by a connected runtime session id, if any.
-func (n *Node) runtimeCodexThreadOf(id string) string {
+// RuntimeThread returns the Codex thread UUID named by a connected runtime session id, if any.
+func (n *Node) RuntimeThread(id string) string {
 	if n.runtimes == nil || id == "" {
 		return ""
 	}
@@ -168,25 +90,6 @@ func (n *Node) runtimeCodexThreadOf(id string) string {
 	return ""
 }
 
-// codexSessionIDForRoute maps a session ID (which may be a runtime session ID sharing a Codex thread) to the
-// Codex public session ID on the leased app-server route, falling back to id if already a Codex ID or unavailable.
-func (n *Node) codexSessionIDForRoute(id string, route proto.SessionRouteRef) string {
-	if _, known := n.codexSource(id); known {
-		return id
-	}
-	c, t, err := n.codexOwnerByRoute(id, route)
-	if err != nil {
-		return id
-	}
-	if t.publicID != "" {
-		return t.publicID
-	}
-	if pub := n.registerCodex(c.spec.Home, t.id, t.path); pub != "" {
-		return pub
-	}
-	return id
-}
-
 // The pane on a dialog answer is a constraint, never authority to type. A host
 // scan can omit a slow pane, so confirm a missing binding once before refusing.
 func (n *Node) confirmCodexPane(ctx context.Context, id, pane string, expected proto.SessionRouteRef) bool {
@@ -194,7 +97,7 @@ func (n *Node) confirmCodexPane(ctx context.Context, id, pane string, expected p
 	// already rejects a lease that selects the runtime instead.
 	if _, live := n.agent(id); !live {
 		h, ref, err := n.paneHost(pane)
-		_, known := n.codexSource(id)
+		_, known := n.codexPool.Source(id)
 		if !known || err != nil || ref.Kind != host.Herdr && ref.Kind != host.HerdrCore || n.refreshHostForPaneStrict(ctx, h, pane) != nil {
 			return false
 		}
@@ -223,74 +126,6 @@ func (n *Node) codexTerminalControlRoute(method, id string) proto.SessionRouteRe
 		}
 	}
 	return terminalAgentRoute(a).Ref()
-}
-
-// codexLoadedSummary aggregates status and core metadata across ready app-server instances holding id's thread
-// when multiple instances claim it, so a manager with session_route_leases_v1 gets accurate row metadata while
-// older managers still see ReadOnlyReason = errCodexMultipleOwners.
-func (n *Node) codexLoadedSummary(id string) (remoteThread, bool) {
-	if n.codices == nil {
-		return remoteThread{}, false
-	}
-	src, known := n.codexSource(id)
-	if !known {
-		return remoteThread{}, false
-	}
-	n.codices.mu.Lock()
-	var remotes []*codexRemote
-	for _, c := range n.codices.remotes {
-		if c.spec.Home == src.home {
-			remotes = append(remotes, c)
-		}
-	}
-	n.codices.mu.Unlock()
-
-	var best remoteThread
-	found := false
-	statusRank := func(st string) int {
-		switch st {
-		case proto.StatusWorking:
-			return 3
-		case proto.StatusBlocked:
-			return 2
-		case proto.StatusDone, proto.StatusIdle:
-			return 1
-		default:
-			return 0
-		}
-	}
-	for _, c := range remotes {
-		c.mu.Lock()
-		t, ok := c.threads[src.thread]
-		ready := c.ready
-		c.mu.Unlock()
-		if !ready || !ok || t.provisional {
-			continue
-		}
-		if !found {
-			best, found = t, true
-			continue
-		}
-		if statusRank(t.status) > statusRank(best.status) {
-			best.status = t.status
-		}
-		if (t.status == proto.StatusWorking || t.status == proto.StatusBlocked) && t.externalTurn {
-			best.externalTurn = true
-		}
-		if best.title == "" {
-			best.title = t.title
-		}
-		if best.cwd == "" {
-			best.cwd = t.cwd
-		}
-		if best.model == "" {
-			best.model = t.model
-		}
-		if best.parent == "" {
-			best.parent = t.parent
-		}
-	}
-	return best, found
 }
 
 // runtimeForRoute finds the specific connected runtime matching a manager-leased runtime route (#12604).
@@ -343,4 +178,183 @@ func (n *Node) paneForRoute(id string, route proto.SessionRouteRef) (string, err
 		}
 	}
 	return "", routeUnavailable(route)
+}
+
+// terminalRouteAliasSession resolves a companion address a manager leased a terminal route for
+// (agy-<conversation>) to the pane-derived row id the route names. An address no live pane shows,
+// or a lease for another pane, stays unresolved so paneForRoute refuses it as before.
+func (n *Node) terminalRouteAliasSession(id string, route proto.SessionRouteRef) string {
+	if _, ok := agyConversationID(id); !ok {
+		return id
+	}
+	rowID, a, _ := n.agyOpenIn(id)
+	if rowID == "" || terminalRouteID(a.PaneID) != route.ID || a.AgentStatus == proto.StatusOffline {
+		return id
+	}
+	return rowID
+}
+
+// codexServes reports whether an app-server answers for session id: the one the manager's route names, or, without a
+// route, that of a Codex which no terminal here runs. A session a connected runtime lists is the runtime's, also when
+// its thread is in this machine's own Codex inventory (a Codex CLI process the runtime hosts, #12604).
+func (n *Node) codexServes(id string, route proto.SessionRouteRef, hasRoute bool) bool {
+	if hasRoute {
+		return route.Kind == proto.SessionRouteAppServer
+	}
+	h, _, _ := n.runtimes.belongs(id)
+	return h == nil && n.externalCodex(id)
+}
+
+// turnOwner finds the connection that runs session id's turn: an app-server, else the plugin the manager's route names,
+// else the plugin that has the session, else the terminal. It is nil when the turn is the assistant's or belongs to a
+// session handleMethod has calls of its own for: a work agent's pane, also where it holds a plugin's session (Agy,
+// Cursor), a pane without a reader, a stopped omp and a stored Cursor conversation. The binding names the session as the
+// owner knows it.
+func (n *Node) turnOwner(ctx context.Context, id string, route proto.SessionRouteRef, hasRoute bool, hubAt time.Time) (agentexec.Interrupter, agentexec.Binding, error) {
+	const method = "session.interrupt"
+	none := agentexec.Binding{}
+	assistantTarget := func() (agentexec.Interrupter, agentexec.Binding, error) {
+		return n.resolveAssistant(ctx, id, n.assistantInput(hubAt))
+	}
+	if n.codexServes(id, route, hasRoute) {
+		return n.codexPool, agentexec.SessionBinding(id), nil
+	}
+	paneNamed := hasRoute && route.Kind != proto.SessionRouteRuntime // by the manager: no plugin and no work agent is asked
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return nil, none, err
+	}
+	if n.runtimeAssistant(id) || paneNamed && n.isAssistantSession(id) {
+		return assistantTarget()
+	}
+	if paneNamed {
+		return terminalTurn{n}, agentexec.SessionBinding(id), nil
+	}
+	turn, live, err := runtimeTurn{n: n, leased: hasRoute}, true, error(nil)
+	if hasRoute {
+		if turn.h, id, turn.gen, live = n.runtimeForRouteGen(route); !live {
+			return nil, none, routeUnavailable(route)
+		}
+		if turn.gen, turn.memRev, err = n.validateDesktopOwner(ctx, method, id, turn.h, turn.gen, true); err != nil {
+			return nil, none, err
+		}
+	}
+	if _, _, held := n.agyOpenCall(method, id); held {
+		return nil, none, nil
+	}
+	if !hasRoute {
+		if a, live := n.agent(id); live && a.Agent == cursorAgent {
+			return nil, none, nil
+		}
+		if turn.h, turn.gen, turn.memRev, err = n.runtimeForGen(ctx, method, id); err != nil {
+			return nil, none, err
+		}
+		if turn.h == nil {
+			a, _ := n.agent(id)
+			_, work := n.workAgentPaneOwner(a)
+			if _, unread := n.terminalOnly(id); work || unread || n.ompStopped(method, id) || n.cursorStored(method, id) {
+				return nil, none, nil
+			}
+			if n.isAssistantSession(id) {
+				return assistantTarget()
+			}
+			return terminalTurn{n}, agentexec.SessionBinding(id), nil
+		}
+	}
+	return turn, agentexec.SessionBinding(id), nil
+}
+
+// runtimeTurn interrupts a session of the plugin connected as h, unless h is no longer what the lookup found.
+type runtimeTurn struct {
+	n           *Node
+	h           *runtimeConn
+	gen, memRev uint64
+	leased      bool
+}
+
+func (o runtimeTurn) Interrupt(ctx context.Context, b agentexec.Binding, req agentexec.InterruptRequest) (agentexec.InterruptOutcome, error) {
+	id := string(b.SessionID)
+	desktop := isAgyDesktopSessionID(id)
+	ctx = runtimeextras.WithRuntimeDispatchCtx(ctx, o.gen, o.leased)
+	if desktop {
+		ctx = runtimeextras.WithRuntimeDesktopDispatchCtx(ctx, o.gen, o.leased, o.memRev)
+	}
+	dispatch := runtimeDispatchFrom(ctx)
+	gen, err := o.n.runtimes.checkDispatchCtx(o.h, id, desktop, dispatch)
+	if err != nil {
+		return 0, err
+	}
+	o.h.mu.Lock()
+	can := o.h.hello.Caps.Interrupt
+	o.h.mu.Unlock()
+	if !can {
+		return 0, errRuntimeUnsupported(o.h.label(), "中断")
+	}
+	return o.n.interruptRuntimeTurn(runtimeextras.PreserveRuntimeDispatchCtx(ctx, dispatch, gen), o.h, id, req.Interactive, req.Source, req.Reason)
+}
+
+// terminalTurn interrupts a session in a terminal: one Esc in its pane, unless whoever runs there says that Esc stops
+// nothing now. It does not wait for the session's write lock, so a message on its way in never holds Stop back.
+type terminalTurn struct{ n *Node }
+
+func (o terminalTurn) Interrupt(ctx context.Context, b agentexec.Binding, req agentexec.InterruptRequest) (agentexec.InterruptOutcome, error) {
+	n, id := o.n, string(b.SessionID)
+	if _, live := n.agent(id); !live {
+		// A claude outside Persona's panes (the desktop app's, another terminal's): through its inbox (claudebg.go).
+		if handled, err := n.interruptOutside(ctx, id); err != nil {
+			return 0, err
+		} else if handled {
+			return agentexec.InterruptRequested, nil
+		}
+	}
+	if err := n.switching().Refusal(id); err != nil { // as keys says it, before the turn's state
+		return 0, err
+	}
+	// Resolve once, then judge the agent on that actual route. paneFor may discover a host agent or an outside
+	// tmux Claude that the first lookup did not know; both need the same no-Esc-on-idle guard (#10827).
+	pane, err := n.paneFor(ctx, id)
+	over := n.turnOver(id) // before the key: the Escape itself may end a turn
+	background := over && n.backgroundRuns(id)
+	if err == nil {
+		a, live := n.agent(id)
+		if !n.paneOwner(paneSend{n: n, id: id}, a).escStops(ctx, pane, a, live) {
+			if !live {
+				// There is no host agent for turnOver here: the owner's own word proves the foreground is over. Keep the
+				// background-specific result on this route too, instead of reporting plain not_running (#10828).
+				background = n.backgroundRuns(id)
+			}
+			if background {
+				// No Escape goes into a finished turn's box (#10827), but a background command still running is not a
+				// successful interruption either: keep #10828's explicit outcome and terminal recovery instruction.
+				return 0, refusal(proto.CodeTurnOverBackground, i18n.T(i18n.From(ctx), "rpc-errors."+proto.CodeTurnOverBackground), nil)
+			}
+			return agentexec.InterruptNotRunning, nil
+		}
+	}
+	qPath := n.transcriptPath(id)
+	qStat, _ := os.Stat(qPath) // nil without a transcript
+	n.listPolicy.Suggestions().Drop(id)
+	if err != nil {
+		return 0, err
+	}
+	n.logf("session %s: sending Esc source=session.interrupt at_ms=%d", id, time.Now().UnixMilli())
+	h, ref, err := n.paneHost(pane)
+	if err != nil {
+		return 0, err
+	}
+	outcome, err := termhost.NewPaneDriver(h, ref).Interrupt(ctx, b, req)
+	if err != nil {
+		return 0, err
+	}
+	n.withdraws.rearm(id)
+	if qPath != "" {
+		n.forgetMeta(qPath)
+		n.notifySessionsSoon()
+		if qStat != nil {
+			transcripttail.GoWatchQueueChanges(&n.firstWait, n.firstPromptParent, qPath, qStat.Size(), qStat.ModTime(), func() {
+				n.forgetMeta(qPath)
+				n.notifySessionsSoon()
+			})
+		}
+	}
+	return outcome, nil
 }

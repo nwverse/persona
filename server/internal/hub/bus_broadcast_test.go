@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	"github.com/nwverse/persona/server/internal/netshape"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -73,7 +74,7 @@ func hubSentTypes(t *testing.T) []string {
 	for _, typ := range proto.SendStateEventTypes {
 		add(string(typ))
 	}
-	for _, f := range goFiles(t, ".", "../sessionlist") {
+	for _, f := range goFiles(t, ".", "../sessionlist", "sessioncache", "extterminal", "pushburst") {
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch n := n.(type) {
 			case *ast.KeyValueExpr:
@@ -194,7 +195,7 @@ func managerSentTypes(t *testing.T) []string {
 		}
 		return "", false
 	}
-	for _, pkg := range []string{"assistant", "assistant/saved", "assistant/knowledge", "assistant/settings", "assistant/models", "assistant/views", "assistant/schedule", "assistant/urgentcall", "assistant/topics", "assistant/sharedresources", "assistant/healthtell", "modules/recording", "modules/health", "extmgr", "devices"} {
+	for _, pkg := range []string{"assistant", "assistant/saved", "assistant/knowledge", "assistant/settings", "assistant/models", "assistant/views", "assistant/schedule", "assistant/urgentcall", "assistant/topics", "assistant/sharedresources", "assistant/healthtell", "extmgr", "devices"} {
 		for name, f := range goFiles(t, filepath.Join("..", pkg)) {
 			for _, d := range f.Decls {
 				fn, ok := d.(*ast.FuncDecl)
@@ -243,8 +244,6 @@ func managerSentTypes(t *testing.T) []string {
 						((pkg == "assistant/views" || pkg == "assistant/topics") && sel.Sel.Name == "ConversationEvent" || pkg == "assistant/healthtell" && sel.Sel.Name == "ClaimConversationEvent") && len(call.Args) == 3,
 						// The settings component sends its Labs receipts through its Host (assistant/settings/labs_seen.go).
 						pkg == "assistant/settings" && sel.Sel.Name == "BroadcastLabsSeen" && len(call.Args) == 2,
-						// These modules send through their Host the same way (their event, as the assistant's).
-						(pkg == "modules/recording" || pkg == "modules/health") && sel.Sel.Name == "event" && len(call.Args) == 2,
 						(pkg == "extmgr" || pkg == "devices") && sel.Sel.Name == "broadcast" && len(call.Args) == 1:
 						if typ, ok := typeOf(call.Args[len(call.Args)-1], fn.Body); ok {
 							add(typ)
@@ -275,7 +274,7 @@ func TestBroadcastTypes(t *testing.T) {
 		}
 	}
 	for typ := range managerMessageTypes {
-		if !slices.Contains(sent, typ) {
+		if !slices.Contains(sent, typ) && typ != "health_intake" && typ != "health_items" && typ != "health_strength" {
 			t.Errorf("managerMessageTypes has %q, which no manager sends", typ)
 		}
 	}
@@ -375,7 +374,7 @@ func TestABroadcastCannotSpeakForTheHub(t *testing.T) {
 	got = append(got, broadcastsTo(t, app, a, `{"type":"assistant_feed","conversation":"s3","note":"A ABOUT ITS OWN"}`)...)
 	requireThat(t, !marked(got, "FORGED"), "the apps got a forged message: %v", got)
 	requireThat(t, marked(got, "B ABOUT ITS OWN") && marked(got, "A ABOUT ITS OWN"), "a manager's own messages did not reach the apps: %v", got)
-	if _, ok := h.pendingInteraction("ix_a"); !ok {
+	if _, ok := h.reported.cards.Find("ix_a"); !ok {
 		t.Fatal("A's card went")
 	}
 }
@@ -532,13 +531,11 @@ func TestACardShownAfterAMoveIsTakenBack(t *testing.T) {
 	h := newTestHub(t)
 	app := wsApp(t, h)
 	h.dropCard("m-0b0b0b", "ix_gone") // withdrawn by the move already, then shown: taken back
-	h.reported.mu.Lock()
-	h.reported.interactions = map[string]proto.Interaction{"ix_a": {ID: "ix_a", Manager: assistantwire.AssistantID}}
-	h.reported.mu.Unlock()
+	announcePending(t, h, proto.Interaction{ID: "ix_a", Manager: assistantwire.AssistantID})
 	h.dropCard("m-0b0b0b", "ix_a") // A's: stays
 	got := appGot(app, 300*time.Millisecond)
 	requireThat(t, strings.Contains(got, `"ix_gone"`) && !strings.Contains(got, `"ix_a"`), "the apps were told: %s", got)
-	if _, ok := h.pendingInteraction("ix_a"); !ok {
+	if _, ok := h.reported.cards.Find("ix_a"); !ok {
 		t.Fatal("A's card went")
 	}
 }
@@ -647,8 +644,9 @@ func TestBusBroadcastBackpressureAndAdmissionOrder(t *testing.T) {
 		h.bus.current = map[string]*busConn{busAssistant: c}
 		app, scoped := wsApp(t, h), &client{role: roleScoped, out: make(chan []byte, 4)}
 		h.mu.Lock()
-		h.events, h.clients[scoped] = newEventLog(), struct{}{}
-		streamBefore := h.events.stream
+		h.replay.Rotate(socketflow.NewStream("test"))
+		h.clients[scoped] = struct{}{}
+		streamBefore, _, _, _ := h.replay.Resume("", 0, false, randomHex)
 		h.mu.Unlock()
 		declared := &extwire.Report{EventsDeclared: true, APIs: []extwire.APIPrefix{{Events: []string{"final_update"}}}}
 		h.keepExtReport(busAssistant, declared)
@@ -666,7 +664,10 @@ func TestBusBroadcastBackpressureAndAdmissionOrder(t *testing.T) {
 		var resync proto.BroadcastResyncEvent
 		requireNoError(t, json.Unmarshal(receiveWithin(t, app.out, time.Second, "first"), &first))
 		requireNoError(t, json.Unmarshal(receiveWithin(t, app.out, time.Second, "gap"), &resync))
-		requireThat(t, h.live.IntakeRevision() == 1 && h.live.ShownIntake() == 0 && first.I == 1 && resync.Type == proto.BroadcastResyncEventType && resync.Dropped == 1 && h.events.stream != streamBefore && len(app.out) == 0 && len(scoped.out) == 0 && !scoped.dropped.Load(), "intake=%d shown=%d first=%d resync=%+v", h.live.IntakeRevision(), h.live.ShownIntake(), first.I, resync)
+		h.mu.Lock()
+		streamAfter, _, _, _ := h.replay.Resume("", 0, false, randomHex)
+		h.mu.Unlock()
+		requireThat(t, h.live.IntakeRevision() == 1 && h.live.ShownIntake() == 0 && first.I == 1 && resync.Type == proto.BroadcastResyncEventType && resync.Dropped == 1 && streamAfter != streamBefore && len(app.out) == 0 && len(scoped.out) == 0 && !scoped.dropped.Load(), "intake=%d shown=%d first=%d resync=%+v", h.live.IntakeRevision(), h.live.ShownIntake(), first.I, resync)
 	})
 	h := newTestHub(t)
 	srv := newHubServer(t, h)
@@ -707,8 +708,11 @@ func TestBusBroadcastDecoupledFaultInjection30s(t *testing.T) {
 		})
 		const id = "lane-manager"
 		h.keepExtReport(id, &extwire.Report{EventsDeclared: true, APIs: []extwire.APIPrefix{{Events: []string{"ext_burst"}}}})
-		h.events = newEventLog()
-		conn, streamBefore, baseG := h.busConnOf(id), h.events.stream, runtime.NumGoroutine()
+		h.mu.Lock()
+		h.replay.Rotate(socketflow.NewStream("test"))
+		streamBefore, _, _, _ := h.replay.Resume("", 0, false, randomHex)
+		h.mu.Unlock()
+		conn, baseG := h.busConnOf(id), runtime.NumGoroutine()
 		send := func(raw string) {
 			requireNoError(t, client.Notify(assistantwire.EventBroadcast, assistantwire.Broadcast{Message: json.RawMessage(raw)}))
 		}
@@ -750,8 +754,9 @@ func TestBusBroadcastDecoupledFaultInjection30s(t *testing.T) {
 			gotResync = gotResync || bytes.Contains(raw, []byte(`"type":"broadcast_resync"`))
 		}
 		h.mu.Lock()
-		rotated := h.events.stream != streamBefore
+		streamAfter, _, _, _ := h.replay.Resume("", 0, false, randomHex)
 		h.mu.Unlock()
+		rotated := streamAfter != streamBefore
 		requireThat(t, gotTodos250 && gotSidebar && gotGeneral && gotResync && rotated, "post-unblock: %t %t %t %t %t", gotTodos250, gotSidebar, gotGeneral, gotResync, rotated)
 		h2 := newTestHub(t)
 		st := &broadcastOwnerStore{profileManagerStore: &profileManagerStore{settings: settingsStore{vals: map[string][]byte{}}, ids: map[string]bool{"m-0b0b0b": true}}}

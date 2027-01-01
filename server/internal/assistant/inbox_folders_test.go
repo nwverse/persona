@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,11 +23,11 @@ func folderHub(t *testing.T, n int) *inboxHub {
 		t.Fatal(err)
 	}
 	waitNeedsYouIdle(t, h.Service)
-	h.Service.inbox.folderCfg = InboxFolderConfig{Enabled: true}
+	h.Service.inbox.SetPathCfg(ledger.NewPathConfig(true, ""))
 	at := time.Date(2026, 11, 9, 9, 0, 0, 0, time.UTC)
 	for i := 1; i <= n; i++ {
 		id := fmt.Sprintf("f%d", i)
-		h.Service.inbox.items[id] = &InboxItem{ID: id, Kind: KindMail, Title: "Build failed #" + id, Sender: "ci@example.com",
+		h.Service.inbox.look().Items()[id] = &record.InboxItem{ID: id, Kind: record.KindMail, Title: "Build failed #" + id, Sender: "ci@example.com",
 			Preview: "The build failed", Last: "1", Context: "x", UpdatedAt: at.Add(-time.Duration(i) * time.Minute)}
 	}
 	return h
@@ -45,7 +47,7 @@ func TestFileFoldersInBatches(t *testing.T) {
 	model, calls := captureModel(t, string(raw))
 	h.in.model = model
 	// one item the user filed by hand: never asked about, shown as an example
-	h.Service.inbox.items["mine"] = &InboxItem{ID: "mine", Kind: KindDM, Title: "Release plan", Sender: "Example Person", Last: "1",
+	h.Service.inbox.look().Items()["mine"] = &record.InboxItem{ID: "mine", Kind: KindDM, Title: "Release plan", Sender: "Example Person", Last: "1",
 		Folder: "projects/example/releases", FolderBy: FolderByUser, UpdatedAt: time.Now()}
 
 	h.Service.fileFolders(ctx)
@@ -62,7 +64,7 @@ func TestFileFoldersInBatches(t *testing.T) {
 	if n := strings.Count(got[0].User, "\nid："); n != 20 {
 		t.Errorf("first batch has %d items", n)
 	}
-	for id, it := range h.Service.inbox.items {
+	for id, it := range h.Service.inbox.look().Items() {
 		switch {
 		case id == "mine":
 			if it.Folder != "projects/example/releases" || it.FolderBy != FolderByUser {
@@ -73,7 +75,7 @@ func TestFileFoldersInBatches(t *testing.T) {
 				t.Errorf("%s: %q by %q of %q, want unfiled and asked", id, it.Folder, it.FolderBy, it.FolderOf)
 			}
 		default:
-			if it.Folder != "work/alerts/ci" || it.FolderBy != FolderByModel {
+			if it.Folder != "work/alerts/ci" || it.FolderBy != record.FolderByModel {
 				t.Errorf("%s: %q by %q", id, it.Folder, it.FolderBy)
 			}
 			if !h.st.saved(id) {
@@ -87,8 +89,8 @@ func TestFileFoldersInBatches(t *testing.T) {
 		t.Errorf("a second pass asked again: %d calls", n)
 	}
 	// new messages in an unfiled item: it is asked again; a filed one keeps its folder
-	h.Service.inbox.items["f3"].Last = "2"
-	h.Service.inbox.items["f4"].Last = "2"
+	h.Service.inbox.look().Items()["f3"].Last = "2"
+	h.Service.inbox.look().Items()["f4"].Last = "2"
 	h.Service.fileFolders(ctx)
 	last := calls()[len(calls())-1]
 	if len(calls()) != 3 || !strings.Contains(last.User, "id：f3") || strings.Contains(last.User, "id：f4") {
@@ -98,7 +100,7 @@ func TestFileFoldersInBatches(t *testing.T) {
 
 func TestFileFoldersOffAsksNothing(t *testing.T) {
 	h := folderHub(t, 3)
-	h.Service.inbox.folderCfg.Enabled = false
+	h.Service.inbox.SetPathCfg(ledger.PathConfig{})
 	model, calls := captureModel(t, `{"folders":{}}`)
 	h.in.model = model
 	h.Service.fileFolders(context.Background())
@@ -114,7 +116,7 @@ func TestFileFoldersModelFails(t *testing.T) {
 	t.Cleanup(srv.Close)
 	h.in.model = modelAt(t, srv.URL)
 	h.Service.fileFolders(context.Background())
-	for id, it := range h.Service.inbox.items {
+	for id, it := range h.Service.inbox.look().Items() {
 		if it.Folder != "" || it.FolderOf != "" {
 			t.Errorf("%s: %q of %q after a failed call: the next pass must ask again", id, it.Folder, it.FolderOf)
 		}
@@ -125,7 +127,7 @@ func TestFileFoldersModelFails(t *testing.T) {
 func TestInboxFolderTools(t *testing.T) {
 	ctx := context.Background()
 	h := folderHub(t, 3)
-	h.Service.inbox.folderCfg.Enabled = false
+	h.Service.inbox.SetPathCfg(ledger.PathConfig{})
 	run := func(tool, args string) (string, error) { return h.Service.runTool(ctx, "", "", tool, []byte(args)) }
 
 	if _, err := run("inbox_move", `{"items":["f1","nope"],"folder":"work"}`); err == nil || !strings.Contains(err.Error(), "nope") {
@@ -137,7 +139,7 @@ func TestInboxFolderTools(t *testing.T) {
 	if _, err := run("inbox_move", `{"items":["f1"]}`); err == nil {
 		t.Fatal("no folder was taken")
 	}
-	if it := h.Service.inbox.items["f1"]; it.Folder != "" || it.FolderBy != "" {
+	if it := h.Service.inbox.look().Items()["f1"]; it.Folder != "" || it.FolderBy != "" {
 		t.Fatalf("a refused move moved f1: %q by %q", it.Folder, it.FolderBy)
 	}
 
@@ -146,7 +148,7 @@ func TestInboxFolderTools(t *testing.T) {
 		t.Fatalf("move: %q %v", out, err)
 	}
 	for _, id := range []string{"f1", "f2"} {
-		if it := h.Service.inbox.items[id]; it.Folder != "work/alerts" || it.FolderBy != FolderByUser {
+		if it := h.Service.inbox.look().Items()[id]; it.Folder != "work/alerts" || it.FolderBy != FolderByUser {
 			t.Errorf("%s: %q by %q", id, it.Folder, it.FolderBy)
 		}
 	}
@@ -173,7 +175,7 @@ func TestInboxFolderTools(t *testing.T) {
 	if _, err := run("inbox_move", `{"items":["f1"],"folder":""}`); err != nil {
 		t.Fatal(err)
 	}
-	if it := h.Service.inbox.items["f1"]; it.Folder != "" || it.FolderBy != FolderByUser || it.unfiled() {
+	if it := h.Service.inbox.look().Items()["f1"]; it.Folder != "" || it.FolderBy != FolderByUser || it.Unfiled() {
 		t.Errorf("out of every folder: %q by %q", it.Folder, it.FolderBy)
 	}
 
@@ -183,14 +185,14 @@ func TestInboxFolderTools(t *testing.T) {
 		t.Errorf("failed write: %v", err)
 	}
 	inboxWriteFails(h.st, false)
-	if it := h.Service.inbox.items["f2"]; it.Folder != "work/alerts/ci" {
+	if it := h.Service.inbox.look().Items()["f2"]; it.Folder != "work/alerts/ci" {
 		t.Errorf("after a failed write: %q", it.Folder)
 	}
 }
 
 func TestInboxFolderRoutes(t *testing.T) {
 	h := folderHub(t, 2)
-	h.Service.inbox.folderCfg.Enabled = false
+	h.Service.inbox.SetPathCfg(ledger.PathConfig{})
 	r := h.routes()
 
 	code, out := inboxCall(t, r, "PUT", "/api/v1/inbox/f1/folder", `{"folder":" work//alerts "}`)
@@ -218,12 +220,12 @@ func TestInboxFolderRoutes(t *testing.T) {
 	if code != 200 || out["folder"] != nil || out["folder_by"] != FolderByUser {
 		t.Fatalf("no folder: %d %v", code, out)
 	}
-	if h.Service.inbox.items["f1"].unfiled() {
+	if h.Service.inbox.look().Items()["f1"].Unfiled() {
 		t.Error("an item the user took out of every folder would be filed again")
 	}
 	// back to the model
 	code, out = inboxCall(t, r, "PUT", "/api/v1/inbox/f1/folder", `{"folder":null}`)
-	if code != 200 || out["folder_by"] != nil || !h.Service.inbox.items["f1"].unfiled() {
+	if code != 200 || out["folder_by"] != nil || !h.Service.inbox.look().Items()["f1"].Unfiled() {
 		t.Fatalf("back to the model: %d %v", code, out)
 	}
 	if code, _ := inboxCall(t, r, "PUT", "/api/v1/inbox/f1/folder", `{"folder":"/../"}`); code != 400 {
@@ -238,7 +240,7 @@ func TestInboxFolderRoutes(t *testing.T) {
 		t.Errorf("failed write: %d", code)
 	}
 	inboxWriteFails(h.st, false)
-	if it := h.Service.inbox.items["f2"]; it.Folder != "work/alerts/ci" || it.FolderBy != FolderByUser {
+	if it := h.Service.inbox.look().Items()["f2"]; it.Folder != "work/alerts/ci" || it.FolderBy != FolderByUser {
 		t.Errorf("after a failed write: %q by %q", it.Folder, it.FolderBy)
 	}
 
@@ -257,11 +259,11 @@ func TestInboxFolderRoutes(t *testing.T) {
 	if c := onlyCall(t, calls()); !strings.Contains(c.System, "alerts go to work/alerts/<service>") {
 		t.Errorf("the folder rules are not in the prompt:\n%s", c.System)
 	}
-	if it := h.Service.inbox.items["f1"]; it.Folder != "work/builds" || it.FolderBy != FolderByModel {
+	if it := h.Service.inbox.look().Items()["f1"]; it.Folder != "work/builds" || it.FolderBy != record.FolderByModel {
 		t.Errorf("after the pass: %q by %q", it.Folder, it.FolderBy)
 	}
-	h.Service.inbox.folderCfg = InboxFolderConfig{}
-	if !h.Service.loadInboxFolders(context.Background()) || !h.Service.inbox.folderCfg.Enabled || h.Service.inbox.folderCfg.Rules == "" {
-		t.Errorf("settings not kept: %+v", h.Service.inbox.folderCfg)
+	h.Service.inbox.SetPathCfg(ledger.PathConfig{})
+	if !h.Service.loadInboxFolders(context.Background()) || !h.Service.inbox.PathConfigSnapshot().Enabled() || h.Service.inbox.PathConfigSnapshot().Rules() == "" {
+		t.Errorf("settings not kept: %+v", h.Service.inbox.PathConfigSnapshot())
 	}
 }

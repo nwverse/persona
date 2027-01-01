@@ -97,6 +97,7 @@
   "git_mirror_synced": "同步于 {time}",
   "git_mirror_never_synced": "尚未同步",
   "git_kind_managed_worktree": "托管工作树",
+  "git_kind_owned_worktree": "Agent 工作树",
   "git_kind_empty_workspace": "空工作区目录",
   "git_kind_unknown_worktree": "未纳管工作树",
   "git_kind_shared_store": "共享仓",
@@ -184,5 +185,6 @@
   "git_skip_persistence_failed": "磁盘已移除，但更新 Persona 服务器记录失败",
   "git_skip_reclaim_cancelled": "清理已被取消",
   "git_skip_invalid_input": "无效的清理项或参数",
+  "git_skip_occupancy_unverified": "暂时无法完整核验是否有开放待办或会话仍在使用此工作树",
   "git_skip_unknown": "无法清理（{code}）"
 }

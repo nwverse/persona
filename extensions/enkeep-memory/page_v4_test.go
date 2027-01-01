@@ -55,7 +55,7 @@ func seed(a *app) map[string]string {
 	put("ask", &entry.Entry{Facet: entry.Interaction, Text: "浇花要赶在清晨，不能拖到正午", Status: entry.Stable, Type: "options",
 		Impact: entry.Impact{Moment: "ask_user", Action: "water before noon"}, Evidence: ev(entry.SrcAssistant, "2026-11-03", "浇花别拖到正午")})
 	put("tool", &entry.Entry{Facet: entry.Tools, Text: "host-a 的 SSH 不在默认端口", Status: entry.Stable, Object: "host-a", Pitfall: "default port refused", Fix: "use the configured port",
-		Impact: entry.Impact{Moment: "use_object", Action: "use the right port", Object: "host-a"}, Evidence: ev(entry.SrcTools, "2026-11-04", "port 22 refused")})
+		Impact: entry.Impact{Moment: "use_object", Action: "use the right port", Object: "host-a"}, Evidence: append(ev(entry.SrcTools, "2026-11-04", "port 22 refused"), ev(entry.SrcTools, "2026-11-05", "port 22 refused")...)})
 	put("judge", &entry.Entry{Facet: entry.Judgement, Grain: entry.Class, Type: "deploy", Text: "上线前先灰度", Situation: "要上线", Choice: "先灰度", Rejected: "全量",
 		Status: entry.Candidate, Count: 3, Impact: entry.Impact{Moment: "ask_user", Action: "suggest a canary"}, Evidence: ev(entry.SrcAssistant, "2026-11-05", "先灰度再说")})
 	put("work", &entry.Entry{Facet: entry.Workflow, Type: "review", Text: "评审前先自己跑一遍测试", Status: entry.Candidate,
@@ -103,6 +103,11 @@ func act(t *testing.T, a *app, s page, action string, values map[string]string, 
 	res, err := a.homeAction(context.Background(), r)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if res.View != nil {
+		if err := wire.CheckView(res.View); err != nil {
+			t.Fatalf("action %s from page %+v returns an invalid view: %v", action, s, err)
+		}
 	}
 	var next page
 	if res.View != nil {
@@ -186,24 +191,24 @@ func TestV4PagesBothLanguages(t *testing.T) {
 	}
 	// The per-facet list still carries the detailed notes and the old wording.
 	_, facetZH := render(t, a, page{Tab: tabFacets, Facet: string(entry.Interaction)}, "zh-Hans")
-	for _, want := range []string{"① 和 AI 的交互", "没有 Agent 会话"} {
+	for _, want := range []string{"没有 Agent 会话"} {
 		if !strings.Contains(facetZH, want) {
 			t.Errorf("the facet list does not say %q", want)
 		}
 	}
-	// The card: facts, inferred lines labelled with little evidence, the reported-only line folded until opened.
+	// The card uses one searchable/paged list with explicit part labels.
 	_, card := render(t, a, page{Tab: tabPeople, Open: "card:person:lark-u2"}, "zh-Hans")
-	for _, want := range []string{"事实", "推断的侧写", "证据少（1 条）", "只来自转述（默认折叠）"} {
+	for _, want := range []string{"人物条目", "推断（仅供参考）", "证据少（1 条）", "他人转述"} {
 		if !strings.Contains(card, want) {
 			t.Errorf("the card does not show %q: %s", want, card)
 		}
 	}
-	if strings.Contains(card, "据说周五去集市卖果酱") {
-		t.Errorf("a reported-only line is not folded: %s", card)
+	if !strings.Contains(card, "据说周五去集市卖果酱") {
+		t.Errorf("a reported-only line is not findable in the unified list: %s", card)
 	}
-	_, open := render(t, a, page{Tab: tabPeople, Open: "card:person:lark-u2", Show: "reported"}, "zh-Hans")
+	_, open := render(t, a, page{Tab: tabPeople, Open: "card:person:lark-u2", PartFilter: "reported"}, "zh-Hans")
 	if !strings.Contains(open, "据说周五去集市卖果酱") {
-		t.Errorf("the reported-only line does not unfold: %s", open)
+		t.Errorf("the reported filter lost the reported line: %s", open)
 	}
 }
 
@@ -238,8 +243,8 @@ func TestOnboarding(t *testing.T) {
 		t.Fatalf("an answer to question 2 is not a stable ① entry of the user's own: %+v", e)
 	}
 	_, facet := render(t, a, page{Tab: tabFacets, Facet: string(entry.Interaction)}, "zh-Hans")
-	if !strings.Contains(facet, "你自己说的（2）") {
-		t.Errorf("self-reported entries are not shown apart: %s", facet)
+	if !strings.Contains(facet, "全部记忆（2）") || !strings.Contains(facet, "播种先给土浇透") {
+		t.Errorf("self-reported entries are missing from the unified list: %s", facet)
 	}
 	// Edit: one ask out, use and focus in (the knowledge base's project found by name).
 	act(t, a, op, "ob:save", map[string]string{"use": "work", "musts": "不要在雨天修剪月季", "focus": "Orchard 上线\nproject-x 迁移"}, "zh-Hans")
@@ -386,9 +391,9 @@ func TestEntryActions(t *testing.T) {
 		t.Fatalf("pin / edit: %+v", e)
 	}
 	act(t, a, s, "act:delete:"+id, nil, "zh-Hans")
-	_, list := render(t, a, page{Tab: tabFacets, Facet: string(entry.Persona)}, "zh-Hans")
-	if !a.c.St.S.Entries[id].Deleted || !strings.Contains(list, "删掉的（可以恢复）") {
-		t.Errorf("delete is not restorable on the page: %s", list)
+	_, list := render(t, a, page{Tab: tabFacets, Show: "deleted"}, "zh-Hans")
+	if !a.c.St.S.Entries[id].Deleted || !strings.Contains(list, "已删除（1）") {
+		t.Errorf("delete is not restorable from the fixed deleted list: %s", list)
 	}
 	act(t, a, s, "act:restore:"+id, nil, "zh-Hans")
 	if a.c.St.S.Entries[id].Deleted {

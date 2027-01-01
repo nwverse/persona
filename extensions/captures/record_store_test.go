@@ -116,7 +116,7 @@ func (h *memoryRecordHub) RecordsCommit(_ context.Context, batch ext.RecordBatch
 			Key: op.Key, Revision: revision, Seq: revision, SortKeyB64: sortKey, DataB64: data,
 		}
 	}
-	return wire.RecordsCommitResult{RequestID: batch.RequestID, State: "committed", NextPart: 1}, nil
+	return wire.RecordsCommitResult{RequestID: wire.RecordsRequestID(batch.RequestID), State: wire.RecordsCommitStateCommitted, NextPart: 1}, nil
 }
 
 func testRecordScope() Scope {
@@ -182,7 +182,7 @@ func TestHubRecordStoreClassificationRemovesPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := Classification{Title: "A safe title", Tagged: true}
-	changed, err := store.SaveClassification(ctx, scope, candidate.ID, result, createdAt.Add(time.Minute))
+	changed, err := store.SaveClassification(ctx, scope, candidate.ID, result, false, createdAt.Add(time.Minute))
 	if err != nil || !changed {
 		t.Fatalf("SaveClassification = %v, %v", changed, err)
 	}
@@ -194,7 +194,7 @@ func TestHubRecordStoreClassificationRemovesPending(t *testing.T) {
 	if err != nil || len(rows) != 1 || !rows[0].Classification.Tagged || rows[0].Status != StatusSorted {
 		t.Fatalf("sorted rows = %+v, %v", rows, err)
 	}
-	again, err := store.SaveClassification(ctx, scope, candidate.ID, result, createdAt.Add(2*time.Minute))
+	again, err := store.SaveClassification(ctx, scope, candidate.ID, result, false, createdAt.Add(2*time.Minute))
 	if err != nil || !again {
 		t.Fatalf("repeat successful classification should remain idempotently applicable: %v, %v", again, err)
 	}

@@ -2,7 +2,6 @@ package archguard
 
 import (
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"io/fs"
 	"maps"
@@ -11,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -22,11 +22,14 @@ import (
 // silently. A wrapper (a function that only passes a start on) is followed to its own callers instead.
 
 // startPrimitives open an assistant conversation; a call with DeviceSessionStart starts an Agent on a node.
-var startPrimitives = []string{"startOn", "start", "startConversationOn", "startConversation", "Start", "startMain", "startMainLocked", "startSignedIn"}
+var startPrimitives = []string{"startOn", "start", "startConversationOn", "startConversation", "Start", "startSignedIn"}
 
 // startWrappers pass a start on: their callers are the entry points.
 var startWrappers = map[string]string{
-	"startTaskAgent": "a planned task's agent start (tasks_placement.go), called by runPlanTaskStart",
+	// The main conversation's start under its lock (conversation/mainchat/start.go): Start and Held.Start are the root's
+	// start and the inbox's hand-off; ReserveMain is an entry of its own.
+	"startMainLocked": "the main conversation's start (conversation/mainchat/start.go), called by Start and ReserveMain",
+	"startTaskAgent":  "a planned task's agent start (tasks_placement.go), called by runPlanTaskStart",
 	// The same supervised start into a prepared backend workspace (#11687), called only by startTaskAgent.
 	"startBackendTask": "a planned task's prepared-backend agent start (tasks_backend_launch.go), called by startTaskAgent",
 	// The owner's handoff launch moved into its own wrapper in #18554.
@@ -46,7 +49,7 @@ var startWrappers = map[string]string{
 	"startResolvedFrom": "the resolved launch executor named by its origin (start_host.go), called by the models' launcher repair",
 	// The A2A ports constructor carries the Host's StartResolved forward to startResolved; it only builds function
 	// values. The engine's A2ALaunch is the start entry and already says whose session starts it.
-	"newA2AHopPorts": "the A2A engine's StartResolved port forward (a2ahop_delegators.go), called by A2ALaunch",
+	"newA2AHopPorts": "the A2A engine's StartResolved port forward (a2ahop_ports.go), called by A2ALaunch",
 	// A scheduled task's run opens its conversation through the root (schedule_wire.go, #23799), which the schedule
 	// component reaches as Host.StartTaskConversation: its caller, runTaskOnce, is the entry.
 	"startTaskConversation": "a scheduled task's conversation start (schedule_wire.go), called by the schedule's runTaskOnce",
@@ -106,7 +109,7 @@ var startOptOuts = map[string]string{
 	"executeInteractiveTurn":    "the same app start admitted with defer_start and run from the turn queue (interactive_turn.go): the user started it by hand",
 	"deliverQueuedInboxHandoff": "the owner's confirmed inbox handoff to a new conversation, queued (inbox_handoff_queue.go): before #22192 the app opened it with POST /api/v1/assistant/conversations",
 	"startChatAgent":            "the Lark bot's start card: the user started the Agent by hand in the chat",
-	"handoffMain":               "the machine handoff reserves the user's own main conversation on a fresh installation, without a turn: the main conversation is the supervisor",
+	"ReserveMain":               "the machine handoff reserves the user's own main conversation on a fresh installation, without a turn: the main conversation is the supervisor",
 	"startInboxAgentAuthorized": "an inbox event's policy-authorized agent: its result is the draft in the inbox, which the user reviews",
 	"draftReplyWithAgent":       "an inbox event's on-demand drafting agent: its result is the draft in the inbox, which the user reviews",
 	"runTaskOnce":               "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them (schedule/schedule.go)",
@@ -122,9 +125,9 @@ var startOptOuts = map[string]string{
 	"startReviewConversation":   "the weekly review meeting's call conversation: the owner talks to it on the call they booked, and the call and the review's meeting record follow it (extensions.go)",
 	"deliverExternalWatchWake":  "an external watch rule's own wake conversation: hits are claimed by the watch store (OriginTask / watch ID) and its turns report through notify_user; the rule's stored creator mark carries non-owner provenance for tool-created rules (and a private-DM visitor root when stored directly) (inbox_external_watch.go)",
 	// Found once the start paths were scanned for in every package rather than four named ones.
-	"Fork":                                "a checkpoint fork's candidate: the owner forks a turn from the app or with workspace_fork in a Main or Direction conversation, and adopts or discards it (checkpointfork)",
-	"StartReplacement":                    "the owner's direction handoff in the app opens the direction's replacement conversation, which leads the direction from then on (convpins/handoff.go)",
-	"assistant/ownerwords/progress.begin": "the owner's progress run's own conversation: the run serves its tools and ends it, and its card shows what it found (ownerwords/progress)",
+	"Fork":             "a checkpoint fork's candidate: the owner forks a turn from the app or with workspace_fork in a Main or Direction conversation, and adopts or discards it (checkpointfork)",
+	"StartReplacement": "the owner's direction handoff in the app opens the direction's replacement conversation, which leads the direction from then on (convpins/handoff.go)",
+	"begin":            "the owner's progress run's own conversation: the run serves its tools and ends it, and its card shows what it found (ownerwords/progress)",
 	// The hub's own routes, which call the node themselves (internal/hub).
 	"startSession":       "the apps' POST /api/v1/sessions: the user started the Agent by hand (an extension's or a scoped token's start has its origin recorded by the manager)",
 	"busReplayHeldStart": "a start the owner made in the app while its computer was away, played again once it is back: the user's own Agent",
@@ -139,6 +142,7 @@ var startOptOuts = map[string]string{
 var supervisionCalls = []string{"superviseTodo", "supervisePlanTask", "updateSupervision", "adoptAgent", "adoptAgentAs", "quietAgentTask", "ensureSupervisor"}
 
 func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
+	t.Parallel()
 	funcs, entries := startPaths(t)
 	var missing []string
 	for _, name := range entries {
@@ -186,7 +190,7 @@ func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
 func startPaths(t *testing.T) (map[string]pkgFunc, []string) {
 	t.Helper()
 	root := filepath.Join("..", "assistant")
-	funcs := parsePackageFuncs(t, root)
+	funcs := maps.Clone(parsePackageFuncs(t, root))
 	entries := startEntries(funcs)
 	for _, tree := range []string{root, filepath.Join("..", "modules")} {
 		err := filepath.WalkDir(tree, func(dir string, d fs.DirEntry, err error) error {
@@ -195,7 +199,7 @@ func startPaths(t *testing.T) (map[string]pkgFunc, []string) {
 			} else if d.Name() == "testdata" {
 				return filepath.SkipDir
 			}
-			component := parsePackageFuncs(t, dir)
+			component := maps.Clone(parsePackageFuncs(t, dir))
 			for name, f := range component { // its own start (k.start) is none: a component starts through its Host
 				f.calls = maps.Clone(f.hostCalls)
 				for c := range f.ownCalls {
@@ -250,35 +254,38 @@ func (f pkgFunc) callsAny(names []string) bool {
 
 func (f pkgFunc) mentions(ident string) bool { return f.idents[ident] }
 
-// parsePackageFuncs reads the package's own files (no tests); a method and a function of one name are merged.
+// parsePackageFuncs are the functions of the package in dir. Several guards read the same packages (the assistant's root
+// and the hub's above all), so each is read once per test binary: a caller that changes the map changes a copy.
 func parsePackageFuncs(t *testing.T, dir string) map[string]pkgFunc {
 	t.Helper()
-	paths, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	once, _ := packageFuncsOnce.LoadOrStore(filepath.Clean(dir), sync.OnceValues(func() (map[string]pkgFunc, error) {
+		return readPackageFuncs(dir)
+	}))
+	funcs, err := once.(func() (map[string]pkgFunc, error))()
 	if err != nil {
 		t.Fatal(err)
 	}
-	fset := token.NewFileSet()
+	return funcs
+}
+
+var packageFuncsOnce sync.Map // a directory -> its func() (map[string]pkgFunc, error)
+
+// readPackageFuncs reads the package's own files (no tests); a method and a function of one name are merged.
+func readPackageFuncs(dir string) (map[string]pkgFunc, error) {
+	constants, err := wireConstantsOnce()
+	if err != nil {
+		return nil, err
+	}
 	out := map[string]pkgFunc{}
-	for _, path := range paths {
-		if strings.HasSuffix(path, "_test.go") {
-			continue
-		}
-		src, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		file, err := parser.ParseFile(fset, path, src, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, d := range file.Decls {
+	err = sourceScan{root: dir, skip: func(path string, _ fs.DirEntry) bool { return path != dir }}.each(func(scanned scannedFile) error {
+		for _, d := range scanned.ast.Decls {
 			fd, ok := d.(*ast.FuncDecl)
 			if !ok || fd.Body == nil {
 				continue
 			}
 			f, ok := out[fd.Name.Name]
 			if !ok {
-				f = pkgFunc{file: path, calls: map[string]bool{}, ownCalls: map[string]bool{}, hostCalls: map[string]bool{}, idents: map[string]bool{}}
+				f = pkgFunc{file: scanned.path, calls: map[string]bool{}, ownCalls: map[string]bool{}, hostCalls: map[string]bool{}, idents: map[string]bool{}}
 			}
 			// A component's methods call each other on their own receiver (c.startScheduledConversation), not on s.
 			self := "s"
@@ -315,7 +322,7 @@ func parsePackageFuncs(t *testing.T, dir string) map[string]pkgFunc {
 					if lit, ok := x.(*ast.BasicLit); ok {
 						value = lit.Value
 					} else if sel := x.(*ast.SelectorExpr); sel.X != nil {
-						value = wireConstantsOnce(t)[sel.Sel.Name]
+						value = constants[sel.Sel.Name]
 					}
 					_, inCase := parents[len(parents)-1].(*ast.CaseClause)
 					cmp, inCmp := parents[len(parents)-1].(*ast.BinaryExpr)
@@ -337,17 +344,18 @@ func parsePackageFuncs(t *testing.T, dir string) map[string]pkgFunc {
 			})
 			out[fd.Name.Name] = f
 		}
-	}
-	return out
+		return nil
+	})
+	return out, err
 }
 
-// hostCall says whether x is a component's Host, as a field or a variable (host, h).
+// hostCall says whether x is a component's Host, as a field or a variable (host, h), or its Starter port (starter).
 func hostCall(x ast.Expr) bool {
 	if sel, ok := x.(*ast.SelectorExpr); ok {
 		x = sel.Sel
 	}
 	id, ok := x.(*ast.Ident)
-	return ok && (id.Name == "host" || id.Name == "h")
+	return ok && (id.Name == "host" || id.Name == "h" || id.Name == "starter")
 }
 
 // startEntries are the functions that start an Agent (a call with DeviceSessionStart) or call a start primitive, the
@@ -406,6 +414,7 @@ func (h fooHost) StartSignedIn() { h.s.startSignedIn() }
 }
 
 func TestRetiredLeaderReworkUsesSupervisedResume(t *testing.T) {
+	t.Parallel()
 	funcs := parsePackageFuncs(t, filepath.Join("..", "assistant"))
 	if !funcs["sendTaskInput"].calls["resumeStoppedTaskAgent"] ||
 		!funcs["resumeStoppedTaskAgent"].calls["resumeAndSend"] || supervisedStarts["resumeAndSend"] != "resumeAndSend" {

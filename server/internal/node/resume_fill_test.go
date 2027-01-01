@@ -1,11 +1,15 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,7 +23,7 @@ func TestFillResumeKeepsWhatTheSessionRanWith(t *testing.T) {
 	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
 		`{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`,
 		`{"type":"ai-title","aiTitle":"Relay setup","sessionId":"`+sidA+`"}`)
-	n.state.put(sidA, sessionState{Launcher: "cc", Cwd: cwd, Model: "opus", ModelFingerprint: "fp1"})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "cc", Cwd: cwd, Model: "opus", ModelFingerprint: "fp1"})
 	n.noteModes(sidA, "plan", "high")
 
 	got := n.fillResume(sidA, resumed{})
@@ -53,13 +57,14 @@ func TestFillResumeKeepsWhatTheSessionRanWith(t *testing.T) {
 // shares) it is still plain claude, marked as a guess for the sign-in gate. A recorded launcher wins over the profile.
 func TestResumeLauncherFromTheTranscriptsProfile(t *testing.T) {
 	n, profile := claudeHome(t)
-	n.cdirs.scan = func() map[int]procEnv { return nil } // nothing runs: the hub remembers the profile directory
-	n.setKnownClaudeDirs([]string{"~/" + mustRel(t, n.home, profile)})
+	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
+	testSetKnown( // nothing runs: the hub remembers the profile directory
+		n, []string{"~/" + mustRel(t, n.home, profile)})
 	const (
 		inProfile = "bbbbbbbb-0000-0000-0000-000000000002"
 		inDefault = "aaaaaaaa-0000-0000-0000-000000000001"
 	)
-	if p := n.claudeTranscript(inProfile, true); claudeTranscriptProfile(p) != profile {
+	if p := n.claudeTranscript(inProfile, true); claude.TranscriptProfile(p) != profile {
 		t.Fatalf("the profile's transcript is at %q", p)
 	}
 	work := proto.Launcher{Name: "claude-work", BaseURL: "https://gw.example.com", Model: "m", ConfigDir: profile}
@@ -67,30 +72,30 @@ func TestResumeLauncherFromTheTranscriptsProfile(t *testing.T) {
 	codex := proto.Launcher{Name: "codex-work", Agent: "codex", ConfigDir: profile}
 
 	shellLaunchersOf(t, proto.Launcher{Name: "claude"}, work, other, codex)
-	launcher, ran := n.resumeLauncher(sessionState{Model: "opus", ModelFingerprint: "fp"}, inProfile, sendOpts{Launcher: "picked"})
+	launcher, ran := n.resumeLauncher(recordtest.View(t, sidA, recordtest.Row{Model: "opus", ModelFingerprint: "fp"}), inProfile, sendOpts{Launcher: "picked"})
 	if launcher != "claude-work" || ran.launcherGuessed || ran.Model != "opus" || ran.Fingerprint != "fp" {
 		t.Errorf("profile match = %q %+v, want claude-work with the model it ran with, not a guess", launcher, ran)
 	}
-	if launcher, _ := n.resumeLauncher(sessionState{Launcher: "cc"}, inProfile, sendOpts{}); launcher != "cc" {
+	if launcher, _ := n.resumeLauncher(recordtest.View(t, sidA, recordtest.Row{Launcher: "cc"}), inProfile, sendOpts{}); launcher != "cc" {
 		t.Errorf("recorded launcher = %q, want cc", launcher)
 	}
-	if launcher, ran := n.resumeLauncher(sessionState{}, inDefault, sendOpts{}); launcher != "claude" || !ran.launcherGuessed {
+	if launcher, ran := n.resumeLauncher(record.View{}, inDefault, sendOpts{}); launcher != "claude" || !ran.launcherGuessed {
 		t.Errorf("default profile = %q guessed=%t, want plain claude marked as a guess", launcher, ran.launcherGuessed)
 	}
 
 	shellLaunchersOf(t, proto.Launcher{Name: "claude"}, work, proto.Launcher{Name: "claude-work-2", ConfigDir: profile}, other)
-	if launcher, ran := n.resumeLauncher(sessionState{}, inProfile, sendOpts{}); launcher != "claude" || !ran.launcherGuessed {
+	if launcher, ran := n.resumeLauncher(record.View{}, inProfile, sendOpts{}); launcher != "claude" || !ran.launcherGuessed {
 		t.Errorf("two launchers on the profile = %q guessed=%t, want plain claude marked as a guess", launcher, ran.launcherGuessed)
 	}
-	if launcher, ran := n.resumeLauncher(sessionState{}, inProfile, sendOpts{Launcher: "picked"}); launcher != "picked" || ran.launcherGuessed {
+	if launcher, ran := n.resumeLauncher(record.View{}, inProfile, sendOpts{Launcher: "picked"}); launcher != "picked" || ran.launcherGuessed {
 		t.Errorf("hub's pick = %q guessed=%t, want picked, not a guess", launcher, ran.launcherGuessed)
 	}
 
 	shellLaunchersOf(t, proto.Launcher{Name: "claude"}, other, codex)
-	if launcher, ran := n.resumeLauncher(sessionState{}, inProfile, sendOpts{}); launcher != "claude" || !ran.launcherGuessed {
+	if launcher, ran := n.resumeLauncher(record.View{}, inProfile, sendOpts{}); launcher != "claude" || !ran.launcherGuessed {
 		t.Errorf("no Claude launcher on the profile = %q guessed=%t, want plain claude marked as a guess", launcher, ran.launcherGuessed)
 	}
-	if got := n.claudeLauncherNames(); !slices.Equal(got, []string{"claude-other"}) {
+	if got := n.launcherConfig().ClaudeNames(n.cachedLaunchers(), shellLauncherNames()); !slices.Equal(got, []string{"claude-other"}) {
 		t.Errorf("Claude launchers here = %q, want only claude-other", got)
 	}
 }

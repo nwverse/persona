@@ -1,6 +1,7 @@
 package agentdelivery
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"sort"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -108,6 +110,54 @@ func SampleWorkCounts(sessions []proto.Session) map[string]any {
 	return counts
 }
 
+func cloneWorkState(w proto.WorkState) proto.WorkState {
+	if w.Agent != nil {
+		cp := *w.Agent
+		w.Agent = &cp
+	}
+	if w.Link != nil {
+		cp := *w.Link
+		w.Link = &cp
+	}
+	if w.Artifacts != nil {
+		w.Artifacts = slices.Clone(w.Artifacts)
+	}
+	if w.Closeout != nil {
+		cp := *w.Closeout
+		if cp.Did != nil {
+			cp.Did = slices.Clone(cp.Did)
+		}
+		if cp.Checked != nil {
+			chk := *cp.Checked
+			cp.Checked = &chk
+		}
+		w.Closeout = &cp
+	}
+	if w.CI != nil {
+		cp := *w.CI
+		w.CI = &cp
+	}
+	if w.Questions != nil {
+		qs := slices.Clone(w.Questions)
+		for i := range qs {
+			if qs[i].Options != nil {
+				qs[i].Options = slices.Clone(qs[i].Options)
+			}
+		}
+		w.Questions = qs
+	}
+	return w
+}
+
+func cloneSessionWork(e db.SessionWork) db.SessionWork {
+	if e.WakeAt != nil {
+		t := *e.WakeAt
+		e.WakeAt = &t
+	}
+	e.Work = cloneWorkState(e.Work)
+	return e
+}
+
 // PruneStaleTriageEntries withdraws cards and wakes disabled by updated triage switches.
 func PruneStaleTriageEntries(
 	entries map[[2]string]*db.SessionWork,
@@ -121,25 +171,38 @@ func PruneStaleTriageEntries(
 	for _, e := range entries {
 		off := !wakes(e.Work) && (!enabled || continues(e.Work) || e.Work.On == proto.WaitExternal || e.Work.On == proto.WaitAgent ||
 			e.Work.CloseoutAsk == closeoutAskPending)
+		changed := false
 		if e.InteractionID != "" && (!enabled || !decide) {
 			delete(cards, e.InteractionID)
 			e.InteractionID, e.Work.InteractionID = "", ""
-			stale = append(stale, *e)
-		} else if e.WakeAt != nil && off {
+			changed = true
+		}
+		if e.WakeAt != nil && off {
 			ClearWakeOrRuntimeWait(e)
-			stale = append(stale, *e)
+			changed = true
+		}
+		if changed {
+			stale = append(stale, cloneSessionWork(*e))
 		}
 	}
+	slices.SortFunc(stale, func(a, b db.SessionWork) int {
+		return cmp.Or(cmp.Compare(a.MachineID, b.MachineID), cmp.Compare(a.SessionID, b.SessionID))
+	})
 	return stale
 }
 
-// SortedWorkCards returns live work cards sorted oldest-first.
+// SortedWorkCards returns live work cards sorted oldest-first, tie-breaking deterministically by ID.
 func SortedWorkCards(cards map[string]proto.Interaction) []proto.Interaction {
 	out := make([]proto.Interaction, 0, len(cards))
 	for _, ix := range cards {
 		out = append(out, ix)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 
@@ -158,7 +221,7 @@ func CollectWorkReportSessions(
 		if !on && !transientReported(e.Work) {
 			continue
 		}
-		w := e.Work
+		w := cloneWorkState(e.Work)
 		w.CI, w.RetiredAt, w.RetiredTurnAt, w.CloseoutAsk = nil, time.Time{}, time.Time{}, ""
 		w.TurnAt = e.TurnAt
 		out = append(out, assistantwire.SessionWork{MachineID: e.MachineID, SessionID: e.SessionID, Work: w})
@@ -168,9 +231,11 @@ func CollectWorkReportSessions(
 
 // FinalizeWorkReportSessions drops stale runtime-external entries and sorts deterministically.
 func FinalizeWorkReportSessions(sessions []assistantwire.SessionWork, isStale func(assistantwire.SessionWork) bool) []assistantwire.SessionWork {
-	sessions = slices.DeleteFunc(sessions, isStale)
-	sort.Slice(sessions, func(i, j int) bool {
-		return sessions[i].MachineID+"/"+sessions[i].SessionID < sessions[j].MachineID+"/"+sessions[j].SessionID
+	if isStale != nil {
+		sessions = slices.DeleteFunc(sessions, isStale)
+	}
+	slices.SortFunc(sessions, func(a, b assistantwire.SessionWork) int {
+		return cmp.Or(cmp.Compare(a.MachineID, b.MachineID), cmp.Compare(a.SessionID, b.SessionID))
 	})
 	return sessions
 }
@@ -189,7 +254,7 @@ func RetireDetachedRetryEntry(
 	retired := db.SessionWork{MachineID: k[0], SessionID: k[1]}
 	var hiddenCard string
 	if current := entries[k]; current != nil {
-		retired = *current
+		retired = cloneSessionWork(*current)
 		switch {
 		case current.Work.On == proto.WaitTransient,
 			current.Work.On == proto.WaitUser && current.Retries > 0 && current.Work.ResetsAt.IsZero(),
@@ -211,7 +276,7 @@ func RetireDetachedRetryEntry(
 	}
 	retired.Work.RetiredAt, retired.Work.RetiredTurnAt = now, time.Time{}
 	retired.UpdatedAt = now
-	saved := retired
+	saved := cloneSessionWork(retired)
 	entries[k] = &saved
 	return &retired, hiddenCard
 }
@@ -240,25 +305,29 @@ func ObserveWorkStartedEntry(
 	if !exists || e.Work.Phase == proto.WorkWorking && e.Work.RetiredAt.IsZero() || !e.Work.RetiredAt.IsZero() && !newTurn {
 		return db.SessionWork{}, db.SessionWork{}, "", "", "", false, false, false
 	}
+	prev = cloneSessionWork(*e)
 	e.Work.RetiredAt, e.Work.RetiredTurnAt = time.Time{}, time.Time{}
 	by = "user"
-	if now.Sub(sent[k]) < sentWindow {
+	if sAt := sent[k]; !sAt.IsZero() && now.Sub(sAt) < sentWindow {
 		by = "hub"
 	}
 	if by == "user" && clearApproved != nil {
 		clearApproved()
 	}
-	card, prev = e.InteractionID, *e
-	would, managed = wouldMap[k], now.Sub(told[k]) < sentWindow
+	card = e.InteractionID
+	would = wouldMap[k]
+	if tAt := told[k]; !tAt.IsZero() && now.Sub(tAt) < sentWindow {
+		managed = true
+	}
 	delete(wouldMap, k)
 	if card != "" {
 		delete(cards, card)
 	}
-	changed = e.WakeAt != nil || card != ""
-	ClearWake(e)
+	changed = e.WakeAt != nil || e.Work.CI != nil || IsRuntimeExternalWait(e.Work) || card != ""
+	ClearWakeOrRuntimeWait(e)
 	e.InteractionID, e.Work.InteractionID = "", ""
 	e.UpdatedAt = now.UTC()
-	return *e, prev, card, by, would, managed, changed, true
+	return cloneSessionWork(*e), prev, card, by, would, managed, changed, true
 }
 
 // ObserveWorkSeenEntry updates in-memory view tracking when the user inspects (machine, sid) at
@@ -294,7 +363,7 @@ func ObserveWorkSeenEntry(
 	if currentView && e.Work.CI != nil && e.WakeAt != nil {
 		CancelCIWatch(e)
 		e.UpdatedAt = now.UTC()
-		saved := *e
+		saved := cloneSessionWork(*e)
 		cancelled = &saved
 	}
 	return cancelled, first, phase, on, turn
@@ -322,7 +391,7 @@ func ApplyRetireTodoWork(
 		delete(cards, e.InteractionID)
 	}
 	RetireTodoWorkEntry(e, settle, now)
-	return *e
+	return cloneSessionWork(*e)
 }
 
 // BindRetiredTurnEntry attaches a stopped turn timestamp to a durable retirement when its retiredAt still matches.
@@ -341,7 +410,7 @@ func BindRetiredTurnEntry(
 		current.SettledTurnAt = turn
 	}
 	current.UpdatedAt = now.UTC()
-	return *current, true
+	return cloneSessionWork(*current), true
 }
 
 // ApplyApprovalToWork applies a prior user approval for a risky wait when the turn still matches,
@@ -376,16 +445,16 @@ func BeginTriageTurnLocked(
 		return false, 0, db.SessionWork{}, false, nil
 	}
 	recordTried()
-	if exists && SameTurn(c.UpdatedAt, prev.TurnAt) && (prev.Work.Phase != "" || prev.Work.By != "") &&
+	if exists && SameTurn(c.UpdatedAt, prev.TurnAt) && (prev.Work.Phase != "" || prev.Work.By != "") && prev.Work.By != "report" &&
 		!turnrecovery.PrematureDoneForLateTransient(c, &prev.Work, transient) {
-		if ret, rec := retireRetry(c, *prev); rec {
+		if ret, rec := retireRetry(c, cloneSessionWork(*prev)); rec {
 			return false, 0, db.SessionWork{}, false, &ret
 		}
 		return false, 0, db.SessionWork{}, false, nil
 	}
 	triaging[k] = true
 	if exists {
-		last = *prev
+		last = cloneSessionWork(*prev)
 	}
 	return true, generation[k], last, exists, nil
 }
@@ -428,4 +497,51 @@ func ScanWorkTickEntries(
 		*backfillAt = now
 	}
 	return due, quotaDue, waits, cards, agents, sample, prune, backfill
+}
+
+// CurrentTurnSupervisorWork returns a deep copy of an active, unsettled supervisor-report
+// work state for (canon, session) or (machine, session) covering the current turn.
+func CurrentTurnSupervisorWork(
+	entries map[[2]string]*db.SessionWork,
+	started map[[2]string]time.Time,
+	canon, machine, session string,
+) (proto.WorkState, bool) {
+	if session == "" {
+		return proto.WorkState{}, false
+	}
+	keys := [][2]string{{canon, session}}
+	if machine != canon {
+		keys = append(keys, [2]string{machine, session})
+	}
+	for _, k := range keys {
+		if e := entries[k]; e != nil && closeout.HasCurrentTurnSupervisorReport(e.Work, started[k]) {
+			return closeout.CloneWorkState(e.Work), true
+		}
+	}
+	return proto.WorkState{}, false
+}
+
+// ClearSupervisorReportWork clears an active, unsettled supervisor-report work state when
+// subsequent ordinary progress supersedes it in the same turn. Returns an empty row with
+// ok=false when no unsettled supervisor report exists so callers avoid touching open cards.
+func ClearSupervisorReportWork(cur db.SessionWork, has bool, turnStartedAt time.Time) (db.SessionWork, bool) {
+	if !has || !closeout.HasCurrentTurnSupervisorReport(cur.Work, turnStartedAt) {
+		return db.SessionWork{}, false
+	}
+	cur.Work = proto.WorkState{}
+	return cur, true
+}
+
+// SupervisorReportWorkRow builds the durable SessionWork record for an accepted supervisor report.
+func SupervisorReportWorkRow(canon, session string, w proto.WorkState, now time.Time, stopped bool, sessionUpdatedAt time.Time) db.SessionWork {
+	at := now.UTC()
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	turnAt := at
+	if stopped && !sessionUpdatedAt.IsZero() {
+		turnAt = sessionUpdatedAt
+	}
+	w.TurnAt, w.At = turnAt, at
+	return db.SessionWork{MachineID: canon, SessionID: session, TurnAt: turnAt, Work: w}
 }

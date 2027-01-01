@@ -58,6 +58,7 @@ func (h *Manager) kbSourcesCall(ctx context.Context, p assistantwire.AppCall) (j
 		Limit        int    `json:"limit"`
 		Ref          string `json:"ref"`
 		URL          string `json:"url"`
+		Account      string `json:"account"`
 		FenceVersion int    `json:"fence_version"`
 	}
 	if len(p.Params) > 0 {
@@ -123,14 +124,12 @@ func (h *Manager) kbSourcesCall(ctx context.Context, p assistantwire.AppCall) (j
 			return nil, true, errArchiveOff
 		}
 		if p.Method == assistantwire.ConnectorsDocTitle {
-			out = map[string]any{"title": is.ItemSource().DocTitle(ctx, a.URL)}
+			out = map[string]any{"title": kbwire.DocTitle(ctx, is.ItemSource(), a.URL, a.Account)}
 			break
 		}
 		var items []kbwire.Item
 		items, err = is.ItemSource().Items(ctx)
-		if items == nil {
-			items = []kbwire.Item{}
-		}
+		items = append([]kbwire.Item{}, items...)
 		out = assistantwire.KBItems{Items: items}
 	}
 	if err != nil {
@@ -179,17 +178,15 @@ func (h *Manager) kbArchives(ctx context.Context) assistantwire.Archives {
 		out.Archives = append(out.Archives, src)
 	}
 	// The subscriptions with "Add to knowledge base" on (#2039): read like a connector's archive, kicked after a run.
-	if h.subs != nil {
-		ids, err := h.subs.Archives(ctx)
-		if err != nil {
-			h.logf("kb: subscriptions: %v", err)
+	ids, err := h.subs.Archives(ctx)
+	if err != nil {
+		h.logf("kb: subscriptions: %v", err)
+	}
+	for _, id := range ids {
+		if h.inboxVisibilityBlocksSource(id) {
+			continue
 		}
-		for _, id := range ids {
-			if h.inboxVisibilityBlocksSource(id) {
-				continue
-			}
-			out.Archives = append(out.Archives, assistantwire.ArchiveSource{ID: id})
-		}
+		out.Archives = append(out.Archives, assistantwire.ArchiveSource{ID: id})
 	}
 	return out
 }
@@ -204,8 +201,10 @@ func (h *Manager) kbArchive(ctx context.Context, id string) (connector.Archive, 
 	if id == imessagewire.ID && !h.imessageSharingAllowed(c) {
 		return nil, errArchiveOff
 	}
-	if c == nil && h.subs != nil && h.subs.IsSubscription(ctx, id) {
-		return subscriptionArchive{h.subs, id}, nil
+	if c == nil {
+		if a, ok := h.subs.Archive(ctx, id); ok {
+			return a, nil
+		}
 	}
 	a, ok := connector.As[connector.Archive](c)
 	if c == nil || !ok {

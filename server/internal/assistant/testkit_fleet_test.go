@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"net/http"
 	"slices"
 	"sort"
@@ -15,6 +16,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -116,10 +121,10 @@ func (d *fleetDevs) add(id, name string) *fleetNode {
 func (d *fleetDevs) setSessions(id string, list []proto.Session) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for i := range list {
-		list[i].MachineID = id
+	d.machines[id].sessions = slices.Clone(list)
+	for i := range d.machines[id].sessions {
+		d.machines[id].sessions[i].MachineID = id
 	}
-	d.machines[id].sessions = list
 }
 
 func (d *fleetDevs) callsTo(id, method string) []json.RawMessage {
@@ -381,18 +386,6 @@ func (d *fleetDevs) SetAttention(a link.Attention) {
 	d.attention = append(d.attention, a)
 }
 
-// confirmCards: the Persona Link desktop's app confirms it handed these cards' notifications to Notification Center.
-func confirmCards(d *fleetDevs, cards ...string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.confirmed == nil {
-		d.confirmed = map[string]bool{}
-	}
-	for _, c := range cards {
-		d.confirmed[c] = true
-	}
-}
-
 // LinkRang is the devices' (internal/devices LinkRang): true once the desktop's app confirmed card, false at once
 // without a desktop, and when the time is up or ctx ends.
 func (d *fleetDevs) LinkRang(ctx context.Context, card string, within time.Duration) bool {
@@ -475,7 +468,7 @@ func (m *fleetMem) InsertInteraction(ctx context.Context, ix proto.Interaction) 
 		if m.recs[i].Interaction.ID != ix.ID {
 			continue
 		}
-		same := sameDurableApprovalOccurrence(ix, m.recs[i].Interaction)
+		same := askround.SameDurableOccurrence(ix, m.recs[i].Interaction)
 		startupRelist := same && !ix.Resumable && m.recs[i].Status == "cancelled" && m.recs[i].Resolution == nil
 		if ix.CreatedAt.After(m.recs[i].Interaction.CreatedAt) || startupRelist {
 			m.recs[i] = db.InteractionRecord{Interaction: ix, Status: "pending"}
@@ -708,7 +701,7 @@ func (m *fleetMem) FinishInteractionOccurrence(ctx context.Context, ix proto.Int
 		if m.recs[i].Interaction.ID != ix.ID {
 			continue
 		}
-		if !sameDurableApprovalOccurrence(ix, m.recs[i].Interaction) {
+		if !askround.SameDurableOccurrence(ix, m.recs[i].Interaction) {
 			return false, m.status[ix.ID] != "pending", nil
 		}
 		if m.status[ix.ID] == "pending" {
@@ -1102,16 +1095,8 @@ func (ft *fleetTest) pushesOf(kind string, n int, wait time.Duration) []Notifica
 	}
 }
 
-// endFleetQueue ends s's fleet queue (inOrder) when a synctest bubble's test ends, once the rest has settled: it lives
-// as long as the Service, and a bubble's goroutines must all end with its test.
-func endFleetQueue(t *testing.T, s *Service) {
-	t.Cleanup(func() {
-		synctest.Wait()
-		q := &s.fleet.q
-		q.once.Do(func() { q.ch = make(chan func()) }) // never started: none may start now
-		close(q.ch)
-	})
-}
+// The event worker exits on idle. Wait for the bubble's remaining activity.
+func endFleetQueue(t *testing.T, _ *Service) { t.Cleanup(synctest.Wait) }
 
 // fleetBubble runs fn on a newFleetTestNoStore in a synctest bubble, where the finished push's delay and the windows
 // pushesOf waits pass on the bubble's clock: a window that is to see no push ends only once nothing in the bubble can
@@ -1386,8 +1371,8 @@ func newUnpinEnv(t *testing.T) *unpinEnv {
 	settleService(t, s)
 	// lead1 is at work: the moved task's report waits in its queue.
 	e.conversations(proto.StatusWorking)
-	s.signal(superviseSignal{Todo: e.transferred.ID, Kind: sigReport, Report: upReportQuestion, Key: "unpin-report", Detail: unpinReport})
-	waitFor(t, "lead1's queued report", func() bool { return s.queuedFor("lead1") == 1 })
+	s.signal(supervisequeue.Signal{Todo: e.transferred.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion, Key: "unpin-report", Detail: unpinReport})
+	waitFor(t, "lead1's queued report", func() bool { return s.relays.QueueCount("lead1") == 1 })
 	settleService(t, s)
 
 	e.failed, e.cancelled, e.worker = todoNow(s, failed.ID), todoNow(s, e.cancelled.ID), todoNow(s, worker.ID)
@@ -1397,7 +1382,7 @@ func newUnpinEnv(t *testing.T) *unpinEnv {
 			t.Fatalf("%q is not lead1's to begin with: %+v", task.Title, task.Supervision)
 		}
 	}
-	if !e.failed.failedStart() || !e.cancelled.closedForGood() {
+	if !e.failed.FailedStart() || !e.cancelled.ClosedForGood() {
 		t.Fatal("the failed start and the cancelled task are not what they should be")
 	}
 	e.leadNotices = len(f.noticesTo("lead1"))
@@ -1421,8 +1406,8 @@ func (e *unpinEnv) handedBack(s *Service) {
 		if v == nil || v.Supervisor != "conv1" || v.SupervisorSource != "explicit" {
 			e.t.Errorf("%q was not handed to main: %+v", task.Title, v)
 		}
-		for _, kind := range []string{sigReport, sigIdle, sigReview, sigFailed, sigStarted, sigAllStopped} {
-			if got := s.digestTo(e.t.Context(), cfg, superviseSignal{Todo: task.ID, Kind: kind}); got != "conv1" {
+		for _, kind := range []string{supervisequeue.SigReport, supervisequeue.SigIdle, supervisequeue.SigReview, supervisequeue.SigFailed, supervisequeue.SigStarted, supervisequeue.SigAllStopped} {
+			if got := s.digestTo(e.t.Context(), cfg, supervisequeue.Signal{Todo: task.ID, Kind: kind}); got != "conv1" {
 				e.t.Errorf("%q's %s goes to %s", task.Title, kind, got)
 			}
 		}
@@ -1433,10 +1418,10 @@ func (e *unpinEnv) handedBack(s *Service) {
 			e.t.Errorf("%q changed supervisor: %+v, was %+v", task.Title, got, want)
 		}
 	}
-	if got := s.digestTo(e.t.Context(), cfg, superviseSignal{Todo: e.other.ID, Kind: sigIdle}); got != "lead2" {
+	if got := s.digestTo(e.t.Context(), cfg, supervisequeue.Signal{Todo: e.other.ID, Kind: supervisequeue.SigIdle}); got != "lead2" {
 		e.t.Errorf("the other lead's task goes to %s", got)
 	}
-	if s.queuedFor("lead1") != 0 {
+	if s.relays.QueueCount("lead1") != 0 {
 		e.t.Error("lead1's queue kept the moved task's report")
 	}
 }
@@ -1449,7 +1434,7 @@ func (e *unpinEnv) delivered() {
 		return strings.Contains(all, "interaction_id="+unpinCard) && strings.Contains(all, unpinReport)
 	})
 	settleService(e.t, e.s)
-	if _, ok := e.s.routedTo(unpinCard, "conv1", false); !ok {
+	if _, ok := e.s.fleet.cards.AnswersFrom(unpinCard, "conv1", false); !ok {
 		e.t.Error("the card kept its route to lead1")
 	}
 	all := strings.Join(e.f.noticesTo("conv1"), "\n")
@@ -1567,7 +1552,7 @@ func newSupervisedEnvWith(t *testing.T, background bool, agentDirs *memAgentDirs
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MachineID, v.Leaders = "conv1", "server", []string{"lead1"}
 		off := false
-		v.MainTasksQuiet = &off
+		v.TaskQuiet.Turn(off)
 		if background {
 			v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server"
 		} else {
@@ -1576,4 +1561,17 @@ func newSupervisedEnvWith(t *testing.T, background bool, agentDirs *memAgentDirs
 		}
 	})
 	return e
+}
+
+func switchComponent(ft *fleetTest) *agentswitch.Component {
+	return agentswitch.New(agentSwitchHost{ft.s}, &ft.s.switchQ)
+}
+
+func listRows(s *Service, machine string, rows []proto.Session) {
+	s.setSessionsFromNode(machine, rows, logicalhistory.FullProjection())
+}
+
+// keepRows runs the card idle recheck and swaps the session list snapshot under the card lock.
+func keepRows(s *Service, machine string, rows []proto.Session) {
+	s.fleet.cards.RecheckIdle(fleetinventory.Observe(machine, rows, time.Time{}, nil, fleetinventory.Previous{}, false), &s.fleet.list)
 }

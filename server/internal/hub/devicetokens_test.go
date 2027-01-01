@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -129,113 +130,6 @@ func TestDeviceRevocationReachesEveryManager(t *testing.T) {
 	}
 }
 
-// pausedTokenStore returns the snapshot read before revocation only after the test releases it.
-type pausedTokenStore struct {
-	*tokenStore
-	read    chan struct{}
-	release chan struct{}
-}
-
-func (s *pausedTokenStore) DeviceTokenByHash(ctx context.Context, hash string) (*db.DeviceToken, error) {
-	dt, err := s.tokenStore.DeviceTokenByHash(ctx, hash)
-	if dt != nil && err == nil {
-		close(s.read)
-		select {
-		case <-s.release:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	return dt, err
-}
-
-func TestDeviceTokenLookupConcurrentRevocation(t *testing.T) {
-	for _, expired := range []bool{false, true} {
-		name := "cold cache"
-		if expired {
-			name = "expired cache"
-		}
-		t.Run(name, func(t *testing.T) {
-			h := newTestHub(t)
-			const token, id = "jd_inflight", "dev_inflight"
-			hash := hashToken(token)
-			s := &pausedTokenStore{
-				tokenStore: &tokenStore{memStore: *newMemStore(), rows: map[string]db.DeviceToken{
-					hash: {ID: id, Name: "phone", Role: roleFull},
-				}, rev: map[string]bool{}},
-				read: make(chan struct{}), release: make(chan struct{}),
-			}
-			h.store = s
-			if expired {
-				h.devtok.cache = map[string]cachedToken{
-					hash: {p: &principal{ID: id, Role: roleFull}, at: time.Now().Add(-2 * tokenCacheFor)},
-				}
-			}
-			release := sync.OnceFunc(func() { close(s.release) })
-			defer release()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			type result struct {
-				p  principal
-				ok bool
-			}
-			done := make(chan result, 1)
-			go func() {
-				p, ok := h.authenticate(ctx, token)
-				done <- result{p, ok}
-			}()
-			select {
-			case <-s.read:
-			case <-ctx.Done():
-				t.Fatal("lookup did not reach the snapshot barrier")
-			}
-			if ok, err := s.RevokeDeviceToken(ctx, id); err != nil || !ok {
-				t.Fatalf("revoke: %v, %v", ok, err)
-			}
-			h.revoked(id)
-			release()
-			select {
-			case got := <-done:
-				if got.ok || got.p.ID != "" || got.p.Role != "" {
-					t.Fatalf("stale lookup authenticated revoked device: %+v", got)
-				}
-			case <-ctx.Done():
-				t.Fatal("lookup did not finish")
-			}
-			h.devtok.mu.Lock()
-			_, cached := h.devtok.cache[hash]
-			h.devtok.mu.Unlock()
-			if cached {
-				t.Fatal("stale lookup repopulated the cache after revocation")
-			}
-			if _, ok := h.authenticate(ctx, token); ok {
-				t.Fatal("subsequent lookup authenticated revoked device")
-			}
-		})
-	}
-}
-
-func TestDeviceRevocationRetention(t *testing.T) {
-	h := newTestHub(t)
-	h.devtok.revokedIDs = map[string]time.Time{
-		"dev_old":    time.Now().Add(-2 * tokenRevokedFor),
-		"dev_recent": time.Now().Add(-time.Minute),
-	}
-	if h.isDeviceRevoked("dev_old") || h.isDeviceRevoked("dev_unknown") || h.isDeviceRevoked("") {
-		t.Fatal("expired, unknown or master credentials marked revoked")
-	}
-	h.revoked("dev_new")
-	if !h.isDeviceRevoked("dev_new") || !h.isDeviceRevoked("dev_recent") {
-		t.Fatal("recent revocations were not retained")
-	}
-	h.devtok.mu.Lock()
-	_, retained := h.devtok.revokedIDs["dev_old"]
-	h.devtok.mu.Unlock()
-	if retained {
-		t.Fatal("expired revocation was not pruned")
-	}
-}
-
 func call(t *testing.T, h http.Handler, method, path, token, body string) (int, map[string]any) {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -322,7 +216,12 @@ func TestDeviceTokens(t *testing.T) {
 			t.Fatalf("watch GET %s: %d", p, code)
 		}
 	}
-	// The Milk Frog's art reaches the watch through the whole chain, auth and the package's own file check (#4869).
+	// Without custom-looks installed, the watch's pet route answers 404.
+	if code, _ := call(t, mux, "GET", "/api/v1/personas/nwverse/pet/pet.json", watchTok, ""); code != http.StatusNotFound {
+		t.Fatalf("watch GET missing frog: %d, want 404", code)
+	}
+	// Once custom-looks is installed, Milk Frog's art reaches the watch through auth and the package's file check (#4869).
+	reportLooks(h, lookReport(t, customLooksDir(), "nwverse"))
 	if code, pet := call(t, mux, "GET", "/api/v1/personas/nwverse/pet/pet.json", watchTok, ""); code != 200 || pet["clips"] == nil {
 		t.Fatalf("watch GET the frog's manifest: %d %v", code, pet)
 	}
@@ -420,7 +319,7 @@ func TestAnswerRoleCannotPickTheFreeTextField(t *testing.T) {
 		reportInteraction(t, h, proto.Interaction{ID: id, MachineID: "box", SessionID: "s1", Kind: proto.IxScreen, Dialog: d})
 	}
 	stillPending := func(id string) bool {
-		_, ok := h.pendingInteraction(id)
+		_, ok := h.reported.cards.Find(id)
 		return ok
 	}
 	relayed := func(code int, body map[string]any) bool {
@@ -567,13 +466,13 @@ func TestSameKindReplacesAndLinkDedupAndOnlineCredentials(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("linkA2: %d %v", code, linkA2)
 	}
-	if _, ok := h.authenticate(context.Background(), linkA1["token"].(string)); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), linkA1["token"].(string), h.credentialLookupDeps()); ok {
 		t.Fatal("superseded linkA1 token still authenticates")
 	}
-	if _, ok := h.authenticate(context.Background(), linkA2["token"].(string)); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), linkA2["token"].(string), h.credentialLookupDeps()); !ok {
 		t.Fatal("new linkA2 token should authenticate")
 	}
-	if _, ok := h.authenticate(context.Background(), linkB1["token"].(string)); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), linkB1["token"].(string), h.credentialLookupDeps()); !ok {
 		t.Fatal("unrelated machine linkB1 token should stay valid")
 	}
 
@@ -638,10 +537,10 @@ func TestLinkDedupSkipsWhileLinkSwitchUnderWay(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("link2: %d %v", code, link2)
 	}
-	if _, ok := h.authenticate(context.Background(), link1["token"].(string)); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), link1["token"].(string), h.credentialLookupDeps()); !ok {
 		t.Fatal("link1 should remain valid while link switch is under way")
 	}
-	if _, ok := h.authenticate(context.Background(), link2["token"].(string)); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), link2["token"].(string), h.credentialLookupDeps()); !ok {
 		t.Fatal("link2 should authenticate while link switch is under way")
 	}
 
@@ -650,13 +549,13 @@ func TestLinkDedupSkipsWhileLinkSwitchUnderWay(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("link3: %d %v", code, link3)
 	}
-	if _, ok := h.authenticate(context.Background(), link1["token"].(string)); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), link1["token"].(string), h.credentialLookupDeps()); ok {
 		t.Fatal("link1 should be revoked after link switch finishes")
 	}
-	if _, ok := h.authenticate(context.Background(), link2["token"].(string)); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), link2["token"].(string), h.credentialLookupDeps()); ok {
 		t.Fatal("link2 should be revoked after link switch finishes")
 	}
-	if _, ok := h.authenticate(context.Background(), link3["token"].(string)); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), link3["token"].(string), h.credentialLookupDeps()); !ok {
 		t.Fatal("link3 should authenticate")
 	}
 }

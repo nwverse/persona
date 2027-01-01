@@ -604,7 +604,7 @@ func (n *Service) Execute(ctx context.Context, method string, raw, start json.Ra
 		}
 	case "release":
 		if j.Launch != nil && j.Launch.UseID == req.UseID {
-			if !e.launchStopped(ctx) {
+			if !e.launchStopped(ctx, true) {
 				rec := e.conflict(req, "worktree_in_use", "release")
 				owner := j.Launch.SessionID
 				if owner == "" {
@@ -657,23 +657,22 @@ func (e *Executor) inspectOccupancy(ctx context.Context, reconcile bool) *taskwo
 		return taskworkspace.FailureReason("worktree_in_use", "inspect", j.OperationID, "", root,
 			fmt.Errorf("agent %s is still running in %s", id, cwd))
 	}
-	if e.n.host.Refresh(ctx) != nil {
-		return taskworkspace.Failure("operation_unknown", "inspect", j.OperationID, "", root)
+	if err := e.n.host.Refresh(ctx); err != nil {
+		return taskworkspace.FailureReason("operation_unknown", "inspect", j.OperationID, "", root, err)
 	}
 	if id, cwd, ok := e.n.host.AgentRunningIn(root); ok {
 		return taskworkspace.FailureReason("worktree_in_use", "inspect", j.OperationID, "", root,
 			fmt.Errorf("agent %s is still running in %s", id, cwd))
 	}
-	physicalRoot := realPath(root)
 	for _, row := range e.n.host.RuntimeSessions() {
-		if row.Cwd != "" && Within(realPath(filepath.Clean(row.Cwd)), physicalRoot) &&
+		if row.Cwd != "" && MatchesWorkspace(row.Cwd, root) &&
 			(row.Starting || row.Status != proto.StatusOffline || !row.Archived && row.StartError == "") {
 			// A stopped runtime row can outlive its lease. A stale snapshot
 			// alone cannot override a live or starting session.
 			if reconcile && !row.Starting && row.SessionID != "" &&
 				(row.Status == proto.StatusInterrupted || row.Status == proto.StatusOffline ||
 					row.Status == proto.StatusIdle || row.Status == proto.StatusDone) &&
-				e.n.host.LaunchStopped(ctx, root, row.SessionID, false) {
+				e.n.host.LaunchStopped(ctx, root, row.SessionID, false, false) {
 				continue
 			}
 			return taskworkspace.FailureReason("worktree_in_use", "inspect", j.OperationID, "", root,

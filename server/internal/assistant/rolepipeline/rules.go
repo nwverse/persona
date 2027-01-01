@@ -217,7 +217,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 	attempt := assistantwire.RolePipelineAttempt{
 		StageIndex: p.Current, Role: stage.Role, Kind: in.Kind, Round: p.ReworkRounds + 1,
 		Head: in.Head, ArtifactRef: in.ArtifactRef, Verdict: in.Verdict, Summary: in.Summary,
-		Findings: in.Findings, At: now,
+		Findings: in.Findings, Supervisor: in.Supervisor, At: now,
 	}
 	if p.PersonalTurn != nil {
 		attempt.PersonalSession = p.PersonalTurn.SessionKey
@@ -229,9 +229,10 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 		return decision, fmt.Errorf("%w: %s", ErrInvalid, reason)
 	}
 	if in.Kind == assistantwire.RoleReceiptBlocked {
-		attempt.Accepted, attempt.Reason, attempt.NotStarted = false, "blocked", in.NotStarted
+		attempt.Accepted, attempt.Reason, attempt.NotStarted, attempt.StartRefusal = false, "blocked", in.NotStarted, in.StartRefusal
 		p.Attempts = appendAttempt(p.Attempts, attempt)
 		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+		p.HandoffPending = false
 		p.UpdatedAt = now
 		decision.State, decision.Reason = p.State, "blocked"
 		return decision, nil
@@ -266,6 +267,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 			attempt.Reason = "rework budget exhausted"
 			p.Attempts = appendAttempt(p.Attempts, attempt)
 			p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+			p.HandoffPending = false
 			p.UpdatedAt = now
 			decision.State, decision.Reason = p.State, attempt.Reason
 			return decision, nil
@@ -287,6 +289,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 		})
 		p.Current = to
 		p.State = assistantwire.RolePipelineStateRework
+		p.HandoffPending = len(p.Stages[to].ParallelRoles) == 0
 		reserveParallelStage(p, to, now)
 		p.Attempts = appendAttempt(p.Attempts, attempt)
 		p.UpdatedAt = now
@@ -305,11 +308,13 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 	decision.Accepted = true
 	if p.Current == len(p.Stages)-1 {
 		p.State = assistantwire.RolePipelinePendingReview
+		p.HandoffPending = false
 		decision.State, decision.WaitReview, decision.NextStage = p.State, true, p.Current
 		return decision, nil
 	}
 	p.Current++
 	p.State = assistantwire.RolePipelineRunning
+	p.HandoffPending = len(p.Stages[p.Current].ParallelRoles) == 0
 	reserveParallelStage(p, p.Current, now)
 	decision.NextStage, decision.State = p.Current, p.State
 	return decision, nil
@@ -405,11 +410,39 @@ func PrepareHotSwap(p *assistantwire.RolePipeline, in assistantwire.RolePipeline
 			p.State = stageActiveState(p)
 		}
 		p.ReceiptNudge = nil
-		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote = false, "", ""
-		p.Supervisor, p.HandoffNotifiedAt = "", time.Time{}
+		endHandoff(p)
+		if stage.PersonalAgent == nil && delivering(p) {
+			p.HandoffPending = true
+		}
 		p.UpdatedAt = now
 	}
 	return idx, from, true, nil
+}
+
+// exhaustedReworkBudget reports whether p is stopped at a verdict stage because it reached MaxReworkRounds.
+func exhaustedReworkBudget(p *assistantwire.RolePipeline) bool {
+	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
+		return false
+	}
+	stage := &p.Stages[p.Current]
+	if !stage.Contract.Verdict {
+		return false
+	}
+	if len(stage.VerifySeats) > 0 && p.ReworkRounds >= p.MaxReworkRounds {
+		for _, seat := range stage.VerifySeats {
+			if seat.State == assistantwire.RolePipelineSeatStateChanges {
+				return true
+			}
+		}
+		return false
+	}
+	if n := len(p.Attempts); n > 0 {
+		last := p.Attempts[n-1]
+		return last.StageIndex == p.Current && last.Accepted &&
+			last.Verdict == assistantwire.RoleVerdictChanges &&
+			(last.Reason == "rework budget exhausted" || p.ReworkRounds >= p.MaxReworkRounds)
+	}
+	return false
 }
 
 // PrepareResume reopens a blocked or needs_user pipeline: when the current verdict stage exhausted its rework
@@ -430,22 +463,7 @@ func PrepareResume(p *assistantwire.RolePipeline, now time.Time) (rework bool, e
 	}
 	p.PersonalTurn = nil
 	stage := &p.Stages[p.Current]
-	exhausted := false
-	if stage.Contract.Verdict {
-		if len(stage.VerifySeats) > 0 && p.ReworkRounds >= p.MaxReworkRounds {
-			for _, seat := range stage.VerifySeats {
-				if seat.State == assistantwire.RolePipelineSeatStateChanges {
-					exhausted = true
-					break
-				}
-			}
-		} else if n := len(p.Attempts); n > 0 {
-			last := p.Attempts[n-1]
-			exhausted = last.StageIndex == p.Current && last.Accepted &&
-				last.Verdict == assistantwire.RoleVerdictChanges &&
-				(last.Reason == "rework budget exhausted" || p.ReworkRounds >= p.MaxReworkRounds)
-		}
-	}
+	exhausted := exhaustedReworkBudget(p)
 	if len(stage.VerifySeats) > 0 {
 		retainSeats(p, stage.VerifySeats)
 	}

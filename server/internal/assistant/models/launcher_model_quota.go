@@ -16,6 +16,52 @@ func (r LauncherHealth) AgyQuota() bool {
 	return r.Kind == ErrKindUsageLimit && (r.Agent == "agy" || proto.IsAgyAccountLauncher(r.Launcher))
 }
 
+// AgyModelScopedQuota distinguishes evidence that names at least one limited model from an account-wide or
+// unattributed quota. Only the former is excluded from whole-channel alert counts; dispatch admission keeps using
+// the separate per-model/default-model checks.
+func (r LauncherHealth) AgyModelScopedQuota() bool {
+	if !r.AgyQuota() {
+		return false
+	}
+	if len(r.Endpoints) == 0 {
+		return hasConcreteAgyModelID(r.LimitModels)
+	}
+
+	// A parent record can aggregate several protocols and retain the winning usage-limit endpoint's model list.
+	// Do not infer that scope for another failing protocol: every currently failing endpoint must carry its own
+	// concrete model evidence before the whole channel is treated as model-limited.
+	failing := 0
+	for _, ep := range r.Endpoints {
+		if !endpointHealthActive(ep) {
+			continue
+		}
+		failing++
+		if !hasConcreteAgyModelID(ep.LimitModels) {
+			return false
+		}
+	}
+	return failing > 0
+}
+
+func hasConcreteAgyModelID(models []string) bool {
+	return slices.ContainsFunc(models, func(model string) bool {
+		id, ok := strings.CutPrefix(strings.TrimSpace(model), "model:")
+		return ok && strings.TrimSpace(id) != ""
+	})
+}
+
+func endpointHealthActive(ep assistantwire.EndpointHealth) bool {
+	switch ep.State {
+	case assistantwire.LauncherHealthFailing, assistantwire.LauncherHealthRepairing, assistantwire.LauncherHealthBlocked:
+	default:
+		return false
+	}
+	if ep.Kind == assistantwire.LauncherErrorKind(ErrKindUsageLimit) {
+		return true
+	}
+	return ep.CheckedAt.IsZero() || time.Since(ep.CheckedAt) < HealthStale
+}
+
 func sessionLimitModels(sess proto.Session, text string) []string {
 	if (sess.Agent == "agy" || proto.IsAgyAccountLauncher(sess.Launcher)) && sess.Model != "" {
 		return []string{"model:" + strings.ToLower(sess.Model)}
@@ -45,6 +91,9 @@ func (c *Component) FallbackRestoreBlocked(ctx context.Context, machine, launche
 	h, found := c.LauncherHealth(ctx, machine, launcher)
 	if model != "" && (h.AgyQuota() || !found || !h.Unusable() || (h.Kind == ErrKindUsageLimit && c.IsMultiModelQuotaLauncher(ctx, machine, launcher, h.Agent))) {
 		return c.ModelQuotaUnavailable(ctx, machine, launcher, model)
+	}
+	if found && h.AgyQuota() {
+		return h, c.AgyDefaultModelExhausted(ctx, machine, launcher, h.Agent)
 	}
 	return h, found && h.Unusable()
 }
@@ -471,24 +520,109 @@ func (r LauncherHealth) agyModelCooldown(key string) modelQuotaCooldown {
 	return modelQuotaCooldown{Failures: 1, CheckedAt: r.CheckedAt}
 }
 
-// A reset is only an estimate. Only a real successful call clears a model's quota failure.
+func (r LauncherHealth) agyModelReset(key string, checkedAt time.Time) (time.Time, bool) {
+	if r.Kind != ErrKindUsageLimit || r.State == HealthOK {
+		return time.Time{}, false
+	}
+	reset, ok := r.limitResets()[key]
+	if !ok || reset.IsZero() {
+		return time.Time{}, false
+	}
+	base := checkedAt
+	if base.IsZero() {
+		base = r.CheckedAt
+	}
+	if !base.IsZero() && reset.Sub(base) > HealthLimitMax {
+		return time.Time{}, false
+	}
+	return reset, true
+}
+
+func (r LauncherHealth) agyModelRetryAt(key string) time.Time {
+	cooldown := r.agyModelCooldown(key)
+	next := cooldown.retryAt()
+	if reset, ok := r.agyModelReset(key, cooldown.CheckedAt); ok {
+		if resetAt := reset.Add(LimitContinueAfter); resetAt.After(next) {
+			next = resetAt
+		}
+	}
+	return next
+}
+
+func (r LauncherHealth) agyFallbackRetryAt() time.Time {
+	next := r.CheckedAt.Add((modelQuotaCooldown{Failures: r.Fails}).Delay())
+	if reset, ok := r.LimitReset(); ok {
+		if resetAt := reset.Add(LimitContinueAfter); resetAt.After(next) {
+			next = resetAt
+		}
+	}
+	return next
+}
+
+// AgyQuotaProbe picks the earliest AGY model to probe and reports whether a periodic check is due.
+// Explicit future reset timestamps defer background probes until reset + LimitContinueAfter so
+// multi-day limits do not repeatedly cold-start probes every 30 minutes, while missing or elapsed
+// resets fall back to the bounded 5/10/20/30-minute cooldown. Only a real successful call clears
+// the limit itself. Explicit model-targeted and quota-refresh probes remain immediate; a whole-channel
+// manual retest may verify an unaffected model or skip an unexpired limited model instead.
 func (r LauncherHealth) AgyQuotaProbe(now time.Time) (model string, due bool) {
 	var earliest time.Time
 	for _, key := range r.LimitFamilies() {
 		if !strings.HasPrefix(key, "model:") {
 			continue
 		}
-		cooldown := r.agyModelCooldown(key)
-		next := cooldown.retryAt()
+		next := r.agyModelRetryAt(key)
 		if model == "" || next.Before(earliest) {
 			model = strings.TrimPrefix(key, "model:")
 			earliest = next
 		}
 	}
 	if model == "" {
-		earliest = r.CheckedAt.Add((modelQuotaCooldown{Failures: r.Fails}).Delay())
+		earliest = r.agyFallbackRetryAt()
 	}
 	return model, !now.Before(earliest)
+}
+
+// agyUnaffectedProbeModel returns a cached catalog model not covered by the observed AGY limits, preferring the
+// default. Aliases are matched before assuming a row is safe. Empty means preserve the quota record rather than
+// spend a whole-channel probe on an exhausted model. This is only a health-probe target, not dispatch permission.
+func (c *Component) agyUnaffectedProbeModel(ctx context.Context, machine, launcher string, h LauncherHealth) string {
+	if len(h.LimitFamilies()) == 0 {
+		return ""
+	}
+	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
+	if len(rows) == 0 {
+		return ""
+	}
+	blockedRow := func(row proto.AgentModel) bool {
+		for _, id := range append([]string{row.ID, row.Resolved}, row.Aliases...) {
+			if _, blocked := h.AgyModelQuota(id); blocked {
+				return true
+			}
+			for _, limited := range h.LimitFamilies() {
+				limitedModel, ok := strings.CutPrefix(limited, "model:")
+				if ok && proto.SameLauncherModel(id, limitedModel) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	probeID := func(row proto.AgentModel) string {
+		if row.Resolved != "" {
+			return row.Resolved
+		}
+		return row.ID
+	}
+	for _, wantDefault := range []bool{true, false} {
+		for _, row := range rows {
+			if row.Default != wantDefault || blockedRow(row) || probeID(row) == "" {
+				continue
+			}
+			return probeID(row)
+		}
+	}
+	return ""
 }
 
 func (r *LauncherHealth) recordModelSuccess(key string, at time.Time) bool {
@@ -560,11 +694,10 @@ func (s *Component) HealthRoundDelay(now time.Time, interval time.Duration) time
 				continue
 			}
 			hasModel = true
-			cooldown := h.agyModelCooldown(key)
-			consider(cooldown.retryAt())
+			consider(h.agyModelRetryAt(key))
 		}
 		if !hasModel {
-			consider(h.CheckedAt.Add((modelQuotaCooldown{Failures: h.Fails}).Delay()))
+			consider(h.agyFallbackRetryAt())
 		}
 	}
 	return delay

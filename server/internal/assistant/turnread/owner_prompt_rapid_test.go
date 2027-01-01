@@ -13,14 +13,16 @@ import (
 
 // OwnerPrompted is a gate: what it calls the owner's pauses their pending decision and is told to the supervisor as their
 // answer. A random page of a session is drawn line by line, and with each message who really wrote it: the owner (plain
-// words, or their own paste of somebody else's message), another session named in From (any words, the owner's protected
-// paste included), or Persona for somebody (a relay, a side conversation, a message source in the text or on the item).
+// words, their own paste of somebody else's message, a picture alone, or a file alone), another session named in From
+// (any words, picture, or file, the owner's protected paste included), or Persona/Orca for somebody (a relay, a side
+// conversation, an injected message, or a message source in the text or on the item).
 // The expectations come from that record, never from the texts:
 //
-//   - the prompt is the owner's exactly when they wrote a message of the last turn since the hook, whatever others wrote
-//     before it, after it or in the same transcript line;
+//   - the prompt is the owner's exactly when they sent a message (words, picture or file) of the last turn since the
+//     hook, whatever others sent before it, after it or in the same transcript line;
 //   - it was seen exactly when anybody's message of that turn came since the hook;
-//   - what is no message (the Agent's words, tool results, pictures, blank lines, notices) changes neither;
+//   - what is no message (the Agent's words or pictures, tool results and their pictures, blank lines, notices) changes
+//     neither;
 //   - somebody else's message added to the turn, wherever it lands, never makes it the owner's nor takes it from them.
 func TestRapidOwnerPrompted(t *testing.T) {
 	hookAt := time.Unix(1_800_000_000, 0).UTC()
@@ -45,9 +47,10 @@ func TestRapidOwnerPrompted(t *testing.T) {
 			seq++
 			it := rapid.SampledFrom([]proto.Item{
 				{Role: "assistant", Kind: proto.KindText, Text: "On it."},
+				{Role: "assistant", Kind: proto.KindImage, Image: &proto.Image{Mime: "image/png", Lazy: true}},
 				{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "call"},
 				{Role: "user", Kind: proto.KindToolResult, ToolUseID: "call", Text: "Go with the canary."},
-				{Role: "user", Kind: proto.KindImage},
+				{Role: "user", Kind: proto.KindImage, ToolUseID: "call", Image: &proto.Image{Mime: "image/png", Lazy: true}},
 				{Role: "user", Kind: proto.KindText, Text: " \n"},
 				{Role: "system", Kind: proto.KindNotice, Text: "Go with the canary."},
 			}).Draw(t, "no message")
@@ -86,11 +89,31 @@ func TestRapidOwnerPrompted(t *testing.T) {
 	})
 }
 
-// drawnMessage is a user text of a transcript as its writer makes one: the owner, or anybody else.
+// drawnMessage is a user input of a transcript or journal as its writer makes one: words, a picture alone, or a file
+// alone, by the owner or by anybody else.
 func drawnMessage(t *rapid.T, owner bool) proto.Item {
-	words := rapid.StringMatching(`[A-Za-z][A-Za-z ,.!?-]{0,30}`).Draw(t, "words")
+	shape := rapid.SampledFrom([]string{"text", "text", "picture", "file"}).Draw(t, "shape")
 	source := &proto.MessageSource{Kind: rapid.SampledFrom([]string{proto.SourceNotice, proto.SourceSupervision, proto.SourceFollowup,
 		proto.SourceScheduledTask, proto.SourceMeeting, proto.SourceConversation}).Draw(t, "source")}
+	if shape == "picture" {
+		it := proto.Item{Role: "user", Kind: proto.KindImage, Image: &proto.Image{Mime: "image/png", Lazy: true}}
+		if owner {
+			return it
+		}
+		switch rapid.SampledFrom([]string{"another session", "a source on the item", "injected"}).Draw(t, "somebody else's picture") {
+		case "another session":
+			it.From = "Release lead"
+		case "a source on the item":
+			it.Source = source
+		default:
+			it.Injected = &proto.Injected{Kind: proto.InjectedFollowup}
+		}
+		return it
+	}
+	words := rapid.StringMatching(`[A-Za-z][A-Za-z ,.!?-]{0,30}`).Draw(t, "words")
+	if shape == "file" {
+		words = `<persona-file path="/home/example/report.pdf"/>`
+	}
 	relay := prompts.RenderRelay(prompts.Relay{FromID: "conv-other", FromTitle: "Direction", Tool: "conversation_send",
 		Hop: rapid.IntRange(1, 3).Draw(t, "hop"), MaxHops: 3, Text: words})
 	sourced, side := prompts.MessageSourceText(words, source), prompts.RenderSideConversation(words)
@@ -99,7 +122,9 @@ func drawnMessage(t *rapid.T, owner bool) proto.Item {
 		rapid.SampledFrom([]string{words, relay, sourced, side}).Draw(t, "under the paste")
 	it := proto.Item{Role: "user", Kind: proto.KindText, Text: words}
 	if owner {
-		it.Text = rapid.SampledFrom([]string{words, paste}).Draw(t, "the owner's text")
+		if shape == "text" {
+			it.Text = rapid.SampledFrom([]string{words, paste}).Draw(t, "the owner's text")
+		}
 		return it
 	}
 	switch rapid.SampledFrom([]string{"another session", "Persona for somebody", "a source on the item"}).Draw(t, "somebody else") {

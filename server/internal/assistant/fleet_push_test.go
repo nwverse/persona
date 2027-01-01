@@ -5,12 +5,16 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,8 +66,8 @@ func TestQuietAgents(t *testing.T) {
 		if st := s.fleetLive().FleetSnapshot(); st.Working != 1 || len(st.Items) != 1 || st.Items[0].ID != "mac/s2" {
 			t.Fatalf("fleet = %+v", st)
 		}
-		s.announce(proto.Interaction{ID: "ix_q", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash"})
-		s.announce(proto.Interaction{ID: "ix_s", MachineID: "mac", SessionID: "s2", Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash"})
+		s.Announce(proto.Interaction{ID: "ix_q", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash"})
+		s.Announce(proto.Interaction{ID: "ix_s", MachineID: "mac", SessionID: "s2", Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash"})
 		got := ft.pushesOf(assistantwire.NotifyInput, 2, 300*time.Millisecond)
 		if len(got) != 1 || got[0].SessionID != "s2" {
 			t.Fatalf("pushes %+v", got)
@@ -77,14 +81,7 @@ func TestQuietAgents(t *testing.T) {
 func TestFinishedPushDecidedOnce(t *testing.T) {
 	fleetBubble(t, func(t *testing.T, ft *fleetTest) {
 		fastDone(ft)
-		work := proto.Session{SessionID: "s1", Title: "修登录", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, PaneID: "p1",
-			UpdatedAt: time.Now()}
-		done := work
-		done.Status, done.LastText = proto.StatusDone, "改好了"
-		ft.event("mac", "hook.event", map[string]any{"session_id": "s1", "event": "UserPromptSubmit"})
-		ft.sessions("mac", work)
-		ft.event("mac", "hook.event", map[string]any{"session_id": "s1", "event": "Stop", "stop_sig": "sig1"})
-		ft.sessions("mac", done)
+		work, done := turnEnded(ft, "s1", "修登录", "sig1", "改好了", 0)
 		got := ft.pushesOf(assistantwire.NotifyDone, 1, 2*time.Second)
 		if len(got) != 1 || got[0].SessionID != "s1" || got[0].Title != "修登录" || got[0].Body != "改好了" || got[0].Subtitle != "Mac" ||
 			got[0].LongMS != 60_000 {
@@ -106,7 +103,7 @@ func TestFinishedPushDecidedOnce(t *testing.T) {
 			t.Fatalf("pushed a turn the user looked at: %+v", got)
 		}
 		// The conversation pushed what matters itself.
-		ft.s.noteAsked("s1")
+		ft.s.fleet.done.NoteAsked("s1", time.Now())
 		ft.event("mac", "hook.event", map[string]any{"session_id": "s1", "event": "UserPromptSubmit"})
 		ft.sessions("mac", work)
 		done.UpdatedAt, done.LastText = time.Now().Add(time.Second), "又改了"
@@ -149,6 +146,142 @@ func TestFinishedPushSkipsBackgroundPlaceholder(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A failed delivery is recorded as a failure and kept separate from the stop-signature decision: the same
+// completion is not retried after the hub refused it, while a new turn with a new signature is delivered once.
+func TestFailedDonePushKeepsStopSignature(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFleetTest(t)
+		endFleetQueue(t, ft.s)
+		doneDelay(ft, 50)
+		task := schedule.Task{ID: "job-done", Title: "Done", RunMachineID: "mac", RunSessionID: "s1"}
+		sc, err := ft.s.schedule().LockedSchedule(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc.Tasks = []schedule.Task{task}
+		sc.Mu.Unlock()
+		ft.s.publish(context.Background())
+
+		var attempts atomic.Int64
+		over := &hubOver{Hub: ft.f, notifyRequest: func(_ context.Context, p NotifyRequest) (NotifyResult, error) {
+			if p.Notification.Kind == assistantwire.NotifyDone && p.Notification.DeviceID == "mac" && p.Notification.SessionID == "s1" {
+				if attempts.Add(1) == 1 {
+					return NotifyResult{}, errors.New("the hub is away")
+				}
+			}
+			return ft.f.NotifyRequest(context.Background(), p)
+		}}
+		ft.s.hub = over
+
+		work, done := turnEnded(ft, "s1", "修登录", "sig1", "改好了", 0)
+
+		waitFor(t, "the first done push attempt", func() bool { return attempts.Load() == 1 })
+		var failed assistantwire.NotificationRecord
+		waitFor(t, "the failed delivery record", func() bool {
+			recs, ok := ft.s.notifyLog().View()
+			if !ok {
+				return false
+			}
+			for _, rec := range recs {
+				if rec.SessionID == "s1" && rec.DeliveryFailed {
+					failed = rec
+					return true
+				}
+			}
+			return false
+		})
+		if got, total := notifiedForSnapshot([]assistantwire.NotificationRecord{failed}, time.Now(), time.UTC); len(got) != 0 || total != 0 {
+			t.Fatalf("a push the hub never took is listed: %+v total %d", got, total)
+		}
+		for _, n := range ft.f.pushed() {
+			if n.Kind == assistantwire.NotifyDone && n.SessionID == "s1" {
+				t.Fatalf("a failed first attempt was recorded as delivered: %+v", n)
+			}
+		}
+
+		// The same completion arrives again without a new prompt or Stop: its signature was already decided.
+		ft.sessions("mac", work)
+		ft.sessions("mac", done)
+		time.Sleep(300 * time.Millisecond)
+		if attempts.Load() != 1 {
+			t.Fatalf("retried a failed stop: %d attempts", attempts.Load())
+		}
+
+		// A new input and a new signature with new text are a new completion, delivered once.
+		ft.event("mac", "hook.event", map[string]any{"session_id": "s1", "event": "UserPromptSubmit"})
+		ft.sessions("mac", work)
+		done2 := done
+		done2.LastText, done2.UpdatedAt = "又改好了", time.Now().Add(time.Second)
+		ft.event("mac", "hook.event", map[string]any{"session_id": "s1", "event": "Stop", "stop_sig": "sig2"})
+		ft.sessions("mac", done2)
+		waitFor(t, "the new completion attempt", func() bool { return attempts.Load() == 2 })
+		if got := ft.pushesOf(assistantwire.NotifyDone, 1, 2*time.Second); len(got) != 1 || got[0].Body != "又改好了" {
+			t.Fatalf("pushes %+v", got)
+		}
+	})
+}
+
+// The delayed timer of an earlier turn must not consume the generation of the turn that ended after it: when the
+// first timer runs late, the second end is still tracked and only its own timer pushes its text.
+func TestDelayedDoneCannotConsumeNextEnd(t *testing.T) {
+	fleetBubble(t, func(t *testing.T, ft *fleetTest) {
+		doneDelay(ft, 1000)
+		work, done := turnEnded(ft, "s1", "修登录", "sig1", "第一次", 1)
+		firstAt, _ := ft.s.fleet.done.EndedAt("mac/s1")
+		time.Sleep(200 * time.Millisecond)
+
+		ft.sessions("mac", work)
+		time.Sleep(200 * time.Millisecond)
+		done2 := done
+		done2.LastText, done2.Rev, done2.UpdatedAt = "第二次", 2, time.Now().Add(time.Second)
+		ft.event("mac", "hook.event", map[string]any{"session_id": "s1", "event": "Stop", "stop_sig": "sig2"})
+		ft.sessions("mac", done2)
+
+		// At 1100ms the first timer is due; the second end arrived at 400ms and must not be settled by it.
+		time.Sleep(700 * time.Millisecond)
+		if got := donePushes(ft); len(got) != 0 {
+			t.Fatalf("old timer consumed the next end: %+v", got)
+		}
+		at, ok := ft.s.fleet.done.EndedAt("mac/s1")
+		if !ok || !at.After(firstAt) {
+			t.Fatalf("EndedAt = %v, %v; want the second end after %v", at, ok, firstAt)
+		}
+
+		time.Sleep(400 * time.Millisecond)
+		if got := ft.pushesOf(assistantwire.NotifyDone, 1, 2*time.Second); len(got) != 1 || got[0].Body != "第二次" {
+			t.Fatalf("pushes %+v, want the second end once", got)
+		}
+		time.Sleep(500 * time.Millisecond)
+		if got := donePushes(ft); len(got) != 1 {
+			t.Fatalf("old timer produced another result: %+v", got)
+		}
+	})
+}
+
+// turnEnded feeds a prompt and Stop hook for one working-to-done turn and lists both rows; rev is the done row's
+// revision (zero when the turn has none).
+func turnEnded(ft *fleetTest, sid, title, sig, text string, rev int64) (work, done proto.Session) {
+	work = proto.Session{SessionID: sid, Title: title, Cwd: "/code/app", Agent: "claude",
+		Status: proto.StatusWorking, PaneID: "p1", UpdatedAt: time.Now()}
+	done = work
+	done.Status, done.LastText, done.Rev = proto.StatusDone, text, rev
+	ft.event("mac", "hook.event", map[string]any{"session_id": sid, "event": "UserPromptSubmit"})
+	ft.sessions("mac", work)
+	ft.event("mac", "hook.event", map[string]any{"session_id": sid, "event": "Stop", "stop_sig": sig})
+	ft.sessions("mac", done)
+	return work, done
+}
+
+func donePushes(ft *fleetTest) []Notification {
+	var out []Notification
+	for _, n := range ft.f.pushed() {
+		if n.Kind == assistantwire.NotifyDone && n.SessionID == "s1" {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // The relay is delivered in every case. Only an ordinary finished alert for a completed main relay may be quiet.
@@ -483,7 +616,7 @@ func TestReportTurnPushedHoweverShort(t *testing.T) {
 			}
 		}
 
-		ft.s.noteReportTurn("s1")
+		ft.s.fleet.done.NoteReportTurn("s1", time.Now())
 		turn("今天三个会")
 		wantLong(1, 0)
 
@@ -493,8 +626,8 @@ func TestReportTurnPushedHoweverShort(t *testing.T) {
 		// A run sent a minute into a turn of the user's: that turn is not the run's, the next one is.
 		work.UpdatedAt = time.Now()
 		ft.sessions("mac", work)
-		donealert.SetTurnStart(ft.s.turnsBook(), "mac/s1", time.Now().Add(-time.Minute))
-		ft.s.noteReportTurn("s1")
+		time.Sleep(time.Minute) // the run starts a minute into the user's turn, on the bubble clock
+		ft.s.fleet.done.NoteReportTurn("s1", time.Now())
 		done.LastText, done.UpdatedAt = "改好了", time.Now()
 		ft.sessions("mac", done)
 		wantLong(3, 60_000)
@@ -503,15 +636,14 @@ func TestReportTurnPushedHoweverShort(t *testing.T) {
 
 		// The run's turn is dropped (it pushed with notify_user): its mark goes with it, the user's quick reply after it
 		// is not pushed as a report (review of #3713).
-		ft.s.noteReportTurn("s1")
-		ft.s.noteAsked("s1")
+		ft.s.fleet.done.NoteReportTurn("s1", time.Now())
+		ft.s.fleet.done.NoteAsked("s1", time.Now())
 		turn("已通知")
 		if got := ft.pushesOf(assistantwire.NotifyDone, 5, 300*time.Millisecond); len(got) != 4 {
 			t.Fatalf("a turn that pushed itself is not pushed again: %+v", got)
 		}
-		ft.s.fleet.mu.Lock()
-		delete(ft.s.fleet.notified, "s1")
-		ft.s.fleet.mu.Unlock()
+		// The three-minute own-push window has passed: the mark is old.
+		ft.s.fleet.done.NoteAsked("s1", time.Now().Add(-4*time.Minute))
 		turn("好的")
 		wantLong(5, 60_000)
 	})
@@ -542,11 +674,11 @@ func TestToldElsewhereTurnDoesNotLendItsStart(t *testing.T) {
 			done.Status, done.LastText = proto.StatusDone, "好了"
 			ft.s.fleetTakeSnapshot(c.elsewhere)
 			ft.sessions("mac", work)
-			donealert.SetTurnStart(ft.s.turnsBook(), "mac/"+c.id, time.Now().Add(-2*time.Hour)) // a long turn, told elsewhere
+			time.Sleep(2 * time.Hour) // a long turn, told elsewhere, on the bubble clock
 			ft.sessions("mac", done)
-			for deadline := time.Now().Add(2 * time.Second); !ft.s.turnsBook().StartOf("mac/" + c.id).IsZero(); time.Sleep(10 * time.Millisecond) { // sleep-ok: a deadline loop's poll, on the bubble's clock
+			for deadline := time.Now().Add(2 * time.Second); !ft.s.fleet.done.StartOf("mac/" + c.id).IsZero(); time.Sleep(10 * time.Millisecond) { // sleep-ok: a deadline loop's poll, on the bubble's clock
 				if time.Now().After(deadline) {
-					t.Fatalf("%s: the turn told elsewhere is still tracked from %v", c.id, ft.s.turnsBook().StartOf("mac/"+c.id))
+					t.Fatalf("%s: the turn told elsewhere is still tracked from %v", c.id, ft.s.fleet.done.StartOf("mac/"+c.id))
 				}
 			}
 			if got := ft.pushesOf(assistantwire.NotifyDone, i+1, 0); len(got) != i {
@@ -575,10 +707,10 @@ func TestToldElsewhereTurnUsesUpItsReportMark(t *testing.T) {
 		work := proto.Session{SessionID: "c1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, PaneID: "p-c1", UpdatedAt: time.Now()}
 		done := work
 		done.Status, done.LastText = proto.StatusDone, "好了"
-		ft.s.noteReportTurn("c1")
+		ft.s.fleet.done.NoteReportTurn("c1", time.Now())
 		ft.sessions("mac", work)
 		ft.sessions("mac", done)
-		for deadline := time.Now().Add(2 * time.Second); !ft.s.turnsBook().StartOf("mac/c1").IsZero(); time.Sleep(10 * time.Millisecond) { // sleep-ok: a deadline loop's poll, on the bubble's clock
+		for deadline := time.Now().Add(2 * time.Second); !ft.s.fleet.done.StartOf("mac/c1").IsZero(); time.Sleep(10 * time.Millisecond) { // sleep-ok: a deadline loop's poll, on the bubble's clock
 			if time.Now().After(deadline) {
 				t.Fatal("the turn told elsewhere is still tracked")
 			}
@@ -652,11 +784,9 @@ func TestPendingReminderKeepsDerivedCardPushLevel(t *testing.T) {
 			ToolInput: json.RawMessage(`{"decision_scope":"internal"}`),
 			ExpiresAt: time.Now().Add(2 * time.Hour).UTC(),
 		}
-		ft.s.fleet.mu.Lock()
-		ft.s.ixMapLocked()[ix.ID] = &pending{ix: ix, told: true}
-		ft.s.fleet.mu.Unlock()
-		ft.s.notifyInteraction(ix, "Mac", false)
-		ft.s.armPendingReminder(ix)
+		pendCard(ft.s, cardbooktest.Card{Ix: ix, Told: true})
+		ft.s.notifyInteractionAt(ix, "Mac", false, "", "", "")
+		ft.s.ArmPendingReminder(ix)
 
 		first := waitInputPush(t, ft, 0)
 		if first.Level != assistantwire.LevelP1 {
@@ -679,13 +809,11 @@ func TestDecorateInventoryOriginsAndSpawnFromLineage(t *testing.T) {
 		{SessionID: "sp-cross", SpawnFrom: "td1@box/lead"}, {SessionID: "sp-self", SpawnFrom: "td1@mac/sp-self"},
 		{SessionID: "sp-node", ParentSessionID: "node-p", SpawnFrom: "td1@box/lead"}, {SessionID: "sp-sub", SpawnFrom: "td1@box/wrong"},
 	})
-	ft.s.fleet.subagentsMu.Lock()
-	ft.s.fleet.subagents = map[[2]string]subagentLink{{"mac", "sp-sub"}: {ParentMachine: "hub", ParentSession: "sub-p", Origin: proto.SubagentOriginA2A}}
-	ft.s.fleet.subagentsMu.Unlock()
+	ft.s.fleet.subagents.Put("mac", "sp-sub", "hub", "sub-p", "", proto.SubagentOriginA2A)
 	views := []SessionView{
-		{MachineID: "mac", SessionID: "task-custom", Title: "View title", Origin: OriginTask, OriginRef: "sched-1", OpenedBy: "ext-a"},
-		{SessionID: "ext-empty-mid", Origin: OriginExtension, OriginRef: "ref-2", OpenedBy: "ext-b"},
-		{MachineID: "box", SessionID: "other-host", Origin: OriginTask, OriginRef: "sched-9", OpenedBy: "ext-other"},
+		{MachineID: "mac", SessionID: "task-custom", Title: "View title", Origin: conversationhistory.OriginTask, OriginRef: "sched-1", OpenedBy: "ext-a"},
+		{SessionID: "ext-empty-mid", Origin: conversationhistory.OriginExtension, OriginRef: "ref-2", OpenedBy: "ext-b"},
+		{MachineID: "box", SessionID: "other-host", Origin: conversationhistory.OriginTask, OriginRef: "sched-9", OpenedBy: "ext-other"},
 	}
 	ft.s.fleetTakeSnapshot(Snapshot{Sessions: views})
 	n := len(ft.toldOf(assistantwire.EventFleetSessions))
@@ -694,7 +822,7 @@ func TestDecorateInventoryOriginsAndSpawnFromLineage(t *testing.T) {
 	r := func(id string) proto.Session { return listed(t, ft.s, "mac", id) }
 	raw, _ := json.Marshal([]proto.Session{r("other-host"), r("plain")})
 	a, b, c, d, e, x, y := r("sp-same"), r("sp-cross"), r("sp-self"), r("sp-node"), r("sp-sub"), r("task-custom"), r("ext-empty-mid")
-	if got := len(ft.toldOf(assistantwire.EventFleetSessions)); got != n+1 || x.Assistant || x.Title != "Own title" || x.Origin != OriginTask || x.OriginRef != "sched-1" || x.OpenedBy != "ext-a2" || y.Assistant || y.Title != "Ext own" || y.Origin != OriginExtension || y.OriginRef != "ref-2" || y.OpenedBy != "ext-b" || strings.Contains(string(raw), `"origin"`) || strings.Contains(string(raw), `"opened_by"`) || a.ParentSessionID != "lead" || a.ParentMachineID() != "" || a.SpawnFrom != "" || a.Chat != "" || a.Topic != "" || a.Dispatched != nil || b.ParentSessionID != "lead" || b.ParentMachineID() != "box" || b.SpawnFrom != "" || c.ParentSessionID != "" || c.ParentMachineID() != "" || c.SpawnFrom != "" || d.ParentSessionID != "node-p" || d.ParentMachineID() != "" || d.SpawnFrom != "" || e.ParentSessionID != "sub-p" || e.ParentMachineID() != "hub" || e.SpawnFrom != "" {
+	if got := len(ft.toldOf(assistantwire.EventFleetSessions)); got != n+1 || x.Assistant || x.Title != "Own title" || x.Origin != conversationhistory.OriginTask || x.OriginRef != "sched-1" || x.OpenedBy != "ext-a2" || y.Assistant || y.Title != "Ext own" || y.Origin != conversationhistory.OriginExtension || y.OriginRef != "ref-2" || y.OpenedBy != "ext-b" || strings.Contains(string(raw), `"origin"`) || strings.Contains(string(raw), `"opened_by"`) || a.ParentSessionID != "lead" || a.ParentMachineID() != "" || a.SpawnFrom != "" || a.Chat != "" || a.Topic != "" || a.Dispatched != nil || b.ParentSessionID != "lead" || b.ParentMachineID() != "box" || b.SpawnFrom != "" || c.ParentSessionID != "" || c.ParentMachineID() != "" || c.SpawnFrom != "" || d.ParentSessionID != "node-p" || d.ParentMachineID() != "" || d.SpawnFrom != "" || e.ParentSessionID != "sub-p" || e.ParentMachineID() != "hub" || e.SpawnFrom != "" {
 		t.Fatalf("lineage mismatch: pub=%d task=%+v ext=%+v empty=%s same=%+v cross=%+v(%q) self=%+v node=%+v sub=%+v(%q)", got-n, x, y, raw, a, b, b.ParentMachineID(), c, d, e, e.ParentMachineID())
 	}
 }

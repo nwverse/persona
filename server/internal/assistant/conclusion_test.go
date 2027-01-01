@@ -13,8 +13,13 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery/deliverytest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -22,44 +27,54 @@ import (
 	"github.com/nwverse/persona/server/internal/testkit/decisioncard"
 )
 
+func conclusionBubble(t *testing.T, onlyConclusions bool, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo, posts func() []string)) {
+	t.Helper()
+	inBubble(true, func(t *testing.T) {
+		s, f := quietIn(t, nil)
+		endFleetQueue(t, s)
+		todo := dispatchReviewTask(t, s, f)
+		fn(t, s, f, todo, bubbleReportCards(t, s, f, onlyConclusions))
+	})(t)
+}
+
 // A supervised research task that ends with "cannot be done" is one card: that verdict, the reason, the link; its closing is not a line of the task report as well. The supervisor checked it, so the card says so and nothing waits for the owner's "OK" (#3240).
 func TestSupervisedCannotBeDoneIsOneConclusionCard(t *testing.T) {
 	needsLarkLayer(t)
-	s, f, todo, posts, notes := conclusionService(t, false)
-	waitsForReview(t, s, f, todo.ID, "查了，对方接口不对外开放，直连做不了。文档 https://docs.example.com/api")
-	waitFor(t, "the turn's report", func() bool { return len(cardsWith(posts(), "这一轮做完")) == 1 }) // the switch is off: as before
-	before := len(posts())
-	res := reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "outcome": "cannot", "reason": "对方接口不对外开放",
-		"link": "https://docs.example.com/api", "note": "调研结论：做不了"})
-	if !strings.Contains(res, "conclusion card") {
-		t.Fatalf("the review's answer does not say the card went out: %s", res)
-	}
-	time.Sleep(6 * testReportDelay) // a closing line of the task report would be out by now
-	after := posts()[before:]
-	if len(after) != 1 {
-		t.Fatalf("%d cards after the review, want the conclusion only:\n%s", len(after), strings.Join(after, "\n---\n"))
-	}
-	card := after[0]
-	for _, want := range []string{"结论：修登录崩溃", "⛔ 做不了：对方接口不对外开放", "https://docs.example.com/api", "督办已核对证据"} {
-		if !strings.Contains(card, want) {
-			t.Errorf("card lacks %q:\n%s", want, card)
+	conclusionBubble(t, false, func(t *testing.T, s *Service, f *fakeHub, todo Todo, posts func() []string) {
+		waitsForReview(t, s, f, todo.ID, "查了，对方接口不对外开放，直连做不了。文档 https://docs.example.com/api")
+		waitFor(t, "the turn's report", func() bool { return len(cardsWith(posts(), "这一轮做完")) == 1 }) // the switch is off: as before
+		before := len(posts())
+		res := reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "outcome": "cannot", "reason": "对方接口不对外开放",
+			"link": "https://docs.example.com/api", "note": "调研结论：做不了"})
+		if !strings.Contains(res, "conclusion card") {
+			t.Fatalf("the review's answer does not say the card went out: %s", res)
 		}
-	}
-	if strings.Contains(card, `"a":"accept"`) {
-		t.Errorf("the card still asks the owner:\n%s", card)
-	}
-	if strings.Contains(card, "🏁") || strings.Contains(card, "改了什么") {
-		t.Fatalf("not a conclusion card:\n%s", card)
-	}
-	a := askOf(s, todo.ID)
-	if a == nil || !a.Conclusion || a.Outcome != outcomeCannot || a.MessageID == "" || a.AcceptedAt.IsZero() || !a.BySupervisor {
-		t.Fatalf("ask %+v", a)
-	}
-	ctx := context.Background()
-	if _, total := s.snapshotUnaccepted(ctx, s.location(ctx)); total != 0 {
-		t.Fatalf("%d waiting for the owner", total)
-	}
-	_ = notes
+		elapse(6 * testReportDelay)
+		after := posts()[before:]
+		if len(after) != 1 {
+			t.Fatalf("%d cards after the review, want the conclusion only:\n%s", len(after), strings.Join(after, "\n---\n"))
+		}
+		card := after[0]
+		for _, want := range []string{"结论：修登录崩溃", "⛔ 做不了：对方接口不对外开放", "https://docs.example.com/api", "督办已核对证据"} {
+			if !strings.Contains(card, want) {
+				t.Errorf("card lacks %q:\n%s", want, card)
+			}
+		}
+		if strings.Contains(card, `"a":"accept"`) {
+			t.Errorf("the card still asks the owner:\n%s", card)
+		}
+		if strings.Contains(card, "🏁") || strings.Contains(card, "改了什么") {
+			t.Fatalf("not a conclusion card:\n%s", card)
+		}
+		a := askOf(s, todo.ID)
+		if a == nil || !a.Conclusion || a.Outcome != acceptance.OutcomeCannot || a.MessageID == "" || a.AcceptedAt.IsZero() || !a.BySupervisor {
+			t.Fatalf("ask %+v", a)
+		}
+		ctx := context.Background()
+		if _, total := s.snapshotUnaccepted(ctx, s.location(ctx)); total != 0 {
+			t.Fatalf("%d waiting for the owner", total)
+		}
+	})
 }
 
 // A conclusion with no link given takes the task's own: a web address in the review's evidence before the agent's chat.
@@ -81,39 +96,41 @@ func TestConclusionFindsItsLink(t *testing.T) {
 // Deployed work keeps its "Please verify" card, now with the verdict line on top; the review that accepts the task then sends no second card.
 func TestDeployedWorkKeepsPleaseVerifyWithTheVerdictOnTop(t *testing.T) {
 	needsLarkLayer(t)
-	s, f, todo, posts, _ := conclusionService(t, false)
-	s.ownerVerifiesAll = true
-	f.judge = `{"changed":"飞书机器人多了任务进展开关","link":"https://hub.example.com/settings?tab=feishu","how":"打开设置看开关"}`
-	agentTurn(s, f, proto.StatusWorking, "", 0)
-	s.setTaskStage(t.Context(), todo.ID, "", "https://github.com/o/r/pull/9")
-	s.setTaskDelivery(t.Context(), todo.ID, TodoDelivery{State: deliveryLive, At: time.Now()})
-	turnWithRecordedDeployment(t, s, f)
-	waitFor(t, "the 请验收 card", func() bool { a := askOf(s, todo.ID); return a != nil && a.MessageID != "" })
-	card := acceptCardOf(posts())
-	top, lines := strings.Index(card, "✅ 做完了：已部署，按下面验收"), strings.Index(card, "改了什么")
-	if top < 0 || lines < 0 || top > lines {
-		t.Fatalf("the verdict line is not on top of the three lines:\n%s", card)
-	}
-	f.judge = `{"verdict":"done","reason":"已部署"}`
-	agentTurn(s, f, proto.StatusWorking, "", 0)
-	turnWithRecordedDeployment(t, s, f)
-	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "note": "上线了", "checks": completeReviewChecks(todoNow(s, todo.ID))})
-	time.Sleep(6 * testReportDelay)
-	if n := len(cardsWith(posts(), "结论：")); n != 0 {
-		t.Fatalf("%d conclusion cards for deployed work", n)
-	}
-	if n := countAcceptCards(posts()); n != 1 {
-		t.Fatalf("%d 请验收 cards", n)
-	}
-	// The supervisor checked it: its "Please verify" is passed for the owner, who is not asked to press "Pass" (#3240).
-	ctx := context.Background()
-	if a := askOf(s, todo.ID); a == nil || a.AcceptedAt.IsZero() || !a.BySupervisor {
-		t.Fatalf("the ask is not passed by the supervisor: %+v", a)
-	}
-	if _, total := s.snapshotUnaccepted(ctx, s.location(ctx)); total != 0 {
-		t.Fatalf("%d still waiting for the owner", total)
-	}
+	conclusionBubble(t, false, func(t *testing.T, s *Service, f *fakeHub, todo Todo, posts func() []string) {
+		s.ownerVerifiesAll = true
+		f.judge = `{"changed":"飞书机器人多了任务进展开关","link":"https://hub.example.com/settings?tab=feishu","how":"打开设置看开关"}`
+		agentTurn(s, f, proto.StatusWorking, "", 0)
+		s.setTaskStage(t.Context(), todo.ID, "", "https://github.com/o/r/pull/9")
+		s.setTaskDelivery(t.Context(), todo.ID, stages.TodoDelivery{State: stages.DeliveryLive, At: time.Now()})
+		turnWithRecordedDeployment(t, s, f)
+		waitFor(t, "the 请验收 card", func() bool { a := askOf(s, todo.ID); return a != nil && a.MessageID != "" })
+		card := acceptCardOf(posts())
+		top, lines := strings.Index(card, "✅ 做完了：已部署，按下面验收"), strings.Index(card, "改了什么")
+		if top < 0 || lines < 0 || top > lines {
+			t.Fatalf("the verdict line is not on top of the three lines:\n%s", card)
+		}
+		f.judge = `{"verdict":"done","reason":"已部署"}`
+		elapse(time.Millisecond) // Give the next turn its own timestamp.
+		agentTurn(s, f, proto.StatusWorking, "", 0)
+		turnWithRecordedDeployment(t, s, f)
+		waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
+		reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "note": "上线了", "checks": completeReviewChecks(todoNow(s, todo.ID))})
+		elapse(6 * testReportDelay)
+		if n := len(cardsWith(posts(), "结论：")); n != 0 {
+			t.Fatalf("%d conclusion cards for deployed work", n)
+		}
+		if n := countAcceptCards(posts()); n != 1 {
+			t.Fatalf("%d 请验收 cards", n)
+		}
+		// The supervisor checked it: its "Please verify" is passed for the owner, who is not asked to press "Pass" (#3240).
+		ctx := context.Background()
+		if a := askOf(s, todo.ID); a == nil || a.AcceptedAt.IsZero() || !a.BySupervisor {
+			t.Fatalf("the ask is not passed by the supervisor: %+v", a)
+		}
+		if _, total := s.snapshotUnaccepted(ctx, s.location(ctx)); total != 0 {
+			t.Fatalf("%d still waiting for the owner", total)
+		}
+	})
 }
 
 // A task sent back twice and still short goes to the owner only as a decision they can answer (#3804): a third rework that states none is refused and changes nothing, so the supervisor states one; with one, the card asks that, not with the rework the agent was told.
@@ -121,7 +138,7 @@ func TestReworkOverAsksTheOwnerHowToGoOn(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "补了一部分")
-	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.Round = maxReworkRounds; return true }); err != nil {
+	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.Round = todobook.MaxReworkRounds; return true }); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": "rework", "note": "把深色截图补上，再跑一遍 CI"})
@@ -129,7 +146,7 @@ func TestReworkOverAsksTheOwnerHowToGoOn(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "sent back 2 times") || !strings.Contains(err.Error(), "why_owner") {
 		t.Fatalf("a third rework with no decision: %v", err)
 	}
-	if v := todoNow(s, todo.ID).Supervision; v.State != reviewPending || len(v.Reviews) != 0 || askOf(s, todo.ID) != nil {
+	if v := todoNow(s, todo.ID).Supervision; v.State != todobook.ReviewPending || len(v.Reviews) != 0 || askOf(s, todo.ID) != nil {
 		t.Fatalf("the refused rework changed the task: %+v, ask %+v", v, askOf(s, todo.ID))
 	}
 	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "rework", "note": "把深色截图补上，再跑一遍 CI",
@@ -141,7 +158,7 @@ func TestReworkOverAsksTheOwnerHowToGoOn(t *testing.T) {
 		t.Fatalf("cards %q", cards)
 	}
 	// The recommended option is listed first whatever order the review gave them in.
-	if a := askOf(s, todo.ID); a == nil || len(a.Options) != 2 || a.Options[0].Label != "再返工一轮" || todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
+	if a := askOf(s, todo.ID); a == nil || len(a.Options) != 2 || a.Options[0].Label != "再返工一轮" || todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatalf("ask %+v", a)
 	}
 }
@@ -180,7 +197,7 @@ func TestDecisionCarriesTheRecommendationAndOKTakesIt(t *testing.T) {
 		t.Fatalf("notes %q", n)
 	}
 	// Decided: the task no longer waits for the owner, so the agent's next stop goes back to the supervisor.
-	if st := todoNow(s, todo.ID).Supervision.State; st == reviewNeedsUser {
+	if st := todoNow(s, todo.ID).Supervision.State; st == todobook.ReviewNeedsUser {
 		t.Fatalf("still waits for the owner: %q", st)
 	}
 	// Taken once: a second "OK" takes nothing more.
@@ -193,18 +210,19 @@ func TestDecisionCarriesTheRecommendationAndOKTakesIt(t *testing.T) {
 // With only_conclusions on, a task's turn ending (an intermediate state) is not pushed; its conclusion still is.
 func TestOnlyConclusionsPushesNoProgress(t *testing.T) {
 	needsLarkLayer(t)
-	s, f, todo, posts, _ := conclusionService(t, true)
-	waitsForReview(t, s, f, todo.ID, "查完了，可以做，方案见 https://docs.example.com/plan")
-	time.Sleep(6 * testReportDelay) // a report of the turn would be out by now
-	if p := posts(); len(p) != 0 {
-		t.Fatalf("pushed before the conclusion:\n%s", strings.Join(p, "\n---\n"))
-	}
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "reason": "能做，方案已写好", "link": "https://docs.example.com/plan",
-		"checks": completeReviewChecks(todoNow(s, todo.ID))})
-	time.Sleep(6 * testReportDelay)
-	if p := posts(); len(p) != 1 || !strings.Contains(p[0], "✅ 做完了：能做，方案已写好") {
-		t.Fatalf("posts:\n%s", strings.Join(p, "\n---\n"))
-	}
+	conclusionBubble(t, true, func(t *testing.T, s *Service, f *fakeHub, todo Todo, posts func() []string) {
+		waitsForReview(t, s, f, todo.ID, "查完了，可以做，方案见 https://docs.example.com/plan")
+		elapse(6 * testReportDelay)
+		if p := posts(); len(p) != 0 {
+			t.Fatalf("pushed before the conclusion:\n%s", strings.Join(p, "\n---\n"))
+		}
+		reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "reason": "能做，方案已写好", "link": "https://docs.example.com/plan",
+			"checks": completeReviewChecks(todoNow(s, todo.ID))})
+		elapse(6 * testReportDelay)
+		if p := posts(); len(p) != 1 || !strings.Contains(p[0], "✅ 做完了：能做，方案已写好") {
+			t.Fatalf("posts:\n%s", strings.Join(p, "\n---\n"))
+		}
+	})
 }
 
 // The web briefing, the briefing's Lark card and the board say the conclusion in the same words as its own card.
@@ -227,7 +245,7 @@ func TestBriefingSaysTheSameVerdictAsTheCard(t *testing.T) {
 				row = &body.Accept[i]
 			}
 		}
-		if row == nil || row.Verdict != verdict || row.Outcome != outcomeCannot {
+		if row == nil || row.Verdict != verdict || row.Outcome != acceptance.OutcomeCannot {
 			t.Fatalf("the brief's row %+v", row)
 		}
 		card, _, _ := s.briefCard(facts, "早报", "")
@@ -261,7 +279,7 @@ func TestRecommendationCannotReachTheAgentStillRecordsTheAnswer(t *testing.T) {
 	if status != http.StatusAccepted || reply["delivered"] != "pending" {
 		t.Fatalf("the web button: %d %v", status, reply)
 	}
-	if got := askOf(s, todo.ID); got.AcceptedAt.IsZero() || got.Answer == nil || todoNow(s, todo.ID).Supervision.State == reviewNeedsUser {
+	if got := askOf(s, todo.ID); got.AcceptedAt.IsZero() || got.Answer == nil || todoNow(s, todo.ID).Supervision.State == todobook.ReviewNeedsUser {
 		t.Fatalf("answer not settled: %+v", got)
 	}
 	rows, err := database.ListTodoDecisions(ctx, todo.ID, true)
@@ -350,7 +368,7 @@ func TestLateTaskDecisionDoesNotSendAfterCompletion(t *testing.T) {
 					t.Fatal("the old decision is still pending")
 				}
 				if !reopen {
-					s.taskWorking(context.Background(), "box", "s1", startRow{})
+					s.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
 					if got := todoNow(s, todo.ID); got.DoneAt == nil || got.DoneBy != "" {
 						t.Fatalf("late supervisor work changed the user's completion: %+v", got)
 					}
@@ -382,7 +400,7 @@ func TestCompletedTaskDirectMessageStillReachesAgent(t *testing.T) {
 		!strings.HasSuffix(prompt, "Check one more case") {
 		t.Fatalf("unknown stop was resumed or lost the user's message: %v", starts)
 	}
-	s.taskWorking(context.Background(), "box", "s1", startRow{})
+	s.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
 	if todoNow(s, todo.ID).DoneAt == nil {
 		t.Fatal("direct user input reopened a user-completed task")
 	}
@@ -410,11 +428,11 @@ func TestRecommendationIsRecordedOnlyOnceItReachedTheAgent(t *testing.T) {
 		}
 		return list
 	}
-	a := acceptAsk{Conclusion: true, Outcome: outcomeDecide, Reason: "先灰度还是直接全量", Recommend: "先灰度 10%"}
+	a := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "先灰度还是直接全量", Recommend: "先灰度 10%"}
 	f.mu.Lock()
 	f.failSend = errors.New("node down")
 	f.mu.Unlock()
-	if _, err := s.takeRecommendation(ctx, todo.ID, a); err == nil {
+	if _, _, err := s.takeRecommendation(ctx, todo.ID, a); err == nil {
 		t.Fatal("no error while the agent cannot be reached")
 	}
 	if list := decisions(); len(list) != 0 {
@@ -423,7 +441,7 @@ func TestRecommendationIsRecordedOnlyOnceItReachedTheAgent(t *testing.T) {
 	f.mu.Lock()
 	f.failSend = nil
 	f.mu.Unlock()
-	if _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
+	if _, _, err := s.takeRecommendation(ctx, todo.ID, a); err != nil {
 		t.Fatal(err)
 	}
 	if list := decisions(); len(list) != 1 || list[0].Choice != "先灰度 10%" {
@@ -512,11 +530,11 @@ func TestDecisionAnsweredInWordsStaysDecidedWhenTheSendFails(t *testing.T) {
 					s = newServiceOn(t, f, database)
 					s.stopSuperviseTimers()
 					setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
-					if _, err := s.acceptAskLocked(todo.ID); err != nil {
-						t.Fatal(err)
+					if !s.accept.Ready(context.Background()) {
+						t.Fatal("the book could not be read")
 					}
 				},
-				Receipt: func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
+				Receipt: func() *agentdelivery.DecisionAnswerReceipt { return askOf(s, todo.ID).Answer },
 				Wake:    func() { wakeRound(s) },
 				Sent:    func() []map[string]any { return assistantSendsTo(f, "conv1") },
 			},
@@ -525,7 +543,7 @@ func TestDecisionAnsweredInWordsStaysDecidedWhenTheSendFails(t *testing.T) {
 				return s.acceptReply(t.Context(), message, choice, false, a.MessageID)
 			},
 			Answered: func() bool {
-				return !askOf(s, todo.ID).AcceptedAt.IsZero() && todoNow(s, todo.ID).Supervision.State != reviewNeedsUser
+				return !askOf(s, todo.ID).AcceptedAt.IsZero() && todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser
 			},
 			Reconcile: func() error {
 				if err := s.ensureTodosLoaded(t.Context()); err != nil {
@@ -549,7 +567,7 @@ func TestFeishuConclusionQuestionGoesToSupervisorWithoutAnswering(t *testing.T) 
 	ev.Message.MessageID, ev.Message.Content = "om_background", `{"text":"能补充一下这个决定的背景吗"}`
 	feishuSay(t, s, f, nil, ev, "")
 	task := todoNow(s, todo.ID)
-	if got := askOf(s, todo.ID); got == nil || !got.AcceptedAt.IsZero() || task.Supervision.State != reviewNeedsUser ||
+	if got := askOf(s, todo.ID); got == nil || !got.AcceptedAt.IsZero() || task.Supervision.State != todobook.ReviewNeedsUser ||
 		task.DoneAt != nil || len(sentToAgent(f)) != before {
 		t.Fatalf("the question changed the decision or sent to the Agent: ask=%+v task=%+v sends=%v", got, task.Supervision, sentToAgent(f))
 	}
@@ -571,30 +589,30 @@ func TestFeishuConclusionQuestionGoesToSupervisorWithoutAnswering(t *testing.T) 
 
 // Verification asks (!a.Conclusion) reflect the to-do's effective delivery state across locales and every surface (Lark card, GET /todos ask, briefing feed, briefing card, snapshot), while preserving empty outcome (#14539).
 func TestConclusionVerificationCopyFollowsDeliveryState(t *testing.T) {
-	verifyAsk := &acceptAsk{}
+	verifyAsk := &acceptance.Ask{}
 	for _, tc := range []struct {
 		name     string
 		lang     i18n.Lang
-		delivery *TodoDelivery
+		delivery *stages.TodoDelivery
 		want     string
 	}{
-		{"zh live", i18n.ZhHans, &TodoDelivery{State: deliveryLive}, "✅ 做完了：已部署，按下面验收"},
-		{"zh pr", i18n.ZhHans, &TodoDelivery{State: deliveryPR}, "✅ 做完了：停在 PR，未部署，按下面验收"},
-		{"zh merged", i18n.ZhHans, &TodoDelivery{State: deliveryMerged}, "✅ 做完了：已合未部署，按下面验收"},
-		{"zh off", i18n.ZhHans, &TodoDelivery{State: deliveryOff, Gate: "Feature disabled by default"}, "✅ 做完了：已部署但默认关着，按下面验收"},
-		{"zh none", i18n.ZhHans, &TodoDelivery{State: deliveryNone}, "✅ 做完了：请验收结果"},
+		{"zh live", i18n.ZhHans, &stages.TodoDelivery{State: stages.DeliveryLive}, "✅ 做完了：已部署，按下面验收"},
+		{"zh pr", i18n.ZhHans, &stages.TodoDelivery{State: stages.DeliveryPR}, "✅ 做完了：停在 PR，未部署，按下面验收"},
+		{"zh merged", i18n.ZhHans, &stages.TodoDelivery{State: stages.DeliveryMerged}, "✅ 做完了：已合未部署，按下面验收"},
+		{"zh off", i18n.ZhHans, &stages.TodoDelivery{State: stages.DeliveryOff, Gate: "Feature disabled by default"}, "✅ 做完了：已部署但默认关着，按下面验收"},
+		{"zh none", i18n.ZhHans, &stages.TodoDelivery{State: stages.DeliveryNone}, "✅ 做完了：请验收结果"},
 		{"zh nil", i18n.ZhHans, nil, "✅ 做完了：请验收结果"},
-		{"en live", i18n.En, &TodoDelivery{State: deliveryLive}, "✅ Done: deployed, check it below"},
-		{"en pr", i18n.En, &TodoDelivery{State: deliveryPR}, "✅ Done: PR open, not deployed yet; check it below"},
-		{"en merged", i18n.En, &TodoDelivery{State: deliveryMerged}, "✅ Done: merged, not deployed yet; check it below"},
-		{"en off", i18n.En, &TodoDelivery{State: deliveryOff, Gate: "Feature disabled by default"}, "✅ Done: deployed, off by default; check it below"},
-		{"en none", i18n.En, &TodoDelivery{State: deliveryNone}, "✅ Done: please verify the result below"},
+		{"en live", i18n.En, &stages.TodoDelivery{State: stages.DeliveryLive}, "✅ Done: deployed, check it below"},
+		{"en pr", i18n.En, &stages.TodoDelivery{State: stages.DeliveryPR}, "✅ Done: PR open, not deployed yet; check it below"},
+		{"en merged", i18n.En, &stages.TodoDelivery{State: stages.DeliveryMerged}, "✅ Done: merged, not deployed yet; check it below"},
+		{"en off", i18n.En, &stages.TodoDelivery{State: stages.DeliveryOff, Gate: "Feature disabled by default"}, "✅ Done: deployed, off by default; check it below"},
+		{"en none", i18n.En, &stages.TodoDelivery{State: stages.DeliveryNone}, "✅ Done: please verify the result below"},
 		{"en nil", i18n.En, nil, "✅ Done: please verify the result below"},
-		{"ja live", i18n.Ja, &TodoDelivery{State: deliveryLive}, "✅ 完了：デプロイ済み。下の手順で確認してください"},
-		{"ja pr", i18n.Ja, &TodoDelivery{State: deliveryPR}, "✅ 完了：PR で停止中・未デプロイ。下の手順で確認してください"},
-		{"ja merged", i18n.Ja, &TodoDelivery{State: deliveryMerged}, "✅ 完了：マージ済み・未デプロイ。下の手順で確認してください"},
-		{"ja off", i18n.Ja, &TodoDelivery{State: deliveryOff, Gate: "Feature disabled by default"}, "✅ 完了：デプロイ済み・既定でオフ。下の手順で確認してください"},
-		{"ja none", i18n.Ja, &TodoDelivery{State: deliveryNone}, "✅ 完了：結果を確認してください"},
+		{"ja live", i18n.Ja, &stages.TodoDelivery{State: stages.DeliveryLive}, "✅ 完了：デプロイ済み。下の手順で確認してください"},
+		{"ja pr", i18n.Ja, &stages.TodoDelivery{State: stages.DeliveryPR}, "✅ 完了：PR で停止中・未デプロイ。下の手順で確認してください"},
+		{"ja merged", i18n.Ja, &stages.TodoDelivery{State: stages.DeliveryMerged}, "✅ 完了：マージ済み・未デプロイ。下の手順で確認してください"},
+		{"ja off", i18n.Ja, &stages.TodoDelivery{State: stages.DeliveryOff, Gate: "Feature disabled by default"}, "✅ 完了：デプロイ済み・既定でオフ。下の手順で確認してください"},
+		{"ja none", i18n.Ja, &stages.TodoDelivery{State: stages.DeliveryNone}, "✅ 完了：結果を確認してください"},
 		{"ja nil", i18n.Ja, nil, "✅ 完了：結果を確認してください"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -604,8 +622,8 @@ func TestConclusionVerificationCopyFollowsDeliveryState(t *testing.T) {
 		})
 	}
 	// A conclusion keeps its own reason regardless of delivery state.
-	concl := &acceptAsk{Conclusion: true, Outcome: outcomeDone, Reason: "已完成方案"}
-	if got := verdictText(i18n.ZhHans, concl, &TodoDelivery{State: deliveryMerged}); got != "✅ 做完了：已完成方案" {
+	concl := &acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDone, Reason: "已完成方案"}
+	if got := verdictText(i18n.ZhHans, concl, &stages.TodoDelivery{State: stages.DeliveryMerged}); got != "✅ 做完了：已完成方案" {
 		t.Fatalf("conclusion verdictText = %q", got)
 	}
 
@@ -614,7 +632,7 @@ func TestConclusionVerificationCopyFollowsDeliveryState(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
 	ctx := t.Context()
-	s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryMerged, Gate: "等待部署", Unblock: unblockOther, At: time.Now().UTC()})
+	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryMerged, Gate: "等待部署", Unblock: stages.UnblockOther, At: time.Now().UTC()})
 	waitsForReview(t, s, f, todo.ID, "PR 已合并，等待部署。")
 	reviewTask(t, s, todo.ID, map[string]any{
 		"verdict":    "accepted",
@@ -673,8 +691,8 @@ func TestConclusionVerificationCopyFollowsDeliveryState(t *testing.T) {
 	prURL := "https://github.com/o/r/pull/42"
 	now := time.Now().UTC()
 	s.setTaskStage(ctx, todo.ID, "review", prURL)
-	s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryPR, Gate: "等待合入", Unblock: unblockOther, At: now.Add(-time.Minute)})
-	if err := s.applyPRStatus(ctx, todoNow(s, todo.ID), TodoPRStatus{URL: prURL, State: "merged", CheckedAt: now}); err != nil {
+	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryPR, Gate: "等待合入", Unblock: stages.UnblockOther, At: now.Add(-time.Minute)})
+	if err := s.applyPRStatus(ctx, todoNow(s, todo.ID), stages.TodoPRStatus{URL: prURL, State: "merged", CheckedAt: now}); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.todoAsks(ctx)[todo.ID].Verdict; got != wantVerdict {

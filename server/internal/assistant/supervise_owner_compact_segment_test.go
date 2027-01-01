@@ -6,6 +6,9 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -39,13 +42,12 @@ func installCompactTailPoison(t *testing.T, s *Service, f *fakeHub, todo Todo, e
 	s.tasks.mu.Unlock()
 	// The settlement that re-read the same closed result turn rewrites the
 	// ledger turn's Work to the newer stretch (takeTurnAs), as in production.
-	b := &s.tasks.turns
-	b.mu.Lock()
-	if e, ok := b.doc.Turns[todo.ID]; ok {
-		e.Work = poison
-		b.doc.Turns[todo.ID] = e
-	}
-	b.mu.Unlock()
+	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
+		if e, ok := doc.Turns[todo.ID]; ok {
+			e.Work = poison
+			doc.Turns[todo.ID] = e
+		}
+	})
 }
 
 func compactMetaTail(at time.Time) []proto.Item {
@@ -72,7 +74,7 @@ func TestOwnerResultBareAcceptAfterCompactionTail(t *testing.T) {
 		machine := s.conversationMachine(t.Context(), todo.Origin, "")
 		ctx := withToolCaller(t.Context(), machine, todo.Origin)
 		_, err := s.runTool(ctx, "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 			"note":    investigationAnswer,
 		}))
 		if err != nil {
@@ -92,7 +94,7 @@ func TestOwnerResultBareAcceptAfterCompactionTail(t *testing.T) {
 		ownerDeliveryHistory(f, todo.Origin, input)
 
 		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 			"reason":  investigationAnswer,
 			"note":    "full investigation record attached in the supervision thread",
 		}))
@@ -107,18 +109,18 @@ func TestOwnerResultBareAcceptAfterCompactionTail(t *testing.T) {
 		s, f, todo, at := ownerDeliveryTask(t, nil)
 		installCompactTailPoison(t, s, f, todo, at, compactMetaTail(at)...)
 
-		turn, ok := s.turnOf(t.Context(), todo.ID)
+		turn, ok, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
 		if !ok {
 			t.Fatal("missing judged turn")
 		}
 		input := ownerDeliveryInput(at.Add(time.Nanosecond), true)
 		input.Source.ConversationID = todo.Origin
-		input.Source.TaskResultTurnID = proto.TaskResultTurnID(receiptID(todo.ID, turn))
+		input.Source.TaskResultTurnID = proto.TaskResultTurnID(taskapp.TurnReceiptID(todo.ID, turn.Machine, turn.Session, turn.Key))
 		items := ownerDeliveryReply(input, input.TS)
 		ownerDeliveryHistory(f, todo.Origin, items...)
 
 		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review",
-			reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted}))
+			reviewRaw(t, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted}))
 		if err != nil {
 			t.Fatalf("the visible reply must settle the compact-poisoned task: %v", err)
 		}
@@ -132,7 +134,7 @@ func TestOwnerResultBareAcceptAfterCompactionTail(t *testing.T) {
 		ownerDeliveryHistory(f, todo.Origin, input)
 
 		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review",
-			reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted}))
+			reviewRaw(t, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted}))
 		assertOwnerResultRefused(t, s, todo.ID, err)
 	})
 
@@ -144,7 +146,7 @@ func TestOwnerResultBareAcceptAfterCompactionTail(t *testing.T) {
 
 		ctx := withToolCaller(t.Context(), "machine-not-the-origin", todo.Origin)
 		_, err := s.runTool(ctx, "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted, "note": investigationAnswer,
+			"verdict": todobook.ReviewAccepted, "note": investigationAnswer,
 		}))
 		assertOwnerResultRefused(t, s, todo.ID, err)
 	})
@@ -164,7 +166,7 @@ func TestOwnerResultBareAcceptAfterCompactionTail(t *testing.T) {
 		ownerDeliveryHistory(f, todo.Origin, input)
 
 		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted, "note": investigationAnswer,
+			"verdict": todobook.ReviewAccepted, "note": investigationAnswer,
 		}))
 		assertOwnerResultRefused(t, s, todo.ID, err)
 	})
@@ -193,7 +195,7 @@ func TestOwnerResultBareAcceptAfterCompactionTail(t *testing.T) {
 		ownerDeliveryHistory(f, todo.Origin, input)
 
 		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 			"reason":  "The read-only attribution is complete with a closed first-hand evidence chain.",
 			"note":    investigationAnswer,
 		}))

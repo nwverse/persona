@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
+	"github.com/nwverse/persona/server/internal/extmgr/channelcall"
 
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -72,22 +74,37 @@ func (h *Manager) channelList(ctx context.Context) []channel.View {
 // channelListWithOverrides returns channelList alongside per-channel target override hints (non-nil map even when empty,
 // so the assistant can distinguish an explicit "no override" from an older hub response that omitted target_overrides).
 func (h *Manager) channelListWithOverrides(ctx context.Context) ([]channel.View, map[string]*channel.TargetOverride) {
-	bot := h.botView(ctx)
-	out := []channel.View{appChannel(h.botLang(ctx)), h.feishuChannelFromBotView(ctx, bot)}
+	out := []channel.View{appChannel(h.botLang(ctx))}
 	overrides := map[string]*channel.TargetOverride{}
-	if len(bot.TopicChats) > 0 {
-		overrides[channel.Feishu] = &channel.TargetOverride{Mode: channel.TargetOverrideTopics}
+	rule := h.successorRule()
+	held, err := rule.Holder(ctx, h.store, "channel")
+	if err != nil {
+		h.logf("channels: read owner: %v", err)
+	} else if held.Owner == capabilitywire.OwnerBuiltin {
+		bot := h.botView(ctx)
+		out = append(out, h.feishuChannelFromBotView(ctx, bot))
+		if len(bot.TopicChats) > 0 {
+			overrides[channel.Feishu] = &channel.TargetOverride{Mode: channel.TargetOverrideTopics}
+		}
 	}
 	if v, ok := h.voiceChannel(ctx); ok {
 		out = append(out, v)
 	}
 	for _, pc := range h.extensionChannels() {
+		if !rule.MayRegister("channel", pc.item.ID, pc.extension.Record.ID, held, h.extensions.reg) {
+			continue
+		}
 		out = append(out, h.extensionChannelView(ctx, pc))
-		if ov := h.extensionChannelTargetOverride(pc); ov != nil {
+		if ov := channelcall.TargetOverride(pc.item, pc.extension, h.extensions.reg.Config(pc.extension)); ov != nil {
 			overrides[pc.item.ID] = ov
 		}
 	}
-	out = append(out, h.marketChannels(out)...)
+	// An uninstalled offer cannot stand in for an unavailable owner.
+	for _, offer := range h.marketChannels(out) {
+		if !rule.Matches("channel", offer.ID) {
+			out = append(out, offer)
+		}
+	}
 	order := func(v channel.View) int {
 		switch {
 		case v.Kind == channel.KindApp:
@@ -103,113 +120,6 @@ func (h *Manager) channelListWithOverrides(ctx context.Context) ([]channel.View,
 	return out, overrides
 }
 
-var (
-	topicRoutingConfigKeys  = []string{"agent_group_topics", "group_topics", "topic_routing"}
-	threadRoutingConfigKeys = []string{"thread_routing"}
-)
-
-// extensionChannelTargetOverride reports whether a plugin channel currently routes threaded or topic messages ahead of
-// its default target. When the extension declares a recognized topic/thread routing config key, its effective config
-// decides (so turning the setting off clears the hint even when capabilities.threads is true); otherwise
-// capabilities.threads alone indicates active per-thread routing.
-func (h *Manager) extensionChannelTargetOverride(pc extensionChannel) *channel.TargetOverride {
-	if pc.extension == nil {
-		if pc.item.Capabilities.Threads {
-			return &channel.TargetOverride{Mode: channel.TargetOverrideThreads}
-		}
-		return nil
-	}
-	var cfg map[string]any
-	if h.extensions != nil && h.extensions.reg != nil {
-		if raw := h.extensions.reg.Config(pc.extension); len(raw) > 0 {
-			_ = json.Unmarshal(raw, &cfg)
-		}
-	}
-	ov, decided := extensionConfigTargetOverride(pc.extension.Schema, cfg)
-	if decided {
-		if ov == nil {
-			return nil
-		}
-		if !pc.item.Capabilities.Threads && pc.extension.Manifest != nil {
-			for _, other := range pc.extension.Manifest.Channels() {
-				if other.Capabilities.Threads {
-					return nil
-				}
-			}
-		}
-		return ov
-	}
-	if pc.item.Capabilities.Threads {
-		return &channel.TargetOverride{Mode: channel.TargetOverrideThreads}
-	}
-	return nil
-}
-
-func extensionConfigTargetOverride(schema *extension.Schema, cfg map[string]any) (*channel.TargetOverride, bool) {
-	declared := map[string]bool{}
-	if schema != nil {
-		for _, f := range schema.Fields {
-			declared[f.Name] = true
-		}
-	}
-	decided := false
-	for _, key := range topicRoutingConfigKeys {
-		val, inCfg := cfg[key]
-		if !inCfg && !declared[key] {
-			continue
-		}
-		decided = true
-		if inCfg && routingConfigValueActive(val) {
-			return &channel.TargetOverride{Mode: channel.TargetOverrideTopics}, true
-		}
-	}
-	for _, key := range threadRoutingConfigKeys {
-		val, inCfg := cfg[key]
-		if !inCfg && !declared[key] {
-			continue
-		}
-		decided = true
-		if inCfg && routingConfigValueActive(val) {
-			return &channel.TargetOverride{Mode: channel.TargetOverrideThreads}, true
-		}
-	}
-	return nil, decided
-}
-
-func routingConfigValueActive(v any) bool {
-	switch x := v.(type) {
-	case bool:
-		return x
-	case string:
-		s := strings.ToLower(strings.TrimSpace(x))
-		return s != "" && s != "off" && s != "none" && s != "disabled" && s != "false" && s != "channel_default"
-	case []any:
-		for _, item := range x {
-			switch it := item.(type) {
-			case string:
-				if strings.TrimSpace(it) != "" {
-					return true
-				}
-			default:
-				if routingConfigValueActive(it) {
-					return true
-				}
-			}
-		}
-		return false
-	case map[string]any:
-		if en, ok := x["enabled"].(bool); ok {
-			return en
-		}
-		if mode, ok := x["mode"].(string); ok {
-			return routingConfigValueActive(mode)
-		}
-		return len(x) > 0
-	default:
-		return false
-	}
-}
-
 func appChannel(l i18n.Lang) channel.View {
 	return channel.View{ID: channel.App, Name: "Persona", Kind: channel.KindApp, Source: channel.SourceBuiltin, Installed: true,
 		Enabled: true, State: channel.StateConnected, Bind: channel.BindNone, ReadOnly: true,
@@ -223,7 +133,7 @@ func appChannel(l i18n.Lang) channel.View {
 const botAnswerPiece = 6000
 
 // feishuCapabilities are the Feishu bot's (docs/extensions/bots.md): cards for answers, progress and what is asked.
-var feishuCapabilities = channel.Capabilities{ImagesIn: true, FilesIn: true, VoiceIn: true, Format: channel.FormatMarkdown, MaxText: botAnswerPiece,
+var feishuCapabilities = channel.Capabilities{ImagesIn: true, ImagesOut: true, FilesIn: true, VoiceIn: true, Format: channel.FormatMarkdown, MaxText: botAnswerPiece,
 	Asks: channel.AsksButtons, Push: true, Progress: true, Threads: true}
 
 func (h *Manager) feishuChannel(ctx context.Context) channel.View {
@@ -276,37 +186,48 @@ func (h *Manager) feishuChannelFromBotView(ctx context.Context, v feishuBotView)
 	return out
 }
 
-// voiceChannel is the first voice plugin, a switched-on one first, as a channel (it talks with its own model, so it
-// does not use the hub's pipeline: listed, set up on its plugin's page).
-func (h *Manager) voiceChannel(ctx context.Context) (channel.View, bool) {
-	if h.extensions == nil {
-		return channel.View{}, false
+// The registry admits at most one active owner. Without one, an enabled channel
+// that cannot run stays visible with its error, else a disabled one for setup.
+func (ps *extensions) voiceProvider() *extension.Extension {
+	if ps == nil {
+		return nil
 	}
-	list := h.extensions.reg.Snapshots()
-	// The built-in voice is there, off, on every hub: one that is on goes first.
-	on := slices.DeleteFunc(slices.Clone(list), func(p *extension.Extension) bool { return !p.Record.Enabled })
-	for _, p := range append(on, list...) {
-		v := h.extensions.view(ctx, p)
-		if v.Kind != "voice" {
+	var provider *extension.Extension
+	for _, p := range ps.reg.Snapshots() {
+		if len(p.Manifest.Items("voice")) == 0 {
 			continue
 		}
-		l := h.botLang(ctx)
-		out := channel.View{ID: "voice", Name: i18n.T(l, "hub-channels.voice_name"), Kind: channel.KindVoice, Source: channel.SourcePlugin, Plugin: p.Record.ID, Installed: true,
-			Enabled: p.Record.Enabled, Bind: channel.BindNone, ReadOnly: true, Description: i18n.T(l, "hub-channels.voice_description"),
-			Capabilities: channel.Capabilities{VoiceIn: true, Format: channel.FormatPlain, Asks: channel.AsksNone}}
-		switch v.Status {
-		case extensionDisabled:
-			out.State = channel.StateDisabled
-		case extensionNeedsSetup: // no realtime service set up yet (voice_extension.go)
-			out.State = channel.StateNotConnected
-		case host.StateRunning, host.StateStopped, host.StateStarting:
-			out.State = channel.StateConnected
-		default:
-			out.State, out.Error = channel.StateError, v.Error
+		if p.Record.Enabled && p.Problem == "" {
+			return p
 		}
-		return out, true
+		if provider == nil || p.Record.Enabled && !provider.Record.Enabled {
+			provider = p
+		}
 	}
-	return channel.View{}, false
+	return provider
+}
+
+func (h *Manager) voiceChannel(ctx context.Context) (channel.View, bool) {
+	p := h.extensions.voiceProvider()
+	if p == nil {
+		return channel.View{}, false
+	}
+	v := h.extensions.view(ctx, p)
+	l := h.botLang(ctx)
+	out := channel.View{ID: "voice", Name: i18n.T(l, "hub-channels.voice_name"), Kind: channel.KindVoice, Source: channel.SourcePlugin, Plugin: p.Record.ID, Installed: true,
+		Enabled: p.Record.Enabled, Bind: channel.BindNone, ReadOnly: true, Description: i18n.T(l, "hub-channels.voice_description"),
+		Capabilities: channel.Capabilities{VoiceIn: true, Format: channel.FormatPlain, Asks: channel.AsksNone}}
+	switch v.Status {
+	case extensionDisabled:
+		out.State = channel.StateDisabled
+	case extensionNeedsSetup: // no realtime service set up yet (voice_extension.go)
+		out.State = channel.StateNotConnected
+	case host.StateRunning, host.StateStopped, host.StateStarting:
+		out.State = channel.StateConnected
+	default:
+		out.State, out.Error = channel.StateError, v.Error
+	}
+	return out, true
 }
 
 func (h *Manager) extensionChannelView(ctx context.Context, pc extensionChannel) channel.View {
@@ -468,15 +389,35 @@ func (h *Manager) channelBindRoute(api *http.ServeMux) {
 	})
 }
 
-// enableChannel switches a channel on or off (channels.enable): a plugin's program and its connector, the Feishu
-// bot.
-func (h *Manager) enableChannel(ctx context.Context, id string, on bool) error {
+// A configuration write must use the same owner and provenance checks as the list.
+// An ordinary plugin channel does not depend on the bot's owner being readable.
+func (h *Manager) channelForChange(ctx context.Context, id string) (channel.Source, extensionChannel, error) {
+	rule := h.successorRule()
+	var held capabilitywire.Tenure
 	if id == channel.Feishu {
-		return h.updateBot(ctx, &on, nil, nil, nil, nil)
+		var err error
+		held, err = rule.Holder(ctx, h.store, "channel")
+		if err != nil {
+			return "", extensionChannel{}, err
+		}
+		if held.Owner == capabilitywire.OwnerBuiltin {
+			return channel.SourceBuiltin, extensionChannel{}, nil
+		}
 	}
 	pc, ok := h.extensionChannel(id)
-	if !ok {
-		return errors.New(i18n.T(h.botLang(ctx), "hub-channels.no_channel", i18n.Args{"id": id}))
+	if !ok || !rule.MayRegister("channel", id, pc.extension.Record.ID, held, h.extensions.reg) {
+		return "", extensionChannel{}, errors.New(i18n.T(h.botLang(ctx), "hub-channels.no_channel", i18n.Args{"id": id}))
+	}
+	return channel.SourcePlugin, pc, nil
+}
+
+func (h *Manager) enableChannel(ctx context.Context, id string, on bool) error {
+	source, pc, err := h.channelForChange(ctx, id)
+	if err != nil {
+		return err
+	}
+	if source == channel.SourceBuiltin {
+		return h.updateBot(ctx, &on, nil, nil, nil, nil)
 	}
 	if on && !pc.extension.Record.Enabled {
 		if err := h.channelExtensionSet(ctx, pc.extension.Record.ID, true); err != nil {
@@ -502,6 +443,13 @@ func (h *Manager) channelExtensionSet(ctx context.Context, id string, on bool) e
 
 // configureFeishu applies the assistant's changes to the bot's switches (feishu.configure): only what is given.
 func (h *Manager) configureFeishu(ctx context.Context, enabled *bool, features map[string]bool) error {
+	source, _, err := h.channelForChange(ctx, channel.Feishu)
+	if err != nil {
+		return err
+	}
+	if source != channel.SourceBuiltin {
+		return capabilitywire.ErrNotOwner
+	}
 	if err := h.loadBotSettings(ctx); err != nil {
 		return err
 	}
@@ -550,14 +498,14 @@ const PromptPairCode = "pair_code"
 // bindChannel takes a step of binding: a plugin channel's connector signs in; the Feishu bot takes its credentials,
 // then a pairing code.
 func (h *Manager) bindChannel(ctx context.Context, id, step string, values map[string]string) (connector.Prompt, error) {
-	if id == channel.Feishu {
+	source, pc, err := h.channelForChange(ctx, id)
+	if err != nil {
+		return connector.Prompt{}, err
+	}
+	if source == channel.SourceBuiltin {
 		return h.bindFeishu(ctx, step, values)
 	}
 	lang := h.botLang(ctx)
-	pc, ok := h.extensionChannel(id)
-	if !ok {
-		return connector.Prompt{}, errors.New(i18n.T(lang, "hub-channels.no_channel", i18n.Args{"id": id}))
-	}
 	v := channel.View{Name: pc.item.Name}
 	if pc.item.Connector == "" {
 		return connector.Prompt{}, errors.New(i18n.T(lang, "hub-channels.no_binding_needed", i18n.Args{"name": v.Name}))
@@ -746,14 +694,14 @@ func feishuConfigureNote(l i18n.Lang, rep botcard.ConfigureReport, domain, appID
 
 // unbindChannel undoes the binding: a plugin channel's connector signs out, the Feishu bot forgets its owner.
 func (h *Manager) unbindChannel(ctx context.Context, id string) error {
-	if id == channel.Feishu {
+	source, pc, err := h.channelForChange(ctx, id)
+	if err != nil {
+		return err
+	}
+	if source == channel.SourceBuiltin {
 		return h.unpairBot(ctx)
 	}
 	lang := h.botLang(ctx)
-	pc, ok := h.extensionChannel(id)
-	if !ok {
-		return errors.New(i18n.T(lang, "hub-channels.no_channel", i18n.Args{"id": id}))
-	}
 	v := channel.View{Name: pc.item.Name}
 	if pc.item.Connector == "" {
 		return errors.New(i18n.T(lang, "hub-channels.not_bound", i18n.Args{"name": v.Name}))

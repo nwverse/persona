@@ -192,6 +192,7 @@ nonisolated enum TasksKernelFormat {
         case .tool: return String(localized: "Approve action [Tasks Kernel]")
         case .secret: return String(localized: "Password or key [Tasks Kernel]")
         case .form: return String(localized: "Fill in form [Tasks Kernel]")
+        case .terminal: return String(localized: "Answer in its terminal [Tasks Kernel]")
         case .unknown: return nil
         }
     }
@@ -498,12 +499,13 @@ nonisolated enum TasksKernelFormat {
 
     /// The Tasks page's filter as this device last left it (#24893), Active when none is kept or it cannot be read.
     static let taskFilterKey = "tasks.filter"
+    static let taskFilterPref = PrefKey<CoreTaskFilter>(taskFilterKey, default: .active)
     static var rememberedTaskFilter: CoreTaskFilter {
-        UserDefaults.standard.string(forKey: taskFilterKey).flatMap(CoreTaskFilter.init(rawValue:)) ?? .active
+        UserDefaults.standard.pref(taskFilterPref)
     }
 
     static func rememberTaskFilter(_ filter: CoreTaskFilter) {
-        UserDefaults.standard.set(filter.rawValue, forKey: taskFilterKey)
+        UserDefaults.standard.setPref(filter, for: taskFilterPref)
     }
 
     /// Personal To-dos' search (#24893, the web's `matchesPersonalSearch`): `words` (`TodoSearch.words`, "" for no
@@ -531,6 +533,14 @@ nonisolated enum TasksKernelFormat {
             }
         }
         return (active, someday, done)
+    }
+
+    /// A list that stays on screen though reading it again failed: as of when it is, and why.
+    static func notUpdated(since readAt: Date?, _ error: any Error) -> String {
+        guard let readAt else { return errorMessage(error) }
+        let when = Calendar.current.isDateInToday(readAt) ? readAt.formatted(date: .omitted, time: .shortened)
+            : readAt.formatted(date: .abbreviated, time: .shortened)
+        return String(localized: "Not updated. This list is from \(when). [Tasks Kernel]") + "\n" + errorMessage(error)
     }
 
     /// Plain-language error copy for everyday users (Super Rule 4 & 5).

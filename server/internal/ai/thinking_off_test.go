@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 )
@@ -205,13 +206,17 @@ func TestPartialAnswerRetryKeepsThinkingSetting(t *testing.T) {
 	}
 }
 
-// A gateway that refuses the off value for a model with declared levels gets the weakest declared level once, and
-// later calls go straight to it; a gateway that refuses the whole field still gets the request without it.
+// A gateway that refuses the off value gets the weakest supported level once (declared catalog levels first,
+// then levels enumerated in the rejection error, or "low" for HTTP 403 reasoning_effort_not_allowed), and later
+// calls go straight to it; a gateway that refuses the whole field or lists no levels still gets the request without it.
 func TestThinkingOffRejectionFallsBackToLowestDeclaredLevel(t *testing.T) {
 	const unsupportedNone = `{"type":"error","error":{"type":"invalid_request_error","message":"Unsupported value: 'none' is not supported with the 'acme-model' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'."}}`
+	const unsupportedOffNoLevels = `{"type":"error","error":{"type":"invalid_request_error","message":"thinking.type: 'disabled' is not supported"}}`
+	const forbiddenOff = `{"type":"error","error":{"type":"permission_error","code":"reasoning_effort_not_allowed","message":"Reasoning effort 'none' is not allowed."}}`
 	const fieldRejected = `{"type":"error","error":{"type":"invalid_request_error","message":"thinking: Extra inputs are not permitted"}}`
 	for _, tc := range []struct {
 		name       string
+		status     int
 		rejection  string
 		efforts    []string
 		wantSecond func(body map[string]any) bool
@@ -219,6 +224,7 @@ func TestThinkingOffRejectionFallsBackToLowestDeclaredLevel(t *testing.T) {
 	}{
 		{
 			name:      "value rejected, declared levels",
+			status:    http.StatusBadRequest,
 			rejection: unsupportedNone,
 			efforts:   []string{"medium", "high", "xhigh"},
 			wantSecond: func(body map[string]any) bool {
@@ -229,8 +235,20 @@ func TestThinkingOffRejectionFallsBackToLowestDeclaredLevel(t *testing.T) {
 			wantLater: 1,
 		},
 		{
-			name:      "value rejected, unknown catalog",
+			name:      "value rejected with listed levels, unknown catalog",
+			status:    http.StatusBadRequest,
 			rejection: unsupportedNone,
+			wantSecond: func(body map[string]any) bool {
+				oc, _ := body["output_config"].(map[string]any)
+				_, th := body["thinking"]
+				return oc["effort"] == "low" && !th
+			},
+			wantLater: 1,
+		},
+		{
+			name:      "value rejected without listed levels, unknown catalog",
+			status:    http.StatusBadRequest,
+			rejection: unsupportedOffNoLevels,
 			wantSecond: func(body map[string]any) bool {
 				_, th := body["thinking"]
 				_, oc := body["output_config"]
@@ -239,7 +257,31 @@ func TestThinkingOffRejectionFallsBackToLowestDeclaredLevel(t *testing.T) {
 			wantLater: 1,
 		},
 		{
+			name:      "http 403 reasoning_effort_not_allowed, unknown catalog",
+			status:    http.StatusForbidden,
+			rejection: forbiddenOff,
+			wantSecond: func(body map[string]any) bool {
+				oc, _ := body["output_config"].(map[string]any)
+				_, th := body["thinking"]
+				return oc["effort"] == "low" && !th
+			},
+			wantLater: 1,
+		},
+		{
+			name:      "http 403 reasoning_effort_not_allowed, declared levels",
+			status:    http.StatusForbidden,
+			rejection: forbiddenOff,
+			efforts:   []string{"medium", "high"},
+			wantSecond: func(body map[string]any) bool {
+				oc, _ := body["output_config"].(map[string]any)
+				_, th := body["thinking"]
+				return oc["effort"] == "medium" && !th
+			},
+			wantLater: 1,
+		},
+		{
 			name:      "whole field rejected, declared levels",
+			status:    http.StatusBadRequest,
 			rejection: fieldRejected,
 			efforts:   []string{"low", "high"},
 			wantSecond: func(body map[string]any) bool {
@@ -260,7 +302,7 @@ func TestThinkingOffRejectionFallsBackToLowestDeclaredLevel(t *testing.T) {
 				requests = append(requests, body)
 				mu.Unlock()
 				if body["thinking"] != nil {
-					w.WriteHeader(http.StatusBadRequest)
+					w.WriteHeader(tc.status)
 					_, _ = fmt.Fprint(w, tc.rejection)
 					return
 				}
@@ -632,6 +674,141 @@ func TestRefusedLevelsAreNotResent(t *testing.T) {
 		}
 		if got := sent(); len(got) != 3 {
 			t.Fatalf("requests = %d, want 3 (low refused, none, then none from the cache): %v", len(got), got)
+		}
+	})
+}
+
+func TestSupportedEffortsFromMessageAndError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{
+			name: "openai supported values list",
+			raw:  `{"error":{"message":"Unsupported value: 'none' is not supported with the 'acme-model' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'."}}`,
+			want: []string{"low", "medium", "high", "xhigh", "max"},
+		},
+		{
+			name: "sentence boundary blocks trailing prose tokens",
+			raw:  `{"error":{"message":"Supported values are: 'medium', 'high'. See low latency docs."}}`,
+			want: []string{"medium", "high"},
+		},
+		{
+			name: "decimal model version inside clause does not cut early",
+			raw:  `{"error":{"message":"Supported values for gpt-5.1: 'medium', 'high'. See low latency docs."}}`,
+			want: []string{"medium", "high"},
+		},
+		{
+			name: "bracket boundary blocks trailing prose tokens",
+			raw:  `{"error":{"message":"reasoning_effort must be one of ['medium', 'high'] for low latency."}}`,
+			want: []string{"medium", "high"},
+		},
+		{
+			name: "pydantic detail enum",
+			raw:  `{"detail":[{"loc":["body","reasoning_effort"],"msg":"Input should be 'minimal', 'low', 'medium' or 'high'","type":"enum"}]}`,
+			want: []string{"minimal", "low", "medium", "high"},
+		},
+		{
+			name: "non-level literal returns empty",
+			raw:  `{"detail":[{"loc":["body","thinking","type"],"msg":"Input should be 'enabled'","type":"literal_error"}]}`,
+			want: nil,
+		},
+		{
+			name: "none only returns empty",
+			raw:  `{"error":{"message":"Supported values are: 'none'."}}`,
+			want: nil,
+		},
+		{
+			name: "no cue returns empty",
+			raw:  `{"error":{"message":"thinking is not supported; try low instead"}}`,
+			want: nil,
+		},
+		{
+			name: "policy ceiling ignored",
+			raw:  `{"error":{"code":"reasoning_effort_above_ceiling","message":"Supported values are: 'low', 'medium'."}}`,
+			want: nil,
+		},
+		{
+			name: "recognized error code ignored",
+			raw:  `{"error":{"code":"context_length_exceeded","message":"Supported values are: 'low', 'medium'."}}`,
+			want: nil,
+		},
+		{
+			name: "non-effort param ignored",
+			raw:  `{"error":{"param":"tool_choice","message":"Supported values are: 'low', 'medium'."}}`,
+			want: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := supportedEffortsFromError([]byte(tc.raw)); !slices.Equal(got, tc.want) {
+				t.Fatalf("supportedEffortsFromError() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsEffortForbiddenError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"nested code", `{"error":{"code":"reasoning_effort_not_allowed","message":"none is not allowed"}}`, true},
+		{"top-level code", `{"code":"reasoning_effort_not_allowed","message":"none is not allowed"}`, true},
+		{"anthropic error type", `{"type":"error","error":{"type":"reasoning_effort_not_allowed","message":"none is not allowed"}}`, true},
+		{"generic permission error", `{"type":"error","error":{"type":"permission_error","message":"thinking is not supported"}}`, false},
+		{"policy ceiling", `{"error":{"code":"reasoning_effort_above_ceiling","message":"exceeds ceiling"}}`, false},
+		{"recognized quota code", `{"error":{"code":"insufficient_quota","message":"reasoning_effort_not_allowed"}}`, false},
+		{"non-effort param", `{"error":{"code":"reasoning_effort_not_allowed","param":"model","message":"forbidden"}}`, false},
+		{"plain text body", `reasoning_effort_not_allowed`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isEffortForbiddenError([]byte(tc.raw)); got != tc.want {
+				t.Fatalf("isEffortForbiddenError() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMessages403EffortForbiddenFallbackBounded(t *testing.T) {
+	const forbiddenOff = `{"type":"error","error":{"type":"permission_error","code":"reasoning_effort_not_allowed","message":"Reasoning effort 'none' is not allowed."}}`
+	t.Run("403 off then 400 low drops effort and caches", func(t *testing.T) {
+		url, sent := scripted(t, func(b map[string]any) (int, string) {
+			oc, _ := b["output_config"].(map[string]any)
+			switch {
+			case b["thinking"] != nil:
+				return http.StatusForbidden, forbiddenOff
+			case oc["effort"] == "low":
+				return http.StatusBadRequest, refusedLow
+			}
+			return http.StatusOK, answeredOK
+		})
+		c := New(Config{API: "messages", BaseURL: url, APIKey: "k", Model: "acme/forbidden-bounded"})
+		req := Request{Messages: []Message{{Role: RoleUser, Content: "x"}}, MaxTokens: 64, DisableThinking: true}
+		if _, err := c.Chat(context.Background(), req); err != nil {
+			t.Fatalf("first call = %v", err)
+		}
+		if got := sent(); len(got) != 3 {
+			t.Fatalf("first call requests = %d, want 3: %v", len(got), got)
+		}
+		if _, err := c.Chat(context.Background(), req); err != nil {
+			t.Fatalf("second call = %v", err)
+		}
+		if got := sent(); len(got) != 4 || got[3]["thinking"] != nil || got[3]["output_config"] != nil {
+			t.Fatalf("second call should go straight to stripped: %v", got)
+		}
+	})
+	t.Run("explicit non-off 403 reasoning_effort_not_allowed never retries", func(t *testing.T) {
+		url, sent := scripted(t, func(b map[string]any) (int, string) {
+			return http.StatusForbidden, forbiddenOff
+		})
+		c := New(Config{API: "messages", BaseURL: url, APIKey: "k", Model: "acme/forbidden-high", ReasoningEffort: "high"})
+		if _, err := c.Chat(context.Background(), Request{Messages: []Message{{Role: RoleUser, Content: "x"}}, MaxTokens: 64}); err == nil {
+			t.Fatal("expected HTTP 403 error, got nil")
+		}
+		if got := sent(); len(got) != 1 {
+			t.Fatalf("requests = %d, want 1", len(got))
 		}
 	})
 }

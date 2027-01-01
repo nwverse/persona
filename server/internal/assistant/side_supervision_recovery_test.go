@@ -7,6 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,7 +20,7 @@ func TestIneligibleSideSupervisionHandsOverPendingWorkToMain(t *testing.T) {
 		prepare func(context.Context, *Service, *proto.Session)
 	}{
 		{name: "Inbox", prepare: func(ctx context.Context, s *Service, _ *proto.Session) {
-			s.originSet(ctx, "server", "side1", OriginInbox, "item-1", "")
+			s.originSet(ctx, "server", "side1", conversationhistory.OriginInbox, "item-1", "")
 		}},
 		{name: "listed archived", prepare: func(_ context.Context, _ *Service, c *proto.Session) { c.Archived = true }},
 		{name: "listed deleted", prepare: func(_ context.Context, _ *Service, c *proto.Session) { c.SetDeleted(true) }},
@@ -33,17 +37,17 @@ func TestIneligibleSideSupervisionHandsOverPendingWorkToMain(t *testing.T) {
 				proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, c)
 			updated := time.Now().UTC()
 			putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{
-				Supervisor: "side1", SupervisorSource: "plan", State: reviewPending, UpdatedAt: updated,
+				Supervisor: "side1", SupervisorSource: "plan", State: todobook.ReviewPending, UpdatedAt: updated,
 			}})
-			for _, kind := range []string{sigReview, sigAllStopped, sigOwnerPresent} {
+			for _, kind := range []string{supervisequeue.SigReview, supervisequeue.SigAllStopped, supervisequeue.SigOwnerPresent} {
 				key := "pending-" + kind
-				if kind == sigReview {
+				if kind == supervisequeue.SigReview {
 					key = reviewKey(todoNow(s, "todo_side").Supervision)
 				}
-				s.signal(superviseSignal{Todo: "todo_side", Kind: kind, Key: key, At: updated})
+				s.signal(supervisequeue.Signal{Todo: "todo_side", Kind: kind, Key: key, At: updated})
 			}
-			queued := superviseSignal{Todo: "todo_side", Kind: sigOverdue, Key: "queued-overdue", At: updated}
-			if !s.queueDigest("side1", relayMsg{From: superviseTool, Tool: superviseTool, At: updated}, []superviseSignal{queued}, updated, time.Time{}) {
+			queued := supervisequeue.Signal{Todo: "todo_side", Kind: supervisequeue.SigOverdue, Key: "queued-overdue", At: updated}
+			if !s.queueDigest("side1", relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, At: updated}, []supervisequeue.Signal{queued}, updated, time.Time{}) {
 				t.Fatal("the historical queued signal was not admitted")
 			}
 
@@ -68,11 +72,11 @@ func TestIneligibleSideSupervisionHandsOverPendingWorkToMain(t *testing.T) {
 			if cur.Supervision == nil || cur.Supervision.Supervisor != "conv1" || cur.Supervision.SupervisorSource != "explicit" {
 				t.Fatalf("handover ledger = %+v, want main with explicit ownership", cur.Supervision)
 			}
-			if got := s.queuedFor("side1"); got != 0 {
+			if got := s.relays.QueueCount("side1"); got != 0 {
 				t.Fatalf("the old supervisor still has %d queued message(s)", got)
 			}
 			pending := storedSupervisePending(t, s)
-			for _, kind := range []string{sigReview, sigAllStopped, sigOverdue, sigOwnerPresent} {
+			for _, kind := range []string{supervisequeue.SigReview, supervisequeue.SigAllStopped, supervisequeue.SigOverdue, supervisequeue.SigOwnerPresent} {
 				if _, ok := pending["todo_side|"+kind]; !ok {
 					t.Errorf("handover lost pending %s: %+v", kind, pending)
 				}
@@ -121,10 +125,8 @@ func TestArchivedSideHandoverWaitsForOriginRecovery(t *testing.T) {
 	putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{Supervisor: "side1", SupervisorSource: "plan"}})
 
 	s.setStore(func() Store { return originErrorStore{st} })
-	s.origins.mu.Lock()
-	s.origins.loaded, s.origins.m = false, nil
-	s.origins.mu.Unlock()
-	changed, err := s.setArchived(ctx, "server", "side1", true, titleByUser)
+	s.originsBook.Store(nil)
+	changed, err := s.archive().Set(ctx, "server", "side1", true, titleByUser)
 	if err != nil || !changed {
 		t.Fatalf("archive side conversation: changed=%v err=%v", changed, err)
 	}
@@ -145,20 +147,18 @@ func TestInboxSupervisionHandoverRecoversAfterOriginStoreReturns(t *testing.T) {
 	st := &sideFeedStore{}
 	s, f := newQuietServiceTimed(t, st, superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour})
 	ctx := context.Background()
-	s.originSet(ctx, "server", "side1", OriginInbox, "item-1", "")
+	s.originSet(ctx, "server", "side1", conversationhistory.OriginInbox, "item-1", "")
 	c := proto.Session{SessionID: "side1", MachineID: "server", Assistant: true, Status: proto.StatusIdle,
 		SourceKind: proto.SourceRuntime, Capabilities: &proto.SessionCapabilities{SupervisionPolicy: true}}
 	f.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, c)
 	putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{
-		Supervisor: "side1", SupervisorSource: "plan", State: reviewPending,
+		Supervisor: "side1", SupervisorSource: "plan", State: todobook.ReviewPending,
 		UpdatedAt: time.Now().UTC().Add(-sideReviewAfter - time.Minute),
 	}})
 
 	s.setStore(func() Store { return originErrorStore{st} })
-	s.origins.mu.Lock()
-	s.origins.loaded, s.origins.m = false, nil
-	s.origins.mu.Unlock()
+	s.originsBook.Store(nil)
 	s.superviseWatch(ctx, time.Now())
 	before := todoNow(s, "todo_side").Supervision
 	if before == nil || before.Supervisor != "side1" || before.SupervisorSource != "plan" {

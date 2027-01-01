@@ -2,14 +2,11 @@
 
 package all
 
-import (
-	gh "github.com/nwverse/persona/server/extensions/github"
-	"github.com/nwverse/persona/server/extensions/github/program"
-	"github.com/nwverse/persona/server/internal/builtinext"
-	"github.com/nwverse/persona/server/internal/modapi"
-)
+import "github.com/nwverse/persona/server/internal/modapi"
 
-// Preserve the existing settings target, live switch and feature announcement.
+// githubMetadata preserves the module.github feature flag, live switch, and Settings
+// integration target after retiring the bundled server/extensions/github program (#51770).
+// Live GitHub runs through the standalone official extensions/github package.
 type githubMetadata struct{}
 
 func (githubMetadata) Info() modapi.Info {
@@ -22,11 +19,4 @@ func (githubMetadata) Info() modapi.Info {
 
 func (githubMetadata) Register(modapi.Host) error { return nil }
 
-func init() {
-	modules = append(modules, githubMetadata{})
-	builtinext.RegisterStandard(builtinext.StandardExtension{
-		Module: "github", Subcommand: "github", Summary: "Run the GitHub connector",
-		Manifest: gh.Manifest, Run: program.Run, EnabledByDefault: true,
-		AutoHandoff: true,
-	})
-}
+func init() { modules = append(modules, githubMetadata{}) }

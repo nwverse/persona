@@ -16,6 +16,15 @@ struct AssistantModelChoiceTests {
         LauncherDefault(provider: launcher.map { "launcher.\($0)" }, model: model, effort: effort, runtime: nil)
     }
 
+    @Test func groupedRowsOmitTheOwnerAndSearchAddsItOnce() {
+        let model = AssistantModelList.Row(id: "s", title: "Small", detail: "s → small-v2", selected: false)
+        #expect(model.subtitle(owner: nil) == "s → small-v2")
+        #expect(model.subtitle(owner: "Work") == "Work · s → small-v2")
+        let plain = AssistantModelList.Row(id: "x", title: "x", detail: nil, selected: true)
+        #expect(plain.subtitle(owner: nil) == nil)
+        #expect(plain.subtitle(owner: "Work") == "Work")
+    }
+
     // MARK: Effective resolution
 
     @Test func aPickWinsOverTheDefaultAndTheRunningProcess() {
@@ -886,6 +895,19 @@ struct AssistantModelChoiceTests {
         #expect(hub.sent("GET", path).map(\.query) == [
             ["purpose": "assistant", "refresh": "1"], ["purpose": "assistant"], [:],
         ])
+    }
+
+    @Test func resettingConversationModelScopesOnlyKnownMachines() async throws {
+        let hub = FakeHub()
+        let path = "/api/v1/assistant/conversations/chat/model"
+        hub.on("DELETE", path, json: #"{"ok":true}"#)
+        let machine = "box +&%#"
+        try await hub.client.deleteConversationModel(machine: machine, conversation: "chat")
+        try await hub.client.deleteConversationModel(machine: "", conversation: "chat")
+        let queries = hub.sent("DELETE", path).map(\.query)
+        #expect(queries == [["machine_id": machine], [:]])
+        let query = try #require(queries.first)
+        #expect(hub.client.url(path, query: query).query(percentEncoded: true) == "machine_id=box%20%2B%26%25%23")
     }
 
     @Test func conversationModelBodyEncodesMachineIdSnakeCase() throws {

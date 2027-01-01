@@ -49,6 +49,10 @@ const (
 	startWatch = 6 * time.Second
 	startLook  = time.Second
 
+	// creditsGrace is how much longer than the Studio itself its credits and storage may take before it is answered
+	// without them.
+	creditsGrace = time.Second
+
 	// refreshMargin is how long before its end an access token is replaced (the SDK's own margin).
 	refreshMargin = 300 * time.Second
 	// keptTokens is how many of an account's last access tokens are still removed from answers.
@@ -75,6 +79,16 @@ type adapter struct {
 	now      func() time.Time
 	accounts []*account
 	look     time.Duration // startLook, shorter in tests
+	onJoin   func()        // test hook: a caller joins an in-flight token exchange
+}
+
+// tokenFlight is one token exchange that concurrent callers wait on while honouring their own context.
+type tokenFlight struct {
+	done      chan struct{}
+	token     string
+	err       error
+	cancelled bool
+	reused    bool
 }
 
 // account is one service-account key and the access token it was last exchanged for.
@@ -82,9 +96,10 @@ type account struct {
 	name string
 	key  string
 
-	mu      sync.Mutex // held during an exchange, so concurrent requests share one
+	mu      sync.Mutex
 	token   string
 	expires time.Time
+	flight  *tokenFlight
 
 	seenMu sync.Mutex
 	seen   []string // the last access tokens, newest last
@@ -159,24 +174,106 @@ func (acct *account) scrub(body []byte) []byte {
 }
 
 // accessToken is a token for acct: the one held unless it nears its end or is the one Lightning just rejected.
+// Concurrent callers share one in-flight exchange without holding acct.mu across the network call, so each waiter
+// still honours its own context cancellation and deadline.
 func (a *adapter) accessToken(ctx context.Context, acct *account, rejected string) (string, error) {
-	acct.mu.Lock()
-	defer acct.mu.Unlock()
-	now := a.now()
-	held := acct.token != "" && acct.token != rejected && now.Before(acct.expires)
-	if held && acct.expires.Sub(now) >= refreshMargin {
-		return acct.token, nil
-	}
-	token, life, err := a.exchange(ctx, acct)
-	if err != nil {
-		// An early renewal that failed is no reason to stop: the held token still works.
-		if held && core.AsError(err).Code != wire.CloudErrorCodeNotSignedIn {
-			return acct.token, nil
+	for {
+		acct.mu.Lock()
+		if rejected != "" && acct.token == rejected {
+			acct.token, acct.expires = "", time.Time{}
 		}
-		return "", err
+		now := a.now()
+		held := acct.token != "" && now.Before(acct.expires)
+		if held && acct.expires.Sub(now) >= refreshMargin {
+			tok := acct.token
+			acct.mu.Unlock()
+			return tok, nil
+		}
+		if err := ctx.Err(); err != nil {
+			acct.mu.Unlock()
+			return "", core.AsError(err)
+		}
+		if f := acct.flight; f != nil {
+			acct.mu.Unlock()
+			if a.onJoin != nil {
+				a.onJoin()
+			}
+			select {
+			case <-f.done:
+				if f.err != nil && f.cancelled {
+					if ctx.Err() == nil {
+						continue
+					}
+					return "", core.AsError(ctx.Err())
+				}
+				if f.err != nil {
+					return "", f.err
+				}
+				if f.reused && rejected != "" && f.token == rejected {
+					continue
+				}
+				return f.token, nil
+			case <-ctx.Done():
+				return "", core.AsError(ctx.Err())
+			}
+		}
+		f := &tokenFlight{done: make(chan struct{})}
+		acct.flight = f
+		acct.mu.Unlock()
+
+		return a.runFlight(ctx, acct, f, now)
 	}
-	acct.token, acct.expires = token, now.Add(life)
-	return token, nil
+}
+
+// runFlight executes one shared token exchange and always clears acct.flight and closes f.done, even on abnormal exit.
+func (a *adapter) runFlight(ctx context.Context, acct *account, f *tokenFlight, now time.Time) (string, error) {
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		acct.mu.Lock()
+		f.err = core.Failed("%s sign-in did not complete.", vendor)
+		if acct.flight == f {
+			acct.flight = nil
+		}
+		acct.mu.Unlock()
+		close(f.done)
+	}()
+
+	token, life, err := a.exchange(ctx, acct)
+	var (
+		doneAt    time.Time
+		errCode   wire.CloudErrorCode
+		cancelled bool
+	)
+	if err != nil {
+		doneAt = a.now()
+		errCode = core.AsError(err).Code
+		cancelled = ctx.Err() != nil
+	}
+
+	acct.mu.Lock()
+	switch {
+	case err == nil:
+		acct.token, acct.expires = token, now.Add(life)
+		f.token = token
+	case !cancelled && acct.token != "" && doneAt.Before(acct.expires) && errCode != wire.CloudErrorCodeNotSignedIn:
+		// An early renewal that failed is no reason to stop: the held token still works.
+		f.token = acct.token
+		f.reused = true
+	default:
+		f.err = err
+		f.cancelled = cancelled
+	}
+	acct.flight = nil
+	acct.mu.Unlock()
+	close(f.done)
+	completed = true
+	if f.err != nil {
+		return "", f.err
+	}
+	return f.token, nil
 }
 
 // exchange trades the key for an access token. The key goes to this one address only.
@@ -315,7 +412,8 @@ func vendorError(resp *core.Response) *core.Error {
 	return core.StatusError(vendor, resp.Status, detail)
 }
 
-// byWords is the failure Lightning's own words name, nil when they name none this knows.
+// byWords is the failure Lightning's own words name, nil when they name none this knows. Money that ran out is a refusal,
+// whatever it is called ("credit quota"); any other quota is a lack of capacity (the contract's CloudErrorCode).
 func byWords(msg string) *core.Error {
 	lower := strings.ToLower(msg)
 	has := func(words ...string) bool {
@@ -324,7 +422,11 @@ func byWords(msg string) *core.Error {
 	switch {
 	case has("capacity", "no machines", "out of stock"):
 		return core.Capacity("%s", msg)
-	case has("insufficient", "out of funds", "credits", "balance", "quota"):
+	case has("credit", "balance", "funds"):
+		return core.Refused("%s", msg)
+	case has("quota"):
+		return core.Capacity("%s", msg)
+	case has("insufficient"):
 		return core.Refused("%s", msg)
 	}
 	return nil
@@ -774,8 +876,8 @@ func (a *adapter) studio(ctx context.Context, acct *account, project, id string)
 	return s, nil
 }
 
-// Instance reads one Studio now. The credits and storage come from a second request: without them the Studio is still
-// answered.
+// Instance reads one Studio now. The credits and storage come from a second request, made at the same time: when it
+// fails, or has no answer creditsGrace after the Studio's, the Studio is answered without them.
 func (a *adapter) Instance(ctx context.Context, ref wire.CloudInstanceRef) (wire.CloudInstance, error) {
 	ctx, cancel := context.WithTimeout(ctx, readBudget)
 	defer cancel()
@@ -784,21 +886,24 @@ func (a *adapter) Instance(ctx context.Context, ref wire.CloudInstanceRef) (wire
 	if err != nil {
 		return wire.CloudInstance{}, err
 	}
-	var teamspace *membership
-	var wg sync.WaitGroup
-	wg.Go(func() {
+	credits := make(chan *membership, 1) // the answer nobody waits for any more stays here
+	go func() {
 		list, err := a.memberships(ctx, acct)
 		if i := slices.IndexFunc(list, func(m membership) bool { return m.ProjectID == project }); err == nil && i >= 0 {
-			teamspace = &list[i]
+			credits <- &list[i]
+			return
 		}
-	})
+		credits <- nil
+	}()
 	s, err := a.studio(ctx, acct, project, id)
 	if err != nil {
-		cancel()
-		wg.Wait()
 		return wire.CloudInstance{}, err
 	}
-	wg.Wait()
+	var teamspace *membership
+	select {
+	case teamspace = <-credits:
+	case <-time.After(creditsGrace):
+	}
 	return a.toInstance(loc, acct.name, project, s, teamspace), nil
 }
 

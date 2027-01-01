@@ -129,24 +129,25 @@ func writeNativeInstructionRules(cwd string, chunks []string, antigravity bool) 
 	return nil
 }
 
-// WriteAssistantInstructionFiles writes bounded entry files and their complete remainders. An empty nonClaude
-// uses the same instructions for both loaders.
+// WriteAssistantInstructionFiles stores the directory's latest rendered instructions for new
+// conversations and post-compaction refreshes, clears Persona-generated numbered rule files,
+// and keeps shared CLAUDE.md and AGENTS.md at the short constant SharedAssistantStub so
+// preparing a directory never alters an already-open conversation's KV cache.
 func WriteAssistantInstructionFiles(cwd, claude, nonClaude string) error {
-	claudeChunks := splitAssistantInstructions(claude)
-	agentChunks := claudeChunks
-	if nonClaude != "" {
-		agentChunks = splitAssistantInstructions(nonClaude)
-	}
-	if err := writeNativeInstructionRules(cwd, agentChunks[1:], true); err != nil {
+	if err := WritePreparedInstructions(cwd, claude, nonClaude); err != nil {
 		return err
 	}
-	if err := writeNativeInstructionRules(cwd, claudeChunks[1:], false); err != nil {
+	if err := writeNativeInstructionRules(cwd, nil, true); err != nil {
 		return err
 	}
-	if err := WriteIfChanged(filepath.Join(cwd, "CLAUDE.md"), []byte(claudeChunks[0])); err != nil {
+	if err := writeNativeInstructionRules(cwd, nil, false); err != nil {
 		return err
 	}
-	return WriteIfChanged(filepath.Join(cwd, "AGENTS.md"), []byte(agentChunks[0]))
+	stub := []byte(SharedAssistantStub)
+	if err := WriteIfChanged(filepath.Join(cwd, "CLAUDE.md"), stub); err != nil {
+		return err
+	}
+	return WriteIfChanged(filepath.Join(cwd, "AGENTS.md"), stub)
 }
 
 // AssistantInstructionRemainder is the exact content after the corresponding runtime's entry chunk. Codex and other

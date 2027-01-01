@@ -25,8 +25,8 @@ import java.util.UUID
 
 private data class GroupListCounts(val filter: SessionListFilter, val revision: String, val counts: SessionListCounts)
 /** Older hubs omit the origin breakdown; use the visible projection for those pages. */
-private fun SessionListCounts.larkGroups(local: Map<AgentQuickFilter, Int>): Int =
-    if (paneSource.isEmpty()) local[AgentQuickFilter.Feishu] ?: 0 else paneSource["feishu"] ?: 0
+private fun SessionListCounts.larkGroups(local: Map<AgentQuickFilter, Int>, hubPaneSource: Boolean = paneSource.isNotEmpty()): Int =
+    if (!hubPaneSource) local[AgentQuickFilter.Feishu] ?: 0 else paneSource["feishu"] ?: 0
 
 /** The chats the shell held on entry: one that was Unread, one that was Just finished (#9786). */
 private data class HeldChats(val unread: SessionKey?, val finished: SessionKey?)
@@ -62,6 +62,7 @@ private data class ListBuildCacheKey(
     val allCovered: Set<SessionKey>,
     val quickCovered: Set<SessionKey>,
     val everywhereCovered: Set<SessionKey>,
+    val everywhereAllCovered: Set<SessionKey>,
     val groupCovered: Set<SessionKey>,
     val botsLeftOut: Set<String>?,
 )
@@ -111,12 +112,18 @@ internal data class AgentsPageState(
     val includeHidden: Boolean = false,
     /** The Bots section above the list; built atomically with the list while reusing cached list projections on display-only bot updates. */
     val bots: AgentBotsSection? = null,
+    /** The section's bots that wait for the user, whichever quick filter is on: the Needs you filter counts and keeps them. */
+    val waitingBots: List<persona.core.contracts.api.AgentBot> = emptyList(),
     /** Whether the Bots section is enabled on this screen (#42034). */
     val botsShown: Boolean = false,
     /** The computers whose bots the section leaves out (another assistant's, another hub group's); null where the list has no such section. */
     val botsLeftOut: Set<String>? = emptySet(),
-    /** Covered bot Home Chats across all admitted computers (without machineFilter), for paged computer/group chip counts. */
-    val everywhereCoveredBotHomes: Set<SessionKey> = emptySet(),
+    /** Computers whose bots all have a row in the unfiltered Bots section for paged count subtraction (#42034). */
+    val pagedBotCoveredMachines: Set<String> = emptySet(),
+    /** Same as [pagedBotCoveredMachines] without [AgentListSettings.machineFilter], for paged computer chips. */
+    val everywhereBotCoveredMachines: Set<String> = emptySet(),
+    /** Same across all hub groups for the current assistant, for paged hub-group chips. */
+    val groupBotCoveredMachines: Set<String> = emptySet(),
 )
 
 /**
@@ -181,6 +188,9 @@ internal class AgentsViewModel(
     }
     private val bots = botService?.let { AgentBotsState(it) }
     private val botsShownFlow = MutableStateFlow(initialBotsShown)
+    /** The bots the page follows, none while it does not show them: a kept list may be old. */
+    internal val followedBots: Flow<List<AgentBot>> = bots?.let { state -> combine(state.all, botsShownFlow) { all, shown -> if (shown) all else emptyList() } } ?: flowOf(emptyList())
+    internal val reopeningChats: Flow<Set<SessionKey>> = bots?.reopening ?: flowOf(emptySet())
     fun setBotsShown(shown: Boolean) {
         if (botsShownFlow.value == shown) return
         previous = null
@@ -224,9 +234,9 @@ internal class AgentsViewModel(
         // The space page reads only the Orca rows ([repositoryRows] false): it has no repository grouping.
         combine(repository.machines.map { machines ->
             val paseo = if (repositoryRows) machines.filter { "paseo" in hosts(it) } else emptyList()
-            // Orca computers too, for their worktrees' actions (#17054); they add no repository rows.
+            // Reading pins and project groups does not depend on worktree management support.
             paseo.map { it.id to it.online } to
-                machines.filter { ORCA_KIND in hosts(it) && it !in paseo && service.worktrees != null }.map { it.id to it.online }
+                machines.filter { ORCA_KIND in hosts(it) && it !in paseo && (repositoryRows || service.worktrees != null) }.map { it.id to it.online }
         }.distinctUntilChanged(), workspaceRefresh) { machines, _ -> machines }.collectLatest { (machines, orca) ->
             while (true) {
                 workspaceCatalog.refresh(service, machines, orca)
@@ -235,7 +245,7 @@ internal class AgentsViewModel(
         }
     }
 
-    /** The computers' Orca worktrees from the catalog (#17054), for the worktree actions; never part of the list's grouping. */
+    /** The unfiltered catalog for the worktree actions, including ambiguous or unavailable targets. */
     internal val orcaWorkspaces get() = workspaceCatalog.orcaRows
 
     /** Keeps the Bots section current; called like [watchWorkspaceCatalog], only while the section is on screen's list. */
@@ -419,7 +429,8 @@ internal class AgentsViewModel(
             }.distinctBy { it.key }
             emit(hits)
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    }.combine(botService?.orcaOnly ?: flowOf(OrcaOnly()), List<Session>::inOrcaOnly) // the answer stays while the query does, also over a block
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     private val botsPageInputs: Flow<BotsPageInputs> = bots?.let { state ->
         combine(state.snapshot, botsShownFlow, ::BotsPageInputs)
     } ?: flowOf(BotsPageInputs())
@@ -475,14 +486,18 @@ internal class AgentsViewModel(
         val everyMachineNameOf: (String) -> String? = { id -> everyMachine.firstOrNull { it.id == id }?.displayName }
         val homeKeys = everySession.mapNotNullTo(HashSet()) { s -> s.key.takeIf { s.bot?.home == true } }
         fun Set<SessionKey>.matchingHomes(): Set<SessionKey> = if (isEmpty() || homeKeys.isEmpty()) emptySet() else filterTo(HashSet()) { it in homeKeys }
+        // Two sets (#42034): allCovered excludes every Home Chat standing in the unfiltered Bots section from
+        // quick-filter counts so the numbers never shift by selected filter; quickCovered omits Home Chats from the
+        // drawn rows under the active filter so a bot without a row under Needs you keeps its chat in the list.
         val allCovered = coveredBotHomesForList(admittedBots, settings.copy(quick = AgentQuickFilter.All, kept = emptySet(), now = now), machineNameOf).matchingHomes()
         val quickCovered = coveredBotHomesForList(admittedBots, settings.copy(kept = emptySet(), now = now), machineNameOf).matchingHomes()
         val everywhereCovered = coveredBotHomesForList(admittedBots, settings.copy(machineFilter = "", kept = emptySet(), now = now), machineNameOf).matchingHomes()
+        val everywhereAllCovered = coveredBotHomesForList(admittedBots, settings.copy(quick = AgentQuickFilter.All, machineFilter = "", kept = emptySet(), now = now), machineNameOf).matchingHomes()
         val groupCovered = coveredBotHomesForList(assistantBots, settings.copy(machineFilter = "", kept = emptySet(), now = now), everyMachineNameOf).matchingHomes()
         val cacheKey = ListBuildCacheKey(
             hubSessions, hubMachines, localPrefs.copy(botsFolded = false), pagination, settings, group, assistant, visible, held,
             workspaces, visit, showHidden, ops, todos, directions, todosSupported, activeConsoleMode,
-            allCovered, quickCovered, everywhereCovered, groupCovered, botsLeftOut,
+            allCovered, quickCovered, everywhereCovered, everywhereAllCovered, groupCovered, botsLeftOut,
         )
         val basePage = if (cacheKey == lastListCacheKey && lastListPage != null) {
             lastListPage!!
@@ -506,25 +521,26 @@ internal class AgentsViewModel(
             val hideAgentHubs = group?.let { prefs.hideAgentIntroducedUnreadHubs.intersect(setOf(it.namespace)) } ?: prefs.hideAgentIntroducedUnreadHubs
             val requested = settings.copy(grouping = prefs.grouping, sort = prefs.sort, folded = initialFolded,
                 hideAgentIntroducedUnreadHubs = hideAgentHubs,
-                workspaces = workspaces.filter { it.machineId in admittedMachines },
+                workspaces = workspaces.filter { it.machineId in admittedMachines && (showHidden || !it.hiddenByDirectory) },
                 spaceOrder = pagination.spaceOrder)
             // A paged search already matched the words on the hub, including matches outside the truncated row summary.
             val projection = if (pagination.paged) requested.copy(query = AgentQuery.parse(requested.query).conditions) else requested
-            val all = scopedAgentList(rows, knownMachines, prefs, projection.copy(quick = AgentQuickFilter.All, kept = emptySet(), coveredBotHomes = allCovered),
+            val all = scopedAgentList(rows, knownMachines, prefs, projection.copy(quick = AgentQuickFilter.All, kept = emptySet(), coveredBotHomes = allCovered, allCoveredBotHomes = allCovered),
                 todos, directions = directions, now = now)
             val hidden = group?.let { prefs.hiddenBotmuxHubs.intersect(setOf(it.namespace)) } ?: prefs.hiddenBotmuxHubs
-            val larkCount = if (pagination.paged && pagination.filter.hiddenBotmuxHubs == hidden)
-                pagination.counts.larkGroups(all.counts)
-            else all.counts[AgentQuickFilter.Feishu] ?: 0
+            val larkCount = if (pagination.paged && pagination.filter.hiddenBotmuxHubs == hidden) {
+                val covered = coveredBotMachinesForCounts(admittedBots, requested.copy(now = now), machineNameOf)
+                pagination.counts.withoutCoveredBotHomes(covered).larkGroups(all.counts, pagination.counts.paneSource.isNotEmpty())
+            } else all.counts[AgentQuickFilter.Feishu] ?: 0
             val effectiveQuick = if (requested.quick == AgentQuickFilter.Feishu && larkCount == 0) {
                 if (pagination.loaded && !pagination.loading) this.settings.compareAndSet(settings, settings.copy(quick = AgentQuickFilter.All, kept = emptySet()))
                 AgentQuickFilter.All
             } else requested.quick
             val effectiveCovered = if (effectiveQuick == AgentQuickFilter.All) allCovered else quickCovered
             val effective = requested.copy(quick = effectiveQuick, kept = if (effectiveQuick == requested.quick) requested.kept else emptySet(),
-                coveredBotHomes = effectiveCovered)
+                coveredBotHomes = effectiveCovered, allCoveredBotHomes = allCovered)
             val context = listOf(prefs.range, effective.grouping, effective.sort, hidden, hideAgentHubs, effective.revealAgentIntroducedUnread, effective.quick, effective.query, effective.machineFilter,
-                prefs.pins, todos, directions, effective.workspaces, effective.spaceOrder, showHidden, activeConsoleMode, effectiveCovered)
+                prefs.pins, todos, directions, effective.workspaces, effective.spaceOrder, showHidden, activeConsoleMode, effectiveCovered, allCovered)
             if (context != previousContext) previous = null
             previousContext = context
             val effectiveScope = visitScope.copy(quick = effective.quick)
@@ -534,7 +550,8 @@ internal class AgentsViewModel(
                 if ((!row.isQuiet && !row.unseen) || row.session.readVersion != candidate.version) candidates.remove(row.id)
             }
             val visitPlaces = candidates.mapValues { it.value.place }
-            val projectionSettings = projection.copy(quick = effective.quick, kept = effective.kept, heldSeen = visitPlaces, coveredBotHomes = effectiveCovered)
+            val projectionSettings = projection.copy(quick = effective.quick, kept = effective.kept, heldSeen = visitPlaces,
+                coveredBotHomes = effectiveCovered, allCoveredBotHomes = allCovered)
             val sorted = scopedAgentList(rows, knownMachines, prefs, projectionSettings, todos, openedRowsOfTheirOwn(previous, effective.kept), directions,
                 listAdapter, held = heldSession, now = now)
             val result = retainOpenedRows(sorted, previous, effective.kept).also { previous = it }
@@ -557,11 +574,11 @@ internal class AgentsViewModel(
                 seenVisit.compareAndSet(visit, SeenVisit(revision = visit.revision + 1))
             }
             // The chips count what each computer would show under the current range, search and quick filter.
-            val everywhere = scopedAgentList(rows, knownMachines, prefs, projectionSettings.copy(machineFilter = "", kept = emptySet(), coveredBotHomes = everywhereCovered), todos,
+            val everywhere = scopedAgentList(rows, knownMachines, prefs, projectionSettings.copy(machineFilter = "", kept = emptySet(), coveredBotHomes = everywhereCovered, allCoveredBotHomes = everywhereAllCovered), todos,
                 directions = directions, now = now)
                 .groups.flatMap { it.rows }.filterNot { it.isNestedSubtask }
             AgentsPageState(sessions, knownMachines, prefs.copy(hiddenBotmuxHubs = hidden), effective, result, all.groups.sumOf { group -> group.rows.count { !it.isNestedSubtask } },
-                machineCounts(knownMachines, everywhere), everywhere.size, groupCounts(everySession, everyMachine, prefs, effective.copy(coveredBotHomes = groupCovered), ops),
+                machineCounts(knownMachines, everywhere), everywhere.size, groupCounts(everySession, everyMachine, prefs, effective.copy(coveredBotHomes = groupCovered, allCoveredBotHomes = groupCovered), ops),
                 // Loaded as of the hub status this page was built from: [page] joins the latest status to a page that may be
                 // one throttled build behind, and a page built before the load must not say the list is in.
                 loaded = pagination.loaded).let { state ->
@@ -573,8 +590,7 @@ internal class AgentsViewModel(
                 state.copy(spaces = spaces, spacesById = spacesByGroup(result, prefs.grouping, spaces), directionsAvailable = directions != null,
                     tapEpoch = maxOf(effective.tapEpoch, ops.tapEpoch), hiddenSessions = hiddenSessions.mapTo(mutableSetOf()) { it.key },
                     includeHidden = showHidden,
-                    botsLeftOut = botsLeftOut,
-                    everywhereCoveredBotHomes = everywhereCovered)
+                    botsLeftOut = botsLeftOut)
             }.also {
                 lastListCacheKey = cacheKey
                 lastListPage = it
@@ -588,9 +604,16 @@ internal class AgentsViewModel(
             val botRows = agentBotRows(admittedBots, basePage.settings.copy(now = now), machineNameOf)
             if (botRows.isEmpty()) null else AgentBotsSection(botRows, folded, tap.opened)
         }
+        val pagedBotCoveredMachines = coveredBotMachinesForCounts(admittedBots, basePage.settings.copy(now = now), machineNameOf)
+        val everywhereBotCoveredMachines = coveredBotMachinesForCounts(admittedBots, basePage.settings.copy(machineFilter = "", now = now), machineNameOf)
+        val groupBotCoveredMachines = coveredBotMachinesForCounts(assistantBots, basePage.settings.copy(machineFilter = "", now = now), everyMachineNameOf)
         basePage.copy(
             bots = botsSection,
+            waitingBots = if (sectionActive) agentBotRows(admittedBots, basePage.settings.copy(quick = AgentQuickFilter.NeedsYou, now = now), machineNameOf) else emptyList(),
             botsShown = botsInputs.shown,
+            pagedBotCoveredMachines = pagedBotCoveredMachines,
+            everywhereBotCoveredMachines = everywhereBotCoveredMachines,
+            groupBotCoveredMachines = groupBotCoveredMachines,
             tapEpoch = maxOf(basePage.tapEpoch, tap.epoch),
         )
     // The app (listContext set) builds only from the latest inputs and redraws at most every PAGE_MILLIS: with an
@@ -614,22 +637,18 @@ internal class AgentsViewModel(
     }, groupListCounts) { projected, status, _, metadata ->
         if (!status.paged || status.filter.hiddenBotmuxHubs != projected.preferences.hiddenBotmuxHubs) projected.copy(loaded = projected.loaded && status.loaded, pagination = status)
         else {
-            val counts = status.counts
+            val rawCounts = status.counts
+            val counts = rawCounts.withoutCoveredBotHomes(projected.pagedBotCoveredMachines)
+            val hasHubPaneSource = rawCounts.paneSource.isNotEmpty()
             val machineCounts = status.machineCounts
             // A parent marked seen locally stays counted Unread while a side is unread; once held sides are seen, drop immediately (#13524).
-            val clearedUnread = unreadClearedBySeen(projected.sessions, projected.sessions.map { it.listSession(projected.preferences).session })
-            val coveredRows = projected.sessions.filter { it.isCoveredBotHome(projected.settings.coveredBotHomes) }
-                .map { it.listSession(projected.preferences) }.filterNot { it.isNestedSubtask }
-            val coveredTotal = coveredRows.size
-            val coveredByFilter = AgentQuickFilter.entries.associateWith { filter ->
-                coveredRows.count { filter.matches(it, projected.settings.hidesAgentIntroducedUnread(it.session)) }
-            }
-            val coveredByMachine = projected.sessions.filter { it.isCoveredBotHome(projected.everywhereCoveredBotHomes) }
-                .groupingBy { it.machineId }.eachCount()
+            val visibleForCleared = projected.sessions.filterNot { it.isCoveredBotHome(projected.settings.allCoveredBotHomes) }
+            val clearedUnread = unreadClearedBySeen(visibleForCleared, visibleForCleared.map { it.listSession(projected.preferences).session })
             val quickCounts = AgentQuickFilter.entries.associateWith { filter ->
-                val raw = when (filter) {
+                when (filter) {
+                    AgentQuickFilter.Feishu -> if (hasHubPaneSource) counts.paneSource["feishu"] ?: 0 else projected.list.counts[filter] ?: 0
+                    AgentQuickFilter.Terminal -> if (hasHubPaneSource) counts.paneSource["terminal"] ?: 0 else projected.list.counts[filter] ?: 0
                     // The hub counts them among working and apart too (#6045): Working leaves them out, as iOS.
-                    AgentQuickFilter.Feishu -> counts.larkGroups(projected.list.counts)
                     AgentQuickFilter.BackgroundWaiting -> counts.backgroundWaiting
                     AgentQuickFilter.Working -> ((counts.state[AgentState.Working.wire] ?: 0) - counts.backgroundWaiting).coerceAtLeast(0)
                     AgentQuickFilter.Unread -> {
@@ -640,37 +659,38 @@ internal class AgentsViewModel(
                     else -> filter.state?.let { counts.state[it.wire] ?: 0 }
                         ?: if (filter == AgentQuickFilter.All) counts.total else projected.list.counts[filter] ?: 0
                 }
-                (raw - (coveredByFilter[filter] ?: 0)).coerceAtLeast(0)
             }
             fun count(id: String): SessionListCounts? = metadata[id]?.takeIf {
-                it.revision == status.counts.revision && it.filter.query == hubQuery(projected.settings.query) &&
+                it.revision == rawCounts.revision && it.filter.query == hubQuery(projected.settings.query) &&
                     it.filter.state == projected.settings.quick.state?.wire && it.filter.hiddenBotmuxHubs == projected.preferences.hiddenBotmuxHubs
-            }?.counts
+            }?.counts?.withoutCoveredBotHomes(projected.pagedBotCoveredMachines)
             fun SessionListCounts.states() = AgentState.entries.associateWith { state -> this.state[state.wire] ?: 0 }
             val countedGroups = projected.list.groups.map { group ->
                 // A named space can gain loose rows while a count for its old membership is still cached.
                 if (projected.settings.grouping == AgentGrouping.MachineSpace && group.projectCountGroupId == null) return@map group
-                val groupMachine = group.rows.firstOrNull()?.session?.machineId
-                if (groupMachine != null && (coveredByMachine[groupMachine] ?: 0) > 0) return@map group
                 count("group:${group.id}")?.let { group.copy(totalCount = it.total, stateCounts = it.states(), waitingInBackground = it.backgroundWaiting) } ?: group
             }
             val countedMachines = projected.list.machines.map { machine ->
-                if ((coveredByMachine[machine.machine.id] ?: 0) > 0) return@map machine
                 count("machine:${machine.machine.id}")?.let { machine.copy(sessionCount = it.total, stateCounts = it.states(),
                     repoCount = it.project.size, spaceCount = it.group.size, waitingInBackground = it.backgroundWaiting) } ?: machine
             }
+            val coveredMachineTotal = machineCounts.botHomes?.machine?.entries
+                ?.sumOf { (id, n) -> if (id in projected.everywhereBotCoveredMachines) n.coerceAtLeast(0) else 0 } ?: 0
             projected.copy(
                 list = projected.list.copy(counts = quickCounts, groups = countedGroups, machines = countedMachines,
                     agentIntroducedUnreadCount = maxOf(projected.list.agentIntroducedUnreadCount, counts.agentIntroducedUnread),
                     hiddenAgentIntroducedUnreadCount = if (projected.settings.hideAgentIntroducedUnreadHubs.isNotEmpty())
                         maxOf(projected.list.hiddenAgentIntroducedUnreadCount, counts.agentIntroducedUnread)
-                    else projected.list.hiddenAgentIntroducedUnreadCount), allCount = (counts.total - coveredTotal).coerceAtLeast(0),
+                    else projected.list.hiddenAgentIntroducedUnreadCount), allCount = counts.total,
                 machineCounts = projected.machines.sortedBy { !it.online }.map {
-                    MachineCount(it, ((machineCounts.machine[it.id] ?: 0) - (coveredByMachine[it.id] ?: 0)).coerceAtLeast(0))
+                    val sub = machineCounts.coveredMachineBotHomes(it.id, projected.everywhereBotCoveredMachines)
+                    MachineCount(it, ((machineCounts.machine[it.id] ?: 0) - sub).coerceAtLeast(0))
                 },
-                machineTotal = (machineCounts.total - coveredByMachine.values.sum()).coerceAtLeast(0),
+                machineTotal = (machineCounts.total - coveredMachineTotal).coerceAtLeast(0),
                 groupCounts = machineCounts.machine.entries.groupBy { GroupKeys.namespaceOf(it.key) }
-                    .mapValues { (_, rows) -> rows.sumOf { (it.value - (coveredByMachine[it.key] ?: 0)).coerceAtLeast(0) } },
+                    .mapValues { (_, rows) ->
+                        rows.sumOf { (it.value - machineCounts.coveredMachineBotHomes(it.key, projected.groupBotCoveredMachines)).coerceAtLeast(0) }
+                    },
                 loaded = projected.loaded && status.loaded, pagination = status,
             )
         }
@@ -884,6 +904,11 @@ internal class AgentsViewModel(
         groupFilter.value = value
         settings.update { if (value.admits(it.machineFilter) || it.machineFilter.isEmpty()) it else it.copy(machineFilter = "", kept = emptySet()) }
     }
+    internal fun highlightsSelected(scope: String) = preferences.highlightsSelected(scope)
+    internal fun selectHighlights(scope: String, enabled: Boolean) = localChange {
+        preferences.selectHighlights(scope, enabled)
+    }
+
     fun grouping(group: AgentGrouping) {
         // Theme.Motion.layout, AgentsMenus.swift:405. The value on screen may still be the previous
         // page: a tap's pending grouping is the one already chosen (the page waits on the throttle).
@@ -1259,11 +1284,18 @@ internal class AgentsViewModel(
         bots?.fold(folded, query, epoch) ?: return
         if (query.isEmpty()) localChange { preferences.foldBots(folded) }
     }
-    /** The chat a tap on [bot]'s row opens; null when it has none open on its [computer], which the page then says. */
+    /**
+     * The chat a tap on [bot]'s row opens; null when it has none open on its [computer] or is handled in Orca only, and the
+     * page then says which.
+     */
     fun openBot(bot: persona.core.contracts.api.AgentBot, computer: String?): SessionKey? = bot.chat.also { chat ->
         if (chat != null) bots?.opened(chat)
+        else if (bot.blocked) _notice.value = AgentText(R.string.agents_bot_in_orca, bot.name)
         else _notice.value = AgentText(R.string.agents_bot_no_chat, bot.name, computer ?: bot.machineName ?: bot.machineId)
     }
+    /** The chat a tap on one of [bot]'s questions opens, lit as that question; null when it cannot be opened from here. */
+    fun openQuestion(bot: persona.core.contracts.api.AgentBot, question: persona.core.contracts.api.BotQuestion): SessionKey? =
+        bot.chatOf(question)?.also { bots?.opened(it) }
     /** A section's rows past [AgentRowCap]: all of them ([open]), or the first ones again. */
     fun showAll(group: AgentListGroup, open: Boolean) {
         // ChatsView.swift:3010, Show all
@@ -1404,7 +1436,7 @@ internal class AgentsViewModel(
     }
     fun interruptQueuedAnswer(interaction: Interaction) {
         val latest = interactions.pending.value.firstOrNull { it.id == interaction.id } ?: return
-        if (latest != interaction || !latest.canInterruptQueuedAnswer || latest.isSupervisorHeld || latest.isTerminalOnly || latest.expired(Instant.now()) ||
+        if (!latest.isStill(interaction) || !latest.canInterruptQueuedAnswer || latest.isSupervisorHeld || latest.isTerminalOnly || latest.expired(Instant.now()) ||
             RequestDeliveries.locks(_delivery.value[interaction.id])) return
         if (page.value.sessions.firstOrNull { it.key == latest.sessionKey }?.canAnswerInteraction(latest) == false) {
             _notice.value = AgentText(R.string.agents_notice_approve_blocked); return
@@ -1417,7 +1449,7 @@ internal class AgentsViewModel(
 
     fun answer(interaction: Interaction, action: AnswerAction, draft: AnswerDraft = AnswerDraft(), fullPlanRead: Boolean = false) {
         val latest = interactions.pending.value.firstOrNull { it.id == interaction.id } ?: return
-        if (latest != interaction || latest.answerLocked || latest.isSupervisorHeld || latest.isTerminalOnly || latest.expired(Instant.now()) ||
+        if (!latest.isStill(interaction) || latest.answerLocked || latest.isSupervisorHeld || latest.isTerminalOnly || latest.expired(Instant.now()) ||
             RequestDeliveries.locks(_delivery.value[interaction.id])) return
         if (page.value.sessions.firstOrNull { it.key == latest.sessionKey }?.canAnswerInteraction(latest) == false) {
             _notice.value = AgentText(R.string.agents_notice_approve_blocked); return

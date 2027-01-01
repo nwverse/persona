@@ -8,6 +8,7 @@ import { OutboundSenderPicker } from './OutboundSenderPicker';
 import { SecondOpinionPanel } from './SecondOpinionPanel';
 import { supportsSecondOpinion } from '../core/CrossModelReview';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { Haptics } from '../platform/Haptics';
 import { CardDetailsFormat } from './CardDetailsSheet';
 import { Disclosure } from './Disclosure';
 import type { CardActionState, ReplyDraftCardActions, WriteBackCardActions } from '../core/CardActions';
@@ -21,6 +22,8 @@ import { SupersededInfo } from '../core/AssistantCardText';
 import { ClientModel } from '../models/ClientModel';
 import { deviceFeatures } from '../models/DeviceFeatures';
 import { AssistantFeedModel } from '../models/AssistantFeed';
+import { resolveConversationSubtaskRoute } from '../core/ConversationSubtaskRoute';
+import { TaskTrayRow } from '../models/AssistantTrays';
 import { decodeDirectStartReceipt, dispatchBindingLabel, receiptDispatchLink } from '../core/AssistantDispatch';
 import { DecisionPager } from '../models/DecisionPager';
 import { Decision, ResourceRow, Wire } from '../models/Wire';
@@ -36,7 +39,15 @@ import {
   AssistantReceiptCriterion
 } from '../models/AssistantReceipt';
 import { fastTextHash } from '../core/StreamMarkdown';
+import type { ProgressAgentMeta, ProgressMachineInfo } from '../core/ProgressAgentMeta';
+import { firstValidIsoTimestamp, resolveProgressAgentMeta } from '../core/ProgressAgentMeta';
 import { DispatchBindingLine, dispatchSession, dispatchTodo } from './AssistantPlanCard';
+import {
+  HandoffAgentAvatar,
+  HandoffAgentMetaStrip,
+  lookupProgressMachine,
+  progressActivityTimeStrings
+} from './HandoffAgentVisuals';
 import { decisionHashFor } from './AssistantTrayPanel';
 import type { CarryoverTaskSummary } from '../core/PinnedProgressModel';
 
@@ -351,6 +362,84 @@ export interface DirectStartPresentation {
   readonly state: string;
   readonly status: string;
   readonly destination?: ResourceRow;
+  readonly meta?: ProgressAgentMeta;
+}
+
+/**
+ * Resolves the target ResourceRow for a conversation task/subtask tap:
+ * opens the most urgent active launchable Agent session unless the task is in `user_check`
+ * or has no launchable active Agent, in which case it returns the fallback to-do row.
+ */
+export function resolveConversationTaskTarget(
+  model: ClientModel | undefined,
+  feed: AssistantFeedModel | undefined,
+  todoRow: ResourceRow | undefined,
+  todoData?: Record<string, Object>
+): ResourceRow | undefined {
+  if (!todoRow) return undefined;
+  if (todoRow.kind === 'session') return todoRow;
+  const id = todoRow.id;
+  let source: Record<string, Object> | undefined = todoData && Object.keys(todoData).length > 0 ? todoData : undefined;
+  if (!source && id && feed) {
+    const owned = typeof feed.todo === 'function' ? feed.todo(id) : undefined;
+    if (owned && Object.keys(owned).length > 0) source = owned;
+    else if (Array.isArray(feed.directoryTodos)) {
+      source = feed.directoryTodos.find((value: Record<string, Object>): boolean => Wire.text(value, 'id') === id);
+    }
+  }
+  if (!source) {
+    if (typeof todoRow.readData === 'function') source = todoRow.readData();
+    else if (typeof todoRow.data === 'function') source = todoRow.data();
+  }
+  const owner = feed?.owner || todoRow.manager || model?.profile?.manager || '';
+  const group = model?.profile?.id || todoRow.group || '';
+  const route = resolveConversationSubtaskRoute({
+    todo: source,
+    sessions: model?.sessions || [],
+    owner,
+    group
+  });
+  if (route.kind === 'session') {
+    if (route.session) return route.session;
+    if (route.fallback) {
+      const fb = route.fallback;
+      const sessionRow = new ResourceRow(fb.sessionId, fb.title || fb.sessionId, 'session');
+      sessionRow.machine = fb.machineId;
+      sessionRow.session = fb.sessionId;
+      sessionRow.manager = fb.manager || owner;
+      sessionRow.group = fb.group || group;
+      sessionRow.path = fb.cwd;
+      sessionRow.raw = JSON.stringify(fb.agent);
+      return sessionRow;
+    }
+  }
+  return todoRow;
+}
+
+/**
+ * Returns a copy of `entry` whose `resource` points to the resolved Agent session (or keeps `entry`
+ * unchanged when the task is `user_check` or has no launchable active Agent).
+ */
+export function resolveTrayEntryTarget(
+  model: ClientModel | undefined,
+  feed: AssistantFeedModel | undefined,
+  entry: TaskTrayRow
+): TaskTrayRow {
+  if (entry.kind !== 'todo' || !entry.resource) return entry;
+  const target = resolveConversationTaskTarget(model, feed, entry.resource, entry.data);
+  if (!target || target === entry.resource) return entry;
+  const routed = new TaskTrayRow(entry.kind, entry.id, entry.bucket, entry.status, entry.title, entry.note, entry.data, target);
+  routed.at = entry.at;
+  routed.rank = entry.rank;
+  routed.order = entry.order;
+  routed.groupHeading = entry.groupHeading;
+  routed.agentCount = entry.agentCount;
+  routed.waitingForOwner = entry.waitingForOwner;
+  routed.wireKey = entry.wireKey;
+  routed.rootKey = entry.rootKey;
+  routed.uncounted = entry.uncounted;
+  routed.fresh = entry.fresh;
+  return routed;
 }
 
 export function directStartPresentation(model: ClientModel, feed: AssistantFeedModel,
@@ -368,36 +457,91 @@ export function directStartPresentation(model: ClientModel, feed: AssistantFeedM
   const state = card ? Wire.text(card, 'state') : '';
   const status = state && state !== 'not_started' && state !== 'unknown' ? feedStateLabel(state)
     : link ? '' : tr('activity_starting');
+  const sessionData = session ? session.readData() : undefined;
+  const body = Wire.object(item, 'body');
+  const plannedMachine = Wire.text(body, 'machine') || Wire.text(body, 'machine_id');
+  const fallbackAt = (session || link)
+    ? firstValidIsoTimestamp([
+        Wire.text(todo, 'done_at'),
+        Wire.text(todo, 'updated_at'),
+        Wire.text(item, 'at')
+      ])
+    : '';
+  const meta = resolveProgressAgentMeta({
+    session: sessionData,
+    sessionMachineId: session?.machine || '',
+    sessionState: session?.state || '',
+    link,
+    binding: receipt.binding,
+    plannedMachineId: plannedMachine,
+    rolesEnabled: model.collaborationRolesEnabled === true,
+    catalog: model.collaborationRoleCatalog ?? null,
+    machineLookup: (id: string): ProgressMachineInfo | undefined => lookupProgressMachine(model, id),
+    fallbackAt,
+    hasAgent: Boolean(session || link),
+    nowMs: Date.now(),
+    compactTime: nativeEnvironment.isCompactSlab,
+    statusHint: state || (link ? '' : 'starting'),
+    timeStrings: progressActivityTimeStrings()
+  });
   return {
     title: Wire.text(todo, 'title') || tr('assistant_feed_task'),
     binding, state, status,
-    destination: session || feed.openTodo(todoId)
+    destination: session || feed.openTodo(todoId),
+    meta
   };
+}
+
+function directStartStatusColor(state: string): ResourceColor {
+  if (state === 'failed' || state === 'error' || state === 'interrupted') return Colors.danger;
+  if (state === 'needs_you') return Colors.needs;
+  if (state === 'done' || state === 'accepted') return Colors.positive;
+  return Colors.secondary;
 }
 
 @Builder
 export function directStartCard(receipt: () => DirectStartPresentation | undefined, environment: NativeEnvironment) {
-  Row({ space: Tokens.spaceS }) {
-    SymbolGlyph(Symbols.agent)
-      .fontSize(Tokens.symbolFont).fontColor([Colors.secondary]).accessibilityLevel('no')
-    Column({ space: Tokens.fine }) {
+  Row({ space: Tokens.spaceM }) {
+    if (receipt()?.meta && receipt()!.meta!.showAvatar) {
+      HandoffAgentAvatar({ meta: receipt()!.meta!, surface: Colors.surface })
+    } else {
+      Stack({ alignContent: Alignment.Center }) {
+        SymbolGlyph(Symbols.agent)
+          .fontSize('15vp').fontColor([Colors.secondary]).accessibilityLevel('no')
+      }.width(28).height(28).flexShrink(0)
+    }
+    Column({ space: 2 }) {
       Text(receipt()?.title || '')
         .fontSize(Tokens.typeSize('cardTitle', environment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('cardTitle'))
         .maxFontScale(Tokens.typeMaxScale('cardTitle'))
-        .fontWeight(FontWeight.Medium).fontColor(Colors.ink).width('100%')
-      if (receipt()?.binding) {
+        .fontWeight(FontWeight.Medium).fontColor(Colors.ink)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+      if (receipt()?.meta && (receipt()!.meta!.bindingChip || receipt()!.meta!.deviceName || receipt()!.meta!.timeText)) {
+        HandoffAgentMetaStrip({ meta: receipt()!.meta!, compact: environment.isCompactSlab })
+      } else if (receipt()?.binding) {
         DispatchBindingLine({ binding: receipt()!.binding, compact: environment.isCompactSlab })
       }
-      if (receipt()?.status) Text(receipt()!.status)
-        .fontSize(Tokens.typeSize('caption', environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('caption'))
-        .maxFontScale(Tokens.typeMaxScale('caption'))
-        .fontColor(receipt()?.state === 'failed' ? Colors.danger : Colors.secondary).width('100%')
     }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-    if (receipt()?.destination) SymbolGlyph(Symbols.expand)
-      .fontSize(Tokens.cappedFontVp('secondary', environment.fontScale, environment.isCompactSlab))
-      .fontColor([Colors.secondary]).accessibilityLevel('no')
+    if (receipt()?.status || receipt()?.destination) {
+      Row({ space: Tokens.spaceXs }) {
+        if (receipt()?.status) {
+          Text(receipt()!.status)
+            .fontSize(Tokens.typeSize('caption', environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(receipt()?.state === 'failed' || receipt()?.state === 'needs_you' ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(directStartStatusColor(receipt()?.state || ''))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
+        }
+        if (receipt()?.destination) {
+          SymbolGlyph(receipt()?.state === 'done' ? Symbols.check : Symbols.expand)
+            .fontSize('12vp')
+            .fontColor([receipt()?.state === 'done' ? Colors.positive : Colors.secondary])
+            .width(Tokens.spaceL).flexShrink(0).accessibilityLevel('no')
+        }
+      }.alignItems(VerticalAlign.Center).constraintSize({ maxWidth: '38%' }).flexShrink(0)
+    }
   }.width('100%').padding(Tokens.inset).alignItems(VerticalAlign.Center)
 }
 
@@ -589,8 +733,10 @@ export struct AssistantActivityCards {
   aboutToAppear(): void { this.updateReceiptView(); }
   // Refresh by-value host slots on replacement, without rebuilding the editor or sender picker.
   @Local private messageActionRevision: number = 0;
+  @Local private suggestionExpanded: boolean = false;
   @Monitor('item') itemChanged(): void {
     this.messageActionRevision++;
+    this.suggestionExpanded = false;
     this.updateReceiptView();
   }
   @Monitor('feed.items', 'feed.todos', 'feed.todosReady', 'feed.todoError', 'feed.busyKeys', 'feed.uncertainKeys', 'model.sessions', 'model.machines', 'model.unresolvedWrites', 'model.selected', 'model.profile', 'model.pendingDecisions', 'model.decision', 'model.connected')
@@ -1123,15 +1269,37 @@ export struct AssistantActivityCards {
             .width('100%')
         }
         MarkdownText({
-          text: foldCardText(
-            this.formatFeedMarkdown(
-              Wire.text(this.body, 'summary') || Wire.text(this.body, 'text') || Wire.text(this.body, 'draft'),
-              Wire.bool(this.body, 'outward_write')
-            ),
-            { maxLines: 5 }
-          ).text,
+          text: this.suggestionExpanded
+            ? this.formatFeedMarkdown(
+                Wire.text(this.body, 'summary') || Wire.text(this.body, 'text') || Wire.text(this.body, 'draft'),
+                Wire.bool(this.body, 'outward_write')
+              )
+            : foldCardText(
+                this.formatFeedMarkdown(
+                  Wire.text(this.body, 'summary') || Wire.text(this.body, 'text') || Wire.text(this.body, 'draft'),
+                  Wire.bool(this.body, 'outward_write')
+                ),
+                { maxLines: 5 }
+              ).text,
           onLink: (address: string): void => this.onLink(address)
         })
+        if (foldCardText(
+          this.formatFeedMarkdown(
+            Wire.text(this.body, 'summary') || Wire.text(this.body, 'text') || Wire.text(this.body, 'draft'),
+            Wire.bool(this.body, 'outward_write')
+          ),
+          { maxLines: 5 }
+        ).truncated || (Wire.text(this.body, 'summary') || Wire.text(this.body, 'text') || Wire.text(this.body, 'draft')).length > 280) {
+          Disclosure({
+            open: this.suggestionExpanded,
+            kind: 'full',
+            viewId: 'assistant.suggestion.details.' + Wire.text(this.item, 'id'),
+            onToggle: (): void => {
+              Haptics.selection();
+              this.suggestionExpanded = !this.suggestionExpanded;
+            }
+          })
+        }
       }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
         .backgroundColor(Colors.surface)
         .borderRadius(PhoneStyle.cardRadius).clip(true)

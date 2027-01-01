@@ -1,40 +1,22 @@
 package assistant
 
 import (
+	"slices"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 )
 
 // Membership indexes follow the same lock and write order as the to-do book.
 type todoMembership map[string]map[string]struct{}
 
-func (m *todoMembership) add(key, id string) {
-	if *m == nil {
-		*m = make(todoMembership)
-	}
-	if (*m)[key] == nil {
-		(*m)[key] = make(map[string]struct{})
-	}
-	(*m)[key][id] = struct{}{}
-}
-
-func (m todoMembership) remove(key, id string) {
-	delete(m[key], id)
-	if len(m[key]) == 0 {
-		delete(m, key)
-	}
-}
-
 // indexTodoLocked records or removes the indexed facts of a to-do. The book lock is held.
 func (b *todoBook) indexTodoLocked(t *Todo, add bool) {
 	b.touched(t.ID)
 	index := func(m *todoMembership, key string) {
-		if add {
-			m.add(key, t.ID)
-		} else {
-			m.remove(key, t.ID)
-		}
+		records.Membership((*map[string]map[string]struct{})(m), key, t.ID, add)
 	}
 	if t.PartOf != "" && t.PartOf != t.ID {
 		index(&b.childrenByTodo, t.PartOf)
@@ -51,14 +33,7 @@ func (b *todoBook) indexTodoLocked(t *Todo, add bool) {
 
 // todoNeighborIDsLocked selects the row, its known parent and its immediate children.
 func (b *todoBook) todoNeighborIDsLocked(t *Todo) map[string]bool {
-	ids := map[string]bool{t.ID: true}
-	for child := range b.childrenByTodo[t.ID] {
-		ids[child] = true
-	}
-	if t.PartOf != "" && b.todos[t.PartOf] != nil {
-		ids[t.PartOf] = true
-	}
-	return ids
+	return records.Neighbors(b.todos, t.ID, t.PartOf, b.childrenByTodo[t.ID])
 }
 
 func todoWorkIdentityKeys(t *Todo) []string {
@@ -71,18 +46,19 @@ func todoRelatedKeys(t *Todo) []string {
 
 // todoSupersededFor maps each superseded failed start in rows to its covering to-do's [id, title].
 func (s *Service) todoSupersededFor(rows []listedTodo, now time.Time) map[string][2]string {
-	var groups [][]projection.Facts
-	s.todos.mu.RLock()
-	for i := range rows {
-		if row := &rows[i]; row.StartError != "" && !row.Cancelled() {
-			facts := []projection.Facts{supersededFacts(row.Todo)}
-			s.todos.collectRelatedLocked(&row.Todo, func(rel *Todo) { facts = append(facts, supersededFacts(*rel)) })
-			groups = append(groups, facts)
-		}
+	if !slices.ContainsFunc(rows, func(r listedTodo) bool { return r.StartError != "" && !r.Cancelled() }) {
+		return nil
 	}
-	s.todos.mu.RUnlock()
+	candidates := make([]Todo, len(rows))
+	for i := range rows {
+		candidates[i] = rows[i].Todo
+	}
 	out := make(map[string][2]string)
-	for _, facts := range groups {
+	for _, group := range s.todos.supersededRelatedGroups(candidates) {
+		facts := make([]projection.Facts, len(group))
+		for i, row := range group {
+			facts[i] = supersededFacts(row)
+		}
 		if target, ok := projection.SupersededTargetsWithSessionsAt(facts, now, s.nodeSession)[facts[0].ID]; ok {
 			out[facts[0].ID] = target
 		}
@@ -90,34 +66,14 @@ func (s *Service) todoSupersededFor(rows []listedTodo, now time.Time) map[string
 	return out
 }
 
-func (b *todoBook) collectRelatedLocked(t *Todo, visit func(*Todo)) {
-	added := map[string]bool{t.ID: true}
-	collect := func(idx todoMembership, keysOf func(*Todo) []string) {
-		seen, visited := make(map[string]bool), map[string]bool{t.ID: true}
-		for keys := keysOf(t); len(keys) > 0; {
-			key := keys[len(keys)-1]
-			keys = keys[:len(keys)-1]
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			for id := range idx[key] {
-				if visited[id] {
-					continue
-				}
-				visited[id] = true
-				if rel := b.todos[id]; rel != nil {
-					if !added[id] {
-						added[id] = true
-						visit(rel)
-					}
-					keys = append(keys, keysOf(rel)...)
-				}
-			}
-		}
-	}
-	collect(b.byWorkIdentity, todoWorkIdentityKeys)
-	if t.DoneAt != nil {
-		collect(b.closedByRelation, todoRelatedKeys)
-	}
+func (b *todoBook) supersededRelatedGroups(candidates []Todo) [][]Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.SupersededRelatedGroups(b.todos, b.byWorkIdentity, b.closedByRelation, candidates)
+}
+
+// todoSuperseded reports whether failed start t is already covered by a related active or completed to-do.
+func (s *Service) todoSuperseded(t Todo) bool {
+	_, ok := s.todoSupersededFor([]listedTodo{{Todo: t}}, s.viewBook.Now())[t.ID]
+	return ok
 }

@@ -1,6 +1,7 @@
 package orcahost
 
 import (
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -125,13 +126,13 @@ func TestBotRosterOfACurrentOrca(t *testing.T) {
 	want := map[string]proto.OrcaBot{
 		"asks": {BotID: "asks", Name: "asks", Agent: "claude", Specialty: "Does asks", HomeSessionID: "asks-home", SessionID: "persona-asks",
 			LastActiveMs: 90, Folder: "/home/example/.orca/bots/asks", NeedsYou: 1, Open: 3, State: proto.OrcaBotStateIdle,
-			LastSaid: "It is **ready**.", Ask: "Merge it today?"},
+			LastSaid: "It is **ready**.", Ask: "Merge it today?", Waiting: []proto.OrcaBotWaiting{{ID: "fix/e4", SessionID: "persona-asks", Ask: "Merge it today?"}}},
 		"runs": {BotID: "runs", Name: "runs", Agent: "antigravity", AgentLabel: "Antigravity", Specialty: "Does runs", HomeSessionID: "runs-home",
 			LastActiveMs: 180, Folder: "/home/example/.orca/bots/runs", Open: 1, State: proto.OrcaBotStateWorking, LastSaid: "Nothing new."},
 		"new": {BotID: "new", Name: "new", Agent: "codex", Paused: true, Specialty: "Does new", LastActiveMs: 30},
 	}
 	for id, w := range want {
-		if bots[id] != w {
+		if !reflect.DeepEqual(bots[id], w) {
 			t.Errorf("%s:\n%+v\nwant\n%+v", id, bots[id], w)
 		}
 	}
@@ -275,10 +276,14 @@ type changedLocal struct {
 	told *int
 }
 
-func (l changedLocal) BotsChanged() { *l.told++ }
+func (l changedLocal) BotsChanged(ofBots map[string]proto.BotRef) {
+	if ofBots == nil {
+		*l.told++
+	}
+}
 
 // The manager is told when a row would say something else: another state, another Home Chat session, other words once the
-// bot rests. Not for a refresh with nothing new, nor for every line a bot at work writes. A bot that comes to rest has
+// bot rests, another chat of its opened or closed. Not for a refresh with nothing new, nor for every line a bot at work writes. A bot that comes to rest has
 // its items read at once, since it may have left its owner a question.
 func TestBridgeTellsOfChangedBots(t *testing.T) {
 	told := 0
@@ -297,7 +302,7 @@ func TestBridgeTellsOfChangedBots(t *testing.T) {
 		}
 	}
 	step("before the bots were read", chat("done", "Hello.", 1), sessions, 0)
-	b.bots.setMeta(&botChatMeta{names: map[string]string{"home": "mybot"}, homes: map[string]bool{"home": true}})
+	b.bots.setMeta(&botChatMeta{names: map[string]string{"home": "mybot"}, homes: map[string]bool{"home": true}}, 0)
 	step("first look", chat("done", "Hello.", 1), sessions, 1)
 	step("nothing new", chat("done", "Hello.", 1), sessions, 0)
 	step("it starts to work", chat("working", "Hello.", 2), sessions, 1)
@@ -310,6 +315,15 @@ func TestBridgeTellsOfChangedBots(t *testing.T) {
 	}
 	step("a turn between two looks", chat("done", "Still good.", 4), sessions, 1)
 	step("it is listed under another session", chat("done", "Still good.", 4), map[string]string{"persona-2": "home"}, 1)
+	b.bots.at = time.Now()
+	aside := append(chat("done", "Still good.", 4), chat("done", "", 1)...)
+	aside[1].orca, aside[1].tree.BotHome = "side", true
+	step("another chat of its is opened", aside, map[string]string{"persona-2": "home", "persona-3": "side"}, 1)
+	if !b.bots.at.IsZero() {
+		t.Error("whether it stands apart waits for the next poll")
+	}
+	step("still open", aside, map[string]string{"persona-2": "home", "persona-3": "side"}, 0)
+	step("and closed", chat("done", "Still good.", 4), map[string]string{"persona-2": "home", "persona-3": "side"}, 1)
 	step("Orca is gone", nil, nil, 1)
 
 	bots := []proto.OrcaBot{{BotID: "bot-1", Name: "mybot"}}
@@ -372,5 +386,31 @@ func TestBotStateOfStatus(t *testing.T) {
 		if got != tc.want || !got.Valid() {
 			t.Errorf("botStateOfStatus(%q) = %q (valid=%v), want %q", tc.status, got, got.Valid(), tc.want)
 		}
+	}
+}
+
+// Of what waits the roster says which chat it was raised in, as far as this computer knows it: its session when a list has it,
+// and its folder while it is open (#50712). Its card may be in the bot's Home Chat instead, whose title that is not.
+func TestBotRosterSaysWhereAQuestionIsFrom(t *testing.T) {
+	f := newRosterFake(t)
+	f.needs = map[string]any{"asks": 3}
+	item := func(id, chat string) map[string]any {
+		return map[string]any{"uid": id, "status": "needs_you", "chat": map[string]any{"id": chat, "title": "About " + id},
+			"question": map[string]any{"eventId": "e1", "gist": "Now?", "text": "Now?", "decisions": []any{}}}
+	}
+	f.items["asks"] = map[string]any{"counts": map[string]any{"needs_you": 3}, "items": []any{item("home", "asks-home"), item("elsewhere", "runs-home"), item("closed", "gone")}}
+	var r BotRoster
+	bots, _ := f.read(t, &r, map[string]string{"asks-home": "persona-asks"})
+	got := map[proto.OrcaRef]proto.OrcaBotWaiting{}
+	for _, w := range bots["asks"].Waiting {
+		got[w.ID] = proto.OrcaBotWaiting{ChatTitle: w.ChatTitle, SessionID: w.SessionID, RaisedIn: w.RaisedIn, RaisedFolder: w.RaisedFolder}
+	}
+	want := map[proto.OrcaRef]proto.OrcaBotWaiting{
+		"home/e1":      {ChatTitle: "About home", SessionID: "persona-asks", RaisedIn: "persona-asks", RaisedFolder: "/home/example/.orca/bots/asks"},
+		"elsewhere/e1": {ChatTitle: "About elsewhere", SessionID: "persona-asks", RaisedFolder: "/home/example/.orca/bots/runs"},
+		"closed/e1":    {ChatTitle: "About closed", SessionID: "persona-asks"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("what waits is from\n%+v\nwant\n%+v", got, want)
 	}
 }

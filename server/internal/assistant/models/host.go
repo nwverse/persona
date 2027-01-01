@@ -122,8 +122,6 @@ type Host interface {
 	StartEventWrite(write func())
 	// StoreInstalled is Service.storeInstalled.
 	StoreInstalled() bool
-	// SupervisionPickerLaunchers is Service.supervisionPickerLaunchers.
-	SupervisionPickerLaunchers(list []assistantwire.ConfiguredLauncher, unavailable []UnavailableLauncher, lang i18n.Lang) ([]assistantwire.ConfiguredLauncher, []UnavailableLauncher)
 	// TaskModelOn projects an inherited conversation binding onto the task's execution machine.
 	TaskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error)
 	// TaskTierCandidates is Service.taskTierCandidates.
@@ -187,6 +185,8 @@ type ConversationPolicyPort interface {
 	ModelPickChanged(ctx context.Context, sid string)
 	SwitchAllConversation(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
 	FollowAcrossAgents(ctx context.Context) bool
+	// ReportedModelsChanged republishes fleet sessions after a launcher's configured reported_model mapping changes.
+	ReportedModelsChanged(ctx context.Context, launcher string)
 }
 
 // WorkflowBudgetPort supplies the assistant's workflow-budget controller and resume wake callback wired alongside

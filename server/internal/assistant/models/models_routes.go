@@ -28,7 +28,7 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 	return p, err
 }
 
-func (c *Component) modelPurpose(ctx context.Context, p ModelPurpose, providers []ModelProvider) (ModelPurpose, modelEvaluation, error) {
+func (c *Component) modelPurpose(ctx context.Context, p ModelPurpose, providers []ModelProvider, pickerProviders ...ModelProvider) (ModelPurpose, modelEvaluation, error) {
 	stored, known := c.StoredLaunchersKnown(ctx)
 	if known {
 		ctx = WithManagedSnapshot(ctx, stored)
@@ -38,10 +38,10 @@ func (c *Component) modelPurpose(ctx context.Context, p ModelPurpose, providers 
 	if err != nil {
 		return p, resolution, err
 	}
-	return c.describeModelPurpose(ctx, p, providers, stored, resolution), resolution, nil
+	return c.describeModelPurpose(ctx, p, providers, stored, resolution, pickerProviders...), resolution, nil
 }
 
-func (c *Component) describeModelPurpose(ctx context.Context, p ModelPurpose, providers []ModelProvider, stored []StoredLauncher, resolution modelEvaluation) ModelPurpose {
+func (c *Component) describeModelPurpose(ctx context.Context, p ModelPurpose, providers []ModelProvider, stored []StoredLauncher, resolution modelEvaluation, pickerProviders ...ModelProvider) ModelPurpose {
 	id, recordID := p.ID, ModelRecordID(p)
 	p.Launch = p.LaunchForm()
 	r := resolution.record
@@ -56,6 +56,11 @@ func (c *Component) describeModelPurpose(ctx context.Context, p ModelPurpose, pr
 	p.Effective = resolution.effective
 	if p.CanDisable = assistantwire.PurposeCanDisable(id); p.CanDisable {
 		p.Disabled = c.PurposeDisabled(ctx, id)
+	}
+	// These sources passed the appropriate live machine picker, using capabilities not in the saved catalog.
+	catalogProviders := providers
+	if len(pickerProviders) > 0 {
+		providers = append(slices.Clone(providers), pickerProviders...)
 	}
 	p.InheritedFrom = inheritedLabel(c.RequestCtxLang(ctx), p, resolution, providers)
 	if modelCandidatePurpose(p) && !readOnly {
@@ -72,7 +77,10 @@ func (c *Component) describeModelPurpose(ctx context.Context, p ModelPurpose, pr
 		roomHere = c.roomLaunchers(ctx, p.MachineID, "", false)
 	}
 	p.Fields = []string{"provider", "model"}
-	p.ProviderIDs = c.purposeProviderIDs(p, providers, stored, roomHere)
+	p.ProviderIDs = c.purposeProviderIDs(p, catalogProviders, stored, roomHere)
+	for _, v := range pickerProviders {
+		p.ProviderIDs = append(p.ProviderIDs, v.ID)
+	}
 	var effectiveProvider ModelProvider
 	for _, v := range providers {
 		if v.ID == p.Effective.Provider && !c.registeredElsewhere(v, stored, p.MachineID) {
@@ -471,14 +479,49 @@ func (c *Component) ModelConfigRoutes() {
 		if tier := sv.WirePermissionTier(); tier != "" {
 			body["permission_tier"] = tier
 		}
+		addPermissionState(body, sv, c.RequestCtxLang(ctx))
 		apierr.WriteJSON(w, body)
 	})
 	detail := func(ctx context.Context, w http.ResponseWriter, r *http.Request) {
 		providers := c.ModelProviders(ctx)
+		inheritanceProviders := providers
 		p, err := c.ModelPurposeDef(ctx, r.PathValue("id"))
 		var evaluated modelEvaluation
+		var pickerProviders []ModelProvider
+		_, snapshotOnly := inheritanceSnapshotFrom(ctx)
 		if err == nil {
-			p, evaluated, err = c.modelPurpose(ctx, p, providers)
+			if r.Method == http.MethodGet && !snapshotOnly && assistantPickerFullRequest(r) {
+				switch p.ID {
+				case "assistant", PurposeMain:
+					pickerProviders = c.assistantRuntimePickerProviders(ctx, p.MachineID, providers)
+				case "agent.new":
+					for _, v := range c.agentNewRuntimeProviders(ctx, p.MachineID) {
+						if slices.ContainsFunc(providers, func(existing ModelProvider) bool {
+							return existing.ID == v.ID && (existing.Source != v.Source || existing.Agent != v.Agent)
+						}) {
+							continue
+						}
+						// Give clients a lookup machine without changing the global purpose binding.
+						if reader := c.runtimeAgentModelMachine(ctx, v); reader != "" {
+							v.Machines = []string{reader}
+							if !slices.ContainsFunc(providers, func(existing ModelProvider) bool { return existing.ID == v.ID }) {
+								v.RuntimeMachine = reader
+							}
+							pickerProviders = append(pickerProviders, v)
+						}
+					}
+				}
+				// Replace a legacy catalog row only when the exact runtime provider has live evidence. In
+				// particular, keep older/offline entries and Claude Desktop in the original compatibility path.
+				if len(pickerProviders) > 0 {
+					providers = slices.DeleteFunc(slices.Clone(providers), func(v ModelProvider) bool {
+						return RuntimeSource(v.Source) && slices.ContainsFunc(pickerProviders, func(live ModelProvider) bool {
+							return v.ID == live.ID && v.Source == live.Source && v.Agent == live.Agent
+						})
+					})
+				}
+			}
+			p, evaluated, err = c.modelPurpose(ctx, p, providers, pickerProviders...)
 		}
 		if err != nil {
 			status := http.StatusInternalServerError
@@ -489,7 +532,6 @@ func (c *Component) ModelConfigRoutes() {
 			return
 		}
 		if r.Method == http.MethodGet {
-			_, snapshotOnly := inheritanceSnapshotFrom(ctx)
 			if !snapshotOnly {
 				ctx = c.withInheritanceSnapshot(ctx)
 				// The legacy fields can open credentials or discover a task's launcher. The reset preview uses
@@ -500,17 +542,18 @@ func (c *Component) ModelConfigRoutes() {
 					return
 				}
 			}
-			p.Inheritance = c.purposeInheritance(ctx, p, evaluated, providers)
+			p.Inheritance = c.purposeInheritance(ctx, p, evaluated, inheritanceProviders)
 		}
 		sv := c.host.Settings(ctx)
 		body := map[string]any{
 			"purpose":                 p,
-			"providers":               c.shownProviders(ctx, providers),
+			"providers":               append(c.shownProviders(ctx, providers), pickerProviders...),
 			"default_permission_mode": sv.defaultPermissionMode,
 		}
 		if tier := sv.WirePermissionTier(); tier != "" {
 			body["permission_tier"] = tier
 		}
+		addPermissionState(body, sv, c.RequestCtxLang(ctx))
 		apierr.WriteJSON(w, body)
 	}
 	c.host.Handle("GET /api/v1/model-config/purposes/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -594,6 +637,14 @@ func (c *Component) ModelConfigRoutes() {
 		if err != nil {
 			apierr.Write(w, 400, err)
 			return
+		}
+		if in.RuntimeMachine != nil {
+			var reader string
+			if id != "agent.new" || in.Model == nil || b.Model == "" || json.Unmarshal(in.RuntimeMachine, &reader) != nil || strings.TrimSpace(reader) == "" {
+				apierr.Write(w, 400, i18n.Err("assistant-models.err_field_invalid"))
+				return
+			}
+			ctx = context.WithValue(ctx, agentRuntimeReaderKey{}, reader)
 		}
 		var candidates *CandidateSetting
 		if in.Candidates != nil {
@@ -717,6 +768,10 @@ func (c *Component) refuseModelEdit(ctx context.Context, w http.ResponseWriter, 
 		}
 	case b != (assistantwire.ModelBinding{}):
 		if err = c.ValidateModel(ctx, p, effective, providers); err != nil {
+			if errors.Is(err, errAgentRuntimeReaderChanged) {
+				apierr.Write(w, http.StatusConflict, err)
+				return assistantwire.ModelBinding{}, true
+			}
 			if errors.Is(err, errOrchestratorOverride) {
 				apierr.WriteCode(w, http.StatusBadRequest, proto.CodeOrchestratorOverrideUnsupported, err)
 				return assistantwire.ModelBinding{}, true
@@ -726,4 +781,18 @@ func (c *Component) refuseModelEdit(ctx context.Context, w http.ResponseWriter, 
 		}
 	}
 	return effective, false
+}
+
+// addPermissionState projects the single server-derived permission and orchestration state on model-config responses.
+func addPermissionState(body map[string]any, sv SettingsView, lang i18n.Lang) {
+	state := sv.PermissionState()
+	body["permission_tier_explicit"] = state.PermissionTierExplicit
+	body["effective_tier"] = state.EffectiveTier
+	body["legacy_mixed"] = state.LegacyMixed
+	body["reconciliation_required"] = state.ReconciliationRequired
+	body["legacy_agent_mode"] = state.LegacyAgentMode
+	body["assistant_policy"] = state.AssistantPolicy
+	if state.ReconciliationRequired {
+		body["permission_tier_migration_hint"] = i18n.T(lang, assistantwire.PermissionTierMigrationHintKey)
+	}
 }

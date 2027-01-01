@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/github/internal/connector"
+	"github.com/nwverse/persona-extensions/pluginkit"
 )
 
 const inboxFile = "inbox.json"
@@ -25,8 +26,11 @@ type inboxSnapshot struct {
 }
 
 type inboxCICheck struct {
-	PR      int       `json:"pr"`
-	Checked time.Time `json:"checked"`
+	PR           int       `json:"pr"`
+	Checked      time.Time `json:"checked"`
+	Repo         string    `json:"repo,omitempty"`
+	Branch       string    `json:"branch,omitempty"`
+	BillingOwner string    `json:"billing_owner,omitempty"`
 }
 
 // WithDataDir enables persistence for the inbox and message cursors. Set it before starting the connector.
@@ -100,8 +104,18 @@ func (c *Connector) restoreInboxLocked() bool {
 		}
 		if thing.Kind == "ci_failed" && thing.Done == "" {
 			check, found := saved.CI[thread]
+			if !found {
+				return true
+			}
+			if owner, isBilling := splitBillingThread(thread); isBilling {
+				if check.Repo == "" || check.Branch == "" {
+					return true
+				}
+				ci[thread] = &ciMeta{repo: check.Repo, branch: check.Branch, billingOwner: owner, checked: check.Checked}
+				continue
+			}
 			repo, branch, valid := splitCIThread(thread)
-			if !found || !valid {
+			if !valid {
 				return true
 			}
 			ci[thread] = &ciMeta{repo: repo, branch: branch, pr: check.PR, checked: check.Checked}
@@ -130,7 +144,13 @@ func (c *Connector) saveInboxLocked() {
 	}
 	for thread, m := range st.ci {
 		if t := st.things[thread]; t != nil && t.Done == "" {
-			saved.CI[thread] = inboxCICheck{PR: m.pr, Checked: m.checked}
+			saved.CI[thread] = inboxCICheck{
+				PR:           m.pr,
+				Checked:      m.checked,
+				Repo:         m.repo,
+				Branch:       m.branch,
+				BillingOwner: m.billingOwner,
+			}
 		}
 	}
 	if writeDataJSON(filepath.Join(c.dataDir, inboxFile), saved) == nil {
@@ -140,7 +160,7 @@ func (c *Connector) saveInboxLocked() {
 }
 
 func (st *inboxState) clear() {
-	st.things, st.seen, st.ci, st.repos = nil, nil, nil, nil
+	st.things, st.seen, st.ci, st.repos, st.billingAt, st.billingThreads = nil, nil, nil, nil, nil, nil
 	st.lastModified, st.loadedFor, st.loadedScope = "", "", ""
 	st.lastPoll, st.fullAt = time.Time{}, time.Time{}
 	st.restored, st.dirty = false, false
@@ -156,20 +176,5 @@ func writeDataJSON(path string, value any) error {
 	if err = os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	defer tmp.Close()
-	if _, err = tmp.Write(data); err != nil {
-		return err
-	}
-	if err = tmp.Sync(); err != nil {
-		return err
-	}
-	if err = tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return pluginkit.WriteFileAtomic(path, data, 0o600)
 }

@@ -11,37 +11,20 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// TestRecordingC7StandaloneHandoffAndMetadataOnly pins the Wave C7 state (Tracking #36339):
-// the recording standard extension is enabled by default with controlled official marketplace
-// handoff enabled, while the legacy internal/modules/recording and internal/recordinghost
-// packages are retired and recordingMetadata preserves the module.recording feature flag.
+// TestRecordingMetadataRetainedAfterStandardRetirement pins the post-#51770 state:
+// the duplicate bundled server/extensions/recording program is retired while
+// recordingMetadata continues announcing the module.recording feature flag and
+// retired_manifests/recording.json remains registered for upgrade takeover.
 func TestRecordingC5eHandoffSealedAndLegacyRollbackLinked(t *testing.T) {
 	set := moduleswitch.Set{} // zero set: every linked module on
 
-	var desc builtinext.StandardExtension
-	found := false
 	for _, candidate := range builtinext.StandardExtensions(set) {
 		if candidate.Subcommand == "recording" {
-			desc = candidate
-			found = true
-			break
+			t.Fatal("retired bundled recording standard extension must not be registered")
 		}
 	}
-	if !found {
-		t.Fatal("recording standard extension is not registered in the full build")
-	}
-	if !desc.EnabledByDefault {
-		t.Error("recording standard extension must be EnabledByDefault=true")
-	}
-	if desc.DisableBuiltinHandoff {
-		t.Error("recording must enable explicit built-in handoff in Wave C6/C7")
-	}
-	if !desc.AutoHandoff {
-		t.Error("recording must opt into controlled AutoHandoff in Wave C6/C7")
-	}
-
-	if !meetingbook.RecordingInBuild(set) {
-		t.Fatal("meetingbook.RecordingInBuild is false in the full build")
+	if meetingbook.RecordingCompiled() {
+		t.Fatal("meetingbook.RecordingCompiled must be false after bundled recording retirement")
 	}
 	ids := make([]string, 0, len(Builtin()))
 	for _, m := range Builtin() {

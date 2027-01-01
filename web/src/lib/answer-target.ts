@@ -34,11 +34,19 @@ export function isNativeAsyncQuestion(
 export function interactionCanAnswer(ix: AnswerTarget, session: Session | undefined): boolean {
   if (ix.terminal_only || ix.question_source_unavailable) return false;
   const native = isNativeAsyncQuestion(ix, session);
-  if (native && (session?.is_subagent || session?.parent_thread_id || session?.source_kind === "identity_conflict")) return false;
+  if (native && (session?.parent_thread_id || session?.source_kind === "identity_conflict")) return false;
+  // A spawned agent has its own session. Desktop child threads remain under their parent's control.
+  const matches = ix.machine_id === session?.machine_id && ix.session_id === session?.session_id;
+  if (native && session?.is_subagent && (session.subagent_origin !== "spawned" || !matches)) return false;
   if (ix.session_id === "" || sessionCan(session, "approve")) return true;
   return Boolean(session?.capabilities?.answer_questions && sessionCan(session, "send")
-    && ix.machine_id === session.machine_id && ix.session_id === session.session_id
-    && native && ix.questions?.length);
+    && matches && native && ix.questions?.length);
+}
+
+/** A dialog only its terminal answers (Codex's hook review): this page can still leave it to the computer, which takes
+ *  the card away and presses no key. Not a card another app answers (`answer_in`): that app ends it. */
+export function handsBackOnly(ix: Partial<Pick<Interaction, "kind" | "terminal_only" | "answer_in">>): boolean {
+  return ix.kind === "screen" && Boolean(ix.terminal_only) && !ix.answer_in;
 }
 
 /** Why this page can't answer a card (#7497), as iOS (#6868) and Android (`approvalBlockedReason`) say it: null when it

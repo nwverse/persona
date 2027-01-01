@@ -19,7 +19,7 @@ func SessionEngineAgent(row Session) string {
 func AssistantEngineKind(identity string) string {
 	kind, path, hasPath := strings.Cut(identity, "|")
 	switch kind {
-	case "claude", "codex", "agy", "pi", "opencode", "omp", "dsh", "grok", "gemini", "qwen", "kimi", "droid", "cursor", "traex":
+	case "claude", "codex", "agy", "pi", "opencode", "omp", "dsh", "grok", "gemini", "qwen", "kimi", "droid", "cursor", "traex", "kiro":
 	default:
 		return ""
 	}
@@ -60,3 +60,10 @@ func AssistantExecutionIdentity(kind, source, instance, launcher string) string 
 	}
 	return identity
 }
+
+// WorkspaceStartMode identifies the negotiated first-segment contract.
+type WorkspaceStartMode string
+
+// WorkspaceEmptyPrepare is opt-in on both the check and preparation reply.
+// Older nodes only advertise prepare, which does not guarantee delayed MCP.
+const WorkspaceEmptyPrepare = "empty_prepare_v1"

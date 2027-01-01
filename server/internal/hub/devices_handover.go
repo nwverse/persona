@@ -54,7 +54,7 @@ func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 			}
 		}
 	}
-	out.AutoUpdateNodes = h.upd.nodesEnabled() && h.upd.isConfirmed() && !h.drQuarantined()
+	out.AutoUpdateNodes = h.upd.nodesEnabled() && h.upd.IsConfirmed() && !h.admin.dr.Quarantined()
 	for _, mc := range h.cfgEntries() {
 		if h.entryOwner(mc.ID) != id {
 			continue
@@ -71,7 +71,7 @@ func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 	}
 	out.NodePackagesURL, out.NodePackagesProxy = managerPackageSource(h, id)
 	if h.upd != nil {
-		target, hold := h.upd.confirmedDevelopment()
+		target, hold := h.upd.ConfirmedDevelopment()
 		if id != assistantwire.AssistantID {
 			var err error
 			out.ManagerFromGeneration, err = managerPredecessor()
@@ -83,7 +83,7 @@ func (h *Hub) devicesConfigFor(id string) devicewire.Config {
 			}
 		}
 		if !hold && h.managerCan(id, devicewire.PublishedPackagesCapability) {
-			out.PublishedTarget = h.upd.publishedBuild()
+			out.PublishedTarget = h.upd.PublishedBuild()
 		}
 		if target != nil && id != assistantwire.AssistantID {
 			if h.managerCan(id, devicewire.DevelopmentPackagesCapability) {
@@ -164,17 +164,17 @@ func (h *Hub) nodePackages() (url, proxy string) {
 func (h *Hub) devicesMesh() *devicewire.Mesh {
 	running, settle := h.peerComponent().SettleStatus(meshSettle)
 	if !running {
-		if h.drQuarantined() {
+		if h.admin.dr.Quarantined() {
 			return &devicewire.Mesh{Member: true, Hubs: map[string]devicewire.MeshHub{}}
 		}
 		return nil
 	}
-	out := &devicewire.Mesh{Member: h.isMember() || h.drQuarantined(), SettleUntil: settle, Hubs: map[string]devicewire.MeshHub{}}
+	out := &devicewire.Mesh{Member: h.peerComponent().IsMember() || h.admin.dr.Quarantined(), SettleUntil: settle, Hubs: map[string]devicewire.MeshHub{}}
 	if h.cfg != nil {
 		out.PathSwitchMS = h.cfg.Mesh.pathSwitch().Milliseconds()
 	}
 	if out.Member {
-		out.CenterName = h.hubNameOf(h.centerID())
+		out.CenterName = h.hubNameOf(h.peerComponent().CenterID())
 	}
 	v := h.topologyView()
 	if v != nil {
@@ -186,7 +186,7 @@ func (h *Hub) devicesMesh() *devicewire.Mesh {
 		}
 	}
 	if !out.Member {
-		for _, r := range h.memberRecords() {
+		for _, r := range h.peerComponent().MemberRecords() {
 			mr := devicewire.MemberRecord{HubID: r.HubID}
 			for _, rm := range r.Machines {
 				cfg, _ := json.Marshal(rm.Cfg)
@@ -292,7 +292,7 @@ func (h *Hub) queueDevicesConfig(checkNodes bool) {
 		d.nodeUpdateDue = false
 		d.mu.Unlock()
 		h.pushDevicesConfigNow()
-		if checkNodes && h.upd.nodesEnabled() && h.upd.isConfirmed() && !h.drQuarantined() {
+		if checkNodes && h.upd.nodesEnabled() && h.upd.IsConfirmed() && !h.admin.dr.Quarantined() {
 			h.updateNodes(context.Background())
 		}
 	})
@@ -384,7 +384,7 @@ func (h *Hub) addMachineLive(mc MachineConfig) {
 	h.setLeaving(mc.ID, false) // added again after a reject (machine_trust.go)
 	h.logf("[%s] added (%s): the manager connects it", mc.ID, kindOf(mc))
 	h.devicesConfigChanged()
-	h.meshTouch()
+	h.peerComponent().MeshTouch()
 }
 
 // removeMachineLive takes a hub.json entry out of what the manager connects: it lets the computer go now. A hub that
@@ -410,7 +410,7 @@ func (h *Hub) removeMachineLive(id string) {
 	h.forgetMachineOwner(context.Background(), id) // added again, it starts at the carrier
 	h.forgetMachineEntry(id)
 	h.devicesConfigChanged()
-	h.meshTouch()
+	h.peerComponent().MeshTouch()
 }
 
 // addedLive is the entries added while the hub runs (pendingRestart).
@@ -465,10 +465,4 @@ func (h *Hub) linkPingTimes() (every, timeout time.Duration, set bool) {
 		}
 	}
 	return link.PingEvery, link.PingTimeout, false
-}
-
-// memberRecords are the records of the hubs whose computers the center reaches through them: the other hubs that
-// take this hub for their center, not seen for too long excluded.
-func (h *Hub) memberRecords() []*hubRecord {
-	return h.peerComponent().MemberRecords()
 }

@@ -5,6 +5,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"github.com/nwverse/persona/server/internal/proto"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -36,19 +39,20 @@ func TestLiveReadonlyCodexTaskToolsAndProjectDenial(t *testing.T) {
 	if err := os.Mkdir(knownHome, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	n.codices = newCodexRegistry()
-	n.codices.byPane = map[string]string{"w:p1": knownHome}
-	n.codices.threads[public] = codexSource{thread: thread, home: knownHome}
+	resetCodexPool(n)
+	n.codexPool.BindPane("w:p1", knownHome)
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: n.codexHome(), Homes: []string{knownHome}})
+	public = n.codexPool.Register(knownHome, thread, "")
+	if public == "" {
+		t.Fatal("unregistered test thread")
+	}
 	var tokenQueries atomic.Int32
 	originalTokenQuery := readonlyPeerRestrictedSIDs
 	t.Cleanup(func() { readonlyPeerRestrictedSIDs = originalTokenQuery })
 	readonlyPeerRestrictedSIDs = func(pid int) ([]string, error) {
 		tokenQueries.Add(1)
-		n.codices.mu.Lock()
-		roots := n.codices.byPanePID
-		starts := n.codices.byPanePIDStart
-		t.Logf("sandbox peer pid=%d lineage=%v roots=%v starts=%v", pid, readonlyProcessLineage(pid), roots, starts)
-		n.codices.mu.Unlock()
+		root, start := n.codexPool.PaneProcess("w:p1")
+		t.Logf("sandbox peer pid=%d lineage=%v root=%v start=%v", pid, readonlyProcessLineage(pid), root, start)
 		return originalTokenQuery(pid)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -125,7 +129,7 @@ Write-Output 'PROJECT_CREATE_MODIFY_DELETE_RENAME_MKDIR_DENIED'
 	args = append(args, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...)
 	// sandbox resolves the same profile explicitly rather than a model turn.
 	args = args[:len(args)-2] // --ask-for-approval belongs to the TUI, not sandbox.
-	args = append(args, "-c", `windows.sandbox="elevated"`, "-P", codexReadOnlyNetworkProfile,
+	args = append(args, "-c", `windows.sandbox="elevated"`, "-P", codex.ReadOnlyNetworkProfile,
 		"-C", project, filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
 		"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script)
 	run := func() {
@@ -133,7 +137,7 @@ Write-Output 'PROJECT_CREATE_MODIFY_DELETE_RENAME_MKDIR_DENIED'
 		callCtx, stop := context.WithTimeout(ctx, 45*time.Second)
 		defer stop()
 		cmd := exec.CommandContext(callCtx, codex, args...)
-		cmd.Env = append(withoutEnv(os.Environ(), []string{"CODEX_HOME", "CODEX_THREAD_ID", "PERSONA_HOME", "HERDR_PANE_ID", "HERDR_PANE", "HERDR_SESSION", "HC_TERMINAL_ID", "TERN_PANE", "TMUX_PANE", "ORCA_AGENT_PANE"}),
+		cmd.Env = append(modelswitch.WithoutEnv(os.Environ(), []string{"CODEX_HOME", "CODEX_THREAD_ID", "PERSONA_HOME", "HERDR_PANE_ID", "HERDR_PANE", "HERDR_SESSION", "HC_TERMINAL_ID", "TERN_PANE", "TMUX_PANE", "ORCA_AGENT_PANE"}),
 			"CODEX_HOME="+capHome, "CODEX_THREAD_ID="+thread, "PERSONA_HOME="+dir, "PERSONA_CLI_BIN="+cli)
 		var output bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &output, &output
@@ -141,12 +145,9 @@ Write-Output 'PROJECT_CREATE_MODIFY_DELETE_RENAME_MKDIR_DENIED'
 		if err != nil {
 			t.Fatal(err)
 		}
-		n.codices.mu.Lock()
-		n.codices.byPanePID = map[string]int{"w:p1": cmd.Process.Pid}
-		n.codices.byPanePIDStart = map[string]string{"w:p1": procStartMarkOf(cmd.Process.Pid)}
-		n.codices.mu.Unlock()
+		fixturePaneProcess(n, knownHome, "w:p1", cmd.Process.Pid, procStartMarkOf(cmd.Process.Pid))
 		n.mu.Lock()
-		n.panes = map[string]string{"w:p1": public}
+		n.panes = boundPanes(map[string]string{"w:p1": public})
 		n.mu.Unlock()
 		err = cmd.Wait()
 		out := output.Bytes()
@@ -204,7 +205,7 @@ Write-Output 'OFFLINE_COORDINATION_DENIED'
 	offlineCtx, stopOffline := context.WithTimeout(t.Context(), 45*time.Second)
 	defer stopOffline()
 	offline := exec.CommandContext(offlineCtx, codex, args...)
-	offline.Env = append(withoutEnv(os.Environ(), []string{"CODEX_HOME", "CODEX_THREAD_ID", "PERSONA_HOME", "HERDR_PANE_ID", "HERDR_PANE", "HERDR_SESSION", "HC_TERMINAL_ID", "TERN_PANE", "TMUX_PANE", "ORCA_AGENT_PANE"}), "CODEX_HOME="+capHome, "CODEX_THREAD_ID="+thread, "PERSONA_HOME="+dir, "PERSONA_CLI_BIN="+cli)
+	offline.Env = append(modelswitch.WithoutEnv(os.Environ(), []string{"CODEX_HOME", "CODEX_THREAD_ID", "PERSONA_HOME", "HERDR_PANE_ID", "HERDR_PANE", "HERDR_SESSION", "HC_TERMINAL_ID", "TERN_PANE", "TMUX_PANE", "ORCA_AGENT_PANE"}), "CODEX_HOME="+capHome, "CODEX_THREAD_ID="+thread, "PERSONA_HOME="+dir, "PERSONA_CLI_BIN="+cli)
 	offlineOutput, offlineErr := offline.CombinedOutput()
 	t.Logf("real Codex sandbox offline: %s", offlineOutput)
 	if offlineErr != nil || !strings.Contains(string(offlineOutput), "OFFLINE_COORDINATION_DENIED") || tokenQueries.Load() <= beforeQueries {

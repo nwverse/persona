@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { hubServes, moduleFeature } from "../../core/module-host";
 import { t } from "../../i18n";
-import { api, credentialOwner, enc, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
+import { api, credentialOwner, enc, getToken, subscribeCredentialOwner } from "../../lib/api";
 import type { HubConnector } from "../../lib/connectors";
 import type { KBDetailResponse, KBList } from "../../lib/kb";
 import {
@@ -22,12 +22,15 @@ import {
   type SelectionSources,
 } from "../../lib/kb-selection";
 import { defaultManager, MANAGER_HEADER, messageManager } from "../../lib/manager-choice";
+import { hubHasExt } from "../../lib/extension-api";
 import { navigate } from "../../lib/router";
+import { integrationHref } from "../../lib/settings-href";
 import { onHubEvent, useStore } from "../../lib/store";
-import { Button, Loading, toast } from "../../ui/atoms";
+import { Button, Loading } from "../../ui/atoms";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { SourceRuleOverrides } from "../settings/KnowledgeSourceOverrides";
 import { Group, Row, RowFailed, settingsInputClass, Switch } from "../settings/SettingsParts";
+import { plainErrorText } from "./plain-error-text";
 
 const text = (key: string, values?: Record<string, string | number>) => t(`settings-knowledge.${key}`, values);
 
@@ -37,7 +40,7 @@ export function KnowledgePage({ manager }: { manager?: string }) {
     <ConfigurationManager manager={manager}>
       {(target) => (
         <>
-          <KnowledgeTopicsCard key={`topics/${owner}/${target}`} manager={target} />
+          <KnowledgeTopicsCard key={`topics/${owner}/${target}`} />
           <KnowledgeSelectionV2 key={`${owner}/${target}`} manager={target} owner={owner} />
         </>
       )}
@@ -45,52 +48,9 @@ export function KnowledgePage({ manager }: { manager?: string }) {
   );
 }
 
-function KnowledgeTopicsCard({ manager }: { manager: string }) {
-  const [on, setOn] = useState<boolean | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const headers = { [MANAGER_HEADER]: manager };
-
-  useEffect(() => {
-    const ac = new AbortController();
-    api<{ kb_topics?: boolean }>("/assistant", { headers, signal: ac.signal }).then(
-      (r) => setOn(r.kb_topics ?? true),
-      (e) => !ac.signal.aborted && setError(errorText(e)),
-    );
-    return () => ac.abort();
-    // Wrapper remounts when manager changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const change = async (next: boolean) => {
-    setBusy(true);
-    setOn(next);
-    try {
-      const r = await api<{ kb_topics?: boolean }>("/assistant", { method: "PUT", json: { kb_topics: next }, headers });
-      setOn(r.kb_topics ?? next);
-    } catch (e) {
-      setOn(!next);
-      toast(t("settings-knowledgetopics.save_failed", { error: errorText(e) }), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-
+function KnowledgeTopicsCard() {
   return (
     <Group title={text("topics_title")} anchor="knowledge-topics">
-      <Row
-        anchor="knowledge-topics-switch"
-        label={text("topics_switch")}
-        hint={error ? t("settings-knowledgetopics.load_failed", { error }) : t("settings-v2.knowledge_topics_hint")}
-        wrapHint
-      >
-        <Switch
-          on={on ?? true}
-          onChange={(v) => void change(v)}
-          disabled={on === null || busy}
-          label={text("topics_switch")}
-        />
-      </Row>
       <Row
         anchor="knowledge-map"
         label={t("settings-knowledgetopics.open_map")}
@@ -143,7 +103,7 @@ function KnowledgeSelectionV2({ manager, owner }: { manager: string; owner: stri
   async function load() {
     const epoch = ++readEpoch.current;
     setLoading(true);
-    setError("");
+    // Keep the previous error row mounted while a retry is in flight; the row's Retry button shows busy.
     setPicker(null);
     try {
       const next = await request<unknown>("/kb/selection");
@@ -153,8 +113,9 @@ function KnowledgeSelectionV2({ manager, owner }: { manager: string; owner: stri
       setSaved(JSON.stringify(next));
       setStale(false);
       setNotice("");
+      setError("");
     } catch (e) {
-      if (current() && epoch === readEpoch.current) setError(errorText(e));
+      if (current() && epoch === readEpoch.current) setError(plainErrorText(e));
     } finally {
       if (current() && epoch === readEpoch.current) setLoading(false);
     }
@@ -223,7 +184,7 @@ function KnowledgeSelectionV2({ manager, owner }: { manager: string; owner: stri
         }
       }
     } catch (e) {
-      if (current()) setError(errorText(e));
+      if (current()) setError(plainErrorText(e));
     } finally {
       if (current()) {
         setSaving(false);
@@ -245,14 +206,14 @@ function KnowledgeSelectionV2({ manager, owner }: { manager: string; owner: stri
 
   return (
     <form ref={form} onSubmit={(e) => { e.preventDefault(); void save(); }} aria-label={text("title")}>
-      {loading && (
+      {loading && selection === null && !error && (
         <div className="mb-6">
           <Loading />
         </div>
       )}
       {error && (
         <Group toc={false}>
-          <RowFailed text={error} retry={text("reload")} onRetry={() => void load()} />
+          <RowFailed text={error} retry={text("reload")} busy={loading} onRetry={() => void load()} />
         </Group>
       )}
       {stale && (
@@ -596,7 +557,7 @@ function ItemPicker({
           setAdvertised(isSelectionSources(sourcesData) ? sourcesData : null);
         })
         .catch((e) => {
-          if (live && current()) setError(errorText(e));
+          if (live && current()) setError(plainErrorText(e));
         })
         .finally(() => {
           if (live && current()) setBusy(false);
@@ -608,7 +569,7 @@ function ItemPicker({
           setDocs(data.items ?? []);
         })
         .catch((e) => {
-          if (live && current()) setError(errorText(e));
+          if (live && current()) setError(plainErrorText(e));
         })
         .finally(() => {
           if (live && current()) setBusy(false);
@@ -622,7 +583,10 @@ function ItemPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const canInstallMarket = useStore((s) => hubHasExt(s.features, "manager"));
   const sourceList = selectChatSources(sources, manager, defaultManager(), advertised);
+  const historyUnavailable = kind === "chat" && advertised !== null && !advertised.available && advertised.reason === "history_unavailable";
+  const openHistoryInstall = () => navigate(integrationHref({ kind: "extension", id: "knowledge-history" }, manager !== defaultManager() ? manager : undefined));
 
   async function chats(id: string) {
     setSource(id);
@@ -645,7 +609,7 @@ function ItemPicker({
           .map((c) => ({ source: c.source, kind: "chat", id: c.id, name: c.name, read: true, store: false, days: null })),
       );
     } catch (e) {
-      if (seq === epoch.current && current()) setError(errorText(e));
+      if (seq === epoch.current && current()) setError(plainErrorText(e));
     } finally {
       if (seq === epoch.current && current()) setBusy(false);
     }
@@ -664,7 +628,7 @@ function ItemPicker({
       }
       onAdd({ source: meta.source, kind: "doc", id: meta.id, name, read: true, store: false, days: null });
     } catch (e) {
-      if (seq === epoch.current && current()) setError(errorText(e));
+      if (seq === epoch.current && current()) setError(plainErrorText(e));
     } finally {
       if (seq === epoch.current && current()) setBusy(false);
     }
@@ -711,7 +675,15 @@ function ItemPicker({
         </p>
       )}
       {cached && <p className="mt-2 text-submeta text-ink-3">{text("cached")}</p>}
-      {!busy && !error && kind === "chat" && sourceList.length === 0 && (
+      {!busy && !error && historyUnavailable && canInstallMarket && (
+        <div className="mt-2 flex flex-wrap items-center gap-2" data-testid="knowledge-history-missing">
+          <p className="text-submeta text-ink-3">{text("history_extension_missing")}</p>
+          <Button size="sm" tone="secondary" onClick={openHistoryInstall} testId="knowledge-history-install">
+            {text("install_history_extension")}
+          </Button>
+        </div>
+      )}
+      {!busy && !error && kind === "chat" && !(historyUnavailable && canInstallMarket) && sourceList.length === 0 && (
         <p className="mt-2 text-submeta text-ink-3">{text("no_sources")}</p>
       )}
       {!busy && (

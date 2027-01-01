@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
@@ -47,16 +46,23 @@ type triageOut struct {
 // triageTurnModel settles a structured closeout before asking the model about plain-text replies. An unrecognized
 // model phase leaves the work state unsure. A true same means the model recognized the previously approved wait.
 func (s *Service) triageTurnModel(ctx context.Context, v *workView, machine string, c proto.Session) (w *proto.WorkState, same bool, err error) {
-	ask, reply := s.triageRead(ctx, machine, c)
+	ask, reply, items := s.triageRead(ctx, machine, c)
 	if reply == "" {
 		reply = turnread.ReplyText(c.LastText, false)
 	}
+	if reply != "" {
+		if co, artifacts, ok := closeout.Parse(reply); ok {
+			s.checkCloseout(ctx, &co, artifacts)
+			return closeoutWork(co, artifacts, s.lang(ctx)), false, nil
+		}
+	}
+	if rep, ok := s.currentTurnSupervisorWork(machine, c.SessionID); ok && (rep.Phase != proto.WorkBlocked || !turnread.SupersededBlockingReport(items)) {
+		s.checkCloseout(ctx, rep.Closeout, rep.Artifacts)
+		rep.By = workByRule
+		return &rep, false, nil
+	}
 	if reply == "" {
 		return &proto.WorkState{}, false, nil
-	}
-	if co, artifacts, ok := closeout.Parse(reply); ok {
-		s.checkCloseout(ctx, &co, artifacts)
-		return closeoutWork(co, artifacts, s.lang(ctx)), false, nil
 	}
 	others, byShort := triageOthers(machine, c.SessionID, v.sessions(machine))
 	name := machine
@@ -151,63 +157,18 @@ func (s *Service) projectsFor(ctx context.Context, machine, session, cwd string)
 }
 
 // triageWork turns the model's answer into a work state, keeping only what it may say.
-// The texts the hub fills in itself are in lang (the user's).
 func triageWork(out triageOut, others map[string]proto.WorkAgent, now time.Time, lang i18n.Lang) *proto.WorkState {
-	w := &proto.WorkState{Line: clip(oneLine(out.Line), 60)}
-	for _, a := range first(out.Artifacts, 5) {
-		kind := proto.WorkArtifactKind(strings.ToLower(strings.TrimSpace(string(a.Kind))))
-		if slices.Contains([]proto.WorkArtifactKind{proto.WorkArtifactPR, proto.WorkArtifactCommit, proto.WorkArtifactDoc,
-			proto.WorkArtifactBuild, proto.WorkArtifactURL, "file"}, kind) && strings.TrimSpace(a.Ref) != "" {
-			w.Artifacts = append(w.Artifacts, proto.WorkArtifact{Kind: kind, Ref: clip(strings.TrimSpace(a.Ref), 300)})
-		}
-	}
-	switch proto.WorkPhase(strings.ToLower(strings.TrimSpace(out.Phase))) {
-	case proto.WorkDone:
-		w.Phase = proto.WorkDone
-		if w.Line == "" {
-			w.Line = i18n.T(lang, "assistant-agents_triage.done")
-		}
-		return w
-	case proto.WorkBlocked:
-		w.Phase = proto.WorkBlocked
-	default:
-		return &proto.WorkState{} // unsure, or made up
-	}
-	w.On = strings.ToLower(strings.TrimSpace(out.On))
+	var waitWhat, waitThen, waitAgent, linkURL string
+	var waitMinutes, linkMinutes int
+	var waitRisky bool
 	if wt := out.Wait; wt != nil {
-		w.Wait, w.Then, w.Every = clip(oneLine(wt.What), 80), clip(oneLine(wt.Then), 80), wt.CheckMinutes
-		if a, ok := others[strings.TrimSpace(wt.Agent)]; ok && w.On == proto.WaitAgent {
-			w.Agent = &a
-		}
-		if wt.Risky {
-			w.On = proto.WaitUser // never a wait the manager ends itself (docs/assistant/agent-work.md "Safety boundary")
-		}
+		waitWhat, waitThen, waitMinutes, waitAgent, waitRisky = wt.What, wt.Then, wt.CheckMinutes, wt.Agent, wt.Risky
 	}
-	switch w.On {
-	case proto.WaitAgent:
-		if w.Agent == nil {
-			w.On = proto.WaitExternal // it named no agent we know: check back on a timer
-		}
-	case proto.WaitExternal, proto.WaitUser:
-	default:
-		w.On = proto.WaitUser
+	hasLink := out.Link != nil && httpsLink(out.Link.URL)
+	if hasLink {
+		linkURL, linkMinutes = out.Link.URL, out.Link.Minutes
 	}
-	if (w.On == proto.WaitExternal || w.On == proto.WaitAgent) && w.Wait == "" {
-		w.Wait = w.Line
-	}
-	if w.On == proto.WaitUser {
-		if l := out.Link; l != nil && httpsLink(l.URL) {
-			w.Link = &proto.WorkLink{URL: strings.TrimSpace(l.URL)}
-			if l.Minutes > 0 && l.Minutes <= 24*60 {
-				at := now.Add(time.Duration(l.Minutes) * time.Minute).UTC()
-				w.Link.ExpiresAt = at
-			}
-		}
-	}
-	if w.Line == "" {
-		w.Line = i18n.T(lang, "assistant-agents_triage.waiting_for_you")
-	}
-	return w
+	return closeout.TriageWork(out.Phase, out.On, out.Line, out.Artifacts, out.Wait != nil, waitWhat, waitThen, waitMinutes, waitAgent, waitRisky, hasLink, linkURL, linkMinutes, others, now, lang)
 }
 
 // triageOthers are the agents working on machine besides sid (what it may wait for), by short id.
@@ -229,24 +190,21 @@ func triageOthers(machine, sid string, list []proto.Session) ([]prompts.AgentTri
 	return out, by
 }
 
-// triageRead is the latest turn of machine's session c as the triage model is given it: read once per turn. A turn
-// whose model call failed is tried again (backfillWork, every workRetryTriage while it stays unread), and the retry
-// takes what the attempt before read (triedTurn) instead of asking the node again. A turn the session's runtime will
-// not read without starting the agent (not_loaded: Paseo would relaunch the provider of an agent it let go, #8132)
-// counts as read with nothing in it: the row's last words stand in for the reply, and the retries ask nothing either.
-// A read that failed otherwise (the node away) is tried again by the next attempt.
-func (s *Service) triageRead(ctx context.Context, machine string, c proto.Session) (ask, reply string) {
+// triageRead reuses the same turn's transcript across model retries, even after the user reads the session.
+// Cache not_loaded as an empty read so a retry cannot relaunch the provider (#8132). The row's last words
+// stand in for the reply. Other read errors leave the transcript retryable.
+func (s *Service) triageRead(ctx context.Context, machine string, c proto.Session) (ask, reply string, items []proto.Item) {
 	k := [2]string{machine, c.SessionID}
 	s.work.mu.Lock()
 	t, ok := s.work.tried[k]
 	s.work.mu.Unlock()
 	if ok && t.read != nil && sameTurn(c, t.turn) {
-		return t.read.ask, t.read.reply
+		return t.read.ask, t.read.reply, t.read.items
 	}
 	ask, reply, items, err := turnread.Last(ctx, s, machine, c.SessionID)
 	var re *rpc.Error
 	if err != nil && !(errors.As(err, &re) && re.Code == proto.CodeNotLoaded) {
-		return "", ""
+		return "", "", nil
 	}
 	s.work.mu.Lock()
 	if t, ok := s.work.tried[k]; ok && sameTurn(c, t.turn) {
@@ -254,7 +212,7 @@ func (s *Service) triageRead(ctx context.Context, machine string, c proto.Sessio
 		s.work.tried[k] = t
 	}
 	s.work.mu.Unlock()
-	return ask, reply
+	return ask, reply, items
 }
 
 func first[T any](s []T, n int) []T {

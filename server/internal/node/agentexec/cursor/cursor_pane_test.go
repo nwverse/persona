@@ -10,6 +10,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
+	"pgregory.net/rapid"
 )
 
 const (
@@ -126,7 +128,7 @@ func TestCursorPaneGuessMustBeUnique(t *testing.T) {
 	}
 
 	// The pane's title now matches the new one: linked.
-	store.ClearGuess(testPaneID)
+	store.clearGuess(testPaneID)
 	if native, got, ok := resolvePaneLink(&store, home, testPaneID, "Project Review Assistant", testPaneCwd); !ok || native != testPaneConv || got != path {
 		t.Fatalf("guess = %q %q %v", native, got, ok)
 	}
@@ -134,7 +136,7 @@ func TestCursorPaneGuessMustBeUnique(t *testing.T) {
 	// A second fitting conversation makes it ambiguous: none.
 	const third = "77777777-7777-4777-8777-777777777777"
 	writeTestPaneChat(t, root, testPaneCwd, third, "Project Review Assistant", launched.Add(2*time.Second), testCursorLine("user", "twin"))
-	store.ClearGuess(testPaneID)
+	store.clearGuess(testPaneID)
 	if native, _, ok := resolvePaneLink(&store, home, testPaneID, "Project Review Assistant", testPaneCwd); ok {
 		t.Fatalf("guessed %q among two candidates", native)
 	}
@@ -267,6 +269,136 @@ func TestCursorHookSanitizeForeignPathsAndCommand(t *testing.T) {
 	}
 }
 
+func TestSanitizeHookTranscriptPathCaseAndBasename(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PERSONA_CURSOR_HOME", "")
+
+	upperConv := strings.ToUpper(testPaneConv)
+	validLower := filepath.Join(home, ".cursor", "projects", "work", "agent-transcripts", testPaneConv, testPaneConv+".jsonl")
+	validUpper := filepath.Join(home, ".cursor", "projects", "work", "agent-transcripts", upperConv, upperConv+".JSONL")
+	if got := SanitizeHookTranscriptPath(home, upperConv, validLower); got != validLower {
+		t.Fatalf("mixed-case conv rejected valid lower path: got %q, want %q", got, validLower)
+	}
+	if got := SanitizeHookTranscriptPath(home, testPaneConv, validUpper); got != validUpper {
+		t.Fatalf("lower conv rejected valid upper path: got %q, want %q", got, validUpper)
+	}
+
+	prefixCollision := filepath.Join(home, ".cursor", "projects", "work", "agent-transcripts", "other-"+testPaneConv+".jsonl")
+	if got := SanitizeHookTranscriptPath(home, testPaneConv, prefixCollision); got != "" {
+		t.Fatalf("basename prefix collision accepted: %q", got)
+	}
+	if got := SanitizeHookTranscriptPath(home, "", filepath.Join(home, ".cursor", "anything.jsonl")); got != "" {
+		t.Fatalf("empty conv accepted path: %q", got)
+	}
+	if got := SanitizeHookTranscriptPath(home, "sub/"+testPaneConv, validLower); got != "" {
+		t.Fatalf("conv with path separator accepted: %q", got)
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		conv := rapid.StringMatching(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`).Draw(rt, "conv")
+		prefix := rapid.StringMatching(`[a-z]{1,6}-`).Draw(rt, "prefix")
+		exact := filepath.Join(home, ".cursor", "projects", "p", strings.ToLower(conv)+".jsonl")
+		if got := SanitizeHookTranscriptPath(home, conv, exact); got != exact {
+			rt.Fatalf("exact case-variant path rejected: conv=%q path=%q", conv, exact)
+		}
+		colliding := filepath.Join(home, ".cursor", "projects", "p", prefix+strings.ToLower(conv)+".jsonl")
+		if got := SanitizeHookTranscriptPath(home, conv, colliding); got != "" {
+			rt.Fatalf("prefixed basename accepted: conv=%q path=%q", conv, colliding)
+		}
+	})
+}
+
+func TestReadTranscriptEndedCRLFAndShrunkFile(t *testing.T) {
+	dir := t.TempDir()
+
+	// Trailing CRLF blank lines must not hide the final turn_ended record.
+	crlfPath := filepath.Join(dir, "crlf.jsonl")
+	crlfData := "{\"type\":\"assistant\"}\r\n" + testTurnEnded + "\r\n\r\n"
+	if err := os.WriteFile(crlfPath, []byte(crlfData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ended, ok := readTranscriptEnded(crlfPath, int64(len(crlfData))); !ok || !ended {
+		t.Fatalf("CRLF trailing blank line = (%v, %v), want (true, true)", ended, ok)
+	}
+
+	// File that shrunk after Stat (size > actual file length) must not leave NUL padding in buf.
+	shrunkPath := filepath.Join(dir, "shrunk.jsonl")
+	shrunkData := testTurnEnded + "\n"
+	if err := os.WriteFile(shrunkPath, []byte(shrunkData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ended, ok := readTranscriptEnded(shrunkPath, int64(len(shrunkData)+128)); !ok || !ended {
+		t.Fatalf("shrunk file = (%v, %v), want (true, true)", ended, ok)
+	}
+
+	// Non-positive size must not panic; missing file still returns ok=false.
+	if ended, ok := readTranscriptEnded(shrunkPath, -1); !ok || ended {
+		t.Fatalf("negative size on existing file = (%v, %v), want (false, true)", ended, ok)
+	}
+	if ended, ok := readTranscriptEnded(filepath.Join(dir, "missing.jsonl"), 0); ok || ended {
+		t.Fatalf("missing file = (%v, %v), want (false, false)", ended, ok)
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		eol := rapid.SampledFrom([]string{"\n", "\r\n"}).Draw(rt, "eol")
+		prefixCount := rapid.IntRange(0, 5).Draw(rt, "prefixCount")
+		largePrefix := rapid.Bool().Draw(rt, "largePrefix")
+		finalKind := rapid.SampledFrom([]string{"turn_ended", "assistant", "user", "truncated"}).Draw(rt, "finalKind")
+		trailingCount := rapid.IntRange(0, 4).Draw(rt, "trailingCount")
+		staleDelta := rapid.IntRange(0, 256).Draw(rt, "staleDelta")
+
+		var b strings.Builder
+		if largePrefix {
+			b.WriteString(`{"type":"assistant","text":"`)
+			b.WriteString(strings.Repeat("x", 9000))
+			b.WriteString(`"}`)
+			b.WriteString(eol)
+		}
+		for range prefixCount {
+			rec := rapid.SampledFrom([]string{
+				testTurnEnded,
+				`{"type":"assistant","text":"working"}`,
+				`{"type":"user","text":"hello"}`,
+			}).Draw(rt, "prefixRec")
+			b.WriteString(rec)
+			b.WriteString(eol)
+		}
+		var finalRec string
+		switch finalKind {
+		case "turn_ended":
+			finalRec = `{"type":"turn_ended","seq":1}`
+		case "assistant":
+			finalRec = `{"type":"assistant","text":"still running"}`
+		case "user":
+			finalRec = `{"type":"user","text":"next prompt"}`
+		case "truncated":
+			finalRec = `{"type":"turn_end`
+		}
+		b.WriteString(finalRec)
+		for range trailingCount {
+			b.WriteString(rapid.SampledFrom([]string{" ", "\t", "\r", "\n", "\r\n"}).Draw(rt, "trail"))
+		}
+
+		data := b.String()
+		p := filepath.Join(dir, "prop.jsonl")
+		if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+			rt.Fatal(err)
+		}
+		wantEnded := finalKind == "turn_ended"
+		// Exact size and moderately larger stale size (file shrunk after Stat while still within the tail window).
+		for _, sz := range []int64{int64(len(data)), int64(len(data) + staleDelta)} {
+			if ended, ok := readTranscriptEnded(p, sz); !ok || ended != wantEnded {
+				rt.Fatalf("readTranscriptEnded(size=%d, len=%d, final=%s) = (%v, %v), want (%v, true)",
+					sz, len(data), finalKind, ended, ok, wantEnded)
+			}
+		}
+		// Severely shrunk file (stale size more than tail window past EOF) must not panic and reports not ended.
+		if ended, ok := readTranscriptEnded(p, int64(len(data)+16<<10)); !ok || ended {
+			rt.Fatalf("severely shrunk readTranscriptEnded = (%v, %v), want (false, true)", ended, ok)
+		}
+	})
+}
+
 func TestNormalizeDefaultModeAndHasACPDiskSession(t *testing.T) {
 	if got := NormalizeDefaultMode(""); got != proto.ModeBypass {
 		t.Fatalf("empty mode = %q, want %q", got, proto.ModeBypass)
@@ -299,5 +431,47 @@ func TestNormalizeDefaultModeAndHasACPDiskSession(t *testing.T) {
 	}
 	if !HasACPDiskSession(home, IDPrefix+testPaneConv) {
 		t.Fatal("expected valid ACP disk session to return true")
+	}
+}
+
+// A row of a pane the host lists by the dozen is filled in from the file alone: its size and time, and the agent's last
+// words from the end of it, however long it is. botmux's sentinel is no words, and the host's own words stay.
+func TestDecorateRowReadsOnlyTheEnd(t *testing.T) {
+	says := func(role, text string) string {
+		b, _ := json.Marshal(map[string]any{"role": role, "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": text}}}})
+		return string(b) + "\n"
+	}
+	path := filepath.Join(t.TempDir(), "chat.jsonl")
+	write := func(body string, at time.Time) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	long := strings.Repeat(says("user", strings.Repeat("x", 1000)), 100) // longer than the tail read
+	same := func(s string) string { return s }
+	var c PaneStore
+	row := func(s proto.Session) proto.Session { c.DecorateRow(&s, path, same); return s }
+
+	write(says("assistant", "too far back")+long, at)
+	if s := row(proto.Session{}); s.LastText != "" || s.Rev < cursorWordsTail || !s.UpdatedAt.Equal(at) {
+		t.Fatalf("words outside the tail: %q rev %d at %s", s.LastText, s.Rev, s.UpdatedAt)
+	}
+	write(long+says("assistant", "All green.\n"+transcript.BotmuxSentinel)+says("assistant", transcript.BotmuxSentinel)+says("user", "thanks")+`{"role":"assis`, at.Add(time.Second))
+	if s := row(proto.Session{}); s.LastText != "All green." || !s.UpdatedAt.Equal(at.Add(time.Second)) {
+		t.Fatalf("last words = %q at %s", s.LastText, s.UpdatedAt)
+	}
+	if s := row(proto.Session{LastText: "from the topic", Rev: 1 << 40, UpdatedAt: at.Add(time.Hour)}); s.LastText != "from the topic" || s.Rev != 1<<40 || !s.UpdatedAt.Equal(at.Add(time.Hour)) {
+		t.Fatalf("the host's own facts must stay: %+v", s)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if s := row(proto.Session{}); s.Rev != 0 || s.LastText != "" {
+		t.Fatalf("no file: %+v", s)
 	}
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 )
 
 // TestCodexStartWindowsLive starts real Codex Agents the way a node on Windows does, and checks what Codex recorded
@@ -85,8 +86,8 @@ func TestCodexStartWindowsLive(t *testing.T) {
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{dir: root, home: home, bin: bin, agents: map[string]host.Agent{}, panes: map[string]string{},
-		paths: map[string]string{}, state: newState()}
+	n := &Node{dir: root, home: home, bin: bin, panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
+		state: newRecords()}
 
 	prompt := codexLivePrompt()
 	// What startCodex writes on Windows (codex_start.go): line breaks as \n, controls inert.
@@ -114,13 +115,13 @@ func TestCodexStartWindowsLive(t *testing.T) {
 	if failed.id == neighbor.id {
 		t.Fatalf("both starts matched thread %s", failed.id)
 	}
-	n.codices = newCodexRegistry()
-	defer func() { n.codices = nil }()
+	resetCodexPool(n)
+	defer func() { n.codexPool = nil }()
 	n.logger = log.New(liveLog{t}, "node: ", 0)
 	identify, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	session := n.failedCodexSession(identify, failed.pane.String(), failed.began)
 	cancel()
-	if session != n.codexPublicID(codexHome, failed.id) {
+	if session != n.codexPool.PublicID(codexHome, failed.id) {
 		t.Fatalf("the failed start's pane identifies thread %q, want %s", session, failed.id)
 	}
 	if other := n.failedCodexSession(context.Background(), host.PaneRef{Kind: host.Orca, ID: "persona-test-none"}.String(), failed.began); other != "" {
@@ -321,7 +322,7 @@ func startLiveCodex(t *testing.T, n *Node, bin, cwd, prompt, name string, gitBas
 		if time.Since(answered) < time.Second {
 			return false
 		}
-		if keys := codexTrustKeys(text); keys != nil {
+		if keys := codexstart.TrustKeys(text); keys != nil {
 			t.Logf("%s: answering the folder trust dialog with %v", name, keys)
 			c.keys(t, keys...)
 			answered = time.Now()

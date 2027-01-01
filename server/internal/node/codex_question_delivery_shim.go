@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -26,7 +26,7 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 	if !live {
 		return refusal(proto.CodexAnswerGone, "The Agent has ended.", nil)
 	}
-	joined := n.codexJoined(session)
+	joined := n.codexPool.Joined(session)
 	var s screen.CodexScreen
 	if !joined {
 		s, err = n.codexScreen(ctx, card.pane)
@@ -48,14 +48,14 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 	working := tail.asks.TurnWorking()
 	openCount := len(tail.asks.Open())
 	protocol := allowNative && joined
-	native := protocol || (allowNative && !s.Compacting && (busy || s.Working || working) && openCount == 1 && (s.AsyncReady || s.View == screen.CodexAsyncPane))
+	native := protocol || codexask.CanDeliverNative(allowNative, busy || s.Working || working, openCount, s)
 	interrupt := r.Action == "interrupt_and_deliver"
 	if read && open && (!working || native || interrupt) {
 		tail.asks.ExpectReply(msg)
 	}
 	tail.mu.Unlock()
 	if !read {
-		return codexAnswerWaiting("The conversation record is temporarily unavailable.", "transcript_unavailable")
+		return codexask.AnswerWaiting("The conversation record is temporarily unavailable.", "transcript_unavailable")
 	}
 	if !open {
 		return refusal(proto.CodexAnswerGone, "The question is no longer open.", nil)
@@ -73,35 +73,21 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 		if !joined {
 			s, err = n.codexScreen(ctx, card.pane)
 			if err != nil {
-				return interruptedCodexAnswerUnconfirmed()
+				return codexask.InterruptedAnswerUnconfirmed()
 			}
 		}
-	}
-	if working && !native {
-		reason := "native_unavailable"
-		switch {
-		case !allowNative:
-			reason = "older_peer"
-		case s.Compacting:
-			reason = "compacting"
-		case openCount != 1:
-			reason = "multiple_questions"
-		case s.Draft != "":
-			reason = "draft"
-		}
-		return codexAnswerWaiting("Safe in-turn delivery is unavailable.", reason)
 	}
 	if !native {
-		if busy || s.Working || s.Compacting || s.View == screen.CodexApproval || s.View == screen.CodexQuestion {
+		if err := codexask.BusyDeliveryWait(allowNative, working, busy, openCount, s); err != nil {
 			if interrupt {
-				return interruptedCodexAnswerUnconfirmed()
+				return codexask.InterruptedAnswerUnconfirmed()
 			}
-			return codexAnswerWaiting("The native question is not available while the Agent is busy.", "native_unavailable")
+			return err
 		}
 		if !joined {
 			if err := n.codexReady(ctx, card.pane, true); err != nil {
 				if interrupt {
-					return interruptedCodexAnswerUnconfirmed()
+					return codexask.InterruptedAnswerUnconfirmed()
 				}
 				return err
 			}
@@ -117,29 +103,29 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 	row, known := n.nativeQuestionRow(ctx, session)
 	if !known || row.PaneID != card.pane || !n.nativeQuestionVisible(row, n.ownPersonaOf) {
 		if interrupt {
-			return interruptedCodexAnswerUnconfirmed()
+			return codexask.InterruptedAnswerUnconfirmed()
 		}
 		return refusal(proto.CodexAnswerGone, "This session is no longer available.", nil)
 	}
 	if protocol {
-		err = n.sendCodexInterjection(ctx, session, msg)
+		err = n.codexPool.SendInterjection(ctx, session, msg)
 	} else if native {
 		err = n.deliverNativeCodexQuestion(ctx, card, r)
 	} else if joined {
-		err = n.sendCodex(ctx, session, msg, nil)
+		err = n.codexPool.Send(ctx, session, msg, nil)
 	} else {
-		err = n.codexType(ctx, card.pane, msg, codexstart.BoxShows)
+		err = n.submitCodexQuestionReply(ctx, card.pane, msg)
 	}
 	if err != nil {
 		if interrupt {
-			return interruptedCodexAnswerUnconfirmed()
+			return codexask.InterruptedAnswerUnconfirmed()
 		}
 		var re *rpc.Error
 		if protocol && errors.As(err, &re) && re.Code == "codex_refused" {
-			return codexAnswerWaiting("This Codex does not support in-turn answers.", "protocol_unsupported")
+			return codexask.AnswerWaiting("This Codex does not support in-turn answers.", "protocol_unsupported")
 		}
 		if protocol && errors.As(err, &re) && (re.Code == "codex_busy" || re.Code == "codex_read_only") {
-			return codexAnswerWaiting("The Codex connection is not ready for in-turn answers.", "protocol_unavailable")
+			return codexask.AnswerWaiting("The Codex connection is not ready for in-turn answers.", "protocol_unavailable")
 		}
 		return err
 	}
@@ -169,14 +155,6 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 	}
 }
 
-func codexAnswerWaiting(message, reason string) error {
-	return codexask.AnswerWaiting(message, reason)
-}
-
-func interruptedCodexAnswerUnconfirmed() error {
-	return codexask.InterruptedAnswerUnconfirmed()
-}
-
 // The turn status and its rollout may arrive in either order. Recheck the
 // original indices before sending anything into the newly idle session.
 func awaitInterruptedQuestion(ctx context.Context, tail *codexTail, original transcript.CodexAsk) (alreadyAnswered bool, err error) {
@@ -191,12 +169,12 @@ func awaitInterruptedQuestion(ctx context.Context, tail *codexTail, original tra
 		case read && seen:
 			return true, nil
 		case read && !eligible:
-			return false, interruptedCodexAnswerUnconfirmed()
+			return false, codexask.InterruptedAnswerUnconfirmed()
 		case read && !working:
 			return false, nil
 		}
 		if codexPause(ctx) != nil {
-			return false, interruptedCodexAnswerUnconfirmed()
+			return false, codexask.InterruptedAnswerUnconfirmed()
 		}
 	}
 }
@@ -205,17 +183,13 @@ func awaitInterruptedQuestion(ctx context.Context, tail *codexTail, original tra
 // by it while an explicit owner action interrupts, settles and sends that answer.
 func (n *Node) interruptCodexAnswer(ctx context.Context, session, pane string, joined bool) error {
 	if joined {
-		c, t, err := n.codexOwnerCtx(ctx, session)
+		c, t, err := n.codexPool.OwnerCtx(ctx, session)
 		if err != nil {
 			return err
 		}
-		if t.turn == "" {
-			t.turn = c.activeTurn(ctx, t.id)
-		}
-		if t.turn != "" {
-			if err := c.wire.call(ctx, "turn/interrupt", map[string]any{"threadId": t.id, "turnId": t.turn}, nil); err != nil {
-				return refusal(proto.AnswerUnconfirmed, "The interrupt was not confirmed. Check the Agent before trying again.", nil)
-			}
+		err = c.InterruptThread(ctx, t.ID())
+		if err != nil && !errors.Is(err, codexdaemon.ErrNoTurn) {
+			return refusal(proto.AnswerUnconfirmed, "The interrupt was not confirmed. Check the Agent before trying again.", nil)
 		}
 	} else {
 		s, err := n.codexScreen(ctx, pane)
@@ -223,7 +197,7 @@ func (n *Node) interruptCodexAnswer(ctx context.Context, session, pane string, j
 			return err
 		}
 		if s.Draft != "" {
-			return refusal(screen.InputDraft, codexDraftMessage(s.Draft), nil)
+			return refusal(screen.InputDraft, codexask.DraftMessage(s.Draft), nil)
 		}
 		if s.View == screen.CodexAsyncPane || s.View == screen.CodexTranscript {
 			if err := n.codexReady(ctx, pane, true); err != nil {
@@ -276,11 +250,11 @@ func hasCodexQuestion(open []transcript.CodexAsk, card *codexCard) bool {
 // preflight failures may retry; after Enter any failure is delivery-uncertain.
 func (n *Node) deliverNativeCodexQuestion(ctx context.Context, card *codexCard, r proto.Resolution) error {
 	if len(card.ask.Questions) != 1 {
-		return codexAnswerWaiting("The native question layout is not supported.", "native_layout")
+		return codexask.AnswerWaiting("The native question layout is not supported.", "native_layout")
 	}
 	s, err := n.codexScreen(ctx, card.pane)
 	if err != nil {
-		return codexAnswerWaiting("The native question is unavailable.", "native_unavailable")
+		return codexask.AnswerWaiting("The native question is unavailable.", "native_unavailable")
 	}
 	if s.View == screen.CodexComposer && s.AsyncReady && s.Draft == "" {
 		if err := n.sendKeys(ctx, card.pane, "shift+left"); err != nil {
@@ -292,42 +266,27 @@ func (n *Node) deliverNativeCodexQuestion(ctx context.Context, card *codexCard, 
 		s, err = n.codexScreen(ctx, card.pane)
 	}
 	q := card.ask.Questions[0]
-	// The native picker renders inline code in the question. Keep its original
-	// wording in the reply and compare all option labels in their original order.
 	displayed := textfmt.InlineCodeParagraph(q.Question)
 	matchesQuestion := func(o *screen.CodexQuestionDialog) bool {
-		return o != nil && (sameText(o.Question, q.Question) || sameText(o.Question, displayed))
+		return o != nil && (codexask.SameText(o.Question, q.Question) || codexask.SameText(o.Question, displayed))
 	}
-	o := s.Question
-	if err != nil || s.View != screen.CodexAsyncPane || !matchesQuestion(o) || len(o.Options) != len(q.Options)+1 {
-		return codexAnswerWaiting("The native question could not be identified safely.", "native_unavailable")
-	}
-	for i, opt := range q.Options {
-		if !sameText(o.Options[i].Label, opt.Label) {
-			return codexAnswerWaiting("The native options changed.", "native_changed")
-		}
-	}
-	if o.Options[len(o.Options)-1].Label != "Other" {
-		return codexAnswerWaiting("The native answer editor already has a draft.", "draft")
+	if err != nil {
+		return codexask.AnswerWaiting("The native question could not be identified safely.", "native_unavailable")
 	}
 	answer := strings.TrimSpace(r.Answers[q.Question])
-	target := matchOption(o.Options[:len(q.Options)], answer)
-	custom := target == nil
-	if custom {
-		last := &o.Options[len(o.Options)-1]
-		target = last
+	target, custom, err := codexask.MatchNativePicker(s, q.Question, displayed, q.Options, answer)
+	if err != nil {
+		return err
 	}
-	if o.Selected() == nil {
-		return codexAnswerWaiting("The native answer editor is not supported.", "native_layout")
-	}
+	o := s.Question
 	for step := 0; step < len(o.Options); step++ {
 		// Re-read before every key: another local user can move the cursor.
 		s, err = n.codexScreen(ctx, card.pane)
 		if err != nil || s.View != screen.CodexAsyncPane || !matchesQuestion(s.Question) || s.Question.Selected() == nil {
-			return codexAnswerWaiting("The native question changed before submission.", "native_changed")
+			return codexask.AnswerWaiting("The native question changed before submission.", "native_changed")
 		}
 		selected := s.Question.Selected()
-		if selected.Key == target.Key && sameText(selected.Label, target.Label) {
+		if selected.Key == target.Key && codexask.SameText(selected.Label, target.Label) {
 			if custom {
 				if err := n.sendText(ctx, card.pane, pasteStart+inertControls(answer)+pasteEnd); err != nil {
 					return refusal(proto.AnswerUnconfirmed, "The native answer editor write was not confirmed.", nil)
@@ -336,7 +295,7 @@ func (n *Node) deliverNativeCodexQuestion(ctx context.Context, card *codexCard, 
 					return refusal(proto.AnswerUnconfirmed, "The native answer editor write was not confirmed.", nil)
 				}
 				s, err = n.codexScreen(ctx, card.pane)
-				if err != nil || s.View != screen.CodexAsyncPane || !matchesQuestion(s.Question) || s.Question.Selected() == nil || s.Question.Selected().Key != target.Key || !sameText(s.Question.Selected().Label, inertControls(answer)) {
+				if err != nil || s.View != screen.CodexAsyncPane || !matchesQuestion(s.Question) || s.Question.Selected() == nil || s.Question.Selected().Key != target.Key || !codexask.SameText(s.Question.Selected().Label, inertControls(answer)) {
 					return refusal(proto.AnswerUnconfirmed, "The native answer editor did not show the exact answer.", nil)
 				}
 			}
@@ -346,7 +305,7 @@ func (n *Node) deliverNativeCodexQuestion(ctx context.Context, card *codexCard, 
 			return nil
 		}
 		key := "down"
-		if atoiKey(selected.Key) > atoiKey(target.Key) {
+		if codexask.AtoiKey(selected.Key) > codexask.AtoiKey(target.Key) {
 			key = "up"
 		}
 		if err := n.sendKeys(ctx, card.pane, key); err != nil {
@@ -356,7 +315,7 @@ func (n *Node) deliverNativeCodexQuestion(ctx context.Context, card *codexCard, 
 			return err
 		}
 	}
-	return codexAnswerWaiting("The native choice could not be selected safely.", "native_changed")
+	return codexask.AnswerWaiting("The native choice could not be selected safely.", "native_changed")
 }
 
 func codexPause(ctx context.Context) error {

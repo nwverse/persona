@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
 	"net/http/httptest"
@@ -18,8 +21,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-
-	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	"github.com/nwverse/persona/server/internal/assistant/donealert/donealerttest"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
@@ -29,7 +31,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -41,7 +42,7 @@ func TestBusHelloNamesRecordingDay(t *testing.T) {
 	p, _ := b.client.HelloParams().(map[string]any)
 	caps, _ := p["capabilities"].([]string)
 	// The recording module's capabilities, only when the build has it (persona_without_recording leaves them out).
-	if on := meetingbook.RecordingInBuild(moduleswitch.Set{}); slices.Contains(caps, assistantwire.CapabilityRecordingDay) != on ||
+	if on := meetingbook.RecordingCompiled(); slices.Contains(caps, assistantwire.CapabilityRecordingDay) != on ||
 		slices.Contains(caps, assistantwire.CapabilityMeetingAttendance) != on {
 		t.Fatalf("capabilities %v (module in the build: %v)", caps, on)
 	}
@@ -72,10 +73,7 @@ func TestDayRecapPushTakenByAll(t *testing.T) {
 	d.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) {
 		return map[string]any{}, chanErr
 	})
-	d.s.chans.mu.Lock()
-	d.s.loadChannelsLocked(context.Background())
-	d.s.channelPrefLocked("examplechat").Features = map[string]bool{channel.FeaturePushes: true}
-	d.s.chans.mu.Unlock()
+	setChannelFeatures(t, d.s, "examplechat", map[string]bool{channel.FeaturePushes: true})
 	d.f.mu.Lock()
 	d.f.failNotify = 1
 	d.f.mu.Unlock()
@@ -178,10 +176,7 @@ func TestDayRecapPushAfterRestart(t *testing.T) {
 			Installed: true, Enabled: true, State: channel.StateConnected, Capabilities: channel.Capabilities{Push: true}}}}, nil
 	})
 	d.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	d.s.chans.mu.Lock()
-	d.s.loadChannelsLocked(context.Background())
-	d.s.channelPrefLocked("examplechat").Features = map[string]bool{channel.FeaturePushes: true}
-	d.s.chans.mu.Unlock()
+	setChannelFeatures(t, d.s, "examplechat", map[string]bool{channel.FeaturePushes: true})
 
 	d.putDay(dayRec, 100, d.owner, nil)
 	d.do("POST", segmentsPath(dayRec), "", dayLines(100, 101), http.StatusOK)
@@ -213,10 +208,7 @@ func TestDayRecapPushPhoneKeyIsReserved(t *testing.T) {
 			Installed: true, Enabled: true, State: channel.StateConnected, Capabilities: channel.Capabilities{Push: true}}}}, nil
 	})
 	d.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	d.s.chans.mu.Lock()
-	d.s.loadChannelsLocked(context.Background())
-	d.s.channelPrefLocked("phone").Features = map[string]bool{channel.FeaturePushes: true}
-	d.s.chans.mu.Unlock()
+	setChannelFeatures(t, d.s, "phone", map[string]bool{channel.FeaturePushes: true})
 	d.putDay(dayRec, 100, d.owner, nil)
 	d.do("POST", segmentsPath(dayRec), "", dayLines(100, 101), http.StatusOK)
 	d.do("POST", "/api/v1/recordings/"+dayRec+"/minutes", "", nil, http.StatusAccepted)
@@ -242,12 +234,9 @@ func TestDayRecapPushRefPerChannel(t *testing.T) {
 	}
 	d.f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) { return map[string]any{"channels": views}, nil })
 	d.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	d.s.chans.mu.Lock()
-	d.s.loadChannelsLocked(context.Background())
 	for _, v := range views {
-		d.s.channelPrefLocked(v.ID).Features = map[string]bool{channel.FeaturePushes: true}
+		setChannelFeatures(t, d.s, v.ID, map[string]bool{channel.FeaturePushes: true})
 	}
-	d.s.chans.mu.Unlock()
 	d.putDay(dayRec, 100, d.owner, nil)
 	d.do("POST", segmentsPath(dayRec), "", dayLines(100, 101), http.StatusOK)
 	d.do("POST", "/api/v1/recordings/"+dayRec+"/minutes", "", nil, http.StatusAccepted)
@@ -317,7 +306,7 @@ func TestMinutesPastMeetingTools(t *testing.T) {
 	needsRecordingModule(t) // a path of the recording module's
 	f := newFakeHub()
 	s := kbServiceOn(t, f, newKBStore(), t.TempDir(), func(string, ...any) {}) // the push's goroutines log late
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Shanghai") })
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	e := kbEng(t, s)
 	ctx := context.Background()
@@ -412,7 +401,7 @@ func TestMinutesPastMeetingTools(t *testing.T) {
 func TestKBGetImportedMeetingListsItsRecording(t *testing.T) {
 	needsRecordingModule(t) // the calendar match runs in the module's minutes round
 	s := kbServiceOn(t, newFakeHub(), newKBStore(), t.TempDir(), func(string, ...any) {})
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Shanghai") })
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	e := kbEng(t, s)
 	e.Model, e.ModelFor = nil, nil // the round matches, writes no minutes
@@ -534,7 +523,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	const key = "mac/s1"
 	check := func() { // the delayed check of the latest end
 		t.Helper()
-		gen, ok := donealert.TurnGen(ft.s.turnsBook(), key)
+		gen, ok := donealerttest.HandoverGen(t, &ft.s.fleet.done, key)
 		if !ok {
 			t.Fatal("no turn tracked")
 		}
@@ -563,7 +552,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	if got := ft.pushesOf(assistantwire.NotifyDone, 1, 0); len(got) != 0 {
 		t.Fatalf("the Just me work's end was pushed: %+v", got)
 	}
-	if !ft.s.turnsBook().StartOf(key).IsZero() {
+	if !ft.s.fleet.done.StartOf(key).IsZero() {
 		t.Fatal("the Just me turn stays tracked: the next turn would take its start and its hold")
 	}
 	advance(time.Minute)
@@ -766,14 +755,14 @@ func TestMeetingRoomCountedAsAssistant(t *testing.T) {
 		State:     proto.StateWorking,
 	}
 
-	m := fleetMachine{ID: "server", Home: "/home/me", manager: ""}
+	m := fleetMachine{ID: "server", Home: "/home/me", Manager: ""}
 
 	// Path 1: isAssistantSession recognition.
-	if !m.isAssistant(roomSess) {
-		t.Errorf("m.isAssistant(roomSess) = false for meeting room cwd %s, want true", roomCwd)
+	if !fleetIsAssistant(m, roomSess) {
+		t.Errorf("fleetIsAssistant(m, roomSess) = false for meeting room cwd %s, want true", roomCwd)
 	}
-	if m.isAssistant(normalAgent) {
-		t.Errorf("m.isAssistant(normalAgent) = true for %s, want false", normalCwd)
+	if fleetIsAssistant(m, normalAgent) {
+		t.Errorf("fleetIsAssistant(m, normalAgent) = true for %s, want false", normalCwd)
 	}
 
 	// Path 2: Auto-naming must never run on meeting room sessions.
@@ -822,7 +811,7 @@ func TestMeetingRoomTools(t *testing.T) {
 	r.do("POST", livePath(meetingRec), "", `{"from":0,"segments":[{"start":61,"end":64,"text":"Ada: keep the cap."},{"start":3700,"end":3705,"text":"Bo: later."}]}`, http.StatusOK)
 	rec, _ := r.engine().Store.Recording(meetingRec)
 	loc := zoneApart(t, rec.StartedAt) // the user's, neither UTC nor this machine's: the batches' zone
-	setSettings(t, r.s, func(v *Settings) { v.Timezone = loc.String() })
+	setSettings(t, r.s, func(v *Settings) { v.Zone = timezone.Named(loc.String()) })
 	tools := r.s.sessionMCPTools(context.Background(), "server", sid, true, true)
 	var names []string
 	for _, tl := range tools {
@@ -935,7 +924,11 @@ func TestMeetingRoomTools(t *testing.T) {
 		t.Fatal("recordingsAt must include the recording for owner scope and drop the private recording under room scope")
 	}
 	// R2-B4 & Q3: calendar reads return busy/free times only (iPhone payload); autonomy grants main-sess but refuses the room.
-	setSettings(t, r.s, func(v *Settings) { v.OrchestrationPolicy = "autonomous"; v.MachineID = "server"; v.Main = "main-sess" })
+	setSettings(t, r.s, func(v *Settings) {
+		v.Permissions = savedtest.Autonomous(v.Permissions)
+		v.MachineID = "server"
+		v.Main = "main-sess"
+	})
 	if _, ok := r.s.tryAutonomousPhoneWrite(ctx, "server", "main-sess", "phone_calendar_create_event", json.RawMessage(`{"calendar":"Work","title":"Sync"}`)); !ok {
 		t.Fatal("tryAutonomousPhoneWrite baseline must grant autonomy to main-sess")
 	}
@@ -990,17 +983,17 @@ func TestMeetingRoomRunsOnTheCLI(t *testing.T) {
 // leave its voice button out. Another row the book has an origin for stays an Agent's row and says it too (#21779).
 func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	ft := newFleetTest(t)
-	machine, _ := ft.s.fleetMachine("mac")
+	machine, _ := ft.s.fleetMachineByID("mac", false)
 	sid := meetingSessionID(meetingRec, partRoom)
 	room := proto.Session{SessionID: sid, Agent: "claude", Status: proto.StatusIdle, Title: "The meeting is starting.",
-		Cwd: path.Join(path.Dir(machine.assistantCwd()), "guest-meeting", meetingRec)}
+		Cwd: path.Join(path.Dir(machine.AssistantCwd()), "guest-meeting", meetingRec)}
 	agent := proto.Session{SessionID: "agent", Agent: "claude", Cwd: "/home/u/src", PaneID: "p1", Status: proto.StatusIdle, Title: "Fix the build"}
 	ft.d.setSessions("mac", []proto.Session{room, agent})
 	ctx := context.Background()
 	started := time.Date(2026, 11, 13, 14, 0, 0, 0, time.UTC)
 	ft.s.originSet(ctx, "mac", sid, OriginMeeting, meetingRec, "")
 	ft.s.titleFixed("mac", sid, started, titleMeeting, "Design review")
-	ft.s.originSet(ctx, "mac", "agent", OriginTask, "task1", "")
+	ft.s.originSet(ctx, "mac", "agent", conversationhistory.OriginTask, "task1", "")
 	rows := map[string]proto.Session{}
 	list, _ := ft.s.decoratedUnarchived("mac", true)
 	for _, sess := range list {
@@ -1009,7 +1002,7 @@ func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	if r := rows[sid]; !r.Assistant || r.Origin != OriginMeeting || r.OriginRef != meetingRec || !strings.Contains(r.Title, "Design review") {
 		t.Fatalf("the room's row: assistant %v, origin %q %q, title %q", r.Assistant, r.Origin, r.OriginRef, r.Title)
 	}
-	if r := rows["agent"]; r.Assistant || r.Origin != OriginTask || r.OriginRef != "task1" || r.Title != "Fix the build" {
+	if r := rows["agent"]; r.Assistant || r.Origin != conversationhistory.OriginTask || r.OriginRef != "task1" || r.Title != "Fix the build" {
 		t.Fatalf("an agent's row: assistant %v, origin %q %q, title %q", r.Assistant, r.Origin, r.OriginRef, r.Title)
 	}
 	if r, ok := ft.s.decoratedSession("mac", sid); !ok || r.Origin != OriginMeeting || r.OriginRef != meetingRec {
@@ -1023,18 +1016,19 @@ func TestRecordingFollowsItsModule(t *testing.T) {
 		name string
 		off  []string
 		on   bool
-	}{{"build", nil, meetingbook.RecordingInBuild(moduleswitch.Set{})}, {"switched off", []string{"recording"}, false}} {
+	}{{"build", nil, meetingbook.RecordingCompiled()}, {"switched off", []string{"recording"}, false}} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeHub()
-			s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), ModulesOff: c.off, Store: func() Store { return &memStore{} }}))
-			if s.recordingModuleOn() != c.on {
+			st := &memStore{}
+			s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), ModulesOff: c.off, Store: func() Store { return st }}))
+			if s.recordingModuleOn() != c.on || len(withRecording([]string{assistantwire.CapabilityRecordingDay}, s)) != 0 {
 				t.Fatalf("recording module on = %v, want %v", s.recordingModuleOn(), c.on)
 			}
-			// In Wave C7 candidate mode, routes are served by the recording extension process; without a running
+			// Routes are served by the recording extension process; without a running
 			// candidate process the audio socket fails closed (503) when enabled and 404 when disabled.
 			w := httptest.NewRecorder()
 			s.ServeSocket(w, httptest.NewRequest("GET", "/api/v1/recordings/"+meetingRec+"/audio", nil))
-			if (w.Code == http.StatusNotFound) == c.on {
+			if c.on && w.Code != http.StatusServiceUnavailable || !c.on && w.Code != http.StatusNotFound {
 				t.Errorf("the audio socket: %d (module on: %v)", w.Code, c.on)
 			}
 			if (len(s.meetingRoomTools()) > 0) != c.on || (len(s.meetingRoomToolNames()) > 0) != c.on {

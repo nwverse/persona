@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -27,7 +30,7 @@ func TestTodoAfterReadinessWithLabsOff(t *testing.T) {
 	s.todos.mu.Lock()
 	s.todos.todos[pre.ID].Stage = "review"
 	s.todos.todos[pre.ID].PRURL = "https://github.com/example/repo/pull/10"
-	s.todos.todos[pre.ID].PRStatus = &TodoPRStatus{
+	s.todos.todos[pre.ID].PRStatus = &stages.TodoPRStatus{
 		URL:   "https://github.com/example/repo/pull/10",
 		State: "open",
 	}
@@ -76,7 +79,7 @@ func TestTodoAfterReadinessUsesObservedMerge(t *testing.T) {
 	// An unmerged closed PR must NOT satisfy pr_open.
 	s.todos.mu.Lock()
 	s.todos.todos[pre.ID].PRURL = "https://github.com/example/repo/pull/11"
-	s.todos.todos[pre.ID].PRStatus = &TodoPRStatus{
+	s.todos.todos[pre.ID].PRStatus = &stages.TodoPRStatus{
 		URL:   "https://github.com/example/repo/pull/11",
 		State: "closed",
 	}
@@ -119,9 +122,9 @@ func TestTodoAfterReadinessIgnoresNotesAndBriefDeclarations(t *testing.T) {
 	root := createRequestAndPiece(t, s, "conv1", "Schema release", "", "", nil)
 	pre := createRequestAndPiece(t, s, "conv1", "Schema spec", tags, root.ID, nil)
 	dep := createRequestAndPiece(t, s, "conv1", "Client", "unlock_stage: merged\nunlock_contracts: api_contract", root.ID, []string{pre.ID})
-	dep.Brief = &TaskBrief{briefRecord: briefRecord{Goal: "[unlock_stage: plan]"}}
+	dep.Brief = &briefs.TaskBrief{BriefRecord: briefs.BriefRecord{Goal: "[unlock_stage: plan]"}}
 	s.todos.mu.Lock()
-	s.todos.todos[pre.ID].Brief = &TaskBrief{briefRecord: briefRecord{Goal: "[stage: merged] [contract: api_contract]"}}
+	s.todos.todos[pre.ID].Brief = &briefs.TaskBrief{BriefRecord: briefs.BriefRecord{Goal: "[stage: merged] [contract: api_contract]"}}
 	s.todos.mu.Unlock()
 
 	for _, task := range []PlanTask{{}, {UnlockStage: "merged"}, {UnlockContracts: []string{"api_contract"}}} {
@@ -156,7 +159,7 @@ func TestTodoAfterReadinessHonorsRequiredAcceptance(t *testing.T) {
 
 	s.todos.mu.Lock()
 	s.todos.todos[pre.ID].PRURL = "https://github.com/example/repo/pull/20"
-	s.todos.todos[pre.ID].PRStatus = &TodoPRStatus{
+	s.todos.todos[pre.ID].PRStatus = &stages.TodoPRStatus{
 		URL:   "https://github.com/example/repo/pull/20",
 		State: "open",
 	}
@@ -198,8 +201,8 @@ func TestTodoAfterReadinessHonorsRequiredAcceptance(t *testing.T) {
 	s.todos.mu.Lock()
 	s.todos.todos[gPre.ID].DoneBy = db.DoneByReview
 	s.todos.todos[gPre.ID].Supervision = &Supervision{
-		State:   reviewAccepted,
-		Reviews: []TaskReview{{Verdict: reviewAccepted, At: now}},
+		State:   todobook.ReviewAccepted,
+		Reviews: []TaskReview{{Verdict: todobook.ReviewAccepted, At: now}},
 	}
 	s.todos.mu.Unlock()
 
@@ -225,7 +228,7 @@ func TestTodoAfterReadinessHandlesInvalidPrerequisitesAndStoreErrors(t *testing.
 	s.todos.todos[cancelledPre.ID].DoneBy = db.DoneByCancelled
 	s.todos.todos[cancelledPre.ID].CancelledAt = &now
 	s.todos.todos[cancelledPre.ID].PRURL = "https://github.com/example/repo/pull/30"
-	s.todos.todos[cancelledPre.ID].PRStatus = &TodoPRStatus{URL: "https://github.com/example/repo/pull/30", State: "merged"}
+	s.todos.todos[cancelledPre.ID].PRStatus = &stages.TodoPRStatus{URL: "https://github.com/example/repo/pull/30", State: "merged"}
 	s.todos.mu.Unlock()
 
 	if _, ready, err := s.checkTodoAfterReady(ctx, depCancelled); err != nil || ready {
@@ -305,7 +308,7 @@ func TestTodoAfterReadinessLegacyPlanMetadata(t *testing.T) {
 			t.Fatalf("Labs %v lost legacy dependency: %+v, %v", enabled, rows, err)
 		}
 	}
-	if err := s.applyPRStatus(ctx, todoNow(s, pre.ID), TodoPRStatus{URL: pr, State: "merged", CheckedAt: time.Now()}); err != nil {
+	if err := s.applyPRStatus(ctx, todoNow(s, pre.ID), stages.TodoPRStatus{URL: pr, State: "merged", CheckedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	for _, enabled := range []bool{true, false, true} {

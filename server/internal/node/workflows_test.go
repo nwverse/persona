@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,7 +29,9 @@ func workflowSession(t *testing.T) (*Node, string, string) {
 	if err := os.WriteFile(tp, []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return &Node{home: home, paths: map[string]string{parent: tp}}, parent, sess
+	n := &Node{home: home}
+	n.localTranscripts.Paths().Replace(map[string]string{parent: tp}, nil)
+	return n, parent, sess
 }
 
 func writeRun(t *testing.T, sess, run, journal string, agents map[string]string, age time.Duration) {
@@ -159,9 +162,9 @@ func TestWorkflowStalled(t *testing.T) {
 // the session would be "Unread" without it).
 func TestWorkflowFromTranscript(t *testing.T) {
 	n, parent, sess := workflowSession(t)
-	n.bgScans, n.metas = map[string]*bgScan{}, map[string]quickMeta{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	writeRun(t, sess, "wf_t", `{"type":"started","agentId":"t1","label":"a","phase":"P"}`+"\n", map[string]string{"t1": "…"}, time.Second)
-	tp := n.paths[parent]
+	tp := n.localTranscripts.Paths().Path(parent)
 	launch := `"Workflow launched in background. Task ID: wt1\nSummary: s\nRun ID: wf_t\n"`
 	body := `{"type":"assistant","uuid":"a1","timestamp":"` + time.Now().UTC().Format(time.RFC3339) + `","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Workflow","input":{"name":"saved-one"}}]}}` + "\n" +
 		`{"type":"user","uuid":"u1","timestamp":"` + time.Now().UTC().Format(time.RFC3339) + `","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":` + launch + `}]}}` + "\n" +
@@ -190,7 +193,7 @@ func TestWorkflowLongLaunchLine(t *testing.T) {
 	}{{"short", 1 << 10}, {"over 64 KiB", 70 << 10}, {"over the read buffer", 300 << 10}} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, parent, sess := workflowSession(t)
-			n.bgScans, n.metas = map[string]*bgScan{}, map[string]quickMeta{}
+			n.transcriptMetaCache.ClearMetaAndScans()
 			const run = "wf_0a1b2c3d-4e5"
 			writeRun(t, sess, run, `{"type":"started","agentId":"g1","label":"survey:a","phase":"Survey"}`+"\n", map[string]string{"g1": "…"}, time.Second)
 			script := filepath.Join(sess, "workflows", "scripts", "area-audit-"+run+".js")
@@ -208,13 +211,13 @@ func TestWorkflowLongLaunchLine(t *testing.T) {
 			result, _ := json.Marshal(map[string]any{"type": "user", "uuid": "u1", "timestamp": at, "message": map[string]any{
 				"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "tu1", "content": launch}}},
 				"toolUseResult": map[string]any{"status": "async_launched", "taskId": "wg1", "taskType": "local_workflow", "runId": run}})
-			tp := n.paths[parent]
+			tp := n.localTranscripts.Paths().Path(parent)
 			if err := os.WriteFile(tp, []byte(string(call)+"\n"+string(result)+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			list := func(n *Node) proto.Session {
 				n.mu.Lock()
-				n.metas = map[string]quickMeta{} // read again now, not after metaMinInterval
+				n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{}) // read again now, not after metaMinInterval
 				n.mu.Unlock()
 				st, _ := os.Stat(tp)
 				s := proto.Session{SessionID: parent}
@@ -246,7 +249,8 @@ func TestWorkflowLongLaunchLine(t *testing.T) {
 			// A node that starts after the run ended reads the whole transcript, in the background when it is big.
 			defer func(v int64) { bgSyncLimit = v }(bgSyncLimit)
 			bgSyncLimit = 1 << 10
-			fresh := &Node{home: n.home, paths: n.paths, bgScans: map[string]*bgScan{}}
+			fresh := &Node{home: n.home}
+			fresh.localTranscripts.Paths().Replace(n.localTranscripts.Paths().Snapshot(), nil)
 			deadline := time.Now().Add(5 * time.Second)
 			poll := time.NewTicker(10 * time.Millisecond)
 			defer poll.Stop()
@@ -261,16 +265,7 @@ func TestWorkflowLongLaunchLine(t *testing.T) {
 }
 
 // expireWorkflow makes the next readWorkflow of the run in dir read it again, as if its last read were long ago.
-func expireWorkflow(dir string) {
-	wfCache.Lock()
-	e, _ := wfCache.m.peek(dir)
-	wfCache.Unlock()
-	if e != nil {
-		e.mu.Lock()
-		e.readAt = time.Time{}
-		e.mu.Unlock()
-	}
-}
+func expireWorkflow(dir string) { subagentlife.ExpireWorkflowForTest(dir) }
 
 func TestWorkflowPhaseStats(t *testing.T) {
 	for _, tt := range []struct {
@@ -307,7 +302,7 @@ func TestWorkflowPhaseStats(t *testing.T) {
 			if !run.Running {
 				run.EndedAt = ended
 			}
-			w, _ := workflowProgress(&wfJournal{}, filepath.Join(sess, "subagents", "workflows", "wf_stats"), "", parent, run, "")
+			w, _ := subagentlife.WorkflowProgress(&subagentlife.WFJournal{}, filepath.Join(sess, "subagents", "workflows", "wf_stats"), "", parent, run, "")
 			if !reflect.DeepEqual(w.PhaseStats, tt.want) {
 				t.Fatalf("phase_stats = %+v, want %+v", w.PhaseStats, tt.want)
 			}
@@ -350,7 +345,7 @@ func TestWorkflowTotalsBeforeAgentLimit(t *testing.T) {
 		}
 	}
 	run := proto.Workflow{TaskID: "task", RunID: "wf_many", Status: proto.WorkflowRunning, Running: true, StartedAt: time.Now().Add(-time.Hour)}
-	w, _ := workflowProgress(&wfJournal{}, dir, "", parent, run, "")
+	w, _ := subagentlife.WorkflowProgress(&subagentlife.WFJournal{}, dir, "", parent, run, "")
 	if len(w.Agents) != proto.WorkflowAgentsMax || w.Agents[0].ID != "a5" || w.Tokens != count*10 || w.Calls != count ||
 		w.AgentsStarted != count || w.AgentsDone != 10 || w.AgentsRunning != count-10 {
 		t.Fatalf("totals before limit = %+v", w)
@@ -378,7 +373,7 @@ func TestWorkflowFinalRefreshesAgentDetails(t *testing.T) {
 			}
 			run := proto.Workflow{TaskID: "task", RunID: "wf_final", Status: proto.WorkflowRunning, Running: true, StartedAt: time.Now().Add(-time.Hour)}
 			subagents := filepath.Join(sess, "subagents")
-			if w := readWorkflow(subagents, parent, run, ""); w.Tokens != 10 || w.Calls != 1 {
+			if w := subagentlife.ReadWorkflow(subagents, parent, run, ""); w.Tokens != 10 || w.Calls != 1 {
 				t.Fatalf("initial details = %+v", w)
 			}
 			last := edgeReply("last", "2026-01-01T00:01:00Z", "model-b", `[{"type":"tool_use","id":"two","name":"Bash","input":{"command":"go test ./..."}},{"type":"text","text":"Finished"}]`, `{"input_tokens":20}`)
@@ -395,7 +390,7 @@ func TestWorkflowFinalRefreshesAgentDetails(t *testing.T) {
 				t.Fatal(err)
 			}
 			expireWorkflow(dir)
-			w := readWorkflow(subagents, parent, run, "")
+			w := subagentlife.ReadWorkflow(subagents, parent, run, "")
 			if w.Running || w.Tokens != 20 || w.Calls != 2 || w.Agents[0].Model != "model-b" || w.Agents[0].EndedAt.IsZero() ||
 				w.Agents[0].LastText != "Finished" || w.Agents[0].LatestTool.Name != "Bash" {
 				t.Fatalf("final details froze before final append: %+v, agent %+v", w, w.Agents[0])
@@ -403,7 +398,7 @@ func TestWorkflowFinalRefreshesAgentDetails(t *testing.T) {
 			if completedAgent && w.Agents[0].EndedAt.Format(time.RFC3339) != "2026-01-01T00:01:00Z" {
 				t.Fatalf("done agent end = %v", w.Agents[0].EndedAt)
 			}
-			if again := readWorkflow(subagents, parent, run, ""); !reflect.DeepEqual(again, w) {
+			if again := subagentlife.ReadWorkflow(subagents, parent, run, ""); !reflect.DeepEqual(again, w) {
 				t.Fatalf("final cache changed: %+v -> %+v", w, again)
 			}
 		})
@@ -438,7 +433,7 @@ func TestWorkflowFailedAgents(t *testing.T) {
 	}
 	run := proto.Workflow{TaskID: "task", RunID: "wf_fail", Status: proto.WorkflowRunning, Running: true, Phases: []string{"Audit", "Verify"},
 		StartedAt: time.Now().Add(-time.Hour)}
-	w, _ := workflowProgress(&wfJournal{}, dir, "", parent, run, "")
+	w, _ := subagentlife.WorkflowProgress(&subagentlife.WFJournal{}, dir, "", parent, run, "")
 	if w.AgentsStarted != 3 || w.AgentsDone != 1 || w.AgentsFailed != 1 || w.AgentsRunning != 1 || w.Tokens != 30 {
 		t.Fatalf("run counters = %+v", w)
 	}
@@ -466,7 +461,7 @@ func TestWorkflowFailedAgents(t *testing.T) {
 	// The run ends: the one still at it stopped, the failed one is still a failure.
 	ended := time.Now()
 	run.Status, run.Running, run.EndedAt = proto.WorkflowKilled, false, ended
-	w, _ = workflowProgress(&wfJournal{}, dir, "", parent, run, "")
+	w, _ = subagentlife.WorkflowProgress(&subagentlife.WFJournal{}, dir, "", parent, run, "")
 	if w.AgentsDone != 1 || w.AgentsFailed != 1 || w.AgentsRunning != 0 {
 		t.Fatalf("ended run counters = %+v", w)
 	}
@@ -479,7 +474,7 @@ func TestWorkflowFailedAgents(t *testing.T) {
 	_, _, sess2 := workflowSession(t)
 	writeRun(t, sess2, "wf_ok", `{"type":"started","agentId":"a","phase":"Audit"}`+"\n"+`{"type":"result","agentId":"a"}`+"\n",
 		map[string]string{"a": "done"}, time.Minute)
-	ok, _ := workflowProgress(&wfJournal{}, filepath.Join(sess2, "subagents", "workflows", "wf_ok"), "", parent, run, "")
+	ok, _ := subagentlife.WorkflowProgress(&subagentlife.WFJournal{}, filepath.Join(sess2, "subagents", "workflows", "wf_ok"), "", parent, run, "")
 	if wire, _ := json.Marshal(ok); strings.Contains(string(wire), "failed") {
 		t.Fatalf("no failures, yet: %s", wire)
 	}
@@ -518,7 +513,7 @@ func TestWorkflowAgentFailsWhileRead(t *testing.T) {
 		t.Fatalf("no agent %s in %+v", id, w.Agents)
 		return proto.WorkflowAgent{}
 	}
-	w := readWorkflow(subagents, parent, run, "")
+	w := subagentlife.ReadWorkflow(subagents, parent, run, "")
 	if b := agent(w, "b"); w.AgentsRunning != 2 || w.AgentsFailed != 0 || w.Tokens != 30 || b.Status != "running" || b.Tokens != 10 {
 		t.Fatalf("while b runs: %+v, b %+v", w, b)
 	}
@@ -539,7 +534,7 @@ func TestWorkflowAgentFailsWhileRead(t *testing.T) {
 		}
 	}
 	expireWorkflow(dir)
-	w = readWorkflow(subagents, parent, run, "")
+	w = subagentlife.ReadWorkflow(subagents, parent, run, "")
 	b := agent(w, "b")
 	if w.AgentsDone != 1 || w.AgentsFailed != 1 || w.AgentsRunning != 1 || w.Tokens != 30 || w.Calls != 1 {
 		t.Fatalf("after b failed: %+v", w)
@@ -594,7 +589,7 @@ func TestWorkflowRetriedAgent(t *testing.T) {
 	}
 	run := proto.Workflow{TaskID: "task", RunID: "wf_retry", Status: proto.WorkflowRunning, Running: true,
 		Phases: []string{"Probe", "Investigate"}, StartedAt: time.Now().Add(-time.Hour)}
-	w, _ := workflowProgress(&wfJournal{}, dir, "", parent, run, "")
+	w, _ := subagentlife.WorkflowProgress(&subagentlife.WFJournal{}, dir, "", parent, run, "")
 	if w.AgentsStarted != 3 || w.AgentsDone != 2 || w.AgentsRunning != 1 || w.Phase != "Investigate" || w.PhaseIndex != 2 {
 		t.Fatalf("run counters = %+v", w)
 	}
@@ -617,7 +612,7 @@ func TestWorkflowRetriedAgent(t *testing.T) {
 	// Ended: the replaced attempt is not a stopped agent either.
 	ended := time.Now()
 	run.Status, run.Running, run.EndedAt = proto.WorkflowCompleted, false, ended
-	w, _ = workflowProgress(&wfJournal{}, dir, "", parent, run, "")
+	w, _ = subagentlife.WorkflowProgress(&subagentlife.WFJournal{}, dir, "", parent, run, "")
 	if w.AgentsStarted != 3 || w.AgentsDone != 2 || len(w.Agents) != 3 || w.PhaseStats[0] != (proto.WorkflowPhaseStats{Title: "Probe", Started: 2, Done: 2}) {
 		t.Fatalf("ended run = %+v", w)
 	}
@@ -651,24 +646,24 @@ func TestWorkflowRetriedAgentWhileRead(t *testing.T) {
 		expireWorkflow(dir)
 	}
 
-	if w := readWorkflow(subagents, parent, run, ""); probe(w) != (proto.WorkflowPhaseStats{Title: "Probe", Started: 2, Done: 1, Running: 1}) {
+	if w := subagentlife.ReadWorkflow(subagents, parent, run, ""); probe(w) != (proto.WorkflowPhaseStats{Title: "Probe", Started: 2, Done: 1, Running: 1}) {
 		t.Fatalf("while a stalls: %+v", w.PhaseStats)
 	}
 	appendJournal(`{"type":"started","key":"v2:probe-a","agentId":"a2","label":"probe:model-a","phase":"Probe"}` + "\n")
-	w := readWorkflow(subagents, parent, run, "")
+	w := subagentlife.ReadWorkflow(subagents, parent, run, "")
 	if probe(w) != (proto.WorkflowPhaseStats{Title: "Probe", Started: 2, Done: 1, Running: 1}) || w.AgentsStarted != 2 ||
 		len(w.Agents) != 2 || w.Agents[1].ID != "a2" || !w.Agents[1].Running {
 		t.Fatalf("while the retry runs: %+v", w)
 	}
 	appendJournal(`{"type":"result","key":"v2:probe-a","agentId":"a2","result":"OK"}` + "\n")
-	w = readWorkflow(subagents, parent, run, "")
+	w = subagentlife.ReadWorkflow(subagents, parent, run, "")
 	if probe(w) != (proto.WorkflowPhaseStats{Title: "Probe", Started: 2, Done: 2}) || w.AgentsRunning != 0 {
 		t.Fatalf("after the retry returned: %+v", w)
 	}
 
 	// A late line for the replaced attempt changes nothing: the call is its latest attempt's.
 	appendJournal(`{"type":"failed","key":"v2:probe-a","agentId":"a"}` + "\n")
-	if w = readWorkflow(subagents, parent, run, ""); w.AgentsDone != 2 || w.AgentsFailed != 0 || len(w.Agents) != 2 {
+	if w = subagentlife.ReadWorkflow(subagents, parent, run, ""); w.AgentsDone != 2 || w.AgentsFailed != 0 || len(w.Agents) != 2 {
 		t.Fatalf("after a late line for the replaced attempt: %+v", w)
 	}
 
@@ -677,7 +672,7 @@ func TestWorkflowRetriedAgentWhileRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	expireWorkflow(dir)
-	if w = readWorkflow(subagents, parent, run, ""); w.AgentsStarted != 1 || len(w.Agents) != 1 || w.Agents[0].ID != "x" || !w.Agents[0].Running {
+	if w = subagentlife.ReadWorkflow(subagents, parent, run, ""); w.AgentsStarted != 1 || len(w.Agents) != 1 || w.Agents[0].ID != "x" || !w.Agents[0].Running {
 		t.Fatalf("after a rewrite: %+v", w)
 	}
 }
@@ -711,7 +706,7 @@ func TestWorkflowAgentKeys(t *testing.T) {
 			_, parent, sess := workflowSession(t)
 			writeRun(t, sess, "wf_keys", tt.journal, nil, time.Minute)
 			run := proto.Workflow{TaskID: "task", RunID: "wf_keys", Status: proto.WorkflowRunning, Running: true, StartedAt: time.Now().Add(-time.Hour)}
-			w, _ := workflowProgress(&wfJournal{}, filepath.Join(sess, "subagents", "workflows", "wf_keys"), "", parent, run, "")
+			w, _ := subagentlife.WorkflowProgress(&subagentlife.WFJournal{}, filepath.Join(sess, "subagents", "workflows", "wf_keys"), "", parent, run, "")
 			var got []string
 			for _, a := range w.Agents {
 				got = append(got, a.ID.String()+"="+string(a.Status))
@@ -744,31 +739,29 @@ func TestWorkflowJournalIncremental(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var j wfJournal
+	var j subagentlife.WFJournal
 	state := func() string {
 		var out []string
-		for _, a := range j.agents {
-			out = append(out, a.id+"="+cmpStr(string(a.outcome), "running"))
-		}
+		out = append(out, j.AgentStateLines()...)
 		return strings.Join(out, ",")
 	}
 	write(`{"type":"launched"}` + "\n" + `{"type":"started","agentId":"a"}` + "\n" + `{"type":"started","agentId":"b"}` + "\n")
-	j.update(path)
+	j.Update(path)
 	if got := state(); got != "a=running,b=running" {
 		t.Fatalf("first read: %s", got)
 	}
 	appendTo(`{"type":"result","agentId":"a","result":{"answer":"` + strings.Repeat("x", 4096) + `"}}` + "\n" + `{"type":"fai`)
-	j.update(path)
+	j.Update(path)
 	if got := state(); got != "a=done,b=running" {
 		t.Fatalf("after a result and half a line: %s", got)
 	}
 	appendTo(`led","agentId":"b"}` + "\n")
-	j.update(path)
+	j.Update(path)
 	if got := state(); got != "a=done,b=failed" {
 		t.Fatalf("after the line's end: %s", got)
 	}
 	write(`{"type":"started","agentId":"x"}` + "\n")
-	j.update(path)
+	j.Update(path)
 	if got := state(); got != "x=running" {
 		t.Fatalf("after a rewrite: %s", got)
 	}
@@ -778,14 +771,14 @@ func TestWorkflowJournalIncremental(t *testing.T) {
 	if err := os.Rename(path+".new", path); err != nil {
 		t.Fatal(err)
 	}
-	j.update(path)
+	j.Update(path)
 	if got := state(); got != "y=running,z=running" {
 		t.Fatalf("after a replacement: %s", got)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	j.update(path)
+	j.Update(path)
 	if got := state(); got != "" {
 		t.Fatalf("without a journal: %s", got)
 	}
@@ -812,38 +805,38 @@ func TestWorkflowEndedRunIsCached(t *testing.T) {
 	}
 	ended := time.Now()
 	run := proto.Workflow{TaskID: "t", RunID: "wf_done", Status: proto.WorkflowCompleted, StartedAt: ended.Add(-time.Hour), EndedAt: ended}
-	if w := readWorkflow(subagents, parent, run, ""); w.AgentsStarted != 1 || w.Running {
+	if w := subagentlife.ReadWorkflow(subagents, parent, run, ""); w.AgentsStarted != 1 || w.Running {
 		t.Fatalf("first read: %+v", w)
 	}
 	appendJournal(dir, "b")
 	expireWorkflow(dir)
-	if w := readWorkflow(subagents, parent, run, ""); w.AgentsStarted != 1 {
+	if w := subagentlife.ReadWorkflow(subagents, parent, run, ""); w.AgentsStarted != 1 {
 		t.Fatalf("an ended run was read again: %+v", w)
 	}
 	if err := os.WriteFile(filepath.Join(sess, "workflows", "wf_done.json"), []byte(`{"status":"completed","workflowName":"named"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	expireWorkflow(dir)
-	w := readWorkflow(subagents, parent, run, "")
+	w := subagentlife.ReadWorkflow(subagents, parent, run, "")
 	if w.AgentsStarted != 2 || w.Name != "named" {
 		t.Fatalf("its state file showed up: %+v", w)
 	}
 	appendJournal(dir, "c")
 	expireWorkflow(dir)
-	if again := readWorkflow(subagents, parent, run, ""); !reflect.DeepEqual(again, w) {
+	if again := subagentlife.ReadWorkflow(subagents, parent, run, ""); !reflect.DeepEqual(again, w) {
 		t.Fatalf("a run with its state file was read again: %+v", again)
 	}
 
 	// Stalled: the transcript says it runs, nothing moved for long. It may move again.
 	writeRun(t, sess, "wf_stalled", `{"type":"started","agentId":"s","phase":"Audit"}`+"\n", map[string]string{"s": "…"}, 2*time.Hour)
 	stalled := proto.Workflow{TaskID: "s", RunID: "wf_stalled", Status: proto.WorkflowRunning, Running: true, StartedAt: time.Now().Add(-3 * time.Hour)}
-	if w := readWorkflow(subagents, parent, stalled, ""); w.Status != proto.WorkflowStalled {
+	if w := subagentlife.ReadWorkflow(subagents, parent, stalled, ""); w.Status != proto.WorkflowStalled {
 		t.Fatalf("stalled: %+v", w)
 	}
 	sdir := filepath.Join(subagents, "workflows", "wf_stalled")
 	appendJournal(sdir, "s2")
 	expireWorkflow(sdir)
-	if w := readWorkflow(subagents, parent, stalled, ""); w.Status != proto.WorkflowRunning || w.AgentsStarted != 2 {
+	if w := subagentlife.ReadWorkflow(subagents, parent, stalled, ""); w.Status != proto.WorkflowRunning || w.AgentsStarted != 2 {
 		t.Fatalf("a stalled run that moved again: %+v", w)
 	}
 }

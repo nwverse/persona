@@ -1,9 +1,6 @@
 package node
 
 import (
-	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
-	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
-
 	"context"
 	"os"
 	"os/exec"
@@ -13,21 +10,20 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 )
 
 // resetExtraPathForTest forgets what node.configure said once the test is done (t.Setenv puts PATH back).
 func resetExtraPathForTest(t *testing.T) {
 	t.Helper()
-	reset := func() {
-		extraPath.mu.Lock()
-		extraPath.base, extraPath.dirs = nil, nil
-		extraPath.mu.Unlock()
-	}
+	reset := func() { workspace.NodePath = &workspace.ToolPath{} }
 	reset()
 	t.Cleanup(reset)
 }
 
-// Simulated exec restarts reset in-process extraPath state while keeping PATH; New stays idempotent and cleans
+// Simulated exec restarts reset in-process ToolPath state while keeping PATH; New stays idempotent and cleans
 // duplicates inherited from an older image.
 func TestNewNodeExecRestartsDoNotGrowPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -49,9 +45,7 @@ func TestNewNodeExecRestartsDoNotGrowPath(t *testing.T) {
 		if path != "" {
 			t.Setenv("PATH", path)
 		}
-		extraPath.mu.Lock()
-		extraPath.base, extraPath.dirs = nil, nil
-		extraPath.mu.Unlock()
+		workspace.NodePath = &workspace.ToolPath{}
 		if _, err := New("test"); err != nil {
 			t.Fatal(err)
 		}
@@ -134,7 +128,7 @@ func TestReconnectedNodeCanStillTakeOutExtraPath(t *testing.T) {
 	if got := os.Getenv("PATH"); got != made {
 		t.Fatalf("PATH after []\n got %q\nwant %q", got, made)
 	}
-	if got := herdrToolDirs(home); slices.Contains(got, "/opt/tools/bin") {
+	if got := workspace.NodePath.ToolDirs(home); slices.Contains(got, "/opt/tools/bin") {
 		t.Fatalf("herdr's tool directories kept the old entry: %q", got)
 	}
 	// someone else set PATH meanwhile: that one is the base, with the node's directories in front as at a first start
@@ -157,7 +151,7 @@ func TestConfigureExtraPath(t *testing.T) {
 	base := "/usr/bin:/bin"
 	t.Setenv("PATH", base)
 	resetExtraPathForTest(t)
-	resetExtraPath(base)
+	workspace.NodePath.Reset(base)
 	n, home := testNode(t)
 	configure := func(params map[string]any) {
 		t.Helper()
@@ -177,26 +171,16 @@ func TestConfigureExtraPath(t *testing.T) {
 	if got := os.Getenv("PATH"); got != "/opt/other/bin:"+base {
 		t.Fatalf("replaced: %q", got)
 	}
-	if got := herdrToolDirs(home); !slices.Equal(got, []string{"/opt/other/bin"}) {
+	if got := workspace.NodePath.ToolDirs(home); !slices.Equal(got, []string{"/opt/other/bin"}) {
 		t.Fatalf("herdr's tool directories: %q", got)
 	}
 	shims := mkdir(t, filepath.Join(home, ".local", "share", "mise", "shims"))
-	if got := herdrToolDirs(home); !slices.Equal(got, []string{"/opt/other/bin", shims}) {
+	if got := workspace.NodePath.ToolDirs(home); !slices.Equal(got, []string{"/opt/other/bin", shims}) {
 		t.Fatalf("herdr's tool directories with mise: %q", got)
 	}
 	configure(map[string]any{"extra_path": []string{}})
 	if got := os.Getenv("PATH"); got != base {
 		t.Fatalf("taken out: %q", got)
-	}
-}
-
-// The herdr server's login shell starts from the system's directories with the tool directories after them, and
-// still nothing of the node's own PATH.
-func TestHerdrServerEnvHasToolDirs(t *testing.T) {
-	environ := []string{"HOME=/Users/me", "PATH=/Users/me/.persona/bin:/usr/bin"}
-	got := termherdr.ServerEnv(environ, "/bin/zsh", []string{"/opt/tools/bin", "/Users/me/.local/share/mise/shims"})
-	if !slices.Contains(got, "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/tools/bin:/Users/me/.local/share/mise/shims") {
-		t.Fatalf("env %q", got)
 	}
 }
 
@@ -247,7 +231,7 @@ func TestWorktreeFilterFromVersionManagerShims(t *testing.T) {
 	if got := localws.GitFailure(err); !strings.Contains(got, "persona-test-lfs") {
 		t.Fatalf("the failure does not name the filter: %q (git said %q)", got, err)
 	}
-	t.Setenv("PATH", withDirsAfter(base, versionManagerShims(home, func(string) string { return "" })))
+	t.Setenv("PATH", workspace.WithDirsAfter(base, workspace.VersionManagerShims(home, func(string) string { return "" })))
 	if err := add("with"); err != nil {
 		t.Fatalf("with the shims on PATH: %s", localws.GitFailure(err))
 	}

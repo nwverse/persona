@@ -58,13 +58,45 @@ data class ChatSnapshot(
     val pageEpoch: Long = 0L,
     /** True when live pushes or incremental catch-up items arrived after the last authoritative latest page. */
     val liveUpdatedAfterPage: Boolean = false,
+    /** Source-authoritative timeline metadata returned by negotiated `timeline_meta=1` reads (#37328). */
+    val timelineEntries: List<persona.core.contracts.generated.TimelineEntryMeta> = emptyList(),
+    /** Exclusive transcript lower bound (`clear_floor_seq`) after a direction clear; null when no clear floor is active. */
+    val clearFloorSeq: Int? = null,
+    /** True once the user has explicitly entered before-clear paging mode (`include_before_clear=1`). */
+    val showingBeforeClear: Boolean = false,
+    /** Next `before_seq` cursor while paging above [clearFloorSeq] with `include_before_clear=1`; null when exhausted or inactive. */
+    val beforeClearNextSeq: Int? = null,
 )
+
+/**
+ * How latest and `before_seq` `/items` reads ask the hub to fold background activity:
+ * - [Legacy]: old `fold_background=1` (when [enabled]) or unfolded (when false).
+ * - [Timeline]: adopted `ui_placements_timeline_v2` read policy sending `timeline_meta=1` and typed
+ *   [foldClasses] (an empty set means every class is outside: neither `fold_classes` nor `fold_background=1`).
+ */
+sealed interface BackgroundFoldRequest {
+    data class Legacy(val enabled: Boolean) : BackgroundFoldRequest
+    data class Timeline(val foldClasses: Set<persona.core.contracts.generated.TimelineEntryClass>) : BackgroundFoldRequest
+}
 
 interface ChatRepository {
     /** Complete current text in every snapshot, including each ordinary streaming delta. */
     fun observe(session: SessionKey): Flow<ChatSnapshot>
 
     suspend fun loadOlder(session: SessionKey)
+    /**
+     * Explicitly enter before-clear paging mode (`include_before_clear=1&before_seq=<clear_floor_seq + 1>`) to load
+     * pre-clear transcript history above the active clear floor. Subsequent [loadOlder] calls preserve this mode until
+     * a new clear boundary or history generation replaces the conversation.
+     */
+    suspend fun loadBeforeClearHistory(session: SessionKey) = Unit
+    /**
+     * Apply an accepted direction-clear boundary (`history` and `clearFloorSeq`) immediately before reloading,
+     * discarding stale pre-clear items/cursors and resetting before-clear paging state.
+     */
+    suspend fun applyDirectionClear(session: SessionKey, history: String, clearFloorSeq: Int) {
+        retryLatest(session)
+    }
     /** Explicitly retries loading the latest `/items` page (cancelling any pending auto-retry backoff). */
     suspend fun retryLatest(session: SessionKey) = Unit
     /** Bounded full-page reread to confirm an apparently empty settled turn without flashing retry banners. */
@@ -91,6 +123,17 @@ interface ChatRepository {
      * multi-hub wrappers can route to the owning stack's repository like [expandFold] / [loadRange].
      */
     suspend fun setBackgroundFoldRequest(session: SessionKey, enabled: Boolean) = Unit
+
+    /**
+     * Set this session's latest / `before_seq` background-fold read policy: either legacy `fold_background` or an
+     * adopted timeline policy (`timeline_meta=1` + `fold_classes`, #37328). Never applies to `after_seq` or ranges.
+     */
+    suspend fun setBackgroundFoldPolicy(session: SessionKey, policy: BackgroundFoldRequest) {
+        when (policy) {
+            is BackgroundFoldRequest.Legacy -> setBackgroundFoldRequest(session, policy.enabled)
+            is BackgroundFoldRequest.Timeline -> setBackgroundFoldRequest(session, false)
+        }
+    }
 
     /**
      * Items in `[fromSeq, throughSeq]` for search in chat, without opening the fold in the transcript

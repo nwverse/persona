@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -25,7 +26,7 @@ func growingTranscript(tb testing.TB) (*Node, string, *os.File) {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { f.Close() })
-	n := &Node{bgScans: map[string]*bgScan{}}
+	n := &Node{}
 	n.backgroundTasks(path)
 	return n, path, f
 }
@@ -72,12 +73,12 @@ func TestBackgroundTasksGrowingReusesReader(t *testing.T) {
 	if per > 128<<10 {
 		t.Errorf("a one-line scan allocates %.0f bytes, want under %d", per, 128<<10)
 	}
-	if st, _ := os.Stat(path); n.bgScans[path].off != st.Size() {
-		t.Errorf("scanned up to %d of %d bytes", n.bgScans[path].off, st.Size())
+	if st, _ := os.Stat(path); n.transcriptMetaCache.Scans().Value(path).off != st.Size() {
+		t.Errorf("scanned up to %d of %d bytes", n.transcriptMetaCache.Scans().Value(path).off, st.Size())
 	}
 }
 
-// referenceBackground is what scanBackground finds in src read whole: the complete short lines it parses, in order.
+// referenceBackground is what nodeassistant.ScanBackground finds in src read whole: the complete short lines it parses, in order.
 func referenceBackground(src []byte) transcript.Meta {
 	var m transcript.Meta
 	for {
@@ -87,8 +88,8 @@ func referenceBackground(src []byte) transcript.Meta {
 		}
 		l := src[:i]
 		src = src[i+1:]
-		if len(l) < 64<<10 && (containsAny(l, bgMarkers) || containsAny(l, transcript.GoalMarkers) || containsAny(l, transcript.UltracodeMarkers) ||
-			containsAny(l, transcript.PlanMarkers) || containsAny(l, m.PlanPending())) {
+		if len(l) < 64<<10 && (nodeassistant.ContainsAny(l, nodeassistant.BackgroundMarkers) || nodeassistant.ContainsAny(l, transcript.GoalMarkers) || nodeassistant.ContainsAny(l, transcript.UltracodeMarkers) ||
+			nodeassistant.ContainsAny(l, transcript.PlanMarkers) || nodeassistant.ContainsAny(l, m.PlanPending())) {
 			transcript.ParseLine(0, bytes.Clone(l), &m)
 		}
 		m.ObserveNamingMetadata(l)
@@ -131,7 +132,7 @@ func TestBackgroundTasksPooledMatchesWholeRead(t *testing.T) {
 	dir := t.TempDir()
 	path, other := filepath.Join(dir, "s.jsonl"), filepath.Join(dir, "other.jsonl")
 	scribble := bytes.Repeat([]byte(`{"type":"assistant","uuid":"x","message":{"role":"assistant","content":[{"type":"text","text":"zzzzzzzz"}]}}`+"\n"), 4000)
-	n := &Node{bgScans: map[string]*bgScan{}}
+	n := &Node{}
 	var sc *bgScan
 	for upto := 0; ; upto += 37<<10 + 13 { // cuts land mid-line
 		upto = min(upto, len(data))
@@ -142,10 +143,10 @@ func TestBackgroundTasksPooledMatchesWholeRead(t *testing.T) {
 		if err := os.WriteFile(other, scribble, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		delete(n.bgScans, other)
+		n.transcriptMetaCache.Scans().Delete(other)
 		n.backgroundTasks(other)
 		if upto == len(data) {
-			sc = n.bgScans[path]
+			sc = n.transcriptMetaCache.Scans().Value(path)
 			break
 		}
 	}

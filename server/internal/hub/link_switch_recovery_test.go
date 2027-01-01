@@ -131,7 +131,7 @@ func TestLinkSwitchHubStoppedMidBegin(t *testing.T) {
 		PairHash: hashToken("jp_x"), Outcome: devicewire.LinkSwitchRolledBack}), bus.CodeInvalidParams)
 	refusedWith(t, "a success with no code", busEnd(h, nil, devicewire.LinkSwitchEnd{MachineID: "lsw-bare", Operation: op,
 		Outcome: devicewire.LinkSwitchSucceeded}), bus.CodeInvalidParams)
-	if _, ok := h.authenticate(ctx, cred); !ok || diskKind(t, h, "lsw-bare") != "link" {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, cred, h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-bare") != "link" {
 		t.Fatal("a refused end changed something")
 	}
 	requireNoError(t, busEnd(h, nil, devicewire.LinkSwitchEnd{MachineID: "lsw-bare", Operation: op, Outcome: devicewire.LinkSwitchRolledBack}))
@@ -192,7 +192,7 @@ func TestLinkSwitchEndsAreFinal(t *testing.T) {
 	}
 	refusedWith(t, "the first's hash, rolling back the second", end(second, got1.PairHash, devicewire.LinkSwitchRolledBack), bus.CodeInvalidParams)
 	refusedWith(t, "the first's hash, the second succeeding", end(second, got1.PairHash, devicewire.LinkSwitchSucceeded), bus.CodeInvalidParams)
-	if _, ok := h.authenticate(ctx, cred); !ok || diskKind(t, h, "lsw-box") != "link" {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, cred, h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-box") != "link" {
 		t.Fatal("an old or foreign end undid the switch under way")
 	}
 	requireNoError(t, end(second, got2.PairHash, devicewire.LinkSwitchSucceeded))
@@ -208,9 +208,7 @@ func TestLinkSwitchEndFromAnotherManager(t *testing.T) {
 	code, out := redeem(t, h, pairTokenOf(t, got.Link), `{}`)
 	requireThat(t, code == 200, "redeem %d", code)
 	cred := out["token"].(string)
-	h.devices.mu.Lock()
-	h.devices.assign = map[string]string{"lsw-box": "m-0e0e0e"} // moved meanwhile (a race; a move waits for the switch)
-	h.devices.mu.Unlock()
+	_ = h.devices.owners.Transfer(context.Background(), nil, "lsw-box", "m-0e0e0e", "") // moved meanwhile (a race; a move waits for the switch)
 	third := &busConn{ident: db.BusIdentity{ID: "m-0d0d0d"}}
 	for _, c := range []struct {
 		name string
@@ -219,13 +217,13 @@ func TestLinkSwitchEndFromAnotherManager(t *testing.T) {
 	}{{"a manager that did not begin it", third, got.PairHash}, {"without its hash", nil, ""}, {"another hash", nil, hashToken("jp_x")}} {
 		refusedWith(t, c.name, busEnd(h, c.conn, devicewire.LinkSwitchEnd{MachineID: "lsw-box", Operation: op, PairHash: c.hash,
 			Outcome: devicewire.LinkSwitchRolledBack}), devicewire.LinkSwitchCodeNoMachine)
-		if _, ok := h.authenticate(ctx, cred); !ok || !h.linkSwitch.live("lsw-box", time.Now()) {
+		if _, ok := h.devtok.devices.Authenticate[principal](ctx, cred, h.credentialLookupDeps()); !ok || !h.linkSwitch.live("lsw-box", time.Now()) {
 			t.Fatalf("%s: changed something", c.name)
 		}
 	}
 	refusedWith(t, "its own, with its hash", busEnd(h, nil, devicewire.LinkSwitchEnd{MachineID: "lsw-box", Operation: op, PairHash: got.PairHash,
 		Outcome: devicewire.LinkSwitchRolledBack}), devicewire.LinkSwitchCodeRolledBackGone)
-	if _, ok := h.authenticate(ctx, cred); ok || h.linkSwitch.live("lsw-box", time.Now()) || diskKind(t, h, "lsw-box") != "link" {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, cred, h.credentialLookupDeps()); ok || h.linkSwitch.live("lsw-box", time.Now()) || diskKind(t, h, "lsw-box") != "link" {
 		t.Fatal("its credential, its switch or its kind")
 	}
 	wantSwitchSteps(t, database, "lsw-box", op, "begin", "begun", "rolled_back")

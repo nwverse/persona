@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/echomatch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -24,7 +25,7 @@ import (
 // screen is not one to type into, the session is listed as needing the user, with why, instead of idle.
 
 // firstPromptWait is how long the transcript has to show the first message after it was typed; firstPromptRecover how
-// long Claude then has to show its input box again before the message is typed once more. Tests shorten both.
+// long Claude then has to show its input box again before the message is typed once more. Tests doctor.Shorten both.
 var firstPromptWait, firstPromptRecover = 15 * time.Second, 30 * time.Second
 
 // firstPromptTries is how many times the first message is typed at most.
@@ -46,7 +47,7 @@ func (n *Node) firstPrompt(ctx context.Context, pane, id, prompt string, a *host
 	}
 	watch := n.watchPrompt(id, prompt)
 	if watch == nil {
-		watch = &promptWatch{want: echoWords(prompt)} // a new transcript can appear only after the first prompt
+		watch = &promptWatch{want: echomatch.Words(prompt)} // a new transcript can appear only after the first prompt
 	}
 	watch.after = since
 	draft := n.firstDraftFor(id, prompt)
@@ -85,7 +86,7 @@ func (n *Node) firstPrompt(ctx context.Context, pane, id, prompt string, a *host
 }
 
 // firstAfterDialogWait is how long a first message held back by a dialog waits for it to be answered;
-// firstAfterDialogPoll how often the pane is looked at meanwhile. Tests shorten both.
+// firstAfterDialogPoll how often the pane is looked at meanwhile. Tests doctor.Shorten both.
 var firstAfterDialogWait, firstAfterDialogPoll = 30 * time.Minute, time.Second
 
 // holdFirstForDialog lists the session as needing the user (lostDialogHeld) and, in the background, types its first
@@ -179,7 +180,7 @@ func (n *Node) typeFirstAfterDialog(pane, id, prompt string) string {
 	typedAt := time.Now()
 	watch := n.watchPrompt(id, prompt) // as firstPrompt: the transcript may only appear with this message
 	if watch == nil {
-		watch = &promptWatch{want: echoWords(prompt)}
+		watch = &promptWatch{want: echomatch.Words(prompt)}
 	}
 	watch.after = typedAt
 	draft := n.firstDraftFor(id, prompt)
@@ -199,7 +200,7 @@ func (n *Node) typeFirstAfterDialog(pane, id, prompt string) string {
 func (n *Node) boxFreeAfterDialog(ctx context.Context, pane string) (ready, gone bool) {
 	a, err := n.paneAgent(ctx, pane)
 	if errors.Is(err, host.ErrNoAgent) || err == nil && a.Agent != "" && a.Agent != "claude" {
-		return false, n.shellInFront(ctx, pane)
+		return false, claude.ReadyShellInFront(ctx, pane, readyPort{n})
 	}
 	if err != nil || a.AgentStatus == proto.StatusBlocked || a.AgentStatus == proto.StatusWorking {
 		return false, false
@@ -281,19 +282,19 @@ const (
 	lostTimeout    = "等首条消息送进去超时了，Agent 还没开始：看看电脑上的终端，或者在这里把任务重发一遍。"
 	// lostTries: typed firstPromptTries times (the %d), and it never went in.
 	lostTries = "首条消息送了 %d 次都没进去，Agent 还没开始：看看电脑上的终端，或者在这里把任务重发一遍。"
-	// lostUltracode: the start's ultracode command may still sit in the input box (ultracode.go), or the box could
+	// lostUltracode: the start's ultracode command may still sit in the input box (agentexec/claude/ultracode), or the box could
 	// not be read after it.
 	lostUltracode = "ultracode 的开关命令可能还停在电脑上的输入框里，首条消息没有送进去，Agent 还没开始：看看电脑上的终端，再在这里把任务重发一遍。"
 )
 
 // firstPromptTaken waits for the transcript to show a message from since on, for firstPromptWait after it was typed.
-// While the owned draft remains (including image/long-paste placeholders), retry only Enter, with submitGrace
+// While the owned draft remains (including image/long-paste placeholders), retry only Enter, with claudeTiming.Grace
 // between attempts: image decoding can swallow an early Enter. Never press keys on a dialog or another draft.
 // entered records any attempted Enter, even a failed RPC: its delivery is ambiguous, so the caller must not re-paste.
 // At the deadline, working also counts as taken: typing it again would run it twice.
 func (n *Node) firstPromptTaken(ctx context.Context, pane, id, prompt string, typedAt time.Time, watch *promptWatch, draft *firstDraft) (taken, entered bool) {
 	deadline := typedAt.Add(firstPromptWait)
-	nextEnter := typedAt.Add(submitGrace)
+	nextEnter := typedAt.Add(n.claudeTiming.Grace)
 	for {
 		select {
 		case <-ctx.Done():
@@ -315,7 +316,7 @@ func (n *Node) firstPromptTaken(ctx context.Context, pane, id, prompt string, ty
 				entered = true
 				n.logf("start %s: first prompt still in the input box, pressing enter", id)
 				_ = n.sendKeys(ctx, pane, "enter")
-				nextEnter = time.Now().Add(submitGrace)
+				nextEnter = time.Now().Add(n.claudeTiming.Grace)
 			}
 		}
 	}
@@ -352,7 +353,7 @@ func (n *Node) firstDraftFor(id, prompt string) *firstDraft {
 }
 
 func (d *firstDraft) matches(box, prompt string) bool {
-	if !pendingPrompt(box, prompt) {
+	if !claude.PendingPrompt(box, prompt) {
 		return false
 	}
 	if pastePlaceholder.MatchString(box) {
@@ -463,7 +464,7 @@ func (n *Node) lostFirstPrompt(id, status string) string {
 	}
 	if status == proto.StatusWorking || n.promptedSince(id, p.at) {
 		n.lostFirst.clear(id)
-		n.dropHandoff(id, nil) // a switch's handoff waiting for this message (engine_switch.go) missed it
+		n.state.ConsumeHandoff(id, nil) // a switch's handoff waiting for this message (sessionexec/switchflow/move.go) missed it
 		return ""
 	}
 	return p.why

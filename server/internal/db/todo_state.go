@@ -109,6 +109,9 @@ type TodoStateRow struct {
 	supervisionUpdatedAt               *time.Time
 }
 
+// StateRevision returns the persisted todos.state_revision observed in this state row.
+func (r TodoStateRow) StateRevision() int64 { return r.revision }
+
 // todoStateBasis compares just the facts from which an axis derives. For example, a retitle or a read receipt
 // cannot discard an execution ask. A receipt can acknowledge a delivery for an old client. Use numeric instants so
 // the stored basis stays comparable across connections with different time zones.
@@ -122,6 +125,10 @@ const todoStateBasis = `jsonb_build_array(
 		last_review.value->'recheck_at', last_review.value->'hold_released', last_review.value->'park_ended_at',
 		last_review.value->'restate_at', s.waits->'work')
 )`
+
+// The legacy checks use the same JSON value up to three times per row.
+// Keep it behind a projection boundary so PostgreSQL computes it once.
+const todoStateBasisJoin = `CROSS JOIN LATERAL (SELECT ` + todoStateBasis + ` AS value OFFSET 0) basis`
 
 const todoStateLastReview = `CROSS JOIN LATERAL (SELECT s.reviews->-1 AS value OFFSET 0) last_review`
 
@@ -166,14 +173,14 @@ var todoStateColumns = `t.id, t.xmin::text, t.state_revision, COALESCE(s.xmin::t
 		CASE WHEN s.state = 'needs_user' AND t.state_legacy_basis->1 IS DISTINCT FROM basis.value->1
 			THEN (SELECT ` + settingmap.Entry("t.id") + ` FROM settings WHERE key = 'assistant.acceptance') END`
 
-const todoStateTables = `todos t
+const todoStateTables = todosTable + ` t
 	LEFT JOIN todo_supervision s ON s.todo_id = t.id
 	LEFT JOIN todo_repository_sets r ON r.todo_id = t.id`
 
 var todoStateSelect = `SELECT ` + todoStateColumns + `
 	FROM ` + todoStateTables + `
 	` + todoStateLastReview + `
-	CROSS JOIN LATERAL (SELECT ` + todoStateBasis + ` AS value) basis`
+	` + todoStateBasisJoin
 
 func queryTodoState(ctx context.Context, q queryRower, id string) (TodoStateRow, error) {
 	return scanTodoState(q.QueryRow(ctx, todoStateSelect+` WHERE t.id = $1`, id))
@@ -248,7 +255,8 @@ func WriteTodoStateTx(ctx context.Context, tx pgx.Tx, prior TodoStateRow, next T
 	}
 	legacy := projection.Todo
 	if projection.resetUserCheck {
-		if _, err := tx.Exec(ctx, `UPDATE todo_supervision SET state = '', pending_since = NULL, updated_at = $2
+		if _, err := tx.Exec(ctx, `UPDATE todo_supervision SET state = '', pending_since = NULL, updated_at = $2,
+			transfer_intent = transfer_id, transfer_supervisor = supervisor, transfer_source = supervisor_source, transfer_updated_at = $2
 			WHERE todo_id = $1 AND state = 'user_check' AND updated_at <= $2`, prior.id, legacy.UpdatedAt); err != nil {
 			return err
 		}
@@ -259,7 +267,7 @@ func WriteTodoStateTx(ctx context.Context, tx pgx.Tx, prior TodoStateRow, next T
 			$17::text AS start_error, $18::timestamptz AS someday_until,
 			$19::timestamptz AS seen_at, $20::timestamptz AS reopened_at
 	)
-	UPDATE todos SET lifecycle = $2, close_reason = NULLIF($3, ''), execution_state = $4,
+	UPDATE `+todosTable+` SET lifecycle = $2, close_reason = NULLIF($3, ''), execution_state = $4,
 		execution_ask_id = NULLIF($5, ''), execution_wait_actor = NULLIF($6, ''), execution_can_wait = $7,
 		execution_wait_source = NULLIF($8, ''), execution_wait_ref = NULLIF($9, ''), execution_wake = NULLIF($10, ''),
 		execution_wake_at = $11, reopen_epoch = $12, run_epoch = $13,
@@ -279,6 +287,17 @@ func WriteTodoStateTx(ctx context.Context, tx pgx.Tx, prior TodoStateRow, next T
 	if err != nil {
 		return err
 	}
+	if legacy.DoneAt != nil && legacy.StartError == "" &&
+		(prior.Legacy.DoneAt == nil || prior.Legacy.StartError != "") {
+		if err := clearTodoQueuedPlansTx(ctx, tx, prior.id, true); err != nil {
+			return err
+		}
+	}
+	if prior.Legacy.DoneAt != nil && legacy.DoneAt == nil {
+		if err := clearClosedAdmissionsTx(ctx, tx, prior.id); err != nil {
+			return err
+		}
+	}
 	if (prior.Legacy.DoneAt == nil) != (legacy.DoneAt == nil) || projection.Supervision != nil {
 		if err := projectMatterReviewTx(ctx, tx, prior.id, legacy.DoneAt != nil, projection.Supervision); err != nil {
 			return err
@@ -297,7 +316,7 @@ func WriteTodoStateTx(ctx context.Context, tx pgx.Tx, prior TodoStateRow, next T
 func lockTodoState(ctx context.Context, tx pgx.Tx, prior TodoStateRow) error {
 	var rowVersion string
 	var revision int64
-	err := tx.QueryRow(ctx, `SELECT xmin::text, state_revision FROM todos WHERE id = $1 FOR UPDATE`, prior.id).
+	err := tx.QueryRow(ctx, `SELECT xmin::text, state_revision FROM `+todosTable+` WHERE id = $1 FOR UPDATE`, prior.id).
 		Scan(&rowVersion, &revision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrTodoNotFound
@@ -416,6 +435,26 @@ func (e todoStateEdit) completed() bool {
 	}
 }
 
+// cancelledFailedStart reports whether a legacy failed-start row was cancelled by its supervision review ledger
+// (done_at and start_error set, done_by empty, supervision state "cancelled", and the latest review verdict
+// "cancelled" at or after done_at; docs/assistant/todo-status-sop.md #24264).
+func (r TodoStateRow) cancelledFailedStart() (bool, error) {
+	if r.Legacy.DoneAt == nil || r.Legacy.StartError == "" || r.Legacy.DoneBy != "" || r.SupervisionState != "cancelled" {
+		return false, nil
+	}
+	if len(r.SupervisionReview) == 0 || string(r.SupervisionReview) == "null" {
+		return false, nil
+	}
+	var review struct {
+		Verdict string    `json:"verdict"`
+		At      time.Time `json:"at"`
+	}
+	if err := json.Unmarshal(r.SupervisionReview, &review); err != nil {
+		return false, err
+	}
+	return review.Verdict == "cancelled" && !review.At.IsZero() && !review.At.Before(*r.Legacy.DoneAt), nil
+}
+
 // TodoRun identifies the to-do round and execution attempt a caller observed before starting work.
 type TodoRun = assistantwire.TodoRun
 
@@ -433,7 +472,7 @@ func (e todoStateEdit) checkRun(expected *TodoRun) error {
 // ReadTodoRun captures the guard before a caller crosses an asynchronous boundary.
 func (d *DB) ReadTodoRun(ctx context.Context, id string) (TodoRun, error) {
 	var run TodoRun
-	err := d.QueryRow(ctx, `SELECT reopen_epoch, run_epoch FROM todos WHERE id = $1`, id).Scan(&run.ReopenEpoch, &run.RunEpoch)
+	err := d.QueryRow(ctx, `SELECT reopen_epoch, run_epoch FROM `+todosTable+` WHERE id = $1`, id).Scan(&run.ReopenEpoch, &run.RunEpoch)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return TodoRun{}, ErrTodoNotFound
 	}
@@ -502,27 +541,43 @@ func (d *DB) queueTodoRun(ctx context.Context, id string, restart bool, expected
 
 // linkTodoRunTx records dispatch in the same transaction as its Agent membership. handedOver takes the to-do out of
 // Someday with that write, whichever state it is in: its computer's list may have linked the Agent, and so set it to
-// running, before the hand-over did (#39661).
-func (d *DB) linkTodoRunTx(ctx context.Context, tx pgx.Tx, id, startError string, linkedAt time.Time, expected *TodoRun, creation, handedOver bool) error {
+// running, before the hand-over did (#39661). When recoverStartFailed advances start_failed -> running, it returns the
+// exact committed TodoRun so callers can bind follow-up evidence to that run epoch.
+func (d *DB) linkTodoRunTx(ctx context.Context, tx pgx.Tx, id, startError string, linkedAt time.Time, expected *TodoRun, creation, handedOver, recoverStartFailed bool) (*TodoRun, error) {
 	edit, err := readTodoStateEdit(ctx, tx, id, d.todoState)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := edit.checkRun(expected); err != nil {
-		return err
+		return nil, err
 	}
 	// Legacy creation IDs name the original direct launch and carry no epoch.
 	if creation && expected == nil && (edit.row.Legacy.ReopenedAt != nil || edit.record.RunEpoch > 1) {
-		return ErrTodoRunChanged
+		return nil, ErrTodoRunChanged
 	}
-	if !edit.completed() && startError == "" {
+	// A legacy cancellation can restore an idle execution axis. A late
+	// session may attach for retirement but must not start another round.
+	cancelled, err := edit.row.cancelledFailedStart()
+	if err != nil {
+		return nil, err
+	}
+	if !edit.completed() && !cancelled && startError == "" {
 		var change TodoStateRecord
+		var recovered bool
+		legacy := edit.row.Legacy
+		legacy.UpdatedAt = linkedAt
 		switch edit.record.ExecutionState {
 		case "idle", "queued":
 			change.ExecutionState = "running"
+		case "start_failed":
+			if recoverStartFailed {
+				recovered = true
+				change.ExecutionState = "running"
+				cleared := TodoRow{SomedayUntil: legacy.SomedayUntil, SeenAt: legacy.SeenAt, ReopenedAt: legacy.ReopenedAt, AutoSeenUndone: legacy.AutoSeenUndone}
+				cleared.ClearStartFailure(linkedAt)
+				legacy = legacyTodo(&cleared)
+			}
 		}
-		legacy := edit.row.Legacy
-		legacy.UpdatedAt = linkedAt
 		putOff := handedOver && legacy.SomedayUntil != nil
 		if putOff {
 			legacy.SomedayUntil = nil
@@ -531,21 +586,57 @@ func (d *DB) linkTodoRunTx(ctx context.Context, tx pgx.Tx, id, startError string
 			}
 		}
 		if change.ExecutionState != "" || putOff {
-			return edit.write(ctx, tx, change, edit.record.AskID, TodoStateProjection{Todo: legacy})
+			if err := edit.write(ctx, tx, change, edit.record.AskID, TodoStateProjection{Todo: legacy}); err != nil {
+				return nil, err
+			}
+			if recovered {
+				return &TodoRun{ReopenEpoch: edit.record.ReopenEpoch, RunEpoch: edit.record.RunEpoch}, nil
+			}
+			return nil, nil
 		}
 	}
-	_, err = tx.Exec(ctx, `UPDATE todos SET updated_at = $2 WHERE id = $1`, id, linkedAt)
-	return err
+	if startError != "" && !edit.completed() && edit.record.ExecutionState == "running" {
+		return nil, d.settleTodoWorkIfNoActiveAgentsTx(ctx, tx, id, linkedAt)
+	}
+	_, err = tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at = $2 WHERE id = $1`, id, linkedAt)
+	return nil, err
 }
 
 // StartTodoWork records a linked Agent resuming an open, idle todo. A queued launch advances when its Agent links.
 func (d *DB) StartTodoWork(ctx context.Context, id string) error {
+	return d.startTodoWork(ctx, id, "", "")
+}
+
+// StartTodoWorkForAgent records an active linked Agent (machineID/sessionID) resuming an open, idle todo.
+// Checking active membership under the todo row lock prevents a delayed turn-start event from re-entering
+// running after that Agent has already been unlinked, released, or removed, returning ErrTodoAgentNotLinked
+// when the agent is no longer actively linked (even if the todo is not currently idle, such as needs_review).
+func (d *DB) StartTodoWorkForAgent(ctx context.Context, id, machineID, sessionID string) error {
+	return d.startTodoWork(ctx, id, machineID, sessionID)
+}
+
+func (d *DB) startTodoWork(ctx context.Context, id, machineID, sessionID string) error {
 	return d.Transaction(ctx, func(tx pgx.Tx) error {
 		_, edit, err := lockTodoStateEdit(ctx, tx, id, d.todoState)
 		if err != nil {
 			return err
 		}
-		if edit.completed() || edit.record.ExecutionState != "idle" {
+		if edit.completed() {
+			return nil
+		}
+		if machineID != "" && sessionID != "" {
+			var linked bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM todo_agents
+				WHERE todo_id = $1 AND machine_id = $2 AND session_id = $3
+				AND released_at IS NULL AND dismissed_at IS NULL AND start_error = '')`,
+				id, machineID, sessionID).Scan(&linked); err != nil {
+				return err
+			}
+			if !linked {
+				return ErrTodoAgentNotLinked
+			}
+		}
+		if edit.record.ExecutionState != "idle" {
 			return nil
 		}
 		return edit.write(ctx, tx, TodoStateRecord{ExecutionState: "running"}, "", TodoStateProjection{Todo: edit.row.Legacy})
@@ -573,4 +664,40 @@ func (d *DB) SettleTodoWork(ctx context.Context, id string, expected *TodoRun) (
 		return nil
 	})
 	return changed && err == nil, err
+}
+
+// settleTodoWorkIfNoActiveAgentsTx settles an open running todo back to idle inside the caller's transaction
+// once its last active agent link has been released, dismissed, or removed. The caller must already hold the
+// todo's row lock (FOR UPDATE). Non-running states (queued, waiting_*, needs_review, start_failed), completed
+// rows, and rows that still have another active agent link keep their execution state and only advance updated_at.
+func (d *DB) settleTodoWorkIfNoActiveAgentsTx(ctx context.Context, tx pgx.Tx, id string, at time.Time) error {
+	if d.todoState != nil {
+		var hasActive bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM todo_agents
+			WHERE todo_id = $1 AND released_at IS NULL AND dismissed_at IS NULL AND start_error = '')`, id).Scan(&hasActive); err != nil {
+			return err
+		}
+		if !hasActive {
+			edit, err := readTodoStateEdit(ctx, tx, id, d.todoState)
+			if err != nil {
+				return err
+			}
+			if !edit.completed() && edit.record.ExecutionState == "running" {
+				legacy := edit.row.Legacy
+				legacy.UpdatedAt = at
+				return edit.write(ctx, tx, TodoStateRecord{ExecutionState: "idle"}, "", TodoStateProjection{Todo: legacy})
+			}
+		}
+	}
+	_, err := tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at = $2 WHERE id = $1`, id, at)
+	return err
+}
+
+// ProjectTodoAfterTx rewrites after_ids from the live legacy prerequisites in todo_blockers, keeping their order.
+func ProjectTodoAfterTx(ctx context.Context, tx pgx.Tx, id string) error {
+	_, err := tx.Exec(ctx, `UPDATE `+todosTable+` AS t SET after_ids = ARRAY(
+		SELECT b.target_ref FROM todo_blockers b WHERE b.todo_id = t.id AND b.legacy_after AND b.state <> 'cancelled'
+		ORDER BY array_position(t.after_ids, b.target_ref) NULLS LAST, b.created_at, b.id
+	) WHERE t.id = $1`, id)
+	return err
 }

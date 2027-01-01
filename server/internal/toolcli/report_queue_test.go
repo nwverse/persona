@@ -140,7 +140,8 @@ func TestToolCLIReportLostSubmitReply(t *testing.T) {
 		Error string `json:"error"`
 	}
 	if code != exitUnavailable || out != "" || json.Unmarshal([]byte(stderr), &failure) != nil ||
-		len(ops) != 1 || failure.OpID == "" || failure.OpID != ops[0] || !strings.Contains(failure.Error, "--op-id "+failure.OpID) {
+		len(ops) != 1 || failure.OpID == "" || failure.OpID != ops[0] ||
+		!strings.Contains(failure.Error, "personad tool report_to_supervisor --op-id "+failure.OpID+" ...") {
 		t.Fatalf("missing retry identity after lost reply: exit %d, %q %q", code, out, stderr)
 	}
 	t.Setenv("PERSONA_HOME", host)
@@ -190,5 +191,35 @@ func TestToolCLIReportOpIDBoundaries(t *testing.T) {
 		if r.OpID != id || !bytes.Contains(r.Args, []byte(`"report_id":"`+id+`"`)) {
 			t.Fatalf("lost operation ID on writable path: %+v", r)
 		}
+	}
+}
+
+func TestToolCLIPreflightsMalformedReportBeforeQueue(t *testing.T) {
+	t.Setenv("PERSONA_HOME", t.TempDir())
+	t.Setenv("CODEX_THREAD_ID", "worker-thread")
+	old := dial
+	t.Cleanup(func() { dial = old })
+	calls := 0
+	dial = func(context.Context, any) ([]byte, error) {
+		calls++
+		return nil, nodeclient.ErrNoNode
+	}
+	code, _, stderr := runMain("report_to_supervisor",
+		`{"kind":"done","text":"x","criteria":[{"number":1,"state":"met","evidence":["array"]}]}`)
+	if code != exitFailed || !strings.Contains(stderr, "criteria[1].evidence") || !strings.Contains(stderr, "not queued or sent") {
+		t.Fatalf("expected exitFailed with field guidance, code=%d stderr=%s", code, stderr)
+	}
+	if calls != 0 {
+		t.Fatalf("dial called %d times for malformed report", calls)
+	}
+	if _, err := os.Stat(nodeclient.ReportQueuePath()); !os.IsNotExist(err) {
+		t.Fatalf("malformed report must not be queued: %v", err)
+	}
+
+	// A shape-valid report still takes the durable queue path when the node is down.
+	code, stdout, _ := runMain("report_to_supervisor",
+		`{"kind":"done","text":"x","evidence":["https://example.com/pr/1"]}`)
+	if code != exitOK || !strings.Contains(stdout, "not reached the supervisor yet") {
+		t.Fatalf("valid report should queue, code=%d stdout=%s", code, stdout)
 	}
 }

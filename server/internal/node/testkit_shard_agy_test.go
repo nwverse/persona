@@ -19,6 +19,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agygeminidir"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -137,7 +140,7 @@ func cycleModes(t *testing.T, f *fakeHerdr, pane, from string) {
 	}
 	f.setScreen(pane, screens[order[at]])
 	f.after(func(c herdrCall) {
-		if !isKeys("shift+tab")(c) || str(c.Params["pane_id"]) != pane {
+		if c.String() != shiftTab(pane) {
 			return
 		}
 		mu.Lock()
@@ -224,11 +227,9 @@ func sameAgyIdleThresholds(n *Node) {
 	})
 }
 
-// agyIdleReadyNow is IdleCompactor.Ready with the thresholds the node holds row's session to.
+// agyIdleReadyNow is a sweep's look at row with the thresholds the node holds its session to.
 func agyIdleReadyNow(n *Node, h *runtimeConn, row proto.Session, now time.Time) (time.Duration, bool) {
-	host := agyIdleHost{n}
-	limits := n.agyIdle.Limits(host, n.agyIdleCompactionPolicy(), row.SessionID, false)
-	match := n.agyIdle.Ready(host, idleCompactHostOf(h), row, limits, now, true)
+	match := n.agyIdleReady(h, row, n.agyIdleLimits(row.SessionID), now, true)
 	return match.IdleFor(), match.Threshold() != 0
 }
 
@@ -307,7 +308,7 @@ func dialAgyCompanionForStoppedTest(t *testing.T, n *Node, convRow string, updat
 }
 
 func builtinAgyRemoteRow() proto.Launcher {
-	return proto.Launcher{Name: agyRemoteCLILauncher, Agent: agyAgent, Source: "zshrc", DisplayName: agyRemoteCLIDisplayName, RemoteAgent: true}
+	return proto.Launcher{Name: launchers.AgyRemoteCLILauncher, Agent: agyAgent, Source: "zshrc", DisplayName: launchers.AgyRemoteCLIDisplayName, RemoteAgent: true}
 }
 
 // agyNoticeScreen is agy's input box under its start notice, which swallows typed input until Esc (#11437).
@@ -387,9 +388,6 @@ func agyScaleID(i int) string { return fmt.Sprintf("%08x-0000-4000-8000-%012x", 
 
 func setupFakeAgyWarm(t *testing.T, extraEnv map[string]string) *fakeAgyWarmFixture {
 	t.Helper()
-	prevKeychain := agyWarmKeychain
-	agyWarmKeychain = func(context.Context) string { return "keychain:none" }
-	t.Cleanup(func() { agyWarmKeychain = prevKeychain })
 	sh := loginShellProgram()
 	if sh == "" {
 		t.Skip("no supported login shell")
@@ -430,25 +428,15 @@ func setupFakeAgyWarm(t *testing.T, extraEnv map[string]string) *fakeAgyWarmFixt
 	agygeminidir.ForgetAll() // fixtures reuse launcher names
 	t.Cleanup(agygeminidir.ForgetAll)
 	withShellLaunchers(t)
-	launcherCache.Lock()
-	launcherCache.list = []proto.Launcher{{Name: "agy", Source: "zshrc", Agent: "agy"}}
-	launcherCache.Unlock()
-	probeCache.Lock()
-	oldAt, oldGot := probeCache.at, probeCache.got
-	probeCache.at = map[string]time.Time{"agy": time.Now()}
-	probeCache.got = map[string]proto.LauncherDetail{"agy": {Agent: "agy"}}
-	probeCache.Unlock()
-	t.Cleanup(func() {
-		probeCache.Lock()
-		probeCache.at, probeCache.got = oldAt, oldGot
-		probeCache.Unlock()
-	})
+	tkSetDiscoveryList([]proto.Launcher{{Name: "agy", Source: "zshrc", Agent: "agy"}})
+	mprobe.DefaultLauncherCache.ForTestSet("agy", time.Now(), &proto.LauncherDetail{Agent: "agy"})
+	t.Cleanup(func() { mprobe.DefaultLauncherCache.ForTestSet("agy", time.Time{}, nil) })
 	realAgy := filepath.Join(home, ".gemini", "antigravity-cli")
 	mkdir(t, realAgy)
 	writeFile(t, filepath.Join(realAgy, "antigravity-oauth-token"), "tok-v1")
 	writeFile(t, filepath.Join(realAgy, "settings.json"), `{"modelProvider":"oauth"}`)
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
-	t.Cleanup(n.closeAgyModelRunPool)
+	t.Cleanup(n.adapters.agy.Close)
 	return &fakeAgyWarmFixture{
 		home:      home,
 		realAgy:   realAgy,
@@ -464,17 +452,6 @@ type fakeAgyWarmFixture struct {
 	tracePath string
 	node      *Node
 	exePath   string
-}
-
-// workerPIDs is the PID of each process key's worker, by launcher key.
-func (p *agyModelRunPool) workerPIDs() map[string]int {
-	out := map[string]int{}
-	for launcherKey, w := range p.WorkersByLauncher() {
-		if aw := agyWarmWorkerFromMP(w); aw != nil {
-			out[launcherKey] = aw.PID()
-		}
-	}
-	return out
 }
 
 func mustAgyWarmRun(t *testing.T, n *Node, p proto.ModelRunParams) proto.ModelRunAnswer {
@@ -509,16 +486,10 @@ func agyAgentRow(status, pane, tab, ws, cwd, conv string) map[string]any {
 // withAgyLauncher registers agy in the shell launcher cache alongside any extra launchers.
 func withAgyLauncher(t *testing.T) {
 	t.Helper()
-	launcherCache.Lock()
-	oldAt, oldList := launcherCache.at, launcherCache.list
-	launcherCache.at = time.Now()
-	launcherCache.list = append(append([]proto.Launcher(nil), oldList...), proto.Launcher{Name: agyAgent, Agent: agyAgent})
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = oldAt, oldList
-		launcherCache.Unlock()
-	})
+	saveAndRestoreNodeLauncherState(t)
+	tkSetDiscoveryLoaded(true)
+	rows := append(mprobe.DefaultDiscovery.List(), proto.Launcher{Name: agyAgent, Agent: agyAgent})
+	tkSetDiscoveryList(rows)
 }
 
 // agyComesUp plays Antigravity CLI in pane w1:p1 when HERDR_AGENT=agy is typed into the shell.
@@ -548,7 +519,7 @@ func clearAgyNode(t *testing.T) (*Node, *fakeHerdr, string, string) {
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
 	withAgyLauncher(t)
 	id := otherSession(host.Agent{Agent: agyAgent, PaneID: clearPaneID})
-	n.state.put(id, sessionState{Pane: clearPaneID, Launcher: agyAgent, Cwd: cwd, Model: "gemini-4-neon-high", ModelEffort: "high", AppMode: proto.ModePlan})
+	recordtest.Put(n.state, id, recordtest.Row{Pane: clearPaneID, Launcher: agyAgent, Cwd: cwd, Model: "gemini-4-neon-high", ModelEffort: "high", AppMode: proto.ModePlan})
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agyAgentRow(proto.StatusIdle, clearPaneID, "w1:t1", "w1", cwd, agySwitchConv)}, nil))
 	f.setScreens(clearPaneID, "? for shortcuts\n", "? for shortcuts\n")
 	listSessions(t, n)
@@ -572,17 +543,12 @@ func checkClearRollback(t *testing.T, n *Node, f *fakeHerdr, id string) {
 	closesNothing(t, f)
 }
 
-func cacheAgyUsageLaunchers(t *testing.T, launchers []proto.Launcher, scripts map[string]string, at time.Time) {
+func cacheAgyUsageLaunchers(t *testing.T, launchers []proto.Launcher, scripts map[string]string, loaded bool) {
 	t.Helper()
-	launcherCache.Lock()
-	oldList, oldAt, oldScripts := launcherCache.list, launcherCache.at, launcherCache.scripts
-	launcherCache.list, launcherCache.at, launcherCache.scripts = launchers, at, scripts
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.list, launcherCache.at, launcherCache.scripts = oldList, oldAt, oldScripts
-		launcherCache.Unlock()
-	})
+	saveAndRestoreNodeLauncherState(t)
+	tkSetDiscoveryList(launchers)
+	tkSetDiscoveryLoaded(loaded)
+	tkSetDiscoveryScripts(scripts)
 }
 
 // agyCompanionTestDir is a short data directory for the companions of one test, whose runners it reclaims at the end.

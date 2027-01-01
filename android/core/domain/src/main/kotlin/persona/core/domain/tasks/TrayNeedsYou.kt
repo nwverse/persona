@@ -7,12 +7,16 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
 import persona.core.contracts.api.AssistantInboxDraft
+import persona.core.domain.sort.AgentPreferences
+import persona.core.domain.sort.AgentSession
 
 /** A message waiting for Send in a conversation's Needs you: an Inbox reply draft, or a message card of its feed. */
 sealed interface TrayDraft {
     val id: String
     val title: String
     val text: String
+    /** Every tray Send is outward; the full body is confirmed in a dialog or shown on the card before sending. */
+    val requiresFullBodyConfirmation: Boolean get() = true
     data class Inbox(val draft: AssistantInboxDraft) : TrayDraft {
         override val id get() = draft.itemId
         override val title get() = draft.title
@@ -45,6 +49,9 @@ fun conversationTaskKeys(todos: List<Todo>, conversation: SessionKey): Set<Sessi
  * `personad ask` outside a terminal) to the main Persona conversation, matching the server `persona_cards` tally
  * (D18): only owner-held, non-mirror cards count. The Agents tab keeps its own `card:<id>` row independently, so the
  * card appears on both surfaces with one count per surface. Only the main conversation passes true.
+ *
+ * [passedUpFrom]: whose cards, once passed up to the owner, [conversation] shows too ([isPassedUpFrom]). Only the main
+ * conversation has any.
  */
 fun trayRequests(
     conversation: SessionKey,
@@ -54,6 +61,7 @@ fun trayRequests(
     owner: String,
     defaultManager: String,
     includeSessionlessOwnerCards: Boolean = false,
+    passedUpFrom: PassedUpFrom = PassedUpFrom(),
 ): List<Interaction> {
     val namespace = GroupKeys.namespaceOf(conversation.machineId)
     val ownedAgents = sessions.asSequence()
@@ -67,10 +75,101 @@ fun trayRequests(
             request.sessionKey == conversation ||
                 request.sessionKey in taskKeys ||
                 GroupKeys.rawKey(request.sessionKey) in ownedAgents ||
-                (includeSessionlessOwnerCards && ownsCard && request.isSessionlessOwnerDecision)
+                (includeSessionlessOwnerCards && ownsCard && request.isSessionlessOwnerDecision) ||
+                (ownsCard && request.isPassedUpFrom(passedUpFrom))
         )
     }
 }
+
+/**
+ * [owner]'s Persona conversations other than [main]: those among [sessions] (one with no manager is [defaultManager]'s),
+ * and the [leaders], which may be known before their rows are read.
+ */
+fun otherConversations(
+    sessions: List<Session>, main: String, owner: String?, defaultManager: String?, leaders: Set<String> = emptySet(),
+): Set<String> =
+    sessions.asSequence().filter { it.assistant && (it.manager ?: defaultManager) == (owner ?: defaultManager) }
+        .mapTo(leaders.toHashSet()) { it.sessionId } - main
+
+/**
+ * Whose passed-up cards the main conversation shows ([isPassedUpFrom]): the other Persona [conversations]' and their
+ * folded Agents', but not one asked by a [silenced] session (`machine/session`). A card of an [unsettled] one, of which
+ * nothing says yet whether it is silenced, is listed and counted without its words ([withholds]) until the user opens it:
+ * [opened] are the ids of those cards.
+ */
+data class PassedUpFrom(
+    val conversations: Set<String> = emptySet(), val silenced: Set<String> = emptySet(),
+    val unsettled: Set<String> = emptySet(), val opened: Set<String> = emptySet(),
+) {
+    fun withholds(card: Interaction): Boolean = card.sessionKey.path in unsettled && card.id !in opened
+}
+
+/**
+ * [PassedUpFrom] for [main] and its [otherConversations] ([conversations]). A session is silenced when it or its space is
+ * muted ([mutes]), or when it is hidden, by an Agent-folder rule or by hand. The hub's `persona_cards` leaves the same
+ * cards out (docs/protocol/counts.md), and like it this goes by the session that asked, never the one it folds under.
+ *
+ * [askers] is what is known of the sessions that were read one by one ([TasksStore.askers]): a paged [sessions] window may
+ * leave an asking session out, and never holds a hidden one. They keep the ids of [main]'s own hub. What an earlier run knew
+ * can only silence one. Of [asked] ([passedUpAskers]), those neither has are unsettled: having no row proves nothing. While
+ * [askers] is null, for the moment it takes to read what was kept, they stay out: one of them may be known to be hidden.
+ */
+fun passedUpFrom(
+    conversations: Set<String>, sessions: List<Session>, main: SessionKey, mutes: AgentPreferences,
+    askers: Map<SessionKey, Asker>? = emptyMap(), asked: Set<SessionKey> = emptySet(), opened: Set<String> = emptySet(),
+): PassedUpFrom {
+    if (conversations.isEmpty()) return PassedUpFrom()
+    val namespace = GroupKeys.namespaceOf(main.machineId)
+    val silent = HashMap<String, Boolean>()
+    for (row in sessions) silent[row.key.path] = row.hiddenByDirectory || row.sessionHidden || mutes.mutes(AgentSession(row))
+    for ((raw, asker) in askers.orEmpty()) {
+        val key = GroupKeys.key(raw, namespace)
+        val silenced = asker.silencedBy(key, mutes)
+        if (asker.current || silenced) silent[key.path] = silenced
+    }
+    val asking = asked.mapTo(HashSet()) { GroupKeys.key(it, namespace).path }
+    val silenced = silent.filterValues { it }.keys + mutes.sessions
+    return if (askers == null) PassedUpFrom(conversations, silenced + asking)
+    else PassedUpFrom(conversations, silenced, unsettled = asking - silent.keys, opened = opened)
+}
+
+/**
+ * The card as it is listed while its asker is [PassedUpFrom.unsettled]: that a request of its kind waits, and which. Made from
+ * nothing but that, so that a field added later stays out by itself.
+ */
+fun Interaction.withoutWords(): Interaction = Interaction(
+    id = id, machineId = machineId, sessionId = sessionId, kind = kind, createdAt = createdAt, expiresAt = expiresAt,
+    foldedUnder = foldedUnder, foldedUnderMachineId = foldedUnderMachineId, foldedAs = foldedAs, foldedSide = foldedSide,
+    agent = agent, agentLabelHint = agentLabelHint, manager = manager,
+)
+
+/**
+ * The sessions whose cards were passed up to the owner from [conversations] in [main]'s hub group, by the ids that hub
+ * uses. An Agent under none of them can have such a card too, which the main conversation never lists.
+ */
+fun passedUpAskers(pending: List<Interaction>, main: SessionKey, conversations: Set<String>): Set<SessionKey> {
+    val namespace = GroupKeys.namespaceOf(main.machineId)
+    return pending.asSequence()
+        .filter { it.homeKey.sessionId in conversations && it.isPassedUp && GroupKeys.namespaceOf(it.machineId) == namespace }
+        .mapTo(HashSet()) { GroupKeys.rawKey(it.sessionKey) }
+}
+
+/** Whether a reviewer handed this card to the owner (`ask_escalate`): not [Interaction.delegating], with words on it. */
+private val Interaction.isPassedUp: Boolean
+    get() {
+        val words = delegate ?: return false
+        if (delegating || isDisplayMirror) return false
+        return listOf(words.what, words.whyNow, words.recommend, words.cost, words.reason, words.deadline).any { !it.isNullOrBlank() }
+    }
+
+/**
+ * Whether this card was explicitly passed up to the owner ([isPassedUp]) from a conversation of [from], or from an Agent
+ * folded under one. It keeps the session that asked it, so the main conversation, which was told the owner is asked now,
+ * must look for it here. A question asked of the owner in that conversation has no such words and stays there, and so
+ * does a card of a session the owner silenced. Pinned with the web by `spec/fixtures/passed-up-cards`.
+ */
+fun Interaction.isPassedUpFrom(from: PassedUpFrom): Boolean =
+    homeKey.sessionId in from.conversations && isPassedUp && sessionKey.path !in from.silenced
 
 /**
  * Whether a sessionless card is still the owner's to answer rather than held by the assistant or a supervisor or a
@@ -123,7 +222,11 @@ data class TrayNeedsYou(
     val drafts: List<TrayDraft>,
     val groups: List<NeedsYouGroup>,
 ) {
-    val count: Int get() = asking.size + own.size + plans.size + deciding.size + drafts.size
+    /** Listed rows left out of the count (a quiet task, a Can wait or briefing-held decision, a muted row or a
+     *  dock-owned pipeline); they stay in [rows] so the tray still shows them. */
+    val count: Int
+        get() = asking.count { (it as? NeedsYouEntry.Task)?.listedNotCounted != true } +
+            own.size + plans.size + deciding.count { !it.listedNotCounted } + drafts.size
 
     /** Every row, in the order the tray lists them: group by group, the asking ones, the own cards, plans, decisions, drafts. */
     val rows: List<TrayNeedsYouRow> by lazy {
@@ -151,7 +254,8 @@ data class TrayNeedsYou(
 /**
  * [conversation]'s Needs you out of its [entries] ([assistantEntries]), the cards it may show ([requests], see
  * [trayRequests]) and the Inbox's drafts for its manager ([inbox]). [groupByOrigin]: the main conversation's "Fold
- * background rounds" (#4314), which groups the rows by supervising conversation.
+ * background rounds" (#4314), which groups the rows by supervising conversation. [passedUpFrom] is as [trayRequests]
+ * takes it: those cards are listed with the conversation's own.
  */
 fun trayNeedsYou(
     conversation: String,
@@ -160,10 +264,13 @@ fun trayNeedsYou(
     inbox: List<AssistantInboxDraft>,
     groupByOrigin: Boolean,
     includeSessionlessOwnerCards: Boolean = false,
+    passedUpFrom: PassedUpFrom = PassedUpFrom(),
 ): TrayNeedsYou {
     val needs = entries.needsYou
     val asking = needs.filter { (it as? NeedsYouEntry.Task)?.asks?.isNotEmpty() == true || (it as? NeedsYouEntry.Agent)?.asks?.isNotEmpty() == true }
     val askingKeys = asking.mapTo(HashSet()) { it.key }
+    // a passed-up card a task's or an Agent's row already asks is not listed again
+    val inRows = asking.flatMap { (it as? NeedsYouEntry.Task)?.asks ?: (it as? NeedsYouEntry.Agent)?.asks.orEmpty() }.mapTo(HashSet()) { it.id }
     return TrayNeedsYou(
         conversation = conversation,
         asking = asking,
@@ -171,8 +278,9 @@ fun trayNeedsYou(
         // sessionless owner decisions (D20), already restricted by trayRequests.
         own = requests.filter {
             (!it.isDisplayMirror && !it.isSupervisorHeld) &&
-                (it.sessionId == conversation || (includeSessionlessOwnerCards && it.isSessionlessOwnerDecision))
-        },
+                (it.sessionId == conversation || (includeSessionlessOwnerCards && it.isSessionlessOwnerDecision) ||
+                    (it.isPassedUpFrom(passedUpFrom) && it.id !in inRows))
+        }.map { if (it.isPassedUpFrom(passedUpFrom) && passedUpFrom.withholds(it)) it.withoutWords() else it },
         plans = needs.filterIsInstance<NeedsYouEntry.Plan>(),
         deciding = needs.filterIsInstance<NeedsYouEntry.Task>().filter { it.key !in askingKeys },
         drafts = trayDrafts(inbox, needs.filterIsInstance<NeedsYouEntry.Message>().map { it.item }),

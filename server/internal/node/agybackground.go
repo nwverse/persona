@@ -47,7 +47,7 @@ func (b *runtimeRegistry) agyPaneRuntimeRow(id string) (proto.Session, agyPrevie
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.hello.Runtime != agyRuntimeID || h.daemon != "" {
+	if !agy.IsLocalCompactionRuntime(h.hello.Agent, h.hello.Runtime, h.daemon, h.hello.Caps.RemoteAgent) {
 		return proto.Session{}, *newAgyPreview(), false
 	}
 	row, ok := h.rowLocked(id)
@@ -59,7 +59,7 @@ func (b *runtimeRegistry) agyPaneRuntimeRow(id string) (proto.Session, agyPrevie
 
 // Runtime metadata cannot grant access to node-local files. Use the local transcript
 // for log paths and identify daemons before judging the remaining commands.
-func (n *Node) agyRuntimeTaskLogs(s *proto.Session, conversation string, pass *codexListPass) {
+func (n *Node) agyRuntimeTaskLogs(s *proto.Session, conversation string, pass *agyRound) {
 	if len(s.Background) == 0 && len(s.BackgroundEnded()) == 0 {
 		return
 	}

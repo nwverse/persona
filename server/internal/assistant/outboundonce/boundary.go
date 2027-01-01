@@ -3,13 +3,12 @@ package outboundonce
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
-
-	"github.com/nwverse/persona/server/internal/assistant/spacework"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // ActionClass categorizes an outbound-confirmation entry point by whether it writes the owner's own
@@ -38,33 +37,49 @@ func ClassifyTool(tool string) ActionClass {
 }
 
 // TaskIDFromArgs extracts the target task/to-do identifier ("id" or "todo_id") from tool arguments.
+// It fails closed ("") on malformed JSON, trailing tokens, duplicate top-level keys, case-variant
+// "id"/"todo_id" keys, non-string IDs, or disagreeing "id" and "todo_id" values so parser differentials
+// (such as alias folding key reordering) cannot bypass task-ownership screening.
 func TaskIDFromArgs(input json.RawMessage) string {
 	if len(bytes.TrimSpace(input)) == 0 {
 		return ""
 	}
-	var raw struct {
-		ID     string `json:"id"`
-		TodoID string `json:"todo_id"`
-	}
-	if err := json.Unmarshal(input, &raw); err != nil {
+	fields, ok := decodeStrictTopLevelObject(input)
+	if !ok {
 		return ""
 	}
-	return strings.TrimSpace(cmp.Or(raw.ID, raw.TodoID))
+	for k := range fields {
+		if (strings.EqualFold(k, "id") && k != "id") || (strings.EqualFold(k, "todo_id") && k != "todo_id") {
+			return ""
+		}
+	}
+	idRaw, hasID := fields["id"]
+	todoIDRaw, hasTodoID := fields["todo_id"]
+	var idVal, todoIDVal string
+	if hasID {
+		var ok bool
+		if idVal, ok = parseStrictStringField(idRaw); !ok {
+			return ""
+		}
+	}
+	if hasTodoID {
+		var ok bool
+		if todoIDVal, ok = parseStrictStringField(todoIDRaw); !ok {
+			return ""
+		}
+	}
+	if hasID && hasTodoID {
+		if idVal == "" || idVal != todoIDVal {
+			return ""
+		}
+		return idVal
+	}
+	return cmp.Or(idVal, todoIDVal)
 }
 
-// TaskOwnedBy reports whether a task/to-do belongs to conversation self's creation or supervision scope.
-// Once an explicit supervisor is assigned, only that supervisor owns the task.
-func TaskOwnedBy(self, origin, supervisor, directionID, conversationID string, governsSpace bool) bool {
-	if self == "" {
-		return false
-	}
-	if supervisor != "" {
-		return supervisor == self
-	}
-	return origin == self ||
-		origin == "" && directionID == self ||
-		origin == "" && directionID == "" && conversationID == self ||
-		governsSpace
+var taskCrossBoundaryFields = []string{
+	"topic_message_id", "direction_id", "conversation_id",
+	"audience", "part_of", "transfer_supervision",
 }
 
 // TaskWriteStaysInternal reports whether a task/to-do create or update payload stays within self's own
@@ -75,42 +90,88 @@ func TaskWriteStaysInternal(tool string, input json.RawMessage, self string) boo
 		return true
 	}
 	switch tool {
-	case "todo_create":
-		var in struct {
-			TopicMessageID json.RawMessage `json:"topic_message_id"`
-			DirectionID    json.RawMessage `json:"direction_id"`
-			ConversationID json.RawMessage `json:"conversation_id"`
-			Audience       json.RawMessage `json:"audience"`
-			PartOf         json.RawMessage `json:"part_of"`
-		}
-		if err := json.Unmarshal(input, &in); err != nil {
+	case "task_create", "todo_create", "task_update", "todo_update":
+		fields, ok := decodeStrictTopLevelObject(input)
+		if !ok {
 			return false
 		}
-		if hasNonEmptyStringField(in.TopicMessageID) || hasNonEmptyStringField(in.Audience) || hasNonEmptyStringField(in.PartOf) {
+		for k := range fields {
+			for _, reserved := range taskCrossBoundaryFields {
+				if strings.EqualFold(k, reserved) && k != reserved {
+					return false
+				}
+			}
+		}
+		if hasNonEmptyStringField(fields["topic_message_id"]) ||
+			hasNonEmptyStringField(fields["audience"]) ||
+			hasNonEmptyStringField(fields["part_of"]) ||
+			hasEnabledBoolField(fields["transfer_supervision"]) {
 			return false
 		}
-		if assignedToOther(in.DirectionID, self) || assignedToOther(in.ConversationID, self) {
-			return false
-		}
-	case "todo_update":
-		var in struct {
-			TransferSupervision bool            `json:"transfer_supervision"`
-			DirectionID         json.RawMessage `json:"direction_id"`
-			ConversationID      json.RawMessage `json:"conversation_id"`
-			Audience            json.RawMessage `json:"audience"`
-			PartOf              json.RawMessage `json:"part_of"`
-		}
-		if err := json.Unmarshal(input, &in); err != nil {
-			return false
-		}
-		if in.TransferSupervision || hasNonEmptyStringField(in.Audience) || hasNonEmptyStringField(in.PartOf) {
-			return false
-		}
-		if assignedToOther(in.DirectionID, self) || assignedToOther(in.ConversationID, self) {
+		if assignedToOther(fields["direction_id"], self) || assignedToOther(fields["conversation_id"], self) {
 			return false
 		}
 	}
 	return true
+}
+
+func decodeStrictTopLevelObject(input json.RawMessage) (map[string]json.RawMessage, bool) {
+	dec := json.NewDecoder(bytes.NewReader(input))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil, false
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		k, ok := ktok.(string)
+		if !ok {
+			return nil, false
+		}
+		if _, dup := fields[k]; dup {
+			return nil, false
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, false
+		}
+		fields[k] = raw
+	}
+	tok, err = dec.Token()
+	if err != nil || tok != json.Delim('}') {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return fields, true
+}
+
+func parseStrictStringField(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(value), true
+}
+
+func hasEnabledBoolField(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var value bool
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return true // fail closed on non-boolean field
+	}
+	return value
 }
 
 func hasNonEmptyStringField(raw json.RawMessage) bool {
@@ -253,385 +314,57 @@ func NormalizeOutboundText(tool, text string, input json.RawMessage) string {
 	return text
 }
 
-// TargetSpaceAllowed reports whether a verified caller in callerSpace may dispatch to targetSpace
-// without triggering an outbound privacy confirmation card.
-func TargetSpaceAllowed(callerSpace string, callerDenyMainRead bool, targetSpace string, targetConfirm, targetRedact, targetDenyMainRead bool) bool {
-	if targetConfirm || targetRedact || targetDenyMainRead {
-		return false
-	}
-	return targetSpace == callerSpace || targetSpace == "" && !callerDenyMainRead
-}
-
-// PlanTarget describes one planned task's machine, workspace space, directory, and reused to-do target.
-type PlanTarget struct {
-	machine   string
-	space     string
-	hasSpace  bool
-	dir       string
-	existing  string
-	reuseTodo string
-}
-
-func NewPlanTarget(machine, space string, hasSpace bool, dir, existing, reuseTodo string) PlanTarget {
-	return PlanTarget{machine, space, hasSpace, dir, existing, reuseTodo}
-}
-
-// PlanTargetPorts supplies live machine, space-policy, and to-do checks for PlanTargetsInternal.
-type PlanTargetPorts struct {
-	ownMachine      func(machine string) bool
-	spaceAllowed    func(targetSpace string) bool
-	dirSpaceAllowed func(machine, dir string) bool
-	todoBlocked     func(todoID string) bool
-}
-
-func NewPlanTargetPorts(ownMachine, spaceAllowed func(string) bool, dirSpaceAllowed func(string, string) bool, todoBlocked func(string) bool) PlanTargetPorts {
-	return PlanTargetPorts{ownMachine, spaceAllowed, dirSpaceAllowed, todoBlocked}
-}
-
-// CheckPlanTargets reports whether every planned task (0..count-1) targets an owned non-hub machine
-// and an allowed non-isolated space/directory (and non-isolated reused to-do when set).
-func CheckPlanTargets(count int, at func(int) PlanTarget, p PlanTargetPorts) bool {
-	if at == nil {
-		return false
-	}
-	targets := make([]PlanTarget, count)
-	for i := range count {
-		targets[i] = at(i)
-	}
-	return PlanTargetsInternal(targets, p)
-}
-
-// PlanTargetsInternal reports whether every planned task targets an owned non-hub machine and
-// an allowed non-isolated space/directory (and non-isolated reused to-do when set).
-func PlanTargetsInternal(targets []PlanTarget, p PlanTargetPorts) bool {
-	if p.ownMachine == nil || p.spaceAllowed == nil || p.dirSpaceAllowed == nil || p.todoBlocked == nil {
-		return false
-	}
-	for _, t := range targets {
-		if t.machine != "" && !p.ownMachine(t.machine) {
-			return false
-		}
-		if t.reuseTodo != "" && p.todoBlocked(t.reuseTodo) {
-			return false
-		}
-		if t.hasSpace {
-			if !p.spaceAllowed(t.space) {
-				return false
-			}
-			continue
-		}
-		if !p.dirSpaceAllowed(t.machine, t.dir) {
-			return false
-		}
-		if t.existing != "" && t.existing != t.dir && !p.dirSpaceAllowed(t.machine, t.existing) {
-			return false
-		}
-	}
-	return true
-}
-
-// BoundaryInput carries the request metadata needed to classify whether an action stays inside
-// the caller's privacy boundary.
-type BoundaryInput struct {
-	machine       string
-	self          string
-	targetMachine string
-	targetSession string
-	newDescendant bool
-	tool          string
-	space         string
-	known         bool
-	input         json.RawMessage
-}
-
-func NewBoundaryInput(machine, self, targetMachine, targetSession string, newDescendant bool, tool, space string, known bool, input json.RawMessage) BoundaryInput {
-	return BoundaryInput{machine, self, targetMachine, targetSession, newDescendant, tool, space, known, input}
-}
-
-// BoundaryPorts supplies live session, ownership, and custody checks from the assistant Service.
-type BoundaryPorts struct {
-	internalCallerSafe     func() (string, bool)
-	internalTodoOwned      func(home, taskID string) bool
-	ownMachine             func(machineID string) bool
-	sameOwnerInternalAgent func() bool
-	custodyInsideTarget    func() bool
-}
-
-func NewBoundaryPorts(internalCallerSafe func() (string, bool), internalTodoOwned func(string, string) bool, ownMachine func(string) bool, sameOwnerInternalAgent, custodyInsideTarget func() bool) BoundaryPorts {
-	return BoundaryPorts{internalCallerSafe, internalTodoOwned, ownMachine, sameOwnerInternalAgent, custodyInsideTarget}
-}
-
-// BoundaryInside reports whether the action described by in stays strictly inside the caller's
-// privacy boundary according to the unified action classification and live service ports.
-// Accumulated conversation categories in non-isolated spaces never force confirmation for
-// verified internal task writes or same-owner internal agent handoffs; isolated/confirm-gated
-// spaces, unknown spaces, guests, outward readers, private turns, and cross-manager targets
-// remain strictly gated.
-func BoundaryInside(in BoundaryInput, ports BoundaryPorts) bool {
-	switch ClassifyTool(in.tool) {
+// inside says whether h stays strictly inside the caller's privacy boundary, by the class of its tool: the owner's own
+// to-dos and Agents, or else the custody of the caller. Categories a conversation gathered in a space that does not
+// keep its work never force a confirmation for verified internal task writes or hand-offs to the owner's own Agents;
+// spaces that do, unknown spaces, guests, outward readers, private turns and another manager's targets stay gated.
+func (g *Gate) inside(ctx context.Context, h handoff, space string, known bool) bool {
+	ownWrite := h.targetSession == "" && (h.targetMachine == "" || h.targetMachine == h.machine)
+	switch ClassifyTool(h.tool) {
 	case ClassInternalTaskCreate():
-		if in.targetSession == "" && (in.targetMachine == "" || in.targetMachine == in.machine) &&
-			TaskWriteStaysInternal(in.tool, in.input, in.self) && ports.internalCallerSafe != nil {
-			if _, ok := ports.internalCallerSafe(); ok {
+		if ownWrite {
+			_, callerOK := g.taskCaller(ctx, h.machine, h.self, space, known)
+			if callerOK && TaskWriteStaysInternal(h.tool, h.input, h.self) {
 				return true
 			}
+			if callerOK {
+				if originMachine, originSession, verified := g.tasks.TaskOriginForRun(ctx, g.sessions.Canonical(h.machine), h.self); verified {
+					if _, originOK := g.taskCaller(ctx, originMachine, originSession, space, known); originOK &&
+						TaskWriteStaysInternal(h.tool, h.input, originSession) {
+						return true
+					}
+				}
+			}
+			return false
 		}
 	case ClassInternalTaskWrite():
-		if in.targetSession == "" && (in.targetMachine == "" || in.targetMachine == in.machine) &&
-			TaskWriteStaysInternal(in.tool, in.input, in.self) &&
-			ports.internalCallerSafe != nil && ports.internalTodoOwned != nil {
-			if home, ok := ports.internalCallerSafe(); ok && ports.internalTodoOwned(home, TaskIDFromArgs(in.input)) {
-				return true
+		if ownWrite {
+			id := TaskIDFromArgs(h.input)
+			if home, ok := g.taskCaller(ctx, h.machine, h.self, space, known); ok {
+				if TaskWriteStaysInternal(h.tool, h.input, h.self) && g.ownTask(ctx, home, h.self, id) {
+					return true
+				}
+				if originMachine, originSession, ok := g.tasks.TaskOriginForRun(ctx, g.sessions.Canonical(h.machine), h.self); ok {
+					if originHome, ok := g.taskCaller(ctx, originMachine, originSession, space, known); ok &&
+						TaskWriteStaysInternal(h.tool, h.input, originSession) &&
+						g.ownTask(ctx, originHome, originSession, id) {
+						return true
+					}
+				}
 			}
+			// A targetless internal write has no custody target. Do not fall through to the empty-target custody check.
+			return false
 		}
 	case ClassSameOwnerAgent():
-		if in.tool == "agent_start" && in.targetMachine != "" && in.targetSession == "" && in.known &&
-			ports.internalCallerSafe != nil && ports.ownMachine != nil && ports.ownMachine(in.targetMachine) {
-			if _, ok := ports.internalCallerSafe(); ok {
+		if h.tool == "agent_start" && h.targetMachine != "" && h.targetSession == "" && known && g.onOwnMachine(ctx, g.sessions.Canonical(h.targetMachine)) {
+			if _, ok := g.taskCaller(ctx, h.machine, h.self, space, known); ok {
 				return true
 			}
 		}
-		if in.tool == "a2a_send" && in.targetMachine != "" && in.targetSession != "" && !in.newDescendant &&
-			ports.sameOwnerInternalAgent != nil && ports.sameOwnerInternalAgent() {
+		if h.tool == "a2a_send" && h.targetMachine != "" && h.targetSession != "" && !h.newDescendant &&
+			g.WorkspaceSend(ctx, h.machine, h.self, h.targetMachine, h.targetSession) {
 			return true
 		}
 	}
-	return ports.custodyInsideTarget != nil && ports.custodyInsideTarget()
-}
-
-// LiveAssistant reports whether row is a live, visible assistant session belonging to manager.
-func LiveAssistant(row proto.Session, manager string) bool {
-	return row.Assistant && !row.IsDeleted() && !row.HiddenByDirectory() && (row.Manager == "" || row.Manager == manager)
-}
-
-// CallerPorts supplies live session/guest/outward checks for verifying an internal assistant caller.
-type CallerPorts struct {
-	manager       string
-	home          string
-	machine       string
-	self          string
-	outward       bool
-	canonical     func(string) string
-	outwardReader func(home, sid string) bool
-	session       func(home, sid string) (proto.Session, bool)
-	guestBlocked  func(home, sid string) bool
-}
-
-func NewCallerPorts(manager, home, machine, self string, outward bool, canonical func(string) string, outwardReader func(string, string) bool, session func(string, string) (proto.Session, bool), guestBlocked func(string, string) bool) CallerPorts {
-	return CallerPorts{manager, home, machine, self, outward, canonical, outwardReader, session, guestBlocked}
-}
-
-// VerifyCaller validates that the caller is a live, non-guest, non-outward, non-private assistant
-// session bound to its authoritative home machine under the same manager.
-func VerifyCaller(p CallerPorts) (string, proto.Session, bool) {
-	if p.canonical == nil || p.outwardReader == nil || p.session == nil || p.guestBlocked == nil {
-		return "", proto.Session{}, false
-	}
-	home := p.canonical(p.home)
-	if p.self == "" || home == "" || p.machine != "" && p.canonical(p.machine) != home || p.outward || p.outwardReader(home, p.self) {
-		return "", proto.Session{}, false
-	}
-	source, known := p.session(home, p.self)
-	if !known || !LiveAssistant(source, p.manager) || p.guestBlocked(home, p.self) {
-		return "", proto.Session{}, false
-	}
-	return home, source, true
-}
-
-// AgentSendPorts supplies live target and space-policy checks for internalAgentSendSafe.
-type AgentSendPorts struct {
-	caller         CallerPorts
-	supervises     bool
-	targetID       string
-	agentSessionID string
-	deviceKnown    func(string) bool
-	policyBlocked  func(space string) bool
-	selfBlocked    func() bool
-	notedSpaces    func(ids []string) (map[string]string, error)
-	todoBlocked    func(home, machine, sid string) bool
-}
-
-func NewAgentSendPorts(caller CallerPorts, supervises bool, targetID, agentSessionID string, deviceKnown, policyBlocked func(string) bool, selfBlocked func() bool, notedSpaces func([]string) (map[string]string, error), todoBlocked func(string, string, string) bool) AgentSendPorts {
-	return AgentSendPorts{caller, supervises, targetID, agentSessionID, deviceKnown, policyBlocked, selfBlocked, notedSpaces, todoBlocked}
-}
-
-// CheckInternalAgentSend enforces all safety preconditions for same-owner internal agent sends/follow-ups.
-func CheckInternalAgentSend(p AgentSendPorts) (proto.Session, bool) {
-	if !p.supervises || p.targetID == "" || p.agentSessionID == "" ||
-		p.deviceKnown == nil || p.policyBlocked == nil || p.selfBlocked == nil || p.notedSpaces == nil || p.todoBlocked == nil {
-		return proto.Session{}, false
-	}
-	home, source, ok := VerifyCaller(p.caller)
-	if !ok {
-		return proto.Session{}, false
-	}
-	targetID := p.caller.canonical(p.targetID)
-	if targetID == "" || !p.deviceKnown(targetID) {
-		return proto.Session{}, false
-	}
-	liveTarget, targetKnown := p.caller.session(targetID, p.agentSessionID)
-	if !targetKnown || liveTarget.Assistant || liveTarget.IsDeleted() || liveTarget.HiddenByDirectory() {
-		return proto.Session{}, false
-	}
-	if liveTarget.Manager != "" && liveTarget.Manager != p.caller.manager {
-		return proto.Session{}, false
-	}
-	if liveTarget.SourceKind == proto.SourceRuntime && !liveTarget.StartedByPersona {
-		return proto.Session{}, false
-	}
-	if p.caller.guestBlocked(targetID, liveTarget.SessionID) {
-		return proto.Session{}, false
-	}
-	sourceSpace, targetSpace := spacework.RunSpace(source), spacework.RunSpace(liveTarget)
-	if sourceSpace != targetSpace || spacework.SpaceOf(source) != spacework.SpaceOf(liveTarget) {
-		return proto.Session{}, false
-	}
-	if p.policyBlocked(sourceSpace) || p.selfBlocked() {
-		return proto.Session{}, false
-	}
-	noted, err := p.notedSpaces([]string{p.caller.self, liveTarget.SessionID})
-	if err != nil {
-		return proto.Session{}, false
-	}
-	for _, sid := range []string{p.caller.self, liveTarget.SessionID} {
-		if p.policyBlocked(noted[sid]) {
-			return proto.Session{}, false
-		}
-	}
-	if p.todoBlocked(home, targetID, liveTarget.SessionID) || p.targetID != targetID && p.todoBlocked(home, p.targetID, liveTarget.SessionID) {
-		return proto.Session{}, false
-	}
-	return liveTarget, true
-}
-
-// TodoCallerPorts supplies space and noted-space checks for VerifyTodoCaller.
-type TodoCallerPorts struct {
-	caller            CallerPorts
-	space             string
-	known             bool
-	spaceBlocked      func(home string) bool
-	trackBlocked      func(space string) bool
-	notedSpaces       func(ids []string) (map[string]string, error)
-	notedSpaceBlocked func(space string) bool
-}
-
-func NewTodoCallerPorts(caller CallerPorts, space string, known bool, spaceBlocked, trackBlocked func(string) bool, notedSpaces func([]string) (map[string]string, error), notedSpaceBlocked func(string) bool) TodoCallerPorts {
-	return TodoCallerPorts{caller, space, known, spaceBlocked, trackBlocked, notedSpaces, notedSpaceBlocked}
-}
-
-// VerifyTodoCaller validates that the caller is a live, same-manager, non-guest, non-outward,
-// non-private assistant session in a registered non-isolated space.
-func VerifyTodoCaller(p TodoCallerPorts) (string, bool) {
-	if p.spaceBlocked == nil || p.trackBlocked == nil || p.notedSpaces == nil || p.notedSpaceBlocked == nil {
-		return "", false
-	}
-	home, source, ok := VerifyCaller(p.caller)
-	if !p.known || !ok || spacework.RunSpace(source) != p.space || spacework.SpaceOf(source) != p.space || p.spaceBlocked(home) || p.trackBlocked(p.space) {
-		return "", false
-	}
-	noted, err := p.notedSpaces([]string{p.caller.self})
-	if err != nil || noted[p.caller.self] != "" && noted[p.caller.self] != p.space || p.notedSpaceBlocked(noted[p.caller.self]) {
-		return "", false
-	}
-	return home, true
-}
-
-// TodoTargetSnapshot captures the authoritative ownership and linked-session metadata of a Todo.
-type TodoTargetSnapshot struct {
-	found          bool
-	policyBlocked  bool
-	origin         string
-	supervisor     string
-	directionID    string
-	conversationID string
-	governsSpace   bool
-	agents         [][2]string
-}
-
-func NewTodoTargetSnapshot(found, policyBlocked bool, origin, supervisor, directionID, conversationID string, governsSpace bool, agents [][2]string) TodoTargetSnapshot {
-	return TodoTargetSnapshot{found, policyBlocked, origin, supervisor, directionID, conversationID, governsSpace, agents}
-}
-
-// TodoOwnedPorts supplies live linked-session, machine, and manager checks for VerifyTodoOwned.
-type TodoOwnedPorts struct {
-	manager        string
-	home           string
-	self           string
-	toMain         bool
-	snap           TodoTargetSnapshot
-	canonical      func(string) string
-	ownMachine     func(string) bool
-	session        func(machine, sid string) (proto.Session, bool)
-	sessionBlocked func(home, sid string, toMain bool) bool
-	notedSpaces    func(ids []string) (map[string]string, error)
-	trackBlocked   func(space string, toMain bool) bool
-}
-
-func NewTodoOwnedPorts(manager, home, self string, toMain bool, snap TodoTargetSnapshot, canonical func(string) string, ownMachine func(string) bool, session func(string, string) (proto.Session, bool), sessionBlocked func(string, string, bool) bool, notedSpaces func([]string) (map[string]string, error), trackBlocked func(string, bool) bool) TodoOwnedPorts {
-	return TodoOwnedPorts{manager, home, self, toMain, snap, canonical, ownMachine, session, sessionBlocked, notedSpaces, trackBlocked}
-}
-
-// VerifyTodoOwned checks that an existing to-do is non-isolated, under the same manager, and
-// created or supervised by self.
-func VerifyTodoOwned(p TodoOwnedPorts) bool {
-	if p.canonical == nil || p.ownMachine == nil || p.session == nil || p.sessionBlocked == nil || p.notedSpaces == nil || p.trackBlocked == nil {
-		return false
-	}
-	t := p.snap
-	if !t.found || t.policyBlocked {
-		return false
-	}
-	extra := slices.DeleteFunc([]string{t.directionID, t.conversationID}, func(id string) bool { return id == "" || id == p.self })
-	for _, id := range extra {
-		if p.sessionBlocked(p.home, id, p.toMain) {
-			return false
-		}
-	}
-	notedIDs := slices.Clone(extra)
-	for _, ag := range t.agents {
-		mid := p.canonical(ag[0])
-		if mid == "" || !p.ownMachine(mid) {
-			return false
-		}
-		if ag[1] != "" {
-			if p.sessionBlocked(mid, ag[1], p.toMain) {
-				return false
-			}
-			notedIDs = append(notedIDs, ag[1])
-		}
-		if row, ok := p.session(mid, ag[1]); ok &&
-			(row.Manager != "" && row.Manager != p.manager || p.trackBlocked(spacework.RunSpace(row), p.toMain)) {
-			return false
-		}
-	}
-	if len(notedIDs) > 0 {
-		noted, err := p.notedSpaces(notedIDs)
-		if err != nil || slices.ContainsFunc(notedIDs, func(id string) bool { return p.trackBlocked(noted[id], p.toMain) }) {
-			return false
-		}
-	}
-	if t.origin != "" && t.origin != p.self {
-		if row, ok := p.session(p.home, t.origin); ok && !LiveAssistant(row, p.manager) {
-			return false
-		}
-	}
-	return TaskOwnedBy(p.self, t.origin, t.supervisor, t.directionID, t.conversationID, t.governsSpace)
-}
-
-// ResolveTargetLabel resolves a human-readable destination label from live session and device lookups.
-func ResolveTargetLabel(targetMachine, targetSession string, canonical func(string) string, session func(string, string) (proto.Session, bool), deviceName func(string) string) string {
-	var title, mName string
-	mid := targetMachine
-	if canonical != nil {
-		mid = cmp.Or(canonical(targetMachine), targetMachine)
-	}
-	if mid != "" && targetSession != "" && session != nil {
-		if c, ok := session(mid, targetSession); ok {
-			title = c.Title
-		}
-	}
-	if mid != "" && deviceName != nil {
-		mName = deviceName(mid)
-	}
-	return FormatTargetLabel(title, targetSession, mName, targetMachine)
+	return g.custody.Inside(ctx, h.machine, h.self, h.targetMachine, h.targetSession, h.newDescendant, h.tool)
 }

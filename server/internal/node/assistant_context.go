@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/compaction"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
-	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The assistant's live snapshot (the time, agents waiting, unread chats, today's meetings…) goes at the start of each
@@ -35,7 +35,7 @@ import (
 // hub keeps them until then: a message that fails to go out leaves them for the next one).
 func (n *Node) turnContext(id string, c contextAnswer) (block string, commit func()) {
 	// A snapshot may have been prefetched before idle-aware compaction completed.
-	if st, ok := n.state.get(id); ok && st.RecoveryPending != "" && c.requested && st.RecoveryPending != c.requestedRecoveryID && n.peer != nil {
+	if st, ok := n.state.Get(id); ok && st.RecoveryPending() != "" && c.requested && st.RecoveryPending() != c.requestedRecoveryID && n.peer != nil {
 		c = n.assistantContext(id)
 	}
 	n.mu.Lock()
@@ -43,29 +43,20 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 	n.mu.Unlock()
 	block, next, _ := assistant.DeliveryBlock(seen, openIndex, c.Text)
 	snapshot := block != ""
-	st, _ := n.state.get(id)
-	if c.RecoveryID == "" || st.RecoveryPending != c.RecoveryID {
-		c.Recovery, c.RecoveryID = "", ""
-	}
-	if c.Recovery != "" {
-		block = strings.TrimSpace(block + "\n\n" + c.Recovery)
-	}
+	st, _ := n.state.Get(id)
+	block, c.RecoveryID, c.Recovery = nodeassistant.RecoveryBlock(st, block, c.RecoveryID, c.Recovery)
 	if c.ViewErrors != "" {
 		block = strings.TrimSpace(block + "\n" + c.ViewErrors)
 	}
+	scope := id
+	if c.clientMsgID != "" {
+		scope, _, _, _ = n.runtimeEchoOrigin(id)
+	}
 	return block, func() {
-		n.state.update(id, func(v *sessionState) bool {
-			changed := false
-			if c.Recovery != "" && c.RecoveryID != "" && v.RecoveryPending == c.RecoveryID {
-				v.RecoveryPending = ""
-				changed = true
-			}
-			if !v.AwaitingFirstMessage {
-				return changed
-			}
-			v.AwaitingFirstMessage = false
-			return true
-		})
+		if c.clientMsgID != "" {
+			n.echoes.RecordMemory(scope, c.clientMsgID, c.MemoryInjections, time.Now())
+		}
+		n.state.ContextDelivered(id, c.Recovery, c.RecoveryID)
 		if len(c.Receipts) > 0 {
 			n.ackViewErrors(id, c.Receipts)
 		}
@@ -86,24 +77,6 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 	}
 }
 
-// Only a settled, continuing supervisor can reuse its previous decision prefix.
-func (p *assistantProc) supervisionInput(text string, supervised bool, commit func()) (string, func()) {
-	p.mu.Lock()
-	previous, written := p.supervisionDecisions.Begin(supervised && !p.round && !p.workingLocked() &&
-		!p.releaseCompaction && !p.turnInterrupted && p.turnError == "")
-	p.mu.Unlock()
-	if written == nil {
-		return text, commit
-	}
-	text, next := prompts.SupervisionDecisionDelta(text, previous)
-	return text, func() {
-		commit()
-		p.mu.Lock()
-		written(next)
-		p.mu.Unlock()
-	}
-}
-
 // contextOlder says whether answer was read by the hub before the snapshot the last message to conversation id carried.
 // Sends to one conversation overlap (each asks for its context before it waits for the conversation's turn), so the
 // answer for the one that goes second can be the one read first: sent as it is, it would bring back what the first
@@ -118,28 +91,19 @@ func (n *Node) contextOlder(id string, answer contextAnswer) bool {
 	return answer.Revision < n.ctxRev[id]
 }
 
-// contextCompacted forgets what conversation id has seen: its old blocks were summarized away.
+// contextCompacted forgets what conversation id has seen: its old blocks were summarized away,
+// and marks its frozen opening record for replacement on the next start/resume/send.
 func (n *Node) contextCompacted(id string) {
-	n.state.update(id, func(v *sessionState) bool {
-		if v.RecoveryHookPending {
-			v.RecoveryHookPending = false
-			return true
-		}
-		v.RecoveryPending = newUUID()
-		return true
-	})
+	n.state.ContextCompacted(id, newUUID)
 	n.mu.Lock()
 	delete(n.ctxSent, id)
 	p := n.processes.Session(id)
 	// ctxOpenTodoIndex survives only to compare the next full block's index; it is not context the model still has.
 	n.mu.Unlock()
 	if p != nil {
-		p.mu.Lock()
-		p.supervisionDecisions.Reset()
-		p.mu.Unlock()
+		p.SupervisionForgotten()
 	}
-	n.forgetFallback(id)     // the refused turns are summarized away: its own model again (#3788)
-	n.clearModelRecovery(id) // the temporary switch ended with the refused turns (#7824)
+	n.processes.ContextReplaced(n.recoveryRecords(), id)
 }
 
 // toolsAtStart notes the tools a conversation's process started with (claude's init) and says so when they differ
@@ -160,6 +124,8 @@ func (n *Node) toolsAtStart(id string, tools []string, eligible, space bool) str
 
 // contextAnswer is the hub's assistant.context answer (assistantwire.ContextResult).
 type contextAnswer struct {
+	clientMsgID      string
+	MemoryInjections proto.TurnMemoryInjections `json:"memory_injections,omitempty"`
 	// Local request provenance: intentionally empty guest/public input must never trigger a context fetch.
 	requested           bool
 	requestedRecoveryID string
@@ -176,54 +142,47 @@ type contextAnswer struct {
 // assistantContext asks the hub for the live snapshot (prompts.AssistantContext) and the view errors to report. The
 // hub answers from what it read lately and waits only briefly for a new read, so this doesn't hold the message up.
 func (n *Node) assistantContext(id string) contextAnswer {
-	return n.assistantContextFor(id, "")
+	return n.assistantContextForCwd(context.Background(), id, "", "", "")
 }
 
-// assistantContextFor is assistantContext with the current turn's user text (capped to 4 KiB) so the hub can attach
-// entity-triggered local memory for the main conversation without waiting on any model.
-func (n *Node) assistantContextFor(id, query string) contextAnswer {
-	return n.assistantContextForCwd(id, "", query)
-}
-
-// assistantContextForCwd is assistantContextFor with the conversation's launch directory cwd (falling back to persisted
-// session state when cwd is empty) so a new space conversation gets its space context on the very first turn, before
-// assistant.send returns or sessions.changed publishes the session (#17557).
-func (n *Node) assistantContextForCwd(id, cwd, query string) contextAnswer {
+// Pass the source separately from the query, including on a stale snapshot retry.
+// The launch directory supplies space context before sessions.changed publishes it (#17557).
+func (n *Node) assistantContextForCwd(turn context.Context, id, cwd, query, clientMsgID string) contextAnswer {
 	if n.peer == nil {
 		return contextAnswer{}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	st, _ := n.state.get(id)
-	res := contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
-	params := map[string]any{"session_id": id, "recovery_id": st.RecoveryPending, "prepare_recovery": true}
-	if st.RecoveryPending != "" {
-		params["checkpoint"] = compaction.Recovery(n.dir, id, st.CompactProfile, st.DiscussionLedger)
+	st, _ := n.state.Get(id)
+	res := contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending()}
+	params := map[string]any{"session_id": id, "recovery_id": st.RecoveryPending(), "prepare_recovery": true}
+	cid := strings.TrimSpace(clientMsgID)
+	if cid != "" {
+		params["client_msg_id"] = cid
 	}
-	if dir := cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(st.Cwd)); dir != "" {
+	kind := assistant.SourceKind(turn)
+	if assistant.IsSupervision(turn) {
+		kind = proto.SourceSupervision // Includes recovered supervision deliveries.
+	}
+	if kind != "" {
+		params["message_source_kind"] = kind
+	}
+	if st.RecoveryPending() != "" {
+		params["checkpoint"] = compaction.Recovery(n.dir, id, st.CompactProfile(), st.DiscussionLedger())
+	}
+	if dir := cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(st.Cwd())); dir != "" {
 		params["cwd"] = dir
 	}
 	if q := strings.TrimSpace(query); q != "" {
-		if len(q) > 4096 {
-			q = q[:4096]
-			for len(q) > 0 && !utf8.ValidString(q) {
-				q = q[:len(q)-1]
-			}
-		}
-		params["query"] = q
+		params["query"], _ = clipBytes(q, 4096)
 	}
 	if err := n.peer.Call(ctx, "assistant.context", params, &res); err != nil {
 		n.logger.Printf("assistant context: %v", err)
-		return contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
+		return contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending()}
 	}
+	res.clientMsgID = cid
 	if res.CompactInstructions != nil {
-		n.state.update(id, func(v *sessionState) bool {
-			if v.CompactProfile == res.CompactProfile && v.CompactInstructions == *res.CompactInstructions {
-				return false
-			}
-			v.CompactProfile, v.CompactInstructions = res.CompactProfile, *res.CompactInstructions
-			return true
-		})
+		n.state.SaveCompactInstructions(id, res.CompactProfile, *res.CompactInstructions)
 	}
 	if string(res.Receipts) == "null" {
 		res.Receipts = nil

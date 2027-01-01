@@ -27,13 +27,15 @@ type bookmark struct {
 type highlight struct {
 	ID   string `json:"id"`
 	Text string `json:"text"`
+	Note string `json:"note"`
 }
 
 type bookmarkPage struct {
-	Items    []bookmark
-	Total    int
-	HasMore  bool
-	NextPage int
+	Items     []bookmark
+	Total     int
+	HasMore   bool
+	NextPage  int
+	Truncated bool
 }
 
 var bookmarkIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)

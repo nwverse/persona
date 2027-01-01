@@ -6,15 +6,18 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Mechanical waits are screened before routing, including before starting a background supervisor.
 // Restoring a scheduled wake's signal (rather than marking it told) keeps an expired or cancelled wake retryable.
-func (s *Service) screenMechanicalSignals(ctx context.Context, list []superviseSignal, now, prev time.Time) []superviseSignal {
-	var quiet []superviseSignal
-	list = slices.DeleteFunc(list, func(g superviseSignal) bool {
+func (s *Service) screenMechanicalSignals(ctx context.Context, list []supervisequeue.Signal, now, prev time.Time) []supervisequeue.Signal {
+	var quiet []supervisequeue.Signal
+	list = slices.DeleteFunc(list, func(g supervisequeue.Signal) bool {
 		if !s.routineSignalSuppressed(g, now) {
 			return false
 		}
@@ -22,32 +25,32 @@ func (s *Service) screenMechanicalSignals(ctx context.Context, list []superviseS
 		return true
 	})
 	if len(quiet) > 0 {
-		s.turnsTold(ctx, quiet)
+		s.turnsOutdated(ctx, quiet) // nobody got them: a judgment put back raises its stop again (task_turns.go)
 		s.ackSupervisePending(quiet)
 		s.logf("supervise: %d routine signal(s) suppressed by task state or recent owner input", len(quiet))
 	}
 	actionable := map[string]bool{}
 	for _, g := range list {
 		switch g.Kind {
-		case sigIdle, sigStalled, sigOrphaned, sigAllStopped, sigStuck, sigStuckEscalated:
+		case supervisequeue.SigIdle, supervisequeue.SigStalled, supervisequeue.SigOrphaned, supervisequeue.SigAllStopped, supervisequeue.SigStuck, supervisequeue.SigStuckEscalated:
 		default:
 			actionable[g.Todo] = true
 		}
 	}
-	var kept []superviseSignal
+	var kept []supervisequeue.Signal
 	for _, g := range list {
 		// An actionable sibling permits only a read-only idle check, never automatic parking.
-		if actionable[g.Todo] && g.Kind != sigIdle {
+		if actionable[g.Todo] && g.Kind != supervisequeue.SigIdle {
 			kept = append(kept, g)
 			continue
 		}
 		handled, retry := s.mechanicalCheckAt(ctx, &g, now, actionable[g.Todo], "first")
 		switch {
 		case !retry.IsZero():
-			g.hold = g.hold.Defer(now, retry, "")
+			g.RetryHold = g.RetryHold.Defer(now, retry, "")
 			s.restoreScreened(g, now, prev)
 		case handled:
-			s.turnsTold(ctx, []superviseSignal{g})
+			s.tasks.turns.SettleReceipts(ctx, turnReceipts([]supervisequeue.Signal{g}), turns.Batch{})
 			s.logf("supervise: task %s %s handled without a model", g.Todo, g.Kind)
 		default:
 			if t, ok := s.todoNow(g.Todo); ok && !actionable[g.Todo] {
@@ -70,7 +73,7 @@ func (s *Service) screenMechanicalSignals(ctx context.Context, list []superviseS
 }
 
 // screenFinalWakeSignals rechecks only wake promises after routing and recipient batches have merged their final lists.
-func (s *Service) screenFinalWakeSignals(ctx context.Context, list []superviseSignal, now, prev time.Time) []superviseSignal {
+func (s *Service) screenFinalWakeSignals(ctx context.Context, list []supervisequeue.Signal, now, prev time.Time) []supervisequeue.Signal {
 	kept, deferred := s.partitionFinalWakeSignals(ctx, list, now, "final")
 	for _, g := range deferred {
 		s.restoreScreened(g, now, prev)
@@ -80,12 +83,12 @@ func (s *Service) screenFinalWakeSignals(ctx context.Context, list []superviseSi
 
 // partitionFinalWakeSignals separates deferred idles, held (hold), without restoring them. Queue drain restores only after its
 // rewritten durable queue no longer contains those idles; ordinary final delivery restores them immediately.
-func (s *Service) partitionFinalWakeSignals(ctx context.Context, list []superviseSignal, now time.Time, boundary string) (kept, deferred []superviseSignal) {
+func (s *Service) partitionFinalWakeSignals(ctx context.Context, list []supervisequeue.Signal, now time.Time, boundary string) (kept, deferred []supervisequeue.Signal) {
 	kept = list[:0]
 	for _, g := range list {
-		if g.Kind == sigIdle {
+		if g.Kind == supervisequeue.SigIdle {
 			if _, retry := s.mechanicalCheckAt(ctx, &g, now, true, boundary); !retry.IsZero() {
-				g.hold = g.hold.Defer(now, retry, "")
+				g.RetryHold = g.RetryHold.Defer(now, retry, "")
 				deferred = append(deferred, g)
 				continue
 			}
@@ -96,29 +99,29 @@ func (s *Service) partitionFinalWakeSignals(ctx context.Context, list []supervis
 }
 
 // restoreScreened keeps a deferred signal out of the digest batch that screening just kept it out of.
-func (s *Service) restoreScreened(g superviseSignal, now, prev time.Time) {
-	g.batchTo, g.batchUntil = "", time.Time{}
-	s.restoreDigest([]superviseSignal{g}, now, prev)
+func (s *Service) restoreScreened(g supervisequeue.Signal, now, prev time.Time) {
+	g.BatchTo, g.BatchUntil = "", time.Time{}
+	s.restoreDigest([]supervisequeue.Signal{g}, now, prev)
 }
 
 // Unknown, actionable and conflicting evidence deliberately falls through to ordinary supervision.
-func (s *Service) mechanicalSignal(ctx context.Context, g superviseSignal, now time.Time) (bool, time.Time) {
+func (s *Service) mechanicalSignal(ctx context.Context, g supervisequeue.Signal, now time.Time) (bool, time.Time) {
 	return s.mechanicalCheckAt(ctx, &g, now, false, "first")
 }
 
-func (s *Service) logWakeWithheld(g *superviseSignal, boundary string, wake time.Time, conflict string) {
+func (s *Service) logWakeWithheld(g *supervisequeue.Signal, boundary string, wake time.Time, conflict string) {
 	s.logf("supervise: idle withheld task=%s boundary=%s wake=%s conflict=%s", g.Todo, boundary, wake.Format(time.RFC3339Nano), conflict)
 }
 
 // mechanicalCheckAt is mechanicalSignal; wakeOnly stops before delivery reads, writes or automatic parking.
-func (s *Service) mechanicalCheckAt(ctx context.Context, g *superviseSignal, now time.Time, wakeOnly bool, boundary string) (bool, time.Time) {
-	g.stalledShell = ""
+func (s *Service) mechanicalCheckAt(ctx context.Context, g *supervisequeue.Signal, now time.Time, wakeOnly bool, boundary string) (bool, time.Time) {
+	g.StalledShell = ""
 	switch g.Kind {
-	case sigIdle, sigStalled, sigOrphaned, sigAllStopped:
+	case supervisequeue.SigIdle, supervisequeue.SigStalled, supervisequeue.SigOrphaned, supervisequeue.SigAllStopped:
 	default:
 		return false, time.Time{}
 	}
-	if g.Kind == sigIdle && (g.Handoff || g.supervisorFollowUp()) || g.reportedBlock() {
+	if g.Kind == supervisequeue.SigIdle && (g.Handoff || g.SupervisorFollowUp()) || g.ReportedBlock() {
 		return false, time.Time{}
 	}
 	t, ok := s.todoNow(g.Todo)
@@ -126,27 +129,27 @@ func (s *Service) mechanicalCheckAt(ctx context.Context, g *superviseSignal, now
 		return false, time.Time{}
 	}
 	v := t.Supervision
-	st := v.state(t)
-	if st != "" && st != reviewRework || v.Waits != nil || v.AutoReview != nil && v.AutoReview.State == autoRunning {
+	st := v.StateOf(t)
+	if st != "" && st != todobook.ReviewRework || v.Waits != nil || v.AutoReview != nil && v.AutoReview.State == todobook.AutoRunning {
 		return false, time.Time{}
 	}
 	agents, reached := s.taskAgentsReached(ctx, t)
 	if !reached {
 		return false, time.Time{}
 	}
-	gone := supersededAgents(t, agents)
-	agents = currentTaskAgents(agents, gone)
-	if g.Kind == sigIdle {
+	gone := todobook.SupersededAgents(t, agents)
+	agents = todobook.CurrentTaskAgents(agents, gone)
+	if g.Kind == supervisequeue.SigIdle {
 		if retry, wake, conflict := supervisequeue.NativeIdleRetry(agents, now); !retry.IsZero() {
 			s.logWakeWithheld(g, boundary, wake, conflict)
 			return false, retry
 		}
-		if g.Unfinished && !g.UserStopped && !g.P0 && len(agents) == 1 && len(activeUnsupersededAgents(t, gone)) == 1 && !stoppedOnPerson(agents[0]) {
+		if g.Unfinished && !g.UserStopped && !g.P0 && len(agents) == 1 && len(activeUnsupersededAgents(t, gone)) == 1 && !todobook.StoppedOnPerson(agents[0]) {
 			stalled, live := supervisequeue.IdleShell(agents[0], g.At)
 			if live {
 				return false, now
 			}
-			g.stalledShell = stalled
+			g.StalledShell = stalled
 		}
 	}
 	agents, wake, ok := s.mechanicalAgents(ctx, t, agents, now)
@@ -154,7 +157,7 @@ func (s *Service) mechanicalCheckAt(ctx context.Context, g *superviseSignal, now
 		return false, time.Time{}
 	}
 	if wakeOnly {
-		if g.Kind == sigIdle && !wake.IsZero() {
+		if g.Kind == supervisequeue.SigIdle && !wake.IsZero() {
 			s.logWakeWithheld(g, boundary, wake, "none")
 		}
 		return false, wake
@@ -165,11 +168,11 @@ func (s *Service) mechanicalCheckAt(ctx context.Context, g *superviseSignal, now
 	if st != "" {
 		return false, time.Time{} // only evidenced closeouts extend the existing mechanical path to rework
 	}
-	if g.Kind == sigAllStopped {
+	if g.Kind == supervisequeue.SigAllStopped {
 		return false, wake // other all-stopped handling retains its existing group checks
 	}
 	handled, retry := s.mechanicalPR(ctx, t, agents, now, wake)
-	if g.Kind == sigIdle && !retry.IsZero() {
+	if g.Kind == supervisequeue.SigIdle && !retry.IsZero() {
 		s.logWakeWithheld(g, boundary, retry, "none")
 	}
 	return handled, retry
@@ -178,11 +181,11 @@ func (s *Service) mechanicalCheckAt(ctx context.Context, g *superviseSignal, now
 // Callers establish reachability; both paths require the same safely stopped inventory.
 func (s *Service) mechanicalAgents(ctx context.Context, t Todo, agents []proto.Session, now time.Time) ([]proto.Session, time.Time, bool) {
 	v := t.Supervision
-	st := v.state(t)
-	if st != "" && st != reviewRework || v.Waits != nil || v.AutoReview != nil && v.AutoReview.State == autoRunning {
+	st := v.StateOf(t)
+	if st != "" && st != todobook.ReviewRework || v.Waits != nil || v.AutoReview != nil && v.AutoReview.State == todobook.AutoRunning {
 		return nil, time.Time{}, false
 	}
-	agents = currentTaskAgents(agents, supersededAgents(t, agents))
+	agents = todobook.CurrentTaskAgents(agents, todobook.SupersededAgents(t, agents))
 	if len(agents) == 0 {
 		return nil, time.Time{}, false
 	}
@@ -227,12 +230,12 @@ func (s *Service) mechanicalAgents(ctx context.Context, t Todo, agents []proto.S
 }
 
 func (s *Service) mechanicalPR(ctx context.Context, t Todo, agents []proto.Session, now time.Time, wake time.Time) (bool, time.Time) {
-	if t.hasTaskRuntime() {
+	if t.HasTaskRuntime() {
 		return false, wake // PR and deployment observations already update the stage ledger
 	}
 	d := t.Delivery
-	if d == nil || d.Unblock != unblockOther || d.Gate == "" || d.At.IsZero() ||
-		(d.State != deliveryPR && d.State != deliveryMerged) || t.PRURL == "" || len(agents) != 1 {
+	if d == nil || d.Unblock != stages.UnblockOther || d.Gate == "" || d.At.IsZero() ||
+		(d.State != stages.DeliveryPR && d.State != stages.DeliveryMerged) || t.PRURL == "" || len(agents) != 1 {
 		return false, wake
 	}
 	c := agents[0]
@@ -275,7 +278,7 @@ func (s *Service) mechanicalPR(ctx context.Context, t Todo, agents []proto.Sessi
 	if !exists || cur.DoneAt != nil || cur.PRURL != t.PRURL || !sameAgents ||
 		cur.Supervision == nil || !cur.Supervision.UpdatedAt.Equal(t.Supervision.UpdatedAt) ||
 		!present || latest.Status != proto.StatusDone || !sameTurn(latest, c.UpdatedAt) ||
-		latest.PendingInteractions > 0 || len(latest.Queued) > 0 || latest.TurnError != "" {
+		latest.PendingInteractions > 0 || proto.HasQueuedInput(latest) || latest.TurnError != "" {
 		return false, time.Time{}
 	}
 	switch p.State {
@@ -283,7 +286,7 @@ func (s *Service) mechanicalPR(ctx context.Context, t Todo, agents []proto.Sessi
 		if !wake.IsZero() {
 			return false, wake // parking would disable the agent's already scheduled follow-up
 		}
-		if d.State != deliveryPR {
+		if d.State != stages.DeliveryPR {
 			return false, time.Time{} // conflicting delivery evidence needs judgment
 		}
 		// A ready/open PR does not prove anyone requested a named reviewer. Leave the signal with the supervisor
@@ -293,7 +296,7 @@ func (s *Service) mechanicalPR(ctx context.Context, t Todo, agents []proto.Sessi
 		if p.ChecksState != "passing" {
 			return false, time.Time{}
 		}
-		if d.State == deliveryMerged {
+		if d.State == stages.DeliveryMerged {
 			if !wake.IsZero() {
 				return false, wake
 			}
@@ -302,8 +305,8 @@ func (s *Service) mechanicalPR(ctx context.Context, t Todo, agents []proto.Sessi
 		}
 		// Merge/CI proves a delivery stage, not deployment, live verification or acceptance. If no wake owns the
 		// next step the supervisor still hears of it; otherwise the recorded follow-up proceeds without a model wake.
-		if !s.writeTaskDelivery(ctx, t.ID, TodoDelivery{State: deliveryMerged, Gate: i18n.T(s.lang(ctx),
-			"assistant-todos.supervision_needs_deployment"), Unblock: unblockAgent, At: now.UTC()}, true) {
+		if !s.writeTaskDelivery(ctx, t.ID, stages.TodoDelivery{State: stages.DeliveryMerged, Gate: i18n.T(s.lang(ctx),
+			"assistant-todos.supervision_needs_deployment"), Unblock: stages.UnblockAgent, At: now.UTC()}, true) {
 			return false, time.Time{}
 		}
 		return false, wake

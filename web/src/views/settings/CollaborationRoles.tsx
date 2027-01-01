@@ -146,7 +146,7 @@ function RolesForOwner({ manager, owner, providers, fleetHealth, refresh, onChan
   return (
     <section id={COLLABORATION_ROLES_SETTINGS_ANCHOR} data-testid="collaboration-roles-card" aria-label={t("settings-collaborationroles.title")} className="mb-4 scroll-mt-4 rounded-card bg-surface px-3.5 py-3 shadow-card">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-label font-semibold text-ink">{t("settings-collaborationroles.title")}</h3>
+        <h3 className="text-meta font-semibold text-ink">{t("settings-collaborationroles.title")}</h3>
       </div>
       {readError && (
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -158,7 +158,7 @@ function RolesForOwner({ manager, owner, providers, fleetHealth, refresh, onChan
         <section key={kind} aria-labelledby={`${rowId}-${kind}`} className="border-t border-line py-2.5 last:pb-0">
           <div className="flex items-start justify-between gap-2 px-2">
             <div className="min-w-0">
-              <h4 id={`${rowId}-${kind}`} className="text-meta font-semibold text-ink">{t(`settings-collaborationroles.${kind}_heading`)}</h4>
+              <h4 id={`${rowId}-${kind}`} className="text-label font-semibold text-ink">{t(`settings-collaborationroles.${kind}_heading`)}</h4>
               <p className="text-label text-ink-2">{t(`settings-collaborationroles.${kind}_description`)}</p>
             </div>
             {kind === "worker" && <Button icon="plus" tone="quiet" size="sm" testId="add-collaboration-role" className="pointer-coarse:min-h-11" disabled={customRoleLimitReached} onClick={() => open("")}>{t("settings-collaborationroles.add")}</Button>}

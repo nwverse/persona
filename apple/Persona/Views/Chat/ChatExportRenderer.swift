@@ -95,7 +95,8 @@ enum ChatExportRenderer {
         _ rawMessages: [ExportMessage],
         title: String,
         agent: String,
-        options: ExportOptions
+        options: ExportOptions,
+        scanDeadline: (@Sendable (ExportRedactionTarget) -> ContinuousClock.Instant?)? = nil
     ) throws -> ExportPrepared {
         let redactOptions = ShareRedact.Options(
             mode: options.redactMode,
@@ -105,11 +106,12 @@ enum ChatExportRenderer {
         )
         let bundle = try ExportRedactor.redactMessages(
             rawMessages,
-            title: title,
+            title: options.heading ? title : "",
             options: redactOptions,
             anonymizeSenders: options.anonymizeSenders,
             userFallback: ExportRedactor.anonymousUserLabel(),
-            assistantFallback: ExportRedactor.officialAssistantLabel
+            assistantFallback: ExportRedactor.officialAssistantLabel,
+            deadline: scanDeadline
         )
         let sub = subtitle(bundle.messages, agent: agent, anonymizeSenders: options.anonymizeSenders)
         return ExportPrepared(title: bundle.title, subtitle: sub, messages: bundle.messages, summary: bundle.summary)
@@ -139,7 +141,8 @@ enum ChatExportRenderer {
         _ request: ExportRequest,
         options: ExportOptions,
         scale: CGFloat,
-        cachedMessages: [ExportMessage]? = nil
+        cachedMessages: [ExportMessage]? = nil,
+        scanDeadline: (@Sendable (ExportRedactionTarget) -> ContinuousClock.Instant?)? = nil
     ) async throws -> ExportResult {
         let rawMessages: [ExportMessage]
         if let cachedMessages {
@@ -152,7 +155,7 @@ enum ChatExportRenderer {
         let title = request.title
         let agent = request.agent
         let prepared = try await Task.detached(priority: .userInitiated) {
-            try Self.prepare(rawMessages, title: title, agent: agent, options: options)
+            try Self.prepare(rawMessages, title: title, agent: agent, options: options, scanDeadline: scanDeadline)
         }.value
         try Task.checkCancellation()
 

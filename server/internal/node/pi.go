@@ -26,22 +26,6 @@ func (h *runtimeConn) canPreparePiVisitor(launcher string) bool {
 	return launcher == "pi-web" && h.agent() == piAgent && h.id() == "pi-files" && !h.remoteAgent() && !h.isDaemon()
 }
 
-// claimVisitor reserves a fresh ID for a visitor's session, kept as st says, under the state writer lock. It checks both
-// the initial snapshot and any record written while the session was prepared.
-func (n *Node) claimVisitor(before map[string]bool, id string, st sessionState) error {
-	if before == nil || before[id] || !runtimeIDRe.MatchString(id) || n.state == nil {
-		return nodekit.ErrVisitorMismatch
-	}
-	s, claimed := n.state, st
-	claimed.Visitor = true
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
-	if _, exists := s.get(id); exists || !s.updateRecordPersistLocked(id, &claimed, func(*sessionState) bool { return true }) {
-		return nodekit.ErrVisitorMismatch
-	}
-	return nil
-}
-
 // piResumeWait is how long a resume in the engine waits for the pi it started to list the session (its extension).
 var piResumeWait = 30 * time.Second
 
@@ -54,9 +38,7 @@ func (n *Node) piSession(a host.Agent) string {
 	if id := n.runtimes.sessionInPane(a.PaneID, n.ownPane); id != "" {
 		return id
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.panes[a.PaneID]
+	return n.panes.View().Session(a.PaneID)
 }
 
 func (n *Node) mergePiRow(s *proto.Session) {
@@ -97,7 +79,7 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 	}
 	defer os.RemoveAll(dir)
 	file := filepath.Join(dir, "start.json")
-	b, _ := json.Marshal(codexStartFile{Argv: nodekit.VisitorArgv(n.bin, id, argv, n.isVisitorSession)})
+	b, _ := json.Marshal(codexStartFile{Argv: nodekit.VisitorArgv(n.bin, id, argv, n.sessionFlags().Visitor)})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return nil, err
 	}
@@ -133,7 +115,7 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 		n.closeNewTab(ctx, launch, created, ws)
 		return nil, fmt.Errorf("run %s: %w", argv[0], err)
 	}
-	n.bindPane(pane, id) // the pane is this session's before herdr or the extension says so
+	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane is this session's before herdr or the extension says so
 	owner, err := light.WaitForExtension(ctx, piResumeWait, func() (*runtimeConn, bool) {
 		r, owner, ok := n.runtimes.rowOf(id)
 		return owner, ok && isNewOwner(owner) && r.Status != proto.StatusOffline
@@ -154,3 +136,12 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 	res, err, _ := n.runtimeHandle(ctx, owner, "session.send", params)
 	return res, err
 }
+
+// piCLI is pi, and omp with it.
+type piCLI struct{ plainCLI }
+
+func (piCLI) live(r *listedPane) liveRow { return piPaneRow{r} }
+
+type piPaneRow struct{ *listedPane }
+
+func (r piPaneRow) merge() { r.n.mergePiRow(&r.s) } // its conversation is the extension's

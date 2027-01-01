@@ -211,17 +211,18 @@ type Service struct {
 		todo string
 		code int
 	}
-	overview      assistantwire.OverviewDigest
-	overviewErr   error
-	charts        bool
-	secondOpinion assistantwire.CardReview
+	overview           assistantwire.OverviewDigest
+	overviewErr        error
+	secondOpinion      assistantwire.CardReview
+	canSendLocalImage  func(ctx context.Context, machine, sessionCwd string, isNew bool) bool
+	resolveAnswerImage func(ctx context.Context, machine string, allowLocal bool, address string) (channel.Blob, bool)
 }
 
 func newTestService(t testing.TB, f Hub) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Service{t: t, hub: f, ctx: ctx}
 	s.chans.live = map[string]*chanLive{}
-	s.layer = New(s)
+	s.layer = New(s, given(s))
 	s.layer.turns.board.now = s.clock // the board's clock is the fake one (the home card's "updated at")
 	t.Cleanup(cancel)
 	return s
@@ -502,6 +503,24 @@ func (s *Service) Timings() (map[string]time.Duration, map[string][]time.Duratio
 	return one, lists
 }
 
+// fakeCore is what a test's core gives the layer when it is made (Start).
+type fakeCore interface {
+	Host
+	Logf(format string, args ...any)
+	Timings() (map[string]time.Duration, map[string][]time.Duration)
+	Now() time.Time
+	ChatNow() time.Time
+	PostNow() time.Time
+	PostLater(d time.Duration, f func())
+	CanSendLocalImage(ctx context.Context, machine, sessionCwd string, isNew bool) bool
+	ResolveAnswerImage(ctx context.Context, machine string, allowLocal bool, address string) (channel.Blob, bool)
+}
+
+func given(c fakeCore) Start {
+	return Start{Logf: c.Logf, Timings: c.Timings, Now: c.Now, ChatNow: c.ChatNow, PostNow: c.PostNow, PostLater: c.PostLater,
+		ErrOffline: errOffline, CanSendLocalImage: c.CanSendLocalImage, ResolveAnswerImage: c.ResolveAnswerImage}
+}
+
 // setLarkTiming and setLarkTimingList set the module's times, as the core's Options.LarkTimings does.
 func (s *Service) setLarkTiming(name string, d time.Duration) {
 	s.tmu.Lock()
@@ -521,8 +540,6 @@ func (s *Service) setLarkTimingList(name string, l []time.Duration) {
 	s.lists[name] = l
 }
 
-func (s *Service) Lang(context.Context) i18n.Lang { return i18n.Lang(s.lang) }
-
 func (s *Service) SendAs(ctx context.Context, _, _, _ string) context.Context { return ctx }
 
 func (s *Service) Call(ctx context.Context, method string, params, out any) error {
@@ -540,17 +557,6 @@ func (s *Service) OpenButton(ctx context.Context, machine, session string) botca
 		return botcard.Button{}
 	}
 	return botcard.LinkBtn(i18n.T("", "assistant-feishu_cards.open_web"), strings.TrimRight(st.PublicURL, "/")+"/persona/"+session)
-}
-
-func (s *Service) Unreachable(err error) bool {
-	return errors.Is(err, errOffline) || errors.Is(err, rpc.ErrClosed) || errors.Is(err, context.DeadlineExceeded)
-}
-
-func (s *Service) Offline(err error) bool { return errors.Is(err, errOffline) }
-
-func (s *Service) Answered(err error) bool {
-	var reply *rpc.Error
-	return errors.As(err, &reply)
 }
 
 // StepParts is a tool call's step in the words of the core's botStepParts, for the tools these tests call.
@@ -581,15 +587,15 @@ func (s *Service) Now() time.Time {
 	return s.clock()
 }
 
-func (s *Service) RunExt(r *channel.Run, key string) string {
-	s.chans.mu.Lock()
-	defer s.chans.mu.Unlock()
-	return r.Ext[key]
-}
+func (s *Service) RunExt(r *channel.Run, key string) string { return s.RunExts(r, key)[key] }
 
+// RunExts reads what is kept of run r, as the core does; r itself only when nothing is.
 func (s *Service) RunExts(r *channel.Run, keys ...string) map[string]string {
 	s.chans.mu.Lock()
 	defer s.chans.mu.Unlock()
+	if i := slices.IndexFunc(s.chans.st.Runs, func(o *channel.Run) bool { return o.ID == r.ID }); i >= 0 {
+		r = s.chans.st.Runs[i]
+	}
 	out := make(map[string]string, len(keys))
 	for _, k := range keys {
 		out[k] = r.Ext[k]
@@ -740,9 +746,7 @@ func (s *Service) wb() *wbData {
 	return s.wbd
 }
 
-func (s *Service) WebBase(context.Context) string          { return s.wb().web }
 func (s *Service) Location(context.Context) *time.Location { return time.UTC }
-func (s *Service) ClipFallback(text string) string         { return clip(text, 1500) }
 
 func (s *Service) WorkbenchAgents(context.Context, time.Time) (assistantwire.WorkbenchCounts, []assistantwire.WorkbenchAgent) {
 	d := s.wb()
@@ -793,12 +797,30 @@ func (s *Service) OverviewDigest(context.Context, string, int) (assistantwire.Ov
 	return s.overview, s.overviewErr
 }
 
-func (s *Service) FeishuCardChartsEnabled(context.Context) bool { return s.charts }
-
 func (s *Service) SecondOpinion() assistantwire.CardReview {
 	s.tmu.Lock()
 	defer s.tmu.Unlock()
 	return s.secondOpinion
+}
+
+func (s *Service) CanSendLocalImage(ctx context.Context, machine, sessionCwd string, isNew bool) bool {
+	s.tmu.Lock()
+	fn := s.canSendLocalImage
+	s.tmu.Unlock()
+	if fn != nil {
+		return fn(ctx, machine, sessionCwd, isNew)
+	}
+	return false
+}
+
+func (s *Service) ResolveAnswerImage(ctx context.Context, machine string, allowLocal bool, address string) (channel.Blob, bool) {
+	s.tmu.Lock()
+	fn := s.resolveAnswerImage
+	s.tmu.Unlock()
+	if fn != nil {
+		return fn(ctx, machine, allowLocal, address)
+	}
+	return channel.Blob{}, false
 }
 
 func (s *Service) setSecondOpinion(p assistantwire.CardReview) {
@@ -870,8 +892,7 @@ func (s *Service) DeliverTopicLine(_ context.Context, _, _, _, _, _, _ string, s
 	return send()
 }
 
-func (s *Service) TodoLink(web, id string) string { return web + "/todos/" + id }
-func (s *Service) PostNow() time.Time             { return s.clock() }
+func (s *Service) PostNow() time.Time { return s.clock() }
 
 // PostLater keeps the line's timer for the test to fire (fireLater).
 func (s *Service) PostLater(_ time.Duration, f func()) {

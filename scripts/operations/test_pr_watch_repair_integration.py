@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,35 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import pr_watch_repair
+
+_BWRAP_OK = None
+
+
+def require_working_bwrap(test):
+    """Skip real-bwrap integration tests when the container/kernel refuses bwrap's mount or /proc setup."""
+    global _BWRAP_OK
+    if _BWRAP_OK is None:
+        sandbox = shutil.which("bwrap")
+        if not sandbox:
+            _BWRAP_OK = (False, "bwrap is not installed")
+        else:
+            probe = subprocess.run(
+                [sandbox, "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
+                 "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib",
+                 "--ro-bind-try", "/lib64", "/lib64", "--proc", "/proc", "--tmpfs", "/dev",
+                 "--dev-bind", "/dev/null", "/dev/null", "--tmpfs", "/tmp", "--", "/usr/bin/true"],
+                capture_output=True, text=True, timeout=15,
+            )
+            if probe.returncode == 0:
+                _BWRAP_OK = (True, "")
+            else:
+                detail = (probe.stderr or probe.stdout or "").strip()
+                if "Permission denied" in detail or "Operation not permitted" in detail:
+                    _BWRAP_OK = (False, "bwrap sandbox unavailable in this environment: " + detail)
+                else:
+                    _BWRAP_OK = (True, "")
+    if not _BWRAP_OK[0]:
+        test.skipTest(_BWRAP_OK[1])
 
 
 def real_dir(directory):
@@ -432,6 +462,7 @@ class RepairIntegrationTests(unittest.TestCase):
             self.assertNotIn(["--ro-bind", str(root / "conflicted.txt"), str(root / "conflicted.txt")],
                              [argv[i:i + 3] for i in range(len(argv) - 2)])
     def test_large_mount_vector_reaches_the_worker_without_execve_overflow(self):
+        require_working_bwrap(self)
         with tempfile.TemporaryDirectory() as directory:
             root = real_dir(directory)
             (root / "conflicted.txt").write_text("conflict\n")
@@ -555,6 +586,7 @@ class RepairIntegrationTests(unittest.TestCase):
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/fix/example").split()[0], self.head)
 
     def test_nested_conflict_directory_stays_writable_in_real_bwrap(self):
+        require_working_bwrap(self)
         with tempfile.TemporaryDirectory() as directory:
             root = real_dir(directory)
             nested = root / "src" / "deep"
@@ -577,6 +609,7 @@ class RepairIntegrationTests(unittest.TestCase):
             self.assertEqual((nested / "file.txt").read_text(), "base\n")
 
     def test_pr_symlink_cannot_mount_an_external_sentinel_into_the_worker(self):
+        require_working_bwrap(self)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / "repo"
@@ -626,6 +659,78 @@ class RepairIntegrationTests(unittest.TestCase):
                                                               {"repair_command": "repair-worker"})
         self.assertTrue((self.repo / "file.txt").exists())
         self.assertEqual(self.git("show", "-s", "--format=%P", updated).split(), [head, self.main])
+
+    def _install_poison_hooks_and_gpg(self, hook_names):
+        marker = self.root / "hook-executed.log"
+        # Put post-checkout on main too so base-worktree checkout resolves a real relative hook.
+        if "post-checkout" in hook_names:
+            self.git("checkout", "-q", "main")
+            main_hooks = self.repo / "scripts" / "hooks"
+            main_hooks.mkdir(parents=True, exist_ok=True)
+            hook = main_hooks / "post-checkout"
+            hook.write_text(f"#!/bin/sh\necho post-checkout >> {marker}\nexit 1\n", encoding="utf-8")
+            hook.chmod(0o755)
+            self.git("add", "scripts/hooks/post-checkout")
+            self.git("commit", "-qm", "add main post-checkout hook")
+            self.git("push", "-q", "origin", "main")
+            self.main = self.git("rev-parse", "HEAD")
+            self.pr["baseRefOid"] = self.main
+            self.git("checkout", "-q", "fix/example")
+        hooks_dir = self.repo / "scripts" / "hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        for name in hook_names:
+            if name == "post-checkout":
+                continue
+            hook = hooks_dir / name
+            hook.write_text(f"#!/bin/sh\necho {name} >> {marker}\nexit 1\n", encoding="utf-8")
+            hook.chmod(0o755)
+        self.git("add", "scripts/hooks")
+        self.git("commit", "-qm", "add repo hooks")
+        self.git("push", "-q", "origin", "fix/example")
+        self.head = self.git("rev-parse", "HEAD")
+        self.pr["headRefOid"] = self.head
+        self.git("config", "core.hooksPath", "scripts/hooks")
+        self.git("config", "commit.gpgSign", "true")
+        self.git("config", "merge.verifySignatures", "true")
+        self.git("config", "gpg.program", str(self.root / "missing-gpg"))
+        return marker
+
+    def test_base_update_push_and_main_comparison_never_run_repo_hooks_or_gpg_sign(self):
+        marker = self._install_poison_hooks_and_gpg(("post-checkout", "pre-merge-commit", "post-merge", "pre-push"))
+        updated = pr_watch_repair.update_branch_with_main("example/one", self.pr, str(self.repo), self.main)
+        self.assertTrue(updated)
+        pr_watch_repair.push_updated_head("example/one", self.pr, str(self.repo), updated)
+        comparison = pr_watch_repair.main_failure_comparison(
+            "example/one", dict(self.pr, headRefOid=updated), str(self.repo),
+            "AssertionError: boom\n",
+            command=[sys.executable, "-c", "import sys; print('AssertionError: boom'); sys.exit(1)"],
+        )
+        self.assertTrue(comparison["reproduced"])
+        self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
+
+    def test_commit_and_push_repair_never_runs_repo_hooks_or_gpg_sign(self):
+        marker = self._install_poison_hooks_and_gpg(("pre-commit", "commit-msg", "post-commit", "pre-push"))
+        (self.repo / "repair.txt").write_text("repair\n", encoding="utf-8")
+        self.git("add", "repair.txt")
+        original_checked = pr_watch_repair.checked
+
+        def checked_skip_privacy(argv, **kwargs):
+            if argv[:2] == ["python3", "-I"] and argv[2].endswith("privacy_check.py"):
+                return ""
+            return original_checked(argv, **kwargs)
+
+        with patch.object(pr_watch_repair, "verify", return_value=[]), \
+                patch.object(pr_watch_repair, "privacy_scanner_environment", return_value={}), \
+                patch.object(pr_watch_repair, "pr_snapshot", return_value=self.pr), \
+                patch.object(pr_watch_repair, "checked", side_effect=checked_skip_privacy):
+            number, results = pr_watch_repair.commit_and_push_repair(
+                "example/one", self.pr, str(self.repo), self.main, "failure",
+                {"profile": "commands", "commands": [["true"]]},
+            )
+        self.assertEqual((number, results), (7, []))
+        self.assertFalse(marker.exists(), marker.read_text() if marker.exists() else "")
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/fix/example").split()[0],
+                         self.git("rev-parse", "HEAD"))
 
 
 if __name__ == "__main__":

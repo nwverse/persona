@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
@@ -34,9 +35,17 @@ func (s ExecutionState) Valid() bool {
 type ConversationSignals struct {
 	row                                                                               proto.Session
 	managerQueued                                                                     int
+	managerHeld                                                                       bool
 	managerQueueKnown, hasPendingInteract, draining, logicalSwitchPending, userPaused bool
 	patrolRecovering                                                                  bool
 	patrolBlocker                                                                     string
+}
+
+// Held marks that what the manager queued can't go in as the conversation is now: it does not keep it from being switched,
+// which may be what lets it in.
+func (in ConversationSignals) Held(held bool) ConversationSignals {
+	in.managerHeld = held
+	return in
 }
 
 func NewConversationSignals(row proto.Session, pendingInteract bool, managerQueued int, managerQueueKnown, draining, logicalSwitchPending, userPaused, patrolRecovering bool, patrolBlocker string) ConversationSignals {
@@ -66,6 +75,13 @@ func (v ExecutionView) SwitchBlocked() bool      { return v.switchBlocked }
 func (v ExecutionView) BusyForSwitch() bool      { return v.busyForSwitch }
 func (v ExecutionView) AcceptsDrain() bool       { return v.acceptsDrn }
 func (v ExecutionView) SuppressDirectSend() bool { return v.suppressDirect }
+
+// SuppressDirectOrYield reports whether direct relay delivery must defer: either SuppressDirectSend
+// holds, or the conversation has no non-queue switch blocker and yieldPending reports an active
+// switch waiting to take the idle boundary (skipped for in-turn interjects or working turns).
+func (v ExecutionView) SuppressDirectOrYield(skipYield bool, yieldPending func() bool) bool {
+	return v.suppressDirect || !skipYield && !v.switchBlocked && yieldPending != nil && yieldPending()
+}
 func (v ExecutionView) ListMark() string {
 	if v.exec == StatePaused || v.exec == StateRecovering || v.exec == StateBlocked {
 		return v.exec.String()
@@ -83,7 +99,7 @@ func (v ExecutionView) ReadHeaderSuffix(projectedState string) string {
 func DeriveConversationState(in ConversationSignals) ExecutionView {
 	row := in.row
 	relayed := int(row.QueuedRelayed)
-	runtimeQueued, runtimeWaiting := max(0, len(row.Queued)-relayed), len(proto.WaitingQueued(row))
+	runtimeQueued, runtimeWaiting := max(0, len(row.Queued)-relayed)+row.QueuedInternal(), proto.WaitingQueuedCount(row)
 	managerQueued := in.managerQueued
 	if !in.managerQueueKnown {
 		managerQueued = max(in.managerQueued, relayed)
@@ -94,7 +110,7 @@ func DeriveConversationState(in ConversationSignals) ExecutionView {
 	needsYou, sessionBlocked := row.State == proto.StateNeedsYou || row.PendingInteractions > 0 || in.hasPendingInteract, row.Status == proto.StatusBlocked
 	// Pure StatusWorking keeps switchBlocked=false, busyForSwitch=true so convswitch FreshSegment still queues it.
 	switchBlocked := needsYou || sessionBlocked || patrolBlocker != "" || row.Starting || bgRunning || compacting ||
-		len(row.Queued) > 0 || runtimeQueued > 0 || managerQueued > 0 || in.userPaused
+		proto.HasQueuedInput(row) || runtimeQueued > 0 || managerQueued > 0 && !in.managerHeld || in.userPaused
 	// SuppressDirectSend only guards paused/isolated runtime queues, explicit user pause, or in-flight patrol recovery;
 	// it never freezes manager queue delivery/reconciliation on pending_interaction or StatusBlocked.
 	suppressDirect := runtimeWaiting > 0 || in.userPaused || in.patrolRecovering || patrolBlocker != ""
@@ -124,6 +140,12 @@ func DeriveConversationState(in ConversationSignals) ExecutionView {
 		out.exec, out.reason = StateRecovering, "patrol_recovering"
 	case in.draining:
 		out.exec, out.reason = StateRecovering, "relay_draining"
+	// A failed kept message still holds the queue for the owner's Retry or Delete.
+	// Only report recovery while at least one input could still be in flight.
+	case pendingInput && !slices.ContainsFunc(*row.Undelivered, func(m proto.UndeliveredMessage) bool {
+		return m.State != proto.UndeliveredFailed
+	}):
+		out.exec, out.reason = StateBlocked, "input_delivery_failed"
 	case pendingInput:
 		out.exec, out.reason = StateRecovering, "input_delivery_pending"
 	case runtimeWaiting > 0:

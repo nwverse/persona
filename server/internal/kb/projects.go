@@ -203,13 +203,77 @@ func isShownFormOf(name, base string) bool {
 	return false
 }
 
+// resolveLiveProjectSlug follows slug's merge chain on disk to the live project it stands for, guarding against cycles.
+// It returns:
+//   - (liveSlug, true, nil) when slug exists and resolves to a live project (possibly slug itself);
+//   - ("", true, nil) when slug exists as a merged stub whose merge chain is broken or cyclic;
+//   - ("", false, nil) when slug does not exist on disk.
+func (s *Store) resolveLiveProjectSlug(slug string) (target string, exists bool, err error) {
+	if SafeID(slug) != slug || slug == "" {
+		return "", false, nil
+	}
+	seen := map[string]bool{}
+	cur := slug
+	for step := 0; cur != "" && !seen[cur]; step++ {
+		if SafeID(cur) != cur {
+			return "", step > 0, nil
+		}
+		seen[cur] = true
+		var p struct {
+			Status     string `json:"status"`
+			MergedInto string `json:"merged_into"`
+		}
+		ok, err := readJSON(s.entityPath(KindProject, cur), &p)
+		if err != nil {
+			return "", step > 0, err
+		}
+		if !ok {
+			return "", step > 0, nil
+		}
+		if p.Status != "merged" {
+			return cur, true, nil
+		}
+		cur = p.MergedInto
+	}
+	return "", true, nil
+}
+
+// liveProjectSlugs resolves project slugs along merge chains to their deduplicated live target slugs, dropping
+// missing, cyclic or broken-chain slugs.
+func (e *Engine) liveProjectSlugs(slugs []string) []string {
+	var out []string
+	for _, slug := range slugs {
+		if p, ok := e.liveProject(slug); ok {
+			out = addUnique(out, p.Slug)
+		}
+	}
+	return out
+}
+
+// liveTarget follows p's merge chain to the live project it stands for, guarding against cycles.
+func (l *ProjectLookup) liveTarget(p *Project) *Project {
+	seen := map[string]bool{}
+	for p != nil && !p.Live() && p.MergedInto != "" && !seen[p.Slug] {
+		seen[p.Slug] = true
+		next, ok := l.Project(p.MergedInto)
+		if !ok {
+			return nil
+		}
+		p = next
+	}
+	if p == nil || !p.Live() {
+		return nil
+	}
+	return p
+}
+
 func (l *ProjectLookup) find(name string) *Project {
 	n := normName(name)
 	if n == "" {
 		return nil
 	}
 	slug := Slug(name)
-	var byName, byAlias, merged *Project
+	var byName, byAlias, mergedByName, mergedByAlias *Project
 	for _, lp := range l.projects {
 		p := lp.p
 		exact := lp.name == n || p.Slug == slug
@@ -218,7 +282,14 @@ func (l *ProjectLookup) find(name string) *Project {
 		}
 		switch {
 		case !p.Live():
-			merged = preferProject(merged, p)
+			if l.liveTarget(p) == nil {
+				continue
+			}
+			if exact {
+				mergedByName = preferProject(mergedByName, p)
+			} else {
+				mergedByAlias = preferProject(mergedByAlias, p)
+			}
 		case exact:
 			byName = preferProject(byName, p)
 		default:
@@ -231,10 +302,11 @@ func (l *ProjectLookup) find(name string) *Project {
 	if byAlias != nil {
 		return byAlias
 	}
-	if merged != nil && merged.MergedInto != "" {
-		if p, ok := l.Project(merged.MergedInto); ok && p.Live() {
-			return p
-		}
+	if mergedByName != nil {
+		return l.liveTarget(mergedByName)
+	}
+	if mergedByAlias != nil {
+		return l.liveTarget(mergedByAlias)
 	}
 	return nil
 }
@@ -433,17 +505,19 @@ func (e *Engine) knownProjects(text string) []prompts.KnownProject {
 // evolveProject merges a mention into its project (creating it at now), links the chat and its people when link says
 // so, and logs the update dated at, when the messages it tells of were written (timelineAt).
 func (e *Engine) evolveProject(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, at, now time.Time) string {
-	slug, _ := e.evolveProjectLinked(name, kind, aliases, myRole, c, link, update, at, now)
+	e.Store.applyMu.Lock()
+	defer e.Store.applyMu.Unlock()
+	slug, _ := e.evolveProjectLocked(name, kind, aliases, myRole, c, link, update, at, now)
 	return slug
 }
 
-func (e *Engine) evolveProjectLinked(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, at, now time.Time) (string, []string) {
+// evolveProjectLocked is evolveProject's body; the caller holds Store.applyMu. It also returns the people whose
+// project link changed, for derived-score invalidation.
+func (e *Engine) evolveProjectLocked(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, at, now time.Time) (string, []string) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", nil
 	}
-	e.Store.applyMu.Lock()
-	defer e.Store.applyMu.Unlock()
 	p := e.FindProject(name)
 	if p == nil {
 		for _, a := range aliases {
@@ -470,7 +544,32 @@ func (e *Engine) evolveProjectLinked(name, kind string, aliases []string, myRole
 		if slug == "" {
 			return "", nil
 		}
-		p = &Project{Slug: slug, Name: name, Kind: "short", Status: "active", Created: now}
+		if existing, ok := e.Store.Project(slug); ok {
+			if !existing.Live() {
+				live, ok := e.liveProject(slug)
+				if !ok {
+					return "", nil
+				}
+				p = live
+			} else {
+				p = existing
+			}
+			if p.Status == "ignored" {
+				return "", nil
+			}
+		} else {
+			p = &Project{Slug: slug, Name: name, Kind: "short", Status: "active", Created: now}
+		}
+	}
+	if !p.Live() {
+		live, ok := e.liveProject(p.Slug)
+		if !ok {
+			return "", nil
+		}
+		p = live
+		if p.Status == "ignored" {
+			return "", nil
+		}
 	}
 	if p.referenceOnly() {
 		if strings.TrimSpace(update) != "" || myRole != "" {

@@ -40,7 +40,7 @@ func TestKBUpdateRetireMemoryReceipt(t *testing.T) {
 	}
 	if !strings.Contains(out, `Retired 1 project memory record(s) in project "proj"`) ||
 		!strings.Contains(out, "pit-1 -> tombstone memory-retired-") ||
-		!strings.Contains(out, "they no longer reach snapshots or dispatches") {
+		!strings.Contains(out, "Local snapshots and dispatches omit these records. The memory provider may still return its copy.") {
 		t.Fatalf("receipt missing retire details:\n%s", out)
 	}
 	mem, ok := h.e.ProjectMemoryForDispatch("proj", 5, 5, 5)
@@ -385,4 +385,36 @@ func rawMemory(t *testing.T, h *fakeHost, slug string) string {
 		t.Fatal(err)
 	}
 	return string(raw)
+}
+
+func TestKBProjectSummaryPolicyAndRetireMemory(t *testing.T) {
+	h := newHost(t)
+	c := newRetireComponent(h)
+	ctx := t.Context()
+	h.tool(t, ctx, "kb_update", `{"kind":"projects","id":"proj","summary_policy":"off"}`)
+	if got := h.tool(t, ctx, "kb_get", `{"kind":"projects","id":"proj"}`); !strings.Contains(strings.ReplaceAll(got, " ", ""), `"summary_policy":"off"`) {
+		t.Fatalf("kb_get lost the policy: %s", got)
+	}
+	if err := h.e.AppendProjectMemory("proj", kb.ProjectMemoryRecord{
+		ID: "pit-1", Type: kb.ProjectMemoryPitfall, Conclusion: "Stale note",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Tool(ctx, "kb_update", json.RawMessage(`{"kind":"projects","id":"proj","summary_policy":"bad","retire_memory":[{"id":"pit-1"}]}`)); err == nil || !strings.Contains(err.Error(), "summary_policy") {
+		t.Fatalf("invalid policy: %v", err)
+	}
+	if mem, ok := h.e.ProjectMemoryForDispatch("proj", 5, 5, 5); !ok || len(mem.Pitfalls) != 1 {
+		t.Fatalf("worker memory missing: %+v", mem)
+	}
+	out, err := c.Tool(ctx, "kb_update", json.RawMessage(`{"kind":"projects","id":"proj","retire_memory":[{"id":"pit-1"}]}`))
+	if err != nil || !strings.Contains(out, "pit-1 -> tombstone") {
+		t.Fatalf("retire_memory: %s, %v", out, err)
+	}
+	if mem, ok := h.e.ProjectMemoryForDispatch("proj", 5, 5, 5); !ok || len(mem.Pitfalls) != 0 {
+		t.Fatalf("retired memory still dispatched: %+v", mem)
+	}
+	h.tool(t, ctx, "kb_update", `{"kind":"projects","id":"proj","summary_policy":"auto"}`)
+	if got := h.tool(t, ctx, "kb_get", `{"kind":"projects","id":"proj"}`); strings.Contains(got, "summary_policy") {
+		t.Fatalf("override still present: %s", got)
+	}
 }

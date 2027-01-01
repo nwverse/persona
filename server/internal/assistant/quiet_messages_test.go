@@ -16,6 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -36,7 +40,7 @@ func postQuietHTTP(s *Service, id, body string, headers map[string]string) *http
 func TestQuietMessagesHTTPBasicMainAliasAndOwnerDrain(t *testing.T) {
 	st, _ := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
-	now := time.Now().UTC().Truncate(time.Hour) // relay_later.go prunes on the real clock (#29507)
+	now := time.Now().UTC().Truncate(time.Hour) // quiet_messages.go prunes on the real clock (#29507)
 	s.quietMessages.SetClock(func() time.Time { return now })
 
 	f.setSessions("server",
@@ -69,7 +73,7 @@ func TestQuietMessagesHTTPBasicMainAliasAndOwnerDrain(t *testing.T) {
 	if !receipt.Kept || receipt.Deduplicated || receipt.ConversationID != "main-1" || receipt.QueuedCount != 1 {
 		t.Fatalf("unexpected receipt: %+v", receipt)
 	}
-	wantExp := now.Add(relayLaterKeep).Format(time.RFC3339)
+	wantExp := now.Add(relay.KeptFor).Format(time.RFC3339)
 	if receipt.ExpiresAt != wantExp {
 		t.Fatalf("expires_at = %q, want %q", receipt.ExpiresAt, wantExp)
 	}
@@ -77,18 +81,18 @@ func TestQuietMessagesHTTPBasicMainAliasAndOwnerDrain(t *testing.T) {
 	if f.sentTo("main-1") != 0 {
 		t.Fatalf("quiet message woke receiver: sends=%d", f.sentTo("main-1"))
 	}
-	// Stored in relayState.Later with strict external provenance and sanitized text.
+	// Stored in savedRelay.Later with strict external provenance and sanitized text.
 	kept := laterFor(s, "main-1")
 	if len(kept) != 1 {
 		t.Fatalf("later count = %d, want 1", len(kept))
 	}
-	if kept[0].Tool != externalQuietTool || kept[0].From != "workstation/ext-sess-1" || kept[0].FromTitle != "Migration Audit" {
-		t.Fatalf("unexpected relayMsg: %+v", kept[0])
+	if kept[0].Tool != relay.ExternalQuietTool || kept[0].From != "workstation/ext-sess-1" || kept[0].FromTitle != "Migration Audit" {
+		t.Fatalf("unexpected message: %+v", kept[0])
 	}
 	if kept[0].Text != "Audit complete.\nSaved to docs/notes.md." {
 		t.Fatalf("sanitized text = %q", kept[0].Text)
 	}
-	if src := kept[0].source(); src == nil || src.Kind != proto.SourceNotice || src.Title != "Migration Audit" {
+	if src := kept[0].Source(); src == nil || src.Kind != proto.SourceNotice || src.Title != "Migration Audit" {
 		t.Fatalf("external quiet source = %+v, want SourceNotice", src)
 	}
 	// Composer queue strip displays it immediately via published snapshot.
@@ -176,13 +180,13 @@ func TestQuietMessagesExternalSubQuotaNeverCrowdsOutInternal(t *testing.T) {
 
 	// Seed 10 internal relays: 5 conversation_send + 5 DeferredWake.
 	for i := 0; i < 5; i++ {
-		if _, ok := s.keepRelayLater("conv1", relayMsg{
+		if _, ok := s.keepRelayLater("conv1", relay.Message{
 			From: "conv-int", FromTitle: "Lead", Tool: "conversation_send",
 			Text: fmt.Sprintf("internal-%d", i), At: now,
 		}); !ok {
 			t.Fatal("keepRelayLater internal failed")
 		}
-		if _, ok := s.keepRelayLater("conv1", relayMsg{
+		if _, ok := s.keepRelayLater("conv1", relay.Message{
 			From: "conv-fanout", FromTitle: "Fanout", Tool: "conversation_send",
 			Text: fmt.Sprintf("deferred-%d", i), At: now, DeferredWake: true,
 		}); !ok {
@@ -207,7 +211,7 @@ func TestQuietMessagesExternalSubQuotaNeverCrowdsOutInternal(t *testing.T) {
 	var extTexts []string
 	for _, m := range q {
 		switch {
-		case m.Tool == externalQuietTool:
+		case m.Tool == relay.ExternalQuietTool:
 			extCount++
 			extTexts = append(extTexts, m.Text)
 		case m.DeferredWake:
@@ -225,7 +229,7 @@ func TestQuietMessagesExternalSubQuotaNeverCrowdsOutInternal(t *testing.T) {
 	}
 
 	// Another internal relay evicts the oldest external note first (ext-4), never an internal relay.
-	if _, ok := s.keepRelayLater("conv1", relayMsg{
+	if _, ok := s.keepRelayLater("conv1", relay.Message{
 		From: "conv-int", FromTitle: "Lead", Tool: "conversation_send", Text: "internal-extra", At: now,
 	}); !ok {
 		t.Fatal("keepRelayLater extra internal failed")
@@ -234,10 +238,10 @@ func TestQuietMessagesExternalSubQuotaNeverCrowdsOutInternal(t *testing.T) {
 	if len(q) != relayLaterMax {
 		t.Fatalf("total len after extra internal = %d, want %d", len(q), relayLaterMax)
 	}
-	if slices.ContainsFunc(q, func(m relayMsg) bool { return m.Text == "ext-4" }) {
+	if slices.ContainsFunc(q, func(m relay.Message) bool { return m.Text == "ext-4" }) {
 		t.Fatal("expected oldest external note ext-4 to be evicted before internal relays")
 	}
-	if !slices.ContainsFunc(q, func(m relayMsg) bool { return m.Text == "internal-0" }) {
+	if !slices.ContainsFunc(q, func(m relay.Message) bool { return m.Text == "internal-0" }) {
 		t.Fatal("internal-0 was evicted while external notes remained")
 	}
 
@@ -247,7 +251,7 @@ func TestQuietMessagesExternalSubQuotaNeverCrowdsOutInternal(t *testing.T) {
 		proto.Session{SessionID: "conv-full", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 	)
 	for i := 0; i < relayLaterMax; i++ {
-		if _, ok := s.keepRelayLater("conv-full", relayMsg{
+		if _, ok := s.keepRelayLater("conv-full", relay.Message{
 			From: "conv-int", FromTitle: "Lead", Tool: "conversation_send",
 			Text: fmt.Sprintf("full-int-%d", i), At: now, DeferredWake: i%2 == 0,
 		}); !ok {
@@ -259,7 +263,7 @@ func TestQuietMessagesExternalSubQuotaNeverCrowdsOutInternal(t *testing.T) {
 		t.Fatalf("full-internal queue status = %d %s, want 429", recFull.Code, recFull.Body.String())
 	}
 	for _, m := range laterFor(s, "conv-full") {
-		if m.Tool == externalQuietTool {
+		if m.Tool == relay.ExternalQuietTool {
 			t.Fatal("external note crowded out internal relays when queue was full")
 		}
 	}
@@ -338,15 +342,9 @@ func TestQuietMessagesAuthSpaceIsolationValidationAndTargets(t *testing.T) {
 		v.BackgroundSupervisor = "conv-bg"
 		v.MachineID = "server"
 	})
-	s.originSet(context.Background(), "server", "conv-aside", OriginAside, "conv-public", "")
-	s.archived.mu.Lock()
-	s.archived.loaded = true
-	s.archived.m = map[string]*convArchived{"conv-archived": {MachineID: "server", By: "user"}}
-	s.archived.mu.Unlock()
-	s.directions.mu.Lock()
-	s.directions.loaded = true
-	s.directions.m = map[string]*direction{"dir_outside1": {Outside: &directionOutside{}, Name: "External Dir"}}
-	s.directions.mu.Unlock()
+	s.originSet(context.Background(), "server", "conv-aside", conversationhistory.OriginAside, "conv-public", "")
+	mustDo(t, s.archive().SaveBeside(context.Background(), archive.NewEntry("server", "conv-archived", time.Now(), titleByUser), nil, func(map[string]any) error { return nil }))
+	setDirections(t, s, map[string]*directionowner.Direction{"dir_outside1": {Outside: &directionowner.DirectionOutside{}, Name: "External Dir"}})
 
 	// Auth refusals.
 	for _, tc := range []struct {
@@ -389,8 +387,8 @@ func TestQuietMessagesAuthSpaceIsolationValidationAndTargets(t *testing.T) {
 		t.Fatalf("ext public post: %d %s", recExt.Code, recExt.Body.String())
 	}
 	extKept := laterFor(s, "conv-public")
-	if len(extKept) != 1 || extKept[0].FromTitle != "Notes Ext" || extKept[0].source().Kind != proto.SourceExtension {
-		t.Fatalf("ext provenance/title leak check failed: %+v src=%+v", extKept, extKept[0].source())
+	if len(extKept) != 1 || extKept[0].FromTitle != "Notes Ext" || extKept[0].Source().Kind != proto.SourceExtension {
+		t.Fatalf("ext provenance/title leak check failed: %+v src=%+v", extKept, extKept[0].Source())
 	}
 
 	// Validation errors (400 invalid_params).
@@ -500,7 +498,7 @@ func TestQuietMessagesStorageFailureFailClosed(t *testing.T) {
 	putErr := errors.New("postgres down")
 	failStore := &memOver{memStore: &memStore{}}
 	failStore.putSetting = func(ctx context.Context, key string, v any) error {
-		if key == relayKey && putErr != nil {
+		if key == relayStateKey && putErr != nil {
 			return putErr
 		}
 		return failStore.memStore.PutSetting(ctx, key, v)
@@ -540,7 +538,7 @@ func TestQuietMessagesNodeRPCSkipsLogicalCallerValidation(t *testing.T) {
 		t.Fatalf("unexpected node reply: %#v", ans)
 	}
 	kept := laterFor(s, "conv-lead")
-	if len(kept) != 1 || kept[0].Tool != externalQuietTool || kept[0].From != "box-1/external-sess" {
+	if len(kept) != 1 || kept[0].Tool != relay.ExternalQuietTool || kept[0].From != "box-1/external-sess" {
 		t.Fatalf("kept = %+v", kept)
 	}
 }
@@ -586,10 +584,14 @@ func TestQuietMessagesConcurrentWritesAndDrainRace(t *testing.T) {
 func TestKeptSendIsWatchedPastItsLookBy(t *testing.T) {
 	s, f := newQuietService(t)
 	now, ctx := time.Now(), context.Background()
-	s.keepRelayLater("lead1", relayMsg{From: "worker", FromTitle: "Patrol", Tool: "conversation_send", Text: "Component X is behind.", At: now.UTC()})
-	s.keepRelayLater("lead1", relayMsg{From: "worker", FromTitle: "Patrol", Tool: "conversation_send", Text: "Quiet FYI.", At: now.UTC(), NoWake: true})
-	s.keepRelayLater("lead1", relayMsg{From: "worker", FromTitle: "Patrol", Tool: "conversation_send", Text: "Quiet forced lookby.", At: now.UTC(), NoWake: true, LookBy: now.Add(keptwatch.LookBy).UTC()})
-	s.keepRelayLater("lead1", relayMsg{From: "todo_1", Tool: prFollowupTool, Text: "A PR follow-up.", At: now.UTC()})
+	s.keepRelayLater("lead1", relay.Message{From: "worker", FromTitle: "Patrol", Tool: "conversation_send", Text: "Component X is behind.", At: now.UTC()})
+	_, taken, err := s.relays.FreezeForSend(ctx, "lead1", "", time.UTC, "") // a send takes it along before the look-by mark
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.keepRelayLater("lead1", relay.Message{From: "worker", FromTitle: "Patrol", Tool: "conversation_send", Text: "Quiet FYI.", At: now.UTC(), NoWake: true})
+	s.keepRelayLater("lead1", relay.Message{From: "worker", FromTitle: "Patrol", Tool: "conversation_send", Text: "Quiet forced lookby.", At: now.UTC(), NoWake: true, LookBy: now.Add(keptwatch.LookBy).UTC()})
+	s.keepRelayLater("lead1", relay.Message{From: "todo_1", Tool: relay.PrFollowupTool, Text: "A PR follow-up.", At: now.UTC()})
 	if kept := keptFor(s, "lead1"); len(kept) != 4 || kept[0].LookBy.Sub(kept[0].QueuedAt) != keptwatch.LookBy || !kept[1].LookBy.IsZero() || !kept[3].LookBy.IsZero() {
 		t.Fatalf("look-bys: %+v", kept)
 	}
@@ -609,7 +611,7 @@ func TestKeptSendIsWatchedPastItsLookBy(t *testing.T) {
 	if !carry.LookByTold || keptFor(s, "lead1")[2].LookByTold || workEvents(s, "kept_unread") != 1 {
 		t.Fatalf("not marked told: %+v", carry)
 	}
-	if carry.LookByTold = false; !s.dropRelayLater(ctx, "lead1", []relayMsg{carry}) || len(keptFor(s, "lead1")) != 3 || workEvents(s, handoffstats.TakenEvent) != 1 {
+	if taken(true); len(keptFor(s, "lead1")) != 3 || workEvents(s, handoffstats.TakenEvent) != 1 {
 		t.Fatal("a carry copied before the look-by mark did not settle the message as taken")
 	}
 }
@@ -617,15 +619,15 @@ func TestKeptSendIsWatchedPastItsLookBy(t *testing.T) {
 // #22428: a watched kept message leaving unread is told to its sender; explicit NoWake messages leave silently.
 func TestKeptSendLeavingUnreadIsToldToItsSender(t *testing.T) {
 	s, f := newQuietService(t)
-	s.keepRelayLater("lead1", relayMsg{From: "conv1", Tool: "conversation_send", Text: "Please look at the release notes.", At: time.Now().UTC()})
-	s.keepRelayLater("lead1", relayMsg{From: "conv1", Tool: "conversation_send", Text: "Silent expired FYI.", At: time.Now().UTC(), NoWake: true})
+	s.keepRelayLater("lead1", relay.Message{From: "conv1", Tool: "conversation_send", Text: "Please look at the release notes.", At: time.Now().UTC()})
+	s.keepRelayLater("lead1", relay.Message{From: "conv1", Tool: "conversation_send", Text: "Silent expired FYI.", At: time.Now().UTC(), NoWake: true})
 	for i := range relayLaterMax + 1 {
-		s.keepRelayLater("lead2", relayMsg{From: "conv1", Tool: "conversation_send", Text: []string{"The oldest update.", "Update."}[min(i, 1)], At: time.Now().UTC()})
+		s.keepRelayLater("lead2", relay.Message{From: "conv1", Tool: "conversation_send", Text: []string{"The oldest update.", "Update."}[min(i, 1)], At: time.Now().UTC()})
 	}
-	s.relays.mu.Lock()
-	expired := time.Now().Add(-relayLaterKeep - time.Hour)
-	s.relays.st.Later["lead1"][0].QueuedAt, s.relays.st.Later["lead1"][1].QueuedAt = expired, expired
-	s.relays.mu.Unlock()
+	editRelay(t, s, func(rs *savedRelay) {
+		expired := time.Now().Add(-relay.KeptFor - time.Hour)
+		rs.Later["lead1"][0].QueuedAt, rs.Later["lead1"][1].QueuedAt = expired, expired
+	})
 	s.sweepKeptRelays(context.Background(), time.Now())
 	waitFor(t, "the notice to the sender", func() bool { return len(assistantSendsTo(f, "conv1")) == 1 })
 	if text, _ := lastSendTo(f, "conv1")["text"].(string); !strings.Contains(text, "lead1") || !strings.Contains(text, "The oldest update.") || strings.Contains(text, "Silent expired FYI.") || len(keptFor(s, "lead1")) != 0 || len(keptFor(s, "lead2")) != relayLaterMax || workEvents(s, handoffstats.DroppedEvent) != 2 {

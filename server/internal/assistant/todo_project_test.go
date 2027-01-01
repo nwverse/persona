@@ -11,10 +11,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The apps put a todo in a knowledge-base project and take it out (#2581): by slug or name (a merged project's name
@@ -173,11 +177,10 @@ func TestAcceptedOutcomeDirectionOwnershipSettlementAndPrivacy(t *testing.T) {
 	_, _ = e.Apply(kb.KindProject, "社群运营", kb.Update{Name: "社群运营", Kind: "long"})
 	setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "conv1", []string{"lead_dir"} })
 	f.setSessions("server", proto.Session{MachineID: "server", SessionID: "conv1", Title: "Persona", Assistant: true}, proto.Session{MachineID: "server", SessionID: "lead_dir", Title: "Direction", Assistant: true}, proto.Session{MachineID: "server", SessionID: "conv_health", Title: "Health", Assistant: true, Space: SpaceHealth})
-	s.directions.mu.Lock()
-	s.directionsLocked(ctx)
-	s.directions.m["lead_dir"] = &direction{MachineID: "server", Project: "社群运营", By: directionByUser}
-	s.directions.mu.Unlock()
-	todo.Project, todo.Agents, todo.Supervision = "", []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/scratch/unrelated"}}, &Supervision{Supervisor: "lead_dir", Reviews: []TaskReview{{At: doneAt, Verdict: reviewAccepted, Note: "Verified with tests"}}}
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		m["lead_dir"] = &directionowner.Direction{MachineID: "server", Project: "社群运营", By: directionowner.ByUser}
+	})
+	todo.Project, todo.Agents, todo.Supervision = "", []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/scratch/unrelated"}}, &Supervision{Supervisor: "lead_dir", Reviews: []TaskReview{{At: doneAt, Verdict: todobook.ReviewAccepted, Note: "Verified with tests"}}}
 	putTodo(s, todo)
 	_ = e.AppendProjectMemoryBatch("社群运营", []kb.ProjectMemoryRecord{
 		{ID: todo.ID + "/s1/1/0/decision/1", TodoID: todo.ID, Agent: "s1", Type: kb.ProjectMemoryDecision, Question: "Retry mode", Decision: "Bounded backoff", Reason: "Prevent storms", Verification: kb.ProjectMemoryAgentReported, RecordedAt: "2026-12-08T03:00:00Z"},
@@ -198,7 +201,7 @@ func TestAcceptedOutcomeDirectionOwnershipSettlementAndPrivacy(t *testing.T) {
 	s.recordTaskOutcome(todo, doneAt)
 	// Health space and NoKBWrite-only track still read their own outcome (one model call each), but write no log.md or memory.jsonl.
 	privTodo, _ := s.createTodo(ctx, "Secret lab audit", "", "conv_health", "")
-	privTodo.Agents, privTodo.Supervision = []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/weather/ios"}}, &Supervision{Supervisor: "lead_dir", Reviews: []TaskReview{{At: doneAt, Verdict: reviewAccepted}}}
+	privTodo.Agents, privTodo.Supervision = []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/weather/ios"}}, &Supervision{Supervisor: "lead_dir", Reviews: []TaskReview{{At: doneAt, Verdict: todobook.ReviewAccepted}}}
 	putTodo(s, privTodo)
 	s.recordTaskOutcome(privTodo, doneAt)
 	if len(f.outcomeAsked) != 2 || len(e.Store.Log("天气-app", 10)) != 0 {
@@ -211,7 +214,7 @@ func TestAcceptedOutcomeDirectionOwnershipSettlementAndPrivacy(t *testing.T) {
 	e2 := kbEng(t, s2)
 	_, _ = e2.Apply(kb.KindProject, "天气-app", kb.Update{Dirs: []string{"box:/code/weather"}})
 	t2, _ := s2.createTodo(ctx, "NoKB track task", "", "conv_nokb", "")
-	t2.Agents, t2.Supervision = []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/weather/ios"}}, &Supervision{Supervisor: "conv_nokb", Reviews: []TaskReview{{At: doneAt, Verdict: reviewAccepted}}}
+	t2.Agents, t2.Supervision = []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/weather/ios"}}, &Supervision{Supervisor: "conv_nokb", Reviews: []TaskReview{{At: doneAt, Verdict: todobook.ReviewAccepted}}}
 	putTodo(s2, t2)
 	s2.recordTaskOutcome(t2, doneAt)
 	if len(f2.outcomeAsked) != 1 || len(e2.Store.Log("天气-app", 10)) != 0 || len(e2.ProjectMemory("天气-app", 10)) != 0 {
@@ -226,12 +229,9 @@ func TestDirectionForTodoAndProjectPrecedence(t *testing.T) {
 	other.Dirs = []string{"box:/code/other"}
 	_ = e.Store.PutProject(other)
 	setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "main", []string{"lead"} })
-	s.directions.mu.Lock()
-	if !s.directionsLocked(ctx) {
-		t.Fatal("directions unreadable")
-	}
-	s.directions.m["lead"] = &direction{Project: "社群运营", By: directionByUser}
-	s.directions.mu.Unlock()
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		m["lead"] = &directionowner.Direction{Project: "社群运营", By: directionowner.ByUser}
+	})
 
 	worker := Todo{ID: "worker", Supervision: &Supervision{Supervisor: "lead"}}
 	if id, d, ok := s.directionForTodo(ctx, worker); !ok || id != "lead" || d.Project != "社群运营" {
@@ -282,13 +282,10 @@ func TestDirectionForTodoRejectsAmbiguousLeaderHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	setSettings(t, s, func(v *Settings) { v.Main = "main"; v.Leaders = []string{"lead-a", "lead-b"} })
-	s.directions.mu.Lock()
-	if !s.directionsLocked(ctx) {
-		t.Fatal("directions unreadable")
-	}
-	s.directions.m["lead-a"] = &direction{Project: "社群运营", By: directionByUser}
-	s.directions.m["lead-b"] = &direction{Project: "诊断能力", By: directionByUser}
-	s.directions.mu.Unlock()
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		m["lead-a"] = &directionowner.Direction{Project: "社群运营", By: directionowner.ByUser}
+		m["lead-b"] = &directionowner.Direction{Project: "诊断能力", By: directionowner.ByUser}
+	})
 	released := time.Now()
 	putTodo(s, Todo{ID: "old-leader", Supervision: &Supervision{Supervisor: "lead-a"},
 		Agents: []TodoAgent{{MachineID: "box", SessionID: "leader1", Source: sourceLeader, ReleasedAt: &released}}})
@@ -308,10 +305,10 @@ func TestDirectionForTodoRejectsAmbiguousLeaderHistory(t *testing.T) {
 // unbound conversation inherits nothing.
 func TestConversationProjectInheritedByTodoCreate(t *testing.T) {
 	projectStores(t, func(t *testing.T, e *todoEnv) {
-		if _, changed, err := e.s.archived.projects.Bind(t.Context(), convProjectHost{e.s}, "server", "conv1", "社区运营", titleByUser); err != nil || !changed {
+		if _, changed, err := e.s.convProjects.Bind(t.Context(), convProjectHost{e.s}, "server", "conv1", "社区运营", titleByUser); err != nil || !changed {
 			t.Fatalf("bind: %v %v", changed, err)
 		}
-		if got := e.s.archived.projects.Project(t.Context(), e.s.store(), "conv1"); got != "社群运营" {
+		if got := e.s.convProjects.Project(t.Context(), e.s.store(), "conv1"); got != "社群运营" {
 			t.Fatalf("a merged project's name binds to the one it went into, got %q", got)
 		}
 
@@ -336,7 +333,7 @@ func TestConversationProjectInheritedByTodoCreate(t *testing.T) {
 			t.Fatalf("board project groups: %+v", list.Board.ProjectGroups)
 		}
 
-		if _, changed, err := e.s.archived.projects.Bind(t.Context(), convProjectHost{e.s}, "server", "conv1", "", titleByUser); err != nil || !changed {
+		if _, changed, err := e.s.convProjects.Bind(t.Context(), convProjectHost{e.s}, "server", "conv1", "", titleByUser); err != nil || !changed {
 			t.Fatalf("unbind: %v %v", changed, err)
 		}
 		res, err = e.tool("todo_create", map[string]any{"title": "Water the plants"})
@@ -378,7 +375,7 @@ func TestTaskPlanInheritsConversationProject(t *testing.T) {
 		if _, err := kbEng(t, s).Apply(kb.KindProject, "诊断能力", kb.Update{Name: "诊断能力", Kind: "long"}); err != nil {
 			t.Fatal(err)
 		}
-		s.archived.projects.Install(map[string]string{"conv1": "诊断能力"})
+		s.convProjects.Install(map[string]string{"conv1": "诊断能力"})
 		if _, err := s.toolTaskPlan(context.Background(), "conv1", readonlyTaskArgs(t, readonlyTestTask(""))); err != nil {
 			t.Fatal(err)
 		}
@@ -387,4 +384,101 @@ func TestTaskPlanInheritsConversationProject(t *testing.T) {
 			t.Fatalf("task's todo = %+v", todo)
 		}
 	})
+}
+
+// A direction conversation's project stays consistent with the conversation-project book (#32649): binding writes
+// direction.Project through, an explicit unbind clears it and blocks task-majority inference from refilling it, an
+// owner-filed record the book lacks is backfilled on reconciliation, and a plain conversation creates no record.
+func TestDirectionProjectSyncsWithConversationProjectBook(t *testing.T) {
+	projectStores(t, func(t *testing.T, e *todoEnv) {
+		s := e.s
+		ctx := t.Context()
+		setSettings(t, s, func(v *Settings) { v.Main = "main" })
+		editDirections(t, s, func(m map[string]*directionowner.Direction) {
+			m["lead1"] = &directionowner.Direction{By: directionowner.ByAssistant}
+			m["lead2"] = &directionowner.Direction{Project: "社群运营", By: directionowner.ByUser}
+		})
+
+		if _, changed, err := s.convProjects.Bind(ctx, convProjectHost{s}, "server", "lead1", "诊断能力", titleByUser); err != nil || !changed {
+			t.Fatalf("bind lead1: changed=%v err=%v", changed, err)
+		}
+		if d := s.directions().Of("lead1"); d == nil || d.Project != "诊断能力" || !d.ProjectExplicit {
+			t.Fatalf("direction record not synced to the book: %+v", d)
+		}
+
+		if _, _, err := s.convProjects.Bind(ctx, convProjectHost{s}, "server", "lead1", "", titleByUser); err != nil {
+			t.Fatalf("unbind lead1: %v", err)
+		}
+		if d := s.directions().Of("lead1"); d == nil || d.Project != "" || !d.ProjectExplicit {
+			t.Fatalf("explicit unbind not synced: %+v", d)
+		}
+		// The hub's task-majority inference must not refill a project the owner explicitly cleared.
+		s.directions().Sync(ctx, time.Now().UTC(), "main", []string{"lead1"},
+			map[string]string{"lead1": "server"}, map[string]string{"lead1": "诊断能力"},
+			func(string) string { return "" }, map[string]string{"诊断能力": "诊断能力"}, true, nil)
+		if d := s.directions().Of("lead1"); d.Project != "" {
+			t.Fatalf("task inference refilled an explicitly unbound project: %q", d.Project)
+		}
+
+		// An owner-filed direction the book never heard from is backfilled into the book on reconciliation.
+		s.reconcileDirectionProjects(ctx)
+		if got := s.convProjects.Project(ctx, s.store(), "lead2"); got != "社群运营" {
+			t.Fatalf("owner-filed direction project not backfilled: %q", got)
+		}
+
+		if _, _, err := s.convProjects.Bind(ctx, convProjectHost{s}, "server", "conv1", "社群运营", titleByUser); err != nil {
+			t.Fatalf("bind a plain conversation: %v", err)
+		}
+		if s.directions().Of("conv1") != nil {
+			t.Fatal("binding a conversation without a direction record must not create one")
+		}
+	})
+}
+
+// workspace_directions' project argument proposes the change through the owner approval card and, once approved,
+// binds the conversation-project book (which write-back synchronizes to the direction record) (#32649).
+func TestWorkspaceDirectionProjectProposal(t *testing.T) {
+	e := projectEnv(t, nil)
+	s := e.s
+	ctx := t.Context()
+	setSettings(t, s, func(v *Settings) { v.Main = "main" })
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		m["lead1"] = &directionowner.Direction{Project: "社群运营", By: directionowner.ByUser}
+	})
+	e.f.setSessions("server", proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
+
+	port, ok := (briefTodoPort{s: s}).WorkspaceConfig().(modapi.WorkspaceDirectionProjectProposer)
+	if !ok {
+		t.Fatal("workspace config does not expose direction project proposals")
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := port.ProposeDirectionProject(ctx, modapi.ToolCall{
+			Machine: wireids.MachineID("server"), Session: wireids.SessionID("main"),
+		}, "workspace_directions", "lead1", "诊断能力")
+		done <- err
+	}()
+	card, ok := awaitCard(s)
+	if !ok || card.ToolName != "workspace_directions" {
+		t.Fatalf("unexpected approval card: %+v ok=%v", card, ok)
+	}
+	if d := s.directions().Of("lead1"); d == nil || d.Project != "社群运营" {
+		t.Fatalf("project changed before approval: %+v", d)
+	}
+	allow := true
+	answerCard(t, s, card.ID, proto.Resolution{Allow: &allow})
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("approved proposal: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("proposal did not finish after approval")
+	}
+	if got := s.convProjects.Project(ctx, s.store(), "lead1"); got != "诊断能力" {
+		t.Fatalf("book not bound after approval: %q", got)
+	}
+	if d := s.directions().Of("lead1"); d == nil || d.Project != "诊断能力" {
+		t.Fatalf("direction record not synced after approval: %+v", d)
+	}
 }

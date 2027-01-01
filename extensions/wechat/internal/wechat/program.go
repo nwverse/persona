@@ -1,12 +1,15 @@
 package wechat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -30,12 +33,12 @@ var Network = []string{"*.weixin.qq.com", "*.wechat.com"}
 
 // Channel is the channel it contributes (docs/extensions/channels.md): pictures, documents, videos and voice (WeChat's
 // own transcript, or decrypted audio delivered as a file when WeChat sends no transcript) come in, plain text goes out
-// in pieces WeChat takes and an answer's pictures as WeChat pictures, what agents ask is answered in text, "typing…"
-// while a turn goes on.
+// in pieces WeChat takes and an answer's pictures and files as WeChat media, what agents ask is answered in text,
+// "typing…" while a turn goes on.
 func Channel() wire.ChannelItem {
 	return wire.ChannelItem{ID: ID, Name: Name, Kind: "im", Connector: ID, Bind: "qr",
-		Description: "在个人微信里私聊机器人：扫码绑定，消息进主对话，回答以文字和图片发回", // i18n-ignore: as the hub registers it
-		Capabilities: wire.ChannelCapabilities{ImagesIn: true, ImagesOut: true, FilesIn: true, VoiceIn: true, Format: "plain",
+		Description: "在个人微信里私聊机器人：扫码绑定，消息进主对话，回答以文字、图片和文件发回", // i18n-ignore: as the hub registers it
+		Capabilities: wire.ChannelCapabilities{ImagesIn: true, ImagesOut: true, FilesIn: true, FilesOut: true, VoiceIn: true, Format: "plain",
 			MaxText: MaxText, Asks: "text", Push: true, Typing: true}}
 }
 
@@ -100,12 +103,43 @@ func (p *program) theBot() (*Bot, error) {
 	return p.bot, nil
 }
 
+// decodeRPCObject strictly decodes a single JSON object into dst (preserving additive fields for rolling upgrades).
+func decodeRPCObject(params json.RawMessage, dst any, allowEmpty bool) error {
+	trimmed := bytes.TrimSpace(params)
+	if len(trimmed) == 0 {
+		if allowEmpty {
+			return nil
+		}
+		return &ext.Error{Code: "invalid_params", Message: "invalid params: expected JSON object"}
+	}
+	if trimmed[0] != '{' {
+		return &ext.Error{Code: "invalid_params", Message: "invalid params: expected JSON object"}
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if dst == nil {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return &ext.Error{Code: "invalid_params", Message: "invalid params: " + err.Error()}
+		}
+	} else if err := dec.Decode(dst); err != nil {
+		return &ext.Error{Code: "invalid_params", Message: "invalid params: " + err.Error()}
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return &ext.Error{Code: "invalid_params", Message: "invalid params: unexpected trailing data"}
+	}
+	return nil
+}
+
 // connector answers the connector namespace: status, login.step, logout; tools.list and actions.list are empty (the
 // hub asks every connector for them); another of the protocol's methods is no_capability and one it does not have
 // unknown_method, as connector/serve answers them.
 func (p *program) connector(ctx context.Context, method string, params json.RawMessage) (any, error) {
-	if c := ext.Contribution(params); c != "" && c != ID {
-		return nil, ext.NoContribution(c)
+	var header wire.ConnectorParams
+	if err := decodeRPCObject(params, &header, true); err != nil {
+		return nil, err
+	}
+	if header.Contribution != "" && header.Contribution != ID {
+		return nil, ext.NoContribution(header.Contribution)
 	}
 	b, err := p.theBot()
 	if err != nil {
@@ -118,7 +152,7 @@ func (p *program) connector(ctx context.Context, method string, params json.RawM
 		return b.Status(ctx), nil
 	case "login.step":
 		var lp wire.ConnectorLoginParams
-		if err := json.Unmarshal(params, &lp); err != nil {
+		if err := decodeRPCObject(params, &lp, false); err != nil {
 			return nil, err
 		}
 		return b.LoginStep(ctx, lp.Step, lp.Values)
@@ -135,8 +169,12 @@ func (p *program) connector(ctx context.Context, method string, params json.RawM
 
 // channel answers the channel namespace: channel.send (once per ref and content) and channel.typing.
 func (p *program) channel(ctx context.Context, method string, params json.RawMessage) (any, error) {
-	if c := ext.Contribution(params); c != "" && c != ID {
-		return nil, &ext.Error{Code: wire.ErrorCodeNoContribution, Message: "no channel " + c}
+	var header wire.ConnectorParams
+	if err := decodeRPCObject(params, &header, true); err != nil {
+		return nil, err
+	}
+	if header.Contribution != "" && header.Contribution != ID {
+		return nil, &ext.Error{Code: wire.ErrorCodeNoContribution, Message: "no channel " + header.Contribution}
 	}
 	b, err := p.theBot()
 	if err != nil {
@@ -145,11 +183,11 @@ func (p *program) channel(ctx context.Context, method string, params json.RawMes
 	switch method {
 	case "send":
 		var sp wire.ChannelSendParams
-		if err := json.Unmarshal(params, &sp); err != nil {
+		if err := decodeRPCObject(params, &sp, false); err != nil {
 			return nil, err
 		}
-		if sp.Ref == "" {
-			return nil, errors.New("channel.send without a ref")
+		if strings.TrimSpace(sp.Ref) == "" {
+			return nil, &ext.Error{Code: "invalid_params", Message: "channel.send without a ref"}
 		}
 		ctx, cancel := context.WithTimeout(ctx, sendDeadline) // waiting for an earlier send of the ref counts too
 		defer cancel()
@@ -167,11 +205,13 @@ func (p *program) channel(ctx context.Context, method string, params json.RawMes
 			log.Printf("wechat: send reply_to=%q ref=%q stopped: out of time (%s at most) waiting for the ref's earlier send",
 				sp.ReplyTo, sp.Ref, sendDeadline)
 			return nil, sendFailed{lang: b.lang()}
+		case errors.Is(err, errSendPanicked):
+			return nil, sendFailed{lang: b.lang()}
 		}
 		return res, err
 	case "typing":
 		var tp wire.ChannelTypingParams
-		if err := json.Unmarshal(params, &tp); err != nil {
+		if err := decodeRPCObject(params, &tp, false); err != nil {
 			return nil, err
 		}
 		return ext.Empty{}, b.Typing(ctx, tp.On)
@@ -220,7 +260,10 @@ type sentRef struct {
 // errStillSending: the call's time ran out waiting for an earlier send of its ref.
 var errStillSending = errors.New("an earlier send of the ref is still running")
 
-func (r *sentRefs) do(ctx context.Context, ref, key string, send func() (wire.ChannelSendResult, error)) (wire.ChannelSendResult, error) {
+// errSendPanicked: a send call panicked before completing; waiters wake up and the ref may be retried.
+var errSendPanicked = errors.New("wechat send panicked")
+
+func (r *sentRefs) do(ctx context.Context, ref, key string, send func() (wire.ChannelSendResult, error)) (res wire.ChannelSendResult, err error) {
 	r.mu.Lock()
 	for {
 		prev, ok := r.sent[ref]
@@ -258,14 +301,41 @@ func (r *sentRefs) do(ctx context.Context, ref, key string, send func() (wire.Ch
 	cur := &sentRef{key: key, done: make(chan struct{})}
 	r.sent[ref] = cur
 	r.mu.Unlock()
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		if rec := recover(); rec != nil {
+			log.Printf("wechat: send ref=%q panicked", ref)
+		}
+		cur.err = errSendPanicked
+		r.mu.Lock()
+		if r.sent[ref] == cur {
+			delete(r.sent, ref)
+		}
+		r.mu.Unlock()
+		close(cur.done)
+		res, err = wire.ChannelSendResult{}, errSendPanicked
+	}()
 	cur.res, cur.err = send()
+	completed = true
 	r.mu.Lock()
 	if cur.err != nil {
-		delete(r.sent, ref) // forget a failed send before waking its waiters, so the ref may be sent again
+		if r.sent[ref] == cur {
+			delete(r.sent, ref) // forget a failed send before waking its waiters, so the ref may be sent again
+		}
 	} else {
 		r.order = append(r.order, ref)
 		if len(r.order) > doneMost {
-			delete(r.sent, r.order[0])
+			evicted := r.order[0]
+			if old := r.sent[evicted]; old != nil {
+				select {
+				case <-old.done:
+					delete(r.sent, evicted)
+				default:
+				}
+			}
 			r.order = r.order[1:]
 		}
 	}

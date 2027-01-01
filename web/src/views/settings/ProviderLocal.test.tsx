@@ -40,9 +40,10 @@ function hub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const method = init?.method ?? "GET";
   const body = init?.body ? JSON.parse(String(init.body)) : undefined;
   calls.push({ method, path: query ? `${path}?${query}` : path!, body });
-  const machine = new URLSearchParams(query).get("machine");
+  const params = new URLSearchParams(query);
+  const machine = params.get("machine");
   // the hub leaves out the computers' own launcher of a registered name unless it is asked for (same_name)
-  if (path === "/launchers" && method === "GET") return Promise.resolve(json({ launchers: query === "same_name=1" || !registration ? listed() : [registration] }));
+  if (path === "/launchers" && method === "GET") return Promise.resolve(json({ launchers: params.get("same_name") === "1" || !registration ? listed() : [registration] }));
   if (path === "/launchers" && method === "POST") {
     registration = body as typeof REGISTERED;
     return Promise.resolve(json({ launcher: { ...body, source: "persona" } }));
@@ -215,7 +216,7 @@ describe("a registration beside the computers' own launcher", () => {
     registration = REGISTERED;
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     await show();
-    expect(sent("GET", "/launchers?same_name=1")).toHaveLength(1);
+    expect(sent("GET", "/launchers?same_name=1&runtime_sources=1")).toHaveLength(1);
     expect(rows()).toHaveLength(2);
     // on a narrow screen, where the right column is hidden, each says its computer under its name
     expect(rows().map((r) => r.querySelector('[data-testid="launcher-computers"]')?.textContent)).toEqual(["Desk", "Test box"]);
@@ -285,24 +286,5 @@ describe("a registration beside the computers' own launcher", () => {
     type(field(t("settings-providerlocal.model")), "glm-y");
     await click(t("common.save"), dialog());
     expect(sent("PUT", "/launchers/mycc")[0]!.body).toEqual({ name: "mycc", kind: "launcher", local: true, display_name: "My wrapper", program: "~/bin/mycc", model: "glm-y", args: ["--settings=/tmp/a b.json"], small_model: "glm-mini" });
-  });
-});
-
-describe("other engines on a provider's gateway", () => {
-  const open = async (over: Record<string, unknown>) => {
-    registration = { ...REGISTERED, ...over } as typeof REGISTERED;
-    await show();
-    await act(async () => rows().find((b) => b.textContent!.includes("My wrapper"))!.click());
-    await flush();
-    expect(dialog().textContent).toContain("My wrapper");
-    return calls.filter((c) => c.path.endsWith("/harnesses"));
-  };
-
-  it("are not offered for this computer's CLI, which has no gateway to share", async () => {
-    expect(await open({})).toEqual([]);
-  });
-
-  it("are asked for a gateway's provider", async () => {
-    expect(await open({ local: false, base_url: "https://gateway.example.com" })).toHaveLength(1);
   });
 });

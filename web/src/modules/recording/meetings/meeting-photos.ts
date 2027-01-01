@@ -4,6 +4,7 @@
 // with `POST /api/v1/recordings/{id}/photos` at the recording's second; the page shows it at once from this computer's
 // copy, says when it could not go up, and sends it again on a click. Only on a hub that lists `meeting_photos`.
 import { api } from "../../../lib/api";
+import { uuid } from "../../../lib/format";
 
 /** One photo of the meeting being recorded, as this page shows it. */
 export interface LivePhoto {
@@ -55,8 +56,8 @@ export async function photoJpeg(image: ImageBitmap | Blob): Promise<Blob> {
 
 const browserDeps: PhotoDeps = {
   encode: photoJpeg,
-  post: (recording, body) => api(`/recordings/${recording}/photos`, { method: "POST", json: body }),
-  uuid: () => crypto.randomUUID(),
+  post: (recording, body) => api(`/recordings/${encodeURIComponent(recording)}/photos`, { method: "POST", json: body }),
+  uuid,
   objectURL: (b) => URL.createObjectURL(b),
   revoke: (url) => URL.revokeObjectURL(url),
 };

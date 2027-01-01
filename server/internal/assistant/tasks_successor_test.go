@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery/deliverytest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -108,7 +109,7 @@ func TestTaskRelayRetriesOtherMachineAfterFiltering(t *testing.T) {
 			f.mu.Unlock()
 
 			const decision = "Use the alternative."
-			route := func(ctx context.Context, conversation, todoID, text string, guard func(Todo) bool) (FeedItem, error) {
+			route := func(ctx context.Context, conversation, todoID, text string, guard func(Todo) bool) (assistantwire.FeedItem, error) {
 				return s.relayToTask(ctx, conversation, todoID, text, decision, guard)
 			}
 			var guard func(Todo) bool
@@ -227,12 +228,12 @@ func TestStoppedTaskGoesOnWithANewAgent(t *testing.T) {
 
 type routed struct {
 	text string
-	item FeedItem
+	item assistantwire.FeedItem
 	err  error
 }
 
 // newAgentOf is the new agent a routed feed line names ("" for a message sent to an agent already there).
-func newAgentOf(item FeedItem) string {
+func newAgentOf(item assistantwire.FeedItem) string {
 	var body struct {
 		NewAgent string `json:"new_agent"`
 	}
@@ -244,7 +245,7 @@ func newAgentOf(item FeedItem) string {
 func linkedSuccessors(s *Service, todo string) []string {
 	var out []string
 	for _, a := range todoNow(s, todo).Agents {
-		if a.SessionID != "sec00001" && a.active() {
+		if a.SessionID != "sec00001" && a.Active() {
 			out = append(out, a.SessionID)
 		}
 	}
@@ -549,11 +550,11 @@ func TestTaskSuccessorRuntimeFromOwnerCard(t *testing.T) {
 func TestRoleStageStartLeavesAnOwnerAnswerAlone(t *testing.T) {
 	s, f, todo, _, _ := conclusionServiceOn(t, todoTestDB(t), false)
 	before, saves := len(startCalls(f)), 0
-	answer := decisionAnswerReceipt{Delivery: decisionAnswerPending, ProbeMachine: "box", ProbeSession: "old", ProbeID: "msg"}
+	answer := agentdelivery.DecisionAnswerReceipt{Delivery: decisionAnswerPending, ProbeMachine: "box", ProbeSession: "old", ProbeID: "msg"}
 	was := answer
-	ctx := answer.WithProbe(t.Context(), func(_, _ *decisionAnswerReceipt) error { saves++; return nil })
+	ctx := answer.WithProbe(t.Context(), func(_, _ *agentdelivery.DecisionAnswerReceipt) error { saves++; return nil })
 	resolved := assistantwire.ResolvedLaunchWire{Machine: "box", Todo: todo.ID, Runtime: "claude", LegacyLauncher: "claude", Workdir: "/code"}
-	if _, err := s.startRoleWorker(ctx, todo, resolved, nil, nil, "Check the fix.", "Review", ""); err != nil {
+	if _, err := s.startRoleWorker(ctx, todo, assistantwire.RolePipelineStage{Kind: assistantwire.RoleStageReview, ReadOnly: true}, resolved, nil, nil, "Check the fix.", "Review", ""); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(startCalls(f)) - before; n != 1 || saves != 0 || answer != was {

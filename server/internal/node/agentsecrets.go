@@ -7,7 +7,9 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
@@ -63,7 +65,7 @@ func secretIn(dir, base string, dirs, names []string) bool {
 		if fold(c) == d {
 			return true
 		}
-		if real := evalExistingPrefix(c); real != "" && fold(real) == d {
+		if real := localpath.EvalExistingPrefix(c); real != "" && fold(real) == d {
 			return true
 		}
 	}
@@ -89,35 +91,27 @@ func (n *Node) knownAgentDirs() (claude, codex []string) {
 	claude = add(claude, os.Getenv("CLAUDE_CONFIG_DIR"))
 	codex = add(codex, os.Getenv("CODEX_HOME"))
 	if n.home != "" {
-		claude = add(claude, claudeDirOf(n.home))
+		claude = add(claude, nodeclient.ClaudeDir(n.home))
 		claude = add(claude, filepath.Join(n.home, ".claude"))
 		codex = add(codex, filepath.Join(n.home, ".codex"))
 	}
-	if d := n.cdirs; d != nil {
-		d.mu.Lock()
-		for _, c := range append(slices.Clone(d.found), d.known...) {
-			claude = add(claude, c)
-		}
-		for _, c := range d.byPID {
-			claude = add(claude, c)
-		}
-		d.mu.Unlock()
+	for _, c := range n.claudeDirsOwner().CredentialDirs() {
+		claude = add(claude, c)
 	}
-	if r := n.codices; r != nil {
-		r.mu.Lock()
-		for _, h := range r.config.Homes {
+	if r := n.codexPool; r != nil {
+		cfg := r.Inventory()
+		for _, h := range cfg.Homes {
 			codex = add(codex, h)
 		}
-		for _, s := range r.config.Servers {
+		for _, s := range cfg.Servers {
 			codex = add(codex, s.Home)
 		}
-		if r.config.LegacyHome != "" {
-			codex = add(codex, r.config.LegacyHome)
+		if cfg.LegacyHome != "" {
+			codex = add(codex, cfg.LegacyHome)
 		}
-		for _, s := range r.threads {
-			codex = add(codex, s.home)
+		for _, s := range r.Sources() {
+			codex = add(codex, s.Home())
 		}
-		r.mu.Unlock()
 	}
 	return claude, codex
 }

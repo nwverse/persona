@@ -3,6 +3,7 @@ package kb
 import (
 	"context"
 	"encoding/json"
+	"golang.org/x/text/unicode/norm"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -11,8 +12,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
-	"golang.org/x/text/unicode/norm"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 // Searching for the app (docs/assistant/knowledge.md "Search"): results are entries, not lines. Every line containing all the
@@ -44,8 +47,74 @@ const (
 
 // fold is the form text and queries are compared in: lowercased, then composed (NFC), so "café" typed precomposed
 // finds the decomposed "cafe\u0301" macOS often writes, and the other way round. Already composed text (nearly all of
-// the archive) passes norm's quick check without being copied.
-func fold(s string) string { return norm.NFC.String(strings.ToLower(s)) }
+// the archive) passes norm's quick check without being copied. Text of ASCII and caseless scripts, which is most of a
+// Chinese or Japanese archive, needs neither mapping: only its ASCII capitals can change (asciiFoldPrefix).
+func fold(s string) string {
+	n, upper := asciiFoldPrefix(s)
+	if n < len(s) {
+		return foldUnicode(s)
+	}
+	if upper == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	from := 0 // what is not written yet
+	for i := 0; i < len(s); i++ {
+		if ch := s[i]; 'A' <= ch && ch <= 'Z' {
+			b.WriteString(s[from:i])
+			b.WriteByte(ch + ('a' - 'A'))
+			from = i + 1
+		}
+	}
+	b.WriteString(s[from:])
+	return b.String()
+}
+
+// foldUnicode is fold for text asciiFoldPrefix stops in, for a caller that has asked it already.
+func foldUnicode(s string) string { return norm.NFC.String(strings.ToLower(s)) }
+
+// asciiFoldPrefix returns how many bytes of s, from its start, folding can change nothing in but ASCII capitals, and
+// which of those they have (bit 0 is A). It stops at the first rune it does not know and at anything that is not valid
+// UTF-8. What follows can still combine with the last rune before the stop, never with an earlier one.
+func asciiFoldPrefix(s string) (n int, upper uint32) {
+	rest := s
+	for {
+		i := 0
+		for ; i < len(rest); i++ {
+			ch := rest[i]
+			if ch >= utf8.RuneSelf {
+				break
+			}
+			if ch >= 'A' && ch <= 'Z' {
+				upper |= 1 << (ch - 'A')
+			}
+		}
+		rest = rest[i:]
+		for len(rest) >= 3 && rest[0]>>4 == 0xE && rest[1]>>6 == 2 && rest[2]>>6 == 2 &&
+			caselessStarter(rune(rest[0]&0xF)<<12|rune(rest[1]&0x3F)<<6|rune(rest[2]&0x3F)) {
+			rest = rest[3:]
+		}
+		if len(rest) == 0 || rest[0] >= utf8.RuneSelf {
+			return len(s) - len(rest), upper
+		}
+	}
+}
+
+// caselessStarter holds only runes that have no lower case, are their own composed form and never combine with the
+// rune before them, so text made of them is folded already whatever their order. It need not know every such rune.
+func caselessStarter(r rune) bool {
+	switch {
+	case r >= 0x4E00:
+		return r <= 0x9FFF || // CJK ideographs
+			r >= 0xFF01 && r <= 0xFF20 || r >= 0xFF3B && r <= 0xFF65 // fullwidth digits and punctuation, no capitals
+	case r >= 0x3000:
+		return r <= 0x3029 || // CJK punctuation, short of its tone marks
+			r >= 0x3041 && r <= 0x3096 || r >= 0x309B && r <= 0x30FF || // kana, without the combining sound marks
+			r >= 0x3400 && r <= 0x4DBF
+	}
+	return r >= 0x2010 && r <= 0x2027 || r >= 0x2030 && r <= 0x205E // dashes, quotes, ellipsis, bullets
+}
 
 // words is the query folded and split; a file without all of them is skipped whole.
 func words(query string) []string { return strings.Fields(fold(query)) }
@@ -121,6 +190,8 @@ func searchable(rel string) bool {
 		return false
 	case len(parts) == 3 && parts[0] == KindProject && parts[2] == "moments-judged.json":
 		return false
+	case len(parts) >= 4 && parts[0] == KindProject && parts[2] == projectLogArchiveDir && !isProjectLogShardRel(slash):
+		return false
 	case len(parts) == 3 && parts[0] == KindTopic && parts[2] == topicPointsFile:
 		return false
 	case len(parts) == 3 && parts[0] == "moments" && parts[1] == "posts" && !strings.HasSuffix(parts[2], ".md"):
@@ -169,6 +240,17 @@ func kbSearchAllowed(rel string) bool {
 	return false
 }
 
+// SearchPathMatches accepts only canonical archive references for a filtered
+// semantic result. Provider-local opaque paths cannot widen a kind or message
+// filter.
+func SearchPathMatches(ref, kind string, messages bool) bool {
+	if ref == "" || strings.Contains(ref, `\`) || filepath.IsAbs(ref) || filepath.ToSlash(filepath.Clean(ref)) != ref || !kbSearchAllowed(ref) {
+		return false
+	}
+	return (kind == "" || strings.HasPrefix(ref, kind+"/")) &&
+		(messages || !strings.HasPrefix(ref, "chats/") || !strings.Contains(ref, "/messages/"))
+}
+
 // entryOf maps a path relative to the data dir to the entry it belongs to: chats/<id>/…, docs/<id>.json.
 func entryOf(rel string) (kind, id string, ok bool) {
 	kind, rest, found := strings.Cut(filepath.ToSlash(rel), "/")
@@ -200,6 +282,11 @@ func shown(kind, rel string) bool {
 	case KindChat, KindPerson, KindProject:
 		if rest == "summary.md" || rest == "log.md" || rest == "meta.json" {
 			return true
+		}
+		if kind == KindProject {
+			if shard, ok := strings.CutPrefix(rest, projectLogArchiveDir+"/"); ok {
+				return validProjectLogShardName(shard)
+			}
 		}
 		// Store.Days: the .md files directly in a chat's messages/.
 		day, ok := strings.CutPrefix(rest, "messages/")
@@ -269,11 +356,20 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 // FindContextOutcome is FindContext with the observed stop outcome and cause for the default ranked HTTP search and
 // its slow-search log. Unlike the tiered tool path, its hit count is the number of displayable result entries.
 func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int) (out []Result, reason, cause string) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			out, reason, cause = nil, kbwire.SearchStopIncomplete, kbwire.SearchCauseUnknown
+		}
+	}()
+	defer func() {
+		out = slices.DeleteFunc(out, func(r Result) bool { return e.ArchiveHidden(r.Entry.Kind, r.Entry.ID) })
+	}()
 	runStats := newSearchRunStats()
 	ctx = contextWithSearchStats(ctx, runStats)
-	release, err := e.beginSearch(ctx)
+	ctx, release, err := e.beginSearchContext(ctx)
 	if err != nil {
-		reason, cause = classifySearchAdmission(err)
+		reason, cause = classifySearchAdmission(ctx, err)
 		e.logSlowSearch(runStats, 0, 0, reason, cause)
 		return nil, reason, cause
 	}
@@ -287,6 +383,9 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 			hitLines += len(out[i].Hits)
 		}
 		e.logSlowSearch(runStats, hitLines, hitLines, reason, cause)
+		if kbwire.SearchStopIsIncomplete(reason) {
+			out = nil
+		}
 	}()
 	stopped := func() bool {
 		if ctx.Err() == nil {
@@ -300,22 +399,18 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 		return nil, "", ""
 	}
 	recording := e.Store.recordingSearchSourceContext(ctx)
+	recording.shared = &e.find
 	ws := words(query)
-	// A file whose text folds to itself (nearly every one) has lines that do too, so they are matched as written
-	// instead of folded one by one: lowercasing works rune by rune, and NFC neither composes nor reorders across a
-	// line break or a space (no canonical decomposition holds one), so trimming a line does not change how it folds.
-	// The two spaces NFC does change (U+2000, U+2001) cannot be in such a file: they would have changed its fold.
-	matchFolded := func(t string) bool { return hasAll(t, ws) }
+	// Lowercase and NFC do not compose across line breaks. Each line
+	// can reuse the file's ASCII change mask and still show its original text.
 	// read is what one file gives: its first lines that match and how many do.
 	read := func(c *findText, rel string) (found []Found, count int) {
-		if !hasAll(c.lower, ws) {
+		if !c.matchesWords(c.raw, ws, false) {
 			return nil, 0
 		}
-		m := match
-		if c.same {
-			m = matchFolded
-		}
-		return fileFound(c.raw, rel, m)
+		return fileFound(c.raw, rel, func(line string) bool {
+			return c.matchesWords(line, ws, false)
+		})
 	}
 	// Every file is looked at, in parallel: one stat each, which is all most of them cost. The search index
 	// (search_index.go) rules out the files that cannot hold every word, as long as they are as it read them; the
@@ -362,7 +457,7 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 		path := f.fullPath(e.Store.Dir)
 		if recordingViewFile(f.rel) {
 			readStart := time.Now()
-			c, st, ok := e.searchTextObserved(path, gen, recording, runStats)
+			c, st, ok := e.searchTextAtRel(path, f.rel, gen, recording, runStats)
 			runStats.readDone(readStart, ok)
 			stats[i], state[i] = st, findDone
 			if ok {
@@ -376,6 +471,7 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 		st := statFile(path)
 		runStats.noteStat()
 		if !st.ok {
+			runStats.noteInterrupted()
 			return
 		}
 		stats[i] = fileStat{path: path, mod: st.mod, size: st.size}
@@ -409,9 +505,9 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 		}
 		return known
 	})
-	if after := e.find.knownOverBudget.Load(); after > overBefore && after == 1 {
-		e.logf("find: known entry snapshot (%d entries) exceeded %d-byte cap; skipping retention (override via %s)",
-			len(known), e.find.knownLimit(), findKnownCacheEnvBytes)
+	if after := e.find.knownOverBudget.Load(); after > overBefore && e.find.logKnownRejection(time.Now()) {
+		e.logf("find: known snapshot rejected entries=%d limit_bytes=%d",
+			len(known), e.find.knownLimit())
 	}
 	if stopped() {
 		return nil, "", "" // do not prune or publish a partial read/entry view after cancellation
@@ -496,6 +592,9 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 			readStart := time.Now()
 			c, ok := e.find.textAtObserved(stats[i].path, gen, stats[i], runStats)
 			runStats.readDone(readStart, ok)
+			if !ok {
+				runStats.noteInterrupted()
+			}
 			if ok {
 				hits[n].found, hits[n].count = read(c, all[i].rel)
 			}
@@ -590,19 +689,22 @@ func (e *Engine) filesContext(ctx context.Context) *dirWalk {
 		return nil
 	}
 	defer c.walkMu.Unlock()
-	return e.walkLocked()
+	return e.walkLocked(ctx)
 }
 
 // walkLocked is files with walkMu held. Unchanged directories cost a stat each: their listings are kept with every
 // child's relative path and kind, and the lists are gathered into scratch slices, copied only when something changed.
-func (e *Engine) walkLocked() *dirWalk {
+func (e *Engine) walkLocked(ctx context.Context) *dirWalk {
 	c := &e.find
-	c.walkGen++
+	c.beginWalkLocked()
 	changed := false
 	files, days := c.scratch[0][:0], c.scratch[1][:0]
 	var walk func(dir, rel string)
 	walk = func(dir, rel string) {
-		ents, fresh := c.listDir(dir, rel)
+		if ctx.Err() != nil {
+			return
+		}
+		ents, fresh := e.listDir(ctx, dir, rel)
 		changed = changed || fresh
 		for i := range ents {
 			switch d := &ents[i]; {
@@ -619,6 +721,12 @@ func (e *Engine) walkLocked() *dirWalk {
 		}
 	}
 	walk(e.Store.Dir, "")
+	if stats := searchStatsFromContext(ctx); ctx.Err() != nil || stats != nil && stats.interrupted.Load() {
+		c.dropWalkLocked()
+		return &dirWalk{}
+	}
+	clear(files[len(files):cap(files)])
+	clear(days[len(days):cap(days)])
 	c.scratch = [2][]*dirEnt{files, days}
 	if c.pruneDirsLocked(c.walkGen) {
 		changed = true
@@ -648,7 +756,7 @@ func (e *Engine) searchFiles() *searchOrder {
 }
 
 // searchFilesContext is searchFiles with a cancellable wait for the shared directory-walk lock. It returns nil when
-// the context ends before the walk can start; the caller then reports the search as partial instead of queueing
+// the context ends before the walk can start. The caller reports a retryable error instead of queueing
 // behind a background index walk.
 func (e *Engine) searchFilesContext(ctx context.Context) *searchOrder {
 	c := &e.find
@@ -656,7 +764,7 @@ func (e *Engine) searchFilesContext(ctx context.Context) *searchOrder {
 		return nil
 	}
 	defer c.walkMu.Unlock()
-	w := e.walkLocked()
+	w := e.walkLocked(ctx)
 	if w.search != nil {
 		return w.search
 	}
@@ -707,7 +815,7 @@ func searchFileTier(rel string) int {
 	switch {
 	case strings.HasSuffix(slash, "/summary.md"), strings.HasSuffix(slash, "/minutes.md"), strings.HasSuffix(slash, "/"+recapMarkdown):
 		return base + 0
-	case strings.HasSuffix(slash, "/log.md"):
+	case strings.HasSuffix(slash, "/log.md") || isProjectLogShardRel(slash):
 		return base + 1
 	case strings.HasSuffix(slash, "/meta.json"):
 		return base + 2
@@ -722,7 +830,7 @@ func sortHits(h []Found) []Found {
 		switch {
 		case strings.HasSuffix(f.Path, "/summary.md"), strings.HasSuffix(f.Path, "/minutes.md"), strings.HasSuffix(f.Path, "/"+recapMarkdown):
 			return 0
-		case strings.HasSuffix(f.Path, "/log.md"):
+		case strings.HasSuffix(f.Path, "/log.md") || isProjectLogShardRel(f.Path):
 			return 1
 		case strings.Contains(f.Path, "/messages/"), strings.HasSuffix(f.Path, "/transcript.md"), strings.HasSuffix(f.Path, "/"+photosText), strings.HasSuffix(f.Path, "/"+artifactsText):
 			return 2

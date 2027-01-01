@@ -104,7 +104,7 @@ for (const failure of ['ECONNREFUSED', 'HTTP 500']) {
       assert.ok(!decided.has(card.id), 'the node must accept each new card ID')
       return new Promise(resolve => replies.push(reply => { decided.add(card.id); resolve(reply) }))
     }
-    const runtime = createDesktopRuntime({ dir, socketPath: node.path, refreshMs: 0, workingPollMs: 25,
+    const runtime = createDesktopRuntime({ dir, socketPath: node.path, refreshMs: 0, workingPollMs: 25, interruptTimeoutMs: 60, interruptPollMs: 10,
       hubCacheMs: 60000, discover: async () => ({ generation: ++discoveries }),
       call: async (hub, method, params) => {
         if (method === 'GetAllCascadeTrajectories') {
@@ -127,18 +127,21 @@ for (const failure of ['ECONNREFUSED', 'HTTP 500']) {
     await waitUntil('initial card', () => replies.length === 1)
     replies[0]({ allow: true })
     if (failure === 'HTTP 500') {
-      await waitUntil('failed delivery is re-asked', () => replies.length === 2)
+      // Desktop may have taken it: the next card only says so, and nothing is sent again.
+      await waitUntil('the outcome is said on a card to read', () => replies.length === 2)
+      assert.equal(node.asked[1].terminal_only, true)
       assert.notEqual(node.asked[0].id, node.asked[1].id)
       assert.match(node.asked[0].id, /-1$/)
       assert.equal(node.asked[1].id, node.asked[0].id.replace(/-1$/, '-2'))
       replies[1]({ allow: true })
     }
-    await waitUntil('delivery retried', () => deliveries.length === 2)
-    assert.deepEqual(deliveries.map(row => row.generation), failure === 'ECONNREFUSED' ? [1, 2] : [1, 1])
-    assert.deepEqual(deliveries[0].params, deliveries[1].params)
+    await waitUntil('delivered', () => deliveries.length === (failure === 'ECONNREFUSED' ? 2 : 1))
+    assert.deepEqual(deliveries.map(row => row.generation), failure === 'ECONNREFUSED' ? [1, 2] : [1])
+    assert.deepEqual(deliveries[0].params, deliveries.at(-1).params)
     const settled = polls
     await waitUntil('polls after successful delivery', () => polls >= settled + 2)
     assert.equal(node.asked.length, failure === 'ECONNREFUSED' ? 1 : 2)
+    assert.equal(deliveries.length, failure === 'ECONNREFUSED' ? 2 : 1)
   })
 }
 
@@ -311,6 +314,7 @@ test('desktop attaches to existing sessions, follows transcripts, and routes onl
         summary: 'test session', lastModifiedTime: new Date().toISOString(), stepCount: 1,
       } } }
       if (method === 'GetCascadeTrajectorySteps') return { steps: [{ userInput: { userConfig: cascadeConfig } }] }
+      if (['GetMendelFlags', 'GetPermissionSettings', 'FetchAdminControls'].includes(method)) return {} // each list's permission modes
       calls.push({ method, params })
       return {}
     } })
@@ -3031,7 +3035,7 @@ test('desktop waiting cards retry after transient hub/node unavailability and de
   // Part 1: transient RpcError ('hub_away' then 'state_loading') makes rt.ask resolve to
   // { dismiss: true, unavailable: true }. refreshWaiting must keep the original interaction ID
   // for unavailable retries so a kept resumable card on the hub is rejoined rather than duplicated,
-  // while still minting a fresh ID if post-answer HandleCascadeUserInteraction fails (HTTP 500).
+  // while a failed HandleCascadeUserInteraction (HTTP 500) still leads to a fresh ID, on a card only to read.
   {
     const id = '11111111-2222-4333-8444-555555555555'
     const node = await startFakeNode(t)
@@ -3049,6 +3053,8 @@ test('desktop waiting cards retry after transient hub/node unavailability and de
       socketPath: node.path,
       refreshMs: 0,
       workingPollMs: 25,
+      interruptTimeoutMs: 60,
+      interruptPollMs: 10,
       hubCacheMs: 60000,
       discover: async () => ({}),
       call: async (_hub, method, params) => {
@@ -3078,12 +3084,14 @@ test('desktop waiting cards retry after transient hub/node unavailability and de
     })
     t.after(() => runtime.stop())
     await runtime.start()
-    await waitUntil('card retried after unavailable errors and HTTP 500', () => handled.length === 2, 2000)
+    await waitUntil('card retried after unavailable errors, then to read after HTTP 500', () => node.asked.length === 4, 2000)
     assert.equal(attempts, 4)
     assert.equal(node.asked.length, 4)
     assert.equal(new Set(node.asked.slice(0, 3).map(card => card.id)).size, 1, 'unavailable retries must reuse the original interaction ID to rejoin kept hub cards')
     assert.notEqual(node.asked[3].id, node.asked[2].id, 'post-answer delivery failure must still mint a fresh interaction ID')
-    assert.deepEqual(handled[1], {
+    assert.equal(node.asked[3].terminal_only, true)
+    assert.equal(handled.length, 1, 'an answer Desktop may have taken is never sent again')
+    assert.deepEqual(handled[0], {
       cascadeId: id,
       interaction: {
         trajectoryId: id,
@@ -7233,14 +7241,17 @@ test('desktop close R15 hardening: preflight DONE/evidence, post-GetConv re-read
   const node = await startFakeNode(t, { holdInteractions: true })
   const pendingCards = new Map()
   const cardHistory = []
-  node.resolve = async ix => {
+  node.resolve = async (ix, signal) => {
     cardHistory.push(ix)
-    return new Promise(resolve => pendingCards.set(ix.id, resolve))
+    return new Promise(resolve => {
+      const finish = reply => { pendingCards.delete(ix.id); resolve(reply) }
+      pendingCards.set(ix.id, finish)
+      signal?.addEventListener('abort', () => finish({ dismiss: true }), { once: true })
+    })
   }
   const resolveCard = (id, reply) => {
     const r = pendingCards.get(id)
     assert.ok(r, `card ${id} must be pending`)
-    pendingCards.delete(id)
     r(reply)
   }
 
@@ -7313,6 +7324,10 @@ test('desktop close R15 hardening: preflight DONE/evidence, post-GetConv re-read
   t.after(() => runtime.stop())
   await node.ready
   const until = (fn, label) => waitUntil(label, fn)
+  const awaitGate = (gateP, label, ms = 5_000) => Promise.race([
+    gateP,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), ms).unref?.()),
+  ])
 
   const st1 = states[id1]
   const st2 = states[id2]
@@ -7343,15 +7358,18 @@ test('desktop close R15 hardening: preflight DONE/evidence, post-GetConv re-read
       if (m === 'GetConversation' && !paused) { paused = true; enteredGetConv(); await getConvWait }
     }
     const closeP = node.peer.call('session.close', { session_id: sid1, force: true, interaction_id: cardId })
-    await getConvReady
-    // Poll 1 during close preflight: upgrade via indexed summary.
-    st1.summaryWaits = [waitCmd(2, `echo ${origin}-cmd`)]
-    await runtime.listNow()
-    // Poll 2 during close preflight: withdraw from summary while stale native step remains.
-    st1.summaryWaits = []
-    await runtime.listNow()
-    onConv = null
-    releaseGetConv()
+    try {
+      await awaitGate(getConvReady, `r15 p1-15-01 GetConversation (${origin})`)
+      // Poll 1 during close preflight: upgrade via indexed summary.
+      st1.summaryWaits = [waitCmd(2, `echo ${origin}-cmd`)]
+      await runtime.listNow()
+      // Poll 2 during close preflight: withdraw from summary while stale native step remains.
+      st1.summaryWaits = []
+      await runtime.listNow()
+    } finally {
+      onConv = null
+      releaseGetConv()
+    }
     await assert.rejects(closeP, err => err?.code === 'agent_busy')
     const baseConf = confirmations
     if (pendingCards.has(cardId)) resolveCard(cardId, { allow: true })
@@ -7409,16 +7427,19 @@ test('desktop close R15 hardening: preflight DONE/evidence, post-GetConv re-read
     }
     const baseConf = confirmations
     resolveCard(cardId, { allow: true })
-    await ready
-    if (mode === 'remove') {
-      st1.summaryWaits = []
-      st1.steps = doneSteps(3)
-    } else {
-      st1.summaryWaits = [waitCmd(2, `echo replaced-${mode}`)]
-      st1.steps = [...doneSteps(2), waitCmd(2, `echo replaced-${mode}`)]
+    try {
+      await awaitGate(ready, `r15 p1-15-02 GetConversation (${mode})`)
+      if (mode === 'remove') {
+        st1.summaryWaits = []
+        st1.steps = doneSteps(3)
+      } else {
+        st1.summaryWaits = [waitCmd(2, `echo replaced-${mode}`)]
+        st1.steps = [...doneSteps(2), waitCmd(2, `echo replaced-${mode}`)]
+      }
+    } finally {
+      onConv = null
+      release()
     }
-    onConv = null
-    release()
     await new Promise(r => setTimeout(r, 50))
     assert.equal(confirmations, baseConf, `P1-15-02 (${mode}): post-GetConversation change must submit 0 confirmations`)
   }
@@ -7532,12 +7553,16 @@ test('desktop close R15 hardening: preflight DONE/evidence, post-GetConv re-read
     }
     const baseSends = sendCalls
     const archP = node.peer.call('session.archive_guarded', { session_id: sid1, retirement_token: c1.retirement_token })
-    await updReady
-    const raceSendP = node.peer.call('session.send', { session_id: sid1, text: 'resume during guarded archive' })
-    await new Promise(r => setTimeout(r, 30))
-    assert.equal(sendCalls, baseSends, 'P1-15-07: send must wait while session.archive_guarded is in flight')
-    onConv = null
-    releaseUpd()
+    let raceSendP
+    try {
+      await awaitGate(updReady, 'r15 p1-15-07 UpdateConversation')
+      raceSendP = node.peer.call('session.send', { session_id: sid1, text: 'resume during guarded archive' })
+      await new Promise(r => setTimeout(r, 30))
+      assert.equal(sendCalls, baseSends, 'P1-15-07: send must wait while session.archive_guarded is in flight')
+    } finally {
+      onConv = null
+      releaseUpd()
+    }
     assert.deepEqual(await archP, { ok: true })
     await assert.rejects(raceSendP, err => err?.code === 'cancelled')
     assert.equal(sendCalls, baseSends, 'P1-15-07: send racing with committed guarded archive must NOT dispatch')
@@ -7568,14 +7593,18 @@ test('desktop close R15 hardening: preflight DONE/evidence, post-GetConv re-read
       }
       const baseSends = sendCalls
       const sendP = node.peer.call(sendMethod, { session_id: sid2, text: `paused-${sendMethod}`, client_msg_id: `cm-pre-${sendMethod}-${idleRetire}` })
-      await discReady
-      onDiscover = null
-      const closeArgs = idleRetire
-        ? { session_id: sid2, idle_retire: true, expected_rev: row.rev, expected_updated_at: row.updated_at }
-        : { session_id: sid2 }
-      const cRes = await node.peer.call('session.close', closeArgs)
-      assert.equal(cRes.ok, true)
-      releaseDisc()
+      try {
+        await awaitGate(discReady, `r15 p2-15-01 discover (${sendMethod}/${idleRetire})`)
+        onDiscover = null
+        const closeArgs = idleRetire
+          ? { session_id: sid2, idle_retire: true, expected_rev: row.rev, expected_updated_at: row.updated_at }
+          : { session_id: sid2 }
+        const cRes = await node.peer.call('session.close', closeArgs)
+        assert.equal(cRes.ok, true)
+      } finally {
+        onDiscover = null
+        releaseDisc()
+      }
       await assert.rejects(sendP, err => err?.code === 'cancelled')
       assert.equal(sendCalls, baseSends, `P2-15-01 (${sendMethod}, idleRetire=${idleRetire}): paused send must NOT dispatch`)
       const ver = await node.peer.call('session.verify', { session_id: sid2 })

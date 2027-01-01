@@ -8,8 +8,15 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
+	"github.com/nwverse/persona/server/internal/cliport"
+	"github.com/nwverse/persona/server/internal/cliwire"
+	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
@@ -174,4 +181,58 @@ func (a larkSyncHost) BodylessKBItems(ctx context.Context, excludeSource string,
 		})
 	}
 	return out, nil
+}
+
+// SyncSuccessor implements the sync service's successor port. The manager supplies the runtime; the handover
+// orchestration, source check and records handle live in extmgr/syncsucc.
+func (a larkSyncHost) SyncSuccessor(context.Context) (larksyncwire.SyncSuccessor, error) {
+	decl, ok := botport.SyncSuccessorDeclaration()
+	if !ok || !botport.Available(a.h.modules()) || a.h.extensions == nil {
+		return nil, larksyncwire.ErrNoSuccessor
+	}
+	return syncsucc.NewWire(a.h.successorRuntime(), string(decl.ExtensionID), larksyncwire.ErrNoSuccessor), nil
+}
+
+// successorRule is the rule for what the module declares; without a declaration it matches nothing.
+func (h *Manager) successorRule() syncsucc.Rule {
+	return syncsucc.NewRule(botport.SuccessorDeclarations()...)
+}
+
+// SwitchLock keeps packages as they are while a capability changes hands.
+func (a larkSyncHost) SwitchLock() func() {
+	if a.h.extensions == nil {
+		return func() {}
+	}
+	a.h.extensions.packageMu.Lock()
+	return a.h.extensions.packageMu.Unlock
+}
+
+// SwitchInbox makes to the collector of the lark-cli Inbox. Like SwitchBot, nothing calls it before the extension is
+// registered.
+func (h *Manager) SwitchInbox(ctx context.Context, to capabilitywire.Owner) error {
+	if h.extensions == nil || h.isMember() {
+		return capabilitywire.ErrNoSuccessor
+	}
+	defer larkSyncHost{h}.SwitchLock()()
+	c, ok := h.connectors.Get(cliwire.ConnectorID).(cliport.Connector)
+	if !ok {
+		return capabilitywire.ErrNoSuccessor
+	}
+	return c.SwitchInbox(ctx, to)
+}
+
+// successorRuntime is the manager's normal way to run and stop an extension, as a handover uses it.
+func (h *Manager) successorRuntime() syncsucc.Runtime {
+	return syncsucc.NewPrograms(h.opts.Store,
+		func() *extension.Registry { return h.extensions.reg },
+		func(id string) (*host.Proc, []*proc.Conn, func()) {
+			hp := h.extensions.get(id)
+			if hp == nil {
+				return nil, nil, nil
+			}
+			return hp.proc, hp.conns, hp.stop
+		},
+		func(ctx context.Context, id string) { h.extensions.apply(ctx, id) },
+		h.removeExtensionConnector, // its gate leaves the hub's own connector in place before the handover
+		func(ctx context.Context) error { _, err := h.testBotTokenSource(ctx); return err })
 }

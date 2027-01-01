@@ -3,6 +3,7 @@ package persona.core.domain.navigation
 import persona.core.contracts.api.SIDEBAR_GROUPS_MAX
 import persona.core.contracts.api.SIDEBAR_GROUP_TITLE_MAX
 import persona.core.contracts.api.SIDEBAR_PAGES_MAX
+import persona.core.contracts.api.SidebarNavigationState
 import persona.core.contracts.api.SidebarPageGroup
 import persona.core.contracts.api.SidebarPrefs
 import persona.core.contracts.api.canonicalSidebarPageKey
@@ -12,10 +13,36 @@ import persona.core.contracts.api.isValidSidebarGroupId
 import kotlin.random.Random
 
 /**
- * Everyday built-in pages that stay in the main sidebar list by default
+ * Built-in pages that stay in the main sidebar list by default once enabled. Empty since #44362: all sidebar pages
+ * (built-in including `settings`, and extension `p:*`) default to hidden until explicitly enabled via `sidebar_enabled`
  * (matching `TOP_PAGES` in `web/src/lib/sidebar-pages.ts`).
  */
-val SIDEBAR_TOP_PAGES: Set<String> = setOf("home", "inbox", "todos")
+val SIDEBAR_TOP_PAGES: Set<String> = emptySet()
+
+// Frozen Android inventory from before visibility v2. Future pages must still opt in.
+private val legacyMain = setOf("home", "inbox", "tasks", "todos")
+private val legacyPages = legacyMain + setOf(
+    "routines", "kb", "health", "terminal", "starred", "messages", "machines", "workspace-board", "settings",
+)
+
+/** Render-only inputs shared by the drawer and organizer. Edits always use the original stored prefs. */
+data class SidebarDisplay(
+    val prefs: SidebarPrefs,
+    val enabled: List<String>,
+    val omitted: List<String>,
+    val legacySidebar: Boolean = false,
+)
+
+fun SidebarNavigationState.sidebarDisplay(): SidebarDisplay {
+    if (!legacySidebar) return SidebarDisplay(prefs, sidebarEnabled, sidebarOmitted, legacySidebar = false)
+    val enabled = (legacyPages + sidebarEnabled).toMutableSet()
+    if (!prefs.needsSidebarOptIn("published")) enabled.add("published")
+    enabled.removeAll(locallyHidden.toSet())
+    val omitted = (sidebarOmitted + locallyHidden.filter(::isExtensionSidebarPage)).distinct()
+    // An explicit More placement wins. Assignment and ordering stay with the original groups.
+    val shown = prefs.shown + legacyMain.filterNot { it in prefs.hidden || it in prefs.shown }
+    return SidebarDisplay(prefs.copy(shown = shown), enabled.toList(), omitted, legacySidebar = true)
+}
 
 /** Canonical key for the Settings sidebar page (`"settings"` in `/api/v1/navigation`). */
 const val SIDEBAR_SETTINGS_PAGE = "settings"
@@ -110,6 +137,30 @@ fun SidebarPrefs.sidebarOmissions(sidebarOmitted: List<String>): List<String> =
     if (needsSidebarOptIn("published") && "published" !in sidebarOmitted) sidebarOmitted + "published"
     else sidebarOmitted
 
+/**
+ * Whether a sidebar page is visible in the sidebar / More list given `sidebar_enabled` (opt-in sidebar pages) and
+ * `sidebar_omitted` (omitted pages). Under `navigation_sidebar_visibility_v2` ([legacySidebar] == false), all sidebar
+ * pages (built-in including `settings`, and extension `p:*`) stay hidden by default on both fresh and upgraded accounts
+ * unless explicitly listed in [sidebarEnabled] and not listed in [sidebarOmitted]. On pre-v2 hubs ([legacySidebar] ==
+ * true), extension pages remain visible unless omitted (`isSidebarPageVisible` in `web/src/lib/sidebar-eligibility.ts`).
+ */
+/** Extension page key written by Web and iOS for the merged Health entry; Android renders native `health`. */
+const val HEALTH_EXTENSION_PAGE_KEY = "p:health/home"
+
+fun isSidebarPageVisible(
+    key: String,
+    sidebarEnabled: Set<String>,
+    sidebarOmitted: Set<String> = emptySet(),
+    legacySidebar: Boolean = false,
+): Boolean {
+    val canonical = canonicalSidebarPageKey(key)
+    if (canonical in sidebarOmitted) return false
+    if (canonical == "health" && HEALTH_EXTENSION_PAGE_KEY in sidebarOmitted) return false
+    if (legacySidebar && isExtensionSidebarPage(canonical)) return true
+    if (canonical == "health" && HEALTH_EXTENSION_PAGE_KEY in sidebarEnabled) return true
+    return canonical in sidebarEnabled
+}
+
 /** Split of pages into the main sidebar list and what waits under More, both in user order. */
 data class ArrangedSidebarPages<T>(
     val shown: List<T>,
@@ -123,6 +174,8 @@ fun <T> arrangeSidebarPages(
     groupOf: (T) -> SidebarPageGroup? = { null },
     topOf: (T) -> Boolean = { false },
     sidebarOmitted: List<String> = emptyList(),
+    sidebarEnabled: List<String> = emptyList(),
+    legacySidebar: Boolean = false,
 ): ArrangedSidebarPages<T> {
     val byKey = LinkedHashMap<String, T>(pages.size)
     val defaultKeys = ArrayList<String>(pages.size)
@@ -132,12 +185,13 @@ fun <T> arrangeSidebarPages(
     }
     val orderedPages = orderedSidebarPages(defaultKeys, prefs.order).mapNotNull { byKey[it] }
     val listed = inSidebarList(orderedPages, prefs, keyOf, groupOf, topOf)
-    val omitted = prefs.sidebarOmissions(sidebarOmitted).mapTo(mutableSetOf(), ::canonicalSidebarPageKey)
+    val omitted = sidebarOmitted.mapTo(mutableSetOf(), ::canonicalSidebarPageKey)
+    val enabled = sidebarEnabled.mapTo(mutableSetOf(), ::canonicalSidebarPageKey)
     val shown = ArrayList<T>(orderedPages.size)
     val more = ArrayList<T>()
     for (page in orderedPages) {
         val key = keyOf(page)
-        if (key != SIDEBAR_SETTINGS_PAGE && canonicalSidebarPageKey(key) in omitted) continue
+        if (!isSidebarPageVisible(key, enabled, omitted, legacySidebar = legacySidebar)) continue
         if (key in listed) shown.add(page) else more.add(page)
     }
     return ArrangedSidebarPages(shown = shown, more = more)
@@ -215,8 +269,10 @@ fun <T> arrangeSidebarSections(
     groupOf: (T) -> SidebarPageGroup?,
     topOf: (T) -> Boolean = { false },
     sidebarOmitted: List<String> = emptyList(),
+    sidebarEnabled: List<String> = emptyList(),
+    legacySidebar: Boolean = false,
 ): ArrangedSidebarSections<T> {
-    val arranged = arrangeSidebarPages(pages, prefs, keyOf, groupOf, topOf, sidebarOmitted)
+    val arranged = arrangeSidebarPages(pages, prefs, keyOf, groupOf, topOf, sidebarOmitted, sidebarEnabled, legacySidebar)
     val groups = sidebarPageGroups(pages, prefs, groupOf)
     val validIds = groups.mapTo(LinkedHashSet()) { it.id }
     val buckets = LinkedHashMap<String, MutableList<T>>(groups.size).apply {

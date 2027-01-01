@@ -3,6 +3,7 @@ package models
 import (
 	"cmp"
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -15,8 +16,109 @@ import (
 )
 
 // The harness × model matrix of a gateway (docs/integrations/launchers.md "The matrix"): a row a harness, a column a
-// model, and in each cell whether that harness runs that model there. The hub judges every cell; one it can't judge is
-// unknown, never ready.
+// model, and in each cell whether that harness runs that model there. It only reads what there is: a managed channel's
+// harnesses are the launcher aliases the channel makes (WithChannelAliases), and a provider saved for one harness is a
+// gateway of that one. The hub judges every cell; one it can't judge is unknown, never ready.
+
+// harnessOrder is how harnesses are listed; any other runtime follows by name.
+var harnessOrder = []string{"claude", "codex", "agy", "cursor", "omp"}
+
+// pickerGateway is a gateway with the launcher of each runtime it runs.
+type pickerGateway struct {
+	id, name string
+	members  map[string]string
+	// own is the one runtime of a provider that is not a channel; "" for a channel.
+	own string
+}
+
+// pickerGateways are the gateways of stored in its order. A direct API connection runs no harness, a fallback provider
+// and a computer's own CLI have no gateway.
+func pickerGateways(stored []StoredLauncher) []*pickerGateway {
+	var out []*pickerGateway
+	channels := map[string]*pickerGateway{}
+	for _, l := range stored {
+		if l.Kind == "api" || l.Kind == proto.KindFallback || l.Local || l.ChannelAlias == "" && strings.TrimSpace(l.BaseURL) == "" {
+			continue
+		}
+		g := channels[l.ChannelAlias]
+		if g == nil || l.ChannelAlias == "" {
+			id := cmp.Or(l.ChannelAlias, l.Name)
+			g = &pickerGateway{id: id, name: cmp.Or(strings.TrimSpace(l.DisplayName), id), members: map[string]string{}}
+			if l.ChannelAlias == "" {
+				g.own = l.AgentType()
+			} else {
+				channels[l.ChannelAlias] = g
+			}
+			out = append(out, g)
+		}
+		g.members[l.AgentType()] = l.Name
+	}
+	return out
+}
+
+// launcherGateways are the gateways of a picker's answer on machine: shown are the launchers it offers and left the
+// ones it lists as unavailable. A harness that can't be picked says why; none is replaced by another.
+func (c *Component) launcherGateways(ctx context.Context, machine, purpose string, lang i18n.Lang, shown []string, left []UnavailableLauncher) []assistantwire.LauncherGateway {
+	gateways := slices.DeleteFunc(pickerGateways(c.StoredLaunchers(ctx)), func(g *pickerGateway) bool {
+		return !slices.ContainsFunc(slices.Collect(maps.Values(g.members)), func(n string) bool { return slices.Contains(shown, n) })
+	})
+	if len(gateways) == 0 {
+		return nil
+	}
+	d := c.buildExecDecl(ctx, true, true, purpose, nil)
+	runtimes := slices.Clone(harnessOrder)
+	for _, r := range slices.Sorted(maps.Keys(d.Runtimes)) {
+		if d.Runtimes[r].Managed && !slices.Contains(runtimes, r) {
+			runtimes = append(runtimes, r)
+		}
+	}
+	out := make([]assistantwire.LauncherGateway, 0, len(gateways))
+	for _, pg := range gateways {
+		g := assistantwire.LauncherGateway{ID: assistantwire.LauncherGatewayID(pg.id), Name: pg.name, UseDays: modelUseDays}
+		for _, r := range runtimes {
+			g.Harnesses = append(g.Harnesses, pg.harness(d, machine, r, lang, shown, left))
+		}
+		c.fillMatrix(ctx, d, machine, lang, &g)
+		out = append(out, g)
+	}
+	return out
+}
+
+// harness is runtime r of the gateway as a row: ready, or why not.
+func (pg *pickerGateway) harness(d ExecDecl, machine, r string, lang i18n.Lang, shown []string, left []UnavailableLauncher) assistantwire.GatewayHarness {
+	h := assistantwire.GatewayHarness{Runtime: r, Name: channelRuntimeTitle(r), Launcher: pg.members[r], State: assistantwire.HarnessUnavailable}
+	args := i18n.Args{"harness": h.Name, "gateway": pg.name, "own": channelRuntimeTitle(pg.own)}
+	switch {
+	case h.Launcher != "":
+		spec, _ := d.specOfLauncher(h.Launcher, "", "")
+		v := d.Judge(spec, machine)
+		i := slices.IndexFunc(left, func(u UnavailableLauncher) bool { return u.Name == h.Launcher })
+		switch {
+		case v.Blocked(): // what is missing (not installed, out of scope) before what the picker makes of it
+			h.Reason = verdictWhy(v, lang, true)
+			if slices.ContainsFunc(v.Reasons, func(r ExecReason) bool { return r.Code == proto.ReasonRuntimeNotReady }) {
+				args["machine"] = cmp.Or(d.Machines[machine].Name, machine)
+				h.Reason = i18n.T(lang, "assistant-models_launchers.harness_not_installed", args)
+			}
+		case i >= 0:
+			h.Reason = left[i].Reason
+		case unreadyWhy(v, lang) != "":
+			h.State, h.Reason = assistantwire.HarnessUnknown, unreadyWhy(v, lang)
+		case slices.Contains(shown, h.Launcher):
+			h.State = assistantwire.HarnessReady
+		}
+	case !d.Runtimes[r].Managed:
+		h.Reason = i18n.T(lang, "assistant-models_launchers.harness_own_account", args)
+	case pg.own != "":
+		h.Reason = i18n.T(lang, "assistant-models_launchers.harness_single_engine", args)
+	default:
+		h.Reason = verdictWhy(d.Judge(proto.ExecutionSpec{Runtime: r, Channel: pg.id}, machine), lang, true)
+	}
+	if h.State != assistantwire.HarnessReady && h.Reason == "" {
+		h.Reason = i18n.T(lang, "assistant-models_launchers.harness_not_listed", args)
+	}
+	return h
+}
 
 // modelUseDays is how far back GatewayModel.Uses counts.
 const modelUseDays = 30
@@ -107,19 +209,27 @@ func (c *Component) fillMatrix(ctx context.Context, d ExecDecl, machine string, 
 		if h.State != assistantwire.HarnessReady && h.State != assistantwire.HarnessUnknown {
 			continue // the whole row can't run, for the row's reason
 		}
-		h.Cells = map[assistantwire.GatewayModelID]assistantwire.HarnessCell{}
-		for _, m := range g.Models {
-			h.Cells[m.ID] = c.harnessCell(ctx, d, machine, lang, g.Name, *h, offers[i], string(m.ID))
+		ids := make([]string, len(g.Models))
+		asked := proto.LauncherModels{Agent: h.Runtime}
+		for j, m := range g.Models {
+			ids[j] = string(m.ID)
+			if k := slices.IndexFunc(offers[i], func(o proto.ChannelModel) bool { return matrixKey(o.Canonical) == ids[j] }); k >= 0 {
+				ids[j] = offers[i][k].Canonical
+			}
+			asked.Models = append(asked.Models, proto.AgentModel{ID: ids[j]})
+		}
+		spent, _ := c.LauncherModelQuotaView(ctx, machine, h.Launcher, asked)
+		h.Cells = make(map[assistantwire.GatewayModelID]assistantwire.HarnessCell, len(g.Models))
+		for j, m := range g.Models {
+			_, out := spent[ids[j]]
+			h.Cells[m.ID] = harnessCell(d, machine, lang, g.Name, *h, offers[i], ids[j], out)
 		}
 	}
 }
 
-// harnessCell judges harness h with the model of column key.
-func (c *Component) harnessCell(ctx context.Context, d ExecDecl, machine string, lang i18n.Lang, gateway string, h assistantwire.GatewayHarness, offers []proto.ChannelModel, key string) assistantwire.HarnessCell {
-	id, declared := key, false
-	if i := slices.IndexFunc(offers, func(m proto.ChannelModel) bool { return matrixKey(m.Canonical) == key }); i >= 0 {
-		id, declared = offers[i].Canonical, len(offers[i].Edges) > 0
-	}
+// harnessCell judges harness h with model id; spent: its quota there is used up.
+func harnessCell(d ExecDecl, machine string, lang i18n.Lang, gateway string, h assistantwire.GatewayHarness, offers []proto.ChannelModel, id string, spent bool) assistantwire.HarnessCell {
+	declared := slices.ContainsFunc(offers, func(m proto.ChannelModel) bool { return m.Canonical == id && len(m.Edges) > 0 })
 	cell := assistantwire.HarnessCell{Model: id, State: h.State, Reason: h.Reason}
 	spec, _ := d.specOfLauncher(h.Launcher, id, "")
 	v := d.Judge(spec, machine)
@@ -134,8 +244,7 @@ func (c *Component) harnessCell(ctx context.Context, d ExecDecl, machine string,
 	case h.State == assistantwire.HarnessUnknown:
 		return cell
 	}
-	limits, _ := c.LauncherModelQuotaView(ctx, machine, h.Launcher, proto.LauncherModels{Agent: h.Runtime, Models: []proto.AgentModel{{ID: id}}})
-	if _, out := limits[id]; out {
+	if spent {
 		cell.State, cell.Reason = assistantwire.HarnessUnavailable, i18n.T(lang, "assistant-models_launchers.cell_quota", args)
 		return cell
 	}

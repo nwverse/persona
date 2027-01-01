@@ -4,6 +4,8 @@ package node
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"path/filepath"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,7 +29,7 @@ func TestSessionInfoReportsSavedStopCause(t *testing.T) {
 					t.Fatalf("archived rollout still listed: %+v", rows)
 				}
 			} else {
-				n.codices.threads[remoteRaw] = codexSource{home: n.codexHome(), thread: remoteRaw}
+				fixtureSource(n.codexPool, remoteRaw, codexdaemon.NewSource(n.codexHome(), remoteRaw, ""))
 			}
 			for _, tc := range []struct {
 				name  string
@@ -43,7 +46,7 @@ func TestSessionInfoReportsSavedStopCause(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					if tc.saved {
-						n.state.put(remoteRaw, sessionState{Launcher: "codex", Cwd: n.home, StopCause: tc.cause})
+						recordtest.Put(n.state, remoteRaw, recordtest.Row{Launcher: "codex", Cwd: n.home, StopCause: tc.cause})
 					}
 					info, err := n.sessionInfo(t.Context(), remoteRaw)
 					if err != nil {
@@ -68,10 +71,10 @@ func TestSessionInfoReportsSavedStopCause(t *testing.T) {
 func stoppedCodexFixture(t *testing.T, ext string) (*Node, func(bool)) {
 	t.Helper()
 	n, f, _ := codexHistoryNode(t)
-	n.codexHanded()
+	n.codexPool.Handed()
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	old := time.Now().Add(-8 * 24 * time.Hour)
-	n.state.put(remoteRaw, sessionState{Launcher: "codex", Cwd: n.home, StartedAt: old, Pane: "gone", StopCause: proto.StopTaskCompleted})
+	recordtest.Put(n.state, remoteRaw, recordtest.Row{Launcher: "codex", Cwd: n.home, StartedAt: old, Pane: "gone", StopCause: proto.StopTaskCompleted})
 	if ext != "" {
 		path := filepath.Join(n.codexHome(), "archived_sessions", "rollout-test-"+remoteRaw+ext)
 		zsttest.WriteRollout(t, path, zsttest.SyntheticCodexRollout(remoteRaw, n.home, old, "test", 1, time.Second), ext == ".jsonl.zst", old)
@@ -97,24 +100,23 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			check(true)
 			if ext == "" {
 				_, err := n.sessionInfo(t.Context(), remoteRaw)
-				if rpcNotFoundReason(err) != proto.NotFoundNoTranscript {
+				if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
 					t.Fatalf("ordinary session.info: %v", err)
 				}
 			}
-			n.rememberSessionProbeList(nil, true)
+			n.inventory.RememberProbe(nil, true, time.Now())
 			check(ext != "")
 			alias := proto.Session{SessionID: "live"}
 			alias.SetAliases([]string{remoteRaw})
-			n.rememberSessionProbeList([]proto.Session{alias}, false)
-			n.mu.Lock()
-			n.sessionProbeAt = time.Now().Add(-sessionProbeInventoryMaxAge - time.Second)
-			n.mu.Unlock()
+			n.inventory.RememberProbe([]proto.Session{alias}, false, time.Now())
+			probe, _ := n.inventory.Probe()
+			n.inventory.SetProbe(probe, time.Now().Add(-sessionProbeInventoryMaxAge-time.Second))
 			check(false)
-			codexapptest.CheckPartialStopVeto(alias, n.rememberSessionProbeList, check)
-			n.state.beginLoad()
+			codexapptest.CheckPartialStopVeto(alias, func(list []proto.Session, incomplete bool) { n.inventory.RememberProbe(list, incomplete, time.Now()) }, check)
+			n.state.BeginLoad()
 			check(false)
-			n.state.endLoad()
-			n.takeovers.writers = func(codexSource) ([]codexWriter, error) {
+			n.state.EndLoad()
+			n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) {
 				n.execution().Input().Arrive(remoteRaw)()
 				return nil, nil
 			}
@@ -123,16 +125,16 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			drop := n.startsBegun.begin(remoteRaw, n.startWait())
 			check(false)
 			drop()
-			n.agents[remoteRaw] = host.Agent{Agent: "codex", PaneID: "live", AgentStatus: proto.StatusIdle}
+			seedLiveAgent(n, remoteRaw, host.Agent{Agent: "codex", PaneID: "live", AgentStatus: proto.StatusIdle})
 			check(false)
-			delete(n.agents, remoteRaw)
-			n.panes["unmapped"] = remoteRaw
+			deleteLiveAgent(n, remoteRaw)
+			n.panes.Bind(n.paneGrants(), "unmapped", remoteRaw)
 			check(false)
-			delete(n.panes, "unmapped")
-			n.codexClaims = map[string]string{remoteRaw: "binding"}
+			n.panes.ReleaseIf(n.paneGrants(), "unmapped", remoteRaw)
+			n.panes.Claim("binding", remoteRaw)
 			check(false)
-			n.codexClaims = nil
-			n.takeovers.lockHeld = func(codexSource) bool { return true }
+			n.panes.Unclaim(remoteRaw)
+			n.takeovers.lockHeld = func(codexdaemon.Source) bool { return true }
 			check(false)
 			n.takeovers.lockHeld = nil
 			_, finish := n.beginExternalStartup(t.Context(), remoteRaw)
@@ -153,16 +155,25 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			check(false)
 			n.runtimes.backAgain("worker")
 			check(true)
-			n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return []codexWriter{{}}, nil }
+			n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return []codexWriter{{}}, nil }
 			check(false)
 			n.takeovers.writers = nil
-			n.codices.remotes["offline"] = &codexRemote{spec: proto.CodexServer{ID: "offline", Home: n.legacyCodexHome()}}
+			cfg := n.codexPool.Inventory()
+			offline := cfg
+			offline.Servers = []proto.CodexServer{{ID: "offline", Home: n.legacyCodexHome(), Endpoint: "ws://127.0.0.1:1"}}
+			n.codexPool.Configure(offline)
 			check(false)
-			delete(n.codices.remotes, "offline")
+			resetCodexPool(n)
+			fixtureCodexIndex(n)
+			n.codexPool.Configure(cfg)
+			n.codexPool.Handed()
 			check(true)
-			n.codices.checked = func() ([]codexProcess, bool) { return nil, false }
+			setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, false })
 			check(false)
-			n.codices.checked = func() ([]codexProcess, bool) { n.startsBegun.begin(remoteRaw, n.startWait()); return nil, true }
+			setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) {
+				n.startsBegun.begin(remoteRaw, n.startWait())
+				return nil, true
+			})
 			check(false)
 		})
 	}
@@ -172,8 +183,8 @@ func TestSessionInfoChecksUnlistedAppServerThreads(t *testing.T) {
 	n, check := stoppedCodexFixture(t, ".jsonl")
 	f, _ := connectRemoteFixture(t, n, n.legacyCodexHome(), "peer", "aaaa1111")
 	check(true)
-	f.mu.Lock()
-	f.threads = append(f.threads, remoteRaw)
-	f.mu.Unlock()
+	f.Mu.Lock()
+	f.Threads = append(f.Threads, remoteRaw)
+	f.Mu.Unlock()
 	check(false)
 }

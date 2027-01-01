@@ -1,7 +1,6 @@
 package assistantwire
 
 import (
-	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -236,7 +235,7 @@ func (c DelegateConfig) Timeout() time.Duration {
 }
 
 // TriageConfig is manager.json agents.triage: the limits, and the switches a hub whose user never saved them starts with
-// (unset: off, but for transient_retry).
+// (unset: off).
 type TriageConfig struct {
 	Enabled      *bool `json:"enabled,omitempty"`
 	AutoContinue *bool `json:"auto_continue,omitempty"`
@@ -245,7 +244,7 @@ type TriageConfig struct {
 	ToolLoop     *bool `json:"tool_loop,omitempty"`
 	Closeout     *bool `json:"closeout,omitempty"`
 	CloseoutAsk  *bool `json:"closeout_ask,omitempty"`
-	// TransientRetry: the initial value of the transient_retry switch (unset: on): "Continue" after a transient model
+	// TransientRetry: the initial value of the transient_retry switch (unset: off): "Continue" after a transient model
 	// error, as a rule, whether or not the triage itself is on.
 	TransientRetry *bool `json:"transient_retry,omitempty"`
 	// MaxRetries bounds consecutive automatic continuations after transient failures. Default 4.
@@ -575,6 +574,8 @@ var agentRoutes = []string{
 	"GET /api/v1/sessions/{mid}/{sid}/review",
 	"POST /api/v1/sessions/{mid}/{sid}/unread-delivery",
 	"POST /api/v1/sessions/{mid}/{sid}/unread-promote",
+	"POST /api/v1/sessions/{mid}/{sid}/snooze",
+	"DELETE /api/v1/sessions/{mid}/{sid}/snooze",
 }
 
 func init() { Routes = append(Routes, agentRoutes...) }
@@ -606,7 +607,7 @@ type AgentSendInput struct {
 
 // AgentStartInput holds the launch arguments shared across runtime choices.
 type AgentStartInput struct {
-	ReadScopes        json.RawMessage    `json:"read_scopes"`
+	ReadScopes        ReadScopeSelector  `json:"read_scopes"`
 	Machine           string             `json:"machine"`
 	Cwd               string             `json:"cwd"`
 	Workspace         *TaskWorkspace     `json:"workspace"`

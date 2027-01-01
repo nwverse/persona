@@ -45,7 +45,7 @@ MANIFEST_SCHEMA = "schema/extension/manifest.schema.json"
 
 # hubMessageTypes keys that never go to an app over the WebSocket.
 NOT_ON_THE_WEBSOCKET = {
-    # An APNs push type (relayproto.PushRequest{Type: "liveactivity"} in hub/push_send.go), not a WebSocket message:
+    # An APNs push type (relayproto.PushRequest{Type: "liveactivity"} in hub/push/push_send.go), not a WebSocket message:
     # it is reserved in hubMessageTypes only because TestBroadcastTypes' scan of the hub's code reads that Type.
     "liveactivity",
 }
@@ -248,7 +248,10 @@ def returned(package, method):
             continue
         found = set()
         body = strip_comments(block(code, opening))
-        for statement in re.findall(r"\breturn\b([^\n]*)", body):
+        # Strip inline function literals (`func(...) ... { ... }`) so their own `return` statements
+        # (e.g. predicate closures passed to slices.ContainsFunc) are not mistaken for returns of the outer method.
+        outer_body = re.sub(r"\bfunc\s*\([^)]*\)[^{]*\{[^{}]*\}", "func(){}", body)
+        for statement in re.findall(r"\breturn\b([^\n]*)", outer_body):
             statement = statement.strip()
             if statement == "nil":
                 continue
@@ -273,6 +276,20 @@ def returned(package, method):
     raise AssertionError(f"no {opening!r} in {INTERNAL}/{package}")
 
 
+def manager_feature_decl_features(directory):
+    """Feature expressions declared in managerFeatureDecls, or None when the table is absent."""
+    for source in sorted(directory.glob("*.go")):
+        if source.name.endswith("_test.go"):
+            continue
+        code = source.read_text()
+        match = re.search(r"var\s+managerFeatureDecls\s*=\s*\[\]ManagerFeatureDecl\s*\{", code)
+        if not match:
+            continue
+        table = block(code, match.group(0))
+        return re.findall(r"\bFeature\s*:\s*([A-Za-z_]\w*)", strip_comments(table))
+    return None
+
+
 def returned_subpackage(package, qualifier, function):
     """The values of a free `func function(...) []string` in internal/<package>/<qualifier>/*.go that returns a
     local slice built from `[]string{…}` with append (or a literal / nil). This follows feature assembly the hub root
@@ -283,6 +300,12 @@ def returned_subpackage(package, qualifier, function):
     if not directory.is_dir():
         raise AssertionError(f"no subpackage {package}/{qualifier} or {imported_package(package, qualifier)} "
                              f"for {qualifier}.{function}")
+    # assistantwire.ManagerFeatures derives the list from the ManagerFeatureDecl table; read the declared
+    # Feature constants directly so doc coverage follows the declaration instead of the derivation body.
+    if function == "ManagerFeatures":
+        declared = manager_feature_decl_features(directory)
+        if declared is not None:
+            return {resolve(element, qualifier) for element in declared}
     signature = re.compile(r"func\s+" + re.escape(function) + r"\([^)]*\)\s*\[\]string\s*\{")
     for source in sorted(directory.glob("*.go")):
         if source.name.endswith("_test.go"):
@@ -332,6 +355,10 @@ def appended(code, function, package):
                     method = re.fullmatch(r"h\.(\w+)\(\)", element)
                     found |= returned(package, method.group(1)) if method else {resolve(element, package)}
             elif qualified:
+                # The generic ManagerFeatures rule derives its catalog from the assistantwire declaration table,
+                # which manager_feature_declarations() reads directly; its runtime body is not a static name list.
+                if qualified.group(1) == "assistantwire" and qualified.group(2) == "ManagerFeatures":
+                    continue
                 found |= returned_subpackage(package, qualified.group(1), qualified.group(2))
             elif argument not in ranged:
                 found.add(resolve(argument, package))
@@ -456,13 +483,27 @@ def documented_features():
     return documented
 
 
+def manager_feature_declarations():
+    """The Feature names in assistantwire's manager-feature declaration table. The Hub derives these at run time,
+    so the static flag catalog the protocol docs describe is read from the table rather than the derivation body."""
+    path = ROOT / INTERNAL / "assistantwire" / "manager_features.go"
+    if not path.exists():
+        return set()
+    code = path.read_text()
+    found = set()
+    for match in re.finditer(r"\bFeature\s*:\s*([A-Za-z_]\w*)", code):
+        found.add(resolve(match.group(1), "assistantwire"))
+    return found
+
+
 def features():
     """proto.Features (its literal, and the flags the domains' files append to it) and every feature the hub's
     features() appends to them (those the managers report at run time aside)."""
     proto = {p.name: p.read_text() for p in (ROOT / INTERNAL / "proto").glob("*.go") if not p.name.endswith("_test.go")}
     written = slice_elements(proto["proto.go"], "Features") + feature_appends(proto)
     found = {resolve(element, "proto") for element in written}
-    return found | appended(read(f"{INTERNAL}/hub/extensions_link.go"), "func (h *Hub) features() []string {", "hub")
+    return (found | appended(read(f"{INTERNAL}/hub/extensions_link.go"), "func (h *Hub) features() []string {", "hub")
+            | manager_feature_declarations())
 
 
 def points():

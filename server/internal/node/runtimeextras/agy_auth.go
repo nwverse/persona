@@ -7,7 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -43,13 +46,18 @@ func NormalizeAgyPreExecError(isAgy bool, err error, launcher string) error {
 	if !errors.As(err, &re) {
 		return err
 	}
-	// Older companions refused these settings before session/prompt without
-	// attaching a receipt. Leave all explicit delivery evidence untouched.
-	if err == re && len(re.Data) == 0 && (re.Code == proto.CodeOrchestratorOverrideUnsupported ||
-		re.Code == "invalid_orchestrator_model" ||
-		re.Code == proto.CodeAgyChannelRequired ||
-		re.Code == proto.CodeAgyChannelMismatch) {
-		return &rpc.Error{Code: re.Code, Message: re.Message, Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
+	// A bare busy code alone says nothing about delivery. Match only the
+	// exact prepareEntry refusals emitted by older Antigravity companions.
+	if err == re && len(re.Data) == 0 {
+		switch {
+		case re.Code == proto.CodeOrchestratorOverrideUnsupported || re.Code == "invalid_orchestrator_model" ||
+			re.Code == proto.CodeAgyChannelRequired || re.Code == proto.CodeAgyChannelMismatch:
+			return &rpc.Error{Code: re.Code, Message: re.Message, Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
+		case re.Code == assistantwire.CodeConversationBusy && (re.Message == "Wait for the current turn to finish before changing supervision policy" || re.Message == "Antigravity session is busy"),
+			re.Code == "rewind_busy" && re.Message == "The conversation is being rewound",
+			re.Code == "fork_turn_running" && re.Message == "The conversation is being forked":
+			return &rpc.Error{Code: re.Code, Message: re.Message, Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}
+		}
 	}
 	if len(re.Data) > 0 {
 		var meta struct {
@@ -82,12 +90,41 @@ func NormalizeAgyPreExecError(isAgy bool, err error, launcher string) error {
 	}
 }
 
+// TurnLimits is the account and the write limits already in the parameters of a request that is not a message.
+func TurnLimits(params map[string]any) (req agentexec.SendRequest) {
+	req.Channel, _ = params["channel"].(*panebind.ChannelSpec)
+	return req
+}
+
+// PutTurnLimits puts the account and the write limits of req into such parameters.
+func PutTurnLimits(params map[string]any, req agentexec.SendRequest) {
+	if req.Channel != nil {
+		params["channel"] = req.Channel
+	}
+	if req.EnforceReadonly {
+		params["enforce_readonly"] = true
+	}
+	if req.ReadonlySandbox != nil {
+		params["readonly_sandbox"] = req.ReadonlySandbox
+	}
+}
+
 // CopyStartLaunchParams mirrors shared launch parameters from turn into start before opening a new runtime session.
-func CopyStartLaunchParams(start, turn map[string]any, mode, system string, includePolicy bool) {
-	for _, key := range []string{"env", "channel", "model", "effort", "orchestrator"} {
-		if v, ok := turn[key]; ok {
-			start[key] = v
-		}
+func CopyStartLaunchParams(start map[string]any, turn agentexec.SendRequest, mode, system string, includePolicy bool) {
+	if turn.Env != nil {
+		start["env"] = turn.Env
+	}
+	if turn.Channel != nil {
+		start["channel"] = turn.Channel
+	}
+	if turn.Model != "" {
+		start["model"] = turn.Model
+	}
+	if turn.Effort != "" {
+		start["effort"] = turn.Effort
+	}
+	if turn.Orchestrator != nil {
+		start["orchestrator"] = turn.Orchestrator
 	}
 	if mode != "" {
 		start["permission_mode"] = mode

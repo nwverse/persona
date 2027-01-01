@@ -7,12 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"slices"
-	"strings"
-	"testing"
-	"time"
-
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -20,7 +15,46 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"net/http"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
 )
+
+type logicalExecutionMemStore struct {
+	*memStore
+	logicalhistory.LogicalConversationStore
+	convs     []db.LogicalConversation
+	reads     atomic.Int64
+	failReads atomic.Int64
+}
+
+func (m *logicalExecutionMemStore) LogicalConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
+	for i := range m.convs {
+		c := m.convs[i]
+		if c.MachineID == machine && c.SessionID == session {
+			return &c, nil
+		}
+		for _, seg := range c.Segments {
+			if seg.MachineID == machine && seg.SessionID == session {
+				return &c, nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+func (m *logicalExecutionMemStore) LogicalConversations(context.Context) ([]db.LogicalConversation, error) {
+	m.reads.Add(1)
+	if m.failReads.Add(-1) >= 0 {
+		return nil, errors.New("index unreadable")
+	}
+	out := make([]db.LogicalConversation, len(m.convs))
+	copy(out, m.convs)
+	return out, nil
+}
 
 // A physical fleet whose former entry was absorbed into the connected computer.
 // No model, CLI, or network listener is involved.
@@ -175,6 +209,9 @@ func TestLogicalAbsorptionFailsClosedOnConflictingRootsAndDeletion(t *testing.T)
 			t.Fatal("absorbed callback resurrected deleted conversation")
 		}
 	}
+	if _, err := s.deletedConversationRows(ctx); err != nil {
+		t.Fatal(err)
+	} // refresh after the single-row refusals, before the list
 	rows := s.deletionRows(ctx, "connected", []proto.Session{{SessionID: "deleted-chat", Assistant: true}, {SessionID: "hidden-segment", Assistant: true}}, true)
 	if len(rows) != 1 || !rows[0].IsDeleted() || rows[0].MachineID != "connected" {
 		t.Fatalf("deletion projection after absorption: %+v", rows)
@@ -290,7 +327,7 @@ func TestLogicalAliasKeepsTheRegisteredMachine(t *testing.T) {
 			want          bool
 		}{{"root", "former", "current", true}, {"root", "former", "elsewhere", false}, {"root", "former", "", false},
 			{"split", "former", "current", false}, {"rootless", "former", "current", false}, {"rootless", "former", "former", true}} {
-			if s.sameConversationMachine(same.session, same.a, same.b) != same.want || s.sameConversationMachine(same.session, same.b, same.a) != same.want {
+			if s.logicalHistory().SameConversationMachine(same.session, same.a, same.b) != same.want || s.logicalHistory().SameConversationMachine(same.session, same.b, same.a) != same.want {
 				t.Errorf("%s on %q and %q: want %v", same.session, same.a, same.b, same.want)
 			}
 		}
@@ -328,7 +365,7 @@ func TestLogicalAliasKeepsTheRegisteredMachine(t *testing.T) {
 	st.failReads.Store(100)
 	s.logicalChanged()
 	reads := st.reads.Load()
-	if s.sameConversationMachine("other", "former", "current") || st.reads.Load() != reads+1 {
+	if s.logicalHistory().SameConversationMachine("other", "former", "current") || st.reads.Load() != reads+1 {
 		t.Fatalf("compared ids without the index, or read it %d times", st.reads.Load()-reads)
 	}
 	st.failReads.Store(0)
@@ -482,7 +519,7 @@ func TestLogicalAliasPicksForTheActiveSegment(t *testing.T) {
 			must(d.ActivateConversationSegment(ctx, registered, "main-chat", "op", 1))
 			must(d.ResolveConversationSwitch(ctx, registered, "main-chat", "op", "accepted", ""))
 			f.answerNode("assistant.segment.check", func(string, json.RawMessage) (any, error) {
-				return segmentTarget{Registered: true, Engine: "claude", SupervisionPolicy: true, Prepare: true}, nil
+				return devicewire.SegmentTarget{Registered: true, Engine: "claude", SupervisionPolicy: true, Prepare: true}, nil
 			})
 			for launcher, purpose := range map[string]string{"gw": "assistant", "gwmain": models.PurposeMain} {
 				putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: launcher, BaseURL: "https://gw.example", Model: "m1"}})
@@ -578,7 +615,7 @@ func TestLogicalAliasResetsThePickFromAChat(t *testing.T) {
 							messages++
 							q.Target, q.MessageID = botTarget{Kind: targetPersona, MachineID: target, SessionID: "side-chat"}, assistantwire.ChatMessageID(fmt.Sprintf("message-%d", messages))
 							for range 2 { // a redelivered command answers the same
-								if got, err := (larkHost{s: s}).SwitchSessionModel(ctx, q); err != nil || got.Outcome != assistantwire.ChatSwitched {
+								if got, err := (larkHost{channelData: channelData{s: s}}).SwitchSessionModel(ctx, q); err != nil || got.Outcome != assistantwire.ChatSwitched {
 									t.Fatalf("command %d: %+v %v", messages, got, err)
 								}
 							}

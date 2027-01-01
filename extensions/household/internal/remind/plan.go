@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -15,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/household/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/household/internal/rules"
+	"github.com/nwverse/persona-extensions/extensions/household/internal/safefile"
 )
 
 // Modes of Config.Mode. Any other value, including "off", sends nothing.
@@ -30,6 +29,8 @@ const (
 	maxTitle  = 120  // runes
 	maxBody   = 1000 // runes
 	ellipsis  = "…"
+	// maxStateFileBytes bounds the reminder state file read and written.
+	maxStateFileBytes = 4 << 20
 )
 
 // Config is the reminder's settings. Mode is notify, todos, both or off ("" means notify). At is the time of day,
@@ -195,6 +196,9 @@ func (r *Reminder) notify(ctx context.Context, st *state, h *model.Home, now tim
 	if !ok {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := r.Hub.Notify(ctx, Notice{Title: title, Body: body, ID: "household-" + string(today), UI: "household"}); err != nil {
 		return err
 	}
@@ -217,12 +221,20 @@ func (r *Reminder) todos(ctx context.Context, st *state, h *model.Home, today mo
 		alerts = Alerts(h, today)
 	}
 	live := make(map[string]bool, len(alerts))
-	var errs []error
-	attempts := 0
 	for _, a := range alerts {
 		live[a.Key] = true
+	}
+	var errs []error
+	ctxErrRecorded := false
+	attempts := 0
+	for _, a := range alerts {
 		if _, ok := st.Todos[a.Key]; ok || st.Quarantined[a.Key] || attempts == maxTodos {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			ctxErrRecorded = true
+			break
 		}
 		attempts++
 		id, err := r.Hub.CreateTodo(ctx, Todo{Title: a.Title, Notes: a.Notes, DueDate: string(today)})
@@ -243,6 +255,12 @@ func (r *Reminder) todos(ctx context.Context, st *state, h *model.Home, today mo
 	for _, k := range slices.Sorted(maps.Keys(st.Todos)) {
 		if live[k] {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			if !ctxErrRecorded {
+				errs = append(errs, err)
+			}
+			break
 		}
 		if err := r.Hub.DoneTodo(ctx, st.Todos[k]); err != nil {
 			errs = append(errs, fmt.Errorf("完成待办 %s：%w", st.Todos[k], err))
@@ -280,10 +298,10 @@ func parseAt(s string) (int, error) {
 	return t.Hour()*60 + t.Minute(), nil
 }
 
-// readState reads the state file. A missing, unreadable or corrupt file is an empty state.
+// readState reads the state file. A missing, unreadable, unsafe or corrupt file is an empty state.
 func readState(path string) state {
 	var st state
-	raw, err := os.ReadFile(path)
+	raw, err := safefile.ReadFile(path, maxStateFileBytes)
 	if err != nil || json.Unmarshal(raw, &st) != nil {
 		return state{}
 	}
@@ -301,24 +319,5 @@ func writeState(path string, st state) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".remind-*.json")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	_, werr := f.Write(raw)
-	cerr := f.Close()
-	if err := errors.Join(werr, cerr); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return safefile.WriteAtomic(path, raw)
 }

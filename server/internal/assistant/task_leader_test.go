@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -41,20 +44,14 @@ func TestTaskLeaderGetsRestrictedTaskPlanAndWorkersDoNot(t *testing.T) {
 			restricted = append(restricted, tl)
 		}
 	}
-	if len(restricted) != 1 || !strings.Contains(restricted[0].Description, "Hand part of your own task to workers") {
-		t.Fatalf("the leader's tools: %+v", restricted)
-	}
+	failSupervisionIf(t, len(restricted) != 1 || !strings.Contains(restricted[0].Description, "Hand part of your own task to workers"), "the leader's tools: %+v", restricted)
 	var schema map[string]any
-	if err := json.Unmarshal(restricted[0].InputSchema, &schema); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, json.Unmarshal(restricted[0].InputSchema, &schema))
 	taskSchema := schema["properties"].(map[string]any)["tasks"].(map[string]any)
 	item := taskSchema["items"].(map[string]any)
 	fields := item["properties"].(map[string]any)
 	// A nested distinct_from.todo_id explains separation; it cannot select a worker's to-do.
-	if fields["todo_id"] != nil || item["additionalProperties"] != false {
-		t.Fatalf("the leader must not be able to select an existing worker to-do: %+v", item)
-	}
+	failSupervisionIf(t, fields["todo_id"] != nil || item["additionalProperties"] != false, "the leader must not be able to select an existing worker to-do: %+v", item)
 	role, ok := fields["role"].(map[string]any)
 	if !ok || !reflect.DeepEqual(role["enum"], []any{"worker"}) ||
 		!slices.Contains(item["required"].([]any), any("role")) {
@@ -62,9 +59,7 @@ func TestTaskLeaderGetsRestrictedTaskPlanAndWorkersDoNot(t *testing.T) {
 	}
 	override, _ := fields["distinct_from"].(map[string]any)
 	distinct, _ := override["items"].(map[string]any)
-	if !reflect.DeepEqual(distinct["required"], []any{"todo_id", "reason"}) {
-		t.Fatalf("the duplicate override needs a to-do ID and reason: %+v", distinct)
-	}
+	failSupervisionIf(t, !reflect.DeepEqual(distinct["required"], []any{"todo_id", "reason"}), "the duplicate override needs a to-do ID and reason: %+v", distinct)
 	if got := leaderToolNames(s.sessionMCPTools(ctx, "box", "someone-else", false, false)); slices.Contains(got, "task_plan") {
 		t.Fatalf("an agent of no task got task_plan: %v", got)
 	}
@@ -96,17 +91,13 @@ func TestTaskLeaderTaskPlanCallEnforcement(t *testing.T) {
 	ctx := context.Background()
 	todo := startTaskLeader(t, s, f)
 	other, err := s.createTaskTodo(ctx, "别的任务", "", "conv1", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	call := func(session string, args json.RawMessage) proto.ToolResult {
 		return s.mcpCall(ctx, "box", session, "task_plan", args, false)
 	}
 	refused := func(what string, res proto.ToolResult, want ...string) {
 		t.Helper()
-		if !res.IsError {
-			t.Fatalf("%s was accepted: %+v", what, res)
-		}
+		failSupervisionIf(t, !res.IsError, "%s was accepted: %+v", what, res)
 		for _, w := range want {
 			if !strings.Contains(res.Content[0].Text, w) {
 				t.Fatalf("%s: %q lacks %q", what, res.Content[0].Text, w)
@@ -120,16 +111,12 @@ func TestTaskLeaderTaskPlanCallEnforcement(t *testing.T) {
 	refused("a leader making a leader", call("s1", workerArgs(map[string]any{"role": "leader"})), "role")
 	refused("a leader delegating an irreversible step", call("s1", workerArgs(map[string]any{"owner_step": "irreversible"})), "owner_step")
 	refused("a leader attaching files", call("s1", workerArgs(map[string]any{"attachments": []string{"/tmp/a.png"}})), "attachments")
-	if got := len(todosOpenedBy(s, "box/s1")); got != 0 {
-		t.Fatalf("refused calls opened %d todos", got)
-	}
+	requireSupervisionEqual(t, len(todosOpenedBy(s, "box/s1")), 0, "refused calls opened %d todos")
 
 	// Left-out machine and cwd are the leader's own place; the worker starts at once, with no plan card or push.
 	feedBefore, pushesBefore := feedKinds(s, "conv1"), len(f.pushed())
 	res := call("s1", workerArgs(nil))
-	if res.IsError || !strings.Contains(res.Content[0].Text, "beneath your task "+todo.ID) {
-		t.Fatalf("the leader's worker: %+v", res)
-	}
+	failSupervisionIf(t, res.IsError || !strings.Contains(res.Content[0].Text, "beneath your task "+todo.ID), "the leader's worker: %+v", res)
 	var starts []map[string]any
 	waitFor(t, "the worker's start", func() bool { starts = f.started(); return len(starts) == 2 })
 	if cwd, _ := starts[1]["cwd"].(string); cwd != "/code/app" {
@@ -147,9 +134,7 @@ func TestTaskLeaderTaskPlanCallEnforcement(t *testing.T) {
 	})
 	w := todosOpenedBy(s, "box/s1")[0]
 	a := w.Agents[0]
-	if a.Source != sourceWorker || a.Via != todo.ID || w.Quiet {
-		t.Fatalf("the worker's link: %+v, todo %+v", a, w)
-	}
+	failSupervisionIf(t, a.Source != sourceWorker || a.Via != todo.ID || w.Quiet, "the worker's link: %+v, todo %+v", a, w)
 	// Its supervisor is the leader's agent session, kept in the ledger with the task's done_when, and the API shows it.
 	if v := w.Supervision; v == nil || v.Supervisor != "box/s1" || !slices.Equal(v.DoneWhen, []string{"登录页布局改好", "测试通过"}) {
 		t.Fatalf("the worker's ledger: %+v", v)
@@ -172,9 +157,7 @@ func TestTaskLeaderTaskPlanCallEnforcement(t *testing.T) {
 		proto.Session{SessionID: a.SessionID, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking})
 	refused("a worker's task_plan", call(a.SessionID, workerArgs(nil)), "does not hand out Persona tasks")
 	refused("a worker's task_plan, with the leader's role", call(a.SessionID, leaderPlanArgs("leader")), "does not hand out Persona tasks")
-	if got := len(todosOpenedBy(s, a.SessionID)); got != 0 {
-		t.Fatalf("a worker opened %d todos", got)
-	}
+	requireSupervisionEqual(t, len(todosOpenedBy(s, a.SessionID)), 0, "a worker opened %d todos")
 
 	// The leader's task closes: its tool goes, and it cannot plan more.
 	if ok, err := s.autoDoneTodo(ctx, todo.ID, "done", time.Now().Add(-time.Minute)); err != nil || !ok {
@@ -189,21 +172,13 @@ func TestTaskLeaderWorkerStopsWhenSupervisionCannotBeStored(t *testing.T) {
 	s, f := newQuietServiceOn(t, overrideDB(todoTestDB(t), &failingSupervisionStore{}))
 	ctx := context.Background()
 	leader, err := s.createTaskTodo(ctx, "leader", "", "conv1", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.linkTodoAgentWithSource(ctx, leader.ID, "box", "s1", "leader", "/code/app", "", "", sourceLeader, ""); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
+	requireSupervisionOK(t, s.linkTodoAgentWithSource(ctx, leader.ID, "box", "s1", "leader", "/code/app", "", "", sourceLeader, ""))
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle})
 	res := s.mcpCall(ctx, "box", "s1", "task_plan", workerArgs(nil), false)
 	waitFor(t, "the worker start reservation to settle", func() bool { return s.taskStarting.Load() == 0 })
-	if len(f.starts) != 0 {
-		t.Fatalf("session.start ran for a worker without its supervision ledger: %+v", f.starts)
-	}
-	if res.IsError || !strings.Contains(res.Content[0].Text, "injected supervision write failure") {
-		t.Fatalf("the worker's ledger failure was not reported: %+v", res)
-	}
+	failSupervisionIf(t, len(f.starts) != 0, "session.start ran for a worker without its supervision ledger: %+v", f.starts)
+	failSupervisionIf(t, res.IsError || !strings.Contains(res.Content[0].Text, "injected supervision write failure"), "the worker's ledger failure was not reported: %+v", res)
 	workers := todosOpenedBy(s, "box/s1")
 	if len(workers) != 1 || workers[0].DoneAt == nil || !strings.Contains(workers[0].StartError, "injected supervision write failure") ||
 		workers[0].Supervision != nil || len(workers[0].Agents) != 0 {
@@ -219,22 +194,16 @@ func TestTaskLeaderWorkersAreBounded(t *testing.T) {
 	leader := startTaskLeader(t, s, f)
 	for i := 0; i < leaderWorkersMost; i++ {
 		w, err := s.createTaskTodo(ctx, "worker", "", "box/s1", "", "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireSupervisionOK(t, err)
 		if i%2 == 0 { // ledger names this leader
 			s.superviseTodo(ctx, w.ID, "box/s1", nil, 0)
 		} else { // an older leader session, linked to the same leader task
 			s.superviseTodo(ctx, w.ID, "box/old", nil, 0)
-			if err := s.linkTodoAgentWithSource(ctx, w.ID, "box", "old-worker-"+w.ID, "worker", "/code/app", "", "", sourceWorker, leader.ID); err != nil {
-				t.Fatal(err)
-			}
+			requireSupervisionOK(t, s.linkTodoAgentWithSource(ctx, w.ID, "box", "old-worker-"+w.ID, "worker", "/code/app", "", "", sourceWorker, leader.ID))
 		}
 	}
 	res := s.mcpCall(ctx, "box", "s1", "task_plan", workerArgs(nil), false)
-	if !res.IsError || !strings.Contains(res.Content[0].Text, "at most 8 workers") {
-		t.Fatalf("a ninth open worker: %+v", res)
-	}
+	failSupervisionIf(t, !res.IsError || !strings.Contains(res.Content[0].Text, "at most 8 workers"), "a ninth open worker: %+v", res)
 }
 
 // Unknown identities have no leader rights; discovery can be refreshed later.
@@ -255,9 +224,7 @@ func TestLeaderIdentityIsMachineAndSession(t *testing.T) {
 	if _, _, ok := s.leaderTask(ctx, "other", "s1"); ok {
 		t.Fatal("the same session id on another computer is a leader")
 	}
-	if s.isLeaderSession("other", "s1") || !s.isLeaderSession("box", "s1") {
-		t.Fatal("isLeaderSession ignores the machine")
-	}
+	failSupervisionIf(t, s.isLeaderSession("other", "s1") || !s.isLeaderSession("box", "s1"), "isLeaderSession ignores the machine")
 	review, _ := json.Marshal(map[string]any{"todo_id": w.ID, "verdict": "accepted"})
 	if res := s.mcpCall(ctx, "other", "s1", "task_review", review, false); !res.IsError {
 		t.Fatalf("an agent with the leader's session id on another computer reviewed: %+v", res)
@@ -297,12 +264,8 @@ func TestWritableTaskPlanNeedsNoExplicitPermission(t *testing.T) {
 			t.Fatalf("%s, read-only: %v", self, err)
 		}
 	}
-	s.tasks.mu.Lock()
-	got := len(s.tasks.plans)
-	s.tasks.mu.Unlock()
-	if got != 14 {
-		t.Fatalf("plans saved: %d", got)
-	}
+	got := len(s.queueCandidatePlans(t.Context()))
+	failSupervisionIf(t, got != 14, "plans saved: %d", got)
 }
 
 // Any conversation may give role leader; a live side conversation supervises the leader task it dispatched (#13657)
@@ -313,9 +276,7 @@ func TestTaskPlanRoleFromAnyConversation(t *testing.T) {
 		proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	ctx := context.Background()
 	res, err := s.toolTaskPlan(ctx, "conv2", leaderPlanArgs("leader"))
-	if err != nil {
-		t.Fatalf("a side conversation's leader: %v", err)
-	}
+	failSupervisionIf(t, err != nil, "a side conversation's leader: %v", err)
 	if _, err := s.startPlan(ctx, planIDRe.FindString(res), nil, false); err != nil {
 		t.Fatalf("%s: %v", res, err)
 	}
@@ -331,19 +292,13 @@ func TestTaskPlanRoleFromAnyConversation(t *testing.T) {
 		t.Fatalf("a made-up role: %v", err)
 	}
 	res, err = s.toolTaskPlan(ctx, "conv1", leaderPlanArgs("leader"))
-	if err != nil {
-		t.Fatalf("the main conversation's leader: %v", err)
-	}
+	failSupervisionIf(t, err != nil, "the main conversation's leader: %v", err)
 	// A client's edit on the card can change what the user may, never the role.
 	p, err := s.loadPlan(ctx, planIDRe.FindString(res))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	task := p.Tasks[0]
 	applyPlanEdit(&task, PlanTask{Role: "", Parent: "todo_x", Machine: "box"})
-	if task.Role != roleLeader || task.Parent != "" {
-		t.Fatalf("an edit changed the role or the parent: %+v", task)
-	}
+	failSupervisionIf(t, task.Role != roleLeader || task.Parent != "", "an edit changed the role or the parent: %+v", task)
 }
 
 // A worker's reports, urgent or not, are supervision signals to its leader's agent session on the leader's machine; the
@@ -352,42 +307,34 @@ func TestWorkerReportGoesToLeaderOnly(t *testing.T) {
 	s, f := newQuietService(t)
 	ctx := context.Background()
 	startTaskLeader(t, s, f)
-	w := planWorker(t, s, f, nil)
+	const criterion = "The sample layout check passes"
+	w := planWorker(t, s, f, map[string]any{"title": "Check the sample layout", "prompt": "Run the layout check", "done_when": []string{criterion}})
 	worker := w.Agents[0].SessionID
-
-	res := s.agentTool(ctx, "box", worker, "report_to_supervisor", json.RawMessage(`{"kind":"blocked","text":"登录页卡在设计评审","evidence":["见 PR 评论"]}`))
-	if res.IsError {
-		t.Fatalf("the worker's report: %+v", res)
-	}
-	m := gotMessage(t, f, "Persona · supervision", "改登录页", "登录页卡在设计评审", "见 PR 评论", "登录页布局改好")
-	if !strings.Contains(m, "blocked") {
-		t.Errorf("the leader's message does not say it is blocked:\n%s", m)
-	}
+	long := strings.Repeat("Ordinary diagnostic output.\n", 2000)
+	res := s.agentTool(ctx, "box", worker, "report_to_supervisor", json.RawMessage(fmt.Sprintf(`{"kind":"blocked","text":%q,"evidence":["Sample review note"]}`, "Sample review blocked\n"+long+"Blocked report end")))
+	failSupervisionIf(t, res.IsError, "the worker's report: %+v", res)
+	m := gotMessage(t, f, "Persona · supervision", w.Title, "Sample review blocked", "Blocked report end", "Sample review note", criterion, "What to do")
+	failSupervisionIf(t, !strings.Contains(m, "that it is blocked") || len(m) >= 8192, "blocked report exceeded the leader budget or lost its status (%d bytes)", len(m))
 	// A question that says it can wait is no briefing item either: it goes to the leader as any report does.
-	if res := s.agentTool(ctx, "box", worker, "report_to_supervisor", json.RawMessage(`{"kind":"question","text":"用哪个分支？","urgent":false}`)); res.IsError ||
+	if res := s.agentTool(ctx, "box", worker, "report_to_supervisor", json.RawMessage(fmt.Sprintf(`{"kind":"question","text":%q,"urgent":false}`, "Which sample branch?\n"+long+"Question report end"))); res.IsError ||
 		len(s.laterOpen(ctx, time.Now())) != 0 {
 		t.Fatalf("the worker's urgent:false question: %+v", res)
 	}
-	gotMessage(t, f, "用哪个分支？")
+	q := gotMessage(t, f, "Which sample branch?", "Question report end", "What to do")
+	failSupervisionIf(t, len(q) >= 8192, "question exceeded the leader budget (%d bytes)", len(q))
 	if n := sendsTo(f, "box", worker); len(n) != 0 {
 		t.Fatalf("the worker was sent %q", n)
 	}
 
 	// The leader's own report is the conversation's, and carries nothing of the worker's.
-	res = s.agentTool(ctx, "box", "s1", "report_to_supervisor", json.RawMessage(`{"kind":"blocked","text":"leader 自己卡在评审"}`))
-	if res.IsError {
-		t.Fatalf("the leader's report: %+v", res)
-	}
+	res = s.agentTool(ctx, "box", "s1", "report_to_supervisor", json.RawMessage(`{"kind":"blocked","text":"The leader is awaiting an independent review"}`))
+	failSupervisionIf(t, res.IsError, "the leader's report: %+v", res)
 	waitFor(t, "the main conversation's message", func() bool { return len(f.notices()) == 1 })
 	n := f.notices()[0]
-	if !strings.Contains(n, "leader 自己卡在评审") || strings.Contains(n, "登录页卡在设计评审") || strings.Contains(n, "改登录页") || strings.Contains(n, "用哪个分支") {
-		t.Fatalf("the main conversation's message:\n%s", n)
-	}
+	failSupervisionIf(t, !strings.Contains(n, "The leader is awaiting an independent review") || strings.Contains(n, "Sample review blocked") || strings.Contains(n, w.Title) || strings.Contains(n, "Which sample branch?"), "the main conversation's message:\n%s", n)
 	items, _, _ := s.feed(ctx, "conv1", time.Time{})
 	for _, it := range items {
-		if it.Kind == feedReport && it.Ref != onlyLeaderTask(s).ID {
-			t.Fatalf("a worker's report was put in the main conversation's feed: %+v", it)
-		}
+		failSupervisionIf(t, it.Kind == feedReport && it.Ref != onlyLeaderTask(s).ID, "a worker's report was put in the main conversation's feed: %+v", it)
 	}
 }
 
@@ -414,13 +361,9 @@ func TestWorkerReportAfterLeaderClosedIsRehomedNotLost(t *testing.T) {
 		t.Fatalf("a worker of a closed leader task: %+v", res)
 	}
 	cur := todoNow(s, w.ID)
-	if cur.Supervision.Supervisor != "conv1" || cur.Origin != "conv1" {
-		t.Fatalf("the worker was not rehomed (supervisor, origin): %+v origin %q", cur.Supervision, cur.Origin)
-	}
+	failSupervisionIf(t, cur.Supervision.Supervisor != "conv1" || cur.Origin != "conv1", "the worker was not rehomed (supervisor, origin): %+v origin %q", cur.Supervision, cur.Origin)
 	waitFor(t, "the report to reach the conversation above", func() bool { return len(f.notices()) >= 1 })
-	if n := f.notices()[0]; !strings.Contains(n, "leader 走了之后的汇报") {
-		t.Fatalf("the conversation above did not get the report:\n%s", n)
-	}
+	requireSupervisionText(t, f.notices()[0], "leader 走了之后的汇报", true, "the conversation above did not get the report:\n%s")
 	// Idempotent: another pass changes nothing and tells nothing twice.
 	updated := cur.Supervision.UpdatedAt
 	s.rehomeLeaderlessWorkers(ctx)
@@ -436,9 +379,7 @@ func TestWorkerReportAfterLeaderClosedIsRehomedNotLost(t *testing.T) {
 	for _, o := range s.todosOf(ctx, "conv1") {
 		found = found || o.ID == w.ID
 	}
-	if !found {
-		t.Fatal("the rehomed worker is not among the conversation's tasks")
-	}
+	failSupervisionIf(t, !found, "the rehomed worker is not among the conversation's tasks")
 }
 
 // With nobody above a closed leader, its worker is cancelled with a reason, not left with nobody to review it: when it
@@ -451,17 +392,13 @@ func TestWorkerWithNobodyAboveIsCancelled(t *testing.T) {
 			todo := startTaskLeader(t, s, f)
 			w := planWorker(t, s, f, nil)
 			setSettings(t, s, func(v *Settings) { v.Main = "" })
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = ""; return true }); err != nil {
-				t.Fatal(err)
-			}
+			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = ""; return true })))
 			if ok, err := s.autoDoneTodo(ctx, todo.ID, "done", time.Now().Add(-time.Minute)); err != nil || !ok {
 				t.Fatalf("closing the leader's task: %v %v", ok, err)
 			}
 			if reports {
 				res := s.agentTool(ctx, "box", w.Agents[0].SessionID, "report_to_supervisor", json.RawMessage(`{"kind":"progress","text":"x"}`))
-				if res.IsError || !strings.Contains(res.Content[0].Text, "was cancelled") {
-					t.Fatalf("the report of a worker with nobody above: %+v", res)
-				}
+				failSupervisionIf(t, res.IsError || !strings.Contains(res.Content[0].Text, "was cancelled"), "the report of a worker with nobody above: %+v", res)
 			} else {
 				s.rehomeLeaderlessWorkers(ctx)
 			}
@@ -484,9 +421,7 @@ func TestFailedWorkerStartIsTheLeadersToHear(t *testing.T) {
 	startTaskLeader(t, s, f)
 	f.setFailStart(context.DeadlineExceeded)
 	res := s.mcpCall(context.Background(), "box", "s1", "task_plan", workerArgs(nil), false)
-	if res.IsError {
-		t.Fatalf("%+v", res)
-	}
+	failSupervisionIf(t, res.IsError, "%+v", res)
 	gotMessage(t, f, "its agent did not start")
 	if got := f.notices(); len(got) != 0 {
 		t.Fatalf("the main conversation was told: %q", got)
@@ -506,9 +441,7 @@ func TestTaskLeaderSurvivesARestart(t *testing.T) {
 	hub.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle},
 		proto.Session{SessionID: worker, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking})
 	lead, agent, ok := restarted.leaderTask(ctx, "box", "s1")
-	if !ok || lead.ID != todo.ID || agent.Source != sourceLeader {
-		t.Fatalf("the leader after a restart: %+v %+v %v", lead, agent, ok)
-	}
+	failSupervisionIf(t, !ok || lead.ID != todo.ID || agent.Source != sourceLeader, "the leader after a restart: %+v %+v %v", lead, agent, ok)
 	if got := leaderToolNames(restarted.sessionMCPTools(ctx, "box", "s1", false, false)); !slices.Contains(got, "task_plan") {
 		t.Fatalf("the leader's tools after a restart: %v", got)
 	}
@@ -523,9 +456,7 @@ func TestTaskLeaderSurvivesARestart(t *testing.T) {
 		t.Fatalf("the worker's supervisor after a restart: %+v %v %v", lead, supervised, ok)
 	}
 	res := restarted.agentTool(ctx, "box", worker, "report_to_supervisor", json.RawMessage(`{"kind":"blocked","text":"重启后还在跑"}`))
-	if res.IsError {
-		t.Fatalf("the report after a restart: %+v", res)
-	}
+	failSupervisionIf(t, res.IsError, "the report after a restart: %+v", res)
 	gotMessage(t, hub, "重启后还在跑")
 	if got := hub.notices(); len(got) != 0 {
 		t.Fatalf("the main conversation was told: %q", got)
@@ -539,16 +470,12 @@ func TestTaskLeaderSurvivesARestart(t *testing.T) {
 	}
 	// And in the rows the link is read from:
 	rows, err := database.ListAllTodoAgents(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	kinds := map[string]string{}
 	for _, r := range rows {
 		kinds[r.SessionID] = r.Source + "/" + r.Via
 	}
-	if kinds["s1"] != "leader/" || kinds[worker] != "worker/"+todo.ID {
-		t.Fatalf("todo_agents: %v", kinds)
-	}
+	failSupervisionIf(t, kinds["s1"] != "leader/" || kinds[worker] != "worker/"+todo.ID, "todo_agents: %v", kinds)
 }
 
 // A legacy one-shot list waits for the leader being linked, bounded; a revision-aware caller returns immediately and
@@ -569,9 +496,7 @@ func TestLegacyTaskLeaderListWaitsForItsLink(t *testing.T) {
 		t.Fatalf("an unlinked agent while a leader starts: %v after %s", got, time.Since(start))
 	}
 	todo, err := s.createTaskTodo(ctx, "leader", "", "conv1", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	time.AfterFunc(100*time.Millisecond, func() {
 		_ = s.linkTodoAgentWithSource(ctx, todo.ID, "box", "sx", "leader", "/code/app", "", "", sourceLeader, "")
 		s.leaderStarts.Add(-1)
@@ -598,18 +523,14 @@ func TestTaskLeaderListRefreshesAfterItsLink(t *testing.T) {
 	s, _ := newQuietService(t)
 	ctx := context.Background()
 	todo, err := s.createTaskTodo(ctx, "leader", "", "conv1", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	before := s.sessionMCPToolsSince(ctx, "box", "sx", false, false, "")
 	if got := leaderToolNames(before["tools"].([]proto.Tool)); slices.Contains(got, "task_plan") || slices.Contains(got, "task_review") {
 		t.Fatalf("unlinked agent has leader tools: %v", got)
 	}
 	cursor := before["revision"].(string)
 	_, changed := s.mcpChanges.Snapshot()
-	if err := s.linkPlanAgent(ctx, PlanTask{TodoID: todo.ID, Role: roleLeader}, "box", "sx", false); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, s.linkPlanAgent(ctx, PlanTask{TodoID: todo.ID, Role: roleLeader}, "box", "sx", false))
 	select {
 	case <-changed:
 	default:
@@ -617,9 +538,7 @@ func TestTaskLeaderListRefreshesAfterItsLink(t *testing.T) {
 	}
 	after := s.sessionMCPToolsSince(ctx, "box", "sx", false, false, cursor)
 	names := leaderToolNames(after["tools"].([]proto.Tool))
-	if after["revision"] == cursor || !slices.Contains(names, "task_plan") || !slices.Contains(names, "task_review") {
-		t.Fatalf("late leader list: %+v", after)
-	}
+	failSupervisionIf(t, after["revision"] == cursor || !slices.Contains(names, "task_plan") || !slices.Contains(names, "task_review"), "late leader list: %+v", after)
 	if got := s.leaderTools(ctx, "box", "other"); got != nil {
 		t.Fatalf("another Agent gained rights: %v", got)
 	}
@@ -656,7 +575,7 @@ func TestWorkerSignalsGoToTheLeaderAndTheJudgeDoesNotCloseIt(t *testing.T) {
 			proto.Session{SessionID: worker, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, State: state, LastText: text,
 				PendingInteractions: pending, UpdatedAt: time.Now()})
 		if status == proto.StatusWorking {
-			s.taskWorking(ctx, "box", worker, startRow{})
+			s.taskWorking(ctx, "box", worker, turns.StartRow{})
 		} else {
 			s.taskTurnEnded(ctx, "box", worker)
 		}
@@ -667,7 +586,7 @@ func TestWorkerSignalsGoToTheLeaderAndTheJudgeDoesNotCloseIt(t *testing.T) {
 	if !strings.Contains(m, "登录页布局改好") {
 		t.Errorf("the worker's done_when is not in the message:\n%s", m)
 	}
-	if cur := todoNow(s, w.ID); cur.DoneAt != nil || cur.Supervision.State != reviewPending {
+	if cur := todoNow(s, w.ID); cur.DoneAt != nil || cur.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("the judge closed a supervised worker, or it does not wait for review: %+v %+v", cur, cur.Supervision)
 	}
 	if got := f.notices(); len(got) != 0 {
@@ -675,9 +594,7 @@ func TestWorkerSignalsGoToTheLeaderAndTheJudgeDoesNotCloseIt(t *testing.T) {
 	}
 	items, _, _ := s.feed(ctx, "conv1", time.Time{})
 	for _, it := range items {
-		if it.Ref == w.ID {
-			t.Fatalf("the worker's to-do is in the main conversation's feed: %+v", it)
-		}
+		failSupervisionIf(t, it.Ref == w.ID, "the worker's to-do is in the main conversation's feed: %+v", it)
 	}
 }
 
@@ -696,9 +613,7 @@ func TestTaskLeaderReviewsItsWorkers(t *testing.T) {
 	}
 	refused := func(what string, res proto.ToolResult, want string) {
 		t.Helper()
-		if !res.IsError || !strings.Contains(res.Content[0].Text, want) {
-			t.Fatalf("%s: %+v", what, res)
-		}
+		failSupervisionIf(t, !res.IsError || !strings.Contains(res.Content[0].Text, want), "%s: %+v", what, res)
 	}
 	if got := leaderToolNames(s.sessionMCPTools(ctx, "box", "s1", false, false)); !slices.Contains(got, "task_review") || !slices.Contains(got, "task_plan") {
 		t.Fatalf("the leader's tools: %v", got)
@@ -708,9 +623,7 @@ func TestTaskLeaderReviewsItsWorkers(t *testing.T) {
 	}
 	// Not the leader's to review: its own task, another task, a to-do of the main chat; and nobody else may review a worker.
 	other, err := s.createTaskTodo(ctx, "别的任务", "", "conv1", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	refused("the leader's own task", review("s1", map[string]any{"todo_id": leader.ID, "verdict": "accepted"}), "not one of your workers")
 	refused("another task", review("s1", map[string]any{"todo_id": other.ID, "verdict": "accepted"}), "not one of your workers")
 	refused("an agent of no task", review("someone-else", map[string]any{"todo_id": w1.ID, "verdict": "accepted"}), "unknown tool task_review")
@@ -724,13 +637,11 @@ func TestTaskLeaderReviewsItsWorkers(t *testing.T) {
 	// rework: the gaps go to the worker; the third goes up instead.
 	pushes := len(f.pushed())
 	res := review("s1", map[string]any{"todo_id": w1.ID, "verdict": "rework", "note": "补一个深色模式截图"})
-	if res.IsError || !strings.Contains(res.Content[0].Text, "Rework round 1 of 2") {
-		t.Fatalf("rework: %+v", res)
-	}
+	failSupervisionIf(t, res.IsError || !strings.Contains(res.Content[0].Text, "Rework round 1 of 2"), "rework: %+v", res)
 	if got := sendsTo(f, "box", w1.Agents[0].SessionID); len(got) != 1 || !strings.Contains(got[0], "补一个深色模式截图") {
 		t.Fatalf("what the worker was sent: %q", got)
 	}
-	if v := todoNow(s, w1.ID).Supervision; v.State != reviewRework || v.Round != 1 || v.Supervisor != "box/s1" {
+	if v := todoNow(s, w1.ID).Supervision; v.State != todobook.ReviewRework || v.Round != 1 || v.Supervisor != "box/s1" {
 		t.Fatalf("the ledger after a rework: %+v", v)
 	}
 	// accepted: closed by the leader's review, with no card to the user.
@@ -740,17 +651,13 @@ func TestTaskLeaderReviewsItsWorkers(t *testing.T) {
 	refused("unmerged worker PR", review("s1", accept), "not merged")
 	s.deploy.forge = &fakeForge{merged: true, sha: mergeSHA}
 	res = review("s1", accept)
-	if res.IsError || !strings.Contains(res.Content[0].Text, "accepted and closed") {
-		t.Fatalf("accepted: %+v", res)
-	}
-	if cur := todoNow(s, w2.ID); cur.DoneAt == nil || cur.DoneBy != "review" || cur.Supervision.State != reviewAccepted || cur.Supervision.Supervisor != "box/s1" || triageLatestReview(cur.Supervision).VerifiedDelivery == nil {
+	failSupervisionIf(t, res.IsError || !strings.Contains(res.Content[0].Text, "accepted and closed"), "accepted: %+v", res)
+	if cur := todoNow(s, w2.ID); cur.DoneAt == nil || cur.DoneBy != "review" || cur.Supervision.State != todobook.ReviewAccepted || cur.Supervision.Supervisor != "box/s1" || triageLatestReview(cur.Supervision).VerifiedDelivery == nil {
 		t.Fatalf("an accepted worker: %+v %+v", cur, cur.Supervision)
 	}
 	// cancelled: closed, its agent is stopped.
 	res = review("s1", map[string]any{"todo_id": w3.ID, "verdict": "cancelled", "note": "不用做了"})
-	if res.IsError || !strings.Contains(res.Content[0].Text, "cancelled and closed") {
-		t.Fatalf("cancelled: %+v", res)
-	}
+	failSupervisionIf(t, res.IsError || !strings.Contains(res.Content[0].Text, "cancelled and closed"), "cancelled: %+v", res)
 	if cur := todoNow(s, w3.ID); cur.DoneAt == nil || !cur.Cancelled() {
 		t.Fatalf("a cancelled worker: %+v", cur)
 	}
@@ -800,15 +707,11 @@ func TestTaskLeaderAcceptedRequiresCompleteCurrentCriteria(t *testing.T) {
 						t.Fatalf("accepted invalid checks: %+v", res)
 					}
 					after := todoNow(s, w.ID)
-					if after.DoneAt != nil || !reflect.DeepEqual(after.Supervision, before.Supervision) {
-						t.Fatalf("a refused review wrote the worker or ledger: before %+v, after %+v", before.Supervision, after.Supervision)
-					}
+					failSupervisionIf(t, after.DoneAt != nil || !reflect.DeepEqual(after.Supervision, before.Supervision), "a refused review wrote the worker or ledger: before %+v, after %+v", before.Supervision, after.Supervision)
 				})
 			}
 			res := s.mcpCall(ctx, "box", "s1", "task_review", mustJSON(map[string]any{"todo_id": w.ID, "verdict": "accepted", "checks": valid}), false)
-			if res.IsError || !strings.Contains(res.Content[0].Text, "accepted and closed") || todoNow(s, w.ID).DoneAt == nil {
-				t.Fatalf("complete acceptance: %+v", res)
-			}
+			failSupervisionIf(t, res.IsError || !strings.Contains(res.Content[0].Text, "accepted and closed") || todoNow(s, w.ID).DoneAt == nil, "complete acceptance: %+v", res)
 		})
 	}
 }
@@ -827,9 +730,7 @@ func TestTaskLeaderNeedsUserGoesToItsOwnSupervisor(t *testing.T) {
 	}
 	pushes := len(f.pushed())
 	res := review("s1", map[string]any{"todo_id": w.ID, "verdict": "needs_user", "reason": "要不要顺手改注册页", "recommend": "先只改登录页"})
-	if res.IsError || !strings.Contains(res.Content[0].Text, "no card went to the user") {
-		t.Fatalf("needs_user: %+v", res)
-	}
+	failSupervisionIf(t, res.IsError || !strings.Contains(res.Content[0].Text, "no card went to the user"), "needs_user: %+v", res)
 	waitFor(t, "the decision to reach the main conversation", func() bool { return len(f.notices()) == 1 })
 	n := f.notices()[0]
 	for _, want := range []string{"改登录页", "要不要顺手改注册页", "leader 推荐：先只改登录页", "leader（一个编码 Agent"} {
@@ -840,7 +741,7 @@ func TestTaskLeaderNeedsUserGoesToItsOwnSupervisor(t *testing.T) {
 	if len(f.pushed()) != pushes {
 		t.Fatalf("a card or push went to the user: %+v", f.pushed()[pushes:])
 	}
-	if cur := todoNow(s, w.ID); cur.Supervision.State != reviewNeedsUser || cur.Supervision.Supervisor != "box/s1" {
+	if cur := todoNow(s, w.ID); cur.Supervision.State != todobook.ReviewNeedsUser || cur.Supervision.Supervisor != "box/s1" {
 		t.Fatalf("the ledger: %+v", cur.Supervision)
 	}
 	// The main conversation decides with its own task_review; the worker stays the leader's.
@@ -853,16 +754,14 @@ func TestTaskLeaderNeedsUserGoesToItsOwnSupervisor(t *testing.T) {
 
 	// Two reworks, then the third goes up.
 	w2 := planWorker(t, s, f, map[string]any{"title": "改注册页"})
-	for i := 1; i <= maxReworkRounds; i++ {
+	for i := 1; i <= todobook.MaxReworkRounds; i++ {
 		if res := review("s1", map[string]any{"todo_id": w2.ID, "verdict": "rework", "note": "还不够"}); res.IsError {
 			t.Fatalf("rework %d: %+v", i, res)
 		}
 	}
 	res = review("s1", map[string]any{"todo_id": w2.ID, "verdict": "rework", "note": "还是不够"})
-	if res.IsError || !strings.Contains(res.Content[0].Text, "sent back 2 times already") {
-		t.Fatalf("the third rework: %+v", res)
-	}
-	if v := todoNow(s, w2.ID).Supervision; v.State != reviewNeedsUser {
+	failSupervisionIf(t, res.IsError || !strings.Contains(res.Content[0].Text, "sent back 2 times already"), "the third rework: %+v", res)
+	if v := todoNow(s, w2.ID).Supervision; v.State != todobook.ReviewNeedsUser {
 		t.Fatalf("the ledger after the third rework: %+v", v)
 	}
 }
@@ -872,9 +771,7 @@ func leaderNeedsUserReview(t *testing.T, s *Service, todoID, recommend string) {
 	res := s.mcpCall(context.Background(), "box", "s1", "task_review", mustJSON(map[string]any{
 		"todo_id": todoID, "verdict": "needs_user", "reason": "The owner must choose the release action", "recommend": recommend,
 	}), false)
-	if res.IsError {
-		t.Fatalf("leader needs_user review was rejected: %+v", res)
-	}
+	failSupervisionIf(t, res.IsError, "leader needs_user review was rejected: %+v", res)
 }
 
 func flushLeaderDecisionDigest(s *Service) {
@@ -913,7 +810,7 @@ func TestTaskLeaderNeedsUserRecommendationRevisionIsNotDeduplicated(t *testing.T
 
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	leaderNeedsUserReview(t, s, id, "do not release; roll back first")
-	if task := todoNow(s, id); task.DoneAt != nil || task.Supervision.State != reviewNeedsUser || len(task.Supervision.Reviews) != 2 {
+	if task := todoNow(s, id); task.DoneAt != nil || task.Supervision.State != todobook.ReviewNeedsUser || len(task.Supervision.Reviews) != 2 {
 		t.Fatalf("second review was not recorded on the same open needs-user task: %+v", task.Supervision)
 	}
 	flushLeaderDecisionDigest(s)
@@ -927,9 +824,7 @@ func TestTaskLeaderNeedsUserIdenticalRecommendationIsDeduplicated(t *testing.T) 
 	s, f, id := leaderDecisionFixture(t)
 	leaderNeedsUserReview(t, s, id, "approve the release")
 	flushLeaderDecisionDigest(s)
-	if got := len(f.notices()); got != 1 {
-		t.Fatalf("first decision notices = %d", got)
-	}
+	requireSupervisionEqual(t, len(f.notices()), 1, "first decision notices = %d")
 
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	leaderNeedsUserReview(t, s, id, "approve the release")
@@ -948,12 +843,8 @@ func TestWorkerCardsStayWithTheUser(t *testing.T) {
 	s, f := newQuietService(t)
 	startTaskLeader(t, s, f)
 	w := planWorker(t, s, f, nil)
-	if !s.agentSupervisedSession("box", w.Agents[0].SessionID) {
-		t.Fatal("a worker is not agent-supervised")
-	}
-	if s.agentSupervisedSession("box", "s1") {
-		t.Fatal("the leader's own task counts as agent-supervised")
-	}
+	failSupervisionIf(t, !s.agentSupervisedSession("box", w.Agents[0].SessionID), "a worker is not agent-supervised")
+	failSupervisionIf(t, s.agentSupervisedSession("box", "s1"), "the leader's own task counts as agent-supervised")
 	_ = f
 }
 
@@ -970,12 +861,8 @@ func TestTaskLeaderUnderALeaderConversation(t *testing.T) {
 	in["supervisor"] = "lead1"
 	raw, _ := json.Marshal(in)
 	res, err := s.toolTaskPlan(ctx, "conv1", raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.startPlan(ctx, planIDRe.FindString(res), nil, false); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
+	requireSupervisionOK(t, supervisionEditError(s.startPlan(ctx, planIDRe.FindString(res), nil, false)))
 	waitFor(t, "the leader's link", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
 	if v := todo.Supervision; v == nil || v.Supervisor != "lead1" || todo.Agents[0].Source != sourceLeader {
@@ -997,9 +884,7 @@ func TestTaskLeaderUnderALeaderConversation(t *testing.T) {
 	if got := f.noticesTo("conv1"); len(got) != 0 {
 		t.Fatalf("main got the direction’s ordinary supervision: %q", got)
 	}
-	if m := gotMessage(t, f, "worker 的进度"); strings.Contains(m, "leader 的阻塞") {
-		t.Fatalf("the task leader's message carries its own report:\n%s", m)
-	}
+	requireSupervisionText(t, gotMessage(t, f, "worker 的进度"), "leader 的阻塞", false, "the task leader's message carries its own report:\n%s")
 }
 
 // Even where the judge closes a main-chat task that passed its own check (spot checks off), it does not close a
@@ -1018,33 +903,33 @@ func TestJudgeDoesNotCloseALeadersWorkerThatPassedItsCheck(t *testing.T) {
 	f.mu.Unlock()
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Agent: "claude", Status: proto.StatusIdle},
 		proto.Session{SessionID: worker, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
-	s.taskWorking(ctx, "box", worker, startRow{})
+	s.taskWorking(ctx, "box", worker, turns.StartRow{})
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Agent: "claude", Status: proto.StatusIdle},
 		proto.Session{SessionID: worker, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone, State: proto.StateUnread,
 			LastText: "做完了，证据见 PR\n交付：已上线并实测；卡点：无；谁来解：无", UpdatedAt: time.Now()})
 	s.taskTurnEnded(ctx, "box", worker)
 	gotMessage(t, f, "waits for your review")
-	if cur := todoNow(s, w.ID); cur.DoneAt != nil || cur.Supervision.State != reviewPending {
+	if cur := todoNow(s, w.ID); cur.DoneAt != nil || cur.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("the judge closed a leader's worker: %+v %+v", cur, cur.Supervision)
 	}
 }
 
 // Automatic signals about a worker (idle, stalled, orphaned, interrupted) go to the leader's session like a report.
 func TestWorkerAutomaticSignalsGoToLeader(t *testing.T) {
-	for _, kind := range []string{sigIdle, sigStalled, sigOrphaned, sigInterrupted} {
+	for _, kind := range []string{supervisequeue.SigIdle, supervisequeue.SigStalled, supervisequeue.SigOrphaned, supervisequeue.SigInterrupted} {
 		t.Run(kind, func(t *testing.T) {
 			s, f := newQuietService(t)
 			ctx := context.Background()
 			startTaskLeader(t, s, f)
 			var extra map[string]any
-			if kind == sigStalled {
+			if kind == supervisequeue.SigStalled {
 				extra = map[string]any{"expect_minutes": 10} // an explicit short estimate also exercises estimate_due
 			}
 			w := planWorker(t, s, f, extra)
 			switch kind {
-			case sigIdle, sigInterrupted:
-				s.signal(superviseSignal{Todo: w.ID, Kind: kind, Key: "k1", Machine: "box", Session: w.Agents[0].SessionID, Detail: "停下了"})
-			case sigStalled:
+			case supervisequeue.SigIdle, supervisequeue.SigInterrupted:
+				s.signal(supervisequeue.Signal{Todo: w.ID, Kind: kind, Key: "k1", Machine: "box", Session: w.Agents[0].SessionID, Detail: "停下了"})
+			case supervisequeue.SigStalled:
 				old := w.Agents[0]
 				_ = old
 				// watchSignals: an agent working without progress past the stall bound.
@@ -1054,14 +939,12 @@ func TestWorkerAutomaticSignalsGoToLeader(t *testing.T) {
 				f.setLocale("en")
 				s.superviseWatch(ctx, time.Now().Add(11*time.Minute))
 				due := gotMessage(t, f, "Persona · supervision", "改登录页", "automatic estimate reached")
-				if !strings.Contains(due, "not an overdue judgment") {
-					t.Fatalf("leader's estimate_due lacks its fact: %s", due)
-				}
+				failSupervisionIf(t, !strings.Contains(due, "not an overdue judgment"), "leader's estimate_due lacks its fact: %s", due)
 				waitFor(t, "leader delivery to persist estimate_due", func() bool {
-					b, ok := s.briefOfTodo(w.ID)
+					b, ok := s.tbriefs.OfTodo(s, w.ID)
 					return ok && b.EstimateDueToldAt != nil
 				})
-			case sigOrphaned:
+			case supervisequeue.SigOrphaned:
 				// A session its computer no longer lists: the orphan pass marks it closed, and the worker's signal goes to the leader.
 				f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Agent: "claude", Status: proto.StatusIdle})
 				s.orphanWatch(ctx, time.Now())
@@ -1069,8 +952,8 @@ func TestWorkerAutomaticSignalsGoToLeader(t *testing.T) {
 					s.signal(g)
 				}
 			}
-			want := map[string]string{sigIdle: "stopped, but the work is not finished", sigStalled: "no progress for",
-				sigOrphaned: "nobody works on it any more", sigInterrupted: "cut its turn off"}[kind]
+			want := map[string]string{supervisequeue.SigIdle: "stopped, but the work is not finished", supervisequeue.SigStalled: "no progress for",
+				supervisequeue.SigOrphaned: "nobody works on it any more", supervisequeue.SigInterrupted: "cut its turn off"}[kind]
 			m := gotMessage(t, f, "Persona · supervision", "改登录页", want)
 			if !strings.Contains(m, want) {
 				t.Errorf("the leader's message for %s lacks %q:\n%s", kind, want, m)
@@ -1092,9 +975,7 @@ func TestUnreachableLeaderEscalatesInsteadOfDropping(t *testing.T) {
 	w := planWorker(t, s, f, nil)
 	// The leader's agent row is released (it was replaced): there is no leader agent to reach any more.
 	leadRow, _, _ := s.leaderSupervisor(todoNow(s, w.ID))
-	if leadRow.SessionID != "s1" {
-		t.Fatalf("setup: %v", leadRow)
-	}
+	failSupervisionIf(t, leadRow.SessionID != "s1", "setup: %v", leadRow)
 	s.todos.mu.Lock()
 	for i := range s.todos.todos[todo.ID].Agents {
 		a := &s.todos.todos[todo.ID].Agents[i]
@@ -1107,19 +988,15 @@ func TestUnreachableLeaderEscalatesInsteadOfDropping(t *testing.T) {
 	if lead, _, ok := s.leaderSupervisor(todoNow(s, w.ID)); ok {
 		t.Fatalf("setup: the leader is still reachable: %+v", lead)
 	}
-	if up := s.supervisorAbove(ctx, leadRow); up != "conv1" {
-		t.Fatalf("setup: the conversation above the released leader is %q", up)
-	}
+	requireSupervisionEqual(t, s.supervisorAbove(ctx, leadRow), "conv1", "setup: the conversation above the released leader is %q")
 	f.setSessions("box", proto.Session{SessionID: w.Agents[0].SessionID, MachineID: "box", Cwd: "/code/app", Agent: "claude",
 		Status: proto.StatusDone, State: proto.StateUnread, LastText: "做完了", UpdatedAt: time.Now()})
-	s.signal(superviseSignal{Todo: w.ID, Kind: sigReview, Key: "review@1", Detail: "做完了，等你验收"})
+	s.signal(supervisequeue.Signal{Todo: w.ID, Kind: supervisequeue.SigReview, Key: "review@1", Detail: "做完了，等你验收"})
 	waitFor(t, "the decision to go up to the main conversation", func() bool {
 		return len(f.notices()) == 1
 	})
 	n := f.notices()[0]
-	if !strings.Contains(n, "leader（一个编码 Agent") || !strings.Contains(n, "cannot be reached") {
-		t.Fatalf("the main conversation's escalation:\n%s", n)
-	}
+	failSupervisionIf(t, !strings.Contains(n, "leader（一个编码 Agent") || !strings.Contains(n, "cannot be reached"), "the main conversation's escalation:\n%s", n)
 	// The worker's own task stays open; the leader's task is named in the decision so the conversation can act.
 	if cur := todoNow(s, w.ID); cur.DoneAt != nil {
 		t.Fatalf("the worker was closed by an escalation: %+v", cur)
@@ -1133,17 +1010,13 @@ func TestClosedLeaderRehomesItsWorkers(t *testing.T) {
 	ctx := context.Background()
 	todo := startTaskLeader(t, s, f)
 	w := planWorker(t, s, f, nil)
-	if _, _, err := s.updateSupervision(ctx, w.ID, func(v *Supervision) bool { v.State = reviewPending; return true }); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, w.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })))
 	if ok, err := s.autoDoneTodo(ctx, todo.ID, "done", time.Now().Add(-time.Minute)); err != nil || !ok {
 		t.Fatalf("closing the leader's task: %v %v", ok, err)
 	}
 	s.rehomeLeaderlessWorkers(ctx)
 	cur := todoNow(s, w.ID)
-	if cur.Supervision.Supervisor != "conv1" || cur.Supervision.State != reviewPending || cur.DoneAt != nil {
-		t.Fatalf("the rehomed worker: %+v %+v", cur, cur.Supervision)
-	}
+	failSupervisionIf(t, cur.Supervision.Supervisor != "conv1" || cur.Supervision.State != todobook.ReviewPending || cur.DoneAt != nil, "the rehomed worker: %+v %+v", cur, cur.Supervision)
 	// The conversation can review it, and does not take over a worker whose leader is alive.
 	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": w.ID, "verdict": "accepted", "note": "测试通过",
 		"checks": completeReviewChecks(todoNow(s, w.ID))}); err != nil {
@@ -1169,14 +1042,12 @@ func TestLeaderResumeFailureEscalatesAndRetries(t *testing.T) {
 	f.mu.Lock()
 	f.failSend = context.DeadlineExceeded
 	f.mu.Unlock()
-	kept := []superviseSignal{{Todo: w.ID, Kind: sigReview, Key: "review@1", Detail: "做完了"}}
+	kept := []supervisequeue.Signal{{Todo: w.ID, Kind: supervisequeue.SigReview, Key: "review@1", Detail: "做完了"}}
 	text := prompts.RenderWorkerSupervise([]prompts.SuperviseEntry{{ID: w.ID, Title: w.Title, Kind: "review"}})
 	s.resumeLeaderForSupervision(lead, text, kept, kept, kept, func(context.Context, error) {}, nil)
 	waitFor(t, "the failed resume to go up", func() bool { return len(f.notices()) >= 1 })
 	n := f.notices()[0]
-	if !strings.Contains(n, "改登录页") || !strings.Contains(n, w.ID) || !strings.Contains(n, "联系不上") || strings.Contains(n, "判断要用户决定") {
-		t.Fatalf("the escalation must name the worker and say the leader is unreachable:\n%s", n)
-	}
+	failSupervisionIf(t, !strings.Contains(n, "改登录页") || !strings.Contains(n, w.ID) || !strings.Contains(n, "联系不上") || strings.Contains(n, "判断要用户决定"), "the escalation must name the worker and say the leader is unreachable:\n%s", n)
 	// The leader comes back: the retry (own context, several attempts) delivers it.
 	f.mu.Lock()
 	f.failSend = nil
@@ -1192,15 +1063,13 @@ func TestUndeliveredMessageWithNobodyAboveIsRetried(t *testing.T) {
 	todo := startTaskLeader(t, s, f)
 	w := planWorker(t, s, f, nil)
 	setSettings(t, s, func(v *Settings) { v.Main = "" })
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = ""; return true }); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = ""; return true })))
 	lead, _, _ := s.leaderSupervisor(todoNow(s, w.ID))
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Agent: "claude", Status: proto.StatusOffline})
 	f.mu.Lock()
 	f.failSend = context.DeadlineExceeded
 	f.mu.Unlock()
-	kept := []superviseSignal{{Todo: w.ID, Kind: sigReview, Key: "review@1", Detail: "做完了"}}
+	kept := []supervisequeue.Signal{{Todo: w.ID, Kind: supervisequeue.SigReview, Key: "review@1", Detail: "做完了"}}
 	const text = "Persona · supervision: undelivered"
 	s.resumeLeaderForSupervision(lead, text, kept, kept, kept, func(context.Context, error) {}, nil)
 	time.AfterFunc(150*time.Millisecond, func() { f.mu.Lock(); f.failSend = nil; f.mu.Unlock() })
@@ -1240,9 +1109,7 @@ func blockedReport(t *testing.T, s *Service, worker string) {
 	t.Helper()
 	res := s.agentTool(context.Background(), "box", worker, "report_to_supervisor",
 		json.RawMessage(`{"kind":"blocked","text":"登录页卡在设计评审"}`))
-	if res.IsError {
-		t.Fatalf("the worker's report: %+v", res)
-	}
+	failSupervisionIf(t, res.IsError, "the worker's report: %+v", res)
 }
 
 // A listed task leader whose agent has stopped (#8518): the node refuses the message. That goes as a failed resume
@@ -1260,9 +1127,7 @@ func TestStoppedLeaderIsEscalatedOnceNotRetriedEveryDigest(t *testing.T) {
 	for range 5 {
 		s.sendDigest(ctx) // the digests that follow, every 30 seconds on a running hub
 	}
-	if got := sendsTo(f, "box", "s1"); len(got) != 1 {
-		t.Fatalf("the stopped leader was sent the message %d times: at every digest", len(got))
-	}
+	requireSupervisionEqual(t, len(sendsTo(f, "box", "s1")), 1, "the stopped leader was sent the message %d times: at every digest")
 	waitFor(t, "the conversation above the leader to hear of it", func() bool { return leaderEscalations(f) > 0 })
 	for range 5 {
 		s.sendDigest(ctx)
@@ -1273,9 +1138,7 @@ func TestStoppedLeaderIsEscalatedOnceNotRetriedEveryDigest(t *testing.T) {
 	if n := f.notices()[0]; !strings.Contains(n, w.ID) || !strings.Contains(n, "改登录页") || !strings.Contains(n, "登录页卡在设计评审") {
 		t.Fatalf("the escalation must name the worker and say what it reported:\n%s", n)
 	}
-	if got := sendsTo(f, "box", "s1"); len(got) != 1 {
-		t.Fatalf("the stopped leader was sent the message %d times", len(got))
-	}
+	requireSupervisionEqual(t, len(sendsTo(f, "box", "s1")), 1, "the stopped leader was sent the message %d times")
 	if cur := todoNow(s, w.ID); cur.DoneAt != nil {
 		t.Fatalf("the worker was closed by the escalation: %+v", cur)
 	}
@@ -1385,36 +1248,28 @@ func TestLeaderSendUnconfirmedLeavesTheTurnUntold(t *testing.T) {
 	ctx := context.Background()
 	startTaskLeader(t, s, f)
 	w := planWorker(t, s, f, nil)
-	if _, _, err := s.updateSupervision(ctx, w.ID, func(v *Supervision) bool { v.State = reviewPending; return true }); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, w.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })))
 	s.supervise.mu.Lock()
 	s.supervise.init()
 	s.supervise.mu.Unlock()
-	g := superviseSignal{Todo: w.ID, Kind: sigReview, Key: reviewKey(todoNow(s, w.ID).Supervision), Machine: "box",
+	g := supervisequeue.Signal{Todo: w.ID, Kind: supervisequeue.SigReview, Key: reviewKey(todoNow(s, w.ID).Supervision), Machine: "box",
 		Session: w.Agents[0].SessionID, Detail: "done", At: time.Now()}
-	b := &s.tasks.turns
-	b.mu.Lock()
-	if !s.turnsLocked(ctx) {
-		b.mu.Unlock()
-		t.Fatal("cannot load the turn ledger")
-	}
-	b.doc.Turns[w.ID] = taskTurn{Machine: "box", Session: g.Session, Key: g.Key, State: turnInterrupted,
-		Signal: &turnSignal{Kind: g.Kind, Key: g.Key, Detail: g.Detail}}
-	b.mu.Unlock()
+	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
+		doc.Turns[w.ID] = turns.TaskTurn{Machine: "box", Session: g.Session, Key: g.Key, State: turns.Interrupted,
+			Signal: &turns.TurnSignal{Kind: g.Kind, Key: g.Key, Detail: g.Detail}}
+	})
 	f.mu.Lock()
 	f.failSend = &rpc.Error{Code: "peer_unconfirmed", Message: "dropped there", Data: json.RawMessage(`{"delivered":"unknown"}`)}
 	f.mu.Unlock()
 	lead, _, ok := s.leaderSupervisor(todoNow(s, w.ID))
-	if !ok {
-		t.Fatal("no leader")
-	}
+	failSupervisionIf(t, !ok, "no leader")
 	s.supervise.dedupMu.Lock()
-	delivered := s.deliverToLeaderAgent(ctx, lead, []superviseSignal{g}, "", time.Now(), time.Time{})
+	delivered := s.deliverToLeaderAgent(ctx, lead, []supervisequeue.Signal{g}, "", time.Now(), time.Time{})
 	s.supervise.dedupMu.Unlock()
-	b.mu.Lock()
-	told := b.doc.Turns[w.ID].Signal.Told != nil
-	b.mu.Unlock()
+	told := false
+	if t, _, _ := s.tasks.turns.Lookup(ctx, w.ID); t.Signal != nil {
+		told = t.Signal.Told != nil
+	}
 	if delivered || told {
 		t.Errorf("an unconfirmed send: delivered %v, turn told %v", delivered, told)
 	}
@@ -1480,30 +1335,21 @@ func checkLeaderRetryDelivery(t *testing.T, status string) {
 	startTaskLeader(t, s, f)
 	w := planWorker(t, s, f, nil)
 	blocked := planWorker(t, s, f, nil)
-	if _, _, err := s.updateSupervision(ctx, w.ID, func(v *Supervision) bool { v.State = reviewPending; return true }); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, w.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })))
 	s.supervise.mu.Lock()
 	s.supervise.init()
 	s.supervise.mu.Unlock()
-	g := superviseSignal{Todo: w.ID, Kind: sigReview, Key: reviewKey(todoNow(s, w.ID).Supervision), Machine: "box",
+	g := supervisequeue.Signal{Todo: w.ID, Kind: supervisequeue.SigReview, Key: reviewKey(todoNow(s, w.ID).Supervision), Machine: "box",
 		Session: w.Agents[0].SessionID, Detail: "done", At: time.Now()}
 	// The blocked report renders before the review, which is first in the input.
-	signals := []superviseSignal{g, {Todo: blocked.ID, Kind: sigReport, Report: upReportBlocked, Machine: "box",
+	signals := []supervisequeue.Signal{g, {Todo: blocked.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Machine: "box",
 		Session: blocked.Agents[0].SessionID, Detail: "waiting for access", At: g.At}}
-	b := &s.tasks.turns
-	b.mu.Lock()
-	if !s.turnsLocked(ctx) {
-		b.mu.Unlock()
-		t.Fatal("cannot load the turn ledger")
-	}
-	b.doc.Turns[w.ID] = taskTurn{Machine: "box", Session: g.Session, Key: g.Key, State: turnInterrupted,
-		Signal: &turnSignal{Kind: g.Kind, Key: g.Key, Detail: g.Detail}}
-	b.mu.Unlock()
+	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
+		doc.Turns[w.ID] = turns.TaskTurn{Machine: "box", Session: g.Session, Key: g.Key, State: turns.Interrupted,
+			Signal: &turns.TurnSignal{Kind: g.Kind, Key: g.Key, Detail: g.Detail}}
+	})
 	lead, _, ok := s.leaderSupervisor(todoNow(s, w.ID))
-	if !ok {
-		t.Fatal("no leader")
-	}
+	failSupervisionIf(t, !ok, "no leader")
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude",
 		Status: status, UpdatedAt: time.Now()})
 	f.mu.Lock()
@@ -1512,9 +1358,10 @@ func checkLeaderRetryDelivery(t *testing.T, status string) {
 	s.supervise.dedupMu.Lock()
 	first := s.deliverToLeaderAgent(ctx, lead, signals, "", time.Now(), time.Time{})
 	s.supervise.dedupMu.Unlock()
-	b.mu.Lock()
-	toldBefore := b.doc.Turns[w.ID].Signal.Told != nil
-	b.mu.Unlock()
+	toldBefore := false
+	if t, _, _ := s.tasks.turns.Lookup(ctx, w.ID); t.Signal != nil {
+		toldBefore = t.Signal.Told != nil
+	}
 	if first || toldBefore {
 		t.Fatalf("the unconfirmed send: delivered %v, told %v", first, toldBefore)
 	}
@@ -1524,25 +1371,20 @@ func checkLeaderRetryDelivery(t *testing.T, status string) {
 	f.mu.Unlock()
 	waitFor(t, "the retry to reach the leader", func() bool { return len(deliveredTo(f, "s1")) > 0 })
 	waitFor(t, "the retried turn to be told", func() bool {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return b.doc.Turns[w.ID].Signal.Told != nil
+		t, _, _ := s.tasks.turns.Lookup(ctx, w.ID)
+		return t.Signal != nil && t.Signal.Told != nil
 	})
 
 	var entries []prompts.SuperviseEntry
 	for _, signal := range signals {
 		entry, ok := s.digestEntry(ctx, signal, "")
-		if !ok {
-			t.Fatalf("signal %s has no digest entry", signal.Kind)
-		}
+		failSupervisionIf(t, !ok, "signal %s has no digest entry", signal.Kind)
 		entries = append(entries, entry)
 	}
 	s.supervise.dedupMu.Lock()
 	defer s.supervise.dedupMu.Unlock()
 	remaining, _, rollback, err := s.reserveSupervision(ctx, entries, signals, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	defer rollback()
 	if len(remaining) != 0 {
 		t.Errorf("the retry left %d of %d delivered signals eligible for redelivery", len(remaining), len(signals))
@@ -1566,13 +1408,9 @@ func TestLeaderRestartedOnAnotherComputerIsStillReached(t *testing.T) {
 		}
 	}
 	s.todos.mu.Unlock()
-	if err := s.linkTodoAgentWithSource(ctx, todo.ID, "box2", "s9", "leader", "/code/app", "", "", sourceLeader, ""); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, s.linkTodoAgentWithSource(ctx, todo.ID, "box2", "s9", "leader", "/code/app", "", "", sourceLeader, ""))
 	lead, supervised, ok := s.leaderSupervisor(todoNow(s, w.ID))
-	if !supervised || !ok || lead.MachineID != "box2" || lead.SessionID != "s9" {
-		t.Fatalf("the worker's leader after the leader moved: %+v supervised %v ok %v", lead, supervised, ok)
-	}
+	failSupervisionIf(t, !supervised || !ok || lead.MachineID != "box2" || lead.SessionID != "s9", "the worker's leader after the leader moved: %+v supervised %v ok %v", lead, supervised, ok)
 }
 
 // A task leader on a computer listed in legacy WorkMachines is planned, started, retried, and health-detoured
@@ -1582,20 +1420,14 @@ func TestTaskLeaderAllowsLegacyWorkTrustMachine(t *testing.T) {
 	ctx := context.Background()
 	f.setHello(func(h *Hello) { h.Assistant.WorkMachines = []string{"box"} })
 	res, err := s.toolTaskPlan(ctx, "conv1", leaderPlanArgs("leader"))
-	if err != nil {
-		t.Fatalf("planning a leader on a legacy work-trust computer: %v", err)
-	}
+	failSupervisionIf(t, err != nil, "planning a leader on a legacy work-trust computer: %v", err)
 	id := planIDRe.FindString(res)
 	started, err := s.startPlan(ctx, id, nil, false)
-	if err != nil {
-		t.Fatalf("starting a leader plan on a legacy work-trust computer: %v", err)
-	}
+	failSupervisionIf(t, err != nil, "starting a leader plan on a legacy work-trust computer: %v", err)
 	todo := started.Tasks[0].TodoID
 	waitFor(t, "the first start", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.starts) == 1 })
 	waitFor(t, "its link", func() bool { return len(todoNow(s, todo).Agents) == 1 })
-	if err := s.failTodo(ctx, todo, "did not start"); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, s.failTodo(ctx, todo, "did not start"))
 	if _, err := s.retryTask(ctx, todo); err != nil {
 		t.Fatalf("retrying a leader plan on a legacy work-trust computer: %v", err)
 	}
@@ -1609,13 +1441,9 @@ func TestHealthDetourAllowsLegacyWorkTrustForTaskLeaders(t *testing.T) {
 	failWorkLauncherCheck(s, "server") // box is the only healthy alternative
 	ctx := context.Background()
 	leader := PlanTask{Title: "L", Machine: "l4", Cwd: "~/code/app", Launcher: "work", MachinePolicy: machineFlexible, Role: roleLeader}
-	if !s.healthyPlace(ctx, &leader) || leader.Machine != "box" {
-		t.Fatalf("a task leader was not moved to legacy work-trust computer: %+v", leader)
-	}
+	failSupervisionIf(t, !s.healthyPlace(ctx, &leader) || leader.Machine != "box", "a task leader was not moved to legacy work-trust computer: %+v", leader)
 	ordinary := PlanTask{Title: "O", Machine: "l4", Cwd: "~/code/app", Launcher: "work", MachinePolicy: machineFlexible}
-	if !s.healthyPlace(ctx, &ordinary) || ordinary.Machine != "box" {
-		t.Fatalf("control: an ordinary task is moved as before: %+v", ordinary)
-	}
+	failSupervisionIf(t, !s.healthyPlace(ctx, &ordinary) || ordinary.Machine != "box", "control: an ordinary task is moved as before: %+v", ordinary)
 }
 
 // A plan saved without a permission retries as it is: no permission is required of a writable task.
@@ -1623,29 +1451,19 @@ func TestRetryNeedsNoPermission(t *testing.T) {
 	s, f := newQuietService(t)
 	ctx := context.Background()
 	res, err := s.toolTaskPlan(ctx, "conv1", json.RawMessage(`{"tasks":[{"title":"Fix","permission":"bypassPermissions","prompt":"Fix it","machine":"box","cwd":"/code/app"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	id := planIDRe.FindString(res)
 	started, err := s.startPlan(ctx, id, nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	todo := started.Tasks[0].TodoID
 	waitFor(t, "the first start", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.starts) == 1 })
 	waitFor(t, "its link", func() bool { return len(todoNow(s, todo).Agents) == 1 })
-	if err := s.failTodo(ctx, todo, "did not start"); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, s.failTodo(ctx, todo, "did not start"))
 	// The plan as an older one saved it: a writable task with no permission.
 	p, err := s.loadPlan(ctx, id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	p.Tasks[0].Permission = ""
-	if err := s.savePlan(ctx, p); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, s.savePlan(ctx, p))
 	if _, err := s.retryTask(ctx, todo); err != nil {
 		t.Fatalf("retrying a saved plan with no permission: %v", err)
 	}
@@ -1668,12 +1486,8 @@ func TestNeedsUserFromTaskLeaderIsReviewedByMain(t *testing.T) {
 	_ = json.Unmarshal(leaderPlanArgs("leader"), &in)
 	raw, _ := json.Marshal(in)
 	res, err := s.toolTaskPlan(ctx, "conv1", raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.startPlan(ctx, planIDRe.FindString(res), nil, false); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
+	requireSupervisionOK(t, supervisionEditError(s.startPlan(ctx, planIDRe.FindString(res), nil, false)))
 	waitFor(t, "the leader's link", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	leaderTodo := onlyTodo(s)
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle})
@@ -1686,9 +1500,7 @@ func TestNeedsUserFromTaskLeaderIsReviewedByMain(t *testing.T) {
 		t.Fatalf("needs_user: %+v", r)
 	}
 	waitFor(t, "the decision to reach main", func() bool { return len(f.notices()) == 1 })
-	if n := f.notices()[0]; !strings.Contains(n, "要不要顺手改注册页") {
-		t.Fatalf("main's message:\n%s", n)
-	}
+	requireSupervisionText(t, f.notices()[0], "要不要顺手改注册页", true, "main's message:\n%s")
 	if got := f.noticesTo("lead1"); len(got) != 0 {
 		t.Fatalf("the leader conversation got a second supervision stream: %q", got)
 	}
@@ -1699,14 +1511,14 @@ func TestNeedsUserFromTaskLeaderIsReviewedByMain(t *testing.T) {
 	if res, err := review("conv1", map[string]any{"todo_id": w.ID, "verdict": "rework", "note": "只改登录页"}); err != nil || !strings.Contains(res, "Rework round 1") {
 		t.Fatalf("main's rework: %s %v", res, err)
 	}
-	if cur := todoNow(s, w.ID); cur.Supervision.Supervisor != "box/s1" || cur.Supervision.State != reviewRework {
+	if cur := todoNow(s, w.ID); cur.Supervision.Supervisor != "box/s1" || cur.Supervision.State != todobook.ReviewRework {
 		t.Fatalf("main took the worker over, or its state: %+v", cur.Supervision)
 	}
 	if res, err := review("conv1", map[string]any{"todo_id": w.ID, "verdict": "accepted", "note": "好了",
 		"checks": completeReviewChecks(todoNow(s, w.ID))}); err != nil || !strings.Contains(res, "accepted and closed") {
 		t.Fatalf("main's accepted: %s %v", res, err)
 	}
-	if cur := todoNow(s, w.ID); cur.DoneAt == nil || cur.Supervision.State != reviewAccepted || cur.Supervision.Supervisor != "box/s1" {
+	if cur := todoNow(s, w.ID); cur.DoneAt == nil || cur.Supervision.State != todobook.ReviewAccepted || cur.Supervision.Supervisor != "box/s1" {
 		t.Fatalf("the accepted worker: %+v %+v", cur, cur.Supervision)
 	}
 
@@ -1731,14 +1543,10 @@ func TestPlanTaskStartNeedsNoPermission(t *testing.T) {
 	s, f := newQuietService(t)
 	ctx := context.Background()
 	res, err := s.toolTaskPlan(ctx, "conv1", json.RawMessage(`{"tasks":[{"title":"Fix","permission":"bypassPermissions","prompt":"Fix it","machine":"box","cwd":"/code/app"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	id := planIDRe.FindString(res)
 	started, err := s.startPlan(ctx, id, nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, err)
 	todo := started.Tasks[0].TodoID
 	waitFor(t, "the first start", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.starts) == 1 })
 	waitFor(t, "its link", func() bool { return len(todoNow(s, todo).Agents) == 1 })
@@ -1767,9 +1575,7 @@ func TestRehomedWorkerSurvivesARestart(t *testing.T) {
 	s.rehomeLeaderlessWorkers(ctx)
 	restarted, _ := newQuietServiceOn(t, database)
 	cur := todoNow(restarted, w.ID)
-	if cur.Origin != "conv1" || cur.Supervision == nil || cur.Supervision.Supervisor != "conv1" || cur.DoneAt != nil {
-		t.Fatalf("the rehomed worker after a restart: origin %q %+v", cur.Origin, cur.Supervision)
-	}
+	failSupervisionIf(t, cur.Origin != "conv1" || cur.Supervision == nil || cur.Supervision.Supervisor != "conv1" || cur.DoneAt != nil, "the rehomed worker after a restart: origin %q %+v", cur.Origin, cur.Supervision)
 }
 
 // A leader's workers follow the brief rule (goal for read-only, done_when for writable), while the hub supplies an
@@ -1784,13 +1590,9 @@ func TestLeaderWorkersNeedABrief(t *testing.T) {
 		return s.mcpCall(context.Background(), "box", "s1", "task_plan", raw, false)
 	}
 	res := call(map[string]any{"title": "改登录页", "prompt": "改", "readonly": false, "permission": "bypassPermissions", "done_when": []string{"测试通过"}})
-	if res.IsError {
-		t.Fatalf("a writable worker with criteria and an automatic estimate: %+v", res)
-	}
+	failSupervisionIf(t, res.IsError, "a writable worker with criteria and an automatic estimate: %+v", res)
 	res = call(map[string]any{"title": "查一下", "prompt": "查", "readonly": true, "expect_minutes": 10})
-	if !res.IsError || !strings.Contains(res.Content[0].Text, "goal") {
-		t.Fatalf("a read-only worker without a goal: %+v", res)
-	}
+	failSupervisionIf(t, !res.IsError || !strings.Contains(res.Content[0].Text, "goal"), "a read-only worker without a goal: %+v", res)
 	if res = call(map[string]any{"title": "查一下", "prompt": "查", "readonly": true, "goal": "知道登录页为什么崩", "expect_minutes": 10}); res.IsError {
 		t.Fatalf("a read-only worker with its brief: %+v", res)
 	}
@@ -1811,7 +1613,7 @@ func TestLeaderRetryDeliveredIsNotRedeliveredAfterRestart(t *testing.T) {
 	f.setSessions("box",
 		proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle},
 		proto.Session{SessionID: worker, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
-	s.taskWorking(ctx, "box", worker, startRow{})
+	s.taskWorking(ctx, "box", worker, turns.StartRow{})
 	f.mu.Lock()
 	f.failSend = &rpc.Error{Code: "peer_unconfirmed", Message: "not taken", Data: json.RawMessage(`{"delivered":"unknown"}`)}
 	f.mu.Unlock()
@@ -1828,7 +1630,7 @@ func TestLeaderRetryDeliveredIsNotRedeliveredAfterRestart(t *testing.T) {
 	f.mu.Unlock()
 	waitFor(t, "the retry to reach the leader", func() bool { return len(deliveredTo(f, "s1")) > 0 })
 	waitFor(t, "the retried turn to be told", func() bool {
-		turn, ok := s.turnOf(ctx, w.ID)
+		turn, ok, _ := s.tasks.turns.Lookup(ctx, w.ID)
 		return ok && turn.Signal != nil && turn.Signal.Told != nil
 	})
 
@@ -1860,9 +1662,7 @@ func TestLeaderRetryDeliveredIsNotRedeliveredAfterRestart(t *testing.T) {
 		restarted.sendDigest(ctx)
 	}
 	for _, m := range deliveredTo(hub, "s1") {
-		if strings.Contains(m, w.ID) {
-			t.Fatalf("the review the leader took on a retry was delivered again after a restart:\n%s", m)
-		}
+		failSupervisionIf(t, strings.Contains(m, w.ID), "the review the leader took on a retry was delivered again after a restart:\n%s", m)
 	}
 }
 
@@ -1877,9 +1677,7 @@ func TestTaskLeaderProposesFindingDropToSupervisor(t *testing.T) {
 			"options": []DecisionOption{{Label: "保留", LeadsTo: "继续排查"}, {Label: "放弃", LeadsTo: "停止排查", DropsFindings: []string{id}}},
 		}), false)
 	}
-	if !review("missing").IsError {
-		t.Fatal("leader proposed unknown finding")
-	}
+	failSupervisionIf(t, !review("missing").IsError, "leader proposed unknown finding")
 	if res := review("logs"); res.IsError {
 		t.Fatalf("leader review: %+v", res)
 	}

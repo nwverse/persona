@@ -1,12 +1,13 @@
 package store
 
 import (
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/nwverse/persona-extensions/pluginkit"
 )
 
 // isRect reports whether v is [x, y, w, h]: four numbers (not bools).
@@ -73,16 +74,32 @@ func normalizeRects(doc map[string]any) map[string]any {
 	return out
 }
 
-var rectsNameKeys = map[string]bool{"id": true, "label": true, "name": true}
 var rectsSkipSections = map[string]bool{"expressions": true, "idle": true, "listen": true}
+var rectsEyePartPathRe = regexp.MustCompile(`(?:^|\.)eyes(?:\[\d+\])?$`)
+var rectsVariantPathRe = regexp.MustCompile(`^variants\[\d+\]$`)
+
+// rectsMetadataKey reports whether key at path is a document label rather
+// than a file reference. Only the known metadata positions are excluded: a
+// state, shape or overlay named "name", "id" or "label" still names a file.
+func rectsMetadataKey(path, key string) bool {
+	switch key {
+	case "id", "label":
+		return path == "" || rectsVariantPathRe.MatchString(path)
+	case "name":
+		return rectsEyePartPathRe.MatchString(path)
+	}
+	return false
+}
 
 // rectsRefs yields (field path, string) for every string that can name a
-// file in a rects document (labels, ids and names excluded).
+// file in a rects document. Labels, ids and eye-part names are excluded, and
+// so are extension keys ("_" or "x-"), which the importer ignores.
 func rectsRefs(doc any, path string, yield func(field, value string)) {
 	switch d := doc.(type) {
 	case map[string]any:
 		for k, v := range d {
-			if !strings.HasPrefix(k, "?") && (rectsNameKeys[k] || (path == "" && rectsSkipSections[k])) {
+			if strings.HasPrefix(k, "?") || strings.HasPrefix(k, "_") || strings.HasPrefix(k, "x-") ||
+				rectsMetadataKey(path, k) || (path == "" && rectsSkipSections[k]) {
 				continue
 			}
 			child := k
@@ -94,6 +111,37 @@ func rectsRefs(doc any, path string, yield func(field, value string)) {
 	case []any:
 		for i, v := range d {
 			rectsRefs(v, path+"["+strconv.Itoa(i)+"]", yield)
+		}
+	case string:
+		yield(path, d)
+	}
+}
+
+var packSkipSections = map[string]bool{
+	"format": true, "version": true, "size": true, "background": true,
+	"expressions": true, "idle": true, "listen": true, "poster": true,
+}
+
+// packRefs yields (field path, string) for every string in a pack.json that
+// can name a file. Labels, ids, eye-part names, metadata sections and
+// extension keys are skipped.
+func packRefs(doc any, path string, yield func(field, value string)) {
+	switch d := doc.(type) {
+	case map[string]any:
+		for k, v := range d {
+			if strings.HasPrefix(k, "?") || strings.HasPrefix(k, "_") || strings.HasPrefix(k, "x-") ||
+				rectsMetadataKey(path, k) || (path == "" && packSkipSections[k]) {
+				continue
+			}
+			child := k
+			if path != "" {
+				child = path + "." + k
+			}
+			packRefs(v, child, yield)
+		}
+	case []any:
+		for i, v := range d {
+			packRefs(v, path+"["+strconv.Itoa(i)+"]", yield)
 		}
 	case string:
 		yield(path, d)
@@ -187,10 +235,24 @@ func unsafeRef(value string, dirs []string, top string) bool {
 			return true
 		}
 	}
+	// Anchor root and candidate paths absolutely: with a relative dataDir the
+	// caller's dirs/top are relative too, and ResolveUnder would otherwise join
+	// a relative candidate beneath root a second time and check a path that is
+	// not the one actually read.
+	absTop, err := filepath.Abs(top)
+	if err != nil {
+		return true
+	}
 	for _, d := range dirs {
 		full := filepath.Clean(filepath.Join(d, filepath.FromSlash(value)))
-		rel, err := filepath.Rel(top, full)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		absFull, err := filepath.Abs(full)
+		if err != nil {
+			return true
+		}
+		// ResolveUnder checks both the lexical location and symlink escapes;
+		// the segment and backslash rejection above stays as the caller's
+		// stricter policy.
+		if _, err := pluginkit.ResolveUnder(absTop, absFull); err != nil {
 			return true
 		}
 	}
@@ -212,13 +274,14 @@ func referencedImages(root string, refs [][2]string, prefix string) []imgInfo {
 			continue
 		}
 		seen[value] = true
-		full := filepath.Join(top, filepath.FromSlash(value))
-		real, err := filepath.EvalSymlinks(full)
+		// JoinUnder confines the reference and rejects symlinks that leave the
+		// root; the returned path is lexical, so resolve it for pngInfo.
+		full, err := pluginkit.JoinUnder(top, value)
 		if err != nil {
 			continue
 		}
-		rel, err := filepath.Rel(top, real)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		real, err := filepath.EvalSymlinks(full)
+		if err != nil {
 			continue
 		}
 		w, h, depth, ok := pngInfo(real)

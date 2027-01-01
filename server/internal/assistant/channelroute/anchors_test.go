@@ -131,3 +131,63 @@ func TestChannelReplyLegacyRoutingKeyIsNotATopic(t *testing.T) {
 		t.Fatal("legacy command key allowed an ambiguous reply")
 	}
 }
+
+func TestChannelAnchorPrivatePersistenceAndLegacyDefault(t *testing.T) {
+	privateAnchor := assistantwire.ChannelAnchor{
+		Contribution: "chat",
+		ChatID:       "dm-1",
+		ReplyTo:      "m1",
+		Private:      true,
+		Sequence:     1,
+	}
+	raw, err := json.Marshal(Anchors(nil).With("machine", "session", privateAnchor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored Anchors
+	if err := json.Unmarshal(raw, &restored); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := restored.Resolve("machine", "session", "")
+	if !ok || got != privateAnchor || !got.Private {
+		t.Fatalf("restored private anchor = %+v, ok=%v; want %+v", got, ok, privateAnchor)
+	}
+
+	var legacy Anchors
+	if err := json.Unmarshal([]byte(`{"machine/session":{"contribution":"chat","reply_to":"old","sequence":1}}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	legacyAnchor, ok := legacy.Resolve("machine", "session", "")
+	if !ok || legacyAnchor.Private {
+		t.Fatalf("legacy anchor must default to Private=false (fail-closed): %+v, ok=%v", legacyAnchor, ok)
+	}
+}
+
+func TestConversationForRootMatchesCurrentAndPreviousAnchors(t *testing.T) {
+	anchors := Anchors(nil).With("machine", "session-a", assistantwire.ChannelAnchor{
+		Contribution: "chat", ChatID: "dm-1", ReplyTo: "root-1", Sequence: 1,
+	}).With("machine", "session-b", assistantwire.ChannelAnchor{
+		Contribution: "chat", ChatID: "group-1", ReplyTo: "root-2", Sequence: 2,
+	})
+	// A newer destination on the same conversation moves root-1 into Previous.
+	anchors = anchors.With("machine", "session-a", assistantwire.ChannelAnchor{
+		Contribution: "chat", ChatID: "dm-1", ReplyTo: "later", Sequence: 3,
+	})
+
+	machine, session, ok := anchors.ConversationForRoot("chat", "dm-1", "root-1")
+	if !ok || machine != "machine" || session != "session-a" {
+		t.Fatalf("previous anchor resolved to %q/%q %v", machine, session, ok)
+	}
+	if _, _, ok := anchors.ConversationForRoot("chat", "dm-1", "missing"); ok {
+		t.Fatal("unknown root matched")
+	}
+	if _, _, ok := anchors.ConversationForRoot("chat", "dm-2", "root-1"); ok {
+		t.Fatal("another chat matched")
+	}
+	if _, _, ok := anchors.ConversationForRoot("other", "dm-1", "root-1"); ok {
+		t.Fatal("another contribution matched")
+	}
+	if _, _, ok := anchors.ConversationForRoot("", "dm-1", "root-1"); ok {
+		t.Fatal("empty contribution matched")
+	}
+}

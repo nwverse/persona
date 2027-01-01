@@ -3,61 +3,27 @@ package hub
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/netip"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
-	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/link"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func init() {
-	handleBus(bus.MethodCredentialRevoked, (*Hub).busCredentialRevoked)
-}
-
-// busCredentialRevoked checks durable credential state for a manager about to deliver a queued message.
-func (h *Hub) busCredentialRevoked(ctx context.Context, c *busConn, raw json.RawMessage) (any, error) {
-	if c.ident.Role != bus.RoleManager {
-		return nil, &rpc.Error{Code: "forbidden", Message: "only managers can check device credentials"}
-	}
-	var p bus.DeviceCredential
-	if err := json.Unmarshal(raw, &p); err != nil || p.ID == "" {
-		return nil, &rpc.Error{Code: "bad_request", Message: "credential_id is required"}
-	}
-	if h.isDeviceRevoked(p.ID) {
-		return bus.CredentialStatus{Revoked: true}, nil
-	}
-	if h.store == nil {
-		return nil, errors.New("no database")
-	}
-	tokens, err := h.store.DeviceTokens(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, token := range tokens {
-		if token.ID == p.ID {
-			expired := token.ExpiresAt != nil && !time.Now().Before(*token.ExpiresAt)
-			return bus.CredentialStatus{Revoked: token.RevokedAt != nil || expired}, nil
-		}
-	}
-	return bus.CredentialStatus{Revoked: true}, nil
+	handleBus(bus.MethodCredentialRevoked, func(h *Hub, ctx context.Context, c *busConn, raw json.RawMessage) (any, error) {
+		return h.devtok.devices.CredentialRevokedRPC(ctx, c.ident.Role == bus.RoleManager, raw, h.store)
+	})
 }
 
 // One credential per device (docs/protocol/protocol.md "Authentication"). The pairing token in hub.json still opens everything (the CLI,
@@ -66,17 +32,20 @@ func (h *Hub) busCredentialRevoked(ctx context.Context, c *busConn, raw json.Raw
 // watch app does (answerReads, answerWrites) and nothing else.
 
 const (
-	roleFull     = "full"
-	roleScoped   = "scoped"
-	roleAnswer   = "answer"
-	roleReadOnly = "readonly"
+	roleFull     = httpauth.RoleFull
+	roleScoped   = httpauth.RoleScoped
+	roleAnswer   = httpauth.RoleAnswer
+	roleReadOnly = httpauth.RoleReadOnly
 	// tokenKindReadOnly is the persisted device_tokens.kind for temporary read-only verification credentials.
-	tokenKindReadOnly = "readonly"
+	tokenKindReadOnly = httpauth.TokenKindReadOnly
 	// roleLink is a persona-link credential (link.go): it opens its machine's link and nothing else.
-	roleLink = "link"
+	roleLink = httpauth.RoleLink
 	// roleLinkPair is a pairing code made for one machine's persona-link (`personad hub pair --machine`): all it can
 	// do is become that credential.
-	roleLinkPair = "link_pair"
+	roleLinkPair = httpauth.RoleLinkPair
+
+	// codeTokenStoreUnavailable is the stable 503 code for an unanswered token-store lookup.
+	codeTokenStoreUnavailable = httpauth.CodeTokenStoreUnavailable
 )
 
 // principal is who a request comes from. Only the master token has an empty ID.
@@ -85,7 +54,7 @@ type principal struct {
 	ID          string
 	Name        string
 	Role        string
-	Kind        string // persisted enrollment kind; diagnostic fallback only
+	Kind        string // persisted enrollment kind; diagnostic fallback
 	PairHash    string
 	PairExpires time.Time
 	ExpiresAt   time.Time // non-zero for expiring device credentials (e.g. roleReadOnly)
@@ -124,14 +93,12 @@ func principalOf(ctx context.Context) principal {
 	return principal{Role: roleFull} // handlers called directly (tests)
 }
 
-// devTokens caches token lookups so an app's burst of requests is one query.
+// devTokens holds the per-hub link-prefix cache and the credential cache/revocation owner.
 type devTokens struct {
-	mu         sync.Mutex
-	cache      map[string]cachedToken // token hash -> lookup
-	touched    map[string]time.Time   // device id -> last_seen written
-	revokedIDs map[string]time.Time   // device id -> revocation; fences in-flight lookups and upgrades
-	failures   authLimiter
-	vpnLocal   func(netip.Addr) bool // nil uses the OS interface list
+	devices  httpauth.Credentials
+	mu       sync.Mutex // linkCache/linkCached only (ingress.go/onLinkIPv6)
+	failures authLimiter
+	vpnLocal func(netip.Addr) bool // nil uses the OS interface list
 	// onLink lists the IPv6 prefixes on this machine's interfaces (ingress.go); nil reads the OS interface list.
 	onLink     func() []netip.Prefix
 	linkCache  []netip.Prefix
@@ -146,33 +113,7 @@ type devTokens struct {
 	// others a blocked source may still have the center check.
 	vouched       vouchedTokens
 	blockedChecks authLimiter
-}
-
-type cachedToken struct {
-	p    *principal // nil: no such token
-	at   time.Time
-	used time.Time
-}
-
-const tokenCacheFor = 30 * time.Second
-
-const tokenRevokedFor = 5 * time.Minute
-
-// codeTokenStoreUnavailable (503): the token store did not answer, so there is no verdict on the token: not counted,
-// and not a 401, which apps read as their credential being revoked.
-const codeTokenStoreUnavailable = "token_store_unavailable"
-
-// isRevoked requires t.mu. The database remains the authority after this window.
-func (t *devTokens) isRevoked(id string) bool {
-	at, ok := t.revokedIDs[id]
-	return id != "" && ok && time.Since(at) < tokenRevokedFor
-}
-
-func (h *Hub) isDeviceRevoked(id string) bool {
-	t := &h.devtok
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.isRevoked(id)
+	probes        httpauth.ProbeSessions
 }
 
 func hashToken(tok string) string {
@@ -180,223 +121,51 @@ func hashToken(tok string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// authenticate maps a bearer token to its principal; ok false for an unknown or revoked one, and for one the token
-// store could not look up.
-func (h *Hub) authenticate(ctx context.Context, tok string) (principal, bool) {
-	p, ok, _ := h.lookupToken(ctx, tok)
-	return p, ok
+func principalFromIdentity(p httpauth.Principal) principal {
+	return principal{
+		ID: p.ID, Name: p.Name, Role: p.Role, Kind: p.Kind, PairHash: p.PairHash,
+		PairExpires: p.PairExpires, ExpiresAt: p.ExpiresAt, Machine: p.Machine, Scopes: p.Scopes,
+		registeredDevice: p.RegisteredDevice, pairRedeemed: p.PairRedeemed,
+	}
 }
 
-// lookupToken is authenticate with the reason a token is not accepted: err is set when the token store did not answer,
-// which says nothing of the token, so the caller must not treat it as revoked (#3217).
-func (h *Hub) lookupToken(ctx context.Context, tok string) (principal, bool, error) {
-	if tok == "" {
-		return principal{}, false, nil
+// credentialLookupDeps binds the package-owned authentication flow to the Hub's other credential authorities.
+func (h *Hub) credentialLookupDeps() httpauth.LookupDeps[principal] {
+	masterToken, cacheLimit := "", 0
+	if h.cfg != nil {
+		masterToken, cacheLimit = h.cfg.Token, h.cfg.Security.cacheEntries()
 	}
-	if subtle.ConstantTimeCompare([]byte(tok), []byte(h.cfg.Token)) == 1 {
-		return principal{Role: roleFull}, true, nil
-	}
-	if strings.HasPrefix(tok, extTokenPrefix) { // the manager made it and says whose it is (extensions_link.go)
-		p, ok, _, _, _ := h.authorizeExtension(ctx, tok, nil)
-		return p, ok, nil
-	}
-	if httpauth.IsPTCToken(tok) { // project to-do credential: its owning manager decides
-		return h.authorizeProjectTodo(ctx, tok)
-	}
-	if strings.HasPrefix(tok, viewLinkPrefix) { // short-lived read-only view link (view_links.go)
-		p, ok := h.lookupViewLink(tok)
-		return p, ok, nil
-	}
-	if h.store == nil {
-		if strings.HasPrefix(tok, "jd_") || strings.HasPrefix(tok, "jp_") || strings.HasPrefix(tok, "jx_") {
-			return principal{}, false, errors.New("token store unavailable")
-		}
-		return principal{}, false, nil
-	}
-	if strings.HasPrefix(tok, "jx_") { // a code pairing another hub (peer_pair.go)
-		if fp, ok := h.peerComponent().PeerPairPrincipal(ctx, tok); ok {
-			return principal{ID: fp.ID, Name: fp.Name, Role: fp.Role, Kind: fp.Kind, PairHash: fp.PairHash, Machine: fp.Machine}, true, nil
-		}
-		return principal{}, false, nil
-	}
-	hash := hashToken(tok)
-	if strings.HasPrefix(tok, "jp_") {
-		pt, err := h.store.PairTokenByHash(ctx, hash)
-		if err != nil {
-			return principal{}, false, err
-		}
-		if pt == nil {
-			return principal{}, false, nil
-		}
-		// Revoking the paired device expires this row, ending its redemption grace too.
-		until := pairExpires(pt)
-		if !time.Now().Before(until) {
-			return principal{}, false, nil
-		}
-		role := roleFull
-		if pt.MachineID != "" {
-			role = roleLinkPair
-		}
-		return principal{ID: "pair_" + hash, Role: role, PairHash: hash, PairExpires: until, Machine: pt.MachineID, pairRedeemed: pt.UsedAt != nil}, true, nil
-	}
-	t := &h.devtok
-	t.mu.Lock()
-	c, hit := t.cache[hash]
-	if hit {
-		c.used = time.Now()
-		t.cache[hash] = c
-	}
-	t.mu.Unlock()
-	if !hit || time.Since(c.at) > tokenCacheFor {
-		dt, err := h.store.DeviceTokenByHash(ctx, hash)
-		if err != nil {
-			return principal{}, false, err
-		}
-		c = cachedToken{at: time.Now(), used: time.Now()}
-		if dt != nil {
-			var expiresAt time.Time
-			if dt.ExpiresAt != nil {
-				expiresAt = *dt.ExpiresAt
+	return httpauth.LookupDeps[principal]{
+		Store: h.store, MasterToken: masterToken, CacheLimit: cacheLimit, Now: time.Now,
+		HashToken:    hashToken,
+		FromIdentity: principalFromIdentity,
+		AuthorizeExtension: func(ctx context.Context, tok string) (principal, bool) {
+			p, ok, _, _, _ := h.authorizeExtension(ctx, tok, nil)
+			return p, ok
+		},
+		AuthorizeProjectTodo: h.authorizeProjectTodo,
+		LookupViewLink:       h.lookupViewLink,
+		PeerPairPrincipal: func(ctx context.Context, tok string) (principal, bool) {
+			fp, ok := h.peerComponent().PeerPairPrincipal(ctx, tok)
+			if !ok {
+				return principal{}, false
 			}
-			// Fail closed: read-only sessions require a non-null expiry, and expired credentials are never accepted.
-			if (dt.Role != roleReadOnly || !expiresAt.IsZero()) && (expiresAt.IsZero() || time.Now().Before(expiresAt)) {
-				c.p = &principal{ID: dt.ID, registeredDevice: true, Name: dt.Name, Role: dt.Role, Kind: dt.Kind, Machine: dt.MachineID, Scopes: dt.Scopes, ExpiresAt: expiresAt}
-			}
-		}
-		t.mu.Lock()
-		if c.p != nil && t.isRevoked(c.p.ID) {
-			t.mu.Unlock()
-			return principal{}, false, nil
-		}
-		if t.cache == nil {
-			t.cache, t.touched = map[string]cachedToken{}, map[string]time.Time{}
-		}
-		if len(t.cache) >= h.cfg.Security.cacheEntries() {
-			oldestKey := ""
-			var oldest time.Time
-			for key, entry := range t.cache {
-				if time.Since(entry.at) > tokenCacheFor {
-					delete(t.cache, key)
-				} else if oldestKey == "" || entry.used.Before(oldest) {
-					oldestKey, oldest = key, entry.used
-				}
-			}
-			if len(t.cache) >= h.cfg.Security.cacheEntries() {
-				delete(t.cache, oldestKey)
-			}
-		}
-		t.cache[hash] = c
-		t.mu.Unlock()
+			return principal{ID: fp.ID, Name: fp.Name, Role: fp.Role, Kind: fp.Kind, PairHash: fp.PairHash, Machine: fp.Machine}, true
+		},
 	}
-	if c.p == nil {
-		return principal{}, false, nil
-	}
-	// Secondary TTL validation on every lookup (including 30s cache hits) eliminates any post-expiry window.
-	if (c.p.Role == roleReadOnly && c.p.ExpiresAt.IsZero()) || (!c.p.ExpiresAt.IsZero() && !time.Now().Before(c.p.ExpiresAt)) {
-		t.mu.Lock()
-		delete(t.cache, hash)
-		t.mu.Unlock()
-		return principal{}, false, nil
-	}
-	t.mu.Lock()
-	// A cache hit may have been copied just before revoked cleared it.
-	revoked := t.isRevoked(c.p.ID)
-	t.mu.Unlock()
-	if revoked {
-		return principal{}, false, nil
-	}
-	return *c.p, true, nil
 }
 
 func (h *Hub) touchDeviceToken(id string) {
-	store, tokens := h.store, &h.devtok
+	store := h.store
 	if store == nil || !h.quiesce.begin() {
 		return
 	}
-	tokens.mu.Lock()
-	if tokens.isRevoked(id) || time.Since(tokens.touched[id]) <= 5*time.Minute {
-		tokens.mu.Unlock()
-		h.quiesce.end()
-		return
-	}
-	if tokens.touched == nil {
-		tokens.touched = map[string]time.Time{}
-	}
-	if len(tokens.touched) >= h.cfg.Security.cacheEntries() {
-		for key, at := range tokens.touched {
-			if time.Since(at) >= 5*time.Minute {
-				delete(tokens.touched, key)
-			}
-		}
-		if len(tokens.touched) >= h.cfg.Security.cacheEntries() {
-			for key := range tokens.touched {
-				delete(tokens.touched, key)
-				break
-			}
-		}
-	}
-	tokens.touched[id] = time.Now()
-	tokens.mu.Unlock()
-	go func() {
-		defer h.quiesce.end()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = store.TouchDeviceToken(ctx, id)
-	}()
-}
-
-// answerKey is a key the watch can press on a screen card it could not read: a menu's number, Esc, Return.
-var answerKey = lazyre.New(`^([1-9]|esc|enter)$`)
-
-func allowed(p principal, method, path string) bool {
-	switch p.Role {
-	case roleFull:
-		return true
-	case roleLink:
-		return method == http.MethodGet && (path == link.Path || path == link.StreamPath)
-	case roleLinkPair:
-		return method == http.MethodPost && path == "/api/v1/auth/tokens"
-	case rolePeer:
-		return method == http.MethodGet && path == peerPath
-	case rolePeerPair:
-		return method == http.MethodPost && path == peerPairPath
-	case roleAnswer:
-		return httpauth.AnswerAllowed(method, path)
-	}
-	return false
-}
-
-// answerMayResolve is what an answer-only device may say to a card: pick an answer, say yes or no and why. Typing into a
-// terminal, pressing more than a menu's key, filling in a card's fields and making a tool's approval stand (always) are
-// for a full device. A screen card's own "don't ask again" is one of its options, and the watch shows it.
-func answerMayResolve(r proto.Resolution) bool {
-	if r.Text != "" || r.EditedText != "" || r.EditedFrom != "" || len(r.PreKeys) > 0 || r.Always || r.AlwaysAllow != nil || r.Message != "" || len(r.Values) > 0 || r.Action != "" || len(r.Content) > 0 {
-		return false
-	}
-	return len(r.Keys) == 0 || len(r.Keys) == 1 && answerKey.MatchString(r.Keys[0])
-}
-
-// picksFreeText: the answer picks a screen card's free-text field ("Type something", screen.KindTypeSomething), alone
-// or among a multi-select's options. That field takes the text the answer brings, and an answer-only device brings
-// none: the node would open the field and press enter on nothing (#1185). Checked before the card is claimed, so a
-// refused answer leaves it pending.
-func (h *Hub) picksFreeText(id string, r proto.Resolution) bool {
-	ix, ok := h.pendingInteraction(id) // as the manager told it (fleet_link.go)
-	if !ok || ix.Dialog == nil {
-		return false
-	}
-	d := ix.Dialog
-	for _, k := range append([]string{r.Option}, r.Options...) {
-		if o := d.Option(k); k != "" && o != nil && o.Kind == screen.KindTypeSomething {
-			return true
-		}
-	}
-	return false
+	h.devtok.devices.Touch(store, id, h.cfg.Security.cacheEntries(), h.quiesce.end)
 }
 
 // tokenRoutes mounts the device-token and URL-sign endpoints through hub/httpauth, which owns registration,
 // request parsing/validation, typed wire records and error mapping (H11, #34788). The root keeps the Hub state
-// and supplies the narrow adapters below; the credential core (principal, lookup, revocation) stays in this file.
+// and supplies narrow host adapters; credential decisions and revocation live in httpauth.
 func (h *Hub) tokenRoutes(api *http.ServeMux) {
 	httpauth.RegisterTokenRoutes(api, h.tokenDeps())
 }
@@ -407,11 +176,7 @@ func (h *Hub) tokenDeps() httpauth.TokenDeps {
 		Principal: func(r *http.Request) httpauth.Principal {
 			p := principalOf(r.Context())
 			return httpauth.Principal{
-				ID:           p.ID,
-				Role:         p.Role,
-				PairHash:     p.PairHash,
-				PairRedeemed: p.pairRedeemed,
-				Machine:      p.Machine,
+				ID: p.ID, Role: p.Role, PairHash: p.PairHash, PairRedeemed: p.pairRedeemed, Machine: p.Machine,
 			}
 		},
 		HashToken:      hashToken,
@@ -432,108 +197,42 @@ func (h *Hub) tokenDeps() httpauth.TokenDeps {
 		DefaultName: func(kind, machine string) string {
 			name := map[string]string{"phone": "iPhone", "watch": "Apple Watch"}[kind]
 			if kind == "link" {
-				name = h.knownEntry(machine).Name + " 的 Persona Link"
+				if mc := h.knownEntry(machine); mc != nil {
+					name = mc.Name + " 的 Persona Link"
+				}
 			}
 			if name == "" {
 				name = "设备"
 			}
 			return name
 		},
-		AuthFailure:      h.authFailure,
-		SecurityError:    h.securityError,
-		ReplaceToken:     h.replaceDeviceToken,
-		RevokeOtherLink:  h.revokeOtherLinkTokens,
+		AuthFailure:   h.authFailure,
+		SecurityError: h.securityError,
+		ReplaceToken: func(ctx context.Context, newID, kind, old string) string {
+			return h.devtok.devices.ReplaceDeviceToken(ctx, h.revocationDeps(), newID, kind, old)
+		},
+		RevokeOtherLink: func(ctx context.Context, machine, keepID string) {
+			h.devtok.devices.RevokeOtherLinkTokens(ctx, h.revocationDeps(), machine, keepID)
+		},
 		MachineAudit:     h.machineAudit,
 		NameAfterSystem:  h.nameAfterSystem,
 		MachinePending:   h.machinePending,
 		NotifyJoining:    h.notifyComputerJoining,
 		NotifyPairing:    h.notifyPairing,
 		RecoverySelfList: func(r *http.Request) bool { return compat.RecoverySelfList(r.Context()) },
-		PushRoutes:       func() map[string]pushRoute { return h.push.routesByCredential() },
+		PushRoutes:       func() map[string]push.Route { return h.push.RoutesByCredential() },
 		PhonePrimary:     h.phonePrimaryView,
 		Online:           h.onlineCredentials,
-		Revoked:          h.revoked,
-		SendRevocations:  func() { h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView())) },
-		SignedURL:        func(r *http.Request) bool { return signedURLOf(r.Context()) },
+		Revoked: func(id string) {
+			h.devtok.devices.RevokeCredential(id, h.revocationDeps())
+		},
+		SendRevocations: func() { h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView())) },
+		SignedURL:       func(r *http.Request) bool { return signedURLOf(r.Context()) },
 		SignURL: func(ctx context.Context, raw string, now time.Time) (string, time.Time, error) {
 			return h.signURLForPrincipal(principalOf(ctx), requestClientOf(ctx), raw, now)
 		},
 		ForbiddenSignErr: errURLSignForbidden,
 		Logf:             h.logf,
-	}
-}
-
-func replaceableKind(kind string) bool {
-	return kind == "web" || kind == "phone" || kind == "watch"
-}
-
-// revokeSameKindToken revokes a live credential only when it has the same replaceable kind (web, phone or watch), so a
-// client signing in again can retire its earlier credential without touching another kind or a computer's link.
-func (h *Hub) revokeSameKindToken(ctx context.Context, id, kind string) (bool, error) {
-	if !replaceableKind(kind) {
-		return false, nil
-	}
-	list, err := h.store.DeviceTokens(ctx)
-	if err != nil {
-		return false, err
-	}
-	i := slices.IndexFunc(list, func(t db.DeviceToken) bool { return t.ID == id })
-	if i < 0 || list[i].Kind != kind || list[i].RevokedAt != nil {
-		return false, nil
-	}
-	return h.store.RevokeDeviceToken(ctx, id)
-}
-
-func (h *Hub) replaceDeviceToken(ctx context.Context, newID, kind, rawOld string) string {
-	old := strings.TrimSpace(rawOld)
-	if !replaceableKind(kind) || old == "" || old == newID {
-		return ""
-	}
-	if ok, err := h.revokeSameKindToken(ctx, old, kind); err != nil {
-		h.logf("device token %s: replacing %s: %v", newID, old, err)
-		return ""
-	} else if ok {
-		h.revoked(old)
-		h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView()))
-		h.logf("device token %s replaces %s", newID, old)
-		return old
-	}
-	return ""
-}
-
-// revokeOtherLinkTokens revokes earlier live Persona Link credentials bound to the same machine_id so re-pairing a
-// computer does not leave stale link rows behind (#15634). It does not run while a link switch is under way so
-// rollback revokes only the switch's own credential.
-func (h *Hub) revokeOtherLinkTokens(ctx context.Context, machine, keepID string) {
-	if machine == "" || h.store == nil {
-		return
-	}
-	if busy, err := h.linkSwitchUnderWay(ctx, machine); err != nil || busy {
-		if err != nil {
-			h.logf("device token %s: checking link switch for %s: %v", keepID, machine, err)
-		}
-		return
-	}
-	list, err := h.store.DeviceTokens(ctx)
-	if err != nil {
-		h.logf("device token %s: listing link tokens for %s: %v", keepID, machine, err)
-		return
-	}
-	revokedAny := false
-	for _, t := range list {
-		if t.Kind != "link" || t.MachineID != machine || t.ID == keepID || t.RevokedAt != nil {
-			continue
-		}
-		if ok, err := h.store.RevokeDeviceToken(ctx, t.ID); err != nil {
-			h.logf("device token %s: revoking superseded link %s: %v", keepID, t.ID, err)
-		} else if ok {
-			h.revoked(t.ID)
-			revokedAny = true
-			h.logf("device token %s replaces link %s for machine %s", keepID, t.ID, machine)
-		}
-	}
-	if revokedAny {
-		h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView()))
 	}
 }
 
@@ -562,79 +261,66 @@ func (h *Hub) onlineCredentials() []string {
 	return out
 }
 
-// forgetUnknownTokens drops the cached "no such token" answers for these token hashes, once the tokens exist here.
-func (h *Hub) forgetUnknownTokens(hashes []string) {
-	t := &h.devtok
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for _, hash := range hashes {
-		if c, ok := t.cache[hash]; ok && c.p == nil {
-			delete(t.cache, hash)
-		}
-	}
-}
-
-// revoked forgets a device's cached lookups, closes its live connections (what it relays to the manager too), stops
-// its pushes and tells managers to fail its queued messages.
-func (h *Hub) revoked(id string) {
-	t := &h.devtok
-	t.mu.Lock()
-	now := time.Now()
-	if t.revokedIDs == nil {
-		t.revokedIDs = map[string]time.Time{}
-	}
-	// Prune expired records on revocation, never evicting a recent revocation for capacity.
-	for deviceID, at := range t.revokedIDs {
-		if now.Sub(at) >= tokenRevokedFor {
-			delete(t.revokedIDs, deviceID)
-		}
-	}
-	t.revokedIDs[id] = now
-	for k, c := range t.cache {
-		if c.p != nil && c.p.ID == id {
-			delete(t.cache, k)
-		}
-	}
-	// Registration holds h.mu while checking t.mu; release t.mu before taking h.mu.
-	t.mu.Unlock()
-	h.invalidateSignedDevice(id)
-	h.forgetPeerAuthDevice(id)
-	h.previewDeviceRevoked(id)
-	go func() {
-		_ = h.notifyManagers(bus.EventCredentialRevoked, bus.DeviceCredential{ID: id})
-	}()
-	h.mu.Lock()
-	for deviceID, r := range h.phoneTools {
-		if deviceID == id || r.CredentialID == id {
-			delete(h.phoneTools, deviceID)
-			delete(h.wokeAt, deviceID)
-		}
-	}
-	delete(h.clientOS, id)
-	delete(h.rings.devices, id) // its kept notify events (notifyring.go)
-	var gone []*client
-	for c := range h.clients {
-		if c.device == id {
-			c.phone = false
-			gone = append(gone, c)
-		}
-	}
-	h.mu.Unlock()
-	h.wakePhoneWrites() // writes queued for a primary device that was this one may go to another now (phone_primary.go)
-	for _, c := range gone {
-		h.stopClientTerminalOutputs(c)
-		c.conn.CloseNow()
-	}
-	links := h.closeLinks(id) + h.peerComponent().ClosePeerLinksOf(id)
-	// Its extension calls, port forwards, live screens and previews (extension_calls.go).
-	links += h.dropRelayed(id)
-	if hub := h.peerComponent().PeerForCredential(id); hub != "" { // a peer's credential: that pairing ends
-		go func() {
-			if _, err := h.unpairPeer(context.Background(), hub, true); err != nil {
-				h.logf("mesh: unpair after revoking %s: %v", id, err)
+// revocationDeps adapts the credential-owned revocation sequence to Hub state. Detach runs under h.mu and only
+// removes registrations; the returned closure closes collected client connections after h.mu is released.
+func (h *Hub) revocationDeps() httpauth.RevocationDeps {
+	return httpauth.RevocationDeps{
+		Store:                    h.store,
+		Logf:                     h.logf,
+		LinkSwitchUnderWay:       h.linkSwitchUnderWay,
+		SendRevocations:          func() { h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView())) },
+		InvalidateSignedDevice:   h.invalidateSignedDevice,
+		RevokeFederationIdentity: func(id string) { h.peerComponent().RevokeIdentity(id) },
+		PreviewDeviceRevoked:     h.previewDeviceRevoked,
+		NotifyManagers: func(id string) {
+			go func() {
+				_ = h.notifyManagers(bus.EventCredentialRevoked, bus.DeviceCredential{ID: id})
+			}()
+		},
+		Detach: func(id string) (func(), int) {
+			h.mu.Lock()
+			for deviceID, r := range h.phoneTools {
+				if deviceID == id || r.CredentialID == id {
+					delete(h.phoneTools, deviceID)
+					delete(h.wokeAt, deviceID)
+				}
 			}
-		}()
+			delete(h.clientOS, id)
+			delete(h.rings.devices, id) // its kept notify events (notifyring.go)
+			var gone []*client
+			for c := range h.clients {
+				if c.device == id {
+					c.phone = false
+					gone = append(gone, c)
+				}
+			}
+			h.mu.Unlock()
+			return func() {
+				for _, c := range gone {
+					h.stopClientTerminalOutputs(c)
+					c.conn.CloseNow()
+				}
+			}, len(gone)
+		},
+		AfterDetach: func() {
+			h.phoneToolsChanged()
+			h.devicesChanged()
+			h.wakePhoneWrites()
+		},
+		CloseLinks: func(id string) int {
+			links := h.closeLinks(id) + h.peerComponent().ClosePeerLinksOf(id)
+			// Its extension calls, port forwards, live screens and previews (extension_calls.go).
+			return links + h.dropRelayed(id)
+		},
+		PeerUnpair: func(id string) {
+			if hub := h.peerComponent().PeerForCredential(id); hub != "" { // a peer's credential: that pairing ends
+				go func() {
+					if _, err := h.peerComponent().UnpairPeer(context.Background(), hub, true); err != nil {
+						h.logf("mesh: unpair after revoking %s: %v", id, err)
+					}
+				}()
+			}
+		},
+		RevokePush: h.revokePushCredential,
 	}
-	h.revokePushCredential(id) // ends Live Activities before forgetting device and Web Push routes (push_lifecycle.go)
-	h.logf("device token %s revoked (%d connections closed)", id, len(gone)+links)
 }

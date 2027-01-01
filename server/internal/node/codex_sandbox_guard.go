@@ -8,6 +8,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/writeboundary"
@@ -32,12 +36,12 @@ func guardCodexWritableSymlinks(ctx context.Context, argv, env []string, cwd, ho
 				value = argv[i]
 			}
 			if key, raw, ok := strings.Cut(value, "="); ok && strings.TrimSpace(key) == "sandbox_workspace_write.writable_roots" {
-				overrideRoots = writeboundary.TOMLPathArray(raw, tomlScalar)
+				overrideRoots = writeboundary.TOMLPathArray(raw, codexmodel.TomlScalar)
 			}
 			continue
 		}
 		if flag != "--add-dir" && flag != "--cd" && flag != "-C" {
-			if codexValueFlags[flag] && !hasValue {
+			if codexstart.ValueFlags[flag] && !hasValue {
 				i++
 			}
 			continue
@@ -68,7 +72,7 @@ func guardCodexWritableSymlinks(ctx context.Context, argv, env []string, cwd, ho
 	var configuredRoots []string
 	for _, path := range configs {
 		if body, err := os.ReadFile(path); err == nil {
-			if parsed := writeboundary.CodexConfigWritableRoots(string(body), tomlScalar); parsed != nil {
+			if parsed := writeboundary.CodexConfigWritableRoots(string(body), codexmodel.TomlScalar); parsed != nil {
 				configuredRoots = parsed
 			}
 		}
@@ -101,19 +105,19 @@ func checkCodexSandboxRootLinks(ctx context.Context, roots []string) error {
 
 func (n *Node) checkCodexWritableSymlinks(ctx context.Context, launch host.Launcher, launcher string, argv []string, cwd string) error {
 	env := append(os.Environ(), codexPaneEnv(launch)...)
-	env = append(withoutEnv(env, []string{"CODEX_HOME"}), "CODEX_HOME="+n.codexHome())
+	env = append(modelswitch.WithoutEnv(env, []string{"CODEX_HOME"}), "CODEX_HOME="+n.codexHome())
 	for len(argv) > 0 && shellcmd.AssignRe.MatchString(argv[0]) {
 		key, _, _ := strings.Cut(argv[0], "=")
-		env = append(withoutEnv(env, []string{key}), argv[0])
+		env = append(modelswitch.WithoutEnv(env, []string{key}), argv[0])
 		argv = argv[1:]
 	}
-	if managed, ok := n.managedLauncher(launcher); ok && len(argv) >= 3 && argv[0] == n.bin && argv[1] == "launch" {
+	if managed, ok := n.managed.Launcher(launcher); ok && len(argv) >= 3 && argv[0] == n.bin && argv[1] == "launch" {
 		if managed.Env != "" {
 			return nil
 		} // final provider environment is checked by Launch
 		argv = append(append([]string{"codex"}, managed.Args...), argv[3:]...)
-		if envValue(env, codexBypassEnv) == "1" {
-			argv = codexBypassArgs(argv)
+		if envValue(env, launchers.CodexBypassEnv) == "1" {
+			argv = codexstart.BypassArgs(argv, codexstart.ValueFlags)
 		}
 	}
 	// Use the node's scoped config home for this preflight. The native launch

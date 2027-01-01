@@ -2,17 +2,17 @@
 // Fetches the local HTML through the hub's authenticated file endpoint (capped at 2 MB), injects
 // theme tokens + ResizeObserver + strict CSP, and degrades to a clickable file card on failure.
 
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../i18n";
-import { errorText, fileDownloadURL, isAbort, READ_TIMEOUT_MS } from "../lib/api";
+import { errorText, fileDownloadURL, HubTimeoutError, isAbort, READ_TIMEOUT_MS } from "../lib/api";
 import { fetchWithAuth } from "../lib/url-sign";
 import { AGENT_EMBED_MAX_BYTES, isTrustedAgentEmbedPath } from "../lib/agent-embed";
 import {
-  AGENT_EMBED_MIN_HEIGHT,
   AGENT_EMBED_NARROW_BREAKPOINT_PX,
   buildAgentEmbedDocument,
-  clampAgentEmbedHeight,
   mapPersonaToAntigravityThemeVars,
+  releaseAgentEmbedPendingShrink,
+  stepAgentEmbedResize,
 } from "../lib/agent-embed-doc";
 import { boundedBlobReader } from "../lib/bounded-blob";
 import { fileName } from "../lib/files";
@@ -31,6 +31,61 @@ const ALLOWED_HTML_MIMES = [
 ] as const;
 
 export const AGENT_EMBED_SANDBOX = "allow-scripts allow-popups allow-popups-to-escape-sandbox";
+
+const DEFAULT_AGENT_EMBED_HEIGHT = 160;
+
+// Shared per-scroller shrink budget pool: when multiple visible embeds shrink or release deferred
+// shrinks within the same scroll/resize tick (before React commits layout), each reads the same
+// pre-commit `sc.scrollHeight`. Tracking reserved shrink bytes per scroller prevents their combined
+// reduction from exceeding `belowSpace` and causing browser `scrollTop` clamping.
+const reservedShrinkByScroller = new WeakMap<HTMLElement, number>();
+
+function availableBelowSpace(sc: HTMLElement): number {
+  const raw = Math.max(0, sc.scrollHeight - (sc.scrollTop + sc.clientHeight));
+  const reserved = reservedShrinkByScroller.get(sc) ?? 0;
+  return Math.max(0, raw - reserved);
+}
+
+function reserveShrinkBudget(sc: HTMLElement, amount: number): void {
+  if (amount <= 0) return;
+  reservedShrinkByScroller.set(sc, (reservedShrinkByScroller.get(sc) ?? 0) + amount);
+}
+
+function releaseShrinkBudget(sc: HTMLElement, amount: number): void {
+  if (amount <= 0) return;
+  const next = Math.max(0, (reservedShrinkByScroller.get(sc) ?? 0) - amount);
+  if (next === 0) reservedShrinkByScroller.delete(sc);
+  else reservedShrinkByScroller.set(sc, next);
+}
+
+/** Finds the nearest scrollable ancestor (preferring Persona's chat scroll container) for scroll-jump compensation. */
+function findScrollParent(el: HTMLElement | null): HTMLElement | null {
+  if (typeof window === "undefined") return null;
+  let cur = el?.parentElement ?? null;
+  while (cur) {
+    if (cur.hasAttribute("data-chat-scroll")) return cur;
+    const overflowY = window.getComputedStyle(cur).overflowY;
+    if ((overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") && cur.scrollHeight > cur.clientHeight + 1) {
+      return cur;
+    }
+    cur = cur.parentElement;
+  }
+  return document.scrollingElement instanceof HTMLElement ? document.scrollingElement : null;
+}
+
+/** Returns the scroll container and box rects together with viewport visibility (treats unmocked zero-rect jsdom containers as visible). */
+function measureScrollAnchor(boxEl: HTMLElement, sc: HTMLElement): { visible: boolean; boxTop: number; scTop: number } {
+  const scRect = sc.getBoundingClientRect();
+  const boxRect = boxEl.getBoundingClientRect();
+  if (scRect.width === 0 && scRect.height === 0) {
+    return { visible: true, boxTop: boxRect.top, scTop: scRect.top };
+  }
+  const visible =
+    (boxRect.width > 0 || boxRect.height > 0) &&
+    boxRect.bottom > scRect.top &&
+    boxRect.top < scRect.bottom;
+  return { visible, boxTop: boxRect.top, scTop: scRect.top };
+}
 
 function makeNonce(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -89,41 +144,205 @@ type LoadState =
 export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
   const streaming = useContext(ReplyStreaming);
   const trusted = useMemo(() => isTrustedAgentEmbedPath(path), [path]);
-  const [approved, setApproved] = useState(trusted);
+  const targetKey = `${mid}\0${path}`;
+  const [approvedTarget, setApproved] = useState<string | null>(null);
+  const approved = trusted || approvedTarget === targetKey;
   const [reloadCount, setReloadCount] = useState(0);
-  const [state, setState] = useState<LoadState>({ status: "idle" });
-  const [measuredHeight, setMeasuredHeight] = useState<number>(160);
+  const [stateEntry, setStateEntry] = useState<{ key: string; state: LoadState }>({
+    key: targetKey,
+    state: { status: "idle" },
+  });
+  const state: LoadState = stateEntry.key === targetKey ? stateEntry.state : { status: "idle" };
+  const [renderedHeight, setRenderedHeight] = useState<number>(DEFAULT_AGENT_EMBED_HEIGHT);
   const narrow = useNarrowViewport();
+  const boxRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const renderedHeightRef = useRef<number>(DEFAULT_AGENT_EMBED_HEIGHT);
+  const rawMeasuredHeightRef = useRef<number | null>(null);
+  const settledRef = useRef<boolean>(false);
+  const pendingShrinkRef = useRef<number | null>(null);
+  const pendingAnchorRef = useRef<{ sc: HTMLElement; boxTopBefore: number; scTopBefore: number } | null>(null);
+  const reservedShrinkRef = useRef<{ sc: HTMLElement; amount: number } | null>(null);
   const nonceRef = useRef<string>("");
   if (!nonceRef.current) nonceRef.current = makeNonce();
   const nonce = nonceRef.current;
   const loadedKeyRef = useRef<string>("");
   const latestThemeRef = useRef<ThemeSnapshot>(readPageThemeTokens());
 
-  // Reset approval when the target path changes.
+  const clearOwnReservedShrink = useCallback(() => {
+    const owned = reservedShrinkRef.current;
+    if (!owned) return;
+    reservedShrinkRef.current = null;
+    releaseShrinkBudget(owned.sc, owned.amount);
+  }, []);
+
+  const recordOwnReservedShrink = useCallback((sc: HTMLElement, amount: number) => {
+    if (amount <= 0) return;
+    reserveShrinkBudget(sc, amount);
+    const owned = reservedShrinkRef.current;
+    if (owned && owned.sc === sc) {
+      owned.amount += amount;
+    } else {
+      if (owned) releaseShrinkBudget(owned.sc, owned.amount);
+      reservedShrinkRef.current = { sc, amount };
+    }
+  }, []);
+
+  const applyMeasuredHeight = useCallback(
+    (rawH: number) => {
+      rawMeasuredHeightRef.current = rawH;
+      const boxEl = boxRef.current;
+      const sc = findScrollParent(boxEl);
+      const anchorBefore = boxEl && sc ? measureScrollAnchor(boxEl, sc) : null;
+      const visible = anchorBefore ? anchorBefore.visible : true;
+      const scrollable = Boolean(sc && sc.scrollHeight > sc.clientHeight);
+      const belowSpace = sc ? availableBelowSpace(sc) : 0;
+      const prevH = renderedHeightRef.current;
+      const next = stepAgentEmbedResize(
+        {
+          settled: settledRef.current,
+          renderedHeight: prevH,
+          pendingShrink: pendingShrinkRef.current,
+        },
+        {
+          rawHeight: rawH,
+          narrowViewport: narrow,
+          visible,
+          scrollable,
+          belowSpace,
+        },
+      );
+      settledRef.current = next.state.settled;
+      pendingShrinkRef.current = next.state.pendingShrink;
+      if (!next.changed) return;
+      if (sc && scrollable && next.state.renderedHeight < prevH) {
+        recordOwnReservedShrink(sc, prevH - next.state.renderedHeight);
+      } else if (next.state.renderedHeight > prevH) {
+        clearOwnReservedShrink();
+      }
+      if (next.dispatchAnchor && boxEl) {
+        boxEl.dispatchEvent(new CustomEvent("persona:html-card-resize", { bubbles: true }));
+      }
+      if (next.captureAnchor && anchorBefore && sc) {
+        pendingAnchorRef.current = {
+          sc,
+          boxTopBefore: anchorBefore.boxTop,
+          scTopBefore: anchorBefore.scTop,
+        };
+      } else {
+        pendingAnchorRef.current = null;
+      }
+      renderedHeightRef.current = next.state.renderedHeight;
+      setRenderedHeight(next.state.renderedHeight);
+    },
+    [narrow, clearOwnReservedShrink, recordOwnReservedShrink],
+  );
+
+  useLayoutEffect(() => {
+    clearOwnReservedShrink();
+    const pending = pendingAnchorRef.current;
+    pendingAnchorRef.current = null;
+    if (!pending || !boxRef.current || !pending.sc.isConnected) return;
+    const boxTopAfter = boxRef.current.getBoundingClientRect().top;
+    const scTopAfter = pending.sc.getBoundingClientRect().top;
+    const drift = (boxTopAfter - scTopAfter) - (pending.boxTopBefore - pending.scTopBefore);
+    if (Math.abs(drift) >= 0.5) {
+      pending.sc.scrollTop += drift;
+    }
+  }, [renderedHeight, clearOwnReservedShrink]);
+
+  useEffect(() => clearOwnReservedShrink, [clearOwnReservedShrink]);
+
+  // Re-clamp when the viewport crosses the narrow/wide breakpoint.
   useEffect(() => {
-    setApproved(trusted);
+    if (state.status !== "ready" || rawMeasuredHeightRef.current === null) return;
+    applyMeasuredHeight(rawMeasuredHeightRef.current);
+  }, [state.status, narrow, applyMeasuredHeight]);
+
+  // Release any deferred shrink smoothly once the user scrolls away from the bottom edge
+  // or when the scroll container becomes non-scrollable (e.g. viewport grew or content above collapsed).
+  useEffect(() => {
+    if (state.status !== "ready") return;
+    const sc = findScrollParent(boxRef.current);
+    if (!sc) return;
+    const tryRelease = () => {
+      if (pendingShrinkRef.current === null) return;
+      const boxEl = boxRef.current;
+      const anchorBefore = boxEl ? measureScrollAnchor(boxEl, sc) : null;
+      const scrollable = sc.scrollHeight > sc.clientHeight;
+      const belowSpace = availableBelowSpace(sc);
+      const prevH = renderedHeightRef.current;
+      const next = releaseAgentEmbedPendingShrink(
+        {
+          settled: settledRef.current,
+          renderedHeight: prevH,
+          pendingShrink: pendingShrinkRef.current,
+        },
+        {
+          visible: Boolean(anchorBefore?.visible),
+          belowSpace,
+          scrollable,
+        },
+      );
+      pendingShrinkRef.current = next.state.pendingShrink;
+      if (!next.changed) return;
+      if (scrollable && next.state.renderedHeight < prevH) {
+        recordOwnReservedShrink(sc, prevH - next.state.renderedHeight);
+      }
+      if (next.captureAnchor && anchorBefore) {
+        pendingAnchorRef.current = {
+          sc,
+          boxTopBefore: anchorBefore.boxTop,
+          scTopBefore: anchorBefore.scTop,
+        };
+      } else {
+        pendingAnchorRef.current = null;
+      }
+      renderedHeightRef.current = next.state.renderedHeight;
+      setRenderedHeight(next.state.renderedHeight);
+    };
+    sc.addEventListener("scroll", tryRelease, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver === "function") {
+      ro = new ResizeObserver(tryRelease);
+      ro.observe(sc);
+      if (sc.firstElementChild) ro.observe(sc.firstElementChild);
+    }
+    return () => {
+      sc.removeEventListener("scroll", tryRelease);
+      ro?.disconnect();
+    };
+  }, [state.status, targetKey, reloadCount, recordOwnReservedShrink]);
+
+  // Reset approval and cached fetch key when the target path or machine changes.
+  useEffect(() => {
+    setApproved((prev) => (prev === targetKey ? prev : null));
     loadedKeyRef.current = "";
-    setState({ status: "idle" });
-  }, [mid, path, trusted]);
+    setStateEntry((prev) => (prev.key === targetKey ? prev : { key: targetKey, state: { status: "idle" } }));
+  }, [targetKey]);
 
   // Fetch local HTML once streaming completes and the path is trusted or user-approved.
   useEffect(() => {
     if (streaming || !approved) return;
-    const fetchKey = `${mid}\0${path}\0${reloadCount}`;
+    const fetchKey = `${targetKey}\0${reloadCount}`;
     if (loadedKeyRef.current === fetchKey) return;
 
     let alive = true;
     const closed = new AbortController();
-    setState({ status: "loading" });
+    setStateEntry({ key: targetKey, state: { status: "loading" } });
 
     const run = async () => {
-      const timeout = new AbortController();
-      const timer = setTimeout(() => timeout.abort(), READ_TIMEOUT_MS);
-      const signal = typeof AbortSignal.any === "function" ? AbortSignal.any([closed.signal, timeout.signal]) : closed.signal;
+      const attempt = new AbortController();
+      const onClosed = () => attempt.abort();
+      if (closed.signal.aborted) attempt.abort();
+      else closed.signal.addEventListener("abort", onClosed, { once: true });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        attempt.abort();
+      }, READ_TIMEOUT_MS);
       try {
-        const res = await fetchWithAuth(fileDownloadURL(mid, path, ""), { signal });
+        const res = await fetchWithAuth(fileDownloadURL(mid, path, ""), { signal: attempt.signal });
         if (!res.ok) {
           await res.body?.cancel();
           throw new Error(res.status === 404 ? t("ui-markdown.embed_not_found") : `HTTP ${res.status}`);
@@ -131,19 +350,31 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
         const blob = await boundedBlobReader({
           maxBytes: AGENT_EMBED_MAX_BYTES,
           mimeTypes: ALLOWED_HTML_MIMES,
-        })(res, signal);
+        })(res, attempt.signal);
         const html = await readBlobText(blob);
-        if (!alive) return;
+        if (!alive || closed.signal.aborted) return;
         const snap = readPageThemeTokens();
         latestThemeRef.current = snap;
         loadedKeyRef.current = fetchKey;
-        setMeasuredHeight(160);
-        setState({ status: "ready", html, initialTheme: snap });
+        clearOwnReservedShrink();
+        rawMeasuredHeightRef.current = null;
+        settledRef.current = false;
+        pendingShrinkRef.current = null;
+        pendingAnchorRef.current = null;
+        renderedHeightRef.current = DEFAULT_AGENT_EMBED_HEIGHT;
+        setRenderedHeight(DEFAULT_AGENT_EMBED_HEIGHT);
+        setStateEntry({ key: targetKey, state: { status: "ready", html, initialTheme: snap } });
       } catch (err) {
-        if (!alive || isAbort(err)) return;
-        setState({ status: "error", reason: errorText(err) });
+        if (!alive || closed.signal.aborted) return;
+        if (timedOut) {
+          setStateEntry({ key: targetKey, state: { status: "error", reason: errorText(new HubTimeoutError()) } });
+          return;
+        }
+        if (isAbort(err)) return;
+        setStateEntry({ key: targetKey, state: { status: "error", reason: errorText(err) } });
       } finally {
         clearTimeout(timer);
+        closed.signal.removeEventListener("abort", onClosed);
       }
     };
 
@@ -152,7 +383,7 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
       alive = false;
       closed.abort();
     };
-  }, [mid, path, streaming, approved, reloadCount]);
+  }, [mid, path, targetKey, streaming, approved, reloadCount]);
 
   const doc = useMemo(() => {
     if (state.status !== "ready") return null;
@@ -196,12 +427,12 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
       const data = event.data as { __personaAgentEmbed?: unknown; nonce?: unknown; kind?: unknown; height?: unknown } | null;
       if (!data || data.__personaAgentEmbed !== true || data.nonce !== nonce) return;
       if (data.kind === "resize" && typeof data.height === "number" && Number.isFinite(data.height) && data.height > 0) {
-        setMeasuredHeight(Math.ceil(data.height));
+        applyMeasuredHeight(Math.ceil(data.height));
       }
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [state.status, nonce]);
+  }, [state.status, nonce, applyMeasuredHeight]);
 
   const name = fileName(path);
   const openLocalFile = () => {
@@ -236,7 +467,7 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
         </div>
         <button
           type="button"
-          onClick={() => setApproved(true)}
+          onClick={() => setApproved(targetKey)}
           className="touch-hit inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-accent px-2.5 text-label font-medium text-accent-ink transition-opacity hover:opacity-90"
           data-agent-embed-load
         >
@@ -304,17 +535,15 @@ export function AgentEmbed({ mid, cwd, path, readOnly }: AgentEmbedProps) {
     );
   }
 
-  const height = Math.max(AGENT_EMBED_MIN_HEIGHT, clampAgentEmbedHeight(measuredHeight, narrow));
-
   return (
-    <div className="not-prose my-2 w-full min-w-0" data-agent-embed="ready" data-agent-embed-path={path}>
+    <div ref={boxRef} className="not-prose my-2 w-full min-w-0" data-agent-embed="ready" data-agent-embed-path={path}>
       <iframe
         ref={iframeRef}
         title={name}
         sandbox={AGENT_EMBED_SANDBOX}
         srcDoc={doc.srcDoc}
         onLoad={() => postTheme(latestThemeRef.current)}
-        style={{ height: `${height}px` }}
+        style={{ height: `${renderedHeight}px` }}
         className="block w-full border-0 bg-transparent"
       />
     </div>

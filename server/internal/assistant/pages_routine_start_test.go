@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/schedule/scheduletest"
@@ -87,7 +89,8 @@ func newRoutineStartService(t *testing.T) (*Service, *fakeHub, *routineStartStor
 	s, hub := newQuietServiceOn(t, st)
 	setSettings(t, s, func(v *Settings) {
 		on := true
-		v.MachineID, v.MainMachineID, v.Dashboards = "server", "server", &on
+		v.MachineID, v.MainMachineID = "server", "server"
+		v.Pages.Turn(on)
 	})
 	return s, hub, st
 }
@@ -181,7 +184,7 @@ func beginRoutineStartForTest(t *testing.T, s *Service, routine string) (string,
 	t.Helper()
 	finish := s.beginAssistantStartSpace("server", "", "")
 	id := s.beginPageRoutineStart(context.Background(), "server", StartParams{
-		Origin: OriginTask, OriginRef: routine, MachineID: "server", TaskExecution: true,
+		Origin: conversationhistory.OriginTask, OriginRef: routine, MachineID: "server", TaskExecution: true,
 	}, false)
 	if id == "" {
 		finish()
@@ -193,7 +196,7 @@ func beginRoutineStartForTest(t *testing.T, s *Service, routine string) (string,
 func finalizeRoutineStartForTest(t *testing.T, s *Service, st *routineStartStore, routine, page, session string, started time.Time) {
 	t.Helper()
 	putRoutineStartFixture(t, s, st, routine, page, session, started)
-	s.originSet(context.Background(), "server", session, OriginTask, routine, "")
+	s.originSet(context.Background(), "server", session, conversationhistory.OriginTask, routine, "")
 	s.pageRoutineRunRecorded(context.Background(), routine, "run_test", "server", session)
 }
 
@@ -222,7 +225,7 @@ func TestPageRoutineFreshDiscoveryFirstEverAndFreshEachRun(t *testing.T) {
 			if freshEachRun {
 				old = time.Now().Add(-time.Minute).UTC()
 				putRoutineStartFixture(t, s, st, routine, page, "old-session", old)
-				s.originSet(ctx, "server", "old-session", OriginTask, routine, "")
+				s.originSet(ctx, "server", "old-session", conversationhistory.OriginTask, routine, "")
 				hub.setSessions("server", proto.Session{SessionID: "conv1", Assistant: true}, proto.Session{SessionID: "old-session", Assistant: true})
 			} else {
 				putRoutineStartFixture(t, s, st, routine, page, "", time.Time{})
@@ -307,7 +310,7 @@ func TestPageRoutineDiscoveryCursorFollowsGrantAndCurrentRun(t *testing.T) {
 	ctx := context.Background()
 	routine, page := "rt_revision", "pg_0000000000000004"
 	putRoutineStartFixture(t, s, st, routine, page, "current", time.Now().Add(-time.Minute).UTC())
-	s.originSet(ctx, "server", "current", OriginTask, routine, "")
+	s.originSet(ctx, "server", "current", conversationhistory.OriginTask, routine, "")
 	requireRoutineDiscovery(t, s, ctx, "current", page)
 	row := st.pageState(page)
 	for _, owner := range []string{"space", db.AssistantPageOwnerConversation} {
@@ -360,7 +363,7 @@ func TestPageRoutineDiscoveryCursorExpiresAndRestoresCurrentRun(t *testing.T) {
 	ctx := context.Background()
 	routine, page := "rt_expiry", "pg_0000000000000008"
 	putRoutineStartFixture(t, s, st, routine, page, "current", time.Now().UTC())
-	s.originSet(ctx, "server", "current", OriginTask, routine, "")
+	s.originSet(ctx, "server", "current", conversationhistory.OriginTask, routine, "")
 	allowed := requireRoutineDiscovery(t, s, ctx, "current", page)
 	allowedRev, _ := allowed["revision"].(string)
 	setRunAt := func(at time.Time) {
@@ -418,17 +421,15 @@ func TestPageRoutineFailedIdentityReadIsNotCacheableAndRecovers(t *testing.T) {
 	ctx := context.Background()
 	routine, page := "rt_identity", "pg_0000000000000005"
 	putRoutineStartFixture(t, s, st, routine, page, "", time.Time{})
-	s.originSet(ctx, "server", "current", OriginTask, routine, "")
-	s.origins.mu.Lock()
-	s.origins.loaded = false
-	s.origins.mu.Unlock()
+	s.originSet(ctx, "server", "current", conversationhistory.OriginTask, routine, "")
+	s.originsBook.Store(nil)
 
-	st.FailKey(originsKey, errors.New("identity store canary must not be logged"))
+	st.FailKey(origins.Key, errors.New("identity store canary must not be logged"))
 	failed := s.sessionMCPToolsSince(ctx, "server", "current", true, false, "")
 	if failed["error"] == nil || failed["revision"] != nil || failed["tools"] != nil {
 		t.Fatalf("identity failure became a cacheable list with revision %v", failed["revision"])
 	}
-	st.FailKey(originsKey, nil)
+	st.FailKey(origins.Key, nil)
 	// Once the current run is durable, the very next healthy read must return the narrowed list; no TTL or unrelated
 	// notification is needed after the failed, revision-less reply.
 	putRoutineStartFixture(t, s, st, routine, page, "current", time.Now().UTC())
@@ -446,17 +447,18 @@ func TestPageRoutineAuthorizationLogsOnlyMetadata(t *testing.T) {
 	}})
 	setSettings(t, s, func(v *Settings) {
 		on := true
-		v.MachineID, v.MainMachineID, v.Dashboards = "server", "server", &on
+		v.MachineID, v.MainMachineID = "server", "server"
+		v.Pages.Turn(on)
 	})
 	putRoutineStartFixture(t, s, st, "rt_logs", "pg_0000000000000006", "old", time.Now().Add(-3*time.Hour).UTC())
-	s.originSet(context.Background(), "server", "old", OriginTask, "rt_logs", "")
+	s.originSet(context.Background(), "server", "old", conversationhistory.OriginTask, "rt_logs", "")
 	hub.setSessions("server", proto.Session{SessionID: "conv1", Assistant: true}, proto.Session{SessionID: "old", Assistant: true})
 	_, _, _, _, err := s.pageRoutineGrant(context.Background(), "server", "old", "rt_logs", "pg_0000000000000006", "patch", "pg_0000000000000006", false)
 	if err == nil {
 		t.Fatal("expired run unexpectedly authorized")
 	}
 	putRoutineStartFixture(t, s, st, "rt_logs", "pg_0000000000000006", "current", time.Now().UTC())
-	s.originSet(context.Background(), "server", "current", OriginTask, "rt_logs", "")
+	s.originSet(context.Background(), "server", "current", conversationhistory.OriginTask, "rt_logs", "")
 	hub.setSessions("server", proto.Session{SessionID: "conv1", Assistant: true}, proto.Session{SessionID: "current", Assistant: true})
 	st.mu.Lock()
 	st.pageErr = errors.New("read failed: reading-body-canary saved-state-canary token-canary")

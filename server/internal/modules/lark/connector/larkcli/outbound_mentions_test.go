@@ -26,7 +26,7 @@ if [ "${1:-}" = "--profile" ]; then
   shift 2
 fi
 if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
-  printf '%s\n' '{"appId":"cli_syn","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_synthetic_owner","userName":"Synthetic Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message:send_as_user","im:chat.members:read"]}}}'
+  printf '%s\n' '{"appId":"cli_syn","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_synthetic_owner","userName":"Synthetic Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message","im:message.send_as_user","im:chat.members:read"]}}}'
   exit 0
 fi
 if [ "${1:-}" = "im" ] && [ "${2:-}" = "chats" ] && [ "${3:-}" = "get" ]; then
@@ -147,7 +147,7 @@ func TestLarkCLIRealMentionResolutionPrepareSendAndReply(t *testing.T) {
 	bin := writeFakeMentionCLI(t, logPath, sentPath)
 
 	newConn := func() *Connector {
-		return NewWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
+		return connectorWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
 	}
 	readLastSentRecord := func(t *testing.T) (cmd, ident, msgType, content string) {
 		t.Helper()
@@ -197,9 +197,14 @@ func TestLarkCLIRealMentionResolutionPrepareSendAndReply(t *testing.T) {
 		if err != nil || len(prepOK.Options) != 2 {
 			t.Fatalf("prepOK = %+v, err=%v", prepOK, err)
 		}
+		wantUserBadgeHint := i18n.T(i18n.En, "assistant-outbound.sender_user_app_badge_hint")
 		for _, opt := range prepOK.Options {
-			if opt.Disabled || opt.Hint != "" {
-				t.Fatalf("all-resolved option %s should be enabled with empty hint: %+v", opt.OptionKey, opt)
+			wantHint := ""
+			if opt.OptionKey == "user" {
+				wantHint = wantUserBadgeHint
+			}
+			if opt.Disabled || opt.Hint != wantHint {
+				t.Fatalf("all-resolved option %s = %+v, want enabled with hint %q", opt.OptionKey, opt, wantHint)
 			}
 		}
 
@@ -246,6 +251,9 @@ func TestLarkCLIRealMentionResolutionPrepareSendAndReply(t *testing.T) {
 		})
 		if err != nil || len(prepSplit.Options) != 2 {
 			t.Fatalf("prepSplit = %+v, err=%v", prepSplit, err)
+		}
+		if len(prepSplit.PlainMentions["bot"]) != 0 || len(prepSplit.PlainMentions["user"]) != 1 || prepSplit.PlainMentions["user"][0] != (connectorwire.OutboundMention{Ref: "7000000000000000001", Name: "Alice Chen"}) {
+			t.Fatalf("plain mention details crossed identities: %v", prepSplit.PlainMentions)
 		}
 		if prepSplit.Options[0].Hint != "" {
 			t.Fatalf("bot option resolved Alice Chen, want empty hint, got %q", prepSplit.Options[0].Hint)
@@ -693,7 +701,7 @@ if [ "${1:-}" = "--profile" ]; then
   shift 2
 fi
 if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
-  printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_synthetic_owner","userName":"Owner","tokenStatus":"valid","scopes":["im:chat:read","im:chat.members:write_only","im:message:send_as_user"]}}}'
+  printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_synthetic_owner","userName":"Owner","tokenStatus":"valid","scopes":["im:chat:read","im:chat.members:write_only","im:message","im:message.send_as_user"]}}}'
   exit 0
 fi
 if [ "${1:-}" = "im" ] && [ "${2:-}" = "chats" ] && [ "${3:-}" = "get" ]; then
@@ -755,7 +763,7 @@ exit 9
 		b, _ := os.ReadFile(logPath)
 		return string(b)
 	}
-	c := NewWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
+	c := connectorWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
 	enCtx := i18n.With(context.Background(), i18n.En)
 
 	// 1. PrepareOutbound with native ou_/all mentions: zero +chat-members-list calls, zero false mention hints on bot_invite.

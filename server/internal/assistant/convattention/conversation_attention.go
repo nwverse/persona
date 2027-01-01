@@ -39,10 +39,6 @@ type conversationAttentionBook struct {
 	loaded  bool
 	entries map[string]conversationAttentionEntry
 
-	routeOnce    sync.Once
-	routeMain    string
-	routeMachine string
-
 	// scans are the classifications Refresh runs off the node's read loop. They have a lock of their own: the list
 	// handler takes it on that loop, and mu is held across a store write.
 	scans histguard.AttentionScans
@@ -106,17 +102,6 @@ func (c *Component) loadConversationAttentionLocked(ctx context.Context) bool {
 	b.entries = normalizeConversationAttentionEntries(loaded)
 	b.loaded = true
 	return true
-}
-
-// MainRoute is the main conversation and its route's machine as the settings said at the first call
-// (Host.SettingsMainRoute). The inventory reads it only before the first cached profile; once a profile exists, it
-// uses that fresher snapshot instead.
-func (c *Component) MainRoute() (session, machine string) {
-	b := &c.convAttention
-	b.routeOnce.Do(func() {
-		b.routeMain, b.routeMachine = c.host.SettingsMainRoute(context.Background())
-	})
-	return b.routeMain, b.routeMachine
 }
 
 func (c *Component) conversationAttentionCached(machine, session string, rev int64) (conversationAttentionEntry, bool) {

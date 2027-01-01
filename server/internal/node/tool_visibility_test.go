@@ -18,7 +18,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -92,7 +96,7 @@ func TestToolVisibilityRuntimeDiscoveryAndHooks(t *testing.T) {
 		t.Helper()
 		var result proto.ToolResult
 		if err := host.peer.Call(ctx, "mcp.call", map[string]any{
-			"name": compat.MCPAllowedToolNames([]string{"example_api"}, true)[1], "args": map[string]any{"args": []string{"GET", "/me"}},
+			"name": compat.MCPToolNames([]string{"example_api"})[1], "args": map[string]any{"args": []string{"GET", "/me"}},
 			"session_id": sid, "assistant": true,
 		}, &result); err != nil {
 			t.Fatal(err)
@@ -139,7 +143,7 @@ func TestToolVisibilityRuntimeDiscoveryAndHooks(t *testing.T) {
 	if result := call(); !result.IsError {
 		t.Fatalf("denied runtime gate ran: %+v", result)
 	}
-	input, _ := json.Marshal(map[string]string{"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": compat.MCPAllowedToolNames([]string{"example_api"}, true)[1]})
+	input, _ := json.Marshal(map[string]string{"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": compat.MCPToolNames([]string{"example_api"})[1]})
 	out, err := n.handleHook(ctx, sockRequest{Kind: "hook", Input: input})
 	raw, _ := json.Marshal(out)
 	if err != nil || !strings.Contains(string(raw), `"permissionDecision":"deny"`) {
@@ -170,14 +174,42 @@ func TestToolVisibilityRuntimeDiscoveryAndHooks(t *testing.T) {
 		{session: "unknown"},
 		{session: sid},
 	} {
-		n.state.updateOrCreate(tc.session, sessionState{}, func(st *sessionState) bool {
-			st.ModelSource = modelhttp.Source{Role: tc.role, Routine: tc.routine}
-			return true
-		})
+		st := recordtest.Of(n.state, tc.session)
+		st.ModelSource = modelhttp.Source{Role: tc.role, Routine: tc.routine}
+		recordtest.Put(n.state, tc.session, st)
 		got := n.normalizeMCPQuery(assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(tc.session), ModelSourceKnown: true, ModelSourceRoutine: "rt_from_model_arguments"})
 		if got.ModelSourceKnown != tc.known || got.ModelSourceRoutine != tc.want {
 			t.Fatalf("node-owned attestation for %+v = %+v", tc, got)
 		}
+	}
+}
+
+// Conversations start and exit while tool queries look up which routine runs them.
+func TestMCPQueryAttestationReadsTheProcessIndexLocked(t *testing.T) {
+	n, _ := testNode(t)
+	p := testProcAt(agentexec.ProcessStart{ID: "live"}, agentexec.ProcessRun{}, modelExecution{Execution: modelswitch.Execution{Source: modelhttp.Source{Role: "routine", Routine: "rt_live"}}})
+	attested := func(id wireids.SessionID) string {
+		return n.normalizeMCPQuery(assistantwire.MCPToolsQuery{SessionID: id}).ModelSourceRoutine
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 500 {
+			n.mu.Lock()
+			n.processes.Register("live", "proc-key", p)
+			n.mu.Unlock()
+			n.mu.Lock()
+			n.processes.Forget("live", "proc-key", p)
+			n.mu.Unlock()
+		}
+	})
+	for range 500 {
+		attested("live")
+		attested("proc-key")
+	}
+	wg.Wait()
+	n.processes.Register("live", "proc-key", p)
+	if live, starting := attested("live"), attested("proc-key"); live != "rt_live" || starting != "rt_live" {
+		t.Fatalf("attested %q by session and %q by provisional key, want rt_live", live, starting)
 	}
 }
 
@@ -753,7 +785,7 @@ func TestAgyAssistantDispatchPrewarmsMCPDiscovery(t *testing.T) {
 		return n.toolVisibility.Snapshots.Len() > 0
 	})
 	got, err := n.discoverMCP(t.Context(), assistantwire.MCPToolsQuery{
-		SessionID: sid, Assistant: true, WithVisibility: true, WithSOTASurface: true, WithSOTASurfaceScene: true,
+		SessionID: sid, Assistant: true, CallerCwd: cwd, WithVisibility: true, WithSOTASurface: true, WithSOTASurfaceScene: true,
 		SOTAClient: &assistantwire.SOTAClientBudget{Client: assistantwire.CapabilityBudgetAntigravity, BudgetBytes: 26_000},
 	})
 	if err != nil || got.Revision != "prewarm-rev" || mcpCalls.Load() != 1 {
@@ -831,5 +863,51 @@ func invalidateDiscovery(t *testing.T, ctx context.Context, hub *runtimeHub) {
 	t.Helper()
 	if err := hub.nodePeer.Call(ctx, assistantwire.NodeMCPVisibilityInvalidate, struct{}{}, nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestOpeningToolsOfferedAgainstOldRevision covers the first tool-list offer of a frozen opening and the revision
+// fence: the real offer writes, and an offer sampled before a compaction refresh cannot replace the new record's list,
+// while the same list offered against the current revision writes.
+func TestOpeningToolsOfferedAgainstOldRevision(t *testing.T) {
+	n, _ := testNode(t)
+	fresh := func() *record.OpeningRecord {
+		_, opening := record.CaptureOpening(false, record.OpeningInputs{})
+		return opening
+	}
+	// Replace the row directly: state.put merges an existing opening (keeping a captured list), not the frozen
+	// "still lacks tools" fixture this test needs.
+	setOpening := func(id string, opening *record.OpeningRecord) {
+		recordtest.Set(n.state, id, recordtest.Row{Launcher: "claude", Cwd: t.TempDir(), Opening: opening})
+	}
+	register := func(id string) {
+		n.processes.Register(id, "", testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude"}))
+	}
+
+	const firstID = "opening-first"
+	setOpening(firstID, fresh())
+	register(firstID)
+	list, pinned := n.openingTools(firstID, nil, "tools-v1")
+	if !pinned || list != "tools-v1" {
+		t.Fatalf("openingTools = %q, pinned=%v, want tools-v1 pinned", list, pinned)
+	}
+	if st, _ := recordtest.Get(n.state, firstID); st.Opening.ToolList() != "tools-v1" || st.Opening.Revision() != 1 {
+		t.Fatalf("opening record not recorded: %+v", st.Opening)
+	}
+
+	const staleID = "opening-stale"
+	refreshed := record.MarkOpeningCompacted(fresh(), false)
+	_, current, _ := record.ResolveOpening(refreshed, false, record.OpeningInputs{})
+	if current.Revision() != 2 || current.ToolList() != "" {
+		t.Fatalf("setup revision=%d list=%q", current.Revision(), current.ToolList())
+	}
+	setOpening(staleID, current)
+	n.state.SaveOpeningTools(staleID, 1, "stale-list", "stale-digest")
+	if st, _ := recordtest.Get(n.state, staleID); st.Opening.Revision() != 2 || st.Opening.ToolList() != "" {
+		t.Fatalf("stale offer changed refreshed record: rev=%d list=%q", st.Opening.Revision(), st.Opening.ToolList())
+	}
+	n.state.SaveOpeningTools(staleID, 2, "current-list", "current-digest")
+	if st, _ := recordtest.Get(n.state, staleID); st.Opening.ToolList() != "current-list" || st.Opening.ListDigest("") != "current-digest" {
+		t.Fatalf("current revision not recorded: %+v", st.Opening)
 	}
 }

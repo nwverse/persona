@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import { fileURLToPath } from "node:url";
-import { vitestShard } from "./test-shard.mjs";
+import { vitestShard, vitestWorkerArgs } from "./test-shard.mjs";
 
 const signals = constants.signals;
 
@@ -20,8 +20,19 @@ function run(args) {
 // Extra npm test arguments belong to Vitest, as they did before this supervisor.
 const shard = vitestShard();
 const node = shard.nodeTests
-  ? await run(["--test", "e2e/extension-mirrors-cleanup.node-test.mjs", "scripts/process-group.node-test.mjs", "scripts/test-shard.node-test.mjs", "scripts/heap.node-test.mjs", "scripts/typecheck.node-test.mjs"])
+  ? await run([
+    ...(process.features.typescript ? [] : ["--experimental-strip-types"]), // Node 22 before type stripping was on by default
+    "--test",
+    "e2e/extension-mirrors-cleanup.node-test.mjs",
+    "scripts/process-group.node-test.mjs",
+    "scripts/test-shard.node-test.mjs",
+    "scripts/heap.node-test.mjs",
+    "scripts/typecheck.node-test.mjs",
+    "scripts/assistant-session-lookup.node-test.mjs",
+  ])
   : { code: 0 };
-const result = node.code === 0 ? await run([vitest, "run", ...process.argv.slice(2), ...shard.args]) : node;
+const extraArgs = process.argv.slice(2);
+const workerArgs = vitestWorkerArgs(process.env.PERSONA_WEB_VITEST_MAX_WORKERS, extraArgs);
+const result = node.code === 0 ? await run([vitest, "run", ...workerArgs, ...extraArgs, ...shard.args]) : node;
 if (result.error) console.error(result.error.message);
 process.exitCode = result.code;

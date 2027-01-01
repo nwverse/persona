@@ -19,14 +19,15 @@
   }
 }
 
-/* Scoped v2 typography: unified 13.5px (0.84375rem) semibold text-ink L2 Group headings. */
+/* Scoped v2 typography: L2 group headings at the 14 px body size (--text-body), semibold text-ink, one step under the
+   20 px page title; the providers and model-configuration headings draw the same size themselves, so no ID override. */
 [data-settings-v2] [data-group] > div:first-child {
   margin-bottom: 0.5rem;
 }
 
 [data-settings-v2] [data-group-title],
 [data-settings-v2] [data-extension-section] > h2 {
-  font-size: 0.84375rem;
+  font-size: var(--text-body);
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--ink);
@@ -152,7 +153,7 @@
 
 .sv2-back-btn {
   display: inline-flex;
-  height: 26px;
+  min-height: 26px;
   flex-shrink: 0;
   align-items: center;
   gap: 3px;
@@ -816,7 +817,7 @@
 }
 
 /* Models & Agents v2 polish (Refs #23508):
- * - Unified 13.5px (0.84375rem) semibold L2 headings inside embedded legacy sections
+ * - L2 headings inside embedded legacy sections share the group heading's 14 px semibold size
  * - High-cohesion flattened nested groups (zero double card shadows or gray filler gaps)
  * - Compact single-line helper captions & mobile-safe controls at 390px */
 [data-settings-v2] .sv2-models-page [data-models-page] > p {
@@ -830,15 +831,6 @@
 
 [data-settings-v2] .sv2-models-page #settings-providers > div {
   margin-bottom: 1.25rem;
-}
-
-[data-settings-v2] .sv2-models-page #settings-providers > div > h2,
-[data-settings-v2] .sv2-models-page #settings-model-config > h2 {
-  margin-bottom: 0.5rem;
-  font-size: 0.84375rem;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--ink);
 }
 
 [data-settings-v2] .sv2-models-page #settings-model-config > p {
@@ -864,15 +856,7 @@
   color: var(--ink-3);
 }
 
-.sv2-models-compaction {
-  margin-top: 1.5rem;
-}
-
-[data-settings-v2] .sv2-models-compaction [data-settings-chapter="auto-compaction"] > h2 {
-  display: none;
-}
-
-/* Flattened nested <Group> surfaces inside consolidated v2 cards (CLI Engines, Compaction, Named Sessions). */
+/* Flattened nested <Group> surfaces inside consolidated v2 cards (CLI Engines, Named Sessions). */
 [data-settings-v2] .sv2-flat-groups [data-group] {
   margin-bottom: 0;
 }
@@ -909,11 +893,6 @@
   font-size: var(--text-submeta);
   line-height: 1.375;
   color: var(--ink-3);
-}
-
-[data-settings-v2] .sv2-models-compaction .sv2-flat-groups form > div:last-of-type {
-  border-top: 1px solid var(--line);
-  padding: 0.75rem 1rem;
 }
 
 /* CLI Engines tab bar inside AgentsPage. */

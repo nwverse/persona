@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -91,6 +92,8 @@ type BotAISource struct {
 	RefSum string `json:"ref_sum,omitempty"`
 	// Ended is how a proxy reply finished: posted, declined, expired, no_reply or failed.
 	Ended string `json:"ended,omitempty"`
+	// ReadReplies tracks keyed /read card reply slots within Lark's 1-hour uuid window.
+	ReadReplies []botguard.ReadReplySlot `json:"read_replies,omitempty"`
 }
 
 const (
@@ -335,65 +338,6 @@ const (
 	topicsSpace = "space"
 )
 
-// topicsCmd reads the owner's message as the command that opts a group in or out: /topics or /话题群 (a full-width
-// slash too), alone or with "on" / "off" (关) or "home" (主群 in Chinese), after the @ of the bot that a group
-// message may start with. ok is false for any other text, which is then an ordinary message.
-func topicsCmd(text string, mentions []botcard.Mention) (cmd string, ok bool) {
-	cmd, _, ok = parseTopicsCmd(text, mentions)
-	return cmd, ok
-}
-
-func parseTopicsCmd(text string, mentions []botcard.Mention) (cmd, arg string, ok bool) {
-	t := strings.TrimSpace(text)
-	for stripped := true; stripped; {
-		stripped = false
-		for _, m := range mentions {
-			for _, tok := range []string{m.Key, "@" + m.Name} {
-				if tok != "" && tok != "@" && strings.HasPrefix(t, tok) {
-					t, stripped = strings.TrimSpace(strings.TrimPrefix(t, tok)), true
-				}
-			}
-		}
-	}
-	if after, found := strings.CutPrefix(t, "／"); found { // i18n-ignore: the full-width slash
-		t = "/" + after
-	}
-	word, ok := strings.CutPrefix(t, "/")
-	if !ok {
-		return "", "", false
-	}
-	fields := strings.Fields(word)
-	if len(fields) == 0 || len(fields) > 3 {
-		return "", "", false
-	}
-	switch strings.ToLower(fields[0]) {
-	case "topics", "话题群": // i18n-ignore: the command's own name
-	default:
-		return "", "", false
-	}
-	if len(fields) == 3 {
-		switch strings.ToLower(fields[1]) {
-		case "space", "空间": // i18n-ignore: the command's own words
-			val := strings.TrimSpace(fields[2])
-			switch strings.ToLower(val) {
-			case "off", "none", "clear", "关", "关闭", "无": // i18n-ignore: the command's own words
-				return topicsSpace, "", true
-			}
-			return topicsSpace, val, true
-		}
-		return "", "", false
-	}
-	switch a := strings.ToLower(strings.Join(fields[1:], "")); a {
-	case "", "on", "开": // i18n-ignore: the command's own word
-		return topicsOn, "", true
-	case "off", "关", "关闭": // i18n-ignore: the command's own words
-		return topicsOff, "", true
-	case "home", "主群": // i18n-ignore: the command's own words
-		return topicsHome, "", true
-	}
-	return "", "", false
-}
-
 // botGroupMessage takes a message from a group chat (not the bot's private chat): see the five conditions above, and
 // the owner's "@bot /ai …" from a group that is not on the list (botAIElsewhere). Every one that fails is a plain return:
 // no note, no reaction, nothing in the chat.
@@ -409,11 +353,14 @@ func (h *Manager) botGroupMessage(api botport.Client, set FeishuBotSettings, ev 
 		h.botGuestMessage(api, set, ev, pass) // bots_guest.go; never the owner's path
 		return
 	}
+	if h.observeBotMention(api, set, ev) {
+		return // the same message has already been taken from the mention connector
+	}
 	// Apply the group's current policy before settings commands or any topic side effect.
 	if i := slices.IndexFunc(set.TopicChats, func(c BotChat) bool { return c.ChatID == msg.ChatID }); i >= 0 && set.TopicChats[i].RequireOwnerMention {
 		botID := h.botOpenID(api)
-		if !mentionsBot(msg.Mentions, botID) {
-			if botID != "" && topicAnswerOnlyCandidate(ev) {
+		if !botguard.MentionsBot(msg.Mentions, botID) {
+			if botID != "" && botguard.TopicAnswerOnlyCandidate(ev) {
 				h.handTopicAnswerOnly(api, ev, raw, since, pass)
 			}
 			return
@@ -424,7 +371,7 @@ func (h *Manager) botGroupMessage(api botport.Client, set FeishuBotSettings, ev 
 	}
 	if msg.MessageType == "text" || msg.MessageType == "post" {
 		content := botcard.ParseContent(msg.MessageType, msg.Content, msg.Mentions)
-		if cmd, arg, ok := parseTopicsCmd(content.Text, msg.Mentions); ok && !content.Forward {
+		if cmd, arg, ok := botguard.ParseTopicsCommand(content.Text, msg.Mentions); ok && !content.Forward {
 			// The list is changed before the next message is let go: the one right after /topics off must not pass the
 			// gate, and the one right after /topics must.
 			key, args, recs := h.applyTopicsCommand(context.Background(), set.Owner.OpenID, msg.ChatID, cmd, arg)
@@ -453,98 +400,16 @@ func (h *Manager) botGroupMessage(api botport.Client, set FeishuBotSettings, ev 
 		// In an ordinary (non-topic) opted-in group, top-level messages carry no thread_id.
 		// Accept them only when the owner explicitly @-mentions the bot; replying with reply_in_thread
 		// turns that message into a thread for follow-up replies. Unmentioned messages stay silent.
-		if msg.MessageID == "" || !mentionsBot(msg.Mentions, h.botOpenID(api)) {
+		if msg.MessageID == "" || !botguard.MentionsBot(msg.Mentions, h.botOpenID(api)) {
 			return
 		}
 		from = assistantwire.FeishuFromGroupMention
 	} else {
 		// Issue a question-only owner action so a typed reply in a topic can settle a waiting single-question card
 		// without broadening permissions to plans, tool permissions, or terminal dialogs.
-		action = h.issueMessageAction(channel.Feishu, proto.IxQuestion)
+		action = h.chans.in.actions.Message(channel.Feishu, proto.IxQuestion)
 	}
 	h.handToAssistant(api, ev, raw, action, from, since, pass, true)
-}
-
-// topicAnswerOnlyCandidate reports whether an unmentioned owner message in a require_owner_mention group may be
-// forwarded solely to settle a waiting single-question card in its topic: it must be a plain text or rich-text reply
-// inside an existing topic (not a top-level message or new topic root), non-forward, without attachments, without
-// mentions of others, and not a slash command.
-func topicAnswerOnlyCandidate(ev botcard.MessageEvent) bool {
-	msg := ev.Message
-	if msg.ThreadID == "" {
-		return false
-	}
-	hasReplyAnchor := (msg.RootID != "" && msg.RootID != msg.MessageID) || (msg.ParentID != "" && msg.ParentID != msg.MessageID)
-	if !hasReplyAnchor {
-		return false
-	}
-	if msg.MessageType != "text" && msg.MessageType != "post" {
-		return false
-	}
-	if len(msg.Mentions) > 0 {
-		return false
-	}
-	if msg.MessageType == "post" && postHasDisallowedAnswerTag(msg.Content) {
-		return false
-	}
-	content := botcard.ParseContent(msg.MessageType, msg.Content, msg.Mentions)
-	if content.Forward || len(content.Media) > 0 {
-		return false
-	}
-	text := strings.TrimSpace(content.Text)
-	if text == "" {
-		return false
-	}
-	if strings.HasPrefix(text, "/") || strings.HasPrefix(text, "／") { // i18n-ignore: command slash
-		return false
-	}
-	return true
-}
-
-// postHasDisallowedAnswerTag checks whether a rich-text post contains @-mentions or embedded attachments even when
-// structured mentions are absent or keys are empty.
-func postHasDisallowedAnswerTag(raw string) bool {
-	type node struct {
-		Tag      string `json:"tag"`
-		Elements []node `json:"elements"`
-	}
-	type body struct {
-		Content [][]node `json:"content"`
-	}
-	var walk func([]node) bool
-	walk = func(nodes []node) bool {
-		for _, n := range nodes {
-			switch n.Tag {
-			case "at", "img", "media", "file":
-				return true
-			}
-			if walk(n.Elements) {
-				return true
-			}
-		}
-		return false
-	}
-	check := func(b body) bool {
-		for _, para := range b.Content {
-			if walk(para) {
-				return true
-			}
-		}
-		return false
-	}
-	var flat body
-	if json.Unmarshal([]byte(raw), &flat) == nil && flat.Content != nil {
-		return check(flat)
-	}
-	var byLang map[string]body
-	if json.Unmarshal([]byte(raw), &byLang) == nil {
-		for _, b := range byLang {
-			if check(b) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // handTopicAnswerOnly forwards a narrow unmentioned topic reply to the assistant with a question-only owner action and
@@ -554,7 +419,7 @@ func (h *Manager) handTopicAnswerOnly(api botport.Client, ev botcard.MessageEven
 	if !h.beginBotHandoff(api, ev, true) {
 		return
 	}
-	action := h.issueMessageAction(channel.Feishu, proto.IxQuestion)
+	action := h.chans.in.actions.Message(channel.Feishu, proto.IxQuestion)
 	err := h.toAssistantSince(assistantwire.MethodFeishuMessage, assistantwire.FeishuMessage{
 		Event:  raw,
 		Action: action,
@@ -590,10 +455,13 @@ func (h *Manager) botAIElsewhere(api botport.Client, set FeishuBotSettings, ev b
 		return // the bot cannot tell which @ is its own: nothing is taken
 	}
 	isBot := func(m botcard.Mention) bool { return m.ID.OpenID == botID }
-	if !mentionsBot(msg.Mentions, botID) {
+	if !botguard.MentionsBot(msg.Mentions, botID) {
 		return
 	}
 	if _, ok := botcard.AICommand(content.StripLeadingMentions(msg.Mentions, isBot)); !ok {
+		return
+	}
+	if h.observeBotMention(api, set, ev) {
 		return
 	}
 	h.takeAISource(msg.ChatID, msg.MessageID, "")
@@ -606,7 +474,7 @@ func (h *Manager) botAIElsewhere(api botport.Client, set FeishuBotSettings, ev b
 func (h *Manager) botOpenID(api botport.Client) string {
 	b := &h.bots
 	b.mu.Lock()
-	id := b.info.OpenID
+	id := h.bots.link.Info().OpenID
 	b.mu.Unlock()
 	if id != "" {
 		return id
@@ -615,12 +483,12 @@ func (h *Manager) botOpenID(api botport.Client) string {
 	defer cancel()
 	info, err := api.BotInfo(ctx)
 	if err != nil {
-		h.logf("bots: bot info: %v", err)
+		h.logf("bots: bot info lookup failed")
 		return ""
 	}
 	b.mu.Lock()
-	if b.api == api {
-		b.info = info
+	if h.bots.link.Client() == api {
+		h.bots.link.SetInfo(info)
 	}
 	b.mu.Unlock()
 	return info.OpenID
@@ -634,11 +502,14 @@ func (h *Manager) useAISourceReply(messageID string, fullReply bool) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	src := b.set.aiSource(messageID, b.clock().UTC())
-	if b.set.Owner == nil || src == nil || src.Replies >= src.repliesMax() || fullReply && !b.set.SourceReportFullReply {
+	if b.set.Owner == nil || src == nil || b.set.groupChatBlocked(src.ChatID) || src.Replies >= src.repliesMax() || fullReply && !b.set.SourceReportFullReply {
 		return false
 	}
 	src.Replies++
-	h.saveBotSettingsLocked()
+	if err := h.saveBotSettingsLocked(); err != nil {
+		src.Replies--
+		return false
+	}
 	return true
 }
 
@@ -651,6 +522,11 @@ func (h *Manager) takeAISource(chatID, messageID, kind string) {
 	if b.set.Owner == nil || b.set.aiSource(messageID, b.clock().UTC()) != nil {
 		return
 	}
+	b.takeAISourceLocked(chatID, messageID, kind)
+	h.saveBotSettingsLocked()
+}
+
+func (b *botHub) takeAISourceLocked(chatID, messageID, kind string) {
 	now := b.clock().UTC()
 	kept := slices.DeleteFunc(slices.Clone(b.set.AISources), func(s BotAISource) bool {
 		keep := botAISourcesKeepFor
@@ -664,7 +540,6 @@ func (h *Manager) takeAISource(chatID, messageID, kind string) {
 		kept = kept[len(kept)-botAISourcesKeep:]
 	}
 	b.set.AISources = kept
-	h.saveBotSettingsLocked()
 }
 
 // errBotSourceReply: a reply under a message taken through /ai that the bot may not write.

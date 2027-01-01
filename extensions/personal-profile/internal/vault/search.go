@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 type Hit struct {
@@ -21,6 +22,46 @@ type SearchResult struct {
 	Hits    []Hit  `json:"hits"`
 }
 
+func containsProtectedValue(text, lowerText, secret string) (bool, string) {
+	if secret == "" {
+		return false, lowerText
+	}
+	if strings.Contains(text, secret) {
+		return true, lowerText
+	}
+	if utf8.RuneCountInString(secret) >= 4 {
+		if lowerText == "" {
+			lowerText = strings.ToLower(text)
+		}
+		if strings.Contains(lowerText, strings.ToLower(secret)) {
+			return true, lowerText
+		}
+	}
+	return false, lowerText
+}
+
+func containsSecretValue(text string, fields []field) bool {
+	if text == "" {
+		return false
+	}
+	lowerText := ""
+	for _, item := range fields {
+		if item.level != L3 || item.value == "" {
+			continue
+		}
+		var matched bool
+		if matched, lowerText = containsProtectedValue(text, lowerText, item.value); matched {
+			return true
+		}
+		for _, pair := range item.entries {
+			if matched, lowerText = containsProtectedValue(text, lowerText, pair.value); matched {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func matches(query, title, alias string, tags []string, fields []field) bool {
 	contains := func(value string) bool { return strings.Contains(strings.ToLower(value), query) }
 	if contains(title) || contains(alias) || slices.ContainsFunc(tags, contains) {
@@ -28,11 +69,12 @@ func matches(query, title, alias string, tags []string, fields []field) bool {
 	}
 	for _, item := range fields {
 		switch item.spec.Semantic {
-		case "custom", "model", "insurer", "policy_type", "program", "tier":
+		case "custom", "model", "insurer", "policy_type", "program", "tier",
+			"alias", "display_name", "account_alias", "category":
 			if item.level == L1 && contains(item.value) {
 				return true
 			}
-		case "alias", "display_name", "account_alias", "category", "province", "city", "district":
+		case "province", "city", "district":
 			if item.level != L3 && contains(item.value) {
 				return true
 			}
@@ -55,11 +97,28 @@ func (service *Service) Search(query string, channel Channel) (SearchResult, err
 	result := SearchResult{Version: version}
 	query = strings.ToLower(strings.TrimSpace(query))
 	add := func(hit Hit, alias string, tags []string, fields []field) {
+		matchTitle := hit.Title
+		if containsSecretValue(hit.Title, fields) {
+			hit.Title = "****"
+			matchTitle = ""
+		}
+		if containsSecretValue(alias, fields) {
+			alias = ""
+		}
+		var safeTags []string
+		if len(tags) > 0 {
+			safeTags = make([]string, 0, len(tags))
+			for _, tag := range tags {
+				if !containsSecretValue(tag, fields) {
+					safeTags = append(safeTags, tag)
+				}
+			}
+		}
 		if channel == ChannelChat {
 			fields = slices.DeleteFunc(fields, func(item field) bool { return item.level == L3 })
 		}
 		ct, custom := state.CustomTypes[hit.TemplateID]
-		if len(fields) == 0 || (!matches(query, hit.Title, alias, tags, fields) && !strings.Contains(strings.ToLower(ct.Name), query)) {
+		if len(fields) == 0 || (!matches(query, matchTitle, alias, safeTags, fields) && !strings.Contains(strings.ToLower(ct.Name), query)) {
 			return
 		}
 		if custom {

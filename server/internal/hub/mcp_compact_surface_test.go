@@ -89,13 +89,17 @@ func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
 	}
 	setManagerJSON(t, h, "assistant.sota_tool_surface", true)
 	svc := connectAssistant(t, h, store).svc
-	request := func(method string, params any) any {
+	marshal := func(v any) json.RawMessage {
 		t.Helper()
-		raw, err := json.Marshal(params)
+		b, err := json.Marshal(v)
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, handled, err := svc.NodeRequest(ctx, "box", method, raw)
+		return b
+	}
+	request := func(method string, params any) any {
+		t.Helper()
+		out, handled, err := svc.NodeRequest(ctx, "box", method, marshal(params))
 		if err != nil || !handled {
 			t.Fatalf("%s handled=%v: %v", method, handled, err)
 		}
@@ -103,13 +107,9 @@ func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
 	}
 	list := func(session string, supportsSOTA, supportsScene bool) assistantwire.MCPToolsReply {
 		t.Helper()
-		out := request(assistantwire.NodeMCPTools, map[string]any{
+		raw := marshal(request(assistantwire.NodeMCPTools, map[string]any{
 			"session_id": session, "assistant": true, "with_sota_surface": supportsSOTA, "with_sota_surface_scene": supportsScene,
-		})
-		raw, err := json.Marshal(out)
-		if err != nil {
-			t.Fatal(err)
-		}
+		}))
 		var reply assistantwire.MCPToolsReply
 		if err := json.Unmarshal(raw, &reply); err != nil || reply.Error != "" || len(reply.Tools) == 0 {
 			t.Fatalf("discovery: %s (%v)", raw, err)
@@ -149,9 +149,9 @@ func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
 		!hasTool(leader, toolfold.AdvancedSendTool, true) || !dispatchOffersTodo(leader) {
 		t.Fatal("direction discovery did not advertise its compact core")
 	}
-	for _, legacy := range []string{"todo_get", "todo_list", "todo_create", "todo_update"} {
-		if slices.ContainsFunc(leader.Tools, func(tool proto.Tool) bool { return tool.Name == legacy }) {
-			t.Fatalf("direction discovery still lists the legacy alias %s", legacy)
+	for name, folded := range map[string]bool{"todo_get": true, "todo_update": true, "todo_list": false, "todo_create": false} {
+		if hasTool(leader, name, false) || hasTool(leader, name, true) != folded {
+			t.Fatalf("direction discovery: %s must be absent from startup, folded=%t", name, folded)
 		}
 	}
 	if reply := list(mainID, true, false); !reply.SOTASurface || reply.SOTAScene != "" ||
@@ -163,7 +163,7 @@ func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
 			t.Fatal("legacy main client or ordinary conversation changed its tool surface")
 		}
 	}
-	args := json.RawMessage(`{"title":"Fix example","prompt":"Update the example","machine":"box","cwd":"/code/app","readonly":false,"workspace":"none","done_when":["example builds"],"user_requested":false}`)
+	args := json.RawMessage(`{"title":"Fix example","prompt":"Update the example","machine":"box","cwd":"/code/app","readonly":false,"workspace":"none","done_when":["example builds"],"goal":"Make the example runnable","started_why":"The sample failed to build","user_requested":false}`)
 	if res := call("ordinary", toolfold.DispatchTool, args); !res.IsError {
 		t.Fatalf("ordinary conversation accepted task_dispatch: %+v", res)
 	}
@@ -195,16 +195,16 @@ func TestMCPAssistantSurfacesDispatchAndRollback(t *testing.T) {
 		if err := json.Unmarshal(row.Tasks, &tasks); err != nil || len(tasks) != 1 || tasks[0].Role != "worker" || tasks[0].Title != "Fix example" || tasks[0].UserRequested {
 			t.Fatalf("persisted task plan: %s (%v)", row.Tasks, err)
 		}
+		if b := tasks[0].Brief; b == nil || b.Reason != "The sample failed to build" || b.Goal != "Make the example runnable" ||
+			!slices.Equal(b.Criteria, []string{"example builds"}) || b.Request != nil || b.Result != nil {
+			t.Fatalf("compact dispatch lost its brief or invented an owner request or result: %+v", b)
+		}
 	default:
 		t.Fatal("no task plan was persisted")
 	}
 	createTodo := func(session, title string) string {
 		t.Helper()
-		input, err := json.Marshal(map[string]string{"title": title})
-		if err != nil {
-			t.Fatal(err)
-		}
-		res := call(session, "todo_create", input)
+		res := call(session, "todo_create", marshal(map[string]string{"title": title}))
 		if res.IsError || len(res.Content) == 0 {
 			t.Fatalf("create an existing to-do: %+v", res)
 		}

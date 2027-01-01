@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,17 +34,16 @@ func TestLarkReadGroupCommandsDefaultMode(t *testing.T) {
 			n := codexTestNode(t)
 			fh := withFakeHub(t, n)
 			cwd := t.TempDir()
-			p, c, _ := newFakeCodex(t, n, cwd)
-			p.id, c.threadID = testThread, testThread
+			p, _, _ := newFakeCodexOn(t, n, cwd, agentexec.CodexLink{Thread: testThread}, func(s *procNow) { s.ID = testThread })
 			n.processes.Register(testThread, "", p)
 			n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 			n.editPolicy(func(c *proto.AssistantLark) { c.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"} })
-			n.larkRisks = map[string]string{"\x00im +messages-resources-download": "write", "\x00im +chat-messages-list": "read",
-				"\x00im +threads-messages-list": "read"}
+			knowsRisks(t, n, map[string]string{"\x00im +messages-resources-download": "write", "\x00im +chat-messages-list": "read",
+				"\x00im +threads-messages-list": "read"})
 			n.noteModes(testThread, "default", "")
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 			raw, _ := json.Marshal(map[string]string{"command": tc.command})
-			out, err := n.larkGate(context.Background(), hookInput{SessionID: testThread, Cwd: cwd, ToolInput: raw}, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			out, err := preToolOutput(n.larkGate(context.Background(), hookInput{SessionID: testThread, Cwd: cwd, ToolInput: raw}, tc.command, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)}))
 			if err != nil {
 				t.Fatal(err)
 			}

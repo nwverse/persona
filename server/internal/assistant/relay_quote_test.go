@@ -10,6 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -17,7 +21,7 @@ import (
 )
 
 // planBrief is who started work session hands out now, as task_plan, agent_start and the others record it.
-func planBrief(t *testing.T, d *dispatchPolicyHarness, session string) briefRecord {
+func planBrief(t *testing.T, d *dispatchPolicyHarness, session string) briefs.BriefRecord {
 	t.Helper()
 	return d.s.briefOrigin(context.Background(), "server", session)
 }
@@ -48,7 +52,7 @@ func TestQuotedRequestReachesTheLeadersBrief(t *testing.T) {
 		!slices.Equal(r.Via, []string{d.mainID}) {
 		t.Fatalf("request = %+v", r)
 	}
-	if b.StartedBy != briefByLeader || b.Trigger != "conversation" || b.Conversation != d.leaderID {
+	if b.StartedBy != briefs.ByLeader || b.Trigger != "conversation" || b.Conversation != d.leaderID {
 		t.Fatalf("brief = %+v", b)
 	}
 }
@@ -65,7 +69,7 @@ func TestRelayWithoutQuoteHasNoRequest(t *testing.T) {
 		t.Fatalf("a quote block without quote:\n%s", item.Text)
 	}
 	d.f.setItems(item)
-	if b := planBrief(t, d, d.leaderID); b.Request != nil || b.StartedBy != briefByLeader {
+	if b := planBrief(t, d, d.leaderID); b.Request != nil || b.StartedBy != briefs.ByLeader {
 		t.Fatalf("brief = %+v", b)
 	}
 }
@@ -225,16 +229,19 @@ func TestRelayedQuoteSaysWhenAndWhereInPlainWords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	quote := &relayRequest{BriefRequest: BriefRequest{Text: quotedWords, At: time.Date(2026, 12, 5, 11, 40, 0, 0, time.UTC),
+	quote := &quoteverify.Request{BriefRequest: briefs.BriefRequest{Text: quotedWords, At: time.Date(2026, 12, 5, 11, 40, 0, 0, time.UTC),
 		Conversation: "conv-owner", MessageID: "m-owner"}}
-	msg := relayMsg{From: "conv-owner", FromTitle: "主对话", Tool: "conversation_send", Text: "take this one", Hop: 1, Quote: quote}
+	msg := relay.Message{From: "conv-owner", FromTitle: "主对话", Tool: "conversation_send", Text: "take this one", Hop: 1, Quote: quote}
+	var quoteBook titlebook.Book
+	quoteBook.Set("m", "conv-owner", "1205 | 研究 | 导出", "user")
+	quoteTitles, _ := quoteBook.Snapshot()
 	for _, tc := range []struct {
 		name string
 		w    quoteWords
 		want string
 	}{
 		{"the main conversation", quoteWords{main: "conv-owner", zone: shanghai}, "（12月5日 19:40，在主对话里说的）"},
-		{"a conversation with a name of its own", quoteWords{titles: map[string]shownTitle{"conv-owner": {title: "1205 | 研究 | 导出"}}, zone: shanghai},
+		{"a conversation with a name of its own", quoteWords{titles: quoteTitles, zone: shanghai},
 			"（12月5日 19:40，在「1205 | 研究 | 导出」里说的）"},
 		{"no name for it: the place goes unsaid rather than as an id", quoteWords{zone: shanghai}, "（12月5日 19:40）"},
 		{"the owner reads English", quoteWords{main: "conv-owner", zone: shanghai, lang: "English"}, "(December 5, 19:40, said in the main chat)"},

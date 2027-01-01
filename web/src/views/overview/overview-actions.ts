@@ -61,7 +61,7 @@ export function overviewActions(
     // Apply directory visibility to the issuing session before folding. A hidden child
     // must not claim a visible parent's independent terminal wait.
     const issuer = sessionFor(ix);
-    if (issuer?.hidden_by_directory) continue;
+    if (issuer?.hidden_by_directory || issuer?.session_hidden) continue;
     // Even a held or queued card should not appear again as an uncarded wait.
     occupied.add(homeKey(ix));
     occupied.add(agentKey(ix));
@@ -70,13 +70,15 @@ export function overviewActions(
     const session_id = requestHome(ix);
     const home = sessionFor(ix, machine_id, session_id);
     if (isMuted(home ?? { machine_id, session_id }, mutes) || isMuted(issuer ?? ix, mutes)) continue;
-    if (home?.hidden_by_directory) standaloneCards.add(ix.id);
+    if (home?.hidden_by_directory || home?.session_hidden) standaloneCards.add(ix.id);
     byId.set(ix.id, ix);
   }
   const cards = [...byId.values()];
   // A recent answer also folds into the parent's row. Ignore hidden children here too.
   const visibleAnswers = Object.fromEntries(Object.entries(answered).filter(
     ([, { ix }]) => !ix.folded_under || !sessionFor(ix)?.hidden_by_directory,
+  ).filter(
+    ([, { ix }]) => !ix.folded_under || !sessionFor(ix)?.session_hidden,
   ));
   const waiting = answeredSessions(sessions, cards, visibleAnswers);
   const dialogs = waiting.filter((s, index) => {
@@ -84,12 +86,16 @@ export function overviewActions(
     if (s.hidden_by_directory || s !== sessions[index] || !runtimeNeedsYou(s) || s.quiet || isMuted(s, mutes)) return false;
     if (s.view?.reason?.kind === "cards" || occupied.has(agentKey(s)) || occupied.has(homeKey(s))) return false;
     return !terminals || terminals.has(agentKey(s));
-  });
+  }).filter((s) => !s.session_hidden);
   // The agent_asks evidence belongs to the live card itself, never a second decision row.
   const decisions = homeNeedsYouDecisions(todos);
-  const { current, recheck } = partitionDecisionTodos(decisions, now);
+  const { current: fresh, recheck } = partitionDecisionTodos(decisions, now);
+  // Quiet decisions stay reachable but do not contribute to the Overview alert.
+  // A live interaction still has its own urgency, even when its session is quiet.
+  const current = fresh.filter((todo) => !todo.quiet);
+  const quiet = fresh.filter((todo) => todo.quiet);
   const actionSessions = [...sessions, ...resolvedSessions];
-  return { cards, standaloneCards, dialogs, current, recheck, actionSessions, count: cards.length + dialogs.length + current.length };
+  return { cards, standaloneCards, dialogs, current, quiet, recheck, actionSessions, count: cards.length + dialogs.length + current.length };
 }
 
 export function missingWaits(page: Session[], terminals?: ReadonlySet<string>) {

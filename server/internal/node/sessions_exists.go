@@ -23,18 +23,15 @@ func (n *Node) sessionsExists(ctx context.Context, p devicewire.SessionsExistsPa
 	if err := ctx.Err(); err != nil {
 		return none, err
 	}
-	n.mu.Lock()
-	list, at := n.sessionProbeList, n.sessionProbeAt
-	n.mu.Unlock()
+	list, at := n.inventory.Probe()
 	if !sessionexec.FreshProbeInventory(at, time.Now()) {
 		return none, errors.New("sessions.exists: fresh session inventory unavailable")
 	}
 	if sessionexec.InventoryContains(list, string(p.SessionID)) {
 		return devicewire.SessionsExistsReply{Exists: true}, nil
 	}
-	_, reopenable := n.reopenableSegment(ctx, string(p.SessionID))
 	if err := ctx.Err(); err != nil {
 		return none, err
 	}
-	return devicewire.SessionsExistsReply{Exists: reopenable}, nil
+	return devicewire.SessionsExistsReply{Exists: false}, nil
 }

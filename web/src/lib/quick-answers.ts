@@ -4,18 +4,30 @@
 // are the chat card's (views/chat/Interactions.tsx sends them through the same resolve).
 import { approvalReviewMayApply, approvalRules } from "./approval-impact-load";
 import { confirmationEnabled } from "./approval-confirmation";
+import { isOutwardCard, outboundApprovalAllowed } from "./outbound-body";
 import { t } from "../i18n";
 import type { Resolution } from "./answered";
 import { isCommandInput, isSecretHandoff, isSecretRun } from "./tool-detail";
 import { supervisorHeld } from "./supervisor-held";
 import type { Interaction } from "./types";
 
+/** The manager requires the owner to open the complete card before Allow is offered (#44271): the field is sent on
+ *  both the Interaction and its mirrored `card` (schema/wire/card-actions.schema.json), so either one is honored. */
+export function requiresReview(ix: Interaction): boolean {
+  return ix.requires_review === true || ix.card?.requires_review === true;
+}
+
 /** A permission card only its own form can allow: it has fields to fill in (#4987), sender choices to inspect on the
  *  card, it is a password card (#1137), answered only with the password typed on it, a hand-off card (#3962), approved
- *  only on the card, or a command waiting for a line (#14527), answered only with the line typed on it. Its quick paths
- *  (a row's answers, a notification's buttons) open the chat instead. */
+ *  only on the card, a command waiting for a line (#14527), answered only with the line typed on it, or a card the
+ *  manager marks review-required (#44271), whose complete text must be opened before Allow. Its quick Allow paths (a
+ *  row's Allow, a notification's Allow) open the card instead. Quick Deny keeps its existing behavior: the callers that
+ *  offer it handle a review card separately. */
 export function needsFieldValues(ix: Interaction): boolean {
-  return ix.kind === "permission" && (!!ix.fields?.length || !!ix.sender_options?.length || !!ix.lint_report?.hard_blocks?.length || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix));
+  return ix.kind === "permission" && (
+    requiresReview(ix) ||
+    !!ix.fields?.length || !!ix.sender_options?.length || !!ix.lint_report?.hard_blocks?.length || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix)
+  );
 }
 
 /** What a permission card's "Allow" sends. */
@@ -45,8 +57,13 @@ export function quickAnswers(ix: Interaction): QuickChoice[] | null {
   if (supervisorHeld(ix)) return null;
   switch (ix.kind) {
     case "permission": {
-      if (needsFieldValues(ix)) return null;
       const deny = { key: "deny", label: t("chat-interactions.deny"), body: denyBody() };
+      // #44271: no one-tap Allow for a review-required card; the row opens the complete card. Deny stays quick: the
+      // protocol preserves Deny and dismissal unless another field changes them.
+      if (requiresReview(ix)) return [deny];
+      if (needsFieldValues(ix)) return null;
+      // U1-V2: no one-tap Allow on an outward card or an incomplete outward body; quick Deny stays.
+      if (isOutwardCard(ix) || !outboundApprovalAllowed(ix)) return [deny];
       const rules = reviewRules(ix);
       if (rules === undefined) return [];
       if (rules?.approvalImpact(ix)) return [deny];

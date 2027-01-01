@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation/voice"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -123,7 +124,7 @@ func originDeviceID(ctx context.Context) string {
 	if p.ID != "" && p.PairHash == "" && (p.Role == roleFull || p.Role == roleAnswer) {
 		return p.ID
 	}
-	if dev, _ := ctx.Value(voiceOriginDeviceKey{}).(string); dev != "" {
+	if dev := voice.DeviceFromContext(ctx); dev != "" {
 		return dev
 	}
 	return ""
@@ -194,7 +195,7 @@ func (h *Hub) handoffApprover(r *http.Request, features ...string) (assistantwir
 // handoffGate checks answer res to card id before it is relayed: r to relay (carrying the approver when the manager
 // needs it), or false when it was refused and answered here. An answer to another card passes untouched.
 func (h *Hub) handoffGate(w http.ResponseWriter, r *http.Request, id string, res proto.Resolution) (*http.Request, bool) {
-	ix, known := h.pendingInteraction(id)
+	ix, known := h.reported.cards.Find(id)
 	if known && proto.SecretRunEnvInteraction(ix) {
 		if proto.SecretHandoffDeclines(res) {
 			return r, true

@@ -7,7 +7,9 @@ import {
   captureReturnTarget,
   ExtensionConversation,
   readConversation,
+  startUnavailableMessageKeys,
   type ConversationBinding,
+  type StartUnavailableReason,
 } from "../../lib/extension-conversation";
 import { closePanel, openPanel, useSidePanelHost } from "../../lib/panel";
 import { SidePanel } from "../shell/overlays/SidePanel";
@@ -301,29 +303,25 @@ describe("ExtensionConversationPanel C18 everyday-user states & context scope", 
     expect(conversation.getSnapshot().draft).toBe("");
   });
 
-  it("shows soft archived banner above embedded history and supports starting a new discussion", async () => {
-    const startNew = vi.fn(async (): Promise<ConversationBinding> => ({ status: "unbound" }));
+  it("mounts only the read-only history for an archive even with write handlers and a draft", async ({ onTestFinished }) => {
+    vi.stubGlobal("fetch", async () => Response.json({ items: [] }));
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const startNew = vi.fn();
     const conversation = new ExtensionConversation(origin, intent, undefined, {
       binding: { status: "archived", mid: "hub-1", sid: "conv-42" },
-      context: { title: "Archived plan" },
+      actions: { startNew, sendDraft: startNew },
     });
-
+    conversation.setDraft("unsent");
     renderPanel(conversation);
-    expect(host.querySelector('[data-ext-collab-state="archived"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="rendered-chat"]')).not.toBeNull();
-
-    const startBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("sidepanel.ext_start_new")))!;
-    act(() => startBtn.click());
-    expect(host.querySelector("[data-ext-collab-feedback]")?.textContent).toContain(t("sidepanel.ext_action_unavailable"));
-
-    act(() => conversation.setActions({ startNew }));
-    await act(async () => {
-      startBtn.click();
-      await Promise.resolve();
-    });
-    expect(startNew).toHaveBeenCalledTimes(1);
-    expect(host.querySelector('[data-ext-collab-state="unbound"]')).not.toBeNull();
-  });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(host.querySelector('[data-ext-collab-state="archived"]')?.textContent).toContain(t("sidepanel.ext_archived_notice"));
+    expect(host.querySelector('[data-testid="embedded-readonly-chat"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="rendered-chat"],textarea,[contenteditable=true]')).toBeNull();
+    expect(host.textContent).not.toContain(t("sidepanel.ext_start_new"));
+    expect(host.textContent).not.toContain("unsent");
+    expect(chatSpies.mounts).toBe(0);
+    expect(startNew).not.toHaveBeenCalled();
+  }, 20_000);
 
   it("preserves user draft in invalidated and unsupported states and invokes reconnect/retry callbacks", async () => {
     const reconnect = vi.fn(async (): Promise<ConversationBinding> => ({ status: "active", mid: "hub-1", sid: "conv-42" }));
@@ -364,6 +362,31 @@ describe("ExtensionConversationPanel C18 everyday-user states & context scope", 
   });
 
   it.each(["en", "zh-Hans", "ja"] as const)(
+    "shows each launch refusal in the existing error card and keeps the draft in %s",
+    async (lang) => {
+      await initI18n(lang);
+      const conversation = new ExtensionConversation(origin, intent);
+      conversation.setDraft("Keep this exact draft");
+      try {
+        renderPanel(conversation);
+        for (const reason of Object.keys(startUnavailableMessageKeys) as StartUnavailableReason[]) {
+          act(() => conversation.applyBinding({ status: "unsupported", start_available: false, start_unavailable_reason: reason }));
+          const key = startUnavailableMessageKeys[reason];
+          const message = t(key);
+          expect(message).not.toBe(key);
+          expect(message).not.toBe(t("sidepanel.ext_start_unavailable"));
+          const alert = host.querySelector('[role="alert"][data-ext-collab-state="unsupported"]');
+          expect(alert?.querySelector("p")?.textContent).toBe(message);
+          expect(alert?.querySelector("button")?.textContent).toContain(t("sidepanel.ext_retry"));
+          expect(host.querySelector("textarea")?.value).toBe("Keep this exact draft");
+        }
+      } finally {
+        await initI18n("zh-Hans");
+      }
+    },
+  );
+
+  it.each(["en", "zh-Hans", "ja"] as const)(
     "never exposes internal jargon across all five states in %s",
     async (lang) => {
       await initI18n(lang);
@@ -401,4 +424,30 @@ describe("ExtensionConversationPanel C18 everyday-user states & context scope", 
       }
     },
   );
+
+  it("ignores IME keyCode 229 and Safari/WKWebView post-compositionend Ctrl/Cmd+Enter in unbound draft", async () => {
+    const sendDraft = vi.fn().mockResolvedValue(undefined);
+    const conversation = new ExtensionConversation(origin, intent, undefined, {
+      binding: { status: "unbound" },
+      context: { title: "Weekly plan" },
+    });
+    conversation.setActions({ sendDraft });
+    conversation.setDraft("继续整理周报");
+    renderPanel(conversation);
+
+    const textarea = host.querySelector<HTMLTextAreaElement>("textarea.ext-collab-textarea")!;
+    expect(textarea).not.toBeNull();
+
+    const k229 = new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true });
+    Object.defineProperty(k229, "keyCode", { value: 229 });
+    await act(async () => { textarea.dispatchEvent(k229); });
+    expect(sendDraft).not.toHaveBeenCalled();
+
+    await act(async () => {
+      textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      textarea.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "继续整理周报" }));
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(sendDraft).not.toHaveBeenCalled();
+  });
 });

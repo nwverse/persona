@@ -5,6 +5,8 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,6 +16,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -35,13 +40,20 @@ func agyNode(t *testing.T, rows map[string][]host.Agent) *Node {
 	t.Helper()
 	root := t.TempDir()
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", filepath.Join(root, "antigravity-cli"))
-	n := &Node{home: root, dir: filepath.Join(root, "node"), bin: "/opt/personad", hostAgents: rows, agents: map[string]host.Agent{}}
-	for _, as := range rows {
+	n := &Node{home: root, dir: filepath.Join(root, "node"), bin: "/opt/personad", panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil)}
+	for kind, as := range rows {
+		seedHostAnswer(n, kind, 1, as, nil)
 		for _, a := range as {
-			n.agents[otherSession(a)] = a
+			seedLiveAgent(n, otherSession(a), a)
 		}
 	}
 	return n
+}
+
+// agyReportedIn is the one conversation the pane of row id is reported in, "" when that is contested.
+func agyReportedIn(n *Node, id, pane string) string {
+	pair, _ := n.panes.View().AgyReportsOf(id, pane)
+	return pair.Agreed()
 }
 
 func TestAgyHookReportBindsEveryEngine(t *testing.T) {
@@ -55,68 +67,15 @@ func TestAgyHookReportBindsEveryEngine(t *testing.T) {
 		row := agyRow(p.pane, "")
 		n := agyNode(t, map[string][]host.Agent{p.kind: {row}})
 		id := otherSession(row)
-		if got := n.rawAgyConversationLocked(id, p.pane); got != "" {
+		if got := agyReportedIn(n, id, p.pane); got != "" {
 			t.Fatalf("%s: conversation before any report: %q", p.pane, got)
 		}
 		if r := n.hookReport(p.pane, "PreInvocation", hookConvA); r["ok"] != true {
 			t.Fatalf("%s: report refused", p.pane)
 		}
-		if got := n.rawAgyConversationLocked(id, p.pane); got != hookConvA {
+		if got := agyReportedIn(n, id, p.pane); got != hookConvA {
 			t.Errorf("%s: conversation = %q", p.pane, got)
 		}
-	}
-}
-
-func TestAgyHookReportConflicts(t *testing.T) {
-	a, b := agyRow("w1:p1", ""), agyRow("w1:p2", "")
-	n := agyNode(t, map[string][]host.Agent{host.Herdr: {a, b}})
-	n.hookReport("w1:p1", "PreInvocation", hookConvA)
-	n.hookReport("w1:p2", "PreInvocation", hookConvA)
-	for _, row := range []host.Agent{a, b} {
-		if got := n.rawAgyConversationLocked(otherSession(row), row.PaneID); got != "" {
-			t.Errorf("two panes in one conversation: %s reads %q", row.PaneID, got)
-		}
-	}
-	n.hookReport("w1:p2", "PreInvocation", hookConvB) // the second pane moves on: the first is alone again
-	if got := n.rawAgyConversationLocked(otherSession(a), "w1:p1"); got != hookConvA {
-		t.Errorf("after the other pane moved: %q", got)
-	}
-	if !n.agyConversationClaimedElsewhereLocked("w1:p1", hookConvB) {
-		t.Error("the conversation of pane 2 is not claimed against pane 1")
-	}
-}
-
-func TestAgyHookAndHerdrReportsMustAgree(t *testing.T) {
-	row := agyRow("w1:p1", hookConvA)
-	n := agyNode(t, map[string][]host.Agent{host.Herdr: {row}})
-	id := otherSession(row)
-	if got := n.rawAgyConversationLocked(id, "w1:p1"); got != hookConvA {
-		t.Fatalf("herdr alone: %q", got)
-	}
-	n.hookReport("w1:p1", "PreInvocation", hookConvA)
-	if got := n.rawAgyConversationLocked(id, "w1:p1"); got != hookConvA {
-		t.Errorf("both agree: %q", got)
-	}
-	n.hookReport("w1:p1", "PreInvocation", hookConvB)
-	if got := n.rawAgyConversationLocked(id, "w1:p1"); got != "" {
-		t.Errorf("both disagree: %q", got)
-	}
-}
-
-func TestAgyConflictingPaneStillBlocksOtherClaims(t *testing.T) {
-	a := agyRow("w1:p1", hookConvA)
-	b := agyRow("w1:p2", hookConvA)
-	c := agyRow("w1:p3", hookConvB)
-	n := agyNode(t, map[string][]host.Agent{host.Herdr: {a, b, c}})
-	n.hookReport(b.PaneID, "PreInvocation", hookConvB)
-	for _, row := range []host.Agent{a, b, c} {
-		if got := n.rawAgyConversationLocked(otherSession(row), row.PaneID); got != "" {
-			t.Errorf("pane %s read a contested conversation", row.PaneID)
-		}
-	}
-	n.hookReport(b.PaneID, "PreInvocation", hookConvA)
-	if got := n.rawAgyConversationLocked(otherSession(c), c.PaneID); got != hookConvB {
-		t.Error("the unique report should read again")
 	}
 }
 
@@ -291,10 +250,20 @@ func TestAgyHooksInstall(t *testing.T) {
 		t.Fatalf("install: %v %v", changed, err)
 	}
 	b, _ := os.ReadFile(agyPluginFile(path, "hooks.json"))
-	for _, part := range []string{"'/opt/my tools/personad' hook --persona-home /data/persona --agy Stop", `"timeout": 5`} {
-		if !strings.Contains(string(b), part) {
-			t.Errorf("plugin hooks %s lacks %q", b, part)
-		}
+	var top map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(b, &top); err != nil {
+		t.Fatal(err)
+	}
+	var stop []struct {
+		Command string `json:"command"`
+		Timeout int    `json:"timeout"`
+		Type    string `json:"type"`
+	}
+	if err := json.Unmarshal(top["persona-agy"]["Stop"], &stop); err != nil {
+		t.Fatal(err)
+	}
+	if wantCmd := agyHookCommand("/opt/my tools/personad", "/data/persona", "/home/u", "Stop"); len(stop) != 1 || stop[0].Command != wantCmd || stop[0].Timeout != 5 || stop[0].Type != "command" {
+		t.Errorf("plugin hooks Stop = %+v, want command %q timeout 5 type command", stop, wantCmd)
 	}
 	if err := filepath.WalkDir(dir, func(p string, entry fs.DirEntry, err error) error {
 		if err == nil && !entry.IsDir() {
@@ -353,7 +322,8 @@ func TestAgyHooksStableBinary(t *testing.T) {
 			t.Fatal(err)
 		}
 		want, err := agyHooksWanted(tc.bin, "", home)
-		if err != nil || stableAgyHookBin(tc.bin, home) != tc.want || !strings.Contains(string(want), tc.want+" hook") {
+		wantCmd := agyHookCommand(tc.want, "", home, "Stop")
+		if err != nil || stableAgyHookBin(tc.bin, home) != tc.want || !strings.Contains(string(want), wantCmd) {
 			t.Fatalf("binary selection for %o %q: %s %v", tc.mode, tc.bin, want, err)
 		}
 	}
@@ -366,39 +336,71 @@ func TestAgyHooksStableBinary(t *testing.T) {
 func TestAgyPostToolUsePreservesLifecycle(t *testing.T) {
 	n := agyNode(t, nil)
 	for _, event := range []string{"PreInvocation", "Stop"} {
-		prev := agyHookReport{conversation: hookConvA, path: filepath.Join(n.agyDataRoot(), "original"), event: event, promptDigest: "turn", invocationSteps: 7, settled: event == "Stop"}
-		n.agyReports = map[string]agyHookReport{"w1:p1": prev}
+		settled := event == "Stop"
+		seedAgyReport(n, "w1:p1", panes.NewAgyReport(hookConvB, "", "", time.Time{})) // another conversation: nothing carries over
+		seedAgyReport(n, "w1:p1", panes.NewAgyReport(hookConvA, "original", "PreInvocation", time.Time{}).WithTurn("turn", 7, false))
+		seedAgyReport(n, "w1:p1", panes.NewAgyReport(hookConvA, "original", event, time.Time{}).WithTurn("turn", 7, settled))
 		in, _ := json.Marshal(nodeclient.AgyReport{Event: "PostToolUse", Conversation: hookConvA, TranscriptPath: filepath.Join(n.agyDataRoot(), "tool"), PromptDigest: "tool", InvocationSteps: 99,
-			Settled: !prev.settled, LoopbackAddr: "127.0.0.1:12345", PID: 42})
+			Settled: !settled, LoopbackAddr: "127.0.0.1:12345", PID: 42})
 		n.agyHookKind(sockRequest{Pane: "w1:p1", Input: in})
-		got := n.agyReports["w1:p1"]
-		if !got.at.After(prev.at) || got.loopbackAddr != "127.0.0.1:12345" || got.pid != 42 {
+		n.hookReport("w1:p1", "PostToolUse", hookConvA) // says no endpoint: the one before stays
+		got := n.panes.View().AgyReport("w1:p1")
+		if addr, pid := got.Process(); got.At().IsZero() || addr != "127.0.0.1:12345" || pid != 42 {
 			t.Fatalf("tool observation metadata: %+v", got)
 		}
-		// Each landed step bumps toolReports, so the list follows it (#26900); the lifecycle fields stay.
-		if got.toolReports != prev.toolReports+1 {
-			t.Fatalf("tool reports %d, want %d", got.toolReports, prev.toolReports+1)
-		}
-		got.toolReports = prev.toolReports
-		n.hookReport("w1:p1", "PostToolUse", hookConvA)
-		if later := n.agyReports["w1:p1"]; later.loopbackAddr != got.loopbackAddr || later.pid != got.pid {
-			t.Fatalf("tool observation lost endpoint metadata: %+v", later)
-		}
-		got.at, got.loopbackAddr, got.pid = prev.at, prev.loopbackAddr, prev.pid
-		if got != prev {
+		if got.Event() != event || got.PromptDigest() != "turn" || got.InvocationSteps() != 7 || got.Settled() != settled {
 			t.Fatalf("tool observation erased %s lifecycle: %+v", event, got)
 		}
 	}
 	n.hookReport("w1:p1", "PostToolUse", hookConvB)
-	if got := n.agyReports["w1:p1"]; got.event != "PostToolUse" || got.promptDigest != "" || got.invocationSteps != 0 || got.settled || got.loopbackAddr != "" || got.pid != 0 {
+	got := n.panes.View().AgyReport("w1:p1")
+	if addr, pid := got.Process(); got.Event() != "PostToolUse" || got.PromptDigest() != "" || got.InvocationSteps() != 0 || got.Settled() || addr != "" || pid != 0 {
 		t.Fatalf("new conversation inherited lifecycle or endpoint metadata: %+v", got)
 	}
 }
 
 func TestAgyHooksDefaultDirOmitsHomeFlag(t *testing.T) {
-	cmd := agyHookCommand("/bin/personad", "", "/h", "Stop")
+	cmd := agyHookCommandFor("linux", "/bin/personad", "", "/h", "Stop")
 	if cmd != "/bin/personad hook --agy Stop" {
 		t.Errorf("cmd = %q", cmd)
+	}
+}
+
+func TestAgyHookCommandQuoting(t *testing.T) {
+	t.Setenv("PERSONA_HOME", "")
+	for _, tc := range []struct {
+		name, goos, bin, dir, home, event, want string
+	}{
+		{
+			"windows quotes the binary", "windows",
+			`C:\Program Files\Persona\bin\persona-node.exe`, "", `C:\Users\Test User`, "Stop",
+			`"C:\Program Files\Persona\bin\persona-node.exe" hook --agy Stop`,
+		},
+		{
+			"windows quotes a home directory with spaces", "windows",
+			`C:\Program Files\Persona\bin\persona-node.exe`, `D:\Persona Data\node`, `C:\Users\Test User`, "PostToolUse",
+			`"C:\Program Files\Persona\bin\persona-node.exe" hook --persona-home "D:\Persona Data\node" --agy PostToolUse`,
+		},
+		{
+			"linux keeps POSIX quoting", "linux",
+			"/opt/my tools/personad", "/data/persona", "/home/u", "Stop",
+			`'/opt/my tools/personad' hook --persona-home /data/persona --agy Stop`,
+		},
+		{
+			"darwin keeps POSIX quoting", "darwin",
+			"/opt/my tools/personad", "/Users/u/Persona Data", "/Users/u", "SessionStart",
+			`'/opt/my tools/personad' hook --persona-home '/Users/u/Persona Data' --agy SessionStart`,
+		},
+	} {
+		if got := agyHookCommandFor(tc.goos, tc.bin, tc.dir, tc.home, tc.event); got != tc.want {
+			t.Errorf("%s: command = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	// A directory equal to the platform's default data directory omits --persona-home on Windows too.
+	home := `C:\Users\Test User`
+	got := agyHookCommandFor("windows", `C:\bin\persona-node.exe`, identity.DataDir(home), home, "Stop")
+	if want := `"C:\bin\persona-node.exe" hook --agy Stop`; got != want {
+		t.Errorf("default directory: command = %q, want %q", got, want)
 	}
 }
 
@@ -510,22 +512,22 @@ func mustWanted(t *testing.T, n *Node) json.RawMessage {
 
 func TestCheckAgyHooksLines(t *testing.T) {
 	root := t.TempDir()
-	opts := DoctorOptions{Dir: filepath.Join(root, "node"), Bin: "/opt/personad", AgyHooksFile: filepath.Join(root, "config", "hooks.json")}
+	opts := doctor.Options{Dir: filepath.Join(root, "node"), Bin: "/opt/personad", AgyHooksFile: filepath.Join(root, "config", "hooks.json")}
 	if err := os.MkdirAll(opts.Dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if c := checkAgyHooks(opts); c.Status != DoctorWarn || c.Hint == "" {
+	if c := checkAgyHooks(opts); c.Status != doctor.DoctorWarn || c.Hint == "" {
 		t.Errorf("missing: %+v", c)
 	}
 	opts.Fix = true
 	if !fixAgyHooks(opts) {
 		t.Fatal("--fix did not install")
 	}
-	if c := checkAgyHooks(opts); c.Status != DoctorOK {
+	if c := checkAgyHooks(opts); c.Status != doctor.DoctorOK {
 		t.Errorf("installed: %+v", c)
 	}
 	opts.Bin = "/moved/personad"
-	if c := checkAgyHooks(opts); c.Status != DoctorWarn {
+	if c := checkAgyHooks(opts); c.Status != doctor.DoctorWarn {
 		t.Errorf("stale: %+v", c)
 	}
 	if _, err := uninstallAgyHooks(opts.AgyHooksFile); err != nil {
@@ -534,7 +536,7 @@ func TestCheckAgyHooksLines(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(opts.Dir, agyHooksOffFile), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if c := checkAgyHooks(opts); c.Status != DoctorOK {
+	if c := checkAgyHooks(opts); c.Status != doctor.DoctorOK {
 		t.Errorf("opted out: %+v", c)
 	}
 	if fixAgyHooks(opts) {
@@ -548,7 +550,8 @@ func TestAgyHookOverTheSocket(t *testing.T) {
 	home := launchKeyHome(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", filepath.Join(home, ".gemini", "antigravity-cli"))
 	row := agyRow("orca:tab1:leaf1", "")
-	n := &Node{home: home, hostAgents: map[string][]host.Agent{host.Orca: {row}}, agents: map[string]host.Agent{otherSession(row): row}}
+	n := &Node{home: home, panes: panes.SeededForTest(nil, map[string]host.Agent{otherSession(row): row}, nil)}
+	seedHostAnswer(n, host.Orca, 1, []host.Agent{row}, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ln, err := n.listenOnce(ctx)
@@ -574,10 +577,8 @@ func TestAgyHookOverTheSocket(t *testing.T) {
 			}
 			return env[k]
 		})
-		n.mu.Lock()
-		report := n.agyReports[row.PaneID]
-		n.mu.Unlock()
-		if report.event != "SessionStart" || report.loopbackAddr != "[::1]:12345" || report.pid != os.Getppid() {
+		report := n.panes.View().AgyReport(row.PaneID)
+		if addr, pid := report.Process(); report.Event() != "SessionStart" || addr != "[::1]:12345" || pid != os.Getppid() {
 			t.Fatalf("%s metadata: %+v", event, report)
 		}
 		delete(env, "ANTIGRAVITY_LS_ADDRESS") // later hooks preserve SessionStart's endpoint
@@ -590,31 +591,31 @@ func TestAgyHookSubagentPreservesParentReport(t *testing.T) {
 	root := n.agyDataRoot()
 	agyTestFile(t, root, parentID, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Main"}`+"\n")
 	agyTestFile(t, root, subA, `{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=`+parentID+`"}`+"\n")
-	send := func(rep nodeclient.AgyReport) agyHookReport {
+	send := func(rep nodeclient.AgyReport) panes.AgyReport {
 		in, _ := json.Marshal(rep)
 		if r := n.agyHookKind(sockRequest{Pane: "w1:p1", Input: in}); r["ok"] != true {
 			t.Fatalf("hook %s refused: %+v", rep.Event, r)
 		}
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		return n.agyReports["w1:p1"]
+		return n.panes.View().AgyReport("w1:p1")
 	}
-	clearReport := func() { n.mu.Lock(); delete(n.agyReports, "w1:p1"); n.mu.Unlock() }
+	clearReport := func() { n.panes.UnclearAgy("w1:p1", n.panes.ClearAgyPane(n.paneGrants(), "w1:p1", "")...) }
 	send(nodeclient.AgyReport{Event: "PreInvocation", Conversation: parentID, PromptDigest: "d-main", InvocationSteps: 12, LoopbackAddr: "127.0.0.1:43210", PID: 1001})
 	for _, ev := range []string{"PreInvocation", "PostToolUse", "Stop"} {
 		got := send(nodeclient.AgyReport{Event: ev, Conversation: subA, PromptDigest: "d-sub", Settled: true, LoopbackAddr: "127.0.0.1:54321", PID: 2002})
-		if got.conversation != parentID || got.event != "PreInvocation" || got.promptDigest != "d-main" || got.invocationSteps != 12 || got.settled || got.pid != 1001 {
+		if _, pid := got.Process(); got.Conversation() != parentID || got.Event() != "PreInvocation" || got.PromptDigest() != "d-main" || got.InvocationSteps() != 12 || got.Settled() || pid != 1001 {
 			t.Fatalf("subagent %s clobbered parent report: %+v", ev, got)
 		}
 	}
 	clearReport()
-	if seeded := send(nodeclient.AgyReport{Event: "Stop", Conversation: subA, PromptDigest: "d-sub", Settled: true}); seeded.conversation != parentID || seeded.event != "PostToolUse" || seeded.settled || seeded.promptDigest != "" {
+	if seeded := send(nodeclient.AgyReport{Event: "Stop", Conversation: subA, PromptDigest: "d-sub", Settled: true}); seeded.Conversation() != parentID || seeded.Event() != "PostToolUse" || seeded.Settled() || seeded.PromptDigest() != "" {
 		t.Fatalf("cold subagent seed = %+v", seeded)
 	}
 	clearReport()
 	n.hookReport("w1:p1", "PreInvocation", subB)
 	agyTestFile(t, root, subB, `{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=`+parentID+`"}`+"\n")
-	if upgraded := send(nodeclient.AgyReport{Event: "PostToolUse", Conversation: subB}); upgraded.conversation != parentID || upgraded.settled {
+	if upgraded := send(nodeclient.AgyReport{Event: "PostToolUse", Conversation: subB}); upgraded.Conversation() != parentID || upgraded.Settled() {
 		t.Fatalf("launch-race subB did not upgrade: %+v", upgraded)
 	}
 }
@@ -643,11 +644,11 @@ func TestAgyScanRootsScansWhenHerdrAndHookDiffer(t *testing.T) {
 func TestAgyAgentMCPLivePaneFallbackAndIsolation(t *testing.T) {
 	n, f, _ := herdrNode(t)
 	paneReplies := map[string]map[string]any{
-		"w1:p1": {"pane_id": "w1:p1", "agent": "", "tokens": map[string]string{personaTabToken: "agent"}},
-		"w1:p2": {"pane_id": "w1:p2", "agent": agyAgent, "tokens": map[string]string{personaTabToken: "agy-w1-p2"}},
+		"w1:p1": {"pane_id": "w1:p1", "agent": "", "tokens": map[string]string{reclaim.TabToken: "agent"}},
+		"w1:p2": {"pane_id": "w1:p2", "agent": agyAgent, "tokens": map[string]string{reclaim.TabToken: "agy-w1-p2"}},
 		"w1:p3": {"pane_id": "w1:p3", "agent": agyAgent},
-		"w1:p4": {"pane_id": "w1:p4", "agent": "claude", "tokens": map[string]string{personaTabToken: "s1"}},
-		"w1:p5": {"pane_id": "w1:p5", "agent": agyAgent, "restore_error": "dead", "tokens": map[string]string{personaTabToken: "agy-w1-p5"}},
+		"w1:p4": {"pane_id": "w1:p4", "agent": "claude", "tokens": map[string]string{reclaim.TabToken: "s1"}},
+		"w1:p5": {"pane_id": "w1:p5", "agent": agyAgent, "restore_error": "dead", "tokens": map[string]string{reclaim.TabToken: "agy-w1-p5"}},
 	}
 	paneGetCalls := 0
 	f.handle("pane.get", func(p map[string]any) any {
@@ -676,13 +677,36 @@ func TestAgyAgentMCPLivePaneFallbackAndIsolation(t *testing.T) {
 		t.Fatalf("expected 6 live pane.get probes, got %d", paneGetCalls)
 	}
 	// Cached layout pane with persona_tab authorizes without issuing a live pane.get RPC.
-	n.mu.Lock()
-	n.layouts = map[string]layout{host.Herdr: {panes: []host.Agent{{PaneID: "w1:p6", Agent: "", Tokens: map[string]string{personaTabToken: "agent"}}}}}
-	n.mu.Unlock()
+	n.panes.AcceptLayout(n.panes.View().Epoch(), host.Herdr, 0, panes.NewLayout(nil, nil, []host.Agent{{PaneID: "w1:p6", Agent: "", Tokens: map[string]string{reclaim.TabToken: "agent"}}}, nil, time.Time{}))
 	if !n.authorizeAgyAgentMCP(t.Context(), nil, nil, sockRequest{Pane: "w1:p6", MCPScope: nodeclient.MCPScopeAgyAgent}, false) {
 		t.Fatal("cached layout pane with persona_tab was denied")
 	}
 	if paneGetCalls != 6 {
 		t.Fatalf("cached layout pane unexpectedly issued pane.get: calls=%d", paneGetCalls)
+	}
+}
+
+// The mark that lets an Antigravity's tools in is that of the hosts now: an engine switched while the request was looked at
+// leaves none to go by.
+func TestAgyToolsAreNotLetInByTheHostsBeforeASwitch(t *testing.T) {
+	const pane = "w1:p1"
+	for name, switched := range map[string]bool{"the same hosts": false, "switched meanwhile": true} {
+		n := &Node{state: newRecords()}
+		row := agyRow(pane, "")
+		row.Tokens = map[string]string{reclaim.TabToken: "agent"}
+		seedHostAnswer(n, host.Herdr, 1, []host.Agent{row}, nil)
+		deps, probed := n.hooksOrchDeps(), false
+		deps.Starting = func(string) bool { // the first thing asked
+			if switched {
+				n.mu.Lock()
+				n.panes.SwitchHosts(seedGrants{n.paneGrants()})
+				n.mu.Unlock()
+			}
+			return false
+		}
+		deps.LiveProbe = func(context.Context, func(context.Context) bool) bool { probed = true; return false }
+		if owned := agy.HooksOrchOwnedPane(deps, t.Context(), pane); owned == switched || probed != switched {
+			t.Errorf("%s: let in %v, asked the terminal %v", name, owned, probed)
+		}
 	}
 }

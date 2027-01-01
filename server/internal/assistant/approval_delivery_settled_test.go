@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,17 +25,15 @@ func approvalTerminalResults(ft *fleetTest, id string) []string {
 	return results
 }
 
-func settledApprovalTerminalResults(t *testing.T, ft *fleetTest, id string) []string {
+func settledApprovalTerminalResults(t *testing.T, s *Service, f *fakeHub, id string) []string {
 	t.Helper()
 	// A result's direct try can hand it to the durable relay, whose drain runs
 	// asynchronously. Waiting for the first visible result misses that later lane.
 	waitFor(t, "approval "+id+" direct and relay delivery to settle", func() bool {
-		ft.s.approvals.Mu.Lock()
-		delivering := ft.s.approvals.Delivering
-		ft.s.approvals.Mu.Unlock()
-		return !delivering && !drainingNow(ft.s, "s1") && len(approvalTerminalResults(ft, id)) > 0
+		return !drainingNow(s, "s1") && len(approvalTerminalResults(&fleetTest{f: f}, id)) > 0
 	})
-	return approvalTerminalResults(ft, id)
+	s.approvals.Stop()
+	return approvalTerminalResults(&fleetTest{f: f}, id)
 }
 
 func TestApprovalTerminalResultDeliverySettlesExactlyOnce(t *testing.T) {
@@ -48,15 +47,22 @@ func TestApprovalTerminalResultDeliverySettlesExactlyOnce(t *testing.T) {
 		if err := ft.s.approvals.Applying(journalPort(ft.s), context.Background(), ix); err != nil {
 			t.Fatal(err)
 		}
-		reloadApprovalJournalForRestart(ft.s)
-		ft.s.approvals.Recover(journalPort(ft.s), context.Background())
+		restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return ft.st }, Logf: testLogf(t), Devices: ft.d})
+		restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 
-		results := settledApprovalTerminalResults(t, ft, ix.ID)
+		results := settledApprovalTerminalResults(t, restarted, ft.f, ix.ID)
 		if len(results) != 1 {
 			t.Fatalf("approval %s delivered %d terminal results after delivery settled: %q", ix.ID, len(results), results)
 		}
 		if !strings.Contains(results[0], "uncertain") || strings.Contains(results[0], "cancelled without executing") {
 			t.Fatalf("interrupted apply result = %q", results[0])
+		}
+		var journal []approvaldurable.JournalEntry
+		if _, err := restarted.Store().Setting(context.Background(), approvaldurable.JournalSetting, &journal); err != nil {
+			t.Fatal(err)
+		}
+		if len(journal) != 0 {
+			t.Fatalf("journal retained delivered result: %+v", journal)
 		}
 	})
 
@@ -69,7 +75,7 @@ func TestApprovalTerminalResultDeliverySettlesExactlyOnce(t *testing.T) {
 			applies.Add(1)
 			return "setting applied", nil
 		})
-		if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), id, "Why is this change needed?", "owner-settled-allow", nil, nil); err != nil {
+		if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), id, "Why is this change needed?", "owner-settled-allow", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		if first := awaitPreparedTest(t, done); first.err != nil || !first.out.Clarifying {
@@ -84,7 +90,7 @@ func TestApprovalTerminalResultDeliverySettlesExactlyOnce(t *testing.T) {
 		}
 		ft.waitPending(0)
 
-		results := settledApprovalTerminalResults(t, ft, id)
+		results := settledApprovalTerminalResults(t, ft.s, ft.f, id)
 		if len(results) != 1 {
 			t.Fatalf("approval %s delivered %d terminal results after delivery settled: %q", id, len(results), results)
 		}

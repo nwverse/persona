@@ -144,7 +144,7 @@ func (s *Service) assignAgentUnder(ctx context.Context, mid, sid, lead, title st
 	// Serialize a move with digest delivery and queued supervision reconciliation.
 	s.supervise.routingMu.Lock()
 	defer s.supervise.routingMu.Unlock()
-	if t, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok {
+	if t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok {
 		if t.Origin == "" && supervisorOf(t) == "" {
 			return Todo{}, false, fmt.Errorf("%s is on the owner's own to-do %q: it stays theirs", agentLabel(c), t.Title)
 		}
@@ -200,19 +200,16 @@ func (s *Service) transferTaskLocked(ctx context.Context, t Todo, lead, requireS
 	}
 	v, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(live Todo) bool {
 		t = live
-		return !live.closedForGood()
+		return !live.ClosedForGood()
 	}, func(v *Supervision) bool {
-		if requireSupervisor != "" {
-			cur := cmp.Or(v.Supervisor, t.Origin)
-			if cur != requireSupervisor {
-				blockedBy = cur
-				return false
-			}
-		}
-		if v.Supervisor == lead && v.SupervisorSource == "explicit" && t.directionStored && t.DirectionID == direction {
+		if cur := cmp.Or(v.Supervisor, t.Origin); requireSupervisor != "" && cur != requireSupervisor {
+			blockedBy = cur
 			return false
 		}
-		v.Supervisor, v.SupervisorSource = lead, "explicit"
+		if v.Supervisor == lead && v.SupervisorSource == "explicit" {
+			return !t.DirectionStored || t.DirectionID != direction
+		}
+		v.AssignSupervisor(lead)
 		return true
 	}, db.TodoSupervisionGuard{DirectionID: &direction})
 	if err != nil {
@@ -222,11 +219,11 @@ func (s *Service) transferTaskLocked(ctx context.Context, t Todo, lead, requireS
 		return t, blockedBy, nil
 	}
 	if changed {
-		t.DirectionID, t.directionStored = direction, true
-		s.bumpCardOwnershipGen() // under fleet.mu: an off-lock migration must re-resolve after this move
+		t.DirectionID, t.DirectionStored = direction, true
+		s.fleet.cards.ChangeOwnership() // an off-lock migration must re-resolve after this move
 		s.taskCard(ctx, lead, t.ID, wakeActive)
 	}
-	if t.Origin == "" && !t.closedForGood() && lead != "" {
+	if t.Origin == "" && !t.ClosedForGood() && lead != "" {
 		updated, err := s.editTodo(ctx, t.ID, db.TodoEdit{Origin: &lead})
 		if err != nil {
 			return Todo{}, "", err
@@ -335,6 +332,6 @@ func (s *Service) agentRouteRoutes() {
 			apierr.Write(w, status, err)
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"todo": todo, "made": made})
+		apierr.WriteJSON(w, map[string]any{"todo": todo.Told(r.Context(), s.taskRunLinks), "made": made})
 	})
 }

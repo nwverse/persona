@@ -12,12 +12,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Right after a message starts a session, claude has not written its transcript yet: the phone's backlog request
 // must get an empty chat, not "transcript not found" (which flashed as an error on the chat page). So does every
-// session that may not have written its first line yet (startingSession): one that runs (a live agent, an assistant
+// session that may not have written its first line yet (StartingSession): one that runs (a live agent, an assistant
 // process, an external start under way), waits for its first message, has a start under way or one that failed a
 // moment ago, or was started within the start bound. A known session that is none of these is not_found
 // (TestReadsOfAGoneTranscriptAreNotFound), and so is an unknown id.
@@ -33,10 +35,10 @@ func TestItemsOfStartingSession(t *testing.T) {
 		"a start that just failed":      "11111111-2222-3333-4444-555555555506",
 		"an external start under way":   "11111111-2222-3333-4444-555555555507",
 	}
-	n.state.put(sessions["just started"], sessionState{Cwd: home + "/.persona/assistant", StartedAt: time.Now().UTC()})
-	n.state.put(sessions["waiting for its first message"], sessionState{Cwd: home + "/.persona/assistant", StartedAt: long, AwaitingFirstMessage: true})
-	n.agents[sessions["a live agent"]] = host.Agent{PaneID: "w1:p1"}
-	n.processes.Register(sessions["a running assistant process"], "", &assistantProc{})
+	recordtest.Put(n.state, sessions["just started"], recordtest.Row{Cwd: home + "/.persona/assistant", StartedAt: time.Now().UTC()})
+	recordtest.Put(n.state, sessions["waiting for its first message"], recordtest.Row{Cwd: home + "/.persona/assistant", StartedAt: long, AwaitingFirstMessage: true})
+	seedLiveAgent(n, sessions["a live agent"], host.Agent{PaneID: "w1:p1"})
+	n.processes.Register(sessions["a running assistant process"], "", testProc(agentexec.ProcessStart{}))
 	if err := n.starts.add(sessions["a start under way"], &startRec{done: make(chan struct{})}); err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +77,7 @@ func TestStartAsyncReportsRequestedModelBeforeProcessStarts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, _ := testNode(t)
-			n.modes = map[string]sessionModes{}
+			resetSettingsBook(n)
 			id := "11111111-2222-3333-4444-555555555556"
 			s, err := n.startAsync(id, "", "claude", "", "", "", "", "", modelExecution{Model: tc.requested})
 			if err != nil {
@@ -84,11 +86,11 @@ func TestStartAsyncReportsRequestedModelBeforeProcessStarts(t *testing.T) {
 			if s.RequestedModel == nil || *s.RequestedModel != tc.requested {
 				t.Fatalf("starting session requested_model = %v, want %q", s.RequestedModel, tc.requested)
 			}
-			st, ok := n.state.get(id)
+			st, ok := recordtest.Get(n.state, id)
 			if !ok || st.Model != tc.requested {
 				t.Fatalf("initial start state = %+v, ok=%v; want Model %q", st, ok, tc.requested)
 			}
-			if st.MCPPolicy == nil || st.MCPPolicy.Mode != agentMCPPersonaOnly {
+			if st.MCPPolicy == nil || st.MCPPolicy.Mode != "persona_only" {
 				t.Fatalf("initial async MCP policy = %+v, want persona_only before startOnce", st.MCPPolicy)
 			}
 			r := n.starts.get(id)
@@ -104,7 +106,7 @@ func TestStartAsyncReportsRequestedModelBeforeProcessStarts(t *testing.T) {
 // record racing finish).
 func TestStartAsyncAnswersBeforeAFastFailure(t *testing.T) {
 	n, _ := testNode(t)
-	n.modes = map[string]sessionModes{}
+	resetSettingsBook(n)
 	for i := 0; i < 50; i++ {
 		id := fmt.Sprintf("11111111-2222-3333-4444-%012d", i)
 		s, err := n.startAsync(id, "", "", "", "", "", "", "")
@@ -126,7 +128,7 @@ func TestStartAsyncAnswersBeforeAFastFailure(t *testing.T) {
 
 func TestStartAsyncAllowsExpiredFailedID(t *testing.T) {
 	n, _ := testNode(t)
-	n.modes = map[string]sessionModes{}
+	resetSettingsBook(n)
 	const id = "11111111-2222-3333-4444-555555555555"
 	if _, err := n.startAsync(id, "", "", "", "", "", "", ""); err != nil {
 		t.Fatal(err)
@@ -230,23 +232,22 @@ func TestItemsOfMoreSessionsThatHaveNotWrittenYet(t *testing.T) {
 	}
 
 	// A thread a ready app-server has loaded, with no rollout yet.
-	n.codices = newCodexRegistry()
+	resetCodexPool(n)
 	codexHome := canonicalCodexHome(filepath.Join(home, ".codex"), home)
-	n.codices.config.LegacyHome = codexHome
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: codexHome})
 	const thread = "019a0000-0000-7000-8000-000000000001"
-	if id := n.registerCodex(codexHome, thread, ""); id != thread {
+	if id := n.codexPool.Register(codexHome, thread, ""); id != thread {
 		t.Fatalf("registered as %q", id)
 	}
 	gone("a Codex thread no app-server has loaded", thread)
-	n.codices.remotes = map[string]*codexRemote{"app": {n: n, spec: proto.CodexServer{ID: "app", Home: codexHome}, ready: true,
-		threads: map[string]remoteThread{thread: {id: thread, publicID: thread}}}}
+	fixtureOwner(t, n, codexHome, "app", thread, false)
 	empty("a Codex thread an app-server has loaded", thread)
 
 	// A Codex waiting row long open, which no host refresh has registered again yet; once it left its pane, gone.
 	row := codexWaitID()
-	n.state.put(row, sessionState{Pane: "w1:p1", Launcher: "codex", Cwd: home, StartedAt: long})
+	recordtest.Put(n.state, row, recordtest.Row{Pane: "w1:p1", Launcher: "codex", Cwd: home, StartedAt: long})
 	empty("a Codex waiting row", row)
-	n.state.setPane(row, "")
+	n.state.DetachPane(row)
 	gone("a Codex waiting row that left its pane", row)
 }
 
@@ -261,7 +262,7 @@ func TestItemsOfASessionWhileItsResumeRuns(t *testing.T) {
 			n, f, home := herdrNode(t)
 			cwd := mkdir(t, filepath.Join(home, "proj"))
 			const id = "33333333-2222-3333-4444-555555555555"
-			n.state.put(id, sessionState{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-time.Hour).UTC()})
+			recordtest.Put(n.state, id, recordtest.Row{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-time.Hour).UTC()})
 			if refused {
 				writeTranscript(t, home, cwd, id, time.Now().Add(-time.Hour), refusalTurnLines("one")...)
 			}

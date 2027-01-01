@@ -4,8 +4,10 @@
 package logread
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -18,6 +20,7 @@ func Bound(it proto.Item) (logwire.Item, error) {
 	if !conversationlog.ValidIdentity(it.ID, it.Seq, it.Role, it.Kind) {
 		return logwire.Item{}, errors.New("invalid conversation item identity")
 	}
+	it.MemoryInjections = nil
 	raw, err := json.Marshal(it)
 	if err != nil {
 		return logwire.Item{}, err
@@ -36,6 +39,10 @@ func Bound(it proto.Item) (logwire.Item, error) {
 		ToolUseID: prefix(it.ToolUseID, 512), ClientMsgID: prefix(it.ClientMsgID, 512),
 		IsError: it.IsError, Queued: it.Queued, Wake: it.Wake,
 		FullSize: max(it.FullSize, len(it.Text))}
+	row.Item.SourceFingerprint = boundedSourceFingerprint(it.ID, it.SourceFingerprint)
+	if it.InputGeneration.Valid() {
+		row.Item.InputGeneration = it.InputGeneration
+	}
 	row.Item.From = prefix(it.From, 512)
 	if it.Source != nil {
 		row.Item.Source = &proto.MessageSource{
@@ -55,7 +62,7 @@ func Bound(it proto.Item) (logwire.Item, error) {
 			Machine: prefix(it.Injected.Machine, 512), TodoID: prefix(it.Injected.TodoID, 512), Line: prefix(it.Injected.Line, logwire.PreviewBytes)}
 	}
 	if it.Image != nil {
-		row.Item.Image = &proto.Image{Mime: prefix(it.Image.Mime, 128), Lazy: true,
+		row.Item.Image = &proto.Image{Mime: prefix(it.Image.Mime, 128), OriginalPath: prefix(it.Image.OriginalPath, 1024), Lazy: true,
 			Width: it.Image.Width, Height: it.Image.Height}
 	}
 	row.Complete = false
@@ -78,4 +85,24 @@ func Bound(it proto.Item) (logwire.Item, error) {
 		}
 	}
 	return row, nil
+}
+
+// A proof cannot be clipped. Its only variable-length part must match the
+// segment prefix of the already bounded item ID, including case.
+func boundedSourceFingerprint(id, fingerprint string) string {
+	if fingerprint == "" || !proto.PositionalItemID(id) {
+		return ""
+	}
+	prefix := ""
+	if segment, _, ok := proto.ParseSegmentItemID(id); ok {
+		prefix = proto.SegmentItemID(segment, "")
+	}
+	digest, ok := strings.CutPrefix(fingerprint, prefix)
+	if !ok || len(digest) != 32 {
+		return ""
+	}
+	if _, err := hex.DecodeString(digest); err != nil {
+		return ""
+	}
+	return fingerprint
 }

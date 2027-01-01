@@ -10,11 +10,13 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/osproc/osproctest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -24,7 +26,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode"
 )
 
 // Universal herdr helpers for every node compile shard. Mechanically split from the former
@@ -292,14 +293,6 @@ type fakeHC struct {
 	subbed    chan struct{}
 }
 
-// withOrcaInstalled makes Orca installed (found, at version, "" for none) for one test, or not (TestMain's default).
-func withOrcaInstalled(t *testing.T, found bool, version string) {
-	t.Helper()
-	old := orcaInstalled
-	orcaInstalled = func() (bool, string) { return found, version }
-	t.Cleanup(func() { orcaInstalled = old })
-}
-
 func orcaSessionWithPID(t *testing.T, pid int) (*Node, *orcarttest.Fake, *fakeProcs) {
 	t.Helper()
 	n, _, o, procs, home := orcaNode(t)
@@ -308,7 +301,7 @@ func orcaSessionWithPID(t *testing.T, pid int) (*Node, *orcarttest.Fake, *fakePr
 	o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "claude"))
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "claude", "done")))
-	procs.set("tab1:leaf1", orcaProc{pid: pid, agent: "claude"})
+	procs.set("tab1:leaf1", orca.NewProc(pid, "claude", "", time.Time{}, ""))
 	if m := byID(listSessions(t, n)); m[sidA].PaneID != "orca:tab1:leaf1" {
 		t.Fatalf("not listed: %v", m)
 	}
@@ -341,11 +334,11 @@ func orcaNode(t *testing.T) (*Node, *fakeHerdr, *orcarttest.Fake, *fakeProcs, st
 	return n, f, o, procs, home
 }
 
-func (p *fakeProcs) set(pane string, procs ...orcaProc) {
+func (p *fakeProcs) set(pane string, procs ...orca.Proc) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.procs == nil {
-		p.procs = map[string][]orcaProc{}
+		p.procs = map[string][]orca.Proc{}
 	}
 	if len(procs) == 0 {
 		delete(p.procs, pane)
@@ -354,21 +347,17 @@ func (p *fakeProcs) set(pane string, procs ...orcaProc) {
 	p.procs[pane] = procs
 }
 
-func (p *fakeProcs) scan() (map[string][]orcaProc, error) {
+func (p *fakeProcs) scan() (map[string][]orca.Proc, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.scans++
-	out := map[string][]orcaProc{}
-	for k, v := range p.procs {
-		out[k] = slices.Clone(v)
-	}
-	return out, p.err
+	return maps.Clone(p.procs), p.err
 }
 
 // fakeProcs is the process table the Orca host scans: agent processes by pane key.
 type fakeProcs struct {
 	mu    sync.Mutex
-	procs map[string][]orcaProc
+	procs map[string][]orca.Proc
 	err   error
 	scans int
 }
@@ -460,7 +449,6 @@ func hostProcListerFrom(p map[int]proc) hostproc.Lister {
 }
 
 // bindPane is what a hook event (or a start) tells the node: this pane runs this session.
-func bindPane(n *Node, pane, id string) { n.bindPane(pane, id) }
 
 // seedAgents makes herdr report agents (and nothing else) and lets the node see them, then forgets those calls.
 func seedAgents(t *testing.T, n *Node, f *fakeHerdr, agents ...any) {
@@ -489,8 +477,10 @@ func herdrNode(t *testing.T, concurrent ...bool) (*Node, *fakeHerdr, string) {
 	f := newFakeHerdr(t, concurrent...)
 	n, home := testNode(t)
 	n.hosts, n.dir, n.bin = herdrHosts(&herdr.Client{Socket: f.sock}), filepath.Join(home, ".persona"), "/tmp/persona-test/personad"
-	n.panes, n.panePIDs, n.modes, n.driving = map[string]string{}, map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
-	n.files, n.metas, n.bgScans = map[string]*transcript.File{}, map[string]quickMeta{}, map[string]*bgScan{}
+	n.panePIDs = map[string]panePID{}
+	resetSettingsBook(n)
+	n.localTranscripts.Files().Replace(map[string]*transcript.File{})
+	n.transcriptMetaCache.ClearMetaAndScans()
 	for _, d := range []string{n.dir, filepath.Join(home, ".claude", "projects")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
@@ -843,34 +833,6 @@ func hcHost(hc *fakeHC) *herdrCoreHost {
 	return newHerdrCoreHost(&herdrcore.Client{Socket: hc.sock})
 }
 
-func herdrTakes(argv []string) bool {
-	size := 0
-	for _, a := range argv {
-		if strings.Contains(a, "'") || strings.IndexFunc(a, unicode.IsControl) >= 0 {
-			return false
-		}
-		size += len(a)
-	}
-	return len(argv) > 0 && len(argv) <= 64 && size <= maxResumeArgv && argv[0] != "" && argv[0][0] != '-' &&
-		strings.IndexFunc(argv[0], func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.')
-		}) < 0
-}
-
-func herdrTypes(argv []string) string {
-	words := make([]string, len(argv))
-	for i, a := range argv {
-		if a != "" && strings.IndexFunc(a, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_-./:@%+=", r))
-		}) < 0 {
-			words[i] = a
-		} else {
-			words[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
-		}
-	}
-	return strings.Join(words, " ")
-}
-
 // withPaneShell makes the shell herdr opens panes with shell for the test (TestMain: zsh).
 func withPaneShell(t *testing.T, shell string) {
 	t.Helper()
@@ -955,9 +917,9 @@ func isEnter(c herdrCall) bool {
 func setAgentStatus(n *Node, id, status string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	a := n.agents[id]
+	a := n.panes.View().Agent(id)
 	a.AgentStatus = status
-	n.agents[id] = a
+	seedLiveAgent(n, id, a)
 }
 
 // quitsToShell makes the agent leave pane w1:p1 for its shell in dir after two Ctrl+C.

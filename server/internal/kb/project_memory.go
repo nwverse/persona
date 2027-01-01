@@ -127,7 +127,8 @@ func (e *Engine) AppendProjectMemoryBatch(slug string, records []ProjectMemoryRe
 	}
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
-	if err := s.checkProjectDetailWrite(slug, "project memory"); err != nil {
+	slug, err := s.projectMemoryWriteTarget(slug, "project memory")
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -135,7 +136,6 @@ func (e *Engine) AppendProjectMemoryBatch(slug string, records []ProjectMemoryRe
 	var (
 		all      []ProjectMemoryRecord
 		existing map[string]bool
-		err      error
 	)
 	if anyLinks {
 		all, existing, err = s.projectMemoryRecordsLocked(slug)
@@ -242,6 +242,9 @@ func appendProjectMemoryFile(path string, payload []byte) error {
 // ProjectMemoryHas reports whether a project's durable memory already holds id. An unreadable file counts as absent;
 // the append that follows reports the error instead.
 func (e *Engine) ProjectMemoryHas(slug, id string) bool {
+	if id == "" {
+		return false
+	}
 	s := e.Store
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -303,7 +306,7 @@ func (e *Engine) ProjectMemory(slug string, limit int) []ProjectMemoryRecord {
 	var out []ProjectMemoryRecord
 	_ = linesBack(f, info.Size(), logChunk, func(line []byte) bool {
 		var record ProjectMemoryRecord
-		if len(bytes.TrimSpace(line)) != 0 && json.Unmarshal(line, &record) == nil {
+		if len(bytes.TrimSpace(line)) != 0 && json.Unmarshal(line, &record) == nil && record.ID != "" {
 			out = append(out, record)
 		}
 		return len(out) < limit
@@ -314,6 +317,14 @@ func (e *Engine) ProjectMemory(slug string, limit int) []ProjectMemoryRecord {
 // ProjectMemoryForDispatch reads backwards until each requested quota is filled or the file ends. ok is false when the
 // file is missing, unreadable, empty, or has no usable records, allowing old projects to retain their legacy prompt.
 func (e *Engine) ProjectMemoryForDispatch(slug string, outcomesMost, decisionsMost, pitfallsMost int) (out ProjectMemoryDispatch, ok bool) {
+	return e.ProjectMemoryForDispatchBounded(slug, outcomesMost, decisionsMost, pitfallsMost, 0)
+}
+
+// ProjectMemoryForDispatchBounded behaves like ProjectMemoryForDispatch while also capping the total number of
+// non-empty lines inspected from the tail of memory.jsonl when maxScanRecords > 0. This keeps Store.mu hold time
+// strictly O(1) bounded for slim/index dispatches even when a category has fewer records than its quota on long-lived
+// projects.
+func (e *Engine) ProjectMemoryForDispatchBounded(slug string, outcomesMost, decisionsMost, pitfallsMost, maxScanRecords int) (out ProjectMemoryDispatch, ok bool) {
 	s := e.Store
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -327,10 +338,24 @@ func (e *Engine) ProjectMemoryForDispatch(slug string, outcomesMost, decisionsMo
 		return out, false
 	}
 	superseded := map[string]bool{}
+	scanned := 0
+	emptyLines := 0
 	_ = linesBack(f, info.Size(), logChunk, func(line []byte) bool {
-		var record ProjectMemoryRecord
-		if len(bytes.TrimSpace(line)) == 0 || json.Unmarshal(line, &record) != nil {
+		if len(bytes.TrimSpace(line)) == 0 {
+			if maxScanRecords > 0 {
+				emptyLines++
+				if emptyLines > maxScanRecords+1 {
+					return false
+				}
+			}
 			return true
+		}
+		if maxScanRecords > 0 {
+			scanned++
+		}
+		var record ProjectMemoryRecord
+		if json.Unmarshal(line, &record) != nil || record.ID == "" {
+			return maxScanRecords <= 0 || scanned < maxScanRecords
 		}
 		if record.SupersedesID != "" {
 			superseded[record.SupersedesID] = true
@@ -362,6 +387,9 @@ func (e *Engine) ProjectMemoryForDispatch(slug string, outcomesMost, decisionsMo
 			if len(out.Pitfalls) < pitfallsMost && !superseded[record.ID] {
 				out.Pitfalls = append(out.Pitfalls, record)
 			}
+		}
+		if maxScanRecords > 0 && scanned >= maxScanRecords {
+			return false
 		}
 		return len(out.Outcomes) < outcomesMost || len(out.Decisions) < decisionsMost || len(out.Pitfalls) < pitfallsMost
 	})
@@ -446,6 +474,10 @@ func (in *AcceptedProjectMemoryInput) AddDecision(question, choice, reason strin
 	in.decisions = append(in.decisions, AcceptedProjectMemoryDecision{question: question, choice: choice, reason: reason})
 }
 
+func (in AcceptedProjectMemoryInput) settlementID() string {
+	return "accepted:" + in.todoID + ":" + in.doneAt.UTC().Format(time.RFC3339Nano)
+}
+
 // SettleAcceptedProjectMemory appends supervisor-accepted settlement records to a project's memory.jsonl, keyed
 // idempotently by accepted:<todo_id>:<done_at>. Existing unsuperseded agent_reported outcome, decision, and pitfall
 // records for the same todo are promoted via supersedes_id with verification="accepted"; when no worker records exist
@@ -466,7 +498,7 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 			s.notify(KindProject, slug, "memory")
 		}
 	}()
-	baseID := "accepted:" + in.todoID + ":" + in.doneAt.UTC().Format(time.RFC3339Nano)
+	baseID := in.settlementID()
 	recorded := in.recordedAt
 	if recorded.IsZero() {
 		recorded = time.Now().UTC()
@@ -476,7 +508,8 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 	defer s.invalidatePrompt()
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
-	if err := s.checkProjectDetailWrite(slug, "project memory"); err != nil {
+	slug, err := s.projectMemoryWriteTarget(slug, "project memory")
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -800,6 +833,7 @@ func (e *Engine) RetireProjectMemoryDetailed(slug, id, reason, by string, now ti
 	}()
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
+	// Retirement is scoped to the project the caller authorized.
 	if err := s.checkProjectDetailWrite(slug, "project memory"); err != nil {
 		return ProjectMemoryRecord{}, "", err
 	}
@@ -831,7 +865,7 @@ func (e *Engine) RetireProjectMemoryDetailed(slug, id, reason, by string, now ti
 			superseded[r.SupersedesID] = true
 		}
 	}
-	if superseded[id] {
+	if superseded[id] || superseded[target.ID] {
 		// The target is already hidden by a newer version (or its synthesized legacy decision is). Retiring an old
 		// version is idempotent and must not append another line or count a new retirement (S3).
 		return ProjectMemoryRecord{}, retireStatusHidden, nil
@@ -980,6 +1014,11 @@ func (e *Engine) ProjectMemoryEffective(slug string) []projectMemoryEntry {
 // projectMemoryRecordsLocked reads every valid JSONL record in chronological order along with the set of IDs.
 // Callers hold s.mu.
 func (s *Store) projectMemoryRecordsLocked(slug string) ([]ProjectMemoryRecord, map[string]bool, error) {
+	return s.readProjectMemoryLocked(slug, false)
+}
+
+// Recall cannot skip a damaged row that might contain a retirement.
+func (s *Store) readProjectMemoryLocked(slug string, strict bool) ([]ProjectMemoryRecord, map[string]bool, error) {
 	ids := map[string]bool{}
 	f, err := os.Open(s.path(KindProject, slug, "memory.jsonl"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -996,8 +1035,13 @@ func (s *Store) projectMemoryRecordsLocked(slug string) ([]ProjectMemoryRecord, 
 		if len(bytes.TrimSpace(line)) > 0 {
 			var rec ProjectMemoryRecord
 			if json.Unmarshal(line, &rec) == nil && rec.ID != "" {
+				if strict && ids[rec.ID] {
+					return nil, nil, errors.New("duplicate project memory ID")
+				}
 				out = append(out, rec)
 				ids[rec.ID] = true
+			} else if strict {
+				return nil, nil, errors.New("invalid project memory record")
 			}
 		}
 		if errors.Is(readErr, io.EOF) {

@@ -65,6 +65,16 @@ func (m CommandGateMode) Valid() bool {
 	}
 }
 
+// ReadOnlyCLIRule defines an operator-verified read-only CLI query prefix and any mandatory read-only flags.
+type ReadOnlyCLIRule struct {
+	Prefix        []string `json:"prefix"`
+	RequiredFlags []string `json:"required_flags,omitempty"`
+	// Only these global options may precede the fixed subcommand words.
+	AllowedLeadingFlags      []string `json:"allowed_leading_flags,omitempty"`
+	AllowedLeadingValueFlags []string `json:"allowed_leading_value_flags,omitempty"`
+	AllowedEnv               []string `json:"allowed_env,omitempty"`
+}
+
 // CommandGatePolicy holds opt-in, file-only operator overrides for the assistant's Bash command gate.
 // Every flag defaults to false, Mode defaults to "" (same as "default"), TrustedCLIs defaults to empty,
 // and Rules defaults to empty (strictest behavior). Hard redlines (credential paths, explicit deny/confirm
@@ -79,6 +89,10 @@ type CommandGatePolicy struct {
 	// Rules are ordered operator-defined rules for local Bash commands in owner, local, non-space, non-remote,
 	// non-guest, non-Inbox Assistant conversations. Omitted on the wire when empty.
 	Rules []CommandGateRule `json:"rules,omitempty"`
+	// ReadOnlyCLIPrefixes lists operator-verified CLI queries for read-only dispatch.
+	ReadOnlyCLIPrefixes [][]string `json:"readonly_cli_prefixes,omitempty"`
+	// ReadOnlyCLIRules lists operator-verified CLI queries with optional required read-only flags.
+	ReadOnlyCLIRules []ReadOnlyCLIRule `json:"readonly_cli_rules,omitempty"`
 }
 
 // AssistantLark is what the assistant's machine needs to gate its skills' Feishu commands: the write gate's extra
@@ -111,6 +125,15 @@ type AssistantLark struct {
 	// AutoMemoryOff: manager.json's assistant.auto_memory is false, so the node starts the conversations in the
 	// assistant's own directory without the shared memory (#31570). Omitted (false) keeps it.
 	AutoMemoryOff bool `json:"auto_memory_off,omitempty"`
+	// PrimaryMemoryWriter: the hub has an enabled primary memory engine that accepts explicit remembers. Runtime
+	// instructions route durable facts to memory_remember independently of the local startup index.
+	PrimaryMemoryWriter bool `json:"primary_memory_writer,omitempty"`
+}
+
+// WithPrimaryMemoryWriter is cfg with the hub's primary memory writer state.
+func (cfg AssistantLark) WithPrimaryMemoryWriter(on bool) AssistantLark {
+	cfg.PrimaryMemoryWriter = on
+	return cfg
 }
 
 // AssistantMCPServer is one extension's MCP server for the Claude assistant: a command line on its machine, its tools
@@ -131,7 +154,7 @@ type AssistantMCPServer struct {
 // as the assistant's machine gates it (node/larkgate.go): the command on the assistant's PATH runs the skill's
 // script with Env; every Bash call of it is read, and its calls go by Rules (the first match; none matching is
 // confirmed on the phone). With Auth the credentials stay in the node: BaseEnv points at its proxy, which adds them
-// and holds every request to Rules (node/gateproxy.go, #1317).
+// and holds every request to Rules (node/larkgate/gate_proxy.go, #1317).
 type CommandGate struct {
 	Plugin  string `json:"plugin,omitempty"`
 	Command string `json:"command"` // the name on the assistant's PATH

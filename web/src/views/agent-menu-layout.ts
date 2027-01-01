@@ -10,8 +10,8 @@ import { CONVERSATION_NEW_SEGMENT, CONVERSATION_TASKS, isHeaderPlacementID } fro
 
 // DESIGN_SYSTEM §3.4: an Agent's menu is one inventory in sections (#13396; the user's 2026-12-11 "sectioned, every
 // item listed, in a tidy order"). The frequent actions come first; then this conversation (Share… first, #26515), what
-// it opens, the terminal, organizing it, the developer's copies; the ways out last, Close… at the very end. Only named
-// menu entries and projected toolbar actions can join these sections.
+// it opens, the terminal, organizing it (with session details and copy actions at the end); the ways out last, Close…
+// at the very end. Only named menu entries and projected toolbar actions can join these sections.
 const AGENT_PRIMARY = ["open-tab", "back-to-chat", "stop", "seen", "rename", "auto-rename", "pin", "select"];
 /** The top level's rows, More and the way out counted (#13396). */
 const AGENT_TOP_LIMIT = 7;
@@ -19,8 +19,7 @@ const AGENT_SECTIONS: { heading: string; keys: string[] }[] = [
   { heading: "agentmenus.section_conversation", keys: ["share", "search", "side-chat", "export", "clear", "important-turns", "session-review", "session-review-with", "review-shares"] },
   { heading: "agentmenus.section_view", keys: ["files", "git", "review", "preview", "background-activity", "sides", "space-agents", "compare", "feishu", "open-split", "open-spatial"] },
   { heading: "agentmenus.section_terminal", keys: ["terminal", "resume-terminal", "attach", "takeover", "takeover-continue"] },
-  { heading: "agentmenus.section_organize", keys: ["auto-rename", "todo-detail", "relink-todo", "link-todo", "unlink-todo", "move-to-direction", "persona", "space", "mute", "mark-read"] },
-  { heading: "agentmenus.developer", keys: ["info", "sid", "cwd", "resume"] },
+  { heading: "agentmenus.section_organize", keys: ["auto-rename", "todo-detail", "relink-todo", "link-todo", "unlink-todo", "move-to-direction", "persona", "space", "mute", "mark-read", "info", "sid", "cwd", "resume"] },
 ];
 const NODE_KEYS = new Set([
   "node-fold", "node-new-agent", "node-shell", "node-refresh", "node-rename", "node-close-pane", "node-worktree",
@@ -46,15 +45,18 @@ function agentSections(items: MenuItem[], paneItems: MenuItem[], primaryKeys: re
   });
   const primary = take(primaryKeys);
   const end = take(AGENT_END);
-  const [conversation, view, terminal, organize, developer] = AGENT_SECTIONS.map((section) => ({ heading: section.heading, items: take(section.keys) }));
+  const [conversation, view, terminal, organize] = AGENT_SECTIONS.map((section) => ({ heading: section.heading, items: take(section.keys) }));
   view.items.push(...take([...remaining.keys()].filter(isHeaderPlacementID)));
   // Node actions own their keys and their groups. Their copies join the chat's; the rest are the terminal pane's.
   const pane = paneItems.filter(({ key }) => NODE_KEYS.has(key)).map((item) => ({ ...item, key: `pane:${item.key}` }));
   const nodeCopies = pane.filter((item) => item.key.startsWith("pane:node-copy-")).map((item) => ({ ...item, divider: false }));
   const nodeActions = pane.filter((item) => !item.key.startsWith("pane:node-copy-"));
   terminal.items.push(...nodeActions.map((item, index) => ({ ...item, divider: index === 0 ? terminal.items.length > 0 : item.divider })));
-  developer.items.unshift(...nodeCopies);
-  return { primary, sections: [conversation, view, terminal, organize, developer].filter((section) => section.items.length), end };
+  if (nodeCopies.length) {
+    const detailAt = organize.items.findIndex((item) => item.key === "info" || item.key === "sid" || item.key === "cwd" || item.key === "resume");
+    organize.items.splice(detailAt >= 0 ? detailAt : organize.items.length, 0, ...nodeCopies);
+  }
+  return { primary, sections: [conversation, view, terminal, organize].filter((section) => section.items.length), end };
 }
 
 /** The rows of `sections`, a small heading over each and a hairline above every one but the first. */
@@ -110,6 +112,7 @@ function mainContextItem(
   contextControls: MenuItem[],
   priorMains: readonly MenuItem[] = [],
   priorMainsLoading = false,
+  detailsItems: readonly MenuItem[] = [],
 ): MenuItem | null {
   const priorRows = priorMains.map((item) => ({ ...item, divider: false }));
   const priorSection: MenuItem[] = priorRows.length
@@ -120,35 +123,31 @@ function mainContextItem(
     : priorMainsLoading
       ? [{ key: "former-main-loading", label: t("common.loading"), note: true, divider: contextControls.length > 0, onSelect: () => {} }]
       : [];
-  const contextChildren = [...contextControls, ...priorSection];
+  const hasPreceding = contextControls.length > 0 || priorSection.length > 0;
+  const detailsRows = detailsItems.map((item, index) => ({ ...item, divider: index === 0 && hasPreceding }));
+  const contextChildren = [...contextControls, ...priorSection, ...detailsRows];
 
   return contextChildren.length
     ? { key: "context", label: t("assistant-assistantchat.context_menu"), icon: "layers", children: contextChildren, onSelect: () => {} }
     : null;
 }
 
-function developerMenuItem(developerItems: MenuItem[]): MenuItem | null {
-  return developerItems.length
-    ? { key: "developer", label: t("agentmenus.developer"), icon: "code", children: developerItems.map((item) => ({ ...item, divider: false })), onSelect: () => {} }
-    : null;
-}
-
 const CONTEXT_KEYS = new Set(["compact", CONVERSATION_NEW_SEGMENT, "clear", "newmain"]);
 
-/** Group sidebar context controls and any prior mains under Context, and main chat copies under Developer (#30048).
+/** Group sidebar context controls, any prior mains, and unpinned main-chat copy actions under Context (#30048, #51431).
  *  Pinned placement entries remain top-level without duplication. */
 export function groupMainSidebarMenu(
   items: readonly MenuItem[],
   pinnedKeys: ReadonlySet<string>,
   priorMains: readonly MenuItem[],
   priorMainsLoading = false,
-  groupDeveloper = true,
+  groupCopyIntoContext = true,
 ): MenuItem[] {
   const contextControls: MenuItem[] = [];
-  const developerItems: MenuItem[] = [];
+  const copyItems: MenuItem[] = [];
   const out: MenuItem[] = [];
   let contextSlot = -1;
-  let developerSlot = -1;
+  let copySlot = -1;
 
   for (const item of items) {
     if (CONTEXT_KEYS.has(item.key) && !pinnedKeys.has(item.key)) {
@@ -156,26 +155,18 @@ export function groupMainSidebarMenu(
       contextControls.push({ ...item, divider: false });
       continue;
     }
-    if (groupDeveloper && item.key === "copy" && !pinnedKeys.has(item.key)) {
-      if (developerSlot < 0) developerSlot = out.length;
-      developerItems.push(item);
+    if (groupCopyIntoContext && item.key === "copy" && !pinnedKeys.has(item.key)) {
+      if (copySlot < 0) copySlot = out.length;
+      copyItems.push(item);
       continue;
     }
     out.push(item);
   }
 
-  const contextItem = mainContextItem(contextControls, priorMains, priorMainsLoading);
-  const developerItem = developerMenuItem(developerItems);
-  if (developerItem) {
-    const at = developerSlot >= 0 ? developerSlot : out.findIndex((item) => item.key === "end");
-    const insertAt = at >= 0 ? at : out.length;
-    out.splice(insertAt, 0, { ...developerItem, divider: insertAt > 0 });
-    if (contextSlot > insertAt) contextSlot++;
-  }
+  const contextItem = mainContextItem(contextControls, priorMains, priorMainsLoading, copyItems);
   if (contextItem) {
-    const devIdx = out.findIndex((item) => item.key === "developer");
     const endIdx = out.findIndex((item) => item.key === "end");
-    const fallback = devIdx >= 0 ? devIdx : endIdx >= 0 ? endIdx : out.length;
+    const fallback = copySlot >= 0 ? copySlot : endIdx >= 0 ? endIdx : out.length;
     const insertAt = contextSlot >= 0 ? contextSlot : fallback;
     out.splice(insertAt, 0, { ...contextItem, divider: insertAt > 0 });
   }
@@ -196,8 +187,8 @@ const ASSISTANT_PLACES = new Set([
   "takeover-continue", "terminal", "session-review", "session-review-with", "compare", "pin", "mute",
 ]);
 
-// Share and conversation destinations come first, followed by context controls, session actions,
-// diagnostics and copies, then ways out. Only group actions left in More by the header placement resolver.
+// Share and conversation destinations come first, followed by context (including session details and copies),
+// session actions, then ways out. Only group actions left in More by the header placement resolver.
 export function groupAssistantMenu(items: MenuItem[], options?: AssistantMenuLayoutOptions): MenuItem[] {
   const remaining = new Map(items.map((item) => [item.key, item]));
   const take = (...keys: string[]) => keys.flatMap((key) => {
@@ -207,10 +198,10 @@ export function groupAssistantMenu(items: MenuItem[], options?: AssistantMenuLay
   });
   const share = take("share");
   const last = take("archive", "restore", "close", "delete");
-  const developer = take("info", "cwd", "copyinfo", "sid", "resume");
+  const details = take("info", "cwd", "copyinfo", "sid", "resume");
   const context = take("side-chat");
   const controls = take("compact", "new-segment", "clear", "newmain").map((item) => ({ ...item, divider: false }));
-  const submenu = mainContextItem(controls, options?.priorMains, options?.priorMainsLoading);
+  const submenu = mainContextItem(controls, options?.priorMains, options?.priorMainsLoading, details);
   if (submenu) context.push(submenu);
   const session = take("rename", "export", "stop");
   const back = take("main");
@@ -221,9 +212,7 @@ export function groupAssistantMenu(items: MenuItem[], options?: AssistantMenuLay
     ...take(...[...remaining.keys()].filter((key) => isHeaderPlacementID(key) || ASSISTANT_PLACES.has(key))),
     ...back,
   ];
-  const developerItem = developerMenuItem(developer);
-  const tools = developerItem ? [developerItem] : [];
-  return [places, context, session, tools, last]
+  return [places, context, session, last]
     .filter((group) => group.length)
     .flatMap((group, section) => group.map((item, index) => ({ ...item, divider: (index === 0 && section > 0) || item.divider })));
 }

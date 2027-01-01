@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/compat"
 	"io"
 	"io/fs"
 	"os"
@@ -14,8 +13,12 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/compat"
+
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/machineops"
+	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 )
 
@@ -25,14 +28,11 @@ import (
 // looked at, so a link elsewhere that points in is refused without touching what it points to.
 
 var (
-	errICloud    = errors.New("iCloud Drive files are not readable remotely")
-	errOffLimits = localpath.ErrOffLimits
-	// errTooManyLinks: more than maxLinks links on the way (a loop of links): the file tree calls such a link broken.
-	errTooManyLinks = localpath.ErrTooManyLinks
+	errICloud = errors.New("iCloud Drive files are not readable remotely")
 	// errClimbsMissing: the path climbs (..) out of a folder that is not there, as a link's target can. Where it leads
 	// depends on what that folder turns out to be, so nothing on it can be checked: it is refused as off limits
-	// (errors.Is matches errOffLimits), never reported missing, or a caller that lets a missing path through would check
-	// nothing (#23852).
+	// (errors.Is matches localpath.ErrOffLimits), never reported missing, or a caller that lets a missing path through
+	// would check nothing (#23852).
 	errClimbsMissing error = climbsMissing{}
 )
 
@@ -42,19 +42,10 @@ func (climbsMissing) Error() string {
 	return "the path climbs (..) out of a folder that is not there, so where it leads cannot be checked"
 }
 
-func (climbsMissing) Is(target error) bool { return target == errOffLimits }
+func (climbsMissing) Is(target error) bool { return target == localpath.ErrOffLimits }
 
-// maxLinks bounds the links one path may go through (a loop of links ends here).
-const maxLinks = localpath.MaxLinks
-
-// secretDirs and secretFiles are the home's credentials, folders refused whole and files (machinefile.SecretHomeDirs,
-// machinefile.SecretHomeFiles); secretRels is both, as localpath's protected folders and files.
-var secretDirs, secretFiles = machinefile.SecretHomeDirs, machinefile.SecretHomeFiles
-var secretRels = slices.Concat(secretDirs, secretFiles)
-
-// keyNames are private keys by their usual names, wherever they are. The canonical set lives in the
-// standalone machine-file policy package so the RPC classifier and the off-limits guard share it.
-var keyNames = machinefile.KeyNames
+// secretRels is the home's credential folders and files, as localpath's protected names.
+var secretRels = slices.Concat(machinefile.SecretHomeDirs, machinefile.SecretHomeFiles)
 
 // procSecrets are what Linux's /proc holds besides the processes' own folders that hands out a secret: the kernel's
 // memory, its log, its symbols' addresses, the keyrings' entries and the page tables (#4172).
@@ -68,46 +59,44 @@ var sysSecretDirs = []string{"firmware", "kernel/debug", "kernel/security", "ker
 // (identity.FoldName), so no spelling those file systems open as a secret's name slips past a name check.
 func fold(p string) string { return identity.FoldName(filepath.ToSlash(p)) }
 
-// inICloud: iCloud Drive hangs on a locked Mac; never touch it.
-func inICloud(path string) bool { return strings.Contains(fold(path), "/library/mobile documents") }
-
 // offLimits says why a path (absolute, clean, links already followed up to it) is not to be looked at, or nil.
 func (n *Node) offLimits(path string) error {
-	if inICloud(path) {
+	if identity.InICloud(path) {
 		return errICloud
 	}
 	p := fold(path)
-	if keyNames[filepath.Base(p)] || pseudoFSSecret(p) {
-		return errOffLimits
+	if machinefile.KeyNames[filepath.Base(p)] || pseudoFSSecret(p) {
+		return localpath.ErrOffLimits
 	}
 	// The hub's, the node's and the managers' own folders: the credentials in them and the keys beside them (secret.key,
 	// handles.key, hub.key, the APNs .p8), wherever PERSONA_HOME puts the folder.
-	if slices.ContainsFunc(n.inDataDirs(p), dataSecret) {
-		return errOffLimits
+	workRels, workFailed := n.workRoots.InWorkDirs(p, n.home, n.dir)
+	if workFailed || slices.ContainsFunc(n.inDataDirs(p), dataSecret) || slices.ContainsFunc(workRels, machineops.WorkSecret) {
+		return localpath.ErrOffLimits
 	}
 	// Agent credentials in every Claude Code config directory and Codex home the node knows (agentsecrets.go).
 	if n.agentSecret(path) {
-		return errOffLimits
+		return localpath.ErrOffLimits
 	}
 
 	if n.home == "" {
 		return nil
 	}
 	if localpath.HomeUnresolved(n.home, secretRels) && localpath.NamedAnywhere(p, secretRels) {
-		return errOffLimits // with the home unresolved, its credentials' names are refused at any depth
+		return localpath.ErrOffLimits // with the home unresolved, its credentials' names are refused at any depth
 	}
 	rel, ok := homeRel(p, n.home)
 	if !ok {
 		return nil
 	}
-	for _, d := range secretDirs {
+	for _, d := range machinefile.SecretHomeDirs {
 		if d = fold(d); rel == d || strings.HasPrefix(rel, d+"/") {
-			return errOffLimits
+			return localpath.ErrOffLimits
 		}
 	}
-	for _, f := range secretFiles {
+	for _, f := range machinefile.SecretHomeFiles {
 		if rel == fold(f) {
-			return errOffLimits
+			return localpath.ErrOffLimits
 		}
 	}
 	return nil
@@ -148,7 +137,7 @@ func (n *Node) offLimitsResolved(path string) error {
 		return err
 	}
 	if inManagerDir(path) {
-		return errOffLimits
+		return localpath.ErrOffLimits
 	}
 	return nil
 }
@@ -179,7 +168,7 @@ func (n *Node) secretBehind(next string) bool {
 		for i, name := range names {
 			if name == base {
 				probe := filepath.Join(append(append([]string{next}, names[i+1:]...), "x")...)
-				if errors.Is(n.offLimitsResolved(probe), errOffLimits) {
+				if errors.Is(n.offLimitsResolved(probe), localpath.ErrOffLimits) {
 					return true
 				}
 			}
@@ -227,7 +216,7 @@ func isManagerDir(dir string) bool {
 	case !st.Mode().IsRegular() || dataless(st):
 		return true
 	}
-	f, err := openNoBlock(p)
+	f, err := localpath.OpenNoBlock(p)
 	if err != nil {
 		return true // there, a plain file, and not readable here: as a manager's, to be safe
 	}
@@ -296,29 +285,12 @@ func (n *Node) inDataDirs(p string) []string {
 			rels = append(rels, strings.Join(parts[i+1:], "/"))
 		}
 	}
-	for _, dir := range n.dataDirs() {
+	for _, dir := range n.dataDirs.Get(n.home) {
 		if rel, ok := strings.CutPrefix(p, dir+"/"); ok {
 			rels = append(rels, rel)
 		}
 	}
 	return rels
-}
-
-// dataDirs are this node's data folder (folded), as written and with its links followed: looked up once, not on
-// every component of every path a client asks about. None without a home or PERSONA_HOME to find it by.
-func (n *Node) dataDirs() []string {
-	n.dataDirOnce.Do(func() {
-		dir := identity.DataDir(n.home)
-		if !filepath.IsAbs(dir) {
-			return
-		}
-		dir = filepath.Clean(dir)
-		n.dataDirList = []string{fold(dir)}
-		if real := evalExistingPrefix(dir); real != "" && fold(real) != fold(dir) {
-			n.dataDirList = append(n.dataDirList, fold(real))
-		}
-	})
-	return n.dataDirList
 }
 
 // homeRel is the folded path p relative to home, home as written or with its links followed: realPath hands over
@@ -349,7 +321,7 @@ func (n *Node) realPath(path string) (string, error) {
 		var ok bool
 		path, ok = localpath.NormalizeWinLinkTarget(path)
 		if !ok {
-			return "", errOffLimits
+			return "", localpath.ErrOffLimits
 		}
 	}
 	if err := n.offLimits(path); err != nil {
@@ -370,7 +342,7 @@ func (n *Node) realPath(path string) (string, error) {
 			continue
 		}
 		if runtime.GOOS == "windows" && strings.TrimRight(c, ". ") != c {
-			return "", errOffLimits
+			return "", localpath.ErrOffLimits
 		}
 		next := filepath.Join(done, c)
 		if runtime.GOOS == "windows" && strings.Contains(c, "~") {
@@ -401,16 +373,16 @@ func (n *Node) realPath(path string) (string, error) {
 		}
 		if !isLink {
 			if localpath.IsProtected(st, n.home, secretRels) {
-				return "", errOffLimits
+				return "", localpath.ErrOffLimits
 			}
 			done = next
 			continue
 		}
 		if n.secretBehind(next) {
-			return "", errOffLimits
+			return "", localpath.ErrOffLimits
 		}
-		if links++; links > maxLinks {
-			return "", fmt.Errorf("%w: %s", errTooManyLinks, path)
+		if links++; links > localpath.MaxLinks {
+			return "", fmt.Errorf("%w: %s", localpath.ErrTooManyLinks, path)
 		}
 		if filepath.IsAbs(target) {
 			v := filepath.VolumeName(target)
@@ -427,19 +399,9 @@ func stripWinExtendedPath(p string) string { return localpath.StripWinExtendedPa
 
 func longPath(p string) string { return localpath.LongPath(p) }
 
-// absPath makes a path absolute against the node's own working directory (a relative path asked with no cwd), with
-// Windows short names spelled out (longPath). The file tools resolve every client path through here, so the guard and
-// the operations see the names the entries have.
-func absPath(p string) string {
-	if a, err := filepath.Abs(p); err == nil {
-		return longPath(a)
-	}
-	return p
-}
-
 // statSafe is os.Stat through realPath; path is how it was asked (resolved, before links).
 func (n *Node) statSafe(path string) (string, os.FileInfo, error) {
-	real, err := n.realPath(absPath(path))
+	real, err := n.realPath(filelocal.AbsLocal(path))
 	if err != nil {
 		return "", nil, err
 	}

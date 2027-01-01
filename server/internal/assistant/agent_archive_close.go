@@ -78,6 +78,9 @@ func (svc *Service) archiveAndCloseAgentSession(ctx context.Context, mid, sid st
 			// preserving the immediate retry, so a newer restore cannot be overwritten after a read/lock failure too.
 			svc.retryNativeArchiveClosed(ctx, row)
 		}
+		if !row.Assistant && row.Cwd != "" {
+			svc.managedWorkspace().ReclaimOnArchiveAsync(ctx, row.MachineID, res.Session, row.Cwd)
+		}
 	}
 	return res, nil
 }
@@ -203,12 +206,13 @@ func (svc *Service) noteAgentArchiveClosed(ctx context.Context, s proto.Session,
 		b.unlock()
 		return 0, err
 	}
-	if retryNative && !rec.PersonaOnly() && !idleclose.RequiresRetirementToken(rec.Session, rec.Source) { // an automatic archive leaves the tool alone (#25036)
+	if retryNative && !rec.PersonaOnly() && !idleclose.RequiresRetirementToken(rec.Session.Expand(), rec.Source) { // an automatic archive leaves the tool alone (#25036)
 		svc.nativeArchiveWanted(proto.Session{MachineID: s.MachineID, SessionID: sid}, true) // its terminal is gone: the tool's archive goes through now
 	}
 	writes := b.writes.Load()
 	b.unlock()
-	markArchivedSessionRead(svc, ctx, s)
+	svc.endDepartedCodexQuestions(s.MachineID)
+	svc.fleet.list.MarkArchiveRead(ctx, activityHost{svc}, s)
 	return writes, nil
 }
 
@@ -227,7 +231,7 @@ func (svc *Service) retryNativeArchiveClosed(ctx context.Context, s proto.Sessio
 	}
 	sid := archiveread.SessionIDOf(s)
 	rec, ok := b.records[runtimeListID(s.MachineID, sid)]
-	if !ok || !rec.Archived || s.ArchiveChangedAt == nil || !rec.ChangedAt.Equal(*s.ArchiveChangedAt) || rec.PersonaOnly() || idleclose.RequiresRetirementToken(rec.Session, rec.Source) {
+	if !ok || !rec.Archived || s.ArchiveChangedAt == nil || !rec.ChangedAt.Equal(*s.ArchiveChangedAt) || rec.PersonaOnly() || idleclose.RequiresRetirementToken(rec.Session.Expand(), rec.Source) {
 		return
 	}
 	svc.nativeArchiveWanted(proto.Session{MachineID: s.MachineID, SessionID: sid}, true)
@@ -249,7 +253,7 @@ func (svc *Service) archiveAndCloseHTTP(w http.ResponseWriter, r *http.Request, 
 	if res.Detail != "" {
 		closeBody["detail"] = res.Detail
 	}
-	if m, ok := svc.fleetMachine(mid); ok {
+	if m, ok := svc.fleetMachineByID(mid, false); ok {
 		mid = m.ID
 	}
 	apierr.WriteJSON(w, map[string]any{"ok": true, "archived": true, "close": closeBody,

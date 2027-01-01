@@ -1,6 +1,7 @@
 package keptwatch
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -96,6 +97,9 @@ func checkWakeByRange(deadline, now time.Time, raw string) (time.Time, error) {
 	return deadline, nil
 }
 
+// ErrOpenHandover tells a sender how to answer without leaving the request open.
+var ErrOpenHandover = errors.New("the target conversation handed you the owner's request and is waiting for an answer. You cannot keep it quiet or delay it. Resend your answer without wake: false or wake_by so it wakes the receiver immediately. Skip acknowledgments and FYIs")
+
 // ValidateWakeArgs resolves the conversation_send wake arguments into one delivery mode and, for WakeByDeadline,
 // the validated deadline. It owns the mutually-exclusive combinations:
 //   - wake: true together with a non-empty wake_by is rejected;
@@ -139,7 +143,7 @@ func LookByFor(queuedAt, wakeAt time.Time) time.Time {
 }
 
 // EarliestFutureWakeAt returns the earliest time in ats strictly after now (UTC), or the zero time when none is
-// future. promoteFanoutWake uses it to re-arm the shared deferred wait at the next remaining caller deadline when
+// future. The timed wake (Due) uses it to re-arm the shared deferred wait at the next remaining caller deadline when
 // the due batch is promoted while later same-sender deadline messages stay in Later.
 func EarliestFutureWakeAt(ats []time.Time, now time.Time) time.Time {
 	now = now.UTC()

@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../../../spec/fixtures/chat-search/cases.json";
 import { lineOfItem, loadEarlierForSearch, nodeItemIds, untilStill } from "./chat-search";
-import { fetchFoldsForSearch, foldHolding, SEARCH_PAGES, type SearchLoadState } from "./chat-search-history";
+import { t } from "../i18n";
+import { fetchFoldsForSearch, foldHolding, loadSearchNotice, SEARCH_PAGES, type SearchLoadState } from "./chat-search-history";
 import { assistantCardText } from "./assistant-blocks";
 import { groupHits, searchChat, searchFields, SEARCH_LIMIT, snippetParts } from "./chat-search-match";
 import { chatLines } from "./turns";
@@ -279,6 +280,13 @@ describe("loadEarlierForSearch", () => {
     return loadEarlierForSearch({ get: () => h.state, load: h.load, frame: async () => {}, stopped: () => false, onPage: (n) => pages.push(n), ...extra }).then((r) => [r, pages] as const);
   };
 
+  it("returns the localized paging notice or no notice at the start", async () => {
+    const h = history(1);
+    const options = { get: () => h.state, load: h.load, frame: async () => {}, stopped: () => false, onPage: () => {} };
+    expect(await loadSearchNotice({ ...options, stopped: () => true })).toBe(t("chat-chatview.search_stopped"));
+    expect(await loadSearchNotice(options)).toBeNull();
+  });
+
   it("pages to the start, counting each page in", async () => {
     const h = history(3);
     expect(await run(h)).toEqual(["start", [1, 2, 3]]);
@@ -299,10 +307,47 @@ describe("loadEarlierForSearch", () => {
 
   it("stops between pages when asked", async () => {
     const h = history(10);
-    let n = 0;
-    const [r, pages] = await run(h, { stopped: () => n++ >= 2 });
+    let stop = false;
+    const pages: number[] = [];
+    const r = await loadEarlierForSearch({
+      get: () => h.state,
+      load: h.load,
+      frame: async () => {},
+      stopped: () => stop,
+      onPage: (n) => {
+        pages.push(n);
+        if (n >= 2) stop = true;
+      },
+    });
     expect(r).toBe("stopped");
     expect(pages).toEqual([1, 2]);
+  });
+
+  it("stops immediately without calling onPage or extra frames when stopped during load or frame", async () => {
+    // Stopped mid-load on the final page (hasMore becomes false): must return "stopped" and skip frame/onPage.
+    const h1 = history(1);
+    let stop1 = false;
+    let frames1 = 0;
+    const [r1, pages1] = await run(h1, {
+      load: async () => { await h1.load(); stop1 = true; },
+      frame: async () => { frames1++; },
+      stopped: () => stop1,
+    });
+    expect(r1).toBe("stopped");
+    expect(pages1).toEqual([]);
+    expect(frames1).toBe(0);
+
+    // Stopped mid-frame after a failed load: must return "stopped" rather than "load_failed".
+    const h2 = history(5, { fail: () => true });
+    let stop2 = false;
+    let frames2 = 0;
+    const [r2, pages2] = await run(h2, {
+      frame: async () => { frames2++; stop2 = true; },
+      stopped: () => stop2,
+    });
+    expect(r2).toBe("stopped");
+    expect(pages2).toEqual([]);
+    expect(frames2).toBe(1);
   });
 
   it("does not start while the transcript is loading", async () => {
@@ -315,6 +360,11 @@ describe("loadEarlierForSearch", () => {
   it("says a page that brought nothing", async () => {
     const h = history(5, { empty: (p) => p === 1 });
     expect(await run(h)).toEqual(["no_progress", [1]]);
+  });
+
+  it("goes on when the newest page took the place of the rows while it waited", async () => {
+    const h = history(2, { empty: (p) => p === 0 });
+    expect(await run(h, { load: async () => { await h.load(); if (h.loads === 1) h.state.items = [item("y", 120, "text")]; } })).toEqual(["start", [2, 3]]);
   });
 
   it("says a failed page, even with the same error as an earlier failure", async () => {
@@ -412,6 +462,35 @@ describe("fetchFoldsForSearch (#6281)", () => {
     const r = await fetchFoldsForSearch({ folds: [fold(1, 2), fold(5, 6)], load: async (f) => { stop = true; return steps(f); }, onFold: (f) => got.push(f.id), stopped: () => stop, concurrency: 1 });
     expect(got).toEqual([]);
     expect(r.stopped).toBe(true);
+  });
+
+  it("does not count a rejection as failed once stopped", async () => {
+    let stop = false;
+    const got: string[] = [];
+    const r = await fetchFoldsForSearch({
+      folds: [fold(1, 2), fold(5, 6)],
+      load: async () => { stop = true; throw new Error("aborted"); },
+      onFold: (f) => got.push(f.id),
+      stopped: () => stop,
+      concurrency: 1,
+    });
+    expect(got).toEqual([]);
+    expect(r).toEqual({ failed: 0, capped: false, stopped: true });
+  });
+
+  it("sanitizes non-finite or non-positive concurrency instead of skipping all folds or throwing", async () => {
+    for (const bad of [Number.NaN, 0, -2, Number.POSITIVE_INFINITY]) {
+      const got: string[] = [];
+      const r = await fetchFoldsForSearch({
+        folds: [fold(1, 2), fold(5, 6)],
+        load: async (f) => steps(f),
+        onFold: (f) => got.push(f.id),
+        stopped: () => false,
+        concurrency: bad,
+      });
+      expect(got.sort()).toEqual(["fold:1", "fold:5"]);
+      expect(r).toEqual({ failed: 0, capped: false, stopped: false });
+    }
   });
 
   it("finds a folded step's hit, and the fold it came from", async () => {

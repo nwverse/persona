@@ -2,6 +2,7 @@ package channel
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -10,6 +11,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
+
+// ErrHistoryChanged reports that a transcript changed generation across pages while being read.
+// Callers should retry instead of splicing items from two generations.
+var ErrHistoryChanged = errors.New("transcript history changed while reading")
 
 // Reading a run's answer out of the conversation is the same wherever the transcript comes from: the assistant reads it
 // over the hub's bus (session.items), the voice extension over the hub's HTTP API (…/items?after_seq=, …/full). An
@@ -41,6 +46,16 @@ const (
 func ReadTurn(ctx context.Context, src ItemSource, r *Run) (Reading, error) {
 	named := len(r.MsgIDs) > 0 || r.Probe != ""
 	rd, firstTo, allFound, err := readTurnPass(ctx, src, r, r.Base, false)
+	if errors.Is(err, ErrHistoryChanged) {
+		if r.Head || !named {
+			return Reading{Last: r.Base, History: rd.History}, ErrHistoryChanged
+		}
+		rescanRd, _, _, rescanErr := readTurnPass(ctx, src, r, 0, true)
+		if rescanErr != nil {
+			return Reading{Last: r.Base}, rescanErr
+		}
+		return rescanRd, nil
+	}
 	if err != nil || rd.Found || allFound || r.Base <= 0 || r.Head || !named {
 		return rd, err
 	}
@@ -86,6 +101,10 @@ func readTurnPass(ctx context.Context, src ItemSource, r *Run, startAfter int, r
 			firstTo = to
 		}
 		if h != "" {
+			if history != "" && h != history {
+				// Never splice items from two different transcript generations.
+				return Reading{Last: r.Base, History: h}, firstTo, false, ErrHistoryChanged
+			}
 			history = h
 		}
 		if !rescan && r.Held && !named {
@@ -686,6 +705,14 @@ func lastTurnStart(items []proto.Item) int {
 	return start
 }
 
+func isQueuedTurnInput(it proto.Item) bool {
+	if !it.Queued || it.Role != "user" || it.ToolUseID != "" || it.Task != nil || it.ID == "" {
+		return false
+	}
+	src := prompts.ItemSource(it)
+	return src == nil || src.Kind != proto.SourceSupervision
+}
+
 // lastTurnCompleted reports whether the last answered turn in items has a closing turn_duration marker belonging to
 // that turn. Durations from earlier turns or injected supervision turns do not count.
 func lastTurnCompleted(items []proto.Item) bool {
@@ -712,13 +739,18 @@ func lastTurnCompleted(items []proto.Item) bool {
 	if lastText < 0 {
 		return false
 	}
+	var queuedIDs []string
 	for i, it := range turn {
+		if isQueuedTurnInput(it) && !slices.Contains(queuedIDs, it.ID) {
+			queuedIDs = append(queuedIDs, it.ID)
+			continue
+		}
 		if !isTurnDuration(it) {
 			continue
 		}
 		if it.TurnDuration != nil && it.TurnDuration.UserItemID != "" {
 			if len(opening) > 0 {
-				if matchesTurnInputID(opening, it.TurnDuration.UserItemID) {
+				if matchesTurnInputID(opening, it.TurnDuration.UserItemID) || slices.Contains(queuedIDs, it.TurnDuration.UserItemID) {
 					return true
 				}
 				continue

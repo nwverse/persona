@@ -8,44 +8,52 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/inturn"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func ownerQuoteRelay(at time.Time, fromTitle, text string) relayMsg {
-	return relayMsg{From: "conv-main", FromTitle: fromTitle, Tool: "conversation_send", At: at,
-		Quote: &relayRequest{BriefRequest: BriefRequest{Text: text, At: at, MessageID: "om_owner_1"}}}
+func ownerQuoteRelay(at time.Time, fromTitle, text string) relay.Message {
+	return relay.Message{From: "conv-main", FromTitle: fromTitle, Tool: "conversation_send", At: at,
+		Quote: &quoteverify.Request{BriefRequest: briefs.BriefRequest{Text: text, At: at, MessageID: "om_owner_1"}}}
 }
 
-func seedRelayQueue(t *testing.T, s *Service, sid string, msgs ...relayMsg) {
+func seedRelayQueue(t *testing.T, s *Service, sid string, msgs ...relay.Message) {
 	t.Helper()
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	if s.relays.st.Queue == nil {
-		s.relays.st.Queue = map[string][]relayMsg{}
-	}
-	s.relays.st.Queue[sid] = append(s.relays.st.Queue[sid], msgs...)
+	editRelay(t, s, func(rs *savedRelay) {
+		if rs.Queue == nil {
+			rs.Queue = (map[string][]relay.Message{})
+		}
+		rs.Queue[sid] = append(rs.Queue[sid], msgs...)
+	})
 }
 
 func TestOwnerWaitingNoticeVerifiedQuotesOnly(t *testing.T) {
 	s, _ := newQuietService(t)
 	now := time.Now().UTC()
 	at := now.Add(-3 * time.Minute)
-	plain := relayMsg{From: "conv-agent", FromTitle: "Research", Tool: "conversation_send", At: at, Text: "please run the report"}
-	seedRelayQueue(t, s, "conv1", plain, relayMsg{From: "t1", Tool: noticeTool, State: "done", At: at, Text: "report"})
-	if got := s.relays.ownerNoticeText("conv1", now); got != "" {
+	plain := relay.Message{From: "conv-agent", FromTitle: "Research", Tool: "conversation_send", At: at, Text: "please run the report"}
+	seedRelayQueue(t, s, "conv1", plain, relay.Message{From: "t1", Tool: relay.NoticeTool, State: "done", At: at, Text: "report"})
+	if got := s.relays.TakeWaitingNotice("conv1", now, nil); got != "" {
 		t.Fatalf("ordinary relays produced an owner notice: %q", got)
 	}
 	const correction = "Stop the outbound migration; the plan changed."
 	seedRelayQueue(t, s, "conv1", ownerQuoteRelay(at, "Main conversation", correction))
-	if s.relays.ownerNoticeText("conv2", now) != "" || !strings.Contains(s.relays.ownerNoticeText("conv1", now), correction) || s.relays.ownerNoticeText("conv1", now) != "" {
+	if s.relays.TakeWaitingNotice("conv2", now, nil) != "" || !strings.Contains(s.relays.TakeWaitingNotice("conv1", now, nil), correction) || s.relays.TakeWaitingNotice("conv1", now, nil) != "" {
 		t.Fatal("a verified correction must appear once and only in its conversation")
 	}
 }
 
 func TestOwnerWaitingNoticeZeroValueSafe(t *testing.T) {
 	var nilS *Service
-	if new(Service).ownerNoticeText("conv1") != "" || new(relayBook).ownerNoticeText("conv1", time.Now()) != "" || nilS.ownerNoticeText("conv1") != "" {
-		t.Fatal("an empty service or relay book must give no notice")
+	result := proto.TextResult("answer", false)
+	if got := appendOwnerWaitingNotice(result, "conv1", new(Service)); len(got.Content) != 1 {
+		t.Fatalf("an empty service must give no notice: %+v", got)
+	}
+	if got := appendOwnerWaitingNotice(result, "conv1", nilS); len(got.Content) != 1 {
+		t.Fatalf("no service must give no notice: %+v", got)
 	}
 }
 
@@ -69,7 +77,7 @@ func TestOwnerToolResultAppendsSecondBlockOnly(t *testing.T) {
 		t.Fatalf("missing baseline todo: %q", base)
 	}
 	now := time.Now().UTC()
-	plain := relayMsg{From: "conv-agent", Tool: "conversation_send", At: now, Text: "plain relay must not annotate"}
+	plain := relay.Message{From: "conv-agent", Tool: "conversation_send", At: now, Text: "plain relay must not annotate"}
 	seedRelayQueue(t, s, "conv1", plain, ownerQuoteRelay(now.Add(-time.Minute), "Main conversation", "Use the new endpoint before writing."))
 	withNotice := call(s, 2)
 	s.a2aInTurn.Begin("conv1")
@@ -78,7 +86,7 @@ func TestOwnerToolResultAppendsSecondBlockOnly(t *testing.T) {
 	if withNotice[0].Text != base || call(s, 1)[0].Text != base {
 		t.Fatal("owner notice changed the original tool result")
 	}
-	if block := withNotice[1]; block.Type != "text" || !strings.HasPrefix(block.Text, ownerNoticePrefix) || len(block.Text) > ownerNoticeBlockMaxBytes {
+	if block := withNotice[1]; block.Type != "text" || !strings.HasPrefix(block.Text, inturn.OwnerNoticePrefix) || len(block.Text) > inturn.OwnerNoticeBlockMaxBytes {
 		t.Fatalf("invalid second block: %+v", block)
 	}
 	other, _ := newQuietService(t)

@@ -235,3 +235,98 @@ func TestSnapshotAskedTotalDoesNotLeakThroughScope(t *testing.T) {
 		t.Fatalf("scoped AskedTotal = %d, want the scoped list count", scoped.AskedTotal)
 	}
 }
+
+func TestAskRotationReachesOldQuestionsDespiteOtherAskersAndNewArrivals(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	cached := prompts.Snapshot{Now: now, Zone: "UTC"}
+	for _, session := range []string{"hidden", "other", "mine"} {
+		for i := 0; i < 11; i++ {
+			cached.Asked = append(cached.Asked, prompts.SnapshotAsked{TodoID: fmt.Sprintf("%s-%02d", session, i), AskerMachine: "computer", Asker: session, At: now.Add(-time.Duration(130-i) * time.Hour), NeedsRecheck: true})
+		}
+	}
+	var rotation AskRotation
+	checks := map[string]bool{}
+	for turn := 0; turn < 3; turn++ {
+		for i := 0; i < 5; i++ {
+			cached.Asked = append(cached.Asked, prompts.SnapshotAsked{TodoID: fmt.Sprintf("new-%d-%d", turn, i), AskerMachine: "computer", Asker: "mine", At: now.Add(-time.Duration(40-turn) * time.Hour), NeedsRecheck: true})
+		}
+		rotation.Retain(cached.Asked)
+		for _, viewer := range [][2]string{{"other-computer", "mine"}, {"computer", "other"}, {"computer", "mine"}} {
+			snap := Visible(cached, map[string]bool{"hidden": true}, nil)
+			rotation.Select(&snap, viewer[0], viewer[1], 8, false)
+			if len(snap.Asked) != 8 || snap.AskedTotal != len(cached.Asked)-11 {
+				t.Fatalf("visible: %d/%d", len(snap.Asked), snap.AskedTotal)
+			}
+			if viewer[0] != "computer" && len(snap.AskChecks()) != 0 {
+				t.Fatal("wrong machine selected a check")
+			}
+			if viewer[1] != "mine" || viewer[0] != "computer" {
+				continue
+			}
+			if len(snap.AskChecks()) != 4 {
+				t.Fatalf("checks: %v", snap.AskChecks())
+			}
+			snap.Omit.Asked = true
+			full, direct := prompts.RenderSnapshot(snap), prompts.RenderSnapshotDirect(snap, "English")
+			for _, body := range []string{full, direct} {
+				if !strings.Contains(body, "ask_unknown") || !strings.Contains(body, "ask_valid") || strings.Contains(body, "hidden-") {
+					t.Fatalf("source checks: %s", body)
+				}
+				for _, id := range snap.AskChecks() {
+					if !strings.Contains(body, id) {
+						t.Fatalf("lost %s: %s", id, body)
+					}
+					checks[id] = true
+				}
+			}
+		}
+	}
+	for i := 0; i < 11; i++ {
+		if !checks[fmt.Sprintf("mine-%02d", i)] {
+			t.Errorf("question %d was starved: %v", i, checks)
+		}
+	}
+	for _, a := range cached.Asked {
+		if a.Mine || !a.NeedsRecheck {
+			t.Fatal("selection modified shared cache")
+		}
+	}
+	rotation.Retain(nil)
+	if len(rotation.offered) != 0 {
+		t.Fatal("forgotten questions remained in the rotation")
+	}
+}
+
+func TestScopeSnapshotFiltersPlansByConversation(t *testing.T) {
+	snap := prompts.Snapshot{
+		Now: fitNow, Zone: "UTC",
+		Plans: []prompts.SnapshotPlan{
+			{Conversation: "main1", ID: "plan_main", At: fitNow, Titles: []string{"Main task"}, Tasks: 1},
+			{Conversation: "side1", ID: "plan_side", At: fitNow, Titles: []string{"Side task"}, Tasks: 1},
+		},
+		PlansTotal: 2,
+	}
+	scoped := Scope(snap, "side1")
+	if len(scoped.Plans) != 1 || scoped.Plans[0].ID != "plan_side" || scoped.PlansTotal != 1 {
+		t.Fatalf("scoped plans = %+v (total %d), want only plan_side", scoped.Plans, scoped.PlansTotal)
+	}
+	if len(snap.Plans) != 2 {
+		t.Fatalf("scoping mutated cached plans: %+v", snap.Plans)
+	}
+	// When all plans already belong to the scope, preserve a larger PlansTotal (e.g. >5 open plans).
+	many := prompts.Snapshot{
+		Now: fitNow, Zone: "UTC",
+		Plans:      []prompts.SnapshotPlan{{Conversation: "side1", ID: "plan_side", At: fitNow, Titles: []string{"Side task"}, Tasks: 1}},
+		PlansTotal: 7,
+	}
+	if got := Scope(many, "side1"); len(got.Plans) != 1 || got.PlansTotal != 7 {
+		t.Fatalf("scoped own plans total = %d, want 7", got.PlansTotal)
+	}
+	// A scoped visitor keeps its own waiting plan, while an unscoped visitor snapshot drops owner plans.
+	if got := Visitor(scoped, true); len(got.Plans) != 1 || got.Plans[0].ID != "plan_side" {
+		t.Fatalf("scoped visitor lost own waiting plan: %+v", got.Plans)
+	}
+	if got := Visitor(snap, true); len(got.Plans) != 0 || got.PlansTotal != 0 {
+		t.Fatalf("unscoped visitor kept owner plans: %+v", got.Plans)
+	}
+}

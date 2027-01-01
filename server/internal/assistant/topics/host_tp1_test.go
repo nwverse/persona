@@ -63,7 +63,7 @@ func newTP1Host(t *testing.T) *tp1Host {
 	t.Helper()
 	h := &tp1Host{FakeBase: platformtest.NewBase(t), nodes: map[string]nodeAnswerTP1{}}
 	h.HandleCalls(h.nodeCall)
-	h.history = logicalhistory.New(logicalHistoryHostTP1{FakeBase: h.FakeBase}, nil)
+	h.history = logicalhistory.New(logicalHistoryHostTP1{FakeBase: h.FakeBase})
 	return h
 }
 
@@ -224,7 +224,7 @@ func (h *tp1Host) SpaceConversationOnMachine(ctx context.Context, machine, id st
 	return proto.Session{}, fmt.Errorf("%q is the start of %d conversations: give more of the id", id, len(found))
 }
 
-// spaceOfTP1 is the root's spaceOf (health.go): the session's space, else its directory's.
+// spaceOfTP1 is the root's spaceOf (conversation_space.go): the session's space, else its directory's.
 func spaceOfTP1(c proto.Session) string {
 	if c.Space != "" {
 		return c.Space

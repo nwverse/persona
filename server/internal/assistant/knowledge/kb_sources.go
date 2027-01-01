@@ -35,26 +35,26 @@ const (
 
 // Connectors archives what moved in every connector the hub lists (signed in, "Send to knowledge base" on) that is due: its
 // manifest's Poll, else kbConnectorPoll, since it was last asked; or, when it said its chats changed (kb.kick),
-// kbChangedFloor.
-func (c *Component) Connectors(ctx context.Context, e *kb.Engine) {
+// kbChangedFloor. The same catalog tells the archive lane which item retries could run now.
+func (c *Component) Connectors(ctx context.Context, e *kb.Engine) []string {
 	c.kb.sourceWrites.Lock()
 	defer c.kb.sourceWrites.Unlock()
 	if err := c.restoreArchiveReservations(e); err != nil {
 		c.host.Logf("kb: archive reservation recovery: %v", err)
-		return
+		return nil
 	}
 	failedCleanup := c.RetryArchiveReservations(ctx)
 	if !c.Writable(ctx) {
-		return
+		return nil
 	}
 	var list assistantwire.Archives
 	if err := c.host.AppCall(ctx, assistantwire.AppConnectors, assistantwire.ConnectorsArchives, map[string]any{}, &list); err != nil {
 		c.host.Logf("kb: the connectors to archive: %v", err)
-		return
+		return nil
 	}
 	for _, src := range list.Archives {
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 		if failedCleanup[src.ID] {
 			continue
@@ -71,10 +71,12 @@ func (c *Component) Connectors(ctx context.Context, e *kb.Engine) {
 		if c.kb.archivedAt == nil {
 			c.kb.archivedAt = map[string]time.Time{}
 		}
-		since := time.Since(c.kb.archivedAt[src.ID])
-		due := since >= every || c.kb.changed[src.ID] && since >= kbChangedFloor
+		now := time.Now()
+		since := now.Sub(c.kb.archivedAt[src.ID])
+		retry, failed := c.kb.chatFailures[src.ID]
+		due := since >= every || retry.ready(now) && (failed || c.kb.changed[src.ID] && since >= kbChangedFloor)
 		if due {
-			c.kb.archivedAt[src.ID] = time.Now()
+			c.kb.archivedAt[src.ID] = now
 			delete(c.kb.changed, src.ID)
 		}
 		c.kb.mu.Unlock()
@@ -87,9 +89,13 @@ func (c *Component) Connectors(ctx context.Context, e *kb.Engine) {
 			a = busArchiveMedia{base}
 		}
 		if _, err := archiveConnector(ctx, e, src.ID, a, src.History, src.Sources...); err != nil {
+			c.kb.chatFailures.fail(src.ID)
 			c.host.Logf("kb: %s: %v", src.ID, err)
+		} else {
+			delete(c.kb.chatFailures, src.ID)
 		}
 	}
+	return list.Items
 }
 
 // CollectItems records every connector's items (documents, meetings and events) and tags new ones; more: untagged
@@ -98,38 +104,66 @@ func (c *Component) Connectors(ctx context.Context, e *kb.Engine) {
 // does not stop it: items also arrive without one (documents linked in chats, an import of the owner's minutes), and
 // they are tagged too.
 func (c *Component) CollectItems(ctx context.Context, e *kb.Engine, more bool) bool {
+	r := &Rounds{tagMore: more}
+	c.collectItems(ctx, e, r, true, nil)
+	return r.tagMore
+}
+
+func (c *Component) collectItems(ctx context.Context, e *kb.Engine, r *Rounds, full bool, yield func() bool) {
 	c.kb.sourceWrites.Lock()
 	defer c.kb.sourceWrites.Unlock()
-	if !c.Writable(ctx) {
-		return more
+	if full {
+		r.items = time.Time{} // until discovery succeeds, even a consumed kick still needs a full round
+	}
+	if yield != nil && yield() || !c.Writable(ctx) {
+		return
 	}
 	var list assistantwire.Archives
 	if err := c.host.AppCall(ctx, assistantwire.AppConnectors, assistantwire.ConnectorsArchives, map[string]any{}, &list); err != nil {
+		r.itemListing = r.itemListing.failed()
 		c.host.Logf("kb: the connectors' items: %v", err)
-		return more
+		return
 	}
+	r.itemListing = pullRetry{}
+	if full {
+		r.items = time.Now()
+	}
+	// Only a scheduled pull has a yield check. Finish the current source
+	// before releasing sourceWrites and leave an interrupted full poll due.
 	for _, id := range list.Items {
+		if yield != nil && yield() {
+			if full {
+				r.items = time.Time{}
+			}
+			return
+		}
+		if retry, failed := r.itemFailures[id]; !full && !failed || !retry.ready(time.Now()) {
+			continue
+		}
 		src := BusItems{s: c, id: id}
 		// The fetch is the slow, source-specific part and stays under sourceWrites only; the shared ingestion core
 		// takes itemWrites briefly so the push path (Component.PutItems) and Forget's deletion cannot read-modify-
 		// write the same events/<id>.json concurrently. Lock order with Forget is sourceWrites → itemWrites.
 		items, err := src.Items(ctx)
 		if err != nil {
-			c.host.Logf("kb: items: %v", err)
+			r.itemFailures.fail(id)
+			c.host.Logf("kb: %s items: %v", id, err)
 			continue
 		}
 		c.kb.itemWrites.Lock()
 		_, err = e.IngestItems(ctx, id, items)
 		c.kb.itemWrites.Unlock()
 		if err != nil {
-			c.host.Logf("kb: items: %v", err)
+			r.itemFailures.fail(id)
+			c.host.Logf("kb: %s items: %v", id, err)
 			continue
 		}
+		delete(r.itemFailures, id)
 		// The title phase is pull-only and uses the shared FillDocTitles helper via the kb adapter; it does not
 		// need the item ingestion lock (its own read-modify-write goes through the store's atomic item writes).
 		e.FillCollectDocTitles(ctx, src, id)
 	}
-	return c.tagItems(ctx, e)
+	r.tagMore = (yield != nil && yield()) || c.tagItems(ctx, e)
 }
 
 // kbTagItems goes on tagging the items a round before left, without reading the connectors again; more as
@@ -137,7 +171,7 @@ func (c *Component) CollectItems(ctx context.Context, e *kb.Engine, more bool) b
 func (c *Component) kbTagItems(ctx context.Context, e *kb.Engine, more bool) bool {
 	c.kb.sourceWrites.Lock()
 	defer c.kb.sourceWrites.Unlock()
-	if !c.Writable(ctx) {
+	if c.archiveControl.paused() || !c.Writable(ctx) {
 		return more
 	}
 	return c.tagItems(ctx, e)
@@ -330,13 +364,26 @@ func (b BusItems) Items(ctx context.Context) ([]kbwire.Item, error) {
 
 // DocTitle is "" when the connector cannot tell (or fails): a title is a nicety.
 func (b BusItems) DocTitle(ctx context.Context, url string) string {
+	return b.docTitle(ctx, url, "")
+}
+
+// DocTitleForAccount binds the lookup to the one account resolved from the item's independent sources.
+func (b BusItems) DocTitleForAccount(ctx context.Context, url, account string) string {
+	return b.docTitle(ctx, url, account)
+}
+
+func (b BusItems) docTitle(ctx context.Context, url, account string) string {
 	if b.s.ReadOnly(ctx) {
 		return ""
 	}
 	var out struct {
 		Title string `json:"title"`
 	}
-	if b.s.host.AppCall(ctx, assistantwire.AppConnectors, assistantwire.ConnectorsDocTitle, map[string]any{"id": b.id, "url": url}, &out) != nil {
+	params := map[string]any{"id": b.id, "url": url}
+	if account != "" {
+		params["account"] = account
+	}
+	if b.s.host.AppCall(ctx, assistantwire.AppConnectors, assistantwire.ConnectorsDocTitle, params, &out) != nil {
 		return ""
 	}
 	return out.Title
@@ -391,7 +438,27 @@ func (ConnectorSource) Messages(context.Context, kb.SourceChat, string, int) ([]
 var legacyCursors = map[string]string{"mail": "mail-cursors.json"}
 
 type connectorCursor struct {
-	Cursor string `json:"cursor"`
+	Cursor string          `json:"cursor"`
+	Gap    *archiveReadGap `json:"gap,omitempty"`
+}
+
+// A failed read leaves the last safe cursor in place and records the gap.
+// The next successful, committed page reconciles that gap from the same
+// coverage boundary. Older managers still read the cursor field.
+type archiveReadGap struct {
+	ObservedAt time.Time `json:"observed_at"`
+	Reason     string    `json:"reason"`
+}
+
+func writeConnectorCursor(file string, cur connectorCursor) error {
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(cur)
+	if err != nil {
+		return err
+	}
+	return managerconf.WriteFileAtomic(file, raw, 0o600)
 }
 
 // archiveConnector reads a connector's changes from its cursor, ingests them and moves the cursor on (only past
@@ -431,6 +498,13 @@ func archiveConnector(ctx context.Context, e *kb.Engine, id string, a connector.
 			result.Batches, result.Next, result.More, err = a.Changes(ctx, cur.Cursor, kbConnectorLimit)
 		}
 		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, kb.ErrReadOnly) {
+				return total, err
+			}
+			cur.Gap = &archiveReadGap{ObservedAt: time.Now().UTC(), Reason: "failed"}
+			if gapErr := writeConnectorCursor(file, cur); gapErr != nil {
+				return total, errors.Join(err, gapErr)
+			}
 			return total, err
 		}
 		if page == 0 {
@@ -460,14 +534,11 @@ func archiveConnector(ctx context.Context, e *kb.Engine, id string, a connector.
 				return err
 			}
 			cur.Cursor = result.Next
-			if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
-				return err
+			cur.Gap = nil
+			if result.ReadError != "" {
+				cur.Gap = &archiveReadGap{ObservedAt: time.Now().UTC(), Reason: assistantwire.KnownReadError(string(result.ReadError))}
 			}
-			raw, _ := json.Marshal(cur)
-			if err := managerconf.WriteFileAtomic(file, raw, 0o600); err != nil {
-				return err
-			}
-			return nil
+			return writeConnectorCursor(file, cur)
 		}
 		work := archiverecovery.Work{}
 		for _, batch := range result.Batches {

@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // What a voice call puts into the conversation's page beside the bar (docs/assistant/voice.md 6.2): its captions as the thread's
@@ -74,16 +75,6 @@ struct VoiceTailFollow: ViewModifier {
         let captions = VoiceCalls.shared.call(on: key)?.captions ?? []
         let mark = Mark(shown: captions.suffix(VoiceThreadTail.shown).map(\.id), length: (captions.last?.text.count ?? 0) / 40)
         content.onChange(of: mark) { _, _ in follow() }
-    }
-}
-
-/// What steps aside while a call is on (docs/assistant/voice.md 6.2「During call」): the main conversation's task dock and route chip.
-struct VoiceCallHides<Content: View>: View {
-    let key: SessionKey
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        if !VoiceCalls.shared.isLive(on: key) { content }
     }
 }
 

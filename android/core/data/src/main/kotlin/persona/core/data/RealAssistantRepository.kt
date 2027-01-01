@@ -6,11 +6,13 @@ import persona.core.contracts.AssistantSettingsChangedEvent
 import persona.core.contracts.Direction
 import persona.core.contracts.DirectionAgent
 import persona.core.contracts.DirectionCounts
+import persona.core.contracts.DirectionDeferredTask
 import persona.core.contracts.DirectionTask
 import persona.core.contracts.DirectionTaskState
 import persona.core.contracts.DirectionTree
 import persona.core.contracts.DirectionsEvent
 import persona.core.contracts.ExternalDirection
+import persona.core.contracts.generated.TodoCountsSections
 import persona.core.contracts.HeldAgentMessage
 import persona.core.contracts.Hello
 import persona.core.contracts.JsonCodec
@@ -46,7 +48,6 @@ class RealAssistantRepository(
     private val preferences: HubPreferences? = null,
     /** The hub's pushes: `{"type":"directions"}` (#4352) and a new hello read the direction tree again. */
     events: Flow<ServerEvent> = emptyFlow(),
-    private val conversationHomesEnabled: StateFlow<Boolean> = MutableStateFlow(false),
 ) : AssistantConversations {
     private var base = AssistantSnapshot()
     private val current = MutableStateFlow(AssistantSnapshot())
@@ -143,7 +144,6 @@ class RealAssistantRepository(
                 JsonCodec.decodeFromJsonElement<ConversationGroupsSetting>(it)
             } ?: ConversationGroupsSetting.Unsupported,
             conversationGroupsConditional = data.strictBooleanOrNull("conversation_groups_conditional") == true,
-            tasksKernel = data.strictBooleanOrNull("tasks_kernel"),
             timelineHighlights = data.strictBooleanOrNull("timeline_highlights"),
             agentsHighlights = data.strictBooleanOrNull("agents_highlights"),
             visualAnswersDensity = (data["visual_answers_density"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull,
@@ -169,21 +169,20 @@ class RealAssistantRepository(
      */
     private suspend fun directionTree(request: Request): DirectionRead? {
         if (request.manager != null) return null
-        val (version, conversationHomes) = lock.withLock { ++nextDirectionRead to conversationHomesEnabled.value }
+        val version = lock.withLock { ++nextDirectionRead }
         val tree = try {
-            directionTreeOf(request.transport.directionsTreeOf(request.manager, conversationHomes))
-                ?.copy(conversationHomes = conversationHomes)
+            directionTreeOf(request.transport.directionsTreeOf(request.manager, conversationHomes = false))
+                ?.copy(conversationHomes = false)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             null
         }
-        return DirectionRead(version, conversationHomes, tree)
+        return DirectionRead(version, tree)
     }
 
     // A newer direction-only read can finish while a full assistant refresh is still in flight.
-    private fun DirectionRead.canApply() =
-        conversationHomes == conversationHomesEnabled.value && version >= appliedDirectionRead
+    private fun DirectionRead.canApply() = version >= appliedDirectionRead
 
     /**
      * What the drawer shows: the tree's ids in the hub's order, names and the tree itself where it answers. A hub without
@@ -339,14 +338,6 @@ class RealAssistantRepository(
                     }
                     else -> Unit
                 }
-            }
-        }
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            // Startup already reads the persisted mode. Later changes refresh only the tree.
-            var refreshJob: Job? = null
-            conversationHomesEnabled.drop(1).collect {
-                refreshJob?.cancel()
-                refreshJob = launch { refreshDirections() }
             }
         }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -690,7 +681,6 @@ class RealAssistantRepository(
             val snapshot = if (isSelected) base else cached[key] ?: return@withLock
             val nextLeaders = config.leaders.ifEmpty { snapshot.leaders }
             val updated = snapshot.copy(
-                tasksKernel = config.tasksKernel,
                 timelineHighlights = config.timelineHighlights,
                 agentsHighlights = config.agentsHighlights,
                 visualAnswersDensity = config.visualAnswersDensity ?: snapshot.visualAnswersDensity,
@@ -787,7 +777,6 @@ class RealAssistantRepository(
                 conversationPinsSupported = fresh.conversationPinsSupported,
                 conversationPinsOrthogonal = fresh.conversationPinsOrthogonal,
                 collaborationRoles = fresh.collaborationRoles,
-                tasksKernel = fresh.tasksKernel,
                 timelineHighlights = if ("timeline_highlights" in data) fresh.timelineHighlights else base.timelineHighlights,
                 agentsHighlights = if ("agents_highlights" in data) fresh.agentsHighlights else base.agentsHighlights,
                 visualAnswersDensity = if ("visual_answers_density" in data) fresh.visualAnswersDensity else base.visualAnswersDensity,
@@ -1085,7 +1074,6 @@ class RealAssistantRepository(
                                 conversationPinsSupported = if (newerSettings) base.conversationPinsSupported else fresh.conversationPinsSupported,
                                 conversationPinsOrthogonal = effectiveOrthogonal,
                                 collaborationRoles = if (newerSettings) base.collaborationRoles else fresh.collaborationRoles,
-                                tasksKernel = if (newerSettings) base.tasksKernel else fresh.tasksKernel,
                                 timelineHighlights = if (newerSettings) base.timelineHighlights else fresh.timelineHighlights,
                                 agentsHighlights = if (newerSettings) base.agentsHighlights else fresh.agentsHighlights,
                                 visualAnswersDensity = if (newerSettings) base.visualAnswersDensity else fresh.visualAnswersDensity,
@@ -1212,7 +1200,6 @@ class RealAssistantRepository(
                 put("main", snapshot.mainSession?.sessionId.orEmpty())
                 put("conversations", JsonArray(snapshot.conversations.map { JsonCodec.encodeToJsonElement(it) }))
                 snapshot.backgroundSupervisor?.let { put("background_supervisor", it) }
-                snapshot.tasksKernel?.let { put("tasks_kernel", it) }
                 snapshot.timelineHighlights?.let { put("timeline_highlights", it) }
                 snapshot.agentsHighlights?.let { put("agents_highlights", it) }
             }, snapshot))
@@ -1423,9 +1410,11 @@ private fun directionOf(data: JsonObject): Direction? {
     if (id.isEmpty() && !secretary) return null
     val counts = data.obj("counts")
     fun count(key: String) = counts?.number(key)?.toInt()?.coerceAtLeast(0) ?: 0
+    // can_wait is guarded by the generated to-do section counts type; decode through it so no wire key is copied here.
+    val sections = counts?.let { runCatching { JsonCodec.decodeFromJsonElement(TodoCountsSections.serializer(), it) }.getOrNull() }
     return Direction(id, data.string("name").trim(), secretary,
         DirectionCounts(count("working"), count("needs_you"), count("stuck"), count("review"), count("planned"),
-            userCheck = count("user_check")),
+            userCheck = count("user_check"), canWait = (sections?.canWait ?: 0).coerceAtLeast(0)),
         data.array("tasks").mapNotNull { task ->
             (task as? JsonObject)?.let { t ->
                 t.string("id").takeIf { it.isNotEmpty() }?.let { taskId ->
@@ -1438,7 +1427,13 @@ private fun directionOf(data: JsonObject): Direction? {
         running = (data["running"] as? JsonPrimitive)?.booleanOrNull ?: (count("working") > 0),
         external = if (!secretary && data.flag("external"))
             ExternalDirection(data.string("machine_id"), data.string("session_id")) else null,
-        sessions = data.array("sessions").mapNotNull { (it as? JsonObject)?.let(::directionAgentOf) })
+        sessions = data.array("sessions").mapNotNull { (it as? JsonObject)?.let(::directionAgentOf) },
+        deferredTasks = data.array("deferred_tasks").mapNotNull { (it as? JsonObject)?.let(::directionDeferredTaskOf) })
+}
+
+private fun directionDeferredTaskOf(data: JsonObject): DirectionDeferredTask? {
+    val id = data.string("id")
+    return id.takeIf { it.isNotEmpty() }?.let { DirectionDeferredTask(it, data.string("title")) }
 }
 
 private fun directionAgentOf(data: JsonObject): DirectionAgent? {
@@ -1450,7 +1445,7 @@ private fun directionAgentOf(data: JsonObject): DirectionAgent? {
         assistant = data.flag("assistant"))
 }
 
-private data class DirectionRead(val version: Long, val conversationHomes: Boolean, val tree: DirectionTree?)
+private data class DirectionRead(val version: Long, val tree: DirectionTree?)
 
 /**
  * The directions to show: their ids in the hub's order (null: not read, keep the ones we have), their names and the tree

@@ -35,13 +35,16 @@ type slide struct {
 
 // Pptx is the deck Markdown src makes, its pictures relative to dir.
 func Pptx(src []byte, dir, title string) ([]byte, error) {
-	blocks, err := parse(src, dir)
+	slides, err := presentationSlides(src, dir)
 	if err != nil {
 		return nil, err
 	}
-	slides := split(blocks)
-	if len(slides) == 0 {
-		return nil, errEmpty
+	return packPresentation(slides, title, nil)
+}
+
+func packPresentation(slides []slide, title string, notes map[int]string) ([]byte, error) {
+	if len(slides) > maxCheckSlides {
+		return nil, fmt.Errorf("%d slides exceeds the %d limit: %w", len(slides), maxCheckSlides, errCheckLimitExceeded)
 	}
 	types := map[string]string{
 		"ppt/presentation.xml":              "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
@@ -79,17 +82,27 @@ func Pptx(src []byte, dir, title string) ([]byte, error) {
 			parts = append(parts, part{"ppt/media/" + file, string(s.img.data)})
 			pic = w.rels.add("image", "../media/"+file, false)
 		}
-		parts = append(parts, part{"ppt/slides/" + name, w.slide(s, pic)}, part{"ppt/slides/_rels/" + name + ".rels", w.rels.xml()})
+		content := w.slide(s, pic)
+		if text, ok := notes[i+1]; ok {
+			addSpeakerPage(types, &w.rels, &parts, i+1, text)
+		}
+		parts = append(parts, part{"ppt/slides/" + name, content}, part{"ppt/slides/_rels/" + name + ".rels", w.rels.xml()})
+	}
+	master := ""
+	appCounts := fmt.Sprintf("<Slides>%d</Slides>", len(slides))
+	if len(notes) > 0 {
+		master = addSpeakerMaster(types, &pres, &parts)
+		appCounts += fmt.Sprintf("<Notes>%d</Notes>", len(notes))
 	}
 	presentation := xmlHead + `<p:presentation ` + pptNS + ` saveSubsetFonts="1">` +
 		`<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>` +
-		`<p:sldIdLst>` + ids.String() + `</p:sldIdLst>` +
+		master + `<p:sldIdLst>` + ids.String() + `</p:sldIdLst>` +
 		fmt.Sprintf(`<p:sldSz cx="%d" cy="%d"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>`, slideW, slideH)
 	return pack(append([]part{
 		{"[Content_Types].xml", contentTypes(types)},
 		{"_rels/.rels", rootRels(officeDocRel, "ppt/presentation.xml")},
 		{"docProps/core.xml", coreProps(title)},
-		{"docProps/app.xml", appProps(fmt.Sprintf("<Slides>%d</Slides>", len(slides)))},
+		{"docProps/app.xml", appProps(appCounts)},
 		{"ppt/presentation.xml", presentation},
 		{"ppt/_rels/presentation.xml.rels", pres.xml()},
 		{"ppt/presProps.xml", xmlHead + `<p:presentationPr ` + pptNS + `/>`},
@@ -259,7 +272,7 @@ func (w *slideWriter) body(blocks []block, size int) string {
 			pPr := fmt.Sprintf(`<a:pPr lvl="%d"/>`, lvl)
 			if bl.ordered {
 				pPr = fmt.Sprintf(`<a:pPr lvl="%d" marL="%d" indent="-342900"><a:buFont typeface="+mj-lt"/><a:buAutoNum type="arabicPeriod" startAt="%d"/></a:pPr>`,
-					lvl, 342900+457200*lvl, max(bl.start, 1))
+					lvl, 342900+457200*lvl, min(max(bl.start, 1), 32767))
 			}
 			b.WriteString(`<a:p>` + pPr + w.runs(bl.runs, sz, "") + `</a:p>`)
 		case bCode:
@@ -320,8 +333,8 @@ func (w *slideWriter) runs(runs []run, size int, fill string) string {
 		if r.code {
 			inner += `<a:latin typeface="Consolas"/><a:cs typeface="Consolas"/>`
 		}
-		if r.link != "" && !strings.HasPrefix(r.link, "#") {
-			inner += `<a:hlinkClick r:id="` + w.rels.add("hyperlink", r.link, true) + `"/>`
+		if link := safeLink(r.link); link != "" && !strings.HasPrefix(link, "#") {
+			inner += `<a:hlinkClick r:id="` + w.rels.add("hyperlink", link, true) + `"/>`
 		}
 		b.WriteString(`<a:r><a:rPr` + attrs + `>` + inner + `</a:rPr><a:t>` + esc(r.text) + `</a:t></a:r>`)
 	}
@@ -336,7 +349,8 @@ func (w *slideWriter) table(t *table, x, y, cx, cy int64) string {
 	if cols == 0 {
 		return ""
 	}
-	rowH := min(int64(370840), cy/int64(len(t.rows)))
+	rowH := max(min(int64(370840), cy/int64(len(t.rows))), 1)
+	colW := max(cx/int64(cols), 1)
 	size := 1400
 	if len(t.rows) > 8 {
 		size = 1100
@@ -346,7 +360,7 @@ func (w *slideWriter) table(t *table, x, y, cx, cy int64) string {
 		`<p:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">`+
 		`<a:tbl><a:tblPr firstRow="1" bandRow="1"/><a:tblGrid>`, x, y, cx, rowH*int64(len(t.rows)))
 	for range cols {
-		fmt.Fprintf(&b, `<a:gridCol w="%d"/>`, cx/int64(cols))
+		fmt.Fprintf(&b, `<a:gridCol w="%d"/>`, colW)
 	}
 	b.WriteString(`</a:tblGrid>`)
 	line := `<a:solidFill><a:srgbClr val="BFBFBF"/></a:solidFill>`

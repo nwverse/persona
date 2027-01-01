@@ -138,6 +138,7 @@ func (c *Component) scriptScopeFor(t Task) (scriptScope, bool) {
 		Consumer:    spec.Consumer,
 		AllowManual: spec.AllowManual,
 		EventSource: spec.EventSource,
+		Manifest:    spec.Manifest,
 		Program:     spec.Program,
 	}
 	return scope, scope.valid()
@@ -186,6 +187,10 @@ func (c *Component) AuthorizeScriptTask(ctx context.Context, callerMachine, call
 	if i := sc.IndexLocked(draft.ID); i >= 0 {
 		prev = sc.Tasks[i]
 		prevExists = true
+		if prev.hasModuleOwner() {
+			sc.Mu.Unlock()
+			return Task{}, ErrOwnedTask
+		}
 		if !prev.scriptMode() {
 			sc.Mu.Unlock()
 			return Task{}, errUnsupportedTaskMode
@@ -252,7 +257,7 @@ func (c *Component) AuthorizeScriptTask(ctx context.Context, callerMachine, call
 	tasks := slices.Clone(sc.Tasks)
 	i := sc.IndexLocked(draft.ID)
 	if prevExists {
-		if i < 0 || !sc.Tasks[i].scriptMode() {
+		if i < 0 || sc.Tasks[i].hasModuleOwner() || !sc.Tasks[i].scriptMode() {
 			sc.Mu.Unlock()
 			return Task{}, errTaskEditGone
 		}

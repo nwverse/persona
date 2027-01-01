@@ -108,6 +108,31 @@ func TestOwnConfigAutoMemorySwitch(t *testing.T) {
 	}
 }
 
+// assistant.memory_dreaming defaults to on when omitted or null, and turns off only when manager.json sets false.
+func TestOwnConfigMemoryDreamingDefaultOn(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "manager.json")
+	for _, tc := range []struct {
+		body string
+		off  bool
+	}{
+		{`{"assistant":{"owner":"Example"}}`, false},
+		{`{"assistant":{"memory_dreaming":true}}`, false},
+		{`{"assistant":{"memory_dreaming":null}}`, false},
+		{`{"assistant":{"memory_dreaming":false}}`, true},
+	} {
+		if err := os.WriteFile(file, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Read(file, maxBatch)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.body, err)
+		}
+		if got := c.Over(assistantwire.Hello{}).Assistant.MemoryDreamingOff; got != tc.off {
+			t.Errorf("%s: MemoryDreamingOff = %v, want %v", tc.body, got, tc.off)
+		}
+	}
+}
+
 func TestOwnConfigKBProjectsExistingOnly(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "manager.json")
 	if err := os.WriteFile(file, []byte(`{"kb":{"projects_existing_only":true}}`), 0o600); err != nil {
@@ -132,6 +157,26 @@ func TestOwnConfigKBProjectsExistingOnly(t *testing.T) {
 	h = c.Over(assistantwire.Hello{})
 	if h.KB == nil || h.KB.ProjectsExistingOnly {
 		t.Fatalf("expected KB.ProjectsExistingOnly=false when omitted, got %+v", h.KB)
+	}
+}
+
+func TestOwnConfigKBChatCompressionSwitch(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "manager.json")
+	for _, tc := range []struct {
+		body string
+		off  bool
+	}{{`{"kb":{"chat_compression_off":true}}`, true}, {`{"kb":{}}`, false}} {
+		if err := os.WriteFile(file, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		conf, err := Read(file, maxBatch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		set := conf.Over(assistantwire.Hello{}).KB
+		if set == nil || set.Off || set.ReadOnly || set.ChatCompressionOff != tc.off {
+			t.Fatalf("KB settings for %s: %+v", tc.body, set)
+		}
 	}
 }
 

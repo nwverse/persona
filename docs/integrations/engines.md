@@ -164,7 +164,7 @@ cannot stream (Orca, #19324), and more).
 | --- | --- |
 | Session recognition | Prefer a session ID supplied by the host; otherwise scan claude / codex process environments, find the pane via each host's `PaneEnv()`, then read `sessions/<pid>.json` (Codex uses thread names, TRAE CLI uses an owner file). `personad hook` reads pane variables for every host |
 | State detection | Use host-reported state when available; otherwise infer from the screen (as for TRAE CLI), keep corrections such as `codexTurnOver`, then let the hub map to unified states (`docs/protocol/agent-states.md`) |
-| Pre-send checks | If the host reads colored screens: full draft / gray-text detection and extra Enter (`checkPane`, `ensureSubmitted`); plain text only (`host.PlainScreen`): dialogs, and drafts where the host hands back the input box (Orca, where the box probe tells Claude's grey suggestion from a draft before a message or one of Persona's own slash commands, and Clear and Send clears a one-row draft, #19340) |
+| Pre-send checks | If the host reads colored screens: full draft / gray-text detection and extra Enter (`checkPane`, `claude.Confirm`); plain text only (`host.PlainScreen`): dialogs, and drafts where the host hands back the input box (Orca, where the box probe tells Claude's grey suggestion from a draft before a message or one of Persona's own slash commands, and Clear and Send clears a one-row draft, #19340) |
 | Capability reporting | Each session carries what its host and runtime can do, and the terminal browser gets each host's `abilities` (#17053); the apps hide what is not offered |
 
 Space ids carry no host kind, so a session's row names its host (`space_kind`), and a space rename goes to the enabled host that lists it
@@ -458,7 +458,7 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
   - **Never offered**: while the session runs, in Persona's terminal or in one of the user's own (`claude_cli`: a second `claude --resume` would write the same transcript, and the node refuses it as `open_elsewhere`); while it starts; for assistant conversations; for the desktop apps' sessions (a message reopens those in the app, #4300); for rows of older nodes, which carry no capabilities.
   - **Tests**: `server/internal/node/outside_resume_test.go` (herdr: a new tab with `--resume`; no engine: no terminal and `engine_missing`; open elsewhere: no terminal and `open_elsewhere`, nothing opened), `TerminalResumeTests`, `ResumeInTerminalTests` and `web/e2e/resume-in-terminal.mjs` (mock `MOCK_RESUME_TERMINAL=1`).
 - **A task goes on with a new Agent**: when every Agent of a task has stopped, the user's message on the task's card or its Retry starts a new Agent for the task (same computer, directory and launcher as its latest Agent, linked to the to-do; `server/internal/assistant/tasks_successor.go`), its first message the user's after who worked on it before and that Agent's last reply. Persona's own follow-ups to a stopped task (relayed answers and other supervision) start nothing and are refused. The one task-scoped exception is rework of a retired classic herdr or Orca leader with recorded placement: it resumes the same session in its task workspace.
-- **Finished terminals close after a grace period** (#10111, `server/internal/node/finished_close.go`): the node closes a terminal a stopped Agent left once it has sat unchanged for `PERSONA_AGENT_TERMINAL_GRACE` (a Go duration in the node's environment, default `30m`; `0` or `off` keeps them until the user closes them, as before). It looks every minute, on a fresh snapshot, and closes a pane only when all of these hold, checked again under the session's recovery lock right before closing:
+- **Finished terminals close after a grace period** (#10111, `server/internal/node/agentexec/termhost/reclaim/finished_close.go`): the node closes a terminal a stopped Agent left once it has sat unchanged for `PERSONA_AGENT_TERMINAL_GRACE` (a Go duration in the node's environment, default `30m`; `0` or `off` keeps them until the user closes them, as before). It looks every minute, on a fresh snapshot, and closes a pane only when all of these hold, checked again under the session's recovery lock right before closing:
   - Persona opened it for an Agent: herdr's `persona_tab` mark, or on Orca, the live record or the original terminal identity saved with the session. A matching saved record survives a node restart;
   - no Agent is in it or bound to it (working, idle or waiting for an answer), no start is in flight, no failed start keeps it for a retry and no Codex waits for its thread there;
   - only a shell is in front (herdr `pane.process_info`), and on Orca nothing else is in the terminal at all: Orca's `terminal.inspectProcess`, fenced to the terminal's incarnation, proves the shell idle (`idleShellProven`: no program in front, no job behind the shell or stopped, no output since it looked). A quiet dev server, an editor, a CLI Persona doesn't recognize (pi, opencode), a background job, an answer Orca marks unverifiable and an Orca without the call all keep the terminal (#17039; before, "no agent process carries the pane's key" let those count as only a shell). No client has its terminal open;
@@ -494,9 +494,9 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
 ## Optional terminal drivers
 
 Maintainers can omit Tern and Rex from the node build. Both ship as trusted in-process drivers by default.
-Their CLI clients, `terncli` and `rexcli`, share a standalone Go 1.25 module in `server/extensions/engines-extra`
-and depend only on the standard library. The `ternhost` and `rexhost` adapters in `server/internal/modules/engines-extra`
-keep terminal access inside the node. **Neither driver counts as a zero-glue marketplace extension.** Both build tags
+Their CLI clients (`terncli` and `rexcli`, depending only on the Go standard library) and trusted host adapters
+(`ternhost` and `rexhost`) live under `server/internal/modules/engines-extra`, keeping terminal access inside
+the node. **Neither driver counts as a zero-glue marketplace extension.** Both build tags
 (`persona_without_engines_extra` and `persona_core_only`) omit the adapters and clients from server commands.
 Herdr and Orca remain available in both builds.
 
@@ -516,7 +516,7 @@ Switching the module off detaches its views, streams and watchers while other se
 restores the selected drivers. Older nodes keep their single-engine IDs and need no new feature or wire message.
 
 The public `NodeRuntime` in `sdk/go/wire/wire_gen.go` describes a packaged program. The node manages its lease,
-RPC and events in `server/internal/node/plugins_run.go` and allows only the hub callbacks listed by
+RPC and events in `server/internal/node/localext/program/run.go` and allows only the hub callbacks listed by
 `PluginNodeHubMethod` in `server/internal/proto/plugin_node.go`. A session lifecycle API alone cannot preserve
 interactive access to existing panes. The node needs layout snapshots, screen contents, raw text and key input,
 foreground process IDs and pane environment names. Launching also passes a command to a terminal shell. These
@@ -526,9 +526,9 @@ process-control methods.
 ## Tern
 
 [Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` CLI (#2154).
-The client in `server/extensions/engines-extra/terncli` uses only the Go standard library. Maintainers can build
-and test it offline from `server/extensions/engines-extra` with Go 1.25. The trusted adapter in
-`server/internal/modules/engines-extra/ternhost` uses the same client through the existing node registration.
+The client in `server/internal/modules/engines-extra/terncli` uses only the Go standard library and can be tested
+offline from `server/`. The trusted adapter in `server/internal/modules/engines-extra/ternhost` uses the same
+client through the existing node registration.
 
 The client looks for `tern` on PATH, then in `~/.local/bin`, then on macOS in the system or user Tern app bundle.
 This lets a node running under launchd or systemd find Tern even with only the system PATH.
@@ -558,9 +558,9 @@ This lets a node running under launchd or systemd find Tern even with only the s
 ## Rex
 
 Rex is a multiplexing terminal driven through its `rex` CLI and server control API (#12334). The client in
-`server/extensions/engines-extra/rexcli` uses only the Go standard library. Maintainers can build and test it
-offline from `server/extensions/engines-extra` with Go 1.25. The trusted adapter in
-`server/internal/modules/engines-extra/rexhost` uses that same client and keeps the terminal host contract inside the node.
+`server/internal/modules/engines-extra/rexcli` uses only the Go standard library and can be tested offline from
+`server/`. The trusted adapter in `server/internal/modules/engines-extra/rexhost` uses that same client and keeps
+the terminal host contract inside the node.
 
 The client looks for `rex` on PATH, in `~/.local/bin/rex`, or on macOS inside
 `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex` and
@@ -716,17 +716,37 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   `t3 thread send` and report `queued` from its answer. Ambiguous failures (transport errors, HTTP 5xx, `orchestration_error`, or a
   missing receipt) return `delivered: "unknown"` without falling back so the message is never delivered twice. A new thread goes to the
   T3 project whose folder is the deepest one holding the chosen directory, in the permission mode picked (below), else that project's
-  default mode; a directory outside every T3 project is refused.
-- **Calls from a thread** (`node/clicall.go`, `claudeCallerSession`; `node/runtimetranscript.go`, `t3codeThreadOf`): a thread on
-  Claude has no Persona MCP tools, so its Agent runs `personad tool <name>`, as Codex does. Its claude is in no pane and no Codex thread,
-  and its Claude session is not one Persona lists: Persona lists the thread, whose row names that session as its transcript (above). The
-  node binds such a call to the thread itself: the live claude nearest the caller in its process lineage, that claude's session from
-  Claude's own session file, the bridge's one row naming that session, and that claude being a child of the T3 server the bridge reads
-  (the pid in its runtime state). Anything else goes as before: no such row or two, or a claude elsewhere that resumed the thread's
-  session (in a terminal, or nested under a thread's claude), which speaks for itself. Before, an A2A call went as the Claude session
-  (an `a2a_send` recorded a sender nobody lists, `a2a_report` found no task addressed to it) and the Agent tools of the thread's to-do
-  (`todo_decisions`, `report_to_supervisor` and the rest of `callerTools`) were refused as if no Agent had called them. The permission
-  evidence of a send (`source_permission`) is the thread's, its class read from the mode the Claude session runs in.
+  default mode; a directory outside every T3 project is refused unless it sits inside an existing Git linked worktree whose main checkout
+  is held by a T3 project (below).
+- **External Git linked worktrees** (`node/agentexec/t3code/t3codebridge_worktree.go`, #42276): Persona's concurrent tasks often create
+  an external Git linked worktree beside, not under, a registered T3 project's workspace root. When the chosen directory misses direct
+  path-prefix matching against T3 projects (including with symlinks resolved), the bridge checks whether it sits inside a Git linked
+  worktree (`git rev-parse --show-toplevel --git-dir --git-common-dir`), matches the main checkout root against T3 projects, and binds
+  that linked worktree's top-level path on launch via `t3_thread_launch`'s `workspaceStrategy: {type: "existing_worktree", worktreePath}`
+  across prompt starts, permission-mode starts, picture starts, and waiting sessions' first messages (using the bridge's own session for
+  `approval-required` and a temporary full-access session otherwise). On an older T3 Code server whose `tools/list` omits
+  `workspaceStrategy` on `t3_thread_launch`, the start is explicitly refused (`unsupported`) rather than silently falling back to the
+  main project root. Non-Git directories and worktrees of repos outside every T3 project are still refused. Because `t3_thread_list`
+  does not return `worktreePath`, the bridge reads active threads' `worktreePath` read-only from `statev2.sqlite`
+  (`orchestration_v2_projection_threads`, falling back safely to the project root when absent or unreadable) and keeps newly launched
+  worktree paths in memory until listed, so `session.cwd` reflects the real worktree directory while `space_id` keeps grouping under the
+  parent T3 project.
+- **Calls from a thread** (`node/clicall.go`, `claudeCallerSession`, `t3codeCodexCaller`; `node/runtimetranscript.go`, `t3codeThreadOf`;
+  `node/runtimecodex.go`, `t3codeCodexThreadOf`): a thread on Claude or Codex has no Persona MCP tools, so its Agent runs
+  `personad tool <name>`, as terminal Codex does. For a Claude thread, its claude is in no pane and no Codex thread, and its Claude session
+  is not one Persona lists: Persona lists the thread, whose row names that session as its transcript (above). The node binds such a call
+  to the thread itself: the live claude nearest the caller in its process lineage, that claude's session from Claude's own session file,
+  the bridge's one row naming that session, and that claude being launched by the T3 server the bridge reads (directly or through
+  `t3 __process-launcher`). For a Codex thread, the node reads `CODEX_THREAD_ID` from the outermost ancestor environment (rejecting any
+  mismatch with the request), requires the caller's process lineage to descend from a `codex app-server` launched by the running T3 server
+  directly or through `t3 __process-launcher`, and requires exactly one non-assistant local T3 Code bridge row claiming that
+  `codex_thread` (never falling back to a raw Codex session id on ambiguity, mismatch, or an indexed rollout). Anything else goes as before:
+  no such row or two, an unrelated child of the T3 server (such as an integrated terminal or a Claude thread spoofing `CODEX_THREAD_ID`),
+  or a claude/Codex process elsewhere that resumed the thread's session, which never acquires the T3 Code thread's identity. Before, an A2A
+  call went as the raw Claude or Codex session (an `a2a_send` recorded a sender nobody lists, `a2a_report` found no task addressed to it),
+  and the Agent tools of the thread's to-do (`todo_decisions`, `report_to_supervisor`, `task_spawn` and the rest of `callerTools`) were
+  refused or misattributed. On Claude threads, the permission evidence of a send (`source_permission`) is the thread's, its class read from
+  the mode the Claude session runs in.
 - **Provider and model of a new thread** (`node/agentexec/t3code/t3codebridge_models.go`): T3 Code starts a thread with the model its caller passes, else
   its default model for the project, options and all: the project's own, else the default for all projects (Settings › Threads › New
   threads › Model); it refuses a start when there is neither ("Pass modelSelection: the project has no default model"). That default may be
@@ -802,23 +822,28 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   a busy thread steers or queues them, and Persona reports `queued: true` only when its returned `status` is `"queued"`. T3 Code's MCP
   timeline leaves a message's attachments out, so a thread read through it (one whose row names no Claude transcript, above) shows the
   message's text in Persona and its pictures in T3 Code.
-- **Titles and renaming** (`node/agentexec/t3code/t3codebridge_titles.go`, #26856): T3 Code titles a thread a caller launches with the title the caller
-  gives, else the message's first line, and keeps it as a name chosen on purpose unless the launch asks T3 Code to name the thread. A
-  to-do's New Agent opens its message with one of Persona's context blocks, so its threads were listed in both apps under the block's
-  opening tag, never replaced. Each start (`t3 thread start`, `t3_thread_launch` with a mode or pictures, a waiting session's first
-  message) now passes a launch title: the first line of what the message says once Persona's context blocks and injected lines are left
-  out (the block's title for a message that is only a block), cut to 80 characters, `Pictures` for pictures only. T3 Code is also asked
-  to name the thread with its own title model, as its app names the threads it starts: where `t3_thread_launch` takes `generateTitle`
-  (`tools/list`, read when the bridge starts; T3 Code 0.1.12 and later), with `t3 thread start --generate-title` or
-  `generateTitle: true`; on an older T3 Code (0.1.11), with `t3_thread_update` (`action: "regenerate_title"`) once the thread is
-  launched, in the background so the start answers at once: with the bridge's own session at approval-required, above it with a
-  full-access session signed in for that request (`Persona title <id>`) and revoked after it. A request that fails is logged and the
-  thread keeps its launch title. Rename in Persona (`caps.rename`) is `t3_thread_update` (`action: "rename"`), sent the same way
-  (`Persona rename <id>`); a rename whose sign-in fails is refused with a line saying to rename the thread in T3 Code. A title T3 Code
-  gives, generated or renamed in T3 Code, reaches Persona with the thread list (every 2 seconds); Persona's automatic Agent naming leaves
-  T3 Code rows alone. Threads started before this keep their titles until renamed (T3 Code's Regenerate title names them). Checked
-  against a T3 Code 0.1.11 server: its `t3_thread_launch` takes no `generateTitle`, and `regenerate_title` and a rename of a full-access
-  thread went through with a full-access session.
+- **Titles and renaming** (`node/agentexec/t3code/t3codebridge_titles.go`, #26856, #42242): T3 Code titles a thread a caller launches with the title the caller
+  gives, else the message's first line, and keeps it as a name chosen on purpose unless the launch asks T3 Code to name the thread. When
+  Persona starts a thread with an explicit title (for example a planned task, a task successor, a role-pipeline worker, a failover/fork
+  start, or `agent_start` linked to an existing task), `node` forwards that title (ignoring local placeholder labels) and the bridge
+  launches the thread with the normalized explicit title (single-line, trimmed, cut to 80 runes) across `t3 thread start`,
+  `t3_thread_launch`, and a waiting session's first message without passing `--generate-title`, `generateTitle: true`, or triggering
+  `regenerate_title`, so Persona and T3 Code show the same title. When no explicit title is supplied (such as App/Web New Agent, an
+  unlinked `agent_start`, or `dispatch_start`), the bridge keeps #26856's behavior: a to-do's New Agent opens its message with one of
+  Persona's context blocks, so its threads would otherwise be listed under the block's opening tag; each such start passes a launch title
+  (the first line of what the message says once Persona's context blocks and injected lines are left out, the block's title for a message
+  that is only a block, cut to 80 characters, `Pictures` for pictures only) and asks T3 Code to name the thread with its own title model:
+  where `t3_thread_launch` takes `generateTitle` (`tools/list`, read when the bridge starts; T3 Code 0.1.12 and later), with
+  `t3 thread start --generate-title` or `generateTitle: true`; on an older T3 Code (0.1.11), with `t3_thread_update`
+  (`action: "regenerate_title"`) once the thread is launched, in the background so the start answers at once: with the bridge's own
+  session at approval-required, above it with a full-access session signed in for that request (`Persona title <id>`) and revoked after
+  it. A request that fails is logged and the thread keeps its launch title. Rename in Persona (`caps.rename`) is `t3_thread_update`
+  (`action: "rename"`), sent the same way (`Persona rename <id>`); a rename whose sign-in fails is refused with a line saying to rename
+  the thread in T3 Code. A title T3 Code gives, generated or renamed in T3 Code, reaches Persona with the thread list (every 2 seconds);
+  Persona's automatic Agent naming, initial tab-title overlay, and async tab renaming leave runtime sessions alone so T3 Code's own title
+  is never masked. Threads started before this keep their titles until renamed (T3 Code's Regenerate title names them). Checked against a
+  T3 Code 0.1.11 server: its `t3_thread_launch` takes no `generateTitle`, and `regenerate_title` and a rename of a full-access thread
+  went through with a full-access session.
 - **Queued messages and Send now** (`node/agentexec/t3code/t3codebridge_queue.go`, #30129): a message to a busy thread waits in T3 Code's own queue
   (`queued: true`, above). Each thread's queue is listed on its row (`Session.queued`, [runtimes.md](runtimes.md)), so the apps show it
   above the composer: read with `t3_queue` (`action: "list"`: each queued run's id, its text cut at 1,000 characters and whether it was
@@ -871,7 +896,8 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   `t3 auth session list`. None is written to disk or sent to the hub. A full-access session a node that died left behind is listed in
   T3 Code's Settings › Sharing & access under its name.
 - **Not supported**: answering approvals (T3 Code's MCP tools cannot; they show as Needs you and are answered in T3 Code), changing a
-  thread's mode, effort or model after it started, worktrees, rewinding. The tests run a synthetic MCP server and command line; starts and
+  thread's mode, effort or model after it started, creating or managing worktrees from the bridge (existing external Git linked worktrees
+  are bound at launch via `existing_worktree`, above), rewinding. The tests run a synthetic MCP server and command line; starts and
   pictures were also checked against a throwaway T3 Code 0.1.11 server, and answers and stops in full-access threads against a T3 Code
   0.1.11 server with a throwaway project (#17893).
 
@@ -942,20 +968,23 @@ waiting for input").
 
 ## botmux
 
-[botmux](https://github.com/deepcoldy/botmux) maps each Lark topic to a Claude Code / Codex / compatible CLI session in its own tmux. It is not an engine:
+[botmux](https://github.com/deepcoldy/botmux) maps each Lark topic to a Claude Code / Codex / compatible CLI / Cursor session in its own tmux. It is not an engine:
 when `botmux` is on the computer's PATH, node adds a botmux host alongside the selected engine host (`server/internal/modules/engines-extra/botmuxhost/host.go`).
 Typical use: work Agents in botmux, personal Agents in herdr, viewed together.
 
 - **Listing and state**: each refresh runs `botmux observe --include-raw` (all sessions from all daemons, reused within 5 seconds, immediately reread after sending; 0.3–0.9 seconds for about 500 local sessions; occasional observe failures retain the previous list). botmux exits 1 when one daemon's probe failed (`unauthorized`, `unreachable`, `daemon_offline`) and still prints every daemon's answer: the sessions of the daemons that answered are listed, a failed daemon's stay as it last listed them, and a message to one of those is refused with its probe error, nothing posted. Only when no daemon answered is the observe a failure (#8949).
-  Lists Claude Code, Codex, and TRAE CLI (`cli.id: claude-code / codex / traex`), with identical state rules: running sessions use botmux state (dialog `tuiPromptActive` or botmux Needs you → Needs you; `working` / `starting` / `analyzing` → Working;
+  Lists Claude Code, Codex, TRAE CLI, and Cursor (`cli.id: claude-code / codex / traex / cursor`), with identical state rules: running sessions use botmux state (dialog `tuiPromptActive` or botmux Needs you → Needs you; `working` / `starting` / `analyzing` → Working;
   others → Done). Suspended (`not_running`, not closed, active within 7 days) appear Not running. For Claude Code, botmux session ID is the Claude ID used to start it, so transcript handling is unchanged.
   For Codex / the compatible fork, observe omits CLI session ID (stored in botmux database), but every prompt starts with `<session_id><botmux-session-id></session_id>`.
   Node searches rollout beginnings in the same working directory (first 512 KB, stopping each file after finding the marker). Matching rollout is the thread (newest-written among forks),
   listed by thread ID and read as rollout history (`docs/integrations/codex.md`); title prefers thread name, otherwise botmux topic title (`botmuxThreads`).
   Without matching rollout, omit: newly opened sessions before initial prompt enters rollout (next refresh finds them), or custom bot-specific `CODEX_HOME` / `TRAE_HOME` directories unknown to node
   (Codex reads known homes, compatible fork only `~/.trae/cli`). `codex-app` (botmux drives Codex through app-server, without session-ID prompts) and other CLIs omitted.
+  A Cursor session is listed under the conversation botmux says it runs (raw `cliSessionId`, which must be a UUID), as `cursor-cli-<uuid>`, and omitted while botmux names none (before the first turn).
+  Its transcript is never searched for a botmux session ID: the people of the topic write in it, so a line could name another session. Hooks, open files and title guesses, which tie a herdr pane to its conversation, are not used either.
+  Lists of these rows read only a transcript's size, time and last 64 KB. The conversation is read in full when it is opened.
   Space is cwd (like Herdr App terminals outside spaces; trim trailing `/` to avoid duplicates), named by final directory component. If it matches parent case-insensitively, include parent (`Botmux/botmux`, #1836). Derive only from its own path, not other listed sessions, so name-based pin / mute / group-to-do bindings stay stable.
-- **Sending**: same for all three, delivered through botmux dashboard `POST /api/trigger` targeting the session (`target.kind: "turn"`, `botId`, `sessionId`), not terminal input. Botmux queues while busy,
+- **Sending**: same for all four, owner check included, delivered through botmux dashboard `POST /api/trigger` targeting the session (`target.kind: "turn"`, `botId`, `sessionId`), not terminal input. Botmux queues while busy,
   resumes suspended sessions itself (no separate herdr `claude --resume`, also for suspended beyond 7 days / unlisted), and sends replies back to Lark topics.
   Node gets the dashboard token through `botmux dashboard current`, memory-only, connecting only to local 127.0.0.1.
   Before sending, the node checks capabilities via the read-only `GET /api/sessions/:id/turns` probe (cached per botmux instance and re-probed after dashboard restart, token rotation, or CLI upgrade; never probed with a real message and never retried after delivery).
@@ -984,7 +1013,7 @@ Typical use: work Agents in botmux, personal Agents in herdr, viewed together.
   Slash commands, `! cmd`, and other Agent reports do not count. Read only the final 384 KB; if a turn wrote more after that message, it may be invisible, conservatively retaining attention rather than falsely clearing.
 - **No duplicates**: botmux sessions using herdr backend already are herdr panes, so botmux host omits them. If botmux Codex also appears in Codex history / desktop lists (same rollout),
   keep only botmux's actionable row, not read-only history. Botmux Codex / compatible-fork sessions do not attach app-server (`thread/resume`), read screens for question / approval cards, or inspect composer before sending;
-  like botmux Claude Code, those actions stay in Lark / on computer. A steered message (the assistant's `agent_send`) to any botmux session goes to botmux as a plain turn, queued behind a running one: no Escape is pressed and no screen read, which botmux does not offer (#36072). Codex suspended beyond 7 days and absent from botmux appears as read-only Codex history; reply in Lark.
+  like botmux Claude Code, those actions stay in Lark / on computer. A steered message (the assistant's `agent_send`) to any botmux session goes to botmux as a plain turn, queued behind a running one: no Escape is pressed and no screen read, which botmux does not offer (#36072). Codex suspended beyond 7 days and absent from botmux appears as read-only Codex history; reply in Lark. The same goes for Cursor, with Cursor's history switched on.
 - **Same session on both sides**: if also running in an engine pane (previously resumed from phone), the live pane wins and botmux's suspended record yields.
 - **Detection**: find `botmux` when node connects and learns whether to list it (next item), and on engine switches: PATH first, then installer path `~/.botmux/bin/botmux` (launchd node has only system PATH). Installing later requires restarting that computer's personad.
 - **Disable**: "Also show botmux sessions" (#2575; the web has it in the machine page header as **botmux · On / Off** beside the engine pill, one click flips it, #2842; iOS below Engine in machine details; Android next to Engine in Engine and connection, saved on tap, #2899), default on. Changes immediately send `node.configure {"botmux": …}` (the hub adds `claude_dirs` so the node keeps its Claude config directories), stored in hub settings.
@@ -1041,7 +1070,7 @@ After reboot, launchd / systemd starts node, but no terminal has started classic
 - **How**: `herdr server` (v0.9.5 headless foreground server), in a separate session (`setsid`) so node restarts do not kill it.
   On Linux with a systemd user manager, when a persistent `persona-herdr.service` user unit is installed and enabled (or already active/activating) for the default server, the node delegates to `systemctl --user start persona-herdr.service` (or waits when it is already active/activating) instead of launching a competing transient unit; otherwise Linux systemd-user nodes use `systemd-run --user --unit=persona-herdr-server` (stopping the node unit kills its whole cgroup). With systemd 243 or later that transient unit gets `-p OOMPolicy=continue`, so a kernel OOM kill of one pane's process does not make systemd stop the server and every pane in it (#18675).
   Wait for connectable socket (at most 20 seconds) before create / continue.
-- **Each Agent in its own scope (Linux, #18675)**: a start that runs from a start file (herdr, herdr-core, Orca; a POSIX pane shell, not fish or PowerShell) first moves the pane's shell into a transient `persona-agent-<session>-<hash>.scope` of the user's systemd manager (`busctl --user call … StartTransientUnit` with the shell's PID, `CollectMode=inactive-or-failed`, and `OOMPolicy=continue` on systemd 253 or later), and waits up to about a second until `/proc/$$/cgroup` shows it. The Agent and everything it runs are then accounted and OOM-killed apart from herdr, the node and the other Agents. Any failure is ignored and the Agent starts where it would have before. The node uses it when it finds a reachable systemd user manager and `busctl`; `PERSONA_AGENT_SCOPE=off` in the node's environment turns it off (`server/internal/node/agentscope.go`).
+- **Each Agent in its own scope and slice (Linux, #18675)**: a start that runs from a start file (herdr, herdr-core, Orca; a POSIX pane shell, not fish or PowerShell) first moves the pane's shell into a transient `persona-agent-<session>-<hash>.scope` under `app-persona-agents.slice` (`busctl --user call … StartTransientUnit` with the shell's PID, `Slice=app-persona-agents.slice`, `CollectMode=inactive-or-failed`, and `OOMPolicy=continue` on systemd 253 or later), waits up to about a second until `/proc/$$/cgroup` shows it, and raises `/proc/$$/oom_score_adj` (default `500`, override with `PERSONA_AGENT_OOM_SCORE_ADJ`). Detached assistant runner scopes (`persona-runner-*.scope`) run in a separate sibling slice `app-persona-assistant.slice` (`server/internal/osproc/runner_linux.go`) so heavy builds inside an Agent session cannot OOM-kill the assistant conversation or control plane. At startup, the node applies runtime slice weights (`CPUWeight=10`, `IOWeight=10`) and an absolute-integer `TasksMax` equal to 25% of the smaller of `/proc/sys/kernel/pid_max` and `/proc/sys/kernel/threads-max` (omitted if either cannot be read or parsed) and dynamic `MemoryHigh`/`MemoryMax` on `app-persona-agents.slice` on cgroup v2 (`MemoryMax = max(total-4GiB, total*0.75)`, `MemoryHigh = max(total-6GiB, total/2)` when swap is present or `infinity` without swap; override via `PERSONA_AGENT_MEMORY_MAX` / `PERSONA_AGENT_MEMORY_HIGH`). The persistent protect drop-in still writes `TasksMax=25%`, which unit files read correctly; systemd 255 instead persists a runtime percentage as a scaled `50-TasksMaxScale.conf`, and a later `daemon-reload` reapplies that wrong rescaled value (its filename sorts after `50-TasksMax.conf`), so after a successful runtime apply the node deletes only that one stale file from `$XDG_RUNTIME_DIR/systemd/user.control/app-persona-agents.slice.d/` (a missing file is ignored; a reachable user manager always provides `XDG_RUNTIME_DIR`). On legacy cgroup v1 hosts, user-space memory limits degrade cleanly without blocking startup and rely on the raised `oom_score_adj` fallback. Run `personad node protect` (or `personad hub protect`, with `--dry-run` to preview and `--undo` to revert) to install the ancestor `MemoryLow` and `OOMScoreAdjust=-900` drop-ins (`90-persona-protect.conf`); `personad node doctor` and `personad hub doctor` report the active protection state read-only. `PERSONA_AGENT_SCOPE=off` turns Agent scopes off (`server/internal/node/agentscope.go`, `server/internal/memguard/systemd_protect.go`).
 - **Clean environment**: herdr server passes its environment to every pane and claude. Node uses `env -i` with only `HOME`, `USER`, `LOGNAME`, `TMPDIR`, language,
   `XDG_*`, `HERDR_SOCKET_PATH`, `HERDR_SESSION`, `HERDR_CONFIG_PATH` (the server reads the config file the node reads for the worktrees directory), `PERSONA_HOME` (panes find the node socket in that directory), then user's login shell (`$SHELL -l -c 'exec herdr server'`; if launchd has no `SHELL`, read account login shell).
   PATH comes from that shell, which starts from the system directories with the tool directories after them: hub.json `machines[].extra_path` and the mise / asdf shims
@@ -1207,7 +1236,7 @@ hubs and logs (`docs/protocol/rolling-upgrade-compatibility.md`, "Orca refusals 
 | `engine_missing` | `not_running`, `not_installed`, `incompatible`, `unavailable`, `start_failed`, `resume_unavailable`, `not_enabled`, `none` | the engine could not take the start or resume; `engine` names it, except for `none` (no engine turned on). For `unavailable` and `start_failed` of a start, `available` lists the other engines the computer was found to have (node.info's `engines`), and the words name them and where to switch (Settings › Computers › this computer › Engine) instead of only installing the missing one (`node/control.go` workspaceFor, #31300) |
 | `not_running` | `engine`, `directory_gone`, `resume_timeout`, `agent_exited` | a message to a session that is not running (`node/sendsafe.go`, `node/pi.go`) |
 | `not_delivered` | `terminal_refused`, `terminal_finished`, `screen_unreadable` | nothing was typed; a `screen_unreadable` from a failed read also names its class in `read_error` (`unsupported`, `truncated`, `terminal_finished`, `timeout`, `canceled`, `failed`), and the node logs the read's error with the pane and its host (`node/sendsafe.go`, #36072) |
-| `agent_busy` | `terminal_changed` | a Close of a stopped Agent whose terminal changed (`node/orca_terminal_close.go`); for a herdr terminal that holds something else, `occupant` (`agent`, `command`, `shell`) with `program`, `title`, `folder`, `working` and a `close_token` the user's confirmation sends back as `terminal_token` (`node/close_occupant.go`, #22965) |
+| `agent_busy` | `terminal_changed` | a Close of a stopped Agent whose terminal changed (`node/orca_terminal_close.go`); for a herdr terminal that holds something else, `occupant` (`agent`, `command`, `shell`) with `program`, `title`, `folder`, `working` and a `close_token` the user's confirmation sends back as `terminal_token` (`node/agentexec/termhost/reclaim/occupant.go`, #22965) |
 | `terminal_open_failed`, `tab_close_failed`, `pane_close_failed`, `pane_split_failed` | | the engine would not open, close or split; its words in the summary (`detail`) |
 | `tab_name_invalid`, `tab_gone`, `pane_gone` | | the terminal browser's checks (`node/panes_actions.go`) |
 | `pane_has_agent`, `pane_not_at_prompt`, `pane_foreground_unknown`, `pane_directory_unknown` | `unreadable` (the last but one) | Run Agent Here's checks |

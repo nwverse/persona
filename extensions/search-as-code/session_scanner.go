@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -218,9 +217,10 @@ func cachedParseWhen(fe fileEntry, parse func(string, time.Time) *SessionRecord,
 	}
 	parseCache.Unlock()
 	rec := parse(fe.path, fe.mod)
-	// Cancellation during a parse must not turn a temporary empty/partial result into the cache entry used by the
-	// next search. A complete result whose context ends only after parsing remains safe to reuse.
-	if !cacheable() {
+	// Cancellation or a failed read (rec == nil) must not turn a temporary error into a cache entry that poisons
+	// later searches once the file becomes readable again. A complete result whose context ends only after parsing
+	// remains safe to reuse.
+	if rec == nil || !cacheable() {
 		return nil
 	}
 	parseCache.Lock()
@@ -303,7 +303,7 @@ func loadSessionsContext(ctx context.Context, st *State) ([]*SessionRecord, Sour
 				stats.Incomplete = true
 				return nil
 			}
-			if fi.Size() == 0 {
+			if !fi.Mode().IsRegular() || fi.Size() == 0 {
 				return nil
 			}
 			files = append(files, fileEntry{path: path, mod: fi.ModTime(), size: fi.Size()})
@@ -397,7 +397,7 @@ func loadSessionsContext(ctx context.Context, st *State) ([]*SessionRecord, Sour
 		if livePaths[filepath.Clean(path)] {
 			continue
 		}
-		fi, err := os.Stat(path)
+		fi, err := os.Lstat(path)
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 || fi.Size() > maxSessionFileBytes || fi.ModTime().Before(windowFloor) {
 			continue
 		}
@@ -467,7 +467,7 @@ func parseSessionFile(path string, mod time.Time) *SessionRecord {
 }
 
 func parseSessionFileContext(ctx context.Context, path string, mod time.Time) *SessionRecord {
-	f, err := os.Open(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		return nil
 	}
@@ -482,9 +482,6 @@ func parseSessionFileContext(ctx context.Context, path string, mod time.Time) *S
 		UpdatedAt: mod.UTC(),
 	}
 
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64<<10), maxSessionFileBytes)
-	lineNo := 0
 	var fileSet []string
 	addFile := func(fp string) {
 		fp = cleanRelPath(fp)
@@ -493,18 +490,14 @@ func parseSessionFileContext(ctx context.Context, path string, mod time.Time) *S
 		}
 	}
 
-	for sc.Scan() {
-		if ctx.Err() != nil {
-			return nil
-		}
-		lineNo++
-		raw := strings.TrimSpace(sc.Text())
+	if err := eachLineContext(ctx, f, maxSessionFileBytes, func(lineNo int, line []byte) {
+		raw := strings.TrimSpace(string(line))
 		if raw == "" {
-			continue
+			return
 		}
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(raw), &obj); err != nil {
-			continue
+			return
 		}
 		if sid, _ := obj["sessionId"].(string); sid != "" && rec.SessionID == baseID {
 			rec.SessionID = sid
@@ -566,9 +559,7 @@ func parseSessionFileContext(ctx context.Context, path string, mod time.Time) *S
 				rec.ErrorCount++
 			}
 		}
-	}
-
-	if err := sc.Err(); err != nil {
+	}); err != nil {
 		return nil
 	}
 	if rec.Project == "" {
@@ -1057,15 +1048,18 @@ func scanRepoFilesContext(ctx context.Context, dirs []string, pattern, glob stri
 				return nil
 			}
 			fi, err := d.Info()
-			if err != nil || fi.Size() == 0 || fi.Size() > maxRepoFileBytes {
+			if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 || fi.Size() > maxRepoFileBytes {
 				return nil
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			raw, err := os.ReadFile(path)
-			if err != nil || ctx.Err() != nil {
-				return cmp.Or(err, ctx.Err())
+			raw, err := readRegularFileBounded(path, maxRepoFileBytes)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				return nil
 			}
 			scanned++
 			lines := strings.Split(string(raw), "\n")

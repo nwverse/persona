@@ -7,14 +7,16 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memorylab"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Lessons learned from accepted tasks (#12295, docs/assistant/todos.md "Lessons from accepted tasks"). With
-// assistant.task_lessons on (off by default), a supervised task accepted with friction gets a background retrospective.
+// assistant.task_lessons on (on by default), a supervised task accepted with friction gets a background retrospective.
 // Legacy friction is a rework round, an unmet criterion, an owner answer, a scope change, or a large estimate overrun.
 // With both memorylab task-loop switches on, an owner answer is sufficient; otherwise rework or needs_user must join
 // an unmet check, so scope or overrun alone cannot produce a lesson. The model (kb.project) reads the task's story and
@@ -28,7 +30,6 @@ const (
 	lessonsModelTimeout = 90 * time.Second // the model's answer
 	lessonsModelTokens  = 1024
 	lessonsPerTask      = 3    // lessons one acceptance may teach
-	lessonTextMax       = 200  // runes of one lesson
 	lessonsKnownMost    = 12   // each of the project's live and deleted lists shown to the model
 	lessonsReviewsMost  = 8    // the latest reviews of the stretch of work read
 	lessonsCriteriaMost = 10   // criteria, scope changes and answers read, each
@@ -37,10 +38,9 @@ const (
 	lessonFieldMax      = 300  // runes of a note, an evidence or a scope change
 )
 
-// taskLessons is assistant.task_lessons in effect: off unless the owner turned it on.
+// taskLessons is assistant.task_lessons in effect: on by default unless the owner turned it off.
 func (s *Service) taskLessons(ctx context.Context) bool {
-	v := s.settings(ctx).TaskLessons
-	return v != nil && *v
+	return quietOn(s.settings(ctx).TaskLessons)
 }
 
 // goLearnTaskLessons learns what task t, accepted at doneAt, taught, in the background (counted in tasks.outcomeRuns,
@@ -72,9 +72,9 @@ func (s *Service) goLearnTaskLessons(ctx context.Context, t Todo, doneAt time.Ti
 // check as for the outcome line, the projects, the model, and one locked write per project.
 func (s *Service) learnTaskLessons(ctx context.Context, t Todo, doneAt time.Time) {
 	reviews, since := lessonReviews(*t.Supervision)
-	brief, hasBrief := s.briefOfTodo(t.ID)
+	brief, hasBrief := s.tbriefs.OfTodo(s, t.ID)
 	answers := s.lessonAnswers(ctx, t.ID, since)
-	var briefRef *TaskBrief
+	var briefRef *briefs.TaskBrief
 	if hasBrief {
 		briefRef = &brief
 	}
@@ -147,7 +147,7 @@ func lessonReviewData(reviews []TaskReview) []memorylab.LessonReview {
 	return out
 }
 
-func lessonBriefData(brief *TaskBrief) *memorylab.LessonBrief {
+func lessonBriefData(brief *briefs.TaskBrief) *memorylab.LessonBrief {
 	if brief == nil {
 		return nil
 	}
@@ -165,7 +165,7 @@ func lessonReviews(v Supervision) ([]TaskReview, time.Time) {
 }
 
 // lessonFriction keeps the old entry point while memorylab owns the decision.
-func lessonFriction(reviews []TaskReview, brief *TaskBrief, since time.Time, answers int) bool {
+func lessonFriction(reviews []TaskReview, brief *briefs.TaskBrief, since time.Time, answers int) bool {
 	return memorylab.LessonEvidenceAllowed(os.Getenv, lessonReviewData(reviews), lessonBriefData(brief), since, answers)
 }
 
@@ -194,7 +194,7 @@ func (s *Service) lessonAnswers(ctx context.Context, id string, since time.Time)
 // lessonsInput is the task's story as the model reads it (todo/lessons_input): the brief's request, goal, criteria,
 // scope changes and result when it has one (else the to-do's notes and done-when), the reviews with the criteria not
 // met, the owner's answers, the time, the newest Agent's last reply, and the project's live and deleted lessons.
-func lessonsInput(language string, t Todo, brief *TaskBrief, reviews []TaskReview, since time.Time,
+func lessonsInput(language string, t Todo, brief *briefs.TaskBrief, reviews []TaskReview, since time.Time,
 	answers []prompts.TodoLessonsAnswer, agents []outcomeAgent, known kb.ProjectLessons) prompts.TodoLessonsInput {
 	in := prompts.TodoLessonsInput{Language: language, Title: clip(oneLine(t.Title), lessonFieldMax), Answers: answers}
 	criteria := t.Supervision.DoneWhen
@@ -247,7 +247,7 @@ func lessonsInput(language string, t Todo, brief *TaskBrief, reviews []TaskRevie
 func lessonsPromptList(records []kb.ProjectMemoryRecord) []prompts.TodoLessonsKnown {
 	var list []prompts.TodoLessonsKnown
 	for _, r := range records[:min(len(records), lessonsKnownMost)] {
-		list = append(list, prompts.TodoLessonsKnown{ID: r.ID, Kind: r.Kind, Text: clip(oneLine(r.Conclusion), lessonTextMax)})
+		list = append(list, prompts.TodoLessonsKnown{ID: r.ID, Kind: r.Kind, Text: clip(oneLine(r.Conclusion), knowledge.LessonTextMax)})
 	}
 	return list
 }
@@ -267,7 +267,7 @@ func tidyLessons(r lessonsReply) []kb.FoundLesson {
 	var out []kb.FoundLesson
 	seen := map[string]bool{}
 	for _, l := range r.Lessons {
-		kind, text := strings.TrimSpace(l.Kind), clip(oneLine(l.Text), lessonTextMax)
+		kind, text := strings.TrimSpace(l.Kind), clip(oneLine(l.Text), knowledge.LessonTextMax)
 		key := kb.LessonKey(text)
 		if !kb.ValidLessonKind(kind) || key == "" || seen[key] || lessonHasSecret(text) {
 			continue

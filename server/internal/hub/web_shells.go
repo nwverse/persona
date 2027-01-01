@@ -2,7 +2,6 @@ package hub
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -20,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/webasset"
 )
 
@@ -249,15 +249,15 @@ func serveWebShell(w http.ResponseWriter, r *http.Request, shell *cachedWebShell
 	name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 
 	// Allow custom Web Shells to share the built-in OPAQUE WASM auth assets under /pake/ without bundling Go WASM.
-	if (name == "pake" || strings.HasPrefix(name, "pake/")) && !isFile(site, name) {
+	if (name == "pake" || strings.HasPrefix(name, "pake/")) && !httpauth.IsStaticFile(site, name) {
 		builtin.ServeHTTP(w, r)
 		return
 	}
 
 	file := name
 	asset := strings.HasPrefix(name, "assets/")
-	hidden := slices.ContainsFunc(strings.Split(name, "/"), func(seg string) bool { return strings.HasPrefix(seg, ".") })
-	if name == "" || hidden || !isFile(site, name) {
+	hidden := httpauth.HasHiddenPathSegment(name)
+	if name == "" || hidden || !httpauth.IsStaticFile(site, name) {
 		if asset {
 			http.NotFound(w, r)
 			return
@@ -473,35 +473,3 @@ func buildCachedWebShell(cacheKey, managerID string, bundle extwire.WebShellBund
 
 // writeMergedWebShells merges GET /api/v1/extensions/-/web-shells across managers in default-first order
 // and deduplicates by canonical shell "key" so every listed entry matches the exact manager that findWebShell serves.
-func writeMergedWebShells(w http.ResponseWriter, answers []listAnswer) {
-	seen := map[string]bool{}
-	merged := []extwire.WebShellView{}
-	anyOK := false
-	for _, a := range answers {
-		if !a.ok() {
-			continue
-		}
-		var doc extwire.WebShellsResponse
-		if err := json.Unmarshal(a.body, &doc); err != nil {
-			continue
-		}
-		anyOK = true
-		for _, item := range doc.WebShells {
-			key := item.Key
-			if key == "" {
-				key = extension.WebShellKey(item.Extension, string(item.ID))
-			}
-			if key == "" || seen[key] {
-				continue
-			}
-			seen[key] = true
-			item.Manager = a.id
-			merged = append(merged, item)
-		}
-	}
-	if !anyOK {
-		writeMerged(w, "web_shells", answers)
-		return
-	}
-	writeJSON(w, extwire.WebShellsResponse{WebShells: merged})
-}

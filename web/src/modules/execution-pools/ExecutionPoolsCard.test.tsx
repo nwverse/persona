@@ -11,7 +11,23 @@ import { ExecutionPoolsCard } from "./ExecutionPoolsCard";
 import { executionPools } from "./module";
 
 const toast = vi.hoisted(() => vi.fn());
+const storeMachines = vi.hoisted(() => ({
+  value: [] as Array<{ id: string; name: string; online: boolean }>,
+}));
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast }));
+vi.mock("../../lib/store", async (orig) => {
+  const real = await orig<typeof import("../../lib/store")>();
+  return {
+    ...real,
+    useStore: <T,>(select: (s: ReturnType<typeof real.getState>) => T): T =>
+      select({
+        ...real.getState(),
+        machines: storeMachines.value.length
+          ? (storeMachines.value as ReturnType<typeof real.getState>["machines"])
+          : real.getState().machines,
+      }),
+  };
+});
 vi.mock("../../views/execution/hooks", () => ({
   useExecutionCatalog: () => ({
     catalog: {
@@ -26,11 +42,12 @@ vi.mock("../../views/execution/hooks", () => ({
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-type Call = { url: string; method: string; body?: Record<string, unknown>; manager?: string | null };
+type Call = { url: string; method: string; body?: Record<string, unknown>; manager?: string | null; signal?: AbortSignal | null };
 let calls: Call[];
 let poolsStatus: number;
 /** The answers the next pool saves get, in order; a 200 once it is empty. */
 let poolSaves: number[];
+let fetchOverride: ((call: Call) => Promise<Response> | null) | null;
 let view: ExecutionPoolCatalogView;
 let host: HTMLDivElement;
 let root: Root;
@@ -49,6 +66,7 @@ beforeEach(async () => {
   calls = [];
   poolsStatus = 200;
   poolSaves = [];
+  fetchOverride = null;
   view = {
     revision: 3,
     pools: [
@@ -79,8 +97,15 @@ beforeEach(async () => {
   };
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    const call: Call = { url, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined };
+    const call: Call = {
+      url,
+      method: init?.method ?? "GET",
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      signal: init?.signal ?? null,
+    };
     calls.push({ ...call, manager: new Headers(init?.headers).get(MANAGER_HEADER) });
+    const custom = fetchOverride?.(call);
+    if (custom) return custom;
     if (call.method === "PUT" && /\/execution\/pools\/[^/?]+$/.test(url) && poolSaves.length) {
       const status = poolSaves.shift()!;
       if (status !== 200) return json({ error: "revision changed" }, status);
@@ -460,5 +485,529 @@ describe("ExecutionPoolsCard", () => {
     } finally {
       unpin();
     }
+  });
+
+  it("ignores rapid double-clicks on save and delete while a mutation is already in flight", async () => {
+    let releasePut: ((res: Response) => void) | undefined;
+    let releaseDel: ((res: Response) => void) | undefined;
+    fetchOverride = (call) => {
+      if (call.method === "PUT" && /\/execution\/pools\/[^/?]+$/.test(call.url)) {
+        return new Promise<Response>((resolve) => { releasePut = resolve; });
+      }
+      if (call.method === "DELETE" && call.url.includes("/execution/pools/")) {
+        return new Promise<Response>((resolve) => { releaseDel = resolve; });
+      }
+      return null;
+    };
+
+    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    await flush();
+    await typeName("Edited once");
+
+    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution-pools.pool_save")) as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+      saveBtn.click();
+    });
+    expect(poolPuts()).toHaveLength(1);
+    await act(async () => { releasePut?.(json({ ok: true, revision: 4 })); });
+    await flush();
+
+    const delBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution-pools.pool_delete")) as HTMLButtonElement;
+    await act(async () => {
+      delBtn.click();
+      delBtn.click();
+    });
+    expect(calls.filter((c) => c.method === "DELETE" && c.url.includes("/execution/pools/"))).toHaveLength(1);
+    await act(async () => { releaseDel?.(json({ ok: true, revision: 5 })); });
+    await flush();
+  });
+
+  it("discards stale routing-test results after switching pools and preserves newer in-flight resolving state", async () => {
+    const pendingResolves: Array<{ pool: string; resolve: (res: Response) => void }> = [];
+    fetchOverride = (call) => {
+      if (call.method === "POST" && call.url.endsWith("/execution/pools/resolve")) {
+        const pool = String(call.body?.pool ?? "");
+        return new Promise<Response>((resolve) => { pendingResolves.push({ pool, resolve }); });
+      }
+      return null;
+    };
+
+    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    await flush();
+
+    const findTestBtn = () =>
+      Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes(t("execution-pools.pool_test_resolve"))) as HTMLButtonElement;
+
+    // Trigger resolve on first pool ("claude-local")
+    await act(async () => { findTestBtn().click(); });
+    expect(pendingResolves).toHaveLength(1);
+    expect(pendingResolves[0].pool).toBe("claude-local");
+
+    // Switch to "Core Tier" and trigger a second resolve while the first is still pending
+    const coreBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes("Core Tier")) as HTMLButtonElement;
+    await act(async () => { coreBtn.click(); });
+    await flush();
+    expect(findTestBtn().disabled).toBe(false);
+
+    await act(async () => { findTestBtn().click(); });
+    expect(pendingResolves).toHaveLength(2);
+    expect(pendingResolves[1].pool).toBe("core");
+    expect(findTestBtn().disabled).toBe(true);
+
+    // Resolve the stale "claude-local" request first
+    await act(async () => {
+      pendingResolves[0].resolve(json({
+        pool_id: "claude-local",
+        kind: "node",
+        machine: "stale-machine",
+        candidate: 0,
+        of: 1,
+        spec: { runtime: "claude", channel: "native:claude", model: "stale-model" },
+        reason: "first",
+        verdict: { spec: { runtime: "claude", model: "stale-model" }, level: "allowed", recommended: true },
+        active_tasks: 0,
+      }));
+    });
+    await flush();
+
+    expect(host.textContent).not.toContain("stale-machine");
+    expect(findTestBtn().disabled).toBe(true);
+
+    // Now resolve the fresh "core" request
+    await act(async () => {
+      pendingResolves[1].resolve(json({
+        pool_id: "core",
+        kind: "node",
+        machine: "fresh-machine",
+        candidate: 0,
+        of: 1,
+        spec: { runtime: "claude", channel: "gw", model: "fresh-model" },
+        reason: "first",
+        verdict: { spec: { runtime: "claude", model: "fresh-model" }, level: "allowed", recommended: true },
+        active_tasks: 0,
+      }));
+    });
+    await flush();
+
+    expect(host.textContent).toContain("fresh-machine");
+    expect(findTestBtn().disabled).toBe(false);
+  });
+
+  it("drops stale route model fetch results and keeps loading state when route config changes before discovery settles", async () => {
+    const pendingFetches: Array<{ url: string; resolve: (res: Response) => void; reject: (err: Error) => void }> = [];
+    fetchOverride = (call) => {
+      if (call.url.includes("/models") || call.url.includes("/execution/channels/")) {
+        return new Promise<Response>((resolve, reject) => {
+          pendingFetches.push({ url: call.url, resolve, reject });
+        });
+      }
+      return null;
+    };
+
+    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    await flush();
+
+    const findFetchBtn = () =>
+      Array.from(host.querySelectorAll("button")).find((b) =>
+        b.textContent?.trim() === t("execution-pools.pool_fetch_models") ||
+        b.textContent?.trim() === t("execution-pools.pool_fetching_models"),
+      ) as HTMLButtonElement;
+
+    // Trigger discovery on route 1 (local claude)
+    await act(async () => { findFetchBtn().click(); });
+    expect(pendingFetches).toHaveLength(1);
+    expect(findFetchBtn().disabled).toBe(true);
+
+    // Switch route 1 from Local to Gateway while the first discovery is still pending
+    const gwBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.trim() === t("execution-pools.pool_mode_gateway"),
+    ) as HTMLButtonElement;
+    await act(async () => { gwBtn.click(); });
+    await flush();
+
+    // Reject the obsolete local-claude discovery after switching route 1 to Gateway
+    await act(async () => { pendingFetches[0].reject(new Error("stale local timeout")); });
+    await flush();
+
+    expect(host.textContent).not.toContain("stale local timeout");
+    expect(findFetchBtn().disabled).toBe(false);
+  });
+
+  it("does not clobber newly selected pool edits when an earlier pool save resolves or hits 409", async () => {
+    let releasePut: ((res: Response) => void) | undefined;
+    fetchOverride = (call) => {
+      if (call.method === "PUT" && call.url.endsWith("/execution/pools/claude-local")) {
+        return new Promise<Response>((resolve) => { releasePut = resolve; });
+      }
+      return null;
+    };
+
+    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    await flush();
+    await typeName("Local Edited");
+
+    const saveBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === t("execution-pools.pool_save")) as HTMLButtonElement;
+    await act(async () => { saveBtn.click(); });
+    expect(releasePut).toBeDefined();
+
+    // Switch to Core Tier and edit it while claude-local save is still in flight
+    const coreBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes("Core Tier")) as HTMLButtonElement;
+    await act(async () => { coreBtn.click(); });
+    await flush();
+    await typeName("Core Tier Edited");
+
+    // Settle the earlier claude-local save with 200
+    await act(async () => { releasePut?.(json({ ok: true, revision: 4 })); });
+    await flush();
+
+    const nameInput = host.querySelector('input[placeholder="Coding Pool"]') as HTMLInputElement;
+    expect(nameInput.value).toBe("Core Tier Edited");
+  });
+
+  it("fences rollback completion so switching pools preserves unsaved edits and in-flight resolve state", async () => {
+    let releaseRollback: ((res: Response) => void) | undefined;
+    let releaseResolve: ((res: Response) => void) | undefined;
+    fetchOverride = (call) => {
+      if (call.method === "POST" && call.url.endsWith("/execution/pools/rollback")) {
+        return new Promise<Response>((resolve) => { releaseRollback = resolve; });
+      }
+      if (call.method === "POST" && call.url.endsWith("/execution/pools/resolve")) {
+        return new Promise<Response>((resolve) => { releaseResolve = resolve; });
+      }
+      return null;
+    };
+
+    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    await flush();
+
+    // Open rollback history and start a rollback while viewing "Claude Local".
+    const undoBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes(t("execution.undo_last")),
+    ) as HTMLButtonElement;
+    await act(async () => { undoBtn.click(); });
+    await flush();
+
+    const rollbackBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.trim() === t("execution.rollback"),
+    ) as HTMLButtonElement;
+    await act(async () => { rollbackBtn.click(); });
+    expect(releaseRollback).toBeDefined();
+
+    // Switch to "Core Tier", edit its draft, and start a routing test while rollback is still in flight.
+    const coreBtn = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes("Core Tier")) as HTMLButtonElement;
+    await act(async () => { coreBtn.click(); });
+    await flush();
+    await typeName("Core Tier Unsaved");
+
+    const testBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes(t("execution-pools.pool_test_resolve")),
+    ) as HTMLButtonElement;
+    await act(async () => { testBtn.click(); });
+    expect(releaseResolve).toBeDefined();
+
+    // Complete rollback: its reload must not wipe Core Tier's unsaved edits or discard its pending resolve.
+    await act(async () => { releaseRollback?.(json({ ok: true, revision: 4 })); });
+    await flush();
+
+    const nameInput = host.querySelector('input[placeholder="Coding Pool"]') as HTMLInputElement;
+    expect(nameInput.value).toBe("Core Tier Unsaved");
+
+    await act(async () => {
+      releaseResolve?.(json({
+        pool_id: "core",
+        kind: "node",
+        machine: "core-fresh-machine",
+        candidate: 0,
+        of: 1,
+        spec: { runtime: "claude", channel: "gw", model: "fresh-model" },
+        reason: "first",
+        verdict: { spec: { runtime: "claude", model: "fresh-model" }, level: "allowed", recommended: true },
+        active_tasks: 0,
+      }));
+    });
+    await flush();
+    expect(host.textContent).toContain("core-fresh-machine");
+  });
+
+  it("drops stale all-machine native discovery results when explicit pool machine membership changes", async () => {
+    storeMachines.value = [
+      { id: "m1", name: "M1", online: true },
+      { id: "m2", name: "M2", online: true },
+      { id: "m3", name: "M3", online: true },
+    ];
+    try {
+      view.pools[0] = {
+        ...view.pools[0],
+        member_mode: "explicit",
+        machines: ["m1", "m2", "m3"],
+        spec: { runtime: "codex", channel: "native:codex", model: "gpt-5" },
+      };
+
+      const pendingFetches: Array<{ url: string; resolve: (res: Response) => void }> = [];
+      fetchOverride = (call) => {
+        if (call.url.includes("/models") || call.url.includes("/execution/channels/")) {
+          return new Promise<Response>((resolve) => {
+            pendingFetches.push({ url: call.url, resolve });
+          });
+        }
+        return null;
+      };
+
+      await act(async () => { root.render(<ExecutionPoolsCard />); });
+      await flush();
+
+      // Select "All machines" pull scope so the cache key stays codex@__all__ after unchecking m3.
+      const scopeSelect = Array.from(host.querySelectorAll("select")).find((s) =>
+        Array.from(s.options).some((o) => o.value === "__all__"),
+      ) as HTMLSelectElement;
+      expect(scopeSelect).toBeTruthy();
+      await act(async () => {
+        scopeSelect.value = "__all__";
+        scopeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await flush();
+
+      const findFetchBtn = () =>
+        Array.from(host.querySelectorAll("button")).find((b) =>
+          b.textContent?.trim() === t("execution-pools.pool_fetch_models") ||
+          b.textContent?.trim() === t("execution-pools.pool_fetching_models"),
+        ) as HTMLButtonElement;
+
+      await act(async () => { findFetchBtn().click(); });
+      expect(pendingFetches.length).toBeGreaterThan(0);
+      expect(findFetchBtn().disabled).toBe(true);
+
+      // Uncheck M3 while all-machine discovery is still pending (M1 and M2 remain, so scope is still __all__).
+      const m3Checkbox = Array.from(host.querySelectorAll("label")).find((l) =>
+        l.textContent?.trim() === "M3",
+      )?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+      expect(m3Checkbox).toBeTruthy();
+      await act(async () => { m3Checkbox.click(); });
+      await flush();
+      expect(findFetchBtn().disabled).toBe(false);
+
+      // Resolve the obsolete M1+M2+M3 discovery; its stale M3 model must be discarded.
+      await act(async () => {
+        for (const p of pendingFetches) {
+          p.resolve(json({
+            models: [{ id: "stale-m3-model", name: "Stale M3 Model" }],
+            machines: ["m1", "m2", "m3"],
+          }));
+        }
+      });
+      await flush();
+
+      expect(host.textContent).not.toContain("stale-m3-model");
+    } finally {
+      storeMachines.value = [];
+    }
+  });
+
+  it("aborts in-flight multi-machine native discovery on runtime switch without querying remaining machines or showing gateway_error", async () => {
+    storeMachines.value = [
+      { id: "m1", name: "M1", online: true },
+      { id: "m2", name: "M2", online: true },
+      { id: "m3", name: "M3", online: true },
+    ];
+    try {
+      view.pools[0] = {
+        ...view.pools[0],
+        member_mode: "explicit",
+        machines: ["m1", "m2", "m3"],
+        spec: { runtime: "codex", channel: "native:codex", model: "gpt-5" },
+      };
+
+      let m2Signal: AbortSignal | null | undefined;
+      const queriedMachines: string[] = [];
+      fetchOverride = (call) => {
+        const match = call.url.match(/\/machines\/([^/]+)\/launchers\/([^/]+)\/models/);
+        if (!match) return null;
+        const [, machineId, runtime] = match;
+        queriedMachines.push(`${machineId}:${runtime}`);
+        if (runtime === "codex" && machineId === "m1") {
+          return Promise.resolve(json({ models: [{ id: "gpt-5", name: "GPT-5" }] }));
+        }
+        if (runtime === "codex" && machineId === "m2") {
+          m2Signal = call.signal;
+          return new Promise<Response>((_resolve, reject) => {
+            const onAbort = () => reject(new DOMException("aborted", "AbortError"));
+            if (call.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            call.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        return Promise.resolve(json({ models: [{ id: `${runtime}-${machineId}`, name: `${runtime} ${machineId}` }] }));
+      };
+
+      await act(async () => { root.render(<ExecutionPoolsCard />); });
+      await flush();
+
+      const scopeSelect = Array.from(host.querySelectorAll("select")).find((s) =>
+        Array.from(s.options).some((o) => o.value === "__all__"),
+      ) as HTMLSelectElement;
+      await act(async () => {
+        scopeSelect.value = "__all__";
+        scopeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await flush();
+
+      const findFetchBtn = () =>
+        Array.from(host.querySelectorAll("button")).find((b) =>
+          b.textContent?.trim() === t("execution-pools.pool_fetch_models") ||
+          b.textContent?.trim() === t("execution-pools.pool_fetching_models"),
+        ) as HTMLButtonElement;
+
+      await act(async () => { findFetchBtn().click(); });
+      await flush();
+      expect(queriedMachines).toEqual(["m1:codex", "m2:codex"]);
+      expect(m2Signal?.aborted).toBe(false);
+
+      // Switch the route's runtime from codex to claude while m2 is in flight.
+      const runtimeSelect = Array.from(host.querySelectorAll("select")).find((s) =>
+        s.value === "codex" && Array.from(s.options).some((o) => o.value === "claude"),
+      ) as HTMLSelectElement;
+      expect(runtimeSelect).toBeTruthy();
+      await act(async () => {
+        runtimeSelect.value = "claude";
+        runtimeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await flush();
+
+      expect(m2Signal?.aborted).toBe(true);
+      expect(queriedMachines).toEqual(["m1:codex", "m2:codex"]);
+      expect(host.textContent).not.toContain(t("execution-pools.pool_fetch_err_gateway", { detail: "" }).split(":")[0]);
+      expect(findFetchBtn().disabled).toBe(false);
+
+      // Re-fetching the same route now queries claude cleanly.
+      await act(async () => { findFetchBtn().click(); });
+      await flush();
+      expect(queriedMachines).toContain("m1:claude");
+      expect(host.textContent).toContain("claude-m1");
+    } finally {
+      storeMachines.value = [];
+    }
+  });
+
+  it("aborts in-flight native discovery when draft closes via empty pool list and on unmount", async () => {
+    storeMachines.value = [
+      { id: "m1", name: "M1", online: true },
+      { id: "m2", name: "M2", online: true },
+      { id: "m3", name: "M3", online: true },
+    ];
+    try {
+      const basePool = view.pools[0];
+      const makePool = () => ({
+        ...basePool,
+        member_mode: "explicit" as const,
+        machines: ["m1", "m2", "m3"],
+        spec: { runtime: "codex", channel: "native:codex", model: "gpt-5" },
+      });
+
+      const startMultiMachineFetch = async () => {
+        let m2Signal: AbortSignal | null | undefined;
+        const queriedMachines: string[] = [];
+        fetchOverride = (call) => {
+          const match = call.url.match(/\/machines\/([^/]+)\/launchers\/([^/]+)\/models/);
+          if (match) {
+            const [, machineId] = match;
+            queriedMachines.push(machineId);
+            if (machineId === "m1") {
+              return Promise.resolve(json({ models: [{ id: "gpt-5", name: "GPT-5" }] }));
+            }
+            if (machineId === "m2") {
+              m2Signal = call.signal;
+              return new Promise<Response>((_resolve, reject) => {
+                const onAbort = () => reject(new DOMException("aborted", "AbortError"));
+                if (call.signal?.aborted) {
+                  onAbort();
+                  return;
+                }
+                call.signal?.addEventListener("abort", onAbort, { once: true });
+              });
+            }
+            return Promise.resolve(json({ models: [{ id: "m3-model", name: "M3 Model" }] }));
+          }
+          if (call.method === "DELETE" && call.url.includes("/execution/pools/")) {
+            view = { ...view, revision: view.revision + 1, pools: [] };
+            return Promise.resolve(json({ ok: true, revision: view.revision }));
+          }
+          return null;
+        };
+
+        view = { ...view, pools: [makePool()] };
+        await act(async () => { root.render(<ExecutionPoolsCard />); });
+        await flush();
+
+        const scopeSelect = Array.from(host.querySelectorAll("select")).find((s) =>
+          Array.from(s.options).some((o) => o.value === "__all__"),
+        ) as HTMLSelectElement;
+        await act(async () => {
+          scopeSelect.value = "__all__";
+          scopeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+        await flush();
+
+        const fetchBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+          b.textContent?.trim() === t("execution-pools.pool_fetch_models"),
+        ) as HTMLButtonElement;
+        await act(async () => { fetchBtn.click(); });
+        await flush();
+
+        expect(queriedMachines).toEqual(["m1", "m2"]);
+        expect(m2Signal?.aborted).toBe(false);
+        return { getSignal: () => m2Signal, queriedMachines };
+      };
+
+      // 1. Closing the draft by deleting the only pool (setDraft(null)).
+      const first = await startMultiMachineFetch();
+      const delBtn = Array.from(host.querySelectorAll("button")).find((b) =>
+        b.textContent?.trim() === t("execution-pools.pool_delete"),
+      ) as HTMLButtonElement;
+      await act(async () => { delBtn.click(); });
+      await flush();
+
+      expect(first.getSignal()?.aborted).toBe(true);
+      expect(first.queriedMachines).toEqual(["m1", "m2"]);
+      expect(host.textContent).toContain(t("execution-pools.pools_empty"));
+
+      // 2. Unmounting the card while multi-machine discovery is still in flight.
+      act(() => root.unmount());
+      root = createRoot(host);
+      const second = await startMultiMachineFetch();
+      await act(async () => { root.unmount(); });
+      await flush();
+
+      expect(second.getSignal()?.aborted).toBe(true);
+      expect(second.queriedMachines).toEqual(["m1", "m2"]);
+    } finally {
+      storeMachines.value = [];
+    }
+  });
+
+  it("ignores AbortError in handleFetchRouteModels without showing a gateway_error issue", async () => {
+    fetchOverride = (call) => {
+      if (call.url.includes("/models")) {
+        return Promise.reject(new DOMException("aborted", "AbortError"));
+      }
+      return null;
+    };
+
+    await act(async () => { root.render(<ExecutionPoolsCard />); });
+    await flush();
+
+    const findFetchBtn = () =>
+      Array.from(host.querySelectorAll("button")).find((b) =>
+        b.textContent?.trim() === t("execution-pools.pool_fetch_models") ||
+        b.textContent?.trim() === t("execution-pools.pool_fetching_models"),
+      ) as HTMLButtonElement;
+
+    await act(async () => { findFetchBtn().click(); });
+    await flush();
+
+    expect(findFetchBtn().disabled).toBe(false);
+    expect(host.querySelector(".bg-red-tint.text-red")).toBeNull();
   });
 });

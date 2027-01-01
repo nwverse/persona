@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -62,12 +65,15 @@ func (st *memOwnerDropStore) ListTodoDecisions(_ context.Context, todoID string,
 	return rows, nil
 }
 
-func syntheticInvestigationDeadlockTask(t *testing.T, st Store, makeStale bool, findings []investigationFinding) (*Service, *fakeHub, Todo, *investigationFindings) {
+func syntheticInvestigationDeadlockTask(t *testing.T, st Store, makeStale bool, findings []investigationFinding, doneWhen ...string) (*Service, *fakeHub, Todo, *investigationFindings) {
 	t.Helper()
 	ctx := context.Background()
 	s, f := newQuietServiceOn(t, st)
 	holdDigest(s)
-	raw := json.RawMessage(`{"tasks":[{"title":"Audit script credential hygiene","prompt":"Scan helper scripts and report any issues.","goal":"Audit report delivered","done_when":["Audit report delivered"],"expect_minutes":30,"machine":"box","cwd":"/code/app","readonly":true,"multi_issue_report":true}]}`)
+	if len(doneWhen) == 0 {
+		doneWhen = []string{"Audit report delivered"}
+	}
+	raw := json.RawMessage(fmt.Sprintf(`{"tasks":[{"title":"Audit script credential hygiene","prompt":"Scan helper scripts and report any issues.","goal":"Audit report delivered","done_when":%s,"expect_minutes":30,"machine":"box","cwd":"/code/app","readonly":true,"multi_issue_report":true}]}`, mustJSON(doneWhen)))
 	if _, err := s.toolTaskPlan(ctx, "conv1", raw); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +102,7 @@ func syntheticInvestigationDeadlockTask(t *testing.T, st Store, makeStale bool, 
 	// First enter pending_review, then age PendingSince past decisionSettle (>10m) in a second write
 	// because pendingSince() stamps now on the transition into pending_review.
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.State = reviewPending
+		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -123,7 +129,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 
 	t.Run("stale_p0_deadlock_done_when_refresh_estimate_refused_and_done_evidence_closure", func(t *testing.T) {
 		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{p0Finding})
-		briefBefore, ok := s.briefOfTodo(todo.ID)
+		briefBefore, ok := s.tbriefs.OfTodo(s, todo.ID)
 		if !ok || briefBefore.EstimateDueAt.IsZero() {
 			t.Fatalf("expected automatic estimate on planned investigation task, got ok=%v brief=%+v", ok, briefBefore)
 		}
@@ -133,7 +139,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		// 1. Reproduce stale-report guard preconditions:
 		// (i) Direct accepted closure is refused while stale P0 finding is undisposed.
 		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 			"checks":  completeReviewChecks(todo),
 			"note":    "Attempt to close without resolving P0 finding",
 		}); err == nil {
@@ -151,104 +157,30 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		}
 
 		// 2. #12648 RED LINE: piggybacking expect_minutes / estimate_due or any other forbidden field is HARD-REFUSED.
+		withExtraField := func(field string, value any) map[string]any {
+			return map[string]any{
+				"todo_id":   todo.ID,
+				"change":    "Add P0 remediation criterion",
+				"why":       "Align done_when",
+				"done_when": []string{"Audit report delivered", p0Finding.Next},
+				field:       value,
+			}
+		}
+		laterDue := time.Now().Add(4 * time.Hour).UTC().Format(time.RFC3339)
 		for _, tc := range []struct {
 			name string
 			args map[string]any
 			want string
 		}{
-			{
-				name: "piggyback_expect_minutes_positive",
-				args: map[string]any{
-					"todo_id":        todo.ID,
-					"change":         "Add P0 remediation criterion and extend estimate",
-					"why":            "Need more time and align done_when",
-					"done_when":      []string{"Audit report delivered", p0Finding.Next},
-					"expect_minutes": 120,
-				},
-				want: "estimate_due",
-			},
-			{
-				name: "piggyback_expect_minutes_zero",
-				args: map[string]any{
-					"todo_id":        todo.ID,
-					"change":         "Add P0 remediation criterion with explicit expect_minutes",
-					"why":            "Align done_when",
-					"done_when":      []string{"Audit report delivered", p0Finding.Next},
-					"expect_minutes": 0,
-				},
-				want: "estimate_due",
-			},
-			{
-				name: "piggyback_estimate_due_field",
-				args: map[string]any{
-					"todo_id":      todo.ID,
-					"change":       "Add P0 remediation criterion and push estimate_due",
-					"why":          "Align done_when",
-					"done_when":    []string{"Audit report delivered", p0Finding.Next},
-					"estimate_due": time.Now().Add(4 * time.Hour).UTC().Format(time.RFC3339),
-				},
-				want: "estimate_due",
-			},
-			{
-				name: "piggyback_case_variant_expect_minutes_zero",
-				args: map[string]any{
-					"todo_id":        todo.ID,
-					"change":         "Add P0 remediation criterion with mixed-case expect_minutes",
-					"why":            "Align done_when",
-					"done_when":      []string{"Audit report delivered", p0Finding.Next},
-					"Expect_Minutes": 0,
-				},
-				want: "estimate_due",
-			},
-			{
-				name: "piggyback_case_variant_expect_minutes_null",
-				args: map[string]any{
-					"todo_id":        todo.ID,
-					"change":         "Add P0 remediation criterion with uppercase null expect_minutes",
-					"why":            "Align done_when",
-					"done_when":      []string{"Audit report delivered", p0Finding.Next},
-					"EXPECT_MINUTES": nil,
-				},
-				want: "estimate_due",
-			},
-			{
-				name: "piggyback_case_variant_estimate_due_field",
-				args: map[string]any{
-					"todo_id":      todo.ID,
-					"change":       "Add P0 remediation criterion with mixed-case estimate_due",
-					"why":          "Align done_when",
-					"done_when":    []string{"Audit report delivered", p0Finding.Next},
-					"Estimate_Due": time.Now().Add(4 * time.Hour).UTC().Format(time.RFC3339),
-				},
-				want: "estimate_due",
-			},
-			{
-				name: "estimate_only_no_done_when",
-				args: scopeArgs(todo.ID),
-				want: "estimate_due",
-			},
-			{
-				name: "piggyback_work_mode",
-				args: map[string]any{
-					"todo_id":   todo.ID,
-					"change":    "Add P0 criterion and change work_mode",
-					"why":       "Align done_when",
-					"done_when": []string{"Audit report delivered", p0Finding.Next},
-					"work_mode": "execute",
-				},
-				want: "only done_when",
-			},
-			{
-				name: "piggyback_completion_mode",
-				args: map[string]any{
-					"todo_id":         todo.ID,
-					"change":          "Add P0 criterion and change completion_mode",
-					"why":             "Align done_when",
-					"done_when":       []string{"Audit report delivered", p0Finding.Next},
-					"completion_mode": "ready",
-				},
-				want: "only done_when",
-			},
+			{"piggyback_expect_minutes_positive", withExtraField("expect_minutes", 120), "estimate_due"},
+			{"piggyback_expect_minutes_zero", withExtraField("expect_minutes", 0), "estimate_due"},
+			{"piggyback_estimate_due_field", withExtraField("estimate_due", laterDue), "estimate_due"},
+			{"piggyback_case_variant_expect_minutes_zero", withExtraField("Expect_Minutes", 0), "estimate_due"},
+			{"piggyback_case_variant_expect_minutes_null", withExtraField("EXPECT_MINUTES", nil), "estimate_due"},
+			{"piggyback_case_variant_estimate_due_field", withExtraField("Estimate_Due", laterDue), "estimate_due"},
+			{"estimate_only_no_done_when", scopeArgs(todo.ID), "estimate_due"},
+			{"piggyback_work_mode", withExtraField("work_mode", "execute"), "only done_when"},
+			{"piggyback_completion_mode", withExtraField("completion_mode", "ready"), "only done_when"},
 			{
 				name: "no_done_when_prose_only",
 				args: map[string]any{
@@ -280,7 +212,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 				if got := briefLogLen(s, todo.ID); got != logBefore {
 					t.Fatalf("brief was mutated despite refusal: %d -> %d", logBefore, got)
 				}
-				briefNow, _ := s.briefOfTodo(todo.ID)
+				briefNow, _ := s.tbriefs.OfTodo(s, todo.ID)
 				if briefNow.ExpectNow != briefBefore.ExpectNow || !briefNow.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
 					t.Fatalf("estimate mutated despite refusal: before=(%d,%v) after=(%d,%v)",
 						briefBefore.ExpectNow, briefBefore.EstimateDueAt, briefNow.ExpectNow, briefNow.EstimateDueAt)
@@ -301,7 +233,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		if !strings.Contains(res, "estimate_due preserved") {
 			t.Fatalf("expected reply to confirm estimate_due preserved, got: %s", res)
 		}
-		briefAfter, _ := s.briefOfTodo(todo.ID)
+		briefAfter, _ := s.tbriefs.OfTodo(s, todo.ID)
 		if briefAfter.ExpectNow != briefBefore.ExpectNow ||
 			!briefAfter.EstimateClockAt.Equal(briefBefore.EstimateClockAt) ||
 			!briefAfter.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
@@ -319,7 +251,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 
 		// 4. Undisposed P0 finding STILL blocks closure even after done_when is updated.
 		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 			"checks":  completeReviewChecks(curAfterScope),
 			"note":    "Attempt closure before recording finding disposition",
 		}); err == nil {
@@ -339,14 +271,68 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 			t.Fatalf("explicit disposition did not confirm findings: %+v", got)
 		}
 		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 			"checks":  completeReviewChecks(todoNow(s, todo.ID)),
 			"note":    "Audit and P0 remediation verified.",
 		}); err != nil {
 			t.Fatalf("compliant closure after explicit disposition failed: %v", err)
 		}
-		if closed := todoNow(s, todo.ID); closed.DoneAt == nil || closed.Supervision.State != reviewAccepted {
+		if closed := todoNow(s, todo.ID); closed.DoneAt == nil || closed.Supervision.State != todobook.ReviewAccepted {
 			t.Fatalf("task did not close cleanly: done_at=%v state=%q", closed.DoneAt, closed.Supervision.State)
+		}
+	})
+
+	t.Run("done_evidence_shares_last_criterion_slot", func(t *testing.T) {
+		findings := []investigationFinding{
+			{ID: "usage", Summary: "Usage text needs review", Next: "Check the usage examples", Source: "audit#usage"},
+			{ID: "flags", Summary: "Flag list needs review", Next: "Compare documented flags with help output", Source: "audit#flags"},
+		}
+		initial := []string{"Audit report delivered", "Scripts listed", "Inputs listed", "Outputs listed", "References checked"}
+		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, findings, initial...)
+		if !reflect.DeepEqual(todo.Supervision.DoneWhen, initial) {
+			t.Fatalf("expected five initial criteria, got %v", todo.Supervision.DoneWhen)
+		}
+		before, ok := s.tbriefs.OfTodo(s, todo.ID)
+		if !ok || before.EstimateDueAt.IsZero() {
+			t.Fatal("expected an estimate deadline before review")
+		}
+
+		const usageEvidence = "Both examples match the usage text."
+		const flagsEvidence = "All documented flags appear in the help output."
+		if _, err := confirmTestFindings(s, todo.ID, report.Version,
+			findingDisposition{ID: findings[0].ID, Done: usageEvidence},
+			findingDisposition{ID: findings[1].ID, Done: flagsEvidence},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		// Read back the ledger through its storage format, including the finding-only binding.
+		ledger := todoNow(s, todo.ID).Supervision
+		if ledger == nil {
+			t.Fatal("missing supervision after review")
+		}
+		saved := todobook.DecodeSupervision(ledger.Row(todo.ID))
+		if saved == nil || saved.Investigation == nil {
+			t.Fatal("missing investigation after review")
+		}
+		if want := append(initial, findings[0].Next); !reflect.DeepEqual(saved.DoneWhen, want) || len(saved.Criteria) != len(want) {
+			t.Fatalf("expected only the first action to fill the last slot, got %v and %d criteria", saved.DoneWhen, len(saved.Criteria))
+		}
+		c := saved.Criteria[len(initial)]
+		if c.Criterion != findings[0].Next || c.State != "met" || c.Evidence != usageEvidence || !strings.HasPrefix(c.By, "supervisor:") {
+			t.Fatalf("last criterion missing supervisor evidence: %+v", c)
+		}
+		got := saved.Investigation
+		if got.Stale || got.Confirmed != report.Version || len(got.Items) != 2 {
+			t.Fatalf("expected both findings confirmed: %+v", got)
+		}
+		first, second := got.Items[0].Disposition, got.Items[1].Disposition
+		if first.ID != findings[0].ID || first.DoneScoped || first.Done != usageEvidence ||
+			second.ID != findings[1].ID || !second.DoneScoped || second.Done != flagsEvidence {
+			t.Fatalf("unexpected evidence bindings: %+v and %+v", first, second)
+		}
+		if after, ok := s.tbriefs.OfTodo(s, todo.ID); !ok || !after.EstimateDueAt.Equal(before.EstimateDueAt) {
+			t.Fatalf("estimate deadline changed from %v to %v", before.EstimateDueAt, after.EstimateDueAt)
 		}
 	})
 
@@ -414,7 +400,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 			t.Fatalf("valid follow_up_todo_id disposition failed: %v", err)
 		}
 		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 			"checks":  completeReviewChecks(todoNow(s, todo.ID)),
 			"note":    "Audit delivered; P0 tracked in supervised follow-up.",
 		}); err != nil {
@@ -451,7 +437,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 			t.Fatalf("authenticated owner_drop_decision_id failed: %v", err)
 		}
 		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 			"checks":  completeReviewChecks(todoNow(s, todo.ID)),
 			"note":    "Closed with owner-approved finding drop.",
 		}); err != nil {
@@ -466,7 +452,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{p0Finding})
 		// Rework is allowed while findings are stale, prompting fresh worker verification.
 		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": reviewRework,
+			"verdict": todobook.ReviewRework,
 			"note":    "Re-verify helper script after token removal and report fresh findings.",
 		}); err != nil {
 			t.Fatalf("rework on stale investigation failed: %v", err)
@@ -478,7 +464,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		}
 		// Undisposed P0 STILL blocks closure even after fresh report.
 		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 			"checks":  completeReviewChecks(todoNow(s, todo.ID)),
 		}); err == nil {
 			t.Fatal("undisposed P0 allowed closure after rework fresh report")
@@ -501,7 +487,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 			t.Fatalf("dispose after rework failed: %v", err)
 		}
 		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 			"checks":  completeReviewChecks(todoNow(s, todo.ID)),
 			"note":    "Rework verified and closed.",
 		}); err != nil {
@@ -551,7 +537,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 			t.Fatalf("complete stale multi-finding disposition failed: %v", err)
 		}
 		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 			"checks":  completeReviewChecks(todoNow(s, todo.ID)),
 			"note":    "Both findings explicitly disposed.",
 		}); err != nil {
@@ -561,7 +547,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 
 	t.Run("legacy_nil_pending_since_cannot_bypass_12648_in_two_steps", func(t *testing.T) {
 		s, _, todo, _ := syntheticInvestigationDeadlockTask(t, nil, true, []investigationFinding{p0Finding})
-		briefBefore, ok := s.briefOfTodo(todo.ID)
+		briefBefore, ok := s.tbriefs.OfTodo(s, todo.ID)
 		if !ok || briefBefore.EstimateDueAt.IsZero() {
 			t.Fatalf("expected automatic estimate on planned investigation task, got ok=%v brief=%+v", ok, briefBefore)
 		}
@@ -586,7 +572,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 		if afterStep1.PendingSince == nil || !afterStep1.PendingSince.Equal(aged) {
 			t.Fatalf("PendingSince was not anchored to prior aged UpdatedAt: got=%v want=%v", afterStep1.PendingSince, aged)
 		}
-		briefAfterStep1, _ := s.briefOfTodo(todo.ID)
+		briefAfterStep1, _ := s.tbriefs.OfTodo(s, todo.ID)
 		if briefAfterStep1.ExpectNow != briefBefore.ExpectNow || !briefAfterStep1.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
 			t.Fatalf("step 1 mutated estimate: before=(%d,%v) after=(%d,%v)",
 				briefBefore.ExpectNow, briefBefore.EstimateDueAt, briefAfterStep1.ExpectNow, briefAfterStep1.EstimateDueAt)
@@ -625,7 +611,7 @@ func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
 				if got := briefLogLen(s, todo.ID); got != logAfterStep1 {
 					t.Fatalf("step 2 mutated brief despite refusal: %d -> %d", logAfterStep1, got)
 				}
-				briefNow, _ := s.briefOfTodo(todo.ID)
+				briefNow, _ := s.tbriefs.OfTodo(s, todo.ID)
 				if briefNow.ExpectNow != briefBefore.ExpectNow || !briefNow.EstimateDueAt.Equal(briefBefore.EstimateDueAt) {
 					t.Fatalf("step 2 mutated estimate despite refusal: before=(%d,%v) after=(%d,%v)",
 						briefBefore.ExpectNow, briefBefore.EstimateDueAt, briefNow.ExpectNow, briefNow.EstimateDueAt)
@@ -680,7 +666,7 @@ func seedModelLedBacklog(s *Service, origin, blockedByID string) {
 func validNeedsUserReviewArgs(todoID, reason string, canWait bool) map[string]any {
 	return map[string]any{
 		"todo_id":         todoID,
-		"verdict":         reviewNeedsUser,
+		"verdict":         todobook.ReviewNeedsUser,
 		"why_owner":       "priority",
 		"reason":          reason,
 		"recommend":       "Proceed with option A",
@@ -699,7 +685,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 
 	t.Run("parked_triggers_backlog_hint_when_below_cap", func(t *testing.T) {
 		s, f, todo := newSupervisedService(t)
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
+		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 		seedModelLedBacklog(s, "conv1", todo.ID)
 		startsBefore := len(f.started())
 
@@ -738,7 +724,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				s, f, todo := newSupervisedService(t)
-				setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
+				setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 				seedModelLedBacklog(s, "conv1", todo.ID)
 				startsBefore := len(f.started())
 
@@ -769,9 +755,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 	t.Run("respects_active_at_or_above_cap_no_hint_until_headroom_opens", func(t *testing.T) {
 		s, _, todo := newSupervisedService(t)
 		capOne := 1
-		setSettings(t, s, func(v *Settings) {
-			v.OrchestrationPolicy = orchestrationAutonomous
-		})
+		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 		s.admission.mu.Lock()
 		s.admission.cached = &AdmissionSettings{DirectionCap: &capOne}
 		s.admission.at = time.Now()
@@ -831,7 +815,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 
 	t.Run("unlimited_cap_emits_wait_hint_with_active_sibling", func(t *testing.T) {
 		s, _, todo := newSupervisedService(t)
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
+		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 		seedModelLedBacklog(s, "conv1", todo.ID)
 		now := time.Now().UTC()
 		s.todos.mu.Lock()
@@ -864,7 +848,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 
 	t.Run("deduplicates_repeated_transitions_and_allows_after_reset_or_cooldown", func(t *testing.T) {
 		s, f, todo1 := newSupervisedService(t)
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
+		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 		seedModelLedBacklog(s, "conv1", "")
 
 		// Add a second supervised task (with an attached worker so it is not an unstarted backlog item)
@@ -957,7 +941,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 		}
 
 		// 6. Rework clears per-task dedup stamp; once direction cooldown elapses, parking todo1 again fires cleanly.
-		if _, err := reviewErr(s, todo1.ID, map[string]any{"verdict": reviewRework, "note": "Continue with updated plan"}); err != nil {
+		if _, err := reviewErr(s, todo1.ID, map[string]any{"verdict": todobook.ReviewRework, "note": "Continue with updated plan"}); err != nil {
 			t.Fatalf("rework todo1: %v", err)
 		}
 		advance(backlogHintDirCooldown + time.Second)
@@ -1001,11 +985,11 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 	})
 
 	t.Run("cap_one_excludes_just_waiting_task_own_working_agent", func(t *testing.T) {
-		for _, verdict := range []string{reviewParked, reviewNeedsUser} {
+		for _, verdict := range []string{todobook.ReviewParked, todobook.ReviewNeedsUser} {
 			t.Run(verdict, func(t *testing.T) {
 				s, _, todo := newSupervisedService(t)
 				capOne := 1
-				setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
+				setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 				s.admission.mu.Lock()
 				s.admission.cached = &AdmissionSettings{DirectionCap: &capOne}
 				s.admission.at = time.Now()
@@ -1019,7 +1003,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 				}
 
 				args := waitingPark()
-				if verdict == reviewNeedsUser {
+				if verdict == todobook.ReviewNeedsUser {
 					args = validNeedsUserReviewArgs(todo.ID, "Confirm deployment choice", false)
 				}
 				res, err := reviewErr(s, todo.ID, args)
@@ -1045,7 +1029,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 
 	t.Run("agent_send_handoff_triggers_wait_backlog_hint", func(t *testing.T) {
 		s, _, origin, _, receiving := handoffTestTodos(t, nil)
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
+		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 		seedModelLedBacklog(s, "conv1", origin.ID)
 
 		args, _ := json.Marshal(map[string]any{
@@ -1078,22 +1062,22 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 
 	t.Run("rework_cap_escalation_to_needs_user_triggers_wait_backlog_hint", func(t *testing.T) {
 		s, _, todo := newSupervisedService(t)
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
+		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 		seedModelLedBacklog(s, "conv1", todo.ID)
 
 		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].Supervision.Round = maxTotalReworkRounds
+		s.todos.todos[todo.ID].Supervision.Round = todobook.MaxTotalReworkRounds
 		s.todos.mu.Unlock()
 
 		args := validNeedsUserReviewArgs(todo.ID, "Hit rework ceiling; choose how to continue", false)
-		args["verdict"] = reviewRework
+		args["verdict"] = todobook.ReviewRework
 		args["note"] = "Needs owner decision after hitting rework cap"
 		res, err := reviewErr(s, todo.ID, args)
 		if err != nil {
 			t.Fatalf("rework cap escalation to needs_user failed: %v", err)
 		}
-		if got := todoNow(s, todo.ID).Supervision.State; got != reviewNeedsUser {
-			t.Fatalf("expected escalated state %q, got %q", reviewNeedsUser, got)
+		if got := todoNow(s, todo.ID).Supervision.State; got != todobook.ReviewNeedsUser {
+			t.Fatalf("expected escalated state %q, got %q", todobook.ReviewNeedsUser, got)
 		}
 		for _, want := range []string{
 			"overall rework safety cap 10",
@@ -1119,7 +1103,7 @@ func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
 		for i := range total {
 			dir := fmt.Sprintf("dir-%03d", i)
 			todoID := fmt.Sprintf("todo-%03d", i)
-			if !s.allowWaitBacklogHint(dir, todoID, reviewParked, "digest", 0) {
+			if !s.allowWaitBacklogHint(dir, todoID, todobook.ReviewParked, "digest", 0) {
 				t.Fatalf("fresh entry %d unexpectedly suppressed", i)
 			}
 			now = now.Add(100 * time.Millisecond)
@@ -1159,8 +1143,8 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 
 		// Default is 2 when unset.
 		w, view := permissionSettingsRequest(t, s, "GET", "/api/v1/assistant", "assistant", "full", "")
-		if w.Code != http.StatusOK || view.MaxReworkRounds != maxReworkRounds {
-			t.Fatalf("default view: status=%d max_rework_rounds=%d want %d", w.Code, view.MaxReworkRounds, maxReworkRounds)
+		if w.Code != http.StatusOK || view.MaxReworkRounds != todobook.MaxReworkRounds {
+			t.Fatalf("default view: status=%d max_rework_rounds=%d want %d", w.Code, view.MaxReworkRounds, todobook.MaxReworkRounds)
 		}
 
 		// Invalid values (including case-variant keys) are rejected with 400 and leave saved settings untouched.
@@ -1200,7 +1184,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		}
 
 		// Valid values within [1, maxTotalReworkRounds] persist across reload.
-		for _, want := range []int{1, 4, 5, maxTotalReworkRounds, maxReworkRounds} {
+		for _, want := range []int{1, 4, 5, todobook.MaxTotalReworkRounds, todobook.MaxReworkRounds} {
 			body, _ := json.Marshal(map[string]any{"max_rework_rounds": want})
 			w, view := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "assistant", "full", string(body))
 			if w.Code != http.StatusOK || view.MaxReworkRounds != want {
@@ -1215,21 +1199,21 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		// Direct out-of-range stored values fail-safe: <=0 defaults to 2; >maxTotalReworkRounds clamps to maxTotalReworkRounds.
 		tooHigh := 999
 		setSettings(t, s, func(v *Settings) { v.MaxReworkRounds = &tooHigh })
-		if got := s.maxReworkRounds(ctx); got != maxTotalReworkRounds {
-			t.Fatalf("stored 999 did not clamp to %d: got %d", maxTotalReworkRounds, got)
+		if got := s.maxReworkRounds(ctx); got != todobook.MaxTotalReworkRounds {
+			t.Fatalf("stored 999 did not clamp to %d: got %d", todobook.MaxTotalReworkRounds, got)
 		}
-		if got := s.view(ctx, false).MaxReworkRounds; got != maxTotalReworkRounds {
-			t.Fatalf("view did not clamp 999 to %d: got %d", maxTotalReworkRounds, got)
+		if got := s.view(ctx, false).MaxReworkRounds; got != todobook.MaxTotalReworkRounds {
+			t.Fatalf("view did not clamp 999 to %d: got %d", todobook.MaxTotalReworkRounds, got)
 		}
 		zero := 0
 		setSettings(t, s, func(v *Settings) { v.MaxReworkRounds = &zero })
-		if got := s.maxReworkRounds(ctx); got != maxReworkRounds {
-			t.Fatalf("stored 0 did not default to %d: got %d", maxReworkRounds, got)
+		if got := s.maxReworkRounds(ctx); got != todobook.MaxReworkRounds {
+			t.Fatalf("stored 0 did not default to %d: got %d", todobook.MaxReworkRounds, got)
 		}
 		neg := -5
 		setSettings(t, s, func(v *Settings) { v.MaxReworkRounds = &neg })
-		if got := s.maxReworkRounds(ctx); got != maxReworkRounds {
-			t.Fatalf("stored -5 did not default to %d: got %d", maxReworkRounds, got)
+		if got := s.maxReworkRounds(ctx); got != todobook.MaxReworkRounds {
+			t.Fatalf("stored -5 did not default to %d: got %d", todobook.MaxReworkRounds, got)
 		}
 	})
 
@@ -1237,8 +1221,8 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		if reversibleSettingAutoApproved(maxReworkRoundsKey) {
 			t.Fatal("assistant.max_rework_rounds must not be auto-approved")
 		}
-		if got := settingTitles[maxReworkRoundsKey]; got != "title_max_rework_rounds" {
-			t.Fatalf("settingTitles[%q] = %q, want title_max_rework_rounds", maxReworkRoundsKey, got)
+		if got := settings.CardTitleKey(maxReworkRoundsKey); got != "title_max_rework_rounds" {
+			t.Fatalf("settings.CardTitleKey(%q) = %q, want title_max_rework_rounds", maxReworkRoundsKey, got)
 		}
 		yes := true
 		f := newFakeHub().withMachine()
@@ -1268,7 +1252,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		if !ok {
 			t.Fatal("no owner confirmation card for assistant.max_rework_rounds")
 		}
-		if s.maxReworkRounds(ctx) != maxReworkRounds || !strings.Contains(card.Summary, "2") || !strings.Contains(card.Summary, "5") {
+		if s.maxReworkRounds(ctx) != todobook.MaxReworkRounds || !strings.Contains(card.Summary, "2") || !strings.Contains(card.Summary, "5") {
 			t.Fatalf("unexpected card before approval: val=%d card=%+v", s.maxReworkRounds(ctx), card)
 		}
 		rawAns, _ := json.Marshal(proto.Resolution{Allow: &yes})
@@ -1297,7 +1281,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		for i := 1; i <= 4; i++ {
 			waitsForReview(t, s, f, todo.ID, "attempt")
 			res := reviewTask(t, s, todo.ID, map[string]any{
-				"verdict":     reviewRework,
+				"verdict":     todobook.ReviewRework,
 				"rework_kind": reworkRepeatedError,
 				"note":        "still missing fix",
 			})
@@ -1305,15 +1289,15 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 				t.Fatalf("round %d reply = %q, want 'of 4'", i, res)
 			}
 			v := todoNow(s, todo.ID).Supervision
-			if v.Round != i || v.stalledReworkRounds() != i {
-				t.Fatalf("round %d: round=%d stalled=%d", i, v.Round, v.stalledReworkRounds())
+			if v.Round != i || v.StalledReworkRoundsOf() != i {
+				t.Fatalf("round %d: round=%d stalled=%d", i, v.Round, v.StalledReworkRoundsOf())
 			}
 		}
 
 		// 5th stalled rework is refused naming cap 4.
 		waitsForReview(t, s, f, todo.ID, "attempt 5")
 		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict":     reviewRework,
+			"verdict":     todobook.ReviewRework,
 			"rework_kind": reworkRepeatedError,
 			"note":        "try a 5th time",
 		}); err == nil || !strings.Contains(err.Error(), "sent back 4 times already (stalled/low-ROI cap 4): another stalled/low-ROI rework") {
@@ -1323,17 +1307,17 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		// Even if MaxReworkRounds is force-set above maxTotalReworkRounds (e.g. 50), hard cap 10 STILL stops round 11!
 		fifty := 50
 		setSettings(t, s, func(v *Settings) { v.MaxReworkRounds = &fifty })
-		for i := 5; i <= maxTotalReworkRounds; i++ {
+		for i := 5; i <= todobook.MaxTotalReworkRounds; i++ {
 			waitsForReview(t, s, f, todo.ID, "attempt")
 			reviewTask(t, s, todo.ID, map[string]any{
-				"verdict":     reviewRework,
+				"verdict":     todobook.ReviewRework,
 				"rework_kind": reworkRepeatedError,
 				"note":        "bounded rework",
 			})
 		}
 		waitsForReview(t, s, f, todo.ID, "attempt 11")
 		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict":     reviewRework,
+			"verdict":     todobook.ReviewRework,
 			"rework_kind": reworkRepeatedError,
 			"note":        "must hit hard safety cap",
 		}); err == nil || !strings.Contains(err.Error(), "overall rework safety cap 10") {
@@ -1345,7 +1329,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		s, f, todo := newSupervisedService(t)
 		five := 5
 		setSettings(t, s, func(v *Settings) {
-			v.OrchestrationPolicy = orchestrationAutonomous
+			v.Permissions = savedtest.Autonomous(v.Permissions)
 			v.MaxReworkRounds = &five
 		})
 
@@ -1353,7 +1337,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		for i := 1; i <= 4; i++ {
 			waitsForReview(t, s, f, todo.ID, "attempt")
 			res := reviewTask(t, s, todo.ID, map[string]any{
-				"verdict": reviewRework,
+				"verdict": todobook.ReviewRework,
 				"note":    "iterate on fix",
 			})
 			if strings.Contains(res, "evaluate ROI") {
@@ -1364,7 +1348,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		// Round 5 crosses the configured threshold and includes the ROI reminder.
 		waitsForReview(t, s, f, todo.ID, "attempt 5")
 		res5 := reviewTask(t, s, todo.ID, map[string]any{
-			"verdict": reviewRework,
+			"verdict": todobook.ReviewRework,
 			"note":    "iterate round 5",
 		})
 		if !strings.Contains(res5, "evaluate ROI") || !strings.Contains(res5, "round 5/10") {
@@ -1373,10 +1357,10 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 
 		// Overall safety cap (10) remains unbreakable in model_led.
 		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].Supervision.Round = maxTotalReworkRounds
+		s.todos.todos[todo.ID].Supervision.Round = todobook.MaxTotalReworkRounds
 		s.todos.mu.Unlock()
 		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": reviewRework,
+			"verdict": todobook.ReviewRework,
 			"note":    "exceed hard cap",
 		}); err == nil || !strings.Contains(err.Error(), "overall rework safety cap 10") {
 			t.Fatalf("model_led 11th rework did not hit hard cap 10: %v", err)
@@ -1388,7 +1372,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		four := 4
 		setSettings(t, s, func(v *Settings) { v.MaxReworkRounds = &four })
 		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-			v.State, v.Round, v.StalledReworkRounds = reviewRework, maxReworkRounds, maxReworkRounds
+			v.State, v.Round, v.StalledReworkRounds = todobook.ReviewRework, todobook.MaxReworkRounds, todobook.MaxReworkRounds
 			return true
 		}); err != nil {
 			t.Fatal(err)
@@ -1401,7 +1385,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		s.autoReviewTurnEnded(ctx, "box", a.SessionID)
 
 		v := todoNow(s, todo.ID).Supervision
-		if v.State != reviewRework || v.Round != 3 || v.StalledReworkRounds != 3 || len(sentToAgent(f)) != 1 {
+		if v.State != todobook.ReviewRework || v.Round != 3 || v.StalledReworkRounds != 3 || len(sentToAgent(f)) != 1 {
 			t.Fatalf("autoreview did not use configured MaxReworkRounds=4: state=%q round=%d stalled=%d sent=%d",
 				v.State, v.Round, v.StalledReworkRounds, len(sentToAgent(f)))
 		}
@@ -1415,7 +1399,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		for i := 1; i <= 3; i++ {
 			waitsForReview(t, s, f, todo.ID, "attempt")
 			reviewTask(t, s, todo.ID, map[string]any{
-				"verdict":     reviewRework,
+				"verdict":     todobook.ReviewRework,
 				"rework_kind": reworkRepeatedError,
 				"note":        "still short",
 			})
@@ -1425,7 +1409,7 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		setSettings(t, s, func(v *Settings) { v.MaxReworkRounds = &two })
 		waitsForReview(t, s, f, todo.ID, "attempt 4")
 		_, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict":     reviewRework,
+			"verdict":     todobook.ReviewRework,
 			"rework_kind": reworkRepeatedError,
 			"note":        "try after lowering cap",
 		})
@@ -1446,13 +1430,13 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 		w := planWorker(t, s, f, nil)
 		// The retired model_led's rework rules are autonomous's now. Turn it on after planning, since autonomous would
 		// start the plan on its own and planWorker starts it itself.
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
+		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 
 		reviewWorker := func(note string) proto.ToolResult {
 			t.Helper()
 			raw, _ := json.Marshal(map[string]any{
 				"todo_id": w.ID,
-				"verdict": reviewRework,
+				"verdict": todobook.ReviewRework,
 				"note":    note,
 			})
 			return s.mcpCall(ctx, "box", "s1", "task_review", raw, false)

@@ -24,10 +24,11 @@ import (
 
 // fakeExt is the manager's extensions as a hub test sets them up.
 type fakeExt struct {
-	installations *extmgr.Manager
-	h             *Hub
-	mu            sync.Mutex
-	tokens        map[string]extwire.Authorized // token hash → whose
+	prepareOutbound func(context.Context, assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error)
+	installations   *extmgr.Manager
+	h               *Hub
+	mu              sync.Mutex
+	tokens          map[string]extwire.Authorized // token hash → whose
 	// calls answer extensions.hub_call by method (nil: {}).
 	calls map[string]func(json.RawMessage) (any, error)
 	// emitted are the events the hub told the extensions (extensions.emit).
@@ -84,6 +85,16 @@ func (f *fakeExt) on(method string, fn func(json.RawMessage) (any, error)) {
 	f.calls[method] = fn
 	f.mu.Unlock()
 }
+
+// Asked returns a clone of the authorize records the hub asked of the fake manager.
+func (f *fakeExt) Asked() []extwire.Authorize {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.asked)
+}
+
+// ResetAsked clears the authorize records.
+func (f *fakeExt) ResetAsked() { f.mu.Lock(); defer f.mu.Unlock(); f.asked = nil }
 
 func (f *fakeExt) Hello(json.RawMessage) {}
 func (f *fakeExt) BusUp()                {}

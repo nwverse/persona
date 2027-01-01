@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/preview"
+	"pgregory.net/rapid"
 )
 
 func writeLaunch(t *testing.T, dir, body string) string {
@@ -115,6 +116,107 @@ func TestFindLaunchFile(t *testing.T) {
 	if got := findLaunchFile(inner); got != "" {
 		t.Fatalf("found %s above the repository", got)
 	}
+	// not above an uncleaned HOME boundary
+	fakeParent := t.TempDir()
+	writeLaunch(t, fakeParent, `{"configurations": []}`)
+	fakeHome := mkdir(t, filepath.Join(fakeParent, "home"))
+	t.Setenv("HOME", fakeHome+string(os.PathSeparator))
+	t.Setenv("USERPROFILE", fakeHome+string(os.PathSeparator))
+	if got := findLaunchFile(fakeHome); got != "" {
+		t.Fatalf("found %s above HOME %q", got, fakeHome)
+	}
+}
+
+func TestReadLaunchFileEdgeCases(t *testing.T) {
+	// UTF-8 BOM-prefixed launch.json and implicit default ports on loopback URLs.
+	root := t.TempDir()
+	p := writeLaunch(t, root, "\xef\xbb\xbf"+`{
+  "configurations": [
+    { "name": "http-default", "url": "http://localhost/app" },
+    { "name": "https-default", "url": "https://127.0.0.1/" },
+    { "name": "bad-url-port-with-port", "port": 3000, "url": "http://localhost:70000/" },
+    { "name": "zero-url-port-with-port", "port": 3000, "url": "http://localhost:0/" },
+    { "name": "bad-config-port-with-url", "port": "3.14", "url": "http://localhost:3000/" },
+    { "name": "overflow-config-port-with-url", "port": 70000, "url": "http://localhost:3000/" },
+    { "name": "staging-bad-port", "port": 70000, "url": "https://staging.example.com/" }
+  ]
+}`)
+	got, err := readLaunchFile(p)
+	if err != nil {
+		t.Fatalf("BOM-prefixed launch.json failed: %v", err)
+	}
+	want := []previewServer{
+		{Name: "http-default", Port: 80, URL: "http://localhost/app"},
+		{Name: "https-default", Port: 443, URL: "https://127.0.0.1/"},
+		{Name: "bad-url-port-with-port", Problem: problemNoPort},
+		{Name: "zero-url-port-with-port", Problem: problemNoPort},
+		{Name: "bad-config-port-with-url", Problem: problemNoPort},
+		{Name: "overflow-config-port-with-url", Problem: problemNoPort},
+		{Name: "staging-bad-port", Problem: problemNotLocal},
+	}
+	if !reflect.DeepEqual(got, want) {
+		g, _ := json.MarshalIndent(got, "", " ")
+		t.Fatalf("entries:\n%s", g)
+	}
+
+	// Block comments must separate adjacent tokens instead of concatenating them.
+	glued := writeLaunch(t, t.TempDir(), `{"configurations": [{"name": "a", "port": 1/*comment*/2, "runtimeExecutable": "npm"}]}`)
+	if _, err := readLaunchFile(glued); err == nil {
+		t.Fatalf("block comment glued adjacent digits into valid JSON")
+	}
+
+	// Start must reject relative cwd values just like Servers does.
+	if _, err := Start(context.Background(), json.RawMessage(`{"cwd":"relative/dir","name":"web","workspace":"ws"}`), "p:", nil, nil); err == nil {
+		t.Fatalf("Start accepted relative cwd")
+	} else if !strings.Contains(err.Error(), "absolute cwd") {
+		t.Fatalf("Start relative cwd error = %q, want absolute cwd error", err)
+	}
+}
+
+func TestLaunchJSONCAndPortValidationProperty(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		a := rapid.IntRange(1, 99).Draw(t, "a")
+		b := rapid.IntRange(1, 99).Draw(t, "b")
+		comment := rapid.StringMatching(`[a-zA-Z0-9 _-]{0,16}`).Draw(t, "comment")
+		bom := ""
+		if rapid.Bool().Draw(t, "bom") {
+			bom = "\xef\xbb\xbf"
+		}
+		// Block comments between two numeric literals must never produce a single valid JSON number.
+		raw := []byte(fmt.Sprintf("%s{\"n\": %d/*%s*/%d}", bom, a, comment, b))
+		var dst map[string]any
+		if json.Unmarshal(jsonc(raw), &dst) == nil {
+			t.Fatalf("jsonc glued adjacent numbers in %q -> %q", raw, jsonc(raw))
+		}
+
+		// Valid loopback URLs with or without explicit ports always yield a port in 1..65535.
+		scheme := rapid.SampledFrom([]string{"http", "https"}).Draw(t, "scheme")
+		host := rapid.SampledFrom([]string{"localhost", "app.localhost", "127.0.0.1", "[::1]"}).Draw(t, "host")
+		explicitPort := rapid.IntRange(0, 70000).Draw(t, "explicitPort")
+		withExplicit := rapid.Bool().Draw(t, "withExplicit")
+		u := fmt.Sprintf("%s://%s/path", scheme, host)
+		if withExplicit {
+			u = fmt.Sprintf("%s://%s:%d/path", scheme, host, explicitPort)
+		}
+		s := launchServer("/repo", launchEntry{Name: "srv", URL: u})
+		if withExplicit && (explicitPort <= 0 || explicitPort > 65535) {
+			if s.Problem != problemNoPort || s.Port != 0 || s.URL != "" {
+				t.Fatalf("launchServer(%q) = %+v, want problemNoPort", u, s)
+			}
+		} else {
+			wantPort := explicitPort
+			if !withExplicit {
+				if scheme == "https" {
+					wantPort = 443
+				} else {
+					wantPort = 80
+				}
+			}
+			if s.Problem != "" || s.Port != wantPort {
+				t.Fatalf("launchServer(%q) = %+v, want port %d", u, s, wantPort)
+			}
+		}
+	})
 }
 
 func TestPreviewStaysOnThisComputer(t *testing.T) {
@@ -501,6 +603,7 @@ func TestPreviewStillFrameAndAckAccounting(t *testing.T) {
 
 		// 2. While still frame seq=2 is unacked, screencast frame 2 (seq=3) fills window (inFlight=2 -> holds ack for session 2).
 		// Acking still frame seq=2 must drop inFlight to 1 and release held CDP ack for session 2.
+		advance(previewStillEchoWindow + time.Millisecond) // past the capture-echo window: the next frame is genuine
 		wire.Reset()
 		pushScreencast(2)
 		if strings.Contains(wire.String(), "Page.screencastFrameAck") {
@@ -516,8 +619,9 @@ func TestPreviewStillFrameAndAckAccounting(t *testing.T) {
 			t.Fatalf("inFlight not empty: %v", tab.inFlight)
 		}
 
-		// 3. Enable PNG feature, let still capture start, then arrive a newer screencast frame BEFORE capture returns:
-		// stale still capture must be dropped, and after another 150ms a fresh PNG still frame must be sent.
+		// 3. Enable PNG feature, let still capture start, then arrive newer screencast frames BEFORE capture returns:
+		// the first is the capture's echo and is suppressed; the next genuine frame makes the in-flight still
+		// capture stale (dropped), and after another 150ms a fresh PNG still frame must be sent.
 		tab.fromWeb(&previewIn{T: "features", PNG: true})
 		wire.Reset()
 		panel.Reset()
@@ -526,8 +630,9 @@ func TestPreviewStillFrameAndAckAccounting(t *testing.T) {
 			t.Fatalf("still capture with png feature = %s", wire.String())
 		}
 		staleCaptureID := cdp.next.Load()
-		// Newer screencast frame arrives while captureScreenshot is still in flight.
-		pushScreencast(3) // seq=4
+		// Capture echo, then a genuine newer screencast frame while captureScreenshot is still in flight.
+		pushScreencast(3) // echo of the still capture: suppressed
+		pushScreencast(4) // genuine newer frame: seq=4
 		tab.fromWeb(&previewIn{T: "ack", Seq: 4})
 		panel.Reset()
 		// Now the stale capture completes: must be dropped!

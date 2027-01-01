@@ -23,6 +23,7 @@ class FixtureBackend:
     def __init__(self):
         self._polls = 0
         self.sent = []
+        self.media_calls = []
         self.reactions = []
         self.recalled = []
         self.owner_reacted = {}  # message id -> the user's own reaction types
@@ -106,7 +107,8 @@ class FixtureBackend:
         by_id = {x["id"]: dict(x, unreadable=False) for x in self._feed_items()}
         return {cid: by_id.get(cid, {"id": cid, "unreadable": False}) for cid in chat_ids}
 
-    def send(self, chat, text, root, mentions=(), reply_in_thread=True, *, plain_reply_to=None):
+    def send(self, chat, text, root, mentions=(), reply_in_thread=True, *, plain_reply_to=None, at_all=False,
+             thread_chat=None):
         self.sent.append((chat, text, root))
         return "m_sent_%d" % len(self.sent)
 
@@ -114,7 +116,7 @@ class FixtureBackend:
         self.recalled.append(str(msg_id))
         return True
 
-    def edit_message(self, chat, msg_id, text, mentions=()):
+    def edit_message(self, chat, msg_id, text, mentions=(), at_all=False):
         self.sent.append(("edit", chat, msg_id, text))
         return True
 
@@ -160,8 +162,9 @@ class FixtureBackend:
             return {"kind": "image", "key": "img_up_%d" % len(self.sent)}
         return {"kind": "file", "key": "file_up_%d" % len(self.sent), "name": item["name"], "size": item["size"], "mime": item["mime"]}
 
-    def send_media(self, chat, uploaded, root):
+    def send_media(self, chat, uploaded, root, reply_in_thread=True):
         self.sent.append((chat, uploaded, root))
+        self.media_calls.append((chat, uploaded, root, reply_in_thread))
         return "m_sent_%d" % len(self.sent)
 
     def create_chat(self, user):
@@ -171,7 +174,32 @@ class FixtureBackend:
         return "c_me"
 
     def search(self, query):
-        return [{"type": "user", "id": "u_a", "title": "示例联系人"}]
+        people = [
+            {
+                "type": "user",
+                "id": "u_a",
+                "title": "示例联系人",
+                "handle": "example_contact",
+                "email": "example_contact@example.com",
+                "department": "产品研发",
+                "description": "负责核心协作体验",
+            },
+            {
+                "type": "user",
+                "id": "u_b",
+                "title": "示例同事",
+                "handle": "example_peer",
+                "email": "example_peer@example.com",
+                "department": "平台工程",
+            },
+        ]
+        q = (query or "").strip().lower()
+        if not q:
+            return people
+        return [
+            p for p in people
+            if q in p["id"].lower() or q in p["title"].lower() or q in p["handle"].lower() or q in p["email"].lower()
+        ]
 
     def search_messages(self, query="", *, chat="", sender="", at_user="", since=0, until=0,
                         cursor="", limit=20, all_history=False):
@@ -203,6 +231,12 @@ class FixtureBackend:
     def history(self, chat, positions):
         wanted = set(int(p) for p in positions)
         return [m for m in self._history_messages() if m["chat"] == chat and m["position"] in wanted]
+
+    def bot_identities(self, chatter_ids):
+        return {}
+
+    def bot_chat(self, chat):
+        return {}
 
     def chat_info(self, chat):
         for item in self._feed_items():

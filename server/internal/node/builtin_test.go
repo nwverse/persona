@@ -14,11 +14,10 @@ import (
 	"github.com/nwverse/persona/server/internal/node/computerport"
 	"github.com/nwverse/persona/server/internal/node/imessageport"
 	"github.com/nwverse/persona/server/internal/node/iphoneport"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The built-in programs answer plugin.node.call exactly as their old method names do: the same JSON, the same errors
-// (#1830 step 5). Only what changes nothing on this machine is run here: no install, grant, lock or cookie import.
 func TestBuiltinProgramsAnswerLikeTheirOldNames(t *testing.T) {
 	n, _ := testNode(t) // the old names go through handle's prelude: a node with its state
 	n.dir, n.logger = filepath.Join(n.home, ".persona"), log.New(os.Stderr, "", 0)
@@ -33,7 +32,6 @@ func TestBuiltinProgramsAnswerLikeTheirOldNames(t *testing.T) {
 		{"computer.nolock", "cua", "nolock", map[string]any{"on": false}},
 		{"browser.status", "ego", "status", map[string]any{}},
 		{"browser.call", "ego", "call", map[string]any{}},
-		// imessage keeps the connector protocol's names (#1830 step 6); not a Mac here: the same list and refusals.
 		{"connector.list", "imessage", "connector.list", map[string]any{}},
 		{"connector.chats", "imessage", "connector.chats", map[string]any{"id": "imessage", "limit": 5}},
 		{"connector.changes", "imessage", "connector.changes", map[string]any{"id": "imessage"}},
@@ -54,12 +52,9 @@ func TestBuiltinProgramsAnswerLikeTheirOldNames(t *testing.T) {
 			t.Errorf("%s: %s\n  plugin.node.call: %s", c.old, a, b)
 		}
 	}
-	// A method the program does not have: unknown either way (the hub's "personad is too old" reads "unknown method").
 	if _, err := pluginCall(t, n, "computer.nope", map[string]any{}); err == nil || err.Error() != "unknown method computer.nope" {
 		t.Errorf("computer.nope: %v", err)
 	}
-	// With the computer-use module built in (and its composition root linked into the test binary), an unknown cua
-	// method is unknown-method; in a trimmed build the whole slot is unavailable first.
 	_, err := pluginCall(t, n, "plugin.node.call", proto.PluginNodeCall{ID: "cua", Method: "nope"})
 	if computerport.Cua(moduleswitch.Set{}) != nil {
 		if err == nil || !strings.Contains(err.Error(), "unknown method") {
@@ -69,8 +64,6 @@ func TestBuiltinProgramsAnswerLikeTheirOldNames(t *testing.T) {
 		t.Errorf("cua nope in a trimmed build: %v", err)
 	}
 }
-
-// sameIgnoringChecked: two answers alike but for when they were checked (status says when it looked).
 func sameIgnoringChecked(t *testing.T, a, b []byte) bool {
 	t.Helper()
 	var x, y map[string]any
@@ -83,7 +76,6 @@ func sameIgnoringChecked(t *testing.T, a, b []byte) bool {
 	jb, _ := json.Marshal(y)
 	return string(ja) == string(jb)
 }
-
 func TestEveryOldNameIsABuiltinMethod(t *testing.T) {
 	src, err := os.ReadFile("builtin.go")
 	if err != nil {
@@ -108,15 +100,11 @@ func TestEveryOldNameIsABuiltinMethod(t *testing.T) {
 		}
 	}
 }
-
-// The node says it has the built-in programs; the hub never starts them as packages, and a sync leaves no trace of
-// them on disk.
 func TestBuiltinProgramsInInfoAndNeverAPackage(t *testing.T) {
 	n, _ := pluginTestNode(t)
-	if !slices.Equal(builtinProgramIDs, []string{"cua", "ego", "imessage", "iphone"}) {
-		t.Fatalf("builtin_programs %v", builtinProgramIDs)
+	if !slices.Equal(program.IDs(), []string{"cua", "ego", "imessage", "iphone"}) {
+		t.Fatalf("builtin_programs %v", program.IDs())
 	}
-	// The advertised list follows the same port presence as builtinProgramsInfo: a trimmed build omits cua and ego.
 	var want []string
 	if computerport.Cua(moduleswitch.Set{}) != nil {
 		want = append(want, "cua")
@@ -133,17 +121,13 @@ func TestBuiltinProgramsInInfoAndNeverAPackage(t *testing.T) {
 	if got := builtinProgramsInfo(); !slices.Equal(got, want) {
 		t.Fatalf("node.info's builtin_programs %v, want %v", got, want)
 	}
-	for _, id := range builtinProgramIDs {
+	for _, id := range program.IDs() {
 		s := proto.PluginNodeStart{ID: proto.PluginNodeExtensionID(id), Version: "1.0.0", Command: "x", RPC: true, Keep: extension.KeepLease}
-		if builtinHandoffs[id] {
-			// A hand-off id (imessage, #16271) is not refused as a package: without an uploaded package the start
-			// reports "missing", and plugins_handoff_test.go covers the successful start and routing.
+		if program.CanHandoff(id) {
 			res, err := pluginCall(t, n, "plugin.node.start", s)
-			if err != nil {
-				t.Errorf("handoff id %s start: %v", id, err)
-			}
-			if st := res.(proto.PluginNodeState); st.State != pluginStateMissing {
-				t.Errorf("handoff id %s without a package: %+v", id, st)
+			st, _ := res.(proto.PluginNodeState)
+			if err != nil || st.State != program.StateMissing {
+				t.Errorf("handoff id %s start: %v %+v", id, err, res)
 			}
 			continue
 		}
@@ -154,12 +138,29 @@ func TestBuiltinProgramsInInfoAndNeverAPackage(t *testing.T) {
 	if _, err := pluginCall(t, n, "plugin.node.sync", proto.PluginNodeSync{Programs: []proto.PluginNodeProgram{}, Installed: []string{"cua", "ego"}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range builtinProgramIDs {
-		if _, err := os.Stat(filepath.Join(n.dir, nodePluginsDir, id)); !os.IsNotExist(err) {
+	for _, id := range program.IDs() {
+		if _, err := os.Stat(filepath.Join(n.dir, program.DirName, id)); !os.IsNotExist(err) {
 			t.Errorf("%s has a directory: %v", id, err)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(n.dir, "plugins")); !os.IsNotExist(err) {
 		t.Errorf("the hub's plugins directory was made: %v", err)
+	}
+}
+func TestRemoteBrowserCookieProfileRoutesToRemoteAdapter(t *testing.T) {
+	n, _ := testNode(t)
+	n.dir, n.logger = filepath.Join(n.home, ".persona"), log.New(os.Stderr, "", 0)
+	raw := json.RawMessage(`{"profile":"bogus"}`)
+	calls := []struct {
+		method string
+		params any
+	}{
+		{"browser.cookies.list", raw},
+		{"plugin.node.call", proto.PluginNodeCall{ID: "ego", Method: "cookies.list", Params: proto.PluginNodeCallParams(raw)}},
+	}
+	for _, c := range calls {
+		if _, err := pluginCall(t, n, c.method, c.params); err == nil || !strings.Contains(err.Error(), "unknown profile") {
+			t.Fatalf("%s remote profile: %v", c.method, err)
+		}
 	}
 }

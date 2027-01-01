@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -131,13 +135,18 @@ func SessionConfirmedMissing(err error) bool {
 // StopPresenceRow chooses the live terminal over stopped or non-terminal aliases
 // for continuation and replacement. Parking checks all aliases independently.
 func StopPresenceRow(list []proto.Session, id string, stoppedRow func(proto.Session) bool) (row proto.Session, stopped, listed bool) {
+	return StopPresenceRowBy(list, id, func(c proto.Session) bool { return c.Archived || stoppedRow(c) })
+}
+
+// StopPresenceRowBy is StopPresenceRow with done, not the archived flag and stoppedRow, deciding that nothing runs a row.
+func StopPresenceRowBy(list []proto.Session, id string, done func(proto.Session) bool) (row proto.Session, stopped, listed bool) {
 	live := false
 	liveHasTerminal := false
 	for _, c := range list {
 		if !proto.SessionNamesID(c, id) {
 			continue
 		}
-		cLive := !(c.Archived || stoppedRow(c))
+		cLive := !done(c)
 		cTerm := c.PaneID != "" || (c.Capabilities != nil && c.Capabilities.Terminal)
 		if !listed {
 			row = c
@@ -155,6 +164,23 @@ func StopPresenceRow(list []proto.Session, id string, stoppedRow func(proto.Sess
 		return proto.Session{}, false, false
 	}
 	return row, !live, true
+}
+
+// StartedRow is the row of session id, which an earlier start opened (zero: list, the machine's sessions, does not name
+// it, or is not current: unreadable, or not from the connection the machine has now). A new start may replace the
+// session only on proof that it stopped: every row naming id is a stop its node confirmed, with the capabilities it
+// left, or no row does and the machine confirms id missing. An offline row alone is no proof, since a node also lists
+// the rows of a disconnected runtime offline while their Agents run on, nor is an archived one.
+func StartedRow(list []proto.Session, current bool, id string, stoppedAgent func(proto.Session) bool, confirmedMissing func() bool) (row proto.Session, stopped bool) {
+	if !current {
+		return proto.Session{}, false
+	}
+	confirmed := func(c proto.Session) bool { return stoppedAgent(c) && c.Capabilities != nil }
+	row, _, listed := StopPresenceRow(list, id, confirmed)
+	if !listed {
+		return row, confirmedMissing()
+	}
+	return row, !slices.ContainsFunc(list, func(c proto.Session) bool { return proto.SessionNamesID(c, id) && !confirmed(c) })
 }
 
 // WithStoppedHistory supplements only the settlement view, after supersession
@@ -227,6 +253,26 @@ func SessionNames(list []proto.Session, id string) map[string]struct{} {
 	return ids
 }
 
+// AgyCompanionIDRe is the Antigravity companion row id agy-<conversation-uuid> shape the node's
+// agyConversationID recognizes. For this id the node's plain "invalid session id" stop answer is not
+// proof the conversation is gone: a live pane normally carries it only as an alias, and when two panes
+// report one conversation the node leaves that alias off both rows. Pane/worker-derived agy ids (the
+// form a task links, e.g. the short agy-<8hex> worker id) are instead checked by the node's agyPaneRow,
+// so the same text is an id-specific "no such live pane" answer for them.
+var AgyCompanionIDRe = lazyre.New(`^agy-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// Only session.stop can give a legacy, pane-specific absence answer.
+func StopErrSaysSessionGone(err error, sessionID string) bool {
+	return StopConfirmsGone(err, sessionID, LegacyAgyPaneID)
+}
+
+// LegacyAgyPaneID reports whether id is an Antigravity pane/worker-derived row id: agy-prefixed but not
+// the companion agy-<conversation-uuid> shape. Only this form may use the node's legacy empty-code
+// invalid-id text as an authoritative gone signal.
+func LegacyAgyPaneID(id string) bool {
+	return strings.HasPrefix(id, "agy-") && !AgyCompanionIDRe.MatchString(id)
+}
+
 // StopConfirmsGone applies only to session.stop. A pre-code node can prove
 // absence by naming the exact legacy pane it refused. The same wording for a
 // companion id is ambiguous because several panes can share the conversation.
@@ -234,6 +280,117 @@ func StopConfirmsGone(err error, id string, legacyPane func(string) bool) bool {
 	var re *rpc.Error
 	return errors.As(err, &re) && (re.Code == proto.CodeNotFound ||
 		re.Code == "" && re.Message == fmt.Sprintf("invalid session id %q", id) && legacyPane(id))
+}
+
+// RuntimeOwned reports whether a runtime, not a terminal or the assistant, owns c's process. Its row's offline,
+// interrupted or archived status is the runtime's last report, which a disconnected runtime keeps listing while its
+// Agents run on, so only the runtime's confirmed close proves such a session stopped (#12475).
+func RuntimeOwned(c proto.Session) bool {
+	return c.SourceKind == proto.SourceRuntime && !c.Assistant && c.PaneID == ""
+}
+
+// AgentRowDone is the row test a continuation's stop uses: stopped (switchStopped) or archived decides for a row a terminal
+// or the assistant owns, but a runtime-owned row is never done on its cached words; only its runtime's close can say.
+// A handoff that does not stop the Agent (forHandoff false) keeps the cached words for every row.
+func AgentRowDone(stopped func(proto.Session) bool, forHandoff bool) func(proto.Session) bool {
+	return func(c proto.Session) bool { return !(forHandoff && RuntimeOwned(c)) && (c.Archived || stopped(c)) }
+}
+
+// HandoffPresenceRow is StopPresenceRowBy with AgentRowDone(stopped, forHandoff). A handoff (forHandoff) keeps a runtime
+// row live on any cached status, except when every row naming id would be done on its cached words and its node itself
+// confirms it lists none of their names (nodeUnlisted, asked only then, for each of SessionNames until one is listed or
+// unknown): such rows are the hub archive's alone, appended after the node's own (archivedSessions), so the node's
+// authoritative absence may settle the link (#12475). A node that lists the conversation under another of its names
+// (a primary id whose newer aliases dropped id) keeps it listed. Whatever a handoff answers for a row the list has, the
+// row carries every one of those names as aliases, including names only another matching row knows, so the stop
+// checks and holds them all (HeldNames, StopHeld).
+func HandoffPresenceRow(list []proto.Session, id string, stopped func(proto.Session) bool, forHandoff bool, nodeUnlisted func(name string) bool) (row proto.Session, done, listed bool) {
+	row, done, listed = StopPresenceRowBy(list, id, AgentRowDone(stopped, forHandoff))
+	if !forHandoff || !listed {
+		return row, done, listed
+	}
+	names := SortedSessionNames(list, id)
+	row.SetAliases(slices.DeleteFunc(slices.Clone(names), func(n string) bool { return n == row.SessionID }))
+	if done {
+		return row, done, listed
+	}
+	if _, cachedDone, _ := StopPresenceRowBy(list, id, AgentRowDone(stopped, false)); !cachedDone ||
+		slices.ContainsFunc(names, func(n string) bool { return !nodeUnlisted(n) }) {
+		return row, done, listed
+	}
+	return row, false, false
+}
+
+// SortedSessionNames is SessionNames in a fixed order: id first, then the others sorted.
+func SortedSessionNames(list []proto.Session, id string) []string {
+	names := slices.Sorted(maps.Keys(SessionNames(list, id)))
+	return append([]string{id}, slices.DeleteFunc(names, func(n string) bool { return n == id })...)
+}
+
+// ErrAgentChangedHands refuses to stop a predecessor whose session another open to-do owns now, or whose link its own
+// to-do no longer has: the session list was read without the to-do locks, so a link may have moved it meanwhile.
+var ErrAgentChangedHands = errors.New("the Agent changed hands while it was being looked up; nothing was stopped")
+
+// StopHeld stops a continuation's predecessor under a hold on its links. With writing (the to-do book's write lock) held it
+// checks that linked (todoID's link is still current) holds and that owner, the open to-do of each of names, is todoID
+// or none, then takes fence over every name (the close fence: links by hand wait for it and automatic ones skip it) and
+// lets writing go, so no link can rebind the Agent between the check and the node's answer to stop (#12475). names are
+// HeldNames: a link to a pane's own id releases only rows of that exact id, so an alias's owner must be checked too.
+func StopHeld(writing sync.Locker, todoID string, names []string, linked func() bool, owner func(string) string,
+	fence func([]string) (release func()), stop func() error) error {
+	writing.Lock()
+	if !linked() || slices.ContainsFunc(names, func(id string) bool { o := owner(id); return o != "" && o != todoID }) {
+		writing.Unlock()
+		return ErrAgentChangedHands
+	}
+	release := fence(names)
+	writing.Unlock()
+	defer release()
+	return stop()
+}
+
+// HeldNames are the session ids a stop of the link id through row target can reach: id, the row's own id (the stop's
+// target) and the row's aliases, each once and none empty.
+func HeldNames(id string, target proto.Session) []string {
+	names := []string{}
+	for _, n := range append([]string{id, target.SessionID}, target.Aliases()...) {
+		if n != "" && !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+// SessionKeys are the (machine, session) keys of ids on machine, as the close fence takes them.
+func SessionKeys(machine string, ids []string) [][2]string {
+	keys := make([][2]string, 0, len(ids))
+	for _, id := range ids {
+		keys = append(keys, [2]string{machine, id})
+	}
+	return keys
+}
+
+// ErrStopUnconfirmed is a node answer to session.close or session.stop without its receipt: no error, but no
+// confirmation that the Agent stopped either. A handoff keeps the predecessor linked and may be retried.
+var ErrStopUnconfirmed = errors.New("the computer did not confirm that the Agent stopped")
+
+// stopReceipt is the node's answer to session.close (ok) and session.stop (stopped, false when it had already stopped).
+type stopReceipt struct {
+	OK      bool  `json:"ok"`
+	Stopped *bool `json:"stopped"`
+}
+
+// callConfirmed calls method and requires its receipt: ok for session.close, a stopped answer for any stop method.
+func callConfirmed(ctx context.Context, machineID, method, closeMethod, targetID string,
+	call func(context.Context, string, string, any, any) error) error {
+	var r stopReceipt
+	if err := call(ctx, machineID, method, map[string]any{"session_id": targetID}, &r); err != nil {
+		return err
+	}
+	if method == closeMethod && !r.OK || method != closeMethod && r.Stopped == nil {
+		return ErrStopUnconfirmed
+	}
+	return nil
 }
 
 // RuntimeCanInterruptOnly reports whether c is a non-terminal runtime session without session.close
@@ -274,21 +431,25 @@ func StopContinuedAgent(
 	defer cancel()
 	switch {
 	case listErr == nil && canClose(sess):
-		return call(cctx, machineID, closeMethod, map[string]any{"session_id": targetID}, nil)
+		return callConfirmed(cctx, machineID, closeMethod, closeMethod, targetID, call)
 	case listed && RuntimeCanInterruptOnly(sess):
+		if sess.Status == proto.StatusOffline {
+			// The runtime's last report: it cannot be reached to say whether its Agent still runs.
+			return fmt.Errorf("its runtime is offline: %w", ErrStopUnconfirmed)
+		}
 		if !RuntimeSessionBusy(sess) {
 			return nil
 		}
 		return call(cctx, machineID, "session.interrupt", map[string]any{"session_id": targetID}, nil)
 	default:
-		err := call(cctx, machineID, stopMethod, map[string]any{"session_id": targetID}, nil)
+		err := callConfirmed(cctx, machineID, stopMethod, closeMethod, targetID, call)
 		canFallbackClose := listErr == nil &&
 			!sess.Assistant &&
 			sess.PaneID == "" &&
 			!(listed && UncontrollableIdleSession(sess)) &&
 			(sess.Capabilities == nil || (!sess.Capabilities.Terminal && (sess.Capabilities.Close == nil || *sess.Capabilities.Close)))
 		if canFallbackClose && IsNoTerminalStopError(err) {
-			return call(cctx, machineID, closeMethod, map[string]any{"session_id": targetID}, nil)
+			return callConfirmed(cctx, machineID, closeMethod, closeMethod, targetID, call)
 		}
 		return err
 	}
@@ -381,35 +542,100 @@ func DirectoryProbeStatus(status string, err error) string {
 	return status
 }
 
+// ContinuedStopState is a point-in-time snapshot of one predecessor session read before and
+// after an execution-state stop probe during a continuation handoff.
+type ContinuedStopState struct {
+	session   proto.Session
+	hasSess   bool
+	liveRow   proto.Session
+	isStopped bool
+	listed    bool
+	queued    int
+	listErr   error
+}
+
+// ReadContinuedStopState builds a ContinuedStopState snapshot from the caller's live session,
+// presence-list, and queue readers, including any queued work on a live alias row.
+func ReadContinuedStopState(
+	ctx context.Context,
+	machineID, sessionID string,
+	decorated func(string, string) (proto.Session, bool),
+	session func(context.Context, string, string) (proto.Session, bool),
+	presence func(context.Context) (proto.Session, bool, bool, error),
+	queuedFor func(string) int,
+) ContinuedStopState {
+	var st ContinuedStopState
+	if decorated != nil {
+		if r, ok := decorated(machineID, sessionID); ok {
+			st.session, st.hasSess = r, true
+		}
+	}
+	if !st.hasSess && session != nil {
+		if r, ok := session(ctx, machineID, sessionID); ok {
+			st.session, st.hasSess = r, true
+		}
+	}
+	st.liveRow, st.isStopped, st.listed, st.listErr = presence(ctx)
+	if queuedFor != nil {
+		st.queued = queuedFor(sessionID)
+		if st.listed && st.liveRow.SessionID != "" && st.liveRow.SessionID != sessionID {
+			st.queued += queuedFor(st.liveRow.SessionID)
+		}
+	}
+	return st
+}
+
+func sessionCleanForStopProof(sess proto.Session, queued int, unresolvedApproval func(proto.Session) bool) bool {
+	return queued == 0 &&
+		!RuntimeSessionBusy(sess) &&
+		!SessionPendingWorkVeto(sess) &&
+		!SessionSettleVeto(sess, time.Time{}) &&
+		!sess.BackgroundWaiting &&
+		!sess.AwaitsReply &&
+		!unresolvedApproval(sess) &&
+		sess.Loop == nil
+}
+
 // StopContinuedTaskAgent checks and stops one active predecessor agent on todoID during a
 // continuation handoff. It returns an error when the agent's state is unknown, blocked by an
 // unresolved approval, or refused by the node while still live.
 func StopContinuedTaskAgent(
 	ctx context.Context,
 	todoID, machineID, sessionID string,
-	isCompanion, timedOut bool,
-	sess proto.Session, hasSess bool,
-	liveRow proto.Session, isStopped, listed bool, listErr error,
+	isCompanion, timedOut, cancelled bool,
+	readState func(context.Context) ContinuedStopState,
 	unresolvedApproval func(proto.Session) bool,
 	unresolvedErr func() error,
 	stateUnknownErr func(error) error,
 	call func(context.Context, string, string, any, any) error,
+	fresh func(string) bool,
+	epoch func(string) (uint64, time.Time),
 	probeMissing func(context.Context) bool,
 	endCards func(),
-	stopAgent func(proto.Session) error,
+	stopAgent func(proto.Session, bool, error) error,
 	stopErrGone func(error) bool,
 	logf func(string, ...any),
 ) error {
-	if listErr != nil {
-		return stateUnknownErr(listErr)
+	var initGen uint64
+	var initConn time.Time
+	if epoch != nil {
+		initGen, initConn = epoch(machineID)
 	}
-	if !hasSess {
-		if listed {
-			sess = liveRow
-		} else {
-			sess = proto.Session{MachineID: machineID, SessionID: sessionID}
+	st := readState(ctx)
+	if st.listErr != nil {
+		return stateUnknownErr(st.listErr)
+	}
+	normalize := func(s ContinuedStopState) proto.Session {
+		if s.hasSess {
+			return s.session
 		}
+		if s.listed {
+			return s.liveRow
+		}
+		return proto.Session{MachineID: machineID, SessionID: sessionID}
 	}
+	sess := normalize(st)
+	liveRow, isStopped, listed, listErr := st.liveRow, st.isStopped, st.listed, st.listErr
 	if unresolvedApproval(sess) || (listed && unresolvedApproval(liveRow)) {
 		return unresolvedErr()
 	}
@@ -418,30 +644,75 @@ func StopContinuedTaskAgent(
 	}
 	liveListed := listed && !isStopped
 	confirmedMissing := false
+	skipUnlistedSettle := false
 	if !isStopped && !listed {
-		var info struct {
-			SessionID string          `json:"session_id"`
-			StopCause proto.StopCause `json:"stop_cause"`
+		canProbeStopped := cancelled && !isCompanion &&
+			sessionCleanForStopProof(sess, st.queued, unresolvedApproval)
+		if canProbeStopped && fresh != nil && epoch != nil {
+			probeGen, probeConn := epoch(machineID)
+			if probeGen == initGen && probeConn.Equal(initConn) {
+				if _, confirmed := ProbeSessionStop(ctx, machineID, sessionID, call, fresh, epoch); confirmed {
+					// ObserveIdle only covers the probe RPC itself. Re-verify publication epoch,
+					// freshness, latest session list (including aliases), queue, pending work, and
+					// approvals on the current connection before ending cards or releasing.
+					afterGen, afterConn := epoch(machineID)
+					if !fresh(machineID) {
+						return stateUnknownErr(nil)
+					}
+					re := readState(ctx)
+					if re.listErr != nil {
+						return stateUnknownErr(re.listErr)
+					}
+					reSess := normalize(re)
+					if unresolvedApproval(reSess) || (re.listed && unresolvedApproval(re.liveRow)) {
+						return unresolvedErr()
+					}
+					finalGen, finalConn := epoch(machineID)
+					if !fresh(machineID) {
+						return stateUnknownErr(nil)
+					}
+					sameEpoch := afterGen == probeGen && afterConn.Equal(probeConn) &&
+						finalGen == probeGen && finalConn.Equal(probeConn)
+					reLive := re.listed && !re.isStopped
+					reClean := sessionCleanForStopProof(reSess, re.queued, unresolvedApproval) &&
+						(!re.listed || sessionCleanForStopProof(re.liveRow, re.queued, unresolvedApproval))
+					if sameEpoch && !reLive && reClean {
+						endCards()
+						isStopped = true
+					} else {
+						sess = reSess
+						liveRow, listed, listErr = re.liveRow, re.listed, re.listErr
+						liveListed = reLive || (re.listed && !reClean)
+						skipUnlistedSettle = true
+					}
+				}
+			}
 		}
-		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := call(cctx, machineID, "session.info", map[string]any{"session_id": sessionID}, &info)
-		cancel()
-		confirmedMissing = SessionConfirmedMissing(err)
-		timeoutStopped := err == nil && info.SessionID == sessionID && info.StopCause == proto.StopTimeout &&
-			timedOut && !RuntimeSessionBusy(sess) && !unresolvedApproval(sess) && sess.Loop == nil
-		if confirmedMissing || timeoutStopped {
-			endCards()
-			isStopped = true
-		} else if !probeMissing(ctx) {
-			return stateUnknownErr(nil)
+		if !isStopped && !listed && !skipUnlistedSettle {
+			var info struct {
+				SessionID string          `json:"session_id"`
+				StopCause proto.StopCause `json:"stop_cause"`
+			}
+			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := call(cctx, machineID, "session.info", map[string]any{"session_id": sessionID}, &info)
+			cancel()
+			confirmedMissing = SessionConfirmedMissing(err)
+			timeoutStopped := err == nil && info.SessionID == sessionID && info.StopCause == proto.StopTimeout &&
+				timedOut && !RuntimeSessionBusy(sess) && !unresolvedApproval(sess) && sess.Loop == nil
+			if confirmedMissing || timeoutStopped {
+				endCards()
+				isStopped = true
+			} else if !probeMissing(ctx) {
+				return stateUnknownErr(nil)
+			}
 		}
 	}
 	if (!isStopped || isCompanion) && !confirmedMissing {
 		target := sess
-		if listed {
+		if listed || liveRow.SessionID != "" { // unlisted, a row only HandoffPresenceRow keeps: every name the list knows
 			target = liveRow
 		}
-		err := stopAgent(target)
+		err := stopAgent(target, listed, listErr)
 		switch {
 		case err == nil:
 			endCards()

@@ -13,6 +13,10 @@ checks consistent with its normal sessions when the node's SSH login shell has d
 The node passes the existing check prompt and a temporary workspace, removes that workspace afterward, and preserves
 runtime errors. Shell launchers, managed launchers and older runtimes keep their existing shell-based checks.
 
+When the devices manager's check context ends, it sends `rpc.cancel` for that request to the node. The node
+forwards cancellation to the runtime so it can stop the probe and clean up without waiting for its own
+deadline. A check can make a model request, so it still uses the ordinary device call route (#48971).
+
 - It reuses "Test availability" (`docs/integrations/launchers.md`): the node's `launchers.check` runs `claude -p … --max-turns 1` / `codex exec` once in an empty directory, with a 90-second timeout, spending a few tokens.
 - **The check leaves nothing behind** (#2959): it runs with `--no-session-persistence` (Codex: `--ephemeral`), and removes the empty projects directory Claude Code keeps for its temp directory even so; a CLI without the flag is retried without it. A check a hundred times a day used to leave that many transcripts, filling the 80 newest offline sessions the session list keeps and pushing the user's Agents out of it. The list also skips the check's transcripts on its own — its temp directory is gone, which is what tells them from the user's own work in a directory with a similar name (an older node's name included) — and only sessions it lists count toward the 80: one in a blocked directory or a wordless probe no longer takes a slot.
 - **Interactive-readiness pre-check for Claude** (#2018): before spending that request, the node reads `hasCompletedOnboarding` from Claude Code's global config (`.claude.json`, located by Claude Code's own rule, including a `CLAUDE_CONFIG_DIR` the login shell exports).
@@ -264,6 +268,8 @@ set `default` if you want it to wait for your approval at every step. Member hub
 - A state change broadcasts a `launcher_health` event (`{type, record}`, only to connected clients, not a push).
   The "decisions / blocked / progress" board reads `state=blocked` records, or subscribes to this event, to list what is blocked.
 
+`state=failing` and `state=blocked` filter the raw health state, so an Antigravity model-scoped quota record remains available to quota/model views. Whole-machine `failing_launchers` summaries and Web channel-alert counts exclude a channel only when every active protocol endpoint carries its own concrete `model:<id>` entry in `endpoints[].limit_models`. A parent `limit_models` list is not inherited by another failing protocol endpoint; a missing/empty endpoint list, a blank `model:` prefix, or a separate auth/timeout failure keeps the channel in whole-channel alerts. This does not change the raw wire filter.
+
 ## In the App
 
 Decided with the user (2026-11-11): the two model lists offer only what works now, so a launcher whose latest check failed is not listed at all (#4437). Earlier (#1643) the clients grayed out a `blocked` launcher with the reason and kept it selectable.
@@ -387,12 +393,21 @@ as automatic, while an explicitly configured cap remains a hard line. Machine pl
 resolved estimate as `free_slots` in `headroom`; the legacy ratio used by other placement previews is not published as
 `free_slots`. Dispatch capacity can use the same fleet headroom while dynamic slots are on.
 
-`spill` is `off` (the default) or `on_refusal`; `proactive` is reserved and rejected. Spill has no effect unless
-`dynamic_slots` is `on`. On refusal, the existing immediate alternative-placement path may move only work that is
-otherwise allowed to move: explicit `flexible` tasks and non-local tasks whose stored `machine_policy` is omitted.
-Explicit `fixed`, local-bound, Space, prepared and other pinned work never spills. On the spill-only path, a task that
-named a dedicated source computer is not moved to an ordinary computer; ordinary explicit-flexible rerouting keeps its
-existing rules. Dedicated target isolation, `require_hub`, OS/capability, launcher, runtime-pool and directory checks still run.
+`spill` is `off` (the default), `on_refusal` or `proactive`. Spill has no effect unless `dynamic_slots` is `on`.
+`on_refusal` keeps the existing behavior: the immediate alternative-placement path starts only after the named computer
+refuses the task. `proactive` also compares the named computer's dynamic free slots before that first claim and may move
+work when the best fully compatible alternative has at least two more free slots; it uses the same candidate ordering,
+workload budget, recent-start reservations and health facts as admission. If no sufficiently better alternative can be
+claimed, the original computer still gets its normal admission attempt, and refusal fallback remains available.
+
+Both spill modes move only work that is otherwise allowed to move: explicit `flexible` tasks and non-local tasks whose
+stored `machine_policy` is omitted. Explicit `fixed`, an explicitly named target normalized to fixed, local `existing`
+workspaces, in-pane/remedying sessions, Space, backend/container, prepared and already created/reused workspaces never
+spill. On either spill path, a task that named a dedicated source computer is not moved to an ordinary computer; ordinary
+explicit-flexible rerouting keeps its existing rules. Candidate-machine lists, `require_hub`, OS/capability and manifest
+constraints, dedicated target isolation, launcher presence and health, runtime pools, resource locks, scheduler verdicts
+and directory/repository checks still run before a proactive move. Read-only and other launch-constrained work must also
+resolve successfully on the alternative.
 
 The persistence detail matters for older plans: plans saved before the omitted-policy distinction was introduced have
 `machine_policy: "fixed"` and therefore stay on their named machine under `on_refusal`. New non-local plans may store
@@ -554,11 +569,31 @@ machine). Task and session IDs link the decision to the work, including starts w
 current decision for the card and receipt.
 
 A refused plan task waits in the admission queue (`server/internal/assistant/task_queue.go`). Its card shows the
-reason, and the hub retries after 90 seconds on the next sweep. The stored queue survives a hub restart. Each retry
-rechecks flexible alternatives through ordinary placement. After two consecutive memory, swap or load refusals for
-a pinned task with a healthy recommended computer, the task's supervisor receives one notice for that wait with the
-reason and recommendation. The queue keeps retrying. After 10 refusals or 30 minutes the start fails with the last
-reason. A refused `agent_start` tool call is answered immediately.
+reason, and the hub retries after 90 seconds on the next sweep; a line that passes pulls the retry forward early. The
+stored queue survives a hub restart, and every retry still runs the atomic admission gate. Each retry rechecks flexible
+alternatives through ordinary placement. After two consecutive memory, swap or load refusals for a pinned task with a
+healthy recommended computer, the task's supervisor receives one notice for that wait with the reason and
+recommendation.
+
+Capacity lines are temporary "the computer is full" conditions: load, memory (including reserve, host and total), swap,
+a known low-disk reading, slots, process counts, direction concurrency, the launcher-group pool and a held resource
+lock. A wait on one of these lines has no attempt or time cap: it keeps retrying and starts automatically once room
+frees. When the reason changes from a capacity line to another kind of line, the attempt count and wait clock start
+again from that change, as for a full launcher group. Unknown-state lines keep the ordinary bound: stale or missing
+metrics, missing cores, ambiguous memory, an unreadable disk reading, or an unreachable computer. After 10 refusals or
+30 minutes on such a line the start fails with the last reason. When an uncapped capacity wait reaches 30 minutes, the
+supervisor receives one `admission_wait` signal explaining that the task is still queued with its reason; this covers
+pinned, reroutable and automatic-placement tasks, and the signal's fingerprint is the plan plus the queue stretch
+start, so later sweeps and a hub restart do not repeat it. A refused `agent_start` tool call is answered immediately.
+
+A task with no named computer waits for automatic placement (`pending_placement`). The built-in and opt-in slow-candidate
+paths classify the same recorded candidate reasons: if a candidate passed the local hard constraints and its only
+recorded blockers are capacity lines, the wait has no 30-minute deadline and keeps its 30-second retry cadence; if no
+computer can satisfy the hard constraints (OS, capabilities, workspace, launcher present and usable) or the selection
+is unreachable/unknown, the existing 30-minute bound still fails the start. The classification is stored with the
+placement wait so a restart resumes it. If a capacity wait turns into an unknown or hard-miss reading, the placement
+clock and attempt count restart from that fallback write, exactly as the admission queue does; a later capacity-only
+reading is treated as a new capacity stretch.
 
 A start that a runtime refuses because it has no room right now waits in the same queue (#23413,
 `server/internal/assistant/runtime_busy_queue.go`). These are the Antigravity companion's `agy_pool_full` (its shared
@@ -598,8 +633,9 @@ belongs to at most one group:
   other launchers, the assistant's own conversations and Agents started directly with `agent_start` are not counted.
 - **When full**: a plan task on a group launcher waits in the admission queue with "Launcher group … already has N tasks running, at its limit
   of M", with no attempt or time limit, and starts on a later retry once a task of the group stops working. The group is checked before the
-  machine lines, so a flexible task is not moved and no other computer is recommended. If another line refuses it later, that line's 10
-  attempts and 30 minutes count from then. `agent_start` on a group launcher is refused at once with the same reason.
+  machine lines, so a flexible task is not moved and no other computer is recommended. If another line refuses it later,
+  its bounds count from then: a capacity line waits without a cap, while an unknown-state line keeps the 10 attempts and
+  30 minutes. `agent_start` on a group launcher is refused at once with the same reason.
 - **Change it** like the other lines: `persona_settings` reads and sets `assistant.admission` with the phone approval card; the next start
   uses the new groups.
 - **Usage in scheduled rounds**: when the orchestration policy is `autonomous`, the `<persona-work-queue>` block of a
@@ -648,6 +684,29 @@ When the manager releases a task, it checks the saved to-do while committing a l
 cancelled, or already linked task leaves the queue. If a restart or disconnect leaves the launch outcome unknown, the card asks the
 owner to check the computer and Persona does not replay the launch automatically.
 
+#### Bind an extension usage source
+
+`quota_pool.source` also takes a direct usage source that an installed extension contributes
+(`docs/extensions/extensions.md`, "Usage extensions"). Its ID is `extension:<extension>/<contribution>`: the
+extension's manifest `id` and the `id` of its `usage` item with `direct: true`. Each part has 1 to 32 characters from
+`a-z`, `0-9`, `_` and `-`, starting with a letter or digit.
+
+```json
+{"quota_pool": {"source": "extension:example-usage/team_pool", "provider": "claude"}}
+```
+
+`provider` is `claude`, `codex`, `antigravity` or `auto` (the launcher's own provider), and must match the provider the
+extension reports for the accounts. A channel's `quota` takes the same source and provider. Any other source with `:`, `/` or a
+space is refused.
+
+An extension source has no account list, so the 30-minute wait above does not apply to it: that wait
+supports `relay` sources only. Its accounts' windows feed the check before every plan task start instead
+(`docs/assistant/model-profiles.md`, "Plan task dispatch"). When every account of the provider has a fresh window at 100% use with
+a known reset, the task stays unstarted and reports the earliest recovery. It can start when any account has room, has no
+usable reading, or has an out-of-date one: more than 6 hours old, including one over 3 days old that the usage bars no
+longer list, or from a source whose last read failed. A launcher with no binding does not
+read the source, unless it uses the same gateway address as a bound one.
+
 ## Not done
 
 - An Agent that starts but fails on its first turn (the gateway rejecting the model name; `session.start` succeeded) is not recorded from the session; periodic checks find it. Only a usage limit with a known reset is recorded from the session.
@@ -660,13 +719,13 @@ Assistant model selection keeps subscription-exhausted launchers visible but uns
 
 An Antigravity quota failure is evidence about the answering model, not every model on that launcher. Health keeps exact model IDs as `model:<id>` limit keys, preserves each known reset, and never guesses shared tier membership. An older error without a model does not disable the entire Antigravity launcher. Estimated reset timestamps are display metadata only; neither passing that time nor a future estimate determines availability. Authentication and other launcher failures retain their existing behavior.
 
-The model-list response optionally supplies `unavailable_models` (model ID to reset timestamp, or null if unknown). Only those rows are disabled; the launcher and other models remain selectable, and dispatch health folding (`ExecDecl.foldDispatchHealth`) leaves the launcher usable for unaffected models. The same evidence guards model admission. A successful probe or settled idle reply corrects its answering model (and any cached catalog alias of the same model row); it does not erase another model's known quota. Periodic recovery probes request the failed model explicitly. Explicit task starts and main-chat sends that hit an active Antigravity per-model limit run one single-flight, model-targeted on-demand probe (`Component.ModelQuotaUnavailableNow`, #38518) once that model's evidence is at least 30 seconds (`HealthRecheckThrottle`) old, sharing the same 30-second throttle per `(machine, launcher, model)` so concurrent starts coalesce into one probe; a passing probe clears the model and admits the start, a renewed quota failure keeps the block and advances that model's cooldown, and a transient non-quota error keeps the cached block. Sidebar quota defaults and collection are unchanged.
+The model-list response optionally supplies `unavailable_models` (model ID to reset timestamp, or null if unknown). Only those rows are disabled; the launcher and other models remain selectable, and dispatch health folding (`ExecDecl.foldDispatchHealth`) leaves the launcher usable for unaffected models. The same evidence guards model admission. A successful probe or settled idle reply corrects its answering model (and any cached catalog alias of the same model row); it does not erase another model's known quota. Periodic recovery probes request the failed model explicitly. A whole-channel **Test again** does not request a known model whose future reset is still being deferred. Before deferring for lack of a safe target, the hub makes one zero-model forced `launchers.list` read; if the current account scope changed, existing account-switch cleanup drops the old account's limits and the normal channel probe can recover immediately, even inside the ordinary launcher-list cache window. If the account is unchanged, a cached default or another model not covered by the quota evidence (including normalized window/alias variants) verifies the channel; with no safe cached candidate it sends no model check and returns the existing record without incrementing `fails` or changing `checked_at`, `limit_models`, or `limit_resets`. This is only probe selection: it never admits a start of the limited model. Explicit model-targeted probes and the separate quota refresh route still request the named model immediately. Explicit task starts and main-chat sends that hit an active Antigravity per-model limit run one single-flight, model-targeted on-demand probe (`Component.ModelQuotaUnavailableNow`, #38518) once that model's evidence is at least 30 seconds (`HealthRecheckThrottle`) old, sharing the same 30-second throttle per `(machine, launcher, model)` so concurrent starts coalesce into one probe; a passing probe clears the model and admits the start, a renewed quota failure keeps the block and advances that model's cooldown, and a transient non-quota error keeps the cached block. Sidebar quota defaults and collection are unchanged.
 
 ### Antigravity quota cooldown
 
-Each failed model has a persisted cooldown: 5 minutes after its first quota failure, then 10, 20 and at most 30 minutes after subsequent failed probes. General health rounds skip it during cooldown and probe the earliest due model after expiry, even when general scans are disabled. The loop wakes at an earlier model cooldown boundary instead of adding another general five-minute tick. Actual completion still requires the computer to be online and the probe to finish. A successful probe or actual settled reply immediately clears that model's failure and backoff, including before an estimated reset or during cooldown. Other models' successes do not postpone it. Explicit user-requested tests remain available during cooldown.
+Each failed model has a persisted cooldown: 5 minutes after its first quota failure, then 10, 20 and at most 30 minutes after subsequent failed probes when no future reset timestamp is known (or once a known reset has elapsed). When `limit_resets` (or `resets_at`) gives an explicit future reset within `HealthLimitMax` (8 days), periodic background health rounds defer probing that model until `reset + LimitContinueAfter` (1 minute after reset) rather than cold-starting `launchers.check` every 30 minutes. General health rounds probe the earliest due model after its retry boundary, even when general scans are disabled, and the loop wakes at an earlier boundary instead of adding another general five-minute tick. Actual completion still requires the computer to be online and the probe to finish. A successful probe or actual settled reply immediately clears that model's failure and backoff, including before an estimated reset or during cooldown. Other models' successes do not postpone it. Explicit user-requested tests (`POST /api/v1/launchers/health/check`, `POST /api/v1/launchers/health/quota/check`), on-demand probes (`ModelQuotaUnavailableNow`), node reconnect rechecks, account switches, and managed launcher setup changes remain immediate.
 
-`resets_at` and per-model reset hints are estimates only: they neither hold a model until that date nor restore it at that date. Even a failure with an already-passed estimate remains evidence until a real success corrects it. Older records without cooldown metadata begin from their recorded check time; reading an old failed session does not restart its cooldown.
+`resets_at` and per-model reset hints never clear a model on their own: even a failure with an already-passed reset remains blocked until a real successful probe or reply corrects it. Older records without cooldown metadata begin from their recorded check time; reading an old failed session does not restart its cooldown.
 
 A quota belongs to the account that used it up (#36260). The node folds the signed-in account into the native `agy` launcher's `quota_scope` (`server/internal/node/quota_scope.go`), so another OAuth account, or a switch between OAuth and a Gemini API key, changes the scope `launchers.list` reports. Each native Antigravity record remembers three things about the account:
 

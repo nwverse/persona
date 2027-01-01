@@ -1,5 +1,8 @@
 // The open conversation's row in the sidebar (#2283): marked for assistive tech, its own fill, its actions without hover.
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_ROW_DISPLAY } from "../lib/sidebar-display";
+import { showFullSidebar } from "../test/placed-entries";
+import { DEFAULT_SIDEBAR_CONVERSATIONS } from "./sidebar-placements";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { t } from "../i18n";
 import { Icon } from "../ui/icons";
@@ -11,9 +14,10 @@ import { setAgentDetails } from "../lib/context-usage";
 import { when } from "../lib/format";
 import { stateCount, stateName } from "../lib/state-labels";
 import type { RowHoverDetail } from "./SidebarRowHover";
+import { loadPages } from "../lib/lazy-page";
 import { AgentRow, PersonaRow, SessionRow } from "./shell/navigation/Sidebar";
 import { ROW_TITLE_MIN } from "./SidebarParts";
-import { InSidebarRoot, isSplitStagePath, unreadShown } from "./shell/navigation/SidebarRows";
+import { InSidebarRoot, isSplitStagePath, SidebarConversationsPlacementContext, unreadShown } from "./shell/navigation/SidebarRows";
 import { conversationMenuItems } from "./ConversationMenuItems";
 
 // the sidebar's modules read the colour scheme and this browser's settings when they load
@@ -351,6 +355,7 @@ describe("a personal agent's row", () => {
 });
 
 describe("a bot's row (#41197)", () => {
+  beforeAll(loadPages); // what only bots draw is a chunk of its own (agents/paged-list.ts BotRow)
   const s: AgentSession = {
     id: "bot_orca-1:endpoint", source: "bot_orca-1", sessionKey: "endpoint", provider: "bot", title: "Research bot", canSend: true, unreadCount: 0,
     rankTimeMs: Date.now() - 5 * 60_000, previewText: "The nightly build is green.",
@@ -618,18 +623,23 @@ describe("isSplitStagePath", () => {
 
 describe("SessionRow scheduled-task origin fallback (#25038)", () => {
   it("draws the Scheduled origin mark from taskChats or background when a hub omits origin", () => {
+    showFullSidebar();
+    const withMarks = { ...DEFAULT_SIDEBAR_CONVERSATIONS, rowDisplay: { ...DEFAULT_ROW_DISPLAY, originMark: true } };
+    const draw = (row: React.ReactElement) => renderToStaticMarkup(
+      <SidebarConversationsPlacementContext.Provider value={withMarks}>{row}</SidebarConversationsPlacementContext.Provider>,
+    );
     const taskChats = buildTaskChatFallback([{ id: "t1", title: "Morning Brief", run_session_id: "s1" }], [], "main");
     const conv: Session = { ...session, assistant: true, session_id: "s1", origin: undefined };
-    const plain = renderToStaticMarkup(<SessionRow {...rowProps} s={conv} showState={false} active={false} />);
+    const plain = draw(<SessionRow {...rowProps} s={conv} showState={false} active={false} />);
     expect(plain).not.toContain("data-origin-mark");
 
-    const fromTask = renderToStaticMarkup(<SessionRow {...rowProps} s={conv} showState={false} active={false} taskChats={taskChats} />);
+    const fromTask = draw(<SessionRow {...rowProps} s={conv} showState={false} active={false} taskChats={taskChats} />);
     expect(fromTask).toContain('data-origin-mark="task"');
 
-    const fromBg = renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...conv, session_id: "bg" }} showState={false} active={false} background="bg" />);
+    const fromBg = draw(<SessionRow {...rowProps} s={{ ...conv, session_id: "bg" }} showState={false} active={false} background="bg" />);
     expect(fromBg).toContain('data-origin-mark="task"');
 
-    const explicitUser = renderToStaticMarkup(<SessionRow {...rowProps} s={{ ...conv, origin: "user" }} showState={false} active={false} taskChats={taskChats} />);
+    const explicitUser = draw(<SessionRow {...rowProps} s={{ ...conv, origin: "user" }} showState={false} active={false} taskChats={taskChats} />);
     expect(explicitUser).not.toContain("data-origin-mark");
   });
 });

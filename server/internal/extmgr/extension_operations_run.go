@@ -1,6 +1,7 @@
 package extmgr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,22 +37,19 @@ func (h *Manager) settle(ctx context.Context, op *extOp, p *extension.Extension,
 }
 
 // waitStarted waits until extension id runs (or needs nothing to: no program, started by its first call, switched
-// off, waiting for its settings). An upgrade that does not come up is rolled back by watchUpgrade: that is the
-// failure then.
+// off, waiting for its settings). One whose program could not even be created has failed. An upgrade whose program
+// does not come up is rolled back by watchUpgrade: that is the failure then.
 func (h *Manager) waitStarted(ctx context.Context, id string, upgrade bool, op *extOp) error {
-	ps := h.extensions
-	hp := ps.get(id)
+	hp := h.extensions.get(id)
 	if hp == nil || hp.proc == nil {
+		if hp != nil && (hp.status == host.StateError || hp.status == extensionIncompatible) {
+			return i18n.Err("hub-extension_operations.start_failed", i18n.Args{"name": h.snapshot(op).Name, "why": cmp.Or[any](hp.err, hp.status)})
+		}
 		return nil
 	}
 	wait := host.ReadyWithin + 5*time.Second
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	opMeta := func() (name, version, from string) {
-		ps.ops.mu.Lock()
-		defer ps.ops.mu.Unlock()
-		return op.v.Name, op.v.Version, op.v.From
-	}
 	for {
 		// Subscribe before inspecting Status so a transition between Status and select cannot be missed.
 		changes := hp.proc.Changes()
@@ -60,16 +58,15 @@ func (h *Manager) waitStarted(ctx context.Context, id string, upgrade bool, op *
 		case host.StateRunning, host.StateStopped:
 			return nil
 		case host.StateError:
-			name, version, from := opMeta()
+			v := h.snapshot(op)
 			if upgrade {
-				return localizedKind(errRolledBack, "hub-extension_operations.rolled_back", i18n.Args{"name": name, "to": version, "from": from, "why": why})
+				return localizedKind(errRolledBack, "hub-extension_operations.rolled_back", i18n.Args{"name": v.Name, "to": v.Version, "from": v.From, "why": why})
 			}
-			return i18n.Err("hub-extension_operations.start_failed", i18n.Args{"name": name, "why": why})
+			return i18n.Err("hub-extension_operations.start_failed", i18n.Args{"name": v.Name, "why": why})
 		}
 		select {
 		case <-ctx.Done():
-			name, _, _ := opMeta()
-			return i18n.Err("hub-extension_operations.start_timeout", i18n.Args{"name": name, "seconds": int(wait / time.Second)})
+			return i18n.Err("hub-extension_operations.start_timeout", i18n.Args{"name": h.snapshot(op).Name, "seconds": int(wait / time.Second)})
 		case <-changes:
 		}
 	}
@@ -147,11 +144,18 @@ func (h *Manager) launch(ctx context.Context, job previewJob, from *extOp, async
 		}
 		if from != nil {
 			op.consented, op.consentedBundle = from.consented, maps.Clone(from.consentedBundle)
+			op.consentedSettings = from.consentedSettings
 		}
 	})
 	do := func() (*extension.Preview, error) {
 		defer cancel(nil)
 		pv, err := job.run(extension.WithProgress(ctx, h.progress(op)))
+		if err == nil && from != nil && pv.NeedsStorageChoice() {
+			for _, member := range append([]*extension.Preview{pv}, pv.Bundle...) {
+				h.extensions.reg.Discard(member.ID)
+			}
+			err = extension.ErrStorageChoiceRequired
+		}
 		if err != nil {
 			if !async && asked.Err() != nil && errors.Is(err, context.Canceled) && !errors.Is(context.Cause(ctx), extension.ErrUserCanceled) {
 				// The app stopped waiting (a phone's request timed out on a slow download, #3692): its package
@@ -196,7 +200,9 @@ func (h *Manager) installOp(ctx context.Context, op *extOp, upgrade, previewID, 
 	pv := reg.PreviewOf(previewID)
 	if pv != nil && pv.RenameFrom != "" {
 		if upgrade != "" && upgrade != pv.Manifest.ID && reg.CanonicalID(upgrade) != pv.RenameFrom {
-			return nil, i18n.Err("extension-identity.invalid")
+			err := i18n.Err("extension-identity.invalid")
+			h.opFail(op, err)
+			return nil, err
 		}
 		upgrade = pv.RenameFrom
 	}

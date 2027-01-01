@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"slices"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"os"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -451,7 +454,7 @@ func TestUserCompletionWinsLateSupervisorAcceptance(t *testing.T) {
 		t.Fatalf("PATCH %d, review closed %v: %v", status, closed, reviewErr)
 	}
 	reloadTodos(t, e.s)
-	e.s.taskWorking(ctx, "box", "s1", startRow{})
+	e.s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	stored, err := g.DB.GetTodo(ctx, todo.ID)
 	got := todoNow(e.s, todo.ID)
 	if err != nil || stored.DoneAt == nil || stored.DoneBy != "" || got.DoneAt == nil || got.DoneBy != "" {
@@ -598,7 +601,7 @@ func TestTodoDecisionsNeedTheStore(t *testing.T) {
 // becomes a decision, once; cards of agents on no todo, permissions and dismissed cards write nothing.
 func TestCardAnswerRecordsDecision(t *testing.T) {
 	e := newTodoEnv(t, todoTestDB(t))
-	e.f.setSessions("box", proto.Session{SessionID: "s1", Title: "迁移 Agent"})
+	e.f.setSessions("box", proto.Session{SessionID: "s1", Title: "Migration Agent"})
 	todoID := e.create("天气 App 发 1.3 版").ID
 	e.must("PUT", "/api/v1/todos/"+todoID+"/agents/box/s1", "")
 	questions := []proto.Question{
@@ -636,8 +639,8 @@ func TestCardAnswerRecordsDecision(t *testing.T) {
 		t.Fatalf("after a second report: %+v", again)
 	}
 	// Handed to an agent: the decisions go first (the hub's TestHandoffCarriesDecisions has the whole text).
-	if res, _ := e.s.TodoHandoff(context.Background(), TodoHandoff{TodoID: todoID, Text: "发版"}); !strings.Contains(res.Text, "在「迁移 Agent」的提问里答的") ||
-		!strings.Contains(res.Text, "用哪个迁移号？") || !strings.HasSuffix(res.Text, "\n\n发版") {
+	if res, _ := e.s.TodoHandoff(context.Background(), TodoHandoff{TodoID: todoID, Text: "Ship"}); !strings.Contains(res.Text, "the user's answer to a question from “Migration Agent”") ||
+		!strings.Contains(res.Text, questions[0].Question) || !strings.HasSuffix(res.Text, "\n\nShip") {
 		t.Fatalf("handoff = %q", res.Text)
 	}
 }
@@ -694,7 +697,7 @@ func TestAgentReadsAndNotesDecisions(t *testing.T) {
 		!strings.Contains(res.Content[0].Text, `"by":"user"`) {
 		t.Fatalf("read again: %+v", res)
 	}
-	if h, _ := e.s.TodoHandoff(ctx, TodoHandoff{TodoID: todoID, Text: "发版"}); !strings.Contains(h.Text, "Agent 干活时记的，不是用户定的") {
+	if h, _ := e.s.TodoHandoff(ctx, TodoHandoff{TodoID: todoID, Text: "Ship"}); !strings.Contains(h.Text, "recorded by the Agent during the work, not decided by the user") {
 		t.Fatalf("handoff = %q", h.Text)
 	}
 
@@ -900,9 +903,7 @@ func TestDelayedDoneCreationStoreKeepsManualChoice(t *testing.T) {
 		t.Fatalf("memory overrode the later manual choice: %+v", got.Agents)
 	}
 	rows, err := database.ListAllTodoAgents(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	for _, row := range rows {
 		if row.MachineID == "box" && row.SessionID == "s_choice" && (row.TodoID != "t_hand" || row.ReleasedAt != nil) {
 			t.Fatalf("database membership = %+v", row)
@@ -926,10 +927,16 @@ func TestColdTodoProgressView(t *testing.T) {
 	old := time.Now().UTC().Add(-8 * 24 * time.Hour)
 	seedTodos(t, st, db.TodoRow{ID: "history", Title: "Finished", CreatedAt: old, UpdatedAt: old, DoneAt: &old})
 	mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "history", Supervisor: "owner", UpdatedAt: old}))
+	// The open agent link keeps the closed header resident while its supervision details stay cold.
+	_, err := st.LinkTodoAgentOfDoneTask(ctx, "history", "box", "session", "", "", "", "", "", "", old)
+	mustDo(t, err)
 	s := newTodoEnv(t, st).s
 	mustDo(t, s.ensureTodosLoaded(ctx))
+	if !s.todos.history.Cold("history") {
+		t.Fatal("precondition: completed history was not kept cold")
+	}
 	read := func(text string) *TaskProgress {
-		p := &TaskProgress{Kind: upReportProgress, Text: text, Evidence: []string{"reference"}}
+		p := &TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, Evidence: []string{"reference"}}
 		s.todos.mu.Lock()
 		s.todos.todos["history"].Supervision.Progress = p
 		s.todos.mu.Unlock()
@@ -940,7 +947,7 @@ func TestColdTodoProgressView(t *testing.T) {
 		return row.(journeyTodo).t.Supervision.Progress
 	}
 	read("working").Evidence[0] = "changed"
-	if todoNow(s, "history").Supervision.Progress.Evidence[0] != "reference" || read(i18n.T(i18n.Langs[0], codexRouteNoticeKey)) != nil {
+	if todoNow(s, "history").Supervision.Progress.Evidence[0] != "reference" || read(i18n.T(i18n.Langs[0], taskapp.CodexRouteNoticeKey)) != nil {
 		t.Fatal("progress evidence aliased or route notice exposed")
 	}
 }
@@ -1046,6 +1053,8 @@ func TestProjectTodoColdHistoryAfterRestart(t *testing.T) {
 		_, err := tx.Exec(ctx, `UPDATE todos SET done_at = now() - interval '8 days', updated_at = now() - interval '8 days' WHERE id = $1`, id)
 		return err
 	}))
+	_, err = d.LinkTodoAgentOfDoneTask(ctx, id, mgr, "cold-history-session", "", "/home/owner", "", "", "", "", time.Now().Add(-8*24*time.Hour))
+	must(err)
 	s2 := start() // the restart
 	if mem, ok := s2.todoNow(id); !ok || mem.Notes != "" || !s2.todos.history.Cold(id) {
 		t.Fatalf("precondition: the restarted book keeps it as cold history (notes %q, cold %v)", mem.Notes, s2.todos.history.Cold(id))

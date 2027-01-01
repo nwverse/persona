@@ -7,6 +7,8 @@ import (
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,7 +35,7 @@ func (h *Hub) browserAnnotationMessages() http.HandlerFunc {
 			writeErrCode(w, http.StatusForbidden, "full_device_required", errors.New("A paired device is required"))
 			return
 		}
-		if !clientOpUUID.MatchString(r.Header.Get("X-Persona-Op-Id")) {
+		if !clientop.IsUUID(r.Header.Get("X-Persona-Op-Id")) {
 			writeErrCode(w, http.StatusBadRequest, "operation_id_required", errors.New("An operation ID is required"))
 			return
 		}
@@ -55,14 +57,14 @@ func (h *Hub) annotationTarget(m *Machine, sid string) bool {
 	}
 	switch row.Status {
 	case proto.StatusIdle, proto.StatusWorking, proto.StatusBlocked, proto.StatusDone:
-		return len(h.shown(m.cfg.ID, []proto.Session{row})) != 0
+		return len(h.deletions().Shown(m.cfg.ID, []proto.Session{row})) != 0
 	default:
 		return false
 	}
 }
 
 func refuseAnnotationTarget(w http.ResponseWriter) {
-	writeErrCode(w, http.StatusNotFound, "annotation_target_unavailable", errDeleteUnknown)
+	writeErrCode(w, http.StatusNotFound, "annotation_target_unavailable", sessioncache.ErrDeleteUnknown)
 }
 
 // Only a successful dispatch with no deferred-delivery flags earns a positive annotation receipt.

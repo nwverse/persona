@@ -46,18 +46,56 @@ describe("PageBoundary", () => {
     b.state = PageBoundary.getDerivedStateFromError(e);
     expect(renderToStaticMarkup(<>{b.render()}</>)).toContain("重新加载");
   });
-  it("only reloads for the first chunk failure, and reports one that comes back after it", () => {
+  it("only reloads for the first chunk failure, and reports one that comes back after it", async () => {
     const reload = vi.fn();
     const stored = new Map<string, string>();
     vi.stubGlobal("location", { reload });
     vi.stubGlobal("sessionStorage", { getItem: (k: string) => stored.get(k) ?? null, setItem: (k: string, v: string) => void stored.set(k, v) });
-    const e = new TypeError("Failed to fetch dynamically imported module");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 404 }))); // a redeploy: the file is gone
+    const e = new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/x-old.js");
     const b = new PageBoundary({ page: "x", children: null });
     b.componentDidCatch(e, { componentStack: "" });
-    expect(reload).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
     expect(reports.list).toEqual([]);
     b.componentDidCatch(e, { componentStack: "" });
     expect(reload).toHaveBeenCalledTimes(1);
     expect(reports.list).toEqual([{ error: e, boundary: "page_boundary", chunk: true }]);
+  });
+
+  it("does not reload or consume the reload window when the server is unreachable offline", async () => {
+    const reload = vi.fn();
+    const deleted: string[] = [];
+    const stored = new Map<string, string>();
+    vi.stubGlobal("location", { reload });
+    vi.stubGlobal("caches", { delete: async (name: string) => { deleted.push(name); return true; } });
+    vi.stubGlobal("sessionStorage", { getItem: (k: string) => stored.get(k) ?? null, setItem: (k: string, v: string) => void stored.set(k, v) });
+    vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new TypeError("Failed to fetch"))));
+    const e = new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/SidebarSpaces-1.js");
+    const b = new PageBoundary({ page: "shell", children: null });
+    b.componentDidCatch(e, { componentStack: "" });
+    await vi.waitFor(() => expect(reports.list).toEqual([{ error: e, boundary: "page_boundary", chunk: true }]));
+    expect(reload).not.toHaveBeenCalled();
+    expect(deleted).toEqual([]);
+    expect(stored.size).toBe(0);
+  });
+
+  it("coalesces concurrent chunk failures across boundaries while a reload is in flight without double-reloading or reporting", async () => {
+    let resolveProbe!: (r: Response) => void;
+    const reload = vi.fn();
+    const stored = new Map<string, string>();
+    vi.stubGlobal("location", { reload });
+    vi.stubGlobal("sessionStorage", { getItem: (k: string) => stored.get(k) ?? null, setItem: (k: string, v: string) => void stored.set(k, v) });
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { resolveProbe = resolve; })));
+
+    const e1 = new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/RouteA-old.js");
+    const e2 = new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/RouteB-old.js");
+    const b1 = new PageBoundary({ page: "a", children: null });
+    const b2 = new PageBoundary({ page: "b", children: null });
+
+    b1.componentDidCatch(e1, { componentStack: "" });
+    b2.componentDidCatch(e2, { componentStack: "" });
+    resolveProbe(new Response(null, { status: 404 }));
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+    expect(reports.list).toEqual([]);
   });
 });

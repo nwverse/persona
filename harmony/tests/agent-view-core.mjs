@@ -1,16 +1,40 @@
-// The shared Rust core's old-hub AgentView fallback (persona_core::state::legacy_views) through the host replay
-// helper's state command, standing in for the app's NAPI coreProjectAgentViews. Set PERSONA_CORE_HOST_REPLAY to
+// Synchronous projection bridges using the same host_replay framing as core-host/host.mjs.
+// Set PERSONA_CORE_HOST_REPLAY to
 // native/app-core/target/debug/examples/host_replay (`cargo build -p persona-core-ohos --example host_replay`).
 import { spawnSync } from 'node:child_process';
 
 export const coreHelper = process.env.PERSONA_CORE_HOST_REPLAY;
 
 export function hostAgentViews(input) {
-  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the core AgentView fallback');
-  const payload = Buffer.from(JSON.stringify({kind: 'agent_view', input: JSON.parse(input)}));
+  return project(11, 'agent_view', input);
+}
+
+export function hostNeedsYou(input) {
+  return project(12, 'needs_you', input);
+}
+
+export function hostEntries(input) {
+  return project(12, 'entries', input);
+}
+
+export function hostTriage(input) {
+  return project(12, 'triage', input);
+}
+
+export function hostSessionSearch(input) {
+  return project(12, 'session_search', input);
+}
+
+export function hostInbox(input) {
+  return project(12, 'inbox', input);
+}
+
+function project(command, kind, input) {
+  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the host projection');
+  const payload = Buffer.from(JSON.stringify({kind, input: JSON.parse(input)}));
   const frame = Buffer.alloc(5);
   frame.writeUInt32LE(payload.length + 1, 0);
-  frame[4] = 11;
+  frame[4] = command;
   const result = spawnSync(coreHelper, [], {input: Buffer.concat([frame, payload]), encoding: 'buffer', timeout: 10000,
     maxBuffer: 32 * 1024 * 1024});
   if (result.error || result.status !== 0) throw new Error('core helper failed');

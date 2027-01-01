@@ -9,11 +9,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
 )
 
 // Native archive (docs/protocol/protocol.md "session.archive"): when the user archives an agent session in Persona,
@@ -55,14 +55,11 @@ func archiveUnsupported(why string) nativeArchiveResult {
 	return nativeArchiveResult{Native: nativeArchiveUnsupported, Reason: why}
 }
 
-// codexArchiveTimeout bounds one archive / unarchive (an app-server answers at once; the command line starts one).
-var codexArchiveTimeout = 30 * time.Second
-
 // nativeArchive archives (archive) or restores session id in the tool that owns it. A runtime's session does not
 // come here: runtimeHandle answers for it.
 func (n *Node) nativeArchive(ctx context.Context, id string, archive bool) (nativeArchiveResult, error) {
 	if !validID(id) {
-		if strings.HasPrefix(id, agyAgent+"-") {
+		if strings.HasPrefix(id, agyAgent+"-") || n.agyHandoffConversation(id) != "" {
 			// An agy row no runtime took (runtimes_calls.go): a pane's (otherSession), or a conversation's own while no
 			// Antigravity companion lists it. Antigravity keeps no archive of its own either way (#14520).
 			return archiveUnsupported(agyAgent + " has no archive of its own"), nil
@@ -85,9 +82,9 @@ func (n *Node) nativeArchive(ctx context.Context, id string, archive bool) (nati
 // codexThread is the Codex home and thread of session id: a source the registry knows (an app-server's thread, a
 // history row), or a herdr pane's thread in the default home, by its rollout.
 func (n *Node) codexThread(id string) (home, thread string, ok bool) {
-	if n.codices != nil {
-		if src, known := n.codexSource(id); known {
-			return src.home, src.thread, true
+	if n.codexPool != nil {
+		if src, known := n.codexPool.Source(id); known {
+			return src.Home(), src.Thread(), true
 		}
 	}
 	if a, live := n.agent(id); live && a.Agent != "codex" {
@@ -105,7 +102,7 @@ func codexArchived(home, path string) bool {
 }
 
 func (n *Node) codexArchive(ctx context.Context, id, home, thread string, archive bool) (nativeArchiveResult, error) {
-	c := n.codexArchiveServer(id, home)
+	c := n.codexPool.ArchiveServer(id, home)
 	path := rolloutPath(home, thread)
 	if path == "" && (c == nil || !archive) {
 		// A thread with no rollout yet is only on its app-server, which writes one when it archives it.
@@ -114,21 +111,21 @@ func (n *Node) codexArchive(ctx context.Context, id, home, thread string, archiv
 	if path != "" && codexArchived(home, path) == archive {
 		return nativeArchiveResult{Native: nativeArchiveDone, Already: true}, nil
 	}
-	if archive && n.codexArchiveBusy(id, c, thread) {
+	if archive && n.codexPool.ArchiveBusy(id, c, thread) {
 		return nativeArchiveResult{}, refusal(nativeArchiveBusy, "the agent is working: it is archived in Codex once it stops", nil)
 	}
 	// Never from under an open terminal: a pane still running it (its TUI would lose the thread, on a shared daemon
 	// too), or, from the command line, any Codex process holding the rollout (or processes that could not be read).
 	if archive {
 		a, live := n.agent(id)
-		if (live && a.Agent == "codex") || (c == nil && n.codices != nil && n.codexHeldNow(path)) {
+		if (live && a.Agent == "codex") || (c == nil && n.codexPool != nil && n.codexHeldNow(path)) {
 			return nativeArchiveResult{}, refusal(nativeArchiveLive, "Codex still has this session open: it is archived in Codex once that Codex exits", nil)
 		}
 	}
 	via := "app_server"
 	var err error
 	if c != nil {
-		err = n.codexArchiveOnServer(ctx, c, thread, archive)
+		err = n.codexPool.ArchiveOnServer(ctx, c, thread, archive)
 	} else {
 		via = "cli"
 		err = n.codexArchiveCLI(ctx, id, home, thread, archive)
@@ -137,11 +134,11 @@ func (n *Node) codexArchive(ctx context.Context, id, home, thread string, archiv
 	// "succeeded" without moving anything is not.
 	after := rolloutPath(home, thread)
 	moved := after != "" && codexArchived(home, after) == archive
-	n.notifyCodex()
+	n.codexPool.Notify()
 	switch {
 	case moved:
 		if err != nil {
-			n.logf("codex %s: %s answered %v, but the rollout moved", id, codexArchiveMethod(archive), err)
+			n.logf("codex %s: %s answered %v, but the rollout moved", id, codexdaemon.ArchiveMethod(archive), err)
 		}
 		return nativeArchiveResult{Native: nativeArchiveDone, Via: via}, nil
 	case errors.Is(err, errCodexNoArchiveCLI):
@@ -153,64 +150,11 @@ func (n *Node) codexArchive(ctx context.Context, id, home, thread string, archiv
 	}
 }
 
-func codexArchiveMethod(archive bool) string {
-	if archive {
-		return "thread/archive"
-	}
-	return "thread/unarchive"
-}
-
 func codexArchiveVerb(archive bool) string {
 	if archive {
 		return "archive"
 	}
 	return "unarchive"
-}
-
-// codexArchiveServer is the app-server to archive through: the one running the thread, else any connected one of the
-// same home (they share its thread store). nil: none is connected.
-func (n *Node) codexArchiveServer(id, home string) *codexRemote {
-	if n.codices == nil {
-		return nil
-	}
-	if c, _, err := n.codexOwner(id); err == nil {
-		return c
-	}
-	n.codices.mu.Lock()
-	var remotes []*codexRemote
-	for _, c := range n.codices.remotes {
-		remotes = append(remotes, c)
-	}
-	n.codices.mu.Unlock()
-	for _, c := range remotes {
-		c.mu.Lock()
-		ok := c.ready && c.spec.Home == home
-		c.mu.Unlock()
-		if ok {
-			return c
-		}
-	}
-	return nil
-}
-
-// codexArchiveBusy: a turn is running in the session (a pane working or asking, or a turn on its app-server).
-func (n *Node) codexArchiveBusy(id string, c *codexRemote, thread string) bool {
-	if a, live := n.agent(id); live && (a.AgentStatus == proto.StatusWorking || a.AgentStatus == proto.StatusBlocked) {
-		return true
-	}
-	if c == nil {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	t, ok := c.threads[thread]
-	return ok && t.turn != ""
-}
-
-func (n *Node) codexArchiveOnServer(ctx context.Context, c *codexRemote, thread string, archive bool) error {
-	cctx, cancel := context.WithTimeout(ctx, codexArchiveTimeout)
-	defer cancel()
-	return c.wire.call(cctx, codexArchiveMethod(archive), map[string]any{"threadId": thread}, nil)
 }
 
 // errCodexNoArchiveCLI: the codex command has no archive / unarchive subcommand (older than them).
@@ -227,7 +171,7 @@ func (n *Node) codexArchiveSafeCmd(ctx context.Context, launcher, home, sub, thr
 		}
 		return nil
 	}
-	bin, cmdArgs, env, handled, err := nodekit.PlanCodexArchiveDirect(
+	bin, cmdArgs, env, handled, err := codexwrapper.PlanCodexArchiveDirect(
 		argv, ok, n.codexCanonicalResumeTarget, shellEnv, sub, thread, os.Environ(), n.codexLookupPATH(),
 	)
 	if !handled || err != nil {
@@ -251,9 +195,9 @@ var codexArchiveCommand = func(ctx context.Context, n *Node, launcher, home, sub
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, shell, shellFlag(shell), codexSubcommandShell(n.launcherCommand(launcher), sub), "persona", thread)
+	cmd := exec.CommandContext(ctx, shell, shellFlag(shell), codexSubcommandShell(n.launcherConfig().LauncherCommand(launcher), sub), "persona", thread)
 	if runtime.GOOS == "windows" {
-		cmd = shellCLICommand(ctx, shell, n.launcherCommand(launcher)+" "+sub, []string{thread})
+		cmd = shellCLICommand(ctx, shell, n.launcherConfig().LauncherCommand(launcher)+" "+sub, []string{thread})
 	}
 	cmd.Dir = home
 	cmd.Env = identity.Environment(os.Environ(), "CODEX_HOME="+home)
@@ -266,16 +210,16 @@ var codexArchiveCommand = func(ctx context.Context, n *Node, launcher, home, sub
 // CODEX_HOME is the thread's home either way.
 func (n *Node) codexArchiveCLI(ctx context.Context, id, home, thread string, archive bool) error {
 	launcher := n.codexResumeLauncher(ctx, "codex")
-	if st, mine := n.state.get(id); mine && st.Launcher != "" {
+	if st, mine := n.state.Get(id); mine && st.Launcher() != "" {
 		// A managed launcher (personad launch) runs its own words, not the shell's codex: plain codex instead.
-		if _, managed := n.managedLauncher(st.Launcher); !managed {
-			launcher = n.codexResumeLauncher(ctx, st.Launcher)
+		if _, managed := n.managed.Launcher(st.Launcher()); !managed {
+			launcher = n.codexResumeLauncher(ctx, st.Launcher())
 		}
 	}
 	if launcher == "" {
 		return errors.New("codex archive: refusing wrapper that overrides CODEX_HOME or --remote without a verified native binary")
 	}
-	cctx, cancel := context.WithTimeout(ctx, codexArchiveTimeout)
+	cctx, cancel := context.WithTimeout(ctx, codexdaemon.ArchiveTimeout)
 	defer cancel()
 	out, err := codexArchiveCommand(cctx, n, launcher, home, codexArchiveVerb(archive), thread)
 	if err == nil {
@@ -294,5 +238,5 @@ func (n *Node) codexArchiveCLI(ctx context.Context, id, home, thread string, arc
 // codexSubcommandShell runs `<launcher> <sub> "$@"` in an interactive shell: launcher is plain codex, an alias of
 // it, or a quoted absolute binary path.
 func codexSubcommandShell(launcher, sub string) string {
-	return nodekit.CodexSubcommandShell(launcher, sub)
+	return codexwrapper.CodexSubcommandShell(launcher, sub)
 }

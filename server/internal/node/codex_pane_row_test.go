@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +34,7 @@ func TestCodexPaneKeepsItsRowUnderATitleTheIndexDoesNotName(t *testing.T) {
 	for _, title := range []string{"合成会话 | repo", "[ . ] Action Required | 合成会话 | repo"} {
 		t.Run(title, func(t *testing.T) {
 			n := remoteTestNode(t)
-			n.panes, n.panePIDs = map[string]string{}, map[string]panePID{}
+			n.panePIDs = map[string]panePID{}
 			home := canonicalCodexHome(filepath.Join(n.home, ".codex"), n.home)
 			const (
 				cwd    = "/work/repo"
@@ -48,8 +50,8 @@ func TestCodexPaneKeepsItsRowUnderATitleTheIndexDoesNotName(t *testing.T) {
 			other := host.Agent{Agent: "claude", PaneID: "w4:p2", TabID: "w4:t2", WorkspaceID: "w4", Cwd: cwd,
 				Title: "Fix the build | repo", AgentStatus: proto.StatusIdle, AgentSession: &host.AgentSession{Kind: "id", Value: claude}}
 			n.setAgents([]host.Agent{codex, other})
-			n.joinCodexPanes(context.Background())
-			waitFor(t, "joined", func() bool { return n.codexJoined(remoteRaw) })
+			n.codexPool.JoinPanes(context.Background(), n.codexPool.ObserveExits(&n.codexPanes))
+			waitFor(t, "joined", func() bool { return n.codexPool.Joined(remoteRaw) })
 
 			codex.Title = title // Codex names the thread: in the title, not in session_index.jsonl
 			n.setAgents([]host.Agent{codex, other})
@@ -59,7 +61,7 @@ func TestCodexPaneKeepsItsRowUnderATitleTheIndexDoesNotName(t *testing.T) {
 				t.Fatalf("%d rows for the pane's thread, want 1: %+v", len(rows), rows)
 			}
 			s := rows[0]
-			if s.PaneID != "w4:p1" || s.TabID != "w4:t1" || s.SourceKind != "" || s.CodexRoute != codexRouteAppServer {
+			if s.PaneID != "w4:p1" || s.TabID != "w4:t1" || s.SourceKind != "" || s.CodexRoute != codexdaemon.RouteAppServer {
 				t.Errorf("the pane's thread is listed with pane %q, tab %q, source %q, route %q; want its pane's row on the app-server route",
 					s.PaneID, s.TabID, s.SourceKind, s.CodexRoute)
 			}
@@ -89,7 +91,8 @@ func TestCodexPaneKeepsItsRowUnderATitleTheIndexDoesNotName(t *testing.T) {
 // since, to a thread that cannot be told. The pane takes neither the thread herdr named nor another from its directory.
 func TestCodexPaneUnderAnotherNameThanItsReportedThreadsIsLeftOut(t *testing.T) {
 	n, home := testNode(t)
-	n.metas, n.bgScans, n.panes, n.panePIDs = map[string]quickMeta{}, map[string]*bgScan{}, map[string]string{}, map[string]panePID{}
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.panePIDs = map[string]panePID{}
 	const (
 		started = "0a000000-0000-4000-8000-000000000011"
 		cwd     = "/work/repo"
@@ -103,13 +106,13 @@ func TestCodexPaneUnderAnotherNameThanItsReportedThreadsIsLeftOut(t *testing.T) 
 	pane := host.Agent{Agent: "codex", PaneID: "w4:p1", Cwd: cwd, ForegroundCwd: cwd, AgentStatus: proto.StatusIdle,
 		Title: "别的线程 | repo", AgentSession: &host.AgentSession{Kind: "id", Value: started}}
 	n.setAgents([]host.Agent{pane})
-	if len(n.agents) != 0 {
-		t.Fatalf("the pane shows %v", n.agents)
+	if n.panes.View().AgentCount() != 0 {
+		t.Fatalf("the pane shows %v", n.panes.View().AgentsSnapshot())
 	}
 	pane.Title = "早先的线程 | repo" // its own name: the thread herdr named
 	n.setAgents([]host.Agent{pane})
-	if a, ok := n.agents[started]; !ok || a.PaneID != "w4:p1" {
-		t.Fatalf("the pane shows %v, want %s", n.agents, started)
+	if a, ok := n.panes.View().AgentOK(started); !ok || a.PaneID != "w4:p1" {
+		t.Fatalf("the pane shows %v, want %s", n.panes.View().AgentsSnapshot(), started)
 	}
 }
 
@@ -118,7 +121,8 @@ func TestCodexPaneUnderAnotherNameThanItsReportedThreadsIsLeftOut(t *testing.T) 
 // name, so the pane stays its conversation's row.
 func TestCodexPaneReportingASubagentKeepsItsConversationsRowUnderAnotherTitle(t *testing.T) {
 	n, home := testNode(t)
-	n.metas, n.bgScans, n.panes, n.panePIDs = map[string]quickMeta{}, map[string]*bgScan{}, map[string]string{}, map[string]panePID{}
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.panePIDs = map[string]panePID{}
 	const (
 		parent = "0a000000-0000-4000-8000-000000000021"
 		sub    = "0a000000-0000-4000-8000-000000000022"
@@ -135,8 +139,8 @@ func TestCodexPaneReportingASubagentKeepsItsConversationsRowUnderAnotherTitle(t 
 	pane := host.Agent{Agent: "codex", PaneID: "w4:p1", TabID: "w4:t1", Cwd: cwd, ForegroundCwd: cwd, AgentStatus: proto.StatusIdle,
 		Title: "自己起的标题 | repo", AgentSession: &host.AgentSession{Kind: "id", Value: sub}}
 	n.setAgents([]host.Agent{pane})
-	if a, ok := n.agents[parent]; !ok || a.PaneID != "w4:p1" || len(n.agents) != 1 {
-		t.Fatalf("the pane shows %v, want its conversation %s", n.agents, parent)
+	if a, ok := n.panes.View().AgentOK(parent); !ok || a.PaneID != "w4:p1" || n.panes.View().AgentCount() != 1 {
+		t.Fatalf("the pane shows %v, want its conversation %s", n.panes.View().AgentsSnapshot(), parent)
 	}
 	rows := rowsOf(n, parent)
 	if len(rows) != 1 || rows[0].PaneID != "w4:p1" || rows[0].TabID != "w4:t1" {
@@ -156,7 +160,8 @@ func TestCodexPaneOfARenamedThreadKeepsItsRow(t *testing.T) {
 	} {
 		t.Run(title, func(t *testing.T) {
 			n, home := testNode(t)
-			n.metas, n.bgScans, n.panes, n.panePIDs = map[string]quickMeta{}, map[string]*bgScan{}, map[string]string{}, map[string]panePID{}
+			n.transcriptMetaCache.ClearMetaAndScans()
+			n.panePIDs = map[string]panePID{}
 			const (
 				thread = "0a000000-0000-4000-8000-000000000031"
 				cwd    = "/work/repo"
@@ -171,8 +176,8 @@ func TestCodexPaneOfARenamedThreadKeepsItsRow(t *testing.T) {
 			pane := host.Agent{Agent: "codex", PaneID: "w4:p1", TabID: "w4:t1", Cwd: cwd, ForegroundCwd: cwd, AgentStatus: proto.StatusIdle,
 				Title: title, AgentSession: &host.AgentSession{Kind: "id", Value: thread}}
 			n.setAgents([]host.Agent{pane})
-			if a, ok := n.agents[thread]; !ok || a.PaneID != "w4:p1" || len(n.agents) != 1 {
-				t.Fatalf("the pane shows %v, want %s", n.agents, thread)
+			if a, ok := n.panes.View().AgentOK(thread); !ok || a.PaneID != "w4:p1" || n.panes.View().AgentCount() != 1 {
+				t.Fatalf("the pane shows %v, want %s", n.panes.View().AgentsSnapshot(), thread)
 			}
 			rows := rowsOf(n, thread)
 			if len(rows) != 1 || rows[0].PaneID != "w4:p1" || rows[0].TabID != "w4:t1" {
@@ -185,7 +190,8 @@ func TestCodexPaneOfARenamedThreadKeepsItsRow(t *testing.T) {
 // A name the reported thread never had is still no name of it: the /resume rule holds for a renamed thread too.
 func TestCodexPaneOfARenamedThreadUnderANameItNeverHadIsLeftOut(t *testing.T) {
 	n, home := testNode(t)
-	n.metas, n.bgScans, n.panes, n.panePIDs = map[string]quickMeta{}, map[string]*bgScan{}, map[string]string{}, map[string]panePID{}
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.panePIDs = map[string]panePID{}
 	const (
 		thread = "0a000000-0000-4000-8000-000000000041"
 		cwd    = "/work/repo"
@@ -199,8 +205,8 @@ func TestCodexPaneOfARenamedThreadUnderANameItNeverHadIsLeftOut(t *testing.T) {
 	pane := host.Agent{Agent: "codex", PaneID: "w4:p1", Cwd: cwd, ForegroundCwd: cwd, AgentStatus: proto.StatusIdle,
 		Title: "别的线程 | repo", AgentSession: &host.AgentSession{Kind: "id", Value: thread}}
 	n.setAgents([]host.Agent{pane})
-	if len(n.agents) != 0 {
-		t.Fatalf("the pane shows %v", n.agents)
+	if n.panes.View().AgentCount() != 0 {
+		t.Fatalf("the pane shows %v", n.panes.View().AgentsSnapshot())
 	}
 }
 
@@ -208,7 +214,7 @@ func TestCodexPaneOfARenamedThreadUnderANameItNeverHadIsLeftOut(t *testing.T) {
 // name. The pane is the thread's one row, on the app-server route, with its terminal.
 func TestCodexPaneOfARenamedJoinedThreadKeepsItsRow(t *testing.T) {
 	n := remoteTestNode(t)
-	n.panes, n.panePIDs = map[string]string{}, map[string]panePID{}
+	n.panePIDs = map[string]panePID{}
 	home := canonicalCodexHome(filepath.Join(n.home, ".codex"), n.home)
 	const cwd = "/work/repo"
 	now := time.Now()
@@ -217,8 +223,8 @@ func TestCodexPaneOfARenamedJoinedThreadKeepsItsRow(t *testing.T) {
 	codex := host.Agent{Agent: "codex", PaneID: "w4:p1", TabID: "w4:t1", WorkspaceID: "w4", Cwd: cwd, ForegroundCwd: cwd,
 		Title: "repo", AgentStatus: proto.StatusIdle, AgentSession: &host.AgentSession{Kind: "id", Value: remoteRaw}}
 	n.setAgents([]host.Agent{codex})
-	n.joinCodexPanes(context.Background())
-	waitFor(t, "joined", func() bool { return n.codexJoined(remoteRaw) })
+	n.codexPool.JoinPanes(context.Background(), n.codexPool.ObserveExits(&n.codexPanes))
+	waitFor(t, "joined", func() bool { return n.codexPool.Joined(remoteRaw) })
 
 	index := `{"id":"` + remoteRaw + `","thread_name":"调研 合成浏览器操控能力"}` + "\n" +
 		`{"id":"` + remoteRaw + `","thread_name":"1114｜调研｜合成浏览器适配"}` + "\n"
@@ -232,7 +238,7 @@ func TestCodexPaneOfARenamedJoinedThreadKeepsItsRow(t *testing.T) {
 	if len(rows) != 1 {
 		t.Fatalf("%d rows for the pane's thread, want 1: %+v", len(rows), rows)
 	}
-	if s := rows[0]; s.PaneID != "w4:p1" || s.SourceKind != "" || s.CodexRoute != codexRouteAppServer ||
+	if s := rows[0]; s.PaneID != "w4:p1" || s.SourceKind != "" || s.CodexRoute != codexdaemon.RouteAppServer ||
 		s.Capabilities == nil || !s.Capabilities.Terminal {
 		t.Errorf("the pane's thread: pane %q, source %q, route %q, capabilities %+v; want its pane's row with a terminal",
 			s.PaneID, s.SourceKind, s.CodexRoute, s.Capabilities)
@@ -249,7 +255,7 @@ func TestCodexPaneFormerTitleNamesAnotherThread(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, f, path := cxTerminalNode(t, proto.StatusIdle, "0.177.3", "example", "high")
-			pane := n.agents[cxID]
+			pane := n.panes.View().Agent(cxID)
 			pane.AgentSession = &host.AgentSession{Kind: "id", Value: cxID}
 			pane.Title = "Shared title | project"
 			const old = "0a000000-0000-4000-8000-000000000061"
@@ -262,7 +268,7 @@ func TestCodexPaneFormerTitleNamesAnotherThread(t *testing.T) {
 `)
 			if tc.hook {
 				n.codexHookPanes = map[string]string{cxPane: cxID}
-				n.codexHooks = map[string]codexHookState{cxID: {pane: cxPane, codexHookReport: codexHookReport{At: now, SessionID: cxID}}}
+				n.codexHooks = map[string]codexHookState{cxID: {pane: cxPane, Report: codexhooks.Report{At: now, SessionID: cxID}}}
 			}
 			n.setAgents([]host.Agent{pane})
 			if got := n.sessionOfPane(cxPane); got != cxID {

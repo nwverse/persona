@@ -3,7 +3,7 @@
 A single-page, source-verified lookup for humans and Agents: **which extension point
 already covers this feature**, how it runs, and how to build and mount it. The full
 contracts, field tables and examples live in [`extensions.md`](extensions.md); this page
-is the index. It is checked against the manifest schema and the Go registry (49
+is the index. It is checked against the manifest schema and the Go registry (51
 contribution points today).
 
 > **Marketplace first.** A new vertical feature is an extension in the official
@@ -12,8 +12,9 @@ contribution points today).
 > Persona. Writing `server/extensions/<id>` in this repository is the **exception** for a
 > hard requirement an external package cannot meet (offline first use, startup before
 > install, migration of an existing install); it needs Core approval and a
-> `builtin_standard` allowlist entry. Adding code under `server/internal/` is the last
-> resort and goes through the Core change gate. See
+> `builtin_standard` allowlist entry. A built-in module must meet the three conditions in
+> [How to add a module](../architecture/core-and-modules.md#how-to-add-a-module). Adding any
+> other code under `server/internal/` is the last resort. Both go through the Core change gate. See
 > [Extension admission](extensions.md#extension-admission).
 
 ## 30-second decision
@@ -38,7 +39,7 @@ unix socket.
 
 | Point | Use it when… | Runtime |
 | --- | --- | --- |
-| `mcp_tools` | The assistant needs callable tools with JSON schema, `read`/`write`/`mixed` access and sensitivity; a `human_external` write takes the owner's own answer, and an `external_data` read taints its turn. Methods `mcp_tools.*` | RPC |
+| `mcp_tools` | The assistant needs callable tools with JSON schema, `read`/`write`/`mixed` access and sensitivity; a `human_external` write requires the owner's confirmation by default (never skipped by per-extension `skip_write_approval`; under `autonomous` orchestration, turning off `assistant.outbound_user_confirm` while `assistant.approval_inline_preview` is on allows cardless execution when all hard boundaries pass), and an `external_data` read taints its turn. Methods `mcp_tools.*` | RPC |
 | `mcp_servers` | Ship a declarative MCP server command installed on the assistant computer; tools appear as `mcp__<id>__*` | D |
 | `assistant` | Add skills directories (`SKILL.md`), an instructions `.md`, or one command gate | D / RPC for credentials |
 | `skills` | Deliver `SKILL.md` folders, optionally `programs` per OS and `agents: true` to reach every computer's Agents | D |
@@ -57,6 +58,7 @@ unix socket.
 | `memory_sources` | Feed the extension's graded memory entries (`memory.entries`); one per extension | RPC |
 | `repository_providers` | Add a code host to Repositories and to to-do links (`repo.parse/check/link/describe/pr_status`) | RPC |
 | `text_lookup` | Provide a dictionary for tapped words (`text_lookup.*`; English only today) | RPC |
+| `people_lookup` | Resolve exact, unambiguous person identifiers in message text into inline person pills and profile cards (`people_lookup.resolve`, `people_lookup.card`) | RPC |
 | `code_intelligence` | Provide definition/reference/hover/symbols for the file viewer (`code_intel.*`) | RPC |
 
 ## HTTP, channels and messaging
@@ -227,6 +229,14 @@ Read the [extension admission](extensions.md#extension-admission) ladder and the
 guard [`public_contract_two_domain_test.go`](../../server/internal/archguard/public_contract_two_domain_test.go).
 Every new stable SDK method, hub RPC, permission scope or contribution key must be registered
 in `two_domain.txt` with production consumers in two independent domains; the frozen
-`public_contract.txt` only shrinks. Single-domain needs reuse an existing point or a
+`public_contract.txt` only shrinks. The scan also covers SDK surface declared in Go without a
+schema entry: `Program` methods that return `Program` (for example `WithScopedMemory`) and
+exported `sdk/go/ext` string constants ending in `Method` (for example `memory.retain`); schema
+declarations stay canonical. A namespace registered to a handler function that dispatches the
+method name inside its body (`ext.DeployNamespace: v.handleDeploy`) counts too; registering the
+namespace without dispatching the method, or a one-call forwarding shell, does not. Contracts with only one production domain live in the shrinking
+`single_consumer_contract.txt` until a second domain registers them, and the released `#33713`
+terminal-session and `machines.exec` contracts live in the shrinking
+`published_terminal_contract.txt` under the same freeze, stale, and promotion rules. Single-domain needs reuse an existing point or a
 Core-approved controlled seam that adds no new guarded stable contract, with the business
 logic in the extension and a promotion/removal plan.

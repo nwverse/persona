@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -28,7 +29,7 @@ func (h *Hub) startPhoneWrites(ctx context.Context) error {
 	if h.phoneWrites.wake != nil {
 		return nil
 	}
-	if !h.drQuarantined() {
+	if !h.admin.dr.Quarantined() {
 		recoverCtx, cancel := context.WithTimeout(ctx, phoneToolsTimeout)
 		err := h.store.RecoverPhoneWrites(recoverCtx)
 		cancel()
@@ -47,7 +48,7 @@ func (h *Hub) startPhoneWrites(ctx context.Context) error {
 		for {
 			// A snapshot pauses the hub's writers; what is due is delivered
 			// after resume (quiesce.go).
-			if !h.drQuarantined() && h.quiesce.begin() {
+			if !h.admin.dr.Quarantined() && h.quiesce.begin() {
 				h.deliverPhoneWrites(ctx)
 				h.quiesce.end()
 			}
@@ -73,7 +74,7 @@ func (h *Hub) wakePhoneWrites() {
 }
 
 func (h *Hub) enqueuePhoneWrite(ctx context.Context, name string, args json.RawMessage) proto.ToolResult {
-	if h.drQuarantined() {
+	if h.admin.dr.Quarantined() {
 		return proto.TextResult("Phone write queue unavailable during DR quarantine safe mode.", true)
 	}
 	if h.store == nil {
@@ -81,11 +82,11 @@ func (h *Hub) enqueuePhoneWrite(ctx context.Context, name string, args json.RawM
 	}
 	// Do not store invented tools or a tool whose registration has been revoked.
 	hints := h.phoneDeviceHints()
-	health := isPhoneHealthTool(name)
+	skipIPad := taskcaps.PhoneToolSkipsIPad(name)
 	h.mu.Lock()
 	known := false
 	for _, registration := range h.phoneTools {
-		if health && h.isRegIPadLocked(registration, hints) {
+		if skipIPad && h.isRegIPadLocked(registration, hints) {
 			continue
 		}
 		for _, tool := range registration.Tools {
@@ -164,7 +165,7 @@ func (h *Hub) withPhoneWriteTools(tools []proto.Tool) []proto.Tool {
 }
 
 func (h *Hub) deliverPhoneWrites(ctx context.Context) {
-	if h.drQuarantined() {
+	if h.admin.dr.Quarantined() {
 		return
 	}
 	for ctx.Err() == nil {
@@ -175,11 +176,11 @@ func (h *Hub) deliverPhoneWrites(ctx context.Context) {
 			h.logf("read phone write queue: %v", err)
 			return
 		}
-		healthOff := h.healthModuleDisabled()
+		access := h.defaultModuleState()
 		var next *db.PhoneWrite
 		var phone *client
 		for i := range writes {
-			if healthOff && isPhoneHealthTool(writes[i].Tool) {
+			if policy, declared := taskcaps.PhoneToolPolicyFor(writes[i].Tool); declared && !access.Allowed(policy) {
 				continue
 			}
 			if phone = h.queuedWriteClient(writes[i].Tool); phone != nil { // the primary device only, when it offers the tool
@@ -218,11 +219,8 @@ func (h *Hub) deliverPhoneWrites(ctx context.Context) {
 
 func (h *Hub) deliverPhoneWrite(ctx context.Context, phone *client, write *db.PhoneWrite) (proto.ToolResult, string) {
 	id := randomHex(16)
-	ch := make(chan proto.ToolResult, 1)
-	h.mu.Lock()
-	h.calls[id] = ch
-	h.mu.Unlock()
-	defer func() { h.mu.Lock(); delete(h.calls, id); h.mu.Unlock() }()
+	ch, finish := h.phoneReplies.Begin(id)
+	defer finish()
 	ctx, cancel := context.WithTimeout(ctx, phoneConfirmWait)
 	defer cancel()
 	select {

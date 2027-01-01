@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"testing"
 	"time"
 )
@@ -27,15 +29,15 @@ func TestInboxUndoBeforeOtherSave(t *testing.T) {
 	}{
 		{"done", func(h *inboxHub) bool {
 			_, err := h.Service.setInboxDone(context.Background(), "b", true, false)
-			return err == errInboxNotPersisted
+			return err == ledger.ErrNotPersisted
 		}},
 		{"bulk", func(h *inboxHub) bool {
 			res := h.Service.setInboxBulk(context.Background(), bulkDone, []inboxBulkTarget{{ID: "b"}}, nil, time.Time{}, time.Now())
 			return len(res.Failed) == 1 && len(res.Changed) == 0
 		}},
 		{"parent", func(h *inboxHub) bool {
-			_, _, err := h.Service.setInboxParent(context.Background(), "b", &InboxParent{Kind: ParentInbox, ID: "a"})
-			return err == errInboxNotPersisted
+			_, _, err := h.Service.setInboxParent(context.Background(), "b", &record.InboxParent{Kind: ledger.ParentInbox, ID: "a"})
+			return err == ledger.ErrNotPersisted
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -59,20 +61,20 @@ func TestInboxUndoBeforeOtherSave(t *testing.T) {
 				st.failHook, st.failAll = nil, false // the store is back for the next write
 				go func() {
 					defer close(other)
-					h.Service.inbox.mu.Lock()
-					it := h.Service.inbox.items[id]
+					h.Service.inbox.Hold()
+					it := h.Service.inbox.look().Items()[id]
 					it.Title = "seen by triage"
-					h.Service.inbox.mu.Unlock()
-					h.Service.saveInbox(context.WithValue(context.Background(), otherSave{}, true), []*InboxItem{it})
+					h.Service.inbox.Release()
+					h.Service.inbox.Save(context.WithValue(context.Background(), otherSave{}, true), h.Service.inbox.inboxRefs([]*record.InboxItem{it}))
 				}()
 			}
 			if !tc.request(h) {
 				t.Fatal("the request did not report its write as failed")
 			}
 			<-other
-			h.Service.inbox.mu.Lock()
-			mem, _ := json.Marshal(h.Service.inbox.items["b"])
-			h.Service.inbox.mu.Unlock()
+			h.Service.inbox.Hold()
+			mem, _ := json.Marshal(h.Service.inbox.look().Items()["b"])
+			h.Service.inbox.Release()
 			st.imu.Lock()
 			row := st.rows["b"]
 			st.imu.Unlock()

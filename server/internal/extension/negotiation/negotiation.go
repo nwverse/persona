@@ -9,6 +9,8 @@ package negotiation
 const (
 	UIActionDeadline = "ui.action.deadline"
 	UIActionMethod   = "ui.action"
+	// MemoryEntriesContract is the opt-in version of the existing memory.entries read.
+	MemoryEntriesContract = "memory.entries.contract"
 )
 
 // Status is the outcome of one capability query.
@@ -39,10 +41,11 @@ type Capability struct {
 // is the extension's own requested bound in milliseconds; zero leaves the caller's ordinary bound unchanged. A host
 // always clamps a positive request to its own maximum.
 type Method struct {
-	Contribution string `json:"contribution"`
-	Name         string `json:"name"`
-	Version      int    `json:"version"`
-	DeadlineMS   int64  `json:"deadline_ms,omitempty"`
+	AllSharedProjects bool   `json:"all_shared_projects,omitempty"`
+	Contribution      string `json:"contribution"`
+	Name              string `json:"name"`
+	Version           int    `json:"version"`
+	DeadlineMS        int64  `json:"deadline_ms,omitempty"`
 }
 
 // Request is the host's offer. MaxVersion is required. MaxDeadlineMS of zero performs version negotiation without a
@@ -57,9 +60,10 @@ type Request struct {
 
 // Result is the bounded answer to a Request. Version and DeadlineMS are zero when Status is Unsupported.
 type Result struct {
-	Status     Status `json:"status"`
-	Version    int    `json:"version,omitempty"`
-	DeadlineMS int64  `json:"deadline_ms,omitempty"`
+	AllSharedProjects bool   `json:"all_shared_projects,omitempty"`
+	Status            Status `json:"status"`
+	Version           int    `json:"version,omitempty"`
+	DeadlineMS        int64  `json:"deadline_ms,omitempty"`
 }
 
 // Negotiate resolves one capability without consulting package versions. Only exact capability, contribution and
@@ -72,7 +76,13 @@ func (s Set) Negotiate(r Request) Result {
 	}
 	// This is the host's recognition boundary, not merely a lookup in the extension's declaration. A peer cannot make
 	// an unknown feature supported by choosing a high version or by repeating its name in the request.
-	if r.Capability != UIActionDeadline {
+	switch r.Capability {
+	case UIActionDeadline:
+	case MemoryEntriesContract:
+		if r.Method != "memory.entries" {
+			return unsupported
+		}
+	default:
 		return unsupported
 	}
 	capabilityMatched := false
@@ -106,5 +116,5 @@ func (s Set) Negotiate(r Request) Result {
 	if r.MaxDeadlineMS > 0 && deadline > r.MaxDeadlineMS {
 		deadline = r.MaxDeadlineMS
 	}
-	return Result{Status: Supported, Version: version, DeadlineMS: deadline}
+	return Result{Status: Supported, Version: version, DeadlineMS: deadline, AllSharedProjects: r.Capability == MemoryEntriesContract && version == 2 && selected.AllSharedProjects}
 }

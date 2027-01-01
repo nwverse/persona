@@ -119,8 +119,13 @@ func validateBaseURL(raw string, allowLoopbackHTTP bool) (string, error) {
 	if raw == "" {
 		return "", errors.New("base_url is required")
 	}
-	if strings.ContainsAny(raw, " \t\r\n") {
+	if strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
 		return "", errors.New("base_url must not contain whitespace")
+	}
+	if strings.IndexFunc(raw, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+	}) >= 0 {
+		return "", errors.New("base_url must not contain control or Unicode format characters")
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
@@ -129,7 +134,7 @@ func validateBaseURL(raw string, allowLoopbackHTTP bool) (string, error) {
 	if u.User != nil {
 		return "", errors.New("base_url must not include embedded credentials")
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
+	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(raw, "?#") {
 		return "", errors.New("base_url must not include query parameters or fragments")
 	}
 	host := strings.ToLower(u.Hostname())
@@ -166,8 +171,10 @@ func validateAPIKey(raw string) (string, error) {
 	if key == "" {
 		return "", errors.New("api_key is required")
 	}
-	if strings.IndexFunc(key, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
-		return "", errors.New("api_key must not contain whitespace or control characters")
+	if strings.IndexFunc(key, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+	}) >= 0 {
+		return "", errors.New("api_key must not contain whitespace, control, or Unicode format characters")
 	}
 	if len(key) < 12 || len(key) > 512 {
 		return "", errors.New("api_key length is out of bounds")

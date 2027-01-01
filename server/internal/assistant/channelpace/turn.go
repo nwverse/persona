@@ -120,7 +120,7 @@ func BuildChannelTurn(ctx context.Context, p TurnPort, binding Binding, v channe
 	if v.ID == "" {
 		return nil, fmt.Errorf("no channel %s", id)
 	}
-	if v.Kind == channel.KindMention && m.Owner == nil {
+	if notOwners(m) || v.Kind == channel.KindMention && !m.VerifiedOwner() {
 		return nil, errors.New(i18n.T(p.BotLang(ctx), "assistant-channels_plugin.mention_owner_required"))
 	}
 	caps := v.Capabilities.Normalized()
@@ -128,15 +128,19 @@ func BuildChannelTurn(ctx context.Context, p TurnPort, binding Binding, v channe
 	if err != nil {
 		return nil, err
 	}
+	watchContext(ctx, rt.Machine())
 	locale, owner, assistantName := p.Hello(ctx)
 	lang := i18n.Lang(locale)
 	// Files are offered where an answer's are read: in a private reply, from a conversation in the assistant directory
 	// (a new one starts there).
 	ext, root := m.PluginRunExt(v), p.LocalRoot(ctx, rt.Machine())
-	local := caps.ImagesOut && channel.PrivateReply(ext) && root.Reads() && (rt.IsNew() || root.IsDir(rt.Session().Cwd))
-	toneBlock, toneCard := p.MentionBlock(ctx, v.Kind == channel.KindMention, v.ID, string(m.ChatKind), m.ChatID, m.ChatMembers)
+	privateLocal := channel.PrivateReply(ext) && root.Reads() && (rt.IsNew() || root.IsDir(rt.Session().Cwd))
+	local := caps.ImagesOut && privateLocal
+	localFiles := caps.FilesOut && privateLocal
+	public := ext["public"] != ""
+	toneBlock, toneCard := p.MentionBlock(ctx, public, v.ID, string(m.ChatKind), m.ChatID, m.ChatMembers)
 	in := prompts.ChannelMessage{Persona: true, Name: v.Name, Owner: strings.TrimSpace(owner), Assistant: assistantName, Plain: caps.Format == channel.FormatPlain,
-		Asks: caps.Asks != channel.AsksNone, ImagesOut: caps.ImagesOut, LocalImages: local, Public: v.Kind == channel.KindMention,
+		Asks: caps.Asks != channel.AsksNone, ImagesOut: caps.ImagesOut, LocalImages: local, LocalFiles: localFiles, Public: public,
 		OwnerReply: prompts.OwnerReplyFor(id, v.OwnerReply), SendTools: slices.Clone(v.SendTools), Language: p.AnswerLanguage(locale),
 		Chat: m.Chat, Topic: m.Topic, Context: m.Context, Text: strings.TrimSpace(m.Text), Quote: m.Quote, Forward: m.Forward, Anchor: channelroute.AnchorID(id, m.ID),
 		Unsupported: slices.Clone(m.Unsupported), ToneCard: toneBlock}
@@ -198,7 +202,7 @@ func BuildChannelTurn(ctx context.Context, p TurnPort, binding Binding, v channe
 				purpose = dp
 			}
 		}
-		start := NewStartTurn(text, images, rt.Main(), v.Kind == channel.KindMention, m.DefaultTags, pick, purpose, override)
+		start := NewStartTurn(text, images, rt.Main(), public, m.DefaultTags, pick, purpose, override)
 		return &Turn{run: run, start: start, transientTarget: transientTarget}, nil
 	}
 	sid := rt.Session().SessionID
@@ -210,7 +214,9 @@ func BuildChannelTurn(ctx context.Context, p TurnPort, binding Binding, v channe
 	if !p.ThreadBindingCurrent(binding) {
 		return nil, ErrAdmissionChanged
 	}
-	p.UserSpoke(ctx, rt.Machine(), sid) // unarchived, and its title the user's to keep
-	send := NewSendSpec(sid, text, cid, v.Kind == channel.KindMention, images, override)
+	if m.VerifiedOwner() {
+		p.UserSpoke(ctx, rt.Machine(), sid) // unarchived, and its title the user's to keep
+	}
+	send := NewSendSpec(sid, text, cid, public, images, override)
 	return &Turn{run: run, send: send, transientTarget: transientTarget}, nil
 }

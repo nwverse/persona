@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -47,7 +49,7 @@ func TestAgyOwnerSendPreservesOrchestratorChoice(t *testing.T) {
 			hello["caps"].(map[string]any)["model"] = true
 			companion := dialRuntime(t, n, hello)
 			const sid = "agy-11111111-2222-4333-8444-555555555555"
-			n.state.put(sid, sessionState{Cwd: n.home, Launcher: agyAgent, RuntimeAssistant: assistant})
+			recordtest.Put(n.state, sid, recordtest.Row{Cwd: n.home, Launcher: agyAgent, RuntimeAssistant: assistant})
 			if err := companion.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{{
 				SessionID: sid, Cwd: n.home, Status: proto.StatusIdle, Model: "gemini-pro-orchestrator-neon",
 			}}}); err != nil {
@@ -145,12 +147,12 @@ func TestAgyCatalogOrchestratorSpecAndLocalDefault(t *testing.T) {
     "executor": "Gemini 4 Hydrogen (Medium)"
   }
 }`)
-	def := n.localCLIDefault(agyAgent, "agy", models)
+	def := localDefault(n, agyAgent, "agy", models)
 	if def == nil || def.Model != "gemini-pro-orchestrator-neon" || def.ModelName != "Orchestrator (Neon)" ||
 		def.Effort != "" || def.Orchestrator == nil ||
 		def.Orchestrator.Planner != "gemini-4-neon-xhigh" ||
 		def.Orchestrator.Executor != "gemini-4-hydrogen-medium" {
-		t.Fatalf("unexpected localCLIDefault: %+v", def)
+		t.Fatalf("unexpected local default: %+v", def)
 	}
 }
 
@@ -305,21 +307,12 @@ func TestAgyModelRunOrchestratorSettingsAndValidation(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
 	n, _ := testNode(t)
 
-	// Warm ACP pool must bypass whenever Orchestrator overrides are present.
-	if _, handled, err := n.modelRunAgyWarm(context.Background(), proto.ModelRunParams{
-		Launcher:     "agy",
-		Model:        "gemini-pro-orchestrator-neon",
-		Orchestrator: &proto.OrchestratorConfig{Planner: "gemini-4-neon-xhigh"},
-	}, false, errors.New("timeout")); handled || err != nil {
-		t.Fatalf("expected modelRunAgyWarm bypass, got handled=%v err=%v", handled, err)
-	}
-
-	rawSettings, err := n.agyModelRunSettings("gemini", &proto.OrchestratorConfig{
+	rawSettings, err := modelpool.AgyModelRunSettingsFrom(n.agyDataRoot(), "gemini", &proto.OrchestratorConfig{
 		Planner:  "gemini-4-neon-xhigh",
 		Executor: "gemini-4-hydrogen-medium",
 	}, agyOrchestratorFixtureCatalog())
 	if err != nil {
-		t.Fatalf("agyModelRunSettings: %v", err)
+		t.Fatalf("AgyModelRunSettingsFrom: %v", err)
 	}
 	var cfg map[string]any
 	if err := json.Unmarshal(rawSettings, &cfg); err != nil {

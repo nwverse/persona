@@ -64,9 +64,9 @@ func (s *Service) durableHistory() *durablehistory.Component {
 				if !known {
 					return nil, false
 				}
-				if m, ok := s.fleetMachine(machine); ok {
+				if m, ok := s.fleetMachineByID(machine, false); ok {
 					for i := range list {
-						list[i].Assistant = m.isAssistant(list[i])
+						list[i].Assistant = fleetIsAssistant(m, list[i])
 					}
 				}
 				return list, true
@@ -74,7 +74,7 @@ func (s *Service) durableHistory() *durablehistory.Component {
 			list, err := s.sessions(ctx, machine)
 			return list, err == nil
 		},
-		LogicalConversation: s.historyLogicalConversation,
+		LogicalConversation: s.HistoryLogicalConversation,
 		ObserveLogical: func(ctx context.Context, machine, sid, previous, history string, end int, revision int64) error {
 			logical, ok := s.store().(logicalhistory.LogicalConversationStore)
 			if !ok {
@@ -99,7 +99,7 @@ func (s *Service) durableHistory() *durablehistory.Component {
 			s.logicalHistory().ApplyIndexRevisions(machine, map[string]int64{sid: revision})
 			return nil
 		},
-		PhysicalAliases: s.physicalAliases,
+		PhysicalAliases: s.PhysicalAliases,
 		SameMachine:     s.physicalSameMachine,
 		Shadows: func(ctx context.Context) func(machine, sid string) bool {
 			cfg := s.settings(ctx)
@@ -110,7 +110,7 @@ func (s *Service) durableHistory() *durablehistory.Component {
 		AfterHistorySync: func(ctx context.Context, st durablehistory.PageStore, machine string, c proto.Session) {
 			s.adoptSyncedSpaceConversation(ctx, st, machine, c)
 		},
-	}, durablehistory.WithPendingInteractions(s.pendingInteractionsForSession), durablehistory.WithOpenPlanIDs(s.openPlanIDsForSession)))
+	}, durablehistory.WithPendingInteractions(s.pendingInteractionsForSession), durablehistory.WithOpenPlanIDs(s.openPlanIDsForSession), durablehistory.WithReconnectGrace(s.logicalHistory().ReconnectGrace), durablehistory.WithConnected(s.logicalHistory().Connected)))
 	return s.history.Load()
 }
 
@@ -137,10 +137,6 @@ func (s *Service) historyDirty(k searchKey) bool {
 
 func (s *Service) historyDurableRead(ctx context.Context) (context.Context, context.CancelFunc) {
 	return s.durableHistory().DurableRead(ctx)
-}
-
-func (s *Service) historyMachineOffline(ctx context.Context, machine string) bool {
-	return s.durableHistory().MachineOffline(ctx, machine)
 }
 
 const (

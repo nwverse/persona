@@ -5,10 +5,14 @@
 package agysubagent
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,9 +23,10 @@ import (
 const (
 	// StaleRunningAfter: a subagent listed as running with no sign of life for this long has ended. Swarm workers are
 	// held to it too (agyswarm.Working).
-	StaleRunningAfter = 20 * time.Minute
-	endedRetainFor    = 24 * time.Hour
-	lastTextMaxRunes  = 160
+	StaleRunningAfter      = 20 * time.Minute
+	endedRetainFor         = 24 * time.Hour
+	lastTextMaxRunes       = 160
+	maxExternalOutputBytes = 4 << 20
 )
 
 var (
@@ -63,23 +68,25 @@ type Step struct {
 	content          string
 	errText          string
 	key              string
+	branch           string
 	truncatedContent bool
 	toolCalls        []*ToolCall
 }
 
 // NewStep constructs a Step projection.
-func NewStep(seq int, index *int, typ, status, createdAt, updatedAt, content, errText, key string, truncatedContent bool, calls []*ToolCall) Step {
+func NewStep(seq int, index *int, typ, status, createdAt, updatedAt, content, errText, key, branch string, truncatedContent bool, calls []*ToolCall) Step {
 	return Step{
 		seq: seq, index: index, typ: typ, status: status, createdAt: createdAt, updatedAt: updatedAt,
-		content: content, errText: errText, key: key, truncatedContent: truncatedContent, toolCalls: calls,
+		content: content, errText: errText, key: key, branch: branch, truncatedContent: truncatedContent, toolCalls: calls,
 	}
 }
 
 // Result holds the parent-child authorization set and projected Session.Subagents entries.
 type Result struct {
-	hasInvoke bool
-	children  map[string]bool
-	subagents []proto.Subagent
+	hasInvoke           bool
+	children            map[string]bool
+	subagents           []proto.Subagent
+	companionToolUseIDs map[string]string
 }
 
 // HasInvoke reports whether the transcript referenced any subagent tool.
@@ -91,18 +98,35 @@ func (r Result) Children() map[string]bool { return r.children }
 // Subagents returns the projected Session.Subagents entries.
 func (r Result) Subagents() []proto.Subagent { return r.subagents }
 
+// CompanionToolUseIDs returns the Antigravity ACP companion tool_use_id per child subagent UUID.
+// Companion transcripts derive step identities from (created_at, branch) without mixing in the
+// conversation UUID, unlike Herdr pane transcripts.
+func (r Result) CompanionToolUseIDs() map[string]string { return r.companionToolUseIDs }
+
 // ExternalReader reads truncated step output.txt files inside an opened AGY brain root.
 func ExternalReader(root *os.Root) func(int) string {
 	if root == nil {
 		return nil
 	}
 	return func(stepIdx int) string {
-		p := filepath.Join(".system_generated", "steps", itoa(stepIdx), "output.txt")
-		info, err := root.Stat(p)
-		if err != nil || !info.Mode().IsRegular() {
+		if stepIdx < 0 {
 			return ""
 		}
-		b, err := root.ReadFile(p)
+		p := filepath.Join(".system_generated", "steps", strconv.Itoa(stepIdx), "output.txt")
+		linfo, err := root.Lstat(p)
+		if err != nil || !linfo.Mode().IsRegular() {
+			return ""
+		}
+		f, err := root.Open(p)
+		if err != nil {
+			return ""
+		}
+		defer f.Close()
+		finfo, err := f.Stat()
+		if err != nil || !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+			return ""
+		}
+		b, err := io.ReadAll(io.LimitReader(f, maxExternalOutputBytes))
 		if err != nil {
 			return ""
 		}
@@ -120,22 +144,23 @@ func SplitID(id string) (parent, subUUID string, ok bool) {
 }
 
 type pendingCall struct {
-	name              string
-	role              string
-	typeName          string
-	toolUseID         string
-	action            string
-	targetIDs         []string
-	sendRecipient     string
-	sendChildren      bool
-	sendPrevRunning   bool
-	sendPrevUpdated   time.Time
-	sendExistedChild  bool
-	sendExistedRecord bool
-	sendOK            bool
-	deliveredIDs      []string
-	calledAt          time.Time
-	used              bool
+	name               string
+	role               string
+	typeName           string
+	toolUseID          string
+	companionToolUseID string
+	action             string
+	targetIDs          []string
+	sendRecipient      string
+	sendChildren       bool
+	sendPrevRunning    bool
+	sendPrevUpdated    time.Time
+	sendExistedChild   bool
+	sendExistedRecord  bool
+	sendOK             bool
+	deliveredIDs       []string
+	calledAt           time.Time
+	used               bool
 }
 
 type subRecord struct {
@@ -208,7 +233,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 
 	for stepIdx, step := range steps {
 		stepAt := parseStepTime(step.createdAt, step.updatedAt)
-		switch step.typ {
+		switch normalizeStepType(step.typ) {
 		case "PLANNER_RESPONSE":
 			slots = slots[:0]
 			plannerNum = 0
@@ -228,8 +253,9 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 				name := stripDefaultAPI(tc.name)
 				pc := pendingCall{name: name, calledAt: stepAt}
 				if step.key != "" {
-					pc.toolUseID = "call_" + step.key + "_" + itoa(k)
+					pc.toolUseID = "call_" + step.key + "_" + strconv.Itoa(k)
 				}
+				pc.companionToolUseID = companionToolUseID(step.seq, step.createdAt, step.branch, k)
 				switch name {
 				case "invoke_subagent":
 					res.hasInvoke = true
@@ -294,7 +320,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 			plannerNum = 0
 			plannerHasIndex = false
 			sawOther = false
-		case "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE":
+		case "SYSTEM_MESSAGE":
 			sawOther = true
 			lower := strings.ToLower(step.content)
 			var idleMatches, msgStarts [][]int
@@ -383,6 +409,14 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 					}
 					if rec.sub.ToolUseID == "" && pc.toolUseID != "" {
 						rec.sub.ToolUseID = strings.Clone(pc.toolUseID)
+					}
+					if pc.companionToolUseID != "" {
+						if res.companionToolUseIDs == nil {
+							res.companionToolUseIDs = make(map[string]string)
+						}
+						if res.companionToolUseIDs[id] == "" {
+							res.companionToolUseIDs[id] = strings.Clone(pc.companionToolUseID)
+						}
 					}
 					rec.sub.Running = !failed
 				}
@@ -725,6 +759,10 @@ func resolveGenericOutput(step Step, curNum int, readExternal func(int) string) 
 	return out, !truncated
 }
 
+func normalizeStepType(typ string) string {
+	return strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(typ)), "CORTEX_STEP_TYPE_")
+}
+
 func normalizeStepStatus(status string) string { return AgyStepStatus(status) }
 
 func isLiveStepStatus(status string) bool {
@@ -869,7 +907,7 @@ func nextNoticeBound(after, total int, lists ...[][]int) int {
 
 func extractIdlePreview(tail string) string {
 	const marker = "most recent response:"
-	if idx := strings.Index(strings.ToLower(tail), marker); idx >= 0 {
+	if idx := indexFoldASCII(tail, marker); idx >= 0 {
 		tail = tail[idx+len(marker):]
 	}
 	if cut, _, ok := strings.Cut(tail, "</SYSTEM_MESSAGE>"); ok {
@@ -890,6 +928,52 @@ func extractIdlePreview(tail string) string {
 	return ""
 }
 
+func indexFoldASCII(s, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return 0
+	}
+	if len(s) < n {
+		return -1
+	}
+	first := lowerNeedle[0]
+	for i := 0; i <= len(s)-n; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
+func companionToolUseID(seq int, createdAt, branch string, callIdx int) string {
+	if seq <= 0 {
+		return ""
+	}
+	if createdAt != "" || branch != "" {
+		sum := sha256.Sum256([]byte(createdAt + "\n" + branch))
+		return fmt.Sprintf("call_%d@%x_%d", seq, sum[:10], callIdx)
+	}
+	return fmt.Sprintf("call_%d_%d", seq, callIdx)
+}
+
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if strings.TrimSpace(v) != "" {
@@ -897,18 +981,4 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[i:])
 }

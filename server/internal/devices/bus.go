@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 // What the hub asks of the manager about the machines (devicewire), and what the manager asks of it.
@@ -391,6 +392,7 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	d.usageHistoryRoutes(mux)
 	d.usageDayRoutes(mux)
 	d.usageProjectRoutes(mux)
+	d.usageAnnualReviewRoutes(mux)
 	d.usageDirectionRoutes(mux)
 	d.usageTaskOutcomeRoutes(mux)
 	d.usageWindowRoutes(mux)
@@ -398,8 +400,13 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	d.contentSearchRoutes(mux)
 	d.shareRoutes(mux)
 	d.personaSessionFilterRoutes(mux, route)
+	d.workDirRoutes(route)
+	d.linkRoutingRoutes(mux)
 	route("PUT /api/v1/machines/{mid}/claude-dirs/blocked", d.putClaudeDirsBlocked)
 	route("PUT /api/v1/machines/{mid}/codex-dirs/blocked", d.putCodexDirsBlocked)
 	mux.Handle("/", next)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mux.ServeHTTP(w, r)
+		telemetry.RelayedRoute(r.Context(), r.Pattern)
+	})
 }

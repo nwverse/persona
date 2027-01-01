@@ -35,10 +35,11 @@ const compat = await import('../entry/src/main/ets/models/TaskRouteCompat.ets');
 const domain = await import('../entry/src/main/ets/models/TodoDomainRead.ets');
 const permission = await import('../entry/src/main/ets/core/PermissionTitle.ts');
 
-test('H1: bare /tasks collection GET strictly maps back to /todos for N-1 fallback, POST does not', () => {
+test('H1: bare /tasks collection GET and POST strictly map back to /todos for the absence retry', () => {
   assert.equal(compat.legacyPathForTaskPath('/api/v1/tasks', 'GET'), '/api/v1/todos');
   assert.equal(compat.legacyPathForTaskPath('/api/v1/tasks?manager=work', 'GET'), '/api/v1/todos?manager=work');
-  assert.equal(compat.legacyPathForTaskPath('/api/v1/tasks', 'POST'), undefined);
+  // An unknown-capability create tries /tasks first; only the pre-handler absence retry maps to /todos.
+  assert.equal(compat.legacyPathForTaskPath('/api/v1/tasks', 'POST'), '/api/v1/todos');
 });
 
 test('H1: personal module paths map to legacy /todos twins for the single absence retry', () => {
@@ -164,4 +165,67 @@ test('H1: module-absent classifier accepts only verifiable pre-handler 404 signa
     false
   );
   assert.equal(domain.isModuleAbsentStatus(403, 'forbidden', ''), false);
+});
+
+test('H1: personalItemToWide marks personal items with RFC3339 done_at timestamps as done', () => {
+  const completed = domain.personalItemToWide(
+    { id: 'p-done', title: 'Pay rent', done_at: '2026-12-01T10:00:00Z' },
+    'assistant'
+  );
+  assert.equal(completed.status, 'done');
+  assert.equal(completed.item_type, 'personal');
+  assert.equal(completed.manager, 'assistant');
+
+  const openBlank = domain.personalItemToWide(
+    { id: 'p-open', title: 'Buy milk', done_at: '   ' },
+    'assistant'
+  );
+  assert.equal(openBlank.status, 'open');
+
+  const openNull = domain.personalItemToWide(
+    { id: 'p-null', title: 'Buy bread', done_at: null },
+    'assistant'
+  );
+  assert.equal(openNull.status, 'open');
+
+  const explicitStatus = domain.personalItemToWide(
+    { id: 'p-someday', title: 'Read book', status: 'someday', done_at: '2026-12-01T10:00:00Z' },
+    'assistant'
+  );
+  assert.equal(explicitStatus.status, 'someday');
+});
+
+test('H1: default manager explicit modules marker without personal-todos overrides hub features', () => {
+  const roster = [
+    { id: 'assistant', online: true, tasks_contracts_v1: true, module_features: ['modules'] },
+    { id: 'work', online: true, tasks_contracts_v1: true, module_features: ['modules', 'module.personal-todos'] }
+  ];
+  // Implicit default target (targetManager omitted) must honor assistant's authoritative module_features.
+  assert.deepEqual(
+    domain.resolveTodoDomainCapabilities({
+      features: ['tasks_contracts_v1', 'module.personal-todos'],
+      roster,
+      defaultManager: 'assistant'
+    }),
+    { coreTasks: true, personalTodos: false }
+  );
+  // Explicit default target must also honor assistant's authoritative module_features.
+  assert.deepEqual(
+    domain.resolveTodoDomainCapabilities({
+      features: ['tasks_contracts_v1', 'module.personal-todos'],
+      roster,
+      defaultManager: 'assistant',
+      targetManager: 'assistant'
+    }),
+    { coreTasks: true, personalTodos: false }
+  );
+  // Roster entry IDs with surrounding whitespace match the trimmed lookup target, matching TasksKernel.
+  assert.deepEqual(
+    domain.resolveTodoDomainCapabilities({
+      features: ['tasks_contracts_v1', 'module.personal-todos'],
+      roster: [{ id: ' assistant ', online: true, tasks_contracts_v1: true, module_features: ['modules'] }],
+      defaultManager: 'assistant'
+    }),
+    { coreTasks: true, personalTodos: false }
+  );
 });

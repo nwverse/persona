@@ -22,6 +22,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /** Construct per pairing using the shared routed, pinned client; reject stale responses after unpairing. */
@@ -48,7 +49,7 @@ class HttpAssistantManagement private constructor(
     /** Asking a node to start a CLI and list its models allows up to 70 s on the hub (`models_launchers_routes.go`). */
     private val modelsHttp = http.newBuilder().readTimeout(MODELS_TIMEOUT_SECONDS, TimeUnit.SECONDS).build()
 
-    override fun forManager(manager: String?): AssistantManagement =
+    override fun forManager(manager: String?): HttpAssistantManagement =
         HttpAssistantManagement(base.toString(), token, http, isCurrent, manager.orEmpty())
 
     private fun checkScope() { if (!isCurrent()) throw CancellationException("Pairing changed") }
@@ -485,6 +486,51 @@ class HttpAssistantManagement private constructor(
             client = compactHttp,
         )
     }
+    override suspend fun clearDirection(session: SessionKey, request: DirectionClearRequest): DirectionClearAnswer {
+        require(
+            session.sessionId.isNotBlank() &&
+                request.machineId.isNotBlank() &&
+                request.operationId.isNotBlank() &&
+                request.expectedEpoch >= 1,
+        )
+        checkScope()
+        val url = base.newBuilder().apply {
+            listOf("api", "v1", "assistant", "conversations", session.sessionId, "clear").forEach(::addPathSegment)
+            pinnedManager?.let { setQueryParameter(ManagerQuery, it) }
+        }.build().withRequestManager()
+        val payload = buildJsonObject {
+            put("machine_id", request.machineId)
+            put("operation_id", request.operationId)
+            put("expected_epoch", request.expectedEpoch)
+            request.confirmationToken?.takeIf(String::isNotBlank)?.let { put("confirmation_token", it) }
+        }.toString().toRequestBody("application/json".toMediaType())
+        val httpRequest = Request.Builder().url(url).header("Authorization", "Bearer $token")
+            .apply { pinnedManager?.takeIf(String::isNotBlank)?.let { header(ManagerHeader, it) } }
+            .post(payload).build()
+        return compactHttp.newCall(httpRequest).awaitResponse().use { response ->
+            checkScope()
+            if (response.isSuccessful) {
+                val text = response.body?.string().orEmpty()
+                if (text.isBlank()) {
+                    throw HubFailure(HubError.Protocol, "Empty direction clear response", status = response.code, retryable = false)
+                }
+                val receipt = try {
+                    JsonCodec.decodeFromString<DirectionClearReceipt>(text)
+                } catch (error: SerializationException) {
+                    throw HubFailure(HubError.Protocol, "Invalid direction clear response", status = response.code, retryable = false, cause = error)
+                }
+                DirectionClearAnswer.Receipt(response.code, receipt)
+            } else if (response.code == 409) {
+                val failure = HubFailure.from(response)
+                val refusal = failure.body?.takeIf(String::isNotBlank)?.let { raw ->
+                    runCatching { JsonCodec.decodeFromString<DirectionClearRefusal>(raw) }.getOrNull()
+                }
+                if (refusal != null && refusal.code.raw.isNotBlank()) DirectionClearAnswer.Refused(refusal) else throw failure
+            } else {
+                throw HubFailure.from(response)
+            }
+        }
+    }
     override suspend fun archiveConversation(session: SessionKey) {
         require(session.sessionId.isNotBlank())
         assistant("POST", "conversations", session.sessionId, "archive", body = buildJsonObject { })
@@ -765,9 +811,42 @@ class HttpAssistantManagement private constructor(
         // A refusal could carry more history than the bounded error body. Read the authoritative result.
         if (failure.status == 409) memoryDreams() ?: throw failure else throw failure
     }
+    override suspend fun memoryDreamProposals(): MemoryDreamProposalsResponse? = try {
+        JsonCodec.decodeFromJsonElement(assistant("GET", "memory", "dreams", "proposals"))
+    } catch (failure: HubFailure) {
+        if (failure.status == 404 || failure.status == 403 || failure.status == 405) null else throw failure
+    } catch (_: SerializationException) {
+        // A malformed payload cannot be shown safely; hide the section instead of failing the memory page.
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+    override suspend fun approveMemoryDreamProposal(id: String): MemoryDreamProposalDecisionResponse? =
+        decideMemoryDreamProposal(id, "approve")
+    override suspend fun rejectMemoryDreamProposal(id: String): MemoryDreamProposalDecisionResponse? =
+        decideMemoryDreamProposal(id, "reject")
+    private suspend fun decideMemoryDreamProposal(id: String, action: String): MemoryDreamProposalDecisionResponse? = try {
+        JsonCodec.decodeFromJsonElement(
+            assistant("POST", "memory", "dreams", "proposals", proposalId(id), action, body = buildJsonObject { }),
+        )
+    } catch (failure: HubFailure) {
+        when {
+            failure.status == 404 || failure.status == 405 -> null
+            failure.status == 403 -> throw MemoryDreamProposalForbiddenException(failure.message)
+            failure.status == 409 -> throw MemoryDreamProposalConflictException(failure.code, failure.message)
+            failure.status == 422 -> throw MemoryDreamProposalDeniedException(failure.message)
+            else -> throw failure
+        }
+    } catch (error: SerializationException) {
+        throw HubFailure(HubError.Protocol, "invalid memory suggestion response", cause = error, retryable = false)
+    }
     private fun memoryName(name: String): String {
         require(name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\\' !in name)
         return name
+    }
+    private fun proposalId(id: String): String {
+        require(id.isNotBlank() && id != "." && id != "..")
+        return id
     }
     override suspend fun saveMemory(name: String, content: String) {
         assistant("PUT", "memory", memoryName(name), body = buildJsonObject { put("content", content) })
@@ -810,6 +889,16 @@ class HttpAssistantManagement private constructor(
         throw failure
     }
 
+    override suspend fun agentHighlights() = try {
+        request("GET", listOf("api", "v1", "agents", "highlights")).highlightSections()
+    } catch (error: HubFailure) {
+        if (error.status == 404 || error.status == 405) throw UnsupportedOperationException(error)
+        throw error
+    }
+
+    override suspend fun knowledgeOverview() =
+        request("GET", listOf("api", "v1", "kb", "stats")).knowledgeOverview()
+
     override suspend fun usageDays(days: Int): UsageDays {
         require(days in 1..371) { "days is 1 to 371" }
         val answer = request("GET", listOf("api", "v1", "usage", "days"), query = mapOf("days" to days.toString()))
@@ -833,6 +922,40 @@ class HttpAssistantManagement private constructor(
         require(key.isNotBlank()) { "project key is required" }
         val answer = request("GET", listOf("api", "v1", "usage", "projects", "detail"), query = mapOf("key" to key))
         return JsonCodec.decodeFromJsonElement(answer.getValue("usage"))
+    }
+
+    override suspend fun usageAnnualReview(year: Int?): AnnualReview? {
+        if (year != null) require(year >= 2020) { "year must be >= 2020" }
+        return try {
+            val query = year?.let { mapOf("year" to it.toString()) } ?: emptyMap()
+            val answer = request("GET", listOf("api", "v1", "usage", "annual-review"), query = query)
+            JsonCodec.decodeFromJsonElement<AnnualReview>(answer)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 501 || failure.status == null) null else throw failure
+        } catch (_: IOException) {
+            null
+        }
+    }
+
+    override suspend fun markAnnualReviewSeen(year: Int): Int? {
+        require(year >= 2020) { "year must be >= 2020" }
+        return try {
+            val answer = request(
+                "PUT",
+                listOf("api", "v1", "usage", "annual-review", "seen"),
+                body = buildJsonObject { put("year", year) },
+            )
+            JsonCodec.decodeFromJsonElement<AnnualReviewSeenReply>(answer).seenYear
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 501 || failure.status == 403 || failure.status == null) null
+            else throw failure
+        } catch (_: IOException) {
+            null
+        }
     }
 
     override suspend fun conversationTopics(session: SessionKey): persona.core.contracts.ConversationTopicsRead {

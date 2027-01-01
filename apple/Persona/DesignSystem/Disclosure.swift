@@ -69,7 +69,7 @@ struct DisclosureChevron: View {
 /// #23900). The whole row is a button, and the body's rows come under it once open, lined up with it. In a `Form` or
 /// `List` the header and the body are rows of the section. It stands where the system `DisclosureGroup` stood: the
 /// same three ways to make one, and a modifier on it reaches the header and the body alike: an accessibility identifier
-/// goes on the label, since on the section it replaces every row's own.
+/// goes on the header, since on the section it replaces every row's own.
 struct DisclosureSection<Label: View, Content: View>: View {
     private var external: Binding<Bool>?
     @State private var own = false
@@ -77,6 +77,8 @@ struct DisclosureSection<Label: View, Content: View>: View {
     private var label: () -> Label
     /// Inside a conversation (3.10.1's one exception): the chevron in the row's quiet gray, not the accent.
     private var quiet = false
+    private var identifier: String?
+    private var inline: (kind: DisclosureKind, tint: Color?)?
 
     /// Open while `isExpanded` is true.
     init(isExpanded: Binding<Bool>, @ViewBuilder content: @escaping () -> Content,
@@ -99,19 +101,32 @@ struct DisclosureSection<Label: View, Content: View>: View {
         Button {
             withAnimation(Theme.Motion.standard) { isExpanded.wrappedValue.toggle() }
         } label: {
-            HStack(spacing: Theme.Space.s) {
-                label()
-                Spacer(minLength: Theme.Space.s)
-                DisclosureChevron(open: isExpanded.wrappedValue)
-                    .font(Theme.Font.labelHeavy)
-                    .foregroundStyle(quiet ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Theme.accent))
+            if let inline {
+                DisclosureLabel(kind: inline.kind, open: isExpanded.wrappedValue, tint: inline.tint)
+                    .contentShape(Rectangle().inset(by: -Theme.Space.m))
+            } else {
+                HStack(spacing: Theme.Space.s) {
+                    label()
+                    Spacer(minLength: Theme.Space.s)
+                    DisclosureChevron(open: isExpanded.wrappedValue)
+                        .font(Theme.Font.labelHeavy)
+                        .foregroundStyle(quiet ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Theme.accent))
+                }
+                .contentShape(.rect)
             }
-            .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .accessibilityValue(isExpanded.wrappedValue ? String(localized: "Expanded")
             : String(localized: "Collapsed [Readiness Card ee6046]"))
+        .accessibilityIdentifier(identifier ?? "", isEnabled: identifier != nil)
         if isExpanded.wrappedValue { content() }
+    }
+
+    /// Identifies just the button, even when a composite label has several accessible children.
+    func headerIdentifier(_ identifier: String) -> Self {
+        var copy = self
+        copy.identifier = identifier
+        return copy
     }
 
     /// The same header inside a conversation (a card or a panel in the chat's timeline): its chevron in the row's quiet
@@ -120,6 +135,14 @@ struct DisclosureSection<Label: View, Content: View>: View {
         var copy = self
         copy.quiet = true
         return copy
+    }
+}
+
+extension DisclosureSection where Label == EmptyView {
+    /// An inline fold uses the shared words and leading chevron instead of a named row.
+    init(kind: DisclosureKind, tint: Color? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.init(content: content) { EmptyView() }
+        inline = (kind, tint)
     }
 }
 

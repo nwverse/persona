@@ -30,10 +30,8 @@ func (n *Node) listedPane(ctx context.Context, pane string) (host.Agent, error) 
 	if _, err := n.shellPane(ctx, pane); err != nil {
 		return host.Agent{}, err
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, l := range n.layouts {
-		for _, p := range l.panes {
+	for _, l := range n.panes.View().Layouts() {
+		for p := range l.Panes() {
 			if p.PaneID == pane {
 				return p, nil
 			}
@@ -68,9 +66,10 @@ func (n *Node) hostOfKind(kind string) (host.Host, error) {
 // listedTab checks that the host lists the tab (refreshing once when it does not: a tab opened a moment ago).
 func (n *Node) listedTab(ctx context.Context, h host.Host, tab string) error {
 	has := func() bool {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		_, ok := n.layouts[h.Kind()].slots[tab]
+		l, ok := n.panes.View().LayoutOf(h.Kind())
+		if ok {
+			_, ok = l.Slot(tab)
+		}
 		return ok
 	}
 	if tab == "" {
@@ -145,15 +144,15 @@ func (n *Node) closePane(ctx context.Context, pane string) error {
 		return n.close(ctx, id)
 	}
 	n.mu.Lock()
-	mark := n.personaTabLocked(p)
+	mark := n.terminals.Owner(n.state, n.panes.View(), p)
 	n.mu.Unlock()
 	if validID(mark) {
 		release := n.execution().Recovery().Take(mark)
 		defer release()
-		if err := n.saveStopCause(ctx, mark, proto.StopUser); err != nil {
+		if err := n.SaveStopCause(ctx, mark, proto.StopUser); err != nil {
 			return err
 		}
-		defer n.state.stopped(mark, proto.StopUser)
+		defer n.state.Stopped(mark, proto.StopUser)
 	}
 	org, ref, err := paneCap[host.Organizer](n, pane)
 	if err != nil {
@@ -168,10 +167,8 @@ func (n *Node) closePane(ctx context.Context, pane string) error {
 
 // sessionOfPane is the agent session bound to a pane ("" for a plain shell); the same one every time when two claim it.
 func (n *Node) sessionOfPane(pane string) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
 	best := ""
-	for id, a := range n.agents {
+	for id, a := range n.panes.View().Agents() {
 		if a.PaneID == pane && (best == "" || id < best) {
 			best = id
 		}
@@ -412,7 +409,7 @@ func (n *Node) gitOp(ctx context.Context, dir, op string) (proto.PaneGitResult, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, gitOpTimeout+15*time.Second)
 	defer cancel()
-	st, err := n.gitStatus(ctx, dir)
+	st, err := gitopsService(n).GitStatus(ctx, dir)
 	if err != nil {
 		return res, err
 	}
@@ -427,7 +424,7 @@ func (n *Node) gitOp(ctx context.Context, dir, op string) (proto.PaneGitResult, 
 		}
 		res.Outcome, res.Message, res.Output = proto.GitOutcomeFetched, "Fetched", clip(out)
 	case "pull":
-		r, err := n.gitPull(ctx, st.Root)
+		r, err := gitopsService(n).GitPull(ctx, st.Root)
 		if err != nil {
 			return res, err
 		}

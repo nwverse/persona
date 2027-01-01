@@ -56,6 +56,10 @@ type Fetch[T any] func(ctx context.Context, q historywire.Query, cursor string) 
 // source's own cursor. The window's end is brought down to the key's time, so a source is not paged from its newest
 // row for every page of the merge. complete: every page read said so.
 func Collect[T any](ctx context.Context, fetch Fetch[T], q historywire.Query) (sessionhistory.Part[T], bool, error) {
+	if q.Limit <= 0 {
+		var empty sessionhistory.Part[T]
+		return empty, true, nil
+	}
 	after := CursorKey(q)
 	sub := historywire.Query{Since: q.Since, Until: q.Until, Limit: min(historywire.MaxLimit, q.Limit+50)}
 	if after != nil {
@@ -65,6 +69,7 @@ func Collect[T any](ctx context.Context, fetch Fetch[T], q historywire.Query) (s
 	}
 	var part sessionhistory.Part[T]
 	var cursor string
+	var seenCursors map[string]struct{}
 	complete := true
 	in := func(k sessionhistory.Key) bool {
 		return k.Millis >= q.Since.UnixMilli() && k.Millis < sub.Until.UnixMilli() && (after == nil || after.Before(k))
@@ -90,13 +95,21 @@ func Collect[T any](ctx context.Context, fetch Fetch[T], q historywire.Query) (s
 		if page.reached != nil && in(*page.reached) {
 			reach(*page.reached)
 		}
-		if page.next == "" || page.next == cursor {
+		if page.next == "" {
 			part.Items, part.Reached = sessionhistory.Sorted(part.Items), nil
 			return part, complete, nil
+		}
+		if _, repeated := seenCursors[page.next]; repeated {
+			part.Items, part.Reached = sessionhistory.Sorted(part.Items), nil
+			return part, false, nil
 		}
 		if len(part.Items) >= q.Limit {
 			break
 		}
+		if seenCursors == nil {
+			seenCursors = make(map[string]struct{}, 4)
+		}
+		seenCursors[page.next] = struct{}{}
 		cursor = page.next
 	}
 	part.Items, part.More = sessionhistory.Sorted(part.Items), true

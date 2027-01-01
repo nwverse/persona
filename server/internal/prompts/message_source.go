@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -32,6 +33,38 @@ type messageSourceMetadata struct {
 	proto.MessageSource
 	Author  string `json:"author,omitempty"`
 	RelayID string `json:"relay_id,omitempty"`
+}
+
+// ShareInputText carries an opaque delivery tag in the existing owner envelope.
+// It grants no authority. Only the manager can match it to a receipt.
+func ShareInputText(text string, tag devicewire.ShareInputTag) string {
+	return messageSourceText(text, struct {
+		Author string                   `json:"author"`
+		Tag    devicewire.ShareInputTag `json:"share_input"`
+	}{"user", tag})
+}
+
+// CutShareInputTag accepts only a leading, canonical owner envelope. A quoted
+// block or an unrelated source must never be treated as a delivery tag.
+func CutShareInputTag(text string) (string, devicewire.ShareInputTag) {
+	if !strings.Contains(text, `"share_input"`) {
+		return text, ""
+	}
+	blocks, _ := compat.FindLeadingContextBlocks(text)
+	for _, b := range blocks {
+		if !sourceKindRe.MatchString(b.Attrs()) {
+			continue
+		}
+		var meta struct {
+			Tag devicewire.ShareInputTag `json:"share_input"`
+		}
+		if json.Unmarshal([]byte(text[b.OpenEnd():b.CloseAt()]), &meta) == nil && meta.Tag.Valid() &&
+			text[b.Start():b.End()] == strings.TrimSpace(ShareInputText("", meta.Tag)) {
+			return text[:b.Start()] + strings.TrimPrefix(text[b.End():], "\n"), meta.Tag
+		}
+		break
+	}
+	return text, ""
 }
 
 // MessageSourceText persists provenance in the native transcript, not a short-lived
@@ -238,6 +271,69 @@ func ItemSource(it proto.Item) *proto.MessageSource {
 	return proto.SourceFromInjected(ParseInjected(it.Text))
 }
 
+// StructuredItemSource returns only structured provenance carried on it.Source or in a verified leading
+// <persona-context kind="message-source"> JSON envelope, honoring the owner-authored sentinel and delivery-ID bindings.
+// Unlike ItemSource, it never falls back to matching prose templates or body text heuristics.
+func StructuredItemSource(it proto.Item) *proto.MessageSource {
+	if it.Source != nil && it.Source.Kind != "" {
+		return it.Source
+	}
+	if it.Role != "user" || it.Kind != proto.KindText || it.From != "" {
+		return nil
+	}
+	if strings.HasPrefix(it.ClientMsgID, proto.A2ADeliveryPrefix) && RelayMessageID(it.Text) == it.ClientMsgID {
+		if source, found := sourceMetadata(it.Text); found && source != nil && source.Kind == proto.SourceConversation {
+			return source
+		}
+		return nil
+	}
+	if strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix+"relay-") {
+		relayID := RelayMessageID(it.Text)
+		if source, _ := sourceMetadata(it.Text); source != nil {
+			if relayID == "" {
+				if source.Kind == proto.SourceSupervision {
+					return source
+				}
+				return nil
+			}
+			if it.ClientMsgID == proto.SegmentOnceIDPrefix+relayID {
+				switch source.Kind {
+				case proto.SourceSupervision, proto.SourceConversation, proto.SourceExtension, proto.SourceNotice:
+					return source
+				case proto.SourceReaction:
+					if string(source.ReactionID) == relayID {
+						return source
+					}
+				}
+			}
+		}
+		return nil
+	}
+	if strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix+"sched-") {
+		relayID := RelayMessageID(it.Text)
+		if relayID == "" || it.ClientMsgID == proto.SegmentOnceIDPrefix+relayID {
+			if source, _ := sourceMetadata(it.Text); source != nil {
+				switch source.Kind {
+				case proto.SourcePatrol, proto.SourceFollowup, proto.SourceScheduledTask:
+					return source
+				}
+			}
+		}
+		return nil
+	}
+	if it.ClientMsgID == "" {
+		if source, found := sourceMetadata(it.Text); found {
+			if source != nil && source.Kind == proto.SourceReaction {
+				if id := RelayMessageID(it.Text); id != "" && id != string(source.ReactionID) {
+					return nil
+				}
+			}
+			return source
+		}
+	}
+	return nil
+}
+
 // DeliveredSource is the provenance a message's text carries in front of it when Persona delivered it for someone
 // else (#22046): a message-source block that is not the owner's mark, or the canonical relay envelope. Unlike ItemSource
 // it reads no ids and none of Persona's templates (a message the owner wrote that merely looks like one stays theirs),
@@ -273,6 +369,18 @@ func legacyNoticeSource(it proto.Item) *proto.MessageSource {
 	if !managerDerivedID(it.ClientMsgID) {
 		return nil
 	}
+	// Some transcripts retain the source block but drop the structured field.
+	// Only manager-derived IDs qualify. An app send can quote the entire update.
+	if src, found := sourceMetadata(it.Text); found {
+		if src != nil && src.Kind == proto.SourceNotice && src.Title == "Inbox" {
+			return src
+		}
+		return nil
+	}
+	// Older scoped deliveries bound the event to the same ID in the transcript.
+	if strings.HasPrefix(it.Text, "<persona_inbox_event>"+it.ClientMsgID+"</persona_inbox_event>") {
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Inbox"}
+	}
 	return AutomatedDeliverySource(it.Text)
 }
 
@@ -302,6 +410,10 @@ func AutomatedDeliverySource(text string) *proto.MessageSource {
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Wait until"}
 	case strings.HasPrefix(head, "[Persona PR Event — automated hub notification, not a user instruction]"):
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "PR event"}
+	case strings.HasPrefix(head, "[Node recovery]"):
+		// The manager's node-recovery sweep wakes a task's Agent after a long outage; it is a system delivery,
+		// not the owner answering a pending decision (taskapp.FormatRecoveryWakeMessage).
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Node recovery"}
 	// Older deploy_skipped wakes were localized without the English header; match the three
 	// shipped locales by their fixed first sentence. i18n-ignore: these are hub-rendered data.
 	case strings.HasPrefix(head, "Local deployment skipped the commit you were waiting for."):

@@ -4,9 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/codexapptest"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sqlitecli"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +11,14 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
 
 // Universal codexapp shard helpers (Refs #33387); helpers only, no Test/Benchmark/Fuzz/Example.
@@ -35,9 +40,8 @@ func projectSQL(t *testing.T, home, sql string) string {
 // invoke several sqlite3 subprocesses (desktop projects and sidebar threads). Under multi-shard CPU contention that
 // scan can outlast the production 100ms/300ms budgets, and a list that stops waiting leaves the home's threads out of
 // its rows (#15981, #15990). Stall-isolation tests use boundedTestNode to keep the production budgets.
-func fixtureCodexIndex(r *codexRegistry) {
-	r.index.scanWait = 5 * time.Second
-	r.index.listWait = 5 * time.Second
+func fixtureCodexIndex(n *Node) {
+	fixtureIndex(n, codexhome.NewHomeIndex(5*time.Second, 5*time.Second, 0))
 }
 
 const (
@@ -67,9 +71,7 @@ func writeCodexApp(t *testing.T, home, project, sql string) {
 		t.Fatal(err)
 	}
 	sqliteWrite(t, filepath.Join(home, "state_5.sqlite"), sql)
-	codexAppDBs.Lock()
-	clear(codexAppDBs.byHome) // read the database again now, not after codexAppDBRefresh (under any spelling of home)
-	codexAppDBs.Unlock()
+	appdb.StateRows.Reset()
 }
 
 func codexAppRow(id, rollout, cwd, name string, updated time.Time, archived int, originator ...string) string {
@@ -108,17 +110,17 @@ func codexHistoryNode(t *testing.T) (*Node, *fakeHerdr, string) {
 	if err := os.WriteFile(filepath.Join(dir, "rollout-2026-11-02T10-00-00-"+startThread+".jsonl"), append(meta, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	fixtureCodexIndex(n.codices)
-	n.configureCodex(proto.CodexConfig{}) // ~/.codex is the legacy home: its thread ids are the session ids
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	fixtureCodexIndex(n)
+	n.codexPool.Configure(proto.CodexConfig{}) // ~/.codex is the legacy home: its thread ids are the session ids
 	return n, f, cwd
 }
 
 func forgetMetas(n *Node) {
 	n.mu.Lock()
-	clear(n.metas)
+	n.transcriptMetaCache.Metas().Clear()
 	n.mu.Unlock()
 }
 
@@ -129,14 +131,16 @@ func codexAppNode(t *testing.T) (*Node, *fakeCodexBus, *fakeCodexAppSeed, *[]str
 	busHome, bus := startFakeCodexBus(t, "")
 	n, _ := testNode(t)
 	n.dir, n.home = t.TempDir(), filepath.Dir(busHome)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{})
+	n.transcriptMetaCache.ClearMetaAndScans()
 	shellLaunchers(t)
 	cli := writeExecutable(t, filepath.Join(t.TempDir(), "codex"), "#!/bin/sh\n")
 	seed := &fakeCodexAppSeed{}
 	opened := &[]string{}
-	oldCLI, oldSeed, oldOpen := codexAppCLI, seedCodexAppChat, openCodexThread
+	oldCLI, oldSeed, oldOpen := codexAppCLI, codexdesktop.StartChat, codexdesktop.OpenCodexThread
 	codexAppCLI = func() (string, error) { return cli, nil }
-	seedCodexAppChat = func(_ context.Context, cli, home, dir, title string) (string, error) {
+	codexdesktop.StartChat = func(_ context.Context, cli, home, dir, title string) (string, error) {
 		seed.mu.Lock()
 		defer seed.mu.Unlock()
 		if seed.fail != nil {
@@ -144,19 +148,19 @@ func codexAppNode(t *testing.T) (*Node, *fakeCodexBus, *fakeCodexAppSeed, *[]str
 		}
 		thread := newUUID()
 		seed.seeds = append(seed.seeds, codexAppSeed{cli, home, dir, title, thread})
-		writeCodexAppRollout(t, home, thread, codexAppClient, dir)
+		writeCodexAppRollout(t, home, thread, codexdesktop.ClientName, dir)
 		bus.later = thread
 		return thread, nil
 	}
 	var mu sync.Mutex
-	openCodexThread = func(thread string) error {
+	codexdesktop.OpenCodexThread = func(thread string) error {
 		mu.Lock()
 		*opened = append(*opened, thread)
 		mu.Unlock()
 		bus.opened.Store(true)
 		return nil
 	}
-	t.Cleanup(func() { codexAppCLI, seedCodexAppChat, openCodexThread = oldCLI, oldSeed, oldOpen })
+	t.Cleanup(func() { codexAppCLI, codexdesktop.StartChat, codexdesktop.OpenCodexThread = oldCLI, oldSeed, oldOpen })
 	return n, bus, seed, opened
 }
 

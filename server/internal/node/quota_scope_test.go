@@ -1,19 +1,51 @@
 package node
 
 import (
-	"os"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"path/filepath"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// The quota-scope precedence rule lives in the quota owner; this root case
+// verifies the node-bound Claude/Codex profile sources feed it correctly. The
+// owner-side table runs with local fakes in agentexec/usagequota.
+func TestTerminalQuotaScopeWiredToProfileSources(t *testing.T) {
+	home := t.TempDir()
+	claudePath := filepath.Join(home, ".claude", "projects", "-home", "s1.jsonl")
+	codexHome := filepath.Join(home, ".codex")
+	n := &Node{home: home, allowTempCodexHomes: true}
+	resetCodexPool(n)
+	const thread = "abcdef01-1111-4222-8000-000000000020"
+	fixtureSource(n.codexPool, thread, codexdaemon.NewSource(codexHome, thread, ""))
+	n.localTranscripts.Paths().Replace(map[string]string{"s1": claudePath}, nil)
+	for _, tc := range []struct {
+		id, agent, want string
+	}{
+		{"s1", "claude", usagequota.ProfileScopeForDir("claude", filepath.Join(home, ".claude"), realPath)},
+		{"s1", "", usagequota.ProfileScopeForDir("claude", filepath.Join(home, ".claude"), realPath)},
+		{thread, "codex", usagequota.ProfileScopeForDir("codex", codexHome, realPath)},
+		{"s1", "cursor", ""},
+		{"missing", "codex", ""},
+	} {
+		row := proto.Session{SessionID: tc.id, Agent: tc.agent, TurnErrorKind: proto.TurnErrorUsageLimit}
+		n.setTerminalQuotaScope(&row)
+		if got := row.QuotaScope(); got != tc.want {
+			t.Fatalf("%s/%s scope %q, want %q", tc.id, tc.agent, got, tc.want)
+		}
+	}
+}
+
 func TestAgyProfileRuntimeScopeSurvivesUpdatesHistoryAndReconnect(t *testing.T) {
-	host := &runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}}
-	node := &Node{state: newState()}
+	host := saidHello(&runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}})
+	node := &Node{state: newRecords()}
 	row := proto.Session{SessionID: "agy-limited", Launcher: "agy", TurnErrorKind: proto.TurnErrorUsageLimit}
 	offline := normalizeRuntimeSessions(host, []proto.Session{row})[0]
-	node.state.merge(map[string]sessionState{row.SessionID: {Launcher: "agy@work"}})
+	recordtest.Load(node.state, map[string]recordtest.Row{row.SessionID: {Launcher: "agy@work"}})
 	node.decorateState(&offline, false)
 	live := node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil)[0]
 	history := node.normalizeRuntimeRowsWithForkDenied(host, []proto.Session{row}, func(_, text string) string { return text }, nil)[0]
@@ -29,51 +61,9 @@ func TestAgyProfileRuntimeScopeSurvivesUpdatesHistoryAndReconnect(t *testing.T) 
 func TestCodexAliasQuotaScopesUseConfiguredHomes(t *testing.T) {
 	dir := t.TempDir()
 	first, second := filepath.Join(dir, "one"), filepath.Join(dir, "two")
-	aliases, _ := parseCodexAliases("one\x1fCODEX_HOME=" + first + "\x1fcodex\x1f\x1etwo\x1fCODEX_HOME=" + second + "\x1fcodex\x1f")
-	if len(aliases) != 2 || aliases[0].QuotaScope != quotaProfileScope("codex", first) ||
-		aliases[1].QuotaScope != quotaProfileScope("codex", second) || aliases[0].QuotaScope == aliases[1].QuotaScope {
+	aliases, _ := launchers.ParseCodexAliases("one\x1fCODEX_HOME=" + first + "\x1fcodex\x1f\x1etwo\x1fCODEX_HOME=" + second + "\x1fcodex\x1f")
+	if len(aliases) != 2 || aliases[0].QuotaScope != usagequota.ProfileScopeForDir("codex", first, realPath) ||
+		aliases[1].QuotaScope != usagequota.ProfileScopeForDir("codex", second, realPath) || aliases[0].QuotaScope == aliases[1].QuotaScope {
 		t.Fatalf("Codex accounts: %+v", aliases)
-	}
-}
-
-func TestNodeRuntimeQuotaScopeFollowsAgyAccountSignIn(t *testing.T) {
-	home := t.TempDir()
-	agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
-	if err := os.MkdirAll(agyDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	tokenPath := filepath.Join(agyDir, "antigravity-oauth-token")
-	n := &Node{home: home}
-
-	if err := os.WriteFile(tokenPath, []byte(`{"id_token_email":"a@example.com","refresh_token":"rt-a","access_token":"at-1"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	scopeA1 := n.runtimeQuotaScope(agyRuntimeID, agyAgent)
-
-	// Access-token refresh of the same account keeps the quota scope stable.
-	if err := os.WriteFile(tokenPath, []byte(`{"id_token_email":"a@example.com","refresh_token":"rt-a","access_token":"at-2"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	scopeA2 := n.runtimeQuotaScope(agyRuntimeID, agyAgent)
-	if scopeA1 != scopeA2 {
-		t.Fatalf("same account access-token refresh changed quota scope: %q != %q", scopeA1, scopeA2)
-	}
-	if !proto.MatchesRuntimeQuotaScope(scopeA1, agyRuntimeID, agyAgent) {
-		t.Fatalf("signed-in scope %q does not match runtime:agy base scope", scopeA1)
-	}
-	if scopeA1 == proto.RuntimeQuotaScope(agyRuntimeID, agyAgent) {
-		t.Fatalf("signed-in scope %q equals bare unscoped value", scopeA1)
-	}
-
-	// Switching accounts produces a distinct quota scope that still matches runtime:agy.
-	if err := os.WriteFile(tokenPath, []byte(`{"id_token_email":"b@example.com","refresh_token":"rt-b","access_token":"at-3"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	scopeB := n.runtimeQuotaScope(agyRuntimeID, agyAgent)
-	if scopeB == scopeA1 {
-		t.Fatalf("account switch kept same quota scope %q", scopeB)
-	}
-	if !proto.MatchesRuntimeQuotaScope(scopeB, agyRuntimeID, agyAgent) {
-		t.Fatalf("switched-account scope %q does not match runtime:agy base scope", scopeB)
 	}
 }

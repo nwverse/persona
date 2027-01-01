@@ -36,6 +36,7 @@ import persona.core.contracts.Item
 import persona.core.contracts.ItemsResponse
 import persona.core.contracts.Machine
 import persona.core.contracts.MetricSample
+import persona.core.contracts.Resolution
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
@@ -136,6 +137,8 @@ internal class SpatialConnectionCoordinator(
     private val onFinalizeCancelVoice: (Long) -> Unit,
     private val onEnsureTerminalPreview: (SessionKey, Long?, Boolean) -> Unit,
     private val onRefreshSessionReview: (SessionKey) -> Unit,
+    /** The headset link of one hub connection; null in tests that do not exercise the resident assistant. */
+    private val residentLink: SpatialResidentHubLink? = null,
 ) {
     private val pairing = PairingJobs(runtime.hubStorageLock)
     private val disconnectCoalescer = DisconnectPersistenceCoalescer()
@@ -469,6 +472,25 @@ internal class SpatialConnectionCoordinator(
     internal fun advanceLifecycleGenForTest(): Long = synchronized(runtime.hubStorageLock) {
         runtime.lifecycleGen += 1L
         runtime.lifecycleGen
+    }
+
+    /** One small read over the existing connection: proves it still works and brings the pending cards up to date. */
+    suspend fun fetchPendingInteractions(expectedHubGen: Long): List<Interaction>? {
+        val transport = synchronized(runtime.hubStorageLock) {
+            runtime.activeChatTransport.takeIf { runtime.lifecycleGen == expectedHubGen }
+        } ?: return null
+        val pending = try {
+            transport.interactions()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return null
+        }
+        synchronized(runtime.hubStorageLock) {
+            if (runtime.lifecycleGen != expectedHubGen) return null
+            state.update { it.withPendingInteractions(pending) }
+        }
+        return pending
     }
 
     /**
@@ -863,11 +885,16 @@ internal class SpatialConnectionCoordinator(
                 demo.close()
                 return@launch
             }
+            val demoConnection = SpaceProDemoHubConnection(demo, childScope)
 
             val assistantInfo = runCatching { demo.assistant() }.getOrNull()
             val mainId = (assistantInfo?.get("main") as? JsonPrimitive)?.contentOrNull
-            val machines = runCatching { demo.machines() }.getOrDefault(emptyList())
-            val rawSessions = runCatching { demo.sessions() }.getOrDefault(emptyList())
+            val machines = SpaceProWebDemoSeed.mergedMachines(
+                runCatching { demo.machines() }.getOrDefault(emptyList()),
+            )
+            val rawSessions = SpaceProWebDemoSeed.mergedSessions(
+                runCatching { demo.sessions() }.getOrDefault(emptyList()),
+            )
             val demoNow = Instant.now()
             val demoWorkGroupName = localizedContext.getString(R.string.spacepro_assistant_threads_demo_group_work)
             val demoReadingGroupName = localizedContext.getString(R.string.spacepro_assistant_threads_demo_group_reading)
@@ -946,6 +973,9 @@ internal class SpatialConnectionCoordinator(
                 ?: machines.firstOrNull()?.id
                 ?: "demo-mac"
             val demoSyntheticSeedItems = LinkedHashMap<SessionKey, MutableList<Item>>()
+            SpaceProWebDemoSeed.itemsBySession.forEach { (key, seeded) ->
+                demoSyntheticSeedItems.putIfAbsent(key, seeded.toMutableList())
+            }
             val sessions = if (nonMainAssistantIdx == 0) {
                 val syntheticSecondary = Session(
                     machineId = demoAssistantMachineId,
@@ -1076,7 +1106,9 @@ internal class SpatialConnectionCoordinator(
                     watch3Status = localizedContext.getString(R.string.spacepro_routines_watch_status_completed),
                 ),
             )
-            val interactions = runCatching { demo.interactions() }.getOrDefault(emptyList())
+            val interactions = SpaceProWebDemoSeed.mergedInteractions(
+                runCatching { demo.interactions() }.getOrDefault(emptyList()),
+            )
             val rawDemoInbox = runCatching { SpatialParityCodecs.parseInboxItems(demo.inbox()) }.getOrDefault(emptyList())
             val demoInbox = enrichDemoInboxItems(rawDemoInbox, localizedContext, demoNow)
             val demoZone = ZoneId.systemDefault()
@@ -1291,6 +1323,9 @@ internal class SpatialConnectionCoordinator(
                         selectedLanguageTag = current.selectedLanguageTag,
                         spatialAppearance = current.spatialAppearance,
                         spatialTypographyScale = current.spatialTypographyScale,
+                        preferMacDesktopWebShell = current.preferMacDesktopWebShell,
+                        webShellRoute = current.webShellRoute,
+                        webShellRouteEpoch = current.webShellRouteEpoch,
                         sidebarCollapsed = savedDemoWorkspace?.sidebarCollapsed ?: current.sidebarCollapsed,
                         overviewWindowOpen = current.overviewWindowOpen,
                         overviewExcludedByFocus = runtime.overviewExcludedByFocus,
@@ -1381,7 +1416,7 @@ internal class SpatialConnectionCoordinator(
                 }
                 swarmBoardCoordinator.seedDemoSummariesLocked()
                 sessionStreamCoordinator.attachHubCollectorsLocked(
-                    connection = demo,
+                    connection = demoConnection,
                     hubGen = demoGen,
                     activeScope = childScope,
                     chatTransport = demoTransport,
@@ -1420,6 +1455,7 @@ internal class SpatialConnectionCoordinator(
                     selectedLanguageTag = it.selectedLanguageTag,
                     spatialAppearance = it.spatialAppearance,
                     spatialTypographyScale = it.spatialTypographyScale,
+                    preferMacDesktopWebShell = it.preferMacDesktopWebShell,
                     sidebarCollapsed = it.sidebarCollapsed,
                     overviewWindowOpen = it.overviewWindowOpen,
                     overviewExcludedByFocus = runtime.overviewExcludedByFocus,
@@ -2018,6 +2054,7 @@ internal class SpatialConnectionCoordinator(
                     selectedLanguageTag = it.selectedLanguageTag,
                     spatialAppearance = it.spatialAppearance,
                     spatialTypographyScale = it.spatialTypographyScale,
+                    preferMacDesktopWebShell = it.preferMacDesktopWebShell,
                     sidebarCollapsed = it.sidebarCollapsed,
                     overviewWindowOpen = it.overviewWindowOpen,
                     overviewExcludedByFocus = runtime.overviewExcludedByFocus,
@@ -2070,6 +2107,23 @@ internal class SpatialConnectionCoordinator(
         previousHubId?.let { sshTunnel.ways.close(it) }
     }
 
+    /**
+     * Takes the module flags among [features], which the default assistant runs with now: from each hello, and from the
+     * managers roster, because a module switched while the connection stays up brings no new hello.
+     * Caller MUST hold [SpatialHubRuntime.hubStorageLock].
+     */
+    fun onHubModulesLocked(features: Collection<String>) {
+        val flags = HubModuleFlags.of(features)
+        if (flags == state.value.hubModuleFlags) return
+        state.update { it.copy(hubModuleFlags = flags) }
+        val hubId = runtime.activeHubId ?: return
+        runtime.appContext?.let { HubModuleFlags.save(it, hubId, flags) }
+    }
+
+    internal fun connectLiveHubForTest(hubId: String, address: String): Boolean = synchronized(runtime.hubStorageLock) {
+        connectLiveHubLocked(hubId = hubId, address = address, token = "tok", fingerprint = null, deviceId = null) != null
+    }
+
     private fun connectLiveHubLocked(
         hubId: String,
         address: String,
@@ -2110,8 +2164,9 @@ internal class SpatialConnectionCoordinator(
             deviceId = deviceId,
             // R21-P1-7 / R34-P1-2: Subscribe to hub `managers` roster pushes and `extension_operations` lifecycle
             // events so remote default-manager changes or remote uninstalls immediately invalidate local trust authority!
-            clientFeatures = setOf("managers", "extension_operations"),
+            clientFeatures = setOf("managers", "extension_operations", SpatialResidentFrames.PRESENCE_FEATURE),
             tunnels = sshTunnel.tunnelsFor(hubId, activeAddress),
+            deviceFormFactor = SpatialResidentFrames.FORM_FACTOR,
         )
         lateinit var chatTransport: HubChatTransport
         lateinit var messageTransport: HttpMessageTransport
@@ -2121,6 +2176,7 @@ internal class SpatialConnectionCoordinator(
             config = config,
             initialNetwork = lastKnownNetwork,
             onReady = { conn ->
+                residentLink?.onSocketReady(conn, hubGen)
                 // Reset any stale prior-socket grants ONCE while preserving terminals already subscribed on this
                 // exact socket generation, and immediately resubscribe remaining tracked terminals BEFORE HTTP
                 // hydration starts so slow HTTP calls or the 8s onReady timeout never strand terminal streams.
@@ -2172,7 +2228,7 @@ internal class SpatialConnectionCoordinator(
                         machineManagementCoordinator?.markSocketReadyLocked(hubGen, conn, readySockGen)
                     }
                 }
-                refreshLiveSnapshot(
+                val refreshed = refreshLiveSnapshot(
                     hubGen = hubGen,
                     connection = conn,
                     hubScope = hubScope,
@@ -2182,10 +2238,12 @@ internal class SpatialConnectionCoordinator(
                     terminalTransport = terminalTransport,
                     inboxTransport = inboxTransport,
                 )
+                if (refreshed) residentLink?.onSnapshotReady(hubGen)
             },
             connectOnCreation = false,
             ways = sshTunnel.ways,
         )
+        residentLink?.onConnectionCreated(connection, deviceId, hubGen, childScope)
         chatTransport = HubChatTransport(connection)
         messageTransport = HttpMessageTransport(hubScope, connection, childScope)
         terminalTransport = HubTerminalTransport(connection)
@@ -2237,6 +2295,7 @@ internal class SpatialConnectionCoordinator(
         val savedHubCustomPresets = runtime.appContext?.let {
             SpatialWorkspacePrefs.loadCustomPresets(it, hubId)
         }.orEmpty()
+        val savedHubModuleFlags = runtime.appContext?.let { HubModuleFlags.load(it, hubId) }.orEmpty()
 
         val preparedRecovery = composerRecovery?.let {
             messageSendCoordinator.prepareAndRestoreComposerRecoveryLocked(it)
@@ -2249,6 +2308,9 @@ internal class SpatialConnectionCoordinator(
                 selectedLanguageTag = current.selectedLanguageTag,
                 spatialAppearance = current.spatialAppearance,
                 spatialTypographyScale = current.spatialTypographyScale,
+                preferMacDesktopWebShell = current.preferMacDesktopWebShell,
+                webShellRoute = current.webShellRoute,
+                webShellRouteEpoch = current.webShellRouteEpoch,
                 drafts = preparedRecovery?.drafts ?: emptyMap(),
                 composerGenerations = preparedRecovery?.composerGenerations ?: emptyMap(),
                 pendingPhotos = preparedRecovery?.pendingPhotos ?: emptyMap(),
@@ -2258,6 +2320,7 @@ internal class SpatialConnectionCoordinator(
                 overviewFocusEpoch = runtime.overviewFocusEpoch,
                 detachedFocusEpoch = sessionStreamCoordinator.detachedFocusEpochLocked(),
                 savedWorkspace = savedHubWorkspace,
+                hubModuleFlags = savedHubModuleFlags,
                 activeDeskPreset = null,
                 customDeskPresets = savedHubCustomPresets,
                 activeCustomDeskPresetId = null,
@@ -2427,6 +2490,7 @@ internal class SpatialConnectionCoordinator(
             connection.currentHello.collect { hello ->
                 synchronized(runtime.hubStorageLock) {
                     if (runtime.isCurrentLiveConnection(hubGen, connection)) {
+                        hello?.let { onHubModulesLocked(it.hello.features) }
                         extensionsCoordinator?.onSocketHelloChangedLocked(hubGen, connection, hello?.generation)
                         extensionMarketsCoordinator?.onSocketHelloChangedLocked(hubGen, connection, hello?.generation)
                         machineManagementCoordinator?.onSocketHelloChangedLocked(hubGen, connection, hello?.generation)
@@ -3257,6 +3321,7 @@ internal class SpatialConnectionCoordinator(
                 activeRemoteScreenMachineId = null,
                 approvalReceipt = null,
                 hubFeatures = emptySet(),
+                hubModuleFlags = emptySet(),
                 sessionReviews = emptyMap(),
                 secondOpinions = emptyMap(),
                 savedPrompts = SpatialSavedPromptsState(),
@@ -3612,7 +3677,7 @@ internal class SpaceProDemoTransport(
     private val olderOverlays = HashMap<SessionKey, DemoOlderOverlay>()
 
     override suspend fun sessions(): List<Session> {
-        val base = delegate.sessions()
+        val base = SpaceProWebDemoSeed.mergedSessions(delegate.sessions())
         return synchronized(hubStorageLock) {
             if (demoSessionOverrides.isEmpty()) return@synchronized base
             val byKey = LinkedHashMap<SessionKey, Session>(base.size + demoSessionOverrides.size)
@@ -3621,6 +3686,20 @@ internal class SpaceProDemoTransport(
                 if (row.archived || row.deleted) byKey.remove(key) else byKey[key] = row
             }
             byKey.values.toList()
+        }
+    }
+
+    override suspend fun resolve(id: String, resolution: Resolution) {
+        if (SpaceProWebDemoSeed.interactions.none { it.id == id }) {
+            delegate.resolve(id, resolution)
+            return
+        }
+        state.update { current ->
+            current.copy(
+                pendingInteractions = current.pendingInteractions.filterNot { interaction ->
+                    interaction.id == id
+                },
+            )
         }
     }
 

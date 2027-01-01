@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -46,7 +47,7 @@ func TestIdleAgentIsClosed(t *testing.T) {
 		t.Fatalf("the todo lost its agent: %+v", a)
 	}
 	off := 0
-	setSettings(t, s, func(v *Settings) { v.IdleCloseHours = &off })
+	setSettings(t, s, func(v *Settings) { v.Closing.SetIdleHours(off) })
 	seen[[2]string{"box", "free"}] = time.Now().Add(-100 * time.Hour)
 	s.closeIdleAgents(ctx, refused, nil, seen)
 	assertFakeRetired(t, f, "free")
@@ -100,8 +101,8 @@ func TestDoneCloseOpenTodoGateRefusesUnsafeSessions(t *testing.T) {
 		reviews         []TaskReview
 	}{
 		{name: "active open todo"},
-		{name: "second active open todo", state: reviewParked, second: true, reviews: []TaskReview{{Verdict: reviewParked, Until: time.Now().Add(time.Hour), WaitingOn: parkExternalEvent}}},
-		{name: "user acceptance", state: reviewUserCheck, reviews: []TaskReview{{Verdict: reviewUserCheck, UserCheck: true}}},
+		{name: "second active open todo", state: todobook.ReviewParked, second: true, reviews: []TaskReview{{Verdict: todobook.ReviewParked, Until: time.Now().Add(time.Hour), WaitingOn: todobook.ParkExternalEvent}}},
+		{name: "user acceptance", state: todobook.ReviewUserCheck, reviews: []TaskReview{{Verdict: todobook.ReviewUserCheck, UserCheck: true}}},
 		{name: "missing todo row", missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -131,7 +132,7 @@ func TestDoneCloseOpenTodoGateRefusesUnsafeSessions(t *testing.T) {
 			assertFakeRetired(t, f)
 			if !tc.missing {
 				s.orphanWatch(t.Context(), now.Add(time.Minute))
-				if o, ok := s.orphanOf(todo.ID); ok {
+				if o, ok := s.orphans.Snapshot(todo.ID); ok {
 					t.Fatalf("the still-running Agent was reported as an orphan: %+v", o)
 				}
 			}
@@ -150,7 +151,7 @@ func TestDoneCloseOnParkedTodoLeavesNoOrphan(t *testing.T) {
 	s.todos.activeBySession[key] = todo.ID
 	td.Origin, td.Phase, td.DoneAt = "conv1", assistantwire.TaskPhaseDone, nil
 	td.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Until: now.Add(time.Hour)}
-	td.Supervision = &Supervision{State: reviewParked, Reviews: []TaskReview{{At: now, Verdict: reviewParked, Until: now.Add(time.Hour), WaitingOn: parkExternalEvent}}}
+	td.Supervision = &Supervision{State: todobook.ReviewParked, Reviews: []TaskReview{{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), WaitingOn: todobook.ParkExternalEvent}}}
 	s.todos.mu.Unlock()
 	if got := s.doneTaskAgents(); len(got) != 0 {
 		t.Fatalf("phase=done with done_at=null was treated as completed: %+v", got)
@@ -164,15 +165,15 @@ func TestDoneCloseOnParkedTodoLeavesNoOrphan(t *testing.T) {
 	f.setSessions("box", row)
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, idleSeen{key: old, idlePrimed("box"): now})
 	assertFakeRetired(t, f, "session-a")
-	if cur, ok := s.openTodoOfAgent("box", "session-a"); !ok || cur.ID != todo.ID {
+	if cur, ok := s.todos.activeTodo([2]string{"box", "session-a"}); !ok || cur.ID != todo.ID {
 		t.Fatalf("retirement cut the resume link: todo=%q active=%v", todo.ID, ok)
 	}
 	row.Status, row.PaneID = proto.StatusOffline, ""
 	row.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
 	f.setSessions("box", row)
 	s.orphanWatch(ctx, now.Add(3*time.Minute))
-	cur, _ := s.openTodoOfAgent("box", "session-a")
-	if o, ok := s.orphanOf(todo.ID); ok {
+	cur, _ := s.todos.activeTodo([2]string{"box", "session-a"})
+	if o, ok := s.orphans.Snapshot(todo.ID); ok {
 		t.Fatalf("orphan watch recorded a false orphan: %+v", o)
 	}
 	if sig, ok := s.orphanSignal(cur); ok {
@@ -211,7 +212,7 @@ func TestIdleCloseRetiresNonPaneRuntimesAndProtectsUnsafeSessions(t *testing.T) 
 	}
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID, v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "desktop-agy-main", "box", "desktop-agy-sup", "box"
-		v.PinnedConversations = []assistantwire.ConversationPin{{MachineID: "box", ConversationID: "desktop-agy-cpin"}}
+		v.Lists.SetPins([]assistantwire.ConversationPin{{MachineID: "box", ConversationID: "desktop-agy-cpin"}})
 	})
 	s.agentPrefs().SetPins(assistantwire.Pins{Sessions: []string{"box/agy-alias-pin"}})
 	putTodo(s, Todo{ID: "todo-open", Origin: "conv1", UpdatedAt: now, Agents: []TodoAgent{{MachineID: "box", SessionID: "desktop-agy-todo"}}})
@@ -230,4 +231,46 @@ func TestIdleCloseRetiresNonPaneRuntimesAndProtectsUnsafeSessions(t *testing.T) 
 	if slices.Sort(guardedIDs); !slices.Equal(guardedIDs, []string{"desktop-agy-done", "desktop-agy-idle"}) || len(f.retires()) != 0 {
 		t.Fatalf("runtime idle close: retire_guarded=%v stop_if_idle=%v", guardedIDs, f.retires())
 	}
+}
+
+func TestIdleCloseRetiresReleasedStageAgentUnderDoneGrace(t *testing.T) {
+	ctx := context.Background()
+	s, f := newTaskService(t)
+	now := time.Now()
+	s.taskActivity.now = func() time.Time { return now }
+	releasedAt := now.Add(-time.Hour)
+	superseded := idleAgent(now.Add(-45 * time.Minute))
+	superseded.SessionID, superseded.PaneID = "stage-old", "w1:p2"
+	heldByStage := idleAgent(now.Add(-45 * time.Minute))
+	heldByStage.SessionID, heldByStage.PaneID = "stage-cur", "w1:p3"
+	current := idleAgent(now.Add(-45 * time.Minute))
+	current.SessionID, current.PaneID = "active-worker", "w1:p4"
+	f.setSessions("box", superseded, heldByStage, current)
+
+	putTodo(s, Todo{
+		ID:        "todo-rp",
+		Origin:    "conv1",
+		UpdatedAt: now,
+		Agents: []TodoAgent{
+			{MachineID: "box", SessionID: "stage-old", LinkedAt: releasedAt.Add(-time.Hour), ReleasedAt: &releasedAt, Source: "role_pipeline"},
+			{MachineID: "box", SessionID: "stage-cur", LinkedAt: releasedAt.Add(-time.Hour), ReleasedAt: &releasedAt, Source: "role_pipeline"},
+			{MachineID: "box", SessionID: "active-worker", LinkedAt: releasedAt, Source: "role_pipeline"},
+		},
+	})
+	s.rolePipelines.SetCached("todo-rp", &assistantwire.RolePipeline{
+		State:   assistantwire.RolePipelineRunning,
+		Current: 0,
+		Stages:  []assistantwire.RolePipelineStage{{ID: "stage-1", Role: "@dev"}},
+		StageSessions: []assistantwire.RolePipelineStageSession{
+			{StageIndex: 0, MachineID: "box", SessionID: "stage-cur"},
+		},
+	})
+	seen := idleSeen{
+		idlePrimed("box"):        now,
+		{"box", "stage-old"}:     now.Add(-45 * time.Minute),
+		{"box", "stage-cur"}:     now.Add(-45 * time.Minute),
+		{"box", "active-worker"}: now.Add(-45 * time.Minute),
+	}
+	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, seen)
+	assertFakeRetired(t, f, "stage-old")
 }

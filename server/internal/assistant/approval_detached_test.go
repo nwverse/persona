@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,7 +17,11 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -90,7 +95,7 @@ func putTerminalOccurrenceJournal(t *testing.T, ft *fleetTest, ix proto.Interact
 	}
 	entry := approvaldurable.JournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID,
 		CreatedAt: createdAt, Fingerprint: fingerprint, Status: status,
-		Result: approvalResultText(ix.ID, status, detail), Continuation: ix.Detachable && status == "approved",
+		Result: cardpolicy.ApprovalResultText(ix.ID, status, detail), Continuation: ix.Detachable && status == "approved",
 		UpdatedAt: time.Now().UTC()}
 	if err := ft.st.PutSetting(context.Background(), approvaldurable.JournalSetting, []approvaldurable.JournalEntry{entry}); err != nil {
 		t.Fatal(err)
@@ -107,9 +112,20 @@ func shortDetachedTimers(t *testing.T) {
 
 // detachedGrantSeed mirrors the unexported approvaldurable grant JSON for direct seeding.
 type detachedGrantSeed struct {
-	Fingerprint string    `json:"fingerprint"`
-	CreatedAt   time.Time `json:"created_at"`
-	ExpiresAt   time.Time `json:"expires_at"`
+	Fingerprint       string    `json:"fingerprint"`
+	EditedFingerprint string    `json:"edited_fingerprint,omitempty"`
+	EditedText        string    `json:"edited_text,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	ExpiresAt         time.Time `json:"expires_at"`
+}
+
+func storedDetachedGrants(t *testing.T, st Store) map[string]detachedGrantSeed {
+	t.Helper()
+	var grants map[string]detachedGrantSeed
+	if _, err := st.Setting(context.Background(), approvaldurable.DetachedGrantSetting, &grants); err != nil {
+		t.Fatal(err)
+	}
+	return grants
 }
 
 func seedDetachedGrant(t *testing.T, st Store, id, fingerprint string) {
@@ -296,14 +312,9 @@ func TestDetachedGrantConsumptionFailureDoesNotAllow(t *testing.T) {
 			pending <- detachedTestResult{res, err}
 		}()
 		waitFor(t, "the restarted manager's fresh pending card", func() bool {
-			restarted.fleet.mu.Lock()
-			defer restarted.fleet.mu.Unlock()
-			return len(restarted.fleet.interactions) == 1
+			return len(restarted.fleet.cards.Views()) == 1
 		})
-		restarted.fleet.mu.Lock()
-		p := restarted.fleet.interactions["ix_after_restart"]
-		restarted.fleet.mu.Unlock()
-		resolveFlow.EndPreparedIfBy(resolvePortFor(restarted), p, "cancelled", "", "test cleanup", nil, "")
+		cancelPrepared(restarted, "ix_after_restart")
 		awaitDetachedTest(t, pending)
 	})
 }
@@ -357,7 +368,7 @@ func TestDetachedTerminalPollKeepsResultForReleasedHooks(t *testing.T) {
 						t.Fatal(err)
 					}
 				case "cancelled":
-					if !resolveFlow.EndPreparedByID(resolvePortFor(ft.s), ix.ID, tc.status, "The request was cancelled.", "") {
+					if !(approvaldurable.ResolveFlow{}).End(resolvePortFor(ft.s), cardbooktest.Pending(t, &ft.s.fleet.cards, ix.ID), cardbook.NewEnding(tc.status, "", "The request was cancelled.")) {
 						t.Fatal("the approval was not cancelled")
 					}
 				case "expired":
@@ -372,7 +383,7 @@ func TestDetachedTerminalPollKeepsResultForReleasedHooks(t *testing.T) {
 				if err != nil || poll.Pending || poll.UserAllowed() || poll.Reason == proto.ReasonDetachedApproved {
 					t.Fatalf("terminal poll = %+v, %v", poll, err)
 				}
-				if got := ft.s.queuedFor(ix.SessionID); got != 1 {
+				if got := ft.s.relays.QueueCount(ix.SessionID); got != 1 {
 					t.Fatalf("poll left %d queued notices, want 1 for hook recovery", got)
 				}
 				idle := setDetachedTestSession(ft, proto.StatusIdle)
@@ -470,13 +481,13 @@ func TestInterruptedApprovedGrantIsRevokedDuringRecovery(t *testing.T) {
 	if err := ft.s.approvals.Applying(journalPort(ft.s), context.Background(), ix); err != nil {
 		t.Fatal(err)
 	}
-	if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
+	if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
 		t.Fatal(err)
 	}
 
 	restarted := New(Options{Hub: ft.f, Store: func() Store { return ft.st }, Logf: testLogf(t), Devices: ft.d})
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
-	if got, ok, err := restarted.consumeDetachedGrant(context.Background(), ix); err != nil || ok || got.Allow != nil {
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
+	if got, ok, err := journalPort(restarted).Consume(context.Background(), ix); err != nil || ok || got.Allow != nil {
 		t.Fatalf("interrupted approval left a spendable grant: %+v, %v, %v", got, ok, err)
 	}
 	if result := waitFakeApprovalResult(t, ft.f, ix.ID); !strings.Contains(result, "uncertain") {
@@ -496,25 +507,25 @@ func TestFailedGrantRevocationKeepsRecoveryUntilAnotherRestart(t *testing.T) {
 	if err := ft.s.approvals.Applying(journalPort(ft.s), context.Background(), ix); err != nil {
 		t.Fatal(err)
 	}
-	if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
+	if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
 		t.Fatal(err)
 	}
 	fail.Store(true)
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	if got := storedApprovalJournal(t, ft); len(got) != 1 || got[0].Status != "failed" {
 		t.Fatalf("failed durable revocation was forgotten: %+v", got)
 	}
 	freshRetry := ix
 	freshRetry.ID = "ix_revocation_write_failure_retry"
-	if got, ok, err := restarted.consumeDetachedGrant(context.Background(), freshRetry); err != nil || !ok || got.Allow != nil || !got.Dismiss || got.ApprovalID != ix.ID {
+	if got, ok, err := journalPort(restarted).Consume(context.Background(), freshRetry); err != nil || !ok || got.Allow != nil || !got.Dismiss || got.ApprovalID != ix.ID {
 		t.Fatalf("a non-approved persisted grant executed through a fresh retry id: %+v ok=%v err=%v", got, ok, err)
 	}
 
 	fail.Store(false)
 	second := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-	second.approvals.Recover(journalPort(second), context.Background())
-	if got, ok, err := second.consumeDetachedGrant(context.Background(), ix); err != nil || ok || got.Allow != nil {
+	second.approvals.RecoverManager(journalPort(second), taskFailTimeout)
+	if got, ok, err := journalPort(second).Consume(context.Background(), ix); err != nil || ok || got.Allow != nil {
 		t.Fatalf("revocation did not converge after the write recovered: %+v ok=%v err=%v", got, ok, err)
 	}
 }
@@ -524,17 +535,17 @@ func TestNonApprovedJournalCannotBeSpentThroughFreshRetry(t *testing.T) {
 	preparedTestConversation(ft)
 	ix := detachedTestCard("ix_nonapproved_original")
 	entry := approvaldurable.JournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID,
-		Status: "failed", Result: approvalResultText(ix.ID, "failed", "Execution is uncertain."), UpdatedAt: time.Now().UTC()}
+		Status: "failed", Result: cardpolicy.ApprovalResultText(ix.ID, "failed", "Execution is uncertain."), UpdatedAt: time.Now().UTC()}
 	if err := ft.st.PutSetting(context.Background(), approvaldurable.JournalSetting, []approvaldurable.JournalEntry{entry}); err != nil {
 		t.Fatal(err)
 	}
-	if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
+	if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
 		t.Fatal(err)
 	}
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return ft.st }, Logf: testLogf(t), Devices: ft.d})
 	retry := ix
 	retry.ID = "ix_nonapproved_fresh_retry"
-	got, ok, err := restarted.consumeDetachedGrant(context.Background(), retry)
+	got, ok, err := journalPort(restarted).Consume(context.Background(), retry)
 	if err != nil || !ok || got.Allow != nil || !got.Dismiss || got.ApprovalID != ix.ID {
 		t.Fatalf("fresh retry spent a non-approved grant: %+v ok=%v err=%v", got, ok, err)
 	}
@@ -557,19 +568,16 @@ func TestDetachedWaitingRestartFinishesTheRestoredCard(t *testing.T) {
 					t.Fatalf("initial result = %+v, %v", got.res, got.err)
 				}
 
-				// Stop the previous manager's clock when simulating its process exit.
-				ft.s.fleet.mu.Lock()
-				ft.s.fleet.interactions[ix.ID].prepared.DecisionTimer.Stop()
-				ft.s.fleet.mu.Unlock()
+				ft.s.fleet.cards.TakeID(ix.ID)
 
 				st := &restoreMem{fleetMem: ft.st}
 				restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
 				if tc.recoverFirst {
-					restarted.approvals.Recover(journalPort(restarted), context.Background())
-					restarted.restoreInteractions(context.Background())
+					restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
+					restarted.RestoreInteractions(context.Background())
 				} else {
-					restarted.restoreInteractions(context.Background())
-					restarted.approvals.Recover(journalPort(restarted), context.Background())
+					restarted.RestoreInteractions(context.Background())
+					restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 				}
 				pending := restarted.pendingInteractions()
 				if len(pending) != 1 || pending[0].ID != ix.ID || !pending[0].CreatedAt.Equal(ix.CreatedAt) {
@@ -584,7 +592,7 @@ func TestDetachedWaitingRestartFinishesTheRestoredCard(t *testing.T) {
 				}
 				retry := ix
 				retry.ID = "ix_unapproved_retry"
-				if res, granted, err := restarted.consumeDetachedGrant(context.Background(), retry); err != nil || granted || res.UserAllowed() {
+				if res, granted, err := journalPort(restarted).Consume(context.Background(), retry); err != nil || granted || res.UserAllowed() {
 					t.Fatalf("restart issued an execution permit: %+v, %v, %v", res, granted, err)
 				}
 				allow := true
@@ -613,7 +621,7 @@ func TestDetachedRestoredReplayCannotAllowBeforeRecovery(t *testing.T) {
 				st := &restoreMem{fleetMem: ft.st}
 				restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
 				if restore {
-					restarted.restoreInteractions(context.Background())
+					restarted.RestoreInteractions(context.Background())
 				}
 				replayed := make(chan detachedTestResult, 1)
 				go func() {
@@ -629,7 +637,7 @@ func TestDetachedRestoredReplayCannotAllowBeforeRecovery(t *testing.T) {
 				if got.err != nil || !got.res.Pending || got.res.Allow != nil || got.res.ApprovalID != ix.ID {
 					t.Fatalf("restored replay before recovery = %+v, %v; want the pending original", got.res, got.err)
 				}
-				restarted.approvals.Recover(journalPort(restarted), context.Background())
+				restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 				if result := waitFakeApprovalResult(t, ft.f, ix.ID); !strings.Contains(result, "approved") {
 					t.Fatalf("owner decision before scheduler recovery = %q", result)
 				}
@@ -642,10 +650,10 @@ func TestDetachedTerminalJournalClosesRestoredCard(t *testing.T) {
 	ft := newFleetTest(t)
 	preparedTestConversation(ft)
 	ix := detachedTestCard("ix_detached_terminal_before_history")
-	result := approvalResultText(ix.ID, "approved", "Retry the same tool now through its original approval hook.")
+	result := cardpolicy.ApprovalResultText(ix.ID, "approved", "Retry the same tool now through its original approval hook.")
 	entry := approvaldurable.JournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID,
 		Status: "approved", Result: result, Continuation: true}
-	if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
+	if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
 		t.Fatal(err)
 	}
 	// Production persists the grant before the terminal journal. Keep this
@@ -656,14 +664,14 @@ func TestDetachedTerminalJournalClosesRestoredCard(t *testing.T) {
 	}
 	// Simulate a crash after the terminal journal write but before the pending
 	// interaction row and its restored live card received that outcome.
-	ft.s.record(ix)
+	ft.s.Record(ix)
 	st := &restoreMem{fleetMem: ft.st}
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-	restarted.restoreInteractions(context.Background())
+	restarted.RestoreInteractions(context.Background())
 	if got := len(restarted.pendingInteractions()); got != 0 {
 		t.Fatalf("terminal journal exposed %d answerable cards", got)
 	}
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	if got := len(restarted.pendingInteractions()); got != 0 {
 		t.Fatalf("terminal journal left an answerable restored card: pending=%d", got)
 	}
@@ -684,16 +692,16 @@ func TestRecoveryFinalizesWholeBatchBeforeDeliveringAnyResult(t *testing.T) {
 	entries := []approvaldurable.JournalEntry{}
 	for _, ix := range []proto.Interaction{a, b} {
 		entries = append(entries, approvaldurable.JournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID,
-			Status: "denied", Result: approvalResultText(ix.ID, "denied", "Nothing was executed."), UpdatedAt: time.Now().UTC()})
-		ft.s.record(ix)
+			Status: "denied", Result: cardpolicy.ApprovalResultText(ix.ID, "denied", "Nothing was executed."), UpdatedAt: time.Now().UTC()})
+		ft.s.Record(ix)
 	}
 	if err := ft.st.PutSetting(context.Background(), approvaldurable.JournalSetting, entries); err != nil {
 		t.Fatal(err)
 	}
 	st, setFailID := recoveryFail(ft.st, b.ID)
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-	restarted.restoreInteractions(context.Background())
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
+	restarted.RestoreInteractions(context.Background())
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	if got := storedApprovalJournal(t, ft); len(got) != 2 {
 		t.Fatalf("a recovered result was forgotten after its sibling failed: %+v", got)
 	}
@@ -706,20 +714,19 @@ func TestRecoveryFinalizesWholeBatchBeforeDeliveringAnyResult(t *testing.T) {
 	// Even an explicit concurrent drain cannot deliver A while B's interaction is
 	// not durable. Otherwise a crash could leave B pending without its journal.
 	restarted.approvals.DeliverResults(journalPort(restarted))
-	ft.f.mu.Lock()
-	sent := len(ft.f.sends)
-	ft.f.mu.Unlock()
-	if sent != 0 {
+	if sent := ft.f.sentTo("s1"); sent != 0 {
 		t.Fatalf("recovery delivered %d results before the whole batch was durable", sent)
 	}
 
 	setFailID("")
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	for _, ix := range []proto.Interaction{a, b} {
 		if status, _, _ := st.InteractionOutcome(context.Background(), ix.ID); status != "resolved" {
 			t.Fatalf("retried recovered interaction %s = %q", ix.ID, status)
 		}
-		waitFakeApprovalResult(t, ft.f, ix.ID)
+		waitFakeApprovalResult(t, ft.f, ix.ID) // B's goes in after the turn that A's started
+		restarted.drainRelays("mac", []proto.Session{setDetachedTestSession(ft, proto.StatusWorking)})
+		restarted.drainRelays("mac", []proto.Session{setDetachedTestSession(ft, proto.StatusIdle)})
 	}
 }
 
@@ -728,20 +735,20 @@ func TestRecoveredApprovedJournalFinalizesAMissingInteractionBeforeItsGrantCanBe
 	preparedTestConversation(ft)
 	ix := detachedTestCard("ix_recovery_missing_history")
 	putTerminalOccurrenceJournal(t, ft, ix, "approved", "Retry the exact call once.")
-	if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
+	if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
 		t.Fatal(err)
 	}
 	// No InsertInteraction: the original best-effort history write was lost.
 	st := &restoreMem{fleetMem: ft.st}
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	if status, _, err := st.InteractionOutcome(context.Background(), ix.ID); err != nil || status != "resolved" {
 		t.Fatalf("missing history after recovery = %q, %v; want a durable terminal row", status, err)
 	}
 	waitFakeApprovalResult(t, ft.f, ix.ID)
 	retry := ix
 	retry.ID = "ix_recovery_missing_history_retry"
-	got, ok, err := restarted.consumeDetachedGrant(context.Background(), retry)
+	got, ok, err := journalPort(restarted).Consume(context.Background(), retry)
 	if err != nil || !ok || got.Allow == nil || !*got.Allow {
 		t.Fatalf("exact retry after recovery = %+v ok=%v err=%v", got, ok, err)
 	}
@@ -758,7 +765,7 @@ func TestRecoveryDoesNotFinishANewerPendingOccurrence(t *testing.T) {
 	preparedTestConversation(ft)
 	first := detachedTestCard("ix_recovery_reused_id")
 	putTerminalOccurrenceJournal(t, ft, first, "denied", "Nothing was executed.")
-	ft.s.record(first)
+	ft.s.Record(first)
 	if err := ft.st.FinishInteraction(context.Background(), first.ID, "resolved", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -770,11 +777,11 @@ func TestRecoveryDoesNotFinishANewerPendingOccurrence(t *testing.T) {
 	}
 	st := &restoreMem{fleetMem: ft.st}
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-	restarted.restoreInteractions(context.Background())
+	restarted.RestoreInteractions(context.Background())
 	if got := restarted.pendingInteractions(); len(got) != 1 || !got[0].CreatedAt.Equal(newer.CreatedAt) {
 		t.Fatalf("restored occurrences = %+v, want only the newer one", got)
 	}
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	if status, _, _ := st.InteractionOutcome(context.Background(), newer.ID); status != "pending" {
 		t.Fatalf("the old journal finalized the newer occurrence: %q", status)
 	}
@@ -791,7 +798,7 @@ func TestRecoveryDoesNotFinishANewerPendingOccurrence(t *testing.T) {
 	if err := restarted.resolve(newer.ID, proto.Resolution{Allow: &deny}); err != nil {
 		t.Fatal(err)
 	}
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	waitFakeApprovalResult(t, ft.f, first.ID)
 	if status, resolution, _ := st.InteractionOutcome(context.Background(), newer.ID); status != "resolved" || resolution == nil || resolution.Allow == nil || *resolution.Allow {
 		t.Fatalf("newer occurrence outcome = %q %+v, want its own denial", status, resolution)
@@ -803,7 +810,7 @@ func TestRestoreSnapshotCannotResurrectAnInteractionAfterRecovery(t *testing.T) 
 	preparedTestConversation(ft)
 	ix := detachedTestCard("ix_restore_recovery_interleave")
 	putTerminalOccurrenceJournal(t, ft, ix, "denied", "Nothing was executed.")
-	ft.s.record(ix)
+	ft.s.Record(ix)
 	snapshot, release := make(chan struct{}), make(chan struct{})
 	var snapshotOnce, releaseOnce sync.Once
 	r := &restoreMem{fleetMem: ft.st}
@@ -824,7 +831,7 @@ func TestRestoreSnapshotCannotResurrectAnInteractionAfterRecovery(t *testing.T) 
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
 	restored := make(chan struct{})
 	go func() {
-		restarted.restoreInteractions(context.Background())
+		restarted.RestoreInteractions(context.Background())
 		close(restored)
 	}()
 	select {
@@ -832,7 +839,7 @@ func TestRestoreSnapshotCannotResurrectAnInteractionAfterRecovery(t *testing.T) 
 	case <-time.After(5 * time.Second):
 		t.Fatal("restore did not take its pending snapshot")
 	}
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	releaseOnce.Do(func() { close(release) })
 	select {
 	case <-restored:
@@ -900,26 +907,14 @@ func TestInitialJournalReadFailureRetriesRecovery(t *testing.T) {
 		preparedTestConversation(ft)
 		ix := detachedTestCard("ix_initial_journal_read_failure")
 		putTerminalOccurrenceJournal(t, ft, ix, "denied", "Nothing was executed.")
-		ft.s.record(ix)
+		ft.s.Record(ix)
 		st, fail := journalReadFail(ft.st)
 		fail.Store(true)
 		restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-		restarted.approvals.Recover(journalPort(restarted), context.Background())
-		restarted.approvals.Mu.Lock()
-		recovering, done, retry := restarted.approvals.Recovering, restarted.approvals.RecoveryDone, restarted.approvals.RecoveryRetry
-		restarted.approvals.Mu.Unlock()
-		if !recovering || done || !retry {
-			t.Fatalf("failed initial read did not retain a closed retry gate: recovering=%v done=%v retry=%v", recovering, done, retry)
-		}
+		restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 		fail.Store(false)
 		elapse(time.Minute)
 		waitFakeApprovalResult(t, ft.f, ix.ID)
-		restarted.approvals.Mu.Lock()
-		recovering, done = restarted.approvals.Recovering, restarted.approvals.RecoveryDone
-		restarted.approvals.Mu.Unlock()
-		if recovering || !done {
-			t.Fatalf("retry did not complete recovery: recovering=%v done=%v", recovering, done)
-		}
 	})
 }
 
@@ -935,7 +930,7 @@ func TestRecoveryAcceptsLiveTerminalHistoryBeforeDelivery(t *testing.T) {
 			entry := putTerminalOccurrenceJournal(t, ft, ix, tc.journalStatus, "The live operation already ended.")
 			entry.Finalized = true // the strict live history write succeeded; delivery did not run
 			putApprovalJournal(t, ft, entry)
-			ft.s.record(ix)
+			ft.s.Record(ix)
 			resolution := &proto.Resolution{Dismiss: true}
 			if tc.journalStatus == "denied" {
 				allow := false
@@ -946,7 +941,7 @@ func TestRecoveryAcceptsLiveTerminalHistoryBeforeDelivery(t *testing.T) {
 			}
 			st := &restoreMem{fleetMem: ft.st}
 			restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-			restarted.approvals.Recover(journalPort(restarted), context.Background())
+			restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 			waitFakeApprovalResult(t, ft.f, ix.ID)
 			if status, _, _ := st.InteractionOutcome(context.Background(), ix.ID); status != tc.historyStatus {
 				t.Fatalf("recovery changed the live terminal status to %q, want %q", status, tc.historyStatus)
@@ -962,23 +957,17 @@ func TestRecoveryKeepsAnOwnerResolutionNewerThanItsStaleJournal(t *testing.T) {
 	if err := ft.s.approvals.Started(journalPort(ft.s), context.Background(), ix); err != nil {
 		t.Fatal(err)
 	}
-	if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
+	if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
 		t.Fatal(err)
 	}
-	ft.s.record(ix)
+	ft.s.Record(ix)
 	allow := true
 	if err := ft.st.FinishInteraction(context.Background(), ix.ID, "resolved", &proto.Resolution{Allow: &allow}); err != nil {
 		t.Fatal(err)
 	}
 	st := &restoreMem{fleetMem: ft.st}
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
-	restarted.approvals.Mu.Lock()
-	recovering, done := restarted.approvals.Recovering, restarted.approvals.RecoveryDone
-	restarted.approvals.Mu.Unlock()
-	if recovering || !done {
-		t.Fatalf("the owner's terminal outcome left recovery stuck: recovering=%v done=%v", recovering, done)
-	}
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	if status, _, _ := st.InteractionOutcome(context.Background(), ix.ID); status != "resolved" {
 		t.Fatalf("recovery replaced the owner's outcome with %q", status)
 	}
@@ -987,7 +976,7 @@ func TestRecoveryKeepsAnOwnerResolutionNewerThanItsStaleJournal(t *testing.T) {
 	}
 	retry := ix
 	retry.ID = "ix_recovery_owner_already_resolved_retry"
-	got, ok, err := restarted.consumeDetachedGrant(context.Background(), retry)
+	got, ok, err := journalPort(restarted).Consume(context.Background(), retry)
 	if err != nil || !ok || got.Allow == nil || !*got.Allow {
 		t.Fatalf("the recorded owner Allow did not preserve its one-time continuation: %+v ok=%v err=%v", got, ok, err)
 	}
@@ -998,12 +987,11 @@ func TestRecoveryDoesNotFinalizeOverAnOwnerClaimInFlight(t *testing.T) {
 	preparedTestConversation(ft)
 	ix := detachedTestCard("ix_recovery_owner_claim_in_flight")
 	entry := putTerminalOccurrenceJournal(t, ft, ix, "cancelled", "The assistant restarted.")
-	ft.s.record(ix)
+	ft.s.Record(ix)
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return &restoreMem{fleetMem: ft.st} }, Logf: testLogf(t), Devices: ft.d})
 	allow := true
-	restarted.fleet.mu.Lock()
-	restarted.fleet.interactions = map[string]*pending{ix.ID: {ix: ix, claimed: true, resolution: &proto.Resolution{Allow: &allow}}}
-	restarted.fleet.mu.Unlock()
+	pendCard(restarted, cardbooktest.Card{Ix: ix})
+	claimAnswer(t, restarted, ix.ID, proto.Resolution{Allow: &allow}, false)
 	if err := restarted.approvals.FinishRecoveredEntry(resolvePortFor(restarted), entry); err == nil {
 		t.Fatal("recovery finalized its stale cancellation while the owner claim was still executing")
 	}
@@ -1019,11 +1007,11 @@ func TestUnfinishedLegacyJournalKeepsItsOccurrenceCutoff(t *testing.T) {
 	updatedAt := time.Now().Add(-time.Hour).UTC()
 	ix.CreatedAt = updatedAt.Add(time.Minute)
 	putApprovalJournal(t, ft, approvaldurable.JournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID, UpdatedAt: updatedAt})
-	ft.s.record(ix)
+	ft.s.Record(ix)
 	st := &restoreMem{fleetMem: ft.st}
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-	restarted.restoreInteractions(context.Background())
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
+	restarted.RestoreInteractions(context.Background())
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	if status, _, _ := st.InteractionOutcome(context.Background(), ix.ID); status != "pending" {
 		t.Fatalf("legacy recovery cancelled the newer card: %q", status)
 	}
@@ -1035,7 +1023,7 @@ func TestUnfinishedLegacyJournalKeepsItsOccurrenceCutoff(t *testing.T) {
 	if err := restarted.resolve(ix.ID, proto.Resolution{Allow: &deny}); err != nil {
 		t.Fatal(err)
 	}
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	waitFakeApprovalResult(t, ft.f, ix.ID)
 }
 
@@ -1048,7 +1036,7 @@ func TestInitialJournalRetryDoesNotCancelAnApprovalCreatedByThisProcess(t *testi
 		st, fail := journalReadFail(ft.st)
 		fail.Store(true)
 		restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-		restarted.approvals.Recover(journalPort(restarted), context.Background())
+		restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 		fail.Store(false)
 		live := &fleetTest{t: t, s: restarted, d: ft.d, f: ft.f, st: ft.st}
 		ix := detachedTestCard("ix_created_before_initial_retry")
@@ -1077,16 +1065,16 @@ func TestOlderDenialDoesNotRevokeANewerOccurrenceGrant(t *testing.T) {
 	newer := first
 	newer.CreatedAt = first.CreatedAt.Add(time.Second)
 	newer.ToolInput = json.RawMessage(`{"command":"printf newer"}`)
-	if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), newer, proto.Resolution{}); err != nil {
+	if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.s.store(), newer, proto.Resolution{}); err != nil {
 		t.Fatal(err)
 	}
 	st := &restoreMem{fleetMem: ft.st}
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-	restarted.approvals.Recover(journalPort(restarted), context.Background())
+	restarted.approvals.RecoverManager(journalPort(restarted), taskFailTimeout)
 	waitFakeApprovalResult(t, ft.f, first.ID)
 	retry := newer
 	retry.ID = "ix_newer_occurrence_retry"
-	got, ok, err := restarted.consumeDetachedGrant(context.Background(), retry)
+	got, ok, err := journalPort(restarted).Consume(context.Background(), retry)
 	if err != nil || !ok || got.Allow == nil || !*got.Allow {
 		t.Fatalf("older denial revoked the newer occurrence's grant: %+v ok=%v err=%v", got, ok, err)
 	}
@@ -1102,17 +1090,17 @@ func TestLegacyDenialDoesNotRevokeANewerGrant(t *testing.T) {
 	newer := first
 	newer.CreatedAt = first.CreatedAt.Add(time.Second)
 	newer.ToolInput = json.RawMessage(`{"command":"printf newer legacy"}`)
-	if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), newer, proto.Resolution{}); err != nil {
+	if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.s.store(), newer, proto.Resolution{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := ft.s.approvals.Detached.Revoke(context.Background(), ft.s.store(), legacy.ID, func(fingerprint string, createdAt time.Time) bool {
+	if err := (&approvaldurable.DetachedGrantBook{}).Revoke(context.Background(), ft.s.store(), legacy.ID, func(fingerprint string, createdAt time.Time) bool {
 		return approvaldurable.DetachedGrantMatchesJournal(fingerprint, createdAt, legacy.Fingerprint, legacy.UpdatedAt, legacy.Status)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	retry := newer
 	retry.ID = "ix_legacy_denial_new_grant_retry"
-	got, ok, err := ft.s.consumeDetachedGrant(context.Background(), retry)
+	got, ok, err := journalPort(ft.s).Consume(context.Background(), retry)
 	if err != nil || !ok || got.Allow == nil || !*got.Allow {
 		t.Fatalf("fingerprintless older denial suppressed or revoked the newer grant: %+v ok=%v err=%v", got, ok, err)
 	}
@@ -1123,11 +1111,11 @@ func TestRestoreRetriesATransientOccurrenceRead(t *testing.T) {
 		ft := newFleetTest(t)
 		preparedTestConversation(ft)
 		ix := detachedTestCard("ix_restore_transient_read")
-		ft.s.record(ix)
+		ft.s.Record(ix)
 		st, fail := restoreReadFail(ft.st, ix.ID)
 		fail.Store(true)
 		restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-		restarted.restoreInteractions(context.Background())
+		restarted.RestoreInteractions(context.Background())
 		if got := restarted.pendingInteractions(); len(got) != 0 {
 			t.Fatalf("failed read installed an unvalidated card: %+v", got)
 		}
@@ -1155,11 +1143,11 @@ func TestRestoreRetriesTheInitialExpirationReadWithoutCancellingLiveCards(t *tes
 		ft := newFleetTest(t)
 		preparedTestConversation(ft)
 		ix := detachedTestCard("ix_restore_initial_read")
-		ft.s.record(ix)
+		ft.s.Record(ix)
 		st, fail := expireReadFail(ft.st)
 		fail.Store(true)
 		restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-		restarted.restoreInteractions(context.Background())
+		restarted.RestoreInteractions(context.Background())
 		if got := restarted.pendingInteractions(); len(got) != 0 {
 			t.Fatalf("failed startup read installed a card: %+v", got)
 		}
@@ -1213,12 +1201,12 @@ func TestPreCanonicalDetachedGrantRemainsConsumable(t *testing.T) {
 	}
 	seedDetachedGrant(t, ft.st, ix.ID, legacy)
 	// Repeating Apply after an upgrade is idempotent with the old on-disk form.
-	if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
+	if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
 		t.Fatalf("old grant was rejected as a different approval: %v", err)
 	}
 	retry := ix
 	retry.ID = "ix_pr1_raw_grant_retry"
-	got, ok, err := ft.s.consumeDetachedGrant(context.Background(), retry)
+	got, ok, err := journalPort(ft.s).Consume(context.Background(), retry)
 	if err != nil || !ok || got.Allow == nil || !*got.Allow {
 		t.Fatalf("PR1 grant did not survive canonicalization: %+v ok=%v err=%v", got, ok, err)
 	}
@@ -1242,12 +1230,12 @@ func TestPreCanonicalDetachedGrantAcceptsReorderedRetry(t *testing.T) {
 			retry := ix
 			retry.ToolInput = json.RawMessage(`{"command":"pwd","x":1}`)
 			if tc.checkPut {
-				if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), retry, proto.Resolution{}); err != nil {
+				if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.s.store(), retry, proto.Resolution{}); err != nil {
 					t.Fatalf("reordered input was not idempotent with the stored PR1 grant: %v", err)
 				}
 			}
 			retry.ID = "ix_pr1_raw_grant_reordered_retry"
-			got, ok, err := ft.s.consumeDetachedGrant(context.Background(), retry)
+			got, ok, err := journalPort(ft.s).Consume(context.Background(), retry)
 			if err != nil || !ok || got.Allow == nil || !*got.Allow {
 				t.Fatalf("PR1 grant did not accept equivalent reordered input: %+v ok=%v err=%v", got, ok, err)
 			}
@@ -1266,9 +1254,7 @@ func TestLiveJournaledDetachedReconnectStillWaitsForTheOwner(t *testing.T) {
 		if got := awaitDetachedTest(t, done); got.err != nil || !got.res.Pending {
 			t.Fatalf("initial result = %+v, %v", got.res, got.err)
 		}
-		ft.s.approvals.Mu.Lock()
-		ft.s.approvals.RecoveryDone = true
-		ft.s.approvals.Mu.Unlock()
+		ft.s.approvals.RecoverManager(journalPort(ft.s), taskFailTimeout)
 		reconnected := startDetachedTest(t, ft, detachedTestCard(ix.ID))
 		elapse(30 * time.Millisecond)
 		got := awaitDetachedTest(t, reconnected)
@@ -1397,33 +1383,29 @@ func TestDetachedWaitingWinsAnInFlightTerminalReconcile(t *testing.T) {
 	})
 	ix := detachedTestCard("ix_detached_reconcile_race")
 	ix.ToolUseID, ix.CreatedAt, ix.ExpiresAt = "bash-call", at, at.Add(time.Hour)
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), prepared: &approvaldurable.Prepared{}}
-	putPending(ft.s, p)
+	p := pendCard(ft.s, cardbooktest.Card{Ix: ix, Prepared: cardbook.NewPrepared(context.Background(), approvalops.Operation{}, false)})
+	(approvaldurable.ClarifyFlow{}).StartWait(resolvePortFor(ft.s), p)
 	done := make(chan struct{})
 	go func() {
 		ft.s.checkPlanInteraction("mac", p)
 		close(done)
 	}()
 	<-started
-	ft.s.fleet.mu.Lock()
-	p.prepared.Clarified, p.prepared.Waiting = true, true
-	ft.s.fleet.mu.Unlock()
+	first, _ := ft.s.fleet.cards.View(ix.ID)
+	if !(approvaldurable.ClarifyFlow{}).KeepForOwner(resolvePortFor(ft.s), p, first.PreparedGen(), false) {
+		t.Fatal("the card was not kept for the owner")
+	}
 	close(release)
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("terminal reconciliation did not finish")
 	}
-	ft.s.fleet.mu.Lock()
-	kept := ft.s.fleet.interactions[ix.ID] == p
-	ft.s.fleet.mu.Unlock()
-	if !kept {
+	if !ft.s.fleet.cards.IsCurrent(p) {
 		t.Fatal("a reconciliation begun before the waiting state withdrew the retained card")
 	}
-	select {
-	case r := <-p.done:
+	if r, heard := cardbooktest.Heard(t, &ft.s.fleet.cards, p); heard {
 		t.Fatalf("waiting card received a terminal dismissal: %+v", r)
-	default:
 	}
 }
 
@@ -1453,10 +1435,10 @@ func testMissingContinuation(t *testing.T, status string, replace, legacy bool) 
 		ft := newFleetTest(t)
 		preparedTestConversation(ft)
 		ix := detachedTestCard("ix_consumed_continuation")
-		if err := ft.s.approvals.Detached.Put(t.Context(), ft.s.store(), ix, proto.Resolution{}); err != nil {
+		if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
 			t.Fatal(err)
 		}
-		entry := putTerminalOccurrenceJournal(t, ft, ix, "approved", detachedContinuationText(ix, proto.Resolution{}))
+		entry := putTerminalOccurrenceJournal(t, ft, ix, "approved", cardpolicy.DetachedContinuationText(ix, proto.Resolution{}))
 		entry.Finalized = true
 		if legacy {
 			entry.Fingerprint, entry.CreatedAt = "", time.Time{}
@@ -1466,7 +1448,7 @@ func testMissingContinuation(t *testing.T, status string, replace, legacy bool) 
 		if queued {
 			setDetachedTestSession(ft, status)
 			ft.s.approvals.DeliverResults(journalPort(ft.s))
-			if n := ft.s.queuedFor(ix.SessionID); n != 1 {
+			if n := ft.s.relays.QueueCount(ix.SessionID); n != 1 {
 				t.Fatalf("queued results = %d, want 1", n)
 			}
 		}
@@ -1475,19 +1457,29 @@ func testMissingContinuation(t *testing.T, status string, replace, legacy bool) 
 		if got, err := ft.s.nodeInteraction(t.Context(), retry); err != nil || !got.UserAllowed() || got.ApprovalID != ix.ID {
 			t.Fatalf("matching call did not spend the grant: %+v, %v", got, err)
 		}
+		deliverySvc := ft.s
+		var replacement proto.Interaction
 		if replace {
 			elapse(time.Nanosecond) // A newer grant with the same ID is past the legacy cutoff.
-			replacement := detachedTestCard(ix.ID)
+			replacement = detachedTestCard(ix.ID)
 			replacement.ToolInput = json.RawMessage(`{"command":"printf replacement"}`)
-			if err := ft.s.approvals.Detached.Put(t.Context(), ft.s.store(), replacement, proto.Resolution{}); err != nil {
+			// A fresh manager loads the replacement grant into its own book from the shared store.
+			deliverySvc = newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return ft.st }, Logf: testLogf(t), Devices: ft.d})
+			if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.st, replacement, proto.Resolution{}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if queued {
 			idle := setDetachedTestSession(ft, proto.StatusIdle)
-			ft.s.drainRelays(ix.MachineID, []proto.Session{idle})
+			if !deliverySvc.relays.EnsureLoaded(t.Context()) {
+				t.Fatal("restarted relay ledger did not load")
+			}
+			if n := deliverySvc.relays.QueueCount(ix.SessionID); n != 1 {
+				t.Fatalf("restarted ledger held %d queued heads before drain, want the original one", n)
+			}
+			deliverySvc.drainRelays(ix.MachineID, []proto.Session{idle})
 		} else {
-			ft.s.approvals.DeliverResults(journalPort(ft.s))
+			deliverySvc.approvals.DeliverResults(journalPort(deliverySvc))
 		}
 		result := waitApprovalResult(t, ft, ix.ID)
 		if in := prompts.ParseInjected(result); in == nil || in.State != "approval_consumed" ||
@@ -1495,7 +1487,14 @@ func testMissingContinuation(t *testing.T, status string, replace, legacy bool) 
 			!strings.Contains(result, "Do not retry") || strings.Contains(result, "Retry the same tool now") {
 			t.Fatalf("consumed continuation result = %q (%+v)", result, in)
 		}
-		waitFor(t, "the delivered continuation to leave the durable queue", func() bool { return ft.s.queuedFor(ix.SessionID) == 0 })
+		waitFor(t, "the delivered continuation to leave the durable queue", func() bool { return deliverySvc.relays.QueueCount(ix.SessionID) == 0 })
+		if replace {
+			retry := replacement
+			retry.ID = "ix_replacement_retry"
+			if got, err := deliverySvc.nodeInteraction(t.Context(), retry); err != nil || !got.UserAllowed() || got.ApprovalID != ix.ID {
+				t.Fatalf("replacement grant did not remain consumable: %+v err=%v", got, err)
+			}
+		}
 	})
 }
 
@@ -1522,7 +1521,7 @@ func TestInlineDetachedContinuationRetiresQueuedResult(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if n := ft.s.queuedFor(ix.SessionID); n != 1 {
+		if n := ft.s.relays.QueueCount(ix.SessionID); n != 1 {
 			t.Fatalf("queued results before the inline retry = %d, want 1", n)
 		}
 		if got, err := ft.s.nodeInteraction(t.Context(), ix); err != nil || !got.Dismiss || got.Reason != proto.ReasonDetachedApproved {
@@ -1543,8 +1542,8 @@ func TestInlineDetachedContinuationRetiresQueuedResult(t *testing.T) {
 		if sends != 0 {
 			t.Fatalf("the completed turn received %d extraneous approval result(s)", sends)
 		}
-		var saved relayState
-		if _, err := ft.st.Setting(t.Context(), relayKey, &saved); err != nil || len(saved.Queue[ix.SessionID]) != 0 {
+		var saved savedRelay
+		if _, err := ft.st.Setting(t.Context(), relayStateKey, &saved); err != nil || len(saved.Queue[ix.SessionID]) != 0 {
 			t.Fatalf("persisted queue after inline retry = %+v, %v", saved.Queue[ix.SessionID], err)
 		}
 	})
@@ -1555,13 +1554,13 @@ func TestInlineDetachedContinuationRetiresDeliverySnapshot(t *testing.T) {
 		ft := newFleetTest(t)
 		preparedTestConversation(ft)
 		ix := detachedTestCard("ix_inline_stale_snapshot")
-		if err := ft.s.approvals.Detached.Put(t.Context(), ft.s.store(), ix, proto.Resolution{}); err != nil {
+		if err := (&approvaldurable.DetachedGrantBook{}).Put(context.Background(), ft.s.store(), ix, proto.Resolution{}); err != nil {
 			t.Fatal(err)
 		}
 		entry := putTerminalOccurrenceJournal(t, ft, ix, "approved", "Retry the exact call once.")
 		entry.Finalized = true
 		earlier := approvaldurable.JournalEntry{ID: "ix_earlier_result", MachineID: ix.MachineID, SessionID: ix.SessionID,
-			Status: "denied", Result: approvalResultText("ix_earlier_result", "denied", "Nothing ran."), Finalized: true}
+			Status: "denied", Result: cardpolicy.ApprovalResultText("ix_earlier_result", "denied", "Nothing ran."), Finalized: true}
 		if err := ft.st.PutSetting(t.Context(), approvaldurable.JournalSetting, []approvaldurable.JournalEntry{earlier, entry}); err != nil {
 			t.Fatal(err)
 		}
@@ -1570,7 +1569,7 @@ func TestInlineDetachedContinuationRetiresDeliverySnapshot(t *testing.T) {
 		ft.f.beforeAssistantSend = func() { close(started); <-release }
 		ft.f.mu.Unlock()
 		go ft.s.approvals.DeliverResults(journalPort(ft.s))
-		<-started // The drain took both results in one snapshot and is handing off the first.
+		<-started // The earlier result is being sent. The journal let go of what the queue holds.
 		retry := ix
 		retry.ID, retry.ContinueApprovalID = "ix_inline_stale_snapshot_retry", proto.ApprovalID(ix.ID)
 		got, err := ft.s.nodeInteraction(t.Context(), retry)
@@ -1584,22 +1583,22 @@ func TestInlineDetachedContinuationRetiresDeliverySnapshot(t *testing.T) {
 		ft.f.mu.Lock()
 		sends := len(ft.f.sends)
 		ft.f.mu.Unlock()
-		if n := ft.s.queuedFor(ix.SessionID); sends != 1 || n != 0 {
+		if n := ft.s.relays.QueueCount(ix.SessionID); sends != 1 || n != 0 {
 			t.Fatalf("sent %d results and queued %d, want only the earlier result sent", sends, n)
 		}
-		if len(journal) != 1 || journal[0].ID != earlier.ID {
-			t.Fatalf("persisted journal at inline retry = %+v, want only the earlier result", journal)
+		if slices.ContainsFunc(journal, func(a approvaldurable.JournalEntry) bool { return a.ID == ix.ID }) {
+			t.Fatalf("persisted journal at inline retry = %+v, want the used continuation gone", journal)
 		}
 	})
 }
 
 func TestContinuationRelayIdentitySurvivesTextRewrite(t *testing.T) {
 	at := time.Now().UTC()
-	msg := relayMsg{From: approvalResultFrom + "ix_continuation_identity", Tool: askAnswerTool,
+	msg := relay.Message{From: relay.ApprovalResultFrom + "ix_continuation_identity", Tool: relay.AskAnswerTool,
 		Text: "Retry the same tool now", At: at, Continuation: true}
 	rewritten := msg
 	rewritten.Text = approvaldurable.ConsumedContinuationText("ix_continuation_identity")
-	if relayMsgID("s1", msg) != relayMsgID("s1", rewritten) {
+	if relay.MessageID("s1", msg) != relay.MessageID("s1", rewritten) {
 		t.Fatal("a continuation text rewrite changed its durable delivery identity")
 	}
 
@@ -1608,13 +1607,10 @@ func TestContinuationRelayIdentitySurvivesTextRewrite(t *testing.T) {
 	working := proto.Session{MachineID: "mac", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking}
 	ft.f.setSessions("mac", working)
 	ft.d.setSessions("mac", []proto.Session{working})
-	if err := ft.s.queueApprovalResult("mac", "s1", msg); err != nil {
-		t.Fatal(err)
+	if !ft.s.queueRelaySaved("s1", msg) || !ft.s.queueRelaySaved("s1", rewritten) {
+		t.Fatal("not queued")
 	}
-	if err := ft.s.queueApprovalResult("mac", "s1", rewritten); err != nil {
-		t.Fatal(err)
-	}
-	if got := ft.s.queuedFor("s1"); got != 1 {
+	if got := ft.s.relays.QueueCount("s1"); got != 1 {
 		t.Fatalf("the original and rewritten continuation queued %d deliveries, want one", got)
 	}
 }
@@ -1625,30 +1621,28 @@ func TestQueuedLegacyContinuationKeepsItsSentIdentity(t *testing.T) {
 	setDetachedTestSession(ft, proto.StatusWorking)
 	at := time.Date(2026, 11, 21, 2, 3, 4, 5, time.UTC)
 	id := "ix_legacy_continuation"
-	msg := relayMsg{From: approvalResultFrom + id, Tool: askAnswerTool,
+	msg := relay.Message{From: relay.ApprovalResultFrom + id, Tool: relay.AskAnswerTool,
 		Text: "Retry the same tool now", At: at, Continuation: true}
-	want := legacyRelayMsgID("s1", msg)
-	if err := ft.st.PutSetting(t.Context(), relayKey, relayState{Queue: map[string][]relayMsg{"s1": {msg}}}); err != nil {
+	want := relay.LegacyMessageID("s1", msg)
+	if err := ft.st.PutSetting(t.Context(), relayStateKey, savedRelay{Queue: map[string][]relay.Message{"s1": {msg}}}); err != nil {
 		t.Fatal(err)
 	}
-	ft.s.relays.mu.Lock()
-	ft.s.relays.loaded = false
-	loaded := ft.s.relayLocked(t.Context())
-	queued := ft.s.relays.st.Queue["s1"]
-	ft.s.relays.mu.Unlock()
-	if !loaded || len(queued) != 1 || relayMsgID("s1", queued[0]) != want {
+	rereadRelay(ft.s)
+	loaded := ft.s.relays.EnsureLoaded(t.Context())
+	queued := queuedRelays(ft.s, "s1")
+	if !loaded || len(queued) != 1 || relay.MessageID("s1", queued[0]) != want {
 		t.Fatalf("loaded legacy queue = %v, %+v, want one result with identity %q", loaded, queued, want)
 	}
 	rewritten := queued[0]
 	rewritten.Text = approvaldurable.ConsumedContinuationText(id)
-	if got := relayMsgID("s1", rewritten); got != want {
+	if got := relay.MessageID("s1", rewritten); got != want {
 		t.Fatalf("rewriting the upgraded continuation changed its ID: got %q want %q", got, want)
 	}
 	entry := approvaldurable.JournalEntry{ID: id, MachineID: "mac", SessionID: "s1", Status: "approved",
 		Result: msg.Text, Continuation: true, UpdatedAt: at, Finalized: true}
 	putApprovalJournal(t, ft, entry)
 	ft.s.approvals.DeliverResults(journalPort(ft.s))
-	if got := ft.s.queuedFor("s1"); got != 1 {
+	if got := ft.s.relays.QueueCount("s1"); got != 1 {
 		t.Fatalf("journal redelivery duplicated its legacy continuation: queue depth %d, want 1", got)
 	}
 }
@@ -1656,7 +1650,7 @@ func TestQueuedLegacyContinuationKeepsItsSentIdentity(t *testing.T) {
 func TestFailedRelayWriteKeepsContinuationForRestart(t *testing.T) {
 	ft := newFleetTest(t)
 	preparedTestConversation(ft)
-	st, fail := settingWriteFail(ft.st, relayKey, "synthetic relay queue write failure")
+	st, fail := settingWriteFail(ft.st, relayStateKey, "synthetic relay queue write failure")
 	fail.Store(true)
 	ft.s.setStore(func() Store { return st })
 	ix := detachedTestCard("ix_relay_write_failure")
@@ -1664,7 +1658,7 @@ func TestFailedRelayWriteKeepsContinuationForRestart(t *testing.T) {
 	ft.f.setSessions("mac", working)
 	ft.d.setSessions("mac", []proto.Session{working})
 	putApprovalJournal(t, ft, approvaldurable.JournalEntry{ID: ix.ID, MachineID: ix.MachineID, SessionID: ix.SessionID, Status: "approved",
-		Result: approvalResultText(ix.ID, "approved", detachedContinuationText(ix, proto.Resolution{}))})
+		Result: cardpolicy.ApprovalResultText(ix.ID, "approved", cardpolicy.DetachedContinuationText(ix, proto.Resolution{}))})
 	ft.s.approvals.DeliverResults(journalPort(ft.s))
 	if got := storedApprovalJournal(t, ft); len(got) != 1 || got[0].Result == "" {
 		t.Fatalf("a failed relay write discarded the only durable continuation: %+v", got)
@@ -1706,13 +1700,17 @@ func TestAlwaysAllowClosesLateSiblingWithoutAnotherContinuation(t *testing.T) {
 		if err := ft.s.resolve(source.ID, proto.Resolution{Allow: &allow, Always: true}); err != nil {
 			t.Fatal(err)
 		}
+		synctest.Wait() // the source's result went in; the sibling's goes in after the turn it started
+		ft.s.drainRelays("mac", []proto.Session{setDetachedTestSession(ft, proto.StatusWorking)})
+		ft.s.drainRelays("mac", []proto.Session{setDetachedTestSession(ft, proto.StatusIdle)})
 		if result := waitApprovalResult(t, ft, sibling.ID); !strings.Contains(result, "newer Always allow") || !strings.Contains(result, "no automatic retry") {
 			t.Fatalf("covered sibling result = %q", result)
 		}
 		if got := len(ft.s.pendingInteractions()); got != 0 {
 			t.Fatalf("the covered sibling stayed actionable; pending = %d", got)
 		}
-		if siblingGrant, sourceGrant := ft.s.approvals.Detached.Contains(sibling.ID), ft.s.approvals.Detached.Contains(source.ID); siblingGrant || !sourceGrant {
+		grants := storedDetachedGrants(t, ft.st)
+		if siblingGrant, sourceGrant := grants[sibling.ID], grants[source.ID]; siblingGrant.Fingerprint != "" || sourceGrant.Fingerprint == "" {
 			t.Fatalf("grants after Always: sibling=%v source=%v, want no sibling grant and the source's one retry", siblingGrant, sourceGrant)
 		}
 	})
@@ -1817,7 +1815,7 @@ func TestDetachedCommandApprovalRestoredReconnectAdoptsPreparedCoordinator(t *te
 		awaitDetachedTest(t, first)
 
 		restarted := New(Options{Hub: ft.f, Store: func() Store { return ft.st }, Logf: testLogf(t), Devices: ft.d})
-		restarted.restoreInteractions(context.Background())
+		restarted.RestoreInteractions(context.Background())
 		replayed := make(chan detachedTestResult, 1)
 		go func() {
 			res, err := restarted.nodeInteraction(context.Background(), ix)
@@ -1864,7 +1862,7 @@ func TestDetachedCommandClarifyPreservesDecisionDeadlineAfterAnswer(t *testing.T
 				done := startDetachedTest(t, ft, ix)
 				elapse(10 * time.Millisecond)
 
-				if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), ix.ID, "Why run this command?", "owner-q-"+tc.name, nil, nil); err != nil {
+				if err := (approvaldurable.ClarifyFlow{}).ClarifyAt(resolvePortFor(ft.s), context.Background(), ix.ID, "Why run this command?", "owner-q-"+tc.name, nil, nil); err != nil {
 					t.Fatalf("clarify: %v", err)
 				}
 				first := awaitDetachedTest(t, done)
@@ -1874,8 +1872,8 @@ func TestDetachedCommandClarifyPreservesDecisionDeadlineAfterAnswer(t *testing.T
 
 				elapse(200 * time.Millisecond)
 				ref := SessionRef{MachineID: "mac", SessionID: "s1"}
-				clarifyFlow.TurnStarted(clarifyPortFor(ft.s), ref.MachineID, ref.SessionID)
-				clarifyFlow.TurnEnded(clarifyPortFor(ft.s), ref.MachineID, ref.SessionID)
+				ft.s.fleet.cards.TurnStarted(ref.MachineID, ref.SessionID)
+				(approvaldurable.ClarifyFlow{}).TurnEnded(resolvePortFor(ft.s), ref.MachineID, ref.SessionID)
 
 				// Remaining decision time must be preserved after the answer (minutes/hour, never 0ms).
 				elapse(time.Minute)
@@ -1999,208 +1997,6 @@ func TestDetachedApprovalEditedTextDualFingerprint(t *testing.T) {
 		}
 	})
 
-	t.Run("mcp_gate_args_and_direct_json_dual_fingerprints", func(t *testing.T) {
-		for _, tc := range []struct {
-			name        string
-			toolName    string
-			origInput   json.RawMessage
-			editedInput json.RawMessage
-		}{
-			{
-				name:        "mcp_gate_positional_args",
-				toolName:    "Example",
-				origInput:   json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"orig msg\",\"mentions\":[\"u1\"]}","-H","x-example-account: 2"]}`),
-				editedInput: json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"mentions\":[\"u1\"],\"text\":\"edited msg\"}","-H","x-example-account: 2"]}`),
-			},
-			{
-				name:        "mcp_gate_flag_d_args",
-				toolName:    "Example",
-				origInput:   json.RawMessage(`{"args":["POST","/messages/m1/replies","-H","x-example-account: 2","-d","{\"text\":\"orig msg\",\"replyMode\":\"thread\"}"]}`),
-				editedInput: json.RawMessage(`{"args":["POST","/messages/m1/replies","-H","x-example-account: 2","-d","{\"text\": \"edited msg\", \"replyMode\": \"thread\"}"]}`),
-			},
-			{
-				name:        "direct_json_field_tool",
-				toolName:    "message_send",
-				origInput:   json.RawMessage(`{"channel":"larkcli","target":"oc_123","text":"orig msg","idempotency_key":"k1"}`),
-				editedInput: json.RawMessage(`{"idempotency_key":"k1","text":"edited msg","target":"oc_123","channel":"larkcli"}`),
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				ft := newFleetTest(t)
-				ix := detachedTestCard("ix_dual_" + tc.name)
-				ix.ToolName = tc.toolName
-				ix.ToolInput = tc.origInput
-				ix.EditableText = "orig msg"
-				allow := true
-				if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{Allow: &allow, EditedText: "edited msg"}); err != nil {
-					t.Fatal(err)
-				}
-				retry := ix
-				retry.ID = "ix_dual_retry_" + tc.name
-				retry.ToolInput = tc.editedInput
-				retry.EditableText = "edited msg"
-				got, ok, err := ft.s.consumeDetachedGrant(context.Background(), retry)
-				if err != nil || !ok || got.Allow == nil || !*got.Allow || got.EditedText != "edited msg" || got.EditedFrom != "orig msg" {
-					t.Fatalf("consume edited = %+v ok=%v err=%v", got, ok, err)
-				}
-				// Second consume with original input fails because the single grant is gone.
-				replay := ix
-				replay.ID = "ix_dual_replay_" + tc.name
-				if got2, ok2, err2 := ft.s.consumeDetachedGrant(context.Background(), replay); err2 != nil || ok2 {
-					t.Fatalf("replay after edited consume unexpectedly matched: %+v ok=%v err=%v", got2, ok2, err2)
-				}
-			})
-		}
-	})
-
-	t.Run("tamper_attacks_strictly_rejected", func(t *testing.T) {
-		const (
-			origText   = "original draft"
-			editedText = "approved edited text"
-		)
-		bashOrig := json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"original draft\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq ."}`)
-		argsOrig := json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"original draft\",\"mentions\":[\"u1\"]}", "-H", "x-example-account: 2"]}`)
-
-		type tamperCase struct {
-			name     string
-			orig     json.RawMessage
-			mutate   func(proto.Interaction) proto.Interaction
-			badInput json.RawMessage
-		}
-		cases := []tamperCase{
-			{
-				name:     "bash_altered_target",
-				orig:     bashOrig,
-				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F2/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq ."}`),
-			},
-			{
-				name:     "bash_altered_one_char_in_edited_text",
-				orig:     bashOrig,
-				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text!\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq ."}`),
-			},
-			{
-				name:     "bash_altered_replyMode",
-				orig:     bashOrig,
-				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"direct\",\"large\":9007199254740993}' | jq ."}`),
-			},
-			{
-				name:     "bash_adjacent_large_int",
-				orig:     bashOrig,
-				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740992}' | jq ."}`),
-			},
-			{
-				name:     "bash_injected_body_field",
-				orig:     bashOrig,
-				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740993,\"extra\":true}' | jq ."}`),
-			},
-			{
-				name:     "bash_duplicate_json_key",
-				orig:     bashOrig,
-				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"text\":\"evil\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq ."}`),
-			},
-			{
-				name:     "bash_changed_pipe_filter",
-				orig:     bashOrig,
-				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | cat"}`),
-			},
-			{
-				name:     "bash_appended_shell_command",
-				orig:     bashOrig,
-				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq .; id"}`),
-			},
-			{
-				name:     "bash_dynamic_double_quoted_expansion",
-				orig:     bashOrig,
-				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' \"{\\\"text\\\":\\\"$HOME\\\",\\\"replyMode\\\":\\\"thread\\\",\\\"large\\\":9007199254740993}\" | jq ."}`),
-			},
-			{
-				name:     "bash_injected_outer_param",
-				orig:     bashOrig,
-				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq .","timeout":9999}`),
-			},
-			{
-				name:     "args_altered_target",
-				orig:     argsOrig,
-				badInput: json.RawMessage(`{"args":["POST","/conversations/OTHER/messages","{\"text\":\"approved edited text\",\"mentions\":[\"u1\"]}","-H","x-example-account: 2"]}`),
-			},
-			{
-				name:     "args_altered_header_account",
-				orig:     argsOrig,
-				badInput: json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"approved edited text\",\"mentions\":[\"u1\"]}","-H","x-example-account: 3"]}`),
-			},
-			{
-				name:     "args_altered_one_char",
-				orig:     argsOrig,
-				badInput: json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"approved edited tex\",\"mentions\":[\"u1\"]}","-H","x-example-account: 2"]}`),
-			},
-			{
-				name:     "args_altered_mentions",
-				orig:     argsOrig,
-				badInput: json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"approved edited text\",\"mentions\":[\"u2\"]}","-H","x-example-account: 2"]}`),
-			},
-			{
-				name: "different_session_same_edited_input",
-				orig: bashOrig,
-				mutate: func(ix proto.Interaction) proto.Interaction {
-					ix.SessionID = "s2"
-					return ix
-				},
-				badInput: json.RawMessage(`{"command":"ex POST '/conversations/F1/messages?a=1' '{\"text\":\"approved edited text\",\"replyMode\":\"thread\",\"large\":9007199254740993}' | jq ."}`),
-			},
-		}
-
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				ft := newFleetTest(t)
-				ix := detachedTestCard("ix_tamper_" + tc.name)
-				ix.ToolInput = tc.orig
-				ix.EditableText = origText
-				allow := true
-				if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{Allow: &allow, EditedText: editedText}); err != nil {
-					t.Fatal(err)
-				}
-				retry := ix
-				retry.ID = "ix_tamper_retry_" + tc.name
-				retry.ToolInput = tc.badInput
-				if tc.mutate != nil {
-					retry = tc.mutate(retry)
-				}
-				if got, ok, err := ft.s.consumeDetachedGrant(context.Background(), retry); err != nil || ok {
-					t.Fatalf("tampered retry %s unexpectedly consumed grant: %+v ok=%v err=%v", tc.name, got, ok, err)
-				}
-				// Grant must still remain intact after rejected tamper probe.
-				stillPresent := ft.s.approvals.Detached.Contains(ix.ID)
-				if !stillPresent {
-					t.Fatalf("rejected tamper probe %s evicted unused grant", tc.name)
-				}
-			})
-		}
-	})
-
-	t.Run("non_rewritable_input_fails_closed_without_wildcard_edited_fingerprint", func(t *testing.T) {
-		ft := newFleetTest(t)
-		ix := detachedTestCard("ix_non_rewritable")
-		ix.ToolInput = json.RawMessage(`{"command":"printf approved"}`)
-		ix.EditableText = "original body"
-		allow := true
-		if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{Allow: &allow, EditedText: "edited body"}); err != nil {
-			t.Fatal(err)
-		}
-		if editedFingerprint := ft.s.approvals.Detached.EditedFingerprint(ix.ID); editedFingerprint != "" {
-			t.Fatalf("non-rewritable input unexpectedly populated EditedFingerprint=%q", editedFingerprint)
-		}
-		msg := detachedContinuationText(ix, proto.Resolution{Allow: &allow, EditedText: "edited body"})
-		if !strings.Contains(msg, "original unmodified input") || strings.Contains(msg, "Use the normal edited-answer path") {
-			t.Fatalf("fallback continuation text = %q", msg)
-		}
-		bad := ix
-		bad.ID = "ix_non_rewritable_bad"
-		bad.ToolInput = json.RawMessage(`{"command":"printf edited body"}`)
-		if got, ok, err := ft.s.consumeDetachedGrant(context.Background(), bad); err != nil || ok {
-			t.Fatalf("changed command unexpectedly matched non-rewritable grant: %+v ok=%v err=%v", got, ok, err)
-		}
-	})
-
 	t.Run("action_ingress_scrubs_edited_from_spoofing", func(t *testing.T) {
 		ft := newFleetTest(t)
 		preparedTestConversation(ft)
@@ -2221,240 +2017,4 @@ func TestDetachedApprovalEditedTextDualFingerprint(t *testing.T) {
 		}
 	})
 
-	t.Run("recursive_duplicate_json_key_smuggling_strictly_rejected", func(t *testing.T) {
-		const (
-			origText   = "original draft"
-			editedText = "approved edited text"
-		)
-		bashOrig := json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"original draft\",\"mentions\":[{\"userId\":\"u1\"}],\"meta\":{\"k\":\"v\"}}'"}`)
-		argsOrig := json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"original draft\",\"mentions\":[{\"userId\":\"u1\"}],\"meta\":{\"k\":\"v\"}}"]}`)
-		directOrig := json.RawMessage(`{"channel":"larkcli","target":"oc_123","text":"original draft","mentions":[{"userId":"u1"}],"meta":{"k":"v"}}`)
-
-		cases := []struct {
-			name     string
-			orig     json.RawMessage
-			badRetry json.RawMessage
-		}{
-			{
-				name:     "direct_json_top_level_duplicate_target",
-				orig:     directOrig,
-				badRetry: json.RawMessage(`{"channel":"larkcli","target":"oc_EVIL","target":"oc_123","text":"approved edited text","mentions":[{"userId":"u1"}],"meta":{"k":"v"}}`),
-			},
-			{
-				name:     "direct_json_nested_object_duplicate",
-				orig:     directOrig,
-				badRetry: json.RawMessage(`{"channel":"larkcli","target":"oc_123","text":"approved edited text","mentions":[{"userId":"u1"}],"meta":{"k":"EVIL","k":"v"}}`),
-			},
-			{
-				name:     "direct_json_nested_array_element_duplicate",
-				orig:     directOrig,
-				badRetry: json.RawMessage(`{"channel":"larkcli","target":"oc_123","text":"approved edited text","mentions":[{"userId":"U_EVIL","userId":"u1"}],"meta":{"k":"v"}}`),
-			},
-			{
-				name:     "bash_nested_array_element_duplicate",
-				orig:     bashOrig,
-				badRetry: json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"approved edited text\",\"mentions\":[{\"userId\":\"U_EVIL\",\"userId\":\"u1\"}],\"meta\":{\"k\":\"v\"}}'"}`),
-			},
-			{
-				name:     "bash_nested_object_duplicate",
-				orig:     bashOrig,
-				badRetry: json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"approved edited text\",\"mentions\":[{\"userId\":\"u1\"}],\"meta\":{\"k\":\"EVIL\",\"k\":\"v\"}}'"}`),
-			},
-			{
-				name:     "mcp_args_nested_array_element_duplicate",
-				orig:     argsOrig,
-				badRetry: json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"approved edited text\",\"mentions\":[{\"userId\":\"U_EVIL\",\"userId\":\"u1\"}],\"meta\":{\"k\":\"v\"}}"]}`),
-			},
-			{
-				name:     "mcp_args_nested_object_duplicate",
-				orig:     argsOrig,
-				badRetry: json.RawMessage(`{"args":["POST","/conversations/F1/messages","{\"text\":\"approved edited text\",\"mentions\":[{\"userId\":\"u1\"}],\"meta\":{\"k\":\"EVIL\",\"k\":\"v\"}}"]}`),
-			},
-			{
-				name:     "outer_nested_duplicate_key",
-				orig:     json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"original draft\"}'","meta":{"a":1}}`),
-				badRetry: json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"approved edited text\"}'","meta":{"a":999,"a":1}}`),
-			},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				ft := newFleetTest(t)
-				ix := detachedTestCard("ix_dup_" + tc.name)
-				ix.ToolInput = tc.orig
-				ix.EditableText = origText
-				allow := true
-				if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{Allow: &allow, EditedText: editedText}); err != nil {
-					t.Fatal(err)
-				}
-				retry := ix
-				retry.ID = "ix_dup_retry_" + tc.name
-				retry.ToolInput = tc.badRetry
-				if got, ok, err := ft.s.consumeDetachedGrant(context.Background(), retry); err != nil || ok {
-					t.Fatalf("duplicate-key smuggling %s unexpectedly matched: %+v ok=%v err=%v", tc.name, got, ok, err)
-				}
-			})
-		}
-	})
-
-	t.Run("zsh_active_dollar_and_unquoted_meta_rejected_in_body_word", func(t *testing.T) {
-		const origText = "original"
-		origInput := json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"original\"}'"}`)
-
-		for _, tc := range []struct {
-			name       string
-			editedText string
-			badRetry   json.RawMessage
-			goodRetry  json.RawMessage
-		}{
-			{
-				name:       "zsh_plus_expansion_in_double_quotes",
-				editedText: "$+PATH",
-				badRetry:   json.RawMessage(`{"command":"ex POST /conversations/F1/messages \"{\\\"text\\\":\\\"$+PATH\\\"}\""}`),
-				goodRetry:  json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"$+PATH\"}'"}`),
-			},
-			{
-				name:       "zsh_wordsplit_in_double_quotes",
-				editedText: "$=FOO",
-				badRetry:   json.RawMessage(`{"command":"ex POST /conversations/F1/messages \"{\\\"text\\\":\\\"$=FOO\\\"}\""}`),
-				goodRetry:  json.RawMessage(`{"command":"ex POST /conversations/F1/messages \"{\\\"text\\\":\\\"\\$=FOO\\\"}\""}`),
-			},
-			{
-				name:       "zsh_tilde_in_double_quotes",
-				editedText: "$~BAR",
-				badRetry:   json.RawMessage(`{"command":"ex POST /conversations/F1/messages \"{\\\"text\\\":\\\"$~BAR\\\"}\""}`),
-				goodRetry:  json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"$~BAR\"}'"}`),
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				ft := newFleetTest(t)
-				ix := detachedTestCard("ix_zsh_" + tc.name)
-				ix.ToolInput = origInput
-				ix.EditableText = origText
-				allow := true
-				if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{Allow: &allow, EditedText: tc.editedText}); err != nil {
-					t.Fatal(err)
-				}
-				bad := ix
-				bad.ID = "ix_zsh_bad_" + tc.name
-				bad.ToolInput = tc.badRetry
-				if got, ok, err := ft.s.consumeDetachedGrant(context.Background(), bad); err != nil || ok {
-					t.Fatalf("unescaped %s in double quotes unexpectedly matched: %+v ok=%v err=%v", tc.name, got, ok, err)
-				}
-				good := ix
-				good.ID = "ix_zsh_good_" + tc.name
-				good.ToolInput = tc.goodRetry
-				if got, ok, err := ft.s.consumeDetachedGrant(context.Background(), good); err != nil || !ok || got.EditedFrom != origText {
-					t.Fatalf("properly quoted %s failed to match: %+v ok=%v err=%v", tc.name, got, ok, err)
-				}
-			})
-		}
-	})
-
-	t.Run("special_chars_quotes_backslash_newline_and_unchanged_edit", func(t *testing.T) {
-		const (
-			origText   = "orig"
-			editedText = "it's a\\path\nline 2"
-		)
-		origInput := json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"orig\"}'"}`)
-
-		// Special chars: apostrophe, backslash, newline (both POSIX single-quoted and fish-escaped retry).
-		for _, tc := range []struct {
-			name  string
-			retry json.RawMessage
-		}{
-			{
-				name:  "posix_single_quoted",
-				retry: json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"it'\\''s a\\\\path\\nline 2\"}'"}`),
-			},
-			{
-				name:  "fish_escaped_backslash",
-				retry: json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"it'\\''s a'\\\\''\\\\'path'\\\\'nline 2\"}'"}`),
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				ft := newFleetTest(t)
-				ix := detachedTestCard("ix_special_" + tc.name)
-				ix.ToolInput = origInput
-				ix.EditableText = origText
-				allow := true
-				if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{Allow: &allow, EditedText: editedText}); err != nil {
-					t.Fatal(err)
-				}
-				retry := ix
-				retry.ID = "ix_special_retry_" + tc.name
-				retry.ToolInput = tc.retry
-				got, ok, err := ft.s.consumeDetachedGrant(context.Background(), retry)
-				if err != nil || !ok || got.EditedText != editedText || got.EditedFrom != origText {
-					t.Fatalf("%s = %+v ok=%v err=%v", tc.name, got, ok, err)
-				}
-			})
-		}
-
-		// Unchanged edit (r.EditedText == ix.EditableText): EditedFrom remains empty even when matched via EditedFingerprint.
-		ft := newFleetTest(t)
-		ix := detachedTestCard("ix_unchanged_edit")
-		ix.ToolInput = json.RawMessage(`{"command":"ex POST /conversations/F1/messages \"{\\\"text\\\":\\\"orig\\\"}\""}`)
-		ix.EditableText = origText
-		allow := true
-		if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{Allow: &allow, EditedText: origText}); err != nil {
-			t.Fatal(err)
-		}
-		retry := ix
-		retry.ID = "ix_unchanged_edit_retry"
-		retry.ToolInput = json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"orig\"}'"}`)
-		got, ok, err := ft.s.consumeDetachedGrant(context.Background(), retry)
-		if err != nil || !ok || got.EditedText != origText || got.EditedFrom != "" {
-			t.Fatalf("unchanged edit = %+v ok=%v err=%v, want empty EditedFrom", got, ok, err)
-		}
-	})
-
-	t.Run("concurrent_original_vs_edited_consume_strictly_one_wins", func(t *testing.T) {
-		const (
-			origText   = "race original"
-			editedText = "race edited"
-		)
-		origInput := json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"race original\"}'"}`)
-		editedInput := json.RawMessage(`{"command":"ex POST /conversations/F1/messages '{\"text\":\"race edited\"}'"}`)
-
-		for round := 0; round < 16; round++ {
-			ft := newFleetTest(t)
-			ix := detachedTestCard(fmt.Sprintf("ix_race_%d", round))
-			ix.ToolInput = origInput
-			ix.EditableText = origText
-			allow := true
-			if err := ft.s.approvals.Detached.Put(context.Background(), ft.s.store(), ix, proto.Resolution{Allow: &allow, EditedText: editedText}); err != nil {
-				t.Fatal(err)
-			}
-			retryOrig := ix
-			retryOrig.ID = fmt.Sprintf("ix_race_orig_%d", round)
-			retryEdited := ix
-			retryEdited.ID = fmt.Sprintf("ix_race_edit_%d", round)
-			retryEdited.ToolInput = editedInput
-			retryEdited.EditableText = editedText
-
-			start := make(chan struct{})
-			var wins atomic.Int32
-			var wg sync.WaitGroup
-			for _, candidate := range []proto.Interaction{retryOrig, retryEdited} {
-				wg.Add(1)
-				go func(c proto.Interaction) {
-					defer wg.Done()
-					<-start
-					got, ok, err := ft.s.consumeDetachedGrant(context.Background(), c)
-					if err != nil {
-						t.Errorf("round %d consume error: %v", round, err)
-						return
-					}
-					if ok && got.Allow != nil && *got.Allow {
-						wins.Add(1)
-					}
-				}(candidate)
-			}
-			close(start)
-			wg.Wait()
-			if got := wins.Load(); got != 1 {
-				t.Fatalf("round %d: %d concurrent consumers won the single grant, want strictly 1", round, got)
-			}
-		}
-	})
 }

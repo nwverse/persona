@@ -13,6 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -60,7 +64,7 @@ func answerTaskMCPCard(ctx context.Context, s *Service, allow bool) <-chan error
 
 func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
-		setSettings(t, e.s, func(v *Settings) { v.TasksKernel.state = labsOff })
+		setSettings(t, e.s, func(v *Settings) { v.Retired = savedtest.Retired("tasks_kernel", false) })
 		attachTaskMCPNode(t, e.s, e.f)
 		ctx := t.Context()
 		call := func(args string) proto.ToolResult {
@@ -78,10 +82,10 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 		e.must(http.MethodPatch, "/api/v1/todos/"+closed.String(), `{"done":true}`)
 
 		id := notesMatch.String()
-		now := e.s.todoViewNow()
-		ask := &acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: now, Reason: "Choose a layout"}
+		now := e.s.viewBook.Now()
+		ask := &acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: now, Reason: "Choose a layout"}
 		if _, _, err := e.s.updateSupervision(ctx, id, func(v *Supervision) bool {
-			v.State = reviewNeedsUser
+			v.State = todobook.ReviewNeedsUser
 			return true
 		}); err != nil {
 			t.Fatal(err)
@@ -91,18 +95,11 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 				Lifecycle: "open", ExecutionState: "waiting_owner", AskID: projection.DecisionAskID(now), CanWait: &ask.ForBriefing,
 			})
 		}
-		e.s.accept.mu.Lock()
-		e.s.accept.loaded = true
-		e.s.accept.asks = map[string]*acceptAsk{id: ask}
-		e.s.accept.mu.Unlock()
+		acceptancetest.PutAll(e.s.accept, map[string]*acceptance.Ask{id: ask})
 
 		list := func(args map[string]any) assistantwire.TaskList {
 			t.Helper()
-			body, err := json.Marshal(args)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return taskMCPReply[assistantwire.TaskList](t, call(string(body)))
+			return taskMCPReply[assistantwire.TaskList](t, call(string(mustMarshal(args))))
 		}
 		counts := assistantwire.TaskListCounts{Open: 3, NeedsYou: 1, Closed: 1}
 		var found []assistantwire.TaskID
@@ -125,13 +122,16 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 			for i := range tc.rows {
 				got := list(args)
 				want := decodeTaskReply[assistantwire.TaskList](t, e.must(http.MethodGet, "/api/v1/tasks?"+q.Encode(), ""))
-				if len(got.Tasks) != 1 || got.Counts != counts || !reflect.DeepEqual(got, want) {
+				// Only HTTP pins a snapshot. Compare the full keyset with that token attached to a copy.
+				pinned := got
+				pinned.NextCursor = assistantwire.AttachCursorSnapshot(got.NextCursor, assistantwire.CursorSnapshotToken(want.NextCursor))
+				if len(got.Tasks) != 1 || got.Counts != counts || !reflect.DeepEqual(pinned, want) {
 					t.Fatalf("filter %q page %d: MCP %+v, HTTP %+v, counts want %+v", tc.filter, i, got, want, counts)
 				}
 				if tc.query != "" {
 					found = append(found, got.Tasks[0].ID)
 				}
-				if (got.NextCursor != "") != (i+1 < tc.rows) {
+				if (got.NextCursor != "") != (i+1 < tc.rows) || assistantwire.CursorSnapshotToken(got.NextCursor) != "" {
 					t.Fatalf("filter %q page %d: unexpected cursor %q", tc.filter, i, got.NextCursor)
 				}
 				args["cursor"] = got.NextCursor
@@ -167,7 +167,7 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 
 func TestCoreTaskMCPWritesShareTheTodoLedger(t *testing.T) {
 	e, st := topologyPostgres(t)
-	setSettings(t, e.s, func(v *Settings) { v.TasksKernel.state = labsOff })
+	setSettings(t, e.s, func(v *Settings) { v.Retired = savedtest.Retired("tasks_kernel", false) })
 	attachTaskMCPNode(t, e.s, e.f)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -190,14 +190,14 @@ func TestCoreTaskMCPWritesShareTheTodoLedger(t *testing.T) {
 	if _, err := e.s.reusableTodo(ctx, "owner", id, false); err != nil {
 		t.Fatalf("the creating chat cannot plan on the saved task: %v", err)
 	}
-	if p := todoNow(e.s, id).Supervision.parking(); p == nil || p.Until.IsZero() {
+	if p := todoNow(e.s, id).Supervision.Parking(); p == nil || p.Until.IsZero() {
 		t.Fatalf("task_create saved an unbounded external wait: %+v", p)
 	}
 	res = call("task_update", `{"id":"`+id+`","notes":"Ready to review","quiet":true,"waiting_on":""}`)
 	if out := taskMCPReply[assistantwire.TaskWriteReply](t, res).Task; !out.Quiet || out.ID != created.ID || out.Notes != "Ready to review" || taskMCPReply[struct{ Status string }](t, res).Status != "Not started" {
 		t.Fatalf("update receipt: %s", res.Content[0].Text)
 	}
-	if p := todoNow(e.s, id).Supervision.parking(); p != nil {
+	if p := todoNow(e.s, id).Supervision.Parking(); p != nil {
 		t.Fatalf("task_update left a stale recheck: %+v", p)
 	}
 	path := "/api/v1/tasks/" + id

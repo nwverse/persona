@@ -1533,6 +1533,7 @@ type rapidFIFoldSpec struct {
 	spaceID               string
 	slotID                string
 	paneIndex             *int
+	agentIntroduced       bool
 	todoID                string
 	todoOrigin            string
 }
@@ -1555,6 +1556,9 @@ func (sp rapidFIFoldSpec) session() proto.Session {
 	}
 	if sp.hiddenByDirectory {
 		s.SetHiddenByDirectory(true)
+	}
+	if sp.agentIntroduced {
+		s.SetAgentIntroduced(true)
 	}
 	if sp.todoID != "" {
 		s.Todo = &proto.TodoRef{ID: sp.todoID}
@@ -1647,6 +1651,10 @@ func rapidFIFoldOracle(tb rapidFITB, machines map[string][]rapidFIFoldSpec, hidd
 				continue
 			}
 			if j, has := leadOf[k]; has && j >= 0 && j != i {
+				if !list[i].agentIntroduced {
+					hits.hit("fold_hand_opened_peer") // the user opened it in a split pane (#42305)
+					continue
+				}
 				leads[m][i] = j
 				hits.hit("fold_worker")
 			}
@@ -2108,11 +2116,14 @@ func TestRapidFoldSessionsAndFleet(t *testing.T) {
 		w1, w2 := mk("m0", "w1"), mk("m0", "w2")
 		w1.spaceID, w1.slotID, w1.paneIndex = "w", "t", &p1
 		w2.spaceID, w2.slotID, w2.paneIndex = "w", "t", &p2
+		w1.agentIntroduced, w2.agentIntroduced = true, true
+		hand := mk("m0", "hand") // opened by hand in the same tab: no worker
+		hand.spaceID, hand.slotID, hand.paneIndex = "w", "t", &p2
 		l1, l2 := mk("m0", "l1"), mk("m0", "l2")
 		l1.spaceID, l1.slotID, l1.paneIndex = "w2", "t2", &p0
 		l2.spaceID, l2.slotID, l2.paneIndex = "w2", "t2", &p0
 		w3 := mk("m0", "w3")
-		w3.spaceID, w3.slotID, w3.paneIndex = "w2", "t2", &p1
+		w3.spaceID, w3.slotID, w3.paneIndex, w3.agentIntroduced = "w2", "t2", &p1, true
 		hiddenRow := mk("m0", "h")
 		hiddenRow.parentSessionID, hiddenRow.hidden = "r", true
 		archAgent := mk("m0", "ag")
@@ -2127,7 +2138,7 @@ func TestRapidFoldSessionsAndFleet(t *testing.T) {
 		crossSingle := mk("m0", "cm")
 		crossSingle.parentSessionID, crossSingle.parentMachineID = "r", "m1"
 		machines := map[string][]rapidFIFoldSpec{
-			"m0": {r, c1, c2, side, sideChild, ask, root, orphan, x, y, lead, w1, w2, l1, l2, w3, hiddenRow, archAgent, archAsst, dup, sideMismatchParent, sideMismatch, crossSingle},
+			"m0": {r, c1, c2, side, sideChild, ask, root, orphan, x, y, lead, w1, w2, hand, l1, l2, w3, hiddenRow, archAgent, archAsst, dup, sideMismatchParent, sideMismatch, crossSingle},
 		}
 		hidden := map[string]map[string]bool{"m0": {"h": true}}
 		origins := map[string]string{"todo_1": "r"}
@@ -2162,7 +2173,7 @@ func TestRapidFoldSessionsAndFleet(t *testing.T) {
 		s := mk("m0", "ts")
 		s.spaceKind, s.spaceID, s.slotID, s.paneIndex, s.parentAgentID = "herdr", "tw", "tt", &tabP0, "tp"
 		w := mk("m0", "tw")
-		w.spaceKind, w.spaceID, w.slotID, w.paneIndex = "herdr", "tw", "tt", &tabP1
+		w.spaceKind, w.spaceID, w.slotID, w.paneIndex, w.agentIntroduced = "herdr", "tw", "tt", &tabP1, true
 		machines := map[string][]rapidFIFoldSpec{"m0": {p, s, w}}
 		rapidFICheckFoldEquivalence(t, machines, nil, nil, hits)
 		list := []proto.Session{p.session(), s.session(), w.session()}
@@ -2233,6 +2244,7 @@ func TestRapidFoldSessionsAndFleet(t *testing.T) {
 					v := rapid.IntRange(0, 2).Draw(rt, fmt.Sprintf("paneVal%d_%d", mi, i))
 					sp.paneIndex = &v
 				}
+				sp.agentIntroduced = rapid.Bool().Draw(rt, fmt.Sprintf("introduced%d_%d", mi, i))
 				if rapid.Bool().Draw(rt, fmt.Sprintf("todo%d_%d", mi, i)) {
 					sp.todoID = []string{"todo_0", "todo_1"}[rapid.IntRange(0, 1).Draw(rt, fmt.Sprintf("todoVal%d_%d", mi, i))]
 				}
@@ -2256,7 +2268,7 @@ func TestRapidFoldSessionsAndFleet(t *testing.T) {
 	})
 	hits.require(t, "fold_parent_session", "fold_asking_parent", "fold_root_parent", "fold_cycle", "fold_cross_machine",
 		"fold_via", "fold_child_working", "fold_child_needs_you", "fold_todo_linked_working", "fold_todo_linked_needs_you",
-		"fold_side_pair", "fold_side_child", "fold_tab_lead", "fold_tab_multiple_leads", "fold_worker", "fold_worker_child",
+		"fold_side_pair", "fold_side_child", "fold_tab_lead", "fold_tab_multiple_leads", "fold_worker", "fold_hand_opened_peer", "fold_worker_child",
 		"fold_through_side", "fold_cross_machine_single", "fold_witness_single", "fold_witness_fleet", "fold_witness_side_tab_team")
 }
 

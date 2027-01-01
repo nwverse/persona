@@ -7,15 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
+	"github.com/nwverse/persona/server/extensions/lark/botcodec"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 )
@@ -28,13 +30,23 @@ type Client struct {
 	domain string
 	http   *http.Client
 
-	mu         sync.Mutex
-	token      string
-	console    string // the developer console this client links out to, when not what the domain says (tests)
-	expires    time.Time
-	refresh    chan struct{}
-	generation uint64
+	mu          sync.Mutex
+	token       string
+	console     string // the developer console this client links out to, when not what the domain says (tests)
+	expires     time.Time
+	refresh     chan struct{}
+	generation  uint64
+	now         func() time.Time
+	logf        func(string, ...any)
+	writeQPSSet bool
+	writeQPS    float64
+	writeBurst  int
+	quotaPause  *botcodec.QuotaPause
+	writePacer  *botcodec.WritePacer
 }
+
+// QuotaPausedError reports that outbound calls are paused after Feishu/Lark reported monthly quota exhaustion.
+type QuotaPausedError = botcodec.QuotaPausedError
 
 func New(appID, appSecret, domain string) *Client {
 	return &Client{appID: appID, appSecret: appSecret, domain: ResolveDomain(domain), http: &http.Client{Timeout: 30 * time.Second}}
@@ -50,6 +62,67 @@ func NewWithTokens(appID string, tokens botcard.TokenSource, domain string) *Cli
 func (c *Client) WithHTTP(h *http.Client) *Client {
 	c.http = h
 	return c
+}
+
+// WithNow replaces the clock used for quota pause and write pacing (tests).
+func (c *Client) WithNow(now func() time.Time) *Client {
+	c.mu.Lock()
+	c.now, c.quotaPause, c.writePacer = now, nil, nil
+	c.mu.Unlock()
+	return c
+}
+
+// WithWriteRate configures the outbound write token bucket (qps <= 0 disables pacing).
+func (c *Client) WithWriteRate(qps float64, burst int) *Client {
+	c.mu.Lock()
+	c.writeQPSSet, c.writeQPS, c.writeBurst, c.writePacer = true, qps, burst, nil
+	c.mu.Unlock()
+	return c
+}
+
+// WithLogf replaces the logger used for quota pause notices (tests).
+func (c *Client) WithLogf(logf func(string, ...any)) *Client {
+	c.mu.Lock()
+	c.logf = logf
+	c.mu.Unlock()
+	return c
+}
+
+func (c *Client) quota() *botcodec.QuotaPause {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.quotaPause == nil {
+		c.quotaPause = botcodec.NewQuotaPause(c.now)
+	}
+	return c.quotaPause
+}
+
+func (c *Client) pacer() *botcodec.WritePacer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.writePacer == nil {
+		qps, burst := botcodec.DefaultWriteQPS, botcodec.DefaultWriteBurst
+		if c.writeQPSSet {
+			qps, burst = c.writeQPS, c.writeBurst
+		}
+		c.writePacer = botcodec.NewWritePacer(qps, burst, c.now)
+	}
+	return c.writePacer
+}
+
+func (c *Client) recordQuotaRefusal() {
+	resumeAt, opened := c.quota().RecordRefusal()
+	if !opened {
+		return
+	}
+	c.mu.Lock()
+	logf := c.logf
+	c.mu.Unlock()
+	if logf == nil {
+		logf = log.Printf
+	}
+	logf("feishu bot: monthly API quota exceeded (%d) for app %s; pausing calls until %s",
+		botcodec.CodeMonthlyQuotaExceeded, c.appID, resumeAt.UTC().Format(time.RFC3339))
 }
 
 func (c *Client) AppID() string { return c.appID }
@@ -106,6 +179,48 @@ func (c *Client) tenantToken(ctx context.Context, fresh bool) (string, error) {
 // refused, answered something unusable or is over its rate): a call stops at it instead of retrying with backoff.
 type finalTokenError interface{ FinalToken() bool }
 
+// isPermanentTokenError reports permanent tenant-token credential/app-status codes (excluding refreshable
+// token codes 99991661, 99991663, 99991664). Apply only in the token-fetch error path.
+func isPermanentTokenError(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.Code {
+	case 10003, 10014, 20001, 99991660, 99991665:
+		return true
+	}
+	return false
+}
+
+// retryableTokenError reports whether a token-fetch error is transient and safe to retry.
+// Permanent credential failures and monthly quota exhaustion (99991403) always fail fast,
+// even when wrapped in a transient HTTP status.
+func retryableTokenError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil || isPermanentTokenError(err) || errorCode(err) == botcodec.CodeMonthlyQuotaExceeded {
+		return false
+	}
+	var final finalTokenError
+	if errors.As(err, &final) && final.FinalToken() {
+		return false
+	}
+	var apiErr *APIError
+	hasAPI := errors.As(err, &apiErr)
+	if hasAPI {
+		c := apiErr.Code
+		if c == 0 || c == codeRateLimited || c == codeOpRateLimited || c == codePlatformInternalError ||
+			c == http.StatusTooManyRequests || (c >= http.StatusInternalServerError && c < 600) {
+			return true
+		}
+	}
+	var httpErr *HTTPStatusError
+	if errors.As(err, &httpErr) {
+		s := httpErr.HTTPStatus()
+		return s == http.StatusTooManyRequests || s >= http.StatusInternalServerError
+	}
+	return !hasAPI
+}
+
 // fetchTenantToken performs HTTP outside the cache lock using the refreshing caller's context.
 func (c *Client) fetchTenantToken(ctx context.Context) (string, time.Time, error) {
 	if c.tokens != nil {
@@ -136,9 +251,19 @@ func (c *Client) fetchTenantToken(ctx context.Context) (string, time.Time, error
 		Expire int    `json:"expire"`
 	}
 	if err := decodeBoundedJSON(resp.Body, controlResponseLimit, &out); err != nil {
-		return "", time.Time{}, fmt.Errorf("feishu token: HTTP %d: %w", resp.StatusCode, err)
+		return "", time.Time{}, NewHTTPStatusError("token", resp.StatusCode, err)
 	}
-	if out.Code != 0 || out.Token == "" {
+	if out.Code != 0 {
+		apiErr := &APIError{Op: "token", Code: out.Code, Msg: out.Msg}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
+			return "", time.Time{}, NewHTTPStatusError("token", resp.StatusCode, apiErr)
+		}
+		return "", time.Time{}, apiErr
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return "", time.Time{}, NewHTTPStatusError("token", resp.StatusCode, nil)
+	}
+	if out.Token == "" {
 		return "", time.Time{}, &APIError{Op: "token", Code: out.Code, Msg: out.Msg}
 	}
 	return out.Token, time.Now().Add(time.Duration(max(out.Expire-300, 60)) * time.Second), nil
@@ -199,11 +324,14 @@ func (e *MissingRealtimeEndpointError) Error() string {
 func (e *MissingRealtimeEndpointError) ResponseKeys() []string { return e.keys }
 
 const (
-	codeRateLimited     = 99991400         // the open platform's rate-limit body code
-	codeChatRateLimited = 230020           // 5 messages a second into one chat or to one user; also a message updated too often
-	chatLimitWindow     = time.Second      // 230020's window: a retry waits at least this long
-	callMaxAttempts     = 3                // includes the first attempt; callSleep is swapped in tests, so no t.Parallel here
-	callMaxRetryWait    = 60 * time.Second // a server-requested wait longer than this ends the retries instead of hanging on it
+	codeRateLimited           = botcodec.CodeRateLimited      // the open platform's rate-limit body code
+	codeOpRateLimited         = 230429                        // operation-level frequency-limit body code
+	codePlatformInternalError = 99991500                      // transient platform-internal error body code
+	codeChatRateLimited       = botcodec.CodeChatRateLimited  // 5 messages a second into one chat or to one user; also a message updated too often
+	codeMessageBeingSent      = botcodec.CodeMessageBeingSent // message is still being sent; idempotent POST with uuid may retry
+	chatLimitWindow           = time.Second                   // 230020's window: a retry waits at least this long
+	callMaxAttempts           = 3                             // includes the first attempt; callSleep is swapped in tests, so no t.Parallel here
+	callMaxRetryWait          = 60 * time.Second              // a server-requested wait longer than this ends the retries instead of hanging on it
 )
 
 var (
@@ -251,11 +379,18 @@ func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, boo
 	refreshed := false             // a forced refresh is allowed once, independently of transient attempts
 	forcedFresh, waits := false, 0 // forcedFresh makes the next token fetch bypass the cache (after a tokenGone answer); waits counts backoff slots used
 	for attempt := 0; attempt < callMaxAttempts; attempt++ {
+		gen, err := c.quota().Allow()
+		if err != nil {
+			return err
+		}
 		tok, err := token(ctx, forcedFresh)
 		if err != nil {
-			var final finalTokenError
-			if errors.As(err, &final) && final.FinalToken() {
-				return err // asking the token source again in a moment cannot change its answer
+			if errorCode(err) == botcodec.CodeMonthlyQuotaExceeded {
+				c.recordQuotaRefusal()
+				return err
+			}
+			if !retryableTokenError(ctx, err) {
+				return err
 			}
 			// Idempotent endpoint and unsent body: keep forcedFresh on failure so a forced fetch retries, never replays the stale token.
 			lastErr = err
@@ -266,6 +401,11 @@ func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, boo
 			continue
 		}
 		forcedFresh = false // the fresh token is cached; a later transient retry reuses it
+		if botcodec.IsWriteMethod(method) {
+			if err := c.pacer().Wait(ctx); err != nil {
+				return err
+			}
+		}
 		var body io.Reader
 		if payload != nil {
 			body = bytes.NewReader(payload)
@@ -287,7 +427,7 @@ func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, boo
 			}
 			lastErr, retry = err, true
 		default:
-			after = retryWait(resp.Header, resp.StatusCode, 0)
+			after = botcodec.RetryWait(resp.Header, resp.StatusCode, 0, chatLimitWindow)
 			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 			resp.Body.Close()
 			switch {
@@ -303,11 +443,14 @@ func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, boo
 					Data json.RawMessage `json:"data"`
 				}
 				jerr := json.Unmarshal(raw, &env)
-				after = retryWait(resp.Header, resp.StatusCode, env.Code)
+				after = botcodec.RetryWait(resp.Header, resp.StatusCode, env.Code, chatLimitWindow)
 				switch {
 				case jerr != nil: // a gateway's HTML page on 429/5xx is transient; other non-JSON answers fail at once
 					lastErr = NewHTTPStatusError(op, resp.StatusCode, jerr)
 					retry = resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+				case env.Code == botcodec.CodeMonthlyQuotaExceeded:
+					c.recordQuotaRefusal()
+					return &APIError{Op: op, Code: env.Code, Msg: env.Msg}
 				case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 					if env.Code != 0 { // a parseable body on 429/5xx still means the request did not land
 						lastErr = NewHTTPStatusError(op, resp.StatusCode, &APIError{Op: op, Code: env.Code, Msg: env.Msg})
@@ -321,19 +464,22 @@ func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, boo
 						continue // one fresh token, one immediate retry, no backoff slot spent
 					}
 					lastErr = &APIError{Op: op, Code: env.Code, Msg: env.Msg}
-					// The per-chat limit is waited out only on a POST that gets here idempotent: a send or reply with a uuid,
-					// which lands once. A card update that meets it is its caller's to slow down (it sends a newer card).
-					retry = env.Code == codeRateLimited || env.Code == codeChatRateLimited && method == http.MethodPost
+					// Per-chat rate limits (230020) and in-flight sends (230049) retry only on an idempotent POST with a uuid.
+					retry = env.Code == codeRateLimited || env.Code == codeOpRateLimited || (env.Code == codeChatRateLimited || env.Code == codeMessageBeingSent) && method == http.MethodPost
 				case resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices:
 					// A gateway's JSON may omit code or report zero despite rejecting the request.
 					// Keep its body out of the error and never decode it as a successful receipt.
 					lastErr = NewHTTPStatusError(op, resp.StatusCode, nil)
-				case out == nil:
-					return nil
-				case len(env.Data) > 0 && string(env.Data) != "null":
-					return json.Unmarshal(env.Data, out)
 				default:
-					return json.Unmarshal(raw, out)
+					c.quota().RecordSuccess(gen)
+					switch {
+					case out == nil:
+						return nil
+					case len(env.Data) > 0 && string(env.Data) != "null":
+						return json.Unmarshal(env.Data, out)
+					default:
+						return json.Unmarshal(raw, out)
+					}
 				}
 			}
 		}
@@ -370,35 +516,6 @@ func (c *Client) waitRetry(ctx context.Context, attempt, n int, after time.Durat
 		return false
 	}
 	return callSleep(ctx, d) == nil
-}
-
-// retryWait is the least wait before an answer is tried again. A throttled answer (HTTP 429, or code 99991400 on the
-// older APIs' 400) names it in x-ogw-ratelimit-reset, the seconds until the gateway's window resets; a standard
-// Retry-After counts when it is longer. The per-chat send limit's window is a second.
-// https://open.feishu.cn/document/server-docs/api-call-guide/frequency-control
-func retryWait(h http.Header, status, code int) time.Duration {
-	after := retryAfterDelay(h.Get("Retry-After"))
-	if status == http.StatusTooManyRequests || code == codeRateLimited {
-		if secs, err := strconv.Atoi(strings.TrimSpace(h.Get("X-Ogw-Ratelimit-Reset"))); err == nil && secs > 0 {
-			after = max(after, time.Duration(secs)*time.Second)
-		}
-	}
-	if code == codeChatRateLimited {
-		after = max(after, chatLimitWindow)
-	}
-	return after
-}
-
-// retryAfterDelay parses a standard Retry-After header: delta seconds or an HTTP date.
-func retryAfterDelay(v string) time.Duration {
-	v = strings.TrimSpace(v)
-	if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if t, err := http.ParseTime(v); err == nil && time.Until(t) > 0 {
-		return time.Until(t)
-	}
-	return 0
 }
 
 func (c *Client) BotInfo(ctx context.Context) (BotInfo, error) {
@@ -453,14 +570,70 @@ func (c *Client) Reply(ctx context.Context, messageID, msgType, content, uuid st
 	return out.MessageID, err
 }
 
+const (
+	codeInvalidEmojiType = 231001 // Feishu IM reaction error: invalid emoji_type (case-sensitive, e.g. THUMBSUP)
+	maxEmojiTypeRunes    = 128
+)
+
 // React puts an emoji under a message (emoji_type: OK, DONE, OnIt…) and returns the reaction's id.
 func (c *Client) React(ctx context.Context, messageID, emoji string) (string, error) {
+	if strings.TrimSpace(emoji) == "" {
+		return "", &APIError{Op: "react", Code: codeInvalidEmojiType, Msg: "invalid emoji_type: empty (Feishu emoji_type values are required and case-sensitive, e.g. THUMBSUP)"}
+	}
 	var out struct {
 		ReactionID string `json:"reaction_id"`
 	}
 	err := c.call(ctx, "react", http.MethodPost, "/open-apis/im/v1/messages/"+url.PathEscape(messageID)+"/reactions",
 		map[string]any{"reaction_type": map[string]string{"emoji_type": emoji}}, &out)
-	return out.ReactionID, err
+	if err != nil {
+		return "", classifyReactionError(emoji, err)
+	}
+	return out.ReactionID, nil
+}
+
+// sanitizeEmojiType strips control/line-separator runes, trims outer whitespace, and caps length to maxEmojiTypeRunes valid UTF-8 runes.
+func sanitizeEmojiType(raw string) string {
+	var b strings.Builder
+	n, started := 0, false
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			continue
+		}
+		if !started {
+			if unicode.IsSpace(r) {
+				continue
+			}
+			started = true
+		}
+		if n >= maxEmojiTypeRunes {
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// classifyReactionError enriches Feishu 231001 errors with sanitized emoji and case-sensitivity guidance.
+func classifyReactionError(emoji string, err error) error {
+	var apiErr *APIError
+	if err == nil || !errors.As(err, &apiErr) || apiErr.Code != codeInvalidEmojiType {
+		return err
+	}
+	op := apiErr.Op
+	if op == "" {
+		op = "react"
+	}
+	msg := "invalid emoji_type: empty (Feishu emoji_type values are required and case-sensitive, e.g. THUMBSUP)"
+	if safe := sanitizeEmojiType(emoji); safe != "" {
+		msg = fmt.Sprintf("invalid emoji_type %q (Feishu emoji_type values are case-sensitive, e.g. THUMBSUP)", safe)
+	}
+	classified := &APIError{Op: op, Code: apiErr.Code, Msg: msg}
+	var httpErr *HTTPStatusError
+	if errors.As(err, &httpErr) {
+		return NewHTTPStatusError(op, httpErr.HTTPStatus(), classified)
+	}
+	return classified
 }
 
 // Unreact takes a reaction away.
@@ -581,16 +754,40 @@ func (c *Client) Resource(ctx context.Context, messageID, key, kind string, limi
 	refreshed := false
 	forcedFresh, waits := false, 0
 	for attempt := 0; attempt < callMaxAttempts; attempt++ {
-		tok, err := c.tenantToken(ctx, forcedFresh)
+		gen, err := c.quota().Allow()
 		if err != nil {
 			return nil, "", err
+		}
+		tok, err := c.tenantToken(ctx, forcedFresh)
+		if err != nil {
+			if errorCode(err) == botcodec.CodeMonthlyQuotaExceeded {
+				c.recordQuotaRefusal()
+				return nil, "", err
+			}
+			if !retryableTokenError(ctx, err) {
+				return nil, "", err
+			}
+			// Keep forcedFresh on failure so a forced fetch retries instead of replaying a stale cached token.
+			lastErr = err
+			if !c.waitRetry(ctx, attempt, waits, 0) {
+				if e := ctx.Err(); e != nil {
+					return nil, "", e // a cancel during the wait wins over the stored error
+				}
+				return nil, "", lastErr
+			}
+			waits++
+			continue
 		}
 		forcedFresh = false
 		b, ct, retry, after, err := c.resourceOnce(ctx, u, tok, limit)
 		var apiErr *APIError
 		switch {
 		case err == nil:
+			c.quota().RecordSuccess(gen)
 			return b, ct, nil
+		case errors.As(err, &apiErr) && apiErr.Code == botcodec.CodeMonthlyQuotaExceeded:
+			c.recordQuotaRefusal()
+			return nil, "", err
 		case errors.As(err, &apiErr) && tokenGone(apiErr.Code) && !refreshed && attempt+1 < callMaxAttempts:
 			refreshed, forcedFresh = true, true
 			continue // one fresh token, one immediate retry, no backoff slot spent
@@ -608,6 +805,12 @@ func (c *Client) Resource(ctx context.Context, messageID, key, kind string, limi
 	}
 	return nil, "", lastErr
 }
+
+const (
+	codeResourceTooLarge      = 234037 // Feishu refused download because the file exceeds its limit
+	codeResourceExternalGroup = 234009 // Feishu refused download due to external group permission restrictions
+	codeResourceRestricted    = 234038 // Feishu refused download because the file is restricted
+)
 
 // resourceOnce makes one download. retry: the failure may pass (a throttle, a server failure, the connection); after:
 // the wait the server asked for first.
@@ -630,12 +833,19 @@ func (c *Client) resourceOnce(ctx context.Context, u, tok string, limit int64) (
 			Msg  string `json:"msg"`
 		}
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&env)
-		retry = resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 || env.Code == codeRateLimited
-		after = retryWait(resp.Header, resp.StatusCode, env.Code)
 		if env.Code == 0 {
 			env.Code, env.Msg = resp.StatusCode, http.StatusText(resp.StatusCode)
 		}
-		return nil, "", retry, after, &APIError{Op: "download", Code: env.Code, Msg: env.Msg}
+		apiErr := &APIError{Op: "download", Code: env.Code, Msg: env.Msg}
+		if env.Code == codeResourceTooLarge || resp.StatusCode == http.StatusRequestEntityTooLarge {
+			return nil, "", false, 0, fmt.Errorf("%w: %w", ErrTooLarge, apiErr)
+		}
+		if env.Code == codeResourceExternalGroup || env.Code == codeResourceRestricted {
+			return nil, "", false, 0, apiErr
+		}
+		retry = env.Code != botcodec.CodeMonthlyQuotaExceeded && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 || env.Code == codeRateLimited || env.Code == codeOpRateLimited)
+		after = botcodec.RetryWait(resp.Header, resp.StatusCode, env.Code, chatLimitWindow)
+		return nil, "", retry, after, apiErr
 	}
 	if resp.ContentLength > limit { // said up front: refused without downloading it
 		return nil, "", false, 0, fmt.Errorf("%w: larger than %d MB", ErrTooLarge, limit>>20)
@@ -792,7 +1002,7 @@ func (c *Client) MeetingGet(ctx context.Context, meetingID string) (larkmeetingw
 		if len(d.Participants) == 0 && len(out.rawMeetingDetail.Participants) > 0 {
 			d.Participants = out.rawMeetingDetail.Participants
 		}
-		if d.ParticipantCount.int64() == 0 && out.rawMeetingDetail.ParticipantCount.int64() > 0 {
+		if d.ParticipantCount.Int64() == 0 && out.rawMeetingDetail.ParticipantCount.Int64() > 0 {
 			d.ParticipantCount = out.rawMeetingDetail.ParticipantCount
 		}
 	}
@@ -806,20 +1016,20 @@ func (c *Client) MeetingGet(ctx context.Context, meetingID string) (larkmeetingw
 		participants = append(participants, larkmeetingwire.MeetingParticipant{
 			UserName:  name,
 			OpenID:    larkmeetingwire.OpenID(oid),
-			UserType:  int(p.UserType.int64()),
-			Status:    larkmeetingwire.ParticipantStatus(p.Status.int64()),
-			JoinTime:  firstNonZeroInt64(p.JoinTime.int64(), p.FirstJoinTime.int64()),
-			LeaveTime: firstNonZeroInt64(p.LeaveTime.int64(), p.FinalLeaveTime.int64()),
+			UserType:  int(p.UserType.Int64()),
+			Status:    larkmeetingwire.ParticipantStatus(p.Status.Int64()),
+			JoinTime:  firstNonZeroInt64(p.JoinTime.Int64(), p.FirstJoinTime.Int64()),
+			LeaveTime: firstNonZeroInt64(p.LeaveTime.Int64(), p.FinalLeaveTime.Int64()),
 		})
 	}
 	return larkmeetingwire.MeetingInfo{
 		MeetingID:        larkmeetingwire.MeetingID(firstNonEmptyString(d.ID, d.MeetingID, meetingID)),
 		MeetingNo:        strings.TrimSpace(d.MeetingNo),
 		Topic:            strings.TrimSpace(d.Topic),
-		Status:           larkmeetingwire.MeetingStatus(d.Status.int64()),
-		StartTime:        d.StartTime.int64(),
-		EndTime:          d.EndTime.int64(),
-		ParticipantCount: int(d.ParticipantCount.int64()),
+		Status:           larkmeetingwire.MeetingStatus(d.Status.Int64()),
+		StartTime:        d.StartTime.Int64(),
+		EndTime:          d.EndTime.Int64(),
+		ParticipantCount: int(d.ParticipantCount.Int64()),
 		Participants:     participants,
 	}, nil
 }
@@ -869,42 +1079,9 @@ func (c *Client) realtimeEndpoint(ctx context.Context, meetingID string, token f
 	}
 	wsURL := firstNonEmptyString(out.WebsocketURL, out.WebsocketURLCamel, out.WSURL, out.URL)
 	if wsURL == "" {
-		return larkmeetingwire.RealtimeEndpoint{}, NewMissingRealtimeEndpointError(safeTopLevelKeys(rawData))
+		return larkmeetingwire.RealtimeEndpoint{}, NewMissingRealtimeEndpointError(botcodec.SafeTopLevelKeys(rawData))
 	}
 	return larkmeetingwire.NewRealtimeEndpoint(wsURL), nil
-}
-
-// safeTopLevelKeys extracts up to 12 sorted top-level JSON object key names (never values), keeping only safe
-// identifier characters so diagnostics cannot leak tokens or URLs even if an upstream puts data in a key.
-func safeTopLevelKeys(raw json.RawMessage) []string {
-	var obj map[string]json.RawMessage
-	if len(raw) == 0 || json.Unmarshal(raw, &obj) != nil || len(obj) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(obj))
-	for k := range obj {
-		if isSafeDiagnosticKey(k) {
-			keys = append(keys, k)
-		}
-	}
-	slices.Sort(keys)
-	if len(keys) > 12 {
-		keys = keys[:12]
-	}
-	return keys
-}
-
-func isSafeDiagnosticKey(k string) bool {
-	if k == "" || len(k) > 48 {
-		return false
-	}
-	for i := 0; i < len(k); i++ {
-		ch := k[i]
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.') {
-			return false
-		}
-	}
-	return true
 }
 
 type rawMeetingDetail struct {
@@ -933,7 +1110,7 @@ type rawMeetingParticipant struct {
 }
 
 func (p rawMeetingParticipant) openID() string {
-	return firstNonEmptyString(p.ID.value, p.OpenID)
+	return firstNonEmptyString(p.ID.String(), p.OpenID)
 }
 
 type rawMeetingUser struct {
@@ -944,7 +1121,7 @@ type rawMeetingUser struct {
 }
 
 func (u rawMeetingUser) openID() string {
-	return firstNonEmptyString(u.ID.value, u.OpenID)
+	return firstNonEmptyString(u.ID.String(), u.OpenID)
 }
 
 type rawMeetingEventPayload struct {
@@ -1080,14 +1257,14 @@ func parseMeetingEventsPage(raw json.RawMessage) (larkmeetingwire.EventsPage, er
 					Speaker:       firstNonEmptyString(it.Speaker.UserName, it.Speaker.Name),
 					SpeakerOpenID: larkmeetingwire.OpenID(it.Speaker.openID()),
 					Text:          text,
-					StartTimeMs:   it.StartTimeMs.int64(),
-					EndTimeMs:     it.EndTimeMs.int64(),
+					StartTimeMs:   it.StartTimeMs.Int64(),
+					EndTimeMs:     it.EndTimeMs.Int64(),
 					SentenceID:    larkmeetingwire.SentenceID(strings.TrimSpace(it.SentenceID)),
 				})
 			}
 		case "chat_received":
 			for _, it := range payload.ChatReceivedItems {
-				msgType := normalizeChatMsgType(it.MessageType.value, it.MsgType.value)
+				msgType := normalizeChatMsgType(it.MessageType.String(), it.MsgType.String())
 				if msgType == "reaction" {
 					continue
 				}
@@ -1104,7 +1281,7 @@ func parseMeetingEventsPage(raw json.RawMessage) (larkmeetingwire.EventsPage, er
 					FileKey:      parsed.fileKey,
 					FileName:     parsed.fileName,
 					Links:        parsed.links,
-					TimeMs:       firstNonZeroInt64(it.TimeMs.int64(), it.CreateTime.int64(), it.Time.int64()),
+					TimeMs:       firstNonZeroInt64(it.TimeMs.Int64(), it.CreateTime.Int64(), it.Time.Int64()),
 					MessageID:    larkmeetingwire.MessageID(firstNonEmptyString(it.MsgID, it.MessageID, string(it.ItemID))),
 				})
 			}
@@ -1123,7 +1300,7 @@ func parseMeetingEventsPage(raw json.RawMessage) (larkmeetingwire.EventsPage, er
 					FileToken:      larkmeetingwire.DocToken(firstNonEmptyString(string(it.ShareDoc.FileToken), string(it.ShareDoc.Token), string(it.FileToken))),
 					SharedBy:       firstNonEmptyString(it.Sharer.UserName, it.Sharer.Name, it.Operator.UserName, it.Operator.Name, it.User.UserName, it.User.Name),
 					SharedByOpenID: larkmeetingwire.OpenID(firstNonEmptyString(it.Sharer.openID(), it.Operator.openID(), it.User.openID())),
-					TimeMs:         firstNonZeroInt64(it.TimeMs.int64(), it.StartTime.int64(), it.CreateTime.int64(), it.Time.int64()),
+					TimeMs:         firstNonZeroInt64(it.TimeMs.Int64(), it.StartTime.Int64(), it.CreateTime.Int64(), it.Time.Int64()),
 				})
 			}
 		case "magic_share_ended":
@@ -1142,13 +1319,13 @@ func parseMeetingEventsPage(raw json.RawMessage) (larkmeetingwire.EventsPage, er
 					FileToken:      larkmeetingwire.DocToken(firstNonEmptyString(string(it.ShareDoc.FileToken), string(it.ShareDoc.Token), string(it.FileToken))),
 					SharedBy:       firstNonEmptyString(it.Sharer.UserName, it.Sharer.Name, it.Operator.UserName, it.Operator.Name, it.User.UserName, it.User.Name),
 					SharedByOpenID: larkmeetingwire.OpenID(firstNonEmptyString(it.Sharer.openID(), it.Operator.openID(), it.User.openID())),
-					TimeMs:         firstNonZeroInt64(it.TimeMs.int64(), it.EndTime.int64(), it.CreateTime.int64(), it.Time.int64()),
+					TimeMs:         firstNonZeroInt64(it.TimeMs.Int64(), it.EndTime.Int64(), it.CreateTime.Int64(), it.Time.Int64()),
 				})
 			}
 		case "participant_joined":
 			for _, it := range payload.ParticipantJoinedItems {
 				name := firstNonEmptyString(it.Participant.UserName, it.Participant.Name, it.User.UserName, it.User.Name, it.UserName)
-				oid := firstNonEmptyString(it.Participant.openID(), it.User.openID(), it.ID.value)
+				oid := firstNonEmptyString(it.Participant.openID(), it.User.openID(), it.ID.String())
 				if name == "" && oid == "" {
 					continue
 				}
@@ -1157,13 +1334,13 @@ func parseMeetingEventsPage(raw json.RawMessage) (larkmeetingwire.EventsPage, er
 					UserName: name,
 					OpenID:   larkmeetingwire.OpenID(oid),
 					EventID:  larkmeetingwire.EventID(firstNonEmptyString(it.EventID, it.ItemID, ev.EventID)),
-					TimeMs:   firstNonZeroInt64(it.TimeMs.int64(), it.JoinTime.int64(), it.CreateTime.int64(), it.Time.int64(), ev.TimeMs.int64(), ev.CreateTime.int64(), ev.Time.int64()),
+					TimeMs:   firstNonZeroInt64(it.TimeMs.Int64(), it.JoinTime.Int64(), it.CreateTime.Int64(), it.Time.Int64(), ev.TimeMs.Int64(), ev.CreateTime.Int64(), ev.Time.Int64()),
 				})
 			}
 		case "participant_left":
 			for _, it := range payload.ParticipantLeftItems {
 				name := firstNonEmptyString(it.Participant.UserName, it.Participant.Name, it.User.UserName, it.User.Name, it.UserName)
-				oid := firstNonEmptyString(it.Participant.openID(), it.User.openID(), it.ID.value)
+				oid := firstNonEmptyString(it.Participant.openID(), it.User.openID(), it.ID.String())
 				if name == "" && oid == "" {
 					continue
 				}
@@ -1172,116 +1349,24 @@ func parseMeetingEventsPage(raw json.RawMessage) (larkmeetingwire.EventsPage, er
 					UserName: name,
 					OpenID:   larkmeetingwire.OpenID(oid),
 					EventID:  larkmeetingwire.EventID(firstNonEmptyString(it.EventID, it.ItemID, ev.EventID)),
-					TimeMs:   firstNonZeroInt64(it.TimeMs.int64(), it.LeaveTime.int64(), it.CreateTime.int64(), it.Time.int64(), ev.TimeMs.int64(), ev.CreateTime.int64(), ev.Time.int64()),
+					TimeMs:   firstNonZeroInt64(it.TimeMs.Int64(), it.LeaveTime.Int64(), it.CreateTime.Int64(), it.Time.Int64(), ev.TimeMs.Int64(), ev.CreateTime.Int64(), ev.Time.Int64()),
 				})
 			}
 		case "participant_meeting_ended", "meeting_ended":
 			page.Ended = true
 		}
 	}
-	if status := firstNonEmptyString(data.Meeting.Status.value, data.Status.value); larkmeetingwire.IsEndedStatus(status) {
+	if status := firstNonEmptyString(data.Meeting.Status.String(), data.Status.String()); larkmeetingwire.IsEndedStatus(status) {
 		page.Ended = true
 	}
 	return page, nil
 }
 
-// flexInt64 unmarshals either a JSON number or a decimal JSON string into an int64.
-type flexInt64 struct {
-	value int64
-}
-
-func (f *flexInt64) UnmarshalJSON(b []byte) error {
-	b = bytes.TrimSpace(b)
-	if len(b) == 0 || string(b) == "null" || string(b) == `""` {
-		f.value = 0
-		return nil
-	}
-	if b[0] == '"' {
-		var s string
-		if err := json.Unmarshal(b, &s); err != nil {
-			return err
-		}
-		s = strings.TrimSpace(s)
-		if s == "" {
-			f.value = 0
-			return nil
-		}
-		n, err := strconv.ParseInt(s, 10, 64)
-		if err != nil {
-			return nil
-		}
-		f.value = n
-		return nil
-	}
-	var n int64
-	if err := json.Unmarshal(b, &n); err == nil {
-		f.value = n
-		return nil
-	}
-	var fl float64
-	if err := json.Unmarshal(b, &fl); err == nil {
-		f.value = int64(fl)
-	}
-	return nil
-}
-
-func (f flexInt64) int64() int64 { return f.value }
-
-// flexString unmarshals either a JSON string or a JSON integer into a string.
-type flexString struct {
-	value string
-}
-
-func (f *flexString) UnmarshalJSON(b []byte) error {
-	b = bytes.TrimSpace(b)
-	if len(b) == 0 || string(b) == "null" {
-		f.value = ""
-		return nil
-	}
-	if b[0] == '"' {
-		var s string
-		if err := json.Unmarshal(b, &s); err != nil {
-			return err
-		}
-		f.value = strings.TrimSpace(s)
-		return nil
-	}
-	var n int64
-	if err := json.Unmarshal(b, &n); err == nil {
-		f.value = strconv.FormatInt(n, 10)
-		return nil
-	}
-	return nil
-}
-
-// flexID unmarshals either a plain JSON string ("ou_...") or a nested {"open_id": "ou_..."} object.
-type flexID struct {
-	value string
-}
-
-func (f *flexID) UnmarshalJSON(b []byte) error {
-	b = bytes.TrimSpace(b)
-	if len(b) == 0 || string(b) == "null" {
-		f.value = ""
-		return nil
-	}
-	if b[0] == '"' {
-		var s string
-		if err := json.Unmarshal(b, &s); err != nil {
-			return err
-		}
-		f.value = strings.TrimSpace(s)
-		return nil
-	}
-	var obj struct {
-		OpenID string `json:"open_id"`
-		ID     string `json:"id"`
-	}
-	if err := json.Unmarshal(b, &obj); err == nil {
-		f.value = firstNonEmptyString(obj.OpenID, obj.ID)
-	}
-	return nil
-}
+type (
+	flexInt64  = botcodec.FlexInt64
+	flexString = botcodec.FlexString
+	flexID     = botcodec.FlexID
+)
 
 func firstNonEmptyString(values ...string) string {
 	for _, v := range values {

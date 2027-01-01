@@ -96,7 +96,7 @@ ping-pong loops without adding an approval gate, concurrent or short-burst wakes
 for the same target assistant conversation are coalesced (15-second window),
 cold-start wakes are rate-limited (up to 6 per target and 10 per sender in 10
 minutes), and peer A2A exchanges share the conversation relay hop and round-trip
-limits (`relayMaxHops` / `relayRoundsMax`, reset when the owner speaks).
+limits (`relayMaxHops` / `relay.RoundsMax`, reset when the owner speaks).
 If a request still cannot be delivered after ten minutes of active waiting, it
 fails with an explanation and the next queued task is released. Time spent behind
 another task in the FIFO does not consume this delivery budget. The deadline
@@ -257,6 +257,11 @@ and its reply was lost, the manager checks for delivery evidence. An unresolved
 delivery is shown as `uncertain` for up to ten minutes. It then records
 `unconfirmed` and releases the task's hold on the recipient. A closed receiving
 session ends the task and sends the parent a status update.
+A result for a sending session that has moved on to a new segment of its
+conversation goes to that conversation. A result that can no longer reach its
+sender waits ten minutes and is then recorded as `unconfirmed` in the task
+history. This covers a sender whose computer is gone, one that A2A no longer
+allows, and one the server hides while its computer still lists it.
 
 ## Read a session
 
@@ -325,7 +330,7 @@ notification and interaction APIs.
 | OpenCode ACP companion | Uses its existing per-session MCP route to discover and call A2A tools |
 | Antigravity CLI through Persona ACP | Attaches the A2A tool catalog to Persona Agent chats through a session-scoped MCP ticket |
 | Paseo | Attaches a session-scoped A2A MCP server when Persona starts an Agent on a provider that supports external MCP servers. Other writable sessions can participate through chat |
-| T3 Code threads on Claude | Have no Persona MCP tools: run the node's executable with `tool <name>` from their shell, and the node binds the call to the thread whose row names the caller's live Claude session, a child of the T3 server ([engines.md](engines.md), "T3 Code") |
+| T3 Code threads on Claude or Codex | Have no Persona MCP tools: run the node's executable with `tool <name>` from their shell, and the node binds the call to the thread whose row names the caller's live Claude session or `CODEX_THREAD_ID`, launched by the running T3 server directly or through `t3 __process-launcher` ([engines.md](engines.md), "T3 Code") |
 | Cindy host, Orca structured Claude chats, Antigravity Desktop, Claude Desktop and Codex App | Writable sessions can receive tasks and participate through chat where the bridge exposes the matching turn. Agent-initiated structured calls require a tool bridge or a verified CLI caller |
 | Runtime SDK or daemon with A2A tools wired into its harness | Can call A2A through the session-scoped runtime tool API. Remote daemons require the local daemon setting |
 | Cindy database fallback, other read-only integrations and historical sessions | Can be viewed through the ordinary session client |

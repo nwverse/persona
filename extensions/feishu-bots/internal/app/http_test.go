@@ -109,6 +109,11 @@ func TestHTTPMeetingsAutoJoinAuthAndValidation(t *testing.T) {
 		{"event_key too long", `{"meeting_no":"258206453","event_key":"` + strings.Repeat("k", maxAutoJoinEventKeyRunes+1) + `"}`, http.StatusBadRequest},
 		{"bot_id too long", `{"meeting_no":"258206453","bot_id":"` + strings.Repeat("b", maxAutoJoinBotIDRunes+1) + `"}`, http.StatusBadRequest},
 		{"password too long", `{"meeting_no":"258206453","password":"` + strings.Repeat("p", maxAutoJoinPasswordRunes+1) + `"}`, http.StatusBadRequest},
+		{"summary_chat_id wrong prefix", `{"meeting_no":"258206453","summary_chat_id":"ou_123456"}`, http.StatusBadRequest},
+		{"summary_chat_id empty suffix", `{"meeting_no":"258206453","summary_chat_id":"oc_"}`, http.StatusBadRequest},
+		{"summary_chat_id illegal chars", `{"meeting_no":"258206453","summary_chat_id":"oc_abc><script>"}`, http.StatusBadRequest},
+		{"summary_chat_id control char", `{"meeting_no":"258206453","summary_chat_id":"oc_abc\n1"}`, http.StatusBadRequest},
+		{"summary_chat_id too long", `{"meeting_no":"258206453","summary_chat_id":"oc_` + strings.Repeat("a", 126) + `"}`, http.StatusBadRequest},
 		{"control char in event_key", `{"meeting_no":"258206453","event_key":"ev\n1"}`, http.StatusBadRequest},
 		{"oversized body > 64KiB", `{"meeting_no":"258206453","topic":"` + strings.Repeat("x", maxAutoJoinBodyBytes+100) + `"}`, http.StatusRequestEntityTooLarge},
 	}
@@ -263,13 +268,40 @@ func TestHTTPMeetingsAutoJoinEndToEndNoSecretLeakAndConcurrency(t *testing.T) {
 		t.Fatalf("expected exactly 1 join and 1 Feishu call, got joined=%d calls=%d outs=%+v", joined, joinCalls.Load(), outs)
 	}
 
-	// 5. Same meeting with a fresh event_key triggers single-bot arbitration -> already_joined.
-	code, _, out = post("full", `{"meeting_no":"258206453","topic":"架构评审","event_key":"ev-2"}`)
+	// 5. Same meeting with a fresh event_key triggers single-bot arbitration -> already_joined,
+	// and idempotently backfills summary_chat_id onto the active meeting record when previously empty.
+	code, _, out = post("full", `{"meeting_no":"258206453","topic":"架构评审","event_key":"ev-2","summary_chat_id":"oc_origin_group_backfill"}`)
 	if code != http.StatusOK || !out.OK || out.Joined || out.Status != "already_joined" || out.BotID != "alpha-bot" || out.MeetingID != joinedMeetingID {
 		t.Fatalf("expected already_joined for active meeting, got code=%d out=%+v", code, out)
 	}
+	if out.Meeting == nil || out.Meeting.SummaryChatID != "oc_origin_group_backfill" {
+		t.Fatalf("expected backfilled summary_chat_id in response, got %+v", out.Meeting)
+	}
+	persisted, ok := svc.store.FindMeeting("alpha-bot", joinedMeetingID)
+	if !ok || persisted.SummaryChatID != "oc_origin_group_backfill" {
+		t.Fatalf("expected backfilled summary_chat_id persisted in store, got ok=%v rec=%+v", ok, persisted)
+	}
+
+	// Subsequent request with another summary_chat_id does not overwrite an existing non-empty value.
+	code, _, out = post("full", `{"meeting_no":"258206453","topic":"架构评审","event_key":"ev-3","summary_chat_id":"oc_other_group"}`)
+	if code != http.StatusOK || out.Meeting == nil || out.Meeting.SummaryChatID != "oc_origin_group_backfill" {
+		t.Fatalf("existing summary_chat_id must not be overwritten: code=%d out=%+v", code, out)
+	}
 
 	_ = svc.meeting.Leave(ctx, "alpha-bot", joinedMeetingID)
+	time.Sleep(50 * time.Millisecond)
+
+	// 6. Fresh join with summary_chat_id directly sets and persists SummaryChatID.
+	code, _, out = post("extension", `{"meeting_no":"369258147","topic":"架构评审","event_key":"ev-group-fresh","summary_chat_id":"oc_fresh_group_01"}`)
+	if code != http.StatusOK || !out.OK || !out.Joined || out.Meeting == nil || out.Meeting.SummaryChatID != "oc_fresh_group_01" {
+		t.Fatalf("expected fresh join to persist summary_chat_id, got code=%d out=%+v", code, out)
+	}
+	persistedFresh, ok := svc.store.FindMeeting("alpha-bot", out.MeetingID)
+	if !ok || persistedFresh.SummaryChatID != "oc_fresh_group_01" {
+		t.Fatalf("expected fresh summary_chat_id in store, got ok=%v rec=%+v", ok, persistedFresh)
+	}
+
+	_ = svc.meeting.Leave(ctx, "alpha-bot", out.MeetingID)
 	time.Sleep(50 * time.Millisecond)
 }
 

@@ -2,7 +2,6 @@ package codexapptest
 
 import (
 	"context"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -67,8 +66,19 @@ type SettingsServer struct {
 	Respond     func(func(string, map[string]any) (any, bool))
 }
 
-func workspacePolicy(home string) map[string]any {
-	return map[string]any{"type": "workspaceWrite", "networkAccess": false, "writableRoots": []string{home}, "excludeSlashTmp": true, "excludeTmpdirEnvVar": true}
+// SandboxPolicy is the sandbox a turn in mode asks for, as the untyped fields a fake app-server reports.
+func SandboxPolicy(mode, memDir string) map[string]any {
+	_, s := codex.PolicyFor(mode).Turn(memDir).ProjectTurn()
+	sandbox := map[string]any{"type": s.Type}
+	if s.NetworkAccess != nil {
+		sandbox["networkAccess"] = *s.NetworkAccess
+	}
+	if s.WritableRoots != nil {
+		sandbox["writableRoots"] = *s.WritableRoots
+		sandbox["excludeSlashTmp"] = *s.ExcludeSlashTmp
+		sandbox["excludeTmpdirEnvVar"] = *s.ExcludeTmpdirEnvVar
+	}
+	return sandbox
 }
 
 // A herdr pane: on the terminal route it is refused as before; joined on its app-server only its effort changes, through
@@ -475,164 +485,5 @@ func CheckAppServerPendingNoEffortModelClearsThreadEffort(t *testing.T, h Remote
 	}
 	if s := h.Row(t, h.ThreadID); s.Model != "no-effort-model" || s.Effort != "" || s.PendingModelValue() == nil || s.PendingModelValue().Model != "gamma/o4" {
 		t.Fatalf("queued gamma/o4 replaced active model=%q effort=%q", s.Model, s.Effort)
-	}
-}
-
-func permissionPane(t *testing.T, setup func(*testing.T) RemoteSettings) RemoteSettings {
-	t.Helper()
-	h := setup(t)
-	connectPermissionThread(t, h, h.ThreadID)
-	return h
-}
-
-func connectPermissionThread(t *testing.T, h RemoteSettings, id string) {
-	f := h.Server
-	t.Helper()
-	f.Respond(func(method string, p map[string]any) (any, bool) {
-		switch method {
-		case "configRequirements/read":
-			return map[string]any{"requirements": nil}, true
-		case "thread/resume":
-			return map[string]any{"thread": map[string]any{"id": p["threadId"]}, "model": "first", "reasoningEffort": "low", "approvalPolicy": "on-request", "approvalsReviewer": "user", "sandbox": workspacePolicy(h.Home)}, true
-		case "thread/settings/update":
-			if len(p) == 1 {
-				return map[string]any{}, true
-			}
-			f.Push(map[string]any{"method": "thread/settings/updated", "params": map[string]any{"threadId": p["threadId"], "threadSettings": map[string]any{"model": "second", "effort": "high", "approvalPolicy": p["approvalPolicy"], "approvalsReviewer": "user", "sandboxPolicy": p["sandboxPolicy"]}}})
-		}
-		return nil, false
-	})
-	if err := h.Join(t.Context(), id, true); err != nil {
-		t.Fatal(err)
-	}
-	if !h.HasControl(id) {
-		t.Fatal("native support not established")
-	}
-}
-
-func permissionWrites(f SettingsServer) []map[string]any {
-	var writes []map[string]any
-	for _, params := range f.Sent("thread/settings/update") {
-		if len(params) > 1 {
-			writes = append(writes, params)
-		}
-	}
-	return writes
-}
-
-func CheckAgentPermissionExternalIsolation(t *testing.T, h RemoteSettings) {
-	f := h.Server
-	id := h.Register(h.ThreadID)
-	other := h.Register(h.OtherID)
-	connectPermissionThread(t, h, id)
-	connectPermissionThread(t, h, other)
-	before := h.Thread(h.OtherID).Permissions
-	if _, err := h.Request(t, "session.modes", map[string]any{"session_id": id, "permission_mode": proto.ModeBypass, "model": "second", "effort": "high"}); err != nil {
-		t.Fatal(err)
-	}
-	if current := h.Thread(h.ThreadID); current.Permissions.Mode() != proto.ModeBypass || current.Model != "second" || current.Effort != "high" {
-		t.Fatal("native settings not confirmed on selected thread")
-	}
-	if _, err := h.Request(t, "session.modes", map[string]any{"session_id": id, "permission_mode": proto.ModeDefault}); err != nil {
-		t.Fatal(err)
-	}
-	if got := h.Thread(h.OtherID).Permissions; !got.SamePolicy(before) || got.Revision() != before.Revision() || got.Mode() != proto.ModeDefault {
-		t.Fatal("other thread was affected")
-	}
-	if calls := permissionWrites(f); len(calls) != 2 || calls[0]["threadId"] != h.ThreadID || calls[1]["threadId"] != h.ThreadID {
-		t.Fatalf("updates=%v", calls)
-	}
-
-}
-
-func CheckAgentPermissionRoundTrip(t *testing.T, setup func(*testing.T) RemoteSettings) {
-	h := permissionPane(t, setup)
-	f := h.Server
-	before := h.Thread(h.ThreadID).Permissions
-	workspace := workspacePolicy(h.Home)
-	workspace["writableRoots"] = []any{h.Home}
-	if row := h.Row(t, h.ThreadID); row.PermissionMode != proto.ModeDefault || row.Capabilities.PermissionModes != proto.PermissionModeSetOf(proto.ModeDefault, proto.ModeBypass) {
-		t.Fatalf("missing native permission choices: %+v mode=%q", row.Capabilities, row.PermissionMode)
-	}
-	h.AwaitApproval()
-	_, err := h.Request(t, "session.modes", map[string]any{"session_id": h.ThreadID, "permission_mode": proto.ModeBypass, "model": "second", "effort": "high"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if row := h.Row(t, h.ThreadID); row.PermissionMode != proto.ModeBypass || row.Model != "second" || row.Effort != "high" {
-		t.Fatalf("confirmed settings missing: %s %s %s", row.PermissionMode, row.Model, row.Effort)
-	}
-	if err := h.SetModes(t.Context(), h.ThreadID, proto.ModeDefault, ""); err != nil {
-		t.Fatal(err)
-	}
-	calls := permissionWrites(f)
-	if len(calls) != 2 || calls[0]["threadId"] != h.ThreadID || calls[0]["model"] != "second" || calls[0]["effort"] != "high" || calls[0]["approvalPolicy"] != "never" || !reflect.DeepEqual(calls[0]["sandboxPolicy"], map[string]any{"type": "dangerFullAccess"}) {
-		t.Fatalf("upgrade: %v", calls)
-	}
-	if len(calls[1]) != 3 || calls[1]["approvalPolicy"] != "on-request" || !reflect.DeepEqual(calls[1]["sandboxPolicy"], workspace) || !h.Thread(h.ThreadID).Permissions.SamePolicy(before) {
-		t.Fatalf("failed to restore exact sandbox: %v", calls[1])
-	}
-	if !h.HasAsk(h.ThreadID) || h.Thread(h.ThreadID).Turn != "existing" || f.Count("turn/start")+f.Count("turn/steer")+f.Count("turn/interrupt")+f.Count("turn/settings/update") != 0 {
-		t.Fatal("changing settings interfered with approval or current turn")
-	}
-	if f.ReplyCount() != 0 {
-		t.Fatal("answered an approval")
-	}
-}
-
-func CheckAgentPermissionUnconfirmed(t *testing.T, setup func(*testing.T) RemoteSettings) {
-	h := permissionPane(t, setup)
-	f := h.Server
-	f.Respond(func(method string, p map[string]any) (any, bool) {
-		return map[string]any{"requirements": nil}, method == "configRequirements/read"
-	})
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer cancel()
-	if err := h.SetModes(ctx, h.ThreadID, proto.ModeBypass, ""); h.Code(err) != proto.CodeModesCodexUnconfirmed {
-		t.Fatalf("empty response was not proof: %v", err)
-	}
-	if !h.Thread(h.ThreadID).Permissions.Uncertain() || h.SendCodex(t.Context(), h.ThreadID, "next", nil) == nil || f.Count("turn/start") != 0 {
-		t.Fatal("unverified permissions allowed a turn")
-	}
-}
-
-func CheckAgentPermissionGuards(t *testing.T, setup func(*testing.T) RemoteSettings) {
-	for _, name := range []string{"managed", "readonly", "subagent", "missing", "sandbox", "profile", "unsupported"} {
-		t.Run(name, func(t *testing.T) {
-			h := permissionPane(t, setup)
-			f := h.Server
-			switch name {
-			case "managed":
-				f.Respond(func(method string, p map[string]any) (any, bool) {
-					return map[string]any{"requirements": map[string]any{"allowedSandboxModes": []string{"workspace-write"}}}, method == "configRequirements/read"
-				})
-			case "readonly":
-				h.Guard(name)
-			case "unsupported":
-				f.Reject("thread/settings/update", -32601)
-			default:
-				h.Guard(name)
-			}
-			err := h.SetModel(t.Context(), h.ThreadID, "second", proto.ModeBypass, "high")
-			if err == nil || h.Pending(h.ThreadID) != "" || name != "unsupported" && len(permissionWrites(f)) != 0 {
-				t.Fatalf("unsafe request: %v, %v", err, permissionWrites(f))
-			}
-			if row := h.Row(t, h.ThreadID); row.Capabilities != nil && row.Capabilities.PermissionModes != 0 {
-				t.Fatalf("unsafe capabilities: %+v", row.Capabilities)
-			}
-		})
-	}
-}
-
-func CheckSettingsReadbackMismatch(t *testing.T, setup func(*testing.T) RemoteSettings) {
-	h := permissionPane(t, setup)
-	f := h.Server
-	f.Respond(func(method string, p map[string]any) (any, bool) {
-		return map[string]any{"thread": map[string]any{"id": h.ThreadID, "model": "first", "reasoningEffort": "low"}}, method == "thread/read"
-	})
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer cancel()
-	if err := h.SetModel(ctx, h.ThreadID, "second", "", "high"); h.Code(err) != proto.CodeModesCodexUnconfirmed {
-		t.Fatalf("ack without application: %v", err)
 	}
 }

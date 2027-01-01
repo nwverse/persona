@@ -905,8 +905,8 @@ func TestChatDefaultTriageOffValueFallbackAndCache(t *testing.T) {
 		t.Fatalf("explicit levels were not preserved: %v", requests)
 	}
 	for _, i := range []int{1, 2} {
-		if _, present := requests[i]["reasoning_effort"]; present {
-			t.Fatalf("request %d should omit the rejected none field: %v", i+1, requests[i])
+		if requests[i]["reasoning_effort"] != "minimal" {
+			t.Fatalf("request %d reasoning_effort = %v, want minimal: %v", i+1, requests[i]["reasoning_effort"], requests[i])
 		}
 	}
 }

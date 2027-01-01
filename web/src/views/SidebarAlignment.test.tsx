@@ -5,6 +5,7 @@
 //    pages used now and then.
 // 2. The paged session tally row ("N sessions") shares the px-2 horizontal rail with group headers and session rows.
 // 3. Group header counts use a 16px right-aligned tabular slot (min-w-4 text-right tabular-nums), matching SourceTag.
+import { setSidebarRowDisplayOption } from "../lib/sidebar-display";
 import { act } from "react";
 import { loadPages } from "../lib/lazy-page";
 import { writeSidebarDerivedNav } from "../lib/labs";
@@ -20,6 +21,7 @@ vi.hoisted(() => {
 import { t } from "../i18n";
 import { buildMachineTree } from "../lib/herdr-tree";
 import { setSidebarCollapsed } from "../lib/layout";
+import { resetLocalEnabledNavPages, restoreLocalEnabledNavPages } from "../lib/sidebar-display";
 import { resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
 import { connect, reset } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
@@ -64,6 +66,7 @@ const flush = async () => {
 beforeAll(loadPages); // the paged list is a chunk of its own (views/agents/paged-list.ts)
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   reset();
   setSidebarCollapsed(false);
@@ -82,11 +85,14 @@ afterEach(() => {
   host.remove();
   reset();
   resetSidebarPrefs();
+  resetLocalEnabledNavPages();
   vi.unstubAllGlobals();
 });
 
 describe("sidebar alignment (#14892)", () => {
   it("keeps the drawer's page grid's More free of a visible count while its aria-label says how many it holds, and the list's More too", async () => {
+    restoreLocalEnabledNavPages(["home", "inbox", "todos", "routines", "kb", "machines", "settings"]);
+    setPageShown("home", true);
     // put away four pages: two of the daily ones and two of those used now and then
     setPageShown("inbox", false);
     setPageShown("todos", false);
@@ -207,6 +213,7 @@ describe("sidebar alignment (#14892)", () => {
   });
 
   it("places origin marks directly beside the conversation title and keeps timestamps free of fixed flex-basis gaps", () => {
+    setSidebarRowDisplayOption("originMark", true);
     const noop = () => {};
     const now = new Date().toISOString();
     const forkChat = session("c-fork", { assistant: true, title: "sec Agent", origin: "fork", updated_at: now });

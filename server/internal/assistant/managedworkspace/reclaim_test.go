@@ -204,7 +204,8 @@ func TestReclaimClosedPreservesLaunchDuringSkip(t *testing.T) {
 		c.ReclaimClosed(ctx, now.Add(time.Minute))
 		r, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
 		if err != nil || r == nil || r.ReclaimError == nil || r.ReclaimError.Code != reason ||
-			r.ReclaimClaim != nil || r.ReclaimFailures != nil || len(r.Uses) != 1 || r.Uses[0] != "launch_old" {
+			r.ReclaimClaim != nil || r.ReclaimPaused(now) || r.ReclaimDeferred(now, now.Add(2*time.Minute)) != (reason == "worktree_in_use") ||
+			len(r.Uses) != 1 || r.Uses[0] != "launch_old" {
 			t.Fatalf("expected %s with the lease and retry budget intact: %+v %v", reason, r, err)
 		}
 	}
@@ -213,7 +214,26 @@ func TestReclaimClosedPreservesLaunchDuringSkip(t *testing.T) {
 	check("node_unavailable")
 	host.SetDevices(assistantwire.Device{ID: "box", Reachable: true})
 	c = New(startingWorkspaceHost{host})
+	calls := 0
+	host.HandleCalls(func(_ context.Context, _, method string, _ any) (any, error) {
+		if method != "task.workspace.capabilities" {
+			t.Fatalf("unexpected call during start: %s", method)
+		}
+		calls++
+		return taskworkspace.Capabilities{Capability: taskworkspace.Capability, SafeReclaim: true}, nil
+	})
 	check("worktree_in_use")
+	c.ReclaimClosed(ctx, now.Add(2*time.Minute))
+	if calls != 1 {
+		t.Fatalf("repeated capabilities during start: %d", calls)
+	}
+	c = New(host)
+	host.SetDevices(assistantwire.Device{ID: "box"})
+	c.ReclaimClosed(ctx, now.Add(3*time.Minute))
+	cur, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+	if err != nil || cur == nil || cur.ReclaimError == nil || cur.ReclaimError.Code != "node_unavailable" {
+		t.Fatalf("did not recheck when start finished: %+v %v", cur, err)
+	}
 }
 
 func TestReclaimInspectWorkspaceDriftSkipsReclaimAndDeadLetters(t *testing.T) {
@@ -295,6 +315,529 @@ func TestReclaimInspectWorkspaceDriftSkipsReclaimAndDeadLetters(t *testing.T) {
 		r, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
 		if err != nil || r == nil || !r.ReclaimPaused(now) || r.ReclaimError == nil || r.ReclaimError.Code != "identity_mismatch" {
 			t.Fatalf("expected paused identity_mismatch record, got %+v %v", r, err)
+		}
+	})
+}
+
+func TestReclaimTemporaryCooldown(t *testing.T) {
+	for _, code := range []string{"worktree_in_use", "worktree_busy_process", "worktree_terminal_open", "operation_unknown"} {
+		t.Run(code, func(t *testing.T) {
+			ctx := t.Context()
+			c, st := workspaceFixture(t, func(_ context.Context, _, _ string, params any) (any, error) {
+				return readyReceipt(params.(taskworkspace.Request)), nil
+			})
+			ready := prepareReclaimFixture(t, c)
+			if _, err := st.MutateTaskWorkspace(ctx, testTodoID, ready.OperationID, ready.Revision, "acquire", "launch_old"); err != nil {
+				t.Fatal(err)
+			}
+			closed := time.Now().UTC().Truncate(time.Microsecond)
+			setReclaimRetention(t, c, st, taskworkspace.RetentionImmediate, closed.Add(-time.Hour))
+			setReclaimClosed(t, st, true, closed)
+
+			var capabilities, inspections, reclaims int
+			refusal := code
+			c.host.(workspaceTestHost).HandleCalls(func(_ context.Context, _, method string, params any) (any, error) {
+				if method == "task.workspace.capabilities" {
+					capabilities++
+					return taskworkspace.Capabilities{Capability: taskworkspace.Capability, SafeReclaim: true}, nil
+				}
+				req := params.(taskworkspace.Request)
+				r := readyReceipt(req)
+				switch method {
+				case "task.workspace.inspect":
+					inspections++
+				case "task.workspace.reclaim":
+					reclaims++
+					r.ReclaimAttempt = req.Reclaim.Attempt
+					if refusal != "" {
+						r.Uses = []string{"launch_old"}
+						r.Error = taskworkspace.Failure(refusal, taskworkspace.ReclaimMethod, req.OperationID, "", req.Plan.RootPath)
+					} else {
+						r.ReconciledAttempt = req.Reclaim.Attempt
+						r.State = "removed"
+						r.Cleanup = &taskworkspace.CleanupResult{Removed: true}
+					}
+				default:
+					t.Fatalf("unexpected Node call %s", method)
+				}
+				return r, nil
+			})
+			checkKept := func() {
+				t.Helper()
+				r, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+				if err != nil || r == nil || r.State != "ready" || r.Cleanup != nil || r.ReclaimClaim != nil ||
+					r.ReclaimPaused(closed) || r.ReclaimError == nil || r.ReclaimError.Code != refusal ||
+					len(r.Uses) != 1 || r.Uses[0] != "launch_old" || len(r.Repositories) != len(ready.Repositories) {
+					t.Fatalf("lost refusal or lease: %+v %v", r, err)
+				}
+				for _, repo := range r.Repositories {
+					if repo.Removed || repo.BranchDeleted {
+						t.Fatalf("refusal removed checkout or branch: %+v", repo)
+					}
+				}
+			}
+			at := closed.Add(time.Minute)
+			for i, elapsed := 0, time.Duration(0); elapsed < 30*time.Minute; i++ {
+				c.ReclaimClosed(ctx, at.Add(elapsed))
+				checkKept()
+				elapsed += time.Duration(66+i%2) * time.Second
+			}
+			if capabilities != 1 || inspections != 1 || reclaims != 1 {
+				t.Fatalf("capabilities, inspect, reclaim = %d, %d, %d; want 1 each", capabilities, inspections, reclaims)
+			}
+			// Still busy at expiry. A new closure then supersedes the renewed cooldown.
+			at = at.Add(30 * time.Minute)
+			c.ReclaimClosed(ctx, at)
+			checkKept()
+			if reclaims != 2 {
+				t.Fatalf("reclaim calls at expiry = %d", reclaims)
+			}
+			setReclaimClosed(t, st, false, at.Add(time.Second))
+			closed = at.Add(2 * time.Second)
+			setReclaimClosed(t, st, true, closed)
+			for i, next := range []string{"worktree_dirty", "upstream_unverified", "worktree_unmerged"} {
+				refusal = next
+				c.ReclaimClosed(ctx, closed.Add(time.Duration(i+1)*time.Minute))
+				checkKept()
+			}
+			refusal = ""
+			c.ReclaimClosed(ctx, closed.Add(4*time.Minute))
+			r, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+			if err != nil || r == nil || r.State != "removed" || len(r.Uses) != 0 || r.ReclaimFailures != nil ||
+				capabilities != 6 || inspections != 6 || reclaims != 6 {
+				t.Fatalf("recovery after safety checks: %+v %v, calls %d/%d/%d", r, err, capabilities, inspections, reclaims)
+			}
+		})
+	}
+}
+
+func TestReclaimDriftBusyBackoffAndRecovery(t *testing.T) {
+	t.Run("repeated workspace_drift and unchanged worktree_in_use caps at 24h and recovers when launch stops silently", func(t *testing.T) {
+		ctx := t.Context()
+		var inspectCalls, reclaimCalls int
+		busy := true
+		launch := &taskworkspace.Launch{UseID: "launch_old", SessionID: "sess_1"}
+		c, st := workspaceFixture(t, func(_ context.Context, _, method string, params any) (any, error) {
+			req := params.(taskworkspace.Request)
+			switch method {
+			case "task.workspace.prepare":
+				return readyReceipt(req), nil
+			case "task.workspace.inspect":
+				inspectCalls++
+				r := readyReceipt(req)
+				r.Uses = []string{"launch_old"}
+				r.Launch = launch
+				r.Error = taskworkspace.Failure("workspace_drift", "inspect", req.OperationID, "", req.Plan.RootPath)
+				return r, nil
+			case "task.workspace.reclaim":
+				reclaimCalls++
+				r := readyReceipt(req)
+				r.ReclaimAttempt = req.Reclaim.Attempt
+				if busy {
+					r.Uses = []string{"launch_old"}
+					r.Launch = launch
+					r.Error = taskworkspace.Failure("worktree_in_use", taskworkspace.ReclaimMethod, req.OperationID, "", req.Plan.RootPath)
+					return r, nil
+				}
+				r.Uses = []string{}
+				r.Launch = nil
+				r.ReconciledAttempt = req.Reclaim.Attempt
+				r.State = "removed"
+				r.Cleanup = &taskworkspace.CleanupResult{Removed: true}
+				return r, nil
+			default:
+				t.Fatalf("unexpected Node call %s", method)
+				return taskworkspace.Record{}, nil
+			}
+		})
+		ready := prepareReclaimFixture(t, c)
+		if _, err := st.MutateTaskWorkspace(ctx, testTodoID, ready.OperationID, ready.Revision, "acquire", "launch_old"); err != nil {
+			t.Fatal(err)
+		}
+		closed := time.Now().UTC().Truncate(time.Microsecond)
+		setReclaimRetention(t, c, st, taskworkspace.RetentionImmediate, closed.Add(-time.Hour))
+		setReclaimClosed(t, st, true, closed)
+
+		at := closed.Add(time.Minute)
+		// Burst sweeps within the first backoff window only attempt once.
+		for i := range 5 {
+			c.ReclaimClosed(ctx, at.Add(time.Duration(i)*10*time.Minute))
+		}
+		if inspectCalls != 1 || reclaimCalls != 1 {
+			t.Fatalf("burst calls = (%d, %d), want (1, 1)", inspectCalls, reclaimCalls)
+		}
+		afterFirst, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+		if err != nil || afterFirst == nil || afterFirst.State != "ready" || len(afterFirst.Uses) != 1 || afterFirst.Uses[0] != "launch_old" ||
+			afterFirst.ReclaimError == nil || afterFirst.ReclaimError.Code != "worktree_in_use" || !afterFirst.ReclaimDeferred(closed, at.Add(59*time.Minute)) {
+			t.Fatalf("unexpected record after first drift-busy refusal: %+v %v", afterFirst, err)
+		}
+
+		// Advancing across backoff windows caps at 24h and keeps slow probes past 8 attempts without pausing.
+		steps := []time.Duration{
+			time.Hour,
+			2 * time.Hour,
+			4 * time.Hour,
+			8 * time.Hour,
+			16 * time.Hour,
+			24 * time.Hour,
+			24 * time.Hour,
+			24 * time.Hour,
+		}
+		for _, step := range steps {
+			at = at.Add(step)
+			c.ReclaimClosed(ctx, at)
+		}
+		if inspectCalls != 9 || reclaimCalls != 9 {
+			t.Fatalf("capped probe calls = (%d, %d), want (9, 9)", inspectCalls, reclaimCalls)
+		}
+		// Hourly sweeps within the 24h window are deferred with zero extra RPCs.
+		for h := 1; h < 24; h++ {
+			c.ReclaimClosed(ctx, at.Add(time.Duration(h)*time.Hour))
+		}
+		if inspectCalls != 9 || reclaimCalls != 9 {
+			t.Fatalf("deferred window calls = (%d, %d), want (9, 9)", inspectCalls, reclaimCalls)
+		}
+		deferred, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+		if err != nil || deferred == nil || deferred.ReclaimPaused(closed) || !deferred.ReclaimDeferred(closed, at.Add(23*time.Hour)) ||
+			deferred.State != "ready" || len(deferred.Uses) != 1 || deferred.Uses[0] != "launch_old" ||
+			deferred.ReclaimError == nil || deferred.ReclaimError.Code != "worktree_in_use" {
+			t.Fatalf("expected capped deferred record with preserved lease, got %+v %v", deferred, err)
+		}
+
+		// Silent late stop: no explicit MutateTaskWorkspace release; the next 24h probe reconciles and removes it.
+		busy = false
+		c.ReclaimClosed(ctx, at.Add(24*time.Hour))
+		if inspectCalls != 10 || reclaimCalls != 10 {
+			t.Fatalf("late silent stop recovery calls = (%d, %d), want (10, 10)", inspectCalls, reclaimCalls)
+		}
+		removed, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+		if err != nil || removed == nil || removed.State != "removed" || removed.ReclaimError != nil || removed.ReclaimFailures != nil || len(removed.Uses) != 0 {
+			t.Fatalf("expected removed workspace after silent stop, got %+v %v", removed, err)
+		}
+	})
+
+	t.Run("lost reclaim reply followed by pending-claim replay preserves drift backoff until fresh non-drift inspect", func(t *testing.T) {
+		ctx := t.Context()
+		var inspectCalls, reclaimCalls int
+		drift := true
+		dropSecondReclaim := true
+		launch := &taskworkspace.Launch{UseID: "launch_old", SessionID: "sess_1"}
+		c, st := workspaceFixture(t, func(_ context.Context, _, method string, params any) (any, error) {
+			req := params.(taskworkspace.Request)
+			switch method {
+			case "task.workspace.prepare":
+				return readyReceipt(req), nil
+			case "task.workspace.inspect":
+				inspectCalls++
+				r := readyReceipt(req)
+				r.Uses = []string{"launch_old"}
+				r.Launch = launch
+				if drift {
+					r.Error = taskworkspace.Failure("workspace_drift", "inspect", req.OperationID, "", req.Plan.RootPath)
+				}
+				return r, nil
+			case "task.workspace.reclaim":
+				reclaimCalls++
+				if reclaimCalls == 2 && dropSecondReclaim {
+					return nil, context.DeadlineExceeded
+				}
+				r := readyReceipt(req)
+				r.ReclaimAttempt = req.Reclaim.Attempt
+				r.Uses = []string{"launch_old"}
+				r.Launch = launch
+				r.Error = taskworkspace.Failure("worktree_in_use", taskworkspace.ReclaimMethod, req.OperationID, "", req.Plan.RootPath)
+				return r, nil
+			default:
+				t.Fatalf("unexpected Node call %s", method)
+				return taskworkspace.Record{}, nil
+			}
+		})
+		ready := prepareReclaimFixture(t, c)
+		if _, err := st.MutateTaskWorkspace(ctx, testTodoID, ready.OperationID, ready.Revision, "acquire", "launch_old"); err != nil {
+			t.Fatal(err)
+		}
+		closed := time.Now().UTC().Truncate(time.Microsecond)
+		setReclaimRetention(t, c, st, taskworkspace.RetentionImmediate, closed.Add(-time.Hour))
+		setReclaimClosed(t, st, true, closed)
+
+		// Attempt 1: fresh drift inspect + busy reclaim -> 1h backoff.
+		at := closed.Add(time.Minute)
+		c.ReclaimClosed(ctx, at)
+		if inspectCalls != 1 || reclaimCalls != 1 {
+			t.Fatalf("attempt 1 calls = (%d, %d), want (1, 1)", inspectCalls, reclaimCalls)
+		}
+		// Attempt 2 at +1h: fresh drift inspect + claim + lost reclaim reply -> pending claim remains.
+		at = at.Add(time.Hour)
+		c.ReclaimClosed(ctx, at)
+		pending, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+		if err != nil || pending == nil || pending.ReclaimClaim == nil || pending.State != "cleaning" {
+			t.Fatalf("expected pending claim after lost reply, got %+v %v", pending, err)
+		}
+		// Replay of pending claim 5m later skips inspect and receives cached worktree_in_use.
+		// Backoff must NOT be cleared; it advances to 2h.
+		at = at.Add(5 * time.Minute)
+		c.ReclaimClosed(ctx, at)
+		if inspectCalls != 2 || reclaimCalls != 3 {
+			t.Fatalf("replay calls = (%d, %d), want (2, 3)", inspectCalls, reclaimCalls)
+		}
+		replayed, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+		if err != nil || replayed == nil || replayed.ReclaimClaim != nil || replayed.ReclaimFailures == nil ||
+			!replayed.ReclaimDeferred(closed, at.Add(2*time.Hour-time.Minute)) || replayed.ReclaimDeferred(closed, at.Add(2*time.Hour)) {
+			t.Fatalf("expected preserved 2h backoff after replayed claim, got %+v %v", replayed, err)
+		}
+		// Sweeps within the 2h window are deferred.
+		c.ReclaimClosed(ctx, at.Add(time.Hour))
+		if inspectCalls != 2 || reclaimCalls != 3 {
+			t.Fatalf("deferred sweep after replay should not call Node: (%d, %d)", inspectCalls, reclaimCalls)
+		}
+		// Once drift actually clears and a fresh non-drift inspect runs at +2h, drift backoff clears.
+		drift = false
+		c.ReclaimClosed(ctx, at.Add(2*time.Hour))
+		if inspectCalls != 3 || reclaimCalls != 4 {
+			t.Fatalf("post-backoff non-drift calls = (%d, %d), want (3, 4)", inspectCalls, reclaimCalls)
+		}
+		cleared, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+		if err != nil || cleared == nil || !cleared.ReclaimDeferred(closed, at.Add(2*time.Hour)) ||
+			cleared.ReclaimDeferred(closed, at.Add(2*time.Hour+30*time.Minute)) {
+			t.Fatalf("fresh non-drift inspect should clear drift backoff, got %+v %v", cleared, err)
+		}
+	})
+
+	t.Run("transient worktree_in_use after workspace_drift recovers after backoff elapses", func(t *testing.T) {
+		ctx := t.Context()
+		var inspectCalls, reclaimCalls int
+		busy := true
+		c, st := workspaceFixture(t, func(_ context.Context, _, method string, params any) (any, error) {
+			req := params.(taskworkspace.Request)
+			switch method {
+			case "task.workspace.prepare":
+				return readyReceipt(req), nil
+			case "task.workspace.inspect":
+				inspectCalls++
+				r := readyReceipt(req)
+				r.Uses = []string{"launch_old"}
+				r.Launch = &taskworkspace.Launch{UseID: "launch_old", SessionID: "sess_1"}
+				r.Error = taskworkspace.Failure("workspace_drift", "inspect", req.OperationID, "", req.Plan.RootPath)
+				return r, nil
+			case "task.workspace.reclaim":
+				reclaimCalls++
+				r := readyReceipt(req)
+				r.ReclaimAttempt = req.Reclaim.Attempt
+				if busy {
+					r.Uses = []string{"launch_old"}
+					r.Launch = &taskworkspace.Launch{UseID: "launch_old", SessionID: "sess_1"}
+					r.Error = taskworkspace.Failure("worktree_in_use", taskworkspace.ReclaimMethod, req.OperationID, "", req.Plan.RootPath)
+					return r, nil
+				}
+				r.Uses = []string{}
+				r.Launch = nil
+				r.ReconciledAttempt = req.Reclaim.Attempt
+				r.State = "removed"
+				r.Cleanup = &taskworkspace.CleanupResult{Removed: true}
+				return r, nil
+			default:
+				t.Fatalf("unexpected Node call %s", method)
+				return taskworkspace.Record{}, nil
+			}
+		})
+		ready := prepareReclaimFixture(t, c)
+		if _, err := st.MutateTaskWorkspace(ctx, testTodoID, ready.OperationID, ready.Revision, "acquire", "launch_old"); err != nil {
+			t.Fatal(err)
+		}
+		closed := time.Now().UTC().Truncate(time.Microsecond)
+		setReclaimRetention(t, c, st, taskworkspace.RetentionImmediate, closed.Add(-time.Hour))
+		setReclaimClosed(t, st, true, closed)
+
+		at := closed.Add(time.Minute)
+		c.ReclaimClosed(ctx, at)
+		busy = false
+		c.ReclaimClosed(ctx, at.Add(30*time.Minute))
+		if inspectCalls != 1 || reclaimCalls != 1 {
+			t.Fatalf("expected defer before 1h, got calls (%d, %d)", inspectCalls, reclaimCalls)
+		}
+		c.ReclaimClosed(ctx, at.Add(time.Hour))
+		if inspectCalls != 2 || reclaimCalls != 2 {
+			t.Fatalf("expected recovery at 1h, got calls (%d, %d)", inspectCalls, reclaimCalls)
+		}
+		removed, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+		if err != nil || removed == nil || removed.State != "removed" || removed.ReclaimError != nil || removed.ReclaimFailures != nil || len(removed.Uses) != 0 {
+			t.Fatalf("expected transient recovery to remove workspace, got %+v %v", removed, err)
+		}
+	})
+
+	t.Run("reopen and re-close clears drift-busy backoff immediately", func(t *testing.T) {
+		ctx := t.Context()
+		busy := true
+		c, st := workspaceFixture(t, func(_ context.Context, _, method string, params any) (any, error) {
+			req := params.(taskworkspace.Request)
+			switch method {
+			case "task.workspace.prepare":
+				return readyReceipt(req), nil
+			case "task.workspace.inspect":
+				r := readyReceipt(req)
+				r.Uses = []string{"launch_old"}
+				r.Launch = &taskworkspace.Launch{UseID: "launch_old", SessionID: "sess_1"}
+				r.Error = taskworkspace.Failure("workspace_drift", "inspect", req.OperationID, "", req.Plan.RootPath)
+				return r, nil
+			case "task.workspace.reclaim":
+				r := readyReceipt(req)
+				r.ReclaimAttempt = req.Reclaim.Attempt
+				if busy {
+					r.Uses = []string{"launch_old"}
+					r.Launch = &taskworkspace.Launch{UseID: "launch_old", SessionID: "sess_1"}
+					r.Error = taskworkspace.Failure("worktree_in_use", taskworkspace.ReclaimMethod, req.OperationID, "", req.Plan.RootPath)
+					return r, nil
+				}
+				r.Uses = []string{}
+				r.Launch = nil
+				r.ReconciledAttempt = req.Reclaim.Attempt
+				r.State = "removed"
+				r.Cleanup = &taskworkspace.CleanupResult{Removed: true}
+				return r, nil
+			default:
+				t.Fatalf("unexpected Node call %s", method)
+				return taskworkspace.Record{}, nil
+			}
+		})
+		ready := prepareReclaimFixture(t, c)
+		if _, err := st.MutateTaskWorkspace(ctx, testTodoID, ready.OperationID, ready.Revision, "acquire", "launch_old"); err != nil {
+			t.Fatal(err)
+		}
+		closed := time.Now().UTC().Truncate(time.Microsecond)
+		setReclaimRetention(t, c, st, taskworkspace.RetentionImmediate, closed.Add(-time.Hour))
+		setReclaimClosed(t, st, true, closed)
+
+		at := closed.Add(time.Minute)
+		for range 8 {
+			c.ReclaimClosed(ctx, at)
+			at = at.Add(24 * time.Hour)
+		}
+		deferred, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+		if err != nil || deferred == nil || deferred.ReclaimPaused(closed) || !deferred.ReclaimDeferred(closed, at.Add(-time.Hour)) {
+			t.Fatalf("expected deferred record, got %+v %v", deferred, err)
+		}
+		busy = false
+		setReclaimClosed(t, st, false, at.Add(-2*time.Hour))
+		reclosed := at.Add(-time.Hour)
+		setReclaimClosed(t, st, true, reclosed)
+		c.ReclaimClosed(ctx, reclosed.Add(time.Minute))
+		removed, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+		if err != nil || removed == nil || removed.State != "removed" || removed.ReclaimFailures != nil {
+			t.Fatalf("expected recovery after reopen/re-close, got %+v %v", removed, err)
+		}
+	})
+
+	t.Run("open terminal after workspace_drift stays protected without dead-letter", func(t *testing.T) {
+		ctx := t.Context()
+		var reclaimCalls int
+		c, st := workspaceFixture(t, func(_ context.Context, _, method string, params any) (any, error) {
+			req := params.(taskworkspace.Request)
+			switch method {
+			case "task.workspace.prepare":
+				return readyReceipt(req), nil
+			case "task.workspace.inspect":
+				r := readyReceipt(req)
+				r.Uses = []string{"launch_old"}
+				r.Error = taskworkspace.Failure("workspace_drift", "inspect", req.OperationID, "", req.Plan.RootPath)
+				return r, nil
+			case "task.workspace.reclaim":
+				reclaimCalls++
+				r := readyReceipt(req)
+				r.ReclaimAttempt = req.Reclaim.Attempt
+				r.Uses = []string{"launch_old"}
+				r.Error = taskworkspace.Failure("worktree_terminal_open", taskworkspace.ReclaimMethod, req.OperationID, "", req.Plan.RootPath)
+				return r, nil
+			default:
+				t.Fatalf("unexpected Node call %s", method)
+				return taskworkspace.Record{}, nil
+			}
+		})
+		ready := prepareReclaimFixture(t, c)
+		if _, err := st.MutateTaskWorkspace(ctx, testTodoID, ready.OperationID, ready.Revision, "acquire", "launch_old"); err != nil {
+			t.Fatal(err)
+		}
+		closed := time.Now().UTC().Truncate(time.Microsecond)
+		setReclaimRetention(t, c, st, taskworkspace.RetentionImmediate, closed.Add(-time.Hour))
+		setReclaimClosed(t, st, true, closed)
+
+		at := closed.Add(time.Minute)
+		for range 10 {
+			c.ReclaimClosed(ctx, at)
+		}
+		if reclaimCalls != 1 {
+			t.Fatalf("open terminal reclaimCalls = %d, want 1", reclaimCalls)
+		}
+		kept, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+		if err != nil || kept == nil || !kept.ReclaimDeferred(closed, at) || kept.ReclaimPaused(closed) || kept.State != "ready" || len(kept.Uses) != 1 {
+			t.Fatalf("open terminal lost cooldown or lease: %+v %v", kept, err)
+		}
+	})
+
+	t.Run("changed receipt resets drift-busy backoff and identity mismatch skips reclaim", func(t *testing.T) {
+		ctx := t.Context()
+		sessionID := "sess_1"
+		mismatch := false
+		var reclaimCalls int
+		c, st := workspaceFixture(t, func(_ context.Context, _, method string, params any) (any, error) {
+			req := params.(taskworkspace.Request)
+			switch method {
+			case "task.workspace.prepare":
+				return readyReceipt(req), nil
+			case "task.workspace.inspect":
+				r := readyReceipt(req)
+				r.Uses = []string{"launch_old"}
+				r.Launch = &taskworkspace.Launch{UseID: "launch_old", SessionID: sessionID}
+				r.Error = taskworkspace.Failure("workspace_drift", "inspect", req.OperationID, "", req.Plan.RootPath)
+				if mismatch {
+					r.NodeOperationID = "op_other"
+				}
+				return r, nil
+			case "task.workspace.reclaim":
+				reclaimCalls++
+				r := readyReceipt(req)
+				r.ReclaimAttempt = req.Reclaim.Attempt
+				r.Uses = []string{"launch_old"}
+				r.Launch = &taskworkspace.Launch{UseID: "launch_old", SessionID: sessionID}
+				r.Error = taskworkspace.Failure("worktree_in_use", taskworkspace.ReclaimMethod, req.OperationID, "", req.Plan.RootPath)
+				return r, nil
+			default:
+				t.Fatalf("unexpected Node call %s", method)
+				return taskworkspace.Record{}, nil
+			}
+		})
+		ready := prepareReclaimFixture(t, c)
+		if _, err := st.MutateTaskWorkspace(ctx, testTodoID, ready.OperationID, ready.Revision, "acquire", "launch_old"); err != nil {
+			t.Fatal(err)
+		}
+		closed := time.Now().UTC().Truncate(time.Microsecond)
+		setReclaimRetention(t, c, st, taskworkspace.RetentionImmediate, closed.Add(-time.Hour))
+		setReclaimClosed(t, st, true, closed)
+
+		at := closed.Add(time.Minute)
+		c.ReclaimClosed(ctx, at)
+		at = at.Add(time.Hour)
+		c.ReclaimClosed(ctx, at)
+		// Count is now 2 (backoff 2h). Changing the observed session resets backoff back to 1h.
+		sessionID = "sess_2"
+		at = at.Add(2 * time.Hour)
+		c.ReclaimClosed(ctx, at)
+		cur, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+		if err != nil || cur == nil || cur.ReclaimDeferred(closed, at.Add(time.Hour)) {
+			t.Fatalf("changed receipt should reset backoff to 1h, got %+v %v", cur, err)
+		}
+		// Mismatched identity during drift inspect must skip reclaim and dead-letter.
+		mismatch = true
+		beforeReclaim := reclaimCalls
+		at = at.Add(time.Hour)
+		for range 10 {
+			c.ReclaimClosed(ctx, at)
+		}
+		if reclaimCalls != beforeReclaim {
+			t.Fatalf("identity mismatch triggered reclaim: before=%d after=%d", beforeReclaim, reclaimCalls)
+		}
+		paused, err := st.TaskWorkspace(ctx, testTodoID, ready.OperationID)
+		if err != nil || paused == nil || !paused.ReclaimPaused(closed) || paused.ReclaimError == nil || paused.ReclaimError.Code != "identity_mismatch" {
+			t.Fatalf("expected dead-lettered identity_mismatch, got %+v %v", paused, err)
 		}
 	})
 }

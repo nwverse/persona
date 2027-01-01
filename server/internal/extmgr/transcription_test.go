@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/extpath"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
@@ -80,7 +81,7 @@ func serveTranscriptionExtensionForTest() {
 }
 
 // transcriptionHub runs the built-in voice extension as "talk" (its program the fake above, contributing gpt-live),
-// hub.json's transcription extension "tx" (and "txoff", switched off), and "other", a voice extension that does not
+// hub.json's transcription extension "tx" (and "txoff", switched off), and "other", a speech extension that does not
 // transcribe.
 func transcriptionHub(t *testing.T) *Manager {
 	t.Helper()
@@ -93,7 +94,7 @@ func transcriptionHub(t *testing.T) *Manager {
 	}
 	off := fake("txoff")
 	off.Disabled = true
-	other := ExtensionConfig{ID: "other", Kind: "voice", Command: self, Env: map[string]string{"PERSONA_TEST_PLUGIN": "transcription", "TRANSCRIPTION_CIDS": "other"}}
+	other := ExtensionConfig{ID: "other", Kind: "speech", Command: self, Env: map[string]string{"PERSONA_TEST_PLUGIN": "transcription", "TRANSCRIPTION_CIDS": "other"}}
 	h := voiceHub(t, newExtensionStore(), builtin, fake("tx"), off, other)
 	for _, id := range []string{"talk", "tx", "other"} {
 		waitVoiceStatus(t, h, id, host.StateRunning)
@@ -310,8 +311,8 @@ func TestTranscriptionNotForwardedToApps(t *testing.T) {
 	}
 	for rest, want := range map[string]bool{"/transcription/tx/info": true, "//transcription/x": true, "/a/../transcription/x": true,
 		"/transcription": true, "/Transcription/": true, "/transcriptions/x": false, "/echo/transcription/x": false, "/": false, "": false} {
-		if transcriptionPath(rest) != want {
-			t.Errorf("transcriptionPath(%q) != %v", rest, want)
+		if extpath.Under(rest, transcriptionPoint) != want {
+			t.Errorf("Under(%q, transcription) != %v", rest, want)
 		}
 	}
 

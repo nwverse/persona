@@ -1,7 +1,9 @@
 import MarkdownUI
 import PersonaKit
+import PersonaSettings
 import SwiftUI
 import PersonaWire
+import PersonaExtensionWire
 
 // The components of an extension's View (docs/extensions/extensions.md「Declarative UI」「UI version 3」), drawn by `ExtensionItemRow`.
 
@@ -240,6 +242,7 @@ struct ExtensionMarkdown: View {
             .markdownTheme(picture ? .card : .persona)
             .markdownImageProvider(NoImages())
             .markdownInlineImageProvider(NoImages())
+            .environment(\.inlineFormulaRenderer, nil)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
             .environment(\.openURL, OpenURLAction { url in

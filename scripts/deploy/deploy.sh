@@ -8,6 +8,11 @@
 # --fast-web (or PERSONA_DEPLOY_WEB_SCRIPT=build:development) skips test type checks, Brotli and size budgets.
 # Without it, web and full hub deploys use the release build (npm run build).
 # --skip-web (or PERSONA_DEPLOY_SKIP_WEB=1) skips building and uploading the web client during a hub deploy.
+# --reuse-dist (or PERSONA_DEPLOY_REUSE_DIST=1) reuses an existing web/dist/index.html instead of running npm run build
+# and skips the web offset/source-map preparation; the file must already exist.
+# --prebuilt-dir DIR or --prebuilt-dir=DIR (or PERSONA_DEPLOY_PREBUILT_DIR) stages verified prebuilt Go binaries and
+# web/dist from DIR (manifest.json + bin/ + web/dist/) instead of running local go build / npm run build. Every
+# binary's SHA-256 and `go version -m` vcs.revision/vcs.modified and web/dist's tree_digest must match HEAD.
 # --go-jobs N or --go-jobs=N (or PERSONA_DEPLOY_GO_JOBS) sets concurrent go build jobs (default: 5; 1 for serial).
 # --allow-client-incompat (or PERSONA_DEPLOY_ALLOW_CLIENT_INCOMPAT=1) passes --allow-client-incompat to the Hub's
 # staged `personad upgrade check` and blue-green `hub switch`: deploy proceeds even when registered phones/apps are
@@ -51,6 +56,8 @@ ALL_PLATFORMS=("${PLATFORMS[@]}" "${WINDOWS_PLATFORMS[@]}")
 platform_filter=${PERSONA_DEPLOY_PLATFORMS:-}
 web_script=${PERSONA_DEPLOY_WEB_SCRIPT:-build}
 skip_web=${PERSONA_DEPLOY_SKIP_WEB:-0}
+reuse_dist=${PERSONA_DEPLOY_REUSE_DIST:-0}
+prebuilt_dir=${PERSONA_DEPLOY_PREBUILT_DIR:-}
 go_jobs=${PERSONA_DEPLOY_GO_JOBS:-5}
 allow_client_incompat=${PERSONA_DEPLOY_ALLOW_CLIENT_INCOMPAT:-0}
 invalid_platform() {
@@ -62,6 +69,11 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --fast-web) web_script=build:development ;;
     --skip-web) skip_web=1 ;;
+    --reuse-dist) reuse_dist=1 ;;
+    --prebuilt-dir)
+      [ $# -ge 2 ] || { echo "--prebuilt-dir needs a value" >&2; exit 2; }
+      prebuilt_dir=$2; shift ;;
+    --prebuilt-dir=*) prebuilt_dir=${1#*=} ;;
     --allow-client-incompat) allow_client_incompat=1 ;;
     --go-jobs)
       [ $# -ge 2 ] || { echo "--go-jobs needs a value" >&2; exit 2; }
@@ -91,6 +103,11 @@ case "$skip_web" in
   "" | 0) skip_web=0 ;;
   1) ;;
   *) echo "PERSONA_DEPLOY_SKIP_WEB must be 0 or 1" >&2; exit 2 ;;
+esac
+case "$reuse_dist" in
+  "" | 0) reuse_dist=0 ;;
+  1) ;;
+  *) echo "PERSONA_DEPLOY_REUSE_DIST must be 0 or 1" >&2; exit 2 ;;
 esac
 case "$allow_client_incompat" in
   "" | 0) allow_client_incompat=0 ;;
@@ -199,6 +216,13 @@ web_deps() {
 # nothing is installed, and its output is printed (the prebuild privacy scan prints its hits on stdout).
 build_web() {
   [ -f ../web/package.json ] || return 0
+  if [ "$reuse_dist" = 1 ]; then
+    if [ ! -f ../web/dist/index.html ]; then
+      echo "deploy: --reuse-dist requires an existing web/dist/index.html; run the web build first (or omit --reuse-dist)" >&2
+      exit 2
+    fi
+    return 0
+  fi
   (cd ../web && web_deps && PERSONA_WEB_OFFSETS="${web_offsets:-}" PERSONA_WEB_SOURCEMAPS="${web_maps:-}" npm run "$web_script")
 }
 
@@ -237,12 +261,12 @@ build_assets() {
   # When this deploy builds both the web client and the hub's programs, the web build writes its script index here
   # for relink_manager.
   web_offsets=
-  if [ -n "${hub_plat:-}" ] && [ "${TARGETS[*]}" != web ] && [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then
+  if [ "$reuse_dist" != 1 ] && [ -n "${hub_plat:-}" ] && [ "${TARGETS[*]}" != web ] && [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then
     web_offsets="$build_dir/offsets.json"
   fi
   # and its scripts with their source maps for the backend (upload_web_maps), removed with the build directory
   web_maps=
-  if [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then web_maps="$build_dir/sourcemaps"; fi
+  if [ "$reuse_dist" != 1 ] && [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then web_maps="$build_dir/sourcemaps"; fi
   if [ "${TARGETS[*]}" != web ]; then
     build_go "$build_dir/packages" >"$build_dir/go.log" 2>&1 &
     go_pid=$!
@@ -274,11 +298,13 @@ build_assets() {
   upload_web_maps
   rm -rf "$build_dir"
   trap - EXIT
-  if [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then echo "built web"; fi
+  if [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then
+    if [ "$reuse_dist" = 1 ]; then echo "reused web/dist"; else echo "built web"; fi
+  fi
 }
 
-# upload_web: the built web client (build_web) replaces the old one within the hub's selected state root, keeping the
-# previous build's hashed assets one more deploy so a page still open loads its lazy chunks (web-swap.sh, #20716).
+# upload_web: the built web client (build_web) replaces the old one within the hub's selected state root, keeping
+# recent distinct prior builds' hashed assets so a page still open loads its lazy chunks (web-swap.sh, #20716, #51255).
 upload_web() {
   [ -f ../web/package.json ] || return 0
   # macOS tar packs each file's extended attributes (build output carries com.apple.provenance), useless on the hub:
@@ -301,7 +327,16 @@ if [ "${TARGETS[*]}" = web ]; then
     echo "deploy: --skip-web cannot be used with the web target" >&2
     exit 2
   fi
-  build_assets
+  if [ -n "$prebuilt_dir" ]; then
+    head_commit=$(git rev-parse HEAD 2>/dev/null || true)
+    python3 ../scripts/deploy/prebuilt_artifacts.py \
+      --bundle-dir "$prebuilt_dir" \
+      --commit "$head_commit" \
+      --require-web \
+      --dest-web ../web/dist || exit 1
+  else
+    build_assets
+  fi
   upload_web
   exit 0
 fi
@@ -532,7 +567,7 @@ $probe") || return 1
 # install_bin <machine-id> <binary>: put the binary in place and check that it runs there before the node restarts
 # onto it: a build of another platform cannot exec, and that was the deploy saying "installed" anyway (#3103).
 install_bin() {
-  local id=$1 bin=$2 host via root command keep out role=node plat
+  local id=$1 bin=$2 host via root command guard= save_prev= out role=node plat
   plat=${bin##*/personad-}
   [ "$id" != "$HUB" ] || role=hub
   host=$(field "$id" ssh); host=${host:-$id}
@@ -566,9 +601,11 @@ install_bin() {
     python3 ../scripts/persona_identity.py --alias-binaries "$root/bin" || return 1
     if [ "$role" != hub ]; then PERSONA_HOME="$root" restart_resident; fi
   else
-    keep=
-    [ "$role" = hub ] && keep="$hub_program_recovery_guard"$'\n''{ [ ! -f "$_PERSONA_HUB_BIN" ] || cp -p "$_PERSONA_HUB_BIN" "$PERSONA_HOME/bin/personad.prev"; } && '
-    command=$keep'mkdir -p "$PERSONA_HOME/bin" && cat > "$PERSONA_HOME/bin/personad.new" && chmod 755 "$PERSONA_HOME/bin/personad.new" && if "$PERSONA_HOME/bin/personad.new" version >/dev/null; then mv "$PERSONA_HOME/bin/personad.new" "$PERSONA_HOME/bin/personad" && persona_alias_binaries "$PERSONA_HOME/bin"; else result=$?; rm -f "$PERSONA_HOME/bin/personad.new"; exit "$result"; fi'
+    if [ "$role" = hub ]; then
+      guard="$hub_program_recovery_guard"$'\n'
+      save_prev='{ [ ! -f "$_PERSONA_HUB_BIN" ] || cp -p "$_PERSONA_HUB_BIN" "$PERSONA_HOME/bin/personad.prev"; } && '
+    fi
+    command="${guard}"'mkdir -p "$PERSONA_HOME/bin" && cat > "$PERSONA_HOME/bin/personad.new" && chmod 755 "$PERSONA_HOME/bin/personad.new" && if "$PERSONA_HOME/bin/personad.new" version >/dev/null; then '"${save_prev}"'mv "$PERSONA_HOME/bin/personad.new" "$PERSONA_HOME/bin/personad" && persona_alias_binaries "$PERSONA_HOME/bin"; else result=$?; rm -f "$PERSONA_HOME/bin/personad.new"; exit "$result"; fi'
     if [ -n "$via" ]; then
       local vh quoted
       vh=$(field "$via" ssh); vh=${vh:-$via}
@@ -982,13 +1019,57 @@ build_go() {
   if [ "$#" -gt 0 ]; then printf '%s\n' "${PACKAGES[*]}" > "$1"; fi
 }
 
+stage_prebuilt() {
+  local plat p args=()
+  if [ -z "$COMMIT" ] || [[ "$COMMIT" == *-dirty ]]; then
+    echo "deploy: --prebuilt-dir requires a clean Git commit checkout" >&2
+    return 2
+  fi
+  prepare_build_outputs
+  if [ -n "$staged_hub" ]; then prepare_build_output "$staged_hub"; fi
+  PACKAGES=()
+  args=(--bundle-dir "$prebuilt_dir" --commit "$COMMIT" --dest-bin bin)
+  for plat in "${PLATFORMS[@]}"; do
+    for p in personad persona-node persona-manager persona-link; do
+      PACKAGES+=("$p-$plat")
+      args+=(--binary "$p-$plat")
+    done
+    if [[ "$plat" == linux-* ]]; then
+      PACKAGES+=("persona-sandbox-init-$plat")
+      args+=(--binary "persona-sandbox-init-$plat")
+    fi
+  done
+  for plat in ${WINDOWS_PLATFORMS[@]+"${WINDOWS_PLATFORMS[@]}"}; do
+    for p in personad persona-node; do
+      PACKAGES+=("$p-$plat.exe")
+      args+=(--binary "$p-$plat.exe")
+    done
+  done
+  if [ -n "$staged_hub" ]; then
+    args+=(--binary "${staged_hub#bin/}")
+  fi
+  if [[ " ${TARGETS[*]} " == *" $HUB "* ]] && [ "$skip_web" != 1 ] && [ -f ../web/package.json ]; then
+    args+=(--require-web --dest-web ../web/dist)
+  fi
+  python3 ../scripts/deploy/prebuilt_artifacts.py "${args[@]}" || return 1
+  adhoc_identifiers bin
+}
+
 # The web client goes with the hub unless --skip-web is set. Node-only deploys need just the Go builds.
 if [[ " ${TARGETS[*]} " == *" $HUB "* ]]; then
   hub_plat=$(machine_platform "$HUB") || exit 2
   staged_hub="bin/persona-hub-$hub_plat"
-  build_assets
+  if [ -n "$prebuilt_dir" ]; then
+    stage_prebuilt || exit $?
+  else
+    build_assets
+  fi
 else
-  build_go
+  if [ -n "$prebuilt_dir" ]; then
+    stage_prebuilt || exit $?
+  else
+    build_go
+  fi
 fi
 
 sign_staged_darwin_builds || exit 2

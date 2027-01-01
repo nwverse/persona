@@ -1,12 +1,12 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
-	"fmt"
 	"slices"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/entrysources"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
@@ -42,17 +42,16 @@ func (s *Service) withLeaderMemoryWith(ctx context.Context, machine, session, sn
 
 // leaderBoundProject returns the active direction's bound KB project slug and display name (falling back to slug).
 func (s *Service) leaderBoundProject(ctx context.Context, session string) (slug, name string) {
-	d := s.directionOf(session)
-	if d == nil || d.EndedAt != nil || d.Project == "" {
+	d := s.directions().Of(session)
+	if d == nil || d.EndedAt != nil {
 		return "", ""
 	}
-	slug, name = d.Project, d.Project
-	if e, err := s.knowledge.Get(ctx); err == nil && e != nil {
-		if p, ok := kbProjectBySlug(e, slug); ok && strings.TrimSpace(p.Name) != "" {
-			name = oneLine(p.Name)
-		}
+	slug = cmp.Or(d.Project, s.convProjects.Project(ctx, s.store(), session))
+	if slug == "" {
+		return "", ""
 	}
-	return slug, name
+	names, _ := s.projectNames(ctx, slug)
+	return slug, cmp.Or(oneLine(names[slug]), slug)
 }
 
 // leaderProjectMemoryEntries gathers extension project memory for leader session's bound project from both
@@ -75,78 +74,18 @@ func (s *Service) leaderProjectMemoryEntriesWith(ctx context.Context, machine, s
 	defer func() { s.journalMemory(ctx, session, "leader", "leader_project", delivered, slug) }()
 	f := assembleFor{}
 	s.checkMemoryApplicability(ctx, &f, session, "leader", slug)
-	left := leaderProjectMemoryMax
-	seenNorm := map[string]bool{}
-	b := s.cachedExtensionMemoryBatch(ctx)
+	b := s.turnExtensionMemoryBatch(ctx)
 	checkDedup := dedup
 	if checkDedup == nil {
 		checkDedup = s.standingTurnDedup(ctx, machine, session, b)
 	}
-	addLine := func(source, raw string, whole ...bool) bool {
-		line := oneLine(prompts.ContextBody(raw))
-		if line == "" || left <= 0 {
-			return false
-		}
-		norm := normalizeMemoryLine(line)
-		if norm == "" || seenNorm[norm] || checkDedup.Has("", norm) {
-			return false
-		}
-		if len(line) > left {
-			if len(whole) > 0 && whole[0] || left < 32 {
-				return false
-			}
-			line = clipUTF8Bytes(line, left)
-			if line == "" {
-				return false
-			}
-		}
-		seenNorm[norm] = true
-		left -= len(line)
-		entries = append(entries, prompts.RecoveryEntry{Source: source, Text: line})
-		return true
+	var tail func(memoryapp.Entry) string
+	if f.MemoryCheck {
+		tail = func(e memoryapp.Entry) string { return e.Provenance(f.MemoryPlace, f.MemoryMain, f.MemoryLang) }
 	}
-
-	// 1. Extension prompts/projects blocks.
-	if extBlocks := s.projectExtensionContext(ctx, []string{slug})[slug]; len(extBlocks) > 0 {
-		for _, blk := range extBlocks {
-			src := "project/" + slug + "/extension"
-			if blk.Name != "" {
-				src += "/" + blk.Name
-			}
-			for _, ln := range strings.Split(strings.ReplaceAll(blk.Text, "\r\n", "\n"), "\n") {
-				ln = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ln), "- "))
-				if ln == "" {
-					continue
-				}
-				if addLine(src, ln) {
-					checkDedup.Add("", normalizeMemoryLine(ln))
-				}
-				if left == 0 {
-					return name, entries
-				}
-			}
-		}
-	}
-
-	// 2. memory_sources entries bound to this project via unified memrecall.EntryProjectMatch.
-	if len(b.Entries) == 0 || left <= 0 {
-		return name, entries
-	}
+	blocks := s.projectExtensionContext(ctx, []string{slug})[slug]
 	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
-	for _, entry := range memoryapp.ProjectHits(visible, slug, name, checkDedup, normalizeMemoryLine) {
-		e := entry.Assistant(f.MemoryLang)
-		text := e.Text
-		if f.MemoryCheck {
-			text += entry.Provenance(f.MemoryPlace, f.MemoryMain, f.MemoryLang)
-		}
-		if addLine("project/"+slug+"/memory/"+entry.ID(), text, f.MemoryCheck) {
-			checkDedup.Add(string(e.ID), normalizeMemoryLine(e.Text))
-			delivered = append(delivered, proto.AssistantEntry{ID: e.ID, MemoryExtension: e.MemoryExtension})
-		}
-		if left == 0 {
-			break
-		}
-	}
+	entries, delivered = memoryapp.LeaderProjectEntries(slug, name, f.MemoryLang, leaderProjectMemoryMax, blocks, visible, checkDedup, normalizeMemoryLine, tail)
 	return name, entries
 }
 
@@ -204,42 +143,8 @@ func (s *Service) leaderKBMemorySection(ctx context.Context, machine, session st
 	return renderLeaderProjectSection(answerLanguage(s.hello(ctx).Locale), projectName, entries, prompts.RenderLeaderKBMemory)
 }
 
-func formatLedgerUserDecision(e proto.AssistantEntry) string {
-	text := oneLine(prompts.ContextBody(e.Text))
-	quote := oneLine(prompts.ContextBody(e.Quote))
-	switch {
-	case text == "" && quote == "":
-		return ""
-	case quote == "":
-		return text
-	case text == "" || text == quote || strings.Contains(text, quote):
-		if text != "" {
-			return text
-		}
-		return quote
-	default:
-		return fmt.Sprintf("%s (quote: %q)", text, quote)
-	}
-}
-
-func entryTagValue(tags []string, prefix string) string {
-	for _, tag := range tags {
-		if v, ok := strings.CutPrefix(strings.TrimSpace(tag), prefix); ok {
-			if v = strings.TrimSpace(v); v != "" {
-				return v
-			}
-		}
-	}
-	return ""
-}
-
-func entryTodoID(e proto.AssistantEntry) string {
-	return entryTagValue(e.Tag, entryTagTodoPrefix)
-}
-
-func entryDirectionID(e proto.AssistantEntry) string {
-	return entryTagValue(e.Tag, entryTagDirectionPrefix)
-}
+func entryTodoID(e proto.AssistantEntry) string      { return entrysources.DecisionTodo(e) }
+func entryDirectionID(e proto.AssistantEntry) string { return entrysources.DecisionDirection(e) }
 
 // scopedLedgerUserDecisions reads active, non-expired user decisions from the unified ledger visible to session.
 // Both main and leader snapshots age out non-standing decisions (livesnapshot.RecentDecision), and
@@ -249,15 +154,23 @@ func entryDirectionID(e proto.AssistantEntry) string {
 // and decisions sourced from or relayed via session are kept. Results are returned newest first within maxBytes and
 // leaderDecisionsMaxCount.
 func (s *Service) scopedLedgerUserDecisions(ctx context.Context, machine, session string, main bool, projectSlug string, maxBytes int) []prompts.RecoveryEntry {
-	if maxBytes <= 0 || machine == "" || machine != s.settings(ctx).MachineID {
+	if maxBytes <= 0 {
 		return nil
 	}
+	return formatLedgerDecisions(s.visibleLedgerUserDecisions(ctx, machine, session, main, projectSlug).Entries, maxBytes)
+}
+
+// Keep the original scope and source until the consumer has narrowed the selection.
+func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, session string, main bool, projectSlug string) assembled {
+	if machine == "" || machine != s.settings(ctx).MachineID {
+		return assembled{}
+	}
 	if s.isGuest(ctx, machine, session) {
-		return nil
+		return assembled{}
 	}
 	raw, err := s.memoryEntriesFor(ctx, proto.AssistantEntriesParams{Type: "decision", By: "user"}, true)
 	if err != nil || len(raw) == 0 {
-		return nil
+		return assembled{}
 	}
 	now := time.Now().UTC()
 	todosLoaded := false
@@ -311,43 +224,13 @@ func (s *Service) scopedLedgerUserDecisions(ctx context.Context, machine, sessio
 		}
 	}
 	if len(scoped) == 0 {
-		return nil
+		return assembled{}
 	}
-	visible := s.recallMemory(ctx, session, scoped).Entries
-	if len(visible) == 0 {
-		return nil
-	}
-	left := maxBytes
-	seen := map[string]bool{}
-	var out []prompts.RecoveryEntry
-	for i := len(visible) - 1; i >= 0; i-- {
-		e := visible[i]
-		line := formatLedgerUserDecision(e)
-		if line == "" {
-			continue
-		}
-		norm := normalizeMemoryLine(line)
-		if seen[norm] {
-			continue
-		}
-		if len(line) > left {
-			continue
-		}
-		seen[norm] = true
-		left -= len(line)
-		src := fmt.Sprintf("entry/%s trust=%s", e.ID, e.Trust)
-		if e.Source.Session != "" {
-			src += " " + e.Source.Machine + "/" + e.Source.Session
-		}
-		if !e.At.IsZero() {
-			src += " at=" + e.At.UTC().Format(time.RFC3339)
-		}
-		out = append(out, prompts.RecoveryEntry{Source: src, Text: line})
-		if left == 0 || len(out) >= leaderDecisionsMaxCount {
-			break
-		}
-	}
-	return out
+	return s.recallMemory(ctx, session, scoped)
+}
+
+func formatLedgerDecisions(visible []proto.AssistantEntry, maxBytes int) []prompts.RecoveryEntry {
+	return entrysources.DecisionEntries(visible, maxBytes, leaderDecisionsMaxCount, normalizeMemoryLine)
 }
 
 func (s *Service) leaderDecisionsSection(ctx context.Context, machine, session string) string {

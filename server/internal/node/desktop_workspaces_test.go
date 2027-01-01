@@ -10,8 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+
 	"github.com/nwverse/persona/server/internal/host"
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -39,10 +43,10 @@ func TestDesktopWorkspacesWithoutTerminalOrSessions(t *testing.T) {
 		}
 	}
 	desktopCatalogJSON(t, filepath.Join(home, ".codex", ".codex-global-state.json"), map[string]any{
-		"local-projects": map[string]codexAppProject{
-			"first": newCodexAppProject("Renamed project", []string{root}),
-			"multi": newCodexAppProject("Two directories", []string{other, root, other}),
-			"empty": newCodexAppProject("No directory yet", nil),
+		"local-projects": map[string]appdb.CodexAppProject{
+			"first": appdb.NewCodexAppProject("Renamed project", []string{root}),
+			"multi": appdb.NewCodexAppProject("Two directories", []string{other, root, other}),
+			"empty": appdb.NewCodexAppProject("No directory yet", nil),
 		},
 		"project-order": []string{"empty", "first", "multi"},
 	})
@@ -71,7 +75,7 @@ func TestDesktopWorkspacesKeepRuntimeCatalog(t *testing.T) {
 	}
 	dir := resolved(t, t.TempDir())
 	desktopCatalogJSON(t, filepath.Join(n.codexHome(), ".codex-global-state.json"), map[string]any{
-		"local-projects": map[string]codexAppProject{"desktop": newCodexAppProject("Desktop project", []string{dir})},
+		"local-projects": map[string]appdb.CodexAppProject{"desktop": appdb.NewCodexAppProject("Desktop project", []string{dir})},
 	})
 	if got := catalog(t, n); len(got) != 1 {
 		t.Fatalf("desktop catalog while the runtime is away: %+v", got)
@@ -88,7 +92,7 @@ func TestDesktopWorkspacesKeepRuntimeCatalog(t *testing.T) {
 		t.Fatalf("runtime project lost its identity: %+v", got)
 	}
 	for _, row := range got {
-		if row.Source == codexAppSource && row.Title == "Desktop project" && row.Cwd == dir {
+		if row.Source == codexdesktop.LauncherSource && row.Title == "Desktop project" && row.Cwd == dir {
 			return
 		}
 	}
@@ -118,14 +122,14 @@ func TestDesktopWorkspacesRespectScopeAndBlockedDirectories(t *testing.T) {
 	home := t.TempDir()
 	root := filepath.Join(home, "private")
 	desktopCatalogJSON(t, filepath.Join(home, ".codex", ".codex-global-state.json"), map[string]any{
-		"local-projects": map[string]codexAppProject{"p": newCodexAppProject("Project", []string{root})},
+		"local-projects": map[string]appdb.CodexAppProject{"p": appdb.NewCodexAppProject("Project", []string{root})},
 	})
 	n := &Node{home: home, sessionScope: &nodeSessionScope{dir: root}}
 	if projects, sources, errs := n.desktopWorkspaces(); len(projects) != 0 || sources != 0 || len(errs) != 0 {
 		t.Fatalf("scoped node discovered desktop projects: %+v %d %+v", projects, sources, errs)
 	}
 	n.sessionScope = nil
-	n.cdirs = &claudeDirs{blocked: []string{root}}
+	testSetBlocked(n, []string{root})
 	if projects, sources, errs := n.desktopWorkspaces(); len(projects) != 0 || sources != 1 || len(errs) != 0 {
 		t.Fatalf("blocked directory listed: %+v %d %+v", projects, sources, errs)
 	}
@@ -135,7 +139,7 @@ func TestClaudeDesktopCatalogAndRowsShareOriginalProject(t *testing.T) {
 	n, home := testNode(t)
 	home = realPath(home)
 	n.home = home
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	original, running := filepath.Join(home, "app"), filepath.Join(home, "worktree")
 	for _, dir := range []string{original, running} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -168,8 +172,8 @@ func TestClaudeDesktopCatalogAndRowsShareOriginalProject(t *testing.T) {
 		offline.RepoRoot != original || offline.Cwd != running || offline.Title != "Transcript title" || offline.SessionID != sidA {
 		t.Fatalf("offline desktop identity = %+v", offline)
 	}
-	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: running})
-	liveRows := n.claudeSessions([]claudeProc{{SessionID: sidA, Kind: "interactive", Entrypoint: "claude-desktop", Cwd: running, Status: "busy"}}, nil, nil)
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: running})
+	liveRows := n.claudeSessions([]claudeProc{{SessionID: sidA, Kind: "interactive", Entrypoint: "claude-desktop", Cwd: running, Status: "busy"}}, nil, nil, nil, nil)
 	if len(liveRows) != 1 {
 		t.Fatalf("live desktop rows = %+v", liveRows)
 	}

@@ -14,6 +14,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -26,12 +28,7 @@ func TestStructuredTaskTracksOwnedPRFromWorkerReply(t *testing.T) {
 	holdDigest(s)
 	f.inbox = newFakeInbox()
 	todo := artifactTask(t, s, f)
-	if _, err := s.updateTaskRuntime(ctx, todo.ID, func(_ Todo, stage *todoStage) (bool, error) {
-		stage.Phase = assistantwire.TaskPhaseReviewing
-		return true, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
+	changeStage(t, s, todo.ID, func(stage *stages.TodoStage) { stage.Phase = assistantwire.TaskPhaseReviewing })
 	a := todo.Agents[0]
 	f.setSessions(a.MachineID, proto.Session{SessionID: a.SessionID, Agent: "agy", Status: proto.StatusDone, Cwd: a.Cwd})
 	artifactNodeProof(f, artifactPR, "contributor", "contributor", "fix/parser", "fix/parser", "abc", "abc")
@@ -51,7 +48,7 @@ func TestStructuredTaskTracksOwnedPRFromWorkerReply(t *testing.T) {
 	if comment.Agent == nil || comment.Agent.TodoID != todo.ID {
 		t.Fatalf("Inbox did not match the delivery PR: %+v", comment.Agent)
 	}
-	s.deploy.forge = &statusForge{status: TodoPRStatus{State: "merged"}}
+	s.deploy.forge = &statusForge{status: stages.TodoPRStatus{State: "merged"}}
 	s.sweepPRStatuses(ctx, time.Now())
 	if got := todoNow(s, todo.ID).PRStatus; got == nil || got.State != "merged" {
 		t.Fatalf("PR merge was not tracked without a park: %+v", got)
@@ -548,13 +545,13 @@ func TestRejectedDeliveryPRIsVisibleToSupervisor(t *testing.T) {
 		t.Fatal("expected refusal")
 	}
 	current := todoNow(s, todo.ID)
-	if current.Supervision.Progress == nil || current.Supervision.Progress.Kind != upReportBlocked || !strings.Contains(current.Supervision.Progress.Detail, artifactPR) {
+	if current.Supervision.Progress == nil || current.Supervision.Progress.Kind != supervisequeue.UpReportBlocked || !strings.Contains(current.Supervision.Progress.Detail, artifactPR) {
 		t.Fatalf("rejected delivery not visible on task: %+v", current.Supervision.Progress)
 	}
 	s.supervise.mu.Lock()
 	found := false
 	for _, g := range s.supervise.pending {
-		if g.Todo == todo.ID && g.Kind == sigReport && g.Report == upReportBlocked && strings.Contains(g.Detail, artifactPR) {
+		if g.Todo == todo.ID && g.Kind == supervisequeue.SigReport && g.Report == supervisequeue.UpReportBlocked && strings.Contains(g.Detail, artifactPR) {
 			found = true
 		}
 	}
@@ -566,7 +563,7 @@ func TestRejectedDeliveryPRIsVisibleToSupervisor(t *testing.T) {
 	durable := storedSupervisePending(t, s)
 	found = false
 	for _, g := range durable {
-		if g.Todo == todo.ID && g.Report == upReportBlocked && strings.Contains(g.Detail, artifactPR) && strings.Contains(g.Detail, "todo_repository_links_add") {
+		if g.Todo == todo.ID && g.Report == supervisequeue.UpReportBlocked && strings.Contains(g.Detail, artifactPR) && strings.Contains(g.Detail, "todo_repository_links_add") {
 			found = true
 		}
 	}

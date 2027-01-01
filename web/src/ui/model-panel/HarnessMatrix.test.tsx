@@ -16,6 +16,7 @@ const wide = vi.hoisted(() => {
   return w;
 });
 const { ModelPanel } = await import("./ModelPanel");
+const { panelStoreKey } = await import("./store");
 const client = await import("../../lib/ui-placements-client");
 const { MODEL_ENGINE_MATRIX, MODEL_PICKER_VIEWS_REGION, engineMatrixPlacementBinding, projectModelPickerViews } = await import("../../views/chat/engine-matrix-placements");
 const placed = (visibility: "hidden" | "more" | "pinned", chosen?: "hidden" | "pinned") => {
@@ -94,6 +95,21 @@ describe("the matrix", () => {
     expect(onPick).not.toHaveBeenCalled();
   });
 
+  it("keeps a provider saved for one engine in its own row, its engine pickable and the others saying why", async () => {
+    const solo: LauncherGateway = { id: "solo", name: "Solo Gateway", models: [{ id: "claude-opus-5-5", name: "Opus 5.5" }, { id: "claude-sonnet-5-5", name: "Sonnet 5.5" }], harnesses: [
+      { runtime: "claude", name: "Claude Code", launcher: "solo", state: "ready", cells: { "claude-opus-5-5": { state: "ready", model: "claude-opus-5-5" }, "claude-sonnet-5-5": { state: "ready", model: "claude-sonnet-5-5" } } },
+      { runtime: "codex", name: "Codex", state: "unavailable", reason: "added for Claude Code only" },
+    ] };
+    const own: PanelProvider = { id: "solo", name: "Solo Gateway", engine: "claude", models: [{ id: "claude-opus-5-5", name: "Opus 5.5", efforts: [] }, { id: "claude-sonnet-5-5", name: "Sonnet 5.5", efforts: [] }] };
+    const onPick = await show({ providers: [...providers, own], gateways: [gateway, solo], state: { ...state, current: { provider: "solo", model: "claude-opus-5-5" } } });
+    expect([...document.querySelectorAll("[data-panel-side]")].map((x) => x.getAttribute("data-panel-side"))).toEqual(expect.arrayContaining(["team", "solo"]));
+    expect(document.querySelector("[data-harness-matrix]")!.getAttribute("data-harness-matrix")).toBe("solo");
+    expect(document.querySelector('[data-matrix-row="codex"]')!.textContent).toContain("added for Claude Code only");
+    expect(document.querySelector('[data-matrix-row="codex"] button')).toBeNull();
+    await act(async () => cell("claude:claude-sonnet-5-5").click());
+    expect(onPick).toHaveBeenCalledWith(expect.objectContaining({ provider: "solo", model: "claude-sonnet-5-5" }));
+  });
+
   it("picks nothing while the chat is busy", async () => {
     const onPick = await show({ state: { ...state, busy: "working" } });
     await act(async () => cell("codex:gpt-6.1-sol").click());
@@ -136,6 +152,32 @@ describe("the matrix", () => {
     await show({ gateways: [] });
     expect(document.querySelector("[data-harness-matrix]")).toBeNull();
     expect(document.querySelectorAll('[data-panel-launcher="team"], [data-panel-launcher="team-codex"]').length).toBe(2);
+  });
+
+  it("keeps every favorite beside it, and goes back to the matrix once the last one is removed", async () => {
+    const saved = [
+      { uid: "f1", provider: "team", model: "claude-opus-5-5" },
+      { uid: "f2", provider: "team-codex", model: "gpt-6.1-sol", effort: "low" },
+      { uid: "f3", provider: "team-codex", model: "gpt-6.1-sol", effort: "high" },
+      { uid: "f4", provider: "claude", model: "opus" },
+    ];
+    localStorage.setItem(panelStoreKey("assistant", "favorites"), JSON.stringify(saved));
+    const onPick = await show();
+    expect(document.querySelector("[data-harness-matrix]")).not.toBeNull();
+    await act(async () => [...document.querySelectorAll<HTMLElement>("[data-panel-side]")].find((x) => x.dataset.panelSide === "\nsaved")!.click());
+    const rows = () => [...document.querySelectorAll<HTMLElement>("[data-panel-quick] [data-panel-row]")];
+    expect(rows().map((x) => x.dataset.panelRow)).toEqual(["fav:f1", "fav:f2", "fav:f3", "fav:f4"]);
+    expect(document.querySelector("[data-harness-matrix]")).toBeNull();
+    for (let left = saved.length; left > 0; left--) {
+      expect(rows()).toHaveLength(left);
+      const star = rows()[0]!.querySelector<HTMLButtonElement>(`button[aria-label="${t("ui-modelpanel.remove_favorite")}"]`)!;
+      expect(star.getAttribute("aria-pressed")).toBe("true");
+      await act(async () => star.click());
+    }
+    expect(JSON.parse(localStorage.getItem(panelStoreKey("assistant", "favorites")) ?? "[]")).toEqual([]);
+    expect([...document.querySelectorAll<HTMLElement>("[data-panel-side]")].map((x) => x.dataset.panelSide)).toEqual(["claude", "team"]);
+    expect(cell("claude:claude-opus-5-5").dataset.state).toBe("current");
+    expect(onPick).not.toHaveBeenCalled();
   });
 
   it("stays off until the owner turns it on, each engine a launcher of its own", async () => {

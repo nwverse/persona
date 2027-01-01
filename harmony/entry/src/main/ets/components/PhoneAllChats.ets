@@ -1,7 +1,5 @@
 import { AssistantChatStateMark, AssistantChatTitle, assistantSourceSymbol } from './AssistantChatMarks';
-import { DirectionMembershipSheet } from './DirectionMembershipSheet';
-import { isDirectionLeader } from '../core/ConversationPins';
-import { AllChatActions, ChatActionTarget, ChatDirection } from '../models/AllChatActions';
+import { AllChatActions, ChatActionTarget } from '../models/AllChatActions';
 import { LengthMetrics, SymbolGlyphModifier } from '@kit.ArkUI';
 import { KeyCode } from '@kit.InputKit';
 import { i18n } from '@kit.LocalizationKit';
@@ -22,6 +20,7 @@ import { orthogonalAllAssistantChatGroups } from '../models/OrthogonalSidebarCha
 import { ClientModel } from '../models/ClientModel';
 import { CONVERSATION_ORDER_UNSUPPORTED } from '../core/ConversationOrder';
 import { toastCenter } from '../models/ToastCenter';
+import { ArrayDataSource } from '../models/ArrayDataSource';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { ResourceRow, Wire } from '../models/Wire';
 import {
@@ -66,35 +65,65 @@ export struct PhoneAllChats {
   @Local private orderSnapRev: number = 0;
   @Local private shiftHeld: boolean = false;
   @Local private focusedRowIndex: number = -1;
-  @Local private directionSheetTarget: ChatActionTarget | undefined = undefined;
   private timer: number = -1;
+  private mounted: boolean = false;
+  private actionEpoch: number = 0;
 
   @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
   private owner: ClientModel | undefined = undefined;
   private scope: string = '';
   private generation: number = -1;
   private list: Scroller = new Scroller();
+  private rowsDataSource: ArrayDataSource<BoundRow<ResourceRow>> = new ArrayDataSource<BoundRow<ResourceRow>>();
+
+  private captureActionFence(): () => boolean {
+    const owner = this.model;
+    const scope = owner.scope();
+    const generation = owner.connectionGeneration();
+    const epoch = this.actionEpoch;
+    return (): boolean =>
+      this.mounted &&
+      this.actionEpoch === epoch &&
+      this.model === owner &&
+      owner.owns(generation, scope);
+  }
 
   aboutToAppear(): void {
+    this.mounted = true;
     this.synchronize();
     this.timer = setInterval(() => { this.clock = Date.now(); }, 60000);
   }
-  aboutToDisappear(): void { clearInterval(this.timer);clearTimeout(this.noticeTimer);this.actions.close();this.options.hide(); }
-  @Monitor('model', 'model.profile', 'model.connected', 'model.conversations', 'model.features', 'model.mainId',
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.actionEpoch++;
+    this.batchBusy = false;
+    clearInterval(this.timer);
+    clearTimeout(this.noticeTimer);
+    this.actions.close();
+    this.options.hide();
+  }
+  @Monitor('model', 'model.profile', 'model.connected', 'model.demo', 'model.conversations', 'model.features', 'model.mainId',
     'model.mainMachineId', 'model.sidebarConfig', 'model.conversationOrder', 'actions.hidden', 'history.revision') synchronize(): void {
     const scope = this.model.scope(), generation = this.model.connectionGeneration();
     const rebound = this.owner !== this.model || this.scope !== scope || this.generation !== generation;
-    if (rebound) { this.filter = 'all'; this.reordering = false; this.directionSheetTarget = undefined; this.options.hide(); }
+    if (rebound) {
+      this.actionEpoch++;
+      this.filter = 'all';
+      this.reordering = false;
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+      this.focusedRowIndex = -1;
+      this.batchBusy = false;
+      this.options.hide();
+    }
     const previous = this.owner, previousScope = this.scope;
     this.owner = this.model; this.scope = scope; this.generation = generation;
     this.actions.bind(this.model);
     const conversations=this.actions.hidden.length ? this.model.conversations.filter((r:ResourceRow) =>
       !this.actions.hidden.includes(new ChatActionTarget(this.model,r).key)) : this.model.conversations;
-    const sidebarCfg = Wire.parse(this.model.sidebarConfig);
     this.groups = orthogonalAllAssistantChatGroups(conversations, this.model.mainId, this.model.mainMachineId,
       this.model.profile.id, this.model.profile.manager, this.model.features.includes('conversation_origin'),
-      this.history.known(scope), this.model.conversationOrder, Wire.strings(sidebarCfg, 'leaders'),
-      this.actions.supportsOrthogonalPins(this.model));
+      this.history.known(scope), this.model.conversationOrder);
     this.bindRows(previous, previousScope);
     if (this.model.connected && !this.model.demo && !this.options.showsConversationOptions(this.model)) {
       this.options.open(this.model, 'conversation_options', true).catch(() => undefined);
@@ -106,6 +135,19 @@ export struct PhoneAllChats {
     this.rows = reconcileBoundRows(this.rows, selected?.rows || [], (r: ResourceRow) => r.key(),
       previous, this.model, previousScope, this.scope);
     this.batchSelection = reconcileBatchSelection(this.batchSelection, this.visibleChatIds());
+    this.syncRowsDataSource(false);
+  }
+  private rowRenderKey(binding: BoundRow<ResourceRow>): string {
+    return binding.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + (this.reordering ? 'r' : 'v') + ':' +
+      (isBatchItemSelected(this.batchSelection, binding.key) ? '1' : '0') + ':' +
+      (this.focusedChatKey() === binding.key ? 'f' : '0') + ':' + String(this.orderSnapRev);
+  }
+  private syncRowsDataSource(forceNotify: boolean): void {
+    this.rowsDataSource.replaceAll(this.rows, (binding: BoundRow<ResourceRow>) => this.rowRenderKey(binding), forceNotify);
+  }
+  @Monitor('batchSelection', 'reordering', 'focusedRowIndex', 'orderSnapRev')
+  private onRowRenderStateChanged(): void {
+    this.syncRowsDataSource(false);
   }
   private visibleChatIds(): string[] {
     return this.rows.map((binding: BoundRow<ResourceRow>) => binding.key);
@@ -125,17 +167,20 @@ export struct PhoneAllChats {
     toastCenter.error(msg);
   }
   private async stepRowOrder(row: ResourceRow, step: -1 | 1): Promise<void> {
-    if (this.isBackgroundSupervisorRow(row)) return;
+    if (!this.mounted || this.isBackgroundSupervisorRow(row)) return;
     const id = row.session || row.id;
+    const owner = this.model;
+    const isCurrent = this.captureActionFence();
     Haptics.selection();
-    const ok = await this.model.stepConversation(id, step, this.shownSessionIds());
+    const ok = await owner.stepConversation(id, step, this.shownSessionIds());
+    if (!isCurrent()) return;
     if (!ok) {
       this.orderSnapRev++;
       this.reportOrderFailure();
     }
   }
   private async handleDragMove(from: number, to: number): Promise<void> {
-    if (this.batchSelection.active) return;
+    if (!this.mounted || this.batchSelection.active) return;
     const fromRow = this.rows[from]?.value;
     const toRow = this.rows[to]?.value;
     if (!fromRow || !toRow || this.isBackgroundSupervisorRow(fromRow) || this.isBackgroundSupervisorRow(toRow)) {
@@ -143,8 +188,11 @@ export struct PhoneAllChats {
       this.bindRows(this.model, this.scope);
       return;
     }
+    const owner = this.model;
+    const isCurrent = this.captureActionFence();
     Haptics.selection();
-    const ok = await this.model.moveConversation(this.shownSessionIds(), from, to);
+    const ok = await owner.moveConversation(this.shownSessionIds(), from, to);
+    if (!isCurrent()) return;
     if (!ok) {
       this.orderSnapRev++;
       this.bindRows(this.model, this.scope);
@@ -152,21 +200,26 @@ export struct PhoneAllChats {
     }
   }
   private async resetOrderToActivityTime(): Promise<void> {
+    if (!this.mounted) return;
+    const owner = this.model;
+    const isCurrent = this.captureActionFence();
     Haptics.tap();
-    const before = await this.model.resetConversationOrder();
+    const before = await owner.resetConversationOrder();
+    if (!isCurrent()) return;
     if (!before) {
       this.reportOrderFailure();
       return;
     }
     toastCenter.success(tr('conversation_order_reset_done'), tr('undo'), () => {
-      if (this.model.conversationOrder.length > 0) {
+      if (!isCurrent()) return;
+      if (owner.conversationOrder.length > 0) {
         toastCenter.info(tr('conversation_order_undo_stale'));
         return;
       }
-      this.model.saveConversationOrder(before).then((restored: boolean) => {
-        if (!restored) this.reportOrderFailure();
+      owner.saveConversationOrder(before).then((restored: boolean) => {
+        if (!restored && isCurrent()) this.reportOrderFailure();
       }).catch(() => {
-        this.reportOrderFailure();
+        if (isCurrent()) this.reportOrderFailure();
       });
     });
   }
@@ -272,37 +325,48 @@ export struct PhoneAllChats {
     ];
   }
   private async runChatsBatchMarkSeen(): Promise<void> {
+    if (!this.mounted) return;
     const targets = this.selectedChatBindings().filter((binding: BoundRow<ResourceRow>) => this.canMarkChatSeen(binding.value));
     if (!targets.length || this.batchBusy) return;
+    const owner = this.model;
+    const epoch = this.actionEpoch;
+    const isCurrent = this.captureActionFence();
     this.batchBusy = true;
     let marked = 0;
     let failed = 0;
     try {
       for (const binding of targets) {
+        if (!isCurrent()) break;
         const ok = await this.markConversationRowSeen(binding.value);
+        if (!isCurrent()) break;
         if (ok) marked++;
         else failed++;
       }
+      if (!isCurrent()) return;
       if (marked > 0) {
         Haptics.success();
         toastCenter.success(formatCount(tr, 'batch_toast_chats_seen_one', 'batch_toast_chats_seen', marked));
         this.batchSelection = exitBatchSelection();
         this.shiftHeld = false;
-        this.model.refresh().catch(() => {});
+        owner.refresh().catch(() => {});
       }
       if (failed > 0 && marked === 0) {
         Haptics.error();
-        toastCenter.error(tr(this.model.connected ? 'failed' : 'offline'));
+        toastCenter.error(tr(owner.connected ? 'failed' : 'offline'));
       }
     } finally {
-      this.batchBusy = false;
+      if (this.actionEpoch === epoch) {
+        this.batchBusy = false;
+      }
     }
   }
   private confirmChatsBatchArchive(): void {
+    if (!this.mounted) return;
     const targets = this.selectedChatBindings().filter((binding: BoundRow<ResourceRow>) =>
       this.actions.canChangeChat(new ChatActionTarget(this.model, binding.value))
     );
     if (!targets.length || this.batchBusy) return;
+    const isCurrent = this.captureActionFence();
     this.getUIContext().showAlertDialog({
       title: formatCount(tr, 'batch_confirm_archive_chats_title_one', 'batch_confirm_archive_chats_title', targets.length),
       message: tr('batch_confirm_archive_chats_message'),
@@ -311,23 +375,30 @@ export struct PhoneAllChats {
         value: tr('batch_action_archive'),
         fontColor: Colors.danger,
         action: () => {
+          if (!isCurrent()) return;
           void this.runChatsBatchArchive(targets);
         }
       }
     });
   }
   private async runChatsBatchArchive(targets: BoundRow<ResourceRow>[]): Promise<void> {
-    if (!targets.length || this.batchBusy) return;
+    if (!this.mounted || !targets.length || this.batchBusy) return;
+    const owner = this.model;
+    const epoch = this.actionEpoch;
+    const isCurrent = this.captureActionFence();
     this.batchBusy = true;
     let archived = 0;
     try {
       for (const binding of targets) {
-        const target = new ChatActionTarget(this.model, binding.value);
+        if (!isCurrent()) break;
+        const target = new ChatActionTarget(owner, binding.value);
         if (!this.actions.canChangeChat(target)) continue;
         this.actions.clearNotice();
         await this.actions.archive(target);
+        if (!isCurrent()) break;
         if (this.actions.notice === 'phone_chat_archived' && !this.actions.failure) archived++;
       }
+      if (!isCurrent()) return;
       if (archived > 0) {
         Haptics.success();
         toastCenter.success(formatCount(tr, 'batch_toast_chats_archived_one', 'batch_toast_chats_archived', archived));
@@ -335,7 +406,9 @@ export struct PhoneAllChats {
         this.shiftHeld = false;
       }
     } finally {
-      this.batchBusy = false;
+      if (this.actionEpoch === epoch) {
+        this.batchBusy = false;
+      }
     }
   }
   private handleChatBatchAction(actionId: string): void {
@@ -356,15 +429,18 @@ export struct PhoneAllChats {
       Haptics.tick();
     } else if (this.keyboardCommand === 'done' && this.focusedRowIndex >= 0 && this.rows[this.focusedRowIndex]) {
       const row = this.rows[this.focusedRowIndex].value;
-      if (this.canMarkChatSeen(row)) {
+      if (this.mounted && this.canMarkChatSeen(row)) {
+        const owner = this.model;
+        const isCurrent = this.captureActionFence();
         void this.markConversationRowSeen(row).then((ok: boolean) => {
+          if (!isCurrent()) return;
           if (ok) {
             Haptics.success();
             toastCenter.success(formatCount(tr, 'batch_toast_chats_seen_one', 'batch_toast_chats_seen', 1));
-            this.model.refresh().catch(() => {});
+            owner.refresh().catch(() => {});
           } else {
             Haptics.error();
-            toastCenter.error(tr(this.model.connected ? 'failed' : 'offline'));
+            toastCenter.error(tr(owner.connected ? 'failed' : 'offline'));
           }
         });
       }
@@ -424,8 +500,7 @@ export struct PhoneAllChats {
       this.detail(row)].filter((s:string) => !!s).join(tr('phone_sidebar_label_separator'));
   }
   private filterName(key: string): string {
-    return tr(key === 'all' ? 'all' : key === 'mine' ? 'phone_all_chats_mine' :
-      key === 'directions' ? 'phone_all_chats_directions_only' : assistantChatSourceKey(key));
+    return tr(key === 'all' ? 'all' : key === 'mine' ? 'phone_all_chats_mine' : assistantChatSourceKey(key));
   }
   @Builder displayMenu(snapshot: AdminSnapshot) {
     Menu() {
@@ -515,20 +590,20 @@ export struct PhoneAllChats {
   }
   @Builder filters() {
     Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(6),cross:LengthMetrics.vp(6)}}) {
-      ForEach(this.groups,(g: AllChatGroup) => {
+      ForEach(this.groups,(choice: AllChatGroup) => {
         Button({type:ButtonType.Capsule}) {
           Row({space:4}) {
-            SymbolGlyph(assistantSourceSymbol(g.id)).fontSize(Tokens.interfaceFontVp(13,this.env.fontScale)).fontColor([this.filter === g.id ? Colors.link : Colors.secondary])
-            Text(this.filterName(g.id) + ' ' + String(g.rows.length)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals)
-              .fontWeight(FontWeight.Medium).fontColor(this.filter === g.id ? Colors.link : Colors.secondary).maxLines(1)
+            SymbolGlyph(assistantSourceSymbol(choice.id)).fontSize(Tokens.interfaceFontVp(13,this.env.fontScale)).fontColor([this.filter === choice.id ? Colors.link : Colors.secondary])
+            Text(this.filterName(choice.id) + ' ' + String(choice.rows.length)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals)
+              .fontWeight(FontWeight.Medium).fontColor(this.filter === choice.id ? Colors.link : Colors.secondary).maxLines(1)
           }
         }.constraintSize({minHeight:Tokens.controlCompact}).padding({left:12,right:12,top:4,bottom:4})
-          .backgroundColor(this.filter === g.id ? Colors.selection : Colors.control)
-          .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:this.filter === g.id ? Colors.needs : Colors.hairlineGlass,radius:Tokens.radiusCapsule})
+          .backgroundColor(this.filter === choice.id ? Colors.selection : Colors.control)
+          .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:this.filter === choice.id ? Colors.needs : Colors.hairlineGlass,radius:Tokens.radiusCapsule})
           .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
-          .accessibilityText(tr('phone_all_chats_filter_count').replace('{name}',this.filterName(g.id)).replace('{count}',String(g.rows.length)))
-          .accessibilitySelected(this.filter === g.id).onClick(() => { Haptics.selection(); this.choose(g.id); }).id('all_chats.filter.'+g.id)
-      },(g: AllChatGroup) => g.id+':'+String(g.rows.length))
+          .accessibilityText(tr('phone_all_chats_filter_count').replace('{name}',this.filterName(choice.id)).replace('{count}',String(choice.rows.length)))
+          .accessibilitySelected(this.filter === choice.id).onClick(() => { Haptics.selection(); this.choose(choice.id); }).id('all_chats.filter.'+choice.id)
+      },(choice: AllChatGroup) => choice.id+':'+String(choice.rows.length))
     }.width('100%').padding({left:Tokens.page,right:Tokens.page,top:19,bottom:19}).id('all_chats.filters')
   }
   @Builder chat(binding: BoundRow<ResourceRow>) {
@@ -553,7 +628,7 @@ export struct PhoneAllChats {
       Column({space:3}) {
         AssistantChatTitle({title:sidebarConversationTitle(binding.value,tr),source:this.source(binding.value),
           showDirectionBadges: this.showDirectionBadges,
-          isDirection:isDirectionLeader(Wire.parse(this.model.sidebarConfig), binding.value.session || binding.value.id),
+          isDirection: false,
           identity:'all_chats.mark.'+(binding.value.session || binding.value.id)}).width('100%')
         if (this.detail(binding.value)) Text(this.detail(binding.value)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
           .lineHeight(Tokens.typeLineHeightVp('caption',this.env.fontScale,this.isCompact)).fontFeature(Tokens.tabularNumerals)
@@ -621,67 +696,10 @@ export struct PhoneAllChats {
     clearTimeout(this.noticeTimer);
     if (this.actions.notice) this.noticeTimer=setTimeout(() => this.actions.clearNotice(),7500);
   }
-  private showConfirm(title: string, message: string, confirmLabel: string, onConfirm: () => void, destructive: boolean = false): void {
-    const confirmButton: AlertDialogButtonBaseOptions = destructive
-      ? { value: confirmLabel, fontColor: Colors.danger, action: onConfirm }
-      : { value: confirmLabel, action: onConfirm };
-    if (this.env.fontScale <= Tokens.interfaceFontMaxScale && !destructive) {
-      this.getUIContext().showAlertDialog({ title, message, width: 250, alignment: DialogAlignment.Center, autoCancel: true, confirm: confirmButton });
-    } else {
-      this.getUIContext().showAlertDialog({ title, message, primaryButton: { value: tr('cancel'), action: () => {} }, secondaryButton: confirmButton });
-    }
-  }
-  private confirmMakeDirection(target: ChatActionTarget): void {
-    const row = this.actions.row(target);
-    if (!row || !this.actions.canMakeDirection(target)) return;
-    if (this.actions.supportsOrthogonalPins(target.client)) {
-      this.directionSheetTarget = target;
-      return;
-    }
-    this.showConfirm(tr('phone_chat_pin_title'), tr('phone_chat_pin_message'), tr('phone_chat_make_direction'),
-      () => { this.actions.makeDirection(target).catch(() => {}); });
-  }
-  private confirmEndDirection(target: ChatActionTarget): void {
-    const row = this.actions.row(target);
-    if (!row || !this.actions.canEndDirection(target)) return;
-    if (this.actions.supportsOrthogonalPins(target.client)) {
-      this.directionSheetTarget = target;
-      return;
-    }
-    const message = tr('phone_chat_unpin_message').replace('{name}', sidebarConversationTitle(row, tr)) +
-      (this.actions.hasFiling() ? '\n' + tr('phone_chat_unpin_filing') : '');
-    this.showConfirm(tr('phone_chat_unpin_title'), message, tr('phone_chat_end_direction'),
-      () => { this.actions.endDirection(target).catch(() => {}); });
-  }
-  private confirmEndDirectionAndPin(target: ChatActionTarget): void {
-    const row = this.actions.row(target);
-    if (!row || !this.actions.canEndDirectionAndPin(target)) return;
-    this.showConfirm(tr('phone_chat_convert_to_pin_title'), tr('phone_chat_convert_to_pin_message'), tr('phone_chat_convert_to_pin_confirm'),
-      () => { this.actions.endDirectionAndPin(target).catch(() => {}); });
-  }
   private triggerArchive(target: ChatActionTarget): void {
     const row = this.actions.row(target);
     if (!row || !this.actions.canChangeChat(target)) return;
-    if (this.actions.isDirection(target)) {
-      this.showConfirm(
-        tr('phone_chat_archive_direction_title'),
-        tr('phone_chat_archive_direction_message').replace('{name}', sidebarConversationTitle(row, tr)),
-        tr('archive'),
-        () => { this.actions.archive(target).catch(() => {}); },
-        true
-      );
-      return;
-    }
     this.actions.archive(target).catch(() => {});
-  }
-  @Builder moveMenu(target: ChatActionTarget) {
-    Menu() {
-      ForEach(this.actions.choices(target),(choice:ChatDirection) => {
-        MenuItem({content:choice.name || tr('phone_new_chat_title')}).onClick(() => { this.actions.file(target,choice).catch(() => {}); })
-          .id('all_chats.move.'+choice.id)
-      },(choice:ChatDirection) => choice.id)
-      MenuItem({content:tr('phone_chat_own')}).onClick(() => { this.actions.file(target,undefined).catch(() => {}); }).id('all_chats.move.own')
-    }
   }
   @Builder rowMenu(bindingKey: string, target: ChatActionTarget) {
     Menu() {
@@ -700,20 +718,6 @@ export struct PhoneAllChats {
         content: tr('phone_chat_unpin_ordinary'),
         symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.pin'))
       }).onClick(() => { Haptics.selection(); this.actions.unpinConversation(target).catch(() => {}); }).id('all_chats.action.unpin_ordinary')
-      if (this.actions.canMakeDirection(target)) MenuItem({
-        content: tr(this.actions.supportsOrthogonalPins(target.client) ? 'phone_chat_direction_settings' : 'phone_chat_make_direction'),
-        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.compass'))
-      }).onClick(() => { Haptics.selection(); this.confirmMakeDirection(target); }).id('all_chats.action.make_direction')
-      if (this.actions.canEndDirectionAndPin(target)) MenuItem({
-        content: tr('phone_chat_convert_to_pin'),
-        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.pin'))
-      }).onClick(() => { Haptics.selection(); this.confirmEndDirectionAndPin(target); }).id('all_chats.action.convert_to_pin')
-      if (this.actions.canEndDirection(target)) MenuItem({
-        content: tr(this.actions.supportsOrthogonalPins(target.client) ? 'phone_chat_direction_settings' : 'phone_chat_end_direction'),
-        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.compass'))
-      }).onClick(() => { Haptics.selection(); this.confirmEndDirection(target); }).id('all_chats.action.end_direction')
-      if (this.actions.legacyMoveChoices(target).length) MenuItem({content:tr('phone_chat_move'),builder:() => {this.moveMenu(target);}})
-        .id('all_chats.action.move')
       if (this.actions.canChangeChat(target)) MenuItem({content:tr('archive'),symbolStartIcon:new SymbolGlyphModifier($r('sys.symbol.archivebox'))})
         .onClick(() => { Haptics.selection(); this.triggerArchive(target); }).id('all_chats.action.archive')
       if ((this.rows.length > 1 || this.model.conversationOrder.length > 0) && this.actions.row(target) &&
@@ -780,15 +784,6 @@ export struct PhoneAllChats {
       .borderRadius(Tokens.radiusSheetCard)
       .shadow(PhoneStyle.floatingElevation(this.env.dark))
   }
-  @Builder directionMembershipSheetBuilder() {
-    if (this.directionSheetTarget) {
-      DirectionMembershipSheet({
-        actions: this.actions,
-        target: this.directionSheetTarget,
-        onClose: () => { this.directionSheetTarget = undefined; }
-      })
-    }
-  }
   build() {
     Stack({alignContent:Alignment.Bottom}) {
     Column() {
@@ -800,9 +795,9 @@ export struct PhoneAllChats {
             .padding({left:Tokens.page,right:Tokens.page}).id('phone_search.options_error')
         }
         ListItem() { this.filters() }
-        ForEach(this.rows,(binding:BoundRow<ResourceRow>) => {
+        LazyForEach(this.rowsDataSource,(binding:BoundRow<ResourceRow>) => {
           this.listItem(binding,new ChatActionTarget(this.model,binding.value))
-        },(binding:BoundRow<ResourceRow>) => binding.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + (this.reordering ? 'r' : 'v') + ':' + (isBatchItemSelected(this.batchSelection, binding.key) ? '1' : '0') + ':' + (this.focusedChatKey() === binding.key ? 'f' : '0') + ':' + String(this.orderSnapRev))
+        },(binding:BoundRow<ResourceRow>) => this.rowRenderKey(binding))
           .onMove(this.batchSelection.active ? undefined : (from: number, to: number): void => {
             this.handleDragMove(from, to).catch(() => {});
           })
@@ -852,14 +847,6 @@ export struct PhoneAllChats {
       })
       .onBlur(() => { this.shiftHeld = false; })
       .onKeyEvent((event: KeyEvent) => this.handleChatsListKey(event))
-      .bindSheet(this.directionSheetTarget !== undefined, this.directionMembershipSheetBuilder(), {
-        height: SheetSize.MEDIUM,
-        dragBar: true,
-        showClose: false,
-        backgroundColor: Colors.sheetBackground,
-        onWillDismiss: (d: DismissSheetAction) => { this.directionSheetTarget = undefined; d.dismiss(); },
-        onDisappear: () => { this.directionSheetTarget = undefined; }
-      })
       .id('shell.all_chats')
   }
 }

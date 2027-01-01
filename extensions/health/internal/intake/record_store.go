@@ -42,14 +42,15 @@ func NewRecordStore(hub *ext.Hub) *RecordStore { return &RecordStore{hub: hub} }
 var _ Store = (*RecordStore)(nil)
 
 type recordEntryDTO struct {
-	ID           EntryID    `json:"id"`
-	Kind         Kind       `json:"kind"`
-	AmountTenths int64      `json:"amount_tenths"`
-	At           time.Time  `json:"at"`
-	Note         string     `json:"note,omitempty"`
-	Zone         string     `json:"zone,omitempty"`
-	CreatedAt    time.Time  `json:"created_at"`
-	DeletedAt    *time.Time `json:"deleted_at,omitempty"`
+	ID           EntryID     `json:"id"`
+	Kind         Kind        `json:"kind"`
+	AmountTenths int64       `json:"amount_tenths"`
+	At           time.Time   `json:"at"`
+	Note         string      `json:"note,omitempty"`
+	Zone         string      `json:"zone,omitempty"`
+	Source       entrySource `json:"source,omitempty"`
+	CreatedAt    time.Time   `json:"created_at"`
+	DeletedAt    *time.Time  `json:"deleted_at,omitempty"`
 }
 
 type recordOperationDTO struct {
@@ -159,7 +160,7 @@ func (s *RecordStore) AddEntry(ctx context.Context, command AddEntry) (Entry, bo
 	now := time.Now().UTC()
 	dto := recordEntryDTO{
 		ID: command.ID, Kind: command.Kind, AmountTenths: command.Amount.Tenths(),
-		At: command.At, Note: command.Note, Zone: command.Zone, CreatedAt: now,
+		At: command.At, Note: command.Note, Zone: command.Zone, Source: command.Source, CreatedAt: now,
 	}
 	entryData, err := json.Marshal(dto)
 	if err != nil {
@@ -387,32 +388,68 @@ func (s *RecordStore) LoadQuickSettings(ctx context.Context) (Settings, int64, e
 }
 
 func (s *RecordStore) SaveSettings(ctx context.Context, settings Settings) error {
+	data, err := json.Marshal(settings)
+	if err != nil {
+		return err
+	}
+	keys := []string{recordStateSettings}
+	if !settings.Water.Remind {
+		keys = append(keys, recordStateReminder)
+	}
 	for attempt := 0; attempt < 4; attempt++ {
-		record, err := s.state(ctx, recordStateSettings)
+		records, err := s.getMany(ctx, recordCollectionState, keys)
 		if err != nil {
 			return err
 		}
-		data, err := json.Marshal(settings)
-		if err != nil {
-			return err
-		}
-		expected := revisionOrZero(record)
+		expected := revisionOrZero(records[recordStateSettings])
 		op, err := ext.RecordPut(recordCollectionState, recordStateSettings, expected, []byte(recordStateSettings), data)
 		if err != nil {
 			return err
 		}
-		if err := s.commit(ctx, []wire.RecordOperation{op}); err != nil {
+		ops := []wire.RecordOperation{op}
+		if !settings.Water.Remind {
+			clear, err := clearPendingOperation(records[recordStateReminder])
+			if err != nil {
+				return err
+			}
+			ops = append(ops, clear)
+		}
+		if err := s.commit(ctx, ops); err != nil {
 			if isRecordConflict(err) {
 				continue
 			}
 			if current, readErr := s.LoadSettings(ctx); readErr == nil && current == settings {
-				return nil
+				if settings.Water.Remind {
+					return nil
+				}
+				if reminder, readErr := s.LoadReminder(ctx); readErr == nil && reminder.Pending == nil {
+					return nil
+				}
 			}
 			return err
 		}
 		return nil
 	}
 	return errRecordCAS
+}
+
+func clearPendingOperation(record storedRecord) (wire.RecordOperation, error) {
+	var reminder recordReminderDTO
+	expected := revisionOrZero(record)
+	if record.found {
+		if err := json.Unmarshal(record.data, &reminder); err != nil {
+			return wire.RecordOperation{}, err
+		}
+	}
+	if reminder.Pending == nil {
+		return ext.RecordCheck(recordCollectionState, recordStateReminder, expected), nil
+	}
+	reminder.Pending = nil
+	data, err := json.Marshal(reminder)
+	if err != nil {
+		return wire.RecordOperation{}, err
+	}
+	return ext.RecordPut(recordCollectionState, recordStateReminder, expected, []byte(recordStateReminder), data)
 }
 
 func (s *RecordStore) LoadItems(ctx context.Context) (ItemState, error) {
@@ -608,7 +645,15 @@ func (s *RecordStore) FinishWaterImport(ctx context.Context, settings Settings, 
 		if err != nil {
 			return err
 		}
-		reminderData, err := json.Marshal(reminderToDTO(reminder))
+		mergedReminder := cloneReminderState(reminder)
+		if currentRec, ok := records[recordStateReminder]; ok {
+			var dto recordReminderDTO
+			if err := json.Unmarshal(currentRec.data, &dto); err != nil {
+				return err
+			}
+			mergeCurrentReminder(&mergedReminder, reminderFromDTO(dto))
+		}
+		reminderData, err := json.Marshal(reminderToDTO(mergedReminder))
 		if err != nil {
 			return err
 		}
@@ -787,7 +832,7 @@ func (s *RecordStore) CommitQuick(ctx context.Context, commit quickCommit) (quic
 		}
 		entry := Entry{
 			ID: command.ID, Kind: command.Kind, Amount: command.Amount, At: command.At, Note: command.Note,
-			Zone: command.Zone, CreatedAt: now,
+			Zone: command.Zone, Source: command.Source, CreatedAt: now,
 		}
 		entryData, err := json.Marshal(entryDTO(entry))
 		if err != nil {
@@ -935,14 +980,14 @@ func decodeEntry(record storedRecord) (Entry, error) {
 	}
 	return Entry{
 		ID: dto.ID, Kind: dto.Kind, Amount: AmountFromTenths(dto.AmountTenths), At: dto.At,
-		Note: dto.Note, Zone: dto.Zone, Seq: record.sequence, CreatedAt: dto.CreatedAt, DeletedAt: dto.DeletedAt,
+		Note: dto.Note, Zone: dto.Zone, Source: dto.Source, Seq: record.sequence, CreatedAt: dto.CreatedAt, DeletedAt: dto.DeletedAt,
 	}, nil
 }
 
 func entryDTO(entry Entry) recordEntryDTO {
 	return recordEntryDTO{
 		ID: entry.ID, Kind: entry.Kind, AmountTenths: entry.Amount.Tenths(), At: entry.At,
-		Note: entry.Note, Zone: entry.Zone, CreatedAt: entry.CreatedAt, DeletedAt: entry.DeletedAt,
+		Note: entry.Note, Zone: entry.Zone, Source: entry.Source, CreatedAt: entry.CreatedAt, DeletedAt: entry.DeletedAt,
 	}
 }
 

@@ -30,9 +30,10 @@ func TestNotifyUserFeishuCopyFollowsPushGradingOverTheBus(t *testing.T) {
 	ctx := context.Background()
 	// The push grading keeps its switch and held list in hub_settings: the test hub's pusher was built before it had a
 	// database. Each run starts and ends with the switch off and nothing held.
-	h.push.store = hubDB
+	testPush(h, withStore(hubDB))
 	resetGrading := func() {
-		for _, k := range []string{gradingSwitchSettingKey, heldPushesSettingKey, pushSentSettingKey} {
+		_ = hubDB.SetPushGradingSwitch(context.Background(), pushGradingBaseSettingKey, gradingSwitchMirrorKey, false)
+		for _, k := range []string{heldPushesSettingKey, pushSentSettingKey} {
 			_ = hubDB.PutSetting(context.Background(), k, nil)
 		}
 	}
@@ -50,7 +51,7 @@ func TestNotifyUserFeishuCopyFollowsPushGradingOverTheBus(t *testing.T) {
 	})
 	n.known["main-1"], n.known["side-2"] = true, true
 	n.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: ownerAskedNotice, TS: now}} // once per conversation
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Timezone: "UTC"}); err != nil {
+	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Zone: zoneNamed("UTC")}); err != nil {
 		t.Fatal(err)
 	}
 	// The Feishu bot, paired with its pushes switch on: it records the cards it is asked to post.
@@ -109,7 +110,7 @@ func TestNotifyUserFeishuCopyFollowsPushGradingOverTheBus(t *testing.T) {
 		settleAssistant(h)
 	}
 	held := func(title string) string {
-		for _, e := range h.push.heldPushesView("", 0) {
+		for _, e := range heldPushes(t, h) {
 			if e.Title == title || slices.Contains(e.Also, title) { // a held push can fold into a recent one's row
 				return e.Reason
 			}

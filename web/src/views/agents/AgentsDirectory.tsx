@@ -28,6 +28,7 @@ import { DeleteSessionDialog, RenameDialog } from "../chat/SessionDialogs";
 import { lazyDialog } from "../LazyOverlay";
 import { NoComputers, useAddComputer } from "../machines/AddComputerEntry";
 import { HISTORY_ICON } from "../SidebarParts";
+import { WindowedRows } from "../WindowedRows";
 import { unreadShown } from "../../lib/session-unread";
 import { AGENT_FILTER_GROUP_CLASS, agentFilterChipClass, AgentFilterChipFace } from "./AgentsAtoms";
 import {
@@ -40,7 +41,6 @@ import {
 } from "./agents-directory-placements";
 
 const LinkTodoDialog = memo(lazyDialog(() => import("../LinkTodoDialog").then((m) => m.LinkTodoDialog)));
-const MoveToDirectionDialog = memo(lazyDialog(() => import("../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog)));
 const NewTerminalDialog = memo(lazyDialog(() => import("../terminal/NewTerminalDialog").then((m) => m.NewTerminalDialog)));
 
 type FilterKind = "all" | "needs" | "working" | "unread";
@@ -109,7 +109,6 @@ export function AgentsDirectory({
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState<Session | null>(null);
   const [linkTarget, setLinkTarget] = useState<Session | null>(null);
-  const [moveTarget, setMoveTarget] = useState<Session | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
   const botHomeKeys = useSidebarBotHomes(false);
@@ -327,7 +326,7 @@ export function AgentsDirectory({
         </div>
       ) : (
         <ul className="flex flex-col gap-2" data-testid="agents-directory-list">
-          {filtered.map((s) => {
+          <WindowedRows items={filtered} holds={(s) => activeSessionKey === sessionKey(s)} render={(s) => {
             const key = sessionKey(s);
             const st = stateOf(s);
             const awaiting = awaitsReply(s);
@@ -370,7 +369,7 @@ export function AgentsDirectory({
                 setRowMenu={setRowMenu}
               />
             );
-          })}
+          }} />
         </ul>
       )}
 
@@ -398,7 +397,6 @@ export function AgentsDirectory({
           onRename={setRenaming}
           onDelete={setDeleting}
           onLinkTodo={setLinkTarget}
-          onMoveToDirection={setMoveTarget}
           onSelectRow={selection.enter}
         />
       )}
@@ -412,7 +410,6 @@ export function AgentsDirectory({
         />
       )}
       <LinkTodoDialog open={Boolean(linkTarget)} session={linkTarget ?? undefined} onClose={() => setLinkTarget(null)} />
-      <MoveToDirectionDialog open={Boolean(moveTarget)} session={moveTarget} onClose={() => setMoveTarget(null)} />
       <NewTerminalDialog open={newTerminalOpen} onClose={() => setNewTerminalOpen(false)} />
       {adding.dialog}
       </>)}

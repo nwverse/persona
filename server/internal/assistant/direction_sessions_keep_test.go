@@ -12,6 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -56,7 +60,7 @@ func TestDirectionKeepHoldsTheCurrentDirectionsSessions(t *testing.T) {
 	ft.d.mu.Unlock()
 	ft.sessions("mac", mac...)
 	ft.f.setSessions("mac", mac...)
-	ft.s.originSet(ctx, "mac", "chat-opened", OriginSpawned, "conv_lead_a", "")
+	ft.s.originSet(ctx, "mac", "chat-opened", conversationhistory.OriginSpawned, "conv_lead_a", "")
 
 	before := directionKeepNow(t, ft.s, ft.f)
 	directionFilingMustPut(t, ft.s, "box", "agent-box", "conv_lead_a")
@@ -144,7 +148,7 @@ func TestDirectionKeepHoldsFiftyPerDirectionFilingsFirst(t *testing.T) {
 		}
 		directionKeepBook(t, e.s, entries)
 	}
-	e.s.originSet(ctx, "server", "chat-opened", OriginSpawned, "conv_lead_a", "") // newer than every filing
+	e.s.originSet(ctx, "server", "chat-opened", conversationhistory.OriginSpawned, "conv_lead_a", "") // newer than every filing
 	placed := func() (filings []string, opened, ofB bool) {
 		for _, r := range directionKeepNow(t, e.s, e.f) {
 			switch {
@@ -193,18 +197,18 @@ func TestProfileLeavesKeepOutWhenPlacementsCannotBeRead(t *testing.T) {
 			s.directionFilings.loaded = false
 			s.directionFilings.mu.Unlock()
 		}},
-		{originsKey, func(s *Service) { s.origins.mu.Lock(); s.origins.loaded = false; s.origins.mu.Unlock() }},
+		{origins.Key, func(s *Service) { s.originsBook.Store(nil) }},
 		{deletedConversationsKey, func(s *Service) {
 			s.deletedConversations.mu.Lock()
 			s.deletedConversations.loaded = false
 			s.deletedConversations.mu.Unlock()
 		}},
-		{directionsKey, func(s *Service) { s.directions.mu.Lock(); s.directions.loaded = false; s.directions.mu.Unlock() }},
+		{settings.DirectionsKey, func(s *Service) { directiontest.Unload(s.directions()) }},
 	} {
 		t.Run(tc.key, func(t *testing.T) {
 			st := &memStore{}
 			e := directionFilingEnv(t, st)
-			e.s.originSet(context.Background(), "server", "chat-opened", OriginSpawned, "conv_lead_a", "")
+			e.s.originSet(context.Background(), "server", "chat-opened", conversationhistory.OriginSpawned, "conv_lead_a", "")
 			directionFilingMustPut(t, e.s, "server", "chat-a", "conv_lead_a")
 			want := []SessionRef{{MachineID: "server", SessionID: "chat-a"}, {MachineID: "server", SessionID: "chat-opened"}}
 			if got := directionKeepNow(t, e.s, e.f); !directionKeepHas(got, want) {

@@ -5,6 +5,8 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +26,7 @@ func TestSuperviseQuotesTheStartOfALongRequest(t *testing.T) {
 	}
 	waitFor(t, "the agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
-	e := prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: sigIdle, Link: "https://hub.example/todos/" + todo.ID}
+	e := prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle, Link: "https://hub.example/todos/" + todo.ID}
 	s.briefEntry(context.Background(), todo.ID, &e)
 	if !e.AskedCut || utf8.RuneCountInString(e.Asked) != superviseAskedRunes+1 || !strings.HasSuffix(e.Asked, "…") {
 		t.Fatalf("asked = %q (%d runes), cut %v", e.Asked, utf8.RuneCountInString(e.Asked), e.AskedCut)
@@ -42,7 +44,7 @@ func TestSuperviseQuotesTheStartOfALongRequest(t *testing.T) {
 		t.Fatal(got)
 	}
 	waitFor(t, "the agent", func() bool { return len(onlyTodo(s2).Agents) == 1 })
-	short := prompts.SuperviseEntry{ID: onlyTodo(s2).ID, Kind: sigIdle}
+	short := prompts.SuperviseEntry{ID: onlyTodo(s2).ID, Kind: supervisequeue.SigIdle}
 	s2.briefEntry(context.Background(), short.ID, &short)
 	text = prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{short}})
 	if short.AskedCut || !strings.Contains(text, "用户原话）：please fix the login crash before Friday\n") || strings.Contains(text, "task_get "+short.ID) {
@@ -56,25 +58,25 @@ func TestReportAndStopOfOneTurnAreOneMessage(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	shortSupervise(t, s)
 	s.noReportHold = false
-	ctx := context.Background()
+	ctx, work := context.Background(), time.Now().UTC()
 	sid := todo.Agents[0].SessionID
 	f.setSessions("box", proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude",
-		Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
+		Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: work})
 	if res := s.agentTool(ctx, "box", sid, "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"PR 已合并","evidence":["https://example.com/pr/7"]}`)); res.IsError {
 		t.Fatalf("report: %+v", res)
 	}
-	reportID := todo.ID + "|" + sigReport + ":" + upReportDone
-	held := func() bool {
+	reportID := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportDone, Machine: "box", Session: sid}.ID()
+	waitFor(t, "the report held for the stop", func() bool {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
 		g, ok := s.supervise.pending[reportID]
 		return ok && g.NotBefore.After(time.Now().Add(time.Minute))
-	}
-	waitFor(t, "the report held for the stop", held)
+	})
 	if n := len(assistantSendsTo(f, "conv1")); n != 0 {
 		t.Fatalf("the report went out before its Agent stopped: %d message(s)", n)
 	}
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: time.Now().UTC().Format(time.RFC3339Nano), Session: sid, Machine: "box", Detail: "没做完"})
+	s.tasks.turns.Take(ctx, todo.ID, nil, proto.Session{SessionID: sid, MachineID: todo.Agents[0].MachineID}, nil, turns.TurnClose{}, false, work, turns.Done, "", "", nil)
+	s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: work.Format(time.RFC3339Nano), Session: sid, Machine: todo.Agents[0].MachineID, Detail: "Not finished"})
 	waitFor(t, "the supervision message", func() bool { return len(assistantSendsTo(f, "conv1")) == 1 })
 	text, _ := lastSendTo(f, "conv1")["text"].(string)
 	if strings.Count(text, todo.ID+"，signal=") != 1 || !strings.Contains(text, "signal=idle+report") ||
@@ -116,29 +118,28 @@ func TestReportWaitsForItsTurnEnd(t *testing.T) {
 	}
 	s.superviseTodo(ctx, todo.ID, "conv1", []string{"PR merged"}, 30)
 	now := time.Now()
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Report: upReportDone,
+	s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Report: supervisequeue.UpReportDone,
 		Detail: "PR 已合并", NotBefore: now.Add(reportStopHold)})
-	pending := func(id string) (superviseSignal, bool) {
+	pending := func(id string) (supervisequeue.Signal, bool) {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
 		g, ok := s.supervise.pending[id]
 		return g, ok
 	}
-	reportID := todo.ID + "|" + sigReport + ":" + upReportDone
+	reportID := todo.ID + "|" + supervisequeue.SigReport + ":" + supervisequeue.UpReportDone
 	held, ok := pending(reportID)
 	if !ok || held.NotBefore.IsZero() {
 		t.Fatalf("the report is not held: %+v %v", held, ok)
 	}
-	if wait, ok := digestWait(now.Add(time.Second), time.Time{}, []superviseSignal{held}, superviseTimings{gather: time.Second, every: time.Hour, urgent: time.Hour}); !ok || wait < time.Minute {
+	if wait, ok := digestWait(now.Add(time.Second), time.Time{}, []supervisequeue.Signal{held}, superviseTimings{gather: time.Second, every: time.Hour, urgent: time.Hour}); !ok || wait < time.Minute {
 		t.Fatalf("the held report is due in %s", wait)
 	}
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: now.Add(time.Second).UTC().Format(time.RFC3339Nano), Detail: "没做完"})
+	s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: now.Add(time.Second).UTC().Format(time.RFC3339Nano), Detail: "没做完"})
 	if g, ok := pending(reportID); !ok || !g.NotBefore.IsZero() {
 		t.Fatalf("the stop did not release the report: %+v", g)
 	}
-	s.relays.mu.Lock()
-	durable, inOutbox := s.relays.st.SupervisePending[reportID]
-	s.relays.mu.Unlock()
+	rs := relayNow(t, s)
+	durable, inOutbox := rs.SupervisePending[reportID]
 	if !inOutbox || !durable.NotBefore.IsZero() {
 		t.Fatalf("the outbox still holds the report: %+v", durable)
 	}

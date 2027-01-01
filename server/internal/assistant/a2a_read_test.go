@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -86,10 +87,10 @@ func TestA2AReadKeepsToTheA2AScope(t *testing.T) {
 		return s.mcpCall(ctx, machine, session, "a2a_read", json.RawMessage(args), false)
 	}
 	for args, want := range map[string]error{
-		`{"machine_id":"mac","session_id":"caller-0001"}`:    errA2AInvalid,       // itself
-		`{"machine_id":"box"}`:                               errA2AInvalid,       // no session
-		`{"machine_id":"far","session_id":"far-0001"}`:       errA2AUnavailable,   // a computer outside the scope
-		`{"machine_id":"box","session_id":"assistant-0001"}`: errA2AReadAssistant, // listed by a2a_sessions, private to owner
+		`{"machine_id":"mac","session_id":"caller-0001"}`:    a2ahop.ErrA2AInvalid,     // itself
+		`{"machine_id":"box"}`:                               a2ahop.ErrA2AInvalid,     // no session
+		`{"machine_id":"far","session_id":"far-0001"}`:       a2ahop.ErrA2AUnavailable, // a computer outside the scope
+		`{"machine_id":"box","session_id":"assistant-0001"}`: errA2AReadAssistant,      // listed by a2a_sessions, private to owner
 		`{"machine_id":"box","session_id":"health-0001"}`:    errA2ANoSession,
 		`{"machine_id":"box","session_id":"archived-0001"}`:  errA2ANoSession,
 		`{"machine_id":"box","session_id":"subagent-0001"}`:  errA2ANoSession,
@@ -100,7 +101,7 @@ func TestA2AReadKeepsToTheA2AScope(t *testing.T) {
 		}
 	}
 	if r := call("far", "far-0001", `{"machine_id":"box","session_id":"runtime.worker-0001"}`); !r.IsError ||
-		resultText(r) != errA2AUnavailable.Error() {
+		resultText(r) != a2ahop.ErrA2AUnavailable.Error() {
 		t.Errorf("a caller outside the scope read: %q", resultText(r))
 	}
 	if n := len(itemReadTurns(h)); n != 0 {
@@ -111,7 +112,7 @@ func TestA2AReadKeepsToTheA2AScope(t *testing.T) {
 		resultText(r) != "history-0001 · codex on box (idle)\n\nAgent: Done.\n\n" {
 		t.Fatalf("read-only session: %q", resultText(r))
 	}
-	if _, err := s.a2aSession(ctx, s.a2aConfig(ctx), a2aRef{"box", "history-0001"}); err == nil {
+	if _, err := s.a2aHop.A2ASession(ctx, s.a2aHop.A2AConfig(ctx), a2ahop.Ref{"box", "history-0001"}); err == nil {
 		t.Fatal("a read-only session became a send target")
 	}
 }
@@ -169,18 +170,18 @@ func TestA2ASessionsMarksAssistantAndCompletedTaskErrorGuidesFollowUp(t *testing
 
 func TestA2ADiscoverAndReadableAssistantWithoutDB(t *testing.T) {
 	ft := newFleetTest(t)
-	machine, _ := ft.s.fleetMachine("mac")
+	machine, _ := ft.s.fleetMachineByID("mac", false)
 	ft.d.setSessions("mac", []proto.Session{
 		{MachineID: "mac", SessionID: "caller-1", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle},
 		{MachineID: "mac", SessionID: "worker-1", Title: "Worker", Agent: "codex", Status: proto.StatusIdle, State: proto.StateIdle},
-		{MachineID: "mac", SessionID: "assist-1", Title: "Main chat", Cwd: machine.assistantCwd(), Status: proto.StatusIdle, State: proto.StateIdle, Assistant: true},
-		{MachineID: "mac", SessionID: "assist-arch", Title: "Archived chat", Cwd: machine.assistantCwd(), Status: proto.StatusOffline, State: proto.StateOffline, Assistant: true},
+		{MachineID: "mac", SessionID: "assist-1", Title: "Main chat", Cwd: machine.AssistantCwd(), Status: proto.StatusIdle, State: proto.StateIdle, Assistant: true},
+		{MachineID: "mac", SessionID: "assist-arch", Title: "Archived chat", Cwd: machine.AssistantCwd(), Status: proto.StatusOffline, State: proto.StateOffline, Assistant: true},
 	})
-	if _, err := ft.s.setArchived(context.Background(), "mac", "assist-arch", true, "user"); err != nil {
+	if _, err := ft.s.archive().Set(context.Background(), "mac", "assist-arch", true, "user"); err != nil {
 		t.Fatal(err)
 	}
 	cfg := assistantwire.A2AConfig{Machines: []string{"mac"}}
-	gotRaw, err := json.Marshal(ft.s.a2aDiscover(context.Background(), cfg, a2aRef{Machine: "mac", Session: "caller-1"}, ""))
+	gotRaw, err := json.Marshal(ft.s.a2aDiscover(context.Background(), cfg, a2ahop.Ref{Machine: "mac", Session: "caller-1"}, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,23 +213,23 @@ func TestA2ADiscoverAndReadableAssistantWithoutDB(t *testing.T) {
 	if !seenA || !seenW {
 		t.Fatalf("missing peers: seenA=%v seenW=%v raw=%s", seenA, seenW, gotRaw)
 	}
-	if _, err := ft.s.a2aReadable(context.Background(), a2aRef{Machine: "mac", Session: "assist-1"}, false); err != errA2AReadAssistant {
+	if _, err := ft.s.a2aReadable(context.Background(), a2ahop.Ref{Machine: "mac", Session: "assist-1"}, false); err != errA2AReadAssistant {
 		t.Fatalf("a2aReadable(assist-1) err = %v, want %v", err, errA2AReadAssistant)
 	}
-	if _, err := ft.s.a2aReadable(context.Background(), a2aRef{Machine: "mac", Session: "assist-arch"}, false); err != errA2ANoSession {
+	if _, err := ft.s.a2aReadable(context.Background(), a2ahop.Ref{Machine: "mac", Session: "assist-arch"}, false); err != errA2ANoSession {
 		t.Fatalf("a2aReadable(assist-arch) err = %v, want %v", err, errA2ANoSession)
 	}
-	if _, err := ft.s.a2aReadable(context.Background(), a2aRef{Machine: "mac", Session: "worker-1"}, false); err != nil {
+	if _, err := ft.s.a2aReadable(context.Background(), a2ahop.Ref{Machine: "mac", Session: "worker-1"}, false); err != nil {
 		t.Fatalf("a2aReadable(worker-1) err = %v", err)
 	}
 
 	// Continuing a completed task with the same task_id is rejected by design with follow-up guidance.
-	task := &a2aTask{
+	task := &a2ahop.Task{
 		ID:     "task-done",
-		State:  a2aComplete,
-		Events: []a2aEvent{{ID: "m1", Kind: "message", Text: "hi", State: a2aSubmitted}},
+		State:  a2ahop.Complete,
+		Events: []a2ahop.Event{{ID: "m1", Kind: "message", Text: "hi", State: "submitted"}},
 	}
-	_, err = a2aContinue(task, "m2", "thanks, confirmed")
+	_, err = a2ahop.Continue(task, "m2", "thanks, confirmed")
 	if err == nil {
 		t.Fatal("expected error continuing a completed task")
 	}

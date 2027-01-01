@@ -12,7 +12,7 @@ import type { TaskDetailRow, TaskSummary } from "../features/tasks/types";
 import type { CoreTaskWait } from "./task-wait-wire";
 import type { TodoWait, TodoWaitKind } from "./todo-wait-wire";
 import { sessionKey } from "./child-sessions";
-import { sameManager } from "./manager-choice";
+import { defaultManager, sameManager } from "./manager-choice";
 import type { Todo, TodoAgent } from "./todos";
 import type { Session } from "./types";
 
@@ -53,15 +53,21 @@ export interface WaitingCard {
   task: TaskDetailRow;
 }
 
+/** Composite key for Core Task rows across managers so same-ID tasks on different managers never collide. */
+export function domainTaskKey(task: { id: string; manager?: string }): string {
+  return `${task.manager || defaultManager()}/${task.id}`;
+}
+
 /** The rich rows the cards give, by task: what a detail read gives, less the long parts. `card_version` tells a card on
  *  screen when its own detail is worth another read. */
 export function waitingCardRows(summaries: readonly TaskSummary[], cards: readonly WaitingCard[]): Map<string, Todo> {
-  const byTask = new Map(cards.map((card) => [`${card.manager ?? ""}/${card.id}`, card]));
+  const byTask = new Map(cards.map((card) => [domainTaskKey(card), card]));
   const rows = new Map<string, Todo>();
   for (const summary of summaries) {
-    const card = byTask.get(`${summary.manager ?? ""}/${summary.id}`);
+    const key = domainTaskKey(summary);
+    const card = byTask.get(key);
     const row = card && taskDetailToTodoRow({ ...card.task, manager: summary.manager });
-    if (card && row) rows.set(summary.id, { ...row, card_version: card.version });
+    if (row) rows.set(key, { ...row, card_version: card.version });
   }
   return rows;
 }
@@ -97,11 +103,11 @@ export function strictClosedManagerIds(
 
 /**
  * Whether the merged backbone may use the strict `/tasks` domain. The hub publishes `tasks_contracts_v1` only when
- * every manager in the merged roster offers the contract; the assistant profile's `tasks_kernel` is the same signal on
- * the default-manager path. Unit tests and N-1 hubs that advertise neither stay on the legacy `/todos` transport.
+ * every manager in the merged roster offers the contract. Unit tests and older hubs that do not advertise it stay on
+ * the legacy `/todos` transport.
  */
-export function taskDomainBackboneEnabled(features: readonly string[] | undefined, tasksKernel: boolean | undefined): boolean {
-  return Boolean(features?.includes(TASK_CONTRACTS_FEATURE) || tasksKernel === true);
+export function taskDomainBackboneEnabled(features: readonly string[] | undefined): boolean {
+  return Boolean(features?.includes(TASK_CONTRACTS_FEATURE));
 }
 
 /** Whether a module is advertised in the merged hello feature list. */
@@ -176,6 +182,7 @@ export function taskSummaryToTodo(summary: TaskSummary): Todo {
   const reviewing = summary.phase === "working" && summary.working?.reason === "reviewing";
   return {
     ...coreRow(summary),
+    core_summary: true,
     ...(origin ? { origin } : {}),
     ...(reviewing ? { supervision: { supervisor: supervisor || direction, state: "pending_review" as const } } : {}),
     ...(summary.phase === "pending_review" ? narrowWaitingFallback(summary) : {}),
@@ -186,6 +193,10 @@ export function taskSummaryToTodo(summary: TaskSummary): Todo {
 /** Agents lists withLinkedAgents made, so the next session list redoes them and Agents a manager sent (a detail read)
  *  are never touched. A row copied with a spread keeps the same list, and stays this module's to redo. */
 const linkedAgents = new WeakSet<readonly TodoAgent[]>();
+
+/** Whether `agents` is a client-side session projection synthesized by `withLinkedAgents` rather than server truth. */
+export const isLinkedAgentsProjection = (agents: readonly TodoAgent[] | undefined): boolean =>
+  Boolean(agents && linkedAgents.has(agents));
 
 type LinkSession = Pick<Session, "machine_id" | "session_id" | "manager" | "todo" | "completed_todo" | "deleted" | "started_at" | "title" | "cwd" | "agent">;
 
@@ -311,7 +322,7 @@ export function enrichDomainTaskRows(
 ): Todo[] {
   return summaries.map((summary) => {
     const base = taskSummaryToTodo(summary);
-    const detail = details.get(summary.id);
+    const detail = details.get(domainTaskKey(summary)) ?? details.get(summary.id);
     if (detail) {
       const effectiveDirection = detail.effective_direction_id?.trim() || summary.effective_direction_id?.trim();
       const origin = detail.origin?.trim() || summary.origin?.trim() || undefined;
@@ -381,38 +392,18 @@ export function personalItemToTodo(item: PersonalItemLike, manager?: string): To
   };
 }
 
-/** Merge domain rows into one de-duplicated Todo list. Core tasks win on an id collision; personal rows append. */
+/** Merge domain rows into one de-duplicated Todo list. Core tasks win on an id collision (keeping same-id Core tasks
+ *  owned by different managers distinct); personal rows append. */
 export function mergeDomainTodoRows(taskRows: readonly Todo[], personalRows: readonly Todo[]): Todo[] {
   const seen = new Set<string>();
   const merged: Todo[] = [];
   for (const row of [...taskRows, ...personalRows]) {
-    if (!row?.id || seen.has(row.id)) continue;
-    seen.add(row.id);
+    const key = row?.id && (isPersonalDomainRow(row) ? row.id : domainTaskKey(row));
+    if (!key || seen.has(key)) continue;
+    seen.add(key).add(row.id);
     merged.push(row);
   }
   return merged;
-}
-
-/**
- * Personal scheduling fields that belong to the Personal To-dos module and must never be forwarded as-is to the Core
- * `PATCH /tasks/{id}` wire. Core owns the instant `due_at` scalar; day-level `due_date` and `remind_at` are the
- * personal domain's schedule projection. The legacy merged `/todos/{id}` handler accepts both, which is why the
- * partition is applied only on the strict domain path.
- */
-export const PERSONAL_SCHEDULE_PATCH_KEYS = ["due_date", "remind_at"] as const;
-
-/** A patch shaped like the wide `TodoPatch` (structural to avoid importing the circular todos module). */
-export type DomainTodoPatch = Record<string, unknown>;
-
-/** Split a wide Todo patch into the Core-safe subset and the personal-schedule subset. */
-export function splitTodoPatchByDomain(patch: DomainTodoPatch): { core: DomainTodoPatch; personal: DomainTodoPatch } {
-  const core: DomainTodoPatch = {};
-  const personal: DomainTodoPatch = {};
-  for (const [key, value] of Object.entries(patch)) {
-    if ((PERSONAL_SCHEDULE_PATCH_KEYS as readonly string[]).includes(key)) personal[key] = value;
-    else core[key] = value;
-  }
-  return { core, personal };
 }
 
 /** Whether a loaded cache row belongs to the Personal domain (explicit classification or human audience). */

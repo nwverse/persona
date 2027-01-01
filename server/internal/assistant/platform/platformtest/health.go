@@ -1,10 +1,13 @@
 package platformtest
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
-	"slices"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -12,272 +15,211 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/healthhost"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// HealthLayer is a deterministic healthhost.Layer double: it records the core's calls and returns canned results
-// or failures, so the core's seams can be tested without a database or the compiled-in module. It runs in every build,
-// persona_core_only included, where the real module is absent.
-type HealthLayer struct {
-	ItemIDs    []string
-	ItemsErr   error
-	ItemsCalls int
-	ReceiveErr error
-	Received   []assistantwire.StrengthWorkout
-	Report     assistantwire.StrengthReportPrompt
-	ReportOK   bool
-	ReportErr  error
-	ReportIDs  []string
+// ClaimedHealthProvider is a deterministic healthhost.ProviderSource + ExtensionTools test double
+// representing a verified, enabled, active claimed official Health extension installation.
+type ClaimedHealthProvider struct {
+	Status *healthhost.ProviderStatus
 }
 
-func (f *HealthLayer) Items(context.Context) ([]string, error) {
-	f.ItemsCalls++
-	return f.ItemIDs, f.ItemsErr
+func (p ClaimedHealthProvider) ModuleProviderStatus(context.Context) (healthhost.ProviderStatus, error) {
+	if p.Status != nil {
+		return *p.Status, nil
+	}
+	return healthhost.ProviderStatus{
+		Authority: healthhost.AuthorityClaimed,
+		Epoch:     1,
+		Matched:   true,
+		Enabled:   true,
+		Active:    true,
+		Provider: &healthhost.Provider{
+			Extension:              healthhost.ProviderID,
+			StorageKey:             "test-health-storage",
+			SpaceID:                "test-health-space",
+			InstallationGeneration: 1,
+		},
+	}, nil
 }
 
-func (f *HealthLayer) CardAction(context.Context, healthhost.CardAction) (healthhost.CardResult, error) {
-	return healthhost.CardResult{}, nil
+func (ClaimedHealthProvider) ConnectorTool(string) bool { return false }
+func (ClaimedHealthProvider) AgentTools(context.Context, bool) ([]proto.Tool, []proto.Tool) {
+	return nil, nil
 }
-
-func (f *HealthLayer) WorkoutReceived(_ context.Context, w assistantwire.StrengthWorkout) error {
-	f.Received = append(f.Received, w)
-	return f.ReceiveErr
-}
-
-func (f *HealthLayer) WorkoutReport(_ context.Context, id, _ string) (assistantwire.StrengthReportPrompt, bool, error) {
-	f.ReportIDs = append(f.ReportIDs, id)
-	return f.Report, f.ReportOK, f.ReportErr
-}
-
-func (f *HealthLayer) StrengthAtlasChanged(context.Context) {}
-
-func (f *HealthLayer) Routes(func(string, http.HandlerFunc)) {}
-
-func (f *HealthLayer) Tool(context.Context, healthhost.ToolCall) (string, error) { return "", nil }
-
-func (f *HealthLayer) ReminderLoop(context.Context) {}
-
-func (f *HealthLayer) OfflineCacheFallback(context.Context, assistantwire.HealthOfflineFallbackRequest) (proto.ToolResult, bool) {
+func (ClaimedHealthProvider) CallTool(context.Context, string, string, string, json.RawMessage, bool) (proto.ToolResult, bool) {
 	return proto.ToolResult{}, false
 }
+func (ClaimedHealthProvider) ToolAccess(string) (bool, bool) { return false, false }
+func (ClaimedHealthProvider) AssistantSummary(context.Context, string, string) (string, bool) {
+	return "", false
+}
+func (ClaimedHealthProvider) AssistantLark(context.Context) (proto.AssistantLark, error) {
+	return proto.AssistantLark{}, nil
+}
+func (ClaimedHealthProvider) AnswerComputerElicit(context.Context, string, json.RawMessage) (map[string]any, error) {
+	return nil, nil
+}
+func (ClaimedHealthProvider) RecordNodeSent(context.Context, string, json.RawMessage) (any, error) {
+	return nil, nil
+}
+func (ClaimedHealthProvider) MailAttachment(context.Context, proto.MailAttachmentRequest) (proto.MailAttachment, error) {
+	return proto.MailAttachment{}, nil
+}
 
-func (f *HealthLayer) CredentialRevoked(context.Context, string) {}
+// ClaimedHealthCompatExt extends ClaimedHealthProvider with an in-memory healthhost.CompatTransport
+// handling workout uploads and workout report lookup.
+type ClaimedHealthCompatExt struct {
+	ClaimedHealthProvider
+	mu            sync.Mutex
+	workouts      map[string]bool
+	WorkoutReport func(id, lang string) (string, string, bool)
+	ensureTask    EnsureWorkoutTask
+}
 
-var _ healthhost.Layer = (*HealthLayer)(nil)
+// EnsureWorkoutTask is the host's answer to host.health.workout.task (workouts.EnsureClaimedTask).
+type EnsureWorkoutTask func(ctx context.Context, taskID, workoutID, title, activity, report string) (string, bool, error)
 
-// NeedsHealthModule skips t when the build has no Health module (persona_without_health, persona_core_only).
-func NeedsHealthModule(t testing.TB) {
+// WorkoutUpload is a phone's workout report as the tests send it.
+type WorkoutUpload struct {
+	ID        string    `json:"id"`
+	Title     string    `json:"title"`
+	Activity  string    `json:"activity"`
+	Start     time.Time `json:"start"`
+	End       time.Time `json:"end"`
+	EnabledAt time.Time `json:"enabled_at"`
+	Duration  float64   `json:"duration"`
+}
+
+// UploadWorkout sends v to the manager's upload route with full access; the manager must accept it.
+func UploadWorkout(t testing.TB, manager http.Handler, v WorkoutUpload) {
 	t.Helper()
-	if !healthhost.InBuild(moduleswitch.Set{}) {
-		t.Skip("the Health module is not in this build (persona_without_health, persona_core_only)")
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/health/workouts", bytes.NewReader(raw))
+	r.Header.Set(assistantwire.RoleHeader, "full")
+	w := httptest.NewRecorder()
+	manager.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("workout upload: %d %s", w.Code, w.Body)
 	}
 }
 
-// HealthIntakeRows keeps intake entries in memory (the module's tests keep the same one, with the Postgres store's
-// commit ordering tested there on the real SQL).
-type HealthIntakeRows struct {
-	intakeMu   sync.Mutex
-	rows       map[string]db.HealthIntakeRow
-	seq        int64
-	FailWrites bool
-}
-
-func (m *HealthIntakeRows) HealthIntakeAdd(_ context.Context, v db.HealthIntakeRow) (db.HealthIntakeRow, bool, error) {
-	m.intakeMu.Lock()
-	defer m.intakeMu.Unlock()
-	if m.FailWrites {
-		return v, false, errors.New("synthetic storage failure")
+// acceptWorkout keeps an upload's receipt once the host has its task, as the extension does.
+func (e *ClaimedHealthCompatExt) acceptWorkout(w http.ResponseWriter, r *http.Request) {
+	raw, _ := io.ReadAll(r.Body)
+	var report struct{ ID, Title, Activity string }
+	if json.Unmarshal(raw, &report) != nil || report.ID == "" {
+		http.Error(w, `{"code":"bad_request"}`, http.StatusBadRequest)
+		return
 	}
-	if old, ok := m.rows[v.ID]; ok {
-		return old, false, nil
-	}
-	if m.rows == nil {
-		m.rows = map[string]db.HealthIntakeRow{}
-	}
-	m.seq++
-	v.Seq, v.CreatedAt = m.seq, time.Now().UTC()
-	m.rows[v.ID] = v
-	return v, true, nil
-}
-
-func (m *HealthIntakeRows) HealthIntakeUndo(_ context.Context, id string) (*db.HealthIntakeRow, bool, error) {
-	m.intakeMu.Lock()
-	defer m.intakeMu.Unlock()
-	if m.FailWrites {
-		return nil, false, errors.New("synthetic storage failure")
-	}
-	v, ok := m.rows[id]
-	if !ok {
-		return nil, false, nil
-	}
-	changed := v.DeletedAt == nil
-	if changed {
-		m.seq++
-		now := time.Now().UTC()
-		v.DeletedAt, v.Seq = &now, m.seq
-		m.rows[id] = v
-	}
-	return &v, changed, nil
-}
-
-func (m *HealthIntakeRows) HealthIntakeRange(_ context.Context, from, until time.Time) ([]db.HealthIntakeRow, error) {
-	m.intakeMu.Lock()
-	defer m.intakeMu.Unlock()
-	if m.FailWrites {
-		return nil, errors.New("synthetic storage failure")
-	}
-	out := []db.HealthIntakeRow{}
-	for _, v := range m.rows {
-		if v.DeletedAt == nil && !v.At.Before(from) && v.At.Before(until) {
-			out = append(out, v)
-		}
-	}
-	slices.SortFunc(out, func(a, b db.HealthIntakeRow) int { return b.At.Compare(a.At) })
-	return out, nil
-}
-
-func (m *HealthIntakeRows) HealthIntakeChanges(_ context.Context, after int64, limit int) ([]db.HealthIntakeRow, error) {
-	m.intakeMu.Lock()
-	defer m.intakeMu.Unlock()
-	if m.FailWrites {
-		return nil, errors.New("synthetic storage failure")
-	}
-	out := []db.HealthIntakeRow{}
-	for _, v := range m.rows {
-		if v.Seq > after {
-			out = append(out, v)
-		}
-	}
-	slices.SortFunc(out, func(a, b db.HealthIntakeRow) int { return int(a.Seq - b.Seq) })
-	return out[:min(limit, len(out))], nil
-}
-
-var _ healthhost.IntakeStore = (*HealthIntakeRows)(nil)
-
-// HealthTellReceipts keeps background health messages and their delivery state in memory.
-type HealthTellReceipts struct {
-	Mu             sync.Mutex
-	Rows           []db.HealthTell
-	FailWrites     bool
-	ResultFailures int
-	FailTarget     bool
-}
-
-func (st *HealthTellReceipts) InsertHealthTell(_ context.Context, r db.HealthTell) (db.HealthTell, bool, error) {
-	st.Mu.Lock()
-	defer st.Mu.Unlock()
-	if st.FailWrites {
-		return r, false, errors.New("synthetic storage failure")
-	}
-	for _, old := range st.Rows {
-		if old.ClientID == r.ClientID {
-			return old, false, nil
-		}
-	}
-	r.CreatedAt, r.UpdatedAt, r.Status, r.Source = time.Now(), time.Now(), assistantwire.HealthTellReceived, "shortcut"
-	st.Rows = append(st.Rows, r)
-	return r, true, nil
-}
-
-func (st *HealthTellReceipts) HealthTellsPending(_ context.Context, limit int) ([]db.HealthTell, error) {
-	st.Mu.Lock()
-	defer st.Mu.Unlock()
-	var out []db.HealthTell
-	for _, r := range st.Rows {
-		if r.Status == assistantwire.HealthTellReceived {
-			out = append(out, r)
-		}
-	}
-	slices.SortFunc(out, func(a, b db.HealthTell) int {
-		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
-			return c
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
-	return out[:min(len(out), limit)], nil
-}
-
-func (st *HealthTellReceipts) ReserveHealthTellTarget(_ context.Context, id, machine, session string) (db.HealthTell, error) {
-	st.Mu.Lock()
-	defer st.Mu.Unlock()
-	if st.FailTarget {
-		return db.HealthTell{}, errors.New("synthetic target write failure")
-	}
-	for i := range st.Rows {
-		r := &st.Rows[i]
-		if r.ID == id {
-			if r.MachineID == "" && r.SessionID == "" && r.NewSessionID == "" && r.Status == assistantwire.HealthTellReceived {
-				r.MachineID, r.SessionID = machine, session
-			}
-			return *r, nil
-		}
-	}
-	return db.HealthTell{}, errors.New("missing row")
-}
-
-func (st *HealthTellReceipts) ReserveHealthTellSession(_ context.Context, id, sid string) (string, error) {
-	st.Mu.Lock()
-	defer st.Mu.Unlock()
-	for i := range st.Rows {
-		r := &st.Rows[i]
-		if r.ID == id {
-			if r.NewSessionID == "" && r.Status == assistantwire.HealthTellReceived {
-				r.NewSessionID = sid
-				r.MachineID, r.SessionID, r.UpdatedAt = "", "", time.Now()
-			}
-			return r.NewSessionID, nil
-		}
-	}
-	return "", errors.New("missing row")
-}
-
-func (st *HealthTellReceipts) SetHealthTellResult(_ context.Context, id, status, machine, session, errText string, tried bool) (bool, error) {
-	st.Mu.Lock()
-	defer st.Mu.Unlock()
-	if st.ResultFailures > 0 {
-		st.ResultFailures--
-		return false, errors.New("synthetic result write failure")
-	}
-	for i := range st.Rows {
-		r := &st.Rows[i]
-		if r.ID == id && r.Status == assistantwire.HealthTellReceived {
-			r.Status, r.Error, r.UpdatedAt = status, errText, time.Now()
-			if tried {
-				r.Attempts++
-			}
-			if status == assistantwire.HealthTellDelivered {
-				r.Text = ""
-				r.MachineID, r.SessionID = machine, session
-			}
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func (st *HealthTellReceipts) Row(t *testing.T, id string) db.HealthTell {
-	t.Helper()
-	st.Mu.Lock()
-	defer st.Mu.Unlock()
-	for _, r := range st.Rows {
-		if r.ID == id {
-			return r
-		}
-	}
-	t.Fatalf("missing %s", id)
-	return db.HealthTell{}
-}
-
-// SetUpdatedAt lets retry tests move a receipt's clock without waiting.
-func (st *HealthTellReceipts) SetUpdatedAt(id string, at time.Time) {
-	st.Mu.Lock()
-	defer st.Mu.Unlock()
-	for i := range st.Rows {
-		if st.Rows[i].ID == id {
-			st.Rows[i].UpdatedAt = at
+	id := strings.ToLower(report.ID)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.workouts[id] {
+		if _, _, err := e.ensureTask(r.Context(), "workout-"+id, id, report.Title, report.Activity, string(raw)); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
+		e.workouts[id] = true
 	}
+	_, _ = w.Write([]byte(`{"accepted":true}`))
+}
+
+func NewClaimedHealthCompatExt(ensure EnsureWorkoutTask) *ClaimedHealthCompatExt {
+	return &ClaimedHealthCompatExt{workouts: map[string]bool{}, ensureTask: ensure}
+}
+
+// ExtensionDataSnapshot is a release that asks the host for a workout's task itself, as acceptWorkout does.
+func (*ClaimedHealthCompatExt) ExtensionDataSnapshot(context.Context, string, string, bool) (*extwire.ExtensionDataSnapshot, error) {
+	return &extwire.ExtensionDataSnapshot{Version: "0.1.22"}, nil
+}
+
+func (e *ClaimedHealthCompatExt) ServeInternalHTTP(w http.ResponseWriter, r *http.Request, _, path string, _ http.Header) error {
+	switch {
+	case r.Method == http.MethodPost && path == "/__health_compat/v1/assistant/health/workouts":
+		e.acceptWorkout(w, r)
+		return nil
+	case r.Method == http.MethodPost && path == "/__health_compat/v1/workouts/report":
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			WorkoutID string `json:"workout_id"`
+			Locale    string `json:"locale"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if e.WorkoutReport != nil {
+			if prompt, startDay, ok := e.WorkoutReport(req.WorkoutID, req.Locale); ok {
+				_ = json.NewEncoder(w).Encode(map[string]any{"found": true, "prompt": prompt, "start_day": startDay})
+				return nil
+			}
+		}
+		_, _ = w.Write([]byte(`{"found":false}`))
+		return nil
+	case r.Method == http.MethodPost && (path == "/__health_compat/v1/tools/intake" || path == "/__health_compat/v1/tools/strength"):
+		var req struct {
+			Action string `json:"action"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Action) == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"code":"invalid_params","error":"missing tool action"}`))
+			return nil
+		}
+		fallthrough
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+		return nil
+	}
+}
+
+var _ healthhost.CompatTransport = (*ClaimedHealthCompatExt)(nil)
+
+// SendReceipts is the manager's send ledger (db/sent.go) in memory: one receipt per id, its target fixed by the claim.
+type SendReceipts struct {
+	mu   sync.Mutex
+	rows map[string]db.SendReceipt
+	// LoseSettles makes that many settles fail, as a process that stops before recording how a send ended.
+	LoseSettles int
+}
+
+func (r *SendReceipts) ClaimSend(_ context.Context, id, machine, session string) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if kept, ok := r.rows[id]; ok {
+		return kept.State, nil
+	}
+	if r.rows == nil {
+		r.rows = map[string]db.SendReceipt{}
+	}
+	r.rows[id] = db.SendReceipt{MachineID: machine, SessionID: session, State: db.SendStateSending, ClaimedAt: time.Now()}
+	return "", nil
+}
+
+func (r *SendReceipts) SettleSend(_ context.Context, id, state string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.LoseSettles > 0 {
+		r.LoseSettles--
+		return errors.New("synthetic settle failure")
+	}
+	if state == "" {
+		delete(r.rows, id)
+	} else if kept, ok := r.rows[id]; ok {
+		kept.State = state
+		r.rows[id] = kept
+	}
+	return nil
+}
+
+func (r *SendReceipts) ReadSendReceipt(_ context.Context, id string) (db.SendReceipt, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	kept, ok := r.rows[id]
+	return kept, ok, nil
 }

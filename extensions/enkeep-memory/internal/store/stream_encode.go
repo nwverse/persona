@@ -590,6 +590,9 @@ func encodeStateTail(e *streamEncoder, comma *bool, s *State) error {
 	if err := writeSliceField(e, comma, "tombstones", s.Tombstones, true); err != nil {
 		return err
 	}
+	if err := writeSliceField(e, comma, "wrong_lineages", s.WrongLineages, true); err != nil {
+		return err
+	}
 	if err := writeMapField(e, comma, "types", s.Types, true); err != nil {
 		return err
 	}
@@ -662,10 +665,10 @@ func encodeStateTail(e *streamEncoder, comma *bool, s *State) error {
 	if err := writeMapField(e, comma, "authoritative_read_epochs", s.AuthoritativeReadEpochs, true); err != nil {
 		return err
 	}
-	if err := writeIntField(e, comma, "session_backfill_version", s.SessionBackfillVersion, true); err != nil {
+	if err := writeIntField(e, comma, "provenance_cache_version", s.ProvenanceCacheVersion, true); err != nil {
 		return err
 	}
-	return writeIntField(e, comma, "provenance_cache_version", s.ProvenanceCacheVersion, true)
+	return writeIntField(e, comma, "domain_relabel_version", s.DomainRelabelVersion, true)
 }
 
 // encodeItemsMapStreaming streams a v3 Items map into bw element-by-element without allocating a full JSON buffer.

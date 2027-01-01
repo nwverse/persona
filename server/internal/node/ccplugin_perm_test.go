@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -107,7 +108,7 @@ func TestCCPluginServesManualClaudePanes(t *testing.T) {
 				if len(refs) != 1 {
 					t.Fatalf("pane refs = %v", refs)
 				}
-				n.hostAgents = map[string][]host.Agent{tc.kind: {{Agent: "claude", PaneID: refs[0]}}}
+				seedHostAnswer(n, tc.kind, 1, []host.Agent{{Agent: "claude", PaneID: refs[0]}}, nil)
 				if n.outsideSource(c) != "" {
 					t.Fatal("fixture must belong to an engine pane")
 				}
@@ -153,7 +154,7 @@ func TestCCPluginServesSessionGuards(t *testing.T) {
 			t.Fatalf("eligible kind %q was refused", kind)
 		}
 	}
-	n.processes.Register(sidA, "", &assistantProc{id: sidA})
+	n.processes.Register(sidA, "", testProc(agentexec.ProcessStart{ID: sidA}))
 	if c := (claudeProc{SessionID: sidA, Kind: "interactive"}); n.ccPluginServes(c) || n.ccPluginServesPermissions(c) {
 		t.Fatal("Assistant admitted by the manual-session fallback")
 	}
@@ -536,8 +537,8 @@ func TestCCPluginPermissionLongPollRenewalAndDecisions(t *testing.T) {
 		t.Fatalf("decided poll: %d %v", status, out)
 	}
 	dec, _ := out["decision"].(map[string]any)
-	if dec["behavior"] != "allow" {
-		t.Fatalf("decision: %v", dec)
+	if dec["behavior"] != "allow" || dec["updatedInput"] != nil {
+		t.Fatalf("ordinary plugin allow with Always = %v, want allow without updatedInput", dec)
 	}
 	perms, _ := dec["updatedPermissions"].([]any)
 	if len(perms) != 1 {
@@ -556,8 +557,8 @@ func TestCCPluginPermissionLongPollRenewalAndDecisions(t *testing.T) {
 		"tool_input": map[string]any{"command": "echo other"},
 		"wait_ms":    500,
 	})
-	if status != http.StatusOK || out["action"] != "decide" {
-		t.Fatalf("same req_id on sidB collided: %d %v", status, out)
+	if decB, _ := out["decision"].(map[string]any); status != http.StatusOK || out["action"] != "decide" || decB["behavior"] != "allow" || decB["updatedInput"] != nil {
+		t.Fatalf("same req_id on sidB collided or echoed updatedInput: %d %v", status, out)
 	}
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "waiting", inbox, nil)
 
@@ -658,7 +659,7 @@ func TestCCPluginPermissionLongPollRenewalAndDecisions(t *testing.T) {
 	dec, _ = out["decision"].(map[string]any)
 	planPerms, _ := dec["updatedPermissions"].([]any)
 	firstPerm, _ := planPerms[0].(map[string]any)
-	if status != http.StatusOK || out["action"] != "decide" || dec["behavior"] != "allow" || firstPerm["type"] != "setMode" || firstPerm["mode"] != "acceptEdits" {
+	if planUpdated, _ := dec["updatedInput"].(map[string]any); status != http.StatusOK || out["action"] != "decide" || dec["behavior"] != "allow" || planUpdated["plan"] != "Step 1" || firstPerm["type"] != "setMode" || firstPerm["mode"] != "acceptEdits" {
 		t.Fatalf("plan approve result: %d %v", status, out)
 	}
 

@@ -8,6 +8,7 @@
   "fork_failed": "分岐できませんでした：{error}",
   "session_unavailable": "この会話は現在利用できません。しばらくしてからもう一度試すか、新しいチャットを始めてください",
   "not_delivered": "届きませんでした：{error}",
+  "escape_again": "もう一度 Esc を押すと返信を停止します",
   "interrupted": "中断しました",
   "interrupt_failed": "中断できませんでした：{error}",
   "send_now_failed": "今すぐ送信できませんでした：{error}",
@@ -40,11 +41,8 @@
   "clear_and_send": "クリアして送信",
   "clear_session_confirm_title": "コンテキストをクリアしますか？",
   "draft_detail": "メッセージが混ざらないよう、何も入力していません。",
-  "draft_multiline": "複数行あるため、コンピューターで対応してください。",
+  "draft_on_computer": "メッセージが混ざらないよう、何も入力していません。この内容はここからクリアできないため、コンピューターで対応してください。",
   "open_in_lark": "Larkで開く",
-  "muted": "通知をミュートしました",
-  "unmuted": "通知を再開しました",
-  "change_failed": "変更できませんでした：{error}",
   "attached": "ライブ接続しました",
   "attach_failed": "ライブ接続できませんでした：{error}",
   "todo_label": "ToDo：{title}",
@@ -54,6 +52,7 @@
   "relink_todo": "別のToDoに移す…",
   "link_todo": "ToDoにリンク…",
   "attach": "ライブ接続",
+  "extension_panels": "拡張機能のパネル",
   "files": "ファイル",
   "workspace": "ワークスペース",
   "review_changes": "変更をレビュー",
@@ -145,5 +144,7 @@
   "screen": "画面",
   "share_button": "共有",
   "locate_in_sidebar": "サイドバーで現在の会話を表示",
-  "updating": "更新中…"
+  "updating": "更新中…",
+  "server_slow_retrying": "サーバーの応答が遅いため再試行中…",
+  "sign_in_expired_action": "再度サインイン"
 }

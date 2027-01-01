@@ -22,7 +22,7 @@ import { PHONE, useMedia } from "../lib/viewport";
 import { Button, cx, IconButton, Spinner, useNow } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { StatusMark } from "../ui/StatusMark";
-import { Empty } from "./assistant/parts";
+import { Empty } from "./assistant/empty";
 import { t } from "../i18n";
 import {
   AGENTS_HISTORY_COMPARE_RUNS,
@@ -260,7 +260,7 @@ export function CompareRunsView({
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         {/* host-protected sidebar toggle */}
         <IconButton icon="sidebar" label={t("assistant-history.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
-        <h1 className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{t("compare-runs.title")}</h1>
+        <h1 className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink">{t("compare-runs.title")}</h1>
         {group && onRefresh && showRefresh && (
           <span data-ui-placement={AGENTS_HISTORY_REFRESH} className="inline-flex shrink-0 items-center">
             {/* projected core/agents.history-refresh button */}

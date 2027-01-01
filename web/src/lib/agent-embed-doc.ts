@@ -215,6 +215,25 @@ window.addEventListener("message",function(e){
   if(!m||m.__personaAgentEmbed!==true||m.nonce!==CFG.nonce)return;
   if(m.kind==="theme")applyTheme(m.dark,m.vars);
 });
+D.addEventListener("click",function(e){
+  if(e.defaultPrevented)return;
+  var t=e.target;
+  if(!t||typeof t.closest!=="function")return;
+  var label=t.closest("label");
+  if(!label)return;
+  var nested=t.closest("a,button,input,select,textarea");
+  if(nested&&nested!==label)return;
+  var ctrl=label.control;
+  if(!ctrl){
+    var forId=label.getAttribute("for");
+    if(forId)ctrl=D.getElementById(forId);
+  }
+  if(ctrl&&!ctrl.disabled&&typeof ctrl.focus==="function"){
+    try{ctrl.focus(e.detail>0?{preventScroll:true,focusVisible:false}:{preventScroll:true});}catch(err){
+      try{ctrl.focus({preventScroll:true});}catch(err2){}
+    }
+  }
+},true);
 var lastH=-1;
 var rafId=0;
 function measure(){
@@ -401,4 +420,129 @@ export function clampAgentEmbedHeight(measuredHeight: number, narrowViewport: bo
   const max = narrowViewport ? AGENT_EMBED_MAX_HEIGHT_NARROW : AGENT_EMBED_MAX_HEIGHT_WIDE;
   if (!Number.isFinite(measuredHeight) || measuredHeight <= 0) return AGENT_EMBED_MIN_HEIGHT;
   return Math.max(AGENT_EMBED_MIN_HEIGHT, Math.min(Math.ceil(measuredHeight), max));
+}
+
+export interface AgentEmbedResizeState {
+  settled: boolean;
+  renderedHeight: number;
+  pendingShrink: number | null;
+}
+
+export interface AgentEmbedResizeInput {
+  rawHeight: number;
+  narrowViewport: boolean;
+  visible: boolean;
+  scrollable: boolean;
+  belowSpace: number;
+}
+
+export interface AgentEmbedResizeTransition {
+  state: AgentEmbedResizeState;
+  changed: boolean;
+  dispatchAnchor: boolean;
+  captureAnchor: boolean;
+}
+
+/**
+ * Pure state-transition kernel for AgentEmbed height updates (initial settle, off-screen bypass,
+ * deferred bottom-edge shrink, and visible scroll-anchor emission).
+ */
+export function stepAgentEmbedResize(
+  prev: AgentEmbedResizeState,
+  input: AgentEmbedResizeInput,
+): AgentEmbedResizeTransition {
+  const targetH = Math.max(AGENT_EMBED_MIN_HEIGHT, clampAgentEmbedHeight(input.rawHeight, input.narrowViewport));
+  if (!prev.settled) {
+    return {
+      state: { settled: true, renderedHeight: targetH, pendingShrink: null },
+      changed: true,
+      dispatchAnchor: false,
+      captureAnchor: false,
+    };
+  }
+  const currH = prev.renderedHeight;
+  if (targetH === currH) {
+    return {
+      state: { settled: true, renderedHeight: currH, pendingShrink: null },
+      changed: false,
+      dispatchAnchor: false,
+      captureAnchor: false,
+    };
+  }
+  if (!input.visible) {
+    return {
+      state: { settled: true, renderedHeight: targetH, pendingShrink: null },
+      changed: true,
+      dispatchAnchor: false,
+      captureAnchor: false,
+    };
+  }
+  let appliedH = targetH;
+  let pendingShrink: number | null = null;
+  if (targetH < currH && input.scrollable) {
+    const maxShrink = Math.floor(Math.max(0, input.belowSpace));
+    if (currH - targetH > maxShrink) {
+      appliedH = Math.max(targetH, currH - maxShrink);
+      pendingShrink = targetH;
+    }
+  }
+  if (appliedH === currH) {
+    return {
+      state: { settled: true, renderedHeight: currH, pendingShrink },
+      changed: false,
+      dispatchAnchor: false,
+      captureAnchor: false,
+    };
+  }
+  return {
+    state: { settled: true, renderedHeight: appliedH, pendingShrink },
+    changed: true,
+    dispatchAnchor: true,
+    captureAnchor: true,
+  };
+}
+
+/**
+ * Pure transition for releasing a deferred bottom-edge shrink when the user scrolls away from the end
+ * or when the scroll container becomes non-scrollable (`!scrollable`).
+ */
+export function releaseAgentEmbedPendingShrink(
+  prev: AgentEmbedResizeState,
+  input: { visible: boolean; belowSpace: number; scrollable?: boolean },
+): AgentEmbedResizeTransition {
+  const targetH = prev.pendingShrink;
+  if (targetH === null) {
+    return { state: prev, changed: false, dispatchAnchor: false, captureAnchor: false };
+  }
+  const currH = prev.renderedHeight;
+  if (targetH >= currH) {
+    return {
+      state: { ...prev, pendingShrink: null },
+      changed: false,
+      dispatchAnchor: false,
+      captureAnchor: false,
+    };
+  }
+  if (input.scrollable === false) {
+    return {
+      state: { settled: prev.settled, renderedHeight: targetH, pendingShrink: null },
+      changed: true,
+      dispatchAnchor: false,
+      captureAnchor: false,
+    };
+  }
+  const maxShrink = Math.floor(Math.max(0, input.belowSpace));
+  if (maxShrink <= 0) {
+    return { state: prev, changed: false, dispatchAnchor: false, captureAnchor: false };
+  }
+  const appliedH = Math.max(targetH, currH - maxShrink);
+  const nextPending = appliedH === targetH ? null : targetH;
+  return {
+    state: { settled: prev.settled, renderedHeight: appliedH, pendingShrink: nextPending },
+    changed: appliedH !== currH,
+    // Scroll-driven shrink release must not emit `persona:html-card-resize`, so it never
+    // cancels an active message-navigation glide or landing in ChatView (mirrors HtmlCard).
+    dispatchAnchor: false,
+    captureAnchor: appliedH !== currH && input.visible,
+  };
 }

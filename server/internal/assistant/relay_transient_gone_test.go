@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"strings"
 	"testing"
@@ -32,13 +33,13 @@ func TestDrainRelaysDefersTransientGoneForLogicalPlaceholderAndDeliversWhenListe
 	f.setSessions("server", main, placeholder)
 
 	id, done := s.handovers.For("conv1", "lead1", "Lead", "conv1", "m1")
-	s.queueRelay("lead1", relayMsg{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "take this task", At: time.Now().UTC(), Handover: id})
+	s.queueRelay("lead1", relay.Message{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "take this task", At: time.Now().UTC(), Handover: id})
 	done()
 
 	// Simulate an older node returning transient "is gone" while the logical target is still a placeholder.
 	refuseSendsTo(f, "lead1", errors.New("conversation lead1 is gone"))
 	drainSettled(t, s, placeholder)
-	if got := s.queuedFor("lead1"); got != 1 {
+	if got := s.relays.QueueCount("lead1"); got != 1 {
 		t.Fatalf("after first transient gone on placeholder: queued = %d, want 1", got)
 	}
 	if got := handoverState(s, id); got != relayfold.HandoverQueued {
@@ -55,7 +56,7 @@ func TestDrainRelaysDefersTransientGoneForLogicalPlaceholderAndDeliversWhenListe
 	f.mu.Unlock()
 	f.setSessions("server", main, physical)
 	drainSettled(t, s, physical)
-	if got := s.queuedFor("lead1"); got != 0 {
+	if got := s.relays.QueueCount("lead1"); got != 0 {
 		t.Fatalf("after physical row listed: queued = %d, want 0", got)
 	}
 	if got := f.sentTo("lead1"); got != 1 {
@@ -83,10 +84,10 @@ func TestDrainRelaysPlaceholderRuntimeAwayDeliversImmediatelyWhenPhysicalRowArri
 	physical := proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	f.setSessions("server", main, placeholder)
 
-	s.queueRelay("lead1", relayMsg{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "deliver on wake", At: time.Now().UTC()})
+	s.queueRelay("lead1", relay.Message{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "deliver on wake", At: time.Now().UTC()})
 	refuseSendsTo(f, "lead1", &rpc.Error{Code: "runtime_away", Message: "Antigravity not connected yet"})
 	drainSettled(t, s, placeholder)
-	if got := s.queuedFor("lead1"); got != 1 {
+	if got := s.relays.QueueCount("lead1"); got != 1 {
 		t.Fatalf("after runtime_away: queued = %d, want 1", got)
 	}
 
@@ -101,8 +102,8 @@ func TestDrainRelaysPlaceholderRuntimeAwayDeliversImmediatelyWhenPhysicalRowArri
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("physical row appearance waited %v instead of delivering immediately", elapsed)
 	}
-	if got := f.sentTo("lead1"); got != 1 || s.queuedFor("lead1") != 0 {
-		t.Fatalf("after physical row listed: sent=%d queued=%d, want 1 and 0", got, s.queuedFor("lead1"))
+	if got := f.sentTo("lead1"); got != 1 || s.relays.QueueCount("lead1") != 0 {
+		t.Fatalf("after physical row listed: sent=%d queued=%d, want 1 and 0", got, s.relays.QueueCount("lead1"))
 	}
 }
 
@@ -139,16 +140,16 @@ func TestDrainRelaysNotifiesSenderWhenGoneBecomesTerminal(t *testing.T) {
 			f.setSessions("server", main, target)
 
 			id, done := s.handovers.For("conv1", "lead1", "Lead", "conv1", "m1")
-			s.queueRelay("lead1", relayMsg{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "important handover", At: time.Now().UTC(), Handover: id})
+			s.queueRelay("lead1", relay.Message{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "important handover", At: time.Now().UTC(), Handover: id})
 			done()
 
 			tries := relayTries(f, "lead1")
 			refuseSendsTo(f, "lead1", errors.New("conversation lead1 is gone"))
 			if tc.placeholder {
 				// Drive each placeholder retry deterministically without relying on background timer races.
-				for attempt := 1; attempt < relayPlaceholderGoneRetries; attempt++ {
+				for attempt := 1; attempt < 3; attempt++ {
 					drainSettled(t, s, target)
-					if got := s.queuedFor("lead1"); got != 1 {
+					if got := s.relays.QueueCount("lead1"); got != 1 {
 						t.Fatalf("attempt %d: queued = %d, want 1", attempt, got)
 					}
 					if got := handoverState(s, id); got != relayfold.HandoverQueued {
@@ -157,13 +158,14 @@ func TestDrainRelaysNotifiesSenderWhenGoneBecomesTerminal(t *testing.T) {
 					if got := f.sentTo("conv1"); got != 0 {
 						t.Fatalf("attempt %d: notified sender early (%d)", attempt, got)
 					}
-					s.relays.mu.Lock()
-					if timer := s.relays.holds["lead1"]; timer != nil {
-						timer.Stop()
-						delete(s.relays.holds, "lead1")
-					}
-					s.relays.failedAt["lead1"] = time.Now().Add(-2 * relayRetryGap)
-					s.relays.mu.Unlock()
+					stopRelayTimer(s, "lead1")
+					editRelayMemory(t, s, func(m *relayMemory) {
+						over := time.Now().Add(-2 * relayRetryGap)
+						m.Failed["lead1"] = over
+						for id := range m.MsgFail["lead1"] {
+							m.MsgFail["lead1"][id] = over
+						}
+					})
 				}
 				drainSettled(t, s, target)
 			} else {
@@ -171,13 +173,13 @@ func TestDrainRelaysNotifiesSenderWhenGoneBecomesTerminal(t *testing.T) {
 			}
 
 			waitFor(t, "terminal gone drops queue and notifies sender", func() bool {
-				return s.queuedFor("lead1") == 0 && s.queuedFor("conv1") == 0 &&
+				return s.relays.QueueCount("lead1") == 0 && s.relays.QueueCount("conv1") == 0 &&
 					handoverState(s, id) == relayfold.HandoverNotDelivered && f.sentTo("conv1") == 1 &&
 					drainFinished(s, "lead1") && drainFinished(s, "conv1")
 			})
 			wantTries := 1
 			if tc.placeholder {
-				wantTries = relayPlaceholderGoneRetries
+				wantTries = 3
 			}
 			if got := len(triesOf(f, tries)); got != wantTries {
 				t.Fatalf("tries = %d, want %d", got, wantTries)

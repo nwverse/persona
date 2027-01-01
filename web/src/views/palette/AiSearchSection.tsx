@@ -23,6 +23,7 @@ import type { Route } from "../../lib/router";
 import { recordSmartSessionFocus } from "../../lib/smart-agent-sort";
 import type { Machine, Session } from "../../lib/types";
 import { cx, Menu, Spinner, useMenu, type MenuItem } from "../../ui/atoms";
+import { PALETTE_TYPE } from "./palette-type";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
 import { conversationTitle } from "../assistant/conversations";
@@ -143,6 +144,8 @@ export function usePaletteAiSearch({
 
       setStatus("loading");
       setError("");
+      const startedAt = typeof performance !== "undefined" ? performance.now() : 0;
+      try { performance.mark("persona.palette.ai_search.start"); } catch {}
 
       void runAiSessionSearch(
         {
@@ -158,6 +161,14 @@ export function usePaletteAiSearch({
       )
         .then((res) => {
           if (ac.signal.aborted) return;
+          try {
+            performance.mark("persona.palette.ai_search.ready");
+            try {
+              performance.measure("persona.palette.ai_search", { start: startedAt, end: performance.now() });
+            } catch {
+              performance.measure("persona.palette.ai_search", "persona.palette.ai_search.start", "persona.palette.ai_search.ready");
+            }
+          } catch {}
           setResult(res);
           setStatus("done");
         })
@@ -296,7 +307,7 @@ export function AiSearchHeaderControls({
           e.stopPropagation();
           menu.open(e);
         }}
-        className="flex h-7 max-w-28 items-center gap-1 rounded-full border border-line bg-inset px-2 text-xs text-ink-2 transition-colors hover:bg-hover hover:text-ink disabled:opacity-60"
+        className="flex h-7 max-w-28 items-center gap-1 rounded-full border border-line bg-inset px-2 text-label text-ink-2 transition-colors hover:bg-hover hover:text-ink disabled:opacity-60"
       >
         <span className="truncate">{modelBadge}</span>
         <Icon name="chevron" size={11} className="shrink-0 text-ink-3" />
@@ -307,6 +318,7 @@ export function AiSearchHeaderControls({
         type="button"
         data-ai-search-trigger
         disabled={ai.status === "loading" || isCatalogLoading}
+        aria-label={t("palette-ai-search.trigger_title")}
         title={t("palette-ai-search.trigger_title")}
         onClick={(e) => {
           e.preventDefault();
@@ -315,7 +327,7 @@ export function AiSearchHeaderControls({
           ai.triggerSearch(false);
         }}
         className={cx(
-          "flex h-7 shrink-0 items-center gap-1 rounded-full border border-line px-2.5 text-xs font-medium transition-colors",
+          "flex h-7 shrink-0 items-center gap-1 rounded-full border border-line px-2.5 text-label font-medium transition-colors",
           ai.status === "loading"
             ? "bg-inset text-ink-3"
             : "bg-ai-tint text-accent-ink hover:bg-hover-2",
@@ -411,7 +423,7 @@ export function AiSearchResultsPanel({
       className="mx-1 mb-2 overflow-hidden rounded-card border border-line bg-surface shadow-hairline"
     >
       <div className="flex items-center justify-between gap-2 border-b border-line bg-inset px-2.5 py-1.5">
-        <div className="flex min-w-0 items-center gap-1.5 text-xs">
+        <div className={cx("flex min-w-0 items-center gap-1.5", PALETTE_TYPE.detail)}>
           <Icon name="sparkles" size={13} className="shrink-0 text-accent-ink" />
           <span className="font-medium text-ink">{t("palette-ai-search.heading")}</span>
           {ai.status === "loading" && (
@@ -445,7 +457,7 @@ export function AiSearchResultsPanel({
           data-ai-search-rerun
           disabled={ai.status === "loading"}
           onClick={() => ai.triggerSearch(true)}
-          className="shrink-0 text-xs font-medium text-accent-ink transition-opacity hover:opacity-80 disabled:opacity-40"
+          className="shrink-0 text-label font-medium text-accent-ink transition-opacity hover:opacity-80 disabled:opacity-40"
         >
           {t("palette-ai-search.rerun")}
         </button>
@@ -458,20 +470,20 @@ export function AiSearchResultsPanel({
       )}
 
       {ai.status === "loading" && (
-        <div className="flex items-center gap-2 px-3 py-3 text-xs text-ink-3">
+        <div className={cx("flex items-center gap-2 px-3 py-3 text-ink-3", PALETTE_TYPE.detail)}>
           <Spinner />
           <span>{t("palette-ai-search.searching")}</span>
         </div>
       )}
 
       {ai.status === "error" && (
-        <div role="alert" className="px-3 py-2.5 text-xs text-red">
+        <div role="alert" className={cx("px-3 py-2.5 text-red", PALETTE_TYPE.detail)}>
           {t("palette-ai-search.failed", { error: ai.error })}
         </div>
       )}
 
       {ai.status === "done" && ai.result && ai.result.matches.length === 0 && (
-        <div className="px-3 py-3 text-xs text-ink-3">{t("palette-ai-search.no_matches")}</div>
+        <div className={cx("px-3 py-3 text-ink-3", PALETTE_TYPE.detail)}>{t("palette-ai-search.no_matches")}</div>
       )}
 
       {ai.status === "done" && ai.result && ai.result.matches.length > 0 && (
@@ -538,8 +550,9 @@ export function AiSearchResultsPanel({
                     )}
                   </span>
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm font-medium text-ink">{title}</span>
-                    <span className="block truncate text-xs text-ink-3">
+                    {/* 13 px as every other palette row (it was 14 px, a size above the rows around it) */}
+                    <span data-ai-search-title className={cx("block truncate font-medium text-ink", PALETTE_TYPE.row)}>{title}</span>
+                    <span className={cx("block truncate text-ink-3", PALETTE_TYPE.detail)}>
                       {place && <span>{place}</span>}
                       {place && displayReason && <span> · </span>}
                       {displayReason && <span className="text-accent-ink">{displayReason}</span>}

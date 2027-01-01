@@ -12,6 +12,52 @@ import (
 	"pgregory.net/rapid"
 )
 
+func TestDirectionClearFactsAndTrustedOrdinarySupervisor(t *testing.T) {
+	if out, ended, loaded := DirectionClearFacts(true, true, false, false, false, true, true); out || ended || !loaded {
+		t.Fatalf("space seat should always clear: (%v,%v,%v)", out, ended, loaded)
+	}
+	if out, ended, loaded := DirectionClearFacts(true, false, false, true, true, true, false); !out || ended || !loaded {
+		t.Fatalf("outside leader should preserve outside flag: (%v,%v,%v)", out, ended, loaded)
+	}
+	if out, ended, loaded := DirectionClearFacts(false, false, true, false, true, false, false); out || ended || !loaded {
+		t.Fatalf("eligible ordinary conversation without direction row should clear: (%v,%v,%v)", out, ended, loaded)
+	}
+	if out, ended, loaded := DirectionClearFacts(false, false, true, true, true, false, true); out || !ended || !loaded {
+		t.Fatalf("ordinary conversation with ended direction row should stay ended: (%v,%v,%v)", out, ended, loaded)
+	}
+	if _, _, loaded := DirectionClearFacts(false, false, false, false, true, false, false); loaded {
+		t.Fatal("ineligible ordinary conversation must not clear")
+	}
+	if _, _, loaded := DirectionClearFacts(false, false, true, false, false, false, false); loaded {
+		t.Fatal("unloaded direction book must fail closed")
+	}
+
+	if !TrustedOrdinarySupervisor(true, "mac", false, false, false, false, true, false) {
+		t.Fatal("clean start-verified ordinary owner conversation should be trusted")
+	}
+	for _, tc := range []struct {
+		name                                              string
+		eligible                                          bool
+		home                                              string
+		failed, guest, waking, external, owner, originErr bool
+	}{
+		{"ineligible", false, "mac", false, false, false, false, true, false},
+		{"no home", true, "", false, false, false, false, true, false},
+		{"lookup failed", true, "mac", true, false, false, false, true, false},
+		{"guest", true, "mac", false, true, false, false, true, false},
+		{"external watch wake", true, "mac", false, false, true, false, true, false},
+		{"external origin", true, "mac", false, false, false, true, true, false},
+		{"not owner origin", true, "mac", false, false, false, false, false, false},
+		{"origin lookup err", true, "mac", false, false, false, false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if TrustedOrdinarySupervisor(tc.eligible, tc.home, tc.failed, tc.guest, tc.waking, tc.external, tc.owner, tc.originErr) {
+				t.Fatalf("%s must fail closed", tc.name)
+			}
+		})
+	}
+}
+
 func TestValidateSupervisorTarget(t *testing.T) {
 	errUnavail := errors.New("directions unavailable")
 
@@ -101,8 +147,11 @@ func TestDeleteProtectionKeyAndHasPin(t *testing.T) {
 	if got := DeleteProtectionKey(true, true, true); got != "assistant-conversation_delete.protected" {
 		t.Fatalf("main/bg key = %q", got)
 	}
-	if got := DeleteProtectionKey(false, true, true); got != "assistant-conversation_delete.lead_protected" {
-		t.Fatalf("leader key = %q", got)
+	if got := DeleteProtectionKey(false, true, true); got != "assistant-conversation_delete.pinned_protected" {
+		t.Fatalf("pinned leader key = %q", got)
+	}
+	if got := DeleteProtectionKey(false, true, false); got != "assistant-conversation_delete.lead_protected" {
+		t.Fatalf("unpinned leader key = %q", got)
 	}
 	if got := DeleteProtectionKey(false, false, true); got != "assistant-conversation_delete.pinned_protected" {
 		t.Fatalf("pinned key = %q", got)
@@ -121,6 +170,15 @@ func TestDeleteProtectionKeyAndHasPin(t *testing.T) {
 	}
 	if got := DeleteProtectionKeyFor(false, true, false, false); got != "assistant-conversation_delete.lead_protected" {
 		t.Fatalf("default delete must still protect leader: %q", got)
+	}
+	if got := DeleteProtectionKeyWithGroup(false, true, false, true); got != "assistant-conversation_delete.grouped_protected" {
+		t.Fatalf("grouped leader key = %q", got)
+	}
+	if got := DeleteProtectionKeyForWithGroup(false, true, false, true, true); got != "" {
+		t.Fatalf("endDirection should allow active grouped leader: %q", got)
+	}
+	if got := DeleteProtectionKeyForWithGroup(false, false, false, true, true); got != "assistant-conversation_delete.grouped_protected" {
+		t.Fatalf("endDirection must not bypass non-leader grouped protection: %q", got)
 	}
 }
 

@@ -10,7 +10,7 @@ import { closePanel } from "../lib/panel";
 import { parseUsageAlert, SIDEBAR_USAGE_ALERT_KEY, SIDEBAR_USAGE_KEY, sidebarUsageMode, usageAlertAt } from "../lib/sidebar-usage";
 import { setUsageAlertAt } from "../lib/sidebar-usage-settings";
 import { remainingTone } from "../lib/usage-windows";
-import type { UsageAccount } from "../lib/usage-windows";
+import type { UnreadUsageSeat, UsageAccount } from "../lib/usage-windows";
 import { SidePanel } from "./shell/overlays/SidePanel";
 import { SidebarUsage } from "./UsageBars";
 import { SidebarUsageRow } from "./settings/LookSettings";
@@ -26,13 +26,15 @@ const baseAccount: UsageAccount = {
   windows: [{ label: "5h", window_minutes: 300, used_percent: 86, resets_at: new Date(Date.now() + 3600_000).toISOString() }],
 };
 let accounts: UsageAccount[] = [baseAccount];
+let unreadSeats: UnreadUsageSeat[] | undefined;
 
-vi.mock("../lib/usage-windows", async (orig) => ({ ...(await orig<typeof import("../lib/usage-windows")>()), useUsageWindows: () => accounts }));
+vi.mock("../lib/usage-windows", async (orig) => ({ ...(await orig<typeof import("../lib/usage-windows")>()), useUsageWindows: () => accounts, usageUnreadSeats: () => unreadSeats }));
+const unconnectedProviders = vi.hoisted(() => vi.fn<() => { id: string; title: string; agent: string }[]>());
 vi.mock("./UsageUnconnected", async () => {
   const { useEffect } = await import("react");
   return {
     UsageUnconnected: ({ onChange }: { onChange: (next: readonly { id: string; title: string; agent: string }[]) => void }) => {
-      useEffect(() => onChange([{ id: "claude", title: "Claude Code", agent: "claude" }]), [onChange]);
+      useEffect(() => onChange(unconnectedProviders()), [onChange]);
       return null;
     },
   };
@@ -43,6 +45,8 @@ let root: Root;
 
 beforeEach(() => {
   localStorage.clear();
+  unreadSeats = undefined;
+  unconnectedProviders.mockReturnValue([{ id: "claude", title: "Claude Code", agent: "claude" }]);
   accounts = [{ ...baseAccount, windows: baseAccount.windows.map((window) => ({ ...window, used_percent: 86 })) }];
   host = document.createElement("div");
   document.body.append(host);
@@ -182,6 +186,51 @@ describe("sidebar usage card setting", () => {
     expect(host.textContent).not.toContain("平静 B");
   });
 
+  it("stays hidden for a resting seat of a healthy pool, seats without a reading included, until the pool is short", async () => {
+    accounts = [{ ...baseAccount, windows: [{ ...baseAccount.windows[0], used_percent: 100 }], seats: [{ source: "src-1", state: "cooling" }] }];
+    const other = { source: "src-1", provider: "codex" };
+    unreadSeats = [{ ...other, state: "available" }];
+    await act(async () => root.render(<SidebarUsage />));
+    expect(host.querySelector("[data-usage-bars]")).toBeNull();
+
+    unreadSeats = [{ ...other, state: "cooling" }];
+    await act(async () => root.render(<SidebarUsage />));
+    expect(host.querySelector('[data-usage-item="pool"]')!.textContent).toContain("0/2");
+
+    unreadSeats = [{ ...other, state: "available" }];
+    localStorage.setItem(SIDEBAR_USAGE_KEY, "always");
+    await act(async () => { dispatchEvent(new StorageEvent("storage", { key: SIDEBAR_USAGE_KEY })); });
+    expect(host.querySelector('[data-usage-item="pool"]')!.textContent).toContain("1/2");
+  });
+
+  it.each([["always", "available", "2/2"], ["attention", "cooling", "0/2"]] as const)("shows a pool of seats without any reading in %s mode, and names it in the popover", async (mode, state, count) => {
+    accounts = [];
+    unreadSeats = [1, 2].map(() => ({ source: "src-1", provider: "claude", state }));
+    if (mode === "always") localStorage.setItem(SIDEBAR_USAGE_KEY, "always");
+    // Nothing is left to connect, so the pool is all there is.
+    unconnectedProviders.mockReturnValue([]);
+    await act(async () => root.render(<SidebarUsage />));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const strip = host.querySelector<HTMLButtonElement>("[data-usage-bars] button")!;
+    expect(strip.querySelector('[data-usage-item="pool"]')!.textContent).toContain(count);
+    await act(async () => strip.click());
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const popover = document.body.querySelector('[data-usage-popover="open"]')!;
+    expect(popover.querySelector("[data-usage-header]")).not.toBeNull();
+    expect(popover.querySelector("[data-usage-unlisted-pool]")!.textContent).toBe(`Claude 账号池可用席位 ${count} · 没有额度读数`);
+  });
+
+  it("does not list a pool again in the popover that has the accounts of its seats", async () => {
+    accounts = [{ ...accounts[0], seats: [{ source: "src-1", state: "available" }] }];
+    unreadSeats = [{ source: "src-1", provider: "codex", state: "available" }];
+    await act(async () => root.render(<SidebarUsage />));
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-usage-bars] button")!.click());
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const popover = document.body.querySelector('[data-usage-popover="open"]')!;
+    expect(popover.textContent).toContain("账号 a");
+    expect(popover.querySelector("[data-usage-unlisted-pool]")).toBeNull();
+  });
+
   it("keeps provider setup reachable from Settings with no quota accounts", async () => {
     accounts = [];
     await act(async () => root.render(<><UsageSettingsRow /><SidePanel /></>));
@@ -217,8 +266,13 @@ describe("sidebar usage card setting", () => {
     const popover = document.body.querySelector('[data-usage-popover="open"]')!;
     expect(popover.getAttribute("data-fit-anchor")).toBe("true");
     expect(popover.textContent).toContain("Claude Code");
-    await act(async () => popover.querySelector<HTMLButtonElement>("[data-usage-unconnected-toggle]")!.click());
-    expect(popover.textContent).toContain(t("usage.connect_action"));
+    const toggle = popover.querySelector<HTMLButtonElement>("[data-usage-unconnected-toggle]")!;
+    const connect = popover.querySelector("[data-usage-connect=claude]")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(connect.textContent).toBe(t("usage.connect_action_short"));
+    expect(connect.getAttribute("aria-label")).toBe(t("usage.connect_action"));
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("is gone once the setting is off, and back when it is turned on", async () => {

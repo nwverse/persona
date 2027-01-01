@@ -148,6 +148,23 @@ describe("core/agents.history-actions projection and views", () => {
     expect(hidden.showRefresh).toBe(false);
     expect(hidden.showRestore).toBe(false);
     expect(hidden.showCompareRuns).toBe(false);
+
+    // History pages have no More menu (count_rule: "none"): a limit must never remove or demote controls.
+    for (const limit of [0, 1]) {
+      const limited = projectAgentsHistory(
+        makeSnapshot([{ region_id: AGENTS_HISTORY_REGION, scope: uIPlacementScope("web:regular"), limit }]),
+        "regular",
+      );
+      expect(limited.visibility[AGENTS_HISTORY_FILTER]).toBe("pinned");
+      expect(limited.visibility[AGENTS_HISTORY_RESUME]).toBe("pinned");
+      expect(limited.visibility[AGENTS_HISTORY_REFRESH]).toBe("pinned");
+      expect(limited.visibility[AGENTS_HISTORY_RESTORE]).toBe("pinned");
+      expect(limited.showFilter).toBe(true);
+      expect(limited.showResume).toBe(true);
+      expect(limited.showRefresh).toBe(true);
+      expect(limited.showRestore).toBe(true);
+      expect(limited.showCompareRuns).toBe(true);
+    }
   });
 
   it("governs filter, refresh, and restore in AgentArchives while keeping back navigation host-protected", async () => {

@@ -78,14 +78,7 @@ type signer struct {
 
 // validateAPIKey checks the shape of a Binance API key before saving or signing.
 func validateAPIKey(apiKey string) error {
-	apiKey = strings.TrimSpace(apiKey)
-	if apiKey == "" {
-		return nil
-	}
-	if len(apiKey) > 128 || strings.ContainsAny(apiKey, " \t\r\n") {
-		return errors.New("API Key does not look like a Binance key")
-	}
-	return nil
+	return validateAPIKeyShape(apiKey)
 }
 
 // parseEd25519PrivateKey reads a PKCS#8 Ed25519 private key in PEM (standard multi-line, single-line with spaces or
@@ -193,6 +186,59 @@ func (c *client) signed(ctx context.Context, host, method, path string, q url.Va
 	return c.do(ctx, host, method, path, q, out, true)
 }
 
+const maxResponseBody = 8 << 20
+
+var errEmptyAnswer = errors.New("Binance returned an empty answer")
+
+// apiKey returns the configured key for error scrubbing; it never appears in
+// the error text itself.
+func (c *client) apiKey() string {
+	if c != nil && c.signer != nil {
+		return c.signer.apiKey
+	}
+	return ""
+}
+
+// scrub removes credential spans from an error while preserving its type and
+// unwrap chain so callers' errors.As/errors.Is classification still works.
+func (c *client) scrub(err error) error {
+	if err == nil {
+		return nil
+	}
+	key := c.apiKey()
+	var ne *netError
+	if errors.As(err, &ne) {
+		ne.msg = redactSecrets(ne.msg, key, "")
+		return err
+	}
+	var ae *apiError
+	if errors.As(err, &ae) {
+		ae.Msg = redactSecrets(ae.Msg, key, "")
+		return err
+	}
+	msg := redactSecrets(err.Error(), key, "")
+	if msg == err.Error() {
+		return err
+	}
+	return &scrubbedError{msg: msg, err: err}
+}
+
+type scrubbedError struct {
+	msg string
+	err error
+}
+
+func (e *scrubbedError) Error() string { return e.msg }
+func (e *scrubbedError) Unwrap() error { return e.err }
+
+// CloseIdleConnections releases keep-alive sockets when credentials or the
+// client generation are replaced.
+func (c *client) CloseIdleConnections() {
+	if c != nil && c.http != nil {
+		c.http.CloseIdleConnections()
+	}
+}
+
 func (c *client) do(ctx context.Context, host, method, path string, q url.Values, out any, sign bool) error {
 	ep, ok := endpointFor(host, method, path)
 	if !ok || (ep.Access == accessPublic) == sign {
@@ -207,8 +253,9 @@ func (c *client) do(ctx context.Context, host, method, path string, q url.Values
 	if banned {
 		return errBanned
 	}
-	if q == nil {
-		q = url.Values{}
+	params := make(url.Values, len(q)+2)
+	for k, vals := range q {
+		params[k] = append([]string(nil), vals...)
 	}
 	if sign {
 		if c.signer == nil {
@@ -217,10 +264,10 @@ func (c *client) do(ctx context.Context, host, method, path string, q url.Values
 		if err := c.syncTime(ctx); err != nil {
 			return err
 		}
-		q.Set("timestamp", strconv.FormatInt(c.serverNow().UnixMilli(), 10))
-		q.Set("recvWindow", "10000")
+		params.Set("timestamp", strconv.FormatInt(c.serverNow().UnixMilli(), 10))
+		params.Set("recvWindow", "10000")
 	}
-	query := q.Encode()
+	query := params.Encode()
 	if sign {
 		query += "&signature=" + url.QueryEscape(c.signer.sign(query))
 	}
@@ -233,19 +280,33 @@ func (c *client) do(ctx context.Context, host, method, path string, q url.Values
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, nil)
 	if err != nil {
-		return err
+		return c.scrub(networkError(err, c.apiKey()))
 	}
 	if sign {
 		req.Header.Set("X-MBX-APIKEY", c.signer.apiKey)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return networkError(err)
+		// A non-nil response can accompany a transport error (for example a
+		// rejected redirect): release its body before reporting the error.
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
+			return context.Canceled
+		}
+		return c.scrub(networkError(err, c.apiKey()))
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
 	if err != nil {
-		return networkError(err)
+		if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
+			return context.Canceled
+		}
+		return c.scrub(networkError(err, c.apiKey()))
+	}
+	if len(body) > maxResponseBody {
+		return c.scrub(&netError{msg: "cannot read Binance answer: response too large"})
 	}
 	c.note(host, resp)
 	if resp.StatusCode != http.StatusOK {
@@ -254,9 +315,9 @@ func (c *client) do(ctx context.Context, host, method, path string, q url.Values
 			Msg  string `json:"msg"`
 		}
 		_ = json.Unmarshal(body, &e)
-		ae := &apiError{Status: resp.StatusCode, Code: e.Code, Msg: clip(e.Msg, 200)}
+		ae := &apiError{Status: resp.StatusCode, Code: e.Code, Msg: clip(redactSecrets(e.Msg, c.apiKey(), ""), 200)}
 		if ae.Msg == "" {
-			ae.Msg = clip(strings.TrimSpace(string(body)), 200)
+			ae.Msg = clip(redactSecrets(strings.TrimSpace(string(body)), c.apiKey(), ""), 200)
 		}
 		if e.Code == -1021 { // timestamp outside recvWindow: resync next time
 			c.mu.Lock()
@@ -268,8 +329,19 @@ func (c *client) do(ctx context.Context, host, method, path string, q url.Values
 	if out == nil {
 		return nil
 	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return c.scrub(errEmptyAnswer)
+	}
+	// Types with their own envelope decoder (for example the COIN-M
+	// object-or-array shape) reject null themselves with a precise error.
+	if bytes.Equal(trimmed, []byte("null")) {
+		if _, custom := out.(json.Unmarshaler); !custom {
+			return c.scrub(errEmptyAnswer)
+		}
+	}
 	if err := json.Unmarshal(body, out); err != nil {
-		return fmt.Errorf("Binance answer cannot be read: %v", err)
+		return c.scrub(fmt.Errorf("Binance answer cannot be read: %v", err))
 	}
 	return nil
 }
@@ -282,11 +354,19 @@ func (c *client) note(host string, resp *http.Response) {
 		c.weight[host] = w
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusTeapot {
+		const maxRetryAfterSec = int64(24 * time.Hour / time.Second)
 		wait := time.Minute
-		if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && time.Duration(s)*time.Second > wait {
-			wait = time.Duration(s) * time.Second
+		if s, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("Retry-After")), 10, 64); err == nil && s > 0 {
+			if s > maxRetryAfterSec {
+				s = maxRetryAfterSec
+			}
+			if d := time.Duration(s) * time.Second; d > wait {
+				wait = d
+			}
 		}
-		c.banUntil = c.now().Add(wait)
+		if until := c.now().Add(wait); until.After(c.banUntil) {
+			c.banUntil = until
+		}
 	}
 }
 
@@ -299,10 +379,16 @@ func (c *client) syncTime(ctx context.Context) error {
 		return nil
 	}
 	before := c.now()
-	var wroteAt time.Time
+	var (
+		traceMu sync.Mutex
+		wroteAt time.Time
+	)
 	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		WroteRequest: func(httptrace.WroteRequestInfo) {
-			wroteAt = c.now()
+			ts := c.now()
+			traceMu.Lock()
+			wroteAt = ts
+			traceMu.Unlock()
 		},
 	})
 	var t struct {
@@ -312,8 +398,11 @@ func (c *client) syncTime(ctx context.Context) error {
 		return err
 	}
 	after := c.now()
-	if !wroteAt.IsZero() && !wroteAt.After(after) {
-		before = wroteAt
+	traceMu.Lock()
+	wt := wroteAt
+	traceMu.Unlock()
+	if !wt.IsZero() && !wt.After(after) {
+		before = wt
 	}
 	mid := before.Add(after.Sub(before) / 2)
 	c.mu.Lock()
@@ -344,16 +433,18 @@ type netError struct{ msg string }
 
 func (e *netError) Error() string { return e.msg }
 
-func networkError(err error) error {
+func networkError(err error, apiKey string) error {
 	msg := err.Error()
 	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "Timeout") || strings.Contains(msg, "timeout") {
-		return &netError{"cannot reach Binance (timeout)"}
+		return &netError{msg: redactSecrets("cannot reach Binance (timeout)", apiKey, "")}
 	}
 	var ue *url.Error
 	if errors.As(err, &ue) {
+		// Use the inner error so the request URL (which carries the signature
+		// query parameter) is not copied into the message.
 		msg = ue.Err.Error()
 	}
-	return &netError{"cannot reach Binance: " + clip(msg, 160)}
+	return &netError{msg: redactSecrets("cannot reach Binance: "+clip(msg, 160), apiKey, "")}
 }
 
 func clip(s string, n int) string {

@@ -9,11 +9,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -78,8 +81,14 @@ func serveDrainWorker() {
 				}
 				if mode == "commit" && !committing {
 					committing = true
+					delay := 1500 * time.Millisecond
+					if raw := os.Getenv("DRAIN_COMMIT_MS"); raw != "" {
+						if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+							delay = time.Duration(ms) * time.Millisecond
+						}
+					}
 					go func() {
-						commit := time.NewTimer(1500 * time.Millisecond)
+						commit := time.NewTimer(delay)
 						defer commit.Stop()
 						select {
 						case <-ctx.Done():
@@ -108,6 +117,12 @@ func serveDrainWorker() {
 			defer mu.Unlock()
 			return wire.DrainResult{Drained: paused && !committing, SafeToCutover: !committing, Committing: committing, Resumed: !paused, Detail: strconv.Itoa(next)}, nil
 		}})
+}
+
+func drainTestManager(t *testing.T) *Manager {
+	h := newTestManager(t)
+	h.extensions = newExtensions(t.TempDir(), nil, t.Logf)
+	return h
 }
 
 func startDrainWorker(t *testing.T, h *Manager, id, dir, mode string) *host.Proc {
@@ -151,8 +166,7 @@ func drainCheckpoint(t *testing.T, dir string) int {
 }
 
 func TestDrainCheckpointRestart(t *testing.T) {
-	h := newTestManager(t)
-	h.extensions = newExtensions(t.TempDir(), nil, t.Logf)
+	h := drainTestManager(t)
 	dir := t.TempDir()
 	p := startDrainWorker(t, h, "worker", dir, "")
 	waitDrainUnit(t, dir, 2)
@@ -170,8 +184,7 @@ func TestDrainCheckpointRestart(t *testing.T) {
 }
 
 func TestDrainCommitWindow(t *testing.T) {
-	h := newTestManager(t)
-	h.extensions = newExtensions(t.TempDir(), nil, t.Logf)
+	h := drainTestManager(t)
 	dir := t.TempDir()
 	startDrainWorker(t, h, "worker", dir, "commit")
 	waitDrainUnit(t, dir, 1)
@@ -186,8 +199,7 @@ func TestDrainCommitWindow(t *testing.T) {
 }
 
 func TestDrainDeadlineAndResume(t *testing.T) {
-	h := newTestManager(t)
-	h.extensions = newExtensions(t.TempDir(), nil, t.Logf)
+	h := drainTestManager(t)
 	dir := t.TempDir()
 	startDrainWorker(t, h, "blocked", t.TempDir(), "stall")
 	startDrainWorker(t, h, "worker", dir, "")
@@ -231,25 +243,81 @@ func TestDrainOnManagerShutdown(t *testing.T) {
 	drainCheckpoint(t, dir)
 }
 
+func TestShutdownDrainGraceBoundsAndIdleFastPath(t *testing.T) {
+	if shutdownDrainGrace != 8*time.Second {
+		t.Fatalf("shutdownDrainGrace = %v, want 8s", shutdownDrainGrace)
+	}
+	// Must stay well below systemd TimeoutStopSec=20s so stopExtensions() still has room to close stdin / SIGTERM.
+	if shutdownDrainGrace >= 20*time.Second-host.StopGrace {
+		t.Fatalf("shutdownDrainGrace = %v leaves insufficient stop margin inside 20s TimeoutStopSec", shutdownDrainGrace)
+	}
+	h := drainTestManager(t)
+	dir := t.TempDir()
+	startDrainWorker(t, h, "worker", dir, "")
+	waitDrainUnit(t, dir, 1)
+	start := time.Now()
+	report := h.DrainExtensions(t.Context(), ExtensionDrainRequest{
+		Reason:    "manager_shutdown",
+		TimeoutMS: int(shutdownDrainGrace.Milliseconds()),
+	})
+	elapsed := time.Since(start)
+	if !report.AllSafe || !report.Drained || report.TimedOut {
+		t.Fatalf("idle manager_shutdown drain: %+v", report)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("idle manager_shutdown drain took %v, expected fast return", elapsed)
+	}
+}
+
+func TestDrainOnManagerShutdownWaitsForInFlightCommit(t *testing.T) {
+	t.Setenv("DRAIN_COMMIT_MS", "4500")
+	h := newRunOrderTestManager(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- h.Run(ctx) }()
+	select {
+	case <-h.Started():
+	case <-time.After(30 * time.Second):
+		t.Fatal("manager start timed out")
+	}
+	dir := t.TempDir()
+	startDrainWorker(t, h, "worker", dir, "commit")
+	waitDrainUnit(t, dir, 1)
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("manager shutdown timed out")
+	}
+	if elapsed := time.Since(start); elapsed < 4*time.Second {
+		t.Fatalf("manager shutdown returned in %v before 4.5s commit finished", elapsed)
+	}
+	drainCheckpoint(t, dir)
+}
+
+func drainRequest(mux http.Handler, as principal, method, path, body string) int {
+	r, rec := httptest.NewRequest(method, "/api/v1/extensions/-/"+path, strings.NewReader(body)), httptest.NewRecorder()
+	mux.ServeHTTP(rec, r.WithContext(withPrincipal(r.Context(), as)))
+	return rec.Code
+}
+
 func TestDrainRoutesAndCLI(t *testing.T) {
-	h := newTestManager(t)
-	h.extensions = newExtensions(t.TempDir(), nil, t.Logf)
+	h := drainTestManager(t)
 	mux := http.NewServeMux()
 	h.extensionRoutes(mux)
-	for _, tc := range []struct{ method, path string }{{"POST", "drain"}, {"GET", "drain-status"}} {
-		req := httptest.NewRequest(tc.method, "/api/v1/extensions/-/"+tc.path, strings.NewReader("{}"))
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, req.WithContext(withPrincipal(req.Context(), principal{Admin: true, Role: roleFull})))
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("%s allowed non-owner: %d", tc.path, rec.Code)
-		}
-	}
-	for _, tc := range []struct{ method, path string }{{"GET", "drain"}, {"POST", "drain-status"}} {
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(tc.method, "/api/v1/extensions/-/"+tc.path, nil)
-		mux.ServeHTTP(rec, req.WithContext(withPrincipal(req.Context(), principal{Owner: true, Role: roleFull})))
-		if rec.Code != http.StatusMethodNotAllowed {
-			t.Fatalf("wrong method reached proxy: %s %d", tc.path, rec.Code)
+	admin, owner := principal{Admin: true, Role: roleFull}, principal{Owner: true, Role: roleFull}
+	for _, tc := range []struct {
+		method, path string
+		as           principal
+		want         int
+	}{{"POST", "drain", admin, 403}, {"GET", "drain-status", admin, 403}, {"GET", "drain", owner, 405}, {"POST", "drain-status", owner, 405}} {
+		if code := drainRequest(mux, tc.as, tc.method, tc.path, "{}"); code != tc.want {
+			t.Fatalf("%+v: %d", tc, code)
 		}
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -298,30 +366,27 @@ func TestDrainRoutesAndCLI(t *testing.T) {
 }
 
 func TestInvalidDrainRequests(t *testing.T) {
-	h := newTestManager(t)
-	h.extensions = newExtensions(t.TempDir(), nil, t.Logf)
+	h := drainTestManager(t)
 	mux := http.NewServeMux()
 	h.extensionRoutes(mux)
 	for _, tc := range []struct{ method, path, body string }{
 		{"POST", "drain", `{"action":"other"}`},
+		{"POST", "drain", `{"action":"drain","extension_id":"worker"}`},
+		{"POST", "drain", `{"recording_writer":"legacy"}`},
 		{"POST", "drain", `{"timeout_ms":-1}`},
 		{"POST", "drain", `{"timeout_ms":600001}`},
 		{"GET", "drain-status?timeout_ms=bad", ""},
 		{"GET", "drain-status?timeout_ms=-1", ""},
 		{"GET", "drain-status?timeout_ms=600001", ""},
 	} {
-		r := httptest.NewRequest(tc.method, "/api/v1/extensions/-/"+tc.path, strings.NewReader(tc.body))
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, r.WithContext(withPrincipal(r.Context(), principal{Owner: true, Role: roleFull})))
-		if rec.Code != http.StatusBadRequest {
-			t.Errorf("%s %s returned %d", tc.path, tc.body, rec.Code)
+		if code := drainRequest(mux, principal{Owner: true, Role: roleFull}, tc.method, tc.path, tc.body); code != http.StatusBadRequest {
+			t.Errorf("%s %s returned %d", tc.path, tc.body, code)
 		}
 	}
 }
 
 func TestDrainConcurrentResume(t *testing.T) {
-	h := newTestManager(t)
-	h.extensions = newExtensions(t.TempDir(), nil, t.Logf)
+	h := drainTestManager(t)
 	dir := t.TempDir()
 	startDrainWorker(t, h, "worker", dir, "commit")
 	waitDrainUnit(t, dir, 1)
@@ -343,8 +408,7 @@ func TestDrainConcurrentResume(t *testing.T) {
 }
 
 func TestShutdownSkipsPreDrainedWorker(t *testing.T) {
-	h := newTestManager(t)
-	h.extensions = newExtensions(t.TempDir(), nil, t.Logf)
+	h := drainTestManager(t)
 	startDrainWorker(t, h, "worker", t.TempDir(), "once")
 	before := h.DrainExtensions(t.Context(), ExtensionDrainRequest{})
 	after := h.DrainExtensions(t.Context(), ExtensionDrainRequest{Reason: "manager_shutdown"})
@@ -354,8 +418,7 @@ func TestShutdownSkipsPreDrainedWorker(t *testing.T) {
 }
 
 func TestDrainSkipsStartingAndHTTPOnly(t *testing.T) {
-	h := newTestManager(t)
-	h.extensions = newExtensions(t.TempDir(), nil, t.Logf)
+	h := drainTestManager(t)
 	starting := host.Start(t.Context(), host.Spec{ID: "starting", Startup: true, RPC: true, Check: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }})
 	defer starting.Stop()
 	socket := filepath.Join(shortTempDir(t), "worker.sock")
@@ -398,4 +461,47 @@ func TestResumeRejectsIncompleteReports(t *testing.T) {
 			t.Fatalf("accepted incomplete resume: %+v", report)
 		}
 	}
+}
+
+// A program that was asked to drain takes no more work, so whatever meets the apply that asked, the program is stopped
+// or takes work again. An apply over another runtime than the present one, as a late sandbox retry is, leaves this alone.
+func TestAnApplyLeavesNoDrainedProgram(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	ps := h.extensions
+	self, _ := os.Executable()
+	dir := declarativePackage(t, fmt.Sprintf(`{"manifest_version":1,"id":"worker","name":"W","version":"1.0.0","engines":{"plugin_protocol":1},"runtime":{"command":{%q:"run"}},
+		"activation_events":["on_startup"],"upgrade":{"writer_drain":true},"contributes":{"connectors":[{"id":"worker","name":"W","capabilities":["status"]}]}}`, runtime.GOOS+"-"+runtime.GOARCH))
+	if err := os.WriteFile(filepath.Join(dir, "run"), fmt.Appendf(nil, "#!/bin/sh\nDRAIN_WORK_DIR=$(mktemp -d '%s/XXXXXX') PERSONA_TEST_PLUGIN=drain exec '%s'\n", dir, self), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ps.reg.AddDevContext(t.Context(), dir, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	try := func(rt rapid.TB, over, meets string) {
+		var now *hubExtension
+		waitLong(t, "the program", func() bool { now = ps.runtimeAt("worker"); return now != nil && now.proc != nil && now.proc.Ready() })
+		old := map[string]*hubExtension{"the present": now, "a past": {id: "worker"}}[over]
+		unlock, done := ps.lockRuntime("worker"), make(chan struct{})
+		go func() { defer close(done); ps.applyOver(t.Context(), "worker", old) }()
+		waitLong(t, "the apply", func() bool { ps.mu.Lock(); defer ps.mu.Unlock(); return ps.runtimeLocks["worker"].refs > 1 })
+		swap := &packageSwapDrain{ps: ps, barriers: []string{"worker"}}
+		switch meets {
+		case "a package swap":
+			ps.holdPackageSwap("worker", ps.reg.SnapshotExact("worker"))
+		case "another apply":
+			ps.applyRuntime(t.Context(), "worker", nil)
+		}
+		unlock()
+		<-done
+		swap.Abort()
+		res, runs, err := now.proc.Drain(t.Context(), wire.DrainParams{Action: wire.DrainActionStatus})
+		if runs && (err != nil || res.Drained) || !runs && over == "a past" && meets != "another apply" {
+			rt.Fatalf("over %s runtime, met by %s: runs %v, %+v, %v", over, meets, runs, res, err)
+		}
+	}
+	try(t, "a past", "nothing") // the case this was found with
+	rapid.Check(t, func(rt *rapid.T) {
+		try(rt, rapid.SampledFrom([]string{"any", "the present", "a past"}).Draw(rt, "over"),
+			rapid.SampledFrom([]string{"nothing", "a package swap", "another apply"}).Draw(rt, "meets"))
+	})
 }

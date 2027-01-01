@@ -18,6 +18,8 @@ import (
 type ownerTurnHost struct {
 	Host
 	items                                     []proto.Item
+	turnOrigin                                *proto.TurnOrigin
+	partial, fallback                         bool
 	sent                                      map[string]string
 	pictures                                  map[string]bool
 	first                                     string
@@ -30,7 +32,11 @@ func (h *ownerTurnHost) Call(_ context.Context, _, method string, _ any, out any
 	if method != assistantwire.DeviceSessionItems {
 		return nil
 	}
-	raw, err := json.Marshal(map[string]any{"items": h.items})
+	payload := map[string]any{"items": h.items, "partial": h.partial, "fallback": h.fallback}
+	if h.turnOrigin != nil {
+		payload["turn_origin"] = h.turnOrigin
+	}
+	raw, err := json.Marshal(payload)
 	if err == nil {
 		err = json.Unmarshal(raw, out)
 	}
@@ -89,7 +95,8 @@ func newOwnerTurnHost(items ...proto.Item) *ownerTurnHost {
 // sent a turn.
 func checkOwnerTurn(t *testing.T, build func() *Component, vouched bool, words []string) {
 	t.Helper()
-	if got := build().VerifiedOwnerTurn(t.Context(), "mac", "chat-1"); got != vouched {
+	var opening proto.Item
+	if got := build().VerifiedOwnerTurn(t.Context(), "mac", "chat-1", &opening); got != vouched || (opening.Role == "user") != vouched {
 		t.Fatalf("VerifiedOwnerTurn = %v, want %v", got, vouched)
 	}
 	texts, ok := build().VerifiedOwnerTurnTexts(t.Context(), "mac", "chat-1")
@@ -191,7 +198,7 @@ func TestVerifiedOwnerTurnRefusals(t *testing.T) {
 					if tc.edit != nil {
 						tc.edit(h)
 					}
-					c := NewWithFeatures(h, nil, ownerTurnPages{owner: h}, nil)
+					c := NewWithFeatures(h, nil, ownerTurnPages{owner: h}, nil, WithTestPorts())
 					if tc.prepare != nil {
 						tc.prepare(c)
 					}

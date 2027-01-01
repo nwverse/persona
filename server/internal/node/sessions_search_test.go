@@ -31,8 +31,8 @@ import (
 func searchTestNode(t *testing.T) *Node {
 	t.Helper()
 	n := codexTestNode(t)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}})
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}})
 	return n
 }
 
@@ -195,8 +195,9 @@ func TestSessionsSearchExcludesPlatformFilteredRun(t *testing.T) {
 	)
 	writeClaudeTranscript(t, dir, filteredID, "fix the quuxmatch93 bug", []string{bundle}, time.Hour)
 	writeClaudeTranscript(t, dir, mineID, "fix the quuxmatch93 bug", nil, time.Hour)
-	n.setAgentFilters(platformFilters)
-	t.Cleanup(func() { n.setAgentFilters(nil) })
+	n.listPolicy.SetFilters(platformFilters)
+	forgetOfflineScan()
+	t.Cleanup(func() { n.listPolicy.SetFilters(nil); forgetOfflineScan() })
 
 	reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "quuxmatch93"})
 	if err != nil {
@@ -308,14 +309,12 @@ func TestSessionsSearchFindsHitsInACodexAppChatWithNoRollout(t *testing.T) {
 		t.Fatal(err)
 	}
 	sess := findSearchSession(reply, appChat)
-	if sess == nil {
+	if sess == nil || sess.Harness != "codex_app" || len(sess.Hits) == 0 || !strings.Contains(sess.Hits[0].Snippet, "marmowave") {
 		t.Fatalf("no hit in the Codex App chat with no rollout: %+v", reply)
 	}
-	if sess.Harness != "codex_app" {
-		t.Fatalf("Harness = %q, want codex_app", sess.Harness)
-	}
-	if len(sess.Hits) == 0 || !strings.Contains(sess.Hits[0].Snippet, "marmowave") {
-		t.Fatalf("hits = %+v", sess.Hits)
+	testSetBlockedAgent(n, []string{project})
+	if reply, err = n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "marmowave"}); err != nil || len(reply.Sessions) != 0 {
+		t.Fatalf("its folder is blocked: %+v, %v", reply, err)
 	}
 }
 
@@ -425,9 +424,7 @@ func TestSessionsSearchNewCallSupersedesOldOne(t *testing.T) {
 	}()
 
 	waitFor(t, "the first search to become the node's active one", func() bool {
-		n.searchMu.Lock()
-		defer n.searchMu.Unlock()
-		return n.searchActive != nil
+		return n.searchBook.Active() != nil
 	})
 
 	if _, err := n.sessionsSearch(context.Background(), devicewire.SessionsSearchParams{Query: "ordinary"}); err != nil {
@@ -503,8 +500,8 @@ func TestSessionsSearchNeverLogsQueryOrSnippetText(t *testing.T) {
 // ./internal/node -run '^$'.
 func BenchmarkSessionsSearchScan(b *testing.B) {
 	n := codexTestNode(b)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}})
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}})
 	dir := filepath.Join(n.home, ".claude", "projects", "-work-bench")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		b.Fatal(err)

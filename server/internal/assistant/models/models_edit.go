@@ -28,6 +28,8 @@ type ModelPatch struct {
 	// Runtime is accepted and ignored, whatever its value: an older app still sends the main chat's "cli" or
 	// "agentsdk", and every assistant conversation runs on Claude Code's CLI.
 	Runtime json.RawMessage `json:"runtime"`
+	// RuntimeMachine is an optional exact catalog reader for a runtime-only Agent model edit. Never saved.
+	RuntimeMachine json.RawMessage `json:"runtime_machine"`
 	// ConfigDir: the main chat's profile for new conversations (#4633), private (stored as none) or legacy.
 	ConfigDir json.RawMessage `json:"config_dir"`
 	// Orchestrator: Planner & Executor role overrides when Model is an Antigravity Orchestrator model.
@@ -127,12 +129,21 @@ func headlessPurpose(p ModelPurpose) bool {
 	return p.Kind == "launcher" && (p.LaunchForm() == "headless" || p.CategoryID == "assistant")
 }
 
+// The agy@ namespace belongs to node-managed accounts. A shell entry or a
+// configured wrapper cannot claim one by name, even if it reports a supported agent.
+func validProfileOrigin(l proto.Launcher, agent string) bool {
+	if l.Source != proto.AgyProfileSource && !strings.HasPrefix(l.Name, "agy@") {
+		return true
+	}
+	return l.IsAgyProfile() && agent == "agy" && !l.RemoteAgent && l.External == nil && l.Path == "" && l.ShellKind == ""
+}
+
 // inboxLauncherCompatible reports whether one machine's launcher entry l (running resolved agent) is allowed to
 // execute the Inbox AI twin (origin:inbox). Only non-runtime Claude Code, Codex, and TRAE CLI launchers, plus a
 // verified built-in Antigravity companion that explicitly advertises InboxPolicy, are permitted.
 func inboxLauncherCompatible(l proto.Launcher, agent string) bool {
 	src := compat.Source(l.Source)
-	if src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
+	if src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp || !validProfileOrigin(l, agent) {
 		return false
 	}
 	if RuntimeSource(l.Source) {
@@ -323,6 +334,9 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 // ModelLauncherCompatible applies the shared provider rule to the current, merged launcher on one machine. Unlike
 // the global discovery table, this includes new shell launchers, hub.json wrappers and a runtime's current caps.
 func (c *Component) ModelLauncherCompatible(p ModelPurpose, l assistantwire.ConfiguredLauncher, stored []StoredLauncher) bool {
+	if !validProfileOrigin(l.Launcher, cmp.Or(l.AgentType, l.Agent)) {
+		return false
+	}
 	if proto.IsExternalLauncher(l.Name) || l.Source == proto.ExternalLauncherSource {
 		return p.ID == "assistant" && p.MachineID != "" && ExternalLauncherError(l.Launcher) == nil
 	}
@@ -520,6 +534,19 @@ func (c *Component) launcherPermissionModeDetails(ctx context.Context, machine, 
 	return agent, listed
 }
 
+// ErrScheduledLauncherUnsupported is a configuration refusal before the task can send.
+var ErrScheduledLauncherUnsupported = i18n.Err("assistant-models.err_provider_unsupported")
+
+func scheduledLauncherPurpose(id string) bool {
+	return IsTaskPurpose(id) || id == PurposeScheduleDefault || id == PurposeWorkoutReport
+}
+
+// ScheduledLauncherTypeUnsupported uses a launcher's known kind when its live catalog is unavailable.
+func (c *Component) ScheduledLauncherTypeUnsupported(ctx context.Context, machine, name string) bool {
+	return proto.IsExternalLauncher(name) || name != "" && name != "claude" &&
+		c.MainChatLauncherKind(ctx, machine, name) == "cursor" && !dispatchcap.CursorAssistantPurpose(PurposeScheduleDefault)
+}
+
 func purposeUnsupportedError(purposeID string) error {
 	switch purposeID {
 	case PurposeAgent:
@@ -599,6 +626,9 @@ func (c *Component) purposeProviderTypeCompatible(p ModelPurpose, v ModelProvide
 
 func (c *Component) InboxModelCheckAgentAllowed(ctx context.Context, machine, name, agent string) bool {
 	l, ok := c.TargetMachineLauncher(ctx, machine, name)
+	if strings.HasPrefix(name, "agy@") {
+		return ok && inboxLauncherCompatible(l.Launcher, agent)
+	}
 	if ok {
 		if src := compat.Source(l.Source); src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
 			return false
@@ -690,6 +720,10 @@ func (s *Component) mainRoleTarget(ctx context.Context, machine, provider string
 	return machine, sid
 }
 
+type agentRuntimeReaderKey struct{}
+
+var errAgentRuntimeReaderChanged = errors.New("the Agent model catalog's computer changed; reload and select the model again")
+
 func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assistantwire.ModelBinding, providers []ModelProvider) error {
 	if err := checkExternalPurpose(b); err != nil {
 		return err
@@ -712,9 +746,16 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 			break
 		}
 	}
+	wantRuntimeReader, _ := ctx.Value(agentRuntimeReaderKey{}).(string)
+	if wantRuntimeReader != "" && (p.ID != "agent.new" || b.Model == "" || provider != nil) {
+		return errAgentRuntimeReaderChanged
+	}
 	if p.ID == kb.PurposeMeetingRoom && !s.roomClaudeCode(ctx, p.MachineID, b.Provider, providers) {
 		return errMeetingRoomClaudeOnly // before anything else: Codex, a runtime, a Responses or Chat connection
 	}
+	// Runtime Agent defaults must match the live start picker, not an old discovery snapshot.
+	runtimeAgentDefault := false
+	var runtimeReader string
 	if headlessPurpose(p) && p.MachineID != "" {
 		// Model settings and the picker share the current machine's merged launchers, not the global discovery cache.
 		name, isLauncher := strings.CutPrefix(b.Provider, "launcher.")
@@ -736,6 +777,13 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 			fitCtx = context.WithValue(ctx, InboxAssistantFitKey{}, true)
 		}
 		r := s.MainChatFitState(fitCtx, p.MachineID, name, false)
+		if scheduledLauncherPurpose(p.ID) {
+			i := slices.IndexFunc(r.Launchers, func(l assistantwire.ConfiguredLauncher) bool { return l.Name == name })
+			if i >= 0 && !s.ModelLauncherCompatible(p, r.Launchers[i], s.StoredLaunchers(ctx)) ||
+				i < 0 && r.Fit == MainChatFits && s.ScheduledLauncherTypeUnsupported(ctx, p.MachineID, name) {
+				return ErrScheduledLauncherUnsupported
+			}
+		}
 		// An older node treats a roles-only check as --model "". Never send
 		// one to a shell wrapper, even if it reports an Antigravity agent.
 		if roles != nil && b.Model == "" && !slices.ContainsFunc(r.Launchers, func(l assistantwire.ConfiguredLauncher) bool {
@@ -755,9 +803,16 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 			}
 			return r.refusal
 		}
-		// A launcher the machine's list could not confirm still runs an ordinary headless purpose: an unreadable list is
-		// not proof of a miss (#6884). Only the Inbox AI twin and the Lark agent, whose launchers must be checked
-		// compatible, require the purpose's own list to name it (#19060).
+		// A task can synthesize a placeholder during a discovery outage (#6884).
+		// A managed account still needs a matching entry on this computer.
+		if !r.Verified && strings.HasPrefix(p.ID, "task.") && strings.HasPrefix(name, "agy@") {
+			check := p
+			check.Effective = b
+			if !s.purposeMachineOffers(ctx, check) {
+				return i18n.Err("assistant-models.err_provider_missing")
+			}
+		}
+		// The Inbox AI twin and the Lark agent require the purpose's own list to name the launcher (#19060).
 		if !r.Verified && (p.ID == PurposeAgent || p.ID == PurposeLarkAgent) {
 			if provider != nil {
 				if !slices.Contains(p.ProviderIDs, b.Provider) {
@@ -775,10 +830,25 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 			}
 		}
 	} else {
+		// The provider list leaves out a runtime's launchers (listedRCLauncher): New Agents may default to one a
+		// computer's New Agent picker offers (#44338), as the main chat may (#11772). The picker's description of it
+		// stands in for the provider below (model probe, effort, permission mode).
+		if p.ID == "agent.new" && provider == nil {
+			if provider = s.agentNewRuntimeProvider(ctx, b.Provider); provider != nil {
+				runtimeAgentDefault = true
+				runtimeReader = s.runtimeAgentModelMachine(ctx, *provider)
+			}
+			if wantRuntimeReader != "" && runtimeReader != wantRuntimeReader {
+				return errAgentRuntimeReaderChanged
+			}
+			if provider != nil && b.Model != "" && runtimeReader == "" {
+				return i18n.Err("assistant-models.err_provider_missing")
+			}
+		}
 		if provider == nil {
 			return i18n.Err("assistant-models.err_provider_missing")
 		}
-		if !slices.Contains(p.ProviderIDs, b.Provider) {
+		if !runtimeAgentDefault && !slices.Contains(p.ProviderIDs, b.Provider) {
 			return purposeUnsupportedError(p.ID)
 		}
 	}
@@ -885,7 +955,9 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 		// the model through its session's settings (models_desktop.go).
 		if (b.Model != "" || roles != nil) && !s.desktopAppProvider(ctx, b.Provider) && (provider == nil || provider.Kind != proto.KindFallback) {
 			machine := ""
-			if p.MachineID == "" {
+			if runtimeAgentDefault {
+				machine = runtimeReader
+			} else if p.MachineID == "" {
 				// Like the model picker, unbound purposes use an online candidate;
 				// with none available, saving leaves the model unverified.
 				machine, _ = s.pickMachine(ctx, provider.Machines, "")
@@ -903,6 +975,12 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 				params := map[string]any{"model": b.Model}
 				if headlessPurpose(p) {
 					params["purpose"] = "assistant"
+				} else if runtimeAgentDefault {
+					if d, ok := s.host.Device(ctx, machine); ok {
+						if host := AgentStartHost(d, ""); host != "" {
+							params["host"] = host
+						}
+					}
 				}
 				// Older nodes only check --model. A role preflight can veto the
 				// edit, never attest that a future session will accept the roles.
@@ -941,7 +1019,9 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 						return errLarkAgentLauncher
 					}
 				case "agent.new":
-					if result.Agent != "claude" && result.Agent != "codex" && result.Agent != "agy" && result.Agent != "omp" && result.Agent != "traex" {
+					// A runtime must answer as the agent the picker advertised, even if a namesake could otherwise run.
+					if runtimeAgentDefault && result.Agent != provider.Agent || !runtimeAgentDefault &&
+						result.Agent != "claude" && result.Agent != "codex" && result.Agent != "agy" && result.Agent != "omp" && result.Agent != "traex" {
 						return i18n.Err("assistant-models.err_agent_launcher")
 					}
 				case kb.PurposeMeetingRoom:

@@ -144,7 +144,7 @@ func RunHook(ctx context.Context, args []string, stdin io.Reader, stdout io.Writ
 }
 
 // GateWordsFlag marks the Bash hook of the Agents Persona starts on a Mac (node/generated.go): only a Bash command
-// that mentions one of its words (comma-separated) goes to the node's gates (node/cua_gate.go, node/op_gate.go); any
+// that mentions one of its words (comma-separated) goes to the node's gates (node/cua_gate.go, node/secgate/secrets/op_gate.go); any
 // other returns at once, so the Agent's Bash never waits on the node, not even while it restarts. The words are
 // matched as whole words, so "open" and "grep op" do not count as an `op` call.
 const GateWordsFlag = "--gate-words"
@@ -173,13 +173,27 @@ func mentionsGateWord(input json.RawMessage, words string) bool {
 	return false
 }
 
-// mentionsWord checks a shell command after its quotes and escapes are removed: `o'p'` runs the same program as `op`.
+var (
+	gateWordLineCont   = strings.NewReplacer("\\\r\n", "", "\\\n", "")
+	gateWordQuoteStrip = strings.NewReplacer("'", "", "\"", "", "\\", "")
+)
+
+// mentionsWord checks a shell command after line continuations, quotes, and escapes are removed:
+// `o'p'` and `o\<newline>p` run the same program as `op`, and `$OP`/`${OP}` reference it even inside
+// compound syntax that shellcmd.Split does not parse.
 func mentionsWord(s, word string) bool {
 	if containsWord(s, word) {
 		return true
 	}
-	cleaned := strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(s)
+	norm := gateWordLineCont.Replace(s)
+	if norm != s && containsWord(norm, word) {
+		return true
+	}
+	cleaned := gateWordQuoteStrip.Replace(norm)
 	if containsWord(cleaned, word) {
+		return true
+	}
+	if containsVarRef(norm, word) {
 		return true
 	}
 	segs, ok := shellcmd.Split(s)
@@ -198,6 +212,52 @@ func mentionsWord(s, word string) bool {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// containsVarRef reports whether s contains a shell variable expansion ($WORD or ${WORD...}) whose
+// identifier matches word case-insensitively on a full identifier boundary (so ${OL} matches "ol"
+// while ${OL_BIN} does not).
+func containsVarRef(s, word string) bool {
+	if word == "" || !strings.ContainsRune(s, '$') {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '$' {
+			continue
+		}
+		bs := 0
+		for k := i - 1; k >= 0 && s[k] == '\\'; k-- {
+			bs++
+		}
+		if bs%2 == 1 {
+			continue
+		}
+		j := i + 1
+		braced := false
+		if j < len(s) && s[j] == '{' {
+			braced = true
+			j++
+		}
+		if j+len(word) > len(s) || !strings.EqualFold(s[j:j+len(word)], word) {
+			continue
+		}
+		end := j + len(word)
+		if end < len(s) && wordByte(s[end]) {
+			continue
+		}
+		if braced {
+			if end >= len(s) {
+				continue
+			}
+			switch s[end] {
+			case '}', ':', '-', '=', '+', '?', '#', '%', '/':
+			default:
+				continue
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -267,6 +327,9 @@ func runHookRequest(ctx context.Context, input json.RawMessage, pane string, res
 		return json.RawMessage(`{"continue":true}`)
 	}
 	req := Request{Kind: "hook", Input: input, Pane: pane, Attempt: NewAttempt(), WriteBoundary: writeBoundary, DispatchReadonly: dispatchReadonly, ReadonlyOnly: readonlyOnly, ResultContext: resultContext}
+	if cached.HookEventName == "SessionStart" {
+		req.CategoriesFile = liveCategoriesFile(os.Getenv)
+	}
 	req.AgentPID, req.AgentStart = AgentOf(input)
 	line, err := dialHook(ctx, cached.HookEventName, req, Dial)
 	if err != nil {
@@ -472,4 +535,10 @@ func ReadClaudeSessionID(path string) string {
 		return ""
 	}
 	return f.SessionID
+}
+
+// IsGlobalHookCommand reports whether cmd is one of Persona's report-only global hook entries.
+func IsGlobalHookCommand(cmd string) bool {
+	f := strings.Fields(cmd)
+	return len(f) >= 3 && f[len(f)-2] == "hook" && f[len(f)-1] == GlobalHookFlag
 }

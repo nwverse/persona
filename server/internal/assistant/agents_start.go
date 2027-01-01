@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/titlelang"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -58,6 +57,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 	}
 	params := p.Params
 	delete(params, "external")
+	conversationhistory.StripUntrustedParams(params)
 	resume, _ := params["resume_session_id"].(string)
 	if err := larkxdm.EndorseAgentResume(params, resume, func(id string) string { return s.visitorOfNonGuest(ctx, p.MachineID, id) }); err != nil {
 		return nil, err
@@ -87,7 +87,7 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 		if err != nil {
 			return nil, err
 		}
-		s.models().ApplyResolvedToParams(ctx, resolved, params)
+		s.models().ApplyResolvedToParams(ctx, resolved, params, agent)
 		delete(params, "capability")
 		delete(params, "channel")
 		note := models.FormatLaunchNotices(resolved, s.appLang(ctx, p.Lang))
@@ -163,6 +163,7 @@ func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (m
 		params = map[string]any{}
 	}
 	delete(params, "external")
+	conversationhistory.StripUntrustedParams(params)
 	if launcher, _ := params["launcher"].(string); proto.IsExternalLauncher(launcher) {
 		return nil, badRequest(i18n.Err("external-adapter.purpose_unsupported"), s.models().RequestCtxLang(ctx))
 	}
@@ -175,58 +176,11 @@ func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (m
 	return params, nil
 }
 
-// tabNameSyncTimeout is the agent.title budget on the paths that still answer a caller: the
-// agents.tab_name bus method and the autonameTabs batch. It stays at the original eight seconds;
-// only the detached start-naming job uses the longer agentTitleAsyncTimeout. A var so tests can
-// compress it.
-var tabNameSyncTimeout = 8 * time.Second
-
-// tabName is tabNameWithTimeout with the short synchronous budget.
-func (s *Service) tabName(ctx context.Context, prompt string) string {
-	return s.tabNameWithTimeout(ctx, prompt, tabNameSyncTimeout)
-}
-
-// tabNameWithTimeout asks agent.title for a short localized Agent title using the given model budget.
-// "" when there is no message or the model fails: the session keeps its placeholder.
-func (s *Service) tabNameWithTimeout(ctx context.Context, prompt string, timeout time.Duration) string {
-	prompt = strings.TrimSpace(prompt)
-	if prompt == "" {
-		return ""
-	}
-	if r := []rune(prompt); len(r) > 1500 {
-		prompt = string(r[:1500])
-	}
-	lang := titlelang.Hint(prompt)
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	r, err := s.models().PurposeModel("agent.title").Chat(cctx, ai.Request{
-		System:          prompts.RenderTabName(),
-		Messages:        []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderTabNameInput(prompts.TabNameInput{Prompt: prompt, Language: lang})}},
-		MaxTokens:       200,
-		DisableThinking: true,
-	})
-	if err != nil {
-		if !ai.IsPaused(err) {
-			s.logf("tab name: %v", err)
-		}
-		return ""
-	}
-	cleaned := stripTitleThinking(r.Text)
-	if titleReplyIsThinkingLeak(cleaned) {
-		s.logf("tab name: dropped thinking leakage %q", clip(oneLine(r.Text), 80))
-		return ""
-	}
-	name := agentnaming.FinalizeTitle(r.Text, prompt, lang, true)
-	if name == "" {
-		s.logf("tab name: nothing usable in %q", clip(oneLine(r.Text), 80))
-	}
-	return name
-}
-
 // nameStartedAgent records the dispatched Agent's initial Persona title. Use the actual tab label when the host
-// made the requested name unique. Default placeholders stay out of InitialTitle so background naming can replace them.
+// made the requested name unique. Default placeholders stay out of InitialTitle so background naming can replace them,
+// and runtime sessions (such as T3 Code) keep their own runtime-reported titles without a local placeholder overlay.
 func (s *Service) nameStartedAgent(ctx context.Context, machine string, c proto.Session, requested string) string {
-	if requested == "" || c.SessionID == "" {
+	if requested == "" || c.SessionID == "" || c.SourceKind == proto.SourceRuntime {
 		return requested
 	}
 	title := cmp.Or(c.HerdrTabName(), requested)
@@ -302,8 +256,8 @@ func (s *Service) autonameTabs(ctx context.Context, dryRun, all bool) []TabRenam
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			if names[i] = s.tabName(ctx, t.c.Title); names[i] == "" { // the small model comes back empty now and then
-				names[i] = s.tabName(ctx, t.c.Title)
+			if names[i] = s.agentNaming().TabNameSynchronously(ctx, t.c.Title); names[i] == "" { // the small model comes back empty now and then
+				names[i] = s.agentNaming().TabNameSynchronously(ctx, t.c.Title)
 			}
 		}()
 	}
@@ -318,7 +272,7 @@ func (s *Service) autonameTabs(ctx context.Context, dryRun, all bool) []TabRenam
 		}
 		ws := taken[t.machine+"/"+t.c.SpaceID]
 		delete(ws, t.c.SlotName) // its own old name is free again
-		r.To = uniqueName(names[i], ws)
+		r.To = agentnaming.UniqueName(names[i], ws)
 		ws[r.To] = true
 		if !dryRun && r.To != r.From {
 			cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -330,16 +284,4 @@ func (s *Service) autonameTabs(ctx context.Context, dryRun, all bool) []TabRenam
 		out = append(out, r)
 	}
 	return out
-}
-
-// uniqueName is name, or name-2, name-3… when taken.
-func uniqueName(name string, taken map[string]bool) string {
-	if !taken[name] {
-		return name
-	}
-	for i := 2; ; i++ {
-		if n := fmt.Sprintf("%s-%d", name, i); !taken[n] {
-			return n
-		}
-	}
 }

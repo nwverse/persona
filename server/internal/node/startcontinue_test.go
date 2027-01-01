@@ -78,6 +78,7 @@ func TestStartContinueAnswersInTheKeptTab(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, 10*time.Second, 10*time.Second)
+	n.readyPoll = 20 * time.Millisecond
 	s := stuckAsyncStart(t, n, f, home, omzQuestion)
 	args := s.StartErrorArgs
 	if s.StartErrorCode != proto.CodeShellWaiting || args["line"] != omzQuestion || args["pane"] != "w1:p2" ||
@@ -120,7 +121,7 @@ func TestStartContinueAnswersInTheKeptTab(t *testing.T) {
 		t.Errorf("typed %q into the kept tab", got)
 	}
 	n.mu.Lock()
-	bound := n.panes["w1:p2"]
+	bound := n.panes.View().Session("w1:p2")
 	_, kept := n.keptStarts["w1:p2"]
 	n.mu.Unlock()
 	if bound != startID || kept {
@@ -177,6 +178,7 @@ func TestStartContinueAfterAnAnswerAtTheComputer(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, 10*time.Second, 10*time.Second)
+	n.readyPoll = 20 * time.Millisecond
 	stuckAsyncStart(t, n, f, home, omzQuestion)
 	f.setScreen("w1:p2", "Last login: today\n"+omzQuestion+" \n% ") // answered on the computer: the prompt is back
 	claudeUpOnStart(t, f, "w1:p2")
@@ -210,6 +212,7 @@ func TestStartContinueAfterAnAnswerAtTheComputer(t *testing.T) {
 
 	n2, f2, home2 := herdrNode(t)
 	withStartWaits(n2, 10*time.Second, 10*time.Second)
+	n2.readyPoll = 20 * time.Millisecond
 	stuckAsyncStart(t, n2, f2, home2, omzQuestion)
 	const other = "Proceed with the upgrade? [y/N]:"
 	f2.setScreen("w1:p2", "Last login: today\n"+omzQuestion+" \n"+other+" ")
@@ -235,6 +238,7 @@ func TestStartContinueSingleKeyGetsNoEnterAfterItsEcho(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, 10*time.Second, 10*time.Second)
+	n.readyPoll = 20 * time.Millisecond
 	const compinit = "Ignore insecure directories and continue [y] or abort compinit [n]?"
 	stuckAsyncStart(t, n, f, home, compinit)
 	f.after(func(c herdrCall) {
@@ -262,17 +266,14 @@ func TestSecretStartListsNoAnswers(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, time.Second, time.Second)
-	n.secrets, n.keeperState = newSecretStage(), newAssistantKeeper()
-	staged, err := stageForTest(t, n, envVar("GITHUB_TOKEN", handoffTestValue))
-	if err != nil {
-		t.Fatal(err)
-	}
+	n.handsOn = newResidentShare().kept
+	ticket := stagedTicket(t, n)
 	watchShell(n)
 	n.shellAsk, n.shellQuiet = 300*time.Millisecond, 200*time.Millisecond
 	newShellTab(f, "zsh")
 	f.setScreen("w1:p2", "Last login: today\n"+omzQuestion+" ")
 	if _, err := request(t, n, "session.start", map[string]any{"session_id": startID, "cwd": home, "workspace_id": "w1",
-		"launcher": "claude", "async": true, "secret_ticket": staged.Ticket}); err != nil {
+		"launcher": "claude", "async": true, "secret_ticket": ticket}); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.starts.wait(t.Context(), startID); rpcCode(err) != proto.CodeShellWaiting {
@@ -441,6 +442,7 @@ func TestStartAnswerAnswersAKeptTabByItsPane(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, 10*time.Second, 10*time.Second)
+	n.readyPoll = 20 * time.Millisecond
 	keptByAQuestion(t, n, f, home)
 	n.shellAsk = 10 * time.Second
 	f.after(func(c herdrCall) {
@@ -485,6 +487,7 @@ func TestStartKeysThenRetryWaitsOutTheAnsweredQuestion(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, 10*time.Second, 10*time.Second)
+	n.readyPoll = 20 * time.Millisecond
 	keptByAQuestion(t, n, f, home)
 	n.shellAsk = 10 * time.Second
 	f.after(func(c herdrCall) {

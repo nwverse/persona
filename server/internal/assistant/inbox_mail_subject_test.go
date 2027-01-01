@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -24,11 +25,12 @@ func TestMailWithoutASubjectIsGroupedBySender(t *testing.T) {
 		{Mailbox: "INBOX", UID: 2, Subject: "", From: news, Date: d, Snippet: "本周精选"},
 		{Mailbox: "INBOX", UID: 3, Subject: "Re:", From: boss, To: me, Date: d, Snippet: "地点不变"},
 	}}
-	items := b.applyMail(a, a.Messages, now)
+	items := b.sources.Mail(a, a.Messages, now)
 	if len(items) != 2 {
 		t.Fatalf("%d items, want the boss's and the newsletter's apart", len(items))
 	}
-	for _, it := range items {
+	for _, r := range items {
+		it := b.liveItem(r)
 		switch it.Sender {
 		case "老板":
 			if it.Count != 2 || !it.Mail.Direct || it.Preview != "地点不变" {
@@ -42,7 +44,7 @@ func TestMailWithoutASubjectIsGroupedBySender(t *testing.T) {
 			t.Errorf("an item from %q", it.Sender)
 		}
 	}
-	if mailThread("周报", "a@example.com") != mailThread("Re: 周报", "b@example.com") {
+	if source.MailThread("周报", "a@example.com") != source.MailThread("Re: 周报", "b@example.com") {
 		t.Fatal("a subject no longer groups replies from different senders")
 	}
 }

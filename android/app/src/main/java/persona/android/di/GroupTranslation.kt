@@ -145,6 +145,8 @@ internal fun ChatAppBindings.inGroup(names: GroupNames): ChatAppBindings {
         skillCatalog = skillCatalog?.inGroup(names),
         swarmBoard = swarmBoard?.inGroup(names),
         artifacts = artifacts?.inGroup(names),
+        bots = bots?.inGroup(names),
+        botChats = botChats?.inGroup(names),
     )
 }
 
@@ -558,6 +560,13 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
     val source = this
     return object : AssistantManagement {
         override fun forManager(manager: String?) = source.forManager(manager).inGroup(names)
+        override val usageHistory get() = source.usageHistory
+        override suspend fun knowledgeOverview() = source.knowledgeOverview()
+        override suspend fun agentHighlights() = source.agentHighlights().map { section ->
+            section.copy(rows = section.rows.map { row ->
+                row.copy(key = names.key(row.key), summary = row.summary?.let(names::session))
+            })
+        }
         override suspend fun warm() = source.warm()
         // The hub's plain machine ids, as the merged lists name them.
         override suspend fun readiness(probe: Boolean) = source.readiness(probe).let { r ->
@@ -614,6 +623,11 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
                     sourceMachineId = names.rawMachine(request.sourceMachineId),
                     machineId = names.rawMachine(request.machineId),
                 ),
+            )
+        override suspend fun clearDirection(session: SessionKey, request: DirectionClearRequest) =
+            source.clearDirection(
+                names.raw(session),
+                request.copy(machineId = names.rawMachine(request.machineId)),
             )
         override suspend fun endConversation(session: SessionKey) = source.endConversation(names.raw(session))
         override suspend fun compactConversation(session: SessionKey) = source.compactConversation(names.raw(session))

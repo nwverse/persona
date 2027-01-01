@@ -1,9 +1,7 @@
 // Package secgate is the node security-gate domain: the fail-closed pre-execution
-// read-only tool classifier and the plan-then permission-mode validation, together
-// with the handed-over-secret redaction engine that hides values in node output.
-//
-// The Node root keeps the *Node-coupled staging and send-path wiring and thin entry
-// points; the pure classification and redaction logic lives here.
+// read-only tool classifier, the plan-then permission-mode validation and the
+// environment that keeps the 1Password CLI from Persona's Agents. How secrets reach a
+// command or an Agent is its secrets package's.
 //
 //persona:layer library
 package secgate
@@ -18,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/readonlycmd"
 	"github.com/nwverse/persona/server/internal/shellread"
@@ -32,6 +31,15 @@ const (
 	// ReadonlyPluginName is the Claude Code plugin name for the read-only dispatch PreToolUse hook.
 	ReadonlyPluginName = "persona-readonly-hooks"
 )
+
+// EnforcedReadonlyMode selects the wire mode for both starts and follow-up sends.
+// Antigravity and launchers without plan use a separate gate in default mode.
+func EnforcedReadonlyMode(agent string, modes proto.PermissionModeSet) string {
+	if agent != "agy" && modes.Has(proto.ModePlan) {
+		return proto.ModePlan
+	}
+	return proto.ModeDefault
+}
 
 // IsAllowedReadonlyBuiltin reports whether toolName is a known non-mutating Claude Code built-in
 // that a readonly dispatch may run without command inspection.
@@ -150,27 +158,6 @@ func EvaluateDispatchReadonly(event, sid, tool, mcpServerName string, input json
 	return EvaluateWithServer(tool, mcpServerName, input, cmp.Or(cwd, stCwd), external, stateDirs...), true
 }
 
-// ClaudeStartMode returns the Claude CLI permission mode for a start or restore.
-// Enforced read-only dispatches must not launch Claude in plan mode (which requires writing a plan
-// file and calling ExitPlanMode) or bypassPermissions (which drops Claude's PermissionRequest second
-// gate). Launching in default (ask) mode avoids plan mode while keeping both PreToolUse readonlyguard
-// and PermissionRequest / hub capability rules active.
-func ClaudeStartMode(mode string, enforceReadonly bool) string {
-	if enforceReadonly {
-		return proto.ModeDefault
-	}
-	return mode
-}
-
-// StoredClaudeMode returns the AppMode persisted in session state: enforced read-only Claude
-// dispatches keep "plan" in state so rolling back to an older node restores plan mode.
-func StoredClaudeMode(mode string, enforceReadonly bool) string {
-	if enforceReadonly {
-		return proto.ModePlan
-	}
-	return mode
-}
-
 // ResolveClaudeStart computes the CLI launch mode, persisted AppMode, post-approval plan mode,
 // herdr resume mode, explicit-mode flag, and bypass-confirmation flag for a Claude terminal start.
 func ResolveClaudeStart(mode, planThen string, enforceReadonly, fresh bool, defaultMode func() string, allowed []string) (effective, storedMode, then, resumeMode string, explicit, acceptBypass bool) {
@@ -178,24 +165,14 @@ func ResolveClaudeStart(mode, planThen string, enforceReadonly, fresh bool, defa
 	if fresh && effective == "" && defaultMode != nil {
 		effective = defaultMode()
 	}
-	effective = ClaudeStartMode(effective, enforceReadonly)
-	storedMode = StoredClaudeMode(effective, enforceReadonly)
+	effective = record.ClaudeStartMode(effective, enforceReadonly)
+	storedMode = record.StoredClaudeMode(effective, enforceReadonly)
 	then = PlanThenOf(effective, planThen, allowed)
 	acceptBypass = effective == proto.ModeBypass || then == proto.ModeBypass
 	if mode != "" || enforceReadonly {
 		explicit, resumeMode = true, effective
 	}
 	return effective, storedMode, then, resumeMode, explicit, acceptBypass
-}
-
-// BackfillClaudeMode returns the permission mode to restore into a Claude pane's resume command
-// after a node restart, translating enforced read-only sessions to default mode while preserving
-// rollback-safe "plan" in persisted state.
-func BackfillClaudeMode(appMode string, explicit, readonly, valid bool) string {
-	if !explicit && !readonly || appMode != "" && !valid {
-		return ""
-	}
-	return ClaudeStartMode(appMode, readonly)
 }
 
 // SourceClaudeMode clamps a live Claude session's attested mode to plan whenever the node enforces
@@ -209,65 +186,18 @@ func SourceClaudeMode(readonly bool, liveMode func() string) string {
 
 // ClaudeNodeHook builds one Claude Code command hook entry (native argv on Windows, shell command on POSIX).
 func ClaudeNodeHook(goos, bin, dir, command, homeFlag string, timeout int) map[string]any {
-	h := map[string]any{"type": "command", "command": command, "timeout": timeout}
-	if goos == "windows" {
-		args := []string{"hook"}
-		if dir != "" {
-			args = append(args, homeFlag, dir)
-		}
-		h["command"], h["args"] = bin, args
-	}
-	return h
+	return ClaudeNodeHookFor(goos, false, bin, dir, command, homeFlag, timeout)
 }
 
 // HookSettingsForOS builds the ordinary Persona Claude Code hooks settings map for a given OS.
 func HookSettingsForOS(goos, bin, dir, cmd, homeFlag, resultContextFlag, cuaMatcher, powerShellEnv string) map[string]any {
-	hook := func(timeout int) map[string]any { return ClaudeNodeHook(goos, bin, dir, cmd, homeFlag, timeout) }
-	blocking := func(matcher string) map[string]any {
-		return map[string]any{"matcher": matcher, "hooks": []any{hook(86400)}}
-	}
-	notify := map[string]any{"hooks": []any{hook(10)}}
-	permission := hook(86400)
-	if args, ok := permission["args"].([]string); ok {
-		permission["args"] = append(args, resultContextFlag)
-	} else {
-		permission["command"] = cmd + " " + resultContextFlag
-	}
-	pre := []any{blocking("AskUserQuestion"), blocking("Bash"), blocking(ToolMatcher)}
-	if goos == "darwin" {
-		h := hook(60)
-		h["command"] = cmd
-		pre = append(pre, map[string]any{"matcher": cuaMatcher, "hooks": []any{h}})
-	}
-	settings := map[string]any{"hooks": map[string]any{
-		"PreToolUse":         pre,
-		"PostToolUse":        []any{notify},
-		"PostToolUseFailure": []any{notify},
-		"PermissionRequest":  []any{map[string]any{"matcher": "*", "hooks": []any{permission}}},
-		"Elicitation":        []any{blocking("*")},
-		"Notification":       []any{notify},
-		"Stop":               []any{notify},
-		"SubagentStop":       []any{notify},
-		"UserPromptSubmit":   []any{notify},
-		"PreCompact":         []any{map[string]any{"hooks": []any{hook(2)}}},
-		"SessionStart":       []any{notify},
-	}}
-	if goos == "windows" {
-		settings["env"] = map[string]any{powerShellEnv: "1"}
-		settings["defaultShell"] = "powershell"
-	}
-	return settings
+	return hookSettingsMap(goos, false, bin, dir, cmd, homeFlag, resultContextFlag, cuaMatcher, powerShellEnv, true)
 }
 
 // ReadonlyPreToolEntry builds the wildcard fail-closed PreToolUse hook block attached only to
 // read-only Claude dispatches.
 func ReadonlyPreToolEntry(goos, bin, dir, command, homeFlag, readonlyFlag string) map[string]any {
-	h := ClaudeNodeHook(goos, bin, dir, command, homeFlag, 86400)
-	if args, ok := h["args"].([]string); ok {
-		h["args"] = append(args, readonlyFlag)
-	}
-	h["onFailure"] = "block"
-	return map[string]any{"matcher": DispatchMatcher, "hooks": []any{h}}
+	return ReadonlyPreToolEntryFor(goos, false, bin, dir, command, homeFlag, readonlyFlag)
 }
 
 // HookCmd formats a Persona hook shell command, prefixing rootAssign(dir) when dir is set.
@@ -401,15 +331,15 @@ func PlanThenFlags(mode, then string, allowed []string) string {
 
 // GateUsageAllowed trusts a known local query or the usage wrapper in the
 // original launch directory. Never use a hook-supplied working directory.
-func GateUsageAllowed(valid, local bool, launch, fallback string, hasWrapper func(string) bool) bool {
+func GateUsageAllowed(valid, local bool, launch string, fallback func() string, hasWrapper func(string) bool) bool {
 	if !valid {
 		return false
 	}
 	if local {
 		return true
 	}
-	if launch == "" {
-		launch = fallback
+	if launch == "" && fallback != nil {
+		launch = fallback()
 	}
 	return launch != "" && hasWrapper(launch)
 }

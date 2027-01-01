@@ -45,7 +45,7 @@ func (n *Node) sessionFromProcessIn(pane string, liveByPID map[int]claudeProc) s
 		}
 		if c.pid == 0 {
 			for _, pid := range pids {
-				if _, _, found := n.claudeSessionFileInfo(pid); found {
+				if _, _, found := n.claudeDirsOwner().SessionFileInfo(pid); found {
 					c.pid = pid
 					break
 				}
@@ -71,9 +71,9 @@ func (n *Node) sessionFromKnownProcessIn(pane string, liveByPID map[int]claudePr
 	return n.sessionOfPIDIn(pane, c.pid, liveByPID)
 }
 
-// sessionOfPID is the session the claude with pid runs, from its sessions/<pid>.json; with the file gone the pane's pid
+// SessionOfPID is the session the claude with pid runs, from its sessions/<pid>.json; with the file gone the pane's pid
 // is forgotten, and the next look at the pane finds it again.
-func (n *Node) sessionOfPID(pane string, pid int) string {
+func (n *Node) SessionOfPID(pane string, pid int) string {
 	return n.sessionOfPIDIn(pane, pid, nil)
 }
 
@@ -84,7 +84,7 @@ func (n *Node) sessionOfPIDIn(pane string, pid int, liveByPID map[int]claudeProc
 	if p, hit := liveByPID[pid]; hit && p.SessionID != "" {
 		return p.SessionID
 	}
-	f, st, ok := n.claudeSessionFileInfo(pid)
+	f, st, ok := n.claudeDirsOwner().SessionFileInfo(pid)
 	if !ok {
 		n.mu.Lock()
 		if c, exists := n.panePIDs[pane]; exists && c.pid == pid { // not a newer pid a concurrent look just found
@@ -174,30 +174,26 @@ func (n *Node) processSession(pane string) string {
 	return n.processSessions[pane]
 }
 
-// bindPane records which session runs in a pane (from start() and from hook events).
-func (n *Node) bindPane(pane, id string) {
+// bindPaneSeen records that session id was just seen to run in pane at the time seen tells, zero when its agent is not
+// up yet. A session that takes the pane over has it as its RanAt, but not a process of the node's own: an assistant's
+// pane is only the one the node was started in, and observedRunning leaves it out too.
+func (n *Node) bindPaneSeen(pane, id string, seen func() time.Time) {
 	if pane == "" || (!validID(id) && !cursor.EIsCursorSessionID(id)) {
 		return
 	}
-	n.mu.Lock()
-	if n.panes == nil {
-		n.panes = map[string]string{}
-	}
-	previous := n.panes[pane]
-	if previous != id {
-		n.readonlyRegistryLocked().RevokePane(pane)
-	}
-	for oldPane, oldID := range n.panes {
-		if oldPane != pane && oldID == id {
-			delete(n.panes, oldPane)
-			n.readonlyRegistryLocked().RevokePane(oldPane)
+	var previous string
+	previous = n.state.RecordBinding(id, pane, func(record func(time.Time)) string {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		prev := n.panes.Bind(n.paneGrants(), pane, id)
+		n.terminals.Rebound(pane, prev, id)
+		if prev == id || n.processes.Has(id) {
+			record(time.Time{})
+		} else {
+			record(seen())
 		}
-	}
-	n.panes[pane] = id
-	if mark := n.agentTerms[pane]; previous != "" && previous != id && mark == previous && host.ParsePane(pane).Kind == host.Orca {
-		delete(n.agentTerms, pane)
-	}
-	n.mu.Unlock()
+		return prev
+	})
 	if ref := host.ParsePane(pane); previous != "" && previous != id && ref.Kind == host.Orca {
 		if h, ok := n.hosts.Get(host.Orca).(*orcaHost); ok {
 			h.mu.Lock()
@@ -206,32 +202,63 @@ func (n *Node) bindPane(pane, id string) {
 			}
 			h.mu.Unlock()
 		}
-		n.state.update(previous, func(st *sessionState) bool {
-			if st.Pane != pane || st.OrcaTerminal == nil {
-				return false
-			}
-			st.OrcaTerminal = nil
-			return true
-		})
+		n.state.DropOrcaReceipt(previous, pane)
 	}
-	n.state.setPane(id, pane)
 }
 
-// forgetPane drops every binding of pane: the node's, and the pane an older session's record keeps, which the hub hands
-// back on every connection (stateFile.panes). pane is a tab the engine just made, so nothing that ran in a pane of that
-// id before runs in it. herdr numbers its workspaces again after its server restarts: without this, a Codex started in
-// such a tab was listed as that older session until its thread was known, which then stayed as an extra offline Codex
-// row in the new folder (#14682).
+// reissueReadonlyGrant serves a Herdr restore reissue through the pane book's atomic bind. The state record's seen
+// timestamp is written only when the book granted the token; a pane already held by another session is left
+// untouched (no rebind, no revoke of the current grant, no bind of the late token).
+func (n *Node) reissueReadonlyGrant(token, pane, session string, grace time.Duration, seen func() time.Time) bool {
+	if pane == "" || (!validID(session) && !cursor.EIsCursorSessionID(session)) {
+		return false
+	}
+	granted := false
+	n.state.RecordBinding(session, pane, func(record func(time.Time)) string {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		previous, ok := n.panes.BindGrantOnReissue(n.paneGrants(), token, pane, session, grace)
+		if !ok {
+			return previous
+		}
+		granted = true
+		if previous == session || n.processes.Has(session) {
+			record(time.Time{})
+		} else {
+			record(seen())
+		}
+		return previous
+	})
+	return granted
+}
+
+// observePlacement reads the current pane book under the node lock for a scan write: it reports the pane holder, id's
+// own placement and the seen instant; the storage layer writes the record from these values while holding the
+// persistence lock.
+func (n *Node) observePlacement(pane, id string, seen func() time.Time, found func(holder, at string, ran time.Time)) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	v := n.panes.View()
+	at := v.PaneOf(id, pane)
+	var ran time.Time
+	if at != "" && !n.processes.Has(id) {
+		ran = seen()
+	}
+	found(v.Session(pane), at, ran)
+}
+
+// forgetPane drops every binding of pane, a tab the engine just made: the node's, with a row that waited there, and the
+// pane an older session's record keeps, which the hub hands back on every connection (record.Store.Panes). herdr numbers its
+// workspaces again after a restart: a Codex started there was listed as the older session, left as an extra row (#14682).
 func (n *Node) forgetPane(pane string) {
 	if pane == "" {
 		return
 	}
-	n.mu.Lock()
-	delete(n.panes, pane)
-	n.readonlyRegistryLocked().RevokePane(pane)
+	n.mu.Lock()                              // a binding under way writes its record first, for the look below to find (record.Store.RecordBinding)
+	n.panes.ForgetPane(n.paneGrants(), pane) // the row's record is among those below
 	n.mu.Unlock()
 	if n.state != nil {
-		n.state.forgetPane(pane)
+		n.state.ForgetTab(pane)
 	}
 }
 

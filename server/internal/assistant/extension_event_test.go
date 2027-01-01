@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -38,12 +41,8 @@ func mainStatus(f *fakeHub, status string) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: status})
 }
 
-func queueOf(s *Service, to string) []relayMsg {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	s.relayLocked(context.Background())
-	return append([]relayMsg(nil), b.st.Queue[to]...)
+func queueOf(s *Service, to string) []relay.Message {
+	return queuedRelays(s, to)
 }
 
 func TestExtensionEventGoesIntoTheIdleMainConversation(t *testing.T) {
@@ -70,9 +69,8 @@ func TestExtensionEventGoesIntoTheIdleMainConversation(t *testing.T) {
 	if strings.Contains(text, "来自对话") {
 		t.Errorf("it went in as a relay between conversations:\n%s", text)
 	}
-	s.relays.mu.Lock()
-	_, hop := s.relays.st.Hops["conv1"]
-	s.relays.mu.Unlock()
+	rs := relayNow(t, s)
+	_, hop := rs.Hops["conv1"]
 	if hop {
 		t.Error("an extension's event is a hop of a chain")
 	}
@@ -80,22 +78,13 @@ func TestExtensionEventGoesIntoTheIdleMainConversation(t *testing.T) {
 		t.Errorf("queued as well: %+v", q)
 	}
 	// A warning's answer is pushed whatever its length; an info one's goes by the device's setting.
-	s.fleet.mu.Lock()
-	_, marked := s.fleet.reportSent["conv1"]
-	s.fleet.mu.Unlock()
-	if !marked {
+	if !s.fleet.done.ConsumeReportTurn("conv1", time.Now()) {
 		t.Error("the answer to a warning is not marked to be pushed")
 	}
-	s.fleet.mu.Lock()
-	delete(s.fleet.reportSent, "conv1")
-	s.fleet.mu.Unlock()
 	if _, err := event(s, "example-monitor", `{"key":"disk","title":"Disk fine again"}`); err != nil {
 		t.Fatal(err)
 	}
-	s.fleet.mu.Lock()
-	_, marked = s.fleet.reportSent["conv1"]
-	s.fleet.mu.Unlock()
-	if marked {
+	if s.fleet.done.ConsumeReportTurn("conv1", time.Now()) {
 		t.Error("an info event's answer is marked to be pushed")
 	}
 	if !strings.Contains(f.lastSend(t)["text"].(string), "Severity is info") {
@@ -153,7 +142,7 @@ func TestExtensionEventWaitsBehindARunningTurnAndFoldsSameKey(t *testing.T) {
 		t.Fatalf("queue %+v", q)
 	}
 	// Shown above the composer as who and what.
-	shown, ok := s.queuedRelays()
+	shown, ok := s.relays.WaitingSenders(context.Background())
 	if !ok || !reflect.DeepEqual(shown["conv1"], []string{"Example Monitor: Disk 99%", "Example Monitor: CPU busy", "Example Monitor: Other's disk", "Example Monitor: Disk 99% again"}) {
 		t.Fatalf("shown %v", shown)
 	}
@@ -161,7 +150,7 @@ func TestExtensionEventWaitsBehindARunningTurnAndFoldsSameKey(t *testing.T) {
 	// The turn ends: the first goes in, with its source. The queue survives a restart as it is.
 	st := s.store()
 	restarted := New(Options{Hub: f, Store: func() Store { return st }})
-	if q := queueOf(restarted, "conv1"); len(q) != 4 || q[0].Tool != extensionEventTool || q[0].From != "example-monitor" || q[0].Key != "disk" {
+	if q := queueOf(restarted, "conv1"); len(q) != 4 || q[0].Tool != relay.ExtensionEventTool || q[0].From != "example-monitor" || q[0].Key != "disk" {
 		t.Fatalf("restored queue %+v", q)
 	}
 	mainStatus(f, proto.StatusIdle)
@@ -180,9 +169,7 @@ func TestExtensionEventLeavesTheOneGoingIn(t *testing.T) {
 	if _, err := event(s, "example-monitor", `{"key":"disk","title":"first"}`); err != nil {
 		t.Fatal(err)
 	}
-	s.relays.mu.Lock()
-	s.relays.draining["conv1"] = true
-	s.relays.mu.Unlock()
+	markSending(t, s, "conv1")
 	res, err := event(s, "example-monitor", `{"key":"disk","title":"second"}`)
 	if err != nil || res.Delivery != assistantwire.EventQueued {
 		t.Fatalf("%+v %v", res, err)
@@ -270,7 +257,7 @@ func TestExtensionEventQueueIsBounded(t *testing.T) {
 	if _, err := event(s, "example-other", `{"key":"one-more","title":"t"}`); err != nil {
 		t.Fatalf("another extension's own room: %v", err)
 	}
-	if got := s.queuedEvents("conv1", "example-monitor"); got != extEventQueueMost {
+	if got := len(slices.DeleteFunc(queueOf(s, "conv1"), func(m relay.Message) bool { return m.Tool != relay.ExtensionEventTool || m.From != "example-monitor" })); got != extEventQueueMost {
 		t.Fatalf("%d waiting", got)
 	}
 }
@@ -297,13 +284,10 @@ func TestExtensionEventQueuesWhenDeliveryFails(t *testing.T) {
 	if len(q) != 1 || q[0].Key != "disk" {
 		t.Fatalf("queue %+v, want 1 queued event", q)
 	}
-	s.relays.mu.Lock()
-	hasTimer := s.relays.holds["conv1"] != nil
-	hasFailedAt := !s.relays.failedAt["conv1"].IsZero()
-	stuckMatch := s.relays.stuck["conv1"] == q[0]
-	s.relays.mu.Unlock()
-	if !hasTimer || !hasFailedAt || !stuckMatch {
-		t.Fatalf("expected retry timer, failedAt, and stuck head after direct failure (timer=%v, failedAt=%v, stuck=%v)", hasTimer, hasFailedAt, stuckMatch)
+	hasFailedAt := !relayFacts(s).Failed["conv1"].IsZero()
+	stuckMatch := !relayFacts(s).MsgFail["conv1"][relay.MessageID("conv1", q[0])].IsZero()
+	if !hasFailedAt || !stuckMatch {
+		t.Fatalf("expected failedAt and stuck head after direct failure (failedAt=%v, stuck=%v)", hasFailedAt, stuckMatch)
 	}
 
 	// Clearing the node error within relayRetryGap must not let SessionsChanged bypass backoff.
@@ -420,13 +404,6 @@ func TestExtensionEventSecondEventDoesNotBypassBackoffForStuckHead(t *testing.T)
 		if res, err := event(s, "example-monitor", `{"key":"disk","title":"Disk 92%"}`); err != nil || res.Delivery != assistantwire.EventQueued {
 			t.Fatalf("%+v %v", res, err)
 		}
-		s.relays.mu.Lock()
-		_, waiting := s.relays.roleChange["conv1"]
-		s.relays.mu.Unlock()
-		if !waiting {
-			t.Fatal("expected roleChange gate after CodeConversationBusy direct failure")
-		}
-
 		f.mu.Lock()
 		f.failAssistant = nil
 		f.mu.Unlock()
@@ -504,7 +481,7 @@ func TestExtensionEventDirectFailureDoesNotStallConcurrentHead(t *testing.T) {
 	}()
 
 	<-entered
-	if n := s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "hello first", At: time.Now().UTC()}); n != 1 {
+	if n := s.queueRelay("conv1", relay.Message{From: "conv2", FromTitle: "Planning", Tool: "conversation_send", Text: "hello first", At: time.Now().UTC()}); n != 1 {
 		t.Fatalf("queueRelay returned %d, want 1", n)
 	}
 	close(release)
@@ -521,12 +498,9 @@ func TestExtensionEventDirectFailureDoesNotStallConcurrentHead(t *testing.T) {
 	if len(q) != 1 || q[0].Key != "disk" {
 		t.Fatalf("expected only the failed event in queue, got %+v", q)
 	}
-	s.relays.mu.Lock()
-	hasTimer := s.relays.holds["conv1"] != nil
-	hasFailedAt := !s.relays.failedAt["conv1"].IsZero()
-	s.relays.mu.Unlock()
-	if hasTimer || hasFailedAt {
-		t.Fatalf("direct failure with non-head queue wrote backoff state (timer=%v, failedAt=%v)", hasTimer, hasFailedAt)
+	hasFailedAt := !relayFacts(s).Failed["conv1"].IsZero()
+	if hasFailedAt {
+		t.Fatal("direct failure with non-head queue wrote backoff state")
 	}
 }
 
@@ -567,15 +541,12 @@ func TestExtensionEventSessionsChangedDuringPublishLeavesNoStaleFailedAt(t *test
 	}()
 
 	<-pubEntered
-	s.relays.mu.Lock()
-	timerDuringPub := s.relays.holds["conv1"]
-	hasFailedDuringPub := !s.relays.failedAt["conv1"].IsZero()
-	_, hasStuckDuringPub := s.relays.stuck["conv1"]
-	s.relays.mu.Unlock()
-	if timerDuringPub == nil || !hasFailedDuringPub || !hasStuckDuringPub {
+	hasFailedDuringPub := !relayFacts(s).Failed["conv1"].IsZero()
+	hasStuckDuringPub := len(relayFacts(s).MsgFail["conv1"]) == 1
+	if !hasFailedDuringPub || !hasStuckDuringPub {
 		close(pubRelease)
 		<-done
-		t.Fatalf("expected atomic backoff state before publish (timer=%v, failedAt=%v, stuck=%v)", timerDuringPub != nil, hasFailedDuringPub, hasStuckDuringPub)
+		t.Fatalf("expected atomic backoff state before publish (failedAt=%v, stuck=%v)", hasFailedDuringPub, hasStuckDuringPub)
 	}
 
 	f.mu.Lock()
@@ -593,15 +564,10 @@ func TestExtensionEventSessionsChangedDuringPublishLeavesNoStaleFailedAt(t *test
 	if out.err != nil || out.res.Delivery != assistantwire.EventQueued {
 		t.Fatalf("%+v %v", out.res, out.err)
 	}
-	s.relays.mu.Lock()
-	timerAfter := s.relays.holds["conv1"]
-	hasFailedAfter := !s.relays.failedAt["conv1"].IsZero()
-	_, hasStuckAfter := s.relays.stuck["conv1"]
-	_, hasRoleAfter := s.relays.roleChange["conv1"]
-	s.relays.mu.Unlock()
-	if len(queueOf(s, "conv1")) != 0 || hasFailedAfter || hasStuckAfter || hasRoleAfter || timerAfter != timerDuringPub {
-		t.Fatalf("stale state left on empty queue (q=%d, failedAt=%v, stuck=%v, roleChange=%v, sameTimer=%v)",
-			len(queueOf(s, "conv1")), hasFailedAfter, hasStuckAfter, hasRoleAfter, timerAfter == timerDuringPub)
+	hasFailedAfter := !relayFacts(s).Failed["conv1"].IsZero()
+	hasStuckAfter := len(relayFacts(s).MsgFail["conv1"]) != 0
+	if len(queueOf(s, "conv1")) != 0 || hasFailedAfter || hasStuckAfter {
+		t.Fatalf("stale state left on empty queue (q=%d, failedAt=%v, stuck=%v)", len(queueOf(s, "conv1")), hasFailedAfter, hasStuckAfter)
 	}
 }
 
@@ -620,12 +586,9 @@ func TestExtensionEventGoneDoesNotQueueOrArmTimer(t *testing.T) {
 	if len(queueOf(s, "conv1")) != 0 {
 		t.Fatalf("gone conversation left queued event: %+v", queueOf(s, "conv1"))
 	}
-	s.relays.mu.Lock()
-	hasTimer := s.relays.holds["conv1"] != nil
-	hasFailedAt := !s.relays.failedAt["conv1"].IsZero()
-	s.relays.mu.Unlock()
-	if hasTimer || hasFailedAt {
-		t.Fatalf("gone conversation armed timer or failedAt (timer=%v, failedAt=%v)", hasTimer, hasFailedAt)
+	hasFailedAt := !relayFacts(s).Failed["conv1"].IsZero()
+	if hasFailedAt {
+		t.Fatal("gone conversation wrote failedAt")
 	}
 }
 
@@ -702,9 +665,11 @@ func TestExtensionEventRoleChangeRefreshesSessionSnapshot(t *testing.T) {
 	t.Cleanup(func() { relayRetryGap = gap })
 	t.Cleanup(func() { stopRelayTimer(s, "conv1") })
 
+	var tries atomic.Int64
 	s.hub = &gatedHub{
 		Hub: f,
 		onSend: func(_ context.Context, _ DeviceCall) (json.RawMessage, error, bool) {
+			tries.Add(1)
 			f.setSessions("server", proto.Session{
 				SessionID: "conv1",
 				MachineID: "server",
@@ -720,12 +685,9 @@ func TestExtensionEventRoleChangeRefreshesSessionSnapshot(t *testing.T) {
 	if err != nil || res.Delivery != assistantwire.EventQueued {
 		t.Fatalf("%+v %v", res, err)
 	}
-	s.relays.mu.Lock()
-	sawWork, waiting := s.relays.roleChange["conv1"]
-	s.relays.mu.Unlock()
-	if !waiting || !sawWork {
-		t.Fatalf("expected roleChange[conv1]=true from refreshed session snapshot, got waiting=%v sawWork=%v", waiting, sawWork)
-	}
+	// The work was seen, so the first list without it is its end: the event goes in again inside the gap.
+	s.drainRelays("server", []proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}})
+	waitFor(t, "the try at the end of the work the refreshed snapshot showed", func() bool { return tries.Load() == 2 && drainFinished(s, "conv1") })
 }
 
 // An in-doubt direct delivery preserves TriedAt so a subsequent drain checks the transcript instead of sending twice.
@@ -846,61 +808,9 @@ func TestExtensionEventRefusedForGoodDoesNotClogTheQueue(t *testing.T) {
 			t.Fatalf("event %d left queued or draining state: q=%d draining=%v", i, len(queueOf(s, "conv1")), drainingNow(s, "conv1"))
 		}
 	}
-	s.relays.mu.Lock()
-	hasTimer := s.relays.holds["conv1"] != nil
-	hasFailedAt := !s.relays.failedAt["conv1"].IsZero()
-	s.relays.mu.Unlock()
-	if hasTimer || hasFailedAt {
-		t.Fatalf("permanent refusal armed timer or failedAt (timer=%v, failedAt=%v)", hasTimer, hasFailedAt)
-	}
-}
-
-// Queued extension events still wait out the active owner turn (ownerTurns), then deliver without being held for the
-// post-turn ownerPresentFor window (#18288). Since #27788 no relay source waits for owner silence after the turn:
-// ordinary and supervision relays go in at the same boundary, and rate-limit Due still applies.
-func TestExtensionEventHoldLockedWaitsForOwnerTurnNotPresenceWindow(t *testing.T) {
-	presenceTimes(t, 2*time.Minute, 5*time.Minute)
-	b := &relayBook{st: relayState{Queue: map[string][]relayMsg{}}}
-	bindRelayTimings(t, b)
-	now := time.Now()
-	b.ownerSpokeLocked("conv1", now.Add(-30*time.Second))
-
-	extMsg := relayMsg{Tool: extensionEventTool, From: "example-monitor", Key: "status", At: now}
-	ordMsg := relayMsg{Tool: "conversation_send", At: now}
-	supMsg := relayMsg{Tool: superviseTool, At: now}
-
-	// While ownerTurns is armed (before working is seen), extension events wait for the turn gate.
-	if got, want := b.holdLocked("conv1", extMsg, now, false), ownerTurnStartWait-30*time.Second; got != want {
-		t.Fatalf("armed ownerTurns: holdLocked=%s, want %s", got, want)
-	}
-	// Once the owner turn is seen working, extension events wait for the round to finish.
-	b.ownerRoundsSeenLocked([]proto.Session{{SessionID: "conv1", Status: proto.StatusWorking}}, now)
-	if got, want := b.holdLocked("conv1", extMsg, now, false), ownerTurnMax-30*time.Second; got != want {
-		t.Fatalf("working ownerTurns: holdLocked=%s, want %s", got, want)
-	}
-	// While the round runs, ordinary and supervision relays wait for it too.
-	for _, msg := range []relayMsg{ordMsg, supMsg} {
-		if got, want := b.holdLocked("conv1", msg, now, false), ownerTurnMax-30*time.Second; got != want {
-			t.Fatalf("working ownerTurns: %s held %s, want %s", msg.Tool, got, want)
-		}
-	}
-	// When the round ends, nothing waits out ownerPresentFor, though the owner spoke 30 seconds ago.
-	b.ownerRoundsSeenLocked([]proto.Session{{SessionID: "conv1", Status: proto.StatusDone}}, now)
-	for _, msg := range []relayMsg{extMsg, ordMsg, supMsg} {
-		if got := b.holdLocked("conv1", msg, now, false); got != 0 {
-			t.Fatalf("post-turn %s held %s, want 0", msg.Tool, got)
-		}
-	}
-	// Rate-limit Due still applies to extension events.
-	dueMsg := extMsg
-	dueMsg.Due = now.Add(20 * time.Second)
-	if got, want := b.holdLocked("conv1", dueMsg, now, false), 20*time.Second; got != want {
-		t.Fatalf("rate-limited extension event held %s, want %s", got, want)
-	}
-	// pickLocked skips a rate-limited extension event and picks the ordinary relay behind it at once.
-	b.st.Queue["conv1"] = []relayMsg{dueMsg, ordMsg}
-	if i, wait := b.pickLocked("conv1", false, now, false); i != 1 || wait != 0 {
-		t.Fatalf("pickLocked=%d wait=%s, want index 1 wait 0", i, wait)
+	hasFailedAt := !relayFacts(s).Failed["conv1"].IsZero()
+	if hasFailedAt {
+		t.Fatal("permanent refusal wrote failedAt")
 	}
 }
 
@@ -917,14 +827,12 @@ func TestExtensionEventDeliversWhenOwnerTurnEndsInsidePresenceWindow(t *testing.
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
 	working := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 	f.setSessions("server", working)
-	s.setSessions("server", []proto.Session{working})
+	listRows(s, "server", []proto.Session{working})
 	waitFor(t, "owner turn marked working", func() bool {
-		s.relays.mu.Lock()
-		defer s.relays.mu.Unlock()
-		return s.relays.ownerTurns["conv1"].working
+		return relayMemoryOf(s).Owner["conv1"].Working
 	})
 	// Queue an ordinary relay ahead of the extension event while the turn is running.
-	s.relayOrQueue(ctx, "conv1", relayMsg{From: "conv2", FromTitle: "Side", Tool: "conversation_send", Text: "ordinary waiting", At: time.Now().UTC()})
+	s.relayOrQueue(ctx, "conv1", relay.Message{From: "conv2", FromTitle: "Side", Tool: "conversation_send", Text: "ordinary waiting", At: time.Now().UTC()})
 	res, err := event(s, "example-monitor", `{"key":"task-1","title":"Interactive state resumed","state":"resumed"}`)
 	if err != nil || res.Delivery != assistantwire.EventQueued {
 		t.Fatalf("extension event while working: res=%+v err=%v, want queued", res, err)
@@ -932,14 +840,14 @@ func TestExtensionEventDeliversWhenOwnerTurnEndsInsidePresenceWindow(t *testing.
 	if f.sent() != 0 {
 		t.Fatalf("delivered while owner turn still working: %d sends", f.sent())
 	}
-	s.setSessions("server", []proto.Session{working})
+	listRows(s, "server", []proto.Session{working})
 	if f.sent() != 0 || len(queueOf(s, "conv1")) != 2 {
 		t.Fatalf("unexpected delivery during working turn: sent=%d queue=%d", f.sent(), len(queueOf(s, "conv1")))
 	}
 	// Owner turn finishes while ownerPresentFor (1h) is still active: neither queued message waits it out.
 	done := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusDone}
 	f.setSessions("server", done)
-	s.setSessions("server", []proto.Session{done})
+	listRows(s, "server", []proto.Session{done})
 	waitFor(t, "the first queued message delivered after owner turn ends", func() bool {
 		return f.sent() == 1 && len(queueOf(s, "conv1")) == 1 && !drainingNow(s, "conv1")
 	})
@@ -950,8 +858,8 @@ func TestExtensionEventDeliversWhenOwnerTurnEndsInsidePresenceWindow(t *testing.
 		t.Fatal("reused the owner turn's idle boundary")
 	}
 	// The first message's own turn releases the second.
-	s.setSessions("server", []proto.Session{working})
-	s.setSessions("server", []proto.Session{done})
+	listRows(s, "server", []proto.Session{working})
+	listRows(s, "server", []proto.Session{done})
 	waitFor(t, "the second queued message delivered after the next turn", func() bool {
 		return f.sent() == 2 && len(queueOf(s, "conv1")) == 0 && !drainingNow(s, "conv1")
 	})
@@ -1063,7 +971,7 @@ func TestExtensionEventRejectsIneligibleAndInvalidConversationID(t *testing.T) {
 		proto.Session{SessionID: "room-1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "bg-sup-1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 	)
-	if _, err := s.setArchived(ctx, "server", "conv-archived-store", true, "user"); err != nil {
+	if _, err := s.archive().Set(ctx, "server", "conv-archived-store", true, "user"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.guestSet(ctx, "server", "guest-1", []string{"example_tool"}); err != nil {

@@ -16,7 +16,7 @@ import type {
 import type { ExtensionUIStreamSnapshot, ExtensionViewRecord } from '../core/ExtensionViewTree';
 import { url, util } from '@kit.ArkTS';
 import { ClientModel } from './ClientModel';
-import { extensionAllSlotsPath, extensionIdentity } from './Compatibility';
+import { extensionIdentity } from './Compatibility';
 import { segment } from './HubRepository';
 import { Wire } from './Wire';
 import type { ResourceRow } from './Wire';
@@ -28,7 +28,8 @@ import { parseConversationIntent, validConversationOrigin } from '../core/Extens
 import { HARMONY_STREAM_V1_UI_VERSION, HARMONY_VIEW_UI_VERSION } from '../core/SurfaceStream';
 import { ViewDataModelStore } from '../core/ViewExpr';
 import {
-  actionForStreamEvent, extensionUIActionSlotsForView, extensionUIFieldValues, parseExtensionUIFrame, parseExtensionUIEvent,
+  ASSISTANT_CARD_COMPONENTS, actionForStreamEvent, extensionUIActionSlotsForView, extensionUIFieldValues,
+  parseExtensionUIFrame, parseExtensionUIEvent,
   reduceExtensionUIStream, streamRequestText, validStreamInteractionValue
 } from '../core/ExtensionViewTree';
 import { isUnsupportedExtensionClientError } from '../core/ExtensionSchedulesClients';
@@ -389,9 +390,7 @@ export class ExtensionUIModel implements ExtensionPresentation {
       'image', 'grid', 'carousel', 'cell_strip', 'matrix_grid', 'diagram', 'formula', 'control_bar'];
   }
   static assistantCardComponents(): string[] {
-    return ['text', 'metric', 'progress', 'row', 'button', 'link', 'field', 'divider', 'chart', 'stat_grid', 'segmented',
-      'markdown', 'table', 'empty', 'loading', 'html', 'header', 'breadcrumb', 'code', 'diff', 'image', 'grid', 'carousel',
-      'cell_strip', 'matrix_grid', 'diagram', 'formula', 'control_bar', 'graph'];
+    return ASSISTANT_CARD_COMPONENTS.slice();
   }
   static assistantCardCapabilities(): ExtensionViewRecord {
     return {
@@ -1276,7 +1275,7 @@ export class ExtensionUIModel implements ExtensionPresentation {
       return this.resolvedUploadSpecs.get(page.ui);
     }
     try {
-      const result = await client.repo().call(extensionAllSlotsPath(client.features));
+      const result = await client.repo().call('/api/v1/extensions/-/ui');
       if (!this.ownerCurrent() || this.client !== client) return undefined;
       const map = new Map<string, ExtensionUploadSpec>();
       for (const row of Wire.rows(result, 'ui')) {

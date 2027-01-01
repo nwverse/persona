@@ -50,12 +50,13 @@ type entry struct {
 	} `json:"compactMetadata"`
 	Content json.RawMessage `json:"content"`
 	Message *struct {
-		StopReason string                `json:"stop_reason"`
-		Role       string                `json:"role"`
-		Model      string                `json:"model"`
-		ID         string                `json:"id"`
-		Content    json.RawMessage       `json:"content"`
-		Usage      *tokenuse.ClaudeUsage `json:"usage"`
+		StopReason  string                `json:"stop_reason"`
+		StopDetails json.RawMessage       `json:"stop_details"`
+		Role        string                `json:"role"`
+		Model       string                `json:"model"`
+		ID          string                `json:"id"`
+		Content     json.RawMessage       `json:"content"`
+		Usage       *tokenuse.ClaudeUsage `json:"usage"`
 	} `json:"message"`
 	AITitle        string      `json:"aiTitle"`
 	CustomTitle    string      `json:"customTitle"`
@@ -177,6 +178,8 @@ type Meta struct {
 	// ContextCompacted: a compaction came after the latest reply, so the context is not known (ContextTokens 0) until
 	// the next one; the size before it no longer stands (#9207).
 	ContextCompacted bool
+	// LastCompactAt is the newest non-sidechain compaction timestamp observed in the transcript.
+	LastCompactAt time.Time
 	// ContextAt dates the native request usage behind ContextTokens: a Claude reply or a new Codex token_count.
 	// CacheTTL is the lifetime of the latest Claude prompt-cache write (#18249); Codex reports none.
 	ContextAt time.Time
@@ -300,6 +303,7 @@ type Meta struct {
 	// UpstreamErrorStreak: consecutive turns that ended in an upstream 5xx/capacity failure with no assistant work in
 	// between (#13372); turnErrorCounted ensures at most one increment per turn.
 	turnWorked          bool
+	turnRefused         bool // structured refusal awaiting a possible fallback reply
 	turnProgress        bool // visible text or a tool call, unlike thinking-only deltas that a cut-off stream may leave
 	turnSucceeded       bool
 	turnErrorCounted    bool
@@ -435,6 +439,9 @@ func (m *Meta) ObserveNamingMetadata(line []byte) {
 		!bytes.Contains(line, []byte(`"compact_boundary"`)) && !bytes.Contains(line, []byte(`"compacted"`)) &&
 		!bytes.Contains(line, []byte(`"context_compacted"`)) && !bytes.Contains(line, []byte(`"token_count"`)) &&
 		!bytes.Contains(line, []byte(`"thread_settings_applied"`)) {
+		return
+	}
+	if isPureRequestMetaLine(line) {
 		return
 	}
 	var e struct {
@@ -622,6 +629,9 @@ const (
 
 // ParseLine converts one JSONL line (1-based seq) into items, updating meta.
 func ParseLine(seq int, line []byte, meta *Meta) []proto.Item {
+	if !meta.Codex && tryParsePureRequestMeta(seq, line, meta) {
+		return nil
+	}
 	var items []proto.Item
 	if meta.Codex || isCodexLine(line) {
 		meta.Codex = true
@@ -689,10 +699,12 @@ func ParseLine(seq int, line []byte, meta *Meta) []proto.Item {
 	return items
 }
 
-// noteFirst notes the first thing said in the session, which titles it: not a notice of Orca's (orca.go).
+// noteFirst notes the first thing said in the session, which titles it: not a notice of Orca's (orca.go),
+// and not a metadata-only <attached_images> original[i]:<path> block attached to an image-only message.
 func (m *Meta) noteFirst(items []proto.Item) {
 	if m.FirstUser == "" && len(items) > 0 && items[0].Kind == proto.KindText &&
-		(items[0].Source == nil || items[0].Source.Kind != proto.SourceNotice) {
+		(items[0].Source == nil || items[0].Source.Kind != proto.SourceNotice) &&
+		!isOriginalImageNotesOnly(items[0].Text) {
 		m.FirstUser = items[0].Text
 	}
 }
@@ -774,35 +786,35 @@ func (m *Meta) trackSDKTools(it proto.Item) {
 	}
 }
 
-// The SDK can omit turn_duration. A hook invocation alone cannot prove that
-// the remaining hooks allowed the turn to finish.
+// The SDK can omit turn_duration. A stop summary that explicitly says the hooks did not prevent continuation closes
+// the turn, even when another hook failed or no hook command ran.
 func cleanStopSummary(line []byte) bool {
 	var summary struct {
-		HookInfos []struct {
-			Command string `json:"command"`
-		} `json:"hookInfos"`
-		HookErrors []json.RawMessage `json:"hookErrors"`
-		Failed     []int             `json:"failedHookErrorIndexes"`
-		Prevented  *bool             `json:"preventedContinuation"`
+		Prevented *bool `json:"preventedContinuation"`
 	}
-	if json.Unmarshal(line, &summary) != nil || summary.Prevented == nil || *summary.Prevented ||
-		summary.HookErrors == nil || len(summary.HookErrors) > 0 || len(summary.Failed) > 0 {
-		return false
-	}
-	for _, info := range summary.HookInfos {
-		if strings.TrimSpace(info.Command) != "" {
-			return true
-		}
+	return json.Unmarshal(line, &summary) == nil && summary.Prevented != nil && !*summary.Prevented
+}
+
+// sdkMetaLine reports whether a Claude Code line is trailing or request metadata: it neither writes to the
+// conversation nor ends a turn, so an SDK reply waiting for its stop summary keeps that wait across it.
+func sdkMetaLine(e entry) bool {
+	switch e.Type {
+	case "ai-title", "api-request", "api-request-blob", "api-request-route", "api-request-shape", "atis-latch",
+		"cost-state", "custom-title", "file-history-snapshot", "last-prompt", "mode", "permission-mode", "pr-link", "tools-used":
+		return true
 	}
 	return false
 }
 
 func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
-	reply, session := meta.sdkReply, meta.sdkSession
-	meta.sdkReply, meta.sdkSession = "", ""
 	var e entry
 	if err := unmarshalLine(line, &e); err != nil {
+		meta.sdkReply, meta.sdkSession = "", ""
 		return nil
+	}
+	reply, session := meta.sdkReply, meta.sdkSession
+	if !sdkMetaLine(e) {
+		meta.sdkReply, meta.sdkSession = "", ""
 	}
 	meta.tree = treeLine{seq: seq, uuid: e.UUID, parent: e.ParentUUID, sidechain: e.IsSidechain, assistant: e.Type == "assistant",
 		user: e.Type == "user" && !e.IsMeta, system: e.Type == "system", turnEnd: e.Type == "system" && e.Subtype == "turn_duration",
@@ -852,6 +864,9 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			// What the latest reply saw was compacted away, and the boundary's postTokens leaves out the system prompt
 			// and tools (the next reply sees about four times as much, #9207): unknown until that reply.
 			meta.ContextTokens, meta.ContextCompacted = 0, true
+			if !e.Timestamp.IsZero() && e.Timestamp.After(meta.LastCompactAt) {
+				meta.LastCompactAt = e.Timestamp
+			}
 			meta.ContextStats.ResetCompacted()
 		}
 	case e.Type == "system" && !e.IsSidechain && e.ContextBreakdown != nil:
@@ -950,11 +965,13 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		// A message with pictures, sent while the agent worked: its prompt is blocks. Newer Claude Code puts the
 		// pictures first: the text's items count from its first block, after them, so no two items share an id.
 		var before, images []proto.Item
+		var beforeOrigIdx, imagesOrigIdx []int
 		at := 0
 		if json.Unmarshal(a.Prompt, &text) != nil {
 			var blocks []block
 			if json.Unmarshal(a.Prompt, &blocks) == nil {
 				var parts []string
+				userImgIdx := 0
 				for i, b := range blocks {
 					switch b.Type {
 					case "text":
@@ -963,13 +980,17 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 						}
 						parts = append(parts, b.Text)
 					case "image":
+						origIdx := userImgIdx
+						userImgIdx++
 						if img := imageOf(b); img != nil {
 							it := mk(i, "user", proto.KindImage)
 							it.Image, it.Queued = img, true
 							if len(parts) == 0 {
 								before = append(before, it)
+								beforeOrigIdx = append(beforeOrigIdx, origIdx)
 							} else {
 								images = append(images, it)
+								imagesOrigIdx = append(imagesOrigIdx, origIdx)
 							}
 						}
 					}
@@ -994,9 +1015,30 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			}
 		}
 		meta.noteFirst(items)
-		return append(append(before, items...), images...) // the pictures dropped here once: the phone showed the message without them
+		all := append(append(before, items...), images...) // the pictures dropped here once: the phone showed the message without them
+		if len(before) > 0 || len(images) > 0 {
+			var prov userLineProvenance
+			prov.observeItems(items)
+			if len(items) == 0 {
+				prov.observeEmptyOrca(meta, text)
+			}
+			prov.applyToImages(all)
+			imageIndexByItem := make(map[int]int, len(beforeOrigIdx)+len(imagesOrigIdx))
+			for idx, origIdx := range beforeOrigIdx {
+				imageIndexByItem[idx] = origIdx
+			}
+			afterOffset := len(before) + len(items)
+			for idx, origIdx := range imagesOrigIdx {
+				imageIndexByItem[afterOffset+idx] = origIdx
+			}
+			applyAttachedImageOriginals(all, ParseAttachedImageOriginals(text), imageIndexByItem)
+		}
+		return all
 	case "system":
 		if strings.HasPrefix(e.Subtype, "model_refusal_") {
+			if e.Subtype == "model_refusal_no_fallback" {
+				meta.turnRefused = true
+			}
 			return meta.claudeModelRefusal(e.Subtype, line, mk(0, "system", proto.KindNotice))
 		}
 		var text string
@@ -1010,7 +1052,11 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			fallthrough
 		case "turn_duration":
 			meta.endTurn(seq, e.Timestamp)
-			meta.turnSucceeded = meta.turnWorked && meta.TurnError == ""
+			meta.turnSucceeded = meta.turnWorked && !meta.turnRefused && meta.TurnError == ""
+			if meta.turnRefused && meta.TurnError == "" {
+				meta.TurnErrorAfterWork = meta.turnWorked
+			}
+			meta.turnRefused = false
 			if meta.turnSucceeded {
 				meta.resetUpstreamStreak()
 			}
@@ -1134,6 +1180,11 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			return nil
 		}
 		var out []proto.Item
+		hasImage := !e.IsMeta && slices.ContainsFunc(blocks, func(b block) bool { return b.Type == "image" })
+		var prov userLineProvenance
+		var originals map[int]string
+		var imageIndexByItem map[int]int
+		userImgIdx := 0
 		// The line's record of a call (toolUseResult, toolDenialKind) is its result's when it holds only one.
 		record, denial := &noToolResult, ""
 		if oneToolResult(blocks) {
@@ -1149,6 +1200,14 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				if e.IsMeta {
 					continue
 				}
+				if hasImage {
+					for idx, p := range ParseAttachedImageOriginals(b.Text) {
+						if originals == nil {
+							originals = map[int]string{}
+						}
+						originals[idx] = p
+					}
+				}
 				items, paseo := paseoInput(mk, i, b.Text)
 				if !paseo {
 					items = meta.userItems(mk, i, b.Text, true)
@@ -1157,15 +1216,27 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 					markWake(items)
 				}
 				meta.noteFirst(items)
+				if hasImage {
+					prov.observeItems(items)
+					if len(items) == 0 {
+						prov.observeEmptyOrca(meta, b.Text)
+					}
+				}
 				out = append(out, items...)
 			case "image":
 				if e.IsMeta {
 					continue
 				}
+				origIdx := userImgIdx
+				userImgIdx++
 				if img := imageOf(b); img != nil {
 					meta.ContextStats.ConversationBytes += imageTokenBytesEstimate
 					it := mk(i, "user", proto.KindImage)
 					it.Image = img
+					if imageIndexByItem == nil {
+						imageIndexByItem = map[int]int{}
+					}
+					imageIndexByItem[len(out)] = origIdx
 					out = append(out, it)
 				}
 			case "tool_result":
@@ -1191,10 +1262,18 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				}
 			}
 		}
+		if hasImage {
+			prov.applyToImages(out)
+			applyAttachedImageOriginals(out, originals, imageIndexByItem)
+		}
 		return out
 	case "assistant":
 		if e.Message == nil {
 			return nil
+		}
+		refused := e.Message.StopReason == "refusal" || refusalDetails(e.Message.StopDetails)
+		if refused {
+			meta.turnRefused = true
 		}
 		model := e.Message.Model
 		runtimePlaceholder := model == "<synthetic>"
@@ -1281,7 +1360,8 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				meta.trackBackground(b.ID, b.Name, b.Input, e.Timestamp)
 			}
 		}
-		meta.claudeReply(&e, blocks, len(out) > 0)
+		// Refusal text is visible but cannot answer its own refusal. Keep explicit API errors.
+		meta.claudeReply(&e, blocks, len(out) > 0 && !refused)
 		var round string
 		if mid := strings.TrimSpace(e.Message.ID); mid != "" && !e.IsAPIErrorMessage && !e.IsSidechain && !meta.Sidechain {
 			sum := sha256.Sum256([]byte("claude-message\x00" + mid))

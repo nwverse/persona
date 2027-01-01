@@ -22,6 +22,11 @@ func historyResponse(runs []ScheduleRun) map[string]any {
 	for i := range runs {
 		runs[i].Of, runs[i].WatchExtendedUntil = time.Time{}, time.Time{}
 		runs[i].StreakDeferred = false
+		runs[i].ProgressSaved = runs[i].StateClaim.Saved != 0
+		runs[i].StateClaim = runStateClaim{}
+		runs[i].OwnerAnswer = ownerAnswerReceipt{}
+		runs[i].QuestionChecks = checkBatch{}
+		runs[i].ToolRecovery = toolRecovery{}
 		if !runs[i].Phase.Unresolved() && !runs[i].DeliveryUnknown {
 			final = append(final, runs[i])
 		}
@@ -191,6 +196,21 @@ func closedRun(s proto.Session, items []proto.Item) bool {
 }
 
 func runClosureFailure(s proto.Session, items []proto.Item) string {
+	if reason := runWorkFailure(s, items); reason != "" {
+		return reason
+	}
+	if key, _ := transcript.LastTurnEndForSession(s, items); key == "" {
+		if !schedulewatch.RunPromptAnswered(items, 0, TurnDurationKind) {
+			return "unfinished_turn"
+		}
+		return "missing_turn_end"
+	}
+	return ""
+}
+
+// The live session and transcript veto a stop, unfinished work or another
+// wait even when an independent execution record supplies the turn end.
+func runWorkFailure(s proto.Session, items []proto.Item) string {
 	switch {
 	case s.Status == proto.StatusOffline:
 		return "offline"
@@ -210,12 +230,6 @@ func runClosureFailure(s proto.Session, items []proto.Item) string {
 		if it.Kind == proto.KindNotice && it.Text == transcript.InterruptedNotice {
 			return "interrupted"
 		}
-	}
-	if key, _ := transcript.LastTurnEndForSession(s, items); key == "" {
-		if !schedulewatch.RunPromptAnswered(items, 0, TurnDurationKind) {
-			return "unfinished_turn"
-		}
-		return "missing_turn_end"
 	}
 	return ""
 }
@@ -248,7 +262,7 @@ func (c *Component) recoveredRunSuccess(ctx context.Context, run ScheduleRun, it
 		c.sched.Mu.Unlock()
 		// Upstream recovers ordinary one-off receipts even after their task left the list. A recurring/page run carries
 		// a state key and cannot use that exception to bypass its missing postcondition evidence.
-		return key == ""
+		return key == "" && run.OwnerAnswer.Card == ""
 	}
 	task := c.sched.Tasks[i]
 	c.sched.Mu.Unlock()
@@ -300,8 +314,8 @@ func (c *Component) ReconcileRun(ctx context.Context, machine, sid string) {
 	var id string
 	defer func() { c.reconcileReceiptHistory(ctx, candidates, id, false) }()
 	s, ok := c.ownSession(ctx, machine, sid)
-	if !ok {
-		return
+	if !ok || c.transientRetryPending(ctx, machine, sid, s) {
+		return // the hub is about to go on with the turn that failed: its error is no run's outcome yet
 	}
 	items, read := c.host.LastTurnItems(ctx, machine, sid)
 	if !read || !closedRun(s, items) {
@@ -309,7 +323,7 @@ func (c *Component) ReconcileRun(ctx context.Context, machine, sid string) {
 	}
 	id = runInput(items)
 	for _, r := range candidates {
-		if r.ID != id {
+		if r.ID != id || r.OwnerAnswer.Card != "" {
 			continue
 		}
 		text := s.TurnError
@@ -318,6 +332,13 @@ func (c *Component) ReconcileRun(ctx context.Context, machine, sid string) {
 		}
 		if !c.stillEnded(ctx, machine, sid, items) {
 			return
+		}
+		if text == "" && runOutput(items) {
+			var known bool
+			if text, known = c.questionCheckFailure(ctx, r); !known {
+				return
+			}
+			r.ToolRecovery.ChecksMissing = text != ""
 		}
 		r.DeliveryUnknown = false // the exact injected prompt and its end prove delivery
 		switch {
@@ -328,6 +349,7 @@ func (c *Component) ReconcileRun(ctx context.Context, machine, sid string) {
 			if !c.recoveredRunSuccess(ctx, r, items) {
 				return
 			}
+			r.ToolRecovery.ShellOnly = shellOnlyTurn(r, items)
 			r.Phase = assistantwire.ScheduleSucceeded
 			c.UpdateRun(r, RunOK, "", true)
 		}

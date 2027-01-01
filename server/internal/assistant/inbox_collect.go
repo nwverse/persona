@@ -3,21 +3,24 @@ package assistant
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
-	"sort"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxage"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
-	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
-	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -26,25 +29,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// larkRequestAccount sets a Feishu item's OLAccount for the lark.account the hub runs with now.
-func (b *inboxBook) larkRequestAccount(it *InboxItem) {
-	if it.Lark == nil {
-		return
-	}
-	it.Lark.OLAccount = 0
-	if a := larkItemAccount(it); a != max(b.larkAccount, 1) {
-		it.Lark.OLAccount = a
-	}
-}
-
-// larkItemAccount is the gateway account a Feishu item came from; zero in rows from before accounts were recorded
-// is account 1.
-func larkItemAccount(it *InboxItem) int {
-	if it.Lark == nil {
-		return 0
-	}
-	return max(it.Lark.AccountID, 1)
-}
+// larkDefault is the lark.account the hub runs with now.
+func (b *inboxBook) larkDefault() int { return max(int(b.larkAccount.Load()), 1) }
 
 // InboxCollected is inbox.collected: what one collection of the hub read. It applies what changed; the items a
 // plugin's connector starts enter the list once triaged (admitInbox, in the background): until then nothing lists,
@@ -55,71 +41,21 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 		return err
 	}
 	b := &s.inbox
-	b.running.Lock()
-	defer b.running.Unlock()
-	if r.Seq > 0 {
-		if r.Epoch == b.epoch && r.Seq <= b.seq {
-			s.logf("inbox: round %d is older than %d, which was applied: dropped", r.Seq, b.seq)
-			return nil
-		}
-		b.epoch, b.seq = r.Epoch, r.Seq
+	defer b.OneRound()()
+	if last, ok := b.TakeRound(r.Epoch, r.Seq); !ok {
+		s.logf("inbox: round %d is older than %d, which was applied: dropped", r.Seq, last)
+		return nil
 	}
 	cfg := s.inboxConfig(ctx)
-	recon := s.entityReconContext(ctx)
-	b.knowExtensions(cfg.Extensions)
-	b.srcMu.Lock()
-	for id, name := range r.Names {
-		b.names[id] = name
-	}
-	for _, src := range r.Sources {
-		b.names[src.ID] = src.Name
-		b.builtin[src.ID] = !src.Extension
-		if src.Extension {
-			b.extensions[src.ID] = true
-		}
-		for kind, d := range src.Kinds {
-			b.kinds[src.ID+"/"+kind] = d
-		}
-		if src.Via != "" {
-			b.vias[src.ID] = inboxVia{connector: src.Via, source: src.ViaSource, chats: src.Chats}
-		}
-	}
-	b.srcMu.Unlock()
-	captureExternal := s.externalInboxDB() != nil
-	b.mu.Lock()
-	b.externalCapture = captureExternal
-	b.larkAccount = cfg.LarkAccount
-	b.batch = newInboxBatch()
-	b.batch.recon = recon
-	if r.Replay {
-		b.batch.only = map[string]bool{}
-	} else {
-		for _, src := range r.Sources {
-			if src.Off || src.ReadError != "" {
-				continue
-			}
-			if src.Group {
-				if !b.settleGrouped[src.ID] {
-					if b.settleGrouped == nil {
-						b.settleGrouped = map[string]bool{}
-					}
-					b.settleGrouped[src.ID] = true
-					delete(b.settleNoGroup, src.ID)
-				}
-			} else {
-				delete(b.settleGrouped, src.ID)
-				if b.settleNoGroup == nil {
-					b.settleNoGroup = map[string]bool{}
-				}
-				b.settleNoGroup[src.ID] = true
-			}
-		}
-	}
-	b.mu.Unlock()
-	var changed []*InboxItem
+	recon := s.inbox.sources.EntityReconContext(ctx)
+	b.sources.Extends(cfg.Extensions)
+	b.sources.Read(r)
+	b.larkAccount.Store(int64(cfg.LarkAccount))
+	b.sources.Begin(r.Replay, s.externalInboxDB() != nil, recon)
+	var changed []ledger.Ref
 	// Mail (the hub's own), then the connectors in the order the hub has them.
 	if r.Mail != nil {
-		changed = append(changed, s.collectMail(ctx, r.Mail)...)
+		changed = append(changed, b.sources.CollectMail(ctx, r.Mail)...)
 	}
 	for _, src := range r.Sources {
 		if src.ReadError != "" && len(src.Things) == 0 {
@@ -129,129 +65,43 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 		// mergeRounds): those things are applied; the failure is noted below either way.
 		changed = append(changed, s.collectSource(ctx, src)...)
 	}
-	syncExtRuleVis(ctx, s)
-	b.mu.Lock()
-	readsChanged := false
-	if !r.Replay {
-		readsChanged = b.recordReads(r)
-	}
-	batch := b.batch
-	batch.registered = r.Names
-	if r.Replay {
-		for _, src := range r.Sources {
-			for _, thing := range src.Things {
-				b.each(func(it *InboxItem) {
-					if it.open() && it.Source == src.ID && it.Connector != nil && it.Connector.Thread == thing.Thread && it.holdsLast(thing.Last) {
-						batch.only[it.ID] = true
-					}
-				})
-			}
-		}
-	}
-	// Done past inboxForget leaves memory; its row stays as history until purgeInboxHistory (below) deletes it.
-	for id, it := range b.items {
-		if !r.Replay && it.DoneAt != nil && time.Since(*it.DoneAt) > inboxForget {
-			b.drop(id)
-		}
-	}
+	s.inbox.SyncRuleVisibility(ctx)
+	readsChanged := !r.Replay && b.sources.RecordReads(r)
 	now := time.Now()
-	// The round's last step files and tiers what it changed: those writes are taken up again (roundWrite), and the
-	// mutes' filings join them. A row that fails is undone to what it holds, and the sources bring it again (#91).
-	for _, it := range changed {
-		b.roundWrite(it)
-	}
-	for it := range batch.silent {
-		b.roundWrite(it)
-	}
-	changed = append(changed, b.roundMuted(b.applyMutes(now, batch.only))...)
-	if !r.Replay {
-		// Normal merge maintenance may change rows outside an explicit recovery's selection.
-		changed = b.correlateReleases(changed, now)
-		changed = b.followMerged(append(changed, b.releaseMembers()...), now)
-	}
-	// Settle alias-only writes before unlocking so rollback preserves owner actions during routing.
-	// Rows also in changed can still be updated after routing and settle with the rest of the round.
-	if len(batch.silent) > 0 {
-		changedItems := make(map[*InboxItem]bool, len(changed))
-		for _, it := range changed {
-			changedItems[it] = true
-		}
-		for it := range batch.silent {
-			if changedItems[it] {
-				continue
-			}
-			if w := batch.writes[it.ID]; w != nil && w.it == it && w.applied == nil {
-				b.settle(w)
-			}
-		}
-	}
-	b.mu.Unlock()
-	s.prepareExternalInbox(ctx, changed)
-	b.mu.Lock()
-	changed, todo := b.sortBatch(batch, changed, now)
-	if !r.Replay && len(batch.items) > 0 {
-		var admitted []*InboxItem
-		for _, it := range changed {
-			if batch.items[it.ID] != nil {
-				admitted = append(admitted, it)
-			}
-		}
-		for _, x := range b.reconcileExternalEntityStateItemsLocked(admitted, nil, now, true, batch.recon) {
-			if !containsItem(changed, x) {
-				changed = append(changed, x)
-			}
-		}
-	}
-	b.applyRuledPolicies(changed)
-	b.settleRound()
-	ws := b.roundSaved(changed)
-	for _, it := range changed {
-		delete(batch.silent, it)
-	}
-	var silent []*InboxItem
-	for it := range batch.silent {
-		silent = append(silent, it)
-	}
-	ws = append(ws, b.roundSaved(silent)...)
-	var replayIDs []string
-	var replayMoves []inboxMove
-	for id := range batch.only {
-		if it := b.items[id]; it != nil && it.open() { // the mute pass may have filed a selected item
-			replayIDs = append(replayIDs, id)
-			replayMoves = append(replayMoves, inboxMove{id, it.Last})
-		}
-	}
-	b.batch = nil
-	b.mu.Unlock()
-	failed := s.saveInboxRows(ctx, changed, silent, nil, s.undoWrites(ws, "what the round changed"), nil, r.Replay, nil)
+	changed = b.sources.Gather(r, changed, now)
+	b.sources.PrepareExternalInbox(ctx, changed)
+	round := b.sources.Finish(changed, recon, now)
+	changed = round.Changed()
+	failed := b.SaveRound(ctx, changed, round.Silent(), round.Writes(), r.Replay)
 	if r.Replay && len(failed) > 0 {
 		return fmt.Errorf("Inbox replay could not save %d item(s); inspect retained items before retrying", len(failed))
 	}
 	if r.Replay {
-		if len(replayIDs) > 0 {
-			s.handoffLarkMentions(ctx, replayIDs...)
-			s.handleRecoveredInbox(ctx, replayMoves)
+		if moves := round.Recovered(); len(moves) > 0 {
+			ids := make([]string, 0, len(moves))
+			for _, m := range moves {
+				ids = append(ids, m.ID())
+			}
+			s.handoffBotMentions(ctx, ids...)
+			s.handleRecoveredInbox(ctx, moves)
 		}
 		// Recovery must not wake or maintain any unrelated Inbox item.
 		return nil
 	}
 	// Provider details already fetched for these Inbox moves can refresh task-bound criterion evidence without a
 	// model turn, an Agent delivery or another GitHub request. Do this only for newly collected events, not replay.
-	saved := s.savedInboxItems(changed, failed)
+	saved := s.inbox.SavedItems(changed, failed)
 	s.observeCriterionInboxEvents(ctx, saved)
 	var oncallInputs []assistantwire.UrgentCallOncallInput
 	var oncallCandidates []connectorwire.OncallSourceCandidate
 	for _, it := range saved {
-		if it == nil || it.Connector == nil {
-			continue
-		}
 		if it.Connector.OncallCandidate != nil {
 			oncallCandidates = append(oncallCandidates, *it.Connector.OncallCandidate)
 		}
 		if it.Connector.Oncall != nil {
 			oncallInputs = append(oncallInputs, urgentcall.NewOncallInput(it.ID, it.Source, it.Title, it.Summary, it.Preview, it.Connector.Oncall,
 				it.Connector.OwnerAssigned, it.Connector.Oncall.Mentioned,
-				it.DoneAt != nil || it.Read || it.OwnerResponse != nil || it.SettledOf != ""))
+				it.DoneAt != nil || it.Read || it.OwnerResponse != nil || it.SettledOf != "", it.FromTrustedSource()))
 		}
 	}
 	if len(oncallCandidates) > 0 {
@@ -261,10 +111,8 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 		s.urgentcall().ObserveOncallInbox(ctx, oncallInputs, now)
 	}
 	s.ageOutInboxNoise(ctx, now)
-	s.handoffLarkMentions(ctx)
-	if st := s.inboxDB(); st != nil {
-		s.purgeInboxHistory(ctx, st, now)
-	}
+	s.handoffBotMentions(ctx)
+	b.PurgeHistory(ctx, now)
 	if readsChanged && len(changed) == 0 {
 		s.inboxChanged(ctx, nil) // nothing came in, but which sources could be read did (saveInbox tells otherwise)
 	}
@@ -274,74 +122,19 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	s.triageInbox(ctx)
 	s.settleInbox(ctx) // "Needs you" events the owner answered in the source, or that were closed there (inbox_settle.go)
 	s.translateInbox(ctx)
-	s.admitInbox(ctx, batch, todo)
-	b.mu.Lock()
-	followDue := slices.ContainsFunc(changed, func(it *InboxItem) bool {
-		return it.open() && it.Follow != nil && it.Follow.TargetKind == assistantwire.FollowTargetExternalEntity &&
-			(it.Follow.Due || it.Follow.CheckAt != nil && !it.Follow.CheckAt.After(now))
-	})
-	b.mu.Unlock()
-	if followDue {
+	s.admitInbox(ctx, round.Round(), round.Waiting())
+	if b.sources.FollowsDue(changed, now) {
 		s.handInbox(ctx)
 	}
 	return nil
 }
 
-// savedInboxItems excludes items still held for model triage: they are not in b.items or durable storage yet and
-// must be observed only after admission saves them. Failed writes are excluded as well.
-func (s *Service) savedInboxItems(items []*InboxItem, failed map[string]bool) []*InboxItem {
-	s.inbox.mu.Lock()
-	defer s.inbox.mu.Unlock()
-	out := make([]*InboxItem, 0, len(items))
-	for _, it := range items {
-		if !failed[it.ID] && s.inbox.items[it.ID] == it {
-			out = append(out, it)
-		}
-	}
-	return out
-}
-
-func (s *Service) inboxItemHandled(itemKey string) bool {
-	if itemKey == "" {
-		return false
-	}
-	s.inbox.mu.Lock()
-	it := s.inbox.items[itemKey]
-	s.inbox.mu.Unlock()
-	return it == nil || it.DoneAt != nil || it.Read || it.OwnerResponse != nil || it.SettledOf != ""
-}
-
-func (it *InboxItem) noiseCanAgeOut(cutoff time.Time) bool {
-	if !inboxage.PastCutoff(it.UpdatedAt, cutoff) {
-		return false
-	}
-	noise := it.status() == StatusNoise
-	folded := noise && it.nowKey() == NowFolded
-	// Reopening clears the done fields but keeps the filing event in the chain.
-	agedOutBefore := folded && slices.ContainsFunc(it.Chain, func(e InboxChainEntry) bool {
-		return e.Kind == ChainDone && e.By == inboxage.Reason
-	})
-	return inboxage.NewCandidate(it.UpdatedAt, noise, folded,
-		it.Folder != "" && it.FolderBy != FolderByModel, len(it.Handoffs) > 0, it.Follow != nil, it.handled(),
-		it.TodoForward != nil, it.Parent != nil && it.Parent.Kind == ParentTodo,
-		it.Agent != nil && it.Agent.TodoID != "", it.Agent != nil && it.Agent.DeferredAt != nil, agedOutBefore,
-	).Eligible(cutoff)
-}
-
 func (s *Service) ageOutInboxNoise(ctx context.Context, now time.Time) {
-	b := &s.inbox
 	// Folded noise gets the short 24-hour owner review window (#25965), not the
 	// 7-day activity window used for older chats/mail history. Auto-filed rows
 	// stay in the 90-day done history and remain undoable.
 	cutoff := inboxage.NoiseCutoff(now)
-	var candidates []string
-	b.mu.Lock()
-	for id, it := range b.items {
-		if it.noiseCanAgeOut(cutoff) {
-			candidates = append(candidates, id)
-		}
-	}
-	b.mu.Unlock()
+	candidates := s.inbox.Inactive(cutoff)
 	if len(candidates) == 0 {
 		return
 	}
@@ -355,25 +148,11 @@ func (s *Service) ageOutInboxNoise(ctx context.Context, now time.Time) {
 		}
 		linked = inboxview.ActiveLinkedInboxItems(links)
 	}
-	var writes []*inboxFiling
-	b.mu.Lock()
-	for _, id := range candidates {
-		it := b.items[id]
-		if linked[id] || it == nil || !it.noiseCanAgeOut(cutoff) || b.filing[id] != nil {
-			continue
-		}
-		w := b.beginFiling(it, now, inboxage.Reason)
-		b.file(it, now, w.why)
-		w.close = true
-		b.settleFiling(w)
-		writes = append(writes, w)
-	}
-	b.mu.Unlock()
-	s.saveInboxFilings(ctx, writes)
+	candidates = slices.DeleteFunc(candidates, func(id string) bool { return linked[id] })
+	s.inbox.FileInactive(ctx, candidates, cutoff, now)
 }
 
-// inboxMove identifies one activity even if ordinary polling advances its row.
-type inboxMove struct{ id, last string }
+type inboxMove = source.Move
 
 // An explicit recovery may name an older request than the twin's normal age
 // limit. Queue only the selected activities, retaining their actual source time
@@ -390,23 +169,14 @@ func (s *Service) handleRecoveredInbox(ctx context.Context, moves []inboxMove) {
 		b.triaging.Lock()
 		var ready []inboxMove
 		for _, move := range moves {
-			b.mu.Lock()
-			it := b.items[move.id]
-			needsTriage := it != nil && it.Last == move.last && it.open() && !it.handlesNewMessages() &&
-				it.TriagedAt != it.Last && it.Context != ""
-			b.mu.Unlock()
-			if needsTriage {
-				if w := s.triage(ctx, it, move.last); w != nil {
-					s.saveWrites(ctx, []*inboxWrite{w}, "its recovered triage")
+			if r := b.sorter.Unsorted(move); r.ID() != "" {
+				if w := s.triage(ctx, r, move.Last()); w != nil {
+					s.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its recovered triage")
 				}
 			}
-			b.mu.Lock()
-			it = b.items[move.id]
-			// Legacy queued records also need a saved model or rule tier before the start pass can take them.
-			if it != nil && it.Last == move.last && it.open() && (it.handlesNewMessages() || it.tiered()) {
+			if b.sorter.Ready(move) {
 				ready = append(ready, move)
 			}
-			b.mu.Unlock()
 		}
 		b.triaging.Unlock()
 		if len(ready) == 0 {
@@ -419,9 +189,9 @@ func (s *Service) handleRecoveredInbox(ctx context.Context, moves []inboxMove) {
 		}
 		ctx, cancel := context.WithTimeout(ctx, inboxAgentStartWait)
 		defer cancel()
-		policy := compileReplyPolicy(inboxCfg.ReplyPolicy)
+		policy := record.CompileReplyPolicy(inboxCfg.ReplyPolicy)
 		s.gateReplyPolicyQueue(ctx, policy, time.Time{}, ready...)
-		s.saveWrites(ctx, b.escalateWithPolicy(time.Time{}, time.Now(), policy, ready...), "the recovered items' escalation")
+		s.inbox.SaveWrites(ctx, b.escalateWithPolicy(time.Time{}, time.Now(), policy, ready...), "the recovered items' escalation")
 		if !b.handing.TryLock() {
 			return // an ordinary pass, or the next round, can start the selected queued work
 		}
@@ -433,25 +203,79 @@ func (s *Service) handleRecoveredInbox(ctx context.Context, moves []inboxMove) {
 	}()
 }
 
-// recordReads keeps which of a round's sources could not be read, under b.mu: a source read now (or off) is cleared,
-// one that failed is marked, one the hub no longer has goes, the others keep theirs. The mail accounts are a mail
-// round's (those it names as failed; a round without mail keeps them, and they go with mail itself). It says whether
-// that changed.
-func (b *inboxBook) recordReads(r assistantwire.InboxRound) bool {
-	next, changed := inboxview.ReadErrorsAfterRound(b.readErrs, r)
-	b.readErrs = next
-	mailChanged := b.recordMailReads(r)
-	return changed || mailChanged
+// ---- the connectors' ----
+
+func hasOpenActionCIItem(things []connector.InboxThing) bool {
+	return slices.ContainsFunc(things, isOpenActionCIItem)
 }
 
-// ---- the connectors' ----
+func isOpenActionCIItem(t connector.InboxThing) bool {
+	return t.Kind == "ci_failed" && t.Tier == connector.TierAction && t.Done == "" && !t.Read
+}
+
+func taskReceivesPRCI(t Todo, prURL string, forward, direct bool) bool {
+	if !taskOpen(t) || t.StartError != "" || t.Phase == assistantwire.TaskPhaseReviewing {
+		return false
+	}
+	if needsUserWakeEligible(t) || (t.WaitState != nil && t.WaitState.WaitingOn == assistantwire.WaitUser) {
+		return false
+	}
+	parked := t.WaitingKind == string(assistantwire.WaitExternal) || (t.WaitState != nil && t.WaitState.WaitingOn == assistantwire.WaitExternal)
+	if t.WaitingKind != "" && !parked {
+		return false
+	}
+	return t.CIGoesToAgent(prURL, forward, parked, direct)
+}
+
+// demoteOwnedPRCIItems moves PR ci_failed items to FYI when an active task
+// already owns the matching PR with a proven CI handoff and is not waiting on the owner.
+func (s *Service) demoteOwnedPRCIItems(ctx context.Context, srcID string, things []connector.InboxThing) {
+	if s.store() == nil || !hasOpenActionCIItem(things) || s.ensureTodosLoaded(ctx) != nil {
+		return
+	}
+	idx := s.forwardIndex(ctx)
+	if idx == nil {
+		return
+	}
+	forward := s.inboxTodoForwardOn(ctx)
+	direct := s.prEventsRouteToAgentOn(ctx)
+	links := s.inboxLinks()
+	for i := range things {
+		t := &things[i]
+		if !isOpenActionCIItem(*t) {
+			continue
+		}
+		probe := record.InboxItem{
+			ID:        source.ItemID(srcID, t.Thread, t.Last),
+			Source:    srcID,
+			Kind:      t.Kind,
+			Title:     t.Title,
+			Preview:   t.Preview,
+			Context:   t.Context,
+			UpdatedAt: t.At,
+			Connector: &assistantwire.InboxConnector{Thread: t.Thread, URL: t.URL, OpenURL: t.OpenURL, Tags: t.Tags},
+		}
+		prs, ok := inboxlink.PRs(&probe)
+		if !ok || len(prs) != 1 {
+			continue
+		}
+		prURL := prs[0]
+		matches := idx.forwardMatches(links.Subject(&probe))
+		if slices.ContainsFunc(matches, func(m todoForwardMatch) bool {
+			return taskReceivesPRCI(m.todo, prURL, forward, direct)
+		}) {
+			t.Tier = connector.TierFYI
+			t.Why = "该 PR 正由自主任务处理，CI 失败由任务跟进"
+		}
+	}
+}
 
 // collectSource applies one connector's things: its batches go to be related to events (in the background), a
 // migrated connector's things with extra keep the items' own blocks, the others become generic items; then the open
 // items its rules now leave out are filed.
-func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSource) []*InboxItem {
+func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSource) []ledger.Ref {
 	b := &s.inbox
-	b.readSource(src.ID, src.Name)
+	b.ReadSource(src.ID, src.Name)
 	if len(src.Things) == 0 && !src.Settles {
 		return nil
 	}
@@ -460,7 +284,7 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	// Follow-ups waiting for a reply in one of these chats look at it now (schedule_wake_on.go); the things go on as they are.
 	s.schedule().NoteWakeOnThings(src)
 	// State reports update their existing events; batches of new messages go to the model, not the list.
-	things, changed := s.applyGroupStates(ctx, src, s.prepareOwnerPromises(ctx, src))
+	things, changed := b.sources.ApplyGroupStates(ctx, src, s.prepareOwnerPromises(ctx, src))
 	things = s.relateBatches(ctx, src, things)
 	var own []connector.InboxThing // a migrated connector's things that keep the inbox's own item shape
 	if src.Migrated {
@@ -477,13 +301,11 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	if !src.Counts {
 		things = inboxview.WithoutCounts(things)
 	}
-	b.mu.Lock()
-	changed = append(changed, b.applyConnector(src.ID, src.Name, things, time.Now())...)
-	changed = append(changed, b.applyMigrated(src.ID, own, time.Now())...)
-	b.settleRound()
-	b.mu.Unlock()
+	b.AliasActivityMoves(ctx, assistantwire.InboxSource{ID: src.ID, Things: things, Trusted: src.Trusted}, s.matchesCIActivity)
+	s.demoteOwnedPRCIItems(ctx, src.ID, things)
+	changed = append(changed, b.sources.Things(src.ID, src.Name, things, own, time.Now(), src.Trusted)...)
 	if src.Settles {
-		changed = append(changed, s.settleConnector(ctx, src.ID)...)
+		changed = append(changed, b.sources.SettleConnector(ctx, src.ID)...)
 	}
 	return changed
 }
@@ -500,12 +322,7 @@ func (h inboxRunHost) Existing(ctx context.Context, ids []string) (map[string]bo
 		return nil, err
 	}
 	b := &h.s.inbox
-	found := make(map[string]bool, len(ids))
-	b.mu.Lock()
-	for _, id := range ids {
-		found[id] = b.has(id)
-	}
-	b.mu.Unlock()
+	found := b.ExistingIDs(ids)
 	return inboxrun.IncludeHistory(ctx, h.s.inboxDB(), found)
 }
 
@@ -544,7 +361,7 @@ func (s *Service) CreateAutomationCard(ctx context.Context, raw json.RawMessage)
 	l := s.lang(ctx)
 	p := ch.card(l)
 	card, op := s.buildOwnSettingCardOp(ctx, ToolCall{}, o, "set", raw, ch, l, p, ch.effectiveDigest(o.Key, "set", p), false, p, settingCardTitle(o, l), ch.decisionClass, inboxrun.CardPrefix+randomHex(8))
-	return card.ID, s.publishDetachedPreparedCard(ctx, card, op, card.CreatedAt)
+	return card.ID, preparedFor(s).Publish(ctx, card, op, card.CreatedAt)
 }
 func (s *Service) AutomationCardOutcome(ctx context.Context, id string) (string, *proto.Resolution, error) {
 	return s.fleetStore().InteractionOutcome(ctx, id)
@@ -584,170 +401,66 @@ func (s *Service) toolInboxReplay(ctx context.Context, args json.RawMessage) (st
 			return "", err
 		}
 	}
-	return s.inboxReplayItems(in.ChatID, in.MessageIDs)
+	raw, err := json.Marshal(struct {
+		Items []record.InboxItem `json:"items"`
+	}{s.inbox.sources.ReplayedListed(in.ChatID, in.MessageIDs)})
+	return string(raw), err
 }
 
-func (s *Service) inboxReplayItems(chatID string, messageIDs []string) (string, error) {
-	base := "larkcli:chat:" + chatID
-	wanted := make(map[string]struct{}, len(messageIDs))
-	for _, id := range messageIDs {
-		wanted[id] = struct{}{}
+// Only a positive mergeability observation can rearm a conflict.
+func (s *Service) publishReviewConflict(ctx context.Context, todoID string, status stages.TodoPRStatus) error {
+	if status.Mergeable && !status.Conflicts && status.State == "open" && status.HeadOID != "" && status.BaseOID != "" {
+		return s.inbox.ObserveClean(ctx, status.URL, status.HeadOID, status.BaseOID, status.CheckedAt)
 	}
-	type result struct {
-		Items []InboxItem `json:"items"`
-	}
-	out := result{Items: []InboxItem{}}
-	b := &s.inbox
-	b.mu.Lock()
-	for _, it := range b.items {
-		if it.Source != "larkcli" || it.Connector == nil {
-			continue
-		}
-		if _, ok := wanted[inboxview.LarkReplayMessage(base, it.Connector.Thread, it.Last)]; !ok {
-			continue
-		}
-		listed := it.listed()
-		listed.Context = it.Context
-		out.Items = append(out.Items, listed)
-	}
-	sort.Slice(out.Items, func(i, j int) bool { return out.Items[i].ID < out.Items[j].ID })
-	raw, err := json.Marshal(out)
-	b.mu.Unlock()
-	if err != nil {
-		return "", err
-	}
-	return string(raw), nil
-}
-
-// publishReviewConflict supplements missing forge notifications, without a second
-// poller or delivery path. Each URL/head has its own durable receipt; recovery or
-// another task observing the same head never creates another notification.
-func (s *Service) publishReviewConflict(ctx context.Context, todoID string, status TodoPRStatus) error {
 	if !inboxcontext.ReviewConflictPublishable(status.Own, status.State, status.Conflicts, status.HeadOID, status.BaseOID) {
 		return nil
 	}
 	t, ok := s.todoNow(todoID)
-	if !ok || !taskOpen(t) {
+	if !ok || !taskOpen(t) || !slices.ContainsFunc(append([]string{t.PRURL}, t.PRs...), func(u string) bool { return taskapp.NormalizePRURL(u) == taskapp.NormalizePRURL(status.URL) }) {
 		return nil
 	}
 	excluded, err := s.stagePRExclusions(ctx, todoID)
-	if err != nil || excluded[normalizePRKey(status.URL)] {
+	if err != nil || excluded[taskapp.NormalizePRURL(status.URL)] {
 		return err
 	}
-	if !slices.ContainsFunc(append([]string{t.PRURL}, t.PRs...), func(u string) bool { return normalizePRKey(u) == normalizePRKey(status.URL) }) { // its own PR alone
-		return nil
-	}
-	identity, link, err := repository.ParseTaskLink(status.URL)
-	if err != nil || link.Kind != "pull_request" {
-		return nil
-	}
-	at := status.CheckedAt
-	if at.IsZero() {
-		at = time.Now().UTC()
-	}
-	thing := inboxcontext.ReviewConflict(s.lang(ctx), link.CanonicalURL, identity.Path, status.Title, status.HeadOID, status.BaseOID, at)
-	_, err = s.publishSyntheticInbox(ctx, identity.Provider, "review_conflict", link.CanonicalURL+"\n"+status.HeadOID, thing)
-	return err
+	return inboxcontext.PublishConflict(ctx, s.lang(ctx), status.URL, status.Title, status.HeadOID, status.BaseOID, status.CheckedAt, s.publishSyntheticInbox)
 }
 
 func (s *Service) publishDeploymentSkip(ctx context.Context, f assistantwire.DeploymentFailure, now time.Time) (string, error) {
-	identityKey, thing, err := inboxcontext.DeploymentSkip(f, now, s.lang(ctx))
-	if err != nil {
-		return "", err
-	}
-	added, err := s.publishSyntheticInbox(ctx, inboxPostSource, inboxcontext.DeploymentSkipKind, identityKey, thing)
-	if err != nil {
-		return "", err
-	}
-	if added {
-		return "inbox_recorded", nil
-	}
-	return "inbox_duplicate", nil
+	return inboxcontext.PublishDeploymentSkip(ctx, f, now, s.lang(ctx), inboxPostSource, s.publishSyntheticInbox)
 }
 
-func (s *Service) publishSyntheticInbox(ctx context.Context, source, kind, identity string, thing connector.InboxThing) (bool, error) {
+func (s *Service) publishSyntheticInbox(ctx context.Context, source, identity, base string, thing connector.InboxThing) (bool, error) {
 	if err := s.inboxReady(ctx); err != nil {
 		return false, err
 	}
-	b := &s.inbox
-	b.running.Lock()
-	defer b.running.Unlock()
-	key := fmt.Sprintf("inbox.%s.%x", kind, sha256.Sum256([]byte(identity)))
-	st := s.store()
-	if st == nil {
-		return false, fmt.Errorf("synthetic Inbox item requires persistent storage")
-	}
-	var receipt time.Time
-	if _, err := st.Setting(ctx, key, &receipt); err != nil {
-		return false, err
-	}
-	forward := s.inboxTodoForwardOn(ctx)
-	if !receipt.IsZero() {
-		if forward {
-			s.forwardInboxSoon(ctx)
-		}
-		return false, nil
-	}
-	b.srcMu.RLock()
-	name := b.names[source]
-	b.srcMu.RUnlock()
-	syncExtRuleVis(ctx, s)
-	b.mu.Lock()
-	b.externalCapture = s.externalInboxDB() != nil
-	b.batch = newInboxBatch()
-	// This already-tiered activity skips model admission, including on an extension.
-	b.batch.only = map[string]bool{}
-	changed := b.applyConnector(source, name, []connector.InboxThing{thing}, thing.At)
-	// Keep the ordinary mute and rollback rules, scoped to this new activity.
-	for _, it := range changed {
-		b.batch.only[it.ID] = true
-	}
-	changed = append(changed, b.roundMuted(b.applyMutes(thing.At, b.batch.only))...)
-	b.mu.Unlock()
-	// Resolve scoped-source admission just like an ordinary collection. Until
-	// this finishes, externalChecking deliberately excludes legacy forwarding.
-	s.prepareExternalInbox(ctx, changed)
-	b.mu.Lock()
-	changed, _ = b.sortBatch(b.batch, changed, thing.At)
-	b.settleRound()
-	writes := b.roundSaved(changed)
-	b.batch = nil
-	b.mu.Unlock()
-	if failed := s.saveInboxUndo(ctx, changed, s.undoWrites(writes, "synthetic Inbox item")); len(failed) != 0 {
-		return false, fmt.Errorf("synthetic Inbox item could not be saved")
-	}
-	s.observeCriterionInboxEvents(ctx, changed)
-	if err := st.PutSetting(ctx, key, thing.At); err != nil {
-		return false, err
-	}
-	s.logf("inbox: synthesized %s %s item=%s forwarding=%t", kind, thing.URL, connectorInboxItemID(source, thing.Thread, thing.Last), forward)
-	if forward {
+	defer s.inbox.OneRound()()
+	added, err := inboxcontext.PublishSynthetic(ctx, s.store(), identity, base, thing, func(event connector.InboxThing) error {
+		return s.saveSyntheticInbox(ctx, source, event)
+	})
+	if err == nil && s.inboxTodoForwardOn(ctx) {
 		s.forwardInboxSoon(ctx)
 	}
-	return true, nil
+	return added, err
 }
 
-// translateJob is one mail target language whose translation may be stale. Its fields snapshot the item version and
-// mail coordinates so the pass can recheck the live item before and after the model call.
-type translateJob struct {
-	id, source, target, account, mailbox, last string
-	updatedAt                                  time.Time
-	generation, uid                            uint32
+func (s *Service) saveSyntheticInbox(ctx context.Context, from string, thing connector.InboxThing) error {
+	s.inbox.SyncRuleVisibility(ctx)
+	saved, err := s.inbox.sources.SaveSynthetic(ctx, from, thing, s.externalInboxDB() != nil, s.inbox.sources.PrepareExternalInbox)
+	if err != nil {
+		return err
+	}
+	s.observeCriterionInboxEvents(ctx, saved)
+	s.logf("inbox: synthesized %s %s item=%s", thing.Kind, thing.URL, source.ItemID(from, thing.Thread, thing.Last))
+	return nil
 }
 
-func (j translateJob) sameMailVersion(it *InboxItem) bool {
-	return it != nil && it.open() && it.Source == j.source && it.Last == j.last && it.BodyOf == j.last && it.UpdatedAt.Equal(j.updatedAt) && it.Mail != nil && it.Mail.AccountID == j.account && it.Mail.Mailbox == j.mailbox && it.Mail.Generation == j.generation && len(it.Mail.UIDs) > 0 && it.Mail.UIDs[len(it.Mail.UIDs)-1] == j.uid
-}
-
-func (s *Service) translateJobAllowed(ctx context.Context, j translateJob) (bool, error) {
-	s.inbox.mu.Lock()
-	it := s.inbox.items[j.id]
-	current := j.sameMailVersion(it) && !it.VisibilityExcluded
-	s.inbox.mu.Unlock()
-	if !current {
+// translationAllowed says whether the mail still is the one to translate, and may go to a model.
+func (s *Service) translationAllowed(ctx context.Context, j source.Untranslated) (bool, error) {
+	if !s.inbox.sources.StillShows(j) {
 		return false, nil
 	}
-	return s.inboxVisibilityModelAllowed(ctx, it)
+	return s.inboxItemModelAllowed(ctx, j.ItemID())
 }
 
 // translateInbox translates what needs it, in the background, one pass at a time.
@@ -768,22 +481,7 @@ func (s *Service) translateInbox(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		b.mu.Lock()
-		var jobs []translateJob
-		for _, it := range b.items {
-			if it.Mail == nil || len(it.Mail.UIDs) == 0 {
-				continue
-			}
-			m := it.Mail
-			for _, t := range cfg.Translate {
-				if inboxtranslate.MailPassCandidate(true, it.open(), len(m.UIDs), it.BodyOf == it.Last,
-					it.Translations[t], it.Last, fingerprint, it.Title+"\n"+it.Preview, t) {
-					jobs = append(jobs, translateJob{id: it.ID, source: it.Source, target: t, account: m.AccountID, mailbox: m.Mailbox, last: it.Last, updatedAt: it.UpdatedAt, generation: m.Generation, uid: m.UIDs[len(m.UIDs)-1]})
-				}
-			}
-		}
-		b.mu.Unlock()
-		sort.Slice(jobs, func(i, j int) bool { return jobs[i].updatedAt.After(jobs[j].updatedAt) }) // newest first
+		jobs := b.sources.Untranslated(cfg.Translate, fingerprint) // newest first
 		for _, j := range jobs {
 			if ctx.Err() != nil {
 				return
@@ -791,18 +489,18 @@ func (s *Service) translateInbox(ctx context.Context) {
 			if v, _ := s.settingsLastGood(ctx); !inboxTranslateEnabledOf(v) {
 				return
 			}
-			if allowed, err := s.translateJobAllowed(ctx, j); err != nil {
-				s.logf("inbox: translate %s: chat visibility: %v", j.id, err)
+			if allowed, err := s.translationAllowed(ctx, j); err != nil {
+				s.logf("inbox: translate %s: chat visibility: %v", j.ItemID(), err)
 				return
 			} else if !allowed {
 				continue
 			}
-			t, err := s.inboxtranslate().MailFresh(ctx, assistantwire.InboxMailRef{AccountID: j.account, UID: j.uid, Mailbox: j.mailbox}, j.target, fingerprint)
+			t, err := s.inboxtranslate().MailFresh(ctx, j.Mail(), j.Target(), fingerprint)
 			if err != nil {
-				if paused, _ := modelPaused(err); paused {
+				if paused, _ := modelPaused(err); paused || models.IsPurposeDisabled(err) {
 					return
 				}
-				s.logf("inbox: translate %s into %s: %v", j.id, j.target, err)
+				s.logf("inbox: translate %s into %s: %v", j.ItemID(), j.Target(), err)
 				continue
 			}
 			if b.trHook != nil {
@@ -811,28 +509,16 @@ func (s *Service) translateInbox(ctx context.Context) {
 			if v, _ := s.settingsLastGood(ctx); !inboxTranslateEnabledOf(v) {
 				return
 			}
-			if allowed, err := s.translateJobAllowed(ctx, j); err != nil {
-				s.logf("inbox: translate %s: chat visibility: %v", j.id, err)
+			if allowed, err := s.translationAllowed(ctx, j); err != nil {
+				s.logf("inbox: translate %s: chat visibility: %v", j.ItemID(), err)
 				return
 			} else if !allowed {
 				continue
 			}
-			b.mu.Lock()
-			cur := b.items[j.id]
-			if !j.sameMailVersion(cur) || cur.VisibilityExcluded {
-				b.mu.Unlock()
-				continue
-			}
-			w := beginWrite(cur)
-			if cur.Translations == nil {
-				cur.Translations = map[string]*InboxTranslation{}
-			}
-			cur.Translations[j.target] = &InboxTranslation{Subject: t.Subject, Preview: clip(oneLine(t.Text), 200), Text: t.Text,
-				Clipped: t.Clipped, Of: j.last, ModelFingerprint: t.ModelFingerprint}
-			b.settle(w)
-			b.mu.Unlock()
 			// Undone (#4981), the item holds what its row does: the next pass makes this one again, from the cache.
-			s.saveWrites(ctx, []*inboxWrite{w}, "its translation")
+			if w := b.sources.Translated(j, t, clip(oneLine(t.Text), 200)); w != nil {
+				b.SaveWrites(ctx, []*ledger.Write{w}, "its translation")
+			}
 		}
 	}()
 }

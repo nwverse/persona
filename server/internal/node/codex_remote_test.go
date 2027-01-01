@@ -6,18 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"log"
-	"net"
-	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -26,10 +23,10 @@ func TestCodexRemoteChecklistInSessionList(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
 	_, remote := connectRemoteFixture(t, n, home, "sample", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
+	id := n.codexPool.Register(home, remoteRaw, "")
 	send := func(method, params string) {
 		t.Helper()
-		remote.message(codexMessage{Method: method, Params: json.RawMessage(fmt.Sprintf(params, remoteRaw))})
+		fixtureNotice(remote, agentexec.CodexMessage{Method: method, Params: agentexec.CodexPayload(json.RawMessage(fmt.Sprintf(params, remoteRaw)))})
 	}
 	row := func() proto.Session {
 		t.Helper()
@@ -83,45 +80,23 @@ func TestCodexRemoteChecklistInSessionList(t *testing.T) {
 	}
 }
 
-func TestCodexChecklistRolloutReconciliation(t *testing.T) {
-	var live codexChecklist
-	if !live.update(json.RawMessage(`{"plan":[{"step":"Inspect parser","status":"inProgress"}]}`)) {
-		t.Fatal("valid live checklist rejected")
-	}
-	newer := live.at.Add(time.Second)
-	row := proto.Session{}
-	live.apply(&row, newer)
-	if row.Plan != nil {
-		t.Fatal("older live notification resurrected a rollout clear")
-	}
-	if !live.update(json.RawMessage(`{"plan":[]}`)) {
-		t.Fatal("valid live clear rejected")
-	}
-	older := live.at.Add(-time.Second)
-	row.Plan = &proto.PlanInfo{Total: 1, Current: "Inspect parser", At: older}
-	live.apply(&row, older)
-	if row.Plan != nil {
-		t.Fatal("older rollout resurrected a live clear")
-	}
-}
-
 func TestCodexRemoteIdentityAndOnlyReadDiscovery(t *testing.T) {
 	n := remoteTestNode(t)
 	h1, h2 := t.TempDir(), t.TempDir()
 	f1, _ := connectRemoteFixture(t, n, h1, "one", remoteRaw, remoteOther)
 	f2, _ := connectRemoteFixture(t, n, h2, "two", remoteRaw)
-	id1 := n.registerCodex(h1, remoteRaw, "")
-	id2 := n.registerCodex(h2, remoteRaw, "")
+	id1 := n.codexPool.Register(h1, remoteRaw, "")
+	id2 := n.codexPool.Register(h2, remoteRaw, "")
 	if id1 == id2 || !validID(id1) || !validID(id2) {
 		t.Fatalf("identity collision: %s %s", id1, id2)
 	}
-	if n.registerCodex(n.codexHome(), remoteRaw, "") != remoteRaw {
+	if n.codexPool.Register(n.codexHome(), remoteRaw, "") != remoteRaw {
 		t.Fatal("legacy identity changed")
 	}
-	if f1.count("thread/resume") != 0 || f2.count("thread/resume") != 0 || f1.count("turn/start") != 0 {
+	if f1.Count("thread/resume") != 0 || f2.Count("thread/resume") != 0 || f1.Count("turn/start") != 0 {
 		t.Fatal("discovery changed runtime")
 	}
-	if f1.count("thread/loaded/list") < 2 {
+	if f1.Count("thread/loaded/list") < 2 {
 		t.Fatal("loaded pagination skipped")
 	}
 	sessions := n.codexSessions(map[string]bool{})
@@ -129,7 +104,7 @@ func TestCodexRemoteIdentityAndOnlyReadDiscovery(t *testing.T) {
 	if len(sessions) != 3 {
 		t.Fatalf("sessions: %d", len(sessions))
 	}
-	if _, _, err := n.codexOwner(id1); err != nil {
+	if _, _, err := n.codexPool.Owner(id1); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -146,7 +121,7 @@ func TestCodexSharedOriginKeepsTheLiveOwnerRoute(t *testing.T) {
 	if err := os.WriteFile(rollout, []byte(meta), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	id := n.registerCodex(home, remoteRaw, rollout)
+	id := n.codexPool.Register(home, remoteRaw, rollout)
 	if err := n.send(context.Background(), id, "App fallback", nil, sendOpts{}); err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +135,7 @@ func TestCodexSharedOriginKeepsTheLiveOwnerRoute(t *testing.T) {
 	if err := n.send(context.Background(), id, "Live owner", nil, sendOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	if remote.count("turn/start") != 1 {
+	if remote.Count("turn/start") != 1 {
 		t.Fatal("the live owner did not take the send")
 	}
 	select {
@@ -173,7 +148,7 @@ func TestCodexSharedOriginKeepsTheLiveOwnerRoute(t *testing.T) {
 	if err := modesCall(t, n, id, map[string]any{"model": "gpt-y"}); refusalCode(err) != "codex_read_only" {
 		t.Fatalf("settings with conflicting owners = %v, want codex_read_only", err)
 	}
-	if len(bus.settings) != 0 || remote.count("thread/settings/update") != 0 || other.count("thread/settings/update") != 0 {
+	if len(bus.settings) != 0 || remote.Count("thread/settings/update") != 0 || other.Count("thread/settings/update") != 0 {
 		t.Fatal("settings reached an endpoint despite the owner conflict")
 	}
 }
@@ -182,69 +157,63 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
 	f, c := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
+	id := n.codexPool.Register(home, remoteRaw, "")
 	if err := n.send(context.Background(), id, "合成请求", nil, sendOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	if f.count("thread/resume") != 1 || f.count("turn/start") != 1 {
+	if f.Count("thread/resume") != 1 || f.Count("turn/start") != 1 {
 		t.Fatal("first message routing")
 	}
-	f.mu.Lock()
-	f.response = func(method string, _ map[string]any) (any, bool) {
+	f.Responds(func(method string, _ map[string]any) (any, bool) {
 		return map[string]any{"queuedSubmission": map[string]any{"id": "accepted"}}, method == "thread/queue/add"
-	}
-	f.mu.Unlock()
+	})
 	for i, status := range []string{proto.StatusWorking, proto.StatusBlocked} {
-		c.mu.Lock()
-		thread := c.threads[remoteRaw]
-		thread.status = status
-		c.threads[remoteRaw] = thread
-		c.mu.Unlock()
-		ctx, queued := withSendQueued(context.WithValue(t.Context(), sendTraceKey{}, "message-id"))
+		fixtureStatus(c, remoteRaw, status)
+		ctx, queued := withSendQueued(sessionexec.WithSendTrace(t.Context(), "message-id"))
 		if err := n.send(ctx, id, "follow up", nil, sendOpts{}); err != nil || !*queued {
 			t.Fatalf("%s send = %v, queued = %v", status, err, *queued)
 		}
-		adds := f.sent("thread/queue/add")
+		adds := f.Sent("thread/queue/add")
 		if len(adds) != i+1 || inputText(adds[i]) != "follow up" || adds[i]["threadId"] != remoteRaw ||
-			adds[i]["clientUserMessageId"] != "message-id" || f.count("turn/steer") != 0 {
+			adds[i]["clientUserMessageId"] != "message-id" || f.Count("turn/steer") != 0 {
 			t.Fatalf("%s queue requests = %v", status, adds)
 		}
 	}
-	f.mu.Lock()
-	f.response = nil // older server rejects the queue method
-	f.reject = "turn/steer"
-	f.mu.Unlock()
-	if err := n.send(t.Context(), id, "blocked", nil, sendOpts{Steer: true}); err == nil || f.count("turn/steer") != 0 {
+	f.Mu.Lock()
+	f.Response = nil // older server rejects the queue method
+	f.Reject = "turn/steer"
+	f.Mu.Unlock()
+	if err := n.send(t.Context(), id, "blocked", nil, sendOpts{Steer: true}); err == nil || f.Count("turn/steer") != 0 {
 		t.Fatalf("rejected queue crossed a blocked card: %v", err)
 	}
-	c.mu.Lock()
-	thread := c.threads[remoteRaw]
-	thread.status = proto.StatusWorking
-	c.threads[remoteRaw] = thread
-	c.mu.Unlock()
+	fixtureStatus(c, remoteRaw, proto.StatusWorking)
 	_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "wait", "steer": false})
-	if err == nil || f.count("thread/queue/add") != 4 || f.count("turn/steer") != 0 {
+	if err == nil || f.Count("thread/queue/add") != 4 || f.Count("turn/steer") != 0 {
 		t.Fatalf("explicit Queue fell through to steer: %v", err)
 	}
 	err = n.send(context.Background(), id, "合成插话", nil, sendOpts{})
-	if err == nil || f.count("thread/queue/add") != 5 || f.count("turn/start") != 1 || f.count("turn/steer") != 1 {
+	if err == nil || f.Count("thread/queue/add") != 5 || f.Count("turn/start") != 1 || f.Count("turn/steer") != 1 {
 		t.Fatalf("steer fallback: %v", err)
 	}
-	if err := n.interruptCodex(context.Background(), id); err != nil {
+	f.Mu.Lock()
+	f.RejectMessage = "no active turn to steer"
+	f.Mu.Unlock()
+	if err := n.codexPool.SendInterjection(t.Context(), id, "an answer"); err == nil || f.Count("thread/queue/add") != 5 || f.Count("turn/start") != 1 || f.Count("turn/steer") != 2 {
+		t.Fatalf("an answer went past the turn that asked: %v", err)
+	}
+	if err := n.codexPool.InterruptSession(context.Background(), id); err != nil {
 		t.Fatal(err)
 	}
-	if f.count("thread/backgroundTerminals/clean") != 0 {
+	if f.Count("thread/backgroundTerminals/clean") != 0 {
 		t.Fatal("stopped external background jobs")
 	}
-	c.mu.Lock()
-	t0 := c.threads[remoteRaw]
-	c.mu.Unlock()
-	if !t0.joined {
+	t0 := c.LoadedThreads()[remoteRaw]
+	if !t0.Joined() {
 		t.Fatal("not joined")
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, m := range f.got {
+	f.Mu.Lock()
+	defer f.Mu.Unlock()
+	for _, m := range f.Got {
 		if m.Method == "thread/resume" {
 			var p map[string]any
 			_ = json.Unmarshal(m.Params, &p)
@@ -255,72 +224,19 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	}
 }
 
-func TestCodexInterruptFindsTurnAlreadyRunningAtJoin(t *testing.T) {
-	n := remoteTestNode(t)
-	home := t.TempDir()
-	f, _ := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	f.active = true
-	f.response = func(method string, p map[string]any) (any, bool) {
-		if method == "thread/read" && p["includeTurns"] == true {
-			return map[string]any{"thread": map[string]any{
-				"id": remoteRaw, "status": map[string]any{"type": "active", "activeFlags": []string{}},
-				"turns": []map[string]any{{"id": "turn-before-join", "status": "inProgress"}},
-			}}, true
-		}
-		return nil, false
-	}
-	id := n.registerCodex(home, remoteRaw, "")
-	if err := n.interruptCodex(context.Background(), id); err != nil {
-		t.Fatalf("Stop must interrupt the turn that began before the join: %v", err)
-	}
-	if got := f.count("turn/interrupt"); got != 1 {
-		t.Fatalf("turn/interrupt calls = %d, want 1", got)
-	}
-	for _, m := range f.got {
-		if m.Method != "turn/interrupt" {
-			continue
-		}
-		var p map[string]any
-		_ = json.Unmarshal(m.Params, &p)
-		if p["turnId"] != "turn-before-join" {
-			t.Fatalf("interrupted %v, want the pre-existing turn", p)
-		}
-	}
-}
-
-func TestCodexInterruptStillRefusesWhenNoTurnRuns(t *testing.T) {
-	n := remoteTestNode(t)
-	home := t.TempDir()
-	f, _ := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	f.active = true
-	f.response = func(method string, p map[string]any) (any, bool) {
-		if method == "thread/read" && p["includeTurns"] == true {
-			return map[string]any{"thread": map[string]any{"id": remoteRaw, "status": map[string]any{"type": "active", "activeFlags": []string{}}, "turns": []map[string]any{}}}, true
-		}
-		return nil, false
-	}
-	id := n.registerCodex(home, remoteRaw, "")
-	if err := n.interruptCodex(context.Background(), id); err == nil {
-		t.Fatal("a thread with no running turn must not be interrupted")
-	}
-	if got := f.count("turn/interrupt"); got != 0 {
-		t.Fatalf("turn/interrupt calls = %d, want 0", got)
-	}
-}
-
 func TestCodexRemoteOwnerConflictAndStdioRefuse(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
 	f1, _ := connectRemoteFixture(t, n, home, "one", remoteRaw)
 	f2, _ := connectRemoteFixture(t, n, home, "two", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
+	id := n.codexPool.Register(home, remoteRaw, "")
 	if err := n.send(context.Background(), id, "不应发送", nil, sendOpts{}); err == nil {
 		t.Fatal("ambiguous owner accepted")
 	}
-	if f1.count("turn/start")+f2.count("turn/start")+f1.count("thread/resume")+f2.count("thread/resume") != 0 {
+	if f1.Count("turn/start")+f2.Count("turn/start")+f1.Count("thread/resume")+f2.Count("thread/resume") != 0 {
 		t.Fatal("selected an ambiguous owner")
 	}
-	offline := n.registerCodex(t.TempDir(), remoteOther, "")
+	offline := n.codexPool.Register(t.TempDir(), remoteOther, "")
 	for _, method := range []string{"session.send", "session.keys", "session.close", "session.modes", "session.queue.edit", "terminal.watch", "assistant.send", "session.interrupt"} {
 		_, err := n.handle(context.Background(), method, json.RawMessage(`{"session_id":"`+offline+`","text":"must not execute"}`))
 		if err == nil {
@@ -343,11 +259,11 @@ func TestCodexRemoteActiveWriterIsAnUndeliveredConflict(t *testing.T) {
 			home := t.TempDir()
 			owner, _ := connectRemoteFixture(t, n, home, "owner", remoteRaw)
 			other, _ := connectRemoteFixture(t, n, home, "other")
-			id := n.registerCodex(home, remoteRaw, "")
-			owner.mu.Lock()
-			owner.reject = method
-			owner.rejectMessage = "thread " + remoteRaw + " already has an active writer"
-			owner.mu.Unlock()
+			id := n.codexPool.Register(home, remoteRaw, "")
+			owner.Mu.Lock()
+			owner.Reject = method
+			owner.RejectMessage = "thread " + remoteRaw + " already has an active writer"
+			owner.Mu.Unlock()
 
 			err := n.send(context.Background(), id, "follow up once", nil, sendOpts{})
 			code, data := refusalOf(t, err)
@@ -361,28 +277,13 @@ func TestCodexRemoteActiveWriterIsAnUndeliveredConflict(t *testing.T) {
 			if method == "thread/resume" {
 				wantStarts = 0
 			}
-			if owner.count(method) != 1 || owner.count("turn/start") != wantStarts {
-				t.Fatalf("owning writer calls: resume=%d start=%d", owner.count("thread/resume"), owner.count("turn/start"))
+			if owner.Count(method) != 1 || owner.Count("turn/start") != wantStarts {
+				t.Fatalf("owning writer calls: resume=%d start=%d", owner.Count("thread/resume"), owner.Count("turn/start"))
 			}
-			if other.count("thread/resume")+other.count("turn/start") != 0 {
+			if other.Count("thread/resume")+other.Count("turn/start") != 0 {
 				t.Fatal("active writer fell back to a competing app-server")
 			}
 		})
-	}
-}
-
-func TestCodexRemoteOtherInvalidRequestStaysUnknown(t *testing.T) {
-	n := remoteTestNode(t)
-	home := t.TempDir()
-	f, _ := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
-	f.mu.Lock()
-	f.reject = "turn/start"
-	f.rejectMessage = "another invalid request"
-	f.mu.Unlock()
-	_, data := refusalOf(t, n.send(context.Background(), id, "follow up once", nil, sendOpts{}))
-	if data["delivered"] != "unknown" {
-		t.Fatalf("an unrelated invalid request became safe to retry: %v", data)
 	}
 }
 
@@ -390,10 +291,10 @@ func TestCodexRemoteUnknownDeliveryNoRetry(t *testing.T) {
 	n := remoteTestNode(t)
 	home := t.TempDir()
 	f, _ := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
-	f.mu.Lock()
-	f.drop = "turn/start"
-	f.mu.Unlock()
+	id := n.codexPool.Register(home, remoteRaw, "")
+	f.Mu.Lock()
+	f.Drop = "turn/start"
+	f.Mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	err := n.execution().Deliveries().Once("message-one", func() error { return n.send(ctx, id, "合成请求", nil, sendOpts{}) })
@@ -408,7 +309,7 @@ func TestCodexRemoteUnknownDeliveryNoRetry(t *testing.T) {
 		t.Fatalf("unsafe delivery classification: %v", err)
 	}
 	retry := n.execution().Deliveries().Once("message-one", func() error { t.Fatal("repeated delivery"); return nil })
-	if retry == nil || f.count("turn/start") != 1 {
+	if retry == nil || f.Count("turn/start") != 1 {
 		t.Fatalf("retry: %v", retry)
 	}
 }
@@ -429,17 +330,17 @@ func TestCodexRemoteApprovalsOnlyExplicitAndResolvedNoReply(t *testing.T) {
 	defer close(blocker)
 	home := t.TempDir()
 	f, c := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
-	if err := n.attachCodex(context.Background(), id); err != nil {
+	id := n.codexPool.Register(home, remoteRaw, "")
+	if err := n.codexPool.Attach(context.Background(), id); err != nil {
 		t.Fatal(err)
 	}
-	f.push(map[string]any{"id": 7, "method": "item/commandExecution/requestApproval", "params": map[string]any{"threadId": remoteRaw, "itemId": "x", "command": "printf synthetic"}})
+	f.Push(map[string]any{"id": 7, "method": "item/commandExecution/requestApproval", "params": map[string]any{"threadId": remoteRaw, "itemId": "x", "command": "printf synthetic"}})
 	waitFor(t, "phone approval", func() bool { return len(fh.interactions()) == 1 })
-	f.push(map[string]any{"method": "serverRequest/resolved", "params": map[string]any{"threadId": remoteRaw, "requestId": 7}})
-	waitFor(t, "approval withdrawn", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.asks) == 0 })
-	f.push(map[string]any{"id": 8, "method": "item/tool/call", "params": map[string]any{"threadId": remoteRaw}})
+	f.Push(map[string]any{"method": "serverRequest/resolved", "params": map[string]any{"threadId": remoteRaw, "requestId": 7}})
+	waitFor(t, "approval withdrawn", func() bool { return !c.HasThreadAsk(remoteRaw) })
+	f.Push(map[string]any{"id": 8, "method": "item/tool/call", "params": map[string]any{"threadId": remoteRaw}})
 	time.Sleep(80 * time.Millisecond)
-	if f.replyCount() != 0 {
+	if f.ReplyCount() != 0 {
 		t.Fatal("observer answered without a live user decision")
 	}
 }
@@ -460,13 +361,13 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 		{name: "rollout-parent", method: command, parent: "parent-managed", answeredBy: proto.AnsweredByAssistant,
 			rollout: true, marked: true, allow: true, wantParent: true, decision: "accept"},
 		{name: "unmarked", method: command, parent: remoteOther, answeredBy: proto.AnsweredByAssistant, allow: true, wantParent: true},
-		{name: "standalone", method: command, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true},
-		{name: "standalone-deny", method: edit, answeredBy: proto.AnsweredByAssistant, marked: true},
+		{name: "standalone", method: command, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true, decision: "accept"},
+		{name: "standalone-deny", method: edit, answeredBy: proto.AnsweredByAssistant, marked: true, decision: "decline"},
 		{name: "owner-file-allow", method: edit, allow: true, decision: "accept"},
 		{name: "owner-file-deny", method: edit, decision: "decline"},
 		{name: "parent-unknown", method: command, parent: "parent-managed", answeredBy: proto.AnsweredByAssistant,
-			marked: true, allow: true},
-		{name: "self-parent", method: command, parent: remoteRaw, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true},
+			marked: true, allow: true, decision: "accept"},
+		{name: "self-parent", method: command, parent: remoteRaw, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true, decision: "accept"},
 		{name: "terminal-actor", method: command, parent: remoteOther, answeredBy: proto.AnsweredByTerminal,
 			marked: true, allow: true, wantParent: true},
 		{name: "no-standing-grant", method: command, parent: remoteOther, answeredBy: proto.AnsweredByAssistant,
@@ -483,18 +384,19 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 				writeMetaRollout(t, home, remoteRaw, payload, time.Now())
 			}
 			f, remote := connectRemoteFixture(t, n, home, "one", remoteRaw)
-			childID := n.registerCodex(home, remoteRaw, "")
-			parentID := n.registerCodex(home, remoteOther, "")
-			otherHomeParent := n.registerCodex(n.codexHome(), remoteOther, "")
+			childID := n.codexPool.Register(home, remoteRaw, "")
+			parentID := n.codexPool.Register(home, remoteOther, "")
+			otherHomeParent := n.codexPool.Register(n.codexHome(), remoteOther, "")
 			if childID == "" || parentID == "" || parentID == otherHomeParent {
 				t.Fatalf("unusable fixture identities: child %q, same-home parent %q, other-home parent %q", childID, parentID, otherHomeParent)
 			}
-			remote.mu.Lock()
-			child := remote.threads[remoteRaw]
-			child.parent = tc.parent
-			remote.threads[remoteRaw] = child
-			remote.mu.Unlock()
-			if err := remote.join(t.Context(), childID, false); err != nil {
+			f.Responds(func(method string, p map[string]any) (any, bool) {
+				return map[string]any{"thread": map[string]any{"id": remoteRaw, "cwd": home, "parentThreadId": tc.parent}}, method == "thread/read"
+			})
+			if err := fixtureRefresh(remote); err != nil {
+				t.Fatal(err)
+			}
+			if err := remote.Join(t.Context(), childID, false); err != nil {
 				t.Fatal(err)
 			}
 			if tc.parent == "parent-managed" {
@@ -522,7 +424,7 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 			}
 			hub.mu.Unlock()
 			params := map[string]any{"threadId": remoteRaw, "itemId": "change-1", "command": "printf synthetic"}
-			f.push(map[string]any{"id": 71, "method": tc.method, "params": params})
+			f.Push(map[string]any{"id": 71, "method": tc.method, "params": params})
 			wantParent := ""
 			if tc.wantParent {
 				wantParent = parentID
@@ -535,299 +437,21 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("manager did not receive the approval")
 			}
-			var finished bool
-			key := codexRequestKey(json.RawMessage("71"))
-			waitFor(t, "observer finishes processing the manager response", func() bool {
-				remote.mu.Lock()
-				defer remote.mu.Unlock()
-				finished = remote.finished[key]
-				return remote.asks[key] == nil
-			})
+			waitFor(t, "observer finishes processing the manager response", func() bool { return !remote.HasThreadAsk(remoteRaw) })
 			if tc.decision == "" {
-				if finished || f.replyCount() != 0 {
+				if f.ReplyCount() != 0 {
 					t.Fatal("observer answered without a valid owner or supervisor decision")
 				}
 				return
 			}
-			waitFor(t, "app-server receives the decision", func() bool { return f.replyCount() == 1 })
-			f.mu.Lock()
-			result := f.replies[0]
-			f.mu.Unlock()
+			waitFor(t, "app-server receives the decision", func() bool { return f.ReplyCount() == 1 })
+			f.Mu.Lock()
+			result := f.Replies[0]
+			f.Mu.Unlock()
 			var replied struct{ Decision string }
 			if err := json.Unmarshal(result.Result, &replied); err != nil || string(result.ID) != "71" || replied.Decision != tc.decision {
 				t.Fatalf("app-server reply = (%s, %s), want (71, %s)", result.ID, result.Result, tc.decision)
 			}
 		})
-	}
-}
-
-func TestCodexRemoteRequestIDsAndRestartGeneration(t *testing.T) {
-	a := remoteInteractionID("machine", "one", "generation1", remoteRaw, json.RawMessage(`7`))
-	for _, b := range []string{remoteInteractionID("machine", "two", "generation1", remoteRaw, json.RawMessage(`7`)), remoteInteractionID("machine", "one", "generation2", remoteRaw, json.RawMessage(`7`)), remoteInteractionID("machine", "one", "generation1", remoteRaw, json.RawMessage(`"7"`))} {
-		if a == b {
-			t.Fatal("request identities collide")
-		}
-	}
-}
-
-func TestCodexDiscoverySpacesAliasesAndRememberedHomes(t *testing.T) {
-	n := remoteTestNode(t)
-	home := filepath.Join(t.TempDir(), "profile with spaces")
-	if err := os.MkdirAll(home, 0700); err != nil {
-		t.Fatal(err)
-	}
-	alias := filepath.Join(t.TempDir(), "alias")
-	if err := os.Symlink(home, alias); err != nil {
-		t.Fatal(err)
-	}
-	p, ok := codexProcessArgs(123, []string{"/Applications/Sample App.app/bin/codex", "app-server"}, "CODEX_HOME="+home+" OTHER_VAR=x")
-	if !ok || p.home != home {
-		t.Fatalf("profile parse: %+v", p)
-	}
-	p.pid = 0
-	n.codices.scan = func() []codexProcess { return []codexProcess{p, {home: alias}} }
-	n.discoverCodex()
-	cfg := n.codexInventory()
-	if len(cfg.Homes) != 2 {
-		t.Fatalf("aliases not deduplicated: %v", cfg.Homes)
-	}
-	n2 := remoteTestNode(t)
-	n2.configureCodex(cfg)
-	if n.registerCodex(home, remoteRaw, "") != n2.registerCodex(home, remoteRaw, "") {
-		t.Fatal("restart changed identity")
-	}
-}
-
-func TestCodexRemotePrivateUnixWebSocket(t *testing.T) {
-	n := remoteTestNode(t)
-	home := t.TempDir()
-	// A Unix socket path must fit sun_path (104 bytes on macOS); TempDir under /var/folders with this test's name does not.
-	// On Windows /tmp is \tmp on the current drive: no absolute path, and not this user's alone (#32723).
-	dir := shortTempDir(t)
-	if makePrivateDir != nil { // Windows: %TEMP% may grant others too, and the node takes only a socket of this user's alone
-		dir = filepath.Join(dir, "s")
-		if err := makePrivateDir(dir); err != nil {
-			t.Fatal(err)
-		}
-	}
-	socket := filepath.Join(dir, "server.sock")
-	ln, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Chmod(socket, 0600)
-	f := &remoteFixture{home: home, threads: []string{remoteRaw}}
-	server := &http.Server{Handler: http.HandlerFunc(f.serve)}
-	go server.Serve(ln)
-	defer server.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	n.ensureCodexRemote(ctx, proto.CodexServer{ID: "unix", Home: canonicalCodexHome(home, n.home), Endpoint: "unix://" + socket})
-	waitFor(t, "Unix WebSocket handshake", func() bool {
-		id := n.registerCodex(home, remoteRaw, "")
-		_, _, err := n.codexOwner(id)
-		return err == nil
-	})
-	n.codices.mu.Lock()
-	c := n.codices.remotes["unix"]
-	n.codices.mu.Unlock()
-	defer c.close()
-	if f.count("initialize") != 1 || f.count("thread/resume") != 0 {
-		t.Fatal("Unix transport did not initialize exactly once")
-	}
-	// Windows has no mode bits: privateSocket reads the access list there (codex_remote_windows.go), which chmod leaves.
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(socket, 0666)
-		if _, _, err := validateCodexEndpoint("unix://" + socket); err == nil {
-			t.Fatal("accepted insecure socket")
-		}
-	}
-	for _, endpoint := range []string{"ws://example.com:80", "ws://127.0.0.1:80/?token=secret", "ws://user:pass@127.0.0.1:80"} {
-		if _, _, err := validateCodexEndpoint(endpoint); err == nil {
-			t.Fatalf("accepted unsafe endpoint %q", endpoint)
-		}
-	}
-}
-
-// An ephemeral thread is Codex's own background job, not a conversation: it never becomes a session, even though the
-// app-server keeps it loaded and active.
-func TestCodexRemoteSkipsEphemeralThreads(t *testing.T) {
-	n := remoteTestNode(t)
-	home := t.TempDir()
-	f, c := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	f.mu.Lock()
-	f.threads, f.ephemeral = []string{remoteRaw, remoteOther}, remoteOther
-	f.mu.Unlock()
-	if err := c.refresh(); err != nil {
-		t.Fatal(err)
-	}
-	c.mu.Lock()
-	_, kept := c.threads[remoteOther]
-	c.mu.Unlock()
-	if kept {
-		t.Fatal("an ephemeral thread was kept as a loaded thread")
-	}
-	var ids []string
-	for _, s := range n.codexSessions(map[string]bool{}) {
-		ids = append(ids, s.SourceThreadID)
-	}
-	if len(ids) != 1 || ids[0] != remoteRaw {
-		t.Fatalf("sessions = %v, want only %s", ids, remoteRaw)
-	}
-}
-
-// A thread/read that fails for a loaded thread keeps the thread: it is still the app-server's, and its session stays
-// sendable until a read says it is gone.
-func TestCodexRemoteFailedReadKeepsThread(t *testing.T) {
-	n := remoteTestNode(t)
-	home := t.TempDir()
-	f, c := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	id := n.registerCodex(home, remoteRaw, "")
-	waitFor(t, "thread listed", func() bool { _, _, err := n.codexOwner(id); return err == nil })
-
-	f.mu.Lock()
-	f.reject = "thread/read"
-	f.mu.Unlock()
-	if err := c.refresh(); err != nil {
-		t.Fatal(err)
-	}
-	c.mu.Lock()
-	_, kept := c.threads[remoteRaw]
-	c.mu.Unlock()
-	if !kept {
-		t.Fatal("a failed thread/read dropped a loaded thread")
-	}
-	if _, _, err := n.codexOwner(id); err != nil {
-		t.Fatalf("session no longer owned after a failed read: %v", err)
-	}
-
-	// Gone from the loaded list: dropped as before.
-	f.mu.Lock()
-	f.reject, f.threads = "", nil
-	f.mu.Unlock()
-	if err := c.refresh(); err != nil {
-		t.Fatal(err)
-	}
-	c.mu.Lock()
-	_, kept = c.threads[remoteRaw]
-	c.mu.Unlock()
-	if kept {
-		t.Fatal("an unloaded thread was kept")
-	}
-}
-
-// Threads whose thread/read never answers time out on their own: the other threads are still read and listed, the
-// refresh writes one log line, a known thread keeps its last copy, and a timed-out thread is not read again at once.
-func TestCodexRemoteSlowReadsTimeOutAlone(t *testing.T) {
-	n := remoteTestNode(t)
-	logs := &syncBuffer{}
-	home := t.TempDir()
-	f, c := connectRemoteFixture(t, n, home, "one", remoteRaw)
-	n.logger = log.New(logs, "", 0)
-	c.mu.Lock()
-	c.readWait = time.Second
-	c.mu.Unlock()
-	const newSlow = "99999999-8888-7777-6666-555555555555"
-	fast := []string{remoteOther, "aaaaaaaa-0000-0000-0000-000000000001", "aaaaaaaa-0000-0000-0000-000000000002", "aaaaaaaa-0000-0000-0000-000000000003", "aaaaaaaa-0000-0000-0000-000000000004"}
-	f.mu.Lock()
-	f.threads = append([]string{remoteRaw, newSlow}, fast...)
-	f.slowRead = map[string]bool{remoteRaw: true, newSlow: true}
-	f.mu.Unlock()
-
-	start := time.Now()
-	if err := c.refresh(); err != nil {
-		t.Fatal(err)
-	}
-	if took := time.Since(start); took > 5*time.Second {
-		t.Fatalf("refresh took %v", took)
-	}
-	c.mu.Lock()
-	_, kept := c.threads[remoteRaw]
-	_, listed := c.threads[newSlow]
-	var missing []string
-	for _, raw := range fast {
-		if _, ok := c.threads[raw]; !ok {
-			missing = append(missing, raw)
-		}
-	}
-	c.mu.Unlock()
-	if !kept || listed || len(missing) > 0 {
-		t.Fatalf("known slow kept %v, new slow listed %v, fast threads missing %v", kept, listed, missing)
-	}
-	if lines := strings.Count(logs.String(), "\n"); lines != 1 {
-		t.Fatalf("log = %q, want one summary line", logs.String())
-	}
-	c.mu.Lock()
-	at := c.slow[remoteRaw].at
-	c.mu.Unlock()
-	if at.Sub(start) < time.Second {
-		t.Fatalf("backoff counted from %v after the refresh started, want from after the read timed out", at.Sub(start))
-	}
-
-	// The next refresh, before the backoff is over: the slow threads are not asked again, the others are.
-	if err := c.refresh(); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.readCount(remoteRaw) + f.readCount(newSlow); got != 2+1 { // remoteRaw was read once at connect
-		t.Fatalf("slow threads read %d times, want 3", got)
-	}
-	if f.readCount(remoteOther) < 2 {
-		t.Fatal("a fast thread was not read again")
-	}
-	c.mu.Lock()
-	_, kept = c.threads[remoteRaw]
-	c.mu.Unlock()
-	if !kept {
-		t.Fatal("a known thread waiting after a timeout was dropped")
-	}
-	if lines := strings.Count(logs.String(), "\n"); lines != 1 {
-		t.Fatalf("log = %q, want nothing new while the slow threads wait", logs.String())
-	}
-}
-
-// A refresh whose own time runs out stops asking: threads not read in time keep their last copy and are not backed off
-// as slow, while those whose own read timed out are. Reads go out never read first (readOrder): the nine new threads
-// in list order, then the known one, read when the connection came up.
-func TestCodexRemoteRefreshBudgetStopsReads(t *testing.T) {
-	n := remoteTestNode(t)
-	f, c := connectRemoteFixture(t, n, t.TempDir(), "one", remoteRaw)
-	n.logger = log.New(io.Discard, "", 0)
-	c.mu.Lock()
-	c.readWait, c.refreshWait = time.Second, 1600*time.Millisecond
-	c.mu.Unlock()
-	slow := []string{remoteRaw}
-	for i := range 9 {
-		slow = append(slow, fmt.Sprintf("bbbbbbbb-0000-0000-0000-%012d", i))
-	}
-	f.mu.Lock()
-	f.threads = slow
-	f.slowRead = map[string]bool{}
-	for _, raw := range slow {
-		f.slowRead[raw] = true
-	}
-	f.mu.Unlock()
-	order := slices.Concat(slow[1:], slow[:1])
-
-	before := f.readCounts()
-	if err := c.refresh(); err != nil {
-		t.Fatal(err)
-	}
-	after := f.readCounts()
-	c.mu.Lock()
-	_, kept := c.threads[remoteRaw]
-	_, knownBackedOff := c.slow[remoteRaw]
-	backedOff := len(c.slow)
-	_, first := c.slow[order[0]]
-	c.mu.Unlock()
-	if !kept || knownBackedOff {
-		t.Fatalf("known thread not read in time: kept %v, backed off %v", kept, knownBackedOff)
-	}
-	if backedOff != codexReadWorkers || !first {
-		t.Fatalf("%d threads backed off (first %v), want the %d whose own read timed out", backedOff, first, codexReadWorkers)
-	}
-	for _, raw := range order[2*codexReadWorkers:] {
-		if got := after[raw] - before[raw]; got != 0 {
-			t.Fatalf("%s asked %d times after the refresh ran out of time", raw, got)
-		}
 	}
 }

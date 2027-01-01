@@ -47,6 +47,10 @@ type AssistantConversation struct {
 	Archived bool   `json:"archived,omitempty"`
 	// Space is the non-main space slug; empty for main and direction-leader conversations.
 	Space string `json:"space,omitempty"`
+	// SpaceDomain is the Hub-resolved memory domain of Space ("work", "life", "health", or "general"):
+	// explicit space/kind domain when set, "health" for built-in health, and "work" for other named spaces;
+	// empty for main/direction-leader rows or on older hubs.
+	SpaceDomain string `json:"space_domain,omitempty"`
 	// Project is the bound KB project slug of a direction leader.
 	Project string `json:"project,omitempty"`
 	Origin  string `json:"origin"` // user | channel | inbox | task | spawned | lark_agent | extension
@@ -74,12 +78,13 @@ type AssistantSessionPlacesParams struct {
 // logical mapping, and the coordinate fields are then omitted. Main and direction-leader rows have no Space; a leader
 // carries Project.
 type AssistantSessionPlace struct {
-	ID        wireids.SessionID `json:"id"`
-	LogicalID wireids.SessionID `json:"logical_id"`
-	Found     bool              `json:"found"`
-	Main      bool              `json:"main,omitempty"`
-	Space     string            `json:"space,omitempty"`
-	Project   string            `json:"project,omitempty"`
+	ID          wireids.SessionID `json:"id"`
+	LogicalID   wireids.SessionID `json:"logical_id"`
+	Found       bool              `json:"found"`
+	Main        bool              `json:"main,omitempty"`
+	Space       string            `json:"space,omitempty"`
+	SpaceDomain string            `json:"space_domain,omitempty"`
+	Project     string            `json:"project,omitempty"`
 }
 
 // AssistantSessionPlacesResult is assistant.session_places' result: one item per distinct non-empty requested id, in
@@ -114,6 +119,80 @@ type AssistantMessage struct {
 	// message without them, absent when nothing else is left. Both absent: nothing in it looked pasted.
 	Pasted  []AssistantPastedKind `json:"pasted,omitempty"`
 	OwnText string                `json:"own_text,omitempty"`
+	// Origin is where the message actually came from as recorded by the hub when accepted (human_direct,
+	// channel_human, channel_bot, assistant_event, alert, a2a_relay, system_snapshot, cron). Empty means unknown;
+	// readers must never default an empty value to human_direct. channel_human marks a human sender on an external
+	// channel (in a group chat possibly someone other than the owner) and must not be equated with human_direct.
+	Origin AssistantMessageOrigin `json:"origin,omitempty"`
+	// SenderKind is who produced the message (human, bot, agent, system). Empty means unknown; readers must never
+	// default an empty value to human.
+	SenderKind AssistantMessageSenderKind `json:"sender_kind,omitempty"`
+}
+
+// AssistantMessageOrigin is where a conversation message actually came from as recorded by the hub at acceptance time.
+// Unknown values from a newer build stay as-is; Known is false for them.
+type AssistantMessageOrigin string
+
+const (
+	AssistantMessageOriginHumanDirect    AssistantMessageOrigin = "human_direct"
+	AssistantMessageOriginChannelHuman   AssistantMessageOrigin = "channel_human"
+	AssistantMessageOriginChannelBot     AssistantMessageOrigin = "channel_bot"
+	AssistantMessageOriginAssistantEvent AssistantMessageOrigin = "assistant_event"
+	AssistantMessageOriginAlert          AssistantMessageOrigin = "alert"
+	AssistantMessageOriginA2ARelay       AssistantMessageOrigin = "a2a_relay"
+	AssistantMessageOriginSystemSnapshot AssistantMessageOrigin = "system_snapshot"
+	AssistantMessageOriginCron           AssistantMessageOrigin = "cron"
+)
+
+// AssistantMessageOrigins are the known values of AssistantMessageOrigin, in schema order.
+var AssistantMessageOrigins = []AssistantMessageOrigin{
+	AssistantMessageOriginHumanDirect,
+	AssistantMessageOriginChannelHuman,
+	AssistantMessageOriginChannelBot,
+	AssistantMessageOriginAssistantEvent,
+	AssistantMessageOriginAlert,
+	AssistantMessageOriginA2ARelay,
+	AssistantMessageOriginSystemSnapshot,
+	AssistantMessageOriginCron,
+}
+
+// Known reports whether this build knows the origin value.
+func (o AssistantMessageOrigin) Known() bool {
+	for _, x := range AssistantMessageOrigins {
+		if o == x {
+			return true
+		}
+	}
+	return false
+}
+
+// AssistantMessageSenderKind is who produced a conversation message as recorded by the hub.
+// Unknown values from a newer build stay as-is; Known is false for them.
+type AssistantMessageSenderKind string
+
+const (
+	AssistantMessageSenderHuman  AssistantMessageSenderKind = "human"
+	AssistantMessageSenderBot    AssistantMessageSenderKind = "bot"
+	AssistantMessageSenderAgent  AssistantMessageSenderKind = "agent"
+	AssistantMessageSenderSystem AssistantMessageSenderKind = "system"
+)
+
+// AssistantMessageSenderKinds are the known values of AssistantMessageSenderKind, in schema order.
+var AssistantMessageSenderKinds = []AssistantMessageSenderKind{
+	AssistantMessageSenderHuman,
+	AssistantMessageSenderBot,
+	AssistantMessageSenderAgent,
+	AssistantMessageSenderSystem,
+}
+
+// Known reports whether this build knows the sender kind value.
+func (k AssistantMessageSenderKind) Known() bool {
+	for _, x := range AssistantMessageSenderKinds {
+		if k == x {
+			return true
+		}
+	}
+	return false
 }
 
 // AssistantMessageVia is how a user message reached the conversation when the owner did not write it as it stands.

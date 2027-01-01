@@ -116,11 +116,11 @@ func TestLinuxPeerIsTheRunningBinary(t *testing.T) {
 	presence := readyPresence(map[string]string{testPane: testSess1}, map[string]host.Agent{testSess1: codexAgent(testPane, testSess1)})
 	reg := New()
 	t.Cleanup(func() { reg.RevokeAll() })
-	token, err := reg.Issue(issued, presence)
+	token, err := reg.Issue(issued)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reg.Bind(token, testPane, testSess1, false)
+	reg.bind(token, testPane, testSess1, false, 0)
 	peer := NodePeer(nil, procArgv)
 	trusted := func(r *Registry, pid int) bool { return r.PeerTrusted(token, pid, current, peer) }
 
@@ -221,14 +221,13 @@ func TestLinuxIssuedBinaryStaysHeld(t *testing.T) {
 	current := filepath.Join(dir, "v2", "personad")
 	programs.install(issued)
 	programs.install(current)
-	presence := readyPresence(map[string]string{testPane: testSess1}, map[string]host.Agent{testSess1: codexAgent(testPane, testSess1)})
 	reg := New()
 	t.Cleanup(func() { reg.RevokeAll() })
-	token, err := reg.Issue(issued, presence)
+	token, err := reg.Issue(issued)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.Issue(issued, presence); err != nil {
+	if _, err := reg.Issue(issued); err != nil {
 		t.Fatal(err)
 	}
 	if len(reg.held) != 1 {

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -36,7 +37,7 @@ func TestSensitiveOwnedAgentDelegationAsksOwnerOutsideCustody(t *testing.T) {
 	defer cancel()
 	done := make(chan bool, 1)
 	go func() {
-		ok, _, err := e.s.confirmOutbound(ctx, "server", "side-chat", "agent_send", "synthetic sensitive identity text",
+		ok, _, err := e.s.outboundGate().Confirm(ctx, "server", "side-chat", "agent_send", "synthetic sensitive identity text",
 			"Delegate verification", json.RawMessage(`{"session_id":"owned-agent","text":"synthetic sensitive identity text"}`))
 		done <- ok && err == nil
 	}()
@@ -100,7 +101,7 @@ func TestInternalOutboundCardReturnsToApp(t *testing.T) {
 			done := make(chan proto.Resolution, 1)
 			go func() {
 				defer close(done)
-				r, _ := e.s.ask(withCard(ctx, cardConfirmOutbound), ix)
+				r, _ := e.s.Ask(withCard(ctx, cardConfirmOutbound), ix)
 				done <- r
 			}()
 			defer func() {
@@ -113,7 +114,7 @@ func TestInternalOutboundCardReturnsToApp(t *testing.T) {
 			})
 
 			if tc.status == proto.StatusIdle {
-				first := e.noticeWith("bg1", "interaction_id="+ix.ID)
+				first := e.noticeIn("bg1", "interaction_id="+ix.ID)
 				for _, want := range []string{
 					"interaction_answer", `"interaction_id":"ix_internal_outbound"`, `"machine":"server"`, `"session_id":"conv1"`,
 					`"allow":true`, `"reason":`, `machine="mac" session_id="worker-1"`, `todo_id="` + e.todo.ID + `"`,
@@ -129,7 +130,7 @@ func TestInternalOutboundCardReturnsToApp(t *testing.T) {
 				placeholder := proto.Item{Role: "assistant", Kind: proto.KindText, Text: "I cannot decide."}
 				e.f.setItems(cardWakeInput(first), placeholder)
 				e.s.assistantTurnSettled(ctx, "server", "bg1")
-				retry := e.noticeWith("bg1", "previous turn left this card unhandled")
+				retry := e.noticeIn("bg1", "previous turn left this card unhandled")
 				if id := prompts.RelayMessageID(first); id == "" || prompts.RelayMessageID(retry) != id+"-retry" {
 					t.Fatal("retry must have a distinct delivery ID tied to the original card")
 				}
@@ -143,22 +144,16 @@ func TestInternalOutboundCardReturnsToApp(t *testing.T) {
 				e.f.setItems(cardWakeInput(first), placeholder, cardWakeInput(retry), placeholder)
 				e.s.assistantTurnSettled(ctx, "server", "bg1")
 				e.s.assistantTurnSettled(ctx, "server", "bg1")
-				e.s.fleet.mu.Lock()
-				p := e.s.fleet.interactions[ix.ID]
-				released := p != nil && p.route == nil && p.told && !p.ix.Delegating
-				e.s.fleet.mu.Unlock()
+				v, ok := e.s.fleet.cards.View(ix.ID)
+				released := ok && !v.Routed() && v.Told() && !v.Ix().Delegating
 				if !released || len(e.f.noticesTo("bg1")) != 2 {
 					t.Fatal("the second unanswered turn must surface the card in the app after one retry")
 				}
 			} else {
-				e.s.fleet.mu.Lock()
-				p := e.s.fleet.interactions[ix.ID]
-				if p == nil || p.route == nil {
-					e.s.fleet.mu.Unlock()
+				if cardbooktest.RungOf(&e.s.fleet.cards, ix.ID) != "bg1" {
 					t.Fatal("the busy reviewer did not hold the card")
 				}
-				routedAt := p.route.routedAt
-				e.s.fleet.mu.Unlock()
+				routedAt, _ := cardbooktest.RungHeld(t, &e.s.fleet.cards, ix.ID)
 				releaseAt := routedAt.Add(min(askHoldFor, ix.ExpiresAt.Sub(routedAt)/2))
 				e.s.askTick(releaseAt.Add(-time.Nanosecond))
 				if !e.lastShown(ix.ID).Delegating {
@@ -169,7 +164,7 @@ func TestInternalOutboundCardReturnsToApp(t *testing.T) {
 			if e.lastShown(ix.ID).Delegating || e.pushesOf(ix.ID) != 0 {
 				t.Fatal("the card must become answerable in the app without an external push")
 			}
-			if _, held := e.s.routedTo(ix.ID, "bg1", false); held {
+			if _, held := e.s.fleet.cards.AnswersFrom(ix.ID, "bg1", false); held {
 				t.Fatal("the reviewer still holds the card after the app took over")
 			}
 			select {
@@ -232,7 +227,7 @@ func TestInternalOutboundApprovalIsScopedToCurrentBoundary(t *testing.T) {
 					t.Fatal(err)
 				}
 				go func() {
-					ok, outcome, err := e.s.confirmOutbound(callCtx, "server", "side-chat", "agent_send",
+					ok, outcome, err := e.s.outboundGate().Confirm(callCtx, "server", "side-chat", "agent_send",
 						"synthetic sensitive identity text", "Same display label", input)
 					done <- gateResult{ok, outcome, err}
 				}()

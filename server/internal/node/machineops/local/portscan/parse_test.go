@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -24,7 +26,7 @@ n[::]:3000
 `
 
 func TestParseLsof(t *testing.T) {
-	got := ParseLsof(lsofOut)
+	got := parseLsof(lsofOut)
 	want := []Listener{
 		{pid: 4242, port: 5173, addr: "::1", cmd: "node"},
 		{pid: 4300, port: 8000, addr: "*", cmd: "Python"},
@@ -32,12 +34,12 @@ func TestParseLsof(t *testing.T) {
 		{pid: 4401, port: 3000, addr: "::", cmd: "next-server (v15.2.0)"},
 	}
 	if !slices.Equal(got, want) {
-		t.Fatalf("ParseLsof:\n got %+v\nwant %+v", got, want)
+		t.Fatalf("parseLsof:\n got %+v\nwant %+v", got, want)
 	}
 }
 
 func TestParsePs(t *testing.T) {
-	procs := ParsePs(`    1     0 ??       /sbin/launchd
+	procs := parsePs(`    1     0 ??       /sbin/launchd
   900     1 ttys003  -zsh
   950   900 ttys003  /Users/me/.local/bin/claude
   960   950 ttys003  /opt/homebrew/bin/node
@@ -50,6 +52,27 @@ func TestParsePs(t *testing.T) {
 	if procs[1].tty != "" || procs[980].cmd != "some daemon" {
 		t.Fatalf("launchd %+v, daemon %+v", procs[1], procs[980])
 	}
+}
+
+// parseStatFields is the strings.Fields parser parseProcStat replaced, kept as its reference.
+func parseStatFields(s string) (Proc, bool) {
+	open, end := strings.IndexByte(s, '('), strings.LastIndexByte(s, ')')
+	if open < 0 || end < open {
+		return Proc{}, false
+	}
+	f := strings.Fields(s[end+1:])
+	if len(f) < 5 {
+		return Proc{}, false
+	}
+	ppid, err := strconv.Atoi(f[1])
+	if err != nil {
+		return Proc{}, false
+	}
+	tty := f[4]
+	if tty == "0" {
+		tty = ""
+	}
+	return Proc{ppid: ppid, tty: tty, cmd: s[open+1 : end]}, true
 }
 
 func TestParseProcStatBytes(t *testing.T) {
@@ -74,30 +97,33 @@ func TestParseProcStatBytes(t *testing.T) {
 		{"19 )x( S 1 19 19 0", Proc{}, false},
 		{"", Proc{}, false},
 	} {
-		ppid, tty, cmd, ok := ParseProcStat([]byte(tc.line))
+		ppid, tty, cmd, ok := parseProcStat([]byte(tc.line))
 		got := Proc{ppid: ppid, tty: tty, cmd: cmd}
 		if got != tc.want || ok != tc.ok {
-			t.Errorf("ParseProcStat(%q) = %+v %v, want %+v %v", tc.line, got, ok, tc.want, tc.ok)
+			t.Errorf("parseProcStat(%q) = %+v %v, want %+v %v", tc.line, got, ok, tc.want, tc.ok)
+		}
+		if ref, refOK := parseStatFields(tc.line); got != ref || ok != refOK {
+			t.Errorf("parseProcStat(%q) = %+v %v, the Fields parser %+v %v", tc.line, got, ok, ref, refOK)
 		}
 	}
 }
 
 func TestParseProcNet(t *testing.T) {
 	tcp := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1 0000000000000000 100 0 0 10 0
-   1: 00000000:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 222 1 0000000000000000 100 0 0 10 0
-   2: 0100007F:1435 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 333 1 0000000000000000 20 4 30 10 -1
+   0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000  1000        0 111 1 0000000000000000 100 0 0 10 0
+   1: 00000000:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000  1000        0 222 1 0000000000000000 100 0 0 10 0
+   2: 0100007F:1435 0100007F:C350 01 00000000:00000000 00:00000000 00:00000000  1000        0 333 1 0000000000000000 20 4 30 10 -1
 `
 	tcp6 := `  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 00000000000000000000000001000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 444 1 0000000000000000 100 0 0 10 0
-   1: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555 1 0000000000000000 100 0 0 10 0
-   2: 0000000000000000FFFF00000100007F:22B8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 666 1 0000000000000000 100 0 0 10 0
+   0: 00000000000000000000000001000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00:00000000  1000        0 444 1 0000000000000000 100 0 0 10 0
+   1: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00:00000000  1000        0 555 1 0000000000000000 100 0 0 10 0
+   2: 0000000000000000FFFF00000100007F:22B8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00:00000000  1000        0 666 1 0000000000000000 100 0 0 10 0
 `
-	got := ParseProcNet(tcp)
+	got := parseProcNet(tcp)
 	if len(got) != 2 || got[111] != (Listener{port: 5173, addr: "127.0.0.1"}) || got[222] != (Listener{port: 8000, addr: "0.0.0.0"}) {
 		t.Fatalf("tcp = %+v", got)
 	}
-	got6 := ParseProcNet(tcp6)
+	got6 := parseProcNet(tcp6)
 	if got6[444] != (Listener{port: 3000, addr: "::1"}) || got6[555] != (Listener{port: 3000, addr: "::"}) ||
 		got6[666] != (Listener{port: 8888, addr: "127.0.0.1"}) {
 		t.Fatalf("tcp6 = %+v", got6)
@@ -115,7 +141,7 @@ func TestProcfsListenersFake(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write("net/tcp", "header\n   0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1 0 100 0 0 10 0\n")
+	write("net/tcp", "header\n   0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000  1000        0 111 1 0 100 0 0 10 0\n")
 	write("net/tcp6", "header\n")
 	if err := os.MkdirAll(filepath.Join(root, "42", "fd"), 0o755); err != nil {
 		t.Fatal(err)

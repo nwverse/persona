@@ -8,7 +8,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 type assistantExitError struct {
@@ -32,52 +34,29 @@ func (n *Node) clearAssistantExitError(id string) {
 
 // recordAssistantExitError retains a redacted turn error when an assistant subprocess dies unexpectedly mid-turn
 // before finishing its result, so the chat shows why the turn stopped instead of collapsing to "No response returned".
-func (n *Node) recordAssistantExitError(id string, p *assistantProc, waitErr error) {
+func (n *Node) recordAssistantExitError(id string, p *nodeassistant.Process, waitErr error) {
 	if n == nil || p == nil || id == "" {
 		return
 	}
-	if p.stderrDone != nil {
-		select {
-		case <-p.stderrDone:
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
-	p.mu.Lock()
-	wasBusy := p.busy
-	turnErr, turnKind := p.turnError, p.turnErrorKind
-	unreadErr := p.unreadErr
-	stopReason := p.stopReason
-	interrupted := p.turnInterrupted
-	tail := append([]string(nil), p.stderrTail...)
-	p.mu.Unlock()
+	p.WaitStderr(200 * time.Millisecond)
+	last := p.LastState()
 
 	var text, kind string
 	switch {
-	case !wasBusy && turnErr != "" && p.cacheWarmTripped():
+	case !last.Busy && last.TurnErr.Text != "" && p.CacheWarmTripped():
 		// The result may have no corresponding transcript entry after the wedged proxy's CLI is recycled.
-		text, kind = turnErr, turnKind
-	case !wasBusy || turnErr != "" || unreadErr == nil && (p.stopped.Load() || stopReason != "" || interrupted):
+		text, kind = last.TurnErr.Text, string(last.TurnErr.Kind)
+	case !last.Busy || last.TurnErr.Text != "" || last.Unread == nil && (p.Stopped() || last.StopReason != "" || last.Interrupted):
 		return
-	case unreadErr != nil:
-		text = "Assistant process stopped: unreadable output (" + redactCheck(unreadErr.Error()) + ")"
-		kind = proto.TurnErrorUser
-	case len(tail) > 0:
-		rawTail := redactCheck(strings.Join(tail, " | "))
-		text = "Assistant process exited unexpectedly: " + rawTail
-		if assistantwire.UserTurnErrorText(rawTail) {
-			kind = proto.TurnErrorUser
-		}
-	case waitErr != nil:
-		text = "Assistant process exited unexpectedly (" + redactCheck(waitErr.Error()) + ")"
 	default:
-		text = "Assistant process exited unexpectedly before replying"
+		text, kind = nodeassistant.ExitFailure(last.Unread, last.Stderr, waitErr, launchers.RedactCheck)
 	}
 	n.rememberAssistantExitError(id, text, kind, nil)
 }
 
 // retiring is the still-registered process whose result is being preserved before it stops.
-func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *assistantProc) {
-	text = clipText(strings.TrimSpace(text), 400)
+func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *nodeassistant.Process) {
+	text = textfmt.ClipText(strings.TrimSpace(text), 400)
 	if text == "" {
 		return
 	}
@@ -93,7 +72,7 @@ func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *assis
 
 	n.mu.Lock()
 	// A newer process or recovery started while stderr drained: don't attach this stale exit error to it.
-	if current := n.processes.Session(id); (current != nil && current != retiring) || n.recoveryReg().Lookup(id) != nil {
+	if current := n.processes.Session(id); (current != nil && current != retiring) || n.recoveries().Of(id) != nil {
 		n.mu.Unlock()
 		return
 	}
@@ -121,6 +100,18 @@ func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *assis
 		delete(n.exitErrors, oldestID)
 	}
 	n.mu.Unlock()
+	if retiring == nil && n.peer != nil && !n.botmuxPending() && n.canPublishSessionList() {
+		n.sent.SendExit(n.peer, func() []proto.Session {
+			probe, at := n.inventory.Probe()
+			n.mu.Lock()
+			same := n.exitErrors[id].text == text
+			n.mu.Unlock()
+			if at.IsZero() || !same || n.processes.Session(id) != nil || n.recoveries().Of(id) != nil {
+				return nil
+			}
+			return probe
+		}, id, text, kind)
+	}
 }
 
 func (n *Node) decorateAssistantExitError(s *proto.Session) {

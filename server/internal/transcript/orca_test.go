@@ -187,6 +187,15 @@ func TestReadOrcaInput(t *testing.T) {
 			"[Orca: their own earlier message in this thread, 2026-01-02T03:04:05.000Z, part of their request]", orcaData("The list is in the doc."),
 			"[Orca: sent 2026-01-02T03:06:05.000Z]", their("Can you sort it?")+"\n\nThey wrote this in a thread. What's above is what Orca read of it.\n[Orca: tagged in their message: <@U03|Eve>]"), want: "The list is in the doc.\n\nCan you sort it?"},
 		"only a file": {text: orcaChatOf("Slack · direct message", "<@U01> (your owner)", their(""), "[Orca: file F01: report.pdf; `orca slack read x --download F01` saves it]"), want: "file F01: report.pdf; `orca slack read x --download F01` saves it"},
+		// Empty-body envelopes (e.g. picture-only messages) keep who sent them.
+		"run, no words":           {text: orcaRunSay, want: "", source: run},
+		"run after context, none": {text: orcaRunSay + "\n\n" + orcaChats, want: "", source: run},
+		"update, no words":        {text: "[Orca sent this background update. No person sent a new message.]", want: "", source: note},
+		"shared bot, no words":    {text: `[Orca: this message is from "Alice Example", a teammate your owner shared you with, not your owner.]`, want: "", from: "Alice Example"},
+		"colleague, no words":     {text: orcaChatOf("Slack · direct message", "<@U02|Alice Example>, who has access (not your owner)", their("")), want: "", from: "Alice Example"},
+		"owner in chat, no words": {text: orcaChatOf("Slack · direct message", "<@U01> (your owner)", their("")), want: ""},
+		"mail, no words":          {text: orcaMailOf(orcaPeerAddr, "status", "", ""), want: "", from: FromSession},
+		"items mail, no words":    {text: orcaMailOf("ORCA:ITEMS (orca:items)", "status", "", ""), want: "", source: note},
 	} {
 		in, ok := ReadOrcaInput(c.text)
 		if !ok || in.Text != c.want || in.From != c.from {

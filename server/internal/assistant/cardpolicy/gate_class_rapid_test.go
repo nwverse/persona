@@ -33,7 +33,7 @@ func rapidGateTruthTable() map[string]rapidGateTruth {
 		}
 	}
 	add(6, assistantwire.PushGateDecision,
-		"secret_form", "agent_secret_form", "health_tell_failed", "settings_in_person", "owner_in_person")
+		"secret_form", "agent_secret_form", "settings_in_person", "owner_in_person")
 	add(2, assistantwire.PushGateDecision,
 		"decision_owner_knows", "ask_escalated_owner_knows", "settings_owner_knows", "owner_knows", "owner_turn_question")
 	add(3, assistantwire.PushGateDecision,
@@ -47,9 +47,9 @@ func rapidGateTruthTable() map[string]rapidGateTruth {
 		"settings_direction", "owner_direction")
 	add(7, assistantwire.PushGateSubscribed,
 		"todo_remind", "health_water", "page_alert", "external_watch", "minutes_ready", "weekly_review",
-		"terminal_cooldown", "external_receipt", "day_recap", "brief_fallback", "node_update_failed",
+		"terminal_cooldown", "launcher_terminal_review", "external_receipt", "day_recap", "brief_fallback", "node_update_failed",
 		"agent_done", "agent_cards_to_owner", "notify_scheduled", "notify_owner_asked", "stale_todo_owner",
-		"owner_accepted", "kb_outage", "lark_undelivered")
+		"owner_accepted", "kb_outage", "lark_undelivered", "health_claim")
 	add(0, assistantwire.PushGateSilent,
 		"confirm_outbound", "plan_waiting", "agent_plan", "task_failed", "agent_permission", "agent_question",
 		"agent_reply", "relay_refusal", "ask_held", "manager_question", "tool_permission",
@@ -84,8 +84,8 @@ func rapidGateClassOracle(source string, category int, override assistantwire.Pu
 
 func TestRapidGateClassPrecedenceTruthTable(t *testing.T) {
 	truth := rapidGateTruthTable()
-	if len(truth) != 81 {
-		t.Fatalf("independent gate truth table has %d rows, want 81", len(truth))
+	if len(truth) != 82 {
+		t.Fatalf("independent gate truth table has %d rows, want 82", len(truth))
 	}
 	if len(cardpolicy.CategoryTable) != len(truth) {
 		t.Fatalf("CategoryTable has %d rows, independent oracle %d", len(cardpolicy.CategoryTable), len(truth))

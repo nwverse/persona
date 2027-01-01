@@ -21,7 +21,7 @@ sdk/go/mailwire/types.go Mailbox MailboxRole MailboxRole.Valid MessageIDs MoveRe
 sdk/go/mailwire/types.go MoveResult OAuthClientID OAuthClientID.String OAuthCreds ProviderFeishu ProviderGmail
 sdk/go/mailwire/types.go ProviderIMAP RoleArchive RoleDrafts RoleInbox RoleJunk RoleSent
 sdk/go/mailwire/types.go RoleTrash SendRequest SetFlagsRequest
-server/internal/assistant/lifecycle/source_todos.go PlannedTodo SourceTodoHandler SourceTodoScope ValidateSourceTodo sourceTodoStore.CreateSourceTodo sourceTodoStore.SettingsReader
+server/internal/assistant/lifecycle/source_todos.go PlannedTodo SourceTodoHandler SourceTodoScope ValidateSourceTodo
 server/internal/assistantwire/source_todos.go RouteSourceTodo SourceTodoReply SourceTodoRequest
 server/internal/extension/lark_token_providers.go LarkTokenProvider LarkTokenProvider.Contribution LarkTokenProvider.Extension LarkTokenProvider.ID LarkTokenProvider.Name LarkTokenProvider.Supplies
 server/internal/extension/lark_token_providers.go Registry.LarkTokenProviderFor Registry.LarkTokenProviders
@@ -29,7 +29,6 @@ server/internal/extmgr/bots.go FeishuBotConfig FeishuBotSettings
 server/internal/extmgr/bots_chat.go import:server/internal/larkcommentwire import:server/internal/larkmeetingwire
 server/internal/extmgr/bots_configure.go import:server/internal/larkmeetingwire
 server/internal/extmgr/bots_document_comment.go import:server/internal/larkcommentwire import:server/internal/larkmeetingwire
-server/internal/extmgr/bots_guest.go import:server/internal/larkcommentwire
 server/internal/extmgr/bots_meeting_join.go import:server/internal/larkmeetingwire
 server/internal/extmgr/bots_register.go import:server/internal/larksyncwire
 server/internal/extmgr/bots_tokens.go import:server/internal/larksyncwire larkTokenCalls.larkEndpoint larkTokenCalls.larkTenantToken larkTokenCalls.larkUserToken

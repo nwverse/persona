@@ -48,11 +48,16 @@ failure and could leave a ref to a missing commit, which fails every `git fetch`
 (#32447). So the first successful capture in a repository after the node starts deletes the checkpoint refs, of any
 session, whose commit is missing (`checkpointrewind.DropBrokenOnce`, logged in the node log).
 
-A capture is skipped, with the reason in the node log, outside Git or over any of these pilot limits: 2 seconds,
+A capture is skipped, with the reason in the node log and exposed on `checkpoint.list` (`GET /api/v1/sessions/{mid}/{sid}/checkpoints` as optional `last_skip`), outside Git or over any of these default limits: 2 seconds,
 15,000 tracked files, 250 MiB of snapshot content, or 20 MiB of added or modified content. Repositories with more than
-50,000 tracked files are off by default. The newest 20 checkpoints per session are kept; old refs are pruned, and `git
-gc` keeps the rest reachable. A failed or timed-out capture leaves no ref to a missing object and removes its temporary
-index. Restoring or undoing files is not part of this slice.
+50,000 tracked files are off by default. When byte scanning short-circuits past the limit, the skip reason marks the
+reported count as a lower bound (`>= N > limit bytes, stopped scanning early after X/Y files`). Repositories can exclude
+large static or media paths from checkpoints with a root `.personaignore` file (standard gitignore syntax; excluded paths
+are neither counted toward limits nor deleted or overwritten during checkpoint restore, preview, or fork), or override
+the snapshot byte ceiling via `git config persona.checkpointMaxSnapshotBytes <size>` (or the node-wide
+`PERSONA_CHECKPOINT_MAX_SNAPSHOT_BYTES` environment variable, bounded to 2 GiB). The newest 20 checkpoints per session
+are kept; old refs are pruned, and `git gc` keeps the rest reachable. A failed or timed-out capture leaves no ref to a
+missing object and removes its temporary index.
 
 ## Node: `git.review`
 
@@ -228,8 +233,10 @@ The comment block names its diff in the `Diff:` line (`lib/comments.ts` `DiffSco
 
 A sent or edited message reads it back (`parseDiffLabel`), and the comment card opens the Review panel at its line.
 
-Tests: `server/internal/node/checkpoint_test.go` (the private index and object directory, the read-only guarantee,
-limits, pruning and `git gc`, the pack of a ref written by a stopped update-ref);
+Tests: `server/internal/node/checkpointrewind/snapshot_test.go` (the private index and object directory, the read-only guarantee,
+limits, pruning and `git gc`, the pack of a ref written by a stopped update-ref); `tracker_test.go` beside it (which
+turns are captured, the queue and the wait); `server/internal/node/integration/sessionops/checkpoint_send_test.go` (a
+message waits for the capture);
 `server/internal/node/checkpointrewind/publish_test.go` (reading the ref back after a failed write, the caller's
 cancellation, removing refs to missing commits); `web/src/lib/session-review.test.ts` (the items, a comment's rows,
 drafts and their storage, the message and reading it back); `scripts/test/web_review_e2e.py` against the mock hub's

@@ -1,0 +1,10 @@
+<resources>
+    <string name="chat_people_lookup_profile">プロフィール</string>
+    <string name="chat_people_lookup_close">閉じる</string>
+    <string name="chat_people_lookup_loading">プロフィールを読み込み中…</string>
+    <string name="chat_people_lookup_copy_id">IDをコピー</string>
+    <string name="chat_people_lookup_copy_handle">ハンドルをコピー</string>
+    <string name="chat_people_lookup_copied">コピーしました</string>
+    <string name="chat_people_lookup_open_profile">プロフィールを開く</string>
+    <string name="chat_people_lookup_open_chat_failed">チャットを開けませんでした。</string>
+</resources>

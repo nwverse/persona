@@ -69,6 +69,9 @@ func (t *Tracker) Observe(o Observation) bool {
 	if o.terminal {
 		return true
 	}
+	if t == nil {
+		return !o.registered && !o.evidence
+	}
 	if o.registered || o.evidence {
 		t.missing = 0
 		return false
@@ -119,6 +122,25 @@ func ScreenEvidence(view string, working, compacting bool, terminalErr bool) (li
 		return true, false
 	}
 	return false, false
+}
+
+// ClaudeScreenEvidence classifies one Claude Code terminal read for the gone
+// decision without running Codex screen heuristics.
+func ClaudeScreenEvidence(inputBoxVisible, statusSpinner, dialogOpen, terminalErr bool) (live, terminal bool) {
+	if terminalErr {
+		return false, true
+	}
+	return inputBoxVisible || statusSpinner || dialogOpen, false
+}
+
+// RecentCompaction reports whether a transcript already recorded a recent
+// compaction (pending since the last reply, within window of now, or written
+// since a held message began waiting).
+func RecentCompaction(contextCompacted bool, lastCompactAt, now time.Time, window time.Duration, compactedSinceHold bool) bool {
+	if contextCompacted || compactedSinceHold {
+		return true
+	}
+	return !lastCompactAt.IsZero() && window > 0 && !now.Before(lastCompactAt) && now.Sub(lastCompactAt) <= window
 }
 
 // Classify maps the two node-level facts to the handling class. The node

@@ -16,14 +16,18 @@ import (
 // builtinMarketUpgrade checks the catalog offer and the final plan against the
 // full installation, including contributions the owner has switched off.
 func (h *Manager) builtinMarketUpgrade(rec extension.MarketRecord, entry *extension.MarketEntry) bool {
-	return h.builtinMarketUpgradePolicy(rec, entry, false)
+	return h.builtinMarketUpgradePolicy(rec, entry, false) && h.extensions.handoffDecision(h.extensions.reg.SnapshotExact(entry.Parsed.ID), entry.Parsed).block == nil
 }
 
 // builtinAutoMarketUpgrade is the unattended first-handoff compatibility check:
 // the explicit auto-handoff policy and persisted eligibility replace the
 // manual AllowBuiltinHandoff gate.
 func (h *Manager) builtinAutoMarketUpgrade(rec extension.MarketRecord, entry *extension.MarketEntry) bool {
-	return h.builtinMarketUpgradePolicy(rec, entry, true)
+	if !h.builtinMarketUpgradePolicy(rec, entry, true) {
+		return false
+	}
+	d := h.extensions.handoffDecision(h.extensions.reg.SnapshotExact(entry.Parsed.ID), entry.Parsed)
+	return d.block == nil && len(d.services) == 0
 }
 
 func (h *Manager) builtinMarketUpgradePolicy(rec extension.MarketRecord, entry *extension.MarketEntry, auto bool) bool {
@@ -32,6 +36,9 @@ func (h *Manager) builtinMarketUpgradePolicy(rec extension.MarketRecord, entry *
 	}
 	m := entry.Parsed
 	old := h.extensions.reg.SnapshotExact(m.ID)
+	if old == nil && auto {
+		old = h.extensions.reg.Orphan(m.ID)
+	}
 	if old == nil || old.Full == nil || old.Full.ID != m.ID || old.Record.ID != m.ID || old.ReadOnly() {
 		return false
 	}
@@ -47,8 +54,7 @@ func (h *Manager) builtinMarketUpgradePolicy(rec extension.MarketRecord, entry *
 		}
 	} else {
 		next := extension.Record{Origin: extension.MarketOrigin(rec.ID, m.ID), MarketKey: extension.Official.SigningKey, Version: m.Version}
-		if !old.Record.VerifiedBuiltinPredecessor() || old.Record.Remote != nil || old.Full.Version != old.Record.Version ||
-			!extension.NewerVersion(m.Version, old.Record.Version) || !next.AcceptsData(old.Record.DataProvider(), old.Record.Version) {
+		if old.Full.Version != old.Record.Version || !old.Record.CanUpgradeBuiltinSuccessor(next) {
 			return false
 		}
 	}
@@ -64,10 +70,9 @@ func (h *Manager) builtinMarketUpgradePolicy(rec extension.MarketRecord, entry *
 		if !githubHandoffUpgrade(old.Full, m) || !githubGrantAllows(old, m) {
 			return false
 		}
-	case recordingExtensionID:
-		if !recordingHandoffShape(m) || !old.Record.Granted.Covers(m.Permissions) {
-			return false
-		}
+	}
+	if c := h.packageContract(m.ID); c != nil && (!c.Complete(m) || !old.Record.Granted.Covers(m.Permissions)) {
+		return false
 	}
 	if m.ID == imessagewire.ID && !archivedReaderHandoff(m, old.Record.Config) {
 		return false
@@ -78,43 +83,14 @@ func (h *Manager) builtinMarketUpgradePolicy(rec extension.MarketRecord, entry *
 	if old.Full.Runtime.SpeaksRPC() && !m.Runtime.SpeaksRPC() {
 		return false
 	}
-	if !coversNodeProgram(old.Full, m) {
+	if !extension.CoversNodeProgram(old.Full, m) {
 		return false
 	}
 	needed := old.Full.Contributions()
 	if len(needed) == 0 && old.Full.Runtime == nil && old.Full.NodeProgram() == nil {
 		return false
 	}
-	for point, required := range needed {
-		offered := m.Items(point)
-		for _, id := range required {
-			if !slices.Contains(offered, id) {
-				return false
-			}
-		}
-	}
-	return !h.extensions.voiceStaysBuiltin(context.Background(), old) && !h.imessageStaysBuiltin(old)
-}
-
-func coversNodeProgram(old, next *extension.Manifest) bool {
-	required := old.NodeProgram()
-	if required == nil {
-		return true
-	}
-	offered := next.NodeProgram()
-	if offered == nil || required.Machines != offered.Machines || !slices.Equal(required.Systems(), offered.Systems()) ||
-		required.HTTP && !offered.HTTP || required.SpeaksRPC() && !offered.SpeaksRPC() {
-		return false
-	}
-	for platform := range required.Command.ByPlatform {
-		if offered.Command.ByPlatform[platform] == "" {
-			return false
-		}
-	}
-	before, after := old.NodeMachines(), next.NodeMachines()
-	return before != nil && after != nil && before.Items != nil && after.Items != nil &&
-		reflect.DeepEqual(before.MinItems, after.MinItems) && reflect.DeepEqual(before.MaxItems, after.MaxItems) &&
-		slices.Equal(slices.Sorted(slices.Values(before.Items.OS)), slices.Sorted(slices.Values(after.Items.OS)))
+	return extension.OffersEvery(needed, m) && !h.imessageStaysBuiltin(old)
 }
 
 // builtinHandoffShape checks the host-owned shape without an installed manifest.
@@ -131,7 +107,7 @@ func archivedReaderHandoff(manifest *extension.Manifest, saved json.RawMessage) 
 		return false
 	}
 	node := manifest.NodeProgram()
-	if !node.SpeaksRPC() || node.HTTP || node.KeepRunning != "" && node.KeepRunning != extension.KeepLease || node.Machines != "machines" || !singleMachinePicker(manifest, "darwin", saved) {
+	if !node.SpeaksRPC() || node.HTTP || node.KeepRunning != "" && node.KeepRunning != extension.KeepLease || node.Machines != "machines" || !extension.SingleMachinePicker(manifest, "darwin", saved) {
 		return false
 	}
 	if !localReaderPermissions(manifest) {
@@ -149,26 +125,8 @@ func localReaderPermissions(manifest *extension.Manifest) bool {
 	allowed := extension.Permissions{Hub: []string{extension.ScopeMachinesRead}}
 	node := manifest.Node
 	return allowed.Covers(manifest.Permissions) && !manifest.Permissions.HubAPI && slices.Equal(manifest.Permissions.Hub, allowed.Hub) &&
-		node.Permissions.Files && node.Permissions.MacOSPrivacy && !node.Permissions.AgentRuntimes && len(node.Permissions.Network) == 0 && len(node.Secrets) == 0 &&
-		len(manifest.Secrets) == 0 && len(manifest.Tools) == 0 && len(manifest.HostIntegrations) == 0 && manifest.Auth == nil
-}
-
-func singleMachinePicker(manifest *extension.Manifest, system string, saved json.RawMessage) bool {
-	if !slices.Equal(manifest.Node.Systems(), []string{system}) {
-		return false
-	}
-	schema, err := extension.ParseSchema(manifest.Configuration)
-	if err != nil || schema == nil || len(schema.Fields) != 1 || schema.CheckSaved(saved) != nil {
-		return false
-	}
-	field := schema.Fields[0]
-	var defaults []string
-	if len(field.Default) != 0 && (json.Unmarshal(field.Default, &defaults) != nil || len(defaults) != 0) {
-		return false
-	}
-	return field.Name == manifest.Node.Machines && field.Type == "array" && field.Items != nil && field.Items.Format == "machine" &&
-		slices.Equal(field.Items.OS, []string{system}) && field.MaxItems != nil && *field.MaxItems == 1 &&
-		(field.MinItems == nil || *field.MinItems == 0) && !field.Required
+		node.Permissions.Files && node.Permissions.MacOSPrivacy && len(node.Permissions.Network) == 0 && len(node.Secrets) == 0 &&
+		len(manifest.Secrets) == 0 && len(manifest.Tools) == 0 && manifest.Auth == nil
 }
 
 // imessageTriageRulesExempt is the Registry.TriageRulesExempt policy for the Messages hand-off (#16271): only the
@@ -191,19 +149,6 @@ func (h *Manager) imessageStaysBuiltin(old *extension.Extension) bool {
 	}
 	_, legacy := h.imessageSelection(old)
 	return legacy
-}
-
-// voiceStaysBuiltin says whether the built-in voice extension has something its official package cannot take over,
-// so no upgrade is offered and the hub keeps the built-in (#16264): a quota gateway's, Volcengine Speech's or
-// DeepSeek Speech's derived upstream (#1229), which only the built-in is given (voiceSpec), or a computer to archive
-// calls on, whose machine files routes stay closed to extension tokens until a bounded archive capability ships.
-// A verified successor is past that choice: upgrading it again is the package's own update.
-func (ps *extensions) voiceStaysBuiltin(ctx context.Context, old *extension.Extension) bool {
-	if !ps.isVoice(old) {
-		return false
-	}
-	return ps.voiceGatewayState(ctx) != nil || ps.voiceVolcSpec(ctx, false) != nil || ps.voiceDeepSeekSpec(ctx, false) != nil ||
-		voiceArchiveSet(ps.reg.SavedConfig(old))
 }
 
 func (h *Manager) signedOfficialPackage(rec extension.Record) bool {

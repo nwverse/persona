@@ -21,6 +21,10 @@ func TestRuntimeQueueReview(t *testing.T) {
 	if len(away.Queued) != 0 || away.Hierarchy != nil && len(away.Hierarchy.QueuedUnconfirmed) != 0 {
 		t.Fatal("offline row retained the runtime queue")
 	}
+	row.SetQueuedInternal(2)
+	if away := AwayRow(row); away.QueuedInternal() != 0 {
+		t.Fatalf("away row retained %d hidden queue entries", away.QueuedInternal())
+	}
 	data, err := json.Marshal(row)
 	if err != nil || !strings.Contains(string(data), `"queued_unconfirmed":[0]`) || row.TurnError != "" {
 		t.Fatalf("lost per-item delivery evidence: %s, %v", data, err)
@@ -111,6 +115,33 @@ func TestRejoinsComing(t *testing.T) {
 	}
 }
 
+func TestRejoinsZeroValueAndBackwardClock(t *testing.T) {
+	var zero Rejoins
+	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	if zero.Coming("agy", time.Time{}) {
+		t.Fatal("zero Rejoins reported coming at zero time")
+	}
+	// Must not panic on zero-value Rejoins.
+	zero.Left(t0, "agy")
+	if !zero.Coming("agy", t0.Add(time.Second)) {
+		t.Fatal("zero Rejoins did not record Left")
+	}
+	// Backward clock jump must not falsely report coming back.
+	if zero.Coming("agy", t0.Add(-time.Second)) {
+		t.Fatal("Rejoins.Coming reported true when clock stepped backward before Left")
+	}
+	// Left after a backward clock jump must prune future-dated stale entries.
+	zero.Left(t0.Add(-time.Minute), "paseo")
+	if _, kept := zero.left["agy"]; kept {
+		t.Fatal("Rejoins.Left kept future-dated entry after backward clock jump")
+	}
+
+	r := NewRejoins(t0)
+	if r.Coming("agy", t0.Add(-time.Second)) {
+		t.Fatal("Rejoins.Coming reported true when clock stepped backward before opened")
+	}
+}
+
 func TestClearRowQueueAndSetRowManualTitle(t *testing.T) {
 	orig := []proto.Session{
 		{
@@ -158,5 +189,46 @@ func TestClearRowQueueAndSetRowManualTitle(t *testing.T) {
 	}
 	if orig[0].Title != "old" {
 		t.Fatalf("SetRowManualTitle mutated original slice: %+v", orig[0])
+	}
+}
+
+func TestClearRowQueueClearsHiddenAndVisibleUnconfirmedTogether(t *testing.T) {
+	row := proto.Session{SessionID: "hidden-unconfirmed", Queued: []string{"A"}}
+	row.SetQueuedInternal(2)
+	row.SetQueuedInternalUnconfirmed(1)
+	row.Hierarchy.QueuedUnconfirmed = []int{0}
+	row.Hierarchy.OutputTokens = 42
+
+	cleared, changed := ClearRowQueue([]proto.Session{row}, row.SessionID)
+	if !changed {
+		t.Fatal("ClearRowQueue did not report hidden unconfirmed state")
+	}
+	got := cleared[0]
+	if got.QueuedInternal() != 0 || got.QueuedInternalUnconfirmed() != 0 || len(got.Hierarchy.QueuedUnconfirmed) != 0 {
+		t.Fatalf("cleared queue resurrected hidden state: internal=%d hidden-unconfirmed=%d visible=%v",
+			got.QueuedInternal(), got.QueuedInternalUnconfirmed(), got.Hierarchy.QueuedUnconfirmed)
+	}
+	if got.Hierarchy.OutputTokens != 42 {
+		t.Fatalf("clear removed unrelated hierarchy state: %+v", got.Hierarchy)
+	}
+	if row.QueuedInternal() != 2 || row.QueuedInternalUnconfirmed() != 1 || len(row.Hierarchy.QueuedUnconfirmed) != 1 {
+		t.Fatal("ClearRowQueue mutated the source hierarchy")
+	}
+}
+
+func TestClearRowQueueHiddenOnlyUnconfirmedRecyclesEmptyHierarchy(t *testing.T) {
+	var row proto.Session
+	row.SetQueuedInternal(1)
+	row.SetQueuedInternalUnconfirmed(1)
+	if row.Hierarchy == nil || len(row.Hierarchy.QueuedUnconfirmed) != 0 {
+		t.Fatalf("test fixture has unexpected visible unconfirmed state: %+v", row.Hierarchy)
+	}
+
+	cleared, changed := ClearRowQueue([]proto.Session{row}, row.SessionID)
+	if !changed {
+		t.Fatal("ClearRowQueue did not report hidden-only unconfirmed state")
+	}
+	if got := cleared[0]; got.Hierarchy != nil || got.QueuedInternal() != 0 || got.QueuedInternalUnconfirmed() != 0 {
+		t.Fatalf("empty hierarchy was not recycled: %+v", got.Hierarchy)
 	}
 }

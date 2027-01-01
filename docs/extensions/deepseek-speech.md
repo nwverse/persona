@@ -4,7 +4,7 @@ For owners with a DeepSeek API key: one key covers hub meeting transcription, di
 
 Who it serves: everyday owners who already use DeepSeek and want one key for transcription, read-aloud and calls without configuring a cascade of services. The form stays short (API Key, read-aloud voice, call chat model); the chat address, separate chat key, request headers, extra request parameters and the pause/window tuning live under **Advanced**.
 
-Code: `server/extensions/deepseek-speech` owns the manifest, trilingual translations, HTTP/WebSocket handlers, VAD chunking and unit tests. `server/cmd/deepseek-speech` packages the same program independently. `server/internal/modules/all/deepseek_speech.go` registers it as a built-in standard extension (`builtinext.RegisterStandard`), gated by `!persona_without_deepseek_speech && !persona_core_only`. `server/internal/extmgr/voice_extension.go` hands its settings and key to the built-in voice extension, and `server/internal/modules/voice/deepseek_wire.go` builds the call upstream.
+Code: `extensions/deepseek-speech` owns the standalone manifest, trilingual translations, HTTP/WebSocket handlers, VAD chunking and unit tests (the bundled copy was retired in #51770). `server/internal/extmgr/voice_extension.go` hands its settings and key to the built-in voice extension, and `server/internal/modules/voice/deepseek_wire.go` builds the call upstream.
 
 ## Setting it up
 
@@ -24,7 +24,7 @@ A fresh host registers the built-in extension switched off (`EnabledByDefault: f
 | `speech` | `deepseek` | Reading meeting answers aloud |
 | `ui` (`extension_page`) | `status` | **Connection and Test**: last outcome for recognition and synthesis plus **Test Connection** |
 
-The built-in program is `personad deepseek-speech` (and `persona-manager deepseek-speech`), speaking extension protocol 1 via `sdk/go/ext` and serving HTTP on its Unix socket. The standalone binary (`server/cmd/deepseek-speech`) runs the same program.
+The standalone program in `extensions/deepseek-speech` speaks extension protocol 1 via `sdk/go/ext` and serves HTTP on its Unix socket.
 
 ### Configuration fields
 
@@ -41,6 +41,34 @@ The built-in program is `personad deepseek-speech` (and `persona-manager deepsee
 | secret `chat_key` | secret | Optional separate key for the call's chat model; empty reuses `key` |
 
 For OpenCode Go, set the chat server URL to `https://opencode.ai/zen/go`, the model to `deepseek-v4.1-flash`, a request header `x-opencode-session` (as JSON, e.g. `{"x-opencode-session":"voice-call"}`) and extra parameters `{"reasoning_effort":"none"}`.
+
+## Moving calls to your own voice service
+
+In **Settings › Extensions › Realtime voice**, enter one service while the built-in still works. Select the new
+service and make a test call before you confirm the marketplace upgrade. Enter each key in the voice extension's
+own secret fields. The upgrade never retrieves a key from DeepSeek Speech. You can keep using DeepSeek Speech
+separately for transcription and reading aloud.
+
+| DeepSeek Speech setting | Realtime voice setting |
+| --- | --- |
+| Chat service | Choose `pipeline` for `dialect`. |
+| `advanced.chat_url` | Enter the same chat server in `url`. The official endpoint is `https://api.deepseek.com`. |
+| `chat_model` | Enter the same model in `models` and `default_model`. The default is `deepseek-flash`. |
+| `advanced.chat_headers` | Copy the JSON object to `chat_headers` in Advanced. Leave out credentials and reserved headers. |
+| `advanced.chat_extra` | Copy the JSON object to `chat_extra` in Advanced. For the official service enter `{"thinking":{"type":"disabled"}}` to disable thinking. Leave it blank for no extra parameters. |
+| `chat_key` | Enter the credential for that chat server in `key`. For official chat using the same account, enter the main DeepSeek key here too. |
+| Recognition | Enter `https://api.deepseek.com/v1/tools/asr` in `stt_url` and choose `deepseek` for `stt_format`. |
+| Synthesis | Enter `https://api.deepseek.com/v1/tools/tts` in `tts_url` and choose `deepseek` for `tts_format`. |
+| `voice` | Set `tts_default_voice` to `stella` or `tide`. |
+| Speech `key` | Enter the DeepSeek key separately in `stt_key` and `tts_key`. |
+| `advanced.vad_silence_ms` and `advanced.live_window_s` | These tune live transcription in DeepSeek Speech. They have no voice call setting. |
+
+In the Voice form, put credentials in the secret fields. Voice rejects `Cookie` and header names containing
+`key`, `token`, `secret` or `auth`, regardless of case. This includes `Authorization` and `Proxy-Authorization`.
+
+For OpenCode Go, use the four values in the example above and that server's own chat key. Neither voice program
+infers headers or parameters from the URL. Each advanced field accepts up to 4,096 characters. In the marketplace
+package those fields apply only to the pipeline carried over from the fixed form. Other services have their own settings.
 
 ## Connection test
 
@@ -84,7 +112,7 @@ The provider appears in the call model list alongside Volcengine and other provi
 
 ## Tests
 
-- `server/extensions/deepseek-speech`: unit and WebSocket tests against local `httptest` mock endpoints covering form defaults and clamping, WAV encoding, ASR multipart and response parsing, error classification without leaking the key, TTS request shape and PCM streaming, billing-character limits, VAD splitting, max utterance window, `flush`, `seek`, `end`, replay windows and retries, `settings.check`, and the `status` page.
+- `extensions/deepseek-speech`: unit and WebSocket tests against local `httptest` mock endpoints covering form defaults and clamping, WAV encoding, ASR multipart and response parsing, error classification without leaking the key, TTS request shape and PCM streaming, billing-character limits, VAD splitting, max utterance window, `flush`, `seek`, `end`, replay windows and retries, `settings.check`, and the `status` page.
 - `server/internal/extmgr`: manifest and trilingual locale checks, module switch gating, default-off registration, the no-key setup state, and `PERSONA_VOICE_DEEPSEEK_CONFIG` handing the extension's settings and key to the voice extension.
 - `server/internal/modules/voice`: the provider built from `PERSONA_VOICE_DEEPSEEK_CONFIG` has the expected fields and appears in the model list next to Volcengine.
 - `server/internal/modules/all`: `TestDeepSeekSpeechStandardRegistration` and `TestEverySeamFollowsTheSwitch` verify build-tag registration and runtime module switch gating.

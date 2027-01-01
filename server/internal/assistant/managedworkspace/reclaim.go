@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
@@ -15,7 +16,39 @@ type reclaimStore interface {
 	ReclaimCandidates(context.Context, string, taskworkspace.ReclaimWindow) ([]taskworkspace.ReclaimCandidate, error)
 	ClaimWorkspaceReclaim(context.Context, taskworkspace.ReclaimCandidate, taskworkspace.ReclaimWindow) (*taskworkspace.Record, []taskworkspace.MergeProof, error)
 	SaveWorkspaceReclaim(context.Context, taskworkspace.ReclaimCandidate, taskworkspace.Record) error
+	SaveWorkspaceReclaimAt(context.Context, taskworkspace.ReclaimCandidate, taskworkspace.Record, time.Time, bool, bool) error
 	TakeWorkspaceMergeProbes(context.Context, taskworkspace.ReclaimCandidate) ([]string, error)
+}
+
+// MergeProofStore is the manager repository's post-commit delivery-fact surface.
+type MergeProofStore interface {
+	SaveWorkspaceDeliveryMerge(ctx context.Context, manager, todo string, proof taskworkspace.MergeProof) (changed bool, err error)
+}
+
+// SaveWorkspaceDeliveryMerge persists a terminal merge observation and wakes
+// workspace reclaim only when the evidence changed. The proof is saved as
+// observed: the canonical-delivery confirmation gate belongs to the retired
+// module event confirmation and must not filter evidence writes.
+func SaveWorkspaceDeliveryMerge(
+	ctx context.Context,
+	st platform.Store,
+	managerID, todoID string,
+	proof taskworkspace.MergeProof,
+	wake *ReclaimWake,
+	logf func(format string, args ...any),
+) {
+	store, ok := st.(MergeProofStore)
+	if !ok || store == nil {
+		return
+	}
+	changed, err := store.SaveWorkspaceDeliveryMerge(ctx, managerID, todoID, proof)
+	if err != nil {
+		if logf != nil {
+			logf("task %s: save workspace merge evidence: %v", todoID, err)
+		}
+	} else if changed && wake != nil {
+		wake.Notify()
+	}
 }
 
 // ReclaimWake coalesces task, PR and policy changes while a pass is running.
@@ -65,26 +98,41 @@ func readRetentionSetting(ctx context.Context, st platform.Store, now time.Time)
 	if st == nil {
 		return saved, errors.New("workspace cleanup needs the Manager store")
 	}
-	if ok, err := st.Setting(ctx, taskworkspace.RetentionSettingKey, &saved); ok || err != nil || now.IsZero() {
-		return saved, err
-	}
-	updater, ok := st.(interface {
-		UpdateSetting(context.Context, string, func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error)
-	})
-	if !ok {
-		return saved, errors.New("workspace cleanup cannot save its activation time")
-	}
-	raw, err := updater.UpdateSetting(ctx, taskworkspace.RetentionSettingKey, func(previous json.RawMessage) (json.RawMessage, error) {
-		if previous != nil {
-			return nil, nil
-		}
-		return json.Marshal(taskworkspace.RetentionSetting{Since: now.UTC()})
-	})
+	ok, err := st.Setting(ctx, taskworkspace.RetentionSettingKey, &saved)
 	if err != nil {
 		return saved, err
 	}
-	err = json.Unmarshal(raw, &saved)
-	return saved, err
+	if !ok && !now.IsZero() {
+		updater, canUpdate := st.(interface {
+			UpdateSetting(context.Context, string, func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error)
+		})
+		if !canUpdate {
+			return saved, errors.New("workspace cleanup cannot save its activation time")
+		}
+		raw, err := updater.UpdateSetting(ctx, taskworkspace.RetentionSettingKey, func(previous json.RawMessage) (json.RawMessage, error) {
+			if previous != nil {
+				return nil, nil
+			}
+			return json.Marshal(taskworkspace.RetentionSetting{Since: now.UTC()})
+		})
+		if err != nil {
+			return saved, err
+		}
+		if err := json.Unmarshal(raw, &saved); err != nil {
+			return saved, err
+		}
+	}
+	// Dedicated policy row takes precedence over any legacy fields embedded in the
+	// retention row so older Managers rewriting assistant.workspace_cleanup_retention
+	// never wipe the newer switches during rolling upgrades or rollback.
+	var policy taskworkspace.ReclaimPolicySetting
+	if pOK, pErr := st.Setting(ctx, taskworkspace.ReclaimPolicySettingKey, &policy); pErr != nil {
+		return saved, pErr
+	} else if pOK {
+		saved.ReclaimOnPRMerged = policy.ReclaimOnPRMerged
+		saved.ReclaimOnArchive = policy.ReclaimOnArchive
+	}
+	return saved, nil
 }
 
 func (c Component) effectiveRetention(ctx context.Context, saved taskworkspace.RetentionSetting) taskworkspace.Retention {
@@ -105,22 +153,93 @@ func (c Component) Retention(ctx context.Context) taskworkspace.Retention {
 	return c.effectiveRetention(ctx, saved)
 }
 
+// ReclaimPolicy returns the effective retention and lifecycle switches for /assistant.
+func (c Component) ReclaimPolicy(ctx context.Context) (taskworkspace.Retention, bool, bool) {
+	if c.host.Store() == nil {
+		return c.effectiveRetention(ctx, taskworkspace.RetentionSetting{}), false, false
+	}
+	saved, err := c.retentionSetting(ctx, time.Time{})
+	if err != nil {
+		return "", false, false
+	}
+	return c.effectiveRetention(ctx, saved), saved.ReclaimOnPRMerged, saved.ReclaimOnArchive
+}
+
 // RetentionEdit prepares the retention row on the same store as the profile that will commit it.
 // Unlike a reclaim pass it never writes the activation time separately.
 func (c Component) RetentionEdit(ctx context.Context, st platform.Store, value taskworkspace.Retention, now time.Time) (taskworkspace.RetentionSetting, error) {
+	return c.PolicyEdit(ctx, st, taskworkspace.PolicyPatch{Retention: &value}, now)
+}
+
+// PolicyEdit prepares the workspace cleanup retention and dedicated policy rows on the
+// same store as the profile that commits them. Policy booleans are written into their own
+// key (assistant.workspace_reclaim_policy) while assistant.workspace_cleanup_retention
+// retains only the two legacy fields for rolling-upgrade compatibility with older Managers.
+func (c Component) PolicyEdit(ctx context.Context, st platform.Store, patch taskworkspace.PolicyPatch, now time.Time) (taskworkspace.RetentionSetting, error) {
 	saved, err := readRetentionSetting(ctx, st, time.Time{})
 	if err != nil {
 		return saved, err
 	}
-	if _, enabled := c.effectiveRetention(ctx, saved).Grace(); saved.Since.IsZero() || !enabled {
+	if _, enabled := c.effectiveRetention(ctx, saved).Grace(); saved.Since.IsZero() || (patch.Retention != nil && !enabled) {
 		saved.Since = now.UTC()
 	}
-	saved.Override = value
+	if patch.Retention != nil {
+		saved.Override = *patch.Retention
+	}
+	if patch.ReclaimOnPRMerged != proto.BoolUnset {
+		saved.ReclaimOnPRMerged = patch.ReclaimOnPRMerged == proto.BoolTrue
+	}
+	if patch.ReclaimOnArchive != proto.BoolUnset {
+		saved.ReclaimOnArchive = patch.ReclaimOnArchive == proto.BoolTrue
+	}
 	return saved, nil
 }
 
-// ReclaimClosed is the only automatic sweep. Path-only worktrees have no
-// Manager operation to claim. Older Managers can still use worktree.reclaim.
+// PolicyRows prepares the exact setting keys to write atomically for a workspace policy patch.
+func (c Component) PolicyRows(ctx context.Context, st platform.Store, patch taskworkspace.PolicyPatch, now time.Time) (map[string]any, error) {
+	saved, err := c.PolicyEdit(ctx, st, patch, now)
+	if err != nil {
+		return nil, err
+	}
+	rows := map[string]any{}
+	writePolicy := patch.ReclaimOnPRMerged != proto.BoolUnset || patch.ReclaimOnArchive != proto.BoolUnset
+	if patch.Retention != nil {
+		rows[taskworkspace.RetentionSettingKey] = taskworkspace.RetentionSetting{
+			Override: saved.Override,
+			Since:    saved.Since,
+		}
+		// Migrate legacy embedded switches (written before assistant.workspace_reclaim_policy
+		// existed) before stripping them from assistant.workspace_cleanup_retention.
+		if !writePolicy && (saved.ReclaimOnPRMerged || saved.ReclaimOnArchive) {
+			hasPolicy, err := st.Setting(ctx, taskworkspace.ReclaimPolicySettingKey, &taskworkspace.ReclaimPolicySetting{})
+			if err != nil {
+				return nil, err
+			}
+			writePolicy = !hasPolicy
+		}
+	}
+	if writePolicy {
+		rows[taskworkspace.ReclaimPolicySettingKey] = taskworkspace.ReclaimPolicySetting{
+			ReclaimOnPRMerged: saved.ReclaimOnPRMerged,
+			ReclaimOnArchive:  saved.ReclaimOnArchive,
+		}
+		if patch.Retention == nil {
+			// Ensure the activation timestamp exists when enabling policy switches before
+			// an explicit retention edit has written the retention row.
+			ok, err := st.Setting(ctx, taskworkspace.RetentionSettingKey, &taskworkspace.RetentionSetting{})
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				rows[taskworkspace.RetentionSettingKey] = taskworkspace.RetentionSetting{Since: saved.Since}
+			}
+		}
+	}
+	return rows, nil
+}
+
+// ReclaimClosed runs the automatic sweep over closed managed workspaces and,
+// when enabled, safely reclaimable Persona/herdr-owned linked worktrees.
 func (c Component) ReclaimClosed(ctx context.Context, now time.Time) {
 	st, ok := c.host.Store().(reclaimStore)
 	if !ok {
@@ -131,7 +250,7 @@ func (c Component) ReclaimClosed(ctx context.Context, now time.Time) {
 		c.host.Logf("workspace cleanup retention: %v", err)
 		return
 	}
-	window := taskworkspace.ReclaimWindow{Setting: saved}
+	window := taskworkspace.ReclaimWindow{Setting: saved, Now: now}
 	if grace, enabled := c.effectiveRetention(ctx, saved).Grace(); enabled {
 		window.Cutoff = now.Add(-grace)
 	}
@@ -149,6 +268,7 @@ func (c Component) ReclaimClosed(ctx context.Context, now time.Time) {
 			c.host.Logf("closed workspace %s retained: %v", r.OperationID, err)
 		}
 	}
+	c.ReclaimOwnedWorktrees(ctx, now)
 }
 
 func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate taskworkspace.ReclaimCandidate, window taskworkspace.ReclaimWindow, now time.Time) error {
@@ -160,16 +280,30 @@ func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate
 		_, err := c.finishSelectedStorage(ctx, st, candidate, nil, true)
 		return err
 	}
-	abort := !window.Includes(closedAt)
+	hasMergedProof := len(r.DeliveryMerges) > 0
+	abort := !window.IncludesMerged(closedAt, hasMergedProof)
 	if abort && r.ReclaimClaim == nil {
 		return nil
 	}
 	source := r.Plan.Source
+	const pendingStart = "task_starting"
+	if r.ReclaimDeferred(closedAt, now) {
+		// A start can finish without releasing a persisted lease.
+		if r.ReclaimError == nil || r.ReclaimError.Code != "worktree_in_use" ||
+			r.ReclaimError.Reason != pendingStart || c.host.TaskStartOnWay(source.TodoID) {
+			return nil
+		}
+	}
 	problem := func(code string) *taskworkspace.Problem {
 		return taskworkspace.Failure(code, taskworkspace.ReclaimMethod, r.OperationID, "", r.Plan.RootPath)
 	}
 	skip := func(p *taskworkspace.Problem) error {
-		return st.SaveWorkspaceReclaim(ctx, candidate, taskworkspace.Record{Error: p})
+		return st.SaveWorkspaceReclaimAt(ctx, candidate, taskworkspace.Record{Error: p}, now, false, false)
+	}
+	skipStart := func() error {
+		p := problem("worktree_in_use")
+		p.Reason = pendingStart
+		return skip(p)
 	}
 	if device, ok := c.host.Device(ctx, source.MachineID); !ok || !device.Reachable {
 		return skip(problem("node_unavailable"))
@@ -181,9 +315,13 @@ func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate
 		}
 		return skip(problem("unsupported"))
 	}
+	inspected, inspectDrift := false, false
 	if r.ReclaimClaim == nil {
-		if !r.OnlyLaunchUses() || c.host.TaskStartOnWay(source.TodoID) {
+		if !r.OnlyLaunchUses() {
 			return skip(problem("worktree_in_use"))
+		}
+		if c.host.TaskStartOnWay(source.TodoID) {
+			return skipStart()
 		}
 		// Establish that the operation has a physical receipt before fencing
 		// reopening. The actual safety checks happen during the removal RPC.
@@ -196,6 +334,8 @@ func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate
 		if seen.Error != nil && seen.Error.Code != "workspace_drift" {
 			return skip(seen.Error)
 		}
+		inspected = true
+		inspectDrift = seen.Error != nil && seen.Error.Code == "workspace_drift"
 		if seen.NodeOperationID != r.OperationID || seen.WorkspaceID != r.WorkspaceID || seen.InputDigest != r.InputDigest || seen.Plan.Digest != r.Plan.Digest {
 			return skip(problem("identity_mismatch"))
 		}
@@ -214,7 +354,7 @@ func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate
 	var merges []taskworkspace.MergeProof
 	if !abort {
 		if c.host.TaskStartOnWay(source.TodoID) {
-			return skip(problem("worktree_in_use"))
+			return skipStart()
 		}
 		claimed, evidence, err := st.ClaimWorkspaceReclaim(ctx, candidate, window)
 		if err != nil {
@@ -236,5 +376,5 @@ func (c Component) reclaimClosed(ctx context.Context, st reclaimStore, candidate
 	}
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	return st.SaveWorkspaceReclaim(saveCtx, candidate, result)
+	return st.SaveWorkspaceReclaimAt(saveCtx, candidate, result, now, inspected, inspectDrift)
 }

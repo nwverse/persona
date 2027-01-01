@@ -12,7 +12,7 @@ import (
 // archive-busy rule plus a blocked/needs-you state, a /loop, queued messages or a server it runs. Closing would stop
 // what the user may be using.
 func CloseBusy(s proto.Session) bool {
-	return ArchiveBusy(s) || s.Status == proto.StatusBlocked || s.State == proto.StateNeedsYou || s.Loop != nil || len(s.Queued) > 0 || len(s.Ports) > 0
+	return ArchiveBusy(s) || s.Status == proto.StatusBlocked || s.State == proto.StateNeedsYou || s.Loop != nil || proto.HasQueuedInput(s) || len(s.Ports) > 0
 }
 
 // BusyRefusalKey names the i18n message for an archive/close operation refused because the session is busy. A blocked
@@ -65,6 +65,25 @@ func ConfirmationArchiveSafe(row proto.Session) bool {
 	if row.Assistant || row.Status != proto.StatusBlocked {
 		return false
 	}
+	return waitArchiveSafe(row)
+}
+
+// CodexQuestionArchiveSafe reports whether a non-assistant Codex session carrying a force-cancellable native question
+// (cxq_) has no active work or side effects beyond that wait: its status is blocked, idle, or done (never working,
+// offline, or unknown), and clearing the wait leaves CloseBusy false.
+func CodexQuestionArchiveSafe(row proto.Session) bool {
+	if row.Assistant || row.Agent != "codex" {
+		return false
+	}
+	switch row.Status {
+	case proto.StatusBlocked, proto.StatusIdle, proto.StatusDone:
+		return waitArchiveSafe(row)
+	default:
+		return false
+	}
+}
+
+func waitArchiveSafe(row proto.Session) bool {
 	row.Status = proto.StatusIdle
 	if row.State == proto.StateNeedsYou {
 		row.State = proto.StateIdle

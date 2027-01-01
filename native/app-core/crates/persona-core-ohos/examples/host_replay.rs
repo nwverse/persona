@@ -3,8 +3,8 @@
 //! `core_config`, `core_create`, `core_dispatch`, `core_flush`, `core_drain` and `core_close` do, with a `Host` that
 //! records every callback. `harmony/tests/core-host/replay.test.mjs` and `transport.test.mjs` are its clients. The
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
-//! existing session/hub fixtures through `persona_core::state`. The projection command covers answer/display,
-//! stream chunks, task indexes and turns. None loads the NAPI library or proves the NAPI glue itself (argument conversion,
+//! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, session search,
+//! Inbox, Needs You, answer/display, stream chunks, task indexes and turns. None loads the NAPI library or proves its glue (argument conversion,
 //! thread-safe functions), which only a device build links.
 //!
 //! # Framing
@@ -29,10 +29,12 @@
 //! | 10 | sort | UTF-8 JSON `sort::Input` | the `sort::Projection` as UTF-8 JSON |
 //! | 11 | state | UTF-8 JSON `{kind, input}` | the state fixture's expected-shaped JSON |
 //! | 12 | projection | UTF-8 JSON `{kind, input}` | the projection's complete result JSON |
+//! | 13 | sync | handle `i64`, `SyncCommand` bytes | the matching `SyncReply` bytes |
+//! | 14 | drain launch | handle `i64`, scope as UTF-8 | the scope's `LaunchPatch` bytes |
 //!
 //! Wire types for `reencode`: 1 `Action`, 2 `ChatEvent`, 3 `ChatPatch`, 4 `ChatSnapshot`, 5 `Config`, 6 `Effect`,
-//! 7 `ListOp`, 8 `Request`, 9 `WireBatch`, 10 `Payload`. It uses the decoder the worker uses for actions, which
-//! refuses trailing bytes.
+//! 7 `ListOp`, 8 `Request`, 9 `WireBatch`, 10 `Payload`, 11–25 the sync types listed in `reencode`, 26 `CoreConfig`,
+//! 27 `StorageScope`, 28 `LaunchSnapshot`, 29 `LaunchPatch`. It uses the decoder the worker uses for actions, which refuses trailing bytes.
 //!
 //! Transport kinds are 1 `Latest`, 2 `Newer`, 3 `Reloaded`, 4 `Older`, 5 `Range`, 6 `Frame`. `Latest`, `Reloaded`
 //! and `Older` all use `decode_latest`. The JSON result has `accepted`; a refused payload has `error` with only
@@ -82,7 +84,8 @@ use persona_core_ohos::registry;
 use persona_core_runtime::Host;
 use persona_core_runtime::transport::{self, Frame, LatestPage, NewerPage, RangePage};
 use persona_core_runtime::wire::{
-    self, Action, ChatEvent, ChatPatch, ChatSnapshot, Config, Effect, Item, ListOp, Payload, Request, WireBatch,
+    self, Action, ChatEvent, ChatPatch, ChatSnapshot, Config, CoreConfig, Effect, Item, LaunchPatch, LaunchSnapshot,
+    ListOp, Payload, Request, StorageScope, SyncCommand, SyncReply, WireBatch, sync,
 };
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -101,6 +104,8 @@ const TRANSPORT: u8 = 9;
 const SORT: u8 = 10;
 const STATE: u8 = 11;
 const PROJECTION: u8 = 12;
+const SYNC: u8 = 13;
+const DRAIN_LAUNCH: u8 = 14;
 
 const OK: u8 = 1;
 const ERROR: u8 = 2;
@@ -253,6 +258,25 @@ fn reencode(kind: u8, bytes: &[u8]) -> Result<Result<Vec<u8>, String>, String> {
         8 => wire::decode::<Request>(bytes).map(|value| wire::encode(&value)),
         9 => wire::decode::<WireBatch>(bytes).map(|value| wire::encode(&value)),
         10 => wire::decode::<Payload>(bytes).map(|value| wire::encode(&value)),
+        11 => wire::decode::<SyncCommand>(bytes).map(|v| wire::encode(&v)),
+        12 => wire::decode::<sync::Config>(bytes).map(|v| wire::encode(&v)),
+        13 => wire::decode::<sync::Cursor>(bytes).map(|v| wire::encode(&v)),
+        14 => wire::decode::<sync::LinkDrop>(bytes).map(|v| wire::encode(&v)),
+        15 => wire::decode::<sync::SyncEffect>(bytes).map(|v| wire::encode(&v)),
+        16 => wire::decode::<sync::FrameKind>(bytes).map(|v| wire::encode(&v)),
+        17 => wire::decode::<sync::FrameMeta>(bytes).map(|v| wire::encode(&v)),
+        18 => wire::decode::<sync::SyncInput>(bytes).map(|v| wire::encode(&v)),
+        19 => wire::decode::<sync::Message>(bytes).map(|v| wire::encode(&v)),
+        20 => wire::decode::<sync::Phase>(bytes).map(|v| wire::encode(&v)),
+        21 => wire::decode::<SyncReply>(bytes).map(|v| wire::encode(&v)),
+        22 => wire::decode::<sync::Socket>(bytes).map(|v| wire::encode(&v)),
+        23 => wire::decode::<sync::State>(bytes).map(|v| wire::encode(&v)),
+        24 => wire::decode::<sync::Timer>(bytes).map(|v| wire::encode(&v)),
+        25 => wire::decode::<sync::TimerKind>(bytes).map(|v| wire::encode(&v)),
+        26 => wire::decode::<CoreConfig>(bytes).map(|value| wire::encode(&value)),
+        27 => wire::decode::<StorageScope>(bytes).map(|value| wire::encode(&value)),
+        28 => wire::decode::<LaunchSnapshot>(bytes).map(|value| wire::encode(&value)),
+        29 => wire::decode::<LaunchPatch>(bytes).map(|value| wire::encode(&value)),
         other => return Err(format!("reencode: unknown wire type {other}")),
     })
 }
@@ -381,6 +405,27 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
     let kind = object["kind"].as_str().ok_or("projection: kind is not a string")?;
     let input = &object["input"];
     match kind {
+        "needs_you" => {
+            let input = serde_json::from_value(input.clone()).map_err(|_| "needs_you: invalid snapshot")?;
+            let projection = persona_core::needs_you::project(&input).map_err(|e| format!("needs_you: {e}"))?;
+            serde_json::to_string(&projection).map_err(|e| e.to_string())
+        }
+        "entries" => {
+            let input = serde_json::from_value(input.clone()).map_err(|_| "entries: invalid snapshot")?;
+            let projection = persona_core::entries::project(&input).map_err(|e| format!("entries: {e}"))?;
+            serde_json::to_string(&projection).map_err(|e| e.to_string())
+        }
+        "triage" => {
+            let input = serde_json::from_value(input.clone()).map_err(|_| "triage: invalid input")?;
+            let projection = persona_core::triage::project(&input).map_err(|e| format!("triage: {e}"))?;
+            serde_json::to_string(&projection).map_err(|e| format!("triage: {e}"))
+        }
+        "session_search" => {
+            let input = serde_json::from_value(input.clone()).map_err(|_| "session_search: invalid snapshot")?;
+            let hits = persona_core::session_search::project(&input).map_err(|e| format!("session_search: {e}"))?;
+            serde_json::to_string(&hits).map_err(|e| e.to_string())
+        }
+        "inbox" => persona_core::inbox::project_json(&input.to_string()).map_err(str::to_owned),
         "answer" => {
             let input: persona_core::answer::Input = serde_json::from_value(input.clone())
                 .map_err(|error| format!("answer: input does not decode: {error}"))?;
@@ -487,7 +532,78 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
     };
     let event = |event: ChatEvent| wire::encode(&event);
     let request = |request: Request| wire::encode(&request);
-    vec![
+    let scope = StorageScope {
+        id: "group/one".into(),
+        path: "/cache/group/one".into(),
+    };
+    let launch = LaunchSnapshot {
+        machines_json: "[]".into(),
+        sessions_json: r#"[ {"id":"sample"} ]"#.into(),
+        interactions_json: "[]".into(),
+        managers_json: Some("[]".into()),
+        default_manager: Some("default".into()),
+        picked_json: Some("{}".into()),
+        saved_at_unix: 4_294_967_310,
+        ..Default::default()
+    };
+    let mut values = vec![
+        ("StorageScope.full", wire::encode(&scope)),
+        (
+            "CoreConfig.scopes",
+            wire::encode(&CoreConfig {
+                scopes: vec![scope.clone()],
+            }),
+        ),
+        ("LaunchSnapshot.full", wire::encode(&launch)),
+        (
+            "LaunchPatch.hit",
+            wire::encode(&LaunchPatch {
+                version: 9,
+                snapshot: Some(launch.clone()),
+            }),
+        ),
+        (
+            "LaunchPatch.miss",
+            wire::encode(&LaunchPatch {
+                version: 10,
+                snapshot: None,
+            }),
+        ),
+        (
+            "Action.add_scope",
+            wire::encode(&Action::AddScope {
+                id: scope.id.clone(),
+                path: scope.path,
+            }),
+        ),
+        (
+            "Action.remove_scope",
+            wire::encode(&Action::RemoveScope { id: scope.id.clone() }),
+        ),
+        (
+            "Action.open_chat_stored",
+            wire::encode(&Action::OpenChatStored {
+                chat: "group/one|machine/session".into(),
+            }),
+        ),
+        (
+            "Action.save_launch",
+            wire::encode(&Action::SaveLaunch {
+                scope: scope.id.clone(),
+                snapshot: launch,
+            }),
+        ),
+        (
+            "Action.restore_launch",
+            wire::encode(&Action::RestoreLaunch { scope: scope.id }),
+        ),
+        (
+            "Action.tick",
+            wire::encode(&Action::Tick {
+                now_unix: 4_294_967_312,
+            }),
+        ),
+        ("Action.flush_storage", wire::encode(&Action::FlushStorage)),
         (
             "Action.open_chat",
             wire::encode(&Action::OpenChat {
@@ -715,6 +831,171 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
         ("Request.fetch_range", request(range)),
         ("WireBatch.full", wire::encode(&batch)),
         ("WireBatch.bare", wire::encode(&bare_batch)),
+    ];
+    values.extend(sync_samples());
+    values
+}
+
+fn sync_samples() -> Vec<(&'static str, Vec<u8>)> {
+    use sync::{
+        Config, FrameKind, FrameMeta, Message, Phase, Socket, SyncEffect as Out, SyncInput as In, Timer, TimerKind,
+    };
+
+    let config = Config {
+        hub: 4_294_967_301,
+        credential: 3,
+    };
+    let meta = FrameMeta {
+        kind: FrameKind::Hello,
+        stream: Some("a🌍".into()),
+        seq: Some(-7),
+        resumed: true,
+    };
+    let timer = Timer {
+        kind: TimerKind::Suspend,
+        id: 21,
+        at: 8_589_934_597,
+    };
+    let cursor = sync::Cursor {
+        stream: "b".into(),
+        seq: 4_294_967_307,
+    };
+    let drop = sync::LinkDrop {
+        origin: 2,
+        since: 31,
+        restart: true,
+        fast_tries: 3,
+        tries: 4,
+        grace_over: false,
+    };
+    let state = sync::State {
+        config: Some(config),
+        socket: Socket::Failed,
+        generation: 6,
+        cursor: Some(cursor.clone()),
+        resumed: false,
+        stalled: true,
+        rejected: false,
+        restart_notice: true,
+        backoff_ms: 7654,
+        drop: Some(drop),
+        background: true,
+        suspended: false,
+        network_up: true,
+        shown: Phase::Waiting,
+        timer_serial: 32,
+        timers: vec![timer],
+    };
+    let failed = In::SocketFailed {
+        generation: 5,
+        close_code: Some(1001),
+        http_status: Some(401),
+        closed_quiet: true,
+        jitter: sync::Jitter::try_from(0.999).unwrap(),
+    };
+    let open = Out::OpenSocket {
+        generation: 9,
+        config,
+        query: vec![("one".into(), "two".into())],
+    };
+    vec![
+        (
+            "SyncCommand.start",
+            wire::encode(&SyncCommand::Start {
+                features: "α,β".into()
+            }),
+        ),
+        (
+            "SyncCommand.step",
+            wire::encode(&SyncCommand::Step {
+                now: 42,
+                input: failed.clone(),
+                inspect: false,
+            }),
+        ),
+        ("SyncConfig.full", wire::encode(&config)),
+        ("SyncCursor.full", wire::encode(&cursor)),
+        ("SyncDrop.full", wire::encode(&drop)),
+        ("SyncFrameMeta.full", wire::encode(&meta)),
+        ("SyncTimer.full", wire::encode(&timer)),
+        ("SyncState.full", wire::encode(&state)),
+        (
+            "SyncReply.full",
+            wire::encode(&SyncReply {
+                state: Some(state),
+                actions: vec![open.clone()],
+            }),
+        ),
+        ("SyncFrameKind.hello", wire::encode(&FrameKind::Hello)),
+        ("SyncFrameKind.broadcast", wire::encode(&FrameKind::Broadcast)),
+        ("SyncFrameKind.restarting", wire::encode(&FrameKind::Restarting)),
+        (
+            "SyncFrameKind.private_extension",
+            wire::encode(&FrameKind::PrivateExtension),
+        ),
+        ("SyncMessage.client_hello", wire::encode(&Message::ClientHello)),
+        ("SyncPhase.online", wire::encode(&Phase::Online)),
+        ("SyncPhase.waiting", wire::encode(&Phase::Waiting)),
+        ("SyncPhase.connecting", wire::encode(&Phase::Connecting)),
+        ("SyncPhase.rejected", wire::encode(&Phase::Rejected)),
+        ("SyncSocket.idle", wire::encode(&Socket::Idle)),
+        ("SyncSocket.connecting", wire::encode(&Socket::Connecting)),
+        ("SyncSocket.connected", wire::encode(&Socket::Connected)),
+        ("SyncSocket.failed", wire::encode(&Socket::Failed)),
+        ("SyncTimerKind.reconnect", wire::encode(&TimerKind::Reconnect)),
+        ("SyncTimerKind.grace", wire::encode(&TimerKind::Grace)),
+        ("SyncTimerKind.phase", wire::encode(&TimerKind::Phase)),
+        ("SyncTimerKind.suspend", wire::encode(&TimerKind::Suspend)),
+        ("SyncInput.connect", wire::encode(&In::Connect { config })),
+        (
+            "SyncInput.renew_credential",
+            wire::encode(&In::RenewCredential { old: 3, new: 4 }),
+        ),
+        ("SyncInput.foreground", wire::encode(&In::Foreground)),
+        ("SyncInput.background", wire::encode(&In::Background)),
+        ("SyncInput.wake_push", wire::encode(&In::WakePush)),
+        ("SyncInput.ensure_connected", wire::encode(&In::EnsureConnected)),
+        ("SyncInput.reconnect_now", wire::encode(&In::ReconnectNow)),
+        ("SyncInput.network_path", wire::encode(&In::NetworkPath { up: true })),
+        ("SyncInput.frame", wire::encode(&In::Frame { generation: 7, meta })),
+        (
+            "SyncInput.socket_health",
+            wire::encode(&In::SocketHealth {
+                generation: 8,
+                stalled: true,
+            }),
+        ),
+        ("SyncInput.socket_failed", wire::encode(&failed)),
+        ("SyncInput.tick", wire::encode(&In::Tick { timer })),
+        ("SyncEffect.open_socket", wire::encode(&open)),
+        (
+            "SyncEffect.close_socket",
+            wire::encode(&Out::CloseSocket {
+                generation: 3,
+                code: 1001,
+            }),
+        ),
+        (
+            "SyncEffect.send_ws",
+            wire::encode(&Out::SendWs {
+                generation: 4,
+                message: Message::ClientHello,
+            }),
+        ),
+        (
+            "SyncEffect.did_connect",
+            wire::encode(&Out::DidConnect {
+                generation: 5,
+                refetch: true,
+            }),
+        ),
+        ("SyncEffect.ping", wire::encode(&Out::Ping { generation: 6 })),
+        ("SyncEffect.schedule", wire::encode(&Out::Schedule { timer })),
+        ("SyncEffect.cancel_timer", wire::encode(&Out::CancelTimer { timer })),
+        (
+            "SyncEffect.show_phase",
+            wire::encode(&Out::ShowPhase { phase: Phase::Rejected }),
+        ),
     ]
 }
 
@@ -747,6 +1028,11 @@ fn run(input: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
                 let queued = registry::dispatch(handle, fields.rest());
                 write_result(output, queued.map(|queued| vec![u8::from(queued)]))?;
             }
+            SYNC => {
+                let mut fields = fields("sync");
+                let handle = fields.handle()?;
+                write_result(output, registry::sync(handle, fields.rest()))?;
+            }
             FLUSH => {
                 let mut fields = fields("flush");
                 let handle = fields.handle()?;
@@ -766,6 +1052,12 @@ fn run(input: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
                     return Err("drain: the chat is not UTF-8".into());
                 };
                 write_result(output, registry::drain(handle, chat))?;
+            }
+            DRAIN_LAUNCH => {
+                let mut fields = fields("drain launch");
+                let handle = fields.handle()?;
+                let scope = std::str::from_utf8(fields.rest()).map_err(|_| "drain launch: the scope is not UTF-8")?;
+                write_result(output, registry::drain_launch(handle, scope))?;
             }
             CLOSE => {
                 let mut fields = fields("close");

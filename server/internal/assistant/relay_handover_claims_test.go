@@ -4,10 +4,13 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,16 +26,12 @@ func handoverNow(s *Service, id string) relayfold.Handover {
 
 // queuedUnwritten puts msg in conversation to's queue as queueRelay does under the relay lock, before it writes the
 // hand-over's queued.
-func queuedUnwritten(s *Service, to string, msg relayMsg) {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return
-	}
-	msg.QueuedAt = time.Now().UTC()
-	b.st.Queue[to] = append(b.st.Queue[to], msg)
-	s.saveRelayLocked()
+func queuedUnwritten(t testing.TB, s *Service, to string, msg relay.Message) {
+	t.Helper()
+	editRelay(t, s, func(rs *savedRelay) {
+		msg.QueuedAt = time.Now().UTC()
+		rs.Queue[to] = append(rs.Queue[to], msg)
+	})
 }
 
 // An answer goes to a delivered hand-over before an older one whose try is still in doubt: the lead answers what it has
@@ -52,15 +51,15 @@ func TestADeliveredHandoverIsAnsweredBeforeOneInDoubt(t *testing.T) {
 	}
 	inDoubt, newer := list[0].ID, list[1].ID
 	drainRelayTest(t, d.s, d.idle(d.leaderID)) // the look misses: still in doubt
+	// Let the same-sender ordering window expire while the first delivery is still in doubt.
+	editRelay(t, d.s, func(st *savedRelay) {
+		st.Queue[d.leaderID][0].QueuedAt = time.Now().Add(-5 * time.Minute)
+	})
 	refuseSendsTo(d.f, d.leaderID, nil)
 	drainRelayTest(t, d.s, d.idle(d.leaderID)) // the newer one goes in meanwhile
-	if s := handoverState(d.s, newer); s != relayfold.HandoverDelivered {
-		t.Fatalf("the newer hand-over: %s", s)
-	}
+	requireSupervisionEqual(t, handoverState(d.s, newer), relayfold.HandoverDelivered, "the newer hand-over: %s")
 	d.send(t, d.leaderID, d.mainID, `"text":"the import is fixed"`)
-	if s := handoverState(d.s, newer); s != relayfold.HandoverAnswered {
-		t.Fatalf("the delivered hand-over after the answer: %s", s)
-	}
+	requireSupervisionEqual(t, handoverState(d.s, newer), relayfold.HandoverAnswered, "the delivered hand-over after the answer: %s")
 	if e := handoverNow(d.s, inDoubt); e.State != relayfold.HandoverQueued || !e.AnswerAt.IsZero() {
 		t.Fatalf("the hand-over in doubt took the answer: %+v", e)
 	}
@@ -81,11 +80,11 @@ func TestAResendVoidsAnAnswerNamedBefore(t *testing.T) {
 		t.Fatalf("queued %+v", q)
 	}
 	named := time.Now().UTC() // an answer on its way, named before the send again
-	for looks := 0; looks < relayLookLimit; looks++ {
+	for looks := 0; looks < relay.LookLimit; looks++ {
 		if looks > 0 {
 			advanceRelayLook(t, d.s, d.leaderID, looks)
 		}
-		if looks == relayLookLimit-1 {
+		if looks == relay.LookLimit-1 {
 			refuseSendsTo(d.f, d.leaderID, nil) // the last look misses, and the message is sent again
 		}
 		drainRelayTest(t, d.s, d.idle(d.leaderID))
@@ -98,7 +97,7 @@ func TestAResendVoidsAnAnswerNamedBefore(t *testing.T) {
 	if s := handoverState(d.s, e.ID); s != relayfold.HandoverDelivered {
 		t.Fatalf("a queued answer named before the send again: %s", s)
 	}
-	d.s.handoverWentInRoot(d.mainID, relayMsg{From: d.leaderID, Tool: "conversation_send", Text: "on it", At: named, Answers: e.ID})
+	d.s.handoverWentInRoot(d.mainID, relay.Message{From: d.leaderID, Tool: "conversation_send", Text: "on it", At: named, Answers: e.ID})
 	if s := handoverState(d.s, e.ID); s != relayfold.HandoverDelivered {
 		t.Fatalf("an answer on its way, named before the send again: %s", s)
 	}
@@ -114,12 +113,12 @@ func TestAMovedHandoverDropsItsAnswer(t *testing.T) {
 	ctx := context.Background()
 	d := newDispatchPolicyHarness(t)
 	stopHolds(t, d.s)
-	quote := &relayRequest{BriefRequest: BriefRequest{Conversation: d.mainID, MessageID: "m-owner", Text: quotedWords}}
+	quote := &quoteverify.Request{BriefRequest: briefs.BriefRequest{Conversation: d.mainID, MessageID: "m-owner", Text: quotedWords}}
 	id, done := d.s.handoverFor(context.Background(), d.leaderID, d.bgID, "Background", quote)
-	d.s.queueRelay(d.bgID, relayMsg{From: d.leaderID, FromTitle: "Export lead", Tool: "conversation_send", Text: "check this",
+	d.s.queueRelay(d.bgID, relay.Message{From: d.leaderID, FromTitle: "Export lead", Tool: "conversation_send", Text: "check this",
 		At: time.Now().UTC(), Handover: id, Quote: quote})
 	done()
-	d.s.handoverWentInRoot(d.leaderID, relayMsg{From: d.bgID, Tool: "conversation_send", Text: "looked", At: time.Now().UTC(), Answers: id})
+	d.s.handoverWentInRoot(d.leaderID, relay.Message{From: d.bgID, Tool: "conversation_send", Text: "looked", At: time.Now().UTC(), Answers: id})
 	if e := handoverNow(d.s, id); e.State != relayfold.HandoverQueued || e.AnswerAt.IsZero() {
 		t.Fatalf("an answer while in doubt: %+v", e)
 	}
@@ -146,10 +145,10 @@ func TestAHandoverQueuedWhileItsQueueMoves(t *testing.T) {
 			ctx := context.Background()
 			d := newDispatchPolicyHarness(t)
 			stopHolds(t, d.s)
-			quote := &relayRequest{BriefRequest: BriefRequest{Conversation: d.mainID, MessageID: "m-owner", Text: quotedWords}}
+			quote := &quoteverify.Request{BriefRequest: briefs.BriefRequest{Conversation: d.mainID, MessageID: "m-owner", Text: quotedWords}}
 			id, done := d.s.handoverFor(context.Background(), d.leaderID, d.bgID, "Background", quote)
 			t.Cleanup(done)
-			queuedUnwritten(d.s, d.bgID, relayMsg{From: d.leaderID, FromTitle: "Export lead", Tool: "conversation_send",
+			queuedUnwritten(t, d.s, d.bgID, relay.Message{From: d.leaderID, FromTitle: "Export lead", Tool: "conversation_send",
 				Text: "check this", At: time.Now().UTC(), Handover: id, Quote: quote})
 			to := d.mainID
 			if moves {
@@ -189,11 +188,11 @@ func TestAVoidAnswerDoesNotHoldItsHandover(t *testing.T) {
 	e := onlyHandover(t, d.s)
 	d.setStatus(d.mainID, proto.StatusWorking)
 	d.send(t, d.leaderID, d.mainID, `"text":"on it"`) // R1, while it is in doubt
-	for looks := 0; looks < relayLookLimit; looks++ {
+	for looks := 0; looks < relay.LookLimit; looks++ {
 		if looks > 0 {
 			advanceRelayLook(t, d.s, d.leaderID, looks)
 		}
-		if looks == relayLookLimit-1 {
+		if looks == relay.LookLimit-1 {
 			refuseSendsTo(d.f, d.leaderID, nil) // the last look misses, and the message is sent again
 		}
 		drainRelayTest(t, d.s, d.idle(d.leaderID))

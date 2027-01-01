@@ -127,6 +127,9 @@ func (s *Service) book(ctx context.Context, in BookingInput) (booked, error) {
 			kept = same.ID
 			taken := same.byRule() && !b.byRule()
 			if taken {
+				if next.count() >= maxBookings {
+					return meetingwire.ErrLimit
+				}
 				same.Source, same.Rule = b.Source, "" // the owner (or the chat) asked for it now: theirs, never a rule's to drop
 				if h := next.holder; h != nil && h.Booking == same.ID {
 					h.ByRule = false // its wait is the owner's now too: it never gives way as a rule's
@@ -141,9 +144,6 @@ func (s *Service) book(ctx context.Context, in BookingInput) (booked, error) {
 			same.passcode, same.passcodeLost = b.passcode, false // used from its next hand-over
 			r.passcodeChanged = true
 			return nil
-		}
-		if next.count() >= maxBookings {
-			return meetingwire.ErrLimit
 		}
 		var folded, once []*booking // once: every once booking of its occurrences, folded or holding the assistant
 		if b.series() {
@@ -205,6 +205,9 @@ func (s *Service) book(ctx context.Context, in BookingInput) (booked, error) {
 			}
 		}
 		next.bookings[b.ID] = b
+		if !b.byRule() && next.count() > maxBookings {
+			return meetingwire.ErrLimit
+		}
 		kept = b.ID
 		return nil
 	})
@@ -323,12 +326,14 @@ func (s *Service) Skip(ctx context.Context, id meetingwire.MeetingBookingID, eve
 		if skip.Event == "" {
 			return errUnchanged
 		}
-		b.prune(now)
+		if len(b.Skipped) >= maxSkipped { // else the sweep does, once it knows which were put off
+			b.prune(now)
+		}
 		if !b.skipped(skip.Event) {
 			if len(b.Skipped) >= maxSkipped {
 				return meetingwire.ErrLimit
 			}
-			b.Skipped = append(b.Skipped, skip) // a start not known: kept until the booking ends
+			b.Skipped = append(b.Skipped, skip) // a start not known: kept until the calendar says it
 		}
 		if h := next.holder; h != nil && h.Booking == id && h.Inst.Event == skip.Event && h.State != holdJoined {
 			next.addStop(h.Provider, h.Account, h.Join, h.givesUp(), now)
@@ -477,7 +482,7 @@ func passed(next *state, b *booking, now time.Time) {
 		if !m.known() {
 			m = b.First
 		}
-		next.rulesFor(b.Provider, b.Owner).pass(mark{Event: b.Event, Start: m.Start}, now)
+		next.rulesFor(b.Provider, b.Owner).pass(mark{Event: b.Event, Start: m.Start, Owner: true}, now)
 	}
 }
 

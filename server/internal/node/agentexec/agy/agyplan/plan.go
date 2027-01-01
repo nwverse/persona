@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/filelinks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -310,7 +311,7 @@ func MapTool(name string, args map[string]json.RawMessage) (string, json.RawMess
 	planRaw, _ := json.Marshal(plan)
 	out["plan"] = planRaw
 	if fp := firstString(args, "TargetFile", "Path", "file_path"); fp != "" {
-		fpRaw, _ := json.Marshal(fp)
+		fpRaw, _ := json.Marshal(filelinks.CanonicalizeManagedBrainPath(fp))
 		out["file_path"] = fpRaw
 	}
 	encoded, err := json.Marshal(out)
@@ -437,7 +438,7 @@ func (p *StepPairing) noteOther() {
 
 // ObserveType updates slot tracking state for a step's type before processing it.
 func (p *StepPairing) ObserveType(stepType string) {
-	switch stepType {
+	switch strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(stepType)), "CORTEX_STEP_TYPE_") {
 	case "PLANNER_RESPONSE", "USER_INPUT", "ERROR_MESSAGE":
 		p.Reset()
 	case "GENERIC":
@@ -506,6 +507,17 @@ func (p *StepPairing) Resolve(
 	}
 	p.plan = slot.parsed.applyPlanInfo(p.plan, resultAt, slot.callAt)
 	return slot.callID, slot.parsed.Snapshot()
+}
+
+// HasPendingPlan reports whether any unresolved slot in the current planner step
+// holds a parsed update_steps call.
+func (p *StepPairing) HasPendingPlan() bool {
+	for i := range p.slots {
+		if !p.slots[i].used && p.slots[i].parsed != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // Plan returns a copy of the latest confirmed Session.Plan, or nil when none is active.

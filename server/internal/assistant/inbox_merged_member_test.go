@@ -10,23 +10,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
 // addMergedGroupMember adds a hidden member whose survivor is the open event in groupHub. Like a row merged by hand,
 // the member has not been filed, so its DoneAt is nil even though open is false.
-func addMergedGroupMember(h *inboxHub) *InboxItem {
-	survivor := h.Service.inbox.items["lark:F1:1051"]
+func addMergedGroupMember(h *inboxHub) *record.InboxItem {
+	survivor := h.Service.inbox.look().Items()["lark:F1:1051"]
 	now := time.Now()
-	member := &InboxItem{
+	member := &record.InboxItem{
 		ID: "lark:F1:1040", Source: "lark", Kind: KindGroup, Title: "Merged member", Summary: "Hidden member summary",
-		Tier: TierAction, Reason: "Example", Last: "1040", TriagedAt: "1040", TriagedBy: "model", Count: 1,
+		Tier: record.TierAction, Reason: "Example", Last: "1040", TriagedAt: "1040", TriagedBy: "model", Count: 1,
 		StartedAt: now.Add(-2 * time.Hour), UpdatedAt: now, Context: "Merged member context",
 		Meta: json.RawMessage(`{"messages":["m1040"]}`), Group: &InboxGroup{Connector: "lark", Thread: "chat:F1"},
 		Lark: &InboxLark{AccountID: 1, FeedID: "F1", IsGroup: true, StartPosition: "1040"}, MergedInto: survivor.ID,
 	}
 	survivor.MergedFrom = append(survivor.MergedFrom, InboxMergeRef{ID: member.ID, Source: member.Source, Title: member.Title})
-	h.Service.inbox.items[member.ID] = member
+	h.Service.inbox.look().Items()[member.ID] = member
 	return member
 }
 
@@ -55,7 +57,7 @@ func TestInboxGroupSkipsMergedMember(t *testing.T) {
 			h.collectInbox(context.Background(), roundPoll)
 			h.waitGrouping()
 
-			for _, event := range h.Service.groupEvents("lark", "chat:F1", "") {
+			for _, event := range h.Service.inbox.sources.GroupEventViews("lark", "chat:F1", "", nil) {
 				if event.ID == member.ID {
 					t.Fatalf("merged member is a candidate: %+v", event)
 				}
@@ -99,11 +101,11 @@ func TestInboxGroupPutEventDoesNotReopenMergedMember(t *testing.T) {
 	g := &groupLark{placed: map[string]bool{}}
 	h, _ := groupHub(t, g, nil)
 	member := addMergedGroupMember(h)
-	survivor := h.Service.inbox.items["lark:F1:1051"]
-	survivor.done(time.Now().Add(-time.Minute), "user")
+	survivor := h.Service.inbox.look().Items()["lark:F1:1051"]
+	survivor.Done(time.Now().Add(-time.Minute), "user")
 	batch := groupBatch()
 	batch.Group.New = []string{"m1060"}
-	plan := &groupPlan{events: []plannedEvent{{existing: member.ID, messages: []string{"m1060"}}}}
+	plan := source.RulePlan(nil, source.Plan(member.ID, "m1060"))
 
 	h.Service.writeGroup(context.Background(), sourceOf(g), *batch, plan)
 
@@ -113,7 +115,7 @@ func TestInboxGroupPutEventDoesNotReopenMergedMember(t *testing.T) {
 	if member.DoneAt != nil || slices.Contains(chainKinds(member), ChainReopened) {
 		t.Fatalf("merged member was reopened: %+v, chain %v", member, chainKinds(member))
 	}
-	if !survivor.open() || survivor.DoneBy != "" {
+	if !survivor.Open() || survivor.DoneBy != "" {
 		t.Fatalf("survivor did not take the member's activity: %+v", survivor)
 	}
 }
@@ -124,16 +126,16 @@ func TestInboxFiledAtSkipsMergedMember(t *testing.T) {
 	h, _ := admitHub(t, nil)
 	h.collectInbox(context.Background(), roundPoll)
 	doneAt := time.Now().Add(-time.Hour)
-	h.Service.inbox.mu.Lock()
-	for _, item := range []*InboxItem{
+	h.Service.inbox.Hold()
+	for _, item := range []*record.InboxItem{
 		{ID: "survivor"},
 		{ID: "member", MergedInto: "survivor"},
 		{ID: "done", DoneAt: &doneAt},
 		{ID: "open"},
 	} {
-		h.Service.inbox.items[item.ID] = item
+		h.Service.inbox.look().Items()[item.ID] = item
 	}
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 
 	got := h.Service.inboxFiledAt(context.Background(), []string{"member", "done", "open", "missing"})
 	if len(got) != 1 || !got["done"].Equal(doneAt) {

@@ -110,3 +110,95 @@ func TestSettingsCopyTargetRechecksSavedValues(t *testing.T) {
 		t.Fatalf("retry = %+v, writes = %d", out, h.writes)
 	}
 }
+
+func TestSettingsCopyDefaultOmitsFoldWhileExplicitLegacyRequestStillWorks(t *testing.T) {
+	if slices.Contains(defaultPortableKeys[:], assistantwire.CopyMainBackgroundFolded) {
+		t.Fatal("defaultPortableKeys must omit main_background_folded after timeline takeover")
+	}
+	if !slices.Contains(portableKeys[:], assistantwire.CopyMainBackgroundFolded) {
+		t.Fatal("portableKeys must keep main_background_folded for explicit legacy copy requests")
+	}
+
+	// Verify ApplyCopyWithFold routes a changed main_background_folded through applyFold and skips on same value.
+	type sampleSettings struct {
+		MainTasksQuiet       *bool
+		MainBackgroundFolded *bool
+	}
+	curFold := true
+	state := sampleSettings{MainBackgroundFolded: &curFold}
+	var applyCalls, publishCalls int
+	runCopy := func(targetFold bool) {
+		t.Helper()
+		err := ApplyCopyWithFold(t.Context(),
+			func(ctx context.Context, fn func(*sampleSettings, ProfileEdit) error) error {
+				return fn(&state, ProfileEdit{})
+			},
+			func(v *sampleSettings) BackgroundFold { return pointerFold{&v.MainBackgroundFolded} },
+			func(context.Context, *bool) bool {
+				return state.MainBackgroundFolded == nil || *state.MainBackgroundFolded
+			},
+			func(v *sampleSettings, resolved bool) CopyPreferences {
+				return CopyPreferences{assistantwire.CopyMainBackgroundFolded: BindCopyPreference(&v.MainBackgroundFolded, resolved)}
+			},
+			func(_ context.Context, v *sampleSettings, _ ProfileEdit, target *bool) (func(context.Context), error) {
+				applyCalls++
+				v.MainBackgroundFolded = target
+				return func(context.Context) { publishCalls++ }, nil
+			},
+			func(prefs CopyPreferences) error {
+				p := prefs[assistantwire.CopyMainBackgroundFolded]
+				if p.resolved != targetFold {
+					p.save(targetFold)
+				}
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Same value (true) does not invoke applyFold.
+	runCopy(true)
+	if applyCalls != 0 || publishCalls != 0 {
+		t.Fatalf("same-value copy invoked apply=%d publish=%d", applyCalls, publishCalls)
+	}
+	// Different value (false) invokes applyFold and post-commit publish.
+	runCopy(false)
+	if applyCalls != 1 || publishCalls != 1 || state.MainBackgroundFolded == nil || *state.MainBackgroundFolded != false {
+		t.Fatalf("different-value copy: apply=%d publish=%d state=%v", applyCalls, publishCalls, state.MainBackgroundFolded)
+	}
+}
+
+// pointerFold is the fold of a sample profile that keeps it as a plain member.
+type pointerFold struct{ saved **bool }
+
+func (f pointerFold) SavedFold() *bool  { return *f.saved }
+func (f pointerFold) SaveFold(on *bool) { *f.saved = on }
+
+// The portable settings copy boundary stays limited to the five boolean preferences: permissions, approvals,
+// grants, credentials, routing and paths never travel between assistants.
+func TestSettingsCopyKeysStayFiveBooleanPreferences(t *testing.T) {
+	want := []assistantwire.SettingsCopyKey{
+		assistantwire.CopyIdleAutoCompact,
+		assistantwire.CopyMainBackgroundFolded,
+		assistantwire.CopyMainTasksQuiet,
+		assistantwire.CopyRecentTaskChats,
+		assistantwire.CopySupervisedTasksQuietUnread,
+	}
+	if len(portableKeys) != len(want) {
+		t.Fatalf("portableKeys has %d entries, want %d: %v", len(portableKeys), len(want), portableKeys)
+	}
+	for i, key := range want {
+		if portableKeys[i] != key {
+			t.Fatalf("portableKeys[%d] = %q, want %q", i, portableKeys[i], key)
+		}
+	}
+	for _, key := range portableKeys {
+		lower := strings.ToLower(string(key))
+		for _, forbidden := range []string{"permission", "approval", "grant", "credential", "secret", "token", "mode", "tier", "policy"} {
+			if strings.Contains(lower, forbidden) {
+				t.Fatalf("portable key %q leaks a non-preference boundary", key)
+			}
+		}
+	}
+}

@@ -43,7 +43,7 @@ func TestOrcaAgentWorktreeIsOrcasChild(t *testing.T) {
 		t.Fatal("not on its own branch from the worktree's HEAD")
 	}
 	w.n.mu.Lock()
-	marked := w.n.agentRoots[host.PaneRef{Kind: host.Orca, ID: "tab-new:leaf-new"}.String()]
+	marked := w.n.terminals.Worktree(host.PaneRef{Kind: host.Orca, ID: "tab-new:leaf-new"}.String())
 	w.n.mu.Unlock()
 	if !marked {
 		t.Fatal("the shell Orca opened in the worktree is not Persona's to close")
@@ -126,6 +126,21 @@ func TestOrcaAgentWorktreeFallsBackToGit(t *testing.T) {
 	}
 }
 
+func TestOrcaAgentRemovalDoesNotFallBackToGitOnPartialCatalog(t *testing.T) {
+	w := orcaWorktreeNode(t)
+	a, err := w.n.worktreeAdd(t.Context(), "", w.repo, "", "Keep this")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.o.Handle("worktree.ps", func(map[string]any) any {
+		return map[string]any{"worktrees": []any{}, "truncated": true, "totalCount": 2}
+	})
+	_, err = w.n.worktreeRemove(t.Context(), "", a.Path, false, false)
+	if refusalCode(err) != "worktree_failed" || w.o.Count("worktree.rm") != 0 || branchOf(t, a.Path) != a.Branch {
+		t.Fatalf("failed inventory must preserve checkout: %v", err)
+	}
+}
+
 // Closing the Agent: an Orca worktree is Persona's to remove wherever Orca's workspace folder is, and Orca removes it
 // (worktree.rm), keeping the branch unless asked, after the usual guards; an Orca that cannot be told to keep the branch
 // leaves it to git, as before.
@@ -168,13 +183,13 @@ func TestOrcaAgentWorktreeRemovedThroughOrca(t *testing.T) {
 	}
 	// an agent still in it
 	w.n.mu.Lock()
-	w.n.agents["live"] = host.Agent{Agent: "claude", Cwd: a.Path, AgentStatus: proto.StatusWorking}
+	seedLiveAgent(w.n, "live", host.Agent{Agent: "claude", Cwd: a.Path, AgentStatus: proto.StatusWorking})
 	w.n.mu.Unlock()
 	if _, err := w.n.worktreeRemove(ctx, "", a.Path, false, false); refusalCode(err) != "worktree_in_use" || len(removed) != 0 {
 		t.Fatalf("in use: %v", err)
 	}
 	w.n.mu.Lock()
-	delete(w.n.agents, "live")
+	deleteLiveAgent(w.n, "live")
 	w.n.mu.Unlock()
 
 	r, err := w.n.worktreeRemove(ctx, "", a.Path, false, false)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -28,12 +29,9 @@ const OpaqueLookupMax = 1024
 // node-side meter package.
 const OpaqueWindow = 14 * 24 * time.Hour
 
-// OpaqueEntry is one cached opaque-id lookup. A nil Paths is a cached miss;
-// otherwise Paths are the matches to revalidate on every call. Fields stay
-// unexported: the node root aliases this type for its historical map field and
-// reaches the decision through Lookup, so the library adds no exported record
-// shape.
-type OpaqueEntry struct {
+// opaqueEntry is one cached opaque-id lookup. A nil paths is a cached miss;
+// otherwise paths are the matches to revalidate on every call.
+type opaqueEntry struct {
 	homes string
 	home  string
 	stamp []int64
@@ -104,12 +102,11 @@ func WithOpaqueTTL(ttl time.Duration) OpaqueOption {
 // and the node restarted. This is a read lookup, not inventory: a hit must not
 // register the source, which would advertise old or archived conversations.
 //
-// The cache map is shared with the node root's historical oldCache field via a
-// type alias; mu serializes map access exactly as the node mutex did. All
-// fields are unexported so the package adds no exported record shape.
+// The hit/miss ledger is private to the lookup, serialized by its own mutex,
+// and bounded by directory stamps, a one-minute TTL and OpaqueLookupMax entries.
 type OpaqueLookup struct {
-	cache    map[string]OpaqueEntry
-	mu       sync.Locker
+	mu       sync.Mutex
+	cache    map[string]opaqueEntry
 	ttl      time.Duration
 	max      int
 	now      func() time.Time
@@ -122,12 +119,10 @@ type OpaqueLookup struct {
 	threadID OpaqueThreadID
 }
 
-// NewOpaqueLookup builds a resolver over the shared cache map. A nil cache is
-// initialized on first write; a nil locker makes the resolver single-goroutine.
-func NewOpaqueLookup(cache map[string]OpaqueEntry, mu sync.Locker, opts ...OpaqueOption) *OpaqueLookup {
+// NewOpaqueLookup builds a resolver with its own private mutex and ledger.
+func NewOpaqueLookup(opts ...OpaqueOption) *OpaqueLookup {
 	l := &OpaqueLookup{
-		cache: cache,
-		mu:    mu,
+		cache: map[string]opaqueEntry{},
 		ttl:   OpaqueLookupTTL,
 		max:   OpaqueLookupMax,
 		now:   time.Now,
@@ -153,18 +148,6 @@ func (l *OpaqueLookup) clock() time.Time {
 func (l *OpaqueLookup) log(format string, args ...any) {
 	if l.logf != nil {
 		l.logf(format, args...)
-	}
-}
-
-func (l *OpaqueLookup) lock() {
-	if l.mu != nil {
-		l.mu.Lock()
-	}
-}
-
-func (l *OpaqueLookup) unlock() {
-	if l.mu != nil {
-		l.mu.Unlock()
 	}
 }
 
@@ -230,13 +213,26 @@ func (l *OpaqueLookup) StampForHomes(homes []string) []int64 {
 	return stamp
 }
 
+var (
+	opaqueGlobEscapes        = strings.NewReplacer(`\`, `\\`, "[", `\[`, "*", `\*`, "?", `\?`)
+	opaqueWindowsGlobEscapes = strings.NewReplacer("[", "[[]", "*", "[*]", "?", "[?]")
+)
+
+func opaqueLiteralGlobPath(path string) string {
+	if runtime.GOOS == "windows" {
+		return opaqueWindowsGlobEscapes.Replace(path)
+	}
+	return opaqueGlobEscapes.Replace(path)
+}
+
 // ScanPatterns globs the two rollout patterns for one home and returns all
 // matches. It is the default scanner; the node wraps its index-backed probe.
 func (l *OpaqueLookup) ScanPatterns(home string) []string {
+	base := opaqueLiteralGlobPath(home)
 	var found []string
 	for _, pattern := range []string{
-		filepath.Join(home, "sessions", "*", "*", "*", "rollout-*.jsonl*"),
-		filepath.Join(home, "archived_sessions", "rollout-*.jsonl*"),
+		filepath.Join(base, "sessions", "*", "*", "*", "rollout-*.jsonl*"),
+		filepath.Join(base, "archived_sessions", "rollout-*.jsonl*"),
 	} {
 		p, err := l.glob(pattern)
 		if err != nil {
@@ -279,9 +275,6 @@ func (l *OpaqueLookup) newestFirst(paths []string) []string {
 // negative answer, for the same reason. The scanner reports per-home probe
 // failure; an unavailable home leaves no cached miss.
 func (l *OpaqueLookup) Resolve(id, legacy string, homes []string, scan OpaqueScanner, cacheEnabled bool) string {
-	if l.cache == nil {
-		l.cache = map[string]OpaqueEntry{}
-	}
 	key := OpaqueHomeKey(legacy, homes)
 	stamp := l.StampForHomes(homes)
 	if cacheEnabled {
@@ -326,10 +319,13 @@ func (l *OpaqueLookup) Cached(id, key string, stamp []int64, legacy string) (str
 }
 
 func (l *OpaqueLookup) cached(id, key string, stamp []int64, legacy string) (string, bool) {
-	l.lock()
+	l.mu.Lock()
 	m, ok := l.cache[id]
-	l.unlock()
-	if !ok || m.homes != key || l.clock().Sub(m.at) >= l.ttl || !slices.Equal(m.stamp, stamp) {
+	l.mu.Unlock()
+	if !ok || m.homes != key || !slices.Equal(m.stamp, stamp) {
+		return "", false
+	}
+	if age := l.clock().Sub(m.at); age < 0 || age >= l.ttl {
 		return "", false
 	}
 	if m.paths == nil {
@@ -348,15 +344,12 @@ func (l *OpaqueLookup) cached(id, key string, stamp []int64, legacy string) (str
 }
 
 func (l *OpaqueLookup) remember(id, key, home string, paths []string, stamp []int64) {
-	l.lock()
-	defer l.unlock()
-	if l.cache == nil {
-		l.cache = map[string]OpaqueEntry{}
-	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if len(l.cache) >= l.max {
 		clear(l.cache)
 	}
-	l.cache[id] = OpaqueEntry{
+	l.cache[id] = opaqueEntry{
 		homes: key,
 		home:  home,
 		paths: slices.Clone(paths),
@@ -389,7 +382,11 @@ func (l *OpaqueLookup) Match(home, legacy, id, path string) string {
 	if codexrewrite.RolloutID(real) != thread {
 		return ""
 	}
-	rel, err := filepath.Rel(home, real)
+	relHome := home
+	if resolvedHome, err := eval(home); err == nil {
+		relHome = resolvedHome
+	}
+	rel, err := filepath.Rel(relHome, real)
 	if err != nil {
 		l.log("codex transcript lookup: %v", err)
 		return ""

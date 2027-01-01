@@ -118,78 +118,628 @@ class DeploymentRollingCompatibilityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "||private-fixture-value")
 
-    def test_installed_former_node_identity_and_envfile_survive_install_restart_and_uninstall(self):
+    def test_installed_former_node_identity_and_envfile_migrate_cleanly_across_install_restart_and_uninstall(self):
         for system in ("Linux", "Darwin"):
-            with self.subTest(system=system), tempfile.TemporaryDirectory() as directory:
-                home = Path(directory)
-                state = home / "custom profile"
-                (state / "bin").mkdir(parents=True)
-                executable(state / "bin" / (FORMER + "d"), "#!/bin/sh\nexit 0\n")
-                (state / "hub.json").write_text('{"token":"unchanged-fixture"}')
-                commands = home / "commands"
-                commands.mkdir()
-                executable(commands / "uname", '#!/bin/sh\nprintf "%s\\n" "' + system + '"\n')
-                for command in ("systemctl", "launchctl", "loginctl"):
-                    executable(commands / command, '#!/bin/sh\nprintf "%s %s\\n" "' + command + '" "$*" >> "$HOME/calls"\nprintf "Linger=yes\\n"\n')
-                if system == "Linux":
-                    installed = home / ".config/systemd/user" / (FORMER + "d-node.service")
-                    installed.parent.mkdir(parents=True)
-                    envfile = home / "service.env"
-                    envfile.write_text(PREFIX + 'HOME="' + str(state) + '"\nAPI_KEY=private-fixture-value\n')
-                    original = '[Service]\nEnvironmentFile=' + str(envfile) + '\n'
-                    installed.write_text(original)
-                else:
-                    installed = home / "Library/LaunchAgents" / ("com." + FORMER + ".node.plist")
-                    installed.parent.mkdir(parents=True)
-                    installed.write_bytes(plistlib.dumps({"Label": "com." + FORMER + ".node",
-                        "EnvironmentVariables": {PREFIX + "HOME": str(state), "API_KEY": "private-fixture-value"}}))
-                env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"])
-                for action in ("install", "install", "restart-idle", "uninstall"):
-                    result = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/node-launchd.sh"), action],
-                                            env=env, capture_output=True, text=True, timeout=10)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertNotIn("private-fixture-value", result.stdout + result.stderr)
-                    if action == "install":
-                        if system == "Linux":
-                            self.assertEqual(installed.read_text(), original)
-                            self.assertIn('ExecStart=', (installed.with_name(installed.name + '.d') / '90-persona-compat.conf').read_text())
-                            self.assertIn("private-fixture-value", envfile.read_text())
-                        else:
-                            job = plistlib.loads(installed.read_bytes())
-                            self.assertEqual(job["EnvironmentVariables"]["API_KEY"], "private-fixture-value")
-                            self.assertEqual(job["EnvironmentVariables"]["PERSONA_HOME"], str(state))
-                self.assertFalse(installed.exists())
-                self.assertEqual((state / "hub.json").read_text(), '{"token":"unchanged-fixture"}')
-                self.assertNotIn("personad-node.service", (home / "calls").read_text())
-                self.assertNotIn("com.persona.node", (home / "calls").read_text())
+            for legacy_base in ((FORMER + "d-node", "personad-node") if system == "Linux" else ("com." + FORMER + ".node",)):
+                with self.subTest(system=system, legacy_base=legacy_base), tempfile.TemporaryDirectory() as directory:
+                    home = Path(directory)
+                    state = home / "custom profile"
+                    (state / "bin").mkdir(parents=True)
+                    executable(state / "bin/personad", "#!/bin/sh\nexit 0\n")
+                    os.symlink("personad", state / "bin" / (FORMER + "d"))
+                    (state / "hub.json").write_text('{"token":"unchanged-fixture"}')
+                    commands = home / "commands"
+                    commands.mkdir()
+                    executable(commands / "uname", '#!/bin/sh\nprintf "%s\\n" "' + system + '"\n')
+                    for command in ("systemctl", "launchctl", "loginctl"):
+                        executable(commands / command, '#!/bin/sh\nprintf "%s %s\\n" "' + command + '" "$*" >> "$HOME/calls"\nprintf "Linger=yes\\n"\n')
+                    if system == "Linux":
+                        legacy_file = home / ".config/systemd/user" / (legacy_base + ".service")
+                        canonical = home / ".config/systemd/user/persona-node.service"
+                        legacy_file.parent.mkdir(parents=True)
+                        sibling = legacy_file.with_name("persona-agy8-runtime.service")
+                        sibling.write_text("[Unit]\nAfter=" + legacy_base + ".service custom-" + legacy_base + ".service\n[Service]\nExecStart=/usr/bin/true\n")
+                        sibling.chmod(0o600)
+                        envfile = home / "service.env"
+                        envfile.write_text(PREFIX + 'HOME="' + str(state) + '"\nAPI_KEY=private-fixture-value\n')
+                        original = ('[Service]\n'
+                                    'ExecStart="' + str(state / 'bin' / (FORMER + 'd')) + '" node --attach\n'
+                                    'Environment="' + PREFIX + 'HOME=' + str(state) + '"\n'
+                                    'EnvironmentFile=' + str(envfile) + '\n')
+                        legacy_file.write_text(original)
+                        legacy_file.chmod(0o600)
+                        dropins = legacy_file.with_name(legacy_file.name + ".d")
+                        dropins.mkdir()
+                        (dropins / "90-persona-protect.conf").write_text("[Service]\nOOMScoreAdjust=100\n")
+                    else:
+                        legacy_file = home / "Library/LaunchAgents" / (legacy_base + ".plist")
+                        canonical = home / "Library/LaunchAgents/com.persona.node.plist"
+                        legacy_file.parent.mkdir(parents=True)
+                        legacy_file.write_bytes(plistlib.dumps({"Label": legacy_base,
+                            "EnvironmentVariables": {PREFIX + "HOME": str(state), "API_KEY": "private-fixture-value"}}))
+                    env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"])
+                    for action in ("install", "install", "restart-idle", "uninstall"):
+                        result = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/node-launchd.sh"), action],
+                                                env=env, capture_output=True, text=True, timeout=10)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertNotIn("private-fixture-value", result.stdout + result.stderr)
+                        if action == "install":
+                            if system == "Linux":
+                                canonical_text = canonical.read_text()
+                                self.assertIn('EnvironmentFile=' + str(envfile), canonical_text)
+                                self.assertIn('PERSONA_HOME=' + str(state), canonical_text)
+                                self.assertIn('/bin/personad', canonical_text)
+                                self.assertNotIn(PREFIX + 'HOME', canonical_text)
+                                self.assertNotIn('/bin/' + FORMER + 'd', canonical_text)
+                                self.assertEqual(canonical.stat().st_mode & 0o777, 0o600)
+                                self.assertFalse(os.path.lexists(legacy_file))
+                                self.assertFalse(os.path.lexists(legacy_file.with_name(legacy_file.name + ".d")))
+                                self.assertIn("After=persona-node.service custom-" + legacy_base + ".service", sibling.read_text())
+                                self.assertEqual(sibling.stat().st_mode & 0o777, 0o600)
+                                compat_dropin = (canonical.with_name(canonical.name + '.d') / '90-persona-compat.conf').read_text()
+                                self.assertIn('ExecStart=', compat_dropin)
+                                self.assertIn(str(state / 'bin/personad'), compat_dropin)
+                                self.assertIn('MemoryLow=512M', compat_dropin)
+                                self.assertNotIn(PREFIX + 'HOME', compat_dropin)
+                                self.assertNotIn('[Unit]', compat_dropin)
+                                self.assertNotIn('[Install]', compat_dropin)
+                                self.assertIn('OOMScoreAdjust=100', (canonical.with_name(canonical.name + '.d') / '90-persona-protect.conf').read_text())
+                                self.assertIn("private-fixture-value", envfile.read_text())
+                            else:
+                                self.assertFalse(legacy_file.exists())
+                                job = plistlib.loads(canonical.read_bytes())
+                                self.assertEqual(job["Label"], "com.persona.node")
+                                self.assertEqual(job["EnvironmentVariables"]["API_KEY"], "private-fixture-value")
+                                self.assertEqual(job["EnvironmentVariables"]["PERSONA_HOME"], str(state))
+                                self.assertNotIn(PREFIX + "HOME", job["EnvironmentVariables"])
+                    self.assertFalse(canonical.exists())
+                    self.assertFalse(os.path.lexists(legacy_file))
+                    self.assertEqual((state / "hub.json").read_text(), '{"token":"unchanged-fixture"}')
+                    calls = (home / "calls").read_text()
+                    if system == "Linux":
+                        self.assertIn("disable --now " + legacy_base + ".service", calls)
+                        self.assertIn("enable --now persona-node.service", calls)
+                        self.assertIn("kill -s HUP --kill-who=main persona-node.service", calls)
+                    else:
+                        self.assertIn("bootout gui/", calls)
+                        self.assertIn("com.persona.node.plist", calls)
 
-    def test_former_hub_socket_and_envfile_are_reused_not_recreated(self):
+    def test_former_hub_socket_dropins_and_envfile_migrate_to_canonical_personad(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             state = home / "hub profile"
             (state / "bin").mkdir(parents=True)
-            executable(state / "bin" / (FORMER + "d"), "#!/bin/sh\nexit 3\n")
+            executable(state / "bin/personad", "#!/bin/sh\nexit 3\n")
+            os.symlink("personad", state / "bin" / (FORMER + "d"))
             (state / "hub.json").write_text('{"listen":":18660"}')
             unit = home / ".config/systemd/user" / (FORMER + "d.service")
             unit.parent.mkdir(parents=True)
+            sibling = unit.with_name("persona-companion.service")
+            sibling.write_text("[Unit]\nAfter=" + FORMER + "d.service\nWants=" + FORMER + "d.socket\n[Service]\nExecStart=/usr/bin/true\n")
             file = home / "root.env"
             file.write_text(PREFIX + 'HOME="' + str(state) + '"\nSECRET=private-fixture-value\n')
-            original = '[Service]\nEnvironmentFile=' + str(file) + '\nEnvironment="' + PREFIX + 'HUB_EDGE=0"\n'
+            original = ('[Unit]\nAfter=' + FORMER + 'd.socket\n'
+                        '[Service]\n'
+                        'ExecStart="' + str(state / 'bin' / (FORMER + 'd')) + '" hub\n'
+                        'EnvironmentFile=' + str(file) + '\n'
+                        'Environment="' + PREFIX + 'HOME=' + str(state) + '"\n'
+                        'Environment="' + PREFIX + 'HUB_EDGE=0"\n')
+            unit.write_text(original)
+            unit.chmod(0o600)
+            unit.with_suffix('.socket').write_text('[Socket]\nListenStream=18660\nService=' + FORMER + 'd.service\n')
+            dropin_dir = unit.with_name(unit.name + '.d')
+            dropin_dir.mkdir()
+            (dropin_dir / '80-egress-proxy.conf').write_text('[Unit]\nAfter=' + FORMER + 'd.socket\n[Service]\nEnvironment=HTTP_PROXY=http://127.0.0.1:8080\n')
+            commands = home / "commands"
+            commands.mkdir()
+            executable(commands / "systemctl", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\nexit 0\n')
+            env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"])
+            result = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/hub-systemd.sh")],
+                                    env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            canonical_svc = unit.with_name('personad.service')
+            canonical_sock = unit.with_name('personad.socket')
+            self.assertTrue(canonical_svc.is_file())
+            self.assertTrue(canonical_sock.is_file())
+            # No legacy symlinks remain so older lexists-based tools (e.g. un-updated persona_identity.py) never report a conflict.
+            self.assertFalse(os.path.lexists(unit))
+            self.assertFalse(os.path.lexists(unit.with_suffix('.socket')))
+            self.assertFalse(os.path.lexists(dropin_dir))
+            self.assertIn('After=personad.service', sibling.read_text())
+            self.assertIn('Wants=personad.socket', sibling.read_text())
+            canonical_svc_text = canonical_svc.read_text()
+            self.assertIn('After=personad.socket', canonical_svc_text)
+            self.assertIn('EnvironmentFile=' + str(file), canonical_svc_text)
+            self.assertIn('PERSONA_HOME=' + str(state), canonical_svc_text)
+            self.assertIn('PERSONA_HUB_EDGE=0', canonical_svc_text)
+            self.assertIn('/bin/personad', canonical_svc_text)
+            self.assertNotIn(PREFIX + 'HOME', canonical_svc_text)
+            self.assertNotIn(PREFIX + 'HUB_EDGE', canonical_svc_text)
+            self.assertNotIn('/bin/' + FORMER + 'd', canonical_svc_text)
+            self.assertEqual(canonical_svc.stat().st_mode & 0o777, 0o600)
+            proxy_dropin = (canonical_svc.with_name(canonical_svc.name + '.d') / '80-egress-proxy.conf').read_text()
+            self.assertIn('HTTP_PROXY=http://127.0.0.1:8080', proxy_dropin)
+            self.assertIn('After=personad.socket', proxy_dropin)
+            compat_dropin = (canonical_svc.with_name(canonical_svc.name + '.d') / '90-persona-compat.conf').read_text()
+            self.assertIn('PERSONA_HUB_EDGE=0', compat_dropin)
+            self.assertIn(str(state / 'bin/personad'), compat_dropin)
+            self.assertNotIn(PREFIX + 'HOME', compat_dropin)
+            self.assertIn('Service=personad.service', canonical_sock.read_text())
+            self.assertNotIn('private-fixture-value', result.stdout + result.stderr)
+            calls = (home / 'calls').read_text()
+            self.assertIn('disable --now ' + FORMER + 'd.socket ' + FORMER + 'd.service', calls)
+            self.assertIn('start personad.socket', calls)
+            self.assertIn('start personad.service', calls)
+            # Re-running hub-systemd.sh is idempotent (no conflict with compatibility alias symlinks).
+            second = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/hub-systemd.sh")],
+                                    env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(second.returncode, 0, second.stderr)
+
+    def test_hub_migration_rolls_back_when_canonical_start_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            state = home / "hub profile"
+            (state / "bin").mkdir(parents=True)
+            executable(state / "bin/personad", "#!/bin/sh\nexit 3\n")
+            (state / "hub.json").write_text('{"listen":":18660"}')
+            unit = home / ".config/systemd/user" / (FORMER + "d.service")
+            unit.parent.mkdir(parents=True)
+            original = '[Service]\nEnvironment="' + PREFIX + 'HOME=' + str(state) + '"\nExecStart="' + str(state / 'bin/personad') + '" hub\n'
             unit.write_text(original)
             unit.with_suffix('.socket').write_text('[Socket]\nListenStream=18660\nService=' + FORMER + 'd.service\n')
             commands = home / "commands"
             commands.mkdir()
-            executable(commands / "systemctl", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\nexit 0\n')
+            executable(commands / "systemctl",
+                       '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\n'
+                       'case "$*" in *"start personad.service"*) exit 1;; esac\nexit 0\n')
+            env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"])
             result = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/hub-systemd.sh")],
-                                    env=environment(home, PATH=str(commands) + ":" + os.environ["PATH"]),
-                                    capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(unit.read_text(), original)
+                                    env=env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
             self.assertFalse(unit.with_name('personad.service').exists())
-            self.assertFalse(unit.with_name('personad.socket').exists())
-            self.assertIn('Service=' + FORMER + 'd.service', unit.with_suffix('.socket').read_text())
-            self.assertNotIn('private-fixture-value', result.stdout + result.stderr)
-            self.assertNotIn('personad.socket', (home / 'calls').read_text())
+            self.assertEqual(unit.read_text(), original)
+            self.assertIn('start ' + FORMER + 'd.service', (home / 'calls').read_text())
+
+    def test_node_migration_rolls_back_when_canonical_enable_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            state = home / "node profile"
+            (state / "bin").mkdir(parents=True)
+            executable(state / "bin/personad", "#!/bin/sh\nexit 0\n")
+            unit = home / ".config/systemd/user" / (FORMER + "d-node.service")
+            unit.parent.mkdir(parents=True)
+            original = '[Service]\nEnvironment="' + PREFIX + 'HOME=' + str(state) + '"\n'
+            unit.write_text(original)
+            commands = home / "commands"
+            commands.mkdir()
+            executable(commands / "uname", '#!/bin/sh\necho Linux\n')
+            executable(commands / "systemctl",
+                       '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\n'
+                       'case "$*" in *"enable --now persona-node.service"*) exit 1;; esac\nexit 0\n')
+            env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"])
+            result = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/node-launchd.sh"), "install"],
+                                    env=env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(unit.with_name('persona-node.service').exists())
+            self.assertEqual(unit.read_text(), original)
+            self.assertIn('enable --now ' + FORMER + 'd-node.service', (home / 'calls').read_text())
+
+    def test_hub_migration_preserves_split_hub_dropin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            state = home / "split hub profile"
+            (state / "bin").mkdir(parents=True)
+            executable(state / "bin/personad", "#!/bin/sh\nexit 3\n")
+            executable(state / "bin/persona-hub", "#!/bin/sh\nexit 3\n")
+            (state / "hub.json").write_text('{"listen":":18660"}')
+            unit = home / ".config/systemd/user" / (FORMER + "d.service")
+            unit.parent.mkdir(parents=True)
+            unit.write_text('[Unit]\nAfter=' + FORMER + 'd.socket\n[Service]\nEnvironment="' + PREFIX + 'HOME=' + str(state) + '"\nExecStart="' + str(state / 'bin' / (FORMER + 'd')) + '" hub\n')
+            unit.with_suffix('.socket').write_text('[Socket]\nListenStream=18660\nService=' + FORMER + 'd.service\n')
+            dropin_dir = unit.with_name(unit.name + '.d')
+            dropin_dir.mkdir()
+            (dropin_dir / '90-hub-only-binary.conf').write_text('[Service]\nExecStart=\nExecStart="' + str(state / 'bin/persona-hub') + '" run\n')
+            commands = home / "commands"
+            commands.mkdir()
+            executable(commands / "systemctl", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\nexit 0\n')
+            env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"])
+            result = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/hub-systemd.sh")],
+                                    env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            canonical_svc = unit.with_name('personad.service')
+            split_dropin = (canonical_svc.with_name(canonical_svc.name + '.d') / '90-hub-only-binary.conf').read_text()
+            self.assertIn(str(state / 'bin/persona-hub'), split_dropin)
+            compat_dropin = (canonical_svc.with_name(canonical_svc.name + '.d') / '90-persona-compat.conf').read_text()
+            self.assertIn('"' + str(state / 'bin/persona-hub') + '" run', compat_dropin)
+            # unit_program agrees the migrated unit runs persona-hub.
+            prog = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/hub-systemd.sh"), "--unit-program", str(canonical_svc)],
+                                  env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(prog.returncode, 0, prog.stderr)
+            self.assertEqual(prog.stdout.strip(), os.path.realpath(str(state / 'bin/persona-hub')))
+
+    def test_node_restart_and_restart_idle_migrate_legacy_service_safely(self):
+        for system in ("Linux", "Darwin"):
+            for mode in ("restart", "restart-idle-inactive", "restart-idle-active"):
+                with self.subTest(system=system, mode=mode), tempfile.TemporaryDirectory() as directory:
+                    home = Path(directory)
+                    state = home / ".persona"
+                    (state / "bin").mkdir(parents=True)
+                    executable(state / "bin/personad", "#!/bin/sh\nexit 0\n")
+                    commands = home / "commands"
+                    commands.mkdir()
+                    executable(commands / "uname", '#!/bin/sh\nprintf "%s\\n" "' + system + '"\n')
+                    executable(commands / "loginctl", '#!/bin/sh\nprintf "Linger=yes\\n"\n')
+                    active = mode == "restart-idle-active"
+                    if system == "Linux":
+                        legacy_file = home / ".config/systemd/user" / (FORMER + "d-node.service")
+                        canonical = home / ".config/systemd/user/persona-node.service"
+                        legacy_file.parent.mkdir(parents=True)
+                        legacy_file.write_text('[Service]\nEnvironment="' + PREFIX + 'HOME=' + str(state) + '"\n')
+                        executable(commands / "systemctl",
+                                   '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\n'
+                                   'case "$*" in *"is-active"*) exit ' + ('0' if active else '3') + ';; esac\nexit 0\n')
+                    else:
+                        legacy_file = home / "Library/LaunchAgents" / ("com." + FORMER + ".node.plist")
+                        canonical = home / "Library/LaunchAgents/com.persona.node.plist"
+                        legacy_file.parent.mkdir(parents=True)
+                        legacy_file.write_bytes(plistlib.dumps({"Label": "com." + FORMER + ".node",
+                            "EnvironmentVariables": {PREFIX + "HOME": str(state)}}))
+                        executable(commands / "launchctl",
+                                   '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\n'
+                                   'case "$*" in *"print "*) exit ' + ('0' if active else '1') + ';; esac\nexit 0\n')
+                    action = "restart" if mode == "restart" else "restart-idle"
+                    env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"])
+                    result = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/node-launchd.sh"), action],
+                                            env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    calls = (home / "calls").read_text()
+                    if active:
+                        # Active legacy service stays on SIGHUP hot-reload and warns about migration.
+                        self.assertTrue(legacy_file.exists())
+                        self.assertFalse(canonical.exists())
+                        self.assertIn("restarts once no conversation is busy", result.stdout)
+                        self.assertIn("node-launchd.sh restart", result.stderr)
+                        if system == "Linux":
+                            self.assertIn("kill -s HUP --kill-who=main " + FORMER + "d-node.service", calls)
+                        else:
+                            self.assertIn("kill SIGHUP gui/", calls)
+                    else:
+                        # restart or inactive restart-idle automatically migrates to the canonical service name.
+                        self.assertTrue(canonical.exists())
+                        self.assertFalse(os.path.lexists(legacy_file))
+                        self.assertIn("migrated", result.stdout)
+
+    def test_install_sh_hub_upgraded_hints_setup_for_legacy_hub_service(self):
+        for legacy_present in (True, False):
+            with self.subTest(legacy_present=legacy_present), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                state = home / ".persona"
+                state.mkdir(parents=True)
+                (state / "hub.json").write_text('{"token":"fixture-token","database_url":"postgres://fixture@localhost/db"}\n')
+                if legacy_present:
+                    unit = home / ".config/systemd/user" / (FORMER + "d.service")
+                    unit.parent.mkdir(parents=True)
+                    unit.write_text('[Service]\nEnvironment="' + PREFIX + 'HOME=' + str(state) + '"\n')
+                result = PersonaInstallTests().run_install(home, system='Linux', extra={'PERSONA_ROLE': ''})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if legacy_present:
+                    self.assertIn('hub setup', result.stdout)
+                    self.assertNotIn('systemctl --user restart personad', result.stdout)
+                else:
+                    self.assertIn('systemctl --user restart personad', result.stdout)
+
+    def test_already_migrated_hub_and_node_self_heal_residual_alias_symlinks_and_legacy_body(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            state = home / "selfheal profile"
+            (state / "bin").mkdir(parents=True)
+            executable(state / "bin/personad", "#!/bin/sh\nexit 3\n")
+            (state / "hub.json").write_text('{"listen":":18660"}')
+            unit_dir = home / ".config/systemd/user"
+            unit_dir.mkdir(parents=True)
+
+            # Simulate a host already migrated by an earlier migrator: canonical personad.service + personad.socket
+            # exist, but legacy alias symlinks remain and the unit body still holds duplicate former HOME env + binary path.
+            hub_svc = unit_dir / "personad.service"
+            hub_sock = unit_dir / "personad.socket"
+            old_hub_svc = unit_dir / (FORMER + "d.service")
+            old_hub_sock = unit_dir / (FORMER + "d.socket")
+            hub_envfile = home / "hub.env"
+            hub_envfile.write_text('SECRET=keep-me\n')
+            hub_svc.write_text(
+                '[Unit]\nAfter=' + FORMER + 'd.socket\n'
+                '[Service]\n'
+                'ExecStart="' + str(state / 'bin' / (FORMER + 'd')) + '" hub\n'
+                'Environment="PERSONA_HOME=' + str(state) + '"\n'
+                'Environment="' + PREFIX + 'HOME=' + str(state) + '"\n'
+                'Environment="' + PREFIX + 'HUB_EDGE=0"\n'
+                'EnvironmentFile=' + str(hub_envfile) + '\n'
+                'Environment=CUSTOM_HUB_VAR=keep\n'
+            )
+            hub_svc.chmod(0o600)
+            hub_sock.write_text('[Socket]\nListenStream=18660\nService=personad.service\n')
+            old_hub_svc.symlink_to('personad.service')
+            old_hub_sock.symlink_to('personad.socket')
+            hub_sibling = unit_dir / "persona-companion.service"
+            hub_sibling.write_text('[Unit]\nAfter=' + FORMER + 'd.service\nWants=' + FORMER + 'd.socket\n[Service]\nExecStart=/usr/bin/true\n')
+            hub_sibling.chmod(0o600)
+
+            # Likewise for persona-node.service with residual legacy alias symlink and dirty body.
+            node_svc = unit_dir / "persona-node.service"
+            old_node_svc = unit_dir / (FORMER + "d-node.service")
+            node_svc.write_text(
+                '[Service]\n'
+                'ExecStart="' + str(state / 'bin' / (FORMER + 'd')) + '" node --attach\n'
+                'Environment="PERSONA_HOME=' + str(state) + '"\n'
+                'Environment="' + PREFIX + 'HOME=' + str(state) + '"\n'
+                'Environment=CUSTOM_NODE_VAR=keep\n'
+            )
+            node_svc.chmod(0o600)
+            old_node_svc.symlink_to('persona-node.service')
+            node_sibling = unit_dir / "persona-agy8-runtime.service"
+            node_sibling.write_text('[Unit]\nAfter=' + FORMER + 'd-node.service\n[Service]\nExecStart=/usr/bin/true\n')
+            node_sibling.chmod(0o600)
+
+            commands = home / "commands"
+            commands.mkdir()
+            executable(commands / "uname", '#!/bin/sh\necho Linux\n')
+            executable(commands / "systemctl", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\nexit 0\n')
+            executable(commands / "loginctl", '#!/bin/sh\nprintf "Linger=yes\\n"\n')
+            env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"])
+
+            # Regular hub-systemd.sh deploy run self-heals hub symlinks, sibling deps, and residual unit body.
+            hub_res = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/hub-systemd.sh")],
+                                     env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(hub_res.returncode, 0, hub_res.stderr)
+            self.assertFalse(os.path.lexists(old_hub_svc))
+            self.assertFalse(os.path.lexists(old_hub_sock))
+            self.assertIn('After=personad.service', hub_sibling.read_text())
+            self.assertIn('Wants=personad.socket', hub_sibling.read_text())
+            self.assertEqual(hub_sibling.stat().st_mode & 0o777, 0o600)
+            hub_text = hub_svc.read_text()
+            self.assertNotIn(PREFIX + 'HOME', hub_text)
+            self.assertNotIn(PREFIX + 'HUB_EDGE', hub_text)
+            self.assertNotIn('/bin/' + FORMER + 'd', hub_text)
+            self.assertEqual(hub_text.count('PERSONA_HOME='), 1)
+            self.assertIn('PERSONA_HUB_EDGE=0', hub_text)
+            self.assertIn('/bin/personad', hub_text)
+            self.assertIn('EnvironmentFile=' + str(hub_envfile), hub_text)
+            self.assertIn('CUSTOM_HUB_VAR=keep', hub_text)
+            self.assertEqual(hub_svc.stat().st_mode & 0o777, 0o600)
+
+            # Regular node-launchd.sh restart-idle (used by deploy.sh) self-heals node symlink, sibling deps, and residual body.
+            node_res = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/node-launchd.sh"), "restart-idle"],
+                                      env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(node_res.returncode, 0, node_res.stderr)
+            self.assertFalse(os.path.lexists(old_node_svc))
+            self.assertIn('After=persona-node.service', node_sibling.read_text())
+            self.assertEqual(node_sibling.stat().st_mode & 0o777, 0o600)
+            node_text = node_svc.read_text()
+            self.assertNotIn(PREFIX + 'HOME', node_text)
+            self.assertNotIn('/bin/' + FORMER + 'd', node_text)
+            self.assertEqual(node_text.count('PERSONA_HOME='), 1)
+            self.assertIn('/bin/personad', node_text)
+            self.assertIn('CUSTOM_NODE_VAR=keep', node_text)
+            self.assertEqual(node_svc.stat().st_mode & 0o777, 0o600)
+
+    def test_hub_self_heal_skips_symlink_unit_and_dropin_targets_without_chmod(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            state = home / "symlink profile"
+            (state / "bin").mkdir(parents=True)
+            executable(state / "bin/personad", "#!/bin/sh\nexit 3\n")
+            (state / "hub.json").write_text('{"listen":":18660"}')
+            unit_dir = home / ".config/systemd/user"
+            unit_dir.mkdir(parents=True)
+
+            # External files pointed to by symlinks in unit_dir and unit_dir/personad.service.d/ must never
+            # be modified or have their permissions widened to 0777.
+            ext_unit = home / "external-hub.service"
+            ext_unit_text = '[Service]\nEnvironment="' + PREFIX + 'HOME=' + str(state) + '"\nExecStart="' + str(state / 'bin' / (FORMER + 'd')) + '" hub\n'
+            ext_unit.write_text(ext_unit_text)
+            ext_unit.chmod(0o600)
+            (unit_dir / "personad.service").symlink_to(ext_unit)
+            (unit_dir / "personad.socket").write_text('[Socket]\nListenStream=18660\nService=personad.service\n')
+
+            dropin_dir = unit_dir / "personad.service.d"
+            dropin_dir.mkdir()
+            ext_dropin = home / "external-dropin.conf"
+            ext_dropin_text = '[Service]\nEnvironment="' + PREFIX + 'HUB_EDGE=0"\n'
+            ext_dropin.write_text(ext_dropin_text)
+            ext_dropin.chmod(0o600)
+            (dropin_dir / "80-linked.conf").symlink_to(ext_dropin)
+
+            commands = home / "commands"
+            commands.mkdir()
+            executable(commands / "systemctl", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\nexit 0\n')
+            env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"])
+            res = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/hub-systemd.sh")],
+                                 env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(ext_unit.read_text(), ext_unit_text)
+            self.assertEqual(ext_unit.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(ext_dropin.read_text(), ext_dropin_text)
+            self.assertEqual(ext_dropin.stat().st_mode & 0o777, 0o600)
+
+    def test_hub_symlink_compat_dropin_dangling_unit_and_symlink_dropin_dir(self):
+        # 1) A symlinked 90-persona-compat.conf is atomically replaced with a regular file so the deploy takes effect
+        #    while the external target remains untouched (neither content nor mode changed).
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            state = home / "symlink compat"
+            (state / "bin").mkdir(parents=True)
+            executable(state / "bin/personad", "#!/bin/sh\nexit 3\n")
+            (state / "hub.json").write_text('{"listen":":18660"}')
+            unit_dir = home / ".config/systemd/user"
+            unit_dir.mkdir(parents=True)
+            envfile = home / "custom.env"
+            envfile.write_text('FOO=bar\n')
+            (unit_dir / "personad.service").write_text('[Service]\nEnvironmentFile=' + str(envfile) + '\n')
+            (unit_dir / "personad.socket").write_text('[Socket]\nListenStream=18660\nService=personad.service\n')
+            dropin_dir = unit_dir / "personad.service.d"
+            dropin_dir.mkdir()
+            ext_compat = home / "external-compat.conf"
+            ext_compat_text = '[Service]\nExecStart=\nExecStart="/old/personad" hub\n'
+            ext_compat.write_text(ext_compat_text)
+            ext_compat.chmod(0o600)
+            compat_path = dropin_dir / "90-persona-compat.conf"
+            compat_path.symlink_to(ext_compat)
+            commands = home / "commands"
+            commands.mkdir()
+            executable(commands / "systemctl", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\nexit 0\n')
+            env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"], PERSONA_HOME=str(state))
+            res = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/hub-systemd.sh")],
+                                 env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(compat_path.is_symlink())
+            self.assertIn('"' + str(state / 'bin/personad') + '" hub', compat_path.read_text())
+            self.assertEqual(ext_compat.read_text(), ext_compat_text)
+            self.assertEqual(ext_compat.stat().st_mode & 0o777, 0o600)
+
+        # 2) A dangling personad.service symlink is atomically replaced with a regular canonical unit file.
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            state = home / "dangling unit"
+            (state / "bin").mkdir(parents=True)
+            executable(state / "bin/personad", "#!/bin/sh\nexit 3\n")
+            (state / "hub.json").write_text('{"listen":":18660"}')
+            unit_dir = home / ".config/systemd/user"
+            unit_dir.mkdir(parents=True)
+            missing_target = home / "nonexistent.service"
+            svc = unit_dir / "personad.service"
+            svc.symlink_to(missing_target)
+            commands = home / "commands"
+            commands.mkdir()
+            executable(commands / "systemctl", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\nexit 0\n')
+            env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"], PERSONA_HOME=str(state))
+            res = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/hub-systemd.sh")],
+                                 env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(svc.is_symlink())
+            self.assertTrue(svc.is_file())
+            self.assertIn('"' + str(state / 'bin/personad') + '" hub', svc.read_text())
+            self.assertFalse(missing_target.exists())
+
+        # 3) A symlinked personad.service.d/ fails closed rather than writing 90-persona-compat.conf into an external dir.
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            state = home / "symlink dir"
+            (state / "bin").mkdir(parents=True)
+            executable(state / "bin/personad", "#!/bin/sh\nexit 3\n")
+            (state / "hub.json").write_text('{"listen":":18660"}')
+            unit_dir = home / ".config/systemd/user"
+            unit_dir.mkdir(parents=True)
+            (unit_dir / "personad.service").write_text('[Service]\nEnvironment=CUSTOM=1\n')
+            ext_dir = home / "external.d"
+            ext_dir.mkdir()
+            ext_compat = ext_dir / "90-persona-compat.conf"
+            ext_compat.write_text('[Service]\nExecStart=/old/personad hub\n')
+            ext_compat.chmod(0o600)
+            (unit_dir / "personad.service.d").symlink_to(ext_dir)
+            commands = home / "commands"
+            commands.mkdir()
+            executable(commands / "systemctl", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\nexit 0\n')
+            env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"], PERSONA_HOME=str(state))
+            res = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/hub-systemd.sh")],
+                                 env=env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("symlink", res.stderr)
+            self.assertEqual(ext_compat.read_text(), '[Service]\nExecStart=/old/personad hub\n')
+            self.assertEqual(ext_compat.stat().st_mode & 0o777, 0o600)
+
+    def test_hub_self_heals_dropins_and_compat_conf_even_when_main_unit_is_already_canonical(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            state = home / "clean main unit"
+            (state / "bin").mkdir(parents=True)
+            executable(state / "bin/personad", "#!/bin/sh\nexit 0\n")
+            (state / "hub.json").write_text('{"listen":":18660"}')
+            commands = home / "commands"
+            commands.mkdir()
+            executable(commands / "systemctl", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\nexit 0\n')
+            env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"], PERSONA_HOME=str(state))
+
+            # First deploy creates the exact canonical personad.service (with PERSONA_HUB_EDGE=0 so adding
+            # a drop-in with HUB_EDGE=0 leaves the main unit text completely unchanged on the second run).
+            first = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/hub-systemd.sh")],
+                                   env=dict(env, PERSONA_HUB_EDGE="0"), capture_output=True, text=True, timeout=10)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            main_unit = home / ".config/systemd/user/personad.service"
+            main_before = main_unit.read_text()
+            (home / "calls").unlink()
+
+            # Plant dirty custom drop-in and stale 90-persona-compat.conf while main unit stays byte-identical.
+            dropin_dir = home / ".config/systemd/user/personad.service.d"
+            dropin_dir.mkdir(parents=True, exist_ok=True)
+            custom = dropin_dir / "80-proxy.conf"
+            custom.write_text('[Unit]\nAfter=' + FORMER + 'd.socket\n[Service]\nEnvironment="' + PREFIX + 'HUB_EDGE=0"\nEnvironment=HTTP_PROXY=http://127.0.0.1:8080\n')
+            custom.chmod(0o600)
+            stale_compat = dropin_dir / "90-persona-compat.conf"
+            stale_compat.write_text('[Service]\nExecStart=\nExecStart="' + str(state / 'bin' / (FORMER + 'd')) + '" hub\nEnvironment="' + PREFIX + 'HOME=' + str(state) + '"\n')
+            stale_compat.chmod(0o600)
+
+            second = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/hub-systemd.sh")],
+                                    env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(main_unit.read_text(), main_before)
+            custom_text = custom.read_text()
+            self.assertNotIn(PREFIX + 'HUB_EDGE', custom_text)
+            self.assertIn('PERSONA_HUB_EDGE=0', custom_text)
+            self.assertIn('After=personad.socket', custom_text)
+            self.assertIn('HTTP_PROXY=http://127.0.0.1:8080', custom_text)
+            self.assertEqual(custom.stat().st_mode & 0o777, 0o600)
+            compat_text = stale_compat.read_text()
+            self.assertNotIn(PREFIX + 'HOME', compat_text)
+            self.assertNotIn('/bin/' + FORMER + 'd', compat_text)
+            self.assertIn('"' + str(state / 'bin/personad') + '" hub', compat_text)
+            self.assertEqual(stale_compat.stat().st_mode & 0o777, 0o600)
+            calls = (home / "calls").read_text()
+            self.assertIn('--user daemon-reload', calls)
+            self.assertIn('--user restart personad', calls)
+
+    def test_node_restart_and_restart_idle_scrub_legacy_compat_dropin(self):
+        for action in ("restart", "restart-idle"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                state = home / ".persona"
+                (state / "bin").mkdir(parents=True)
+                executable(state / "bin/personad", "#!/bin/sh\nexit 0\n")
+                unit_dir = home / ".config/systemd/user"
+                unit_dir.mkdir(parents=True)
+                node_svc = unit_dir / "persona-node.service"
+                node_svc.write_text('[Service]\nEnvironment="PERSONA_HOME=' + str(state) + '"\n')
+                dropin_dir = unit_dir / "persona-node.service.d"
+                dropin_dir.mkdir()
+                compat_conf = dropin_dir / "90-persona-compat.conf"
+                compat_conf.write_text(
+                    '[Service]\nExecStart=\n'
+                    'ExecStart="' + str(state / 'bin' / (FORMER + 'd')) + '" node --attach\n'
+                    'Environment="' + PREFIX + 'HOME=' + str(state) + '"\n'
+                )
+                compat_conf.chmod(0o600)
+                commands = home / "commands"
+                commands.mkdir()
+                executable(commands / "uname", '#!/bin/sh\necho Linux\n')
+                executable(commands / "systemctl", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/calls"\nexit 0\n')
+                env = environment(home, PATH=str(commands) + ":" + os.environ["PATH"])
+                res = subprocess.run([host_bash.bash(), str(ROOT / "scripts/deploy/node-launchd.sh"), action],
+                                     env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                updated = compat_conf.read_text()
+                self.assertNotIn(PREFIX + 'HOME', updated)
+                self.assertNotIn('/bin/' + FORMER + 'd', updated)
+                self.assertIn('/bin/personad', updated)
+                self.assertIn('PERSONA_HOME=' + str(state), updated)
+                self.assertEqual(compat_conf.stat().st_mode & 0o777, 0o600)
+                calls = (home / "calls").read_text().splitlines()
+                reload_idx = next((i for i, c in enumerate(calls) if 'daemon-reload' in c), -1)
+                self.assertGreaterEqual(reload_idx, 0, calls)
+                if action == "restart":
+                    restart_idx = next((i for i, c in enumerate(calls) if 'restart persona-node.service' in c), -1)
+                    self.assertGreater(restart_idx, reload_idx, calls)
+                else:
+                    hup_idx = next((i for i, c in enumerate(calls) if 'kill -s HUP' in c), -1)
+                    self.assertGreater(hup_idx, reload_idx, calls)
 
     def test_rendered_installer_carries_credential_free_service_resolver(self):
         with tempfile.TemporaryDirectory() as directory:

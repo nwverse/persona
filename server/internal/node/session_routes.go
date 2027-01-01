@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
@@ -74,11 +76,11 @@ func terminalAgentRoute(a host.Agent) proto.SessionRoute {
 	}
 }
 
-func remoteThreadLastActive(t remoteThread) time.Time {
-	if !t.lastDelta.IsZero() {
-		return t.lastDelta.UTC()
+func remoteThreadLastActive(t codexdaemon.Thread) time.Time {
+	if !t.LastDelta().IsZero() {
+		return t.LastDelta().UTC()
 	}
-	return utcOrZero(t.created)
+	return utcOrZero(t.Created())
 }
 
 // collectSessionRoutes snapshots all Persona-side route candidates without holding more than one lock at a time.
@@ -86,46 +88,36 @@ func (n *Node) collectSessionRoutes(agents map[string]host.Agent) *sessionRouteI
 	idx := &sessionRouteIndex{}
 
 	// 1. Codex public ID ↔ (home, thread) map and connected ready app-server instances (codex_remote.go).
-	if n.codices != nil {
-		n.codices.mu.Lock()
-		if len(n.codices.threads) > 0 {
-			idx.sessionHomeThread = make(map[string]codexHomeThread, len(n.codices.threads))
-			idx.homeThreadSession = make(map[codexHomeThread]string, len(n.codices.threads))
-			for id, src := range n.codices.threads {
-				ht := codexHomeThread{home: src.home, thread: src.thread}
+	if n.codexPool != nil {
+		sources, remotes := n.codexPool.RouteSources()
+		if len(sources) > 0 {
+			idx.sessionHomeThread = make(map[string]codexHomeThread, len(sources))
+			idx.homeThreadSession = make(map[codexHomeThread]string, len(sources))
+			for id, src := range sources {
+				ht := codexHomeThread{home: src.Home(), thread: src.Thread()}
 				idx.sessionHomeThread[id] = ht
 				if prev, ok := idx.homeThreadSession[ht]; !ok || id < prev {
 					idx.homeThreadSession[ht] = id
 				}
 			}
 		}
-		var remotes []*codexRemote
-		for _, c := range n.codices.remotes {
-			remotes = append(remotes, c)
-		}
-		n.codices.mu.Unlock()
-
 		for _, c := range remotes {
-			c.mu.Lock()
-			if !c.ready || len(c.threads) == 0 {
-				c.mu.Unlock()
-				continue
-			}
-			id := c.spec.ID
+			threads := c.LoadedThreads()
+			id := c.Spec().ID
 			if id == "" {
-				id = c.spec.Endpoint
+				id = c.Spec().Endpoint
 			}
-			home := c.spec.Home
-			for threadID, t := range c.threads {
-				if t.provisional {
+			home := c.Spec().Home
+			for threadID, t := range threads {
+				if t.Provisional() {
 					continue
 				}
 				r := proto.SessionRoute{
 					Kind:       proto.SessionRouteAppServer,
 					ID:         proto.SessionRouteID(id),
-					Live:       t.status != proto.StatusOffline,
+					Live:       t.Status() != proto.StatusOffline,
 					Loaded:     true,
-					Joined:     t.joined,
+					Joined:     t.Joined(),
 					LastActive: remoteThreadLastActive(t),
 				}
 				ht := codexHomeThread{home: home, thread: threadID}
@@ -136,7 +128,7 @@ func (n *Node) collectSessionRoutes(agents map[string]host.Agent) *sessionRouteI
 				idx.appServerByHomeThread[ht] = append(idx.appServerByHomeThread[ht], r)
 				idx.appServerByThread[threadID] = append(idx.appServerByThread[threadID], r)
 			}
-			c.mu.Unlock()
+
 		}
 	}
 
@@ -317,12 +309,11 @@ func (n *Node) attachSessionRoutes(rows []proto.Session, agents map[string]host.
 // doctorSessionRoutesList returns all sessions on this node that currently have more than one Persona-side route,
 // sorted by session ID. Runs purely in memory with no disk I/O or subprocesses.
 func (n *Node) doctorSessionRoutesList() []doctorSessionRoutes {
-	n.mu.Lock()
-	agents := make(map[string]host.Agent, len(n.agents))
-	for id, a := range n.agents {
+	v := n.panes.View()
+	agents := make(map[string]host.Agent, v.AgentCount())
+	for id, a := range v.Agents() {
 		agents[id] = a
 	}
-	n.mu.Unlock()
 
 	idx := n.collectSessionRoutes(agents)
 	seen := map[string]bool{}
@@ -347,7 +338,7 @@ func (n *Node) doctorSessionRoutesList() []doctorSessionRoutes {
 		}
 		sid := idx.homeThreadSession[ht]
 		if sid == "" && ht.home != "" && ht.thread != "" {
-			sid = n.codexPublicID(ht.home, ht.thread)
+			sid = n.codexPool.PublicID(ht.home, ht.thread)
 			if sid != "" {
 				if idx.sessionHomeThread == nil {
 					idx.sessionHomeThread = map[string]codexHomeThread{}
@@ -365,7 +356,7 @@ func (n *Node) doctorSessionRoutesList() []doctorSessionRoutes {
 	return out
 }
 
-func (n *Node) sessionRoutesCheckIn(_ context.Context, lang i18n.Lang) (DoctorCheck, bool) {
+func (n *Node) sessionRoutesCheckIn(_ context.Context, lang i18n.Lang) (doctor.Check, bool) {
 	return formatSessionRoutesCheck(n.doctorSessionRoutesList(), lang)
 }
 
@@ -399,12 +390,12 @@ func sessionRoutesFromNode(sock string) func(context.Context) ([]doctorSessionRo
 	}
 }
 
-func sessionRoutesCheckFromNode(sock string) func(context.Context, i18n.Lang) (DoctorCheck, bool) {
+func sessionRoutesCheckFromNode(sock string) func(context.Context, i18n.Lang) (doctor.Check, bool) {
 	ask := sessionRoutesFromNode(sock)
-	return func(ctx context.Context, lang i18n.Lang) (DoctorCheck, bool) {
+	return func(ctx context.Context, lang i18n.Lang) (doctor.Check, bool) {
 		sessions, err := ask(ctx)
 		if err != nil {
-			return DoctorCheck{}, false
+			return doctor.Check{}, false
 		}
 		return formatSessionRoutesCheck(sessions, lang)
 	}
@@ -436,20 +427,20 @@ func formatDoctorSessionRouteItem(entry doctorSessionRoutes) string {
 
 // formatSessionRoutesCheck reports sessions reachable through more than one Persona-side route (#12604).
 // Omitted when every session has at most one route (Principle 2: progressive disclosure).
-func formatSessionRoutesCheck(sessions []doctorSessionRoutes, lang i18n.Lang) (DoctorCheck, bool) {
+func formatSessionRoutesCheck(sessions []doctorSessionRoutes, lang i18n.Lang) (doctor.Check, bool) {
 	if len(sessions) == 0 {
-		return DoctorCheck{}, false
+		return doctor.Check{}, false
 	}
 	items := make([]string, len(sessions))
 	for i, entry := range sessions {
 		items[i] = formatDoctorSessionRouteItem(entry)
 	}
-	return DoctorCheck{
+	return doctor.Check{
 		Name:   sessionRoutesCheck,
-		Status: DoctorOK,
+		Status: doctor.DoctorOK,
 		Detail: i18n.T(lang, "node-doctor.session_routes_found", i18n.Args{
 			"count": len(sessions),
-			"first": shorten(items[0], 120),
+			"first": doctor.Shorten(items[0], 120),
 		}),
 		Items: items,
 	}, true

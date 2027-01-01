@@ -8,11 +8,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sync"
 	"unsafe"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -20,7 +23,7 @@ import (
 // Register installs the read routes at their Manager boundary. The roster uses
 // the same setting when it advertises tasks_contracts_v1 to the Hub.
 func Register(handle func(string, http.HandlerFunc), enabled func(context.Context) bool,
-	list, revision, detail, timeline, rounds, image http.HandlerFunc,
+	list, revision, detail, timeline, rounds, image http.HandlerFunc, item func(http.HandlerFunc) http.HandlerFunc,
 ) {
 	for _, route := range []struct {
 		pattern string
@@ -28,10 +31,10 @@ func Register(handle func(string, http.HandlerFunc), enabled func(context.Contex
 	}{
 		{assistantwire.RouteTaskList, list},
 		{assistantwire.RouteTaskRevision, revision},
-		{assistantwire.RouteTaskDetail, detail},
-		{assistantwire.RouteTaskTimeline, timeline},
-		{assistantwire.RouteTaskRounds, rounds},
-		{assistantwire.RouteTaskImage, image},
+		{assistantwire.RouteTaskDetail, item(detail)},
+		{assistantwire.RouteTaskTimeline, item(timeline)},
+		{assistantwire.RouteTaskRounds, item(rounds)},
+		{assistantwire.RouteTaskImage, item(image)},
 	} {
 		handle(route.pattern, WithKernel(enabled, route.read))
 	}
@@ -191,6 +194,13 @@ func rowApproxBytes(summary assistantwire.TaskSummary, title, notes string) int 
 	n := int(unsafe.Sizeof(listRow{})) + len(summary.ID) + len(summary.Manager) + len(summary.Title) +
 		len(summary.Project) + len(summary.PartOf) + len(summary.EffectiveDirectionID) + len(summary.EffectiveDirectionName) +
 		len(title) + len(notes)
+	if p := summary.Planning; p != nil {
+		n += int(unsafe.Sizeof(*p)) + len(p.After)*int(unsafe.Sizeof(assistantwire.TaskID(""))) +
+			len(p.Lineage)*int(unsafe.Sizeof(assistantwire.TaskPlanningLink{})) + len(p.PrerequisiteBlockers)*int(unsafe.Sizeof(assistantwire.TaskPrerequisiteID("")))
+		for _, a := range p.Agents {
+			n += int(unsafe.Sizeof(a)) + len(a.Title) + len(a.Cwd) + len(a.MachineID) + len(a.SessionID) + len(a.StartError)
+		}
+	}
 	if summary.Wait != nil {
 		n += int(unsafe.Sizeof(*summary.Wait)) + len(summary.Wait.Reason)
 	}
@@ -224,6 +234,38 @@ func (s *ListSnapshot) AddCard(detail, card any) {
 	s.approxBytes += int(unsafe.Sizeof(assistantwire.WaitingCard{})) + len(short) + len(row.card.Version)
 }
 
+// ReadListPage rejects unknown includes and mismatched cursors before building a snapshot.
+func ReadListPage(w http.ResponseWriter, r *http.Request) (assistantwire.TaskPage, bool) {
+	page, err := assistantwire.ReadTaskPage(r.URL.Query())
+	if err != nil {
+		apierr.WriteCode(w, http.StatusBadRequest, assistantwire.TaskPageErrorCode(err), err)
+	}
+	return page, err == nil
+}
+
+// ListContext keeps the header-only fast path for reads that need no historical details.
+func ListContext(ctx context.Context, page assistantwire.TaskPage) context.Context {
+	ctx = todolist.WithTaskListDigest(assistantwire.WithOwnerRows(ctx, page.OwnerRows()))
+	if !page.NeedsColdDetails() {
+		ctx = records.WithHeaderOnly(ctx)
+	}
+	return ctx
+}
+
+// ReadListSnapshot shares and pins list snapshots only for full-access requests.
+func ReadListSnapshot(ctx context.Context, page assistantwire.TaskPage, full bool, cache *todolist.Projection[ListSnapshot],
+	source todolist.Source, build func(context.Context) (ListSnapshot, error),
+) (ListSnapshot, string, func(ListSnapshot) string, error) {
+	traced := func(ctx context.Context) (ListSnapshot, error) { return TraceBuild(ctx, build) }
+	if !full {
+		snapshot, err := traced(ctx)
+		return snapshot, "", nil, err
+	}
+	return cache.ReadOrCursor(ctx, source, page.CursorSnapshot(), page.BaseCacheKey(),
+		func(snap ListSnapshot) bool { return !page.NeedsColdDetails() || snap.HasFullNotes() },
+		ListSnapshot.DedupKey, ListSnapshot.SizeBytes, traced)
+}
+
 // ServeListPage filters, paginates, and writes one HTTP page from a projected snapshot.
 func ServeListPage(w http.ResponseWriter, r *http.Request, page assistantwire.TaskPage, snapshot ListSnapshot) {
 	ServeListPageWithPin(w, r, page, snapshot, "", nil)
@@ -232,6 +274,12 @@ func ServeListPage(w http.ResponseWriter, r *http.Request, page assistantwire.Ta
 // ServeListPageWithPin is ServeListPage that embeds pinnedToken when continuing from a pinned snapshot,
 // or invokes pin when emitting a NextCursor from an unpinned snapshot.
 func ServeListPageWithPin(w http.ResponseWriter, r *http.Request, page assistantwire.TaskPage, snapshot ListSnapshot, pinnedToken string, pin func(ListSnapshot) string) {
+	_ = ServeListPageTagged(w, r, page, snapshot, pinnedToken, pin)
+}
+
+// ServeListPageTagged behaves like ServeListPageWithPin and returns the emitted weak ETag
+// (empty when paging or marshaling fails) so callers can populate a lightweight early-304 validator cache.
+func ServeListPageTagged(w http.ResponseWriter, r *http.Request, page assistantwire.TaskPage, snapshot ListSnapshot, pinnedToken string, pin func(ListSnapshot) string) string {
 	if pinnedToken != "" {
 		snapshot.snapToken = pinnedToken
 	}
@@ -260,24 +308,38 @@ func ServeListPageWithPin(w http.ResponseWriter, r *http.Request, page assistant
 	if snapshot.snapToken != "" {
 		page = page.WithSnapshot(snapshot.snapToken)
 	}
-	tasks, next := page.Slice(tasks, false)
+	tasks, next, err := page.ListPage(tasks, false)
+	if err != nil {
+		if errors.Is(err, assistantwire.ErrTaskPlanningTooLarge) {
+			apierr.Write(w, http.StatusRequestEntityTooLarge, err)
+		} else {
+			apierr.Write(w, http.StatusInternalServerError, err)
+		}
+		return ""
+	}
 	if next != "" && snapshot.snapToken == "" && pin != nil {
 		if token := pin(snapshot); token != "" {
 			next = assistantwire.AttachCursorSnapshot(next, token)
 		}
 	}
-	List(w, r, assistantwire.WaitingCardList{TaskList: assistantwire.TaskList{Tasks: tasks, Counts: snapshot.counts, NextCursor: next},
+	return listTagged(w, r, assistantwire.WaitingCardList{TaskList: assistantwire.TaskList{Tasks: tasks, Counts: snapshot.counts, NextCursor: next},
 		Cards: assistantwire.CardsOf(tasks, cards)}, snapshot.revision)
 }
 
 // List writes the generated flat envelope and its page-specific validator.
 func List(w http.ResponseWriter, r *http.Request, result assistantwire.WaitingCardList, revision string) {
+	_ = listTagged(w, r, result, revision)
+}
+
+func listTagged(w http.ResponseWriter, r *http.Request, result assistantwire.WaitingCardList, revision string) string {
 	raw, err := json.Marshal(result)
 	if err != nil {
 		apierr.Write(w, http.StatusInternalServerError, err)
-		return
+		return ""
 	}
-	writeTagged(w, r, raw, assistantwire.TaskListETag(raw), revision)
+	tag := assistantwire.TaskListETag(raw)
+	writeTagged(w, r, raw, tag, revision)
+	return tag
 }
 
 // Revision returns the manager's lightweight validator without reading a page.

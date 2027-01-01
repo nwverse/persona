@@ -1,3 +1,4 @@
+import { ephemeralChat, expiredChat, onEphemeralEnd } from "./ephemeral-chat";
 import { conversationKeyDeleted, onConversationDeleted } from "./conversation-deleted";
 import { canonicalStorageKey, storedKeyAlias, storedValue, storeValue, removeStoredValue } from "./compatibility";
 // Changes to a composer's draft from outside it: the message menu's "Quote" / "Edit", a queued message pulled back, an
@@ -8,7 +9,7 @@ import { canonicalStorageKey, storedKeyAlias, storedValue, storeValue, removeSto
 // picked words or on lines of code (lib/comments.ts, #2437) is one more entry of that list: the message quote is
 // at most one (a new one replaces it), comments pile up, each its own block after it.
 import { useSyncExternalStore } from "react";
-import { clampComment, commentBlock, isCommentHead, parseCommentBlock, type QuoteComment } from "./comments";
+import { commentBlock, isCommentHead, parseCommentBlock, type QuoteComment } from "./comments";
 import { uuid } from "./format";
 import type { EditedImage } from "./image-edit";
 import { draftText, joinInline, readInlineDraft, writeInlineDraft } from "./inline-mentions";
@@ -20,6 +21,12 @@ export interface DraftImage {
   name: string;
   mime: string;
   data: string; // base64
+  /** True when `data` is already the untouched original file, so no separate machine upload is needed. */
+  originalPreserved?: boolean;
+  /** Absolute path on `originalMachineId` where the untouched full-resolution original was uploaded. */
+  originalPath?: string;
+  /** Machine id that `originalPath` belongs to (ignored if the draft moves to a different machine). */
+  originalMachineId?: string;
 }
 
 export interface CommentImage extends DraftImage {
@@ -80,8 +87,8 @@ export type DraftEvent =
   /** A link's prefilled text (lib/link-text.ts): it fills an empty box and goes under a draft, never over it. */
   | { type: "link"; text: string }
   /** `edited`: the picture came out of the image editor; its source, edits and history, so the composer's tile opens
-   *  it where the editor stopped (#4991). */
-  | { type: "image"; image: DraftImage; edited?: EditedImage };
+   *  it where the editor stopped (#4991). `editedOriginal`: full-resolution edited blob when rendered at high DPI. */
+  | { type: "image"; image: DraftImage; edited?: EditedImage; editedOriginal?: Blob };
 
 /** "> " in front of every line, then a blank line, then what was already typed (ChatView.swift bindMenu). */
 export function withQuote(draft: string, text: string): string {
@@ -159,7 +166,7 @@ function validQuote(q: unknown): q is DraftQuote {
 
 /** The quotes kept for a composer's draft key (read on mount, like the draft). An older build kept just one object. */
 export function storedQuotes(key: string): DraftQuote[] {
-  if (conversationKeyDeleted(key)) return [];
+  if (ephemeralChat(key) || conversationKeyDeleted(key)) return [];
   try {
     const v: unknown = JSON.parse(localStorage.getItem(quoteKey(key)) ?? "null");
     return (Array.isArray(v) ? v : [v]).filter(validQuote).map((q) => (q.id ? q : { ...q, id: uuid() }));
@@ -169,6 +176,7 @@ export function storedQuotes(key: string): DraftQuote[] {
 }
 
 export function storeQuotes(key: string, list: readonly DraftQuote[]) {
+  if (ephemeralChat(key)) return;
   if (conversationKeyDeleted(key)) list = [];
   const stored = quoteKey(key);
   if (list.length) safeDraftWrite(stored, () => localStorage.setItem(stored, JSON.stringify(list.map((q) => q.images ? { ...q, images: undefined } : q))));
@@ -216,6 +224,7 @@ export function trimQuoteMemory(
 
 /** The composer's quotes (memory, filled from the stored ones the first time a key is asked for). */
 export function getQuotes(key: string): QuoteState {
+  if (expiredChat(key)) return EMPTY;
   let st = quoteStates.get(key);
   if (!st) {
     const list = storedQuotes(key);
@@ -233,6 +242,7 @@ const hydratingQuoteImages = new Set<string>();
 const explicitlyClearedImages = new Set<string>();
 
 function saveQuoteImages(key: string, id: string, images: readonly CommentImage[]) {
+  if (ephemeralChat(key)) return;
   explicitlyClearedImages.delete(quoteImageRecord(key, id));
   void savePayloadImages(quoteImageNamespace(key), id, images);
 }
@@ -304,13 +314,14 @@ export function resetDraftStoresForTests() {
   explicitlyClearedImages.clear();
 }
 
-function putQuotes(key: string, st: QuoteState) {
+export function putQuotes(key: string, st: QuoteState) {
+  if (expiredChat(key)) return;
   if (conversationKeyDeleted(key)) st = EMPTY;
   const previous = quoteStates.get(key)?.list ?? [];
   quoteStates.delete(key); // insertion order is the memory LRU
   quoteStates.set(key, st.list.length ? st : EMPTY);
   storeQuotes(key, st.list);
-  syncQuoteImages(key, previous, st.list);
+  if (!ephemeralChat(key)) syncQuoteImages(key, previous, st.list);
   trimQuoteMemory(MAX_MEMORY_QUOTE_KEYS, MAX_MEMORY_QUOTE_CHARS, key);
   quoteListeners.forEach((l) => l());
 }
@@ -362,39 +373,16 @@ export function moveQuotes(from: string, to: string) {
   putQuotes(to, { list: merged, editing: target.editing ?? source.editing, fresh: target.editing ? target.fresh : source.fresh });
 }
 
-export function setCommentImages(key: string, id: string, update: (images: readonly CommentImage[]) => readonly CommentImage[]) {
-  const st = getQuotes(key);
-  const list = st.list.map((q) => q.id === id && q.comment ? { ...q, images: update(q.images ?? []) } : q);
-  putQuotes(key, { ...st, list });
-}
-
 export function removeQuote(key: string, id: string) {
   const st = getQuotes(key);
   const list = st.list.filter((q) => q.id !== id);
   putQuotes(key, { list, editing: st.editing === id ? null : st.editing, fresh: st.editing === id ? false : st.fresh });
 }
 
-/** The note of a comment card; `done` closes it for writing. */
-export function setNote(key: string, id: string, body: string, done = false) {
-  const st = getQuotes(key);
-  const list = st.list.map((q) => (q.id === id && q.comment ? { ...q, comment: { ...q.comment, body: clampComment(body) } } : q));
-  putQuotes(key, done ? { list, editing: null, fresh: false } : { ...st, list });
-}
-
 /** Opens a card's note for writing again (a click on "Comment"). */
 export function editNote(key: string, id: string) {
   const st = getQuotes(key);
   if (st.editing !== id) putQuotes(key, { ...st, editing: id, fresh: false });
-}
-
-/** Esc in a note: a new card goes, an older one goes back to the start of this edit. */
-export function cancelNote(key: string, id: string, previous: string, images?: readonly CommentImage[]) {
-  const st = getQuotes(key);
-  if (st.fresh && st.editing === id) removeQuote(key, id);
-  else {
-    const list = st.list.map((q) => q.id === id && q.comment ? { ...q, images, comment: { ...q.comment, body: clampComment(previous) } } : q);
-    putQuotes(key, { list, editing: null, fresh: false });
-  }
 }
 
 /** A pulled-back queued message goes under what is typed, on its own line (AppModel.editQueued). */
@@ -521,6 +509,7 @@ function hasDraftContent(raw: string): boolean {
 }
 
 export function storeDraft(key: string, text: string) {
+  if (ephemeralChat(key)) return;
   if (conversationKeyDeleted(key) || !hasDraftContent(text)) text = "";
   const stored = `${DRAFT_PREFIX}${key}`;
   if (text) safeDraftWrite(stored, () => storeValue(stored, text));
@@ -642,10 +631,12 @@ export function safeDraftRemove(storedKey: string) {
 /** Words of a composer that belongs to no conversation row (the Agents page box): kept under a key the sidebar
  *  never asks useLeftDraft for, so a half-written instruction never marks a row, but a reload still restores it. */
 export function storedPageDraft(key: string): string {
+  if (ephemeralChat(key)) return "";
   return storedValue(`draft:${key}`) ?? "";
 }
 
 export function storePageDraft(key: string, text: string) {
+  if (ephemeralChat(key)) return;
   const stored = `draft:${key}`;
   // route through the quota-safe path so a full localStorage cannot throw inside the composer
   if (hasDraftContent(text)) safeDraftWrite(stored, () => storeValue(stored, text));
@@ -666,6 +657,7 @@ export function useLeftDraft(key: string | null): { text: string; quoted: boolea
 /** Sends an event to the composer of `key`. Images and focus requests need a mounted listener. */
 export function sendDraft(key: string, e: DraftEvent): boolean {
   if (conversationKeyDeleted(key)) return false;
+  if (expiredChat(key)) return false;
   const ls = listeners.get(key);
   if (ls?.size) {
     ls.forEach((l) => l(e));
@@ -697,6 +689,11 @@ export function recoverUnsentDraft(key: string, text: string): boolean {
   }
   return sendDraft(key, { type: "unsent", text });
 }
+
+onEphemeralEnd((key) => {
+  quoteStates.delete(key);
+  listeners.delete(key);
+});
 
 onConversationDeleted((mid, sid) => {
   const key = `${mid}/${sid}`;

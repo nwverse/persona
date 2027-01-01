@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
+import { showFullSidebar } from "../test/placed-entries";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
-import { type AgentSession } from "../lib/agents";
+import { refreshAgentSessions, type AgentSession } from "../lib/agents";
 import { personalAgentDraftKey } from "../lib/agent-more";
 import { resetAgentsDisplay, seedAgentsDisplay } from "../lib/agents-display";
 import { directionStateName, readDirectionTreeOnce, refreshDirectionTree, resetDirectionTree } from "../lib/direction-tree";
@@ -67,6 +68,7 @@ async function dwell(ms = 250) {
 }
 
 beforeEach(() => {
+  showFullSidebar();
   vi.useFakeTimers();
   vi.setSystemTime(new Date(2026, 10, 25, 11, 15));
   localStorage.clear();
@@ -273,6 +275,21 @@ describe("sidebar row hover details", () => {
     expect(card()).toBeNull();
   });
 
+  it("cancels a pending dwell when the hover host unmounts", () => {
+    const row = render();
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+    const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+    enter(row);
+    const dwellIndex = setTimeoutSpy.mock.calls.findIndex((call) => call[1] === 250);
+    expect(dwellIndex).toBeGreaterThanOrEqual(0);
+    const dwellTimer = setTimeoutSpy.mock.results[dwellIndex]?.value;
+    act(() => root.unmount());
+    expect(clearTimeoutSpy).toHaveBeenCalledWith(dwellTimer);
+    act(() => { vi.advanceTimersByTime(250); });
+    expect(card()).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("reads the personal agent's latest text only on dwell and cancels a pending read on leave", async () => {
     let resolveRead!: (response: Response) => void;
     vi.mocked(fetch).mockImplementation(() => new Promise<Response>((resolve) => { resolveRead = resolve; }));
@@ -331,5 +348,117 @@ describe("sidebar row hover details", () => {
     storePageDraft("studio/6f1c", "Wait for Monday");
     expect((await show(bot)).preview).toContain("Wait for Monday");
     expect(vi.mocked(fetch).mock.calls.length).toBe(reads);
+  });
+
+  it("follows a bot's row while it is open: what the row no longer says goes from the card", async () => {
+    const bot: AgentSession = { ...personal, id: "bot_orca-1:endpoint", title: "Release bot", unreadCount: 0, previewText: "I drafted the notes.", bot: { machineId: "studio", sessionId: "6f1c", status: "needs_you", needsYou: 1, ask: "Publish today?", waiting: [{ id: "q", sessionId: "side", ask: "Publish today?" }] } };
+    const listed = async (s: AgentSession) => {
+      vi.mocked(fetch).mockImplementation(async (url) => mockResponse(String(url).endsWith("/agents/sessions") ? { sessions: [s] } : { sources: [] }));
+      await act(async () => { await refreshAgentSessions(); });
+    };
+    for (const line of [bot, { ...bot, id: `${bot.id}?q`, question: bot.bot!.waiting![0] }]) {
+      await listed(bot);
+      const row = render(<AgentRow {...common} s={line} pinned={false} onMenu={() => {}} />);
+      enter(row);
+      await dwell();
+      expect(preview()).toBe("Publish today?");
+      await listed({ ...bot, previewText: undefined, bot: { machineId: "studio", status: "needs_you", needsYou: 1, waiting: [{ id: "q", terminalOnly: true }] } });
+      expect(card()).toBeTruthy();
+      expect(card()!.textContent).not.toMatch(/Publish today|drafted the notes/);
+      expect(metadata()[t("sidebar-row-hover.status")]).toBe(stateName("needs_you"));
+      act(() => row.dispatchEvent(new PointerEvent("pointerout", { pointerType: "mouse", bubbles: true, relatedTarget: document.body })));
+    }
+    // a question's line has the words waiting in the box of the chat that asked, its bot's row those of the Home Chat
+    await listed(bot);
+    storePageDraft("studio/side", "Wait for Monday");
+    enter(render(<AgentRow {...common} s={{ ...bot, id: `${bot.id}?q`, question: bot.bot!.waiting![0] }} pinned={false} onMenu={() => {}} />));
+    await dwell();
+    expect(preview()).toContain("Wait for Monday");
+  });
+
+  it("explains concrete waiting commands and supervised tasks in the hover card and sidebar waiting clock", async () => {
+    const waitingBase: Session = {
+      ...session,
+      session_id: "bg_conv",
+      title: "Release tracking",
+      assistant: true,
+      status: "done",
+      state: "working",
+      background_working: true,
+      background_waiting: true,
+      view: { phase: "working", reason: { kind: "background", waiting: true }, rank: 20 },
+      last_text: "Previous assistant message",
+    };
+
+    // 1. Supervised waiting task without shell/monitor commands: hover card preview + clock tooltip both name the task and reason.
+    getState().todos = [{
+      id: "todo_bg_1",
+      title: "Merge upstream fix",
+      created_at: updated,
+      updated_at: updated,
+      phase: "waiting",
+      supervision: { supervisor: "bg_conv", state: "parked" },
+      wait: { kind: "pr_merge", waiting_on: "PR #501", since: updated },
+    }];
+    const supRow = render(<SessionRow {...common} s={waitingBase} k="j:bg_conv" to={{ name: "persona", sid: "bg_conv" }} showState={false} onMenu={() => {}} />);
+    const supClock = supRow.querySelector('[data-shape="wait"]');
+    expect(supClock?.getAttribute("title")).toBe(`${stateName("bg_waiting")} · Merge upstream fix · 等 PR 合并 · PR #501`);
+    enter(supRow);
+    await dwell();
+    expect(metadata()[t("sidebar-row-hover.status")]).toBe(stateName("bg_waiting"));
+    expect(preview()).toBe("Merge upstream fix · 等 PR 合并 · PR #501");
+    act(() => supRow.dispatchEvent(new PointerEvent("pointerout", { pointerType: "mouse", bubbles: true, relatedTarget: document.body })));
+
+    // 2. Shell/monitor command wait: hover card preview + clock tooltip name the command.
+    const cmdSession: Session = {
+      ...waitingBase,
+      session_id: "bg_cmd",
+      assistant: false,
+      background: [{ id: "m1", kind: "monitor", description: "Watch CI checks", command: "gh pr checks --watch" }],
+    };
+    const cmdRow = render(<SessionRow {...common} s={cmdSession} k="s:studio/bg_cmd" to={{ name: "session", mid: "studio", sid: "bg_cmd" }} onMenu={() => {}} />);
+    expect(cmdRow.querySelector('[data-shape="wait"]')?.getAttribute("title")).toBe(`${stateName("bg_waiting")} · Watch CI checks`);
+    enter(cmdRow);
+    await dwell();
+    expect(preview()).toBe("Watch CI checks");
+    act(() => cmdRow.dispatchEvent(new PointerEvent("pointerout", { pointerType: "mouse", bubbles: true, relatedTarget: document.body })));
+
+    // 3. Fallback when neither shell/monitor command nor waiting supervised task exists: stays readable with stateName("bg_waiting").
+    getState().todos = [];
+    const bareRow = render(<SessionRow {...common} s={waitingBase} k="j:bg_conv" to={{ name: "persona", sid: "bg_conv" }} showState={false} onMenu={() => {}} />);
+    expect(bareRow.querySelector('[data-shape="wait"]')?.getAttribute("title")).toBe(stateName("bg_waiting"));
+    enter(bareRow);
+    await dwell();
+    expect(preview()).toBe(stateName("bg_waiting"));
+    act(() => bareRow.dispatchEvent(new PointerEvent("pointerout", { pointerType: "mouse", bubbles: true, relatedTarget: document.body })));
+
+    // 4. Legacy hub without s.view and without wait detail still falls back to stateName("bg_waiting") rather than stale last_text,
+    // while an active draft keeps precedence.
+    const legacyWaiting: Session = { ...waitingBase, session_id: "bg_legacy", view: undefined };
+    const legacyRow = render(<SessionRow {...common} s={legacyWaiting} k="j:bg_legacy" to={{ name: "persona", sid: "bg_legacy" }} showState={false} onMenu={() => {}} />);
+    enter(legacyRow);
+    await dwell();
+    expect(preview()).toBe(stateName("bg_waiting"));
+    act(() => legacyRow.dispatchEvent(new PointerEvent("pointerout", { pointerType: "mouse", bubbles: true, relatedTarget: document.body })));
+
+    storePageDraft("studio/bg_legacy", "Draft takes precedence");
+    const legacyDraftRow = render(<SessionRow {...common} s={legacyWaiting} k="j:bg_legacy" to={{ name: "persona", sid: "bg_legacy" }} showState={false} onMenu={() => {}} />);
+    enter(legacyDraftRow);
+    await dwell();
+    expect(preview()).toContain("Draft takes precedence");
+    act(() => legacyDraftRow.dispatchEvent(new PointerEvent("pointerout", { pointerType: "mouse", bubbles: true, relatedTarget: document.body })));
+
+    // 5. Compact PersonaRow waiting clock preserves its detailed hover tooltip rather than inheriting the bare link title.
+    getState().todos = [{
+      id: "todo_main_wait",
+      title: "Wait for build sign-off",
+      created_at: updated,
+      updated_at: updated,
+      phase: "waiting",
+      supervision: { supervisor: "bg_conv", state: "parked" },
+      wait: { kind: "external_event", waiting_on: "Release CI", since: updated },
+    }];
+    const compactMain = render(<PersonaRow {...common} main={waitingBase} />);
+    expect(compactMain.querySelector('[data-shape="wait"]')?.getAttribute("title")).toBe(`${stateName("bg_waiting")} · Wait for build sign-off · 等外部进展 · Release CI`);
   });
 });

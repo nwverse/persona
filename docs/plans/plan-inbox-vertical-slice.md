@@ -4,6 +4,8 @@
 #10613 and follows #7891's package-split rules. S2, S3 and W2 have landed; each other step becomes its own issue and PR
 and lands under section 4's rules. No step changes what a user sees (no UI, setting, default or wire change), so the
 design-principles self-check does not apply.
+*Updated 2026-12-27 (#43790):* D3's gates were measured and hold, and the item record and the book are being moved. The
+"Gates and order" note under section 6 has the figures, and where that work differs from S8, S9, D1 and D4.
 
 **How the numbers were taken**, as of `origin/main` at 287db61638 (2026-11-20), re-checked at 81361c1dd1 and
 13c0e93f6f (2026-11-22):
@@ -99,7 +101,7 @@ a communication center. "Inbox" is the user-facing Inbox, not #7563's durable in
 - **The hub**, which no step changes. It relays the routes, merges, pages and localizes lists, merges deltas, caches
   answers, and keeps reply and hand-off receipts and the roster's needs-you count. `hub/bus_broadcast.go` picks Inbox
   answers by path (`strings.HasPrefix(r.URL.Path, "/api/v1/inbox")` at 245, with `/api/v1/translate` beside it);
-  comments in `hub/inbox_answers.go`, `hub/inbox_delta.go` and `hub/inbox_forms.go` name it. The answer-only regexes in
+  comments in `hub/routeowner/lists/inbox_answers.go`, `hub/routeowner/lists/inbox_delta.go` and `hub/routeowner/lists/inbox_forms.go` name it. The answer-only regexes in
   `hub/devicetokens.go` are a security boundary and stay hand-edited.
 - **The task bridge** (`supervise_inbox.go`, `tasks_inbox.go`, `inbox_no_output.go`, `inbox_task_*.go`,
   `inbox_todo.go`): To-dos code that consumes Inbox events and writes task links onto items. It stays with tasks (D5).
@@ -120,7 +122,7 @@ their own. Each new package states its layer in its package comment (`//persona:
 
 The kernel is a typed registration seam (D2). `Kernel` is an opaque struct with unexported fields, and only
 `(*Registry).Register` makes one. Its members are either the few services every module uses (its routes, the access
-check, body errors and publishing events, which moved from S4 to #15222) or slots that each replace a central-list
+check, body errors and publishing events, which landed with saved in #15222) or slots that each replace a central-list
 line; never a domain method and never a store. A module takes its own dependencies through its own constructor, from
 the composition root in assistant.New. saved is its first user, so it starts with the services and no slots:
 
@@ -131,15 +133,15 @@ type Module interface {
 }
 
 // In assistant.New; the ports are package assistant's own, typed:
-reg := kernel.NewRegistry(routes, access, bodies) // RouteTable, Access, BodyErrors; a nil port is a defect
-reg.Register(saved.NewModule(store, events))       // a module's dependencies come through its constructor
+reg := seam.NewRegistry(routes, access, bodies, defects) // a nil port is a defect
+reg.Register(saved.NewModule(prompts, revisions, events))
 reg.Seal()                                          // registering after Seal is a defect
 
 // Services, as Kernel methods:
 func (k Kernel) Route(r Route) // r from NewRoute(pattern, fn): a relayed route, in assistantwire.Routes or InboxRoutes
 func (k Kernel) Full(r *http.Request) bool
 func (k Kernel) BodyError(w http.ResponseWriter, err, bad error)
-func (k Kernel) Publish(ctx context.Context, ev assistantwire.Event) // #15222, moved from S4: a struct per event kind
+func (k Kernel) Publish(ctx context.Context, ev assistantwire.Event) // landed in #15222 with one struct per kind
 
 // Slots, added in steps S4 and S5.
 func (k Kernel) Bus(m BusMethod) // m from NewBusMethod[P, R](name, fn): params decoded into P once
@@ -159,11 +161,9 @@ func (k Kernel) Snapshot(fn func(ctx context.Context, snap *assistantwire.Snapsh
   handlers registered through the kernel run under the one listed catch site, kernel/seam/dispatch.go: a defect there is
   reported and answered with 500, and any other panic goes on to net/http. Tables run in registration order, which is
   today's line order, and dispatch goes through the registry, which never hands out its slices.
-- **Hosts stay with their modules.** `saved.Host` and `saved.Register` stay as saved's adapter: a new saved/module.go
-  holds the dependencies `saved.NewModule` was given and builds `saved.Host` from them and the Kernel's methods, so
-  `server/internal/assistant/saved/saved.go` is untouched. saved's own untyped Host stays inside package saved until
-  its open drafts merge or idle 14 days; its typed ports then replace it (#15222). The Inbox module takes typed ports
-  through its NewModule from the start, never saved's `func() any` store or map events.
+- **Hosts stay with their modules.** `saved/module.go` builds `saved.Host` from the typed prompt, revision and
+  broadcast ports passed to `saved.NewModule` and the Kernel's methods. Saved publishes its three contract events
+  through `Kernel.Publish` (#15222). The Inbox module also takes typed ports through its constructor.
 - **One registry.** The same registry backs #7891's registry stage: in-package domains register routes, loops and tools
   from their own files through package-level front doors taking the same typed names, which New feeds in before the
   modules, so there is one duplicate rule and one tool placement function. `Kernel.Bus` is the seam for any domain's
@@ -328,7 +328,7 @@ repository and the facade; and the client steps wait for the client domain guard
 | S5 | The five tools through the kernel | Medium: 15 open PRs on `assistant/tools.go`; #6539 and #9782 append next to inbox_post (39 and 230), and S5 adds one conflicted file to each | after #6539 and #9782 (Windows), with or after the registry stage's tool placement (#7891) |
 | S6 | Inbox scopes in their own extwire file | Low: 4 open PRs on `extwire/scopes.go`, #4512 with three Inbox scopes; the move made no open PR conflict more | now, as one PR with the registry stage's scope step (D7) |
 | S7 | The task bridge renamed; the core calls it through one interface | Medium: #6206 (a draft), #9744, #10808, #10894, #12508 and #12524 (a repair of #9744) edit bridge files, all task-side work | its own hunk gate under X6 (D5) |
-| S8 | The item slice: S8b, the lifecycle core and the stored types' methods; S8a, the stored item as a record in the core's adapter | High: `assistant/inbox.go` has 5 open PRs (#4512, #9790 with its repairs #10580 and #10587, #12508); 12 open PRs touch non-test `inbox*.go`, 11 of them with heads from the last 7 days; the text move broke 7 open PRs (51e333fc90). Rollback: later steps first | under D3's gates, S8b first and S8a after it (Windows) |
+| S8 | The item slice: S8b, the lifecycle core and the stored types' methods; S8a, the stored item as a record in the core's adapter | High: assistant/inbox.go has 5 open PRs (#4512, #9790 with its repairs #10580 and #10587, #12508); 12 open PRs touch non-test `inbox*.go`, 11 of them with heads from the last 7 days; the text move broke 7 open PRs (51e333fc90). Rollback: later steps first | under D3's gates, S8b first and S8a after it (Windows) |
 | S9 | The stateful module | Very high: every open server Inbox PR, and 124 test files rewritten. Rollback: before later PRs add files to the package | not planned; only if every D3 gate passes |
 | W1 | Web feature folder, starting with the section bar | None: the moved files and the edited lines have no open PR; `web/src/startup-preload.ts` (16 open PRs) and the startup namespaces (26) are untouched | after the client domain guard (section 3.3; D8a, Windows) |
 | W2 | Non-Inbox helpers leave `lib/inbox.ts` | Low: its open PRs miss the moved ranges | landed (#11538) |
@@ -409,7 +409,7 @@ repository and the facade; and the client steps wait for the client domain guard
   still name `extension_context.go`, whose header now points to the Inbox file.
 
 ### S4. Routes, bus methods, hooks and snapshot through the kernel
-- **Change:** the kernel gains Bus, TurnSettled, Connected, Snapshot and Publish (Publish moved to #15222, as built
+- **Change:** the kernel gains Bus, TurnSettled, Connected and Snapshot (Publish landed separately in #15222, as described
   below); it lands after agentref, the shared session identity after #12899. An Inbox module in package assistant registers through the sealed kernel the unchanged
   `inboxRoutes` body, the 8 bus methods (`inboxRequest` split per method, each a `NewBusMethod` over the existing
   assistantwire request and reply types), `inboxAgentTurnSettled` (its hook takes `agentref.Ref`: turnEnded parses the
@@ -436,7 +436,7 @@ repository and the facade; and the client steps wait for the client domain guard
   switch built. Two parts of the text above did not hold on main, so they did not land: the Inbox in package
   `assistant` builds no `map[string]any` app event (`inbox.changed` and `inbox.needs_you` already carry assistantwire
   structs, and the extension manager builds the apps' `{"type":"inbox"}`), so `Kernel.Publish`, `assistantwire.Event`
-  and the golden per event kind moved to their first user, saved's events (#15222); and `TestDomainLayers` with a
+  and the golden per event kind landed with saved's events (#15222). Also, `TestDomainLayers` with a
   base refuses a count line the merge base lacks, so no `app-bridge-call` count starts: the Inbox's hook matches an open item's Agent link with `agentref.Ref.IsSame`
   and goes on with that link's ids. None of the 57 lines in 26 test files that build `&Service{}` without `New`
   reaches a path that reads the kernel (`Service.snapshot`, `BusHub.request`, `BusHub.onHello`, `turnEnded`), so
@@ -492,7 +492,7 @@ Every part waits for D3's gates, in this order.
   the item's id, a sealed state (open; done with its time and actor; filed with its folder), commands and events, and a
   Decide that returns the next item with its events. Go cannot define methods on an alias of a non-local type, so
   package assistant could not keep calling the stored types' methods after a move, and they leave first: InboxItem's 11
-  (open, tiered, listed, Listed, arrived, arrivedAfter and done in `assistant/inbox.go`; status and handled in
+  (open, tiered, listed, Listed, arrived, arrivedAfter and done in assistant/inbox.go; status and handled in
   `assistant/inbox_events.go`; unfiled in `assistant/inbox_folders.go`; nowKey in `assistant/inbox_follow.go`), and
   those of `InboxAgent` and `InboxMail`, become core behaviour or application functions, one file per PR when its file
   is quiet (X6).
@@ -731,6 +731,35 @@ history. Each row is what the plan now does; sections 3 and 4 carry the details.
 | D12 | **Inbox wire generation is not reopened**; #9117's decision stands, on the conditions below |
 | Windows | S1 once #12899's domain rules land, then S4 in the same shape once agentref, the shared session identity that follows them, does, with no window and no wait for the registry stage. S6 and A1 now. W1, I1 and A2 once the client domain guard lands (section 3.3), and A4 after A2, that guard and #13024. S5 keeps its gate on #6539 and #9782. S8 under D3's gates, S8b first and S8a after it. Every push runs X6's measures (section 4). *Revised 2026-11-22 in #10613:* S1 and S4 wait for the domain rules and agentref they are written to, W1, I1 and A2 for the client domain guard, A4 also for #13024, and S8's order |
 | X6 | **Landing beside open PRs** is section 4's rule, for every pure-move or seam step here (and the registry stage's): merge-tree and a merged `go vet` per open PR head, activity by head commit age; a failing line stays and moves in a follow-up |
+
+**Gates and order, 2026-12-27 (#43790).** The rows above stay as decided; this is what was measured and what changes.
+
+- **G1** holds: adopted on 2026-12-04 (#22548).
+- **G3** holds. A throwaway prototype moved the item record and then the book (items, lock, load, save, rollback,
+  collection batch and filing) into packages under `assistant/inbox`. `scripts/check-fast.sh` after the same one-line
+  edit of the rollback, three alternating runs each after one to warm the caches, took 1,184, 1,206 and 1,314 s on main
+  and 387, 366 and 369 s on the prototype: medians of 1,206 and 369 s, 0.31 of main's against the limit of a third.
+  check-fast runs its checks side by side, so the prototype's time is that of the repository-wide guards (about 360 s),
+  with `go vet` at about 285 s and the Inbox package's own checks at a few seconds. Tests that move into the package
+  do not change the result while they take less time than the guards; slower guards would.
+- **G4** holds, at its limit: 3 open PRs with heads from the last 7 days touch non-test `inbox*.go` (#39756, #42637,
+  #40383). The moves are made by type-checked scripts that can be replayed on another base.
+- **Not verified by the prototype:** it ran without a database, and its lock order was not checked under the race
+  detector. 1,958 Inbox tests (4,708 with their subtests) gave the same results on both sides. The PR that moves the
+  book has to run with both.
+- **Order (changes D4):** the stored types move together with their methods and the helpers these need, in one scripted
+  step, instead of the methods leaving first. D4's concern was that the methods could not follow; they need nothing of
+  the Service or the book, so they can. The two that do need more became functions of the root.
+- **Package (changes D1 and S8a for the record):** the record is `assistant/inbox/record`, declared
+  `//persona:layer application`, with its types under the names they had. inbox/item stays reserved for the lifecycle
+  core of S8b, which this work neither needs nor rules out.
+- **Aliases:** aliases_inbox.go in the root held the same-name aliases as D4 says, until the last of #43790's steps
+  replaced each use with the record's own name.
+- **The book** (S9's state) is `assistant/inbox/ledger` since step 2 of #43790, moved by a replayable script and checked
+  with Postgres and the race detector. Since the last of #43790's steps nothing outside it holds its items: the sources
+  (`inbox/source`), the models' answers (`inbox/assist`) and the tasks (`task/inboxlink`) change them in steps of it.
+- **S9** is taken in #43790's steps: the book, then user actions and rules, sending, sources, triage, suggestions and the
+  task bridge. One item stays one record with one owner.
 
 **D12 in detail.** #9117 ended Inbox wire generation, and nothing in this plan depends on it. Since #9117 the generator
 (`scripts/gen/extension_schema.py`, its `schema/wire/` channel) writes Go into assistantwire

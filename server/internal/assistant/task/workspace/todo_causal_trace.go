@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/freshness"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/todo/journey"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	todovisual "github.com/nwverse/persona/server/internal/assistant/todo/visual"
@@ -52,14 +53,12 @@ func (c *Component) CausalTraceRoutes() {
 // binds the Wave 0 /tasks twins (#34278 S1) to the same handlers; these are full-credentials-only and the Task Kernel
 // is graduated on, so the core host registration is equivalent to the gated task entry for every admitted caller.
 func (c *Component) JourneyRoutes() {
-	c.host.Handle(assistantwire.RouteTodoVisual, c.VisualHandler())
-	c.host.Handle(assistantwire.RouteTodoJourney, c.JourneyHandler())
 	c.host.Handle(assistantwire.RouteTaskVisual, c.VisualHandler())
+	c.host.Handle(assistantwire.RouteTodoJourney, c.JourneyHandler())
 	c.host.Handle(assistantwire.RouteTaskJourney, c.JourneyHandler())
 }
 
-// VisualHandler is the adaptive visual write handler shared by the legacy /todos/{id}/visual route and its
-// /tasks/{id}/visual twin, so both entries run one implementation.
+// VisualHandler is the adaptive visual write handler for the /tasks/{id}/visual entry.
 func (c *Component) VisualHandler() http.HandlerFunc {
 	return todovisual.HTTPHandler(c.host.Store, c.host.TodoViewNow)
 }
@@ -152,6 +151,11 @@ func (c *Component) JourneyInput(ctx context.Context, todo TraceTask, lifecycleA
 	if err != nil {
 		return journey.Input{}, err
 	}
+	if sv := in.Todo.Supervision; sv != nil {
+		if err := records.ReviewTimeline(ctx, c.host.Store(), todo.ID(), &sv.Reviews); err != nil {
+			return journey.Input{}, err
+		}
+	}
 	in.Todo.ID, in.Todo.Title = assistantwire.TodoJourneyID(todo.ID()), todo.Title()
 	in.Queue = append(in.Queue, c.host.QueueOf(ctx, todo.ID())...)
 	if rows, readErr := c.host.ListTodoBlockers(ctx, todo.ID()); readErr == nil {
@@ -185,6 +189,9 @@ func (c *Component) JourneyInput(ctx context.Context, todo TraceTask, lifecycleA
 	}
 	todoruntime.ObserveJourneyRuns(ctx, &in, c.host.RunSessions)
 	fullDetails := len(full) == 0 || full[0]
+	if fullDetails {
+		c.hydrateReportProgress(ctx, todo.ID(), &in)
+	}
 	waiting, askedAt, pending, known, cannot := c.host.AskWaiting(ctx, todo, fullDetails)
 	in.PendingDecisionKnown = known
 	if waiting {

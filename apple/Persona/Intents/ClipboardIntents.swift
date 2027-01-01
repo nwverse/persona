@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import PersonaWire
 
 /// "Send Clipboard to Computer" (#3064): the phone's clipboard, or the text a shortcut passes in, onto a computer's
 /// clipboard. Reading the clipboard from a shortcut may ask "Allow Paste?"; a shortcut that starts with Get Clipboard and

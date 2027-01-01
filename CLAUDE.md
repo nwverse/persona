@@ -42,10 +42,10 @@ Stay within the issue. List other worthwhile work at the end of the PR and leave
      New guarded stable public contracts need production evidence from two independent domains, even for experimental work.
   3. Bundle in `server/extensions/<id>` only for a documented hard requirement an external package cannot meet. Get Core approval,
      add a `builtin_standard` allowlist entry and use the same public SDK.
-  4. Core is the last resort. Keep vertical features out of existing Core files and new `server/internal/` packages.
-     Never add a temporary Core implementation (`internal_temp`).
+     - Next, before 4: a built-in module, `server/internal/modules/<id>`, only on [three conditions](docs/architecture/core-and-modules.md#how-to-add-a-module).
+  4. Core is the last resort. Keep vertical features out of Core files and any other new `server/internal/` package. Never add `internal_temp` code.
 - **Core review.** Any non-test change in the `core` tier of `schema/core-paths.txt` requires the `core-change` label and falsifiable
-  Q1–Q3 answers under `## Why this must change the core`. Module directories are unaffected.
+  Q1–Q3 answers under `## Why this must change the core`. Module directories are unaffected, but registering a module is a Core change.
   `ma-review` / `ma-merge` enforce this (`CONTRIBUTING.md`, "Changing Persona Core").
 - Leave old tracker references (`#N` through 2026-11-07 by `git blame`) intact. Cite current issue numbers in new text
   (`docs/operations/collaboration.md`, "Rules"). For crash reports or tester feedback, scrub the issue, include a dedupe
@@ -67,8 +67,7 @@ Stay within the issue. List other worthwhile work at the end of the PR and leave
 ### Language
 
 - Use natural English throughout, including comments, docs (`scripts/ci/docs_english_ratchet.py`), commits, PR titles and bodies,
-  issues and discussions. Keep `README.md` and `README.zh-CN.md` equivalent in the same PR. Generate both sets of images with
-  `scripts/assets/make_readme_assets.py`.
+  issues and discussions. Keep `README.md` and `README.zh-CN.md` equivalent in the same PR, without committing images under `docs/`.
 - All user-facing strings ship together in `en`, `zh-Hans` and `ja` through [localization resources](docs/protocol/i18n.md).
   Use `apple/Shared/Localization/Localizable.xcstrings`, `web/src/i18n/locales/`, Android `res/values*/strings.xml`
   and `server/internal/i18n/locales/`. On Apple use `String(localized:)` / `Text`, run
@@ -86,7 +85,7 @@ Enforce each rule in the strongest available type or check. Baselines can only f
 Server cores hold value objects, never primitives, and have no exported fields, getters or setters. Use only parse,
 new or restore, with a staged builder beyond four inputs. Export data only via `Accept(visitor)` and adapter `Wire()`.
 Pass in clocks and IDs. Return failures as `outcome.Of` (`server/internal/CLAUDE.md`, `docs/server/architecture.md`, "Domain model").
-Declare `//persona:layer` in every new server package. Start with `python3 scripts/gen/new_domain_slice.py go <dir> --doc "…"` and run `go test ./<pkg>/...`.
+Declare `//persona:layer` in each new server package. Use `python3 scripts/gen/new_domain_slice.py go <dir> --doc "…"`. Run focused tests in `server/`.
 
 ### Server and data
 
@@ -109,8 +108,9 @@ Declare `//persona:layer` in every new server package. Start with `python3 scrip
 
 ### Platform and UI
 
-- Before changing UI or interactions, read `docs/design/AGENT_CHECKLIST.md` and relevant parts of
-  `docs/design/PRINCIPLES.md` and `docs/design/DESIGN_SYSTEM.md`. Read `docs/apple/performance.md` before changing `apple/`.
+- Before changing UI or interactions, read `docs/design/AGENT_CHECKLIST.md` and relevant parts of `docs/design/PRINCIPLES.md` and
+  `docs/design/DESIGN_SYSTEM.md`. Read `docs/apple/performance.md` before changing `apple/`. Mobile clients (iOS, Android, HarmonyOS)
+  unify on iOS for interactions, layouts, experiments and visual feel, keeping only documented platform-mandated differences.
 - Preserve layouts and visibility on upgrade. Register new optional UI entries and all new entries into conversations or the root shell
   in `spec/ui-governance/slots.json`. Use the unified slots and ship entries **hidden by default**. Scope explicit default or layout
   changes in both issue and PR with light/dark before-and-after screenshots.
@@ -120,18 +120,17 @@ Declare `//persona:layer` in every new server package. Start with `python3 scrip
   The [PICO Space Pro APK](android/spacepro/CLAUDE.md) stands alone outside phone `feature` and `module` directories. Its temporary
   `android` root at `android/spacepro/` keeps all 22 exclusions governed, including 11 registered window hosts, conversation/composer,
   top-level Settings, host control builders and 5 protected names.
-- Meet the quality bar of a top App Store app. Inspect light and dark simulator screenshots of every changed screen, including watch,
-  using DEBUG launch arguments and `xcrun simctl io <udid> screenshot` (`docs/operations/testing.md`).
-  Show review captures in the PR body or a comment. Never commit them to `main` or push separate branches for them
-  (`artifacts/*`, `pr-assets/*`, `docs/operations/collaboration.md`, "Screenshots in PRs"). Only generated README/store images
-  in `docs/assets/` and app resources belong in the repository (`scripts/test/test_no_committed_screenshots.py`).
+- Meet the quality bar of a top App Store app. Check changed screens on every affected client, OS and form factor (including watch).
+  Headless Linux cannot replace real OS/device checks. Inspect scrubbed light/dark screenshots for each target and attach them
+  to the PR body or comments, never in git. Missing coverage or screenshots must block merge (P1).
+  See [UI evidence](docs/review/ux-invariants.md#ui-acceptance-by-platform-p1) and `docs/operations/testing.md` for Apple captures.
 
 ## Build and verify
 
-Check your changes once and run affected-area checks once at the end. Do not repeat passing checks or benchmark unless asked.
-Portable entries include `scripts/ci/server.sh`, `scripts/ci/web.sh`, `scripts/ci/android.sh`, `scripts/ci/apple.sh`,
-`scripts/ci/scripts.sh` and `scripts/ci/runtimes.sh`. Always run `python3 scripts/privacy_check.py`.
-For docs run path, section, wire and Go-path tests. See [commands and exceptions](docs/operations/development-workflow.md#build-and-verify).
+While developing, run only the tests your change is about. Before pushing, run `scripts/check-fast.sh` once. It picks the checks for
+your diff (privacy and docs included), queues heavy steps and prints rerun commands. For lanes it names but does not run, use
+`scripts/ci/<lane>.sh`. Add `-race` only for changed concurrency. Do not repeat passing checks or benchmark unless asked.
+See [commands and exceptions](docs/operations/development-workflow.md#build-and-verify).
 
 ## Most common pitfalls
 

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -64,10 +65,10 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 			}
 			// A queued task is deliberately waiting for the admission queue loop: leave it for that loop, do not fail
 			// it as an interrupted start (#6909).
-			if pt.TodoID == "" || pt.Error != "" || pt.Start != nil && pt.startAttempt == nil || pt.Queue != nil {
+			if pt.TodoID == "" || pt.Error != "" || pt.Start != nil && pt.startAttempt == nil || pt.Queue != nil || pt.closedAdmission != nil {
 				continue
 			}
-			if (pt.startAttempt == nil && p.UpdatedAt.Before(before.Add(-pt.planStartTimeout()))) || s.taskStartOnWay(pt.TodoID) {
+			if (pt.startAttempt == nil && p.UpdatedAt.Before(before.Add(-pt.planStartTimeout()))) || s.taskStartInFlight(pt.TodoID) {
 				continue
 			}
 			if pt.startAttempt != nil {
@@ -100,23 +101,28 @@ func (s *Service) recoverTaskStarts(ctx context.Context, before time.Time) error
 			if err := s.patchPlanTask(ctx, p.ID, i, func(t *PlanTask) { t.Error = reason }); err != nil {
 				failures = append(failures, err)
 			}
-			s.tasks.mu.Lock()
-			s.tasks.receipted[pt.TodoID] = time.Now()
-			s.tasks.mu.Unlock()
-			if _, err := s.appendFeed(ctx, p.Conversation, feedReceipt, pt.TodoID, receiptBody{Title: pt.Title, State: "failed",
-				Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})}); err != nil {
+			if err := s.reportInterruptedStart(ctx, p, pt, reason); err != nil {
 				failures = append(failures, err)
-			}
-			if todo, ok := s.todoNow(pt.TodoID); ok {
-				s.taskStartFailed(ctx, todo, pt.Machine, pt.Start, reason)
-				s.taskReport(todo, reportFailed, pt.Machine, [2]string{}, reason, nil)
 			}
 		}
 	}
 	if queueErr != nil {
 		failures = append(failures, queueErr)
 	} else {
-		s.recoverAdmissionQueueClaimsIn(ctx, queuePlans, before)
+		failures = append(failures, s.recoverAdmissionQueueClaimsIn(ctx, queuePlans, before))
 	}
 	return errors.Join(failures...)
+}
+
+func (s *Service) reportInterruptedStart(ctx context.Context, p *TaskPlan, pt PlanTask, reason string) error {
+	s.tasks.mu.Lock()
+	s.tasks.receipted[pt.TodoID] = time.Now()
+	s.tasks.mu.Unlock()
+	_, err := s.appendFeedAt(ctx, p.Conversation, feedReceipt, pt.TodoID, receiptBody{Title: pt.Title, State: "failed",
+		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})}, time.Now())
+	if todo, ok := s.todoNow(pt.TodoID); ok {
+		s.taskStartFailed(ctx, todo, pt.Machine, pt.Start, reason)
+		s.taskReport(todo, reports.Failed, pt.Machine, [2]string{}, reason, nil)
+	}
+	return err
 }

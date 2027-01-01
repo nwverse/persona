@@ -5,14 +5,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"maps"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -33,9 +35,9 @@ func (s *Service) lateGrant(ctx context.Context, a askTodo, choices []askChoice)
 		card = askround.ExpiredCard(ctx, st, a)
 	}
 	t, open := s.todoNow(string(card.TodoID))
-	brief, _ := s.briefOfTodo(t.ID)
+	brief, _ := s.tbriefs.OfTodo(s, t.ID)
 	if pred, linked := s.todoPredecessor(ctx, t); open && t.DoneAt == nil && linked && pred.executionNeedsApproval() {
-		r, ok = askround.LateGrant(card, choices, pred.agent.LinkedAt, t.ReopenedAt, s.todoStages(ctx)[t.ID].ReadonlyAt, brief.scopeRevision())
+		r, ok = askround.LateGrant(card, choices, pred.agent.LinkedAt, t.ReopenedAt, s.taskStage(ctx, t.ID).ReadonlyAt, brief.ScopeRevision())
 	}
 	return card, r, ok
 }
@@ -56,48 +58,32 @@ func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]boo
 	}
 	b.Unlock()
 	for _, a := range records {
-		t, exists := s.todoNow(string(a.TodoID))
-		// A default reserves the answer even after its sending claim expires; DueAt alone may only mean a reminder.
-		if !exists || t.DoneAt != nil || a.ByDefault || !a.AnsweredAt.IsZero() || !a.DroppedAt.IsZero() || a.Held(time.Now()) || len(a.Questions) == 0 {
+		if _, has := out[string(a.TodoID)]; has || a.ByDefault || !a.AnsweredAt.IsZero() || !a.DroppedAt.IsZero() || a.Held(time.Now()) || len(a.Questions) == 0 {
 			continue
 		}
-		if _, has := out[string(a.TodoID)]; has {
+		// Open tasks stay resident. A retained question must not restore a closed task group.
+		t, exists := s.todos.resident(string(a.TodoID))
+		if !exists || t.DoneAt != nil {
 			continue
 		}
 		questions := s.askTodoQuestions(ctx, a)
-		ask := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide, Verdict: strings.Join(a.Questions, " / "),
-			Question: a.Questions[0], AskedAt: a.AskedAt, WhyOwner: a.WhyOwner()}, Questions: questions,
+		ask := todoAsk{TodoDecisionAsk: a.Decision(questions), Questions: questions, SourceCheck: a.SourceCheck(t.ReopenedAt),
 			AskConversation: string(a.SessionID)} // homes it in the asking conversation's Needs-you tray (#1617)
-		ask.Deadline, ask.Default = askround.ExpiredQuestionDeadline(a)
-		// Legacy rows mark their first option as recommended. Only use that contract for a real recommendation;
-		// the questions above always retain the original order and choices without inventing one.
-		if len(questions) == 1 && !questions[0].MultiSelect {
-			q := questions[0]
-			if i := slices.IndexFunc(q.Options, func(o proto.QuestionOption) bool { return o.Label == q.Recommend }); i >= 0 {
-				ask.Recommend = q.Recommend
-				ask.Options = append(ask.Options, DecisionOption{Label: q.Options[i].Label, LeadsTo: q.Options[i].Description})
-				for j, o := range q.Options {
-					if j != i {
-						ask.Options = append(ask.Options, DecisionOption{Label: o.Label, LeadsTo: o.Description})
-					}
-				}
-			}
-		}
 		out[string(a.TodoID)] = ask
 	}
 }
 
 // openExpiredQuestion returns a's expired ask record and open to-do when asked names its current waiting round.
-// Callers must hold reviewDismissals.actions when committing an answer; read-only callers still get an accurate snapshot.
+// Callers must have the task's turn when committing an answer; read-only callers still get an accurate snapshot.
 func (s *Service) openExpiredQuestion(ctx context.Context, id, asked string) (askTodo, Todo, bool, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return askTodo{}, Todo{}, false, errAcceptStore
+		return askTodo{}, Todo{}, false, acceptance.ErrStore
 	}
 	s.askTodos.Lock()
 	loaded := s.loadAskTodosLocked(ctx)
 	s.askTodos.Unlock()
 	if !loaded {
-		return askTodo{}, Todo{}, false, errAcceptStore
+		return askTodo{}, Todo{}, false, acceptance.ErrStore
 	}
 	a, exists := s.askTodoOf(ctx, id)
 	t, open := s.todoNow(id)
@@ -116,7 +102,7 @@ func (s *Service) answerExpiredQuestionAsk(ctx context.Context, ask ownAsk, in a
 		return err
 	}
 	if !open || len(a.Questions) == 0 {
-		return errAskStale
+		return acceptance.ErrRoundOver
 	}
 	if in.Outcome == answerLater {
 		out.Outcome = assistantwire.TodoAskOutcomeLater
@@ -132,13 +118,17 @@ func (s *Service) answerExpiredQuestionAsk(ctx context.Context, ask ownAsk, in a
 	switch {
 	case in.Option != "":
 		result, err = s.chooseExpiredQuestion(withOwnerDecisionAnswer(ctx), ask.todo, ask.round, in.Option, nil)
-	case in.Text != "":
+	case in.Text != "" || len(in.Images) > 0:
 		questions := s.askTodoQuestions(ctx, a)
 		if len(questions) != 1 {
 			return errDecisionOption
 		}
+		choice := strings.TrimSpace(in.Text)
+		if choice == "" {
+			choice = taskapp.DecisionReplyChoice("", len(in.Images), decisionTextMax, s.botLang(ctx))
+		}
 		result, err = s.chooseExpiredQuestion(withOwnerDecisionAnswer(ctx), ask.todo, ask.round, "",
-			map[string]string{questions[0].Question: strings.TrimSpace(in.Text)})
+			map[string]string{questions[0].Question: choice})
 	default:
 		return errAnswerNeeded
 	}
@@ -150,8 +140,8 @@ func (s *Service) answerExpiredQuestionAsk(ctx context.Context, ask ownAsk, in a
 
 // chooseExpiredQuestion uses the same manual-decision ledger and return-to-asker path, not task acceptance.
 func (s *Service) chooseExpiredQuestion(ctx context.Context, id, asked, option string, answers map[string]string) (acceptResult, error) {
-	s.reviewDismissals.actions.acquire(id)
-	defer s.reviewDismissals.actions.release(id)
+	turn := s.accept.BeginTurn(id)
+	defer turn.End()
 	a, t, ok, err := s.openExpiredQuestion(ctx, id, asked)
 	if err != nil || !ok {
 		return acceptResult{}, err
@@ -186,12 +176,12 @@ func (s *Service) chooseExpiredQuestion(ctx context.Context, id, asked, option s
 	}
 	st := s.todoDB()
 	if st == nil {
-		return acceptResult{}, errAcceptStore
+		return acceptResult{}, acceptance.ErrStore
 	}
 	// A close may have claimed the drop while the inline form was being validated.
 	a, claimed, err := s.claimAskTodoChecked(ctx, id, true, true)
 	if err != nil {
-		return acceptResult{}, errors.Join(errAcceptStore, err)
+		return acceptResult{}, errors.Join(acceptance.ErrStore, err)
 	}
 	if !claimed {
 		return acceptResult{}, nil
@@ -223,6 +213,38 @@ func (s *Service) chooseExpiredQuestion(ctx context.Context, id, asked, option s
 	return acceptSucceeded(), nil
 }
 
+// expiredAnswerCommit is what one answer's commit changes of the to-dos and the questions (relay.AnswerCommit). Their locks
+// are held throughout.
+type expiredAnswerCommit struct {
+	s            *Service
+	ctx          context.Context
+	todo, askKey string
+	records      []askTodo               // the questions with this one answered
+	images       []db.DecisionImageInput // to save after the commit, if any
+	inserted     []db.TodoDecisionRow
+	done         [][2]string
+}
+
+func (c *expiredAnswerCommit) Records() (key string, value any) { return askTodosKey, c.records }
+
+// Uncertain: a commit whose reply was lost may already be durable. Force subsequent readers to reload; the deferred claim
+// release also rereads before writing anything.
+func (c *expiredAnswerCommit) Uncertain(error) { c.s.todos.reread() }
+
+func (c *expiredAnswerCommit) Committed(row *db.TodoRow, added []db.TodoDecisionRow) error {
+	if c.images != nil {
+		if err := c.s.tasks.replyImages.Save(c.ctx, c.s.store(), c.todo, c.askKey, c.images); err != nil {
+			return err
+		}
+	}
+	c.s.askTodos.SetList(c.records)
+	c.inserted = added
+	if row != nil {
+		_, c.done, _ = c.s.setTodoRow(c.todo, *row, nil)
+	}
+	return nil
+}
+
 // Inline acceptance is a durable outbox commit, not a send followed by best-effort bookkeeping. The complete answer,
 // AnsweredAt, closed to-do and original relay (including its stable once_id inputs) commit before delivery may start.
 func (s *Service) commitExpiredQuestionAnswer(ctx context.Context, st todoStore, a askTodo, title string, choices []askChoice) error {
@@ -241,10 +263,17 @@ func (s *Service) commitExpiredQuestionAnswer(ctx context.Context, st todoStore,
 			SourceMessage: "inline-answer:" + source, Question: decisionText(c.Question), Choice: c.Choice,
 			Source: db.DecisionManual, CreatedAt: now.Add(time.Duration(i) * time.Microsecond)})
 	}
-	msg := relayMsg{From: string(a.TodoID), FromTitle: "待办「" + title + "」", Tool: askAnswerTool, // i18n-ignore: existing relay label
+	msg := relay.Message{From: string(a.TodoID), FromTitle: "待办「" + title + "」", Tool: relay.AskAnswerTool, // i18n-ignore: existing relay label
 		Text: askround.AnswerTo(a, s.location(ctx), choices, false, false, false), At: now, QueuedAt: now}
-	var inserted []db.TodoDecisionRow
-	var doneKeys [][2]string
+	askKey := taskapp.DecisionReplyAskKey(a.AskedAt)
+	commitCtx, pendingImgs, needsSave := s.tasks.replyImages.BindAnswerCommit(ctx, s.store(), askKey)
+	if len(pendingImgs) > 0 {
+		msg.DecisionImageRefs = taskapp.EncodeRelayImageRefs([][2]string{{string(a.TodoID), askKey}})
+	}
+	commit := expiredAnswerCommit{s: s, ctx: ctx, todo: string(a.TodoID), askKey: askKey}
+	if needsSave {
+		commit.images = pendingImgs
+	}
 	err = func() error {
 		// No published state or delivery may observe a part of the transaction. Match the to-do writer's
 		// lock order, then guard both settings against concurrent saves until memory follows the commit.
@@ -252,46 +281,20 @@ func (s *Service) commitExpiredQuestionAnswer(ctx context.Context, st todoStore,
 		defer s.todos.writing.Unlock()
 		s.askTodos.Lock()
 		defer s.askTodos.Unlock()
-		s.relays.mu.Lock()
-		defer s.relays.mu.Unlock()
-		if !s.relayLocked(ctx) {
-			return errAcceptStore
-		}
 		records := slices.Clone(s.askTodos.List())
+		commit.records = records
 		i := slices.IndexFunc(records, func(r askTodo) bool { return r.TodoID == a.TodoID })
 		if i < 0 {
-			return errAcceptStore
+			return acceptance.ErrStore
 		}
 		records[i].AnsweredAt, records[i].ClaimedAt = now, time.Time{}
 		records[i].ClaimedRun = nil
-		relay := s.relays.st
-		relay.Queue = maps.Clone(relay.Queue)
-		msg.Depth = len(relay.Queue[to]) + 1
-		relay.Queue[to] = append(slices.Clone(relay.Queue[to]), msg)
-		values, err := s.relays.rows.Values(relayKey, relay)
-		if err != nil {
-			return errors.Join(errAcceptStore, err)
-		}
-		values[askTodosKey] = records
-		row, added, err := st.CommitTodoAnswer(ctx, string(a.TodoID), decisions, values, now)
-		if err != nil {
-			s.observeStoreWriteErr(err)
-			// A commit whose reply was lost may already be durable. Force subsequent readers to reload;
-			// the deferred claim release also rereads before writing anything.
-			s.relays.loaded = false
-			s.todos.mu.Lock()
-			s.todos.loaded = false
-			s.todos.unlockMutated()
-			return errors.Join(errAcceptStore, err)
-		}
-		s.askTodos.SetList(records)
-		s.relays.st = relay
-		s.relays.persisted = cloneRelayState(relay)
-		s.relays.rows.Invalidate()
-		s.relays.rev++
-		inserted = added
-		if row != nil {
-			_, doneKeys, _ = s.setTodoRow(string(a.TodoID), *row, nil)
+		err := s.relays.CommitExpiredAnswer(ctx, commitCtx, st, &commit, to, msg, decisions, now)
+		switch {
+		case errors.Is(err, relay.ErrUnreadable):
+			return acceptance.ErrStore
+		case err != nil:
+			return errors.Join(acceptance.ErrStore, err)
 		}
 		return nil
 	}()
@@ -300,16 +303,16 @@ func (s *Service) commitExpiredQuestionAnswer(ctx context.Context, st todoStore,
 	}
 	// Side effects happen only after the whole answer commits. Do not call askTodoDecided per question: this
 	// submission is already terminal and owns exactly one complete relay, including when its to-do was deleted.
-	for _, row := range inserted {
+	for _, row := range commit.inserted {
 		s.todoDecisionEvent(row)
 		s.parkDecided(context.WithoutCancel(ctx), row)
 		if postable(row) {
 			s.postThreadEvent(ctx, row.TodoID, row.SourceMachine, row.SourceSession, larkhost.ThreadEvent{Kind: larkhost.ThreadDecision, Text: decisionformat.Line(row.Question, row.Choice)})
 		}
 	}
-	s.todoRowSet(ctx, doneKeys)
+	s.todoRowSet(ctx, commit.done)
 	s.recordLateAnswer(a, choices, "", "")
-	go s.releaseHeldAsks(to)
+	go s.ReleaseHeldAsks(to)
 	if c, ok := s.session(ctx, machine, to); ok {
 		s.drainRelays(machine, []proto.Session{c})
 	}

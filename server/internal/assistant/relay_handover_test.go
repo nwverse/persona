@@ -6,13 +6,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -142,8 +145,8 @@ func TestHandoverGoesQueuedDeliveredAnswered(t *testing.T) {
 					t.Fatalf("sent at once: %s (%s)", e.State, out)
 				}
 			case "from the queue":
-				if e.State != relayfold.HandoverQueued || d.s.queuedFor(d.leaderID) != 1 {
-					t.Fatalf("while the lead works: %s, %d queued (%s)", e.State, d.s.queuedFor(d.leaderID), out)
+				if e.State != relayfold.HandoverQueued || d.s.relays.QueueCount(d.leaderID) != 1 {
+					t.Fatalf("while the lead works: %s, %d queued (%s)", e.State, d.s.relays.QueueCount(d.leaderID), out)
 				}
 				d.setStatus("", "")
 				drainRelayTest(t, d.s, d.idle(d.leaderID))
@@ -152,8 +155,8 @@ func TestHandoverGoesQueuedDeliveredAnswered(t *testing.T) {
 					t.Fatalf("a try in doubt: %s (%s)", e.State, out)
 				}
 				drainRelayTest(t, d.s, d.idle(d.leaderID)) // not in the transcript yet: still in doubt
-				if s := handoverState(d.s, e.ID); s != relayfold.HandoverQueued || d.s.queuedFor(d.leaderID) != 1 {
-					t.Fatalf("a try in doubt not found: %s, %d queued", s, d.s.queuedFor(d.leaderID))
+				if s := handoverState(d.s, e.ID); s != relayfold.HandoverQueued || d.s.relays.QueueCount(d.leaderID) != 1 {
+					t.Fatalf("a try in doubt not found: %s, %d queued", s, d.s.relays.QueueCount(d.leaderID))
 				}
 				d.f.mu.Lock()
 				d.f.items = append(d.f.items, proto.Item{Seq: len(d.f.items) + 1, Role: "user", Kind: proto.KindText, Text: tried, TS: time.Now()})
@@ -161,8 +164,8 @@ func TestHandoverGoesQueuedDeliveredAnswered(t *testing.T) {
 				advanceRelayLook(t, d.s, d.leaderID, 1)
 				drainRelayTest(t, d.s, d.idle(d.leaderID))
 			}
-			if s := handoverState(d.s, e.ID); s != relayfold.HandoverDelivered || d.s.queuedFor(d.leaderID) != 0 {
-				t.Fatalf("gone in: %s, %d queued", s, d.s.queuedFor(d.leaderID))
+			if s := handoverState(d.s, e.ID); s != relayfold.HandoverDelivered || d.s.relays.QueueCount(d.leaderID) != 0 {
+				t.Fatalf("gone in: %s, %d queued", s, d.s.relays.QueueCount(d.leaderID))
 			}
 
 			d.send(t, d.leaderID, d.mainID, `"text":"on it; the fix lands today"`)
@@ -191,19 +194,18 @@ func TestHandoverAnswerIsMatchedOnTheEntries(t *testing.T) {
 			args := `"text":"on it; the fix lands today"`
 			switch after {
 			case "more than an hour": // the hand-over and the hop record both an hour and more old
-				ago := relayHopMemory + time.Minute
+				ago := relay.HopMemory + time.Minute
 				h := &d.s.handovers
 				h.Mu.Lock()
 				aged := h.M[e.ID]
 				aged.At, aged.ChangedAt = aged.At.Add(-ago), aged.ChangedAt.Add(-ago)
 				h.M[e.ID] = aged
 				h.Mu.Unlock()
-				b := &d.s.relays
-				b.mu.Lock()
-				hp := b.st.Hops[d.leaderID]
-				hp.At = hp.At.Add(-ago)
-				b.st.Hops[d.leaderID] = hp
-				b.mu.Unlock()
+				editRelay(t, d.s, func(rs *savedRelay) {
+					hp := rs.Hops[d.leaderID]
+					hp.At = hp.At.Add(-ago)
+					rs.Hops[d.leaderID] = hp
+				})
 			case "the owner spoke to the lead":
 				d.s.UserSpoke(context.Background(), SessionRef{MachineID: "server", SessionID: d.leaderID})
 			case "a third conversation's request":
@@ -217,11 +219,9 @@ func TestHandoverAnswerIsMatchedOnTheEntries(t *testing.T) {
 				t.Fatalf("after %s: %s", after, s)
 			}
 			if after == "a quote in the answer" { // it went free, so the hop record took it for a request of its own
-				b := &d.s.relays
-				b.mu.Lock()
-				_, free := b.quoted[d.mainID+"|"+d.mainID+"/m-owner"]
-				from := b.st.Hops[d.mainID].From
-				b.mu.Unlock()
+				rs := relayNow(t, d.s)
+				_, free := relayMemoryOf(d.s).Quoted[d.mainID+"|"+d.mainID+"/m-owner"]
+				from := rs.Hops[d.mainID].From
 				if !free || from != d.leaderID {
 					t.Fatalf("the answer was not admitted free with the owner's words (free %v, the hop record's request from %q)", free, from)
 				}
@@ -268,11 +268,11 @@ func TestAnAnswerWhileItsHandoverIsInDoubt(t *testing.T) {
 					t.Fatalf("found by the look: %s", s)
 				}
 			} else {
-				for looks := 0; looks < relayLookLimit; looks++ {
+				for looks := 0; looks < relay.LookLimit; looks++ {
 					if looks > 0 {
 						advanceRelayLook(t, d.s, d.leaderID, looks)
 					}
-					if looks == relayLookLimit-1 {
+					if looks == relay.LookLimit-1 {
 						refuseSendsTo(d.f, d.leaderID, nil) // the last look misses, and the message is sent again
 					}
 					drainRelayTest(t, d.s, d.idle(d.leaderID))
@@ -330,7 +330,7 @@ func TestAnExpiredHandoverIsNotAnswered(t *testing.T) {
 func TestAHandoverStateNeverGoesBack(t *testing.T) {
 	s, _ := newQuietService(t)
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	quote := &relayRequest{BriefRequest: BriefRequest{Conversation: "conv1", MessageID: "m1", Text: quotedWords}}
+	quote := &quoteverify.Request{BriefRequest: briefs.BriefRequest{Conversation: "conv1", MessageID: "m1", Text: quotedWords}}
 	made := func() string {
 		t.Helper()
 		id, done := s.handoverFor(context.Background(), "conv1", "lead1", "Lead", quote)
@@ -342,7 +342,7 @@ func TestAHandoverStateNeverGoesBack(t *testing.T) {
 	if !s.handovers.Set(late, relayfold.HandoverDelivered, "", nil) {
 		t.Fatal("not delivered")
 	}
-	s.queueRelay("lead1", relayMsg{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "take this", At: time.Now().UTC(), Handover: late})
+	s.queueRelay("lead1", relay.Message{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "take this", At: time.Now().UTC(), Handover: late})
 	if got := handoverState(s, late); got != relayfold.HandoverDelivered {
 		t.Fatalf("a late queued took a delivered hand-over back to %s", got)
 	}
@@ -384,7 +384,7 @@ func TestAGoneHandoverEndsBeforeItsMessageLeavesTheQueue(t *testing.T) {
 	lead := proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, lead)
 	id, done := s.handovers.For("conv1", "lead1", "Lead", "conv1", "m1")
-	s.queueRelay("lead1", relayMsg{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "take this", At: time.Now().UTC(), Handover: id})
+	s.queueRelay("lead1", relay.Message{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "take this", At: time.Now().UTC(), Handover: id})
 	done()
 	st.watch(id)
 	refuseSendsTo(f, "lead1", errors.New("conversation lead1 is gone"))
@@ -422,7 +422,7 @@ func (o *handoverOrderStore) putSetting(ctx context.Context, key string, v any) 
 	o.mu.Lock()
 	id := o.id
 	o.mu.Unlock()
-	if rs, ok := v.(relayState); ok && id != "" && !slices.ContainsFunc(rs.Queue["lead1"], func(m relayMsg) bool { return m.Handover == id }) {
+	if key == relayStateKey && id != "" && !slices.ContainsFunc(savedRelayOf(v).Queue["lead1"], func(m relay.Message) bool { return m.Handover == id }) {
 		var m map[string]relayfold.Handover
 		if _, err := o.memStore.Setting(ctx, relayfold.HandoversKey, &m); err != nil {
 			return err
@@ -446,9 +446,9 @@ func TestAHandoverQueuedForALostBackgroundSupervisor(t *testing.T) {
 			ctx := context.Background()
 			d := newDispatchPolicyHarness(t)
 			stopHolds(t, d.s)
-			quote := &relayRequest{BriefRequest: BriefRequest{Conversation: d.mainID, MessageID: "m-owner", Text: quotedWords}}
+			quote := &quoteverify.Request{BriefRequest: briefs.BriefRequest{Conversation: d.mainID, MessageID: "m-owner", Text: quotedWords}}
 			id, done := d.s.handoverFor(context.Background(), d.leaderID, d.bgID, "Background", quote)
-			d.s.queueRelay(d.bgID, relayMsg{From: d.leaderID, FromTitle: "Export lead", Tool: "conversation_send", Text: "check this",
+			d.s.queueRelay(d.bgID, relay.Message{From: d.leaderID, FromTitle: "Export lead", Tool: "conversation_send", Text: "check this",
 				At: time.Now().UTC(), Handover: id, Quote: quote})
 			done()
 			to := d.mainID
@@ -461,7 +461,7 @@ func TestAHandoverQueuedForALostBackgroundSupervisor(t *testing.T) {
 			d.s.backgroundLost(ctx, d.bgID, to, d.s.webBase(ctx))
 			e := onlyHandover(t, d.s)
 			if !moves {
-				if e.State != relayfold.HandoverNotDelivered || e.Code != relayfold.HandoverGone || d.s.queuedFor(d.bgID) != 0 {
+				if e.State != relayfold.HandoverNotDelivered || e.Code != relayfold.HandoverGone || d.s.relays.QueueCount(d.bgID) != 0 {
 					t.Fatalf("dropped: %+v", e)
 				}
 				return
@@ -538,7 +538,7 @@ func TestARefusedAnswerLeavesItsHandoverDelivered(t *testing.T) {
 				d.setStatus("", "")
 				refuseSendsTo(d.f, d.mainID, refusal)
 				drainSettled(t, d.s, d.idle(d.mainID))
-				if n := d.s.queuedFor(d.mainID); n != 0 {
+				if n := d.s.relays.QueueCount(d.mainID); n != 0 {
 					t.Fatalf("a refused answer is still queued (%d)", n)
 				}
 			}
@@ -579,8 +579,8 @@ func TestQueuedHandoverThatWillNotGoIsNotDelivered(t *testing.T) {
 			refuseSendsTo(d.f, d.leaderID, tc.err)
 			drainSettled(t, d.s, d.idle(d.leaderID))
 			got := onlyHandover(t, d.s)
-			if got.State != relayfold.HandoverNotDelivered || got.Code != tc.code || d.s.queuedFor(d.leaderID) != 0 {
-				t.Fatalf("%s: %+v, %d queued", tc.name, got, d.s.queuedFor(d.leaderID))
+			if got.State != relayfold.HandoverNotDelivered || got.Code != tc.code || d.s.relays.QueueCount(d.leaderID) != 0 {
+				t.Fatalf("%s: %+v, %d queued", tc.name, got, d.s.relays.QueueCount(d.leaderID))
 			}
 			if tc.name == "refused for good" {
 				waitFor(t, "the line to the sender", func() bool { return d.f.sentTo(d.mainID) == 1 })
@@ -598,7 +598,7 @@ func TestHandoversAreKeptLikeTheQuotes(t *testing.T) {
 	store := &memStore{}
 	s, _ := newQuietServiceOn(t, store)
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	quote := &relayRequest{BriefRequest: BriefRequest{Conversation: "conv1", MessageID: "m1", Text: quotedWords}}
+	quote := &quoteverify.Request{BriefRequest: briefs.BriefRequest{Conversation: "conv1", MessageID: "m1", Text: quotedWords}}
 	if id, done := s.handoverFor(context.Background(), "conv1", "conv2", "Research", quote); id != "" {
 		done()
 		t.Fatalf("a hand-over between two conversations neither of which is a lead: %s", id)

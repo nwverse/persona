@@ -5,12 +5,15 @@ package assistant
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/proto"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A source is counted with its kind, a push no source was named for as untagged (none of the six); the pushes
@@ -127,7 +130,7 @@ func TestCardLedgerReportGoesToTheMainConversationWithoutAPush(t *testing.T) {
 	if !kept[0].Internal {
 		t.Error("the card ledger report is not marked internal")
 	}
-	if shown, _ := s.queuedRelays(); len(shown["conv1"]) != 0 {
+	if shown, _ := s.relays.WaitingSenders(context.Background()); len(shown["conv1"]) != 0 {
 		t.Fatalf("the card ledger report is shown above the composer: %v", shown["conv1"])
 	}
 	if !strings.Contains(kept[0].Text, "Card ledger for "+yesterday.Format(time.DateOnly)) ||
@@ -149,13 +152,7 @@ func seedDecisionForLedgerTest(s *Service, id, whyOwner string) {
 	}
 	s.todos.todos[id] = &Todo{ID: id, Title: "Decision " + id, Origin: "lead1", CreatedAt: now}
 	s.todos.mu.Unlock()
-	s.accept.mu.Lock()
-	s.accept.loaded = true
-	if s.accept.asks == nil {
-		s.accept.asks = map[string]*acceptAsk{}
-	}
-	s.accept.asks[id] = &acceptAsk{Conclusion: true, Outcome: outcomeDecide, Reason: "Choose the next step", Recommend: "Option A", WhyOwner: whyOwner, AskedAt: now}
-	s.accept.mu.Unlock()
+	acceptancetest.Put(s.accept, id, acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "Choose the next step", Recommend: "Option A", WhyOwner: whyOwner, AskedAt: now})
 }
 
 // Pushes count only after NotifyRequest succeeds: held (Held==true) raise the separate Held tally, not totals/Bugs; failed count in neither; legacy zero-value result (Held==false) counts as pushed.
@@ -171,13 +168,10 @@ func TestCardLedgerSkipsHeldPushes(t *testing.T) {
 	if _, err := s.pushResult(withCard(ctx, cardAskHeld), Notification{Title: "held reminder", SessionID: "conv1"}); err != nil {
 		t.Fatalf("pushResult held: %v", err)
 	}
-	s.deliverCard(cardAgentDone, Notification{Kind: assistantwire.NotifyDone, Title: "done held", SessionID: "sess1"})
+	s.deliverCardThen(cardAgentDone, Notification{Kind: assistantwire.NotifyDone, Title: "done held", SessionID: "sess1"}, nil)
 	waitFor(t, "deliverCard held recorded", func() bool { return cardsToday(t, s)[cardAgentDone].Held == 1 })
-	if sent, err := s.pushDecisionErr(ctx, "todo_held"); err != nil || !sent {
-		t.Fatalf("pushDecisionAbout held: sent=%v err=%v", sent, err)
-	}
-	if _, err := (healthHost{s: s}).Notify(ctx, Notification{Kind: assistantwire.NotifyHealthWater, Title: "water", SessionID: "conv1"}); err != nil {
-		t.Fatalf("healthHost.Notify held: %v", err)
+	if receipt, err := s.pushDecisionErr(ctx, "todo_held"); err != nil || receipt == nil || !receipt.Held {
+		t.Fatalf("pushDecisionAbout held: receipt=%v err=%v", receipt, err)
 	}
 	if err := s.remindReply("mac", proto.Session{SessionID: "sess_reply", Title: "Agent", Asks: "ready?", UpdatedAt: time.Now().UTC()}); err != nil {
 		t.Fatalf("remindReply held: %v", err)
@@ -186,7 +180,7 @@ func TestCardLedgerSkipsHeldPushes(t *testing.T) {
 	res, _ := (recordingHost{s: s}).Notify(ctx, recNote)
 	(recordingHost{s: s}).NoteCard(ctx, cardMinutesReady, recNote, res)
 	got := cardsToday(t, s)
-	for _, src := range []string{cardAskHeld, cardAgentDone, cardDecisionDirection, cardHealthWater, cardAgentReply, cardMinutesReady} {
+	for _, src := range []string{cardAskHeld, cardAgentDone, cardDecisionDirection, cardAgentReply, cardMinutesReady} {
 		c := got[src]
 		if c.N != 0 || c.Held != 1 {
 			t.Errorf("held %s = %+v, want N=0 Held=1", src, c)
@@ -195,12 +189,12 @@ func TestCardLedgerSkipsHeldPushes(t *testing.T) {
 	day := time.Now().In(s.location(ctx)).Format(time.DateOnly)
 	rows := s.cardsOn(ctx, day)
 	tally := tallyCards(rows)
-	if tally.Total != 0 || len(tally.Bugs) != 0 || tally.Held != 6 {
-		t.Fatalf("held-only tally = %+v, want Total=0 Bugs=0 Held=6", tally)
+	if tally.Total != 0 || len(tally.Bugs) != 0 || tally.Held != 5 {
+		t.Fatalf("held-only tally = %+v, want Total=0 Bugs=0 Held=5", tally)
 	}
 	report := cardLedgerReport(day, rows)
 	if !strings.Contains(report, "Pushed to the owner's phone: 0.") || !strings.Contains(report, "None of the six (each one a bug): 0.") ||
-		!strings.Contains(report, "Held by push grading (not pushed to phone): 6 — ") || strings.Contains(report, "platform defect") {
+		!strings.Contains(report, "Held by push grading (not pushed to phone): 5 — ") || strings.Contains(report, "platform defect") {
 		t.Fatalf("unexpected held-only report:\n%s", report)
 	}
 	again, _ := newTaskServiceOn(t, st) // Held counts survive a restart through assistant.card_ledger.
@@ -227,7 +221,7 @@ func TestCardLedgerSkipsHeldPushes(t *testing.T) {
 	if _, err := s.pushResult(withCard(ctx, cardTodoRemind), Notification{Title: "err remind", SessionID: "conv1"}); err == nil {
 		t.Fatal("expected pushResult error")
 	}
-	s.deliverCard(cardBriefFallback, Notification{Kind: assistantwire.NotifyDone, Title: "err brief", SessionID: "sess2"})
+	s.deliverCardThen(cardBriefFallback, Notification{Kind: assistantwire.NotifyDone, Title: "err brief", SessionID: "sess2"}, nil)
 	select {
 	case <-errLogged:
 	case <-time.After(3 * time.Second):
@@ -235,9 +229,6 @@ func TestCardLedgerSkipsHeldPushes(t *testing.T) {
 	}
 	if _, err := s.pushDecisionErr(ctx, "todo_held"); err == nil {
 		t.Fatal("expected pushDecisionAbout error")
-	}
-	if _, err := (healthHost{s: s}).Notify(ctx, Notification{Kind: assistantwire.NotifyHealthWater, Title: "water err", SessionID: "conv1"}); err == nil {
-		t.Fatal("expected healthHost.Notify error")
 	}
 	if err := s.remindReply("mac", proto.Session{SessionID: "sess_reply_err", Title: "Agent", Asks: "ready?", UpdatedAt: time.Now().UTC()}); err == nil {
 		t.Fatal("expected remindReply error")
@@ -251,9 +242,6 @@ func TestCardLedgerSkipsHeldPushes(t *testing.T) {
 	}
 	if c := afterErr[cardDecisionDirection]; c.N != 0 || c.Held != 1 {
 		t.Errorf("failed decision_direction = %+v, want unchanged N=0 Held=1", c)
-	}
-	if c := afterErr[cardHealthWater]; c.N != 0 || c.Held != 1 {
-		t.Errorf("failed health_water = %+v, want unchanged N=0 Held=1", c)
 	}
 	if c := afterErr[cardAgentReply]; c.N != 0 || c.Held != 1 {
 		t.Errorf("failed agent_reply = %+v, want unchanged N=0 Held=1", c)
@@ -285,8 +273,8 @@ func TestDecisionAndEscalatedCategorizedByWhyOwner(t *testing.T) {
 	for i, tc := range cases {
 		todoID := "todo_why_" + strconv.Itoa(i)
 		seedDecisionForLedgerTest(s, todoID, tc.why)
-		if sent, err := s.pushDecisionErr(ctx, todoID); err != nil || !sent {
-			t.Fatalf("why=%q pushDecisionAbout: sent=%v err=%v", tc.why, sent, err)
+		if receipt, err := s.pushDecisionErr(ctx, todoID); err != nil || receipt == nil {
+			t.Fatalf("why=%q pushDecisionAbout: receipt=%v err=%v", tc.why, receipt, err)
 		}
 		if got := decisionCardSource(tc.why); got != tc.wantDecisionSrc {
 			t.Errorf("decisionCardSource(%q) = %q, want %q", tc.why, got, tc.wantDecisionSrc)

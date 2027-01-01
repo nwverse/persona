@@ -134,11 +134,19 @@ describe("ProviderWizard from presets", () => {
     expect(rows[2]).toContain("示例 Responses");
     expect(rows[3]).toContain("自定义兼容网关");
     expect(text()).not.toContain("Anthropic 官方");
+    // Built-in preset renders its brand mark; extension presets and custom gateway keep generic icons.
+    const items = [...document.body.querySelectorAll("ul li")];
+    expect(items[0]!.querySelector('[data-provider-brand="zhipu"]')).not.toBeNull();
+    expect(items[0]!.querySelector(".truncate.text-submeta")?.textContent).toBe("国内直接开通");
+    expect(items[0]!.querySelector(".line-clamp-2")).toBeNull();
+    expect(items[1]!.querySelector("[data-provider-brand]")).toBeNull();
+    expect(items[2]!.querySelector("[data-provider-brand]")).toBeNull();
+    expect(items[3]!.querySelector("[data-provider-brand]")).toBeNull();
   });
 
   it("shows grouped presets as one provider row, then its variants", async () => {
     const volc = (id: string, variant: string, title: string) => ({
-      id, plugin: "builtin", group: "volcengine", group_name: "火山方舟", group_description: "按量付费和套餐使用各自独立的 Key",
+      id, plugin: "builtin", group: "volcengine", group_name: "火山方舟", group_description: "火山引擎方舟平台，豆包等系列模型",
       variant_name: variant, name: title, display_name: title, description: `${title} 说明`, kind: "launcher",
       base_url: "https://ark.example.com/api", auth: "bearer", model: "m1",
     });
@@ -150,7 +158,12 @@ describe("ProviderWizard from presets", () => {
     await open();
     expect([...document.body.querySelectorAll("ul li")].map((li) => li.textContent ?? "")).toHaveLength(2);
     const group = [...document.body.querySelectorAll("button")].find((b) => b.textContent?.includes("火山方舟"))!;
+    expect(group.querySelector('[data-provider-brand="volcengine"]')).not.toBeNull();
     expect(group.getAttribute("aria-expanded")).toBe("false");
+    expect(group.textContent).toContain("火山引擎方舟平台，豆包等系列模型");
+    expect(group.textContent).not.toContain("Coding Plan");
+    expect(group.querySelector(".truncate.text-submeta")).not.toBeNull();
+    expect(group.querySelector(".line-clamp-2")).toBeNull();
     expect(document.body.querySelectorAll("ul ul li")).toHaveLength(0);
 
     act(() => group.click());
@@ -160,13 +173,48 @@ describe("ProviderWizard from presets", () => {
     expect(variants[0]).toContain("按量付费");
     expect(variants[1]).toContain("Coding Plan");
     expect(variants[2]).toContain("Agent Plan");
+    expect(document.body.querySelectorAll("ul ul .line-clamp-2")).toHaveLength(0);
+    expect(document.body.querySelectorAll("ul ul .truncate.text-submeta")).toHaveLength(3);
 
     act(() => [...document.body.querySelectorAll<HTMLButtonElement>("ul ul button")][1]!.click());
     await flush();
     expect(text()).toContain("火山方舟 Coding Plan");
+    expect(document.body.querySelector('[data-provider-brand="volcengine"]')).not.toBeNull();
     type(keyInput(), "sk-test-123456");
     await waitAutoTest();
     expect(keyTests()[0]!.body).toMatchObject({ preset: "builtin/volcengine-coding" });
+  });
+
+  it("uses SettingsSelect for preset default model without closing the wizard or submitting the form", async () => {
+    const onClose = vi.fn();
+    testPresets = [
+      {
+        id: "builtin/volcengine", plugin: "builtin", name: "Volcengine Ark", display_name: "火山方舟",
+        description: "火山引擎方舟平台，豆包等系列模型", kind: "launcher", base_url: "https://ark.example.com/api",
+        auth: "bearer", model: "coze-2-2-turbo-261215",
+        models: [
+          { id: "coze-2-2-turbo-261215", name: "Coze 2.2 Turbo" },
+          { id: "doubao-seed-evolving", name: "Doubao Seed Evolving" },
+        ],
+      },
+    ];
+    act(() => root.render(<ProviderWizard existing="new" onClose={onClose} onSaved={() => {}} />));
+    await flush();
+    act(() => button("火山方舟")!.click());
+    act(() => button("更多选项")!.click());
+    expect(document.body.querySelector("select")).toBeNull();
+    const trigger = document.body.querySelector<HTMLButtonElement>('button[data-settings-select][aria-label="默认模型"]')!;
+    expect(trigger).not.toBeNull();
+    expect(trigger.dataset.value).toBe("coze-2-2-turbo-261215");
+    expect(trigger.className).toContain("w-full");
+
+    act(() => trigger.click());
+    const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+    expect(items).toHaveLength(2);
+    act(() => items[1]!.click());
+    expect(trigger.dataset.value).toBe("doubao-seed-evolving");
+    expect(onClose).not.toHaveBeenCalled();
+    expect(calls.some((c) => c.method === "POST" && c.path.endsWith("/launchers"))).toBe(false);
   });
 
   it("takes only the key, tests it with the preset by itself, and saves it with assign", async () => {
@@ -401,7 +449,7 @@ describe("ProviderWizard from presets", () => {
     });
   });
 
-  it("keeps supported chat headers while hiding other unsupported options", async () => {
+  it("keeps supported chat headers and proxy while hiding other unsupported options", async () => {
     await open();
     act(() => button("自定义兼容网关")!.click());
     act(() => button("直接 API")!.click());
@@ -427,8 +475,8 @@ describe("ProviderWizard from presets", () => {
     expect(text()).toContain("上下文限制、分档模型");
     expect(text()).toContain("你仍可在模型列表中为各模型记录上下文窗口");
     expect(document.body.querySelector('textarea[placeholder^="X-Name"]')).toBeNull();
-    expect(document.body.querySelector('input[placeholder="http://127.0.0.1:7890"]')).toBeNull();
-    expect(document.body.querySelector('input[placeholder="localhost,127.0.0.1"]')).toBeNull();
+    expect(document.body.querySelector('input[placeholder="http://127.0.0.1:7890"]')).not.toBeNull();
+    expect(document.body.querySelector('input[placeholder="localhost,127.0.0.1"]')).not.toBeNull();
     expect(document.body.querySelector('input[placeholder="3000000"]')).toBeNull();
     expect(document.body.querySelector('textarea[placeholder^="NAME=value"]')).toBeNull();
     act(() => button("上一步")!.click());
@@ -441,8 +489,8 @@ describe("ProviderWizard from presets", () => {
     act(() => button("下一步")!.click());
     await act(async () => button("保存")!.click());
     const body = calls.find((c) => c.method === "POST" && c.path.endsWith("/launchers"))?.body;
-    expect(body).toMatchObject({ api: "chat", headers: "X-Example: value" });
-    for (const key of ["proxy", "no_proxy", "env", "timeout_ms", "compact_window", "max_context", "effort"]) expect(body).not.toHaveProperty(key);
+    expect(body).toMatchObject({ api: "chat", headers: "X-Example: value", proxy: "http://proxy.example.com", no_proxy: "example.com" });
+    for (const key of ["env", "timeout_ms", "compact_window", "max_context", "effort"]) expect(body).not.toHaveProperty(key);
   });
 
   it("keeps Chat effort metadata while hiding the wizard's thinking controls", async () => {
@@ -494,11 +542,13 @@ describe("ProviderWizard from presets", () => {
     act(() => checkbox.click());
     await act(async () => button("保存")!.click());
     expect(calls.find((c) => c.method === "PUT" && c.path.endsWith("/launchers/chat"))?.body).toMatchObject({
-      env: "", proxy: "", no_proxy: "", timeout_ms: 0, compact_window: 0, max_context: 0,
+      env: "", timeout_ms: 0, compact_window: 0, max_context: 0,
       model: "sonnet", opus_model: "", sonnet_model: "", haiku_model: "", fable_model: "", subagent_force: false,
     });
     expect(calls.find((c) => c.method === "PUT" && c.path.endsWith("/launchers/chat"))?.body).not.toHaveProperty("headers");
     expect(calls.find((c) => c.method === "PUT" && c.path.endsWith("/launchers/chat"))?.body).not.toHaveProperty("effort");
+    expect(calls.find((c) => c.method === "PUT" && c.path.endsWith("/launchers/chat"))?.body).not.toHaveProperty("proxy");
+    expect(calls.find((c) => c.method === "PUT" && c.path.endsWith("/launchers/chat"))?.body).not.toHaveProperty("no_proxy");
   });
 
   it("keeps the Chat Completions protocol when editing", async () => {
@@ -508,6 +558,46 @@ describe("ProviderWizard from presets", () => {
     expect(text()).not.toContain("鉴权方式");
     await act(async () => button("保存")!.click());
     expect(calls.find((c) => c.method === "PUT" && c.path.endsWith("/launchers/chat"))?.body).toMatchObject({ api: "chat", auth: "api_key" });
+  });
+
+  it("retires a passing test and ignores its late response when proxy routing changes", async () => {
+    let resolveFirst: ((response: Response) => void) | null = null;
+    let testRequests = 0;
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split("?")[0]!;
+      if (path.endsWith("/launchers/test") && ++testRequests === 1) {
+        return new Promise<Response>((resolve) => { resolveFirst = resolve; });
+      }
+      return hub(input, init);
+    }));
+    const existing: ProviderView = {
+      name: "routed", kind: "api", api: "messages", base_url: "https://api.example.com", model: "m1", has_key: true,
+      proxy: "http://proxy.example.com:8080", no_proxy: "old.example.com", models: [{ id: "m1" }],
+    };
+    act(() => root.render(<ProviderWizard existing={existing} onClose={() => {}} onSaved={() => {}} />));
+    await flush();
+    act(() => button("下一步")!.click());
+    act(() => button("高级")!.click());
+    type(document.body.querySelector<HTMLInputElement>('input[placeholder="localhost,127.0.0.1"]')!, "*");
+    act(() => button("上一步")!.click());
+    await flush();
+    act(() => button("测试连接")!.click());
+    await flush();
+    expect(resolveFirst).not.toBeNull();
+    act(() => button("下一步")!.click());
+    act(() => button("高级")!.click());
+    type(document.body.querySelector<HTMLInputElement>('input[placeholder="localhost,127.0.0.1"]')!, "original.example");
+    expect(text()).not.toContain("连接成功");
+    await act(async () => resolveFirst!(json({ ok: true, ms: 321, model: "m1" })));
+    expect(text()).not.toContain("连接成功");
+    act(() => button("上一步")!.click());
+    await flush();
+    act(() => button("测试连接")!.click());
+    await flush();
+    expect(keyTests().at(-1)?.body).toMatchObject({ proxy: "http://proxy.example.com:8080", no_proxy: "original.example" });
+    expect(text()).toContain("连接成功");
+    vi.stubGlobal("fetch", originalFetch);
   });
 
   it("leaves a Claude Code that already answers in place unless told otherwise", async () => {
@@ -658,25 +748,92 @@ describe("ProviderWizard device scope", () => {
     expect(put()?.body).not.toHaveProperty("own_service");
   });
 
-  it("explains a provider saved before scopes existed", async () => {
+  it("hides the Devices step for default all-computer sync and ordinary legacy providers without overrides", async () => {
+    await edit({ ...scoped, delivery: "on_demand", own_service: "use", key_machines: [] });
+    act(() => button("下一步")!.click());
+    expect(button("下一步")).toBeUndefined();
+    expect(text()).not.toContain("电脑");
+    await act(async () => button("保存")!.click());
+    for (const k of scopeKeys) expect(put()?.body, k).not.toHaveProperty(k);
+
+    calls.length = 0;
     await edit({ ...scoped, delivery: "push", own_service: "use", legacy_scope: true, key_machines: [] });
+    act(() => button("下一步")!.click());
+    expect(button("下一步")).toBeUndefined();
+    await act(async () => button("保存")!.click());
+    for (const k of scopeKeys) expect(put()?.body, k).not.toHaveProperty(k);
+  });
+
+  it("explains a legacy provider that still carries per-machine key overrides", async () => {
+    await edit({ ...scoped, delivery: "push", own_service: "use", legacy_scope: true, key_machines: ["box"] });
     toDevices();
     expect(text()).toContain("该供应商保存于设备范围功能上线之前");
     await act(async () => button("保存")!.click());
     for (const k of scopeKeys) expect(put()?.body, k).not.toHaveProperty(k);
   });
 
-  it("adds a preset with only the scope fields changed from the defaults", async () => {
+  it("keeps the Devices step when editing providers with non-default isolation (selected, none, skip, push)", async () => {
+    for (const custom of [
+      { ...scoped, share: "selected" as const, scope_machines: ["box"], own_service: "use" as const, key_machines: [] },
+      { ...scoped, share: "none" as const, own_service: "use" as const, key_machines: [] },
+      { ...scoped, share: "all" as const, delivery: "on_demand" as const, own_service: "skip" as const, key_machines: [] },
+      { ...scoped, share: "all" as const, delivery: "push" as const, own_service: "use" as const, key_machines: [] },
+    ]) {
+      await edit(custom);
+      toDevices();
+      expect(text()).toContain("适用电脑范围");
+    }
+  });
+
+  it("hides Devices when adding a preset and sends own_service=use even when assign is off", async () => {
     await open();
     act(() => button("智谱 GLM")!.click());
+    await flush();
+    expect(button("电脑")).toBeUndefined();
     type(keyInput(), "sk-test-123456");
     await waitAutoTest();
-    act(() => button("电脑")!.click());
-    act(() => button("不分发到电脑（仅 Persona 服务器使用）")!.click());
+    expect(button("电脑")).toBeUndefined();
+    // Explicitly turn off assign and verify own_service: "use" is still sent
+    act(() => document.body.querySelector<HTMLButtonElement>('button[role="switch"]')!.click());
     await act(async () => button("保存")!.click());
     await flush();
     const post = calls.find((c) => c.method === "POST" && c.path.endsWith("/launchers"));
-    expect(post?.body).toEqual({ api_key: "sk-test-123456", preset: "builtin/glm", assign: ["assistant", "agent.new"], share: "none" });
+    expect(post?.body).toEqual({ api_key: "sk-test-123456", preset: "builtin/glm", own_service: "use" });
+  });
+
+  it("hides the Devices step when adding a custom gateway and sends own_service=use for launchers only", async () => {
+    await open();
+    act(() => button("自定义兼容网关")!.click());
+    await flush();
+    const inputs = [...document.body.querySelectorAll<HTMLInputElement>("input")];
+    type(inputs.find((i) => i.placeholder.includes("my_gateway"))!, "gw_new");
+    type(inputs.find((i) => i.inputMode === "url")!, "https://gw.example.com");
+    type(keyInput(), "sk-gw-123456");
+    act(() => button("下一步")!.click());
+    // Models step is the last step for new custom gateways (no Devices step)
+    expect(button("下一步")).toBeUndefined();
+    expect([...document.body.querySelectorAll("ol li")].map((li) => li.textContent)).not.toContain("电脑");
+    type(document.body.querySelector<HTMLInputElement>('input[aria-label="手动添加模型 ID"]')!, "m1");
+    act(() => button("添加")!.click());
+    await act(async () => button("保存")!.click());
+    await flush();
+    const post = calls.find((c) => c.method === "POST" && c.path.endsWith("/launchers"));
+    expect(post?.body).toMatchObject({ name: "gw_new", kind: "launcher", own_service: "use" });
+    expect(post?.body).not.toHaveProperty("share");
+    expect(post?.body).not.toHaveProperty("delivery");
+
+    // Reopen fresh for a direct API preset: no Devices disclosure and no own_service field
+    calls.length = 0;
+    act(() => root.render(<ProviderWizard existing={null} onClose={() => {}} onSaved={() => {}} />));
+    await open();
+    act(() => button("示例 Responses")!.click());
+    await flush();
+    expect(button("电脑")).toBeUndefined();
+    type(keyInput(), "sk-api-123456");
+    await act(async () => button("保存")!.click());
+    await flush();
+    const apiPost = calls.find((c) => c.method === "POST" && c.path.endsWith("/launchers"));
+    expect(apiPost?.body).toEqual({ api_key: "sk-api-123456", preset: "example-gateway/api" });
   });
 });
 
@@ -989,6 +1146,50 @@ describe("ProviderWizard with many models", () => {
     act(() => button("下一步")!.click());
     await flush();
     expect(rows()).toEqual(["m1", "stale-old"]);
+  });
+
+  it("auto-fills reported_model from a passing test and lets the user edit or clear it without re-test clobbering (#43195)", async () => {
+    const existing: ProviderView = {
+      ...saved,
+      model: "gateway/team-model-alpha-cc",
+      models: [{ id: "gateway/team-model-alpha-cc" }],
+    };
+    testAnswer = { ok: true, ms: 120, model: "gateway/team-model-alpha-cc", reported_model: "model-alpha-20261118" };
+    act(() => root.render(<><ProviderWizard existing={existing} onClose={() => {}} onSaved={() => {}} /><Toasts /></>));
+    await flush();
+
+    // Run connection test -> auto-populates reported_model on the matching model row.
+    await act(async () => button("测试连接")!.click());
+    await flush();
+    act(() => button("下一步")!.click());
+    await flush();
+    const reportedInput = () => document.body.querySelector<HTMLInputElement>(
+      `input[aria-label="${t("settings-providerwizard.reported_model_aria", { id: "gateway/team-model-alpha-cc" })}"]`,
+    )!;
+    expect(reportedInput().value).toBe("model-alpha-20261118");
+    expect(reportedInput().className).toContain("w-44");
+    expect(reportedInput().className).not.toMatch(/\bw-\[\d+px\]/);
+
+    // Manual edit persists on save.
+    type(reportedInput(), "model-alpha-custom");
+    await act(async () => button("保存")!.click());
+    await flush();
+    const firstPut = calls.find((c) => c.method === "PUT")!;
+    expect(firstPut.body?.models).toEqual([{ id: "gateway/team-model-alpha-cc", reported_model: "model-alpha-custom", no_effort: false }]);
+
+    // Clearing removes the value and prevents a subsequent test from clobbering the user's clear.
+    const clearBtn = document.body.querySelector<HTMLButtonElement>(
+      `button[aria-label="${t("settings-providerwizard.reported_model_clear", { id: "gateway/team-model-alpha-cc" })}"]`,
+    )!;
+    act(() => clearBtn.click());
+    expect(reportedInput().value).toBe("");
+    act(() => button("上一步")!.click());
+    await flush();
+    await act(async () => button("测试连接")!.click());
+    await flush();
+    act(() => button("下一步")!.click());
+    await flush();
+    expect(reportedInput().value).toBe("");
   });
 });
 

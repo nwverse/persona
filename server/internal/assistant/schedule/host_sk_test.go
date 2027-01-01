@@ -34,7 +34,7 @@ func newServiceOnSK(t testing.TB, f *hubST, st platform.Store) *Component {
 	t.Helper()
 	c := newServiceOnST(t, f, st)
 	h := c.host.(*hostST)
-	h.serviceHostStub = serviceHostStub{&hostSK{}}
+	h.serviceHostStub = serviceHostStub{Host: &hostSK{}}
 	mh := &modelsHostST{tagsModelHost: &tagsModelHost{&modelsTestHost{base: h.FakeBase}}, FakeBase: h.FakeBase, schedule: c}
 	h.models = models.New(&modelsHostSK{mh})
 	// As newServiceOnST (the root's withSettings): the fake hub's launchers are each taken as opted in.
@@ -64,7 +64,7 @@ func newTestServiceSK(t testing.TB, f *hubST) *Component {
 // workout, no task asking for facts. Any other method is its own nil Host's, and panics.
 type hostSK struct{ serviceHostStub }
 
-// SpaceCwd is the root's spaceCwd (health.go) for the assistant's own space: the assistant's directory on d
+// SpaceCwd is the root's spaceCwd (track_space.go) for the assistant's own space: the assistant's directory on d
 // (assistantCwd), none on a machine that has not reported its home, as none of the hub's here has. Another space, or
 // a machine with a home, panics.
 func (hostSK) SpaceCwd(_ context.Context, d assistantwire.Device, space string) string {

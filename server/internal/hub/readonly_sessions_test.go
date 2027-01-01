@@ -400,10 +400,7 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 	h.byID["m1"] = m
 	// Advertise a third-party extension prefix and a migratable prefix to verify h.auth blocks them before extensionAPIs.
 	h.keepExtReport("extmgr", &extwire.Report{
-		APIs: []extwire.APIPrefix{
-			{Prefix: "acme-ext"},
-			{Prefix: "lark"},
-		},
+		APIs: []extwire.APIPrefix{{Prefix: "acme-ext"}, {Prefix: "lark"}},
 	})
 	mux := h.routes()
 	srv := httptest.NewServer(mux)
@@ -413,10 +410,22 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 	var relayMu sync.Mutex
 	var lastRelayed map[string][]string
 	quotaUnsupportedBody := []byte(`{"machine":"m1","checked_at":"2026-11-30T00:00:00Z","error":"这个启动器没有设网关地址（用的是默认的官方接口）","unsupported":true}`)
-	relayHTTP := func(raw json.RawMessage) (any, error) {
+	const companions = "/api/v1/assistant/feishu/companions"
+	ext := fakeExtOf(h)
+	relayHTTP := func(method string, raw json.RawMessage) (any, error) {
+		if method == extwire.MethodAuthorize {
+			reply, _, err := ext.Request(t.Context(), method, raw)
+			return reply, err
+		}
+		if method != assistantwire.MethodHTTP {
+			return nil, fmt.Errorf("test manager does not open stream for %s", method)
+		}
 		var req assistantwire.HTTPRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, err
+		}
+		if req.Path == companions && !slices.Equal(req.Header[assistantwire.RoleHeader], []string{roleFull}) {
+			t.Error("companion list relayed without a single full role")
 		}
 		relayMu.Lock()
 		lastRelayed = req.Header
@@ -428,33 +437,13 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 		}
 		return assistantwire.HTTPResponse{Status: http.StatusOK, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(`{"ok":true}`)}, nil
 	}
-	connectGuardManager(t, h, srv.URL, "assistant", func(method string, raw json.RawMessage) (any, error) {
-		if method == assistantwire.MethodHTTP {
-			return relayHTTP(raw)
-		}
-		return nil, fmt.Errorf("test manager does not open stream for %s", method)
-	})
-	connectGuardManager(t, h, srv.URL, "devices", func(method string, raw json.RawMessage) (any, error) {
-		if method == assistantwire.MethodHTTP {
-			return relayHTTP(raw)
-		}
-		return nil, fmt.Errorf("test manager does not open stream for %s", method)
-	})
+	connectGuardManager(t, h, srv.URL, "assistant", relayHTTP)
+	connectGuardManager(t, h, srv.URL, "devices", relayHTTP)
 
 	// 1. Every pattern in the read-only policy must match a real route registered on h.apiMux.
-	samplePathForPattern := func(pattern string) string {
-		path := strings.TrimPrefix(pattern, "GET ")
-		r := strings.NewReplacer(
-			"{mid}", "m1",
-			"{sid}", "s1",
-			"{iid}", "i1",
-			"{id}", "id1",
-			"{name}", "claude",
-		)
-		return r.Replace(path)
-	}
+	samples := strings.NewReplacer("{mid}", "m1", "{sid}", "s1", "{iid}", "i1", "{id}", "id1", "{name}", "claude")
 	for pattern := range httpauth.ReadOnlyRoutes() {
-		req := httptest.NewRequest(http.MethodGet, samplePathForPattern(pattern), nil)
+		req := httptest.NewRequest(http.MethodGet, samples.Replace(strings.TrimPrefix(pattern, "GET ")), nil)
 		_, matched := h.apiMux.Handler(req)
 		if matched != pattern {
 			t.Fatalf("allowlist pattern %q matched %q on h.apiMux", pattern, matched)
@@ -465,12 +454,22 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 	healthRO := mintReadOnlySession(t, mux, h.cfg.Token, `{"label":"health-ro","scopes":["health"]}`)
 	usageRO := mintReadOnlySession(t, mux, h.cfg.Token, `{"label":"usage-ro","scopes":["usage"]}`)
 
+	// Only the authenticated full role may reach the manager's companion list.
+	store.insertRawToken("jd_watch", db.DeviceToken{ID: "watch", Kind: "watch", Role: roleAnswer})
+	extension := ext.issue("example", "Example", []string{"agents.read", "agents.control"})
+	for token, want := range map[string]int{"": 401, extension: 403, "jd_watch": 403, baseRO.Token: 403, h.cfg.Token: 200} {
+		code, body := call(t, mux, http.MethodGet, companions, token, "")
+		if code != want || (want == http.StatusOK && body["ok"] != true) {
+			t.Fatalf("companion list status = %d, want %d with only the full request relayed", code, want)
+		}
+	}
+
 	// 2. All Group A & Group B routes pass h.auth on GET (and HEAD except /api/v1/ws).
 	for pattern, scope := range httpauth.ReadOnlyRoutes() {
 		if scope != "" {
 			continue
 		}
-		path := samplePathForPattern(pattern)
+		path := samples.Replace(strings.TrimPrefix(pattern, "GET "))
 		if pattern == "GET /api/v1/ws" {
 			// HEAD on /api/v1/ws must be rejected with 403.
 			rec := doReadOnlyReq(t, mux, http.MethodHead, path, baseRO.Token, "", "127.0.0.1:41000", nil, nil)
@@ -648,15 +647,13 @@ func TestReadOnlySuppressesFiveSideEffectsAndFiltersData(t *testing.T) {
 	h.machines = []*Machine{m}
 	h.byID["m1"] = m
 
-	h.reported.mu.Lock()
-	h.reported.interactions = map[string]proto.Interaction{
-		"ix_ok":      {ID: "ix_ok", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxQuestion, Summary: "OK-CARD"},
-		"ix_private": {ID: "ix_private", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxQuestion, Private: true, Summary: "PRIVATE-CARD"},
-		"ix_secret":  {ID: "ix_secret", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool, Summary: "SECRET-CARD"},
-		"ix_space":   {ID: "ix_space", MachineID: "m1", SessionID: "sh", Cwd: "/home/me/.persona/health", Kind: proto.IxQuestion, Summary: "SPACE-CARD"},
-		"ix_elicit":  {ID: "ix_elicit", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxElicitation, Summary: "ELICIT-CARD"},
-	}
-	h.reported.mu.Unlock()
+	replacePending(h, "", []proto.Interaction{
+		{ID: "ix_ok", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxQuestion, Summary: "OK-CARD"},
+		{ID: "ix_private", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxQuestion, Private: true, Summary: "PRIVATE-CARD"},
+		{ID: "ix_secret", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool, Summary: "SECRET-CARD"},
+		{ID: "ix_space", MachineID: "m1", SessionID: "sh", Cwd: "/home/me/.persona/health", Kind: proto.IxQuestion, Summary: "SPACE-CARD"},
+		{ID: "ix_elicit", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxElicitation, Summary: "ELICIT-CARD"},
+	})
 
 	mux := h.routes()
 	srv := httptest.NewServer(mux)
@@ -1030,15 +1027,10 @@ func TestReadOnlyShortTTLCacheDoubleCheckAndWSExpiry(t *testing.T) {
 	// Issue a very short-lived (220ms) read-only session well inside the 30s token cache window.
 	ro := mintReadOnlySession(t, mux, h.cfg.Token, `{"label":"short-ttl","ttl":"220ms"}`)
 
-	// Warm the 30s h.devtok.cache via HTTP.
+	// Warm the 30s device-token cache via HTTP (its entry assertions live in
+	// httpauth TestDeviceCacheChecksExpiryOnHit).
 	if rec := doReadOnlyReq(t, mux, http.MethodGet, "/api/v1/machines", ro.Token, "", "127.0.0.1:43000", nil, nil); rec.Code != http.StatusOK {
 		t.Fatalf("initial HTTP before expiry: %d %s", rec.Code, rec.Body.String())
-	}
-	h.devtok.mu.Lock()
-	_, cached := h.devtok.cache[hashToken(ro.Token)]
-	h.devtok.mu.Unlock()
-	if !cached {
-		t.Fatal("expected readonly token to populate 30s token cache")
 	}
 
 	// Connect a live WebSocket before expiry.
@@ -1089,15 +1081,10 @@ func TestReadOnlyShortTTLCacheDoubleCheckAndWSExpiry(t *testing.T) {
 		t.Fatal("trackRelayed context did not cancel at ExpiresAt")
 	}
 
-	// Immediately after expiry (still well within 30s cache TTL), HTTP must return 401 and evict the cache entry.
+	// Immediately after expiry (still well within 30s cache TTL), HTTP must return 401;
+	// the cache eviction itself is asserted in TestDeviceCacheChecksExpiryOnHit.
 	if rec := doReadOnlyReq(t, mux, http.MethodGet, "/api/v1/machines", ro.Token, "", "127.0.0.1:43000", nil, nil); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("HTTP right after expiry within 30s cache window: got %d %s, want 401", rec.Code, rec.Body.String())
-	}
-	h.devtok.mu.Lock()
-	_, stillCached := h.devtok.cache[hashToken(ro.Token)]
-	h.devtok.mu.Unlock()
-	if stillCached {
-		t.Fatal("expired readonly token remained in h.devtok.cache")
 	}
 }
 

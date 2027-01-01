@@ -21,14 +21,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var updateReads = flag.Bool("update-session-reads", false, "rewrite testdata/session_reads_apps_list.json")
 
-// readsFleet is a manager whose machine "mac" lists n sessions (the last one session-<n-1>), half of them in a pane,
-// none working, none touched for two days, and has archived records more sessions the node no longer lists, as the
-// automatic archive leaves them (3 idle days; never removed).
+// readsFleet is a manager whose machine "mac" lists n sessions (the last one session-<n-1>), half in a pane, none
+// working or touched for two days, plus archived records for sessions the node no longer lists (3 idle days; never removed).
 func readsFleet(tb testing.TB, n, records int) *Service {
 	tb.Helper()
 	d := newFleetDevs()
@@ -39,6 +39,7 @@ func readsFleet(tb testing.TB, n, records int) *Service {
 	f.hello.Assistant.Machines = []string{"mac"}
 	f.devices = []Device{{ID: "mac", Home: "/home/u", Reachable: true}}
 	s := New(Options{Hub: f, Store: func() Store { return st }, Devices: d, Logf: func(string, ...any) {}})
+	s.agentPrefs().LoadSnoozes(context.Background()) // before the first setSessions decorates: its retry would otherwise publish the list mid-read
 	old := time.Now().Add(-48 * time.Hour).UTC()
 	list := make([]proto.Session, n)
 	for i := range list {
@@ -75,7 +76,7 @@ func archiveRecords(tb testing.TB, s *Service, n int, at time.Time) {
 	for i := range n {
 		row := proto.Session{MachineID: "mac", SessionID: fmt.Sprintf("gone-%05d", i), Agent: "claude", Cwd: "/code/example",
 			Title: "Fix the login page crash", LastText: strings.Repeat("Example result. ", 12), UpdatedAt: at}
-		next[runtimeListID("mac", row.SessionID)] = agentArchive{Session: archiveSnapshot(row), Archived: true, ChangedAt: at}
+		next[runtimeListID("mac", row.SessionID)] = agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(row)), Archived: true, ChangedAt: at}
 	}
 	if err := s.saveAgentArchivesLocked(ctx, next); err != nil {
 		tb.Fatal(err)
@@ -165,8 +166,10 @@ func readsGoldenFleet(t *testing.T) *Service {
 			UpdatedAt: at, LastText: "Finished."},
 		{SessionID: "plain", Agent: "claude", Cwd: "/code/other", Status: proto.StatusDone, Title: "Other", UpdatedAt: at},
 	}
+	list[1].SetAgentIntroduced(true) // only a worker an Agent started folds under its tab's lead (#42305)
 	s.devs.(*fleetDevs).setSessions("mac", list)
 	ctx := context.Background()
+	s.agentPrefs().LoadPromoted(ctx) // as at startup: an unread worker read before it starts a background pass
 	b := &s.agentArchives
 	if err := b.lock(ctx); err != nil {
 		t.Fatal(err)
@@ -176,7 +179,7 @@ func readsGoldenFleet(t *testing.T) *Service {
 	}
 	rec := func(sess proto.Session, archived bool) agentArchive {
 		sess.MachineID = "mac"
-		return agentArchive{Session: archiveSnapshot(sess), Archived: archived, ChangedAt: at.Add(-time.Hour)}
+		return agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(sess)), Archived: archived, ChangedAt: at.Add(-time.Hour)}
 	}
 	next := map[string]agentArchive{
 		runtimeListID("mac", "archived-listed"): rec(list[3], true),
@@ -186,7 +189,7 @@ func readsGoldenFleet(t *testing.T) *Service {
 			Cwd: "/code/app", Title: "Restored", ParentSessionID: "plain", UpdatedAt: at.Add(-72 * time.Hour)}, false),
 	}
 	other := proto.Session{MachineID: "other", SessionID: "elsewhere", Agent: "claude", Title: "Another machine's", UpdatedAt: at}
-	next[runtimeListID("other", "elsewhere")] = agentArchive{Session: archiveSnapshot(other), Archived: true, ChangedAt: at}
+	next[runtimeListID("other", "elsewhere")] = agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(other)), Archived: true, ChangedAt: at}
 	if err := s.saveAgentArchivesLocked(ctx, next); err != nil {
 		t.Fatal(err)
 	}

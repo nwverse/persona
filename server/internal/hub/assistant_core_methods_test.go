@@ -81,8 +81,8 @@ func TestAssistantToolContextAndActionBusRoundTrip(t *testing.T) {
 	const id = assistantwire.AssistantID
 	a := h.asstOf(id)
 	params := assistantwire.ContextParams{MachineID: "box", SessionID: "conversation"}
-	if got, err := a.Context(ctx, params); err != nil || got.Text == "" || got.CompactInstructions == nil || *got.CompactInstructions == "" {
-		t.Fatalf("context = %+v, %v, want live context and compaction instructions", got, err)
+	if got, err := a.Context(ctx, params); err != nil || got.Text == "" || got.CompactInstructions == nil || *got.CompactInstructions != "" {
+		t.Fatalf("context = %+v, %v, want live context and explicit empty default compaction instructions", got, err)
 	}
 
 	call := assistantwire.ToolCall{Name: "ask_user", MachineID: "box", SessionID: "conversation",
@@ -91,7 +91,7 @@ func TestAssistantToolContextAndActionBusRoundTrip(t *testing.T) {
 	go func() { done <- a.Tool(ctx, call) }()
 	var question proto.Interaction
 	eventually(t, 5*time.Second, "the question from assistant.tool", func() bool {
-		for _, ix := range h.pendingInteractions() {
+		for _, ix := range pendingCardsOf(h) {
 			if ix.SessionID == call.SessionID && ix.Kind == proto.IxQuestion {
 				question = ix
 				return true

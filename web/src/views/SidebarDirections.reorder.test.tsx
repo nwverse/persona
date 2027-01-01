@@ -22,11 +22,13 @@ import { t } from "../i18n";
 import { resetDirectionNames } from "../lib/direction-names";
 import { resetDirectionSessions } from "../lib/direction-sessions";
 import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
+import { endSplitDrag, getActiveSplitDrag, SPLIT_SESSION_DRAG_MIME } from "../lib/split-drag";
+import { parseSplitDragPayload } from "../lib/split-drop";
 import { getState, refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
 import { ConversationRowMenu, type ConversationRowMenuViewProps } from "./ConversationRowMenu";
 import { Sidebar } from "./shell/navigation/Sidebar";
-import { SidebarDirectionRow, SidebarDirectionsSection } from "./SidebarDirections";
+import { SidebarDirectionRow, SidebarDirectionsSection, type SidebarDirectionEntry } from "./SidebarDirections";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -104,6 +106,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  endSplitDrag();
   act(() => root.unmount());
   host.remove();
   reset();
@@ -122,7 +125,7 @@ describe("SidebarDirectionsSection direct drag-and-drop reordering", () => {
   ];
 
   function renderControlled(opts: {
-    list?: typeof entries;
+    list?: readonly SidebarDirectionEntry[];
     onReorder?: (order: string[]) => void;
     hover?: (k: string | null) => void;
     onClickRow?: (id: string) => void;
@@ -209,6 +212,59 @@ describe("SidebarDirectionsSection direct drag-and-drop reordering", () => {
     expect(onReorder).toHaveBeenLastCalledWith(["lead-b", "lead-a", "lead-c"]);
   });
 
+  it("emits Split Stage session drag payload alongside direction reorder MIME and clears it on dragend and drop", () => {
+    const onReorder = vi.fn();
+    renderControlled({
+      list: [
+        entries[0]!,
+        { id: "ext-1", external: { external: true, machine_id: "studio", session_id: "ext-sess" } },
+      ],
+      onReorder,
+    });
+
+    const handleA = host.querySelector<HTMLElement>('[data-direction-drag-handle="lead-a"]')!;
+    const handleExt = host.querySelector<HTMLElement>('[data-direction-drag-handle="ext-1"]')!;
+    const itemExt = host.querySelector<HTMLElement>('[data-direction-drag-item="ext-1"]')!;
+    mockBox(itemExt, 40, 40);
+
+    // 1. Conversation-backed direction sets both direction reorder data and assistant split drag payload.
+    const dt1 = makeDataTransfer();
+    act(() => { handleA.dispatchEvent(dragEvent("dragstart", { dataTransfer: dt1 })); });
+    expect(dt1.getData("application/x-persona-direction")).toBe("lead-a");
+    expect(parseSplitDragPayload(dt1.getData(SPLIT_SESSION_DRAG_MIME))).toEqual({
+      kind: "session",
+      mid: "hub",
+      sid: "lead-a",
+      assistant: true,
+      title: "Alpha",
+    });
+    expect(getActiveSplitDrag()).toEqual({
+      kind: "session",
+      mid: "hub",
+      sid: "lead-a",
+      assistant: true,
+      title: "Alpha",
+    });
+    act(() => { handleA.dispatchEvent(dragEvent("dragend", { dataTransfer: dt1 })); });
+    expect(getActiveSplitDrag()).toBeNull();
+
+    // 2. External Agent direction sets split drag payload without assistant: true, and reorder drop clears split drag.
+    const dt2 = makeDataTransfer();
+    act(() => { handleExt.dispatchEvent(dragEvent("dragstart", { dataTransfer: dt2 })); });
+    expect(parseSplitDragPayload(dt2.getData(SPLIT_SESSION_DRAG_MIME))).toEqual({
+      kind: "session",
+      mid: "studio",
+      sid: "ext-sess",
+      title: "ext-1",
+    });
+    const itemA = host.querySelector<HTMLElement>('[data-direction-drag-item="lead-a"]')!;
+    mockBox(itemA, 0, 40);
+    act(() => { itemA.dispatchEvent(dragEvent("dragover", { clientY: 5, dataTransfer: dt2 })); });
+    act(() => { itemA.dispatchEvent(dragEvent("drop", { clientY: 5, dataTransfer: dt2 })); });
+    expect(onReorder).toHaveBeenLastCalledWith(["ext-1", "lead-a"]);
+    expect(getActiveSplitDrag()).toBeNull();
+  });
+
   it("resets drag state cleanly on dragend cancel without calling onReorder", () => {
     const onReorder = vi.fn();
     renderControlled({ onReorder });
@@ -224,6 +280,23 @@ describe("SidebarDirectionsSection direct drag-and-drop reordering", () => {
     expect(onReorder).not.toHaveBeenCalled();
     expect(itemA.hasAttribute("data-direction-dragging")).toBe(false);
     expect(host.querySelector("[data-direction-drop-line]")).toBeNull();
+  });
+
+  it("does not leave a row stuck dimmed when a capture-phase dragstart listener prevents the native drag", () => {
+    const onReorder = vi.fn();
+    renderControlled({ onReorder });
+    const itemA = host.querySelector<HTMLElement>('[data-direction-drag-item="lead-a"]')!;
+    const handleA = host.querySelector<HTMLElement>('[data-direction-drag-handle="lead-a"]')!;
+    const cancelDrag = (e: Event) => { e.preventDefault(); };
+    window.addEventListener("dragstart", cancelDrag, { capture: true });
+    try {
+      act(() => { handleA.dispatchEvent(dragEvent("dragstart")); });
+    } finally {
+      window.removeEventListener("dragstart", cancelDrag, { capture: true });
+    }
+    expect(itemA.hasAttribute("data-direction-dragging")).toBe(false);
+    expect(itemA.className).not.toContain("opacity-50");
+    expect(onReorder).not.toHaveBeenCalled();
   });
 
   it("preserves normal row click and chevron disclosure, and ignores dragging inside expanded sub-todo rows", async () => {
@@ -248,13 +321,14 @@ describe("SidebarDirectionsSection direct drag-and-drop reordering", () => {
     expect(btnDrag.defaultPrevented).toBe(true);
     expect(host.querySelector("[data-direction-dragging]")).toBeNull();
 
-    // Dragging on an expanded sub-todo link never starts a direction drag.
-    const todoLink = host.querySelector<HTMLAnchorElement>('[data-direction="lead-a"] a[href^="/todos?id=t-1"]')!;
-    expect(todoLink?.getAttribute("href")).toBe("/todos?id=t-1&standalone=1");
-    expect(todoLink).not.toBeNull();
+    // Dragging on an expanded child row never starts a direction drag.
+    const childRow = host.querySelector<HTMLElement>('[data-direction="lead-a"] [data-direction-queued-task="t-1"], [data-direction="lead-a"] [data-conversation-agent]')!;
+    expect(childRow).not.toBeNull();
+    expect(childRow.tagName).toBe("A");
+    expect(childRow.getAttribute("href")).toBe("/todos?id=t-1");
     const itemB = host.querySelector<HTMLElement>('[data-direction-drag-item="lead-b"]')!;
     mockBox(itemB, 40, 40);
-    act(() => { todoLink.dispatchEvent(dragEvent("dragstart")); });
+    act(() => { childRow.dispatchEvent(dragEvent("dragstart")); });
     act(() => { itemB.dispatchEvent(dragEvent("dragover", { clientY: 60 })); });
     act(() => { itemB.dispatchEvent(dragEvent("drop", { clientY: 60 })); });
     expect(onReorder).not.toHaveBeenCalled();

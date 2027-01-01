@@ -173,7 +173,7 @@ internal fun InteractionPanel(
             val canClose = !request.answerLocked && busyId == null && !linkVisible && if (localOnly) onDiscardLocal != null else
                 (request.answerDeliveryState != null || request.id !in uncertainIds) && !RequestExpiry.expired(request.expiresAt, now)
             val cancellationGuard = if (!localOnly && !stoppedWork) rememberQuestionCancellationTapGuard(request.id) else null
-            JIconButton(PhIcons.X, stringResource(if (localOnly) R.string.chat_card_discard_local else R.string.chat_question_close), {
+            val close = {
                 if (canClose) {
                     if (localOnly) onDiscardLocal?.invoke(request)
                     else if (!RequestExpiry.expired(request.expiresAt, Instant.now())) {
@@ -181,7 +181,10 @@ internal fun InteractionPanel(
                         AnswerBuilder.build(request, action).resolution?.let { onResolve(request, it) }
                     }
                 }
-            }, modifier = cancellationGuard?.let { Modifier.questionCancellationTapGuard(it) } ?: Modifier, enabled = canClose)
+            }
+            JIconButton(PhIcons.X, stringResource(if (localOnly) R.string.chat_card_discard_local else R.string.chat_question_close), close,
+                modifier = cancellationGuard?.let { Modifier.questionCancellationTapGuard(it, canClose, close) } ?: Modifier, enabled = canClose)
+            if (cancellationGuard != null) QuestionCancellationConfirmation(cancellationGuard, canClose, request.cardTitle(), close)
         }
     }
     DecisionStack(requests.size, maxHeight, modifier, keyboard = keyboard, keys = ids, counted = counted) { scrolling ->
@@ -324,6 +327,7 @@ internal fun InteractionForm(
     onInterrupt: (() -> Unit)? = null,
     onStop: (() -> Unit)? = null,
     stopping: Boolean = false,
+    bodyHeader: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val scroll = rememberScrollState()
     var planRead by rememberSaveable(interaction.id, interaction.plan) { mutableStateOf(false) }
@@ -357,8 +361,12 @@ internal fun InteractionForm(
     val context = AnswerContext(state = if (unavailable || (blocked && !stoppedWork)) "unknown" else "pending", sending = busy,
         fullPlanRead = planRead)
     val editable = !busy && !unavailable && (!blocked || stoppedWork)
+    val outboundPreviewState = rememberOutboundPreviewExpandState(interaction)
+    val previewBodyShown = interaction.kind == "permission" && !interaction.isSecretRun &&
+        command == null && !interaction.isSecretHandoff
     fun act(action: AnswerAction, value: AnswerDraft = draft) {
         if (supervisorHeld || terminalOnly || RequestExpiry.expired(interaction.expiresAt, Instant.now())) return
+        if (!phoneOutboundActionAllowed(interaction, action, outboundPreviewState, previewBodyShown)) return
         // A stopped card's page turn is navigation only, as on Web. AnswerBuilder may resolve Advance when every
         // question is answered, so only the last page's Submit may produce that Resolution (#6839).
         if (stoppedWork && action == AnswerAction.Advance) {
@@ -374,6 +382,7 @@ internal fun InteractionForm(
     }
     fun enabled(action: AnswerAction): Boolean {
         if (supervisorHeld || terminalOnly) return false
+        if (!phoneOutboundActionAllowed(interaction, action, outboundPreviewState, previewBodyShown)) return false
         if (stoppedWork && action == AnswerAction.Advance) {
             return editable && draft.page < interaction.questions.orEmpty().lastIndex
         }
@@ -398,125 +407,43 @@ internal fun InteractionForm(
     } ?: fallback?.options.orEmpty()
     val commandPair = interaction.dialog?.commandAllowDeny()
     val actions: @Composable () -> Unit = {
-        when (interaction.kind) {
-            // A password card (#1137, #1581): its password, Decline and Run, nothing else.
-            "permission" -> if (interaction.isSecretRun) SecretRunActions(password, { password = it }, editable,
-                canDecline = enabled(AnswerAction.Deny),
-                canRun = AnswerBuilder.build(interaction, AnswerAction.Allow, AnswerDraft(password = password), context).allowed,
-                onDecline = { act(AnswerAction.Deny) }, onRun = { act(AnswerAction.Allow, AnswerDraft(password = password)) },
-                // Room between the dock's divider and the field's label.
-                modifier = Modifier.padding(top = Tokens.Space.s))
-            else if (interaction.isSecretHandoff) SecretHandoffActions(interaction,
-                canDeny = enabled(AnswerAction.Deny), canAllow = enabled(AnswerAction.Allow), canAlways = enabled(AnswerAction.Always),
-                onDeny = { act(AnswerAction.Deny) }, onAllow = { act(AnswerAction.Allow) }, onAlways = { act(AnswerAction.Always) },
-                modifier = Modifier.padding(top = Tokens.Space.s))
-            else if (command != null) DecisionButtons(
-                primary = JAction(stringResource(R.string.chat_tray_send),
-                    enabled = fieldValues["input"].orEmpty().isNotBlank() &&
-                        AnswerBuilder.build(interaction, AnswerAction.Allow, draft.copy(values = fieldValues), context).allowed,
-                ) { act(AnswerAction.Allow, draft.copy(values = fieldValues)) },
-                secondary = JAction(stringResource(R.string.chat_command_input_not_now), enabled = enabled(AnswerAction.Deny)) {
-                    act(AnswerAction.Deny)
-                },
-            )
-            // A card with fields (#4641): its form, Deny and Fill In & Allow, no Always.
-            else if (interaction.hasFieldsForm) PermissionFieldsActions(interaction.fields.orEmpty(), fieldValues, { fieldValues = it }, editable,
-                canDeny = enabled(AnswerAction.Deny),
-                canAllow = AnswerBuilder.build(interaction, AnswerAction.Allow, draft.copy(values = fieldValues), context).allowed,
-                onDeny = { act(AnswerAction.Deny) }, onAllow = { act(AnswerAction.Allow, draft.copy(values = fieldValues)) },
-                modifier = Modifier.padding(top = Tokens.Space.s)) else {
-                PermissionDecisionFooter(interaction, draft, ::enabled) { act(it) }
-            }
-            "plan" -> {
-                val recordedApproval = when (val mode = interaction.recordedPlanThen) {
-                    "default" -> mode to AnswerAction.ApproveStepwise
-                    "acceptEdits", "auto" -> mode to AnswerAction.ApproveEdits
-                    SessionModes.BYPASS -> mode to AnswerAction.ApproveAll
-                    else -> null
-                }
-                if (recordedApproval != null) {
-                    val (mode, action) = recordedApproval
-                    val modeLabel = SessionModes.modeLabel(mode, LocalResources.current) ?: mode
-                    Text(modeLabel, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
-                    DecisionButtons(
-                        primary = JAction(stringResource(R.string.chat_tray_approve), enabled = enabled(action)) { act(action) },
-                        secondary = JAction(stringResource(R.string.chat_plan_reject), enabled = enabled(AnswerAction.Reject)) { act(AnswerAction.Reject) },
-                    )
-                } else {
-                    DecisionButtons(
-                        primary = JAction(stringResource(R.string.chat_plan_approve_edits), enabled = enabled(AnswerAction.ApproveEdits)) { act(AnswerAction.ApproveEdits) },
-                        secondary = JAction(stringResource(R.string.chat_plan_reject), enabled = enabled(AnswerAction.Reject)) { act(AnswerAction.Reject) },
-                        // Web's three ways to approve (Interactions.tsx MODES): "Confirm each step" keeps Claude asking before each edit.
-                        more = listOf(JAction(stringResource(R.string.chat_plan_approve_all), enabled = enabled(AnswerAction.ApproveAll)) { act(AnswerAction.ApproveAll) },
-                            JAction(stringResource(R.string.chat_plan_approve_stepwise), enabled = enabled(AnswerAction.ApproveStepwise)) { act(AnswerAction.ApproveStepwise) }),
-                    )
-                }
-                if (recordedApproval == null || recordedApproval.first == SessionModes.BYPASS) {
-                    Text(stringResource(if (planRead) R.string.chat_plan_approve_all_note else R.string.chat_plan_read_first_note),
-                        style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
-                }
-            }
-            "question" -> if (question != null) {
-                // As on iOS (needsFooter): one single-choice question is answered by tapping an option, so it has no
-                // pages to turn; its only footer is a Submit for the "Other answer" text, once there is some.
-                if (questions.size > 1 || question.multiSelect) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    JTextButton(stringResource(R.string.chat_question_previous), { update(draft.copy(page = draft.page - 1)) }, enabled = draft.page > 0 && editable)
-                    val spokenPage = stringResource(R.string.chat_question_position, draft.page + 1, questions.size)
-                    Text("${draft.page + 1} / ${questions.size}", Modifier.padding(top = Tokens.Space.m).semantics { contentDescription = spokenPage })
-                    val action = if (draft.page == questions.lastIndex) AnswerAction.Submit else AnswerAction.Advance
-                    JTextButton(stringResource(if (draft.page == questions.lastIndex) R.string.chat_question_submit else R.string.chat_question_next), { act(action) }, enabled = enabled(action))
-                } else if (!draft.other[question.question].isNullOrBlank()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    JTextButton(stringResource(R.string.chat_question_submit), { act(AnswerAction.Submit) }, enabled = enabled(AnswerAction.Submit))
-                }
-            }
-            "elicitation" -> ElicitationActions(interaction, draft, editable, ::act)
-            "screen" -> if (secret) {
-                JButton(stringResource(R.string.chat_screen_submit_password), onClick = { act(AnswerAction.TerminalText, AnswerDraft(text = password)) },
-                    enabled = editable && password.isNotEmpty())
-            } else {
-                // The options read as "n of total"; "Say it in the chat instead" is a separate button, not one of them.
-                // A multi-select dialog ticks these and sends them together with the submit row, below.
-                val multi = interaction.dialog?.multi == true
-                val plain = options.filter { it.kind != ScreenOptionKind.Chat }
-                fun positionOf(option: ParsedScreenOption) = plain.indexOfFirst { it === option } + 1 to plain.size
-                if (commandPair != null) {
-                    val allow = draft.copy(option = commandPair.first.key)
-                    val deny = draft.copy(option = commandPair.second.key)
-                    DecisionButtons(
-                        primary = JAction(stringResource(R.string.chat_request_allow),
-                            enabled = AnswerBuilder.build(interaction, AnswerAction.ScreenOption, allow, context).allowed) {
-                            act(AnswerAction.ScreenOption, allow)
-                        },
-                        secondary = JAction(stringResource(R.string.chat_request_deny),
-                            enabled = AnswerBuilder.build(interaction, AnswerAction.ScreenOption, deny, context).allowed) {
-                            act(AnswerAction.ScreenOption, deny)
-                        },
-                    )
-                } else options.forEach { option ->
-                    val value = draft.copy(option = option.key)
-                    val allowed = option.kind != ScreenOptionKind.Unknown &&
-                        AnswerBuilder.build(interaction, AnswerAction.ScreenOption, value, context).allowed
-                    // The terminal's "chat about this" hands the question back to the conversation (iOS "Say it in the chat instead").
-                    if (option.kind == ScreenOptionKind.Chat) JButton(stringResource(R.string.chat_screen_chat_instead), { act(AnswerAction.ScreenOption, value) },
-                        kind = JButtonKind.Secondary, size = JButtonSize.Small, icon = PhIcons.ChatCircle, enabled = allowed)
-                    // A multi-select dialog's free text is its field in the body, not a row to tick.
-                    else if (!(multi && option.kind == ScreenOptionKind.TypeSomething)) {
-                        val display = AnswerBuilder.display(option.label)
-                        DecisionOption(numberedOption(option.key, display.text), { act(AnswerAction.ScreenOption, value) },
-                            detail = option.detail, recommended = display.recommended,
-                            selected = if (multi) option.key in draft.selected else draft.option == option.key,
-                            enabled = allowed, multiSelect = multi, position = positionOf(option), fullText = full)
-                    }
-                }
-                if (multi) JButton(interaction.dialog?.submit?.takeIf(String::isNotBlank)
-                    ?: stringResource(R.string.chat_question_submit), { act(AnswerAction.ScreenSubmit) },
-                    enabled = enabled(AnswerAction.ScreenSubmit))
-            }
-        }
+        InteractionFormActions(
+            interaction = interaction,
+            draft = draft,
+            update = update,
+            context = context,
+            editable = editable,
+            full = full,
+            secret = secret,
+            command = command,
+            planRead = planRead,
+            questions = questions,
+            question = question,
+            options = options,
+            commandPair = commandPair,
+            password = password,
+            onPasswordChange = { password = it },
+            fieldValues = fieldValues,
+            onFieldValuesChange = { fieldValues = it },
+            outboundPreviewState = outboundPreviewState,
+            previewBodyShown = previewBodyShown,
+            act = ::act,
+            enabled = ::enabled,
+        )
+    }
+    val interruptAction = onInterrupt?.takeIf {
+        !effectiveReadOnly && !blocked && !expired && !linkVisible && interaction.canInterruptQueuedAnswer
+    }
+    val hasFooterActions = when (interaction.kind) {
+        "question" -> question != null &&
+            (questions.size > 1 || question.multiSelect || !draft.other[question.question].isNullOrBlank())
+        "permission", "plan", "elicitation", "screen" -> true
+        else -> false
     }
     val content: @Composable () -> Unit = content@{
         val sourceLabel = interaction.requestSourceLabel()
-        val hasStatus = deliveryUncertain || (!effectiveReadOnly && !interaction.answerLocked && busy) || (delivery == null && refusal != null)
+        val hasStatus = deliveryUncertain || (!effectiveReadOnly && !interaction.answerLocked && busy) ||
+            (delivery == null && refusal != null) || delivery != null
         val hasExpiryLine = readOnly || (full && !supervisorHeld && !terminalOnly && delivery == null && !uncertain && !busy)
         if (interaction.kind == "question" && !terminalOnly) DelegateNotes(interaction, recommendationOnOptions)
         TodoCardLinks(interaction.delegate?.links)
@@ -534,6 +461,13 @@ internal fun InteractionForm(
             }
             if (delivery == null && refusal != null) Text(refusal, style = PersonaTheme.type.callout, color = PersonaTheme.palette.cautionText)
         }
+        // Keep delivery/draft banners inside the scrollable body so they stay visible without crushing content height (#50396).
+        AnswerDeliveryLine(
+            interaction,
+            Modifier.padding(top = Tokens.Space.xs),
+            onInterrupt = interruptAction,
+            interrupting = busy,
+        )
         if (hasExpiryLine) Text(
             if (readOnly) stringResource(R.string.chat_request_read_only)
             else RequestExpiry.label(interaction.expiresAt, now)?.text() ?: stringResource(R.string.chat_request_waiting),
@@ -560,6 +494,8 @@ internal fun InteractionForm(
                 }
                 PermissionVoiceLintBanner(interaction, draft, update, editable && !supervisorHeld)
                 PermissionRequestSummary(interaction)
+                OutboundPreviewBlock(interaction, expandState = outboundPreviewState)
+                if (!supervisorHeld) PermissionFieldsOutboundBody(interaction)
                 PermissionApprovalSummaryLine(interaction)
                 if (!supervisorHeld) PermissionSenderPicker(interaction, draft, update, editable)
                 if (!supervisorHeld && !interaction.hasFieldsForm) PermissionEditableTextSection(interaction, draft, update, editable)
@@ -698,9 +634,10 @@ internal fun InteractionForm(
                 .verticalScroll(scroll)
                 .testTag("interaction-card-body")
             Column(bodyScrollMod) {
+                bodyHeader?.invoke(this)
                 content()
                 if (supervisorHeld && !readOnly) { Spacer(Modifier.height(Tokens.Space.s)); SupervisorHeldNote() }
-                if (largeText && !effectiveReadOnly) {
+                if (largeText && !effectiveReadOnly && hasFooterActions) {
                     Spacer(Modifier.height(Tokens.Space.s))
                     JDivider()
                     Spacer(Modifier.height(Tokens.Space.s))
@@ -732,30 +669,168 @@ internal fun InteractionForm(
                 modifier = Modifier.weight(1f, fill = full),
                 body = {
                     Column(Modifier.fillMaxWidth().onFocusChanged { bodyFocused = it.hasFocus }.verticalScroll(scroll)
-                        .testTag("interaction-card-body")) { content() }
+                        .testTag("interaction-card-body")) {
+                        bodyHeader?.invoke(this)
+                        content()
+                    }
                 },
                 footer = {
                     Column(Modifier.fillMaxWidth().testTag("interaction-card-actions")) {
-                        JDivider()
-                        Column(Modifier.fillMaxWidth().verticalScroll(actionsScroll)) {
-                            Spacer(Modifier.height(Tokens.Space.xs))
-                            actions()
+                        if (hasFooterActions) {
+                            JDivider()
+                            Column(Modifier.fillMaxWidth().verticalScroll(actionsScroll)) {
+                                Spacer(Modifier.height(Tokens.Space.xs))
+                                actions()
+                            }
                         }
                     }
                 },
             )
         }
-        val interruptAction = onInterrupt?.takeIf {
-            !effectiveReadOnly && !blocked && !expired && !linkVisible && interaction.canInterruptQueuedAnswer
-        }
-        AnswerDeliveryLine(
-            interaction,
-            Modifier.padding(top = Tokens.Space.xs),
-            onInterrupt = interruptAction,
-            interrupting = busy,
-        )
     }
     if (terminalHelp) TerminalHelpDialog { terminalHelp = false }
+}
+
+@Composable
+private fun InteractionFormActions(
+    interaction: Interaction,
+    draft: AnswerDraft,
+    update: (AnswerDraft) -> Unit,
+    context: AnswerContext,
+    editable: Boolean,
+    full: Boolean,
+    secret: Boolean,
+    command: CommandInput?,
+    planRead: Boolean,
+    questions: List<Question>,
+    question: Question?,
+    options: List<ParsedScreenOption>,
+    commandPair: Pair<DialogOption, DialogOption>?,
+    password: String,
+    onPasswordChange: (String) -> Unit,
+    fieldValues: Map<String, String>,
+    onFieldValuesChange: (Map<String, String>) -> Unit,
+    outboundPreviewState: OutboundPreviewExpandState,
+    previewBodyShown: Boolean,
+    act: (AnswerAction, AnswerDraft) -> Unit,
+    enabled: (AnswerAction) -> Boolean,
+) {
+    when (interaction.kind) {
+        // A password card (#1137, #1581): its password, Decline and Run, nothing else.
+        "permission" -> if (interaction.isSecretRun) SecretRunActions(password, onPasswordChange, editable,
+            canDecline = enabled(AnswerAction.Deny),
+            canRun = AnswerBuilder.build(interaction, AnswerAction.Allow, AnswerDraft(password = password), context).allowed,
+            onDecline = { act(AnswerAction.Deny, draft) }, onRun = { act(AnswerAction.Allow, AnswerDraft(password = password)) },
+            // Room between the dock's divider and the field's label.
+            modifier = Modifier.padding(top = Tokens.Space.s))
+        else if (interaction.isSecretHandoff) SecretHandoffActions(interaction,
+            canDeny = enabled(AnswerAction.Deny), canAllow = enabled(AnswerAction.Allow), canAlways = enabled(AnswerAction.Always),
+            onDeny = { act(AnswerAction.Deny, draft) }, onAllow = { act(AnswerAction.Allow, draft) }, onAlways = { act(AnswerAction.Always, draft) },
+            modifier = Modifier.padding(top = Tokens.Space.s))
+        else if (command != null) DecisionButtons(
+            primary = JAction(stringResource(R.string.chat_tray_send),
+                enabled = fieldValues["input"].orEmpty().isNotBlank() &&
+                    AnswerBuilder.build(interaction, AnswerAction.Allow, draft.copy(values = fieldValues), context).allowed,
+            ) { act(AnswerAction.Allow, draft.copy(values = fieldValues)) },
+            secondary = JAction(stringResource(R.string.chat_command_input_not_now), enabled = enabled(AnswerAction.Deny)) {
+                act(AnswerAction.Deny, draft)
+            },
+        )
+        // A card with fields (#4641): its form, Deny and Fill In & Allow, no Always.
+        else if (interaction.hasFieldsForm) PermissionFieldsActions(interaction.fields.orEmpty(), fieldValues, onFieldValuesChange, editable,
+            canDeny = enabled(AnswerAction.Deny),
+            canAllow = AnswerBuilder.build(interaction, AnswerAction.Allow, draft.copy(values = fieldValues), context).allowed &&
+                phoneOutboundActionAllowed(interaction, AnswerAction.Allow, outboundPreviewState, previewBodyShown),
+            onDeny = { act(AnswerAction.Deny, draft) }, onAllow = { act(AnswerAction.Allow, draft.copy(values = fieldValues)) },
+            modifier = Modifier.padding(top = Tokens.Space.s)) else {
+            PermissionDecisionFooter(interaction, draft, enabled) { act(it, draft) }
+        }
+        "plan" -> {
+            val recordedApproval = when (val mode = interaction.recordedPlanThen) {
+                "default" -> mode to AnswerAction.ApproveStepwise
+                "acceptEdits", "auto" -> mode to AnswerAction.ApproveEdits
+                SessionModes.BYPASS -> mode to AnswerAction.ApproveAll
+                else -> null
+            }
+            if (recordedApproval != null) {
+                val (mode, action) = recordedApproval
+                val modeLabel = SessionModes.modeLabel(mode, LocalResources.current) ?: mode
+                Text(modeLabel, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+                DecisionButtons(
+                    primary = JAction(stringResource(R.string.chat_tray_approve), enabled = enabled(action)) { act(action, draft) },
+                    secondary = JAction(stringResource(R.string.chat_plan_reject), enabled = enabled(AnswerAction.Reject)) { act(AnswerAction.Reject, draft) },
+                )
+            } else {
+                DecisionButtons(
+                    primary = JAction(stringResource(R.string.chat_plan_approve_edits), enabled = enabled(AnswerAction.ApproveEdits)) { act(AnswerAction.ApproveEdits, draft) },
+                    secondary = JAction(stringResource(R.string.chat_plan_reject), enabled = enabled(AnswerAction.Reject)) { act(AnswerAction.Reject, draft) },
+                    // Web's three ways to approve (Interactions.tsx MODES): "Confirm each step" keeps Claude asking before each edit.
+                    more = listOf(JAction(stringResource(R.string.chat_plan_approve_all), enabled = enabled(AnswerAction.ApproveAll)) { act(AnswerAction.ApproveAll, draft) },
+                        JAction(stringResource(R.string.chat_plan_approve_stepwise), enabled = enabled(AnswerAction.ApproveStepwise)) { act(AnswerAction.ApproveStepwise, draft) }),
+                )
+            }
+            if (recordedApproval == null || recordedApproval.first == SessionModes.BYPASS) {
+                Text(stringResource(if (planRead) R.string.chat_plan_approve_all_note else R.string.chat_plan_read_first_note),
+                    style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+            }
+        }
+        "question" -> if (question != null) {
+            // As on iOS (needsFooter): one single-choice question is answered by tapping an option, so it has no
+            // pages to turn; its only footer is a Submit for the "Other answer" text, once there is some.
+            if (questions.size > 1 || question.multiSelect) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                JTextButton(stringResource(R.string.chat_question_previous), { update(draft.copy(page = draft.page - 1)) }, enabled = draft.page > 0 && editable)
+                val spokenPage = stringResource(R.string.chat_question_position, draft.page + 1, questions.size)
+                Text("${draft.page + 1} / ${questions.size}", Modifier.padding(top = Tokens.Space.m).semantics { contentDescription = spokenPage })
+                val action = if (draft.page == questions.lastIndex) AnswerAction.Submit else AnswerAction.Advance
+                JTextButton(stringResource(if (draft.page == questions.lastIndex) R.string.chat_question_submit else R.string.chat_question_next), { act(action, draft) }, enabled = enabled(action))
+            } else if (!draft.other[question.question].isNullOrBlank()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                JTextButton(stringResource(R.string.chat_question_submit), { act(AnswerAction.Submit, draft) }, enabled = enabled(AnswerAction.Submit))
+            }
+        }
+        "elicitation" -> ElicitationActions(interaction, draft, editable, act)
+        "screen" -> if (secret) {
+            JButton(stringResource(R.string.chat_screen_submit_password), onClick = { act(AnswerAction.TerminalText, AnswerDraft(text = password)) },
+                enabled = editable && password.isNotEmpty())
+        } else {
+            // The options read as "n of total"; "Say it in the chat instead" is a separate button, not one of them.
+            // A multi-select dialog ticks these and sends them together with the submit row, below.
+            val multi = interaction.dialog?.multi == true
+            val plain = options.filter { it.kind != ScreenOptionKind.Chat }
+            fun positionOf(option: ParsedScreenOption) = plain.indexOfFirst { it === option } + 1 to plain.size
+            if (commandPair != null) {
+                val allow = draft.copy(option = commandPair.first.key)
+                val deny = draft.copy(option = commandPair.second.key)
+                DecisionButtons(
+                    primary = JAction(stringResource(R.string.chat_request_allow),
+                        enabled = AnswerBuilder.build(interaction, AnswerAction.ScreenOption, allow, context).allowed) {
+                        act(AnswerAction.ScreenOption, allow)
+                    },
+                    secondary = JAction(stringResource(R.string.chat_request_deny),
+                        enabled = AnswerBuilder.build(interaction, AnswerAction.ScreenOption, deny, context).allowed) {
+                        act(AnswerAction.ScreenOption, deny)
+                    },
+                )
+            } else options.forEach { option ->
+                val value = draft.copy(option = option.key)
+                val allowed = option.kind != ScreenOptionKind.Unknown &&
+                    AnswerBuilder.build(interaction, AnswerAction.ScreenOption, value, context).allowed
+                // The terminal's "chat about this" hands the question back to the conversation (iOS "Say it in the chat instead").
+                if (option.kind == ScreenOptionKind.Chat) JButton(stringResource(R.string.chat_screen_chat_instead), { act(AnswerAction.ScreenOption, value) },
+                    kind = JButtonKind.Secondary, size = JButtonSize.Small, icon = PhIcons.ChatCircle, enabled = allowed)
+                // A multi-select dialog's free text is its field in the body, not a row to tick.
+                else if (!(multi && option.kind == ScreenOptionKind.TypeSomething)) {
+                    val display = AnswerBuilder.display(option.label)
+                    DecisionOption(numberedOption(option.key, display.text), { act(AnswerAction.ScreenOption, value) },
+                        detail = option.detail, recommended = display.recommended,
+                        selected = if (multi) option.key in draft.selected else draft.option == option.key,
+                        enabled = allowed, multiSelect = multi, position = positionOf(option), fullText = full)
+                }
+            }
+            if (multi) JButton(interaction.dialog?.submit?.takeIf(String::isNotBlank)
+                ?: stringResource(R.string.chat_question_submit), { act(AnswerAction.ScreenSubmit, draft) },
+                enabled = enabled(AnswerAction.ScreenSubmit))
+        }
+    }
 }
 
 @Composable

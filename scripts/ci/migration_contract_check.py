@@ -23,6 +23,8 @@ cover forms the rules above do not see), on tables N-1 already has (a table a ga
 - No CREATE OR REPLACE FUNCTION/PROCEDURE or DROP FUNCTION/TRIGGER of one an earlier migration created (one no earlier
   migration created is new to N-1, like a new table)
 - No DELETE FROM, and no UPDATE of a column the same migration did not add (data backfills)
+- No ALTER TABLE on an existing table after INSERT, UPDATE, or DELETE on that same table in the same migration
+  (deferred constraint triggers queued by DML make a subsequent ALTER TABLE fail with PostgreSQL SQLSTATE 55006)
 
 Five historical migrations that predate this guard are frozen in HISTORICAL_ALLOWLIST and never grow.
 Combined with scripts/ci/migration_freeze.py (or --base here), existing migrations cannot be edited or
@@ -91,6 +93,7 @@ ALTER_TABLE_HEAD_RE = re.compile(
 DO_BLOCK_RE = re.compile(r"^\s*do\b", re.IGNORECASE)
 CREATE_FUNC_RE = re.compile(r"^\s*create\s+(?:or\s+replace\s+)?(?:function|procedure)\b", re.IGNORECASE)
 INLINE_CHECK_RE = re.compile(r"\b(?:constraint\s+" + IDENT_RE + r"\s+)?check\s*\(", re.IGNORECASE)
+INLINE_UNIQUE_OR_FK_RE = re.compile(r"\b(?:unique|references|primary\s+key)\b", re.IGNORECASE)
 CHECK_IN_RE = re.compile(
     r"^\s*(?:\(\s*)*" + IDENT_RE + r"\s+in\s*\(([^)]*)\)\s*(?:\)\s*)*$",
     re.IGNORECASE | re.DOTALL,
@@ -125,6 +128,7 @@ RE_DROP_TRIGGER = re.compile(
     + r"(?:\s+(?:cascade|restrict))?\s*$",
     re.IGNORECASE | re.DOTALL,
 )
+RE_INSERT_INTO = re.compile(r"^\s*insert\s+into\s+(?:only\s+)?" + TABLE_NAME, re.IGNORECASE)
 RE_DELETE_FROM = re.compile(r"^\s*delete\s+from\s+(?:only\s+)?" + TABLE_NAME, re.IGNORECASE)
 RE_UPDATE = re.compile(r"^\s*update\s+(?:only\s+)?" + TABLE_NAME + r"\s+set\s+(.*)$", re.IGNORECASE | re.DOTALL)
 RE_UPDATE_CLAUSE_END = re.compile(r"\b(?:where|from|returning)\b", re.IGNORECASE)
@@ -466,6 +470,7 @@ class _ContractChecker:
         temp_tables = set()
         required_changes = {}  # (table, col) -> rule to check against the final column definition
         added_cols = set()  # (table_name, col) added by ADD COLUMN in this file: an UPDATE may set them
+        dml_tables = set()  # table names modified by INSERT/UPDATE/DELETE earlier in this file
 
         def add(rule, detail):
             findings.append((part, name, rule, detail))
@@ -518,15 +523,22 @@ class _ContractChecker:
             has_default = default is not None and not is_null_default(rest[default.end():])
             has_generated = re.search(r"\bgenerated\s+always\s+as\s*(?:\(|identity\b)", unquoted, re.IGNORECASE) is not None
             has_not_null = re.search(r"\bnot\s+null\b", unquoted, re.IGNORECASE) is not None
+            has_primary_key = re.search(r"\bprimary\s+key\b", unquoted, re.IGNORECASE) is not None
             table.defaults[col] = has_default or has_generated
-            if has_not_null or re.search(r"\bprimary\s+key\b", unquoted, re.IGNORECASE):
+            if has_not_null or has_primary_key:
                 table.not_null.add(col)
             if check_not_null:
                 added_cols.add((table.name, col))
-                if gap and not table.fresh and INLINE_CHECK_RE.search(unquoted):
-                    add("add_check_constraint",
-                        "ALTER TABLE {0} ADD COLUMN {1} with a CHECK can reject N-1 writes".format(table.name, col))
-            if check_not_null and has_not_null:
+                if gap and not table.fresh:
+                    if INLINE_CHECK_RE.search(unquoted):
+                        add("add_check_constraint",
+                            "ALTER TABLE {0} ADD COLUMN {1} with a CHECK can reject N-1 writes".format(table.name, col))
+                    constraint_tokens = QUOTED_IDENTIFIER_RE.sub(" ", unquoted)
+                    if INLINE_UNIQUE_OR_FK_RE.search(constraint_tokens):
+                        add("add_constraint_unique_fk_exclude",
+                            "ALTER TABLE {0} ADD COLUMN {1} with UNIQUE, REFERENCES, or PRIMARY KEY can reject N-1 writes".format(
+                                table.name, col))
+            if check_not_null and (has_not_null or has_primary_key):
                 if table.defaults[col]:
                     required_changes[table, col] = "add_not_null_no_default"
                 else:
@@ -612,14 +624,21 @@ class _ContractChecker:
                 add("create_unique_index",
                     "CREATE UNIQUE INDEX on {0} can reject N-1 writes".format(_bare(unique_index.group(1))))
                 return
+            insert = RE_INSERT_INTO.match(code)
+            if insert:
+                dml_tables.add(_bare(insert.group(1)))
+                return
             delete = RE_DELETE_FROM.match(code)
             if delete:
-                if old_table(_bare(delete.group(1))):
-                    add("data_delete", "DELETE FROM {0} removes rows N-1 reads".format(_bare(delete.group(1))))
+                del_table = _bare(delete.group(1))
+                dml_tables.add(del_table)
+                if old_table(del_table):
+                    add("data_delete", "DELETE FROM {0} removes rows N-1 reads".format(del_table))
                 return
             update = RE_UPDATE.match(code)
             if update:
                 upd_table = _bare(update.group(1))
+                dml_tables.add(upd_table)
                 clause = update.group(2)
                 end = RE_UPDATE_CLAUSE_END.search(blank_quotes(clause))
                 if end:
@@ -657,6 +676,13 @@ class _ContractChecker:
             if not alter:
                 return
             tname = _bare(alter.group(1))
+            if tname in dml_tables and old_table(tname):
+                add(
+                    "dml_before_alter_table",
+                    "ALTER TABLE {0} after INSERT/UPDATE/DELETE on {0} in the same migration can fail with SQLSTATE 55006 when deferred triggers exist".format(
+                        tname
+                    ),
+                )
             table = self._table(tname)
             for action in split_top(alter.group(2)):
                 unquoted = blank_quotes(action)

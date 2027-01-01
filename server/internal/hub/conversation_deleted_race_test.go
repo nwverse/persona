@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -156,7 +157,7 @@ func TestPersonaDeleteReplyFencesBeforeFleetNotification(t *testing.T) {
 	if !ok || !row.IsDeleted() || row.LastText != "" || row.Cwd != "" {
 		t.Fatalf("stale fleet revived content: %+v", row)
 	}
-	if err := n.m.deletedCall("session.items", map[string]any{"session_id": "main-0001"}); err != nil {
+	if err := sessioncache.DeletedCall("session.items", map[string]any{"session_id": "main-0001"}, n.m.keptSessions, n.m.conversationDeleted); err != nil {
 		t.Fatalf("unrelated conversation blocked: %v", err)
 	}
 }
@@ -197,8 +198,10 @@ func TestPersonaDeletedBroadcastsAndReplayCannotExposeContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.mu.Lock()
+	current, _, _, _ := h.replay.Resume("", 0, false, randomHex)
+	_, _, _, events := h.replay.Resume(current, 0, true, randomHex)
 	var oldSequence int64
-	for _, event := range h.events.events {
+	for _, event := range events {
 		if strings.Contains(string(event.Body), secret) {
 			oldSequence = event.Seq
 		}
@@ -233,8 +236,10 @@ func TestPersonaDeletedBroadcastsAndReplayCannotExposeContent(t *testing.T) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	current, _, _, _ = h.replay.Resume("", 0, false, randomHex)
+	_, _, _, events = h.replay.Resume(current, 0, true, randomHex)
 	keptSequence := false
-	for _, event := range h.events.events {
+	for _, event := range events {
 		if strings.Contains(string(event.Body), secret) {
 			t.Error("reconnect replay retains deleted feed text")
 		}

@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -24,7 +27,7 @@ func roundAgentOn(t *testing.T, s *Service, id, old string) string {
 	var session string
 	waitFor(t, "a new agent on "+id, func() bool {
 		for _, a := range todoNow(s, id).Agents {
-			if a.SessionID != old && a.active() {
+			if a.SessionID != old && a.Active() {
 				session = a.SessionID
 				return true
 			}
@@ -44,7 +47,7 @@ func roundSignalled(s *Service, id, kind string) bool {
 }
 
 func TestContinuationStartsANewSupervisionRound(t *testing.T) {
-	for _, verdict := range []string{reviewAccepted, reviewCancelled} {
+	for _, verdict := range []string{todobook.ReviewAccepted, todobook.ReviewCancelled} {
 		for _, backend := range []string{"memory", "database"} {
 			t.Run(verdict+"/"+backend, func(t *testing.T) {
 				var store *db.DB
@@ -66,7 +69,7 @@ func TestContinuationStartsANewSupervisionRound(t *testing.T) {
 					t.Fatal(err)
 				}
 				closed := reviewAndWait(t, s, todo.ID, verdict)
-				before := closed.Supervision.clone()
+				before := closed.Supervision.Clone()
 				if before.State != verdict || before.Round != 1 || before.Reviews[len(before.Reviews)-1].Verdict != verdict {
 					t.Fatalf("not %s: %+v", verdict, before)
 				}
@@ -96,8 +99,8 @@ func TestContinuationStartsANewSupervisionRound(t *testing.T) {
 					t.Fatalf("the earlier acceptance still stands for the new round: %+v", v)
 				}
 				// The new round stops short: its supervisor hears of it.
-				s.superviseJudged(ctx, got, time.Now(), taskDoneCheck{Verdict: verdictNotDone, Reason: "The report is half written"}, nil)
-				if !roundSignalled(s, todo.ID, sigIdle) {
+				s.superviseJudged(ctx, got, time.Now(), turns.TaskDoneCheck{Verdict: verdictNotDone, Reason: "The report is half written"}, nil)
+				if !roundSignalled(s, todo.ID, supervisequeue.SigIdle) {
 					t.Fatal("the continuation's stop short did not reach its supervisor")
 				}
 
@@ -110,7 +113,7 @@ func TestContinuationStartsANewSupervisionRound(t *testing.T) {
 						if row.TodoID != todo.ID {
 							continue
 						}
-						if kept := supervisionFromRow(row); kept.State != "" || kept.Round != 0 || len(kept.Reviews) != len(before.Reviews) {
+						if kept := todobook.SupervisionFromRow(row); kept.State != "" || kept.Round != 0 || len(kept.Reviews) != len(before.Reviews) {
 							t.Fatalf("the stored ledger still has the earlier round: %+v", kept)
 						}
 						return
@@ -127,9 +130,9 @@ func TestContinuationStartsANewSupervisionRound(t *testing.T) {
 func TestTodoIDTakeoverStartsANewSupervisionRound(t *testing.T) {
 	e := newThreadEnv(t, nil)
 	e.stoppedAgent01()
-	accepted := TaskReview{At: time.Now().Add(-time.Hour), Verdict: reviewAccepted, Note: "Released 1.2"}
+	accepted := TaskReview{At: time.Now().Add(-time.Hour), Verdict: todobook.ReviewAccepted, Note: "Released 1.2"}
 	putTodo(e.s, Todo{ID: "todo_x", Title: "发版", Origin: "m1",
-		Supervision: &Supervision{Supervisor: "m1", State: reviewAccepted, Reviews: []TaskReview{accepted}},
+		Supervision: &Supervision{Supervisor: "m1", State: todobook.ReviewAccepted, Reviews: []TaskReview{accepted}},
 		Agents:      []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
 	if !acceptanceStands(todoNow(e.s, "todo_x")) {
 		t.Fatal("the reopened to-do's acceptance does not stand to begin with")
@@ -142,7 +145,7 @@ func TestTodoIDTakeoverStartsANewSupervisionRound(t *testing.T) {
 	if got.Supervision.State != "" || acceptanceStands(got) {
 		t.Fatalf("the takeover's new Agent works under the earlier acceptance: %+v", got.Supervision)
 	}
-	if len(got.Supervision.Reviews) != 1 || got.Supervision.Reviews[0].Verdict != reviewAccepted {
+	if len(got.Supervision.Reviews) != 1 || got.Supervision.Reviews[0].Verdict != todobook.ReviewAccepted {
 		t.Fatalf("the earlier acceptance left the history: %+v", got.Supervision.Reviews)
 	}
 }
@@ -157,7 +160,7 @@ func TestMoreWorkForAnAcceptedTaskKeepsItsAcceptance(t *testing.T) {
 	longTurn(s, f, "working", "")
 	waitFor(t, "the reopen", func() bool { return todoNow(s, accepted.ID).DoneAt == nil })
 	got := todoNow(s, accepted.ID)
-	if got.Supervision.State != reviewAccepted || !acceptanceStands(got) {
+	if got.Supervision.State != todobook.ReviewAccepted || !acceptanceStands(got) {
 		t.Fatalf("more work for the accepted task dropped its acceptance: %+v", got.Supervision)
 	}
 }

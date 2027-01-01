@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -76,7 +77,6 @@ func orcaEffortKeys() []string {
 // NORMAL state) cannot be told: refused, the sentinel not erased on a guess. The new-session tip, which Orca leaves
 // in the row, is an empty box.
 func TestOrcaEffortChange(t *testing.T) {
-	fastBoxProbe(t)
 	n, o, _ := orcaSession(t)
 	orcaEffortScreens(o, "", "")
 	if _, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "effort": "medium"}); err != nil {
@@ -195,14 +195,13 @@ func TestOrcaPermissionModeChange(t *testing.T) {
 // own record of it; text in the box is probed first: Claude's suggestion lets it in, a typed draft refuses it, naming
 // the text, with only the probe's sentinel and backspace typed.
 func TestOrcaClaudeTerminalSpeed(t *testing.T) {
-	fastBoxProbe(t)
 	n, _, o, procs, home := orcaNode(t)
 	path := writeTranscript(t, home, orcaCwd, sidA, time.Now(), `{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","version":"2.1.331","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"Done"}],"usage":{"speed":"standard"}}}`)
 	writeClaudePID(t, home, 4242, sidA)
 	o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "claude"))
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "claude", "done")))
-	procs.set("tab1:leaf1", orcaProc{pid: 4242, agent: "claude"})
+	procs.set("tab1:leaf1", orca.NewProc(4242, "claude", "", time.Time{}, ""))
 	o.SetBoxScreen("term_1", orcaClaudeScreen(orcaManualFooter), "")
 	row := byID(listSessions(t, n))[sidA]
 	if row.PaneID != "orca:tab1:leaf1" || row.ServiceTier != "default" || strings.Join(speedIDs(row.ServiceTiers), ",") != "default,priority" {
@@ -259,7 +258,6 @@ func TestOrcaClaudeTerminalSpeed(t *testing.T) {
 // A model change on an Orca terminal pastes /model <id> once the box is free: Claude's suggestion is probed away, a
 // typed draft refuses it (before the probe, the command went into the draft and both were submitted).
 func TestOrcaModelSwitchProbesTheBox(t *testing.T) {
-	fastBoxProbe(t)
 	modelSet := func(w []string) string {
 		if len(w) >= 2 && w[len(w)-1] == "\r" && strings.Contains(w[len(w)-2], "/model opus") {
 			return orcaClaudeScreen(orcaManualFooter) + "❯ /model opus\n  ⎿  Set model to Opus 4.1 (claude-opus-4-1)\n"
@@ -291,15 +289,14 @@ func TestOrcaModelSwitchProbesTheBox(t *testing.T) {
 
 // A queued ultracode switch checks the box the same way before it types /effort ultracode.
 func TestOrcaUltracodeBoxClear(t *testing.T) {
-	fastBoxProbe(t)
 	n, o, _ := orcaSession(t)
 	orcaBoxReads(o, "run the tests", "", nil)
-	if err := n.ultracodeBoxClear(context.Background(), "orca:tab1:leaf1"); err != nil {
+	if err := n.checkPaneFor(context.Background(), "orca:tab1:leaf1", "claude", sendOpts{readBox: true}); err != nil {
 		t.Fatalf("with Claude's suggestion: %v", err)
 	}
 	orcaBoxReads(o, "run the tests", "fix the flaky test", nil)
 	o.Reset()
-	if err := n.ultracodeBoxClear(context.Background(), "orca:tab1:leaf1"); refusalCode(err) != screen.InputDraft {
+	if err := n.checkPaneFor(context.Background(), "orca:tab1:leaf1", "claude", sendOpts{readBox: true}); refusalCode(err) != screen.InputDraft {
 		t.Fatalf("with a draft: %v", err)
 	}
 	if w := orcaWritten(o); strings.Join(w, "|") != "z|\x7f" {

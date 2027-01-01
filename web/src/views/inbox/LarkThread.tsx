@@ -5,9 +5,9 @@
 // Like the phone's chat (lib/lark-chat.ts, LarkExtras.tsx): pictures open in the viewer, files download, voice and video
 // play here, a card's buttons press, my messages show who read them, reactions can be put on, an avatar opens the
 // person's card, a group's box can @ people, and what is typed stays as the chat's draft.
-import { defaultManager, ItemManager, ownerHeaders, useItemManager, withManager } from "../../lib/manager-choice";
-import { createContext, memo, use, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { api, ApiError, enc, errorText, getToken } from "../../lib/api";
+import { ItemManager, ownerHeaders, useItemManager, useKnownDefault, withManager } from "../../lib/manager-choice";
+import { createContext, memo, use, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { api, ApiError, credentialOwner, enc, errorText, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { startConversation } from "../../lib/assistant-start";
 import { clock, safeWebURL } from "../../lib/format";
 import { isSameOriginBlobURL, MEDIA_CTRL_CHARS, safeApiPath } from "../../lib/safe-media-url";
@@ -30,7 +30,7 @@ import { atNewest, firstAtOrAfter, historyProblem, type HistoryProblem, latestOf
 import { initialCursor, LarkReadTracker } from "../../lib/lark-read";
 import { clickLink, linkHref, prefetchLink } from "../../lib/link-more";
 import { isResumed } from "../../lib/reconnect";
-import { adoptConversation } from "../../lib/outbox";
+import { adoptConversation } from "../../lib/outbox-ask";
 import { conversationPage } from "../../lib/conversation-page";
 import { navigate } from "../../lib/router";
 import { getState, onHubEvent, useStore } from "../../lib/store";
@@ -39,6 +39,7 @@ import { t } from "../../i18n";
 import { overlayAbove } from "../../lib/overlay-open";
 import { Button, copyText, cx, Dialog, Loading, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { Empty } from "../../ui/Empty";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { ImageViewer } from "../chat/ImageViewer";
 import { useOutboundSenderSelection } from "../chat/outbound-sender";
@@ -174,13 +175,7 @@ export function conversationUnavailable(e: unknown): boolean {
  * raw gateway error that only says "unavailable". */
 function ThreadUnavailable() {
   return (
-    <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
-      <span className="flex size-10 items-center justify-center rounded-full bg-field text-ink-3">
-        <Icon name="chat" size={18} />
-      </span>
-      <p className="text-[13.5px] font-medium text-ink">{t("inbox-larkthread.unavailable_title")}</p>
-      <p className="max-w-[320px] text-tree-row text-ink-3">{t("inbox-larkthread.unavailable_detail")}</p>
-    </div>
+    <Empty icon="chat" title={t("inbox-larkthread.unavailable_title")} detail={t("inbox-larkthread.unavailable_detail")} className="h-full p-6" />
   );
 }
 
@@ -188,23 +183,42 @@ export function LarkThread(props: LarkThreadProps) {
   // whose Lark the chat is (an inbox item's manager; a chat opened from it is the same one's): every request below names it
   const outer = useItemManager();
   const manager = props.chat.manager ?? outer;
-  // A different manager or account can return the same feed and person IDs. Drop the old profile and member list
-  // before the new owner starts drawing images or fetching that person's details.
-  const owner = JSON.stringify([manager ?? defaultManager(), props.chat.account]);
+  const knownDefault = useKnownDefault();
+  const draftManager = manager?.trim() || knownDefault;
+  const credential = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const prevOwnerRef = useRef<{ credential: string; draftManager: string; account: number | undefined; feed: string } | null>(null);
+  const prevOwner = prevOwnerRef.current;
+  const awaitPendingFlush = Boolean(
+    prevOwner
+    && prevOwner.credential === credential
+    && prevOwner.account === props.chat.account
+    && prevOwner.feed === props.chat.feed
+    && prevOwner.draftManager === ""
+    && draftManager !== "",
+  );
+  useEffect(() => {
+    prevOwnerRef.current = { credential, draftManager, account: props.chat.account, feed: props.chat.feed };
+  }, [credential, draftManager, props.chat.account, props.chat.feed]);
+  // A different credential, manager, or account can return the same feed and person IDs. Drop the old profile,
+  // member list, and composer draft binding before the new owner starts drawing images or reading drafts.
+  const owner = JSON.stringify([credential, draftManager, props.chat.account]);
   const senderAccount = olAccount(props.chat.senderAccount) ?? olAccount(props.chat.account);
   return (
     <ItemManager.Provider value={manager}>
       <ChatAccount.Provider value={props.chat.account}>
         <ChatSenderAccount.Provider value={senderAccount}>
-          <ChatFeed.Provider value={props.chat.feed}><LarkThreadBody key={owner} {...props} /></ChatFeed.Provider>
+          <ChatFeed.Provider value={props.chat.feed}>
+            <LarkThreadBody key={owner} {...props} draftManager={draftManager} awaitPendingFlush={awaitPendingFlush} />
+          </ChatFeed.Provider>
         </ChatSenderAccount.Provider>
       </ChatAccount.Provider>
     </ItemManager.Provider>
   );
 }
 
-function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps) {
-  const readOnly = !useLarkWrites();
+function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen, draftManager, awaitPendingFlush = false }: LarkThreadProps & { draftManager: string; awaitPendingFlush?: boolean }) {
+  const [composerReady, setComposerReady] = useState(!awaitPendingFlush);
+  const readOnly = !useLarkWrites() || !composerReady;
   const feed = chat.feed;
   const ol = chat.account;
   const manager = useItemManager();
@@ -220,13 +234,18 @@ function LarkThreadBody({ chat, pinsOpen = false, onPinsOpen }: LarkThreadProps)
   const [newerBusy, setNewerBusy] = useState(false);
   // The draft's quote comes back with the chat (lib/lark-chat.ts drafts); set while drawing, so the box never keeps
   // another chat's quote for a frame.
-  const dk = draftKey(feed, ol);
+  const dk = draftKey(feed, ol, draftManager);
   const [replyTo, setReplyTo] = useState<LarkReplyTarget | null>(() => loadDraft(dk).replyTo ?? null);
   const [replyFor, setReplyFor] = useState(dk);
   if (replyFor !== dk) {
     setReplyFor(dk);
     setReplyTo(loadDraft(dk).replyTo ?? null);
   }
+  useEffect(() => {
+    if (composerReady) return;
+    setReplyTo(loadDraft(dk).replyTo ?? null);
+    setComposerReady(true);
+  }, [composerReady, dk]);
   const [viewing, setViewing] = useState<string | null>(null);
   const [reacting, setReacting] = useState<LarkMessage | null>(null);
   const [person, setPerson] = useState<LarkProfileRef | null>(null);

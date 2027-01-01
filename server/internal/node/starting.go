@@ -12,6 +12,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -267,7 +270,7 @@ func (n *Node) startAsync(id, cwd, launcher, prompt, workspaceID, mode, effort, 
 // startAsyncIn is startAsync in host kind ("" : the default host, withStartHost).
 func (n *Node) startAsyncIn(kind, id, cwd, launcher, prompt, workspaceID, mode, effort, tabName string, options ...modelExecution) (*proto.Session, error) {
 	if proto.IsExternalLauncher(launcher) {
-		return nil, externalRefusal(context.Background(), "adapter_purpose_unsupported")
+		return nil, nodeassistant.ExternalRefusal(context.Background(), "adapter_purpose_unsupported")
 	}
 	execution := executionOption(options)
 	if err := execution.check(launcher); err != nil {
@@ -304,27 +307,22 @@ func (n *Node) startAsyncIn(kind, id, cwd, launcher, prompt, workspaceID, mode, 
 		r.cancel()
 		return nil, err
 	}
-	// Known from now on: its chat loads empty while it starts (startingSession) and its watch waits for the transcript.
+	// Known from now on: its chat loads empty while it starts (StartingSession) and its watch waits for the transcript.
 	// Record the requested model before process creation: decorateState publishes it as requested_model, and an empty
 	// string there would tell clients that this explicit start follows the launcher default.
-	initial := sessionState{Launcher: launcher, Cwd: cwd, StartedAt: now, Model: execution.Model, Visitor: execution.Visitor}
-	// Reserve the policy with the row: agentMCPolicyForStart treats a nil policy on a resumed old Persona row as
-	// legacy inherit, and the asynchronous start's reserved id must not look like one. Profile discovery (needed only
-	// for an allowlist) happens on the start path, not before the starting response.
-	policy := n.configuredAgentMCPPolicy(launcher, cwd)
-	if execution.Visitor {
-		policy = agentMCPPolicy{Mode: agentMCPPersonaOnly}
+	// Reserve the policy with the row: AgentExposure.ForStart treats a nil policy on a resumed old Persona row as legacy
+	// inherit, and the asynchronous start's reserved id must not look like one. Profile discovery (needed only for an
+	// allowlist) happens on the start path, not before the starting response.
+	policy := mcpcatalog.NewAgentExposure(n.dir, n.home, n.logf).ForNew(launcher, cwd, execution.Visitor)
+	taskHost := ""
+	if cmp.Or(kind, n.defaultKind()) == host.Orca {
+		taskHost = host.Orca
 	}
-	initial.MCPPolicy = &policy
-	if execution.taskSpace != nil {
-		if cmp.Or(kind, n.defaultKind()) == host.Orca {
-			initial.WorkspaceHost = host.Orca
-		}
-		initial.TaskID = execution.taskSpace.task
-		initial.WorkspaceID = execution.taskSpace.id
-		initial.WorkspaceLabel = execution.taskSpace.label
+	reserved := recordwire.Reservation{Launcher: launcher, Cwd: cwd, Model: execution.Model, Visitor: execution.Visitor}
+	if ts := execution.taskSpace; ts != nil {
+		reserved.TaskID, reserved.WorkspaceHost, reserved.WorkspaceID, reserved.WorkspaceLabel = ts.taskID(), taskHost, recordwire.WorkspaceID(ts.id), ts.label
 	}
-	n.state.put(id, initial)
+	n.state.ReserveStart(id, reserved, now, policy)
 	n.noteModes(id, mode, effort)
 	return n.runAsyncStart(ctx, id, r), nil
 }
@@ -359,7 +357,7 @@ func (n *Node) runAsyncStart(ctx context.Context, id string, r *startRec) *proto
 		n.starts.finish(id, err)
 		n.notifySessions()
 	}()
-	n.decorate(&s)
+	n.decorateIn(&s, nil)
 	go func() {
 		defer n.starts.running.Done()
 		n.notifySessions()

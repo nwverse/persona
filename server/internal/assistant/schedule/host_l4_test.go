@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/schedule/scheduletest"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -74,7 +75,7 @@ type hubL4 struct {
 	bases []*platformtest.FakeBase
 }
 
-// keptL4 is one notice the root's keepNoticeLater kept for conversation to (relay_later.go, wake: false).
+// keptL4 is one notice the root's keepNoticeLater kept for conversation to (quiet_messages.go, wake: false).
 type keptL4 struct{ to, src, title, text, onceID string }
 
 // newFakeHubL4 is the root's newFakeHub: no machine, nothing pushed.
@@ -210,7 +211,7 @@ func newServiceOnL4(t testing.TB, f *hubL4, st platform.Store) *Component {
 	f.bases = append(f.bases, b)
 	f.mu.Unlock()
 	host := &hostL4{FakeBase: b, f: f, models: models.New(&modelsTestHost{base: b})}
-	return NewWithFeatures(host, nil, nil, host.PushRoutine)
+	return NewWithFeatures(host, nil, nil, host.PushRoutine, WithTestPorts())
 }
 
 // newStorelessL4 is the root's newStorelessService (and New on a hub with no settings): no database.
@@ -287,15 +288,11 @@ func (h *hostL4) KeepWorkoutReceipt(ctx context.Context, t Task) error {
 // default); no session has work recorded or a transient turn error. Each is fixed: a test moved here later that saves
 // or sets what the root method reads must give this host the root's logic for it.
 
-// ScheduleConclusionRelay is the root's guided tier with assistant.schedule_conclusion_relay stored on when a test turns
-// it on, else unset.
-func (h *hostL4) ScheduleConclusionRelay(context.Context) (string, *bool) {
+// ScheduleConclusionRelay is on when a test turns it on.
+func (h *hostL4) ScheduleConclusionRelay(context.Context) bool {
 	h.f.mu.Lock()
 	defer h.f.mu.Unlock()
-	if !h.f.conclusionRelay {
-		return "", nil
-	}
-	return "", new(true)
+	return h.f.conclusionRelay
 }
 
 func (h *hostL4) MainBackgroundToNotifications(context.Context) bool {
@@ -372,21 +369,7 @@ func scheduleState(c *Component) ([]Task, []ScheduleRun) {
 // by the schedule.
 func scheduleStore(t *testing.T) *db.DB {
 	t.Helper()
-	url := os.Getenv("PERSONA_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PERSONA_TEST_DATABASE_URL not set (scripts/test/test-server.sh runs this on the hub machine)")
-	}
-	database, err := db.Open(context.Background(), url, db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
-	for _, k := range []string{TasksKey, RoutinesKey, FollowupsKey, RunsKey} {
-		if err := database.PutSetting(context.Background(), k, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return database
+	return scheduletest.Store(t, TasksKey, RoutinesKey, FollowupsKey, RunsKey)
 }
 
 // lastTurns is the last n turns of items, as the node pages a transcript (transcript.File.PageTurns): a turn opens

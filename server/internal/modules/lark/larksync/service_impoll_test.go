@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/syncread"
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
@@ -34,12 +37,12 @@ func TestLarkSyncIMPollScheduleToggleAndMutualExclusion(t *testing.T) {
 
 	var mu sync.Mutex
 	var modes []string
-	var nextRes larksyncwire.Result
-	w.script("bsync", fullAcc, func(_ context.Context, b larksyncwire.Binding, _ func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+	var nextRes syncread.Result
+	w.script("bsync", fullAcc, func(_ context.Context, b syncread.Binding, _ func(context.Context) (string, error), _ map[string]string, _ syncread.Index) (syncread.Result, error) {
 		mu.Lock()
 		modes = append(modes, b.Mode)
 		res := nextRes
-		nextRes = larksyncwire.Result{}
+		nextRes = syncread.Result{}
 		mu.Unlock()
 		return res, nil
 	})
@@ -63,9 +66,9 @@ func TestLarkSyncIMPollScheduleToggleAndMutualExclusion(t *testing.T) {
 
 	w.advance(5 * time.Minute)
 	mu.Lock()
-	nextRes = larksyncwire.Result{
-		Messages: []larksyncwire.Message{{ID: "om_inc", ChatID: "oc_1", ChatType: "p2p", Text: "hi", At: w.now()}},
-		Docs: []larksyncwire.Doc{{
+	nextRes = syncread.Result{
+		Messages: []syncread.Message{{ID: "om_inc", ChatID: "oc_1", ChatType: "p2p", Text: "hi", At: w.now()}},
+		Docs: []syncread.Doc{{
 			Key:      larksyncwire.KeyDoc + "dox000000000036xxxxxxxxxxxx",
 			Kind:     "docs",
 			ObjToken: "dox000000000036xxxxxxxxxxxx",
@@ -93,22 +96,22 @@ func TestLarkSyncIMPollScheduleToggleAndMutualExclusion(t *testing.T) {
 	if !fb.NextRunAt.Equal(fullNextDaily) {
 		t.Fatalf("IM poll moved daily NextRunAt: got %v, want %v", fb.NextRunAt, fullNextDaily)
 	}
-	if !fb.NextIMRunAt.Equal(w.now().Add(imEvery)) {
-		t.Fatalf("NextIMRunAt = %v, want %v", fb.NextIMRunAt, w.now().Add(imEvery))
+	if !fb.NextIMRunAt.Equal(w.now().Add(syncrun.IMEvery)) {
+		t.Fatalf("NextIMRunAt = %v, want %v", fb.NextIMRunAt, w.now().Add(syncrun.IMEvery))
 	}
 	items, err := syncItems(syncConnector{w.svc}).Items(ctx)
 	if err != nil || len(items) != 1 || items[0].Note != "unreadable: docx document (forbidden, code 1770032)" {
 		t.Fatalf("outbox items = %+v, err = %v", items, err)
 	}
 
-	w.advance(imEvery)
+	w.advance(syncrun.IMEvery)
 	mu.Lock()
-	nextRes = larksyncwire.Result{
-		Errors: []larksyncwire.ResourceError{{Resource: "im:oc_1", Kind: larksyncwire.ErrKindRateLimited, Detail: "429"}},
+	nextRes = syncread.Result{
+		Errors: []syncread.ResourceError{{Resource: "im:oc_1", Kind: larksyncwire.ErrKindRateLimited, Detail: "429"}},
 	}
 	mu.Unlock()
 	w.svc.tickOnce(ctx)
-	if fb := w.binding(t, fullKey); fb.Health != larksyncwire.HealthRateLimited || !fb.NextIMRunAt.Equal(w.now().Add(partialNext)) {
+	if fb := w.binding(t, fullKey); fb.Health != larksyncwire.HealthRateLimited || !fb.NextIMRunAt.Equal(w.now().Add(syncrun.PartialNext)) {
 		t.Fatalf("rate-limited IM poll: health=%s nextIM=%v", fb.Health, fb.NextIMRunAt)
 	}
 
@@ -133,7 +136,7 @@ func TestLarkSyncIMPollScheduleToggleAndMutualExclusion(t *testing.T) {
 	if code != 200 || view["im_poll"] != true {
 		t.Fatalf("re-enable im_poll = %d %v", code, view)
 	}
-	w.advance(imEvery)
+	w.advance(syncrun.IMEvery)
 	w.svc.tickOnce(ctx)
 	if modes[len(modes)-1] != larksyncwire.ModeIM {
 		t.Fatalf("IM poll did not resume after re-enabling: modes=%v", modes)
@@ -141,10 +144,10 @@ func TestLarkSyncIMPollScheduleToggleAndMutualExclusion(t *testing.T) {
 
 	started := make(chan struct{})
 	release := make(chan struct{})
-	w.script("bsync", fullAcc, func(_ context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+	w.script("bsync", fullAcc, func(_ context.Context, _ syncread.Binding, _ func(context.Context) (string, error), _ map[string]string, _ syncread.Index) (syncread.Result, error) {
 		close(started)
 		<-release
-		return larksyncwire.Result{}, nil
+		return syncread.Result{}, nil
 	})
 	done := make(chan error, 1)
 	go func() { done <- w.svc.runMode(ctx, fullKey, larksyncwire.ModeFull) }()
@@ -173,42 +176,75 @@ func TestLarkSyncIMPollPartialWithProgressKeeps15MinuteCadence(t *testing.T) {
 	}
 
 	var mu sync.Mutex
-	var nextRes larksyncwire.Result
-	w.script("bsync", fullAcc, func(_ context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+	var nextRes syncread.Result
+	w.script("bsync", fullAcc, func(_ context.Context, _ syncread.Binding, _ func(context.Context) (string, error), _ map[string]string, _ syncread.Index) (syncread.Result, error) {
 		mu.Lock()
 		res := nextRes
-		nextRes = larksyncwire.Result{}
+		nextRes = syncread.Result{}
 		mu.Unlock()
 		return res, nil
 	})
 
 	mu.Lock()
-	nextRes = larksyncwire.Result{Cursors: map[string]string{"im:oc_big": "1000"}}
+	nextRes = syncread.Result{Cursors: map[string]string{"im:oc_big": "1000"}}
 	mu.Unlock()
 	w.svc.tickOnce(ctx)
 
-	w.advance(imEvery)
+	w.advance(syncrun.IMEvery)
 	mu.Lock()
-	nextRes = larksyncwire.Result{
+	nextRes = syncread.Result{
 		Partial: true,
 		Cursors: map[string]string{"im:oc_big": "2000"},
 	}
 	mu.Unlock()
 	w.svc.tickOnce(ctx)
-	if fb := w.binding(t, fullKey); !fb.NextIMRunAt.Equal(w.now().Add(imEvery)) {
-		t.Fatalf("partial ModeIM with cursor progress: NextIMRunAt=%v, want +15m (%v)", fb.NextIMRunAt, w.now().Add(imEvery))
+	if fb := w.binding(t, fullKey); !fb.NextIMRunAt.Equal(w.now().Add(syncrun.IMEvery)) {
+		t.Fatalf("partial ModeIM with cursor progress: NextIMRunAt=%v, want +15m (%v)", fb.NextIMRunAt, w.now().Add(syncrun.IMEvery))
 	}
 
-	w.advance(imEvery)
+	w.advance(syncrun.IMEvery)
 	mu.Lock()
-	nextRes = larksyncwire.Result{
+	nextRes = syncread.Result{
 		Partial: true,
 		Cursors: map[string]string{"im:oc_big": "2000"},
 	}
 	mu.Unlock()
 	w.svc.tickOnce(ctx)
-	if fb := w.binding(t, fullKey); !fb.NextIMRunAt.Equal(w.now().Add(partialNext)) {
-		t.Fatalf("partial ModeIM with zero progress: NextIMRunAt=%v, want +1h (%v)", fb.NextIMRunAt, w.now().Add(partialNext))
+	if fb := w.binding(t, fullKey); !fb.NextIMRunAt.Equal(w.now().Add(syncrun.PartialNext)) {
+		t.Fatalf("partial ModeIM with zero progress: NextIMRunAt=%v, want +1h (%v)", fb.NextIMRunAt, w.now().Add(syncrun.PartialNext))
+	}
+}
+
+// The scheduler looks about every five minutes. Chat runs that take four minutes start 15 minutes apart, not 20.
+func TestLarkSyncChatRunsStartEvery15Minutes(t *testing.T) {
+	w := newServiceWorld(t)
+	ctx := context.Background()
+
+	w.addSyncBot(t, "bsync", "cli_sync", larksyncwire.TierFull)
+	key, acc := w.adopt(t, "bsync", "ou_full", "acc-full", "ref-full", 24*time.Hour)
+	first := w.now()
+	if _, err := w.svc.change(ctx, func(st *syncState) error {
+		b := st.binding(key)
+		b.Tier, b.LastRunAt = larksyncwire.TierFull, first.Add(-time.Hour)
+		b.NextRunAt, b.NextIMRunAt = first.Add(24*time.Hour), first
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var started []time.Duration
+	w.script("bsync", acc, func(context.Context, syncread.Binding, func(context.Context) (string, error), map[string]string, syncread.Index) (syncread.Result, error) {
+		started = append(started, w.now().Sub(first).Round(time.Minute))
+		w.advance(4 * time.Minute)
+		return syncread.Result{Partial: true, Cursors: map[string]string{"im:oc_busy": fmt.Sprint(len(started))}}, nil
+	})
+	for look := time.Duration(0); look <= time.Hour; look += tickEvery {
+		w.advance(first.Add(look - look/1000).Sub(w.now())) // a moment less than 15 minutes after the run before
+		w.svc.tickOnce(ctx)
+	}
+	want := []time.Duration{0, 15 * time.Minute, 30 * time.Minute, 45 * time.Minute, time.Hour}
+	if !slices.Equal(started, want) {
+		t.Fatalf("chat runs started %v after the first look, want %v", started, want)
 	}
 }
 
@@ -236,7 +272,7 @@ func TestLarkSyncBackfillSenderNamesIdempotentAndScoped(t *testing.T) {
 		return larksyncwire.OutboxRow{Kind: larksyncwire.OutboxChat, CanonicalKey: "chat:" + cb.Chat.ID, Payload: raw}
 	}
 	at := w.now().Add(-time.Hour)
-	if err := w.store.CommitLarkSyncRun(ctx, keyA, nil, []larksyncwire.IndexRecord{
+	if err := w.store.CommitLarkSyncRun(ctx, capabilitywire.FirstTenure(), keyA, nil, []larksyncwire.IndexRecord{
 		{Key: larksyncwire.KeyMessage + "om_a1", Kind: "message", Sources: []larksyncwire.SourceRef{{Binding: keyA, Entry: larksyncwire.EntryChat}}},
 		{Key: larksyncwire.KeyMessage + "om_bot", Kind: "message", Sources: []larksyncwire.SourceRef{{Binding: keyA, Entry: larksyncwire.EntryChat}}},
 		{Key: larksyncwire.KeyMessage + "om_named", Kind: "message", Sources: []larksyncwire.SourceRef{{Binding: keyA, Entry: larksyncwire.EntryChat}}},
@@ -265,7 +301,7 @@ func TestLarkSyncBackfillSenderNamesIdempotentAndScoped(t *testing.T) {
 	var resolveCalls atomic.Int32
 	var lastRequested []string
 	w.mu.Lock()
-	w.resolveNames = func(_ context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), openIDs []string) (map[string]string, error) {
+	w.resolveNames = func(_ context.Context, _ syncread.Binding, _ func(context.Context) (string, error), openIDs []string) (map[string]string, error) {
 		resolveCalls.Add(1)
 		lastRequested = slices.Clone(openIDs)
 		return map[string]string{
@@ -274,8 +310,8 @@ func TestLarkSyncBackfillSenderNamesIdempotentAndScoped(t *testing.T) {
 		}, nil
 	}
 	w.mu.Unlock()
-	w.script("bsyncA", accA, func(_ context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
-		return larksyncwire.Result{}, nil
+	w.script("bsyncA", accA, func(_ context.Context, _ syncread.Binding, _ func(context.Context) (string, error), _ map[string]string, _ syncread.Index) (syncread.Result, error) {
+		return syncread.Result{}, nil
 	})
 
 	if err := w.svc.runMode(ctx, keyA, larksyncwire.ModeIM); err != nil {
@@ -287,8 +323,8 @@ func TestLarkSyncBackfillSenderNamesIdempotentAndScoped(t *testing.T) {
 	if !slices.Equal(lastRequested, []string{"ou_alice", "ou_bob"}) {
 		t.Fatalf("resolved openIDs = %v, want [ou_alice ou_bob]", lastRequested)
 	}
-	if got := w.binding(t, keyA).BackfillVersion; got != backfillVersion {
-		t.Fatalf("BackfillVersion = %d, want %d", got, backfillVersion)
+	if got := w.binding(t, keyA).BackfillVersion; got != syncrun.NamesVersion {
+		t.Fatalf("BackfillVersion = %d, want %d", got, syncrun.NamesVersion)
 	}
 	rows, err := w.store.LarkSyncOutboxAfter(ctx, larksyncwire.OutboxChat, 2, 10)
 	if err != nil || len(rows) != 2 {
@@ -343,7 +379,7 @@ func TestLarkSyncSenderRepairRetriesAfterReauthorization(t *testing.T) {
 			if _, err := w.svc.change(ctx, func(st *syncState) error {
 				st.binding(key).Tier = larksyncwire.TierFull
 				if tc.completed {
-					st.binding(key).BackfillVersion = backfillVersion
+					st.binding(key).BackfillVersion = syncrun.NamesVersion
 				}
 				return nil
 			}); err != nil {
@@ -360,14 +396,14 @@ func TestLarkSyncSenderRepairRetriesAfterReauthorization(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := w.store.CommitLarkSyncRun(ctx, key, map[string]string{"im:oc_example": "100"}, nil,
+			if err := w.store.CommitLarkSyncRun(ctx, capabilitywire.FirstTenure(), key, map[string]string{"im:oc_example": "100"}, nil,
 				[]larksyncwire.OutboxRow{{Kind: larksyncwire.OutboxChat, CanonicalKey: "chat:oc_example", Payload: raw}}); err != nil {
 				t.Fatal(err)
 			}
 			var calls atomic.Int32
 			var granted atomic.Bool
 			w.mu.Lock()
-			w.resolveNames = func(_ context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), ids []string) (map[string]string, error) {
+			w.resolveNames = func(_ context.Context, _ syncread.Binding, _ func(context.Context) (string, error), ids []string) (map[string]string, error) {
 				calls.Add(1)
 				if !granted.Load() {
 					names := map[string]string{}
@@ -383,10 +419,10 @@ func TestLarkSyncSenderRepairRetriesAfterReauthorization(t *testing.T) {
 				return out, nil
 			}
 			w.mu.Unlock()
-			w.script("bsync", acc, func(_ context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
-				res := larksyncwire.Result{Cursors: map[string]string{"im:oc_example": "200"}}
+			w.script("bsync", acc, func(_ context.Context, _ syncread.Binding, _ func(context.Context) (string, error), _ map[string]string, _ syncread.Index) (syncread.Result, error) {
+				res := syncread.Result{Cursors: map[string]string{"im:oc_example": "200"}}
 				if tc.completed && !granted.Load() {
-					res.Errors = []larksyncwire.ResourceError{{Resource: "sender_names", Kind: larksyncwire.ErrKindScope, Detail: "contact:contact.base:readonly required"}}
+					res.Errors = []syncread.ResourceError{{Resource: "sender_names", Kind: larksyncwire.ErrKindScope, Detail: "contact:contact.base:readonly required"}}
 				}
 				return res, nil
 			})
@@ -394,7 +430,7 @@ func TestLarkSyncSenderRepairRetriesAfterReauthorization(t *testing.T) {
 				t.Fatal(err)
 			}
 			b := w.binding(t, key)
-			if b.Health != larksyncwire.HealthScopeMissing || b.BackfillVersion != 0 || !strings.Contains(b.LastError, "contact:contact.base:readonly") {
+			if b.Health != larksyncwire.HealthScopeMissing || b.BackfillVersion != 0 || !strings.Contains(b.LastError.Detail, "contact:contact.base:readonly") {
 				t.Fatalf("repair refusal not exposed or incorrectly completed: health=%s version=%d error=%s", b.Health, b.BackfillVersion, b.LastError)
 			}
 			if got := w.store.cursorsOf(key)["im:oc_example"]; got != "200" {
@@ -425,7 +461,7 @@ func TestLarkSyncSenderRepairRetriesAfterReauthorization(t *testing.T) {
 			if tc.completed {
 				wantCalls = 1
 			}
-			if b = w.binding(t, key); b.Health != larksyncwire.HealthOK || b.BackfillVersion != backfillVersion || calls.Load() != wantCalls {
+			if b = w.binding(t, key); b.Health != larksyncwire.HealthOK || b.BackfillVersion != syncrun.NamesVersion || calls.Load() != wantCalls {
 				t.Fatalf("scheduler did not recover repair: health=%s version=%d calls=%d", b.Health, b.BackfillVersion, calls.Load())
 			}
 			rows, err := w.store.LarkSyncOutboxAfter(ctx, larksyncwire.OutboxChat, 1, 10)
@@ -447,7 +483,7 @@ func TestLarkSyncSenderRepairRetriesAfterReauthorization(t *testing.T) {
 			if len(repaired) != 2 {
 				t.Fatalf("repair did not deliver both sender names: %v", repaired)
 			}
-			w.advance(imEvery)
+			w.advance(syncrun.IMEvery)
 			w.svc.tickOnce(ctx)
 			if calls.Load() != wantCalls {
 				t.Fatal("completed repair was not idempotent")
@@ -463,13 +499,13 @@ func TestLarkSyncOldRunCannotPostponeRenewedGrant(t *testing.T) {
 	key, acc := w.adopt(t, "bsync", "ou_owner", "example-old", "example-refresh", 24*time.Hour)
 	started, resume := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
-	w.script("bsync", acc, func(_ context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+	w.script("bsync", acc, func(_ context.Context, _ syncread.Binding, _ func(context.Context) (string, error), _ map[string]string, _ syncread.Index) (syncread.Result, error) {
 		if calls.Add(1) == 1 {
 			close(started)
 			<-resume
-			return larksyncwire.Result{Errors: []larksyncwire.ResourceError{{Resource: "sender_names", Kind: larksyncwire.ErrKindScope}}}, nil
+			return syncread.Result{Errors: []syncread.ResourceError{{Resource: "sender_names", Kind: larksyncwire.ErrKindScope}}}, nil
 		}
-		return larksyncwire.Result{}, nil
+		return syncread.Result{}, nil
 	})
 	done := make(chan error, 1)
 	go func() { done <- w.svc.runSync(ctx, key) }()
@@ -513,10 +549,11 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 	w.addSyncBot(t, "bsyncA", "cli_a", larksyncwire.TierFull)
 	w.addSyncBot(t, "bsyncB", "cli_b", larksyncwire.TierFull)
 	keyA, accA := w.adopt(t, "bsyncA", "ou_owner_a", "acc-a", "ref-a", 24*time.Hour)
-	keyB, _ := w.adopt(t, "bsyncB", "ou_owner_b", "acc-b", "ref-b", 24*time.Hour)
+	keyB, accB := w.adopt(t, "bsyncB", "ou_owner_b", "acc-b", "ref-b", 24*time.Hour)
+	t.Setenv("PERSONA_LARKSYNC_SITES", fmt.Sprintf(`{%q:["personal.example.test"]}`, keyA))
 	if _, err := w.svc.change(ctx, func(st *syncState) error {
 		st.binding(keyA).Tier = larksyncwire.TierFull
-		st.binding(keyA).BackfillVersion = backfillVersion
+		st.binding(keyA).BackfillVersion = syncrun.NamesVersion
 		st.binding(keyB).Tier = larksyncwire.TierFull
 		return nil
 	}); err != nil {
@@ -538,11 +575,11 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 		return larksyncwire.OutboxRow{Kind: larksyncwire.OutboxDoc, CanonicalKey: it.CanonicalKey, Payload: raw}
 	}
 	at := w.now().Add(-2 * time.Hour)
-	if err := w.store.CommitLarkSyncRun(ctx, keyA, map[string]string{
+	if err := w.store.CommitLarkSyncRun(ctx, capabilitywire.FirstTenure(), keyA, map[string]string{
 		larksyncwire.PendingLinksCursor: `["dox000000000006xxxxxxxxxxxx"]`,
 	}, []larksyncwire.IndexRecord{
-		{Key: larksyncwire.KeyMessage + "om_a1", Kind: "message", Sources: []larksyncwire.SourceRef{{Binding: keyA, Entry: larksyncwire.EntryChat}}},
-		{Key: larksyncwire.KeyMessage + "om_b1", Kind: "message", Sources: []larksyncwire.SourceRef{{Binding: keyB, Entry: larksyncwire.EntryChat}}},
+		{Key: larksyncwire.KeyMessage + "om_a1", Kind: "message", Sources: []larksyncwire.SourceRef{{Channel: larksyncwire.ConnectorID, Binding: keyA, Account: accA, Entry: larksyncwire.EntryChat}}},
+		{Key: larksyncwire.KeyMessage + "om_b1", Kind: "message", Sources: []larksyncwire.SourceRef{{Channel: larksyncwire.ConnectorID, Binding: keyB, Account: accB, Entry: larksyncwire.EntryChat}}},
 		{Key: larksyncwire.KeyDoc + "dox000000000018xxxxxxxxxxxx", Kind: "doc", Revision: 3, BodyHash: "body-hash-1"},
 		{Key: larksyncwire.KeyDoc + "dox000000000051xxxxxxxxxxxx", Kind: "doc", Revision: 0, BodyHash: ""},
 	}, []larksyncwire.OutboxRow{
@@ -551,16 +588,16 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 			Messages: []kbwire.SourceMessage{
 				{
 					ID: "om_a1", SenderID: "ou_peer", SenderName: "Peer", At: at,
-					Text: "https://my.feishu.cn/docx/dox000000000018xxxxxxxxxxxx " +
-						"https://my.feishu.cn/docx/dox000000000051xxxxxxxxxxxx " +
-						"https://my.feishu.cn/docx/dox000000000014xxxxxxxxxxxx " +
-						"https://my.feishu.cn/wiki/wik000000000006xxxxxxxxxxxx " +
-						"https://my.feishu.cn/wiki/wik000000000003xxxxxxxxxxxx " +
-						"https://my.feishu.cn/docx/dox000000000006xxxxxxxxxxxx",
+					Text: "https://personal.example.test/docx/dox000000000018xxxxxxxxxxxx " +
+						"https://personal.example.test/docx/dox000000000051xxxxxxxxxxxx " +
+						"https://personal.example.test/docx/dox000000000014xxxxxxxxxxxx " +
+						"https://personal.example.test/wiki/wik000000000006xxxxxxxxxxxx " +
+						"https://personal.example.test/wiki/wik000000000003xxxxxxxxxxxx " +
+						"https://personal.example.test/docx/dox000000000006xxxxxxxxxxxx",
 				},
 				{
 					ID: "om_b1", SenderID: "ou_other", SenderName: "Other", At: at.Add(time.Minute),
-					Text: "https://my.feishu.cn/docx/dox000000000045xxxxxxxxxxxx",
+					Text: "https://personal.example.test/docx/dox000000000045xxxxxxxxxxxx",
 				},
 			},
 		}),
@@ -578,22 +615,22 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 
 	var extractCalls, mergeCalls atomic.Int32
 	w.mu.Lock()
-	w.extractDocLinks = func(text string) []larksyncwire.PendingLinkCandidate {
+	w.extractDocLinks = func(text string) []syncread.PendingLinkCandidate {
 		extractCalls.Add(1)
-		var out []larksyncwire.PendingLinkCandidate
+		var out []syncread.PendingLinkCandidate
 		for _, field := range strings.Fields(text) {
 			switch {
-			case strings.HasPrefix(field, "https://my.feishu.cn/docx/"):
-				tok := field[len("https://my.feishu.cn/docx/"):]
-				out = append(out, larksyncwire.PendingLinkCandidate{Token: tok, ObjType: "docx", URL: field})
-			case strings.HasPrefix(field, "https://my.feishu.cn/wiki/"):
-				tok := field[len("https://my.feishu.cn/wiki/"):]
-				out = append(out, larksyncwire.PendingLinkCandidate{Token: tok, ObjType: "wiki", URL: field})
+			case strings.HasPrefix(field, "https://personal.example.test/docx/"):
+				tok := field[len("https://personal.example.test/docx/"):]
+				out = append(out, syncread.PendingLinkCandidate{Token: tok, ObjType: "docx", URL: field})
+			case strings.HasPrefix(field, "https://personal.example.test/wiki/"):
+				tok := field[len("https://personal.example.test/wiki/"):]
+				out = append(out, syncread.PendingLinkCandidate{Token: tok, ObjType: "wiki", URL: field})
 			}
 		}
 		return out
 	}
-	w.mergePendingLinks = func(existingCursor string, add []larksyncwire.PendingLinkCandidate) (string, int) {
+	w.mergePendingLinks = func(existingCursor string, add []syncread.PendingLinkCandidate) (string, int) {
 		mergeCalls.Add(1)
 		var list []string
 		_ = json.Unmarshal([]byte(existingCursor), &list)
@@ -622,11 +659,11 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 	var seenCursor string
 	var seenAuthAt time.Time
 	var seenScopes []string
-	w.script("bsyncA", accA, func(_ context.Context, b larksyncwire.Binding, _ func(context.Context) (string, error), cursors map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+	w.script("bsyncA", accA, func(_ context.Context, b syncread.Binding, _ func(context.Context) (string, error), cursors map[string]string, _ syncread.Index) (syncread.Result, error) {
 		seenCursor = cursors[larksyncwire.PendingLinksCursor]
 		seenAuthAt = b.AuthorizedAt
 		seenScopes = slices.Clone(b.GrantedScopes)
-		return larksyncwire.Result{}, nil
+		return syncread.Result{}, nil
 	})
 
 	if err := w.svc.runMode(ctx, keyA, larksyncwire.ModeIM); err != nil {
@@ -642,8 +679,8 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 	if got := w.store.cursorsOf(keyA)[larksyncwire.PendingLinksCursor]; got != wantQueue {
 		t.Fatalf("persisted links_queue = %s, want %s", got, wantQueue)
 	}
-	if got := w.binding(t, keyA).LinksBackfillVersion; got != linksBackfillVersion {
-		t.Fatalf("LinksBackfillVersion = %d, want %d", got, linksBackfillVersion)
+	if got := w.binding(t, keyA).LinksBackfillVersion; got != syncrun.LinksVersion {
+		t.Fatalf("LinksBackfillVersion = %d, want %d", got, syncrun.LinksVersion)
 	}
 	extractAfterRun1 := extractCalls.Load()
 	mergeAfterRun1 := mergeCalls.Load()
@@ -652,10 +689,10 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 		t.Fatal(err)
 	}
 	if extractCalls.Load() != extractAfterRun1 || mergeCalls.Load() != mergeAfterRun1 {
-		t.Fatalf("run 2 re-ran remediation despite LinksBackfillVersion=%d", linksBackfillVersion)
+		t.Fatalf("run 2 re-ran remediation despite LinksBackfillVersion=%d", syncrun.LinksVersion)
 	}
 
-	if err := w.store.CommitLarkSyncRun(ctx, keyA, nil, []larksyncwire.IndexRecord{
+	if err := w.store.CommitLarkSyncRun(ctx, capabilitywire.FirstTenure(), keyA, nil, []larksyncwire.IndexRecord{
 		{Key: larksyncwire.KeyDoc + "dox000000000014xxxxxxxxxxxx", Kind: "doc", Revision: 1, BodyHash: "now-has-body"},
 	}, nil); err != nil {
 		t.Fatal(err)
@@ -697,7 +734,7 @@ func TestLarkSyncBackfillV2ResolvesExternalSendersAndUnnamedDMsIdempotently(t *t
 		return larksyncwire.OutboxRow{Kind: larksyncwire.OutboxChat, CanonicalKey: "chat:" + cb.Chat.ID, Payload: raw}
 	}
 	at := w.now().Add(-time.Hour)
-	if err := w.store.CommitLarkSyncRun(ctx, key, map[string]string{
+	if err := w.store.CommitLarkSyncRun(ctx, capabilitywire.FirstTenure(), key, map[string]string{
 		"im:p2p_chats":                 `{"oc_dm_human":"","oc_dm_owner_only":"","oc_dm_bot":""}`,
 		larksyncwire.SenderNamesCursor: `{"ou_left":{"n":"Former Member","t":1}}`,
 	}, []larksyncwire.IndexRecord{
@@ -727,12 +764,12 @@ func TestLarkSyncBackfillV2ResolvesExternalSendersAndUnnamedDMsIdempotently(t *t
 	}
 
 	var calls atomic.Int32
-	var gotReq larksyncwire.NameResolveRequest
+	var gotReq syncread.NameResolveRequest
 	w.mu.Lock()
-	w.resolveNamesWithFallback = func(_ context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), req larksyncwire.NameResolveRequest) (larksyncwire.NameResolveResult, error) {
+	w.resolveNamesWithFallback = func(_ context.Context, _ syncread.Binding, _ func(context.Context) (string, error), req syncread.NameResolveRequest) (syncread.NameResolveResult, error) {
 		calls.Add(1)
 		gotReq = req
-		return larksyncwire.NameResolveResult{
+		return syncread.NameResolveResult{
 			UserNames: map[string]string{
 				"ou_ext":     "External Member",
 				"ou_friend":  "External Friend",
@@ -746,8 +783,8 @@ func TestLarkSyncBackfillV2ResolvesExternalSendersAndUnnamedDMsIdempotently(t *t
 		}, nil
 	}
 	w.mu.Unlock()
-	w.script("bsync", acc, func(_ context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
-		return larksyncwire.Result{}, nil
+	w.script("bsync", acc, func(_ context.Context, _ syncread.Binding, _ func(context.Context) (string, error), _ map[string]string, _ syncread.Index) (syncread.Result, error) {
+		return syncread.Result{}, nil
 	})
 
 	if err := w.svc.runMode(ctx, key, larksyncwire.ModeIM); err != nil {
@@ -756,7 +793,7 @@ func TestLarkSyncBackfillV2ResolvesExternalSendersAndUnnamedDMsIdempotently(t *t
 	if calls.Load() != 1 {
 		t.Fatalf("calls = %d, want 1", calls.Load())
 	}
-	if !slices.Equal(gotReq.P2PChatIDs, []larksyncwire.ChatID{"oc_dm_bot", "oc_dm_human", "oc_dm_owner_only"}) {
+	if !slices.Equal(gotReq.P2PChatIDs, []syncread.ChatID{"oc_dm_bot", "oc_dm_human", "oc_dm_owner_only"}) {
 		t.Fatalf("P2PChatIDs = %v", gotReq.P2PChatIDs)
 	}
 	if !slices.Equal(gotReq.ChatSenders["oc_ext_grp"], []string{"ou_ext"}) || !slices.Equal(gotReq.ChatSenders["oc_dm_bot"], []string{"cli_helper"}) {
@@ -768,11 +805,11 @@ func TestLarkSyncBackfillV2ResolvesExternalSendersAndUnnamedDMsIdempotently(t *t
 	if !gotReq.SampleTimes["ou_ext"].Equal(at) || gotReq.SampleChats["ou_ext"] != "oc_ext_grp" || gotReq.SampleMessages["ou_ext"] != "om_ext" {
 		t.Fatalf("sample of ou_ext = %v %v %v", gotReq.SampleMessages["ou_ext"], gotReq.SampleTimes["ou_ext"], gotReq.SampleChats["ou_ext"])
 	}
-	if backfillVersion != 3 {
-		t.Fatalf("backfillVersion = %d, want 3", backfillVersion)
+	if syncrun.NamesVersion != 3 {
+		t.Fatalf("syncrun.NamesVersion = %d, want 3", syncrun.NamesVersion)
 	}
-	if got := w.binding(t, key).BackfillVersion; got != backfillVersion {
-		t.Fatalf("BackfillVersion = %d, want %d", got, backfillVersion)
+	if got := w.binding(t, key).BackfillVersion; got != syncrun.NamesVersion {
+		t.Fatalf("BackfillVersion = %d, want %d", got, syncrun.NamesVersion)
 	}
 
 	rows, err := w.store.LarkSyncOutboxAfter(ctx, larksyncwire.OutboxChat, 4, 20)

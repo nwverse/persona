@@ -439,6 +439,12 @@ struct OverviewDeps {
 
     // MARK: - Independent Tile Loaders
 
+    /// One group's metrics. The do/catch stays out of the task group's child: a child that returns a tuple from both arms
+    /// of a do/catch is miscompiled at -O by Swift 6.4 (#44905).
+    private nonisolated static func metrics(_ client: APIClient) async -> Result<[MachineMetrics], Error> {
+        do { return .success(try await client.metricsOverview()) } catch { return .failure(error) }
+    }
+
     private func loadComputers(gen: UInt64, now: Date, calendar: Calendar) async {
         let machines = deps.scopedMachines()
         var freshMetrics: [MachineRef: MachineMetrics] = [:]
@@ -450,13 +456,7 @@ struct OverviewDeps {
         await withTaskGroup(of: (String, Result<[MachineMetrics], Error>).self) { group in
             for g in activeGroups {
                 guard let client = deps.apiForGroup(g) ?? deps.api() else { continue }
-                group.addTask {
-                    do {
-                        return (g, .success(try await client.metricsOverview()))
-                    } catch {
-                        return (g, .failure(error))
-                    }
-                }
+                group.addTask { (g, await Self.metrics(client)) }
             }
             for await (g, result) in group {
                 switch result {
@@ -681,6 +681,7 @@ struct OverviewDeps {
                 id: m.ref.path,
                 name: m.name,
                 online: m.online,
+                timedOut: NodeHealth.connectionTimedOut(m),
                 cores: m.system?.cores,
                 memory: m.system?.memory,
                 metrics: latestMetrics[m.ref]
@@ -1226,9 +1227,8 @@ nonisolated enum OverviewScheduleNormalizer {
         var items: [OverviewNeedsYouItem] = []
 
         for ix in interactions where !ix.isDisplayMirror && !ix.supervisorHeld {
-            let title = ix.sessionTitle?.isEmpty == false
-                ? ix.sessionTitle!
-                : (ix.cwd.map { URL(fileURLWithPath: $0).lastPathComponent } ?? String(localized: "Agent"))
+            let title = ix.botName ?? (ix.sessionTitle?.isEmpty == false ? ix.sessionTitle : nil)
+                ?? (ix.cwd.map { URL(fileURLWithPath: $0).lastPathComponent } ?? String(localized: "Agent"))
             let ask = ix.askLine(includeToolName: false) ?? ix.summary ?? ix.questions?.first?.question ?? ix.title
             items.append(OverviewNeedsYouItem(
                 id: "interaction:\(ix.id)",

@@ -9,12 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCriterionArtifactsCaptureObservedHead(t *testing.T) {
-	task := Todo{PRStatus: &TodoPRStatus{URL: "https://github.com/example/demo/pull/12", HeadOID: "observed-head"}}
+	task := Todo{PRStatus: &stages.TodoPRStatus{URL: "https://github.com/example/demo/pull/12", HeadOID: "observed-head"}}
 	input := []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: task.PRStatus.URL}}
 	got, err := cleanCriterionArtifacts(task, "", input)
 	if err != nil || got[0].HeadOid != "observed-head" {
@@ -48,7 +49,7 @@ func TestCriterionArtifactsAgentReviewAndClone(t *testing.T) {
 	if todoNow(s, task.ID).Supervision.Criteria[0].Artifacts[0].Build != "build-1" {
 		t.Fatal("artifact aliases live ledger")
 	}
-	got.applyChecks([]ReviewCheck{{Criterion: task.Supervision.DoneWhen[0], Met: true, Artifacts: []assistantwire.CriterionArtifact{artifact}}}, at, "supervisor:conv1")
+	got.ApplyChecks([]ReviewCheck{{Criterion: task.Supervision.DoneWhen[0], Met: true, Artifacts: []assistantwire.CriterionArtifact{artifact}}}, at, "supervisor:conv1")
 	if got.Criteria[0].Artifacts[0].Build != "build-1" || got.Criteria[0].By != "supervisor:conv1" {
 		t.Fatal("review evidence lost")
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -40,6 +41,12 @@ func CheckSettingLocation(action, key, machineID, sessionID, mainSession, mainMa
 		}
 		return nil
 	}
+	if targetID, ok := DirectionProjectID(key); ok {
+		if !isMain && (sessionID == "" || sessionID != targetID || isOwnActiveLead == nil || !isOwnActiveLead(targetID)) {
+			return errors.New("only the main conversation or the direction's own active lead may change its direction project")
+		}
+		return nil
+	}
 	if _, ok := DirectionAutoReviewPolicyID(key); ok {
 		if !isMain {
 			return errors.New("only the main conversation may change direction auto-review policies")
@@ -65,6 +72,9 @@ func RunTool(ctx context.Context, h toolHost, call assistantwire.ToolCall, args 
 	var a ToolInput
 	if err := json.Unmarshal(args, &a); err != nil {
 		return proto.TextResult(fmt.Sprintf("invalid arguments: %v", err), true)
+	}
+	if a.Action != "" && a.Action != "list" && ManagerKey(a.Key) == RetiredCompactSummaryMaxBytesKey {
+		return proto.TextResult(i18n.T(h.Lang(ctx), "assistant-settings_tool.retired_compact_summary_max_bytes"), false)
 	}
 	if a.Action == "remove" && len(a.Value) == 0 && a.ID != "" {
 		a.Value, _ = json.Marshal(a.ID)

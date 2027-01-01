@@ -1,8 +1,9 @@
+import { lazy } from "../LazyPart";
 import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
-import { lazy, Suspense, useId, useMemo } from "react";
+import { Suspense, useId, useMemo } from "react";
 import { replaceContextBlocks } from "../../lib/compatibility";
 import { injectedOf } from "../../lib/injected";
-import { inboxForwardFallback, isRelayContext, sourceLabel } from "../../lib/message-source";
+import { displaySourceTitle, inboxForwardFallback, RELAY_BODY, sourceLabel, specificSourceTitle } from "../../lib/message-source";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { parseUserText } from "../../lib/turns";
 import type { UserMessage } from "../../lib/turns";
@@ -15,7 +16,8 @@ import { t } from "../../i18n";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, roleActivityBinding } from "./CollaborationHeader";
-import { readSupervisionPrompt, supervisionFallbackText, type SupervisionPrompt } from "./supervision-prompt";
+import { readSupervisionPrompt, type SupervisionPrompt } from "./supervision-prompt";
+import { supervisionFallbackText } from "./supervision-prompt-text";
 import { supervisionTriggerLabel } from "./supervision-trigger";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
@@ -30,6 +32,12 @@ import { LazyFileCards } from "./LazyFileCards";
 import { Thumb } from "./Steps";
 import { ContextGroup } from "./ContextGroup";
 import { hasSystemEventSummary } from "./system-event-summary";
+
+/** Only the verified relay control envelope is omitted; selected/knowledge contexts remain inspectable. */
+export function isRelayContext(context: { kind: string; title?: string; text: string }): boolean {
+  const body = RELAY_BODY.exec(context.text.trim());
+  return context.kind === "context" && /^来自对话「.*」$/u.test(context.title ?? "") && Boolean(body && body[1] === body[5]); // i18n-ignore: canonical relay title
+}
 
 export type SourceProps = {
   msg: UserMessage;
@@ -127,6 +135,28 @@ function supervisionWords(text: string): string {
   return [title, body].filter(Boolean).join("\n\n");
 }
 
+const SUPERVISION_BOILERPLATE = /^（?这是 Persona 的督办消息/u; // i18n-ignore: wire supervision boilerplate
+
+function supervisionSourceFallbackTitle(msg: UserMessage, input: string): string | undefined {
+  for (const candidate of [msg.injected?.title, displaySourceTitle(msg.source)]) {
+    const specific = specificSourceTitle(candidate);
+    if (specific) return compactOneLine(specific);
+  }
+  const { body } = supervisionFallbackText(input);
+  for (const rawLine of body.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || SUPERVISION_BOILERPLATE.test(trimmed)) continue;
+    const cleaned = compactOneLine(trimmed);
+    if (!cleaned || !specificSourceTitle(cleaned)) continue;
+    return cleaned.length > 96 ? `${cleaned.slice(0, 95).trimEnd()}…` : cleaned;
+  }
+  if (msg.injected?.state !== "supervise") {
+    const line = specificSourceTitle(msg.injected?.line);
+    if (line) return compactOneLine(line);
+  }
+  return undefined;
+}
+
 function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { activity: NonNullable<SourceProps["roleActivity"]> }) {
   const { scope, manager } = useChatContext();
   const detail = useId();
@@ -137,11 +167,12 @@ function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { ac
   const rpgIcons = useRpgRoleIcons();
   const builtInName = t("chat-messages.source_supervision");
   const role = useCollaborationRole(true, { handle: "supervise", builtInName, engine: activity.launcher }, manager);
+  const fallbackTitle = useMemo(() => (!prompt || (!task && prompt.count <= 1) ? supervisionSourceFallbackTitle(msg, input) : undefined), [prompt, task, msg, input]);
   // A stored digest may list only its first tasks: the title counts them all.
   const title = prompt && prompt.count > 1 ? t("chat-supervision.activity_tasks", { count: prompt.count })
     : task ? (task.signal === "review" ? t("chat-supervision.activity_review", { title: task.title })
       : t("chat-supervision.activity_task", { title: task.title, signal: supervisionTriggerLabel(task) }))
-    : t("chat-supervision.activity_title");
+    : fallbackTitle || t("chat-supervision.activity_title");
   const conversation = msg.source?.conversation_id;
   const contexts = msg.contexts.filter((context) => context.kind !== "message-source" && !isRelayContext(context));
   const ids = sourceItemIds(msg);
@@ -164,7 +195,7 @@ function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { ac
           onClick={() => openSourceConversation(conversation)}>{t("chat-messages.open_source_conversation", { name: role.name ?? builtInName })}</button>}
         {contexts.length > 0 && <ContextGroup contexts={contexts} align="start" />}
         {msg.images.length > 0 && <div className="flex flex-wrap gap-1.5">{msg.images.map((image) => <Thumb key={image.id} item={image} mid={mid} sid={sid} />)}</div>}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
       </>}
     </div>
@@ -221,12 +252,14 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
   const headerClass = cx("chat-source-label", role && "text-accent-ink", promoted && "min-w-0", compactSummary && "shrink-0 max-w-[45%]");
   const contexts = (parsed?.contexts ?? msg.contexts).filter((context) => context.kind !== "message-source" && !isRelayContext(context));
   const extTone = msg.injected?.state === "critical" ? "text-red" : msg.injected?.state === "warning" ? "text-accent" : "text-ink-3";
+  const extSeverity = compactAutomated && source.kind === "extension" && (msg.injected?.state === "critical" || msg.injected?.state === "warning");
   const leadIcon = role && rpgIcons ? <rpgIcons.RpgRoleIcon role="watcher-eye" size={26} decorative />
     : compactAutomated && (source.kind === "patrol" || source.kind === "followup") ? <Icon name="clock" size={12} className="shrink-0 text-ink-3" />
     : compactAutomated && source.kind === "extension" ? <Icon name={msg.injected?.state === "critical" || msg.injected?.state === "warning" ? "warning" : "extension"} size={12} className={cx("shrink-0", extTone)} />
     : compactAutomated && source.kind === "notice" ? <Icon name="info" size={12} className="shrink-0 text-ink-3" />
     : null;
-  const caption = leadIcon ? <span className="inline-flex min-w-0 items-center gap-1.5">{leadIcon}<span className="min-w-0 truncate">{header}</span></span> : header;
+  // Collapsed promoted summaries omit decorative icons; extension alerts keep their severity symbol.
+  const caption = leadIcon && (!promoted || open || extSeverity) ? <span className="inline-flex min-w-0 items-center gap-1.5">{leadIcon}<span className="min-w-0 truncate">{header}</span></span> : header;
   const sourceHeader = (!msg.continuedSource || promoted) && (source.conversation_id ? (
     <button
       type="button"
@@ -247,7 +280,7 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
     className={promoted ? "ml-auto shrink-0 whitespace-nowrap" : "-ml-2"} controls={promoted ? detail : undefined}
     onToggle={toggleExpanded} />;
   return (
-    <div className={cx("chat-source", promoted && "py-1.5")} data-message-source={source.kind} data-compact-automated={compactAutomated ? "true" : undefined} data-source-conversation={source.conversation_id} data-items={ids.join(" ")}>
+    <div className={cx("chat-source", promoted && (open ? "py-1.5" : "chat-source-summary"))} data-message-source={source.kind} data-compact-automated={compactAutomated ? "true" : undefined} data-source-summary={promoted && !open ? "true" : undefined} data-source-conversation={source.conversation_id} data-items={ids.join(" ")}>
       {promoted ? (
         <div className="flex w-full min-w-0 items-center gap-2">
           {sourceHeader}
@@ -264,7 +297,7 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
               <SupervisionInput embedded items={msg.rawInput ?? []} mid={mid} sid={sid}
                 prompt={msg.rawInput?.some((item) => item.full_size) ? undefined : supervisionPrompt} />
             ) : (
-              <MarkdownOnDemand text={keepLineBreaks(supervisionWords(rawSupervision || msg.injected?.line || ""))} mid={mid} small />
+              <MarkdownOnDemand text={keepLineBreaks(supervisionWords(rawSupervision || msg.injected?.line || ""))} mid={mid} sid={sid} small />
             )}
           </Suspense>
         ) : hasSummary ? (
@@ -272,14 +305,14 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
             <SystemEventSummaryText text={text} mid={mid} />
           </Suspense>
         ) : (
-          <MarkdownOnDemand text={keepLineBreaks(text)} mid={mid} small />
+          <MarkdownOnDemand text={keepLineBreaks(text)} mid={mid} sid={sid} small />
         )}
       </div>}
       {!promoted && toggle}
       {!collapsed && <>
         {contexts.length > 0 && <ContextGroup contexts={contexts} align="start" />}
         {msg.images.length > 0 && <div className="flex flex-wrap gap-1.5">{msg.images.map((image) => <Thumb key={image.id} item={image} mid={mid} sid={sid} />)}</div>}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
         {full.more}
       </>}

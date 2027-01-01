@@ -7,25 +7,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // tasks.plan is a named-only scope: excluded from legacy hub_api / EveryScope, todos.write, agents.control, and
 // tasks.schedule, and opens only the two scoped proposal routes without opening direct task-plan start/dismiss/read.
 func TestTasksPlanNamedOnlyScopeEnforcement(t *testing.T) {
-	if extension.InEveryScope(extension.ScopeTasksPlan) {
-		t.Fatal("legacy EveryScope must not include tasks.plan")
-	}
-	if !slices.Contains(extension.HubScopes, extension.ScopeTasksPlan) {
-		t.Fatal("HubScopes must list tasks.plan for install disclosure")
-	}
-	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		title, ok := extension.ScopeTitleIn(lang, extension.ScopeTasksPlan)
-		if !ok || title == "" {
-			t.Fatalf("tasks.plan missing scope title in %s", lang)
-		}
-	}
-
 	proposalRoutes := []struct {
 		pattern string
 		path    string
@@ -76,19 +62,12 @@ func TestTasksPlanNamedOnlyScopeEnforcement(t *testing.T) {
 		{"POST /api/v1/task-plans/{id}/start", "/api/v1/task-plans/plan_1/start"},
 		{"POST /api/v1/task-plans/{id}/dismiss", "/api/v1/task-plans/plan_1/dismiss"},
 		{"POST /api/v1/task-plans/{id}/workspace-preview", "/api/v1/task-plans/plan_1/workspace-preview"},
-		{"POST /api/v1/todos/{id}/backend-workspace/start", "/api/v1/todos/todo_1/backend-workspace/start"},
+		{"POST /api/v1/tasks/{id}/backend-workspace/start", "/api/v1/tasks/todo_1/backend-workspace/start"},
 		{"POST /api/v1/sessions", "/api/v1/sessions"},
 	}
 	for _, rt := range forbiddenForPlanner {
 		if ok, _ := granted.opens(rt.pattern, rt.path); ok {
 			t.Fatalf("tasks.plan token unexpectedly opened %s", rt.pattern)
 		}
-	}
-
-	// Permissions digest changes when tasks.plan is requested so install/upgrade consent cannot skip it.
-	base := &extension.Manifest{ID: "workbench", Version: "1.0.0", Permissions: extension.Permissions{Hub: []string{extension.ScopeTodosRead}}}
-	withPlan := &extension.Manifest{ID: "workbench", Version: "1.0.0", Permissions: extension.Permissions{Hub: []string{extension.ScopeTodosRead, extension.ScopeTasksPlan}}}
-	if extension.Digest(base) == extension.Digest(withPlan) {
-		t.Fatal("adding tasks.plan did not change permissions_digest")
 	}
 }

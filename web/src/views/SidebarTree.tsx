@@ -1,6 +1,6 @@
 // The Agents section's trees (by to-do, repository, space, machine, terminal) and the rows they hold. Imports only
 // SidebarParts and SidebarRows among the sidebar's files.
-import { Fragment, memo, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, Suspense, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { SidebarOrderMark } from "./SidebarOrderMark";
 import { t } from "../i18n";
 import { isSpaceMuted } from "../lib/agent-filter";
@@ -11,6 +11,8 @@ import { activityOf, baseName, sessionTitle } from "../lib/format";
 import { filedSessionRoute } from "../lib/filed-session-route";
 import { holdSidebarScroll } from "../lib/sidebar-api";
 import { sessionRowKey } from "../lib/child-sessions";
+import { isPureBackgroundWait } from "../lib/conversation-subtask-status";
+import { waitClockTitle } from "../lib/background-wait-detail";
 import { sidebarKeepPlace } from "../lib/labs";
 import { openNewAgent } from "../lib/new-agent-open";
 import { useHeldSeenOrder } from "../lib/seen-rows";
@@ -34,7 +36,7 @@ import { Icon, type IconName } from "../ui/icons";
 import { useRpgRoleIcons, type RpgRole } from "../ui/RpgRoleIcon";
 import { InfoTip } from "../ui/InfoTip";
 import { machineNode, termPaneNode, termSpaceNode, termTabNode, type MenuNode } from "../lib/node-menu-model";
-import { AtsSessionGroup } from "./agents/AtsSessionGroup";
+import { lazyPage } from "../lib/lazy-page";
 import { contextMenuProps } from "../ui/context-menu";
 import type { MenuAt } from "../ui/menu-model";
 import type { TermSpace } from "../lib/terminals";
@@ -47,6 +49,7 @@ import { WindowedRows } from "./WindowedRows";
 import { workspacePin, type WorkspaceTarget } from "../lib/workspace-catalog";
 import { selectWorkspace, useWorkspaceSelection } from "../lib/workspace-selection";
 import { DirectionCountsText, DirectionStateText } from "./DirectionMarks";
+import { DIRECTION_STATE_TONE, directionStateName, type DirectionTask } from "../lib/direction-tree";
 
 export const TREE_BRANCH_ROW_BASE = "relative z-10 flex w-full min-w-0 select-none items-center rounded-control py-1 text-label text-ink-2 hover:bg-hover [@media(pointer:coarse)]:min-h-11";
 import { storedValue, storeValue } from "../lib/compatibility";
@@ -271,7 +274,7 @@ const LooseBranch = memo(function LooseBranch({ g, section, ...p }: { g: LooseGr
 
 /** One todo and its agents under its own folding line (`top`: at the list's top level, "By to-do"); a direction tree's
  *  task (#4352) says its task state. */
-export const TreeTodoRows = memo(function TreeTodoRows({ td, top, alignDirectionEnd, standaloneTodo, ...p }: { td: TreeTodo; top?: boolean; alignDirectionEnd?: boolean; standaloneTodo?: boolean } & TreeRowProps) {
+export const TreeTodoRows = memo(function TreeTodoRows({ td, top, alignDirectionEnd, standaloneTodo, ...p }: { td: TreeTodo; top?: boolean; alignDirectionEnd?: boolean; standaloneTodo?: boolean; "data-ui-placement"?: string } & TreeRowProps) {
   const [folded, toggle] = useFolded(td.key, td.folded, { follow: true, holds: holdsRow(td.sessions, p.activeKey) });
   const count = td.sessions.length;
   const single = td.taskState && count === 1 ? td.sessions[0] : undefined;
@@ -341,53 +344,62 @@ function keepPlaceGo(go: GoFn, s: Session): GoFn {
   };
 }
 
-/** A single Agent is the conversation's child, with a separate route to any backing to-do. */
-export function ConversationAgentRow({ session, todo, needsYou, standaloneTodo, keyPrefix, reg, hover, go }: {
-  session: Session;
-  todo?: { id: string; title: string };
+/** A single Agent (or a queued direction task without a live Agent yet) is the conversation's child. */
+export function ConversationAgentRow({ session, queuedTask, needsYou, alignDirectionEnd, keyPrefix, reg, hover, go }: {
+  session?: Session | null;
+  queuedTask?: DirectionTask;
   needsYou?: boolean;
-  standaloneTodo?: boolean;
+  alignDirectionEnd?: boolean;
 } & Pick<TreeRowProps, "keyPrefix" | "reg" | "hover" | "go">) {
   const conversations = useStore((s) => s.assistant?.conversations);
   const rpgIcons = useRpgRoleIcons();
-  const to = filedSessionRoute(session, session, conversations);
-  const todoRoute: Route | undefined = todo && { name: "todos", id: todo.id, ...(standaloneTodo && { standalone: true }) };
-  const key = `${keyPrefix}${sessionRowKey(session.machine_id, session.session_id)}`;
+  const to: Route = session ? filedSessionRoute(session, session, conversations) : { name: "todos", id: queuedTask!.id };
+  const key = session ? `${keyPrefix}${sessionRowKey(session.machine_id, session.session_id)}` : `${keyPrefix}q:${queuedTask!.id}`;
   const ref = useMemo(() => reg(key), [reg, key]);
-  const state = needsYou ? "needs_you" : activityOf(session);
-  const title = sessionTitle(session);
-  const todoLabel = todo && t("sidebar.open_backing_todo", { title: todo.title });
+  const state = session ? (needsYou ? "needs_you" : activityOf(session)) : (queuedTask!.state === "needs_you" ? "needs_you" : "idle");
+  const waiting = !!session && state === "working" && isPureBackgroundWait(session);
+  const waitTitle = useStore((s) => (waiting && session ? waitClockTitle(session, s.todos) : ""));
+  const shownState = waiting ? "waiting" : state;
+  const title = session ? sessionTitle(session) : queuedTask!.title;
+  const queuedState = queuedTask ? directionStateName(queuedTask.state, queuedTask.wait_kind) : "";
+  const queuedTone = queuedTask ? DIRECTION_STATE_TONE[queuedTask.state] : "";
 
   return (
-    <div className="relative z-10 flex min-w-0 items-center rounded-control text-tree-row hover:bg-hover" ref={ref} onMouseEnter={() => hover(key)}>
+    <div className="relative z-10 flex min-w-0 items-center rounded-control text-label hover:bg-hover" ref={ref} onMouseEnter={() => hover(key)}>
       <a
-        data-conversation-agent
+        data-conversation-agent={session ? "" : undefined}
+        data-direction-queued-task={queuedTask?.id}
         href={href(to)}
         onClick={(e) => {
-          if (to.name === "session") rememberSessionRow(session);
-          keepPlaceGo(go, session)(to)(e);
+          if (session) {
+            if (to.name === "session") rememberSessionRow(session);
+            keepPlaceGo(go, session)(to)(e);
+          } else {
+            go(to)(e);
+          }
         }}
         onFocus={() => hover(key)}
         onBlur={() => hover(null)}
-        className="sidebar-row flex min-w-0 flex-1 items-center gap-1.5 rounded-control px-2 text-ink [@media(pointer:coarse)]:min-h-11"
+        className={cx(
+          "sidebar-row flex min-w-0 flex-1 items-center gap-1.5 rounded-control text-label hover:text-ink focus-visible:text-ink focus-visible:outline-2 focus-visible:outline-accent [@media(pointer:coarse)]:min-h-11",
+          session ? "px-2 text-ink-2" : cx("select-none text-ink-3", alignDirectionEnd ? "pl-2 sidebar-direction-end" : "px-2"),
+        )}
       >
-        <StatusMark state={state} size="sm" label={false} />
-        {rpgIcons ? <rpgIcons.RpgRoleIcon role={rpgIcons.sessionRpgRole(session)} size={18} decorative /> : <CodingAgentAvatar session={session} size={16} markSize={15} ring="canvas" decorative />}
+        <span data-conversation-agent-icon={session ? "" : undefined} className="relative inline-flex size-4.5 shrink-0 items-center justify-center">
+          {session && (rpgIcons ? <rpgIcons.RpgRoleIcon role={rpgIcons.sessionRpgRole(session)} size={16} decorative /> : <CodingAgentAvatar session={session} size={15} markSize={14} ring="canvas" showEngineBadge={state === "idle"} decorative />)}
+          {(!session || state !== "idle") && (
+            <span data-conversation-agent-status={session ? state : undefined} className={session ? "absolute -bottom-0.5 -right-0.5 flex rounded-full bg-canvas p-px" : "inline-flex items-center justify-center"}>
+              <StatusMark state={state} size="sm" waiting={waiting} label={waiting} title={waitTitle || undefined} />
+            </span>
+          )}
+        </span>
         <span className="min-w-0 flex-1 truncate">{title}</span>
-        <span className={cx("shrink-0 whitespace-nowrap text-submeta", state === "working" ? "text-orange" : state === "needs_you" ? "text-status-needs-ink" : "text-ink-3")}>{stateName(state)}</span>
+        {session ? (
+          <span className={cx("shrink-0 whitespace-nowrap text-submeta", shownState === "working" ? "text-orange" : shownState === "needs_you" ? "text-status-needs-ink" : "text-ink-3")}>{stateName(shownState)}</span>
+        ) : (
+          <span data-task-state={queuedTask!.state} className={cx("shrink-0 whitespace-nowrap text-[11px] font-semibold", queuedTone)}>{queuedState}</span>
+        )}
       </a>
-      {todoRoute && (
-        <a
-          data-conversation-agent-todo
-          href={href(todoRoute)}
-          onClick={go(todoRoute)}
-          aria-label={todoLabel}
-          title={todoLabel}
-          className="flex size-6 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover-2 hover:text-ink [@media(pointer:coarse)]:size-11"
-        >
-          <Icon name="todo" size={12} stroke={2} />
-        </a>
-      )}
     </div>
   );
 }
@@ -477,7 +489,13 @@ export function RepoMachineSection({ m, flat, machines, reg, hover, activeKey, g
   const arrange = { arrangeConversationDown, preloadConversationArrange };
   const [folded, toggle] = useFolded(m.foldKey, !online, { holds: Boolean(m.ats?.some((s) => rowKey(s) === activeKey)) || m.repos.some((r) => holdsConversation(repoConversations(r.key), activeKey) || r.worktrees.some((w) => holdsRow(w.navigationTree ?? w.tree, activeKey) || holdsWorkspace(w, selected))) });
   const atsBlock = m.ats && m.ats.length > 0 ? <AtsSidebarSessions rows={m.ats} reg={reg} hover={hover} activeKey={activeKey} go={go} onRowMenu={onRowMenu} /> : null;
-  const repos = m.repos.map((tree) => <RepoSection key={tree.key} tree={tree} reg={reg} hover={hover} activeKey={activeKey} go={go} onRowMenu={onRowMenu} selected={selected} conversations={repoConversations(tree.key)} renderConversation={renderConversation} {...arrange} {...actions} onSelectWorkspace={onSelectWorkspace} />);
+  const renderRepo = (tree: RepoTree) => <RepoSection key={tree.key} tree={tree} reg={reg} hover={hover} activeKey={activeKey} go={go} onRowMenu={onRowMenu} selected={selected} conversations={repoConversations(tree.key)} renderConversation={renderConversation} {...arrange} {...actions} onSelectWorkspace={onSelectWorkspace} />;
+  const repos = m.projectSections ? m.projectSections.map(({ key, name, items }) => name ? (
+    <div key={key} role="group" aria-label={name} className="mt-3 min-w-0">
+      <h3 title={name} className="truncate px-2 text-label font-semibold text-ink-2">{name}</h3>
+      <div className="ml-2 border-l sidebar-guide pl-1">{items.map(renderRepo)}</div>
+    </div>
+  ) : renderRepo(items[0])) : m.repos.map(renderRepo);
   if (flat) return <>{atsBlock}{repos}</>;
   return (
     <SidebarGroup className="mt-3" heading={
@@ -584,9 +602,9 @@ function RepoWorktreeRows({ w, repo, row, activeKey, go, selected, ...actions }:
   const mutes = useStore((st) => st.mutes);
   const heldOrder = useHeldSeenOrder();
   const running = w.sessions.filter((s) => !isQuiet(s, mutes, heldOrder)).length;
-  const title = [w.workspace?.project_name, w.name, w.branch, w.path, w.workspace?.source].filter(Boolean).join(" · ");
+  const title = [w.workspace?.project_group_name, w.workspace?.project_name, w.name, w.branch, w.path, w.workspace?.source].filter(Boolean).join(" · ");
   const label = <><span className="min-w-0 truncate">{w.name}</span>{w.workspace?.project_name && w.workspace.project_name !== repo && <span className="min-w-0 max-w-24 truncate text-ink-3">{w.workspace.project_name}</span>}</>;
-  const showWorktreeKind = !w.main && (!w.workspace || (w.workspace.is_main === false && w.workspace.workspace_kind !== "folder"));
+  const showWorktreeKind = !w.main && (!w.workspace || (w.workspace.is_main === false && w.workspace.workspace_kind !== "folder" && w.workspace.workspace_kind !== "folder-workspace"));
   return (
     <div ref={selectedRow} className="mt-px" data-workspace-key={w.workspace ? w.key : undefined}>
       <div className={cx("group/sec relative z-10 flex w-full min-w-0 items-center gap-1.5 whitespace-nowrap rounded-control py-1 pl-3 pr-2 text-left text-[11.5px] text-ink-2 hover:bg-hover", selected === w.key && "bg-hover")} {...(w.target && actions.onWorkspaceMenu ? contextMenuProps((at, anchor) => actions.onWorkspaceMenu!(w.target!, anchor, at)) : {})}>
@@ -890,9 +908,11 @@ export function MachineSection({ m, shells, bare, ...p }: { m: HerdrMachine; she
   );
 }
 
+const LazyAtsSessionGroup = lazyPage(() => import("./agents/AtsSessionGroup").then((m) => m.AtsSessionGroup));
+
 export function AtsSidebarSessions({ rows, machine, reg, hover, activeKey, go, onRowMenu }: Pick<TreeProps, "reg" | "hover" | "activeKey" | "go" | "onRowMenu"> & { rows: Session[]; machine?: string }) {
-  return <AtsSessionGroup foldKey={`ats:${rows[0]?.machine_id}`} rows={rows} sessionOf={(s) => s} identity={rowKey} isOpen={(s) => rowKey(s) === activeKey} machine={machine}
-    renderRow={(s) => <SessionRow s={s} k={rowKey(s)} reg={reg} hover={hover} active={rowKey(s) === activeKey} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} onMenu={onRowMenu} />} />;
+  return <Suspense fallback={null}><LazyAtsSessionGroup foldKey={`ats:${rows[0]?.machine_id}`} rows={rows} sessionOf={(s) => s as Session} identity={(s) => rowKey(s as Session)} isOpen={(s) => rowKey(s as Session) === activeKey} machine={machine}
+    renderRow={(s) => { const row = s as Session; return <SessionRow s={row} k={rowKey(row)} reg={reg} hover={hover} active={rowKey(row) === activeKey} to={{ name: "session", mid: row.machine_id, sid: row.session_id }} go={go} onMenu={onRowMenu} />; }} /></Suspense>;
 }
 
 // A workspace or "Other" in the tree: its title row folds what is under it, the fold kept by machine/space name.

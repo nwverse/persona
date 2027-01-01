@@ -14,7 +14,8 @@ func FutureNativeWake(agents []proto.Session, now time.Time) (time.Time, string,
 	conflict := "none"
 	suppress := false
 	for _, c := range agents {
-		if c.Status != proto.StatusDone || c.ReadOnlyReason != "" || len(c.Queued) > 0 ||
+		if c.Status != proto.StatusDone || c.State == proto.StateOffline || c.State == proto.StateWorking ||
+			c.Starting || c.Archived || c.ReadOnlyReason != "" || proto.HasQueuedInput(c) ||
 			c.Loop == nil || c.Loop.Kind != "wakeup" || !c.Loop.NextAt.After(now) {
 			return time.Time{}, "none", false
 		}
@@ -38,7 +39,7 @@ func NativeWakeConflict(c proto.Session) string {
 		return "needs_you"
 	case c.TurnError != "":
 		return "turn_error"
-	case len(c.Queued) > 0:
+	case proto.HasQueuedInput(c):
 		return "queued"
 	default:
 		return "none"
@@ -48,7 +49,8 @@ func NativeWakeConflict(c proto.Session) string {
 // RunningWakeup is the first of agents whose native wakeup turn is running: its end will judge the stop afresh.
 func RunningWakeup(agents []proto.Session) (proto.Session, bool) {
 	for _, c := range agents {
-		if c.Loop != nil && c.Loop.Kind == "wakeup" && (c.Status == proto.StatusWorking || c.State == proto.StateWorking) {
+		if c.Status != proto.StatusOffline && c.State != proto.StateOffline && !c.Archived &&
+			c.Loop != nil && c.Loop.Kind == "wakeup" && (c.Status == proto.StatusWorking || c.State == proto.StateWorking) {
 			return c, true
 		}
 	}
@@ -59,8 +61,8 @@ func RunningWakeup(agents []proto.Session) (proto.Session, bool) {
 // owner, queued, failed or read-only.
 func SafelyStopped(agents []proto.Session) bool {
 	for _, c := range agents {
-		if c.Status != proto.StatusDone || c.State == proto.StateWorking || c.State == proto.StateNeedsYou ||
-			c.PendingInteractions > 0 || len(c.Queued) > 0 || c.TurnError != "" || c.ReadOnlyReason != "" {
+		if c.Status != proto.StatusDone || c.State == proto.StateOffline || c.State == proto.StateWorking || c.State == proto.StateNeedsYou ||
+			c.Starting || c.Archived || c.PendingInteractions > 0 || proto.HasQueuedInput(c) || c.TurnError != "" || c.ReadOnlyReason != "" {
 			return false
 		}
 	}

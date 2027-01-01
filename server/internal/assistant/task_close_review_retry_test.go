@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,7 +26,7 @@ func TestLeaderReviewActivityRefusalPreservesJudgedTurn(t *testing.T) {
 
 func testReviewActivityRetry(t *testing.T, worker bool) {
 	t.Helper()
-	for _, verdict := range []string{reviewAccepted, reviewCancelled} {
+	for _, verdict := range []string{todobook.ReviewAccepted, todobook.ReviewCancelled} {
 		for _, activity := range []string{"message", "view"} {
 			for _, boundary := range []string{"guard", "ledger", "closure"} {
 				if !worker && activity == "view" {
@@ -60,7 +62,7 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 						}
 						waitFor(t, "the task's Agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 						todo = onlyTodo(s)
-						if verdict == reviewAccepted {
+						if verdict == todobook.ReviewAccepted {
 							if _, err := s.recordInvestigationFindings(ctx, todo, SessionRef{MachineID: todo.Agents[0].MachineID, SessionID: todo.Agents[0].SessionID}, []investigationFinding{}, time.Now()); err != nil {
 								t.Fatal(err)
 							}
@@ -89,8 +91,8 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 						}
 						return err
 					}
-					if verdict == reviewCancelled {
-						if err := review(reviewRework, "Check the revised result."); err != nil {
+					if verdict == todobook.ReviewCancelled {
+						if err := review(todobook.ReviewRework, "Check the revised result."); err != nil {
 							t.Fatal(err)
 						}
 						todo = todoNow(s, todo.ID)
@@ -106,13 +108,13 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 							Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
 					}
 					f.setSessions(agent.MachineID, rows...)
-					s.setSessions(agent.MachineID, rows)
+					listRows(s, agent.MachineID, rows)
 					end, _ := turnEndOf(items)
 					work := time.Now()
-					s.takeTurn(ctx, todo, row, items, end, true, work, turnDone)
-					s.applyTaskDone(ctx, todo, work, true, taskDoneCheck{Verdict: verdictDone, WouldClose: true, Reason: "Checked"}, nil)
+					s.tasks.turns.Take(ctx, todo.ID, todo.ReopenedAt, row, items, end, true, work, turns.Done, "", "", nil)
+					s.applyTaskDone(ctx, todo, work, true, turns.TaskDoneCheck{Verdict: verdictDone, WouldClose: true, Reason: "Checked"}, nil)
 					before := todoNow(s, todo.ID)
-					if e, _ := s.turnOf(ctx, todo.ID); e.Judged == nil || before.Supervision.State != reviewPending {
+					if e, _, _ := s.tasks.turns.Lookup(ctx, todo.ID); e.Judged == nil || before.Supervision.State != todobook.ReviewPending {
 						t.Fatalf("the fixture did not reach a judged review: %+v", e)
 					}
 					if _, ok := reviewSignal(s, todo.ID); !ok {
@@ -182,13 +184,13 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 					}
 					sweeps(t, s, todo.ID, turnJudgeTries+1)
 					held := todoNow(s, todo.ID)
-					if e, _ := s.turnOf(ctx, todo.ID); e.Judged == nil || e.Signal == nil || held.DoneAt != nil ||
+					if e, _, _ := s.tasks.turns.Lookup(ctx, todo.ID); e.Judged == nil || e.Signal == nil || held.DoneAt != nil ||
 						!reflect.DeepEqual(held.Supervision, before.Supervision) || feedKinds(s, todo.Origin) != feed {
 						t.Fatalf("blocked closure changed the reported result or review: turn=%+v supervision=%+v", e, held.Supervision)
 					}
 					if st != nil {
-						var saved taskTurnsDoc
-						if found, err := st.Setting(ctx, taskTurnsKey, &saved); err != nil || !found {
+						var saved turns.TaskTurnsDoc
+						if found, err := st.Setting(ctx, turns.Key, &saved); err != nil || !found {
 							t.Fatalf("read the completed turn: %v %v", found, err)
 						}
 						if e := saved.Turns[todo.ID]; e.Judged == nil || e.Signal == nil {
@@ -209,8 +211,8 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 					s.taskActivity.mu.Unlock()
 					sweeps(t, s, todo.ID, 2)
 					resumed := todoNow(s, todo.ID)
-					if e, _ := s.turnOf(ctx, todo.ID); e.Judged == nil || e.Key != end.Key || !e.Work.Equal(work) ||
-						resumed.DoneAt != nil || resumed.Supervision.State != reviewPending || resumed.Supervision.PendingSince == nil ||
+					if e, _, _ := s.tasks.turns.Lookup(ctx, todo.ID); e.Judged == nil || e.Key != end.Key || !e.Work.Equal(work) ||
+						resumed.DoneAt != nil || resumed.Supervision.State != todobook.ReviewPending || resumed.Supervision.PendingSince == nil ||
 						resumed.Supervision.Round != before.Supervision.Round ||
 						!reflect.DeepEqual(resumed.Supervision.Reviews, before.Supervision.Reviews) {
 						t.Fatalf("the original review changed after the close protection expired: turn=%+v supervision=%+v", e, resumed.Supervision)

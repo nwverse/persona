@@ -21,20 +21,21 @@ type checkpointListResult struct {
 }
 
 type checkpointStartParams struct {
-	Cwd             string                    `json:"cwd"`
-	Prompt          string                    `json:"prompt"`
-	TabName         string                    `json:"tab_name,omitempty"`
-	Title           string                    `json:"title,omitempty"`
-	Launcher        string                    `json:"launcher,omitempty"`
-	Runtime         string                    `json:"runtime,omitempty"`
-	Channel         string                    `json:"channel,omitempty"`
-	Model           string                    `json:"model,omitempty"`
-	Effort          string                    `json:"effort,omitempty"`
-	PermissionMode  string                    `json:"permission_mode,omitempty"`
-	ReadOnly        bool                      `json:"readonly,omitempty"`
-	EnforceReadonly bool                      `json:"enforce_readonly,omitempty"`
-	Orchestrator    *proto.OrchestratorConfig `json:"orchestrator,omitempty"`
-	ModelSource     *modelhttp.Source         `json:"model_source,omitempty"`
+	Cwd              string                    `json:"cwd"`
+	Prompt           string                    `json:"prompt"`
+	TabName          string                    `json:"tab_name,omitempty"`
+	Title            string                    `json:"title,omitempty"`
+	TitlePlaceholder *bool                     `json:"title_placeholder,omitempty"`
+	Launcher         string                    `json:"launcher,omitempty"`
+	Runtime          string                    `json:"runtime,omitempty"`
+	Channel          string                    `json:"channel,omitempty"`
+	Model            string                    `json:"model,omitempty"`
+	Effort           string                    `json:"effort,omitempty"`
+	PermissionMode   string                    `json:"permission_mode,omitempty"`
+	ReadOnly         bool                      `json:"readonly,omitempty"`
+	EnforceReadonly  bool                      `json:"enforce_readonly,omitempty"`
+	Orchestrator     *proto.OrchestratorConfig `json:"orchestrator,omitempty"`
+	ModelSource      *modelhttp.Source         `json:"model_source,omitempty"`
 }
 
 type checkpointStartResult struct {
@@ -183,8 +184,9 @@ func (c *Component) Fork(ctx context.Context, machine, session string, in assist
 			src = modelhttp.Source{Role: "task_agent", Todo: inherited.Todo, Routine: inherited.Routine}.Safe()
 		}
 	}
+	titlePlaceholder := false
 	startParams := checkpointStartParams{
-		Cwd: nodeRes.Path, Prompt: handoff, TabName: clipRunes(title, 60), Title: title,
+		Cwd: nodeRes.Path, Prompt: handoff, TabName: clipRunes(title, 60), Title: title, TitlePlaceholder: &titlePlaceholder,
 		Launcher: launch.Launcher, Runtime: launch.Runtime, Channel: launch.Channel, Model: launch.Model,
 		Effort: launch.Effort, PermissionMode: permission, ReadOnly: launch.ReadOnly, EnforceReadonly: launch.ReadOnly,
 		ModelSource: &src,
@@ -194,7 +196,7 @@ func (c *Component) Fork(ctx context.Context, machine, session string, in assist
 		startParams.Orchestrator = &orch
 	}
 	if sl := c.stopLossChecker(); sl != nil {
-		if err := sl.CheckStopLossStart(cctx, strings.TrimSpace(string(in.ParentTodoID)), mid, launch.Launcher, launch.Model); err != nil {
+		if err := sl.CheckStopLossStart(cctx, src.Todo, mid, launch.Launcher, launch.Model); err != nil {
 			return out, newAPIError(http.StatusConflict, proto.CodeStopLossBlocked, err)
 		}
 	}
@@ -328,11 +330,13 @@ func (c *Component) Resolve(ctx context.Context, machine, session string, in ass
 			if parentTodo == "" {
 				parentTodo = string(claimed.ParentTodoID)
 			}
+			linkedTodo := false
 			if parentTodo != "" {
 				if err := c.host.LinkTodoAgent(cctx, parentTodo, string(claimed.MachineID), string(claimed.CandidateSessionID), claimed.Title, claimed.WorktreePath, claimed.Runtime); err != nil {
 					c.releaseResolution(cctx, *claimed, token)
 					return out, newAPIError(http.StatusConflict, "todo_unavailable", err)
 				}
+				linkedTodo = true
 				next.ParentTodoID = assistantwire.CheckpointForkTodoID(parentTodo)
 				out.LinkedTodoID = next.ParentTodoID
 			}
@@ -350,6 +354,10 @@ func (c *Component) Resolve(ctx context.Context, machine, session string, in ass
 						return out, err
 					}
 				} else {
+					// Keep the claim held once LinkTodoAgent succeeded so a failed persist cannot expose a linked candidate to Discard.
+					if !linkedTodo {
+						c.releaseResolution(cctx, *claimed, token)
+					}
 					return out, err
 				}
 			}
@@ -393,6 +401,7 @@ func (c *Component) Resolve(ctx context.Context, machine, session string, in ass
 					}
 				}
 			}
+			// Keep the claim held once the worktree is removed so a failed persist cannot expose destroyed work to adoption.
 			return out, err
 		}
 		out.Fork = *saved
@@ -423,6 +432,7 @@ func (c *Component) discardSibling(ctx context.Context, sib assistantwire.Checkp
 				return *fresh, true
 			}
 		}
+		// Keep the claim held once the sibling worktree is removed so destroyed work stays unadoptable.
 		c.host.Logf("checkpoint fork: mark sibling %s discarded: %v", shortID(string(claimed.ID)), err)
 		return assistantwire.CheckpointFork{}, false
 	}

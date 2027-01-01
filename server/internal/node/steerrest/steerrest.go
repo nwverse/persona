@@ -6,47 +6,15 @@
 package steerrest
 
 import (
-	"context"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// InterruptWindow is interruptForSteer's settlement wait.
-const InterruptWindow = 3 * time.Second
-
-// SteerTick is the settlement poll interval.
-const SteerTick = 50 * time.Millisecond
-
-// WaitInterrupt performs one interrupt attempt then polls settled until the
-// window elapses. It returns settled=true when the attempt reported done or
-// the predicate first held. An interrupt error while the window is still live
-// is returned verbatim for the root to map to its localized refusal; a window
-// that ends without settlement returns (false, nil), which the root maps to
-// steer_timeout. The poll loop mirrors interruptForSteer exactly (#33624).
-func WaitInterrupt(ctx context.Context, interrupt func(context.Context) (bool, error), settled func(context.Context) bool) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, InterruptWindow)
-	defer cancel()
-	done, err := interrupt(ctx)
-	if err != nil && ctx.Err() == nil {
-		return false, err
-	}
-	tick := time.NewTicker(SteerTick)
-	defer tick.Stop()
-	for ctx.Err() == nil {
-		if done || settled(ctx) {
-			return true, nil
-		}
-		select {
-		case <-ctx.Done():
-		case <-tick.C:
-		}
-	}
-	return false, nil
-}
 
 // ScreenSettleQuiet is the short transcript-quiet window the interactive TUI
 // bridge uses for a screen-only settle right after an explicit Esc, so it lands
@@ -56,7 +24,7 @@ const ScreenSettleQuiet = 300 * time.Millisecond
 // ScreenQuietForInterrupt returns the quiet threshold to use given the age of
 // the last interrupt attempt.
 func ScreenQuietForInterrupt(age time.Duration) time.Duration {
-	if age > 0 && age < InterruptWindow {
+	if age > 0 && age < sessionexec.InterruptWindow {
 		return ScreenSettleQuiet
 	}
 	return 0 // caller keeps its default idle quiet
@@ -80,17 +48,24 @@ type InterruptMarker struct {
 
 // Mark records an interrupt attempt at now.
 func (m *InterruptMarker) Mark(now time.Time) {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	m.at = now
 	m.mu.Unlock()
 }
 
-// Age returns how long ago the last attempt was; zero when none.
+// Age returns how long ago the last attempt was; zero when none or when now
+// precedes the recorded attempt time.
 func (m *InterruptMarker) Age(now time.Time) time.Duration {
+	if m == nil {
+		return 0
+	}
 	m.mu.Lock()
 	at := m.at
 	m.mu.Unlock()
-	if at.IsZero() {
+	if at.IsZero() || now.Before(at) {
 		return 0
 	}
 	return now.Sub(at)
@@ -98,6 +73,9 @@ func (m *InterruptMarker) Age(now time.Time) time.Duration {
 
 // Take returns the attempt time and clears it once consumed by a matching settle.
 func (m *InterruptMarker) Take() time.Time {
+	if m == nil {
+		return time.Time{}
+	}
 	m.mu.Lock()
 	at := m.at
 	m.at = time.Time{}
@@ -121,7 +99,7 @@ func AtRest(status string) bool {
 // stopped by the user (or by Persona on their behalf). The interactive TUI
 // bridge translates "[Request interrupted by user]" into exactly this result,
 // which is the authoritative settlement evidence for a Claude running in the
-// bridge's private tmux pane (it is absent from n.agents) (#33624 review P1-2).
+// bridge's private tmux pane (it is absent from the committed live rows) (#33624 review P1-2).
 func InterruptedResult(result string) bool {
 	t := strings.ToLower(strings.TrimSpace(result))
 	for _, word := range []string{"interrupted by user", "request was aborted", "aborted by user", "user aborted"} {
@@ -164,6 +142,9 @@ type TranscriptInterrupt struct{ at time.Time }
 
 // Observe records a transcript row timestamp when parseable.
 func (t *TranscriptInterrupt) Observe(timestamp string) {
+	if t == nil {
+		return
+	}
 	if at, ok := ParseInterruptAt(timestamp); ok {
 		t.at = at
 	}
@@ -171,7 +152,7 @@ func (t *TranscriptInterrupt) Observe(timestamp string) {
 
 // Apply stamps a result map with the bound interrupt time and clears it.
 func (t *TranscriptInterrupt) Apply(result map[string]any) {
-	if t.at.IsZero() {
+	if t == nil || t.at.IsZero() {
 		return
 	}
 	StampInterrupt(result, t.at)
@@ -266,7 +247,12 @@ type AnswerOnlyGuards struct {
 	active map[string]time.Time // session -> expiry
 }
 
-// Arm marks session's next turn as answer-only until disarmed or ttl.
+func answerOnlyExpired(expiry, now time.Time) bool {
+	return now.After(expiry) || expiry.Sub(now) > AnswerOnlyTTL
+}
+
+// Arm marks session's next turn as answer-only until disarmed or ttl, pruning
+// already-expired sessions so lost results do not leak map entries.
 func (g *AnswerOnlyGuards) Arm(session string, now time.Time) {
 	if g == nil || session == "" {
 		return
@@ -275,6 +261,12 @@ func (g *AnswerOnlyGuards) Arm(session string, now time.Time) {
 	defer g.mu.Unlock()
 	if g.active == nil {
 		g.active = map[string]time.Time{}
+	} else {
+		for sid, expiry := range g.active {
+			if answerOnlyExpired(expiry, now) {
+				delete(g.active, sid)
+			}
+		}
 	}
 	g.active[session] = now.Add(AnswerOnlyTTL)
 }
@@ -334,7 +326,7 @@ func (g *AnswerOnlyGuards) Blocked(session, toolName string, now time.Time) bool
 	if !ok {
 		return false
 	}
-	if now.After(expiry) {
+	if answerOnlyExpired(expiry, now) {
 		delete(g.active, session)
 		return false
 	}

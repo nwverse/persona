@@ -1,24 +1,32 @@
 // Backfill of resume commands for Persona-started agents already running in
-// herdr after a node restart or an older node. This is the execution-domain
-// half of the node's backfillResume: the planning pass over host.Agent rows,
-// the new-server recheck and the background settings/report work. The Node
-// supplies session-state views, layout/tab marks and the Claude settings
-// builders through BackfillDeps. Faithful move; ordering and timing unchanged.
+// herdr after a node restart or an older node: which panes still need one,
+// which were reported to a server that is gone, and which Claudes drifted out
+// of their directory. The node reads the rows and runs the plan; the claims and
+// the rules are here.
 
 package herdr
 
 import (
+	"cmp"
 	"context"
+	"iter"
+	"path/filepath"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // PersonaTabToken is the pane token marking a Persona-opened tab.
 const PersonaTabToken = "persona_tab"
 
 // backfillState is the session-state subset backfill reads. The exported
-// BackfillState alias exposes it to the node adapter without adding a counted
+// BackfillState alias exposes it to the node without adding a counted
 // exported record (the concrete struct is unexported).
 type backfillState struct {
 	PersonaTab             bool
@@ -28,53 +36,22 @@ type backfillState struct {
 	ModelEffort            string
 	AppMode                string
 	AppModeExplicit        bool
+	AppModeValid           bool // AppMode is a mode the node knows
 	DispatchReadonly       bool
 	Visitor                bool
+	SkipLiveReplies        bool
 	PlanThen               string
 	ConfigDir              string
 	Cwd                    string
 	TaskInstructionFile    string
 	TaskInstructions       string
 	TaskInstructionChannel string
-	MCPPolicy              *MCPPolicy
+	MCPPolicy              *recordwire.MCPPolicy
 	StartedAt              time.Time
 }
 
 // BackfillState is the node's sessionState view for backfill (alias).
 type BackfillState = backfillState
-
-// BackfillDeps extends ResumeDeps with the backfill state and settings seams.
-type BackfillDeps interface {
-	ResumeDeps
-
-	// BackfillClaudeMode applies the node-owned read-only/explicit rule to a
-	// backfilled Claude mode (enforced read-only maps to default; a non-explicit
-	// legacy record stays empty). Injected so this core never imports node.
-	BackfillClaudeMode(appMode string, explicit, readonly, valid bool) string
-	// StateView reads one persisted session state.
-	StateView(id string) (BackfillState, bool)
-	// PaneSession is n.panes[pane] (the bound session id).
-	PaneSession(pane string) string
-	// LayoutTabTokens maps pane id -> persona_tab token from the herdr layout.
-	// Called with LockNode held.
-	LayoutTabTokens() map[string]string
-	// TabMark reports a pending server-scoped tab mark for pane. Called with
-	// LockNode held.
-	TabMark(pane string) (id string, exists bool)
-
-	OtherSession(a host.Agent) string
-	LauncherAgentType(name string) string
-
-	ClaudeStartSettings(ctx context.Context, launcher, kind, cwd string, profile ...string) (settings, hooks string)
-	ClaudePowerShellStartSettings(ctx context.Context, launcher, cwd, settings string) (string, error)
-	ClaudeModelArg(launcher, model string) string
-	ClaudeLoadsPlugins(ctx context.Context) bool
-	LiveRepliesPlugin(hooks string) string
-	ApplySpaceClaudeLaunch(ctx context.Context, launcher, cwd, settings string, dirs []string) (string, []string, error)
-	ClaudeReadonlyStartSettings(settings string) (string, error)
-	VisitorClaudeSettings(id, cwd, configDir, settings string, personaHooks bool) (string, error)
-	RestorePersonaTab(ctx context.Context, h ResumeReporter, pane, id string)
-}
 
 // AgyAgent is the Antigravity CLI agent kind.
 const AgyAgent = "agy"
@@ -88,26 +65,21 @@ func AgyBackfillMode(kind, mode string) string {
 	return mode
 }
 
-// ClaudeBackfillModeRule is the node-owned Claude mode rule the backfill kind
-// dispatch delegates to (the read-only/explicit gate lives in node/secgate).
-type ClaudeBackfillModeRule func(appMode string, explicit, readonly, valid bool) string
-
 // BackfillMode is the permission mode a backfilled agent resumes in. modeValid
-// reports whether the persisted AppMode is a known mode; claudeMode applies the
-// node's Claude rule, injected so the core depends on no node package.
-func BackfillMode(kind, appMode string, explicit, readonly, modeValid bool, claudeMode ClaudeBackfillModeRule) string {
+// reports whether the persisted AppMode is a known mode.
+func BackfillMode(kind, appMode string, explicit, readonly, modeValid bool) string {
 	switch kind {
 	case "claude", "":
-		return claudeMode(appMode, explicit, readonly, modeValid)
+		return record.BackfillClaudeMode(appMode, explicit, readonly, modeValid)
 	case "cursor":
 		return appMode
+	case "codex":
+		if appMode == proto.ModePlan {
+			return appMode
+		}
+		return ""
 	}
 	return AgyBackfillMode(kind, appMode)
-}
-
-// backfillModeDeps resolves the Claude rule through BackfillDeps at in-core call sites.
-func backfillModeDeps(d BackfillDeps, kind, appMode string, explicit, readonly, modeValid bool) string {
-	return BackfillMode(kind, appMode, explicit, readonly, modeValid, d.BackfillClaudeMode)
 }
 
 // BackfillPlanThen is a Claude's PlanThen for its resume, "" otherwise.
@@ -127,225 +99,223 @@ func CodexKeptTaskInstructions(channel, text string) string {
 	return ""
 }
 
-type backfillTodo struct {
-	pane string
-	id   string
-	st   BackfillState
-	kind string
-	agy  string
+// AgyCompanion is the companion row (agy-<conversation>) a Persona-started agy pane in mode still needs, so continuing
+// through the companion keeps that mode. st is the pane's session, companion says whether a row has an id already; ok
+// is false when there is none to make.
+func AgyCompanion(st BackfillState, conversation, mode string, companion func(id string) bool) (id string, ok bool) {
+	if conversation == "" || mode == "" || st.Launcher == "" || st.AppMode == "" {
+		return "", false
+	}
+	id = AgyAgent + "-" + conversation
+	return id, !companion(id)
 }
 
-type backfillHeld struct{ pane, server string }
-type backfillTabMark struct{ pane, id string }
+// ResumeSession is the session whose resume command agent a's pane needs: the
+// one bound to the pane, else the one herdr reports. ok is false for a pane of
+// another host and for an agent that names no session that can be resumed.
+func ResumeSession(a host.Agent, bound string) (id string, ok bool) {
+	if a.PaneID == "" || host.ParsePane(a.PaneID).Kind != host.Herdr {
+		return "", false
+	}
+	id = cmp.Or(bound, a.SessionID())
+	placeholder := light.OtherSessionID(a.Agent, a.PaneID)
+	switch a.Agent {
+	case AgyAgent:
+		return placeholder, true
+	case "cursor":
+		id = cmp.Or(id, placeholder)
+		return id, cursor.EIsCursorSessionID(id) || id == placeholder
+	}
+	return id, ValidID(id)
+}
 
-// Backfill plans and runs the resume backfill for the given running agents.
-// h is the resolved classic herdr reporter. isCursorID classifies Cursor ids.
-func Backfill(d BackfillDeps, agents []host.Agent, h ResumeReporter, isCursorID func(string) bool) {
-	var work []backfillTodo
-	var recheck []backfillHeld
-	var reports []string
-	var tabMarks []backfillTabMark
-	agyByPane := map[string]string{}
-	for _, a := range agents {
-		if a.Agent == "agy" && a.PaneID != "" && host.ParsePane(a.PaneID).Kind == host.Herdr {
-			agyByPane[a.PaneID] = d.AgyConversation(d.OtherSession(a), a.PaneID)
-		}
+// ResumeRow is what the node knows of one running agent as a backfill begins.
+type ResumeRow struct {
+	pane, id, agent   string
+	cwd, conversation string
+	tab, pendingTab   string // the tab mark herdr shows, and the one still to be told to it
+	state             BackfillState
+	known             bool
+}
+
+// NewResumeRow is agent a running session id (ResumeSession) in the native
+// conversation; known is false when Persona has no record of the session.
+func NewResumeRow(a host.Agent, id, conversation string, state BackfillState, known bool) ResumeRow {
+	return ResumeRow{pane: a.PaneID, id: id, agent: a.Agent, cwd: cmp.Or(a.ForegroundCwd, a.Cwd), conversation: conversation,
+		tab: a.Tokens[PersonaTabToken], state: state, known: known}
+}
+
+// WithTab adds the tab mark of herdr's layout, for an agent row without one,
+// and the mark herdr could not be told yet.
+func (r ResumeRow) WithTab(layout, pending string) ResumeRow {
+	r.tab, r.pendingTab = cmp.Or(r.tab, layout), pending
+	return r
+}
+
+// needsTab reports whether the pane Persona opened for the session lost its mark.
+func (r ResumeRow) needsTab() bool {
+	return r.known && r.state.PersonaTab && r.state.Pane == r.pane && r.tab != r.id && r.pendingTab != r.id
+}
+
+// launch is the row's record as far as the session's state says it.
+func (r ResumeRow) launch() Launch {
+	kind, st := cmp.Or(r.agent, string(agentexec.FamilyForName(r.state.Launcher)), "claude"), r.state
+	return Launch{
+		Agent: kind, Launcher: st.Launcher, Model: st.Model, Effort: st.ModelEffort,
+		Mode:     BackfillMode(kind, st.AppMode, st.AppModeExplicit, st.DispatchReadonly, st.AppModeValid),
+		PlanThen: BackfillPlanThen(kind, st.PlanThen, st.DispatchReadonly), DispatchReadonly: st.DispatchReadonly, Visitor: st.Visitor, SkipLiveReplies: st.SkipLiveReplies,
+		ID: r.id, AgyConversation: r.conversation, TaskInstructions: CodexKeptTaskInstructions(st.TaskInstructionChannel, st.TaskInstructions),
+		TaskInstructionFile: st.TaskInstructionFile, Cwd: st.Cwd, MCPPolicy: recordwire.CloneMCPPolicy(st.MCPPolicy),
 	}
-	d.LockNode()
-	paneTabToken := d.LayoutTabTokens()
-	wantTabMark := func(a host.Agent, id string, st BackfillState) {
-		if !st.PersonaTab || st.Pane != a.PaneID {
-			return
-		}
-		tok := a.Tokens[PersonaTabToken]
-		if tok == "" {
-			tok = paneTabToken[a.PaneID]
-		}
-		if tok == id {
-			return
-		}
-		if m, pending := d.TabMark(a.PaneID); pending && m == id {
-			return // already tracked for periodic reconciliation
-		}
-		tabMarks = append(tabMarks, backfillTabMark{pane: a.PaneID, id: id})
-	}
-	for _, a := range agents {
-		if a.PaneID == "" || host.ParsePane(a.PaneID).Kind != host.Herdr {
-			continue
-		}
-		id := d.PaneSession(a.PaneID)
-		if id == "" {
-			id = a.SessionID()
-		}
-		var agy string
-		if a.Agent == "agy" {
-			id = d.OtherSession(a)
-			agy = agyByPane[a.PaneID]
-		} else if a.Agent == "cursor" {
-			if id == "" {
-				id = d.OtherSession(a)
-			}
-			if !isCursorID(id) && id != d.OtherSession(a) {
-				continue
-			}
-		} else if !ValidID(id) {
-			continue
-		}
-		if spec, ok := d.Launches()[a.PaneID]; ok && spec.ID == id {
-			if st, has := d.StateView(id); has {
-				wantTabMark(a, id, st)
-			}
-			if spec.Agent == "agy" && spec.AgyConversation != agy {
-				spec.AgyConversation, spec.Server = agy, ""
-				d.Launches()[a.PaneID] = spec
-				reports = append(reports, a.PaneID)
-				continue
-			}
-			if spec.Server != "" {
-				recheck = append(recheck, backfillHeld{a.PaneID, spec.Server})
-			}
-			continue
-		}
-		st, ok := d.StateView(id)
-		if !ok || st.Launcher == "" {
+}
+
+// Unreported is an agent whose command herdr does not have, or one that left
+// its directory: the pane is claimed, the command is still to be made.
+type Unreported struct {
+	pane, paneCwd string
+	spec          Launch
+	state         BackfillState
+}
+
+// Pane is the agent's pane, and Cwd the directory it is in now.
+func (u Unreported) Pane() string { return u.pane }
+func (u Unreported) Cwd() string  { return u.paneCwd }
+
+// State is the session's record as the claim read it.
+func (u Unreported) State() BackfillState { return u.state }
+
+// Launch is what the session's record says of its start. Only a Claude needs
+// its settings resolved again (whole false); any other agent's is whole.
+func (u Unreported) Launch() (spec Launch, whole bool) {
+	return u.spec, !RestoreOf(u.spec.Agent).IsClaude()
+}
+
+// paneMark is a tab mark herdr lost, held the server a pane was reported to.
+type paneMark struct{ pane, id string }
+type heldReport struct{ pane, server string }
+
+// BackfillPlan is what a backfill has to do, in the order it does it.
+type BackfillPlan struct {
+	held    []heldReport
+	tabs    []paneMark
+	moved   []string
+	changed []string
+	drifted []Unreported
+	starts  []Unreported
+}
+
+// Claim plans the backfill of the rows and claims it: a pane without a record
+// gets one now, so a later look does not take it again. The caller keeps pane
+// bindings still from reading the rows until Claim returns.
+func (b *LaunchBook) Claim(rows []ResumeRow) *BackfillPlan {
+	p := &BackfillPlan{}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, r := range rows {
+		spec, held := b.launches[r.pane]
+		held = held && spec.ID == r.id
+		if !held && (!r.known || r.state.Launcher == "") {
 			continue // not started by Persona (the user's own agent)
 		}
-		wantTabMark(a, id, st)
-		kind := a.Agent
-		if kind == "" {
-			kind = d.LauncherAgentType(st.Launcher)
+		if r.needsTab() {
+			p.tabs = append(p.tabs, paneMark{r.pane, r.id})
 		}
-		if kind == "" {
-			kind = "claude"
+		if !held {
+			spec = r.launch()
+			b.holdLocked(r.pane, spec)
+			p.starts = append(p.starts, Unreported{pane: r.pane, paneCwd: r.cwd, spec: spec, state: r.state})
+			continue
 		}
-		d.EnsureLaunches()
-		d.Launches()[a.PaneID] = Launch{
-			Agent: kind, Launcher: st.Launcher, Model: st.Model, Effort: st.ModelEffort,
-			Mode:     backfillModeDeps(d, kind, st.AppMode, st.AppModeExplicit, st.DispatchReadonly, d.ValidModes(st.AppMode, "") == nil),
-			PlanThen: BackfillPlanThen(kind, st.PlanThen, st.DispatchReadonly), DispatchReadonly: st.DispatchReadonly, Visitor: st.Visitor,
-			ID: id, AgyConversation: agy, TaskInstructions: CodexKeptTaskInstructions(st.TaskInstructionChannel, st.TaskInstructions),
-			TaskInstructionFile: st.TaskInstructionFile, Cwd: st.Cwd, MCPPolicy: CloneMCPPolicy(st.MCPPolicy),
-		} // claimed: once
-		work = append(work, backfillTodo{pane: a.PaneID, id: id, st: st, kind: kind, agy: agy})
+		if RestoreOf(spec.Agent).ByConversation() && spec.AgyConversation != r.conversation {
+			spec.AgyConversation, spec.Server = r.conversation, ""
+			b.launches[r.pane] = spec
+			p.changed = append(p.changed, r.pane)
+			continue
+		}
+		if RestoreOf(spec.Agent).IsClaude() && r.cwd != "" && spec.Cwd != "" && spec.ResumeCwd == "" &&
+			filepath.Clean(r.cwd) != filepath.Clean(spec.Cwd) && r.cwd != spec.driftCheckedCwd {
+			p.drifted = append(p.drifted, Unreported{pane: r.pane, paneCwd: r.cwd, spec: spec, state: r.state})
+		}
+		if spec.Server != "" {
+			p.held = append(p.held, heldReport{r.pane, spec.Server})
+		}
 	}
-	d.UnlockNode()
+	return p
+}
 
-	var moved []string
-	if len(recheck) > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		for _, r := range recheck {
-			if s := h.ServerID(ctx, host.ParsePane(r.pane)); s != "" && s != r.server {
-				moved = append(moved, r.pane)
-			}
-		}
-		cancel()
-		d.LockNode()
-		for _, pane := range moved { // claimed: a refresh while the report is out does not send another
-			if cur, ok := d.Launches()[pane]; ok {
-				cur.Server = ""
-				d.Launches()[pane] = cur
-			}
-		}
-		d.UnlockNode()
-	}
-	if len(work) == 0 && len(moved) == 0 && len(reports) == 0 && len(tabMarks) == 0 {
+// Recheck finds the panes whose herdr server is another one than took their
+// command, and claims them: a look while the report is out sends no second one.
+func (b *LaunchBook) Recheck(p *BackfillPlan, h ResumeReporter) {
+	if len(p.held) == 0 {
 		return
 	}
-	d.WaitAdd(1)
-	go func() {
-		defer d.WaitDone()
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		marked := map[string]bool{}
-		for _, tm := range tabMarks {
-			marked[tm.pane] = true
-			d.RestorePersonaTab(ctx, h, tm.pane, tm.id)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for _, r := range p.held {
+		if s := h.ServerID(ctx, host.ParsePane(r.pane)); s != "" && s != r.server {
+			p.moved = append(p.moved, r.pane)
 		}
-		for i, pane := range append(moved, reports...) {
-			d.LockNode()
-			spec, ok := d.Launches()[pane]
-			d.UnlockNode()
-			if ok {
-				if i < len(moved) {
-					d.Logf("herdr resume: %s (%s) is on a new herdr server: its resume command again", pane, spec.ID)
-					if !marked[pane] {
-						if st, has := d.StateView(spec.ID); has && st.PersonaTab && st.Pane == pane {
-							d.RestorePersonaTab(ctx, h, pane, spec.ID)
-						}
-					}
-				}
-				ReportResume(d, ctx, h, pane, spec)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, pane := range p.moved {
+		if cur, ok := b.launches[pane]; ok {
+			cur.Server = ""
+			b.launches[pane] = cur
+		}
+	}
+}
+
+// Empty reports a plan with nothing to do.
+func (p *BackfillPlan) Empty() bool {
+	return len(p.starts)+len(p.moved)+len(p.changed)+len(p.tabs)+len(p.drifted) == 0
+}
+
+// Tabs are the panes whose tab mark herdr lost, each with the session it marks.
+func (p *BackfillPlan) Tabs() iter.Seq2[string, string] {
+	return func(yield func(pane, id string) bool) {
+		for _, m := range p.tabs {
+			if !yield(m.pane, m.id) {
+				return
 			}
 		}
-		for _, w := range work {
-			var spec Launch
-			if w.kind == "claude" || w.kind == "" {
-				var profile []string
-				if w.st.ConfigDir != "" {
-					profile = []string{w.st.ConfigDir}
-				}
-				managed := d.IsManagedLauncher(w.st.Launcher)
-				refuse := func(what string, err error) {
-					d.Logf("herdr resume: %s: %v", what, err)
-					if d.HookConfigured() && managed {
-						_ = h.PaneReportResume(ctx, host.ParsePane(w.pane), ResumeSource, "claude", w.id, d.RefuseBareResumeArgv())
-					}
-				}
-				settings, hooks := d.ClaudeStartSettings(ctx, w.st.Launcher, "claude", w.st.Cwd, profile...)
-				settings, policyErr := d.ClaudePowerShellStartSettings(ctx, w.st.Launcher, w.st.Cwd, settings)
-				if policyErr != nil {
-					refuse("Claude shell policy could not be prepared", policyErr)
-					continue
-				}
-				spec = Launch{
-					Agent: w.kind, Launcher: w.st.Launcher, ConfigDir: w.st.ConfigDir, Settings: settings, Hooks: hooks,
-					Display: d.LiveRepliesPlugin(hooks), TaskInstructionFile: w.st.TaskInstructionFile,
-					Model: d.ClaudeModelArg(w.st.Launcher, w.st.Model), Effort: w.st.ModelEffort, Plugins: d.ClaudeLoadsPlugins(ctx) && !w.st.Visitor,
-					ID: w.id, Mode: backfillModeDeps(d, w.kind, w.st.AppMode, w.st.AppModeExplicit, w.st.DispatchReadonly, d.ValidModes(w.st.AppMode, "") == nil),
-					PlanThen: BackfillPlanThen(w.kind, w.st.PlanThen, w.st.DispatchReadonly), DispatchReadonly: w.st.DispatchReadonly, Visitor: w.st.Visitor,
-					Cwd: w.st.Cwd, MCPPolicy: CloneMCPPolicy(w.st.MCPPolicy),
-				}
-				if spec.Visitor {
-					spec.Mode, spec.PlanThen, spec.AdditionalDirs = "default", "", nil
-					spec.MCPPolicy = &MCPPolicy{Mode: "persona_only"}
-					if vs, vErr := d.VisitorClaudeSettings(w.id, w.st.Cwd, w.st.ConfigDir, spec.Settings, spec.Hooks == ""); vErr != nil {
-						refuse("visitor settings could not be prepared for "+w.id, vErr)
-						continue
-					} else {
-						spec.Settings = vs
-					}
-				} else {
-					var spaceErr error
-					spec.Settings, spec.AdditionalDirs, spaceErr = d.ApplySpaceClaudeLaunch(ctx, w.st.Launcher, w.st.Cwd, spec.Settings, spec.AdditionalDirs)
-					if spaceErr != nil {
-						refuse("Space isolation could not be restored for "+w.id, spaceErr)
-						continue
-					}
-				}
-				if spec.DispatchReadonly && spec.Hooks == "" {
-					if settings, roErr := d.ClaudeReadonlyStartSettings(spec.Settings); roErr != nil {
-						refuse("readonly hook settings could not be prepared for "+w.id, roErr)
-						continue
-					} else {
-						spec.Settings = settings
-					}
-				}
-			} else {
-				spec = Launch{
-					Agent: w.kind, Launcher: w.st.Launcher, Model: w.st.Model, Effort: w.st.ModelEffort,
-					Mode: backfillModeDeps(d, w.kind, w.st.AppMode, w.st.AppModeExplicit, w.st.DispatchReadonly, d.ValidModes(w.st.AppMode, "") == nil),
-					ID:   w.id, AgyConversation: w.agy,
-					TaskInstructions: CodexKeptTaskInstructions(w.st.TaskInstructionChannel, w.st.TaskInstructions),
-				}
-			}
-			d.LockNode()
-			if cur, ok := d.Launches()[w.pane]; !ok || cur.ID != w.id || cur.AgyConversation != w.agy {
-				d.UnlockNode()
-				continue // moved on meanwhile (a start, a SessionStart)
-			}
-			d.Launches()[w.pane] = spec
-			d.UnlockNode()
-			ReportResume(d, ctx, h, w.pane, spec)
+	}
+}
+
+// Moved are the panes on a new herdr server, Changed those whose agent went on
+// in another conversation: each is reported again from its record.
+func (p *BackfillPlan) Moved() []string   { return p.moved }
+func (p *BackfillPlan) Changed() []string { return p.changed }
+
+// Drifted are the reported Claudes that left their directory, Starts the agents
+// without a command.
+func (p *BackfillPlan) Drifted() []Unreported { return p.drifted }
+func (p *BackfillPlan) Starts() []Unreported  { return p.starts }
+
+// CheckedDrift records where a drifted Claude's resume goes: the directory of
+// its transcript and its profile, "" for what stays as it is. changed says the
+// command has to be reported again; the look itself is not repeated for the
+// same directory.
+func (b *LaunchBook) CheckedDrift(u Unreported, configDir, resumeCwd string) (spec Launch, changed bool) {
+	spec, _ = b.change(u.pane, u.spec.ID, func(l *Launch) {
+		l.driftCheckedCwd = u.paneCwd
+		if resumeCwd != "" && l.ResumeCwd != resumeCwd {
+			l.ResumeCwd, changed = resumeCwd, true
 		}
-	}()
+		if !l.Visitor && l.ConfigDir == "" && configDir != "" {
+			l.ConfigDir, changed = configDir, true
+		}
+	})
+	return spec, changed
+}
+
+// Resolved records the whole spec of a claimed start. ok is false when the pane
+// moved on meanwhile (a start, a SessionStart).
+func (b *LaunchBook) Resolved(u Unreported, spec Launch) (ok bool) {
+	b.change(u.pane, u.spec.ID, func(l *Launch) {
+		if ok = l.AgyConversation == u.spec.AgyConversation; ok {
+			*l = spec
+		}
+	})
+	return ok
 }

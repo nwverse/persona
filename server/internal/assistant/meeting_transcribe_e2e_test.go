@@ -21,9 +21,9 @@ import (
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/modules/voice/voicetest"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/testkit"
+	"github.com/nwverse/persona/server/internal/testkit/voicetest"
 )
 
 // Hub transcription end to end (docs/assistant/meeting-minutes.md "Phase 5: hub transcription"): the phone's audio
@@ -87,6 +87,8 @@ func (a adapterTranscribers) TranscriptionDial(ctx context.Context, ref string) 
 func (a adapterTranscribers) IsTranscriptionContribution(ref string) bool { return ref == "" }
 
 func (a adapterTranscribers) TranscriptionInstall(string) string { return "" }
+
+func (a adapterTranscribers) TranscriptionChoiceChanged() {}
 
 // lockedBuf is a log both sides write into.
 type lockedBuf struct {

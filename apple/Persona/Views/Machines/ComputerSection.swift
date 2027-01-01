@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Control Computer on a Mac's page while the hub's plugin cua is on (docs/extensions/computer-use.md): the switch that lets the assistant

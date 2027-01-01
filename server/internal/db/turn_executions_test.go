@@ -3,6 +3,7 @@ package db
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -15,7 +16,7 @@ func turnResumeTestRow(t *testing.T, d *DB, input string) (TurnExecution, TurnRe
 		t.Fatal(err)
 	}
 	hash := sha256.Sum256([]byte("owner text"))
-	if err := d.RecordOwnerTurnInput(ctx, "root-machine", "root-chat", input, 1, hash[:], nil); err != nil {
+	if err := d.RecordOwnerTurnInput(ctx, "root-machine", "root-chat", input, 1, hash[:], nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := d.RecoverableTurns(ctx, "root-machine", "root-chat", 10)
@@ -92,7 +93,7 @@ func TestFinishTurnWithNoticeRejectsObsoleteTurns(t *testing.T) {
 			var err error
 			switch mode {
 			case "new input":
-				err = d.RecordOwnerTurnInput(ctx, turn.Machine, turn.Session, "owner-2", turn.Epoch, nil, nil)
+				err = d.RecordOwnerTurnInput(ctx, turn.Machine, turn.Session, "owner-2", turn.Epoch, nil, nil, nil)
 			case "stop":
 				err = d.RecordTurnStop(ctx, turn.Machine, turn.Session)
 			case "epoch":
@@ -128,7 +129,7 @@ func TestTurnResumeNewInputAndStopRevokeClaim(t *testing.T) {
 				}
 			} else {
 				nextHash := sha256.Sum256([]byte("newer"))
-				if err := d.RecordOwnerTurnInput(ctx, turn.Machine, turn.Session, "owner-2", 1, nextHash[:], nil); err != nil {
+				if err := d.RecordOwnerTurnInput(ctx, turn.Machine, turn.Session, "owner-2", 1, nextHash[:], nil, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -190,7 +191,7 @@ func TestTurnResumeSystemTurnClaimAndOwnerPreempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	hash := sha256.Sum256([]byte("supervise digest"))
-	if err := d.RecordSystemTurnInput(ctx, "root-machine", "root-chat", "sys-turn:sup-1", 1, hash[:], nil); err != nil {
+	if err := d.RecordSystemTurnInput(ctx, "root-machine", "root-chat", "sys-turn:sup-1", 1, hash[:], nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := d.RecoverableTurns(ctx, "root-machine", "root-chat", 10)
@@ -213,7 +214,7 @@ func TestTurnResumeSystemTurnClaimAndOwnerPreempt(t *testing.T) {
 	}
 	// A newer owner message revokes the active system turn claim.
 	ownerHash := sha256.Sum256([]byte("new user question"))
-	if err := d.RecordOwnerTurnInput(ctx, "root-machine", "root-chat", "owner-new", 1, ownerHash[:], nil); err != nil {
+	if err := d.RecordOwnerTurnInput(ctx, "root-machine", "root-chat", "owner-new", 1, ownerHash[:], nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := d.TurnResumeDispatchCurrent(ctx, fence, "tok-sys-1"); err != nil || ok {
@@ -226,7 +227,7 @@ func TestTurnResumeSystemTurnDoesNotCancelActiveOwnerTurn(t *testing.T) {
 	ctx := t.Context()
 	owner, fence := turnResumeTestRow(t, d, "owner-1")
 	sysHash := sha256.Sum256([]byte("cron tick"))
-	if err := d.RecordSystemTurnInput(ctx, owner.Machine, owner.Session, "sys-turn:cron-1", 1, sysHash[:], nil); err != nil {
+	if err := d.RecordSystemTurnInput(ctx, owner.Machine, owner.Session, "sys-turn:cron-1", 1, sysHash[:], nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// The unfinished owner turn must remain the sole latest input and claimable.
@@ -241,7 +242,7 @@ func TestTurnResumeSystemTurnDoesNotCancelActiveOwnerTurn(t *testing.T) {
 	if ok, err := d.FinishTurnExecution(ctx, owner.Machine, owner.Session, owner.ClientMsgID, "tok-owner", TurnDone, "answered"); err != nil || !ok {
 		t.Fatalf("finish owner turn: ok=%v err=%v", ok, err)
 	}
-	if err := d.RecordSystemTurnInput(ctx, owner.Machine, owner.Session, "sys-turn:cron-2", 1, sysHash[:], nil); err != nil {
+	if err := d.RecordSystemTurnInput(ctx, owner.Machine, owner.Session, "sys-turn:cron-2", 1, sysHash[:], nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := d.TurnExecutionExists(ctx, owner.Machine, owner.Session, "sys-turn:cron-2"); err != nil || !ok {
@@ -282,7 +283,7 @@ func TestInterruptedTurnsPagesUnfinishedRowsBeforeStart(t *testing.T) {
 		if err := d.AdoptConversation(ctx, "m", chat, "segment-"+chat, "claude", "source-"+chat); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.RecordOwnerTurnInput(ctx, "m", chat, "owner-"+chat, 1, nil, nil); err != nil {
+		if err := d.RecordOwnerTurnInput(ctx, "m", chat, "owner-"+chat, 1, nil, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -346,5 +347,184 @@ func TestReopenRefusedTurnAllowsOneMoreClaim(t *testing.T) {
 	}
 	if ok, err := d.ReopenRefusedTurn(ctx, turn); err != nil || ok {
 		t.Fatalf("a stopped turn was reopened: %v %v", ok, err)
+	}
+}
+
+func TestInterruptedContinuationClaimRace(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	_, fence := turnResumeTestRow(t, d, "owner-1")
+	type result struct {
+		token string
+		claim *TurnResumeClaim
+		err   error
+	}
+	var tokens []string
+	for round, candidates := range [][2]string{{"a1", "b1"}, {"a2", "b2"}, {"a3", "b3"}, {"a4", "b4"}} {
+		start := make(chan struct{})
+		results := make(chan result, 2)
+		for _, token := range candidates {
+			go func(f TurnResumeFence, token string) {
+				<-start
+				claim, err := d.ClaimTurnResume(ctx, f, token, time.Minute)
+				results <- result{token, claim, err}
+			}(fence, token)
+		}
+		close(start)
+		winner := ""
+		for range candidates {
+			r := <-results
+			tokens = append(tokens, r.token)
+			if r.err != nil || r.claim == nil {
+				t.Fatalf("round %d: %v, %v", round+1, r.claim, r.err)
+			}
+			if r.claim.Reason == TurnClaimBudget {
+				continue
+			}
+			if r.claim.Reason != TurnClaimOK || winner != "" || r.claim.Turn.ResumeClaims() != round+1 {
+				t.Fatalf("round %d: previous winner %q, claim %+v", round+1, winner, r.claim)
+			}
+			winner = r.token
+		}
+		if (winner != "") != (round < 3) {
+			t.Fatalf("round %d winner=%q", round+1, winner)
+		}
+		if winner != "" {
+			fence.PreviousClaimToken = winner
+		}
+		for _, token := range tokens {
+			ok, err := d.TurnResumeDispatchCurrent(ctx, fence, token)
+			if err != nil || ok != (token == fence.PreviousClaimToken) {
+				t.Fatalf("round %d: token %q dispatch=%t err=%v", round+1, token, ok, err)
+			}
+		}
+		t.Logf("round %d: two contenders, new winner=%q, only %q can dispatch", round+1, winner, fence.PreviousClaimToken)
+	}
+}
+
+func TestReviewLegacyResumeBudget(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	_, f := turnResumeTestRow(t, d, "owner-1")
+	_, err := d.pool.Exec(ctx, `UPDATE conversation_turn_executions SET state='resuming',attempt=0,auto_resume_count=1,claim_token='prior' WHERE client_msg_id='owner-1'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.PreviousClaimToken = "prior"
+	for i := 2; i <= 4; i++ {
+		token := fmt.Sprint("next", i)
+		c, err := d.ClaimTurnResume(ctx, f, token, time.Minute)
+		if err != nil || c == nil {
+			t.Fatal(err)
+		}
+		if i == 4 && c.Reason == TurnClaimBudget {
+			return
+		}
+		if c.Reason != TurnClaimOK {
+			t.Fatal(c.Reason)
+		}
+		ok, err := d.TurnResumeDispatchCurrent(ctx, f, token)
+		if err != nil || !ok {
+			t.Fatal("invalid permission", err)
+		}
+		t.Logf("reservation=%d ledger=%d dispatch=%t", i, c.Turn.ResumeClaims(), ok)
+		var persisted int
+		if err := d.pool.QueryRow(ctx, "SELECT attempt FROM conversation_turn_executions WHERE client_msg_id=$1", f.ClientMsgID).Scan(&persisted); err != nil {
+			t.Fatal(err)
+		}
+		if c.Turn.ResumeClaims() != i || c.Turn.Attempt != persisted || i == 4 {
+			t.Errorf("reservation %d: got %d, persisted %d", i, c.Turn.ResumeClaims(), persisted)
+		}
+		f.PreviousClaimToken = token
+	}
+}
+
+func TestReviewLateRoutedDecision(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	_, f := turnResumeTestRow(t, d, "owner-1")
+	for _, token := range []string{"first", "second"} {
+		c, err := d.ClaimTurnResume(ctx, f, token, time.Minute)
+		if err != nil || c == nil || c.Reason != TurnClaimOK {
+			t.Fatal(c, err)
+		}
+		f.PreviousClaimToken = token
+	}
+	_, err := d.pool.Exec(ctx, `INSERT INTO interactions(id,machine_id,session_id,kind,payload,status) VALUES('pending','other','prior-chat','permission','{}'::jsonb,'pending');
+ INSERT INTO conversation_interaction_routes(interaction_id,logical_machine,logical_session,machine_id,session_id,epoch,pending)
+ VALUES('pending','root-machine','root-chat','other','prior-chat',1,true)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := d.TurnResumeDispatchCurrent(ctx, f, "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := d.TurnResumeCheckByToken(ctx, f.Machine, f.Session, f.ClientMsgID, "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := d.ClaimTurnResume(ctx, f, "third", time.Minute)
+	if err != nil || c == nil || c.Reason != TurnClaimApproval {
+		t.Fatal(c, err)
+	}
+	if a || b {
+		t.Fatalf("pending routed interaction: claim=%q manager=%t node=%t", c.Reason, a, b)
+	}
+}
+
+func TestReviewRefusedBudgetSQL(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	_, f := turnResumeTestRow(t, d, "owner-1")
+	for i := 1; i <= 4; i++ {
+		token := fmt.Sprint("t", i)
+		c, err := d.ClaimTurnResume(ctx, f, token, time.Minute)
+		if err != nil || c == nil {
+			t.Fatal(err)
+		}
+		if i == 4 {
+			if c.Reason != TurnClaimBudget {
+				t.Fatal("fourth allowed")
+			}
+			return
+		}
+		if c.Reason != TurnClaimOK || c.Turn.ResumeClaims() != i {
+			t.Fatal(c)
+		}
+		if i == 1 {
+			if ok, err := d.ReopenRefusedTurn(ctx, *c.Turn); err != nil || !ok {
+				t.Fatal("refusal", err)
+			}
+		} else {
+			f.PreviousClaimToken = token
+		}
+	}
+}
+
+func TestTurnFirstOwnerInputSurvivesRegistrationRetry(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	if err := d.AdoptConversation(ctx, "box", "chat", "segment", "claude", "source"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id    string
+		first bool
+	}{{"opening", true}, {"later", false}} {
+		record := d.RecordOwnerTurnInput
+		if tc.first {
+			record = d.RecordFirstOwnerTurnInput
+		}
+		if err := record(ctx, "box", "chat", tc.id, 1, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.RecordOwnerTurnInput(ctx, "box", "chat", tc.id, 1, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := d.RecoverableTurns(ctx, "box", "chat", 10)
+		if err != nil || len(rows) != 1 || rows[0].ClientMsgID != tc.id || rows[0].FirstOwnerInput != tc.first {
+			t.Fatalf("after %s retry: rows=%+v err=%v", tc.id, rows, err)
+		}
 	}
 }

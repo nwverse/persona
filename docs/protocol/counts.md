@@ -127,6 +127,7 @@ The hub is transport: it passes each manager's view on as the manager wrote it a
 | Field | Meaning |
 | --- | --- |
 | `n` | The number drawn: the counted rows, as many as `keys` lists plus `more` |
+| `bot_homes` | Optional: how many of `n` are bots' open Home Chats (`Session.bot.home == true`, #42034); absent when 0. `n` itself keeps them so installed apps see no change |
 | `keys` | The counted rows, oldest first, at most 200. A manager may list fewer to keep the view small; absent when none |
 | `held` | Rows the list keeps but the count leaves out, oldest first, at most 200, each with its reason; absent when none |
 | `more` | The counted rows `keys` leaves out, so `n` is the rows `keys` lists plus `more`; absent when 0 |
@@ -177,15 +178,19 @@ remap that must reach every device at once, and would then be an optional additi
 
 The Agents that wait for the owner: one row per waiting session, folded to the session the hub folds it under; a card on
 no session counts 1; Persona conversations, quiet tasks' agents, muted agents (in `held`), directory-hidden sessions
-(`docs/protocol/protocol.md`, "Agent directory visibility") and sessions whose only cards are held (in `held`) are left
-out; a card its task's supervisor holds is in no row. Pinned by `spec/fixtures/needs-you` (`badge_rows`), decided by
-`fleetcount.AgentsNeedsYou` on its badge surface, written by `fleetcountadapt`'s `Fleet.View`. In the view since step 7a
-(#15650).
+(`docs/protocol/protocol.md`, "Agent directory visibility"), a blocked bot's chats among them ("What the numbers count" there), and sessions whose only cards are held (in `held`) are left
+out; a card its task's supervisor holds is in no row. When any counted row is a bot's open Home Chat (`bot.home == true`,
+including pending cards from side chats folded under it), `bot_homes` reports how many of `n` are bot Home Chats
+(omitted when 0; #42034) while `n` and `totals.agents_needs_you` stay unchanged for installed apps. Pinned by
+`spec/fixtures/needs-you` (`badge_rows`), decided by `fleetcount.AgentsNeedsYou` on its badge surface, written by
+`fleetcountadapt`'s `Fleet.View`. In the view since step 7a (#15650).
 
 ### `todos_needs_you`
 
-N of the To-dos list (D8 of the plan): the to-dos in its Needs you section, each once; Can wait and quiet tasks' to-dos
-are left out, and a step its parent carries counts with its parent. It is the `needs_you` of the counts
+N of the To-dos list (D8 of the plan): the to-dos in its Needs you section, each once. Quiet tasks, decisions marked
+`recheck`, and Can wait decisions held for the briefing (until the hold ends or its SLA elapses) without an
+independent live request are left out. A step its parent carries counts with its parent.
+The section and Core Task filter totals still include these rows. It is the `needs_you` of the counts
 `GET /api/v1/todos` answers for this manager's whole list, the to-do projection's `Counts()`
 (`server/internal/assistant/todo/projection/list.go`), pinned by `spec/fixtures/todo-counts`. Those counts are numbers
 without their rows, so the count lists no `keys` and no `held`: all of `n` is `more`. A client that has the list files
@@ -196,13 +201,13 @@ they are, so no record is made for them. In the view since #15896.
 ### `persona_cards`
 
 Pending cards for the owner on Persona conversations and quiet tasks' agents (D9 and D11 of the plan), one per card.
-The card's asking session determines eligibility even when a child or side is folded under another row.
-Muted sessions or spaces, directory-hidden sessions, cards held by Persona or a supervisor and `mirror_of` display
-copies are excluded. Pending forms and untold owner cards count. A terminal wait contributes only through its
+The card's asking session determines eligibility even when a child or side is folded under another row. Muted sessions
+or spaces, sessions hidden by an Agent-folder rule or by hand, cards held by Persona or a supervisor and `mirror_of`
+display copies are excluded. Pending forms and untold owner cards count. A terminal wait contributes only through its
 pending card. A card on no session keeps its standalone `card:<id>` row in `agents_needs_you` and, under D20, an
-owner-held non-mirror sessionless card is additionally homed to the main Persona conversation and counted here as
-a `card:<id>` key; cards Persona or a supervisor still holds and display mirrors stay excluded. The card is counted
-once per surface. A named session absent from the inventory has no known Persona or quiet role.
+owner-held non-mirror sessionless card is additionally homed to the main Persona conversation and counted here as a
+`card:<id>` key; cards Persona or a supervisor still holds and display mirrors stay excluded. The card is counted once
+per surface. A named session absent from the inventory has no known Persona or quiet role.
 
 `Fleet.View` writes these cards from `fleetcount.PersonaCards`, pinned by `spec/fixtures/persona-cards`. Its oldest
 cards are listed as `card:<id>` keys up to the row and byte limits. `n` includes every eligible card, `more` accounts

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/proto"
 	"net"
 	"os"
 	"os/exec"
@@ -13,6 +12,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Universal inbox helpers for every node compile shard. Mechanically split from the former
@@ -30,7 +33,6 @@ func (f *fakeInbox) users() []map[string]any {
 	}
 	return out
 }
-
 func (f *fakeInbox) conn(c net.Conn) {
 	defer c.Close()
 	f.mu.Lock()
@@ -40,7 +42,7 @@ func (f *fakeInbox) conn(c net.Conn) {
 		return
 	}
 	sc := bufio.NewScanner(c)
-	sc.Buffer(make([]byte, 64<<10), peerLineMax+64)
+	sc.Buffer(make([]byte, 64<<10), peer.LineMax+64)
 	authed := false
 	first := true
 	for sc.Scan() {
@@ -108,7 +110,7 @@ func (f *fakeInbox) serve() {
 func newFakeInbox(t *testing.T, transcript string) *fakeInbox {
 	t.Helper()
 	ln, path := listenFakeInbox(t)
-	f := &fakeInbox{t: t, ln: ln, path: path, token: "0123456789abcdef0123456789abcdef", requireAut: peerAuthRequired,
+	f := &fakeInbox{t: t, ln: ln, path: path, token: "0123456789abcdef0123456789abcdef", requireAut: peer.AuthRequired,
 		transcript: transcript, mode: "take"}
 	go f.serve()
 	t.Cleanup(func() { _ = ln.Close() })
@@ -168,7 +170,7 @@ func envelopeHead(t *testing.T, inbox *fakeInbox, i int) string {
 // writeInboxKey writes <pid>.<sha256>.key as Claude Code does.
 func writeInboxKey(t *testing.T, home string, pid int, socket, token string) {
 	t.Helper()
-	name := peerKeyName(pid, socket)
+	name := peer.KeyName(pid, socket)
 	if name == "" {
 		t.Fatalf("no key name for %s", socket)
 	}
@@ -310,17 +312,17 @@ func newInboxReadOnlyFixture(t *testing.T, enabled bool, mode string) inboxReadO
 	n.home = home
 	n.dir = personaDir
 	n.setPolicy(cfg, time.Now().Add(time.Hour))
-	n.larkRisks = map[string]string{
+	knowsRisks(t, n, map[string]string{
 		"\x00im +messages-send":               "write",
 		"\x00im +chat-messages-list":          "read",
 		"\x00im +chat-search":                 "read",
 		"\x00im +messages-resources-download": "write",
-	}
-	n.processes.Register(testThread, "", &assistantProc{id: testThread, agent: "claude", origin: originInbox, cwd: repo, exited: make(chan struct{})})
+	})
+	n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Origin: originInbox, Cwd: repo}))
 	if mode == "" {
 		mode = proto.ModeDefault
 	}
-	n.persistModes(testThread, mode, "")
+	n.writeModes(testThread, "", mode, "", false, false)
 	fh.answer = func(proto.Interaction) proto.Resolution {
 		no := false
 		return proto.Resolution{Allow: &no}

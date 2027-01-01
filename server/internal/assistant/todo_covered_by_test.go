@@ -7,13 +7,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func enableCoveredByTask(t *testing.T, s *Service) {
 	t.Helper()
 	on := true
-	setSettings(t, s, func(v *Settings) { v.CoveredByTask = &on })
+	setSettings(t, s, func(v *Settings) { v.Features.Try("covered_by_task", &on) })
 }
 
 // seedCoveringTask creates a second open todo carrying an active Agent, so it is a valid cover target.
@@ -65,10 +66,10 @@ func TestCoveredBySettingOnParksWithoutConsentCard(t *testing.T) {
 	if cur.CoveredBy != target.ID {
 		t.Fatalf("CoveredBy = %q, want %s", cur.CoveredBy, target.ID)
 	}
-	if cur.Supervision.State != reviewParked || cur.Supervision.parking() == nil {
+	if cur.Supervision.State != todobook.ReviewParked || cur.Supervision.Parking() == nil {
 		t.Fatalf("source did not park: state=%q", cur.Supervision.State)
 	}
-	if p := cur.Supervision.parking(); p.WaitingOn != parkCoveredBy || !p.Until.IsZero() {
+	if p := cur.Supervision.Parking(); p.WaitingOn != parkCoveredBy || !p.Until.IsZero() {
 		t.Fatalf("cover park shape wrong: %+v", p)
 	}
 	if ask := askOf(s, source.ID); ask != nil {
@@ -112,7 +113,7 @@ func TestCoveredByAcceptedRecordsRelationAndCloses(t *testing.T) {
 	enableCoveredByTask(t, s)
 	target := seedCoveringTask(t, s, "Carries the rest")
 	out := reviewTask(t, s, source.ID, map[string]any{
-		"verdict":            reviewAccepted,
+		"verdict":            todobook.ReviewAccepted,
 		"note":               "Investigation accepted; the landing is covered by the running task.",
 		"covered_by_todo_id": target.ID,
 	})
@@ -143,7 +144,7 @@ func TestCoveredByTerminalTargetEmitsOneLookback(t *testing.T) {
 	// Completing the covering task fires the terminal hook.
 	mustComplete(t, s, target.ID)
 	g, ok := pendingCoveredBy(s, source.ID)
-	if !ok || g.Kind != sigCoveredByDone {
+	if !ok || g.Kind != supervisequeue.SigCoveredByDone {
 		t.Fatalf("expected covered_by_done wake, ok=%v g=%+v", ok, g)
 	}
 	if todoNow(s, source.ID).DoneAt != nil {
@@ -165,18 +166,6 @@ func TestCoveredByTerminalTargetEmitsOneLookback(t *testing.T) {
 	for _, want := range []string{source.Title, target.Title, target.ID} {
 		if !strings.Contains(e.CoveredByDone, want) {
 			t.Fatalf("look-back text missing %q:\n%s", want, e.CoveredByDone)
-		}
-	}
-}
-
-func TestCoveredByDoneWakeLanguages(t *testing.T) {
-	for locale, language := range map[string]string{"zh-Hans": "Simplified Chinese", "en": "English", "ja": answerLanguage("ja")} {
-		text := prompts.RenderCoveredByDoneWake(prompts.CoveredByDoneWake{
-			Language: answerLanguage(locale), SourceID: "todo_src", SourceTitle: "Investigation",
-			TargetID: "todo_tgt", TargetTitle: "Landing", Outcome: "done",
-		})
-		if !strings.Contains(text, "todo_src") || !strings.Contains(text, "todo_tgt") || !strings.Contains(text, "Use "+language+" for owner-facing text") {
-			t.Fatalf("%s missing task reference or owner language: %q", locale, text)
 		}
 	}
 }
@@ -213,7 +202,7 @@ func TestCoveredByPostgresEndToEnd(t *testing.T) {
 
 	mustComplete(t, s, target.ID)
 	g, ok := pendingCoveredBy(s, source.ID)
-	if !ok || g.Kind != sigCoveredByDone {
+	if !ok || g.Kind != supervisequeue.SigCoveredByDone {
 		t.Fatalf("expected durable covered_by_done wake, ok=%v g=%+v", ok, g)
 	}
 	if n := countPendingCoveredBy(s, source.ID); n != 1 {
@@ -221,11 +210,11 @@ func TestCoveredByPostgresEndToEnd(t *testing.T) {
 	}
 }
 
-func pendingCoveredBy(s *Service, sourceID string) (superviseSignal, bool) {
+func pendingCoveredBy(s *Service, sourceID string) (supervisequeue.Signal, bool) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	g, ok := b.pending[(superviseSignal{Todo: sourceID, Kind: sigCoveredByDone}).id()]
+	g, ok := b.pending[(supervisequeue.Signal{Todo: sourceID, Kind: supervisequeue.SigCoveredByDone}).ID()]
 	return g, ok
 }
 
@@ -235,7 +224,7 @@ func countPendingCoveredBy(s *Service, sourceID string) int {
 	defer b.mu.Unlock()
 	n := 0
 	for k := range b.pending {
-		if strings.HasPrefix(k, sourceID+"|"+sigCoveredByDone) {
+		if strings.HasPrefix(k, sourceID+"|"+supervisequeue.SigCoveredByDone) {
 			n++
 		}
 	}

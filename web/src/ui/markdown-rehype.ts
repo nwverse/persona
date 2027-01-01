@@ -2,9 +2,10 @@
 // inline agent-embed tags, code inside links/table cells and path links. They only touch the HAST tree, so the
 // Markdown worker runs them off the main thread; the DOM-free parts live in lib/.
 import { parseStandaloneAgentEmbedTag } from "../lib/agent-embed";
-import { isMachineRef } from "../lib/files";
+import { isMachineRef } from "../lib/machine-refs";
 import { codePathRef, findPathRefs, splitAtRefs, type PathRef } from "../lib/path-refs";
 import { optionValue, pathNames } from "../lib/path-labels";
+import { codePersonCandidate, findTextPersonRefs, parsePersonaPersonHref, splitTextPersonRefs } from "../lib/person-refs";
 
 // The little of hast these plugins need.
 type HNode = { type: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: HNode[] };
@@ -70,6 +71,85 @@ function walk(node: HNode, linkable: (path: string) => boolean, anchor: (ref: Pa
 function isMath(n: HNode) {
   const cls = n.properties?.className;
   return Array.isArray(cls) && cls.some((c) => typeof c === "string" && /katex|math/.test(c));
+}
+
+/**
+ * A rehype plugin: replaces matched person identifiers (`code` spans, `@handle` mentions in plain text,
+ * or explicit `persona://person/...` links) with `<person-pill data-query="..." data-fallback="...">`.
+ * Never touches fenced code blocks (`<pre>`), math, or ordinary links.
+ */
+export function rehypePersonPills(matched: (query: string) => boolean) {
+  return () => (tree: HNode) => walkPeople(tree, matched);
+}
+
+function makePersonPillNode(query: string, fallback: string): HNode {
+  return {
+    type: "element",
+    tagName: "person-pill",
+    properties: { dataQuery: query, dataFallback: fallback },
+    children: [],
+  };
+}
+
+function textOfNode(n: HNode): string {
+  if (n.type === "text") return n.value ?? "";
+  return (n.children ?? []).map(textOfNode).join("");
+}
+
+function walkPeople(node: HNode, matched: (query: string) => boolean) {
+  if (!node.children) return;
+  const next: HNode[] = [];
+  for (const c of node.children) {
+    if (c.type === "text" && c.value) {
+      const refs = findTextPersonRefs(c.value);
+      if (refs.length === 0) {
+        next.push(c);
+        continue;
+      }
+      const parts = splitTextPersonRefs(c.value, refs, matched);
+      if (parts.length === 1 && typeof parts[0] === "string") {
+        next.push(c);
+      } else {
+        for (const p of parts) {
+          if (typeof p === "string") {
+            if (p) next.push({ type: "text", value: p });
+          } else {
+            next.push(makePersonPillNode(p.query, c.value.slice(p.start, p.end)));
+          }
+        }
+      }
+      continue;
+    }
+    if (c.type !== "element" || c.tagName === "pre" || isMath(c)) {
+      next.push(c);
+      continue;
+    }
+    if (c.tagName === "a") {
+      const href = typeof c.properties?.href === "string" ? c.properties.href : "";
+      const parsed = href ? parsePersonaPersonHref(href) : null;
+      if (parsed && matched(parsed.query)) {
+        next.push(makePersonPillNode(parsed.query, textOfNode(c) || href));
+        continue;
+      }
+      next.push(c);
+      continue;
+    }
+    if (c.tagName === "code") {
+      if (c.children?.length === 1 && c.children[0].type === "text") {
+        const raw = c.children[0].value ?? "";
+        const cand = codePersonCandidate(raw);
+        if (cand && matched(cand.query)) {
+          next.push(makePersonPillNode(cand.query, raw));
+          continue;
+        }
+      }
+      next.push(c);
+      continue;
+    }
+    walkPeople(c, matched);
+    next.push(c);
+  }
+  node.children = next;
 }
 
 // Convert only parsed break tags in cells before ReactMarkdown escapes its remaining raw nodes.

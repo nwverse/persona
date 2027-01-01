@@ -4,6 +4,8 @@
 // + Navigation & Icons, 6-grid turn loading styles) plus Settings scroll-mode and static Safe UI customization.
 import { useSyncExternalStore } from "react";
 import { t } from "../../i18n";
+import { setKeepPanelComposerOpen, useKeepPanelComposerOpen } from "../../lib/settings/panel-composer";
+import { setHideReplyModelMismatch, useHideReplyModelMismatch } from "../../lib/settings/reply-model-warning";
 import {
   readSettingsScrollMode,
   subscribeSettingsScrollMode,
@@ -16,9 +18,9 @@ import { setTheme, useTheme, type Theme } from "../theme";
 import {
   AgentIconStyleRows,
   ChatWidthRows,
+  ComposerQuotaWindowRow,
   ConversationTopicsBarRow,
   MessageReactionsRow,
-  DirectionsCountRow,
   DirectionsOrderRow,
   FontRows,
   NavRailSideRow,
@@ -38,16 +40,20 @@ import {
 } from "../settings/LookSettings";
 import { ConversationPreview } from "../settings/AppearanceVisualPreviews";
 import { CompactRowHints, Group, Row, Switch } from "../settings/SettingsParts";
-import { SidebarNavVisibilityGroup } from "../settings/SidebarNavVisibility";
-import { SidebarPagesGroup } from "../settings/SidebarPages";
+import { SidebarPagesGroup } from "./AppearancePagesCard";
 import { SettledFeatureSetting } from "../settings/SettledFeatureSetting";
 import { PreferenceScopeControls } from "../settings/PreferenceScopeControls";
 import { UsageSettingsRow } from "../settings/UsageSettingsRow";
 import { WebShellPicker } from "../settings/WebShellPicker";
 import { AppearanceCustomizationSection } from "./AppearanceCustomization";
 
-export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayout?: () => void } = {}) {
+export function AppearancePage({
+  onOpenInterfaceLayout,
+  manager,
+}: { onOpenInterfaceLayout?: () => void; manager?: string } = {}) {
   const theme = useTheme();
+  const keepOpen = useKeepPanelComposerOpen();
+  const hideMismatch = useHideReplyModelMismatch();
   const scrollMode = useSyncExternalStore(subscribeSettingsScrollMode, readSettingsScrollMode, () => false);
   const themes: { k: Theme; label: string; icon: IconName }[] = [
     { k: "system", label: t("language.system"), icon: "monitor" },
@@ -102,18 +108,17 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
       )}
 
       <SidebarPagesGroup />
-      <SidebarNavVisibilityGroup />
 
       <Group title={t("ui-look.icons_and_nav")} anchor="icons-nav" collapsible>
         <AgentIconStyleRows />
         <SidebarIconsRow />
-        <DirectionsCountRow />
         <DirectionsOrderRow />
         <RecentChatsRow />
         <SidebarTimeSortRow />
         <SidebarConversationTreeRow />
-        <SettledFeatureSetting target="appearance.sidebar-keep-place" />
+        <SettledFeatureSetting target="appearance.sidebar-keep-place" manager={manager} />
         <SidebarUsageRow />
+        <ComposerQuotaWindowRow />
         <UsageSettingsRow />
         <PhoneNavRow />
         <div>
@@ -134,6 +139,28 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
             on={scrollMode}
             onChange={(on) => writeSettingsScrollMode(on)}
             label={t("settings-v2.scroll_mode_label")}
+          />
+        </Row>
+        <Row
+          anchor="keep-panel-composer-open"
+          label={t("settings-v2.keep_panel_composer_open")}
+          hint={t("settings-v2.keep_panel_composer_open_hint")}
+          wrapLabel
+          wrapHint
+        >
+          <Switch on={keepOpen} onChange={setKeepPanelComposerOpen} label={t("settings-v2.keep_panel_composer_open")} />
+        </Row>
+        <Row
+          anchor="hide-reply-model-mismatch"
+          label={t("settings-v2.hide_reply_model_mismatch")}
+          hint={t("settings-v2.hide_reply_model_mismatch_hint")}
+          wrapLabel
+          wrapHint
+        >
+          <Switch
+            on={hideMismatch}
+            onChange={setHideReplyModelMismatch}
+            label={t("settings-v2.hide_reply_model_mismatch")}
           />
         </Row>
       </Group>

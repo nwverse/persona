@@ -31,8 +31,8 @@ import { setPairedToken } from "../../../lib/api";
 import { UI_PLACEMENTS_FEATURE } from "../../../lib/early-contract";
 import { resetManagerChoice } from "../../../lib/manager-choice";
 import { resetRoster } from "../../../lib/managers";
-import { resetHiddenNavPages, resetSidebarRowDisplay } from "../../../lib/sidebar-display";
-import { adoptSidebarOmitted, adoptSidebarPrefs, getSidebarPrefs, resetSidebarPrefs } from "../../../lib/sidebar-pages";
+import { resetHiddenNavPages, resetSidebarRowDisplay, restoreLocalEnabledNavPages } from "../../../lib/sidebar-display";
+import { adoptSidebarEnabled, adoptSidebarOmitted, adoptSidebarPrefs, getSidebarPrefs, resetSidebarPrefs } from "../../../lib/sidebar-pages";
 import { connect, reset as resetStore } from "../../../lib/store";
 import { publicPlacementsSnapshot, type PrivatePlacements, type PublicPlacements } from "../../../lib/ui-placements-client";
 import {
@@ -71,7 +71,7 @@ import {
 } from "../interface-layout-model";
 import { PrivateSavedPromptsEditor } from "./PrivateSavedPromptsEditor";
 import { createWorkbenchProjection, selectFeedDomains, type FeedFilter } from "./projection";
-import { RegionAdoptionDialog } from "./RegionAdoptionDialog";
+import { ServerRegionAdoptionDialog } from "./ServerPlanDialogs";
 import { RegionEditorBody } from "./RegionEditorBody";
 import { RegionQuickPopover } from "./RegionQuickPopover";
 import { SidebarPagesEditor } from "./SidebarPagesEditor";
@@ -81,7 +81,7 @@ import type { FloatBarState, RegionPopoverState } from "./useWorkbenchNavigation
 import { OMITTED_DESTINATION, useWorkbenchSidebar } from "./useWorkbenchSidebar";
 import { WorkbenchFeed } from "./WorkbenchFeed";
 import { InterfaceLayoutPage } from "../InterfaceLayoutPage";
-import { planOverallLayoutAdoption } from "../../../lib/ui-placements-edits";
+import type { UIPlacementPlan } from "../../../lib/ui-placements-wire";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -303,11 +303,11 @@ function makeStubController(overrides: {
       canWritePrivate: true,
       busy: false,
       canResetEntry: () => false,
-      privateConflictNotice: null,
-      dismissPrivateConflict: vi.fn(),
+      isSaving: () => false,
+      isPrivateSaving: () => false,
     },
     adoption: {
-      plansByRegion: new Map(),
+      serverRegionsById: new Map(),
       expand: vi.fn(),
     },
     overallAdoption: {
@@ -518,6 +518,7 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
     expect(host.querySelector('[data-testid="uil-composer-slot-groups"]')).not.toBeNull();
     expect(groupRowIds("in-composer-left")).toEqual(["core/composer.open-attachments", "core/composer.permission-mode"]);
     expect(groupRowIds("in-composer-right")).toEqual([
+      "core/composer.quota-ring",
       "core/composer.model",
       "module/voice/call",
       "module/voice/dictation",
@@ -672,6 +673,7 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
 
     setPairedToken("test-token");
     let omitted: string[] = [];
+    let enabled: string[] = ["home", "inbox", "kb", "settings"];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -681,9 +683,12 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
             const body = JSON.parse(String(init.body)) as { op: string; page: string };
             if (body.op === "omit_page" && !omitted.includes(body.page)) omitted = [...omitted, body.page];
             if (body.op === "restore_page") omitted = omitted.filter((k) => k !== body.page);
+            if (body.op === "enable_page" && !enabled.includes(body.page)) enabled = [...enabled, body.page];
+            if (body.op === "disable_page") enabled = enabled.filter((k) => k !== body.page);
+            if (body.op === "enable_page" || body.op === "disable_page") return Response.json({ sidebar_enabled: enabled });
             return Response.json({ sidebar_omitted: omitted });
           }
-          return Response.json({ pages: getSidebarPrefs(), sidebar_omitted: omitted });
+          return Response.json({ pages: getSidebarPrefs(), sidebar_omitted: omitted, sidebar_enabled: enabled });
         }
         return Response.json({});
       }),
@@ -691,7 +696,7 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
     vi.stubGlobal("WebSocket", FakeSocket);
     connect();
     FakeSocket.last.onopen?.();
-    FakeSocket.last.push({ type: "hello", features: ["navigation_sidebar_visibility_v1"], default_manager: "m-owner" });
+    FakeSocket.last.push({ type: "hello", features: ["navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"], default_manager: "m-owner" });
     await flush();
 
     function SidebarHarness({ compact }: { compact: boolean }) {
@@ -752,6 +757,8 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
   });
 
   it("locks RegionQuickPopover sidebar page row order while open and refreshes on reopen", async () => {
+    restoreLocalEnabledNavPages(["home", "inbox", "kb", "settings"]);
+    adoptSidebarEnabled([]);
     adoptSidebarPrefs({
       order: ["home", "inbox", "kb", "settings"],
       groups: [],
@@ -793,6 +800,7 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
         layout: {
           assistantName: "Persona",
           regionsById,
+          shownRegionsById: regionsById,
           privateResolved: { items: [], liveEntryIds: [], modified: false, hasRecommendedEntries: false },
         },
         sidebar,
@@ -1130,10 +1138,11 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
           canResetRegion: (res: ResolvedWorkbenchRegion) => res.modified,
           canResetEntry: () => false,
           canResetPrivate: privateResolved.modified,
-          privateConflictNotice: null,
-          dismissPrivateConflict: vi.fn(),
+          isSaving: () => false,
+          isPrivateSaving: () => false,
         },
-        adoption: { plansByRegion: new Map(), expand: vi.fn() },
+        adoption: { serverRegionsById: new Map(), expand: vi.fn() },
+        overallAdoption: { dismissed: false, dismiss: vi.fn() },
         edits: {
           handleVisibilityChange: (_region: unknown, entry: ResolvedWorkbenchItem, mode: UIPlacementVisibility) => {
             setPubSnap((prev) =>
@@ -1321,10 +1330,10 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
           canResetRegion: (res: ResolvedWorkbenchRegion) => res.modified,
           canResetIndent: (res: ResolvedWorkbenchRegion) => Boolean(res.indentOverridden),
           canResetEntry: () => false,
-          privateConflictNotice: null,
-          dismissPrivateConflict: vi.fn(),
+          isSaving: () => false,
+          isPrivateSaving: () => false,
         },
-        adoption: { plansByRegion: new Map(), expand: vi.fn() },
+        adoption: { serverRegionsById: new Map(), expand: vi.fn() },
         overallAdoption: { dismissed: false, dismiss: vi.fn() },
         edits: {
           handleVisibilityChange: vi.fn(),
@@ -1455,14 +1464,56 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
       },
     };
 
-    // Sanity check model counts: override-only has safeCount === 0 && overrideCount === 1.
-    const ovPlan = planOverallLayoutAdoption(overrideOnlySnap, REGULAR_SCOPE, [headerRegion]).regions[0]!.plan;
-    expect(ovPlan.safeCount).toBe(0);
-    expect(ovPlan.overrideCount).toBe(1);
+    const overrideOnlyPlan: UIPlacementPlan = {
+      owner: PUBLIC_OWNER,
+      revision: overrideOnlySnap.layout.revision,
+      scope: REGULAR_SCOPE,
+      source: { kind: "recommendation" },
+      plan_digest: "plan-override-only",
+      changes: [
+        {
+          key: `${headerRegion}:${tasksId}:visibility`,
+          region_id: headerRegion,
+          id: tasksId,
+          leaf: "visibility",
+          write_scope: REGULAR_SCOPE,
+          current: { visibility: "hidden" },
+          target: { visibility: "pinned" },
+          state: "overrides",
+        },
+      ],
+    };
 
-    const safePlan = planOverallLayoutAdoption(withSafeSnap, REGULAR_SCOPE, [headerRegion]).regions[0]!.plan;
-    expect(safePlan.safeCount).toBe(1);
-    expect(safePlan.overrideCount).toBe(1);
+    const withSafePlan = (revision: typeof withSafeSnap.layout.revision, digest: string): UIPlacementPlan => ({
+      owner: PUBLIC_OWNER,
+      revision,
+      scope: REGULAR_SCOPE,
+      source: { kind: "recommendation" },
+      plan_digest: digest,
+      changes: [
+        {
+          key: `${headerRegion}:${shareId}:binding`,
+          region_id: headerRegion,
+          id: shareId,
+          leaf: "binding",
+          write_scope: REGULAR_SCOPE,
+          target: { visibility: "more" },
+          state: "new",
+        },
+        {
+          key: `${headerRegion}:${tasksId}:visibility`,
+          region_id: headerRegion,
+          id: tasksId,
+          leaf: "visibility",
+          write_scope: REGULAR_SCOPE,
+          current: { visibility: "hidden" },
+          target: { visibility: "pinned" },
+          state: "overrides",
+        },
+      ],
+    });
+
+    const safePlan = withSafePlan(withSafeSnap.layout.revision, "plan-safe-v1");
 
     // 1. Direct RegionAdoptionDialog dismiss button triggers onDismissDigest.
     const onDismissDigest = vi.fn();
@@ -1470,12 +1521,12 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
     const headerResolved = resolveWorkbenchRegion(headerDef, withSafeSnap, REGULAR_SCOPE, "regular");
     act(() => {
       root.render(
-        <RegionAdoptionDialog
-          plan={safePlan}
+        <ServerRegionAdoptionDialog
+          serverPlan={safePlan}
           resolved={headerResolved}
           canWrite={true}
           busy={false}
-          onConfirm={vi.fn()}
+          onConfirmServerPlan={vi.fn()}
           onCancel={vi.fn()}
           onDismiss={onDismissDigest}
         />,
@@ -1490,6 +1541,7 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
 
     // 2. Full InterfaceLayoutPage integration: override-only hides BOTH banners; safe updates show both & sync dismiss.
     let currentSnap: PublicPlacements = overrideOnlySnap;
+    let currentPlan: UIPlacementPlan = overrideOnlyPlan;
     setPairedToken("test-token");
     vi.stubGlobal(
       "fetch",
@@ -1497,6 +1549,9 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
         const pathname = new URL(String(input), window.location.origin).pathname;
         if (pathname === "/api/v1/navigation/placements") {
           return Response.json(currentSnap);
+        }
+        if (pathname === "/api/v1/navigation/placements/plan") {
+          return Response.json(currentPlan);
         }
         return Response.json({});
       }),
@@ -1506,7 +1561,7 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
     FakeSocket.last.onopen?.();
     FakeSocket.last.push({
       type: "hello",
-      features: [UI_PLACEMENTS_FEATURE],
+      features: [UI_PLACEMENTS_FEATURE, "ui_placements_plan_v1"],
       ui_placements_owner: PUBLIC_OWNER,
       default_manager: "m-owner",
     });
@@ -1521,36 +1576,36 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
 
     // Override-only (safeCount === 0, overrideCount === 1): neither overall banner nor region banner is shown!
     expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).toBeNull();
-    expect(host.querySelector('[data-testid="uil-region-adopt-banner"]')).toBeNull();
+    expect(host.querySelector('[data-testid="uil-region-adopt-trigger"]')).toBeNull();
 
     // Server publishes a digest with safeCount > 0 (shareId binding) + override (tasksId visibility).
     currentSnap = withSafeSnap;
+    currentPlan = withSafePlan(withSafeSnap.layout.revision, "plan-safe-v1");
     await act(async () => {
       FakeSocket.last.push({ type: "ui_placements_changed", owner: PUBLIC_OWNER });
     });
     await vi.waitFor(() => {
       expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).not.toBeNull();
-      expect(host.querySelector('[data-adopt-region="core/conversation.header"]')).not.toBeNull();
+      expect(host.querySelector('[data-adopt-trigger="core/conversation.header"]')).not.toBeNull();
     });
 
-    // Clicking dismiss inside the single-region banner hides BOTH the region banner and the overall banner.
-    const regionDismiss = host.querySelector<HTMLButtonElement>('[data-adopt-dismiss="core/conversation.header"]');
-    expect(regionDismiss).not.toBeNull();
+    // Dismissing the layout recommendation takes the region's header button away with it.
     await act(async () => {
-      regionDismiss!.click();
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-overall-adopt-dismiss"]')!.click();
     });
     await flush(6);
     expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).toBeNull();
-    expect(host.querySelector('[data-testid="uil-region-adopt-banner"]')).toBeNull();
+    expect(host.querySelector('[data-testid="uil-region-adopt-trigger"]')).toBeNull();
 
     // New recommendation.digest with safe updates resurfaces BOTH banners!
     currentSnap = nextDigestSnap;
+    currentPlan = withSafePlan(nextDigestSnap.layout.revision, "plan-safe-v2");
     await act(async () => {
       FakeSocket.last.push({ type: "ui_placements_changed", owner: PUBLIC_OWNER });
     });
     await vi.waitFor(() => {
       expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).not.toBeNull();
-      expect(host.querySelector('[data-adopt-region="core/conversation.header"]')).not.toBeNull();
+      expect(host.querySelector('[data-adopt-trigger="core/conversation.header"]')).not.toBeNull();
     });
 
     // Open RegionAdoptionDialog -> shows both safe change and custom override, and clicking dialog dismiss hides everything!
@@ -1569,6 +1624,6 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
     await flush(6);
     expect(document.body.querySelector('[data-testid="uil-adopt-dialog"]')).toBeNull();
     expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).toBeNull();
-    expect(host.querySelector('[data-testid="uil-region-adopt-banner"]')).toBeNull();
+    expect(host.querySelector('[data-testid="uil-region-adopt-trigger"]')).toBeNull();
   });
 });

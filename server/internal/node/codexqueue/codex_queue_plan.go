@@ -1,6 +1,9 @@
 package codexqueue
 
-import "github.com/nwverse/persona/server/internal/rpc"
+import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
+	"github.com/nwverse/persona/server/internal/rpc"
+)
 
 // codexSubmission describes the information needed to match a queue entry.
 // The app-server wire format stays with the connection that decodes it.
@@ -8,6 +11,14 @@ type codexSubmission interface {
 	HasID() bool
 	Text() string
 	TextOnly() bool
+}
+
+// codexSteerInput is an optional capability for entries that retain their raw
+// wire input items. Steer-now reconstructs the submission from those items, so
+// the entry must prove every item can be forwarded intact. Entries without this
+// capability keep the text-only guard: steering their text would drop content.
+type codexSteerInput interface {
+	SteerInputsValid() *rpc.Error
 }
 
 // PlanCodexQueuedNow decides which persistent Codex queue entry a Send-now for `want`
@@ -30,7 +41,7 @@ func PlanCodexQueuedStart[T codexSubmission](want string, entries []T) (T, *rpc.
 	if len(entries) == 0 {
 		return zero, &rpc.Error{Code: "nothing_queued", Message: "Nothing is queued for the Codex conversation any more."}
 	}
-	if want == "" && len(entries) == 1 && entries[0].HasID() {
+	if want == "" && len(entries) == 1 && entries[0].HasID() && !codexcache.Internal(entries[0].Text()) {
 		return entries[0], nil
 	}
 	return planCodexQueuedEntry(want, entries, false)
@@ -44,29 +55,35 @@ func planCodexQueuedEntry[T codexSubmission](want string, entries []T, requireTe
 	if len(entries) == 0 {
 		return zero, &rpc.Error{Code: "send_now_unsupported", Message: "This Codex surface keeps its queue in the terminal, so Persona cannot send it now without risking a duplicate."}
 	}
-	var matches []T
-	for _, e := range entries {
-		if !e.HasID() {
-			continue
+	firstVisible := -1
+	for i, entry := range entries {
+		if !codexcache.Internal(entry.Text()) {
+			firstVisible = i
+			break
 		}
-		if codexQueueTextMatches(want, e.Text()) {
-			// Deleting the submission removes ALL of its input, while the steer only carries
-			// its text. An entry with an image, skill or other non-text item cannot be reconciled
-			// without dropping that input, so refuse it even when its text is the unique match.
-			if requireTextOnly && !e.TextOnly() {
-				return zero, &rpc.Error{Code: "send_now_unsupported", Message: "The queued Codex entry carries an attachment or non-text input, so Persona cannot safely send only its text and remove it."}
+	}
+	if firstVisible < 0 || !entries[firstVisible].HasID() || !codexQueueTextMatches(want, entries[firstVisible].Text()) {
+		return zero, &rpc.Error{Code: "send_now_unrecognized", Message: "The displayed message is no longer first in the Codex queue."}
+	}
+	for _, other := range entries[firstVisible+1:] {
+		if other.HasID() && !codexcache.Internal(other.Text()) && codexQueueTextMatches(want, other.Text()) {
+			return zero, &rpc.Error{Code: "send_now_unrecognized", Message: "Several identical Codex messages are queued; Persona cannot tell which one to send now."}
+		}
+	}
+	entry := entries[firstVisible]
+	if requireTextOnly {
+		// The steer carries the entry's preserved input items when it can
+		// validate them; otherwise fall back to the text-only guard so a
+		// caller that reconstructs just text never silently drops items.
+		if steerable, ok := any(entry).(codexSteerInput); ok {
+			if perr := steerable.SteerInputsValid(); perr != nil {
+				return zero, perr
 			}
-			matches = append(matches, e)
+		} else if !entry.TextOnly() {
+			return zero, &rpc.Error{Code: "send_now_unsupported", Message: "The queued Codex entry carries an attachment or non-text input, so Persona cannot safely send only its text and remove it."}
 		}
 	}
-	switch len(matches) {
-	case 1:
-		return matches[0], nil
-	case 0:
-		return zero, &rpc.Error{Code: "send_now_unrecognized", Message: "The queued Codex message is not in its app-server queue, so it cannot be sent safely."}
-	default:
-		return zero, &rpc.Error{Code: "send_now_unrecognized", Message: "Several identical Codex messages are queued; Persona cannot tell which one to send now."}
-	}
+	return entry, nil
 }
 
 // codexQueueTextMatches compares the queue text Persona projected (parsed from the screen

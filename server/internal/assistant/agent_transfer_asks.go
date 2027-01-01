@@ -3,24 +3,27 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardroute"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/leaderdown"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // transferPendingAsks moves supervisor-held cards and untried queued signals to the current assignment.
 // Owner-held cards keep their state; in-doubt relays retain their identity and cannot be replayed to the old recipient.
 // routingMu is held by the caller.
 func (s *Service) transferPendingAsks(ctx context.Context, t Todo) error {
-	return s.retargetPendingAsksLocked(ctx, "", t.Supervision.Supervisor, map[string]bool{t.ID: true})
+	return s.retargetPendingAsksLocked(ctx, "", t.Supervision.Supervisor, map[string]bool{t.ID: true}, t.Supervision.TransferID)
 }
 
 type transferRouteSnapshot struct {
-	route     askRoute
-	ptr       *askRoute
+	route     cardroute.Snapshot
+	ptr       *cardroute.Route
 	createdAt time.Time
 }
 
@@ -29,26 +32,17 @@ func (s *Service) transferCardBelongsToTodo(tid, machine, session string) bool {
 		return false
 	}
 	canon := s.canonical(machine)
-	if t, ok := s.openTodoOfAgent(canon, session); ok && t.ID == tid {
+	if t, ok := s.todos.activeTodo([2]string{canon, session}); ok && t.ID == tid {
 		return true // precise active session->task binding
 	}
 	t, ok := s.todoNow(tid)
 	if !ok {
 		return false
 	}
-	for _, a := range t.Agents {
-		if a.SessionID != session {
-			continue
-		}
-		if canon != "" { // definite card machine: strict match, empty agent machine is not a wildcard
-			if a.MachineID != "" && s.canonical(a.MachineID) == canon {
-				return true
-			}
-		} else if a.MachineID == "" {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+		return a.SessionID == session && ((canon == "" && a.MachineID == "") ||
+			(canon != "" && a.MachineID != "" && s.canonical(a.MachineID) == canon))
+	})
 }
 func (s *Service) retargetDirectionSignalsLocked(ctx context.Context, oldID, target string, todos map[string]bool) error {
 	if err := s.retargetPendingAsksLocked(ctx, oldID, target, todos); err != nil {
@@ -57,31 +51,24 @@ func (s *Service) retargetDirectionSignalsLocked(ctx context.Context, oldID, tar
 	if oldID == "" || target == "" || oldID == target || len(todos) == 0 {
 		return nil
 	}
-	b := &s.accept
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.loadAcceptLocked(ctx) {
-		return nil
-	}
-	dirty := false
-	for id := range todos {
-		if a := b.asks[id]; a != nil && a.AcceptedAt.IsZero() && a.RaisedBy == oldID {
-			a.RaisedBy, dirty = target, true
-		}
-	}
-	if dirty {
-		if err := s.saveAcceptErrLocked(ctx); err != nil {
-			s.logf("direction handoff %s -> %s: update ask RaisedBy: %v", short(oldID), short(target), err)
-		}
+	if err := s.accept.Retarget(ctx, oldID, target, todos); err != nil {
+		s.logf("direction handoff %s -> %s: update ask RaisedBy: %v", short(oldID), short(target), err)
 	}
 	return nil
 }
-func (s *Service) retargetPendingAsksLocked(ctx context.Context, oldID, target string, todos map[string]bool) error {
-	b, r := &s.supervise, &s.relays
+func (s *Service) retargetPendingAsksLocked(ctx context.Context, oldID, target string, todos map[string]bool, intent ...string) error {
+	b := &s.supervise
+	s.restoreSupervisePending(ctx)
+	b.mu.Lock()
+	loaded := b.pendingLoaded
+	b.mu.Unlock()
+	if !loaded {
+		return fmt.Errorf("retry transfer after pending supervision recovery")
+	}
 	b.dedupMu.Lock()
 	defer b.dedupMu.Unlock()
 	cfg := s.settings(ctx)
-	matchesTodo := func(todoID, queueTo string, g superviseSignal) bool {
+	matchesTodo := func(todoID, queueTo string, g supervisequeue.Signal) bool {
 		if todos[todoID] {
 			return true
 		}
@@ -89,7 +76,7 @@ func (s *Service) retargetPendingAsksLocked(ctx context.Context, oldID, target s
 			return false
 		}
 		cur, ok := s.todoNow(todoID)
-		if !ok || cur.closedForGood() || cur.Cancelled() {
+		if !ok || cur.ClosedForGood() || cur.Cancelled() {
 			return false
 		}
 		if supervisorOf(cur) == target {
@@ -101,306 +88,198 @@ func (s *Service) retargetPendingAsksLocked(ctx context.Context, oldID, target s
 		}
 		return false
 	}
-	normalize := func(g superviseSignal) (superviseSignal, bool) {
+	var plan supervisequeue.Assignments
+	normalize := func(g supervisequeue.Signal) (supervisequeue.Signal, bool) {
 		if !matchesTodo(g.Todo, "", g) {
 			return g, false
 		}
-		if g.Kind == sigAsk {
+		if at, moved := plan.Moved(g.Todo, g.Generation); g.IsStop() && moved {
+			g.Generation, g.To, g.Recipient = at, target, ""
+			g.BatchTo, g.BatchUntil = "", time.Time{}
+			return g, true
+		}
+		if g.Kind == supervisequeue.SigAsk {
 			next := s.currentSupervisorSignal(g)
 			if oldID != "" && next.To == oldID {
 				next.To = target
 			}
 			return next, next.To != g.To
 		}
-		if g.Kind == sigEscalated || g.Kind == sigStuckEscalated || g.Kind == sigLeaderStuck || g.Kind == sigLeaderDown {
-			if oldID == "" {
-				return g, false
-			}
-			changed := false
-			if g.RaisedBy == oldID {
-				g.RaisedBy, changed = target, true
-			}
-			if g.Recipient == oldID {
-				g.Recipient, changed = target, true
-			}
-			return g, changed
+		escalation := g.Kind == supervisequeue.SigEscalated || g.Kind == supervisequeue.SigStuckEscalated || g.Kind == supervisequeue.SigLeaderStuck || g.Kind == leaderdown.Kind
+		changed, reset := supervisequeue.Retarget(oldID, target, &g.To, &g.Recipient, &g.RaisedBy, escalation,
+			g.Kind == supervisequeue.SigAgentSendReplies || g.TaskResultID != "", g.Kind == supervisequeue.SigReview, func() string { return s.digestTo(ctx, cfg, g) })
+		if reset {
+			g.BatchTo, g.BatchUntil = "", time.Time{}
 		}
-		if oldID != "" && (g.Kind == sigAgentSendReplies || g.TaskResultID != "") {
-			if g.To == oldID {
-				g.To = target
-				g.batchTo, g.batchUntil = "", time.Time{}
-				return g, true
-			}
-			return g, false
-		}
-		if s.digestTo(ctx, cfg, g) == target || (oldID != "" && (g.To == oldID || g.Recipient == oldID)) {
-			retargeted := g.To != target
-			g.To = target
-			if g.Kind == sigReview && g.Recipient != "" && g.Recipient != target || (oldID != "" && g.Recipient == oldID) {
-				g.Recipient = target
-				retargeted = true
-			}
-			if oldID != "" && g.RaisedBy == oldID {
-				g.RaisedBy = target
-				retargeted = true
-			}
-			g.batchTo, g.batchUntil = "", time.Time{}
-			return g, retargeted
-		}
-		return g, false
+		return g, changed
 	}
-	// Release reservations before routes change, while old ask entries can still be reconstructed.
-	r.mu.Lock()
-	if !s.relayLocked(ctx) {
-		r.mu.Unlock()
+	// Only ordinary asks need reconstruction before the route changes.
+	// Stop reservations retire with the journaled assignment below.
+	var release []supervisequeue.Signal
+	v, ok := s.relays.ReadSignals(ctx)
+	if !ok {
 		return fmt.Errorf("supervisor saved; pending card queue unavailable: retry the transfer")
 	}
-	var release []superviseSignal
-	for to, queue := range r.st.Queue {
-		for _, msg := range queue {
-			if msg.Tool != superviseTool || msg.Withdrawn {
-				continue
-			}
-			signals, _ := decodeDigestSignals(msg.Signals)
-			for _, g := range signals {
-				if !matchesTodo(g.Todo, to, g) {
-					continue
-				}
-				if !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() {
-					continue
-				}
-				if to != target && (g.Kind == sigAsk || (oldID != "" && to == oldID) || s.digestTo(ctx, cfg, g) == target || (s.digestTarget(ctx, cfg, g) != "" && s.digestTarget(ctx, cfg, g) != to)) {
-					release = append(release, g)
-				}
-			}
+	snapshot, open := v.Stops(), v.Open()
+	for _, g := range v.Pending {
+		if g.IsStop() {
+			snapshot.Observe(g.Todo, g.Generation)
 		}
 	}
-	r.mu.Unlock()
-	if err := s.forgetSupervision(ctx, release, s.webBase(ctx)); err != nil {
-		return err
-	}
-	previous := map[string]transferRouteSnapshot{}
-	var fresh []superviseSignal
-	now := time.Now()
-	s.fleet.mu.Lock()
-	for id, p := range s.fleet.interactions {
-		route := p.route
-		// A claimed card is already committing an answer and stays with its claimant. A told (delivered) rung is
-		// still revoked here: leaving its ladder on the old supervisor would let that reviewer answer after the
-		// ownership move. The re-targeted fresh ask tells the new owner; the old relay's identity stays.
-		if p.claimed || route == nil || route.at() == "" || route.at() == target {
+	for msg, signals := range v.Digests() {
+		if msg.Withdrawn || !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() || msg.To == target {
 			continue
 		}
+		for _, g := range signals {
+			if !g.IsStop() && matchesTodo(g.Todo, msg.To, g) && (g.Kind == supervisequeue.SigAsk || (oldID != "" && msg.To == oldID) || s.digestTo(ctx, cfg, g) == target || (s.digestTarget(ctx, cfg, g) != "" && s.digestTarget(ctx, cfg, g) != msg.To)) {
+				release = append(release, g)
+			}
+		}
+	}
+	if _, err := s.releaseSupervision(ctx, release, s.webBase(ctx)); err != nil {
+		return err
+	}
+	var fresh []supervisequeue.Signal
+	now := time.Now()
+	_, history, err := supervisequeue.LoadHistory(ctx, s.store(), &s.tasks.judging, superviseDedupKey, &b.dedup)
+	if err != nil {
+		return err
+	}
+	for slot, stored := range history {
+		snapshot.ObserveHistory(slot, stored.Todo, stored.At)
+	}
+	assignments := todos
+	if oldID != "" {
+		// Direction metadata and reminders also move for workers whose
+		// actual supervisor remains a leader session.
+		assignments = map[string]bool{}
+		for id := range todos {
+			if cur, ok := s.todoNow(id); ok && supervisorOf(cur) == target && cur.Supervision != nil {
+				assignments[id] = true
+				snapshot.BindTransfer(id, cur.Supervision.TransferID)
+			}
+		}
+	}
+	plan = supervisequeue.PlanAssignments(history, open, snapshot, assignments, target, now, b.lastStopReservation, readFingerprint, intent...)
+	moved := s.fleet.cards.Transfer(target, now, func(todo, from string, ix proto.Interaction) string {
 		// Bind an unassociated route to the single moved task only after proving the source session belongs to it
 		// (active session link or linked agent). A terminal fallback can move a genuinely task-owned card without
 		// stamping todo; an unrelated standalone Inbox card must never gain a guessed task reviewer.
-		effectiveTodo := route.todo
-		if effectiveTodo == "" && len(todos) == 1 {
+		if todo == "" && len(todos) == 1 {
 			for tid := range todos {
-				if s.transferCardBelongsToTodo(tid, p.ix.MachineID, p.ix.SessionID) {
-					effectiveTodo = tid
+				if s.transferCardBelongsToTodo(tid, ix.MachineID, ix.SessionID) {
+					todo = tid
 				}
 			}
 		}
-		if effectiveTodo == "" || !matchesTodo(effectiveTodo, route.at(), superviseSignal{Todo: effectiveTodo, To: route.at()}) {
-			continue
+		if todo == "" || !matchesTodo(todo, from, supervisequeue.Signal{Todo: todo, To: from}) {
+			return ""
 		}
-		previous[id] = transferRouteSnapshot{route: *route, ptr: route, createdAt: p.ix.CreatedAt}
-		route.ladder, route.step = []string{target}, 0
-		if route.todo == "" {
-			route.todo = effectiveTodo
-		}
-		route.since, route.held = now, now
-		route.delivered, route.reminded, route.parked = false, false, false
-		fresh = append(fresh, superviseSignal{Todo: route.todo, Kind: sigAsk, To: target, Machine: p.ix.MachineID,
-			Session: p.ix.SessionID, Key: fmt.Sprintf("%s@0", id), At: now})
-	}
-	s.fleet.mu.Unlock()
-	b.mu.Lock()
-	b.init()
-	r.mu.Lock()
-	locked := true
-	defer func() {
-		if locked {
-			r.mu.Unlock()
-			b.mu.Unlock()
-		}
-	}()
-	state := r.st
-	state.Queue = maps.Clone(state.Queue)
-	state.SupervisePending = maps.Clone(state.SupervisePending)
-	if state.SupervisePending == nil {
-		state.SupervisePending = map[string]superviseSignal{}
-	}
-	var moved []superviseSignal
-	var retargeted []superviseSignal
-	retargetedReview := map[string]bool{}
-	var emptied []string
-	for to, queue := range state.Queue {
-		next := make([]relayMsg, 0, len(queue))
-		for _, msg := range queue {
-			if msg.Tool != superviseTool || !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() || msg.Withdrawn {
-				next = append(next, msg)
-				continue
-			}
-			signals, ok := decodeDigestSignals(msg.Signals)
-			if !ok {
-				if to != target && s.legacySupervisionAllStaleFor(ctx, cfg, to, msg.Text) {
-					continue
-				}
-				next = append(next, msg)
-				continue
-			}
-			var kept []superviseSignal
-			for _, g := range signals {
-				n, changed := normalize(g)
-				if changed && n.Kind == sigReview {
-					retargetedReview[n.Todo] = true
-				}
-				dest := s.digestTarget(ctx, cfg, n)
-				if matchesTodo(g.Todo, to, g) && to != target && (n.To == target || (oldID != "" && to == oldID) || (dest != "" && dest != to)) {
-					moved = mergeSignals(moved, []superviseSignal{n})
-				} else {
-					kept = append(kept, n)
-				}
-			}
-			if len(kept) > 0 {
-				msg.Signals = encodeDigestSignals(kept)
-				next = append(next, msg)
-			}
-		}
-		if len(next) == 0 {
-			delete(state.Queue, to)
-			emptied = append(emptied, to)
-		} else {
-			state.Queue[to] = next
-		}
+		return todo
+	})
+	for _, m := range moved.Moves {
+		fresh = append(fresh, supervisequeue.Signal{Todo: m.Todo, Kind: supervisequeue.SigAsk, To: target, Machine: m.Ix.MachineID,
+			Session: m.Ix.SessionID, Key: m.Ix.ID + "@0", At: now})
 	}
 	// The pending outbox is authoritative over older queued stretches. One checkpoint retires the old
 	// destination and admits the new one; an idle new supervisor need not wait for the old one's turn.
-	pending := mergeSignals(moved, fresh)
-	for _, src := range []map[string]superviseSignal{state.SupervisePending, b.pending} {
-		for _, g := range src {
-			n, changed := normalize(g)
-			if changed {
-				retargeted = append(retargeted, n)
-				if n.Kind == sigReview {
-					retargetedReview[n.Todo] = true
-				}
+	b.mu.Lock()
+	b.init()
+	moves, err := s.relays.ReassignSignals(ctx, fresh, b.pending, plan, normalize,
+		func(to string, g, n supervisequeue.Signal) bool {
+			if g.IsStop() && n.Generation.After(g.Generation) {
+				return true
 			}
-			pending = mergeSignals(pending, []superviseSignal{n})
-		}
-	}
-	state.SupervisePending = map[string]superviseSignal{}
-	for _, g := range pending {
-		state.SupervisePending[g.id()] = g
-	}
-	committed, err := s.commitRelayLocked(ctx, state)
+			dest := s.digestTarget(ctx, cfg, n)
+			return matchesTodo(g.Todo, to, g) && to != target && (n.To == target || (oldID != "" && to == oldID) || (dest != "" && dest != to))
+		},
+		func(to string, msg relay.Message) bool {
+			return to != target && s.legacySupervisionAllStaleFor(ctx, cfg, to, msg.Text)
+		})
 	if err != nil {
-		s.fleet.mu.Lock()
-		for id, snap := range previous {
-			if p := s.fleet.interactions[id]; p != nil && p.route == snap.ptr && p.ix.CreatedAt.Equal(snap.createdAt) && p.route.at() == target {
-				*p.route = snap.route
-			}
-		}
-		s.fleet.mu.Unlock()
+		s.fleet.cards.UndoTransfer(moved)
+		b.mu.Unlock()
 		return fmt.Errorf("supervisor saved; pending card checkpoint failed: retry the transfer: %w", err)
 	}
-	b.pending = maps.Clone(committed.SupervisePending)
-	for _, to := range emptied {
-		if len(r.st.Queue[to]) == 0 {
-			r.clearRetryLocked(to)
+	b.pending = moves.Pending
+	err = s.updateDedupLocked(ctx, dedupChange{}, func(next map[string]superviseFingerprint) {
+		supervisequeue.AdvanceAssignments(next, plan, readFingerprint, stampStop)
+	})
+	for todo := range plan {
+		if _, moved := plan.Moved(todo, history[supervisequeue.AssignmentSlot(todo)].At); moved {
+			delete(b.sent, supervisequeue.Signal{Todo: todo, Kind: supervisequeue.SigAllStopped}.ID())
 		}
 	}
-	for _, g := range moved {
-		delete(b.sent, g.id())
-	}
-	for _, g := range retargeted {
-		delete(b.sent, g.id())
-	}
-	for _, g := range fresh {
-		delete(b.sent, g.id())
+	for _, g := range slices.Concat(moves.Moved, moves.Changed, fresh) {
+		if !g.IsStop() {
+			delete(b.sent, g.ID())
+		}
 	}
 	s.scheduleDigestLocked(now)
-	locked = false
-	r.mu.Unlock()
 	b.mu.Unlock()
-	for tid := range retargetedReview {
-		s.retargetTurnSignalRecipient(ctx, tid, target)
+	reviews := map[string]bool{}
+	for _, g := range slices.Concat(moves.Queued, moves.Changed) {
+		if g.Kind == supervisequeue.SigReview && !reviews[g.Todo] {
+			reviews[g.Todo] = true
+			s.tasks.turns.Retarget(ctx, g.Todo, target)
+		}
 	}
-	return nil
+	return err
 }
 
 // currentSupervisorSignal uses the same persisted ordinary recipient at admission, dispatch and queue recheck.
 // Ask rungs and owner escalations retain their distinct state. It also repairs a supervisor-write/queue-checkpoint crash.
-func (s *Service) currentSupervisorSignal(g superviseSignal) superviseSignal {
-	if g.matterWake() || g.Kind == sigAgentSendReplies || g.TaskResultID != "" || g.Kind == sigLeaderStuck || g.Kind == sigLeaderDown || (g.Kind == sigDecide && g.Unreachable && g.Recipient != "") {
+func (s *Service) currentSupervisorSignal(g supervisequeue.Signal) supervisequeue.Signal {
+	if g.MatterWake() || g.Kind == supervisequeue.SigAgentSendReplies || g.TaskResultID != "" || g.Kind == supervisequeue.SigLeaderStuck || g.Kind == leaderdown.Kind || (g.Kind == supervisequeue.SigDecide && g.Unreachable && g.Recipient != "") {
 		return g // a send already bound to a conversation keeps its destination
 	}
-	if g.Kind != sigAsk {
-		if t, ok := s.todoNow(g.Todo); ok && t.Supervision.assigned() && g.Kind != sigEscalated && g.Kind != sigStuckEscalated {
+	if g.Kind != supervisequeue.SigAsk {
+		if t, ok := s.todoNow(g.Todo); ok && t.Supervision.Assigned() && g.Kind != supervisequeue.SigEscalated && g.Kind != supervisequeue.SigStuckEscalated {
 			to := t.Supervision.Supervisor
-			if g.todoV2Wake() && s.agentSupervised(t) {
+			if (g.TodoV2Wake() || g.IsStop()) && s.agentSupervised(t) {
 				to = "" // the worker signal goes through leaderRoute to the assigned Agent session
 			}
 			if g.To != to {
-				g.batchTo, g.batchUntil = "", time.Time{}
+				g.BatchTo, g.BatchUntil = "", time.Time{}
 			}
 			g.To = to
 		}
 		return g
 	}
 	id, step, _ := strings.Cut(g.Key, "@")
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	if p := s.fleet.interactions[id]; p != nil && !p.claimed && !p.told && p.route != nil &&
-		p.route.todo == g.Todo && p.route.step == 0 && !p.route.delivered {
-		g.To = p.route.at()
-		g.batchTo, g.batchUntil = "", time.Time{}
-	} else if s.fleet.interactions[id] == nil && step == "0" {
-		if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.assigned() {
+	to, ok, gone := s.fleet.cards.SignalFor(id, g.Todo)
+	if ok {
+		g.To = to
+		g.BatchTo, g.BatchUntil = "", time.Time{}
+	} else if gone && step == "0" {
+		if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.Assigned() {
 			g.To = t.Supervision.Supervisor
 		}
 	}
 	return g
 }
-func (s *Service) askRelayDelivered(to string, msg relayMsg) {
-	signals, _ := decodeDigestSignals(msg.Signals)
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
+func (s *Service) askRelayDelivered(to string, msg relay.Message) {
+	signals, _ := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
 	for _, g := range signals {
-		if g.Kind != sigAsk {
+		if g.Kind != supervisequeue.SigAsk {
 			continue
 		}
-		for _, p := range s.fleet.interactions {
-			if r := p.route; r != nil && r.todo == g.Todo && r.at() == to && (len(g.Cards) == 0 || slices.ContainsFunc(g.Cards, func(card prompts.SuperviseAsk) bool { return card.ID == p.ix.ID })) {
-				r.delivered = true
-			}
+		ids := make([]string, len(g.Cards))
+		for i, card := range g.Cards {
+			ids[i] = card.ID
 		}
+		s.fleet.cards.NoteAsksDelivered(g.Todo, to, ids)
 	}
 }
 
 // A restored card already represented by a durable queued ask must not create a second notification while that
 // queue is being retargeted. The structured ask is rendered from the current held cards at the last boundary.
-func (s *Service) askAlreadyQueued(todo, to string) bool {
-	r := &s.relays
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return false
+func (s *Service) askAlreadyQueued(todo, to string) (queued bool) {
+	v, _ := s.relays.ReadSignals(context.Background())
+	for msg, list := range v.Digests() {
+		queued = queued || msg.TriedAt.IsZero() && !msg.Withdrawn && slices.ContainsFunc(list, func(g supervisequeue.Signal) bool {
+			return g.Todo == todo && g.Kind == supervisequeue.SigAsk && s.currentSupervisorSignal(g).To == to
+		})
 	}
-	for _, queue := range r.st.Queue {
-		for _, msg := range queue {
-			if msg.Tool != superviseTool || !msg.TriedAt.IsZero() || msg.Withdrawn {
-				continue
-			}
-			list, _ := decodeDigestSignals(msg.Signals)
-			for _, g := range list {
-				if g.Todo == todo && g.Kind == sigAsk && s.currentSupervisorSignal(g).To == to {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return queued
 }

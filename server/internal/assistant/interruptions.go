@@ -3,9 +3,10 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"maps"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -57,7 +59,7 @@ const (
 
 // interruptCause is the cause of a cut-off turn by its error text (silent: the turn had no output at all).
 func interruptCause(errText string, silent bool) string {
-	return taskapp.InterruptCause(turnErrorCode(errText), silent)
+	return taskapp.InterruptCause(models.TurnErrorCode(errText), silent)
 }
 
 // receiptBatch is what a batch's head says of the whole batch.
@@ -138,7 +140,7 @@ func (s *Service) appendInterrupted(ctx context.Context, t Todo, run SessionRef,
 	if head, ok := s.interruptHead(ctx, t.Origin, body.Cause, now); ok {
 		body.Group = head.ID
 	}
-	item, err := s.appendFeed(ctx, t.Origin, feedReceipt, t.ID, body)
+	item, err := s.appendFeedAt(ctx, t.Origin, feedReceipt, t.ID, body, time.Now())
 	if err != nil {
 		s.logf("task %s: receipt: %v", t.ID, err)
 		return
@@ -155,10 +157,10 @@ func (s *Service) appendInterrupted(ctx context.Context, t Todo, run SessionRef,
 
 // interruptHead is the head of the batch an interruption with cause in conv at now joins: the latest receipt there
 // with that cause that heads a batch (names none) and began at most interruptBatchWindow before now.
-func (s *Service) interruptHead(ctx context.Context, conv, cause string, now time.Time) (FeedItem, bool) {
+func (s *Service) interruptHead(ctx context.Context, conv, cause string, now time.Time) (assistantwire.FeedItem, bool) {
 	items, err := s.rawFeed(ctx, conv, now.Add(-interruptBatchWindow))
 	if err != nil {
-		return FeedItem{}, false
+		return assistantwire.FeedItem{}, false
 	}
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
@@ -168,11 +170,11 @@ func (s *Service) interruptHead(ctx context.Context, conv, cause string, now tim
 		}
 		return it, true
 	}
-	return FeedItem{}, false
+	return assistantwire.FeedItem{}, false
 }
 
 // interruptedBody is item's receipt body when it is an interrupted receipt.
-func interruptedBody(it FeedItem) (receiptBody, bool) {
+func interruptedBody(it assistantwire.FeedItem) (receiptBody, bool) {
 	if it.Kind != feedReceipt {
 		return receiptBody{}, false
 	}
@@ -186,7 +188,7 @@ func interruptedBody(it FeedItem) (receiptBody, bool) {
 // resolveInterruptions writes into the interrupted receipts among items how each was dealt with (resolution) and, on
 // each batch's head, the batch. A member whose head is not among items brings the head along (its body changed), so
 // a page read after the head still updates it. The page's other receipts tell what went on after an interruption.
-func (s *Service) resolveInterruptions(ctx context.Context, conversation string, items []FeedItem) []FeedItem {
+func (s *Service) resolveInterruptions(ctx context.Context, conversation string, items []assistantwire.FeedItem) []assistantwire.FeedItem {
 	have := map[string]int{}
 	var earliest time.Time
 	found := false
@@ -233,7 +235,7 @@ func (s *Service) resolveInterruptions(ctx context.Context, conversation string,
 			items[i].Body = body
 		}
 	}
-	taskapp.SortFeedItemsStable(items, func(it FeedItem) time.Time { return it.At }, func(it FeedItem) string { return it.ID })
+	taskapp.SortFeedItemsStable(items, func(it assistantwire.FeedItem) time.Time { return it.At }, func(it assistantwire.FeedItem) string { return it.ID })
 	s.interrupts.follow(conversation, from)
 	return items
 }
@@ -243,8 +245,8 @@ const interruptReadPages = 20
 
 // feedFrom is conversation conv's feed from at on, page after page (one page is feedPage items): the receipts that
 // show a task went on after it was cut off can come long after it in a busy chat. At most interruptReadPages pages.
-func (s *Service) feedFrom(ctx context.Context, conv string, at time.Time) ([]FeedItem, error) {
-	var out []FeedItem
+func (s *Service) feedFrom(ctx context.Context, conv string, at time.Time) ([]assistantwire.FeedItem, error) {
+	var out []assistantwire.FeedItem
 	since := at.Add(-time.Microsecond)
 	for range interruptReadPages {
 		page, err := s.rawFeed(ctx, conv, since)
@@ -261,13 +263,13 @@ func (s *Service) feedFrom(ctx context.Context, conv string, at time.Time) ([]Fe
 }
 
 // mergeFeedByID is a with b's items it lacks, by id.
-func mergeFeedByID(a, b []FeedItem) []FeedItem {
-	return taskapp.MergeUniqueByID(a, b, func(it FeedItem) string { return it.ID })
+func mergeFeedByID(a, b []assistantwire.FeedItem) []assistantwire.FeedItem {
+	return taskapp.MergeUniqueByID(a, b, func(it assistantwire.FeedItem) string { return it.ID })
 }
 
 // deriveInterruptions is the new body of every interrupted receipt among items, by id: resolution on all, batch on
 // the heads of batches with more than one receipt. items are one conversation's, in any order.
-func (s *Service) deriveInterruptions(items []FeedItem) map[string]json.RawMessage {
+func (s *Service) deriveInterruptions(items []assistantwire.FeedItem) map[string]json.RawMessage {
 	loaded := s.todosLoaded()
 	return taskapp.DeriveInterruptions(
 		len(items),
@@ -283,7 +285,7 @@ func (s *Service) deriveInterruptions(items []FeedItem) map[string]json.RawMessa
 // receiptResolution is how the task of interrupted receipt it was dealt with since; pending while it was not. wentOn:
 // a later receipt of the same task exists (its agent went on after the interruption). Without the todos read, every
 // one is pending.
-func (s *Service) receiptResolution(it FeedItem, loaded, wentOn bool) string {
+func (s *Service) receiptResolution(it assistantwire.FeedItem, loaded, wentOn bool) string {
 	if !loaded || it.Ref == "" {
 		return resolutionPending
 	}
@@ -302,7 +304,7 @@ func (s *Service) receiptResolution(it FeedItem, loaded, wentOn bool) string {
 	s.tasks.mu.Lock()
 	working := s.tasks.working[t.ID]
 	s.tasks.mu.Unlock()
-	accepted := t.DoneBy == db.DoneByReview || t.Supervision != nil && t.Supervision.state(t) == reviewAccepted
+	accepted := t.DoneBy == db.DoneByReview || t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewAccepted
 	return taskapp.ReceiptResolution(true, true, true, t.Cancelled(), t.Cancelled() && s.rerouted(t, at),
 		t.DoneAt != nil, accepted, newLinked, wentOn, working.After(at))
 }
@@ -310,18 +312,13 @@ func (s *Service) receiptResolution(it FeedItem, loaded, wentOn bool) string {
 // rerouted: cancelled task t was dispatched again after at, as a new task with the same title from the same
 // conversation (the old one cancelled, a new one started).
 func (s *Service) rerouted(t Todo, at time.Time) bool {
-	title := strings.TrimSpace(t.Title)
-	if title == "" || t.Origin == "" {
-		return false
-	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, o := range s.todos.todos {
-		if o.ID != t.ID && o.Origin == t.Origin && strings.TrimSpace(o.Title) == title && o.CreatedAt.After(at) {
-			return true
-		}
-	}
-	return false
+	return s.todos.rerouted(t, at)
+}
+
+func (b *todoBook) rerouted(t Todo, at time.Time) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.Rerouted(b.todos, t, at)
 }
 
 // interruptsSoon has the followed interrupted receipts looked at again shortly: a task changed (cancelled, closed,
@@ -395,29 +392,42 @@ func (s *Service) refreshInterruptions(ctx context.Context) {
 func feedOf(s *Service) *feed.Component {
 	return assembly.NewFeed(s, assembly.FeedPorts{
 		ConversationMachine:        s.conversationMachine,
-		ConversationSpace:          s.conversationSpace,
+		ConversationSpace:          s.feedConversationSpace,
 		EnsureTodosLoaded:          s.ensureTodosLoaded,
 		ExtensionHides:             s.extensionHides,
 		ExtensionHidesConversation: s.extensionHidesConversation,
 		InteractionStore:           s.feedInteractionStore,
-		IsAssistantRow:             s.isAssistantRow,
-		IsLogicalOfflineRow: func(row proto.Session) bool {
-			return s.logicalHistory().IsLogicalOfflineRow(row)
+		AssistantRow: func(c proto.Session) (bool, bool) {
+			if !s.isAssistantRow(c) {
+				return false, false
+			}
+			return true, s.logicalHistory().IsLogicalOfflineRow(c)
 		},
-		KeptFeed:   s.feedKept,
+		KeptFeed: func(conversation string, w feed.Window) ([]assistantwire.FeedItem, map[string]bool) {
+			return s.tasks.memory.Window(&s.tasks.planBook, conversation, w)
+		},
 		LaterTodos: s.feedLaterTodos,
-		LogicalRowSpace: func(ctx context.Context, row proto.Session) (string, bool) {
-			return s.logicalHistory().LogicalRowSpace(ctx, row)
+		LogicalRowSpace: func(ctx context.Context, row proto.Session) (string, bool, bool) {
+			if !s.logicalHistory().IsLogicalOfflineRow(row) {
+				return "", false, false
+			}
+			space, known := s.logicalHistory().LogicalRowSpace(ctx, row)
+			return space, known, true
 		},
 		MachineAllowed: func(ctx context.Context, machine string, id string) bool {
 			return s.spaceMachineAllowed(ctx, s.settings(ctx), machine, id)
 		},
-		NotedSpaces:         s.notedSpaces,
 		PendingInteractions: s.pendingInteractions,
-		RoutineSessions:     s.feedRoutineSessions,
-		SessionTodos:        s.feedSessionTodos,
-		Shown:               s.feedShown,
-		Todo:                s.feedTodo,
+		PresentItem: func(ctx context.Context, it assistantwire.FeedItem) assistantwire.FeedItem {
+			return s.presentFeedItem(ctx, it, nil)
+		},
+		CardDoneAt: s.inboxCardDoneAt,
+		ArchivedFeed: func(ctx context.Context, conversation string, items []assistantwire.FeedItem) []assistantwire.FeedItem {
+			return s.logicalHistory().FilterArchivedFeed(ctx, conversation, items)
+		},
+		RoutineSessions: s.feedRoutineSessions,
+		SessionTodos:    s.feedSessionTodos,
+		Todo:            s.feedTodo,
 		TodosHidden: func(ctx context.Context, ids []string) map[string]bool {
 			return s.todosHidden(ctx, ids, nil)
 		},
@@ -450,7 +460,7 @@ func (s *Service) feedClearWindow(ctx context.Context, conversation string, befo
 
 // pagedFeed is a page of the conversation's feed (feed.Component.Page) in the clear window tasks.go's route puts in
 // ctx (feedClearWindowKey), else up to now.
-func (s *Service) pagedFeed(ctx context.Context, conversation string, since time.Time, cursor string) ([]FeedItem, string, error) {
+func (s *Service) pagedFeed(ctx context.Context, conversation string, since time.Time, cursor string) ([]assistantwire.FeedItem, string, error) {
 	window, ok := ctx.Value(feedClearWindowKey{}).(feedClearWindow)
 	if !ok {
 		window.now = decisionNow()
@@ -460,24 +470,35 @@ func (s *Service) pagedFeed(ctx context.Context, conversation string, since time
 
 // openFeed is page with the cards from before its window that still ask something of the owner
 // (feed.Component.OpenFeed; tasks.go).
-func (s *Service) openFeed(ctx context.Context, conversation string, before time.Time, floor *time.Time, page []FeedItem) ([]FeedItem, error) {
+func (s *Service) openFeed(ctx context.Context, conversation string, before time.Time, floor *time.Time, page []assistantwire.FeedItem) ([]assistantwire.FeedItem, error) {
 	return feedOf(s).OpenFeed(ctx, conversation, before, floor, page)
 }
 
 // shownFeed is items as the apps read them: task notices and plan snapshots worked out, message cards settled and
 // filed, archived cards left out.
-func (s *Service) shownFeed(ctx context.Context, conversation string, items []FeedItem) []FeedItem {
-	for i, item := range items {
-		items[i] = s.presentFeedItem(ctx, readTaskNotice(item), nil)
-	}
+func (s *Service) shownFeed(ctx context.Context, conversation string, items []assistantwire.FeedItem) []assistantwire.FeedItem {
+	items = feed.PresentItems(ctx, items, func(ctx context.Context, it assistantwire.FeedItem) assistantwire.FeedItem {
+		return s.presentFeedItem(ctx, it, nil)
+	})
 	s.settleCards(ctx, items)
 	s.fileCards(ctx, items)
 	return s.logicalHistory().FilterArchivedFeed(ctx, conversation, items)
 }
 
+// feedConversationSpace answers the feed's space question: notedOnly is the early visibility check, which reads
+// only the note (and reports known=false when none), while the full form resolves the conversation through its
+// note, task leader and deletion record.
+func (s *Service) feedConversationSpace(ctx context.Context, id string, notedOnly bool) (string, bool) {
+	if notedOnly {
+		space, ok := s.notedSpaces(ctx, []string{id})[id]
+		return space, ok
+	}
+	return s.conversationSpace(ctx, id)
+}
+
 // extensionFeed is what of a feed's items and of the plans they name an extension's token is shown
 // (feed.ExtensionFeed), the plans as tasks.go keeps them.
-func (s *Service) extensionFeed(ctx context.Context, items []FeedItem, plans map[string]*TaskPlan) ([]FeedItem, map[string]*TaskPlan, func(TaskCard) bool) {
+func (s *Service) extensionFeed(ctx context.Context, items []assistantwire.FeedItem, plans map[string]*TaskPlan) ([]assistantwire.FeedItem, map[string]*TaskPlan, func(TaskCard) bool) {
 	return feed.ExtensionFeed(feedOf(s), ctx, items, plans, planScope, s.todosSaid)
 }
 
@@ -517,28 +538,10 @@ func (s *Service) feedInteractionStore(machine string) (feed.InteractionStore, s
 	if st == nil {
 		return nil, machine
 	}
-	if m, ok := s.fleetMachine(machine); ok {
+	if m, ok := s.fleetMachineByID(machine, false); ok {
 		machine = m.ID
 	}
-	return st, machine
-}
-
-func (s *Service) feedKept(conversation string, keep func(it FeedItem, planAt *time.Time, planOpen bool) bool) []FeedItem {
-	var items []FeedItem
-	s.tasks.mu.Lock()
-	for _, it := range s.tasks.feed[conversation] {
-		var at *time.Time
-		open := false
-		if p := s.tasks.plans[it.Ref]; p != nil {
-			updated := p.UpdatedAt
-			at, open = &updated, p.State == planOpen
-		}
-		if keep(it, at, open) {
-			items = append(items, it)
-		}
-	}
-	s.tasks.mu.Unlock()
-	return items
+	return feed.WithoutWords(st, s.outgoing), machine
 }
 
 func (s *Service) feedLaterTodos(ctx context.Context) (map[string]string, bool) {
@@ -571,29 +574,13 @@ func (s *Service) feedRoutineSessions(ctx context.Context) (map[string]string, b
 }
 
 func (s *Service) feedSessionTodos(want map[[2]string]bool) map[[2]string][]string {
-	held := map[[2]string][]string{}
-	s.todos.mu.RLock()
-	for id, t := range s.todos.todos {
-		for _, a := range t.Agents {
-			ref := [2]string{a.MachineID, a.SessionID}
-			if want[ref] {
-				held[ref] = append(held[ref], id)
-			}
-		}
-	}
-	s.todos.mu.RUnlock()
-	return held
+	return s.todos.feedSessionTodos(want)
 }
 
-// feedShown presents a page of a paged or open-feed read. Those reads cover a clipped window or a clear floor, so the
-// inbox's send and filing facts are projected onto the response only: a read of old, cleared data must not repair
-// stored rows. Full and raw reads keep shownFeed's durable reconciliation.
-func (s *Service) feedShown(ctx context.Context, conversation string, items []FeedItem) []FeedItem {
-	for i, item := range items {
-		items[i] = s.presentFeedItem(ctx, readTaskNotice(item), nil)
-	}
-	items = feed.PresentMessageCards(ctx, items, s.inboxCardDoneAt)
-	return s.logicalHistory().FilterArchivedFeed(ctx, conversation, items)
+func (b *todoBook) feedSessionTodos(want map[[2]string]bool) map[[2]string][]string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.FeedSessionTodos(b.todos, want)
 }
 
 func (s *Service) feedTodo(id string) (kept, open bool) {
@@ -602,9 +589,13 @@ func (s *Service) feedTodo(id string) (kept, open bool) {
 }
 
 func (s *Service) todosSaid(texts []string) [][]string {
-	s.todos.mu.RLock()
-	titles := taskview.TitlesOf(s.todos.todos, func(t *Todo) string { return t.Title })
-	s.todos.mu.RUnlock()
+	titles := s.todos.todoTitles()
 	s.todos.deleted.Unnamed(titles)
 	return taskview.Said(texts, maps.All(titles))
+}
+
+func (b *todoBook) todoTitles() map[string]string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.TodoTitles(b.todos)
 }

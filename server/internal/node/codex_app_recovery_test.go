@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,9 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,14 +41,14 @@ func codexAppRecoveryNode(t *testing.T, listed bool, extraLines ...string) (*Nod
 			t.Fatal(err)
 		}
 	}
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess {
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process {
 		// Unrelated CLI / assistant app-servers (real live PID holding no rollout) must not block idle App thread recovery.
-		return []codexProcess{{pid: os.Getpid(), home: filepath.Join(home, ".other-codex"), endpoint: "stdio://"}}
-	}
-	n.codices.checked = func() ([]codexProcess, bool) { return n.codices.scan(), true }
-	n.configureCodex(proto.CodexConfig{})
-	n.discoverCodex()
+		return []codexdiscovery.Process{{PID: os.Getpid(), Home: filepath.Join(home, ".other-codex"), Endpoint: "stdio://"}}
+	})
+
+	n.codexPool.Configure(proto.CodexConfig{})
+	n.codexPool.Discover()
 	return n, f, cwd, path
 }
 
@@ -86,7 +91,7 @@ func TestCodexAppIdleUnownedOffersContinueTakeoverAndResume(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
+			n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
 			plan, err := n.prepareCodexTakeover(context.Background(), startThread)
 			if err != nil {
 				t.Fatal(err)
@@ -104,7 +109,7 @@ func TestCodexAppIdleUnownedOffersContinueTakeoverAndResume(t *testing.T) {
 
 			// 2. Take over requires explicit confirmation that the App will no longer own the chat.
 			var sharedCalls int
-			n.takeovers.shared = func(context.Context, codexSource) ([]string, error) {
+			n.takeovers.shared = func(context.Context, codexdaemon.Source) ([]string, error) {
 				sharedCalls++
 				return []string{"codex", "--remote", "unix:///shared/socket"}, nil
 			}
@@ -121,7 +126,7 @@ func TestCodexAppIdleUnownedOffersContinueTakeoverAndResume(t *testing.T) {
 			f.setScreen("w1:p2", cxReady)
 			f.after(func(c herdrCall) {
 				if c.Method == "pane.send_input" && strings.Contains(str(c.Params["text"]), "codex-start") {
-					takeoverTestOwner(n)
+					takeoverTestOwner(t, n)
 				}
 			})
 			session, err := n.commitCodexTakeover(context.Background(), startThread, plan.Token, true)
@@ -142,11 +147,11 @@ func TestCodexAppRecoveryRefusesResumeWhenAppRunningOrLiveWriter(t *testing.T) {
 	t.Run("app running without legacy bus offers continue only", func(t *testing.T) {
 		n, f, cwd, _ := codexAppRecoveryNode(t, true)
 		codexHome := filepath.Join(n.home, ".codex")
-		n.codices.scan = func() []codexProcess {
-			return []codexProcess{{pid: 5150, home: codexHome, endpoint: "stdio://", desktop: true}}
-		}
-		n.codices.checked = func() ([]codexProcess, bool) { return n.codices.scan(), true }
-		n.discoverCodex()
+		setProcesses(n, func() []codexdiscovery.Process {
+			return []codexdiscovery.Process{{PID: 5150, Home: codexHome, Endpoint: "stdio://", Desktop: true}}
+		})
+
+		n.codexPool.Discover()
 
 		row := byID(listSessions(t, n))[startThread]
 		if row.Capabilities == nil || row.Capabilities.Send || row.Capabilities.Terminal {
@@ -160,7 +165,7 @@ func TestCodexAppRecoveryRefusesResumeWhenAppRunningOrLiveWriter(t *testing.T) {
 		}
 
 		// Continue in a new session still prepares safely.
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
+		n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
 		plan, err := n.prepareCodexTakeover(context.Background(), startThread)
 		if err != nil {
 			t.Fatal(err)
@@ -182,8 +187,8 @@ func TestCodexAppRecoveryRefusesResumeWhenAppRunningOrLiveWriter(t *testing.T) {
 	t.Run("app starts between prepare and commit", func(t *testing.T) {
 		n, f, _, _ := codexAppRecoveryNode(t, false)
 		codexHome := filepath.Join(n.home, ".codex")
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-		n.takeovers.shared = func(context.Context, codexSource) ([]string, error) {
+		n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
+		n.takeovers.shared = func(context.Context, codexdaemon.Source) ([]string, error) {
 			t.Fatal("shared daemon should not start when App is already running")
 			return nil, nil
 		}
@@ -192,10 +197,10 @@ func TestCodexAppRecoveryRefusesResumeWhenAppRunningOrLiveWriter(t *testing.T) {
 		if err != nil || !plan.CanResume {
 			t.Fatalf("prepare = %+v err=%v", plan, err)
 		}
-		n.codices.scan = func() []codexProcess {
-			return []codexProcess{{pid: 6060, home: codexHome, desktop: true}}
-		}
-		n.codices.checked = func() ([]codexProcess, bool) { return n.codices.scan(), true }
+		setProcesses(n, func() []codexdiscovery.Process {
+			return []codexdiscovery.Process{{PID: 6060, Home: codexHome, Desktop: true}}
+		})
+
 		if _, err := n.commitCodexTakeover(context.Background(), startThread, plan.Token, true); refusalCode(err) != "codex_takeover_app_running" {
 			t.Fatalf("TOCTOU App start was not refused: %v", err)
 		}
@@ -213,11 +218,11 @@ func TestCodexAppRecoveryRefusesResumeWhenAppRunningOrLiveWriter(t *testing.T) {
 			[]byte(`{"projectless-thread-ids":["`+startThread+`"]}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		n.codices = newCodexRegistry()
-		n.codices.scan = func() []codexProcess { return nil }
-		n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-		n.configureCodex(proto.CodexConfig{LegacyHome: busHome, Homes: []string{busHome}})
-		n.discoverCodex()
+		resetCodexPool(n)
+		setProcesses(n, func() []codexdiscovery.Process { return nil })
+		setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+		n.codexPool.Configure(proto.CodexConfig{LegacyHome: busHome, Homes: []string{busHome}})
+		n.codexPool.Discover()
 
 		row := byID(listSessions(t, n))[startThread]
 		if row.Capabilities == nil || !row.Capabilities.Send || row.Capabilities.Terminal || row.Capabilities.Takeover != nil {
@@ -242,8 +247,8 @@ func TestCodexAppRecoveryRefusesResumeWhenAppRunningOrLiveWriter(t *testing.T) {
 	t.Run("incomplete process scan fails closed", func(t *testing.T) {
 		n, _, _, _ := codexAppRecoveryNode(t, false)
 		listSessions(t, n)
-		n.codices.checked = func() ([]codexProcess, bool) { return nil, false }
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
+		setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, false })
+		n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
 		plan, err := n.prepareCodexTakeover(context.Background(), startThread)
 		if err != nil {
 			t.Fatal(err)
@@ -259,12 +264,10 @@ func TestCodexAppRecoveryRefusesResumeWhenAppRunningOrLiveWriter(t *testing.T) {
 	t.Run("multiple app-server owners stay strictly view-only", func(t *testing.T) {
 		n, _, _, _ := codexAppRecoveryNode(t, false)
 		codexHome := canonicalCodexHome(filepath.Join(n.home, ".codex"), n.home)
-		n.codices.mu.Lock()
-		n.codices.remotes["r1"] = &codexRemote{n: n, ready: true, spec: proto.CodexServer{ID: "r1", Home: codexHome},
-			threads: map[string]remoteThread{startThread: {id: startThread, publicID: startThread}}}
-		n.codices.remotes["r2"] = &codexRemote{n: n, ready: true, spec: proto.CodexServer{ID: "r2", Home: codexHome},
-			threads: map[string]remoteThread{startThread: {id: startThread, publicID: startThread}}}
-		n.codices.mu.Unlock()
+
+		fixtureOwner(t, n, codexHome, "r1", startThread, false)
+		fixtureOwner(t, n, codexHome, "r2", startThread, false)
+
 		row := byID(listSessions(t, n))[startThread]
 		if row.Capabilities.Send || row.Capabilities.Terminal || row.Capabilities.Takeover != nil {
 			t.Fatalf("ambiguous app-server owners must stay view-only: %+v", row.Capabilities)
@@ -284,7 +287,7 @@ func TestCodexAppRecoveryEncryptedContextFallsBackToContinue(t *testing.T) {
 		if want := i18n.T(i18n.Default, codexDesktopContinueOnlyKey); row.ReadOnlyReason != want {
 			t.Fatalf("read_only_reason = %q, want %q", row.ReadOnlyReason, want)
 		}
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
+		n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
 		plan, err := n.prepareCodexTakeover(context.Background(), startThread)
 		if err != nil {
 			t.Fatal(err)
@@ -306,8 +309,8 @@ func TestCodexAppRecoveryEncryptedContextFallsBackToContinue(t *testing.T) {
 		listSessions(t, n)
 		resumeFile(f, cwd)
 		f.setScreen("w1:p2", cxReady)
-		n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, nil }
-		n.takeovers.shared = func(context.Context, codexSource) ([]string, error) {
+		n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return nil, nil }
+		n.takeovers.shared = func(context.Context, codexdaemon.Source) ([]string, error) {
 			return []string{"codex", "--remote", "unix:///shared/socket"}, nil
 		}
 		f.after(func(c herdrCall) {
@@ -345,7 +348,7 @@ func TestCodexAppAutomaticResumeProvenanceAndConsumption(t *testing.T) {
 	if file := got(); !strings.Contains(strings.Join(file.Argv, " "), "resume "+startThread) || file.Prompt != "Un-draft the MR" {
 		t.Fatalf("unexpected start file: %+v", file)
 	}
-	if state, ok := n.state.get(startThread); !ok || state.StopCause != proto.StopUnknown {
+	if state, ok := recordtest.Get(n.state, startThread); !ok || state.StopCause != proto.StopUnknown {
 		t.Fatalf("state after successful resume: present=%t, stop cause=%s", ok, state.StopCause)
 	}
 	// The saved unknown stop survives the pane's exit and supersedes the completed rollout.
@@ -360,7 +363,7 @@ func TestCodexAppAutomaticResumeProvenanceAndConsumption(t *testing.T) {
 	if row.Capabilities.StopCause == proto.StopTaskCompleted {
 		t.Fatal("listing restored task_completed from the rollout after resume")
 	}
-	n.state.stopped(startThread, proto.StopUser)
+	n.state.Stopped(startThread, proto.StopUser)
 	if _, err := request(t, n, "session.start", map[string]any{
 		"resume_session_id": startThread, "prompt": "After user stop", "resume_automatic": true,
 	}); refusalCode(err) != "resume_not_allowed" {
@@ -385,7 +388,7 @@ func TestCodexAppAutomaticResumeSettlesAfterConsumingSavedStop(t *testing.T) {
 		name      string
 		savedStop bool
 	}{
-		// Consuming the old cause lets uncertainResumes hold the retry until the start is observed or resumeSettle expires.
+		// Consuming the old cause lets uncertainResumes hold the retry until the start is observed or sessionexec.ResumeSettle expires.
 		{name: "saved stop", savedStop: true},
 		// After CreateSpace returns an uncertain error, resumeCodexThread records an unknown stop cause that takes precedence over the rollout.
 		{name: "derived from rollout"},
@@ -402,10 +405,10 @@ func TestCodexAppAutomaticResumeSettlesAfterConsumingSavedStop(t *testing.T) {
 			cwd := t.TempDir()
 			thread := newUUID()
 			path := writeCodexAppFinishedRollout(t, n.codexHome(), thread, cwd, 4*time.Hour)
-			n.registerCodex(n.codexHome(), thread, path)
+			n.codexPool.Register(n.codexHome(), thread, path)
 			if tc.savedStop {
-				n.state.put(thread, sessionState{Cwd: cwd, Launcher: "codex", StopCause: proto.StopTaskCompleted})
-			} else if _, ok := n.state.get(thread); ok {
+				recordtest.Put(n.state, thread, recordtest.Row{Cwd: cwd, Launcher: "codex", StopCause: proto.StopTaskCompleted})
+			} else if _, ok := recordtest.Get(n.state, thread); ok {
 				t.Fatal("rollout thread already has saved state before resume")
 			}
 			if cause := n.effectiveStopCause(thread); cause != proto.StopTaskCompleted {
@@ -414,7 +417,7 @@ func TestCodexAppAutomaticResumeSettlesAfterConsumingSavedStop(t *testing.T) {
 
 			resume := map[string]any{"resume_session_id": thread, "resume_automatic": true, "prompt": "Continue the task"}
 			_, err := request(t, n, "session.start", resume)
-			if err == nil || !strings.Contains(err.Error(), h.startErr.Error()) || startFailedForSure(err) || h.workspaceAttempts != 1 {
+			if err == nil || !strings.Contains(err.Error(), h.startErr.Error()) || sessionexec.StartFailedForSure(err) || h.workspaceAttempts != 1 {
 				t.Fatalf("first resume = %v, workspace attempts = %d, want one uncertain start", err, h.workspaceAttempts)
 			}
 			if cause := n.effectiveStopCause(thread); cause != proto.StopUnknown {
@@ -425,34 +428,6 @@ func TestCodexAppAutomaticResumeSettlesAfterConsumingSavedStop(t *testing.T) {
 			}
 			if h.workspaceAttempts != 1 {
 				t.Errorf("second resume reached workspace creation: total attempts = %d", h.workspaceAttempts)
-			}
-		})
-	}
-}
-
-func TestCodexDesktopProcessDetection(t *testing.T) {
-	cases := []struct {
-		name        string
-		args        []string
-		wantOK      bool
-		wantDesktop bool
-	}{
-		{"macOS Codex App GUI", []string{"/Applications/Codex.app/Contents/MacOS/Codex"}, true, true},
-		{"macOS Codex App bundled stdio app-server", []string{"/Applications/Codex.app/Contents/Resources/codex", "app-server"}, true, true},
-		{"macOS ChatGPT bundled stdio app-server", []string{"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex", "app-server"}, true, true},
-		{"Linux codex-desktop GUI", []string{"/usr/bin/codex-desktop"}, true, true},
-		{"Windows OpenAI.Codex GUI", []string{`C:\Program Files\WindowsApps\OpenAI.Codex_1.0\Codex.exe`}, true, true},
-		{"unrelated CLI stdio app-server", []string{"/usr/local/bin/codex", "app-server"}, true, false},
-		{"shared listening daemon", []string{"/Applications/Codex.app/Contents/Resources/codex", "app-server", "--listen", "unix:///tmp/c.sock"}, true, false},
-		{"bundled CLI used in terminal", []string{"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"}, true, false},
-		{"ordinary CLI", []string{"codex"}, true, false},
-		{"unrelated process", []string{"/usr/bin/vim", "notes.md"}, false, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			p, ok := codexProcessArgs(1234, tc.args, "")
-			if ok != tc.wantOK || (ok && p.desktop != tc.wantDesktop) {
-				t.Fatalf("codexProcessArgs(%v) = (%+v, %v), want ok=%v desktop=%v", tc.args, p, ok, tc.wantOK, tc.wantDesktop)
 			}
 		})
 	}
@@ -469,13 +444,13 @@ func TestCodexAppRecoveryLocalizedStrings(t *testing.T) {
 		}
 	}
 	// Verify errors.Is / refusalCode works for new refusal keys.
-	if err := takeoverRefusal("app_running"); refusalCode(err) != "codex_takeover_app_running" {
+	if err := codexdaemon.TakeoverRefusal("app_running"); refusalCode(err) != "codex_takeover_app_running" {
 		t.Fatalf("app_running refusal = %v", err)
 	}
-	if err := takeoverRefusal("app_confirmation_required"); refusalCode(err) != "codex_takeover_app_confirmation_required" {
+	if err := codexdaemon.TakeoverRefusal("app_confirmation_required"); refusalCode(err) != "codex_takeover_app_confirmation_required" {
 		t.Fatalf("app_confirmation_required refusal = %v", err)
 	}
-	if errors.Is(takeoverRefusal("app_running"), errCodexNoOwner) {
+	if errors.Is(codexdaemon.TakeoverRefusal("app_running"), codexdaemon.ErrNoOwner) {
 		t.Fatal("unexpected sentinel match")
 	}
 }

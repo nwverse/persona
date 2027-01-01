@@ -43,7 +43,15 @@ function setupOf(v: unknown): PanelConfig | null {
   const o = v as Record<string, unknown>;
   if (!str(o.provider) || !str(o.model)) return null;
   const speed = storedSpeed(o);
-  return { provider: o.provider, model: o.model, ...(isAgyProvider(o.provider) && str(o.machineId) ? { machineId: o.machineId } : {}), ...(str(o.effort) ? { effort: o.effort } : {}), ...(speed ? { speed } : {}) };
+  return {
+    provider: o.provider,
+    model: o.model,
+    ...(isAgyProvider(o.provider) && str(o.machineId) ? { machineId: o.machineId } : {}),
+    ...(str(o.runtime) ? { runtime: o.runtime } : {}),
+    ...(str(o.channel) ? { channel: o.channel } : {}),
+    ...(str(o.effort) ? { effort: o.effort } : {}),
+    ...(speed ? { speed } : {}),
+  };
 }
 
 // What a stored value may be; anything else (an older shape, a hand edit) reads as nothing.

@@ -17,7 +17,8 @@ import { spaceNameOf, spaceTodos, spaceView } from "../lib/space-page";
 import { refresh, refreshTodos, useStore } from "../lib/store";
 import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import { retryAgentList, useFullAgentSessions } from "../lib/sessions";
-import { makeSessionLookup, todoStatus, unlinkSpaceFromTodo, type TodoTone } from "../lib/todos";
+import { makeSessionLookup, todoStatus, type TodoTone } from "../lib/todos";
+import { unlinkSpaceFromTodo } from "../lib/todo-links";
 import { todoLook, waitOf } from "../lib/todo-wait-reason";
 import type { Session } from "../lib/types";
 import { shortPath } from "../lib/format";
@@ -121,7 +122,7 @@ export function SpacePage({ mid, space: routeName, workspaceId, onToggleSidebar 
         <Icon name="chevronLeft" size={14} stroke={2.2} className="shrink-0" />
         <span className="truncate">{machineName}</span>
       </a>
-      <h1 className="flex min-w-0 flex-1 items-center gap-1.5 text-[14px] font-semibold text-ink">
+      <h1 className="flex min-w-0 flex-1 items-center gap-1.5 text-card-title font-semibold text-ink">
         <span className="truncate">{sp.sessions.some(homeSession) ? spaceGroupLabel(sp) : known?.title || routeName}</span>
         {pinned && <span title={t("space-page.pinned")} className="shrink-0 text-accent"><Icon name="pin" size={12} stroke={2.2} /><span className="sr-only">{t("space-page.pinned")}</span></span>}
         {muted && <span title={t("space-page.muted")} className="shrink-0 text-ink-3"><Icon name="bellOff" size={12} stroke={2.2} /><span className="sr-only">{t("space-page.muted")}</span></span>}
@@ -238,11 +239,11 @@ export function SpacePage({ mid, space: routeName, workspaceId, onToggleSidebar 
               right={
                 <span className="flex items-center gap-1">
                   {unread.length > 0 && (
-                    /* marks unread agents in this space as seen */
+                    /* The confirmation dialog receives the current unread sessions. */
                     <Button tone="quiet" icon="check" onClick={() => setConfirmSeen(unread)}>{markAllSeenLabel()}</Button>
                   )}
                   {online && known?.available !== false && known?.online !== false && cwd && (
-                    /* starts a new agent inside this machine space */
+                    /* Opens the New Agent form with this space's computer and folder filled in. */
                     <Button tone="secondary" icon="plus" onClick={() => openNewAgent(known ? boardAgentPreset(known) : { machineId: mid, cwd })}>{t("space-page.new_agent")}</Button>
                   )}
                 </span>

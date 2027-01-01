@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionhistory"
@@ -44,7 +45,8 @@ func (n *Node) cursorChats() []cursor.Chat {
 }
 
 func (n *Node) cursorSnapshot(id string) (*cursor.Snapshot, error) {
-	return n.cursor.history.SnapshotLookup(n.home, id, n.cursor.on.Load())
+	botmux, _ := n.botmuxSessionID(id) // asked at each look: botmux may take up a conversation that is being watched
+	return n.cursor.history.StoredSnapshot(n.home, id, n.cursor.on.Load(), botmux)
 }
 
 func (n *Node) cursorOfflineRows(seen map[string]bool) []proto.Session {
@@ -55,7 +57,7 @@ func (n *Node) cursorHistory(q historywire.Query, ownedOnly bool, runtimeIDs map
 	if ownedOnly {
 		return nil
 	}
-	keep := n.keptSessions()
+	keep := n.listPolicy.KeepSnapshot()
 	linked := n.cursorPanes.LinkedIDs()
 	var out []sessionhistory.Item[historywire.Row]
 	for _, ch := range n.cursorChats() {
@@ -118,11 +120,8 @@ func (n *Node) cursorReadCalls(ctx context.Context, method, id string, params js
 		if err != nil {
 			return nil, err, true
 		}
-		want := textfmt.FirstNonEmpty(p.ItemID, p.ID)
-		for _, it := range s.Items() {
-			if it.ID == want {
-				return it, nil, true
-			}
+		if it, ok := s.ItemByID(textfmt.FirstNonEmpty(p.ItemID, p.ID)); ok {
+			return it, nil, true
 		}
 		return nil, &rpc.Error{Code: codeNotFound, Message: "no item"}, true
 	case "session.image", "session.visualization":
@@ -200,20 +199,18 @@ func (n *Node) cursorUnwatch(id string) {
 }
 
 func (n *Node) pushCursorItems(id string, before, now *cursor.Snapshot) {
-	if n.peer == nil || before != nil && now.ToSeq() == before.ToSeq() && now.History() == before.History() {
+	if n.peer == nil {
 		return
 	}
-	if before == nil || now.History() != before.History() {
+	items, fromSeq, toSeq, history, reset, changed := cursor.SnapshotDelta(before, now)
+	if !changed {
+		return
+	}
+	if reset {
 		_ = n.peer.NotifyBulk(context.Background(), "session.items",
-			withSpan(map[string]any{"session_id": id, "items": []proto.Item{}}, transcript.Span{History: now.History(), To: now.ToSeq()}, false))
+			withSpan(map[string]any{"session_id": id, "items": items}, transcript.Span{History: history, From: toSeq, To: toSeq}, true)) // zero-width: read again, not an empty conversation
 		return
-	}
-	var fresh []proto.Item
-	for _, it := range now.Items() {
-		if it.Seq > before.ToSeq() {
-			fresh = append(fresh, it)
-		}
 	}
 	_ = n.peer.NotifyBulk(context.Background(), "session.items",
-		withSpan(map[string]any{"session_id": id, "items": nonNil(fresh)}, transcript.Span{History: now.History(), From: before.ToSeq(), To: now.ToSeq()}, true))
+		withSpan(map[string]any{"session_id": id, "items": nodekit.NonNilItems(items)}, transcript.Span{History: history, From: fromSeq, To: toSeq}, true))
 }

@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agyswarm"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 )
 
 // Antigravity data directories besides the default (#17097).
@@ -71,7 +73,7 @@ func (n *Node) localAgyRuntimes() []*runtimeConn {
 	var out []*runtimeConn
 	for _, h := range conns {
 		h.mu.Lock()
-		ok := h.ready && h.daemon == "" && !h.hello.Caps.RemoteAgent && (h.hello.Agent == agyAgent || (h.hello.Agent == "" && h.hello.Runtime == agyAgent))
+		ok := h.ready && agy.IsLocalCompactionRuntime(h.hello.Agent, h.hello.Runtime, h.daemon, h.hello.Caps.RemoteAgent)
 		h.mu.Unlock()
 		if ok {
 			out = append(out, h)
@@ -85,18 +87,10 @@ func (n *Node) agyCandidateDataRoots() []string {
 	for _, h := range n.localAgyRuntimes() {
 		raw = append(raw, h.agyDataDir())
 	}
-	launcherCache.Lock()
-	for _, env := range launcherCache.agyEnvs {
+	for _, env := range mprobe.DefaultDiscovery.AgyEnvs() {
 		raw = append(raw, agyswarm.DataDirFromEnvMap(env))
 	}
-	launcherCache.Unlock()
-	n.managed.mu.Lock()
-	for _, l := range n.managed.byID {
-		if l.AgentType() == agyAgent {
-			raw = append(raw, agyswarm.DataDirFromEnvSlice(managedEnv(l)))
-		}
-	}
-	n.managed.mu.Unlock()
+	raw = append(raw, n.launcherConfig().AgyCatalogDirs()...)
 	if profiles, err := loadAgyProfiles(n.home); err == nil {
 		for _, p := range profiles {
 			if p.Enabled {
@@ -141,22 +135,20 @@ func (n *Node) agyRootKnownFor(conversation string) string {
 
 func (n *Node) agyScanRoots() bool {
 	var reported []agy.ReportedPane
-	n.mu.Lock()
-	for _, agents := range n.hostAgents {
-		for _, a := range agents {
-			if a.Agent != agyAgent || a.PaneID == "" {
-				continue
-			}
-			herdr, hook := n.agyHerdrReportedLocked(a), n.agyHookReportedLocked(a.PaneID)
-			if validID(herdr) {
-				reported = append(reported, agy.NewReportedPane(a.PaneID, herdr))
-			}
-			if validID(hook) && hook != herdr {
-				reported = append(reported, agy.NewReportedPane(a.PaneID, hook))
-			}
+	v := n.panes.View()
+	for a := range v.HostAgents() {
+		if a.Agent != agyAgent || a.PaneID == "" {
+			continue
+		}
+		pair := v.AgyReported(panebind.PaneRow(a))
+		herdr, hook := pair.Herdr(), pair.Hook()
+		if validID(herdr) {
+			reported = append(reported, agy.NewReportedPane(a.PaneID, herdr))
+		}
+		if validID(hook) && hook != herdr {
+			reported = append(reported, agy.NewReportedPane(a.PaneID, hook))
 		}
 	}
-	n.mu.Unlock()
 	if len(reported) == 0 {
 		return false
 	}

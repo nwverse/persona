@@ -11,6 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,9 +27,9 @@ func activeRolloutEvent(at time.Time, typ string) string {
 func TestPersonaBoundCodexPaneStaysWritableUnderUnindexedTitle(t *testing.T) {
 	t.Run("keeps_uncontradicted_bound_pane_writable", func(t *testing.T) {
 		n, f, home := herdrNode(t)
-		n.codices = newCodexRegistry()
-		n.codices.scan = func() []codexProcess { return nil }
-		n.configureCodex(proto.CodexConfig{})
+		resetCodexPool(n)
+		setProcesses(n, func() []codexdiscovery.Process { return nil })
+		n.codexPool.Configure(proto.CodexConfig{})
 
 		cwd := mkdir(t, filepath.Join(home, "repo"))
 		codexHome := canonicalCodexHome(filepath.Join(n.home, ".codex"), n.home)
@@ -33,29 +37,29 @@ func TestPersonaBoundCodexPaneStaysWritableUnderUnindexedTitle(t *testing.T) {
 		writeRollout(t, n.home, remoteRaw, cwd, now, now, activeRolloutEvent(now, "task_started"))
 
 		rf, _ := connectRemoteFixture(t, n, codexHome, "discovered-09b03a5e", remoteRaw)
-		rf.mu.Lock()
-		rf.active = true
-		rf.mu.Unlock()
+		rf.Mu.Lock()
+		rf.Active = true
+		rf.Mu.Unlock()
 
-		n.bindPane("w1:p1", remoteRaw)
-		n.state.put(remoteRaw, sessionState{Pane: "w1:p1", Cwd: cwd})
+		n.bindPaneSeen("w1:p1", remoteRaw, time.Now)
+		recordtest.Put(n.state, remoteRaw, recordtest.Row{Pane: "w1:p1", Cwd: cwd})
 		// Host reports agent=="codex" without agent_session, with an unindexed "<title> | <repo>" pane title.
 		f.reply("session.snapshot", snapshot(nil, nil, []any{
 			agentOf("codex", "", proto.StatusWorking, "w1:p1", "w1:t1", "w1", cwd, "Unindexed summary | repo"),
 		}, nil))
 
 		listSessions(t, n)
-		n.joinCodexPanes(context.Background())
+		n.codexPool.JoinPanes(context.Background(), n.codexPool.ObserveExits(&n.codexPanes))
 		waitFor(t, "bound codex pane joins app-server", func() bool {
 			rows := rowsOf(n, remoteRaw)
-			return len(rows) == 1 && rows[0].SourceKind == "" && rows[0].CodexRoute == codexRouteAppServer && rows[0].Capabilities != nil && rows[0].Capabilities.Send
+			return len(rows) == 1 && rows[0].SourceKind == "" && rows[0].CodexRoute == codexdaemon.RouteAppServer && rows[0].Capabilities != nil && rows[0].Capabilities.Send
 		})
 		got := rowsOf(n, remoteRaw)
 		if len(got) != 1 {
 			t.Fatalf("rows %+v", got)
 		}
 		s := got[0]
-		if s.SourceKind != "" || s.CodexRoute != codexRouteAppServer || s.PaneID != "w1:p1" || s.Host != "herdr" || s.ReadOnlyReason != "" {
+		if s.SourceKind != "" || s.CodexRoute != codexdaemon.RouteAppServer || s.PaneID != "w1:p1" || s.Host != "herdr" || s.ReadOnlyReason != "" {
 			t.Fatalf("unexpected row: %+v", s)
 		}
 		if s.Capabilities == nil || !s.Capabilities.Send || !s.Capabilities.Interrupt {
@@ -65,16 +69,16 @@ func TestPersonaBoundCodexPaneStaysWritableUnderUnindexedTitle(t *testing.T) {
 
 	t.Run("moved_binding_does_not_claim_different_pane", func(t *testing.T) {
 		n, f, home := herdrNode(t)
-		n.codices = newCodexRegistry()
-		n.codices.scan = func() []codexProcess { return nil }
-		n.configureCodex(proto.CodexConfig{})
+		resetCodexPool(n)
+		setProcesses(n, func() []codexdiscovery.Process { return nil })
+		n.codexPool.Configure(proto.CodexConfig{})
 
 		cwd := mkdir(t, filepath.Join(home, "repo"))
 		now := time.Now().UTC()
 		writeRollout(t, n.home, remoteRaw, cwd, now, now, activeRolloutEvent(now, "task_started"))
 
-		n.bindPane("w1:p1", remoteRaw)
-		n.state.put(remoteRaw, sessionState{Pane: "w1:p9", Cwd: cwd})
+		n.bindPaneSeen("w1:p1", remoteRaw, time.Now)
+		recordtest.Put(n.state, remoteRaw, recordtest.Row{Pane: "w1:p9", Cwd: cwd})
 		f.reply("session.snapshot", snapshot(nil, nil, []any{
 			agentOf("codex", "", proto.StatusWorking, "w1:p1", "w1:t1", "w1", cwd, "Unindexed summary | repo"),
 		}, nil))
@@ -90,9 +94,9 @@ func TestPersonaBoundCodexPaneStaysWritableUnderUnindexedTitle(t *testing.T) {
 // between 30s lsof scans, it must report StatusWorking (not StatusOffline/stoppedReason) while staying read-only.
 func TestCodexHistoryActiveRolloutReportsWorkingBetweenScans(t *testing.T) {
 	n, _, home := herdrNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	n.codexPool.Configure(proto.CodexConfig{})
 	now := time.Now().UTC()
 	cwd := mkdir(t, filepath.Join(home, "repo"))
 
@@ -133,9 +137,9 @@ func TestQuitMidTurnCodexSendsConfirmCtrlC(t *testing.T) {
 	t.Run("joined_app_server_interrupts_before_exit", func(t *testing.T) {
 		n, f, home := herdrNode(t)
 		withStop(t, 1, 600*time.Millisecond)
-		n.codices = newCodexRegistry()
-		n.codices.scan = func() []codexProcess { return nil }
-		n.configureCodex(proto.CodexConfig{})
+		resetCodexPool(n)
+		setProcesses(n, func() []codexdiscovery.Process { return nil })
+		n.codexPool.Configure(proto.CodexConfig{})
 
 		cwd := mkdir(t, filepath.Join(home, "repo"))
 		codexHome := canonicalCodexHome(filepath.Join(n.home, ".codex"), n.home)
@@ -144,8 +148,8 @@ func TestQuitMidTurnCodexSendsConfirmCtrlC(t *testing.T) {
 
 		var interrupted atomic.Bool
 		rf, _ := connectRemoteFixture(t, n, codexHome, "discovered-09b03a5e", remoteRaw)
-		rf.mu.Lock()
-		rf.response = func(method string, _ map[string]any) (any, bool) {
+		rf.Mu.Lock()
+		rf.Response = func(method string, _ map[string]any) (any, bool) {
 			switch method {
 			case "thread/read":
 				status := map[string]any{"type": "active", "activeFlags": []string{}}
@@ -163,17 +167,17 @@ func TestQuitMidTurnCodexSendsConfirmCtrlC(t *testing.T) {
 			}
 			return nil, false
 		}
-		rf.mu.Unlock()
+		rf.Mu.Unlock()
 
-		n.bindPane("w1:p1", remoteRaw)
+		n.bindPaneSeen("w1:p1", remoteRaw, time.Now)
 		f.reply("session.snapshot", snapshot(nil, nil, []any{
 			agentOf("codex", remoteRaw, proto.StatusWorking, "w1:p1", "w1:t1", "w1", cwd, ""),
 		}, nil))
 		listSessions(t, n)
-		n.joinCodexPanes(context.Background())
+		n.codexPool.JoinPanes(context.Background(), n.codexPool.ObserveExits(&n.codexPanes))
 		waitFor(t, "mid-turn codex pane joined", func() bool {
 			rows := rowsOf(n, remoteRaw)
-			return len(rows) == 1 && rows[0].SourceKind == "" && rows[0].CodexRoute == codexRouteAppServer
+			return len(rows) == 1 && rows[0].SourceKind == "" && rows[0].CodexRoute == codexdaemon.RouteAppServer
 		})
 		f.reset()
 
@@ -204,7 +208,7 @@ func TestQuitMidTurnCodexSendsConfirmCtrlC(t *testing.T) {
 		n, f, home := herdrNode(t)
 		withStop(t, 1, 700*time.Millisecond)
 		cwd := mkdir(t, filepath.Join(home, "repo"))
-		n.bindPane("w1:p1", remoteRaw)
+		n.bindPaneSeen("w1:p1", remoteRaw, time.Now)
 		f.reply("session.snapshot", snapshot(nil, nil, []any{
 			agentOf("codex", remoteRaw, proto.StatusWorking, "w1:p1", "w1:t1", "w1", cwd, ""),
 		}, nil))

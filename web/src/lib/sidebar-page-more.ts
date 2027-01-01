@@ -2,9 +2,14 @@
 // edits only Settings and its layout editor make (ordering and moving pages, turning a page on, the user's groups,
 // putting back a reset). It loads with them; the sidebar itself reads lib/sidebar-pages.ts.
 
+import { t } from "../i18n";
+import { toast } from "../ui/atoms";
 import { sidebarPageEnabled } from "./sidebar-eligibility";
-import { keepAbsent, listed, listedPages, placePage, save } from "./sidebar-pages";
+import { getHiddenNavPages, hasSidebarVisibility, hasSidebarVisibilityV2, setLocalEnabledNavPage, setNavPageHidden } from "./sidebar-display";
+import { chosen, getSidebarOmitted, getSidebarPrefs, keepAbsent, listed, listedPages, pageKey, placePage, projectLegacyHealthOmitted, save } from "./sidebar-pages";
 import type { PageGroup, SidebarPageLike, SidebarPrefs } from "./sidebar-pages";
+import { patchSidebarEnabled, patchSidebarVisibility } from "./sidebar-visibility-write";
+import { getState } from "./store";
 
 /** Whether each page is in the sidebar list rather than waiting under More: explicit hidden/shown choices win, then a
  *  page assigned to a valid group stays in the list, then `TOP_PAGES`, then extension pages whose manifest names an
@@ -14,11 +19,53 @@ export function inList(pages: readonly SidebarPageLike[], prefs: SidebarPrefs): 
   return listedPages(items, prefs);
 }
 
-/** A page the user has just turned on in Settings (Messages, Starred, the workflow board, a feature module's page)
- *  goes in the list on top, where they see it, unless they already put it somewhere (under More or in a group):
- *  their own placement wins (the owner, 2026-12-01). */
+/** A page the user has just turned on in Settings (Messages, Starred, the workflow board, a feature module's page,
+ *  or an extension page) goes in the list on top, where they see it, unless they already put it somewhere (under More
+ *  or in a group): their own placement wins (the owner, 2026-12-01). Also enables the page under opt-in visibility
+ *  (#44362) and clears any prior omission so it becomes visible immediately. */
 export function showTurnedOnPage(k: string) {
+  const canonical = pageKey(k);
+  const prefsBefore = getSidebarPrefs();
   save((p) => p.shown.includes(k) || p.hidden.includes(k) || p.assign?.[k] !== undefined ? p : { ...p, shown: [...p.shown, k] });
+  const state = getState();
+  const online = state.conn === "online";
+  const syncedV1 = online && hasSidebarVisibility(state.features);
+  const syncedV2 = online && hasSidebarVisibilityV2(state.features);
+  const projectedSharedOmitted = projectLegacyHealthOmitted([canonical], prefsBefore, getSidebarOmitted()) ?? getSidebarOmitted();
+  const isSharedOmitted = projectedSharedOmitted.has(canonical);
+  if (syncedV2) {
+    void (async () => {
+      try {
+        const res = await patchSidebarEnabled("enable_page", canonical);
+        if (res !== "saved") {
+          toast(t("sidebar-display.save_failed"), "error");
+          return;
+        }
+        if (isSharedOmitted && syncedV1) {
+          const omitRes = await patchSidebarVisibility("restore_page", canonical);
+          if (omitRes !== "saved") toast(t("sidebar-display.save_failed"), "error");
+        }
+      } catch {
+        toast(t("sidebar-display.save_failed"), "error");
+      }
+    })();
+  } else {
+    setLocalEnabledNavPage(canonical, true);
+    if (isSharedOmitted && syncedV1) {
+      void patchSidebarVisibility("restore_page", canonical).then(
+        (res) => {
+          if (res !== "saved") toast(t("sidebar-display.save_failed"), "error");
+        },
+        () => {
+          toast(t("sidebar-display.save_failed"), "error");
+        },
+      );
+    } else {
+      const localHidden = getHiddenNavPages();
+      if (localHidden.has(canonical)) setNavPageHidden(canonical, false);
+      if (canonical === "p:health/home" && localHidden.has("health")) setNavPageHidden("health", false);
+    }
+  }
 }
 
 /** The whole order, as the list now has it (`keys`: every page there is now); a page not there now keeps its place. */
@@ -36,6 +83,13 @@ export function movePage(keys: readonly string[], k: string, by: -1 | 1) {
 
 /** Puts back choices as they were (a removed group's Undo). */
 export const restoreSidebarPrefs = (p: SidebarPrefs) => save(() => p);
+
+/** Restores `before` after a reset unless a newer arrangement has already replaced the defaults. */
+export function undoSidebarPrefsReset(before: SidebarPrefs): boolean {
+  if (chosen(getSidebarPrefs())) return false;
+  restoreSidebarPrefs(before);
+  return true;
+}
 
 /** Fill the saved slots of the visible groups. Groups from other assistants keep their slots and metadata. */
 function withPageGroups(p: SidebarPrefs, visible: PageGroup[]): SidebarPrefs {

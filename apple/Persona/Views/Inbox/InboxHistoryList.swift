@@ -1,5 +1,6 @@
 #if os(iOS)
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// The Inbox's History tab (#22964; the Notifications page before): what Persona told you, from
@@ -109,7 +110,7 @@ struct InboxHistoryList: View {
                 shown = nil
             }
         }
-        .refreshable { await store.load() }
+        .refreshable { await store.reloadAll() }
         .task { await store.load() }
         // Held pushes are read again while push grading holds them back and this list is in sight.
         .tabActiveTask(id: store.lowDistractionEnabled) {
@@ -330,7 +331,7 @@ enum InboxHistoryOpen {
             let key = SessionKey(group: group.isEmpty ? defaultGroup : group, machineID: machineID, sessionID: sessionID)
             model.openInPage(key, push: conversationAgentPush(pushChat))
         case .todo(let todoID):
-            TasksStore.shared.detailTask = todoID
+            TaskNavigationRouter.shared.openTask(todoID)
         case .url(let url):
             openLink?(url)
         }
@@ -795,8 +796,10 @@ extension InboxHistoryAnswerDetails {
         guard case .conversation(let machineID, let sessionID)? = answer.destination else { return nil }
         let key = SessionKey(group: model.hub?.group ?? "", machineID: machineID, sessionID: sessionID)
         if key == model.assistantMain { return String(localized: "Main Chat") }
+        let row = model.session(key)
+        if let place = answer.botPlace(row) { return place }
         let untitled: Set<String> = ["", "assistant", "Claude Code"]
-        for title in [model.session(key)?.title, answer.sessionTitle] {
+        for title in [row?.title, answer.sessionTitle] {
             if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !untitled.contains(t) { return t }
         }
         let machine = model.machines.first { $0.id == machineID }?.name.trimmingCharacters(in: .whitespacesAndNewlines)

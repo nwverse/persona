@@ -29,11 +29,13 @@ const (
 )
 
 var (
-	taskIDRe    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	uuidRe      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	convIDRe    = regexp.MustCompile(`^(?:pp|mcp)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	deviceIDRe  = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
-	uriSchemeRe = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*)://`)
+	taskIDRe             = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	uuidRe               = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	convIDRe             = regexp.MustCompile(`^(?:pp|mcp)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	deviceIDRe           = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+	uriSchemeRe          = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_+.-])([a-z][a-z0-9_+.-]*)://`)
+	opaqueAppURISchemeRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_+.-])(intent|javascript|vbscript|android-app|alipays|alipay|weixin|wechat|taobao|meituan|pinduoduo|jd|snssdk[0-9]*|tel|sms|smsto):[^\s]`)
+	opaqueAnyURISchemeRe = regexp.MustCompile(`(?i)^[a-z][a-z0-9+.-]*:[^\s]`)
 )
 
 func validTaskID(id string) error {
@@ -59,6 +61,72 @@ func validRequestUUID(id string) error {
 
 func validDeviceID(id string) bool {
 	return deviceIDRe.MatchString(id)
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r == 0 || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// forEachIdentifierToken visits every lowercased ASCII identifier token in raw,
+// splitting on non-alphanumeric characters, camelCase boundaries and letter/digit
+// transitions. It stops and returns true when fn returns true.
+func forEachIdentifierToken(raw string, fn func(lowerToken string) bool) bool {
+	isLetter := func(b byte) bool { return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+	isDigit := func(b byte) bool { return b >= '0' && b <= '9' }
+	isUpper := func(b byte) bool { return b >= 'A' && b <= 'Z' }
+	isLower := func(b byte) bool { return b >= 'a' && b <= 'z' }
+	var token []byte
+	flush := func() bool {
+		if len(token) == 0 {
+			return false
+		}
+		lowerToken := strings.ToLower(string(token))
+		token = token[:0]
+		return fn(lowerToken)
+	}
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if !isLetter(b) && !isDigit(b) {
+			if flush() {
+				return true
+			}
+			continue
+		}
+		if len(token) > 0 {
+			prev := raw[i-1]
+			nextLower := i+1 < len(raw) && isLower(raw[i+1])
+			split := (isLower(prev) && isUpper(b)) ||
+				(isUpper(prev) && isUpper(b) && nextLower) ||
+				(isLetter(prev) != isLetter(b))
+			if split {
+				if flush() {
+					return true
+				}
+			}
+		}
+		token = append(token, b)
+	}
+	return flush()
+}
+
+// containsIdentifierWord reports whether raw contains word as a standalone ASCII
+// identifier word, splitting on non-alphanumeric characters, camelCase boundaries
+// and letter/digit transitions. It matches "etPinCode", "otp_input", "PIN码" and
+// "输入otp" for "pin"/"otp" while leaving unrelated words such as "hotpot" or
+// "slotPicker" alone.
+func containsIdentifierWord(raw, word string) bool {
+	if word == "" {
+		return false
+	}
+	lowerWord := strings.ToLower(word)
+	return forEachIdentifierToken(raw, func(lowerToken string) bool {
+		return lowerToken == lowerWord
+	})
 }
 
 func validDeviceSelector(raw string) (string, error) {
@@ -88,8 +156,8 @@ func validTextInput(value, name string, maxChars int) (string, error) {
 }
 
 // rejectAppURIScheme blocks custom app URI schemes / deep links (taobao://, alipays://,
-// meituan://, weixin://, intent://, etc.) in user goals or follow-up instructions while
-// permitting ordinary http:// and https:// web page references.
+// meituan://, weixin://, intent://, intent:#Intent;..., tel:..., etc.) in user goals or
+// follow-up instructions while permitting ordinary http:// and https:// web page references.
 func rejectAppURIScheme(text, field string) error {
 	matches := uriSchemeRe.FindAllStringSubmatch(text, -1)
 	for _, m := range matches {
@@ -105,15 +173,23 @@ func rejectAppURIScheme(text, field string) error {
 			errInvalidArgument, field, scheme,
 		)
 	}
+	if om := opaqueAppURISchemeRe.FindStringSubmatch(text); len(om) >= 2 {
+		scheme := strings.ToLower(om[1])
+		return fmt.Errorf(
+			"%w: %s must not contain app URI scheme / deep link (%s:); describe the app name and normal UI navigation instead",
+			errInvalidArgument, field, scheme,
+		)
+	}
 	return nil
 }
 
-// rejectAnyURIScheme unconditionally rejects any URI scheme (including http:// or https://)
-// in launch_app targets, enforcing the anti-fraud red line before touching the phone.
+// rejectAnyURIScheme unconditionally rejects any URI scheme (including http://, https://,
+// and opaque Android/web schemes such as intent:#Intent;..., tel:..., file:...) in launch_app
+// targets, enforcing the anti-fraud red line before touching the phone.
 func rejectAnyURIScheme(appTarget string) error {
 	trimmed := strings.TrimSpace(appTarget)
-	if strings.Contains(trimmed, "://") || uriSchemeRe.MatchString(trimmed) {
-		return errors.New("URI schemes / deep links (://) are strictly forbidden in launch_app; use a package name or app label from list_apps instead")
+	if strings.Contains(trimmed, "://") || uriSchemeRe.MatchString(trimmed) || opaqueAnyURISchemeRe.MatchString(trimmed) {
+		return errors.New("URI schemes / deep links are strictly forbidden in launch_app; use a package name or app label from list_apps instead")
 	}
 	return nil
 }

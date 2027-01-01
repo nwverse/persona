@@ -26,6 +26,9 @@ type entrypointCache struct {
 // lookup returns the first and last entrypoints of transcript p ("" where none
 // is within reach), reading p again only when its size or mtime changed.
 func (c *entrypointCache) lookup(p string, st os.FileInfo) (first, last string) {
+	if c == nil || st == nil {
+		return "", ""
+	}
 	c.mu.Lock()
 	m, ok := c.byPath[p]
 	c.mu.Unlock()
@@ -55,4 +58,20 @@ var defaultEntrypoints entrypointCache
 // p via the process-wide entrypointCache.
 func CachedEntrypoints(p string, st os.FileInfo) (first, last string) {
 	return defaultEntrypoints.lookup(p, st)
+}
+
+// EntrypointCached reports whether transcript p currently has a cached entry in
+// the process-wide entrypointCache (used to verify lazy scan paths in tests).
+func EntrypointCached(p string) bool {
+	defaultEntrypoints.mu.Lock()
+	_, ok := defaultEntrypoints.byPath[p]
+	defaultEntrypoints.mu.Unlock()
+	return ok
+}
+
+// ClearEntrypointCache drops all entries from the process-wide entrypointCache.
+func ClearEntrypointCache() {
+	defaultEntrypoints.mu.Lock()
+	clear(defaultEntrypoints.byPath)
+	defaultEntrypoints.mu.Unlock()
 }

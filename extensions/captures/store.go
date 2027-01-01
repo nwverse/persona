@@ -17,6 +17,26 @@ type Filter struct {
 	Limit        int
 }
 
+// HistoryPageSize is the owner history page size the extension asks for.
+const HistoryPageSize = 20
+
+// HistoryCursor is the opaque newest-first position after the last row of a history page. It is the capture's
+// creation time and ID, the same keyset the frozen host history uses.
+type HistoryCursor string
+
+// HistoryPage is one page of the owner's full history across every status, newest first. Next is empty on the last
+// page.
+type HistoryPage struct {
+	Rows []Capture
+	Next HistoryCursor
+}
+
+// PagePosition is the decoded cursor position.
+type PagePosition struct {
+	CreatedAt time.Time
+	ID        CaptureID
+}
+
 // RecordStore is the private persistence seam for the capture inbox. It is deliberately smaller than the host's
 // capture database and contains no SQL, HTTP or server type.
 //
@@ -35,12 +55,26 @@ type RecordStore interface {
 	GetByOperation(ctx context.Context, scope Scope, operation OperationID) (Capture, bool, error)
 	// List returns matching captures newest first, bounded by Filter.Limit.
 	List(ctx context.Context, scope Scope, filter Filter) ([]Capture, error)
+	// HistoryPage returns one newest-first page of every capture (all statuses) after cursor. An empty cursor starts
+	// at the newest row; Next is empty on the last page. The owner-only page and detail use it.
+	HistoryPage(ctx context.Context, scope Scope, cursor HistoryCursor, limit int) (HistoryPage, error)
+	// Get returns one capture by its stable ID for the owner-only detail view.
+	Get(ctx context.Context, scope Scope, id CaptureID) (Capture, bool, error)
 	// Pending returns new captures with fewer than maxSortAttempts attempts, oldest first.
 	Pending(ctx context.Context, scope Scope, limit int) ([]Capture, error)
 	// SaveClassification records a successful result only while the row is new or sorted. changed=false means the
-	// row's owner-visible state moved on and the result must not overwrite it.
-	SaveClassification(ctx context.Context, scope Scope, id CaptureID, result Classification, at time.Time) (changed bool, err error)
+	// row's owner-visible state moved on and the result must not overwrite it. With notify, a row leaving new also
+	// gets a Notice in the same commit.
+	SaveClassification(ctx context.Context, scope Scope, id CaptureID, result Classification, notify bool, at time.Time) (changed bool, err error)
 	// FailClassification records one failed attempt. The store marks a row failed at maxSortAttempts and otherwise
 	// leaves it new so a later worker can retry.
 	FailClassification(ctx context.Context, scope Scope, id CaptureID, at time.Time) error
+	// PendingFilings returns sorted captures with fewer than maxFileAttempts failed filings, oldest first.
+	PendingFilings(ctx context.Context, scope Scope, limit int) ([]Capture, error)
+	// SettleFiling makes a sorted capture filed at to. A nil to counts one failed try and leaves it sorted.
+	SettleFiling(ctx context.Context, scope Scope, id CaptureID, to *FiledTo, at time.Time) error
+	// PendingNotices returns the captures whose Notice is still to be sent, oldest first.
+	PendingNotices(ctx context.Context, scope Scope, limit int) ([]Capture, error)
+	// SettleNotice clears a Notice that was accepted. One that was not is counted, and cleared at maxNoticeAttempts.
+	SettleNotice(ctx context.Context, scope Scope, id CaptureID, accepted bool) error
 }

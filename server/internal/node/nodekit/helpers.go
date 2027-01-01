@@ -81,22 +81,48 @@ func SessionInfoMap(
 	}
 }
 
-// EmptySegmentInfoMap is SessionInfoMap for a Persona conversation prepared at started with nothing said yet, so with no
-// transcript.
-func EmptySegmentInfoMap(
-	id, cwd, model, launcher, mode, effort string, started time.Time, stopCause proto.StopCause,
-	taskID, workspaceID, workspaceLabel string,
-) map[string]any {
-	return SessionInfoMap(id, "", cwd, model, launcher, mode, effort, transcript.Meta{StartedAt: started, LastActivity: started}, true,
-		stopCause, taskID, workspaceID, workspaceLabel)
-}
-
 // ClaudeProbe runs the local Claude version command with a bounded 10s timeout.
+// When the login shell reports claude missing (for example right after an installer
+// wrote ~/.local/bin/claude before shell rc files reloaded), it falls back to
+// probing standard on-disk install directories so node.doctor sees the new binary.
 func ClaudeProbe(ctx context.Context, run func(context.Context) ([]byte, error), parse func([]byte, error, bool) (string, bool)) (string, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	out, err := run(ctx)
-	return parse(out, err, ctx.Err() != nil)
+	v, missing := parse(out, err, ctx.Err() != nil)
+	if v == "" && missing {
+		if dv, found := probeClaudeOnDisk(ctx); found {
+			return dv, false
+		}
+	}
+	return v, missing
+}
+
+func probeClaudeOnDisk(ctx context.Context) (string, bool) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", false
+	}
+	candidates := []string{
+		filepath.Join(home, ".local", "bin", "claude"),
+		filepath.Join(home, ".claude", "local", "claude"),
+	}
+	if runtime.GOOS == "windows" {
+		candidates = append([]string{filepath.Join(home, ".local", "bin", "claude.exe")}, candidates...)
+	}
+	for _, bin := range candidates {
+		st, err := os.Stat(bin)
+		if err != nil || st.IsDir() || (runtime.GOOS != "windows" && st.Mode().Perm()&0111 == 0) {
+			continue
+		}
+		cmd := exec.CommandContext(ctx, bin, "--version")
+		out, _ := cmd.CombinedOutput()
+		if v := ParseClaudeVersion(string(out)); v != "" {
+			return v, true
+		}
+		return "", true
+	}
+	return "", false
 }
 
 // ManagedUser returns the launcher name a node RPC method runs or probes that may need managed provider secrets.

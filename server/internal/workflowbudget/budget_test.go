@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/breakerreg"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
@@ -375,6 +376,76 @@ func TestDigestFailClosedOrderingCapAndNilSafety(t *testing.T) {
 	}
 }
 
+type hookDigestStore struct {
+	mu       sync.Mutex
+	last     string
+	onPut    func()
+	putCalls int
+}
+
+func (s *hookDigestStore) Setting(_ context.Context, _ string, out any) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.last == "" {
+		return false, nil
+	}
+	if p, ok := out.(*string); ok {
+		*p = s.last
+	}
+	return true, nil
+}
+
+func (s *hookDigestStore) PutSetting(_ context.Context, _ string, v any) error {
+	s.mu.Lock()
+	s.putCalls++
+	if str, ok := v.(string); ok {
+		s.last = str
+	}
+	cb := s.onPut
+	s.onPut = nil
+	s.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	return nil
+}
+
+func TestDigestBackwardClockAndConcurrentSameTimestampRecord(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	// 1. Backward wall-clock step must not stall FlushDue for the backward offset + interval.
+	st := &hookDigestStore{}
+	d := workflowbudget.NewDigest(st, time.Hour)
+	d.Record(workflowbudget.ModeEnforce, workflowbudget.NewDigestEntry("wf-1", workflowbudget.DimTokens, "first", t0))
+	if entries, ok := d.FlushDue(ctx, t0); !ok || len(entries) != 1 {
+		t.Fatalf("initial flush = (%d, %v), want (1, true)", len(entries), ok)
+	}
+	steppedBack := t0.Add(-2 * time.Hour)
+	d.Record(workflowbudget.ModeEnforce, workflowbudget.NewDigestEntry("wf-2", workflowbudget.DimCostUSD, "after-back", steppedBack))
+	if entries, ok := d.FlushDue(ctx, steppedBack); !ok || len(entries) != 1 || entries[0].WorkflowID() != "wf-2" {
+		t.Fatalf("flush after backward clock step = (%+v, %v), want 1 entry for wf-2", entries, ok)
+	}
+
+	// 2. A concurrent Record for the same workflow with the same (or earlier) timestamp
+	// arriving while PutSetting is in flight must not be deleted by FlushDue.
+	st2 := &hookDigestStore{}
+	d2 := workflowbudget.NewDigest(st2, time.Hour)
+	d2.Record(workflowbudget.ModeEnforce, workflowbudget.NewDigestEntry("wf-race", workflowbudget.DimTokens, "v1", t0))
+	st2.onPut = func() {
+		d2.Record(workflowbudget.ModeEnforce, workflowbudget.NewDigestEntry("wf-race", workflowbudget.DimCostUSD, "v2-same-ts", t0))
+	}
+	if entries, ok := d2.FlushDue(ctx, t0); !ok || len(entries) != 1 || entries[0].Reason() != "v1" {
+		t.Fatalf("first flush = (%+v, %v), want v1", entries, ok)
+	}
+	if d2.PendingCount() != 1 {
+		t.Fatalf("concurrent same-timestamp Record was dropped during FlushDue: pending = %d, want 1", d2.PendingCount())
+	}
+	if entries, ok := d2.FlushDue(ctx, t0.Add(time.Hour)); !ok || len(entries) != 1 || entries[0].Reason() != "v2-same-ts" {
+		t.Fatalf("second flush = (%+v, %v), want v2-same-ts", entries, ok)
+	}
+}
+
 type fakeBreakerStore struct{}
 
 func (fakeBreakerStore) ReserveWorkflowBudget(_ context.Context, p db.WorkflowBudgetReserveParams) (db.WorkflowBudgetResult, error) {
@@ -403,4 +474,74 @@ func (fakeBreakerStore) ListWorkflowBudgets(context.Context, assistantwire.Budge
 }
 func (fakeBreakerStore) ResumeWorkflowBudget(context.Context, assistantwire.WorkflowID, assistantwire.WorkflowBudgetResumeRequest) (assistantwire.WorkflowBudgetSnapshot, bool, error) {
 	return assistantwire.WorkflowBudgetSnapshot{}, false, nil
+}
+
+func TestUsageDeltaAndTranscriptSumSaturateOnInt64Overflow(t *testing.T) {
+	// 1. NewUsageDelta + TotalTokens must saturate at math.MaxInt64 instead of wrapping negative or zero.
+	d1 := workflowbudget.NewUsageDelta(math.MaxInt64-5, 10, 0, 0, 1.25, 0)
+	if got := d1.TotalTokens(); got != math.MaxInt64 {
+		t.Fatalf("NewUsageDelta(MaxInt64-5, 10).TotalTokens() = %d, want %d", got, int64(math.MaxInt64))
+	}
+	dZeroMod := workflowbudget.NewUsageDelta(math.MaxInt64, math.MaxInt64, 2, 0, 0, 0)
+	if got := dZeroMod.TotalTokens(); got != math.MaxInt64 {
+		t.Fatalf("NewUsageDelta(MaxInt64, MaxInt64, 2, 0).TotalTokens() = %d, want %d", got, int64(math.MaxInt64))
+	}
+
+	pricer := func(model string) *proto.ModelPrice {
+		if model == "test-model" {
+			return &proto.ModelPrice{Input: 1.0, Output: 2.0}
+		}
+		return nil
+	}
+
+	// 2. SumTranscriptUsage must not skip items whose 4 token fields sum to 0 mod 2^64,
+	// and must saturate both per-component sums and TotalTokens() at math.MaxInt64.
+	items := []proto.Item{
+		{
+			Usage: []proto.TokenUsage{
+				{ID: "u1", Model: "test-model", Input: math.MaxInt64 - 5, Output: 1},
+				{ID: "u2", Model: "test-model", Input: 20, Output: math.MaxInt64 - 1},
+			},
+			Fold: &proto.Fold{
+				Usage: []proto.TokenUsage{
+					{ID: "u3", Model: "test-model", Input: math.MaxInt64, Output: math.MaxInt64, CacheRead: 2},
+				},
+			},
+		},
+	}
+	summed := workflowbudget.SumTranscriptUsage(items, pricer)
+	if got := summed.TotalTokens(); got != math.MaxInt64 {
+		t.Fatalf("SumTranscriptUsage.TotalTokens() = %d, want %d", got, int64(math.MaxInt64))
+	}
+
+	// Verify an isolated 0-mod-2^64 item is not treated as empty.
+	zeroModItems := []proto.Item{
+		{
+			Usage: []proto.TokenUsage{
+				{ID: "zm", Model: "test-model", Input: math.MaxInt64, Output: math.MaxInt64, CacheRead: 2},
+			},
+		},
+	}
+	zeroModDelta := workflowbudget.SumTranscriptUsage(zeroModItems, pricer)
+	if got := zeroModDelta.TotalTokens(); got != math.MaxInt64 {
+		t.Fatalf("SumTranscriptUsage(0 mod 2^64).TotalTokens() = %d, want %d", got, int64(math.MaxInt64))
+	}
+
+	// 3. SessionUsageDeltaByModel must saturate across models and not skip 0-mod-2^64 model entries.
+	byModel := map[string]proto.UsageCounts{
+		"m1": {Input: math.MaxInt64 - 5, Output: 1},
+		"m2": {Input: 20, CacheRead: math.MaxInt64},
+		"m3": {Input: math.MaxInt64, Output: math.MaxInt64, CacheRead: 2},
+	}
+	sessDelta := workflowbudget.SessionUsageDeltaByModel(byModel, pricer)
+	if got := sessDelta.TotalTokens(); got != math.MaxInt64 {
+		t.Fatalf("SessionUsageDeltaByModel.TotalTokens() = %d, want %d", got, int64(math.MaxInt64))
+	}
+
+	sessZeroMod := workflowbudget.SessionUsageDeltaByModel(map[string]proto.UsageCounts{
+		"zm": {Input: math.MaxInt64, Output: math.MaxInt64, CacheRead: 2},
+	}, pricer)
+	if got := sessZeroMod.TotalTokens(); got != math.MaxInt64 {
+		t.Fatalf("SessionUsageDeltaByModel(0 mod 2^64).TotalTokens() = %d, want %d", got, int64(math.MaxInt64))
+	}
 }

@@ -104,12 +104,8 @@ func (n *Node) drainAgyProfile(id string) error {
 			return ctx.Err()
 		}
 	}
-	n.mu.Lock()
-	pool := n.agyModelPool
-	n.mu.Unlock()
-	if pool != nil {
-		pool.stopProfile(id)
-	}
+	n.modelAdapterTable()
+	n.adapters.agy.StopProfile(id)
 	if n.runtimes == nil {
 		return nil
 	}
@@ -120,8 +116,4 @@ func (n *Node) drainAgyProfile(id string) error {
 		}
 	}
 	return profile.DrainPeers(ctx, peers, agyProfilePrefix+id)
-}
-
-func (pool *agyModelRunPool) stopProfile(id string) {
-	pool.StopProfile(agyProfileScope(id))
 }
