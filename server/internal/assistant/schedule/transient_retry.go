@@ -152,12 +152,7 @@ func (c *Component) setTransientRandForTest(fn func(int64) int64) {
 	c.sched.Mu.Unlock()
 }
 
-func (c *Component) watchRetryBase() time.Duration {
-	if custom := c.host.RunRetry(); custom > 0 {
-		return custom
-	}
-	return RunRetryDelay
-}
+func (c *Component) watchRetryBase() time.Duration { return c.runRetryDelay() }
 
 func TransientBackoffDelay(base, maxDelay time.Duration, retryNumber int) time.Duration {
 	return scheduledrun.TransientBackoffDelay(base, maxDelay, retryNumber)
@@ -364,7 +359,7 @@ func (c *Component) turnAlreadyNotified(ctx context.Context, machine, sid string
 	if machine == "" || sid == "" {
 		return false
 	}
-	items, ok := c.host.LastTurnItems(ctx, machine, sid)
+	items, ok := c.lastTurnItems(ctx, machine, sid)
 	if !ok || len(items) == 0 {
 		return false
 	}

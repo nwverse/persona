@@ -7,9 +7,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/bgjob/jobstore"
 	dw "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwait"
 	pg "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwaitpg"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -20,10 +22,25 @@ type backgroundDB interface {
 	SupervisedJob(context.Context, bgjobwire.JobID) (bgjobwire.Job, error)
 }
 
+type rawBackgroundDB struct {
+	*db.DB
+	*jobstore.Store
+}
+
+func asBackgroundDB(store any) (backgroundDB, bool) {
+	if st, ok := store.(backgroundDB); ok {
+		return st, true
+	}
+	if database, ok := store.(*db.DB); ok && database != nil {
+		return rawBackgroundDB{DB: database, Store: jobstore.New(database)}, true
+	}
+	return nil, false
+}
+
 // AdmitBackground is called only for a new, explicitly requested wait. A parked
 // review is the durable intent. Rebuilding its registry row bypasses this gate.
 func AdmitBackground(ctx context.Context, store any, project, todo, supervisor, job string, mixed bool) error {
-	db, ok := store.(backgroundDB)
+	db, ok := asBackgroundDB(store)
 	if !ok || mixed || todo == "" || supervisor == "" || job == "" || strings.TrimSpace(job) != job || len(job) > 200 {
 		return ErrRejected
 	}
@@ -88,7 +105,7 @@ func receive(db backgroundDB, st *pg.Store) pg.WakeSinkFunc {
 // RecoverBackground runs at startup and on the existing supervision tick.
 // Drain committed hits even when an unrelated open row cannot be refreshed.
 func RecoverBackground(ctx context.Context, store any) error {
-	db, ok := store.(backgroundDB)
+	db, ok := asBackgroundDB(store)
 	if !ok {
 		return nil
 	}
@@ -116,7 +133,7 @@ func CompleteBackgroundSignal(ctx context.Context, store any, id bgjobwire.JobID
 // CompleteBackground accepts a notification only as a hint. Re-read the
 // trusted state and use the exact registered generation for the transition.
 func CompleteBackground(ctx context.Context, store any, id bgjobwire.JobID) error {
-	db, ok := store.(backgroundDB)
+	db, ok := asBackgroundDB(store)
 	if !ok {
 		return nil
 	}
@@ -157,7 +174,7 @@ func BackgroundSweepHit(ctx context.Context, store any, hasBackground bool, todo
 // BackgroundHit is reached only from a saved wait. The exact intent, including
 // worker wait ID, fences a stale callback after replacement or cancellation.
 func BackgroundHit(ctx context.Context, store any, todo, supervisor, attempt, job string, deadline time.Time) (bool, error) {
-	db, ok := store.(backgroundDB)
+	db, ok := asBackgroundDB(store)
 	if !ok || attempt == "" {
 		return false, ErrRejected
 	}

@@ -2117,7 +2117,7 @@ extension View {
 /// - Narrower regular widths (unfolded iPhone Duo portrait ~669 pt, narrow regular iPad windows/sheets) and all
 ///   compact widths (ordinary iPhone, folded iPhone Duo outer screen) render as a full-width single-column
 ///   `NavigationStack`, avoiding portrait overlay blank panes while preserving `model.settingsPath` across rotations.
-nonisolated enum SettingsSplitLayout {
+enum SettingsSplitLayout {
     static func usesSideBySideSplit(
         isRegularWidth: Bool,
         containerWidth: CGFloat?,
