@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "legacy_manager_without_modules_marker",
+      "projection": "legacy",
+      "node_protocol": 1,
+      "node_capabilities": ["preview", "preview_webrtc_v1"],
+      "module_features": [],
+      "preview_webrtc": true,
+      "wire": {
+        "preview_webrtc": true
+      }
+    },
+    {
+      "name": "module_off_withdraws_preview_webrtc",
+      "projection": "module-off",
+      "node_protocol": 1,
+      "node_capabilities": ["preview", "preview_webrtc_v1"],
+      "module_features": ["modules"],
+      "preview_webrtc": false,
+      "wire": {}
+    },
+    {
+      "name": "module_on_projects_preview_webrtc",
+      "projection": "module-on",
+      "node_protocol": 1,
+      "node_capabilities": ["preview", "preview_webrtc_v1"],
+      "module_features": ["modules", "module.screen-share"],
+      "preview_webrtc": true,
+      "wire": {
+        "preview_webrtc": true
+      }
+    }
+  ]
+}

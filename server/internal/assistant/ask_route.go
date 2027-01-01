@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/shellread"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"slices"
 	"strconv"
 	"strings"
@@ -407,7 +408,7 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 		return false
 	}
 	forget := func() {}
-	if ix.ToolName == workCardTool {
+	if toolcaps.ForQuestion(ix.ToolName).Work() {
 		lookup, done := context.WithTimeout(context.Background(), 3*time.Second)
 		escalated := s.escalatedByID(lookup, ix.ID)
 		var fresh bool
@@ -891,7 +892,7 @@ func (e *interactionExpectation) attribute() {
 }
 func (s *Service) resolveAttributed(ctx context.Context, ix proto.Interaction, r proto.Resolution, remember, steer bool, handed cardbook.Handed) (bool, error) {
 	// A standalone receipt can start a turn. Keep manager-only decisions local.
-	if ix.ToolName == workCardTool && !workResolutionSends(ix, r) {
+	if toolcaps.ForQuestion(ix.ToolName).Work() && !workResolutionSends(ix, r) {
 		r.ReceiptMessage, r.AttachReceipt = "", false
 	}
 	resolve := func(beforeRelease func()) error {

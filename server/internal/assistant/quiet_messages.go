@@ -173,19 +173,18 @@ func (s *Service) deliverKeptRelays(ctx context.Context, id string) (int, error)
 	if err != nil {
 		return 0, err
 	}
-	if len(items) == 0 {
-		go s.drainConversations(machine, []string{id})
-		return 0, nil
-	}
-	senders := keptwatch.WakeSenders(items, relay.WakeSender)
-	keptEffects{s}.MarkConclusions(ctx, items)
-	s.cancelFanoutWakes(context.WithoutCancel(ctx), id, senders)
-	for _, wait := range waits.Waits {
-		if wait.Fanout != nil && wait.Fanout.Target == id && slices.Contains(senders, wait.Fanout.Sender) {
-			s.sendFanout.stopTimer(wait.ID)
+	s.relays.RetryNow(ctx, id)
+	if len(items) > 0 {
+		senders := keptwatch.WakeSenders(items, relay.WakeSender)
+		keptEffects{s}.MarkConclusions(ctx, items)
+		s.cancelFanoutWakes(context.WithoutCancel(ctx), id, senders)
+		for _, wait := range waits.Waits {
+			if wait.Fanout != nil && wait.Fanout.Target == id && slices.Contains(senders, wait.Fanout.Sender) {
+				s.sendFanout.stopTimer(wait.ID)
+			}
 		}
+		s.publish(context.WithoutCancel(ctx))
 	}
-	s.publish(context.WithoutCancel(ctx))
 	go s.drainConversations(machine, []string{id})
 	return len(items), nil
 }

@@ -177,7 +177,7 @@ func StartupRefused(delivered, code, reason string) bool {
 		return false
 	}
 	switch code {
-	case assistantwire.CodeAssistantStartFailed, assistantwire.CodeCodexWriterBusy, proto.CodeClaudeMissing, proto.CodeLauncherMissing:
+	case assistantwire.CodeAssistantStartFailed, assistantwire.CodeCodexWriterBusy, assistantwire.CodeCodexHomeMismatch, proto.CodeClaudeMissing, proto.CodeLauncherMissing:
 		return true
 	case assistantwire.CodeConversationBusy:
 		return reason == "runner_still_running" || reason == "runner_retire_timeout"

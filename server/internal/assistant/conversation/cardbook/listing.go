@@ -105,12 +105,11 @@ func (b *Book) SyncListed(l NodeList, now time.Time) Listed {
 			continue
 		}
 		c := listedCard(ix, intent, l.Answer)
-		if screencard.CoversScreen(c.ix, true) {
-			for _, old := range b.cards {
-				if old.ix.Kind == proto.IxScreen && old.ix.MachineID == ix.MachineID && old.ix.SessionID == ix.SessionID {
-					b.removeLocked(old)
-					out.Screens = append(out.Screens, old)
-				}
+		for _, old := range b.cards {
+			if old.ix.Kind == proto.IxScreen && old.ix.MachineID == ix.MachineID && old.ix.SessionID == ix.SessionID &&
+				(screencard.CoversScreen(c.ix, true) || b.screens.ClaimQuestion(c.ix, old.ix, now)) {
+				b.removeLocked(old)
+				out.Screens = append(out.Screens, old)
 			}
 		}
 		c.nativeHeard = codexq.FirstHeard(now, recs[ix.ID], ix, askround.SameDurableOccurrence)

@@ -119,7 +119,7 @@ func (f *rtcDarwinProbeFixture) calls() []string {
 }
 
 func TestRTCDarwinFFmpegPathsAreFixedAbsolutePaths(t *testing.T) {
-	want := []string{"/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg", "/bin/ffmpeg"}
+	want := []string{"/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg", "/usr/bin/ffmpeg", "/bin/ffmpeg"}
 	got := rtcDarwinFFmpegPaths
 	if len(got) != len(want) {
 		t.Fatalf("fixed ffmpeg paths = %v, want %v", got, want)
@@ -129,6 +129,36 @@ func TestRTCDarwinFFmpegPathsAreFixedAbsolutePaths(t *testing.T) {
 			t.Fatalf("fixed ffmpeg path %d = %q, want %q", i, got[i], want[i])
 		}
 	}
+	// The leading Homebrew and MacPorts paths match the documented screen x264 probe order.
+	for i, path := range screenFFmpegPaths {
+		if got[i] != path {
+			t.Fatalf("fixed ffmpeg path %d = %q, want screen x264 path %q", i, got[i], path)
+		}
+	}
+}
+
+func TestRTCDarwinFFmpegPathsIncludeDocumentedMacPortsPath(t *testing.T) {
+	for i, want := range screenFFmpegPaths {
+		if i >= len(rtcDarwinFFmpegPaths) || rtcDarwinFFmpegPaths[i] != want {
+			t.Fatalf("fixed ffmpeg path %d = %q, want %q from the documented screen x264 order", i, rtcDarwinFFmpegPaths[min(i, len(rtcDarwinFFmpegPaths)-1)], want)
+		}
+	}
+	macPorts := rtcDarwinIndexOfString(rtcDarwinFFmpegPaths, "/opt/local/bin/ffmpeg")
+	if macPorts < 0 {
+		t.Fatalf("fixed ffmpeg paths %v lack the MacPorts path /opt/local/bin/ffmpeg", rtcDarwinFFmpegPaths)
+	}
+	if homebrew := rtcDarwinIndexOfString(rtcDarwinFFmpegPaths, "/opt/homebrew/bin/ffmpeg"); homebrew < 0 || homebrew >= macPorts {
+		t.Fatalf("MacPorts path index %d must follow Homebrew in %v", macPorts, rtcDarwinFFmpegPaths)
+	}
+}
+
+func rtcDarwinIndexOfString(values []string, want string) int {
+	for i, v := range values {
+		if v == want {
+			return i
+		}
+	}
+	return -1
 }
 
 func TestRTCDarwinProbeSelectsInFixedOrder(t *testing.T) {
@@ -931,10 +961,16 @@ func TestRTCDarwinFFmpegEncoderHelperProcess(t *testing.T) {
 		select {}
 	case "sleep":
 		select {}
+	case "sink":
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	case "eof-fail":
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(3)
 	}
 }
 
-func rtcDarwinTestFFmpegCommand(t *testing.T, mode string, extraEnv ...string) func(string, []string) *exec.Cmd {
+func rtcDarwinTestFFmpegCommand(t testing.TB, mode string, extraEnv ...string) func(string, []string) *exec.Cmd {
 	t.Helper()
 	return func(string, []string) *exec.Cmd {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestRTCDarwinFFmpegEncoderHelperProcess$", "--")
@@ -943,7 +979,7 @@ func rtcDarwinTestFFmpegCommand(t *testing.T, mode string, extraEnv ...string) f
 	}
 }
 
-func withRTCDarwinTestFFmpegCommand(t *testing.T, command func(string, []string) *exec.Cmd) {
+func withRTCDarwinTestFFmpegCommand(t testing.TB, command func(string, []string) *exec.Cmd) {
 	t.Helper()
 	old := rtcDarwinFFmpegCommand
 	t.Cleanup(func() { rtcDarwinFFmpegCommand = old })
@@ -957,7 +993,7 @@ func TestRTCDarwinFFmpegEncoderForwardsSamplesAndReapsOnClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := enc.(*rtcDarwinFFmpegEncoder)
-	pid := raw.cmd.Process.Pid
+	pid := raw.currentProcess().cmd.Process.Pid
 	frame := screenport.PreviewVideoFrame{JPEG: []byte{0xff, 0xd8, 0xff, 0xd9}, Width: 4, Height: 4}
 	for i := 0; i < 4; i++ {
 		if err := enc.WriteFrame(frame); err != nil {
@@ -1015,7 +1051,7 @@ func TestRTCDarwinFFmpegEncoderUnexpectedExitReportsError(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := enc.(*rtcDarwinFFmpegEncoder)
-	pid := raw.cmd.Process.Pid
+	pid := raw.currentProcess().cmd.Process.Pid
 	if err := enc.WriteFrame(screenport.PreviewVideoFrame{JPEG: []byte{0xff, 0xd8, 0xff, 0xd9}, Width: 4, Height: 4}); err != nil {
 		t.Fatalf("WriteFrame: %v", err)
 	}
@@ -1048,7 +1084,7 @@ func TestRTCDarwinFFmpegEncoderCloseKillsProcessGroupWithoutZombie(t *testing.T)
 		t.Fatal(err)
 	}
 	raw := enc.(*rtcDarwinFFmpegEncoder)
-	parentPID := raw.cmd.Process.Pid
+	parentPID := raw.currentProcess().cmd.Process.Pid
 	var grandchildPID int
 	eventually(t, "helper wrote the grandchild pid", func() bool {
 		data, err := os.ReadFile(pidFile)
@@ -1221,7 +1257,7 @@ func TestRTCDarwinFFmpegEncoderTeardownOnServiceEndAll(t *testing.T) {
 	if raw == nil {
 		t.Fatal("offer did not start the darwin encoder")
 	}
-	parentPID := raw.cmd.Process.Pid
+	parentPID := raw.currentProcess().cmd.Process.Pid
 	var grandchildPID int
 	eventually(t, "helper wrote the grandchild pid", func() bool {
 		data, err := os.ReadFile(pidFile)
@@ -1309,5 +1345,432 @@ func TestRTCDarwinVideoToolboxLiveSmoke(t *testing.T) {
 	}
 	if err := enc.Err(); err != nil {
 		t.Fatalf("Err after clean Close = %v", err)
+	}
+}
+
+func TestRTCDarwinProbeFallsThroughFixedPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		firstList      string
+		firstListErr   error
+		firstSelfErrs  map[string]error
+		secondList     string
+		secondSelfErrs map[string]error
+		wantKind       string
+		wantPath       string
+		wantEncoder    string
+		wantList       []string
+		wantSelf       []string
+	}{
+		{
+			name:        "first binary lacks h264 encoders",
+			firstList:   darwinEncoderList("libx265"),
+			secondList:  darwinEncoderList("h264_videotoolbox", "libx264"),
+			wantKind:    rtcVideoEncoderVideoToolbox,
+			wantPath:    "second",
+			wantEncoder: "h264_videotoolbox",
+			wantList:    []string{"first", "second"},
+			wantSelf:    []string{"second/videotoolbox"},
+		},
+		{
+			name:          "first binary lacks videotoolbox and its libx264 fails self-test",
+			firstList:     darwinEncoderList("h264_videotoolbox"),
+			firstSelfErrs: map[string]error{rtcVideoEncoderVideoToolbox: errRTCVideoEncoderRejected},
+			secondList:    darwinEncoderList("libx264"),
+			wantKind:      rtcVideoEncoderLibX264,
+			wantPath:      "second",
+			wantEncoder:   "libx264",
+			wantList:      []string{"first", "second"},
+			wantSelf:      []string{"first/videotoolbox", "second/libx264"},
+		},
+		{
+			name:         "first binary encoder list fails",
+			firstListErr: os.ErrPermission,
+			secondList:   darwinEncoderList("libx264"),
+			wantKind:     rtcVideoEncoderLibX264,
+			wantPath:     "second",
+			wantEncoder:  "libx264",
+			wantList:     []string{"first", "second"},
+			wantSelf:     []string{"second/libx264"},
+		},
+		{
+			name:           "no fixed path has a usable encoder",
+			firstList:      darwinEncoderList("libx265"),
+			secondList:     darwinEncoderList("h264_videotoolbox"),
+			secondSelfErrs: map[string]error{rtcVideoEncoderVideoToolbox: errRTCVideoEncoderRejected},
+			wantKind:       rtcVideoEncoderCDP,
+			wantList:       []string{"first", "second"},
+			wantSelf:       []string{"second/videotoolbox"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRTCDarwinProbeFixture(t, nil)
+			second := filepath.Join(t.TempDir(), "ffmpeg-second")
+			if err := os.WriteFile(second, []byte("fake ffmpeg second"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			missing := filepath.Join(t.TempDir(), "missing")
+			rtcDarwinFFmpegPaths = []string{missing, f.path, second}
+			rtcDarwinProbe = &rtcDarwinEncoderProbe{}
+			names := map[string]string{f.path: "first", second: "second"}
+			var mu sync.Mutex
+			var listCalls, selfCalls []string
+			rtcDarwinListEncoders = func(ctx context.Context, path string) (string, error) {
+				mu.Lock()
+				listCalls = append(listCalls, names[path])
+				mu.Unlock()
+				if names[path] == "first" {
+					return tc.firstList, tc.firstListErr
+				}
+				return tc.secondList, nil
+			}
+			rtcDarwinEncoderSelfTest = func(ctx context.Context, path string, kind string, cfg rtcVideoConfig) error {
+				name := names[path]
+				mu.Lock()
+				selfCalls = append(selfCalls, name+"/"+kind)
+				mu.Unlock()
+				errs := tc.firstSelfErrs
+				if name == "second" {
+					errs = tc.secondSelfErrs
+				}
+				return errs[kind]
+			}
+			selection := selectRTCVideoEncoder(context.Background(), defaultRTCVideoConfig())
+			if selection.Kind != tc.wantKind {
+				t.Fatalf("selection kind = %q, want %q", selection.Kind, tc.wantKind)
+			}
+			if tc.wantKind == rtcVideoEncoderCDP {
+				if selection.Start != nil {
+					t.Fatal("CDP fallback returned an encoder starter")
+				}
+			} else {
+				if selection.Start == nil {
+					t.Fatal("selected encoder has no starter")
+				}
+				var startedPath string
+				var startedArgs []string
+				withRTCDarwinTestFFmpegCommand(t, func(path string, args []string) *exec.Cmd {
+					startedPath = path
+					startedArgs = append([]string(nil), args...)
+					cmd := exec.Command(os.Args[0], "-test.run=^TestRTCDarwinFFmpegEncoderHelperProcess$", "--")
+					cmd.Env = []string{"PERSONA_TEST_RTC_DARWIN_FFMPEG_HELPER=sink"}
+					return cmd
+				})
+				enc, err := selection.Start(context.Background())
+				if err != nil {
+					t.Fatalf("start selected encoder: %v", err)
+				}
+				_ = enc.Close()
+				if startedPath != second {
+					t.Fatalf("started encoder path = %q, want fallthrough path %q", startedPath, second)
+				}
+				if got := rtcDarwinArgValue(startedArgs, "-c:v"); got != tc.wantEncoder {
+					t.Fatalf("started encoder = %q, want %q", got, tc.wantEncoder)
+				}
+			}
+			mu.Lock()
+			gotList := append([]string(nil), listCalls...)
+			gotSelf := append([]string(nil), selfCalls...)
+			mu.Unlock()
+			if strings.Join(gotList, ",") != strings.Join(tc.wantList, ",") {
+				t.Fatalf("encoder list calls = %v, want %v", gotList, tc.wantList)
+			}
+			if strings.Join(gotSelf, ",") != strings.Join(tc.wantSelf, ",") {
+				t.Fatalf("self-test calls = %v, want %v", gotSelf, tc.wantSelf)
+			}
+		})
+	}
+}
+
+func TestRTCDarwinProbeFallthroughCacheTracksEveryCandidate(t *testing.T) {
+	f := newRTCDarwinProbeFixture(t, nil)
+	second := filepath.Join(t.TempDir(), "ffmpeg-second")
+	if err := os.WriteFile(second, []byte("fake ffmpeg second"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rtcDarwinFFmpegPaths = []string{f.path, second}
+	rtcDarwinProbe = &rtcDarwinEncoderProbe{}
+	var mu sync.Mutex
+	var paths []string
+	rtcDarwinListEncoders = func(ctx context.Context, path string) (string, error) {
+		mu.Lock()
+		paths = append(paths, path)
+		mu.Unlock()
+		if path == f.path {
+			return darwinEncoderList("libx265"), nil
+		}
+		return darwinEncoderList("h264_videotoolbox"), nil
+	}
+	rtcDarwinEncoderSelfTest = func(ctx context.Context, path string, kind string, cfg rtcVideoConfig) error {
+		return nil
+	}
+	first := selectRTCVideoEncoder(context.Background(), defaultRTCVideoConfig())
+	again := selectRTCVideoEncoder(context.Background(), defaultRTCVideoConfig())
+	if first.Kind != rtcVideoEncoderVideoToolbox || again.Kind != rtcVideoEncoderVideoToolbox {
+		t.Fatalf("selections = %q, %q, want videotoolbox", first.Kind, again.Kind)
+	}
+	mu.Lock()
+	got := append([]string(nil), paths...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != f.path || got[1] != second {
+		t.Fatalf("list calls = %v, want one cached probe over both fixed paths", got)
+	}
+	// Changing the fallback file invalidates the cached answer for the whole candidate set.
+	if err := os.WriteFile(second, []byte("fake ffmpeg second upgraded"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := selectRTCVideoEncoder(context.Background(), defaultRTCVideoConfig()).Kind; got != rtcVideoEncoderVideoToolbox {
+		t.Fatalf("post-upgrade selection = %q, want videotoolbox", got)
+	}
+	mu.Lock()
+	pathCount := len(paths)
+	mu.Unlock()
+	if pathCount != 4 {
+		t.Fatalf("list calls after fallback file change = %d, want 4", pathCount)
+	}
+}
+
+func TestRTCDarwinProbeFailureCacheSpansAllFixedPaths(t *testing.T) {
+	f := newRTCDarwinProbeFixture(t, nil)
+	second := filepath.Join(t.TempDir(), "ffmpeg-second")
+	if err := os.WriteFile(second, []byte("fake ffmpeg second"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rtcDarwinFFmpegPaths = []string{f.path, second}
+	rtcDarwinProbe = &rtcDarwinEncoderProbe{}
+	var mu sync.Mutex
+	var paths []string
+	rtcDarwinListEncoders = func(ctx context.Context, path string) (string, error) {
+		mu.Lock()
+		paths = append(paths, path)
+		mu.Unlock()
+		return darwinEncoderList("libx265"), nil
+	}
+	if got := selectRTCVideoEncoder(context.Background(), defaultRTCVideoConfig()).Kind; got != rtcVideoEncoderCDP {
+		t.Fatalf("selection = %q, want cdp", got)
+	}
+	f.now = f.now.Add(30 * time.Second)
+	if got := selectRTCVideoEncoder(context.Background(), defaultRTCVideoConfig()).Kind; got != rtcVideoEncoderCDP {
+		t.Fatalf("cached selection = %q, want cdp", got)
+	}
+	mu.Lock()
+	pathCount := len(paths)
+	mu.Unlock()
+	if pathCount != 2 {
+		t.Fatalf("list calls while failure cached = %d, want 2", pathCount)
+	}
+	f.now = f.now.Add(31 * time.Second)
+	if got := selectRTCVideoEncoder(context.Background(), defaultRTCVideoConfig()).Kind; got != rtcVideoEncoderCDP {
+		t.Fatalf("retried selection = %q, want cdp", got)
+	}
+	mu.Lock()
+	pathCount = len(paths)
+	mu.Unlock()
+	if pathCount != 4 {
+		t.Fatalf("list calls after failure retry = %d, want 4", pathCount)
+	}
+}
+
+func TestRTCDarwinFFmpegEncoderReinitializesOnGeometryChange(t *testing.T) {
+	base := rtcDarwinTestFFmpegCommand(t, "echo")
+	var mu sync.Mutex
+	var starts []*exec.Cmd
+	var startArgs [][]string
+	withRTCDarwinTestFFmpegCommand(t, func(path string, args []string) *exec.Cmd {
+		cmd := base(path, args)
+		mu.Lock()
+		starts = append(starts, cmd)
+		startArgs = append(startArgs, append([]string(nil), args...))
+		mu.Unlock()
+		return cmd
+	})
+	enc, err := startRTCDarwinFFmpeg(context.Background(), "/usr/bin/ffmpeg", rtcVideoEncoderVideoToolbox, defaultRTCVideoConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := enc.(*rtcDarwinFFmpegEncoder)
+	startCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(starts)
+	}
+	jpeg := []byte{0xff, 0xd8, 0xff, 0xd9}
+	// Small landscape frame establishes the initial geometry without restarting.
+	if err := enc.WriteFrame(screenport.PreviewVideoFrame{JPEG: jpeg, Width: 641, Height: 361}); err != nil {
+		t.Fatalf("landscape WriteFrame: %v", err)
+	}
+	if got := startCount(); got != 1 {
+		t.Fatalf("starts after first frame = %d, want 1", got)
+	}
+	firstProcess := raw.currentProcess()
+	firstPID := firstProcess.cmd.Process.Pid
+	// A repeated frame with the same geometry keeps the running process.
+	if err := enc.WriteFrame(screenport.PreviewVideoFrame{JPEG: jpeg, Width: 641, Height: 361}); err != nil {
+		t.Fatalf("repeated landscape WriteFrame: %v", err)
+	}
+	if got := startCount(); got != 1 {
+		t.Fatalf("starts after same-size frame = %d, want 1", got)
+	}
+	if raw.currentProcess() != firstProcess {
+		t.Fatal("same-size frame replaced the encoder process")
+	}
+	// Larger portrait frame changes both dimensions and aspect ratio: the encoder process restarts.
+	portrait := screenport.PreviewVideoFrame{JPEG: jpeg, Width: 1281, Height: 1921}
+	if err := enc.WriteFrame(portrait); err != nil {
+		t.Fatalf("portrait WriteFrame: %v", err)
+	}
+	if got := startCount(); got != 2 {
+		t.Fatalf("starts after landscape to larger portrait = %d, want 2", got)
+	}
+	secondProcess := raw.currentProcess()
+	if secondProcess == firstProcess {
+		t.Fatal("geometry change reused the old encoder process")
+	}
+	secondPID := secondProcess.cmd.Process.Pid
+	if secondPID == firstPID {
+		t.Fatalf("geometry change reused pid %d", firstPID)
+	}
+	waitWithin(t, 2*time.Second, "old encoder process reaped after resize", func() bool {
+		return errors.Is(syscall.Kill(firstPID, 0), syscall.ESRCH)
+	})
+	// The restarted process uses the same bounded argv and its scale filter keeps even output dimensions >= 2.
+	mu.Lock()
+	restartedArgs := append([]string(nil), startArgs[1]...)
+	mu.Unlock()
+	vf := rtcDarwinArgValue(restartedArgs, "-vf")
+	scale := strings.SplitN(vf, ",format=", 2)[0]
+	boundW, boundH := rtcDarwinParseScale(t, scale)
+	targetW := rtcDarwinExpectedTarget(boundW, portrait.Width)
+	targetH := rtcDarwinExpectedTarget(boundH, portrait.Height)
+	outW, outH := rtcDarwinScaleOutput(portrait.Width, portrait.Height, targetW, targetH)
+	if outW%2 != 0 || outH%2 != 0 || outW < 2 || outH < 2 {
+		t.Fatalf("restarted scale output %dx%d is not even and >= 2", outW, outH)
+	}
+	// Stable frames on the new process do not restart again and deliver samples on the shared stream.
+	if err := enc.WriteFrame(portrait); err != nil {
+		t.Fatalf("second portrait WriteFrame: %v", err)
+	}
+	if err := enc.WriteFrame(portrait); err != nil {
+		t.Fatalf("third portrait WriteFrame: %v", err)
+	}
+	if got := startCount(); got != 2 {
+		t.Fatalf("starts after stable portrait frames = %d, want 2", got)
+	}
+	wantUnit := []byte{0, 0, 0, 1, 0x65, 0x80, 0x01}
+	select {
+	case sample, ok := <-enc.Samples():
+		if !ok {
+			t.Fatalf("samples closed after resize: %v", enc.Err())
+		}
+		if !bytes.Equal(sample.Data, wantUnit) {
+			t.Fatalf("sample after resize = %x, want %x", sample.Data, wantUnit)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for a sample from the restarted encoder")
+	}
+	// A rotation back to landscape restarts again and reaps the portrait process.
+	landscape := screenport.PreviewVideoFrame{JPEG: jpeg, Width: 1921, Height: 1281}
+	if err := enc.WriteFrame(landscape); err != nil {
+		t.Fatalf("rotated WriteFrame: %v", err)
+	}
+	if got := startCount(); got != 3 {
+		t.Fatalf("starts after rotation = %d, want 3", got)
+	}
+	thirdProcess := raw.currentProcess()
+	if thirdProcess == secondProcess {
+		t.Fatal("rotation reused the portrait encoder process")
+	}
+	waitWithin(t, 2*time.Second, "portrait encoder process reaped after rotation", func() bool {
+		return errors.Is(syscall.Kill(secondPID, 0), syscall.ESRCH)
+	})
+	thirdPID := thirdProcess.cmd.Process.Pid
+	start := time.Now()
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("Close after resize took %s, want bounded teardown", elapsed)
+	}
+	waitWithin(t, 2*time.Second, "final encoder process reaped after Close", func() bool {
+		return errors.Is(syscall.Kill(thirdPID, 0), syscall.ESRCH)
+	})
+}
+
+func TestRTCDarwinFFmpegEncoderGeometryChangeAfterUnexpectedExitDoesNotRestart(t *testing.T) {
+	base := rtcDarwinTestFFmpegCommand(t, "eof-fail")
+	var mu sync.Mutex
+	spawns := 0
+	withRTCDarwinTestFFmpegCommand(t, func(path string, args []string) *exec.Cmd {
+		mu.Lock()
+		spawns++
+		mu.Unlock()
+		return base(path, args)
+	})
+	oldHook := rtcDarwinBeforeRetireProcess
+	t.Cleanup(func() { rtcDarwinBeforeRetireProcess = oldHook })
+	hookJoined := false
+	rtcDarwinBeforeRetireProcess = func(p *rtcDarwinFFmpegProcess) {
+		// Closing the helper's stdin makes it exit with an error without any shell or signal, racing the
+		// geometry-change retirement just as an external encoder crash would.
+		_ = p.stdin.Close()
+		select {
+		case <-p.done:
+			hookJoined = true
+		case <-time.After(3 * time.Second):
+		}
+	}
+	enc, err := startRTCDarwinFFmpeg(context.Background(), "/usr/bin/ffmpeg", rtcVideoEncoderVideoToolbox, defaultRTCVideoConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := enc.(*rtcDarwinFFmpegEncoder)
+	defer func() { _ = enc.Close() }()
+	jpeg := []byte{0xff, 0xd8, 0xff, 0xd9}
+	if err := enc.WriteFrame(screenport.PreviewVideoFrame{JPEG: jpeg, Width: 320, Height: 180}); err != nil {
+		t.Fatalf("first WriteFrame: %v", err)
+	}
+	oldPID := raw.currentProcess().cmd.Process.Pid
+	// The old process is still running, so the geometry-change frame enters reinitialize with no error yet. The
+	// hook then lets the old process exit unexpectedly and waits until its pump and reaper have recorded the
+	// failure, closed the shared sample stream and closed the process done channel.
+	writeErr := enc.WriteFrame(screenport.PreviewVideoFrame{JPEG: jpeg, Width: 720, Height: 1280})
+	if !hookJoined {
+		t.Fatal("old encoder process did not exit and reap during the geometry-change frame")
+	}
+	if writeErr == nil {
+		t.Fatal("geometry-change WriteFrame after unexpected exit succeeded, want the unexpected-exit error")
+	}
+	if !strings.Contains(writeErr.Error(), "exited") {
+		t.Fatalf("geometry-change WriteFrame error = %v, want unexpected-exit error", writeErr)
+	}
+	mu.Lock()
+	spawnCount := spawns
+	mu.Unlock()
+	if spawnCount != 1 {
+		t.Fatalf("encoder process spawns = %d, want 1 (no replacement after unexpected exit)", spawnCount)
+	}
+	if got := raw.currentProcess(); got != nil {
+		t.Fatalf("active encoder process after failed geometry change = %v, want nil", got)
+	}
+	select {
+	case _, ok := <-enc.Samples():
+		if ok {
+			t.Fatal("sample delivered after unexpected exit")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sample stream was not closed after unexpected exit")
+	}
+	if err := enc.Err(); err == nil || !strings.Contains(err.Error(), "exited") {
+		t.Fatalf("Err = %v, want unexpected-exit error", err)
+	}
+	waitWithin(t, 2*time.Second, "unexpectedly exited encoder process reaped", func() bool {
+		return errors.Is(syscall.Kill(oldPID, 0), syscall.ESRCH)
+	})
+	start := time.Now()
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Close after failed geometry change took %s, want bounded teardown", elapsed)
 	}
 }
