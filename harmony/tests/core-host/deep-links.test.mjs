@@ -34,6 +34,9 @@ for (const [operation, count] of Object.entries(counts)) {
   }
 }
 assert.equal(cases.length, 110);
+const owners = read('spec/fixtures/deep-links/owner-paths.json');
+assert.equal(owners.version, 1);
+assert.equal(owners.parse.length, 12);
 
 async function replay(project) {
   let routes = 0;
@@ -50,10 +53,14 @@ async function replay(project) {
     }
   }
   assert.equal(routes, 14);
+  for (const { name, url, ...expected } of owners.parse) {
+    assert.deepEqual(await project({ operation: 'parse', url, hubs: [] }), expected, name);
+  }
 }
 
 const refused = { operation: 'parse', url: 'persona://open/%252e%252e/todos', hubs: [], desktop: true };
 const malformed = [{}, [], ['build', { page: 'persona' }], { operation: 'build', page: { page: 'todo', id: '' } },
+  { operation: 'build', page: { page: 'knowledge', kind: 'future' } },
   { operation: 'links', page: { page: 'agents' } }, { ...refused, hubs: [['h', []]] }, { ...refused, page: null }];
 
 test('ArkTS host: deep links 110/110, including page refusals and filtered Desktop routes', async t => {

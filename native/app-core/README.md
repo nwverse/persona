@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `recents`, `turns` / `task_index` / `viewed_images` / `fold_changes` / `fold_sources`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `card_actions` / `recents`, `turns` / `task_index` / `viewed_images` / `fold_changes` / `fold_sources`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -124,7 +124,8 @@ emulator results never fill the physical-device column.
 | `chat_search` | [20 chat items](../../spec/fixtures/chat-search/README.md), malformed input and bounded invariants | Full 20, debug/test only | Full 20, independent C11 client | | Full 20 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52095) | No device run |
 | `inbox` | [65 list and section bar cases](../../spec/fixtures/inbox/README.md), malformed inputs and four bounded state matrices | Full 65, debug/test only | Full 65, independent C11 client | | Full 65 through both the helper and registered hook | Export and declaration checked, module not loaded | Android Debug comparison; HarmonyOS filtered section bar (#52150) | No device run |
 | `fold_changes` / `fold_sources` | [13 changed-file](../../spec/fixtures/fold-changes/README.md) and [11 source](../../spec/fixtures/fold-sources/README.md) cases, malformed inputs and bounded matrices | All 24, debug/test only | All 24, independent C11 client | | All 24 through the helper and optional hooks | Export and declaration checks only | No production consumer (#52259) | No device run |
-| `deep_links` | [28 paths, 4 link pairs and 78 parses](../../spec/fixtures/deep-links/README.md), encoding, hub ownership and refusal matrices | All 110, debug/test only | All 110, independent C11 client | | All 110 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52246) | No device run |
+| `deep_links` | [28 paths, 4 link pairs and 78 parses](../../spec/fixtures/deep-links/README.md), 12 Settings owner paths, encoding, paired hub and refusal matrices | 110 + 12, debug/test only | 110 + 12, independent C11 client | | 110 + 12 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52246, #52322) | No device run |
+| `card_actions` | [33 pending cards and 4 direction and review cases](../../spec/fixtures/card-actions/README.md), bounded decisions and interaction states | 33 + 4, debug/test only | 33 + 4, independent C11 client | | 33 + 4 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52322) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `stream_chunks` / `stream_repair` | Split 21; repair covers fence, table, final-marker, inline, math-end and plain-open-fence source-derived assertions | Split 21; repair 21 fence + 6 end, 22 table + 15 end, 14 final-marker, 51 explicit inline + 13 boundary, 6 explicit math end + 57 boundary expectations and 342 mixed-reply prefixes; plain fence 5 explicit + 31 boundary | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split 21 on macOS; repair not implemented | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split NAPI unexecuted; repair and plain-fence NAPI exports committed, real NAPI not executed | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -450,6 +451,19 @@ uses Go's `PathEscape` for each segment and `QueryEscape` for nonempty values in
 writes `purpose`, `channel`, `connector` or `extension`; the reader also understands `state` and `integration`.
 Client-only screens and Settings actions are not part of the projection.
 
+Knowledge kinds and Settings tabs decode to distinct enums that keep unrecognized values as `Unknown(String)`.
+An empty list kind opens `/kb`; an empty entry kind or unknown kind cannot name a page, so both writers reject it.
+A future Settings tab, unlike a kind, is a query hint. Go writes its spelling without an item and Web reads it as
+Settings without selecting a tab. The native projection preserves this distinction.
+
+[Owner paths](../../spec/fixtures/deep-links/owner-paths.json) follow Web's `parseSettingsPath`. A list owner is
+also the default for an unowned detail, including a nested market or channel item. Query managers precede the
+path owner. Keep a second distinct owner as `otherManager` for integrations so a conflict stays visible. Decode
+legacy `sources` state once, but leave the inner state escaped for an integration's `-sources` route. Older
+pushes used `/settings/extensions/-market/<market>/<id>`. Return the canonical `integrations` tab for those
+links, as the [route table](../../docs/protocol/deep-links.md) requires. Web resolves the same item one step
+later, in its [legacy integration router](../../web/src/views/settings/integrations/compat/legacy-routes.ts).
+
 For web links, match the host without case or IPv6 brackets and compare effective ports, not schemes. Match
 whole raw path prefixes before unescaping, preferring the longest, then the first profile. A web host that is
 not a native pairing identity (for example an internationalized name not in ASCII form) stays external. An app
@@ -478,11 +492,49 @@ Go toolchain. Run from `native/app-core`:
 cargo test --locked -p persona-core --test deep_links_projection differential_against_go_web_and_desktop -- --ignored --nocapture
 ```
 
-The runner adds a test with `go test -overlay` to call the existing fixture adapter, `Web` and `App` (600 writes).
-It loads Web's `appPage`, `linkRoute` and `pageOfPath` and Desktop's `parseDeepLink` (948 page and route checks,
-plus 114 Desktop refusals). It also checks both app schemes against Web's `APP_SCHEMES` and Desktop.
-The JS readers do not classify native rejection reasons. Those and overlapping paired hub addresses are
-checked independently against the native contract.
+The runner adds a test with `go test -overlay` to call the existing fixture adapter, `Web` and `App` (894 writes).
+It loads Web's `appPage`, `linkRoute` and `pageOfPath` and Desktop's `parseDeepLink` (3,436 page and route checks,
+plus 114 Desktop refusals). It also checks both app schemes, all eight kinds and the 21 tabs with their item keys.
+For ten intentionally invalid kinds, the low-level Go helpers still produce strings. Both readers reject these
+as non-pages, and the native writer rejects them before emitting a link. The JS readers do not classify native
+rejection reasons. Those and overlapping paired hub addresses are checked against the native contract.
+
+## Pending card actions (#52322)
+
+`persona_core::card_actions::project_json` replays a single snapshot offline for native client developers. The
+hub still decides every production card. This comparison never answers a question, selects a destination for the
+user, grants permission or replaces a server-provided card. Run the synchronous projection off the UI thread.
+
+Pass just the `input` object from [the shared contract](../../spec/fixtures/card-actions/README.md), not the case,
+its expected result or its history:
+
+- `decision` takes `facts`, `expired` and optionally `direction_leaders` (the caller's current leader conversation
+  IDs). Select the first nonblank direction, supervisor or origin before testing membership. Only a current leader
+  gets an `ask_in_direction` target, directly after `ask_in_main`. Compare the latest review and dismissal by instant.
+  A refused recorded answer keeps only `later` and enabled `dismiss`, even without a review.
+- `interaction` takes the wire `interaction`. Derive the class, `requires_review` and secondary actions from its
+  fields, ignoring any old `card`. The terminal command heading uses an ASCII word boundary.
+- `reply_draft` and `write_back` need no other input. Both use `confirm_send`; only the draft has secondary actions
+  here. Write-back buttons belong to its separate offers.
+
+The [wire schema](../../schema/wire/card-actions.schema.json) generates `PendingCard` and both closed enums,
+including raw unknown values. Regenerate with `python3 scripts/gen/extension_schema.py` from the repository root.
+A valid request without a card returns `{}`. Invalid input returns an empty owned buffer from
+`persona_core_project_card_actions`, an empty string from `NativeBridge.projectCardActions` or a NAPI error from
+`coreProjectCardActions`. Android Release exports neither the C nor JNI replay. The optional HarmonyOS registry
+leaves a missing hook unbound and returns an empty string on failure. No production page calls it.
+
+All four replays check [33 ordered names](tests/card_actions_manifest.json) against the original table and compare
+four [additional cases](../../spec/fixtures/card-actions/leader-and-review.json) separately. The bounded suite adds
+2,304 decision states, 48 ownership and dismissal cases (including missing and null leader lists), 3,072 interaction
+states and 64 command boundaries. The optional differential runs all 5,525 inputs through `DecisionCard`,
+`DecisionCardWithDirection`, the real interaction
+JSON writer, `ReplyDraftCard` and `WriteBackCard` using a Go test overlay. It needs Python 3 and the server Go
+toolchain. From `native/app-core`:
+
+```sh
+cargo test --locked -p persona-core --test card_actions_projection differential_against_go -- --ignored --nocapture
+```
 
 ## Android comparisons and HarmonyOS consumers (#52150)
 
@@ -630,7 +682,8 @@ unchanged fixtures through every pure C projection: sort's `empty_list` and the 
 snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 14 lists and 3 related-key sets,
 `persona_core_project_session_search` for 32 shared and two Web-specific result arrays,
 `persona_core_project_chat_search` for all 20 field and index pairs,
-`persona_core_project_deep_links` for 28 paths, 4 link pairs and 78 parses,
+`persona_core_project_deep_links` for 28 paths, 4 link pairs, 78 parses and 12 owner paths,
+`persona_core_project_card_actions` for all 33 pending card cases and four direction and review checks,
 `persona_core_project_inbox` for 65 item, list and bar results, `persona_core_project_sidebar_chats` for the 39 sidebar
 snapshots, `persona_core_project_fold_changes` and `persona_core_project_fold_sources` for the 13 and 11 work
 summaries (including swapped-manifest controls), `persona_core_project_answer` and
@@ -658,7 +711,7 @@ inputs and the executable stay under the ignored `native/app-core/target/` direc
 
 Android's `:core:rustcore` tests build a host copy of
 the library and replay the same continuity, transport, sort, Needs You, entries, triage, sidebar chats, session search,
-chat search, Inbox, fold changes and sources, state and static-turn fixtures through the real JNI
+chat search, Inbox, deep links, card actions, fold changes and sources, state and static-turn fixtures through the real JNI
 binding. `StateBindingFixtureTest` (#9691) compares the exact two `session_state` and eleven `hub_state` complete
 expected objects through `NativeBridge.projectState`. The pure fixture adapter in `persona_core::state` is shared with
 the ArkTS host helper; no second state machine, persisted client state or production adapter is introduced. The JNI
@@ -935,7 +988,7 @@ non-drawn preservation.
 The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAgentViews`, `coreProjectNeedsYou`,
 `coreProjectEntries`, `coreProjectTriage`, `coreProjectSidebarChats`, `coreProjectFoldChanges`, `coreProjectFoldSources`,
 `coreProjectSessionSearch`, `coreProjectChatSearch`,
-`coreProjectInbox`, `coreProjectDeepLinks`, `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
+`coreProjectInbox`, `coreProjectDeepLinks`, `coreProjectCardActions`, `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
 `coreProjectViewedImages` (#9577), `coreProjectRecents` (#9584), `coreProjectTaskIndex` and `coreProjectTurns`; their
 generated declarations are checked for drift. `coreDisplayAnswer` takes a bare option label, while the others take

@@ -35,6 +35,8 @@ SHADOW_SYMBOLS = {
     "persona_core_project_inbox": "Inbox C replay",
     "Java_persona_core_rustcore_NativeBridge_projectDeepLinks": "deep links replay",
     "persona_core_project_deep_links": "deep links C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectCardActions": "pending card replay",
+    "persona_core_project_card_actions": "pending card C replay",
     "Java_persona_core_rustcore_NativeBridge_projectAnswer": "answer shadow",
     "Java_persona_core_rustcore_NativeBridge_displayAnswer": "answer shadow",
     "Java_persona_core_rustcore_NativeBridge_sync": "sync shadow",
