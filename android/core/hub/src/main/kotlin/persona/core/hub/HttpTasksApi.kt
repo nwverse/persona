@@ -1281,6 +1281,28 @@ class HttpTasksApi internal constructor(
         )
     }
 
+    /**
+     * Mirrors a manager-wide ask-field revocation into a response-local [stepStates] snapshot so sibling steps of
+     * the same manager do not keep stale modern ask fields and evict cached asks. Other managers keep their state.
+     */
+    private fun clearLocalStepAskFields(
+        stepStates: MutableMap<String, CoreStepAskAuthority>,
+        manager: String?,
+    ) {
+        val key = managerKey(manager)
+        for ((id, prior) in stepStates.entries.toList()) {
+            val ownerKey = managerKey(knownTodos[id]?.manager ?: coreAskFieldsObservedOwners[id])
+            if (ownerKey != key) continue
+            if (!prior.modernObserved && prior.needsKind == null && prior.askPending == null) continue
+            stepStates[id] = prior.copy(
+                needsKind = null,
+                needsSince = null,
+                askPending = null,
+                modernObserved = false,
+            )
+        }
+    }
+
     @Synchronized
     private fun rememberCoreAskFieldsObserved(id: String, manager: String?) {
         coreAskFieldsObserved.add(id)
@@ -1485,8 +1507,11 @@ class HttpTasksApi internal constructor(
             val stepOwner = detailOwner(manager, raw, previous)
             if (raw.containsKey("needs") || raw.containsKey("ask_pending")) rememberCoreAskFieldsObserved(id, stepOwner)
             val pre38669 = isPre38669AskDetail(raw)
+            if (pre38669) {
+                stepStates.remove(id)
+                clearLocalStepAskFields(stepStates, stepOwner)
+            }
             observeCoreDetailPartOf(raw, stepOwner)
-            if (pre38669) stepStates.remove(id)
             val merged = mergeCoreTaskDetail(
                 previous,
                 raw,
@@ -1545,8 +1570,11 @@ class HttpTasksApi internal constructor(
                 rememberCoreAskFieldsObserved(id, detailOwnerValue)
             }
             val pre38669 = isPre38669AskDetail(raw)
+            if (pre38669) {
+                stepStates.remove(id)
+                clearLocalStepAskFields(stepStates, detailOwnerValue)
+            }
             observeCoreDetailPartOf(raw, detailOwnerValue)
-            if (pre38669) stepStates.remove(id)
             val merged = mergeCoreTaskDetail(
                 previous,
                 raw,
@@ -1639,13 +1667,17 @@ class HttpTasksApi internal constructor(
                 continue
             }
             val owner = row.manager ?: known?.manager
-            if (row.needs != null || row.askPending != null) rememberCoreAskFieldsObserved(row.id, owner)
             val fresh = !entry.reused
             val priorVersion = coreStepAuthorityVersions[row.id] ?: -1L
             val movedSinceSnapshot = curVersion != (prevVersions[row.id] ?: 0L)
             val ownerKey = managerKey(owner)
             val askFieldsAuthoritative = row.needs != null || ownerKey in pageNeedsEvidence[entry.pageIndex] ||
                 ownerKey in evidenceManagers
+            // A fresh response whose manager evidence proves modern semantics re-arms ask-field observation for its
+            // rows; a reused 304 page or an older manager's omission never does.
+            if (row.needs != null || row.askPending != null || (fresh && askFieldsAuthoritative)) {
+                rememberCoreAskFieldsObserved(row.id, owner)
+            }
             resolveStepAskAuthority(
                 row = row,
                 known = known,
@@ -2117,7 +2149,10 @@ class HttpTasksApi internal constructor(
                                 partOfAuthoritative = { false },
                             )
                         }.toMutableMap()
-                        if (pre38669) stepStates.remove(id)
+                        if (pre38669) {
+                            stepStates.remove(id)
+                            clearLocalStepAskFields(stepStates, detailManager)
+                        }
                         val cachedParent = synchronized(todoCacheLock) {
                             knownTodos[id] ?: cachedTodoList?.snapshot?.todos?.firstOrNull { it.id == id }
                         }
