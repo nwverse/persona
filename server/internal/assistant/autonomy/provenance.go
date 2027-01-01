@@ -116,7 +116,7 @@ func (d TrustDecision) untrustedToolDenial(ix proto.Interaction) (GateDecision, 
 // before any side effect. Those handlers apply untrustedToolDenial themselves and fall back to an owner card.
 func cardGatedWriteTool(name string) bool {
 	switch compat.MCPToolIdentity(name) {
-	case "task_plan", "agent_archive", "todo_complete", "todo_reopen":
+	case "task_plan", "todo_complete", "todo_reopen":
 		return true
 	}
 	return false

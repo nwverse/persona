@@ -74,6 +74,9 @@ func TestLiveToolRefusalUsesTriggerTrustAxisAndProvenance(t *testing.T) {
 	if res, refused := LiveToolRefusal(nil, "task_plan", func() TrustDecision { return untrusted }); refused {
 		t.Fatalf("card-gated task_plan must reach its autonomy card gate, got refusal: %+v", res)
 	}
+	if res, refused := LiveToolRefusal(nil, "agent_archive", func() TrustDecision { return untrusted }); !refused || !res.IsError {
+		t.Fatalf("untrusted external agent_archive = refused:%v res=%+v, want pre-dispatch refusal", refused, res)
+	}
 	if res, refused := LiveToolRefusal(nil, "persona_settings", func() TrustDecision { return untrusted }); !refused || !res.IsError {
 		t.Fatalf("untrusted persona_settings policy mutation = refused:%v res=%+v, want fail-closed refusal", refused, res)
 	}
