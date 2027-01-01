@@ -56,14 +56,14 @@ func (n *Node) failClosedUnattestedSessionCategories(id string) {
 }
 
 func (n *Node) processCategoriesLocked(cwd, session string) agentexec.CategoriesState {
-	key := assistantPrepareDir(cwd)
+
 	if session != "" {
 		if st, ok := n.assistantState.assistantCategories[session]; ok {
 			return st
 		}
 	}
-	prep := n.assistantPrepared[key]
-	return agentexec.CategoriesState{Value: prep.categories, Known: prep.categoriesKnown}
+	return n.preparations.Categories(cwd)
+
 }
 
 func (n *Node) processCategories(cwd, session string) (string, bool) {

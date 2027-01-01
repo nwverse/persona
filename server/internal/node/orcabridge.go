@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -173,7 +174,7 @@ func (local orcaBridgeLocal) PublishChats(chats map[string]string) { local.runti
 func (local orcaBridgeLocal) PublishBotHomes(h *orcahost.BotHomes) { local.runtime.setOrcaBotHomes(h) }
 func (l orcaBridgeLocal) BotsChanged(c map[string]proto.BotRef)    { l.OfBots(c, l.runtime.tellOrcaBots) }
 func (local orcaBridgeLocal) Watched(id string) bool {
-	_, ok := local.runtime.reg.watches.Load().Watched(id)
+	_, ok := local.runtime.reg.Book().Watched(id)
 	return ok
 }
 func (orcaBridgeLocal) Preview(text string) string                    { return runtimeextras.BridgePreview(text) }
@@ -182,7 +183,7 @@ func (orcaBridgeLocal) Pictures(paths []string) []proto.Image         { return o
 func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
 	return toolSummary(name, input)
 }
-func (orcaBridgeLocal) ReadonlyStartUnsupported() error { return readonlyStartUnsupported() }
+func (orcaBridgeLocal) ReadonlyStartUnsupported() error { return termflow.ReadonlyStartUnsupported() }
 func (orcaBridgeLocal) PicturePreview(img *proto.Image, size int) (*proto.Image, error) {
 	return filelocal.PreviewSessionImage(img, size)
 }

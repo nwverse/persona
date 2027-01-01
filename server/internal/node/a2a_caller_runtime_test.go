@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,20 +56,6 @@ func publishRuntimeSessions(t *testing.T, n *Node, f *fakeRuntime, ids ...string
 		}
 		return true
 	})
-}
-
-func setRuntimeConnPID(t *testing.T, n *Node, runtimeID string, pid int) *runtimeConn {
-	t.Helper()
-	n.runtimes.mu.Lock()
-	h := n.runtimes.byRuntime(runtimeID)
-	n.runtimes.mu.Unlock()
-	if h == nil {
-		t.Fatalf("runtime %q not registered", runtimeID)
-	}
-	h.mu.Lock()
-	h.pid = pid
-	h.mu.Unlock()
-	return h
 }
 
 func dialLocalUnixPair(t *testing.T) (serverConn, clientConn net.Conn) {
@@ -128,20 +115,12 @@ func TestA2AAgentCallerRuntimeAgyAndSecurityBoundaries(t *testing.T) {
 		sessCustom  = "agy-b-" + rawCustom
 		codexVictim = "55555555-5555-4555-8555-555555555555"
 	)
-	agyRt, err := helloAt(t, n.runtimeHost.path, withInstance(agyTestHello(agyRuntimeID), "agy-main"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	agyRt := dialRuntimeAs(t, n, "", 1000, true, withInstance(agyTestHello(agyRuntimeID), "agy-main"))
 	publishRuntimeSessions(t, n, agyRt, sessA, sessB, sessAsst)
-	setRuntimeConnPID(t, n, agyRuntimeID, 1000)
 
 	// External Antigravity runtime using a custom session prefix ("agy-b-").
-	customRt, err := helloAt(t, n.runtimeHost.path, withInstance(agyTestHello("agy-b"), "agy-custom"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	customRt := dialRuntimeAs(t, n, "", 2000, true, withInstance(agyTestHello("agy-b"), "agy-custom"))
 	publishRuntimeSessions(t, n, customRt, sessCustom)
-	setRuntimeConnPID(t, n, "agy-b", 2000)
 
 	// Mark sessAsst as an assistant conversation so non-assistant callers can never claim it.
 	recordtest.Put(n.state, sessAsst, recordtest.Row{Cwd: identity.AssistantDir(n.home)})
@@ -212,58 +191,58 @@ func TestA2AAgentCallerRuntimeAgyAndSecurityBoundaries(t *testing.T) {
 	}
 
 	// Positive: agy MCP (mcp-proxy.mjs -> personad mcp) matches owned non-assistant session.
-	if got := n.a2aAgentCallerOf(1201, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: sessA}, sessA); got != sessA {
+	if got := n.agentCallers().A2AAgentCallerOf(1201, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: sessA}, sessA); got != sessA {
 		t.Fatalf("agy MCP caller = %q, want %q", got, sessA)
 	}
 	// Positive: legacy session env alias works when canonical PERSONA_SESSION_ID is absent.
-	if got := n.a2aAgentCallerOf(1601, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_search", SessionID: sessA}, sessA); got != sessA {
+	if got := n.agentCallers().A2AAgentCallerOf(1601, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_search", SessionID: sessA}, sessA); got != sessA {
 		t.Fatalf("agy MCP legacy env caller = %q, want %q", got, sessA)
 	}
 	// Positive: agy CLI (run_command -> personad tool) on Linux (env on bash + child) and macOS (empty env on SIP shell).
-	if got := n.a2aAgentCallerOf(1301, parent, sockRequest{Kind: "cli.call", Name: "onepassword_vaults"}, ""); got != sessA {
+	if got := n.agentCallers().A2AAgentCallerOf(1301, parent, sockRequest{Kind: "cli.call", Name: "onepassword_vaults"}, ""); got != sessA {
 		t.Fatalf("agy CLI caller (Linux tree) = %q, want %q", got, sessA)
 	}
-	if got := n.a2aAgentCallerOf(1311, parent, sockRequest{Kind: "cli.call", Name: "secret_store"}, ""); got != sessA {
+	if got := n.agentCallers().A2AAgentCallerOf(1311, parent, sockRequest{Kind: "cli.call", Name: "secret_store"}, ""); got != sessA {
 		t.Fatalf("agy CLI caller (macOS SIP shell) = %q, want %q", got, sessA)
 	}
 	// Positive: external agy runtime with custom session prefix ("agy-b-<uuid>").
-	if got := n.a2aAgentCallerOf(2201, parent, sockRequest{Kind: "cli.call", Name: "onepassword_item"}, ""); got != sessCustom {
+	if got := n.agentCallers().A2AAgentCallerOf(2201, parent, sockRequest{Kind: "cli.call", Name: "onepassword_item"}, ""); got != sessCustom {
 		t.Fatalf("custom-prefix agy CLI caller = %q, want %q", got, sessCustom)
 	}
 
 	// Negative: child inside agy-A run_command forging agy-B env & session_id is rejected.
-	if got := n.a2aAgentCallerOf(1401, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: sessB}, sessB); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(1401, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: sessB}, sessB); got != "" {
 		t.Fatalf("cross-session agy spoof succeeded as %q", got)
 	}
 	// Negative: child inside agy-A run_command forging CODEX_THREAD_ID cannot pivot to Codex victim.
-	if got := n.a2aAgentCallerOf(1401, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: codexVictim}, codexVictim); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(1401, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: codexVictim}, codexVictim); got != "" {
 		t.Fatalf("agy-to-Codex pivot succeeded as %q", got)
 	}
 	// Negative: non-assistant agy process cannot claim an assistant session.
-	if got := n.a2aAgentCallerOf(1501, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: sessAsst, Assistant: true}, sessAsst); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(1501, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: sessAsst, Assistant: true}, sessAsst); got != "" {
 		t.Fatalf("non-assistant agy claimed assistant session %q", got)
 	}
 	// Negative: agy MCP process claiming a different session than its env binding is rejected.
-	if got := n.a2aAgentCallerOf(1201, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: sessB}, sessB); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(1201, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: sessB}, sessB); got != "" {
 		t.Fatalf("agy MCP claimed mismatching session %q", got)
 	}
 	// Negative: agy runtime child without session env never falls through to an ancestor herdr pane (pid 500).
-	if got := n.a2aAgentCallerOf(1100, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w1:p1"}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(1100, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w1:p1"}, ""); got != "" {
 		t.Fatalf("runtime child leaked out to ancestor pane as %q", got)
 	}
 	// Negative: external local process forging ANTIGRAVITY_CONVERSATION_ID and PERSONA_SESSION_ID is rejected.
-	if got := n.a2aAgentCallerOf(9001, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: sessA}, sessA); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(9001, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: sessA}, sessA); got != "" {
 		t.Fatalf("external process forged agy env and got %q", got)
 	}
-	if got := n.a2aAgentCallerOf(9001, parent, sockRequest{Kind: "cli.call", Name: "onepassword_vaults"}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(9001, parent, sockRequest{Kind: "cli.call", Name: "onepassword_vaults"}, ""); got != "" {
 		t.Fatalf("external CLI process forged agy env and got %q", got)
 	}
 	// Negative: remote daemon runtime cannot vouch for local processes.
-	hMain := setRuntimeConnPID(t, n, agyRuntimeID, 1000)
-	hMain.mu.Lock()
-	hMain.daemon = "remote-daemon"
-	hMain.mu.Unlock()
-	if got := n.a2aAgentCallerOf(1201, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: sessA}, sessA); got != "" {
+	_ = agyRt.conn.Close()
+	waitFor(t, "local agy gone", func() bool { return runtimeGone(n, agyRuntimeID) })
+	daemonH := linkDaemon(t, n.runtimes, nil, agyRuntimeID, runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent})
+	n.runtimes.SetSessions(daemonH, []proto.Session{{SessionID: sessA, Agent: agyAgent, Status: proto.StatusIdle}})
+	if got := n.agentCallers().A2AAgentCallerOf(1201, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: sessA}, sessA); got != "" {
 		t.Fatalf("remote daemon runtime vouched for local process as %q", got)
 	}
 }
@@ -366,54 +345,54 @@ func TestA2AAgentCallerManagedCodexAndSpoofRejection(t *testing.T) {
 	}
 
 	// Positive 1: shared daemon Codex thread resolves to custom public ID.
-	if got := n.a2aAgentCallerOf(201, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: threadCustom}, pubCustom); got != pubCustom {
+	if got := n.agentCallers().A2AAgentCallerOf(201, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: threadCustom}, pubCustom); got != pubCustom {
 		t.Fatalf("shared daemon Codex = %q, want %q", got, pubCustom)
 	}
 	// Positive 2: managed Codex in herdr pane with unreadable child env (macOS) resolves via matching ancestor pane.
-	if got := n.a2aAgentCallerOf(302, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w1:p1", CodexThreadID: threadLegacy}, ""); got != threadLegacy {
+	if got := n.agentCallers().A2AAgentCallerOf(302, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w1:p1", CodexThreadID: threadLegacy}, ""); got != threadLegacy {
 		t.Fatalf("managed Codex herdr pane (unreadable child env) = %q, want %q", got, threadLegacy)
 	}
 	// Positive 3: managed Codex with custom CODEX_HOME + stripped HERDR_PANE_ID (req.Pane=="") resolves via ancestor pane.
-	if got := n.a2aAgentCallerOf(312, parent, sockRequest{Kind: "cli.call", Name: "onepassword_vaults", CodexThreadID: threadCustom}, ""); got != pubCustom {
+	if got := n.agentCallers().A2AAgentCallerOf(312, parent, sockRequest{Kind: "cli.call", Name: "onepassword_vaults", CodexThreadID: threadCustom}, ""); got != pubCustom {
 		t.Fatalf("managed Codex custom home (stripped req.Pane) = %q, want %q", got, pubCustom)
 	}
 	// Positive 4: ambiguous raw thread in two Codex homes is disambiguated by its verified herdr pane.
-	if got := n.a2aAgentCallerOf(322, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w3:p3", CodexThreadID: threadAmbig}, ""); got != pubAmbigCustom {
+	if got := n.agentCallers().A2AAgentCallerOf(322, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w3:p3", CodexThreadID: threadAmbig}, ""); got != pubAmbigCustom {
 		t.Fatalf("ambiguous Codex thread in verified pane = %q, want %q", got, pubAmbigCustom)
 	}
 	// Positive 5: unindexed live Codex thread resolves via verified pane (and live agent) even before codexPool.threads indexes it.
-	if got := n.a2aAgentCallerOf(332, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w4:p4", CodexThreadID: threadUnindex}, ""); got != threadUnindex {
+	if got := n.agentCallers().A2AAgentCallerOf(332, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w4:p4", CodexThreadID: threadUnindex}, ""); got != threadUnindex {
 		t.Fatalf("unindexed live Codex thread = %q, want %q", got, threadUnindex)
 	}
 	// Positive 6: Codex MCP server whose parent stripped both HERDR_PANE_ID and CODEX_THREAD_ID resolves via codex ancestor pane.
-	if got := n.a2aAgentCallerOf(341, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults"}, ""); got != threadLegacy {
+	if got := n.agentCallers().A2AAgentCallerOf(341, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults"}, ""); got != threadLegacy {
 		t.Fatalf("Codex MCP with stripped env = %q, want %q", got, threadLegacy)
 	}
 
 	// Negative 7: child inside threadLegacy shell overriding CODEX_THREAD_ID to threadCustom is rejected.
-	if got := n.a2aAgentCallerOf(401, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: threadCustom}, pubCustom); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(401, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: threadCustom}, pubCustom); got != "" {
 		t.Fatalf("overridden CODEX_THREAD_ID succeeded as %q", got)
 	}
 	// Negative 8: child running `env -u CODEX_THREAD_ID` stays pinned to outer threadLegacy, never falls back to stale pane w9:p9.
-	if got := n.a2aAgentCallerOf(411, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w9:p9"}, ""); got != threadLegacy {
+	if got := n.agentCallers().A2AAgentCallerOf(411, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w9:p9"}, ""); got != threadLegacy {
 		t.Fatalf("unset CODEX_THREAD_ID fell back to %q, want pinned %q", got, threadLegacy)
 	}
-	if got := n.a2aAgentCallerOf(411, parent, sockRequest{Kind: "mcp.call", Name: "secret_store", Pane: "w9:p9", SessionID: "another-agent"}, "another-agent"); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(411, parent, sockRequest{Kind: "mcp.call", Name: "secret_store", Pane: "w9:p9", SessionID: "another-agent"}, "another-agent"); got != "" {
 		t.Fatalf("unset CODEX_THREAD_ID claimed stale pane agent %q", got)
 	}
 	// Negative 9: unknown Codex thread never falls back to stale inherited pane w9:p9.
-	if got := n.a2aAgentCallerOf(421, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w9:p9", CodexThreadID: threadUnknown}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(421, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w9:p9", CodexThreadID: threadUnknown}, ""); got != "" {
 		t.Fatalf("unknown Codex thread fell back to stale pane %q", got)
 	}
 	// Negative 10: external process forging CodexThreadID and Pane is rejected.
-	if got := n.a2aAgentCallerOf(501, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w1:p1", CodexThreadID: threadLegacy}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(501, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w1:p1", CodexThreadID: threadLegacy}, ""); got != "" {
 		t.Fatalf("external process forged Codex caller as %q", got)
 	}
 	// Negative 11: pane w1:p1 process forging another pane w2:p2 or another session is rejected.
-	if got := n.a2aAgentCallerOf(341, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", Pane: "w2:p2"}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(341, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", Pane: "w2:p2"}, ""); got != "" {
 		t.Fatalf("forged req.Pane succeeded as %q", got)
 	}
-	if got := n.a2aAgentCallerOf(341, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: pubCustom}, pubCustom); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(341, parent, sockRequest{Kind: "mcp.call", Name: "onepassword_vaults", SessionID: pubCustom}, pubCustom); got != "" {
 		t.Fatalf("forged req.SessionID succeeded as %q", got)
 	}
 }
@@ -496,8 +475,11 @@ func TestServeSockAgyAndCodexOnePasswordAndSecretStore(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 2. Bind agy runtime's process to ppid so this process is a strict descendant of the agy runtime.
-	setRuntimeConnPID(t, n, agyRuntimeID, ppid)
+	// 2. Reconnect agy runtime as ppid so this process is a strict descendant of the agy runtime.
+	_ = agyRt.conn.Close()
+	waitFor(t, "agy-sock gone", func() bool { return runtimeGone(n, agyRuntimeID) })
+	agyRt = dialRuntimeAs(t, n, "", ppid, true, withInstance(agyTestHello(agyRuntimeID), "agy-sock-pid"))
+	publishRuntimeSessions(t, n, agyRt, sessA, sessAsst)
 
 	// 2a. agy CLI (`personad tool`) with ANTIGRAVITY_CONVERSATION_ID succeeds with assistant=false.
 	paneEnv(map[string]string{agyConversationEnv: rawA})
@@ -533,7 +515,7 @@ func TestServeSockAgyAndCodexOnePasswordAndSecretStore(t *testing.T) {
 	if err := agyRt.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": sessA, "status": "offline"}}}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "sessA closed", func() bool { return !n.runtimes.ownsLive(n.runtimes.ownerOf(sessA), sessA) })
+	waitFor(t, "sessA closed", func() bool { return !n.runtimes.LiveOwner(n.runtimes.OwnerOf(sessA), sessA) })
 	for _, kind := range []string{"cli.call", "mcp.call"} {
 		if res := serveOneSockCall(t, n, map[string]any{"kind": kind, "name": "secret_store", "session_id": sessA, "args": map[string]any{}}); !res.IsError {
 			t.Fatalf("closed runtime session %s secret_store succeeded: %+v", kind, res)
@@ -610,11 +592,11 @@ func TestServeSockManagedCodexOverUnixSocket(t *testing.T) {
 		}
 	}
 	// Verify peerPID error path still refuses cleanly.
-	if id, asst := n.a2aCaller(context.Background(), nil, sockRequest{Name: "secret_store", CodexThreadID: thread}, ""); id != "" || asst {
+	if id, asst := n.agentCallers().A2ACaller(context.Background(), nil, sockRequest{Name: "secret_store", CodexThreadID: thread}, ""); id != "" || asst {
 		t.Fatalf("nil conn returned (%q, %v), want empty", id, asst)
 	}
-	// Verify errNoPeer parent failure does not crash or leak.
-	if got := n.a2aAgentCallerOf(pid, func(int) (int, error) { return 0, errors.New("no parent") }, sockRequest{Name: "secret_store", CodexThreadID: thread}, ""); got != "" {
+	// Verify localrpc.ErrNoPeer parent failure does not crash or leak.
+	if got := n.agentCallers().A2AAgentCallerOf(pid, func(int) (int, error) { return 0, errors.New("no parent") }, sockRequest{Name: "secret_store", CodexThreadID: thread}, ""); got != "" {
 		t.Fatalf("parentless unverified Codex returned %q, want empty", got)
 	}
 
@@ -720,54 +702,54 @@ func TestA2AAgentCallerEmptyEnvPanePIDFallbackAndBoundaries(t *testing.T) {
 	parent := func(pid int) (int, error) { return parents[pid], nil }
 
 	// 1. Live ForegroundPID verifies Codex pane both with req.Pane and stripped req.Pane.
-	if got := n.a2aAgentCallerOf(3102, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w1:p1", CodexThreadID: threadLegacy}, ""); got != threadLegacy {
+	if got := n.agentCallers().A2AAgentCallerOf(3102, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w1:p1", CodexThreadID: threadLegacy}, ""); got != threadLegacy {
 		t.Fatalf("empty-env ForegroundPID with req.Pane = %q, want %q", got, threadLegacy)
 	}
-	if got := n.a2aAgentCallerOf(3102, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: threadLegacy}, ""); got != threadLegacy {
+	if got := n.agentCallers().A2AAgentCallerOf(3102, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: threadLegacy}, ""); got != threadLegacy {
 		t.Fatalf("empty-env ForegroundPID stripped req.Pane = %q, want %q", got, threadLegacy)
 	}
 
 	// 2. Start-mark-verified codexPanePIDs verifies custom-home Codex, and fails closed on PID reuse.
-	if got := n.a2aAgentCallerOf(3202, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w2:p2", CodexThreadID: threadCustom}, ""); got != pubCustom {
+	if got := n.agentCallers().A2AAgentCallerOf(3202, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w2:p2", CodexThreadID: threadCustom}, ""); got != pubCustom {
 		t.Fatalf("empty-env codexPanePIDs = %q, want %q", got, pubCustom)
 	}
 	marks[3200] = "reused-mark"
-	if got := n.a2aAgentCallerOf(3202, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w2:p2", CodexThreadID: threadCustom}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(3202, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w2:p2", CodexThreadID: threadCustom}, ""); got != "" {
 		t.Fatalf("reused PID in codexPanePIDs accepted as %q, want empty", got)
 	}
 	marks[3200] = "mark-3200"
 
 	// 3. Start-mark-verified codexPool.byPanePID verifies Codex, and fails closed on PID reuse.
-	if got := n.a2aAgentCallerOf(3302, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: threadByPID}, ""); got != threadByPID {
+	if got := n.agentCallers().A2AAgentCallerOf(3302, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: threadByPID}, ""); got != threadByPID {
 		t.Fatalf("empty-env codexPool.byPanePID = %q, want %q", got, threadByPID)
 	}
 	marks[3300] = "reused-mark"
-	if got := n.a2aAgentCallerOf(3302, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: threadByPID}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(3302, parent, sockRequest{Kind: "cli.call", Name: "secret_store", CodexThreadID: threadByPID}, ""); got != "" {
 		t.Fatalf("reused PID in codexPool.byPanePID accepted as %q, want empty", got)
 	}
 
 	// 4. Live terminal host PaneProcesses verifies Codex and non-Codex panes when in-memory PIDs are absent.
-	if got := n.a2aAgentCallerOf(3402, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w4:p4", CodexThreadID: threadHost}, ""); got != threadHost {
+	if got := n.agentCallers().A2AAgentCallerOf(3402, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w4:p4", CodexThreadID: threadHost}, ""); got != threadHost {
 		t.Fatalf("empty-env host PaneProcesses Codex = %q, want %q", got, threadHost)
 	}
-	if got := n.a2aAgentCallerOf(3502, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w5:p5"}, ""); got != paneAgentID {
+	if got := n.agentCallers().A2AAgentCallerOf(3502, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w5:p5"}, ""); got != paneAgentID {
 		t.Fatalf("empty-env host PaneProcesses Agent = %q, want %q", got, paneAgentID)
 	}
 
 	// 5. Negative security boundaries.
-	if got := n.a2aAgentCallerOf(9001, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w1:p1", CodexThreadID: threadLegacy}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(9001, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w1:p1", CodexThreadID: threadLegacy}, ""); got != "" {
 		t.Fatalf("external caller spoofed ForegroundPID pane as %q", got)
 	}
-	if got := n.a2aAgentCallerOf(9001, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w4:p4", CodexThreadID: threadHost}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(9001, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w4:p4", CodexThreadID: threadHost}, ""); got != "" {
 		t.Fatalf("external caller spoofed host PaneProcesses pane as %q", got)
 	}
-	if got := n.a2aAgentCallerOf(3202, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w1:p1", CodexThreadID: threadLegacy}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(3202, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w1:p1", CodexThreadID: threadLegacy}, ""); got != "" {
 		t.Fatalf("sibling pane spoofed w1:p1 as %q", got)
 	}
-	if got := n.a2aAgentCallerOf(3901, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w9:p9", CodexThreadID: threadLegacy}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(3901, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w9:p9", CodexThreadID: threadLegacy}, ""); got != "" {
 		t.Fatalf("unrelated pane w9:p9 verified for Codex thread as %q", got)
 	}
-	if got := n.a2aAgentCallerOf(3801, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w8:p8", CodexThreadID: asstID}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(3801, parent, sockRequest{Kind: "cli.call", Name: "secret_store", Pane: "w8:p8", CodexThreadID: asstID}, ""); got != "" {
 		t.Fatalf("assistant pane accepted by a2aAgentCallerOf as %q", got)
 	}
 }
@@ -875,12 +857,12 @@ func TestHarmonyCodexCaller(t *testing.T) {
 		{pane, thread, other, true, ""},
 		{"w1:p2", thread, "", true, ""},
 	} {
-		got := n.harmonyCodexCaller(tc.pane, tc.thread, tc.claim, func(p string) bool { return p == pane && tc.verified })
+		got := n.agentCallers().HarmonyCodexCaller(tc.pane, tc.thread, tc.claim, func(p string) bool { return p == pane && tc.verified })
 		if got != tc.want {
 			t.Errorf("%+v: got %q", tc, got)
 		}
 	}
-	if id := n.harmonyCodexCaller(pane, thread, "", func(string) bool {
+	if id := n.agentCallers().HarmonyCodexCaller(pane, thread, "", func(string) bool {
 		deleteLiveAgent(n, thread)
 		return true
 	}); id != "" {

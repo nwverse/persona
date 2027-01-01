@@ -15,10 +15,11 @@ func TestWorkTurn1AgentStartPromptReadonly(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		prev, backup assistantwire.ResolvedLaunchWire
+		wantMode     string
 	}{
-		{"previous", reader, writer},
-		{"backup", writer, reader},
-		{"switch to pi", reader, pi},
+		{"previous", reader, writer, proto.ModeBypass},
+		{"backup", writer, reader, proto.ModeBypass},
+		{"switch to pi", reader, pi, proto.ModeDefault},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fit := models.StartAgent{Agent: tc.backup.Runtime, PermissionModes: proto.PermissionModeSetOf(proto.ModeBypass)}
@@ -27,8 +28,8 @@ func TestWorkTurn1AgentStartPromptReadonly(t *testing.T) {
 				prev.LegacyMode = mode
 				sess := proto.Session{PermissionMode: proto.ModeBypass}
 				params := BuildWorkTurn1AgentStartParams("todo", "title", "/work", "prompt", false, prev, sess, tc.backup, fit)
-				if _, sent := params["permission_mode"]; sent || params["enforce_readonly"] != true {
-					t.Errorf("previous mode %q: want enforced readonly without permission_mode, got %v", mode, params)
+				if params["permission_mode"] != tc.wantMode || params["enforce_readonly"] != nil {
+					t.Errorf("previous mode %q: want permission_mode=%q without enforce_readonly, got %v", mode, tc.wantMode, params)
 				}
 			}
 		})
@@ -46,7 +47,7 @@ func TestWorkTurn1AgentStartBackupModes(t *testing.T) {
 		{"pi", listed, false, proto.ModeBypass},
 		{"pi", 0, false, nil},
 		{"pi", proto.PermissionModeSetOf(proto.ModeDefault), false, nil},
-		{"pi", listed, true, nil},
+		{"pi", listed, true, proto.ModeDefault},
 		{"omp", listed, false, nil},
 		{"traex", listed, false, nil},
 	} {
@@ -56,7 +57,7 @@ func TestWorkTurn1AgentStartBackupModes(t *testing.T) {
 			prev := assistantwire.ResolvedLaunchWire{LegacyMode: mode}
 			sess := proto.Session{PermissionMode: proto.ModeBypass}
 			params := BuildWorkTurn1AgentStartParams("todo", "title", "/work", "prompt", tc.readonly, prev, sess, backup, fit)
-			if params["permission_mode"] != tc.want || (params["enforce_readonly"] == true) != tc.readonly {
+			if params["permission_mode"] != tc.want || params["enforce_readonly"] != nil {
 				t.Errorf("%+v, previous %q: %v", tc, mode, params)
 			}
 			narrow := backup

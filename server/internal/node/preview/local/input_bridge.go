@@ -15,13 +15,13 @@ import (
 // reused without a second input path or policy bypass. Active tabs are registered by (session, tab); when a tab
 // closes, the bridge invokes every bound peer close hook so no WebRTC peer outlives its tab.
 
-const defaultPreviewTabID = "tab-1"
+const defaultPreviewTabID nodeproto.PreviewTabID = "tab-1"
 
 var errPreviewTabNotFound = errors.New("preview tab is not active")
 
 type previewTabKey struct {
-	session string
-	tab     string
+	session nodeproto.PreviewSessionID
+	tab     nodeproto.PreviewTabID
 }
 
 type previewTabBinding struct {
@@ -33,13 +33,19 @@ type previewTabBinding struct {
 type previewInputBridge struct {
 	mu   sync.Mutex
 	tabs map[previewTabKey]*previewTabBinding
+	// videoSinks maps each active tab to the frame sinks bound by WebRTC video tracks (preview_video.go).
+	videoSinks map[previewTabKey]map[uint64]func(nodeproto.PreviewVideoFrame)
+	nextVideo  uint64
 }
 
 func newPreviewInputBridge() *previewInputBridge {
-	return &previewInputBridge{tabs: map[previewTabKey]*previewTabBinding{}}
+	return &previewInputBridge{
+		tabs:       map[previewTabKey]*previewTabBinding{},
+		videoSinks: map[previewTabKey]map[uint64]func(nodeproto.PreviewVideoFrame){},
+	}
 }
 
-func (b *previewInputBridge) registerPreviewTab(session, tab string, t *previewTab) error {
+func (b *previewInputBridge) registerPreviewTab(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, t *previewTab) error {
 	if session == "" || tab == "" || t == nil {
 		return errors.New("preview tab registration needs session, tab and tab handle")
 	}
@@ -55,7 +61,7 @@ func (b *previewInputBridge) registerPreviewTab(session, tab string, t *previewT
 
 // unregisterPreviewTab removes the tab and closes every WebRTC peer bound to it. Closers run after the lock is
 // released so a peer Close that releases its binding cannot deadlock against this unregister.
-func (b *previewInputBridge) unregisterPreviewTab(session, tab string, t *previewTab) {
+func (b *previewInputBridge) unregisterPreviewTab(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, t *previewTab) {
 	key := previewTabKey{session: session, tab: tab}
 	b.mu.Lock()
 	binding := b.tabs[key]
@@ -64,6 +70,7 @@ func (b *previewInputBridge) unregisterPreviewTab(session, tab string, t *previe
 		return
 	}
 	delete(b.tabs, key)
+	delete(b.videoSinks, key)
 	closers := make([]func(), 0, len(binding.closers))
 	for _, closer := range binding.closers {
 		closers = append(closers, closer)
@@ -75,7 +82,7 @@ func (b *previewInputBridge) unregisterPreviewTab(session, tab string, t *previe
 }
 
 // DeliverPreviewInput implements screenport.PreviewInputBridge.
-func (b *previewInputBridge) DeliverPreviewInput(session, tab string, ev nodeproto.PreviewInputEvent) error {
+func (b *previewInputBridge) DeliverPreviewInput(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, ev nodeproto.PreviewInputEvent) error {
 	b.mu.Lock()
 	binding := b.tabs[previewTabKey{session: session, tab: tab}]
 	b.mu.Unlock()
@@ -101,7 +108,7 @@ func (b *previewInputBridge) DeliverPreviewInput(session, tab string, ev nodepro
 }
 
 // BindPreviewRTCPeer implements screenport.PreviewInputBridge.
-func (b *previewInputBridge) BindPreviewRTCPeer(session, tab string, close func()) (release func(), err error) {
+func (b *previewInputBridge) BindPreviewRTCPeer(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, close func()) (release func(), err error) {
 	if close == nil {
 		return nil, errors.New("preview RTC peer needs a close hook")
 	}
@@ -130,7 +137,7 @@ func (b *previewInputBridge) BindPreviewRTCPeer(session, tab string, close func(
 }
 
 // HasPreviewTab implements screenport.PreviewInputBridge.
-func (b *previewInputBridge) HasPreviewTab(session, tab string) bool {
+func (b *previewInputBridge) HasPreviewTab(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.tabs[previewTabKey{session: session, tab: tab}] != nil
@@ -163,20 +170,21 @@ func previewInFromEvent(ev nodeproto.PreviewInputEvent) (*previewIn, error) {
 
 // normalizePreviewTab applies the first-tab default and validates the tab with the same contract as
 // preview.rtc.signal. The returned error is static and never echoes the caller's value.
-func normalizePreviewTab(tab string) (string, error) {
+func normalizePreviewTab(tab string) (nodeproto.PreviewTabID, error) {
 	if tab == "" {
-		tab = defaultPreviewTabID
+		tab = string(defaultPreviewTabID)
 	}
-	if err := nodeproto.ValidatePreviewRTCBinding("tab", tab); err != nil {
+	id := nodeproto.PreviewTabID(tab)
+	if err := id.Validate(); err != nil {
 		return "", errors.New("preview.open: invalid tab")
 	}
-	return tab, nil
+	return id, nil
 }
 
 // bindPreviewTab registers t with this Host's bridge under (session, tab) and returns the effective tab id. An
 // empty tab id binds to the first-tab default so a viewer that has not yet sent a tab label still has one binding.
-func (h *Host) bindPreviewTab(session, tab string, t *previewTab) (string, error) {
-	effective, err := normalizePreviewTab(tab)
+func (h *Host) bindPreviewTab(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, t *previewTab) (nodeproto.PreviewTabID, error) {
+	effective, err := normalizePreviewTab(string(tab))
 	if err != nil {
 		return "", err
 	}
@@ -209,16 +217,16 @@ func (h *Hosts) inputBridge() *previewInputBridge {
 // with BindPreviewRTCPeer and HasPreviewTab, Hosts satisfies the node's PreviewInputBridge port structurally, so
 // this execution package never imports internal/node/screenport and the node core injects the implementation through
 // its host adapter.
-func (h *Hosts) DeliverPreviewInput(session, tab string, ev nodeproto.PreviewInputEvent) error {
+func (h *Hosts) DeliverPreviewInput(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, ev nodeproto.PreviewInputEvent) error {
 	return h.inputBridge().DeliverPreviewInput(session, tab, ev)
 }
 
 // BindPreviewRTCPeer registers one WebRTC peer's close hook for the tab.
-func (h *Hosts) BindPreviewRTCPeer(session, tab string, close func()) (func(), error) {
+func (h *Hosts) BindPreviewRTCPeer(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID, close func()) (func(), error) {
 	return h.inputBridge().BindPreviewRTCPeer(session, tab, close)
 }
 
 // HasPreviewTab reports whether (session, tab) is an active preview tab.
-func (h *Hosts) HasPreviewTab(session, tab string) bool {
+func (h *Hosts) HasPreviewTab(session nodeproto.PreviewSessionID, tab nodeproto.PreviewTabID) bool {
 	return h.inputBridge().HasPreviewTab(session, tab)
 }

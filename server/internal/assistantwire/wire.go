@@ -272,6 +272,10 @@ type DeviceCall struct {
 	Method          string                             `json:"method"`
 	Params          json.RawMessage                    `json:"params,omitempty"`
 	ShareDelegation *devicewire.ShareDelegationRequest `json:"share_delegation,omitempty"`
+	// Backfill (session.items only): explicitly marks a low-priority background history backfill read
+	// (search indexing, background durable-history sync) so the hub and owning manager yield it to
+	// interactive foreground reads on the same target machine. Omitted (false) defaults to foreground.
+	Backfill bool `json:"backfill,omitempty"`
 }
 
 // The machine methods the assistant calls. The node's own methods go to the machine's node as they are; the hub

@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/federation/tunneltest"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -82,7 +83,7 @@ func startRealTunnelHub(t *testing.T, opts realTunnelHubOpts) *realTunnelHub {
 	if opts.certs != nil {
 		cfg.Public.CertFile = opts.certs.CertFile
 		cfg.Public.KeyFile = opts.certs.KeyFile
-		cfg.Security.ProxyProtocol = &ProxyProtocolConfig{
+		cfg.Security.ProxyProtocol = &httpauth.ProxyProtocolConfig{
 			From:      []string{"127.0.0.1/32"},
 			Listeners: []string{"tls"},
 			Public:    true,
@@ -127,7 +128,6 @@ func startRealTunnelHub(t *testing.T, opts realTunnelHubOpts) *realTunnelHub {
 		cfg:     cfg,
 		version: "test",
 		logger:  logger,
-		byID:    map[string]*Machine{},
 		clients: map[*client]struct{}{},
 		store:   opts.store,
 	})
@@ -520,7 +520,7 @@ func TestMeshLinkTunnelPinMismatchAndOpaqueRelay(t *testing.T) {
 
 	// Register a link computer on primary and generate a pairing link.
 	primary.h.cfg.Machines = []MachineConfig{{ID: "mac-sec", Name: "Mac Sec", Kind: kindLink}}
-	primary.h.addMachineLive(primary.h.cfg.Machines[0])
+	primary.h.reg().AddMachineLive(primary.h.cfg.Machines[0])
 	pairCode, err := primary.h.newPairCode(context.Background(), "mac-sec")
 	if err != nil {
 		t.Fatalf("newPairCode: %v", err)
@@ -1519,7 +1519,7 @@ func TestMeshLinkTunnelAvailabilityHardening(t *testing.T) {
 		const machineID = "mac-hardened"
 		const sessionID = "sess-hardened-01"
 		primary.h.cfg.Machines = []MachineConfig{{ID: machineID, Name: "Mac Hardened", Kind: kindLink}}
-		primary.h.addMachineLive(primary.h.cfg.Machines[0])
+		primary.h.reg().AddMachineLive(primary.h.cfg.Machines[0])
 		pairCode, err := primary.h.newPairCode(context.Background(), machineID)
 		if err != nil {
 			t.Fatalf("newPairCode: %v", err)
@@ -1724,7 +1724,7 @@ func restartRealTunnelHub(t *testing.T, rh *realTunnelHub) *realTunnelHub {
 // linkComputer adds a computer to center and returns its pairing code; pairLink pairs persona-link with it alone.
 func linkComputer(t *testing.T, center *realTunnelHub, id string) *pairCode {
 	t.Helper()
-	requireNoError(t, center.h.addMachine(&MachineConfig{ID: id, Name: id, Kind: kindLink}, "admin"))
+	requireNoError(t, center.h.enrollment().Add(&MachineConfig{ID: id, Name: id, Kind: kindLink}, "admin"))
 	pc, err := center.h.newPairCode(context.Background(), id)
 	requireNoError(t, err)
 	return pc

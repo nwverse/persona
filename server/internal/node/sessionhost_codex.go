@@ -235,7 +235,7 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 		}
 		runner.OnCleanup(closeGate)
 		if len(rec.Leases) > 0 {
-			if releaseGates, err = n.gates().RestoreLeases(id, rec.Leases); err != nil {
+			if releaseGates, err = n.commandLink().Proxy().RestoreLeases(id, rec.Leases); err != nil {
 				runner.Release()
 				return nil, fmt.Errorf("gate addresses: %w", err)
 			}

@@ -73,7 +73,7 @@ func TestAssistantToolsBusAcceptsLegacyParams(t *testing.T) {
 func TestAssistantToolContextAndActionBusRoundTrip(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("box", m)
 	connectAssistant(t, h)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()

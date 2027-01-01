@@ -93,12 +93,12 @@ func TestCompactDiscussionSocketOwnership(t *testing.T) {
 	stop()
 	swap(t, &hookPeerPID, func(net.Conn) (int, error) { return 0, localrpc.ErrNoPeer })
 	path, _ = hookSocketPath(t, n)
-	n.receipts.Save(proto.Interaction{ID: "card", SessionID: sid, CanAttachReceipt: true}, proto.Resolution{AttachReceipt: true, AnsweredBy: proto.AnsweredByAssistant, ReceiptMessage: "receipt"}, sid, "key")
+	n.toolGate.Receipts().Save(proto.Interaction{ID: "card", SessionID: sid, CanAttachReceipt: true}, proto.Resolution{AttachReceipt: true, AnsweredBy: proto.AnsweredByAssistant, ReceiptMessage: "receipt"}, sid, "key")
 	if call("PreCompact", os.Getpid()) != nil || call("SessionStart", os.Getpid()) != nil {
 		t.Fatal("unverified caller received recovery")
 	}
 	waitFor(t, "compact start report", func() bool { return len(events.all()) == 1 })
-	if events.all()[0]["session_id"] != sid || n.receipts.Result("PostToolUse", sid, "", "key") != nil {
+	if events.all()[0]["session_id"] != sid || n.toolGate.Receipts().Result("PostToolUse", sid, "", "key") != nil {
 		t.Fatal("session boundary swallowed")
 	}
 }
@@ -271,7 +271,7 @@ func TestMCPGateToolsOnTheHookSocketForARuntimesAssistant(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := len(pids)
-		waitFor(t, "the worker report", func() bool { return len(n.runtimes.assistantWorkers()) == want })
+		waitFor(t, "the worker report", func() bool { return len(n.runtimes.AssistantWorkers()) == want })
 	}
 	reportWorker(map[string]int{sid: worker.Process.Pid})
 	before = hubCalls()
@@ -315,6 +315,7 @@ type mcpGateProxyRig struct {
 }
 
 func newMCPGateProxyRig(t *testing.T, pathPrefix string, rules ...proto.LarkRule) *mcpGateProxyRig {
+	saveAndRestoreNodeLauncherState(t)
 	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("no peer process here")
@@ -333,7 +334,7 @@ func newMCPGateProxyRig(t *testing.T, pathPrefix string, rules ...proto.LarkRule
 
 	api := newFakeAPI(t)
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 
 	rig := &mcpGateProxyRig{
@@ -500,7 +501,7 @@ func (r *mcpGateProxyRig) lastSent() proto.LarkSent {
 }
 
 func (r *mcpGateProxyRig) grantsCount() int {
-	gp := r.n.gates()
+	gp := r.n.commandLink().Proxy()
 	return len(gp.Pending())
 }
 

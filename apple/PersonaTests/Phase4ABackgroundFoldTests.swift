@@ -815,7 +815,8 @@ struct Phase4ABackgroundFoldTests {
         answer.ts = Date(timeIntervalSince1970: 101)
         let items = [relay, answer]
         let feed = FeedItem(id: "auto-receipt", conversation: "main", at: Date(timeIntervalSince1970: 50),
-                            kind: .routed, ref: "todo-1", body: .object(["from": .string("assistant")]))
+                            kind: .routed, ref: "todo-1",
+                            body: .object(["from": .string("assistant"), "text": .string("Automated update")]))
 
         func header(_ lines: [ChatLine]) -> (id: String, members: [BackgroundFoldMember])? {
             for line in lines {

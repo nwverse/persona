@@ -655,16 +655,14 @@ func TestAgyDesktopBridgeYieldsToExternalAndCustomRuntime(t *testing.T) {
 	defer builtin1.conn.Close()
 
 	// Hold an in-flight RPC call on built-in while an external default companion connects: handoff drains it cleanly.
-	n.runtimeHost.reg.mu.Lock()
-	handle := n.runtimeHost.reg.byRuntime(agyDesktopRuntimeID)
-	n.runtimeHost.reg.mu.Unlock()
+	handle := n.runtimeHost.reg.Runtime(agyDesktopRuntimeID)
 	callCtx, cancelCall := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancelCall()
 	reply, callDone := holdAgyCall(t, callCtx, builtin1, handle)
 
 	extDefault, extHello := startAgyDesktopHello(t, callCtx, n.runtimeHost, agyDesktopRuntimeID, "manual-default")
 	waitWithin(t, time.Second, "builtin desktop suspended new calls during handoff", func() bool {
-		err := handle.peer.Call(callCtx, "test.probe", nil, nil)
+		err := handle.Peer().Call(callCtx, "test.probe", nil, nil)
 		if errors.Is(err, rpc.ErrSuspended) {
 			return true
 		}
@@ -863,9 +861,7 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 			}
 			_ = client.Close()
 			waitFor(t, "companion connection gone", func() bool {
-				host.reg.mu.Lock()
-				defer host.reg.mu.Unlock()
-				return len(host.reg.conns) == 0
+				return host.reg.ConnCount() == 0
 			})
 			if err := os.WriteFile(filepath.Join(dir, instance), nil, 0o600); err != nil {
 				t.Fatal(err)

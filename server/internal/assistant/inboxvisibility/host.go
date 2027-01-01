@@ -5,7 +5,7 @@
 // (docs/server/architecture.md "The assistant root package"): it reaches the rest of the assistant only through its
 // Host, and the root reaches it only through its exported names. The boundary's side that reads and writes the Inbox's
 // book under its lock (an item's exclusion with its merged members, the quarantine, the check before a model reads an
-// item, and the owner style's inbox checks) stays in the root with the Inbox (inbox_visibility.go).
+// item, and the owner style's inbox checks) lives in inbox/assist/access; inbox_visibility.go adapts its Host.
 //
 //persona:layer application
 package inboxvisibility

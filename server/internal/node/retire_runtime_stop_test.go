@@ -6,26 +6,30 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestSessionStopExternalRuntimeSessions(t *testing.T) {
-	newRuntimeNode := func(t *testing.T, rtID, agent, name string, listed bool, makeSessions func(home string) []proto.Session) (*Node, *runtimeConn, string) {
+	newRuntimeNode := func(t *testing.T, rtID, agent, name string, listed bool, makeSessions func(home string) []proto.Session) (*Node, *runtimeowner.Conn, string) {
 		t.Helper()
 		n, _, home := herdrNode(t)
 		compSide, nodeSide := net.Pipe()
 		t.Cleanup(func() { _ = compSide.Close(); _ = nodeSide.Close() })
 		nodePeer := rpc.New("node", nodeSide)
-		n.runtimes = newRuntimeRegistry()
-		conn := n.runtimes.add(nodePeer)
-		conn.ready = true
-		conn.sessionsListed = listed
-		conn.acceptHello(runtimeHello{Runtime: rtID, Agent: agent, Name: name})
+		n.runtimes = newRuntimeDir()
+		conn := linkRuntime(t, n.runtimes, nodePeer, 0, runtimewire.Hello{Runtime: rtID, Agent: agent, Name: name})
 		if makeSessions != nil {
 			if sessions := makeSessions(home); len(sessions) > 0 {
-				n.runtimes.setSessions(conn, sessions)
+				n.runtimes.SetSessions(conn, sessions)
+			} else if listed {
+				n.runtimes.SetSessions(conn, nil)
 			}
+		} else if listed {
+			n.runtimes.SetSessions(conn, nil)
 		}
 		return n, conn, home
 	}
@@ -47,16 +51,16 @@ func TestSessionStopExternalRuntimeSessions(t *testing.T) {
 					return []proto.Session{{SessionID: tc.sid, Agent: tc.agent, Cwd: home, Status: proto.StatusWorking}}
 				})
 				_, err := request(t, n, "session.stop", map[string]any{"session_id": tc.sid})
-				if code, _ := refusalOf(t, err); code != noTerminal {
-					t.Fatalf("session.stop got code=%q err=%v, want %q", code, err, noTerminal)
+				if code, _ := refusalOf(t, err); code != termflow.NoTerminal {
+					t.Fatalf("session.stop got code=%q err=%v, want %q", code, err, termflow.NoTerminal)
 				}
 				_, err = request(t, n, "session.stop", map[string]any{"session_id": tc.sid, "retire": true})
-				if code, _ := refusalOf(t, err); code != notRetirable {
-					t.Fatalf("session.stop(retire=true) got code=%q err=%v, want %q", code, err, notRetirable)
+				if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+					t.Fatalf("session.stop(retire=true) got code=%q err=%v, want %q", code, err, termflow.NotRetirable)
 				}
 				_, err = request(t, n, "session.retire", map[string]any{"session_id": tc.sid})
-				if code, _ := refusalOf(t, err); code != notRetirable {
-					t.Fatalf("session.retire got code=%q err=%v, want %q", code, err, notRetirable)
+				if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+					t.Fatalf("session.retire got code=%q err=%v, want %q", code, err, termflow.NotRetirable)
 				}
 			})
 		}
@@ -68,8 +72,8 @@ func TestSessionStopExternalRuntimeSessions(t *testing.T) {
 			return []proto.Session{{SessionID: sid, Agent: opencodeAgent, Cwd: identity.AssistantDir(home), Status: proto.StatusWorking}}
 		})
 		_, err := request(t, n, "session.stop", map[string]any{"session_id": sid})
-		if code, _ := refusalOf(t, err); code != notRetirable {
-			t.Fatalf("assistant runtime session.stop got code=%q err=%v, want %q", code, err, notRetirable)
+		if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+			t.Fatalf("assistant runtime session.stop got code=%q err=%v, want %q", code, err, termflow.NotRetirable)
 		}
 	})
 
@@ -78,14 +82,14 @@ func TestSessionStopExternalRuntimeSessions(t *testing.T) {
 		n, conn, _ := newRuntimeNode(t, "hermes", "hermes", "Hermes", true, func(home string) []proto.Session {
 			return []proto.Session{{SessionID: sid, Agent: "hermes", Cwd: home, Status: proto.StatusWorking}}
 		})
-		n.runtimes.remove(conn)
+		n.runtimes.Remove(conn)
 		_, err := request(t, n, "session.stop", map[string]any{"session_id": sid})
-		if code, _ := refusalOf(t, err); code != noTerminal {
-			t.Fatalf("disconnected runtime session.stop got code=%q err=%v, want %q", code, err, noTerminal)
+		if code, _ := refusalOf(t, err); code != termflow.NoTerminal {
+			t.Fatalf("disconnected runtime session.stop got code=%q err=%v, want %q", code, err, termflow.NoTerminal)
 		}
 		_, err = request(t, n, "session.stop", map[string]any{"session_id": sid, "retire": true})
-		if code, _ := refusalOf(t, err); code != notRetirable {
-			t.Fatalf("disconnected runtime retire got code=%q err=%v, want %q", code, err, notRetirable)
+		if code, _ := refusalOf(t, err); code != termflow.NotRetirable {
+			t.Fatalf("disconnected runtime retire got code=%q err=%v, want %q", code, err, termflow.NotRetirable)
 		}
 	})
 
@@ -122,7 +126,7 @@ func TestSessionStopExternalRuntimeSessions(t *testing.T) {
 			t.Run(tc.rtID, func(t *testing.T) {
 				n, _, _ := herdrNode(t)
 				n.autoCompanions = true
-				n.runtimes = newRuntimeRegistry()
+				n.runtimes = newRuntimeDir()
 				if !n.isManagedRuntimeLauncher(tc.rtID) {
 					t.Fatalf("isManagedRuntimeLauncher(%q) = false with built-in companions on", tc.rtID)
 				}
@@ -136,10 +140,8 @@ func TestSessionStopExternalRuntimeSessions(t *testing.T) {
 				// Once it connects and pushes its initial list without sid, stop reports not running.
 				compSide, nodeSide := net.Pipe()
 				t.Cleanup(func() { _ = compSide.Close(); _ = nodeSide.Close() })
-				conn := n.runtimes.add(rpc.New("node", nodeSide))
-				conn.ready = true
-				conn.acceptHello(runtimeHello{Runtime: tc.rtID, Agent: tc.agent, Name: tc.name})
-				n.runtimes.setSessions(conn, nil)
+				conn := linkRuntime(t, n.runtimes, rpc.New("node", nodeSide), 0, runtimewire.Hello{Runtime: tc.rtID, Agent: tc.agent, Name: tc.name})
+				n.runtimes.SetSessions(conn, nil)
 
 				res, err := request(t, n, "session.stop", map[string]any{"session_id": tc.sid})
 				if err != nil || res["stopped"] != false {
@@ -158,4 +160,22 @@ func TestSessionStopExternalRuntimeSessions(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRuntimeLaunchSourceRouteReturnsNilForKnownDisconnectedSession(t *testing.T) {
+	n := &Node{runtimes: newRuntimeDir()}
+	const sessionID = "opencode-ses-known-away"
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: opencodeRuntimeID, Agent: opencodeAgent, Name: "OpenCode"})
+	n.runtimes.Claim(h, sessionID)
+	n.runtimes.Remove(h)
+
+	rt, known, runtimeID := (runtimeLaunchSource{n}).Route(sessionID)
+	if rt != nil || !known || !runtimeID {
+		t.Fatalf("Route = (%T, %v, %v), want nil interface, known and runtime ID", rt, known, runtimeID)
+	}
+
+	rt, known, runtimeID = (runtimeLaunchSource{n}).Route("0d000000-0000-4000-8000-00000000000a")
+	if rt != nil || known || runtimeID {
+		t.Fatalf("ordinary terminal Route = (%T, %v, %v), want nil, unknown and non-runtime", rt, known, runtimeID)
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	"github.com/nwverse/persona/server/internal/assistant/task/manualreview"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -186,9 +187,9 @@ func (c *ownChange) approvalPreview(l i18n.Lang, title, footer string, sensitive
 
 const autoApproveReversibleSettingsKey = settings.AutoApproveReversibleSettingsKey
 
-func reversibleSettingAutoApproved(key string) bool {
-	return settings.ReversibleSettingAutoApproved(key)
-}
+func reversibleSettingAutoApproved(k string) bool { return settings.ReversibleSettingAutoApproved(k) }
+
+func minutesDaysLabel(l i18n.Lang, days int) string { return settings.MinutesDaysLabel(l, days) }
 
 type reversibleSetting struct {
 	menu        *settings.MenuIntent
@@ -293,7 +294,7 @@ func bindModuleSetting(service *Service, ctx context.Context, key string) ownSet
 			if proposal.ChecksRevision() {
 				change.applyChecksProposal = true
 				change.reversible = &reversibleSetting{before: before, after: after, customSave: proposal.Apply}
-			} else if reversibleSettingAutoApproved(key) || settings.InternalFleetAutoApproved(key) {
+			} else if settings.ReversibleSettingAutoApproved(key) || settings.InternalFleetAutoApproved(key) {
 				change.reversible = &reversibleSetting{before: before, after: after, applied: proposal.AppliedText(),
 					current: func(profile Settings) json.RawMessage { return reversibleSettingJSON(profile.Modules.Of(key)) },
 					assign:  func(profile *Settings) error { return profile.Modules.Edit(key, proposal.Assign) }}
@@ -463,15 +464,13 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		s.idleCompactNumber(idlecompact.AgyMinutesKey, getSet),
 		s.idleCompactNumber(idlecompact.AgyTokensKey, getSet),
 		s.idleCompactNumber(idlecompact.ReleaseKey, getSet),
-		{Setting: settings.ManagerEntry(readonlyModeKey, getSet),
-			get: func(ctx context.Context) (string, error) { return s.settings(ctx).Permissions.Readonly(), nil },
-			set: s.setReadonlyMode},
 		{Setting: settings.ManagerEntry(permissions.PermissionTierKey, getSet),
 			get: func(ctx context.Context) (string, error) { return s.settings(ctx).Permissions.Tier(), nil },
 			set: s.setPermissionTier},
 		{Setting: settings.ManagerEntry(permissions.OrchestrationPolicyKey, getSet),
 			get: func(ctx context.Context) (string, error) { return s.settings(ctx).Permissions.Policy(), nil },
 			set: s.setOrchestrationPolicy},
+		{Setting: settings.ManagerEntry(permissions.PermissionPolicyKey, getSet), get: s.getPermissionPolicy, set: s.setPermissionPolicy},
 		{Setting: settings.ManagerEntry(settings.CapabilityPinningKey, getSet), set: s.setCapabilityPinning,
 			cardTitle: func(l i18n.Lang) string { return i18n.T(l, "assistant-capabilities.pinning_title") },
 			get: func(ctx context.Context) (string, error) {
@@ -488,6 +487,18 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		}, cardTitle: func(l i18n.Lang) string { return i18n.T(l, "assistant-capabilities.tool_surface_title") }},
 		s.supervisionPromptSetting(supervisionprompt.LeaderAcceptanceKey, getSet),
 		s.supervisionPromptSetting(supervisionprompt.AutoReviewFocusKey, getSet),
+		{Setting: settings.ManagerEntry(manualreview.Key, getSet),
+			get: func(ctx context.Context) (string, error) { return manualreview.Document(ctx, s.store()) },
+			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+				if _, err := manualreview.Parse(raw); err != nil {
+					return nil, err
+				}
+				before, err := manualreview.Document(ctx, s.store())
+				if err != nil {
+					return nil, err
+				}
+				return &ownChange{preview: &settingChangePreview{before: before, after: string(raw)}, apply: func(ctx context.Context) (string, error) { return manualreview.Save(ctx, s.store(), raw) }}, nil
+			}},
 		{Setting: settings.ManagerEntry(maxReworkRoundsKey, getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.maxReworkRounds(ctx)), nil },
 			set: s.setMaxReworkRounds},
@@ -530,22 +541,22 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			set: s.setAgentReplyWakeDefault},
 		{Setting: settings.ManagerEntry("assistant.recording_audio_days", getSet),
 			get: func(ctx context.Context) (string, error) {
-				return minutesDaysLabel(s.lang(ctx), s.recordingAudioDays(ctx)), nil
+				return settings.MinutesDaysLabel(s.lang(ctx), s.recordingAudioDays(ctx)), nil
 			},
 			set: s.setRecordingAudioDays},
 		{Setting: settings.ManagerEntry("assistant.recording_text_days", getSet),
 			get: func(ctx context.Context) (string, error) {
-				return minutesDaysLabel(s.lang(ctx), s.recordingTextDays(ctx)), nil
+				return settings.MinutesDaysLabel(s.lang(ctx), s.recordingTextDays(ctx)), nil
 			},
 			set: s.setRecordingTextDays},
 		{Setting: settings.ManagerEntry("assistant.recording_days", getSet),
 			get: func(ctx context.Context) (string, error) {
-				return minutesDaysLabel(s.lang(ctx), s.recordingAudioDays(ctx)), nil
+				return settings.MinutesDaysLabel(s.lang(ctx), s.recordingAudioDays(ctx)), nil
 			},
 			set: s.setRecordingAudioDays},
 		{Setting: settings.ManagerEntry("assistant.minutes_days", getSet),
 			get: func(ctx context.Context) (string, error) {
-				return minutesDaysLabel(s.lang(ctx), s.minutesDays(ctx)), nil
+				return settings.MinutesDaysLabel(s.lang(ctx), s.minutesDays(ctx)), nil
 			},
 			set: s.setMinutesDays},
 		{Setting: settings.ManagerEntry(settings.KBRewritePacingKey, getSet), get: settings.KBRewritePacingGet(s.Store), set: settings.KBRewritePacingSet(s.Store, adaptSettingsChange)},
@@ -1303,7 +1314,7 @@ func (s *Service) eligibleInternalCaller(ctx context.Context, machine, session s
 	return cardpolicy.FleetCallerEligible(cardpolicy.NewFleetCallerInput(
 		true, machine, session,
 		s.machineTrust(ctx, machine), s.schedule().IsUnattended(ctx, machine, session),
-		s.isGuest(ctx, machine, session), s.isInboxAgent(session) || s.isInboxModelCall(ctx, machine, session, ""),
+		s.isGuest(ctx, machine, session), s.isInboxAgent(session) || s.inboxAccess().IsModelCall(ctx, machine, session, ""),
 		s.isAsideModelCall(ctx, machine, session, ""), s.meetingHooks().TurnNow(machine, session), space,
 	))
 }
@@ -1909,19 +1920,6 @@ func (s *Service) setRecentTaskChats(ctx context.Context, v json.RawMessage) (*o
 	return s.setReversibleBoolSetting(ctx, v, false, s.recentTaskChats, "assistant.recent_task_chats is unchanged", settings.BoolChangeCard("change_recent_task_chats"), func(v Settings) *bool { return v.Lists.SavedRecentTasks() }, func(v *Settings, on *bool) { v.Lists.ListRecentTasks(on) }, "assistant.recent_task_chats is %v; the apps' sidebar Recent follows it on every device.")
 }
 
-// parseRetentionDays reads a retention value of persona_settings: 0 or "forever", or 1–3650 days.
-func parseRetentionDays(v json.RawMessage) (int, bool) {
-	var word string
-	if json.Unmarshal(v, &word) == nil && strings.EqualFold(strings.TrimSpace(word), "forever") {
-		return 0, true
-	}
-	var days int
-	if strings.TrimSpace(string(v)) == "null" || json.Unmarshal(v, &days) != nil || !recordingDaysValid(&days, false) {
-		return 0, false
-	}
-	return days, true
-}
-
 // setRecordingAudioDays changes recording_audio_days (also the old recording_days): the phone's window.
 func (s *Service) setRecordingAudioDays(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	return s.setRecordingRetention(ctx, v, s.recordingAudioDays(ctx), "assistant.recording_audio_days",
@@ -1938,7 +1936,7 @@ func (s *Service) setRecordingTextDays(ctx context.Context, v json.RawMessage) (
 
 func (s *Service) setRecordingRetention(ctx context.Context, v json.RawMessage, before int, key, card string,
 	save func(*Settings, *int), effect string) (*ownChange, error) {
-	days, ok := parseRetentionDays(v)
+	days, ok := settings.ParseRetentionDays(v)
 	if !ok {
 		return nil, i18n.Err("assistant-profile.bad_recording_days")
 	}
@@ -1949,7 +1947,7 @@ func (s *Service) setRecordingRetention(ctx context.Context, v json.RawMessage, 
 		return nil, errors.New("no database on this hub")
 	}
 	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool."+card, i18n.Args{"before": minutesDaysLabel(l, before), "after": minutesDaysLabel(l, days)})
+		return i18n.T(l, "assistant-settings_tool."+card, i18n.Args{"before": settings.MinutesDaysLabel(l, before), "after": settings.MinutesDaysLabel(l, days)})
 	},
 		batchProfile: &reversibleSetting{assign: func(v *Settings) error { save(v, &days); return nil }, afterSave: func(context.Context) { s.knowledge.Wake() }},
 		apply: func(ctx context.Context) (string, error) {
@@ -1965,14 +1963,6 @@ func (s *Service) setRecordingRetention(ctx context.Context, v json.RawMessage, 
 		}}, nil
 }
 
-// minutesDaysLabel spells out the forever sentinel instead of showing a misleading zero-day retention.
-func minutesDaysLabel(l i18n.Lang, days int) string {
-	if days == 0 {
-		return i18n.T(l, "assistant-settings_tool.minutes_forever")
-	}
-	return i18n.T(l, "assistant-settings_tool.minutes_days_value", i18n.Args{"days": days})
-}
-
 // setMinutesDays compares the saved setting, not its recording_text_days floor. A finite value below that floor is
 // saved for when recording_text_days becomes shorter. Unset and 0 both mean forever; the card names the effective before/after.
 func (s *Service) setMinutesDays(ctx context.Context, v json.RawMessage) (*ownChange, error) {
@@ -1986,8 +1976,8 @@ func (s *Service) setMinutesDays(ctx context.Context, v json.RawMessage) (*ownCh
 	saved, recording := minutesDaysSetting(cur), recordingTextDaysOf(cur)
 	before, after := kb.MinutesDaysFor(saved, recording), kb.MinutesDaysFor(days, recording)
 	args := func(l i18n.Lang) i18n.Args {
-		return i18n.Args{"before": minutesDaysLabel(l, before), "after": minutesDaysLabel(l, after),
-			"saved": minutesDaysLabel(l, days), "previous": minutesDaysLabel(l, saved)}
+		return i18n.Args{"before": settings.MinutesDaysLabel(l, before), "after": settings.MinutesDaysLabel(l, after),
+			"saved": settings.MinutesDaysLabel(l, days), "previous": settings.MinutesDaysLabel(l, saved)}
 	}
 	if days == saved {
 		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-settings_tool.minutes_unchanged", args(s.lang(ctx)))}, nil
@@ -2937,4 +2927,19 @@ func (s *Service) rulebookEntriesChanged(ev assistantwire.AssistantEntriesChange
 		return nil
 	}
 	return publisher.EntriesEvent(assistantwire.EventAssistantEntriesChanged, ev)
+}
+
+func (s *Service) getPermissionPolicy(ctx context.Context) (string, error) {
+	return permissions.PermissionPolicyJSON(s.settings(ctx).Permissions.CurrentPolicy())
+}
+
+func (s *Service) setPermissionPolicy(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	policy, summary, unchanged, class, err := permissions.PermissionPolicyToolChange(raw, s.settings(ctx).Permissions.CurrentPolicy(), s.store() != nil)
+	if err != nil || unchanged {
+		return &ownChange{summary: summary}, err
+	}
+	return s.tierSyncedChange(summary, class, nil, func(v *Settings) error {
+		v.Permissions.SetPermissionPolicy(policy, &v.ParkWatchAutoApprove)
+		return nil
+	}), nil
 }

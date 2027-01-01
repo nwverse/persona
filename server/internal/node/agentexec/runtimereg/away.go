@@ -1,7 +1,10 @@
 package runtimereg
 
 import (
+	"errors"
+	"os"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -15,10 +18,13 @@ type awayOf struct {
 	// CodexThreads only vetoes stop probes. These IDs must not become away
 	// display rows or addresses for the Claude transcript reader.
 	CodexThreads map[string]bool
-	Rows         []proto.Session
-	Transcripts  map[string]string
-	Earlier      map[string][]string
-	Gone         time.Time
+	// CodexHomes snapshots observed/retired non-legacy codex homes at disconnect
+	// so retained raw thread IDs stay mappable across hub reconnects and delayed disconnects.
+	CodexHomes  []string
+	Rows        []proto.Session
+	Transcripts map[string]string
+	Earlier     map[string][]string
+	Gone        time.Time
 }
 
 // Away is the node kernel's retained away-runtime record.
@@ -183,14 +189,24 @@ func RetainCodexThreads(a Away, daemon string, threads map[string]string, now ti
 // NamesNativeThread checks the reverse mapping, including claims shared by
 // multiple runtime rows. Picking a single display owner can hide a live claim.
 func NamesNativeThread(id, thread string, claims, transcripts map[string]string) bool {
-	for _, raw := range claims {
-		if raw == thread {
-			return true
+	return NamesNativeThreadMatch(func(raw string) bool { return raw == thread },
+		func(raw string) bool { return raw == id || raw == thread }, claims, transcripts)
+}
+
+// NamesNativeThreadMatch checks runtime claims and transcripts with caller-supplied predicates.
+func NamesNativeThreadMatch(matchClaim, matchTranscript func(string) bool, claims, transcripts map[string]string) bool {
+	if matchClaim != nil {
+		for _, raw := range claims {
+			if matchClaim(raw) {
+				return true
+			}
 		}
 	}
-	for _, raw := range transcripts {
-		if raw == id || raw == thread {
-			return true
+	if matchTranscript != nil {
+		for _, raw := range transcripts {
+			if matchTranscript(raw) {
+				return true
+			}
 		}
 	}
 	return false
@@ -198,10 +214,217 @@ func NamesNativeThread(id, thread string, claims, transcripts map[string]string)
 
 // AwayHoldsThread includes a disconnected runtime until its retention window expires.
 func AwayHoldsThread(away map[string]Away, id, thread string, now time.Time, keep time.Duration) bool {
+	return AwayHoldsThreadMatch(away, func(raw string) bool { return raw == thread },
+		func(raw string) bool { return raw == id || raw == thread }, now, keep)
+}
+
+// AwayHoldsThreadMatch checks retained away-runtime Codex threads and transcripts with caller-supplied predicates.
+func AwayHoldsThreadMatch(away map[string]Away, matchThread, matchTranscript func(string) bool, now time.Time, keep time.Duration) bool {
 	for _, a := range away {
-		if withinRetention(a.Gone, now, keep) && (a.CodexThreads[thread] || NamesNativeThread(id, thread, nil, a.Transcripts)) {
+		if !withinRetention(a.Gone, now, keep) {
+			continue
+		}
+		if matchThread != nil {
+			for raw := range a.CodexThreads {
+				if matchThread(raw) {
+					return true
+				}
+			}
+		}
+		if NamesNativeThreadMatch(nil, matchTranscript, nil, a.Transcripts) {
 			return true
 		}
 	}
 	return false
+}
+
+// AnyCodexThread matches any raw codex thread ID (used to detect whether any live or away codex hold exists).
+func AnyCodexThread([]string) (func(string) bool, func(string) bool) {
+	return func(string) bool { return true }, nil
+}
+
+// AwayHoldsThreadMatchWithHomes checks each unexpired away record using matchers built with
+// that record's disconnect-time CodexHomes snapshot.
+func AwayHoldsThreadMatchWithHomes(away map[string]Away, matchFor func(extraHomes []string) (func(string) bool, func(string) bool), now time.Time, keep time.Duration) bool {
+	if matchFor == nil {
+		return false
+	}
+	for _, a := range away {
+		if !withinRetention(a.Gone, now, keep) {
+			continue
+		}
+		mt, mx := matchFor(a.CodexHomes)
+		if mt != nil {
+			for raw := range a.CodexThreads {
+				if mt(raw) {
+					return true
+				}
+			}
+		}
+		if NamesNativeThreadMatch(nil, mx, nil, a.Transcripts) {
+			return true
+		}
+	}
+	return false
+}
+
+// AwayHasCodexThreads reports whether any unexpired away record holds raw codex thread IDs.
+func AwayHasCodexThreads(away map[string]Away, now time.Time, keep time.Duration) bool {
+	for _, a := range away {
+		if withinRetention(a.Gone, now, keep) && len(a.CodexThreads) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// AwayCodexHomes returns the deduplicated sorted external codex homes snapshotted on unexpired away records.
+func AwayCodexHomes(away map[string]Away, now time.Time, keep time.Duration) []string {
+	var seen map[string]bool
+	var out []string
+	for _, a := range away {
+		if !withinRetention(a.Gone, now, keep) {
+			continue
+		}
+		for _, h := range a.CodexHomes {
+			if h == "" || seen[h] {
+				continue
+			}
+			if seen == nil {
+				seen = map[string]bool{}
+			}
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// RetainCodexHomes attaches observed/retired external codex homes to an away record that holds codex threads.
+func RetainCodexHomes(a Away, homes []string) Away {
+	if len(a.CodexThreads) == 0 || len(homes) == 0 {
+		return a
+	}
+	cp := make([]string, 0, len(homes))
+	seen := make(map[string]bool, len(homes))
+	for _, h := range homes {
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		cp = append(cp, h)
+	}
+	sort.Strings(cp)
+	a.CodexHomes = cp
+	return a
+}
+
+// CodexHomeRetention remembers non-legacy codex homes on the resident runtime registry
+// so raw runtime thread holds stay mappable across hub reconnects and delayed disconnects.
+// Entries are never evicted while any live or unexpired away codex thread hold exists.
+type CodexHomeRetention struct {
+	homes map[string]time.Time
+}
+
+const (
+	codexHomeRetentionCap = 512
+	codexHomeRetentionTTL = 8 * 24 * time.Hour
+)
+
+// Note records non-legacy codex homes and returns stale candidates older than
+// codexHomeRetentionTTL above codexHomeRetentionCap when canEvict is true.
+// Callers must verify each candidate is absent on disk outside any lock via
+// FilterAbsentHomes before calling DropAbsent under lock.
+func (r *CodexHomeRetention) Note(homes []string, now time.Time, canEvict bool) []string {
+	if r == nil {
+		return nil
+	}
+	for _, h := range homes {
+		if h == "" {
+			continue
+		}
+		if r.homes == nil {
+			r.homes = map[string]time.Time{}
+		}
+		r.homes[h] = now
+	}
+	return r.StaleCandidates(now, canEvict)
+}
+
+// StaleCandidates returns retained homes older than codexHomeRetentionTTL above
+// codexHomeRetentionCap when canEvict is true, without deleting them.
+func (r *CodexHomeRetention) StaleCandidates(now time.Time, canEvict bool) []string {
+	if r == nil || !canEvict || len(r.homes) <= codexHomeRetentionCap {
+		return nil
+	}
+	var stale []string
+	for h, at := range r.homes {
+		if now.Sub(at) > codexHomeRetentionTTL {
+			stale = append(stale, h)
+		}
+	}
+	return stale
+}
+
+// FilterAbsentHomes returns only those candidate paths confirmed absent on disk (os.ErrNotExist).
+// Run this outside locks so still-on-disk homes are never evicted and I/O never blocks lock holders.
+func FilterAbsentHomes(candidates []string) []string {
+	var gone []string
+	for _, h := range candidates {
+		if _, err := os.Stat(h); errors.Is(err, os.ErrNotExist) {
+			gone = append(gone, h)
+		}
+	}
+	return gone
+}
+
+// DropAbsent deletes confirmed-absent homes only when canEvict still holds and each entry
+// remains older than codexHomeRetentionTTL.
+func (r *CodexHomeRetention) DropAbsent(gone []string, now time.Time, canEvict bool) {
+	if r == nil || !canEvict {
+		return
+	}
+	for _, h := range gone {
+		if at, ok := r.homes[h]; ok && now.Sub(at) > codexHomeRetentionTTL {
+			delete(r.homes, h)
+		}
+	}
+}
+
+// NoteAndPruneAbsent records homes under mu, verifies stale candidates are absent on disk
+// outside mu via FilterAbsentHomes, and re-locks mu to drop confirmed-absent entries only
+// if canEvict(now) still holds.
+func (r *CodexHomeRetention) NoteAndPruneAbsent(mu sync.Locker, homes []string, canEvict func(time.Time) bool) {
+	if r == nil || len(homes) == 0 {
+		return
+	}
+	now := time.Now()
+	mu.Lock()
+	stale := r.Note(homes, now, canEvict(now))
+	mu.Unlock()
+	if gone := FilterAbsentHomes(stale); len(gone) > 0 {
+		now = time.Now()
+		mu.Lock()
+		r.DropAbsent(gone, now, canEvict(now))
+		mu.Unlock()
+	}
+}
+
+// Snapshot returns the retained non-legacy codex homes in sorted order.
+func (r *CodexHomeRetention) Snapshot() []string {
+	if r == nil || len(r.homes) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(r.homes))
+	for h := range r.homes {
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// RetainedHomes returns retained non-legacy homes merged with any unexpired away-record homes.
+func (r *CodexHomeRetention) RetainedHomes(away map[string]Away, now time.Time, keep time.Duration) []string {
+	return append(r.Snapshot(), AwayCodexHomes(away, now, keep)...)
 }

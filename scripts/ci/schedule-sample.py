@@ -358,6 +358,13 @@ class ScheduleE2E:
             pass
         self.reap_work_processes(timeout=15)
 
+    def expire_dead_writer_lease(self):
+        """Advance past the dead manager's 15 s writer-lease TTL on the throwaway database clock once every sandbox
+        process has been SIGKILLed and reaped, so the restarted manager acquires immediately instead of idling up to
+        15 s waiting for the dead lease to expire."""
+        self.sql("UPDATE manager_writer_leases SET expires_at = clock_timestamp() - interval '1 second' "
+                 "WHERE released = false")
+
     def start_hub(self):
         self.hub = cs.start_hub(self.bindir, self.home, self.work, self.log)
         return self.hub
@@ -396,9 +403,22 @@ class ScheduleE2E:
             shutil.copytree(ROOT / "sdk" / "go", src / "sdk" / "go")
             shutil.copytree(ROOT / SAMPLE, sample, ignore=shutil.ignore_patterns("bin", "dist"))
             platform_holder.append("-".join(smoke.run(["go", "env", "GOOS", "GOARCH"], 30).stdout.split()))
-            r = smoke.run(["go", "test", "-ldflags=-w", "-vet=off", "-count=1", "./..."], 600, cwd=sample,
-                          env=dict(os.environ, GOFLAGS="-mod=mod"))
-            check(r.returncode == 0, f"the reminders sample's go test: {(r.stdout + r.stderr)[-1500:]}")
+            # Run reminders unit tests and pre-warm the CGO_ENABLED=0 extension build cache concurrently so the
+            # subsequent `personad extension test` + `pack` hit GOCACHE instead of cold-compiling stdlib for CGO=0.
+            env = dict(os.environ, GOFLAGS="-mod=mod")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as sample_pool:
+                test_fut = sample_pool.submit(
+                    smoke.run, ["go", "test", "-ldflags=-w", "-vet=off", "-count=1", "./..."], 600,
+                    cwd=sample, env=env,
+                )
+                prewarm_fut = sample_pool.submit(
+                    smoke.run, ["go", "build", "-buildvcs=false", "-trimpath", "-ldflags", "-s -w", "-o", os.devnull, "."],
+                    600, cwd=sample, env=dict(env, CGO_ENABLED="0"),
+                )
+                r = test_fut.result()
+                check(r.returncode == 0, f"the reminders sample's go test: {(r.stdout + r.stderr)[-1500:]}")
+                prewarm = prewarm_fut.result()
+                check(prewarm.returncode == 0, f"the reminders sample's go build: {(prewarm.stdout + prewarm.stderr)[-1500:]}")
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as prep_pool:
             build_fut = prep_pool.submit(smoke.build, "persona_core_only", self.bindir,
@@ -492,6 +512,7 @@ class ScheduleE2E:
     def crash_and_run_three(self, run2):
         self.crash_hub(self.hub)
         self.hub = None
+        self.expire_dead_writer_lease()
         self.start_hub()
         self.wait_health(self.hub, 90)
         self.wait_schedule(JOB_STRETCH, lambda s: s.get("state") == "on" and bool(s.get("next_run")), 90,
@@ -507,23 +528,27 @@ class ScheduleE2E:
         return run3
 
     def durable_check(self):
-        # 3 s is ample to observe status=running and SIGKILL mid-flight while keeping the attempt-2 retry fast.
-        self.put_config({"slow_seconds": 3})
+        # 2 s is ample to observe status=running and SIGKILL mid-flight while keeping the attempt-2 retry fast.
+        self.put_config({"slow_seconds": 2})
         self.force_due(JOB_CHECK)
         running = self.wait_last_run(JOB_CHECK, status="running", seconds=60,
                                       what="the durable check is running mid-slow-wait")
         run_check = running["run"]
         check(running.get("attempt") == 1, f"interrupted check attempt {running.get('attempt')}, want 1")
         self.evidence["run_ids"]["check_interrupted"] = run_check
-        self.note(f"durable check attempt 1 running: run={run_check} (slow_seconds=3)")
+        self.note(f"durable check attempt 1 running: run={run_check} (slow_seconds=2)")
 
-        # Crash the hub while the 3 s wait is in flight, expire the dead lease in SQL before starting the hub so the
-        # restarted manager's initial reconcile + runDue claims the open occurrence immediately on startup (the crash
-        # rule otherwise waits out the 3 min lease), with no extra config mutation that could bump settingsEpoch while
-        # attempt 2 is already in flight.
+        # Crash the hub while the 2 s wait is in flight, then advance both dead-lease timers in SQL before starting
+        # the hub so the restarted manager claims attempt 2 immediately on startup:
+        #   - manager_writer_leases: avoids idling up to 15 s for the dead manager's writer lease TTL;
+        #   - extension_schedules: expires lease_until (crashed-lease path, otherwise 3 min) AND advances next_due
+        #     when a finish-scheduled retry (lease_token='' with open run_id, otherwise 30 s scheduleRetryAfter) was
+        #     committed if the extension subprocess exited before the manager died.
         self.crash_hub(self.hub)
         self.hub = None
-        self.sql(f"UPDATE extension_schedules SET lease_until = now() "
+        self.expire_dead_writer_lease()
+        self.sql(f"UPDATE extension_schedules SET lease_until = now(), "
+                 f"next_due = CASE WHEN run_id <> '' AND lease_token = '' THEN now() ELSE next_due END "
                  f"WHERE extension='{ID}' AND contribution='{JOB_CHECK}'")
         self.start_hub()
         self.wait_health(self.hub, 90)

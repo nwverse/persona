@@ -15,10 +15,14 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,7 +42,7 @@ import (
 // parseAgyConversation validates a runtime session row naming an Antigravity CLI conversation UUID, normalizing the
 // UUID to lowercase. A row whose own session id is already agy-<conversation> is ignored so it cannot suppress itself.
 func parseAgyConversation(id, conv string) (string, bool) {
-	if !runtimeIDRe.MatchString(id) || !rolloutUUID(conv) {
+	if !runtimeowner.ValidID(id) || !rolloutUUID(conv) {
 		return "", false
 	}
 	norm := strings.ToLower(conv)
@@ -53,83 +57,33 @@ func runtimeAgyConversations(params json.RawMessage) map[string]string {
 	return runtimeextras.AgyConversations(params, parseAgyConversation)
 }
 
-// setAgyConversations replaces the Antigravity conversations this runtime's sessions are (nil: none).
-func (h *runtimeConn) setAgyConversations(m map[string]string) {
-	h.mu.Lock()
-	h.agyConversations = m
-	h.mu.Unlock()
-}
-
 // agyClaim is the local runtime session an Antigravity conversation is listed as, and whether that session runs
 // (is not offline).
-type agyClaim struct {
-	session string
-	live    bool
-}
 
 // agyConversations is the session each named Antigravity conversation is, as the local runtime answering for the
 // session lists it: conversation → claim; nil when no local runtime session names one. Daemons and the Antigravity
 // companion itself are excluded. Two sessions naming one conversation: the one that is not offline, then the one used
 // last, then the lower id, so the answer does not change from list to list.
-func (b *runtimeRegistry) agyConversations() map[string]agyClaim {
-	if b == nil {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	var out map[string]agyClaim
-	var used map[string]time.Time
-	for _, h := range b.conns {
-		h.mu.Lock()
-		if h.daemon == "" && !h.runsLocked().traits().localStore && len(h.agyConversations) > 0 {
-			for i := range h.sessions {
-				s := &h.sessions[i]
-				conv := h.agyConversations[s.SessionID]
-				if conv == "" || b.owner[s.SessionID] != h {
-					continue
-				}
-				if out == nil {
-					out, used = map[string]agyClaim{}, map[string]time.Time{}
-				}
-				c := agyClaim{session: s.SessionID, live: s.Status != proto.StatusOffline}
-				if p, ok := out[conv]; !ok || runsAgyBefore(c, s.UpdatedAt, p, used[conv]) {
-					out[conv], used[conv] = c, s.UpdatedAt
-				}
-			}
-		}
-		h.mu.Unlock()
-	}
-	return out
-}
 
 // runsAgyBefore: of two sessions naming one Antigravity conversation, a (last used at) is the one it is listed as.
-func runsAgyBefore(a agyClaim, at time.Time, b agyClaim, bt time.Time) bool {
-	if a.live != b.live {
-		return a.live
-	}
-	if !at.Equal(bt) {
-		return at.After(bt)
-	}
-	return a.session < b.session
-}
 
 // agyCompanionRowDriving reports whether the local Antigravity companion itself is actively driving s (rather than
 // merely reflecting external CLI or Paseo activity from the local conversation store).
-func (n *Node) agyCompanionRowDriving(s *proto.Session, owner *runtimeConn, source agyCompanionRow) bool {
+func (n *Node) agyCompanionRowDriving(s *proto.Session, owner *runtimeowner.Conn, source runtimewire.AgyCompanionRow) bool {
 	if s.Starting || proto.HasQueuedInput(s) || s.PendingInteractions > 0 {
 		return true
 	}
-	if source.acpActive || n.runtimes.agyTurnActive(owner, s.SessionID) {
+	if source.ACPActive || n.runtimes.AgyTurnActive(owner, s.SessionID) {
 		return true
 	}
 	// A native row with agy_acp_active=false reflects external CLI/Paseo state, not companion-driven work.
 	// Older companions (acpKnown=false) and persona-driven rows (native=false) fall back to row status.
-	return (s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked) && (!source.acpKnown || source.acpActive)
+	return (s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked) && (!source.ACPKnown || source.ACPActive)
 }
 
 // agyClaimedByRuntime reports whether a local Antigravity companion row should be suppressed in favor of a local
 // runtime session claiming its conversation through agy_conversation.
-func (n *Node) agyClaimedByRuntime(s *proto.Session, claims map[string]agyClaim, companion map[string]agyCompanionRow, pass *listRound) bool {
+func (n *Node) agyClaimedByRuntime(s *proto.Session, claims map[string]runtimewire.AgyClaim, companion map[string]runtimewire.AgyCompanionRow, pass *listRound) bool {
 	if len(claims) == 0 || s == nil || s.PaneID != "" || s.Assistant || s.SourceKind != proto.SourceRuntime || s.SourceInstanceID != agyRuntimeID {
 		return false
 	}
@@ -138,18 +92,18 @@ func (n *Node) agyClaimedByRuntime(s *proto.Session, claims map[string]agyClaim,
 		return false
 	}
 	claim := claims[conv]
-	if claim.session == "" || claim.session == s.SessionID {
+	if claim.Session == "" || claim.Session == s.SessionID {
 		return false
 	}
 	source, ok := companion[s.SessionID]
 	if !ok || n.runtimeAssistantIn(s.SessionID, pass) {
 		return false
 	}
-	owner := n.runtimes.ownerOf(s.SessionID)
-	if owner == nil || owner.isDaemon() || owner.remoteAgent() || !owner.traits().localStore {
+	owner := n.runtimes.OwnerOf(s.SessionID)
+	if owner == nil || owner.IsDaemon() || owner.RemoteAgent() || !owner.Traits().LocalStore {
 		return false
 	}
-	if claim.live {
+	if claim.Live {
 		return true
 	}
 	return !n.agyCompanionRowDriving(s, owner, source)
@@ -158,7 +112,7 @@ func (n *Node) agyClaimedByRuntime(s *proto.Session, claims map[string]agyClaim,
 // reparentClaimedAgy redirects Antigravity subagent links (ParentSessionID, RootSessionID, and AskingParentSessionID)
 // from a suppressed agy-<conversation> row to the live herdr pane or runtime session owning that conversation, before
 // hierarchy resolution propagates RootSessionID and space metadata.
-func reparentClaimedAgy(sessions []proto.Session, claims map[string]agyClaim, agyRuntimeIDs map[string]string) {
+func reparentClaimedAgy(sessions []proto.Session, claims map[string]runtimewire.AgyClaim, agyRuntimeIDs map[string]string) {
 	if (len(claims) == 0 && len(agyRuntimeIDs) == 0) || len(sessions) == 0 {
 		return
 	}
@@ -166,36 +120,17 @@ func reparentClaimedAgy(sessions []proto.Session, claims map[string]agyClaim, ag
 	if len(claims) > 0 {
 		mapped = make(map[string]agysubagent.Claim, len(claims))
 		for conv, claim := range claims {
-			mapped[conv] = agysubagent.NewClaim(claim.session, claim.live)
+			mapped[conv] = agysubagent.NewClaim(claim.Session, claim.Live)
 		}
 	}
 	agysubagent.ReparentSessions(sessions, mapped, agyRuntimeIDs)
 }
 
 // agyRuntimeColdCallTimeout bounds node → Antigravity companion calls (session.send, /compact, session.modes) that may cold-start an agy acp worker through agy_cold_start_gate, initialize, origin attestation and loadSession.
-const agyRuntimeColdCallTimeout = 2 * time.Minute
 
 // agyRuntime is Antigravity CLI behind a connection: its companion, built-in or external (a second account with a
 // runtime id and launcher of its own), or another runtime that runs agy itself.
 type agyRuntime struct{ plainRuntime }
-
-// agyHelloFacts are what Antigravity's own runtime ids say of a connection, whichever agent it names.
-func agyHelloFacts(hello runtimeHello, here bool) runtimeTraits {
-	return runtimeTraits{localStore: hello.Runtime == agyRuntimeID, stopMarks: here && isAgyDesktopRuntimeHello(hello)}
-}
-
-// agyRuntimeOf is the agent of a hello that names Antigravity. A start naming host agy may also go to a companion of
-// another runtime id, which its hello tells by companion_source; other runtimes running agy declare none.
-func agyRuntimeOf(hello runtimeHello, facts runtimeTraits) runtimeAgent {
-	facts.coldCall, facts.readonlySandbox, facts.isolatesVisitors, facts.autoMayBypass = agyRuntimeColdCallTimeout, true, true, true
-	facts.orchestrator, facts.idleCompacts, facts.confirmsModes, facts.plansHere = true, true, true, true
-	facts.mcpAhead, facts.stopMarks, facts.sendNowUnmarks, facts.writeProfile = true, true, true, true
-	facts.companionSteer = true
-	if strings.TrimSpace(hello.CompanionSource) != "" {
-		facts.companionHost = proto.HostAgy
-	}
-	return agyRuntime{plainRuntime{facts}}
-}
 
 // launcher: the companion's own launcher runs a saved profile and a managed Antigravity launcher, not a shell wrapper.
 func (agyRuntime) launcher(n *Node, name string) (string, bool) {
@@ -221,7 +156,7 @@ func (agyRuntime) readonlyOffer(n *Node) ([]string, bool) {
 }
 
 // compose: the companion keeps a session's model and mode in memory only, so each message says them again.
-func (agyRuntime) compose(n *Node, h *runtimeConn, session, model string, req *agentexec.SendRequest) {
+func (agyRuntime) compose(n *Node, h *runtimeowner.Conn, session, model string, req *agentexec.SendRequest) {
 	req.Model = model
 	if req.Mode == "" && !n.runtimeAssistant(session) {
 		req.Mode = runtimeextras.AgySendMode(n.runtimePermissionMode(h, session), n.agyRuntimeMode(session))
@@ -239,7 +174,7 @@ func (s agyInfoSink) SetTime(k string, v time.Time)                    { s[k] = 
 func (s agyInfoSink) SetBreakdown(k string, v *proto.ContextBreakdown) { s[k] = v }
 func (s agyInfoSink) Delete(k string)                                  { delete(s, k) }
 
-func (agyRuntime) describe(n *Node, h *runtimeConn, id string, row *proto.Session, conv, rootDir string, summary *proto.SwarmSummary, info map[string]any) {
+func (agyRuntime) describe(n *Node, h *runtimeowner.Conn, id string, row *proto.Session, conv, rootDir string, summary *proto.SwarmSummary, info map[string]any) {
 	if row != nil {
 		n.resolveAgyContextWindowIn(row, nil)
 		agy.ApplyListedSessionInfo(row, n.runtimeAssistant(row.SessionID), runtimeextras.AgyShownMode(row.PermissionMode, n.agyRuntimeMode(row.SessionID)), agyInfoSink(info))
@@ -253,8 +188,8 @@ func (agyRuntime) describe(n *Node, h *runtimeConn, id string, row *proto.Sessio
 func (agyRuntime) refusedAuto(err error) bool { return runtimeextras.IsAgyAutoModeUnavailableErr(err) }
 
 // keepsText: the machine's switch for the engine is off, or nobody has the session open (#26900).
-func (agyRuntime) keepsText(n *Node, h *runtimeConn, session string) bool {
-	return n.liveBook.AgyOff() || !n.hubWatches().On(h.serial, session)
+func (agyRuntime) keepsText(n *Node, h *runtimeowner.Conn, session string) bool {
+	return n.liveBook.AgyOff() || !n.hubWatches().On(h.Serial(), session)
 }
 
 func (agyRuntime) callError(err error, launcher string) error {
@@ -264,21 +199,20 @@ func (agyRuntime) callError(err error, launcher string) error {
 // localPromptFiles reports whether this connection is the verified local built-in Antigravity companion sharing
 // the node's filesystem, which is the only runtime allowed to attach task file references. The hello selected this
 // agent, so the public flow asks the capability instead of comparing the agent name.
-func (agyRuntime) localPromptFiles(n *Node, h *runtimeConn) bool {
-	if n == nil || h == nil || !h.assistant() || h.remoteAgent() || !n.isBuiltinAgyRuntime(h) {
+func (agyRuntime) localPromptFiles(n *Node, h *runtimeowner.Conn) bool {
+	if n == nil || h == nil || !h.Assistant() || h.RemoteAgent() || !n.isBuiltinAgyRuntime(h) {
 		return false
 	}
 	if n.runtimeHost != nil {
-		h.mu.Lock()
-		inst := h.hello.Instance
-		peer := h.pid
-		h.mu.Unlock()
+		at := h.Facts()
+		inst := at.Hello().Instance
+		peer := at.PID()
 		cur := n.runtimeHost.builtinAgyInstance()
 		if cur == "" || cur != inst {
 			return false
 		}
 		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
-			if peer <= 0 || (peer != spawned && !strictDescendant(peer, spawned, parentPID)) {
+			if peer <= 0 || (peer != spawned && !toolgate.StrictDescendant(peer, spawned, parentPID)) {
 				return false
 			}
 		}
@@ -286,8 +220,8 @@ func (agyRuntime) localPromptFiles(n *Node, h *runtimeConn) bool {
 	return true
 }
 
-func (agyRuntime) startOptions(ctx context.Context, n *Node, h *runtimeConn, p runtimeStartParams, session string, readonly bool, params map[string]any) (account startAccount, err error) {
-	if err := runtimeextras.ValidateRuntimeOrchestratorModel(p.Model, p.Orchestrator, refusal); err != nil {
+func (agyRuntime) startOptions(ctx context.Context, n *Node, h *runtimeowner.Conn, p runtimeStartParams, session string, readonly bool, params map[string]any) (account startAccount, err error) {
+	if err := runtimeextras.ValidateRuntimeOrchestratorModel(p.Model, p.Orchestrator); err != nil {
 		return account, err
 	}
 	if orch := p.Orchestrator.Normalized(); orch != nil {
@@ -305,10 +239,10 @@ func (agyRuntime) startOptions(ctx context.Context, n *Node, h *runtimeConn, p r
 	return account, nil
 }
 
-func (agyRuntime) limitTurn(ctx context.Context, n *Node, h *runtimeConn, sid, launcher string, req *agentexec.SendRequest, forceRO, setChannel bool) (err error) {
+func (agyRuntime) limitTurn(ctx context.Context, n *Node, h *runtimeowner.Conn, sid, launcher string, req *agentexec.SendRequest, forceRO, setChannel bool) (err error) {
 	enforceRO := forceRO || (sid != "" && n.isDispatchReadonly(sid))
 	if enforceRO && !n.runtimeSupportsEnforcedReadonlyForLauncher(h, launcher) {
-		return readonlyStartUnsupported()
+		return termflow.ReadonlyStartUnsupported()
 	}
 	ctx = n.withSessionAgySource(ctx, sid)
 	var ch *agyChannelSpec
@@ -322,7 +256,7 @@ func (agyRuntime) limitTurn(ctx context.Context, n *Node, h *runtimeConn, sid, l
 	}
 	if enforceRO {
 		if req.ReadonlySandbox, err = n.writes().AgyReadonlySandbox(ch, n.knownAgyDirs); err != nil {
-			return readonlyStartUnsupported()
+			return termflow.ReadonlyStartUnsupported()
 		}
 		req.EnforceReadonly = true
 	}
@@ -331,7 +265,7 @@ func (agyRuntime) limitTurn(ctx context.Context, n *Node, h *runtimeConn, sid, l
 }
 
 // recordStart persists an explicit Antigravity mode because the companion keeps it in memory only.
-func (agyRuntime) recordStart(n *Node, h *runtimeConn, s *proto.Session, p runtimeStartParams, start recordwire.AcceptedStart) {
+func (agyRuntime) recordStart(n *Node, h *runtimeowner.Conn, s *proto.Session, p runtimeStartParams, start recordwire.AcceptedStart) {
 	if s == nil || s.SessionID == "" || n.state == nil {
 		return
 	}
@@ -353,34 +287,34 @@ func (agyRuntime) recordStart(n *Node, h *runtimeConn, s *proto.Session, p runti
 		s.AutoDegraded = s.AutoDegraded || degraded
 		n.setAutoDegraded(s.SessionID, degraded)
 	}
-	start.Model, start.Effort, start.Remote = modelswitch.RuntimeStartModel(h.agent(), p.Model, s.Model, start.InsteadModel, start.KeepDefaultModel), cmp.Or(s.Effort, p.Effort), h.remoteAgent()
+	start.Model, start.Effort, start.Remote = modelswitch.RuntimeStartModel(h.Agent(), p.Model, s.Model, start.InsteadModel, start.KeepDefaultModel), cmp.Or(s.Effort, p.Effort), h.RemoteAgent()
 	n.state.AcceptAgyStart(s.SessionID, start, mode, asked, degraded, src, managedAgy)
 }
 
 // listed: a session whose turn was cut sends its queue once the companion lists it again.
-func (agyRuntime) listed(n *Node, h *runtimeConn, l []proto.Session) {
-	if h.isDaemon() {
+func (agyRuntime) listed(n *Node, h *runtimeowner.Conn, l []proto.Session) {
+	if h.IsDaemon() {
 		return
 	}
-	owned := slices.DeleteFunc(slices.Clone(l), func(s proto.Session) bool { return n.runtimes.ownerOf(s.SessionID) != h })
-	n.agyResume.Observe(h.serial, owned, n.stopCause, func(id string) error {
+	owned := slices.DeleteFunc(slices.Clone(l), func(s proto.Session) bool { return n.runtimes.OwnerOf(s.SessionID) != h })
+	n.agyResume.Observe(h.Serial(), owned, n.stopCause, func(id string) error {
 		p, _ := json.Marshal(map[string]any{"session_id": id, "source": "agy_resume_observe", "reason": "resume_queued"})
 		_, e, _ := n.runtimeHandle(context.Background(), h, "session.queue.send_now", p)
 		return e
 	})
 }
 
-func (n *Node) agyUnlistedInfoDeps(h *runtimeConn) agy.UnlistedInfoDeps {
-	listed := h == nil || h.listedSessions()
+func (n *Node) agyUnlistedInfoDeps(h *runtimeowner.Conn) agy.UnlistedInfoDeps {
+	listed := h == nil || h.ListedSessions()
 	return agy.NewUnlistedInfoDeps(
-		n.sessionScope != nil, h != nil && h.agyDataDir() != "", listed,
-		n.startWait(), agyPresenceNow, sessionassistant.UUIDPattern.MatchString, isAgyDesktopSessionID, agyHasConversation, n.agyDesktopRootFor,
+		n.sessionScope != nil, h != nil && h.AgyDataDir() != "", listed,
+		n.startWait(), agyPresenceNow, sessionassistant.UUIDPattern.MatchString, runtimeowner.IsAgyDesktopSessionID, agyHasConversation, n.agyDesktopRootFor,
 		func(id, conv string) bool {
 			r := n.starts.get(id)
 			_, liveAgent := n.agent(id)
 			if n.switching().UnderWay(id) || n.externalStarts.has(id) || n.startsBegun.within(id, n.startWait()) ||
 				(r != nil && r.ended.IsZero()) || liveAgent ||
-				(h != nil && n.runtimes != nil && (n.runtimes.underWay.MayBe(h.id(), id) || n.runtimes.agyTurnActive(h, id))) {
+				(h != nil && n.runtimes != nil && (n.runtimes.MayBeStarting(h, id) || n.runtimes.AgyTurnActive(h, id))) {
 				return true
 			}
 			if conv == "" {
@@ -397,7 +331,7 @@ func (n *Node) agyUnlistedInfoDeps(h *runtimeConn) agy.UnlistedInfoDeps {
 		},
 		agyPresenceLockProbe,
 		func(conv string, writtenAt, now time.Time) bool {
-			return n.runtimes != nil && n.runtimes.agyCompanionOwnsWrite(conv, writtenAt, now)
+			return n.runtimes != nil && n.runtimes.AgyCompanionOwnsWrite(conv, writtenAt, now)
 		},
 		func(rootDir, conv, rel, id, stateModel, stateLauncher string) (agy.UnlistedMeta, bool) {
 			u, ok := n.agyTranscriptMetaIn(rootDir, conv, time.Now().UTC(), rel)
@@ -419,11 +353,11 @@ func (n *Node) agyUnlistedInfoDeps(h *runtimeConn) agy.UnlistedInfoDeps {
 
 func (n *Node) describeUnlistedAgySubagent(id, parent, parentConv, sub string, info map[string]any) {
 	_, parentLive := n.agent(parent)
-	var parentOwner *runtimeConn
+	var parentOwner *runtimeowner.Conn
 	if !parentLive && n.runtimes != nil {
-		if h := n.runtimes.ownerOf(parent); h != nil {
+		if h := n.runtimes.OwnerOf(parent); h != nil {
 			parentOwner = h
-			_, parentLive = h.row(parent)
+			_, parentLive = h.Row(parent)
 		}
 	}
 	agy.ApplyUnlistedSubagentSessionInfo(

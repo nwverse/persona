@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -207,18 +208,14 @@ func TestSessionRoutesMultipleRuntimesSameSession(t *testing.T) {
 		{"session_id": "pi-shared", "agent": "pi", "title": "Shared", "cwd": "/w/app", "status": "offline", "updated_at": tB},
 	}})
 	waitFor(t, "both runtimes registered", func() bool {
-		n.runtimes.mu.Lock()
-		nconns := len(n.runtimes.conns)
+		peers := n.runtimes.Peers()
 		listedCount := 0
-		for _, h := range n.runtimes.conns {
-			h.mu.Lock()
-			if len(h.sessions) > 0 {
+		for _, p := range peers {
+			if len(p.Conn().Rows()) > 0 {
 				listedCount++
 			}
-			h.mu.Unlock()
 		}
-		n.runtimes.mu.Unlock()
-		return nconns == 2 && listedCount == 2
+		return len(peers) == 2 && listedCount == 2
 	})
 	routes, present := wireRoutesOf(t, listed(t, n)["pi-shared"])
 	if !present {
@@ -350,7 +347,7 @@ func TestSessionRoutesLoneRuntimeAndTerminal(t *testing.T) {
 	})
 	want := []proto.SessionRoute{
 		{Kind: proto.SessionRouteRuntime, ID: proto.SessionRouteID(listID(1)), Live: true, LastActive: listT0.Add(time.Minute)},
-		{Kind: proto.SessionRouteTerminal, ID: terminalRouteID("herdr:w1:p1"), Live: true, LastActive: at},
+		{Kind: proto.SessionRouteTerminal, ID: sessionexec.TerminalRouteID("herdr:w1:p1"), Live: true, LastActive: at},
 	}
 	if got := idx.routesFor(listID(1), ""); !slices.Equal(got, want) {
 		t.Errorf("routes = %+v, want %+v", got, want)

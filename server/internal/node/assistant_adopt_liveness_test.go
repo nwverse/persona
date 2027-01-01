@@ -93,7 +93,7 @@ func TestLocalAssistantRootsLeaveOutDeadAndReusedPIDs(t *testing.T) {
 	nodeassistant.NewCodexConn(codex, agentexec.CodexLink{Key: "codex-dead"}, nil)
 	n.processes.Register("", "codex-dead", codex)
 	n.processes.KeepSpare(fakeAssistantProc("spare", 106, "s106", false, false))
-	roots := n.localAssistantRoots()
+	roots := n.assistantCallers().LocalAssistantRoots()
 	want := map[int]string{101: "live", 105: "unmarked", 106: "spare"}
 	if len(roots) != len(want) {
 		t.Fatalf("roots %v, want %v", roots, want)
@@ -107,13 +107,13 @@ func TestLocalAssistantRootsLeaveOutDeadAndReusedPIDs(t *testing.T) {
 	// An MCP server under the reused pid names the session it is in; the stale conversation does not take it over.
 	parents := map[int]int{900: 104, 901: 101, 902: 103}
 	parent := func(pid int) (int, error) { return parents[pid], nil }
-	if id, _, ok := n.mcpAssistantOf(900, nil, parent, "the-callers-own"); ok {
+	if id, _, ok := n.assistantCallers().MCPAssistantOf(900, nil, parent, "the-callers-own"); ok {
 		t.Fatalf("a reused pid's descendant attributed to %q", id)
 	}
-	if id, _, ok := n.mcpAssistantOf(902, nil, parent, "the-callers-own"); ok {
+	if id, _, ok := n.assistantCallers().MCPAssistantOf(902, nil, parent, "the-callers-own"); ok {
 		t.Fatalf("a reaped process's pid attributed to %q", id)
 	}
-	if id, _, ok := n.mcpAssistantOf(901, nil, parent, "the-callers-own"); !ok || id != "live" {
+	if id, _, ok := n.assistantCallers().MCPAssistantOf(901, nil, parent, "the-callers-own"); !ok || id != "live" {
 		t.Fatalf("the running conversation's MCP server: %q %v", id, ok)
 	}
 }
@@ -223,7 +223,7 @@ func TestRuntimeMCPCallFromAnotherWorkerIsRefused(t *testing.T) {
 	if err := host.peer.Notify("runtime.assistant_pids", map[string]any{"pids": map[string]int{sessionB: worker.Process.Pid}}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the worker report", func() bool { return len(n.runtimes.assistantWorkers()) == 1 })
+	waitFor(t, "the worker report", func() bool { return len(n.runtimes.AssistantWorkers()) == 1 })
 	answers := bufio.NewReader(stdout)
 	call := func(session string) map[string]any {
 		t.Helper()

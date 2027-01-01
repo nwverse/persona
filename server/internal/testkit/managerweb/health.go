@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/hostmodule"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/healthhost"
@@ -78,7 +79,26 @@ func CheckReconnect(t *testing.T, shareOrigin string, start func(extmgr.Options)
 	packageDir := filepath.Join(dir, "extensions", "installed", row.ID, row.Version)
 	check(os.MkdirAll(packageDir, 0755))
 	check(os.WriteFile(extension.ManifestPath(packageDir), row.Manifest, 0644))
-	start(extmgr.Options{ManagerID: assistantwire.AssistantID, Dir: dir, Store: d, ClaimedModule: healthhost.ClaimedModule(d)})
+	// Match the manager's host-owned tool declarations. The installed package
+	// otherwise collides with the reserved family before restore is evaluated.
+	start(extmgr.Options{
+		ManagerID: assistantwire.AssistantID, Dir: dir, Store: d, ClaimedModule: healthhost.ClaimedModule(d),
+		HostSpaceBound: func(id, _ string) bool { return id == healthhost.ProviderID },
+		HostTools: func(id string) []extmgr.HostToolDecl {
+			if id != healthhost.ProviderID {
+				return nil
+			}
+			var tools []extmgr.HostToolDecl
+			for _, name := range healthhost.DeviceToolNames() {
+				access := "read"
+				if healthhost.DeviceWriteTool(name) {
+					access = "write"
+				}
+				tools = append(tools, extmgr.HostToolDecl{ID: hostmodule.HostToolID(name), Access: access})
+			}
+			return tools
+		},
+	})
 
 	const base = "/api/v1/extensions/health/-/"
 	for _, action := range []string{"retained", "restore", "purge"} {

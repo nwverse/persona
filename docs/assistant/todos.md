@@ -98,102 +98,32 @@ takes only `plan` from it (`assistant/tasks_permission.go`). None of this reache
 
 ## Read-only planned tasks
 
-`task_plan` treats `readonly: true` as task metadata and a first-prompt constraint. Claude-family launchers save and start with
-`permission: bypassPermissions`, whether the task is read-only or writable, and so do Paseo providers whose approval is
-Auto Accept (their launcher says `auto_accept`; Grok and Paseo's other ACP providers, OpenCode): they start with it on,
-as the owner decided (#8141, `docs/integrations/paseo.md` "Agents Persona starts"). A read-only task's first message adds
-`本任务只读：不改项目文件、不提交、不对外写入` after its own prompt, without changing the saved prompt or duplicating the
-constraint on retries. With the default `assistant.readonly_mode: sandbox`, Codex read-only tasks keep `permission: plan`
-and the hard read-only sandbox. TRAE CLI and omp take no permission mode or effort, so their tasks start with neither
-and a read-only one has only the first-message constraint (#7559); one the call names is refused. For Antigravity, a terminal permission mode and enforced read-only dispatch have separate checks (below). Planning, card edits,
-legacy plans, retries, and the final dispatch all resolve the launcher before applying this rule; a permission change is
-saved with the resolved launcher and model.
+`task_plan` treats `readonly: true` as task metadata and a first-prompt constraint. Hard runtime read-only dispatch
+enforcement (`enforce_readonly` / static Bash allowlist hooks) and the `assistant.readonly_mode` setting are retired:
+every read-only task, retry, successor, and read-only pipeline stage adds
+`本任务只读：不改项目文件、不提交、不对外写入` (localized to the task's language) after its own prompt without changing
+the saved prompt or duplicating the constraint on retries, and runs under the launcher's normal permission mode.
 
-An Antigravity task can run with enforced read-only access when the local companion and the host OS support it.
-The resolver checks the launcher's `enforce_readonly` capability and requires the companion host. The node supplies
-the sandbox and the companion uses a separate worker with restricted settings and the default ACP mode.
-Selecting Plan on a new terminal session does not qualify that pane for enforced read-only tasks.
-
-When the selected launcher and host cannot enforce the requested protection, `task_plan` returns
-`readonly_unsupported` with available alternatives before it saves or starts a task. Persona checks again at launch
-for edited cards and older plans. It does not silently start a writable task or substitute a launcher
-(`server/internal/assistant/models/launch_catalog.go`). A pipeline's read-only stage may move to another Agent that
-enforces read-only, and says so ([collaboration roles](collaboration-roles.md)).
-
-Advanced users can choose **Settings > Assistant > Read-only task protection > Instructions only**, or use
-`persona_settings` with key `assistant.readonly_mode` and value `prompt`. Agent-initiated changes require the owner's
-confirmation on the phone. The confirmation explains the scope and rollback; denial, dismissal or an Agent answering
-for the owner saves nothing. `sandbox` is the default and restores the existing behavior.
-
-`prompt` keeps `readonly: true` and the first-message constraint, but starts Codex with `permission: default` rather than
-forcing `plan`. The node leaves the launcher's permission arguments and Codex configuration alone; it does not add
-`--sandbox read-only` or a bypass flag. Claude-family tasks and Auto Accept providers retain their existing
-`bypassPermissions` behavior.
-**Instructions only is not a security boundary**: the runtime's normal permissions still apply, including any sandbox
-the owner configured there. The setting is per assistant, independent of the model, and is rechecked on new starts and
-retries (including waiting or older saved plans). It does not restart or change running Agents. Ordinary explicit plan
-starts and helpers preserving their caller's permissions are unchanged.
-
-The setting never loosens an Agent that takes over after a message to a stopped task, or a timed-out one that resumes in
-its own session (#46122). Either works on instructions alone only if the launch record says that the Agent before it did,
-the setting is still `prompt` (`FollowReadonlyMode`) and nobody approved the task on a card (below); one that takes over
-then gets the first-message constraint too. A session resumed with protection is recorded as protected, so switching back
-to `prompt` later does not loosen the next Agent. Without a launch record a new Agent is enforced when the stopped one
-reported `plan`, as every protected session does, and a resumed session keeps what its node remembers.
-
-An owner's card is a limit (#46122). It names one permission, `plan` for read-only work, and an Agent on instructions alone
-may run in a wider one. Once the owner started a task from its card, handed it over or granted its launch, every Agent that
-goes on with it is therefore enforced under either setting: one that takes over, a session that resumes and a read-only
-pipeline stage (`permconfirm.FollowupReadonlyMode`). The task's own first Agent still follows the setting and starts in the `plan`
-its card named. A plan that cannot be read counts as approved.
-
-A task dispatched again with `continues` is a start of its own and follows the setting of the moment, and so does a child
-from `task_spawn`. Read-only pipeline stages follow it as each one starts ([collaboration roles](collaboration-roles.md)).
-One limit stays under `prompt`: when `continues` moves read-only work to another computer, launcher or role and the Agent
-before it ran in `plan`, the new one runs in `plan` too, also when only its start learns of the move
-(`permconfirm.ReadonlyCeiling`, `PlacedContinuationMode`). Going on with the same computer, launcher and role is no move
-and follows the setting, also when placement picks that computer later or the task names only the role.
-
-`persona_settings` list/get/set exposes the effective value. `GET /api/v1/assistant` returns `readonly_mode` as `sandbox`
-or `prompt`, including the default when unset; `PUT /api/v1/assistant` accepts the same values. Writes require a full-role
-caller and an explicit matching manager header or query parameter, as for `default_permission_mode`; other values and
-`null` are rejected without changing settings. The existing Web Settings selection is a direct owner edit. Switch back
-to `sandbox` in Settings or through an owner-confirmed `persona_settings` change to restore the default for future starts.
-
-Ordinary plan-mode starts keep their existing behavior. In `sandbox` mode, for Codex read-only tasks the node must honor `plan` or refuse
-the start. Terminal starts and supported terminal resumes use `--sandbox read-only
---ask-for-approval never`: no approval can escalate past the sandbox. The node retains that constraint for later
-resumes, including a message that reopens the session. The terminal policy uses `never` because Codex 0.167 no
-longer accepts `untrusted` on its CLI; the separate thread API policy is unchanged.
-
-A Codex launcher with its own `-s` / `--sandbox`, `-a` / `--ask-for-approval`, `--full-auto`, dangerous bypass
-(including `--yolo`), or `--approve-for-me` is refused with `readonly_unsupported` and `delivered: none` instead
-of guessing which permission wins. Managed launcher arguments are checked too. A launcher argument separator
-that would turn the added flags into prompt text is also refused. Non-plan launches retain their original arguments.
-An already running Codex cannot receive new CLI flags, so it cannot be adopted by a read-only start.
-New Cursor and Antigravity terminal sessions can start with `--mode plan` under the node's launch checks.
-Neither accepts `enforce_readonly` in a pane (see `docs/integrations/launchers.md`, "Work agents").
-
-External runtime starts fail closed unless the runtime declares `caps.readonly` (`docs/integrations/runtimes.md`):
-without it a runtime may ignore the mode or fall back to a different provider at dispatch. The Paseo bridge declares it
-(#3238): a plan start runs on a Paseo provider that runs Claude Code, in Paseo's `plan` mode; a non-Claude provider, no
-such provider, an agent Paseo reports in another mode (archived at once), or a takeover are refused.
-Update both the assistant and nodes for this behavior. This is the runtime's plan restriction on task work, not a
-promise that the runtime writes no session metadata or plan files, and it does not prevent a later explicit mode
-change by the user.
+- Claude-family launchers, Antigravity, and Auto Accept providers (`auto_accept`, e.g. Paseo ACP providers) run in
+  `bypassPermissions`; Codex and other non-auto-accept launchers default to `default` (leaving local Codex configuration
+  and permission arguments intact instead of forcing `--sandbox read-only` or refusing custom launcher flags); TRAE CLI
+  and omp take no permission mode or effort.
+- Launchers and runtimes such as Pi, Cursor, and non-companion Antigravity are no longer refused with
+  `readonly_unsupported` or rerouted away from the user's configured machine/launcher for read-only tasks.
+- **Prompt instructions are not a security boundary.** Guest isolation, Inbox untrusted-input protection
+  (`inbox_readonly_bash`), explicit `boundary_constraints` (`taskboundary`), and `personad` JSON-RPC bypass guards remain
+  enforced independently. Pass explicit `boundary_constraints` when hard runtime write or command restrictions are needed.
+- On `continues`, when read-only work moves to another computer, launcher, or role and the predecessor ran in `plan`, the
+  continuation keeps `plan` (`permconfirm.ReadonlyCeiling`, `PlacedContinuationMode`). Ordinary explicit `plan`-mode
+  starts and helpers preserving their caller's permissions keep their existing behavior.
+- Historical `readonly_mode` fields persisted in the database or sent by older clients on `PUT /api/v1/assistant` are
+  ignored cleanly for backward compatibility and omitted from `GET /api/v1/assistant` and `persona_settings`.
 
 Health-space plans and mixed plans still wait for Start. Clients show the Read-only requested label on a waiting plan and
-collapse a started plan to "Started N tasks". The saved task's `permission` is the launch mode the task asks for:
-`bypassPermissions` for Claude and an Auto Accept provider, and, by default, `plan` for Codex read-only tasks
-(`default` in `prompt` mode).
-
-What runs can differ: in `sandbox` mode a node starts a read-only Claude Code task in `default` mode behind its
-read-only hook. Antigravity runs in `default` in its own sandbox. Any other runtime that guards itself, such as Pi's RPC
-companion, runs in `plan` when its launcher lists that mode and in `default` otherwise. The `task_plan` receipt
-therefore names both facts for a read-only task (#46122): `readonly_mode`, which is `sandbox` when writes are blocked
-and `prompt` when only the instruction asks not to write, and the `permission_mode` the Agent runs in. A task that also
-names `capability: "full"` or `permission: "bypassPermissions"` is still read-only; the receipt says so and points to
-`readonly: false` (`server/internal/assistant/dispatchcap/readonly_receipt.go`).
+collapse a started plan to "Started N tasks". The `task_plan` receipt names `capability=readonly` and the resolved
+`permission_mode` the Agent starts in. A task that also names `capability: "full"` or `permission: "bypassPermissions"`
+is still read-only; the receipt says so and points to `readonly: false`
+(`server/internal/assistant/dispatchcap/readonly_receipt.go`).
 
 ## Data model
 
@@ -1192,7 +1122,7 @@ unaffected. Direct chat messages and `agent_send` still work; a user-completed t
 while a hub-completed task reopens on new work as described below.
 
 After a task dispatched from assistant chat (nonempty `origin`) completes—manually or automatically—its Agent stops running (with Agent tasks on, `docs/assistant/unified-entry.md` "Agent tasks", that includes the Agents started from an app or another chat, whose to-dos have an `origin` too):
-assistant checks every minute (`assistant/tasks_close.go`, reading hub's App-facing session list through `sessions.list`); once task completion, Agent inactivity and owner inactivity all reach 10 minutes (`taskCloseIdle`, measured from the latest of completion time, Agent activity, owner activity and when the pass first saw the Agent running), it asks node to stop it (`session.stop_if_idle` with `retire`, `node/retire.go`):
+assistant checks every minute (`assistant/tasks_close.go`, reading hub's App-facing session list through `sessions.list`); once task completion, Agent inactivity and owner inactivity all reach 10 minutes (`taskCloseIdle`, measured from the latest of completion time, Agent activity, owner activity and when the pass first saw the Agent running), it asks node to stop it (`session.stop_if_idle` with `retire`, `node/sessionexec/terminal/retire.go`):
 the Agent process quits (Ctrl+C twice, up to three rounds, until the engine no longer shows the Agent in its pane) and **its terminal stays** unless the owner enabled `close_ended_terminals` (#10355): the guarded request then closes the idle Agent and its terminal, rechecking input and cancellation before the first interrupt and the final close. An already exited Agent may only lose its marked, idle Herdr shell, with the same final activity check. With the setting off, the tab keeps the shell the Agent ran in, ending with Claude's "Resume this session with: …". Stopping never closes it (#4754); the node closes the terminal itself only once it has sat unchanged for the grace period (#10111, `docs/integrations/engines.md` "Agents run in a terminal"); an Agent that does not quit is reported (`not_stopped`) and left running, never closed to make it go.
 
 An idle runtime-backed task session (such as Antigravity's) is released through the same opt-in path when it is
@@ -3563,7 +3493,7 @@ queue time. The Git command gets its own budget after admission, capped by the
 remaining outer budget. A deadline while waiting for or running a workspace
 source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
 
-- **Node RPCs (`server/internal/node/taskworkspace/local/repo_mirror.go`, registered in `server/internal/node/workspace_local.go`)**:
+- **Node RPCs (`server/internal/node/taskworkspace/local/repo_mirror.go`, registered in `server/internal/node/workspace_local_wiring.go`)**:
   - `repo.mirror.ensure`: initializes `~/.persona/repos/<repo_id>.git` as a bare
     mirror if missing, or refreshes it with `git fetch --prune --tags` when
     older than the requested TTL (default 5 minutes, overridable with
@@ -3573,7 +3503,7 @@ source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
     return the result. Per-repository single-flight
     locking coalesces concurrent calls. Git runs with empty hooks
     (`core.hooksPath`) and symlink/path guards (`~/.persona/repos` is also
-    protected from remote file-browsing APIs in `server/internal/node/pathguard.go`).
+    protected from remote file-browsing APIs in `server/internal/node/secgate/paths/pathguard.go`).
   - `repo.mirror.status`: reports one mirror or lists all mirrors with
     `default_ref`, `head_commit`, `last_synced_at` and recursive `disk_bytes`.
   - `repo.mirror.remove`: waits for any in-flight sync on that repository,

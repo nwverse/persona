@@ -4,9 +4,9 @@ import { withToken } from "../lib/inbox";
 import { useSignedURL } from "../lib/url-sign";
 
 const MONO_TONES = [
-  { color: "var(--accent-ink)", background: "var(--accent-tint)" },
-  { color: "var(--green)", background: "var(--green-tint)" },
-  { color: "var(--ink-2)", background: "var(--field)" },
+  { key: "accent", color: "var(--accent-ink)", background: "var(--accent-tint)" },
+  { key: "green", color: "var(--green)", background: "var(--green-tint)" },
+  { key: "neutral", color: "var(--ink-2)", background: "var(--field)" },
 ] as const;
 
 function nameHash(name: string): number {
@@ -34,7 +34,7 @@ export function PersonAvatar({ name, avatarURL, size = 16 }: { name: string; ava
         width={size}
         height={size}
         onError={() => setFailed(safePath)}
-        className="inline-block shrink-0 rounded-full object-cover shadow-hairline"
+        className="person-pill-avatar inline-block shrink-0 rounded-full object-cover shadow-hairline"
         style={style}
       />
     );
@@ -43,9 +43,10 @@ export function PersonAvatar({ name, avatarURL, size = 16 }: { name: string; ava
   const tone = MONO_TONES[nameHash(name) % MONO_TONES.length];
   return (
     <span
-      aria-hidden
-      className="inline-flex shrink-0 items-center justify-center rounded-full font-semibold select-none"
-      style={{ ...style, fontSize: Math.max(9, Math.round(size * 0.58)), lineHeight: 1, ...tone }}
+      aria-hidden="true"
+      data-person-mono={tone.key}
+      className="person-pill-avatar person-pill-mono inline-flex shrink-0 items-center justify-center rounded-full font-semibold select-none"
+      style={{ ...style, fontSize: Math.max(9, Math.round(size * 0.58)), lineHeight: 1, color: tone.color, background: tone.background }}
     >
       {initial}
     </span>

@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
 func init() {
@@ -130,7 +130,7 @@ func TestWindowsSeedRetryWithoutFollower(t *testing.T) {
 				recordtest.Put(n.state, s.SessionID, saved)
 			}
 			restart()
-			retry := func() error { return n.send(t.Context(), s.SessionID, "hello", nil, sendOpts{}) }
+			retry := func() error { return n.sender().Send(t.Context(), s.SessionID, "hello", nil, inputwire.SendOptions{}) }
 			if failure == "update" {
 				t.Setenv("PERSONA_TEST_FAIL_UPDATE", "")
 				t.Setenv("PERSONA_TEST_HAS_TURN", "1")

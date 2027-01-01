@@ -1060,3 +1060,477 @@ export function summarizeServerBackgroundFold(item: TranscriptItem): ServerBackg
     }));
   return { foldId: item.id, total: serverFoldRoundCount(item.fold), categories };
 }
+
+// ---------------------------------------------------------------------------
+// Automated assistant `routed` feed classification & inline background coalescing (#52315)
+// ---------------------------------------------------------------------------
+
+const INBOX_AUTO_FORWARD_RE = /^Inbox auto-forward \(([^)]+)\):/i;
+const CONFIRMED_INBOX_FORWARD_STATUSES: ReadonlySet<string> = new Set<string>(['forwarded', 'queued', 'resumed']);
+const AUTOMATED_FEED_OWNER_FLAGS: readonly string[] = [
+  'still_running',
+  'needs_user',
+  'owner_action',
+  'owner_quoted',
+  'owner_subscribed',
+  'owner_referenced',
+];
+const ALLOWED_ROUTED_TIMELINE_CLASSES: ReadonlySet<string> = new Set<string>([
+  'supervision',
+  'settled_dispatch',
+  'inbox_auto_forward',
+]);
+
+export interface FeedTimelineEntryMetaLike {
+  readonly id?: string;
+  readonly class_id?: string;
+  readonly eligibility?: string;
+  readonly lock_reason?: string;
+  readonly anchor?: {
+    readonly source_kind?: string;
+    readonly item_id?: string;
+  };
+}
+
+export interface AutomatedFeedFoldPolicy {
+  readonly valid: boolean;
+  readonly grouping: 'adjacent' | 'same_class' | 'single';
+  readonly positions: ReadonlyMap<string, 'inside' | 'outside' | 'invalid'>;
+}
+
+function feedBodyRecord(item: Record<string, Object> | undefined | null): Record<string, Object> | undefined {
+  if (!item || typeof item !== 'object') return undefined;
+  const body = item['body'];
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return undefined;
+  return body as Record<string, Object>;
+}
+
+function feedTextField(rec: Record<string, Object> | undefined, key: string): string {
+  if (!rec) return '';
+  const value = rec[key];
+  return typeof value === 'string' ? value : '';
+}
+
+function feedBoolField(rec: Record<string, Object> | undefined, key: string): boolean {
+  return rec !== undefined && rec[key] === true;
+}
+
+/** Whether a raw feed item is an assistant-authored `routed` message (`body.from === 'assistant'`). */
+export function isSentByPersonaFeed(item: Record<string, Object> | undefined | null): boolean {
+  if (!item || feedTextField(item, 'kind') !== 'routed') return false;
+  return feedTextField(feedBodyRecord(item), 'from') === 'assistant';
+}
+
+/** Extract persisted delivery status for an Inbox auto-forward audit receipt (structured or legacy text prefix). */
+export function inboxAutoForwardStatusOfFeed(item: Record<string, Object> | undefined | null): string {
+  const body = feedBodyRecord(item);
+  const structured = feedTextField(body, 'todo_forward_status').trim().toLowerCase();
+  if (structured) return structured;
+  const text = feedTextField(body, 'text');
+  const match = INBOX_AUTO_FORWARD_RE.exec(text);
+  return match ? match[1].trim().toLowerCase() : '';
+}
+
+/** Whether a feed item is an Inbox auto-forward audit receipt. */
+export function isInboxAutoForwardFeedItem(item: Record<string, Object> | undefined | null): boolean {
+  if (!isSentByPersonaFeed(item)) return false;
+  const body = feedBodyRecord(item);
+  if (feedTextField(body, 'todo_forward_status').trim().length > 0) return true;
+  if (feedTextField(body, 'inbox_item').trim().length > 0) return true;
+  return feedTextField(body, 'text').trimStart().toLowerCase().startsWith('inbox auto-forward (');
+}
+
+/** Only confirmed Inbox auto-forwards (`forwarded`, `queued`, `resumed`) are safe to fold. */
+export function isConfirmedInboxAutoForwardFeedItem(item: Record<string, Object> | undefined | null): boolean {
+  return CONFIRMED_INBOX_FORWARD_STATUSES.has(inboxAutoForwardStatusOfFeed(item));
+}
+
+const MAX_OWNER_PROVENANCE_SCAN_DEPTH = 16;
+const MAX_OWNER_PROVENANCE_SCAN_NODES = 256;
+
+function hasNestedOwnerProvenance(root: Object | undefined | null): boolean {
+  if (!root || typeof root !== 'object') return false;
+  let visited = 0;
+  const scan = (node: Object | undefined | null, depth: number): boolean => {
+    if (!node || typeof node !== 'object') return false;
+    if (depth > MAX_OWNER_PROVENANCE_SCAN_DEPTH || ++visited > MAX_OWNER_PROVENANCE_SCAN_NODES) return true;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        if (scan(node[i] as Object, depth + 1)) return true;
+      }
+      return false;
+    }
+    const rec = node as Record<string, Object>;
+    const keys = Object.keys(rec);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const value = rec[key];
+      if (key === 'owner_quoted' || key === 'owner_subscribed' || key === 'owner_referenced') {
+        if (value === true) return true;
+      } else if (key === 'owner_reference') {
+        if (value !== undefined && value !== null && (typeof value !== 'string' || value.trim().length > 0)) {
+          return true;
+        }
+      } else if (value && typeof value === 'object') {
+        if (scan(value, depth + 1)) return true;
+      }
+    }
+    return false;
+  };
+  return scan(root, 0);
+}
+
+/**
+ * Whether a feed item is a safe automated assistant `routed` receipt eligible to coalesce into a
+ * unified background fold group. Strictly rejects user-authored `routed` messages, `relay === 'answer'`,
+ * `interrupted`, `still_running`, `new_agent` successor dispatches, owner provenance flags, empty bodies,
+ * unconfirmed/failed Inbox auto-forwards, and any active pending interaction/plan references.
+ */
+export function isAutomatedBackgroundFeedItem(
+  item: Record<string, Object> | undefined | null,
+  active?: ActivePendingSignals,
+): boolean {
+  if (!isSentByPersonaFeed(item)) return false;
+  const body = feedBodyRecord(item);
+  if (!body) return false;
+  if (feedTextField(body, 'relay') === 'answer') return false;
+  if (feedBoolField(body, 'interrupted')) return false;
+  if (feedTextField(body, 'new_agent').trim().length > 0 || feedTextField(body, 'new_agent_machine').trim().length > 0) {
+    return false;
+  }
+  if (hasNestedOwnerProvenance(body)) return false;
+  for (let i = 0; i < AUTOMATED_FEED_OWNER_FLAGS.length; i++) {
+    if (feedBoolField(body, AUTOMATED_FEED_OWNER_FLAGS[i])) return false;
+  }
+  if (feedTextField(body, 'text').trim().length === 0) return false;
+  if (isInboxAutoForwardFeedItem(item) && !isConfirmedInboxAutoForwardFeedItem(item)) return false;
+  if (active) {
+    const ixId = feedTextField(body, 'interaction_id');
+    if (ixId && active.activeInteractionIds?.has(ixId)) return false;
+    const toolId = feedTextField(body, 'tool_use_id');
+    if (toolId && active.activeToolUseIds?.has(toolId)) return false;
+    const planId = feedTextField(body, 'plan_id');
+    if (planId && active.activePlanIds?.has(planId)) return false;
+  }
+  return true;
+}
+
+/** Summary category key for an automated background feed item. */
+export function automatedBackgroundFeedCategory(item: Record<string, Object>): UnifiedBackgroundCategory {
+  if (isInboxAutoForwardFeedItem(item)) return 'auto_forward';
+  if (feedTextField(item, 'kind') === 'routed') return 'auto_routed';
+  return 'notice';
+}
+
+function resolveFeedEntryMeta(
+  itemId: string,
+  entries: readonly Record<string, Object>[] | undefined,
+): { meta?: FeedTimelineEntryMetaLike; blocked: boolean } {
+  if (!itemId || !entries || entries.length === 0) return { blocked: false };
+  let matched: FeedTimelineEntryMetaLike | undefined;
+  for (let i = 0; i < entries.length; i++) {
+    const raw = entries[i] as Object as FeedTimelineEntryMetaLike;
+    const anchor = raw?.anchor;
+    if (!anchor || anchor.source_kind !== 'feed' || anchor.item_id !== itemId) continue;
+    const classId = typeof raw.class_id === 'string' ? raw.class_id : '';
+    const eligibility = typeof raw.eligibility === 'string' ? raw.eligibility : '';
+    const lockReason = typeof raw.lock_reason === 'string' && raw.lock_reason.length > 0 ? raw.lock_reason : '';
+    if (eligibility !== 'movable' || lockReason.length > 0 || classId === 'protected' || classId === 'unknown' || !classId) {
+      return { meta: raw, blocked: true };
+    }
+    if (matched && (matched.id !== raw.id || matched.class_id !== raw.class_id)) {
+      return { blocked: true };
+    }
+    matched = raw;
+  }
+  return { meta: matched, blocked: false };
+}
+
+/**
+ * Evaluate whether an automated `routed` feed item may join a unified background fold group under
+ * [policy] and authoritative [feedTimelineEntries]. Returns the resolved timeline class id when
+ * eligible, or `undefined` when it must stay visible outside the fold group (fail-closed).
+ */
+export function eligibleAutomatedFeedTimelineClass(
+  item: Record<string, Object> | undefined | null,
+  policy?: AutomatedFeedFoldPolicy,
+  feedTimelineEntries?: readonly Record<string, Object>[],
+  active?: ActivePendingSignals,
+): string | undefined {
+  if (!item || !isAutomatedBackgroundFeedItem(item, active)) return undefined;
+  const itemId = feedTextField(item, 'id');
+  const resolved = resolveFeedEntryMeta(itemId, feedTimelineEntries);
+  if (resolved.blocked) return undefined;
+  const fallbackClass = isInboxAutoForwardFeedItem(item) ? 'inbox_auto_forward' : 'supervision';
+  if (policy) {
+    if (!policy.valid) return undefined;
+    const meta = resolved.meta;
+    if (!meta || !meta.id || !meta.class_id) return undefined;
+    if (!ALLOWED_ROUTED_TIMELINE_CLASSES.has(meta.class_id)) return undefined;
+    if (policy.positions.get(meta.class_id) !== 'inside') return undefined;
+    return meta.class_id;
+  }
+  if (resolved.meta?.class_id) {
+    return ALLOWED_ROUTED_TIMELINE_CLASSES.has(resolved.meta.class_id) ? resolved.meta.class_id : undefined;
+  }
+  return fallbackClass;
+}
+
+/** One entry inside an inline coalesced background fold group in the HarmonyOS main chat stream. */
+export interface InlineBackgroundGroupEntry {
+  readonly kind: 'server_fold' | 'feed';
+  readonly id: string;
+  readonly category: UnifiedBackgroundCategory;
+  readonly count: number;
+  readonly timelineClass?: string;
+}
+
+/** Compact view model for one coalesced inline background fold row in the main conversation list. */
+export interface InlineBackgroundGroupView {
+  readonly id: string;
+  readonly count: number;
+  readonly categories: readonly UnifiedCategoryView[];
+  readonly open: boolean;
+  readonly memberIds: readonly string[];
+  readonly entries: readonly InlineBackgroundGroupEntry[];
+}
+
+export interface InlineBackgroundLineInput<T> {
+  readonly line: T;
+  readonly id: string;
+  /** Non-empty when this line represents one or more server `scope="background"` fold steps only. */
+  readonly serverFolds?: readonly TranscriptItem[];
+  /** Present when this line is an assistant feed card. */
+  readonly feedItem?: Record<string, Object>;
+}
+
+export interface InlineBackgroundCoalesceOptions {
+  readonly enabled: boolean;
+  readonly openIds?: ReadonlySet<string>;
+  readonly revealId?: string;
+  readonly policy?: AutomatedFeedFoldPolicy;
+  readonly feedTimelineEntries?: readonly Record<string, Object>[];
+  readonly active?: ActivePendingSignals;
+}
+
+export type InlineBackgroundCoalescedItem<T> =
+  | { readonly kind: 'line'; readonly line: T }
+  | { readonly kind: 'group'; readonly group: InlineBackgroundGroupView; readonly members: readonly T[] };
+
+function serverFoldSingleTimelineClass(fold: TranscriptItem): string | undefined {
+  const categories = parseFoldCategories(fold.fold?.categories);
+  if (categories.length === 0) return 'supervision';
+  const distinct = new Set<string>();
+  for (const entry of categories) {
+    const mapped = categoryToTimelineClass(normalizeCategoryKind(entry.kind));
+    if (!mapped) return undefined;
+    distinct.add(mapped);
+  }
+  return distinct.size === 1 ? Array.from(distinct)[0] : undefined;
+}
+
+function categoryToTimelineClass(kind: UnifiedBackgroundCategory): string | undefined {
+  switch (kind) {
+    case 'supervision': return 'supervision';
+    case 'conversation': return 'conversation_relay';
+    case 'patrol': return 'patrol_followup';
+    case 'scheduled_task': return 'scheduled_task';
+    case 'internal_review': return 'settled_dispatch';
+    case 'settled_approval': return 'settled_approval';
+    case 'extension': return 'extension_info';
+    case 'notice': return 'task_done_notice';
+    case 'auto_forward': return 'inbox_auto_forward';
+    case 'auto_routed': return 'supervision';
+    case 'auto_section': return 'auto_rollover';
+    default: return undefined;
+  }
+}
+
+/**
+ * Coalesce consecutive background-fold work lines (`KindFold(scope="background")`) and eligible
+ * automated assistant `routed` feed cards in the HarmonyOS main conversation timeline into a single
+ * expandable summary group. A lone standalone item keeps its original line untouched so existing
+ * single-row rendering and tests are unchanged; only runs of 2+ eligible consecutive units merge.
+ */
+export function coalesceInlineBackgroundLines<T>(
+  inputs: readonly InlineBackgroundLineInput<T>[],
+  options: InlineBackgroundCoalesceOptions,
+): InlineBackgroundCoalescedItem<T>[] {
+  if (!options.enabled || inputs.length === 0) {
+    return inputs.map((entry: InlineBackgroundLineInput<T>): InlineBackgroundCoalescedItem<T> => ({ kind: 'line', line: entry.line }));
+  }
+  const grouping = options.policy?.grouping ?? 'adjacent';
+
+  interface CandidateUnit {
+    readonly line: T;
+    readonly id: string;
+    readonly entries: InlineBackgroundGroupEntry[];
+    readonly counts: Map<UnifiedBackgroundCategory, number>;
+    readonly sharedClass?: string;
+    readonly isAutomatedFeed: boolean;
+  }
+
+  const classify = (entry: InlineBackgroundLineInput<T>): CandidateUnit | null => {
+    if (entry.serverFolds && entry.serverFolds.length > 0) {
+      const counts = new Map<UnifiedBackgroundCategory, number>();
+      const groupEntries: InlineBackgroundGroupEntry[] = [];
+      let shared: string | undefined;
+      let sharedValid = true;
+      for (const fold of entry.serverFolds) {
+        addServerFoldCounts(fold.fold, counts);
+        const foldClass = serverFoldSingleTimelineClass(fold);
+        if (!foldClass) {
+          sharedValid = false;
+        } else if (shared === undefined) {
+          shared = foldClass;
+        } else if (shared !== foldClass) {
+          sharedValid = false;
+        }
+        const firstCat = parseFoldCategories(fold.fold?.categories)[0]?.kind;
+        groupEntries.push({
+          kind: 'server_fold',
+          id: fold.id,
+          category: firstCat ? normalizeCategoryKind(firstCat) : 'supervision',
+          count: serverFoldRoundCount(fold.fold),
+          timelineClass: foldClass,
+        });
+      }
+      return {
+        line: entry.line,
+        id: entry.id,
+        entries: groupEntries,
+        counts,
+        sharedClass: sharedValid ? shared : undefined,
+        isAutomatedFeed: false,
+      };
+    }
+    if (entry.feedItem) {
+      const feedClass = eligibleAutomatedFeedTimelineClass(
+        entry.feedItem,
+        options.policy,
+        options.feedTimelineEntries,
+        options.active,
+      );
+      if (!feedClass) return null;
+      const cat = automatedBackgroundFeedCategory(entry.feedItem);
+      const counts = new Map<UnifiedBackgroundCategory, number>();
+      bumpCategory(counts, cat, 1);
+      return {
+        line: entry.line,
+        id: entry.id,
+        entries: [{
+          kind: 'feed',
+          id: feedTextField(entry.feedItem, 'id') || entry.id,
+          category: cat,
+          count: 1,
+          timelineClass: feedClass,
+        }],
+        counts,
+        sharedClass: feedClass,
+        isAutomatedFeed: true,
+      };
+    }
+    return null;
+  };
+
+  const canJoin = (first: CandidateUnit, next: CandidateUnit): boolean => {
+    if (grouping === 'adjacent') return true;
+    if (grouping === 'same_class') {
+      return first.sharedClass !== undefined && next.sharedClass !== undefined && first.sharedClass === next.sharedClass;
+    }
+    return false;
+  };
+
+  const out: InlineBackgroundCoalescedItem<T>[] = [];
+  let i = 0;
+  while (i < inputs.length) {
+    const first = classify(inputs[i]);
+    if (!first) {
+      out.push({ kind: 'line', line: inputs[i].line });
+      i++;
+      continue;
+    }
+    const run: CandidateUnit[] = [first];
+    let j = i + 1;
+    while (j < inputs.length) {
+      const candidate = classify(inputs[j]);
+      if (!candidate || !canJoin(first, candidate)) break;
+      run.push(candidate);
+      j++;
+    }
+    if (run.length === 1) {
+      out.push({ kind: 'line', line: first.line });
+      i = j;
+      continue;
+    }
+    const totalCounts = new Map<UnifiedBackgroundCategory, number>();
+    const allEntries: InlineBackgroundGroupEntry[] = [];
+    const memberIds: string[] = [];
+    const members: T[] = [];
+    for (const unit of run) {
+      members.push(unit.line);
+      memberIds.push(unit.id);
+      for (const e of unit.entries) allEntries.push(e);
+      unit.counts.forEach((value: number, key: UnifiedBackgroundCategory): void => {
+        bumpCategory(totalCounts, key, value);
+      });
+    }
+    const tally = tallyFromCounts(totalCounts);
+    const groupId = 'bg-group:' + run[0].id;
+    const revealId = options.revealId || '';
+    const revealMatches = revealId.length > 0 && (
+      revealId === groupId ||
+      memberIds.includes(revealId) ||
+      allEntries.some((entry: InlineBackgroundGroupEntry): boolean => entry.id === revealId || 'feed:' + entry.id === revealId)
+    );
+    const open = revealMatches || options.openIds?.has(groupId) === true || memberIds.some((id: string): boolean => options.openIds?.has(id) === true);
+    const categories: UnifiedCategoryView[] = tally.categories.map((entry: FoldCategoryCount): UnifiedCategoryView => {
+      const kind = normalizeCategoryKind(entry.kind);
+      return { kind, labelKey: unifiedCategoryLabelKey(kind), count: entry.count };
+    });
+    out.push({
+      kind: 'group',
+      group: { id: groupId, count: tally.count, categories, open, memberIds, entries: allEntries },
+      members,
+    });
+    i = j;
+  }
+  return out;
+}
+
+/** Merge automated background feed items (`auto_routed` / `auto_forward`) into an existing unified summary. */
+export function summarizeUnifiedBackgroundWithFeed(
+  groups: readonly UnifiedBackgroundGroup[],
+  feedItems: readonly Record<string, Object>[],
+  policy?: AutomatedFeedFoldPolicy,
+  feedTimelineEntries?: readonly Record<string, Object>[],
+  active?: ActivePendingSignals,
+): UnifiedBackgroundSummaryView {
+  const base = summarizeUnifiedBackground(groups);
+  const counts = new Map<UnifiedBackgroundCategory, number>();
+  let total = base.total;
+  for (const cat of base.categories) {
+    counts.set(cat.kind, (counts.get(cat.kind) ?? 0) + cat.count);
+  }
+  let addedFeed = 0;
+  for (const item of feedItems) {
+    if (!eligibleAutomatedFeedTimelineClass(item, policy, feedTimelineEntries, active)) continue;
+    const cat = automatedBackgroundFeedCategory(item);
+    bumpCategory(counts, cat, 1);
+    total += 1;
+    addedFeed += 1;
+  }
+  const categories = UNIFIED_CATEGORY_ORDER
+    .filter((kind: UnifiedBackgroundCategory): boolean => (counts.get(kind) ?? 0) > 0)
+    .map((kind: UnifiedBackgroundCategory): UnifiedCategoryView => ({
+      kind, labelKey: unifiedCategoryLabelKey(kind), count: counts.get(kind) ?? 0,
+    }));
+  const groupCount = base.groupCount + (base.groupCount === 0 && addedFeed > 0 ? 1 : 0);
+  return {
+    total,
+    groupCount,
+    categories,
+    allCollapsed: total > 0 && !base.hasFailVisible,
+    hasFailVisible: base.hasFailVisible,
+  };
+}

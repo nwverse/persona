@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
@@ -59,9 +60,9 @@ func hasAllowCallback(root map[string]any) bool {
 // a Feishu card that cannot show the complete outgoing body must not offer any
 // Allow control, in either the plain or the interactive (sender/edit/form) branch.
 func TestOutwardPermissionReviewGateRendering(t *testing.T) {
-	body2500 := strings.Repeat("a", maxMessagePreviewRunes)
-	body2501 := strings.Repeat("b", maxMessagePreviewRunes+1)
-	body1001 := strings.Repeat("c", maxEditInputRunes+1)
+	body2500 := strings.Repeat("a", botcard.MaxMessagePreviewRunes)
+	body2501 := strings.Repeat("b", botcard.MaxMessagePreviewRunes+1)
+	body1001 := strings.Repeat("c", botcard.MaxEditInputRunes+1)
 	shortEditable := strings.Repeat("e", 100)
 
 	preview := func(body string, truncated bool, reason string, original int) *proto.ApprovalMessagePreview {
@@ -128,7 +129,7 @@ func TestOutwardPermissionReviewGateRendering(t *testing.T) {
 			wantNotice: "preview_cap"},
 		{
 			name:      "only editable full text within 1000 runes keeps allow",
-			ix:        outwardGateInteraction("message_send", nil, strings.Repeat("e", maxEditInputRunes), false),
+			ix:        outwardGateInteraction("message_send", nil, strings.Repeat("e", botcard.MaxEditInputRunes), false),
 			wantAllow: true},
 		{
 			name:      "only editable text over 1000 runes hides allow",
@@ -343,8 +344,8 @@ func TestOutwardPermissionNudgeCardsKeepOpenAndDeny(t *testing.T) {
 // on a card whose full body was not shown must not resolve or consume the card,
 // while deny keeps working and complete/non-outward cards still approve.
 func TestOutwardPermissionReviewGate(t *testing.T) {
-	body2501 := strings.Repeat("b", maxMessagePreviewRunes+1)
-	body1001 := strings.Repeat("c", maxEditInputRunes+1)
+	body2501 := strings.Repeat("b", botcard.MaxMessagePreviewRunes+1)
+	body1001 := strings.Repeat("c", botcard.MaxEditInputRunes+1)
 	openToast := i18n.T(i18n.En, "assistant-feishu_cards.outward_body_in_app")
 
 	blocked := map[string]struct {
@@ -437,11 +438,11 @@ func TestOutwardPermissionReviewGate(t *testing.T) {
 
 	allowed := map[string]proto.Interaction{
 		"complete 2500 rune preview": outwardGateInteraction("message_send", &proto.ApprovalMessagePreview{
-			Channel: "message_send", Body: strings.Repeat("a", maxMessagePreviewRunes),
-			OriginalRunes: maxMessagePreviewRunes,
+			Channel: "message_send", Body: strings.Repeat("a", botcard.MaxMessagePreviewRunes),
+			OriginalRunes: botcard.MaxMessagePreviewRunes,
 		}, "", false),
 		"editable text within 1000 runes": outwardGateInteraction("message_send", nil,
-			strings.Repeat("e", maxEditInputRunes), false),
+			strings.Repeat("e", botcard.MaxEditInputRunes), false),
 		"complete 1001 preview alongside long editable text": outwardGateInteraction("message_send",
 			&proto.ApprovalMessagePreview{Channel: "message_send", Body: body1001, OriginalRunes: len([]rune(body1001))},
 			body1001, false),
@@ -495,13 +496,13 @@ func rapidOutwardLength(rt *rapid.T, name string) int {
 	case 0:
 		return 0
 	case 1:
-		return rapid.IntRange(maxEditInputRunes-1, maxEditInputRunes+1).Draw(rt, name+"_edit_boundary")
+		return rapid.IntRange(botcard.MaxEditInputRunes-1, botcard.MaxEditInputRunes+1).Draw(rt, name+"_edit_boundary")
 	case 2:
-		return rapid.IntRange(maxMessagePreviewRunes-1, maxMessagePreviewRunes+1).Draw(rt, name+"_preview_boundary")
+		return rapid.IntRange(botcard.MaxMessagePreviewRunes-1, botcard.MaxMessagePreviewRunes+1).Draw(rt, name+"_preview_boundary")
 	case 3:
-		return rapid.IntRange(maxEditInputRunes+2, maxMessagePreviewRunes).Draw(rt, name+"_middle")
+		return rapid.IntRange(botcard.MaxEditInputRunes+2, botcard.MaxMessagePreviewRunes).Draw(rt, name+"_middle")
 	default:
-		return rapid.IntRange(0, maxMessagePreviewRunes+500).Draw(rt, name+"_wide")
+		return rapid.IntRange(0, botcard.MaxMessagePreviewRunes+500).Draw(rt, name+"_wide")
 	}
 }
 
@@ -539,17 +540,17 @@ func TestRapidOutwardReviewGateRenderAndCallback(t *testing.T) {
 		}
 
 		// Expected value is written from the product rule, not computed by
-		// outwardBodyFullyVisible or another implementation under test.
+		// botcard.OutwardBodyFullyVisible or another implementation under test.
 		wantAllow := true
 		if !exactProposal {
 			switch {
 			case preview != nil && preview.Truncated:
 				wantAllow = false
 			case preview != nil && strings.TrimSpace(preview.Body) != "":
-				wantAllow = len([]rune(preview.Body)) <= maxMessagePreviewRunes
+				wantAllow = len([]rune(preview.Body)) <= botcard.MaxMessagePreviewRunes
 			default:
 				wantAllow = strings.TrimSpace(edit) != "" &&
-					len([]rune(edit)) <= maxEditInputRunes
+					len([]rune(edit)) <= botcard.MaxEditInputRunes
 			}
 		}
 

@@ -14,6 +14,11 @@ fn deadline(now: i64, last_write: Option<i64>) -> i64 {
 }
 
 impl Throttle {
+    #[cfg(test)]
+    pub fn pending(&self) -> Option<&LaunchSnapshot> {
+        self.pending.as_ref().map(|(_, snapshot)| snapshot)
+    }
+
     pub fn save(&mut self, clock: Option<i64>, snapshot: LaunchSnapshot) {
         if let Some((_, latest)) = &mut self.pending {
             *latest = snapshot;

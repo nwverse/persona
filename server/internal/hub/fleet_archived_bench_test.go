@@ -19,7 +19,7 @@ func BenchmarkTakeFleetSessionsWithArchive(b *testing.B) {
 			b.Run(fmt.Sprintf("records=%d/apart=%v", records, apart), func(b *testing.B) {
 				h := newTestHub(&testing.T{})
 				m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-				h.machines, h.byID["box"] = append(h.machines, m), m
+				h.reg().AddRosterMachine("box", m)
 				for i := range 7 {
 					c := &client{out: make(chan []byte, 4), subs: map[[2]string]bool{}, role: roleFull}
 					if i >= 2 {

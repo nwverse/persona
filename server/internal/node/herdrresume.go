@@ -16,12 +16,14 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	herdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -97,7 +99,7 @@ func (n *Node) claudeResumeArgv(spec claudeLaunch, id string) (argv []string, ok
 	}
 	args := "--resume " + id + modelpool.ModeFlags(spec.Mode, spec.Effort) + secgate.PlanThenFlags(spec.Mode, spec.PlanThen, proto.PermissionModes)
 	return n.resumeArgv(spec.ResumeCwd, func(q func(string) string) string {
-		return withHerdrAgent(resumeHerdrAgent("claude"),
+		return classic.WithHerdrAgent(resumeHerdrAgent("claude"),
 			herdr.WithVisitorEnv(herdr.WithDispatchReadonlyEnv(n.claudeCommandLine(spec, args, q), spec.DispatchReadonly), spec.Visitor))
 	})
 }
@@ -169,7 +171,7 @@ func herdrCodexRestore(args []string) (codexStartFile, error) {
 	if err != nil {
 		return codexStartFile{}, err
 	}
-	return codexStartFile{Argv: argv, Agent: herdrAgentName("codex"), ReadonlyReportToken: token}, nil
+	return codexStartFile{Argv: argv, Agent: classic.HerdrAgentName("codex"), ReadonlyReportToken: token}, nil
 }
 
 // agentResumeArgv builds the resume_argv for any Persona-started agent, as herdr's restore starts its kind again.
@@ -187,7 +189,7 @@ func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok b
 			return n.launcherConfig().LauncherCommandQ(spec.Launcher, q) + " --resume " + q(file)
 		})
 	}
-	if !validID(id) && !runtimeIDRe.MatchString(id) {
+	if !validID(id) && !runtimeowner.ValidID(id) {
 		return nil, false
 	}
 	return n.resumeArgv("", func(q func(string) string) string {
@@ -201,7 +203,7 @@ func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok b
 		} else {
 			command = n.launcherConfig().LauncherCommandQ(spec.Launcher, q) + codexTaskFlags(spec.TaskInstructions, q) + " resume " + id
 		}
-		return withHerdrAgent(resumeHerdrAgent(spec.Agent), command)
+		return classic.WithHerdrAgent(resumeHerdrAgent(spec.Agent), command)
 	})
 }
 
@@ -224,10 +226,10 @@ func (n *Node) workAgentRestore(spec agentLaunch, restore herdr.Restore, program
 
 // resumeHerdrAgent returns HERDR_AGENT for a shell that takes VAR=val cmd; Windows and PowerShell panes emit none.
 func resumeHerdrAgent(kind string) string {
-	if !takesAssign(herdrPaneShell()) {
+	if !classic.TakesAssign(herdrPaneShell()) {
 		return ""
 	}
-	return herdrAgentName(kind)
+	return classic.HerdrAgentName(kind)
 }
 
 // classicHerdr is the classic herdr host resume commands are reported to; ok is false without one.
@@ -494,7 +496,7 @@ func (n *Node) resolveClaudeResume(ctx context.Context, u herdr.Unreported, spec
 		if spec.Settings, err = n.isolatedSettingsFile(spec.ID, st.Cwd, spec.ConfigDir, spec.Settings, spec.Hooks == "", true); err != nil {
 			return spec, fmt.Errorf("visitor settings could not be prepared for %s: %w", spec.ID, err)
 		}
-	} else if spec.Settings, spec.AdditionalDirs, err = n.localWorkspace().ApplySpaceClaudeLaunch(ctx, localWorkspaceHost{n: n}, spaceLaunchSettings(n), st.Launcher, st.Cwd, spec.Settings, nil); err != nil {
+	} else if spec.Settings, spec.AdditionalDirs, err = n.localWorkspace().ApplySpaceClaudeLaunch(ctx, n.workspaceHost(), spaceLaunchSettings(n), st.Launcher, st.Cwd, spec.Settings, nil); err != nil {
 		return spec, fmt.Errorf("Space isolation could not be restored for %s: %w", spec.ID, err)
 	}
 	if spec.DispatchReadonly && spec.Hooks == "" {

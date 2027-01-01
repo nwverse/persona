@@ -370,6 +370,8 @@
   "kanban_nesting_switch_to_auto": "Grouped by parent cards. Click to auto-flatten single-umbrella columns.",
   "kanban_umbrella_open_label": "Open parent task {title} ({done}/{total})",
   "okr_section_heading": "Direction objective",
+  "okr_overview_heading": "Objectives across directions",
+  "okr_overview_legacy_hint": "Older legacy data changed for this direction.",
   "okr_not_enabled": "OKR is not enabled for this direction yet.",
   "okr_closed": "OKR is turned off for this direction.",
   "okr_load_error": "Couldn't load the direction objective.",

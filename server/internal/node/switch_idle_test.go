@@ -13,7 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -23,41 +23,50 @@ func TestSwitchRejectsMissingAuthorityAndUnlistedRuntime(t *testing.T) {
 	if n.verifySwitchIdle(t.Context()) {
 		t.Fatal("missing sources declared idle")
 	}
-	b := &runtimeRegistry{conns: map[int]*runtimeConn{1: {ready: true}}}
-	if b.switchPeers() != nil {
+	b := newRuntimeDir()
+	hello := runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent}
+	hello.Caps.CheckIdle = true
+	h := linkRuntime(t, b, newPipeRuntimeConn(t, nil).Peer(), 0, hello)
+	if b.SwitchPeers() != nil {
 		t.Fatal("unlisted runtime declared idle")
 	}
-	b.conns = nil
-	turn := &agy.WorkTurn{InFlight: 1}
-	b.agyWork = map[string]*agy.WorkTurn{"conversation": turn}
-	if b.switchPeers() != nil {
+	id := agyAgent + "-" + agyTestID
+	b.SetSessions(h, []proto.Session{{SessionID: id, Agent: agyAgent, Status: proto.StatusWorking}})
+	finish := b.AgyWorkBegin(h, "session.send", id)
+	if b.SwitchPeers() != nil {
 		t.Fatal("unlisted AGY turn did not block")
 	}
-	turn.InFlight = 0
-	turn.Active = true
-	if b.switchPeers() != nil {
+	finish(nil, false)
+	if b.SwitchPeers() != nil {
 		t.Fatal("settling AGY turn did not block")
 	}
-	turn.Active = false
-	if b.switchPeers() == nil {
+	// Once the owning companion reports the session idle, the active turn settles and stops blocking switch.
+	b.SetSessions(h, []proto.Session{{SessionID: id, Agent: agyAgent, Status: proto.StatusIdle}})
+	if b.SwitchPeers() == nil {
 		t.Fatal("settled turn still blocking")
 	}
 }
 
 func TestSwitchIgnoresOnlyQuiescentPackageOnlyConnections(t *testing.T) {
-	c := newPipeRuntimeConn(t, nil)
-	b := &runtimeRegistry{conns: map[int]*runtimeConn{1: c}}
-	c.updateOnly = true
-	if p := b.switchPeers(); p == nil || len(p) != 0 {
+	b := newRuntimeDir()
+	p := newPipeRuntimeConn(t, nil).Peer()
+	pkgConn := b.Add(p)
+	b.GrantUpdateOnly(pkgConn, runtimewire.Hello{Runtime: agyRuntimeID, Package: &runtimewire.HelloPackage{Name: agyPackage}})
+	if got := b.SwitchPeers(); got == nil || len(got) != 0 {
 		t.Fatal("package-only companion required a list")
 	}
-	c.updateOnly = false
-	c.ready, c.sessionsListed = true, true
-	if b.switchPeers() != nil {
+	b.Remove(pkgConn)
+	c := linkRuntime(t, b, p, 0, runtimewire.Hello{Runtime: "rt"})
+	b.SetSessions(c, nil)
+	if b.SwitchPeers() != nil {
 		t.Fatal("unannounced probe allowed")
 	}
-	c.hello.Caps.CheckIdle = true
-	if p := b.switchPeers(); len(p) != 1 || p[c] != c.peer {
+	b.Remove(c)
+	hello := runtimewire.Hello{Runtime: "rt"}
+	hello.Caps.CheckIdle = true
+	c2 := linkRuntime(t, b, p, 0, hello)
+	b.SetSessions(c2, nil)
+	if got := b.SwitchPeers(); len(got) != 1 || got[c2] != c2.Peer() {
 		t.Fatal("ready peer omitted")
 	}
 }
@@ -78,7 +87,7 @@ exit 1
 	n.hosts.Set(append(herdrHosts(&herdr.Client{Bin: bin, Socket: socket}).All(), others...)...)
 	n.stateReady = make(chan struct{})
 	close(n.stateReady)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	n.eng.botmuxSaid.Store(true)
 	n.resetSignals()
 	return socket
@@ -141,7 +150,7 @@ func idleRestartNode(t *testing.T) (*Node, *fakeHerdr, string) {
 	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	fixtureCodexIndex(n)
 	n.codexPool.Configure(proto.CodexConfig{})
-	n.stateReady, n.runtimes = make(chan struct{}), newRuntimeRegistry()
+	n.stateReady, n.runtimes = make(chan struct{}), newRuntimeDir()
 	close(n.stateReady)
 	n.eng.botmuxSaid.Store(true)
 	n.resetSignals()
@@ -181,12 +190,11 @@ func TestVerifySwitchIdleRestartGone(t *testing.T) {
 		})
 	}
 	n, _, _ := idleRestartNode(t)
-	h := n.runtimes.add(newPipeRuntimeConn(t, nil).peer)
-	h.ready = true
+	h := linkRuntime(t, n.runtimes, newPipeRuntimeConn(t, nil).Peer(), 0, runtimewire.Hello{Runtime: "rt"})
 	forged := proto.Session{SessionID: sidA, Status: proto.StatusInterrupted, SourceKind: proto.SourceRuntime}
 	forged.SetRestartGone(true)
-	n.runtimes.setSessions(h, []proto.Session{forged})
-	if got := n.runtimes.appendSessions(nil); len(got) != 1 || got[0].RestartGone() {
+	n.runtimes.SetSessions(h, []proto.Session{forged})
+	if got := n.runtimes.AppendSessions(nil); len(got) != 1 || got[0].RestartGone() {
 		t.Fatalf("runtime kept RestartGone: %+v", got)
 	}
 }
@@ -202,7 +210,7 @@ func TestNoHerdrServerIsNoEvidenceForCleanUp(t *testing.T) {
 	if err := n.RefreshHostInventory(t.Context(), true); err == nil || errors.Is(err, host.ErrNotRunning) {
 		t.Fatalf("the strict inventory: %v, want it refused", err)
 	}
-	if n.workspaceLaunchStopped(t.Context(), cwd, sidA, true, false) || (localWorkspaceHost{n}).Refresh(t.Context()) == nil {
+	if n.localWorkspace().LaunchStopped(t.Context(), cwd, sidA, true, false) || n.workspaceHost().Refresh(t.Context()) == nil {
 		t.Fatal("a launch was called stopped, or a workspace removal went on")
 	}
 	if runtime.GOOS != "linux" {

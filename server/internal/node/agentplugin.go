@@ -2,13 +2,13 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/compat"
 	"path/filepath"
 	"runtime"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
@@ -117,7 +117,7 @@ type claudePluginsChecked struct{}
 
 func (n *Node) claudeVersionForStart(ctx context.Context, ask func(*claude.VersionCache, context.Context, func(context.Context) string) string) string {
 	cache, read := &n.claudeV, claudeVersionOf
-	if nativeHerdrCoreHost(n.startKind(ctx)) {
+	if nativeHerdrCoreHost(n.StartKind(ctx)) {
 		cache, read = &n.claudeNativeV, herdrCoreClaudeVersionOf
 	}
 	return ask(&cache.last, ctx, read)

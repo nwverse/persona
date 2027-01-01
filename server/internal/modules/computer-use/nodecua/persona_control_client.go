@@ -321,6 +321,17 @@ func (s *controlService) control(ctx context.Context, req proto.PersonaControlRe
 		}
 		return s.decisionResult(req.Op, d, nil), nil
 
+	case "screen":
+		// Read-only native screen snapshot for protected-screen checks. It needs no lease and never writes.
+		resp, _, err := s.callHelper(ctx, req)
+		if err != nil {
+			return s.unavailableResult(req.Op, err), nil
+		}
+		if resp == nil || !resp.OK || resp.Screen == nil {
+			return s.wireFailure(req.Op, resp), nil
+		}
+		return s.wireResult(req.Op, *resp, nil, false, req.Session, target), nil
+
 	case "tree":
 		// Defense in depth: never read a protected target's tree even if the hub gate was bypassed.
 		supplied := req.App
@@ -680,6 +691,7 @@ func (s *controlService) wireResult(op string, resp controlWireResponse, rawImg 
 		Code:              resp.Code,
 		Reason:            resp.Reason,
 		Tree:              resp.Tree,
+		Screen:            resp.Screen,
 		LeaseEpoch:        resp.LeaseEpoch,
 		HumanEpoch:        resp.HumanEpoch,
 		ApprovalRevision:  resp.ApprovalRevision,

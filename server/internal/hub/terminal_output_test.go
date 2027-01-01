@@ -27,9 +27,9 @@ func newTerminalOutputTestRig(t *testing.T, managerSupports, nodeSupports bool) 
 	t.Helper()
 	h, m := termMachine()
 	rig := &terminalOutputTestRig{h, m, make(chan devicewire.TerminalOutputWatchID, 4), make(chan devicewire.TerminalOutputCall, 16)}
-	h.byID["other"] = newMachine(h, MachineConfig{ID: "other"})
-	h.devices.absorbed = map[string]string{"alias": "m1"}
-	h.devices.upOpen = map[string]bool{devicesOwner: true}
+	h.reg().PutMachine("other", newMachine(h, MachineConfig{ID: "other"}))
+	h.reg().SetAbsorbed(map[string]string{"alias": "m1"})
+	h.reg().ReplaceUpOpen(map[string]bool{devicesOwner: true})
 	m.connectedAt, m.managed, m.connected, m.online = time.Now().UTC(), true, true, true
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -302,9 +302,10 @@ func TestTerminalOutputRevocation(t *testing.T) {
 				}
 				switch reason {
 				case "unsubscribe":
-					h.devices.mu.Lock()
-					delete(h.devices.absorbed, asked)
-					h.devices.mu.Unlock()
+					h.reg().SetAbsorbed(nil)
+					if h.reg().MachineByID(asked) != nil {
+						t.Fatal("old alias still resolves before unsubscribe")
+					}
 					h.terminalUnsubscribe(c, asked, "s1")
 				case "watch replacement":
 					h.terminalSubscribe(t.Context(), c, "m1", "s1", "", 0, &termCtl{80, 24}, false)

@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
@@ -73,7 +74,7 @@ func (n *Node) issueReadonlyReports() (string, error) {
 
 func (n *Node) reissueReadonlyReportsFor(ctx context.Context, c net.Conn, req sockRequest) map[string]any {
 	if n.guestOrUnloadedAssistantSockCaller(ctx, c) {
-		return map[string]any{"error": asideScriptRefusal}
+		return map[string]any{"error": hooks.ScriptRefusal}
 	}
 	if refused := n.launchKeyRefusal(req); refused != nil {
 		return refused
@@ -129,7 +130,7 @@ func (n *Node) readonlyReportRPC(ctx context.Context, req sockRequest) any {
 			func(ctx context.Context, input json.RawMessage, session string, guest bool) (assistantwire.MCPToolsReply, error) {
 				params := localext.Query(input, session, false, guest)
 				params.ToolSet = assistantwire.ReadonlyReportsToolSet
-				return n.discoverMCP(ctx, params)
+				return n.catalog().Discover(ctx, params)
 			},
 			func(session string) bool { return n.guests(nil).Tools(session) != nil },
 			func(ctx context.Context, session, pane, opID string, args json.RawMessage, guest bool) any {

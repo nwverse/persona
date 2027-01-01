@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -248,9 +249,7 @@ func TestClaudeDesktopArchivedLiveProcessAndPaneStayIdle(t *testing.T) {
 }
 
 func TestNormalizeRuntimeRowsArchivedDoneBecomesIdle(t *testing.T) {
-	h := saidHello(&runtimeConn{
-		hello: runtimeHello{Runtime: "custom-rt", Agent: "custom-rt", Name: "Custom"},
-	})
+	h := linkRuntime(t, newRuntimeDir(), nil, 0, runtimewire.Hello{Runtime: "custom-rt", Agent: "custom-rt", Name: "Custom"})
 	longQuestion := strings.Repeat("details ", 40) + "Should I ship?"
 	rows := normalizeRuntimeRows(h, []proto.Session{
 		{SessionID: "rt-1", Title: "Archived done", Status: proto.StatusDone, Archived: true, LastText: longQuestion},

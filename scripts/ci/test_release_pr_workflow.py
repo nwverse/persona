@@ -151,9 +151,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("required: true", workflow)
         self.assertEqual(yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]["android"]["with"]["commit"], "${{ github.sha }}")
         self.assertIn("ref: ${{ inputs.commit || github.sha }}", workflow)
-        self.assertIn("lane: [lint-core-module, lint-feature-chat, lint-feature-settings, lint-feature-other, lint-app, lint-platform, lint-spacepro, build-apk, build-guards, test-feature-chat-shots, test-feature-chat-core, test-feature-settings-shots, test-feature-settings-core, test-feature-assistant-shots, test-feature-assistant-core, test-feature-agents, test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug-shots, test-app-debug-core, test-app-release-shots, test-app-release-core, test-platform-spacepro, core-alone-test-shots, core-alone-test-core, core-alone-lint, hub-edition-core-only, hub-edition-full]", workflow)
+        self.assertIn("lane: [lint-core-module, lint-feature-chat, lint-feature-settings, lint-feature-other, lint-app, lint-platform, lint-spacepro, build-apk, build-guards, test-feature-chat-shots, test-feature-chat-core, test-feature-settings-shots-1, test-feature-settings-shots-2, test-feature-settings-core, test-feature-assistant-shots, test-feature-assistant-core, test-feature-agents, test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug-shots, test-app-debug-core, test-app-release-shots, test-app-release-core, test-platform-spacepro, core-alone-test-shots, core-alone-test-core, core-alone-lint, hub-edition-core-only, hub-edition-full]", workflow)
         self.assertIn("'lint-platform': 'verified',", release)
         self.assertIn("'lint-spacepro': 'verified',", release)
+        self.assertIn("'test-feature-settings-shots-1': 'verified',", release)
+        self.assertIn("'test-feature-settings-shots-2': 'verified',", release)
+        self.assertNotIn("'test-feature-settings-shots':", release)
         self.assertIn("'test-app-debug-shots': 'verified',", release)
         self.assertIn("'test-app-release-shots': 'verified',", release)
         self.assertIn("'test-app-release-core': 'verified',", release)
@@ -1183,6 +1186,31 @@ else:
         result = subprocess.run(["actionlint", str(PR), str(ANDROID_RELEASE), str(IOS_RELEASE), str(PUBLISH),
                                  str(SCHEDULE), str(CLI_WEB_RELEASE)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_stable_release_workflows_wire_supersedes_resolution_and_guards(self):
+        schedule_text = SCHEDULE.read_text()
+        self.assertIn("resolve-supersedes", schedule_text)
+        self.assertIn("release-supersedes.json", schedule_text)
+        self.assertIn("data['supersedes']=supersedes", schedule_text)
+
+        publish_text = PUBLISH.read_text()
+        self.assertIn("check-supersedes --plan release/plan.json", publish_text)
+        self.assertIn("check-supersedes --plan release/plan.json --manifest release/downloads/latest.json", publish_text)
+        self.assertLess(
+            publish_text.index("check-supersedes --plan release/plan.json"),
+            publish_text.index("tag --plan release/plan.json"),
+        )
+        self.assertLess(
+            publish_text.index("check-supersedes --plan release/plan.json --manifest release/downloads/latest.json"),
+            publish_text.index("stable_release.py"),
+        )
+
+        cli_web_text = CLI_WEB_RELEASE.read_text()
+        self.assertIn("REQUESTED_SUPERSEDES", cli_web_text)
+        self.assertIn("verify_manifest_supersedes", cli_web_text)
+
+        release_text = (ROOT / ".github/workflows/release.yml").read_text()
+        self.assertIn('check-supersedes --plan "$RUNNER_TEMP/plan.json"', release_text)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -26,7 +27,7 @@ const (
 
 // paneGone says that err means the pane, or the program in it, is gone.
 func paneGone(err error) bool {
-	return herdr.IsPaneNotFound(err) || errors.Is(err, errTerminalFinished) || errors.Is(err, host.ErrNotRunning)
+	return herdr.IsPaneNotFound(err) || errors.Is(err, host.ErrTerminalFinished) || errors.Is(err, host.ErrNotRunning)
 }
 
 // effortKeys is a Claude Code's terminal for its /effort picker, with the host's own errors.
@@ -37,20 +38,20 @@ func (k effortKeys) ReadPane(ctx context.Context, pane string) (string, error) {
 }
 
 func (k effortKeys) SendKeys(ctx context.Context, pane string, keys ...string) error {
-	err := k.n.sendKeys(ctx, pane, keys...)
+	err := k.n.paneIO().SendKeys(ctx, pane, keys...)
 	if err == nil && keys[0] == "esc" {
-		k.n.forgetDialog(pane) // the picker its last read showed is closing
+		k.n.ForgetDialog(pane) // the picker its last read showed is closing
 	}
 	return err
 }
 
 func (k effortKeys) SendText(ctx context.Context, pane, text string) error {
-	return k.n.sendText(ctx, pane, text)
+	return k.n.paneIO().SendText(ctx, pane, text)
 }
 
 func (k effortKeys) HostPrompt(ctx context.Context, pane, text string) error {
-	err := k.n.hostPrompt(ctx, pane, text)
-	if r := deliveryRefusal(err); r != nil {
+	err := k.n.paneIO().HostPrompt(ctx, pane, text)
+	if r := termflow.Botmux(botmuxRejection).Refusal(err); r != nil {
 		return r
 	}
 	return err
@@ -65,7 +66,7 @@ func (k effortKeys) AwaitingInput(pane string) bool {
 	id := k.n.panes.View().Session(pane)
 	return id != "" && k.n.terminalAwaitingInput(id)
 }
-func (k effortKeys) DialogRefusal(plain string) error { return dialogRefusal(plain) }
+func (k effortKeys) DialogRefusal(plain string) error { return termflow.DialogRefusal(plain) }
 func (k effortKeys) Logf(format string, args ...any)  { k.n.logf(format, args...) }
 
 // modeKeys is the terminal for a change of session id's mode: a pane that is gone, or a key the host refused, is the
@@ -88,14 +89,14 @@ func (k modeKeys) SendKeys(ctx context.Context, pane string, keys ...string) err
 	if err != nil && paneGone(err) {
 		return k.n.noPaneForModes(k.id)
 	}
-	if r := deliveryRefusal(err); r != nil {
+	if r := termflow.Botmux(botmuxRejection).Refusal(err); r != nil {
 		return r
 	}
 	return err
 }
 
 func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) error {
-	return modelpool.DriveEffort(ctx, effortKeys{n}, pane, effort, n.canTypeText(pane), time.Sleep)
+	return modelpool.DriveEffort(ctx, effortKeys{n}, pane, effort, n.paneIO().CanTypeText(pane), time.Sleep)
 }
 
 // modeSite is the run of session id in pane as this connection knows it now.
@@ -198,7 +199,7 @@ func (n *Node) lookAtPlan(ctx context.Context, id, want string, run modelpool.Mo
 	if !same() {
 		return true
 	}
-	pane, err := n.paneFor(ctx, id)
+	pane, err := n.terminalRoutes().PaneFor(ctx, id)
 	if err != nil {
 		return true
 	}
@@ -228,23 +229,19 @@ func (n *Node) lookAtPlan(ctx context.Context, id, want string, run modelpool.Mo
 	return true
 }
 
-// effortPickerNotice is the end of a dialog_open refusal for a /effort picker: Esc closes it with nothing changed, and a
-// send that asks to close notices (dismiss_notice) closes it first. The hub matches it to word it (devices/held.go).
-const effortPickerNotice = "它是 Claude Code 的思考强度选择框，按 Esc 关掉不会改动任何设置，可以让发送先关掉它再发。"
-
 // closeStrayEffortPicker closes the /effort picker a send that asked to close notices (dismiss_notice) found on pane,
 // and returns the screen after it (with colors when ansi, as the send's own check reads it). A picker that does not
 // close refuses the send as the dialog it is: nothing was typed.
 func (n *Node) closeStrayEffortPicker(ctx context.Context, pane string, ansi bool) (string, error) {
 	n.logf("closing a /effort picker in %s before sending (dismiss_notice)", pane)
 	if err := modelpool.CloseEffortPicker(ctx, effortKeys{n}, pane); err != nil {
-		if s, rerr := n.readPane(ctx, pane, "visible", 60); rerr == nil && modelpool.EffortPickerShown(screen.Plain(s)) {
-			return "", dialogRefusal(screen.Plain(s))
+		if s, rerr := n.readPane(ctx, pane, "visible", 60); rerr == nil && screen.EffortPickerShown(screen.Plain(s)) {
+			return "", termflow.DialogRefusal(screen.Plain(s))
 		}
 		return "", err
 	}
 	if ansi {
-		if s, err := n.readPaneANSI(ctx, pane, "visible", 60); err == nil {
+		if s, err := n.ReadPaneANSI(ctx, pane, "visible", 60); err == nil {
 			return s, nil
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
@@ -87,7 +88,7 @@ func TestUserLocationFollowsDefaultManager(t *testing.T) {
 		{other, "Asia/Tokyo", true},
 		{assistantwire.AssistantID, "Europe/Paris", false},
 	} {
-		requireNoError(t, store.PutSetting(ctx, managerDefaultKey, tc.id))
+		requireNoError(t, store.PutSetting(ctx, federation.ManagerDefaultKey, tc.id))
 		h.ownersChanged()
 		waitUntil(t, "the zone of "+tc.id, func() bool { return h.userLocation().String() == tc.zone })
 		if got := h.push.InQuiet(prefs); got != tc.quiet {
@@ -101,7 +102,7 @@ func TestUserLocationDoesNotWaitForTheDatabase(t *testing.T) {
 	h, store := newProfileTestHub(t, "m-0a0b0c")
 	_, err := (assistantLink{h}).snapshotFrom(t.Context(), "m-0a0b0c", assistantwire.Snapshot{Epoch: "e", Seq: 1, Profile: &assistantwire.Profile{Timezone: "Asia/Tokyo"}})
 	requireNoError(t, err)
-	requireNoError(t, store.PutSetting(t.Context(), managerDefaultKey, "m-0a0b0c"))
+	requireNoError(t, store.PutSetting(t.Context(), federation.ManagerDefaultKey, "m-0a0b0c"))
 	store.settings.mu.Lock() // no setting is read while it is held
 	defer store.settings.mu.Unlock()
 	for i, want := range []string{time.Local.String(), "Asia/Tokyo", "Asia/Tokyo"} { // never read, just read, hanging again

@@ -200,10 +200,18 @@ func (s *Component) NodeSessionNoDB(machine, session string) (proto.Session, boo
 			if !ld.namesRoot(c, machine, session) {
 				return proto.Session{}, false
 			}
-			return ld.logicalRow(c, false)
+			row, ok := ld.logicalRow(c, false)
+			if ok {
+				ld.projectParentAgent(c.MachineID, &row, index)
+			}
+			return row, ok
 		}
 	}
-	return ld.Devices.Session(machine, session)
+	row, ok := ld.Devices.Session(machine, session)
+	if ok && index != nil {
+		ld.projectParentAgent(machine, &row, index)
+	}
+	return row, ok
 }
 
 // logicalDevices is s.devs when the store keeps logical conversations. Embedding the Devices interface promotes only
@@ -243,6 +251,59 @@ func (c *Component) PhysicalDevices() ports.Devices {
 		return d.Devices
 	}
 	return c.devices.DeviceLayer()
+}
+
+// IsPureLogicalAlias reports whether id has no physical device entry in PhysicalDevices()
+// and exists only as a logical conversation root.
+func (c *Component) IsPureLogicalAlias(id string) bool {
+	if id == "" {
+		return false
+	}
+	phys := c.PhysicalDevices()
+	if phys == nil || phys.Has(id) {
+		return false
+	}
+	if _, ok := phys.Summary(id); ok {
+		return false
+	}
+	rows, _, err := c.ReadLogicalIndex(true)
+	return err == nil && fleetinventory.HasRoot(rows, id)
+}
+
+// PhysicalDeviceState reconciles a hub-reported device against the local physical transport summary
+// so logical-conversation transport projections cannot mark an offline physical host online/reachable.
+// The boolean result is false when d is confirmed to be a pure logical alias with no physical host.
+func (c *Component) PhysicalDeviceState(d assistantwire.Device) (assistantwire.Device, bool) {
+	phys := c.PhysicalDevices()
+	if phys == nil || d.ID == "" {
+		return d, true
+	}
+	if sum, ok := phys.Summary(d.ID); ok {
+		d.Online = d.Online && sum.Online
+		d.Reachable = d.Reachable && sum.Reachable
+		if !d.Reachable && sum.StatusTimedOut {
+			d.StatusTimedOut = true
+		}
+		return d, true
+	}
+	if c.IsPureLogicalAlias(d.ID) {
+		d.Online = false
+		d.Reachable = false
+		d.StatusTimedOut = false
+		return d, false
+	}
+	return d, true
+}
+
+// PhysicalConnectedAt returns the physical connection timestamp for machine when reachable is true.
+func (c *Component) PhysicalConnectedAt(machine string, reachable bool) time.Time {
+	if !reachable || machine == "" {
+		return time.Time{}
+	}
+	if phys := c.PhysicalDevices(); phys != nil {
+		return phys.ConnectedAt(machine)
+	}
+	return time.Time{}
 }
 
 // ReconnectGrace identifies a retained device snapshot, which can report online
@@ -482,11 +543,11 @@ func (d *logicalDevices) Shown(machine string) (devices.Shown, bool) {
 }
 
 func (d *logicalDevices) ConnectedAt(machine string) time.Time {
-	if target, ok := d.liveTarget(machine); ok {
-		return d.Devices.ConnectedAt(target)
-	}
 	if d.Devices.Has(machine) {
 		return d.Devices.ConnectedAt(machine)
+	}
+	if target, ok := d.liveTarget(machine); ok {
+		return d.Devices.ConnectedAt(target)
 	}
 	if rows, _, err := d.s.ReadLogicalIndex(false); err == nil {
 		if active, ok := fleetinventory.ActiveMachine(rows, machine); ok {
@@ -668,11 +729,15 @@ func (d *logicalDevices) ReadSession(machine, session string, useLastGood bool) 
 			return proto.Session{}, false, nil
 		}
 		row, ok := d.logicalRow(c, true)
+		if ok {
+			d.projectParentAgent(c.MachineID, &row, index)
+		}
 		return row, ok, nil
 	}
 	row, ok := d.Devices.Session(machine, session)
 	if ok {
 		d.s.logical.recentStarts.Forget("", session)
+		d.projectParentAgent(machine, &row, index)
 		return row, true, nil
 	}
 	if started, found := d.s.logical.recentStarts.Lookup(machine, session, time.Now(), d.sameMachine); found {
@@ -686,6 +751,50 @@ func (d *logicalDevices) sameMachine(a, b string) bool {
 		return false
 	}
 	return a == b || d.Devices.Canonical(a) == d.Devices.Canonical(b)
+}
+
+func (d *logicalDevices) projectParentAgentWith(machine string, row *proto.Session, lookup conversationhistory.LogicalLookup) {
+	if row == nil || lookup == nil {
+		return
+	}
+	parentID := row.ParentAgentID()
+	if parentID == "" {
+		return
+	}
+	c, err := lookup(machine, parentID)
+	if err != nil || c == nil || c.Deleted || !d.sameMachine(c.MachineID, machine) {
+		return
+	}
+	if c.SessionID == "" || c.SessionID == row.SessionID || c.SessionID == parentID {
+		return
+	}
+	row.SetParentAgentID(c.SessionID)
+}
+
+func (d *logicalDevices) projectParentAgent(machine string, row *proto.Session, index map[[2]string]*db.LogicalConversation) {
+	if row == nil || row.ParentAgentID() == "" || len(index) == 0 {
+		return
+	}
+	d.projectParentAgentWith(machine, row, func(m, id string) (*db.LogicalConversation, error) {
+		return d.s.devices.PhysicalLogicalIndex(index, m, id)
+	})
+}
+
+func (d *logicalDevices) projectParentAgents(machine string, rows []proto.Session, index map[[2]string]*db.LogicalConversation) {
+	if len(rows) == 0 || len(index) == 0 {
+		return
+	}
+	var lookup conversationhistory.LogicalLookup
+	for i := range rows {
+		if rows[i].ParentAgentID() == "" {
+			continue
+		}
+		if lookup == nil {
+			aliases := d.s.devices.PhysicalAliases(machine)
+			lookup = conversationhistory.IndexLookup(index, func(string) []string { return aliases })
+		}
+		d.projectParentAgentWith(machine, &rows[i], lookup)
+	}
 }
 
 func (d *logicalDevices) Sessions(machine string) ([]proto.Session, bool) {
@@ -927,6 +1036,7 @@ func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, m
 			}
 		}
 	}
+	d.projectParentAgents(machine, out[len(dst):], index)
 	hasPlaceholderSpace := false
 	for i := start; i < len(out); i++ {
 		if out[i].LogicalPlaceholder && out[i].Assistant && out[i].Space == "" {

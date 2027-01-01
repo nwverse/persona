@@ -548,11 +548,11 @@ func TestSyncWatchWithRetryLifecycle(t *testing.T) {
 			{"hub_stop_websockets", func(h *Hub, _ *Machine) { _ = h.stopWebSockets(context.Background()) }},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				h := &Hub{logger: log.New(io.Discard, "", 0), clients: map[*client]struct{}{}, byID: map[string]*Machine{}}
+				h := withHubRoster(&Hub{logger: log.New(io.Discard, "", 0), clients: map[*client]struct{}{}}, map[string]*Machine{}, nil)
 				var calls atomic.Int32
 				m := newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
 				m.managed, m.connected, m.owner = true, true, "mgr1"
-				h.devices.upOpen = map[string]bool{"mgr1": true}
+				h.reg().ReplaceUpOpen(map[string]bool{"mgr1": true})
 				m.peer = newNeverDoneCaller(func(_ context.Context, method string, _ any, _ any) error {
 					if method == "session.watch" {
 						calls.Add(1)
@@ -560,7 +560,7 @@ func TestSyncWatchWithRetryLifecycle(t *testing.T) {
 					}
 					return nil
 				})
-				h.machines, h.byID["m1"] = []*Machine{m}, m
+				h.reg().SetRosterMachine("m1", m)
 				entered, canceled := make(chan struct{}), make(chan struct{})
 				m.watchRetry.Configure([]time.Duration{time.Hour}, func(ctx context.Context, _ <-chan struct{}, _ time.Duration) error {
 					close(entered)
@@ -628,9 +628,9 @@ func TestSyncWatchWithRetryLifecycle(t *testing.T) {
 func TestManagedNodeReconnectRecoversUnknownWatches(t *testing.T) {
 	h := newTestHub(t)
 	owner, gen := h.devicesOwner(), int64(1)
-	h.devices.conns = map[string]int64{owner: gen}
-	h.devices.upOpen = map[string]bool{owner: true}
-	h.devices.fresh = map[string]bool{owner: false}
+	h.reg().ReplaceConnectionGenerations(map[string]int64{owner: gen})
+	h.reg().ReplaceUpOpen(map[string]bool{owner: true})
+	h.reg().ReplaceFresh(map[string]bool{owner: false})
 	var mu sync.Mutex
 	watched := map[string]int{}
 	recovered := make(chan string, 4)
@@ -648,11 +648,11 @@ func TestManagedNodeReconnectRecoversUnknownWatches(t *testing.T) {
 	})
 	m.watchers["s-unknown"], m.watchers["s-ok"] = 1, 1
 	m.nodeWatch = map[string]nodeWatchState{"s-unknown": nodeWatchUnknown, "s-ok": nodeWatching, "s-unwatched": nodeWatchUnknown}
-	h.machines, h.byID["m1"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("m1", m)
 
-	h.applyDeviceReport(owner, gen, devicewire.States{Machines: []devicewire.State{{
+	h.reg().ApplyDeviceReport(owner, gen, devicewire.States{Machines: []devicewire.State{{
 		Machine: proto.Machine{ID: "m1", Name: "Node One", Kind: "link", Online: true}, Connected: true, ConnectedAt: time.Now().UTC(),
-	}}})
+	}}}, h)
 	select {
 	case sid := <-recovered:
 		if sid != "s-unknown" {

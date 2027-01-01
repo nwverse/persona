@@ -185,9 +185,6 @@ const groupBot = `{"enabled":true,"app_id":"cli_example","token_source":"extensi
 
 func successorStore(t *testing.T) *botStore {
 	t.Helper()
-	if !botport.InBuild() {
-		t.Skip("the lark module is not in this build")
-	}
 	store := &botStore{}
 	store.DB, store.url = openStoreAt(t)
 	for key, v := range map[string]string{"bots.feishu": groupBot, "extension_sandbox": `{"seeded":true,"on":{"lark":false}}`} {
@@ -785,6 +782,15 @@ func TestGroupGrantFollowsOnlyVerifiedBot(t *testing.T) {
 			t.Fatal(err)
 		}
 		opt := outboundvoice.StandingBotOption(res.Options, p.Target, p.Target)
+		if !botport.InBuild() {
+			// This fixture only configures the optional host REST sender. Scope
+			// checks above still run, but an absent sender cannot dispatch.
+			if opt != nil || sent.Load() != 0 {
+				t.Fatal("an absent sender accepted a grant")
+			}
+			s.stop()
+			continue
+		}
 		if store.unverified {
 			if opt != nil {
 				t.Fatal("unverified installation offered a grant")

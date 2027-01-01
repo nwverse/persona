@@ -40,7 +40,7 @@ func ReadonlyUnderFullAccess(t *testing.T, setup WithNode) {
 		name, body, mode string
 		then, readonly   any
 	}{
-		{"ATS read-only", `"tab_name":"ATS · Check the project","capability":"readonly","permission_mode":"plan"`, proto.ModePlan, "default", true},
+		{"ATS read-only", `"tab_name":"ATS · Check the project","capability":"readonly","permission_mode":"plan"`, proto.ModePlan, "default", nil},
 		{"ATS writable", `"tab_name":"ATS · Fix the project","permission_mode":"acceptEdits"`, "acceptEdits", nil, nil},
 		{"full access plan", `"capability":"full","permission_mode":"plan"`, proto.ModePlan, proto.ModeBypass, nil},
 	} {

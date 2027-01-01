@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -64,7 +65,7 @@ func (n *Node) SaveStopCause(ctx context.Context, id string, cause proto.StopCau
 		!localFound || localCause != cause || localAt != at {
 		n.logf("session %s: stop_not_saved err=%v found=%t saved=%s@%d want=%s@%d local=%s@%d",
 			short(id), err, found, savedCause, savedAt, cause, at, localCause, localAt)
-		return refusal("stop_not_saved", "The stop state could not be saved. Nothing was started, stopped or closed; try again.", nil)
+		return sessionexec.Refusal("stop_not_saved", "The stop state could not be saved. Nothing was started, stopped or closed; try again.", nil)
 	}
 	return nil
 }
@@ -151,33 +152,33 @@ func (n *Node) noteGatewayStop(s *proto.Session) {
 func (n *Node) supervisorResumeAllowed(id, mode, launcher string) error {
 	cause := n.effectiveStopCause(id)
 	if !validID(id) || !cause.SupervisorMayResume() {
-		return refusal("resume_not_allowed", fmt.Sprintf("Supervisor resume is refused: stop cause is %s. Use the owner's Resume.", cause), nil)
+		return sessionexec.Refusal("resume_not_allowed", fmt.Sprintf("Supervisor resume is refused: stop cause is %s. Use the owner's Resume.", cause), nil)
 	}
 	if mode != "" || launcher != "" {
-		return refusal("resume_not_allowed", "Supervisor resume must keep the session's original launcher and permission mode.", nil)
+		return sessionexec.Refusal("resume_not_allowed", "Supervisor resume must keep the session's original launcher and permission mode.", nil)
 	}
 	if _, live := n.agent(id); live {
-		return refusal("resume_not_allowed", "The session is running again; refresh it before sending.", map[string]any{"retryable": true})
+		return sessionexec.Refusal("resume_not_allowed", "The session is running again; refresh it before sending.", map[string]any{"retryable": true})
 	}
 	if cause == proto.StopUnknown {
 		// A Codex thread archived in Codex itself was put away there, likely by the user: as an Agent archived in
 		// Persona (the hub's resumeAllowed), only a recorded non-user stop lets the assistant restore and resume it.
 		if home, _, ok := n.codexThread(id); ok && codexArchived(home, n.codexPath(id)) {
-			return refusal("resume_not_allowed", "Supervisor resume of an archived Codex session needs a recorded "+
+			return sessionexec.Refusal("resume_not_allowed", "Supervisor resume of an archived Codex session needs a recorded "+
 				"non-user stop; stop cause is unknown. Use the owner's Resume.", nil)
 		}
 	}
 	if cause == proto.StopUnknown && n.uncertainResumes.Settling(id, time.Now()) {
 		// An earlier start of it ended uncertain (a line typed into a shell, a stalled Agent, an unanswered call): it may
 		// still come up, and a second resume must not start it twice (#8214).
-		return refusal("resume_not_allowed", fmt.Sprintf("An earlier resume of the session may still be starting; "+
+		return sessionexec.Refusal("resume_not_allowed", fmt.Sprintf("An earlier resume of the session may still be starting; "+
 			"look again in %s, or check its terminal.", sessionexec.ResumeSettle), map[string]any{"retryable": true})
 	}
 	if cause == proto.StopUsageLimit || cause == proto.StopTransientError {
 		st, _ := n.state.Get(id)
 		pane, kept := n.reclaimer().KeptPane(id)
 		if !kept || st.Pane() != pane.PaneID {
-			return refusal("resume_not_allowed", "The original terminal was closed or changed; use the owner's Resume.", nil)
+			return sessionexec.Refusal("resume_not_allowed", "The original terminal was closed or changed; use the owner's Resume.", nil)
 		}
 	}
 	return nil
@@ -187,7 +188,7 @@ func (n *Node) supervisorResumeAllowed(id, mode, launcher string) error {
 // resume_failed: stopped by Persona's own step, which the assistant may try again, never unknown (#11441). Nothing
 // when the resume went (err nil) or the Agent runs after all.
 func (n *Node) noteResumeFailed(id string, err error) {
-	if err == nil || !sessionexec.StartFailedForSure(err) {
+	if err == nil || !taskworkspace.StartFailedForSure(err) {
 		return // an uncertain start may still bring it up: a second resume must not start it twice (unknown, #8214)
 	}
 	if _, live := n.agent(id); live {

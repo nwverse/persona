@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::ids_wire::{InteractionID, MachineID, SessionID};
-use crate::projection_input::{Record, Time};
+use crate::projection_input::{Record, Time, web_whitespace};
 use crate::state::AgentState;
 use document::Session;
 
@@ -148,11 +148,6 @@ struct Query<'a> {
     empty: bool,
 }
 
-// ECMAScript trim and /\s+/ include the byte-order mark but not NEXT LINE.
-fn web_whitespace(c: char) -> bool {
-    c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
-}
-
 impl<'a> Query<'a> {
     fn parse(raw: &'a str, now: Time) -> Self {
         let mut q = Self {
@@ -207,15 +202,7 @@ impl<'a> Query<'a> {
 // concatenated path keys, local collation, or the order the machines happened to report their rows.
 fn list_id(row: &Session) -> Result<String, &'static str> {
     let id = serde_json::to_string(&(&row.machine_id, &row.session_id)).map_err(|_| "invalid session key")?;
-    if !id.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {
-        return Ok(id);
-    }
-    Ok(id
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029"))
+    Ok(crate::projection_input::escape_json(id))
 }
 
 /// A rejected snapshot is distinct from a successful search with no hits (`[]`).

@@ -10,10 +10,15 @@ import { lazyOverlay } from "./LazyOverlay";
 import { PartBoundary } from "./LazyPart";
 import type * as Reply from "./chat/CardReplyNote";
 import type * as CollapsedModel from "./chat/CollapsedComposerModel";
+import type * as Compact from "./chat/CompactDivider";
+import type * as ContextGrp from "./chat/ContextGroup";
 import type * as Divider from "./chat/EngineSwitchDivider";
 import type * as Forward from "./chat/ForwardCard";
 import type * as ModelDivider from "./chat/ModelChangeDivider";
 import type * as Notice from "./chat/ItemsLoadErrorNotice";
+import type * as QuoteMod from "./chat/Quote";
+import type * as ReplyModelMod from "./chat/ReplyModel";
+import type * as SentMod from "./assistant/Sent";
 import type * as SideReq from "./chat/SideRequestLabel";
 import type * as Peer from "./chat/PeerMessages";
 import { ENGINE_DIVIDER_HEIGHT, MODEL_DIVIDER_HEIGHT } from "./chat/virtual/estimate";
@@ -72,6 +77,11 @@ const loadForward = () => import("./chat/ForwardCard");
 const LazyForwardBars = lazy<ComponentProps<typeof Forward.ForwardBars>>(() => import("./chat/ForwardCard").then((m) => m.ForwardBars));
 const LazyForwardBlock = lazyPage<ComponentProps<typeof Forward.ForwardBlock>>(() => loadForward().then((m) => m.ForwardBlock));
 const LazyForwardCards = lazyPage<ComponentProps<typeof Forward.ForwardCards>>(() => loadForward().then((m) => m.ForwardCards));
+const LazyContextGroup = lazyPage<ComponentProps<typeof ContextGrp.ContextGroup>>(() => import("./chat/ContextGroup").then((m) => m.ContextGroup));
+const LazyQuoteStack = lazyPage<ComponentProps<typeof QuoteMod.QuoteStack>>(() => import("./chat/Quote").then((m) => m.QuoteStack));
+const LazyReplyModelLabel = lazyPage<ComponentProps<typeof ReplyModelMod.ReplyModelLabel>>(() => import("./chat/ReplyModel").then((m) => m.ReplyModelLabel));
+const LazySentLine = lazyPage<ComponentProps<typeof SentMod.SentLine>>(() => import("./assistant/Sent").then((m) => m.SentLine));
+const LazyCompactDivider = lazyPage<ComponentProps<typeof Compact.CompactDivider>>(() => import("./chat/CompactDivider").then((m) => m.CompactDivider));
 
 /** The line where a conversation moved to another engine (chat/EngineSwitchDivider.tsx). A chat opened before its chunk is
  *  in keeps the line's height for it, so nothing moves when it comes. */
@@ -127,6 +137,31 @@ export function ForwardCards(props: ComponentProps<typeof LazyForwardCards>) {
   return <AfterPaintBoundary><LazyForwardCards {...props} /></AfterPaintBoundary>;
 }
 
+/** Folded context-group row under a bubble (chat/ContextGroup.tsx), prefetched after the first paint. */
+export function ContextGroup(props: ComponentProps<typeof LazyContextGroup>) {
+  return <AfterPaintBoundary><LazyContextGroup {...props} /></AfterPaintBoundary>;
+}
+
+/** Sent quote stack at the top of a user bubble (chat/Quote.tsx), prefetched after the first paint. */
+export function QuoteStack(props: ComponentProps<typeof LazyQuoteStack>) {
+  return <AfterPaintBoundary><LazyQuoteStack {...props} /></AfterPaintBoundary>;
+}
+
+/** Reply model label / mismatch notice under an assistant reply (chat/ReplyModel.tsx), prefetched after the first paint. */
+export function ReplyModelLabel(props: ComponentProps<typeof LazyReplyModelLabel>) {
+  return <AfterPaintBoundary><LazyReplyModelLabel {...props} /></AfterPaintBoundary>;
+}
+
+/** Folded Persona-to-agent routed line in Assistant chats (assistant/Sent.tsx), prefetched after the first paint. */
+export function SentLine(props: ComponentProps<typeof LazySentLine>) {
+  return <AfterPaintBoundary><LazySentLine {...props} /></AfterPaintBoundary>;
+}
+
+/** Compaction hairline divider (chat/CompactDivider.tsx), prefetched after the first paint. */
+export function CompactDivider(props: ComponentProps<typeof LazyCompactDivider>) {
+  return <AfterPaintBoundary><LazyCompactDivider {...props} /></AfterPaintBoundary>;
+}
+
 /** Pinned above the chat scroller when the newest page of messages fails or is slow (chat/ItemsLoadErrorNotice.tsx). */
 export function ItemsLoadErrorNotice(props: NoticeProps) {
   // drawn in its place, as the notice itself does (#35788): ChatView's own lazy part, outside this chunk and its boundary
@@ -159,7 +194,7 @@ const botBlocked = { preload: () => import("../lib/bot-blocked") };
  *  asks for with Data Saver on too: they are drawn when the network or the server is failing, when their own fetch
  *  would likely fail as well. And what closes the chats of a blocked bot, which is no convenience to save. */
 export function preloadAfterPaint(only?: "notice"): Promise<unknown> {
-  const parts = only === "notice" ? [LazyNotice, LazyHint, botBlocked] : [SplitDropZones, LazyNotice, LazyHint, NavHistoryMenu, LazyNavHistoryTooltip, LazyEngineSwitchDivider, LazyModelChangeDivider, LazyCardReplyNote, LazySideRequestFrame, LazyCollapsedComposerModel, LazyPeerMessage, LazyLoopTick, LazyForwardBars, LazyForwardBlock, LazyForwardCards, { preload: turnErrorHelp.load }, botBlocked];
+  const parts = only === "notice" ? [LazyNotice, LazyHint, botBlocked] : [SplitDropZones, LazyNotice, LazyHint, LazyContextGroup, LazyQuoteStack, LazyReplyModelLabel, LazySentLine, LazyCompactDivider, NavHistoryMenu, LazyNavHistoryTooltip, LazyEngineSwitchDivider, LazyModelChangeDivider, LazyCardReplyNote, LazySideRequestFrame, LazyCollapsedComposerModel, LazyPeerMessage, LazyLoopTick, LazyForwardBars, LazyForwardBlock, LazyForwardCards, { preload: turnErrorHelp.load }, botBlocked];
   const all = Promise.all(parts.map((part) => part.preload()));
   all.catch(() => window.addEventListener("online", () => void preloadAfterPaint(only).catch(() => {}), { once: true }));
   return all;

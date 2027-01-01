@@ -55,7 +55,7 @@ func TestShareTrustedRelayAndAnonymousCenterDispatch(t *testing.T) {
 	}
 	const machine = "synthetic-relay-machine"
 	h.cfg.Machines = []MachineConfig{{ID: machine, Kind: "local"}}
-	h.byID[machine] = &Machine{cfg: MachineConfig{ID: machine}}
+	h.reg().PutMachine(machine, &Machine{cfg: MachineConfig{ID: machine}})
 	route, err := store.ShareRouting(ctx, issuer, machine, devicesOwner)
 	if err != nil {
 		t.Fatal(err)
@@ -287,9 +287,9 @@ func shareCreationHTTPReceiptIntegration(t *testing.T, mode string) {
 	h.cfg.Machines = []MachineConfig{{ID: machine, Kind: "local"}}
 	if mode == "kept-matching" {
 		h.cfg.Machines = nil
-		h.devices.kept = map[string]string{machine: devicesOwner}
+		h.restoreKeepers(map[string]string{machine: devicesOwner})
 	}
-	h.byID[machine] = &Machine{cfg: MachineConfig{ID: machine}, hub: h}
+	h.reg().PutMachine(machine, &Machine{cfg: MachineConfig{ID: machine}, hub: h})
 	route, err := store.ShareRouting(ctx, issuer, machine, devicesOwner)
 	if err != nil {
 		t.Fatal("routing failed")
@@ -343,7 +343,7 @@ func shareCreationHTTPReceiptIntegration(t *testing.T, mode string) {
 	if mode == "kept-matching" {
 		// The isolated node fixture supplies its own machine entry; authority must
 		// come from the real hub handover, not a manually injected matching map.
-		managerCfg.ShareAuthorities = h.devicesConfigFor(devicesOwner).ShareAuthorities
+		managerCfg.ShareAuthorities = h.reg().ConfigForManager(devicesOwner).ShareAuthorities
 	}
 	d.Configure(managerCfg)
 	done := make(chan struct{})

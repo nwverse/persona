@@ -458,3 +458,53 @@ func TestClipOverCardTextMatchesHostBound(t *testing.T) {
 		}
 	})
 }
+
+// A policy refresh and the reverse message index both consume revisions from
+// the same collection. Neither may invalidate the next write to our receipt.
+func TestRapidReceiptRevisionsAcrossWrites(t *testing.T) {
+	ctx := t.Context()
+	rapid.Check(t, func(rt *rapid.T) {
+		records := newFakeRecords()
+		service := &Service{cfg: config{records: records}}
+		key := receiptKeyOf("answer")
+		doc := &receiptDoc{Ref: "answer", CardText: "Question"}
+		for _, state := range []string{segPending, segSending, segSent} {
+			n := rapid.IntRange(0, 8).Draw(rt, state)
+			for i := range n {
+				records.seed(receiptCollection, "bot/policy", []byte(fmt.Sprint(i)))
+			}
+			doc.State = state
+			index := ""
+			if state == segSent {
+				index = "message"
+			}
+			stale := *doc
+			if err := service.saveReceipt(ctx, key, doc, index); err != nil {
+				rt.Fatal(err)
+			}
+			if err := service.saveReceipt(ctx, key, &stale, ""); err == nil {
+				rt.Fatal("an old receipt overwrote a newer write")
+			}
+			if rapid.Bool().Draw(rt, "repeat") {
+				before := doc.revision
+				if err := service.saveReceipt(ctx, key, doc, ""); err != nil || before != doc.revision {
+					rt.Fatalf("idempotent write advanced the receipt: %v", err)
+				}
+			}
+			if rapid.Bool().Draw(rt, "restart") {
+				restored, found, err := service.loadReceipt(ctx, key)
+				if err != nil || !found || restored.revision != doc.revision {
+					rt.Fatalf("receipt changed across reload: %v", err)
+				}
+				doc = restored
+			}
+		}
+		doc.CardText = ""
+		if err := service.saveReceipt(ctx, key, doc, ""); err != nil {
+			rt.Fatal(err)
+		}
+		if ref, err := service.receiptForMessage(ctx, "message"); err != nil || ref != key {
+			rt.Fatalf("index missing: %v", err)
+		}
+	})
+}

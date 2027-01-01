@@ -1,5 +1,12 @@
 # Lessons: Android
 
+## Compare the local snapshot, not the manager overlay (#52366)
+
+`Session` can fill an absent state from `status`. After decoding, an idle row with pending interactions
+cannot tell a triage replay whether the hub supplied that state. Likewise `Supervision` does not retain
+`parked` hold details. A shadow must report unsupported inputs separately from native failures and matches.
+Observe local entries before applying the manager tray. Test both the real Kotlin readers and the JNI bridge.
+
 ## An open chat can be folded under another one (#50240)
 
 A bot's old main chat and its closed chats become side sessions of the new main chat. `rememberChildSessionHome` reads the
@@ -1304,6 +1311,12 @@ Warnings that arrive while another operation's sheet is up are not shown, but th
 warnings separate from the lines actually acknowledged with OK, and queue a notice per operation. Present the next one only
 after the current OK and while no newer operation is running. Test early success on first start and retry, historical
 success/failure/cancellation followed by old running packets, and two successful operations whose late warnings overlap.
+
+## Compare before resolving old-hub views (#52150)
+
+By the time the shell sees a session, `withAgentViews` has already filled missing views. Rejecting every viewed
+row there skips even old hubs. Stripping every view instead compares a different contract. Capture the original
+and resolved lists together at `agentViewedSessions`, and count skips separately from matches and mismatches.
 
 ## Shadow comparisons require equivalent contracts (#7448)
 

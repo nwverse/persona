@@ -242,7 +242,7 @@ func TestRewindWaitsForALateRestoredPrompt(t *testing.T) {
 			if f != nil {
 				followUp = c.prompt
 			}
-			if err := n.sendText(context.Background(), "w1:p1", followUp); err != nil {
+			if err := n.paneIO().SendText(context.Background(), "w1:p1", followUp); err != nil {
 				t.Fatal(err)
 			}
 			if sim.box != followUp {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -556,10 +557,9 @@ func BenchmarkListAssistantChecks(b *testing.B) {
 		recordtest.Put(n.state, id, recordtest.Row{Cwd: room, Launcher: agyAgent})
 		fixture[i] = proto.Session{SessionID: id, Cwd: room, Agent: agyAgent, SourceKind: proto.SourceRuntime, Status: proto.StatusDone, UpdatedAt: now}
 	}
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	readyAs(h, agyRuntimeID, "")
-	n.runtimes.setSessions(h, fixture[:runtimeCount])
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(b, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
+	n.runtimes.SetSessions(h, fixture[:runtimeCount])
 	for i := range stoppedCount {
 		id := fmt.Sprintf("22222222-2222-4222-8222-%012d", i)
 		cwd := filepath.Join(home, fmt.Sprintf("project-%d", i%5))

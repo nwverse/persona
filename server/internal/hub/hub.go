@@ -28,6 +28,9 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/codexinventory"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
+	"github.com/nwverse/persona/server/internal/hub/machineremove"
 	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/push"
@@ -64,12 +67,9 @@ type Hub struct {
 	linkPing      [2]time.Duration     // tests: heartbeat interval and timeout of new links
 	listedWait    time.Duration        // tests: how long a started session is awaited in the list (0: listedWaitMax)
 	bus           busState             // the services' connections and the roster (bus.go)
-	// extProofs are the managers' proofs' nonces seen lately, extRoster the roster's answers lately about managers off
-	// the bus that proofs name (extensions_proof.go).
-	extProofs proofNonces
-	extRoster rosterSeen
-	// extLost are when this hub started and when managers' bus connections ended here lately (extensions_proof.go).
-	extLost busLosses
+	extProofs     httpauth.ExtensionProofs
+	proofNow      func() time.Time
+
 	// clarificationProofs are short-lived, one-time full-device web question proofs.
 	clarificationProofs hubClarificationProofBook
 	// tests: replaces os.Hostname
@@ -95,8 +95,6 @@ type Hub struct {
 	assistantProfileSave assistantProfileSaveState
 	logger               *log.Logger
 	traffic              trafficLog // privacy-safe minute counters, flushed to the journal
-	machines             []*Machine
-	byID                 map[string]*Machine
 	// fs.watch: generation fences stale node writes, and forced replays survive machine-ID recreation.
 	fsWatchGenMu         sync.Mutex
 	fsWatchGen           map[string]uint64
@@ -111,12 +109,14 @@ type Hub struct {
 
 	terms terminals  // the terminal tab's live streams (terminal.go)
 	fulls fullRelays // the web's full herdr views (herdrclient.go)
-
-	devices      devicesState     // the manager's machines as it reports them (devices_link.go)
-	backfillGate readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
-	trust        machineTrust     // the computers waiting to be confirmed (machine_trust.go)
-	// machineAdd: one computer is added for a pairing code at a time (machines_add.go), so two get different ids.
-	machineAdd sync.Mutex
+	trust struct {
+		trust.State
+		revocations machineremove.RevokeBook
+	}
+	registryOnce    sync.Once
+	nodeRequests    nodeRequestState
+	machineRegistry *registry.Service[*Machine, *busConn]
+	sourceMoves     federation.SourceMoves
 	// linkSwitch: the switches of ssh computers to Persona Link under way (link_switch.go).
 	linkSwitch linkSwitches
 
@@ -136,8 +136,6 @@ type Hub struct {
 	// handoffRecorded: the refused approvals of hand-off cards recorded lately (secret_handoff.go).
 	handoffRecorded handoffRecorded
 
-	// machineEventsMu keeps machine-list snapshots in the order they are queued.
-	machineEventsMu sync.Mutex
 	// sessionsSent: each machine's last session list sent to the apps, as encoded (broadcastSessions).
 	sessionsMu   sync.Mutex
 	sessionsSent map[string][]sentSession
@@ -204,7 +202,6 @@ type Hub struct {
 	assistant assistantState
 	owners    ownerCache    // the default manager, kept a moment (ownership.go)
 	others    managerStates // the other managers' (manager_state.go)
-	moving    moves         // who carries what changing (ownership_moves.go)
 	// userLocale: the user's language, an i18n.Lang; langs: each device's language that decides it (locale.go)
 	userLocale atomic.Value
 	langs      userLangs
@@ -232,7 +229,6 @@ type Hub struct {
 	tunnel      federation.TunnelState // raw-TLS Persona Link tunnels over the mesh (peer_tunnel.go)
 	peerFed     *federation.Peer       // converged peer dial/link/pair/tunnel/auth core (hub/federation)
 	peerFedOnce sync.Once              // guards one-time federation component construction
-	fleet       fleet                  // guards machines and byID (machines.go)
 	// historyReads are the history rows an extension's or scoped token was given lately, which it may read though
 	// the live list does not have them (sessions_history.go).
 	historyReads sessioncache.HistoryReads
@@ -349,16 +345,16 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h := &Hub{
 		deployCtx: ctx,
 		shutdown:  budget, cfg: cfg, version: b.Version, build: b, logger: slot.Logger(),
-		byID: map[string]*Machine{}, clients: map[*client]struct{}{},
-		slot: slot,
+		clients: map[*client]struct{}{},
+		slot:    slot,
 	}
 	defer func() { h.flushTraffic(time.Now(), true) }()
 	h.bus.stats = newBusStats(h.logf)
 	if h.bus.stats != nil {
 		defer h.bus.stats.flush(true)
 	}
-	h.extLost.started = time.Now() // managers' extensions may call before their managers are back (extensions_proof.go)
-	h.teeErrors()                  // the log's error lines become reports while an extension takes them (error_reports.go)
+	h.extProofs.Start(time.Now()) // managers' extensions may call before their managers are back (extensions_proof.go)
+	h.teeErrors()                 // the log's error lines become reports while an extension takes them (error_reports.go)
 	defer telemetry.Start("persona-hub", b.Version, cfg.Telemetry, h.telemetryNames, h.logf).Stop()
 	h.builtinLooks = builtinPersonaFS()
 	h.live = newLiveActivities(h)
@@ -402,13 +398,13 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	}()
 	h.store = database
 	h.loadDRStartup(ctx) // fail-closed DR quarantine & instance ID before writers, phone queue, pushes, mesh, or assistant start
-	if err := h.loadMachineRevocations(ctx); err != nil {
+	if err := h.machineRevocations().Load(ctx); err != nil {
 		return fmt.Errorf("load machine revocations: %w", err)
 	}
 	if err := h.validateDevicesOwner(ctx); err != nil {
 		return err
 	}
-	if err := h.validateFixedManager(ctx, "ui_placements_owner", h.cfg.UIPlacementsOwner); err != nil {
+	if err := h.managerDirectory().ValidateFixed(ctx, "ui_placements_owner", h.cfg.UIPlacementsOwner); err != nil {
 		return err
 	}
 	h.startHelloWriters()
@@ -446,10 +442,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	go h.artifactOwner().MaintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
 	// restart (what it handed over), before the assistant's process starts and takes that hand-over.
-	h.loadMachineTrust(ctx)          // before the manager connects them and the assistant asks (machine_trust.go)
+	h.machineTrust().Load(ctx)       // before the manager connects them and the assistant asks (machine_trust.go)
 	h.sharing().LoadSharingSite(ctx) // in the manager's first hand-over (sharing_site.go)
 	h.startDevices(ctx)
-	go h.machineTrustLoop(ctx)
+	go h.machineTrust().Run(ctx, h.expiryPermit, h.retryMachineAssignments)
 	h.initMesh(ctx) // before the manager connects: a member leaves its computers to the center (mesh_group.go)
 	go h.terminalKeepalive(ctx)
 	go h.fullKeepalive(ctx)
@@ -475,7 +471,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		h.upd.start(ctx)
 	}
 	go func() { // the admin UI's first-run setup code, while it has no password (httpauth/admin_setupcode.go)
-		if store, ok := h.adminDB(); ok {
+		if store, ok := h.store.(httpauth.AdminStore); ok && h.store != nil {
 			h.adminCore().Startup(ctx, store)
 		}
 	}()
@@ -530,9 +526,7 @@ func (h *Hub) broadcastMachines() {
 	if h.pruneSessionListMachines() {
 		h.broadcastSessionListNotice()
 	}
-	h.machineEventsMu.Lock()
-	h.broadcast(proto.NewMachinesEvent(h.machineList()))
-	h.machineEventsMu.Unlock()
+	h.reg().PublishMachines(h)
 	h.peerComponent().MeshTouch() // a member's record says which of its computers the center can reach through it
 	h.assistantUpdated()
 	h.devicesChanged()
@@ -544,7 +538,7 @@ func (h *Hub) sessionsChanged(m *Machine) {
 }
 
 func (h *Hub) machineName(id string) string {
-	if m := h.localMachine(id); m != nil {
+	if m := h.reg().MachineByID(id); m != nil {
 		return m.name()
 	}
 	return id

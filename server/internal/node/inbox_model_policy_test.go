@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -701,7 +702,7 @@ func TestLegacyManagerSendRequiresExplicitOriginDecision(t *testing.T) {
 				maps.Copy(params, tc.params)
 				_, err := nodeCallWithoutAttestation(t, f.n, method, params)
 				if !tc.wantStart {
-					if !errors.Is(err, errAssistantOriginUnknown) || rpcCode(err) != "assistant_start_failed" ||
+					if !errors.Is(err, errAssistantOriginUnknown) || runtimeextras.RPCCode(err) != "assistant_start_failed" ||
 						refusalData(t, err) != `{"delivered":"none","reason":"origin_attestation_unavailable"}` {
 						t.Fatalf("legacy send did not return the origin refusal: %+v", err)
 					}
@@ -803,8 +804,8 @@ func TestAutonomousRetriesRequireKnownOrigin(t *testing.T) {
 				f.n.stopAssistantOf(p)
 				f.n.runAssistantRecovery(p, attempt)
 			} else {
-				_ = os.WriteFile(f.n.transcriptPath(id), []byte(`{"type":"assistant","uuid":"a1","message":{"id":"msg_a1","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":1700000,"output_tokens":25}}}`+"\n"), 0o600)
-				nodeassistant.CheckTurnUsage(p, f.n.transcriptPath(id), f.n.recoveries().SendsAgain(id), &f.n.usageRetried, f.n.cacheWarmPool(), f.n.turnUsageActions(), f.n.logger.Printf)
+				_ = os.WriteFile(f.n.TranscriptPath(id), []byte(`{"type":"assistant","uuid":"a1","message":{"id":"msg_a1","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":1700000,"output_tokens":25}}}`+"\n"), 0o600)
+				nodeassistant.CheckTurnUsage(p, f.n.TranscriptPath(id), f.n.recoveries().SendsAgain(id), &f.n.usageRetried, f.n.cacheWarmPool(), f.n.turnUsageActions(), f.n.logger.Printf)
 			}
 			if !strings.Contains(f.log.String(), errAssistantOriginUnknown.Error()) || f.proc(id) != nil || f.file("cli-argv") != "" {
 				t.Fatalf("unattested %s restarted ordinary tools: argv=%q log=%s", name, f.file("cli-argv"), f.log.String())
@@ -1085,7 +1086,7 @@ func TestInboxLarkOutboundDeniedOrdinaryBypassPreserved(t *testing.T) {
 			n.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: sid, Agent: "claude", Origin: tc.origin}))
 			n.mu.Unlock()
 			n.writeModes(sid, "", proto.ModeBypass, "", false, false)
-			decision, reason, err := n.larkCheck(context.Background(), sid, t.TempDir(), tc.command,
+			decision, reason, err := n.commandGate().Check(context.Background(), sid, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: sid, Cwd: t.TempDir(), ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil || decision != tc.want {
 				t.Fatalf("decision=%q reason=%q err=%v, want %q", decision, reason, err, tc.want)

@@ -46,7 +46,8 @@ it("cuts a long followed chat at the next push when the rule for it is still to 
   expect(shown.items).toHaveLength(142);
   await act(async () => {
     await vi.dynamicImportSettled();
-    await Promise.resolve();
+    await import("./carry-over"); // loaded beside the rule, which is only used once both are here
+    await vi.dynamicImportSettled();
   });
   expect(loads).toBe(1);
   push([row("next", 4)], 3, 4);

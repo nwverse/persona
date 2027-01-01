@@ -91,7 +91,7 @@ func revocationNode(t *testing.T, h *Hub, hubEvents ...func(string, json.RawMess
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "Test computer"})
 	m.peer, m.online, m.streams = hubSide, true, hubMux
 	m.sessions = []proto.Session{{SessionID: "s1", Ports: []proto.Port{{Port: 5173}}}}
-	h.byID[m.cfg.ID] = m
+	h.reg().PutMachine(m.cfg.ID, m)
 	h.ext.report.Store(&extwire.Report{Machines: map[string]extwire.MachineExtras{"m1": {ScreenPort: true}}, ScreenKeepAwake: true})
 	return hubMux, nodeMux, opened
 }
@@ -256,7 +256,7 @@ func TestMachineRelayRevokedAfterAuthentication(t *testing.T) {
 			api := previewTestMux(h)
 			h.portRoutes(api)
 			authed, release, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			srv := httptest.NewServer(h.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(h.requestAuth().Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(ended)
 				close(authed)
 				select {

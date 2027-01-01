@@ -330,7 +330,7 @@ func TestPreviewInputBridgeControlEventsAndUnknownTab(t *testing.T) {
 	}
 	for _, ev := range []nodeproto.PreviewInputEvent{
 		{Kind: "heartbeat", Seq: 4},
-		{Kind: "degrade", Reason: nodeproto.PreviewRTCFallbackError, Detail: "viewer chose cdp"},
+		{Kind: "degrade", Reason: nodeproto.PreviewRTCDegradeError, Detail: "viewer chose cdp"},
 	} {
 		if err := bridge.DeliverPreviewInput("s1", "tab-1", ev); err != nil {
 			t.Fatalf("DeliverPreviewInput(%q): %v", ev.Kind, err)
@@ -375,7 +375,7 @@ func TestPreviewTabNormalizationUsesSignalingContract(t *testing.T) {
 		t.Fatalf("default tab = %q/%v, want %q", got, err, defaultPreviewTabID)
 	}
 	for _, valid := range []string{"tab-1", "A_b.c:d", strings.Repeat("a", nodeproto.PreviewRTCBindingMaxBytes)} {
-		if got, err := normalizePreviewTab(valid); err != nil || got != valid {
+		if got, err := normalizePreviewTab(valid); err != nil || string(got) != valid {
 			t.Fatalf("valid tab %q = %q/%v", valid, got, err)
 		}
 	}
@@ -446,7 +446,7 @@ func TestPreviewOpenRejectsInvalidTabsBeforeLaunch(t *testing.T) {
 				t.Fatalf("local bridge registered %d tabs, want 0", len(local.bridge.tabs))
 			}
 			localTab, _, _ := newBridgeTab(t, false, false)
-			if _, err := local.bindPreviewTab("s1", tc.tab, localTab); err == nil || err.Error() != "preview.open: invalid tab" {
+			if _, err := local.bindPreviewTab("s1", nodeproto.PreviewTabID(tc.tab), localTab); err == nil || err.Error() != "preview.open: invalid tab" {
 				t.Fatalf("bindPreviewTab invalid tab = %v", err)
 			}
 			if localTab.bridge != nil || localTab.tabID != "" || len(local.bridge.tabs) != 0 {

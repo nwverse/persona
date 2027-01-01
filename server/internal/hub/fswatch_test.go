@@ -214,7 +214,7 @@ func TestFsWatchByAbsorbedAliasReachesTheNodeAndRoutesChanges(t *testing.T) {
 		}
 		return map[string]any{"ok": true}, nil
 	})
-	h.devices.absorbed = map[string]string{"alias": "canonical"}
+	h.reg().SetAbsorbed(map[string]string{"alias": "canonical"})
 	c := fsClient(h, roleFull)
 	say(h, c, map[string]any{"type": "fs_watch", "machine_id": "alias", "cwd": "/w", "paths": []string{"/w"}, "git": true})
 
@@ -255,7 +255,7 @@ func TestFsWatchByAbsorbedAliasReachesTheNodeAndRoutesChanges(t *testing.T) {
 	if len(last.Dirs) != 0 || len(last.Git) != 0 {
 		t.Fatalf("after closing by the alias the node was told %+v", last)
 	}
-	waitFSWatchIdle(t, h.localMachine("canonical"))
+	waitFSWatchIdle(t, h.reg().MachineByID("canonical"))
 }
 
 // One page that watches a folder by both the absorbed id and the computer's own one (a terminal route opened by the
@@ -275,7 +275,7 @@ func TestFsWatchByBothIDsOfOneComputerKeepsEach(t *testing.T) {
 		}
 		return map[string]any{"ok": true}, nil
 	})
-	h.devices.absorbed = map[string]string{"alias": "canonical"}
+	h.reg().SetAbsorbed(map[string]string{"alias": "canonical"})
 	c := fsClient(h, roleFull)
 	say(h, c, map[string]any{"type": "fs_watch", "machine_id": "canonical", "cwd": "/w", "paths": []string{"/w"}})
 	say(h, c, map[string]any{"type": "fs_watch", "machine_id": "alias", "cwd": "/w", "paths": []string{"/w/a"}})
@@ -316,7 +316,7 @@ func TestFsWatchByBothIDsOfOneComputerKeepsEach(t *testing.T) {
 	if m == nil || m["machine_id"] != "canonical" || !reflect.DeepEqual(m["dirs"], []any{"/w"}) {
 		t.Fatalf("after the alias panel closed the browser was sent %+v", m)
 	}
-	waitFSWatchIdle(t, h.localMachine("canonical"))
+	waitFSWatchIdle(t, h.reg().MachineByID("canonical"))
 }
 
 // fs.changed reaches only the browsers whose folders it touches, and says which.
@@ -328,7 +328,7 @@ func TestFsChangedRoutesToTheBrowsersThatHaveItOpen(t *testing.T) {
 	say(h, b, map[string]any{"type": "fs_watch", "machine_id": "m1", "cwd": "/other", "paths": []string{"/other"}})
 	say(h, c, map[string]any{"type": "fs_watch", "machine_id": "m1", "cwd": "/w", "paths": []string{"/w/doc"}})
 
-	h.byID["m1"].onEvent("fs.changed", json.RawMessage(`{"dirs":["/w/src"],"git":["/w"]}`))
+	h.reg().MachineByID("m1").onEvent("fs.changed", json.RawMessage(`{"dirs":["/w/src"],"git":["/w"]}`))
 
 	m := nextFsChanged(a)
 	if m == nil || m["type"] != "fs_changed" || m["machine_id"] != "m1" || m["cwd"] != "/w" || m["git"] != true ||

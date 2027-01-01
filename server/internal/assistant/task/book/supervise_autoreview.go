@@ -63,8 +63,10 @@ func (a *AutoReview) ViewInput(todoID string, now time.Time) assistantwire.AutoR
 	}
 }
 
-// StoredAutoReview adds the internal source session to the existing ledger JSON.
-type StoredAutoReview struct {
-	AutoReview
-	WorkerSessionID string `json:"worker_session_id,omitempty"`
+// Keep the original flat auto-review fields in the ledger JSON. A manual-only
+// document must decode without inventing an automatic review.
+type storedReviews struct {
+	*AutoReview
+	ReviewSlots     []ManualReviewSlot `json:"review_slots,omitempty"`
+	WorkerSessionID string             `json:"worker_session_id,omitempty"`
 }

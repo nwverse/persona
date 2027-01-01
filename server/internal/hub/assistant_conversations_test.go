@@ -388,10 +388,9 @@ func TestCrossMachineAssistantConversationsDeduped(t *testing.T) {
 	h, n := conversationsHub(t)
 	remote := newMachine(h, MachineConfig{ID: "remote-old", Name: "OldBox", Kind: "link"})
 	remote.info.Home = "/home/me"
-	h.fleet.mu.Lock()
-	h.machines = append(h.machines, remote)
-	h.byID["remote-old"] = remote
-	h.fleet.mu.Unlock()
+
+	h.reg().AddRosterMachine("remote-old", remote)
+
 	// The former host is an older node: its assistant lives under the former state directory.
 	legacyDir := "/home/me/" + compat.StateDir + "/assistant"
 	now := time.Now().UTC()

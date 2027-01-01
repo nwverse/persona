@@ -34,10 +34,8 @@ import { CardConversation, CardItem } from "../../ui/AssistantCard";
 import { cardReply } from "../../lib/card-reply";
 import { CardReplyPlaces } from "../../lib/card-reply-place";
 import { InjectedHint, MergedBubble } from "../shell/chat/Messages";
-import { ReplyModelLabel } from "./ReplyModel";
 import type { ReplyModel } from "../../lib/model-change";
-import { CardReplyNote, EngineSwitchDivider, ForwardBlock, ForwardCards, LoopTick, ModelChangeDivider, PeerMessage, SideRequestFrame } from "../after-paint";
-import { ContextGroup } from "./ContextGroup";
+import { CardReplyNote, ContextGroup, EngineSwitchDivider, ForwardBlock, ForwardCards, LoopTick, ModelChangeDivider, PeerMessage, QuoteStack, ReplyModelLabel, SideRequestFrame } from "../after-paint";
 import type { InlineBubbleContent } from "./InlineUserBubble";
 import type { LatestPlan } from "./latest-plan";
 import { AttachedPhotos } from "./LazyPhotos";
@@ -51,7 +49,6 @@ import { skillEditText } from "../../lib/skill-mentions";
 import { contextXML } from "../../lib/context-xml";
 import type { ContextRef } from "../../lib/links";
 import { useIsLatestMessage } from "./latest-message-time";
-import { QuoteStack } from "./Quote";
 import { PathTextOnDemand } from "../../ui/PathTextOnDemand";
 import { MessagePictures } from "./LazyPhotos";
 import { useFoldScroll } from "./fold-scroll";
@@ -291,7 +288,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
         {editNode ?? ((displayText || forwards.length > 0) && (
           <MessageActions text={displayText} loadFull={loadFullText} editText={displayTrailer
             ? `${displayContexts.map((c) => contextXML({ ...c, kind: c.kind as ContextRef["kind"], title: c.title ?? "", url: c.url ?? "" })).join("\n")}\n\n${displayText}${displayTrailer}`
-            : skillEditText(displayContexts, displayText)} isUser ts={msg.ts} side messageId={onDelete ? undefined : msg.id} userMessage={onDelete ? undefined : msg} onDelete={onDelete}
+            : skillEditText(displayContexts, displayText)} isUser ts={msg.ts} side messageId={onDelete ? undefined : msg.id} userMessage={msg} onDelete={onDelete}
             starSource={!onDelete && !sendState ? { mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput } : undefined}
             pinSource={!onDelete && confirmed && mid && sid && msg.id ? { mid, sid, id: msg.id, lineId, role: "user", ts: msg.ts, generation: msg.rawInput?.[0]?.input_generation } : undefined}
             images={msg.images} photos={msg.photos} disabled={Boolean(local)} className="max-w-full">

@@ -115,16 +115,17 @@ func (b *RuntimeCompactions[H]) Begin(ctx context.Context, host H, id string, ro
 	return compaction, nil
 }
 
-func (b *RuntimeCompactions[H]) Checkpoint(host H, id string) {
+func (b *RuntimeCompactions[H]) Checkpoint(host H, id, generation string) bool {
 	c := b.Active(id)
-	if c == nil || b.entries[id].host != host || c.checkpoint == nil {
-		return
+	if c == nil || c.generation != generation || b.entries[id].host != host || c.checkpoint == nil {
+		return false
 	}
 	select {
 	case <-c.checkpoint:
 	default:
 		close(c.checkpoint)
 	}
+	return true
 }
 
 func (b *RuntimeCompactions[H]) Notify(host H, id, failure, generation string, checkpoint bool) bool {

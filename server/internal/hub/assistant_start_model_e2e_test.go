@@ -27,8 +27,7 @@ func TestAssistantStartModelPersistsAcrossFollowUpsAndRefusesRemovedModel(t *tes
 	h := newTestHub(t)
 	h.store = &batchAssistantStore{assistantStore: &assistantStore{memStore: newMemStore(), cfg: assistant.Settings{MachineID: "box"}}}
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Work Box"})
-	h.byID["box"] = m
-	h.machines = append(h.machines, m)
+	h.reg().AddRosterMachine("box", m)
 
 	var (
 		mu       sync.Mutex
@@ -381,8 +380,7 @@ done
 	h := newTestHub(t)
 	h.store = &batchAssistantStore{assistantStore: &assistantStore{memStore: newMemStore(), cfg: assistant.Settings{MachineID: "box"}}}
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Work Box"})
-	h.byID["box"] = m
-	h.machines = append(h.machines, m)
+	h.reg().AddRosterMachine("box", m)
 
 	h2nR, h2nW := io.Pipe()
 	n2hR, n2hW := io.Pipe()
@@ -616,8 +614,7 @@ func TestUnpickedMainAndTaskKeepFollowingAssistantSetting(t *testing.T) {
 	h := newTestHub(t)
 	h.store = &assistantStore{memStore: newMemStore(), cfg: assistant.Settings{MachineID: "box", Launcher: "ccc", Main: "main-1"}}
 	m := newMachine(h, MachineConfig{ID: "box", Name: "box"})
-	h.byID["box"] = m
-	h.machines = append(h.machines, m)
+	h.reg().AddRosterMachine("box", m)
 
 	var mu sync.Mutex
 	var got map[string]any

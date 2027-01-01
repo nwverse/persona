@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
+	"github.com/nwverse/persona/server/internal/assistant/task/manualreview"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
@@ -130,7 +131,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 	if err != nil {
 		return nil, err
 	}
-	ctx = s.withVisitorOrigin(ctx, p.Conversation)
+	ctx = rolepipeline.WithStart(s.withVisitorOrigin(ctx, p.Conversation))
 	resume := ownerStarts(ctx) && automatic == nil && len(opts.permissions) > 0 && hasDeferredPermissions(p)
 	if !resume && ownerStarts(ctx) && (p.State == planStarted || p.State == planDismissed && p.Resolution == planResolutionCovered) {
 		return p, nil
@@ -194,6 +195,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 		}
 	}
+	if _, err := s.enforceReviewParentGate(ctx, p.Conversation, p.Tasks, true, map[string]rolePolicyLookup{}); err != nil {
+		return nil, planInvalid{err}
+	}
 	if settled, settledPlan, ovErr := s.resolvePlanStartOverlaps(ctx, p, from, retryVersion, opts); ovErr != nil {
 		return nil, ovErr
 	} else if settled {
@@ -225,7 +229,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			task.Readonly = task.Readonly || strings.TrimSpace(task.Permission) == "plan"
 			task.preservePermission = task.preservePermission || task.Readonly || strings.TrimSpace(task.Permission) != ""
 		}
-		p.Tasks[i].normalizeReadonlyPermission(s.settings(ctx).Permissions.Readonly())
+		p.Tasks[i].normalizeReadonlyPermission()
 		p.Tasks[i].Machine = strings.TrimSpace(p.Tasks[i].Machine)
 		if err := validatePlacementForceReason(&p.Tasks[i]); err != nil {
 			return nil, planInvalid{err}
@@ -450,6 +454,14 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			continue
 		}
 		var todo Todo
+		if t.manualReview {
+			if err := s.startManualReview(ctx, t); err != nil {
+				t.Error = err.Error()
+				_ = s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.Error = t.Error })
+				return nil, err
+			}
+			continue
+		}
 		createdWithBlockers := false
 		if t.ReuseTodo != "" {
 			// The todo is already there with its own title, notes and task card in the conversation's feed (a Lark topic
@@ -548,8 +560,11 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 		createdPipeline := false
 		if spec, enabled := rolepipeline.StartRequest(t.RolePipeline, s.collaborationRoles(ctx), readonly); enabled && s.rolePipelineOn(ctx) {
+			spec.HoldReviews = spec.HoldReviews || !s.trustsReviews(ctx, todo.Origin, todo.InboxItem, true)
 			cp, pipeErr := rolepipeline.PreparePlannedPipeline(ctx, s.rolePipelineManagerHost(), todo.ID, todo.Title, spec, t.ReuseTodo, string(s.lang(ctx)), t.Title, t.Prompt, readonly, time.Now(),
-				func(st0 assistantwire.RolePipelineStage, msg0 string) { s.prepareRolePlanStart(ctx, t, st0, msg0) },
+				func(saved *assistantwire.RolePipeline, st0 assistantwire.RolePipelineStage, msg0 string) {
+					s.prepareRolePlanStart(ctx, t, saved, st0, msg0)
+				},
 				func(saved *assistantwire.RolePipeline) { initialRolePipelines[i] = saved },
 				func(saved *assistantwire.RolePipeline) { reusedRolePipelines[i] = saved })
 			if pipeErr != nil {
@@ -712,7 +727,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				task.shareDelegation = &req
 			}
 			rolepipeline.ApplyPostSaveStage0(initialRolePipelines[i], reusedRolePipelines[i], string(s.lang(ctx)), task.Title, task.Prompt, task.roleStage != nil,
-				func(st assistantwire.RolePipelineStage, msg string) { s.prepareRolePlanStart(ctx, &task, st, msg) },
+				func(st assistantwire.RolePipelineStage, msg string) {
+					s.prepareRolePlanStart(ctx, &task, initialRolePipelines[i], st, msg)
+				},
 				func(st *assistantwire.RolePipelineStage) { task.roleStage = st })
 			task.startClaim = held[i]
 			s.startPlanTaskAsync(p.ID, p.Conversation, i, task, false, nil)
@@ -864,6 +881,37 @@ func (s *Service) todoHolderPhrase(ctx context.Context, t Todo) string {
 	return tododir.HolderPhrase(supervisorOf(t), t.DirectionID, t.Origin,
 		func(id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() },
 		func(id string) string { return s.conversationPhrase(ctx, id) })
+}
+
+func (s *Service) startManualReview(ctx context.Context, t *PlanTask) (err error) {
+	ref := manualreview.NewRef(t.ReuseTodo, randomHex(12))
+	return s.reviewHost().Start(ctx, ref, taskStartTimeout, taskFailTimeout, func(ctx context.Context, slotID string) error {
+		t.Readonly, t.Capability = true, "readonly"
+		r, _, fit, params, err := s.resolvePlanTask(ctx, t, nil, nil)
+		if err != nil {
+			return err
+		}
+		r = r.WithReadonlyMode("")
+		mid := string(r.Machine)
+		m, err := s.taskDevice(ctx, mid)
+		if err != nil {
+			return err
+		}
+		cwd := taskRunDir(*t)
+		if err = s.checkReplacement(ctx, t, m, r, fit, cwd); err != nil {
+			return err
+		}
+		if err = manualreview.LaunchParams(params, r, s.taskEntry(ctx, mid, fit), answerLanguage(s.hello(ctx).Locale), localTabName(t.Title), t.Prompt, t.Context, cwd, cmp.Or(t.WaitInputID, slotID), t.DoneWhen, t.BoundaryConstraints); err != nil {
+			return err
+		}
+		parent, ok := s.todoNow(t.ReuseTodo)
+		if !ok || parent.DoneAt != nil || parent.Supervision.RunningReview(slotID) == nil {
+			return db.ErrTodoSupervisionChanged
+		}
+		return s.reviewHost().Launch(ctx, &s.autoRuns.manual, parent, ref, s.canonical(mid), cwd, func() (proto.Session, error) {
+			return s.startResolved(ctx, r, params, launchCustodyMeta{ParentKind: db.CustodyParentConversation, ParentSession: parent.Supervision.Supervisor, Origin: todobook.SourceReview, TodoID: t.ReuseTodo})
+		})
+	})
 }
 
 // reusableTodo says whether a plan from conversation may run on todo id: same conversation, not closed for good
@@ -1438,9 +1486,10 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			return
 		}
 		if st, msg, prep := rolepipeline.ResolveRestoredStage(p, retry, t.roleInitial, restoreStage, startsWithPersonalAgent(t), t.Launcher != "" || t.Tier == "", string(s.lang(ctx)), t.Title, t.Prompt, todo.Title, todo.Notes); prep {
-			s.prepareRolePlanStart(ctx, &t, *st, msg)
+			s.prepareRolePlanStart(ctx, &t, p, *st, msg)
 		} else if st != nil {
 			t.rolePrompt, t.roleInitial, t.roleStage = msg, true, st
+			t.pipelineReview = rolepipeline.ReviewsOnInstructions(p, *st) && s.trustsTaskReviews(ctx, &t)
 		}
 	} else if t.roleStage == nil && t.ReuseTodo != "" && t.RolePipeline != nil && t.RolePipeline.Enabled {
 		t.roleStage = rolepipeline.ReusedStageFor(ctx, s.rolePipelineManagerHost(), t.TodoID)
@@ -1633,7 +1682,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 				}
 				s.bindRoleStageSession(linkCtx, t.TodoID, assistantwire.RolePipelineStageSession{StageIndex: p.Current,
 					MachineID: assistantwire.RolePipelineMachineID(mid), SessionID: assistantwire.RolePipelineSessionID(sid), Agent: t.startedAgent,
-					Launcher: launcher, Model: model, Effort: effort, Cwd: t.Cwd, ReadOnly: stage.ReadOnly,
+					Launcher: launcher, Model: model, Effort: effort, Cwd: t.Cwd, ReadOnly: stage.ReadOnly, ReadonlyMode: rolepipeline.ReviewReadonlyMode(t.Resolved),
 					Worktree: t.Workspace != nil && t.Workspace.Mode == workspaceNew}, time.Now())
 			}
 		}
@@ -2124,7 +2173,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	if p.Tasks[i].PermissionConfirmation != nil {
 		p.Tasks[i].preservePermission = true
 	}
-	p.Tasks[i].normalizeReadonlyPermission(s.settings(ctx).Permissions.Readonly())
+	p.Tasks[i].normalizeReadonlyPermission()
 	t := p.Tasks[i]
 	if t.RequestGate != "" || s.planRequestGate(t) != "" {
 		return nil, false, retryRefused{i18n.Err("assistant-tasks.request_new_plan")}
@@ -2670,8 +2719,9 @@ func failedStart(err error) bool {
 }
 
 // A plan may reach its first terminal after one or more personal Agent turns.
-func (s *Service) prepareRolePlanStart(ctx context.Context, t *PlanTask, stage assistantwire.RolePipelineStage, prompt string) {
+func (s *Service) prepareRolePlanStart(ctx context.Context, t *PlanTask, p *assistantwire.RolePipeline, stage assistantwire.RolePipelineStage, prompt string) {
 	t.rolePrompt, t.roleInitial, t.roleStage = prompt, true, &stage
+	t.pipelineReview = rolepipeline.ReviewsOnInstructions(p, stage) && s.trustsTaskReviews(ctx, t)
 	// Keep the role as the request. Placement resolves its live candidates on the target.
 	t.Tier, t.Launcher, t.Channel, t.Model, t.Effort, t.Speed = strings.TrimPrefix(string(stage.Role), "@"), "", "", "", "", ""
 	t.callerPick, t.Resolved = nil, nil

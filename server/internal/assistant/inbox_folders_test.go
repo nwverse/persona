@@ -6,13 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 // folderHub is an inbox with folders on and n open items f1…fn, newest first.
@@ -50,7 +52,7 @@ func TestFileFoldersInBatches(t *testing.T) {
 	h.Service.inbox.look().Items()["mine"] = &record.InboxItem{ID: "mine", Kind: KindDM, Title: "Release plan", Sender: "Example Person", Last: "1",
 		Folder: "projects/example/releases", FolderBy: FolderByUser, UpdatedAt: time.Now()}
 
-	h.Service.fileFolders(ctx)
+	assist.FileFolders(ctx, h.Service.inbox.Book, organizerHost{h.Service})
 	got := calls()
 	if len(got) != 2 {
 		t.Fatalf("%d model calls, want 2 (20 + 5)", len(got))
@@ -84,14 +86,14 @@ func TestFileFoldersInBatches(t *testing.T) {
 		}
 	}
 	// asked about what they hold: the next pass asks nothing
-	h.Service.fileFolders(ctx)
+	assist.FileFolders(ctx, h.Service.inbox.Book, organizerHost{h.Service})
 	if n := len(calls()); n != 2 {
 		t.Errorf("a second pass asked again: %d calls", n)
 	}
 	// new messages in an unfiled item: it is asked again; a filed one keeps its folder
 	h.Service.inbox.look().Items()["f3"].Last = "2"
 	h.Service.inbox.look().Items()["f4"].Last = "2"
-	h.Service.fileFolders(ctx)
+	assist.FileFolders(ctx, h.Service.inbox.Book, organizerHost{h.Service})
 	last := calls()[len(calls())-1]
 	if len(calls()) != 3 || !strings.Contains(last.User, "id：f3") || strings.Contains(last.User, "id：f4") {
 		t.Errorf("after new messages: %d calls, last:\n%s", len(calls()), last.User)
@@ -103,8 +105,8 @@ func TestFileFoldersOffAsksNothing(t *testing.T) {
 	h.Service.inbox.SetPathCfg(ledger.PathConfig{})
 	model, calls := captureModel(t, `{"folders":{}}`)
 	h.in.model = model
-	h.Service.fileFolders(context.Background())
-	h.Service.fileFoldersSoon(context.Background())
+	assist.FileFolders(context.Background(), h.Service.inbox.Book, organizerHost{h.Service})
+	h.Service.inboxOrganizer().FileFoldersSoon(context.Background())
 	if n := len(calls()); n != 0 {
 		t.Fatalf("%d model calls with folders off", n)
 	}
@@ -115,7 +117,7 @@ func TestFileFoldersModelFails(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "down", http.StatusBadRequest) }))
 	t.Cleanup(srv.Close)
 	h.in.model = modelAt(t, srv.URL)
-	h.Service.fileFolders(context.Background())
+	assist.FileFolders(context.Background(), h.Service.inbox.Book, organizerHost{h.Service})
 	for id, it := range h.Service.inbox.look().Items() {
 		if it.Folder != "" || it.FolderOf != "" {
 			t.Errorf("%s: %q of %q after a failed call: the next pass must ask again", id, it.Folder, it.FolderOf)
@@ -254,8 +256,7 @@ func TestInboxFolderRoutes(t *testing.T) {
 	if code, out = inboxCall(t, r, "PUT", "/api/v1/inbox/folders", `{"enabled":true}`); code != 200 || out["enabled"] != true || out["rules"] == "" {
 		t.Fatalf("enable: %d %v", code, out)
 	}
-	h.Service.inbox.foldering.Lock() // turning folders on started a pass: wait for it
-	h.Service.inbox.foldering.Unlock()
+	h.Service.inbox.arranging.Wait() // turning folders on started a pass
 	if c := onlyCall(t, calls()); !strings.Contains(c.System, "alerts go to work/alerts/<service>") {
 		t.Errorf("the folder rules are not in the prompt:\n%s", c.System)
 	}
@@ -263,7 +264,7 @@ func TestInboxFolderRoutes(t *testing.T) {
 		t.Errorf("after the pass: %q by %q", it.Folder, it.FolderBy)
 	}
 	h.Service.inbox.SetPathCfg(ledger.PathConfig{})
-	if !h.Service.loadInboxFolders(context.Background()) || !h.Service.inbox.PathConfigSnapshot().Enabled() || h.Service.inbox.PathConfigSnapshot().Rules() == "" {
+	if !h.Service.inbox.LoadPathConfig(context.Background()) || !h.Service.inbox.PathConfigSnapshot().Enabled() || h.Service.inbox.PathConfigSnapshot().Rules() == "" {
 		t.Errorf("settings not kept: %+v", h.Service.inbox.PathConfigSnapshot())
 	}
 }

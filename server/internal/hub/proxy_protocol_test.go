@@ -3,6 +3,9 @@ package hub
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -23,53 +26,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proxyproto"
 )
-
-func TestProxyProtocolPolicy(t *testing.T) {
-	if p, err := (*ProxyProtocolConfig)(nil).policy(); p != nil || err != nil {
-		t.Fatalf("unset: %v, %v", p, err)
-	}
-	for _, tc := range []struct {
-		name      string
-		cfg       ProxyProtocolConfig
-		err       string
-		tls, http bool
-		from      string
-	}{
-		{"default is the TLS port", ProxyProtocolConfig{From: []string{"127.0.0.1/32"}}, "", true, false, "127.0.0.1/32"},
-		{"bare address", ProxyProtocolConfig{From: []string{"127.0.0.1", "::1"}}, "", true, false, "127.0.0.1/32,::1/128"},
-		{"mapped address", ProxyProtocolConfig{From: []string{"::ffff:127.0.0.1"}}, "", true, false, "127.0.0.1/32"},
-		{"HTTP behind a proxy elsewhere", ProxyProtocolConfig{From: []string{"192.0.2.10"}, Listeners: []string{"tls", "HTTP"}}, "", true, true, "192.0.2.10/32"},
-		{"HTTP only", ProxyProtocolConfig{From: []string{"192.0.2.10"}, Listeners: []string{"http"}}, "", false, true, "192.0.2.10/32"},
-		{"empty", ProxyProtocolConfig{}, "from is empty", false, false, ""},
-		{"blank", ProxyProtocolConfig{From: []string{" "}}, "from is empty", false, false, ""},
-		{"not an address", ProxyProtocolConfig{From: []string{"proxy.example.com"}}, "not a network", false, false, ""},
-		{"everyone, IPv4", ProxyProtocolConfig{From: []string{"0.0.0.0/0"}}, "anyone", false, false, ""},
-		{"everyone, IPv6", ProxyProtocolConfig{From: []string{"::/0"}}, "anyone", false, false, ""},
-		{"unknown listener", ProxyProtocolConfig{From: []string{"127.0.0.1"}, Listeners: []string{"admin"}}, "not tls or http", false, false, ""},
-		{"HTTP with loopback", ProxyProtocolConfig{From: []string{"127.0.0.1/32"}, Listeners: []string{"http"}}, "hub pair", false, false, ""},
-		{"HTTP with IPv6 loopback", ProxyProtocolConfig{From: []string{"::1"}, Listeners: []string{"tls", "http"}}, "hub pair", false, false, ""},
-		{"HTTP with a range around loopback", ProxyProtocolConfig{From: []string{"127.0.0.0/8"}, Listeners: []string{"http"}}, "hub pair", false, false, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p, err := tc.cfg.policy()
-			if tc.err != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.err) {
-					t.Fatalf("err = %v, want %q", err, tc.err)
-				}
-				return
-			}
-			requireNoError(t, err)
-			var from []string
-			for _, prefix := range p.from {
-				from = append(from, prefix.String())
-			}
-			requireThat(t, p.tls == tc.tls && p.http == tc.http && strings.Join(from, ",") == tc.from, "policy = %+v", p)
-		})
-	}
-}
 
 // syncBuffer is a log the servers' goroutines write to while the test reads it.
 type syncBuffer struct {
@@ -181,7 +141,7 @@ func reserveProxyPlaintext(t *testing.T, h *Hub) {
 }
 
 // proxyTestHub serves TLS and plaintext with address-scoped admin access.
-func proxyTestHub(t *testing.T, pp *ProxyProtocolConfig) (h *Hub, tlsURL, plainURL, pin string, logs *syncBuffer) {
+func proxyTestHub(t *testing.T, pp *httpauth.ProxyProtocolConfig) (h *Hub, tlsURL, plainURL, pin string, logs *syncBuffer) {
 	t.Helper()
 	h, logs = prepareProxyTestHub(t, pp)
 	runPublicTestHub(t, h)
@@ -189,7 +149,7 @@ func proxyTestHub(t *testing.T, pp *ProxyProtocolConfig) (h *Hub, tlsURL, plainU
 	return h, fmt.Sprintf("https://127.0.0.1:%d", port), "http://" + h.cfg.Listen, pin, logs
 }
 
-func prepareProxyTestHub(t *testing.T, pp *ProxyProtocolConfig) (*Hub, *syncBuffer) {
+func prepareProxyTestHub(t *testing.T, pp *httpauth.ProxyProtocolConfig) (*Hub, *syncBuffer) {
 	t.Helper()
 	t.Setenv("PERSONA_ADMIN_ACCESS", "")
 	h := newPublicTestHub(t)
@@ -197,9 +157,9 @@ func prepareProxyTestHub(t *testing.T, pp *ProxyProtocolConfig) (*Hub, *syncBuff
 	logs := &syncBuffer{}
 	h.logger = log.New(logs, "", 0)
 	h.cfg.Security = SecurityConfig{AuthFailures: 2, ProxyProtocol: pp}
-	h.cfg.Admin = AdminConfig{Access: accessCIDRs, CIDRs: []string{"192.0.2.0/24"}}
+	h.cfg.Admin = httpauth.AdminConfig{Access: httpauth.AccessCIDRs, CIDRs: []string{"192.0.2.0/24"}}
 	h.admin.container = func() bool { return false }
-	h.admin.prefixes = func() []ifacePrefix { return []ifacePrefix{} }
+	h.admin.prefixes = func() []httpauth.InterfacePrefix { return []httpauth.InterfacePrefix{} }
 	h.devtok.onLink = func() []netip.Prefix { return []netip.Prefix{} }
 	web := filepath.Join(h.cfg.dir, "web")
 	requireNoError(t, os.MkdirAll(filepath.Join(web, "admin"), 0o755))
@@ -296,7 +256,7 @@ func (p probe) wantHealth(t *testing.T, public bool) {
 
 // The proxy on this machine passes on a client from the internet: the hub judges that client, not loopback.
 func TestProxyProtocolEndToEnd(t *testing.T) {
-	_, base, plain, pin, _ := proxyTestHub(t, &ProxyProtocolConfig{From: []string{"127.0.0.1/32"}})
+	_, base, plain, pin, _ := proxyTestHub(t, &httpauth.ProxyProtocolConfig{From: []string{"127.0.0.1/32"}})
 
 	public := proxiedClient(t, pin, v1Header("203.0.113.7"))
 	mustGet(t, public, base+"/api/v1/health", "").wantHealth(t, true)
@@ -342,7 +302,7 @@ func TestProxyProtocolPublicTLS(t *testing.T) {
 		{"public", `{"from":["127.0.0.1/32"],"public":true}`, true, 403, "master_token_local_only", 429},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var pp ProxyProtocolConfig
+			var pp httpauth.ProxyProtocolConfig
 			requireNoError(t, json.Unmarshal([]byte(tc.config), &pp))
 			h, _ := prepareProxyTestHub(t, &pp)
 			h.cfg.Admin.CIDRs = []string{netip.PrefixFrom(private, 24).Masked().String()}
@@ -407,7 +367,7 @@ type proxyTestPeer struct {
 func (c proxyTestPeer) RemoteAddr() net.Addr { return c.peer }
 
 func TestProxyProtocolPublicPlaintext(t *testing.T) {
-	pp := &ProxyProtocolConfig{From: []string{"192.0.2.10"}, Listeners: []string{"http"}, Public: true}
+	pp := &httpauth.ProxyProtocolConfig{From: []string{"192.0.2.10"}, Listeners: []string{"http"}, Public: true}
 	h, _ := prepareProxyTestHub(t, pp)
 	// Give the plaintext listener a nonloopback proxy peer without requiring a second network interface.
 	h.public.testPlaintext = proxyTestListener{
@@ -431,27 +391,27 @@ func TestProxyProtocolPublicAdminScope(t *testing.T) {
 		url     string
 		inScope bool
 	}{
-		{"loopback", accessLoopback, nil, "https://example.com/admin", false},
-		{"lan", accessLAN, nil, "https://example.com/admin", false},
-		{"any with TLS", accessAny, nil, "https://example.com/admin", true},
-		{"any on plaintext", accessAny, nil, "http://example.com/admin", false},
-		{"matching CIDR", accessCIDRs, []string{clientRange}, "https://example.com/admin", true},
-		{"different CIDR", accessCIDRs, []string{"192.0.2.0/24"}, "https://example.com/admin", false},
+		{"loopback", httpauth.AccessLoopback, nil, "https://example.com/admin", false},
+		{"lan", httpauth.AccessLAN, nil, "https://example.com/admin", false},
+		{"any with TLS", httpauth.AccessAny, nil, "https://example.com/admin", true},
+		{"any on plaintext", httpauth.AccessAny, nil, "http://example.com/admin", false},
+		{"matching CIDR", httpauth.AccessCIDRs, []string{clientRange}, "https://example.com/admin", true},
+		{"different CIDR", httpauth.AccessCIDRs, []string{"192.0.2.0/24"}, "https://example.com/admin", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newPublicTestHub(t)
-			h.cfg.Admin = AdminConfig{Access: tc.access, CIDRs: tc.cidrs}
+			h.cfg.Admin = httpauth.AdminConfig{Access: tc.access, CIDRs: tc.cidrs}
 			h.cfg.Security.TrustedCIDRs = []string{clientRange}
 			r := httptest.NewRequest(http.MethodGet, tc.url, nil)
 			r.RemoteAddr = net.JoinHostPort(clientIP, "50000")
-			requireThat(t, h.adminLANSource(r), "direct trusted source is outside the admin LAN")
+			requireThat(t, h.adminCore().LANSource(r), "direct trusted source is outside the admin LAN")
 			r = r.WithContext(context.WithValue(r.Context(), publicProxyKey{}, true))
-			requireEqual(t, h.adminInScope(r), tc.inScope, "adminInScope")
-			requireThat(t, !h.adminLANSource(r), "relayed source is exempt from shared public admin limits")
-			requireThat(t, h.adminCanSetup(r) == (tc.access == accessCIDRs && tc.inScope), "setup must require an explicit CIDR match")
-			if tc.access == accessCIDRs && tc.inScope {
+			requireEqual(t, h.adminCore().InScope(r), tc.inScope, "adminInScope")
+			requireThat(t, !h.adminCore().LANSource(r), "relayed source is exempt from shared public admin limits")
+			requireThat(t, h.adminCore().CanSetup(r) == (tc.access == httpauth.AccessCIDRs && tc.inScope), "setup must require an explicit CIDR match")
+			if tc.access == httpauth.AccessCIDRs && tc.inScope {
 				r.Header.Set("X-Forwarded-For", "192.0.2.7")
-				requireThat(t, !h.adminInScope(r), "an out-of-scope forwarding address did not narrow access")
+				requireThat(t, !h.adminCore().InScope(r), "an out-of-scope forwarding address did not narrow access")
 			}
 		})
 	}
@@ -460,7 +420,7 @@ func TestProxyProtocolPublicAdminScope(t *testing.T) {
 func TestProxyProtocolPublicMemberForwarding(t *testing.T) {
 	center := newPublicTestHub(t)
 	clientIP := ip4(10, 20, 30, 7)
-	center.mesh.centerAPI.Store(center.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	center.mesh.centerAPI.Store(center.requestAuth().Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})))
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -494,7 +454,7 @@ func TestProxyProtocolPublicMemberForwarding(t *testing.T) {
 
 // An inactive or untrusted proxy must not alter the peer seen by the hub.
 func TestProxyProtocolOffOrUntrusted(t *testing.T) {
-	for _, pp := range []*ProxyProtocolConfig{nil, {From: []string{"192.0.2.10/32"}}, {From: []string{"192.0.2.10/32"}, Public: true}} {
+	for _, pp := range []*httpauth.ProxyProtocolConfig{nil, {From: []string{"192.0.2.10/32"}}, {From: []string{"192.0.2.10/32"}, Public: true}} {
 		_, base, _, pin, _ := proxyTestHub(t, pp)
 		if _, err := get(t, proxiedClient(t, pin, v1Header("192.0.2.7")), base+"/api/v1/health", ""); err == nil {
 			t.Fatalf("%+v: a header from an untrusted address was read", pp)
@@ -513,7 +473,7 @@ func TestProxyProtocolServesReservedPlaintextListener(t *testing.T) {
 func TestProxyProtocolBadConfigStopsTheHub(t *testing.T) {
 	h := newPublicTestHub(t)
 	h.cfg.Public.TLSListen = "127.0.0.1:0"
-	h.cfg.Security.ProxyProtocol = &ProxyProtocolConfig{From: []string{"0.0.0.0/0"}}
+	h.cfg.Security.ProxyProtocol = &httpauth.ProxyProtocolConfig{From: []string{"0.0.0.0/0"}}
 	if err := h.startPublic(context.Background()); err == nil || !strings.Contains(err.Error(), "security.proxy_protocol") {
 		t.Fatalf("startPublic: %v", err)
 	}
@@ -522,14 +482,14 @@ func TestProxyProtocolBadConfigStopsTheHub(t *testing.T) {
 
 func TestDoctorProxyProtocol(t *testing.T) {
 	for _, tc := range []struct {
-		pp   *ProxyProtocolConfig
+		pp   *httpauth.ProxyProtocolConfig
 		tls  string
 		want string
 	}{
 		{nil, ":19443", ""},
-		{&ProxyProtocolConfig{From: []string{"127.0.0.1/32"}}, ":19443", "正常｜security.proxy_protocol：读 127.0.0.1/32 发来的 PROXY 头"},
-		{&ProxyProtocolConfig{From: []string{"127.0.0.1/32"}}, "", "有问题｜security.proxy_protocol：只作用于 TLS 端口"},
-		{&ProxyProtocolConfig{From: []string{"127.0.0.1/32"}, Listeners: []string{"http"}}, ":19443", "有问题｜security.proxy_protocol：配置有误"},
+		{&httpauth.ProxyProtocolConfig{From: []string{"127.0.0.1/32"}}, ":19443", "正常｜security.proxy_protocol：读 127.0.0.1/32 发来的 PROXY 头"},
+		{&httpauth.ProxyProtocolConfig{From: []string{"127.0.0.1/32"}}, "", "有问题｜security.proxy_protocol：只作用于 TLS 端口"},
+		{&httpauth.ProxyProtocolConfig{From: []string{"127.0.0.1/32"}, Listeners: []string{"http"}}, ":19443", "有问题｜security.proxy_protocol：配置有误"},
 	} {
 		dir := t.TempDir()
 		cfg := Config{Listen: ":18660", Public: PublicConfig{TLSListen: tc.tls}}
@@ -545,4 +505,43 @@ func TestDoctorProxyProtocol(t *testing.T) {
 			t.Fatalf("doctor output lacks %q:\n%s", tc.want, out)
 		}
 	}
+}
+
+func TestTrustedProxyHubIntegration(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	requireNoError(t, err)
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+	bad := newTestHub(t)
+	bad.cfg.Security.TrustedProxy = &httpauth.TrustedProxyConfig{From: []string{"0.0.0.0/0"}, AssertionPublicKeys: map[string]string{"k1": pubB64}, AllowedSubjects: []string{"owner@example.com"}}
+	if err := bad.startPublic(context.Background()); err == nil || !strings.Contains(err.Error(), "too broad") {
+		t.Fatalf("startPublic invalid trusted_proxy = %v", err)
+	}
+	h := newTestHub(t)
+	h.cfg.Security.TrustedProxy = &httpauth.TrustedProxyConfig{From: []string{"127.0.0.1/32"}, AssertionPublicKeys: map[string]string{"k1": pubB64}, AllowedSubjects: []string{"owner@example.com"}}
+	h.public.trustedProxy, err = httpauth.NewProxyAssertionVerifier(h.cfg.Security.TrustedProxy, nil)
+	requireNoError(t, err)
+	sign := func(jti string) string {
+		now := time.Now().Unix()
+		hb, _ := json.Marshal(map[string]string{"alg": "EdDSA", "kid": "k1"})
+		cb, _ := json.Marshal(map[string]any{"sub": "owner@example.com", "role": roleFull, "device_id": "web-1", "iat": now, "exp": now + 30, "jti": jti})
+		in := base64.RawURLEncoding.EncodeToString(hb) + "." + base64.RawURLEncoding.EncodeToString(cb)
+		return in + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(in)))
+	}
+	var gotID, gotHdr string
+	protected := h.requestAuth().Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotID, gotHdr = principalOf(r.Context()).ID, r.Header.Get(httpauth.DefaultProxyAssertionHeader)
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/machines", nil)
+	req.RemoteAddr, req.Header = "127.0.0.1:50001", admissionHeaders()
+	req.Header.Set(httpauth.DefaultProxyAssertionHeader, sign("jti-hub-1"))
+	rec := httptest.NewRecorder()
+	protected.ServeHTTP(rec, req)
+	requireThat(t, rec.Code == http.StatusOK && gotID == "proxy:web-1" && gotHdr == "", "code=%d id=%q hdr=%q", rec.Code, gotID, gotHdr)
+	reqAdmin := httptest.NewRequest(http.MethodGet, "/api/v1/admin/network", nil)
+	reqAdmin.RemoteAddr, reqAdmin.Header = "127.0.0.1:50002", admissionHeaders()
+	reqAdmin.Header.Set(httpauth.DefaultProxyAssertionHeader, sign("jti-hub-admin"))
+	recAdmin := httptest.NewRecorder()
+	h.routes().ServeHTTP(recAdmin, reqAdmin)
+	requireThat(t, recAdmin.Code != http.StatusOK, "admin accepted proxy assertion: %d", recAdmin.Code)
 }

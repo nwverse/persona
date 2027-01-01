@@ -4034,7 +4034,7 @@ class RealBackend:
     def _doc_request(self, origin, path, *, referer, body=None, timeout=20):
         """Send one authenticated Feishu /space/api/* request using the active web session cookies."""
         import requests
-        from .docs import DocError, is_trusted_doc_host
+        from .docs import DocError, collection_guard, is_trusted_doc_host
         url = origin + path
         headers = {"referer": referer, "user-agent": BROWSER}
         if body is not None:
@@ -4044,6 +4044,8 @@ class RealBackend:
                 headers["x-csrftoken"] = csrf
         try:
             for hop in range(2):
+                if guard := collection_guard.get():
+                    timeout = guard()
                 if body is not None:
                     r = requests.post(url, cookies=self._auth.cookies, headers=headers, json=body,
                                       timeout=timeout, allow_redirects=False)
@@ -4091,7 +4093,7 @@ class RealBackend:
 
     def _read_docx_pages(self, origin, token, referer, extra=None):
         """Fetch all client_vars pages for a docx document with bounded pagination and partial fallback."""
-        from .docs import DocError
+        from .docs import DocError, collection_guard
         extra = dict(extra or {})
         blocks = {}
         users = {}
@@ -4121,8 +4123,8 @@ class RealBackend:
                 qs = urllib.parse.urlencode(params)
                 try:
                     data = self._doc_request(origin, "/space/api/docx/pages/client_vars?" + qs, referer=referer)
-                except DocError:
-                    if first_round:
+                except DocError as e:
+                    if first_round or (collection_guard.get() and e.status in (401, 403, 404, 429)):
                         raise
                     skipped = True
                     continue
@@ -4164,7 +4166,8 @@ class RealBackend:
 
     def read_document(self, raw_url):
         """Read a Feishu docx, wiki (pointing to docx/legacy doc), or legacy docs link via web session cookies."""
-        from .docs import (DocError, TOKEN_RE, decode_legacy_doc_blocks, parse_doc_url, parse_document_authority)
+        from .docs import (DocError, TOKEN_RE, collection_guard, decode_legacy_doc_blocks, parse_doc_url,
+                           parse_document_authority)
         parsed = parse_doc_url(raw_url)
         origin, kind, token, url = parsed["origin"], parsed["kind"], parsed["token"], parsed["url"]
         extra = {}
@@ -4203,7 +4206,7 @@ class RealBackend:
                 if up.get("status") == 2 and TOKEN_RE.fullmatch(rel):
                     upgraded = rel
             except DocError as e:
-                if e.status == 401:
+                if e.status == 401 or collection_guard.get():
                     raise
             if upgraded:
                 token = upgraded
@@ -4222,7 +4225,8 @@ class RealBackend:
                         referer=url, body={"token": token, "type": 2, "actions": ["copy", "print", "export"]})
                     raw["authority"] = parse_document_authority(auth_data)
                 except DocError:
-                    pass
+                    if collection_guard.get():
+                        raise
                 return raw
         blocks, users, metadata, partial = self._read_docx_pages(origin, token, url, extra=extra)
         if not title and isinstance(metadata.get("title"), str):
@@ -4234,7 +4238,8 @@ class RealBackend:
                 referer=url, body={"token": token, "type": obj_type, "actions": ["copy", "print", "export"]})
             authority = parse_document_authority(auth_data)
         except DocError:
-            pass
+            if collection_guard.get():
+                raise
         owner_id = str(metadata.get("owner_id") or "")
         owner_name = ""
         if owner_id and isinstance(users.get(owner_id), dict):

@@ -16,7 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -230,7 +232,7 @@ func TestBindSessionAdmission(t *testing.T) {
 		if a.SessionID() != current {
 			t.Errorf("admitted %q", a.SessionID())
 		}
-		if route, ok := sessionRouteFrom(ctx); !ok || route.ID != "pane" {
+		if route, ok := sessionexec.RouteFrom(ctx); !ok || route.ID != "pane" {
 			t.Errorf("missing route: %+v", route)
 		}
 		return p.Value, nil
@@ -245,7 +247,7 @@ func TestBindSessionAdmission(t *testing.T) {
 	}
 	resetCodexPool(n)
 	n.codexPool.Configure(proto.CodexConfig{BlockedIDs: []string{current}})
-	if _, err := n.handle(t.Context(), "session.planted", raw); rpcCode(err) != "identity_conflict" {
+	if _, err := n.handle(t.Context(), "session.planted", raw); runtimeextras.RPCCode(err) != "identity_conflict" {
 		t.Fatalf("blocked alias: %v", err)
 	}
 	resetCodexPool(n)

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -299,7 +300,7 @@ func (n *Node) unavailableCodexRow(s proto.Session) proto.Session {
 // codexCLI is Codex in a terminal. Its own threads and app-servers are listed by codexSessionsIn.
 type codexCLI struct{ plainCLI }
 
-func (c codexCLI) owner(m paneSend) paneOwner {
+func (c codexCLI) owner(m paneSend) termflow.Driver {
 	return codexSend{paneSend: m, waitsForPaste: c.n.codexPaste.Waits}
 }
 func (codexCLI) live(r *listedPane) liveRow                { return &codexPaneRow{listedPane: r} }
@@ -311,7 +312,7 @@ func (c codexCLI) toolLoop(s *proto.Session, pass *listRound) {
 
 func (c codexCLI) contextSources(s *proto.Session, detail bool) (profile, transcriptPath string, tools, deferred []string) {
 	if detail {
-		transcriptPath = c.n.transcriptPath(s.SessionID)
+		transcriptPath = c.n.TranscriptPath(s.SessionID)
 	}
 	return c.n.codexHomeOf(s.SessionID), transcriptPath, nil, nil
 }

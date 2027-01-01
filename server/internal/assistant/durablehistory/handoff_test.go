@@ -3,15 +3,115 @@ package durablehistory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type summaryReadStore struct {
+	*pageStore
+	itemReads int
+}
+
+func (store *summaryReadStore) ConversationItems(context.Context, string, string, string, int, int, int, bool) ([]logwire.Item, error) {
+	store.itemReads++
+	return nil, errors.New("unexpected recent items read")
+}
+
+func TestSummaryOnlyHandoff(t *testing.T) {
+	tail, empty := 42, 0
+	for _, test := range []struct {
+		name        string
+		history     db.ConversationHistory
+		unlisted    bool
+		dirty       bool
+		source      string
+		wantSummary string
+		wantPartial bool
+		wantCalls   int
+		wantError   bool
+	}{
+		{name: "known without earlier rows", history: db.ConversationHistory{Revision: 5, TailSeq: &tail, SummaryKnown: true, Summary: "saved"}, wantSummary: "saved"},
+		{name: "known empty", history: db.ConversationHistory{Revision: 5, TailSeq: &empty, SummaryKnown: true}},
+		{name: "unlisted clean", unlisted: true, history: db.ConversationHistory{Revision: 5, TailSeq: &tail, SummaryKnown: true, Summary: "saved"}, wantSummary: "saved"},
+		{name: "unlisted dirty", unlisted: true, dirty: true, history: db.ConversationHistory{Revision: 5, TailSeq: &tail, SummaryKnown: true, Summary: "old"}, source: "live", wantSummary: "live", wantCalls: 1},
+		{name: "unlisted dirty fallback", unlisted: true, dirty: true, history: db.ConversationHistory{Revision: 5, TailSeq: &tail, SummaryKnown: true, Summary: "old"}, wantSummary: "old", wantPartial: true, wantCalls: 1},
+		{name: "unknown", history: db.ConversationHistory{Revision: 5, TailSeq: &tail}, source: "live", wantSummary: "live", wantCalls: 1},
+		{name: "unknown and unavailable", history: db.ConversationHistory{Revision: 5, TailSeq: &tail}, wantCalls: 1, wantError: true},
+		{name: "unproven tail", history: db.ConversationHistory{Revision: 5, SummaryKnown: true, Summary: "old"}, source: "live", wantSummary: "live", wantCalls: 1},
+		{name: "unproven tail fallback", history: db.ConversationHistory{Revision: 5, SummaryKnown: true, Summary: "old"}, wantSummary: "old", wantPartial: true, wantCalls: 1},
+		{name: "stale", history: db.ConversationHistory{Revision: 4, TailSeq: &tail, SummaryKnown: true, Summary: "old"}, source: "live", wantSummary: "live", wantCalls: 1},
+		{name: "stale fallback", history: db.ConversationHistory{Revision: 4, TailSeq: &tail, SummaryKnown: true, Summary: "old"}, wantSummary: "old", wantPartial: true, wantCalls: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			component, host, node, base := newDeltaFixture(t)
+			store := &summaryReadStore{pageStore: base}
+			host.SetStore(store)
+			if !test.unlisted {
+				host.setSession(proto.Session{SessionID: "s1", Assistant: true, Rev: 5})
+			}
+			if test.dirty {
+				component.MarkChanged("pc", "s1")
+			}
+			test.history.MachineID, test.history.SessionID, test.history.History = "pc", "s1", "h1"
+			base.history[searchKey{"pc", "s1"}] = &test.history
+			unavailable := errors.New("source unavailable")
+			node.setHandoffAnswer(func(context.Context, Params) (any, error) {
+				if test.source == "" {
+					return nil, unavailable
+				}
+				return historyHandoffAnswer{Summary: test.source}, nil
+			})
+			raw, handled, err := component.Answer(t.Context(), "pc", assistantwire.DeviceAssistantHandoff, json.RawMessage(`{"session_id":"s1","summary_only":true,"skip_background":true}`))
+			if !handled || store.itemReads != 0 || node.handoffCalls() != test.wantCalls {
+				t.Fatalf("handled=%v, item reads=%d, handoff calls=%d, error=%v", handled, store.itemReads, node.handoffCalls(), err)
+			}
+			node.checkSummaryRequest(t)
+			if test.wantError {
+				if !errors.Is(err, unavailable) || raw != nil {
+					t.Fatalf("unknown summary presented as available: %s, %v", raw, err)
+				}
+				return
+			}
+			var answer historyHandoffAnswer
+			if err != nil || json.Unmarshal(raw, &answer) != nil || answer.Summary != test.wantSummary || answer.Partial != test.wantPartial || answer.Recent != nil {
+				t.Fatalf("handoff=%s, error=%v", raw, err)
+			}
+		})
+	}
+}
+
+func TestSummaryRefreshDistinguishesEmptyAndIncomplete(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		reply json.RawMessage
+		known bool
+	}{
+		{name: "empty checkpoint", reply: json.RawMessage(`{}`), known: true},
+		{name: "absent answer", reply: json.RawMessage(`null`)},
+		{name: "partial answer", reply: json.RawMessage(`{"summary":"unfinished","partial":true}`)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			component, _, node, base := newDeltaFixture(t)
+			seedDeltaHistory(t, base, deltaItems(1), 5)
+			node.setHandoffAnswer(func(context.Context, Params) (any, error) { return test.reply, nil })
+			node.setAnswer(func(context.Context, Params) (any, error) { return Page{History: "h1"}, nil })
+			page := Page{Items: []proto.Item{{Compact: &proto.Compact{Trigger: "auto"}}}}
+			err := component.refreshDeltaSummary(t.Context(), base, "pc", "s1", page)
+			history := deltaStored(t, base)
+			if (err == nil) != test.known || history.SummaryKnown != test.known || history.Summary != "" {
+				t.Fatalf("summary known=%v, text=%q, error=%v", history.SummaryKnown, history.Summary, err)
+			}
+		})
+	}
+}
 
 type handoffItemsStore struct {
 	PageStore

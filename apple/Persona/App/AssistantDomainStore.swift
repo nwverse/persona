@@ -1168,6 +1168,7 @@ final class AssistantDomainStore {
         }
         directionTree = nil
         model.textLookup.reset()
+        model.peopleLookup.reset()
         outsideDirections = [:]
         outsideDirectionFallback = [:]
         directionTreeLanded = directionTreeAsk

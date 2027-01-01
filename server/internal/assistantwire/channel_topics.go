@@ -9,6 +9,8 @@ import (
 type ChannelTopicID string
 
 type ChannelThreadBinding struct {
+	// Main follows the current main conversation instead of pinning a machine and session.
+	Main      bool              `json:"main,omitempty"`
 	MachineID wireids.MachineID `json:"machine_id"`
 	SessionID wireids.SessionID `json:"session_id"`
 	At        time.Time         `json:"at"`
