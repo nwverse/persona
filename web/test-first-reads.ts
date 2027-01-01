@@ -6,8 +6,8 @@ import type { Plugin } from "vite";
 const REPOSITORY = fileURLToPath(new URL("../", import.meta.url));
 /** What the tests and the modules they load read: the web package with its packages, and the files it shares. */
 const READ_BY_TESTS = ["web", "spec", "schema", "scripts/mock", "server/internal/i18n/locales", "server/internal/assistant/testdata"];
-/** Of a package, only what runs: no types, source maps or documents. */
-const RUNS = /\.(?:[cm]?js|css|json|node|svg|wasm)$/;
+/** Of a package, only what runs or what TypeScript reads in a test: no source maps or documents. */
+const READ_OF_PACKAGE = /\.(?:[cm]?js|css|json|node|svg|wasm|d\.[cm]?ts)$/;
 
 /**
  * Reads every file under `dir` that nobody has read since it was written, and lists every directory. Returns how many
@@ -24,7 +24,7 @@ export function readOnce(dir: string, packages = false): number {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) {
       count += readOnce(path, packages || entry.name === "node_modules");
-    } else if (entry.isFile() && (!packages || RUNS.test(entry.name))) {
+    } else if (entry.isFile() && (!packages || READ_OF_PACKAGE.test(entry.name))) {
       const { atimeMs, mtimeMs, ctimeMs } = statSync(path);
       if (atimeMs > mtimeMs && atimeMs > ctimeMs) continue;
       const file = openSync(path, "r");

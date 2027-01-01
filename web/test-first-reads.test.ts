@@ -29,10 +29,10 @@ it("leaves a file alone that was read after its last change", () => {
   expect(readOnce(dir)).toBe(1);
 });
 
-it("reads of a package only what runs", () => {
+it("leaves out a package's source maps and documents", () => {
   write("node_modules/pkg/index.mjs");
   write("node_modules/pkg/index.d.ts");
   write("node_modules/pkg/index.mjs.map");
   write("node_modules/pkg/README.md");
-  expect(readOnce(dir)).toBe(1);
+  expect(readOnce(dir)).toBe(2);
 });
