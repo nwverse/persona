@@ -100,8 +100,6 @@ type ItemsQuery struct {
 	// Split, with a folded forward read, ends the stretch of work open at this seq: what was done after it is a fold
 	// of its own (0: none).
 	Split int
-	// Updated is the session's observed update time, binding cached items to its growth/rewrite version.
-	Updated time.Time
 }
 
 // Item kinds as the curator sees them. The hub's items have role and kind (text, thinking, tool_use, tool_result,

@@ -356,10 +356,14 @@ func (cp *dailyCheckpoint) openStage1Sources(since, until time.Time, promptVersi
 	if len(hubBuild) > 0 {
 		build = hubBuild[0]
 	}
-	bind, _ := json.Marshal([]string{"source-log-v4", promptVersion, ruleset, configHash, build})
+	bind, _ := json.Marshal([]string{"source-log-v5", promptVersion, ruleset, configHash, build})
 	sc := &stage1SourceCache{
 		cp: cp, Day: cp.day, Since: since.UTC().Format(time.RFC3339), Until: until.UTC().Format(time.RFC3339), Bind: stage1SourceSum("", bind),
 		idx: map[string]int64{},
+	}
+	if len(hubBuild) > 0 && hubBuild[0] == "" {
+		sc.size = -1
+		return sc
 	}
 	metaPath := filepath.Join(cp.dir, dailyStage1Sources)
 	var got stage1SourceCache

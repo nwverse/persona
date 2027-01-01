@@ -529,7 +529,14 @@ func (h Hub) Messages(ctx context.Context, id string, since, until time.Time) ([
 		msgs = append(msgs, r.Messages...)
 		if r.NextSeq == nil || (p.AfterSeq != nil && *r.NextSeq <= *p.AfterSeq) {
 			turns := fromHubMessages(msgs)
-			if len(turns) > 0 {
+			cacheable := true
+			for _, turn := range turns {
+				if turn.User && strings.TrimSpace(turn.Origin) == "" {
+					cacheable = false
+					break
+				}
+			}
+			if cacheable && len(turns) > 0 {
 				kbsrc.SaveSourceCheckpoint(ctx, key, turns)
 			}
 			return turns, nil

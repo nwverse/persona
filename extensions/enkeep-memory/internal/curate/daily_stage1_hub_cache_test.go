@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/convsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/pressure"
@@ -477,6 +478,63 @@ func TestSourceLogHubBuildChangeInvalidates(t *testing.T) {
 	if changed.load("kb.day:chat-a:"+day, &got) {
 		t.Fatal("Hub build change must invalidate raw-read cache")
 	}
+}
+
+func TestSourceLogUnknownHubBuildDisablesCache(t *testing.T) {
+	const day = "2026-12-23"
+	start := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	cp, err := openDailyCheckpoint(dir, day, false, time.Now, func(string, ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := cp.openStage1Sources(start, start.AddDate(0, 0, 1), "prompt-a", "rules-a", "sources-a", "")
+	sc.save("kb.day:chat-a:"+day, wire.KBDayResult{Messages: []wire.KBDayMessage{{Text: "synthetic"}}})
+	if sc.size != -1 {
+		t.Fatalf("unknown Hub build must disable writes, size=%d", sc.size)
+	}
+	var got wire.KBDayResult
+	if sc.load("kb.day:chat-a:"+day, &got) {
+		t.Fatal("unknown Hub build must disable reads")
+	}
+}
+
+func TestAssistantMessagesEmptyOriginIsNotCached(t *testing.T) {
+	const day = "2026-12-23"
+	start := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 1)
+	srv := &pagedKBServer{convMsgs: map[string][]wire.AssistantMessage{
+		"session-a": {{Seq: 1, At: start.Add(time.Hour), Role: wire.AssistantRoleUser, Text: "Synthetic unverified message"}},
+	}}
+	hub := startPagedKBHub(t, srv)
+	dir := t.TempDir()
+	ctx, sc := hubSourceContext(t, dir, day)
+	reader := convsrc.Hub{H: hub}
+	for i := 0; i < 2; i++ {
+		if turns, err := reader.Messages(ctx, "session-a", start, end); err != nil || len(turns) != 1 {
+			t.Fatalf("messages read %d: turns=%d err=%v", i, len(turns), err)
+		}
+	}
+	srv.mu.Lock()
+	calls := srv.convMsgCalls["session-a"]
+	srv.convMsgs["session-a"][0].Origin = "human_direct"
+	srv.mu.Unlock()
+	if calls != 2 {
+		t.Fatalf("empty-origin window was cached: calls=%d", calls)
+	}
+	if _, err := reader.Messages(ctx, "session-a", start, end); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.Messages(ctx, "session-a", start, end); err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	calls = srv.convMsgCalls["session-a"]
+	srv.mu.Unlock()
+	if calls != 3 {
+		t.Fatalf("verified-origin window was not cached: calls=%d", calls)
+	}
+	sc.flush()
 }
 
 func TestSourceLogPartialWriteRollsBack(t *testing.T) {

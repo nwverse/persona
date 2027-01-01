@@ -196,6 +196,7 @@ func openCkptCurator(t *testing.T, dir string, mdl model.Model, clock *synthCloc
 	t.Helper()
 	c := openTieredMeadowCurator(t, dir, buildSynthMeadowKB(t, ckptDay, ckptUnits), mdl, clock, 1, seed)
 	c.Hub = ckptSignalsHub()
+	c.HubBuild = "test-build"
 	c.Cfg.StanceLayer = StanceLayerShadow
 	c.Cfg.ModelPrimary = []string{"gemini-2.5-flash"}
 	c.stancesSnap.memSampler = func() int64 { return 100 }

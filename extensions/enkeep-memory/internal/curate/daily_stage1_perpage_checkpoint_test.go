@@ -654,7 +654,7 @@ func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) 
 			},
 			convMsgs: map[string][]wire.AssistantMessage{
 				"spawn-keep": {
-					{Seq: 1, At: dayStart.Add(2 * time.Hour), Role: wire.AssistantRoleUser, Text: "Approve launch window for Thursday."},
+					{Seq: 1, At: dayStart.Add(2 * time.Hour), Role: wire.AssistantRoleUser, Text: "Approve launch window for Thursday.", Origin: "human_direct"},
 					{Seq: 2, At: dayStart.Add(2*time.Hour + time.Minute), Role: wire.AssistantRoleAssistant, Text: "Launch window approved."},
 				},
 				"spawn-drop": {
@@ -691,6 +691,7 @@ func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) 
 			Src:                         ss,
 			Collect:                     ss,
 			Hub:                         hh,
+			HubBuild:                    "test-build",
 			Model:                       cm,
 			Cfg:                         Defaults(),
 			Loc:                         time.UTC,
