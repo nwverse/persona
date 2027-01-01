@@ -1469,6 +1469,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 	if m.onNetStreamEvent(event, params) {
 		return // tunnel stream events (net-*) stay in the manager bridge (net_bridge.go)
 	}
+	if m.onModelStreamEvent(event, params) {
+		return // model relay stream events (model-*) terminate on the manager (model_relay.go)
+	}
 	if event == "hook.event" && m.repeatHookEvent(params) {
 		return // replayed twice by a resident node (spooldedupe.go)
 	}
@@ -1703,6 +1706,8 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 		return m.onNetList(ctx, params)
 	case nodeproto.MethodNetAudit:
 		return m.onNetAudit(ctx, params)
+	case nodeproto.MethodModelRelayDial:
+		return m.onModelRelayDial(ctx, params)
 	case devicewire.MethodSaveAgyIdleQuotas:
 		return m.saveAgyIdleQuotas(ctx, params)
 	case "state.load":

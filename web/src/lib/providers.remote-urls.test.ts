@@ -152,6 +152,24 @@ describe("remote_base_url and machine_base_urls form state & payload", () => {
     expect(probeBody(f, null, "m1")).not.toHaveProperty("remote_base_url");
     expect(probeBody(f, null, "m1")).not.toHaveProperty("machine_base_urls");
   });
+
+  it("hydrates, emits, clears, and capability-gates hub_relay and hub_relay_machines", () => {
+    const withRelay: ProviderView = { ...stored, hub_relay: "all" };
+    expect(formFromView(withRelay).hub_relay).toBe("all");
+    expect(providerBody(formFromView(withRelay), withRelay, false, true, true)).not.toHaveProperty("hub_relay");
+
+    // Enabling hub_relay on POST emits hub_relay: "all".
+    const created = providerBody(ready({ hub_relay: "all" }), null, false, true, true);
+    expect(created.hub_relay).toBe("all");
+
+    // Hub without launcher_hub_relay omits hub_relay even when set in form.
+    const gated = providerBody(ready({ hub_relay: "all" }), null, false, true, false);
+    expect(gated).not.toHaveProperty("hub_relay");
+
+    // Turning off hub_relay on PUT sends explicit "off".
+    const turnedOff = providerBody({ ...formFromView(withRelay), hub_relay: "off" }, withRelay, false, true, true);
+    expect(turnedOff.hub_relay).toBe("off");
+  });
 });
 
 describe("remote_base_url and machine_base_urls validation", () => {

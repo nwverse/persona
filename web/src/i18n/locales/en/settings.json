@@ -217,6 +217,8 @@
   "devices": "Devices",
   "machine_keys": "Own keys",
   "remote_base_url": "Other computers",
+  "hub_relay": "Hub relay",
+  "hub_relay_all": "All remote computers",
   "machine_base_urls": "Per-computer addresses",
   "search_settings": "Search settings",
   "search_in_page": "In this page",

@@ -402,7 +402,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 			}
 		}
 		replay := m.d.takeReplay(ictx, m.cfg.ID)
-		features := []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility, nodeproto.NetTunnel, nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing, nodeproto.SessionListPatch, nodeproto.StopLossSync, nodeproto.StopLossFallbackSeq, nodeproto.NotifyFirstTry, nodeproto.QueuedInternal, assistantwire.NodeGoalWait, assistantwire.ManagerFeatureGoalSync}
+		features := []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility, nodeproto.NetTunnel, nodeproto.ModelRelay, nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing, nodeproto.SessionListPatch, nodeproto.StopLossSync, nodeproto.StopLossFallbackSeq, nodeproto.NotifyFirstTry, nodeproto.QueuedInternal, assistantwire.NodeGoalWait, assistantwire.ManagerFeatureGoalSync}
 		m.mu.Lock()
 		warmLocal := via == "local" && m.warmLocked(time.Now())
 		m.mu.Unlock()
@@ -907,6 +907,7 @@ func pathName(d *Devices, p *nodePath) string {
 }
 func (m *Machine) detach(err error, planned bool) {
 	m.netOnDetach()
+	m.d.modelRelayCutMachine(m, "machine disconnected")
 	// The connection is gone: drop its filter accounting so a reconnect to an older node that omits the field
 	// cannot leave the previous connection's hidden counts on the chip.
 	m.clearPersonaFilterCounts()

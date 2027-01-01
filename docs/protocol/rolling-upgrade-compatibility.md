@@ -109,6 +109,12 @@ preferences and the Node `assistant.prepare` `settings_v2` signal for nodes that
 settings-skill default are retained and recorded in `keep`. The mixed `/api/v1/todos` collection and
 `tasks_kernel` keep their own retirement tracks.
 
+## Hub-relayed model gateways (#52666)
+
+- **Feature & capability negotiation**: the hub advertises `launcher_hub_relay` in `GET /api/v1/health` and `hello.features` so clients only offer and send `hub_relay` / `hub_relay_machines` to hubs that store them. Nodes and managers independently negotiate `model_relay_v1` (`nodeproto.ModelRelay`) during `node.info` (`capabilities` and `manager_features`).
+- **New manager with older node**: fail-closed. If a provider opts into `hub_relay` but a remote node does not announce `model_relay_v1`, `deliveredBaseFor` does not set `relay_via_hub: true`, loopback-only providers remain refused with `err_scope_loopback`, and legacy `launchers.managed` omits relayed entries.
+- **Older manager with new node**: safe no-op. Older managers never send `relay_via_hub: true` and do not advertise `model_relay_v1` in `manager_features`; the node never binds its loopback relay listener or calls `model.relay.dial`.
+
 ## Persona chat totals (#26180)
 
 The main-space assistant response may include `sidebar.unarchived_chat_count`; `assistant_settings` broadcasts carry

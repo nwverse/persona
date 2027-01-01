@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,8 +27,83 @@ type deliveredBase struct {
 	// URL replaces the stored Base URL and any ANTHROPIC_BASE_URL the provider's env sets, when Override.
 	URL      string
 	Override bool
+	// RelayViaHub: this remote computer reaches the provider through its node's local loopback proxy over
+	// streams.Mux to the manager, which resolves the authoritative hub-side upstream Base URL.
+	RelayViaHub bool
 	// Loopback is the loopback address that is all the provider has for this (remote) computer: it is not given it.
 	Loopback string
+}
+
+// hubRelay returns l's normalized hub relay mode: "" when off, "all", or "selected".
+func (l StoredLauncher) hubRelay() string {
+	switch l.HubRelay {
+	case proto.HubRelayAll, proto.HubRelaySelected:
+		return l.HubRelay
+	default:
+		return ""
+	}
+}
+
+// hubRelayEnabledFor reports whether provider l is configured to relay requests for machine through the hub.
+func (c *Component) hubRelayEnabledFor(l StoredLauncher, machine string) bool {
+	if l.Local || l.Kind == proto.KindFallback {
+		return false
+	}
+	switch l.HubRelay {
+	case proto.HubRelayAll:
+		return true
+	case proto.HubRelaySelected:
+		return c.inScopeList(l.HubRelayMachines, machine)
+	default:
+		return false
+	}
+}
+
+// modelRelayNodeAnnounced reports whether machine's connected node announced nodeproto.ModelRelay.
+// Offline or unknown nodes return false (fail-closed: never send a relayed loopback provider to an unverified node).
+func (c *Component) modelRelayNodeAnnounced(machine string) bool {
+	nodes, ok := c.host.PhysicalDeviceLayer().(interface {
+		NodeAnnounced(id, capability string) bool
+	})
+	return ok && nodes.NodeAnnounced(machine, nodeproto.ModelRelay)
+}
+
+// HubUpstreamBaseURL returns the authoritative Base URL the manager itself dials when relaying provider l for a remote
+// computer: the hub's own MachineBaseURLs entry if present, otherwise the provider's effective stored Base URL (including
+// any loopback ANTHROPIC_BASE_URL / channel env override).
+func (c *Component) HubUpstreamBaseURL(ctx context.Context, l StoredLauncher) string {
+	if len(l.MachineBaseURLs) != 0 {
+		if hub := c.hubMachine(ctx); hub != "" {
+			for m, base := range l.MachineBaseURLs {
+				if base != "" && (m == hub || c.host.SameMachine(m, hub)) {
+					return launchBase(l, base)
+				}
+			}
+		}
+	}
+	stored := l.LaunchBaseURL()
+	effective := stored
+	if l.EnvSealed != "" {
+		if env, err := c.OpenKey(l.EnvSealed); err == nil {
+			for _, name := range baseEnvNames(l.ChannelAlias) {
+				base, ok := EnvValue(env, name)
+				if !ok {
+					continue
+				}
+				if l.ChannelAlias != "" && strings.TrimSpace(base) == "" {
+					if strings.TrimSpace(stored) != "" {
+						effective = stored
+					}
+					continue
+				}
+				if l.ChannelAlias == "" || loopbackBase(base) {
+					effective = base
+					break
+				}
+			}
+		}
+	}
+	return effective
 }
 
 // loopbackBase: base is an http(s) address whose host is this computer's own (localhost, 127.0.0.0/8, ::1).
@@ -95,8 +171,12 @@ func (c *Component) deliveredBaseFor(l StoredLauncher, machine string) delivered
 			return deliveredBase{URL: launchBase(l, base), Override: true}
 		}
 	}
+	remote := c.machineRemote(machine)
+	if remote && c.hubRelayEnabledFor(l, machine) && c.modelRelayNodeAnnounced(machine) {
+		return deliveredBase{RelayViaHub: true}
+	}
 	if l.RemoteBaseURL != "" {
-		if !c.machineRemote(machine) {
+		if !remote {
 			return deliveredBase{}
 		}
 		return deliveredBase{URL: launchBase(l, l.RemoteBaseURL), Override: true}
@@ -126,7 +206,7 @@ func (c *Component) deliveredBaseFor(l StoredLauncher, machine string) delivered
 			}
 		}
 	}
-	if !loopbackBase(effective) || !c.machineRemote(machine) {
+	if !loopbackBase(effective) || !remote {
 		return deliveredBase{}
 	}
 	if stored != "" && !loopbackBase(stored) {
@@ -196,6 +276,13 @@ func withEnvValue(env, name, value string) string {
 
 // apply puts machine's Base URL (d) into m, the provider as that computer gets it.
 func (d deliveredBase) apply(m *proto.ManagedLauncher) {
+	if d.RelayViaHub {
+		m.RelayViaHub = true
+		// The manager dials the upstream with the hub's own Proxy/NoProxy; clear them on the relayed copy so the
+		// remote node never applies hub-side proxy settings to its local 127.0.0.1 loopback relay proxy.
+		m.Proxy, m.NoProxy = "", ""
+		return
+	}
 	if !d.Override {
 		return
 	}

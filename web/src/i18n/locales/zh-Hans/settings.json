@@ -213,6 +213,8 @@
   "devices": "电脑",
   "machine_keys": "单独的 Key",
   "remote_base_url": "其他电脑地址",
+  "hub_relay": "服务器中继",
+  "hub_relay_all": "所有远程电脑",
   "machine_base_urls": "按电脑指定地址",
   "search_settings": "搜索设置",
   "search_in_page": "页面内",

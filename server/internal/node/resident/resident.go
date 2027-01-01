@@ -31,6 +31,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
 
@@ -71,6 +72,10 @@ type Resident struct {
 
 	// handoverHold buffers outbound node events and marks planned manager handover disconnects.
 	handoverHold *HandoverHold
+
+	// modelRelay owns the process-long loopback proxy for hub-relayed model gateways (#52666), keeping
+	// per-provider 127.0.0.1 URLs stable across Node reconnects while hot-swapping the underlying streams.Mux.
+	modelRelay *netdiag.ModelRelayProxy
 }
 
 // New builds the kernel with its process-long execution directory. The
@@ -91,6 +96,7 @@ func New(permOccurrencesPath string) *Resident {
 		stateDirty:    NewStateDirty(),
 		managerEpochs: NewManagerEpochFence(managerEpochsPath),
 		handoverHold:  NewHandoverHold(),
+		modelRelay:    netdiag.NewModelRelayProxy(nil),
 	}
 }
 
@@ -168,4 +174,21 @@ func (r *Resident) HandoverHold() *HandoverHold {
 		return nil
 	}
 	return r.handoverHold
+}
+
+// Close releases process-long resources owned by the Resident kernel (handover hold and model relay proxy).
+func (r *Resident) Close() {
+	if r == nil {
+		return
+	}
+	r.handoverHold.Close()
+	_ = r.modelRelay.Close()
+}
+
+// ModelRelay returns the process-long loopback model-relay proxy, or nil on a standalone/nil kernel.
+func (r *Resident) ModelRelay() *netdiag.ModelRelayProxy {
+	if r == nil {
+		return nil
+	}
+	return r.modelRelay
 }

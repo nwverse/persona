@@ -504,7 +504,18 @@ type ManagedLauncher struct {
 	// Program is what a Local launcher runs: a name on PATH, an absolute path or a "~/" path, never a command line;
 	// "" is claude.
 	Program string `json:"program,omitempty"`
+	// RelayViaHub (delivered to remote nodes announcing nodeproto.ModelRelay only): requests to this provider must be
+	// routed through the node's local loopback model-relay proxy over streams.Mux to the manager instead of dialing
+	// BaseURL directly. Always false on the hub's own computer and never sent to older nodes without model_relay_v1.
+	RelayViaHub bool `json:"relay_via_hub,omitempty"`
 }
+
+// The values of HubRelay policy for StoredLauncher / StoredChannel / ChannelConfig.
+const (
+	HubRelayOff      = "off"
+	HubRelayAll      = "all"
+	HubRelaySelected = "selected"
+)
 
 // The values of ManagedLauncher.Delivery and OwnService.
 const (

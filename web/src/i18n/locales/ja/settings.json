@@ -213,6 +213,8 @@
   "devices": "コンピューター",
   "machine_keys": "個別のキー",
   "remote_base_url": "ほかのコンピューター",
+  "hub_relay": "サーバー中継",
+  "hub_relay_all": "すべてのリモートコンピューター",
   "machine_base_urls": "コンピューター別アドレス",
   "search_settings": "設定を検索",
   "search_in_page": "このページ内",

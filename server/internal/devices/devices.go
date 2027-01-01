@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"slices"
 	"strconv"
@@ -201,6 +202,11 @@ type Options struct {
 	StopLossSnapshot func(ctx context.Context) (proto.StopLossSnapshot, error)
 	// StopLossCheck evaluates active stop-loss directives before replaying held messages or held starts.
 	StopLossCheck func(ctx context.Context, target stoploss.Target) stoploss.Decision
+	// ModelRelayResolve authorizes and resolves a remote node's model.relay.dial call for provider on machine.
+	// Nil disables model relay on this manager (refused fail-closed).
+	ModelRelayResolve func(ctx context.Context, machine, provider string) (ModelRelayTarget, error)
+	// ModelRelayTransport optionally overrides the upstream HTTP RoundTripper for model relay (tests).
+	ModelRelayTransport func(target ModelRelayTarget) (http.RoundTripper, error)
 }
 
 // Devices is every computer the manager carries.
@@ -208,11 +214,12 @@ type Devices struct {
 	opts Options
 	logf func(format string, args ...any)
 
-	transfers  transfers     // computer to computer file transfers running or just over (transfer.go)
-	net        netBridge     // tunnels between computers bridged in memory (net_bridge.go)
-	held       heldBook      // the owner's messages held for Agents whose computer is away (held.go)
-	heldStarts heldStartBook // the owner's new-Agent starts held while their computer is away (held_starts.go)
-	replay     replayBook    // where the nodes' events were read, handed to the next manager (replay.go)
+	transfers  transfers      // computer to computer file transfers running or just over (transfer.go)
+	net        netBridge      // tunnels between computers bridged in memory (net_bridge.go)
+	modelRelay modelRelayHost // hub-relayed model gateway streams terminated on the manager (model_relay.go)
+	held       heldBook       // the owner's messages held for Agents whose computer is away (held.go)
+	heldStarts heldStartBook  // the owner's new-Agent starts held while their computer is away (held_starts.go)
+	replay     replayBook     // where the nodes' events were read, handed to the next manager (replay.go)
 
 	mu    sync.Mutex
 	cfg   devicewire.Config
@@ -405,6 +412,7 @@ func (d *Devices) Run(ctx context.Context) error {
 	<-ctx.Done()
 	d.stopping.Store(true)
 	d.netCutAll(nodeproto.NetCutManagerRestart)
+	d.modelRelayCutAll("manager stopping")
 	sctx, cancel := context.WithTimeout(mctx, 5*time.Second)
 	d.saveWarm(sctx)
 	cancel()
@@ -904,6 +912,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	}
 	if strings.HasPrefix(p.Method, "net.") {
 		return nil, errReservedNetMethod
+	}
+	if strings.HasPrefix(p.Method, nodeproto.ModelRelayMethodPrefix) {
+		return nil, errReservedModelRelayMethod
 	}
 	if p.Method == proto.MethodTelemetrySpans {
 		return nil, errReservedTelemetrySpans

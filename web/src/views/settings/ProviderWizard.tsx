@@ -54,6 +54,7 @@ import {
   autoCheckable,
   chosenAuth,
   EFFORT_LEVELS,
+  LAUNCHER_HUB_RELAY_FEATURE,
   LAUNCHER_REMOTE_BASE_URLS_FEATURE,
   fallbackTitle,
   fillFromCatalog,
@@ -350,6 +351,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   // Cross-computer Base URLs (remote_base_url / machine_base_urls): only a hub that advertises the capability accepts
   // them, so an older hub keeps the section hidden and never receives the fields (same hello-feature gate as above).
   const remoteUrlsOn = useStore((s) => hubHas(s.features, LAUNCHER_REMOTE_BASE_URLS_FEATURE));
+  const hubRelayOn = useStore((s) => hubHas(s.features, LAUNCHER_HUB_RELAY_FEATURE));
   // a hub that finds a gateway's sign-in method (#5329): a new gateway starts on Automatic, the choice waits under "More
   // options" and a line names the method; an older one keeps Bearer / x-api-key on the step, Bearer for a new gateway
   const autoAuth = useStore((s) => hubHas(s.features, AUTH_AUTO_FEATURE));
@@ -712,7 +714,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
         onClose();
       } else {
         const scopeFields = isNew ? newDefaultScopeBody(hubFeatures, f.kind) : showDevicesStep ? scopeBody(scope, old, machines) : {};
-        const body: Record<string, unknown> = step === "local" ? localBody(local, old) : { ...providerBody(f, old, clearLegacyChat, remoteUrlsOn), ...scopeFields };
+        const body: Record<string, unknown> = step === "local" ? localBody(local, old) : { ...providerBody(f, old, clearLegacyChat, remoteUrlsOn, hubRelayOn), ...scopeFields };
         // both answer {launcher}: a new one's startup ID and display name may be the hub's (#5029)
         const r = await api<AddResult>(isNew ? "/launchers" : `/launchers/${enc(String(body.name))}`, { method: isNew ? "POST" : "PUT", json: body });
         const name = providerTitle(r?.launcher ?? { name: String(body.name), display_name: String(body.display_name) });
@@ -1027,6 +1029,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
                 open={remoteUrlsOpen}
                 onToggle={() => setRemoteUrlsOpen((o) => !o)}
                 tried={tried}
+                hubRelayOn={hubRelayOn}
               />
             )}
             {formAsksAuth && !autoAuth && authField}

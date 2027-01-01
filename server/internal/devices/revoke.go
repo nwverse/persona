@@ -232,6 +232,7 @@ func (d *Devices) enforceRevokedMachines(forceAll bool) (disconnected bool, link
 			continue
 		}
 		d.cancelCenterStreams(wireids.MachineID(m.cfg.ID))
+		d.modelRelayCutMachine(m, "machine revoked")
 		for _, peer := range d.netCutMachinePeers(m, nodeproto.NetCutCredentialRevoked) {
 			if peer != nil && peer != m && !d.isMachineRevoked(peer) {
 				flushPeers[peer] = true
