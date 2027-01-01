@@ -125,10 +125,10 @@ func TestRecordDeliveriesChunksLargeRounds(t *testing.T) {
 	for _, in := range st.inserts {
 		want := 0
 		for _, id := range in.ids {
-			want += counts[ExtensionEntryIDPrefix+"qa-"+id]
+			want += counts[ExtensionEntryIDPrefix+id]
 		}
 		if in.row.TotalBytes != want {
-			t.Fatalf("chunk bytes for %v = %d, want %d", in.ids, in.row.TotalBytes, want)
+			t.Fatalf("chunk bytes for %d ids = %d, want %d", len(in.ids), in.row.TotalBytes, want)
 		}
 	}
 }
