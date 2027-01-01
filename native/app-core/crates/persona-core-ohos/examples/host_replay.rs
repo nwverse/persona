@@ -456,9 +456,12 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "side_fold" => persona_core::side_fold::project_json(&input.to_string()).map_err(str::to_owned),
         "card_actions" => persona_core::card_actions::project_json(&input.to_string()).map_err(str::to_owned),
         "model_names" | "file_kinds" => {
-            // Pass the original request to the NAPI decoder: a Value would hide duplicate fields.
+            // A Value would hide duplicate fields in the envelope or the request passed to NAPI.
             #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct Request<'a> {
+                #[serde(rename = "kind")]
+                _kind: &'a str,
                 #[serde(borrow)]
                 input: &'a serde_json::value::RawValue,
             }
